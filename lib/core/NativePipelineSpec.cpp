@@ -369,7 +369,8 @@ bool parseRegisterEliminationOptions(const Object &Options, StringRef Path,
   if (!checkKeys(Options,
                  {"rewrite", "residue_removal", "post_rewrite_instcombine",
                   "vararg_recovery", "value_dce", "narrow_partial_accesses",
-                  "abi_for_all_functions", "attach_metadata",
+                  "narrow_partial_write_values", "abi_for_all_functions",
+                  "attach_metadata",
                   "external_prototypes", "ignored_registers"},
                  Path, Error)) {
     return false;
@@ -385,6 +386,8 @@ bool parseRegisterEliminationOptions(const Object &Options, StringRef Path,
       !readBool(Options, "value_dce", Elimination.ValueDce, Path, Error) ||
       !readBool(Options, "narrow_partial_accesses",
                 Elimination.NarrowPartialAccesses, Path, Error) ||
+      !readBool(Options, "narrow_partial_write_values",
+                Elimination.NarrowPartialWriteValues, Path, Error) ||
       !readBool(Options, "abi_for_all_functions",
                 Elimination.AbiForAllFunctions, Path, Error) ||
       !readBool(Options, "attach_metadata", Elimination.AttachMetadata, Path,
@@ -851,6 +854,7 @@ Object nativeStageOptionsToJson(const NativeStageConfig &Stage) {
     Options["vararg_recovery"] = Elimination.VarArgRecovery;
     Options["value_dce"] = Elimination.ValueDce;
     Options["narrow_partial_accesses"] = Elimination.NarrowPartialAccesses;
+    Options["narrow_partial_write_values"] = Elimination.NarrowPartialWriteValues;
     Options["abi_for_all_functions"] = Elimination.AbiForAllFunctions;
     Options["attach_metadata"] = Elimination.AttachMetadata;
     Options["external_prototypes"] = Elimination.ExternalPrototypes;

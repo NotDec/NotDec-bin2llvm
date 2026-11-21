@@ -784,3 +784,38 @@ FUN_166c00 RSI read_entry FFFFFFFF         -> FF
 既有缺口**（不是窄化本身写错：被删的 phi 低位本来是需要的）。下一步要么在
 call-site closure 里按新签名重算 R8 的 segment（保留低位），要么把"整段赋值"
 的删除条件收紧。这也是 §8 liveness 审计（P4）要覆盖的一条。
+
+## 补充：分离读窄化与写值窄化（A/B 开关 + 归因）
+
+新增 `narrow_partial_write_values`（默认 true），用来把两类改动对指标的影响分开：
+
+| 配置 | rewrites | unknown | 本地裸读 | clobber | 指令 | 时间 |
+|---|---|---|---|---|---|---|
+| 基线（窄化关）| 0 | 509 | 2204 | 8603 | 1,128,543 | 548 s |
+| 窄化 on（读写都窄化）| 79,629 | 511 | 2202 | 8549 | 1,132,012 | 559 s |
+| 窄化 on（只窄化读/load）| 16,301 | 511 | 2207 | 8549 | 1,131,971 | 543 s |
+| 只换寄存器层 demand、IR 不动 | 0 | 511 | 2213 | 8603 | 1,128,543 | 551 s |
+
+unknown 的**细分原因**把两件事分开了：
+
+```
+基线            : ... poison_call_argument=176, return_binding_uses_clobber_value=310
+只换 demand     : ... poison_call_argument=176, return_binding_uses_clobber_value=312  (+2)
+窄化 on         : ... poison_call_argument=178  (+2), return_binding_uses_clobber_value=310
+```
+
+- "只换 demand"的 +2 来自返回绑定（值层读掩码比声明宽度窄，换成寄存器层后返回需求略宽），
+  **窄化能把它收回来**（310 = 基线）；
+- "窄化 on"的 +2 是另一处：`FUN_d6cb0` 的 R8 返回槽在窄化后消失
+  （`{i24,i24}` → `i24`），调用点对 R8 的 post-call 值从 clobber 占位变成
+  `call_effect_mixed` unknown（`mixed && !carried` 分支，见 FunctionBuilderSsa.cpp:486），
+  然后变参实参逻辑 `shouldPoisonUnprovenVarArg` 拒绝 unknown 依赖值 →
+  `vararg_unknown` → 最终 cleanup 归成 `poison_call_argument`。
+  两个站点：`FUN_12a0b0`（R8）、`FUN_12a510`（RCX）。
+
+结论：窄化的读掩码确实能替代值层（返回绑定回到基线），剩下的 +2 是
+"返回槽消失 → mixed 效果 → 变参槽拒绝 unknown" 这条链。下一步两条路：
+① 读窄化支持"非低位区间"（需求 [8,32) 时生成 `partial_read(G, off+8, 24)` + shl），
+   这样调用点对 R8[8,32) 的读会保留，返回槽不会消失；
+② 让 mixed 效果的 post-call 值退化成裸读而不是 unknown（符合仓库的值表示准则
+   "载体 > 裸读 > unknown"，但要单独评估语义）。

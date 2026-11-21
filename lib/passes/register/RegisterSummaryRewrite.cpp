@@ -756,6 +756,9 @@ uint64_t Analyzer::applyPartialWidthNarrowing() {
       }
       ++changed;
     }
+    if (!Options.NarrowPartialWriteValues) {
+      continue;
+    }
     for (auto &[inst, entry] : plan.Writes) {
       if (inst->getParent() == nullptr) {
         continue;

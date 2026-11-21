@@ -139,6 +139,9 @@ struct NativeRegisterSummaryOptions {
   // 这样 IR 自己表达宽度，demand 不需要维护"读需要多少位"的 seed 逻辑。
   // 见 logs/20261121-01-native-partial-width-ir-narrowing-plan.md。
   bool NarrowPartialAccesses = false;
+  // 窄化时是否也改寄存器写入值（B'：声明宽度不动，值换成 trunc+zext）。
+  // 关掉只窄化读/load，用来分离两类改动对指标的影响。
+  bool NarrowPartialWriteValues = true;
   bool CollectExternalCallsiteEvidence = false;
   std::vector<NativeRegisterCallInputSlot> ExternalEvidenceSlots;
 };
