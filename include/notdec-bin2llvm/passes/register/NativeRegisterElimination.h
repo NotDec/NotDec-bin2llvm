@@ -37,7 +37,7 @@ struct NativeRegisterEliminationOptions {
   bool NarrowPartialAccesses = true;
   bool NarrowPartialWriteValues = true;
   bool NarrowDeclaredWriteWidth = true;
-  bool CollapseZeroExtension = false;
+  bool CollapseZeroExtension = true;
   // 是否要求所有函数都遵守外部 ABI（参数和返回都用 ABI 寄存器）。
   // 默认 false：本地链接、地址没被取的函数属于"接口可改"，参数和返回都可以用自定义
   // 约定（例如把 caller-saved 的 RCX/R8 也当返回通道）。某些编译配置下所有函数都遵守

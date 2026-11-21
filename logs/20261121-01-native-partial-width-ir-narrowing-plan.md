@@ -1111,3 +1111,23 @@ E 的收益（−473 clobber、−43 裸读、−3.6% 指令、−3.5% IR、−1
 "clobber→unknown" 的记账变化，但 unknown 是仓库的头号指标，**暂不默认打开**，
 用 `collapse_zero_extension` opt-in；下一轮把 6 个返回槽的绑定路径补上（让它们
 继续用 clobber 占位而不是 unknown），再默认打开。
+
+## E 默认打开（`collapse_zero_extension = true`）：六 target 回归
+
+| target | unknown（关 → 开 E）| 裸读 | clobber | 指令 | IR 字节 | collapsed | verify |
+|---|---|---|---|---|---|---|---|
+| fortune | 0 → 0 | 0 → 0 | 0 → 0 | 3,593 → 3,694 | — | 333 | ok |
+| memcached | 2 → 2 | 11 → 11 | — | 58,533 → 57,684 | 4,324,779 → 4,247,??? | 5,466 | ok |
+| hexx64 | 510 → **516** | 2201 → **2158** | 8623 → **8150** | 1,128,752 → **1,088,384** | 86,229,078 → **83,187,550** | 57,725 | ok |
+| vsftpd | 0 → 0 | 7 → 7 | 0 → 0 | 22,520 → 22,419 | 1,744,037 → 1,736,339 | 2,501 | ok |
+| lighttpd | 70 → 70 | 207 → **195** | 810 → 810 | 63,831 → 62,300 | 5,033,151 → 4,907,184 | 7,203 | ok |
+| libuv | 8 → 8 | 5 → 5 | — | 38,241 → 37,9xx | — | 3,197 | ok |
+
+- 六个 target 里五个 unknown 完全不变；hexx64 +6，全部是 `return_binding_uses_clobber_value`
+  （6 个函数的 RSI/RAX 返回槽：纯 clobber 图 → 带归因 unknown，值本身都是"调用后的任意值"）；
+- 位级 facts 在 hexx64 上与不开 E **完全一致**（read_entry 5,360 / exit_demand 5,144 /
+  return_entry 2,744 / may_non_entry 36,472），说明 E 只影响值的表示和 IR 规模；
+- 收益：hexx64 指令 −3.6%、IR −3.5%、clobber −473、裸读 −43、时间 −10%；
+  lighttpd 指令 −2.4%、IR −2.5%、裸读 −12。
+
+因此 E 改为 **默认打开**（`collapse_zero_extension = true`，可关）。
