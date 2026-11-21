@@ -1,5 +1,7 @@
 #include "RegisterSummaryInternal.h"
 
+#include "llvm/IR/IRBuilder.h"
+
 namespace notdec::bin2llvm {
 
 std::optional<ValueOrigin> Analyzer::entryValueOrigin(llvm::Value *value,
@@ -403,19 +405,23 @@ std::map<llvm::Function *, RegisterDemand>
     std::map<llvm::Instruction *, llvm::APInt> observedWrites;
     std::map<llvm::Value *, llvm::APInt> valueDemands;
 
-    // 一般 2 轮就稳定（第二轮收窄，第三轮确认）；上限只防退化输入。
-    constexpr unsigned MaxRounds = 8;
+    // 一般 2 轮就稳定（第二轮收窄，第三轮确认）；上限只防退化输入。纯寄存器层
+    // （UseValueDemandLayer == false）没有两层交替，一遍就够。
+    const unsigned MaxRounds = UseValueDemandLayer ? 8 : 1;
     for (unsigned round = 0;; ++round) {
-      valueDemands =
-          computeValueDemands(function, Units,
-                              round == 0 ? nullptr : &observedWrites);
+      if (UseValueDemandLayer) {
+        valueDemands = computeValueDemands(
+            function, Units, round == 0 ? nullptr : &observedWrites);
+      }
       // 诊断（NOTDEC_TRACE_DEMAND=<寄存器名>）：按轮打印读的位需求和写的观察位，
       // 用来判断两层定点是否还在收窄、卡在哪一轮。
       llvm::GlobalVariable *tracedGlobal = nullptr;
-      if (const char *traced = ::getenv("NOTDEC_TRACE_DEMAND")) {
-        auto unitIt = UnitsByName.find(traced);
-        if (unitIt != UnitsByName.end()) {
-          tracedGlobal = unitIt->second;
+      if (UseValueDemandLayer) {
+        if (const char *traced = ::getenv("NOTDEC_TRACE_DEMAND")) {
+          auto unitIt = UnitsByName.find(traced);
+          if (unitIt != UnitsByName.end()) {
+            tracedGlobal = unitIt->second;
+          }
         }
       }
       if (tracedGlobal != nullptr) {
@@ -458,7 +464,8 @@ std::map<llvm::Function *, RegisterDemand>
             mergeDemand(liveOut, Demands[&function].ExitDemand);
           }
           RegisterDemand live =
-              liveBeforeBlock(block, liveOut, additions, valueDemands,
+              liveBeforeBlock(block, liveOut, additions,
+                              UseValueDemandLayer ? &valueDemands : nullptr,
                               &nextObservations);
           if (out[&block] != liveOut) {
             out[&block] = std::move(liveOut);
@@ -552,8 +559,191 @@ std::map<llvm::Function *, RegisterDemand>
     WriteObservationStats[&function] = {deadWrites, liveWrites};
     DeadRegisterWritesByFunction[&function] = std::move(deadInstructions);
 
+    // 宽度窄化计划：值层两层定点收敛后，记录"这次读实际只要 N 位 / 这个寄存器
+    // 写只有 N 位被观察"。run() 在 demand 之后把它物化进 IR，然后重跑前向分析，
+    // 最后一遍 demand 只走寄存器层（宽度已经是 IR 的事实）。
+    if (UseValueDemandLayer && Options.NarrowPartialAccesses) {
+      PartialWidthPlan plan;
+      auto roundedWidth = [](unsigned needed) -> unsigned {
+        if (needed == 0) {
+          return 0;
+        }
+        if (needed <= 8) {
+          return 8;
+        }
+        if (needed <= 16) {
+          return 16;
+        }
+        if (needed <= 32) {
+          return 32;
+        }
+        return 64;
+      };
+      auto usableUnit = [&](llvm::GlobalVariable *global) -> const RegisterUnit * {
+        auto unitIt = Units.find(global);
+        if (unitIt == Units.end() || isIgnored(unitIt->second, Options) ||
+            isAbiBoundaryZeroRegister(unitIt->second.Name)) {
+          return nullptr;
+        }
+        return &unitIt->second;
+      };
+      for (llvm::BasicBlock &block : function) {
+        for (llvm::Instruction &inst : block) {
+          if (auto *call = llvm::dyn_cast<llvm::CallBase>(&inst)) {
+            std::optional<NativeRegisterPartialReadInfo> read =
+                parseNativeRegisterPartialRead(*call);
+            if (read) {
+              if (usableUnit(read->Global) == nullptr) {
+                continue;
+              }
+              llvm::APInt demand = valueDemand(call, valueDemands);
+              unsigned needed =
+                  demand.getBitWidth() == 0 ? 0 : demand.getActiveBits();
+              unsigned target = roundedWidth(needed);
+              if (target == 0 || target >= read->ReadWidth) {
+                continue;
+              }
+              plan.Reads.emplace(
+                  call, PartialWidthPlan::ReadEntry{read->ReadWidth, target});
+              continue;
+            }
+            std::optional<NativeRegisterPartialWriteInfo> write =
+                parseNativeRegisterPartialWrite(*call);
+            if (!write) {
+              continue;
+            }
+            if (usableUnit(write->Global) == nullptr) {
+              continue;
+            }
+            auto observedIt = observedWrites.find(&inst);
+            if (observedIt == observedWrites.end() ||
+                observedIt->second.getBitWidth() == 0) {
+              continue;
+            }
+            llvm::APInt observedInValue =
+                write->BitOffset == 0
+                    ? observedIt->second.zextOrTrunc(write->WriteWidth)
+                    : observedIt->second.lshr(write->BitOffset)
+                          .zextOrTrunc(write->WriteWidth);
+            unsigned target = roundedWidth(observedInValue.getActiveBits());
+            if (target == 0 || target >= write->WriteWidth) {
+              continue;
+            }
+            plan.Writes.emplace(
+                &inst, PartialWidthPlan::WriteEntry{write->WriteWidth, target});
+            continue;
+          }
+          auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst);
+          if (store == nullptr) {
+            continue;
+          }
+          RegisterAccess access = registerStore(*store, Units);
+          if (access.Unit == nullptr ||
+              usableUnit(access.Unit->Global) == nullptr) {
+            continue;
+          }
+          // 只处理整寄存器 store：值宽必须等于寄存器宽度，窄化只是把写入值里
+          // 没人观察的高位截掉，定义范围不变。
+          unsigned declared = valueBitWidth(store->getValueOperand());
+          if (declared == 0 || declared != registerBitWidth(*access.Unit)) {
+            continue;
+          }
+          auto observedIt = observedWrites.find(&inst);
+          if (observedIt == observedWrites.end() ||
+              observedIt->second.getBitWidth() == 0) {
+            continue;
+          }
+          unsigned target = roundedWidth(observedIt->second.getActiveBits());
+          if (target == 0 || target >= declared) {
+            continue;
+          }
+          plan.Writes.emplace(
+              &inst, PartialWidthPlan::WriteEntry{declared, target});
+        }
+      }
+      WidthPlans[&function] = std::move(plan);
+    }
+
     Demands[&function].EntryDemand = in[&function.getEntryBlock()];
     return additions;
   }
+
+
+uint64_t Analyzer::applyPartialWidthNarrowing() {
+  uint64_t changed = 0;
+  for (auto &[function, plan] : WidthPlans) {
+    (void)function;
+    for (auto &[call, entry] : plan.Reads) {
+      if (call->getParent() == nullptr) {
+        continue;
+      }
+      std::optional<NativeRegisterPartialReadInfo> read =
+          parseNativeRegisterPartialRead(*call);
+      if (!read || read->ReadWidth != entry.Declared) {
+        continue;
+      }
+      llvm::Module *module = call->getModule();
+      llvm::Type *narrowType =
+          llvm::IntegerType::get(call->getContext(), entry.Target);
+      llvm::Function *narrowRead = getOrInsertNativeRegisterPartialRead(
+          *module, read->Global->getType(), narrowType, read->FullWidth,
+          entry.Target);
+      llvm::IRBuilder<> builder(call);
+      llvm::Value *offset = builder.getInt64(read->BitOffset);
+      llvm::CallInst *narrow =
+          builder.CreateCall(narrowRead, {read->Global, offset});
+      if (llvm::MDNode *metadata = call->getMetadata("notdec.register.access")) {
+        narrow->setMetadata("notdec.register.access", metadata);
+      }
+      llvm::Value *extended = builder.CreateZExt(narrow, call->getType());
+      std::string name = call->getName().str();
+      call->replaceAllUsesWith(extended);
+      call->eraseFromParent();
+      if (!name.empty()) {
+        extended->setName(name);
+      }
+      ++changed;
+    }
+    for (auto &[inst, entry] : plan.Writes) {
+      if (inst->getParent() == nullptr) {
+        continue;
+      }
+      llvm::Value *value = nullptr;
+      if (auto *call = llvm::dyn_cast<llvm::CallBase>(inst)) {
+        std::optional<NativeRegisterPartialWriteInfo> write =
+            parseNativeRegisterPartialWrite(*call);
+        if (!write) {
+          continue;
+        }
+        value = write->Value;
+      } else if (auto *store = llvm::dyn_cast<llvm::StoreInst>(inst)) {
+        value = store->getValueOperand();
+      }
+      if (value == nullptr || !value->getType()->isIntegerTy()) {
+        continue;
+      }
+      unsigned width = value->getType()->getIntegerBitWidth();
+      unsigned target = std::min(entry.Target, width);
+      if (target == 0 || target >= width) {
+        continue;
+      }
+      llvm::IRBuilder<> builder(inst);
+      llvm::Type *targetType =
+          llvm::IntegerType::get(inst->getContext(), target);
+      llvm::Value *truncated = builder.CreateTrunc(value, targetType);
+      llvm::Value *extended = builder.CreateZExt(truncated, value->getType());
+      if (auto *call = llvm::dyn_cast<llvm::CallBase>(inst)) {
+        call->setArgOperand(1, extended);
+      } else if (auto *store = llvm::dyn_cast<llvm::StoreInst>(inst)) {
+        store->setOperand(0, extended);
+      } else {
+        continue;
+      }
+      ++changed;
+    }
+  }
+  WidthPlans.clear();
+  return changed;
+}
 
 } // namespace notdec::bin2llvm

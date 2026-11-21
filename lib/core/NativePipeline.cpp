@@ -280,6 +280,7 @@ bool runRegisterEliminationStage(const NativeStageConfig &Stage,
   Options.EnablePostRewriteInstCombine = Config.PostRewriteInstCombine;
   Options.EnableVarArgRecovery = Config.VarArgRecovery;
   Options.EnableValueDce = Config.ValueDce;
+  Options.NarrowPartialAccesses = Config.NarrowPartialAccesses;
   Options.AbiForAllFunctions = Config.AbiForAllFunctions;
   Options.ForcedExternalAbiFunctions = Context.ForcedExternalAbiFunctions;
   Options.ForcedInternalAbiFunctions = Context.ForcedInternalAbiFunctions;

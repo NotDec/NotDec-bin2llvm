@@ -32,6 +32,9 @@ struct NativeRegisterEliminationOptions {
   // 修掉之后仍有 callee-saved 返回槽上的差异）。要打开需要先把需求分析做成
   // 严格的上界，见 logs/20261120-01-native-demand-dce-plan.md。
   bool EnableValueDce = false;
+  // 需求定点之后把宽度物化进 IR（partial_read 收窄 + 寄存器写入值截断），
+  // 最后一遍 demand 只做寄存器层。见 logs/20261121-01-native-partial-width-ir-narrowing-plan.md。
+  bool NarrowPartialAccesses = false;
   // 是否要求所有函数都遵守外部 ABI（参数和返回都用 ABI 寄存器）。
   // 默认 false：本地链接、地址没被取的函数属于"接口可改"，参数和返回都可以用自定义
   // 约定（例如把 caller-saved 的 RCX/R8 也当返回通道）。某些编译配置下所有函数都遵守

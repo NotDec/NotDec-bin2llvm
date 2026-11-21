@@ -678,3 +678,62 @@ store。之后个别函数（hexx64 `FUN_5ae00` 一类"CF → 另一个寄存器
 回读转发版虽然只 +2、−35 clobber，但收益（−0.4% 指令）不值得引入任何回归，也一并
 回滚。当前代码树保留 P0 的提交 `af4e86d`，E 的代码不落地（实现思路和匹配器留在本节，
 P3 之后可直接复用）。
+
+# 实现记录：P3 宽度窄化 pass（opt-in）+ 最终 demand 改纯寄存器层
+
+## 结构
+
+- `NativeRegisterSummaryOptions::NarrowPartialAccesses`（默认 **false**）、
+  pipeline 选项 `register-elimination.narrow_partial_accesses`。
+- `Analyzer::run()`：
+  1. `runBottomUp()`；
+  2. `UseValueDemandLayer=true` 跑一遍带值层的 demand（沿用原来的两层定点，只是
+     现在它的产物是**宽度计划** `WidthPlans`，不再是最终 facts）；
+  3. `applyPartialWidthNarrowing()` 把计划物化进 IR：
+     - 读：`partial_read.iFULL.iW(@G, off)` → `partial_read.iFULL.iK(@G, off)` +
+       `zext`（K = 需求位宽向上取到 8/16/32/64，且 K < W）；
+     - 写：`partial_write.iFULL.iW(@G, v, off)` / 整寄存器 `store v` → 写值换成
+       `zext(trunc v to iK)`，**声明宽度/定义范围不动**（B'，避开"未写位旧值"证明）；
+  4. 有改动 → `Demands/DemandEdges` 清空、重跑 `runBottomUp()`（Effects/ReadEntry
+     依赖新的读宽度）；
+  5. `UseValueDemandLayer=false` 再跑一遍 demand：读按声明宽度记账、写按声明范围
+     擦除，**不再需要值层的"这次读要多少位" seed**，最后 facts 全部来自这一遍。
+- 单测（`tests/native_register_summary_test.cpp`）：
+  `testNarrowPartialAccessesNarrowsReadWidth`（i32 读只观察低字节 → i8 读 + zext）、
+  `testNarrowPartialAccessesNarrowsWriteValue`（整存值只观察低字节 → trunc+zext；
+  注意要把函数出口的 ABI 返回值需求用一个覆盖写挡掉，否则观察位永远满宽）、
+  `testNarrowPartialAccessesOffByDefault`。
+
+## 实测（hexx64 全量，同一输入）
+
+| 指标 | P0 基线（seed 版 demand）| P3 窄化 on | P3 窄化 off（只改 final demand 为寄存器层）|
+|---|---|---|---|
+| rewrites | — | 78,454 | 0 |
+| `unknown` | 509 | 511 | 511 |
+| 本地裸读 | 2204 | 2202 | 2204 |
+| clobber 占位 | 8603 | 8548 | 8603 |
+| 指令数 | 1,128,543 | 1,131,253 | 1,128,543 |
+| `read_entry` 寄存器数（final summary）| 17980 | 17948 | 17980 |
+| `demanded_returns` | 4625 | 4624 | 4643 |
+| 时间 | 548 s | 548 s | 551 s |
+| ctest | 19/19 | 19/19 | 19/19 |
+
+fortune：窄化 on 时 `rewrites=375`，unknown 0、裸读 0、clobber 0、facts 与基线完全一致，
+指令数 3519→3593（都是 zext/trunc 胶水）。
+
+## 结论与卡点
+
+1. **窄化本身是语义等价的**（读收窄 + zext、写值 trunc+zext 都保持定义范围），
+   hexx64/fortune 的 LLVM 22 verify 都通过，单测钉死了两个形态。
+2. 窄化把 `demanded_returns` 从 4643（纯寄存器层，偏保守）拉回 4624（seed 版是 4625），
+   说明"宽度写进 IR"确实能替代值层的一部分作用；但**还剩 2 个 unknown**
+   （`poison_call_argument` 176→178，集中在 `FUN_12a0b0` 一个函数），
+   以及 **+2,710 条指令 / +208 KB** 的 zext/trunc 胶水。
+3. 因此这个 pass **先 opt-in、默认关**（默认路径零变化），下一步：
+   - 把"整寄存器 `load @REG` 只观察低 N 位"也纳入计划（目前只处理 `partial_read`；
+     这正是 pre-summary peephole `rewriteLoad` 覆盖不全的部分，也是 P2 的内容），
+     很可能就是剩下 2 个 unknown 的来源；
+   - 窄化后再跑一遍种子 demand 收集第二轮计划（当前只跑一轮），看能否收敛到
+     `demanded_returns=4625` 且 unknown 回到 509；
+   - 两者都绿之后把默认打开、然后删掉 demand 里的值层（`computeValueDemands`
+     只留给窄化 pass），兑现"demand 不用维护读需要多少位"。

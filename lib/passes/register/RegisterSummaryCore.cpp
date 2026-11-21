@@ -31,7 +31,30 @@ NativeRegisterSummary Analyzer::run() {
       if (Options.PrintSummary && !Options.PruneDeadRegisterValues) {
         reportUnobservableInputs();
       }
-      runTopDownDemand();
+      if (Options.NarrowPartialAccesses) {
+        // 第一遍：带值层的两层定点，收集"读只要 N 位 / 写只有 N 位被观察"
+        // （WidthPlans），物化进 IR 后重算前向 summary。
+        UseValueDemandLayer = true;
+        runTopDownDemand();
+        const uint64_t narrowed = applyPartialWidthNarrowing();
+        if (narrowed != 0) {
+          if (Options.PrintSummary) {
+            llvm::errs() << "register partial width narrowing: rewrites="
+                         << narrowed << '\n';
+          }
+          Demands.clear();
+          DemandEdges.clear();
+          runBottomUp();
+        }
+        // 最后一遍 demand 只走寄存器层：宽度已经是 IR 的事实，不再需要值层
+        // 的"读需要多少位" seed 逻辑。
+        UseValueDemandLayer = false;
+        Demands.clear();
+        DemandEdges.clear();
+        runTopDownDemand();
+      } else {
+        runTopDownDemand();
+      }
       if (Options.PrintSummary && !Options.PruneDeadRegisterValues) {
         reportWriteObservations();
         reportDemandOrigins();

@@ -1269,11 +1269,197 @@ bool testImplicitCalleeSavedRestoreIsPreserved() {
 
 } // namespace
 
+
+unsigned countNarrowReadCalls(llvm::Function &function,
+                               llvm::GlobalVariable *global,
+                               uint64_t bitOffset, uint32_t readWidth) {
+  unsigned count = 0;
+  for (llvm::BasicBlock &block : function) {
+    for (llvm::Instruction &inst : block) {
+      auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+      if (call == nullptr) {
+        continue;
+      }
+      std::optional<notdec::bin2llvm::NativeRegisterPartialReadInfo> read =
+          notdec::bin2llvm::parseNativeRegisterPartialRead(*call);
+      if (read && read->Global == global && read->BitOffset == bitOffset &&
+          read->ReadWidth == readWidth) {
+        ++count;
+      }
+    }
+  }
+  return count;
+}
+
+bool testNarrowPartialAccessesNarrowsReadWidth() {
+  llvm::LLVMContext context;
+  llvm::Module module("summary-narrow-partial-read", context);
+  attachTestAbi(module);
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  auto *i8Type = llvm::Type::getInt8Ty(context);
+  auto *i32Type = llvm::Type::getInt32Ty(context);
+  auto *sink = new llvm::GlobalVariable(
+      module, i8Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "narrow_read_sink");
+  auto *type = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+  llvm::Function *function = llvm::Function::Create(
+      type, llvm::GlobalValue::ExternalLinkage, "narrow_read", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Function *partialRead =
+      notdec::bin2llvm::getOrInsertNativeRegisterPartialRead(
+          module, rax->getType(), i32Type, 64, 32);
+  llvm::Value *read = builder.CreateCall(
+      partialRead, {rax, llvm::ConstantInt::get(llvm::Type::getInt64Ty(context), 0)},
+      "read32");
+  builder.CreateStore(builder.CreateTrunc(read, i8Type), sink);
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeRegisterSummaryOptions options;
+  options.NarrowPartialAccesses = true;
+  (void)notdec::bin2llvm::runNativeRegisterSummary(module, options);
+  llvm::Function *rewritten = module.getFunction("narrow_read");
+  if (rewritten == nullptr) {
+    return expect(false, "narrow read function disappeared");
+  }
+  // 读收窄成 i8，低 8 位以外没人观察；宽读不该留下。
+  const bool narrowed =
+      countNarrowReadCalls(*rewritten, rax, 0, 8) == 1 &&
+      countNarrowReadCalls(*rewritten, rax, 0, 32) == 0;
+  // 收窄后的读要有 zext 胶水接回原宽度。
+  bool hasGlue = false;
+  for (llvm::BasicBlock &block : *rewritten) {
+    for (llvm::Instruction &inst : block) {
+      auto *zext = llvm::dyn_cast<llvm::ZExtInst>(&inst);
+      if (zext != nullptr && zext->getSrcTy()->isIntegerTy(8) &&
+          zext->getDestTy()->isIntegerTy(32)) {
+        hasGlue = true;
+      }
+    }
+  }
+  return expect(narrowed, "partial read was not narrowed to the observed byte") &&
+         expect(hasGlue, "narrowed read has no zero extension glue") &&
+         expect(!llvm::verifyModule(module, &llvm::errs()),
+                "module failed verifier after read narrowing");
+}
+
+bool testNarrowPartialAccessesNarrowsWriteValue() {
+  llvm::LLVMContext context;
+  llvm::Module module("summary-narrow-partial-write", context);
+  attachTestAbi(module);
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  auto *i8Type = llvm::Type::getInt8Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *source = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "narrow_write_source");
+  auto *sink = new llvm::GlobalVariable(
+      module, i8Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "narrow_write_sink");
+  auto *type = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+  llvm::Function *function = llvm::Function::Create(
+      type, llvm::GlobalValue::ExternalLinkage, "narrow_write", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Value *value = builder.CreateLoad(i64Type, source, "value64");
+  builder.CreateStore(value, rax);
+  llvm::Function *partialRead =
+      notdec::bin2llvm::getOrInsertNativeRegisterPartialRead(
+          module, rax->getType(), i8Type, 64, 8);
+  llvm::Value *read = builder.CreateCall(
+      partialRead,
+      {rax, llvm::ConstantInt::get(llvm::Type::getInt64Ty(context), 0)},
+      "read8");
+  builder.CreateStore(read, sink);
+  // 函数出口的 RAX 是 ABI 返回值，默认满宽被需求；先用一个覆盖写把出口需求
+  // 挡掉，否则第一个 store 的观察位永远是满宽。
+  builder.CreateStore(llvm::ConstantInt::get(i64Type, 0), rax);
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeRegisterSummaryOptions options;
+  options.NarrowPartialAccesses = true;
+  (void)notdec::bin2llvm::runNativeRegisterSummary(module, options);
+  if (::getenv("NOTDEC_DUMP_TEST_IR") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+  llvm::Function *rewritten = module.getFunction("narrow_write");
+  if (rewritten == nullptr) {
+    return expect(false, "narrow write function disappeared");
+  }
+  // 写值收窄成 trunc+zext：整寄存器 store 还在，但写入值只保留低 8 位，
+  // 高位按 0 扩展（定义范围不变）。
+  llvm::StoreInst *registerStore = nullptr;
+  for (llvm::BasicBlock &block : *rewritten) {
+    for (llvm::Instruction &inst : block) {
+      auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst);
+      if (store != nullptr && registerStore == nullptr &&
+          store->getPointerOperand()->stripPointerCasts() == rax) {
+        registerStore = store;
+      }
+    }
+  }
+  bool narrowedValue = false;
+  if (registerStore != nullptr) {
+    auto *zext = llvm::dyn_cast<llvm::ZExtInst>(registerStore->getValueOperand());
+    auto *trunc = zext == nullptr ? nullptr
+                                  : llvm::dyn_cast<llvm::TruncInst>(zext->getOperand(0));
+    narrowedValue = zext != nullptr && trunc != nullptr &&
+                    trunc->getSrcTy() == i64Type &&
+                    trunc->getDestTy() == i8Type && zext->getDestTy() == i64Type;
+  }
+  return expect(registerStore != nullptr,
+                "write narrowing dropped the whole register store") &&
+         expect(narrowedValue,
+                "register store value was not truncated to the observed byte") &&
+         expect(!llvm::verifyModule(module, &llvm::errs()),
+                "module failed verifier after write narrowing");
+}
+
+bool testNarrowPartialAccessesOffByDefault() {
+  llvm::LLVMContext context;
+  llvm::Module module("summary-narrow-partial-default", context);
+  attachTestAbi(module);
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  auto *i8Type = llvm::Type::getInt8Ty(context);
+  auto *i32Type = llvm::Type::getInt32Ty(context);
+  auto *sink = new llvm::GlobalVariable(
+      module, i8Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "narrow_default_sink");
+  auto *type = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+  llvm::Function *function = llvm::Function::Create(
+      type, llvm::GlobalValue::ExternalLinkage, "narrow_default", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Function *partialRead =
+      notdec::bin2llvm::getOrInsertNativeRegisterPartialRead(
+          module, rax->getType(), i32Type, 64, 32);
+  llvm::Value *read = builder.CreateCall(
+      partialRead,
+      {rax, llvm::ConstantInt::get(llvm::Type::getInt64Ty(context), 0)},
+      "read32");
+  builder.CreateStore(builder.CreateTrunc(read, i8Type), sink);
+  builder.CreateRetVoid();
+
+  (void)notdec::bin2llvm::runNativeRegisterSummary(module);
+  llvm::Function *rewritten = module.getFunction("narrow_default");
+  return expect(rewritten != nullptr, "default narrow function disappeared") &&
+         expect(countNarrowReadCalls(*rewritten, rax, 0, 32) == 1,
+                "default summary narrowed partial reads without opting in") &&
+         expect(!llvm::verifyModule(module, &llvm::errs()),
+                "module failed verifier after default narrow test");
+}
+
 int main() {
   bool ok = true;
   ok &= testKilledReadDoesNotBecomeInput();
   ok &= testPartialWriteDoesNotReadEntryByItself();
   ok &= testPartialWriteBitwiseReadEntry();
+  ok &= testNarrowPartialAccessesNarrowsReadWidth();
+  ok &= testNarrowPartialAccessesNarrowsWriteValue();
+  ok &= testNarrowPartialAccessesOffByDefault();
   ok &= testPartialReadReadsEntry();
   ok &= testKnownVarArgExternalKeepsFullInputDemand();
   ok &= testUnknownExternalNoInputsDoesNotReadAbiArguments();

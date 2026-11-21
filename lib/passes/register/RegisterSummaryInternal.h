@@ -331,6 +331,22 @@ bool isIgnored(const RegisterUnit &unit,
 // 给常量，需求侧也据此跳过（见 RegisterEliminationModel.cpp 的实现注释）。
 bool isAbiBoundaryZeroRegister(llvm::StringRef name);
 
+// 需求定点收敛后物化到 IR 的宽度计划（result/value 坐标，已按受支持宽度取整）。
+// Reads: partial_read 调用 → 收窄后的读宽度；Writes: 寄存器写（partial_write 调用
+// 或整寄存器 store）→ 写入值里真正被观察到的低位数（0 = 不参与值窄化）。
+struct PartialWidthPlan {
+  struct ReadEntry {
+    unsigned Declared = 0;
+    unsigned Target = 0;
+  };
+  struct WriteEntry {
+    unsigned Declared = 0;
+    unsigned Target = 0;
+  };
+  std::map<llvm::CallBase *, ReadEntry> Reads;
+  std::map<llvm::Instruction *, WriteEntry> Writes;
+};
+
 class Analyzer {
 public:
   Analyzer(llvm::Module &module, NativeRegisterSummaryOptions options);
@@ -509,6 +525,17 @@ public:
   std::map<llvm::Function *, RegisterDemand>
   analyzeCallerDemand(llvm::Function &function);
 
+  // true = 当前这遍 demand 用值层（读掩码 + 写观察位 seed 的两层定点，供宽度
+  // 窄化收集计划）；false = 纯寄存器层（读按声明宽度、写按声明范围擦除）。
+  bool UseValueDemandLayer = true;
+
+  // 每个函数的宽度计划。analyzeCallerDemand 每次覆盖该函数的表，外层 worklist
+  // 排空时留下的就是定点解。
+  std::map<llvm::Function *, PartialWidthPlan> WidthPlans;
+
+  // 把 WidthPlans 物化进 IR（读收窄 + 写值截断），返回改动条数。
+  uint64_t applyPartialWidthNarrowing();
+
   // 块级寄存器后向走查。observedWrites 非空时额外记录每个寄存器写指令在
   // "该写之后"仍被读的位（寄存器坐标）：写覆盖的位里只有这些位需要写入值，
   // 这就是反馈给值层初始需求的按位活跃信息。store 记录整寄存器、partial_write
@@ -516,7 +543,7 @@ public:
   RegisterDemand
   liveBeforeBlock(llvm::BasicBlock &block, RegisterDemand live,
                   std::map<llvm::Function *, RegisterDemand> &additions,
-                  const std::map<llvm::Value *, llvm::APInt> &valueDemands,
+                  const std::map<llvm::Value *, llvm::APInt> *valueDemands,
                   std::map<llvm::Instruction *, llvm::APInt> *observedWrites);
 
   void applyBackwardCallDemand(

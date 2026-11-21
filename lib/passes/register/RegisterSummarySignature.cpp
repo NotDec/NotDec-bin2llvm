@@ -19,7 +19,7 @@ bool traceDemandFor(const std::string &registerName) {
 RegisterDemand
   Analyzer::liveBeforeBlock(llvm::BasicBlock &block, RegisterDemand live,
                   std::map<llvm::Function *, RegisterDemand> &additions,
-                  const std::map<llvm::Value *, llvm::APInt> &valueDemands,
+                  const std::map<llvm::Value *, llvm::APInt> *valueDemands,
                   std::map<llvm::Instruction *, llvm::APInt> *observedWrites) {
     for (llvm::Instruction &inst : llvm::reverse(block)) {
       if (auto *call = llvm::dyn_cast<llvm::CallBase>(&inst)) {
@@ -31,7 +31,12 @@ RegisterDemand
             // 需求要放到 partial->BitOffset 处。少了这个移位，读 DH（offset=8）
             // 会把需求记到 DL 上，调用点之后真正被读的位永远进不了 callee 的
             // ExitDemand，签名就不给返回槽 → call_effect_mixed unknown。
-            llvm::APInt mask = valueDemand(call, valueDemands);
+            // valueDemands == nullptr：纯寄存器层，读按声明宽度整段记账（宽度
+            // 已经是窄化 pass 物化过的真实宽度，不再需要值层的"读需要多少位"）。
+            llvm::APInt mask =
+                valueDemands != nullptr
+                    ? valueDemand(call, *valueDemands)
+                    : llvm::APInt::getAllOnes(partial->ReadWidth);
             if (partial->BitOffset != 0 && mask.getBitWidth() != 0) {
               mask = mask.zext(mask.getBitWidth() + partial->BitOffset)
                          .shl(partial->BitOffset);
@@ -122,7 +127,10 @@ RegisterDemand
         if (access.Unit != nullptr && !isIgnored(*access.Unit, Options) &&
             !isAbiBoundaryZeroRegister(access.Unit->Name)) {
           addDemand(live, access.Unit->Global,
-                      valueDemand(load, valueDemands));
+                    valueDemands != nullptr
+                        ? valueDemand(load, *valueDemands)
+                        : llvm::APInt::getAllOnes(
+                              registerBitWidth(*access.Unit)));
         }
       }
     }
