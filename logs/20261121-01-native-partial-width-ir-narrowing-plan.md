@@ -1053,3 +1053,17 @@ B 落地后这个动机基本消失：
   §8.5（DF/x87/>64 位跳过）已完成；§8.6 里"手抽 asm 对照"和"Bench2 六 target 回归"未做。
 - 单测 6 个：读窄化、写值窄化（B'，R10）、默认关闭（summary API）、B 改声明宽度、
   出口需求、地址链；外加 P0 的窄返回槽与链式 poison 聚合两个。
+
+### 最终默认配置的 hexx64 全量数字（无 --config，纯默认）
+
+```
+register partial width narrowing: rewrites=79737
+notdec.unknown remaining: total=511
+local_register_reads=2201  clobber_placeholders=8623
+instructions=1,128,733  IR=86,228,702 B  time=554 s  verify=ok
+```
+
+对比基线（509 / 2204 / 8603 / 1,128,543 / 86,161,189 / 548 s）：
+unknown +2、裸读 −3、clobber +20、指令 +190、IR +0.08%、时间 +1.1%，
+read_entry 位总量 7,744 → 5,360（−31%）、exit_demand 5,782 → 5,144（−11%）、
+3,800+ 个函数的位级 facts 变窄。
