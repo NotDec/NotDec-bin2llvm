@@ -1348,7 +1348,7 @@ bool testNarrowPartialAccessesNarrowsWriteValue() {
   llvm::LLVMContext context;
   llvm::Module module("summary-narrow-partial-write", context);
   attachTestAbi(module);
-  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  llvm::GlobalVariable *r10 = createRegisterGlobal(module, "R10");
   auto *i8Type = llvm::Type::getInt8Ty(context);
   auto *i64Type = llvm::Type::getInt64Ty(context);
   auto *source = new llvm::GlobalVariable(
@@ -1364,18 +1364,18 @@ bool testNarrowPartialAccessesNarrowsWriteValue() {
       llvm::BasicBlock::Create(context, "entry", function);
   llvm::IRBuilder<> builder(entry);
   llvm::Value *value = builder.CreateLoad(i64Type, source, "value64");
-  builder.CreateStore(value, rax);
+  builder.CreateStore(value, r10);
   llvm::Function *partialRead =
       notdec::bin2llvm::getOrInsertNativeRegisterPartialRead(
-          module, rax->getType(), i8Type, 64, 8);
+          module, r10->getType(), i8Type, 64, 8);
   llvm::Value *read = builder.CreateCall(
       partialRead,
-      {rax, llvm::ConstantInt::get(llvm::Type::getInt64Ty(context), 0)},
+      {r10, llvm::ConstantInt::get(llvm::Type::getInt64Ty(context), 0)},
       "read8");
   builder.CreateStore(read, sink);
   // 函数出口的 RAX 是 ABI 返回值，默认满宽被需求；先用一个覆盖写把出口需求
   // 挡掉，否则第一个 store 的观察位永远是满宽。
-  builder.CreateStore(llvm::ConstantInt::get(i64Type, 0), rax);
+  builder.CreateStore(llvm::ConstantInt::get(i64Type, 0), r10);
   builder.CreateRetVoid();
 
   notdec::bin2llvm::NativeRegisterSummaryOptions options;
@@ -1395,7 +1395,7 @@ bool testNarrowPartialAccessesNarrowsWriteValue() {
     for (llvm::Instruction &inst : block) {
       auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst);
       if (store != nullptr && registerStore == nullptr &&
-          store->getPointerOperand()->stripPointerCasts() == rax) {
+          store->getPointerOperand()->stripPointerCasts() == r10) {
         registerStore = store;
       }
     }
@@ -1417,6 +1417,66 @@ bool testNarrowPartialAccessesNarrowsWriteValue() {
                 "module failed verifier after write narrowing");
 }
 
+
+
+// §8.1：出口需求（返回槽/callee-saved 透传）要的位不能被写窄化清零。
+bool testNarrowPartialAccessesKeepsExitDemandWide() {
+  llvm::LLVMContext context;
+  llvm::Module module("summary-narrow-exit-demand", context);
+  attachTestAbi(module);
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  auto *i8Type = llvm::Type::getInt8Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *source = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "exit_demand_source");
+  auto *sink = new llvm::GlobalVariable(
+      module, i8Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "exit_demand_sink");
+  auto *type = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+  llvm::Function *function = llvm::Function::Create(
+      type, llvm::GlobalValue::ExternalLinkage, "narrow_exit_demand", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Value *value = builder.CreateLoad(i64Type, source, "value64");
+  builder.CreateStore(value, rax);
+  // 函数内只观察低字节，但 RAX 是 ABI 返回值：出口要整条 64 位。
+  llvm::Function *partialRead =
+      notdec::bin2llvm::getOrInsertNativeRegisterPartialRead(
+          module, rax->getType(), i8Type, 64, 8);
+  llvm::Value *read = builder.CreateCall(
+      partialRead,
+      {rax, llvm::ConstantInt::get(llvm::Type::getInt64Ty(context), 0)},
+      "read8");
+  builder.CreateStore(read, sink);
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeRegisterSummaryOptions options;
+  options.NarrowPartialAccesses = true;
+  (void)notdec::bin2llvm::runNativeRegisterSummary(module, options);
+  llvm::Function *rewritten = module.getFunction("narrow_exit_demand");
+  if (rewritten == nullptr) {
+    return expect(false, "exit demand function disappeared");
+  }
+  llvm::StoreInst *registerStore = nullptr;
+  for (llvm::BasicBlock &block : *rewritten) {
+    for (llvm::Instruction &inst : block) {
+      auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst);
+      if (store != nullptr && registerStore == nullptr &&
+          store->getPointerOperand()->stripPointerCasts() == rax) {
+        registerStore = store;
+      }
+    }
+  }
+  // 写入值必须保持原样（不能被 trunc+zext 截成低 8 位）。
+  const bool keptWide = registerStore != nullptr &&
+                        registerStore->getValueOperand() == value;
+  return expect(keptWide,
+                "register store feeding the ABI return value was narrowed") &&
+         expect(!llvm::verifyModule(module, &llvm::errs()),
+                "module failed verifier after exit demand test");
+}
 
 // §8.3：喂地址的寄存器值必须满宽需求，不能被"窄观察"带到窄化。
 bool testNarrowPartialAccessesKeepsAddressChainWide() {

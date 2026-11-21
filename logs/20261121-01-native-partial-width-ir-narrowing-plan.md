@@ -918,3 +918,47 @@ base/下标、`inttoptr` 的源都不进需求图（plan §4 第 4 条早就记�
 下一步（仍未做）：把 `load`/`GEP`/`inttoptr` 之外的地址消费者也补齐
 （`ptrtoint`、`select`/`phi` 混合指针、`llvm.*` 内存 intrinsics），并把
 "地址链上的值禁止窄化"作为窄化 pass 的显式断言/单测。
+
+## §8.1 审计：写窄化必须避开出口需求（返回槽 / callee-saved 透传）
+
+写窄化（B'）用 `observedWrites`（函数内 liveness）当上界，但**出口需求是函数外的
+读者**：调用点读返回槽（`ExitDemand`）、callee-saved 寄存器的"原样保留"语义，这些
+都不出现在函数内的 live 里。只按函数内观察位清零，会把真正要返回的高位清掉。
+
+修法：计划写窄化时把 `ExitDemand` 并进目标宽度（`max(观察位, 出口需求位)`），
+出口要的位一律保持原值。单测：
+
+- `testNarrowPartialAccessesKeepsExitDemandWide`：写入值只被函数内读低字节、
+  但寄存器是 ABI 返回值 → store 的值必须保持原样（不能被 trunc+zext）；
+- `testNarrowPartialAccessesNarrowsWriteValue` 改用 R10（非 ABI 输出，避免根函数的
+  `seedAbiReturns` 把出口需求塞满导致永远不窄化）。
+
+实测（默认开）：
+
+| target | rewrites | unknown | 裸读 | clobber | 时间 |
+|---|---|---|---|---|---|
+| fortune | 391 → **403**（读 54 / load 30 / 写 319）| 0 → 0 | 0 → 0 | 0 → 0 | — |
+| memcached | 6,910 → **6,131** | 4 → 4 | 11 → 11 | 347 → 347 | 15.3 s |
+| hexx64 | 76,760 → **80,027** | 511 → 511 | 2202 → 2202 | 8549 → 8549 | 570 s |
+
+rewrites 变多的原因是**两个方向的**：
+- 挡：函数内观察位和出口需求冲突时（例如只观察低字节、但返回槽要 [8,32)），
+  以前会按低字节清零 → 现在按 `max(观察位, 出口需求位)` 取整，冲突站点直接跳过
+  （memcached 上 779 条写窄化被挡住，这些原本会把返回值/保留值的高位清零，
+  是真实缺陷）；
+- 放：函数内完全没观察、但出口要几位的写（`observed == 0`、`ExitDemand != 0`），
+  以前 `target == 0` 直接跳过，现在按出口宽度 `trunc+zext` —— 这是安全的收益
+  （出口要的位保留、其余清零），hexx64 上 +3,267 条主要是这类。
+unknown / 裸读 / clobber 三项在三个 target 上都没有变化。
+
+### §8 清单状态
+
+| 条目 | 状态 |
+|---|---|
+| §8.1 noreturn 实参入口需求 | 已修（`20261120-01`） |
+| §8.1 callee-saved / 返回槽 | **本轮修**：写窄化并入 ExitDemand |
+| §8.2 值层 seed 完整性（ret/分支/实参/非寄存器 store/指针/GEP/select/icmp/移位/除法）| 部分：ret/分支/switch/实参/store 值/select/icmp/移位已有；**指针/GEP 本轮补**；除法/取模、extractvalue 待补 |
+| §8.3 地址链满宽 | **本轮修**：`seedAddress` + 单测 |
+| §8.4 不用 poison 表达未观察位 | 满足：B' 用 0（trunc+zext） |
+| §8.5 ABI 边界规则 | DF / x87 栈 / >64 位寄存器显式跳过 |
+| §8.6 验证手段 | LLVM 22 verify ✓、fortune 19/19 ✓、hexx64/memcached A/B ✓、单测 5 个（读窄化 / 写值窄化 / 默认关 / 返回出口 / 地址链）；手抽 asm 对照与 Bench2 六 target 未做 |

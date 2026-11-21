@@ -642,7 +642,22 @@ std::map<llvm::Function *, RegisterDemand>
                     ? observedIt->second.zextOrTrunc(write->WriteWidth)
                     : observedIt->second.lshr(write->BitOffset)
                           .zextOrTrunc(write->WriteWidth);
-            unsigned target = roundedWidth(observedInValue.getActiveBits());
+            // 出口需求要的位不能被写窄化清零：返回槽/callee-saved 透传是
+            // "函数外"的读者，函数内 liveness 看不到（plan §8.1）。
+            llvm::APInt exitDemand =
+                demandFor(Demands[&function].ExitDemand, write->Global);
+            llvm::APInt exitInValue;
+            if (exitDemand.getBitWidth() != 0) {
+              exitInValue =
+                  write->BitOffset == 0
+                      ? exitDemand.zextOrTrunc(write->WriteWidth)
+                      : exitDemand.lshr(write->BitOffset)
+                            .zextOrTrunc(write->WriteWidth);
+            }
+            unsigned target = roundedWidth(std::max(
+                observedInValue.getActiveBits(),
+                exitInValue.getBitWidth() == 0 ? 0u
+                                               : exitInValue.getActiveBits()));
             if (target == 0 || target >= write->WriteWidth) {
               continue;
             }
@@ -693,7 +708,13 @@ std::map<llvm::Function *, RegisterDemand>
               observedIt->second.getBitWidth() == 0) {
             continue;
           }
-          unsigned target = roundedWidth(observedIt->second.getActiveBits());
+          // 整寄存器 store：出口需求的位同样不能被清零。
+          llvm::APInt exitDemand = demandFor(
+              Demands[&function].ExitDemand, access.Unit->Global);
+          unsigned requiredBits =
+              exitDemand.getBitWidth() == 0 ? 0u : exitDemand.getActiveBits();
+          unsigned target = roundedWidth(
+              std::max(observedIt->second.getActiveBits(), requiredBits));
           if (target == 0 || target >= declared) {
             continue;
           }
@@ -711,6 +732,9 @@ std::map<llvm::Function *, RegisterDemand>
 
 uint64_t Analyzer::applyPartialWidthNarrowing() {
   uint64_t changed = 0;
+  uint64_t readChanges = 0;
+  uint64_t loadChanges = 0;
+  uint64_t writeChanges = 0;
   for (auto &[function, plan] : WidthPlans) {
     (void)function;
     for (auto &[call, entry] : plan.Reads) {
@@ -743,6 +767,7 @@ uint64_t Analyzer::applyPartialWidthNarrowing() {
         extended->setName(name);
       }
       ++changed;
+      ++readChanges;
     }
     for (auto &[load, entry] : plan.Loads) {
       if (load->getParent() == nullptr) {
@@ -772,6 +797,7 @@ uint64_t Analyzer::applyPartialWidthNarrowing() {
         extended->setName(name);
       }
       ++changed;
+      ++loadChanges;
     }
     if (!Options.NarrowPartialWriteValues) {
       continue;
@@ -812,7 +838,13 @@ uint64_t Analyzer::applyPartialWidthNarrowing() {
         continue;
       }
       ++changed;
+      ++writeChanges;
     }
+  }
+  if (::getenv("NOTDEC_NARROW_BREAKDOWN") != nullptr) {
+    llvm::errs() << "NARROWBREAKDOWN reads=" << readChanges
+                 << " loads=" << loadChanges << " writes=" << writeChanges
+                 << '\n';
   }
   WidthPlans.clear();
   return changed;
