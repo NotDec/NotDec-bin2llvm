@@ -1030,3 +1030,26 @@ fortune / memcached 上 B 与 B' 的 unknown / 裸读 / clobber 完全一致，m
 
 至此写侧也满足用户最初的要求："partial_write 保持/改成声明的真实宽度，IR 自己表达宽度"，
 `narrow_declared_write_width` 默认 true（关掉可回 B' 做对比）。
+
+## P5：拆分（C）评估——暂不做，理由
+
+C 的动机是"写变窄后未写位的旧值可能没人读，把低 N 位和高位拆成两个值分别分析"。
+B 落地后这个动机基本消失：
+- 写侧：B 只在 `observed ∩ ExitDemand` 为空的位上改声明宽度，未写位**没有任何读者**
+  这一点已经由 §8.1 的守卫保证，不需要再拆出来单独分析；
+- 读侧：读窄化已经把声明宽度改成真实宽度，剩下的"高位没人读"由 range 计划处理；
+- 真要拆，收益是"让 range 计划里少一个 [0,32) 段"，但这部分已经被 B 的写范围变小
+  吃掉（hexx64 指令 −2,740、IR −200 KB）。
+所以 C 只在出现"同一个寄存器同一位置既要窄写、又有人读高位旧值"的真实反例时再做。
+
+## 收尾状态（本 plan 的实现部分）
+
+- 默认路径：`narrow_partial_accesses = true`、`narrow_declared_write_width = true`、
+  `narrow_partial_write_values = true`（B' 只用于整寄存器 store）。
+- demand：最终 facts 走纯寄存器层；值层（`computeValueDemands` + observedWrites 反馈）
+  只服务窄化计划，`liveBeforeBlock` 的 `valueDemands == nullptr` 分支不再看值层掩码。
+- 审计：§8.1（noreturn 已修 + 出口需求并入写窄化）、§8.2（补地址链/GEP/inttoptr、
+  shl/ashr/除法取模）、§8.3（地址满宽）、§8.4（B/B' 用 0 不用 poison）、
+  §8.5（DF/x87/>64 位跳过）已完成；§8.6 里"手抽 asm 对照"和"Bench2 六 target 回归"未做。
+- 单测 6 个：读窄化、写值窄化（B'，R10）、默认关闭（summary API）、B 改声明宽度、
+  出口需求、地址链；外加 P0 的窄返回槽与链式 poison 聚合两个。
