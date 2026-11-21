@@ -226,6 +226,24 @@ llvm::Value *extractReturnRange(llvm::IRBuilder<> &builder,
       slotValue = builder.CreateExtractValue(&call, {index},
                                              slot.Unit->Name + ".ret_slot");
     }
+    // 整数槽的值本身就是 slot 窗口 [OffsetBits, OffsetBits+SizeBits) 的位
+    // （callee 侧 buildReturnValue 直接塞 range 值，参数侧
+    // integerEntrySlotReplacement 也按 offset - slot.OffsetBits 取），所以
+    // 在槽里取 range 时用相对偏移，不能先当成整寄存器坐标再按绝对偏移切。
+    if (slot.Kind == NativeSignatureSlotKind::IntegerRegister &&
+        slotValue->getType()->isIntegerTy()) {
+      unsigned slotBits = slotValue->getType()->getIntegerBitWidth();
+      uint64_t relative = range.BitOffset - slot.OffsetBits;
+      if (relative + range.BitWidth > slotBits) {
+        return nullptr;
+      }
+      if (relative == 0 && range.BitWidth == slotBits) {
+        return slotValue;
+      }
+      return createValueRangeExtract(builder, slotValue, range.BitWidth,
+                                     relative,
+                                     slot.Unit->Name + ".ret_range");
+    }
     llvm::Value *registerValue =
         castSlotValueToRegister(builder, slotValue, slot);
     if (registerValue == nullptr ||
@@ -334,9 +352,12 @@ llvm::Value *castSlotValueToRegister(llvm::IRBuilder<> &builder,
     if (value->getType() == registerType) {
       return value;
     }
-    if (value->getType()->isIntegerTy() && registerType->isIntegerTy()) {
-      unsigned srcBits = value->getType()->getIntegerBitWidth();
-      unsigned dstBits = registerType->getIntegerBitWidth();
+    if (!value->getType()->isIntegerTy() || !registerType->isIntegerTy()) {
+      return nullptr;
+    }
+    unsigned srcBits = value->getType()->getIntegerBitWidth();
+    unsigned dstBits = registerType->getIntegerBitWidth();
+    if (slot.OffsetBits == 0) {
       if (srcBits < dstBits) {
         return builder.CreateZExt(value, registerType,
                                   slot.Unit->Name + ".ret_zext");
@@ -345,8 +366,17 @@ llvm::Value *castSlotValueToRegister(llvm::IRBuilder<> &builder,
         return builder.CreateTrunc(value, registerType,
                                    slot.Unit->Name + ".ret_trunc");
       }
+      return value;
     }
-    return nullptr;
+    // 非零偏移的整数槽：槽值只覆盖 [OffsetBits, OffsetBits+srcBits)，重建整
+    // 寄存器时要把它放回原位（和浮点槽 createValueRangeInsert 的约定一致）。
+    if (slot.OffsetBits + srcBits > dstBits) {
+      return nullptr;
+    }
+    llvm::Value *zero = llvm::ConstantInt::get(registerType, 0);
+    return createValueRangeInsert(builder, zero, value, srcBits,
+                                  slot.OffsetBits,
+                                  slot.Unit->Name + ".ret_insert");
   }
 
   if (!registerType->isIntegerTy()) {

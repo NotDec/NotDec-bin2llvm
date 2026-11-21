@@ -5957,6 +5957,84 @@ bool testFinalCleanupReplacesPoisonReturnValue() {
          verifyOk(module, "module failed verifier after poison return test");
 }
 
+bool testFinalCleanupFillsOnlyUncoveredPoisonAggregateFields() {
+  llvm::LLVMContext context;
+  llvm::Module module("final-cleanup-poison-aggregate-chain", context);
+  attachTestAbi(module);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  // 用 load 出来的非常量，避免 IRBuilder 把 insertvalue 折成 ConstantStruct。
+  auto *source = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "poison_aggregate_source");
+  auto countUnknownCalls = [](const llvm::Function &function) {
+    unsigned count = 0;
+    for (const llvm::Instruction &inst : llvm::instructions(function)) {
+      auto *call = llvm::dyn_cast<llvm::CallInst>(&inst);
+      if (call == nullptr || call->getCalledFunction() == nullptr) {
+        continue;
+      }
+      if (call->getCalledFunction()->getName().starts_with(
+              "notdec.unknown.")) {
+        ++count;
+      }
+    }
+    return count;
+  };
+
+  // 整条链覆盖两个字段：poison 基座不会被观察到，不该补 unknown。
+  auto *fullType = llvm::StructType::get(context, {i64Type, i64Type});
+  llvm::Function *full = llvm::Function::Create(
+      llvm::FunctionType::get(fullType, {}, false),
+      llvm::GlobalValue::ExternalLinkage, "poison_aggregate_full", module);
+  {
+    llvm::BasicBlock *entry = llvm::BasicBlock::Create(context, "entry", full);
+    llvm::IRBuilder<> builder(entry);
+    llvm::Value *value = builder.CreateLoad(i64Type, source, "value");
+    llvm::Value *first = builder.CreateInsertValue(
+        llvm::PoisonValue::get(fullType), value, {0});
+    llvm::Value *second = builder.CreateInsertValue(
+        first, builder.CreateAdd(value, llvm::ConstantInt::get(i64Type, 1)),
+        {1});
+    builder.CreateRet(second);
+  }
+
+  // 只覆盖中间字段：另外两个字段要补 unknown。
+  auto *partialType =
+      llvm::StructType::get(context, {i64Type, i64Type, i64Type});
+  llvm::Function *partial = llvm::Function::Create(
+      llvm::FunctionType::get(partialType, {}, false),
+      llvm::GlobalValue::ExternalLinkage, "poison_aggregate_partial", module);
+  {
+    llvm::BasicBlock *entry =
+        llvm::BasicBlock::Create(context, "entry", partial);
+    llvm::IRBuilder<> builder(entry);
+    llvm::Value *value = builder.CreateLoad(i64Type, source, "value");
+    llvm::Value *only = builder.CreateInsertValue(
+        llvm::PoisonValue::get(partialType), value, {1});
+    builder.CreateRet(only);
+  }
+
+  auto cleanup = notdec::bin2llvm::runNativeRegisterFinalCleanup(module);
+  bool fullHasPoison = false;
+  for (llvm::Instruction &inst : llvm::instructions(*full)) {
+    for (llvm::Value *operand : inst.operands()) {
+      if (llvm::isa<llvm::PoisonValue>(operand)) {
+        fullHasPoison = true;
+      }
+    }
+  }
+  return expect(cleanup.PoisonAggregateBasesReplaced == 2,
+                "final cleanup did not visit both poison aggregate bases") &&
+         expect(countUnknownCalls(*full) == 0,
+                "fully covered poison aggregate chain created dead unknowns") &&
+         expect(!fullHasPoison,
+                "fully covered poison aggregate chain kept a poison base") &&
+         expect(countUnknownCalls(*partial) == 2,
+                "partially covered poison aggregate did not fill both fields") &&
+         verifyOk(module,
+                  "module failed verifier after poison aggregate chain test");
+}
+
 bool testFinalCleanupReplacesPoisonBranchCondition() {
   llvm::LLVMContext context;
   llvm::Module module("summary-ssa-final-cleanup-poison-condition", context);
@@ -7099,6 +7177,7 @@ int main() {
   ok &= testFinalCleanupKeepsMetadataWhenRegisterAccessRemains();
   ok &= testFinalCleanupReplacesPoisonBranchCondition();
   ok &= testFinalCleanupReplacesPoisonReturnValue();
+  ok &= testFinalCleanupFillsOnlyUncoveredPoisonAggregateFields();
   ok &= testFinalCleanupCountsPartialWriteResidue();
   ok &= testFinalCleanupCountsPartialReadResidue();
   ok &= testFinalCleanupDropsDeadPartialReadsAfterValueRangeLowering();

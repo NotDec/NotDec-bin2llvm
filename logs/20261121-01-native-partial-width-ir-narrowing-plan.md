@@ -553,3 +553,73 @@ build/bin/notdec-native-llvm /path/to/pre-re.ll --all-confirmed \
   等 liveness 审计通过再上。
 - 下一步实现顺序：P1（E，独立收益、低风险）→ P2（局部读窄化收敛）→ P3（把窄化循环
   接进 register-elimination 并删 seed 逻辑）→ P4（审计后再评估 B/C）。
+
+---
+
+# 实现记录：P0 窄返回槽坐标系（阻塞项）
+
+> 用户确认按推荐顺序落地："对，按照推荐的顺序做吧，启动一个goal"。
+
+## P0.1 问题与复现
+
+`tests/native_register_peephole_test.cpp` 新增
+`testNarrowReturnSlotKeepsRangeCoordinates`：
+
+- callee（internal）：`partial_write.i64.i24(@RAX, i24 0x123456, 8)` 后返回；
+- caller：调用后读 `partial_read.i64.i24(@RAX, 8)`，`zext` 到 i64 存到 `@sink`；
+- 调用方的读会进入 narrow return slot 路径（`exit_demand_mask=0xFFFFFF00` →
+  返回槽 `i24 @ offset 8`）。
+
+修复前产物：
+
+```llvm
+%0 = call i24 @slot_callee()
+%RAX.ret_zext = zext i24 %0 to i64
+%RAX.ret_range = call i24 @notdec.reg.extract.i64.i24(i64 %RAX.ret_zext, i64 8)
+%1 = zext i24 %RAX.ret_range to i64
+store i64 %1, ptr @sink
+```
+
+槽值本身就是 `[8,32)` 的 24 位，却又按寄存器绝对坐标切了一次 `[8,32)` →
+低位丢 8 位。单测因此失败。
+
+## P0.2 根因与修复
+
+坐标系约定不统一（参数侧 `integerEntrySlotReplacement` 用 `offset - slot.OffsetBits`，
+浮点槽用 `createValueRangeInsert(..., OffsetBits)`，只有整数返回槽把槽值当整寄存器）：
+
+| 位置 | 修复 |
+|---|---|
+| `RegisterSignatureRewrite.cpp` `extractReturnRange` | 整数槽直接在槽值上按**相对偏移** `range.BitOffset - slot.OffsetBits` 取；相对 0 且等宽时直接用槽值。浮点/向量槽保持原来的整寄存器重建路径。 |
+| 同文件 `castSlotValueToRegister` | 整数槽 `OffsetBits != 0` 时不再 zext，改成 `createValueRangeInsert(0, value, srcBits, OffsetBits)` 把槽值放回寄存器原位（浮点槽本来就是这么做的）。 |
+
+另外修了 final cleanup 里 poison 聚合基座的补齐策略（`replacePoisonAggregateBases`）：
+原来给 poison 基座补**所有**未填字段，改写链上常见的
+`insertvalue poison, v0, 0` → `insertvalue %x, v1, 1` 会在中途补一个随后被覆盖的
+unknown（死占位，还把 unknown 计数抬高）。现在先沿线性 insertvalue 链收集"最终会被
+填"的字段：全覆盖 → 基座换 `zeroinitializer`、不补 unknown；部分覆盖 → 只补剩余字段。
+新增单测 `testFinalCleanupFillsOnlyUncoveredPoisonAggregateFields`。
+
+## P0.3 指标（hexx64 全量，同一输入、同一台机器）
+
+| 指标 | 修复前 | 槽修复后 | 槽修复 + poison 聚合补齐 |
+|---|---|---|---|
+| `lshr i24`（return slot 坐标错位）| 841（其中 `%X.ret_slot` 691）| 5 | **5** |
+| `unknown` 总数 | 514 | 529 | **509** |
+| `unknown` 细分 | poison_aggregate_field=5 | poison_aggregate_field=20 | **poison_aggregate_field=0** |
+| 指令数 | 1,129,415 | — | **1,128,543**（−872）|
+| IR 字节 | 86,189,145 | 86,164,903 | **86,161,189**（−28 KB）|
+| 本地裸读 / clobber | 2204 / 8603 | 2204 / 8603 | **2204 / 8603** |
+| verify（LLVM 22）| ok | ok | **ok** |
+| ctest | 19/19 | 19/19 | **19/19** |
+| 性能 | 534 s | 549 s | 548 s（噪声范围内）|
+
+说明：槽修复本身会让两处"按整寄存器坐标重建返回槽"的**正确**返回值第一次真正
+流进 IR，把之前被错位掩盖的 `poison_aggregate_field` 暴露为 15 个死 unknown
+（514→529）；`replacePoisonAggregateBases` 改成按 insertvalue 链判断"最终有没有人填"
+之后，这 15 个死占位全部消失，而且原有的 5 个也不用了 → 净 −5。
+另：i24 的 `lshr` 从 841 降到 5，另外 145 个是 phi 级（不是 `%X.ret_slot` 形）的同类
+错位，也一并消失。
+
+fortune：19/19 用例继续通过（unknown 0）。
+

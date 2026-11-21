@@ -31,6 +31,7 @@
 #include <array>
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -473,6 +474,12 @@ void runLocalDeadCodeCleanup(llvm::Module &module) {
 // 字段就是未知值。最终 IR 里不能留 poison（poison 会让使用者成为 UB，也带不了
 // 归因），所以给其余每个字段补一个带归因的 notdec.unknown，再把原 insertvalue
 // 的基座接到补齐后的聚合上。只处理单层索引的 struct（多字段结构体的常见构造）。
+//
+// 只补"整条 insertvalue 链最终仍然没人填"的字段：改写时常在同一条链上先把
+// 部分字段插进 poison 基座、再继续插其它字段（`insertvalue poison, v1, 0` →
+// `insertvalue %x, v2, 1`），那些中途补的 unknown 会被后面的 insertvalue 覆盖，
+// 只是死占位，还会把 unknown 计数抬高。链是线性的（每步只有一个 insertvalue
+// 使用者）才能这样判断，遇到分叉就退回"补齐其余字段"的保守做法。
 uint64_t replacePoisonAggregateBases(llvm::Module &module) {
   uint64_t replaced = 0;
   for (llvm::Function &function : module) {
@@ -496,11 +503,30 @@ uint64_t replacePoisonAggregateBases(llvm::Module &module) {
     for (llvm::InsertValueInst *insert : candidates) {
       auto *structType =
           llvm::cast<llvm::StructType>(insert->getAggregateOperand()->getType());
-      unsigned setIndex = insert->getIndices()[0];
+      std::set<unsigned> covered;
+      covered.insert(insert->getIndices()[0]);
+      llvm::Value *cursor = insert;
+      while (cursor->hasOneUse()) {
+        auto *user =
+            llvm::dyn_cast<llvm::InsertValueInst>(*cursor->user_begin());
+        if (user == nullptr || user->getNumIndices() != 1 ||
+            user->getAggregateOperand() != cursor ||
+            user->getAggregateOperand()->getType() != structType) {
+          break;
+        }
+        covered.insert(user->getIndices()[0]);
+        cursor = user;
+      }
+      if (covered.size() == structType->getNumElements()) {
+        // 整条链把每个字段都覆盖了，poison 基座不会被观察到，直接换成零聚合。
+        insert->setOperand(0, llvm::ConstantAggregateZero::get(structType));
+        ++replaced;
+        continue;
+      }
       llvm::IRBuilder<> builder(insert);
       llvm::Value *current = llvm::PoisonValue::get(structType);
       for (unsigned index = 0; index < structType->getNumElements(); ++index) {
-        if (index == setIndex) {
+        if (covered.count(index) != 0) {
           continue;
         }
         llvm::Value *field = unknownValueAt(

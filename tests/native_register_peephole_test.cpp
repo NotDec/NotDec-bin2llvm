@@ -222,6 +222,105 @@ bool testNarrowEntryRangeDoesNotCreateWholeEntryLoad() {
                   "module failed verifier after narrow entry range input test");
 }
 
+
+bool testNarrowReturnSlotKeepsRangeCoordinates() {
+  llvm::LLVMContext context;
+  llvm::Module module("narrow-return-slot-coordinates", context);
+  attachTestAbi(module);
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  auto *sink = new llvm::GlobalVariable(
+      module, llvm::Type::getInt64Ty(context), false,
+      llvm::GlobalValue::ExternalLinkage, nullptr, "sink");
+  auto *i24Type = llvm::IntegerType::get(context, 24);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *voidType = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+  llvm::Function *partialWrite =
+      notdec::bin2llvm::getOrInsertNativeRegisterPartialWrite(
+          module, rax->getType(), i24Type, 64, 24);
+  llvm::Function *partialRead =
+      notdec::bin2llvm::getOrInsertNativeRegisterPartialRead(
+          module, rax->getType(), i24Type, 64, 24);
+
+  // callee: RAX[8,32) = 0x123456（24 位常量），出口交回这 24 位。
+  llvm::Function *callee =
+      llvm::Function::Create(voidType, llvm::GlobalValue::InternalLinkage,
+                             "slot_callee", module);
+  {
+    llvm::BasicBlock *entry =
+        llvm::BasicBlock::Create(context, "entry", callee);
+    llvm::IRBuilder<> builder(entry);
+    builder.CreateCall(
+        partialWrite,
+        {rax, llvm::ConstantInt::get(i24Type, 0x123456),
+         llvm::ConstantInt::get(i64Type, 8)});
+    builder.CreateRetVoid();
+  }
+
+  // caller: 调用后读 RAX[8,32)，零扩展到 64 位存到 sink。
+  llvm::Function *caller =
+      llvm::Function::Create(voidType, llvm::GlobalValue::ExternalLinkage,
+                             "slot_caller", module);
+  {
+    llvm::BasicBlock *entry =
+        llvm::BasicBlock::Create(context, "entry", caller);
+    llvm::IRBuilder<> builder(entry);
+    builder.CreateCall(callee);
+    llvm::Value *value = builder.CreateCall(
+        partialRead, {rax, llvm::ConstantInt::get(i64Type, 8)}, "rax_range");
+    builder.CreateStore(builder.CreateZExt(value, i64Type), sink);
+    builder.CreateRetVoid();
+  }
+
+  auto summary = notdec::bin2llvm::runNativeRegisterElimination(module);
+  (void)summary;
+  if (::getenv("NOTDEC_DUMP_TEST_IR") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  // 返回槽是 i24 @ offset 8，它的值本身已经按 range 相对坐标放好；
+  // 调用方拿它重建 [8,32) 时不能再右移 8 位，否则低位丢失。
+  llvm::Function *rewritten = module.getFunction("slot_caller");
+  llvm::StoreInst *store = nullptr;
+  if (rewritten != nullptr) {
+    for (llvm::Instruction &inst : llvm::instructions(*rewritten)) {
+      if (auto *candidate = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+        if (candidate->getPointerOperand()->stripPointerCasts() == sink) {
+          store = candidate;
+        }
+      }
+    }
+  }
+  // 正确形态：sink 存的是 callee 返回槽的值本身（i24，窗口相对坐标），
+  // 最多只允许 zext/trunc 胶水；出现 lshr/notdec.reg.extract 说明又按寄存器
+  // 绝对坐标切了一次。
+  bool storesSlotValue = false;
+  if (store != nullptr) {
+    llvm::Value *stored = store->getValueOperand();
+    while (true) {
+      if (auto *zext = llvm::dyn_cast<llvm::ZExtInst>(stored)) {
+        stored = zext->getOperand(0);
+        continue;
+      }
+      if (auto *trunc = llvm::dyn_cast<llvm::TruncInst>(stored)) {
+        stored = trunc->getOperand(0);
+        continue;
+      }
+      break;
+    }
+    if (auto *call = llvm::dyn_cast<llvm::CallInst>(stored)) {
+      llvm::Function *calleeFn = call->getCalledFunction();
+      storesSlotValue =
+          calleeFn != nullptr && calleeFn->getName() == "slot_callee";
+    }
+  }
+  return expect(rewritten != nullptr, "slot caller missing after rewrite") &&
+         expect(store != nullptr, "slot caller lost the sink store") &&
+         expect(storesSlotValue,
+                "caller did not reproduce RAX[8,32) from the narrow return slot "
+                "(shifted by slot offset?)") &&
+         verifyOk(module, "module failed verifier after narrow return slot test");
+}
+
 bool testBranchPartialReadUsesNarrowRangePhi() {
   llvm::LLVMContext context;
   llvm::Module module("summary-ssa-partial-read-range-phi", context);
@@ -1189,6 +1288,7 @@ int main() {
   ok &= testWidthNarrowNarrowsRegisterMove();
   ok &= testWidthNarrowNarrowsToHalfWordObservation();
   ok &= testWidthNarrowHandlesConstantShift();
+  ok &= testNarrowReturnSlotKeepsRangeCoordinates();
   ok &= testWidthNarrowSkipsDivision();
   ok &= testDeadFlagStorePeepholeRemovesDeadChain();
   ok &= testDeadFlagStorePeepholeKeepsReadFlag();
