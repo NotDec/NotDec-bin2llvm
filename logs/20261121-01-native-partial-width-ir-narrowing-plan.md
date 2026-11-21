@@ -1,0 +1,555 @@
+# native：partial_read / partial_write 宽度下沉到 IR（退役 demand 的 seed 逻辑）
+
+> 用户原始 prompt（原文有一处重复段落，这里按原样保留一次）：
+>
+> 之前有一块叫做 seed 的逻辑，好像是位于第二次的寄存器分析中的自顶向下的逻辑里面，
+> 分析寄存器 demand 的时候的逻辑，最近新引入的 可以看一下最近的日志。
+> 这一块 C 的相关的逻辑似乎方向不太对，后面要考虑全部迁移掉，并删除掉现有的逻辑，
+> 改成按照下面的思路
+>
+> partial_read.i64.i32 / partial_write.i64.i32 保持声明的宽度（读/写 32 位），
+> 不要用"需求掩码"去暗示它们只需要 8 位；另外做一个 IR 变换：如果发现这个 32 位读的
+> 结果实际只被低 8 位使用，就把它改写成 partial_read.i64.i8（写同理），让 IR 自己
+> 表达真实宽度。这样 demand 分析就不用维护"读需要多少位"的 seed 逻辑。
+>
+> 让寄存器写入的宽度变窄可能有个细节：partial_write.i64.i32(@R8, %v, 0) 写 32 位；
+> 如果后面只读低 8 位，改成写 8 位意味着高 24 位保留旧值，而原来的 32 位写会把高 24 位
+> 覆盖成 %v 的高位。可能要额外证明"未写位的旧值也没人读"？不过，我觉得可以给它拆分
+> 出来，把低 8 位和高 24 位先拆分出来，这样高 24 位可以单独分析
+>
+> 首先思考一下这一块的逻辑，这个 pass 放在什么位置合适，是和当前的寄存器分析结合，
+> 还是说直接放在整个分析之前就行？
+> 先深入理解代码 然后再思考一下这一块怎么做
+
+## 计划
+
+- [x] **P0 定位 seed 逻辑**：确认它指 `5d77d93`（两层定点）引入的"寄存器写观察位 →
+  值层初始需求"这条路；把它的数据流、下游消费者、已有 IR 窄化全部盘出来。
+- [x] **P1 量化**：在 hexx64 / fortune 上测（a）seed 逻辑到底贡献了多少读/写收窄，
+  （b）现有 pre-summary 局部窄化能做到多少、卡在哪。数据见 §3。
+- [x] **P2 位置结论**：回答"和寄存器分析结合 vs 放在整个分析之前"（§6）。
+- [x] **P3 变换语义**：读窄化 / 写窄化 / 写值窄化 / 拆分 四种形态的语义与证明义务（§5）。
+- [ ] **P4 实现（本轮不动代码，只出方案）**：见 §9 的分阶段路线。
+- [ ] **P5 迁移与删除清单**：seed 逻辑与 demand 掩码在签名/range 里的残留（§7）。
+- [ ] **P6 指标与回退**：每阶段同一输入 A/B，fortune + hexx64 + Bench2 selected（§9）。
+
+## 0. 结论先说
+
+1. **"seed 逻辑" = 分析内部的"虚拟写窄化"**：`liveBeforeBlock` 记录每个寄存器写之后
+   还会被读的位（`observedWrites`），`computeValueDemands` 用它 seed 写入值的初始需求，
+   两层交替到不动点。它不是可选优化：实测 hexx64 上 **79.6% 的读窄化（14,145/17,760）
+   完全来自这份反馈**，其中 `32→8` 这一类 11,524 个在关掉反馈后直接归零（§3.2）。
+   所以"删掉 seed 逻辑而不在 IR 里补等价变换"= 签名宽度立刻回退。
+2. **这个 pass 不能简单地"放在整个分析之前"**：读窄化的主要来源是寄存器层观察位
+   （跨函数、要 exit demand），纯值层/局部观察只能覆盖很小一部分——现有 pre-summary
+   peephole 在 hexx64 上只有 662 次命中（62,411 个候选里 70% 死在未知调用/函数出口）。
+   位置必须和寄存器分析结合：至少要在"拿到寄存器 live"之后，并且 IR 改完要重跑分析。
+3. **写窄化的顾虑是对的**：改 `partial_write` 的声明宽度会缩小寄存器定义范围，
+   "高 24 位保留旧值"确实需要"这些位没人读"的证明。但有一个**更安全且等价**的形态：
+   保持声明宽度、只把**写入值**的未观察位换成 0（`trunc`+`zext` 胶水）——定义范围不变，
+   不存在"旧值没人读"的问题，只需"这些位没人观察"。而且 hexx64 上 **98.3% 的
+   `partial_write.i64.i32` 是零扩展物化**（写 32 位 → 回读 → `zext` → 整寄存器 store），
+   先把这条冗余消掉，写侧窄化就退化成全宽 store 上的**值层窄化**（同样没有旧值问题）。
+   所以拆分的思路可以用在剩下的少数"真部分写"上，不必一上来就做。
+4. **推荐位置**：分两层——
+   - 局部（便宜、无分析依赖）：现有 `NativeRegisterPreSummaryPeephole` 里的读窄化保留并
+     收敛成"值层需求驱动的窄化"，覆盖函数内就能证明的形态；
+   - 主体（跨函数精度）：放在 `register-elimination` **内部、需求定点之后**，作为
+     "IR 重写 + 重跑分析"的循环（仿 `PruneDeadRegisterValues` 的递归），最终一遍分析
+     只做寄存器层 demand。
+5. 迁移到位后 demand 分析可以真的删代码：`liveBeforeBlock` 里的 `valueDemand(call)`
+   读掩码、`observedWrites` 记录、`computeValueDemands` 的调用、`analyzeCallerDemand`
+   的两层交替循环都退役；值层搬到窄化 pass 里，作为**IR 重写的判据**（结果留在 IR 里、
+   可核对，而不是只活在掩码里）。
+
+## 1. 代码地图（先对齐"seed 在说什么"）
+
+### 1.1 两次寄存器分析
+
+`runNativeRegisterElimination`（`NativeRegisterElimination.cpp:146`）里对每个模块跑两遍
+`runNativeRegisterSummary`：
+
+| 遍 | 位置 | 选项 | 作用 |
+|---|---|---|---|
+| base | `NativeRegisterElimination.cpp:206-215` | `RunTopDownDemand=false` | 前向 summary（Effects/ReadEntry）＋外部调用点证据 |
+| final | `NativeRegisterElimination.cpp:221-233` | `RunTopDownDemand=true` | 自顶向下 demand → 签名事实（facts） | 
+
+`Analyzer::run`（`RegisterSummaryCore.cpp:21-57`）的顺序：
+`runBottomUp`（前向不动点）→ `computeUsedInputs`（诊断）→ `runTopDownDemand`
+（自顶向下 demand）→ 可选 `pruneDeadRegisterValues`（DCE，默认关）→ `attachMetadata`
+→ `buildPublicSummary`。
+
+### 1.2 seed 逻辑的确切位置与数据流
+
+```
+runTopDownDemand (RegisterSummaryRewrite.cpp:313)
+ └ analyzeCallerDemand (RegisterSummaryRewrite.cpp:393)          ← 每个函数、外层 worklist 里反复调用
+    └ round = 0..7:                                              ← 两层交替（5d77d93 引入）
+        valueDemands = computeValueDemands(fn, Units, round? &observedWrites)   (Support.cpp:328)
+        ↑ observedWrites 来自上一轮
+        └ 内层块级后向不动点 while(changed) (Rewrite.cpp:447-472)
+            └ liveBeforeBlock (Signature.cpp:19)                 ← 寄存器层 live
+               ├ 读: addDemand(live, G, valueDemand(call) << BitOffset)   (Signature.cpp:34)
+               ├ 写: (*observedWrites)[inst] = live ∩ writeMask           (Signature.cpp:76-79 / 107-113)
+               └ 调用: applyBackwardCallDemand (Signature.cpp:132)
+        nextObservations == observedWrites ? break
+```
+
+`computeValueDemands` 的 seed（`RegisterSummarySupport.cpp:380-428`）是"值层初始需求"：
+
+- `ret` 操作数 / 调用实参 / 非寄存器 store 的值 / 分支与 switch 条件：满宽 seed；
+- **寄存器 store / `partial_write` 的值：用上一轮的观察位 seed**（`:386-398`、`:405-420`）；
+- `icmp/fcmp` 从"无条件 seed 操作数"改成 transfer（结果有需求才要操作数全位）；
+  这是 5d77d93 顺手改的。
+
+配套的坐标换算 `observedValueMask`（`RegisterSummarySupport.cpp:316`）就是
+"寄存器坐标 → 写入值坐标"，只在 seed 这一处用。
+
+### 1.3 demand 掩码的下游消费者
+
+| 消费者 | 位置 | 用到的掩码 | seed 的影响 |
+|---|---|---|---|
+| 入口参数宽度 | `RegisterSignatureSlots.cpp:538-590` | `ReadEntryMask`（首选）/ `EntryDemandMask`（兜底）/ `ReturnEntryMask` | 间接（读变窄→ReadEntry 变窄）|
+| 返回槽宽度 | `RegisterSignatureSlots.cpp:660-690` | `ExitDemandMask ∩ MayNonEntryMask` | **直接**（seed 把 ExitDemand 收窄）|
+| 调用点入口闭合 | `applyBackwardCallDemand`（`Signature.cpp:185-225`）| `ReadEntry`、`ReturnEntryMask ∩ live` | 间接 |
+| range 边界 | `FunctionBuilderRanges.cpp:117-130`（`addSummaryDemandRangeBoundaries`）| `ReadEntryMask`、`ExitDemandMask` | 直接（掩码边界会切 range 段）|
+| 调用点实参与 slot 值 | `FunctionBuilderSignature.cpp` / `RegisterSignatureRewrite.cpp` | slot 的 `OffsetBits/SizeBits` | 直接 |
+
+也就是说：seed 逻辑的"可见效果"主要落在**返回槽宽度**和**调用点入口闭合**上；参数宽度
+其实主要看前向的 `ReadEntryMask`。这解释了为什么它像"提示"而不像"事实"。
+
+### 1.4 仓库里已有的 IR 窄化（重要：方向早就有了）
+
+1. **lifting 尾部**：`PcodeLowerer::narrowMaskedRegisterReads`
+   （`PcodeLowererCore.cpp:149,154-216`）——寄存器读的所有使用者都是常量 `and` 时，
+   把读换成 8/16/32/64 位窄读 + `zext`。
+2. **pre-summary peephole**：`NativeRegisterPreSummaryPeephole.cpp`
+   - `observedWidthUntilNextWrite`（`:179-263`）：从某个点向后走，走到该寄存器下一次写为止，
+     返回被观察到的最高位；遇到**未知调用 / return / 整寄存器 load** 一律放弃（保守）；
+   - `collectNarrowableReads`（`:271-362`）：从写入值反向走，按"低 K 位必须正确"传播；
+   - `narrowObservedReads`（`:364-489`）：只认"`partial_write.iW` → 回读 → `zext` → 整存"
+     这个零扩展物化形态，命中就按观察宽度窄化链上的读（`partial_read.iW → i{needed} + zext`）。
+3. **rewrite pass 里的值层需求**：`FunctionBuilder::computePartialDemands`
+   （`FunctionBuilderCore.cpp:423`）——后向需求，seed 覆盖 ret/实参/非寄存器 load-store
+   指针/分支/icmp/fcmp；`rewritePartialWrites`（`:897`）拿它做
+   `rewriteUndemandedRegisterStoreOperands`（`:343`）——把未需求的位**下毒**。
+   注意它是更"讲究"的版本（load/store 指针有 `seedMemoryPointer`）。
+4. **寄存器感知 DCE**：`NativeRegisterValueDce.cpp`（`value_dce` 默认关），
+   把观察位为 0 的写的值换成 0 再删死链。
+
+## 2. seed 逻辑到底在做什么（为什么它不是"优化"）
+
+把固定点展开看，5d77d93 做的事情等价于：
+
+> 对每个寄存器写，如果它覆盖的位里只有 `O` 会被之后读到，就在**分析里**把写入值的
+> 需求收窄到 `O`——但**不改 IR**。
+
+这样一来，值层需求会沿"寄存器写 → 写入值的生产者"反向级联：写窄了 → 喂它的读窄了
+→ 那些读的寄存器 live 窄了 → 更早的写更窄……hexx64 的 `32→8` 那 11,524 个读就是这么来的。
+
+关键点：**这个级联的入口是"寄存器写"这个边界**。纯值层的固定点（`observedWrites=nullptr`）
+从满宽开始，写边界永远满宽，级联根本起不来——所以不是"少收窄一点"，而是整类收窄消失
+（§3.2 实测）。
+
+## 3. 实测（hexx64 / fortune，同一 build、同一输入）
+
+口径：hexx64.so + `/tmp/hexx64/hexx64.gtirb`，`--all-confirmed`；"被分析的读"指 summary
+实际看到的 IR（pre-summary peephole / vararg / stack 之后；lifting 产物是 267,624 个
+`partial_read`，死标志位物化那条就删掉了大部分）；临时诊断（已回滚，
+复现命令见 §11）：`WIDTHSTATS`（分析内每轮结束统计）、`NARROWREASONS`（peephole 失败原因）、
+`NOTDEC_NOSEED`（强制 `observedWrites=nullptr`）。
+
+### 3.1 输入形态（当前 build 的 pre-RE IR，6,187 个函数，1,070 个 PLT stub 被跳过）
+
+| 项 | 数量 |
+|---|---|
+| `partial_read` 调用 | 267,624（`i64.i32` 177,159；`i64.i8` 86,255；`i64.i16` 2,330；ZMM `i512.i128` 1,773；其余 98）|
+| `partial_write` 调用 | 64,251（`i64.i32` 59,343；`i64.i8` 3,329；`i64.i16` 34；`i512.i128` 1,438；`i512.i64` 90；其余 17）|
+| `partial_write.i64.i32` 中"写→回读→zext→整存"物化 | **58,321 / 59,342 = 98.3%** |
+
+最后一行是这轮最重要的形态发现：x86-64 的 32 位写零扩展是 **p-code 显式物化**的
+（`R8D = v; R8 = INT_ZEXT(R8D)`，见 `notdec-native-pcode` 的 p-code），lowering 把它落成
+4 条指令：`partial_write.i32` → `partial_read.i32` → `zext` → `store i64`。其中
+`partial_write` 在 98.3% 的站点上被紧接着的整存**完全覆盖**（中间没有观察者，
+从"寄存器最终值"的角度它是冗余的；但注意它并非"没人读"——回读就读它）。
+
+### 3.2 seed 逻辑贡献（`WIDTHSTATS`）
+
+| 指标 | 现状（有 seed） | `NOTDEC_NOSEED=1` | 差 |
+|---|---|---|---|
+| 被分析的寄存器读 | 131,747 | 131,747 | — |
+| （pre-RE lifting 产物里的 `partial_read` 调用数，供对照）| 267,624 | 267,624 | — |
+| 读需求 < 声明宽度的候选 | **17,760**（13.5%）| **3,615**（2.7%）| **−79.6%** |
+| 其中 `32→8` | **11,524** | **0** | 全丢 |
+| 其中 `8→1..7` | 3,363 | 3,083 | 基本不变（值层自己的常量掩码）|
+| 其中 `16→9..15` | 350 | 312 | 基本不变 |
+| 其中 `32→1..7` | 1,149 | 8 | 靠 seed |
+| 其中 `32→9..15` / `32→16` | 242 / 732 | 0 / 0 | 全丢 |
+| 其中 `32→17..31` | 395 | 212 | 主要靠 seed |
+| 寄存器写（partial+store） | 515,537 | 515,537 | — |
+| 写观察 < 声明宽度的候选 | 62,186（12.1%）| 50,824（9.9%）| −18.3% |
+| 写观察 = 0（候选 DCE 对象）| 114,972 | 114,941 | — |
+
+fortune（17 函数）：读 793 → 候选 60（`32→8` 46）；写 2,140 → 候选 311。
+
+结论：**seed 逻辑 = 寄存器写边界上的跨函数窄化**，它带来的收窄里 ~80% 不是局部分析能
+拿到的。
+
+### 3.3 现有 pre-summary 窄化卡在哪（`NARROWREASONS`，hexx64）
+
+`narrowObservedReads` 的候选 = 62,411，成功 **662**（1.06%）：
+
+| 失败原因 | 数量 | 占失败 |
+|---|---|---|
+| 观察窗口失败（`observed_walk_failed`）| 43,787 | 70.2% |
+| ├ 未知调用 | 33,032 | （75.4% of 窗口失败）|
+| ├ return / 逃逸 | 6,464 | |
+| ├ 整寄存器 load | 4,286 | |
+| └ 寄存器以别的形式参与运算 | 5 | |
+| 观察宽度 == 写宽度（没什么可窄）| 9,599 | |
+| 物化形态不匹配（回读/zext/整存）| 4,686 | |
+| 没有受支持的宽度（只认 8/16/32）| 1,917 | |
+| 观察宽度 = 0 | 1,781 | |
+| 链外还有使用者 | 24 | |
+
+fortune 同口径：364 候选 / 4 成功，360 失败里 268 是观察窗口失败（245 未知调用、16 逃逸、7 整 load）。
+
+结论：**局部观察在调用/出口边界放弃太多**，靠它单独替代 seed 逻辑只能到 1% 的量级。
+
+### 3.4 性能
+
+同机、同一输入，`notdec-native-llvm` 读 IR 只跑 pipeline（跳过 lifting；输入是
+`/tmp/hexx64/stages_full/001-register-elimination-before.ll`，274 MB）：
+
+| 配置 | 时间 | RSS |
+|---|---|---|
+| 完整 pipeline（含 register-elimination）| 273 s | 5.6 GB |
+| 去掉 register-elimination | 25 s | 1.5 GB |
+| 完整二进制跑（含 lifting/decoding）| 534 s | — |
+
+即 register-elimination ≈ 248 s（两遍 summary + peephole + rewrite）。每多跑一遍 summary
+在 hexx64 上大约 +50~100 s（约 +10~20% pipeline，+1~2% 全流程）。窄化循环必须限制轮数
+（2~3 轮），并且要有关闭开关。
+
+## 4. 现状的问题（为什么说方向不对）
+
+1. **IR 声明宽度与掩码不一致**：IR 里读 32 位/写 32 位，需求说"只要 8 位"。所有下游
+   （签名 slot、range 计划、调用点闭合）都必须再解释一遍掩码，胶水越堆越多
+   （`integerSlotForSingleDemandRange`、`addSummaryDemandRangeBoundaries`、
+   `entryRangeArgument`/`extractRangeValue`、ret_range 提取……）。这不是抽象的担心，
+   hexx64 上已经能找到**至少一侧错位的 slot 胶水**：
+   - `FUN_1ca890` 的 R11 facts：`exit_demand_mask=0xFFFFFF00` → 返回槽被建成
+     `i24 @ offset 8`（`RegisterSignatureSlots.cpp:139-177` 的
+     `integerSlotForSingleDemandRange`）。它返回的字段值是**已经按 range 坐标**的值
+     （`%R11.range_summary_ssa`，即 R11 的 `[8,32)` 那 24 位）。
+   - 调用方 `FUN_1d01c0` 侧（post-RE IR，`/tmp/.../000-register-elimination-after.ll`）：
+
+     ```llvm
+     %R11.ret_slot548 = extractvalue { i8, i24, i24, i24 } %20, 3
+     %R11.ret_zext549 = zext i24 %R11.ret_slot548 to i64
+     %R11.ret_range550 = call i24 @notdec.reg.extract.i64.i24(i64 %R11.ret_zext549, i64 8)
+     ```
+
+     即把 slot 值再当成"寄存器坐标"取 `[8,32)`（final cleanup/InstCombine 之后折叠成
+     `lshr i24 %slot, 8`）。
+   - 同一函数里，i64 返回槽（完整寄存器坐标）的同类 range 也是
+     `extract.i64.i24(slot, 8)`；两条路径对同一个 phi 给出的值相差 8 位 →
+     **至少一条是错的**。参数侧 `integerEntrySlotReplacement`
+     （`RegisterSignatureRewrite.cpp:426-450`）用的是 `offset - slot.OffsetBits`，
+     说明 slot 值的坐标约定本应是"range 相对坐标"；返回侧
+     `castSlotValueToRegister`（`:326-346`）只做 zext/trunc、不按 `slot.OffsetBits`
+     定位。**迁移前必须先钉死这个约定**（加单测），否则窄化只会把错位放大。
+   - 影响面：hexx64 最终 IR 里 `lshr i{8,16,24,32} %X.ret_slot, N`（N=请求 range 的
+     偏移）共 **880** 处，其中 i24 窄槽 691 处（R9 511、RDX 81、RCX 54、R8/R10/R11 各 15）；
+     `lshr i32 %RAX.ret_slot, 8` 那类是 offset=0 的 32 位槽（请求 [8,32)），属于正确
+     用法，正好是对照组。
+     也就是说这不是个别站点，而是"窄返回槽 + 非零偏移"这一整类。
+   这类地方正是"掩码驱动宽度"最容易出不自洽的位置。
+2. **掩码回答的是"没人要"，不是"语义上死"**：`20261120-01` 的 DCE 实验已经踩过
+   （noreturn 实参、callee-saved 返回槽）——需求目前还不是"可以删值"的严格上界。
+   把这种掩码写进 IR（改宽度）比只用于签名更危险，所以需要 §8 的审计。
+3. **两层交替难诊断、难终止**：`MaxRounds=8`、每轮重算值层+寄存器层，诊断只能靠
+   `NOTDEC_TRACE_DEMAND` 的文本；收敛过程是"掩码在变"，没有可核对的 IR 形态。
+4. **值层 seed 的两个潜在缺口**（迁移前要顺手修，否则窄化会放大成错误）：
+   - `computeValueDemands` 对 **load/store 指针/GEP 没有满宽 seed**
+     （`Support.cpp:516-520` 的 `default:` 只按结果需求传）；`computePartialDemands`
+     有 `seedMemoryPointer`（`FunctionBuilderCore.cpp:573-585`），前者没有。地址链一旦被
+     窄化就是访问错地址。
+   - `valueDemand` 对"不在 map 里的值"返回全 1（`Rewrite.cpp:379-391`）——这是安全网，
+     但也意味着"死读"永远不会得到 0 需求；窄化 pass 不能依赖它来判死读。
+5. **`APInt()` 的默认构造是 1 位零**（LLVM 22：`BitWidth = 1`），而代码里大量用
+   `getBitWidth()==0` 判"空/无需求"（`demandFor` 返回 `APInt()`）。多数地方靠
+   `zextOrTrunc` 兜住了，但 `liveBeforeBlock` 里对 `partial_write` 的
+   `demandFor(...) & writeMask` 在寄存器不在 live 时是"1 位 & 64 位"的未定义宽度运算
+   （实测会得到 1 位零，恰好等价于"死写"）。迁移时统一成显式的
+   "空 = `APInt::getZeroWidth()` 或 optional"，别继续依赖这个巧合。
+
+## 5. 变换语义：四种形态与证明义务
+
+记寄存器 `G` 的一个写 `W`：覆盖位段 `[o, o+w)`，写入值 `v`（`w` 位）；
+`O = live_after(W) ∩ [o, o+w)` 是"写之后、下次写之前还会被读到"的位（寄存器坐标，
+包含函数出口的 `ExitDemand` 和调用点入口位——即现有 `liveBeforeBlock` 里的 `live`）。
+
+### A. 读窄化（改 `partial_read` 的声明宽度）
+
+`R = partial_read.iFULL.iW(@G, o)`，结果需求 `N ⊆ [0,W)`（值坐标）。
+
+- 令 `k = msb(N)+1`，`k' = min(下一个受支持宽度(8/16/32/64) ≥ k, W)`
+  （暂不发明 `i3` 这种读法，现有 `isSupportedReadWidth` 也只认 8/16/32）；
+  `k' == W` 时不动。
+- 若 `k' < W`：`R' = partial_read.iFULL.i{k'}(@G, o)`，`R'` 替换为
+  `zext i{k'} R' to iW`（`R'` 的类型就是 `i{k'}`，胶水保持旧结果类型，让 InstCombine
+  自己折叠）。未观察的高位从"寄存器真实值"变成 0——**安全前提：`N` 是"能影响可观察
+  行为"的位的上界**。
+- 语义：读不定义任何状态，所以**不存在"旧值"问题**；唯一的义务是 `N` 的完备性。
+- 这是"IR 自己表达真实宽度"的主力（hexx64 17,760 个候选）。
+
+### B. 写窄化（改 `partial_write` 的声明宽度）
+
+把 `partial_write.iFULL.iw(@G, v, o)` 改成 `width=k'`：
+
+- **定义范围从 `[o,o+w)` 缩到 `[o,o+k')`**，`[o+k', o+w)` 保留写之前的寄存器值。
+  这正是用户指出的风险：原写会把这些位覆盖成 `v` 的高位。**额外义务**：
+  "这些位在下次定义之前没人读，出口也不需要交回"（`O` 的补集为空）。
+- 好处：range 计划/SSA 直接变窄（段更少、phi 更少、宽值更少）。
+- 风险：一旦 `live` 漏了某个读者，后果不是"IR 难看"，而是**读到旧值**（语义错）。
+  在 `20261120-01` 的 DCE 结论（需求还不是严格上界）之前，不建议默认打开。
+- x86-64 特例：32 位 GPR 写还会清零高 32 位（`isX64Low32GprWrite`，`Support.cpp:858`）。
+  把 32 位写收窄成 8 位后这条规则不再适用（高 32 位会变成"入口旧值"），所以 B 对
+   `isX64Low32GprWrite` 的站点应直接排除，或先做 §5.E 的零扩展消冗余。
+
+### B'. 写值窄化（保持声明宽度，改写入值）——推荐先做
+
+`partial_write.iFULL.iw(@G, v, o)`，`O` 是观察位：
+
+- 令 `k = msb(O)+1`（`0 < k < w`），`k' = 受支持宽度 ≥ k`、并 clamp 到 `w`。
+- 把 `v` 换成 `zext i{k'}(trunc v to i{k'}) to iw`（或 `and v, mask`）。
+- **定义范围不变**（仍然定义 `[o,o+w)`），只是未观察位从 `v` 的相应位变成 0。
+  没有"未写位保留旧值"的问题；义务只剩"`O` 的补集没人观察"——和现在 seed 逻辑
+  假设的是同一件事，但没有新增风险面。
+- 级联效果与 B 相同：`v` 的生产者（读、算术）需求被截断 → 上游读窄化。
+- 他还有个附带好处：`MayNonEntry` 不变（定义范围不变），不会凭空长出入口需求。
+- 对全宽 store（`store i64 zext(v32), @G`）同样适用：把 store 的值换成
+  `zext (trunc v32 to k')`，store 依旧定义整个寄存器，安全。
+
+### 落地建议（对用户方案的两点偏离，理由在上）
+
+- 用户原方案是"发现只被低 8 位使用就把写也改成 8 位"（= B）。B 需要"未写位的旧值没人读"，
+  在 `live` 还不是严格上界之前风险不可控；**默认用 B'**（不改声明宽度、只窄化写入值），
+  两者对上游读的级联效果相同，B' 不改变寄存器定义范围。
+- 真部分写（8/16 位、非零扩展的 32 位写、x87/向量）数量少但语义敏感；先不动它们的
+  声明宽度，等 §8 的审计通过后，再用 B 或用户提的拆分（C）逐段处理。
+
+### C. 拆分（split）
+
+把 `[o,o+w)` 按 `O` 的边界拆成若干段，每段一个 `partial_write`，值是 `v` 的对应切片
+（`extract`）。每段独立保留/窄化/删除：
+
+- 保留所有段 = 定义范围不变（等价于 B' 但更细）；
+- 删掉某段 = 那段保留旧值（等价于 B 对该段，需要那段"没人读"的证明）；
+- 对"观察位不是低前缀"的情况（例如只观察 `[0,8)` 和 `[16,24)`），拆分比"窄到最高位"
+  精确，代价是 IR 变多。
+- 建议：**第一版不做 C**，等 B/B' 的 liveness 审计过了、确有非前缀收益时再上。
+
+### E. 零扩展物化消冗余（前置优化，不改变语义）
+
+匹配（与 `narrowObservedReads` 同一形态，`NativeRegisterPreSummaryPeephole.cpp:364`）：
+
+```
+call void @notdec.partial_write.i64.i32(ptr @G, i32 %v, i64 0)
+%r  = call i32 @notdec.partial_read.i64.i32(ptr @G, i64 0)   ; 紧邻、同一 @G、范围相同
+%e  = zext i32 %r to i64
+store i64 %e, ptr @G                                          ; 全宽 store
+```
+
+→ 删掉 `partial_write` 与回读，`store i64 zext(%v), @G`（保留 `%v` 的其它使用者）。
+净效果 = `G = zext(v)`，与原 p-code 的 `G = INT_ZEXT(G.sub)` 完全一致；
+中间态（只定义了低 32 位）在两指令之间没有观察者。
+
+- 收益：hexx64 上消掉 5.8 万个 32 位 `partial_write` + 5.8 万次回读；32 位 GPR 写
+  在多数站点变成**全宽 store**（不再需要 `isX64Low32GprWrite` 去"补"语义）；
+  B' 从此可以直接作用在全宽 store 上，用户的"旧值"顾虑基本消失。
+- 实现位置见 §6：这是 pre-summary peephole 的天然一环（和 `narrowObservedReads`
+  用一个 matcher）。也可以上移到 p-code lowering 的"块内寄存器写转发"
+  （`read(reg)` 命中上一条写就复用值），但 IR 级更保守、更好测。
+- 注意：`partial_write` 上的 `!notdec.register.access` 元数据直接丢弃即可（后继 store 自己带）。
+
+### 不动的部分（窄化不能碰）
+
+`IgnoredRegisters`（RSP/RBP/栈帧）、DF 等 ABI 边界恒 0 寄存器（`isAbiBoundaryZeroRegister`）、
+x87 窗口搬移、浮点/向量 ABI 槽、变参保存区、`notdec.abi_undefined` 位、段基址。
+
+## 6. 位置分析（用户的问题）
+
+| 方案 | 需要什么信息 | 能拿到多少 | 复杂度/代价 | 结论 |
+|---|---|---|---|---|
+| **P-a** 整个分析之前（新 module pass，纯局部）| 值层需求 + 函数内观察窗口 | 现有局部实现只有 662 次命中；放宽后上限也只是值层自己的 3,615 个候选（§3.2）；写侧拿不到 exit demand | 低 | 只能做 A 的局部子集；不足以替代 seed |
+| **P-b** pre-summary peephole（现状，`NativeRegisterElimination.cpp:179`）| 同 P-a，但能复用 `rewriteLoad` 后的形态 | 同上 | 低 | 保留并增强（A + E）|
+| **P-c** base summary 之后、final summary 之前 | 前向 Effects（已知调用的读写）+ 局部观察 | 比 P-a 多：已知内部调用可以继续走窗口 | 中 | 可选增强；注意 base facts 会因 IR 改动变旧，要重跑或接受近似 |
+| **P-d** final summary 内部（需求定点后重写 + 递归重跑）| 寄存器 live/observed（跨函数、含 ExitDemand）+ 值层需求 | **全部**（17,760 读 / 62,186 写候选）| 中高：每轮 +1 遍 summary（~50-100 s hexx64）| **推荐主场** |
+| **P-e** rewrite pass 里（FunctionBuilder，用 `computePartialDemands`）| 已有 range SSA + 值需求 | 只能把"已经定型"的签名再窄化，改不了签名本身 | 中 | 可以顺带做（B' 的收尾），不能替代 P-d |
+
+**推荐组合**：P-b（A 的局部形态 + E 的零扩展消冗余，便宜、无分析依赖）
+＋ P-d（A 的跨函数部分 + B'，主干）＋ P-e（把 rewrite 里已有的 poison/值需求顺手统一）。
+
+P-d 具体怎么接：给 `NativeRegisterSummaryOptions` 加一个
+`NarrowPartialAccesses`（默认暂关，稳定后默认开），在 `Analyzer::run` 的需求定点之后：
+
+```cpp
+if (Options.NarrowPartialAccesses) {
+  NarrowedAccesses = narrowPartialAccesses(Module, *this);  // 用本轮 valueDemands/observedWrites
+  if (NarrowedAccesses != 0) {
+    // IR 变了：Effects/ReadEntry/range 边界都变，重跑（仿 PruneDeadRegisterValues）
+    NativeRegisterSummaryOptions next = Options;
+    if (++Rounds >= MaxRounds) next.NarrowPartialAccesses = false; // 上限兜底
+    return Analyzer(Module, next).run();
+  }
+}
+```
+
+这样：
+- 最后一轮分析跑在"宽度已经是真的"IR 上，`RunTopDownDemand` 可以走**纯寄存器层**
+  （`computeValueDemands` 不再被调用）；
+- 窄化结果留在 IR 里，`llvm-as`/人工都能核对（不再只是掩码）；
+- 轮数是单调下降的（宽度只会变窄），2~3 轮收敛；上限兜底不影响正确性（最后一轮的
+  IR 仍是上一轮窄化的结果，只是可能少窄一次）。
+
+**为什么不能"直接放在整个分析之前"**：读窄化的 79.6% 依赖寄存器 live（跨函数、要
+`ExitDemand`）；局部窗口在 70% 的站点上因未知调用/出口放弃（§3.3）。硬要放前面，
+就是把 seed 逻辑的收益丢掉。
+
+## 7. 迁移与删除清单
+
+### 7.1 demand 侧（P-d 落地后删）
+
+| 位置 | 现状 | 迁移后 |
+|---|---|---|
+| `liveBeforeBlock`（`Signature.cpp:19`）| 读用 `valueDemand(call) << offset`；写记录 `observedWrites` | 读直接 `addDemand(live, G, range(off, ReadWidth))`；`observedWrites` 只作为窄化 pass 的输入（或由窄化 pass 自己算）|
+| `computeValueDemands`（`Support.cpp:328`）| 被 `analyzeCallerDemand` 每轮调用 | 从 demand 路径移除；代码搬到窄化 pass（作为"值需要多少位"的判据，并补上指针满宽 seed）|
+| `observedValueMask`（`Support.cpp:316`）| seed 的坐标换算 | 删（或搬进窄化 pass）|
+| `analyzeCallerDemand`（`Rewrite.cpp:393-557`）| 外层 round 循环 + 内层块级不动点 | 只保留内层块级不动点（寄存器层）|
+| `RegisterSummaryInternal.h:254-262` | `computeValueDemands` 的 observedWrites 注释 | 改成窄化 pass 的注释 |
+| `valueDemand`（`Rewrite.cpp:379-391`）| 读掩码 + 全 1 兜底 | 删（若 rewrite 侧还要用，搬到对应文件）|
+| `addSummaryDemandRangeBoundaries`（`FunctionBuilderRanges.cpp:117`）| 用 demand 掩码切 range | 可删（真实宽度已经在 access 边界里）；留到指标确认后再删 |
+
+### 7.2 签名/slot 侧（P-d 之后顺手收）
+
+- `RegisterSignatureSlots.cpp:559` 的 `EntryDemandMask` 兜底：真实宽度在 IR 里以后，
+  形态上应该只差"没有 ReadEntry 的老产物"，可以保留兼容但要标注废弃。
+- `integerSlotForSingleDemandRange` / `isSupportedReadWidth` 的宽度口径统一
+  （8/16/32/64），别一边允许 i24 slot 一边窄化只认 i8。
+- **前置修复（阻塞项）**：slot 值坐标系（§4.1）。先写单测把"slot 的 `OffsetBits` 是
+  寄存器坐标、slot 值本身是 range 相对坐标"钉死，修 `castSlotValueToRegister` /
+  `extractReturnRange` 的返回侧定位；顺手对 hexx64 做一次 `exit_demand_mask` 低位数
+  非零的调用点审计（这类 slot 才会踩到）。窄化迁移会扩大这类胶水的覆盖面，必须先修。
+
+### 7.3 已有窄化 code 的归并
+
+- `PcodeLowerer::narrowMaskedRegisterReads`（lifting 尾部）与
+  `NativeRegisterPreSummaryPeephole::narrowObservedReads` 都在做"读窄化 + zext"，
+  可以考虑统一成一个 IR 变换函数（不同调用点、不同保守度），避免两套宽度口径。
+- `NativeRegisterValueDce`（默认关）与 B 的关系：DCE 是"`O=0` 时删写"，B/B' 是
+  "`O` 非空且变窄"；建议 B/B' 先只处理 `0 < k < w` 的情形，**不要顺手把 `O=0`
+  的写删掉**（那是另一个结论，等 liveness 审计）。
+
+## 8. 证明义务与审计清单（在默认打开 B/B' 之前）
+
+1. **`live` 必须是"读者集合"的严格上界**。已知的两个反例来源（`20261120-01`）：
+   - noreturn 调用的实参入口需求（已修：`applyBackwardCallDemand` 不再提前 return）；
+   - callee-saved 返回槽（`ExitDemand` 依赖签名决策，不是纯 liveness）——这条必须在
+     B/B' 打开前说清楚，或者在窄化时对 callee-saved / ABI 输出寄存器更保守。
+2. **值层 seed 完整性**：ret、分支/switch 条件、调用实参（含变参）、非寄存器 store 的
+   值、**load/store 指针与 GEP 操作数**（当前 `computeValueDemands` 缺，见 §4 第 4 条）、
+   select 条件、icmp/fcmp 操作数、`insertvalue/extractvalue`、动态移位的两个操作数、
+   除法/取模的两个操作数。
+3. **指针/地址链满宽**：任何进入地址计算的位都必须满宽需求（`seedMemoryPointer`
+   已有的规则），窄化 pass 里要显式拒绝。
+4. **不要用 poison/undef 表达"未观察位"**（AGENTS.md 寄存器值表示准则）：
+   B' 用 0（`trunc`+`zext`），B 保留旧值，C 用拆分；`freeze(poison)` 会被折成 0 并丢归因。
+5. **ABI 边界规则**：`isAbiBoundaryZeroRegister`（DF）、x86-64 32 位写零扩展、
+   x87 空槽、`notdec.abi_undefined` 位，窄化 pass 要显式跳过或保持原样。
+6. **验证手段**（按仓库纪律）：
+   - `llvm-as` + `opt -passes=verify`（LLVM 22）只是底线；
+   - 对窄化后的函数，抽 10~20 个站点手工对 asm 检查语义（尤其 `32→8` 的
+     `and/test/setcc` 链、返回槽）；
+   - fortune 19/19；hexx64 全量同一输入 A/B（unknown、裸读、clobber、IR 大小、指令数）；
+   - Bench2 selected 六个 target（`DEBUG.md` §4）看有没有回归；
+   - 单测：peephole 的 byte-index/width-narrow 用例扩展；给 B/B' 加形状单测；
+     给 `live` 的 noreturn/callee-saved 加回归单测。
+
+## 9. 分阶段路线
+
+- **P0（已完成，本文档）**：定位 + 量化 + 位置结论。
+- **P1 零扩展物化消冗余（E）**：`NativeRegisterPreSummaryPeephole` 加一个 matcher，
+  删 `partial_write` + 回读，`store i64 zext(v)`。验证：指令数/IR 大小应明显下降，
+  unknown 不增；`isX64Low32GprWrite` 的触发次数应显著下降（可加计数）。
+- **P2 局部读窄化收敛（A 的局部形态）**：把 `narrowObservedReads` 的宽度口径统一到
+  8/16/32/64，放宽"只认零扩展物化"（对 `and`/`trunc`/比较链也走值需求），
+  但**跨调用/出口仍保守放弃**。验证：`byte_index_rewrites` 提升，unknown 不增。
+- **P3 demand 去 seed（B' 的判据先用现成掩码）**：把窄化循环接进 `Analyzer::run`
+  （`NarrowPartialAccesses`），先用现有 `valueDemands`/`observedWrites` 做 A+B'，
+  跑 2~3 轮；然后删 `liveBeforeBlock` 的 `valueDemand` 读掩码、`computeValueDemands`
+  调用、外层 round 循环（§7.1）。验证：unsigned widths 与 facts 对齐（可加 debug 断言：
+  最后一轮的 `EntryDemandMask` 等于按声明宽度算出来的值）；hexx64 unknown/裸读不劣化。
+- **P4 liveness 审计（B 的前提）**：把 `live` 的上界性质写成可测的东西
+  （noreturn/callee-saved/DF/ABI 输出），补单测；再考虑把 B（真改宽度）作为选项打开。
+- **P5 拆分（C）**：只在有非前缀观察位收益时做；输出 `partial_write` 段 + `extract`。
+- **P6 清理**：删 `addSummaryDemandRangeBoundaries`、统一 slot 宽度口径、
+  `APInt` 空值语义统一、文档（Arch2 §10/§13）。
+
+每阶段都要求：同一输入 A/B、fortune 19/19、hexx64 verify、指标表；性能超过 +10% 就
+默认关。
+
+## 10. 预期与风险
+
+- 收益方向：读窄化 → 入口参数/返回槽更窄 → 调用点闭合更少 unknown；写侧 E 消冗余
+  → 指令数和 IR 大小下降（E 单独就应该有可观收益）；demand 分析代码显著变短。
+- 已知风险：B 类（改声明宽度）在 liveness 不是严格上界时会静默读旧值；P3 去掉 seed 后
+  如果 IR 窄化少窄了，签名会变宽（unknown 可能上升），这是**可观测的**回退，可以
+  用 §3.2 的候选数做门禁（每轮记录 `WIDTHSTATS`）。
+- 不建议做的事：把 `O=0` 的写顺手删掉（那是 DCE 的结论，未成立）；用 poison 表示
+  未观察位；在窄化 pass 里重新引入"需求掩码"作为唯一真相（必须落到 IR）。
+
+## 11. 本轮实验的可复现口径（临时诊断已回滚）
+
+临时改动（已 `git checkout` 回滚，未提交）：
+
+| 位置 | 改动 |
+|---|---|
+| `RegisterSummaryRewrite.cpp` | `NOTDEC_WIDTH_STATS=1` 时每函数覆盖统计、`run()` 后打印 `WIDTHSTATS`；`NOTDEC_NOSEED=1` 时 `computeValueDemands` 永远传 `nullptr` |
+| `NativeRegisterPreSummaryPeephole.cpp` | `NOTDEC_NARROW_REASONS=1` 时打印 `NARROWREASONS` 失败原因计数 |
+
+命令（hexx64）：
+
+```bash
+build/bin/notdec-native-llvm /sn640/NotDec-Exp/Bench2/hexx64.so --all-confirmed \
+  --gtirb /tmp/hexx64/hexx64.gtirb --register-ssa-summary -o /tmp/x.ll 2>/tmp/x.err
+NOTDEC_NOSEED=1 NOTDEC_WIDTH_STATS=1 ...        # 关 seed 对照
+NOTDEC_NARROW_REASONS=1 ...                     # peephole 失败原因
+```
+
+pre-RE IR（当前 build，用于形态统计）：
+
+```bash
+build/bin/notdec-native-llvm /sn640/NotDec-Exp/Bench2/hexx64.so --all-confirmed \
+  --gtirb /tmp/hexx64/hexx64.gtirb --config <只有 instcombine 的 pipeline> -o pre-re.ll
+```
+
+pipeline-only 性能口径：
+
+```bash
+build/bin/notdec-native-llvm /path/to/pre-re.ll --all-confirmed \
+  [--config no-register-elimination.json] -o out.ll
+```
+
+## 12. 本轮结论
+
+- seed 逻辑的本质是"寄存器写边界上的虚拟写窄化"；它不是可选优化，而是当前 79.6%
+  读窄化的唯一来源。
+- 因此这个 pass **要和寄存器分析结合**（放在需求定点之后、IR 重写 + 重跑分析），
+  不能"整个分析之前一把梭"；分析之前的局部版本继续保留，作为便宜的快路径。
+- 写侧的"旧值"问题有解：先做零扩展物化消冗余（98.3% 的 32 位写会变成全宽 store），
+  剩下的用"保持声明宽度、窄化写入值"（B'）绕开定义范围变化；真改宽度的 B 和拆分 C
+  等 liveness 审计通过再上。
+- 下一步实现顺序：P1（E，独立收益、低风险）→ P2（局部读窄化收敛）→ P3（把窄化循环
+  接进 register-elimination 并删 seed 逻辑）→ P4（审计后再评估 B/C）。
