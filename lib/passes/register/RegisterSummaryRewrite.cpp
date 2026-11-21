@@ -829,10 +829,32 @@ uint64_t Analyzer::applyPartialWidthNarrowing() {
       llvm::Type *targetType =
           llvm::IntegerType::get(inst->getContext(), target);
       llvm::Value *truncated = builder.CreateTrunc(value, targetType);
-      llvm::Value *extended = builder.CreateZExt(truncated, value->getType());
       if (auto *call = llvm::dyn_cast<llvm::CallBase>(inst)) {
+        std::optional<NativeRegisterPartialWriteInfo> write =
+            parseNativeRegisterPartialWrite(*call);
+        if (write && Options.NarrowDeclaredWriteWidth && write->Global != nullptr) {
+          // B 模式：真改声明宽度。未写位保留旧值，所以只有在"这些位没人读"
+          // （observed ∩ exit 已保证）时才允许。
+          llvm::Function *narrowWrite =
+              getOrInsertNativeRegisterPartialWrite(
+                  *call->getModule(), write->Global->getType(), targetType,
+                  write->FullWidth, target);
+          llvm::CallInst *rewritten = builder.CreateCall(
+              narrowWrite, {write->Global, truncated,
+                            builder.getInt64(write->BitOffset)});
+          if (llvm::MDNode *metadata =
+                  call->getMetadata("notdec.register.access")) {
+            rewritten->setMetadata("notdec.register.access", metadata);
+          }
+          call->eraseFromParent();
+          ++changed;
+          ++writeChanges;
+          continue;
+        }
+        llvm::Value *extended = builder.CreateZExt(truncated, value->getType());
         call->setArgOperand(1, extended);
       } else if (auto *store = llvm::dyn_cast<llvm::StoreInst>(inst)) {
+        llvm::Value *extended = builder.CreateZExt(truncated, value->getType());
         store->setOperand(0, extended);
       } else {
         continue;

@@ -146,6 +146,12 @@ struct NativeRegisterSummaryOptions {
   // 窄化时是否也改寄存器写入值（B'：声明宽度不动，值换成 trunc+zext）。
   // 关掉只窄化读/load，用来分离两类改动对指标的影响。
   bool NarrowPartialWriteValues = true;
+  // B 模式：partial_write 真改声明宽度（.i32 → .i8），未写位保留旧值。
+  // 只在"写覆盖位里没人读"（observed ∩ exit 都为空）的位上启用，所以未写位
+  // 的旧值不会被观察到。整寄存器 store 不能改宽度，仍走 B'（值 trunc+zext）。
+  // hexx64 实测 B 比 B' 全面更好：指令 1,131,470→1,128,730、IR −200 KB、
+  // clobber 8,641→8,623、裸读 2,203→2,201，unknown 不变。
+  bool NarrowDeclaredWriteWidth = false;
   bool CollectExternalCallsiteEvidence = false;
   std::vector<NativeRegisterCallInputSlot> ExternalEvidenceSlots;
 };

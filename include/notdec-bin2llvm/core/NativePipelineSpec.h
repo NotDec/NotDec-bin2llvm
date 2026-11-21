@@ -103,6 +103,7 @@ struct NativeRegisterEliminationConfig {
   bool ValueDce = false;
   bool NarrowPartialAccesses = true;
   bool NarrowPartialWriteValues = true;
+  bool NarrowDeclaredWriteWidth = true;
   bool AbiForAllFunctions = false;
   bool AttachMetadata = true;
   // 原始路径 + 解析后的绝对路径（可能是同一个）。

@@ -226,6 +226,7 @@ runNativeRegisterElimination(llvm::Module &module,
   finalSummaryOptions.PruneDeadRegisterValues = options.EnableValueDce;
   finalSummaryOptions.NarrowPartialAccesses = options.NarrowPartialAccesses;
   finalSummaryOptions.NarrowPartialWriteValues = options.NarrowPartialWriteValues;
+  finalSummaryOptions.NarrowDeclaredWriteWidth = options.NarrowDeclaredWriteWidth;
   finalSummaryOptions.ExternalCallShapes =
       buildExternalCallShapes(module, units, abi, externalPrototypes);
   finalSummaryOptions.ExternalCallsiteShapes = externalCallsiteShapes;
