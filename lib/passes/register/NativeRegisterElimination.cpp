@@ -176,7 +176,8 @@ runNativeRegisterElimination(llvm::Module &module,
       collectRegisterUnits(module);
   (void)canonicalizeRegisterPointerPhiLoads(module, units);
   NativeRegisterPreSummaryPeepholeSummary peepholeSummary =
-      runNativeRegisterPreSummaryPeephole(module);
+      runNativeRegisterPreSummaryPeephole(module,
+                                          options.CollapseZeroExtension);
   if (options.PrintSummary) {
     printNativeRegisterPreSummaryPeepholeSummary(peepholeSummary, llvm::errs());
   }

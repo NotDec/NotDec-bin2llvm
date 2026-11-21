@@ -32,10 +32,16 @@ struct NativeRegisterPreSummaryPeepholeSummary {
   uint64_t FlagStoresSeen = 0;
   uint64_t DeadFlagStoresRemoved = 0;
   uint64_t DeadFlagValuesRemoved = 0;
+  // x86-64 的 32 位写零扩展在 p-code 里是显式物化的（`R8D = v; R8 = INT_ZEXT
+  // (R8D)`），lowering 落成"partial_write → 回读 → zext → 整存"。净效果就是
+  // `G = zext(v)`：写和回读之间没有观察者，可以一起删掉。
+  uint64_t ZeroExtensionCollapsed = 0;
 };
 
+
 NativeRegisterPreSummaryPeepholeSummary
-runNativeRegisterPreSummaryPeephole(llvm::Module &module);
+runNativeRegisterPreSummaryPeephole(llvm::Module &module,
+                                   bool CollapseZeroExtension = false);
 
 void printNativeRegisterPreSummaryPeepholeSummary(
     const NativeRegisterPreSummaryPeepholeSummary &summary,

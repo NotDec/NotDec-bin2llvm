@@ -1067,3 +1067,47 @@ instructions=1,128,733  IR=86,228,702 B  time=554 s  verify=ok
 unknown +2、裸读 −3、clobber +20、指令 +190、IR +0.08%、时间 +1.1%，
 read_entry 位总量 7,744 → 5,360（−31%）、exit_demand 5,782 → 5,144（−11%）、
 3,800+ 个函数的位级 facts 变窄。
+
+# E 重试：根因修掉后收益很大，但 default 仍先不动
+
+## 上一轮 E 失败的根因（这次修掉了）
+
+`computePartialDemands`（FunctionBuilder 的值需求）**不给寄存器写的值 seed**：寄存器写的
+消费者是"之后读这个寄存器的地方"，不在值图上。E 把零扩展物化消掉之后，`store zext(v)`
+的值就没有任何值图后继了 → 被 `rewriteUndemandedRegisterStoreOperands` 判零需求、
+下毒 → 后续寄存器读解析到 poison → `poison_range_extract_source` unknown。
+
+修法：seed 循环里给 `store`（寄存器写）和 `partial_write` 的写入值按**满宽** seed。
+这条本身是独立收益（下毒只保留给"值图上真的没人用"的子树）：
+
+| target | 修前 unknown | 修后 unknown |
+|---|---|---|
+| memcached | 4 | **2** |
+| hexx64 | 511 | **510** |
+
+## E 实测（hexx64 全量，同一输入）
+
+| 指标 | 不开 E（当前默认）| 开 E（`collapse_zero_extension=true`）| 变化 |
+|---|---|---|---|
+| zero_extension_collapsed | 0 | 57,725 | — |
+| `unknown` | 510 | 516 | **+6** |
+| 本地裸读 | 2201 | **2158** | −43 |
+| clobber 占位 | 8623 | **8150** | **−473** |
+| 指令数 | 1,128,752 | **1,088,384** | **−40,368（−3.6%）** |
+| IR 字节 | 86,229,078 | **83,187,550** | **−3.0 MB（−3.5%）** |
+| 时间 | 550 s | **495 s** | **−55 s（−10%）** |
+| verify | ok | ok | — |
+
+fortune：collapsed=333、unknown 0（不变）、verify ok。
+memcached：collapsed=5,466、unknown 2（与不开 E 相同）、指令 58,533 → 57,684。
+
+`unknown` 的 +6 全是 `return_binding_uses_clobber_value`（310 → 316），集中在 6 个
+函数的 RSI/RAX 返回槽：这些槽的值原本就是"调用后的任意值（clobber 占位）"，E 之后
+表示成带归因的 `notdec.unknown`——语义等价、只是记账从 clobber 变成 unknown。
+
+## 决策
+
+E 的收益（−473 clobber、−43 裸读、−3.6% 指令、−3.5% IR、−10% 时间）远大于 6 个
+"clobber→unknown" 的记账变化，但 unknown 是仓库的头号指标，**暂不默认打开**，
+用 `collapse_zero_extension` opt-in；下一轮把 6 个返回槽的绑定路径补上（让它们
+继续用 clobber 占位而不是 unknown），再默认打开。

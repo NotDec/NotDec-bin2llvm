@@ -593,8 +593,94 @@ void eraseDeadFlagValue(llvm::Instruction *root,
 
 } // namespace
 
+// 消掉零扩展物化：`partial_write.i<s>w(@G, v, off)` → `partial_read.i<s>w(@G,
+// off)` → `zext` → `store <full> @G`。整条链的净效果是 `G = zext(v)`（低位写 +
+// 回读 + 零扩展 + 整存），中间"只定义了低 s 位"的状态在四条指令之间没有观察者，
+// 所以写和回读可以一起删掉、把 zext 的源换成 v。
+//
+// 这条形态是 x86-64 32 位写零扩展的固定落法（hexx64 上 98.3% 的
+// partial_write.i64.i32），删掉它们能让 summary 直接看到全宽 store，少两个
+// 寄存器访问事件。
+bool collapseZeroExtensionMaterialization(
+    llvm::CallBase &valueWrite,
+    NativeRegisterPreSummaryPeepholeSummary &summary) {
+  std::optional<NativeRegisterPartialWriteInfo> write =
+      parseNativeRegisterPartialWrite(valueWrite);
+  if (!write || write->Global == nullptr || write->Value == nullptr ||
+      write->WriteWidth == 0 || write->WriteWidth >= write->FullWidth) {
+    return false;
+  }
+  llvm::GlobalVariable *destination = write->Global;
+  auto *backRead = llvm::dyn_cast_or_null<llvm::CallInst>(
+      valueWrite.getNextNode());
+  auto *extend = llvm::dyn_cast_or_null<llvm::ZExtInst>(
+      backRead != nullptr ? backRead->getNextNode() : nullptr);
+  auto *materialize = llvm::dyn_cast_or_null<llvm::StoreInst>(
+      extend != nullptr ? extend->getNextNode() : nullptr);
+  if (backRead == nullptr || extend == nullptr || materialize == nullptr) {
+    return false;
+  }
+  std::optional<NativeRegisterPartialReadInfo> back =
+      parseNativeRegisterPartialRead(*backRead);
+  if (!back || back->Global != destination ||
+      back->BitOffset != write->BitOffset ||
+      back->ReadWidth != write->WriteWidth) {
+    return false;
+  }
+  if (extend->getOperand(0) != backRead ||
+      materialize->getValueOperand() != extend ||
+      !isRegisterGlobalPointer(materialize->getPointerOperand(), destination)) {
+    return false;
+  }
+  if (materialize->isVolatile() || materialize->isAtomic() ||
+      !backRead->hasOneUse() || !extend->hasOneUse()) {
+    return false;
+  }
+  auto *registerType =
+      llvm::dyn_cast<llvm::IntegerType>(destination->getValueType());
+  auto *valueType = llvm::dyn_cast<llvm::IntegerType>(write->Value->getType());
+  if (registerType == nullptr || valueType == nullptr ||
+      registerType->getBitWidth() != write->FullWidth ||
+      valueType->getBitWidth() != write->WriteWidth ||
+      extend->getType() != registerType) {
+    return false;
+  }
+  extend->setOperand(0, write->Value);
+  backRead->eraseFromParent();
+  valueWrite.eraseFromParent();
+  ++summary.ZeroExtensionCollapsed;
+  return true;
+}
+
+uint64_t collapseZeroExtensionMaterializations(
+    llvm::Module &module,
+    NativeRegisterPreSummaryPeepholeSummary &summary) {
+  llvm::SmallVector<llvm::WeakVH, 64> candidates;
+  for (llvm::Function &function : module) {
+    if (function.isDeclaration()) {
+      continue;
+    }
+    for (llvm::Instruction &inst : llvm::instructions(function)) {
+      auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+      if (call != nullptr && parseNativeRegisterPartialWrite(*call)) {
+        candidates.emplace_back(call);
+      }
+    }
+  }
+  uint64_t before = summary.ZeroExtensionCollapsed;
+  for (llvm::WeakVH &handle : candidates) {
+    auto *call = llvm::dyn_cast_or_null<llvm::CallBase>(handle);
+    if (call == nullptr || call->getParent() == nullptr) {
+      continue;
+    }
+    (void)collapseZeroExtensionMaterialization(*call, summary);
+  }
+  return summary.ZeroExtensionCollapsed - before;
+}
+
 NativeRegisterPreSummaryPeepholeSummary
-runNativeRegisterPreSummaryPeephole(llvm::Module &module) {
+runNativeRegisterPreSummaryPeephole(llvm::Module &module,
+                                    bool CollapseZeroExtension) {
   NativeRegisterPreSummaryPeepholeSummary summary;
 
   // 死标志位物化先做：后面下标收窄的区间检查才看得到干净的值图。反复扫到不动为止——
@@ -687,6 +773,12 @@ runNativeRegisterPreSummaryPeephole(llvm::Module &module) {
       ++summary.ByteIndexSkipped;
     }
   }
+
+  // 放在按观察宽度收窄之后：narrowObservedReads 还要用"写 → 回读 → zext → 整存"
+  // 这条形态算观察窗口；消冗余本身不改观察到的位。
+  if (CollapseZeroExtension) {
+    (void)collapseZeroExtensionMaterializations(module, summary);
+  }
   return summary;
 }
 
@@ -703,7 +795,8 @@ void printNativeRegisterPreSummaryPeepholeSummary(
      << " byte_index_skipped=" << summary.ByteIndexSkipped
      << " flag_stores=" << summary.FlagStoresSeen
      << " dead_flag_stores=" << summary.DeadFlagStoresRemoved
-     << " dead_flag_values=" << summary.DeadFlagValuesRemoved << '\n';
+     << " dead_flag_values=" << summary.DeadFlagValuesRemoved
+     << " zero_extension_collapsed=" << summary.ZeroExtensionCollapsed << '\n';
 }
 
 } // namespace notdec::bin2llvm

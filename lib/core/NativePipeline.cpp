@@ -283,6 +283,7 @@ bool runRegisterEliminationStage(const NativeStageConfig &Stage,
   Options.NarrowPartialAccesses = Config.NarrowPartialAccesses;
   Options.NarrowPartialWriteValues = Config.NarrowPartialWriteValues;
   Options.NarrowDeclaredWriteWidth = Config.NarrowDeclaredWriteWidth;
+  Options.CollapseZeroExtension = Config.CollapseZeroExtension;
   Options.AbiForAllFunctions = Config.AbiForAllFunctions;
   Options.ForcedExternalAbiFunctions = Context.ForcedExternalAbiFunctions;
   Options.ForcedInternalAbiFunctions = Context.ForcedInternalAbiFunctions;

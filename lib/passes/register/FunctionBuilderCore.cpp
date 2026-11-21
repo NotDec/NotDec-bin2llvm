@@ -630,6 +630,21 @@ std::map<llvm::Value *, llvm::APInt> FunctionBuilder::computePartialDemands() {
         if (access.Unit == nullptr) {
           seedMemoryPointer(store->getPointerOperand());
           seedOperand(store->getValueOperand());
+          continue;
+        }
+        // 寄存器写的值：它的消费者是"之后读这个寄存器的地方"，不是值图上的
+        // 后继。只靠纯值链回传需求会把"只喂寄存器写"的值判成零需求并毒化
+        // （零扩展物化消冗余之后，store 的值就没有值图后继了）。这里按满宽
+        // seed，下毒只保留给"值图上真的没人用"的子树。
+        seedOperand(store->getValueOperand());
+        continue;
+      }
+      if (auto *call = llvm::dyn_cast<llvm::CallBase>(&inst)) {
+        std::optional<NativeRegisterPartialWriteInfo> partial =
+            parseNativeRegisterPartialWrite(*call);
+        if (partial && partial->Value != nullptr) {
+          // 同上：partial_write 的写入值也要满宽 seed。
+          seedOperand(partial->Value);
         }
         continue;
       }

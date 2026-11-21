@@ -223,6 +223,119 @@ bool testNarrowEntryRangeDoesNotCreateWholeEntryLoad() {
 }
 
 
+
+bool testZeroExtensionMaterializationCollapsed() {
+  llvm::LLVMContext context;
+  llvm::Module module("zero-extension-materialization", context);
+  attachTestAbi(module);
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  auto *i32Type = llvm::Type::getInt32Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *source = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "materialize_source");
+  auto *type = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+  llvm::Function *partialWrite =
+      notdec::bin2llvm::getOrInsertNativeRegisterPartialWrite(
+          module, rax->getType(), i32Type, 64, 32);
+  llvm::Function *partialRead =
+      notdec::bin2llvm::getOrInsertNativeRegisterPartialRead(
+          module, rax->getType(), i32Type, 64, 32);
+  llvm::Function *function = llvm::Function::Create(
+      type, llvm::GlobalValue::InternalLinkage, "zero_extension_materialization",
+      module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Value *value = builder.CreateTrunc(
+      builder.CreateLoad(i64Type, source, "source"), i32Type, "value32");
+  builder.CreateCall(partialWrite,
+                     {rax, value, llvm::ConstantInt::get(i64Type, 0)});
+  llvm::Value *read = builder.CreateCall(
+      partialRead, {rax, llvm::ConstantInt::get(i64Type, 0)}, "read32");
+  builder.CreateStore(builder.CreateZExt(read, i64Type), rax);
+  builder.CreateRetVoid();
+
+  auto summary =
+      notdec::bin2llvm::runNativeRegisterPreSummaryPeephole(module, true);
+  llvm::Function *rewritten =
+      module.getFunction("zero_extension_materialization");
+  llvm::StoreInst *store = nullptr;
+  if (rewritten != nullptr) {
+    for (llvm::BasicBlock &block : *rewritten) {
+      for (llvm::Instruction &inst : block) {
+        auto *candidate = llvm::dyn_cast<llvm::StoreInst>(&inst);
+        if (candidate != nullptr &&
+            candidate->getPointerOperand()->stripPointerCasts() == rax) {
+          store = candidate;
+        }
+      }
+    }
+  }
+  bool storedZeofValue = false;
+  if (store != nullptr) {
+    if (auto *zext = llvm::dyn_cast<llvm::ZExtInst>(store->getValueOperand())) {
+      storedZeofValue = zext->getOperand(0) == value;
+    }
+  }
+  return expect(summary.ZeroExtensionCollapsed == 1,
+                "zero extension materialization was not collapsed") &&
+         expect(rewritten != nullptr,
+                "zero extension materialization function disappeared") &&
+         expect(!hasPartialWriteCall(*rewritten),
+                "collapsed function kept the partial write") &&
+         expect(!hasPartialReadCall(*rewritten),
+                "collapsed function kept the back read") &&
+         expect(store != nullptr,
+                "collapsed function lost the full register store") &&
+         expect(storedZeofValue,
+                "collapsed store does not zero-extend the written value") &&
+         expect(!llvm::verifyModule(module, &llvm::errs()),
+                "module failed verifier after zero extension collapse test");
+}
+
+bool testZeroExtensionMaterializationRequiresAdjacency() {
+  llvm::LLVMContext context;
+  llvm::Module module("zero-extension-materialization-not-adjacent", context);
+  attachTestAbi(module);
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  auto *i32Type = llvm::Type::getInt32Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *source = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "materialize_source");
+  auto *type = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+  llvm::Function *partialWrite =
+      notdec::bin2llvm::getOrInsertNativeRegisterPartialWrite(
+          module, rax->getType(), i32Type, 64, 32);
+  llvm::Function *partialRead =
+      notdec::bin2llvm::getOrInsertNativeRegisterPartialRead(
+          module, rax->getType(), i32Type, 64, 32);
+  llvm::Function *function = llvm::Function::Create(
+      type, llvm::GlobalValue::InternalLinkage, "zero_extension_not_adjacent",
+      module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Value *value = builder.CreateTrunc(
+      builder.CreateLoad(i64Type, source, "source"), i32Type, "value32");
+  builder.CreateCall(partialWrite,
+                     {rax, value, llvm::ConstantInt::get(i64Type, 0)});
+  // 中间插一条对同一寄存器的整寄存器 load：写和回读不再相邻，折叠不安全。
+  (void)builder.CreateLoad(i64Type, rax, "sneak");
+  llvm::Value *read = builder.CreateCall(
+      partialRead, {rax, llvm::ConstantInt::get(i64Type, 0)}, "read32");
+  builder.CreateStore(builder.CreateZExt(read, i64Type), rax);
+  builder.CreateRetVoid();
+
+  auto summary =
+      notdec::bin2llvm::runNativeRegisterPreSummaryPeephole(module, true);
+  return expect(summary.ZeroExtensionCollapsed == 0,
+                "non-adjacent zero extension materialization was collapsed") &&
+         expect(!llvm::verifyModule(module, &llvm::errs()),
+                "module failed verifier after non-adjacent materialization");
+}
+
 bool testNarrowReturnSlotKeepsRangeCoordinates() {
   llvm::LLVMContext context;
   llvm::Module module("narrow-return-slot-coordinates", context);
@@ -1289,6 +1402,8 @@ int main() {
   ok &= testWidthNarrowNarrowsToHalfWordObservation();
   ok &= testWidthNarrowHandlesConstantShift();
   ok &= testNarrowReturnSlotKeepsRangeCoordinates();
+  ok &= testZeroExtensionMaterializationCollapsed();
+  ok &= testZeroExtensionMaterializationRequiresAdjacency();
   ok &= testWidthNarrowSkipsDivision();
   ok &= testDeadFlagStorePeepholeRemovesDeadChain();
   ok &= testDeadFlagStorePeepholeKeepsReadFlag();
