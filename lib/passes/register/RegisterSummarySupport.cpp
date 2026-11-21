@@ -369,6 +369,29 @@ std::map<llvm::Value *, llvm::APInt> computeValueDemands(
     enqueue(value, fullMaskForValue(value));
   };
 
+  // 地址链满宽（plan §8.3）：任何进入地址计算的整数位都必须满宽需求，否则
+  // 宽度窄化会把参与地址计算的高位截掉、生成错误地址。指针类型的值沿操作数
+  // 往下走（getelementptr 的 base/下标、bitcast、select、phi、inttoptr 的源），
+  // 走到整数就把整条整数链 seed 满宽。
+  llvm::SmallPtrSet<llvm::Value *, 32> seededAddresses;
+  std::function<void(llvm::Value *)> seedAddress = [&](llvm::Value *value) {
+    if (value == nullptr || !seededAddresses.insert(value).second) {
+      return;
+    }
+    value = value->stripPointerCasts();
+    if (value->getType()->isIntegerTy()) {
+      seed(value);
+      return;
+    }
+    if (value->getType()->isPointerTy()) {
+      if (auto *user = llvm::dyn_cast<llvm::User>(value)) {
+        for (llvm::Value *operand : user->operand_values()) {
+          seedAddress(operand);
+        }
+      }
+    }
+  };
+
   for (llvm::Instruction &inst : llvm::instructions(function)) {
     if (auto *ret = llvm::dyn_cast<llvm::ReturnInst>(&inst)) {
       if (llvm::Value *value = ret->getReturnValue()) {
@@ -402,8 +425,21 @@ std::map<llvm::Value *, llvm::APInt> computeValueDemands(
       }
       continue;
     }
+    if (auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst)) {
+      seedAddress(load->getPointerOperand());
+      continue;
+    }
+    if (auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(&inst)) {
+      seedAddress(gep->getPointerOperand());
+      continue;
+    }
+    if (auto *intToPtr = llvm::dyn_cast<llvm::IntToPtrInst>(&inst)) {
+      seedAddress(intToPtr->getOperand(0));
+      continue;
+    }
     if (auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
       RegisterAccess access = registerStore(*store, units);
+      seedAddress(store->getPointerOperand());
       llvm::Value *stored = store->getValueOperand();
       if (access.Unit == nullptr) {
         seed(stored);
