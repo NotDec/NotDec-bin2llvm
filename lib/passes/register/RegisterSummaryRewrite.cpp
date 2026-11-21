@@ -633,6 +633,29 @@ std::map<llvm::Function *, RegisterDemand>
                 &inst, PartialWidthPlan::WriteEntry{write->WriteWidth, target});
             continue;
           }
+          if (auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst)) {
+            RegisterAccess access = registerLoad(*load, Units);
+            if (access.Unit == nullptr ||
+                usableUnit(access.Unit->Global) == nullptr) {
+              continue;
+            }
+            // 整寄存器 load 只观察低 N 位：同样把宽度下沉成 partial_read。
+            if (!load->getType()->isIntegerTy() || load->isVolatile() ||
+                load->isAtomic()) {
+              continue;
+            }
+            unsigned declared = load->getType()->getIntegerBitWidth();
+            if (declared != registerBitWidth(*access.Unit)) {
+              continue;
+            }
+            unsigned target =
+                roundedWidth(valueDemand(load, valueDemands).getActiveBits());
+            if (target == 0 || target >= declared) {
+              continue;
+            }
+            plan.Loads.emplace(load, PartialWidthPlan::ReadEntry{declared, target});
+            continue;
+          }
           auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst);
           if (store == nullptr) {
             continue;
@@ -699,6 +722,35 @@ uint64_t Analyzer::applyPartialWidthNarrowing() {
       std::string name = call->getName().str();
       call->replaceAllUsesWith(extended);
       call->eraseFromParent();
+      if (!name.empty()) {
+        extended->setName(name);
+      }
+      ++changed;
+    }
+    for (auto &[load, entry] : plan.Loads) {
+      if (load->getParent() == nullptr) {
+        continue;
+      }
+      llvm::GlobalVariable *global = llvm::dyn_cast<llvm::GlobalVariable>(
+          load->getPointerOperand()->stripPointerCasts());
+      if (global == nullptr || !load->getType()->isIntegerTy() ||
+          load->getType()->getIntegerBitWidth() != entry.Declared) {
+        continue;
+      }
+      llvm::Function *narrowRead = getOrInsertNativeRegisterPartialRead(
+          *load->getModule(), global->getType(),
+          llvm::IntegerType::get(load->getContext(), entry.Target),
+          entry.Declared, entry.Target);
+      llvm::IRBuilder<> builder(load);
+      llvm::CallInst *narrow =
+          builder.CreateCall(narrowRead, {global, builder.getInt64(0)});
+      if (llvm::MDNode *metadata = load->getMetadata("notdec.register.access")) {
+        narrow->setMetadata("notdec.register.access", metadata);
+      }
+      llvm::Value *extended = builder.CreateZExt(narrow, load->getType());
+      std::string name = load->getName().str();
+      load->replaceAllUsesWith(extended);
+      load->eraseFromParent();
       if (!name.empty()) {
         extended->setName(name);
       }

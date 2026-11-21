@@ -344,6 +344,7 @@ struct PartialWidthPlan {
     unsigned Target = 0;
   };
   std::map<llvm::CallBase *, ReadEntry> Reads;
+  std::map<llvm::LoadInst *, ReadEntry> Loads;
   std::map<llvm::Instruction *, WriteEntry> Writes;
 };
 

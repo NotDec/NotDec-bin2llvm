@@ -737,3 +737,50 @@ fortune：窄化 on 时 `rewrites=375`，unknown 0、裸读 0、clobber 0、fact
      `demanded_returns=4625` 且 unknown 回到 509；
    - 两者都绿之后把默认打开、然后删掉 demand 里的值层（`computeValueDemands`
      只留给窄化 pass），兑现"demand 不用维护读需要多少位"。
+
+## 补充：整寄存器 load 也纳入计划（P3 第二轮）
+
+`PartialWidthPlan::Loads`：`load i64 @REG` 的值需求只有低 N 位时，同样下沉成
+`partial_read.i64.iK(@REG, 0)` + `zext`（跳过 volatile/atomic/非整数/非整宽/ignored）。
+
+hexx64（narrow on）：rewrites 78,454 → **79,629**（其中 load 1,175），
+`loads` 349,355 → 348,180，`read_entry` 17980 → **17947**，
+`demanded_returns` 4624，unknown 仍为 511，指令 1,132,012（+3,469，胶水大部分被
+后续 InstCombine 折掉），clobber 8549，时间 559 s。
+
+### 精度收益：379 个函数的位级 facts 变窄
+
+按函数逐个比 `!notdec.register.summary` 的位掩码（baseline vs narrow on），
+**379/4943 个函数**的 facts 变窄，典型：
+
+```
+FUN_48b90 RDX  read_entry FFFFFFFFFFFFFFFF -> FFFFFFFF
+FUN_48b90 RSI  read_entry FFFFFFFFFFFFFFFF -> FFFFFFFF
+FUN_49310 RAX  exit_demand FFFFFFFF        -> FF
+FUN_4a990 RDX  read_entry FFFFFFFF         -> FF
+FUN_166c00 RSI read_entry FFFFFFFF         -> FF
+```
+
+这正是"IR 自己表达宽度"的收益：之前靠值层掩码隐含的"只读低 32/8 位"，现在真的
+变成了 `partial_read.i64.i32/i8` 和 `read_entry=0xFFFFFFFF/0xFF`。
+
+### 剩余 2 个 unknown 的精确位置（待审计）
+
+`poison_call_argument` 176 → 178，只差一个函数 `FUN_12a0b0`：
+
+```llvm
+; baseline：第 6 个实参是 R8（两个 i32 段拼成 i64）
+%49 = call ... @FUN_4ae60(..., i64 %notdec.reg.insert.lower1179, ...)
+; narrow on：R8 的 phi 整段消失，实参变成 unknown
+%unknown.arg = call i64 @notdec.unknown.i64(), !notdec.unknown.source !8362
+%49 = call ... @FUN_4ae60(..., i64 %unknown.arg, ...)
+```
+
+`FUN_4ae60` 的 R8 入参需求被窄化（同批函数里 `read_entry FFFFFFFFFFFFFFFF -> FFFFFFFF`），
+调用点按新签名只需要低 32 位；但调用者的 R8 range 计划把整个 R8 赋值删掉了
+（连低位 phi 一起），实参因此落成 poison → `poison_call_argument` → unknown。
+
+也就是说：**窄化暴露了"callee 只需求 32 位时 caller 侧 range 赋值被整体丢掉"的一个
+既有缺口**（不是窄化本身写错：被删的 phi 低位本来是需要的）。下一步要么在
+call-site closure 里按新签名重算 R8 的 segment（保留低位），要么把"整段赋值"
+的删除条件收紧。这也是 §8 liveness 审计（P4）要覆盖的一条。
