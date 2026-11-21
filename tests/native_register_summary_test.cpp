@@ -1417,6 +1417,61 @@ bool testNarrowPartialAccessesNarrowsWriteValue() {
                 "module failed verifier after write narrowing");
 }
 
+
+// §8.3：喂地址的寄存器值必须满宽需求，不能被"窄观察"带到窄化。
+bool testNarrowPartialAccessesKeepsAddressChainWide() {
+  llvm::LLVMContext context;
+  llvm::Module module("summary-narrow-address-chain", context);
+  attachTestAbi(module);
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  auto *i8Type = llvm::Type::getInt8Ty(context);
+  auto *i32Type = llvm::Type::getInt32Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *sink8 = new llvm::GlobalVariable(
+      module, i8Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "address_sink8");
+  auto *sink32 = new llvm::GlobalVariable(
+      module, i32Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "address_sink32");
+  auto *type = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+  llvm::Function *function = llvm::Function::Create(
+      type, llvm::GlobalValue::ExternalLinkage, "narrow_address_chain", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Value *value = builder.CreateLoad(i64Type, rax, "reg64");
+  // 同一条值既当地址（必须满宽）又取低字节（窄观察）。
+  llvm::Value *pointer = builder.CreateIntToPtr(value, builder.getPtrTy());
+  builder.CreateStore(builder.CreateLoad(i8Type, pointer, "byte"), sink8);
+  builder.CreateStore(builder.CreateTrunc(value, i32Type), sink32);
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeRegisterSummaryOptions options;
+  options.NarrowPartialAccesses = true;
+  (void)notdec::bin2llvm::runNativeRegisterSummary(module, options);
+  llvm::Function *rewritten = module.getFunction("narrow_address_chain");
+  if (rewritten == nullptr) {
+    return expect(false, "address chain function disappeared");
+  }
+  // 整寄存器 load 必须保持满宽（不能被窄化成 partial_read）。
+  bool keptWideLoad = false;
+  for (llvm::BasicBlock &block : *rewritten) {
+    for (llvm::Instruction &inst : block) {
+      auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst);
+      if (load != nullptr && load->getType() == i64Type &&
+          load->getPointerOperand()->stripPointerCasts() == rax) {
+        keptWideLoad = true;
+      }
+    }
+  }
+  return expect(keptWideLoad,
+                "address-feeding register load was narrowed") &&
+         expect(countNarrowReadCalls(*rewritten, rax, 0, 8) == 0,
+                "address-feeding register read was narrowed to a byte") &&
+         expect(!llvm::verifyModule(module, &llvm::errs()),
+                "module failed verifier after address chain test");
+}
+
 // 注意：这是 "runNativeRegisterSummary 的 API 默认" 测试（默认 false）。
 // register-elimination 的生产默认在 NativeRegisterEliminationConfig 里是 true。
 bool testNarrowPartialAccessesOffByDefault() {
