@@ -1131,3 +1131,29 @@ E 的收益（−473 clobber、−43 裸读、−3.6% 指令、−3.5% IR、−1
   lighttpd 指令 −2.4%、IR −2.5%、裸读 −12。
 
 因此 E 改为 **默认打开**（`collapse_zero_extension = true`，可关）。
+
+### 最终默认配置（无 --config）hexx64 全量数字（E + 窄化 + B 全开）
+
+```
+zero_extension_collapsed=57725   register partial width narrowing: rewrites=60210
+notdec.unknown remaining: total=516
+local_register_reads=2157  clobber_placeholders=8147
+instructions=1,088,199  IR=83,172,220 B  verify=ok
+```
+
+对比最初基线（unknown 509 / 裸读 2204 / clobber 8603 / 指令 1,128,543 / IR 86,161,189）：
+
+| 指标 | 基线 | 最终默认 | 变化 |
+|---|---|---|---|
+| unknown | 509 | 516 | +7（+6 为 E 的 clobber→unknown 记账，+1 为 P0 之后窄化引入的变参槽）|
+| 本地裸读 | 2204 | 2157 | **−47** |
+| clobber 占位 | 8603 | **8147** | **−456** |
+| 指令数 | 1,128,543 | **1,088,199** | **−40,344（−3.6%）** |
+| IR 字节 | 86,161,189 | **83,172,220** | **−3.47%** |
+| read_entry 位总量 | 7744 | 5360 | **−31%** |
+| exit_demand 位总量 | 5782 | 5144 | **−11%** |
+| 时间 | 548 s | 495 s | **−10%** |
+
+fortune/memcached/vsftpd/lighttpd/libuv 的 unknown 与裸读全部持平（fortune 0/0、
+memcached 2/11、vsftpd 0/7、lighttpd 70/195、libuv 8/5），IR 与指令在轻量 target 上
+−0.4%~−2.5%。
