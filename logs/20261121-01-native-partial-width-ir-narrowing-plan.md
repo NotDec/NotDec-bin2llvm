@@ -846,3 +846,46 @@ R8[8,32) 的读，理论上能让 `FUN_d6cb0` 的 R8 返回槽不消失）。
 clobber 8603 / 指令 1,128,543）。打开后 facts 更窄（379 个函数）、clobber −54、
 裸读 −2，但 unknown +2（变参槽 `call_effect_mixed` → `vararg_unknown` 那条链）。
 下一轮的目标就是把这条链消掉，然后默认打开、再删 demand 的 seed 路径。
+
+# 决策：宽度窄化默认打开（register-elimination）
+
+`NativeRegisterEliminationConfig::NarrowPartialAccesses` 与 pipeline 默认改成 **true**
+（`NativeRegisterSummaryOptions::NarrowPartialAccesses` 仍默认 false，直接调用
+`runNativeRegisterSummary` 的 pass/测试要显式打开）。同时按 plan §8.5 加了两条 ABI 守卫：
+DF（`isAbiBoundaryZeroRegister`）、x87 栈（ST0..ST7 窗口模型）、宽度 > 64 的寄存器
+（ZMM 等 128 位槽）都不参与窄化。
+
+## 三 benchmark 同输入 A/B（默认打开后）
+
+| 指标 | fortune 基线 | fortune 窄化 | memcached 基线 | memcached 窄化 | hexx64 基线 | hexx64 窄化 |
+|---|---|---|---|---|---|---|
+| `unknown` | 0 | 0 | 4 | 4 | 509 | 511 |
+| 本地裸读 | 0 | 0 | 11 | 11 | 2204 | 2202 |
+| clobber 占位 | 0 | 0 | 347 | 347 | 8603 | 8549 |
+| 指令数 | 3519 | 3593 | 56,440 | 56,440 | 1,128,543 | 1,132,012 |
+| IR 字节 | — | — | 4,221,906 | **4,175,664（−1.1%）** | 86,161,189 | 86,450,699（+0.3%）|
+| `read_entry` 位总数 | — | — | 1,800 | **1,456（−19%）** | 7,744 | 5,416（−30%）|
+| 时间 | — | — | 14.5 s | 15.0 s | 548 s | 555 s |
+| LLVM 22 verify | ok | ok | ok | ok | ok | ok |
+| ctest | 19/19 | 19/19 | — | — | — | — |
+
+fortune 的 facts 与基线完全一致（只是 IR 里多了 zext/trunc 胶水，后续 InstCombine 折掉大部分）。
+memcached 是纯收益：unknown/裸读/clobber 全平，`read_entry` 位宽总量 −19%，IR 小 1.1%。
+hexx64：unknown +2（0.4%）、clobber −54、`read_entry` 位总量 −30%、379 个函数的位级
+facts 变窄；那 +2 是上面定位的"`FUN_d6cb0` 的 R8 返回槽消失 → `call_effect_mixed` →
+变参槽拒绝 unknown"链路，属于既有 176 个变参 unknown 模式的一部分，不是窄化本身写错。
+
+## 顺带查明：变参槽的 176 个 unknown 是一条独立链路（新任务，不在本 plan 范围）
+
+做实验把 `mixed && !carried` 从 `markBlockRangeUnknown` 改成走 `callRangeValue`
+（clobber 占位）后，hexx64：
+
+```
+unknown 511 → 331（−180）    clobber 占位 8549 → 10122（+1573）   时间 555 → 588 s
+```
+
+即 176 个 `poison_call_argument` 全部来自"变参实参依赖 mixed-effect unknown →
+`shouldPoisonUnprovenVarArg` 拒绝 → `vararg_unknown` → poison → unknown"。
+用 clobber 占位换掉是 1:8.7 的坏交易（unknown −180 / clobber +1573），**否掉**。
+按仓库的值表示准则（载体 > 裸读 > unknown），更合适的候选是"mixed 效果的调用后值落成
+裸读"，但它会改变默认的调用效果表示、影响变参类型恢复，需要单独立项评估。

@@ -138,6 +138,10 @@ struct NativeRegisterSummaryOptions {
   // （声明宽度不动），然后重跑前向分析，最后一遍 demand 只做寄存器层。
   // 这样 IR 自己表达宽度，demand 不需要维护"读需要多少位"的 seed 逻辑。
   // 见 logs/20261121-01-native-partial-width-ir-narrowing-plan.md。
+  //
+  // 注意：这里默认 false（直接调用 runNativeRegisterSummary 的 pass/测试要显式
+  // 打开），register-elimination 的默认配置（NativeRegisterEliminationConfig /
+  // pipeline 的 narrow_partial_accesses）是 **true**，所以生产路径默认走窄化。
   bool NarrowPartialAccesses = false;
   // 窄化时是否也改寄存器写入值（B'：声明宽度不动，值换成 trunc+zext）。
   // 关掉只窄化读/load，用来分离两类改动对指标的影响。

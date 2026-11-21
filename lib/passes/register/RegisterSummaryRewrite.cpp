@@ -394,11 +394,12 @@ llvm::APInt
 
 std::map<llvm::Function *, RegisterDemand>
   Analyzer::analyzeCallerDemand(llvm::Function &function) {
-    // 两层定点（Arch2 §10.1）：值层的初始需求决定寄存器读的位宽，寄存器层的
-    // 后向走查又反过来决定"某个寄存器写有哪些位真的会被读"。第一轮从满宽
-    // 开始（与旧行为一致），之后把观察位反馈给值层再走一遍，直到两层都稳定。
-    // 每轮都是上界（写观察位 = 该写之后仍被读的位，值层只会越收越窄），
-    // 单调下降保证停在最大不动点，不会比真实需求少。
+    // 两种模式：
+    // - UseValueDemandLayer = true：两层定点（Arch2 §10.1），产出的是"每条例读
+    //   的需求位宽"（宽度计划），供 NarrowPartialAccesses 物化进 IR；值层与
+    //   寄存器层交替到不动点，观察位是上界、单调收窄。
+    // - UseValueDemandLayer = false：纯寄存器层一遍。读按 IR 声明宽度记账，
+    //   产出最终 facts；此时不需要值层的"读需要多少位" seed。
     std::map<llvm::BasicBlock *, RegisterDemand> in;
     std::map<llvm::BasicBlock *, RegisterDemand> out;
     std::map<llvm::Function *, RegisterDemand> additions;
@@ -581,11 +582,27 @@ std::map<llvm::Function *, RegisterDemand>
       };
       auto usableUnit = [&](llvm::GlobalVariable *global) -> const RegisterUnit * {
         auto unitIt = Units.find(global);
-        if (unitIt == Units.end() || isIgnored(unitIt->second, Options) ||
-            isAbiBoundaryZeroRegister(unitIt->second.Name)) {
+        if (unitIt == Units.end() || isIgnored(unitIt->second, Options)) {
           return nullptr;
         }
-        return &unitIt->second;
+        const RegisterUnit &unit = unitIt->second;
+        // ABI 边界规则（plan §8.5）：DF 在边界上是常量 0，不走窄化。
+        if (isAbiBoundaryZeroRegister(unit.Name)) {
+          return nullptr;
+        }
+        // x87 栈是窗口模型（128 位窗口 + 空槽 poison），窄化会破坏窗口语义。
+        // 名字形如 ST0..ST7（见 isX87StackRegisterName）。
+        llvm::StringRef name = unit.Name;
+        if (name.size() == 3 && name.starts_with("ST") && name[2] >= '0' &&
+            name[2] <= '7') {
+          return nullptr;
+        }
+        // 只窄化 64 位以内的寄存器（GPR / flag）：ZMM 等宽寄存器有专门的
+        // 128 位槽/ABI 规则，读窄化收益小、风险大。
+        if (registerBitWidth(unit) > 64) {
+          return nullptr;
+        }
+        return &unit;
       };
       for (llvm::BasicBlock &block : function) {
         for (llvm::Instruction &inst : block) {

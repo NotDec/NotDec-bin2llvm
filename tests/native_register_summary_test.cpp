@@ -1417,6 +1417,8 @@ bool testNarrowPartialAccessesNarrowsWriteValue() {
                 "module failed verifier after write narrowing");
 }
 
+// 注意：这是 "runNativeRegisterSummary 的 API 默认" 测试（默认 false）。
+// register-elimination 的生产默认在 NativeRegisterEliminationConfig 里是 true。
 bool testNarrowPartialAccessesOffByDefault() {
   llvm::LLVMContext context;
   llvm::Module module("summary-narrow-partial-default", context);

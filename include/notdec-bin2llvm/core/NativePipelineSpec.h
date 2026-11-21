@@ -101,7 +101,7 @@ struct NativeRegisterEliminationConfig {
   bool PostRewriteInstCombine = true;
   bool VarArgRecovery = true;
   bool ValueDce = false;
-  bool NarrowPartialAccesses = false;
+  bool NarrowPartialAccesses = true;
   bool NarrowPartialWriteValues = true;
   bool AbiForAllFunctions = false;
   bool AttachMetadata = true;

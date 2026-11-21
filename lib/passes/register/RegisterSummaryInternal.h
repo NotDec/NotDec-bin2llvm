@@ -253,6 +253,12 @@ llvm::APInt trimmedMask(const llvm::APInt &mask, unsigned width);
 
 // 值层需求：从函数内"可观察使用"反向传播位掩码，回答"这次读需要多少位"。
 //
+// 用途已经收窄：它只服务宽度窄化 pass（NarrowPartialAccesses）——把每条例读的
+// 需求位宽算出来，物化进 IR（partial_read 收窄 / 寄存器写入值截断）。最终交给
+// 签名重写/IR 重写的 facts 来自纯寄存器层 demand（liveBeforeBlock 的
+// valueDemands == nullptr 路径），不再消费这里的掩码，所以 demand 侧不需要再
+// 维护"读需要多少位"的 seed。
+//
 // observedWrites 是寄存器层反馈（见 liveBeforeBlock 的注释）：寄存器写指令 →
 // 该写之后该寄存器还会被读的位（寄存器坐标，可能为 0）。为空表示第一轮，所有
 // 寄存器写按满宽 seed；非空时按观察位收窄。两层交替迭代到不动点才对齐。
@@ -537,10 +543,12 @@ public:
   // 把 WidthPlans 物化进 IR（读收窄 + 写值截断），返回改动条数。
   uint64_t applyPartialWidthNarrowing();
 
-  // 块级寄存器后向走查。observedWrites 非空时额外记录每个寄存器写指令在
-  // "该写之后"仍被读的位（寄存器坐标）：写覆盖的位里只有这些位需要写入值，
-  // 这就是反馈给值层初始需求的按位活跃信息。store 记录整寄存器、partial_write
-  // 记录写入位段，未写位不算该写提供的值。
+  // 块级寄存器后向走查。valueDemands 非空时（宽度窄化 pass）读按值层需求位记账；
+  // 为空时（最终 demand）读按 IR 里的声明宽度整段记账——宽度已经在 IR 里，不需要
+  // 值层。observedWrites 非空时额外记录每个寄存器写指令在"该写之后"仍被读的位
+  // （寄存器坐标）：写覆盖的位里只有这些位需要写入值，这是宽度窄化 pass 用来
+  // 收窄写入值的按位活跃信息（也供 value_dce 用）。store 记录整寄存器、
+  // partial_write 记录写入位段，未写位不算该写提供的值。
   RegisterDemand
   liveBeforeBlock(llvm::BasicBlock &block, RegisterDemand live,
                   std::map<llvm::Function *, RegisterDemand> &additions,
