@@ -623,3 +623,58 @@ unknown（死占位，还把 unknown 计数抬高）。现在先沿线性 insert
 
 fortune：19/19 用例继续通过（unknown 0）。
 
+
+# 实现记录：P1 零扩展物化消冗余（E）——实测后暂缓
+
+## 做了什么
+
+在 pre-summary peephole 末尾（`narrowObservedReads` 之后）加
+`collapseZeroExtensionMaterializations`，匹配：
+
+```
+partial_write.i64.i32(@G, v, 0)   ; 紧邻
+%r = partial_read.i64.i32(@G, 0)  ; 紧邻
+%e = zext %r to i64               ; 紧邻
+store i64 %e, ptr @G
+```
+
+两种落法都实现并测过：
+
+- **完全消冗余**：删 `partial_write` + 回读，`zext` 源换成 `v`（净效果 `G = zext(v)`）。
+- **回读转发**：只把回读的使用者换成 `v`、删回读，保留 `partial_write`（纯 SSA 等价，
+  不动寄存器定义）。
+
+hexx64 触发 57,725 次 / 59,343 个 32 位写（和形态统计的 98.3% 一致）。
+
+## 实测（hexx64 全量，同一输入）
+
+| 指标 | P0 基线 | 完全消冗余 | 回读转发 |
+|---|---|---|---|
+| 指令数 | 1,128,543 | **1,088,681**（−3.5%）| 1,123,714（−0.4%）|
+| 本地裸读 | 2204 | 2164 | 2204 |
+| clobber 占位 | 8603 | **8174**（−429）| 8568（−35）|
+| `unknown` | 509 | **555（+46）** | 511（+2）|
+| 其中 `poison_range_extract_source` | 1 | **41（+40）** | 1 |
+| 其中 `return_binding_uses_clobber_value` | 310 | 316 | 312 |
+| 时间 | 548 s | 480 s | 487 s |
+
+## 结论：暂缓，原因不是形态识别而是需求/下毒机器
+
+完全消冗余会把"低半段已被 partial_write 定义"这个 range 边界去掉，改成一次全宽
+store。之后个别函数（hexx64 `FUN_5ae00` 一类"CF → 另一个寄存器物化"的链）在
+`rewritePartialWrites` 的 `rewriteUndemandedRegisterStoreOperands` 里被判成
+"零需求"并下毒（`!notdec.register.summary_ssa.zero_demand_operand`，`original_opcode=icmp`），
+真实计算链断掉，最后以 `poison_range_extract_source` 的形式变成 unknown。
+
+- 用 `residue_removal=false` 的 stage dump 定位到：`%12 = zext i1 poison
+  (!zero_demand_operand)`，被下毒的是 CF 物化链上的 `icmp`；
+- 根因在 `FunctionBuilder::computePartialDemands` 的需求种子：寄存器 store 的写入值
+  不直接 seed，只依赖"下游纯值链"回传需求。回读转发版保留了 partial_write，链形状
+  不变，所以只有 +2（来自个别返回绑定），完全消冗余则放大到 +46。
+- 这正是 P3 要动的那套机器（把值层搬进窄化 pass、demand 只做寄存器层）。**等 P3
+  落地后再回来做 E**；那时全宽 store 上做值层窄化（B'）是安全的，也不会再依赖
+  poison 式的"零需求"判定。
+
+回读转发版虽然只 +2、−35 clobber，但收益（−0.4% 指令）不值得引入任何回归，也一并
+回滚。当前代码树保留 P0 的提交 `af4e86d`，E 的代码不落地（实现思路和匹配器留在本节，
+P3 之后可直接复用）。
