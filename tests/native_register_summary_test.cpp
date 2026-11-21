@@ -1419,6 +1419,77 @@ bool testNarrowPartialAccessesNarrowsWriteValue() {
 
 
 
+
+// B 模式：partial_write 真改声明宽度（.i32 → .i8），未写位保留旧值。
+bool testNarrowPartialAccessesShrinksWriteDeclaredWidth() {
+  llvm::LLVMContext context;
+  llvm::Module module("summary-narrow-write-declared", context);
+  attachTestAbi(module);
+  llvm::GlobalVariable *r10 = createRegisterGlobal(module, "R10");
+  auto *i8Type = llvm::Type::getInt8Ty(context);
+  auto *i32Type = llvm::Type::getInt32Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *source = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "declared_write_source");
+  auto *sink = new llvm::GlobalVariable(
+      module, i8Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "declared_write_sink");
+  auto *type = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+  llvm::Function *function = llvm::Function::Create(
+      type, llvm::GlobalValue::ExternalLinkage, "narrow_write_declared", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Function *partialWrite =
+      notdec::bin2llvm::getOrInsertNativeRegisterPartialWrite(
+          module, r10->getType(), i32Type, 64, 32);
+  llvm::Function *partialRead =
+      notdec::bin2llvm::getOrInsertNativeRegisterPartialRead(
+          module, r10->getType(), i8Type, 64, 8);
+  llvm::Value *value = builder.CreateTrunc(
+      builder.CreateLoad(i64Type, source, "source"), i32Type, "value32");
+  builder.CreateCall(partialWrite,
+                     {r10, value, llvm::ConstantInt::get(i64Type, 0)});
+  llvm::Value *read = builder.CreateCall(
+      partialRead, {r10, llvm::ConstantInt::get(i64Type, 0)}, "read8");
+  builder.CreateStore(read, sink);
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeRegisterSummaryOptions options;
+  options.NarrowPartialAccesses = true;
+  (void)notdec::bin2llvm::runNativeRegisterSummary(module, options);
+  llvm::Function *rewritten = module.getFunction("narrow_write_declared");
+  if (rewritten == nullptr) {
+    return expect(false, "declared write function disappeared");
+  }
+  bool shrunk = false;
+  bool keptWide = false;
+  for (llvm::BasicBlock &block : *rewritten) {
+    for (llvm::Instruction &inst : block) {
+      auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+      if (call == nullptr) {
+        continue;
+      }
+      std::optional<notdec::bin2llvm::NativeRegisterPartialWriteInfo> write =
+          notdec::bin2llvm::parseNativeRegisterPartialWrite(*call);
+      if (!write || write->Global != r10) {
+        continue;
+      }
+      if (write->WriteWidth == 8) {
+        shrunk = true;
+      }
+      if (write->WriteWidth == 32) {
+        keptWide = true;
+      }
+    }
+  }
+  return expect(shrunk, "partial write declared width was not shrunk to i8") &&
+         expect(!keptWide, "narrowed partial write kept the i32 declaration") &&
+         expect(!llvm::verifyModule(module, &llvm::errs()),
+                "module failed verifier after declared write width test");
+}
+
 // §8.1：出口需求（返回槽/callee-saved 透传）要的位不能被写窄化清零。
 bool testNarrowPartialAccessesKeepsExitDemandWide() {
   llvm::LLVMContext context;
