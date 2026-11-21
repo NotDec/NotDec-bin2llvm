@@ -985,3 +985,20 @@ unknown / 裸读 / clobber 三项在三个 target 上都没有变化。
 hexx64 的 clobber 占位从 8,549 回到 8,641（基线 8,603）：移位/除法不再被不安全管理窄化后，
 有一批值保持满宽、最后落成 clobber 占位，属于"用一点占位换语义正确"的交换；
 read_entry 位总量反而更好（5,416 → 5,360）。verify ok、ctest 19/19。
+
+## P2 结论：局部的 byte-index 读窄化（pre-summary peephole）已经被分析级窄化基本覆盖
+
+把 peephole 的 `narrowObservedReads`（`byte_index_*`，hexx64 上 662 条）临时关掉 A/B：
+
+| target | 指标 | 保留局部窄化 | 关掉局部窄化 |
+|---|---|---|---|
+| memcached | unknown / 裸读 / 指令 | 4 / 11 / 58,536 | 4 / 11 / 58,535 |
+| hexx64 | unknown | 511 | 511 |
+| hexx64 | 本地裸读 / clobber | 2203 / 8641 | 2208 / 8646 |
+| hexx64 | 指令 / IR 字节 / 时间 | 1,131,470 / 86,430,863 / 551 s | 1,131,527 / 86,450,799 / 548 s |
+
+结论：分析级窄化把 662 条局部窄化里的绝大部分也做掉了，剩下只有 +5 裸读 / +5 clobber /
+20 KB IR 的差别（换来 ~3 s）。**保留**局部 pass（便宜、指标略好），但可以确定
+"局部读窄化"不再是主线：以后如果要简化，删掉它的代价只有这点。
+P2 计划里"把宽度口径统一到 8/16/32/64"的目标由分析级窄化的 `roundedWidth` 承担，
+局部 pass 只保留形态识别（byte-index / register move / half-word / constant shift）。
