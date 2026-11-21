@@ -962,3 +962,26 @@ unknown / 裸读 / clobber 三项在三个 target 上都没有变化。
 | §8.4 不用 poison 表达未观察位 | 满足：B' 用 0（trunc+zext） |
 | §8.5 ABI 边界规则 | DF / x87 栈 / >64 位寄存器显式跳过 |
 | §8.6 验证手段 | LLVM 22 verify ✓、fortune 19/19 ✓、hexx64/memcached A/B ✓、单测 5 个（读窄化 / 写值窄化 / 默认关 / 返回出口 / 地址链）；手抽 asm 对照与 Bench2 六 target 未做 |
+
+## §8.2 补齐：移位/除法的需求传递规则
+
+值层 `computeValueDemands` 的 transfer 原来对 `shl`/`ashr`/`udiv`/`sdiv`/`urem`/`srem`
+都走 `default`（把结果需求原样套到两个操作数），这既漏需求也不安全：
+
+- `shl x, c`：结果 [c,c+n) 来自源 [0,n)，原样套会把源的 [c,c+n) 要成需求、漏掉
+  真正用到的 [0,n) → 窄化会截掉参与运算的低位；
+- `ashr x, c`：结果高位是符号扩展，源至少要符号位；
+- 除法/取模：两位不同商/余数就整条变，必须满宽（和 peephole 的
+  `testWidthNarrowSkipsDivision` 同一条规则）。
+
+补齐后（默认开）：
+
+| target | rewrites | unknown | 裸读 | clobber | read_entry 位 |
+|---|---|---|---|---|---|
+| fortune | 403 → **370**（load 30→9，写 319→307）| 0 | 0 | 0 | — |
+| memcached | 6,131 → **6,138** | 4 | 11 | 347 | 1,456（不变）|
+| hexx64 | 80,027 → **79,737** | 511 | 2203 | 8,641 | **5,360**（基线 7,744，−31%）|
+
+hexx64 的 clobber 占位从 8,549 回到 8,641（基线 8,603）：移位/除法不再被不安全管理窄化后，
+有一批值保持满宽、最后落成 clobber 占位，属于"用一点占位换语义正确"的交换；
+read_entry 位总量反而更好（5,416 → 5,360）。verify ok、ctest 19/19。

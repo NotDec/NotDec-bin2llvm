@@ -540,6 +540,54 @@ std::map<llvm::Value *, llvm::APInt> computeValueDemands(
         enqueue(inst->getOperand(0), demand);
       }
       break;
+    case llvm::Instruction::Shl:
+      // 左移 c 位：结果 [c, c+n) 来自源 [0, n)，所以源的需求要右移 c
+      // （默认规则会把结果的需求原样套到源上，既多要高位、又漏掉低 c 位）。
+      if (auto *shift =
+              llvm::dyn_cast<llvm::ConstantInt>(inst->getOperand(1))) {
+        unsigned srcWidth = valueBitWidth(inst->getOperand(0));
+        unsigned amount = shift->getLimitedValue();
+        if (amount < srcWidth) {
+          enqueue(inst->getOperand(0),
+                  demand.lshr(amount).zextOrTrunc(srcWidth));
+        }
+      } else {
+        for (llvm::Value *operand : inst->operand_values()) {
+          enqueue(operand, fullMaskForValue(operand));
+        }
+      }
+      break;
+    case llvm::Instruction::AShr:
+      // 算术右移：结果低位来自源 [c, ...)，高位是符号扩展，所以源至少要
+      // 符号位；保守地按 demand 左移 c 再并上符号位。
+      if (auto *shift =
+              llvm::dyn_cast<llvm::ConstantInt>(inst->getOperand(1))) {
+        unsigned srcWidth = valueBitWidth(inst->getOperand(0));
+        unsigned amount = shift->getLimitedValue();
+        if (amount < srcWidth && srcWidth != 0) {
+          llvm::APInt srcDemand = demand.shl(amount).zextOrTrunc(srcWidth);
+          if (!demand.isZero()) {
+            srcDemand |= llvm::APInt::getSignMask(srcWidth);
+          }
+          enqueue(inst->getOperand(0), srcDemand);
+        }
+      } else {
+        for (llvm::Value *operand : inst->operand_values()) {
+          enqueue(operand, fullMaskForValue(operand));
+        }
+      }
+      break;
+    case llvm::Instruction::UDiv:
+    case llvm::Instruction::SDiv:
+    case llvm::Instruction::URem:
+    case llvm::Instruction::SRem:
+      // 除数/被除数只要有一位不同，商/余数就可能整条变化：两边都按满宽
+      // 需求，绝不窄化（与 pre-summary peephole 的 testWidthNarrowSkipsDivision
+      // 同一条规则）。
+      for (llvm::Value *operand : inst->operand_values()) {
+        enqueue(operand, fullMaskForValue(operand));
+      }
+      break;
     case llvm::Instruction::Xor:
       // `xor x, x` is a pure zeroing idiom.  Treating it like a normal binary
       // op would make the cleared register look like a real entry-register
