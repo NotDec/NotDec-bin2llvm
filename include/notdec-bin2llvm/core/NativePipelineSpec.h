@@ -105,6 +105,9 @@ struct NativeRegisterEliminationConfig {
   bool NarrowPartialWriteValues = true;
   bool NarrowDeclaredWriteWidth = true;
   bool CollapseZeroExtension = true;
+  // 未被证明的变参槽实参落成调用点裸读而不是 vararg_unknown（默认关，见
+  // NativeRegisterEliminationOptions::UnprovenVarArgBareRead）。
+  bool UnprovenVarArgBareRead = true;
   bool AbiForAllFunctions = false;
   bool AttachMetadata = true;
   // 原始路径 + 解析后的绝对路径（可能是同一个）。

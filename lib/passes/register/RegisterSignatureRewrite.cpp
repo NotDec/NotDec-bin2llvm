@@ -1,5 +1,7 @@
 #include "RegisterEliminationInternal.h"
 
+#include "notdec-bin2llvm/intrinsics/NativeRegisterPartialRead.h"
+
 namespace notdec::bin2llvm {
 
 void addFunctionSummary(NativeRegisterEliminationSummary &total,
@@ -1014,10 +1016,68 @@ llvm::Value *callerEntryArgumentForSlot(
   return nullptr;
 }
 
+namespace {
+
+// 变参槽里"未被证明"的实参：原来走 vararg_unknown → poison → unknown 的往返
+// （内部 callee 再由 final cleanup 兜底成 attributed unknown）。这里优先落成
+// 调用点裸读（partial_read / load @REG）：它保留"哪个寄存器、哪几位、在哪"，
+// 既不毒化也不丢信息（寄存器值表示准则：载体 > 裸读 > unknown）。栈槽、x87、
+// 非整数槽做不到裸读，回落到原路径。
+llvm::Value *unprovenVarArgBareReadHelper(llvm::Module &module,
+                                    llvm::IRBuilder<> &builder,
+                                    const CallArgStoreBinding &binding,
+                                    llvm::Value *slotValue) {
+  const RegisterUnit *unit = binding.Unit;
+  if (unit == nullptr || unit->Global == nullptr || slotValue == nullptr) {
+    return nullptr;
+  }
+  llvm::Type *slotType = slotValue->getType();
+  if (!slotType->isIntegerTy()) {
+    return nullptr;
+  }
+  if (isX87StackRegisterName(unit->Name)) {
+    return nullptr;
+  }
+  auto *storageInt =
+      llvm::dyn_cast<llvm::IntegerType>(unit->Global->getValueType());
+  if (storageInt == nullptr) {
+    return nullptr;
+  }
+  unsigned fullWidth = storageInt->getBitWidth();
+  unsigned readWidth = slotType->getIntegerBitWidth();
+  if (fullWidth == 0 || readWidth == 0 || readWidth > fullWidth) {
+    return nullptr;
+  }
+  llvm::LLVMContext &context = module.getContext();
+  llvm::Instruction *read = nullptr;
+  if (readWidth == fullWidth) {
+    llvm::LoadInst *load = builder.CreateLoad(
+        unit->Global->getValueType(), unit->Global, unit->Name + ".vararg_read");
+    read = load;
+  } else {
+    llvm::Function *callee = getOrInsertNativeRegisterPartialRead(
+        module, unit->Global->getType(), slotType, fullWidth, readWidth);
+    llvm::CallInst *call = builder.CreateCall(
+        callee, {unit->Global, builder.getInt64(0)},
+        unit->Name + ".vararg_read");
+    read = call;
+  }
+  read->setMetadata("notdec.register.access",
+                    registerAccessNode(context, *unit));
+  llvm::Metadata *fields[] = {
+      llvm::MDString::get(context, "reason=vararg_arg_uses_unknown_value")};
+  read->setMetadata("notdec.register.summary_ssa.vararg_read",
+                    llvm::MDNode::get(context, fields));
+  return read;
+}
+
+} // namespace
+
 void rewriteSignatureShapes(
     llvm::Module &module, SignatureRewriteState &state,
     const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
-    const AbiFacts &abi, NativeRegisterEliminationSummary &summary) {
+    const AbiFacts &abi, NativeRegisterEliminationSummary &summary,
+    bool unprovenVarArgBareRead) {
   std::map<llvm::Function *, llvm::Function *> replacements;
   std::map<llvm::Function *, const SignatureShape *> rewrittenFunctionShapes;
   std::vector<std::pair<llvm::Function *, SignatureShape>> replacementShapes;
@@ -1288,13 +1348,23 @@ void rewriteSignatureShapes(
           state.Warnings.push_back(finalCallRegisterWarning(
               binding.Unit == nullptr ? "" : binding.Unit->Name, "call_arg",
               reason));
-          llvm::Function *unknown =
-              getOrInsertVarArgUnknownHelper(module, value->getType());
-          value = oldCallBuilder.CreateCall(unknown);
-          attachUnknownValueMetadata(
-              value, reason, oldCall->getFunction()->getName(),
-              rewrittenCalleeName,
-              binding.Unit == nullptr ? "" : binding.Unit->Name, "call_arg");
+          llvm::Value *bareRead =
+              unprovenVarArgBareRead && unknownValue
+                  ? unprovenVarArgBareReadHelper(module, oldCallBuilder,
+                                                 binding, value)
+                  : nullptr;
+          if (bareRead != nullptr) {
+            value = bareRead;
+            ++summary.VarArgBareReads;
+          } else {
+            llvm::Function *unknown =
+                getOrInsertVarArgUnknownHelper(module, value->getType());
+            value = oldCallBuilder.CreateCall(unknown);
+            attachUnknownValueMetadata(
+                value, reason, oldCall->getFunction()->getName(),
+                rewrittenCalleeName,
+                binding.Unit == nullptr ? "" : binding.Unit->Name, "call_arg");
+          }
         }
         if (binding.ValueType != nullptr &&
             value->getType() != binding.ValueType) {

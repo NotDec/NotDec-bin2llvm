@@ -1230,3 +1230,67 @@ metadata、旧 load 被摘掉），因此在干净 HEAD 上就是红的。之前
 `rewriteUndemandedRegisterStoreOperands` 实际已是死路径（只剩"mask/trunc 折成
 零 demand"的罕见情形）。要么删掉这套机制和 4 个计数（`partial_demand_*`），要么
 给它换成"按寄存器写观察位 seed"的精确版；现在先留着，单独一轮处理。
+
+# §9 "mixed 调用效果 → 裸读"实验与最终落点（变参槽裸读，2026-11-22）
+
+原始设想：把调用边界上"mixed 效果"（callee 可能写、也可能保留这几位）的调用后
+值从 `notdec.unknown` 换成裸读，从而消掉 `poison_call_argument` 那 178 个 unknown。
+
+## 9.1 三种实现与实测（hexx64 全量，同构建 A/B）
+
+| 变体 | unknown | 裸读(本地) | clobber 占位 | 时间 |
+|---|---|---|---|---|
+| 基线（mixed=unknown） | 516 | 2157 | 8147 | 503 s |
+| A：调用点 eager 裸读 | — | — | — | memcached +15.6%（51,400 条死读） |
+| B：使用点 lazy 裸读 | **336** | 2171 | **9232（+1085）** | 510 s |
+| C：变参槽裸读（最终） | **338** | 2319 | **8147（不变）** | 513 s |
+
+两个被否掉的变体、原因：
+
+- **A（eager：每个 mixed (call, range) 都在调用点造裸读）**：memcached 上造了
+  51,400 条裸读，绝大多数没人用，最后被 DCE 掉，但编译时间 13.6s→15.7s（+15.6%），
+  超过 10% 的红线。
+- **B（lazy：在真正需要值的地方补裸读）**：确实消掉 180 个 unknown，但请求值的位置
+  在 **CFG 汇合点**，汇合点要建 phi 就必须向各前驱要值，于是前驱的调用点被拖出一堆
+  `summary_clobber` 占位：clobber 8147→9232（+1085）。这是 1:6 的坏交易（与之前
+  被否的 1:8.7 同类）。
+- 结论：**"换掉 mixed 边界值"本身不划算**——unknown 便宜的原因正是它在汇合点短路，
+  不把"要一个值"的需求传播到前驱。
+
+## 9.2 采用：只换变参槽的实参（C）
+
+问题真正的落点在 `shouldPoisonUnprovenVarArg` 拒绝的那个**实参值**上：
+`vararg_unknown → poison → unknown` 的往返只为了给"依赖 unknown 占位的变参槽"
+一个占位。这里换成**调用点裸读**：`load @REG` / `partial_read.i64.iN(@REG, 0)`
+（`!notdec.register.summary_ssa.vararg_read` 标记），保留寄存器/位段/位置，
+既不毒化也不丢信息（寄存器值表示准则：载体 > 裸读 > unknown）。
+
+配套的关键一点：`collectAccesses` 跳过带 `vararg_read` 标记的读——它是**既定
+表示**，不是待解析的缺口。不跳过的话，清理遍会把它解析回上一个调用点的
+`summary_clobber` 占位，clobber 又会涨回去（memcached 实测 +2，hexx64 会更多）。
+
+## 9.3 验证
+
+| target | unknown（前→后） | 裸读（前→后） | clobber | 时间 | verify |
+|---|---|---|---|---|---|
+| hexx64 | 516 → **338**（−178） | 2157 → 2319 | 8147 → 8147 | 503 → 513 s（+2%） | ok |
+| lighttpd | 70 → **40**（−30） | 195 → 223 | 810 → 810 | — | ok |
+| memcached | 2 → **1** | 11 → 12 | 367 → 367 | — | ok |
+| vsftpd | 0 → 0 | 7 → 7 | 0 → 0 | — | ok |
+| libuv | 8 → 8 | 5 → 5 | 7 → 7 | — | ok |
+| fortune x86_64 | 0 → 0 | 0 → 0（residue audit 仍为空） | 0 → 0 | — | ok |
+
+- hexx64 的 178 个全部是 `poison_call_argument`；`call_effect_mixed`（2）、
+  `return_binding_uses_clobber_value`（316）等不变，说明没有把 unknown 挪到别处。
+- 指令数 1,088,199 → 1,088,200（持平）；`llvm-as` + `opt -passes=verify` 通过；
+  ctest 19/19。
+
+结论：**变参槽裸读默认打开**（`unproven_vararg_bare_read = true`，保留开关做 A/B）。
+
+## 9.4 顺带修：pcode 侧"掩码用 + 宽用共用一个整寄存器读"没有拆分
+
+`ctest notdec.pcode_to_llvm.cfg` 原本是红的（与 §9 无关，是重编测试后才暴露的
+既有失败）：`narrowMaskedRegisterReads` 要求这个整寄存器读的**所有**使用者都是
+常量掩码，否则整条跳过；而单测 `testMaskedRegisterReadKeepsWideUseOnItsOwnRead`
+要求"掩码那次读收窄、宽用保持整读"两个独立读。改成按使用者拆：只替换掩码用的
+operand，宽用继续用整读；全部使用者都是掩码时才删整读。

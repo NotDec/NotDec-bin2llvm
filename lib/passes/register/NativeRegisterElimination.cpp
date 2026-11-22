@@ -294,7 +294,8 @@ runNativeRegisterElimination(llvm::Module &module,
     addDemandedExternalReturns(module, signatureState, units, abi,
                                externalPrototypes);
     markSignatureCallArgStores(signatureState, summary);
-    rewriteSignatureShapes(module, signatureState, units, abi, summary);
+    rewriteSignatureShapes(module, signatureState, units, abi, summary,
+                           options.UnprovenVarArgBareRead);
     // Stage 2：签名/SSA 都稳定之后，把"自己取变参"的手写菱形折成 va_arg。
     (void)foldManualVaArgSequences(module);
     eraseUnusedSummaryHelperDeclarations(module);
@@ -409,6 +410,7 @@ void printNativeRegisterEliminationSummary(
      << " functions_rewritten=" << summary.FunctionsRewritten
      << " preserved_calls=" << summary.PreservedCalls
      << " unknown_call_effects=" << summary.UnknownCallEffects
+     << " vararg_unproven_bare_reads=" << summary.VarArgBareReads
      << " stack_frame_accesses_rewritten="
      << summary.StackFrameAccessesRewritten
      << " stack_frame_pointer_loads_replaced="

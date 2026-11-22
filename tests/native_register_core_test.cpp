@@ -6852,9 +6852,12 @@ bool testEraseDeadUnknownValueCalls() {
          verifyOk(module, "module failed verifier after dead unknown sweep");
 }
 
-bool testMixedCallBoundaryAttributesUnknownToCallee() {
-  llvm::LLVMContext context;
-  llvm::Module module("summary-ssa-mixed-call-unknown-attribution", context);
+// mixed 调用边界场景：外部链接的 ABI callee，true 路径把 RDI 写成常量、
+// false 路径不动 RDI ⇒ RDI 的出口 provenance 是 Mixed；caller 在 merge 块
+// 再读 RDI（那里没有本地定义，值只能来自调用边界）。
+void buildMixedCallBoundaryScenario(llvm::Module &module,
+                                    llvm::LLVMContext &context) {
+
   attachTestAbi(module);
   llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
   auto *i64Type = llvm::Type::getInt64Ty(context);
@@ -6917,6 +6920,12 @@ bool testMixedCallBoundaryAttributesUnknownToCallee() {
   builder.CreateStore(after, sink);
   builder.CreateRetVoid();
 
+}
+
+bool testMixedCallBoundaryAttributesUnknownToCallee() {
+  llvm::LLVMContext context;
+  llvm::Module module("summary-ssa-mixed-call-unknown-attribution", context);
+  buildMixedCallBoundaryScenario(module, context);
   notdec::bin2llvm::runNativeRegisterElimination(module);
   llvm::Function *rewritten = module.getFunction("mixed_rdi_caller");
   std::map<std::string, uint64_t> counts =
@@ -6954,6 +6963,7 @@ bool testMixedCallBoundaryAttributesUnknownToCallee() {
          verifyOk(module,
                   "module failed verifier after unknown attribution test");
 }
+
 
 
 // ABI 未定义位的记账口径：带 !notdec.abi_undefined 的值不能算进"建模缺口"，

@@ -665,7 +665,11 @@ bool testKnownVarArgZeroTailKeepsConstantZero() {
                   "module failed verifier after known vararg zero rewrite");
 }
 
-bool testKnownVarArgUnknownPhiTailUsesPoison() {
+// 变参尾巴的值依赖占位（freeze(poison) 经 phi/insert 混进来）时，默认落成
+// 调用点裸读（%RCX.vararg_read），而不是 vararg_unknown → poison：
+// poison 进实参会把调用点变成 UB，裸读保留寄存器/位段/位置。
+// （UnprovenVarArgBareRead=false 时回落到旧的 vararg_unknown→poison 路径。）
+bool testKnownVarArgUnknownPhiTailUsesBareRead() {
   llvm::LLVMContext context;
   llvm::Module module("summary-ssa-known-vararg-unknown-phi-tail-poison",
                       context);
@@ -743,14 +747,26 @@ bool testKnownVarArgUnknownPhiTailUsesPoison() {
     }
   }
 
+  bool bareReadTail = false;
+  if (rewrittenCall != nullptr && rewrittenCall->arg_size() == 4) {
+    llvm::Value *tail = rewrittenCall->getArgOperand(3);
+    auto *load = llvm::dyn_cast<llvm::LoadInst>(tail);
+    bareReadTail =
+        load != nullptr &&
+        load->getPointerOperand()->stripPointerCasts() == rcx &&
+        load->getMetadata("notdec.register.summary_ssa.vararg_read") != nullptr;
+  }
+
   return expect(rewrittenCall != nullptr,
                 "known vararg unknown-phi call missing") &&
          expect(rewrittenCall->arg_size() == 4,
                 "known vararg unknown-phi call used wrong arity") &&
-         expect(llvm::isa<llvm::PoisonValue>(rewrittenCall->getArgOperand(3)),
-                "known vararg unknown-phi tail was not rewritten to poison") &&
-         expect(cleanup.VarArgUnknownHelpersLowered == 1,
-                "unknown-phi vararg helper was not lowered") &&
+         expect(bareReadTail,
+                "known vararg unknown-phi tail was not rewritten to a bare read") &&
+         expect(!llvm::isa<llvm::PoisonValue>(rewrittenCall->getArgOperand(3)),
+                "vararg tail argument must not be poison") &&
+         expect(cleanup.VarArgUnknownHelpersLowered == 0,
+                "bare-read path still produced a vararg_unknown helper") &&
          verifyOk(module,
                   "module failed verifier after unknown-phi vararg rewrite");
 }
@@ -1588,6 +1604,87 @@ bool testManualVaArgDiamondBecomesVaArgInstruction() {
          verifyOk(module, "module failed verifier after va_arg folding");
 }
 
+// 变参槽里"依赖 unknown 占位"的实参：默认走 vararg_unknown → poison（外部
+// callee 的既定表示）；打开 UnprovenVarArgBareRead 后改成调用点裸读
+// （partial_read / load @REG）：保留寄存器/位段/位置，也不毒化。寄存器值
+// 表示准则：载体 > 裸读 > unknown。
+bool testUnprovenVarArgSlotUsesBareRead() {
+  llvm::LLVMContext context;
+  llvm::Module module("summary-ssa-unproven-vararg-bare-read", context);
+  attachTestAbiWithInputs(module, {"RDI", "RSI", "RDX", "RCX", "R8", "R9"});
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rsi = createRegisterGlobal(module, "RSI");
+  llvm::GlobalVariable *rdx = createRegisterGlobal(module, "RDX");
+  llvm::GlobalVariable *rcx = createRegisterGlobal(module, "RCX");
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+
+  auto *calleeType = llvm::FunctionType::get(i64Type, {}, false);
+  llvm::Function *callee = llvm::Function::Create(
+      calleeType, llvm::GlobalValue::ExternalLinkage, "__fprintf_chk", module);
+  llvm::FunctionCallee gap = module.getOrInsertFunction(
+      "notdec.unknown.i64", llvm::FunctionType::get(i64Type, {}, false));
+
+  auto *type = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+  llvm::Function *function = llvm::Function::Create(
+      type, llvm::GlobalValue::ExternalLinkage, "unproven_vararg_caller",
+      module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  storeRegister(builder, rdi, llvm::ConstantInt::get(i64Type, 1), "RDI");
+  storeRegister(builder, rsi, llvm::ConstantInt::get(i64Type, 2), "RSI");
+  storeRegister(builder, rdx, llvm::ConstantInt::get(i64Type, 3), "RDX");
+  // R8/R9 的变参尾巴依赖 unknown 占位（真实二进制的形态：值来自上一次调用的
+  // 未知结果），默认会被换成 vararg_unknown 再降级成 poison。
+  llvm::Value *unknown = builder.CreateCall(gap, {}, "gap");
+  storeRegister(builder, rcx, unknown, "RCX");
+  builder.CreateCall(calleeType, callee);
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeRegisterEliminationOptions options;
+  options.UnprovenVarArgBareRead = true;
+  auto summary =
+      notdec::bin2llvm::runNativeRegisterElimination(module, options);
+  auto cleanup = notdec::bin2llvm::runNativeRegisterFinalCleanup(module);
+
+  llvm::Function *rewritten = module.getFunction("unproven_vararg_caller");
+  llvm::CallInst *rewrittenCall = nullptr;
+  if (rewritten != nullptr) {
+    for (llvm::Instruction &inst : llvm::instructions(*rewritten)) {
+      auto *candidate = llvm::dyn_cast<llvm::CallInst>(&inst);
+      if (candidate != nullptr && candidate->getCalledFunction() != nullptr &&
+          candidate->getCalledFunction()->getName() == "__fprintf_chk") {
+        rewrittenCall = candidate;
+      }
+    }
+  }
+  bool bareReadArgument = false;
+  if (rewrittenCall != nullptr) {
+    for (llvm::Value *arg : rewrittenCall->args()) {
+      auto *load = llvm::dyn_cast<llvm::LoadInst>(arg);
+      if (load == nullptr) {
+        continue;
+      }
+      if (load->getPointerOperand()->stripPointerCasts() != rcx ||
+          load->getMetadata("notdec.register.summary_ssa.vararg_read") ==
+              nullptr) {
+        continue;
+      }
+      bareReadArgument = true;
+    }
+  }
+
+  return expect(rewrittenCall != nullptr, "unproven vararg call missing") &&
+         expect(summary.VarArgBareReads >= 1,
+                "unproven vararg slot was not materialized as a bare read") &&
+         expect(bareReadArgument,
+                "unproven vararg slot argument is not the call-site bare read") &&
+         expect(cleanup.VarArgUnknownHelpersLowered == 0,
+                "bare-read path still produced a vararg_unknown helper") &&
+         verifyOk(module,
+                  "module failed verifier after unproven vararg bare read");
+}
+
 } // namespace
 
 int main() {
@@ -1601,7 +1698,8 @@ int main() {
   ok &= testKnownVarArgDoesNotReuseStaleCallerSavedTail();
   ok &= testKnownVarArgUsesSseCountForFloatTail();
   ok &= testKnownVarArgZeroTailKeepsConstantZero();
-  ok &= testKnownVarArgUnknownPhiTailUsesPoison();
+  ok &= testKnownVarArgUnknownPhiTailUsesBareRead();
+  ok &= testUnprovenVarArgSlotUsesBareRead();
   ok &= testNonX64VarArgUnknownPhiTailDoesNotUsePoisonHelper();
   ok &= testUnknownExternalArityUsesVarArgTail();
   ok &= testVarArgPrologueWithTwoInitsInDifferentBlocksIsRewritten();

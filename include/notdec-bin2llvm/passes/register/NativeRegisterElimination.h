@@ -38,6 +38,12 @@ struct NativeRegisterEliminationOptions {
   bool NarrowPartialWriteValues = true;
   bool NarrowDeclaredWriteWidth = true;
   bool CollapseZeroExtension = true;
+  // 变参槽里"依赖 unknown 占位"的实参（原来走 vararg_unknown → poison →
+  // unknown 往返）改成调用点裸读（partial_read / load @REG）：裸读保留"哪个
+  // 寄存器、哪几位、在哪"，既不毒化也不丢位置信息。寄存器值表示准则：
+  // 载体 > 裸读 > unknown。见
+  // logs/20261121-01-native-partial-width-ir-narrowing-plan.md §9。
+  bool UnprovenVarArgBareRead = true;
   // 是否要求所有函数都遵守外部 ABI（参数和返回都用 ABI 寄存器）。
   // 默认 false：本地链接、地址没被取的函数属于"接口可改"，参数和返回都可以用自定义
   // 约定（例如把 caller-saved 的 RCX/R8 也当返回通道）。某些编译配置下所有函数都遵守
@@ -127,6 +133,7 @@ struct NativeRegisterEliminationSummary {
   uint64_t CallsRewritten = 0;
   uint64_t FunctionsRewritten = 0;
   uint64_t PreservedCalls = 0;
+  uint64_t VarArgBareReads = 0;
   uint64_t UnknownCallEffects = 0;
   uint64_t StackFrameAccessesRewritten = 0;
   uint64_t StackFramePointerLoadsReplaced = 0;

@@ -370,7 +370,8 @@ bool parseRegisterEliminationOptions(const Object &Options, StringRef Path,
                  {"rewrite", "residue_removal", "post_rewrite_instcombine",
                   "vararg_recovery", "value_dce", "narrow_partial_accesses",
                   "narrow_partial_write_values", "narrow_declared_write_width",
-                  "collapse_zero_extension", "abi_for_all_functions",
+                  "collapse_zero_extension", "unproven_vararg_bare_read",
+                  "abi_for_all_functions",
                   "attach_metadata",
                   "external_prototypes", "ignored_registers"},
                  Path, Error)) {
@@ -393,6 +394,8 @@ bool parseRegisterEliminationOptions(const Object &Options, StringRef Path,
                 Elimination.NarrowDeclaredWriteWidth, Path, Error) ||
       !readBool(Options, "collapse_zero_extension",
                 Elimination.CollapseZeroExtension, Path, Error) ||
+      !readBool(Options, "unproven_vararg_bare_read",
+                Elimination.UnprovenVarArgBareRead, Path, Error) ||
       !readBool(Options, "abi_for_all_functions",
                 Elimination.AbiForAllFunctions, Path, Error) ||
       !readBool(Options, "attach_metadata", Elimination.AttachMetadata, Path,
@@ -862,6 +865,8 @@ Object nativeStageOptionsToJson(const NativeStageConfig &Stage) {
     Options["narrow_partial_write_values"] = Elimination.NarrowPartialWriteValues;
     Options["narrow_declared_write_width"] = Elimination.NarrowDeclaredWriteWidth;
     Options["collapse_zero_extension"] = Elimination.CollapseZeroExtension;
+    Options["unproven_vararg_bare_read"] =
+        Elimination.UnprovenVarArgBareRead;
     Options["abi_for_all_functions"] = Elimination.AbiForAllFunctions;
     Options["attach_metadata"] = Elimination.AttachMetadata;
     Options["external_prototypes"] = Elimination.ExternalPrototypes;

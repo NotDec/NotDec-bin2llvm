@@ -900,7 +900,8 @@ llvm::Value *callerEntryArgumentForSlot(
 void rewriteSignatureShapes(
     llvm::Module &module, SignatureRewriteState &state,
     const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
-    const AbiFacts &abi, NativeRegisterEliminationSummary &summary);
+    const AbiFacts &abi, NativeRegisterEliminationSummary &summary,
+    bool unprovenVarArgBareRead);
 
 std::string metadataField(const llvm::MDNode &node, llvm::StringRef key);
 
