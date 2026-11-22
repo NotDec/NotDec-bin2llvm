@@ -152,6 +152,9 @@ bool PcodeLowerer::lower(const PcodeProgram &program, std::string &errorMessage)
   }
 
 void PcodeLowerer::narrowMaskedRegisterReads() {
+    // 掩码用和宽用是两个独立的读：掩码那次读收窄成 partial_read，宽用那次
+    // 保持整寄存器读（同一个整寄存器读既喂 and 掩码又喂宽的算术时，只收窄
+    // 掩码这一路；全部使用者都是掩码时才把整读整个删掉）。
     for (const RegisterRead &entry : RegisterReads) {
       auto *readInst = llvm::dyn_cast<llvm::Instruction>(entry.Value);
       if (readInst == nullptr || readInst->getParent() == nullptr) {
@@ -166,25 +169,33 @@ void PcodeLowerer::narrowMaskedRegisterReads() {
       if (width <= 8) {
         continue; // 已经是一个字节，没什么可收窄
       }
-      llvm::APInt demanded = llvm::APInt::getZero(width);
-      bool allConstantMasks = true;
-      for (llvm::User *user : value->users()) {
+      auto constantMaskFor = [&](llvm::User *user) -> llvm::ConstantInt * {
         auto *mask = llvm::dyn_cast<llvm::BinaryOperator>(user);
         if (mask == nullptr || mask->getOpcode() != llvm::Instruction::And) {
-          allConstantMasks = false;
-          break;
+          return nullptr;
         }
         auto *lhs = llvm::dyn_cast<llvm::ConstantInt>(mask->getOperand(0));
         auto *rhs = llvm::dyn_cast<llvm::ConstantInt>(mask->getOperand(1));
         llvm::ConstantInt *constant = lhs != nullptr ? lhs : rhs;
         if (constant == nullptr || constant->getType() != readType) {
-          allConstantMasks = false;
-          break;
+          return nullptr;
+        }
+        return constant;
+      };
+      llvm::APInt demanded = llvm::APInt::getZero(width);
+      bool sawMask = false;
+      bool sawWideUse = false;
+      for (llvm::User *user : value->users()) {
+        llvm::ConstantInt *constant = constantMaskFor(user);
+        if (constant == nullptr) {
+          sawWideUse = true;
+          continue;
         }
         demanded |= constant->getValue();
+        sawMask = true;
       }
-      if (!allConstantMasks) {
-        continue;
+      if (!sawMask) {
+        continue; // 一个掩码用都没有，不用收窄
       }
       unsigned needed = demanded.getActiveBits();
       if (needed == 0 || needed >= width) {
@@ -196,6 +207,13 @@ void PcodeLowerer::narrowMaskedRegisterReads() {
       if (narrowBits >= width || narrowSize >= entry.Access.Size) {
         continue;
       }
+      // 先收集掩码使用者再改 operand：迭代 users() 期间改边会破坏遍历。
+      std::vector<llvm::BinaryOperator *> maskUsers;
+      for (llvm::User *user : value->users()) {
+        if (constantMaskFor(user) != nullptr) {
+          maskUsers.push_back(llvm::cast<llvm::BinaryOperator>(user));
+        }
+      }
       RegisterAccess access = entry.Access;
       access.Size = narrowSize;
       llvm::IRBuilder<> builder(readInst);
@@ -205,14 +223,20 @@ void PcodeLowerer::narrowMaskedRegisterReads() {
         continue;
       }
       llvm::Value *extended = builder.CreateZExt(narrow, value->getType());
-      value->replaceAllUsesWith(extended);
+      for (llvm::BinaryOperator *mask : maskUsers) {
+        mask->replaceUsesOfWith(value, extended);
+      }
+      ++MaskedRegisterReadsNarrowed;
+      if (sawWideUse) {
+        // 宽用还挂着这个整寄存器读：留着它，缓存也不动。
+        continue;
+      }
       for (auto &pair : Values) {
         if (pair.second == value) {
           pair.second = extended; // 缓存里指向旧读的条目换成新值，避免悬空
         }
       }
       readInst->eraseFromParent();
-      ++MaskedRegisterReadsNarrowed;
     }
     RegisterReads.clear();
   }
