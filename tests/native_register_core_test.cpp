@@ -4461,7 +4461,10 @@ bool testKnownUnaryLibmUsesFloatAbiSlots() {
   return ok;
 }
 
-bool testPartialKeepHighStoreIsDemandRewritten() {
+// 寄存器写的值按满宽 seed（78ce02a）：它的消费者是"之后读这个寄存器的
+// 地方"，不是值图上的后继。所以 demand 走查对寄存器 store 一律 Rejected，
+// 不再把"没有值图后继"的子树毒化；没人读的寄存器写由死 store 清理连根删掉。
+bool testPartialKeepHighDeadStoreIsRemoved() {
   llvm::LLVMContext context;
   llvm::Module module("summary-ssa-partial-demand", context);
   attachTestAbi(module);
@@ -4499,9 +4502,12 @@ bool testPartialKeepHighStoreIsDemandRewritten() {
 
   return expect(summary.PartialDemandCandidates >= 1,
                 "partial keep-high store was not seen as a candidate") &&
-         expect(summary.PartialDemandMatched >= 1,
-                "partial keep-high store was not demand rewritten") &&
-         expect(rdxLoads == 0, "partial keep-high old load was not removed") &&
+         expect(summary.PartialDemandMatched == 0,
+                "register store value was unexpectedly demand rewritten") &&
+         expect(summary.PartialDemandRejected >= 1,
+                "register store value was not rejected by the demand walk") &&
+         expect(rdxLoads == 0 && rdxStores == 0,
+                "dead register store chain was not removed") &&
          verifyOk(module,
                   "module failed verifier after partial demand rewrite test");
 }
@@ -5151,7 +5157,9 @@ bool testPartialReadHelperNameSurvivesSignatureRewrite() {
                   "module failed verifier after partial read name test");
 }
 
-bool testPartialDemandPoisonReplacementIsMarked() {
+// 新的契约：寄存器写的值按满宽 seed，demand 走查不会把它的操作数毒化，
+// 也不会留下 !notdec.register.zero_demand_operand 归因。
+bool testPartialDemandDoesNotPoisonRegisterStoreValues() {
   llvm::LLVMContext context;
   llvm::Module module("summary-ssa-partial-demand-poison-metadata", context);
   attachTestAbi(module);
@@ -5178,12 +5186,14 @@ bool testPartialDemandPoisonReplacementIsMarked() {
   options.EnablePostRewriteInstCombine = false;
   auto summary = notdec::bin2llvm::runNativeRegisterElimination(module, options);
 
-  return expect(summary.PartialDemandMatched >= 1,
-                "partial poison replacement was not applied") &&
-         expect(functionHasZeroDemandOperandMetadata(*function),
-                "partial poison replacement was not marked") &&
-         expect(functionHasPoisonZeroDemandOperand(*function),
-                "zero-demand operand was not replaced with poison") &&
+  return expect(summary.PartialDemandMatched == 0,
+                "register store value was unexpectedly demand rewritten") &&
+         expect(summary.PartialDemandRejected >= 1,
+                "register store value was not rejected by the demand walk") &&
+         expect(!functionHasZeroDemandOperandMetadata(*function),
+                "register store value still carries zero-demand attribution") &&
+         expect(!functionHasPoisonZeroDemandOperand(*function),
+                "register store value was poisoned by the demand walk") &&
          verifyOk(module,
                   "module failed verifier after partial poison metadata test");
 }
@@ -5645,7 +5655,7 @@ bool testPartialDemandKeepsDivRemOperand() {
          verifyOk(module, "module failed verifier after div/rem demand test");
 }
 
-bool testPartialZmmKeepHighStoreIsDemandRewritten() {
+bool testPartialZmmKeepHighDeadStoreIsRemoved() {
   llvm::LLVMContext context;
   llvm::Module module("summary-ssa-partial-zmm-demand", context);
   attachTestAbi(module);
@@ -5680,15 +5690,17 @@ bool testPartialZmmKeepHighStoreIsDemandRewritten() {
 
   return expect(summary.PartialDemandCandidates >= 1,
                 "partial zmm keep-high store was not seen as a candidate") &&
-         expect(summary.PartialDemandMatched >= 1,
-                "partial zmm keep-high store was not demand rewritten") &&
+         expect(summary.PartialDemandMatched == 0,
+                "zmm register store value was unexpectedly demand rewritten") &&
+         expect(summary.PartialDemandRejected >= 1,
+                "zmm register store value was not rejected by the demand walk") &&
          expect(zmmLoads == 0,
                 "partial zmm keep-high old load was not removed") &&
          verifyOk(module,
                   "module failed verifier after partial zmm demand test");
 }
 
-bool testPartialZmmNakedKeepHighStoreIsDemandRewritten() {
+bool testPartialZmmNakedDeadStoreIsRemoved() {
   llvm::LLVMContext context;
   llvm::Module module("summary-ssa-partial-zmm-naked-keep-high", context);
   attachTestAbi(module);
@@ -5729,8 +5741,10 @@ bool testPartialZmmNakedKeepHighStoreIsDemandRewritten() {
   return expect(
              summary.PartialDemandCandidates >= 1,
              "partial zmm naked keep-high store was not seen as a candidate") &&
-         expect(summary.PartialDemandMatched >= 1,
-                "partial zmm naked keep-high store was not demand rewritten") &&
+         expect(summary.PartialDemandMatched == 0,
+                "zmm register store value was unexpectedly demand rewritten") &&
+         expect(summary.PartialDemandRejected >= 1,
+                "zmm register store value was not rejected by the demand walk") &&
          expect(zmmLoads == 0,
                 "partial zmm naked keep-high old load was not removed") &&
          expect(zmmStores == 0,
@@ -5739,7 +5753,7 @@ bool testPartialZmmNakedKeepHighStoreIsDemandRewritten() {
                   "module failed verifier after partial zmm naked demand test");
 }
 
-bool testPartialZmmDisjointLaneChainIsDemandRewritten() {
+bool testPartialZmmDisjointLaneChainDeadStoreIsRemoved() {
   llvm::LLVMContext context;
   llvm::Module module("summary-ssa-partial-zmm-lane-chain", context);
   attachTestAbi(module);
@@ -5785,8 +5799,10 @@ bool testPartialZmmDisjointLaneChainIsDemandRewritten() {
 
   return expect(summary.PartialDemandCandidates >= 1,
                 "partial zmm lane chain store was not seen as a candidate") &&
-         expect(summary.PartialDemandMatched >= 1,
-                "partial zmm lane chain was not demand rewritten") &&
+         expect(summary.PartialDemandMatched == 0,
+                "zmm register store value was unexpectedly demand rewritten") &&
+         expect(summary.PartialDemandRejected >= 1,
+                "zmm register store value was not rejected by the demand walk") &&
          expect(zmmLoads == 0,
                 "partial zmm lane chain old load was not removed") &&
          verifyOk(module,
@@ -5873,8 +5889,10 @@ bool testPartialDemandKeepsMemoryPointerRegisterAddress() {
 
   return expect(summary.PartialDemandCandidates >= 1,
                 "partial memory pointer store was not seen as a candidate") &&
-         expect(summary.PartialDemandMatched >= 1,
-                "partial memory pointer store was not demand rewritten") &&
+         expect(summary.PartialDemandMatched == 0,
+                "register store value was unexpectedly demand rewritten") &&
+         expect(summary.PartialDemandRejected >= 1,
+                "register store value was not rejected by the demand walk") &&
          expect(memoryPointer != nullptr,
                 "ordinary memory inttoptr was removed") &&
          expect(!addressWasZero, "ordinary memory pointer register address was "
@@ -7148,7 +7166,7 @@ int main() {
   ok &= testUnknownExternalIntegerClobberUsesRangeCallValue();
   ok &= testKnownPowUsesFloatAbiSlots();
   ok &= testKnownUnaryLibmUsesFloatAbiSlots();
-  ok &= testPartialKeepHighStoreIsDemandRewritten();
+  ok &= testPartialKeepHighDeadStoreIsRemoved();
   ok &= testPartialWriteHelperIsConsumedBySummarySSA();
   ok &= testPartialReadHelperIsConsumedBySummarySSA();
   ok &= testFullStoreFeedsPartialReadThroughRangeSSA();
@@ -7162,16 +7180,16 @@ int main() {
   ok &= testCallArgSlotSpansPlannedRangeSegments();
   ok &= testPartialWriteHelperNameSurvivesSignatureRewrite();
   ok &= testPartialReadHelperNameSurvivesSignatureRewrite();
-  ok &= testPartialDemandPoisonReplacementIsMarked();
+  ok &= testPartialDemandDoesNotPoisonRegisterStoreValues();
   ok &= testPartialDemandKeepsDynamicShiftAmount();
   ok &= testPartialDemandKeepsSameWidthMulOperand();
   ok &= testPartialDemandKeepsSelectCondition();
   ok &= testPoisonRangeExtractBecomesAttributedUnknown();
   ok &= testPoisonAggregateBaseGetsFilledFields();
   ok &= testPartialDemandKeepsDivRemOperand();
-  ok &= testPartialZmmKeepHighStoreIsDemandRewritten();
-  ok &= testPartialZmmNakedKeepHighStoreIsDemandRewritten();
-  ok &= testPartialZmmDisjointLaneChainIsDemandRewritten();
+  ok &= testPartialZmmKeepHighDeadStoreIsRemoved();
+  ok &= testPartialZmmNakedDeadStoreIsRemoved();
+  ok &= testPartialZmmDisjointLaneChainDeadStoreIsRemoved();
   ok &= testPartialDemandKeepsMemoryPointerRegisterAddress();
   ok &= testFinalCleanupDropsDeadRegisterGlobalsAndSummaryMetadata();
   ok &= testFinalCleanupKeepsMetadataWhenRegisterAccessRemains();

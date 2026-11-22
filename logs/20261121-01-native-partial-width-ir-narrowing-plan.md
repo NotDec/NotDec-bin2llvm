@@ -1203,3 +1203,30 @@ memcached 2/11、vsftpd 0/7、lighttpd 70/195、libuv 8/5），IR 与指令在�
   所以它不贡献需求——这正是"用 demand 而不是用读的宽度"的价值。
 - 所有抽样站点的观察宽度都 ≥ 分析给的目标宽度（分析更保守），没有发现一例
   "窄化把被观察位截掉"。
+
+## §8.7 单测账：满宽 seed 之后 demand 下毒机制对寄存器写失效（2026-11-22）
+
+**发现**：`78ce02a`（E 的根因修复）给"寄存器写的值 / partial_write 的值"按满宽
+seed 之后，`rewritePartialWrites` 里的 demand 下毒走查对寄存器 store 一律
+`Rejected`——它的根 demand 是满宽，走查只会在"被 mask/trunc 折成零 demand 的
+子树上"才下毒。6 个单测还在断言旧机制（`PartialDemandMatched >= 1`、毒化
+metadata、旧 load 被摘掉），因此在干净 HEAD 上就是红的。之前的 `ctest 19/19`
+是在**没重编测试**的旧二进制上跑的，属于流程失误：以后每次声称 ctest 结果前
+必须先 `cmake --build build`（全量，含测试 target）或至少编 `native_register_core_test`。
+
+**新契约**（测试按这个改）：
+- 寄存器写的值满宽 seed，demand 走查**不**毒化它 → `PartialDemandMatched == 0`、
+  `PartialDemandRejected >= 1`、没有 `!notdec.register.zero_demand_operand` 归因；
+- 没人读的寄存器写由死 store 清理连根删掉（测试里跑完函数体只剩 `ret void`），
+  这是替代"毒化值图"的清理路径；
+- 普通内存 store 的地址链（`inttoptr`）不受影响。
+
+改名后的单测：`testPartialKeepHighDeadStoreIsRemoved`、
+`testPartialDemandDoesNotPoisonRegisterStoreValues`、
+`testPartialZmmKeepHighDeadStoreIsRemoved`、`testPartialZmmNakedDeadStoreIsRemoved`、
+`testPartialZmmDisjointLaneChainDeadStoreIsRemoved`。
+
+**待办**：既然对寄存器 store 已经全部 `Rejected`，`computePartialDemands` +
+`rewriteUndemandedRegisterStoreOperands` 实际已是死路径（只剩"mask/trunc 折成
+零 demand"的罕见情形）。要么删掉这套机制和 4 个计数（`partial_demand_*`），要么
+给它换成"按寄存器写观察位 seed"的精确版；现在先留着，单独一轮处理。
