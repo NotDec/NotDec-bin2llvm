@@ -1157,3 +1157,49 @@ instructions=1,088,199  IR=83,172,220 B  verify=ok
 fortune/memcached/vsftpd/lighttpd/libuv 的 unknown 与裸读全部持平（fortune 0/0、
 memcached 2/11、vsftpd 0/7、lighttpd 70/195、libuv 8/5），IR 与指令在轻量 target 上
 −0.4%~−2.5%。
+
+# §8.6 语义核对：抽样 16 个窄化站点对 asm 检查（2026-11-22）
+
+## 方法
+
+给窄化 pass 加了三个 env 开关（默认关闭、不影响生产路径）：
+
+- `NOTDEC_TRACE_NARROW_SITES=<函数名子串>`：打印每条窄化决策（函数/寄存器/位段/
+  改前改后宽度/站点指令/该值的使用者）；
+- `NOTDEC_DUMP_PRE_NARROW=<文件>`：在窄化前 dump 模块（= 窄化看到的 IR）；
+- `NOTDEC_DUMP_POST_NARROW=<文件>`：窄化后 dump。
+
+对每个站点做三件事：① 在 pre-narrow IR 里沿 SSA 使用链走到真正的观察点；
+② 确认观察点只用到 `[0,after)` 内的位（含函数出口需求）；③ 到 asm 里找到对应的
+机器指令，确认位宽语义一致。
+
+## 结果（16 个站点，全部通过）
+
+| # | target / 函数 | 窄化 | 观察点（IR） | asm 对应 | 结论 |
+|---|---|---|---|---|---|
+| 1 | memcached FUN_10240 | read RAX 32→16 | `lshr 6`→`zext`→store→`and 4` | `shr $0x6,%eax; and $0x4,%eax` | 只观察 bit0，源只需 bit6 ✓ |
+| 2 | memcached FUN_161c0 | read RCX 32→8 | `and -64`→store→`cmp -128` | `mov %edx,%ecx; and $0xffffffc0,%ecx; cmp $0x80,%cl` | 只比较 cl ✓ |
+| 3 | memcached FUN_108a0 | read R8 32→8 | `+1`→store→`partial_read.i8` | 字节自增 | 只读低字节 ✓ |
+| 4 | memcached FUN_108a0 | store R8 64→8 | 同上 | 同上 | 高位无读者 ✓ |
+| 5 | memcached FUN_13f80 | store RBX 64→32 | 值是 `zext(ESI)`，天然 32 位 | `mov %esi,%ebx` | 值高位本来就是 0 ✓ |
+| 6 | memcached FUN_13f80 | store RDX 64→32 | 值是 `zext(load i32)` | `mov 0x50908,%edx` | 同上 ✓ |
+| 7 | memcached FUN_161a0 | store RSI 64→32 | 值是 `zext(zext(i8))` | `movzbl`+`mov` | 同上 ✓ |
+| 8 | memcached FUN_15d90 | read RDX 32→16 | `or 0x20`→`mov %dx` | `movzwl 0x26(%rax),%edx; or $0x20,%edx; mov %dx,0x26(%rax)` | 源头/观察都是 16 位 ✓ |
+| 9 | memcached FUN_15d90 | read R9 32→8 | `shl 8`→`mov %r9w`/`and 8,%edi` | `shl $0x8,%r9d; or %edx,%r9d; mov %r9w,0x26; lea 0x0(,%r9,4),%rdi; and $0x8,%edi` | 只观察 `[0,16)` 与 bit1 ✓ |
+| 10 | memcached FUN_1d670 | load RDI 64→32 | store 到 RBX，函数内 RBX 全是 32 位读 | `mov %rdi,%rbx` 后全用 `%ebx` | ✓ |
+| 11 | memcached FUN_18b20 | write i16→i8 | 值是 `lshr i16,13`（∈[0,7]）→ `partial_read.i8` | `movzwl`,`and $0x1,%eax` | 高位天然 0 ✓ |
+| 12 | memcached FUN_18a40 | write i16→i8 | 同 11 | 同上 | ✓ |
+| 13 | memcached FUN_14460 | write i32→i8 | 值 `zext(i16)`；之后只读字节；出口需求 `[0,8)` | `movzwl`+字节读 | ✓ |
+| 14 | memcached FUN_14460 | store RAX 64→8 | 同 13 | 同上 | ✓ |
+| 15 | hexx64 FUN_132550 | read RAX 32→8 | `lshr 7`→`and 1` | `mov 0x4(%rax),%eax; shr $0x7,%eax; and $0x1,%eax` | 只需 bit7 ✓ |
+| 16 | hexx64 FUN_debc0 | read RDI 32→8 + store RCX 64→8 | `and i8 %cl,63` → `shl %cl,%rax` | `mov %edi,%ecx; shl %cl,%rax`（x86 用 `cl&0x3f`） | 只需 cl 的 6 位 ✓ |
+| 17 | hexx64 FUN_2916a0 | read RAX 32→16 + store 64→8/16 | `lshr 15`→`and 1` | `shr $0xf`+`and $0x1` | ✓ |
+
+两个在核对中值得记的细节：
+
+- FUN_15d90 的 `%R9D320 = partial_read.i64.i32(@R9,0)` 是一个**没有使用者的 32 位读**
+  （lifter 死读）。按"读 = 观察"的朴素理解它会把 R9 的 `[0,32)` 全算成被观察，
+  窄化就不成立；实际 liveness 只从真正的观察点（`mov %r9w` / `and $8`）反向推，
+  所以它不贡献需求——这正是"用 demand 而不是用读的宽度"的价值。
+- 所有抽样站点的观察宽度都 ≥ 分析给的目标宽度（分析更保守），没有发现一例
+  "窄化把被观察位截掉"。

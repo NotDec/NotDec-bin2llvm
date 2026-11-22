@@ -730,6 +730,46 @@ std::map<llvm::Function *, RegisterDemand>
   }
 
 
+// 语义核对用：打印每条窄化决策（函数、寄存器、位段、改前/改后宽度、消费者）。
+// NOTDEC_TRACE_NARROW_SITES=<substring> 只打印函数名匹配的站点。
+void traceNarrowSite(llvm::StringRef functionName, llvm::StringRef kind,
+                     llvm::StringRef unitName, uint64_t bitOffset,
+                     unsigned declared, unsigned target,
+                     llvm::Value *site) {
+  const char *filter = ::getenv("NOTDEC_TRACE_NARROW_SITES");
+  if (filter == nullptr) {
+    return;
+  }
+  if (functionName.find(filter) == llvm::StringRef::npos) {
+    return;
+  }
+  llvm::errs() << "NARROWSITE fn=" << functionName << " kind=" << kind
+               << " reg=" << unitName << " off=" << bitOffset
+               << " before=" << declared << " after=" << target;
+  if (auto *inst = llvm::dyn_cast_or_null<llvm::Instruction>(site)) {
+    llvm::errs() << " site=\"";
+    inst->print(llvm::errs());
+    llvm::errs() << '"';
+    if (!inst->getType()->isVoidTy()) {
+      llvm::errs() << " users=";
+      unsigned count = 0;
+      for (llvm::User *user : inst->users()) {
+        if (count++ >= 4) {
+          llvm::errs() << " | ...";
+          break;
+        }
+        llvm::errs() << " | ";
+        if (auto *userInst = llvm::dyn_cast<llvm::Instruction>(user)) {
+          userInst->print(llvm::errs());
+        } else {
+          user->print(llvm::errs());
+        }
+      }
+    }
+  }
+  llvm::errs() << '\n';
+}
+
 uint64_t Analyzer::applyPartialWidthNarrowing() {
   uint64_t changed = 0;
   uint64_t readChanges = 0;
@@ -754,6 +794,9 @@ uint64_t Analyzer::applyPartialWidthNarrowing() {
           entry.Target);
       llvm::IRBuilder<> builder(call);
       llvm::Value *offset = builder.getInt64(read->BitOffset);
+      traceNarrowSite(call->getFunction()->getName(), "read",
+                      read->Global->getName(), read->BitOffset,
+                      read->ReadWidth, entry.Target, call);
       llvm::CallInst *narrow =
           builder.CreateCall(narrowRead, {read->Global, offset});
       if (llvm::MDNode *metadata = call->getMetadata("notdec.register.access")) {
@@ -784,6 +827,9 @@ uint64_t Analyzer::applyPartialWidthNarrowing() {
           llvm::IntegerType::get(load->getContext(), entry.Target),
           entry.Declared, entry.Target);
       llvm::IRBuilder<> builder(load);
+      traceNarrowSite(load->getFunction()->getName(), "load",
+                      global->getName(), 0, entry.Declared, entry.Target,
+                      load);
       llvm::CallInst *narrow =
           builder.CreateCall(narrowRead, {global, builder.getInt64(0)});
       if (llvm::MDNode *metadata = load->getMetadata("notdec.register.access")) {
@@ -826,6 +872,21 @@ uint64_t Analyzer::applyPartialWidthNarrowing() {
         continue;
       }
       llvm::IRBuilder<> builder(inst);
+      if (auto *writeCall = llvm::dyn_cast<llvm::CallBase>(inst)) {
+        if (std::optional<NativeRegisterPartialWriteInfo> write =
+                parseNativeRegisterPartialWrite(*writeCall)) {
+          traceNarrowSite(
+              inst->getFunction()->getName(), "write",
+              write->Global == nullptr ? "?" : write->Global->getName(),
+              write->BitOffset, write->WriteWidth, target, inst);
+        }
+      } else if (auto *storeInst = llvm::dyn_cast<llvm::StoreInst>(inst)) {
+        auto *storeGlobal = llvm::dyn_cast<llvm::GlobalVariable>(
+            storeInst->getPointerOperand()->stripPointerCasts());
+        traceNarrowSite(inst->getFunction()->getName(), "store",
+                        storeGlobal == nullptr ? "?" : storeGlobal->getName(),
+                        0, width, target, inst);
+      }
       llvm::Type *targetType =
           llvm::IntegerType::get(inst->getContext(), target);
       llvm::Value *truncated = builder.CreateTrunc(value, targetType);

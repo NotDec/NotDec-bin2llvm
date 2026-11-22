@@ -1,5 +1,8 @@
 #include "RegisterSummaryInternal.h"
 
+#include "llvm/Support/FileSystem.h"
+#include "llvm/Support/raw_ostream.h"
+
 #include "notdec-bin2llvm/passes/register/NativeRegisterValueDce.h"
 
 namespace notdec::bin2llvm {
@@ -36,7 +39,21 @@ NativeRegisterSummary Analyzer::run() {
         // （WidthPlans），物化进 IR 后重算前向 summary。
         UseValueDemandLayer = true;
         runTopDownDemand();
+        if (const char *dumpPath = ::getenv("NOTDEC_DUMP_PRE_NARROW")) {
+          std::error_code ec;
+          llvm::raw_fd_ostream out(dumpPath, ec);
+          if (!ec) {
+            Module.print(out, nullptr);
+          }
+        }
         const uint64_t narrowed = applyPartialWidthNarrowing();
+        if (const char *dumpPath = ::getenv("NOTDEC_DUMP_POST_NARROW")) {
+          std::error_code ec;
+          llvm::raw_fd_ostream out(dumpPath, ec);
+          if (!ec) {
+            Module.print(out, nullptr);
+          }
+        }
         if (narrowed != 0) {
           if (Options.PrintSummary) {
             llvm::errs() << "register partial width narrowing: rewrites="
