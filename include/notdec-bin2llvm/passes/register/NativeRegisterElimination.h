@@ -51,6 +51,11 @@ struct NativeRegisterEliminationOptions {
   // 调用点裸读（"调用后这一刻寄存器里是什么"），而不是留成 clobber 残留。
   // 寄存器值表示准则：载体 > 裸读 > 占位。见 Arch2.md §8。
   bool UncarriedClobberBareRead = true;
+  // 可观察性/真实来源的接口裁剪（见 logs/20261124-01）。M0 只做诊断，
+  // ApplyInterfaceJustification 打开后才把结论落到 IR。
+  bool EnableInterfaceJustification = false;
+  bool ApplyInterfaceJustification = false;
+  bool ApplyInterfaceJustificationParams = false;
   // 是否要求所有函数都遵守外部 ABI（参数和返回都用 ABI 寄存器）。
   // 默认 false：本地链接、地址没被取的函数属于"接口可改"，参数和返回都可以用自定义
   // 约定（例如把 caller-saved 的 RCX/R8 也当返回通道）。某些编译配置下所有函数都遵守
@@ -90,6 +95,9 @@ struct NativeRegisterEliminationFunctionSummary {
   uint64_t PreservedCalls = 0;
   uint64_t UnknownCallEffects = 0;
   uint64_t UncarriedBareReads = 0;
+  // 接口可证明性分析（logs/20261124-01）：M0 只报告，M2/M3 打开 apply 后统计。
+  uint64_t InterfaceJustificationDroppedParams = 0;
+  uint64_t InterfaceJustificationDroppedReturns = 0;
   uint64_t StackFrameAccessesRewritten = 0;
   uint64_t StackFramePointerLoadsReplaced = 0;
   uint64_t StackFrameRegisterLoadsRemoved = 0;
@@ -143,6 +151,11 @@ struct NativeRegisterEliminationSummary {
   uint64_t PreservedCalls = 0;
   uint64_t VarArgBareReads = 0;
   uint64_t UncarriedBareReads = 0;
+  // 接口可证明性分析（logs/20261124-01）。
+  uint64_t InterfaceJustificationDroppedParams = 0;
+  uint64_t InterfaceJustificationDroppedReturns = 0;
+  uint64_t InterfaceJustificationClearedReturns = 0;
+  uint64_t InterfaceJustificationDroppedParamsApplied = 0;
   // 纯跳板（单 tail call + ret）被识别出来、并把返回槽补到目标声明上的次数。
   uint64_t ForwardersDetected = 0;
   uint64_t ForwarderReturnSlots = 0;

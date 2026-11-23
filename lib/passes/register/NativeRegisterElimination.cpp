@@ -10,6 +10,7 @@
 #include "notdec-bin2llvm/intrinsics/NativeRegisterPartialRead.h"
 #include "notdec-bin2llvm/intrinsics/NativeRegisterPartialWrite.h"
 #include "notdec-bin2llvm/intrinsics/NativeRegisterValueRange.h"
+#include "notdec-bin2llvm/passes/register/NativeRegisterInterfaceJustification.h"
 #include "notdec-bin2llvm/passes/register/NativeRegisterPreSummaryPeephole.h"
 #include "notdec-bin2llvm/passes/register/NativeRegisterSummary.h"
 #include "notdec-bin2llvm/passes/stack/NativeStackAddress.h"
@@ -412,6 +413,45 @@ runNativeRegisterElimination(llvm::Module &module,
   // post-rewrite peephole 里被折成 poison，再顺着 select/phi 流到 ret/br/store。
   // 这里统一换成带归因的 unknown：表示层兜底，代价是这些位段变成未知值。
   replacePoisonRangeExtracts(module);
+  if (options.EnableInterfaceJustification) {
+    NativeRegisterInterfaceJustificationOptions justifyOptions;
+    justifyOptions.Report = options.PrintSummary;
+    std::set<std::string> pinned;
+    for (const auto &[name, pin] : options.PinnedSignatures) {
+      (void)pin;
+      pinned.insert(name);
+    }
+    pinned.insert(options.ForcedExternalAbiFunctions.begin(),
+                  options.ForcedExternalAbiFunctions.end());
+    justifyOptions.PinnedFunctions = &pinned;
+    NativeInterfaceJustification justification =
+        justifyNativeRegisterInterface(module, justifyOptions);
+    if (options.PrintSummary) {
+      printNativeRegisterInterfaceJustification(justification, llvm::errs());
+    }
+    summary.InterfaceJustificationDroppedParams =
+        justification.Summary.DroppedParams;
+    summary.InterfaceJustificationDroppedReturns =
+        justification.Summary.DroppedReturnFields;
+    if (options.ApplyInterfaceJustification ||
+        options.ApplyInterfaceJustificationParams) {
+      // M2/M3：返回字段绑定清零；形参裁剪（callee entry 换成裸读 + 调用点
+      // 删实参）。随后 InstCombine 清掉变死的值。
+      NativeInterfaceApplyResult applySummary =
+          applyNativeRegisterInterfaceJustification(
+              module, justification, signatureState, units,
+              options.ApplyInterfaceJustificationParams);
+      summary.InterfaceJustificationClearedReturns =
+          applySummary.ReturnFieldsCleared;
+      summary.InterfaceJustificationDroppedParamsApplied =
+          applySummary.ParamsDropped;
+      if (options.EnablePostRewriteInstCombine) {
+        (void)runPostRewriteInstCombine(module);
+      }
+      eraseDeadSummaryCallValueHelpers(module);
+      eraseUnusedSummaryHelperDeclarations(module);
+    }
+  }
   refreshAbiUndefinedReturnCounters(module, summary);
   summary.FunctionsSeen = summary.Functions.size();
   summary.Warnings = collectRemainingCallValueWarnings(module);
@@ -445,6 +485,14 @@ void printNativeRegisterEliminationSummary(
      << " unknown_call_effects=" << summary.UnknownCallEffects
      << " vararg_unproven_bare_reads=" << summary.VarArgBareReads
      << " uncarried_bare_reads=" << summary.UncarriedBareReads
+     << " interface_dropped_params="
+     << summary.InterfaceJustificationDroppedParams
+     << " interface_dropped_returns="
+     << summary.InterfaceJustificationDroppedReturns
+     << " interface_cleared_returns="
+     << summary.InterfaceJustificationClearedReturns
+     << " interface_dropped_params_applied="
+     << summary.InterfaceJustificationDroppedParamsApplied
      << " forwarders=" << summary.ForwardersDetected
      << " forwarder_return_slots=" << summary.ForwarderReturnSlots
      << " stack_frame_accesses_rewritten="

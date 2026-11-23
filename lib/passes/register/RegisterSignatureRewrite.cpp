@@ -1568,6 +1568,10 @@ void rewriteSignatureShapes(
       continue;
     }
     redirectAddressTakenUses(*oldFunction, *newFunction);
+    // 旧函数的 shape 已 move 到 replacementShapes；这里必须把旧 key 从
+    // state.Shapes 里删掉，否则重写后 state.Shapes 留着悬空 Function*，
+    // 后续按 name/shape 遍历（例如接口 justification）会 UAF。
+    state.Shapes.erase(oldFunction);
     if (oldFunction->use_empty() && oldFunction->empty()) {
       oldFunction->eraseFromParent();
     }

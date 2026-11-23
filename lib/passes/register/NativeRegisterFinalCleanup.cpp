@@ -24,6 +24,7 @@
 #include "llvm/Transforms/IPO/GlobalDCE.h"
 #include "llvm/Transforms/Scalar/ADCE.h"
 #include "llvm/Transforms/Scalar/DCE.h"
+#include "llvm/Transforms/Scalar/DeadStoreElimination.h"
 #include "llvm/Transforms/Utils/Local.h"
 
 #include "llvm/IR/Metadata.h"
@@ -578,6 +579,10 @@ void runLocalDeadCodeCleanup(llvm::Module &module) {
                                moduleAnalysis);
 
   llvm::FunctionPassManager passes;
+  // 先做 DSE：签名/返回绑定裁剪之后，栈槽 store 的 load 可能已经死了，
+  // DCE/ADCE 只删无副作用指令，不会删 store；DSE 能把死 store 连同喂它的
+  // 寄存器裸读一起清掉（本地 alloca，未知调用是内存屏障）。
+  passes.addPass(llvm::DSEPass());
   passes.addPass(llvm::DCEPass());
   passes.addPass(llvm::ADCEPass());
   for (llvm::Function &function : module) {

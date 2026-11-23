@@ -49,8 +49,14 @@ std::optional<ValueOrigin> Analyzer::entryValueOrigin(llvm::Value *value,
 RegisterOriginKind
   Analyzer::registerOriginKindForStoredValue(llvm::Value *value,
                                    const State &state) const {
-    if (entryValueOrigin(value, state)) {
-      return RegisterOriginKind::Entry;
+    // 只有"原样入口值"（Offset == 0）才是透传证据。入口值加常量偏移
+    // （例如 `add rdi, 8` 后写回 RDI）是本地计算出来的新值；把它记成 Entry
+    // 会让调用点推断的"前导 Entry 算实参"规则把后面的寄存器也拉成实参
+    // （hexx64 上 clear_tinfo_t 的 RSI 链就是一例）。
+    if (std::optional<ValueOrigin> origin = entryValueOrigin(value, state)) {
+      if (origin->Offset == 0) {
+        return RegisterOriginKind::Entry;
+      }
     }
     return RegisterOriginKind::Local;
   }
