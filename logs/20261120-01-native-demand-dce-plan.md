@@ -179,3 +179,39 @@ ReadEntryMask/EntryDemandMask 注释。
 | `lib/passes/register/NativeRegisterValueDce.cpp` / `include/.../NativeRegisterValueDce.h` | 寄存器感知 DCE（默认关） |
 | `lib/passes/register/NativeRegisterElimination.cpp`、`lib/core/NativePipeline*.{cpp,h}` | `value_dce` 选项接线（默认 false） |
 | `tests/native_register_core_test.cpp` | DCE 机制单测 |
+
+## 2026-11-23 更新：删除“死写值换成 0”的变换
+
+> 用户原话：
+>
+> 某次寄存器写的“观察位”为 0 → 把写入值换成 0，再从旧值出发用 worklist 删除纯值链。
+> 这一部分逻辑从换成 0 开始就是不对的，就不应该换成 0，这种造一个凭空值这种操作，
+> 把这部分代码直接去掉吧。但是 dce 那块的分析，可以考虑和当前的方案是不是能怎么结合？
+
+删除内容：
+
+- `lib/passes/register/NativeRegisterValueDce.cpp`、
+  `include/notdec-bin2llvm/passes/register/NativeRegisterValueDce.h`；
+- `register-elimination.value_dce` 配置键、`NativeRegisterEliminationOptions::EnableValueDce`、
+  `NativeRegisterSummaryOptions::PruneDeadRegisterValues`、
+  `Analyzer::collectDeadRegisterWrites()`、`DeadRegisterWritesByFunction`；
+- 单测 `testRegisterValueDceClearsDeadWriteAndPrunesChain`。
+
+理由：把“观察位为 0 的写”的**值换成常量 0** 是在凭空造值，和
+`Arch2.md` 的表示准则冲突（寄存器值未知只能落载体/裸读/`notdec.unknown`，不能用常量
+或 undef/poison 冒充）。观察位本身是“签名要不要这几位”的输入，不是“这个值可以删”的
+证明；即使要删，也只能删整条不可观察的链，不能留下一个“值 = 0”的假写。
+
+保留内容：
+
+- 观察位统计（`reportWriteObservations`，`Native register write observations:` 行）；
+- 需求两层定点（P1）与需求图 warning（`reportDemandOrigins`）；
+- 宽度窄化用的 observed bits（`observedValueMask`）。
+
+hexx64 验证：删除前后指标完全一致（unknown 22、本地裸读 9230、boundary 783、
+clobber 241），因为该变换此前默认关。
+
+后续：分析部分与“真实观察者（real-need）”方案结合——判据从“寄存器位需求”换成
+“是否到达真实 sink（内存/控制流/外部固定实参/外部出口 ABI）”，删除阶段复用
+`isRemovableValueNode` + worklist 的既有机器。见
+`logs/20261123-01-native-external-knowledge-iteration.md` 与后续 real-need plan。

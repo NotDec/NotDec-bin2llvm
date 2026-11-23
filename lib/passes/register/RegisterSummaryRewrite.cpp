@@ -525,7 +525,6 @@ std::map<llvm::Function *, RegisterDemand>
     // 按函数指令顺序收集，保证 DCE 的输入顺序确定。
     uint64_t deadWrites = 0;
     uint64_t liveWrites = 0;
-    std::vector<llvm::Instruction *> deadInstructions;
     for (llvm::BasicBlock &block : function) {
       for (llvm::Instruction &candidate : block) {
         auto it = observedWrites.find(&candidate);
@@ -553,12 +552,10 @@ std::map<llvm::Function *, RegisterDemand>
         ++(dead ? deadWrites : liveWrites);
         if (dead) {
           ++DeadWritesByRegister[&function][unitIt->second.Name];
-          deadInstructions.push_back(&candidate);
         }
       }
     }
     WriteObservationStats[&function] = {deadWrites, liveWrites};
-    DeadRegisterWritesByFunction[&function] = std::move(deadInstructions);
 
     // 宽度窄化计划：值层两层定点收敛后，记录"这次读实际只要 N 位 / 这个寄存器
     // 写只有 N 位被观察"。run() 在 demand 之后把它物化进 IR，然后重跑前向分析，

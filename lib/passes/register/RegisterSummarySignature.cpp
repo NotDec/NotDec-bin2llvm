@@ -147,9 +147,8 @@ void Analyzer::applyBackwardCallDemand(
       if (effect.NoReturn) {
         // 调用点之后没有"之后"：清掉返回后的 live 需求。但**不能**直接 return：
         // 调用点本身还是要读 callee 的入口位（实参寄存器），那段需求必须继续
-        // 往下走。否则调用前的实参准备被当成死写，寄存器感知 DCE 会把值换成 0
-        // （hexx64/fortune 上 FUN_4db0 对 noreturn FUN_27a0 的 RDI 实参就是这么
-        // 被错的死写判定命中的）。
+        // 往下走。否则调用前的实参准备会被当成"没人读"（hexx64/fortune 上
+        // FUN_4db0 对 noreturn FUN_27a0 的 RDI 实参就是这种情况）。
         live.clear();
       } else {
         for (const auto &[global, unit] : Units) {
@@ -680,27 +679,6 @@ void Analyzer::reportUnobservableInputs() {
     }
     llvm::errs() << '\n';
   }
-}
-
-std::vector<llvm::Instruction *> Analyzer::collectDeadRegisterWrites() const {
-  const bool dump = ::getenv("NOTDEC_DUMP_DEAD_WRITES") != nullptr;
-  std::vector<llvm::Instruction *> dead;
-  for (llvm::Function *function : Functions) {
-    auto it = DeadRegisterWritesByFunction.find(function);
-    if (it == DeadRegisterWritesByFunction.end()) {
-      continue;
-    }
-    dead.insert(dead.end(), it->second.begin(), it->second.end());
-  }
-  if (dump) {
-    for (llvm::Instruction *inst : dead) {
-      llvm::errs() << "DEADWRITE fn=" << inst->getFunction()->getName()
-                   << " bb=" << inst->getParent()->getName() << " : ";
-      inst->print(llvm::errs());
-      llvm::errs() << '\n';
-    }
-  }
-  return dead;
 }
 
 void Analyzer::reportWriteObservations() {

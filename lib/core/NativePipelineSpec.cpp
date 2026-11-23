@@ -368,7 +368,7 @@ bool parseRegisterEliminationOptions(const Object &Options, StringRef Path,
                                      std::string &Error) {
   if (!checkKeys(Options,
                  {"rewrite", "residue_removal", "post_rewrite_instcombine",
-                  "vararg_recovery", "value_dce", "narrow_partial_accesses",
+                  "vararg_recovery", "narrow_partial_accesses",
                   "narrow_partial_write_values", "narrow_declared_write_width",
                   "collapse_zero_extension", "unproven_vararg_bare_read",
                   "uncarried_clobber_bare_read",
@@ -387,7 +387,6 @@ bool parseRegisterEliminationOptions(const Object &Options, StringRef Path,
                 Elimination.PostRewriteInstCombine, Path, Error) ||
       !readBool(Options, "vararg_recovery", Elimination.VarArgRecovery, Path,
                 Error) ||
-      !readBool(Options, "value_dce", Elimination.ValueDce, Path, Error) ||
       !readBool(Options, "narrow_partial_accesses",
                 Elimination.NarrowPartialAccesses, Path, Error) ||
       !readBool(Options, "narrow_partial_write_values",
@@ -866,7 +865,6 @@ Object nativeStageOptionsToJson(const NativeStageConfig &Stage) {
     Options["post_rewrite_instcombine"] =
         Elimination.PostRewriteInstCombine;
     Options["vararg_recovery"] = Elimination.VarArgRecovery;
-    Options["value_dce"] = Elimination.ValueDce;
     Options["narrow_partial_accesses"] = Elimination.NarrowPartialAccesses;
     Options["narrow_partial_write_values"] = Elimination.NarrowPartialWriteValues;
     Options["narrow_declared_write_width"] = Elimination.NarrowDeclaredWriteWidth;

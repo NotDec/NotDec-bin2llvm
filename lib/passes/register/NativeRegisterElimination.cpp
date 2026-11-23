@@ -252,7 +252,6 @@ runNativeRegisterElimination(llvm::Module &module,
   NativeRegisterSummaryOptions finalSummaryOptions = baseSummaryOptions;
   finalSummaryOptions.AttachMetadata = options.AttachMetadata;
   finalSummaryOptions.RunTopDownDemand = true;
-  finalSummaryOptions.PruneDeadRegisterValues = options.EnableValueDce;
   finalSummaryOptions.NarrowPartialAccesses = options.NarrowPartialAccesses;
   finalSummaryOptions.NarrowPartialWriteValues = options.NarrowPartialWriteValues;
   finalSummaryOptions.NarrowDeclaredWriteWidth = options.NarrowDeclaredWriteWidth;

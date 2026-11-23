@@ -504,15 +504,11 @@ public:
   // 调用点实参需求数。不动 IR，用于评估裁剪收益。
   void reportUnobservableInputs();
 
-  // 诊断输出：寄存器写的观察位统计。observed=0 的写就是"写了没人读"，
-  // 是寄存器感知 DCE 的删除对象；先只统计，用来评估收益和风险。
+  // 诊断输出：寄存器写的观察位统计（observed=0 表示"写了没人读"）。只统计，
+  // 不据此改 IR——"需求没覆盖"不等于"值没人观察"。
   void reportWriteObservations();
   std::map<llvm::Function *, std::pair<uint64_t, uint64_t>>
       WriteObservationStats;
-  // 每个函数最后一轮定点的"观察位为 0"的寄存器写（按函数指令顺序）。
-  std::map<llvm::Function *, std::vector<llvm::Instruction *>>
-      DeadRegisterWritesByFunction;
-  std::vector<llvm::Instruction *> collectDeadRegisterWrites() const;
   std::map<llvm::Function *, std::map<std::string, uint64_t>>
       DeadWritesByRegister;
 
@@ -547,7 +543,7 @@ public:
   // 为空时（最终 demand）读按 IR 里的声明宽度整段记账——宽度已经在 IR 里，不需要
   // 值层。observedWrites 非空时额外记录每个寄存器写指令在"该写之后"仍被读的位
   // （寄存器坐标）：写覆盖的位里只有这些位需要写入值，这是宽度窄化 pass 用来
-  // 收窄写入值的按位活跃信息（也供 value_dce 用）。store 记录整寄存器、
+  // 收窄写入值的按位活跃信息。store 记录整寄存器、
   // partial_write 记录写入位段，未写位不算该写提供的值。
   RegisterDemand
   liveBeforeBlock(llvm::BasicBlock &block, RegisterDemand live,

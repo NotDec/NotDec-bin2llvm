@@ -132,7 +132,6 @@ struct NativeRegisterSummaryOptions {
   bool RunTopDownDemand = true;
   // 需求定点之后做寄存器感知 DCE：观察位为 0 的寄存器写，值换成 0 并删掉
   // 因此没人用的计算链，然后重新跑一遍分析（Effects/ReadEntry 依赖这些读）。
-  bool PruneDeadRegisterValues = false;
   // 需求定点收敛后，把"这次读实际只要低 N 位 / 这个寄存器写只有低 N 位被观察"
   // 物化进 IR：partial_read 收窄成 iN（+ zext 胶水）、寄存器写入值 trunc+zext
   // （声明宽度不动），然后重跑前向分析，最后一遍 demand 只做寄存器层。

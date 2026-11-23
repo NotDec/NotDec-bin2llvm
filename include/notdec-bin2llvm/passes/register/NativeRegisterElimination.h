@@ -31,7 +31,6 @@ struct NativeRegisterEliminationOptions {
   // 是 sound 的（hexx64/fortune 上已经抓到 noreturn 调用的实参被误判成死写，
   // 修掉之后仍有 callee-saved 返回槽上的差异）。要打开需要先把需求分析做成
   // 严格的上界，见 logs/20261120-01-native-demand-dce-plan.md。
-  bool EnableValueDce = false;
   // 需求定点之后把宽度物化进 IR（partial_read 收窄 + 寄存器写入值截断），
   // 最后一遍 demand 只做寄存器层。见 logs/20261121-01-native-partial-width-ir-narrowing-plan.md。
   bool NarrowPartialAccesses = true;
