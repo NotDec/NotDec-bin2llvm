@@ -248,6 +248,8 @@ sink 种子：
 - 同时在 `NativeRegisterFinalCleanup` 的本地 DCE 里加入 `DSEPass`（先 DSE 再 DCE/ADCE），
   清掉签裁剪后变死的栈槽 store。
 - 效果：裸读 9654 → 5622（−41.8%），unknown 22 不变，verify ok，IR 指令 −2.4%。
+  （`interface_cleared_returns` 旧计数 4447 把"本来就已经是 0"的字段也算进去了；
+  实际改动 4136。计数已改为幂等，不影响 IR。）
 - 修复的两个崩溃点：
   - `Function::getPersonalityFn()` 在无 personality 时不可调用 → 改为
     `hasPersonalityFn()` 保护；

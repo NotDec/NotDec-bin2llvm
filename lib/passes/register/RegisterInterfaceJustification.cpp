@@ -1054,9 +1054,15 @@ uint64_t clearReturnFieldBinding(llvm::Value *aggregate, unsigned index,
     if (auto *insert = llvm::dyn_cast<llvm::InsertValueInst>(current)) {
       llvm::ArrayRef<unsigned> indices = insert->getIndices();
       if (!indices.empty() && indices.front() == index) {
-        insert->setOperand(
-            llvm::InsertValueInst::getInsertedValueOperandIndex(), zero);
-        ++patched;
+        // 幂等：第二轮分析会再次列出已经清过的字段，不能重复计数，
+        // 否则迭代永远不会收敛。
+        if (insert->getOperand(
+                llvm::InsertValueInst::getInsertedValueOperandIndex()) !=
+            zero) {
+          insert->setOperand(
+              llvm::InsertValueInst::getInsertedValueOperandIndex(), zero);
+          ++patched;
+        }
       } else {
         worklist.push_back(insert->getAggregateOperand());
       }
@@ -1114,7 +1120,7 @@ applyNativeRegisterInterfaceJustification(
           continue;
         }
         if (!structReturn) {
-          if (index == 0) {
+          if (index == 0 && ret->getReturnValue() != zero) {
             ret->setOperand(0, zero);
             ++summary.ReturnFieldsCleared;
           }
