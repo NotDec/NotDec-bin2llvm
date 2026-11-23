@@ -205,6 +205,125 @@ uint64_t lowerValueRangeHelpers(llvm::Module &module) {
   return lowered;
 }
 
+// 残留的 summary_clobber 占位：它声称"这是某个调用返回槽的值，重写会来解析"，
+// 但重写之后还活着，说明这个调用没有通道（或者解析失败）——兑现不了的承诺。
+// 按寄存器值表示准则（载体 > 裸读 > 占位），把**还被使用**的占位就地换成同一位段
+// 的裸读（占位本来就在调用点之后，读的就是"这一刻寄存器里是什么"），并挂
+// call_effect_read 标记；没人用的留给已有的死 helper 清扫。
+uint64_t replaceResidualClobberPlaceholders(llvm::Module &module) {
+  std::map<std::string, llvm::GlobalVariable *> registers;
+  for (llvm::GlobalVariable &global : module.globals()) {
+    if (!isRegisterGlobal(global)) {
+      continue;
+    }
+    if (llvm::MDNode *meta = global.getMetadata("notdec.register")) {
+      for (const llvm::MDOperand &operand : meta->operands()) {
+        auto *text = llvm::dyn_cast_or_null<llvm::MDString>(operand.get());
+        if (text == nullptr) {
+          continue;
+        }
+        llvm::StringRef value = text->getString();
+        if (value.consume_front("name=")) {
+          registers[value.str()] = &global;
+        }
+      }
+    }
+  }
+  if (registers.empty()) {
+    return 0;
+  }
+  std::vector<llvm::CallBase *> placeholders;
+  for (llvm::Function &function : module) {
+    if (function.isDeclaration()) {
+      continue;
+    }
+    for (llvm::Instruction &inst : llvm::instructions(function)) {
+      auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+      if (call == nullptr || call->use_empty() || call->getParent() == nullptr) {
+        continue;
+      }
+      llvm::Function *callee = call->getCalledFunction();
+      if (callee == nullptr ||
+          !callee->getName().starts_with("notdec.register.summary_clobber.")) {
+        continue;
+      }
+      placeholders.push_back(call);
+    }
+  }
+  uint64_t replaced = 0;
+  for (llvm::CallBase *placeholder : placeholders) {
+    if (placeholder->getParent() == nullptr || placeholder->use_empty()) {
+      continue;
+    }
+    llvm::MDNode *meta =
+        placeholder->getMetadata("notdec.register.summary_ssa.call_value");
+    if (meta == nullptr) {
+      continue;
+    }
+    std::string name;
+    uint64_t bitOffset = 0;
+    uint64_t bitWidth = 0;
+    for (const llvm::MDOperand &operand : meta->operands()) {
+      auto *text = llvm::dyn_cast_or_null<llvm::MDString>(operand.get());
+      if (text == nullptr) {
+        continue;
+      }
+      llvm::StringRef value = text->getString();
+      if (value.consume_front("name=")) {
+        name = value.str();
+      } else if (value.consume_front("bit_offset=")) {
+        value.getAsInteger(10, bitOffset);
+      } else if (value.consume_front("bit_width=")) {
+        value.getAsInteger(10, bitWidth);
+      }
+    }
+    auto globalIt = registers.find(name);
+    if (globalIt == registers.end() || bitWidth == 0) {
+      continue;
+    }
+    llvm::GlobalVariable *global = globalIt->second;
+    auto *storageType =
+        llvm::dyn_cast<llvm::IntegerType>(global->getValueType());
+    if (storageType == nullptr) {
+      continue;
+    }
+    unsigned fullWidth = storageType->getBitWidth();
+    if (bitOffset + bitWidth > fullWidth) {
+      continue;
+    }
+    llvm::LLVMContext &context = module.getContext();
+    llvm::IRBuilder<> builder(placeholder);
+    llvm::Value *read = nullptr;
+    if (bitOffset == 0 && bitWidth == fullWidth) {
+      llvm::LoadInst *load = builder.CreateLoad(
+          global->getValueType(), global, name + ".call_read");
+      load->setMetadata("notdec.register.access",
+                        global->getMetadata("notdec.register"));
+      read = load;
+    } else {
+      llvm::Function *callee = getOrInsertNativeRegisterPartialRead(
+          module, global->getType(), placeholder->getType(), fullWidth,
+          bitWidth);
+      llvm::Value *offset = llvm::ConstantInt::get(
+          llvm::Type::getInt64Ty(context), bitOffset);
+      llvm::CallInst *call = builder.CreateCall(
+          callee, {global, offset}, name + ".call_read");
+      call->setMetadata("notdec.register.access",
+                        global->getMetadata("notdec.register"));
+      read = call;
+    }
+    llvm::Metadata *fields[] = {
+        llvm::MDString::get(context, "reason=residual_clobber")};
+    llvm::cast<llvm::Instruction>(read)->setMetadata(
+        "notdec.register.summary_ssa.call_effect_read",
+        llvm::MDNode::get(context, fields));
+    placeholder->replaceAllUsesWith(read);
+    placeholder->eraseFromParent();
+    ++replaced;
+  }
+  return replaced;
+}
+
 uint64_t lowerVarArgUnknownHelpers(llvm::Module &module) {
   std::vector<llvm::CallBase *> calls;
   for (llvm::Function &function : module) {
@@ -788,6 +907,7 @@ NativeRegisterFinalCleanupSummary runNativeRegisterFinalCleanup(
   }
   summary.ValueRangeHelpersLowered += lowerValueRangeHelpers(module);
   summary.VarArgUnknownHelpersLowered += lowerVarArgUnknownHelpers(module);
+  summary.ResidualClobbersReplaced += replaceResidualClobberPlaceholders(module);
   summary.PoisonCallArgumentsReplaced += replacePoisonCallArguments(module);
   summary.PoisonPhiIncomingsReplaced += replacePoisonPhiIncomings(module);
   summary.PoisonAggregateBasesReplaced += replacePoisonAggregateBases(module);

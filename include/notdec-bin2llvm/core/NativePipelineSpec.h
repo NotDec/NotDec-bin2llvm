@@ -108,6 +108,9 @@ struct NativeRegisterEliminationConfig {
   // 未被证明的变参槽实参落成调用点裸读而不是 vararg_unknown（默认关，见
   // NativeRegisterEliminationOptions::UnprovenVarArgBareRead）。
   bool UnprovenVarArgBareRead = true;
+  // 没有返回通道的调用后值落成调用点裸读（见
+  // NativeRegisterEliminationOptions::UncarriedClobberBareRead）。
+  bool UncarriedClobberBareRead = true;
   bool AbiForAllFunctions = false;
   bool AttachMetadata = true;
   // 原始路径 + 解析后的绝对路径（可能是同一个）。

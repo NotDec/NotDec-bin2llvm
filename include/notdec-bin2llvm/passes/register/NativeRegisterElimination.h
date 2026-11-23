@@ -44,6 +44,10 @@ struct NativeRegisterEliminationOptions {
   // 载体 > 裸读 > unknown。见
   // logs/20261121-01-native-partial-width-ir-narrowing-plan.md §9。
   bool UnprovenVarArgBareRead = true;
+  // 调用点后"没有返回通道"（!carried）的寄存器值：占位永远解析不出来，落成
+  // 调用点裸读（"调用后这一刻寄存器里是什么"），而不是留成 clobber 残留。
+  // 寄存器值表示准则：载体 > 裸读 > 占位。见 Arch2.md §8。
+  bool UncarriedClobberBareRead = true;
   // 是否要求所有函数都遵守外部 ABI（参数和返回都用 ABI 寄存器）。
   // 默认 false：本地链接、地址没被取的函数属于"接口可改"，参数和返回都可以用自定义
   // 约定（例如把 caller-saved 的 RCX/R8 也当返回通道）。某些编译配置下所有函数都遵守
@@ -82,6 +86,7 @@ struct NativeRegisterEliminationFunctionSummary {
   uint64_t FunctionsRewritten = 0;
   uint64_t PreservedCalls = 0;
   uint64_t UnknownCallEffects = 0;
+  uint64_t UncarriedBareReads = 0;
   uint64_t StackFrameAccessesRewritten = 0;
   uint64_t StackFramePointerLoadsReplaced = 0;
   uint64_t StackFrameRegisterLoadsRemoved = 0;
@@ -134,6 +139,7 @@ struct NativeRegisterEliminationSummary {
   uint64_t FunctionsRewritten = 0;
   uint64_t PreservedCalls = 0;
   uint64_t VarArgBareReads = 0;
+  uint64_t UncarriedBareReads = 0;
   uint64_t UnknownCallEffects = 0;
   uint64_t StackFrameAccessesRewritten = 0;
   uint64_t StackFramePointerLoadsReplaced = 0;

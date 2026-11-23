@@ -411,6 +411,7 @@ void printNativeRegisterEliminationSummary(
      << " preserved_calls=" << summary.PreservedCalls
      << " unknown_call_effects=" << summary.UnknownCallEffects
      << " vararg_unproven_bare_reads=" << summary.VarArgBareReads
+     << " uncarried_bare_reads=" << summary.UncarriedBareReads
      << " stack_frame_accesses_rewritten="
      << summary.StackFrameAccessesRewritten
      << " stack_frame_pointer_loads_replaced="

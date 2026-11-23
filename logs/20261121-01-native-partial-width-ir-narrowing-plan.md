@@ -1294,3 +1294,30 @@ metadata、旧 load 被摘掉），因此在干净 HEAD 上就是红的。之前
 常量掩码，否则整条跳过；而单测 `testMaskedRegisterReadKeepsWideUseOnItsOwnRead`
 要求"掩码那次读收窄、宽用保持整读"两个独立读。改成按使用者拆：只替换掩码用的
 operand，宽用继续用整读；全部使用者都是掩码时才删整读。
+
+## §9.5 残留 clobber 占位 → 裸读（2026-11-23）
+
+§9.1 的教训是"别在 builder 里换调用边界的表示"，但**重写之后还活着的**
+`summary_clobber` 占位是另一回事：它声称"这是某调用返回槽的值、重写会来解析"，
+重写后还活着说明这个调用根本没有通道（或解析失败）——兑现不了的承诺。按 §8
+（Arch2.md）的优先级"载体 > 裸读 > 占位"，把它就地换成同（寄存器, 位段）的裸读。
+
+实现放在 `NativeRegisterFinalCleanup`（新增
+`replaceResidualClobberPlaceholders`），不是 builder：
+
+- builder 阶段的占位是**证据**（`addDemandedExternalReturns` 靠"调用后状态被读"
+  给未知外部补返回槽），也是重写时可能被解析成真值的载体；
+- 只有重写之后仍被使用的占位才是残留，这时它所在的位置（调用点后）就是"读这一刻
+  的寄存器"的正确位置；
+- 没人用的占位留给已有的死 helper 清扫，不制造新的死读。
+
+实测（默认配置）：
+
+| target | clobber | 本地裸读 | boundary 裸读 | unknown | 时间 | verify |
+|---|---|---|---|---|---|---|
+| hexx64 | 8147 → **270** | 2319 → 9589 | 222 → 761 | 338（不变） | 508 s（不变） | ok |
+| memcached | 367 → **31** | 12 → 268 | 12 → 91 | 1（不变） | — | ok |
+| fortune x86_64 | 0 → 0 | 0 → 0 | 0 → 0 | 0 | — | ok（residue audit 仍为空） |
+
+hexx64 指令数 1,088,200 → 1,088,067（−133），IR 83.2 MB 持平；ctest 19/19。
+开关 `uncarried_clobber_bare_read` 默认开（保留做 A/B）。

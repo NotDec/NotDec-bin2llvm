@@ -198,6 +198,63 @@ llvm::Value *FunctionBuilder::attributedRangeUnknown(llvm::Instruction &insertBe
     return unknownRangeBefore(insertBefore, range, cause->Reason, cause->Callee);
   }
 
+llvm::Value *FunctionBuilder::uncarriedCallBareRead(
+    llvm::Instruction &insertBefore, const RegisterRangeKey &range,
+    llvm::StringRef callee) {
+    if (llvm::isa<llvm::PHINode>(insertBefore) ||
+        insertBefore.getParent() == nullptr) {
+      return nullptr;
+    }
+    const RegisterUnit *unit = unitForRange(range);
+    if (unit == nullptr || range.BitWidth == 0) {
+      return nullptr;
+    }
+    unsigned fullWidth = registerBitWidth(*unit);
+    if (fullWidth == 0 || range.BitOffset + range.BitWidth > fullWidth) {
+      return nullptr;
+    }
+    if (isX87StackRegisterName(unit->Name)) {
+      // x87 是窗口模型（栈顶搬移），裸读没有"空槽"语义，保持占位路径。
+      return nullptr;
+    }
+    if (isAbiBoundaryZeroRegister(unit->Name)) {
+      return llvm::ConstantInt::get(rangeType(range), 0);
+    }
+    llvm::LLVMContext &context = Function.getContext();
+    llvm::IRBuilder<> builder(&insertBefore);
+    llvm::Value *value = nullptr;
+    if (range.BitOffset == 0 && range.BitWidth == fullWidth) {
+      llvm::LoadInst *load = builder.CreateLoad(
+          unit->Global->getValueType(), unit->Global, unit->Name + ".call_read");
+      load->setMetadata("notdec.register.access",
+                        registerAccessNode(context, *unit));
+      value = load;
+    } else {
+      llvm::Function *read = getOrInsertNativeRegisterPartialRead(
+          *Function.getParent(), unit->Global->getType(), rangeType(range),
+          fullWidth, range.BitWidth);
+      llvm::Value *offset = llvm::ConstantInt::get(
+          llvm::Type::getInt64Ty(context), range.BitOffset);
+      llvm::CallInst *call = builder.CreateCall(
+          read, {unit->Global, offset}, unit->Name + ".call_read");
+      call->setMetadata("notdec.register.access",
+                        registerAccessNode(context, *unit));
+      value = call;
+    }
+    llvm::Metadata *fields[] = {
+        llvm::MDString::get(context, "reason=call_effect_uncarried"),
+        llvm::MDString::get(context, "callee=" + callee.str()),
+        llvm::MDString::get(context, "name=" + unit->Name),
+        llvm::MDString::get(context,
+                            "bit_offset=" + std::to_string(range.BitOffset)),
+        llvm::MDString::get(context,
+                            "bit_width=" + std::to_string(range.BitWidth))};
+    llvm::cast<llvm::Instruction>(value)->setMetadata(
+        "notdec.register.summary_ssa.call_effect_read",
+        llvm::MDNode::get(context, fields));
+    return value;
+  }
+
 llvm::Value *FunctionBuilder::rangeTypedValueOrUnknown(llvm::Value *value,
                                         const RegisterRangeKey &range,
                                         llvm::Instruction *insertBefore,

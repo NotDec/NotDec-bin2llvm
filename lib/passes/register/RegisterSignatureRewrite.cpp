@@ -23,6 +23,7 @@ void addFunctionSummary(NativeRegisterEliminationSummary &total,
   total.FunctionsRewritten += fn.FunctionsRewritten;
   total.PreservedCalls += fn.PreservedCalls;
   total.UnknownCallEffects += fn.UnknownCallEffects;
+  total.UncarriedBareReads += fn.UncarriedBareReads;
   total.StackFrameAccessesRewritten += fn.StackFrameAccessesRewritten;
   total.StackFramePointerLoadsReplaced += fn.StackFramePointerLoadsReplaced;
   total.StackFrameRegisterLoadsRemoved += fn.StackFrameRegisterLoadsRemoved;

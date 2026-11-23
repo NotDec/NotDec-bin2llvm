@@ -1002,7 +1002,9 @@ void FunctionBuilder::collectAccesses() {
                 load->getMetadata("notdec.register.summary_ssa.entry") ==
                     nullptr &&
                 load->getMetadata(
-                    "notdec.register.summary_ssa.vararg_read") == nullptr) {
+                    "notdec.register.summary_ssa.vararg_read") == nullptr &&
+                load->getMetadata(
+                    "notdec.register.summary_ssa.call_effect_read") == nullptr) {
               // vararg_read 是变参槽"未被证明"实参的**既定表示**（裸读），
               // 不是待解析的缺口；别让清理遍把它解析成上一个调用点的占位。
               Loads.push_back(load);
@@ -1025,7 +1027,9 @@ void FunctionBuilder::collectAccesses() {
             if (call->getMetadata("notdec.register.summary_ssa.range_entry") !=
                     nullptr ||
                 call->getMetadata(
-                    "notdec.register.summary_ssa.vararg_read") != nullptr) {
+                    "notdec.register.summary_ssa.vararg_read") != nullptr ||
+                call->getMetadata(
+                    "notdec.register.summary_ssa.call_effect_read") != nullptr) {
               continue;
             }
             PartialReads.push_back(call);

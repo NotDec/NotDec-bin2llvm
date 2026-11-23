@@ -1436,6 +1436,12 @@ private:
   llvm::Value *callRangeValue(llvm::CallBase &call,
                               const RegisterRangeKey &range);
 
+  // 没有返回通道的调用后值：落成裸读（寄存器值表示准则：载体 > 裸读 > 占位）。
+  // 返回值仍登记在调用后状态占位的键上，签名重写若最终把它收进返回槽仍能替换。
+  llvm::Value *uncarriedCallBareRead(llvm::Instruction &insertBefore,
+                                     const RegisterRangeKey &range,
+                                     llvm::StringRef callee);
+
   bool signatureReturnUsesUnit(llvm::CallBase &call,
                                const RegisterUnit &unit) const;
 

@@ -1229,6 +1229,10 @@ llvm::Value *FunctionBuilder::callRangeValue(llvm::CallBase &call,
       return value;
     }
 
+    // 没有返回通道（!carried）：接口里没有这个寄存器的值，占位永远解析不出来，
+    // 只会留成 clobber 残留。按寄存器值的表示准则，这里落成裸读（"调用后这一刻
+    // 寄存器里是什么"），并照旧登记在调用后状态占位的键上——签名重写若最终把
+    // 这个 unit 收进返回槽，仍能按同一个键替换成真实返回值。
     llvm::CallInst *value = builder.CreateCall(
         callRangeValueHelper(range), {}, unit->Name + ".clobber");
     value->setMetadata("notdec.register.summary_ssa.call_value",
