@@ -1346,6 +1346,52 @@ llvm::MDNode *FunctionBuilder::callRangeValueNode(const RegisterRangeKey &range,
     return llvm::MDNode::get(Function.getContext(), fields);
   }
 
+
+// 返回槽的值只能来自"无法解析的 clobber"时，落成裸读：读该寄存器槽的位段，
+// 保留寄存器/位段/位置信息（表示准则：载体 > 裸读 > unknown）。
+llvm::Value *returnBindingBareReadHelper(llvm::Module &module,
+                                         llvm::Instruction &before,
+                                         const NativeSignatureSlot &slot,
+                                         llvm::Type *slotType) {
+  const RegisterUnit *unit = slot.Unit;
+  if (unit == nullptr || unit->Global == nullptr || slotType == nullptr ||
+      !slotType->isIntegerTy() || isX87StackRegisterName(unit->Name)) {
+    return nullptr;
+  }
+  auto *storageInt =
+      llvm::dyn_cast<llvm::IntegerType>(unit->Global->getValueType());
+  unsigned readWidth = slotType->getIntegerBitWidth();
+  if (storageInt == nullptr || readWidth == 0 ||
+      readWidth > storageInt->getBitWidth()) {
+    return nullptr;
+  }
+  unsigned fullWidth = storageInt->getBitWidth();
+  llvm::IRBuilder<> builder(&before);
+  llvm::Value *read = nullptr;
+  if (readWidth == fullWidth && slot.OffsetBits == 0) {
+    read = builder.CreateLoad(unit->Global->getValueType(), unit->Global,
+                              unit->Name + ".return_read");
+  } else {
+    llvm::Function *callee = getOrInsertNativeRegisterPartialRead(
+        module, unit->Global->getType(), slotType, fullWidth, readWidth);
+    read = builder.CreateCall(
+        callee, {unit->Global,
+                 llvm::ConstantInt::get(
+                     llvm::Type::getInt64Ty(module.getContext()),
+                     slot.OffsetBits)},
+        unit->Name + ".return_read");
+  }
+  if (auto *inst = llvm::dyn_cast<llvm::Instruction>(read)) {
+    inst->setMetadata("notdec.register.access",
+                      registerAccessNode(module.getContext(), *unit));
+    llvm::Metadata *fields[] = {llvm::MDString::get(
+        module.getContext(), "reason=return_binding_clobber")};
+    inst->setMetadata("notdec.register.summary_ssa.call_effect_read",
+                      llvm::MDNode::get(module.getContext(), fields));
+  }
+  return read;
+}
+
 void FunctionBuilder::collectFunctionReturnValues(bool recordBinding ) {
     auto shapeIt = SignatureState.Shapes.find(&Function);
     if (shapeIt == SignatureState.Shapes.end() ||
@@ -1381,12 +1427,21 @@ void FunctionBuilder::collectFunctionReturnValues(bool recordBinding ) {
               SignatureState.Warnings.push_back(returnSlotWarning(
                   Function, slot, "return_binding_preserved_mixed_clobber"));
             } else {
-              value = unknownValueBefore(*ret, slotType(slot),
-                                         unit->Name + ".return_unknown");
-              attachUnknownValueMetadata(
-                  value, "return_binding_uses_clobber_value",
-                  Function.getName(), "<return>", unit->Name,
-                  "return_binding");
+              llvm::Value *bareRead =
+                  Options.ReturnBindingBareRead
+                      ? returnBindingBareReadHelper(*Function.getParent(), *ret,
+                                                    slot, slotType(slot))
+                      : nullptr;
+              if (bareRead != nullptr) {
+                value = bareRead;
+              } else {
+                value = unknownValueBefore(*ret, slotType(slot),
+                                           unit->Name + ".return_unknown");
+                attachUnknownValueMetadata(
+                    value, "return_binding_uses_clobber_value",
+                    Function.getName(), "<return>", unit->Name,
+                    "return_binding");
+              }
             }
           }
         }

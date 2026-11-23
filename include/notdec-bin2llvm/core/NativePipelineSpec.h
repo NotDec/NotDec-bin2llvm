@@ -111,6 +111,9 @@ struct NativeRegisterEliminationConfig {
   // 没有返回通道的调用后值落成调用点裸读（见
   // NativeRegisterEliminationOptions::UncarriedClobberBareRead）。
   bool UncarriedClobberBareRead = true;
+  // 返回槽的值只能来自"无法解析的 clobber"时落裸读，而不是 notdec.unknown
+  // （见 NativeRegisterEliminationOptions::ReturnBindingBareRead）。
+  bool ReturnBindingBareRead = true;
   bool AbiForAllFunctions = false;
   bool AttachMetadata = true;
   // 原始路径 + 解析后的绝对路径（可能是同一个）。

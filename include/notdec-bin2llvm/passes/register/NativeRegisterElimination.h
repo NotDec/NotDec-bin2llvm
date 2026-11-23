@@ -44,6 +44,10 @@ struct NativeRegisterEliminationOptions {
   // 载体 > 裸读 > unknown。见
   // logs/20261121-01-native-partial-width-ir-narrowing-plan.md §9。
   bool UnprovenVarArgBareRead = true;
+  // 返回槽的值只能来自"无法解析的 clobber"时，落裸读而不是 notdec.unknown：
+  // 裸读保留寄存器/位段/位置，后续还能提成形参或返回槽（Arch2.md 第 8 节的
+  // 表示准则：载体 > 裸读 > unknown）。
+  bool ReturnBindingBareRead = true;
   // 调用点后"没有返回通道"（!carried）的寄存器值：占位永远解析不出来，落成
   // 调用点裸读（"调用后这一刻寄存器里是什么"），而不是留成 clobber 残留。
   // 寄存器值表示准则：载体 > 裸读 > 占位。见 Arch2.md §8。

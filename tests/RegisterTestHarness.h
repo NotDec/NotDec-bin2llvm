@@ -620,6 +620,31 @@ bool isUnknownValueCall(const llvm::Value *value) {
   return callee != nullptr && callee->getName().starts_with("notdec.unknown.");
 }
 
+// 裸寄存器读：`load @REG` 或 `notdec.partial_read.*(@REG, off)`。
+bool isRegisterBareRead(const llvm::Value *value, llvm::StringRef unitName) {
+  if (const auto *load = llvm::dyn_cast_or_null<llvm::LoadInst>(value)) {
+    const auto *global =
+        llvm::dyn_cast<llvm::GlobalVariable>(load->getPointerOperand());
+    return global != nullptr &&
+           global->getName().starts_with(unitName) &&
+           global->getName().size() == unitName.size();
+  }
+  const auto *call = llvm::dyn_cast_or_null<llvm::CallBase>(value);
+  if (call == nullptr) {
+    return false;
+  }
+  const llvm::Function *callee = call->getCalledFunction();
+  if (callee == nullptr ||
+      !notdec::bin2llvm::isNativeRegisterPartialReadName(callee->getName())) {
+    return false;
+  }
+  const auto *global = call->getNumOperands() > 0
+                           ? llvm::dyn_cast<llvm::GlobalVariable>(
+                                 call->getArgOperand(0))
+                           : nullptr;
+  return global != nullptr && global->getName() == unitName;
+}
+
 bool metadataHasField(const llvm::MDNode *metadata, llvm::StringRef field) {
   if (metadata == nullptr) {
     return false;

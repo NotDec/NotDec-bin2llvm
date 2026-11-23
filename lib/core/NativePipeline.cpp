@@ -293,6 +293,7 @@ bool runRegisterEliminationStage(const NativeStageConfig &Stage,
   Options.NarrowDeclaredWriteWidth = Config.NarrowDeclaredWriteWidth;
   Options.CollapseZeroExtension = Config.CollapseZeroExtension;
   Options.UnprovenVarArgBareRead = Config.UnprovenVarArgBareRead;
+  Options.ReturnBindingBareRead = Config.ReturnBindingBareRead;
   Options.UncarriedClobberBareRead = Config.UncarriedClobberBareRead;
   Options.AbiForAllFunctions = Config.AbiForAllFunctions;
   Options.ForcedExternalAbiFunctions = Context.ForcedExternalAbiFunctions;
