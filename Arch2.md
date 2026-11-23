@@ -221,3 +221,40 @@ ELF 机器码
 - 未知外部返回推断仍依赖保守启发式：调用后同时读 `XMM0` 和 `ST0` 的 `long double` 外部函数可能误选 `XMM0`（更精确的返回侧后向数据流分析押后）。
 - 外部 libm `long double` 原型（`sqrtl`/`round`）、`complex long double` 返回及多 `long double` 结构体返回押后。
 - 栈参数绑定（将调用前压栈参数还原为 call 实参）仍在持续收口。
+
+## 10. 接口可观察性裁剪（2026-11）
+
+签名形状的旧逻辑只问“这个返回槽/形参有没有被读写”，不问“它的值最终有没有到达
+真正可观察的位置”。这让纯透传、自环的接口互相喂养：一个函数的返回槽被另一个
+函数的形参读，形参又被返回槽带回去，裸读数量可以自我维持。
+
+现在的做法是在签名重写后的显式 SSA 上做一次只读的 **useful/fed 分析**
+（`lib/passes/register/RegisterInterfaceJustification.cpp`）：
+
+- **useful**：从真实 sink 反向可达。sink 包括外部可见函数的返回、逃逸内存的
+  store、分支条件、未知/间接/外部调用的实参、`resume` 等；被裁的返回字段绑定
+  不再算 sink。`useful` 是“值是否可能被观察到”的证明。
+- **fed**：形参在某个调用点是否有真实来源；寄存器裸读（`load @REG` /
+  `notdec.partial_read`）、`notdec.unknown.*` 不算真实来源，常量/外部调用结果/
+  带 store 的内存等算。
+
+裁剪规则（默认 `justify_interface=true`、`apply_justified_interface=true`；
+形参裁剪 `apply_justified_params` 默认关闭）：
+
+1. 内部函数（非 external/address-taken/pinned/变参固定参数）的返回字段若
+   `!useful`，把 ret 上的 insertvalue 绑定换成类型零值；struct 字段保留，
+   避免改函数类型。消费者按分析结论本来就不可观察，死链由 InstCombine/DSE
+   清掉。
+2. 形参若 `!useful`，用类型零值替换 callee 内 uses 并删形参；若
+   `useful && !fed`，在 callee entry 补同寄存器/同宽度的裸读再删形参，调用点
+   删实参。形参裁剪带成本模型：只有 `removed_bare_reads > added_reads`（或
+   `!useful`）才动手，避免“调用点删 0 条、callee 加 1 条”的净亏。
+3. 外部可见/地址被取/pinned/`!notdec.abi conventions=external` 的函数不动
+   （间接调用者仍按 ABI 观察）；本地 alloca 的 store 若逃逸仍按 sink 处理。
+
+效果（hexx64，全量）：裸读 10013 → 5023（−49.8%），unknown 22 不变，
+`llvm-as`/`verify` 通过；register-elimination stage 时间 +3.8%。剩余裸读主要
+是带 `notdec.register.native_frame.keep` 的栈槽死 store 所保护的读（keep 是
+为回调/未知指针保留帧而加的标记，当前不按死 store 删除），以及 ABI 边界上的
+真实入口值。设计与实现记录见
+`logs/20261124-01-native-register-interface-justification-plan.md`。
