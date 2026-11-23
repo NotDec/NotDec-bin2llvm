@@ -140,6 +140,9 @@ struct NativeRegisterEliminationSummary {
   uint64_t PreservedCalls = 0;
   uint64_t VarArgBareReads = 0;
   uint64_t UncarriedBareReads = 0;
+  // 纯跳板（单 tail call + ret）被识别出来、并把返回槽补到目标声明上的次数。
+  uint64_t ForwardersDetected = 0;
+  uint64_t ForwarderReturnSlots = 0;
   uint64_t UnknownCallEffects = 0;
   uint64_t StackFrameAccessesRewritten = 0;
   uint64_t StackFramePointerLoadsReplaced = 0;

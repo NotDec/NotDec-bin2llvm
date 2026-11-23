@@ -214,7 +214,35 @@ runNativeRegisterElimination(llvm::Module &module,
       runNativeRegisterSummary(module, baseSummaryOptions);
   std::map<llvm::Function *, FunctionSummaryFacts> baseFacts =
       summaryFactsByFunction(baseRegisterSummary, module);
-  truncateKnownNoReturnCalls(module, externalPrototypes, &baseFacts);
+  // noreturn 闭包：先把已知 noreturn 调用的后继截断，再按"函数体里还有没有
+  // 可达的 ret"结构判定新 noreturn，反复到不动点。必须在 final summary 之前
+  // 完成——否则 demand 会为"永远不会到达"的代码要求返回值，随后代码被截断，
+  // 那些返回槽就只剩 unknown（例如 __cxa_throw 包装函数的调用者）。
+  std::set<llvm::Function *> structNoReturnFunctions;
+  for (int round = 0; round < 8; ++round) {
+    bool changed = truncateKnownNoReturnCalls(
+        module, externalPrototypes, &baseFacts, &structNoReturnFunctions);
+    for (llvm::Function &function : module) {
+      if (function.isDeclaration() ||
+          structNoReturnFunctions.count(&function) != 0) {
+        continue;
+      }
+      bool hasReturn = false;
+      for (llvm::BasicBlock &block : function) {
+        if (llvm::isa<llvm::ReturnInst>(block.getTerminator())) {
+          hasReturn = true;
+          break;
+        }
+      }
+      if (!hasReturn) {
+        structNoReturnFunctions.insert(&function);
+        changed = true;
+      }
+    }
+    if (!changed) {
+      break;
+    }
+  }
 
   std::vector<NativeRegisterEliminationWarning> inferenceWarnings;
   NativeExternalCallsiteShapeMap externalCallsiteShapes =
@@ -237,7 +265,8 @@ runNativeRegisterElimination(llvm::Module &module,
       runNativeRegisterSummary(module, finalSummaryOptions);
   std::map<llvm::Function *, FunctionSummaryFacts> facts =
       summaryFactsByFunction(registerSummary, module);
-  truncateKnownNoReturnCalls(module, externalPrototypes, &facts);
+  truncateKnownNoReturnCalls(module, externalPrototypes, &facts,
+                             &structNoReturnFunctions);
   SignatureRewriteState signatureState;
   signatureState.ExternalPrototypes = &externalPrototypes;
   signatureState.ExternalCallsiteShapes = &externalCallsiteShapes;
@@ -249,6 +278,8 @@ runNativeRegisterElimination(llvm::Module &module,
         options.AbiForAllFunctions, &options.ForcedExternalAbiFunctions,
         &options.ForcedInternalAbiFunctions, &options.PinnedSignatures);
     propagateTailCallStackParams(module, signatureState);
+    // 跳板识别要在 builder 之前做（builder 之后函数体已经不是 call+ret 形态）。
+    collectForwarderTargets(module, signatureState);
     // 每个函数的调用约定标记（Arch2.md 第 13 节）：external = 参数/返回都按外部 ABI；
     // internal = 接口可改，可以用自定义约定。审计和后续 pass 只读这个标记，不再重算。
     if (options.AttachMetadata) {
@@ -293,6 +324,9 @@ runNativeRegisterElimination(llvm::Module &module,
     refineInternalStackParamShapes(signatureState);
     addDemandedExternalReturns(module, signatureState, units, abi,
                                externalPrototypes);
+    // 跳板（单 tail call + ret）的返回槽要落到目标声明上，否则跳板的 ret
+    // 只能拿到目标的调用后占位 → unknown。
+    propagateForwarderReturns(module, signatureState, units, summary);
     markSignatureCallArgStores(signatureState, summary);
     rewriteSignatureShapes(module, signatureState, units, abi, summary,
                            options.UnprovenVarArgBareRead);
@@ -412,6 +446,8 @@ void printNativeRegisterEliminationSummary(
      << " unknown_call_effects=" << summary.UnknownCallEffects
      << " vararg_unproven_bare_reads=" << summary.VarArgBareReads
      << " uncarried_bare_reads=" << summary.UncarriedBareReads
+     << " forwarders=" << summary.ForwardersDetected
+     << " forwarder_return_slots=" << summary.ForwarderReturnSlots
      << " stack_frame_accesses_rewritten="
      << summary.StackFrameAccessesRewritten
      << " stack_frame_pointer_loads_replaced="

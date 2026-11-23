@@ -298,6 +298,10 @@ struct SignatureRewriteState {
   std::map<const llvm::CallBase *, std::vector<NativeRegisterCallInputSlot>>
       IndirectCallInputs;
   std::map<llvm::CallBase *, std::vector<CallArgStoreBinding>> CallArgs;
+  // 纯跳板（单条 tail call + ret）→ 它转发的目标声明。必须在 builder 之前
+  // 收集：builder 会把函数体改写成带 summary_clobber 占位的形态，之后再按
+  // "函数体只有 call+ret"就认不出来了。
+  std::map<llvm::Function *, llvm::Function *> ForwarderTargets;
   // "这个值/这条 store 是不是被调用点记录过"的模块级集合，在记录绑定时增量插入
   // （见 collectSignatureCallArgs）。原来每个函数重建一次要扫全模块 CallArgs，
   // wolfssl 上占 33% 采样；这里查询 O(1) 且不用重建。存的是原始值：本函数自己的
@@ -408,11 +412,17 @@ bool isUnknownExternalFunction(const llvm::Function &function,
 
 bool isKnownNoReturnCall(
     const llvm::Function &callee, const NativeExternalPrototypeMap &prototypes,
-    const std::map<llvm::Function *, FunctionSummaryFacts> *facts);
+    const std::map<llvm::Function *, FunctionSummaryFacts> *facts,
+    const std::set<llvm::Function *> *extraNoReturn = nullptr);
 
-void truncateKnownNoReturnCalls(
+// 把"已知 noreturn 调用"之后改成 unreachable。extraNoReturn 是结构化推导出来的
+// noreturn 集合（函数体没有可达的 ret），用于在 final summary 之前把 noreturn
+// 沿调用图传播到不动点——否则 demand 会为死代码要返回值，截断后只剩 unknown。
+// 返回值：本轮是否真的截断了东西。
+bool truncateKnownNoReturnCalls(
     llvm::Module &module, const NativeExternalPrototypeMap &prototypes,
-    const std::map<llvm::Function *, FunctionSummaryFacts> *facts = nullptr);
+    const std::map<llvm::Function *, FunctionSummaryFacts> *facts = nullptr,
+    const std::set<llvm::Function *> *extraNoReturn = nullptr);
 
 void eraseUnusedSummaryHelperDeclarations(llvm::Module &module);
 
@@ -718,6 +728,18 @@ void addIndirectCallsiteShapes(
     SignatureRewriteState &state,
     const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
     const AbiFacts &abi);
+
+// builder 之前收集纯跳板：函数体 = 单条 tail call + ret，目标是声明。
+void collectForwarderTargets(llvm::Module &module,
+                             SignatureRewriteState &state);
+
+// 纯跳板识别：函数体 = 单条 tail call + ret，目标为声明时，把跳板的返回槽
+// 复制到目标的返回槽上。跳板只是把目标的 ABI 输出原样交回，签名必须与目标
+// 一致；否则目标的调用后值没有通道，跳板的 ret 只能落 unknown。
+void propagateForwarderReturns(
+    llvm::Module &module, SignatureRewriteState &state,
+    const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
+    NativeRegisterEliminationSummary &summary);
 
 void addDemandedExternalReturns(
     llvm::Module &module, SignatureRewriteState &state,

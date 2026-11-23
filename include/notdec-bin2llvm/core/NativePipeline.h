@@ -35,6 +35,9 @@ struct NativePipelineContext {
   std::map<std::string, NativeSignaturePin> PinnedSignatures;
   // 非空时在每个 stage 前后写 <NN>-<name>-{before,after}.ll。
   std::string DumpStagesDir;
+  // 快照用 LLVM bitcode（.bc）写：解析比 .ll 快一个数量级，供"改原型后从
+  // 某个 stage 重跑"的增量迭代使用。
+  bool DumpStagesBitcode = false;
   // 校验失败时写 <OutputPath>.<NN>-<name>.bad.ll（OutputPath 非空时）。
   std::string OutputPath;
   bool PrintSummary = false;

@@ -62,8 +62,45 @@ build/bin/notdec-native-llvm --list-stages
 - `--dump-stages <dir>` 保存每个 stage 前后的 IR；`--manifest-out <path>` 输出配置与外部文件的
   sha256 清单。
 - 旧的逐 pass 开关（`--no-instcombine-pass`、`--no-register-ssa-pass`、
-  `--no-summary-register-residue-removal`、`--no-vararg-recovery`、`--abi-for-all-functions`、
-  `--external-prototypes`）已删除，统一走 `--config`。
+  `--no-summary-register-residue-removal`、`--no-vararg-recovery`、`--abi-for-all-functions`）
+  已删除，统一走 `--config`。
+- 例外：`--external-prototypes <file>`。它不是 pass 开关，只是"覆盖
+  `register-elimination.options.external_prototypes` 这一个键"的快捷方式：迭代外部函数
+  原型时只改这一份 JSON，不用每次维护整份 pipeline 配置。语义等价于在 `--config` 里
+  写同名的 stage option。
+
+## 2.1.1 增量迭代：stage 快照（改外部原型不必重新 lift）
+
+`external_prototypes` 只在 `register-elimination` 里被消费，它之前的
+lift + stage0 instcombine 与原型内容无关。所以可以 lift 一次、把 stage0 之后的模块
+存成 bitcode 快照，之后每次只改原型重跑 RE 及下游：
+
+```bash
+# 1) 一次性：lift + 全量跑，同时存每个 stage 前后的 .bc 快照
+build/bin/notdec-native-llvm /path/to/bin --all-confirmed --gtirb /tmp/bin.gtirb \
+  --dump-stages /tmp/bin-snap --dump-stage-bitcode -o /tmp/bin.ll
+
+# 2) 每次迭代：从 stage0 快照起跑，只跑 register-elimination 及下游
+build/bin/notdec-native-llvm /tmp/bin-snap/000-instcombine-after.bc \
+  --start-stage register-elimination \
+  --external-prototypes /tmp/prototypes.v2.json \
+  --register-ssa-summary --metrics-json /tmp/v2.metrics.json -o /tmp/v2.ll
+```
+
+- `--dump-stage-bitcode` 让 `--dump-stages` 写 `.bc`（解析比 `.ll` 快一个数量级）。
+- `--start-stage <name>` 截断配置 pipeline 里该 stage 之前的 stage。
+- 快照里带 `notdec.preserved.functions` named metadata（final-cleanup 的 `@llvm.used`
+  需要它），所以从 `.bc` 重跑与全量跑指标一致，只有未命名值的编号会漂移。
+- 已知限制：走 IR 输入重跑时 `functions[].select` 里的**地址选择器**不可用（没有 lift
+  现场的 `NativeFunctionIdentity` 表）；按名字选仍然可用。
+- 驱动脚本（自动判断快照是否过期，按 elf/gtirb/tool 的 size+mtime 指纹）：
+
+```bash
+scripts/native-iterate-prototypes.py --elf /path/to/bin --gtirb /tmp/bin.gtirb \
+  --workdir /tmp/bin-iter --prototypes v1.json v2.json
+```
+
+  实测 hexx64：全量 ~520 s → 快照迭代 ~220 s（lift+stage0 占 257 s）。
 
 ## 2.2 指标对比（--metrics-json + 矩阵脚本）
 

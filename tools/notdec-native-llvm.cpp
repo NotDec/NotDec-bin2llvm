@@ -20,6 +20,7 @@
 #include "llvm/IR/Verifier.h"
 #include "llvm/IRReader/IRReader.h"
 #include "llvm/Passes/PassBuilder.h"
+#include "llvm/Support/FileSystem.h"
 #include "llvm/Support/JSON.h"
 #include "llvm/Support/SourceMgr.h"
 #include "llvm/Support/raw_ostream.h"
@@ -71,10 +72,19 @@ struct CliOptions {
   std::string MetricsJsonPath;
   // 改变 module 的配置全部走 --config；CLI 只负责输入、输出、诊断。
   std::string ConfigPath;
+  // 外部函数原型 JSON（与 pipeline 里 register-elimination 的
+  // external_prototypes 是同一个键/同一套 schema）。命令行给的路径覆盖配置里
+  // 的那一项，便于交互式迭代：只改这个文件重跑，不用维护整份 pipeline JSON。
+  std::string ExternalPrototypesPath;
   bool HasPrintConfig = false;
   std::string PrintConfigPath;
   bool ListStages = false;
   std::string DumpStagesDir;
+  // 快照写成 bitcode（.bc）：增量迭代时作为下一轮的输入，解析快得多。
+  bool DumpStageBitcode = false;
+  // 从配置 pipeline 的某个 stage 开始跑（跳过它之前的 stage）。配合
+  // --dump-stages 的快照使用：lift 一次，之后改外部原型只重跑 RE + 下游。
+  std::string StartStage;
   std::string ManifestPath;
   notdec::bin2llvm::NativeDecodeMode DecodeMode =
       notdec::bin2llvm::NativeDecodeMode::Gtirb;
@@ -112,7 +122,8 @@ void printUsage(const char *argv0) {
                "-o <output.ll> [--summary-json-out <path>] "
                "[--register-ssa-warning-out <path>] "
                "[--config <pipeline.json>] "
-               "[--dump-stages <dir>] "
+               "[--external-prototypes <prototypes.json>] "
+               "[--dump-stages <dir>] [--dump-stage-bitcode] [--start-stage <name>] "
                "[--manifest-out <path>] [--metrics-json <path>] "
                "[--register-ssa-summary] "
                "[--skip-runtime] "
@@ -189,6 +200,10 @@ std::optional<CliOptions> parseArgs(int argc, char **argv) {
       options.SkipRuntimeFunctions = true;
       continue;
     }
+    if (flag == "--dump-stage-bitcode") {
+      options.DumpStageBitcode = true;
+      continue;
+    }
     if (flag == "--list-stages") {
       options.ListStages = true;
       continue;
@@ -235,8 +250,12 @@ std::optional<CliOptions> parseArgs(int argc, char **argv) {
       options.RegisterSSAWarningPath = std::move(value);
     } else if (flag == "--config") {
       options.ConfigPath = std::move(value);
+    } else if (flag == "--external-prototypes") {
+      options.ExternalPrototypesPath = std::move(value);
     } else if (flag == "--dump-stages") {
       options.DumpStagesDir = std::move(value);
+    } else if (flag == "--start-stage") {
+      options.StartStage = std::move(value);
     } else if (flag == "--manifest-out") {
       options.ManifestPath = std::move(value);
     } else if (flag == "--metrics-json") {
@@ -1330,6 +1349,94 @@ bool writeTextFile(const std::string &Path, llvm::StringRef Text) {
 
 } // namespace
 
+
+// 命令行 --external-prototypes：覆盖配置里 register-elimination 的
+// external_prototypes。交互式迭代只需要改这份原型 JSON 重跑，不必再复制/
+// 编辑一份 pipeline 配置。
+
+// 快照（--dump-stage-bitcode）里要带上"地址被取/被 pin 的函数集合"：
+// final-cleanup 的 preserveAddressTakenFunctions 用它生成 @llvm.used。
+// 走 IR 输入重跑时没有 lift 现场，靠这份 named metadata 还原，保证快照重跑
+// 与全量跑出同样的 IR。
+void attachPreservedFunctionsMetadata(llvm::Module &module,
+                                      const std::set<std::string> &names) {
+  llvm::NamedMDNode *named =
+      module.getOrInsertNamedMetadata("notdec.preserved.functions");
+  if (named->getNumOperands() != 0 || names.empty()) {
+    return;
+  }
+  llvm::LLVMContext &context = module.getContext();
+  for (const std::string &name : names) {
+    named->addOperand(llvm::MDNode::get(
+        context, llvm::MDString::get(context, name)));
+  }
+}
+
+std::set<std::string> readPreservedFunctionsMetadata(llvm::Module &module) {
+  std::set<std::string> names;
+  llvm::NamedMDNode *named =
+      module.getNamedMetadata("notdec.preserved.functions");
+  if (named == nullptr) {
+    return names;
+  }
+  for (llvm::MDNode *node : named->operands()) {
+    if (node->getNumOperands() == 1) {
+      if (auto *text =
+              llvm::dyn_cast<llvm::MDString>(node->getOperand(0).get())) {
+        names.insert(text->getString().str());
+      }
+    }
+  }
+  return names;
+}
+
+// --start-stage：从配置 pipeline 的某个 stage 开始跑（截断它之前的 stage）。
+// 配合 --dump-stages 的 stage 快照：lift 一次，之后只重跑 RE 及下游。
+void applyStartStage(notdec::bin2llvm::NativeConfig &config,
+                     const std::string &startStage) {
+  if (startStage.empty()) {
+    return;
+  }
+  size_t index = config.Pipeline.size();
+  for (size_t i = 0; i < config.Pipeline.size(); ++i) {
+    if (config.Pipeline[i].Name == startStage) {
+      index = i;
+      break;
+    }
+  }
+  if (index == config.Pipeline.size()) {
+    std::cerr << "warning: --start-stage '" << startStage
+              << "' not found in pipeline\n";
+    return;
+  }
+  config.Pipeline.erase(config.Pipeline.begin(), config.Pipeline.begin() + index);
+}
+
+void applyExternalPrototypesPath(notdec::bin2llvm::NativeConfig &config,
+                                 const std::string &prototypesPath) {
+  if (prototypesPath.empty()) {
+    return;
+  }
+  std::string path = prototypesPath;
+  llvm::SmallString<256> absolutePath;
+  if (!llvm::sys::fs::real_path(prototypesPath, absolutePath)) {
+    path = absolutePath.str().str();
+  }
+  bool applied = false;
+  for (notdec::bin2llvm::NativeStageConfig &stage : config.Pipeline) {
+    if (stage.Kind != notdec::bin2llvm::NativeStageKind::RegisterElimination) {
+      continue;
+    }
+    stage.RegisterElimination.ExternalPrototypes = path;
+    stage.RegisterElimination.ResolvedExternalPrototypes = path;
+    applied = true;
+  }
+  if (!applied) {
+    std::cerr << "warning: --external-prototypes had no register-elimination "
+                 "stage\n";
+  }
+}
+
 int main(int argc, char **argv) {
   try {
     auto options = parseArgs(argc, argv);
@@ -1360,6 +1467,8 @@ int main(int argc, char **argv) {
         }
         config = std::move(*loaded);
       }
+      applyStartStage(config, options->StartStage);
+      applyExternalPrototypesPath(config, options->ExternalPrototypesPath);
       std::string text;
       llvm::raw_string_ostream stream(text);
       notdec::bin2llvm::printNativeConfig(config, stream);
@@ -1384,6 +1493,8 @@ int main(int argc, char **argv) {
       }
       config = std::move(*loaded);
     }
+    applyStartStage(config, options->StartStage);
+    applyExternalPrototypesPath(config, options->ExternalPrototypesPath);
 
     if (isIRInputPath(options->ElfPath)) {
       llvm::LLVMContext context;
@@ -1398,8 +1509,11 @@ int main(int argc, char **argv) {
         return 1;
       }
       notdec::bin2llvm::NativePipelineContext pipeline{*module, config};
+      // 快照重跑：还原"地址被取/pin 的函数"，final-cleanup 的 @llvm.used 才一致。
+      pipeline.PreservedFunctions = readPreservedFunctionsMetadata(*module);
       pipeline.OutputPath = options->OutputPath;
       pipeline.DumpStagesDir = options->DumpStagesDir;
+      pipeline.DumpStagesBitcode = options->DumpStageBitcode;
       pipeline.PrintSummary = options->PrintRegisterSSASummary;
       std::string pipelineError;
       if (!notdec::bin2llvm::runNativePipeline(pipeline, pipelineError)) {
@@ -1593,12 +1707,14 @@ int main(int argc, char **argv) {
       }
     }
 
+    attachPreservedFunctionsMetadata(*module, preservedFunctions);
     notdec::bin2llvm::NativePipelineContext pipeline{*module, config};
     pipeline.State = selectedState.get();
     pipeline.FunctionIdentities = std::move(functionIdentities);
     pipeline.PreservedFunctions = std::move(preservedFunctions);
     pipeline.OutputPath = options->OutputPath;
     pipeline.DumpStagesDir = options->DumpStagesDir;
+    pipeline.DumpStagesBitcode = options->DumpStageBitcode;
     pipeline.PrintSummary = options->PrintRegisterSSASummary;
     std::string pipelineError;
     if (!notdec::bin2llvm::runNativePipeline(pipeline, pipelineError)) {

@@ -1016,6 +1016,100 @@ void addIndirectCallsiteShapes(
   }
 }
 
+// builder 之前收集纯跳板：函数体 = 单条 tail call + ret，目标是声明。
+void collectForwarderTargets(llvm::Module &module,
+                             SignatureRewriteState &state) {
+  for (llvm::Function &function : module) {
+    if (function.isDeclaration() || function.isIntrinsic()) {
+      continue;
+    }
+    if (function.size() != 1) {
+      continue;
+    }
+    llvm::CallInst *forwarded = nullptr;
+    bool forwarder = true;
+    for (llvm::Instruction &inst : function.getEntryBlock()) {
+      if (auto *call = llvm::dyn_cast<llvm::CallInst>(&inst)) {
+        if (!call->isTailCall() || forwarded != nullptr) {
+          forwarder = false;
+          break;
+        }
+        forwarded = call;
+        continue;
+      }
+      if (llvm::isa<llvm::ReturnInst>(inst) ||
+          llvm::isa<llvm::DbgInfoIntrinsic>(inst)) {
+        continue;
+      }
+      forwarder = false;
+      break;
+    }
+    if (!forwarder || forwarded == nullptr) {
+      continue;
+    }
+    llvm::Function *target = forwarded->getCalledFunction();
+    if (target == nullptr || !target->isDeclaration()) {
+      continue;
+    }
+    if (std::getenv("NOTDEC_TRACE_FORWARDERS") != nullptr) {
+      llvm::errs() << "trace-forwarder: " << function.getName() << " -> @"
+                   << target->getName() << '\n';
+    }
+    state.ForwarderTargets.emplace(&function, target);
+  }
+}
+
+// 纯跳板（单条 tail call + ret）的返回槽必须落在目标的返回槽上：跳板只是把
+// 目标的 ABI 输出原样交回，签名应当与目标一致。否则目标的调用后值没有通道，
+// 跳板的 ret 只能落 notdec.unknown（return_binding_uses_clobber_value）。
+//
+// 只处理目标是"声明"的情形：目标有函数体时它自己的分析已经给出返回槽。
+void propagateForwarderReturns(
+    llvm::Module &module, SignatureRewriteState &state,
+    const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
+    NativeRegisterEliminationSummary &summary) {
+  (void)module;
+  (void)units;
+  // 不按 "ABI 输出寄存器" 过滤：对未知外部函数而言，"该寄存器是返回值" 等价于
+  // "调用后这个寄存器里有调用者会读的值"，建模成返回槽就是给它一个载体；过滤
+  // 掉非 ABI 输出的部分只会把这些位重新变回 unknown（实测 246 -> 375）。
+  for (const auto &[forwarder, target] : state.ForwarderTargets) {
+    auto forwarderIt = state.Shapes.find(forwarder);
+    if (forwarderIt == state.Shapes.end() ||
+        forwarderIt->second.Returns.empty()) {
+      continue;
+    }
+    // 目标已有显式原型（typed return / noreturn）时以原型为准，不再补槽。
+    if (state.ExternalPrototypes != nullptr) {
+      const KnownExternalPrototype *known =
+          knownExternalPrototype(*state.ExternalPrototypes, target->getName());
+      if (known != nullptr && (known->TypedReturn || known->NoReturn)) {
+        continue;
+      }
+    }
+    auto targetIt = state.Shapes.try_emplace(target).first;
+    bool changed = false;
+    for (const NativeSignatureSlot &slot : forwarderIt->second.Returns) {
+      if (slot.Unit == nullptr) {
+        continue;
+      }
+      if (slot.Kind != NativeSignatureSlotKind::IntegerRegister &&
+          slot.Kind != NativeSignatureSlotKind::FloatRegister) {
+        continue;
+      }
+      if (signatureHasReturnForRegister(targetIt->second, *slot.Unit)) {
+        continue;
+      }
+      targetIt->second.Returns.push_back(slot);
+      ++summary.ForwarderReturnSlots;
+      changed = true;
+    }
+    if (changed) {
+      ++summary.ForwardersDetected;
+    }
+  }
+}
+
 void addDemandedExternalReturns(
     llvm::Module &module, SignatureRewriteState &state,
     const std::map<llvm::GlobalVariable *, RegisterUnit> &units,

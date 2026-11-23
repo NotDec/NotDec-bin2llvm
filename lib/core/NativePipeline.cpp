@@ -8,6 +8,7 @@
 #include "notdec-bin2llvm/passes/register/NativeRegisterPostRewritePeephole.h"
 
 #include "llvm/ADT/ArrayRef.h"
+#include "llvm/Bitcode/BitcodeWriter.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Analysis/CGSCCPassManager.h"
 #include "llvm/Analysis/LoopAnalysisManager.h"
@@ -186,18 +187,25 @@ bool applyFunctionClaims(NativePipelineContext &Context, std::string &Error) {
 // --- 输出与校验 -------------------------------------------------------------
 
 std::string stageDumpPath(StringRef Directory, size_t Index, StringRef Name,
-                          StringRef Suffix) {
+                          StringRef Suffix, bool Bitcode) {
   std::string FileName =
-      llvm::formatv("{0:D3}-{1}-{2}.ll", Index, Name, Suffix).str();
+      llvm::formatv("{0:D3}-{1}-{2}.{3}", Index, Name, Suffix,
+                    Bitcode ? "bc" : "ll")
+          .str();
   return (fs::path(Directory.str()) / FileName).string();
 }
 
-bool writeModuleToPath(llvm::Module &Module, const std::string &Path) {
+bool writeModuleToPath(llvm::Module &Module, const std::string &Path,
+                       bool Bitcode = false) {
   std::error_code EC;
   llvm::raw_fd_ostream Output(Path, EC);
   if (EC) {
     llvm::errs() << "failed to write " << Path << ": " << EC.message() << '\n';
     return false;
+  }
+  if (Bitcode) {
+    llvm::WriteBitcodeToFile(Module, Output);
+    return true;
   }
   Module.print(Output, nullptr);
   return true;
@@ -494,7 +502,8 @@ bool runNativePipeline(NativePipelineContext &Context, std::string &Error) {
     if (Dump) {
       writeModuleToPath(Context.Module,
                         stageDumpPath(Context.DumpStagesDir, I, Stage.Name,
-                                      "before"));
+                                      "before", Context.DumpStagesBitcode),
+                        Context.DumpStagesBitcode);
     }
     if (!runNativeStage(Stage, Context, Path, Error)) {
       Error = Path + " (" + Stage.Name + "): " + Error;
@@ -503,7 +512,8 @@ bool runNativePipeline(NativePipelineContext &Context, std::string &Error) {
     if (Dump) {
       writeModuleToPath(Context.Module,
                         stageDumpPath(Context.DumpStagesDir, I, Stage.Name,
-                                      "after"));
+                                      "after", Context.DumpStagesBitcode),
+                        Context.DumpStagesBitcode);
     }
     if (!verifyStageOutput(Context, I, Stage.Name, Error)) {
       Error = Path + " (" + Stage.Name + "): " + Error;

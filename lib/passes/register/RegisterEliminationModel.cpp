@@ -201,8 +201,13 @@ bool isUnknownExternalFunction(const llvm::Function &function,
 
 bool isKnownNoReturnCall(
     const llvm::Function &callee, const NativeExternalPrototypeMap &prototypes,
-    const std::map<llvm::Function *, FunctionSummaryFacts> *facts) {
+    const std::map<llvm::Function *, FunctionSummaryFacts> *facts,
+    const std::set<llvm::Function *> *extraNoReturn) {
   if (isKnownNoReturnExternal(callee, prototypes)) {
+    return true;
+  }
+  if (extraNoReturn != nullptr &&
+      extraNoReturn->count(const_cast<llvm::Function *>(&callee)) != 0) {
     return true;
   }
   if (facts == nullptr || callee.isDeclaration()) {
@@ -212,9 +217,10 @@ bool isKnownNoReturnCall(
   return factIt != facts->end() && factIt->second.NoReturn;
 }
 
-void truncateKnownNoReturnCalls(
+bool truncateKnownNoReturnCalls(
     llvm::Module &module, const NativeExternalPrototypeMap &prototypes,
-    const std::map<llvm::Function *, FunctionSummaryFacts> *facts ) {
+    const std::map<llvm::Function *, FunctionSummaryFacts> *facts,
+    const std::set<llvm::Function *> *extraNoReturn) {
   std::vector<std::pair<llvm::Instruction *, llvm::Function *>> work;
   for (llvm::Function &function : module) {
     if (function.isDeclaration()) {
@@ -228,7 +234,8 @@ void truncateKnownNoReturnCalls(
         }
         llvm::Function *callee = call->getCalledFunction();
         if (callee == nullptr ||
-            !isKnownNoReturnCall(*callee, prototypes, facts)) {
+            !isKnownNoReturnCall(*callee, prototypes, facts,
+                                extraNoReturn)) {
           continue;
         }
         work.push_back({call->getNextNode(), &function});
@@ -245,6 +252,7 @@ void truncateKnownNoReturnCalls(
   for (llvm::Function *function : changedFunctions) {
     llvm::removeUnreachableBlocks(*function);
   }
+  return !work.empty();
 }
 
 void eraseUnusedSummaryHelperDeclarations(llvm::Module &module) {
