@@ -16,13 +16,24 @@
 
 旧称“裸读”，不再使用；中文统一说“寄存器读”。
 
-## 讨论中：seed 的替换
+## 讨论中：seed 的含义与替换
 
-`seed` 不是统一术语，正在讨论替换词。候选：
+`seed` 在本仓库不是随机种子，也不是搜索起点；它指**算法开始时放进 worklist / demand 的初始元素**，是单调传播的起点。当前有三类用法：
 
-- **注入（inject）**（推荐）：把额外的位段/需求放进 demand 集合，例如“把 MayNonEntry 注入 `ExitDemand`”；“全量注入”指把每个 internal callee 的 `MayNonEntry` 全部注入 `ExitDemand`。
-- **预置（preset）**：也能理解，但容易和“初始值”混淆。
-- **补入**：描述性强，但不够通用。
-- **播种 / 种子**：不推荐；seed 本身有随机种子、起点等多种含义，正是要避免的歧义。
+1. **需求初值**：初始化 `Demands` 的非零位段，让需求定点有东西可传。
+   例如 `seedAbiReturns` 把 ABI 返回寄存器作为根函数的初始退出需求；
+   `SeedAllWrittenCarriers` 把每个 internal callee 的 `MayNonEntry` 全部作为初始退出需求。
+2. **汇点初值**：初始化 useful 反向分析的汇点集合。
+   例如 `seedSinks` 把 external 返回、逃逸 store、条件分支、external/indirect 调用实参、`resume` 放进 worklist。
+3. **观察初值**：初始化值层需求分析的观察根。
+   例如 `seedOperand` 把返回值、调用实参、store 值、分支/switch 条件、比较操作数按满宽放进 worklist。
 
-当前状态：未定稿。确认前不要把“注入”当成已统一术语，也不要再新造其他说法。
+之前讨论的候选（注入、预置、补入、播种/种子）都不合适：它们只描述“把东西加进去”的动作，无法覆盖三种不同角色；`seedSinks` 和 `seedOperand` 并不是“注入”。
+
+当前倾向：**不找单一替换词**，按角色命名：
+
+- 需求初值 → `initializeAbiReturnDemand` / `initializeAllWrittenDemand` 等；
+- 汇点初值 → `initializeSinkSet`；
+- 观察初值 → `addObservationRoot` / `initializeObservationRoots`。
+
+中文可以描述为“作为初始需求 / 初始汇点 / 初始观察值”，不新造一个总称。状态：未定稿，待确认。
