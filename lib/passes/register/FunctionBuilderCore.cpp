@@ -570,22 +570,22 @@ std::map<llvm::Value *, llvm::APInt> FunctionBuilder::computePartialDemands() {
         worklist.push_back(value);
       }
     };
-    auto seedOperand = [&](llvm::Value *value) {
+    auto initializeObservationRoot = [&](llvm::Value *value) {
       enqueue(value, fullMaskFor(value));
     };
-    auto seedMemoryPointer = [&](llvm::Value *pointer) {
-      seedOperand(pointer);
+    auto initializeMemoryPointerObservation = [&](llvm::Value *pointer) {
+      initializeObservationRoot(pointer);
       auto *op = llvm::dyn_cast_or_null<llvm::Operator>(pointer);
       if (op != nullptr && op->getOpcode() == llvm::Instruction::IntToPtr &&
           op->getNumOperands() != 0) {
-        seedOperand(op->getOperand(0));
+        initializeObservationRoot(op->getOperand(0));
       }
     };
 
     for (llvm::WeakVH &handle : ReturnObservationValues) {
       if (llvm::Value *value =
               llvm::dyn_cast_or_null<llvm::Value>(handle)) {
-        seedOperand(resolve(value));
+        initializeObservationRoot(resolve(value));
       }
     }
 
@@ -595,7 +595,7 @@ std::map<llvm::Value *, llvm::APInt> FunctionBuilder::computePartialDemands() {
         (void)ret;
         for (llvm::Value *value : values) {
           if (isRecordedFunctionReturnValue(value)) {
-            seedOperand(resolve(value));
+            initializeObservationRoot(resolve(value));
           }
         }
       }
@@ -604,7 +604,7 @@ std::map<llvm::Value *, llvm::APInt> FunctionBuilder::computePartialDemands() {
     for (llvm::Instruction &inst : llvm::instructions(Function)) {
       if (auto *ret = llvm::dyn_cast<llvm::ReturnInst>(&inst)) {
         if (llvm::Value *value = ret->getReturnValue()) {
-          seedOperand(value);
+          initializeObservationRoot(value);
         }
         continue;
       }
@@ -614,58 +614,58 @@ std::map<llvm::Value *, llvm::APInt> FunctionBuilder::computePartialDemands() {
           continue;
         }
         for (llvm::Use &operand : call->args()) {
-          seedOperand(operand.get());
+          initializeObservationRoot(operand.get());
         }
         continue;
       }
       if (auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst)) {
         RegisterAccess access = registerLoad(*load, Units);
         if (access.Unit == nullptr) {
-          seedMemoryPointer(load->getPointerOperand());
+          initializeMemoryPointerObservation(load->getPointerOperand());
         }
         continue;
       }
       if (auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
         RegisterAccess access = registerStore(*store, Units);
         if (access.Unit == nullptr) {
-          seedMemoryPointer(store->getPointerOperand());
-          seedOperand(store->getValueOperand());
+          initializeMemoryPointerObservation(store->getPointerOperand());
+          initializeObservationRoot(store->getValueOperand());
           continue;
         }
         // 寄存器写的值：它的消费者是"之后读这个寄存器的地方"，不是值图上的
-        // 后继。只靠纯值链回传需求会把"只喂寄存器写"的值判成零需求并毒化
+        // 后继。只靠纯值链回传Demand会把"只喂寄存器写"的值判成零Demand并毒化
         // （零扩展物化消冗余之后，store 的值就没有值图后继了）。这里按满宽
-        // seed，下毒只保留给"值图上真的没人用"的子树。
-        seedOperand(store->getValueOperand());
+        // 作为初始观察值，下毒只保留给"值图上真的没人用"的子树。
+        initializeObservationRoot(store->getValueOperand());
         continue;
       }
       if (auto *call = llvm::dyn_cast<llvm::CallBase>(&inst)) {
         std::optional<NativeRegisterPartialWriteInfo> partial =
             parseNativeRegisterPartialWrite(*call);
         if (partial && partial->Value != nullptr) {
-          // 同上：partial_write 的写入值也要满宽 seed。
-          seedOperand(partial->Value);
+          // 同上：partial_write 的写入值也要按满宽作为初始观察值。
+          initializeObservationRoot(partial->Value);
         }
         continue;
       }
       if (auto *br = llvm::dyn_cast<llvm::BranchInst>(&inst)) {
         if (!br->isUnconditional()) {
-          seedOperand(br->getCondition());
+          initializeObservationRoot(br->getCondition());
         }
         continue;
       }
       if (auto *sw = llvm::dyn_cast<llvm::SwitchInst>(&inst)) {
-        seedOperand(sw->getCondition());
+        initializeObservationRoot(sw->getCondition());
         continue;
       }
       if (auto *icmp = llvm::dyn_cast<llvm::ICmpInst>(&inst)) {
-        seedOperand(icmp->getOperand(0));
-        seedOperand(icmp->getOperand(1));
+        initializeObservationRoot(icmp->getOperand(0));
+        initializeObservationRoot(icmp->getOperand(1));
         continue;
       }
       if (auto *fcmp = llvm::dyn_cast<llvm::FCmpInst>(&inst)) {
-        seedOperand(fcmp->getOperand(0));
-        seedOperand(fcmp->getOperand(1));
+        initializeObservationRoot(fcmp->getOperand(0));
+        initializeObservationRoot(fcmp->getOperand(1));
         continue;
       }
     }
@@ -790,9 +790,9 @@ std::map<llvm::Value *, llvm::APInt> FunctionBuilder::computePartialDemands() {
         // `mul nuw i128 (zext),(zext)`）`~maskForLowBits(R, W)` 恒为空，旧代码
         // 会把高位段按 lane 只 demand 操作数的同一段；两个 zext 操作数一裁剪就
         // 得到零 demand，被 partial-demand 当成无用值替换成 poison，进而毒化整条
-        // 乘法链（连分支条件一起）。同宽乘法没有"低位段"可依赖，任何一位需求都
+        // 乘法链（连分支条件一起）。同宽乘法没有"低位段"可依赖，任何一位Demand都
         // 必须 demand 全部操作数。Add/Sub 不在此列：它们的 lane demand 只是保守
-        // 度问题，改动会放大全程序的需求面。
+        // 度问题，改动会放大全程序的Demand 面。
         bool sameWidthMul = inst->getOpcode() == llvm::Instruction::Mul &&
                             srcWidth >= resultWidth;
         llvm::APInt lowDemand =
@@ -862,7 +862,7 @@ std::map<llvm::Value *, llvm::APInt> FunctionBuilder::computePartialDemands() {
         enqueue(inst->getOperand(0), inputDemand);
         break;
       case llvm::Instruction::Load:
-        seedMemoryPointer(inst->getOperand(0));
+        initializeMemoryPointerObservation(inst->getOperand(0));
         break;
       case llvm::Instruction::InsertValue:
       case llvm::Instruction::ExtractValue:

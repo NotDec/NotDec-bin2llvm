@@ -365,28 +365,28 @@ std::map<llvm::Value *, llvm::APInt> computeValueDemands(
     }
   };
 
-  auto seed = [&](llvm::Value *value) {
+  auto initializeObservation = [&](llvm::Value *value) {
     enqueue(value, fullMaskForValue(value));
   };
 
-  // 地址链满宽（plan §8.3）：任何进入地址计算的整数位都必须满宽需求，否则
+  // 地址链满宽（plan §8.3）：任何进入地址计算的整数位都必须满宽Demand，否则
   // 宽度窄化会把参与地址计算的高位截掉、生成错误地址。指针类型的值沿操作数
   // 往下走（getelementptr 的 base/下标、bitcast、select、phi、inttoptr 的源），
-  // 走到整数就把整条整数链 seed 满宽。
-  llvm::SmallPtrSet<llvm::Value *, 32> seededAddresses;
-  std::function<void(llvm::Value *)> seedAddress = [&](llvm::Value *value) {
-    if (value == nullptr || !seededAddresses.insert(value).second) {
+  // 走到整数就把整条整数链按满宽作为初始观察值。
+  llvm::SmallPtrSet<llvm::Value *, 32> initializedAddresses;
+  std::function<void(llvm::Value *)> initializeAddressObservation = [&](llvm::Value *value) {
+    if (value == nullptr || !initializedAddresses.insert(value).second) {
       return;
     }
     value = value->stripPointerCasts();
     if (value->getType()->isIntegerTy()) {
-      seed(value);
+      initializeObservation(value);
       return;
     }
     if (value->getType()->isPointerTy()) {
       if (auto *user = llvm::dyn_cast<llvm::User>(value)) {
         for (llvm::Value *operand : user->operand_values()) {
-          seedAddress(operand);
+          initializeAddressObservation(operand);
         }
       }
     }
@@ -395,7 +395,7 @@ std::map<llvm::Value *, llvm::APInt> computeValueDemands(
   for (llvm::Instruction &inst : llvm::instructions(function)) {
     if (auto *ret = llvm::dyn_cast<llvm::ReturnInst>(&inst)) {
       if (llvm::Value *value = ret->getReturnValue()) {
-        seed(value);
+        initializeObservation(value);
       }
       continue;
     }
@@ -410,7 +410,7 @@ std::map<llvm::Value *, llvm::APInt> computeValueDemands(
       if (std::optional<NativeRegisterPartialWriteInfo> partial =
               parseNativeRegisterPartialWrite(*call)) {
         // 写进寄存器的值：只有该寄存器后续真被读的位才需要它。第一轮没有
-        // 反馈（observedWrite == nullptr）时按满宽 seed，作为定点迭代的上界。
+        // 反馈（observedWrite == nullptr）时按满宽作为初始观察值，作为定点迭代的上界。
         if (const llvm::APInt *observed = observedWrite(inst)) {
           enqueue(partial->Value,
                   observedValueMask(*observed, partial->BitOffset,
@@ -421,47 +421,47 @@ std::map<llvm::Value *, llvm::APInt> computeValueDemands(
         continue;
       }
       for (llvm::Use &arg : call->args()) {
-        seed(arg.get());
+        initializeObservation(arg.get());
       }
       continue;
     }
     if (auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst)) {
-      seedAddress(load->getPointerOperand());
+      initializeAddressObservation(load->getPointerOperand());
       continue;
     }
     if (auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(&inst)) {
-      seedAddress(gep->getPointerOperand());
+      initializeAddressObservation(gep->getPointerOperand());
       continue;
     }
     if (auto *intToPtr = llvm::dyn_cast<llvm::IntToPtrInst>(&inst)) {
-      seedAddress(intToPtr->getOperand(0));
+      initializeAddressObservation(intToPtr->getOperand(0));
       continue;
     }
     if (auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
       RegisterAccess access = registerStore(*store, units);
-      seedAddress(store->getPointerOperand());
+      initializeAddressObservation(store->getPointerOperand());
       llvm::Value *stored = store->getValueOperand();
       if (access.Unit == nullptr) {
-        seed(stored);
+        initializeObservation(stored);
         continue;
       }
       // 整寄存器写同理：寄存器层告诉我们写完之后哪些位还会被读（写之前
-      // 被覆盖的旧需求不算）。第一轮按满宽。
+      // 被覆盖的旧Demand 不算）。第一轮按满宽。
       if (const llvm::APInt *observed = observedWrite(inst)) {
         enqueue(stored, trimmedMask(*observed, valueBitWidth(stored)));
       } else {
-        seed(stored);
+        initializeObservation(stored);
       }
       continue;
     }
     if (auto *branch = llvm::dyn_cast<llvm::BranchInst>(&inst)) {
       if (!branch->isUnconditional()) {
-        seed(branch->getCondition());
+        initializeObservation(branch->getCondition());
       }
       continue;
     }
     if (auto *sw = llvm::dyn_cast<llvm::SwitchInst>(&inst)) {
-      seed(sw->getCondition());
+      initializeObservation(sw->getCondition());
       continue;
     }
   }
@@ -503,7 +503,7 @@ std::map<llvm::Value *, llvm::APInt> computeValueDemands(
       }
       break;
     case llvm::Instruction::Select:
-      // 条件本身也是被观察的值：漏掉它，select 条件上的比较链就收不到需求。
+      // 条件本身也是被观察的值：漏掉它，select 条件上的比较链就收不到Demand。
       enqueue(inst->getOperand(0), llvm::APInt::getAllOnes(1));
       enqueue(inst->getOperand(1), demand);
       enqueue(inst->getOperand(2), demand);
@@ -511,7 +511,7 @@ std::map<llvm::Value *, llvm::APInt> computeValueDemands(
     case llvm::Instruction::ICmp:
     case llvm::Instruction::FCmp:
       // 比较结果被需要（1 位）就意味着两个操作数的所有位都被需要；结果没有
-      // 需求时不能 seed——否则死标志位的计算链会把寄存器读重新拉成全宽
+      // Demand 时不能作为初始观察值——否则死标志位的计算链会把寄存器读重新拉成全宽
       // （FUN_1d01c0 的 R11 高 24 位就是这么来的）。
       enqueue(inst->getOperand(0), fullMaskForValue(inst->getOperand(0)));
       enqueue(inst->getOperand(1), fullMaskForValue(inst->getOperand(1)));
@@ -541,8 +541,8 @@ std::map<llvm::Value *, llvm::APInt> computeValueDemands(
       }
       break;
     case llvm::Instruction::Shl:
-      // 左移 c 位：结果 [c, c+n) 来自源 [0, n)，所以源的需求要右移 c
-      // （默认规则会把结果的需求原样套到源上，既多要高位、又漏掉低 c 位）。
+      // 左移 c 位：结果 [c, c+n) 来自源 [0, n)，所以源的Demand 要右移 c
+      // （默认规则会把结果的Demand原样套到源上，既多要高位、又漏掉低 c 位）。
       if (auto *shift =
               llvm::dyn_cast<llvm::ConstantInt>(inst->getOperand(1))) {
         unsigned srcWidth = valueBitWidth(inst->getOperand(0));
@@ -582,7 +582,7 @@ std::map<llvm::Value *, llvm::APInt> computeValueDemands(
     case llvm::Instruction::URem:
     case llvm::Instruction::SRem:
       // 除数/被除数只要有一位不同，商/余数就可能整条变化：两边都按满宽
-      // 需求，绝不窄化（与 pre-summary peephole 的 testWidthNarrowSkipsDivision
+      // Demand，绝不窄化（与 pre-summary peephole 的 testWidthNarrowSkipsDivision
       // 同一条规则）。
       for (llvm::Value *operand : inst->operand_values()) {
         enqueue(operand, fullMaskForValue(operand));
@@ -669,7 +669,7 @@ collectSummaryAbiFacts(const llvm::Module &module,
     }
   }
   // SysV 的 cspec 不写 x87 寄存器，但 long double 返回约定把结果留在 ST0
-  // （80 位）。手工补进输出集合，让根函数 seed ExitDemand、调用点把 ST0
+  // （80 位）。手工补进输出集合，让根函数初始化 ExitDemand、调用点把 ST0
   // 当作返回/破坏寄存器处理；ST1 只是窗口内部状态，不参与 ABI。
   for (const auto &[global, unit] : units) {
     (void)global;

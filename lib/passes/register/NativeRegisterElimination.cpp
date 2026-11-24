@@ -331,7 +331,7 @@ runNativeRegisterElimination(llvm::Module &module,
                            options.UnprovenVarArgBareRead);
     // 第一遍 builder 的 clobber 占位是在 shape 定稿前生成的；重写完成后
     // 按最终 shape 统一解析一次，能解析的直接换成调用结果，不留给最终
-    // cleanup 落裸读。
+    // cleanup 落寄存器读。
     {
       uint64_t resolved = 0;
       for (const ClobberPlaceholder &record :

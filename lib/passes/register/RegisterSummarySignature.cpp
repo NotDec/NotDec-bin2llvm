@@ -3,8 +3,8 @@
 namespace notdec::bin2llvm {
 
 namespace {
-// 临时诊断（NOTDEC_TRACE_ZMM0_DEMAND=1）：打印 ZMM0 需求的"种子读"和
-// "沿调用边传给 callee 的退出需求"，用来回答"这个 128 位需求到底从哪来"。
+// 临时诊断（NOTDEC_TRACE_ZMM0_DEMAND=1）：打印 ZMM0 Demand 的"种子读"和
+// "沿调用边传给 callee 的ExitDemand"，用来回答"这个 128 位Demand到底从哪来"。
 const char *tracedDemandRegister() {
   static const char *name = ::getenv("NOTDEC_TRACE_DEMAND");
   return name;
@@ -25,11 +25,11 @@ RegisterDemand
       if (auto *call = llvm::dyn_cast<llvm::CallBase>(&inst)) {
         if (std::optional<NativeRegisterPartialReadInfo> partial =
                 parseNativeRegisterPartialRead(*call)) {
-          // 只喂给"没人读"的帧槽的死读不产生需求（见 helper 注释）。
+          // 只喂给"没人读"的帧槽的死读不产生Demand（见 helper 注释）。
           if (!partialReadFeedsOnlyDeadFrameSlots(*call)) {
-            // valueDemand 是"读结果"的按位需求（结果坐标，从 bit 0 起）；寄存器
-            // 需求要放到 partial->BitOffset 处。少了这个移位，读 DH（offset=8）
-            // 会把需求记到 DL 上，调用点之后真正被读的位永远进不了 callee 的
+            // valueDemand 是"读结果"的按位Demand（结果坐标，从 bit 0 起）；寄存器
+            // Demand 要放到 partial->BitOffset 处。少了这个移位，读 DH（offset=8）
+            // 会把Demand 记到 DL 上，调用点之后真正被读的位永远进不了 callee 的
             // ExitDemand，签名就不给返回槽 → call_effect_mixed unknown。
             // valueDemands == nullptr：纯寄存器层，读按声明宽度整段记账（宽度
             // 已经是窄化 pass 物化过的真实宽度，不再需要值层的"读需要多少位"）。
@@ -42,9 +42,9 @@ RegisterDemand
                          .shl(partial->BitOffset);
             }
             // DF 在 ABI 边界上按约定就是 0（isAbiBoundaryZeroRegister），
-            // 值侧已经由入口/调用点直接给常量，需求侧不该再向 callee 要：
+            // 值侧已经由入口/调用点直接给常量，Demand 侧不该再向 callee 要：
             // 否则每个读 DF 的 cmp*/sca*/movs* 循环都会给"上一个调用"记一笔
-            // 退出需求，再沿返回槽透传放大（hexx64 上 1450 个函数）。
+            // ExitDemand，再沿返回槽透传放大（hexx64 上 1450 个函数）。
             if (auto unitIt = Units.find(partial->Global);
                 unitIt != Units.end() &&
                 isAbiBoundaryZeroRegister(unitIt->second.Name)) {
@@ -87,10 +87,10 @@ RegisterDemand
             eraseDemand(live, partial->Global);
           } else {
             // partial write 定义写入位：擦除这些位的 live demand（写覆盖旧
-            // 需求），未写位保留（读改写需要旧值）。写入值自己的位需求由
+            // Demand），未写位保留（读改写需要旧值）。写入值自己的位Demand 由
             // value 链上的显式 load 追踪，不能反过来加到 global 上——否则
             // 调用点之后的传参写（如 lua_pushnumber 的 double 参数写 ZMM0）
-            // 会把 ZMM0 需求误传给更早的 callee，给不返回 double 的函数
+            // 会把 ZMM0 Demand 误传给更早的 callee，给不返回 double 的函数
             // 误加 ZMM0 返回槽。
             eraseDemand(live, partial->Global, writeMask);
           }
@@ -107,8 +107,8 @@ RegisterDemand
         RegisterAccess access = registerStore(*store, Units);
         if (access.Unit != nullptr) {
           // 整寄存器写：写完之后该寄存器还被读的位就是这次写要提供的值。
-          // ignored 寄存器不产生需求（读侧也跳过），记 0 即可，避免值层
-          // 因为"没有反馈"退回满宽 seed。
+          // ignored 寄存器不产生Demand（读侧也跳过），记 0 即可，避免值层
+          // 因为"没有反馈"退回满宽初始观察值。
           if (observedWrites != nullptr) {
             llvm::APInt observed = demandFor(live, access.Unit->Global);
             if (observed.getBitWidth() == 0) {
@@ -145,8 +145,8 @@ void Analyzer::applyBackwardCallDemand(
         Effects.count(callee) != 0) {
       const FunctionEffect &effect = Effects[callee];
       if (effect.NoReturn) {
-        // 调用点之后没有"之后"：清掉返回后的 live 需求。但**不能**直接 return：
-        // 调用点本身还是要读 callee 的入口位（实参寄存器），那段需求必须继续
+        // 调用点之后没有"之后"：清掉返回后的 live Demand。但**不能**直接 return：
+        // 调用点本身还是要读 callee 的入口位（实参寄存器），那段Demand必须继续
         // 往下走。否则调用前的实参准备会被当成"没人读"（hexx64/fortune 上
         // FUN_4db0 对 noreturn FUN_27a0 的 RDI 实参就是这种情况）。
         live.clear();
@@ -158,8 +158,8 @@ void Analyzer::applyBackwardCallDemand(
             continue;
           }
           Cell calleeCell = cellIn(effect, global);
-          // 只把 callee 实际改写（MayNonEntry）的位加进 callee 的退出需求；
-          // 调用后仍可能是入口值（MayEntry）的位，live 需求保留。
+          // 只把 callee 实际改写（MayNonEntry）的位加进 callee 的ExitDemand；
+          // 调用后仍可能是入口值（MayEntry）的位，live Demand保留。
           llvm::APInt nonEntryBits = calleeCell.MayNonEntry & mask;
           if (maskNonZero(nonEntryBits)) {
             addDemand(additions[callee], global, nonEntryBits);
@@ -185,7 +185,7 @@ void Analyzer::applyBackwardCallDemand(
       //                                    （不被需要的透传位是 don't-care，调用点用
       //                                    入口读兜底即可，不必为它造载体）。
       // 不用 EntryDemandMask：它含 partial write 的写保留位等垃圾位（见
-      // shapeForInternalFunction 的注释），拿它传播会把假需求放大到整条调用链。
+      // shapeForInternalFunction 的注释），拿它传播会把假Demand放大到整条调用链。
       // 已知外部 callee 的 addInputDemand 做的是同一件事（那边用静态 shape）。
       // ReturnEntryMask 依赖 callee 的 ExitDemand，所以这个函数不再是"只读自己的
       // ExitDemand"；ExitDemand 变化由 runTopDownDemand 的 worklist 重新入队 caller。
@@ -196,7 +196,7 @@ void Analyzer::applyBackwardCallDemand(
         }
         Cell calleeCell = cellIn(effect, global);
         // DF 同理：值由 ABI 边界给 0，callee 读入口 DF 不需要调用点准备值，
-        // 否则"读 DF 的函数"会把需求逆向传给所有调用者（hexx64 上 1384 个函数）。
+        // 否则"读 DF 的函数"会把Demand 逆向传给所有调用者（hexx64 上 1384 个函数）。
         if (isAbiBoundaryZeroRegister(unit.Name)) {
           continue;
         }
@@ -437,7 +437,7 @@ bool functionTouchesRegister(llvm::Function &function,
 namespace {
 
 // 从"可观察 sink"反向收集所有被需要的 SSA 值。
-// 和 computeValueDemands 的区别：这里去掉两个会放大需求的 seed——
+// 和 computeValueDemands 的区别：这里去掉两个会放大 Demand 的初始观察值——
 //   * partial_write 的值（写回寄存器不等于被观察，只有寄存器后续被可观察读才算）
 //   * icmp 的操作数（比较结果可能只喂给死掉的 flag store）
 // 保留的 sink 都是"函数外可见"的：ret、br/switch 条件、store 到非寄存器内存。

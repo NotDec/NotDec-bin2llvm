@@ -26,14 +26,14 @@
 - **CallClobber**：前一次调用弄脏的（不算）
 - **Mixed**：多条路径合并后来源不唯一
 
-## 需求传播（双向不动点）
+## Demand 传播（双向不动点）
 
-汇总所有 caller 对 callee 的使用需求，反推每个函数的返回值和调用点活跃位：
+汇总所有 caller 对 callee 的使用Demand，反推每个函数的返回值和调用点活跃位：
 
 - **根函数（顶层导出 / 无内部 caller）**：按 ABI 主输出寄存器（如 `RAX`）注入初始 `ExitDemand`。
-- **ExitDemand（返回值判定的关键）**：函数退出时调用者还会使用的寄存器位。多个 caller 的需求取并集（部分调用点可能忽略返回值）。`shapeForInternalFunction` 要求 `MayNonEntry && ExitDemand`，返回槽按 `ExitDemandMask & MayNonEntryMask` 收窄。
-- **函数内计算**：采用"寄存器级按位反向 liveness + SSA 值级位需求"两层不动点，把寄存器写的实际观察位反馈给值层，收窄宽读带来的虚假位需求。
-- **跨函数传播**：需求在调用边界上是双向的（caller → callee 传 `ExitDemand`；callee → caller 传入口与返回透传需求），因此以单调 worklist 不动点迭代至收敛。
+- **ExitDemand（返回值判定的关键）**：函数退出时调用者还会使用的寄存器位。多个 caller 的Demand取并集（部分调用点可能忽略返回值）。`shapeForInternalFunction` 要求 `MayNonEntry && ExitDemand`，返回槽按 `ExitDemandMask & MayNonEntryMask` 收窄。
+- **函数内计算**：采用"寄存器级按位反向 liveness + SSA 值级位Demand"两层不动点，把寄存器写的实际观察位反馈给值层，收窄宽读带来的虚假位Demand。
+- **跨函数传播**：Demand在调用边界上是双向的（caller → callee 传 `ExitDemand`；callee → caller 传入口与返回透传Demand），因此以单调 worklist 不动点迭代至收敛。
 - **EntryDemand**：函数入口处活跃（live-in）的寄存器位。因可能包含部分写（读改写）的保留位，内部函数形参实际以 `ReadEntryMask`（以及返回槽透传位 `ReturnEntryMask`）为准，不直接使用 `EntryDemand`。
 
 ---
@@ -101,7 +101,7 @@
   -> 前置栈帧/变参/canary 处理
   -> NativeRegisterSummary
       自底向上 SCC 不动点（ReadEntry / MayEntry / MayNonEntry）
-      跨函数需求传播（ExitDemand）
+      跨函数Demand 传播（ExitDemand）
   -> NativeRegisterElimination
 ```
 
@@ -152,14 +152,14 @@ x86 指令大量只读写寄存器的一部分（写 `EAX` 清零 `RAX` 高 32 �
 ```text
 第一遍 NativeRegisterSummary（仅自底向上 effect + 收集未知外部/vararg 调用点证据）
   -> inferExternalCallShapes（外部参数与 vararg 尾参推断）
-  -> 第二遍 NativeRegisterSummary（带入外部签名，跑完整 effect + 双向需求 + metadata）
+  -> 第二遍 NativeRegisterSummary（带入外部签名，跑完整 effect + 双向Demand + metadata）
 ```
 
 - **外部参数推断**：依据调用点前的 `Local`/`FloatLocal`/`Entry`/`CallClobber`/`Mixed` 证据，只统计调用前被本函数显式写入（`Local`）的连续 ABI 参数前缀，排除 `CallClobber` 与已消费的临时值；浮点槽要求 `FloatLocal`（`float_write` 标记），避免把 `movq` 等整数打包误判为浮点参数；vararg 外部函数按各调用点独立推断尾参。
 - **未知外部返回槽（保守规则）**：整型返回（`RAX`，排除 `RDX`）与浮点返回（`XMM0` 优先，有 x87 证据时选 `ST0`）互斥；旧 call 若已有非 void 返回类型则作为最高优先级证据，否则退回"调用后状态占位被实际读取（非死值）"的证据。
 - **特殊寄存器处理**：
-  - **DF 标志**：ABI 规定函数入口与调用返回后 `DF` 恒为 0。值侧在边界直接定为常量 0，需求侧跳过 `DF` 不记录需求（`isAbiBoundaryZeroRegister`），避免 `repz cmpsb`/`movs*` 等循环在调用图上扩散无意义的需求链。
-  - **x87（`ST0`/`ST1` 窗口）**：p-code 提升层将 `ST0`/`ST1` 建模为 80 位寄存器全局并直接展开窗口内运算，深层栈 `ST2`..`ST7` 留在库内（仅保留 push/pop/peek/poke 四个衔接 intrinsic）。由此 `ST0`（SysV `long double` 返回）直接复用与 `RAX`/`XMM0` 相同的静态分析、需求传播与签名路径。
+  - **DF 标志**：ABI 规定函数入口与调用返回后 `DF` 恒为 0。值侧在边界直接定为常量 0，Demand 侧跳过 `DF` 不记录Demand（`isAbiBoundaryZeroRegister`），避免 `repz cmpsb`/`movs*` 等循环在调用图上扩散无意义的Demand 链。
+  - **x87（`ST0`/`ST1` 窗口）**：p-code 提升层将 `ST0`/`ST1` 建模为 80 位寄存器全局并直接展开窗口内运算，深层栈 `ST2`..`ST7` 留在库内（仅保留 push/pop/peek/poke 四个衔接 intrinsic）。由此 `ST0`（SysV `long double` 返回）直接复用与 `RAX`/`XMM0` 相同的静态分析、Demand 传播与签名路径。
 
 ## 7. 当前完整流程
 
@@ -179,7 +179,7 @@ ELF 机器码
       自底向上 effect + 收集未知外部/vararg 调用点证据（不跑 demand）
   -> inferExternalCallShapes（外部参数 / vararg 尾参推断）
   -> 第二遍 NativeRegisterSummary
-      自底向上 effect -> 双向需求不动点（含函数内寄存器/值两层定点）
+      自底向上 effect -> 双向Demand 不动点（含函数内寄存器/值两层定点）
       -> 可选寄存器感知 DCE -> 写入 metadata
   -> 构建初始签名形状（含间接调用输入推断与尾调用栈参数传播）
   -> 逐函数构建 range SSA（调用点统一占位 + 收集被读证据）
@@ -211,10 +211,10 @@ ELF 机器码
 2. **禁用 `poison` / `undef` / `freeze(poison)` 表示未知**
    - LLVM 允许将 `poison` 细化为任意具体值（如 `freeze(poison)` 会被 InstCombine 折叠为 0），会静默篡改语义并丢失归因。凡表示"寄存器值未知"一律使用 `notdec.unknown.*` + `!notdec.unknown.source`。
 
-3. **边界两侧的位必须闭合（双向需求）**
+3. **边界两侧的位必须闭合（双向Demand）**
    - **返回侧收窄**：返回槽只覆盖 `ExitDemand ∩ MayNonEntry`；callee 从未改写过的位直接由调用者调用前值保留，不塞入返回槽。
    - **入口侧闭合**：返回槽中"某些路径上仍为入口值"的位（`ReturnEntryMask = ExitDemand ∩ MayEntry ∩ MayNonEntry`）必须并入入口形参（`paramMask = ReadEntryMask | ReturnEntryMask`），否则函数体在未写路径上只能寄存器读（适用于接口可改的内部通用寄存器；浮点返回与变参函数暂不扩展）。
-   - **调用点侧闭合**：若只扩入口形参而不要求调用点提供对应位，会把函数内寄存器读转嫁成调用点 unknown。因此在 `applyBackwardCallDemand` 中同步将 callee 入口需要的位（`ReadEntry | (ReturnEntryMask ∩ live)`）加回调用点的 live 需求；跨函数需求传播也随之成为**双向单调 worklist 不动点**（caller → callee 传 `ExitDemand`，callee → caller 传入口/透传需求），保证载体在调用边界两侧闭合。
+   - **调用点侧闭合**：若只扩入口形参而不要求调用点提供对应位，会把函数内寄存器读转嫁成调用点 unknown。因此在 `applyBackwardCallDemand` 中同步将 callee 入口需要的位（`ReadEntry | (ReturnEntryMask ∩ live)`）加回调用点的 live Demand；跨函数Demand 传播也随之成为**双向单调 worklist 不动点**（caller → callee 传 `ExitDemand`，callee → caller 传入口/透传Demand），保证载体在调用边界两侧闭合。
 
 ## 9. 已知边界与押后项
 
@@ -224,7 +224,7 @@ ELF 机器码
 
 ## 10. 接口先建载体、后裁剪（2026-11）
 
-寄存器接口的旧逻辑在建形状时就用需求/有用性决定“要不要载体”，没被需求图看到的
+寄存器接口的旧逻辑在建形状时就用Demand/有用性决定“要不要载体”，没被Demand 图看到的
 调用后读只能落成寄存器读；寄存器读又不在接口里，后置裁剪无法处理，形成“前端留寄存器读、
 后端剪不到”的倒置。现在改成 carrier-first：
 

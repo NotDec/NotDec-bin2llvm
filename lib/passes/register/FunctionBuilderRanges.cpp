@@ -1151,7 +1151,7 @@ void FunctionBuilder::addExitLiveRegisters(LiveRegisterRanges &live) const {
       }
       const SummaryRegisterFact &fact = regIt->second;
       if (fact.ExitDemand && fact.MayNonEntry) {
-        // 返回需求只取"被本函数改过"（MayNonEntry）的位：ExitDemandMask
+        // 返回Demand 只取"被本函数改过"（MayNonEntry）的位：ExitDemandMask
         // 可能包含写保留位，那些位不是返回值。两个 mask 来自 hex 文本，
         // 前导零丢失会让宽度不一致，统一按寄存器宽度对齐再求交集。
         unsigned width = registerBitWidth(unit);

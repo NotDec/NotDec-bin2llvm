@@ -63,7 +63,7 @@ NativeRegisterSummary Analyzer::run() {
           runBottomUp();
         }
         // 最后一遍 demand 只走寄存器层：宽度已经是 IR 的事实，不再需要值层
-        // 的"读需要多少位" seed 逻辑。
+        // 的"读需要多少位" 初始观察值逻辑。
         UseValueDemandLayer = false;
         Demands.clear();
         DemandEdges.clear();

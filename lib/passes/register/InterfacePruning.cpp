@@ -222,7 +222,7 @@ public:
 
 private:
   void build();
-  void seedSinks();
+  void initializeSinkSet();
   void drainWorklist();
   void processValue(llvm::Value *value);
   void processInstruction(llvm::Instruction &instruction);
@@ -567,7 +567,7 @@ void Justifier::processInstruction(llvm::Instruction &instruction) {
   }
 }
 
-void Justifier::seedSinks() {
+void Justifier::initializeSinkSet() {
   for (llvm::Function &function : Module) {
     if (function.isDeclaration() || !isExternal(function)) {
       continue;
@@ -759,7 +759,7 @@ void Justifier::computeFedState() {
 
 NativeInterfacePruningResult Justifier::run() {
   NativeInterfacePruningResult result;
-  seedSinks();
+  initializeSinkSet();
   drainWorklist();
   computeFedState();
 
@@ -779,16 +779,16 @@ NativeInterfacePruningResult Justifier::run() {
         ++usefulInstructionValues;
       }
       if (isBareRegisterRead(instruction)) {
-        ++result.Summary.BareReads;
+        ++result.Summary.RegisterReads;
         const bool useful = UsefulValues.count(&instruction) != 0;
         if (useful) {
-          ++result.Summary.UsefulBareReads;
+          ++result.Summary.UsefulRegisterReads;
         } else {
-          ++result.Summary.DeadBareReads;
+          ++result.Summary.DeadRegisterReads;
         }
         std::vector<std::string> &examples =
-            useful ? result.UsefulBareReadExamples
-                   : result.DeadBareReadExamples;
+            useful ? result.UsefulRegisterReadExamples
+                   : result.DeadRegisterReadExamples;
         if (examples.size() < 5) {
           std::string text;
           llvm::raw_string_ostream stream(text);
@@ -1338,9 +1338,9 @@ void printNativeInterfacePruning(const NativeInterfacePruningResult &result,
      << " return_fields=" << summary.ReturnFields
      << " useful_returns=" << summary.UsefulReturnFields
      << " dropped_returns=" << summary.DroppedReturnFields
-     << " bare_reads=" << summary.BareReads
-     << " useful_bare_reads=" << summary.UsefulBareReads
-     << " dead_bare_reads=" << summary.DeadBareReads << "\n";
+     << " register_reads=" << summary.RegisterReads
+     << " useful_register_reads=" << summary.UsefulRegisterReads
+     << " dead_register_reads=" << summary.DeadRegisterReads << "\n";
   const size_t limit = std::min<size_t>(result.Examples.size(), 8);
   if (limit != 0) {
     os << "  examples:";

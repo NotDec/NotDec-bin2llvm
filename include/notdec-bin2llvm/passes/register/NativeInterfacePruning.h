@@ -36,9 +36,9 @@ struct NativeInterfacePruningSummary {
   uint64_t DroppedReturnFields = 0;
   uint64_t Values = 0;
   uint64_t UsefulValues = 0;
-  uint64_t BareReads = 0;
-  uint64_t UsefulBareReads = 0;
-  uint64_t DeadBareReads = 0;
+  uint64_t RegisterReads = 0;
+  uint64_t UsefulRegisterReads = 0;
+  uint64_t DeadRegisterReads = 0;
 };
 
 struct NativeInterfacePruningResult {
@@ -48,8 +48,8 @@ struct NativeInterfacePruningResult {
   std::map<std::string, std::vector<unsigned>> DroppedReturns;
   NativeInterfacePruningSummary Summary;
   std::vector<std::string> Examples;
-  std::vector<std::string> UsefulBareReadExamples;
-  std::vector<std::string> DeadBareReadExamples;
+  std::vector<std::string> UsefulRegisterReadExamples;
+  std::vector<std::string> DeadRegisterReadExamples;
   // 分析时被判为 useful 的值；不在集合里的 instruction 是 dead。
   std::set<const llvm::Value *> UsefulValues;
 };
@@ -74,7 +74,7 @@ NativeInterfacePruningApplySummary applyNativeInterfacePruning(
     llvm::Module &module, const NativeInterfacePruningResult &result,
     bool removeReturnFields, bool removeParams);
 
-// 删除 !useful 且没有用户的纯值链（寄存器裸读/partial_read、notdec 值 helper、
+// 删除 !useful 且没有用户的纯值链（寄存器读/partial_read、notdec 值 helper、
 // 纯运算/phi/select/insert-value 等）。不删 store/未知内存 load/keep 标记。
 uint64_t eraseDeadInterfaceValueChains(
     llvm::Module &module, const NativeInterfacePruningResult &result);

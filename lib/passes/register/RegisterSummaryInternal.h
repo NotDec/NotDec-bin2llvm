@@ -251,17 +251,17 @@ llvm::APInt lowBitsMask(unsigned width, unsigned bits);
 
 llvm::APInt trimmedMask(const llvm::APInt &mask, unsigned width);
 
-// 值层需求：从函数内"可观察使用"反向传播位掩码，回答"这次读需要多少位"。
+// 值层Demand：从函数内"可观察使用"反向传播位掩码，回答"这次读需要多少位"。
 //
 // 用途已经收窄：它只服务宽度窄化 pass（NarrowPartialAccesses）——把每条例读的
-// 需求位宽算出来，物化进 IR（partial_read 收窄 / 寄存器写入值截断）。最终交给
+// Demand位宽算出来，物化进 IR（partial_read 收窄 / 寄存器写入值截断）。最终交给
 // 签名重写/IR 重写的 facts 来自纯寄存器层 demand（liveBeforeBlock 的
 // valueDemands == nullptr 路径），不再消费这里的掩码，所以 demand 侧不需要再
-// 维护"读需要多少位"的 seed。
+// 维护"读需要多少位"的初始观察值。
 //
 // observedWrites 是寄存器层反馈（见 liveBeforeBlock 的注释）：寄存器写指令 →
 // 该写之后该寄存器还会被读的位（寄存器坐标，可能为 0）。为空表示第一轮，所有
-// 寄存器写按满宽 seed；非空时按观察位收窄。两层交替迭代到不动点才对齐。
+// 寄存器写按满宽作为初始观察值；非空时按观察位收窄。两层交替迭代到不动点才对齐。
 std::map<llvm::Value *, llvm::APInt> computeValueDemands(
     llvm::Function &function,
     const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
@@ -334,10 +334,10 @@ bool isIgnored(const RegisterUnit &unit,
                const NativeRegisterSummaryOptions &options);
 
 // DF 在 ABI 边界（函数入口、调用之后）按约定必须是 0；值侧由入口/调用点直接
-// 给常量，需求侧也据此跳过（见 RegisterEliminationModel.cpp 的实现注释）。
+// 给常量，Demand 侧也据此跳过（见 RegisterEliminationModel.cpp 的实现注释）。
 bool isAbiBoundaryZeroRegister(llvm::StringRef name);
 
-// 需求定点收敛后物化到 IR 的宽度计划（result/value 坐标，已按受支持宽度取整）。
+// Demand 定点收敛后物化到 IR 的宽度计划（result/value 坐标，已按受支持宽度取整）。
 // Reads: partial_read 调用 → 收窄后的读宽度；Writes: 寄存器写（partial_write 调用
 // 或整寄存器 store）→ 写入值里真正被观察到的低位数（0 = 不参与值窄化）。
 struct PartialWidthPlan {
@@ -486,7 +486,7 @@ public:
 
   void runTopDownDemand();
 
-  // 可观察性分析（第 9 代的第一步，只用于诊断/裁剪需求种子）：
+  // 可观察性分析（第 9 代的第一步，只用于诊断/裁剪Demand 分析初始值）：
   // 对每个函数 × 寄存器，判断"入口值 U 是否可能被可观察地使用"。
   //
   //   usedInputs[F][U] = 函数内从可观察 sink 反向可达的 U 读
@@ -497,29 +497,29 @@ public:
   // 保守规则：拿不准就算 used；地址被取/接口不可改的函数全算 used。
   //
   // 用途：`ReadEntry` 里没有被可观察使用的位不应该成为参数，也不应该向
-  // callee 要值——hexx64 的 ZMM0 128 位返回槽就是被一个死读经入口需求放大出来的
+  // callee 要值——hexx64 的 ZMM0 128 位返回槽就是被一个死读经EntryDemand放大出来的
   // （见 logs/20261119-02-abi-undefined-bits-plan.md）。
   void computeUsedInputs();
   // 诊断输出：按寄存器汇总"ReadEntry 存在但不可观察"的函数数，以及可剪掉的
-  // 调用点实参需求数。不动 IR，用于评估裁剪收益。
+  // 调用点实参Demand 数。不动 IR，用于评估裁剪收益。
   void reportUnobservableInputs();
 
   // 诊断输出：寄存器写的观察位统计（observed=0 表示"写了没人读"）。只统计，
-  // 不据此改 IR——"需求没覆盖"不等于"值没人观察"。
+  // 不据此改 IR——"Demand 没覆盖"不等于"值没人观察"。
   void reportWriteObservations();
   std::map<llvm::Function *, std::pair<uint64_t, uint64_t>>
       WriteObservationStats;
   std::map<llvm::Function *, std::map<std::string, uint64_t>>
       DeadWritesByRegister;
 
-  // 定点结束后打印"需求从哪来"：按寄存器统计需求图规模、源头（无入边的函数）、
+  // 定点结束后打印"Demand从哪来"：按寄存器统计Demand 图规模、源头（无入边的函数）、
   // 纯透传节点（对寄存器没有任何本地访问），并提示"先处理源头，不要顺着透传链
   // 一个个修"。hexx64 的 ZMM0 128 位返回槽就是 385 个函数挂在唯一一个源头上。
   void reportDemandOrigins();
 
-  void seedAbiReturns(FunctionDemand &demand) const;
+  void initializeAbiReturnDemand(FunctionDemand &demand) const;
 
-  // 读结果的值需求。值层没分析到的值按满宽处理（三道保险之一，见
+  // 读结果的值Demand。值层没分析到的值按满宽处理（三道保险之一，见
   // computeValueDemands 的注释）。
   llvm::APInt
   valueDemand(llvm::Value *value,
@@ -528,7 +528,7 @@ public:
   std::map<llvm::Function *, RegisterDemand>
   analyzeCallerDemand(llvm::Function &function);
 
-  // true = 当前这遍 demand 用值层（读掩码 + 写观察位 seed 的两层定点，供宽度
+  // true = 当前这遍 demand 用值层（读掩码 + 写观察位初始值的两层定点，供宽度
   // 窄化收集计划）；false = 纯寄存器层（读按声明宽度、写按声明范围擦除）。
   bool UseValueDemandLayer = true;
 
@@ -539,7 +539,7 @@ public:
   // 把 WidthPlans 物化进 IR（读收窄 + 写值截断），返回改动条数。
   uint64_t applyPartialWidthNarrowing();
 
-  // 块级寄存器后向走查。valueDemands 非空时（宽度窄化 pass）读按值层需求位记账；
+  // 块级寄存器后向走查。valueDemands 非空时（宽度窄化 pass）读按值层Demand位记账；
   // 为空时（最终 demand）读按 IR 里的声明宽度整段记账——宽度已经在 IR 里，不需要
   // 值层。observedWrites 非空时额外记录每个寄存器写指令在"该写之后"仍被读的位
   // （寄存器坐标）：写覆盖的位里只有这些位需要写入值，这是宽度窄化 pass 用来
@@ -581,9 +581,9 @@ private:
   // 这里是"读到的值最终有没有人观察"（使用线索）。
   std::map<llvm::Function *, std::set<std::string>> UsedInputs;
 
-  // 需求来源诊断：按寄存器记录"caller 在调用点把该寄存器的需求传给 callee"的边。
-  // 定点结束后用它找需求的源头（没有入边的函数）和纯透传节点（既不读也不写该
-  // 寄存器、只是把需求传下去的函数）。见 reportDemandOrigins。
+  // Demand 来源诊断：按寄存器记录"caller 在调用点把该寄存器的Demand传给 callee"的边。
+  // 定点结束后用它找Demand 的源头（没有入边的函数）和纯透传节点（既不读也不写该
+  // 寄存器、只是把Demand传下去的函数）。见 reportDemandOrigins。
   std::map<std::string,
            std::map<llvm::Function *, std::set<llvm::Function *>>>
       DemandEdges;

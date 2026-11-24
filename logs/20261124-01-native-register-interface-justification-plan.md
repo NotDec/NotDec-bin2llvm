@@ -7,9 +7,9 @@
 > - `Arch2.md`
 > - 现有“打印 warning”的逻辑（这是本任务的起点）：
 >   - `lib/passes/register/RegisterSummarySignature.cpp`：`Analyzer::reportDemandOrigins()`
->     （需求图摘要：nodes/edges/sources/sinks/pass_through + warning）、
+>     （Demand 图摘要：nodes/edges/sources/sinks/pass_through + warning）、
 >     `Analyzer::reportWriteObservations()`（寄存器写的观察位统计）。
->   - 需求图的数据来源与不动点：`RegisterSummaryInternal.h` 里的 `RegisterDemand`、
+>   - Demand 图的数据来源与不动点：`RegisterSummaryInternal.h` 里的 `RegisterDemand`、
 >     `DemandEdges`；`RegisterSummaryRewrite.cpp` 的 `runTopDownDemand` /
 >     `applyBackwardCallDemand`；`RegisterSummaryCore.cpp` 的 `Analyzer::run()` 顺序。
 >
@@ -25,7 +25,7 @@
 > hexx64 = /sn640/NotDec-Exp/Bench2/hexx64.so，已生成好的 GTIRB 在 /tmp/hexx64/hexx64.gtirb
 > （没有的话按 DEBUG.md §1 用 ddisasm 生成，或去掉 --gtirb 让工具内部生成）。
 >
-> 全量跑一轮（约 520 s，stderr 里会打出需求图 warning 和 Native register value sources 行）：
+> 全量跑一轮（约 520 s，stderr 里会打出Demand 图 warning 和 Native register value sources 行）：
 >
 >   build/bin/notdec-native-llvm /sn640/NotDec-Exp/Bench2/hexx64.so --all-confirmed \
 >     --gtirb /tmp/hexx64/hexx64.gtirb --register-ssa-summary \
@@ -263,7 +263,7 @@
     missing-fact 141 → 58。
 - 单测 19/19；fortune i386 回归通过；`llvm-as` + `opt -passes=verify` 通过。
 - F1.1 的发现：writes-no-demand 981 里有相当一部分是 builder 合成的读
-  （原 IR 的 call 还是 `void`，没有显式 load），需求层看不到，无法靠
+  （原 IR 的 call 还是 `void`，没有显式 load），Demand层看不到，无法靠
   `valueDemand` 补。为一条已证明是死的合成读先建返回槽、再在 F2 剪掉，终态
   和直接删一样；因此不再单独做"合成读的临时载体"，改由 F2 的 `!useful`
   死值链删除直接处理。

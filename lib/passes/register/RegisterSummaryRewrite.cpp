@@ -319,9 +319,9 @@ void Analyzer::applyUnknownExternalCallEffect(State &state) {
   }
 
 void Analyzer::runTopDownDemand() {
-    // 需求是双向的，所以这里是一个普通的单调 worklist 定点，而不是"自顶向下扫描"：
+    // Demand 是双向的，所以这里是一个普通的单调 worklist 定点，而不是"自顶向下扫描"：
     //   caller -> callee：调用点用到的位进 callee 的 ExitDemand（callee 要返回它）；
-    //   callee -> caller：调用点规则读 callee 的 ExitDemand（透传需求 = ExitDemand ∩
+    //   callee -> caller：调用点规则读 callee 的 ExitDemand（透传Demand = ExitDemand ∩
     //                     MayEntry ∩ MayNonEntry ∩ 调用点的 live），所以 callee 的
     //                     ExitDemand 变了要重算它的所有 caller。
     // 两个方向都只置位（mergeDemand / addDemand 只 OR），有限格 → 一定收敛；递归、
@@ -335,9 +335,9 @@ void Analyzer::runTopDownDemand() {
     };
     for (llvm::Function *function : Functions) {
       if (Callers[function].empty()) {
-        seedAbiReturns(Demands[function]);
+        initializeAbiReturnDemand(Demands[function]);
       }
-      // 每个函数至少要分析一次：EntryDemand 是 caller 侧需求的输入。
+      // 每个函数至少要分析一次：EntryDemand 是 caller 侧Demand 的输入。
       enqueue(function);
     }
 
@@ -351,8 +351,8 @@ void Analyzer::runTopDownDemand() {
         if (mergeDemand(Demands[callee].ExitDemand, demand)) {
           enqueue(callee);
           // 调用点规则也读 callee 的 ExitDemand（取它和 MayEntry ∩ MayNonEntry 的
-          // 交集当透传需求），所以 callee 的 ExitDemand 变了，它的所有 caller 也要
-          // 重算：这正是 callee → caller 那条反向需求边。
+          // 交集当透传Demand），所以 callee 的 ExitDemand 变了，它的所有 caller 也要
+          // 重算：这正是 callee → caller 那条反向Demand 边。
           auto callersIt = Callers.find(callee);
           if (callersIt != Callers.end()) {
             for (llvm::Function *caller : callersIt->second) {
@@ -364,8 +364,8 @@ void Analyzer::runTopDownDemand() {
     }
   }
 
-void Analyzer::seedAbiReturns(FunctionDemand &demand) const {
-    auto seed = [&](const std::string &name) {
+void Analyzer::initializeAbiReturnDemand(FunctionDemand &demand) const {
+    auto 初始值 = [&](const std::string &name) {
       auto it = UnitsByName.find(name);
       if (it == UnitsByName.end()) {
         return;
@@ -377,8 +377,8 @@ void Analyzer::seedAbiReturns(FunctionDemand &demand) const {
     if (!Abi.IntegerOutputOrder.empty()) {
       seed(Abi.IntegerOutputOrder.front());
     }
-    // ST0（SysV long double 返回）不 seed 根函数：与 RAX 不同，根入口点
-    // 几乎不会真的用 ST0 返回，seed 会让 ST0 需求沿调用图反向级联，给
+    // ST0（SysV long double 返回）不初始化根函数：与 RAX 不同，根入口点
+    // 几乎不会真的用 ST0 返回，初始化会让 ST0 Demand 沿调用图反向级联，给
     // 一堆只在返回路径上被调用点 clobber 的函数误加 x86_fp80 返回槽。
     // ST0 的 ExitDemand 只来自真正读 @ST0 的调用点（调用方把 long double
     // 返回值接走），见 collectSummaryAbiFacts 的 ST0 输出槽补充。
@@ -402,10 +402,10 @@ std::map<llvm::Function *, RegisterDemand>
   Analyzer::analyzeCallerDemand(llvm::Function &function) {
     // 两种模式：
     // - UseValueDemandLayer = true：两层定点（Arch2 §10.1），产出的是"每条例读
-    //   的需求位宽"（宽度计划），供 NarrowPartialAccesses 物化进 IR；值层与
+    //   的Demand位宽"（宽度计划），供 NarrowPartialAccesses 物化进 IR；值层与
     //   寄存器层交替到不动点，观察位是上界、单调收窄。
     // - UseValueDemandLayer = false：纯寄存器层一遍。读按 IR 声明宽度记账，
-    //   产出最终 facts；此时不需要值层的"读需要多少位" seed。
+    //   产出最终 facts；此时不需要值层的"读需要多少位"的初始观察值。
     std::map<llvm::BasicBlock *, RegisterDemand> in;
     std::map<llvm::BasicBlock *, RegisterDemand> out;
     std::map<llvm::Function *, RegisterDemand> additions;
@@ -420,7 +420,7 @@ std::map<llvm::Function *, RegisterDemand>
         valueDemands = computeValueDemands(
             function, Units, round == 0 ? nullptr : &observedWrites);
       }
-      // 诊断（NOTDEC_TRACE_DEMAND=<寄存器名>）：按轮打印读的位需求和写的观察位，
+      // 诊断（NOTDEC_TRACE_DEMAND=<寄存器名>）：按轮打印读的位Demand 和写的观察位，
       // 用来判断两层定点是否还在收窄、卡在哪一轮。
       llvm::GlobalVariable *tracedGlobal = nullptr;
       if (UseValueDemandLayer) {
@@ -645,7 +645,7 @@ std::map<llvm::Function *, RegisterDemand>
                     ? observedIt->second.zextOrTrunc(write->WriteWidth)
                     : observedIt->second.lshr(write->BitOffset)
                           .zextOrTrunc(write->WriteWidth);
-            // 出口需求要的位不能被写窄化清零：返回槽/callee-saved 透传是
+            // ExitDemand 要的位不能被写窄化清零：返回槽/callee-saved 透传是
             // "函数外"的读者，函数内 liveness 看不到（plan §8.1）。
             llvm::APInt exitDemand =
                 demandFor(Demands[&function].ExitDemand, write->Global);
@@ -711,7 +711,7 @@ std::map<llvm::Function *, RegisterDemand>
               observedIt->second.getBitWidth() == 0) {
             continue;
           }
-          // 整寄存器 store：出口需求的位同样不能被清零。
+          // 整寄存器 store：ExitDemand 的位同样不能被清零。
           llvm::APInt exitDemand = demandFor(
               Demands[&function].ExitDemand, access.Unit->Global);
           unsigned requiredBits =

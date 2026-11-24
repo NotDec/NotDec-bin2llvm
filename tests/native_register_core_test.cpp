@@ -331,9 +331,9 @@ bool testCalleeSavedRegisterSurvivesInternalCall() {
   llvm::BasicBlock *callerEntry =
       llvm::BasicBlock::Create(context, "caller_entry", caller);
   llvm::IRBuilder<> callerBuilder(callerEntry);
-  llvm::StoreInst *seed = callerBuilder.CreateStore(
+  llvm::StoreInst *registerWriteStore = callerBuilder.CreateStore(
       llvm::ConstantInt::get(llvm::Type::getInt64Ty(context), 1234), rbx);
-  seed->setMetadata("notdec.register.access",
+  registerWriteStore->setMetadata("notdec.register.access",
                     registerAccessMetadata(context, "RBX"));
   callerBuilder.CreateCall(callee->getFunctionType(), callee);
   llvm::LoadInst *reload = callerBuilder.CreateLoad(
@@ -4462,7 +4462,7 @@ bool testKnownUnaryLibmUsesFloatAbiSlots() {
   return ok;
 }
 
-// 寄存器写的值按满宽 seed（78ce02a）：它的消费者是"之后读这个寄存器的
+// 寄存器写的值按满宽作为初始观察值（78ce02a）：它的消费者是"之后读这个寄存器的
 // 地方"，不是值图上的后继。所以 demand 走查对寄存器 store 一律 Rejected，
 // 不再把"没有值图后继"的子树毒化；没人读的寄存器写由死 store 清理连根删掉。
 bool testPartialKeepHighDeadStoreIsRemoved() {
@@ -5158,7 +5158,7 @@ bool testPartialReadHelperNameSurvivesSignatureRewrite() {
                   "module failed verifier after partial read name test");
 }
 
-// 新的契约：寄存器写的值按满宽 seed，demand 走查不会把它的操作数毒化，
+// 新的契约：寄存器写的值按满宽作为初始观察值，Demand 走查不会把它的操作数毒化，
 // 也不会留下 !notdec.register.zero_demand_operand 归因。
 bool testPartialDemandDoesNotPoisonRegisterStoreValues() {
   llvm::LLVMContext context;

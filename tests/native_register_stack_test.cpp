@@ -65,7 +65,7 @@ bool testX87StackReturnBecomesX86Fp80ReturnSlot() {
                       st0);
   builder.CreateRetVoid();
 
-  // 调用者（根函数，无 seed 的 ST0 需求）在调用后读 @ST0 并存进内存，模拟
+  // 调用者（根函数，无初始值的 ST0 Demand）在调用后读 @ST0 并存进内存，模拟
   // fstpt 接住 long double 返回值，让 x87_stack_return 从调用点获得 ST0 的
   // ExitDemand。
   auto *callerType =

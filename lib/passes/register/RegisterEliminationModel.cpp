@@ -714,8 +714,8 @@ collectAbiFacts(const llvm::Module &module,
     }
   }
   // SysV 的 cspec 不写 x87 寄存器，但 long double 返回约定把结果留在 ST0
-  // （80 位）。手工把 ST0 补成浮点输出槽：根函数 seed ExitDemand、内部函数
-  // 从调用方返回需求传播，最后经 floatSlotForDemand 变成 x86_fp80 返回槽。
+  // （80 位）。手工把 ST0 补成浮点输出槽：根函数初始化 ExitDemand、内部函数
+  // 从调用方返回Demand 传播，最后经 floatSlotForDemand 变成 x86_fp80 返回槽。
   // ST1 只是窗口内部状态（pop 的中间值），不参与 ABI。
   for (const auto &[global, unit] : units) {
     (void)global;
