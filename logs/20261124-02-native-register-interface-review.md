@@ -400,3 +400,53 @@ aggregate；要拆还是得自己写同样的字段分析。它只是把 channel
 - 比 F2 的 5,719 差，且 DAE 用 poison 占位，和本项目"不用 poison 表示未知"
   的准则冲突。说明"标准 DAE 直接替换 F2"不成立，但 DAE 式**局部删除**可以
   作为 channel 级清理的机械部分。
+
+## 8. 实现记录
+
+### 2026-11-25 回退 selective entry-param（已提交 15f1760）
+
+- 删除 clone 双跑和 `ExtraEntryCarrierDemand` 注入，register-elimination 恢复单跑。
+- hexx64 从 `/tmp/hexx-ana-snap/000-instcombine-after.bc` 重跑：
+  寄存器读 **5,719**（local 5,268 + boundary 451），unknown **21**，verify ok，
+  IR 1,057,282 指令；ctest **20/20**。
+- 证实 22,057 / 6,165 的回归完全来自 selective 注入，不是别的 stage。
+
+### 2026-11-25 post-rewrite must-feed demotion（实验失败，已回退）
+
+- 在第二次 interface-pruning（final-cleanup 之后）跑 `demoteUnfedRegisterParams`：
+  - 从改写后的 IR 做正向 must-feed：常量/内存 load/外部调用结果/外部入口为根；
+    内部形参只有所有直接调用点实参都为真实来源时才可用。
+  - 不满足的形参：在 callee entry 物化一条寄存器读，重建函数类型和调用点。
+- hexx64 结果：`considered=10,815 kept=8,315 rejected=2,496 demoted=2,496
+  call_sites=33,896`，最终寄存器读 **7,449**（local 7,060 + boundary 389），
+  unknown 21。比基线 5,719 反而 **+1,730**。
+- 原因：调用点的"坏"实参不一定是新增读。一个 caller 的入口读通常被多个
+  调用点共享；删掉其中一个实参不会删掉那条读，而 demote 会给 callee 新增
+  一条读。33,896 个调用点实参只换掉了约 766 条读，新增 2,496 条 callee 读。
+- 结论：**不要对 demand-driven 已有形参做事后 demote**。形参由 ReadEntry 建出
+  时，调用点读是共享的，demote 是负优化。must-feed 只应约束"额外造的形参"
+  （即 selective discovery），而 selective 已经回退。保留 2.3 的判据分析作为
+  设计依据，代码不保留。
+
+### 2026-11-25 ABI-only sink + 迭代到定点（已验证）
+
+- `initializeSinkSet` 不再把所有外部可见函数的返回字段当 sink：
+  - 外部声明：所有字段（原型就是接口）；
+  - 外部可见定义：只把 `!notdec.register.returns` 里 unit 属于 ABI 输出的字段
+    当 sink；
+  - address-taken 仍保守整块当 sink（间接 call 的 callee 解析不出来）。
+- `interface-pruning` stage 内部迭代（最多 8 轮）：scalarize → analyze →
+  删死值 → apply，直到没有类型级变化，不再依赖 pipeline 里硬编码两次。
+- hexx64 全量（从 stage0 快照）：
+  - 第一遍：8 轮，`rebuilt=2,760 return_fields_removed=3,400
+    params_removed=143 skipped=793 dead_values_removed=73,932
+    scalarized=1,664`；
+  - 第二遍：7 轮，`rebuilt=59 return_fields_removed=80 params_removed=1
+    skipped=537 dead_values_removed=441`；
+  - 最终寄存器读 **5,166**（local 4,715 + boundary 451），unknown **21**，
+    verify ok，IR 1,052,408 指令；ctest **20/20**。
+  - 比 selective 回退后的 5,719 少 553 条（−9.7%）。
+- 残余来源（residue audit）：5,135 行里 `partial_access` 3,519、
+  `before_call`/`before_call_path` 2,190；`after_call` 868。也就是说剩余大头
+  是**调用前的窄寄存器读**（caller 为 callee 形参准备的值），不是 post-call
+  clobber。事后 demote 这些形参是负优化，见上一节。

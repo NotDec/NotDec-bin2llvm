@@ -403,34 +403,77 @@ bool runInterfacePruningStage(const NativeStageConfig &Stage,
   if (!Config.Enable) {
     return true;
   }
-  // 先把整块 aggregate 的 extract 折成逐字段形式，让 call 返回 struct 的
-  // 用户只剩 extractvalue；否则 apply 会因为 phi/store 整块用户跳过函数。
-  uint64_t scalarized = scalarizeAggregateExtracts(Context.Module);
-  if (Config.Report && scalarized != 0) {
-    llvm::errs() << "Native interface pruning scalarize: " << scalarized
-                 << " extracts\n";
-  }
   NativeInterfacePruningOptions Options;
   Options.Report = Config.Report;
   Options.PinnedFunctions = &Context.PinnedFunctions;
-  NativeInterfacePruningResult Result =
-      analyzeNativeInterface(Context.Module, Options);
-  if (Config.Report) {
-    printNativeInterfacePruning(Result, llvm::errs());
-  }
-  // 先把分析已判定为 dead、且没有用户的纯值链删掉；这样 keep 之外的
-  // extract/占位不再挡着类型级删除。
-  uint64_t deadValues = eraseDeadInterfaceValueChains(Context.Module, Result);
-  if (Config.RemoveReturns || Config.RemoveParams) {
+  // 裁剪 + InstCombine 不是一次就能到定点：删掉一个返回字段/形参后，新的
+  // extract/phi/store 才变死，下一轮才能继续删。这里在 stage 内部迭代到
+  // 不再有类型级变化，而不是在 pipeline 里硬编码两次。
+  constexpr unsigned maxRounds = 8;
+  NativeInterfacePruningApplySummary totalApplied;
+  uint64_t totalDeadValues = 0;
+  uint64_t totalScalarized = 0;
+  bool anyChange = false;
+  for (unsigned round = 0; round < maxRounds; ++round) {
+    // 先把整块 aggregate 的 extract 折成逐字段形式，让 call 返回 struct 的
+    // 用户只剩 extractvalue；否则 apply 会因为 phi/store 整块用户跳过函数。
+    uint64_t scalarized = scalarizeAggregateExtracts(Context.Module);
+    totalScalarized += scalarized;
+    NativeInterfacePruningResult Result =
+        analyzeNativeInterface(Context.Module, Options);
+    if (Config.Report) {
+      if (round == 0) {
+        printNativeInterfacePruning(Result, llvm::errs());
+      } else {
+        llvm::errs() << "Native interface pruning round " << round << ":"
+                     << " functions=" << Result.Summary.Functions
+                     << " params=" << Result.Summary.Params
+                     << " useful_params=" << Result.Summary.UsefulParams
+                     << " unused_params=" << Result.Summary.UnusedParams
+                     << " return_fields=" << Result.Summary.ReturnFields
+                     << " useful_returns="
+                     << Result.Summary.UsefulReturnFields
+                     << " dropped_returns="
+                     << Result.Summary.DroppedReturnFields
+                     << " register_reads=" << Result.Summary.RegisterReads
+                     << " useful_register_reads="
+                     << Result.Summary.UsefulRegisterReads
+                     << " dead_register_reads="
+                     << Result.Summary.DeadRegisterReads << "\n";
+      }
+    }
+    // 先把分析已判定为 dead、且没有用户的纯值链删掉；这样 keep 之外的
+    // extract/占位不再挡着类型级删除。
+    totalDeadValues +=
+        eraseDeadInterfaceValueChains(Context.Module, Result);
+    if (!Config.RemoveReturns && !Config.RemoveParams) {
+      break;
+    }
     NativeInterfacePruningApplySummary Applied = applyNativeInterfacePruning(
         Context.Module, Result, Config.RemoveReturns, Config.RemoveParams);
-    deadValues += eraseDeadInterfaceValueChains(Context.Module, Result);
+    totalDeadValues +=
+        eraseDeadInterfaceValueChains(Context.Module, Result);
+    totalApplied.FunctionsRebuilt += Applied.FunctionsRebuilt;
+    totalApplied.ReturnFieldsRemoved += Applied.ReturnFieldsRemoved;
+    totalApplied.ParamsRemoved += Applied.ParamsRemoved;
+    totalApplied.SkippedFunctions += Applied.SkippedFunctions;
+    const bool typeChanged =
+        Applied.ReturnFieldsRemoved != 0 || Applied.ParamsRemoved != 0;
+    anyChange = anyChange || typeChanged || scalarized != 0;
+    if (!typeChanged && scalarized == 0) {
+      break;
+    }
+  }
+  if (Config.Report) {
     llvm::errs() << "Native interface pruning apply: rebuilt="
-                 << Applied.FunctionsRebuilt
-                 << " return_fields_removed=" << Applied.ReturnFieldsRemoved
-                 << " params_removed=" << Applied.ParamsRemoved
-                 << " skipped=" << Applied.SkippedFunctions
-                 << " dead_values_removed=" << deadValues << "\n";
+                 << totalApplied.FunctionsRebuilt
+                 << " return_fields_removed="
+                 << totalApplied.ReturnFieldsRemoved
+                 << " params_removed=" << totalApplied.ParamsRemoved
+                 << " skipped=" << totalApplied.SkippedFunctions
+                 << " dead_values_removed=" << totalDeadValues
+                 << " scalarized=" << totalScalarized
+                 << " changed=" << (anyChange ? "true" : "false") << "\n";
   }
   return true;
 }

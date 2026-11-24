@@ -210,6 +210,22 @@ bool isInterfacePruningExternallyVisible(
 
 namespace {
 
+std::optional<uint64_t> mdUInt(llvm::MDNode *entry, unsigned index) {
+  if (entry == nullptr || entry->getNumOperands() <= index) {
+    return std::nullopt;
+  }
+  auto *constant =
+      llvm::dyn_cast<llvm::ConstantAsMetadata>(entry->getOperand(index));
+  if (constant == nullptr) {
+    return std::nullopt;
+  }
+  auto *integer = llvm::dyn_cast<llvm::ConstantInt>(constant->getValue());
+  if (integer == nullptr) {
+    return std::nullopt;
+  }
+  return integer->getZExtValue();
+}
+
 class Justifier {
 public:
   Justifier(llvm::Module &module,
@@ -243,6 +259,9 @@ private:
   const NativeInterfacePruningOptions &Options;
   std::map<llvm::Function *, bool> External;
   std::map<llvm::Function *, unsigned> ReturnFields;
+  // 外部可见定义只有 ABI 输出槽可观察；发明字段不是外部 sink。
+  std::set<std::string> AbiOutputs;
+  std::map<llvm::Function *, std::set<unsigned>> FixedReturnSinks;
   std::map<llvm::Function *, std::vector<llvm::CallBase *>> CallSites;
   std::map<llvm::Function *, std::set<unsigned>> UsefulParams;
   std::map<llvm::Function *, std::set<unsigned>> UsefulReturns;
@@ -252,17 +271,60 @@ private:
 };
 
 void Justifier::build() {
+  RegisterUnitMap units = collectRegisterUnits(Module);
+  AbiFacts abi = collectAbiFacts(Module, units);
+  for (const AbiFacts::RegisterSlot &slot : abi.IntegerOutputsInOrder) {
+    AbiOutputs.insert(slot.UnitName);
+  }
+  for (const AbiFacts::RegisterSlot &slot : abi.FloatOutputsInOrder) {
+    AbiOutputs.insert(slot.UnitName);
+  }
   for (llvm::Function &function : Module) {
     if (function.isDeclaration()) {
       continue;
     }
     bool external = isInterfacePruningExternallyVisible(function);
-    if (!external && Options.PinnedFunctions != nullptr &&
-        Options.PinnedFunctions->count(function.getName().str()) != 0) {
+    const bool pinned =
+        Options.PinnedFunctions != nullptr &&
+        Options.PinnedFunctions->count(function.getName().str()) != 0;
+    if (!external && pinned) {
       external = true;
     }
     External[&function] = external;
     ReturnFields[&function] = returnFieldCount(function);
+    if (!pinned && function.hasAddressTaken()) {
+      // 地址被取：间接 call 的 callee 解析不出来，字段无法传播，保守整块当
+      // sink（initializeSinkSet 的 fallback 会 mark 所有字段）。
+      continue;
+    }
+    if (!function.hasLocalLinkage() || hasExternalAbiConvention(function) ||
+        pinned) {
+      std::set<unsigned> sinks;
+      llvm::MDNode *metadata = function.getMetadata("notdec.register.returns");
+      const unsigned fields = returnFieldCount(function);
+      if (metadata == nullptr || AbiOutputs.empty()) {
+        // 没有接口 metadata 时退回保守：所有字段都可能是 ABI 输出。
+        for (unsigned index = 0; index < fields; ++index) {
+          sinks.insert(index);
+        }
+      } else {
+        for (const llvm::MDOperand &operand : metadata->operands()) {
+          auto *entry = llvm::dyn_cast<llvm::MDNode>(operand.get());
+          if (entry == nullptr || entry->getNumOperands() < 5) {
+            continue;
+          }
+          auto index = mdUInt(entry, 0);
+          auto *unitName = llvm::dyn_cast<llvm::MDString>(entry->getOperand(2));
+          if (!index || unitName == nullptr) {
+            continue;
+          }
+          if (AbiOutputs.count(unitName->getString().str()) != 0) {
+            sinks.insert(static_cast<unsigned>(*index));
+          }
+        }
+      }
+      FixedReturnSinks[&function] = std::move(sinks);
+    }
   }
   for (llvm::Function &function : Module) {
     if (function.isDeclaration()) {
@@ -636,6 +698,13 @@ void Justifier::processInstruction(llvm::Instruction &instruction) {
 void Justifier::initializeSinkSet() {
   for (llvm::Function &function : Module) {
     if (function.isDeclaration() || !isExternal(function)) {
+      continue;
+    }
+    auto fixedIt = FixedReturnSinks.find(&function);
+    if (fixedIt != FixedReturnSinks.end()) {
+      for (unsigned index : fixedIt->second) {
+        markReturn(&function, index);
+      }
       continue;
     }
     for (unsigned index = 0; index < returnFieldCount(function); ++index) {
