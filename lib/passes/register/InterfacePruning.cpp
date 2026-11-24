@@ -252,7 +252,6 @@ private:
   void markAggregateField(llvm::Value *value, unsigned index);
   void markAllInsertedValues(llvm::Value *value);
   void markAggregateStores(llvm::AllocaInst &alloca);
-  void computeFedState();
   bool isExternal(const llvm::Function &function) const;
 
   llvm::Module &Module;
@@ -265,7 +264,6 @@ private:
   std::map<llvm::Function *, std::vector<llvm::CallBase *>> CallSites;
   std::map<llvm::Function *, std::set<unsigned>> UsefulParams;
   std::map<llvm::Function *, std::set<unsigned>> UsefulReturns;
-  std::map<llvm::Function *, std::set<unsigned>> FedParams;
   llvm::DenseSet<llvm::Value *> UsefulValues;
   std::deque<llvm::Value *> Worklist;
 };
@@ -769,134 +767,10 @@ void Justifier::drainWorklist() {
   }
 }
 
-bool operandMayReal(llvm::Value *value,
-                    const llvm::DenseMap<llvm::Value *, bool> &mayReal,
-                    const std::map<llvm::Function *, std::set<unsigned>>
-                        &fed) {
-  if (value == nullptr) {
-    return false;
-  }
-  if (llvm::isa<llvm::UndefValue>(value) ||
-      llvm::isa<llvm::PoisonValue>(value)) {
-    return false;
-  }
-  if (llvm::isa<llvm::Constant>(value) || llvm::isa<llvm::GlobalValue>(value)) {
-    return true;
-  }
-  if (auto *argument = llvm::dyn_cast<llvm::Argument>(value)) {
-    auto it = fed.find(argument->getParent());
-    return it != fed.end() &&
-           it->second.count(argument->getArgNo()) != 0;
-  }
-  if (auto *instruction = llvm::dyn_cast<llvm::Instruction>(value)) {
-    return mayReal.lookup(instruction);
-  }
-  return false;
-}
-
-bool computeMayRealInstruction(
-    llvm::Instruction &instruction,
-    const llvm::DenseMap<llvm::Value *, bool> &mayReal,
-    const std::map<llvm::Function *, std::set<unsigned>> &fed) {
-  if (instruction.getType()->isVoidTy()) {
-    return false;
-  }
-  if (auto *load = llvm::dyn_cast<llvm::LoadInst>(&instruction)) {
-    return !isRegisterGlobalPointer(load->getPointerOperand());
-  }
-  if (auto *alloca = llvm::dyn_cast<llvm::AllocaInst>(&instruction)) {
-    (void)alloca;
-    return true;
-  }
-  if (auto *call = llvm::dyn_cast<llvm::CallBase>(&instruction)) {
-    llvm::Function *callee = call->getCalledFunction();
-    if (callee != nullptr && isNotDecRegisterHelperCall(*call)) {
-      llvm::StringRef name = callee->getName();
-      if (name.starts_with("notdec.partial_read.") ||
-          isNotDecValueHelper(name)) {
-        return false;
-      }
-      for (unsigned index = 0; index < call->arg_size(); ++index) {
-        if (operandMayReal(call->getArgOperand(index), mayReal, fed)) {
-          return true;
-        }
-      }
-      return false;
-    }
-    // 外部/内部调用结果一律按真实来源处理（保守；M1 可细化内部返回）。
-    return true;
-  }
-  for (llvm::Value *operand : instruction.operands()) {
-    if (operandMayReal(operand, mayReal, fed)) {
-      return true;
-    }
-  }
-  return false;
-}
-
-void Justifier::computeFedState() {
-  for (llvm::Function &function : Module) {
-    if (function.isDeclaration()) {
-      continue;
-    }
-    std::set<unsigned> &fed = FedParams[&function];
-    if (isExternal(function)) {
-      for (unsigned index = 0; index < function.arg_size(); ++index) {
-        fed.insert(index);
-      }
-    }
-    if (!fed.empty()) {
-      continue;
-    }
-  }
-  const unsigned maxRounds = 8;
-  for (unsigned round = 0; round < maxRounds; ++round) {
-    bool changed = false;
-    llvm::DenseMap<llvm::Value *, bool> mayReal;
-    for (unsigned pass = 0; pass < 4; ++pass) {
-      for (llvm::Function &function : Module) {
-        if (function.isDeclaration()) {
-          continue;
-        }
-        for (llvm::Instruction &instruction : llvm::instructions(function)) {
-          if (!instruction.getType()->isVoidTy()) {
-            bool value = computeMayRealInstruction(instruction, mayReal,
-                                                   FedParams);
-            if (value && !mayReal.lookup(&instruction)) {
-              mayReal[&instruction] = true;
-            }
-          }
-        }
-      }
-    }
-    for (auto &[callee, calls] : CallSites) {
-      if (callee->isDeclaration() || isExternal(*callee)) {
-        continue;
-      }
-      std::set<unsigned> &fed = FedParams[callee];
-      for (llvm::CallBase *call : calls) {
-        for (unsigned index = 0; index < call->arg_size(); ++index) {
-          if (fed.count(index) != 0) {
-            continue;
-          }
-          if (operandMayReal(call->getArgOperand(index), mayReal, FedParams)) {
-            fed.insert(index);
-            changed = true;
-          }
-        }
-      }
-    }
-    if (!changed) {
-      break;
-    }
-  }
-}
-
 NativeInterfacePruningResult Justifier::run() {
   NativeInterfacePruningResult result;
   initializeSinkSet();
   drainWorklist();
-  computeFedState();
 
   uint64_t usefulInstructionValues = 0;
   for (llvm::Function &function : Module) {
@@ -968,26 +842,10 @@ NativeInterfacePruningResult Justifier::run() {
         }
       }
     }
-    if (!pinned) {
-      auto usefulIt = UsefulParams.find(&function);
-      auto fedIt = FedParams.find(&function);
-      if (usefulIt != UsefulParams.end()) {
-        for (unsigned index : usefulIt->second) {
-          if (fedIt == FedParams.end() ||
-              fedIt->second.count(index) == 0) {
-            ++result.Summary.UsefulUnfedParams;
-          }
-        }
-      }
-    }
     result.Summary.UsefulParams +=
         UsefulParams.count(&function) == 0
             ? 0
             : static_cast<uint64_t>(UsefulParams[&function].size());
-    result.Summary.FedParams +=
-        FedParams.count(&function) == 0
-            ? 0
-            : static_cast<uint64_t>(FedParams[&function].size());
     result.Summary.UsefulReturnFields +=
         UsefulReturns.count(&function) == 0
             ? 0
@@ -1067,8 +925,6 @@ NativeInterfacePruningResult Justifier::run() {
                          " params=" + std::to_string(function.arg_size()) +
                          " useful_params=" +
                          std::to_string(UsefulParams[&function].size()) +
-                         " fed_params=" +
-                         std::to_string(FedParams[&function].size()) +
                          " unused_params=" +
                          std::to_string(result.UnusedParams.count(name.str())
                                             ? result.UnusedParams[name.str()]
@@ -1567,8 +1423,6 @@ void printNativeInterfacePruning(const NativeInterfacePruningResult &result,
   os << "Native interface pruning: functions=" << summary.Functions
      << " params=" << summary.Params
      << " useful_params=" << summary.UsefulParams
-     << " fed_params=" << summary.FedParams
-     << " useful_unfed_params=" << summary.UsefulUnfedParams
      << " unused_params=" << summary.UnusedParams
      << " return_fields=" << summary.ReturnFields
      << " useful_returns=" << summary.UsefulReturnFields

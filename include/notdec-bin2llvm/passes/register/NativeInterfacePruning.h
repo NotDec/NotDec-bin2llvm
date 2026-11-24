@@ -28,8 +28,6 @@ struct NativeInterfacePruningSummary {
   uint64_t Functions = 0;
   uint64_t Params = 0;
   uint64_t UsefulParams = 0;
-  uint64_t FedParams = 0;
-  uint64_t UsefulUnfedParams = 0;
   uint64_t UnusedParams = 0;
   uint64_t ReturnFields = 0;
   uint64_t UsefulReturnFields = 0;
