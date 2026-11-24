@@ -222,26 +222,14 @@ ELF 机器码
 - 外部 libm `long double` 原型（`sqrtl`/`round`）、`complex long double` 返回及多 `long double` 结构体返回押后。
 - 栈参数绑定（将调用前压栈参数还原为 call 实参）仍在持续收口。
 
-## 10. 接口先建载体、后裁剪（2026-11）
+## 10. 未知寄存器传递，先保守建为参数和返回值，后用单独pass裁剪
 
-寄存器接口的旧逻辑在建形状时就用Demand/有用性决定“要不要载体”，没被Demand 图看到的
-调用后读只能落成寄存器读；寄存器读又不在接口里，后置裁剪无法处理，形成“前端留寄存器读、
-后端剪不到”的倒置。现在改成 carrier-first：
+一开始分析可能信息不足，一开始保守一些也不错。为什么当前clobber会变成裸读，能不能直接变成正常的返回值？我觉得要不直接让这些额外的clobber寄存器，全都变成正常的返回值算了，愿意一路透传就让它透传吧。然后后面再单独搞个Pass分析这种纯透传但是没有用到的参数，单独消除。接口激进：全建通道（参数/返回值），后面剪。比如说，只要 clobber的寄存器后面可能会透传或者怎么用的话，就给它弄成返回值，如果有的路径来自于入口处的寄存器值的话，也给它弄出一个参数。
 
-1. **前端只建载体**：对 internal callee，调用后任意读到的 GPR 位段都建载体。
+1. **寄存器消除Pass保守地多创建参数和返回值**：比如对 internal callee，调用后读到的寄存器很可能建返回值。
    `MayNonEntry=0` 用 caller 的 pre-call 值；`MayNonEntry=1` 建 callee 返回槽；
    `MayNonEntry=1 && MayEntry=1` 同时建入口形参；unknown external/indirect
-   调用后的非 ABI 状态仍保持寄存器读。`summary_clobber` 占位在签名重写后按最终
-   shape 用 `extractReturnRange` 解析，解析不了才落寄存器读。
+   调用后的非 ABI 状态仍保持寄存器读。
 2. **后置 interface-pruning stage**：在 register-elimination 之后（以及
    final-cleanup 之后再跑一遍）做 value-level `useful`/`fed`。`useful` 从真实
    sink 反向可达；`fed` 从真实来源正向传播。只删 `!useful` 的返回字段/形参，
-   **类型级删除**，不填 0、不造 unknown；字段的 `extractvalue` 还有用户、或
-   形参还有 use 时保守保留。
-3. `native_frame.keep` 标记的帧槽按“可能被回调观察”当逃逸 sink，不删其保存值。
-4. 效果（hexx64 全量）：寄存器读 10,013 → 5,796，unknown 22 → 21，verify 通过。
-   剩余主要是 external/indirect 的 post-call 寄存器读（决策边界）和 keep 保护的
-   帧槽保存值；再往下需要单独讨论 unknown external 的 post-state 载体或帧槽
-   liveness。
-
-设计记录见 `logs/20261124-01-native-register-interface-justification-plan.md`。
