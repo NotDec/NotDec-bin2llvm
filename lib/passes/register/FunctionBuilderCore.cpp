@@ -380,7 +380,7 @@ bool FunctionBuilder::rewriteUndemandedRegisterStoreOperands(
       // select 的 condition 决定选哪个值，可能是地址/控制流的一部分；按零
       // demand 把它换成 poison 会让整条地址链变成 UB（hexx64 FUN_153800：
       // condition 的 icmp 被毒化，load 地址成 poison，整个函数体被 InstCombine
-      // 折成 unreachable 删掉）。condition 子树保留原样，最坏退化成裸读。
+      // 折成 unreachable 删掉）。condition 子树保留原样，最坏退化成寄存器读。
       if (llvm::isa<llvm::SelectInst>(inst) && currentOperandIndex == 0) {
         continue;
       }
@@ -917,7 +917,7 @@ void FunctionBuilder::rewritePartialWrites() {
     // UnresolvedReadGlobals 里。这些读的 demand 在 SSA 上接不到写侧，此时若按
     // "零 demand"把写侧 operand 换成 poison，第二遍才能解析到的值就被提前毒化
     // 了（hexx64 FUN_1456d0 的 sdiv 链 / FUN_1bad80 的 ZF 链）。对这些寄存器
-    // 先跳过下毒，等读解析完的下一遍再处理；最坏保留原值/裸读，不产生 UB。
+    // 先跳过下毒，等读解析完的下一遍再处理；最坏保留原值/寄存器读，不产生 UB。
     std::vector<llvm::StoreInst *> stores;
     std::vector<llvm::CallBase *> partialWrites;
     for (llvm::Instruction &inst : llvm::instructions(Function)) {
@@ -1005,7 +1005,7 @@ void FunctionBuilder::collectAccesses() {
                     "notdec.register.summary_ssa.vararg_read") == nullptr &&
                 load->getMetadata(
                     "notdec.register.summary_ssa.call_effect_read") == nullptr) {
-              // vararg_read 是变参槽"未被证明"实参的**既定表示**（裸读），
+              // vararg_read 是变参槽"未被证明"实参的**既定表示**（寄存器读），
               // 不是待解析的缺口；别让清理遍把它解析成上一个调用点的占位。
               Loads.push_back(load);
             }

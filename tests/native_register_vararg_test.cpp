@@ -666,8 +666,8 @@ bool testKnownVarArgZeroTailKeepsConstantZero() {
 }
 
 // 变参尾巴的值依赖占位（freeze(poison) 经 phi/insert 混进来）时，默认落成
-// 调用点裸读（%RCX.vararg_read），而不是 vararg_unknown → poison：
-// poison 进实参会把调用点变成 UB，裸读保留寄存器/位段/位置。
+// 调用点寄存器读（%RCX.vararg_read），而不是 vararg_unknown → poison：
+// poison 进实参会把调用点变成 UB，寄存器读保留寄存器/位段/位置。
 // （UnprovenVarArgBareRead=false 时回落到旧的 vararg_unknown→poison 路径。）
 bool testKnownVarArgUnknownPhiTailUsesBareRead() {
   llvm::LLVMContext context;
@@ -1605,9 +1605,9 @@ bool testManualVaArgDiamondBecomesVaArgInstruction() {
 }
 
 // 变参槽里"依赖 unknown 占位"的实参：默认走 vararg_unknown → poison（外部
-// callee 的既定表示）；打开 UnprovenVarArgBareRead 后改成调用点裸读
+// callee 的既定表示）；打开 UnprovenVarArgBareRead 后改成调用点寄存器读
 // （partial_read / load @REG）：保留寄存器/位段/位置，也不毒化。寄存器值
-// 表示准则：载体 > 裸读 > unknown。
+// 表示准则：载体 > 寄存器读 > unknown。
 bool testUnprovenVarArgSlotUsesBareRead() {
   llvm::LLVMContext context;
   llvm::Module module("summary-ssa-unproven-vararg-bare-read", context);

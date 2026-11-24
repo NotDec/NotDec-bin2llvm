@@ -542,7 +542,7 @@ SignatureShape shapeForInternalFunction(
     // "返回槽里可能还是入口值"的位要形参承载，这属于自定义约定的一部分：遵守 ABI
     // 的函数不能凭空多出形参，所以只在接口可改的函数上做。
     // 参数侧和返回侧必须用同一个集合：能在返回侧承载值的通用寄存器，也要能从形参
-    // 把入口值接进来（否则返回值里"没写过的那条路径"只能裸读寄存器 global）。
+    // 把入口值接进来（否则返回值里"没写过的那条路径"只能寄存器读 global）。
     llvm::APInt returnEntryMask;
     if (own == AbiConvention::Internal &&
         (abi.InternalReturnRegisters.count(unit.Name) != 0 ||
@@ -570,8 +570,8 @@ SignatureShape shapeForInternalFunction(
     // 写过），这不是真正的参数 —— ABI 参数永远从 bit 0 开始，这种读是"部分重读
     // 局部写过的值 + 死 scratch 位"的组合。给它建窄形参（i24 R8.arg）会逼所有
     // 调用点去凑那几位，而调用点的值多半来自 Mixed 调用 → 一连串 unknown。
-    // 不建形参：调用点不再要这几位；函数体内那一次入口读退化成裸读（partial_read，
-    // 保留寄存器/位/位置），不再落成 notdec.unknown —— 一个裸读通常比每个调用点
+    // 不建形参：调用点不再要这几位；函数体内那一次入口读退化成寄存器读（partial_read，
+    // 保留寄存器/位/位置），不再落成 notdec.unknown —— 一个寄存器读通常比每个调用点
     // 各一个 unknown 划算，而且后续还能把它提成形参/实参。
     if (paramMask.getBitWidth() != 0 && !paramMask.isZero() &&
         paramMask.countr_zero() != 0) {

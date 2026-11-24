@@ -1,4 +1,4 @@
-# native 寄存器值的来源完整性（不许裸寄存器读，也不许“建模缺口 unknown”）
+# native 寄存器值的来源完整性（不许寄存器读，也不许“建模缺口 unknown”）
 
 ## 0. 用户原始 prompt
 
@@ -13,7 +13,7 @@
 
 产物里目前有两条“值丢了”的出口，都不该存在：
 
-**（a）裸寄存器读**（`load iN, ptr @REG` / `notdec.partial_read.*(ptr @REG, off)`）。寄存器 global 在产物里全是无初值 `external global`（`lib/RegisterStorage.cpp:158`），没有任何定义或 store，读到的值没有来源。HEAD（`/tmp/fix29`，10 目标）：
+**（a）寄存器读**（`load iN, ptr @REG` / `notdec.partial_read.*(ptr @REG, off)`）。寄存器 global 在产物里全是无初值 `external global`（`lib/RegisterStorage.cpp:158`），没有任何定义或 store，读到的值没有来源。HEAD（`/tmp/fix29`，10 目标）：
 
 | 目标 | 整寄存器 entry load | partial_read（其中 range_entry） | unknown |
 |---|---|---|---|
@@ -40,7 +40,7 @@
 | `range_return_rewrite_missing_value` | 5 | wolfssl 4 / ssh 1 | 返回重写时找不到要返回的值 | 缺口 |
 | `foreign_call_argument_replacement` | 1 | wolfssl 1 | 给未建模调用传参时造 unknown | 缺口 |
 
-**（c）当前“三个选项”的落地状态**：pass 是混着的——返回槽按 `MayNonEntry && ExitDemand` 建（`NativeRegisterSummarySSA.cpp:1806`、出口活跃性 `:5616`），入口形参按 `ReadEntryMask` 建（`shapeForInternalFunction` `:1676` / `addParamForUnit` `:1713`）。两者不闭合的地方就掉进裸读或 unknown。这正是“混合的错误情况”。
+**（c）当前“三个选项”的落地状态**：pass 是混着的——返回槽按 `MayNonEntry && ExitDemand` 建（`NativeRegisterSummarySSA.cpp:1806`、出口活跃性 `:5616`），入口形参按 `ReadEntryMask` 建（`shapeForInternalFunction` `:1676` / `addParamForUnit` `:1713`）。两者不闭合的地方就掉进寄存器读或 unknown。这正是“混合的错误情况”。
 
 ## 2. 目标：把“值的来源”变成不变量
 
@@ -55,7 +55,7 @@
   - 需要从 callee 拿的出口位必须出现在该 callee 的返回槽里。
   两条任一不满足，就是 I1/I3 的违规点，不允许再出现第三种出口。
 
-判断标准：产物里不再出现“裸读”，unknown 计数只剩 I3 的两类（且带标注），签名只增不减（或有据可查）。
+判断标准：产物里不再出现“寄存器读”，unknown 计数只剩 I3 的两类（且带标注），签名只增不减（或有据可查）。
 
 ## 3. 值的来源分类（规划的骨架）
 
@@ -82,7 +82,7 @@
    修法：返回绑定优先取“按位 SSA 值 / 形参链 / callee 返回槽”，clobber（`notdec.register.summary_clobber`）只允许出现在不透明 callee 处，并且要走 I3 标注；这条和 I4 的闭合检查是同一件事的两面。
 4. **`entry_range_rejected`（39）**
    根因：`rangeMayComeFromEntry`（`:6597`）拿**出口级**的 `MayEntryMask` 去回答“这个 range 在函数入口是不是入口值”这个**点**问题，粒度不对。
-   修法：按位 SSA 的 range 走查本身已经知道“这个 range 在当前路径上有没有被写过、是否一路走到函数入口”——走到入口就说明它的来源就是入口值（入口值本来就是合法来源）。把这道闸门改成点敏感（或直接让走查结果说话），它现在只会把正确结果拒掉、把值推给裸读/unknown。
+   修法：按位 SSA 的 range 走查本身已经知道“这个 range 在当前路径上有没有被写过、是否一路走到函数入口”——走到入口就说明它的来源就是入口值（入口值本来就是合法来源）。把这道闸门改成点敏感（或直接让走查结果说话），它现在只会把正确结果拒掉、把值推给寄存器读/unknown。
 5. **`range_return_rewrite_missing_value`（5）**
    根因：返回重写（`:7620-7630`）找不到值。
    修法：先按 I4 做闭合检查（返回槽该有的位必须在），再重写；缺的位置应该由阶段 2/3 的合并补上，不允许再造 unknown。
@@ -93,10 +93,10 @@
 ## 5. 阶段、验收与顺序
 
 - **阶段 0（度量尺子，必须先做）**
-  加“寄存器访问审计”：扫产物（或 pass 末尾自查），按函数分类统计 裸读 / 边界读 / opaque clobber / unknown（按 reason）。
+  加“寄存器访问审计”：扫产物（或 pass 末尾自查），按函数分类统计 寄存器读 / 边界读 / opaque clobber / unknown（按 reason）。
   验收：任意目标上能输出完整清单；§1 的基线数字可复现；清单进 summary 输出，并配一个单测。
 - **阶段 1（入口侧闭合）**
-  `entry_range_rejected` 归零；入口形参规则补齐（保留“中段 mask 不建形参”“浮点/变参先跳过”这些既有取舍，但每一类都要在审计里作为**已知边界**列出来，且不再掉进裸读）。
+  `entry_range_rejected` 归零；入口形参规则补齐（保留“中段 mask 不建形参”“浮点/变参先跳过”这些既有取舍，但每一类都要在审计里作为**已知边界**列出来，且不再掉进寄存器读）。
   上一轮的 `/tmp/fix-entry-param.patch` 是这一步的一部分。
 - **阶段 2（调用点侧闭合）**
   `call_arg_rewrite_missing_binding` + `call_effect_mixed` 归零（按位合并）。
@@ -110,7 +110,7 @@
 
 ## 6. 风险、成本、不做的事
 
-- 不做：把裸读换个名字（变 unknown / 变 clobber / 变 `machine_state`）当作修好；不加新的兜底 fallback；不为指标好看而收紧/放宽判据；不动导出函数 ABI 和地址逃逸函数；不放宽“中段 mask/浮点/变参”的既有取舍而不给量化。
+- 不做：把寄存器读换个名字（变 unknown / 变 clobber / 变 `machine_state`）当作修好；不加新的兜底 fallback；不为指标好看而收紧/放宽判据；不动导出函数 ABI 和地址逃逸函数；不放宽“中段 mask/浮点/变参”的既有取舍而不给量化。
 - 风险：阶段 2 的按位合并依赖调用点能读到 callee 的 `MayNonEntryMask`（现在 `callEffect` 已读，风险低）；阶段 4 的 promotion 有多目标/逃逸风险，必须保守（宁可留 opaque clobber 也不能猜）。
 - 理解成本：把“值来自哪里”写成一张表 + 四条不变量，比现在散落的 fallback 好维护；代价是调用点/返回点要显式做按位合并，代码会多一点。
 - 维护成本：审计脚本和 summary 计数要跟着判据一起改（规则变化时同步）。
@@ -168,7 +168,7 @@ patch：`/tmp/fix-entry-param.patch`（收窄版：跳过浮点返回寄存器�
 | lighttpd | 120 → **78** | 26 → **84**（`call_effect_mixed` +47、`entry_range_rejected` +6、`call_arg_rewrite_missing_binding` +5） |
 | tmux | 308 → 291 | 25 → 30 |
 
-1c 只覆盖“返回槽需要的入口位”，裸读主体（填充槽、边界、跳过的那几类）还在；
+1c 只覆盖“返回槽需要的入口位”，寄存器读主体（填充槽、边界、跳过的那几类）还在；
 涨的 unknown 全部落在阶段 2/3 负责的类里。按 §5 判据**先不落地**，只留 patch。
 
 ### 9.2 `entry_range_rejected` 的成因分类（本轮查清）
@@ -185,7 +185,7 @@ FUN_3acd0 RAX×2、FUN_e78d RCX、FUN_23a73 RAX、FUN_23c64 R10、buffer_copy_st
    出口级 `MayEntryMask` 闸门再拒掉 → 3 个 unknown。同型：FUN_f147、FUN_f8e6、
    FUN_e78d（`push rcx … pop rdx`）、FUN_23c64（`push r10`）。
    **修法**：在“已判定为填充/保存区”的槽位 store 处直接写 poison（IR 侧的
-   `getUndefRegState`），不给它找值 —— 裸读和 unknown 一起消失。
+   `getUndefRegState`），不给它找值 —— 寄存器读和 unknown 一起消失。
 2. **真入口值**：请求发生在函数入口、这些位确实还没被写过，只是出口级 `MayEntryMask`
    为 0（函数在别的路径上覆盖过）。点查询用了出口级 mask。
    **修法**：按位 SSA 走到函数入口就说明来源就是入口值，闸门只留诊断（warning 类），
@@ -277,10 +277,10 @@ unknown"的 `else` 分支删掉，让占位留给重写/清理遍按签名解析
    需要的 range 可能仍不在覆盖范围内。
 
 
-## 13. "禁止裸读→没载体就给 unknown" 试改失败：入口读是**真来源**
+## 13. "禁止寄存器读→没载体就给 unknown" 试改失败：入口读是**真来源**
 
 **试改**：在 `entryRangeInput` 末尾，对"接口可改"的函数（本地链接且地址没被取）直接删掉
-裸读兜底，改成 `entry_value_without_carrier` 的 unknown（边界函数保留裸读）。
+寄存器读兜底，改成 `entry_value_without_carrier` 的 unknown（边界函数保留寄存器读）。
 
 **结果**：单测两处失败 ——
 
@@ -289,13 +289,13 @@ unknown"的 `else` 分支删掉，让占位留给重写/清理遍按签名解析
 
 **含义（关键）**：入口读（`load @REG` / `partial_read(@REG,…)`）**不是假值**，它承载的是
 "这个函数自己的入口值"——一个**真实来源**（被调用者/机器状态确实在入口放了值）。把它换成
-unknown 等于**把已经知道的值扔掉**，比裸读更糟。所以：
+unknown 等于**把已经知道的值扔掉**，比寄存器读更糟。所以：
 
-- 出口 4（裸读）的正解是**出口 3：形参**，不是 unknown；
+- 出口 4（寄存器读）的正解是**出口 3：形参**，不是 unknown；
 - "全化"必须**两边一起做**，否则只会把问题从一个地方挪到另一个地方：
   - **callee 侧**：入口需要的 range 全部由形参承载（现在的判据只覆盖"返回槽需要的那部分位"）；
   - **caller 侧**：调用点要能给出这个形参的值（先取调用者自己的按位 SSA 值；现在只认 store 绑定）。
-  只做 callee 侧就是 §9.1 量到的现象：callee 的裸读少了，调用点冒出一堆 unknown。
+  只做 callee 侧就是 §9.1 量到的现象：callee 的寄存器读少了，调用点冒出一堆 unknown。
 
 已回退（测试恢复通过，工作区干净）。
 
@@ -305,16 +305,16 @@ unknown 等于**把已经知道的值扔掉**，比裸读更糟。所以：
    所有 range"（出口 3 成为默认载体）；
 2. caller 侧：`call_arg_rewrite_missing_binding` 与调用点分派改成"先取调用者自己的按位
    SSA 值"，确实没有才落到 unknown / 边界读；
-3. 两边一起量：`local_register_reads` 应显著下降，且 unknown **不净增**（原来由裸读承载的
+3. 两边一起量：`local_register_reads` 应显著下降，且 unknown **不净增**（原来由寄存器读承载的
    值改由形参承载）；
 4. 之后才是策略：出口 1（剪掉调用者并不需要的返回槽）vs 出口 2/3。
 
 
-## 14. 优先级确认（用户）：形参 > 裸读 > unknown；两边一起改的依赖顺序
+## 14. 优先级确认（用户）：形参 > 寄存器读 > unknown；两边一起改的依赖顺序
 
-用户决策：**裸寄存器读仍然比 unknown 更优先**（已知来源 > 未知）。所以优先级是
+用户决策：**寄存器读仍然比 unknown 更优先**（已知来源 > 未知）。所以优先级是
 
-`形参（出口③） > 裸读（出口④，机器状态/入口值） > unknown（出口⑤）`
+`形参（出口③） > 寄存器读（出口④，机器状态/入口值） > unknown（出口⑤）`
 
 这条直接决定了"两边一起改"的**依赖顺序**（否则会先制造 unknown）：
 
@@ -322,7 +322,7 @@ unknown 等于**把已经知道的值扔掉**，比裸读更糟。所以：
    只认 store 绑定，而改写阶段（`rewriteSignatureShapes`）已经拿不到按位 SSA 状态，所以做法是
    **在 FunctionBuilder 构建期把"该调用点每个寄存器 range 的 SSA 值"记录下来**（沿用已有的
    recorded-value 机制：`CallArgRecordedValues/…ByFunction`），改写阶段缺绑定时直接取它；
-   取不到（确实无定义）才允许落到裸读/边界读，最后才是 unknown。
+   取不到（确实无定义）才允许落到寄存器读/边界读，最后才是 unknown。
 2. **再做 callee 侧（扩容半边）**：入口形参判据从 `ReadEntryMask | returnEntryMask` 扩到
    "按位 SSA 在入口要过的 range"（候选：`ReadEntryMask | returnEntryMask | (EntryDemandMask & MayEntryMask)`；
    注意 `EntryDemandMask` 含写保留位，注释里明确说会撑大参数，所以必须量测）。
@@ -354,7 +354,7 @@ unknown 等于**把已经知道的值扔掉**，比裸读更糟。所以：
    `bindingForIndex` 返回 nullptr 时）改为
    ①取 `CallArgRangeValues[call][index]` → `remapValue` + `localizeCallArgument` 后使用；
    ②再取调用者自己的 ABI 形参（若该槽寄存器就是调用者的入参寄存器）；
-   ③都没有才落到现在的位置（裸读 / unknown）。
+   ③都没有才落到现在的位置（寄存器读 / unknown）。
 3. **验收**：审计里 `call_arg_rewrite_missing_binding` 显著下降；新增形参时 unknown **不净增**；
    10 目标 verify OK、ctest 12/12。
 4. **然后**才做 §14 的第 2 步（扩 callee 入口形参）；填充槽维持 §10 的决定。
@@ -370,7 +370,7 @@ unknown 等于**把已经知道的值扔掉**，比裸读更糟。所以：
 
 用户定了硬性准则，已写进 `AGENTS.md`（"寄存器消除路线"）和 `Arch2.md` 第 13 节：
 
-- 优先级 **载体（形参/返回槽/实参） > 裸读 > unknown**；寄存器相关的未知值宁可保留裸读（信息量大）；
+- 优先级 **载体（形参/返回槽/实参） > 寄存器读 > unknown**；寄存器相关的未知值宁可保留寄存器读（信息量大）；
 - 不用 poison/undef/freeze 当占位，一律 `notdec.unknown.*` + `!notdec.unknown.source`；
 - 边界两侧的位要闭合。
 
@@ -383,18 +383,18 @@ unknown 等于**把已经知道的值扔掉**，比裸读更糟。所以：
    - 量测：`call_arg_rewrite_missing_binding` 57 → 50（wolfssl 43→38、tmux 14→12）；
      `local_register_reads`/`boundary_register_reads` 不变；5 目标 `llvm-as`+`opt -passes=verify` OK、
      `ctest` 12/12。唯一未归因项：wolfssl `clobber_placeholders` 2900 → 2684。
-2. **caller 侧补第三档（按新准则）**：绑定、值表、调用者形参都答不上时**保留裸读**
+2. **caller 侧补第三档（按新准则）**：绑定、值表、调用者形参都答不上时**保留寄存器读**
    （`load @REG` / `notdec.partial_read.*`），不再直接造 unknown。落地后
-   `call_arg_rewrite_missing_binding` 应归零，代价是 local 裸读上升——这是准则允许的中间状态。
+   `call_arg_rewrite_missing_binding` 应归零，代价是 local 寄存器读上升——这是准则允许的中间状态。
 3. **callee 侧闭合**：重放 §9.1 的 1c patch（入口 `paramMask` 并上
    `returnEntryMask = ExitDemandMask & MayNonEntryMask & MayEntryMask`，保留"跳过浮点返回寄存器与
    变参函数"的取舍）。验收：新增形参的位能在调用点答出来（missing_binding 不净增）、返回槽相关的
-   裸读下降、`entry_range_rejected` 不涨。
+   寄存器读下降、`entry_range_rejected` 不涨。
 4. **策略**：闭合之后才调"某个寄存器/某些位要不要进返回槽、要不要整条进形参"（§14 的三档变成逐位旋钮）。
 5. **poison 清理**：x87 空槽入口读、`vararg_unknown` 占位降级、zero-demand 操作数三处逐个评估换 unknown。
 
 例子（lighttpd `fdevent_fdnode_event_set` 的 RDX）见 `Arch2.md` 第 13 节：现状是"低半形参 + 整条返回 +
-高半裸读"的混合态，闭合后是 `i64 %RDX.arg` + `i64` 返回、无裸读、无 unknown。
+高半寄存器读"的混合态，闭合后是 `i64 %RDX.arg` + `i64` 返回、无寄存器读、无 unknown。
 
 ## 17. 按位闭合第一轮实现记录（2026-09-28）
 
@@ -409,7 +409,7 @@ unknown 等于**把已经知道的值扔掉**，比裸读更糟。所以：
    调用分派按 range 判断（`MayNonEntryMask` 全 0 的位出口值就是入口值）。这是 (1) 的前提；
    整寄存器的 Mixed 布尔在这里被细化到每一位。
 3. **caller 侧第三档**：`assembleRangeReadIfDominating / readSlotRangeBefore / readSlotValueBefore`
-   增加 `entryFallback`，绑定收集在 range 状态答不上时退到入口读（裸读），不再直接落 unknown；
+   增加 `entryFallback`，绑定收集在 range 状态答不上时退到入口读（寄存器读），不再直接落 unknown；
    入口闸门 `rangeMayComeFromEntry` 仍然生效（填充/junk 位不在此列）。
 4. **`ReturnEntryMask` 显式标记**：summary 写 `return_entry_mask=0x…`
    （`ExitDemand ∩ MayEntry ∩ MayNonEntry`），SSA 侧解析进 `SummaryRegisterFact::ReturnEntryMask`。
@@ -426,11 +426,11 @@ unknown 等于**把已经知道的值扔掉**，比裸读更糟。所以：
 | tmux | 308 → 310 | 473 → 473 | 6830 → 6867 | 25 → **22** | 14 → **11** |
 | wolfssl | 648 → 648 | 903 → 906 | 2900 → 2849 | 556 → **535** | 43 → **22** |
 
-missing_binding 合计 57 → 33；unknown 不净增（tmux −3、wolfssl −21），local 裸读基本不变
+missing_binding 合计 57 → 33；unknown 不净增（tmux −3、wolfssl −21），local 寄存器读基本不变
 （tmux +2 来自第三档）。
 
 **入口形参闭合单独打开的实测（回退理由）**：lighttpd 26 → **83**、libuv 8 → **11**、
-tmux 25 → **27**、wolfssl 556 → **650**；同时裸读明显下降（lighttpd 120 → **78**、
+tmux 25 → **27**、wolfssl 556 → **650**；同时寄存器读明显下降（lighttpd 120 → **78**、
 tmux 308 → 293、libuv 4 → 1）。机制：新增形参/返回槽把"某个寄存器的值"变成调用点的需求，
 而这个值在调用点被更早的一次 Mixed 调用丢掉了（那个 callee 的返回槽没覆盖它）→ 调用点冒
 unknown。实例：lighttpd `h1_reqbody_read` 在 `chunkqueue_mark_written` 之后新增 4 条 RAX phi，
@@ -438,9 +438,9 @@ unknown。实例：lighttpd `h1_reqbody_read` 在 `chunkqueue_mark_written` 之�
 `ReturnEntryMask` 新增了 `%RAX.arg`，调用点必须提供 RAX。
 
 **结论**：按位闭合方向正确（`fdevent_fdnode_event_set` 的 RDX 已从"半形参 + 整条返回 + 高半
-裸读"变成 `i64 %RDX.arg` + i64 返回、无裸读），但**必须先闭合 demand 侧**
+寄存器读"变成 `i64 %RDX.arg` + i64 返回、无寄存器读），但**必须先闭合 demand 侧**
 （§10 (i)：把"调用点之后 / 作为实参被读"的需求算进前一个 callee 的 ExitDemand），否则只是把
-裸读换成调用点的 unknown。
+寄存器读换成调用点的 unknown。
 
 **一处修正**：早先以为"从不写但被需要"的位（A 类）会建出多余返回槽——实际不会，返回槽还有
 `MayNonEntry` 布尔闸门挡着（如 lighttpd `sys_setjmp_sigbus` 在基线和现在都是 `void`）。
@@ -449,12 +449,12 @@ unknown。实例：lighttpd `h1_reqbody_read` 在 `chunkqueue_mark_written` 之�
 **下一步（按依赖顺序）**
 
 1. demand 侧闭合（§10 (i)）：让"实参/调用后被读"的需求进前一个 callee 的 ExitDemand；
-2. 再重放 `/tmp/fix-return-entry-param.patch`，验收"unknown 不净增 + 返回槽裸读下降"；
+2. 再重放 `/tmp/fix-return-entry-param.patch`，验收"unknown 不净增 + 返回槽寄存器读下降"；
 3. 栈槽跨块（tmux 7 + wolfssl 12）单独一条线。
 
 ## 18. demand 入口需求 + 入口形参闭合（2026-09-28 第二轮）
 
-第一轮实测（§17）：单独打开入口形参闭合 → 裸读换成调用点 unknown。根因是 demand 没有把
+第一轮实测（§17）：单独打开入口形参闭合 → 寄存器读换成调用点 unknown。根因是 demand 没有把
 "callee 入口需要的位"算成调用点的需求，调用点拿不到值。本轮先补 demand 输入，再打开闭合。
 
 **改动**
@@ -481,7 +481,7 @@ unknown。实例：lighttpd `h1_reqbody_read` 在 `chunkqueue_mark_written` 之�
 | wolfssl | 648 → 648 → **646** | 903 → 906 → 905 | 2900 → 2849 → **2632** | 556 → 535 → 535 | 43 → 22 → 22 |
 
 - **unknown 直方图逐键相同**（wolfssl 94 个 key、lighttpd/tmux 各 6/9 个 key，值与 §17 完全一致），
-  也就是说闭合没有再制造任何新的 unknown；裸读反而少了几条。
+  也就是说闭合没有再制造任何新的 unknown；寄存器读反而少了几条。
 - 例子：`fdevent_fdnode_event_set` 现在是
   `define internal i64 @fdevent_fdnode_event_set(i64 %RDI.arg, i64 %RSI.arg, i64 %RDX.arg)`，
   函数体内的 `partial_read(@RDX, 32)` **消失**——就是 Arch2.md 第 13 节里的选项 3（前后一致）。
@@ -557,14 +557,14 @@ caller，需求可以沿调用链一路往上传。`fdevent_fdnode_event_set` �
 单测通过。
 
 **仍然存在的边界**：形参判据还是 `ReadEntry`（不含 ReturnEntryMask 之外传播上来的入口需求），
-所以"只透传、自己从不读"的函数仍以入口裸读收尾（准则允许：裸读 > unknown）。要把它也变成
+所以"只透传、自己从不读"的函数仍以入口寄存器读收尾（准则允许：寄存器读 > unknown）。要把它也变成
 形参，需要让形参判据吃"传播上来的入口需求"，并且先把假需求（`valueDemand` 的 all-ones
 fallback、种子集合漏寄存器 store 操作数，见 §18）收窄。
 
 ## 20. 试改记录："转交需求"进形参判据（2026-09-28 第四轮，已回退）
 
 目标（§19 结尾留下的边界）：函数自己既不读也不返回某个寄存器、只是把入口值交给下一个
-调用（转发/包装函数）时，也让这个寄存器成为它的入口形参，这样调用点不用裸读寄存器 global。
+调用（转发/包装函数）时，也让这个寄存器成为它的入口形参，这样调用点不用寄存器读 global。
 
 **实现**（已回退，工作区干净）
 
@@ -586,7 +586,7 @@ fallback、种子集合漏寄存器 store 操作数，见 §18）收窄。
 | tmux | 312 → 398 | 473 → 437 | 6854 → 8296 | 22 → **74** | 4 → 36 |
 | wolfssl | （未跑完，趋势同 lighttpd） | | | | |
 
-裸读确实降了（lighttpd 117 → 55），但 unknown 爆炸，全部集中在 `call_effect_mixed`。
+寄存器读确实降了（lighttpd 117 → 55），但 unknown 爆炸，全部集中在 `call_effect_mixed`。
 
 **原因（已定位）**：`CallInputNeeds` 的 "callee 真读的入口位" 用的是 `ReadEntryMask`，而它里面
 含**只为了重建 partial write 才被读的位**。例：lighttpd `array_get_element_klen` 从
@@ -595,7 +595,7 @@ fallback、种子集合漏寄存器 store 操作数，见 §18）收窄。
 读改写）。形参一加，所有调用点都得给这些位找值；需求再沿调用链继续往上传，于是整条链上
 每个函数都多出 RCX/R8 形参、每个调用点都要值 → `call_effect_mixed` 泛滥。
 
-**结论**：这一步本身是对的（它就是把 §13 的"载体 > 裸读"再往前推一格），但**必须先修需求
+**结论**：这一步本身是对的（它就是把 §13 的"载体 > 寄存器读"再往前推一格），但**必须先修需求
 源头**——§18 列的第 1、2 条：
 
 1. `valueDemand()` 对不在需求表里的值返回全位需求；

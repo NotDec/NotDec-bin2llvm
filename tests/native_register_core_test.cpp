@@ -291,7 +291,7 @@ bool testX87WindowShiftLoadFollowsRangeState() {
 
   return expect(pushArgs.size() == 3,
                 "x87 window shift pushes were not preserved") &&
-         // 继承下来的窗口槽没有 SSA 定义时，按寄存器值表示准则保留成入口裸读
+         // 继承下来的窗口槽没有 SSA 定义时，按寄存器值表示准则保留成入口寄存器读
          // （一次），不再落成 notdec.unknown；窗口模型自身不应该反复重读 @ST1。
          expect(st1Loads <= 1,
                 "x87 window shift read re-reads the @ST1 global more than once") &&
@@ -1947,7 +1947,7 @@ bool testUnknownExternalTreatsRdxAsClobberNotReturn() {
   }
 
   // RDX 被调用 clobber 后读出来，不能变成 unknown_external 的返回槽：
-  // 值应显式降级成裸读（表示准则：载体 > 裸读 > unknown），而不是在 IR 里残留
+  // 值应显式降级成寄存器读（表示准则：载体 > 寄存器读 > unknown），而不是在 IR 里残留
   // summary_clobber helper。
   return expect(!hasRdxReturnWarning,
                 "unknown external RDX was still treated as return") &&
@@ -4594,7 +4594,7 @@ bool testPartialReadHelperIsConsumedBySummarySSA() {
   return expect(summary.LoadsReplaced == 1,
                 "partial read helper was not replaced") &&
          // 原来那次读（offset 0）必须被折成常量；返回槽里从没被写过的上半部分
-         // （offset 32）现在保留成入口裸读——裸读优先于 notdec.unknown
+         // （offset 32）现在保留成入口寄存器读——寄存器读优先于 notdec.unknown
          // （见寄存器值表示准则）。
          expect(rewritten == nullptr ||
                     countPartialReadCalls(*rewritten, rax, 0, 32) == 0,
@@ -4934,7 +4934,7 @@ bool testDeadPartialWriteUsesRangeLiveness() {
                 "dead low partial write was not removed") &&
          expect(rewritten == nullptr || !hasPartialWriteCall(*rewritten),
                 "dead low partial write helper remained") &&
-         // 高半部分从没被写过，它的值就是入口值：保留成入口裸读，不是 unknown。
+         // 高半部分从没被写过，它的值就是入口值：保留成入口寄存器读，不是 unknown。
          // （可能有两份重复读：两遍改写各建了一次，后续可以再合并。）
          expect(rewritten == nullptr ||
                     countPartialReadCalls(*rewritten, rax, 32, 32) >= 1,

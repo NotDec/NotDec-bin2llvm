@@ -108,7 +108,7 @@ scripts/native-iterate-prototypes.py --elf /path/to/bin --gtirb /tmp/bin.gtirb \
 
 ```bash
 # 单个配置：把指标写到 JSON（unknown 按 reason/function/callee、ABI 未定义位、
-# poison、裸寄存器读、模块规模、verify 结果）
+# poison、寄存器读、模块规模、verify 结果）
 build/bin/notdec-native-llvm /path/to/bin --all-confirmed --register-ssa-summary \
   --config /tmp/pipeline.json -o /tmp/out.ll --metrics-json /tmp/out.metrics.json
 

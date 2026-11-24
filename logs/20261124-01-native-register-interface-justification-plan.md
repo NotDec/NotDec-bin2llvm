@@ -50,21 +50,23 @@
 > 那些确实没人观察的链应该怎么消除？是不是可以基于这里打印 warning 的那部分代码的逻辑进一步拓展？
 
 
+**术语说明**：以上为用户原文引用，保留原词；其中旧术语按当前 `Terms.md` 解释（“寄存器读”）。
+
 ## 结论（2026-11-24）
 
 走 **carrier-first** 架构：前端不判断 useful，只负责给"被读到的寄存器位段"建载体；
 签名重写后，在 register-elimination 之后单独跑一个 **value-level** 的
-`interface-pruning` stage，类型级删除没人用的通道；不填 0，不做寄存器裸读成本模型。
+`interface-pruning` stage，类型级删除没人用的通道；不填 0，不做寄存器读成本模型。
 
 已确认的取舍：
 
 1. 载体范围：**所有被读到的 GPR 位段**（包括读结果之后是死的读）；unknown
-   external/indirect 调用后的非 ABI 状态保持裸读。
+   external/indirect 调用后的非 ABI 状态保持寄存器读。
 2. 逐位规则：
    - `MayNonEntry=0`：callee 没改过，用 caller 的 pre-call 值，不建返回槽；
    - `MayNonEntry=1`：callee return slot；
    - `MayNonEntry=1 && MayEntry=1`：return slot + 入口形参；
-   - unknown external/indirect：裸读。
+   - unknown external/indirect：寄存器读。
 3. 剪枝：register-elimination 结束后，新 stage **只跑一次类型级删除**；不重跑
    register-elimination。
 4. 剪枝判据：只删 `!useful`；`useful && !fed` 保留并报告为前端漏建载体/边界。
@@ -74,7 +76,7 @@
 ## 当前保留的独立修复（前置条件）
 
 - M1：`registerOriginKindForStoredValue` 只有 `Offset==0` 才算 Entry；
-  `entry+常量` 记 Local。hexx64 裸读 10,013 → 9,654，unknown 22 不变。
+  `entry+常量` 记 Local。hexx64 寄存器读 10,013 → 9,654，unknown 22 不变。
 - `rewriteSignatureShapes` 替换函数后从 `state.Shapes` 删除旧 `Function*` key，
   避免后续遍历悬空。
 - `NativeRegisterFinalCleanup` 的本地 DCE 先跑 DSE，清掉签名/接口变化后变死的
@@ -82,7 +84,7 @@
 
 ## 基线（hexx64，保留 M1）
 
-- 裸读 9,654（local 8,925 + boundary 729），unknown 22。
+- 寄存器读 9,654（local 8,925 + boundary 729），unknown 22。
 - 主要来源仍是 post-call residual clobber；F1.0 先按 callee 的
   `MayNonEntry`/`MayEntry`、ExitDemand 是否存在、读结果是否 dead 分类。
 
@@ -99,7 +101,7 @@
 ### F1.1 syntactic read demand
 
 - 现在是 value-demand：读结果 dead 时 `valueDemand=0`，callee 的 `ExitDemand`
-  不含该位，shape 不给返回槽，最后落裸读。
+  不含该位，shape 不给返回槽，最后落寄存器读。
 - 改成：对已知 internal callee，调用后**任意**寄存器读（`load` /
   `partial_read`）都把读到的位段加进 callee 的 `ExitDemand`，与读结果是否 dead
   无关。
@@ -108,18 +110,18 @@
 ### F1.2 逐位载体规则
 
 - `MayNonEntry=0`：用 caller 的 pre-call 值；如果 caller 自己没有载体，补 caller
-  的载体，不在调用点后落裸读。
+  的载体，不在调用点后落寄存器读。
 - `MayNonEntry=1`：callee return slot。
 - `MayNonEntry=1 && MayEntry=1`：return slot + callee entry param（caller 传入
   pre-call 值）。
-- unknown external/indirect：裸读。
+- unknown external/indirect：寄存器读。
 
 ### F1.3 重写解析
 
 - `callRangeValue` 的 `summary_clobber` 占位应由 shape 解析成真实返回值；
   `replaceResidualClobberPlaceholders` 只作为 external/indirect 的最后兜底。
 - 验收：internal callee 的 residual clobber 归零或只剩 shape 失败；unknown 不升；
-  verify ok；裸读下降。
+  verify ok；寄存器读下降。
 
 ## F2：register-elimination 之后的新 stage
 
@@ -134,7 +136,7 @@
 - `useful`：从 sink 反向可达（外部可见函数返回、逃逸 store、分支、未知/间接/
   外部调用实参、`resume`）。
 - `fed`：调用点实参是否有真实来源（常量、内存 load、外部调用结果、外部可见函数
-  ABI 入口、由这些值算出的值、fed 的形参/返回槽）；裸读/未 fed 形参/unknown
+  ABI 入口、由这些值算出的值、fed 的形参/返回槽）；寄存器读/未 fed 形参/unknown
   不算。
 - 判据：
 
@@ -145,7 +147,7 @@
   | 否 | 是 | remove |
   | 否 | 否 | remove |
 
-- 不数裸读、不做 `added/removed` 成本模型。
+- 不数寄存器读、不做 `added/removed` 成本模型。
 
 ### 类型级删除
 
@@ -160,7 +162,7 @@
 
 ### 验收
 
-- 无 0；unknown 不升；`llvm-as` + `opt -passes=verify` 通过；hexx64 裸读下降；
+- 无 0；unknown 不升；`llvm-as` + `opt -passes=verify` 通过；hexx64 寄存器读下降；
   fortune 通过。
 
 ## F3：验证与收口
@@ -192,28 +194,28 @@
 ### 2026-11-24 F1.0 诊断：residual clobber 分类
 
 - 加 `NOTDEC_TRACE_RESIDUAL_CLOBBER`（`NativeRegisterFinalCleanup.cpp`）：对每个
-  被替换成裸读的 `summary_clobber`，打印前一个真实 call 的 callee、unit、
+  被替换成寄存器读的 `summary_clobber`，打印前一个真实 call 的 callee、unit、
   bit range、caller；按 callee 是否定义把 internal/external/indirect 分开。
-- 修复前 hexx64（9,654 裸读）：
+- 修复前 hexx64（9,654 寄存器读）：
   - residual 7,279：internal 3,579、external 3,245、indirect 455；
   - unit：R9 3,436、R8 1,451、RCX 892、R10 415、R11 408、RSI 327、RDX 215；
   - 头部 internal callee：`FUN_e2580`(R9 92)、`FUN_cc790`(R9 69)、
     `FUN_dfd90`(R9 65)、`FUN_e9dc0`(R9 58)。
 - 外部调用（`qvector_reserve`/`qfree`/`clear_tinfo_t`/`getinf`/`memcpy` 等）
-  按决策保持裸读；indirect 保持裸读。
+  按决策保持寄存器读；indirect 保持寄存器读。
 
 ### 2026-11-24 F1.2 修复：preserved range 的空 `MayNonEntryMask`
 
 - 根因：`calleeNeverWritesRange` 只检查 `MayNonEntryMask` 的位宽。callee 从不写
   某个 unit 时，metadata 里是 `may_non_entry=false`、`may_non_entry_mask=0x`
   （APInt 宽度 0）；旧代码在 `mask.getBitWidth()==0` 时返回 false（"无法证明"），
-  于是给一个**没被改写的寄存器**建了 clobber 占位，最后落成裸读。
+  于是给一个**没被改写的寄存器**建了 clobber 占位，最后落成寄存器读。
   `FUN_e2580` 的 R8/R9/R10/R11 正是 `may_non_entry=false`、`may_entry=true`，
   调用后读到的就是调用者的 pre-call 值。
 - 修复：`!fact.MayNonEntry || mask.getBitWidth()==0` 直接判定"整个 unit 没写"；
   其余情况把 mask `zextOrTrunc` 到 unit 宽度再按 range `extractBits`。
 - 效果：
-  - 裸读 9,654 → **8,700**（local 7,971 + boundary 729），unknown 22 不变，
+  - 寄存器读 9,654 → **8,700**（local 7,971 + boundary 729），unknown 22 不变，
     verify ok；IR 指令 1,075,712。
   - residual 6,216：internal 3,579 → **2,467**；external 3,245 → 3,277
     （含统计归因波动）、indirect 455 → 472。
@@ -231,7 +233,7 @@
 - 修复后 6,216 条 residual：external 3,277、indirect 472、internal 2,467。
   internal 按 callee 的 `MayNonEntry`/`ExitDemand` 与读的 bit range 分类：
   - **writes-demanded 1,345**：callee 确实写、ExitDemand 也覆盖，但调用点仍落
-    裸读。典型是 vararg `FUN_4e530`（返回 6 字段，部分调用点仍读 R8/R9 裸读）；
+    寄存器读。典型是 vararg `FUN_4e530`（返回 6 字段，部分调用点仍读 R8/R9 寄存器读）；
     说明 shape 的返回槽存在，但第一遍 builder 生成的 `summary_clobber` 占位
     在重写后没有被最终 shape 解析。
   - **writes-no-demand 981**：callee 写，但 ExitDemand 不含该 range —— 读的结果
@@ -251,10 +253,10 @@
   `SignatureRewriteState::ClobberPlaceholders`（WeakVH + unit/位段）。
 - `rewriteSignatureShapes` 之后统一解析：占位往前找最近的 real call，
   `shapeForCall` 拿最终 shape，`extractReturnRange` 能覆盖该 range 就替换成
-  调用结果；覆盖不了就留给最终 cleanup 落裸读。
+  调用结果；覆盖不了就留给最终 cleanup 落寄存器读。
 - 效果：
   - `clobber_placeholders_resolved=8767`；
-  - 裸读 8,700 → **7,098**（local 6,519 + boundary 579），unknown 22 不变，
+  - 寄存器读 8,700 → **7,098**（local 6,519 + boundary 579），unknown 22 不变，
     verify ok；IR 指令 1,075,125。
   - residual 6,216 → 4,561：external 2,976、indirect 472、internal 1,113。
   - internal 细分：writes-demanded 1,345 → **74**；writes-no-demand 981；
@@ -282,7 +284,7 @@
   - 不造 0、不造 unknown：如果被裁字段的 extractvalue 还有用户，就保守保留
     该字段（死链留给后续 DCE），所以实际移除 2,449 个字段，1,440 个被保留。
   - `rebuilt=2078 return_fields_removed=2449 skipped=205 params_removed=0`。
-- 效果（启用 stage）：裸读 7,098 → **6,225**（local 5,753 + boundary 472），
+- 效果（启用 stage）：寄存器读 7,098 → **6,225**（local 5,753 + boundary 472），
   unknown 22 不升，verify ok，IR 指令 1,063,632；`llvm-as` + opt verify 通过。
   19/19 单测、默认配置下 fortune 回归通过（stage 默认关）。
 - 待办：F2 形参类型级删除；被保留字段的死链删除/迭代；默认开启前的 fortune
@@ -300,14 +302,14 @@
 - hexx64 全量（默认配置）：
   - 第一遍：`rebuilt=2128 return_fields_removed=2449 params_removed=79 skipped=205`
   - 第二遍：`rebuilt=311 return_fields_removed=442 params_removed=47 skipped=104`
-  - 裸读 **10,013 → 5,796**（local 5,345 + boundary 451，−42.1%）；
+  - 寄存器读 **10,013 → 5,796**（local 5,345 + boundary 451，−42.1%）；
     unknown **21**（基线 22，不升反降 1）；IR 指令 1,058,118；
     `llvm-as` + `opt -passes=verify` 通过。
-- fortune（手动启用两遍 F2）：裸读 23 → 20，unknown 0 → 0，verify 通过；
+- fortune（手动启用两遍 F2）：寄存器读 23 → 20，unknown 0 → 0，verify 通过；
   默认 fixture 回归（不含 F2 stage）通过。
 - 新增 `notdec.native_interface_pruning` 单测；ctest 20/20。
 - 剩余与目标差距：
-  - 5,796 里 external/indirect 的 post-call 裸读约 3,448（决策 B 的边界），
+  - 5,796 里 external/indirect 的 post-call 寄存器读约 3,448（决策 B 的边界），
     其余是 entry/boundary 和 keep 保护的帧槽保存值；
   - <2000 需要重新讨论 unknown external 的 post-state 载体或帧槽 liveness，
     不是继续裁接口能到的；
@@ -317,21 +319,21 @@
 ### 2026-11-24 F2 收口：useful && !fed 的报告
 
 - 新增 `useful_unfed_params` 统计并在 stage summary 打印；这些通道**保留**
-  （不删、不搬裸读），作为前端漏建载体/边界未知的诊断。
+  （不删、不搬寄存器读），作为前端漏建载体/边界未知的诊断。
 - hexx64 两遍 stage：
   - 第一遍：`useful_unfed_params=2427`，`unused_params=306`，
     `dropped_returns=3889`；
   - 第二遍（final-cleanup 之后）：`useful_unfed_params=84`，
     `unused_params=146`，`dropped_returns=1426`。
-- 最终全量：裸读 5,796（local 5,345 + boundary 451），unknown 21，verify ok；
+- 最终全量：寄存器读 5,796（local 5,345 + boundary 451），unknown 21，verify ok；
   ctest 20/20（含 `notdec.native_interface_pruning`）；fortune 手动启用 F2
-  裸读 23 → 20、unknown 0、verify ok。
+  寄存器读 23 → 20、unknown 0、verify ok。
 
 ### 2026-11-24 F2：!useful 死值链删除
 
 - 分析结果新增 `UsefulValues`；stage 在 apply 前/后各跑一次
   `eraseDeadInterfaceValueChains`：
-  - 删除 use_empty、!useful 的寄存器裸读/partial_read、notdec 值 helper、
+  - 删除 use_empty、!useful 的寄存器读/partial_read、notdec 值 helper、
     纯运算/cast/GEP/select/phi/insert/extract/cmp；
   - 不删 store、volatile load、未知地址 memory load、`native_frame.keep`；
   - 循环删到不再有可删的 use_empty 值。
@@ -339,22 +341,22 @@
   - 第一遍：`dead_values_removed=60292`，rebuilt 2168，
     fields 2479，params 120；
   - 第二遍：`dead_values_removed=755`，rebuilt 281，fields 449，params 10；
-  - 裸读 5,796 → **5,737**（local 5,286 + boundary 451）；unknown 21；
+  - 寄存器读 5,796 → **5,737**（local 5,286 + boundary 451）；unknown 21；
     verify ok；IR 指令 1,057,785。
-- 60k 条死值是纯运算/helper，真正裸读只少了 59 条：剩下的裸读大多喂给
+- 60k 条死值是纯运算/helper，真正寄存器读只少了 59 条：剩下的寄存器读大多喂给
   keep 帧 store 或 external/indirect 调用后的状态，属于当前策略的边界。
-- 20/20 单测；fortune 手动 F2：20 条裸读、unknown 0、verify ok。
+- 20/20 单测；fortune 手动 F2：20 条寄存器读、unknown 0、verify ok。
 
 ### 2026-11-24 全量与 frame keep 诊断
 
-- 全量 hexx64（默认两遍 F2 + 死链删除）：裸读 **5,737**
+- 全量 hexx64（默认两遍 F2 + 死链删除）：寄存器读 **5,737**
   （local 5,286 + boundary 451），unknown **21**，verify ok，IR 指令 1,057,775；
   F2 两遍 dead values 60,292 / 755。
 - 临时把 `native_frame.keep` 从逃逸 sink 里去掉（仅诊断，随后已回退）：
   **结果完全相同**（5,737 / 同样的 apply 计数）。说明剩余死读不是被 keep
   标记单独挡住的；这些帧槽同时被真实调用/其它指针使用，或者读的来源是
   external/indirect 调用后的状态。
-- 结论：在当前 decision B（unknown external/indirect 保持裸读）+ 帧逃逸保守
+- 结论：在当前 decision B（unknown external/indirect 保持寄存器读）+ 帧逃逸保守
   处理下，5,737 接近安全下限；要再降需要显式改策略：
   1. 给 unknown external/indirect 建 opaque post-state 载体（违反 decision B，
      会改变 unknown/边界语义）；
@@ -372,15 +374,15 @@
     bare_reads=33325 useful=3401 dead=29924`；
   - F2 apply 两遍：`rebuilt=4357/1025`，删 `34432/6862` 个字段、
     `123/35` 个形参，dead values `252547/23540`；
-  - 最终裸读 **23,689**（local 22,444 + boundary 1,245），unknown 20，
+  - 最终寄存器读 **23,689**（local 22,444 + boundary 1,245），unknown 20，
     verify ok，IR 指令 1,236,018。
 - 结论：全量 seed 会把接口图扩得太大；F2 的 useful 传播会把大量新载体当成
-  接口环的一部分，删不掉，最终裸读反而从 5,737 涨到 23,689。
+  接口环的一部分，删不掉，最终寄存器读反而从 5,737 涨到 23,689。
   “保守多建 + 后置裁”在没有**选择性**的情况下不成立。
 - 已回退 seed；保留一个真实 bug 修复：F2 apply 在遍历 `oldCall->users()`
   时擦 dropped extract 会造成 use-list UAF（大 shape 下必现），现在先快照
   users，循环外再擦。
-- 回退后基线：5,737 裸读、unknown 21、verify ok；ctest 20/20。
+- 回退后基线：5,737 寄存器读、unknown 21、verify ok；ctest 20/20。
 - 下一步：F1.1 只能**选择性**地把 builder 实际合成的那部分范围喂回 demand
   （clone 上 discovery，只收集 `summary_clobber` 的 `(callee, unit, range)`），
   不能全量 seed。

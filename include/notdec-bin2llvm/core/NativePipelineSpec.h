@@ -104,13 +104,13 @@ struct NativeRegisterEliminationConfig {
   bool NarrowPartialWriteValues = true;
   bool NarrowDeclaredWriteWidth = true;
   bool CollapseZeroExtension = true;
-  // 未被证明的变参槽实参落成调用点裸读而不是 vararg_unknown（默认关，见
+  // 未被证明的变参槽实参落成调用点寄存器读而不是 vararg_unknown（默认关，见
   // NativeRegisterEliminationOptions::UnprovenVarArgBareRead）。
   bool UnprovenVarArgBareRead = true;
-  // 没有返回通道的调用后值落成调用点裸读（见
+  // 没有返回通道的调用后值落成调用点寄存器读（见
   // NativeRegisterEliminationOptions::UncarriedClobberBareRead）。
   bool UncarriedClobberBareRead = true;
-  // 返回槽的值只能来自"无法解析的 clobber"时落裸读，而不是 notdec.unknown
+  // 返回槽的值只能来自"无法解析的 clobber"时落寄存器读，而不是 notdec.unknown
   // （见 NativeRegisterEliminationOptions::ReturnBindingBareRead）。
   bool ReturnBindingBareRead = true;
   bool AbiForAllFunctions = false;

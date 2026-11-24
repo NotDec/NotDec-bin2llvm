@@ -9,7 +9,7 @@ stage0 instcombine 与原型无关。于是把 stage0 之后的模块存成 .bc 
   native-iterate-prototypes.py --elf hexx64.so --workdir /tmp/hexx-iter \
       [--gtirb hexx64.gtirb] [--refresh] [--prototypes a.json b.json ...]
 
-每个原型文件跑一次，输出一行指标（unknown/裸读/占位/指令数/耗时）并追加到
+每个原型文件跑一次，输出一行指标（unknown/寄存器读/占位/指令数/耗时）并追加到
 <workdir>/history.json。--refresh 强制重建快照（换二进制/换解码参数时用）。
 """
 

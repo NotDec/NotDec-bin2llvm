@@ -472,7 +472,7 @@ if (Options.NarrowPartialAccesses) {
    - `llvm-as` + `opt -passes=verify`（LLVM 22）只是底线；
    - 对窄化后的函数，抽 10~20 个站点手工对 asm 检查语义（尤其 `32→8` 的
      `and/test/setcc` 链、返回槽）；
-   - fortune 19/19；hexx64 全量同一输入 A/B（unknown、裸读、clobber、IR 大小、指令数）；
+   - fortune 19/19；hexx64 全量同一输入 A/B（unknown、寄存器读、clobber、IR 大小、指令数）；
    - Bench2 selected 六个 target（`DEBUG.md` §4）看有没有回归；
    - 单测：peephole 的 byte-index/width-narrow 用例扩展；给 B/B' 加形状单测；
      给 `live` 的 noreturn/callee-saved 加回归单测。
@@ -490,7 +490,7 @@ if (Options.NarrowPartialAccesses) {
   （`NarrowPartialAccesses`），先用现有 `valueDemands`/`observedWrites` 做 A+B'，
   跑 2~3 轮；然后删 `liveBeforeBlock` 的 `valueDemand` 读掩码、`computeValueDemands`
   调用、外层 round 循环（§7.1）。验证：unsigned widths 与 facts 对齐（可加 debug 断言：
-  最后一轮的 `EntryDemandMask` 等于按声明宽度算出来的值）；hexx64 unknown/裸读不劣化。
+  最后一轮的 `EntryDemandMask` 等于按声明宽度算出来的值）；hexx64 unknown/寄存器读不劣化。
 - **P4 liveness 审计（B 的前提）**：把 `live` 的上界性质写成可测的东西
   （noreturn/callee-saved/DF/ABI 输出），补单测；再考虑把 B（真改宽度）作为选项打开。
 - **P5 拆分（C）**：只在有非前缀观察位收益时做；输出 `partial_write` 段 + `extract`。
@@ -609,7 +609,7 @@ unknown（死占位，还把 unknown 计数抬高）。现在先沿线性 insert
 | `unknown` 细分 | poison_aggregate_field=5 | poison_aggregate_field=20 | **poison_aggregate_field=0** |
 | 指令数 | 1,129,415 | — | **1,128,543**（−872）|
 | IR 字节 | 86,189,145 | 86,164,903 | **86,161,189**（−28 KB）|
-| 本地裸读 / clobber | 2204 / 8603 | 2204 / 8603 | **2204 / 8603** |
+| 本地寄存器读 / clobber | 2204 / 8603 | 2204 / 8603 | **2204 / 8603** |
 | verify（LLVM 22）| ok | ok | **ok** |
 | ctest | 19/19 | 19/19 | **19/19** |
 | 性能 | 534 s | 549 s | 548 s（噪声范围内）|
@@ -651,7 +651,7 @@ hexx64 触发 57,725 次 / 59,343 个 32 位写（和形态统计的 98.3% 一�
 | 指标 | P0 基线 | 完全消冗余 | 回读转发 |
 |---|---|---|---|
 | 指令数 | 1,128,543 | **1,088,681**（−3.5%）| 1,123,714（−0.4%）|
-| 本地裸读 | 2204 | 2164 | 2204 |
+| 本地寄存器读 | 2204 | 2164 | 2204 |
 | clobber 占位 | 8603 | **8174**（−429）| 8568（−35）|
 | `unknown` | 509 | **555（+46）** | 511（+2）|
 | 其中 `poison_range_extract_source` | 1 | **41（+40）** | 1 |
@@ -710,7 +710,7 @@ P3 之后可直接复用）。
 |---|---|---|---|
 | rewrites | — | 78,454 | 0 |
 | `unknown` | 509 | 511 | 511 |
-| 本地裸读 | 2204 | 2202 | 2204 |
+| 本地寄存器读 | 2204 | 2202 | 2204 |
 | clobber 占位 | 8603 | 8548 | 8603 |
 | 指令数 | 1,128,543 | 1,131,253 | 1,128,543 |
 | `read_entry` 寄存器数（final summary）| 17980 | 17948 | 17980 |
@@ -718,7 +718,7 @@ P3 之后可直接复用）。
 | 时间 | 548 s | 548 s | 551 s |
 | ctest | 19/19 | 19/19 | 19/19 |
 
-fortune：窄化 on 时 `rewrites=375`，unknown 0、裸读 0、clobber 0、facts 与基线完全一致，
+fortune：窄化 on 时 `rewrites=375`，unknown 0、寄存器读 0、clobber 0、facts 与基线完全一致，
 指令数 3519→3593（都是 zext/trunc 胶水）。
 
 ## 结论与卡点
@@ -789,7 +789,7 @@ call-site closure 里按新签名重算 R8 的 segment（保留低位），要�
 
 新增 `narrow_partial_write_values`（默认 true），用来把两类改动对指标的影响分开：
 
-| 配置 | rewrites | unknown | 本地裸读 | clobber | 指令 | 时间 |
+| 配置 | rewrites | unknown | 本地寄存器读 | clobber | 指令 | 时间 |
 |---|---|---|---|---|---|---|
 | 基线（窄化关）| 0 | 509 | 2204 | 8603 | 1,128,543 | 548 s |
 | 窄化 on（读写都窄化）| 79,629 | 511 | 2202 | 8549 | 1,132,012 | 559 s |
@@ -817,8 +817,8 @@ unknown 的**细分原因**把两件事分开了：
 "返回槽消失 → mixed 效果 → 变参槽拒绝 unknown" 这条链。下一步两条路：
 ① 读窄化支持"非低位区间"（需求 [8,32) 时生成 `partial_read(G, off+8, 24)` + shl），
    这样调用点对 R8[8,32) 的读会保留，返回槽不会消失；
-② 让 mixed 效果的 post-call 值退化成裸读而不是 unknown（符合仓库的值表示准则
-   "载体 > 裸读 > unknown"，但要单独评估语义）。
+② 让 mixed 效果的 post-call 值退化成寄存器读而不是 unknown（符合仓库的值表示准则
+   "载体 > 寄存器读 > unknown"，但要单独评估语义）。
 
 ### 试过但否掉：读窄化支持"非低位区间"
 
@@ -832,19 +832,19 @@ R8[8,32) 的读，理论上能让 `FUN_d6cb0` 的 R8 返回槽不消失）。
 |---|---|---|
 | rewrites | 79,629 | 80,011（只多 382）|
 | unknown | 511 | **512**（更差）|
-| 本地裸读 | 2202 | **2225（+23）** |
+| 本地寄存器读 | 2202 | **2225（+23）** |
 | 时间 | 559 s | 582 s |
 
-原因：非低位读在寄存器 range 计划里是新的读事件，SSA 往往解析不掉 → 变成裸读，
+原因：非低位读在寄存器 range 计划里是新的读事件，SSA 往往解析不掉 → 变成寄存器读，
 比它省下来的那点宽度更亏。**否掉**，代码不落地。教训：
 - 读窄化只在"低位区间"（`lo == 0`）有价值；高半段需求本身说明这条读不是宽度问题，
   而是取值位置问题，应该交给 range 计划/拆分（C）而不是窄化。
 
 ### 当前决策（本轮结束状态）
 
-`narrow_partial_accesses` 保持**默认关闭**：默认路径零变化（unknown 509 / 裸读 2204 /
+`narrow_partial_accesses` 保持**默认关闭**：默认路径零变化（unknown 509 / 寄存器读 2204 /
 clobber 8603 / 指令 1,128,543）。打开后 facts 更窄（379 个函数）、clobber −54、
-裸读 −2，但 unknown +2（变参槽 `call_effect_mixed` → `vararg_unknown` 那条链）。
+寄存器读 −2，但 unknown +2（变参槽 `call_effect_mixed` → `vararg_unknown` 那条链）。
 下一轮的目标就是把这条链消掉，然后默认打开、再删 demand 的 seed 路径。
 
 # 决策：宽度窄化默认打开（register-elimination）
@@ -860,7 +860,7 @@ DF（`isAbiBoundaryZeroRegister`）、x87 栈（ST0..ST7 窗口模型）、宽�
 | 指标 | fortune 基线 | fortune 窄化 | memcached 基线 | memcached 窄化 | hexx64 基线 | hexx64 窄化 |
 |---|---|---|---|---|---|---|
 | `unknown` | 0 | 0 | 4 | 4 | 509 | 511 |
-| 本地裸读 | 0 | 0 | 11 | 11 | 2204 | 2202 |
+| 本地寄存器读 | 0 | 0 | 11 | 11 | 2204 | 2202 |
 | clobber 占位 | 0 | 0 | 347 | 347 | 8603 | 8549 |
 | 指令数 | 3519 | 3593 | 56,440 | 58,536 | 1,128,543 | 1,131,470 |
 | IR 字节 | — | — | 4,221,906 | 4,327,946（+2.5%，含地址满宽与 shl/div 修正）| 86,161,189 | 86,430,863（+0.31%）|
@@ -871,7 +871,7 @@ DF（`isAbiBoundaryZeroRegister`）、x87 栈（ST0..ST7 窗口模型）、宽�
 | ctest | 19/19 | 19/19 | — | — | — | — |
 
 fortune 的 facts 与基线完全一致（只是 IR 里多了 zext/trunc 胶水，后续 InstCombine 折掉大部分）。
-memcached 是纯收益：unknown/裸读/clobber 全平，`read_entry` 位宽总量 −19%，IR 小 1.1%。
+memcached 是纯收益：unknown/寄存器读/clobber 全平，`read_entry` 位宽总量 −19%，IR 小 1.1%。
 hexx64：unknown +2（0.4%）、clobber −54、`read_entry` 位总量 −30%、379 个函数的位级
 facts 变窄；那 +2 是上面定位的"`FUN_d6cb0` 的 R8 返回槽消失 → `call_effect_mixed` →
 变参槽拒绝 unknown"链路，属于既有 176 个变参 unknown 模式的一部分，不是窄化本身写错。
@@ -888,8 +888,8 @@ unknown 511 → 331（−180）    clobber 占位 8549 → 10122（+1573）   �
 即 176 个 `poison_call_argument` 全部来自"变参实参依赖 mixed-effect unknown →
 `shouldPoisonUnprovenVarArg` 拒绝 → `vararg_unknown` → poison → unknown"。
 用 clobber 占位换掉是 1:8.7 的坏交易（unknown −180 / clobber +1573），**否掉**。
-按仓库的值表示准则（载体 > 裸读 > unknown），更合适的候选是"mixed 效果的调用后值落成
-裸读"，但它会改变默认的调用效果表示、影响变参类型恢复，需要单独立项评估。
+按仓库的值表示准则（载体 > 寄存器读 > unknown），更合适的候选是"mixed 效果的调用后值落成
+寄存器读"，但它会改变默认的调用效果表示、影响变参类型恢复，需要单独立项评估。
 
 ## §8.3 审计必须先修的一条：地址链满宽（影响已打开默认的窄化）
 
@@ -904,7 +904,7 @@ base/下标、`inttoptr` 的源都不进需求图（plan §4 第 4 条早就记�
 
 实测（默认打开的窄化，加地址 seed 前后）：
 
-| target | rewrites | unknown | 裸读 | read_entry 位总量 | IR 字节 | 时间 |
+| target | rewrites | unknown | 寄存器读 | read_entry 位总量 | IR 字节 | 时间 |
 |---|---|---|---|---|---|---|
 | fortune | 405 → **391** | 0 → 0 | 0 → 0 | — | — | — |
 | memcached | 7,630 → **6,910** | 4 → 4 | 11 → 11 | 1,456 → 1,456 | 4,175,664 → **4,282,765** | 15.0 → 15.3 s |
@@ -935,7 +935,7 @@ base/下标、`inttoptr` 的源都不进需求图（plan §4 第 4 条早就记�
 
 实测（默认开）：
 
-| target | rewrites | unknown | 裸读 | clobber | 时间 |
+| target | rewrites | unknown | 寄存器读 | clobber | 时间 |
 |---|---|---|---|---|---|
 | fortune | 391 → **403**（读 54 / load 30 / 写 319）| 0 → 0 | 0 → 0 | 0 → 0 | — |
 | memcached | 6,910 → **6,131** | 4 → 4 | 11 → 11 | 347 → 347 | 15.3 s |
@@ -949,7 +949,7 @@ rewrites 变多的原因是**两个方向的**：
 - 放：函数内完全没观察、但出口要几位的写（`observed == 0`、`ExitDemand != 0`），
   以前 `target == 0` 直接跳过，现在按出口宽度 `trunc+zext` —— 这是安全的收益
   （出口要的位保留、其余清零），hexx64 上 +3,267 条主要是这类。
-unknown / 裸读 / clobber 三项在三个 target 上都没有变化。
+unknown / 寄存器读 / clobber 三项在三个 target 上都没有变化。
 
 ### §8 清单状态
 
@@ -976,7 +976,7 @@ unknown / 裸读 / clobber 三项在三个 target 上都没有变化。
 
 补齐后（默认开）：
 
-| target | rewrites | unknown | 裸读 | clobber | read_entry 位 |
+| target | rewrites | unknown | 寄存器读 | clobber | read_entry 位 |
 |---|---|---|---|---|---|
 | fortune | 403 → **370**（load 30→9，写 319→307）| 0 | 0 | 0 | — |
 | memcached | 6,131 → **6,138** | 4 | 11 | 347 | 1,456（不变）|
@@ -992,12 +992,12 @@ read_entry 位总量反而更好（5,416 → 5,360）。verify ok、ctest 19/19�
 
 | target | 指标 | 保留局部窄化 | 关掉局部窄化 |
 |---|---|---|---|
-| memcached | unknown / 裸读 / 指令 | 4 / 11 / 58,536 | 4 / 11 / 58,535 |
+| memcached | unknown / 寄存器读 / 指令 | 4 / 11 / 58,536 | 4 / 11 / 58,535 |
 | hexx64 | unknown | 511 | 511 |
-| hexx64 | 本地裸读 / clobber | 2203 / 8641 | 2208 / 8646 |
+| hexx64 | 本地寄存器读 / clobber | 2203 / 8641 | 2208 / 8646 |
 | hexx64 | 指令 / IR 字节 / 时间 | 1,131,470 / 86,430,863 / 551 s | 1,131,527 / 86,450,799 / 548 s |
 
-结论：分析级窄化把 662 条局部窄化里的绝大部分也做掉了，剩下只有 +5 裸读 / +5 clobber /
+结论：分析级窄化把 662 条局部窄化里的绝大部分也做掉了，剩下只有 +5 寄存器读 / +5 clobber /
 20 KB IR 的差别（换来 ~3 s）。**保留**局部 pass（便宜、指标略好），但可以确定
 "局部读窄化"不再是主线：以后如果要简化，删掉它的代价只有这点。
 P2 计划里"把宽度口径统一到 8/16/32/64"的目标由分析级窄化的 `roundedWidth` 承担，
@@ -1017,7 +1017,7 @@ hexx64 同输入 A/B（默认开窄化）：
 |---|---|---|---|
 | rewrites | 0 | 79,737 | 79,737 |
 | `unknown` | 509 | 511 | 511 |
-| 本地裸读 | 2204 | 2203 | **2201** |
+| 本地寄存器读 | 2204 | 2203 | **2201** |
 | clobber 占位 | 8603 | 8641 | **8623** |
 | 指令数 | 1,128,543 | 1,131,470 | **1,128,730**（+187）|
 | IR 字节 | 86,161,189 | 86,430,863 | **86,230,285**（+0.08%）|
@@ -1025,7 +1025,7 @@ hexx64 同输入 A/B（默认开窄化）：
 | verify | ok | ok | ok |
 
 B 的收益来自"写范围真的变小"：range 计划少了一批 [0,32) 段和 zext 胶水。
-fortune / memcached 上 B 与 B' 的 unknown / 裸读 / clobber 完全一致，memcached IR
+fortune / memcached 上 B 与 B' 的 unknown / 寄存器读 / clobber 完全一致，memcached IR
 4,327,946 → 4,324,779（−3 KB），fortune IR 308,456 → 308,456（不变）。
 
 至此写侧也满足用户最初的要求："partial_write 保持/改成声明的真实宽度，IR 自己表达宽度"，
@@ -1064,7 +1064,7 @@ instructions=1,128,733  IR=86,228,702 B  time=554 s  verify=ok
 ```
 
 对比基线（509 / 2204 / 8603 / 1,128,543 / 86,161,189 / 548 s）：
-unknown +2、裸读 −3、clobber +20、指令 +190、IR +0.08%、时间 +1.1%，
+unknown +2、寄存器读 −3、clobber +20、指令 +190、IR +0.08%、时间 +1.1%，
 read_entry 位总量 7,744 → 5,360（−31%）、exit_demand 5,782 → 5,144（−11%）、
 3,800+ 个函数的位级 facts 变窄。
 
@@ -1091,7 +1091,7 @@ read_entry 位总量 7,744 → 5,360（−31%）、exit_demand 5,782 → 5,144�
 |---|---|---|---|
 | zero_extension_collapsed | 0 | 57,725 | — |
 | `unknown` | 510 | 516 | **+6** |
-| 本地裸读 | 2201 | **2158** | −43 |
+| 本地寄存器读 | 2201 | **2158** | −43 |
 | clobber 占位 | 8623 | **8150** | **−473** |
 | 指令数 | 1,128,752 | **1,088,384** | **−40,368（−3.6%）** |
 | IR 字节 | 86,229,078 | **83,187,550** | **−3.0 MB（−3.5%）** |
@@ -1107,14 +1107,14 @@ memcached：collapsed=5,466、unknown 2（与不开 E 相同）、指令 58,533 
 
 ## 决策
 
-E 的收益（−473 clobber、−43 裸读、−3.6% 指令、−3.5% IR、−10% 时间）远大于 6 个
+E 的收益（−473 clobber、−43 寄存器读、−3.6% 指令、−3.5% IR、−10% 时间）远大于 6 个
 "clobber→unknown" 的记账变化，但 unknown 是仓库的头号指标，**暂不默认打开**，
 用 `collapse_zero_extension` opt-in；下一轮把 6 个返回槽的绑定路径补上（让它们
 继续用 clobber 占位而不是 unknown），再默认打开。
 
 ## E 默认打开（`collapse_zero_extension = true`）：六 target 回归
 
-| target | unknown（关 → 开 E）| 裸读 | clobber | 指令 | IR 字节 | collapsed | verify |
+| target | unknown（关 → 开 E）| 寄存器读 | clobber | 指令 | IR 字节 | collapsed | verify |
 |---|---|---|---|---|---|---|---|
 | fortune | 0 → 0 | 0 → 0 | 0 → 0 | 3,593 → 3,694 | — | 333 | ok |
 | memcached | 2 → 2 | 11 → 11 | — | 58,533 → 57,684 | 4,324,779 → 4,259,490 | 5,466 | ok |
@@ -1127,8 +1127,8 @@ E 的收益（−473 clobber、−43 裸读、−3.6% 指令、−3.5% IR、−1
   （6 个函数的 RSI/RAX 返回槽：纯 clobber 图 → 带归因 unknown，值本身都是"调用后的任意值"）；
 - 位级 facts 在 hexx64 上与不开 E **完全一致**（read_entry 5,360 / exit_demand 5,144 /
   return_entry 2,744 / may_non_entry 36,472），说明 E 只影响值的表示和 IR 规模；
-- 收益：hexx64 指令 −3.6%、IR −3.5%、clobber −473、裸读 −43、时间 −10%；
-  lighttpd 指令 −2.4%、IR −2.5%、裸读 −12。
+- 收益：hexx64 指令 −3.6%、IR −3.5%、clobber −473、寄存器读 −43、时间 −10%；
+  lighttpd 指令 −2.4%、IR −2.5%、寄存器读 −12。
 
 因此 E 改为 **默认打开**（`collapse_zero_extension = true`，可关）。
 
@@ -1141,12 +1141,12 @@ local_register_reads=2157  clobber_placeholders=8147
 instructions=1,088,199  IR=83,172,220 B  verify=ok
 ```
 
-对比最初基线（unknown 509 / 裸读 2204 / clobber 8603 / 指令 1,128,543 / IR 86,161,189）：
+对比最初基线（unknown 509 / 寄存器读 2204 / clobber 8603 / 指令 1,128,543 / IR 86,161,189）：
 
 | 指标 | 基线 | 最终默认 | 变化 |
 |---|---|---|---|
 | unknown | 509 | 516 | +7（+6 为 E 的 clobber→unknown 记账，+1 为 P0 之后窄化引入的变参槽）|
-| 本地裸读 | 2204 | 2157 | **−47** |
+| 本地寄存器读 | 2204 | 2157 | **−47** |
 | clobber 占位 | 8603 | **8147** | **−456** |
 | 指令数 | 1,128,543 | **1,088,199** | **−40,344（−3.6%）** |
 | IR 字节 | 86,161,189 | **83,172,220** | **−3.47%** |
@@ -1154,7 +1154,7 @@ instructions=1,088,199  IR=83,172,220 B  verify=ok
 | exit_demand 位总量 | 5782 | 5144 | **−11%** |
 | 时间 | 548 s | 495 s | **−10%** |
 
-fortune/memcached/vsftpd/lighttpd/libuv 的 unknown 与裸读全部持平（fortune 0/0、
+fortune/memcached/vsftpd/lighttpd/libuv 的 unknown 与寄存器读全部持平（fortune 0/0、
 memcached 2/11、vsftpd 0/7、lighttpd 70/195、libuv 8/5），IR 与指令在轻量 target 上
 −0.4%~−2.5%。
 
@@ -1231,26 +1231,26 @@ metadata、旧 load 被摘掉），因此在干净 HEAD 上就是红的。之前
 零 demand"的罕见情形）。要么删掉这套机制和 4 个计数（`partial_demand_*`），要么
 给它换成"按寄存器写观察位 seed"的精确版；现在先留着，单独一轮处理。
 
-# §9 "mixed 调用效果 → 裸读"实验与最终落点（变参槽裸读，2026-11-22）
+# §9 "mixed 调用效果 → 寄存器读"实验与最终落点（变参槽寄存器读，2026-11-22）
 
 原始设想：把调用边界上"mixed 效果"（callee 可能写、也可能保留这几位）的调用后
-值从 `notdec.unknown` 换成裸读，从而消掉 `poison_call_argument` 那 178 个 unknown。
+值从 `notdec.unknown` 换成寄存器读，从而消掉 `poison_call_argument` 那 178 个 unknown。
 
 ## 9.1 三种实现与实测（hexx64 全量，同构建 A/B）
 
-| 变体 | unknown | 裸读(本地) | clobber 占位 | 时间 |
+| 变体 | unknown | 寄存器读(本地) | clobber 占位 | 时间 |
 |---|---|---|---|---|
 | 基线（mixed=unknown） | 516 | 2157 | 8147 | 503 s |
-| A：调用点 eager 裸读 | — | — | — | memcached +15.6%（51,400 条死读） |
-| B：使用点 lazy 裸读 | **336** | 2171 | **9232（+1085）** | 510 s |
-| C：变参槽裸读（最终） | **338** | 2319 | **8147（不变）** | 513 s |
+| A：调用点 eager 寄存器读 | — | — | — | memcached +15.6%（51,400 条死读） |
+| B：使用点 lazy 寄存器读 | **336** | 2171 | **9232（+1085）** | 510 s |
+| C：变参槽寄存器读（最终） | **338** | 2319 | **8147（不变）** | 513 s |
 
 两个被否掉的变体、原因：
 
-- **A（eager：每个 mixed (call, range) 都在调用点造裸读）**：memcached 上造了
-  51,400 条裸读，绝大多数没人用，最后被 DCE 掉，但编译时间 13.6s→15.7s（+15.6%），
+- **A（eager：每个 mixed (call, range) 都在调用点造寄存器读）**：memcached 上造了
+  51,400 条寄存器读，绝大多数没人用，最后被 DCE 掉，但编译时间 13.6s→15.7s（+15.6%），
   超过 10% 的红线。
-- **B（lazy：在真正需要值的地方补裸读）**：确实消掉 180 个 unknown，但请求值的位置
+- **B（lazy：在真正需要值的地方补寄存器读）**：确实消掉 180 个 unknown，但请求值的位置
   在 **CFG 汇合点**，汇合点要建 phi 就必须向各前驱要值，于是前驱的调用点被拖出一堆
   `summary_clobber` 占位：clobber 8147→9232（+1085）。这是 1:6 的坏交易（与之前
   被否的 1:8.7 同类）。
@@ -1261,9 +1261,9 @@ metadata、旧 load 被摘掉），因此在干净 HEAD 上就是红的。之前
 
 问题真正的落点在 `shouldPoisonUnprovenVarArg` 拒绝的那个**实参值**上：
 `vararg_unknown → poison → unknown` 的往返只为了给"依赖 unknown 占位的变参槽"
-一个占位。这里换成**调用点裸读**：`load @REG` / `partial_read.i64.iN(@REG, 0)`
+一个占位。这里换成**调用点寄存器读**：`load @REG` / `partial_read.i64.iN(@REG, 0)`
 （`!notdec.register.summary_ssa.vararg_read` 标记），保留寄存器/位段/位置，
-既不毒化也不丢信息（寄存器值表示准则：载体 > 裸读 > unknown）。
+既不毒化也不丢信息（寄存器值表示准则：载体 > 寄存器读 > unknown）。
 
 配套的关键一点：`collectAccesses` 跳过带 `vararg_read` 标记的读——它是**既定
 表示**，不是待解析的缺口。不跳过的话，清理遍会把它解析回上一个调用点的
@@ -1271,7 +1271,7 @@ metadata、旧 load 被摘掉），因此在干净 HEAD 上就是红的。之前
 
 ## 9.3 验证
 
-| target | unknown（前→后） | 裸读（前→后） | clobber | 时间 | verify |
+| target | unknown（前→后） | 寄存器读（前→后） | clobber | 时间 | verify |
 |---|---|---|---|---|---|
 | hexx64 | 516 → **338**（−178） | 2157 → 2319 | 8147 → 8147 | 503 → 513 s（+2%） | ok |
 | lighttpd | 70 → **40**（−30） | 195 → 223 | 810 → 810 | — | ok |
@@ -1285,7 +1285,7 @@ metadata、旧 load 被摘掉），因此在干净 HEAD 上就是红的。之前
 - 指令数 1,088,199 → 1,088,200（持平）；`llvm-as` + `opt -passes=verify` 通过；
   ctest 19/19。
 
-结论：**变参槽裸读默认打开**（`unproven_vararg_bare_read = true`，保留开关做 A/B）。
+结论：**变参槽寄存器读默认打开**（`unproven_vararg_bare_read = true`，保留开关做 A/B）。
 
 ## 9.4 顺带修：pcode 侧"掩码用 + 宽用共用一个整寄存器读"没有拆分
 
@@ -1295,12 +1295,12 @@ metadata、旧 load 被摘掉），因此在干净 HEAD 上就是红的。之前
 要求"掩码那次读收窄、宽用保持整读"两个独立读。改成按使用者拆：只替换掩码用的
 operand，宽用继续用整读；全部使用者都是掩码时才删整读。
 
-## §9.5 残留 clobber 占位 → 裸读（2026-11-23）
+## §9.5 残留 clobber 占位 → 寄存器读（2026-11-23）
 
 §9.1 的教训是"别在 builder 里换调用边界的表示"，但**重写之后还活着的**
 `summary_clobber` 占位是另一回事：它声称"这是某调用返回槽的值、重写会来解析"，
 重写后还活着说明这个调用根本没有通道（或解析失败）——兑现不了的承诺。按 §8
-（Arch2.md）的优先级"载体 > 裸读 > 占位"，把它就地换成同（寄存器, 位段）的裸读。
+（Arch2.md）的优先级"载体 > 寄存器读 > 占位"，把它就地换成同（寄存器, 位段）的寄存器读。
 
 实现放在 `NativeRegisterFinalCleanup`（新增
 `replaceResidualClobberPlaceholders`），不是 builder：
@@ -1313,7 +1313,7 @@ operand，宽用继续用整读；全部使用者都是掩码时才删整读。
 
 实测（默认配置）：
 
-| target | clobber | 本地裸读 | boundary 裸读 | unknown | 时间 | verify |
+| target | clobber | 本地寄存器读 | boundary 寄存器读 | unknown | 时间 | verify |
 |---|---|---|---|---|---|---|
 | hexx64 | 8147 → **270** | 2319 → 9589 | 222 → 761 | 338（不变） | 508 s（不变） | ok |
 | memcached | 367 → **31** | 12 → 268 | 12 → 91 | 1（不变） | — | ok |

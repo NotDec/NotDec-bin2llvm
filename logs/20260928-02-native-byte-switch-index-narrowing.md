@@ -83,7 +83,7 @@ GCC 出处：`gcc/tree-switch-conversion.cc` 聚跳转表 → `gcc/stmt.cc:expan
   必须原样跳过）；
 - 端到端：5 目标 `llvm-as` + `opt -passes=verify`；`ctest` 12/12；
 - 效果：`buffer_free`/`FUN_26313`/`configparser` 的 RDX `exit_demand` 应消失；
-  `return_binding_uses_clobber_value` / unknown / 裸读 与 after8 基线、after11 对照；
+  `return_binding_uses_clobber_value` / unknown / 寄存器读 与 after8 基线、after11 对照；
 - 性能：lighttpd 全量耗时同档（共享机器，同负载下比）。
 
 ## 4. 风险与不做的事
@@ -262,7 +262,7 @@ lighttpd（`--all-confirmed --skip-runtime --register-ssa-summary`，1m17s）：
 到这里 §1 的目标（`buffer_free` 不该有额外返回值）达成：RDX（§5 死标志位）、RSI（§6 观察宽度）、
 RCX（§7 掩码）三路都清掉了。
 
-## 8. `entry_range_rejected` 的 unknown 退回裸读（commit 4）
+## 8. `entry_range_rejected` 的 unknown 退回寄存器读（commit 4）
 
 ### 8.1 一个具体的 unknown
 
@@ -286,12 +286,12 @@ ABI 返回值必须保守产生）→ 找到 push 进去的值 = 入口 RCX → 
 
 也就是两个判断打架：一边说"这是编译器随手压的垃圾，不算读"，另一边说"这个垃圾顺着
 返回值流出去了，得给它一个值"。事实层面它就是入口的 RCX，按表示准则
-（载体 > 裸读 > unknown）应该给裸读，而不是 unknown。
+（载体 > 寄存器读 > unknown）应该给寄存器读，而不是 unknown。
 
 ### 8.2 改动
 
 `NativeRegisterSummarySSA.cpp` 的 `entryRangeInput`：闸门拒绝时不再返回 nullptr
-（那会让 phi 兜底物化成 unknown），而是继续走下面的裸读路径（`entryRegisterLoad` /
+（那会让 phi 兜底物化成 unknown），而是继续走下面的寄存器读路径（`entryRegisterLoad` /
 `entryPartialRead`），只记一个新计数 `EntryRangeRejectedReads`。"不向调用点要这几位、
 不建形参"这个需求侧决定保持不变。两处相关注释同步（1912、3173 附近）。
 
@@ -302,8 +302,8 @@ ABI 返回值必须保守产生）→ 找到 push 进去的值 = 入口 RCX → 
 | `notdec.unknown` 调用 | 51 | **35**（16 个 `entry_range_rejected` 全消失） |
 | local_register_reads | 205 | 224 |
 | boundary_register_reads | 19 | 20 |
-| entry 裸读 | 101 | 104 |
-| range_entry 裸读 | 123 | 140 |
+| entry 寄存器读 | 101 | 104 |
+| range_entry 寄存器读 | 123 | 140 |
 
 剩下的 35 个 unknown 全是 `return_binding_uses_clobber_value`（返回值绑到了"调用破坏
 占位"上），属于另一类，下一步再看。
@@ -311,5 +311,5 @@ ABI 返回值必须保守产生）→ 找到 push 进去的值 = 入口 RCX → 
 `ctest` 12/12；lighttpd 产物 `llvm-as` + `opt -passes=verify` OK。
 
 单测更新了 5 个断言：它们原本用"不残留 partial_read"当作"值已经被载体收掉"的代理，
-现在改成断言真正关心的结果——原读（特定 offset）被折算掉、没被写过的位保留成入口裸读
+现在改成断言真正关心的结果——原读（特定 offset）被折算掉、没被写过的位保留成入口寄存器读
 （x87 那条改成"最多一次 @ST1 读"）。

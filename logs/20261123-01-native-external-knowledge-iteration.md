@@ -18,7 +18,7 @@
 |---|---|---|
 | P1 | noreturn 知识：内置表补 `_Unwind_Resume`/`__cxa_throw`/`_ZSt20__throw_*` 等；并把 noreturn 沿调用图在 **final summary 之前** 传播到不动点 | 完成 |
 | P2 | 纯跳板识别：`函数体 = 单条 tail call + ret`、目标为声明 → 跳板的返回槽复制到目标 | 完成 |
-| P3 | 返回槽的取值只能来自无法解析的 clobber 时落裸读（`return_binding_bare_read`，默认开） | 完成 |
+| P3 | 返回槽的取值只能来自无法解析的 clobber 时落寄存器读（`return_binding_bare_read`，默认开） | 完成 |
 
 ## 关键发现
 
@@ -45,8 +45,8 @@
 | `call_arg_rewrite_missing_binding` | 19 | 19 |
 | `call_effect_mixed` | 2 | 2 |
 | `range_return_rewrite_missing_value` | 1 | 1 |
-| 本地裸读 | 9,589 | **9,045** |
-| boundary 裸读 | 761 | 744 |
+| 本地寄存器读 | 9,589 | **9,045** |
+| boundary 寄存器读 | 761 | 744 |
 | clobber 占位 | 270 | **241** |
 | 指令数 | 1,088,067 | 1,077,794 |
 | IR 字节 | 83,241,863 | 82,287,969 |
@@ -60,11 +60,11 @@
 - memcached 指标不变（unknown 1 / local 268 / boundary 91 / clobber 31）；fortune
   x86-64 回归门通过；`ctest` 19/19。
 
-## P3：返回绑定落裸读（`return_binding_bare_read`）
+## P3：返回绑定落寄存器读（`return_binding_bare_read`）
 
 `collectFunctionReturnValues` 在"返回槽的值是纯 clobber 图"时原本造
 `notdec.unknown`（reason=`return_binding_uses_clobber_value`）。按表示准则
-（载体 > 裸读 > unknown），改成在该返回点读寄存器槽的位段（`load @REG` /
+（载体 > 寄存器读 > unknown），改成在该返回点读寄存器槽的位段（`load @REG` /
 `notdec.partial_read.iFULL.iW(@REG, off)`，带
 `!notdec.register.summary_ssa.call_effect_read reason=return_binding_clobber`）。
 选项 `return_binding_bare_read` 默认 true，配置键同名。
@@ -73,18 +73,18 @@
 |---|---|---|
 | unknown 总数 | 246 | **22** |
 | `return_binding_uses_clobber_value` | 224 | **0** |
-| 本地裸读 | 9,045 | 9,230 |
-| boundary 裸读 | 744 | 783 |
+| 本地寄存器读 | 9,045 | 9,230 |
+| boundary 寄存器读 | 744 | 783 |
 | 指令数 | 1,077,794 | 1,077,794 |
 
-残留总量（unknown + 本地裸读 + boundary 裸读）两者都等于 10,035——这是纯表示替换：
-把 224 个"丢掉寄存器/位段/位置"的 unknown 换成可后续提升的裸读。语义上这些位本来
-就是"出口处的寄存器值"，裸读保留了它，后续可以由 ReturnEntryMask 的入口形参闭合
+残留总量（unknown + 本地寄存器读 + boundary 寄存器读）两者都等于 10,035——这是纯表示替换：
+把 224 个"丢掉寄存器/位段/位置"的 unknown 换成可后续提升的寄存器读。语义上这些位本来
+就是"出口处的寄存器值"，寄存器读保留了它，后续可以由 ReturnEntryMask 的入口形参闭合
 （待做项）把它们提成形参。
 
 ## 后续
 
-- 入口形参闭合：P3 换出来的裸读是 `ReturnEntryMask`（出口要交回、入口只能来自形参的位）
+- 入口形参闭合：P3 换出来的寄存器读是 `ReturnEntryMask`（出口要交回、入口只能来自形参的位）
   的典型场景，下一步按 Arch2.md 第 13 节把它们提升成入口形参，才能真正减少残留总量。
 - 跳板还可以更进一步：选函数时判定（`jmp` 目标在 `.plt` + 槽对齐/填充）后直接不生成
   函数体、用 alias 承接地址；当前实现是 IR 层“签名与目标一致”，已经能消掉这两类 unknown。

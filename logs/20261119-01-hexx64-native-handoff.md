@@ -204,7 +204,7 @@ override 文件里定义同名同签名的函数体即可；产物挂 `!notdec.o
    别在它上面花时间（要消掉只能放开"非导出函数也允许透传返回槽"，和 S4 冲突）。
 3. ~~**P2：工程化"提升-观察-调 override"循环**~~ —— **已完成**（2026-11-19）：
    `--metrics-json` 输出 unknown（按 reason/function/callee）、ABI 未定义位、
-   poison、裸寄存器读、模块规模、verify；`scripts/native-metrics-matrix.sh`
+   poison、寄存器读、模块规模、verify；`scripts/native-metrics-matrix.sh`
    一条命令跑配置矩阵并打印对比表。`external_prototypes` 里解析不到的寄存器名
    仍然静默退化，warn 还没加。
 4. **P3：小类**：`call_arg_rewrite_missing_binding`（栈参数绑定，19 个调用点，

@@ -19,7 +19,7 @@
   不用 poison/undef），但挂 `!notdec.abi_undefined` 标记 + `reason=abi_undefined_bits`，
   审计/指标把它从 unknown 里分出来。
 - [x] **P2 指标工程化**：`--metrics-json`（unknown 按 reason/function/callee、
-  ABI 未定义位、裸寄存器读、poison、模块规模、verify）+ `scripts/native-metrics-matrix.sh`。
+  ABI 未定义位、寄存器读、poison、模块规模、verify）+ `scripts/native-metrics-matrix.sh`。
 - [x] **P3 纠正错误方向**：交接文档 §5.2 已把"用 `returns` 声明补高位"标为被否
   方案，说明 qfree pin 那 66 个 unknown 是造值换来的；给出正确做法（P1）与判据。
   §7"被否方向"也补了这一条。
@@ -82,7 +82,7 @@
 
 - `--metrics-json <path>`：模块规模、unknown（calls/sources、by_reason、
   sources_by_reason、by_function、by_callee）、abi_undefined（calls、by_callee）、
-  poison 操作数指令数、裸寄存器读（local/boundary/partial_write/clobber）、
+  poison 操作数指令数、寄存器读（local/boundary/partial_write/clobber）、
   verify 结果、pipeline stage 列表。
 - `scripts/native-metrics-matrix.sh`：`<label>\t<config|->` 矩阵 → 每个配置一份
   `.ll` + `.json`，最后打印对比表。DEBUG.md 第 2.2 节写了用法。

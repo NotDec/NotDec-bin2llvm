@@ -286,7 +286,7 @@ struct RangeReturnHelper {
 
 // 第一遍 builder 在 shape 还没最终确定时产生的调用后状态占位。签名重写
 // 之后这些占位可能已经能由最终 shape 解析（返回槽里有这个 unit/range），
-// 需要在 cleanup 把它们换成真实返回值，而不是落成裸读。
+// 需要在 cleanup 把它们换成真实返回值，而不是落成寄存器读。
 struct ClobberPlaceholder {
   llvm::WeakVH Placeholder;
   llvm::GlobalVariable *Global = nullptr;
@@ -1469,7 +1469,7 @@ private:
   llvm::Value *callRangeValue(llvm::CallBase &call,
                               const RegisterRangeKey &range);
 
-  // 没有返回通道的调用后值：落成裸读（寄存器值表示准则：载体 > 裸读 > 占位）。
+  // 没有返回通道的调用后值：落成寄存器读（寄存器值表示准则：载体 > 寄存器读 > 占位）。
   // 返回值仍登记在调用后状态占位的键上，签名重写若最终把它收进返回槽仍能替换。
   llvm::Value *uncarriedCallBareRead(llvm::Instruction &insertBefore,
                                      const RegisterRangeKey &range,

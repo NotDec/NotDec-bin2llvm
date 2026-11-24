@@ -478,7 +478,7 @@ llvm::Value *FunctionBuilder::assembleRangeReadIfDominating(
       if (entryFallback &&
           (segment == nullptr || segment->getType() != rangeType(range) ||
            !valueDominatesUse(segment, before, domTree))) {
-        // 新准则（Arch2.md §13）：range 状态答不上来时退到函数入口值（裸读），
+        // 新准则（Arch2.md §13）：range 状态答不上来时退到函数入口值（寄存器读），
         // 不要直接落 unknown。入口闸门仍然生效（判为填充/junk 的位拿不到值）。
         segment = resolve(entryRangeInput(*before->getParent(), range));
       }

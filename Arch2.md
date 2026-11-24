@@ -200,21 +200,21 @@ ELF 机器码
 
 ## 8. 寄存器值的表示准则
 
-寄存器消除中，裸寄存器读（`load @REG` / `notdec.partial_read`）与 `notdec.unknown.*` 都应尽量减少；在尚未完全消除时，遵循三条硬性准则：
+寄存器消除中，寄存器读（`load @REG` / `notdec.partial_read`）与 `notdec.unknown.*` 都应尽量减少；在尚未完全消除时，遵循三条硬性准则：
 
-1. **值来源优先级：载体 > 裸读 > `notdec.unknown`**
+1. **值来源优先级：载体 > 寄存器读 > `notdec.unknown`**
    - **载体**（入口形参 / 返回槽 / 调用点实参）是正常数据流；
-   - **裸读**保留了"哪个寄存器、哪几位、在何处读取"，后续阶段仍可将其提升为载体；
+   - **寄存器读**保留了"哪个寄存器、哪几位、在何处读取"，后续阶段仍可将其提升为载体；
    - **`notdec.unknown.*`** 彻底丢失来源身份，只能依赖 `!notdec.unknown.source` 人工排查。
-   - 因此未知的寄存器值宁可先退化为裸读，也不要过早落成 unknown；终态目标是两者都不出现（裸读仅允许留在接口不可改边界和不透明调用出口）。
+   - 因此未知的寄存器值宁可先退化为寄存器读，也不要过早落成 unknown；终态目标是两者都不出现（寄存器读仅允许留在接口不可改边界和不透明调用出口）。
 
 2. **禁用 `poison` / `undef` / `freeze(poison)` 表示未知**
    - LLVM 允许将 `poison` 细化为任意具体值（如 `freeze(poison)` 会被 InstCombine 折叠为 0），会静默篡改语义并丢失归因。凡表示"寄存器值未知"一律使用 `notdec.unknown.*` + `!notdec.unknown.source`。
 
 3. **边界两侧的位必须闭合（双向需求）**
    - **返回侧收窄**：返回槽只覆盖 `ExitDemand ∩ MayNonEntry`；callee 从未改写过的位直接由调用者调用前值保留，不塞入返回槽。
-   - **入口侧闭合**：返回槽中"某些路径上仍为入口值"的位（`ReturnEntryMask = ExitDemand ∩ MayEntry ∩ MayNonEntry`）必须并入入口形参（`paramMask = ReadEntryMask | ReturnEntryMask`），否则函数体在未写路径上只能裸读寄存器（适用于接口可改的内部通用寄存器；浮点返回与变参函数暂不扩展）。
-   - **调用点侧闭合**：若只扩入口形参而不要求调用点提供对应位，会把函数内裸读转嫁成调用点 unknown。因此在 `applyBackwardCallDemand` 中同步将 callee 入口需要的位（`ReadEntry | (ReturnEntryMask ∩ live)`）加回调用点的 live 需求；跨函数需求传播也随之成为**双向单调 worklist 不动点**（caller → callee 传 `ExitDemand`，callee → caller 传入口/透传需求），保证载体在调用边界两侧闭合。
+   - **入口侧闭合**：返回槽中"某些路径上仍为入口值"的位（`ReturnEntryMask = ExitDemand ∩ MayEntry ∩ MayNonEntry`）必须并入入口形参（`paramMask = ReadEntryMask | ReturnEntryMask`），否则函数体在未写路径上只能寄存器读（适用于接口可改的内部通用寄存器；浮点返回与变参函数暂不扩展）。
+   - **调用点侧闭合**：若只扩入口形参而不要求调用点提供对应位，会把函数内寄存器读转嫁成调用点 unknown。因此在 `applyBackwardCallDemand` 中同步将 callee 入口需要的位（`ReadEntry | (ReturnEntryMask ∩ live)`）加回调用点的 live 需求；跨函数需求传播也随之成为**双向单调 worklist 不动点**（caller → callee 传 `ExitDemand`，callee → caller 传入口/透传需求），保证载体在调用边界两侧闭合。
 
 ## 9. 已知边界与押后项
 
@@ -225,22 +225,22 @@ ELF 机器码
 ## 10. 接口先建载体、后裁剪（2026-11）
 
 寄存器接口的旧逻辑在建形状时就用需求/有用性决定“要不要载体”，没被需求图看到的
-调用后读只能落成裸读；裸读又不在接口里，后置裁剪无法处理，形成“前端留裸读、
+调用后读只能落成寄存器读；寄存器读又不在接口里，后置裁剪无法处理，形成“前端留寄存器读、
 后端剪不到”的倒置。现在改成 carrier-first：
 
 1. **前端只建载体**：对 internal callee，调用后任意读到的 GPR 位段都建载体。
    `MayNonEntry=0` 用 caller 的 pre-call 值；`MayNonEntry=1` 建 callee 返回槽；
    `MayNonEntry=1 && MayEntry=1` 同时建入口形参；unknown external/indirect
-   调用后的非 ABI 状态仍保持裸读。`summary_clobber` 占位在签名重写后按最终
-   shape 用 `extractReturnRange` 解析，解析不了才落裸读。
+   调用后的非 ABI 状态仍保持寄存器读。`summary_clobber` 占位在签名重写后按最终
+   shape 用 `extractReturnRange` 解析，解析不了才落寄存器读。
 2. **后置 interface-pruning stage**：在 register-elimination 之后（以及
    final-cleanup 之后再跑一遍）做 value-level `useful`/`fed`。`useful` 从真实
    sink 反向可达；`fed` 从真实来源正向传播。只删 `!useful` 的返回字段/形参，
    **类型级删除**，不填 0、不造 unknown；字段的 `extractvalue` 还有用户、或
    形参还有 use 时保守保留。
 3. `native_frame.keep` 标记的帧槽按“可能被回调观察”当逃逸 sink，不删其保存值。
-4. 效果（hexx64 全量）：裸读 10,013 → 5,796，unknown 22 → 21，verify 通过。
-   剩余主要是 external/indirect 的 post-call 裸读（决策边界）和 keep 保护的
+4. 效果（hexx64 全量）：寄存器读 10,013 → 5,796，unknown 22 → 21，verify 通过。
+   剩余主要是 external/indirect 的 post-call 寄存器读（决策边界）和 keep 保护的
    帧槽保存值；再往下需要单独讨论 unknown external 的 post-state 载体或帧槽
    liveness。
 

@@ -620,7 +620,7 @@ bool isUnknownValueCall(const llvm::Value *value) {
   return callee != nullptr && callee->getName().starts_with("notdec.unknown.");
 }
 
-// 裸寄存器读：`load @REG` 或 `notdec.partial_read.*(@REG, off)`。
+// 寄存器读：`load @REG` 或 `notdec.partial_read.*(@REG, off)`。
 bool isRegisterBareRead(const llvm::Value *value, llvm::StringRef unitName) {
   if (const auto *load = llvm::dyn_cast_or_null<llvm::LoadInst>(value)) {
     const auto *global =

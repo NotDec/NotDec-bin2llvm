@@ -25,7 +25,7 @@
 
 寄存器消除后产物要满足（`AGENTS.md` 硬性准则）：
 
-1. **载体（入口形参 / 返回槽 / 调用点实参） > 裸寄存器读 > `notdec.unknown`**；
+1. **载体（入口形参 / 返回槽 / 调用点实参） > 寄存器读 > `notdec.unknown`**；
    禁用 poison/undef/`freeze(poison)`；边界两侧的位要闭合（callee 返回槽里"可能还是
    入口值"的位必须有 callee 入口形参承载；形参要的位必须在每个调用点答得出来）。
 2. 每个函数有统一的"是否遵守 ABI"判定（`!notdec.abi` 标记 + `--abi-for-all-functions`
@@ -110,7 +110,7 @@
 ### P4 重开"转交需求"（CallInputMask）
 
 `27b3671`/`§20` 实现过并回退：把"函数自己既不读也不返回、只是把入口值交给下一个调用"
-的位（`CallInputNeeds ∩ EntryDemand`）并进形参判据。当时裸读确实降了
+的位（`CallInputNeeds ∩ EntryDemand`）并进形参判据。当时寄存器读确实降了
 （lighttpd local 117→55），但 unknown 爆炸（26→1124，`call_effect_mixed` 1036），
 因为 `CallInputMask` 里的"callee 真读的入口位"含大量只为重建 partial write 才读的位
 （`array_get_element_klen` 多出 RCX/R8 形参）。P3 修完后可重开复量。
@@ -131,7 +131,7 @@ store 在另一个块里、调用点还没绑上。与本轮的寄存器通道�
 ### 保留不动的部分（符合准则，不要再当问题修）
 
 - 变参寄存器保存区（tmux 147 个入口读实参）和 callee-saved 寄存器（lighttpd 3、wolfssl 2）
-  的入口读：形参化无意义 / 不在参数寄存器集合，属于"裸读 > unknown"的允许项。
+  的入口读：形参化无意义 / 不在参数寄存器集合，属于"寄存器读 > unknown"的允许项。
 - `fdevent_waitpid` 这类"出口值只来自外部调用"的寄存器：本身该是 unknown，
   只是不该为它建返回槽（P2）。
 
@@ -202,7 +202,7 @@ L=/sn640/NotDec/llvm-22.1.0.obj/bin; $L/llvm-as x.ll -o x.bc && $L/opt -passes=v
 3. `ExitDemand` 只并集从不回收，早期迭代的过近似会永久留在签名里（P1 要查）。
 4. `--abi-for-all-functions` 会改变审计口径（所有函数都算 boundary，local 按定义为 0），
    不要跨模式比较 local/boundary。
-5. 表示准则：禁止 poison/undef/freeze；寄存器未知值优先裸读；`notdec.unknown.*` 必须带
+5. 表示准则：禁止 poison/undef/freeze；寄存器未知值优先寄存器读；`notdec.unknown.*` 必须带
    `!notdec.unknown.source` 归因。
 6. 单测里"内部函数"要显式用 `InternalLinkage`，否则默认 `ExternalLinkage` 会按 ABI 处理
    （本轮改了两个原有单测，见 `tests/native_register_summary_ssa_test.cpp`）。

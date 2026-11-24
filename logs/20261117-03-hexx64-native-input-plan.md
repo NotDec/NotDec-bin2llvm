@@ -12,7 +12,7 @@
 - [x] P1 跑 ddisasm 并评估效果：函数/块/指令覆盖、eh_frame 可信度、异常 FDE。
 - [x] P2 全量 discovery + `--all-confirmed` lowering + LLVM 22 `llvm-as` / `opt -passes=verify` 冒烟。
 - [ ] P3 定位并修复 3 个 `missing a native block` 被整函数跳过的样本（先拿到来源块）。
-- [ ] P4 统计并收敛间接调用（discovery 2403 unresolved indirect call）与 `notdec.unknown`/裸寄存器读。
+- [ ] P4 统计并收敛间接调用（discovery 2403 unresolved indirect call）与 `notdec.unknown`/寄存器读。
 - [ ] P5 处理假 FDE / `ud2` 填充带来的假函数与 `_start` 垃圾 IR（确认这些是否应该被确认）。
 - [ ] P6 每个修复按相同条件对比 fortune x86_64/i386 用例，保持不回退。
 
@@ -381,7 +381,7 @@ icmp ult → br                                   ; 第二遍解析读以后整�
 `FunctionBuilder::rewritePartialWrites()` 开头先扫一遍函数里还剩的
 `notdec.partial_read`，收集它们对应的寄存器 global；写侧要下毒时，如果目标
 寄存器还在这个集合里就跳过（把决定推迟到读解析完的下一遍；如果一直解析不掉，
-就保留原值/裸读，而不是 poison）。
+就保留原值/寄存器读，而不是 poison）。
 
 定位手段：在 `rewriteUndemandedRegisterStoreOperands` 的替换点临时加
 `NOTDEC_TRACE_POISON=<函数名>` 的 stderr 打印（打出被下毒的指令和 operand），
@@ -606,7 +606,7 @@ InstCombine/SimplifyCFG 当死代码删掉了。
   `enqueue(operand(0), fullMaskFor(...))`：condition 决定选哪个值，结果被使用就
   必须完整。
 - `rewriteUndemandedRegisterStoreOperands` 里，`select` 的 condition 子树**保留
-  原样、不按零 demand 下毒**：最坏退化成裸寄存器读，符合“载体 > 裸读 > unknown”。
+  原样、不按零 demand 下毒**：最坏退化成寄存器读，符合“载体 > 寄存器读 > unknown”。
 - 新增单测 `testPartialDemandKeepsSelectCondition`（去掉任一修复都会失败：
   “partial demand replaced the select condition with poison”）。
 

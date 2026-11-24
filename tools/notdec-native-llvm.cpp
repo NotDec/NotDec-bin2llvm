@@ -68,7 +68,7 @@ struct CliOptions {
   std::string OutputPath;
   std::string SummaryJsonPath;
   std::string RegisterSSAWarningPath;
-  // 机器可读的指标输出（unknown/ABI 未定义位/裸读/poison/规模/verify）。
+  // 机器可读的指标输出（unknown/ABI 未定义位/寄存器读/poison/规模/verify）。
   std::string MetricsJsonPath;
   // 改变 module 的配置全部走 --config；CLI 只负责输入、输出、诊断。
   std::string ConfigPath;

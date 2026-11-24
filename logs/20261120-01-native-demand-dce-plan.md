@@ -20,7 +20,7 @@
 
 1. 两层定点**是对的**（结构上消除了"寄存器写 = 满宽 seed"这个放大器），在
    hexx64 上指标小幅改善：**unknown 515 → 514**，指令数 1,131,043 → 1,129,415，
-   IR 86.27 → 86.19 MB，本地裸读 2213 → 2204，clobber 占位 8628 → 8603，
+   IR 86.27 → 86.19 MB，本地寄存器读 2213 → 2204，clobber 占位 8628 → 8603，
    LLVM 22 verify ok，fortune 19/19。
 2. **R10/R11/R8 的需求链不是 liveness 假需求**：它们是"setcc 只写低字节 + 整
    寄存器读 + 返回值把高位垃圾带出去"的真实 IR 数据流。`FUN_dd270` 的
@@ -89,7 +89,7 @@ Native register write observations: dead=62032 live=400223 RAX:98128 ...
 - pipeline 配置新增 `register-elimination.value_dce`（默认 false）。
 
 **为什么默认关**：拿 fortune 做实验（172 个死写、清 164 个值、删 104 条指令），
-`register-elimination` 之后的 IR 出现新的 callee-saved 入口裸读、`FUN_4db0` 的
+`register-elimination` 之后的 IR 出现新的 callee-saved 入口寄存器读、`FUN_4db0` 的
 返回类型从 `void` 变成 `i64`（多出 RBP 返回槽）。排查出第一个根因是：
 
 - `applyBackwardCallDemand` 对 noreturn callee 直接 `live.clear(); return;`，
@@ -121,7 +121,7 @@ if (effect.NoReturn) { live.clear(); return; }   // 入口需求也被跳过了
 | `unknown.calls` | 515 | **514** | −1 |
 | 指令数 | 1,131,043 | **1,129,415** | −1,628 |
 | IR 大小 | 86,266,787 B | **86,189,341 B** | −77 KB |
-| 本地裸读 | 2213 | 2204 | −9 |
+| 本地寄存器读 | 2213 | 2204 | −9 |
 | clobber 占位 | 8628 | 8603 | −25 |
 | `abi_undefined.calls` | 0 | 0 | — |
 | verify（LLVM 22） | ok | ok | — |
@@ -198,7 +198,7 @@ ReadEntryMask/EntryDemandMask 注释。
 - 单测 `testRegisterValueDceClearsDeadWriteAndPrunesChain`。
 
 理由：把“观察位为 0 的写”的**值换成常量 0** 是在凭空造值，和
-`Arch2.md` 的表示准则冲突（寄存器值未知只能落载体/裸读/`notdec.unknown`，不能用常量
+`Arch2.md` 的表示准则冲突（寄存器值未知只能落载体/寄存器读/`notdec.unknown`，不能用常量
 或 undef/poison 冒充）。观察位本身是“签名要不要这几位”的输入，不是“这个值可以删”的
 证明；即使要删，也只能删整条不可观察的链，不能留下一个“值 = 0”的假写。
 
@@ -208,7 +208,7 @@ ReadEntryMask/EntryDemandMask 注释。
 - 需求两层定点（P1）与需求图 warning（`reportDemandOrigins`）；
 - 宽度窄化用的 observed bits（`observedValueMask`）。
 
-hexx64 验证：删除前后指标完全一致（unknown 22、本地裸读 9230、boundary 783、
+hexx64 验证：删除前后指标完全一致（unknown 22、本地寄存器读 9230、boundary 783、
 clobber 241），因为该变换此前默认关。
 
 后续：分析部分与“真实观察者（real-need）”方案结合——判据从“寄存器位需求”换成

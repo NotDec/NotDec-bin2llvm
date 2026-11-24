@@ -939,7 +939,7 @@ void addIndirectCallsiteShapes(
       // （LocalDefinition），要么是入口透传（ForwardedEntry）。两者都没有时，
       // 寄存器里只是调用者对 caller-saved 寄存器的残留，把 6 个 ABI 入参寄存器
       // 全当实参只会在调用点凭空造出 5 个 unknown（lighttpd plugins_call_init
-      // 那类，最后以裸读形式保留，见 entryRangeInput 的闸门）。所以无证据就不加形参。
+      // 那类，最后以寄存器读形式保留，见 entryRangeInput 的闸门）。所以无证据就不加形参。
       return;
     }
     for (const NativeRegisterCallInputSlot &input : inputIt->second) {

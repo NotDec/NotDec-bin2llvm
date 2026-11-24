@@ -214,7 +214,7 @@ llvm::Value *FunctionBuilder::uncarriedCallBareRead(
       return nullptr;
     }
     if (isX87StackRegisterName(unit->Name)) {
-      // x87 是窗口模型（栈顶搬移），裸读没有"空槽"语义，保持占位路径。
+      // x87 是窗口模型（栈顶搬移），寄存器读没有"空槽"语义，保持占位路径。
       return nullptr;
     }
     if (isAbiBoundaryZeroRegister(unit->Name)) {

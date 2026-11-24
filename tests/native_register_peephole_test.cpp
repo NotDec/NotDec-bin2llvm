@@ -512,7 +512,7 @@ bool testBranchPartialReadUsesNarrowRangePhi() {
 
   return expect(summary.LoadsReplaced >= 1,
                 "branch partial read was not replaced") &&
-         // 原读（offset 0）必须被折进 range phi；没被写过的位保留成入口裸读。
+         // 原读（offset 0）必须被折进 range phi；没被写过的位保留成入口寄存器读。
          expect(rewritten == nullptr ||
                     countPartialReadCalls(*rewritten, rax, 0, 32) == 0,
                 "branch partial read helper call remained") &&
@@ -689,7 +689,7 @@ bool testLoopPartialWriteUsesNarrowRangePhi() {
 
   return expect(summary.LoadsReplaced >= 2,
                 "loop partial reads were not replaced") &&
-         // 原读（offset 0）必须被折进 range phi；没被写过的位保留成入口裸读。
+         // 原读（offset 0）必须被折进 range phi；没被写过的位保留成入口寄存器读。
          expect(countPartialReadCalls(*function, rax, 0, 32) == 0,
                 "loop partial read helper call remained") &&
          expect(!hasPartialWriteCall(*function),

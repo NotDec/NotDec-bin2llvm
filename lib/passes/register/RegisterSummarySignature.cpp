@@ -339,7 +339,7 @@ llvm::MDNode *Analyzer::registerSummaryNode(llvm::LLVMContext &context,
                                                         maskToHex(exitMask)));
     }
     // 双向位：返回槽要交回、但有些路径上还是入口值的位。出口靠返回槽，入口必须
-    // 靠形参，否则按位 SSA 只能裸读寄存器 global（Arch2.md 第 13 节）。
+    // 靠形参，否则按位 SSA 只能寄存器读 global（Arch2.md 第 13 节）。
     llvm::APInt returnEntryMask =
         intersectBitMasks({exitMask, cell.MayEntry, cell.MayNonEntry});
     if (returnEntryMask.getBitWidth() != 0 && !returnEntryMask.isZero()) {

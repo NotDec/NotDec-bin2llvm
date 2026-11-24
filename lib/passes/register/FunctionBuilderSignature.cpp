@@ -184,8 +184,8 @@ llvm::Value *FunctionBuilder::entryRangeInput(llvm::BasicBlock &block,
     if (!rangeMayComeFromEntry(range)) {
       // 闸门拒绝：summary 说这些位不可能还来自入口（例如编译器为对齐压栈的
       // 那个值，汇总侧特意没把它记成入口读）。拒绝只表示"不向调用点要这几位、
-      // 不建形参"，值本身仍然要给出——退回裸读（partial_read/load），保留
-      // 寄存器/位/位置，比 notdec.unknown 好（寄存器值表示准则：载体 > 裸读 >
+      // 不建形参"，值本身仍然要给出——退回寄存器读（partial_read/load），保留
+      // 寄存器/位/位置，比 notdec.unknown 好（寄存器值表示准则：载体 > 寄存器读 >
       // unknown）。所以这里只记数，不返回 nullptr。
       ++Summary.EntryRangeRejectedReads;
     }
@@ -399,7 +399,7 @@ void FunctionBuilder::collectSignatureCallArgs(bool stackSlotsOnly) {
           llvm::Value *value = resolve(readSlotValueBefore(*call, slot));
           if (value == nullptr || value->getType() != slotType(slot)) {
             // 新准则（Arch2.md 第 13 节）：range 状态答不上来时退到函数入口值
-            // （裸读），不要直接落 unknown。裸读保留了"哪个寄存器、哪几位"，
+            // （寄存器读），不要直接落 unknown。寄存器读保留了"哪个寄存器、哪几位"，
             // 后续还能提成形参/实参；入口闸门仍生效（填充/junk 位不在此列）。
             value =
                 resolve(readSlotValueBefore(*call, slot, /*entryFallback=*/true));
@@ -1230,7 +1230,7 @@ llvm::Value *FunctionBuilder::callRangeValue(llvm::CallBase &call,
     }
 
     // 没有返回通道（!carried）：接口里没有这个寄存器的值，占位永远解析不出来，
-    // 只会留成 clobber 残留。按寄存器值的表示准则，这里落成裸读（"调用后这一刻
+    // 只会留成 clobber 残留。按寄存器值的表示准则，这里落成寄存器读（"调用后这一刻
     // 寄存器里是什么"），并照旧登记在调用后状态占位的键上——签名重写若最终把
     // 这个 unit 收进返回槽，仍能按同一个键替换成真实返回值。
     llvm::CallInst *value = builder.CreateCall(
@@ -1372,8 +1372,8 @@ llvm::MDNode *FunctionBuilder::callRangeValueNode(const RegisterRangeKey &range,
   }
 
 
-// 返回槽的值只能来自"无法解析的 clobber"时，落成裸读：读该寄存器槽的位段，
-// 保留寄存器/位段/位置信息（表示准则：载体 > 裸读 > unknown）。
+// 返回槽的值只能来自"无法解析的 clobber"时，落成寄存器读：读该寄存器槽的位段，
+// 保留寄存器/位段/位置信息（表示准则：载体 > 寄存器读 > unknown）。
 llvm::Value *returnBindingBareReadHelper(llvm::Module &module,
                                          llvm::Instruction &before,
                                          const NativeSignatureSlot &slot,

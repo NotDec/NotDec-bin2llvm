@@ -1021,9 +1021,9 @@ namespace {
 
 // 变参槽里"未被证明"的实参：原来走 vararg_unknown → poison → unknown 的往返
 // （内部 callee 再由 final cleanup 兜底成 attributed unknown）。这里优先落成
-// 调用点裸读（partial_read / load @REG）：它保留"哪个寄存器、哪几位、在哪"，
-// 既不毒化也不丢信息（寄存器值表示准则：载体 > 裸读 > unknown）。栈槽、x87、
-// 非整数槽做不到裸读，回落到原路径。
+// 调用点寄存器读（partial_read / load @REG）：它保留"哪个寄存器、哪几位、在哪"，
+// 既不毒化也不丢信息（寄存器值表示准则：载体 > 寄存器读 > unknown）。栈槽、x87、
+// 非整数槽做不到寄存器读，回落到原路径。
 llvm::Value *unprovenVarArgBareReadHelper(llvm::Module &module,
                                     llvm::IRBuilder<> &builder,
                                     const CallArgStoreBinding &binding,
