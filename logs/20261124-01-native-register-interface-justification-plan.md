@@ -384,3 +384,47 @@
 - 下一步：F1.1 只能**选择性**地把 builder 实际合成的那部分范围喂回 demand
   （clone 上 discovery，只收集 `summary_clobber` 的 `(callee, unit, range)`），
   不能全量 seed。
+
+#### 为什么全量 seed 下“大量载体从 sink 反向可达”
+
+不是所有新增字段都直接连着 sink，而是 F2 的 useful 分析对**整块返回 struct**的
+使用是粗粒度的，全量 seed 把 struct 变大后，这个粗粒度被放大：
+
+1. `processCallResult`（InterfacePruning.cpp）对 internal callee 的
+   **整个返回值被使用**时，直接：
+   ```cpp
+   for (unsigned index = 0; index < returnFieldCount(*callee); ++index)
+     markReturn(callee, index);
+   ```
+   一个 `store {..} %call`、`phi {..}`、整块当实参/返回，就会把该 callee 的
+   **全部**返回字段标成 useful。
+2. `markReturnField` 沿 `insertvalue`/`phi`/`select` 找到 ret 里的值；遇到
+   internal call 时按同一 field 递归 `markReturn`。所以一个字段的 sink 可以沿
+   “整块转发”跳到下一个 callee 的全部字段。
+3. `markParam` 在形参 useful 时，把**所有调用点**对应实参标 useful；mixed 位的
+   入口形参又由返回槽的入口值触发。调用点实参可能是另一个 call 的整块结果，
+   再回到第 1 条，形成 caller↔callee 的环。
+4. sink 本身不少：external 函数的所有返回字段、逃逸/keep store、条件分支、
+   external/indirect 调用实参、resume。全量 seed 让每个 internal callee 的
+   struct 都有约 10–16 个字段，且 builder 经常把返回 struct 整块 store/phi/
+   转发；于是一个 sink 能点亮一个很大的连通分量，递归/互递归再把分量闭合成环。
+
+数据上：
+
+| | 基线 | 全量 seed |
+|---|---:|---:|
+| return fields | 7,479 | 58,210 |
+| useful returns | 3,590 | 8,409 |
+| useful bare reads | 911 | 3,401 |
+| pre-F2 bare reads | 11,037 | 33,325 |
+| final bare reads | 5,737 | 23,689 |
+| F2 apply skipped functions | 205 | 335 |
+
+F2 的 apply 还有两条保守规则放大了这个效应：被裁字段的 `extractvalue` 还有
+用户时保留该字段；调用点整块使用返回值时整个函数跳过重建。全量 seed 让整块
+使用/转发变多，skipped 从 205 涨到 335。
+
+所以不是 `!useful` 判据错了，而是“整块使用 ⇒ 所有字段 useful”在超大 struct
+上把接口图连成了大分量。要全量 seed 可行，需要把整块使用做成 field-sensitive
+（沿 store/phi/insertvalue 传播字段 mask），否则只能做**选择性** seed，让
+struct 保持小。
