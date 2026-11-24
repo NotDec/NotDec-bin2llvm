@@ -222,14 +222,37 @@ ELF 机器码
 - 外部 libm `long double` 原型（`sqrtl`/`round`）、`complex long double` 返回及多 `long double` 结构体返回押后。
 - 栈参数绑定（将调用前压栈参数还原为 call 实参）仍在持续收口。
 
-## 10. 未知寄存器传递，先保守建为参数和返回值，后用单独pass裁剪
+## 10. 寄存器接口：按 Demand 建返回槽，入口形参按共享成本保留，后置按真 sink 裁剪
 
-一开始分析可能信息不足，一开始保守一些也不错。为什么当前clobber会变成裸读，能不能直接变成正常的返回值？我觉得要不直接让这些额外的clobber寄存器，全都变成正常的返回值算了，愿意一路透传就让它透传吧。然后后面再单独搞个Pass分析这种纯透传但是没有用到的参数，单独消除。接口激进：全建通道（参数/返回值），后面剪。比如说，只要 clobber的寄存器后面可能会透传或者怎么用的话，就给它弄成返回值，如果有的路径来自于入口处的寄存器值的话，也给它弄出一个参数。
+早期想法是"接口激进：先把 clobber 都建成返回槽/入口形参，再单独 pass 裁剪"。
+2026-11-25 的实测否定了这个方向：
 
-1. **寄存器消除Pass保守地多创建参数和返回值**：比如对 internal callee，调用后读到的寄存器很可能建返回值。
-   `MayNonEntry=0` 用 caller 的 pre-call 值；`MayNonEntry=1` 建 callee 返回槽；
-   `MayNonEntry=1 && MayEntry=1` 同时建入口形参；unknown external/indirect
-   调用后的非 ABI 状态仍保持寄存器读。
-2. **后置 interface-pruning stage**：在 register-elimination 之后（以及
-   final-cleanup 之后再跑一遍）做 value-level `useful`/`fed`。`useful` 从真实
-   sink 反向可达；`fed` 从真实来源正向传播。只删 `!useful` 的返回字段/形参，
+- 全量 `MayNonEntry` seed 会把返回 struct 撑大，aggregate 整块转发让 useful 分析
+  把接口图连成大分量；hexx64 寄存器读 5,737 → 23,689。
+- 从 clone 里"发现残读再注入入口形参"没有 feed 检查；hexx64 5,719 → 22,057，
+  unknown 21 → 6,165，fortune 回归失败。
+- 事后把已有形参 demote 成 callee 内部读也是负优化：调用点的入口读通常被多个
+  调用点共享，demote 新增 callee 读却删不掉共享读；hexx64 5,719 → 7,449。
+
+因此当前规则是：
+
+1. **返回槽按 Demand 建**：只建 `ExitDemand ∩ MayNonEntry`；`MayNonEntry=0`
+   用 caller 的 pre-call 值；`MayNonEntry=1 && MayEntry=1` 的透传位并入入口
+   形参。不建"所有写过的位"的返回槽。
+2. **入口形参按 `ReadEntry` 建，不做无来源的扩张**：形参的价值在于让 caller
+   算一次、多个调用点共享；没有真实来源时 callee 自己读寄存器是等价的，甚至
+   更好（不会把 unknown 摊到每个调用点）。selective entry-param 已回退。
+3. **interface-pruning 只裁发明通道**：
+   - sink 只认 ABI 输出槽（外部可见定义）、ABI 实参、逃逸内存 store、
+     branch/switch、resume；外部可见定义的发明返回字段不是 sink；
+   - address-taken 仍保守整块当 sink（间接 callee 不可解析）；
+   - stage 内部 scalarize → analyze → 删死值 → apply 迭代到定点，不再在
+     pipeline 里硬编码两次。
+4. **边界保持寄存器读**：unknown external/indirect 调用后的非 ABI post-state
+   是信息缺失边界。剩余读的大头是调用前的窄寄存器读（caller 为 callee 形参
+   准备的 clobber 状态），不是接口裁剪能消除的。
+5. 效果（hexx64）：5,719 → 5,166 读，unknown 21 → 21，verify ok，ctest 20/20。
+   字段级 channel 重写经测量收益 <0.5%（返回 struct 的 call 里只有 0.3–0.5%
+   有整块用户），不做。
+
+设计记录与失败实验见 `logs/20261124-02-native-register-interface-review.md`。

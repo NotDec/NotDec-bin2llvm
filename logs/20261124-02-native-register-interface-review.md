@@ -450,3 +450,25 @@ aggregate；要拆还是得自己写同样的字段分析。它只是把 channel
   `before_call`/`before_call_path` 2,190；`after_call` 868。也就是说剩余大头
   是**调用前的窄寄存器读**（caller 为 callee 形参准备的值），不是 post-call
   clobber。事后 demote 这些形参是负优化，见上一节。
+
+### 2026-11-25 字段级 channel 重写的收益评估（结论：不做）
+
+原计划把 `Justifier` 改成字段级 mask/chanel 图。先量了 aggregate 整块使用的规模：
+
+- register-elimination 输出（F2 输入）：27,571 个返回 struct 的 call，只有
+  **130 个（0.5%）** 有非 `extractvalue` 的整块用户；
+- 最终 IR：24,016 个返回 struct 的 call，只有 **69 个（0.3%）** 有整块用户。
+
+`scalarizeAggregateExtracts` 已经把绝大多数整块 phi/select/insert 折成逐字段
+extract；剩下的 0.3–0.5% 不足以支撑一次字段级 channel 图重写。F2 的
+`apply skipped=793` 主要是 address-taken / 非 direct call 用户，不是整块使用。
+因此保留 value-level useful，只做两件有收益的事：ABI-only sink + 迭代定点；
+`fed` 已删除，不再参与决策。
+
+### 2026-11-25 全量确认
+
+- hexx64 全量（二进制输入，tool 内部生成 GTIRB）：
+  - 寄存器读 **5,166**（local 4,715 + boundary 451），unknown **21**，
+    `llvm-as` + `opt -passes=verify` 通过，IR 1,052,397 指令；
+  - 与 stage0 快照起跑的结果一致（5,166 / 21）。
+- ctest 20/20（含 fortune x86_64/i386）。
