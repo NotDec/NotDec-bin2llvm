@@ -123,9 +123,9 @@ struct NativeRegisterEliminationConfig {
 };
 
 struct NativeInterfacePruningConfig {
-  bool Enable = false;
+  bool Enable = true;
   bool RemoveReturns = true;
-  bool RemoveParams = false;
+  bool RemoveParams = true;
   bool Report = true;
 };
 

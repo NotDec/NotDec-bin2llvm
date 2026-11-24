@@ -194,6 +194,21 @@ if (BUILD_TESTING)
       native_ir_override_test
   )
 
+  add_executable(native_interface_pruning_test
+    tests/native_interface_pruning_test.cpp
+  )
+
+  target_link_libraries(native_interface_pruning_test
+    PRIVATE
+      notdec-bin2llvm-core
+  )
+
+  add_test(
+    NAME notdec.native_interface_pruning
+    COMMAND
+      native_interface_pruning_test
+  )
+
   add_executable(native_register_summary_test
     tests/native_register_summary_test.cpp
   )

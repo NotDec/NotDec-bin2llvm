@@ -221,3 +221,27 @@ ELF 机器码
 - 未知外部返回推断仍依赖保守启发式：调用后同时读 `XMM0` 和 `ST0` 的 `long double` 外部函数可能误选 `XMM0`（更精确的返回侧后向数据流分析押后）。
 - 外部 libm `long double` 原型（`sqrtl`/`round`）、`complex long double` 返回及多 `long double` 结构体返回押后。
 - 栈参数绑定（将调用前压栈参数还原为 call 实参）仍在持续收口。
+
+## 10. 接口先建载体、后裁剪（2026-11）
+
+寄存器接口的旧逻辑在建形状时就用需求/有用性决定“要不要载体”，没被需求图看到的
+调用后读只能落成裸读；裸读又不在接口里，后置裁剪无法处理，形成“前端留裸读、
+后端剪不到”的倒置。现在改成 carrier-first：
+
+1. **前端只建载体**：对 internal callee，调用后任意读到的 GPR 位段都建载体。
+   `MayNonEntry=0` 用 caller 的 pre-call 值；`MayNonEntry=1` 建 callee 返回槽；
+   `MayNonEntry=1 && MayEntry=1` 同时建入口形参；unknown external/indirect
+   调用后的非 ABI 状态仍保持裸读。`summary_clobber` 占位在签名重写后按最终
+   shape 用 `extractReturnRange` 解析，解析不了才落裸读。
+2. **后置 interface-pruning stage**：在 register-elimination 之后（以及
+   final-cleanup 之后再跑一遍）做 value-level `useful`/`fed`。`useful` 从真实
+   sink 反向可达；`fed` 从真实来源正向传播。只删 `!useful` 的返回字段/形参，
+   **类型级删除**，不填 0、不造 unknown；字段的 `extractvalue` 还有用户、或
+   形参还有 use 时保守保留。
+3. `native_frame.keep` 标记的帧槽按“可能被回调观察”当逃逸 sink，不删其保存值。
+4. 效果（hexx64 全量）：裸读 10,013 → 5,796，unknown 22 → 21，verify 通过。
+   剩余主要是 external/indirect 的 post-call 裸读（决策边界）和 keep 保护的
+   帧槽保存值；再往下需要单独讨论 unknown external 的 post-state 载体或帧槽
+   liveness。
+
+设计记录见 `logs/20261124-01-native-register-interface-justification-plan.md`。

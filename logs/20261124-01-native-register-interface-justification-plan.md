@@ -154,7 +154,9 @@
 - 调用点：重建实参列表；`extractvalue`/`insertvalue` 下标重映射；直接调用
   replacement function。
 - 不产生 0；死链交给 InstCombine/DCE/DSE/`eraseDeadRegisterReads`。
-- 只跑一次；不重跑 register-elimination。
+- 默认跑两遍同一个 stage：第一遍在 register-elimination 之后，第二遍在
+  final-cleanup 之后（清掉死链后能再裁掉一批字段/形参）；两遍都是类型级删除，
+  不重跑 register-elimination。
 
 ### 验收
 
@@ -285,3 +287,29 @@
   19/19 单测、默认配置下 fortune 回归通过（stage 默认关）。
 - 待办：F2 形参类型级删除；被保留字段的死链删除/迭代；默认开启前的 fortune
   配置回归。
+
+### 2026-11-24 F2 收口：返回 + 形参类型级删除，默认开启
+
+- apply 合并返回字段/形参：
+  - 返回 struct 去掉 `!useful` 字段（全删光 → void）；字段的 `extractvalue`
+    还有用户时保守保留，不造 0/unknown。
+  - 形参只删 `!useful` 且 `use_empty` 的（有死 use 的先保留，避免造值）；
+    调用点实参、函数/调用属性、函数类型一起重建。
+- 默认 pipeline 跑两遍 `interface-pruning`：register-elimination 之后、
+  final-cleanup 之后；两遍都只做类型级删除，不重跑 register-elimination。
+- hexx64 全量（默认配置）：
+  - 第一遍：`rebuilt=2128 return_fields_removed=2449 params_removed=79 skipped=205`
+  - 第二遍：`rebuilt=311 return_fields_removed=442 params_removed=47 skipped=104`
+  - 裸读 **10,013 → 5,796**（local 5,345 + boundary 451，−42.1%）；
+    unknown **21**（基线 22，不升反降 1）；IR 指令 1,058,118；
+    `llvm-as` + `opt -passes=verify` 通过。
+- fortune（手动启用两遍 F2）：裸读 23 → 20，unknown 0 → 0，verify 通过；
+  默认 fixture 回归（不含 F2 stage）通过。
+- 新增 `notdec.native_interface_pruning` 单测；ctest 20/20。
+- 剩余与目标差距：
+  - 5,796 里 external/indirect 的 post-call 裸读约 3,448（决策 B 的边界），
+    其余是 entry/boundary 和 keep 保护的帧槽保存值；
+  - <2000 需要重新讨论 unknown external 的 post-state 载体或帧槽 liveness，
+    不是继续裁接口能到的；
+  - F2 仍保守保留“有用户 extract 的字段”和“有死 use 的形参”，下一步要么
+    做死链删除，要么接受这部分。

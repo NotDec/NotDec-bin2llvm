@@ -947,7 +947,6 @@ NativeInterfacePruningResult analyzeNativeInterface(
 NativeInterfacePruningApplySummary applyNativeInterfacePruning(
     llvm::Module &module, const NativeInterfacePruningResult &result,
     bool removeReturnFields, bool removeParams) {
-  (void)removeParams; // 形参类型级删除在下一阶段接入；本版只改返回类型。
   NativeInterfacePruningApplySummary summary;
   std::vector<llvm::Function *> functions;
   for (llvm::Function &function : module) {
@@ -962,31 +961,42 @@ NativeInterfacePruningApplySummary applyNativeInterfacePruning(
         isInterfacePruningExternallyVisible(*function)) {
       continue;
     }
-    auto dropIt = result.DroppedReturns.find(function->getName().str());
-    if (!removeReturnFields || dropIt == result.DroppedReturns.end() ||
-        dropIt->second.empty()) {
-      continue;
-    }
+    const std::string name = function->getName().str();
     llvm::Type *oldReturn = function->getReturnType();
-    if (oldReturn->isVoidTy()) {
-      continue;
-    }
     auto *oldStruct = llvm::dyn_cast<llvm::StructType>(oldReturn);
     const unsigned fieldCount =
-        oldStruct == nullptr ? 1 : oldStruct->getNumElements();
-    std::set<unsigned> dropped;
-    for (unsigned index : dropIt->second) {
-      if (index < fieldCount) {
-        dropped.insert(index);
+        oldStruct != nullptr ? oldStruct->getNumElements()
+                             : (oldReturn->isVoidTy() ? 0 : 1);
+    std::set<unsigned> droppedReturns;
+    if (removeReturnFields) {
+      auto it = result.DroppedReturns.find(name);
+      if (it != result.DroppedReturns.end()) {
+        for (unsigned index : it->second) {
+          if (index < fieldCount) {
+            droppedReturns.insert(index);
+          }
+        }
       }
     }
-    if (dropped.empty()) {
+    std::vector<unsigned> droppedParams;
+    if (removeParams) {
+      auto it = result.UnusedParams.find(name);
+      if (it != result.UnusedParams.end()) {
+        for (unsigned index : it->second) {
+          if (index < function->arg_size() &&
+              function->getArg(index)->use_empty()) {
+            droppedParams.push_back(index);
+          }
+        }
+      }
+    }
+    if (droppedReturns.empty() && droppedParams.empty()) {
       continue;
     }
-    // 保守校验：调用点只能通过 extractvalue 使用返回 struct；整块使用
-    // 返回值的调用点说明字段可能被观察，跳过该函数。
+    // 调用点校验：只改 direct call；返回 struct 只能被单层 extractvalue 使用；
+    // 被裁字段的 extract 如果还有用户，保守保留该字段（不造 0/unknown）。
     bool callable = true;
-    std::set<unsigned> usedDroppedFields;
+    std::set<unsigned> usedDroppedReturns;
     for (llvm::User *user : function->users()) {
       auto *call = llvm::dyn_cast<llvm::CallBase>(user);
       if (call == nullptr || call->getCalledFunction() != function ||
@@ -996,24 +1006,28 @@ NativeInterfacePruningApplySummary applyNativeInterfacePruning(
         callable = false;
         break;
       }
-      if (oldStruct == nullptr) {
-        if (!call->use_empty()) {
-          callable = false;
-          break;
-        }
-        continue;
+      if (call->arg_size() != function->arg_size()) {
+        callable = false;
+        break;
       }
-      for (llvm::User *callUser : call->users()) {
-        auto *extract = llvm::dyn_cast<llvm::ExtractValueInst>(callUser);
-        if (extract == nullptr || extract->getNumIndices() != 1) {
-          callable = false;
-          break;
-        }
-        // 被裁字段如果还有用户，说明它在当前 IR 里仍被使用；不造 unknown，
-        // 保守保留这个字段（死链交给后续 DCE）。
-        if (dropped.count(extract->getIndices().front()) != 0 &&
-            !extract->use_empty()) {
-          usedDroppedFields.insert(extract->getIndices().front());
+      if (!droppedReturns.empty()) {
+        if (oldStruct == nullptr) {
+          if (!call->use_empty()) {
+            callable = false;
+            break;
+          }
+        } else {
+          for (llvm::User *callUser : call->users()) {
+            auto *extract = llvm::dyn_cast<llvm::ExtractValueInst>(callUser);
+            if (extract == nullptr || extract->getNumIndices() != 1) {
+              callable = false;
+              break;
+            }
+            unsigned index = extract->getIndices().front();
+            if (droppedReturns.count(index) != 0 && !extract->use_empty()) {
+              usedDroppedReturns.insert(index);
+            }
+          }
         }
       }
       if (!callable) {
@@ -1024,37 +1038,53 @@ NativeInterfacePruningApplySummary applyNativeInterfacePruning(
       ++summary.SkippedFunctions;
       continue;
     }
-    for (unsigned index : usedDroppedFields) {
-      dropped.erase(index);
+    for (unsigned index : usedDroppedReturns) {
+      droppedReturns.erase(index);
     }
-    if (dropped.empty()) {
+    if (droppedReturns.empty() && droppedParams.empty()) {
       continue;
     }
-    std::vector<unsigned> kept;
-    std::vector<llvm::Type *> keptTypes;
-    for (unsigned index = 0; index < fieldCount; ++index) {
-      if (dropped.count(index) != 0) {
+    std::vector<unsigned> keptReturns;
+    std::vector<llvm::Type *> keptReturnTypes;
+    llvm::Type *newReturn = oldReturn;
+    bool changeReturn = !droppedReturns.empty();
+    if (changeReturn) {
+      for (unsigned index = 0; index < fieldCount; ++index) {
+        if (droppedReturns.count(index) != 0) {
+          continue;
+        }
+        keptReturns.push_back(index);
+        keptReturnTypes.push_back(oldStruct == nullptr
+                                      ? oldReturn
+                                      : oldStruct->getElementType(index));
+      }
+      if (keptReturns.empty()) {
+        newReturn = llvm::Type::getVoidTy(context);
+      } else if (keptReturns.size() == 1) {
+        newReturn = keptReturnTypes.front();
+      } else {
+        newReturn = llvm::StructType::get(context, keptReturnTypes);
+      }
+      if (newReturn == oldReturn) {
+        changeReturn = false;
+      }
+    }
+    std::vector<unsigned> keptParams;
+    std::vector<llvm::Type *> newParamTypes;
+    for (unsigned index = 0; index < function->arg_size(); ++index) {
+      if (std::find(droppedParams.begin(), droppedParams.end(), index) !=
+          droppedParams.end()) {
         continue;
       }
-      kept.push_back(index);
-      keptTypes.push_back(oldStruct == nullptr
-                              ? oldReturn
-                              : oldStruct->getElementType(index));
+      keptParams.push_back(index);
+      newParamTypes.push_back(function->getArg(index)->getType());
     }
-    llvm::Type *newReturn = nullptr;
-    if (kept.empty()) {
-      newReturn = llvm::Type::getVoidTy(context);
-    } else if (kept.size() == 1) {
-      newReturn = keptTypes.front();
-    } else {
-      newReturn = llvm::StructType::get(context, keptTypes);
-    }
-    if (newReturn == oldReturn) {
+    const bool changeParams = keptParams.size() != function->arg_size();
+    if (!changeReturn && !changeParams) {
       continue;
     }
     llvm::FunctionType *newType = llvm::FunctionType::get(
-        newReturn, function->getFunctionType()->params(),
-        function->isVarArg());
+        newReturn, newParamTypes, function->isVarArg());
     llvm::Function *newFunction = createReplacementFunction(*function, *newType);
     if (function->hasPersonalityFn()) {
       newFunction->setPersonalityFn(function->getPersonalityFn());
@@ -1068,42 +1098,52 @@ NativeInterfacePruningApplySummary applyNativeInterfacePruning(
     }
     newFunction->setDSOLocal(function->isDSOLocal());
     newFunction->setAlignment(function->getAlign());
+    if (changeParams) {
+      llvm::AttributeList oldAttrs = function->getAttributes();
+      llvm::SmallVector<llvm::AttributeSet, 8> paramAttrs;
+      for (unsigned oldIndex : keptParams) {
+        paramAttrs.push_back(oldAttrs.getParamAttrs(oldIndex));
+      }
+      newFunction->setAttributes(llvm::AttributeList::get(
+          context, oldAttrs.getFnAttrs(), oldAttrs.getRetAttrs(),
+          paramAttrs));
+    }
     newFunction->splice(newFunction->begin(), function);
-    for (unsigned index = 0; index < function->arg_size(); ++index) {
-      function->getArg(index)->replaceAllUsesWith(
-          newFunction->getArg(index));
+    for (size_t newIndex = 0; newIndex < keptParams.size(); ++newIndex) {
+      function->getArg(keptParams[newIndex])
+          ->replaceAllUsesWith(newFunction->getArg(newIndex));
     }
-    // 重写 ret。
-    for (llvm::BasicBlock &block : *newFunction) {
-      auto *ret = llvm::dyn_cast<llvm::ReturnInst>(block.getTerminator());
-      if (ret == nullptr || ret->getReturnValue() == nullptr) {
-        continue;
-      }
-      llvm::IRBuilder<> builder(ret);
-      llvm::Value *oldValue = ret->getReturnValue();
-      std::vector<llvm::Value *> values;
-      for (unsigned index : kept) {
-        values.push_back(oldStruct == nullptr
-                             ? oldValue
-                             : builder.CreateExtractValue(
-                                   oldValue, {index}, "iface.ret"));
-      }
-      if (newReturn->isVoidTy()) {
-        builder.CreateRetVoid();
-      } else if (kept.size() == 1) {
-        builder.CreateRet(values.front());
-      } else {
-        llvm::Value *aggregate = llvm::Constant::getNullValue(newReturn);
-        for (size_t position = 0; position < values.size(); ++position) {
-          aggregate = builder.CreateInsertValue(
-              aggregate, values[position],
-              {static_cast<unsigned>(position)}, "iface.ret");
+    if (changeReturn) {
+      for (llvm::BasicBlock &block : *newFunction) {
+        auto *ret = llvm::dyn_cast<llvm::ReturnInst>(block.getTerminator());
+        if (ret == nullptr || ret->getReturnValue() == nullptr) {
+          continue;
         }
-        builder.CreateRet(aggregate);
+        llvm::IRBuilder<> builder(ret);
+        llvm::Value *oldValue = ret->getReturnValue();
+        std::vector<llvm::Value *> values;
+        for (unsigned index : keptReturns) {
+          values.push_back(oldStruct == nullptr
+                               ? oldValue
+                               : builder.CreateExtractValue(
+                                     oldValue, {index}, "iface.ret"));
+        }
+        if (newReturn->isVoidTy()) {
+          builder.CreateRetVoid();
+        } else if (keptReturns.size() == 1) {
+          builder.CreateRet(values.front());
+        } else {
+          llvm::Value *aggregate = llvm::Constant::getNullValue(newReturn);
+          for (size_t position = 0; position < values.size(); ++position) {
+            aggregate = builder.CreateInsertValue(
+                aggregate, values[position],
+                {static_cast<unsigned>(position)}, "iface.ret");
+          }
+          builder.CreateRet(aggregate);
+        }
+        ret->eraseFromParent();
       }
-      ret->eraseFromParent();
     }
-    // 重写调用点。
     std::vector<llvm::CallBase *> calls;
     for (llvm::User *user : function->users()) {
       if (auto *call = llvm::dyn_cast<llvm::CallBase>(user)) {
@@ -1111,8 +1151,11 @@ NativeInterfacePruningApplySummary applyNativeInterfacePruning(
       }
     }
     for (llvm::CallBase *oldCall : calls) {
+      llvm::SmallVector<llvm::Value *, 8> arguments;
+      for (unsigned oldIndex : keptParams) {
+        arguments.push_back(oldCall->getArgOperand(oldIndex));
+      }
       llvm::IRBuilder<> builder(oldCall);
-      llvm::SmallVector<llvm::Value *, 8> arguments(oldCall->args());
       llvm::CallBase *newCall = nullptr;
       if (auto *invoke = llvm::dyn_cast<llvm::InvokeInst>(oldCall)) {
         newCall = builder.CreateInvoke(newFunction, invoke->getNormalDest(),
@@ -1126,38 +1169,45 @@ NativeInterfacePruningApplySummary applyNativeInterfacePruning(
           newCallInst->setTailCallKind(oldCallInst->getTailCallKind());
         }
       }
-      newCall->setAttributes(oldCall->getAttributes());
+      llvm::AttributeList oldAttrs = oldCall->getAttributes();
+      llvm::SmallVector<llvm::AttributeSet, 8> callParamAttrs;
+      for (unsigned oldIndex : keptParams) {
+        callParamAttrs.push_back(oldAttrs.getParamAttrs(oldIndex));
+      }
+      newCall->setAttributes(llvm::AttributeList::get(
+          context, oldAttrs.getFnAttrs(), oldAttrs.getRetAttrs(),
+          callParamAttrs));
       newCall->copyMetadata(*oldCall);
       newCall->setDebugLoc(oldCall->getDebugLoc());
-      std::vector<std::pair<llvm::ExtractValueInst *, llvm::Value *>>
-          replacedExtracts;
-      for (llvm::User *callUser : oldCall->users()) {
-        auto *extract = llvm::dyn_cast<llvm::ExtractValueInst>(callUser);
-        if (extract == nullptr || extract->getNumIndices() != 1) {
-          continue;
-        }
-        unsigned oldIndex = extract->getIndices().front();
-        auto position = std::find(kept.begin(), kept.end(), oldIndex);
-        if (position != kept.end()) {
-          if (kept.size() == 1) {
-            // 新返回类型已经退化成标量，直接就是 newCall 的值。
-            replacedExtracts.emplace_back(extract, newCall);
-          } else {
-            unsigned newIndex = static_cast<unsigned>(
-                std::distance(kept.begin(), position));
-            llvm::Value *newExtract = llvm::ExtractValueInst::Create(
-                newCall, {newIndex}, extract->getName() + ".iface", extract);
-            replacedExtracts.emplace_back(extract, newExtract);
+      if (changeReturn) {
+        std::vector<std::pair<llvm::ExtractValueInst *, llvm::Value *>>
+            replacedExtracts;
+        for (llvm::User *callUser : oldCall->users()) {
+          auto *extract = llvm::dyn_cast<llvm::ExtractValueInst>(callUser);
+          if (extract == nullptr || extract->getNumIndices() != 1) {
+            continue;
           }
-        } else {
-          // dropped 字段的 extract 已在 usedDroppedFields 过滤后保证 use_empty；
-          // 直接删掉，不造 0/unknown。
+          unsigned oldIndex = extract->getIndices().front();
+          auto position =
+              std::find(keptReturns.begin(), keptReturns.end(), oldIndex);
+          if (position != keptReturns.end()) {
+            if (keptReturns.size() == 1) {
+              replacedExtracts.emplace_back(extract, newCall);
+            } else {
+              unsigned newIndex = static_cast<unsigned>(
+                  std::distance(keptReturns.begin(), position));
+              llvm::Value *newExtract = llvm::ExtractValueInst::Create(
+                  newCall, {newIndex}, extract->getName() + ".iface", extract);
+              replacedExtracts.emplace_back(extract, newExtract);
+            }
+          } else {
+            extract->eraseFromParent();
+          }
+        }
+        for (auto &[extract, replacement] : replacedExtracts) {
+          extract->replaceAllUsesWith(replacement);
           extract->eraseFromParent();
         }
-      }
-      for (auto &[extract, replacement] : replacedExtracts) {
-        extract->replaceAllUsesWith(replacement);
-        extract->eraseFromParent();
       }
       if (!oldCall->getType()->isVoidTy()) {
         oldCall->replaceAllUsesWith(newCall);
@@ -1166,7 +1216,9 @@ NativeInterfacePruningApplySummary applyNativeInterfacePruning(
     }
     function->eraseFromParent();
     ++summary.FunctionsRebuilt;
-    summary.ReturnFieldsRemoved += dropped.size();
+    summary.ReturnFieldsRemoved +=
+        changeReturn ? fieldCount - keptReturns.size() : 0;
+    summary.ParamsRemoved += droppedParams.size();
   }
   return summary;
 }

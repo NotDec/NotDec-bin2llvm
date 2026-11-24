@@ -505,7 +505,7 @@ const NativeStageDescriptor StageDescriptors[] = {
      /*Repeatable=*/false, /*Filterable=*/false,
      &parseRegisterEliminationOptions},
     {"interface-pruning", NativeStageKind::InterfacePruning,
-     /*Repeatable=*/false, /*Filterable=*/false,
+     /*Repeatable=*/true, /*Filterable=*/false,
      &parseInterfacePruningOptions},
     {"function-pointer-promotion", NativeStageKind::FunctionPointerPromotion,
      /*Repeatable=*/false, /*Filterable=*/false, &parseNoOptions},
@@ -566,6 +566,7 @@ NativeConfig defaultNativeConfig(NativePipelineInput Input) {
   }
   append("post-rewrite-peephole");
   append("final-cleanup");
+  append("interface-pruning");
   append("instcombine");
   append("erase-dead-helpers");
 
