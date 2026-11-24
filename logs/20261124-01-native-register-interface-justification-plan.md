@@ -528,3 +528,34 @@ unit/range）并修 builder 的入口 range value（callee-saved/ZMM/RSP 路径�
 全量注入 `InitializeAllWrittenDemand` 当前关闭（设为 false）：开启时 23k
 寄存器读且 fortune 的 ST0/ST1 residue 回归失败；关闭后基线 5,719 条寄存器读、
 unknown 21、verify ok、ctest 20/20。
+
+### 2026-11-24 选择性入口形参实验（失败，已回退）
+
+按“只给当前入口寄存器读到的 unit/range 补入口形参”实现：
+
+- clone 上先跑一遍 register-elimination，收集最终仍存在的入口寄存器读
+  `(function, unit, bitOffset, bitWidth)`；
+- 原 module 上只把这些 range 的 `ReadEntryMask` 置位，再走 shape/rewrite/F2。
+
+结果：
+
+- 入口寄存器读 7,197 → **3,803**（减半，但没有到 0）；
+- 最终寄存器读 **22,057**（local 18,938 + boundary 3,119）；
+- unknown **6,165**（`call_effect_mixed` 6,144）；
+- IR 1.20M 指令；F2 删了 3,552 个形参、135 个函数 skipped；
+- 元数据仍正常（5,968 个函数有 params）。
+
+为什么没有变好：
+
+1. **入口读是源，形参只是把源搬到调用点**。callee 入口需要的 unit，每个调用点
+   都要提供实参；如果 caller 自己没有真实来源（入口形参/ABI 输入/调用前值），
+   调用点只能生成寄存器读或 unknown。一个 callee 的入口读撤掉，可能在 N 个
+   调用点变成 N 条寄存器读。
+2. clone 第一遍和原 module 第二遍的 shape 不同，第一遍收集到的入口 range 不是
+   第二遍的完整集合；第二遍会新产生入口读，所以 3,803 条仍留下。
+3. 只按“当前有入口读”选形参不够，还要看**调用点是否 fed**。没有 fed 的入口读
+   是 `useful && !fed` 的源，应该保留并报告，而不是强行造形参。
+
+已回退；基线 5,719 寄存器读、unknown 21、verify ok、ctest 20/20；元数据保留。
+下一步：入口形参选择必须同时满足“入口读有用”和“调用点有真实来源”；否则保留
+入口寄存器读，归入 `useful && !fed`。
