@@ -361,3 +361,26 @@
   2. 做帧槽级 liveness（区分逃逸帧里真正会被读的 slot）；
   3. 接受 5,737。
 - 已删除无实际效果的 `frame_keep_as_escape` 诊断开关，保持配置简单。
+
+### 2026-11-24 F1.1 简化尝试：MayNonEntry 全量 seed（失败，已回退）
+
+- 按“不额外加 discovery pass”的想法试了一版：final summary 的 demand 定点前，
+  把每个 internal callee 的 `Effects.MayNonEntry` 全部 OR 进 `ExitDemand`，
+  让现有 shape 规则一次性建出全部返回槽/入口形参，F2 再裁。
+- hexx64（snapshot，默认 F2）结果：
+  - F2 分析：`return_fields=58210 dropped_returns=49801
+    bare_reads=33325 useful=3401 dead=29924`；
+  - F2 apply 两遍：`rebuilt=4357/1025`，删 `34432/6862` 个字段、
+    `123/35` 个形参，dead values `252547/23540`；
+  - 最终裸读 **23,689**（local 22,444 + boundary 1,245），unknown 20，
+    verify ok，IR 指令 1,236,018。
+- 结论：全量 seed 会把接口图扩得太大；F2 的 useful 传播会把大量新载体当成
+  接口环的一部分，删不掉，最终裸读反而从 5,737 涨到 23,689。
+  “保守多建 + 后置裁”在没有**选择性**的情况下不成立。
+- 已回退 seed；保留一个真实 bug 修复：F2 apply 在遍历 `oldCall->users()`
+  时擦 dropped extract 会造成 use-list UAF（大 shape 下必现），现在先快照
+  users，循环外再擦。
+- 回退后基线：5,737 裸读、unknown 21、verify ok；ctest 20/20。
+- 下一步：F1.1 只能**选择性**地把 builder 实际合成的那部分范围喂回 demand
+  （clone 上 discovery，只收集 `summary_clobber` 的 `(callee, unit, range)`），
+  不能全量 seed。

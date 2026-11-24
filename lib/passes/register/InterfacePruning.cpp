@@ -1275,7 +1275,14 @@ NativeInterfacePruningApplySummary applyNativeInterfacePruning(
       if (changeReturn) {
         std::vector<std::pair<llvm::ExtractValueInst *, llvm::Value *>>
             replacedExtracts;
+        std::vector<llvm::ExtractValueInst *> droppedExtracts;
+        // 先快照 oldCall 的 users：循环里擦 dropped extract 会改 use-list，
+        // 直接 range-for oldCall->users() 是 use-after-free（大 shape 下必现）。
+        std::vector<llvm::User *> callUsers;
         for (llvm::User *callUser : oldCall->users()) {
+          callUsers.push_back(callUser);
+        }
+        for (llvm::User *callUser : callUsers) {
           auto *extract = llvm::dyn_cast<llvm::ExtractValueInst>(callUser);
           if (extract == nullptr || extract->getNumIndices() != 1) {
             continue;
@@ -1294,8 +1301,11 @@ NativeInterfacePruningApplySummary applyNativeInterfacePruning(
               replacedExtracts.emplace_back(extract, newExtract);
             }
           } else {
-            extract->eraseFromParent();
+            droppedExtracts.push_back(extract);
           }
+        }
+        for (llvm::ExtractValueInst *extract : droppedExtracts) {
+          extract->eraseFromParent();
         }
         for (auto &[extract, replacement] : replacedExtracts) {
           extract->replaceAllUsesWith(replacement);
