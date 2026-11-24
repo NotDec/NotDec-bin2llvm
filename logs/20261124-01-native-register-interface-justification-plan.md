@@ -258,7 +258,10 @@
   - internal 细分：writes-demanded 1,345 → **74**；writes-no-demand 981；
     missing-fact 141 → 58。
 - 单测 19/19；fortune i386 回归通过；`llvm-as` + `opt -passes=verify` 通过。
-- 下一步 F1.1：writes-no-demand 981 的读在需求层是死的（`valueDemand`/死帧槽
-  过滤），需要 syntactic read demand（读到了就要求 callee 返回），预计要在
-  builder 发现未载体读后把 `(callee, unit, range)` 反馈给 shape/demand，
-  再重建一轮。
+- F1.1 的发现：writes-no-demand 981 里有相当一部分是 builder 合成的读
+  （原 IR 的 call 还是 `void`，没有显式 load），需求层看不到，无法靠
+  `valueDemand` 补。为一条已证明是死的合成读先建返回槽、再在 F2 剪掉，终态
+  和直接删一样；因此不再单独做"合成读的临时载体"，改由 F2 的 `!useful`
+  死值链删除直接处理。
+- `native_frame.keep` 标记的帧槽按"可能被回调观察"保守处理（keep 视为逃逸
+  sink），这些帧槽的保存值不删；只删没有 sink、且不写逃逸内存/keep 帧的值。
