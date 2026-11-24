@@ -194,21 +194,6 @@ if (BUILD_TESTING)
       native_ir_override_test
   )
 
-  add_executable(native_register_justification_test
-    tests/native_register_justification_test.cpp
-  )
-
-  target_link_libraries(native_register_justification_test
-    PRIVATE
-      notdec-bin2llvm-core
-  )
-
-  add_test(
-    NAME notdec.native_register_justification
-    COMMAND
-      native_register_justification_test
-  )
-
   add_executable(native_register_summary_test
     tests/native_register_summary_test.cpp
   )

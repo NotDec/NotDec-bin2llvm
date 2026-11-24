@@ -294,9 +294,6 @@ bool runRegisterEliminationStage(const NativeStageConfig &Stage,
   Options.UnprovenVarArgBareRead = Config.UnprovenVarArgBareRead;
   Options.ReturnBindingBareRead = Config.ReturnBindingBareRead;
   Options.UncarriedClobberBareRead = Config.UncarriedClobberBareRead;
-  Options.EnableInterfaceJustification = Config.JustifyInterface;
-  Options.ApplyInterfaceJustification = Config.ApplyJustifiedInterface;
-  Options.ApplyInterfaceJustificationParams = Config.ApplyJustifiedParams;
   Options.AbiForAllFunctions = Config.AbiForAllFunctions;
   Options.ForcedExternalAbiFunctions = Context.ForcedExternalAbiFunctions;
   Options.ForcedInternalAbiFunctions = Context.ForcedInternalAbiFunctions;

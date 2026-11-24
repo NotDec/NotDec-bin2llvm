@@ -36,7 +36,6 @@ add_library(notdec-bin2llvm-core STATIC
   passes/register/RegisterSummarySignature.cpp
   passes/register/RegisterEliminationModel.cpp
   passes/register/RegisterExternalShapes.cpp
-  passes/register/RegisterInterfaceJustification.cpp
   passes/register/RegisterModel.cpp
   passes/register/RegisterSignatureRewrite.cpp
   passes/register/RegisterSignatureSlots.cpp

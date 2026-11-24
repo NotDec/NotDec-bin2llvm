@@ -12,7 +12,6 @@
 #include "notdec-bin2llvm/intrinsics/NativeRegisterPartialWrite.h"
 #include "notdec-bin2llvm/intrinsics/NativeRegisterValueRange.h"
 #include "notdec-bin2llvm/passes/register/NativeRegisterPreSummaryPeephole.h"
-#include "notdec-bin2llvm/passes/register/NativeRegisterInterfaceJustification.h"
 #include "notdec-bin2llvm/passes/register/NativeRegisterSummary.h"
 #include "notdec-bin2llvm/passes/stack/NativeStackAddress.h"
 #include "notdec-bin2llvm/passes/stack/NativeStackCanaryCleanup.h"
@@ -773,20 +772,6 @@ std::optional<NativeSignatureSlot> explicitRegisterSlot(
     const NativeRegisterSlotSpec &spec,
     const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
     llvm::Module &module);
-
-// 把 justification 结论落到重写后的 IR：返回字段绑定清零 + 形参裁剪
-// （被裁寄存器形参在 callee entry 换成一条同寄存器/同宽度的裸读）。
-// 定义在 RegisterInterfaceJustification.cpp。
-struct NativeInterfaceApplyResult {
-  uint64_t ReturnFieldsCleared = 0;
-  uint64_t ParamsDropped = 0;
-};
-
-NativeInterfaceApplyResult applyNativeRegisterInterfaceJustification(
-    llvm::Module &module, const NativeInterfaceJustification &result,
-    const SignatureRewriteState &state,
-    const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
-    bool applyParams);
 
 std::map<llvm::Function *, SignatureShape> buildInitialSignatureShapes(
     llvm::Module &module,

@@ -373,9 +373,6 @@ bool parseRegisterEliminationOptions(const Object &Options, StringRef Path,
                   "collapse_zero_extension", "unproven_vararg_bare_read",
                   "uncarried_clobber_bare_read",
                   "return_binding_bare_read",
-                  "justify_interface",
-                  "apply_justified_interface",
-                  "apply_justified_params",
                   "abi_for_all_functions",
                   "attach_metadata",
                   "external_prototypes", "ignored_registers"},
@@ -404,12 +401,6 @@ bool parseRegisterEliminationOptions(const Object &Options, StringRef Path,
                 Elimination.UncarriedClobberBareRead, Path, Error) ||
       !readBool(Options, "return_binding_bare_read",
                 Elimination.ReturnBindingBareRead, Path, Error) ||
-      !readBool(Options, "justify_interface",
-                Elimination.JustifyInterface, Path, Error) ||
-      !readBool(Options, "apply_justified_interface",
-                Elimination.ApplyJustifiedInterface, Path, Error) ||
-      !readBool(Options, "apply_justified_params",
-                Elimination.ApplyJustifiedParams, Path, Error) ||
       !readBool(Options, "abi_for_all_functions",
                 Elimination.AbiForAllFunctions, Path, Error) ||
       !readBool(Options, "attach_metadata", Elimination.AttachMetadata, Path,
@@ -883,10 +874,6 @@ Object nativeStageOptionsToJson(const NativeStageConfig &Stage) {
     Options["uncarried_clobber_bare_read"] =
         Elimination.UncarriedClobberBareRead;
     Options["return_binding_bare_read"] = Elimination.ReturnBindingBareRead;
-    Options["justify_interface"] = Elimination.JustifyInterface;
-    Options["apply_justified_interface"] =
-        Elimination.ApplyJustifiedInterface;
-    Options["apply_justified_params"] = Elimination.ApplyJustifiedParams;
     Options["abi_for_all_functions"] = Elimination.AbiForAllFunctions;
     Options["attach_metadata"] = Elimination.AttachMetadata;
     Options["external_prototypes"] = Elimination.ExternalPrototypes;

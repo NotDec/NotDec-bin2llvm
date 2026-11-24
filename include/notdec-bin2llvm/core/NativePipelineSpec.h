@@ -110,14 +110,6 @@ struct NativeRegisterEliminationConfig {
   // 没有返回通道的调用后值落成调用点裸读（见
   // NativeRegisterEliminationOptions::UncarriedClobberBareRead）。
   bool UncarriedClobberBareRead = true;
-  // 可观察性/真实来源的接口裁剪（见 logs/20261124-01）。
-  // 默认开启：返回字段绑定裁剪已在 hexx64/fortune 上验证（裸读约减半）。
-  bool JustifyInterface = true;
-  // 把 justification 结论落到 IR（M2 返回绑定；形参裁剪 M3）。
-  bool ApplyJustifiedInterface = true;
-  // 形参裁剪保留为可选：hexx64 上 M1 之后候选几乎全是单调用点透传，
-  // 成本模型会拒绝，收益只在"完全没人用"的通道。
-  bool ApplyJustifiedParams = false;
   // 返回槽的值只能来自"无法解析的 clobber"时落裸读，而不是 notdec.unknown
   // （见 NativeRegisterEliminationOptions::ReturnBindingBareRead）。
   bool ReturnBindingBareRead = true;
