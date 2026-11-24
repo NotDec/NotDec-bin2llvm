@@ -1296,9 +1296,19 @@ bool FunctionBuilder::calleeNeverWritesRange(const llvm::CallBase &call,
     if (regIt == fnIt->second.Registers.end()) {
       return false;
     }
-    const llvm::APInt &mask = regIt->second.MayNonEntryMask;
-    if (mask.getBitWidth() == 0 ||
-        range.BitOffset + range.BitWidth > mask.getBitWidth()) {
+    const SummaryRegisterFact &fact = regIt->second;
+    // MayNonEntry=false（或 mask 为空）表示这个 unit 一位都没被 callee
+    // 写过：出口值就是调用者的 pre-call 值，整段都该保留，不能因为
+    // mask 的 APInt 宽度是 0 就退化成"无法证明"。
+    if (!fact.MayNonEntry || fact.MayNonEntryMask.getBitWidth() == 0) {
+      return true;
+    }
+    unsigned width = registerBitWidth(*unit);
+    if (width == 0) {
+      return false;
+    }
+    llvm::APInt mask = fact.MayNonEntryMask.zextOrTrunc(width);
+    if (range.BitOffset + range.BitWidth > width) {
       return false;
     }
     return mask.extractBits(range.BitWidth, range.BitOffset).isZero();

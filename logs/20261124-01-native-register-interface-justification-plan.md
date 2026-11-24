@@ -186,3 +186,38 @@
   IR 指令 1,076,287。
 - `call_clobbers=1,957,887`；post-call residual clobber 仍是主要目标，F1.0
   先做分类诊断。
+
+### 2026-11-24 F1.0 诊断：residual clobber 分类
+
+- 加 `NOTDEC_TRACE_RESIDUAL_CLOBBER`（`NativeRegisterFinalCleanup.cpp`）：对每个
+  被替换成裸读的 `summary_clobber`，打印前一个真实 call 的 callee、unit、
+  bit range、caller；按 callee 是否定义把 internal/external/indirect 分开。
+- 修复前 hexx64（9,654 裸读）：
+  - residual 7,279：internal 3,579、external 3,245、indirect 455；
+  - unit：R9 3,436、R8 1,451、RCX 892、R10 415、R11 408、RSI 327、RDX 215；
+  - 头部 internal callee：`FUN_e2580`(R9 92)、`FUN_cc790`(R9 69)、
+    `FUN_dfd90`(R9 65)、`FUN_e9dc0`(R9 58)。
+- 外部调用（`qvector_reserve`/`qfree`/`clear_tinfo_t`/`getinf`/`memcpy` 等）
+  按决策保持裸读；indirect 保持裸读。
+
+### 2026-11-24 F1.2 修复：preserved range 的空 `MayNonEntryMask`
+
+- 根因：`calleeNeverWritesRange` 只检查 `MayNonEntryMask` 的位宽。callee 从不写
+  某个 unit 时，metadata 里是 `may_non_entry=false`、`may_non_entry_mask=0x`
+  （APInt 宽度 0）；旧代码在 `mask.getBitWidth()==0` 时返回 false（"无法证明"），
+  于是给一个**没被改写的寄存器**建了 clobber 占位，最后落成裸读。
+  `FUN_e2580` 的 R8/R9/R10/R11 正是 `may_non_entry=false`、`may_entry=true`，
+  调用后读到的就是调用者的 pre-call 值。
+- 修复：`!fact.MayNonEntry || mask.getBitWidth()==0` 直接判定"整个 unit 没写"；
+  其余情况把 mask `zextOrTrunc` 到 unit 宽度再按 range `extractBits`。
+- 效果：
+  - 裸读 9,654 → **8,700**（local 7,971 + boundary 729），unknown 22 不变，
+    verify ok；IR 指令 1,075,712。
+  - residual 6,216：internal 3,579 → **2,467**；external 3,245 → 3,277
+    （含统计归因波动）、indirect 455 → 472。
+  - 单测 19/19；fortune 回归见下。
+- 剩余 internal 头部：`FUN_cc790`（vararg，R8/R9 同时 MayNonEntry=true）、
+  `FUN_dfd90`/`FUN_e9dc0`（exit_demand 是全宽，但残余是 partial range）、
+  `FUN_e5a50`（R9 只 demand 0xFFFFFF00，off=0 w=8 的读是死的）。
+  下一步按"dead read / partial range 映射 / vararg shape"三分，决定 F1.1
+  syntactic read demand 的落点。

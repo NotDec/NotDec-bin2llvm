@@ -282,6 +282,39 @@ uint64_t replaceResidualClobberPlaceholders(llvm::Module &module) {
     if (globalIt == registers.end() || bitWidth == 0) {
       continue;
     }
+    if (std::getenv("NOTDEC_TRACE_RESIDUAL_CLOBBER") != nullptr) {
+      llvm::CallBase *originalCall = nullptr;
+      for (auto it = placeholder->getIterator();
+           it != placeholder->getParent()->begin();) {
+        --it;
+        auto *candidate = llvm::dyn_cast<llvm::CallBase>(&*it);
+        if (candidate == nullptr) {
+          continue;
+        }
+        llvm::Function *callee = candidate->getCalledFunction();
+        if (callee == nullptr ||
+            !callee->getName().starts_with("notdec.")) {
+          originalCall = candidate;
+          break;
+        }
+      }
+      std::string kind = "unknown";
+      std::string calleeName = "<none>";
+      if (originalCall != nullptr) {
+        if (llvm::Function *callee = originalCall->getCalledFunction()) {
+          calleeName = callee->getName().str();
+          kind = callee->isDeclaration() ? "external" : "internal";
+        } else {
+          kind = "indirect";
+          calleeName = "<indirect>";
+        }
+      }
+      llvm::errs() << "RESIDUAL_CLOBBER kind=" << kind
+                   << " callee=" << calleeName << " unit=" << name
+                   << " off=" << bitOffset << " width=" << bitWidth
+                   << " caller=" << placeholder->getFunction()->getName()
+                   << "\n";
+    }
     llvm::GlobalVariable *global = globalIt->second;
     auto *storageType =
         llvm::dyn_cast<llvm::IntegerType>(global->getValueType());
