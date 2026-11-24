@@ -942,6 +942,9 @@ NativeInterfacePruningResult Justifier::run() {
       result.Examples.push_back(std::move(info));
     }
   }
+  for (llvm::Value *value : UsefulValues) {
+    result.UsefulValues.insert(value);
+  }
   return result;
 }
 
@@ -955,6 +958,84 @@ NativeInterfacePruningResult analyzeNativeInterface(
 }
 
 
+
+namespace {
+
+bool isDeadValueHelperName(llvm::StringRef name) {
+  return name.starts_with("notdec.register.summary_") ||
+         name.starts_with("notdec.unknown.") ||
+         name.starts_with("notdec.reg.extract.") ||
+         name.starts_with("notdec.reg.insert.") ||
+         name.starts_with("notdec.partial_read.") ||
+         name.starts_with("notdec.vararg.");
+}
+
+bool isRemovableDeadInstruction(const llvm::Instruction &instruction) {
+  if (llvm::isa<llvm::LoadInst>(instruction)) {
+    const auto &load = llvm::cast<llvm::LoadInst>(instruction);
+    if (load.isVolatile()) {
+      return false;
+    }
+    if (isRegisterGlobalPointer(load.getPointerOperand())) {
+      return true;
+    }
+    const llvm::Value *underlying =
+        llvm::getUnderlyingObject(load.getPointerOperand());
+    auto *alloca = llvm::dyn_cast_or_null<llvm::AllocaInst>(
+        const_cast<llvm::Value *>(underlying));
+    return alloca != nullptr &&
+           alloca->getFunction() == load.getFunction();
+  }
+  if (auto *call = llvm::dyn_cast<llvm::CallBase>(&instruction)) {
+    llvm::Function *callee = call->getCalledFunction();
+    return callee != nullptr && isDeadValueHelperName(callee->getName());
+  }
+  return llvm::isa<llvm::BinaryOperator>(instruction) ||
+         llvm::isa<llvm::CastInst>(instruction) ||
+         llvm::isa<llvm::GetElementPtrInst>(instruction) ||
+         llvm::isa<llvm::SelectInst>(instruction) ||
+         llvm::isa<llvm::PHINode>(instruction) ||
+         llvm::isa<llvm::InsertValueInst>(instruction) ||
+         llvm::isa<llvm::ExtractValueInst>(instruction) ||
+         llvm::isa<llvm::ICmpInst>(instruction) ||
+         llvm::isa<llvm::FCmpInst>(instruction) ||
+         llvm::isa<llvm::FreezeInst>(instruction) ||
+         llvm::isa<llvm::UnaryOperator>(instruction);
+}
+
+} // namespace
+
+uint64_t eraseDeadInterfaceValueChains(
+    llvm::Module &module, const NativeInterfacePruningResult &result) {
+  uint64_t removed = 0;
+  bool changed = true;
+  while (changed) {
+    changed = false;
+    std::vector<llvm::Instruction *> dead;
+    for (llvm::Function &function : module) {
+      if (function.isDeclaration()) {
+        continue;
+      }
+      for (llvm::Instruction &instruction : llvm::instructions(function)) {
+        if (instruction.use_empty() &&
+            result.UsefulValues.count(&instruction) == 0 &&
+            isRemovableDeadInstruction(instruction)) {
+          dead.push_back(&instruction);
+        }
+      }
+    }
+    for (llvm::Instruction *instruction : dead) {
+      if (instruction->getParent() == nullptr ||
+          !instruction->use_empty()) {
+        continue;
+      }
+      instruction->eraseFromParent();
+      ++removed;
+      changed = true;
+    }
+  }
+  return removed;
+}
 
 NativeInterfacePruningApplySummary applyNativeInterfacePruning(
     llvm::Module &module, const NativeInterfacePruningResult &result,

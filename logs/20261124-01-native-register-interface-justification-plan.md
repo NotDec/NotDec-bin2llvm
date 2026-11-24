@@ -326,3 +326,21 @@
 - 最终全量：裸读 5,796（local 5,345 + boundary 451），unknown 21，verify ok；
   ctest 20/20（含 `notdec.native_interface_pruning`）；fortune 手动启用 F2
   裸读 23 → 20、unknown 0、verify ok。
+
+### 2026-11-24 F2：!useful 死值链删除
+
+- 分析结果新增 `UsefulValues`；stage 在 apply 前/后各跑一次
+  `eraseDeadInterfaceValueChains`：
+  - 删除 use_empty、!useful 的寄存器裸读/partial_read、notdec 值 helper、
+    纯运算/cast/GEP/select/phi/insert/extract/cmp；
+  - 不删 store、volatile load、未知地址 memory load、`native_frame.keep`；
+  - 循环删到不再有可删的 use_empty 值。
+- hexx64（snapshot，默认两遍 F2）：
+  - 第一遍：`dead_values_removed=60292`，rebuilt 2168，
+    fields 2479，params 120；
+  - 第二遍：`dead_values_removed=755`，rebuilt 281，fields 449，params 10；
+  - 裸读 5,796 → **5,737**（local 5,286 + boundary 451）；unknown 21；
+    verify ok；IR 指令 1,057,785。
+- 60k 条死值是纯运算/helper，真正裸读只少了 59 条：剩下的裸读大多喂给
+  keep 帧 store 或 external/indirect 调用后的状态，属于当前策略的边界。
+- 20/20 单测；fortune 手动 F2：20 条裸读、unknown 0、verify ok。

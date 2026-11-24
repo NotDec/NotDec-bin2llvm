@@ -3,12 +3,14 @@
 #include <cstdint>
 #include <map>
 #include <set>
+#include <set>
 #include <string>
 #include <vector>
 
 namespace llvm {
 class Function;
 class Module;
+class Value;
 class raw_ostream;
 } // namespace llvm
 
@@ -48,6 +50,8 @@ struct NativeInterfacePruningResult {
   std::vector<std::string> Examples;
   std::vector<std::string> UsefulBareReadExamples;
   std::vector<std::string> DeadBareReadExamples;
+  // 分析时被判为 useful 的值；不在集合里的 instruction 是 dead。
+  std::set<const llvm::Value *> UsefulValues;
 };
 
 NativeInterfacePruningResult analyzeNativeInterface(
@@ -69,6 +73,11 @@ struct NativeInterfacePruningApplySummary {
 NativeInterfacePruningApplySummary applyNativeInterfacePruning(
     llvm::Module &module, const NativeInterfacePruningResult &result,
     bool removeReturnFields, bool removeParams);
+
+// 删除 !useful 且没有用户的纯值链（寄存器裸读/partial_read、notdec 值 helper、
+// 纯运算/phi/select/insert-value 等）。不删 store/未知内存 load/keep 标记。
+uint64_t eraseDeadInterfaceValueChains(
+    llvm::Module &module, const NativeInterfacePruningResult &result);
 
 bool isInterfacePruningExternallyVisible(const llvm::Function &function);
 

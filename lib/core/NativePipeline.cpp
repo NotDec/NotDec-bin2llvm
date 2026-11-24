@@ -411,14 +411,19 @@ bool runInterfacePruningStage(const NativeStageConfig &Stage,
   if (Config.Report) {
     printNativeInterfacePruning(Result, llvm::errs());
   }
+  // 先把分析已判定为 dead、且没有用户的纯值链删掉；这样 keep 之外的
+  // extract/占位不再挡着类型级删除。
+  uint64_t deadValues = eraseDeadInterfaceValueChains(Context.Module, Result);
   if (Config.RemoveReturns || Config.RemoveParams) {
     NativeInterfacePruningApplySummary Applied = applyNativeInterfacePruning(
         Context.Module, Result, Config.RemoveReturns, Config.RemoveParams);
+    deadValues += eraseDeadInterfaceValueChains(Context.Module, Result);
     llvm::errs() << "Native interface pruning apply: rebuilt="
                  << Applied.FunctionsRebuilt
                  << " return_fields_removed=" << Applied.ReturnFieldsRemoved
                  << " params_removed=" << Applied.ParamsRemoved
-                 << " skipped=" << Applied.SkippedFunctions << "\n";
+                 << " skipped=" << Applied.SkippedFunctions
+                 << " dead_values_removed=" << deadValues << "\n";
   }
   return true;
 }
