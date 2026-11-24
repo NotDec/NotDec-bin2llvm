@@ -434,19 +434,22 @@ struct 保持小。
 ### 2026-11-24 全量注入后的寄存器读来源审计
 
 产物：`/tmp/hexx-scalar.ll`（全量注入 + 字段敏感 + 标量化），metrics 23,144 条
-寄存器读；按元数据和最近的前驱调用分类，解析到 23,067 条（差 77 条，约 0.3%）：
+寄存器读；按 `!notdec.register.summary_ssa` 元数据和函数内最近的前驱调用分类，
+解析到 23,067 条（差 77 条，约 0.3%）：
 
 | 来源 | 条数 | 占比 |
 |---|---:|---:|
-| external 调用后 | 12,711 | 55.1% |
-| indirect 调用后 | 2,551 | 11.1% |
-| 函数入口（整寄存器） | 3,183 | 13.8% |
-| 函数入口（位段 partial_read） | 4,014 | 17.4% |
-| 调用后未能归因 | 531 | 2.3% |
-| internal 调用后 | 77 | 0.3% |
+| external 调用后 | 13,134 | 56.9% |
+| indirect 调用后 | 2,610 | 11.3% |
+| 函数入口（整寄存器 + partial_read） | 7,197 | 31.2% |
+| internal 调用后 | 126 | 0.5% |
 
-结论：**不是全部来自 external/indirect 边界**。external+indirect 占 66.2%，
-函数入口读占 31.2%，剩下约 2.6% 是未能归因/internal。
+（之前按“同基本块最近调用”统计时，有 531 条落在块边界外被记为未归因；把
+归因范围放宽到函数内最近调用后，这 531 条分别归入 external/indirect，未归因
+不是独立来源。）
+
+结论：**不是全部来自 external/indirect 边界**。external+indirect 占 68.3%，
+函数入口读占 31.2%，internal 调用后占 0.5%。
 
 按调用点数：
 
@@ -454,7 +457,7 @@ struct 保持小。
 - indirect 调用共 2,054 个调用点，其中 268 个（13.0%）有调用后寄存器读；
 - 合计 27,581 个 external/indirect 调用点，2,068 个（7.5%）产生寄存器读；
 - 涉及的 distinct callee：196 个 external + 107 个 indirect；
-- 平均每个“产生读”的 external/indirect 调用点有 7.38 条寄存器读。
+- 平均每个“产生读”的 external/indirect 调用点有约 7.6 条寄存器读。
 
 读得最多的 external callee（条数）：`get_tinfo_property` 1,757、
 `clear_tinfo_t` 1,684、`qvector_reserve` 1,105、`get_tinfo_size` 710、
@@ -468,8 +471,18 @@ struct 保持小。
    external 调用后的所有 clobber 位段都被物化成寄存器读；这比基线的
    external/indirect 读（约 3.4k）大得多。23k 不是“边界本来就有这么多”，
    而是全量注入把边界读放大了。
-3. 31% 是函数入口读：全量注入只注入了 `MayNonEntry`，没有把 `ReadEntry`
-   注入入口形参；纯入口读仍是源。
-4. 即使把 external/indirect 全部去掉，仍有 7,197 条入口读 + 531 未归因 +
-   77 internal，约 7.8k，高于基线 5.7k。所以全量注入要成立，除了 external
-   边界策略，还必须处理入口读和死链。
+3. **函数入口读全部在 `define internal` 的函数里**（7,197 条；external
+   linkage 函数的入口读为 0）。全量注入只注入了 `MayNonEntry`，没有把
+   `ReadEntry` 注入入口形参；所以这些内部函数仍有入口读。它们不是外部 ABI
+   边界，不能算“合理”；这是入口形参的缺口。
+4. internal 调用后的 126 条是小的边角：
+   - `FUN_4f650` 52 条：`define internal ... (i64, ...)` 变参 callee，固定返回
+     struct 没有覆盖全部 post-call 单元；
+   - `FUN_2e4e70`/`FUN_28e760` 等 noreturn/无 summary 的 callee：调用后代码
+     不可达或没有可用的 shape，读是死值；
+   - `FUN_174c00` 等 wrapper：调用点同时有 `call_read` 和 `return_read`，
+     后者是 wrapper 自己的入口值，用于它自己的返回 struct，不是 callee 的
+     post-state；这也是入口形参缺口，不是“internal 调用后 clobber 没建载体”。
+5. 即使把 external/indirect 全部去掉，仍有 7,197 条入口读 + 126 条 internal
+   边角，约 7.3k，高于基线 5.7k。所以全量注入要成立，除了 external/indirect
+   边界策略，还必须处理入口读（`ReadEntry` 注入入口形参）和死链/DSE。
