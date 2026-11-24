@@ -239,10 +239,15 @@ sink 种子：
 - 效果：hexx64 裸读 10013 → 9654（local 8925 + boundary 729），unknown 22 不变，
   verify ok；`FUN_2300a0` 从 `i64 (i64,i64)` 的 RSI 参数/返回变成 `void (i64)`。
 - 说明：这是根因修复，不依赖 justification；保留为默认行为。
+- **与计划 M1 的偏差**：计划里还列了 `callsiteOrigin` 的 Mixed 不优先当 Local、
+  `localDefinitionPrefix` 只对原样透传生效、unknown external arity 单点异常不外推
+  三条；实际只改了第一条（`registerOriginKindForStoredValue` 的 Offset==0），
+  因为 RSI 链在第一条之后已经完全消失，另外三条没有触发可观测差异，未改；
+  也没有单独的 M1 origin 单测（现有 justification 单测覆盖使用侧，不覆盖这里）。
 
 ### 2026-11-24 M2：返回字段绑定裁剪
 
-- 配置 `apply_justified_interface`（默认 false）：对被裁返回字段，在每个 ret 的
+- 配置 `apply_justified_interface`（pipeline 默认 true）：对被裁返回字段，在每个 ret 的
   insertvalue 链上把绑定值换成类型零值；字段保留在 struct 里（不改函数类型），
   死链交给 InstCombine/DSE/DCE。
 - 同时在 `NativeRegisterFinalCleanup` 的本地 DCE 里加入 `DSEPass`（先 DSE 再 DCE/ADCE），
@@ -272,24 +277,32 @@ sink 种子：
 
 ### 当前状态（2026-11-24）
 
-- 裸读：10013 → 5023（−49.8%）；unknown 22 不变；`llvm-as` + `opt -passes=verify` 通过；
-  7 个 register 单测全过。
-- 默认配置尚未打开 `justify_interface`/`apply_justified_interface`：等全量 lift +
-  fortune 回归通过后再翻默认。
-- 后续：M4（useful 裸读的载体/range 对齐）先看全量数据再决定；补 justification 单测；
-  更新 Arch2.md。
+- **默认配置**（`apply_justified_params=false`）：裸读 10013 → **5622**（−43.8%）；
+  unknown 22 不变；verify 通过。
+- **可选形参裁剪**（`apply_justified_params=true`）：5622 → **5023**（−49.8%，
+  仍比 <5000 目标多 23 条）；unknown 22 不变；verify 通过。
+- 默认已打开 `justify_interface`/`apply_justified_interface`；形参裁剪默认关闭，
+  因为 hexx64 上 2411 个 useful-unfed 候选全被成本模型拒绝，只有 326 个
+  “完全没人用”的形参可裁。
+- 与计划目标的差距：<5000 只在打开形参裁剪时达到 5023（未严格 <5000）；
+  <2000 未达到，剩余主要是 `native_frame.keep` 保护的帧槽死 store 所带的读。
+- 后续：M4（useful 裸读的载体/range 对齐）按数据未触发；若要继续降，需要单独的
+  帧槽级 liveness/可观察性分析，而不是继续裁接口。
 
 ### 验证结果（全量 + 回归）
 
-- 全量 hexx64（`--all-confirmed --gtirb ...`，默认配置开启 justification）：
-  - `register_reads local=4472 boundary=551`（合计 5023；基线 10013，−49.8%）
-  - `unknown calls=22 sources=8`（基线 22，不变）
-  - `llvm-as` + `opt -passes=verify` 通过；`FUN_2300a0` 已是 `void (i64)`。
+- 全量 hexx64（`--all-confirmed --gtirb ...`）：
+  - 默认配置（返回字段裁剪，形参裁剪关闭）：`local=5000 boundary=622`，合计 5622；
+    unknown 22；
+  - 可选配置（`apply_justified_params=true`，额外裁 313 个 unused 形参）：
+    `local=4472 boundary=551`，合计 5023；unknown 22；
+  - 两者 `llvm-as` + `opt -passes=verify` 都通过；`FUN_2300a0` 已是 `void (i64)`。
 - 单测：`ctest` 20/20；新增 `notdec.native_register_justification` 覆盖
   “外部返回是 sink / 有用返回字段 / 没用返回字段 / fed 形参 / 单调用点 unfed
   形参被成本模型拒绝 / unused 形参删除 + 零值替换”。
-- `scripts/native-fortune-i386-regression.sh`：默认开启 justification 后通过
-  （fortune：55 函数、9 个 unused 形参、17 个返回字段被裁，裸读 33）。
+- `scripts/native-fortune-i386-regression.sh`：默认配置（返回字段裁剪、形参裁剪关闭）
+  通过（fortune：55 函数、9 个 unused 形参、17 个返回字段被裁，裸读 33）；
+  形参裁剪开启的 fortune 未单独跑回归，只跑过 hexx64 全量 verify。
 - 性能：同一 snapshot 从 register-elimination 起跑，
   `justify off 221.9s → on 230.4s`（+3.8%），不是 2–3×；全量 lift 中占比更小。
 - 默认开关：`justify_interface=true`、`apply_justified_interface=true`、
