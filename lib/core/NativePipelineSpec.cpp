@@ -478,7 +478,7 @@ bool parseInterfacePruningOptions(const Object &Options, StringRef Path,
                                    NativeStageConfig &Stage,
                                    std::string &Error) {
   if (!checkKeys(Options, {"enable", "remove_returns", "remove_params",
-                           "report"},
+                           "report", "frame_keep_as_escape"},
                  Path, Error)) {
     return false;
   }

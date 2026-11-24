@@ -344,3 +344,20 @@
 - 60k 条死值是纯运算/helper，真正裸读只少了 59 条：剩下的裸读大多喂给
   keep 帧 store 或 external/indirect 调用后的状态，属于当前策略的边界。
 - 20/20 单测；fortune 手动 F2：20 条裸读、unknown 0、verify ok。
+
+### 2026-11-24 全量与 frame keep 诊断
+
+- 全量 hexx64（默认两遍 F2 + 死链删除）：裸读 **5,737**
+  （local 5,286 + boundary 451），unknown **21**，verify ok，IR 指令 1,057,775；
+  F2 两遍 dead values 60,292 / 755。
+- 临时把 `native_frame.keep` 从逃逸 sink 里去掉（仅诊断，随后已回退）：
+  **结果完全相同**（5,737 / 同样的 apply 计数）。说明剩余死读不是被 keep
+  标记单独挡住的；这些帧槽同时被真实调用/其它指针使用，或者读的来源是
+  external/indirect 调用后的状态。
+- 结论：在当前 decision B（unknown external/indirect 保持裸读）+ 帧逃逸保守
+  处理下，5,737 接近安全下限；要再降需要显式改策略：
+  1. 给 unknown external/indirect 建 opaque post-state 载体（违反 decision B，
+     会改变 unknown/边界语义）；
+  2. 做帧槽级 liveness（区分逃逸帧里真正会被读的 slot）；
+  3. 接受 5,737。
+- 已删除无实际效果的 `frame_keep_as_escape` 诊断开关，保持配置简单。
