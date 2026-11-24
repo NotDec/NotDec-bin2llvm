@@ -262,6 +262,8 @@ uint64_t replaceResidualClobberPlaceholders(llvm::Module &module) {
       continue;
     }
     std::string name;
+    std::string calleeName;
+    std::string callKind = "unknown";
     uint64_t bitOffset = 0;
     uint64_t bitWidth = 0;
     for (const llvm::MDOperand &operand : meta->operands()) {
@@ -276,6 +278,10 @@ uint64_t replaceResidualClobberPlaceholders(llvm::Module &module) {
         value.getAsInteger(10, bitOffset);
       } else if (value.consume_front("bit_width=")) {
         value.getAsInteger(10, bitWidth);
+      } else if (value.consume_front("callee=")) {
+        calleeName = value.str();
+      } else if (value.consume_front("call_kind=")) {
+        callKind = value.str();
       }
     }
     auto globalIt = registers.find(name);
@@ -283,33 +289,7 @@ uint64_t replaceResidualClobberPlaceholders(llvm::Module &module) {
       continue;
     }
     if (std::getenv("NOTDEC_TRACE_RESIDUAL_CLOBBER") != nullptr) {
-      llvm::CallBase *originalCall = nullptr;
-      for (auto it = placeholder->getIterator();
-           it != placeholder->getParent()->begin();) {
-        --it;
-        auto *candidate = llvm::dyn_cast<llvm::CallBase>(&*it);
-        if (candidate == nullptr) {
-          continue;
-        }
-        llvm::Function *callee = candidate->getCalledFunction();
-        if (callee == nullptr ||
-            !callee->getName().starts_with("notdec.")) {
-          originalCall = candidate;
-          break;
-        }
-      }
-      std::string kind = "unknown";
-      std::string calleeName = "<none>";
-      if (originalCall != nullptr) {
-        if (llvm::Function *callee = originalCall->getCalledFunction()) {
-          calleeName = callee->getName().str();
-          kind = callee->isDeclaration() ? "external" : "internal";
-        } else {
-          kind = "indirect";
-          calleeName = "<indirect>";
-        }
-      }
-      llvm::errs() << "RESIDUAL_CLOBBER kind=" << kind
+      llvm::errs() << "RESIDUAL_CLOBBER kind=" << callKind
                    << " callee=" << calleeName << " unit=" << name
                    << " off=" << bitOffset << " width=" << bitWidth
                    << " caller=" << placeholder->getFunction()->getName()

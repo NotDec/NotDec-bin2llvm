@@ -221,3 +221,24 @@
   `FUN_e5a50`（R9 只 demand 0xFFFFFF00，off=0 w=8 的读是死的）。
   下一步按"dead read / partial range 映射 / vararg shape"三分，决定 F1.1
   syntactic read demand 的落点。
+
+### 2026-11-24 F1.0 分类细分（按 callee facts）
+
+- `summary_clobber` 的元数据增加 `callee=` / `call_kind=`（创建时记录），
+  `NOTDEC_TRACE_RESIDUAL_CLOBBER` 直接用它，不再靠"前一个 call"猜测。
+- 修复后 6,216 条 residual：external 3,277、indirect 472、internal 2,467。
+  internal 按 callee 的 `MayNonEntry`/`ExitDemand` 与读的 bit range 分类：
+  - **writes-demanded 1,345**：callee 确实写、ExitDemand 也覆盖，但调用点仍落
+    裸读。典型是 vararg `FUN_4e530`（返回 6 字段，部分调用点仍读 R8/R9 裸读）；
+    说明 shape 的返回槽存在，但第一遍 builder 生成的 `summary_clobber` 占位
+    在重写后没有被最终 shape 解析。
+  - **writes-no-demand 981**：callee 写，但 ExitDemand 不含该 range —— 读的结果
+    是死的；属于 F1.1 syntactic read demand。
+  - **missing-fact 141**：callee 在最终模块里已不是定义（被替换/删除），
+    或 facts 缺失；按 external/indirect 兜底。
+- 下一步：
+  1. F1.3：把第一遍 builder 产生的 clobber 占位登记到 `SignatureRewriteState`，
+     在 shape 最终确定后统一按 `extractReturnRange` 解析（目标：writes-demanded
+     归零）。
+  2. F1.1：给 dead post-call read 加 syntactic demand（目标：writes-no-demand
+     变成可裁剪的返回槽，再由 F2 删除）。

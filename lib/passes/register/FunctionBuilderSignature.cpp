@@ -1341,6 +1341,14 @@ llvm::MDNode *FunctionBuilder::callRangeValueNode(const RegisterRangeKey &range,
       }
       ++index;
     }
+    std::string calleeName = "<indirect>";
+    std::string callKind = "indirect";
+    if (auto *callBase = llvm::dyn_cast<llvm::CallBase>(call)) {
+      if (llvm::Function *callee = callBase->getCalledFunction()) {
+        calleeName = callee->getName().str();
+        callKind = callee->isDeclaration() ? "external" : "internal";
+      }
+    }
     llvm::Metadata *fields[] = {
         llvm::MDString::get(
             Function.getContext(),
@@ -1352,6 +1360,10 @@ llvm::MDNode *FunctionBuilder::callRangeValueNode(const RegisterRangeKey &range,
                             "bit_width=" + std::to_string(range.BitWidth)),
         llvm::MDString::get(Function.getContext(),
                             "call_index=" + std::to_string(index)),
+        llvm::MDString::get(Function.getContext(),
+                            "callee=" + calleeName),
+        llvm::MDString::get(Function.getContext(),
+                            "call_kind=" + callKind),
     };
     return llvm::MDNode::get(Function.getContext(), fields);
   }
