@@ -260,6 +260,7 @@ runNativeRegisterElimination(llvm::Module &module,
   finalSummaryOptions.ExternalCallsiteShapes = externalCallsiteShapes;
   finalSummaryOptions.CollectExternalCallsiteEvidence = false;
   finalSummaryOptions.ExternalEvidenceSlots.clear();
+  finalSummaryOptions.InitializeAllWrittenDemand = false;
   NativeRegisterSummary registerSummary =
       runNativeRegisterSummary(module, finalSummaryOptions);
   std::map<llvm::Function *, FunctionSummaryFacts> facts =

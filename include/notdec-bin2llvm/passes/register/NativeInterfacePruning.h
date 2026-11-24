@@ -79,6 +79,12 @@ NativeInterfacePruningApplySummary applyNativeInterfacePruning(
 uint64_t eraseDeadInterfaceValueChains(
     llvm::Module &module, const NativeInterfacePruningResult &result);
 
+// 顶层字段敏感化：把 extractvalue(phi/select/insertvalue, i) 折成
+// 每个 incoming/arm 上的 extractvalue(..., i) 或对应的标量 phi/select。
+// 这样 call 返回 struct 的用户不再是整块 phi，而是逐字段 extract，
+// interface-pruning 的 type-level 裁剪才能按字段进行。
+uint64_t scalarizeAggregateExtracts(llvm::Module &module);
+
 bool isInterfacePruningExternallyVisible(const llvm::Function &function);
 
 } // namespace notdec::bin2llvm

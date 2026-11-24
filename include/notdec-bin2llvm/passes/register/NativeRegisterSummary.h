@@ -135,7 +135,7 @@ struct NativeRegisterSummaryOptions {
   // Demand 定点收敛后，把"这次读实际只要低 N 位 / 这个寄存器写只有低 N 位被观察"
   // 物化进 IR：partial_read 收窄成 iN（+ zext 胶水）、寄存器写入值 trunc+zext
   // （声明宽度不动），然后重跑前向分析，最后一遍 demand 只做寄存器层。
-  // 这样 IR 自己表达宽度，demand 不需要维护"读需要多少位"的初始观察值逻辑。
+  // 这样 IR 自己表达宽度，demand 不需要维护"读需要多少位"的 初始观察值逻辑。
   // 见 logs/20261121-01-native-partial-width-ir-narrowing-plan.md。
   //
   // 注意：这里默认 false（直接调用 runNativeRegisterSummary 的 pass/测试要显式
@@ -153,6 +153,10 @@ struct NativeRegisterSummaryOptions {
   bool NarrowDeclaredWriteWidth = false;
   bool CollectExternalCallsiteEvidence = false;
   std::vector<NativeRegisterCallInputSlot> ExternalEvidenceSlots;
+  // carrier-first：在 demand 定点前，把每个 internal callee 的
+  // Effects.MayNonEntry 全部作为 ExitDemand 初始值。任何"调用后还要读"的位段
+  // 都先有返回槽/入口形参；后置 interface-pruning 再做类型级裁剪。
+  bool InitializeAllWrittenDemand = false;
 };
 
 // Per-register result for one function. MayEntry/MayNonEntry describe the value

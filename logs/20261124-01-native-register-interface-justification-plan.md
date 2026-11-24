@@ -486,3 +486,45 @@ struct 保持小。
 5. 即使把 external/indirect 全部去掉，仍有 7,197 条入口读 + 126 条 internal
    边角，约 7.3k，高于基线 5.7k。所以全量注入要成立，除了 external/indirect
    边界策略，还必须处理入口读（`ReadEntry` 注入入口形参）和死链/DSE。
+
+### 2026-11-24 入口形参与寄存器接口元数据
+
+#### 全量入口形参实验（失败，已回退）
+
+按“内部函数每个寄存器单元都先补入口形参”试了一版：全部 unit 的
+`ReadEntryMask` 设为全 1，再走 shape/rewrite/F2。结果：
+
+- 最终寄存器读 **148,322**（local 128,269 + boundary 20,053），
+  unknown **81,746**（其中 `call_effect_mixed` 81,691），IR 2.39M 指令；
+- F2 两遍删了 60,327 个形参，但每个 internal 调用点都要为所有 unit 提供实参，
+  调用点只能生成 clobber/unknown，膨胀不可接受；
+- 回退后 1,098 条入口读仍在：R12–R15/RBX/RBP/RSP/ZMM 等。F2 把这些 unit 的
+  形参当 unused 删掉，说明 builder 的入口 range value 对这些 unit 没有走
+  `shapeParamCoversRange`，不是“补形参”本身能解决的。
+
+结论：不能对“所有 unit”补入口形参；需要选择性入口读发现（只补真正读到的
+unit/range）并修 builder 的入口 range value（callee-saved/ZMM/RSP 路径）。
+
+#### 寄存器接口元数据（已实现）
+
+函数级 metadata：
+
+```llvm
+!notdec.register.params  = !{!{i32 paramIndex, i32 slotKind, !"UNIT",
+                               i32 bitOffset, i32 bitWidth}, ...}
+!notdec.register.returns = !{!{i32 fieldIndex, i32 slotKind, !"UNIT",
+                               i32 bitOffset, i32 bitWidth}, ...}
+```
+
+- 只登记寄存器槽（IntegerRegister/FloatRegister）；栈槽不登记，索引仍是真实
+  参数/字段下标；
+- signature rewrite 创建新函数时挂上；函数类型没变时也挂；
+- interface-pruning 类型级裁剪后，按 keptParams/keptReturns 重建索引；
+- hexx64 产物：5,966 个函数有 params 元数据、3,207 个函数有 returns 元数据；
+  `llvm-as` + opt verify 通过；
+- 例子：`!{i32 0, i32 0, !"RAX", i32 0, i32 64}` 表示第 0 个返回字段是 RAX
+  的 0..64 位；`ST0` 对应 FloatRegister 槽。
+
+全量注入 `InitializeAllWrittenDemand` 当前关闭（设为 false）：开启时 23k
+寄存器读且 fortune 的 ST0/ST1 residue 回归失败；关闭后基线 5,719 条寄存器读、
+unknown 21、verify ok、ctest 20/20。

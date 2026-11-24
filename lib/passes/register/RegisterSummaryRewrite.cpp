@@ -319,6 +319,27 @@ void Analyzer::applyUnknownExternalCallEffect(State &state) {
   }
 
 void Analyzer::runTopDownDemand() {
+    // carrier-first：callee 所有可能写出（MayNonEntry）的位段先全部要返回槽。
+    // 合成读是 builder 运行时才知道的，这里用 MayNonEntry 做一个保守上界；
+    // 入口侧由下面的 callee→caller 规则按 ReturnEntryMask 自动补形参/调用点。
+    if (Options.InitializeAllWrittenDemand) {
+      for (llvm::Function *function : Functions) {
+        if (function->isDeclaration() || function->hasExternalLinkage()) {
+          continue;
+        }
+        auto effectIt = Effects.find(function);
+        if (effectIt == Effects.end() || effectIt->second.NoReturn) {
+          continue;
+        }
+        for (auto &[global, cell] : effectIt->second.Registers) {
+          if (cell.MayNonEntry.isZero() ||
+              Options.IgnoredRegisters.count(global->getName().str()) != 0) {
+            continue;
+          }
+          addDemand(Demands[function].ExitDemand, global, cell.MayNonEntry);
+        }
+      }
+    }
     // Demand 是双向的，所以这里是一个普通的单调 worklist 定点，而不是"自顶向下扫描"：
     //   caller -> callee：调用点用到的位进 callee 的 ExitDemand（callee 要返回它）；
     //   callee -> caller：调用点规则读 callee 的 ExitDemand（透传Demand = ExitDemand ∩
@@ -365,7 +386,7 @@ void Analyzer::runTopDownDemand() {
   }
 
 void Analyzer::initializeAbiReturnDemand(FunctionDemand &demand) const {
-    auto 初始值 = [&](const std::string &name) {
+    auto initializeReturnDemand = [&](const std::string &name) {
       auto it = UnitsByName.find(name);
       if (it == UnitsByName.end()) {
         return;
@@ -375,7 +396,7 @@ void Analyzer::initializeAbiReturnDemand(FunctionDemand &demand) const {
                 namedMaskOrFull(Abi.OutputMasks, unit));
     };
     if (!Abi.IntegerOutputOrder.empty()) {
-      seed(Abi.IntegerOutputOrder.front());
+      initializeReturnDemand(Abi.IntegerOutputOrder.front());
     }
     // ST0（SysV long double 返回）不初始化根函数：与 RAX 不同，根入口点
     // 几乎不会真的用 ST0 返回，初始化会让 ST0 Demand 沿调用图反向级联，给

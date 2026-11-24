@@ -827,6 +827,22 @@ void copyFunctionMetadata(llvm::Function &from, llvm::Function &to);
 llvm::Function *createReplacementFunction(llvm::Function &oldFunction,
                                           llvm::FunctionType &newType);
 
+// 函数级寄存器接口元数据：
+//   !notdec.register.params  = !{!{i32 paramIndex, i32 slotKind, !"UNIT",
+//                                  i32 bitOffset, i32 bitWidth}, ...}
+//   !notdec.register.returns = !{!{i32 fieldIndex, i32 slotKind, !"UNIT",
+//                                  i32 bitOffset, i32 bitWidth}, ...}
+// slotKind 与 NativeSignatureSlotKind 一致；只登记寄存器槽，栈槽不登记。
+void attachRegisterInterfaceMetadata(llvm::Function &function,
+                                     const SignatureShape &shape);
+
+// 类型级裁剪后按 keptParams/keptReturns（旧索引）重建元数据；新索引取
+// 在 kept 向量里的位置。
+void remapRegisterInterfaceMetadata(
+    llvm::Function &oldFunction, llvm::Function &newFunction,
+    llvm::ArrayRef<unsigned> keptParams,
+    llvm::ArrayRef<unsigned> keptReturns);
+
 llvm::Value *castSlotValueToRegister(llvm::IRBuilder<> &builder,
                                      llvm::Value *value,
                                      const NativeSignatureSlot &slot);

@@ -231,6 +231,9 @@ private:
   void markParam(llvm::Function *function, unsigned index);
   void markReturn(llvm::Function *function, unsigned index);
   void markReturnField(llvm::Value *value, unsigned index);
+  // 顶层字段敏感：把 aggregate 的第 index 个顶层字段沿
+  // insertvalue/phi/select/call 传播；不把整个 aggregate 标 useful。
+  void markAggregateField(llvm::Value *value, unsigned index);
   void markAllInsertedValues(llvm::Value *value);
   void markAggregateStores(llvm::AllocaInst &alloca);
   void computeFedState();
@@ -378,6 +381,63 @@ void Justifier::markReturnField(llvm::Value *value, unsigned index) {
       }
       continue;
     }
+    markValue(current);
+  }
+}
+
+void Justifier::markAggregateField(llvm::Value *value, unsigned index) {
+  llvm::SmallVector<llvm::Value *, 8> worklist{value};
+  llvm::SmallPtrSet<llvm::Value *, 16> seen;
+  while (!worklist.empty()) {
+    llvm::Value *current = worklist.pop_back_val();
+    if (current == nullptr || !seen.insert(current).second) {
+      continue;
+    }
+    if (llvm::isa<llvm::UndefValue>(current) ||
+        llvm::isa<llvm::Constant>(current)) {
+      continue;
+    }
+    if (auto *insert = llvm::dyn_cast<llvm::InsertValueInst>(current)) {
+      llvm::ArrayRef<unsigned> indices = insert->getIndices();
+      if (!indices.empty() && indices.front() == index) {
+        markValue(insert->getInsertedValueOperand());
+      } else {
+        worklist.push_back(insert->getAggregateOperand());
+      }
+      continue;
+    }
+    if (auto *phi = llvm::dyn_cast<llvm::PHINode>(current)) {
+      for (llvm::Value *incoming : phi->incoming_values()) {
+        worklist.push_back(incoming);
+      }
+      continue;
+    }
+    if (auto *select = llvm::dyn_cast<llvm::SelectInst>(current)) {
+      markValue(select->getCondition());
+      worklist.push_back(select->getTrueValue());
+      worklist.push_back(select->getFalseValue());
+      continue;
+    }
+    if (auto *extract = llvm::dyn_cast<llvm::ExtractValueInst>(current)) {
+      llvm::ArrayRef<unsigned> indices = extract->getIndices();
+      if (indices.size() == 1 && indices.front() == index) {
+        worklist.push_back(extract->getAggregateOperand());
+      } else {
+        markValue(current);
+      }
+      continue;
+    }
+    if (auto *call = llvm::dyn_cast<llvm::CallBase>(current)) {
+      llvm::Function *callee = call->getCalledFunction();
+      if (callee != nullptr && !callee->isDeclaration() &&
+          !isNotDecRegisterHelperCall(*call)) {
+        markReturn(callee, index);
+      } else {
+        markValue(current);
+      }
+      continue;
+    }
+    // load/argument/其它不透明 aggregate：保守整块。
     markValue(current);
   }
 }
@@ -530,7 +590,13 @@ void Justifier::processInstruction(llvm::Instruction &instruction) {
         return;
       }
     }
-    markValue(aggregate);
+    // 顶层字段敏感：phi/select/insertvalue 只传播被 extract 的那个顶层字段，
+    // 不再把整个 aggregate 标 useful（否则一个 R8 读会点亮 11 个字段）。
+    if (extract->getNumIndices() == 1) {
+      markAggregateField(aggregate, extract->getIndices().front());
+    } else {
+      markValue(aggregate);
+    }
     return;
   }
   if (auto *insert = llvm::dyn_cast<llvm::InsertValueInst>(&instruction)) {
@@ -1037,6 +1103,97 @@ uint64_t eraseDeadInterfaceValueChains(
   return removed;
 }
 
+namespace {
+
+llvm::Value *extractAggregateField(llvm::Value *value, unsigned index,
+                                   llvm::Instruction *insertBefore) {
+  if (auto *insert = llvm::dyn_cast<llvm::InsertValueInst>(value)) {
+    llvm::ArrayRef<unsigned> indices = insert->getIndices();
+    if (!indices.empty() && indices.front() == index) {
+      return insert->getInsertedValueOperand();
+    }
+    return extractAggregateField(insert->getAggregateOperand(), index,
+                                 insertBefore);
+  }
+  return llvm::ExtractValueInst::Create(value, {index}, "agg.field",
+                                        insertBefore);
+}
+
+} // namespace
+
+uint64_t scalarizeAggregateExtracts(llvm::Module &module) {
+  uint64_t changed = 0;
+  bool localChanged = true;
+  while (localChanged) {
+    localChanged = false;
+    for (llvm::Function &function : module) {
+      if (function.isDeclaration()) {
+        continue;
+      }
+      for (llvm::BasicBlock &block : function) {
+        std::vector<llvm::ExtractValueInst *> extracts;
+        for (llvm::Instruction &instruction : block) {
+          auto *extract = llvm::dyn_cast<llvm::ExtractValueInst>(&instruction);
+          if (extract != nullptr && extract->getNumIndices() == 1) {
+            extracts.push_back(extract);
+          }
+        }
+        for (llvm::ExtractValueInst *extract : extracts) {
+          if (extract->getParent() == nullptr) {
+            continue;
+          }
+          unsigned index = extract->getIndices().front();
+          llvm::Value *aggregate = extract->getAggregateOperand();
+          if (auto *phi = llvm::dyn_cast<llvm::PHINode>(aggregate)) {
+            auto *newPhi = llvm::PHINode::Create(
+                extract->getType(), phi->getNumIncomingValues(),
+                extract->getName() + ".field", phi);
+            for (unsigned i = 0; i < phi->getNumIncomingValues(); ++i) {
+              llvm::BasicBlock *incomingBlock = phi->getIncomingBlock(i);
+              llvm::Value *incoming = extractAggregateField(
+                  phi->getIncomingValue(i), index,
+                  incomingBlock->getTerminator());
+              newPhi->addIncoming(incoming, incomingBlock);
+            }
+            extract->replaceAllUsesWith(newPhi);
+            extract->eraseFromParent();
+            if (phi->use_empty()) {
+              phi->eraseFromParent();
+            }
+            ++changed;
+            localChanged = true;
+          } else if (auto *select =
+                         llvm::dyn_cast<llvm::SelectInst>(aggregate)) {
+            llvm::Value *trueValue = extractAggregateField(
+                select->getTrueValue(), index, select);
+            llvm::Value *falseValue = extractAggregateField(
+                select->getFalseValue(), index, select);
+            auto *newSelect = llvm::SelectInst::Create(
+                select->getCondition(), trueValue, falseValue,
+                extract->getName() + ".field", select);
+            extract->replaceAllUsesWith(newSelect);
+            extract->eraseFromParent();
+            if (select->use_empty()) {
+              select->eraseFromParent();
+            }
+            ++changed;
+            localChanged = true;
+          } else if (auto *insert =
+                         llvm::dyn_cast<llvm::InsertValueInst>(aggregate)) {
+            llvm::Value *field =
+                extractAggregateField(insert, index, extract);
+            extract->replaceAllUsesWith(field);
+            extract->eraseFromParent();
+            ++changed;
+            localChanged = true;
+          }
+        }
+      }
+    }
+  }
+  return changed;
+}
+
 NativeInterfacePruningApplySummary applyNativeInterfacePruning(
     llvm::Module &module, const NativeInterfacePruningResult &result,
     bool removeReturnFields, bool removeParams) {
@@ -1179,6 +1336,15 @@ NativeInterfacePruningApplySummary applyNativeInterfacePruning(
     llvm::FunctionType *newType = llvm::FunctionType::get(
         newReturn, newParamTypes, function->isVarArg());
     llvm::Function *newFunction = createReplacementFunction(*function, *newType);
+    std::vector<unsigned> metadataReturns = keptReturns;
+    if (!changeReturn) {
+      metadataReturns.clear();
+      for (unsigned index = 0; index < fieldCount; ++index) {
+        metadataReturns.push_back(index);
+      }
+    }
+    remapRegisterInterfaceMetadata(*function, *newFunction, keptParams,
+                                   metadataReturns);
     if (function->hasPersonalityFn()) {
       newFunction->setPersonalityFn(function->getPersonalityFn());
     }

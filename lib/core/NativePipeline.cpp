@@ -403,6 +403,13 @@ bool runInterfacePruningStage(const NativeStageConfig &Stage,
   if (!Config.Enable) {
     return true;
   }
+  // 先把整块 aggregate 的 extract 折成逐字段形式，让 call 返回 struct 的
+  // 用户只剩 extractvalue；否则 apply 会因为 phi/store 整块用户跳过函数。
+  uint64_t scalarized = scalarizeAggregateExtracts(Context.Module);
+  if (Config.Report && scalarized != 0) {
+    llvm::errs() << "Native interface pruning scalarize: " << scalarized
+                 << " extracts\n";
+  }
   NativeInterfacePruningOptions Options;
   Options.Report = Config.Report;
   Options.PinnedFunctions = &Context.PinnedFunctions;
