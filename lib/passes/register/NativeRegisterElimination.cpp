@@ -329,6 +329,56 @@ runNativeRegisterElimination(llvm::Module &module,
     markSignatureCallArgStores(signatureState, summary);
     rewriteSignatureShapes(module, signatureState, units, abi, summary,
                            options.UnprovenVarArgBareRead);
+    // 第一遍 builder 的 clobber 占位是在 shape 定稿前生成的；重写完成后
+    // 按最终 shape 统一解析一次，能解析的直接换成调用结果，不留给最终
+    // cleanup 落裸读。
+    {
+      uint64_t resolved = 0;
+      for (const ClobberPlaceholder &record :
+           signatureState.ClobberPlaceholders) {
+        auto *placeholder =
+            llvm::dyn_cast_or_null<llvm::CallInst>(record.Placeholder);
+        if (placeholder == nullptr || placeholder->getParent() == nullptr ||
+            placeholder->use_empty()) {
+          continue;
+        }
+        llvm::CallBase *producer = nullptr;
+        for (auto it = placeholder->getIterator();
+             it != placeholder->getParent()->begin();) {
+          --it;
+          auto *candidate = llvm::dyn_cast<llvm::CallBase>(&*it);
+          if (candidate == nullptr) {
+            continue;
+          }
+          llvm::Function *callee = candidate->getCalledFunction();
+          if (callee != nullptr &&
+              callee->getName().starts_with("notdec.")) {
+            continue;
+          }
+          producer = candidate;
+          break;
+        }
+        if (producer == nullptr || producer->getType()->isVoidTy()) {
+          continue;
+        }
+        const SignatureShape *shape = shapeForCall(signatureState, *producer);
+        if (shape == nullptr) {
+          continue;
+        }
+        RegisterRangeKey key{record.Global, record.BitOffset,
+                             record.BitWidth};
+        llvm::IRBuilder<> builder(placeholder);
+        llvm::Value *value =
+            extractReturnRange(builder, *shape, *producer, key);
+        if (value == nullptr || value->getType() != placeholder->getType()) {
+          continue;
+        }
+        placeholder->replaceAllUsesWith(value);
+        placeholder->eraseFromParent();
+        ++resolved;
+      }
+      summary.ClobberPlaceholdersResolved = resolved;
+    }
     // Stage 2：签名/SSA 都稳定之后，把"自己取变参"的手写菱形折成 va_arg。
     (void)foldManualVaArgSequences(module);
     eraseUnusedSummaryHelperDeclarations(module);
@@ -437,6 +487,8 @@ void printNativeRegisterEliminationSummary(
      << " entry_range_rejected_reads=" << summary.EntryRangeRejectedReads
      << " call_returns=" << summary.CallReturnValues
      << " call_clobbers=" << summary.CallClobberValues
+     << " clobber_placeholders_resolved="
+     << summary.ClobberPlaceholdersResolved
      << " abi_undefined_returns=" << summary.AbiUndefinedReturnValues
      << " call_arg_stores_marked=" << summary.CallArgStoresMarked
      << " calls_rewritten=" << summary.CallsRewritten

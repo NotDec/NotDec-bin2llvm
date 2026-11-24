@@ -1238,6 +1238,9 @@ llvm::Value *FunctionBuilder::callRangeValue(llvm::CallBase &call,
     value->setMetadata("notdec.register.summary_ssa.call_value",
                        callRangeValueNode(range, &call));
     CallRangeValues.emplace(key, value);
+    SignatureState.ClobberPlaceholders.push_back(
+        ClobberPlaceholder{value, unit->Global, range.BitOffset,
+                           static_cast<uint32_t>(range.BitWidth)});
     ++Summary.CallClobberValues;
     // 调用点后 ABI 输出寄存器被读的证据：返回槽唯一由签名决定，
     // addDemandedExternalReturns 用这份证据给未知外部补返回槽，

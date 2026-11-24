@@ -242,3 +242,23 @@
      归零）。
   2. F1.1：给 dead post-call read 加 syntactic demand（目标：writes-no-demand
      变成可裁剪的返回槽，再由 F2 删除）。
+
+### 2026-11-24 F1.3：重写后按最终 shape 解析 clobber 占位
+
+- 第一遍 builder 在 shape 定稿前生成的 `summary_clobber` 占位登记到
+  `SignatureRewriteState::ClobberPlaceholders`（WeakVH + unit/位段）。
+- `rewriteSignatureShapes` 之后统一解析：占位往前找最近的 real call，
+  `shapeForCall` 拿最终 shape，`extractReturnRange` 能覆盖该 range 就替换成
+  调用结果；覆盖不了就留给最终 cleanup 落裸读。
+- 效果：
+  - `clobber_placeholders_resolved=8767`；
+  - 裸读 8,700 → **7,098**（local 6,519 + boundary 579），unknown 22 不变，
+    verify ok；IR 指令 1,075,125。
+  - residual 6,216 → 4,561：external 2,976、indirect 472、internal 1,113。
+  - internal 细分：writes-demanded 1,345 → **74**；writes-no-demand 981；
+    missing-fact 141 → 58。
+- 单测 19/19；fortune i386 回归通过；`llvm-as` + `opt -passes=verify` 通过。
+- 下一步 F1.1：writes-no-demand 981 的读在需求层是死的（`valueDemand`/死帧槽
+  过滤），需要 syntactic read demand（读到了就要求 callee 返回），预计要在
+  builder 发现未载体读后把 `(callee, unit, range)` 反馈给 shape/demand，
+  再重建一轮。

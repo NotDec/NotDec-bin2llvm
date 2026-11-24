@@ -284,6 +284,16 @@ struct RangeReturnHelper {
   llvm::CallInst *Helper = nullptr;
 };
 
+// 第一遍 builder 在 shape 还没最终确定时产生的调用后状态占位。签名重写
+// 之后这些占位可能已经能由最终 shape 解析（返回槽里有这个 unit/range），
+// 需要在 cleanup 把它们换成真实返回值，而不是落成裸读。
+struct ClobberPlaceholder {
+  llvm::WeakVH Placeholder;
+  llvm::GlobalVariable *Global = nullptr;
+  uint64_t BitOffset = 0;
+  uint32_t BitWidth = 0;
+};
+
 struct SignatureRewriteState {
   std::map<llvm::Function *, SignatureShape> Shapes;
   // Indirect calls do not have a callee Function to hang a rewritten type on.
@@ -322,6 +332,7 @@ struct SignatureRewriteState {
   std::map<llvm::CallBase *, std::map<std::string, llvm::CallInst *>>
       ReturnHelpers;
   std::map<llvm::CallBase *, std::vector<RangeReturnHelper>> RangeReturnHelpers;
+  std::vector<ClobberPlaceholder> ClobberPlaceholders;
   std::map<llvm::Function *,
            std::map<llvm::ReturnInst *, std::vector<llvm::Value *>>>
       FunctionReturns;
