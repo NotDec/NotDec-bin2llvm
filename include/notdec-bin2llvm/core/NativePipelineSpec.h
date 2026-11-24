@@ -122,6 +122,13 @@ struct NativeRegisterEliminationConfig {
   std::vector<std::string> IgnoredRegisters;
 };
 
+struct NativeInterfacePruningConfig {
+  bool Enable = false;
+  bool RemoveReturns = true;
+  bool RemoveParams = false;
+  bool Report = true;
+};
+
 struct NativeFinalCleanupOptions {
   enum class GlobalDceMode { Auto, Enabled, Disabled };
   GlobalDceMode GlobalDce = GlobalDceMode::Auto;
@@ -131,6 +138,7 @@ struct NativeFinalCleanupOptions {
 enum class NativeStageKind {
   InstCombine,
   RegisterElimination,
+  InterfacePruning,
   FunctionPointerPromotion,
   PostRewritePeephole,
   IROverride,
@@ -146,6 +154,7 @@ struct NativeStageConfig {
   std::string Name;
   NativeInstCombineOptions InstCombine;
   NativeRegisterEliminationConfig RegisterElimination;
+  NativeInterfacePruningConfig InterfacePruning;
   NativeIROverrideOptions IROverride;
   NativeFinalCleanupOptions FinalCleanup;
 };

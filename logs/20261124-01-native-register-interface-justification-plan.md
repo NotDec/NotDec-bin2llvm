@@ -265,3 +265,23 @@
   死值链删除直接处理。
 - `native_frame.keep` 标记的帧槽按"可能被回调观察"保守处理（keep 视为逃逸
   sink），这些帧槽的保存值不删；只删没有 sink、且不写逃逸内存/keep 帧的值。
+
+### 2026-11-24 F2：interface-pruning 新 stage（返回类型级删除）
+
+- 新 stage 接在 `register-elimination` 之后（config 名 `interface-pruning`，
+  默认 `enable=false`，避免未验证前影响默认产物）。
+- 分析复用价值层 useful/fed 核心，寄存器无关；`native_frame.keep` 按逃逸
+  sink 保守处理。hexx64（register-elimination 后）：
+  `functions=6187 useful_params=13363 fed_params=11380 unused_params=306
+  return_fields=7479 useful_returns=3590 dropped_returns=3889
+  bare_reads=11038 useful_bare_reads=911 dead_bare_reads=10127`。
+- apply 本轮只做**返回类型级删除**（形参留到下一轮）：返回 struct 去掉没人
+  用的字段，全删光 → void；调用点 extractvalue 下标重映射。
+  - 不造 0、不造 unknown：如果被裁字段的 extractvalue 还有用户，就保守保留
+    该字段（死链留给后续 DCE），所以实际移除 2,449 个字段，1,440 个被保留。
+  - `rebuilt=2078 return_fields_removed=2449 skipped=205 params_removed=0`。
+- 效果（启用 stage）：裸读 7,098 → **6,225**（local 5,753 + boundary 472），
+  unknown 22 不升，verify ok，IR 指令 1,063,632；`llvm-as` + opt verify 通过。
+  19/19 单测、默认配置下 fortune 回归通过（stage 默认关）。
+- 待办：F2 形参类型级删除；被保留字段的死链删除/迭代；默认开启前的 fortune
+  配置回归。

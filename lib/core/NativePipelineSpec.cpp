@@ -474,6 +474,24 @@ bool parseFinalCleanupOptions(const Object &Options, StringRef Path,
                   Cleanup.PreserveAddressTaken, Path, Error);
 }
 
+bool parseInterfacePruningOptions(const Object &Options, StringRef Path,
+                                   NativeStageConfig &Stage,
+                                   std::string &Error) {
+  if (!checkKeys(Options, {"enable", "remove_returns", "remove_params",
+                           "report"},
+                 Path, Error)) {
+    return false;
+  }
+  return readBool(Options, "enable", Stage.InterfacePruning.Enable, Path,
+                  Error) &&
+         readBool(Options, "remove_returns",
+                  Stage.InterfacePruning.RemoveReturns, Path, Error) &&
+         readBool(Options, "remove_params", Stage.InterfacePruning.RemoveParams,
+                  Path, Error) &&
+         readBool(Options, "report", Stage.InterfacePruning.Report, Path,
+                  Error);
+}
+
 bool parseNoOptions(const Object &Options, StringRef Path,
                     NativeStageConfig &Stage, std::string &Error) {
   (void)Stage;
@@ -486,6 +504,9 @@ const NativeStageDescriptor StageDescriptors[] = {
     {"register-elimination", NativeStageKind::RegisterElimination,
      /*Repeatable=*/false, /*Filterable=*/false,
      &parseRegisterEliminationOptions},
+    {"interface-pruning", NativeStageKind::InterfacePruning,
+     /*Repeatable=*/false, /*Filterable=*/false,
+     &parseInterfacePruningOptions},
     {"function-pointer-promotion", NativeStageKind::FunctionPointerPromotion,
      /*Repeatable=*/false, /*Filterable=*/false, &parseNoOptions},
     {"post-rewrite-peephole", NativeStageKind::PostRewritePeephole,
@@ -538,6 +559,7 @@ NativeConfig defaultNativeConfig(NativePipelineInput Input) {
 
   append("instcombine");
   append("register-elimination");
+  append("interface-pruning");
   append("instcombine");
   if (Input == NativePipelineInput::Binary) {
     append("function-pointer-promotion");
@@ -882,6 +904,14 @@ Object nativeStageOptionsToJson(const NativeStageConfig &Stage) {
       Registers.push_back(Register);
     }
     Options["ignored_registers"] = std::move(Registers);
+    break;
+  }
+  case NativeStageKind::InterfacePruning: {
+    const NativeInterfacePruningConfig &Pruning = Stage.InterfacePruning;
+    Options["enable"] = Pruning.Enable;
+    Options["remove_returns"] = Pruning.RemoveReturns;
+    Options["remove_params"] = Pruning.RemoveParams;
+    Options["report"] = Pruning.Report;
     break;
   }
   case NativeStageKind::FunctionPointerPromotion:

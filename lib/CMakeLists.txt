@@ -38,6 +38,7 @@ add_library(notdec-bin2llvm-core STATIC
   passes/register/RegisterExternalShapes.cpp
   passes/register/RegisterModel.cpp
   passes/register/RegisterSignatureRewrite.cpp
+  passes/register/InterfacePruning.cpp
   passes/register/RegisterSignatureSlots.cpp
   passes/stack/NativeStackAddress.cpp
   passes/stack/NativeStackCanaryCleanup.cpp

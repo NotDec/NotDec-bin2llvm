@@ -1,0 +1,1198 @@
+#include "notdec-bin2llvm/passes/register/NativeInterfacePruning.h"
+
+#include "RegisterEliminationInternal.h"
+#include "core/NotDecIntrinsics.h"
+#include "passes/register/RegisterModel.h"
+
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/ADT/SmallVector.h"
+#include "llvm/Analysis/ValueTracking.h"
+#include "llvm/IR/CFG.h"
+#include "llvm/IR/Constants.h"
+#include "llvm/IR/Function.h"
+#include "llvm/IR/GlobalValue.h"
+#include "llvm/IR/GlobalVariable.h"
+#include "llvm/IR/InstIterator.h"
+#include "llvm/IR/IRBuilder.h"
+#include "llvm/IR/InstrTypes.h"
+#include "llvm/IR/Instructions.h"
+#include "llvm/IR/IntrinsicInst.h"
+#include "llvm/IR/Module.h"
+#include "llvm/IR/Operator.h"
+#include "llvm/Support/raw_ostream.h"
+
+#include <algorithm>
+#include <deque>
+#include <map>
+#include <set>
+#include <string>
+#include <tuple>
+#include <utility>
+#include <vector>
+
+namespace notdec::bin2llvm {
+
+namespace {
+
+bool hasExternalAbiConvention(const llvm::Function &function) {
+  llvm::MDNode *metadata = function.getMetadata("notdec.abi");
+  if (metadata == nullptr) {
+    return false;
+  }
+  for (const llvm::MDOperand &operand : metadata->operands()) {
+    auto *text = llvm::dyn_cast_or_null<llvm::MDString>(operand.get());
+    if (text != nullptr && text->getString() == "conventions=external") {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool isRegisterGlobalPointer(const llvm::Value *value) {
+  if (value == nullptr || !value->getType()->isPointerTy()) {
+    return false;
+  }
+  const llvm::Value *underlying = llvm::getUnderlyingObject(value);
+  auto *global = llvm::dyn_cast_or_null<llvm::GlobalVariable>(
+      const_cast<llvm::Value *>(underlying));
+  return global != nullptr && global->getMetadata("notdec.register") != nullptr;
+}
+
+bool isBareRegisterRead(const llvm::Instruction &instruction) {
+  if (auto *load = llvm::dyn_cast<llvm::LoadInst>(&instruction)) {
+    return isRegisterGlobalPointer(load->getPointerOperand());
+  }
+  auto *call = llvm::dyn_cast<llvm::CallBase>(&instruction);
+  if (call == nullptr || call->arg_size() == 0) {
+    return false;
+  }
+  llvm::Function *callee = call->getCalledFunction();
+  if (callee == nullptr ||
+      !callee->getName().starts_with("notdec.partial_read.")) {
+    return false;
+  }
+  return isRegisterGlobalPointer(call->getArgOperand(0));
+}
+
+bool isBareRegisterReadValue(const llvm::Value *value) {
+  auto *instruction = llvm::dyn_cast_or_null<llvm::Instruction>(value);
+  return instruction != nullptr && isBareRegisterRead(*instruction);
+}
+
+unsigned returnFieldCount(const llvm::Function &function) {
+  llvm::Type *type = function.getReturnType();
+  if (type->isVoidTy()) {
+    return 0;
+  }
+  if (auto *structType = llvm::dyn_cast<llvm::StructType>(type)) {
+    return structType->getNumElements();
+  }
+  return 1;
+}
+
+const llvm::AllocaInst *localAllocaOf(const llvm::Value *pointer,
+                                      const llvm::Function &function) {
+  if (pointer == nullptr || !pointer->getType()->isPointerTy()) {
+    return nullptr;
+  }
+  const llvm::Value *underlying = llvm::getUnderlyingObject(pointer);
+  const auto *alloca =
+      llvm::dyn_cast_or_null<llvm::AllocaInst>(underlying);
+  if (alloca == nullptr || alloca->getFunction() != &function) {
+    return nullptr;
+  }
+  return alloca;
+}
+
+// 本地 alloca 是否逃逸。逃逸的 alloca 的 store 是 sink；不逃逸的只当函数内
+// 数据流处理（store 通过后续 useful load 反向标记）。
+bool allocaEscapes(const llvm::AllocaInst &alloca) {
+  llvm::SmallVector<const llvm::Value *, 8> worklist{&alloca};
+  llvm::SmallPtrSet<const llvm::Value *, 16> seen;
+  while (!worklist.empty()) {
+    const llvm::Value *value = worklist.pop_back_val();
+    if (!seen.insert(value).second) {
+      continue;
+    }
+    for (const llvm::User *user : value->users()) {
+      if (auto *load = llvm::dyn_cast<llvm::LoadInst>(user)) {
+        if (load->getPointerOperand() == value) {
+          continue;
+        }
+        return true;
+      }
+      if (auto *store = llvm::dyn_cast<llvm::StoreInst>(user)) {
+        if (store->getPointerOperand() == value) {
+          continue;
+        }
+        return true;
+      }
+      if (auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(user)) {
+        worklist.push_back(gep);
+        continue;
+      }
+      if (auto *cast = llvm::dyn_cast<llvm::BitCastInst>(user)) {
+        worklist.push_back(cast);
+        continue;
+      }
+      if (auto *intrinsic = llvm::dyn_cast<llvm::IntrinsicInst>(user)) {
+        if (intrinsic->isLifetimeStartOrEnd()) {
+          continue;
+        }
+        return true;
+      }
+      if (auto *call = llvm::dyn_cast<llvm::CallBase>(user)) {
+        llvm::Function *callee = call->getCalledFunction();
+        // keep 标记说明帧可能被回调/未知指针观察；保守当成逃逸 sink。
+        if (callee != nullptr &&
+            callee->getName().starts_with(
+                "notdec.register.native_frame.keep")) {
+          return true;
+        }
+        return true;
+      }
+      return true;
+    }
+  }
+  return false;
+}
+
+bool storeIsObservableSink(const llvm::StoreInst &store) {
+  const llvm::Value *pointer = store.getPointerOperand();
+  if (isRegisterGlobalPointer(pointer)) {
+    return false;
+  }
+  const llvm::AllocaInst *alloca =
+      localAllocaOf(pointer, *store.getFunction());
+  if (alloca != nullptr && !allocaEscapes(*alloca)) {
+    return false;
+  }
+  return true;
+}
+
+bool isExternalCall(const llvm::CallBase &call,
+                    const std::map<llvm::Function *, bool> &external) {
+  if (isNotDecRegisterHelperCall(call)) {
+    return false;
+  }
+  llvm::Function *callee = call.getCalledFunction();
+  if (callee == nullptr) {
+    return true;
+  }
+  if (callee->isIntrinsic()) {
+    return false;
+  }
+  if (callee->isDeclaration()) {
+    return true;
+  }
+  auto it = external.find(callee);
+  return it != external.end() && it->second;
+}
+
+bool isNotDecValueHelper(llvm::StringRef name) {
+  return name.starts_with("notdec.unknown") ||
+         name.starts_with("notdec.register.summary_clobber") ||
+         name.starts_with("notdec.vararg_unknown");
+}
+
+} // namespace
+
+bool isInterfacePruningExternallyVisible(
+    const llvm::Function &function) {
+  if (function.isDeclaration()) {
+    return true;
+  }
+  return !function.hasLocalLinkage() || function.hasAddressTaken() ||
+         hasExternalAbiConvention(function);
+}
+
+namespace {
+
+class Justifier {
+public:
+  Justifier(llvm::Module &module,
+            const NativeInterfacePruningOptions &options)
+      : Module(module), Options(options) {
+    build();
+  }
+
+  NativeInterfacePruningResult run();
+
+private:
+  void build();
+  void seedSinks();
+  void drainWorklist();
+  void processValue(llvm::Value *value);
+  void processInstruction(llvm::Instruction &instruction);
+  void processCallResult(llvm::CallBase &call);
+  void markValue(llvm::Value *value);
+  void markParam(llvm::Function *function, unsigned index);
+  void markReturn(llvm::Function *function, unsigned index);
+  void markReturnField(llvm::Value *value, unsigned index);
+  void markAllInsertedValues(llvm::Value *value);
+  void markAggregateStores(llvm::AllocaInst &alloca);
+  void computeFedState();
+  bool isExternal(const llvm::Function &function) const;
+
+  llvm::Module &Module;
+  const NativeInterfacePruningOptions &Options;
+  std::map<llvm::Function *, bool> External;
+  std::map<llvm::Function *, unsigned> ReturnFields;
+  std::map<llvm::Function *, std::vector<llvm::CallBase *>> CallSites;
+  std::map<llvm::Function *, std::set<unsigned>> UsefulParams;
+  std::map<llvm::Function *, std::set<unsigned>> UsefulReturns;
+  std::map<llvm::Function *, std::set<unsigned>> FedParams;
+  llvm::DenseSet<llvm::Value *> UsefulValues;
+  std::deque<llvm::Value *> Worklist;
+};
+
+void Justifier::build() {
+  for (llvm::Function &function : Module) {
+    if (function.isDeclaration()) {
+      continue;
+    }
+    bool external = isInterfacePruningExternallyVisible(function);
+    if (!external && Options.PinnedFunctions != nullptr &&
+        Options.PinnedFunctions->count(function.getName().str()) != 0) {
+      external = true;
+    }
+    External[&function] = external;
+    ReturnFields[&function] = returnFieldCount(function);
+  }
+  for (llvm::Function &function : Module) {
+    if (function.isDeclaration()) {
+      continue;
+    }
+    for (llvm::BasicBlock &block : function) {
+      for (llvm::Instruction &instruction : block) {
+        auto *call = llvm::dyn_cast<llvm::CallBase>(&instruction);
+        if (call == nullptr) {
+          continue;
+        }
+        llvm::Function *callee = call->getCalledFunction();
+        if (callee != nullptr && !callee->isDeclaration() &&
+            External.count(callee) != 0) {
+          CallSites[callee].push_back(call);
+        }
+      }
+    }
+  }
+}
+
+bool Justifier::isExternal(const llvm::Function &function) const {
+  auto it = External.find(const_cast<llvm::Function *>(&function));
+  return it != External.end() && it->second;
+}
+
+void Justifier::markValue(llvm::Value *value) {
+  if (value == nullptr || llvm::isa<llvm::Constant>(value) ||
+      llvm::isa<llvm::GlobalValue>(value) ||
+      llvm::isa<llvm::BasicBlock>(value) ||
+      llvm::isa<llvm::MetadataAsValue>(value)) {
+    return;
+  }
+  if (!UsefulValues.insert(value).second) {
+    return;
+  }
+  Worklist.push_back(value);
+}
+
+void Justifier::markParam(llvm::Function *function, unsigned index) {
+  if (function == nullptr || function->isDeclaration() ||
+      index >= function->arg_size()) {
+    return;
+  }
+  if (!UsefulParams[function].insert(index).second) {
+    return;
+  }
+  markValue(function->getArg(index));
+  auto it = CallSites.find(function);
+  if (it == CallSites.end()) {
+    return;
+  }
+  for (llvm::CallBase *call : it->second) {
+    if (index < call->arg_size()) {
+      markValue(call->getArgOperand(index));
+    }
+  }
+}
+
+void Justifier::markReturn(llvm::Function *function, unsigned index) {
+  if (function == nullptr || function->isDeclaration() ||
+      index >= returnFieldCount(*function)) {
+    return;
+  }
+  if (!UsefulReturns[function].insert(index).second) {
+    return;
+  }
+  for (llvm::BasicBlock &block : *function) {
+    auto *ret = llvm::dyn_cast<llvm::ReturnInst>(block.getTerminator());
+    if (ret == nullptr || ret->getReturnValue() == nullptr) {
+      continue;
+    }
+    markReturnField(ret->getReturnValue(), index);
+  }
+}
+
+void Justifier::markReturnField(llvm::Value *value, unsigned index) {
+  llvm::SmallVector<llvm::Value *, 8> worklist{value};
+  llvm::SmallPtrSet<llvm::Value *, 16> seen;
+  while (!worklist.empty()) {
+    llvm::Value *current = worklist.pop_back_val();
+    if (current == nullptr || !seen.insert(current).second) {
+      continue;
+    }
+    if (llvm::isa<llvm::UndefValue>(current) ||
+        llvm::isa<llvm::Constant>(current)) {
+      continue;
+    }
+    if (auto *insert = llvm::dyn_cast<llvm::InsertValueInst>(current)) {
+      llvm::ArrayRef<unsigned> indices = insert->getIndices();
+      if (!indices.empty() && indices.front() == index) {
+        markValue(insert->getInsertedValueOperand());
+      } else {
+        worklist.push_back(insert->getAggregateOperand());
+      }
+      continue;
+    }
+    if (auto *phi = llvm::dyn_cast<llvm::PHINode>(current)) {
+      for (llvm::Value *incoming : phi->incoming_values()) {
+        worklist.push_back(incoming);
+      }
+      continue;
+    }
+    if (auto *select = llvm::dyn_cast<llvm::SelectInst>(current)) {
+      worklist.push_back(select->getTrueValue());
+      worklist.push_back(select->getFalseValue());
+      continue;
+    }
+    if (auto *call = llvm::dyn_cast<llvm::CallBase>(current)) {
+      llvm::Function *callee = call->getCalledFunction();
+      if (callee != nullptr && !callee->isDeclaration() &&
+          !isNotDecRegisterHelperCall(*call)) {
+        markReturn(callee, index);
+      } else {
+        markValue(current);
+      }
+      continue;
+    }
+    markValue(current);
+  }
+}
+
+void Justifier::markAllInsertedValues(llvm::Value *value) {
+  llvm::SmallVector<llvm::Value *, 8> worklist{value};
+  llvm::SmallPtrSet<llvm::Value *, 16> seen;
+  while (!worklist.empty()) {
+    llvm::Value *current = worklist.pop_back_val();
+    if (current == nullptr || !seen.insert(current).second) {
+      continue;
+    }
+    if (auto *insert = llvm::dyn_cast<llvm::InsertValueInst>(current)) {
+      markValue(insert->getInsertedValueOperand());
+      worklist.push_back(insert->getAggregateOperand());
+      continue;
+    }
+    if (auto *phi = llvm::dyn_cast<llvm::PHINode>(current)) {
+      for (llvm::Value *incoming : phi->incoming_values()) {
+        worklist.push_back(incoming);
+      }
+      continue;
+    }
+    if (auto *select = llvm::dyn_cast<llvm::SelectInst>(current)) {
+      worklist.push_back(select->getTrueValue());
+      worklist.push_back(select->getFalseValue());
+      continue;
+    }
+    if (auto *call = llvm::dyn_cast<llvm::CallBase>(current)) {
+      llvm::Function *callee = call->getCalledFunction();
+      if (callee != nullptr && !callee->isDeclaration() &&
+          !isNotDecRegisterHelperCall(*call)) {
+        for (unsigned index = 0; index < returnFieldCount(*callee); ++index) {
+          markReturn(callee, index);
+        }
+      }
+      continue;
+    }
+  }
+}
+
+void Justifier::markAggregateStores(llvm::AllocaInst &alloca) {
+  // 通过派生指针（GEP/bitcast）找 store：只看 alloca 的直接 user 会漏掉
+  // `store ..., gep alloca, i`，从而把喂给本地栈槽的参数误判成 dead。
+  llvm::SmallVector<const llvm::Value *, 8> worklist{&alloca};
+  llvm::SmallPtrSet<const llvm::Value *, 16> seen;
+  while (!worklist.empty()) {
+    const llvm::Value *value = worklist.pop_back_val();
+    if (!seen.insert(value).second) {
+      continue;
+    }
+    for (const llvm::User *user : value->users()) {
+      if (auto *store = llvm::dyn_cast<llvm::StoreInst>(user)) {
+        if (llvm::getUnderlyingObject(store->getPointerOperand()) == &alloca) {
+          markValue(const_cast<llvm::Value *>(store->getValueOperand()));
+          markValue(const_cast<llvm::Value *>(store->getPointerOperand()));
+        }
+        continue;
+      }
+      if (llvm::isa<llvm::GetElementPtrInst>(user) ||
+          llvm::isa<llvm::BitCastInst>(user)) {
+        worklist.push_back(user);
+      }
+    }
+  }
+}
+
+void Justifier::processValue(llvm::Value *value) {
+  if (auto *argument = llvm::dyn_cast<llvm::Argument>(value)) {
+    markParam(argument->getParent(), argument->getArgNo());
+    return;
+  }
+  if (auto *instruction = llvm::dyn_cast<llvm::Instruction>(value)) {
+    processInstruction(*instruction);
+  }
+}
+
+void Justifier::processCallResult(llvm::CallBase &call) {
+  if (call.getType()->isVoidTy()) {
+    return;
+  }
+  llvm::Function *callee = call.getCalledFunction();
+  if (callee != nullptr && isNotDecRegisterHelperCall(call)) {
+    llvm::StringRef name = callee->getName();
+    if (name.starts_with("notdec.partial_read.") ||
+        isNotDecValueHelper(name)) {
+      return;
+    }
+    for (unsigned index = 0; index < call.arg_size(); ++index) {
+      markValue(call.getArgOperand(index));
+    }
+    return;
+  }
+  if (callee == nullptr || callee->isDeclaration() || isExternal(*callee)) {
+    for (unsigned index = 0; index < call.arg_size(); ++index) {
+      markValue(call.getArgOperand(index));
+    }
+    return;
+  }
+  // 内部 callee 的整个返回值被使用：所有返回字段都有用。
+  for (unsigned index = 0; index < returnFieldCount(*callee); ++index) {
+    markReturn(callee, index);
+  }
+}
+
+void Justifier::processInstruction(llvm::Instruction &instruction) {
+  if (auto *load = llvm::dyn_cast<llvm::LoadInst>(&instruction)) {
+    markValue(load->getPointerOperand());
+    const llvm::Value *underlying =
+        llvm::getUnderlyingObject(load->getPointerOperand());
+    if (auto *alloca = llvm::dyn_cast_or_null<llvm::AllocaInst>(
+            const_cast<llvm::Value *>(underlying))) {
+      if (alloca->getFunction() == load->getFunction()) {
+        markAggregateStores(*alloca);
+      }
+    }
+    return;
+  }
+  if (auto *store = llvm::dyn_cast<llvm::StoreInst>(&instruction)) {
+    markValue(store->getValueOperand());
+    markValue(store->getPointerOperand());
+    return;
+  }
+  if (auto *phi = llvm::dyn_cast<llvm::PHINode>(&instruction)) {
+    for (llvm::Value *incoming : phi->incoming_values()) {
+      markValue(incoming);
+    }
+    return;
+  }
+  if (auto *select = llvm::dyn_cast<llvm::SelectInst>(&instruction)) {
+    markValue(select->getCondition());
+    markValue(select->getTrueValue());
+    markValue(select->getFalseValue());
+    return;
+  }
+  if (auto *extract = llvm::dyn_cast<llvm::ExtractValueInst>(&instruction)) {
+    llvm::Value *aggregate = extract->getAggregateOperand();
+    if (auto *call = llvm::dyn_cast<llvm::CallBase>(aggregate)) {
+      llvm::Function *callee = call->getCalledFunction();
+      if (callee != nullptr && !callee->isDeclaration() &&
+          !isNotDecRegisterHelperCall(*call) && !isExternal(*callee)) {
+        if (extract->getNumIndices() == 1) {
+          markReturn(callee, extract->getIndices().front());
+        } else {
+          for (unsigned index = 0; index < returnFieldCount(*callee);
+               ++index) {
+            markReturn(callee, index);
+          }
+        }
+        return;
+      }
+    }
+    markValue(aggregate);
+    return;
+  }
+  if (auto *insert = llvm::dyn_cast<llvm::InsertValueInst>(&instruction)) {
+    bool isContainer = true;
+    for (llvm::User *user : insert->users()) {
+      if (!llvm::isa<llvm::InsertValueInst>(user) &&
+          !llvm::isa<llvm::ReturnInst>(user)) {
+        isContainer = false;
+        break;
+      }
+    }
+    if (isContainer) {
+      return;
+    }
+    markAllInsertedValues(insert);
+    return;
+  }
+  if (auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(&instruction)) {
+    markValue(gep->getPointerOperand());
+    for (llvm::Value *index : gep->indices()) {
+      markValue(index);
+    }
+    return;
+  }
+  if (auto *call = llvm::dyn_cast<llvm::CallBase>(&instruction)) {
+    processCallResult(*call);
+    return;
+  }
+  if (llvm::isa<llvm::AllocaInst>(&instruction)) {
+    return;
+  }
+  for (llvm::Value *operand : instruction.operands()) {
+    markValue(operand);
+  }
+}
+
+void Justifier::seedSinks() {
+  for (llvm::Function &function : Module) {
+    if (function.isDeclaration() || !isExternal(function)) {
+      continue;
+    }
+    for (unsigned index = 0; index < returnFieldCount(function); ++index) {
+      markReturn(&function, index);
+    }
+  }
+  for (llvm::Function &function : Module) {
+    if (function.isDeclaration()) {
+      continue;
+    }
+    for (llvm::BasicBlock &block : function) {
+      for (llvm::Instruction &instruction : block) {
+        if (auto *store = llvm::dyn_cast<llvm::StoreInst>(&instruction)) {
+          if (storeIsObservableSink(*store)) {
+            markValue(store->getValueOperand());
+            markValue(store->getPointerOperand());
+          }
+          continue;
+        }
+        if (auto *branch = llvm::dyn_cast<llvm::BranchInst>(&instruction)) {
+          if (branch->isConditional()) {
+            markValue(branch->getCondition());
+          }
+          continue;
+        }
+        if (auto *switchInst =
+                llvm::dyn_cast<llvm::SwitchInst>(&instruction)) {
+          markValue(switchInst->getCondition());
+          continue;
+        }
+        if (auto *resume = llvm::dyn_cast<llvm::ResumeInst>(&instruction)) {
+          markValue(resume->getValue());
+          continue;
+        }
+        if (auto *call = llvm::dyn_cast<llvm::CallBase>(&instruction)) {
+          if (isExternalCall(*call, External)) {
+            for (unsigned index = 0; index < call->arg_size(); ++index) {
+              markValue(call->getArgOperand(index));
+            }
+            if (call->isIndirectCall()) {
+              markValue(call->getCalledOperand());
+            }
+            continue;
+          }
+          auto *intrinsic = llvm::dyn_cast<llvm::IntrinsicInst>(call);
+          if (intrinsic != nullptr && intrinsic->mayWriteToMemory()) {
+            for (unsigned index = 0; index < call->arg_size(); ++index) {
+              markValue(call->getArgOperand(index));
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+void Justifier::drainWorklist() {
+  while (!Worklist.empty()) {
+    llvm::Value *value = Worklist.front();
+    Worklist.pop_front();
+    processValue(value);
+  }
+}
+
+bool operandMayReal(llvm::Value *value,
+                    const llvm::DenseMap<llvm::Value *, bool> &mayReal,
+                    const std::map<llvm::Function *, std::set<unsigned>>
+                        &fed) {
+  if (value == nullptr) {
+    return false;
+  }
+  if (llvm::isa<llvm::UndefValue>(value) ||
+      llvm::isa<llvm::PoisonValue>(value)) {
+    return false;
+  }
+  if (llvm::isa<llvm::Constant>(value) || llvm::isa<llvm::GlobalValue>(value)) {
+    return true;
+  }
+  if (auto *argument = llvm::dyn_cast<llvm::Argument>(value)) {
+    auto it = fed.find(argument->getParent());
+    return it != fed.end() &&
+           it->second.count(argument->getArgNo()) != 0;
+  }
+  if (auto *instruction = llvm::dyn_cast<llvm::Instruction>(value)) {
+    return mayReal.lookup(instruction);
+  }
+  return false;
+}
+
+bool computeMayRealInstruction(
+    llvm::Instruction &instruction,
+    const llvm::DenseMap<llvm::Value *, bool> &mayReal,
+    const std::map<llvm::Function *, std::set<unsigned>> &fed) {
+  if (instruction.getType()->isVoidTy()) {
+    return false;
+  }
+  if (auto *load = llvm::dyn_cast<llvm::LoadInst>(&instruction)) {
+    return !isRegisterGlobalPointer(load->getPointerOperand());
+  }
+  if (auto *alloca = llvm::dyn_cast<llvm::AllocaInst>(&instruction)) {
+    (void)alloca;
+    return true;
+  }
+  if (auto *call = llvm::dyn_cast<llvm::CallBase>(&instruction)) {
+    llvm::Function *callee = call->getCalledFunction();
+    if (callee != nullptr && isNotDecRegisterHelperCall(*call)) {
+      llvm::StringRef name = callee->getName();
+      if (name.starts_with("notdec.partial_read.") ||
+          isNotDecValueHelper(name)) {
+        return false;
+      }
+      for (unsigned index = 0; index < call->arg_size(); ++index) {
+        if (operandMayReal(call->getArgOperand(index), mayReal, fed)) {
+          return true;
+        }
+      }
+      return false;
+    }
+    // 外部/内部调用结果一律按真实来源处理（保守；M1 可细化内部返回）。
+    return true;
+  }
+  for (llvm::Value *operand : instruction.operands()) {
+    if (operandMayReal(operand, mayReal, fed)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void Justifier::computeFedState() {
+  for (llvm::Function &function : Module) {
+    if (function.isDeclaration()) {
+      continue;
+    }
+    std::set<unsigned> &fed = FedParams[&function];
+    if (isExternal(function)) {
+      for (unsigned index = 0; index < function.arg_size(); ++index) {
+        fed.insert(index);
+      }
+    }
+    if (!fed.empty()) {
+      continue;
+    }
+  }
+  const unsigned maxRounds = 8;
+  for (unsigned round = 0; round < maxRounds; ++round) {
+    bool changed = false;
+    llvm::DenseMap<llvm::Value *, bool> mayReal;
+    for (unsigned pass = 0; pass < 4; ++pass) {
+      for (llvm::Function &function : Module) {
+        if (function.isDeclaration()) {
+          continue;
+        }
+        for (llvm::Instruction &instruction : llvm::instructions(function)) {
+          if (!instruction.getType()->isVoidTy()) {
+            bool value = computeMayRealInstruction(instruction, mayReal,
+                                                   FedParams);
+            if (value && !mayReal.lookup(&instruction)) {
+              mayReal[&instruction] = true;
+            }
+          }
+        }
+      }
+    }
+    for (auto &[callee, calls] : CallSites) {
+      if (callee->isDeclaration() || isExternal(*callee)) {
+        continue;
+      }
+      std::set<unsigned> &fed = FedParams[callee];
+      for (llvm::CallBase *call : calls) {
+        for (unsigned index = 0; index < call->arg_size(); ++index) {
+          if (fed.count(index) != 0) {
+            continue;
+          }
+          if (operandMayReal(call->getArgOperand(index), mayReal, FedParams)) {
+            fed.insert(index);
+            changed = true;
+          }
+        }
+      }
+    }
+    if (!changed) {
+      break;
+    }
+  }
+}
+
+NativeInterfacePruningResult Justifier::run() {
+  NativeInterfacePruningResult result;
+  seedSinks();
+  drainWorklist();
+  computeFedState();
+
+  uint64_t usefulInstructionValues = 0;
+  for (llvm::Function &function : Module) {
+    if (function.isDeclaration()) {
+      continue;
+    }
+    ++result.Summary.Functions;
+    result.Summary.Params += function.arg_size();
+    result.Summary.ReturnFields += returnFieldCount(function);
+    for (llvm::Instruction &instruction : llvm::instructions(function)) {
+      if (!instruction.getType()->isVoidTy()) {
+        ++result.Summary.Values;
+      }
+      if (UsefulValues.count(&instruction) != 0) {
+        ++usefulInstructionValues;
+      }
+      if (isBareRegisterRead(instruction)) {
+        ++result.Summary.BareReads;
+        const bool useful = UsefulValues.count(&instruction) != 0;
+        if (useful) {
+          ++result.Summary.UsefulBareReads;
+        } else {
+          ++result.Summary.DeadBareReads;
+        }
+        std::vector<std::string> &examples =
+            useful ? result.UsefulBareReadExamples
+                   : result.DeadBareReadExamples;
+        if (examples.size() < 5) {
+          std::string text;
+          llvm::raw_string_ostream stream(text);
+          instruction.print(stream);
+          stream.flush();
+          examples.push_back(function.getName().str() + ": " + text);
+        }
+      }
+    }
+  }
+  result.Summary.UsefulValues = usefulInstructionValues;
+
+  std::vector<std::tuple<uint64_t, std::string, uint64_t, uint64_t, uint64_t>>
+      examples;
+  for (llvm::Function &function : Module) {
+    if (function.isDeclaration()) {
+      continue;
+    }
+    const std::string name = function.getName().str();
+    const bool pinned =
+        isExternal(function) || hasExternalAbiConvention(function) ||
+        (Options.PinnedFunctions != nullptr &&
+         Options.PinnedFunctions->count(name) != 0);
+    std::vector<unsigned> unusedParams;
+    std::vector<unsigned> droppedReturns;
+    if (!pinned) {
+      auto paramsIt = UsefulParams.find(&function);
+      const bool varArg = function.isVarArg();
+      for (unsigned index = 0; index < function.arg_size(); ++index) {
+        const bool useful = paramsIt != UsefulParams.end() &&
+                            paramsIt->second.count(index) != 0;
+        if (!useful && !varArg) {
+          unusedParams.push_back(index);
+        }
+      }
+      auto returnsIt = UsefulReturns.find(&function);
+      for (unsigned index = 0; index < returnFieldCount(function); ++index) {
+        const bool useful = returnsIt != UsefulReturns.end() &&
+                            returnsIt->second.count(index) != 0;
+        if (!useful) {
+          droppedReturns.push_back(index);
+        }
+      }
+    }
+    result.Summary.UsefulParams +=
+        UsefulParams.count(&function) == 0
+            ? 0
+            : static_cast<uint64_t>(UsefulParams[&function].size());
+    result.Summary.FedParams +=
+        FedParams.count(&function) == 0
+            ? 0
+            : static_cast<uint64_t>(FedParams[&function].size());
+    result.Summary.UsefulReturnFields +=
+        UsefulReturns.count(&function) == 0
+            ? 0
+            : static_cast<uint64_t>(UsefulReturns[&function].size());
+    result.Summary.UnusedParams += unusedParams.size();
+    result.Summary.DroppedReturnFields += droppedReturns.size();
+    if (!unusedParams.empty()) {
+      result.UnusedParams[name] = std::move(unusedParams);
+    }
+    if (!droppedReturns.empty()) {
+      result.DroppedReturns[name] = std::move(droppedReturns);
+    }
+    const uint64_t weight =
+        (result.UnusedParams.count(name) == 0
+             ? 0
+             : result.UnusedParams[name].size()) +
+        (result.DroppedReturns.count(name) == 0
+             ? 0
+             : result.DroppedReturns[name].size());
+    if (weight != 0) {
+      examples.emplace_back(weight, name,
+                            result.UnusedParams.count(name) == 0
+                                ? 0
+                                : result.UnusedParams[name].size(),
+                            result.DroppedReturns.count(name) == 0
+                                ? 0
+                                : result.DroppedReturns[name].size(),
+                            function.arg_size());
+    }
+  }
+  std::sort(examples.begin(), examples.end(),
+            [](const auto &lhs, const auto &rhs) {
+              if (std::get<0>(lhs) != std::get<0>(rhs)) {
+                return std::get<0>(lhs) > std::get<0>(rhs);
+              }
+              return std::get<1>(lhs) < std::get<1>(rhs);
+            });
+  const size_t exampleLimit = std::min<size_t>(examples.size(), 8);
+  for (size_t index = 0; index < exampleLimit; ++index) {
+    const auto &[weight, name, droppedParams, droppedReturns, params] =
+        examples[index];
+    (void)weight;
+    result.Examples.push_back(
+        name + "(params=" + std::to_string(params) +
+        ",unused_params=" + std::to_string(droppedParams) +
+        ",dropped_returns=" + std::to_string(droppedReturns) + ")");
+  }
+  if (const char *trace = ::getenv("NOTDEC_JUSTIFY_TRACE")) {
+    llvm::SmallVector<llvm::StringRef, 8> names;
+    llvm::StringRef(trace).split(names, ',');
+    for (llvm::StringRef name : names) {
+      if (name.empty()) {
+        continue;
+      }
+      auto functionIt = std::find_if(
+          Module.begin(), Module.end(), [&](const llvm::Function &function) {
+            return function.getName() == name;
+          });
+      if (functionIt == Module.end()) {
+        result.Examples.push_back("trace " + name.str() + ": <missing>");
+        continue;
+      }
+      llvm::Function &function = *functionIt;
+      std::string info = "trace " + name.str() +
+                         " external=" +
+                         (isExternal(function) ? "true" : "false") +
+                         " return_fields=" +
+                         std::to_string(returnFieldCount(function)) +
+                         " useful_returns=" +
+                         std::to_string(UsefulReturns[&function].size()) +
+                         " dropped_returns=" +
+                         std::to_string(result.DroppedReturns.count(
+                                            name.str())
+                                            ? result.DroppedReturns[name.str()]
+                                                  .size()
+                                            : 0) +
+                         " params=" + std::to_string(function.arg_size()) +
+                         " useful_params=" +
+                         std::to_string(UsefulParams[&function].size()) +
+                         " fed_params=" +
+                         std::to_string(FedParams[&function].size()) +
+                         " unused_params=" +
+                         std::to_string(result.UnusedParams.count(name.str())
+                                            ? result.UnusedParams[name.str()]
+                                                  .size()
+                                            : 0);
+      result.Examples.push_back(std::move(info));
+    }
+  }
+  return result;
+}
+
+} // namespace
+
+NativeInterfacePruningResult analyzeNativeInterface(
+    llvm::Module &module,
+    const NativeInterfacePruningOptions &options) {
+  Justifier justifier(module, options);
+  return justifier.run();
+}
+
+
+
+NativeInterfacePruningApplySummary applyNativeInterfacePruning(
+    llvm::Module &module, const NativeInterfacePruningResult &result,
+    bool removeReturnFields, bool removeParams) {
+  (void)removeParams; // 形参类型级删除在下一阶段接入；本版只改返回类型。
+  NativeInterfacePruningApplySummary summary;
+  std::vector<llvm::Function *> functions;
+  for (llvm::Function &function : module) {
+    if (!function.isDeclaration()) {
+      functions.push_back(&function);
+    }
+  }
+  llvm::LLVMContext &context = module.getContext();
+  for (llvm::Function *function : functions) {
+    if (function->isDeclaration() || function->isVarArg() ||
+        function->hasAddressTaken() ||
+        isInterfacePruningExternallyVisible(*function)) {
+      continue;
+    }
+    auto dropIt = result.DroppedReturns.find(function->getName().str());
+    if (!removeReturnFields || dropIt == result.DroppedReturns.end() ||
+        dropIt->second.empty()) {
+      continue;
+    }
+    llvm::Type *oldReturn = function->getReturnType();
+    if (oldReturn->isVoidTy()) {
+      continue;
+    }
+    auto *oldStruct = llvm::dyn_cast<llvm::StructType>(oldReturn);
+    const unsigned fieldCount =
+        oldStruct == nullptr ? 1 : oldStruct->getNumElements();
+    std::set<unsigned> dropped;
+    for (unsigned index : dropIt->second) {
+      if (index < fieldCount) {
+        dropped.insert(index);
+      }
+    }
+    if (dropped.empty()) {
+      continue;
+    }
+    // 保守校验：调用点只能通过 extractvalue 使用返回 struct；整块使用
+    // 返回值的调用点说明字段可能被观察，跳过该函数。
+    bool callable = true;
+    std::set<unsigned> usedDroppedFields;
+    for (llvm::User *user : function->users()) {
+      auto *call = llvm::dyn_cast<llvm::CallBase>(user);
+      if (call == nullptr || call->getCalledFunction() != function ||
+          llvm::isa<llvm::CallBrInst>(call) ||
+          (llvm::isa<llvm::CallInst>(call) &&
+           llvm::cast<llvm::CallInst>(call)->isMustTailCall())) {
+        callable = false;
+        break;
+      }
+      if (oldStruct == nullptr) {
+        if (!call->use_empty()) {
+          callable = false;
+          break;
+        }
+        continue;
+      }
+      for (llvm::User *callUser : call->users()) {
+        auto *extract = llvm::dyn_cast<llvm::ExtractValueInst>(callUser);
+        if (extract == nullptr || extract->getNumIndices() != 1) {
+          callable = false;
+          break;
+        }
+        // 被裁字段如果还有用户，说明它在当前 IR 里仍被使用；不造 unknown，
+        // 保守保留这个字段（死链交给后续 DCE）。
+        if (dropped.count(extract->getIndices().front()) != 0 &&
+            !extract->use_empty()) {
+          usedDroppedFields.insert(extract->getIndices().front());
+        }
+      }
+      if (!callable) {
+        break;
+      }
+    }
+    if (!callable) {
+      ++summary.SkippedFunctions;
+      continue;
+    }
+    for (unsigned index : usedDroppedFields) {
+      dropped.erase(index);
+    }
+    if (dropped.empty()) {
+      continue;
+    }
+    std::vector<unsigned> kept;
+    std::vector<llvm::Type *> keptTypes;
+    for (unsigned index = 0; index < fieldCount; ++index) {
+      if (dropped.count(index) != 0) {
+        continue;
+      }
+      kept.push_back(index);
+      keptTypes.push_back(oldStruct == nullptr
+                              ? oldReturn
+                              : oldStruct->getElementType(index));
+    }
+    llvm::Type *newReturn = nullptr;
+    if (kept.empty()) {
+      newReturn = llvm::Type::getVoidTy(context);
+    } else if (kept.size() == 1) {
+      newReturn = keptTypes.front();
+    } else {
+      newReturn = llvm::StructType::get(context, keptTypes);
+    }
+    if (newReturn == oldReturn) {
+      continue;
+    }
+    llvm::FunctionType *newType = llvm::FunctionType::get(
+        newReturn, function->getFunctionType()->params(),
+        function->isVarArg());
+    llvm::Function *newFunction = createReplacementFunction(*function, *newType);
+    if (function->hasPersonalityFn()) {
+      newFunction->setPersonalityFn(function->getPersonalityFn());
+    }
+    newFunction->setSection(function->getSection());
+    newFunction->setVisibility(function->getVisibility());
+    newFunction->setDLLStorageClass(function->getDLLStorageClass());
+    newFunction->setUnnamedAddr(function->getUnnamedAddr());
+    if (function->hasGC()) {
+      newFunction->setGC(function->getGC());
+    }
+    newFunction->setDSOLocal(function->isDSOLocal());
+    newFunction->setAlignment(function->getAlign());
+    newFunction->splice(newFunction->begin(), function);
+    for (unsigned index = 0; index < function->arg_size(); ++index) {
+      function->getArg(index)->replaceAllUsesWith(
+          newFunction->getArg(index));
+    }
+    // 重写 ret。
+    for (llvm::BasicBlock &block : *newFunction) {
+      auto *ret = llvm::dyn_cast<llvm::ReturnInst>(block.getTerminator());
+      if (ret == nullptr || ret->getReturnValue() == nullptr) {
+        continue;
+      }
+      llvm::IRBuilder<> builder(ret);
+      llvm::Value *oldValue = ret->getReturnValue();
+      std::vector<llvm::Value *> values;
+      for (unsigned index : kept) {
+        values.push_back(oldStruct == nullptr
+                             ? oldValue
+                             : builder.CreateExtractValue(
+                                   oldValue, {index}, "iface.ret"));
+      }
+      if (newReturn->isVoidTy()) {
+        builder.CreateRetVoid();
+      } else if (kept.size() == 1) {
+        builder.CreateRet(values.front());
+      } else {
+        llvm::Value *aggregate = llvm::Constant::getNullValue(newReturn);
+        for (size_t position = 0; position < values.size(); ++position) {
+          aggregate = builder.CreateInsertValue(
+              aggregate, values[position],
+              {static_cast<unsigned>(position)}, "iface.ret");
+        }
+        builder.CreateRet(aggregate);
+      }
+      ret->eraseFromParent();
+    }
+    // 重写调用点。
+    std::vector<llvm::CallBase *> calls;
+    for (llvm::User *user : function->users()) {
+      if (auto *call = llvm::dyn_cast<llvm::CallBase>(user)) {
+        calls.push_back(call);
+      }
+    }
+    for (llvm::CallBase *oldCall : calls) {
+      llvm::IRBuilder<> builder(oldCall);
+      llvm::SmallVector<llvm::Value *, 8> arguments(oldCall->args());
+      llvm::CallBase *newCall = nullptr;
+      if (auto *invoke = llvm::dyn_cast<llvm::InvokeInst>(oldCall)) {
+        newCall = builder.CreateInvoke(newFunction, invoke->getNormalDest(),
+                                       invoke->getUnwindDest(), arguments, "");
+      } else {
+        newCall = builder.CreateCall(newFunction, arguments, "");
+      }
+      newCall->setCallingConv(oldCall->getCallingConv());
+      if (auto *oldCallInst = llvm::dyn_cast<llvm::CallInst>(oldCall)) {
+        if (auto *newCallInst = llvm::dyn_cast<llvm::CallInst>(newCall)) {
+          newCallInst->setTailCallKind(oldCallInst->getTailCallKind());
+        }
+      }
+      newCall->setAttributes(oldCall->getAttributes());
+      newCall->copyMetadata(*oldCall);
+      newCall->setDebugLoc(oldCall->getDebugLoc());
+      std::vector<std::pair<llvm::ExtractValueInst *, llvm::Value *>>
+          replacedExtracts;
+      for (llvm::User *callUser : oldCall->users()) {
+        auto *extract = llvm::dyn_cast<llvm::ExtractValueInst>(callUser);
+        if (extract == nullptr || extract->getNumIndices() != 1) {
+          continue;
+        }
+        unsigned oldIndex = extract->getIndices().front();
+        auto position = std::find(kept.begin(), kept.end(), oldIndex);
+        if (position != kept.end()) {
+          if (kept.size() == 1) {
+            // 新返回类型已经退化成标量，直接就是 newCall 的值。
+            replacedExtracts.emplace_back(extract, newCall);
+          } else {
+            unsigned newIndex = static_cast<unsigned>(
+                std::distance(kept.begin(), position));
+            llvm::Value *newExtract = llvm::ExtractValueInst::Create(
+                newCall, {newIndex}, extract->getName() + ".iface", extract);
+            replacedExtracts.emplace_back(extract, newExtract);
+          }
+        } else {
+          // dropped 字段的 extract 已在 usedDroppedFields 过滤后保证 use_empty；
+          // 直接删掉，不造 0/unknown。
+          extract->eraseFromParent();
+        }
+      }
+      for (auto &[extract, replacement] : replacedExtracts) {
+        extract->replaceAllUsesWith(replacement);
+        extract->eraseFromParent();
+      }
+      if (!oldCall->getType()->isVoidTy()) {
+        oldCall->replaceAllUsesWith(newCall);
+      }
+      oldCall->eraseFromParent();
+    }
+    function->eraseFromParent();
+    ++summary.FunctionsRebuilt;
+    summary.ReturnFieldsRemoved += dropped.size();
+  }
+  return summary;
+}
+
+void printNativeInterfacePruning(const NativeInterfacePruningResult &result,
+                                 llvm::raw_ostream &os) {
+  const NativeInterfacePruningSummary &summary = result.Summary;
+  os << "Native interface pruning: functions=" << summary.Functions
+     << " params=" << summary.Params
+     << " useful_params=" << summary.UsefulParams
+     << " fed_params=" << summary.FedParams
+     << " unused_params=" << summary.UnusedParams
+     << " return_fields=" << summary.ReturnFields
+     << " useful_returns=" << summary.UsefulReturnFields
+     << " dropped_returns=" << summary.DroppedReturnFields
+     << " bare_reads=" << summary.BareReads
+     << " useful_bare_reads=" << summary.UsefulBareReads
+     << " dead_bare_reads=" << summary.DeadBareReads << "\n";
+  const size_t limit = std::min<size_t>(result.Examples.size(), 8);
+  if (limit != 0) {
+    os << "  examples:";
+    for (size_t index = 0; index < limit; ++index) {
+      os << " " << result.Examples[index];
+    }
+    os << "\n";
+  }
+}
+
+} // namespace notdec::bin2llvm

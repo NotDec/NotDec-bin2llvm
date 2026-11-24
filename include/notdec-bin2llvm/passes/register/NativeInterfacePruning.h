@@ -1,0 +1,74 @@
+#pragma once
+
+#include <cstdint>
+#include <map>
+#include <set>
+#include <string>
+#include <vector>
+
+namespace llvm {
+class Function;
+class Module;
+class raw_ostream;
+} // namespace llvm
+
+namespace notdec::bin2llvm {
+
+// interface-pruning 分析：在 register-elimination 之后、显式 SSA 上做
+// value-level 的 useful/fed 判定。只读，不修改 IR。
+struct NativeInterfacePruningOptions {
+  bool Report = false;
+  // 不允许裁剪的函数（用户 pin / confirmed 原型 / 强制 external）。
+  const std::set<std::string> *PinnedFunctions = nullptr;
+};
+
+struct NativeInterfacePruningSummary {
+  uint64_t Functions = 0;
+  uint64_t Params = 0;
+  uint64_t UsefulParams = 0;
+  uint64_t FedParams = 0;
+  uint64_t UnusedParams = 0;
+  uint64_t ReturnFields = 0;
+  uint64_t UsefulReturnFields = 0;
+  uint64_t DroppedReturnFields = 0;
+  uint64_t Values = 0;
+  uint64_t UsefulValues = 0;
+  uint64_t BareReads = 0;
+  uint64_t UsefulBareReads = 0;
+  uint64_t DeadBareReads = 0;
+};
+
+struct NativeInterfacePruningResult {
+  // function name -> 下标。
+  std::map<std::string, std::vector<unsigned>> DroppedParams;
+  std::map<std::string, std::vector<unsigned>> UnusedParams;
+  std::map<std::string, std::vector<unsigned>> DroppedReturns;
+  NativeInterfacePruningSummary Summary;
+  std::vector<std::string> Examples;
+  std::vector<std::string> UsefulBareReadExamples;
+  std::vector<std::string> DeadBareReadExamples;
+};
+
+NativeInterfacePruningResult analyzeNativeInterface(
+    llvm::Module &module,
+    const NativeInterfacePruningOptions &options = {});
+
+void printNativeInterfacePruning(const NativeInterfacePruningResult &result,
+                                 llvm::raw_ostream &os);
+
+struct NativeInterfacePruningApplySummary {
+  uint64_t FunctionsRebuilt = 0;
+  uint64_t ReturnFieldsRemoved = 0;
+  uint64_t ParamsRemoved = 0;
+  uint64_t SkippedFunctions = 0;
+};
+
+// 类型级删除：返回 struct 去掉 dropped 字段（全删光 → void）；形参从签名
+// 删除。不产生常量 0；不可删的调用点/用户保守跳过。
+NativeInterfacePruningApplySummary applyNativeInterfacePruning(
+    llvm::Module &module, const NativeInterfacePruningResult &result,
+    bool removeReturnFields, bool removeParams);
+
+bool isInterfacePruningExternallyVisible(const llvm::Function &function);
+
+} // namespace notdec::bin2llvm

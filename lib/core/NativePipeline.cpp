@@ -5,6 +5,7 @@
 #include "notdec-bin2llvm/core/NativeIROverride.h"
 #include "notdec-bin2llvm/passes/function-pointer/NativeFunctionPointerPromotion.h"
 #include "notdec-bin2llvm/passes/register/NativeRegisterFinalCleanup.h"
+#include "notdec-bin2llvm/passes/register/NativeInterfacePruning.h"
 #include "notdec-bin2llvm/passes/register/NativeRegisterPostRewritePeephole.h"
 
 #include "llvm/ADT/ArrayRef.h"
@@ -393,6 +394,35 @@ void preserveAddressTakenFunctions(llvm::Module &Module,
   Used->setSection("llvm.metadata");
 }
 
+bool runInterfacePruningStage(const NativeStageConfig &Stage,
+                             NativePipelineContext &Context, StringRef Path,
+                             std::string &Error) {
+  (void)Path;
+  (void)Error;
+  const NativeInterfacePruningConfig &Config = Stage.InterfacePruning;
+  if (!Config.Enable) {
+    return true;
+  }
+  NativeInterfacePruningOptions Options;
+  Options.Report = Config.Report;
+  Options.PinnedFunctions = &Context.PinnedFunctions;
+  NativeInterfacePruningResult Result =
+      analyzeNativeInterface(Context.Module, Options);
+  if (Config.Report) {
+    printNativeInterfacePruning(Result, llvm::errs());
+  }
+  if (Config.RemoveReturns || Config.RemoveParams) {
+    NativeInterfacePruningApplySummary Applied = applyNativeInterfacePruning(
+        Context.Module, Result, Config.RemoveReturns, Config.RemoveParams);
+    llvm::errs() << "Native interface pruning apply: rebuilt="
+                 << Applied.FunctionsRebuilt
+                 << " return_fields_removed=" << Applied.ReturnFieldsRemoved
+                 << " params_removed=" << Applied.ParamsRemoved
+                 << " skipped=" << Applied.SkippedFunctions << "\n";
+  }
+  return true;
+}
+
 bool runFinalCleanupStage(const NativeStageConfig &Stage,
                           NativePipelineContext &Context, StringRef Path,
                           std::string &Error) {
@@ -465,6 +495,8 @@ bool runNativeStage(const NativeStageConfig &Stage,
     return runInstCombineStage(Stage, Context, Path, Error);
   case NativeStageKind::RegisterElimination:
     return runRegisterEliminationStage(Stage, Context, Path, Error);
+  case NativeStageKind::InterfacePruning:
+    return runInterfacePruningStage(Stage, Context, Path, Error);
   case NativeStageKind::FunctionPointerPromotion:
     return runFunctionPointerPromotionStage(Stage, Context, Path, Error);
   case NativeStageKind::PostRewritePeephole:
