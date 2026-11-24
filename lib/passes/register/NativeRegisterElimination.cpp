@@ -37,7 +37,6 @@
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Metadata.h"
 #include "llvm/IR/Module.h"
-#include "llvm/Transforms/Utils/Cloning.h"
 #include "llvm/IR/Operator.h"
 #include "llvm/IR/ValueHandle.h"
 #include "llvm/Passes/PassBuilder.h"
@@ -143,79 +142,9 @@ void refreshAbiUndefinedReturnCounters(
 }
 } // namespace
 
-struct NativeEntryCarrierDemand {
-  std::string Function;
-  std::string Unit;
-  uint64_t BitOffset = 0;
-  uint32_t BitWidth = 0;
-};
-
-static void collectEntryCarrierDemands(
-    llvm::Module &module, std::vector<NativeEntryCarrierDemand> &out) {
-  std::set<std::tuple<std::string, std::string, uint64_t, uint32_t>> seen;
-  for (llvm::Function &function : module) {
-    if (function.isDeclaration() || function.hasExternalLinkage() ||
-        function.isVarArg()) {
-      continue;
-    }
-    for (llvm::Instruction &instruction : llvm::instructions(function)) {
-      if (auto *load = llvm::dyn_cast<llvm::LoadInst>(&instruction)) {
-        if (load->getMetadata("notdec.register.summary_ssa.entry") == nullptr) {
-          continue;
-        }
-        auto *global =
-            llvm::dyn_cast<llvm::GlobalVariable>(load->getPointerOperand());
-        if (global == nullptr) {
-          continue;
-        }
-        auto *integer =
-            llvm::dyn_cast<llvm::IntegerType>(global->getValueType());
-        if (integer == nullptr) {
-          continue;
-        }
-        auto key = std::make_tuple(function.getName().str(),
-                                   global->getName().str(), uint64_t{0},
-                                   static_cast<uint32_t>(integer->getBitWidth()));
-        if (!seen.insert(key).second) {
-          continue;
-        }
-        out.push_back({std::get<0>(key), std::get<1>(key), 0,
-                       std::get<3>(key)});
-        continue;
-      }
-      auto *call = llvm::dyn_cast<llvm::CallInst>(&instruction);
-      if (call == nullptr ||
-          call->getMetadata("notdec.register.summary_ssa.range_entry") ==
-              nullptr) {
-        continue;
-      }
-      auto *global =
-          llvm::dyn_cast<llvm::GlobalVariable>(call->getArgOperand(0));
-      auto *offset =
-          llvm::dyn_cast<llvm::ConstantInt>(call->getArgOperand(1));
-      auto *integer = llvm::dyn_cast<llvm::IntegerType>(call->getType());
-      if (global == nullptr || offset == nullptr || integer == nullptr) {
-        continue;
-      }
-      uint64_t bitOffset = offset->getZExtValue();
-      uint32_t bitWidth =
-          static_cast<uint32_t>(integer->getBitWidth());
-      auto key = std::make_tuple(function.getName().str(),
-                                 global->getName().str(), bitOffset,
-                                 bitWidth);
-      if (!seen.insert(key).second) {
-        continue;
-      }
-      out.push_back({std::get<0>(key), std::get<1>(key),
-                     std::get<2>(key), std::get<3>(key)});
-    }
-  }
-}
-
-static NativeRegisterEliminationSummary runNativeRegisterEliminationImpl(
-    llvm::Module &module, const NativeRegisterEliminationOptions &options,
-    const std::vector<NativeEntryCarrierDemand> *ExtraEntryDemands,
-    std::vector<NativeEntryCarrierDemand> *DiscoveredEntryDemands) {
+NativeRegisterEliminationSummary
+runNativeRegisterElimination(llvm::Module &module,
+                            const NativeRegisterEliminationOptions &options) {
   NativeExternalPrototypeMap externalPrototypes =
       defaultNativeExternalPrototypes();
   if (!options.ExternalPrototypeJsonPath.empty()) {
@@ -344,45 +273,6 @@ static NativeRegisterEliminationSummary runNativeRegisterEliminationImpl(
   inferIndirectCallInputs(baseRegisterSummary, signatureState.IndirectCallInputs);
   signatureState.Warnings = std::move(inferenceWarnings);
   if (options.EnableRewrite) {
-    if (ExtraEntryDemands != nullptr) {
-      std::map<std::string, FunctionSummaryFacts *> factsByName;
-      for (auto &[function, functionFacts] : facts) {
-        factsByName[function->getName().str()] = &functionFacts;
-      }
-      for (const NativeEntryCarrierDemand &demand : *ExtraEntryDemands) {
-        auto factIt = factsByName.find(demand.Function);
-        if (factIt == factsByName.end()) {
-          continue;
-        }
-        auto *global = module.getGlobalVariable(demand.Unit, true);
-        if (global == nullptr) {
-          continue;
-        }
-        auto *integer =
-            llvm::dyn_cast<llvm::IntegerType>(global->getValueType());
-        if (integer == nullptr) {
-          continue;
-        }
-        unsigned width = integer->getBitWidth();
-        if (demand.BitOffset >= width) {
-          continue;
-        }
-        unsigned bits = std::min<unsigned>(
-            demand.BitWidth, width - static_cast<unsigned>(demand.BitOffset));
-        if (bits == 0) {
-          continue;
-        }
-        llvm::APInt mask = llvm::APInt::getBitsSet(
-            width, demand.BitOffset, demand.BitOffset + bits);
-        SummaryRegisterFact &fact = factIt->second->Registers[demand.Unit];
-        fact.ReadEntry = true;
-        if (fact.ReadEntryMask.getBitWidth() == width) {
-          fact.ReadEntryMask |= mask;
-        } else {
-          fact.ReadEntryMask = mask;
-        }
-      }
-    }
     signatureState.Shapes = buildInitialSignatureShapes(
         module, units, facts, abi, externalPrototypes,
         options.AbiForAllFunctions, &options.ForcedExternalAbiFunctions,
@@ -582,24 +472,7 @@ static NativeRegisterEliminationSummary runNativeRegisterEliminationImpl(
   if (options.PrintSummary) {
     printNativeRegisterEliminationSummary(summary, llvm::errs());
   }
-  if (DiscoveredEntryDemands != nullptr) {
-    collectEntryCarrierDemands(module, *DiscoveredEntryDemands);
-  }
   return summary;
-}
-
-NativeRegisterEliminationSummary runNativeRegisterElimination(
-    llvm::Module &module, const NativeRegisterEliminationOptions &options) {
-  if (!options.EnableRewrite) {
-    return runNativeRegisterEliminationImpl(module, options, nullptr, nullptr);
-  }
-  // 入口形参是 builder 运行时才知道的；先在 clone 上跑一遍，收集最终仍然
-  // 存在的入口寄存器读，再在原 module 上只给这些 unit/range 补入口形参。
-  std::unique_ptr<llvm::Module> clone = llvm::CloneModule(module);
-  std::vector<NativeEntryCarrierDemand> discovered;
-  runNativeRegisterEliminationImpl(*clone, options, nullptr, &discovered);
-  return runNativeRegisterEliminationImpl(module, options, &discovered,
-                                          nullptr);
 }
 
 void printNativeRegisterEliminationSummary(
