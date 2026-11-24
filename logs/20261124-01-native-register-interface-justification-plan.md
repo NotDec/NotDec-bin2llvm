@@ -313,3 +313,16 @@
     不是继续裁接口能到的；
   - F2 仍保守保留“有用户 extract 的字段”和“有死 use 的形参”，下一步要么
     做死链删除，要么接受这部分。
+
+### 2026-11-24 F2 收口：useful && !fed 的报告
+
+- 新增 `useful_unfed_params` 统计并在 stage summary 打印；这些通道**保留**
+  （不删、不搬裸读），作为前端漏建载体/边界未知的诊断。
+- hexx64 两遍 stage：
+  - 第一遍：`useful_unfed_params=2427`，`unused_params=306`，
+    `dropped_returns=3889`；
+  - 第二遍（final-cleanup 之后）：`useful_unfed_params=84`，
+    `unused_params=146`，`dropped_returns=1426`。
+- 最终全量：裸读 5,796（local 5,345 + boundary 451），unknown 21，verify ok；
+  ctest 20/20（含 `notdec.native_interface_pruning`）；fortune 手动启用 F2
+  裸读 23 → 20、unknown 0、verify ok。

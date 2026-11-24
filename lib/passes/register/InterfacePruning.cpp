@@ -833,6 +833,18 @@ NativeInterfacePruningResult Justifier::run() {
         }
       }
     }
+    if (!pinned) {
+      auto usefulIt = UsefulParams.find(&function);
+      auto fedIt = FedParams.find(&function);
+      if (usefulIt != UsefulParams.end()) {
+        for (unsigned index : usefulIt->second) {
+          if (fedIt == FedParams.end() ||
+              fedIt->second.count(index) == 0) {
+            ++result.Summary.UsefulUnfedParams;
+          }
+        }
+      }
+    }
     result.Summary.UsefulParams +=
         UsefulParams.count(&function) == 0
             ? 0
@@ -1230,6 +1242,7 @@ void printNativeInterfacePruning(const NativeInterfacePruningResult &result,
      << " params=" << summary.Params
      << " useful_params=" << summary.UsefulParams
      << " fed_params=" << summary.FedParams
+     << " useful_unfed_params=" << summary.UsefulUnfedParams
      << " unused_params=" << summary.UnusedParams
      << " return_fields=" << summary.ReturnFields
      << " useful_returns=" << summary.UsefulReturnFields
