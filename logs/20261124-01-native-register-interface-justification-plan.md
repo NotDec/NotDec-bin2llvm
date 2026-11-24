@@ -430,3 +430,46 @@ F2 的 apply 还有两条保守规则放大了这个效应：被裁字段的 `ex
 上把接口图连成了大分量。要全量 seed 可行，需要把整块使用做成 field-sensitive
 （沿 store/phi/insertvalue 传播字段 mask），否则只能做**选择性** seed，让
 struct 保持小。
+
+### 2026-11-24 全量注入后的寄存器读来源审计
+
+产物：`/tmp/hexx-scalar.ll`（全量注入 + 字段敏感 + 标量化），metrics 23,144 条
+寄存器读；按元数据和最近的前驱调用分类，解析到 23,067 条（差 77 条，约 0.3%）：
+
+| 来源 | 条数 | 占比 |
+|---|---:|---:|
+| external 调用后 | 12,711 | 55.1% |
+| indirect 调用后 | 2,551 | 11.1% |
+| 函数入口（整寄存器） | 3,183 | 13.8% |
+| 函数入口（位段 partial_read） | 4,014 | 17.4% |
+| 调用后未能归因 | 531 | 2.3% |
+| internal 调用后 | 77 | 0.3% |
+
+结论：**不是全部来自 external/indirect 边界**。external+indirect 占 66.2%，
+函数入口读占 31.2%，剩下约 2.6% 是未能归因/internal。
+
+按调用点数：
+
+- external 调用共 25,527 个调用点，其中 1,800 个（7.1%）有调用后寄存器读；
+- indirect 调用共 2,054 个调用点，其中 268 个（13.0%）有调用后寄存器读；
+- 合计 27,581 个 external/indirect 调用点，2,068 个（7.5%）产生寄存器读；
+- 涉及的 distinct callee：196 个 external + 107 个 indirect；
+- 平均每个“产生读”的 external/indirect 调用点有 7.38 条寄存器读。
+
+读得最多的 external callee（条数）：`get_tinfo_property` 1,757、
+`clear_tinfo_t` 1,684、`qvector_reserve` 1,105、`get_tinfo_size` 710、
+`_ZdlPv` 515、`memmove` 510、`memcpy` 509。
+
+关键点：
+
+1. 25,527 个 external 调用点里只有 1,800 个真的产生调用后寄存器读；大多数调用只
+   用 ABI 返回值，没有被物化的 post-call 状态。
+2. 全量注入把每个 internal callee 的 `MayNonEntry` 全建成返回槽，于是每个
+   external 调用后的所有 clobber 位段都被物化成寄存器读；这比基线的
+   external/indirect 读（约 3.4k）大得多。23k 不是“边界本来就有这么多”，
+   而是全量注入把边界读放大了。
+3. 31% 是函数入口读：全量注入只注入了 `MayNonEntry`，没有把 `ReadEntry`
+   注入入口形参；纯入口读仍是源。
+4. 即使把 external/indirect 全部去掉，仍有 7,197 条入口读 + 531 未归因 +
+   77 internal，约 7.8k，高于基线 5.7k。所以全量注入要成立，除了 external
+   边界策略，还必须处理入口读和死链。
