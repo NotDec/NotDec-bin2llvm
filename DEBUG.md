@@ -153,6 +153,29 @@ NOTDEC_TRACE_ZMM0_DEMAND=1 build/bin/notdec-native-llvm ... 2> trace.err
 # ZMM0EXIT caller=... callee=... bits=... live=...
 ```
 
+## 2.4 残留寄存器读的源头诊断（只读）
+
+`scripts/native-register-read-provenance.py` 在最终 `.ll` 上按值依赖追踪每条残留读，回答
+“值最后被谁消费”：真 sink（外部/变参/间接调用实参、store、控制流、地址）、dead、还是环。
+它同时统计 `summary_clobber` 残留占位（不在 `register_reads` 指标里）。
+
+```bash
+# 总量 / 按寄存器 / 终点分布 / 无观察者分组
+scripts/native-register-read-provenance.py /tmp/hexx.ll
+
+# 只看 R9，并给每个 (读类型, 首个使用) 组打印两条例子链
+scripts/native-register-read-provenance.py /tmp/hexx.ll --unit R9 --examples 2
+
+# 追一条具体读（函数:SSA 值[,字段]）
+scripts/native-register-read-provenance.py /tmp/hexx.ll \
+  --trace 'FUN_2a9cf0:%R9.return_read'
+```
+
+口径：`unobserved`（只有 dead/cycle）= 没有任何观察者的读，是清理应该删掉的部分；
+`vararg` = 内部变参调用点（`appendAbiVarArgSlots` 固定补满 6 个整型实参寄存器）。
+设计、实测数据和例子见
+[`logs/20261126-01-native-read-source-audit-plan.md`](logs/20261126-01-native-read-source-audit-plan.md)。
+
 ## 3. 当前已经跑过的样本
 
 - `memcached limit20`
