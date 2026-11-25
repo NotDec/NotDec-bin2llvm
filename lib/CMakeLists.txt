@@ -42,6 +42,7 @@ add_library(notdec-bin2llvm-core STATIC
   passes/register/RegisterSignatureSlots.cpp
   passes/stack/NativeStackAddress.cpp
   passes/stack/NativeStackCanaryCleanup.cpp
+  passes/stack/NativeSpillReloadForward.cpp
   passes/stack/NativeStackFrame.cpp
   passes/vararg/NativeVarArgRewrite.cpp
 )

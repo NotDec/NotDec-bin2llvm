@@ -1,4 +1,5 @@
 #include "notdec-bin2llvm/passes/register/NativeRegisterElimination.h"
+#include "notdec-bin2llvm/passes/stack/NativeSpillReloadForward.h"
 
 #include "core/NotDecIntrinsics.h"
 #include "core/NotDecMetadata.h"
@@ -196,6 +197,23 @@ runNativeRegisterElimination(llvm::Module &module,
       runNativeVarArgRewrite(module, varArgOptions);
   if (options.PrintSummary) {
     printNativeVarArgRewriteSummary(varArgSummary, llvm::errs());
+  }
+
+  if (options.EnableRewrite) {
+    // caller-saved 值的 spill/reload：store V,[slot] ... call ... load [slot]
+    // 前向替换成 V。放在 summary 之前，让后续分析看到普通 SSA 值，而不是
+    // 调用后的寄存器读。
+    std::vector<llvm::GlobalVariable *> registerGlobals;
+    registerGlobals.reserve(units.size());
+    for (auto &[global, unit] : units) {
+      (void)unit;
+      registerGlobals.push_back(global);
+    }
+    NativeSpillReloadForwardSummary spillForward =
+        forwardNativeSpillReloads(module, abi.StackPointer, registerGlobals);
+    if (options.PrintSummary) {
+      printNativeSpillReloadForwardSummary(spillForward, llvm::errs());
+    }
   }
 
   NativeRegisterSummaryOptions baseSummaryOptions;

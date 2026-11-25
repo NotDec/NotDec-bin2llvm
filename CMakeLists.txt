@@ -209,6 +209,21 @@ if (BUILD_TESTING)
       native_interface_pruning_test
   )
 
+  add_executable(native_spill_reload_forward_test
+    tests/native_spill_reload_forward_test.cpp
+  )
+
+  target_link_libraries(native_spill_reload_forward_test
+    PRIVATE
+      notdec-bin2llvm-core
+  )
+
+  add_test(
+    NAME notdec.native_spill_reload_forward
+    COMMAND
+      native_spill_reload_forward_test
+  )
+
   add_executable(native_register_summary_test
     tests/native_register_summary_test.cpp
   )
