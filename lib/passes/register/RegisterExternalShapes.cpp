@@ -1,6 +1,8 @@
 #include "RegisterEliminationInternal.h"
 
 #include <cstdlib>
+#include <set>
+#include <string>
 
 namespace notdec::bin2llvm {
 
@@ -550,6 +552,7 @@ NativeExternalCallsiteShapeMap inferExternalCallShapes(
     const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
     std::vector<NativeRegisterEliminationWarning> &warnings) {
   NativeExternalCallsiteShapeMap callsiteShapes;
+  std::set<std::string> zeroOperandWarned;
   std::map<std::string, std::vector<unsigned>> aritiesByCallee;
   std::map<std::string, std::vector<std::pair<unsigned, unsigned>>>
       intFloatAritiesByCallee;
@@ -584,6 +587,16 @@ NativeExternalCallsiteShapeMap inferExternalCallShapes(
         warnIfStoppedAtCallClobber(
             warnings, callsite, integerSlots, integerCount,
             "unknown_external_arity_stopped_at_call_clobber");
+        if (callsite.Call != nullptr && callsite.Call->arg_size() == 0 &&
+            integerCount + floatCount > 0 &&
+            zeroOperandWarned.insert(callsite.CalleeName).second) {
+          warnings.push_back(varArgInferenceWarning(
+              callsite,
+              "operands=0 inferred=" +
+                  std::to_string(integerCount + floatCount),
+              "zero_operand_callsite_inferred_args"));
+        }
+
         // 浮点侧的 ZMM 寄存器在函数入口就是 ABI call-clobber，绝大多数调用点
         // 根本没有浮点参数证据（floatCount==0），第一个槽就是 clobber 不算
         // "证据被打断"，只在已有浮点参数证据后才报告。
