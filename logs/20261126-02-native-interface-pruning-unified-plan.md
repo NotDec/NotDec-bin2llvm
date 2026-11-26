@@ -306,3 +306,71 @@ FUN_49350 %R10.call_read (post-call)
 “返回字段 → 调用点 extract → 调用实参 → callee 形参”的整条链，然后再 DCE。
 这会作为独立的一步（S5b）实现；在那之前，先把 audit 的 unobserved 组和 survival_reason
 打进报告（当前 C++ 审计：599 条无观察者读，1.17 s）。
+
+### 2026-11-26 S5 预检 B：把 prune 轮数 8 → 32 没有读数收益
+
+在 S3 产物同样的输入上把 `maxRounds` 调到 32 重跑 hexx64：
+
+| 指标 | 8 轮（S3） | 32 轮 |
+|---|---:|---:|
+| local reads | 4,656 | 4,656 |
+| boundary reads | 448 | 448 |
+| unknown | 21 | 21 |
+| return_fields_removed（两遍） | 3,445 + 87 | 3,461 + 71 |
+| skipped | 806 | 1,236 |
+| 时间 | ~294 s | 293.9 s |
+
+结论：轮数不是瓶颈（stage 在 6 轮左右已收敛）；无观察者通道卡在
+`usedDroppedReturns` 的“extract 还有用户”回退上，不是层数不够。轮数已改回 8。
+
+### 2026-11-26 S4 报告：vararg 消费状态进入 audit
+
+`RegisterReadProvenance` 现在对每个变参 callee 做 va_list 消费分类（`classifyVarArgFunction`）：
+
+- `unused`：`va_start` 的指针没有任何消费者，且函数体无间接调用 ⇒ **可安全裁尾参**；
+- `unused-but-indirect`：同上，但函数体有间接调用（IR 可能丢了 va_list 实参）⇒ 不可裁；
+- `consumed-external` / `consumed-indirect`：va_list 到达外部/间接调用；
+- `bounded`：只被可直接计数的 load 消费；`escaped`：存内存/返回；
+- `no-va-start`：变参但没有 va_start。
+
+hexx64 S3 产物上的分类（只列有调用点的）：
+
+| 状态 | callee（call_sites） |
+|---|---|
+| unused | FUN_1d8f30(7)、FUN_296910(18) |
+| unused-but-indirect | FUN_4f650、FUN_245840、FUN_2ac740、FUN_2ad560、FUN_f5520、FUN_2e3dc0… |
+| consumed-external | FUN_4ae60、FUN_4e530、FUN_2a21b0、FUN_a3d80、FUN_4acf0… |
+| consumed-indirect | FUN_2ad560 等（与上表重叠的以扫描结果为准） |
+| escaped | FUN_7b1c0、FUN_cc790、FUN_a5750… |
+
+据此，S4 的**安全裁剪目标只有 `unused` 的两个 callee（25 个调用点）**；其余一律不动。
+裁尾参的代码在 `NativePipeline.cpp::trimUnusedVarArgTails`，每轮 apply 后执行，
+只重建 direct call（Invoke 保留 normal/unwind 边），并跳过 musttail。
+
+### 2026-11-26 S4 测量：安全裁尾参净减 250 个读点（已提交）
+
+hexx64（stage0 快照，同一配置）：
+
+| 指标 | S3 | S4 |
+|---|---:|---:|
+| local reads | 4,656 | **4,433**（−223） |
+| boundary reads | 448 | 448 |
+| 残留占位 | 241 | **214**（−27） |
+| 物化读合计 | 5,104 | **4,881** |
+| 读点合计 | 5,345 | **5,095**（−250） |
+| unknown | 21 | 21 |
+| vararg_tails_removed | — | 173 |
+| return_fields_removed | 3,445 + 87 | 3,459 + 114 |
+| skipped | 806 + 558 | 777 + 600 |
+| 时间 | ~294 s | 290.3 s |
+| verify | ok | ok |
+| ctest | 22/23 | 22/23（同一个既有 stack 失败） |
+
+说明：
+- `vararg_tails_removed=173` 比预检的 25 个调用点多：`trimUnusedVarArgTails` 每轮 apply 后都跑，
+  前面的裁剪会把更多 callee 变成 `unused`（例如 callee 的间接调用被删掉），所以逐轮累积。
+- C++ audit：reads=5,095、unobserved=**628**（S3 是 599）。无观察者数反而 +29，是因为
+  之前这些读只通过“未被消费的 vararg 实参”这一条边被算成 observed（audit 把任何 vararg 实参
+  都当 sink）；尾参被裁掉后它们暴露出真正无观察者的身份。这也说明 audit 的 vararg sink
+  对 `unused` callee 是过度乐观的，应以尾参裁剪后的结果为准。
+- 结论：**保留**。这是目前单步收益最大的一项（−250 读点，unknown/verify/ctest 无回归）。

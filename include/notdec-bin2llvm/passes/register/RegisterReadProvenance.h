@@ -72,6 +72,23 @@ struct RegisterReadProvenanceOptions {
   unsigned Examples = 2;
 };
 
+// 变参 callee 对 va_list 的消费状态（S4 报告）。
+enum class VarArgConsumptionKind {
+  NoVaStart,           // 变参但没有 llvm.va_start
+  Unused,              // va_start 的指针没有被任何消费者使用
+  UnusedButIndirect,   // Unused，但函数体有间接调用（IR 可能丢了 va_list 实参）
+  ConsumedExternal,    // va_list 到达外部函数
+  ConsumedIndirect,    // va_list 到达间接调用
+  Bounded,             // 只被可直接计数的 load 消费
+  Escaped,             // 存内存/返回/其它无法追踪
+};
+
+struct VarArgConsumptionInfo {
+  VarArgConsumptionKind Kind = VarArgConsumptionKind::NoVaStart;
+  uint64_t MaxEndBits = 0;
+  std::string Detail;
+};
+
 struct RegisterReadAuditSummary {
   uint64_t Reads = 0;
   uint64_t EntryReads = 0;
@@ -83,7 +100,13 @@ struct RegisterReadAuditSummary {
   std::map<std::string, uint64_t> Units;
   // 终点类别名 -> 到达该终点的读数（同一读可计入多类）。
   std::map<std::string, uint64_t> Sinks;
+  // 变参 callee -> 消费状态；以及从图里看到的 vararg 实参边数。
+  std::map<const llvm::Function *, VarArgConsumptionInfo> VarArgConsumption;
+  std::map<const llvm::Function *, uint64_t> VarArgCallSites;
 };
+
+// 单个变参 callee 的 va_list 消费分类（供 interface-pruning 的尾参裁剪使用）。
+VarArgConsumptionInfo classifyVarArgFunction(const llvm::Function &function);
 
 // 分析一次模块；结果由对象持有，`reads()` 按 IR 顺序返回。
 class RegisterReadProvenanceAnalysis {

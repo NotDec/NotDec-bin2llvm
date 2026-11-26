@@ -6,6 +6,7 @@
 #include "notdec-bin2llvm/passes/register/NativeInterfacePruning.h"
 
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/Analysis/ValueTracking.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/CFG.h"
@@ -225,7 +226,17 @@ struct NodeKeyInfo {
 
 struct UseClassification {
   uint32_t TerminalMask = 0;
+  // 变参终点记录的 callee（只用于报告）。
+  const llvm::Function *VarArgCallee = nullptr;
   llvm::SmallVector<NodeKey, 4> Children;
+};
+
+struct VaListScan {
+  bool External = false;
+  bool Indirect = false;
+  bool Escaped = false;
+  bool Bounded = false;
+  uint64_t MaxEndBits = 0;
 };
 
 } // namespace
@@ -253,6 +264,9 @@ struct RegisterReadProvenanceAnalysis::Impl {
   llvm::DenseMap<NodeKey, unsigned, NodeKeyInfo> NodeIds;
   bool BudgetExceeded = false;
 
+  std::map<const llvm::Function *, VarArgConsumptionInfo> VarArgInfo;
+  mutable std::map<const llvm::Function *, uint64_t> VarArgSites;
+
   Impl(llvm::Module &module, const RegisterReadProvenanceOptions &options)
       : Module(module), Options(options) {}
 
@@ -261,6 +275,7 @@ struct RegisterReadProvenanceAnalysis::Impl {
   void discoverGraph();
   void solveMasks();
   void analyzeReads();
+  void analyzeVarArgFunctions();
 
   unsigned nodeFor(NodeKey key);
   void expandUse(NodeKey node, const llvm::Use &use,
@@ -411,6 +426,7 @@ void RegisterReadProvenanceAnalysis::Impl::expandUse(
     }
     if (operandNo >= callee->arg_size()) {
       classification.TerminalMask |= BitVarArg;
+      classification.VarArgCallee = callee;
       return;
     }
     addChild(callee->getArg(operandNo), -1);
@@ -533,6 +549,9 @@ void RegisterReadProvenanceAnalysis::Impl::discoverGraph() {
       UseClassification classification;
       expandUse(key, use, classification);
       terminalMask |= classification.TerminalMask;
+      if (classification.VarArgCallee != nullptr) {
+        ++VarArgSites[classification.VarArgCallee];
+      }
       for (const NodeKey &child : classification.Children) {
         childIds.push_back(nodeFor(child));
       }
@@ -721,6 +740,179 @@ bool RegisterReadProvenanceAnalysis::Impl::findWitness(
   return false;
 }
 
+
+namespace {
+
+bool functionHasIndirectCall(const llvm::Function &function) {
+  for (const llvm::BasicBlock &block : function) {
+    for (const llvm::Instruction &instruction : block) {
+      const auto *call = llvm::dyn_cast<llvm::CallBase>(&instruction);
+      if (call != nullptr && call->getCalledFunction() == nullptr) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+void scanVaListValue(const llvm::Module &module, const llvm::Value &value,
+                     VaListScan &scan,
+                     llvm::SmallPtrSetImpl<const llvm::Value *> &seen) {
+  if (!seen.insert(&value).second) {
+    return;
+  }
+  for (const llvm::Use &use : value.uses()) {
+    llvm::User *user = use.getUser();
+    if (auto *call = llvm::dyn_cast<llvm::CallBase>(user)) {
+      const llvm::Function *callee = call->getCalledFunction();
+      if (callee == nullptr) {
+        scan.Indirect = true;
+        continue;
+      }
+      llvm::StringRef name = callee->getName();
+      if (name.starts_with("llvm.va_start") ||
+          name.starts_with("llvm.va_end") ||
+          name.starts_with("llvm.va_copy")) {
+        continue;
+      }
+      if (name.starts_with("notdec.")) {
+        continue;
+      }
+      if (callee->isDeclaration()) {
+        scan.External = true;
+        continue;
+      }
+      const unsigned operandNo = use.getOperandNo();
+      if (operandNo >= callee->arg_size()) {
+        scan.Indirect = true;
+        continue;
+      }
+      scanVaListValue(module, *callee->getArg(operandNo), scan, seen);
+      continue;
+    }
+    if (auto *load = llvm::dyn_cast<llvm::LoadInst>(user)) {
+      scan.Bounded = true;
+      llvm::APInt offset(64, 0);
+      if (auto *gep = llvm::dyn_cast<llvm::GEPOperator>(
+              load->getPointerOperand()->stripPointerCasts())) {
+        gep->accumulateConstantOffset(module.getDataLayout(), offset);
+      }
+      const int64_t bits = offset.getSExtValue() * 8;
+      const uint64_t width =
+          load->getType()->isSized()
+              ? std::max<uint64_t>(1,
+                                   load->getType()->getPrimitiveSizeInBits())
+              : 64;
+      if (bits >= 0) {
+        scan.MaxEndBits =
+            std::max<uint64_t>(scan.MaxEndBits,
+                               static_cast<uint64_t>(bits) + width);
+      }
+      continue;
+    }
+    if (llvm::isa<llvm::StoreInst>(user) || llvm::isa<llvm::ReturnInst>(user)) {
+      scan.Escaped = true;
+      continue;
+    }
+    if (auto *cast = llvm::dyn_cast<llvm::CastInst>(user)) {
+      scanVaListValue(module, *cast, scan, seen);
+      continue;
+    }
+    if (auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(user)) {
+      scanVaListValue(module, *gep, scan, seen);
+      continue;
+    }
+    if (auto *phi = llvm::dyn_cast<llvm::PHINode>(user)) {
+      scanVaListValue(module, *phi, scan, seen);
+      continue;
+    }
+    if (auto *select = llvm::dyn_cast<llvm::SelectInst>(user)) {
+      scanVaListValue(module, *select, scan, seen);
+      continue;
+    }
+    scan.Escaped = true;
+  }
+}
+
+} // namespace
+
+VarArgConsumptionInfo
+classifyVarArgFunction(const llvm::Function &function) {
+  VarArgConsumptionInfo info;
+  const llvm::Module *module = function.getParent();
+  const llvm::CallBase *vaStart = nullptr;
+  for (const llvm::Instruction &instruction : llvm::instructions(function)) {
+    const auto *call = llvm::dyn_cast<llvm::CallBase>(&instruction);
+    if (call == nullptr) {
+      continue;
+    }
+    const llvm::Function *callee = call->getCalledFunction();
+    if (callee != nullptr && callee->getName().starts_with("llvm.va_start")) {
+      vaStart = call;
+      break;
+    }
+  }
+  if (vaStart == nullptr || vaStart->arg_size() == 0 || module == nullptr) {
+    info.Kind = VarArgConsumptionKind::NoVaStart;
+    return info;
+  }
+  VaListScan scan;
+  llvm::SmallPtrSet<const llvm::Value *, 16> seen;
+  scanVaListValue(*module, *vaStart->getArgOperand(0), scan, seen);
+  info.MaxEndBits = scan.MaxEndBits;
+  if (scan.External) {
+    info.Kind = VarArgConsumptionKind::ConsumedExternal;
+    info.Detail = "va_list reaches an external call";
+  } else if (scan.Indirect) {
+    info.Kind = VarArgConsumptionKind::ConsumedIndirect;
+    info.Detail = "va_list reaches an indirect call";
+  } else if (scan.Escaped) {
+    info.Kind = VarArgConsumptionKind::Escaped;
+    info.Detail = "va_list escapes to memory/return";
+  } else if (scan.Bounded) {
+    info.Kind = VarArgConsumptionKind::Bounded;
+    info.Detail = "va_list only read directly";
+  } else if (functionHasIndirectCall(function)) {
+    info.Kind = VarArgConsumptionKind::UnusedButIndirect;
+    info.Detail = "va_list unused in IR, but the function has indirect calls";
+  } else {
+    info.Kind = VarArgConsumptionKind::Unused;
+    info.Detail = "va_list unused";
+  }
+  return info;
+}
+
+void RegisterReadProvenanceAnalysis::Impl::analyzeVarArgFunctions() {
+  for (llvm::Function &function : Module) {
+    if (function.isDeclaration() || !function.isVarArg()) {
+      continue;
+    }
+    VarArgInfo[&function] = classifyVarArgFunction(function);
+  }
+  Summary.VarArgConsumption = VarArgInfo;
+  Summary.VarArgCallSites = VarArgSites;
+}
+
+static const char *varArgKindName(VarArgConsumptionKind kind) {
+  switch (kind) {
+  case VarArgConsumptionKind::NoVaStart:
+    return "no-va-start";
+  case VarArgConsumptionKind::Unused:
+    return "unused";
+  case VarArgConsumptionKind::UnusedButIndirect:
+    return "unused-but-indirect";
+  case VarArgConsumptionKind::ConsumedExternal:
+    return "consumed-external";
+  case VarArgConsumptionKind::ConsumedIndirect:
+    return "consumed-indirect";
+  case VarArgConsumptionKind::Bounded:
+    return "bounded";
+  case VarArgConsumptionKind::Escaped:
+    return "escaped";
+  }
+  return "unknown";
+}
+
 // ----------------------------- 对外接口 ---------------------------------
 
 RegisterReadProvenanceAnalysis::RegisterReadProvenanceAnalysis(
@@ -731,6 +923,7 @@ RegisterReadProvenanceAnalysis::RegisterReadProvenanceAnalysis(
   Impl_->discoverGraph();
   Impl_->solveMasks();
   Impl_->analyzeReads();
+  Impl_->analyzeVarArgFunctions();
 }
 
 RegisterReadProvenanceAnalysis::~RegisterReadProvenanceAnalysis() = default;
@@ -761,6 +954,22 @@ void RegisterReadProvenanceAnalysis::print(llvm::raw_ostream &os) const {
     os << " " << name << "=" << count;
   }
   os << "\n";
+  if (!summary.VarArgConsumption.empty()) {
+    os << "  vararg consumers:";
+    for (const auto &[function, info] : summary.VarArgConsumption) {
+      const auto sitesIt = summary.VarArgCallSites.find(function);
+      if (sitesIt == summary.VarArgCallSites.end() ||
+          sitesIt->second == 0) {
+        continue;
+      }
+      os << "\n    " << function->getName() << " "
+         << varArgKindName(info.Kind) << " call_sites=" << sitesIt->second;
+      if (info.Kind == VarArgConsumptionKind::Bounded) {
+        os << " max_end_bits=" << info.MaxEndBits;
+      }
+    }
+    os << "\n";
+  }
 
   std::map<std::pair<std::string, std::string>, uint64_t> groups;
   std::map<std::pair<std::string, std::string>, const RegisterReadProvenance *>
