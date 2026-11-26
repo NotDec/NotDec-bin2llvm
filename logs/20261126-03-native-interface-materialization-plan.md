@@ -370,3 +370,31 @@ S2 做函数体重建，S3 接回单 stage 后再看真实效果。
   可能退化成空/undef（verify 不受影响，审计归因可能变弱），留作后续。
 - 提交：S0 `fe5616d`/`d46324e`，S1 `4786df7`，S2 `6595ebb`，S3 `cde9880`，
   S3 记录 `c37788b`，S4 `86eeb80`，本记录随后提交。
+
+### 2026-11-26 后续：按 LLVM CloneFunction 源码重构函数体重建
+
+用户要求克隆实现尽量照 LLVM `CloneFunction.cpp` 抄改，避免手写漏 corner case。
+对照 llvmorg-22.1.0 的 `CloneFunction.cpp` / `ValueMapper.h` 后重构为：
+
+- **Pass A**：按 Demand 用 `Instruction::clone()` 克隆指令（保留旧操作数，不递归改
+  操作数）；维护 `Values`（旧值→新值）和每块的 `OldOrder` / `BlockClones`，新克隆
+  按旧指令下标插入，保证“跨块提前克隆”（例如循环体里的 call 被前驱块先 demand）
+  不会打乱块内定义顺序。`PhiFixups` 和手写 phi incoming 修补删除。
+- **Pass B**：克隆 terminator（ret 的字段来源在 `demandField` 里生成）。
+- **Pass C**：`materializeMissingOperands` 对闭包外仍被 live 指令引用的旧值按需
+  补克隆（循环到不动点）；然后一次性 `llvm::RemapInstruction`（对应
+  `CloneFunctionBodyInto` 的第二遍），`RF_IgnoreMissingLocals`；blockaddress 按
+  `CloneBasicBlock` 的做法映射（hexx64 无 blockaddress，未触发）。
+- **Pass D**：指令 metadata 重映射。LLVM 的 `CloneFunctionInto` 不重映射指令附件，
+  这里保留 VMap-aware 的 tuple 重映射补上；真实 register metadata 是纯字符串
+  tuple，重映射是 no-op，但引用函数的节点会指向新函数（单测覆盖）。
+- 逐字段类型改变（extract / per-field phi / select）仍是 materializer 特有的适配层，
+  LLVM 的整函数克隆不处理类型变化。
+
+验证：
+
+- `native_interface_materialize_test` 通过（含“克隆指令 metadata 指向新函数”断言）。
+- hexx64：TIME 242.60 s，EXIT=0，verify OK；205 形参 / 2,331 返回字段；
+  local reads 4,156（比手写版 +2：补克隆了闭包外仍 live 的操作数），boundary 555，
+  unknown 21，clobber placeholders 241。
+- ctest 22/23（既有 `notdec.register_elimination.stack`）；fortune x86_64/i386 通过。

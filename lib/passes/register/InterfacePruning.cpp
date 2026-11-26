@@ -19,6 +19,8 @@
 #include "llvm/IR/InstrTypes.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/IntrinsicInst.h"
+#include "llvm/IR/Metadata.h"
+#include "llvm/Transforms/Utils/ValueMapper.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/Operator.h"
 #include "llvm/Support/raw_ostream.h"
@@ -1032,9 +1034,9 @@ private:
   const std::map<llvm::Function *, std::vector<unsigned>> &KeptReturnsOf;
   std::map<const llvm::BasicBlock *, llvm::BasicBlock *> Blocks;
   std::map<const llvm::Value *, llvm::Value *> Values;
-  std::vector<std::pair<const llvm::PHINode *, llvm::PHINode *>> PhiFixups;
-  std::map<std::pair<const llvm::PHINode *, unsigned>, llvm::PHINode *>
-      FieldPhis;
+  std::map<const llvm::Instruction *, unsigned> OldOrder;
+  std::map<const llvm::BasicBlock *, std::map<unsigned, llvm::Instruction *>>
+      BlockClones;
   std::map<std::pair<const llvm::Value *, unsigned>, llvm::Value *>
       FieldValues;
 
@@ -1053,9 +1055,15 @@ private:
   llvm::PHINode *clonePhi(llvm::PHINode &phi);
   void cloneTerminator(llvm::Instruction &terminator,
                        const llvm::BasicBlock &oldBlock);
+  void materializeMissingOperands();
+  void remapClonedOperands();
+  void remapInstructionMetadata();
   llvm::Function *mapCallee(llvm::Function *oldCallee) const;
   llvm::Value *insertValue(llvm::Value *created, llvm::BasicBlock *block,
                            llvm::Instruction *insertBefore);
+  void insertCloned(llvm::Instruction *clone, const llvm::Instruction &oldInst,
+                    llvm::BasicBlock *block,
+                    llvm::Instruction *insertBefore);
 };
 
 llvm::Value *FunctionMaterializer::insertValue(llvm::Value *created,
@@ -1070,6 +1078,26 @@ llvm::Value *FunctionMaterializer::insertValue(llvm::Value *created,
     instruction->insertInto(block, block->end());
   }
   return created;
+}
+
+void FunctionMaterializer::insertCloned(
+    llvm::Instruction *clone, const llvm::Instruction &oldInst,
+    llvm::BasicBlock *block, llvm::Instruction *insertBefore) {
+  unsigned index = OldOrder.at(&oldInst);
+  if (insertBefore != nullptr) {
+    clone->insertBefore(insertBefore);
+  } else {
+    auto &clones = BlockClones[block];
+    auto next = clones.upper_bound(index);
+    if (next != clones.end()) {
+      clone->insertBefore(next->second);
+    } else if (llvm::Instruction *terminator = block->getTerminator()) {
+      clone->insertBefore(terminator);
+    } else {
+      clone->insertInto(block, block->end());
+    }
+  }
+  BlockClones[block][index] = clone;
 }
 
 bool FunctionMaterializer::shouldClone(
@@ -1141,9 +1169,9 @@ bool FunctionMaterializer::shouldClone(
   }
   if (llvm::isa<llvm::PHINode>(instruction) ||
       llvm::isa<llvm::SelectInst>(instruction)) {
-    // 聚合 phi/select 被 extract 时走 demandField 逐字段函数体重建；整块使用时会由
-    // 使用方 demand 进来再整块克隆（此时所有字段都有用、类型不变）。
-    return false;
+    // 整块使用的 phi/select 由主循环克隆；只被 extract 的走 demandField
+    // 逐字段函数体重建（它们不在 UsefulValues 里）。
+    return Result.UsefulValues.count(&instruction) != 0;
   }
   return Result.UsefulValues.count(&instruction) != 0;
 }
@@ -1163,11 +1191,9 @@ llvm::PHINode *FunctionMaterializer::clonePhi(llvm::PHINode &phi) {
     return llvm::cast<llvm::PHINode>(it->second);
   }
   llvm::BasicBlock *block = Blocks.at(phi.getParent());
-  auto *newPhi = llvm::PHINode::Create(
-      phi.getType(), phi.getNumIncomingValues(), phi.getName());
-  insertValue(newPhi, block, block->getFirstNonPHI());
+  auto *newPhi = llvm::cast<llvm::PHINode>(phi.clone());
+  insertCloned(newPhi, phi, block, nullptr);
   Values[&phi] = newPhi;
-  PhiFixups.emplace_back(&phi, newPhi);
   return newPhi;
 }
 
@@ -1222,21 +1248,25 @@ llvm::Value *FunctionMaterializer::cloneExtract(
         Values[&extract] = newCall;
         return newCall;
       }
-      llvm::Value *newExtract = llvm::ExtractValueInst::Create(
+      auto *newExtract = llvm::ExtractValueInst::Create(
           newCall,
           {static_cast<unsigned>(
               std::distance(keptReturns.begin(), position))},
           extract.getName() + ".m");
-      insertValue(newExtract, insertBlock, insertBefore);
+      insertCloned(newExtract, extract, insertBlock, insertBefore);
+      newExtract->copyMetadata(extract);
+      newExtract->setDebugLoc(extract.getDebugLoc());
       Values[&extract] = newExtract;
       return newExtract;
     }
   }
   llvm::Value *newAggregate =
       demand(aggregate, extract.getParent(), insertBefore);
-  llvm::Value *newExtract = llvm::ExtractValueInst::Create(
+  auto *newExtract = llvm::ExtractValueInst::Create(
       newAggregate, extract.getIndices(), extract.getName() + ".m");
-  insertValue(newExtract, insertBlock, insertBefore);
+  insertCloned(newExtract, extract, insertBlock, insertBefore);
+  newExtract->copyMetadata(extract);
+  newExtract->setDebugLoc(extract.getDebugLoc());
   Values[&extract] = newExtract;
   return newExtract;
 }
@@ -1257,28 +1287,21 @@ llvm::CallBase *FunctionMaterializer::cloneCall(
     newCallee = NewFunctions.at(oldCallee);
     const auto &keptParams = KeptParamsOf.at(oldCallee);
     for (unsigned index : keptParams) {
-      arguments.push_back(
-          demand(call.getArgOperand(index), call.getParent(), insertBefore));
+      arguments.push_back(call.getArgOperand(index));
     }
     if (oldCallee->isVarArg()) {
       for (unsigned index = oldCallee->arg_size(); index < call.arg_size();
            ++index) {
-        arguments.push_back(
-            demand(call.getArgOperand(index), call.getParent(), insertBefore));
+        arguments.push_back(call.getArgOperand(index));
       }
     }
   } else {
     for (unsigned index = 0; index < call.arg_size(); ++index) {
-      arguments.push_back(
-          demand(call.getArgOperand(index), call.getParent(), insertBefore));
+      arguments.push_back(call.getArgOperand(index));
     }
   }
   llvm::BasicBlock *insertBlock = Blocks.at(call.getParent());
   llvm::Value *calledOperand = call.getCalledOperand();
-  if (newCallee == nullptr) {
-    calledOperand =
-        demand(calledOperand, call.getParent(), insertBefore);
-  }
   llvm::CallBase *newCall = nullptr;
   if (llvm::isa<llvm::CallBrInst>(call)) {
     llvm::report_fatal_error(
@@ -1300,7 +1323,7 @@ llvm::CallBase *FunctionMaterializer::cloneCall(
     newCall = llvm::CallInst::Create(call.getFunctionType(), calledOperand,
                                      arguments);
   }
-  insertValue(newCall, insertBlock, insertBefore);
+  insertCloned(newCall, call, insertBlock, insertBefore);
   newCall->setCallingConv(call.getCallingConv());
   if (auto *oldCallInst = llvm::dyn_cast<llvm::CallInst>(&call)) {
     if (auto *newCallInst = llvm::dyn_cast<llvm::CallInst>(newCall)) {
@@ -1338,12 +1361,8 @@ llvm::Instruction *FunctionMaterializer::clonePlain(
   }
   llvm::Instruction *clone = instruction.clone();
   Values[&instruction] = clone;
-  insertValue(clone, Blocks.at(instruction.getParent()), insertBefore);
-  for (unsigned index = 0; index < instruction.getNumOperands(); ++index) {
-    clone->setOperand(index,
-                      demand(instruction.getOperand(index),
-                             instruction.getParent(), clone));
-  }
+  insertCloned(clone, instruction, Blocks.at(instruction.getParent()),
+               insertBefore);
   return clone;
 }
 
@@ -1440,7 +1459,6 @@ llvm::Value *FunctionMaterializer::demandField(
         phi->getNumIncomingValues(), phi->getName() + ".f" +
                                          std::to_string(field));
     insertValue(newPhi, phiBlock, phiBlock->getFirstNonPHI());
-    FieldPhis[std::make_pair(phi, field)] = newPhi;
     FieldValues[key] = newPhi;
     for (unsigned index = 0; index < phi->getNumIncomingValues(); ++index) {
       llvm::BasicBlock *oldPred = phi->getIncomingBlock(index);
@@ -1524,10 +1542,11 @@ void FunctionMaterializer::cloneTerminator(
                                    nullptr));
     }
     llvm::IRBuilder<> builder(newBlock);
+    llvm::Instruction *newRet = nullptr;
     if (Info.KeptReturns.empty()) {
-      builder.CreateRetVoid();
+      newRet = builder.CreateRetVoid();
     } else if (Info.KeptReturns.size() == 1) {
-      builder.CreateRet(fields.front());
+      newRet = builder.CreateRet(fields.front());
     } else {
       llvm::Value *aggregate =
           llvm::Constant::getNullValue(Info.New->getReturnType());
@@ -1536,8 +1555,10 @@ void FunctionMaterializer::cloneTerminator(
             aggregate, fields[index], {static_cast<unsigned>(index)},
             "iface.ret");
       }
-      builder.CreateRet(aggregate);
+      newRet = builder.CreateRet(aggregate);
     }
+    newRet->copyMetadata(terminator);
+    newRet->setDebugLoc(terminator.getDebugLoc());
     return;
   }
   if (auto *invoke = llvm::dyn_cast<llvm::InvokeInst>(&terminator)) {
@@ -1551,19 +1572,21 @@ void FunctionMaterializer::cloneTerminator(
   }
   if (auto *branch = llvm::dyn_cast<llvm::BranchInst>(&terminator)) {
     llvm::IRBuilder<> builder(newBlock);
+    llvm::Instruction *newBranch = nullptr;
     if (branch->isUnconditional()) {
-      builder.CreateBr(Blocks.at(branch->getSuccessor(0)));
+      newBranch = builder.CreateBr(Blocks.at(branch->getSuccessor(0)));
     } else {
-      llvm::Value *condition = demand(
-          branch->getCondition(), &oldBlock, newBlock->getTerminator());
-      builder.CreateCondBr(condition, Blocks.at(branch->getSuccessor(0)),
-                           Blocks.at(branch->getSuccessor(1)));
+      llvm::Value *condition = branch->getCondition();
+      newBranch = builder.CreateCondBr(condition,
+                                       Blocks.at(branch->getSuccessor(0)),
+                                       Blocks.at(branch->getSuccessor(1)));
     }
+    newBranch->copyMetadata(terminator);
+    newBranch->setDebugLoc(terminator.getDebugLoc());
     return;
   }
   if (auto *switchInst = llvm::dyn_cast<llvm::SwitchInst>(&terminator)) {
-    llvm::Value *condition = demand(
-        switchInst->getCondition(), &oldBlock, newBlock->getTerminator());
+    llvm::Value *condition = switchInst->getCondition();
     llvm::IRBuilder<> builder(newBlock);
     auto *newSwitch = builder.CreateSwitch(condition,
                                            Blocks.at(switchInst->getDefaultDest()),
@@ -1572,28 +1595,34 @@ void FunctionMaterializer::cloneTerminator(
       newSwitch->addCase(caseEntry.getCaseValue(),
                          Blocks.at(caseEntry.getCaseSuccessor()));
     }
+    newSwitch->copyMetadata(terminator);
+    newSwitch->setDebugLoc(terminator.getDebugLoc());
     return;
   }
   if (auto *indirect = llvm::dyn_cast<llvm::IndirectBrInst>(&terminator)) {
-    llvm::Value *address = demand(
-        indirect->getAddress(), &oldBlock, newBlock->getTerminator());
+    llvm::Value *address = indirect->getAddress();
     llvm::IRBuilder<> builder(newBlock);
     auto *newBr = builder.CreateIndirectBr(address, indirect->getNumDestinations());
     for (unsigned index = 0; index < indirect->getNumDestinations(); ++index) {
       newBr->addDestination(Blocks.at(indirect->getDestination(index)));
     }
+    newBr->copyMetadata(terminator);
+    newBr->setDebugLoc(terminator.getDebugLoc());
     return;
   }
   if (auto *resume = llvm::dyn_cast<llvm::ResumeInst>(&terminator)) {
-    llvm::Value *value = demand(
-        resume->getValue(), &oldBlock, newBlock->getTerminator());
+    llvm::Value *value = resume->getValue();
     llvm::IRBuilder<> builder(newBlock);
-    builder.CreateResume(value);
+    auto *newResume = builder.CreateResume(value);
+    newResume->copyMetadata(terminator);
+    newResume->setDebugLoc(terminator.getDebugLoc());
     return;
   }
   if (llvm::isa<llvm::UnreachableInst>(&terminator)) {
     llvm::IRBuilder<> builder(newBlock);
-    builder.CreateUnreachable();
+    auto *newUnreachable = builder.CreateUnreachable();
+    newUnreachable->copyMetadata(terminator);
+    newUnreachable->setDebugLoc(terminator.getDebugLoc());
     return;
   }
   llvm::report_fatal_error("interface materialization: unsupported terminator");
@@ -1606,12 +1635,20 @@ void FunctionMaterializer::run() {
     Values[old->getArg(Info.KeptParams[index])] =
         newFunction->getArg(index);
   }
+  unsigned oldIndex = 0;
+  for (llvm::BasicBlock &oldBlock : *old) {
+    for (llvm::Instruction &instruction : oldBlock) {
+      OldOrder[&instruction] = oldIndex++;
+    }
+  }
   for (llvm::BasicBlock &oldBlock : *old) {
     llvm::BasicBlock *newBlock =
         llvm::BasicBlock::Create(Module.getContext(), oldBlock.getName(),
                                  newFunction);
     Blocks[&oldBlock] = newBlock;
   }
+  // Pass A：按 Demand 克隆指令（LLVM CloneBasicBlock 风格：先保留旧操作数，
+  // 最后统一 RemapInstruction）。
   for (llvm::BasicBlock &oldBlock : *old) {
     for (llvm::Instruction &instruction : oldBlock) {
       if (instruction.isTerminator()) {
@@ -1623,22 +1660,195 @@ void FunctionMaterializer::run() {
       demand(&instruction, &oldBlock, nullptr);
     }
   }
-  // demand 可能为另一个 phi 追加 fixup，不能用 range-for（vector 会重新分配）。
+  // Pass B：克隆 terminator（包括 ret；ret 的字段来源在 demandField 里生成）。
   for (llvm::BasicBlock &oldBlock : *old) {
     cloneTerminator(*oldBlock.getTerminator(), oldBlock);
   }
-  // terminator 的 demand 可能又克隆出整块 phi（例如 i1 条件 phi），所以 fixup
-  // 必须放在 terminator 之后，并用索引循环允许列表增长。
-  for (size_t fixupIndex = 0; fixupIndex < PhiFixups.size(); ++fixupIndex) {
-    const llvm::PHINode *oldPhi = PhiFixups[fixupIndex].first;
-    llvm::PHINode *newPhi = PhiFixups[fixupIndex].second;
-    for (unsigned index = 0; index < oldPhi->getNumIncomingValues(); ++index) {
-      llvm::BasicBlock *oldPred = oldPhi->getIncomingBlock(index);
-      llvm::BasicBlock *newPred = Blocks.at(oldPred);
-      llvm::Value *incoming =
-          demand(oldPhi->getIncomingValue(index), oldPred,
-                 newPred->getTerminator());
-      newPhi->addIncoming(incoming, newPred);
+  // Pass C：一次性重映射所有操作数（对应 CloneFunctionBodyInto 的第二遍）。
+  materializeMissingOperands();
+  remapClonedOperands();
+  remapInstructionMetadata();
+}
+
+namespace {
+
+llvm::Metadata *remapMetadata(
+    llvm::Metadata *md,
+    const std::map<const llvm::Value *, llvm::Value *> &valueMap,
+    std::map<const llvm::Metadata *, llvm::Metadata *> &cache,
+    llvm::SmallPtrSetImpl<const llvm::MDNode *> &active) {
+  if (md == nullptr) {
+    return nullptr;
+  }
+  auto cacheIt = cache.find(md);
+  if (cacheIt != cache.end()) {
+    return cacheIt->second;
+  }
+  if (auto *valueMd = llvm::dyn_cast<llvm::ValueAsMetadata>(md)) {
+    llvm::Value *value = valueMd->getValue();
+    auto it = valueMap.find(value);
+    if (it != valueMap.end()) {
+      llvm::Metadata *result = llvm::ValueAsMetadata::get(it->second);
+      cache[md] = result;
+      return result;
+    }
+    if (llvm::isa<llvm::Constant>(value) ||
+        llvm::isa<llvm::GlobalValue>(value)) {
+      cache[md] = md;
+      return md;
+    }
+    // 死值不再存在于新函数里；用同类型 undef 占位，避免旧函数删除后
+    // metadata 里留下悬空引用。
+    llvm::Metadata *result = llvm::ValueAsMetadata::get(
+        llvm::UndefValue::get(value->getType()));
+    cache[md] = result;
+    return result;
+  }
+  auto *tuple = llvm::dyn_cast<llvm::MDTuple>(md);
+  if (tuple == nullptr) {
+    cache[md] = md;
+    return md;
+  }
+  if (!active.insert(tuple).second) {
+    return tuple;
+  }
+  llvm::SmallVector<llvm::Metadata *, 4> operands;
+  bool changed = false;
+  for (const llvm::MDOperand &operand : tuple->operands()) {
+    llvm::Metadata *mapped =
+        remapMetadata(operand.get(), valueMap, cache, active);
+    operands.push_back(mapped);
+    changed |= mapped != operand.get();
+  }
+  active.erase(tuple);
+  if (!changed) {
+    cache[md] = tuple;
+    return tuple;
+  }
+  llvm::MDNode *result =
+      tuple->isDistinct()
+          ? llvm::MDTuple::getDistinct(tuple->getContext(), operands)
+          : llvm::MDTuple::get(tuple->getContext(), operands);
+  cache[md] = result;
+  return result;
+}
+
+} // namespace
+
+void FunctionMaterializer::materializeMissingOperands() {
+  // 闭包一般已经覆盖所有 live 操作数；个别情况（例如逐字段 demand 新出现的
+  // 来源）在这里按需补克隆，循环到不动点，然后统一 RemapInstruction。
+  bool changed = true;
+  while (changed) {
+    changed = false;
+    for (llvm::BasicBlock &block : *Info.New) {
+      for (llvm::Instruction &instruction : block) {
+        for (llvm::Value *operand : instruction.operands()) {
+          if (auto *argument = llvm::dyn_cast<llvm::Argument>(operand)) {
+            if (argument->getParent() == Info.Old &&
+                Values.count(argument) == 0) {
+              llvm::report_fatal_error(
+                  "interface materialization: live value uses a dropped argument");
+            }
+          } else if (auto *oldInst =
+                         llvm::dyn_cast<llvm::Instruction>(operand)) {
+            if (oldInst->getFunction() == Info.Old &&
+                Values.count(oldInst) == 0) {
+              llvm::BasicBlock *operandBlock =
+                  Blocks.at(oldInst->getParent());
+              llvm::Instruction *insertBefore =
+                  operandBlock == &block ? &instruction : nullptr;
+              demand(oldInst, oldInst->getParent(), insertBefore);
+              changed = true;
+            }
+          } else if (auto *oldBlock =
+                         llvm::dyn_cast<llvm::BasicBlock>(operand)) {
+            if (oldBlock->getParent() == Info.Old &&
+                Blocks.count(oldBlock) == 0) {
+              llvm::report_fatal_error(
+                  "interface materialization: live value uses an unmapped block");
+            }
+          }
+        }
+        if (auto *phi = llvm::dyn_cast<llvm::PHINode>(&instruction)) {
+          for (unsigned index = 0; index < phi->getNumIncomingValues();
+               ++index) {
+            llvm::BasicBlock *oldBlock = phi->getIncomingBlock(index);
+            if (oldBlock->getParent() == Info.Old &&
+                Blocks.count(oldBlock) == 0) {
+              llvm::report_fatal_error(
+                  "interface materialization: phi uses an unmapped block");
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+void FunctionMaterializer::remapClonedOperands() {
+  llvm::ValueToValueMapTy vmap;
+  for (const auto &entry : Values) {
+    vmap[entry.first] = entry.second;
+  }
+  for (size_t index = 0; index < Info.KeptParams.size(); ++index) {
+    vmap[Info.Old->getArg(Info.KeptParams[index])] = Info.New->getArg(index);
+  }
+  for (const auto &entry : Blocks) {
+    vmap[entry.first] = entry.second;
+    if (entry.first->hasAddressTaken()) {
+      vmap[llvm::BlockAddress::get(
+          const_cast<llvm::Function *>(Info.Old),
+          const_cast<llvm::BasicBlock *>(entry.first))] =
+          llvm::BlockAddress::get(Info.New, entry.second);
+    }
+  }
+  for (const auto &entry : NewFunctions) {
+    vmap[entry.first] = entry.second;
+  }
+  vmap[Info.Old] = Info.New;
+  for (llvm::BasicBlock &block : *Info.New) {
+    for (llvm::Instruction &instruction : block) {
+      llvm::RemapInstruction(&instruction, vmap,
+                             llvm::RF_IgnoreMissingLocals);
+    }
+  }
+}
+
+void FunctionMaterializer::remapInstructionMetadata() {
+  std::map<const llvm::Value *, llvm::Value *> valueMap;
+  for (const auto &entry : Values) {
+    valueMap[entry.first] = entry.second;
+  }
+  for (size_t index = 0; index < Info.KeptParams.size(); ++index) {
+    valueMap[Info.Old->getArg(Info.KeptParams[index])] =
+        Info.New->getArg(index);
+  }
+  for (const auto &entry : Blocks) {
+    valueMap[entry.first] = entry.second;
+  }
+  for (const auto &entry : NewFunctions) {
+    valueMap[entry.first] = entry.second;
+  }
+  valueMap[Info.Old] = Info.New;
+  std::map<const llvm::Metadata *, llvm::Metadata *> cache;
+  for (llvm::BasicBlock &block : *Info.New) {
+    for (llvm::Instruction &instruction : block) {
+      llvm::SmallVector<std::pair<unsigned, llvm::MDNode *>, 4> attachments;
+      instruction.getAllMetadata(attachments);
+      for (const auto &attachment : attachments) {
+        if (attachment.second == nullptr ||
+            attachment.first == llvm::LLVMContext::MD_dbg) {
+          continue;
+        }
+        llvm::SmallPtrSet<const llvm::MDNode *, 8> active;
+        llvm::Metadata *mapped = remapMetadata(
+            attachment.second, valueMap, cache, active);
+        auto *mappedNode = llvm::dyn_cast_or_null<llvm::MDNode>(mapped);
+        if (mappedNode != nullptr && mappedNode != attachment.second) {
+          instruction.setMetadata(attachment.first, mappedNode);
+        }
+      }
     }
   }
 }

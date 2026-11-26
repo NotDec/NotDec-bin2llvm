@@ -5,6 +5,7 @@
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/LLVMContext.h"
+#include "llvm/IR/Metadata.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/Verifier.h"
 
@@ -62,6 +63,11 @@ int main() {
   builder.SetInsertPoint(llvm::BasicBlock::Create(context, "entry", caller));
   llvm::Value *call1 = builder.CreateCall(
       callee, {llvm::ConstantInt::get(i64, 1), llvm::ConstantInt::get(i64, 2)});
+  // 指令级 metadata 引用一个全局值（callee 函数）：callee 被替换成新函数后，
+  // metadata 必须重映射到新函数，而不是留下旧函数指针。
+  llvm::MDNode *selfRef = llvm::MDNode::get(
+      context, llvm::ValueAsMetadata::get(callee));
+  llvm::cast<llvm::Instruction>(call1)->setMetadata("test.ref", selfRef);
   builder.CreateCall(sink, {call1});
   builder.CreateRetVoid();
 
@@ -167,6 +173,18 @@ int main() {
   ok &= expect(findCall(newCaller, "callee") != nullptr &&
                    findCall(newCaller, "callee")->arg_size() == 1,
                "caller call should drop the unused arg");
+  llvm::CallInst *newCall1 = findCall(newCaller, "callee");
+  llvm::MDNode *rebased =
+      newCall1 == nullptr ? nullptr : newCall1->getMetadata("test.ref");
+  ok &= expect(rebased != nullptr && rebased->getNumOperands() == 1,
+               "cloned instruction keeps its metadata");
+  if (rebased != nullptr && rebased->getNumOperands() == 1) {
+    auto *valueMd =
+        llvm::dyn_cast<llvm::ValueAsMetadata>(rebased->getOperand(0).get());
+    ok &= expect(valueMd != nullptr &&
+                     valueMd->getValue() == module.getFunction("callee"),
+                 "cloned metadata points at the rebuilt function");
+  }
   llvm::Function *newPair = module.getFunction("pair");
   llvm::Function *newPairUser = module.getFunction("pair_user");
   ok &= expect(newPair != nullptr && newPair->getReturnType() == i64,
