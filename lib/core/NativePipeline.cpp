@@ -533,6 +533,9 @@ bool runInterfacePruningStage(const NativeStageConfig &Stage,
     totalApplied.ReturnFieldsRemoved += Applied.ReturnFieldsRemoved;
     totalApplied.ParamsRemoved += Applied.ParamsRemoved;
     totalApplied.SkippedFunctions += Applied.SkippedFunctions;
+    for (const auto &[reason, count] : Applied.SkipReasons) {
+      totalApplied.SkipReasons[reason] += count;
+    }
     const bool typeChanged =
         Applied.ReturnFieldsRemoved != 0 || Applied.ParamsRemoved != 0;
     anyChange = anyChange || typeChanged || scalarized != 0;
@@ -550,7 +553,12 @@ bool runInterfacePruningStage(const NativeStageConfig &Stage,
                  << " dead_values_removed=" << totalDeadValues
                  << " scalarized=" << totalScalarized
                  << " vararg_tails_removed=" << totalVarArgTails
-                 << " changed=" << (anyChange ? "true" : "false") << "\n";
+                 << " changed=" << (anyChange ? "true" : "false")
+                 << " skip_reasons:";
+    for (const auto &[reason, count] : totalApplied.SkipReasons) {
+      llvm::errs() << " " << reason << "=" << count;
+    }
+    llvm::errs() << "\n";
   }
   return true;
 }

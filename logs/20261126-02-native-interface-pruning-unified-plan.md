@@ -411,3 +411,29 @@ dead extract/占位需要再裁一轮）。
 
 当前最终口径（hexx64，S4 两遍默认）：reads=5,095（local 4,433 + boundary 448 + 占位 214），
 unobserved=628，unknown=21，verify ok，290 s。
+
+### 2026-11-26 S5 诊断：无观察者链的终点与 apply 跳过原因
+
+- `--register-read-trace` 现在对无观察者读打印**完整死链**（`findDeadWitness`），例如：
+
+  ```text
+  FUN_49350:R10.call_read
+    [dead] FUN_49350:%11 -> FUN_493b0:%0 -> FUN_493b0:%8 -> FUN_7f2c0:%7 -> dead: FUN_7f2c0:%7
+  FUN_10e290:R11.range_entry3872
+    [dead] FUN_10e290:%39 -> FUN_1156e0:%901 -> dead: FUN_1156e0:%901
+  ```
+
+  终点是“没人用的调用结果”或环，与 Python 原型一致；链上的返回字段都属于 F2 的
+  `dropped_returns`，但 apply 因下游用户还在而保留。
+
+- `applyNativeInterfacePruning` 增加 `SkipReasons`（每个函数只记第一个），hexx64 首轮：
+  `skipped=777` 全部是 `non_extract_user`；第二遍 `skipped=600` 同样全部是
+  `non_extract_user`。进一步拆分（`scalar_return_used` vs `aggregate_user:<opcode>`）的
+  复跑用来区分：最终 IR 里结构体返回的整块用户只有 ~49 个（phi 46、ret 1、freeze 1、
+  insertvalue 1），所以跳过的大头应该是**标量返回 + 调用结果还有人用**的死链，而不是
+  结构体整块用户。
+
+- 结论：S5 的“收紧 `usedDroppedReturns`”必须配合 **channel 级 DAE**：先按依赖顺序删掉
+  死链下游的 extract/调用实参（或标量返回的调用结果用户），再删字段/形参；这需要把 apply
+  改成“先重建所有函数类型和 ret、DCE 死链、再重写调用点”的两阶段流程。当前实现不具备
+  这个顺序，贸然放宽会在 `extract->eraseFromParent()` 处踩到还有用户的断言。

@@ -290,6 +290,8 @@ struct RegisterReadProvenanceAnalysis::Impl {
   bool findWitness(unsigned node, uint32_t bit,
                    std::vector<std::string> &path,
                    std::set<unsigned> &visiting);
+  bool findDeadWitness(unsigned node, std::vector<std::string> &path,
+                       std::set<unsigned> &visiting);
 };
 
 void RegisterReadProvenanceAnalysis::Impl::buildCallers() {
@@ -627,8 +629,12 @@ RegisterReadProvenanceAnalysis::Impl::describeEdge(NodeKey from,
                                                    NodeKey to) const {
   const llvm::Function *fromFunction = functionOf(from.Value);
   const llvm::Function *toFunction = functionOf(to.Value);
+  std::string fromName =
+      fromFunction == nullptr ? "<null>" : fromFunction->getName().str();
+  std::string toName =
+      toFunction == nullptr ? "<null>" : toFunction->getName().str();
   if (llvm::isa<llvm::ReturnInst>(from.Value)) {
-    return "ret -> " + describeValue(to.Value);
+    return fromName + ".ret -> " + toName + ":" + describeValue(to.Value);
   }
   if (auto *argument = llvm::dyn_cast<llvm::Argument>(to.Value)) {
     return "arg#" + std::to_string(argument->getArgNo()) + " -> " +
@@ -637,7 +643,8 @@ RegisterReadProvenanceAnalysis::Impl::describeEdge(NodeKey from,
   }
   if (fromFunction != nullptr && toFunction != nullptr &&
       fromFunction != toFunction) {
-    return describeValue(to.Value);
+    return fromName + ":" + describeValue(from.Value) + " -> " + toName + ":" +
+           describeValue(to.Value);
   }
   return "";
 }
@@ -919,6 +926,52 @@ const char *varArgConsumptionKindName(VarArgConsumptionKind kind) {
   return "unknown";
 }
 
+bool RegisterReadProvenanceAnalysis::Impl::findDeadWitness(
+    unsigned nodeId, std::vector<std::string> &path,
+    std::set<unsigned> &visiting) {
+  if (!visiting.insert(nodeId).second) {
+    return false;
+  }
+  GraphNode &node = Nodes[nodeId];
+  if (node.Mask != 0) {
+    visiting.erase(nodeId);
+    return false;
+  }
+  bool sawCycleChild = false;
+  for (unsigned childId : node.Children) {
+    if (Nodes[childId].Mask != 0) {
+      continue;
+    }
+    if (visiting.count(childId) != 0) {
+      sawCycleChild = true;
+      continue;
+    }
+    std::vector<std::string> sub;
+    if (!findDeadWitness(childId, sub, visiting)) {
+      continue;
+    }
+    std::string hop = describeEdge(node.Key, Nodes[childId].Key);
+    if (!hop.empty()) {
+      path.push_back(hop);
+    }
+    path.insert(path.end(), sub.begin(), sub.end());
+    visiting.erase(nodeId);
+    return true;
+  }
+  // 没有非环的死孩子：这是一个死端（或只剩环）。
+  const llvm::Function *function = functionOf(node.Key.Value);
+  std::string site =
+      function == nullptr ? "<null>" : function->getName().str();
+  if (sawCycleChild) {
+    path.push_back("[cycle] " + site + ":" +
+                   describeValue(node.Key.Value));
+  } else {
+    path.push_back("dead: " + site + ":" + describeValue(node.Key.Value));
+  }
+  visiting.erase(nodeId);
+  return true;
+}
+
 // ----------------------------- 对外接口 ---------------------------------
 
 RegisterReadProvenanceAnalysis::RegisterReadProvenanceAnalysis(
@@ -1065,7 +1118,20 @@ bool RegisterReadProvenanceAnalysis::printTrace(llvm::StringRef functionValue,
   }
   const uint32_t mask = Impl_->Nodes[it->second].Mask;
   if (mask == 0) {
-    os << "  [dead] no sink reachable\n";
+    std::vector<std::string> path;
+    std::set<unsigned> visiting;
+    if (Impl_->findDeadWitness(it->second, path, visiting)) {
+      os << "  [dead] ";
+      for (size_t index = 0; index < path.size(); ++index) {
+        if (index != 0) {
+          os << " -> ";
+        }
+        os << path[index];
+      }
+      os << "\n";
+    } else {
+      os << "  [dead] no sink reachable\n";
+    }
     return true;
   }
   for (uint32_t bit = 1; bit != 0 && bit <= BitUnknown; bit <<= 1) {

@@ -1172,14 +1172,20 @@ NativeInterfacePruningApplySummary applyNativeInterfacePruning(
     // 调用点校验：只改 direct call；返回 struct 只能被单层 extractvalue 使用；
     // 被裁字段的 extract 如果还有用户，保守保留该字段（不造 0/unknown）。
     bool callable = true;
+    std::string skipReason = "unknown";
     std::set<unsigned> usedDroppedReturns;
     for (llvm::User *user : function->users()) {
       auto *call = llvm::dyn_cast<llvm::CallBase>(user);
-      if (call == nullptr || call->getCalledFunction() != function ||
-          llvm::isa<llvm::CallBrInst>(call) ||
+      if (call == nullptr || call->getCalledFunction() != function) {
+        callable = false;
+        skipReason = "non_call_user";
+        break;
+      }
+      if (llvm::isa<llvm::CallBrInst>(call) ||
           (llvm::isa<llvm::CallInst>(call) &&
            llvm::cast<llvm::CallInst>(call)->isMustTailCall())) {
         callable = false;
+        skipReason = "unsupported_call";
         break;
       }
       // 变参 callee 的调用点允许带尾参；固定形参数必须一致。
@@ -1187,12 +1193,14 @@ NativeInterfacePruningApplySummary applyNativeInterfacePruning(
               ? call->arg_size() < function->arg_size()
               : call->arg_size() != function->arg_size()) {
         callable = false;
+        skipReason = "arg_count";
         break;
       }
       if (!droppedReturns.empty()) {
         if (oldStruct == nullptr) {
           if (!call->use_empty()) {
             callable = false;
+            skipReason = "scalar_return_used";
             break;
           }
         } else {
@@ -1200,6 +1208,12 @@ NativeInterfacePruningApplySummary applyNativeInterfacePruning(
             auto *extract = llvm::dyn_cast<llvm::ExtractValueInst>(callUser);
             if (extract == nullptr || extract->getNumIndices() != 1) {
               callable = false;
+              skipReason = "aggregate_user";
+              if (auto *userInst =
+                      llvm::dyn_cast<llvm::Instruction>(callUser)) {
+                skipReason += ":";
+                skipReason += userInst->getOpcodeName();
+              }
               break;
             }
             unsigned index = extract->getIndices().front();
@@ -1215,6 +1229,7 @@ NativeInterfacePruningApplySummary applyNativeInterfacePruning(
     }
     if (!callable) {
       ++summary.SkippedFunctions;
+      ++summary.SkipReasons[skipReason];
       continue;
     }
     for (unsigned index : usedDroppedReturns) {

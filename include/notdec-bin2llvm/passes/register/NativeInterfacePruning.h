@@ -64,6 +64,9 @@ struct NativeInterfacePruningApplySummary {
   uint64_t ReturnFieldsRemoved = 0;
   uint64_t ParamsRemoved = 0;
   uint64_t SkippedFunctions = 0;
+  // 跳过原因（每个函数只记第一个）：non_call_user / unsupported_call /
+  // arg_count / non_extract_user。
+  std::map<std::string, uint64_t> SkipReasons;
 };
 
 // 类型级删除：返回 struct 去掉 dropped 字段（全删光 → void）；形参从签名
