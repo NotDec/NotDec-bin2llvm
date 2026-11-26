@@ -287,3 +287,40 @@ S2 做物化器，S3 接回单 stage 后再看真实效果。
 - 整块聚合 phi/select 只有在“所有字段都有用、类型不变”时才整块克隆；若分析判了部分字段裁，
   使用方一定是 extract，走逐字段路径；
 - 还没有接入 pipeline（stage 仍 no-op），也没有 hexx64 全量验证；这是 S3。
+
+### 2026-11-26 S3：接入 final-cleanup 之后的单 stage（hexx64 跑通）
+
+- `runInterfacePruningStage` 不再是 no-op：一次 `analyzeNativeInterface` +
+  一次 `materializeNativeInterfaces`；`RemoveParams`/`RemoveReturns` 只用来补全
+  kept 集合，不再有逐轮 apply。默认 pipeline 在 `final-cleanup` 之后加一个
+  `interface-pruning`（binary 9 个 stage、IR 8 个），配置测试同步。
+- 闭包/物化联调中修掉的不一致（都是“闭包说死、物化仍需要”的真问题）：
+  - **内部 vararg 尾参是根**：尾参没有命名形参、`va_list` 消费动态，不能当死值；
+    物化原样保留，分析也必须 mark（否则尾参的生产者被裁）。
+  - **返回字段的 select 条件**：`markReturnField` / `markAggregateField` 之前只
+    传播 true/false，漏了 condition（FUN_29ea30 的 `%RSI.arg` 因此被误裁）。
+  - **本地 store**：只有“被保留下来的 load 读过该栈槽”时才保留，否则连值一起丢；
+    和 `markAggregateStores` 的语义对齐。
+  - 物化器：phi fixup 放到 terminator 之后（i1 条件 phi 会在 terminator 的 demand
+    里才被克隆）；字段 extract 按块插入、不做跨块缓存（phi 每个前驱边各自成立）；
+    间接调用的 called operand 也要 demand；标量返回不做 extractvalue；
+    死掉的 `notdec.*` helper 调用（结果没人用）直接不克隆。
+- hexx64（同 S0 条件，`--start-stage register-elimination`）：
+
+  ```text
+  Native interface materialization: functions=6187 params_removed=205 return_fields_removed=2331
+  TIME 227.20  EXIT=0
+  verify: llvm-as + opt -passes=verify OK
+  register_reads: local 6495 -> 4154, boundary 577 -> 555, clobber 241, latent 241
+  unknown: calls 22 -> 21 (by_reason 不变的结构，只有 binding 少一条)
+  ```
+
+- 语义抽查：
+  - `FUN_2a21b0`：vararg `(i64,i64,i32,i8,...)` 固定形参全保留、调用点 3 个尾参
+    原样；返回 8 字段裁成 1 字段（旧字段 7，`%R11.range_summary_ssa`），调用点
+    返回类型同步成 `i64`。
+  - `FUN_49350`：返回 9 字段裁成 `{i64,i64,i64}`，保留旧字段 0/5/6
+    （`%RDI.arg`/`%R8`/`%R9`），其余 6 个字段的计算整段消失。
+  - `FUN_128360`：返回 8 字段裁成 `{i32,i64,i64}`，4 个形参保留，调用点同步。
+- ctest：23 个测试 22 通过（既有 `notdec.register_elimination.stack` 失败）；
+  `notdec.native_llvm.realworld_fortune_x86_64` / `_i386` 均通过。
