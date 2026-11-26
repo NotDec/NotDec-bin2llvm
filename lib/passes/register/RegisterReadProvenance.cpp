@@ -704,6 +704,21 @@ void RegisterReadProvenanceAnalysis::Impl::analyzeReads() {
     ++Summary.Units[read.Unit];
     if (read.Unobserved) {
       ++Summary.Unobserved;
+      auto nodeIt = NodeIds.find(NodeKey{read.Read, -1});
+      if (nodeIt != NodeIds.end()) {
+        std::vector<std::string> path;
+        std::set<unsigned> visiting;
+        findDeadWitness(nodeIt->second, path, visiting);
+        bool cycle = false;
+        for (const std::string &hop : path) {
+          cycle |= hop.rfind("[cycle]", 0) == 0;
+        }
+        if (cycle) {
+          ++Summary.UnobservedCycle;
+        } else {
+          ++Summary.UnobservedDead;
+        }
+      }
     }
   }
 }
@@ -1003,7 +1018,9 @@ void RegisterReadProvenanceAnalysis::print(llvm::raw_ostream &os) const {
      << " range_entry=" << summary.RangeEntryReads
      << " post_call=" << summary.PostCallReads
      << " placeholders=" << summary.Placeholders
-     << " unobserved=" << summary.Unobserved << "\n";
+     << " unobserved=" << summary.Unobserved << " (dead="
+     << summary.UnobservedDead << " cycle=" << summary.UnobservedCycle
+     << ")\n";
   os << "  sinks:";
   for (const auto &[name, count] : summary.Sinks) {
     os << " " << name << "=" << count;

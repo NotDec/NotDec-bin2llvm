@@ -96,6 +96,9 @@ struct RegisterReadAuditSummary {
   uint64_t PostCallReads = 0;
   uint64_t Placeholders = 0;
   uint64_t Unobserved = 0;
+  // 无观察者读的死链终点：真正没人用的值 vs 环。
+  uint64_t UnobservedDead = 0;
+  uint64_t UnobservedCycle = 0;
   // 寄存器名 -> 读数。
   std::map<std::string, uint64_t> Units;
   // 终点类别名 -> 到达该终点的读数（同一读可计入多类）。
