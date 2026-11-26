@@ -1046,6 +1046,7 @@ llvm::Value *extractAggregateField(llvm::Value *value, unsigned index,
 
 } // namespace
 
+
 uint64_t scalarizeAggregateExtracts(llvm::Module &module) {
   uint64_t changed = 0;
   bool localChanged = true;
