@@ -34,3 +34,9 @@
 ### 寄存器 Demand
 
 寄存器 Demand 分析里，中文不使用“需求”，统一写 `Demand`（例如 `ExitDemand`、`EntryDemand`、`Demand 定点`）。
+
+### 接口签名重建（interface signature rewrite）
+
+interface-pruning 的执行步骤：按 demand 闭包确定每个函数的新签名，重建函数体以匹配新签名，
+再整体替换旧函数。子步骤叫“函数体重建（body rebuild）”；不加限定的“签名重写”专指已有的
+register signature rewrite。中文不写“物化”。
