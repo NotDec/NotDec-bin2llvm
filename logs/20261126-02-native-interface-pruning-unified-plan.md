@@ -230,3 +230,79 @@ hexx64（stage0 快照重跑，同一配置）：
 - 变参返回字段确实被裁了（`FUN_2a21b0` 的 8 字段返回 → `i64`，R8/R9/R10 的 entry 读消失），
   但 225 条“无观察者 entry 读”的大头不在 vararg 返回字段，而在 F2 的
   `usedDroppedReturns` 回退（dispatcher 的返回字段被“extract 还有用户”保住）。那部分归 S5。
+
+### 2026-11-26 S0 补充：全量重建暴露 3 个陈旧测试
+
+之前 ctest 的 21/21 是**旧二进制**跑出来的；`ninja` 全量重建后有 3 个测试在 HEAD 就失败
+（与本次改动无关，已用 `git stash` 在干净树上复现）：
+
+- `notdec.native_pipeline_config`：默认 pipeline 已经是 10/9 个 stage（interface-pruning /
+  peephole 加进来后没更新）；
+- `notdec.register_elimination.core`：residue 测试把读存进不逃逸 alloca，现在的 DSE 会正确删掉；
+- `notdec.register_elimination.stack`：`push rcx` 场景仍会生成 RCX 入口形参，和测试期望不符，
+  属 observable-input 相关行为差异，单独跟踪。
+
+前两个已按当前契约修正（`tests/native_pipeline_config_test.cpp`、
+`tests/native_register_core_test.cpp`）；stack 那个保持失败并记录，不混进本次回归口径。
+
+### 2026-11-26 S1：统一读源头分析（只读，已提交 ce136f7）
+
+- 新增 `RegisterReadProvenanceAnalysis`（`include/.../RegisterReadProvenance.h` +
+  `lib/passes/register/RegisterReadProvenance.cpp`）：枚举物化读/`partial_read`/残留
+  `summary_clobber` 占位，按 `(value, field)` 建可达子图，用单调 worklist 求每个节点能到达的
+  终点位集（外部/间接/变参/ABI 返回/store/控制流/地址/intrinsic/无直接调用者/unknown）。
+  环由 worklist 收敛处理，不再做“在栈切割 + 不缓存”，因此不会指数级重扫。
+- 工具新增 `notdec-native-llvm <module.ll> --register-read-audit [--register-read-trace FN:VAL]`，
+  只读、不跑 pipeline。
+- 单测：`tests/native_register_read_provenance_test.cpp`（observed → ABI return，
+  dead_mid → dead，并检查 trace）。
+- hexx64 S3 产物上：1.17 s，reads=5345、unobserved=599；sinks：
+  vararg=3643 store=492 external=505 abi_return=137 control=120 address=84 indirect=40。
+  与 Python 原型（798）的差异来自口径：C++ 把“外部可见定义”的调用实参和返回都当边界
+  （更保守），Python 会继续跟进内部函数体；最终删除判据应采用 C++ 的保守口径。
+
+### 2026-11-26 S4 预检：变参尾参裁剪目前没有安全目标
+
+在动代码前，先按 §3.2 的口径核对了 hexx64 的 28 个变参 callee：
+
+| callee | 读数 | va_start | 间接调用 | 外部调用 | 判定 |
+|---|---:|---|---|---|---|
+| FUN_cc790 / FUN_7b1c0 / FUN_4ae60 / FUN_4e530 | 631/482/442/224 | 有 | 无 | 转发到 qvsnprintf/qvfprintf | consumed（不可裁） |
+| FUN_a3d80 | 431 | 有 | 无 | 有（invoke_callbacks） | unknown（不可裁） |
+| FUN_2ad560 | 176 | 有 | 有 | 无 | unknown（不可裁） |
+| FUN_4f650 | 434 | **dead** | **有** | 无 | dead-but-indirect |
+| FUN_245840 | 353 | **dead** | **有** | 无 | dead-but-indirect |
+| FUN_2ac740 | 51 | **dead** | **有** | 无 | dead-but-indirect |
+| FUN_2a21b0 | 300 | 有 | 无 | 有（qvsnprintf） | consumed |
+
+关键发现：三个“IR 里 va_start 没人用”的 callee（FUN_4f650/245840/2ac740，合计 838 条读）
+**都有间接调用**，而 IR 的间接调用实参丢了（例如 FUN_4f650 的 `call void %0(i64 23)`，
+二进制里是 `call *(%rcx)` 且 rdx=va_list）。按 §3.2 的保守兜底规则，这三个都不能裁。
+
+结论：**变参尾参裁剪暂时没有安全目标**；3,814 条 vararg-only 读不是“传了没人用”，而是
+“IR 丢了间接调用的 va_list 实参 / 变参消费不可判定”。正确的下一步是先补间接调用实参
+（让 va_list 在 IR 里可见），再重新审计；在那之前裁任何一条都会破坏语义。S4 的代码改动押后，
+先把 vararg 状态（consumed / unknown / dead-but-indirect）打进审计报告。
+
+### 2026-11-26 S5 预检：无观察者读的终点是“没人用的调用结果 / 环”
+
+抽样追踪（S3 产物）：
+
+```text
+FUN_10e290 %R11.range_entry3872
+  ret field -> FUN_1156e0.%902 (unused call result)      [dead]
+  ret -> FUN_10e290.%395                                  [cycle]
+
+FUN_49350 %R10.call_read (post-call)
+  ret -> FUN_493b0.%0 -> ret -> FUN_7f2c0.%7 (unused)     [dead]
+  ret -> FUN_e46b0.%19 -> ... -> FUN_e46b0.%40            [cycle]
+```
+
+这些读的通道（FUN_49350/493b0/7f2c0/e46b0 的返回字段）F2 **已经在 `dropped_returns` 里算了**，
+但 apply 的 `usedDroppedReturns` 因为“被裁字段的 extract 还有用户”保留了字段。那些用户正是
+同一条死链上的下一个 channel（call 实参/返回），所以不是一条 `use_empty` 判断能解决的。
+
+结论：S5 不是“放宽一行回退”，而是要做 **channel 级 DAE**：按依赖顺序删除
+“返回字段 → 调用点 extract → 调用实参 → callee 形参”的整条链，然后再 DCE。
+这会作为独立的一步（S5b）实现；在那之前，先把 audit 的 unobserved 组和 survival_reason
+打进报告（当前 C++ 审计：599 条无观察者读，1.17 s）。
