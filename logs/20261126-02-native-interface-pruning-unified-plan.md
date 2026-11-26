@@ -437,3 +437,32 @@ unobserved=628，unknown=21，verify ok，290 s。
   死链下游的 extract/调用实参（或标量返回的调用结果用户），再删字段/形参；这需要把 apply
   改成“先重建所有函数类型和 ret、DCE 死链、再重写调用点”的两阶段流程。当前实现不具备
   这个顺序，贸然放宽会在 `extract->eraseFromParent()` 处踩到还有用户的断言。
+
+#### S5b 设计草案（下一轮实现）
+
+1. 分析不变（`UnusedParams` / `DroppedReturns`）。
+2. **阶段 1（只重建类型）**：对每个有裁剪的函数建新函数、搬 body；重建 ret 时用
+   `extractAggregateField(oldRetValue, index)` 逐字段取值（不是对整块 `extractvalue`），
+   这样旧聚合链不再被新 ret 持有。暂不重写调用点、不删旧函数。
+3. **死链 DCE**：`eraseDeadInterfaceValueChains` + 局部 DCE 把已死的 insertvalue/extract/phi
+   删掉；被裁字段的 extract 在调用点失去用户。
+4. **阶段 2（重写调用点）**：对每个旧函数的所有 direct call 建新 call（kept 形参 + vararg 尾参），
+   保留字段的 extract 按新下标重建，被裁字段的 extract 此时应 `use_empty` 再删。
+5. 删除旧函数；进入下一轮。
+6. 进入阶段 1 之前，用递归 `removable(user)` 预检：被裁字段的 extract 用户必须是
+   “死链上的纯值”或“要一起删的 channel”；有不可删用户就整函数跳过（保持现有保守策略）。
+   这样既不会放宽语义，也不会在 `eraseFromParent` 处踩断言。
+
+拆分后的实测（hexx64，两遍）：
+
+| 跳过原因 | 第一遍 | 第二遍 |
+|---|---:|---:|
+| `scalar_return_used` | **682** | **509** |
+| `aggregate_user:phi` | 80 | 83 |
+| `aggregate_user:ret` | 15 | 8 |
+| 其他 | 0 | 0 |
+
+结论：跳过的大头是**标量返回、调用结果还有用户**（682+509）。这些用户都在死链上
+（否则分析会把它标成 useful，不会进 `dropped_returns`），所以理论上可删；难点仍是删除顺序。
+S5b 的“两阶段 apply”就按这个场景设计：阶段 1 重建类型/ret 并让死链自然失去根，DCE 后
+调用结果变 `use_empty`，阶段 2 再重写调用点。
