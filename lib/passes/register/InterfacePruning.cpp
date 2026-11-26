@@ -1131,8 +1131,9 @@ NativeInterfacePruningApplySummary applyNativeInterfacePruning(
   }
   llvm::LLVMContext &context = module.getContext();
   for (llvm::Function *function : functions) {
-    if (function->isDeclaration() || function->isVarArg() ||
-        function->hasAddressTaken() ||
+    // 变参函数只禁止删固定形参（删了会移动 vararg 的寄存器/栈布局），
+    // 返回字段与 `...` 无关，可以正常裁。重建 call 时必须保留尾参，见下。
+    if (function->isDeclaration() || function->hasAddressTaken() ||
         isInterfacePruningExternallyVisible(*function)) {
       continue;
     }
@@ -1154,7 +1155,7 @@ NativeInterfacePruningApplySummary applyNativeInterfacePruning(
       }
     }
     std::vector<unsigned> droppedParams;
-    if (removeParams) {
+    if (removeParams && !function->isVarArg()) {
       auto it = result.UnusedParams.find(name);
       if (it != result.UnusedParams.end()) {
         for (unsigned index : it->second) {
@@ -1181,7 +1182,10 @@ NativeInterfacePruningApplySummary applyNativeInterfacePruning(
         callable = false;
         break;
       }
-      if (call->arg_size() != function->arg_size()) {
+      // 变参 callee 的调用点允许带尾参；固定形参数必须一致。
+      if (function->isVarArg()
+              ? call->arg_size() < function->arg_size()
+              : call->arg_size() != function->arg_size()) {
         callable = false;
         break;
       }
@@ -1338,6 +1342,15 @@ NativeInterfacePruningApplySummary applyNativeInterfacePruning(
       llvm::SmallVector<llvm::Value *, 8> arguments;
       for (unsigned oldIndex : keptParams) {
         arguments.push_back(oldCall->getArgOperand(oldIndex));
+      }
+      // 变参 callee：固定形参之后的尾部实参原样保留。旧代码在这里只拷贝
+      // keptParams，重建变参 call 会把尾参整段丢掉，所以之前 apply 只能对
+      // isVarArg 函数整体跳过。
+      if (function->isVarArg()) {
+        for (unsigned oldIndex = function->arg_size();
+             oldIndex < oldCall->arg_size(); ++oldIndex) {
+          arguments.push_back(oldCall->getArgOperand(oldIndex));
+        }
       }
       llvm::IRBuilder<> builder(oldCall);
       llvm::CallBase *newCall = nullptr;

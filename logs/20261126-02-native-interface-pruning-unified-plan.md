@@ -195,3 +195,38 @@ std::map<const llvm::CallBase*, std::vector<unsigned>> RemovableVarArgArgs;
 ## 7. 记录
 
 实现、测量与每次实验结论按 AGENTS.md 追加在本文件末尾（不新开 plan）。
+
+## 实现记录
+
+### 2026-11-26 S3：变参函数返回字段裁剪（已提交）
+
+执行顺序调整：S3 不依赖统一图，先做它来验证 apply 的 vararg 改动（S4 也要用）。
+
+改动（`lib/passes/register/InterfacePruning.cpp`）：
+- `applyNativeInterfacePruning` 的整函数跳过条件去掉 `isVarArg()`；`droppedParams` 在
+  vararg 函数上强制为空（删固定形参会移动 vararg 布局）；
+- 调用点校验改为 `vararg ? arg_size >= 函数形参数 : arg_size == 函数形参数`；
+- 重建 call 时把 `oldCall` 在 `function->arg_size()` 之后的尾参原样保留
+  （旧代码只拷贝 keptParams，重建变参 call 会丢尾参，这正是之前整函数跳过的原因）。
+- 新增 `tests/native_interface_pruning_vararg_test.cpp`（1 个固定形参 + 2 个尾参、
+  3 字段返回只留字段 0；断言裁掉 2 个返回字段、call 仍有 3 个实参、verify 通过）。
+
+hexx64（stage0 快照重跑，同一配置）：
+
+| 指标 | 基线 | S3 |
+|---|---:|---:|
+| local register reads | 4,680 | **4,656**（−24） |
+| boundary reads | 448 | 448 |
+| 物化读合计 | 5,128 | **5,104** |
+| 残留占位 | 241 | 241 |
+| unknown | 21 | 21 |
+| return_fields_removed（两遍合计） | 3,410 + 85 | 3,445 + 87 |
+| skipped | 793 | 806 |
+| verify | ok | ok |
+| ctest | 22/22 | 22/22 |
+
+结论与观察：
+- 净 −24 读，unknown/verify/ctest 无回归，**保留**。
+- 变参返回字段确实被裁了（`FUN_2a21b0` 的 8 字段返回 → `i64`，R8/R9/R10 的 entry 读消失），
+  但 225 条“无观察者 entry 读”的大头不在 vararg 返回字段，而在 F2 的
+  `usedDroppedReturns` 回退（dispatcher 的返回字段被“extract 还有用户”保住）。那部分归 S5。
