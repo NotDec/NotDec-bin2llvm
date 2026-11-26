@@ -343,3 +343,30 @@ S2 做函数体重建，S3 接回单 stage 后再看真实效果。
   scalarize → analyze → 删死值 → 多轮 apply。
 - ctest 23 个 22 通过（既有 `notdec.register_elimination.stack`）；fortune
   x86_64/i386 通过。
+
+### 2026-11-26 S5：收尾与验收
+
+验收证据（同一份 hexx64 输入，`--start-stage register-elimination`）：
+
+| 项 | 结果 |
+| --- | --- |
+| IR verify | `llvm-as` + `opt -passes=verify` 通过（S3 产物 `/tmp/hexx-s3.ll`） |
+| 全量运行 | exit 0，227.20 s；函数体重建 6,187 个函数、删 205 形参 / 2,331 返回字段 |
+| 语义抽查 | `FUN_2a21b0`（vararg 4 固定 + 3 尾参，返回 8→1 字段，旧字段 7）、`FUN_49350`（返回 9→3 字段，旧 0/5/6）、`FUN_128360`（返回 8→3 字段）的返回来源和调用点与新类型一致 |
+| ctest | 23 个测试 22 通过；唯一失败是既有的 `notdec.register_elimination.stack`（clean HEAD 同样失败） |
+| fortune | `realworld_fortune_x86_64` / `_i386` 均通过 |
+| 指标（只作观察） | local 6,495→4,154，boundary 577→555，clobber placeholders 241，unknown calls 22→21 |
+
+交付状态：
+
+- 旧就地 apply、8 轮 analyze→apply、默认 pipeline 两遍 interface-pruning 全部删除；
+  没有 fallback，没有双架构。
+- 算法是“一次全局 Demand 闭包 + 一次函数体重建（body rebuild）”：签名和函数体同时
+  按闭包生成，死链从头不复制；不再有“先擦谁”的顺序问题，也没有每轮重算。
+- 单 stage 固定在 `final-cleanup` 之后、最后一个 instcombine / erase-dead-helpers 之前。
+- 已知边界：`callbr` 未支持（hexx64 上没有）；整块聚合 phi/select 只在所有字段都
+  useful（类型不变）时整块重建，部分字段裁时使用方一定是 extract；指令级
+  `!notdec.register.*` metadata 随指令克隆保留，但引用旧 SSA 值的节点在旧函数删除后
+  可能退化成空/undef（verify 不受影响，审计归因可能变弱），留作后续。
+- 提交：S0 `fe5616d`/`d46324e`，S1 `4786df7`，S2 `6595ebb`，S3 `cde9880`，
+  S3 记录 `c37788b`，S4 `86eeb80`，本记录随后提交。
