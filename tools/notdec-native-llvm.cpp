@@ -100,7 +100,7 @@ struct CliOptions {
   bool RegisterReadAudit = false;
   // 只读：打印 demand 闭包（kept params/returns、useful 值统计）。
   bool InterfaceClosure = false;
-  // 在 IR 输入上直接跑闭包 + 物化，输出到 -o（调试/迭代用）。
+  // 在 IR 输入上直接跑闭包 + 函数体重建，输出到 -o（调试/迭代用）。
   bool MaterializeInterfaces = false;
   // 可选的单条链追踪："FN:VAL" 或 "FN@line"。
   std::string RegisterReadTrace;

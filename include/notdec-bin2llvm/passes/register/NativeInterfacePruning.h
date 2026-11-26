@@ -3,7 +3,6 @@
 #include <cstdint>
 #include <map>
 #include <set>
-#include <set>
 #include <string>
 #include <vector>
 
@@ -40,7 +39,7 @@ struct NativeInterfacePruningSummary {
 };
 
 struct NativeInterfacePruningResult {
-  // function name -> 下标。Kept 是物化器直接使用的接口；Dropped/Unused 是
+  // function name -> 下标。Kept 是函数体重建直接使用的接口；Dropped/Unused 是
   // 同一份闭包的补集，便于报告和断言。
   std::map<std::string, std::vector<unsigned>> KeptParams;
   std::map<std::string, std::vector<unsigned>> KeptReturns;
@@ -64,7 +63,7 @@ struct NativeInterfaceMaterializeSummary {
   uint64_t ReturnFieldsRemoved = 0;
 };
 
-// 按闭包结果一次性物化：建新函数（新签名）、demand-driven clone body、
+// 按闭包结果一次性函数体重建：建新函数（新签名）、demand-driven clone body、
 // 批量替换旧函数。只复制闭包里的值；死链不会出现在新函数里。
 NativeInterfaceMaterializeSummary materializeNativeInterfaces(
     llvm::Module &module, const NativeInterfacePruningResult &result);

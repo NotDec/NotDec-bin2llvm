@@ -187,13 +187,16 @@ build/bin/notdec-native-llvm /tmp/hexx.ll --register-read-audit \
 
 `--register-read-audit` 额外给每个变参 callee 的 va_list 消费状态：
 `unused`（可安全裁尾参）、`unused-but-indirect`（IR 可能丢了间接调用的 va_list 实参，不裁）、
-`consumed-external` / `consumed-indirect`、`bounded`、`escaped`。`interface-pruning` 每轮只对
-`unused` 的 callee 调 `trimUnusedVarArgTails`，以及删除 F2 判定的无用户返回字段；
-其余状态一律保守保留。`--metrics-json` 现在也输出 `register_reads.unobserved`、
-`latent_clobber_reads`、`by_sink`、`vararg_by_status`。
+`consumed-external` / `consumed-indirect`、`bounded`、`escaped`。`interface-pruning` 现在
+只做一次全局 Demand 闭包 + 一次函数体重建（body rebuild）：闭包的 `keptParams` /
+`keptReturns` 直接建新签名，按 Demand 复制函数体，最后批量替换旧函数；vararg 尾参按
+ABI 边界原样保留，不再按审计状态裁尾参。`--interface-closure` 只读打印闭包；
+`--materialize-interfaces` 在 IR 输入上直接跑闭包 + 函数体重建（调试用）。
+`--metrics-json` 现在也输出 `register_reads.unobserved`、`latent_clobber_reads`、
+`by_sink`、`vararg_by_status`。
 
 设计、实测数据和例子见
-[`logs/20261126-02-native-interface-pruning-unified-plan.md`](logs/20261126-02-native-interface-pruning-unified-plan.md)
+[`logs/20261126-03-native-interface-materialization-plan.md`](logs/20261126-03-native-interface-materialization-plan.md)
 （旧的源头审计记录在 [`logs/20261126-01-native-read-source-audit-plan.md`](logs/20261126-01-native-read-source-audit-plan.md)）。
 
 ## 3. 当前已经跑过的样本

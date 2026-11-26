@@ -1,4 +1,4 @@
-# 原生接口物化改造：一次闭包 + 一次签名重写（2026-11-26）
+# 原生接口函数体重建改造：一次闭包 + 一次签名重写（2026-11-26）
 
 ## 0. 用户原始 prompt
 
@@ -33,7 +33,7 @@ LLVM 改函数接口确实复杂，但有成熟路子：**CloneFunction/CloneMod
 再替换旧的**。所以正确做法是：
 
 1. 先在全局把“每个函数最终要变成什么接口”分析清楚；
-2. 再一次性物化（建新签名、克隆函数体、批量替换），签名和调用点一起改；
+2. 再一次性函数体重建（建新签名、克隆函数体、批量替换），签名和调用点一起改；
 3. 不去就地里“先擦谁”。
 
 这次改造不以下面这些为约束：旧 apply 能不能继续用、改动是不是最小、指标会不会短暂波动。
@@ -52,7 +52,7 @@ LLVM 改函数接口确实复杂，但有成熟路子：**CloneFunction/CloneMod
 ## 3. 目标
 
 - **一次全局 demand 闭包**决定所有函数的最终接口（保留哪些形参/返回字段）；
-- **一次物化**：建新函数、按闭包克隆函数体、批量替换旧函数，签名与所有调用点一起改；
+- **一次函数体重建**：建新函数、按闭包克隆函数体、批量替换旧函数，签名与所有调用点一起改；
 - **删除 8 轮循环**：闭包是不动点，一个 stage 一次分析；
 - **删除默认 pipeline 的第二遍 pruning**：只保留一个 interface-pruning stage；
 - **S0 就删除就地 apply 代码路径**（`usedDroppedReturns`、8 轮、两遍默认配置一起删）：
@@ -90,7 +90,7 @@ LLVM 改函数接口确实复杂，但有成熟路子：**CloneFunction/CloneMod
 UsefulReturns` 对应，但**不使用 `usedDroppedReturns` 回退**）：
 
 - 每个函数保留的形参集合、返回字段集合；
-- 被 demand 的指令/值集合（物化内容）。
+- 被 demand 的指令/值集合（函数体重建内容）。
 
 ### 4.3 接口规划
 
@@ -102,7 +102,7 @@ UsefulReturns` 对应，但**不使用 `usedDroppedReturns` 回退**）：
   - 一个 → 该字段类型；
   - 多个 → 新 struct；
 - 变参函数：固定形参不动，`...` 保留（尾参不参与形参裁剪）；
-- pin / 外部可见函数：签名不变，只物化函数体内部死值。
+- pin / 外部可见函数：签名不变，只函数体重建函数体内部死值。
 
 **为什么变参尾参保留：**
 
@@ -111,12 +111,12 @@ UsefulReturns` 对应，但**不使用 `usedDroppedReturns` 回退**）：
    使用点对应起来。
 2. `va_list` 的消费可能是间接的：IR 里 `va_start` 看起来没人用，二进制却可能把 `va_list`
    传给间接调用（预检里 FUN_4f650/245840/2ac740 就是这种情况，合计 838 条读）；裁尾参会改语义。
-3. 所以尾参在物化时原样保留，按 ABI 边界处理（类似外部/间接调用实参）；只有单独的、
+3. 所以尾参在函数体重建时原样保留，按 ABI 边界处理（类似外部/间接调用实参）；只有单独的、
    可证明的规则（`classifyVarArgFunction == unused` 且函数体无间接调用）才允许裁尾参，
    那是 vararg 专门策略，不混进闭包。
 4. 保留尾参不妨碍固定形参/返回字段的裁剪，也不妨碍闭包的其它决策。
 
-### 4.4 物化（CloneFunction 式）
+### 4.4 函数体重建（CloneFunction 式）
 
 **Pass A：建新函数声明。** 按 4.3 给每个函数建新函数（新签名），旧函数先不动。
 调用点暂时仍指向旧函数，IR 在中间状态不要求可 verify。
@@ -131,7 +131,7 @@ UsefulReturns` 对应，但**不使用 `usedDroppedReturns` 回退**）：
   - `ret` 按保留字段的**字段来源**重建（insertvalue 链取插入值，call 结果取新下标，
     phi/select 逐字段），这样旧聚合链不会拖住新 ret；
   - 副作用指令（call/store/volatile load、terminator）作为根，操作数按 4.2 规则 demand；
-- 若某个“被裁接口值”仍被 demand：说明规划与物化不一致，直接断言（这是算法 bug，
+- 若某个“被裁接口值”仍被 demand：说明规划与函数体重建不一致，直接断言（这是算法 bug，
   不允许用“保留字段”蒙混过去）。
 
 **Pass C：批量替换。** 所有新函数建好后：
@@ -143,9 +143,9 @@ UsefulReturns` 对应，但**不使用 `usedDroppedReturns` 回退**）：
 
 ### 4.5 为什么一次分析就够
 
-闭包按定义是最小不动点；物化只去掉不在闭包里的值，保留下来的接口的 demand 链不变。
-因此物化后的 IR 再跑一次同样的闭包，不会产生新的接口裁剪（除非后面的其它 pass 改变了 IR）。
-8 轮“分析→就地改→再分析”是为部分删除服务的，闭包物化不需要。
+闭包按定义是最小不动点；函数体重建只去掉不在闭包里的值，保留下来的接口的 demand 链不变。
+因此函数体重建后的 IR 再跑一次同样的闭包，不会产生新的接口裁剪（除非后面的其它 pass 改变了 IR）。
+8 轮“分析→就地改→再分析”是为部分删除服务的，闭包函数体重建不需要。
 
 ### 4.6 pipeline 位置
 
@@ -161,8 +161,8 @@ UsefulReturns` 对应，但**不使用 `usedDroppedReturns` 回退**）：
 |---|---|---|
 | S0 | 重构骨架：删掉 stage 内 8 轮循环、默认 pipeline 的第二遍、以及旧的**就地 apply**（`usedDroppedReturns` 等）；stage 暂时为 no-op 或从默认 pipeline 移除。不留 fallback，预期指标暂时变化，不作为回退理由 | 代码里不再有就地 apply/8 轮/双份 stage；能编译；hexx64 能跑通（此阶段允许读数变差） |
 | S1 | 闭包分析（只读）：暴露 keptParams/keptReturns/UsefulValues，确认与根集合一致；不改 IR | 单测 + hexx64 上打印统计；pinned/vararg 行为可解释 |
-| S2 | 物化器：新函数、demand-driven clone、批量替换；先不删旧 apply | 单测覆盖 pinned、vararg、aggregate ret、phi、store/call 副作用、间接调用；verify |
-| S3 | 接入单 stage，改用物化器；hexx64 跑通并抽查关键函数（FUN_2a21b0、FUN_49350 等） | IR verify；接口与闭包一致；ctest / fortune |
+| S2 | 函数体重建：新函数、demand-driven clone、批量替换；先不删旧 apply | 单测覆盖 pinned、vararg、aggregate ret、phi、store/call 副作用、间接调用；verify |
+| S3 | 接入单 stage，改用函数体重建；hexx64 跑通并抽查关键函数（FUN_2a21b0、FUN_49350 等） | IR verify；接口与闭包一致；ctest / fortune |
 | S4 | 清理配置开关/常量/文档；metrics/audit 更新（旧就地 apply 已在 S0 删除） | 代码里不再有 `usedDroppedReturns`；ctest / fortune |
 | S5 | 收尾：记录方向、限制、后续项 | plan 末尾追加实现与结论 |
 
@@ -172,7 +172,7 @@ UsefulReturns` 对应，但**不使用 `usedDroppedReturns` 回退**）：
 
 - `verifyModule` 通过；关键函数手工抽查 IR 语义与二进制对应关系一致；
 - ctest：S0 后 21 个测试，20 通过（`notdec.register_elimination.stack` 是既有失败，单独记录）；
-  S2/S3 会新增物化器单测；
+  S2/S3 会新增函数体重建单测；
 - fortune x86_64/i386 通过；
 - 确定性：同一输入重复运行输出一致；
 - 接口与闭包一致：pin 函数签名不变；被裁字段/形参没有残留 use；
@@ -210,14 +210,14 @@ UsefulReturns` 对应，但**不使用 `usedDroppedReturns` 回退**）：
 - 删除 `applyNativeInterfacePruning`（含 `usedDroppedReturns`、调用点校验、就地重建签名）
   以及只服务于它的 `scalarizeAggregateExtracts`、`eraseDeadInterfaceValueChains`、
   `trimUnusedVarArgTails` 和对应的 header 声明；
-- `runInterfacePruningStage` 暂时改成 no-op（stage 注册保留，供 S3 接入物化器）；
+- `runInterfacePruningStage` 暂时改成 no-op（stage 注册保留，供 S3 接入函数体重建）；
 - 默认 pipeline 去掉两处 `append("interface-pruning")`：binary 8 个 stage、IR 7 个 stage；
 - 删除旧的 `native_interface_pruning_test` / `native_interface_pruning_vararg_test`；
   `native_pipeline_config_test` 按新 stage 位置更新（8/7）；
 - ctest：21 个测试，20 通过，1 个既有失败（`notdec.register_elimination.stack`）。
 
 预期：这一阶段没有 interface pruning，hexx64 读点会明显变差；这是有意的中间状态，
-不做回退、不保留旧路径。S1 先做闭包只读验证，S2 物化器，S3 接回单 stage。
+不做回退、不保留旧路径。S1 先做闭包只读验证，S2 函数体重建，S3 接回单 stage。
 
 S0 的 hexx64 观察（无 pruning 的中间状态，仅记录，不回退）：
 
@@ -231,12 +231,12 @@ S0 的 hexx64 观察（无 pruning 的中间状态，仅记录，不回退）：
 | 时间 | 286.4 s | 229.9 s |
 | verify | ok | ok |
 
-这是有意为之的中间状态：旧的就地 apply 已删，物化器还没接回来。S1 先做闭包只读验证，
-S2 做物化器，S3 接回单 stage 后再看真实效果。
+这是有意为之的中间状态：旧的就地 apply 已删，函数体重建还没接回来。S1 先做闭包只读验证，
+S2 做函数体重建，S3 接回单 stage 后再看真实效果。
 
 ### 2026-11-26 S1：全局 demand 闭包（只读）
 
-- `NativeInterfacePruningResult` 增加 `KeptParams` / `KeptReturns`（物化器直接使用的接口）；
+- `NativeInterfacePruningResult` 增加 `KeptParams` / `KeptReturns`（函数体重建直接使用的接口）；
   `UnusedParams` / `DroppedReturns` 保留为同一份闭包的补集；删掉从未赋值的 `DroppedParams`。
 - 根集合补齐（对照 plan 4.1）：`indirectbr` 的地址、`callbr` 的全部实参/callee、
   volatile/atomic load 的指针（地址观察点）；其余根（外部/间接调用实参、observable store、
@@ -258,7 +258,7 @@ S2 做物化器，S3 接回单 stage 后再看真实效果。
   后再看真实效果。
 - ctest：22 个测试，21 通过，1 个既有失败（`notdec.register_elimination.stack`）。
 
-### 2026-11-26 S2：CloneFunction 式物化器（已实现 + 单测）
+### 2026-11-26 S2：CloneFunction 式函数体重建（已实现 + 单测）
 
 `materializeNativeInterfaces(module, result)`：
 
@@ -268,7 +268,7 @@ S2 做物化器，S3 接回单 stage 后再看真实效果。
    - 旧 `Argument` → 新形参；被裁形参不会被 demand（demand 到就报错）；
    - 调用点：内部 callee 只传 kept 实参、vararg 尾参原样保留；外部/间接调用全部实参；
    - `extractvalue`：单字段返回直接映射到新 call；多字段按新下标；phi/select/insertvalue
-     走 `demandField` 逐字段物化；
+     走 `demandField` 逐字段函数体重建；
    - `ret` 按 kept 字段的**字段来源**重建（insertvalue 链取插入值、call 结果取新下标、
      phi/select 逐字段、标量直接取值）；
    - 副作用（call/store/volatile load、terminator）作为根；纯值只在 UsefulValues 里才克隆；
@@ -280,7 +280,7 @@ S2 做物化器，S3 接回单 stage 后再看真实效果。
 - 结构体返回裁成单字段，extract 直接映射到新 call；
 - pin 外部函数签名不变、函数体内调用点重写；
 - vararg 固定形参保留、尾参保留、死返回裁成 void；
-- 结构体 call 结果进 phi、只 extract 字段 0 的逐字段物化。
+- 结构体 call 结果进 phi、只 extract 字段 0 的逐字段函数体重建。
 
 已知限制（记录，S3 前处理/观察）：
 - `callbr` 暂不支持（fatal）；hexx64 上若出现再补；
@@ -294,14 +294,14 @@ S2 做物化器，S3 接回单 stage 后再看真实效果。
   一次 `materializeNativeInterfaces`；`RemoveParams`/`RemoveReturns` 只用来补全
   kept 集合，不再有逐轮 apply。默认 pipeline 在 `final-cleanup` 之后加一个
   `interface-pruning`（binary 9 个 stage、IR 8 个），配置测试同步。
-- 闭包/物化联调中修掉的不一致（都是“闭包说死、物化仍需要”的真问题）：
+- 闭包/函数体重建联调中修掉的不一致（都是“闭包说死、函数体重建仍需要”的真问题）：
   - **内部 vararg 尾参是根**：尾参没有命名形参、`va_list` 消费动态，不能当死值；
-    物化原样保留，分析也必须 mark（否则尾参的生产者被裁）。
+    函数体重建原样保留，分析也必须 mark（否则尾参的生产者被裁）。
   - **返回字段的 select 条件**：`markReturnField` / `markAggregateField` 之前只
     传播 true/false，漏了 condition（FUN_29ea30 的 `%RSI.arg` 因此被误裁）。
   - **本地 store**：只有“被保留下来的 load 读过该栈槽”时才保留，否则连值一起丢；
     和 `markAggregateStores` 的语义对齐。
-  - 物化器：phi fixup 放到 terminator 之后（i1 条件 phi 会在 terminator 的 demand
+  - 函数体重建：phi fixup 放到 terminator 之后（i1 条件 phi 会在 terminator 的 demand
     里才被克隆）；字段 extract 按块插入、不做跨块缓存（phi 每个前驱边各自成立）；
     间接调用的 called operand 也要 demand；标量返回不做 extractvalue；
     死掉的 `notdec.*` helper 调用（结果没人用）直接不克隆。
@@ -324,3 +324,22 @@ S2 做物化器，S3 接回单 stage 后再看真实效果。
   - `FUN_128360`：返回 8 字段裁成 `{i32,i64,i64}`，4 个形参保留，调用点同步。
 - ctest：23 个测试 22 通过（既有 `notdec.register_elimination.stack` 失败）；
   `notdec.native_llvm.realworld_fortune_x86_64` / `_i386` 均通过。
+
+### 2026-11-26 S4：旧路径/文档/术语清理
+
+- 代码里已经没有旧 apply 的残留：`usedDroppedReturns`、`trimUnusedVarArgTails`、
+  `scalarizeAggregateExtracts`、`eraseDeadInterfaceValueChains` 均无引用；
+  `NativeInterfacePruningConfig` 只剩 `Enable/RemoveReturns/RemoveParams/Report`，
+  没有轮数/迭代开关。`RegisterSummaryRewrite.cpp` 里的 `MaxRounds` 是寄存器
+  summary 自己的分层循环，和接口裁剪无关，保留。
+- 术语对齐 `Terms.md`：中文统一“函数体重建（body rebuild）”，不再写“物化”；
+  `NativeInterfacePruning.h` / `InterfacePruning.cpp` / 工具注释 / 本 plan 已替换。
+  顺手去掉 header 里重复的 `<set>`。
+- `DEBUG.md` §2.4 改成单 stage 语义：一次 Demand 闭包 + 一次函数体重建、
+  vararg 尾参按 ABI 边界保留、`--interface-closure` / `--materialize-interfaces`
+  两个只读/调试入口，链接指向本 plan。
+- `Arch2.md` §10 规则 3 和效果数字改成函数体重建版本（hexx64 local 6,495→4,154、
+  boundary 577→555、unknown 22→21、ctest/fortune 结果），不再描述
+  scalarize → analyze → 删死值 → 多轮 apply。
+- ctest 23 个 22 通过（既有 `notdec.register_elimination.stack`）；fortune
+  x86_64/i386 通过。

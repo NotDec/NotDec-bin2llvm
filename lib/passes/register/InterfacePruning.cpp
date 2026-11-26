@@ -758,7 +758,7 @@ void Justifier::initializeSinkSet() {
               callee->isVarArg() &&
               !isNotDecRegisterHelperCall(*call)) {
             // 内部 vararg callee 的尾参没有命名形参，消费是动态的；按 ABI 边界
-            // 当根处理（物化时也要原样保留这些尾参）。
+            // 当根处理（函数体重建时也要原样保留这些尾参）。
             for (unsigned index = callee->arg_size();
                  index < call->arg_size(); ++index) {
               markValue(call->getArgOperand(index));
@@ -1141,7 +1141,7 @@ bool FunctionMaterializer::shouldClone(
   }
   if (llvm::isa<llvm::PHINode>(instruction) ||
       llvm::isa<llvm::SelectInst>(instruction)) {
-    // 聚合 phi/select 被 extract 时走 demandField 逐字段物化；整块使用时会由
+    // 聚合 phi/select 被 extract 时走 demandField 逐字段函数体重建；整块使用时会由
     // 使用方 demand 进来再整块克隆（此时所有字段都有用、类型不变）。
     return false;
   }

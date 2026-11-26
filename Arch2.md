@@ -246,13 +246,16 @@ ELF 机器码
    - sink 只认 ABI 输出槽（外部可见定义）、ABI 实参、逃逸内存 store、
      branch/switch、resume；外部可见定义的发明返回字段不是 sink；
    - address-taken 仍保守整块当 sink（间接 callee 不可解析）；
-   - stage 内部 scalarize → analyze → 删死值 → apply 迭代到定点，不再在
-     pipeline 里硬编码两次。
+   - 一次全局 Demand 闭包决定每个函数的新签名，按闭包做一次函数体重建
+     （body rebuild）、批量替换旧函数；不再有 scalarize / 多轮 apply。
 4. **边界保持寄存器读**：unknown external/indirect 调用后的非 ABI post-state
    是信息缺失边界。剩余读的大头是调用前的窄寄存器读（caller 为 callee 形参
    准备的 clobber 状态），不是接口裁剪能消除的。
-5. 效果（hexx64）：5,719 → 5,166 读，unknown 21 → 21，verify ok，ctest 20/20。
-   字段级 channel 重写经测量收益 <0.5%（返回 struct 的 call 里只有 0.3–0.5%
-   有整块用户），不做。
+5. 效果（hexx64，函数体重建）：local 6,495 → 4,154，boundary 577 → 555，
+   unknown calls 22 → 21，verify ok，ctest 22/23（既有 stack 失败），
+   fortune x86_64/i386 通过。字段级 channel 重写经测量收益 <0.5%
+   （返回 struct 的 call 里只有 0.3–0.5% 有整块用户），不做。
 
-设计记录与失败实验见 `logs/20261124-02-native-register-interface-review.md`。
+设计记录与失败实验见
+`logs/20261126-03-native-interface-materialization-plan.md` 和
+`logs/20261124-02-native-register-interface-review.md`。
