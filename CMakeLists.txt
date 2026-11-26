@@ -209,6 +209,21 @@ if (BUILD_TESTING)
       native_register_read_provenance_test
   )
 
+  add_executable(native_interface_closure_test
+    tests/native_interface_closure_test.cpp
+  )
+
+  target_link_libraries(native_interface_closure_test
+    PRIVATE
+      notdec-bin2llvm-core
+  )
+
+  add_test(
+    NAME notdec.native_interface_closure
+    COMMAND
+      native_interface_closure_test
+  )
+
   add_executable(native_spill_reload_forward_test
     tests/native_spill_reload_forward_test.cpp
   )

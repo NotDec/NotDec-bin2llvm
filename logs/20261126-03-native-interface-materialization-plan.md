@@ -233,3 +233,27 @@ S0 的 hexx64 观察（无 pruning 的中间状态，仅记录，不回退）：
 
 这是有意为之的中间状态：旧的就地 apply 已删，物化器还没接回来。S1 先做闭包只读验证，
 S2 做物化器，S3 接回单 stage 后再看真实效果。
+
+### 2026-11-26 S1：全局 demand 闭包（只读）
+
+- `NativeInterfacePruningResult` 增加 `KeptParams` / `KeptReturns`（物化器直接使用的接口）；
+  `UnusedParams` / `DroppedReturns` 保留为同一份闭包的补集；删掉从未赋值的 `DroppedParams`。
+- 根集合补齐（对照 plan 4.1）：`indirectbr` 的地址、`callbr` 的全部实参/callee、
+  volatile/atomic load 的指针（地址观察点）；其余根（外部/间接调用实参、observable store、
+  条件分支/switch/resume、ABI/pin 返回、memory-writing intrinsic）沿用原实现。
+- 工具新增只读模式 `--interface-closure`：在 IR 输入上跑闭包并打印
+  useful/unused params、useful/dropped returns、useful 值统计，不改 IR。
+- 新增单测 `tests/native_interface_closure_test.cpp`：覆盖内部调用实参按形参 demand、
+  返回字段逐字段、pin 接口全保留、vararg 固定形参保留/返回可裁、store/间接调用/分支三类根；
+  通过。
+- hexx64（S0 的无 pruning 产物，只读观察，1.7 s）：
+
+  ```text
+  functions=6187 params=13754 useful_params=13422 unused_params=237
+  return_fields=7479 useful_returns=4625 dropped_returns=2854
+  register_reads=7072 useful=1264 dead=5808
+  ```
+
+  这份 IR 没有任何 interface pruning，数字只用于确认闭包能跑通/可解释；S3 接回单 stage
+  后再看真实效果。
+- ctest：22 个测试，21 通过，1 个既有失败（`notdec.register_elimination.stack`）。

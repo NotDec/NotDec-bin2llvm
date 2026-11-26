@@ -737,7 +737,28 @@ void Justifier::initializeSinkSet() {
           markValue(resume->getValue());
           continue;
         }
+        if (auto *indirectbr =
+                llvm::dyn_cast<llvm::IndirectBrInst>(&instruction)) {
+          markValue(indirectbr->getAddress());
+          continue;
+        }
+        if (auto *load = llvm::dyn_cast<llvm::LoadInst>(&instruction)) {
+          // 非 volatile/atomic 的 load 只在结果被 demand 时处理指针；带副作用
+          // 的 load 的地址本身是观察点。
+          if (load->isVolatile() || load->isAtomic()) {
+            markValue(load->getPointerOperand());
+          }
+          continue;
+        }
         if (auto *call = llvm::dyn_cast<llvm::CallBase>(&instruction)) {
+          if (llvm::isa<llvm::CallBrInst>(call)) {
+            // callbr（inline asm 等）：callee 语义不可分析，所有实参都当根。
+            for (unsigned index = 0; index < call->arg_size(); ++index) {
+              markValue(call->getArgOperand(index));
+            }
+            markValue(call->getCalledOperand());
+            continue;
+          }
           if (isExternalCall(*call, External)) {
             for (unsigned index = 0; index < call->arg_size(); ++index) {
               markValue(call->getArgOperand(index));
@@ -852,6 +873,22 @@ NativeInterfacePruningResult Justifier::run() {
             : static_cast<uint64_t>(UsefulReturns[&function].size());
     result.Summary.UnusedParams += unusedParams.size();
     result.Summary.DroppedReturnFields += droppedReturns.size();
+    std::vector<unsigned> keptParams;
+    for (unsigned index = 0; index < function.arg_size(); ++index) {
+      if (std::find(unusedParams.begin(), unusedParams.end(), index) ==
+          unusedParams.end()) {
+        keptParams.push_back(index);
+      }
+    }
+    std::vector<unsigned> keptReturns;
+    for (unsigned index = 0; index < returnFieldCount(function); ++index) {
+      if (std::find(droppedReturns.begin(), droppedReturns.end(), index) ==
+          droppedReturns.end()) {
+        keptReturns.push_back(index);
+      }
+    }
+    result.KeptParams[name] = std::move(keptParams);
+    result.KeptReturns[name] = std::move(keptReturns);
     if (!unusedParams.empty()) {
       result.UnusedParams[name] = std::move(unusedParams);
     }

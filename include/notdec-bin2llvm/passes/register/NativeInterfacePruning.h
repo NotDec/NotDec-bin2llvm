@@ -40,8 +40,10 @@ struct NativeInterfacePruningSummary {
 };
 
 struct NativeInterfacePruningResult {
-  // function name -> 下标。
-  std::map<std::string, std::vector<unsigned>> DroppedParams;
+  // function name -> 下标。Kept 是物化器直接使用的接口；Dropped/Unused 是
+  // 同一份闭包的补集，便于报告和断言。
+  std::map<std::string, std::vector<unsigned>> KeptParams;
+  std::map<std::string, std::vector<unsigned>> KeptReturns;
   std::map<std::string, std::vector<unsigned>> UnusedParams;
   std::map<std::string, std::vector<unsigned>> DroppedReturns;
   NativeInterfacePruningSummary Summary;

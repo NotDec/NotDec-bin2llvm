@@ -7,6 +7,7 @@
 #include "notdec-bin2llvm/core/PcodeToLLVM.h"
 #include "notdec-bin2llvm/core/SleighLift.h"
 #include "notdec-bin2llvm/passes/register/NativeRegisterFinalCleanup.h"
+#include "notdec-bin2llvm/passes/register/NativeInterfacePruning.h"
 #include "notdec-bin2llvm/passes/register/RegisterReadProvenance.h"
 #include "notdec-bin2llvm/passes/register/NativeRegisterPostRewritePeephole.h"
 #include "notdec-bin2llvm/core/NativePipeline.h"
@@ -97,6 +98,8 @@ struct CliOptions {
   bool SkipRuntimeFunctions = false;
   // 独立只读模式：不跑 pipeline，只审计输入 .ll/.bc 里的残留寄存器读。
   bool RegisterReadAudit = false;
+  // 只读：打印 demand 闭包（kept params/returns、useful 值统计）。
+  bool InterfaceClosure = false;
   // 可选的单条链追踪："FN:VAL" 或 "FN@line"。
   std::string RegisterReadTrace;
 };
@@ -140,6 +143,7 @@ void printUsage(const char *argv0) {
                "standalone modes:\n"
                "  --list-stages              print the stage registry as JSON\n"
                "  --register-read-audit      audit residual register reads in an IR input (read-only)\n"
+               "  --interface-closure        print the demand closure (kept params/returns, read-only)\n"
                "  --register-read-trace FN:VAL  print one read's provenance chain\n"
                "  --print-config [<path>]    print the effective pipeline "
                "config as JSON\n";
@@ -217,6 +221,10 @@ std::optional<CliOptions> parseArgs(int argc, char **argv) {
     }
     if (flag == "--register-read-audit") {
       options.RegisterReadAudit = true;
+      continue;
+    }
+    if (flag == "--interface-closure") {
+      options.InterfaceClosure = true;
       continue;
     }
     if (flag == "--register-read-trace") {
@@ -314,7 +322,8 @@ std::optional<CliOptions> parseArgs(int argc, char **argv) {
     }
   }
 
-  if (options.ListStages || options.HasPrintConfig || options.RegisterReadAudit) {
+  if (options.ListStages || options.HasPrintConfig ||
+      options.RegisterReadAudit || options.InterfaceClosure) {
     return options;
   }
   if (options.ElfPath.empty()) {
@@ -1513,6 +1522,26 @@ int main(int argc, char **argv) {
       if (!options->RegisterReadTrace.empty()) {
         analysis.printTrace(options->RegisterReadTrace, llvm::outs());
       }
+      return 0;
+    }
+
+    if (options->InterfaceClosure) {
+      if (options->ElfPath.empty()) {
+        std::cerr << "--interface-closure requires a module input\n";
+        return 1;
+      }
+      llvm::LLVMContext context;
+      std::string errorMessage;
+      std::unique_ptr<llvm::Module> module =
+          readIRModule(options->ElfPath, context, errorMessage);
+      if (!module) {
+        std::cerr << "failed to parse IR input: " << errorMessage << '\n';
+        return 1;
+      }
+      notdec::bin2llvm::NativeInterfacePruningOptions closureOptions;
+      notdec::bin2llvm::NativeInterfacePruningResult result =
+          notdec::bin2llvm::analyzeNativeInterface(*module, closureOptions);
+      notdec::bin2llvm::printNativeInterfacePruning(result, llvm::outs());
       return 0;
     }
 
