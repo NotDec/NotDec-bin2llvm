@@ -1033,7 +1033,7 @@ private:
   const std::map<llvm::Function *, std::vector<unsigned>> &KeptParamsOf;
   const std::map<llvm::Function *, std::vector<unsigned>> &KeptReturnsOf;
   std::map<const llvm::BasicBlock *, llvm::BasicBlock *> Blocks;
-  std::map<const llvm::Value *, llvm::Value *> Values;
+  llvm::ValueToValueMapTy VMap;
   std::map<const llvm::Instruction *, unsigned> OldOrder;
   std::map<const llvm::BasicBlock *, std::map<unsigned, llvm::Instruction *>>
       BlockClones;
@@ -1186,21 +1186,21 @@ llvm::Function *FunctionMaterializer::mapCallee(
 }
 
 llvm::PHINode *FunctionMaterializer::clonePhi(llvm::PHINode &phi) {
-  auto it = Values.find(&phi);
-  if (it != Values.end()) {
+  auto it = VMap.find(&phi);
+  if (it != VMap.end()) {
     return llvm::cast<llvm::PHINode>(it->second);
   }
   llvm::BasicBlock *block = Blocks.at(phi.getParent());
   auto *newPhi = llvm::cast<llvm::PHINode>(phi.clone());
   insertCloned(newPhi, phi, block, nullptr);
-  Values[&phi] = newPhi;
+  VMap[&phi] = newPhi;
   return newPhi;
 }
 
 llvm::Value *FunctionMaterializer::cloneExtract(
     llvm::ExtractValueInst &extract, llvm::Instruction *insertBefore) {
-  auto it = Values.find(&extract);
-  if (it != Values.end()) {
+  auto it = VMap.find(&extract);
+  if (it != VMap.end()) {
     return it->second;
   }
   llvm::Value *aggregate = extract.getAggregateOperand();
@@ -1217,7 +1217,7 @@ llvm::Value *FunctionMaterializer::cloneExtract(
     }
     llvm::Value *field =
         demandField(aggregate, oldIndex, insertBlock, insertBefore);
-    Values[&extract] = field;
+    VMap[&extract] = field;
     return field;
   }
   if (auto *call = llvm::dyn_cast<llvm::CallBase>(aggregate)) {
@@ -1245,7 +1245,7 @@ llvm::Value *FunctionMaterializer::cloneExtract(
       }
       llvm::Value *newCall = demand(call, extract.getParent(), insertBefore);
       if (keptReturns.size() == 1) {
-        Values[&extract] = newCall;
+        VMap[&extract] = newCall;
         return newCall;
       }
       auto *newExtract = llvm::ExtractValueInst::Create(
@@ -1256,7 +1256,7 @@ llvm::Value *FunctionMaterializer::cloneExtract(
       insertCloned(newExtract, extract, insertBlock, insertBefore);
       newExtract->copyMetadata(extract);
       newExtract->setDebugLoc(extract.getDebugLoc());
-      Values[&extract] = newExtract;
+      VMap[&extract] = newExtract;
       return newExtract;
     }
   }
@@ -1267,14 +1267,14 @@ llvm::Value *FunctionMaterializer::cloneExtract(
   insertCloned(newExtract, extract, insertBlock, insertBefore);
   newExtract->copyMetadata(extract);
   newExtract->setDebugLoc(extract.getDebugLoc());
-  Values[&extract] = newExtract;
+  VMap[&extract] = newExtract;
   return newExtract;
 }
 
 llvm::CallBase *FunctionMaterializer::cloneCall(
     llvm::CallBase &call, llvm::Instruction *insertBefore) {
-  auto it = Values.find(&call);
-  if (it != Values.end()) {
+  auto it = VMap.find(&call);
+  if (it != VMap.end()) {
     return llvm::cast<llvm::CallBase>(it->second);
   }
   llvm::Function *oldCallee = call.getCalledFunction();
@@ -1349,18 +1349,18 @@ llvm::CallBase *FunctionMaterializer::cloneCall(
   }
   newCall->copyMetadata(call);
   newCall->setDebugLoc(call.getDebugLoc());
-  Values[&call] = newCall;
+  VMap[&call] = newCall;
   return newCall;
 }
 
 llvm::Instruction *FunctionMaterializer::clonePlain(
     llvm::Instruction &instruction, llvm::Instruction *insertBefore) {
-  auto it = Values.find(&instruction);
-  if (it != Values.end()) {
+  auto it = VMap.find(&instruction);
+  if (it != VMap.end()) {
     return llvm::cast<llvm::Instruction>(it->second);
   }
   llvm::Instruction *clone = instruction.clone();
-  Values[&instruction] = clone;
+  VMap[&instruction] = clone;
   insertCloned(clone, instruction, Blocks.at(instruction.getParent()),
                insertBefore);
   return clone;
@@ -1377,8 +1377,8 @@ llvm::Value *FunctionMaterializer::demand(
       llvm::isa<llvm::MetadataAsValue>(value)) {
     return value;
   }
-  auto it = Values.find(value);
-  if (it != Values.end()) {
+  auto it = VMap.find(value);
+  if (it != VMap.end()) {
     return it->second;
   }
   if (auto *argument = llvm::dyn_cast<llvm::Argument>(value)) {
@@ -1632,9 +1632,13 @@ void FunctionMaterializer::run() {
   llvm::Function *old = Info.Old;
   llvm::Function *newFunction = Info.New;
   for (size_t index = 0; index < Info.KeptParams.size(); ++index) {
-    Values[old->getArg(Info.KeptParams[index])] =
+    VMap[old->getArg(Info.KeptParams[index])] =
         newFunction->getArg(index);
   }
+  for (const auto &entry : NewFunctions) {
+    VMap[entry.first] = entry.second;
+  }
+  VMap[old] = newFunction;
   unsigned oldIndex = 0;
   for (llvm::BasicBlock &oldBlock : *old) {
     for (llvm::Instruction &instruction : oldBlock) {
@@ -1646,6 +1650,13 @@ void FunctionMaterializer::run() {
         llvm::BasicBlock::Create(Module.getContext(), oldBlock.getName(),
                                  newFunction);
     Blocks[&oldBlock] = newBlock;
+    VMap[&oldBlock] = newBlock;
+    if (oldBlock.hasAddressTaken()) {
+      VMap[llvm::BlockAddress::get(
+          const_cast<llvm::Function *>(old),
+          const_cast<llvm::BasicBlock *>(&oldBlock))] =
+          llvm::BlockAddress::get(newFunction, newBlock);
+    }
   }
   // Pass A：按 Demand 克隆指令（LLVM CloneBasicBlock 风格：先保留旧操作数，
   // 最后统一 RemapInstruction）。
@@ -1673,8 +1684,7 @@ void FunctionMaterializer::run() {
 namespace {
 
 llvm::Metadata *remapMetadata(
-    llvm::Metadata *md,
-    const std::map<const llvm::Value *, llvm::Value *> &valueMap,
+    llvm::Metadata *md, const llvm::ValueToValueMapTy &valueMap,
     std::map<const llvm::Metadata *, llvm::Metadata *> &cache,
     llvm::SmallPtrSetImpl<const llvm::MDNode *> &active) {
   if (md == nullptr) {
@@ -1746,14 +1756,14 @@ void FunctionMaterializer::materializeMissingOperands() {
         for (llvm::Value *operand : instruction.operands()) {
           if (auto *argument = llvm::dyn_cast<llvm::Argument>(operand)) {
             if (argument->getParent() == Info.Old &&
-                Values.count(argument) == 0) {
+                VMap.count(argument) == 0) {
               llvm::report_fatal_error(
                   "interface materialization: live value uses a dropped argument");
             }
           } else if (auto *oldInst =
                          llvm::dyn_cast<llvm::Instruction>(operand)) {
             if (oldInst->getFunction() == Info.Old &&
-                Values.count(oldInst) == 0) {
+                VMap.count(oldInst) == 0) {
               llvm::BasicBlock *operandBlock =
                   Blocks.at(oldInst->getParent());
               llvm::Instruction *insertBefore =
@@ -1787,50 +1797,15 @@ void FunctionMaterializer::materializeMissingOperands() {
 }
 
 void FunctionMaterializer::remapClonedOperands() {
-  llvm::ValueToValueMapTy vmap;
-  for (const auto &entry : Values) {
-    vmap[entry.first] = entry.second;
-  }
-  for (size_t index = 0; index < Info.KeptParams.size(); ++index) {
-    vmap[Info.Old->getArg(Info.KeptParams[index])] = Info.New->getArg(index);
-  }
-  for (const auto &entry : Blocks) {
-    vmap[entry.first] = entry.second;
-    if (entry.first->hasAddressTaken()) {
-      vmap[llvm::BlockAddress::get(
-          const_cast<llvm::Function *>(Info.Old),
-          const_cast<llvm::BasicBlock *>(entry.first))] =
-          llvm::BlockAddress::get(Info.New, entry.second);
-    }
-  }
-  for (const auto &entry : NewFunctions) {
-    vmap[entry.first] = entry.second;
-  }
-  vmap[Info.Old] = Info.New;
   for (llvm::BasicBlock &block : *Info.New) {
     for (llvm::Instruction &instruction : block) {
-      llvm::RemapInstruction(&instruction, vmap,
+      llvm::RemapInstruction(&instruction, VMap,
                              llvm::RF_IgnoreMissingLocals);
     }
   }
 }
 
 void FunctionMaterializer::remapInstructionMetadata() {
-  std::map<const llvm::Value *, llvm::Value *> valueMap;
-  for (const auto &entry : Values) {
-    valueMap[entry.first] = entry.second;
-  }
-  for (size_t index = 0; index < Info.KeptParams.size(); ++index) {
-    valueMap[Info.Old->getArg(Info.KeptParams[index])] =
-        Info.New->getArg(index);
-  }
-  for (const auto &entry : Blocks) {
-    valueMap[entry.first] = entry.second;
-  }
-  for (const auto &entry : NewFunctions) {
-    valueMap[entry.first] = entry.second;
-  }
-  valueMap[Info.Old] = Info.New;
   std::map<const llvm::Metadata *, llvm::Metadata *> cache;
   for (llvm::BasicBlock &block : *Info.New) {
     for (llvm::Instruction &instruction : block) {
@@ -1842,8 +1817,8 @@ void FunctionMaterializer::remapInstructionMetadata() {
           continue;
         }
         llvm::SmallPtrSet<const llvm::MDNode *, 8> active;
-        llvm::Metadata *mapped = remapMetadata(
-            attachment.second, valueMap, cache, active);
+        llvm::Metadata *mapped =
+            remapMetadata(attachment.second, VMap, cache, active);
         auto *mappedNode = llvm::dyn_cast_or_null<llvm::MDNode>(mapped);
         if (mappedNode != nullptr && mappedNode != attachment.second) {
           instruction.setMetadata(attachment.first, mappedNode);

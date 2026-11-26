@@ -398,3 +398,29 @@ S2 做函数体重建，S3 接回单 stage 后再看真实效果。
   local reads 4,156（比手写版 +2：补克隆了闭包外仍 live 的操作数），boundary 555，
   unknown 21，clobber placeholders 241。
 - ctest 22/23（既有 `notdec.register_elimination.stack`）；fortune x86_64/i386 通过。
+
+### 2026-11-26 后续(a)：`Values` → `ValueToValueMapTy` 贯穿全程（不做 b）
+
+决定只做 (a)，保留显式 `materializeMissingOperands` fixpoint，不用
+`ValueMaterializer` 替换。
+
+- `FunctionMaterializer` 的 `std::map<const Value*, Value*> Values` 改成
+  `llvm::ValueToValueMapTy VMap`；`run()` 开始时一次性放入：kept 形参、所有
+  `NewFunctions`、旧函数本身、全部旧 block，以及 `hasAddressTaken` 的
+  `BlockAddress`。
+- 所有克隆（`clonePhi` / `cloneExtract` / `cloneCall` / `clonePlain` / `demand` /
+  `materializeMissingOperands`）直接读写这个 VMap。
+- `remapClonedOperands` 不再临时构建 VMap，直接把成员 VMap 传给
+  `RemapInstruction(..., RF_IgnoreMissingLocals)`。
+- `remapInstructionMetadata` 不再构建第三份 `std::map`，`remapMetadata` 的签名
+  改成接收 `const llvm::ValueToValueMapTy &`，复用同一个 VMap。
+
+验证：
+
+- `native_interface_materialize_test` 通过；hexx64 输出与上一版**逐字节相同**
+  （`cmp` IR identical），metrics 完全一致：local 4,156、boundary 555、
+  unknown 21、clobber 241；TIME 240.59 s，EXIT=0，verify OK。
+- ctest 22/23（既有 `notdec.register_elimination.stack`）；fortune x86_64/i386 通过。
+- (b) 不做的原因：`ValueMaterializer` 回调里不能递归调用顶层 remap；返回的 clone
+  操作数仍是旧值，且回调插入位置可能被当前 remap 循环跳过，仍需额外一轮/多轮
+  remap（本质仍是 fixpoint）；它更适合全局值/声明，局部缺失保留显式循环更稳。
