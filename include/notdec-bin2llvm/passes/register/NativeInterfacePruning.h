@@ -59,33 +59,6 @@ NativeInterfacePruningResult analyzeNativeInterface(
 void printNativeInterfacePruning(const NativeInterfacePruningResult &result,
                                  llvm::raw_ostream &os);
 
-struct NativeInterfacePruningApplySummary {
-  uint64_t FunctionsRebuilt = 0;
-  uint64_t ReturnFieldsRemoved = 0;
-  uint64_t ParamsRemoved = 0;
-  uint64_t SkippedFunctions = 0;
-  // 跳过原因（每个函数只记第一个）：non_call_user / unsupported_call /
-  // arg_count / non_extract_user。
-  std::map<std::string, uint64_t> SkipReasons;
-};
-
-// 类型级删除：返回 struct 去掉 dropped 字段（全删光 → void）；形参从签名
-// 删除。不产生常量 0；不可删的调用点/用户保守跳过。
-NativeInterfacePruningApplySummary applyNativeInterfacePruning(
-    llvm::Module &module, const NativeInterfacePruningResult &result,
-    bool removeReturnFields, bool removeParams);
-
-// 删除 !useful 且没有用户的纯值链（寄存器读/partial_read、notdec 值 helper、
-// 纯运算/phi/select/insert-value 等）。不删 store/未知内存 load/keep 标记。
-uint64_t eraseDeadInterfaceValueChains(
-    llvm::Module &module, const NativeInterfacePruningResult &result);
-
-// 顶层字段敏感化：把 extractvalue(phi/select/insertvalue, i) 折成
-// 每个 incoming/arm 上的 extractvalue(..., i) 或对应的标量 phi/select。
-// 这样 call 返回 struct 的用户不再是整块 phi，而是逐字段 extract，
-// interface-pruning 的 type-level 裁剪才能按字段进行。
-uint64_t scalarizeAggregateExtracts(llvm::Module &module);
-
 bool isInterfacePruningExternallyVisible(const llvm::Function &function);
 
 } // namespace notdec::bin2llvm

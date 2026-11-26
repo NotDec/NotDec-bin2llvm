@@ -192,10 +192,43 @@ UsefulReturns` 对应，但**不使用 `usedDroppedReturns` 回退**）：
 
 1. 单 stage 放 final-cleanup 之后：已确认（A）；
 2. 闭包根集合按 4.1：已确认（A）；
-3. 变参策略：固定形参不动、返回字段可裁、尾参保留（原因见 4.3）；**待确认**；
+3. 变参策略：固定形参不动、返回字段可裁、尾参保留（原因见 4.3）；已确认（A）；
 4. 旧 apply 删除时机：已确认 **S0 直接删除**（B），不保留 fallback。
 
 ## 9. 记录方式
 
 本 plan 顶部保留用户原始 prompt；后续实现、测量、回退和结论直接追加在本文件末尾。
 不引用旧 plan 的设计作为依据；旧 plan 只作为历史记录存在。
+
+## 实现记录
+
+### 2026-11-26 S0：删除旧就地 apply / 8 轮 / 两遍默认 pruning
+
+按“算法优先、不留双架构”的约定，先做结构清理：
+
+- 删除 `applyNativeInterfacePruning`（含 `usedDroppedReturns`、调用点校验、就地重建签名）
+  以及只服务于它的 `scalarizeAggregateExtracts`、`eraseDeadInterfaceValueChains`、
+  `trimUnusedVarArgTails` 和对应的 header 声明；
+- `runInterfacePruningStage` 暂时改成 no-op（stage 注册保留，供 S3 接入物化器）；
+- 默认 pipeline 去掉两处 `append("interface-pruning")`：binary 8 个 stage、IR 7 个 stage；
+- 删除旧的 `native_interface_pruning_test` / `native_interface_pruning_vararg_test`；
+  `native_pipeline_config_test` 按新 stage 位置更新（8/7）；
+- ctest：21 个测试，20 通过，1 个既有失败（`notdec.register_elimination.stack`）。
+
+预期：这一阶段没有 interface pruning，hexx64 读点会明显变差；这是有意的中间状态，
+不做回退、不保留旧路径。S1 先做闭包只读验证，S2 物化器，S3 接回单 stage。
+
+S0 的 hexx64 观察（无 pruning 的中间状态，仅记录，不回退）：
+
+| 指标 | 有 pruning（旧） | S0（无 pruning） |
+|---|---:|---:|
+| local reads | 4,433 | 6,495 |
+| boundary reads | 448 | 577 |
+| 残留占位 | 214 | 241 |
+| unobserved | 628 | 2,408 |
+| unknown | 21 | 22 |
+| 时间 | 286.4 s | 229.9 s |
+| verify | ok | ok |
+
+这是有意为之的中间状态：旧的就地 apply 已删，物化器还没接回来。S1 先做闭包只读验证，
+S2 做物化器，S3 接回单 stage 后再看真实效果。

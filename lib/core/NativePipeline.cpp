@@ -5,7 +5,6 @@
 #include "notdec-bin2llvm/core/NativeIROverride.h"
 #include "notdec-bin2llvm/passes/function-pointer/NativeFunctionPointerPromotion.h"
 #include "notdec-bin2llvm/passes/register/NativeRegisterFinalCleanup.h"
-#include "notdec-bin2llvm/passes/register/RegisterReadProvenance.h"
 #include "notdec-bin2llvm/passes/register/NativeInterfacePruning.h"
 #include "notdec-bin2llvm/passes/register/NativeRegisterPostRewritePeephole.h"
 
@@ -396,170 +395,16 @@ void preserveAddressTakenFunctions(llvm::Module &Module,
   Used->setSection("llvm.metadata");
 }
 
-namespace {
-
-// 只对“IR 里 va_start 完全没人用、且没有间接调用”的内部变参 callee 裁掉调用点
-// 尾参。其他 callee（含 unused-but-indirect）都保守跳过：IR 可能丢了间接调用的
-// va_list 实参，裁了会改二进制语义。见 plan S4。
-uint64_t trimUnusedVarArgTails(llvm::Module &module) {
-  std::vector<llvm::Function *> candidates;
-  for (llvm::Function &function : module) {
-    if (function.isDeclaration() || !function.isVarArg()) {
-      continue;
-    }
-    if (classifyVarArgFunction(function).Kind !=
-        VarArgConsumptionKind::Unused) {
-      continue;
-    }
-    candidates.push_back(&function);
-  }
-  uint64_t removed = 0;
-  for (llvm::Function *callee : candidates) {
-    std::vector<llvm::CallBase *> calls;
-    for (llvm::User *user : callee->users()) {
-      auto *call = llvm::dyn_cast<llvm::CallBase>(user);
-      if (call == nullptr || call->getCalledFunction() != callee ||
-          call->arg_size() <= callee->arg_size()) {
-        continue;
-      }
-      if (auto *callInst = llvm::dyn_cast<llvm::CallInst>(call);
-          callInst != nullptr && callInst->isMustTailCall()) {
-        continue;
-      }
-      calls.push_back(call);
-    }
-    for (llvm::CallBase *call : calls) {
-      llvm::SmallVector<llvm::Value *, 8> arguments;
-      for (unsigned index = 0; index < callee->arg_size(); ++index) {
-        arguments.push_back(call->getArgOperand(index));
-      }
-      llvm::IRBuilder<> builder(call);
-      llvm::CallBase *newCall = nullptr;
-      if (auto *invoke = llvm::dyn_cast<llvm::InvokeInst>(call)) {
-        newCall = builder.CreateInvoke(callee, invoke->getNormalDest(),
-                                       invoke->getUnwindDest(), arguments, "");
-      } else if (auto *callInst = llvm::dyn_cast<llvm::CallInst>(call)) {
-        newCall = builder.CreateCall(callee, arguments, "");
-        llvm::cast<llvm::CallInst>(newCall)
-            ->setTailCallKind(callInst->getTailCallKind());
-      } else {
-        continue;
-      }
-      newCall->setCallingConv(call->getCallingConv());
-      llvm::AttributeList attributes = call->getAttributes();
-      llvm::SmallVector<llvm::AttributeSet, 8> paramAttrs;
-      for (unsigned index = 0; index < callee->arg_size(); ++index) {
-        paramAttrs.push_back(attributes.getParamAttrs(index));
-      }
-      newCall->setAttributes(llvm::AttributeList::get(
-          module.getContext(), attributes.getFnAttrs(),
-          attributes.getRetAttrs(), paramAttrs));
-      newCall->copyMetadata(*call);
-      newCall->setDebugLoc(call->getDebugLoc());
-      removed += call->arg_size() - callee->arg_size();
-      if (!call->getType()->isVoidTy()) {
-        call->replaceAllUsesWith(newCall);
-      }
-      call->eraseFromParent();
-    }
-  }
-  return removed;
-}
-
 } // namespace
 
 bool runInterfacePruningStage(const NativeStageConfig &Stage,
                              NativePipelineContext &Context, StringRef Path,
                              std::string &Error) {
+  (void)Stage;
+  (void)Context;
   (void)Path;
   (void)Error;
-  const NativeInterfacePruningConfig &Config = Stage.InterfacePruning;
-  if (!Config.Enable) {
-    return true;
-  }
-  NativeInterfacePruningOptions Options;
-  Options.Report = Config.Report;
-  Options.PinnedFunctions = &Context.PinnedFunctions;
-  // 裁剪 + InstCombine 不是一次就能到定点：删掉一个返回字段/形参后，新的
-  // extract/phi/store 才变死，下一轮才能继续删。这里在 stage 内部迭代到
-  // 不再有类型级变化，而不是在 pipeline 里硬编码两次。
-  constexpr unsigned maxRounds = 8;
-  NativeInterfacePruningApplySummary totalApplied;
-  uint64_t totalDeadValues = 0;
-  uint64_t totalScalarized = 0;
-  uint64_t totalVarArgTails = 0;
-  bool anyChange = false;
-  for (unsigned round = 0; round < maxRounds; ++round) {
-    // 先把整块 aggregate 的 extract 折成逐字段形式，让 call 返回 struct 的
-    // 用户只剩 extractvalue；否则 apply 会因为 phi/store 整块用户跳过函数。
-    uint64_t scalarized = scalarizeAggregateExtracts(Context.Module);
-    totalScalarized += scalarized;
-    NativeInterfacePruningResult Result =
-        analyzeNativeInterface(Context.Module, Options);
-    if (Config.Report) {
-      if (round == 0) {
-        printNativeInterfacePruning(Result, llvm::errs());
-      } else {
-        llvm::errs() << "Native interface pruning round " << round << ":"
-                     << " functions=" << Result.Summary.Functions
-                     << " params=" << Result.Summary.Params
-                     << " useful_params=" << Result.Summary.UsefulParams
-                     << " unused_params=" << Result.Summary.UnusedParams
-                     << " return_fields=" << Result.Summary.ReturnFields
-                     << " useful_returns="
-                     << Result.Summary.UsefulReturnFields
-                     << " dropped_returns="
-                     << Result.Summary.DroppedReturnFields
-                     << " register_reads=" << Result.Summary.RegisterReads
-                     << " useful_register_reads="
-                     << Result.Summary.UsefulRegisterReads
-                     << " dead_register_reads="
-                     << Result.Summary.DeadRegisterReads << "\n";
-      }
-    }
-    // 先把分析已判定为 dead、且没有用户的纯值链删掉；这样 keep 之外的
-    // extract/占位不再挡着类型级删除。
-    totalDeadValues +=
-        eraseDeadInterfaceValueChains(Context.Module, Result);
-    if (!Config.RemoveReturns && !Config.RemoveParams) {
-      break;
-    }
-    NativeInterfacePruningApplySummary Applied = applyNativeInterfacePruning(
-        Context.Module, Result, Config.RemoveReturns, Config.RemoveParams);
-    totalVarArgTails += trimUnusedVarArgTails(Context.Module);
-    totalDeadValues +=
-        eraseDeadInterfaceValueChains(Context.Module, Result);
-    totalApplied.FunctionsRebuilt += Applied.FunctionsRebuilt;
-    totalApplied.ReturnFieldsRemoved += Applied.ReturnFieldsRemoved;
-    totalApplied.ParamsRemoved += Applied.ParamsRemoved;
-    totalApplied.SkippedFunctions += Applied.SkippedFunctions;
-    for (const auto &[reason, count] : Applied.SkipReasons) {
-      totalApplied.SkipReasons[reason] += count;
-    }
-    const bool typeChanged =
-        Applied.ReturnFieldsRemoved != 0 || Applied.ParamsRemoved != 0;
-    anyChange = anyChange || typeChanged || scalarized != 0;
-    if (!typeChanged && scalarized == 0) {
-      break;
-    }
-  }
-  if (Config.Report) {
-    llvm::errs() << "Native interface pruning apply: rebuilt="
-                 << totalApplied.FunctionsRebuilt
-                 << " return_fields_removed="
-                 << totalApplied.ReturnFieldsRemoved
-                 << " params_removed=" << totalApplied.ParamsRemoved
-                 << " skipped=" << totalApplied.SkippedFunctions
-                 << " dead_values_removed=" << totalDeadValues
-                 << " scalarized=" << totalScalarized
-                 << " vararg_tails_removed=" << totalVarArgTails
-                 << " changed=" << (anyChange ? "true" : "false")
-                 << " skip_reasons:";
-    for (const auto &[reason, count] : totalApplied.SkipReasons) {
-      llvm::errs() << " " << reason << "=" << count;
-    }
-    llvm::errs() << "\n";
-  }
+  // S0：旧的 8 轮就地 apply 已删除；全局闭包 + 物化器在 S1/S2 实现后接入。
   return true;
 }
 
@@ -651,8 +496,6 @@ bool runNativeStage(const NativeStageConfig &Stage,
   Error = "unhandled stage kind";
   return false;
 }
-
-} // namespace
 
 bool runNativePipeline(NativePipelineContext &Context, std::string &Error) {
   if (!applyFunctionClaims(Context, Error)) {

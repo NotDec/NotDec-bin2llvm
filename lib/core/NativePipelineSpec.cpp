@@ -559,14 +559,12 @@ NativeConfig defaultNativeConfig(NativePipelineInput Input) {
 
   append("instcombine");
   append("register-elimination");
-  append("interface-pruning");
   append("instcombine");
   if (Input == NativePipelineInput::Binary) {
     append("function-pointer-promotion");
   }
   append("post-rewrite-peephole");
   append("final-cleanup");
-  append("interface-pruning");
   append("instcombine");
   append("erase-dead-helpers");
 
