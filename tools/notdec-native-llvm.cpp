@@ -100,6 +100,8 @@ struct CliOptions {
   bool RegisterReadAudit = false;
   // 只读：打印 demand 闭包（kept params/returns、useful 值统计）。
   bool InterfaceClosure = false;
+  // 在 IR 输入上直接跑闭包 + 物化，输出到 -o（调试/迭代用）。
+  bool MaterializeInterfaces = false;
   // 可选的单条链追踪："FN:VAL" 或 "FN@line"。
   std::string RegisterReadTrace;
 };
@@ -144,6 +146,7 @@ void printUsage(const char *argv0) {
                "  --list-stages              print the stage registry as JSON\n"
                "  --register-read-audit      audit residual register reads in an IR input (read-only)\n"
                "  --interface-closure        print the demand closure (kept params/returns, read-only)\n"
+               "  --materialize-interfaces   run closure+materialization on an IR input (debug)\n"
                "  --register-read-trace FN:VAL  print one read's provenance chain\n"
                "  --print-config [<path>]    print the effective pipeline "
                "config as JSON\n";
@@ -225,6 +228,10 @@ std::optional<CliOptions> parseArgs(int argc, char **argv) {
     }
     if (flag == "--interface-closure") {
       options.InterfaceClosure = true;
+      continue;
+    }
+    if (flag == "--materialize-interfaces") {
+      options.MaterializeInterfaces = true;
       continue;
     }
     if (flag == "--register-read-trace") {
@@ -323,7 +330,8 @@ std::optional<CliOptions> parseArgs(int argc, char **argv) {
   }
 
   if (options.ListStages || options.HasPrintConfig ||
-      options.RegisterReadAudit || options.InterfaceClosure) {
+      options.RegisterReadAudit || options.InterfaceClosure ||
+      options.MaterializeInterfaces) {
     return options;
   }
   if (options.ElfPath.empty()) {
@@ -1543,6 +1551,32 @@ int main(int argc, char **argv) {
           notdec::bin2llvm::analyzeNativeInterface(*module, closureOptions);
       notdec::bin2llvm::printNativeInterfacePruning(result, llvm::outs());
       return 0;
+    }
+
+    if (options->MaterializeInterfaces) {
+      if (options->ElfPath.empty() || options->OutputPath.empty()) {
+        std::cerr << "--materialize-interfaces requires input and -o\n";
+        return 1;
+      }
+      llvm::LLVMContext context;
+      std::string errorMessage;
+      std::unique_ptr<llvm::Module> module =
+          readIRModule(options->ElfPath, context, errorMessage);
+      if (!module) {
+        std::cerr << "failed to parse IR input: " << errorMessage << '\n';
+        return 1;
+      }
+      notdec::bin2llvm::NativeInterfacePruningOptions closureOptions;
+      notdec::bin2llvm::NativeInterfacePruningResult result =
+          notdec::bin2llvm::analyzeNativeInterface(*module, closureOptions);
+      notdec::bin2llvm::NativeInterfaceMaterializeSummary summary =
+          notdec::bin2llvm::materializeNativeInterfaces(*module, result);
+      llvm::errs() << "Native interface materialization: functions="
+                   << summary.Functions
+                   << " params_removed=" << summary.ParamsRemoved
+                   << " return_fields_removed="
+                   << summary.ReturnFieldsRemoved << "\n";
+      return writeModule(*module, options->OutputPath);
     }
 
     notdec::bin2llvm::NativePipelineInput inputKind =

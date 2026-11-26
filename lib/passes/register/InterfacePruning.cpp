@@ -427,6 +427,7 @@ void Justifier::markReturnField(llvm::Value *value, unsigned index) {
       continue;
     }
     if (auto *select = llvm::dyn_cast<llvm::SelectInst>(current)) {
+      markValue(select->getCondition());
       worklist.push_back(select->getTrueValue());
       worklist.push_back(select->getFalseValue());
       continue;
@@ -522,6 +523,7 @@ void Justifier::markAllInsertedValues(llvm::Value *value) {
       continue;
     }
     if (auto *select = llvm::dyn_cast<llvm::SelectInst>(current)) {
+      markValue(select->getCondition());
       worklist.push_back(select->getTrueValue());
       worklist.push_back(select->getFalseValue());
       continue;
@@ -751,6 +753,17 @@ void Justifier::initializeSinkSet() {
           continue;
         }
         if (auto *call = llvm::dyn_cast<llvm::CallBase>(&instruction)) {
+          llvm::Function *callee = call->getCalledFunction();
+          if (callee != nullptr && !callee->isDeclaration() &&
+              callee->isVarArg() &&
+              !isNotDecRegisterHelperCall(*call)) {
+            // 内部 vararg callee 的尾参没有命名形参，消费是动态的；按 ABI 边界
+            // 当根处理（物化时也要原样保留这些尾参）。
+            for (unsigned index = callee->arg_size();
+                 index < call->arg_size(); ++index) {
+              markValue(call->getArgOperand(index));
+            }
+          }
           if (llvm::isa<llvm::CallBrInst>(call)) {
             // callbr（inline asm 等）：callee 语义不可分析，所有实参都当根。
             for (unsigned index = 0; index < call->arg_size(); ++index) {
@@ -1064,11 +1077,60 @@ bool FunctionMaterializer::shouldClone(
   if (instruction.isTerminator()) {
     return false;
   }
-  if (llvm::isa<llvm::CallBase>(instruction)) {
+  if (auto *call = llvm::dyn_cast<llvm::CallBase>(&instruction)) {
+    if (auto *callee = call->getCalledFunction()) {
+      llvm::StringRef name = callee->getName();
+      const bool deadHelper =
+          name.starts_with("notdec.unknown.") ||
+          name.starts_with("notdec.vararg_unknown") ||
+          name.starts_with("notdec.register.summary_clobber") ||
+          name.starts_with("notdec.partial_read.") ||
+          name.starts_with("notdec.partial_write.") ||
+          name.starts_with("notdec.reg.extract.") ||
+          name.starts_with("notdec.reg.insert.") ||
+          name.starts_with("notdec.register.summary_");
+      if (deadHelper && call->use_empty() &&
+          Result.UsefulValues.count(call) == 0) {
+        return false;
+      }
+    }
     return true;
   }
   if (auto *store = llvm::dyn_cast<llvm::StoreInst>(&instruction)) {
-    return storeIsObservableSink(*store);
+    if (storeIsObservableSink(*store)) {
+      return true;
+    }
+    const llvm::Value *underlying =
+        llvm::getUnderlyingObject(store->getPointerOperand());
+    auto *alloca = llvm::dyn_cast_or_null<llvm::AllocaInst>(
+        const_cast<llvm::Value *>(underlying));
+    if (alloca == nullptr || alloca->getFunction() != store->getFunction()) {
+      return true;
+    }
+    // 本地栈槽的 store 只有在栈槽被读过时才必须保留；没人读的栈槽
+    // 是死 store，可以连同值一起丢。
+    llvm::SmallVector<const llvm::Value *, 8> worklist{alloca};
+    llvm::SmallPtrSet<const llvm::Value *, 16> seen;
+    while (!worklist.empty()) {
+      const llvm::Value *value = worklist.pop_back_val();
+      if (!seen.insert(value).second) {
+        continue;
+      }
+      for (const llvm::User *user : value->users()) {
+        if (auto *load = llvm::dyn_cast<llvm::LoadInst>(user)) {
+          if (load->isVolatile() || load->isAtomic() ||
+              Result.UsefulValues.count(load) != 0) {
+            return true;
+          }
+        }
+        if (llvm::isa<llvm::GetElementPtrInst>(user) ||
+            llvm::isa<llvm::BitCastInst>(user) ||
+            llvm::isa<llvm::AddrSpaceCastInst>(user)) {
+          worklist.push_back(user);
+        }
+      }
+    }
+    return false;
   }
   if (auto *load = llvm::dyn_cast<llvm::LoadInst>(&instruction)) {
     return load->isVolatile() || load->isAtomic() ||
@@ -1103,7 +1165,7 @@ llvm::PHINode *FunctionMaterializer::clonePhi(llvm::PHINode &phi) {
   llvm::BasicBlock *block = Blocks.at(phi.getParent());
   auto *newPhi = llvm::PHINode::Create(
       phi.getType(), phi.getNumIncomingValues(), phi.getName());
-  insertValue(newPhi, block, nullptr);
+  insertValue(newPhi, block, block->getFirstNonPHI());
   Values[&phi] = newPhi;
   PhiFixups.emplace_back(&phi, newPhi);
   return newPhi;
@@ -1144,6 +1206,14 @@ llvm::Value *FunctionMaterializer::cloneExtract(
       auto position =
           std::find(keptReturns.begin(), keptReturns.end(), oldIndex);
       if (position == keptReturns.end()) {
+        llvm::errs() << "materialize: dropped field demanded: fn="
+                     << extract.getFunction()->getName()
+                     << " callee=" << (callee ? callee->getName() : "<null>")
+                     << " index=" << oldIndex << " kept=[";
+        for (unsigned kept : keptReturns) {
+          llvm::errs() << kept << ",";
+        }
+        llvm::errs() << "] call=" << *call << "\n";
         llvm::report_fatal_error(
             "interface materialization: demanded dropped return field");
       }
@@ -1204,6 +1274,11 @@ llvm::CallBase *FunctionMaterializer::cloneCall(
     }
   }
   llvm::BasicBlock *insertBlock = Blocks.at(call.getParent());
+  llvm::Value *calledOperand = call.getCalledOperand();
+  if (newCallee == nullptr) {
+    calledOperand =
+        demand(calledOperand, call.getParent(), insertBefore);
+  }
   llvm::CallBase *newCall = nullptr;
   if (llvm::isa<llvm::CallBrInst>(call)) {
     llvm::report_fatal_error(
@@ -1216,14 +1291,14 @@ llvm::CallBase *FunctionMaterializer::cloneCall(
       newCall = llvm::InvokeInst::Create(newCallee, normal, unwind, arguments);
     } else {
       newCall = llvm::InvokeInst::Create(call.getFunctionType(),
-                                         call.getCalledOperand(), normal,
-                                         unwind, arguments);
+                                         calledOperand, normal, unwind,
+                                         arguments);
     }
   } else if (newCallee != nullptr) {
     newCall = llvm::CallInst::Create(newCallee, arguments);
   } else {
-    newCall = llvm::CallInst::Create(call.getFunctionType(),
-                                     call.getCalledOperand(), arguments);
+    newCall = llvm::CallInst::Create(call.getFunctionType(), calledOperand,
+                                     arguments);
   }
   insertValue(newCall, insertBlock, insertBefore);
   newCall->setCallingConv(call.getCallingConv());
@@ -1288,6 +1363,24 @@ llvm::Value *FunctionMaterializer::demand(
     return it->second;
   }
   if (auto *argument = llvm::dyn_cast<llvm::Argument>(value)) {
+    llvm::errs() << "materialize: demanded dropped argument: fn="
+                 << Info.New->getName() << " arg=" << argument->getArgNo()
+                 << " argfn=" << argument->getParent()->getName()
+                 << " kept=[";
+    for (unsigned kept : Info.KeptParams) {
+      llvm::errs() << kept << ",";
+    }
+    llvm::errs() << "] value=" << *argument << " users:";
+    for (const llvm::User *user : argument->users()) {
+      if (const auto *userInst = llvm::dyn_cast<llvm::Instruction>(user)) {
+        llvm::errs() << " [" << userInst->getOpcodeName()
+                     << " useful=" << (Result.UsefulValues.count(userInst) != 0)
+                     << " in " << userInst->getFunction()->getName() << "]";
+      } else {
+        llvm::errs() << " [?]";
+      }
+    }
+    llvm::errs() << "\n";
     llvm::report_fatal_error(
         "interface materialization: demanded a dropped argument");
   }
@@ -1326,10 +1419,6 @@ llvm::Value *FunctionMaterializer::demandField(
     base = insert->getAggregateOperand();
   }
   auto key = std::make_pair(base, field);
-  auto cacheIt = FieldValues.find(key);
-  if (cacheIt != FieldValues.end()) {
-    return cacheIt->second;
-  }
   if (!base->getType()->isStructTy()) {
     // 标量返回：唯一的“字段 0”就是值本身，不能对 i64 做 extractvalue。
     llvm::Value *scalar =
@@ -1341,11 +1430,16 @@ llvm::Value *FunctionMaterializer::demandField(
     return scalar;
   }
   if (auto *phi = llvm::dyn_cast<llvm::PHINode>(base)) {
+    auto cacheIt = FieldValues.find(key);
+    if (cacheIt != FieldValues.end()) {
+      return cacheIt->second;
+    }
+    llvm::BasicBlock *phiBlock = Blocks.at(phi->getParent());
     auto *newPhi = llvm::PHINode::Create(
         llvm::cast<llvm::StructType>(phi->getType())->getElementType(field),
         phi->getNumIncomingValues(), phi->getName() + ".f" +
                                          std::to_string(field));
-    insertValue(newPhi, Blocks.at(phi->getParent()), nullptr);
+    insertValue(newPhi, phiBlock, phiBlock->getFirstNonPHI());
     FieldPhis[std::make_pair(phi, field)] = newPhi;
     FieldValues[key] = newPhi;
     for (unsigned index = 0; index < phi->getNumIncomingValues(); ++index) {
@@ -1359,6 +1453,10 @@ llvm::Value *FunctionMaterializer::demandField(
     return newPhi;
   }
   if (auto *select = llvm::dyn_cast<llvm::SelectInst>(base)) {
+    auto cacheIt = FieldValues.find(key);
+    if (cacheIt != FieldValues.end()) {
+      return cacheIt->second;
+    }
     llvm::Value *condition =
         demand(select->getCondition(), select->getParent(), insertBefore);
     llvm::Value *trueValue =
@@ -1380,21 +1478,28 @@ llvm::Value *FunctionMaterializer::demandField(
       const auto &keptReturns = KeptReturnsOf.at(callee);
       auto position = std::find(keptReturns.begin(), keptReturns.end(), field);
       if (position == keptReturns.end()) {
+        llvm::errs() << "materialize: dropped field demanded (field): fn="
+                     << call->getFunction()->getName() << " callee="
+                     << (callee ? callee->getName() : "<null>")
+                     << " index=" << field << " kept=[";
+        for (unsigned kept : keptReturns) {
+          llvm::errs() << kept << ",";
+        }
+        llvm::errs() << "] call=" << *call << "\n";
         llvm::report_fatal_error(
             "interface materialization: demanded dropped return field");
       }
       llvm::Value *newCall = demand(call, call->getParent(), insertBefore);
       if (keptReturns.size() == 1) {
-        FieldValues[key] = newCall;
         return newCall;
       }
+      // 不跨块缓存：extract 必须插在真正使用它的块里（phi 的每个前驱边）。
       auto *newExtract = llvm::ExtractValueInst::Create(
           newCall,
           {static_cast<unsigned>(
               std::distance(keptReturns.begin(), position))},
           "iface.field");
       insertValue(newExtract, insertBlock, insertBefore);
-      FieldValues[key] = newExtract;
       return newExtract;
     }
   }
@@ -1406,7 +1511,6 @@ llvm::Value *FunctionMaterializer::demandField(
   auto *newExtract = llvm::ExtractValueInst::Create(aggregate, {field},
                                                     "iface.field");
   insertValue(newExtract, insertBlock, insertBefore);
-  FieldValues[key] = newExtract;
   return newExtract;
 }
 
@@ -1519,7 +1623,15 @@ void FunctionMaterializer::run() {
       demand(&instruction, &oldBlock, nullptr);
     }
   }
-  for (auto &[oldPhi, newPhi] : PhiFixups) {
+  // demand 可能为另一个 phi 追加 fixup，不能用 range-for（vector 会重新分配）。
+  for (llvm::BasicBlock &oldBlock : *old) {
+    cloneTerminator(*oldBlock.getTerminator(), oldBlock);
+  }
+  // terminator 的 demand 可能又克隆出整块 phi（例如 i1 条件 phi），所以 fixup
+  // 必须放在 terminator 之后，并用索引循环允许列表增长。
+  for (size_t fixupIndex = 0; fixupIndex < PhiFixups.size(); ++fixupIndex) {
+    const llvm::PHINode *oldPhi = PhiFixups[fixupIndex].first;
+    llvm::PHINode *newPhi = PhiFixups[fixupIndex].second;
     for (unsigned index = 0; index < oldPhi->getNumIncomingValues(); ++index) {
       llvm::BasicBlock *oldPred = oldPhi->getIncomingBlock(index);
       llvm::BasicBlock *newPred = Blocks.at(oldPred);
@@ -1529,9 +1641,6 @@ void FunctionMaterializer::run() {
       newPhi->addIncoming(incoming, newPred);
     }
   }
-  for (llvm::BasicBlock &oldBlock : *old) {
-    cloneTerminator(*oldBlock.getTerminator(), oldBlock);
-  }
 }
 
 } // namespace
@@ -1539,6 +1648,34 @@ void FunctionMaterializer::run() {
 NativeInterfaceMaterializeSummary materializeNativeInterfaces(
     llvm::Module &module, const NativeInterfacePruningResult &result) {
   NativeInterfaceMaterializeSummary summary;
+  // 一致性检查：UsefulValues 里的 extract 不允许指向 dropped 字段，否则闭包
+  // 本身矛盾（materializer 会在 demand 时报错）。
+  for (const llvm::Value *value : result.UsefulValues) {
+    const auto *extract = llvm::dyn_cast<llvm::ExtractValueInst>(value);
+    if (extract == nullptr || extract->getNumIndices() != 1) {
+      continue;
+    }
+    const auto *call =
+        llvm::dyn_cast<llvm::CallBase>(extract->getAggregateOperand());
+    if (call == nullptr) {
+      continue;
+    }
+    const llvm::Function *callee = call->getCalledFunction();
+    if (callee == nullptr || callee->isDeclaration()) {
+      continue;
+    }
+    auto droppedIt = result.DroppedReturns.find(callee->getName().str());
+    if (droppedIt != result.DroppedReturns.end() &&
+        std::find(droppedIt->second.begin(), droppedIt->second.end(),
+                  extract->getIndices().front()) != droppedIt->second.end()) {
+      llvm::errs() << "closure inconsistency: useful extract of dropped field: "
+                   << "callee=" << callee->getName()
+                   << " index=" << extract->getIndices().front()
+                   << " caller=" << extract->getFunction()->getName()
+                   << " extract=" << *extract << "\n";
+      llvm::report_fatal_error("closure inconsistency");
+    }
+  }
   std::vector<MaterializeFunction> functions;
   std::map<llvm::Function *, std::vector<unsigned>> keptParamsOf;
   std::map<llvm::Function *, std::vector<unsigned>> keptReturnsOf;

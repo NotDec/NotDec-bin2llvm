@@ -400,11 +400,59 @@ void preserveAddressTakenFunctions(llvm::Module &Module,
 bool runInterfacePruningStage(const NativeStageConfig &Stage,
                              NativePipelineContext &Context, StringRef Path,
                              std::string &Error) {
-  (void)Stage;
-  (void)Context;
   (void)Path;
   (void)Error;
-  // S0：旧的 8 轮就地 apply 已删除；全局闭包 + 物化器在 S1/S2 实现后接入。
+  const NativeInterfacePruningConfig &Config = Stage.InterfacePruning;
+  if (!Config.Enable) {
+    return true;
+  }
+  NativeInterfacePruningOptions Options;
+  Options.Report = Config.Report;
+  Options.PinnedFunctions = &Context.PinnedFunctions;
+  NativeInterfacePruningResult Result =
+      analyzeNativeInterface(Context.Module, Options);
+  // 配置开关：不裁返回/形参时，把 kept 集合补全（闭包本身不变）。
+  if (!Config.RemoveReturns) {
+    for (auto &[name, kept] : Result.KeptReturns) {
+      kept.clear();
+      llvm::Function *function = Context.Module.getFunction(name);
+      if (function == nullptr) {
+        continue;
+      }
+      llvm::Type *returnType = function->getReturnType();
+      unsigned fields = 0;
+      if (auto *structType = llvm::dyn_cast<llvm::StructType>(returnType)) {
+        fields = structType->getNumElements();
+      } else if (!returnType->isVoidTy()) {
+        fields = 1;
+      }
+      for (unsigned index = 0; index < fields; ++index) {
+        kept.push_back(index);
+      }
+    }
+  }
+  if (!Config.RemoveParams) {
+    for (auto &[name, kept] : Result.KeptParams) {
+      kept.clear();
+      llvm::Function *function = Context.Module.getFunction(name);
+      if (function == nullptr) {
+        continue;
+      }
+      for (unsigned index = 0; index < function->arg_size(); ++index) {
+        kept.push_back(index);
+      }
+    }
+  }
+  NativeInterfaceMaterializeSummary Applied =
+      materializeNativeInterfaces(Context.Module, Result);
+  if (Config.Report) {
+    printNativeInterfacePruning(Result, llvm::errs());
+    llvm::errs() << "Native interface materialization: functions="
+                 << Applied.Functions
+                 << " params_removed=" << Applied.ParamsRemoved
+                 << " return_fields_removed=" << Applied.ReturnFieldsRemoved
+                 << "\n";
+  }
   return true;
 }
 

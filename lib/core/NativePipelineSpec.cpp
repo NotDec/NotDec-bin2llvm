@@ -565,6 +565,7 @@ NativeConfig defaultNativeConfig(NativePipelineInput Input) {
   }
   append("post-rewrite-peephole");
   append("final-cleanup");
+  append("interface-pruning");
   append("instcombine");
   append("erase-dead-helpers");
 
