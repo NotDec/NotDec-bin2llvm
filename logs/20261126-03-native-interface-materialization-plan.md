@@ -257,3 +257,33 @@ S2 做物化器，S3 接回单 stage 后再看真实效果。
   这份 IR 没有任何 interface pruning，数字只用于确认闭包能跑通/可解释；S3 接回单 stage
   后再看真实效果。
 - ctest：22 个测试，21 通过，1 个既有失败（`notdec.register_elimination.stack`）。
+
+### 2026-11-26 S2：CloneFunction 式物化器（已实现 + 单测）
+
+`materializeNativeInterfaces(module, result)`：
+
+1. 对每个定义按 `KeptParams` / `KeptReturns` 建新函数（`createReplacementFunction`
+   拿旧名、复制属性/metadata，再 `remapRegisterInterfaceMetadata` 按 kept 下标重映射）；
+2. 逐函数 demand-driven clone body：
+   - 旧 `Argument` → 新形参；被裁形参不会被 demand（demand 到就报错）；
+   - 调用点：内部 callee 只传 kept 实参、vararg 尾参原样保留；外部/间接调用全部实参；
+   - `extractvalue`：单字段返回直接映射到新 call；多字段按新下标；phi/select/insertvalue
+     走 `demandField` 逐字段物化；
+   - `ret` 按 kept 字段的**字段来源**重建（insertvalue 链取插入值、call 结果取新下标、
+     phi/select 逐字段、标量直接取值）；
+   - 副作用（call/store/volatile load、terminator）作为根；纯值只在 UsefulValues 里才克隆；
+   - 死链值从头不复制，没有“先擦谁”；
+3. 所有新函数建好后批量替换旧函数（opaque pointer 下 `replaceAllUsesWith` + 删除旧函数）。
+
+单测 `tests/native_interface_materialize_test.cpp` 覆盖并通过：
+- 形参裁剪 + 调用点实参删除；
+- 结构体返回裁成单字段，extract 直接映射到新 call；
+- pin 外部函数签名不变、函数体内调用点重写；
+- vararg 固定形参保留、尾参保留、死返回裁成 void；
+- 结构体 call 结果进 phi、只 extract 字段 0 的逐字段物化。
+
+已知限制（记录，S3 前处理/观察）：
+- `callbr` 暂不支持（fatal）；hexx64 上若出现再补；
+- 整块聚合 phi/select 只有在“所有字段都有用、类型不变”时才整块克隆；若分析判了部分字段裁，
+  使用方一定是 extract，走逐字段路径；
+- 还没有接入 pipeline（stage 仍 no-op），也没有 hexx64 全量验证；这是 S3。

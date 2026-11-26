@@ -58,6 +58,17 @@ NativeInterfacePruningResult analyzeNativeInterface(
     llvm::Module &module,
     const NativeInterfacePruningOptions &options = {});
 
+struct NativeInterfaceMaterializeSummary {
+  uint64_t Functions = 0;
+  uint64_t ParamsRemoved = 0;
+  uint64_t ReturnFieldsRemoved = 0;
+};
+
+// 按闭包结果一次性物化：建新函数（新签名）、demand-driven clone body、
+// 批量替换旧函数。只复制闭包里的值；死链不会出现在新函数里。
+NativeInterfaceMaterializeSummary materializeNativeInterfaces(
+    llvm::Module &module, const NativeInterfacePruningResult &result);
+
 void printNativeInterfacePruning(const NativeInterfacePruningResult &result,
                                  llvm::raw_ostream &os);
 

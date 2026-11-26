@@ -987,6 +987,651 @@ NativeInterfacePruningResult analyzeNativeInterface(
 
 
 
+
+namespace {
+
+struct MaterializeFunction {
+  llvm::Function *Old = nullptr;
+  llvm::Function *New = nullptr;
+  std::vector<unsigned> KeptParams;
+  std::vector<unsigned> KeptReturns;
+};
+
+class FunctionMaterializer {
+public:
+  FunctionMaterializer(
+      llvm::Module &module, const NativeInterfacePruningResult &result,
+      MaterializeFunction &info,
+      const std::map<llvm::Function *, llvm::Function *> &newFunctions,
+      const std::map<llvm::Function *, std::vector<unsigned>> &keptParamsOf,
+      const std::map<llvm::Function *, std::vector<unsigned>> &keptReturnsOf)
+      : Module(module), Result(result), Info(info), NewFunctions(newFunctions),
+        KeptParamsOf(keptParamsOf), KeptReturnsOf(keptReturnsOf) {}
+
+  void run();
+
+private:
+  llvm::Module &Module;
+  const NativeInterfacePruningResult &Result;
+  MaterializeFunction &Info;
+  const std::map<llvm::Function *, llvm::Function *> &NewFunctions;
+  const std::map<llvm::Function *, std::vector<unsigned>> &KeptParamsOf;
+  const std::map<llvm::Function *, std::vector<unsigned>> &KeptReturnsOf;
+  std::map<const llvm::BasicBlock *, llvm::BasicBlock *> Blocks;
+  std::map<const llvm::Value *, llvm::Value *> Values;
+  std::vector<std::pair<const llvm::PHINode *, llvm::PHINode *>> PhiFixups;
+  std::map<std::pair<const llvm::PHINode *, unsigned>, llvm::PHINode *>
+      FieldPhis;
+  std::map<std::pair<const llvm::Value *, unsigned>, llvm::Value *>
+      FieldValues;
+
+  bool shouldClone(const llvm::Instruction &instruction) const;
+  llvm::Value *demand(llvm::Value *value, const llvm::BasicBlock *currentOld,
+                      llvm::Instruction *insertBefore);
+  llvm::Value *demandField(llvm::Value *value, unsigned field,
+                           llvm::BasicBlock *insertBlock,
+                           llvm::Instruction *insertBefore);
+  llvm::Instruction *clonePlain(llvm::Instruction &instruction,
+                                llvm::Instruction *insertBefore);
+  llvm::CallBase *cloneCall(llvm::CallBase &call,
+                            llvm::Instruction *insertBefore);
+  llvm::Value *cloneExtract(llvm::ExtractValueInst &extract,
+                            llvm::Instruction *insertBefore);
+  llvm::PHINode *clonePhi(llvm::PHINode &phi);
+  void cloneTerminator(llvm::Instruction &terminator,
+                       const llvm::BasicBlock &oldBlock);
+  llvm::Function *mapCallee(llvm::Function *oldCallee) const;
+  llvm::Value *insertValue(llvm::Value *created, llvm::BasicBlock *block,
+                           llvm::Instruction *insertBefore);
+};
+
+llvm::Value *FunctionMaterializer::insertValue(llvm::Value *created,
+                                               llvm::BasicBlock *block,
+                                               llvm::Instruction *insertBefore) {
+  auto *instruction = llvm::cast<llvm::Instruction>(created);
+  if (insertBefore != nullptr) {
+    instruction->insertBefore(insertBefore);
+  } else if (llvm::Instruction *terminator = block->getTerminator()) {
+    instruction->insertBefore(terminator);
+  } else {
+    instruction->insertInto(block, block->end());
+  }
+  return created;
+}
+
+bool FunctionMaterializer::shouldClone(
+    const llvm::Instruction &instruction) const {
+  if (instruction.isTerminator()) {
+    return false;
+  }
+  if (llvm::isa<llvm::CallBase>(instruction)) {
+    return true;
+  }
+  if (auto *store = llvm::dyn_cast<llvm::StoreInst>(&instruction)) {
+    return storeIsObservableSink(*store);
+  }
+  if (auto *load = llvm::dyn_cast<llvm::LoadInst>(&instruction)) {
+    return load->isVolatile() || load->isAtomic() ||
+           Result.UsefulValues.count(&instruction) != 0;
+  }
+  if (llvm::isa<llvm::FenceInst>(instruction)) {
+    return true;
+  }
+  if (llvm::isa<llvm::PHINode>(instruction) ||
+      llvm::isa<llvm::SelectInst>(instruction)) {
+    // 聚合 phi/select 被 extract 时走 demandField 逐字段物化；整块使用时会由
+    // 使用方 demand 进来再整块克隆（此时所有字段都有用、类型不变）。
+    return false;
+  }
+  return Result.UsefulValues.count(&instruction) != 0;
+}
+
+llvm::Function *FunctionMaterializer::mapCallee(
+    llvm::Function *oldCallee) const {
+  if (oldCallee == nullptr) {
+    return nullptr;
+  }
+  auto it = NewFunctions.find(oldCallee);
+  return it == NewFunctions.end() ? oldCallee : it->second;
+}
+
+llvm::PHINode *FunctionMaterializer::clonePhi(llvm::PHINode &phi) {
+  auto it = Values.find(&phi);
+  if (it != Values.end()) {
+    return llvm::cast<llvm::PHINode>(it->second);
+  }
+  llvm::BasicBlock *block = Blocks.at(phi.getParent());
+  auto *newPhi = llvm::PHINode::Create(
+      phi.getType(), phi.getNumIncomingValues(), phi.getName());
+  insertValue(newPhi, block, nullptr);
+  Values[&phi] = newPhi;
+  PhiFixups.emplace_back(&phi, newPhi);
+  return newPhi;
+}
+
+llvm::Value *FunctionMaterializer::cloneExtract(
+    llvm::ExtractValueInst &extract, llvm::Instruction *insertBefore) {
+  auto it = Values.find(&extract);
+  if (it != Values.end()) {
+    return it->second;
+  }
+  llvm::Value *aggregate = extract.getAggregateOperand();
+  llvm::BasicBlock *insertBlock = Blocks.at(extract.getParent());
+  if (llvm::isa<llvm::PHINode>(aggregate) ||
+      llvm::isa<llvm::SelectInst>(aggregate) ||
+      llvm::isa<llvm::InsertValueInst>(aggregate)) {
+    unsigned oldIndex = extract.getNumIndices() == 1
+                            ? extract.getIndices().front()
+                            : 0;
+    if (extract.getNumIndices() != 1) {
+      llvm::report_fatal_error(
+          "interface materialization: multi-index extract");
+    }
+    llvm::Value *field =
+        demandField(aggregate, oldIndex, insertBlock, insertBefore);
+    Values[&extract] = field;
+    return field;
+  }
+  if (auto *call = llvm::dyn_cast<llvm::CallBase>(aggregate)) {
+    llvm::Function *callee = call->getCalledFunction();
+    if (callee != nullptr && !callee->isDeclaration() &&
+        NewFunctions.count(callee) != 0 &&
+        KeptReturnsOf.count(callee) != 0) {
+      const auto &keptReturns = KeptReturnsOf.at(callee);
+      unsigned oldIndex = extract.getNumIndices() == 1
+                              ? extract.getIndices().front()
+                              : 0;
+      auto position =
+          std::find(keptReturns.begin(), keptReturns.end(), oldIndex);
+      if (position == keptReturns.end()) {
+        llvm::report_fatal_error(
+            "interface materialization: demanded dropped return field");
+      }
+      llvm::Value *newCall = demand(call, extract.getParent(), insertBefore);
+      if (keptReturns.size() == 1) {
+        Values[&extract] = newCall;
+        return newCall;
+      }
+      llvm::Value *newExtract = llvm::ExtractValueInst::Create(
+          newCall,
+          {static_cast<unsigned>(
+              std::distance(keptReturns.begin(), position))},
+          extract.getName() + ".m");
+      insertValue(newExtract, insertBlock, insertBefore);
+      Values[&extract] = newExtract;
+      return newExtract;
+    }
+  }
+  llvm::Value *newAggregate =
+      demand(aggregate, extract.getParent(), insertBefore);
+  llvm::Value *newExtract = llvm::ExtractValueInst::Create(
+      newAggregate, extract.getIndices(), extract.getName() + ".m");
+  insertValue(newExtract, insertBlock, insertBefore);
+  Values[&extract] = newExtract;
+  return newExtract;
+}
+
+llvm::CallBase *FunctionMaterializer::cloneCall(
+    llvm::CallBase &call, llvm::Instruction *insertBefore) {
+  auto it = Values.find(&call);
+  if (it != Values.end()) {
+    return llvm::cast<llvm::CallBase>(it->second);
+  }
+  llvm::Function *oldCallee = call.getCalledFunction();
+  llvm::Function *newCallee = nullptr;
+  llvm::SmallVector<llvm::Value *, 8> arguments;
+  const bool internal =
+      oldCallee != nullptr && !oldCallee->isDeclaration() &&
+      NewFunctions.count(oldCallee) != 0;
+  if (internal) {
+    newCallee = NewFunctions.at(oldCallee);
+    const auto &keptParams = KeptParamsOf.at(oldCallee);
+    for (unsigned index : keptParams) {
+      arguments.push_back(
+          demand(call.getArgOperand(index), call.getParent(), insertBefore));
+    }
+    if (oldCallee->isVarArg()) {
+      for (unsigned index = oldCallee->arg_size(); index < call.arg_size();
+           ++index) {
+        arguments.push_back(
+            demand(call.getArgOperand(index), call.getParent(), insertBefore));
+      }
+    }
+  } else {
+    for (unsigned index = 0; index < call.arg_size(); ++index) {
+      arguments.push_back(
+          demand(call.getArgOperand(index), call.getParent(), insertBefore));
+    }
+  }
+  llvm::BasicBlock *insertBlock = Blocks.at(call.getParent());
+  llvm::CallBase *newCall = nullptr;
+  if (llvm::isa<llvm::CallBrInst>(call)) {
+    llvm::report_fatal_error(
+        "interface materialization: callbr is not supported yet");
+  }
+  if (auto *invoke = llvm::dyn_cast<llvm::InvokeInst>(&call)) {
+    llvm::BasicBlock *normal = Blocks.at(invoke->getNormalDest());
+    llvm::BasicBlock *unwind = Blocks.at(invoke->getUnwindDest());
+    if (newCallee != nullptr) {
+      newCall = llvm::InvokeInst::Create(newCallee, normal, unwind, arguments);
+    } else {
+      newCall = llvm::InvokeInst::Create(call.getFunctionType(),
+                                         call.getCalledOperand(), normal,
+                                         unwind, arguments);
+    }
+  } else if (newCallee != nullptr) {
+    newCall = llvm::CallInst::Create(newCallee, arguments);
+  } else {
+    newCall = llvm::CallInst::Create(call.getFunctionType(),
+                                     call.getCalledOperand(), arguments);
+  }
+  insertValue(newCall, insertBlock, insertBefore);
+  newCall->setCallingConv(call.getCallingConv());
+  if (auto *oldCallInst = llvm::dyn_cast<llvm::CallInst>(&call)) {
+    if (auto *newCallInst = llvm::dyn_cast<llvm::CallInst>(newCall)) {
+      newCallInst->setTailCallKind(oldCallInst->getTailCallKind());
+    }
+  }
+  llvm::AttributeList oldAttrs = call.getAttributes();
+  if (internal) {
+    const auto &keptParams = KeptParamsOf.at(oldCallee);
+    llvm::SmallVector<llvm::AttributeSet, 8> paramAttrs;
+    for (unsigned index : keptParams) {
+      paramAttrs.push_back(oldAttrs.getParamAttrs(index));
+    }
+    for (unsigned index = oldCallee->arg_size(); index < call.arg_size();
+         ++index) {
+      paramAttrs.push_back(oldAttrs.getParamAttrs(index));
+    }
+    newCall->setAttributes(llvm::AttributeList::get(
+        Module.getContext(), oldAttrs.getFnAttrs(), oldAttrs.getRetAttrs(),
+        paramAttrs));
+  } else {
+    newCall->setAttributes(oldAttrs);
+  }
+  newCall->copyMetadata(call);
+  newCall->setDebugLoc(call.getDebugLoc());
+  Values[&call] = newCall;
+  return newCall;
+}
+
+llvm::Instruction *FunctionMaterializer::clonePlain(
+    llvm::Instruction &instruction, llvm::Instruction *insertBefore) {
+  auto it = Values.find(&instruction);
+  if (it != Values.end()) {
+    return llvm::cast<llvm::Instruction>(it->second);
+  }
+  llvm::Instruction *clone = instruction.clone();
+  Values[&instruction] = clone;
+  insertValue(clone, Blocks.at(instruction.getParent()), insertBefore);
+  for (unsigned index = 0; index < instruction.getNumOperands(); ++index) {
+    clone->setOperand(index,
+                      demand(instruction.getOperand(index),
+                             instruction.getParent(), clone));
+  }
+  return clone;
+}
+
+llvm::Value *FunctionMaterializer::demand(
+    llvm::Value *value, const llvm::BasicBlock *currentOld,
+    llvm::Instruction *insertBefore) {
+  if (value == nullptr) {
+    return nullptr;
+  }
+  if (llvm::isa<llvm::Constant>(value) || llvm::isa<llvm::GlobalValue>(value) ||
+      llvm::isa<llvm::BasicBlock>(value) ||
+      llvm::isa<llvm::MetadataAsValue>(value)) {
+    return value;
+  }
+  auto it = Values.find(value);
+  if (it != Values.end()) {
+    return it->second;
+  }
+  if (auto *argument = llvm::dyn_cast<llvm::Argument>(value)) {
+    llvm::report_fatal_error(
+        "interface materialization: demanded a dropped argument");
+  }
+  auto *instruction = llvm::dyn_cast<llvm::Instruction>(value);
+  if (instruction == nullptr) {
+    return value;
+  }
+  llvm::Instruction *before = insertBefore;
+  if (instruction->getParent() != currentOld) {
+    before = nullptr;
+  }
+  if (auto *phi = llvm::dyn_cast<llvm::PHINode>(instruction)) {
+    return clonePhi(*phi);
+  }
+  if (auto *extract = llvm::dyn_cast<llvm::ExtractValueInst>(instruction)) {
+    return cloneExtract(*extract, before);
+  }
+  if (auto *call = llvm::dyn_cast<llvm::CallBase>(instruction)) {
+    return cloneCall(*call, before);
+  }
+  return clonePlain(*instruction, before);
+}
+
+llvm::Value *FunctionMaterializer::demandField(
+    llvm::Value *value, unsigned field, llvm::BasicBlock *insertBlock,
+    llvm::Instruction *insertBefore) {
+  if (value == nullptr) {
+    return nullptr;
+  }
+  llvm::Value *base = value;
+  while (auto *insert = llvm::dyn_cast<llvm::InsertValueInst>(base)) {
+    if (insert->getNumIndices() == 1 && insert->getIndices().front() == field) {
+      return demand(insert->getInsertedValueOperand(),
+                    insert->getParent(), insertBefore);
+    }
+    base = insert->getAggregateOperand();
+  }
+  auto key = std::make_pair(base, field);
+  auto cacheIt = FieldValues.find(key);
+  if (cacheIt != FieldValues.end()) {
+    return cacheIt->second;
+  }
+  if (!base->getType()->isStructTy()) {
+    // 标量返回：唯一的“字段 0”就是值本身，不能对 i64 做 extractvalue。
+    llvm::Value *scalar =
+        demand(base, llvm::dyn_cast<llvm::Instruction>(base) == nullptr
+                         ? nullptr
+                         : llvm::cast<llvm::Instruction>(base)->getParent(),
+               insertBefore);
+    FieldValues[key] = scalar;
+    return scalar;
+  }
+  if (auto *phi = llvm::dyn_cast<llvm::PHINode>(base)) {
+    auto *newPhi = llvm::PHINode::Create(
+        llvm::cast<llvm::StructType>(phi->getType())->getElementType(field),
+        phi->getNumIncomingValues(), phi->getName() + ".f" +
+                                         std::to_string(field));
+    insertValue(newPhi, Blocks.at(phi->getParent()), nullptr);
+    FieldPhis[std::make_pair(phi, field)] = newPhi;
+    FieldValues[key] = newPhi;
+    for (unsigned index = 0; index < phi->getNumIncomingValues(); ++index) {
+      llvm::BasicBlock *oldPred = phi->getIncomingBlock(index);
+      llvm::BasicBlock *newPred = Blocks.at(oldPred);
+      llvm::Value *incoming =
+          demandField(phi->getIncomingValue(index), field, newPred,
+                      newPred->getTerminator());
+      newPhi->addIncoming(incoming, newPred);
+    }
+    return newPhi;
+  }
+  if (auto *select = llvm::dyn_cast<llvm::SelectInst>(base)) {
+    llvm::Value *condition =
+        demand(select->getCondition(), select->getParent(), insertBefore);
+    llvm::Value *trueValue =
+        demandField(select->getTrueValue(), field, insertBlock, insertBefore);
+    llvm::Value *falseValue =
+        demandField(select->getFalseValue(), field, insertBlock, insertBefore);
+    auto *newSelect = llvm::SelectInst::Create(
+        condition, trueValue, falseValue,
+        select->getName() + ".f" + std::to_string(field));
+    insertValue(newSelect, insertBlock, insertBefore);
+    FieldValues[key] = newSelect;
+    return newSelect;
+  }
+  if (auto *call = llvm::dyn_cast<llvm::CallBase>(base)) {
+    llvm::Function *callee = call->getCalledFunction();
+    if (callee != nullptr && !callee->isDeclaration() &&
+        NewFunctions.count(callee) != 0 &&
+        KeptReturnsOf.count(callee) != 0) {
+      const auto &keptReturns = KeptReturnsOf.at(callee);
+      auto position = std::find(keptReturns.begin(), keptReturns.end(), field);
+      if (position == keptReturns.end()) {
+        llvm::report_fatal_error(
+            "interface materialization: demanded dropped return field");
+      }
+      llvm::Value *newCall = demand(call, call->getParent(), insertBefore);
+      if (keptReturns.size() == 1) {
+        FieldValues[key] = newCall;
+        return newCall;
+      }
+      auto *newExtract = llvm::ExtractValueInst::Create(
+          newCall,
+          {static_cast<unsigned>(
+              std::distance(keptReturns.begin(), position))},
+          "iface.field");
+      insertValue(newExtract, insertBlock, insertBefore);
+      FieldValues[key] = newExtract;
+      return newExtract;
+    }
+  }
+  const llvm::BasicBlock *baseOldBlock = nullptr;
+  if (auto *baseInst = llvm::dyn_cast<llvm::Instruction>(base)) {
+    baseOldBlock = baseInst->getParent();
+  }
+  llvm::Value *aggregate = demand(base, baseOldBlock, insertBefore);
+  auto *newExtract = llvm::ExtractValueInst::Create(aggregate, {field},
+                                                    "iface.field");
+  insertValue(newExtract, insertBlock, insertBefore);
+  FieldValues[key] = newExtract;
+  return newExtract;
+}
+
+void FunctionMaterializer::cloneTerminator(
+    llvm::Instruction &terminator, const llvm::BasicBlock &oldBlock) {
+  llvm::BasicBlock *newBlock = Blocks.at(&oldBlock);
+  if (auto *ret = llvm::dyn_cast<llvm::ReturnInst>(&terminator)) {
+    llvm::SmallVector<llvm::Value *, 8> fields;
+    for (unsigned field : Info.KeptReturns) {
+      fields.push_back(demandField(ret->getReturnValue(), field, newBlock,
+                                   nullptr));
+    }
+    llvm::IRBuilder<> builder(newBlock);
+    if (Info.KeptReturns.empty()) {
+      builder.CreateRetVoid();
+    } else if (Info.KeptReturns.size() == 1) {
+      builder.CreateRet(fields.front());
+    } else {
+      llvm::Value *aggregate =
+          llvm::Constant::getNullValue(Info.New->getReturnType());
+      for (size_t index = 0; index < fields.size(); ++index) {
+        aggregate = builder.CreateInsertValue(
+            aggregate, fields[index], {static_cast<unsigned>(index)},
+            "iface.ret");
+      }
+      builder.CreateRet(aggregate);
+    }
+    return;
+  }
+  if (auto *invoke = llvm::dyn_cast<llvm::InvokeInst>(&terminator)) {
+    cloneCall(*invoke, nullptr);
+    return;
+  }
+  if (auto *callbr = llvm::dyn_cast<llvm::CallBrInst>(&terminator)) {
+    (void)callbr;
+    llvm::report_fatal_error(
+        "interface materialization: callbr is not supported yet");
+  }
+  if (auto *branch = llvm::dyn_cast<llvm::BranchInst>(&terminator)) {
+    llvm::IRBuilder<> builder(newBlock);
+    if (branch->isUnconditional()) {
+      builder.CreateBr(Blocks.at(branch->getSuccessor(0)));
+    } else {
+      llvm::Value *condition = demand(
+          branch->getCondition(), &oldBlock, newBlock->getTerminator());
+      builder.CreateCondBr(condition, Blocks.at(branch->getSuccessor(0)),
+                           Blocks.at(branch->getSuccessor(1)));
+    }
+    return;
+  }
+  if (auto *switchInst = llvm::dyn_cast<llvm::SwitchInst>(&terminator)) {
+    llvm::Value *condition = demand(
+        switchInst->getCondition(), &oldBlock, newBlock->getTerminator());
+    llvm::IRBuilder<> builder(newBlock);
+    auto *newSwitch = builder.CreateSwitch(condition,
+                                           Blocks.at(switchInst->getDefaultDest()),
+                                           switchInst->getNumCases());
+    for (auto &caseEntry : switchInst->cases()) {
+      newSwitch->addCase(caseEntry.getCaseValue(),
+                         Blocks.at(caseEntry.getCaseSuccessor()));
+    }
+    return;
+  }
+  if (auto *indirect = llvm::dyn_cast<llvm::IndirectBrInst>(&terminator)) {
+    llvm::Value *address = demand(
+        indirect->getAddress(), &oldBlock, newBlock->getTerminator());
+    llvm::IRBuilder<> builder(newBlock);
+    auto *newBr = builder.CreateIndirectBr(address, indirect->getNumDestinations());
+    for (unsigned index = 0; index < indirect->getNumDestinations(); ++index) {
+      newBr->addDestination(Blocks.at(indirect->getDestination(index)));
+    }
+    return;
+  }
+  if (auto *resume = llvm::dyn_cast<llvm::ResumeInst>(&terminator)) {
+    llvm::Value *value = demand(
+        resume->getValue(), &oldBlock, newBlock->getTerminator());
+    llvm::IRBuilder<> builder(newBlock);
+    builder.CreateResume(value);
+    return;
+  }
+  if (llvm::isa<llvm::UnreachableInst>(&terminator)) {
+    llvm::IRBuilder<> builder(newBlock);
+    builder.CreateUnreachable();
+    return;
+  }
+  llvm::report_fatal_error("interface materialization: unsupported terminator");
+}
+
+void FunctionMaterializer::run() {
+  llvm::Function *old = Info.Old;
+  llvm::Function *newFunction = Info.New;
+  for (size_t index = 0; index < Info.KeptParams.size(); ++index) {
+    Values[old->getArg(Info.KeptParams[index])] =
+        newFunction->getArg(index);
+  }
+  for (llvm::BasicBlock &oldBlock : *old) {
+    llvm::BasicBlock *newBlock =
+        llvm::BasicBlock::Create(Module.getContext(), oldBlock.getName(),
+                                 newFunction);
+    Blocks[&oldBlock] = newBlock;
+  }
+  for (llvm::BasicBlock &oldBlock : *old) {
+    for (llvm::Instruction &instruction : oldBlock) {
+      if (instruction.isTerminator()) {
+        continue;
+      }
+      if (!shouldClone(instruction)) {
+        continue;
+      }
+      demand(&instruction, &oldBlock, nullptr);
+    }
+  }
+  for (auto &[oldPhi, newPhi] : PhiFixups) {
+    for (unsigned index = 0; index < oldPhi->getNumIncomingValues(); ++index) {
+      llvm::BasicBlock *oldPred = oldPhi->getIncomingBlock(index);
+      llvm::BasicBlock *newPred = Blocks.at(oldPred);
+      llvm::Value *incoming =
+          demand(oldPhi->getIncomingValue(index), oldPred,
+                 newPred->getTerminator());
+      newPhi->addIncoming(incoming, newPred);
+    }
+  }
+  for (llvm::BasicBlock &oldBlock : *old) {
+    cloneTerminator(*oldBlock.getTerminator(), oldBlock);
+  }
+}
+
+} // namespace
+
+NativeInterfaceMaterializeSummary materializeNativeInterfaces(
+    llvm::Module &module, const NativeInterfacePruningResult &result) {
+  NativeInterfaceMaterializeSummary summary;
+  std::vector<MaterializeFunction> functions;
+  std::map<llvm::Function *, std::vector<unsigned>> keptParamsOf;
+  std::map<llvm::Function *, std::vector<unsigned>> keptReturnsOf;
+  for (llvm::Function &function : module) {
+    if (function.isDeclaration()) {
+      continue;
+    }
+    const std::string name = function.getName().str();
+    auto paramsIt = result.KeptParams.find(name);
+    auto returnsIt = result.KeptReturns.find(name);
+    std::vector<unsigned> keptParams;
+    std::vector<unsigned> keptReturns;
+    if (paramsIt != result.KeptParams.end()) {
+      keptParams = paramsIt->second;
+    } else {
+      for (unsigned index = 0; index < function.arg_size(); ++index) {
+        keptParams.push_back(index);
+      }
+    }
+    if (returnsIt != result.KeptReturns.end()) {
+      keptReturns = returnsIt->second;
+    } else {
+      for (unsigned index = 0; index < returnFieldCount(function); ++index) {
+        keptReturns.push_back(index);
+      }
+    }
+    keptParamsOf[&function] = keptParams;
+    keptReturnsOf[&function] = keptReturns;
+    functions.push_back(MaterializeFunction{&function, nullptr, keptParams,
+                                            keptReturns});
+  }
+
+  // 建新函数（新签名）。
+  std::map<llvm::Function *, llvm::Function *> newFunctions;
+  for (MaterializeFunction &info : functions) {
+    llvm::Function *old = info.Old;
+    llvm::Type *oldReturn = old->getReturnType();
+    auto *oldStruct = llvm::dyn_cast<llvm::StructType>(oldReturn);
+    llvm::Type *newReturn = oldReturn;
+    if (info.KeptReturns.empty()) {
+      newReturn = llvm::Type::getVoidTy(module.getContext());
+    } else if (info.KeptReturns.size() == 1) {
+      newReturn = oldStruct == nullptr
+                      ? oldReturn
+                      : oldStruct->getElementType(info.KeptReturns.front());
+    } else {
+      llvm::SmallVector<llvm::Type *, 8> fieldTypes;
+      for (unsigned index : info.KeptReturns) {
+        fieldTypes.push_back(oldStruct->getElementType(index));
+      }
+      newReturn =
+          llvm::StructType::get(module.getContext(), fieldTypes);
+    }
+    std::vector<llvm::Type *> paramTypes;
+    for (unsigned index : info.KeptParams) {
+      paramTypes.push_back(old->getArg(index)->getType());
+    }
+    auto *newType = llvm::FunctionType::get(newReturn, paramTypes,
+                                            old->isVarArg());
+    llvm::Function *newFunction = createReplacementFunction(*old, *newType);
+    remapRegisterInterfaceMetadata(*old, *newFunction, info.KeptParams,
+                                   info.KeptReturns);
+    llvm::AttributeList oldAttrs = old->getAttributes();
+    llvm::SmallVector<llvm::AttributeSet, 8> paramAttrs;
+    for (unsigned index : info.KeptParams) {
+      paramAttrs.push_back(oldAttrs.getParamAttrs(index));
+    }
+    newFunction->setAttributes(llvm::AttributeList::get(
+        module.getContext(), oldAttrs.getFnAttrs(), oldAttrs.getRetAttrs(),
+        paramAttrs));
+    info.New = newFunction;
+    newFunctions[old] = newFunction;
+    summary.Functions += 1;
+    summary.ParamsRemoved += old->arg_size() - info.KeptParams.size();
+    summary.ReturnFieldsRemoved +=
+        returnFieldCount(*old) - info.KeptReturns.size();
+  }
+
+  // 克隆 body。
+  for (MaterializeFunction &info : functions) {
+    FunctionMaterializer materializer(module, result, info, newFunctions,
+                                      keptParamsOf, keptReturnsOf);
+    materializer.run();
+  }
+
+  // 替换旧函数。
+  for (MaterializeFunction &info : functions) {
+    info.Old->replaceAllUsesWith(info.New);
+    info.Old->eraseFromParent();
+  }
+  return summary;
+}
+
 void printNativeInterfacePruning(const NativeInterfacePruningResult &result,
                                  llvm::raw_ostream &os) {
   const NativeInterfacePruningSummary &summary = result.Summary;
