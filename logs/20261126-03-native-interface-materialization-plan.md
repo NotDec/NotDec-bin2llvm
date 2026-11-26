@@ -55,7 +55,8 @@ LLVM 改函数接口确实复杂，但有成熟路子：**CloneFunction/CloneMod
 - **一次物化**：建新函数、按闭包克隆函数体、批量替换旧函数，签名与所有调用点一起改；
 - **删除 8 轮循环**：闭包是不动点，一个 stage 一次分析；
 - **删除默认 pipeline 的第二遍 pruning**：只保留一个 interface-pruning stage；
-- **删除就地 apply 代码路径**（新路径验证通过后）：不长期保留双架构。
+- **S0 就删除就地 apply 代码路径**（`usedDroppedReturns`、8 轮、两遍默认配置一起删）：
+  不保留 fallback，也不保留双架构。
 
 ## 4. 算法
 
@@ -103,6 +104,18 @@ UsefulReturns` 对应，但**不使用 `usedDroppedReturns` 回退**）：
 - 变参函数：固定形参不动，`...` 保留（尾参不参与形参裁剪）；
 - pin / 外部可见函数：签名不变，只物化函数体内部死值。
 
+**为什么变参尾参保留：**
+
+1. 固定形参在签名里有名字/位置，闭包可以按“callee 对应形参是否被 demand”逐个决定；
+   `...` 尾参没有对应形参，callee 通过 `va_list` 动态索引读取，闭包无法把某个尾参和某个
+   使用点对应起来。
+2. `va_list` 的消费可能是间接的：IR 里 `va_start` 看起来没人用，二进制却可能把 `va_list`
+   传给间接调用（预检里 FUN_4f650/245840/2ac740 就是这种情况，合计 838 条读）；裁尾参会改语义。
+3. 所以尾参在物化时原样保留，按 ABI 边界处理（类似外部/间接调用实参）；只有单独的、
+   可证明的规则（`classifyVarArgFunction == unused` 且函数体无间接调用）才允许裁尾参，
+   那是 vararg 专门策略，不混进闭包。
+4. 保留尾参不妨碍固定形参/返回字段的裁剪，也不妨碍闭包的其它决策。
+
 ### 4.4 物化（CloneFunction 式）
 
 **Pass A：建新函数声明。** 按 4.3 给每个函数建新函数（新签名），旧函数先不动。
@@ -112,7 +125,7 @@ UsefulReturns` 对应，但**不使用 `usedDroppedReturns` 回退**）：
 
 - 从根出发做 demand-driven clone：
   - 旧 `Argument` → 新形参；
-  - 旧调用 → 新 callee + 新实参（按新签名）；
+  - 旧调用 → 新 callee + 新实参（按新签名；变参 callee 的 `...` 尾参原样保留）；
   - 保留字段的旧 `extractvalue` → 新 call 结果的新下标；
   - 被裁字段的 extract **不会被 demand**，不会出现在新 body；
   - `ret` 按保留字段的**字段来源**重建（insertvalue 链取插入值，call 结果取新下标，
@@ -146,11 +159,11 @@ UsefulReturns` 对应，但**不使用 `usedDroppedReturns` 回退**）：
 
 | 步骤 | 内容 | 验收 |
 |---|---|---|
-| S0 | 重构骨架：去掉 stage 内 8 轮循环；默认 pipeline 两遍 → 一次；旧就地 apply 暂时作为唯一实现（预期指标暂时变化，不作为回退理由） | 代码结构只剩单 stage；能编译、能跑通 hexx64 |
+| S0 | 重构骨架：删掉 stage 内 8 轮循环、默认 pipeline 的第二遍、以及旧的**就地 apply**（`usedDroppedReturns` 等）；stage 暂时为 no-op 或从默认 pipeline 移除。不留 fallback，预期指标暂时变化，不作为回退理由 | 代码里不再有就地 apply/8 轮/双份 stage；能编译；hexx64 能跑通（此阶段允许读数变差） |
 | S1 | 闭包分析（只读）：暴露 keptParams/keptReturns/UsefulValues，确认与根集合一致；不改 IR | 单测 + hexx64 上打印统计；pinned/vararg 行为可解释 |
 | S2 | 物化器：新函数、demand-driven clone、批量替换；先不删旧 apply | 单测覆盖 pinned、vararg、aggregate ret、phi、store/call 副作用、间接调用；verify |
 | S3 | 接入单 stage，改用物化器；hexx64 跑通并抽查关键函数（FUN_2a21b0、FUN_49350 等） | IR verify；接口与闭包一致；ctest / fortune |
-| S4 | 删除旧就地 apply 代码、配置开关和 rounds 常量；metrics/文档更新（audit 保留） | 代码里不再有 `usedDroppedReturns`；ctest / fortune |
+| S4 | 清理配置开关/常量/文档；metrics/audit 更新（旧就地 apply 已在 S0 删除） | 代码里不再有 `usedDroppedReturns`；ctest / fortune |
 | S5 | 收尾：记录方向、限制、后续项 | plan 末尾追加实现与结论 |
 
 每一步单独提交；测量只作观察记录，不作为“必须降低多少读点”的目标。语义正确优先。
@@ -172,15 +185,15 @@ UsefulReturns` 对应，但**不使用 `usedDroppedReturns` 回退**）：
 - **aggregate/phi 的字段映射**：ret 逐字段来源、phi 逐 incoming 映射；
 - **metadata/debug/属性**：替换函数时重映射，保证后续 pass 的判据不丢；
 - **性能/内存**：克隆整模块可能比就地 apply 慢；先保证正确，再优化；
-- **开发期回退**：S0–S3 期间旧 apply 可以作为临时 fallback 便于定位，但 S4 必须删除，
-  不保留长期双架构；任何语义回归回退对应提交并记录。
+- **不回退到旧 apply**：S0 就删除就地 apply，开发期出现语义问题用新路径的提交回退/修正，
+  不重新引入 `usedDroppedReturns` 或双架构；任何语义回归回退对应提交并记录。
 
 ## 8. 先讨论的点（动手前确认）
 
-1. 单 stage 放 final-cleanup 之后是否认可（不再保留两遍、不为此做大量 A/B）；
-2. 闭包根集合是否就按 4.1；是否还要把“地址被取函数的所有返回字段”列入根；
-3. 变参函数的接口策略：固定形参不动、返回字段可裁、尾参保留，是否认可；
-4. 开发期是否允许保留旧 apply 作为临时 fallback（S4 删除），还是从 S0 就直接删掉。
+1. 单 stage 放 final-cleanup 之后：已确认（A）；
+2. 闭包根集合按 4.1：已确认（A）；
+3. 变参策略：固定形参不动、返回字段可裁、尾参保留（原因见 4.3）；**待确认**；
+4. 旧 apply 删除时机：已确认 **S0 直接删除**（B），不保留 fallback。
 
 ## 9. 记录方式
 
