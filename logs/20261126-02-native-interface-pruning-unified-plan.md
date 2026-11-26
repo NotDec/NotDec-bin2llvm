@@ -59,12 +59,12 @@ erase-dead-helpers       ← 删死 helper 声明、兜底 poison
 - G2 变参返回字段裁剪：释放 `isVarArg()` 对返回字段的限制（固定形参仍禁删）。
 - G3 变参尾参裁剪：按 callee 的 `va_list` 消费状态，删掉“传了但 callee 读不到”的尾部实参。
 - G4 无观察者通道删除：用 G1 的结论收紧 `usedDroppedReturns`，删无观察者的值链/通道。
-- G5 单遍收敛：先保留两遍换分析；再做实验 A（删第一遍）/ B（物化提前），取不回归者。
+- G5 单遍收敛：先保留两遍换分析；再做实验 A（删第一遍）/ B（生成提前），取不回归者。
 - G6 最终报告：工具层输出每条残留读的源头（真 sink / 无观察者）+ metrics。
 
 **非目标**
 
-- 不改寄存器值表示准则（载体 > 寄存器读 > unknown；不用 poison/undef 表示未知）。
+- 不改寄存器值表示准则（接口值 > 寄存器读 > unknown；不用 poison/undef 表示未知）。
 - 不改 ABI 边界策略（unknown external / indirect 后的非 ABI post-state 仍是边界）。
 - 不做 value-level 激进 DCE；删除必须走 channel/实参裁剪。
 - `final-cleanup` 的 lowering 语义不动，只讨论它相对 pruning 的位置。
@@ -138,12 +138,12 @@ std::map<const llvm::CallBase*, std::vector<unsigned>> RemovableVarArgArgs;
 
 ### 3.4 单遍收敛
 
-两遍存在的原因是 `final-cleanup` 在中间**物化** IR（placeholder→读、lower helper、poison）。
+两遍存在的原因是 `final-cleanup` 在中间**生成** IR（placeholder→读、lower helper、poison）。
 候选：
 
 - **A（先试）**：删掉第一遍 `interface-pruning`，只保留 `final-cleanup` 之后那遍。
   改动小，能直接量“少一遍”的代价；风险是 final-cleanup 在未裁剪接口上工作，中间态更大。
-- **B**：把物化三步（lowerValueRangeHelpers、replaceResidualClobberPlaceholders、
+- **B**：把三步生成（lowerValueRangeHelpers、replaceResidualClobberPlaceholders、
   replacePoison*）拆到 pruning 之前，pruning 只跑一遍 + 末尾 DCE。更干净，但要拆
   `final-cleanup`。
 
@@ -223,7 +223,7 @@ hexx64（stage0 快照重跑，同一配置）：
 |---|---:|---:|
 | local register reads | 4,680 | **4,656**（−24） |
 | boundary reads | 448 | 448 |
-| 物化读合计 | 5,128 | **5,104** |
+| IR 寄存器读合计 | 5,128 | **5,104** |
 | 残留占位 | 241 | 241 |
 | unknown | 21 | 21 |
 | return_fields_removed（两遍合计） | 3,410 + 85 | 3,445 + 87 |
@@ -254,7 +254,7 @@ hexx64（stage0 快照重跑，同一配置）：
 ### 2026-11-26 S1：统一读源头分析（只读，已提交 ce136f7）
 
 - 新增 `RegisterReadProvenanceAnalysis`（`include/.../RegisterReadProvenance.h` +
-  `lib/passes/register/RegisterReadProvenance.cpp`）：枚举物化读/`partial_read`/残留
+  `lib/passes/register/RegisterReadProvenance.cpp`）：枚举IR 寄存器读/`partial_read`/残留
   `summary_clobber` 占位，按 `(value, field)` 建可达子图，用单调 worklist 求每个节点能到达的
   终点位集（外部/间接/变参/ABI 返回/store/控制流/地址/intrinsic/无直接调用者/unknown）。
   环由 worklist 收敛处理，不再做“在栈切割 + 不缓存”，因此不会指数级重扫。
@@ -362,7 +362,7 @@ hexx64（stage0 快照，同一配置）：
 | local reads | 4,656 | **4,433**（−223） |
 | boundary reads | 448 | 448 |
 | 残留占位 | 241 | **214**（−27） |
-| 物化读合计 | 5,104 | **4,881** |
+| IR 寄存器读合计 | 5,104 | **4,881** |
 | 读点合计 | 5,345 | **5,095**（−250） |
 | unknown | 21 | 21 |
 | vararg_tails_removed | — | 173 |

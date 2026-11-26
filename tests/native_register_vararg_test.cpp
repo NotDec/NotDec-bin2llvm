@@ -1607,7 +1607,7 @@ bool testManualVaArgDiamondBecomesVaArgInstruction() {
 // 变参槽里"依赖 unknown 占位"的实参：默认走 vararg_unknown → poison（外部
 // callee 的既定表示）；打开 UnprovenVarArgBareRead 后改成调用点寄存器读
 // （partial_read / load @REG）：保留寄存器/位段/位置，也不毒化。寄存器值
-// 表示准则：载体 > 寄存器读 > unknown。
+// 表示准则：接口值 > 寄存器读 > unknown。
 bool testUnprovenVarArgSlotUsesBareRead() {
   llvm::LLVMContext context;
   llvm::Module module("summary-ssa-unproven-vararg-bare-read", context);

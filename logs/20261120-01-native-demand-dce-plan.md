@@ -198,7 +198,7 @@ ReadEntryMask/EntryDemandMask 注释。
 - 单测 `testRegisterValueDceClearsDeadWriteAndPrunesChain`。
 
 理由：把“观察位为 0 的写”的**值换成常量 0** 是在凭空造值，和
-`Arch2.md` 的表示准则冲突（寄存器值未知只能落载体/寄存器读/`notdec.unknown`，不能用常量
+`Arch2.md` 的表示准则冲突（寄存器值未知只能落接口值/寄存器读/`notdec.unknown`，不能用常量
 或 undef/poison 冒充）。观察位本身是“签名要不要这几位”的输入，不是“这个值可以删”的
 证明；即使要删，也只能删整条不可观察的链，不能留下一个“值 = 0”的假写。
 

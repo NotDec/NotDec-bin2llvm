@@ -202,9 +202,9 @@ ELF 机器码
 
 寄存器消除中，寄存器读（`load @REG` / `notdec.partial_read`）与 `notdec.unknown.*` 都应尽量减少；在尚未完全消除时，遵循三条硬性准则：
 
-1. **值来源优先级：载体 > 寄存器读 > `notdec.unknown`**
-   - **载体**（入口形参 / 返回槽 / 调用点实参）是正常数据流；
-   - **寄存器读**保留了"哪个寄存器、哪几位、在何处读取"，后续阶段仍可将其提升为载体；
+1. **值来源优先级：接口值 > 寄存器读 > `notdec.unknown`**
+   - **接口值**（入口形参 / 返回槽 / 调用点实参）是正常数据流；
+   - **寄存器读**保留了"哪个寄存器、哪几位、在何处读取"，后续阶段仍可将其提升为接口值；
    - **`notdec.unknown.*`** 彻底丢失来源身份，只能依赖 `!notdec.unknown.source` 人工排查。
    - 因此未知的寄存器值宁可先退化为寄存器读，也不要过早落成 unknown；终态目标是两者都不出现（寄存器读仅允许留在接口不可改边界和不透明调用出口）。
 
@@ -214,7 +214,7 @@ ELF 机器码
 3. **边界两侧的位必须闭合（双向Demand）**
    - **返回侧收窄**：返回槽只覆盖 `ExitDemand ∩ MayNonEntry`；callee 从未改写过的位直接由调用者调用前值保留，不塞入返回槽。
    - **入口侧闭合**：返回槽中"某些路径上仍为入口值"的位（`ReturnEntryMask = ExitDemand ∩ MayEntry ∩ MayNonEntry`）必须并入入口形参（`paramMask = ReadEntryMask | ReturnEntryMask`），否则函数体在未写路径上只能寄存器读（适用于接口可改的内部通用寄存器；浮点返回与变参函数暂不扩展）。
-   - **调用点侧闭合**：若只扩入口形参而不要求调用点提供对应位，会把函数内寄存器读转嫁成调用点 unknown。因此在 `applyBackwardCallDemand` 中同步将 callee 入口需要的位（`ReadEntry | (ReturnEntryMask ∩ live)`）加回调用点的 live Demand；跨函数Demand 传播也随之成为**双向单调 worklist 不动点**（caller → callee 传 `ExitDemand`，callee → caller 传入口/透传Demand），保证载体在调用边界两侧闭合。
+   - **调用点侧闭合**：若只扩入口形参而不要求调用点提供对应位，会把函数内寄存器读转嫁成调用点 unknown。因此在 `applyBackwardCallDemand` 中同步将 callee 入口需要的位（`ReadEntry | (ReturnEntryMask ∩ live)`）加回调用点的 live Demand；跨函数Demand 传播也随之成为**双向单调 worklist 不动点**（caller → callee 传 `ExitDemand`，callee → caller 传入口/透传Demand），保证接口值在调用边界两侧闭合。
 
 ## 9. 已知边界与押后项
 

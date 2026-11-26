@@ -60,7 +60,7 @@ GCC 出处：`gcc/tree-switch-conversion.cc` 聚跳转表 → `gcc/stmt.cc:expan
     partial_write.i64.i32(@R2, %idx, 0)          ; leal/subl 写回
     %rb   = partial_read.i64.i32(@R2, 0)         ; 提升器写回读
     %zx   = zext i32 %rb to i64
-    store i64 %zx, ptr @R2                       ; x86-64 低 32 位写零扩展的物化
+    store i64 %zx, ptr @R2                       ; x86-64 低 32 位写零扩展的 IR 形态
     ... 之后到 @R2 下一次 >=32 位写之间 ...
 
 **安全条件（全部成立才改）**
@@ -68,7 +68,7 @@ GCC 出处：`gcc/tree-switch-conversion.cc` 聚跳转表 → `gcc/stmt.cc:expan
 1. `%wide` 只有这一个 user；`%idx` 只有这次写一个 user；
 2. 写回读只在 zext 里用，zext 只在整存里用；
 3. 从整存之后沿 CFG 到 @R2 下一次 >=32 位写（或整存）之间：@R2 的每次读都必须是 8 位读；
-   出现更宽的读（标志位物化）、真实 call（callee 可能把该寄存器当参数读走）、或走到
+   出现更宽的读（标志位生成）、真实 call（callee 可能把该寄存器当参数读走）、或走到
    `ret`（值逃逸到调用者）都整体跳过；
 4. 区间内至少见到一次"8 位读喂给常量比较"（GCC 的 `cmpb` 范围检查），确保命中的是
    switch 跳转表这条编译器形态。
@@ -89,7 +89,7 @@ GCC 出处：`gcc/tree-switch-conversion.cc` 聚跳转表 → `gcc/stmt.cc:expan
 ## 4. 风险与不做的事
 
 - 风险：收窄判错会静默改值。故只做"整个区间只被字节观察"的强条件，拿不准就跳过；
-- 不做：标志位物化那种真读 32 位（`icmp eq 0`）的收窄；不引入新 metadata；
+- 不做：标志位生成那种真读 32 位（`icmp eq 0`）的收窄；不引入新 metadata；
 - 不碰 summary 侧判据（本轮只做 pre-summary 收窄）。
 
 
@@ -103,7 +103,7 @@ GCC 出处：`gcc/tree-switch-conversion.cc` 聚跳转表 → `gcc/stmt.cc:expan
 | `lib/passes/summary/NativeRegisterPeephole.cpp:1186-1196` | `isRegisterGlobalPointer` |
 | 同上 1198-1281 | `byteReadsOnlyUntilNextWrite`：区间检查（只准 8 位读；宽读 / 真实 call / ret 逃逸就跳过） |
 | 同上 1283-1383 | `narrowByteObservedWideRead`：匹配 + 改写（`partial_read.i32` → `i8` + `zext`） |
-| 同上 1387-1490 | `isArithmeticFlagGlobal` / `flagValueIsRead` / `isRemovableFlagChainNode` / `eraseDeadFlagValue`：死标志位物化消除 |
+| 同上 1387-1490 | `isArithmeticFlagGlobal` / `flagValueIsRead` / `isRemovableFlagChainNode` / `eraseDeadFlagValue`：死标志位生成消除 |
 | 同上 1495-1545 | driver：先死标志位（反复扫到不动，最多 4 轮）→ `rewriteLoad` → 字节值宽读收窄 |
 | `tests/native_register_summary_ssa_test.cpp:10790-10930` | 字节值收窄 1 正例 + 4 反例；死标志位 1 正例 + 1 反例；13676 起注册 |
 | 本文件 | plan + 记录 |
@@ -145,13 +145,13 @@ GCC 出处：`gcc/tree-switch-conversion.cc` 聚跳转表 → `gcc/stmt.cc:expan
 - `buffer_free` 的 RDX `entry_demand`/`exit_demand` 消失，签名从 HEAD 的
   `{ i56, i24, i24 }` 变成 `{ i56, i24 }`（少了 RDX 那一路）。
 
-也就是 §1 里那条"最开始的额外返回值"（RDX/i24）确实被摘掉了，来源正是死标志位物化：
+也就是 §1 里那条"最开始的额外返回值"（RDX/i24）确实被摘掉了，来源正是死标志位生成：
 
     块 bb_16817（机器码 0x16817，configfile.c 的 --t->in_key）：
       movb 0x19(%rbx), %dl      ; 只写低字节
       decl %edx                 ; 32 位读；结果只写回 DL
       movb %dl, 0x19(%rbx)
-    提升器给这条 decl 发了 5 条 32 位读（OF/SF/ZF/PF 物化 + 取值），MayEntry=[8,64) 时
+    提升器给这条 decl 发了 5 条 32 位读（OF/SF/ZF/PF 标志位生成 + 取值），MayEntry=[8,64) 时
     每条都贡献 bit[8,32)。机器码后续（movq/movb/movl/call）根本不读这些标志 → 4 条是死的，
     删掉之后剩下的取值读被字节值收窄规则吃掉，这个函数的 RDX 入口读就没了。
 
@@ -163,7 +163,7 @@ GCC 出处：`gcc/tree-switch-conversion.cc` 聚跳转表 → `gcc/stmt.cc:expan
   说明这两条链的源头不是死标志位；
 - 抽查 RSI 链的叶子（configparser）：`%ESI3241 = partial_read.i32(@RSI,0)` 紧跟
   `partial_write.i32(@RBX, %ESI3241, 0)`，是一条**32 位寄存器搬移**（`mov ebx, esi`），
-  不是标志位物化，也不在"只被低字节观察"的形态里；
+  不是标志位生成，也不在"只被低字节观察"的形态里；
 - 这类读之所以记成入口读，是因为寄存器 global 的 may 分析在路径合并后认为"这些位可能还是
   入口值"（真实路径上它们通常由更早的计算定义过）。形态匹配解决不了这一类，要动的是判据本身。
 
@@ -286,12 +286,12 @@ ABI 返回值必须保守产生）→ 找到 push 进去的值 = 入口 RCX → 
 
 也就是两个判断打架：一边说"这是编译器随手压的垃圾，不算读"，另一边说"这个垃圾顺着
 返回值流出去了，得给它一个值"。事实层面它就是入口的 RCX，按表示准则
-（载体 > 寄存器读 > unknown）应该给寄存器读，而不是 unknown。
+（接口值 > 寄存器读 > unknown）应该给寄存器读，而不是 unknown。
 
 ### 8.2 改动
 
 `NativeRegisterSummarySSA.cpp` 的 `entryRangeInput`：闸门拒绝时不再返回 nullptr
-（那会让 phi 兜底物化成 unknown），而是继续走下面的寄存器读路径（`entryRegisterLoad` /
+（那会让 phi 兜底生成 unknown），而是继续走下面的寄存器读路径（`entryRegisterLoad` /
 `entryPartialRead`），只记一个新计数 `EntryRangeRejectedReads`。"不向调用点要这几位、
 不建形参"这个需求侧决定保持不变。两处相关注释同步（1912、3173 附近）。
 
@@ -310,6 +310,6 @@ ABI 返回值必须保守产生）→ 找到 push 进去的值 = 入口 RCX → 
 
 `ctest` 12/12；lighttpd 产物 `llvm-as` + `opt -passes=verify` OK。
 
-单测更新了 5 个断言：它们原本用"不残留 partial_read"当作"值已经被载体收掉"的代理，
+单测更新了 5 个断言：它们原本用"不残留 partial_read"当作"值已经由接口值承载"的代理，
 现在改成断言真正关心的结果——原读（特定 offset）被折算掉、没被写过的位保留成入口寄存器读
 （x87 那条改成"最多一次 @ST1 读"）。

@@ -20,7 +20,7 @@ Ghidra 在 prototype recovery 前会先通过 action pipeline 做一批表达式
   - `ActionPrototypeTypes::apply(...)`：在规整后的数据流上推动 prototype 类型恢复。
   - `ActionActiveParam::apply(...)`、`ActionReturnRecovery::apply(...)`：依赖前面规整后的 varnode/use 信息筛选参数和返回值 trial。
 - `/sn640/ghidra/Ghidra/Features/Decompiler/src/decompile/cpp/funcdata.hh`
-  - `Funcdata`：保存函数级 P-Code、Varnode、prototype 状态，是 action pipeline 的共享载体。
+  - `Funcdata`：保存函数级 P-Code、Varnode、prototype 状态，是 action pipeline 的共享数据结构。
 - `/sn640/ghidra/Ghidra/Features/Decompiler/src/decompile/cpp/fspec.hh`
   - `ParamActive` / `ParamTrial`：保存经过 action pipeline 后筛出的 storage trial。
 

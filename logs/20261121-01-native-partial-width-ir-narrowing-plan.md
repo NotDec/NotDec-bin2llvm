@@ -48,7 +48,7 @@
    "高 24 位保留旧值"确实需要"这些位没人读"的证明。但有一个**更安全且等价**的形态：
    保持声明宽度、只把**写入值**的未观察位换成 0（`trunc`+`zext` 胶水）——定义范围不变，
    不存在"旧值没人读"的问题，只需"这些位没人观察"。而且 hexx64 上 **98.3% 的
-   `partial_write.i64.i32` 是零扩展物化**（写 32 位 → 回读 → `zext` → 整寄存器 store），
+   `partial_write.i64.i32` 是零扩展链**（写 32 位 → 回读 → `zext` → 整寄存器 store），
    先把这条冗余消掉，写侧窄化就退化成全宽 store 上的**值层窄化**（同样没有旧值问题）。
    所以拆分的思路可以用在剩下的少数"真部分写"上，不必一上来就做。
 4. **推荐位置**：分两层——
@@ -128,7 +128,7 @@ runTopDownDemand (RegisterSummaryRewrite.cpp:313)
      返回被观察到的最高位；遇到**未知调用 / return / 整寄存器 load** 一律放弃（保守）；
    - `collectNarrowableReads`（`:271-362`）：从写入值反向走，按"低 K 位必须正确"传播；
    - `narrowObservedReads`（`:364-489`）：只认"`partial_write.iW` → 回读 → `zext` → 整存"
-     这个零扩展物化形态，命中就按观察宽度窄化链上的读（`partial_read.iW → i{needed} + zext`）。
+     这个零扩展的 IR 形态，命中就按观察宽度窄化链上的读（`partial_read.iW → i{needed} + zext`）。
 3. **rewrite pass 里的值层需求**：`FunctionBuilder::computePartialDemands`
    （`FunctionBuilderCore.cpp:423`）——后向需求，seed 覆盖 ret/实参/非寄存器 load-store
    指针/分支/icmp/fcmp；`rewritePartialWrites`（`:897`）拿它做
@@ -155,7 +155,7 @@ runTopDownDemand (RegisterSummaryRewrite.cpp:313)
 
 口径：hexx64.so + `/tmp/hexx64/hexx64.gtirb`，`--all-confirmed`；"被分析的读"指 summary
 实际看到的 IR（pre-summary peephole / vararg / stack 之后；lifting 产物是 267,624 个
-`partial_read`，死标志位物化那条就删掉了大部分）；临时诊断（已回滚，
+`partial_read`，死标志位生成那条就删掉了大部分）；临时诊断（已回滚，
 复现命令见 §11）：`WIDTHSTATS`（分析内每轮结束统计）、`NARROWREASONS`（peephole 失败原因）、
 `NOTDEC_NOSEED`（强制 `observedWrites=nullptr`）。
 
@@ -165,9 +165,9 @@ runTopDownDemand (RegisterSummaryRewrite.cpp:313)
 |---|---|
 | `partial_read` 调用 | 267,624（`i64.i32` 177,159；`i64.i8` 86,255；`i64.i16` 2,330；ZMM `i512.i128` 1,773；其余 98）|
 | `partial_write` 调用 | 64,251（`i64.i32` 59,343；`i64.i8` 3,329；`i64.i16` 34；`i512.i128` 1,438；`i512.i64` 90；其余 17）|
-| `partial_write.i64.i32` 中"写→回读→zext→整存"物化 | **58,321 / 59,342 = 98.3%** |
+| `partial_write.i64.i32` 中"写→回读→zext→整存"IR 形态 | **58,321 / 59,342 = 98.3%** |
 
-最后一行是这轮最重要的形态发现：x86-64 的 32 位写零扩展是 **p-code 显式物化**的
+最后一行是这轮最重要的形态发现：x86-64 的 32 位写零扩展是 **p-code 显式生成**的
 （`R8D = v; R8 = INT_ZEXT(R8D)`，见 `notdec-native-pcode` 的 p-code），lowering 把它落成
 4 条指令：`partial_write.i32` → `partial_read.i32` → `zext` → `store i64`。其中
 `partial_write` 在 98.3% 的站点上被紧接着的整存**完全覆盖**（中间没有观察者，
@@ -207,7 +207,7 @@ fortune（17 函数）：读 793 → 候选 60（`32→8` 46）；写 2,140 → 
 | ├ 整寄存器 load | 4,286 | |
 | └ 寄存器以别的形式参与运算 | 5 | |
 | 观察宽度 == 写宽度（没什么可窄）| 9,599 | |
-| 物化形态不匹配（回读/zext/整存）| 4,686 | |
+| IR 形态不匹配（回读/zext/整存）| 4,686 | |
 | 没有受支持的宽度（只认 8/16/32）| 1,917 | |
 | 观察宽度 = 0 | 1,781 | |
 | 链外还有使用者 | 24 | |
@@ -351,7 +351,7 @@ fortune 同口径：364 候选 / 4 成功，360 失败里 268 是观察窗口失
   精确，代价是 IR 变多。
 - 建议：**第一版不做 C**，等 B/B' 的 liveness 审计过了、确有非前缀收益时再上。
 
-### E. 零扩展物化消冗余（前置优化，不改变语义）
+### E. 零扩展链消冗余（前置优化，不改变语义）
 
 匹配（与 `narrowObservedReads` 同一形态，`NativeRegisterPreSummaryPeephole.cpp:364`）：
 
@@ -480,11 +480,11 @@ if (Options.NarrowPartialAccesses) {
 ## 9. 分阶段路线
 
 - **P0（已完成，本文档）**：定位 + 量化 + 位置结论。
-- **P1 零扩展物化消冗余（E）**：`NativeRegisterPreSummaryPeephole` 加一个 matcher，
+- **P1 零扩展链消冗余（E）**：`NativeRegisterPreSummaryPeephole` 加一个 matcher，
   删 `partial_write` + 回读，`store i64 zext(v)`。验证：指令数/IR 大小应明显下降，
   unknown 不增；`isX64Low32GprWrite` 的触发次数应显著下降（可加计数）。
 - **P2 局部读窄化收敛（A 的局部形态）**：把 `narrowObservedReads` 的宽度口径统一到
-  8/16/32/64，放宽"只认零扩展物化"（对 `and`/`trunc`/比较链也走值需求），
+  8/16/32/64，放宽"只认零扩展链"（对 `and`/`trunc`/比较链也走值需求），
   但**跨调用/出口仍保守放弃**。验证：`byte_index_rewrites` 提升，unknown 不增。
 - **P3 demand 去 seed（B' 的判据先用现成掩码）**：把窄化循环接进 `Analyzer::run`
   （`NarrowPartialAccesses`），先用现有 `valueDemands`/`observedWrites` 做 A+B'，
@@ -548,7 +548,7 @@ build/bin/notdec-native-llvm /path/to/pre-re.ll --all-confirmed \
   读窄化的唯一来源。
 - 因此这个 pass **要和寄存器分析结合**（放在需求定点之后、IR 重写 + 重跑分析），
   不能"整个分析之前一把梭"；分析之前的局部版本继续保留，作为便宜的快路径。
-- 写侧的"旧值"问题有解：先做零扩展物化消冗余（98.3% 的 32 位写会变成全宽 store），
+- 写侧的"旧值"问题有解：先做零扩展链消冗余（98.3% 的 32 位写会变成全宽 store），
   剩下的用"保持声明宽度、窄化写入值"（B'）绕开定义范围变化；真改宽度的 B 和拆分 C
   等 liveness 审计通过再上。
 - 下一步实现顺序：P1（E，独立收益、低风险）→ P2（局部读窄化收敛）→ P3（把窄化循环
@@ -624,7 +624,7 @@ unknown（死占位，还把 unknown 计数抬高）。现在先沿线性 insert
 fortune：19/19 用例继续通过（unknown 0）。
 
 
-# 实现记录：P1 零扩展物化消冗余（E）——实测后暂缓
+# 实现记录：P1 零扩展链消冗余（E）——实测后暂缓
 
 ## 做了什么
 
@@ -661,13 +661,13 @@ hexx64 触发 57,725 次 / 59,343 个 32 位写（和形态统计的 98.3% 一�
 ## 结论：暂缓，原因不是形态识别而是需求/下毒机器
 
 完全消冗余会把"低半段已被 partial_write 定义"这个 range 边界去掉，改成一次全宽
-store。之后个别函数（hexx64 `FUN_5ae00` 一类"CF → 另一个寄存器物化"的链）在
+store。之后个别函数（hexx64 `FUN_5ae00` 一类"CF → 另一个寄存器"的生成链）在
 `rewritePartialWrites` 的 `rewriteUndemandedRegisterStoreOperands` 里被判成
 "零需求"并下毒（`!notdec.register.summary_ssa.zero_demand_operand`，`original_opcode=icmp`），
 真实计算链断掉，最后以 `poison_range_extract_source` 的形式变成 unknown。
 
 - 用 `residue_removal=false` 的 stage dump 定位到：`%12 = zext i1 poison
-  (!zero_demand_operand)`，被下毒的是 CF 物化链上的 `icmp`；
+  (!zero_demand_operand)`，被下毒的是 CF 标志位链上的 `icmp`；
 - 根因在 `FunctionBuilder::computePartialDemands` 的需求种子：寄存器 store 的写入值
   不直接 seed，只依赖"下游纯值链"回传需求。回读转发版保留了 partial_write，链形状
   不变，所以只有 +2（来自个别返回绑定），完全消冗余则放大到 +46。
@@ -689,7 +689,7 @@ P3 之后可直接复用）。
   1. `runBottomUp()`；
   2. `UseValueDemandLayer=true` 跑一遍带值层的 demand（沿用原来的两层定点，只是
      现在它的产物是**宽度计划** `WidthPlans`，不再是最终 facts）；
-  3. `applyPartialWidthNarrowing()` 把计划物化进 IR：
+  3. `applyPartialWidthNarrowing()` 把计划生成到 IR：
      - 读：`partial_read.iFULL.iW(@G, off)` → `partial_read.iFULL.iK(@G, off)` +
        `zext`（K = 需求位宽向上取到 8/16/32/64，且 K < W）；
      - 写：`partial_write.iFULL.iW(@G, v, off)` / 整寄存器 `store v` → 写值换成
@@ -818,7 +818,7 @@ unknown 的**细分原因**把两件事分开了：
 ① 读窄化支持"非低位区间"（需求 [8,32) 时生成 `partial_read(G, off+8, 24)` + shl），
    这样调用点对 R8[8,32) 的读会保留，返回槽不会消失；
 ② 让 mixed 效果的 post-call 值退化成寄存器读而不是 unknown（符合仓库的值表示准则
-   "载体 > 寄存器读 > unknown"，但要单独评估语义）。
+   "接口值 > 寄存器读 > unknown"，但要单独评估语义）。
 
 ### 试过但否掉：读窄化支持"非低位区间"
 
@@ -888,7 +888,7 @@ unknown 511 → 331（−180）    clobber 占位 8549 → 10122（+1573）   �
 即 176 个 `poison_call_argument` 全部来自"变参实参依赖 mixed-effect unknown →
 `shouldPoisonUnprovenVarArg` 拒绝 → `vararg_unknown` → poison → unknown"。
 用 clobber 占位换掉是 1:8.7 的坏交易（unknown −180 / clobber +1573），**否掉**。
-按仓库的值表示准则（载体 > 寄存器读 > unknown），更合适的候选是"mixed 效果的调用后值落成
+按仓库的值表示准则（接口值 > 寄存器读 > unknown），更合适的候选是"mixed 效果的调用后值落成
 寄存器读"，但它会改变默认的调用效果表示、影响变参类型恢复，需要单独立项评估。
 
 ## §8.3 审计必须先修的一条：地址链满宽（影响已打开默认的窄化）
@@ -1073,7 +1073,7 @@ read_entry 位总量 7,744 → 5,360（−31%）、exit_demand 5,782 → 5,144�
 ## 上一轮 E 失败的根因（这次修掉了）
 
 `computePartialDemands`（FunctionBuilder 的值需求）**不给寄存器写的值 seed**：寄存器写的
-消费者是"之后读这个寄存器的地方"，不在值图上。E 把零扩展物化消掉之后，`store zext(v)`
+消费者是"之后读这个寄存器的地方"，不在值图上。E 把零扩展链消掉之后，`store zext(v)`
 的值就没有任何值图后继了 → 被 `rewriteUndemandedRegisterStoreOperands` 判零需求、
 下毒 → 后续寄存器读解析到 poison → `poison_range_extract_source` unknown。
 
@@ -1263,7 +1263,7 @@ metadata、旧 load 被摘掉），因此在干净 HEAD 上就是红的。之前
 `vararg_unknown → poison → unknown` 的往返只为了给"依赖 unknown 占位的变参槽"
 一个占位。这里换成**调用点寄存器读**：`load @REG` / `partial_read.i64.iN(@REG, 0)`
 （`!notdec.register.summary_ssa.vararg_read` 标记），保留寄存器/位段/位置，
-既不毒化也不丢信息（寄存器值表示准则：载体 > 寄存器读 > unknown）。
+既不毒化也不丢信息（寄存器值表示准则：接口值 > 寄存器读 > unknown）。
 
 配套的关键一点：`collectAccesses` 跳过带 `vararg_read` 标记的读——它是**既定
 表示**，不是待解析的缺口。不跳过的话，清理遍会把它解析回上一个调用点的
@@ -1300,13 +1300,13 @@ operand，宽用继续用整读；全部使用者都是掩码时才删整读。
 §9.1 的教训是"别在 builder 里换调用边界的表示"，但**重写之后还活着的**
 `summary_clobber` 占位是另一回事：它声称"这是某调用返回槽的值、重写会来解析"，
 重写后还活着说明这个调用根本没有通道（或解析失败）——兑现不了的承诺。按 §8
-（Arch2.md）的优先级"载体 > 寄存器读 > 占位"，把它就地换成同（寄存器, 位段）的寄存器读。
+（Arch2.md）的优先级"接口值 > 寄存器读 > 占位"，把它就地换成同（寄存器, 位段）的寄存器读。
 
 实现放在 `NativeRegisterFinalCleanup`（新增
 `replaceResidualClobberPlaceholders`），不是 builder：
 
 - builder 阶段的占位是**证据**（`addDemandedExternalReturns` 靠"调用后状态被读"
-  给未知外部补返回槽），也是重写时可能被解析成真值的载体；
+  给未知外部补返回槽），也是重写时可能被解析成真值的接口值；
 - 只有重写之后仍被使用的占位才是残留，这时它所在的位置（调用点后）就是"读这一刻
   的寄存器"的正确位置；
 - 没人用的占位留给已有的死 helper 清扫，不制造新的死读。

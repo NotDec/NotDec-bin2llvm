@@ -462,7 +462,7 @@ unknown（reason=`call_effect_mixed`），于是变成 poison。
 `FUN_428d0` / `FUN_23a0d`）出口的 RDX。这些 callee 把 RDX 当第 3 个参数读、又只在
 部分路径写它 → summary 的出口 provenance 是 Mixed（`MayEntry && MayNonEntry`）。按位 SSA 的
 调用点分派里只有 `Clobber`/`ReturnValue` 才生成"调用后状态"占位（`callRangeValue`），
-Mixed 走的是 `markBlockRangeUnknown`：直接判丢，后面物化成不可替换的
+Mixed 走的是 `markBlockRangeUnknown`：直接判丢，后面生成不可替换的
 `notdec.unknown`（`NativeRegisterSummarySSA.cpp` 的 6007 起）。于是签名里明明有 RDX
 返回槽，调用点却拿不到 `extractvalue`，变参规则再把它换成 poison。
 

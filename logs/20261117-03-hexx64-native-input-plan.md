@@ -606,7 +606,7 @@ InstCombine/SimplifyCFG 当死代码删掉了。
   `enqueue(operand(0), fullMaskFor(...))`：condition 决定选哪个值，结果被使用就
   必须完整。
 - `rewriteUndemandedRegisterStoreOperands` 里，`select` 的 condition 子树**保留
-  原样、不按零 demand 下毒**：最坏退化成寄存器读，符合“载体 > 寄存器读 > unknown”。
+  原样、不按零 demand 下毒**：最坏退化成寄存器读，符合“接口值 > 寄存器读 > unknown”。
 - 新增单测 `testPartialDemandKeepsSelectCondition`（去掉任一修复都会失败：
   “partial demand replaced the select condition with poison”）。
 
@@ -1134,7 +1134,7 @@ walk 跑在签名重写**之前**：此时外部调用的实参还没出现在 `
 `renderPartialWrites` 开头新增 `collectCallArgDependencies()`：用
 `isRecordedCallArgValue` 在函数里找出所有"调用实参记录值"，沿操作数做传递闭包，
 得到"喂给调用实参"的指令集合；walk 里遇到集合内的指令时不下毒它的操作数
-（和 `isRangeHelperSource` 同一思路，实参是最高优先级载体）。
+（和 `isRangeHelperSource` 同一思路，实参是最高优先级的接口值）。
 
 ### 29.4 验证
 
@@ -1220,7 +1220,7 @@ case 值和目标块全部对得上。单元测试 `testNativeIndirectBranchLowe
    重写时还是**间接调用**的调用点（callee 后来才被函数指针提升解析成内部变参
    函数），走的是"外部/间接"路径（那条路径的 poison 是 fortune 零-unknown 门槛
    的既定表示）。已回退。
-2. **纯 clobber 返回槽保留 clobber 载体**（预期 −314 unknown）：
+2. **纯 clobber 返回槽保留 clobber 接口值**（预期 −314 unknown）：
    `notdec.register_elimination.core` / `.stack` 两个单测立刻失败
    （"internal return exposed external clobber helper"）——设计上内部函数返回槽
    不允许把外部 clobber helper 暴露给调用者；fortune 门槛也禁止

@@ -25,7 +25,7 @@
 
 寄存器消除后产物要满足（`AGENTS.md` 硬性准则）：
 
-1. **载体（入口形参 / 返回槽 / 调用点实参） > 寄存器读 > `notdec.unknown`**；
+1. **接口值（入口形参 / 返回槽 / 调用点实参） > 寄存器读 > `notdec.unknown`**；
    禁用 poison/undef/`freeze(poison)`；边界两侧的位要闭合（callee 返回槽里"可能还是
    入口值"的位必须有 callee 入口形参承载；形参要的位必须在每个调用点答得出来）。
 2. 每个函数有统一的"是否遵守 ABI"判定（`!notdec.abi` 标记 + `--abi-for-all-functions`

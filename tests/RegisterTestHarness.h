@@ -1569,7 +1569,7 @@ bool functionReadsRegisterGlobal(const llvm::Function &function,
 enum class ByteIndexShape {
   // 正例：区间内只有 8 位读。
   ByteOnly,
-  // 反例：区间内还有一次 32 位读（标志位物化那种真用途）。
+  // 反例：区间内还有一次 32 位读（标志位生成那种真用途）。
   WideReadInRegion,
   // 反例：区间内有真实 call（callee 可能把该寄存器当参数读走）。
   RealCallInRegion,

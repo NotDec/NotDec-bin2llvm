@@ -1134,7 +1134,7 @@ namespace {
 // 变参槽里"未被证明"的实参：原来走 vararg_unknown → poison → unknown 的往返
 // （内部 callee 再由 final cleanup 兜底成 attributed unknown）。这里优先落成
 // 调用点寄存器读（partial_read / load @REG）：它保留"哪个寄存器、哪几位、在哪"，
-// 既不毒化也不丢信息（寄存器值表示准则：载体 > 寄存器读 > unknown）。栈槽、x87、
+// 既不毒化也不丢信息（寄存器值表示准则：接口值 > 寄存器读 > unknown）。栈槽、x87、
 // 非整数槽做不到寄存器读，回落到原路径。
 llvm::Value *unprovenVarArgBareReadHelper(llvm::Module &module,
                                     llvm::IRBuilder<> &builder,
@@ -1516,7 +1516,7 @@ void rewriteSignatureShapes(
             extractReturnRegister(builder, *shape, *newCall, name);
         if (value == nullptr || value->getType() != helper->getType()) {
           // 解析不出返回值、helper 又已经没人用：它是重写过程中被摘掉的死
-          // helper，不要为它再物化一个 unknown 占位（那会留下没人用的
+          // helper，不要为它再生成一个 unknown 占位（那会留下没人用的
           // notdec.unknown 调用），直接收集删除。
           if (helper->use_empty()) {
             helpersToErase.push_back(helper);

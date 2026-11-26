@@ -2,7 +2,7 @@
 
 ## 背景
 
-fortune 里 `FUN_3470` 已经被 rewrite 成 6 个参数，但函数体入口的 `RSI/RDX/RCX/R8/R9` range 仍被物化成 `notdec.unknown.*`。这不是调用点没传参数，而是 SummarySSA 在旧函数体里读入口 range 时只看 summary facts 的 `MayEntry`，没有看已经确定的函数 shape。
+fortune 里 `FUN_3470` 已经被 rewrite 成 6 个参数，但函数体入口的 `RSI/RDX/RCX/R8/R9` range 仍被生成成 `notdec.unknown.*`。这不是调用点没传参数，而是 SummarySSA 在旧函数体里读入口 range 时只看 summary facts 的 `MayEntry`，没有看已经确定的函数 shape。
 
 当函数先读取入口寄存器、后面又覆盖同一个寄存器时，summary facts 可以出现 `ReadEntry=true` 但 exit `MayEntry=false`。shape 会据此把寄存器加入参数；但 range SSA 入口读取又因为 `MayEntry=false` 拒绝生成 entry range，后续 `allowUnknownSegments` 会把缺段补成 unknown。
 

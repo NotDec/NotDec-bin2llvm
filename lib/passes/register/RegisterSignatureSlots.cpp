@@ -647,7 +647,7 @@ SignatureShape shapeForInternalFunction(
     if (regIt != factsIt->second.Registers.end() && regIt->second.MayNonEntry &&
         regIt->second.ExitDemand) {
       // 返回槽只覆盖"真被写过 且 被需要"的位：从不写的位出口值就等于入口值，
-      // 调用者自己的调用前值就是答案，塞进返回槽只会逼入口给它找载体
+      // 调用者自己的调用前值就是答案，塞进返回槽只会逼入口给它找接口值
       // （Arch2.md 第 13 节）。
       llvm::APInt returnMask = intersectBitMasks(
           {regIt->second.ExitDemandMask, regIt->second.MayNonEntryMask});

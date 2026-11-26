@@ -136,7 +136,7 @@ ST2..ST7 global、无 ST0/ST1 residue）都通过。
 wrk 整体 `load x86_fp80, ptr @ST1` 39 → 30（少 9 条读 global 的搬移读）；
 `load x86_fp80, ptr @ST0` 13 → 16（入口 ST0 值不再作为死代码被删）。新增的 6 行 warning 全部
 是 `ST1 clobber remaining_summary_clobber_value`，对应上面这些调用点：以前读 global，现在显式
-物化成 clobber 值。
+生成 clobber 值。
 
 单测回归验证：把 lib 文件 `git checkout` 回 HEAD 重建后 `native_register_summary_ssa_test`
 退出码 1，报 `x87 window shift read still re-reads the @ST1 global`；恢复修复后退出码 0。

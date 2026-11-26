@@ -7,7 +7,7 @@
 ## 计划
 
 1. 复核当前默认 pipeline 与 2026-11-24 的改动（selective entry param、interface-pruning、metadata）。
-2. 用 hexx64 全量 + stage 快照定位 22,057 条寄存器读的来源，核对"保守建载体"是否按 Arch2 §10 实现。
+2. 用 hexx64 全量 + stage 快照定位 22,057 条寄存器读的来源，核对"保守建接口值"是否按 Arch2 §10 实现。
 3. 检查 F2 清理的判据（useful/fed、类型级删除、两次固定运行）是否成立。
 4. 从零给出接口推断 + 清理的分层方案，并与当前方案对比。
 5. 给出短期修复顺序与验收口径；代码改动另行追加。
@@ -15,9 +15,9 @@
 ## 结论摘要
 
 1. **"保守多建返回槽"只应建在 Demand 上，不能建在 MayNonEntry 上。** 当前默认实现是 demand-driven（`InitializeAllWrittenDemand=false`），这部分是对的；全量 MayNonEntry seed 的失败（23k 寄存器读）不是调参问题，而是把返回 struct 变成大 aggregate 后 useful 分析无法按字段裁剪。
-2. **"保守多建入口形参"在语义上不成立。** 形参不是免费的载体：它把 callee 的一条入口寄存器读变成**每个调用点**各一条读，调用点没有真实来源时还会落成 unknown。正确判据是 **must-feed：所有调用点都有真实来源**，而不是当前 F2 的 may-fed。2026-11-24 的 selective entry-param 实验（842f92b）因此是净回归：hexx64 5,719 → 22,057 条寄存器读，unknown 21 → 6,165，fortune x86_64 回归失败（ctest 19/20）。
+2. **"保守多建入口形参"在语义上不成立。** 形参不是免费的接口值通道：它把 callee 的一条入口寄存器读变成**每个调用点**各一条读，调用点没有真实来源时还会落成 unknown。正确判据是 **must-feed：所有调用点都有真实来源**，而不是当前 F2 的 may-fed。2026-11-24 的 selective entry-param 实验（842f92b）因此是净回归：hexx64 5,719 → 22,057 条寄存器读，unknown 21 → 6,165，fortune x86_64 回归失败（ctest 19/20）。
 3. **F2 的清理判据不是"可观察性"判据，而是"值可达性"判据**，存在四个结构性问题：外部可见函数的全部返回字段都被当 sink（包括我们发明的字段）、aggregate 整块使用不按字段传播、把 DCE 混进 interface pruning、apply 的保守回退与两次固定运行互相矛盾。它只能删掉"局部没人用"的通道，删不掉"自维持接口环"。
-4. **更好的方案是"先建值图、后定接口"**：builder 先产出带符号 Entry/CallResult 节点的 range SSA，再在图上同时解 Demand（返回槽）和 must-feed（入口形参），最后一次物化签名；清理只做 channel 级 dead interface elimination（DAE 式定点）+ 标准 DCE/DSE，不再做 value-level useful/fed。
+4. **更好的方案是"先建值图、后定接口"**：builder 先产出带符号 Entry/CallResult 节点的 range SSA，再在图上同时解 Demand（返回槽）和 must-feed（入口形参），最后一次签名重建；清理只做 channel 级 dead interface elimination（DAE 式定点）+ 标准 DCE/DSE，不再做 value-level useful/fed。
 5. **短期先回退/关掉 selective entry-param 的 clone 双跑**，恢复到 5.7k/21 的基线，再按 must-feed 重做；F2 改为迭代到定点，且对参数区分 keep/demote。
 
 ## 1. 当前实现状态
@@ -77,7 +77,7 @@ ctest：19/20；`notdec.native_llvm.realworld_fortune_x86_64` 失败
 | `004-final-cleanup-after` | **22,742** |
 | `007-erase-dead-helpers-after`（最终） | 22,057 |
 
-即：register-elimination 结束时只有 6,168 条**物化**的寄存器读；F2 第一遍还把它
+即：register-elimination 结束时只有 6,168 条 **IR 寄存器读**；F2 第一遍还把它
 降到 4,500；真正把 18k 条 latent 读兑现的是 `final-cleanup` 的
 `replaceResidualClobberPlaceholders`（`NativeRegisterFinalCleanup.cpp:214`）。
 这些 placeholder 是 selective entry-param 给 callee 加形参后，调用点为形参准备的
@@ -86,7 +86,7 @@ ctest：19/20；`notdec.native_llvm.realworld_fortune_x86_64` 失败
 结论：**F2 分析时看到的 6,168 不是最终成本**。评估入口形参必须把
 "used `summary_clobber` placeholder"计入，或者在 final-cleanup 之后再看指标。
 
-## 2. 前端"保守建载体"逐条检查
+## 2. 前端"保守建接口值"逐条检查
 
 ### 2.1 返回槽：按 Demand 建，不是按 MayNonEntry 建（正确）
 
@@ -154,8 +154,8 @@ runNativeRegisterEliminationImpl(module, options, &discovered, nullptr);
 之前（`NativeRegisterElimination.cpp:347`）。它只改 `ReadEntry`/`ReadEntryMask`：
 
 - 没有把注入位重新算进 `EntryDemandMask` 和调用点 live Demand
-  （`applyBackwardCallDemand` 已经跑完），所以调用点不会因为这次注入而提前
-  物化载体；
+  （`applyBackwardCallDemand` 已经跑完）；这次注入没有回溯影响到调用点 Demand，
+  因此调用点不会为注入位提前生成接口值（入口形参/返回槽/调用点实参）；
 - 没有更新 `!notdec.register.summary.read_entry`，但 `!notdec.register.params`
   会按注入后的 shape 生成。fortune 的 `FUN_3470` 就是 11 个 params / 7 个
   read_entry 的直接证据。
@@ -183,7 +183,7 @@ metadata**，产物里 `read_entry` 与真实签名不一致。
 对返回槽，"是/否"= 保留并让 callee 内部落读，合理。
 对**形参**，"是/否"= 保留一个所有调用点都喂不出来的形参，等价于把 callee 的
 一条读摊到每个调用点。正确动作应该是 **demote**：删掉形参，让 callee 自己读
-寄存器；同时报告"这里本来可以有载体但调用点没有来源"。
+寄存器；同时报告"这里本来可以有接口值但调用点没有来源"。
 
 ## 3. 清理部分的问题
 
@@ -271,7 +271,7 @@ extract 成标量；函数返回只在 `ret` 前 insertvalue。禁止 phi/select
 整个返回 struct。这样每个值的使用天然是字段级的，后续判据不需要"整块使用"
 的保守回退。
 
-**Layer 1：延后接口物化（deferred materialization）**
+**Layer 1：延后接口重建（deferred interface rebuild）**
 
 builder 先建 range SSA，入口/调用后状态用符号节点表示：
 
@@ -288,18 +288,18 @@ CallResult(callee, unit, range) // 调用后状态，尚未决定是返回槽还
   external 返回字段。**
 - **入口形参（must-feed，正向）**：`Entry(f, unit, range)` 若被语义使用，
   且 **每一个调用点** 的对应位都有真实来源（形参、前一个 `Out`、常量、非寄存器
-  内存 load、由这些算出的值），才建 `In(f, unit, range)`；否则物化成 callee
+  内存 load、由这些算出的值），才建 `In(f, unit, range)`；否则生成 callee
   内部的寄存器读。只有一个调用点时打平，优先 callee 内部读（少一层接口）。
 - 递归/互递归 SCC 上做单调定点：返回槽只增，形参只减（从"全部候选"开始，
   逐轮删掉不可 feed 的），有限格必然收敛。
 
 这一步取代了当前的 `clone 双跑 + ExtraEntryDemands 注入`，也不需要 F2 的
-"事后审计"。它把"要不要载体"从**启发式 + 事后修补**变成**图上可判定的性质**。
+"事后审计"。它把"要不要接口值"从**启发式 + 事后修补**变成**图上可判定的性质**。
 
 **Layer 2：边界策略**
 
 - unknown external / indirect 调用后的非 ABI 状态：保持寄存器读。这是信息
-  缺失的边界，不是接口裁剪能解决的；除非引入"opaque post-state 载体"并改变
+  缺失的边界，不是接口裁剪能解决的；除非引入"opaque post-state 接口值"并改变
   语义策略。
 - 外部可见函数：只允许 ABI 通道。address-taken 函数先做地址逃逸分析：地址
   只在模块内使用才允许 internal 约定，否则按 ABI。
@@ -333,7 +333,7 @@ DAE 式删除是局部的、非循环的，适合做常规清理；channel 图�
 | 清理 | value-level useful/fed + 类型删除 | channel 级 DAE 定点 + 标准 DCE/DSE |
 | 迭代 | 硬编码两次 | pass 内迭代到定点 |
 | 外部 post-call | 寄存器读 | 不变（边界策略） |
-| 测量 | 只看物化读 | 计入 used `summary_clobber`，看 final IR |
+| 测量 | 只看IR 寄存器读 | 计入 used `summary_clobber`，看 final IR |
 
 ### 4.3 为什么不选"显式寄存器状态 struct"
 
@@ -416,7 +416,7 @@ aggregate；要拆还是得自己写同样的字段分析。它只是把 channel
 - 在第二次 interface-pruning（final-cleanup 之后）跑 `demoteUnfedRegisterParams`：
   - 从改写后的 IR 做正向 must-feed：常量/内存 load/外部调用结果/外部入口为根；
     内部形参只有所有直接调用点实参都为真实来源时才可用。
-  - 不满足的形参：在 callee entry 物化一条寄存器读，重建函数类型和调用点。
+  - 不满足的形参：在 callee entry 生成一条寄存器读，重建函数类型和调用点。
 - hexx64 结果：`considered=10,815 kept=8,315 rejected=2,496 demoted=2,496
   call_sites=33,896`，最终寄存器读 **7,449**（local 7,060 + boundary 389），
   unknown 21。比基线 5,719 反而 **+1,730**。

@@ -332,7 +332,7 @@ S2 做函数体重建，S3 接回单 stage 后再看真实效果。
   `NativeInterfacePruningConfig` 只剩 `Enable/RemoveReturns/RemoveParams/Report`，
   没有轮数/迭代开关。`RegisterSummaryRewrite.cpp` 里的 `MaxRounds` 是寄存器
   summary 自己的分层循环，和接口裁剪无关，保留。
-- 术语对齐 `Terms.md`：中文统一“函数体重建（body rebuild）”，不再写“物化”；
+- 术语对齐 `Terms.md`：中文统一“函数体重建（body rebuild）”，不再使用被禁用的旧称；
   `NativeInterfacePruning.h` / `InterfacePruning.cpp` / 工具注释 / 本 plan 已替换。
   顺手去掉 header 里重复的 `<set>`。
 - `DEBUG.md` §2.4 改成单 stage 语义：一次 Demand 闭包 + 一次函数体重建、
@@ -424,3 +424,30 @@ S2 做函数体重建，S3 接回单 stage 后再看真实效果。
 - (b) 不做的原因：`ValueMaterializer` 回调里不能递归调用顶层 remap；返回的 clone
   操作数仍是旧值，且回调插入位置可能被当前 remap 循环跳过，仍需额外一轮/多轮
   remap（本质仍是 fixpoint）；它更适合全局值/声明，局部缺失保留显式循环更稳。
+
+### 2026-11-26 术语清理：去掉被禁用的旧称，旧术语改名 `接口值`
+
+用户要求：全仓库不再出现被禁用的旧称；先分清各处指什么，签名重建的改成“签名重建”，
+其他含义先讨论、补进 `Terms.md`，再做替换。
+
+- 本 subproject（排除 `build/`）共 81 处旧称、25 个文件。唯一真正指“签名重建”的是
+  `logs/20261124-02...:20` 的“最后一次…签名”，已改成“最后一次签名重建”。其余是：
+  - 把宽度计划/标志位/零扩展链生成到 IR（约 40 处）；
+  - 把 unknown/寄存器读/实参/常量等具体值生成到 IR（约 25 处）；
+  - 审计/metrics 里的 IR 寄存器读计数（9 处）；
+  - final-cleanup 在中间生成 IR、三步生成、生成提前（3 处）；
+  - `--print-config` 打印具体配置（1 处）；
+  - 原写法“延后接口…”改成“延后接口重建”（1 处）；
+  - 术语规则/记录的自我引用（2 处）。
+- `Terms.md` 新增总目 **IR 生成与接口重建**，分级列出：生成 IR（含宽度计划、
+  标志位/零扩展链、unknown/寄存器读/实参）、IR 寄存器读、签名重建、
+  延后接口重建、接口值；并删掉规则行里的旧称字样。
+- 另一个旧术语全局改名 **接口值**，定义：由入口形参 / 返回槽 / 调用点实参承载的
+  寄存器值；值优先级：接口值 > 寄存器读 > `notdec.unknown`。同时改
+  `AGENTS.md`、`Arch2.md`、`paper/`、本 subproject 的 `logs/` 和代码注释；
+  个别通用用法（Funcdata 的共享容器）改成“共享数据结构”。
+- 验证：本 subproject 全文搜索两个旧词均为 0；代码 diff 只有注释变化
+  （非注释行 0 增删）；`ninja notdec-native-llvm` 通过；ctest 22/23（既有
+  `notdec.register_elimination.stack` 失败）。
+- 外层 `/sn640/NotDec` 的文档（EVM/type inference 等）仍使用这些词，但属于
+  另一套上下文，未纳入本次替换。

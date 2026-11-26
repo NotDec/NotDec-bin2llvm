@@ -34,7 +34,7 @@
    不动点（结构判据：函数体里没有可达的 `ret`）后，同一个改动从 +72 变成 −92。
 3. **对未知外部函数，“非 ABI 输出的寄存器”也可以是返回槽**：跳板把调用者的
    caller-saved 需求（R8-R11 等）转发给目标时，若按 `abi.Outputs` 过滤，这些位会重新
-   变回 unknown（实测 246 → 375）。它们是“调用后该寄存器里有值”的载体，保留更好。
+   变回 unknown（实测 246 → 375）。它们是“调用后该寄存器里有值”的接口值，保留更好。
 
 ## 数据（hexx64，`--all-confirmed`，快照迭代 ~220 s）
 
@@ -64,7 +64,7 @@
 
 `collectFunctionReturnValues` 在"返回槽的值是纯 clobber 图"时原本造
 `notdec.unknown`（reason=`return_binding_uses_clobber_value`）。按表示准则
-（载体 > 寄存器读 > unknown），改成在该返回点读寄存器槽的位段（`load @REG` /
+（接口值 > 寄存器读 > unknown），改成在该返回点读寄存器槽的位段（`load @REG` /
 `notdec.partial_read.iFULL.iW(@REG, off)`，带
 `!notdec.register.summary_ssa.call_effect_read reason=return_binding_clobber`）。
 选项 `return_binding_bare_read` 默认 true，配置键同名。

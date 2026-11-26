@@ -396,7 +396,7 @@ bool FunctionBuilder::rewriteUndemandedRegisterStoreOperands(
         continue;
       }
       // 当前指令位于"喂给调用实参"的依赖闭包里时不能下毒：实参是最高优先级
-      // 的载体，链上任何一段变成 poison 都会让整个实参退化成 unknown
+      // 的接口值，链上任何一段变成 poison 都会让整个实参退化成 unknown
       // （hexx64 里 memmove/memset 的长度参数，见 collectCallArgDependencies）。
       if (CallArgDependencyValues.count(inst) != 0) {
         continue;
@@ -634,7 +634,7 @@ std::map<llvm::Value *, llvm::APInt> FunctionBuilder::computePartialDemands() {
         }
         // 寄存器写的值：它的消费者是"之后读这个寄存器的地方"，不是值图上的
         // 后继。只靠纯值链回传Demand会把"只喂寄存器写"的值判成零Demand并毒化
-        // （零扩展物化消冗余之后，store 的值就没有值图后继了）。这里按满宽
+        // （零扩展链消冗余之后，store 的值就没有值图后继了）。这里按满宽
         // 作为初始观察值，下毒只保留给"值图上真的没人用"的子树。
         initializeObservationRoot(store->getValueOperand());
         continue;

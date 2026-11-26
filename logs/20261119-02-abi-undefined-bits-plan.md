@@ -128,14 +128,14 @@
 ## S3：`call_effect_mixed` / `poison_call_argument` triage
 
 两个桶都查了机制和证据，**结论都不是独立 bug**：一个是调用约定范围的必然代价，
-一个是"缺载体"而不是"值错"，后者需要新特性（不是修 bug）。因此本轮不改代码。
+一个是"缺接口值"而不是"值错"，后者需要新特性（不是修 bug）。因此本轮不改代码。
 
 ### S3.1 `call_effect_mixed`（默认 2 / abi_for_all 59）
 
 - 默认配置的 2 个都在 `FUN_326470 → FUN_2d6a40`：RDI 的上下两个 32 位各一个。
   机制（`callEffect`）：callee 的 RDI 事实是 `MayEntry && MayNonEntry`——某些路径
   保持入口值、某些路径改写；调用点在 RDI 之后要值，但 callee 遵守 ABI 时只有
-  RAX/XMM0 能给返回槽，RDI 拿不到载体 → `call_effect_mixed`。
+  RAX/XMM0 能给返回槽，RDI 拿不到接口值 → `call_effect_mixed`。
 - 这 2 个值确实被用着（喂给 `%RDI.range_summary_ssa` 的 phi），不是死值。
 - abi_for_all 下 2 → 59 的原因：更多函数被强制成"遵守 ABI"，同样的模式被放大，
   不是新 bug。**想消掉只有一条路**：让"非导出"的函数即使标成 external 也允许
@@ -159,8 +159,8 @@
   调用点只写了 RDI/RSI/EAX，RDX/RCX/R8/R9 全是残留值。而 IR 这边给
   `@FUN_cc790(i64, i64, i8, ...)` 传了 7 个实参，第 5/6 个是未知。
 - 机制：这些寄存器的值 = **本函数的入口值**（函数内从没写过），但函数签名里
-  没有它们的载体（`FUN_16afc0(i64 RDI, i64 RSI, i32 RDX)`），于是调用点答不出
-  来 → poison → unknown。所以是"缺载体"，不是"值算错"。
+  没有它们的接口值（`FUN_16afc0(i64 RDI, i64 RSI, i32 RDX)`），于是调用点答不出
+  来 → poison → unknown。所以是"缺接口值"，不是"值算错"。
 - **正确的修法（下一步的特性，不是 bug fix）**：把调用实参槽也当成入口需求
   （现在只有显式 `partial_read`/`load` 才算读），给这些位加入口形参，让透传
   沿调用链上升，最终在导出边界落成 ABI 未定义位（就是本轮新加的类别）。

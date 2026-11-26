@@ -1084,7 +1084,7 @@ void propagateForwarderReturns(
   (void)module;
   (void)units;
   // 不按 "ABI 输出寄存器" 过滤：对未知外部函数而言，"该寄存器是返回值" 等价于
-  // "调用后这个寄存器里有调用者会读的值"，建模成返回槽就是给它一个载体；过滤
+  // "调用后这个寄存器里有调用者会读的值"，建模成返回槽就是给它一个接口值；过滤
   // 掉非 ABI 输出的部分只会把这些位重新变回 unknown（实测 246 -> 375）。
   for (const auto &[forwarder, target] : state.ForwarderTargets) {
     auto forwarderIt = state.Shapes.find(forwarder);

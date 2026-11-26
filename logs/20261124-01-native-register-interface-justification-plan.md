@@ -1,4 +1,4 @@
-# native 寄存器接口：先建载体，后裁剪（carrier-first）计划
+# native 寄存器接口：先建接口值，后裁剪（carrier-first）计划
 
 ## 用户原始 prompt
 
@@ -20,7 +20,7 @@
 > 其中很大一部分不参与任何真实计算：值只在寄存器文件里搬运
 > （`load @REG` → `insertvalue`/`phi`/位段拼接 → `store @REG`/`partial_write`），
 > 或者来自“自维持的接口环”（某个内部返回槽在所有调用点都没人用，但函数体仍为它
-> 物化了调用后的寄存器读）。
+> 生成了调用后的寄存器读）。
 >
 > hexx64 = /sn640/NotDec-Exp/Bench2/hexx64.so，已生成好的 GTIRB 在 /tmp/hexx64/hexx64.gtirb
 > （没有的话按 DEBUG.md §1 用 ddisasm 生成，或去掉 --gtirb 让工具内部生成）。
@@ -54,13 +54,13 @@
 
 ## 结论（2026-11-24）
 
-走 **carrier-first** 架构：前端不判断 useful，只负责给"被读到的寄存器位段"建载体；
+走 **carrier-first** 架构：前端不判断 useful，只负责给"被读到的寄存器位段"建接口值；
 签名重写后，在 register-elimination 之后单独跑一个 **value-level** 的
 `interface-pruning` stage，类型级删除没人用的通道；不填 0，不做寄存器读成本模型。
 
 已确认的取舍：
 
-1. 载体范围：**所有被读到的 GPR 位段**（包括读结果之后是死的读）；unknown
+1. 接口值范围：**所有被读到的 GPR 位段**（包括读结果之后是死的读）；unknown
    external/indirect 调用后的非 ABI 状态保持寄存器读。
 2. 逐位规则：
    - `MayNonEntry=0`：callee 没改过，用 caller 的 pre-call 值，不建返回槽；
@@ -69,7 +69,7 @@
    - unknown external/indirect：寄存器读。
 3. 剪枝：register-elimination 结束后，新 stage **只跑一次类型级删除**；不重跑
    register-elimination。
-4. 剪枝判据：只删 `!useful`；`useful && !fed` 保留并报告为前端漏建载体/边界。
+4. 剪枝判据：只删 `!useful`；`useful && !fed` 保留并报告为前端漏建接口值/边界。
 5. 返回字段从 struct 删除（全删光 → `void`），形参从签名删除；调用点、
    `extractvalue`/`insertvalue` 下标一起重建；**不产生任何常量 0**。
 
@@ -88,7 +88,7 @@
 - 主要来源仍是 post-call residual clobber；F1.0 先按 callee 的
   `MayNonEntry`/`MayEntry`、ExitDemand 是否存在、读结果是否 dead 分类。
 
-## F1：前端全建载体
+## F1：前端全建接口值
 
 ### F1.0 诊断
 
@@ -107,10 +107,10 @@
   无关。
 - 保留 DF 等 ABI 边界寄存器的特判。
 
-### F1.2 逐位载体规则
+### F1.2 逐位接口值规则
 
-- `MayNonEntry=0`：用 caller 的 pre-call 值；如果 caller 自己没有载体，补 caller
-  的载体，不在调用点后落寄存器读。
+- `MayNonEntry=0`：用 caller 的 pre-call 值；如果 caller 自己没有接口值，补 caller
+  的接口值，不在调用点后落寄存器读。
 - `MayNonEntry=1`：callee return slot。
 - `MayNonEntry=1 && MayEntry=1`：return slot + callee entry param（caller 传入
   pre-call 值）。
@@ -143,7 +143,7 @@
   | useful | fed | action |
   |---|---|---|
   | 是 | 是 | keep |
-  | 是 | 否 | keep + report（前端漏建载体/边界） |
+  | 是 | 否 | keep + report（前端漏建接口值/边界） |
   | 否 | 是 | remove |
   | 否 | 否 | remove |
 
@@ -265,7 +265,7 @@
 - F1.1 的发现：writes-no-demand 981 里有相当一部分是 builder 合成的读
   （原 IR 的 call 还是 `void`，没有显式 load），Demand层看不到，无法靠
   `valueDemand` 补。为一条已证明是死的合成读先建返回槽、再在 F2 剪掉，终态
-  和直接删一样；因此不再单独做"合成读的临时载体"，改由 F2 的 `!useful`
+  和直接删一样；因此不再单独做"合成读的临时接口值"，改由 F2 的 `!useful`
   死值链删除直接处理。
 - `native_frame.keep` 标记的帧槽按"可能被回调观察"保守处理（keep 视为逃逸
   sink），这些帧槽的保存值不删；只删没有 sink、且不写逃逸内存/keep 帧的值。
@@ -311,7 +311,7 @@
 - 剩余与目标差距：
   - 5,796 里 external/indirect 的 post-call 寄存器读约 3,448（决策 B 的边界），
     其余是 entry/boundary 和 keep 保护的帧槽保存值；
-  - <2000 需要重新讨论 unknown external 的 post-state 载体或帧槽 liveness，
+  - <2000 需要重新讨论 unknown external 的 post-state 接口值或帧槽 liveness，
     不是继续裁接口能到的；
   - F2 仍保守保留“有用户 extract 的字段”和“有死 use 的形参”，下一步要么
     做死链删除，要么接受这部分。
@@ -319,7 +319,7 @@
 ### 2026-11-24 F2 收口：useful && !fed 的报告
 
 - 新增 `useful_unfed_params` 统计并在 stage summary 打印；这些通道**保留**
-  （不删、不搬寄存器读），作为前端漏建载体/边界未知的诊断。
+  （不删、不搬寄存器读），作为前端漏建接口值/边界未知的诊断。
 - hexx64 两遍 stage：
   - 第一遍：`useful_unfed_params=2427`，`unused_params=306`，
     `dropped_returns=3889`；
@@ -358,7 +358,7 @@
   external/indirect 调用后的状态。
 - 结论：在当前 decision B（unknown external/indirect 保持寄存器读）+ 帧逃逸保守
   处理下，5,737 接近安全下限；要再降需要显式改策略：
-  1. 给 unknown external/indirect 建 opaque post-state 载体（违反 decision B，
+  1. 给 unknown external/indirect 建 opaque post-state 接口值（违反 decision B，
      会改变 unknown/边界语义）；
   2. 做帧槽级 liveness（区分逃逸帧里真正会被读的 slot）；
   3. 接受 5,737。
@@ -376,7 +376,7 @@
     `123/35` 个形参，dead values `252547/23540`；
   - 最终寄存器读 **23,689**（local 22,444 + boundary 1,245），unknown 20，
     verify ok，IR 指令 1,236,018。
-- 结论：全量 seed 会把接口图扩得太大；F2 的 useful 传播会把大量新载体当成
+- 结论：全量 seed 会把接口图扩得太大；F2 的 useful 传播会把大量新接口值当成
   接口环的一部分，删不掉，最终寄存器读反而从 5,737 涨到 23,689。
   “保守多建 + 后置裁”在没有**选择性**的情况下不成立。
 - 已回退 seed；保留一个真实 bug 修复：F2 apply 在遍历 `oldCall->users()`
@@ -387,7 +387,7 @@
   （clone 上 discovery，只收集 `summary_clobber` 的 `(callee, unit, range)`），
   不能全量 seed。
 
-#### 为什么全量 seed 下“大量载体从 sink 反向可达”
+#### 为什么全量 seed 下“大量接口值从 sink 反向可达”
 
 不是所有新增字段都直接连着 sink，而是 F2 的 useful 分析对**整块返回 struct**的
 使用是粗粒度的，全量 seed 把 struct 变大后，这个粗粒度被放大：
@@ -466,9 +466,9 @@ struct 保持小。
 关键点：
 
 1. 25,527 个 external 调用点里只有 1,800 个真的产生调用后寄存器读；大多数调用只
-   用 ABI 返回值，没有被物化的 post-call 状态。
+   用 ABI 返回值，没有生成出来的 post-call 状态。
 2. 全量注入把每个 internal callee 的 `MayNonEntry` 全建成返回槽，于是每个
-   external 调用后的所有 clobber 位段都被物化成寄存器读；这比基线的
+   external 调用后的所有 clobber 位段都被生成寄存器读；这比基线的
    external/indirect 读（约 3.4k）大得多。23k 不是“边界本来就有这么多”，
    而是全量注入把边界读放大了。
 3. **函数入口读全部在 `define internal` 的函数里**（7,197 条；external
@@ -482,7 +482,7 @@ struct 保持小。
      不可达或没有可用的 shape，读是死值；
    - `FUN_174c00` 等 wrapper：调用点同时有 `call_read` 和 `return_read`，
      后者是 wrapper 自己的入口值，用于它自己的返回 struct，不是 callee 的
-     post-state；这也是入口形参缺口，不是“internal 调用后 clobber 没建载体”。
+     post-state；这也是入口形参缺口，不是“internal 调用后 clobber 没建接口值”。
 5. 即使把 external/indirect 全部去掉，仍有 7,197 条入口读 + 126 条 internal
    边角，约 7.3k，高于基线 5.7k。所以全量注入要成立，除了 external/indirect
    边界策略，还必须处理入口读（`ReadEntry` 注入入口形参）和死链/DSE。

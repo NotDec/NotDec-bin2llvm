@@ -30,7 +30,7 @@ struct NativeRegisterFinalCleanupSummary {
   uint64_t ValueRangeHelpersLowered = 0;
   uint64_t VarArgUnknownHelpersLowered = 0;
   // 残留的 summary_clobber 占位（重写后还活着 = 没有通道/解析失败）就地换成
-  // 同一位段的寄存器读（寄存器值表示准则：载体 > 寄存器读 > 占位）。
+  // 同一位段的寄存器读（寄存器值表示准则：接口值 > 寄存器读 > 占位）。
   uint64_t ResidualClobbersReplaced = 0;
   // 终结指令上的 poison 改成带归因的 notdec.unknown：br/switch 条件是 poison
   // 会让整个函数 UB，ret 的返回值是 poison 会让调用点 UB。

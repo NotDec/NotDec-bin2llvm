@@ -208,7 +208,7 @@ uint64_t lowerValueRangeHelpers(llvm::Module &module) {
 
 // 残留的 summary_clobber 占位：它声称"这是某个调用返回槽的值，重写会来解析"，
 // 但重写之后还活着，说明这个调用没有通道（或者解析失败）——兑现不了的承诺。
-// 按寄存器值表示准则（载体 > 寄存器读 > 占位），把**还被使用**的占位就地换成同一位段
+// 按寄存器值表示准则（接口值 > 寄存器读 > 占位），把**还被使用**的占位就地换成同一位段
 // 的寄存器读（占位本来就在调用点之后，读的就是"这一刻寄存器里是什么"），并挂
 // call_effect_read 标记；没人用的留给已有的死 helper 清扫。
 uint64_t replaceResidualClobberPlaceholders(llvm::Module &module) {

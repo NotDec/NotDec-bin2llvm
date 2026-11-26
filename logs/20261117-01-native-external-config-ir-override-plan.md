@@ -326,7 +326,7 @@ struct NativeStageDescriptor {
 
 ## 6. 不做的
 
-- 不覆盖 discovery/lift 参数（v1）；不做 `include`/多层合并（先靠 `--print-config` 物化）。
+- 不覆盖 discovery/lift 参数（v1）；不做 `include`/多层合并（先靠 `--print-config` 打印具体配置）。
 - 不支持改函数签名的 override（签名归 register 消除；要改就改 `external_prototypes`）。
 - 不支持 `register-elimination` 的单函数跳过（整模块重写，跳过会产生调用点不一致）。
 - 不支持文本/正则 patch `.ll`。
@@ -453,7 +453,7 @@ struct NativeStageDescriptor {
   函数体；对 192/112 个函数不现实，只适合少量关键函数（例如本例的 `FUN_2e83c0`）。
 - 这两类的根因不是"缺信息"，而是"二进制本身读的就是未定义值"：提升器如实建模成
   unknown/carrier 是正确的。要让它们"变好看"，只能改表示层（把 unknown 换成
-  clobber 载体——但现有单测与 fortune 门槛明确禁止），或接受。
+  clobber 接口值——但现有单测与 fortune 门槛明确禁止），或接受。
 - 如果以后要扩展 JSON 接口，最小有价值的增量是**按调用点/按 callee 的 effect 覆盖**
   （例如 `{"callee": "X", "preserves": ["R9"], "returns": {"RAX": "opaque"}}`），
   以及**返回槽显式取值**（`{"function": "F", "return_slot": {"R9": "zero"}}`）。

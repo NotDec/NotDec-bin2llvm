@@ -7,7 +7,7 @@
 
 ## 计划
 
-1. 在 hexx64 最终 IR 上枚举残留寄存器读（物化读 + 残留 `summary_clobber` 占位），按寄存器/读类型/首个使用点分类。
+1. 在 hexx64 最终 IR 上枚举残留寄存器读（IR 寄存器读 + 残留 `summary_clobber` 占位），按寄存器/读类型/首个使用点分类。
 2. 对每条读做跨函数值依赖追踪（调用点实参 → callee 形参；callee 返回字段 → 调用点结果字段），统计“值最终被谁消费”。
 3. 挑 R9 等代表用例，逐个核对原始汇编，确认“原始汇编里到底有没有这条读”，以及是哪一层把它造出来的。
 4. 归纳造出这些读的机制（代码位置 + 实测条数）。
@@ -32,7 +32,7 @@
 
 ## 结论摘要
 
-1. hexx64 当前最终 IR 有 **5,128 条物化寄存器读**（local 4,680 + boundary 448），另有 **241 条残留
+1. hexx64 当前最终 IR 有 **5,128 条IR 寄存器读**（local 4,680 + boundary 448），另有 **241 条残留
    `summary_clobber` 占位**（全部是 RDX，166 条仍被使用）。metrics 的 `register_reads=5128` 不含占位，
    口径低估了 241 条“未兑现的寄存器读”。
 2. **71% 的读（3,814 条）只通向内部变参调用点**，且集中在 9 个变参 callee：`FUN_cc790`、`FUN_7b1c0`、
@@ -61,7 +61,7 @@ verify ok），审计工具为 `scripts/native-register-read-provenance.py`。
 
 | 项 | 数量 |
 |---|---:|
-| 物化寄存器读（`load @REG` + `partial_read(@REG,off)`） | 5,128 |
+| IR 寄存器读（`load @REG` + `partial_read(@REG,off)`） | 5,128 |
 | 残留 `summary_clobber` 占位 | 241（RDX，166 条被使用） |
 | 合计读取点 | **5,369** |
 | `notdec.unknown.*` | 21 |
@@ -264,7 +264,7 @@ IR 返回 `{RCX, RDX[8:32], RSI, RDI, R8, R9, R10, R11}`；入口读 R8/R9/R10/R
 | # | 机制 | 代码位置 | 实测影响 |
 |---|---|---|---:|
 | 1 | 内部变参调用点固定补满 ABI 整型实参寄存器 | `appendAbiVarArgSlots` `FunctionBuilderSignature.cpp:462` + `callParamSlots:541` | 3,814 读（71%） |
-| 2 | 未知外部实参重写：按证据推断 vararg 原型，把调用点寄存器状态物化成实参 | `inferExternalCallShapes` `RegisterExternalShapes.cpp:549`、`localDefinitionPrefix:203`、`RegisterSignatureRewrite.cpp` 实参绑定 | `get_func` 103 读 |
+| 2 | 未知外部实参重写：按证据推断 vararg 原型，把调用点寄存器状态生成实参 | `inferExternalCallShapes` `RegisterExternalShapes.cpp:549`、`localDefinitionPrefix:203`、`RegisterSignatureRewrite.cpp` 实参绑定 | `get_func` 103 读 |
 | 3 | 返回槽只能由 clobber 支撑时落成 post-call 读 | `returnBindingBareReadHelper` `FunctionBuilderSignature.cpp:1377` | 441 条无观察者 post-call 读 |
 | 4 | 入口 MayEntry 透传位并进返回槽（Arch2 §8 的 `ReturnEntryMask`） | `RegisterSignatureSlots.cpp` `shapeForInternalFunction` | entry 读 225 条无观察者 |
 | 5 | 尾跳转 dispatcher 建模成“返回整个寄存器状态” | 间接调用 + `addConservativeUnknownReturnSlots` | `FUN_dfd90` 等 7 字段返回 |
@@ -391,7 +391,7 @@ FUN_2a9cf0:%R9.return_read field=None
 - **开关**：stage option `report`（默认 true，打印第一层）、`examples`（默认 2）、
   `trace`（默认空，`FUN:VAL[,field]`）、`max_chains`（默认 16）。
 - **metrics**：在 `--metrics-json` 里新增
-  - `register_reads`（物化，保持现有口径）
+  - `register_reads`（IR 寄存器读，保持现有口径）
   - `latent_clobber_reads`（残留占位，被使用的）
   - `unobserved_register_reads`
   - `register_read_sinks{vararg, external, indirect, store, control, load_addr, no_direct_caller}`
@@ -429,7 +429,7 @@ struct NativeRegisterReadAuditOptions {
 };
 
 struct NativeRegisterReadAuditSummary {
-  uint64_t Reads = 0;                 // 物化读
+  uint64_t Reads = 0;                 // IR 寄存器读
   uint64_t Placeholders = 0;          // 残留 summary_clobber
   uint64_t Unobserved = 0;
   std::map<std::string, uint64_t> Sinks;   // vararg/external/store/...
@@ -492,7 +492,7 @@ llvm::DenseMap<ReadNode, llvm::SmallVector<ReadRoot, 4>> Roots;
 1. “真 sink”集合是否就按本文六类定？内部变参实参和间接调用实参要不要算“可裁决的边界”
    （现在的答案是算边界、只报告不删除）。
 2. 审计放在 pipeline 末尾新 stage，还是 `final-cleanup` 内部？前者便于单独重跑，后者少一个 stage。
-3. metrics 口径是否接受 `register_reads = 物化读`、另加 `latent_clobber_reads` /
+3. metrics 口径是否接受 `register_reads = IR 寄存器读`、另加 `latent_clobber_reads` /
    `unobserved_register_reads` 两项（不改现有字段含义，避免历史对比断档）。
 4. 术语“源头 / 真 sink / 透传帧 / 无观察者”是否按本文定义进 `Terms.md`。
 

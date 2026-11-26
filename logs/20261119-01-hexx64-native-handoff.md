@@ -144,7 +144,7 @@ override 文件里定义同名同签名的函数体即可；产物挂 `!notdec.o
 - **已验证是忠实建模**（FUN_110760 的 R9/R10 返回槽确实被 FUN_d6110/FUN_2921b0
   读取并继续传出；调用点汇编在这条路径上没有先写 R9）。
 - 想消掉：用调用约定范围（`abi_for_all_functions` 或 `functions[].abi`），
-  314 → 91。**不要**把纯 clobber 返回槽改成 clobber 载体——单测
+  314 → 91。**不要**把纯 clobber 返回槽改成 clobber 接口值——单测
   `native_register_core_test`（"internal return exposed external clobber helper"）
   和 fortune 的 `summary_clobber` 门槛明确禁止。
 
@@ -174,12 +174,12 @@ override 文件里定义同名同签名的函数体即可；产物挂 `!notdec.o
 - 都在变参尾部（位置直方图 `{1:1, 2:2, 3:7, 4:55, 5:69, 6:42}`，第 4/5/6 个实参
   占 166 个）。asm 证据见 `logs/20261119-02-abi-undefined-bits-plan.md` S3.2：
   调用点只写了 RDI/RSI/EAX（后者是变参 AL 计数），RCX/R8/R9 是残留值。
-- **机制已确认：缺载体，不是值错**。这些位在函数内从没被写过，值就是函数自己的
+- **机制已确认：缺接口值，不是值错**。这些位在函数内从没被写过，值就是函数自己的
   入口值，但签名里没有对应形参。正规修法是把调用实参槽也当入口需求、加形参让
   透传沿调用链上升，最终在导出边界落成 ABI 未定义位（需要改需求分析，1–2 天）。
   简单截断尾部实参不行：callee 真的会 `va_arg` 读它们。
 - 旧描述（"间接调用点 + fortune 门槛的既定表示"）不准确：abi_for_all 之后这些
-  调用点仍是直接调用，问题在实参槽没有载体。
+  调用点仍是直接调用，问题在实参槽没有接口值。
 
 ### 5.4 小类
 
@@ -196,9 +196,9 @@ override 文件里定义同名同签名的函数体即可；产物挂 `!notdec.o
    （而不是"我们想要一个值"）时，才用 `returns` 声明；写之前先用
    `--metrics-json` 看 `abi_undefined.by_callee` 里还有多少，别用 unknown 数
    当唯一目标。
-2. **P1：给调用实参槽补载体（当前最大的一块）**。`poison_call_argument`
+2. **P1：给调用实参槽补接口值（当前最大的一块）**。`poison_call_argument`
    166/176 在变参尾部，机制已确认是"函数把自己的入口寄存器透传给调用但签名没有
-   载体"（S3.2）。做法：需求分析把调用实参槽也当入口需求，逐级加形参，导出边界
+   接口值"（S3.2）。做法：需求分析把调用实参槽也当入口需求，逐级加形参，导出边界
    落成 ABI 未定义位。它会同时吃掉部分 `call_arg_rewrite_missing_binding`（19）。
    **先做这个，再谈继续压 unknown**；`call_effect_mixed`（2/59）已确认不是 bug，
    别在它上面花时间（要消掉只能放开"非导出函数也允许透传返回槽"，和 S4 冲突）。
@@ -208,7 +208,7 @@ override 文件里定义同名同签名的函数体即可；产物挂 `!notdec.o
    一条命令跑配置矩阵并打印对比表。`external_prototypes` 里解析不到的寄存器名
    仍然静默退化，warn 还没加。
 4. **P3：小类**：`call_arg_rewrite_missing_binding`（栈参数绑定，19 个调用点，
-   大概率被 P1 的载体一起解决）、`poison_aggregate_field`（常量聚合基座，4）、
+   大概率被 P1 的接口值一起解决）、`poison_aggregate_field`（常量聚合基座，4）、
    变参函数那个没用的 `i8 %RAX.arg` 形参（36/37 个函数，只影响 2 个未知，
    纯清理项）。
 5. **P4：文档**：把"用户 override 工作流"（如何写 prototypes / functions[].signature
@@ -219,7 +219,7 @@ override 文件里定义同名同签名的函数体即可；产物挂 `!notdec.o
 
 ## 7. 失败/被否的方向（别重复试）
 
-- 纯 clobber 返回槽 → clobber 载体：被单测 + fortune `summary_clobber` 门槛否掉。
+- 纯 clobber 返回槽 → clobber 接口值：被单测 + fortune `summary_clobber` 门槛否掉。
 - 全局把 vararg 的 poison 换成 `notdec.unknown`：fortune 零-unknown 门槛。
 - 给外部 noreturn 函数做截断：指标回退（unknowns、clobber 都涨）。
 - 任何"看起来能省 unknown"的改动，先跑 fortune ctest 再跑全量。

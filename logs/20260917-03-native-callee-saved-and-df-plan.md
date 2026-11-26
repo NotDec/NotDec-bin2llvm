@@ -35,7 +35,7 @@ summary `modifies` 仍列出 RBX/RBP（存了再读回来证不出相等）。�
 - 方案 A（本轮做）：`applyFunctionEffect`（内部 callee 的总结效果合并进调用方状态）跳过
   `Abi.Unaffected` 里的寄存器——这与 `applyAbiCallClobbers` 已有的做法一致；ABI 保证 callee
   原样保留这些寄存器，callee 内部的 may_non_entry 不应外泄。
-- 方案 B（候选）：DF 按 ABI 建模为“入口/调用后为 0”。入口值可以直接用常量 0 物化；调用后
+- 方案 B（候选）：DF 按 ABI 建模为“入口/调用后为 0”。入口值可以直接用常量 0 生成出来；调用后
   的 DF 仍按 ABI unaffected 处理（callee 必须清零返回）。
 - 不动：caller-saved 寄存器的调用后 unknown（RDX/R9/RDI/RSI 等，是诚实结果）、x87 窗口、
   wrk 的间接调用返回模型。
@@ -266,7 +266,7 @@ callee-saved 寄存器。
 ### 二类：创建时就死了（fopen/fclose 的 RDX 两条）
 
 - 加 trace 后看到 `[helper-trace] uses=0 reg=RDX type=i24`：`rewriteSignatureShapes`
-  解析 helper 时它在 IR 里已经没有使用者，代码不看 `use_empty()` 就物化
+  解析 helper 时它在 IR 里已经没有使用者，代码不看 `use_empty()` 就生成一个值
   `notdec.unknown` 并写进内部 valueMap；后续链通过 valueMap 引用到它，于是"为死
   helper 造的 unknown"反而被用了。
 - 分类本身也不对：RDX 在 fopen 之后是 clobber（fopen 只返回 RAX），本该像同一调用
@@ -333,7 +333,7 @@ memcached `FUN_294b0` 的 4 条 R9 unknown（`bb_29500`/`bb_29c30` 各 2）是 `
   `%RDI.arg`，说明它内部把 R9 当 caller-saved 临时寄存器写）→ `callEffect` 走 Unknown →
   标记 entry 的 R9[0,32)/[32,64)。
 - entry 被标记后 `readRangeBefore(entry, ...)` 在 `UnknownCurrentDef` 闸门直接得 null，于是
-  bb_29c30/bb_29500/bb_29542 的 exit 解析全为 null，`completeRangePhi` 兜底物化 unknown。
+  bb_29c30/bb_29500/bb_29542 的 exit 解析全为 null，`completeRangePhi` 兜底生成 unknown。
   trace 里根本没有 `[entry] fn=FUN_294b0 reg=R9` 这一行 —— 怀疑的 mask 口径问题在这 6 条上
   没被走到。
 - 所以 6 条 R9 全是"调用边界的真实丢失"；`%R9.arg` 是死参数（唯一需要入口 R9 的读是
@@ -429,7 +429,7 @@ wrk       total=37 [entry_range_rejected:ST0=7, entry_range_rejected:ST1=8,
 ## P1 落地：clobbered 返回 helper 改用 call-tied clobber 占位（2026-09-19 续）
 
 盘点里的 P1：\`range_return_helper_clobbered_register\`（被请求的寄存器在该调用点不是返回值
-而是 clobber）以前直接物化 \`notdec.unknown\`，而同一调用点其它 clobber 寄存器已经有
+而是 clobber）以前直接生成 \`notdec.unknown\`，而同一调用点其它 clobber 寄存器已经有
 \`notdec.register.summary_clobber.<ty>\` 占位。
 
 - 改点：\`lib/passes/summary/NativeRegisterSummarySSA.cpp\`（\`rewriteSignatureShapes\` 里
@@ -1476,7 +1476,7 @@ root `%13 = lshr i32 %12, 2`；`%12 = trunc(zext(%10))`、`%10 = add i32 %3, %9`
 `!notdec.x87.window.shift`），当作"被挤出窗口的旧值"传给 `notdec.x87.push`；
 range 侧 `rangeMayComeFromEntry` 用**函数出口级**的 MayEntry=0 拒绝入口值
 （`NativeRegisterSummarySSA.cpp:6435`，和当初 main 的 RDI 是同一类"口径按整函数
-而不是按读取点"的问题），于是 phi 兜底物化成 `notdec.unknown.i80`。
+而不是按读取点"的问题），于是 phi 兜底生成 `notdec.unknown.i80`。
 
 **这些值到底有没有被用**（对 CFG 做 LIFO 栈内容模拟，再按使用点分类；不是只看
 min-depth，也不是只看"有没有 use"）：
@@ -1980,7 +1980,7 @@ load：`users=1 [add]` —— 紧挨着调用的那条 `mov 0x10(%rdi),%rax`（�
 ### 3. 最终修法：只有"原样搬到别处"的读才算消费
 
 把判据改成 loadValueIsMovedAway：读出来的值直接存进另一个寄存器/内存（或只经过一层
-cast 再存）才算"值已被物化到别处、寄存器可能只是残留"（对应
+cast 再存）才算"值已在别处生成、寄存器可能只是残留"（对应
 `lea name,%rcx; mov %rcx,%rdx; call f` 那种）；比较（判空）、算术/寻址都说明这个值
 仍然要用，寄存器还要带着它进调用。
 

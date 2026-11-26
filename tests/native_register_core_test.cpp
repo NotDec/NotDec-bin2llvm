@@ -1947,7 +1947,7 @@ bool testUnknownExternalTreatsRdxAsClobberNotReturn() {
   }
 
   // RDX 被调用 clobber 后读出来，不能变成 unknown_external 的返回槽：
-  // 值应显式降级成寄存器读（表示准则：载体 > 寄存器读 > unknown），而不是在 IR 里残留
+  // 值应显式降级成寄存器读（表示准则：接口值 > 寄存器读 > unknown），而不是在 IR 里残留
   // summary_clobber helper。
   return expect(!hasRdxReturnWarning,
                 "unknown external RDX was still treated as return") &&

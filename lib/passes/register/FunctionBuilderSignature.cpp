@@ -185,7 +185,7 @@ llvm::Value *FunctionBuilder::entryRangeInput(llvm::BasicBlock &block,
       // 闸门拒绝：summary 说这些位不可能还来自入口（例如编译器为对齐压栈的
       // 那个值，汇总侧特意没把它记成入口读）。拒绝只表示"不向调用点要这几位、
       // 不建形参"，值本身仍然要给出——退回寄存器读（partial_read/load），保留
-      // 寄存器/位/位置，比 notdec.unknown 好（寄存器值表示准则：载体 > 寄存器读 >
+      // 寄存器/位/位置，比 notdec.unknown 好（寄存器值表示准则：接口值 > 寄存器读 >
       // unknown）。所以这里只记数，不返回 nullptr。
       ++Summary.EntryRangeRejectedReads;
     }
@@ -1373,7 +1373,7 @@ llvm::MDNode *FunctionBuilder::callRangeValueNode(const RegisterRangeKey &range,
 
 
 // 返回槽的值只能来自"无法解析的 clobber"时，落成寄存器读：读该寄存器槽的位段，
-// 保留寄存器/位段/位置信息（表示准则：载体 > 寄存器读 > unknown）。
+// 保留寄存器/位段/位置信息（表示准则：接口值 > 寄存器读 > unknown）。
 llvm::Value *returnBindingBareReadHelper(llvm::Module &module,
                                          llvm::Instruction &before,
                                          const NativeSignatureSlot &slot,

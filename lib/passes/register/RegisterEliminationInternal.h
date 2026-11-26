@@ -1081,7 +1081,7 @@ private:
 
   std::map<llvm::Value *, llvm::APInt> computePartialDemands();
   // 本函数里"喂给调用实参"的值的依赖闭包：这些指令的操作数不能按零 demand
-  // 下毒（调用实参是最高优先级载体，链上任何一段变成 poison 都会让整个实参
+  // 下毒（调用实参是最高优先级的接口值，链上任何一段变成 poison 都会让整个实参
   // 退化成 unknown；hexx64 里 memmove/memset 的长度参数就是这样丢的）。
   void collectCallArgDependencies();
   llvm::DenseSet<llvm::Value *> CallArgDependencyValues;
@@ -1485,7 +1485,7 @@ private:
   llvm::Value *callRangeValue(llvm::CallBase &call,
                               const RegisterRangeKey &range);
 
-  // 没有返回通道的调用后值：落成寄存器读（寄存器值表示准则：载体 > 寄存器读 > 占位）。
+  // 没有返回通道的调用后值：落成寄存器读（寄存器值表示准则：接口值 > 寄存器读 > 占位）。
   // 返回值仍登记在调用后状态占位的键上，签名重写若最终把它收进返回槽仍能替换。
   llvm::Value *uncarriedCallBareRead(llvm::Instruction &insertBefore,
                                      const RegisterRangeKey &range,

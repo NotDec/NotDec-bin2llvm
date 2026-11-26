@@ -32,7 +32,7 @@ RegisterDemand
             // 会把Demand 记到 DL 上，调用点之后真正被读的位永远进不了 callee 的
             // ExitDemand，签名就不给返回槽 → call_effect_mixed unknown。
             // valueDemands == nullptr：纯寄存器层，读按声明宽度整段记账（宽度
-            // 已经是窄化 pass 物化过的真实宽度，不再需要值层的"读需要多少位"）。
+            // 已经是窄化 pass 生成过的真实宽度，不再需要值层的"读需要多少位"）。
             llvm::APInt mask =
                 valueDemands != nullptr
                     ? valueDemand(call, *valueDemands)
@@ -183,7 +183,7 @@ void Analyzer::applyBackwardCallDemand(
       //   ReadEntryMask                —— callee 真读的入口位；
       //   ReturnEntryMask ∩ live        —— callee 出口透传、而调用点之后还要用的位
       //                                    （不被需要的透传位是 don't-care，调用点用
-      //                                    入口读兜底即可，不必为它造载体）。
+      //                                    入口读兜底即可，不必为它造接口值）。
       // 不用 EntryDemandMask：它含 partial write 的写保留位等垃圾位（见
       // shapeForInternalFunction 的注释），拿它传播会把假Demand放大到整条调用链。
       // 已知外部 callee 的 addInputDemand 做的是同一件事（那边用静态 shape）。

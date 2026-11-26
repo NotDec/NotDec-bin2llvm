@@ -140,7 +140,7 @@ make -C build -j16 notdec-native-llvm native_register_summary_ssa_test native_re
 
 unknown 涨幅按目标：lighttpd +58、ssh +229、wolfssl +133、redis-cli +6、libuv +3、tmux +5；
 其中 ssh/lighttpd/wolfssl 的涨幅几乎全在 @@call_effect_mixed@@（ssh +218、lighttpd +47、wolfssl 同型），
-即"新形参在调用点要值 → 该值上一次定义是某个 Mixed 效果的调用 → 物化 unknown"。unchanged 的目标
+即"新形参在调用点要值 → 该值上一次定义是某个 Mixed 效果的调用 → 生成 unknown"。unchanged 的目标
 （ffmpeg/vsftpd/memcached/wrk）说明这个机制只在部分调用链上被触发。运行时间都在噪声内
 （tmux 274→278~286s，wolfssl 626→652s）。
 
@@ -154,11 +154,11 @@ unknown 涨幅按目标：lighttpd +58、ssh +229、wolfssl +133、redis-cli +6�
 
 代价来自两处二阶效应：
 
-1. 新形参在调用点要值，`call_arg_rewrite_missing_binding` 找不到绑定时物化 unknown
+1. 新形参在调用点要值，`call_arg_rewrite_missing_binding` 找不到绑定时生成 unknown
    （lighttpd 只 +5，tmux +3；大头是下面这条）。
 2. 第二个 summary 轮次在**已改写过的 IR** 上算 demand，新调用点的实参被当成 observer
    （见 `docs/analysis/simple-efficient-ai-register-elimination.md` 的说明），于是部分 callee 的
-   出口 provenance 从 Preserve/Clobber 翻成 Mixed → 调用点按既有规则物化
+   出口 provenance 从 Preserve/Clobber 翻成 Mixed → 调用点按既有规则生成值
    `call_effect_mixed` unknown（lighttpd +47，其中 RDX 约 30、RAX 16；tmux 0）。
 
 因此按本文件 §4 的判据（unknown 不涨）**没有落地**：改动存到 `/tmp/fix-entry-param.patch`，

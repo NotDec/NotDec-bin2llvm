@@ -181,7 +181,7 @@ FUN_3acd0 RAX×2、FUN_e78d RCX、FUN_23a73 RAX、FUN_23c64 R10、buffer_copy_st
    `push rax`（对齐 8 字节）→ `call` → `pop r9`（R9 是后随变参调用的寄存器保存槽），
    源码对应 connections.c 的 `log_pri(...)`。summary 的 `collectStackAdjustmentSlots`
    已判定它是“栈对齐 push，值 undef”（`NativeRegisterSummary.cpp:2076`），所以
-   `read_entry` 里没有 RAX；但按位 SSA 仍把 `push` 的**值**（入口 RAX）物化出来，
+   `read_entry` 里没有 RAX；但按位 SSA 仍把 `push` 的**值**（入口 RAX）生成出来，
    出口级 `MayEntryMask` 闸门再拒掉 → 3 个 unknown。同型：FUN_f147、FUN_f8e6、
    FUN_e78d（`push rcx … pop rdx`）、FUN_23c64（`push r10`）。
    **修法**：在“已判定为填充/保存区”的槽位 store 处直接写 poison（IR 侧的
@@ -277,7 +277,7 @@ unknown"的 `else` 分支删掉，让占位留给重写/清理遍按签名解析
    需要的 range 可能仍不在覆盖范围内。
 
 
-## 13. "禁止寄存器读→没载体就给 unknown" 试改失败：入口读是**真来源**
+## 13. "禁止寄存器读→没接口值就给 unknown" 试改失败：入口读是**真来源**
 
 **试改**：在 `entryRangeInput` 末尾，对"接口可改"的函数（本地链接且地址没被取）直接删掉
 寄存器读兜底，改成 `entry_value_without_carrier` 的 unknown（边界函数保留寄存器读）。
@@ -302,7 +302,7 @@ unknown 等于**把已经知道的值扔掉**，比寄存器读更糟。所以�
 **修正后的下一步（一个组合改动）**：
 
 1. callee 侧：入口形参判据从 `ReadEntryMask | returnEntryMask` 扩到"按位 SSA 在入口要过的
-   所有 range"（出口 3 成为默认载体）；
+   所有 range"（出口 3 成为默认接口值）；
 2. caller 侧：`call_arg_rewrite_missing_binding` 与调用点分派改成"先取调用者自己的按位
    SSA 值"，确实没有才落到 unknown / 边界读；
 3. 两边一起量：`local_register_reads` 应显著下降，且 unknown **不净增**（原来由寄存器读承载的
@@ -370,7 +370,7 @@ unknown 等于**把已经知道的值扔掉**，比寄存器读更糟。所以�
 
 用户定了硬性准则，已写进 `AGENTS.md`（"寄存器消除路线"）和 `Arch2.md` 第 13 节：
 
-- 优先级 **载体（形参/返回槽/实参） > 寄存器读 > unknown**；寄存器相关的未知值宁可保留寄存器读（信息量大）；
+- 优先级 **接口值（形参/返回槽/实参） > 寄存器读 > unknown**；寄存器相关的未知值宁可保留寄存器读（信息量大）；
 - 不用 poison/undef/freeze 当占位，一律 `notdec.unknown.*` + `!notdec.unknown.source`；
 - 边界两侧的位要闭合。
 
@@ -595,7 +595,7 @@ fallback、种子集合漏寄存器 store 操作数，见 §18）收窄。
 读改写）。形参一加，所有调用点都得给这些位找值；需求再沿调用链继续往上传，于是整条链上
 每个函数都多出 RCX/R8 形参、每个调用点都要值 → `call_effect_mixed` 泛滥。
 
-**结论**：这一步本身是对的（它就是把 §13 的"载体 > 寄存器读"再往前推一格），但**必须先修需求
+**结论**：这一步本身是对的（它就是把 §13 的"接口值 > 寄存器读"再往前推一格），但**必须先修需求
 源头**——§18 列的第 1、2 条：
 
 1. `valueDemand()` 对不在需求表里的值返回全位需求；

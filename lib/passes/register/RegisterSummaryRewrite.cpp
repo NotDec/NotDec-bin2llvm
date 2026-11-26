@@ -423,7 +423,7 @@ std::map<llvm::Function *, RegisterDemand>
   Analyzer::analyzeCallerDemand(llvm::Function &function) {
     // 两种模式：
     // - UseValueDemandLayer = true：两层定点（Arch2 §10.1），产出的是"每条例读
-    //   的Demand位宽"（宽度计划），供 NarrowPartialAccesses 物化进 IR；值层与
+    //   的Demand位宽"（宽度计划），供 NarrowPartialAccesses 生成到 IR；值层与
     //   寄存器层交替到不动点，观察位是上界、单调收窄。
     // - UseValueDemandLayer = false：纯寄存器层一遍。读按 IR 声明宽度记账，
     //   产出最终 facts；此时不需要值层的"读需要多少位"的初始观察值。
@@ -585,7 +585,7 @@ std::map<llvm::Function *, RegisterDemand>
     WriteObservationStats[&function] = {deadWrites, liveWrites};
 
     // 宽度窄化计划：值层两层定点收敛后，记录"这次读实际只要 N 位 / 这个寄存器
-    // 写只有 N 位被观察"。run() 在 demand 之后把它物化进 IR，然后重跑前向分析，
+    // 写只有 N 位被观察"。run() 在 demand 之后把它生成到 IR，然后重跑前向分析，
     // 最后一遍 demand 只走寄存器层（宽度已经是 IR 的事实）。
     if (UseValueDemandLayer && Options.NarrowPartialAccesses) {
       PartialWidthPlan plan;

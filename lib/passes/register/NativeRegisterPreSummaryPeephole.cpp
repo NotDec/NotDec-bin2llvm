@@ -371,7 +371,7 @@ bool narrowObservedReads(llvm::CallBase &valueWrite,
   }
   llvm::GlobalVariable *destination = write->Global;
   unsigned writeWidth = static_cast<unsigned>(write->WriteWidth);
-  // 写回读 -> zext -> 整存：低位写零扩展的固定物化。
+  // 写回读 -> zext -> 整存：低位写零扩展的固定 IR 形态。
   auto *backRead =
       llvm::dyn_cast_or_null<llvm::CallInst>(valueWrite.getNextNode());
   auto *extend = llvm::dyn_cast_or_null<llvm::ZExtInst>(
@@ -479,9 +479,9 @@ bool narrowObservedReads(llvm::CallBase &valueWrite,
   return true;
 }
 
-// ===== 死标志位物化消除（lifter 自己发的标志位，不是编译器模式） =====
+// ===== 死标志位生成消除（lifter 自己发的标志位，不是编译器模式） =====
 //
-// 提升器给每条算术操作都发 CF/OF/SF/ZF/PF 物化（p-code 的 flag 输出），但机器码里
+// 提升器给每条算术操作都生成 CF/OF/SF/ZF/PF 标志位（p-code 的 flag 输出），但机器码里
 // 很多标志位根本没被读过（GCC 不会为死标志位生成 setcc/分支）。这些计算会连带读
 // 寄存器，把"读了但没人看"的位记进入口依赖。这里只认这一条逻辑：
 //   flag store 到下一次同 flag 的写、调用或函数出口之间没有任何读 → 死，
@@ -593,7 +593,7 @@ void eraseDeadFlagValue(llvm::Instruction *root,
 
 } // namespace
 
-// 消掉零扩展物化：`partial_write.i<s>w(@G, v, off)` → `partial_read.i<s>w(@G,
+// 消掉零扩展链：`partial_write.i<s>w(@G, v, off)` → `partial_read.i<s>w(@G,
 // off)` → `zext` → `store <full> @G`。整条链的净效果是 `G = zext(v)`（低位写 +
 // 回读 + 零扩展 + 整存），中间"只定义了低 s 位"的状态在四条指令之间没有观察者，
 // 所以写和回读可以一起删掉、把 zext 的源换成 v。
@@ -683,7 +683,7 @@ runNativeRegisterPreSummaryPeephole(llvm::Module &module,
                                     bool CollapseZeroExtension) {
   NativeRegisterPreSummaryPeepholeSummary summary;
 
-  // 死标志位物化先做：后面下标收窄的区间检查才看得到干净的值图。反复扫到不动为止——
+  // 死标志位生成先做：后面下标收窄的区间检查才看得到干净的值图。反复扫到不动为止——
   // 删掉一条链后，前面那条 flag store 可能也变成死的。
   for (unsigned iteration = 0; iteration < 4; ++iteration) {
     llvm::SmallVector<llvm::WeakVH, 64> flagStores;

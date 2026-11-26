@@ -35,7 +35,7 @@ NativeRegisterSummary Analyzer::run() {
       }
       if (Options.NarrowPartialAccesses) {
         // 第一遍：带值层的两层定点，收集"读只要 N 位 / 写只有 N 位被观察"
-        // （WidthPlans），物化进 IR 后重算前向 summary。
+        // （WidthPlans），生成到 IR 后重算前向 summary。
         UseValueDemandLayer = true;
         runTopDownDemand();
         if (const char *dumpPath = ::getenv("NOTDEC_DUMP_PRE_NARROW")) {

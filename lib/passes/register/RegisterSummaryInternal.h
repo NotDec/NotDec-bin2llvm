@@ -254,7 +254,7 @@ llvm::APInt trimmedMask(const llvm::APInt &mask, unsigned width);
 // 值层Demand：从函数内"可观察使用"反向传播位掩码，回答"这次读需要多少位"。
 //
 // 用途已经收窄：它只服务宽度窄化 pass（NarrowPartialAccesses）——把每条例读的
-// Demand位宽算出来，物化进 IR（partial_read 收窄 / 寄存器写入值截断）。最终交给
+// Demand位宽算出来，生成到 IR（partial_read 收窄 / 寄存器写入值截断）。最终交给
 // 签名重写/IR 重写的 facts 来自纯寄存器层 demand（liveBeforeBlock 的
 // valueDemands == nullptr 路径），不再消费这里的掩码，所以 demand 侧不需要再
 // 维护"读需要多少位"的初始观察值。
@@ -337,7 +337,7 @@ bool isIgnored(const RegisterUnit &unit,
 // 给常量，Demand 侧也据此跳过（见 RegisterEliminationModel.cpp 的实现注释）。
 bool isAbiBoundaryZeroRegister(llvm::StringRef name);
 
-// Demand 定点收敛后物化到 IR 的宽度计划（result/value 坐标，已按受支持宽度取整）。
+// Demand 定点收敛后生成到 IR 的宽度计划（result/value 坐标，已按受支持宽度取整）。
 // Reads: partial_read 调用 → 收窄后的读宽度；Writes: 寄存器写（partial_write 调用
 // 或整寄存器 store）→ 写入值里真正被观察到的低位数（0 = 不参与值窄化）。
 struct PartialWidthPlan {
@@ -536,7 +536,7 @@ public:
   // 排空时留下的就是定点解。
   std::map<llvm::Function *, PartialWidthPlan> WidthPlans;
 
-  // 把 WidthPlans 物化进 IR（读收窄 + 写值截断），返回改动条数。
+  // 把 WidthPlans 生成到 IR（读收窄 + 写值截断），返回改动条数。
   uint64_t applyPartialWidthNarrowing();
 
   // 块级寄存器后向走查。valueDemands 非空时（宽度窄化 pass）读按值层Demand位记账；

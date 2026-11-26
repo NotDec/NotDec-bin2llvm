@@ -26,13 +26,13 @@ struct NativeRegisterPreSummaryPeepholeSummary {
   uint64_t ByteIndexCandidates = 0;
   uint64_t ByteIndexRewrites = 0;
   uint64_t ByteIndexSkipped = 0;
-  // 提升器自己发的标志位物化（OF/SF/ZF/PF/CF）：一个 flag store 到下一次同 flag
+  // 提升器自己发的标志位生成（OF/SF/ZF/PF/CF）：一个 flag store 到下一次同 flag
   // 的写/调用/函数出口之前没有任何读，就是死的，连同它的计算链一起删掉
   // （见 .cpp 的 dead flag value 一段）。标志位不是编译器模式，只认这一条逻辑。
   uint64_t FlagStoresSeen = 0;
   uint64_t DeadFlagStoresRemoved = 0;
   uint64_t DeadFlagValuesRemoved = 0;
-  // x86-64 的 32 位写零扩展在 p-code 里是显式物化的（`R8D = v; R8 = INT_ZEXT
+  // x86-64 的 32 位写零扩展在 p-code 里是显式生成的（`R8D = v; R8 = INT_ZEXT
   // (R8D)`），lowering 落成"partial_write → 回读 → zext → 整存"。净效果就是
   // `G = zext(v)`：写和回读之间没有观察者，可以一起删掉。
   uint64_t ZeroExtensionCollapsed = 0;
