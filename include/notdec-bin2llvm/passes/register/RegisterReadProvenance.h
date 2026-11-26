@@ -105,6 +105,9 @@ struct RegisterReadAuditSummary {
   std::map<const llvm::Function *, uint64_t> VarArgCallSites;
 };
 
+// 消费状态的稳定名字（用于报告/JSON）。
+const char *varArgConsumptionKindName(VarArgConsumptionKind kind);
+
 // 单个变参 callee 的 va_list 消费分类（供 interface-pruning 的尾参裁剪使用）。
 VarArgConsumptionInfo classifyVarArgFunction(const llvm::Function &function);
 

@@ -770,9 +770,15 @@ void scanVaListValue(const llvm::Module &module, const llvm::Value &value,
         continue;
       }
       llvm::StringRef name = callee->getName();
+      if (name.starts_with("llvm.va_copy")) {
+        // va_copy(dst, src)：src 被消费时，真正的消费在 dst 上。
+        if (use.getOperandNo() == 1 && call->arg_size() >= 1) {
+          scanVaListValue(module, *call->getArgOperand(0), scan, seen);
+        }
+        continue;
+      }
       if (name.starts_with("llvm.va_start") ||
-          name.starts_with("llvm.va_end") ||
-          name.starts_with("llvm.va_copy")) {
+          name.starts_with("llvm.va_end")) {
         continue;
       }
       if (name.starts_with("notdec.")) {
@@ -893,7 +899,7 @@ void RegisterReadProvenanceAnalysis::Impl::analyzeVarArgFunctions() {
   Summary.VarArgCallSites = VarArgSites;
 }
 
-static const char *varArgKindName(VarArgConsumptionKind kind) {
+const char *varArgConsumptionKindName(VarArgConsumptionKind kind) {
   switch (kind) {
   case VarArgConsumptionKind::NoVaStart:
     return "no-va-start";
@@ -963,7 +969,7 @@ void RegisterReadProvenanceAnalysis::print(llvm::raw_ostream &os) const {
         continue;
       }
       os << "\n    " << function->getName() << " "
-         << varArgKindName(info.Kind) << " call_sites=" << sitesIt->second;
+         << varArgConsumptionKindName(info.Kind) << " call_sites=" << sitesIt->second;
       if (info.Kind == VarArgConsumptionKind::Bounded) {
         os << " max_end_bits=" << info.MaxEndBits;
       }

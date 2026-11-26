@@ -1204,6 +1204,7 @@ bool writeMetricsJson(llvm::Module &module, const std::string &path,
   notdec::bin2llvm::NativeRegisterValueSourceAudit audit =
       notdec::bin2llvm::auditNativeRegisterValueSources(module,
                                                         abiForAllFunctions);
+  notdec::bin2llvm::RegisterReadProvenanceAnalysis provenance(module);
 
   uint64_t definitions = 0;
   uint64_t declarations = 0;
@@ -1271,14 +1272,39 @@ bool writeMetricsJson(llvm::Module &module, const std::string &path,
   output << "\n  },\n";
   output << "  \"poison_operand_instructions\": "
          << counts.PoisonOperandInstructions << ",\n";
+  uint64_t latentClobberReads = 0;
+  for (const notdec::bin2llvm::RegisterReadProvenance &read :
+       provenance.reads()) {
+    if (read.Kind == notdec::bin2llvm::RegisterReadKind::Placeholder &&
+        !read.Unobserved) {
+      ++latentClobberReads;
+    }
+  }
+  std::map<std::string, uint64_t> varargByStatus;
+  for (const auto &[function, info] :
+       provenance.summary().VarArgConsumption) {
+    const auto sitesIt =
+        provenance.summary().VarArgCallSites.find(function);
+    if (sitesIt != provenance.summary().VarArgCallSites.end()) {
+      varargByStatus[notdec::bin2llvm::varArgConsumptionKindName(info.Kind)] +=
+          sitesIt->second;
+    }
+  }
   output << "  \"register_reads\": {\n";
   output << "    \"local\": " << audit.LocalRegisterReads << ",\n";
   output << "    \"boundary\": " << audit.BoundaryRegisterReads << ",\n";
   output << "    \"partial_write_helpers\": " << audit.PartialWriteHelpers
          << ",\n";
   output << "    \"clobber_placeholders\": " << audit.ClobberPlaceholders
-         << "\n";
-  output << "  },\n";
+         << ",\n";
+  output << "    \"latent_clobber_reads\": " << latentClobberReads << ",\n";
+  output << "    \"unobserved\": " << provenance.summary().Unobserved
+         << ",\n";
+  output << "    \"by_sink\": ";
+  writeJsonCountMap(output, provenance.summary().Sinks, "    ");
+  output << ",\n    \"vararg_by_status\": ";
+  writeJsonCountMap(output, varargByStatus, "    ");
+  output << "\n  },\n";
   output << "  \"verify\": {\"ok\": " << (verified ? "true" : "false")
          << ", \"error\": \"" << jsonEscape(verifyMessage) << "\"}\n";
   output << "}\n";

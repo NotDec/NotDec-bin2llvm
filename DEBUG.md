@@ -173,8 +173,28 @@ scripts/native-register-read-provenance.py /tmp/hexx.ll \
 
 口径：`unobserved`（只有 dead/cycle）= 没有任何观察者的读，是清理应该删掉的部分；
 `vararg` = 内部变参调用点（`appendAbiVarArgSlots` 固定补满 6 个整型实参寄存器）。
+
+同样的分析已经落到 C++（更快，且 pipeline 内的裁剪判据以它为准）：
+
+```bash
+# 不跑 pipeline，只审计输入 IR；1s 级别
+build/bin/notdec-native-llvm /tmp/hexx.ll --register-read-audit
+
+# 追一条读，打印每类终点的见证路径
+build/bin/notdec-native-llvm /tmp/hexx.ll --register-read-audit \
+  --register-read-trace 'FUN_2a9cf0:%R9.return_read'
+```
+
+`--register-read-audit` 额外给每个变参 callee 的 va_list 消费状态：
+`unused`（可安全裁尾参）、`unused-but-indirect`（IR 可能丢了间接调用的 va_list 实参，不裁）、
+`consumed-external` / `consumed-indirect`、`bounded`、`escaped`。`interface-pruning` 每轮只对
+`unused` 的 callee 调 `trimUnusedVarArgTails`，以及删除 F2 判定的无用户返回字段；
+其余状态一律保守保留。`--metrics-json` 现在也输出 `register_reads.unobserved`、
+`latent_clobber_reads`、`by_sink`、`vararg_by_status`。
+
 设计、实测数据和例子见
-[`logs/20261126-01-native-read-source-audit-plan.md`](logs/20261126-01-native-read-source-audit-plan.md)。
+[`logs/20261126-02-native-interface-pruning-unified-plan.md`](logs/20261126-02-native-interface-pruning-unified-plan.md)
+（旧的源头审计记录在 [`logs/20261126-01-native-read-source-audit-plan.md`](logs/20261126-01-native-read-source-audit-plan.md)）。
 
 ## 3. 当前已经跑过的样本
 

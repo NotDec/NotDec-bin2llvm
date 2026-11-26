@@ -374,3 +374,34 @@ hexx64（stage0 快照，同一配置）：
   都当 sink）；尾参被裁掉后它们暴露出真正无观察者的身份。这也说明 audit 的 vararg sink
   对 `unused` callee 是过度乐观的，应以尾参裁剪后的结果为准。
 - 结论：**保留**。这是目前单步收益最大的一项（−250 读点，unknown/verify/ctest 无回归）。
+
+### 2026-11-26 S6：单遍实验 A（删掉第一遍 interface-pruning）回归
+
+用 `--config` 把第一遍 `interface-pruning` 删掉（保留 RE → instcombine → peephole →
+final-cleanup → pruning → instcombine → erase-dead-helpers），hexx64 同输入：
+
+| 指标 | 两遍（S4，默认） | 单遍（A） |
+|---|---:|---:|
+| local reads | **4,433** | 4,695（+262） |
+| boundary reads | **448** | 555（+107） |
+| 残留占位 | **214** | 241（+27） |
+| unknown | 21 | 21 |
+| vararg_tails_removed | 173 | 50 |
+| return_fields_removed | 3,459 + 114 | 1,773 |
+| 时间 | 290.3 s | 264.6 s |
+
+结论：单遍只省 26 s，但多 262 条 local、107 条 boundary、27 个占位。**保持两遍**，
+S6 的“单遍”方向不采纳；第二遍在 final-cleanup 之后仍然有真实收益（新增的
+dead extract/占位需要再裁一轮）。
+
+### 2026-11-26 S7：工具层报告与 metrics
+
+- `--register-read-audit`（只读）输出：读点总量、按寄存器、按终点（external/vararg/store/
+  abi_return/control/address/indirect/intrinsic）、无观察者分组、变参 callee 的消费状态；
+  `--register-read-trace FN:VAL` 打印单条读的见证路径。
+- `--metrics-json` 的 `register_reads` 新增：
+  `latent_clobber_reads`（仍有观察者的残留占位）、`unobserved`、`by_sink`、`vararg_by_status`。
+- `DEBUG.md` §2.4 已补 C++ 审计、vararg 状态含义和 metrics 字段说明。
+
+当前最终口径（hexx64，S4 两遍默认）：reads=5,095（local 4,433 + boundary 448 + 占位 214），
+unobserved=628，unknown=21，verify ok，290 s。
