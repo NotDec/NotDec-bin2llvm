@@ -508,3 +508,21 @@ audit 增加 `unobserved(dead/cycle)` 计数（用 `findDeadWitness` 判断路�
 - 37 条是纯环，除非改程序语义，否则不能删；
 - 因此 S5 的“收紧 usedDroppedReturns”在当前单阶段 apply 下已到边界；进一步收益要靠
   channel DAE，工作量与风险都大，先记录证据、保持现状。
+
+### 2026-11-26 S5d 实验：apply 改成“调用者优先”顺序（回归，已回退）
+
+用 `CallGraph` 的 SCC 把 apply 的函数顺序改成 caller-first，想让调用者的 ret 重建先移除
+call 结果的使用。hexx64：
+
+| 指标 | 模块顺序（S5c） | caller-first |
+|---|---:|---:|
+| local reads | **4,433** | 4,466 |
+| boundary reads | **448** | 555 |
+| 占位 | 214 | 214 |
+| return_fields_removed | **3,459 + 114** | 1,435 + 376 |
+| skipped | 777 + 525 | 689 + 574 |
+| 时间 | 288.5 s | 306.2 s |
+
+回归明显：重建的函数从 2,797 掉到 831，boundary 读 +107。原因是 apply 的“分析→应用”是
+按轮交替的，caller-first 让调用者先改类型，下一轮分析看到的调用图已变，callee 的裁剪
+判定跟着变差；顺序不是纯粹的数据依赖问题。**已回退**，保持模块顺序。
