@@ -466,3 +466,28 @@ unobserved=628，unknown=21，verify ok，290 s。
 （否则分析会把它标成 useful，不会进 `dropped_returns`），所以理论上可删；难点仍是删除顺序。
 S5b 的“两阶段 apply”就按这个场景设计：阶段 1 重建类型/ret 并让死链自然失去根，DCE 后
 调用结果变 `use_empty`，阶段 2 再重写调用点。
+
+### 2026-11-26 S5c：ret 重建改逐字段取源（中性，保留）
+
+`apply` 重建 ret 时不再对整块 `oldValue` 做 `extractvalue`，而是用
+`extractAggregateField(oldValue, index)` 逐字段取源值（insertvalue 链直接拿插入值），
+并校验取出的类型与字段类型一致，不一致退回 `extractvalue`。
+
+hexx64：
+
+| 指标 | S5 前 | S5c |
+|---|---:|---:|
+| local reads | 4,433 | 4,433 |
+| 占位 | 214 | 214 |
+| unobserved | 628 | 628 |
+| unknown | 21 | 21 |
+| dead_values_removed（第一遍） | 75,500 | 75,809（+309） |
+| scalarized（第一遍） | 1,709 | **158** |
+| skipped（第一/二遍） | 777 / 600 | 777 / 525 |
+| 时间 | 295.5 s | 288.5 s |
+| verify | ok | ok |
+| ctest | 22/23 | 22/23 |
+
+结论：读数/无观察者数不变，但死值多删 309、scalarize 工作从 1,709 降到 158，说明 ret 不再
+持有旧聚合链；这是后续 channel DAE 需要的前置性质，**保留**。跳过函数仍有 ~97 个/轮
+（777/8；第二遍 525/8），`scalar_return_used` 仍是大头，但减少轮次内的用户要等两阶段 apply。

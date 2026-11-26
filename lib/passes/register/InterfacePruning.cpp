@@ -1326,10 +1326,18 @@ NativeInterfacePruningApplySummary applyNativeInterfacePruning(
         llvm::Value *oldValue = ret->getReturnValue();
         std::vector<llvm::Value *> values;
         for (unsigned index : keptReturns) {
-          values.push_back(oldStruct == nullptr
-                               ? oldValue
-                               : builder.CreateExtractValue(
-                                     oldValue, {index}, "iface.ret"));
+          if (oldStruct == nullptr) {
+            values.push_back(oldValue);
+            continue;
+          }
+          // 逐字段取源值：如果 oldValue 是 insertvalue 链，直接拿该字段的来源，
+          // 不要让新 ret 继续引用整块聚合；否则被裁字段的死链会一直有人用，
+          // 下一轮 apply 仍会以“调用结果还有用户”跳过。
+          llvm::Value *field = extractAggregateField(oldValue, index, ret);
+          if (field->getType() != oldStruct->getElementType(index)) {
+            field = builder.CreateExtractValue(oldValue, {index}, "iface.ret");
+          }
+          values.push_back(field);
         }
         if (newReturn->isVoidTy()) {
           builder.CreateRetVoid();
