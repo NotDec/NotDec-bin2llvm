@@ -209,6 +209,21 @@ if (BUILD_TESTING)
       native_interface_pruning_test
   )
 
+  add_executable(native_register_read_provenance_test
+    tests/native_register_read_provenance_test.cpp
+  )
+
+  target_link_libraries(native_register_read_provenance_test
+    PRIVATE
+      notdec-bin2llvm-core
+  )
+
+  add_test(
+    NAME notdec.native_register_read_provenance
+    COMMAND
+      native_register_read_provenance_test
+  )
+
   add_executable(native_spill_reload_forward_test
     tests/native_spill_reload_forward_test.cpp
   )

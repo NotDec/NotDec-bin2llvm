@@ -1,0 +1,877 @@
+#include "notdec-bin2llvm/passes/register/RegisterReadProvenance.h"
+
+#include "RegisterModel.h"
+
+#include "notdec-bin2llvm/intrinsics/NativeRegisterPartialRead.h"
+#include "notdec-bin2llvm/passes/register/NativeInterfacePruning.h"
+
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/ADT/SmallVector.h"
+#include "llvm/IR/CFG.h"
+#include "llvm/IR/Constants.h"
+#include "llvm/IR/Function.h"
+#include "llvm/IR/GlobalVariable.h"
+#include "llvm/IR/InstIterator.h"
+#include "llvm/IR/Instructions.h"
+#include "llvm/IR/IntrinsicInst.h"
+#include "llvm/IR/Metadata.h"
+#include "llvm/IR/Module.h"
+#include "llvm/IR/Operator.h"
+#include "llvm/Support/raw_ostream.h"
+
+#include <algorithm>
+#include <deque>
+#include <map>
+#include <optional>
+#include <set>
+#include <string>
+#include <tuple>
+#include <utility>
+#include <vector>
+
+namespace notdec::bin2llvm {
+
+namespace {
+
+// ----------------------------- 基础设施 ---------------------------------
+
+bool isRegisterGlobal(const llvm::Value *value) {
+  if (value == nullptr || !value->getType()->isPointerTy()) {
+    return false;
+  }
+  const llvm::Value *underlying = value->stripPointerCasts();
+  auto *global = llvm::dyn_cast_or_null<llvm::GlobalVariable>(
+      const_cast<llvm::Value *>(underlying));
+  return global != nullptr && global->getMetadata("notdec.register") != nullptr;
+}
+
+std::string metadataField(const llvm::MDNode *node, llvm::StringRef key) {
+  if (node == nullptr) {
+    return "";
+  }
+  const std::string prefix = (key + "=").str();
+  for (const llvm::MDOperand &operand : node->operands()) {
+    auto *text = llvm::dyn_cast_or_null<llvm::MDString>(operand.get());
+    if (text == nullptr) {
+      continue;
+    }
+    llvm::StringRef value = text->getString();
+    if (value.starts_with(prefix)) {
+      return value.drop_front(prefix.size()).str();
+    }
+  }
+  return "";
+}
+
+const llvm::Function *functionOf(const llvm::Value *value) {
+  if (auto *argument = llvm::dyn_cast<llvm::Argument>(value)) {
+    return argument->getParent();
+  }
+  if (auto *instruction = llvm::dyn_cast<llvm::Instruction>(value)) {
+    return instruction->getFunction();
+  }
+  return nullptr;
+}
+
+unsigned valueBitWidth(const llvm::Value *value) {
+  if (value == nullptr || !value->getType()->isIntegerTy()) {
+    return 0;
+  }
+  return value->getType()->getIntegerBitWidth();
+}
+
+std::string describeValue(const llvm::Value *value) {
+  if (value == nullptr) {
+    return "<null>";
+  }
+  if (!value->getName().empty()) {
+    return value->getName().str();
+  }
+  std::string text;
+  llvm::raw_string_ostream stream(text);
+  value->printAsOperand(stream, false);
+  return stream.str();
+}
+
+// 每个 root 类别一位；Mask 是“从该节点出发能到达哪些类别”的并集。
+enum RootBit : uint32_t {
+  BitExternal = 1u << 0,
+  BitIndirect = 1u << 1,
+  BitVarArg = 1u << 2,
+  BitAbiReturn = 1u << 3,
+  BitStore = 1u << 4,
+  BitControl = 1u << 5,
+  BitAddress = 1u << 6,
+  BitIntrinsic = 1u << 7,
+  BitNoDirectCaller = 1u << 8,
+  BitUnknown = 1u << 9,
+};
+
+uint32_t bitOf(RegisterReadRootKind kind) {
+  switch (kind) {
+  case RegisterReadRootKind::ExternalArgument:
+    return BitExternal;
+  case RegisterReadRootKind::IndirectArgument:
+    return BitIndirect;
+  case RegisterReadRootKind::VarArgArgument:
+    return BitVarArg;
+  case RegisterReadRootKind::AbiReturn:
+    return BitAbiReturn;
+  case RegisterReadRootKind::ObservableStore:
+    return BitStore;
+  case RegisterReadRootKind::ControlFlow:
+    return BitControl;
+  case RegisterReadRootKind::AddressUse:
+    return BitAddress;
+  case RegisterReadRootKind::IntrinsicArgument:
+    return BitIntrinsic;
+  case RegisterReadRootKind::NoDirectCaller:
+    return BitNoDirectCaller;
+  case RegisterReadRootKind::Dead:
+  case RegisterReadRootKind::Cycle:
+  case RegisterReadRootKind::Unknown:
+    return BitUnknown;
+  }
+  return BitUnknown;
+}
+
+RegisterReadRootKind enumOf(uint32_t bit) {
+  switch (bit) {
+  case BitExternal:
+    return RegisterReadRootKind::ExternalArgument;
+  case BitIndirect:
+    return RegisterReadRootKind::IndirectArgument;
+  case BitVarArg:
+    return RegisterReadRootKind::VarArgArgument;
+  case BitAbiReturn:
+    return RegisterReadRootKind::AbiReturn;
+  case BitStore:
+    return RegisterReadRootKind::ObservableStore;
+  case BitControl:
+    return RegisterReadRootKind::ControlFlow;
+  case BitAddress:
+    return RegisterReadRootKind::AddressUse;
+  case BitIntrinsic:
+    return RegisterReadRootKind::IntrinsicArgument;
+  case BitNoDirectCaller:
+    return RegisterReadRootKind::NoDirectCaller;
+  default:
+    return RegisterReadRootKind::Unknown;
+  }
+}
+
+const char *rootKindName(RegisterReadRootKind kind) {
+  switch (kind) {
+  case RegisterReadRootKind::ExternalArgument:
+    return "external";
+  case RegisterReadRootKind::IndirectArgument:
+    return "indirect";
+  case RegisterReadRootKind::VarArgArgument:
+    return "vararg";
+  case RegisterReadRootKind::AbiReturn:
+    return "abi_return";
+  case RegisterReadRootKind::ObservableStore:
+    return "store";
+  case RegisterReadRootKind::ControlFlow:
+    return "control";
+  case RegisterReadRootKind::AddressUse:
+    return "address";
+  case RegisterReadRootKind::IntrinsicArgument:
+    return "intrinsic";
+  case RegisterReadRootKind::NoDirectCaller:
+    return "no_direct_caller";
+  case RegisterReadRootKind::Dead:
+    return "dead";
+  case RegisterReadRootKind::Cycle:
+    return "cycle";
+  case RegisterReadRootKind::Unknown:
+    return "unknown";
+  }
+  return "unknown";
+}
+
+bool isTerminalSinkBit(uint32_t bit) {
+  return bit == BitExternal || bit == BitIndirect || bit == BitVarArg ||
+         bit == BitAbiReturn || bit == BitStore || bit == BitControl ||
+         bit == BitAddress || bit == BitIntrinsic;
+}
+
+// ----------------------------- 图节点 -----------------------------------
+
+struct NodeKey {
+  const llvm::Value *Value = nullptr;
+  // -1：标量或整块聚合；>=0：跟踪返回 struct 的第 field 个字段。
+  int Field = -1;
+
+  bool operator==(const NodeKey &other) const {
+    return Value == other.Value && Field == other.Field;
+  }
+};
+
+struct NodeKeyInfo {
+  static inline NodeKey getEmptyKey() { return NodeKey{nullptr, -2}; }
+  static inline NodeKey getTombstoneKey() {
+    return NodeKey{reinterpret_cast<const llvm::Value *>(1), -2};
+  }
+  static unsigned getHashValue(const NodeKey &key) {
+    return llvm::DenseMapInfo<std::pair<const llvm::Value *, int>>::getHashValue(
+        {key.Value, key.Field});
+  }
+  static bool isEqual(const NodeKey &lhs, const NodeKey &rhs) {
+    return lhs == rhs;
+  }
+};
+
+struct UseClassification {
+  uint32_t TerminalMask = 0;
+  llvm::SmallVector<NodeKey, 4> Children;
+};
+
+} // namespace
+
+// ----------------------------- 实现 -------------------------------------
+
+struct RegisterReadProvenanceAnalysis::Impl {
+  llvm::Module &Module;
+  RegisterReadProvenanceOptions Options;
+  std::vector<RegisterReadProvenance> Reads;
+  RegisterReadAuditSummary Summary;
+
+  std::map<const llvm::Function *, std::vector<const llvm::CallBase *>>
+      Callers;
+
+  // 节点图：按发现顺序存，边双向存一份（前驱用于数据流回灌）。
+  struct GraphNode {
+    NodeKey Key;
+    uint32_t TerminalMask = 0;
+    llvm::SmallVector<unsigned, 4> Children;
+    llvm::SmallVector<unsigned, 4> Predecessors;
+    uint32_t Mask = 0;
+  };
+  std::vector<GraphNode> Nodes;
+  llvm::DenseMap<NodeKey, unsigned, NodeKeyInfo> NodeIds;
+  bool BudgetExceeded = false;
+
+  Impl(llvm::Module &module, const RegisterReadProvenanceOptions &options)
+      : Module(module), Options(options) {}
+
+  void buildCallers();
+  void collectReads();
+  void discoverGraph();
+  void solveMasks();
+  void analyzeReads();
+
+  unsigned nodeFor(NodeKey key);
+  void expandUse(NodeKey node, const llvm::Use &use,
+                 UseClassification &classification) const;
+  std::string describeTerminal(NodeKey node, uint32_t bit) const;
+  std::string describeEdge(NodeKey from, NodeKey to) const;
+
+  void addRead(const llvm::Function &function, llvm::Instruction &read,
+               RegisterReadKind kind, llvm::StringRef unit, uint64_t offset,
+               uint64_t width);
+  std::string survivalReason(const RegisterReadProvenance &read) const;
+  bool findWitness(unsigned node, uint32_t bit,
+                   std::vector<std::string> &path,
+                   std::set<unsigned> &visiting);
+};
+
+void RegisterReadProvenanceAnalysis::Impl::buildCallers() {
+  for (llvm::Function &function : Module) {
+    if (function.isDeclaration()) {
+      continue;
+    }
+    for (llvm::Instruction &instruction : llvm::instructions(function)) {
+      auto *call = llvm::dyn_cast<llvm::CallBase>(&instruction);
+      if (call == nullptr) {
+        continue;
+      }
+      if (const llvm::Function *callee = call->getCalledFunction()) {
+        Callers[callee].push_back(call);
+      }
+    }
+  }
+}
+
+void RegisterReadProvenanceAnalysis::Impl::addRead(
+    const llvm::Function &function, llvm::Instruction &read,
+    RegisterReadKind kind, llvm::StringRef unit, uint64_t offset,
+    uint64_t width) {
+  RegisterReadProvenance provenance;
+  provenance.Function = &function;
+  provenance.Read = &read;
+  provenance.Kind = kind;
+  provenance.Unit = unit.str();
+  provenance.Offset = offset;
+  provenance.Width = width;
+  Reads.push_back(std::move(provenance));
+}
+
+void RegisterReadProvenanceAnalysis::Impl::collectReads() {
+  for (llvm::Function &function : Module) {
+    if (function.isDeclaration()) {
+      continue;
+    }
+    for (llvm::Instruction &instruction : llvm::instructions(function)) {
+      if (auto *load = llvm::dyn_cast<llvm::LoadInst>(&instruction)) {
+        const llvm::Value *pointer = load->getPointerOperand();
+        if (!isRegisterGlobal(pointer)) {
+          continue;
+        }
+        auto *global =
+            llvm::dyn_cast<llvm::GlobalVariable>(pointer->stripPointerCasts());
+        if (global == nullptr) {
+          continue;
+        }
+        RegisterReadKind kind = RegisterReadKind::Entry;
+        if (instruction.getMetadata(
+                "notdec.register.summary_ssa.call_effect_read") != nullptr) {
+          kind = RegisterReadKind::PostCall;
+        }
+        addRead(function, instruction, kind, unitName(*global), 0,
+                valueBitWidth(load));
+        continue;
+      }
+      auto *call = llvm::dyn_cast<llvm::CallBase>(&instruction);
+      if (call == nullptr) {
+        continue;
+      }
+      if (std::optional<NativeRegisterPartialReadInfo> info =
+              parseNativeRegisterPartialRead(*call)) {
+        if (info->Global == nullptr) {
+          continue;
+        }
+        RegisterReadKind kind = RegisterReadKind::RangeEntry;
+        if (instruction.getMetadata(
+                "notdec.register.summary_ssa.call_effect_read") != nullptr) {
+          kind = RegisterReadKind::PostCall;
+        }
+        addRead(function, instruction, kind, unitName(*info->Global),
+                info->BitOffset, info->ReadWidth);
+        continue;
+      }
+      const llvm::Function *callee = call->getCalledFunction();
+      if (callee != nullptr &&
+          callee->getName().starts_with(
+              "notdec.register.summary_clobber.")) {
+        std::string unit = metadataField(
+            instruction.getMetadata(
+                "notdec.register.summary_ssa.call_value"),
+            "name");
+        addRead(function, instruction, RegisterReadKind::Placeholder, unit, 0,
+                valueBitWidth(call));
+      }
+    }
+  }
+}
+
+unsigned RegisterReadProvenanceAnalysis::Impl::nodeFor(NodeKey key) {
+  auto it = NodeIds.find(key);
+  if (it != NodeIds.end()) {
+    return it->second;
+  }
+  const unsigned id = static_cast<unsigned>(Nodes.size());
+  Nodes.push_back(GraphNode{key});
+  NodeIds[key] = id;
+  return id;
+}
+
+void RegisterReadProvenanceAnalysis::Impl::expandUse(
+    NodeKey node, const llvm::Use &use, UseClassification &classification) const {
+  const llvm::Value *value = node.Value;
+  llvm::User *user = use.getUser();
+
+  auto addChild = [&](const llvm::Value *child, int field) {
+    if (child != nullptr) {
+      classification.Children.push_back(NodeKey{child, field});
+    }
+  };
+
+  if (auto *call = llvm::dyn_cast<llvm::CallBase>(user)) {
+    const unsigned operandNo = use.getOperandNo();
+    if (operandNo >= call->arg_size()) {
+      classification.TerminalMask |= BitIndirect;
+      return;
+    }
+    const llvm::Function *callee = call->getCalledFunction();
+    if (callee == nullptr) {
+      classification.TerminalMask |= BitIndirect;
+      return;
+    }
+    llvm::StringRef name = callee->getName();
+    if (name.starts_with("llvm.") || name.starts_with("notdec.")) {
+      classification.TerminalMask |= BitIntrinsic;
+      return;
+    }
+    if (callee->isDeclaration() ||
+        isInterfacePruningExternallyVisible(*callee)) {
+      classification.TerminalMask |= BitExternal;
+      return;
+    }
+    if (operandNo >= callee->arg_size()) {
+      classification.TerminalMask |= BitVarArg;
+      return;
+    }
+    addChild(callee->getArg(operandNo), -1);
+    return;
+  }
+
+  if (auto *ret = llvm::dyn_cast<llvm::ReturnInst>(user)) {
+    const llvm::Function *retFunction = ret->getFunction();
+    if (retFunction != nullptr &&
+        isInterfacePruningExternallyVisible(*retFunction)) {
+      classification.TerminalMask |= BitAbiReturn;
+      return;
+    }
+    const auto callersIt = Callers.find(retFunction);
+    if (callersIt == Callers.end() || callersIt->second.empty()) {
+      classification.TerminalMask |= BitNoDirectCaller;
+      return;
+    }
+    for (const llvm::CallBase *call : callersIt->second) {
+      if (call->getType()->isVoidTy()) {
+        classification.TerminalMask |= BitUnknown;
+        continue;
+      }
+      addChild(call, node.Field);
+    }
+    return;
+  }
+
+  if (auto *store = llvm::dyn_cast<llvm::StoreInst>(user)) {
+    (void)store;
+    classification.TerminalMask |= BitStore;
+    return;
+  }
+
+  if (auto *load = llvm::dyn_cast<llvm::LoadInst>(user)) {
+    (void)load;
+    classification.TerminalMask |= BitAddress;
+    return;
+  }
+
+  if (llvm::isa<llvm::BranchInst>(user) || llvm::isa<llvm::SwitchInst>(user) ||
+      llvm::isa<llvm::IndirectBrInst>(user) ||
+      llvm::isa<llvm::ResumeInst>(user)) {
+    classification.TerminalMask |= BitControl;
+    return;
+  }
+
+  if (auto *extract = llvm::dyn_cast<llvm::ExtractValueInst>(user)) {
+    if (extract->getNumIndices() != 1 || node.Field < 0) {
+      addChild(extract, -1);
+      return;
+    }
+    const unsigned index = extract->getIndices().front();
+    if (static_cast<int>(index) == node.Field) {
+      addChild(extract, -1);
+    }
+    return;
+  }
+
+  if (auto *insert = llvm::dyn_cast<llvm::InsertValueInst>(user)) {
+    if (insert->getNumIndices() != 1) {
+      addChild(insert, node.Field);
+      return;
+    }
+    const unsigned index = insert->getIndices().front();
+    if (insert->getInsertedValueOperand() == value) {
+      addChild(insert, static_cast<int>(index));
+    } else {
+      addChild(insert, node.Field);
+    }
+    return;
+  }
+
+  if (llvm::isa<llvm::PHINode>(user) || llvm::isa<llvm::SelectInst>(user) ||
+      llvm::isa<llvm::CastInst>(user) ||
+      llvm::isa<llvm::BinaryOperator>(user) ||
+      llvm::isa<llvm::UnaryOperator>(user) ||
+      llvm::isa<llvm::GetElementPtrInst>(user) ||
+      llvm::isa<llvm::FreezeInst>(user) || llvm::isa<llvm::CmpInst>(user)) {
+    addChild(llvm::cast<llvm::Instruction>(user), node.Field);
+    return;
+  }
+
+  if (auto *instruction = llvm::dyn_cast<llvm::Instruction>(user)) {
+    if (!instruction->getType()->isVoidTy()) {
+      addChild(instruction, node.Field);
+    } else {
+      classification.TerminalMask |= BitUnknown;
+    }
+    return;
+  }
+
+  classification.TerminalMask |= BitUnknown;
+}
+
+void RegisterReadProvenanceAnalysis::Impl::discoverGraph() {
+  // 从每条读出发做一次 BFS，建出可达子图。
+  std::deque<unsigned> worklist;
+  for (RegisterReadProvenance &read : Reads) {
+    const unsigned id = nodeFor(NodeKey{read.Read, -1});
+    worklist.push_back(id);
+  }
+  while (!worklist.empty()) {
+    const unsigned id = worklist.front();
+    worklist.pop_front();
+    GraphNode &node = Nodes[id];
+    if (node.TerminalMask != 0 || !node.Children.empty()) {
+      continue; // 已展开
+    }
+    if (Options.MaxNodes != 0 && Nodes.size() >= Options.MaxNodes) {
+      BudgetExceeded = true;
+      node.TerminalMask |= BitUnknown;
+      continue;
+    }
+    // nodeFor(child) 可能让 Nodes 重新分配，不能在跨调用期间持有 node 引用。
+    const NodeKey key = node.Key;
+    uint32_t terminalMask = 0;
+    llvm::SmallVector<unsigned, 8> childIds;
+    for (const llvm::Use &use : key.Value->uses()) {
+      UseClassification classification;
+      expandUse(key, use, classification);
+      terminalMask |= classification.TerminalMask;
+      for (const NodeKey &child : classification.Children) {
+        childIds.push_back(nodeFor(child));
+      }
+    }
+    Nodes[id].TerminalMask |= terminalMask;
+    for (unsigned childId : childIds) {
+      Nodes[id].Children.push_back(childId);
+      Nodes[childId].Predecessors.push_back(id);
+      worklist.push_back(childId);
+    }
+  }
+}
+
+void RegisterReadProvenanceAnalysis::Impl::solveMasks() {
+  // 单调数据流：mask(node) = terminal(node) ∪ ⋃ mask(child)。
+  // 环由 worklist 收敛处理，不需要在栈切割。
+  std::deque<unsigned> worklist;
+  for (unsigned id = 0; id < Nodes.size(); ++id) {
+    Nodes[id].Mask = Nodes[id].TerminalMask;
+    worklist.push_back(id);
+  }
+  while (!worklist.empty()) {
+    const unsigned id = worklist.front();
+    worklist.pop_front();
+    GraphNode &node = Nodes[id];
+    uint32_t mask = node.TerminalMask;
+    for (unsigned child : node.Children) {
+      mask |= Nodes[child].Mask;
+    }
+    if (mask == node.Mask) {
+      continue;
+    }
+    node.Mask = mask;
+    for (unsigned predecessor : node.Predecessors) {
+      worklist.push_back(predecessor);
+    }
+  }
+}
+
+std::string
+RegisterReadProvenanceAnalysis::Impl::describeTerminal(NodeKey node,
+                                                       uint32_t bit) const {
+  // 只给 witness/打印用：重新扫一遍这个节点的 use，找对应类别的 detail。
+  for (const llvm::Use &use : node.Value->uses()) {
+    UseClassification classification;
+    expandUse(node, use, classification);
+    if ((classification.TerminalMask & bit) == 0) {
+      continue;
+    }
+    llvm::User *user = use.getUser();
+    if (auto *call = llvm::dyn_cast<llvm::CallBase>(user)) {
+      const llvm::Function *callee = call->getCalledFunction();
+      std::string text = callee == nullptr
+                             ? "<indirect>"
+                             : callee->getName().str();
+      if (bit == BitVarArg && callee != nullptr) {
+        text += " arg#" + std::to_string(use.getOperandNo());
+      }
+      text += " @" + std::string(call->getFunction()->getName()) + ":" +
+              describeValue(call);
+      return text;
+    }
+    if (auto *instruction = llvm::dyn_cast<llvm::Instruction>(user)) {
+      return std::string(instruction->getFunction()->getName()) + ":" +
+             describeValue(instruction);
+    }
+  }
+  return "";
+}
+
+std::string
+RegisterReadProvenanceAnalysis::Impl::describeEdge(NodeKey from,
+                                                   NodeKey to) const {
+  const llvm::Function *fromFunction = functionOf(from.Value);
+  const llvm::Function *toFunction = functionOf(to.Value);
+  if (llvm::isa<llvm::ReturnInst>(from.Value)) {
+    return "ret -> " + describeValue(to.Value);
+  }
+  if (auto *argument = llvm::dyn_cast<llvm::Argument>(to.Value)) {
+    return "arg#" + std::to_string(argument->getArgNo()) + " -> " +
+           argument->getParent()->getName().str() + "(" +
+           describeValue(to.Value) + ")";
+  }
+  if (fromFunction != nullptr && toFunction != nullptr &&
+      fromFunction != toFunction) {
+    return describeValue(to.Value);
+  }
+  return "";
+}
+
+std::string RegisterReadProvenanceAnalysis::Impl::survivalReason(
+    const RegisterReadProvenance &read) const {
+  if (read.Kind == RegisterReadKind::Placeholder) {
+    return "placeholder_metadata";
+  }
+  if (read.Function != nullptr && read.Function->isVarArg() &&
+      read.Kind == RegisterReadKind::Entry) {
+    return "vararg_return_skip";
+  }
+  return "";
+}
+
+void RegisterReadProvenanceAnalysis::Impl::analyzeReads() {
+  for (RegisterReadProvenance &read : Reads) {
+    auto it = NodeIds.find(NodeKey{read.Read, -1});
+    const uint32_t mask = it == NodeIds.end() ? 0 : Nodes[it->second].Mask;
+    read.Unobserved = mask == 0;
+    if (read.Unobserved) {
+      RegisterReadRoot root;
+      root.Kind = RegisterReadRootKind::Dead;
+      root.Function = read.Function;
+      root.Detail = "no sink";
+      read.Roots.push_back(std::move(root));
+    } else {
+      for (uint32_t bit = 1; bit != 0 && bit <= BitUnknown; bit <<= 1) {
+        if ((mask & bit) == 0) {
+          continue;
+        }
+        RegisterReadRoot root;
+        root.Kind = enumOf(bit);
+        read.Roots.push_back(std::move(root));
+        if (isTerminalSinkBit(bit)) {
+          ++Summary.Sinks[rootKindName(enumOf(bit))];
+        }
+      }
+    }
+    read.SurvivalReason = survivalReason(read);
+    ++Summary.Reads;
+    switch (read.Kind) {
+    case RegisterReadKind::Entry:
+      ++Summary.EntryReads;
+      break;
+    case RegisterReadKind::RangeEntry:
+      ++Summary.RangeEntryReads;
+      break;
+    case RegisterReadKind::PostCall:
+      ++Summary.PostCallReads;
+      break;
+    case RegisterReadKind::Placeholder:
+      ++Summary.Placeholders;
+      break;
+    }
+    ++Summary.Units[read.Unit];
+    if (read.Unobserved) {
+      ++Summary.Unobserved;
+    }
+  }
+}
+
+bool RegisterReadProvenanceAnalysis::Impl::findWitness(
+    unsigned nodeId, uint32_t bit, std::vector<std::string> &path,
+    std::set<unsigned> &visiting) {
+  if (!visiting.insert(nodeId).second) {
+    return false;
+  }
+  GraphNode &node = Nodes[nodeId];
+  if ((node.Mask & bit) == 0) {
+    visiting.erase(nodeId);
+    return false;
+  }
+  if ((node.TerminalMask & bit) != 0) {
+    std::string detail = describeTerminal(node.Key, bit);
+    if (!detail.empty()) {
+      path.push_back(detail);
+    }
+    visiting.erase(nodeId);
+    return true;
+  }
+  for (unsigned childId : node.Children) {
+    if ((Nodes[childId].Mask & bit) == 0) {
+      continue;
+    }
+    std::vector<std::string> sub;
+    if (!findWitness(childId, bit, sub, visiting)) {
+      continue;
+    }
+    std::string hop = describeEdge(node.Key, Nodes[childId].Key);
+    if (!hop.empty()) {
+      path.push_back(hop);
+    }
+    path.insert(path.end(), sub.begin(), sub.end());
+    visiting.erase(nodeId);
+    return true;
+  }
+  visiting.erase(nodeId);
+  return false;
+}
+
+// ----------------------------- 对外接口 ---------------------------------
+
+RegisterReadProvenanceAnalysis::RegisterReadProvenanceAnalysis(
+    llvm::Module &module, const RegisterReadProvenanceOptions &options)
+    : Impl_(std::make_unique<Impl>(module, options)) {
+  Impl_->buildCallers();
+  Impl_->collectReads();
+  Impl_->discoverGraph();
+  Impl_->solveMasks();
+  Impl_->analyzeReads();
+}
+
+RegisterReadProvenanceAnalysis::~RegisterReadProvenanceAnalysis() = default;
+
+const std::vector<RegisterReadProvenance> &
+RegisterReadProvenanceAnalysis::reads() const {
+  return Impl_->Reads;
+}
+
+const RegisterReadAuditSummary &RegisterReadProvenanceAnalysis::summary() const {
+  return Impl_->Summary;
+}
+
+void RegisterReadProvenanceAnalysis::print(llvm::raw_ostream &os) const {
+  const RegisterReadAuditSummary &summary = Impl_->Summary;
+  os << "Native register read audit: reads=" << summary.Reads
+     << " entry=" << summary.EntryReads
+     << " range_entry=" << summary.RangeEntryReads
+     << " post_call=" << summary.PostCallReads
+     << " placeholders=" << summary.Placeholders
+     << " unobserved=" << summary.Unobserved << "\n";
+  os << "  sinks:";
+  for (const auto &[name, count] : summary.Sinks) {
+    os << " " << name << "=" << count;
+  }
+  os << "\n  units:";
+  for (const auto &[name, count] : summary.Units) {
+    os << " " << name << "=" << count;
+  }
+  os << "\n";
+
+  std::map<std::pair<std::string, std::string>, uint64_t> groups;
+  std::map<std::pair<std::string, std::string>, const RegisterReadProvenance *>
+      examples;
+  for (const RegisterReadProvenance &read : Impl_->Reads) {
+    if (!read.Unobserved) {
+      continue;
+    }
+    std::pair<std::string, std::string> key{
+        read.Function == nullptr ? "<null>" : read.Function->getName().str(),
+        read.SurvivalReason};
+    ++groups[key];
+    examples.emplace(key, &read);
+  }
+  for (const auto &[key, count] : groups) {
+    os << "  unobserved " << key.first;
+    if (!key.second.empty()) {
+      os << " [" << key.second << "]";
+    }
+    os << " x" << count;
+    const auto exampleIt = examples.find(key);
+    if (exampleIt != examples.end() && exampleIt->second != nullptr) {
+      const RegisterReadProvenance &read = *exampleIt->second;
+      os << " e.g. " << read.Unit << "[" << read.Offset << ":"
+         << read.Width << "]";
+    }
+    os << "\n";
+  }
+}
+
+bool RegisterReadProvenanceAnalysis::printTrace(llvm::StringRef functionValue,
+                                                llvm::raw_ostream &os) const {
+  const RegisterReadProvenance *match = nullptr;
+  llvm::StringRef functionName = functionValue;
+  llvm::StringRef valueName;
+  if (functionValue.contains(':')) {
+    auto split = functionValue.split(':');
+    functionName = split.first;
+    valueName = split.second;
+  } else if (functionValue.contains('@')) {
+    auto split = functionValue.split('@');
+    functionName = split.first;
+    valueName = split.second;
+  }
+  for (const RegisterReadProvenance &read : Impl_->Reads) {
+    if (read.Function == nullptr ||
+        read.Function->getName() != functionName) {
+      continue;
+    }
+    if (!valueName.empty()) {
+      std::string name = read.Read->getName().str();
+      llvm::StringRef probe = valueName;
+      probe.consume_front("%");
+      if (name != probe) {
+        continue;
+      }
+    }
+    match = &read;
+    break;
+  }
+  if (match == nullptr) {
+    os << "read not found: " << functionValue << "\n";
+    return false;
+  }
+  os << functionName << ":" << describeValue(match->Read) << " "
+     << match->Unit << "[" << match->Offset << ":" << match->Width << "]"
+     << " kind=";
+  switch (match->Kind) {
+  case RegisterReadKind::Entry:
+    os << "entry";
+    break;
+  case RegisterReadKind::RangeEntry:
+    os << "range_entry";
+    break;
+  case RegisterReadKind::PostCall:
+    os << "post_call";
+    break;
+  case RegisterReadKind::Placeholder:
+    os << "placeholder";
+    break;
+  }
+  os << " unobserved=" << (match->Unobserved ? "true" : "false")
+     << " survival=" << match->SurvivalReason << "\n";
+  auto it = Impl_->NodeIds.find(NodeKey{match->Read, -1});
+  if (it == Impl_->NodeIds.end()) {
+    return true;
+  }
+  const uint32_t mask = Impl_->Nodes[it->second].Mask;
+  if (mask == 0) {
+    os << "  [dead] no sink reachable\n";
+    return true;
+  }
+  for (uint32_t bit = 1; bit != 0 && bit <= BitUnknown; bit <<= 1) {
+    if ((mask & bit) == 0) {
+      continue;
+    }
+    os << "  [" << rootKindName(enumOf(bit)) << "]\n";
+    std::vector<std::string> path;
+    std::set<unsigned> visiting;
+    if (Impl_->findWitness(it->second, bit, path, visiting)) {
+      os << "    ";
+      for (size_t index = 0; index < path.size(); ++index) {
+        if (index != 0) {
+          os << " -> ";
+        }
+        os << path[index];
+      }
+      os << "\n";
+    }
+  }
+  return true;
+}
+
+} // namespace notdec::bin2llvm

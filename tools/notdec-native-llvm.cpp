@@ -7,6 +7,7 @@
 #include "notdec-bin2llvm/core/PcodeToLLVM.h"
 #include "notdec-bin2llvm/core/SleighLift.h"
 #include "notdec-bin2llvm/passes/register/NativeRegisterFinalCleanup.h"
+#include "notdec-bin2llvm/passes/register/RegisterReadProvenance.h"
 #include "notdec-bin2llvm/passes/register/NativeRegisterPostRewritePeephole.h"
 #include "notdec-bin2llvm/core/NativePipeline.h"
 #include "notdec-bin2llvm/passes/register/NativeRegisterElimination.h"
@@ -94,6 +95,10 @@ struct CliOptions {
       notdec::bin2llvm::PcodeMemoryModel::IntToPtr;
   bool PrintRegisterSSASummary = false;
   bool SkipRuntimeFunctions = false;
+  // 独立只读模式：不跑 pipeline，只审计输入 .ll/.bc 里的残留寄存器读。
+  bool RegisterReadAudit = false;
+  // 可选的单条链追踪："FN:VAL" 或 "FN@line"。
+  std::string RegisterReadTrace;
 };
 
 bool isSharedLibrary(const LIEF::ELF::Binary &binary) {
@@ -134,6 +139,8 @@ void printUsage(const char *argv0) {
                "\n"
                "standalone modes:\n"
                "  --list-stages              print the stage registry as JSON\n"
+               "  --register-read-audit      audit residual register reads in an IR input (read-only)\n"
+               "  --register-read-trace FN:VAL  print one read's provenance chain\n"
                "  --print-config [<path>]    print the effective pipeline "
                "config as JSON\n";
 }
@@ -206,6 +213,18 @@ std::optional<CliOptions> parseArgs(int argc, char **argv) {
     }
     if (flag == "--list-stages") {
       options.ListStages = true;
+      continue;
+    }
+    if (flag == "--register-read-audit") {
+      options.RegisterReadAudit = true;
+      continue;
+    }
+    if (flag == "--register-read-trace") {
+      if (argIndex + 1 >= argc) {
+        std::cerr << "flag has no value: " << flag << '\n';
+        return std::nullopt;
+      }
+      options.RegisterReadTrace = argv[++argIndex];
       continue;
     }
     if (flag == "--print-config") {
@@ -295,7 +314,7 @@ std::optional<CliOptions> parseArgs(int argc, char **argv) {
     }
   }
 
-  if (options.ListStages || options.HasPrintConfig) {
+  if (options.ListStages || options.HasPrintConfig || options.RegisterReadAudit) {
     return options;
   }
   if (options.ElfPath.empty()) {
@@ -1447,6 +1466,27 @@ int main(int argc, char **argv) {
 
     if (options->ListStages) {
       printStageRegistry(llvm::outs());
+      return 0;
+    }
+
+    if (options->RegisterReadAudit) {
+      if (options->ElfPath.empty()) {
+        std::cerr << "--register-read-audit requires a module input\n";
+        return 1;
+      }
+      llvm::LLVMContext context;
+      std::string errorMessage;
+      std::unique_ptr<llvm::Module> module =
+          readIRModule(options->ElfPath, context, errorMessage);
+      if (!module) {
+        std::cerr << "failed to parse IR input: " << errorMessage << '\n';
+        return 1;
+      }
+      notdec::bin2llvm::RegisterReadProvenanceAnalysis analysis(*module);
+      analysis.print(llvm::outs());
+      if (!options->RegisterReadTrace.empty()) {
+        analysis.printTrace(options->RegisterReadTrace, llvm::outs());
+      }
       return 0;
     }
 
