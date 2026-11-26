@@ -170,7 +170,7 @@ std::map<const llvm::CallBase*, std::vector<unsigned>> RemovableVarArgArgs;
 | S2 | 暂缓 | 审计与 `Justifier` 已交叉验证；切换决策只会把边界口径变保守（保留更多），没有读数收益，见下方说明 |
 | S3 | 完成（f76dd88） | local 4,680→4,656（−24）；`FUN_2a21b0` 8 字段→i64；unknown 21 |
 | S4 | 完成（部分，80bc02a） | 只对 `unused` callee 裁尾参：173 个尾参、−250 读点；`unused-but-indirect` 的 838 条因 IR 丢失 va_list 实参不裁；3,814 条 vararg-only 读未下降（原因已记录） |
-| S5 | 暂缓 | 8→32 轮无收益；卡在 `usedDroppedReturns` 的通道级依赖 + ABI pin，需要 channel DAE |
+| S5 | 已评估/暂缓 | 8→32 轮无收益；caller-first 顺序回归；两阶段 apply 原型回归（整函数谓词）；unobserved 628 = 591 dead + 37 cycle；详见下文 S5b–S5e |
 | S6 | 完成 | 单遍回归：+262 local、+107 boundary、+27 占位，只省 26 s；保持两遍 |
 | S7 | 完成（f68f911） | `--register-read-audit` 报告 + metrics（unobserved/latent_clobber_reads/by_sink/vararg_by_status）+ DEBUG 文档 |
 
@@ -552,3 +552,27 @@ call 结果的使用。hexx64：
 连它本来能裁的其它字段/形参一起丢掉；单阶段的 `usedDroppedReturns` 是逐字段的，反而裁得更多。
 要做对必须把谓词改成逐字段计划（并且 ret 检查要读“过滤后的字段集”），复杂度和风险都高、
 收益不确定。**已删除实现与开关**，只保留这一条负结果记录。
+
+## 最终验证（2026-11-26，默认配置）
+
+| 指标 | 基线 | 最终 |
+|---|---:|---:|
+| local register reads | 4,680 | **4,433**（−247） |
+| boundary register reads | 448 | 448 |
+| 残留占位 | 241 | **214**（−27） |
+| 读点合计 | 5,369 | **5,095**（−274，−5.1%） |
+| unknown | 21 | 21 |
+| unobserved（audit） | 798（Python 旧口径） | **628**（C++ 保守口径：591 dead + 37 cycle） |
+| verify | ok | ok |
+| 时间 | ~294 s | 286.4 s |
+| ctest | 21/21（旧二进制） | 22/23（唯一失败 `notdec.register_elimination.stack` 在干净 HEAD 上也失败，既有问题） |
+| fortune x86_64/i386 | 通过 | 通过 |
+
+metrics JSON（`hexx-final.metrics.json`）：
+`local=4433 boundary=448 clobber_placeholders=214 latent_clobber_reads=214 unobserved=628`；
+`vararg_by_status={consumed-external:655, consumed-indirect:94, escaped:303, unused-but-indirect:264}`
+（`unused` 已全部被 S4 裁掉，所以没有该键）。
+
+结论：S0/S1/S3/S4/S6/S7 完成并有测量记录；S2（把决策切到统一图）与 S5（删无观察者通道）
+经实测没有安全收益（S2 只会更保守；S5 需要逐字段两阶段 DAE，整函数原型两次回归），
+按“任何一步回归就回退该步并记录结论”的口径保留现状与证据。
