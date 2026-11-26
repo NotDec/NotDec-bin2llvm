@@ -6115,7 +6115,11 @@ bool testFinalCleanupKeepsMetadataWhenRegisterAccessRemains() {
       llvm::BasicBlock::Create(context, "entry", function);
   llvm::IRBuilder<> builder(entry);
   llvm::LoadInst *live = loadRegister(builder, rbx, "RBX", "rbx.live");
-  llvm::AllocaInst *sink = builder.CreateAlloca(rbx->getValueType());
+  // 用全局作为 sink：本地不逃逸 alloca 会被 DSE 掉，读也随之变死，测不到
+  // “仍有活寄存器访问”的场景。
+  auto *sink = new llvm::GlobalVariable(
+      module, rbx->getValueType(), false, llvm::GlobalValue::InternalLinkage,
+      llvm::Constant::getNullValue(rbx->getValueType()), "residue_sink");
   builder.CreateStore(live, sink);
   builder.CreateRetVoid();
 

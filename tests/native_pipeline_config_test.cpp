@@ -55,28 +55,30 @@ bool contains(const std::string &Text, const std::string &Needle) {
 bool testDefaultPipeline() {
   bool Ok = true;
   NativeConfig Binary = defaultNativeConfig(NativePipelineInput::Binary);
-  Ok &= expect(Binary.Pipeline.size() == 8, "binary default pipeline size");
+  Ok &= expect(Binary.Pipeline.size() == 10, "binary default pipeline size");
   Ok &= expect(Binary.Pipeline[0].Kind == NativeStageKind::InstCombine,
                "binary stage 0 is instcombine");
   Ok &= expect(Binary.Pipeline[1].Kind ==
                    NativeStageKind::RegisterElimination,
                "binary stage 1 is register-elimination");
-  Ok &= expect(Binary.Pipeline[2].Kind == NativeStageKind::InstCombine,
-               "binary stage 2 is instcombine");
-  Ok &= expect(Binary.Pipeline[3].Kind ==
+  Ok &= expect(Binary.Pipeline[2].Kind == NativeStageKind::InterfacePruning,
+               "binary stage 2 is interface-pruning");
+  Ok &= expect(Binary.Pipeline[3].Kind == NativeStageKind::InstCombine,
+               "binary stage 3 is instcombine");
+  Ok &= expect(Binary.Pipeline[4].Kind ==
                    NativeStageKind::FunctionPointerPromotion,
-               "binary stage 3 is function-pointer-promotion");
-  Ok &= expect(Binary.Pipeline[7].Kind == NativeStageKind::EraseDeadHelpers,
+               "binary stage 4 is function-pointer-promotion");
+  Ok &= expect(Binary.Pipeline[9].Kind == NativeStageKind::EraseDeadHelpers,
                "binary last stage is erase-dead-helpers");
   Ok &= expect(!Binary.Pipeline[0].InstCombine.EarlyCSE,
                "first instcombine keeps EarlyCSE off");
-  Ok &= expect(Binary.Pipeline[2].InstCombine.EarlyCSE,
+  Ok &= expect(Binary.Pipeline[3].InstCombine.EarlyCSE,
                "second instcombine enables EarlyCSE");
-  Ok &= expect(Binary.Pipeline[6].InstCombine.EarlyCSE,
+  Ok &= expect(Binary.Pipeline[8].InstCombine.EarlyCSE,
                "last instcombine enables EarlyCSE");
 
   NativeConfig IR = defaultNativeConfig(NativePipelineInput::IR);
-  Ok &= expect(IR.Pipeline.size() == 7, "ir default pipeline size");
+  Ok &= expect(IR.Pipeline.size() == 9, "ir default pipeline size");
   bool HasPromotion = false;
   for (const NativeStageConfig &Stage : IR.Pipeline) {
     HasPromotion |= Stage.Kind == NativeStageKind::FunctionPointerPromotion;
