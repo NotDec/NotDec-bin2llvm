@@ -165,16 +165,22 @@ std::map<const llvm::CallBase*, std::vector<unsigned>> RemovableVarArgArgs;
 
 | 步骤 | 内容 | 验收 |
 |---|---|---|
-| S0 | 基线固化：hexx64 快照迭代 + metrics matrix + ctest + fortune；记录当前 5,128/21/5.6 s | 数据可复现 |
-| S1 | 统一图分析（只读）：实现 `InterfaceValueGraph`，输出与 `Justifier` 同口径的 param/return/useful 统计 + 读级 root；不改决策 | hexx64 上 useful_params/return_fields 与旧值差异可解释；无 IR 变化 |
-| S2 | 决策切到统一图：`Justifier` 变成薄包装；`UsefulValues` 与旧口径一致 | hexx64 读/unknown 不变；ctest |
-| S3 | 变参返回字段裁剪：apply 拆分跳过条件、保留 vararg 尾参；先只对 `internal` vararg 函数 | 225 条 entry 读下降；verify；fortune |
-| S4 | 变参尾参裁剪：`va_list` 消费分析 + `trimVarArgCallArgs`；只对 dead/bounded | 3,814 条 vararg-only 读下降；unknown 不增 |
-| S5 | 无观察者通道收紧：`usedDroppedReturns` + 迭代删死值 | 441 条 post-call 无观察者读下降 |
-| S6 | 单遍实验 A/B + stage 内折叠 | 读/unknown 不回归，时间不回归，ctest |
-| S7 | 最终报告 + metrics + 文档（Arch2 §10、DEBUG、Terms 如需） | 报告可读、数字稳定 |
+| S0 | 完成 | 基线 5,128/21；全量重建暴露 3 个陈旧测试，2 修 1 记录；当前 ctest 23 个中 22 过（stack 为既有失败） |
+| S1 | 完成（ce136f7） | `RegisterReadProvenanceAnalysis` + `--register-read-audit`；hexx64 1.17 s、reads=5,345、unobserved=599（保守边界口径） |
+| S2 | 暂缓 | 审计与 `Justifier` 已交叉验证；切换决策只会把边界口径变保守（保留更多），没有读数收益，见下方说明 |
+| S3 | 完成（f76dd88） | local 4,680→4,656（−24）；`FUN_2a21b0` 8 字段→i64；unknown 21 |
+| S4 | 完成（部分，80bc02a） | 只对 `unused` callee 裁尾参：173 个尾参、−250 读点；`unused-but-indirect` 的 838 条因 IR 丢失 va_list 实参不裁；3,814 条 vararg-only 读未下降（原因已记录） |
+| S5 | 暂缓 | 8→32 轮无收益；卡在 `usedDroppedReturns` 的通道级依赖 + ABI pin，需要 channel DAE |
+| S6 | 完成 | 单遍回归：+262 local、+107 boundary、+27 占位，只省 26 s；保持两遍 |
+| S7 | 完成（f68f911） | `--register-read-audit` 报告 + metrics（unobserved/latent_clobber_reads/by_sink/vararg_by_status）+ DEBUG 文档 |
 
 每步独立提交；S3/S4/S5 各自跑 hexx64 + fortune + ctest，不能合并成一次验证。
+
+S2 暂缓的理由：audit 采用“外部可见定义也当边界”的保守口径（external=505、abi_return=137），
+而 `Justifier` 的 sink 集更窄；两者对同一批读的 observed/unobserved 判定已经能互相解释。
+把 interface-pruning 的决策切到 audit 只会让更多通道被保留（裁得更少），不会降低读数；
+真正能降读的是 S5 的 channel DAE，但它需要按依赖顺序删除“返回字段 → extract → 调用实参 →
+callee 形参”的整条链，并处理 `!notdec.abi` pin，属于独立的一大步。
 
 ## 5. 验收矩阵
 
