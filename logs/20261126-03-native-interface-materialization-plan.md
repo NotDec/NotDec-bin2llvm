@@ -171,7 +171,8 @@ UsefulReturns` 对应，但**不使用 `usedDroppedReturns` 回退**）：
 ## 6. 验收
 
 - `verifyModule` 通过；关键函数手工抽查 IR 语义与二进制对应关系一致；
-- ctest：当前 23 个测试，22 通过（`notdec.register_elimination.stack` 是既有失败，单独记录）；
+- ctest：S0 后 21 个测试，20 通过（`notdec.register_elimination.stack` 是既有失败，单独记录）；
+  S2/S3 会新增物化器单测；
 - fortune x86_64/i386 通过；
 - 确定性：同一输入重复运行输出一致；
 - 接口与闭包一致：pin 函数签名不变；被裁字段/形参没有残留 use；
