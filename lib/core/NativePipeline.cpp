@@ -7,6 +7,7 @@
 #include "notdec-bin2llvm/passes/register/NativeRegisterFinalCleanup.h"
 #include "notdec-bin2llvm/passes/register/NativeInterfacePruning.h"
 #include "notdec-bin2llvm/passes/register/NativeRegisterPostRewritePeephole.h"
+#include "notdec-bin2llvm/passes/stack/NativeStackPadSlot.h"
 
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/Bitcode/BitcodeWriter.h"
@@ -278,6 +279,25 @@ bool runInstCombineStage(const NativeStageConfig &Stage,
   return true;
 }
 
+bool runStackPadSlotStage(const NativeStageConfig &Stage,
+                          NativePipelineContext &Context, StringRef Path,
+                          std::string &Error) {
+  (void)Path;
+  (void)Error;
+  const NativeStackPadSlotConfig &Config = Stage.StackPadSlot;
+  NativeStackPadSlotOptions Options;
+  Options.Rewrite = Config.Rewrite;
+  Options.RewriteReclaims = Config.RewriteReclaims;
+  Options.UnknownExternalCallee = Config.UnknownExternalCallee;
+  Options.PrintExamples = Context.PrintSummary;
+  NativeStackPadSlotSummary Summary =
+      runNativeStackPadSlot(Context.Module, Options);
+  if (Context.PrintSummary) {
+    printNativeStackPadSlotSummary(Summary, llvm::errs());
+  }
+  return true;
+}
+
 bool runRegisterEliminationStage(const NativeStageConfig &Stage,
                                  NativePipelineContext &Context, StringRef Path,
                                  std::string &Error) {
@@ -296,7 +316,6 @@ bool runRegisterEliminationStage(const NativeStageConfig &Stage,
   Options.UnprovenVarArgBareRead = Config.UnprovenVarArgBareRead;
   Options.ReturnBindingBareRead = Config.ReturnBindingBareRead;
   Options.UncarriedClobberBareRead = Config.UncarriedClobberBareRead;
-  Options.EnableStackPadSlot = Config.StackPadSlot;
   Options.AbiForAllFunctions = Config.AbiForAllFunctions;
   Options.ForcedExternalAbiFunctions = Context.ForcedExternalAbiFunctions;
   Options.ForcedInternalAbiFunctions = Context.ForcedInternalAbiFunctions;
@@ -527,6 +546,8 @@ bool runNativeStage(const NativeStageConfig &Stage,
   switch (Stage.Kind) {
   case NativeStageKind::InstCombine:
     return runInstCombineStage(Stage, Context, Path, Error);
+  case NativeStageKind::StackPadSlot:
+    return runStackPadSlotStage(Stage, Context, Path, Error);
   case NativeStageKind::RegisterElimination:
     return runRegisterEliminationStage(Stage, Context, Path, Error);
   case NativeStageKind::InterfacePruning:

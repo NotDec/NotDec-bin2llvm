@@ -39,9 +39,10 @@ struct NativeStackPadSlotOptions {
   unsigned MaxExamples = 8;
   // 没有可靠 D 的外部 callee 是否也按启发式识别调用点补位。默认关闭。
   bool UnknownExternalCallee = false;
-  // 是否把回收侧的 pop 也改写成纯 SP 加法。默认关：pop 的 `store @REG` 是后续
-  // 读的定义，删掉它会把下游变成新的寄存器读（hexx64 实测 4952 -> 6670）。
-  bool RewriteReclaims = false;
+  // 回收侧的 pop 也改写成纯 SP 加法。默认开：补位槽的 push/pop 本来就是假的
+  // 内存往返，消掉它是对的；删掉 pop 的 `store @REG` 会让下游退化成寄存器读
+  // （hexx64 实测 4952 -> 6670），这是“寄存器读”这个指标的代价，不是错误。
+  bool RewriteReclaims = true;
 };
 
 struct NativeStackPadSlotSummary {

@@ -16,7 +16,6 @@
 #include "notdec-bin2llvm/passes/stack/NativeStackAddress.h"
 #include "notdec-bin2llvm/passes/stack/NativeStackCanaryCleanup.h"
 #include "notdec-bin2llvm/passes/stack/NativeStackFrame.h"
-#include "notdec-bin2llvm/passes/stack/NativeStackPadSlot.h"
 #include "notdec-bin2llvm/passes/vararg/NativeVarArgRewrite.h"
 
 #include "llvm/ADT/APInt.h"
@@ -165,18 +164,6 @@ runNativeRegisterElimination(llvm::Module &module,
   }
 
   truncateKnownNoReturnCalls(module, externalPrototypes);
-
-  // 栈对齐补位槽：编译器为 16 字节对齐生成的 push/pop 在这里还原成纯 SP 算术。
-  // 必须在 NativeStackFrameRewrite 之前——一旦帧被本地化成 notdec_stack.native，
-  // [sp_call + D] 这个位置判据就不存在了。
-  NativeStackPadSlotOptions padSlotOptions;
-  padSlotOptions.Rewrite = options.EnableStackPadSlot && options.EnableRewrite;
-  padSlotOptions.PrintExamples = options.PrintSummary;
-  NativeStackPadSlotSummary padSlotSummary =
-      runNativeStackPadSlot(module, padSlotOptions);
-  if (options.PrintSummary) {
-    printNativeStackPadSlotSummary(padSlotSummary, llvm::errs());
-  }
 
   NativeStackFrameRewriteSummary stackFrameSummary =
       runNativeStackFrameRewrite(module);

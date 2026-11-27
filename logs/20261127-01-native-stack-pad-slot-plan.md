@@ -365,3 +365,61 @@ R10 的 448 节点 / 399 透传不是由 FUN_334770 单独支撑的。去掉这�
 `NOTDEC_TRACE_PAD=<函数名>` 打开该函数的逐调用点追踪（`PADPUSH` / `PADTRACE`，
 含 `no-push-store` / `push_reg=` / `observed_skip` 三种结果），与
 `NOTDEC_TRACE_ZMM0_DEMAND` 同一套用法；不设环境变量时完全静默。
+
+### 迭代提速：把它做成可单独运行的 stage（2026-11-27）
+
+原来 `stack-pad-slot` 是 `register-elimination` 内部的调用，只能整条 pipeline 跑，
+一轮 hexx64 要 ~500 s。改成**独立 stage** 后：
+
+- `NativeStageKind::StackPadSlot` + 描述符 `"stack-pad-slot"`，默认 pipeline 里
+  紧贴在 `register-elimination` 之前（顺序仍然由配置固定，没有变松）；
+- options：`rewrite`（默认 true）、`rewrite_reclaims`（默认 false）、
+  `unknown_external_callee`（默认 false）；
+- 支持 IR 输入（`.bc`/`.ll`）+ 任意 pipeline 子集。
+
+快照迭代实测（`000-instcombine-after.bc`，61 MB，6187 个函数）：
+
+| 跑法 | 耗时 |
+|---|---|
+| 全量 binary → 全 pipeline（旧） | ~500 s |
+| 快照 .bc → **只有 `stack-pad-slot`** | **7.4 s** |
+| 快照 .bc → 完整 pipeline | ~200 s（收尾验证用） |
+
+只跑一个 stage 的配置：
+
+```json
+{"schema_version": 1,
+ "pipeline": [{"stage": "stack-pad-slot",
+               "options": {"rewrite": true, "rewrite_reclaims": false}}]}
+```
+
+````bash
+notdec-native-llvm /tmp/snap/000-instcombine-after.bc \
+  --config /tmp/pad-only.json --register-ssa-summary -o /tmp/padonly.ll
+````
+
+### 决策：不以“寄存器读”作为本 pass 的目标（2026-11-27）
+
+补位槽的 push/pop 本来就是假的“寄存器→内存→寄存器”往返，**push 和 pop 都必须消掉**。
+先前为了压“寄存器读”把回收侧关掉，是把指标当成了目标。现在的口径：
+
+- `rewrite` 与 `rewrite_reclaims` 默认都开；
+- 下游裸寄存器读变多是**值表示**问题的代价，不在这个 pass 里做缓解（不做 clobber
+  占位、不做 unknown 替换）。
+
+实测代价（hexx64，同一 lift）：
+
+| | 只删 push | push+pop 都删 |
+|---|---|---|
+| 寄存器读 | 4926 | 6670 |
+| `post_call` | 3395 | 4903 |
+| 多返回值函数 | 465 | 808 |
+
+多的 343 个多返回值函数对应的现象：删掉 pop 的 `store @REG` 之后，这个寄存器在函数里
+**一次写都没有**，range-SSA 回退到入口值（`!notdec.register.summary_ssa.entry`），
+于是函数被当成“转发了调用者给的 RSI/RCX”，凭空长出返回槽。例：`FUN_2300a0`
+从 `void @FUN_2300a0(i64)` 变成 `{i64,i64,i64,i64} @FUN_2300a0(i64)`，
+返回槽 metadata `!{i32 0, i32 0, !"RCX", i32 0, i32 64}`。
+
+**这是独立的“寄存器值表示”问题**（clobber 与 entry 之间缺第三种状态），应单独立项，
+不在补位槽 pass 里打补丁。

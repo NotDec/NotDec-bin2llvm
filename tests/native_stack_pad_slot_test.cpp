@@ -181,7 +181,6 @@ void testPadPushAndReclaim() {
 
   notdec::bin2llvm::NativeStackPadSlotOptions options;
   options.Rewrite = true;
-  options.RewriteReclaims = true;
   auto summary = notdec::bin2llvm::runNativeStackPadSlot(module, options);
   if (getenv("PAD_TEST_DEBUG") != nullptr) {
     notdec::bin2llvm::printNativeStackPadSlotSummary(summary, llvm::errs());
@@ -201,9 +200,8 @@ void testPadPushAndReclaim() {
         "module verifies after the pass");
 }
 
-// 默认形态：只删补位 push 的 store，回收 pop 原样保留（pop 的寄存器写是下游的
-// 定义，删掉会把下游变成新的寄存器读）。
-void testPadPushOnlyByDefault() {
+// 显式关掉回收侧改写时，只删补位 push 的 store，回收 pop 原样保留。
+void testReclaimRewriteOptOut() {
   llvm::LLVMContext context;
   llvm::Module module("stack-pad-slot-push-only", context);
   llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
@@ -216,11 +214,12 @@ void testPadPushOnlyByDefault() {
 
   notdec::bin2llvm::NativeStackPadSlotOptions options;
   options.Rewrite = true;
+  options.RewriteReclaims = false;
   auto summary = notdec::bin2llvm::runNativeStackPadSlot(module, options);
 
-  check(summary.PadPushesFound == 1, "pad push found in default mode");
-  check(summary.PadPushesRewritten == 1, "pad push rewritten in default mode");
-  check(summary.ReclaimLoadsRewritten == 0, "reclaim pops kept in default mode");
+  check(summary.PadPushesFound == 1, "pad push found when reclaims are kept");
+  check(summary.PadPushesRewritten == 1, "pad push rewritten");
+  check(summary.ReclaimLoadsRewritten == 0, "reclaim pops kept on opt-out");
   check(countLoadsOf(*caller, r10) == 0, "pad push register read removed");
   check(countStoresTo(*caller, r11) == 1, "reclaim register write kept");
   check(!llvm::verifyModule(module, &llvm::errs()),
@@ -344,7 +343,7 @@ void testStatisticsOnly() {
 
 int main() {
   testPadPushAndReclaim();
-  testPadPushOnlyByDefault();
+  testReclaimRewriteOptOut();
   testProloguePad();
   testSameRegisterSpillKept();
   testStatisticsOnly();

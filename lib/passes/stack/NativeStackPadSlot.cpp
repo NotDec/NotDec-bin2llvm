@@ -537,7 +537,12 @@ private:
       }
       std::optional<NativeStackAddress> address =
           Addresses.addressForPointer(store->getPointerOperand());
-      if (!address || slotHasSurvivingLoad(slotKey(*address))) {
+      if (!address) {
+        continue;
+      }
+      // 与调用点补位同一套判据：除了回收 pop 之外没有别的读者。
+      SlotKey key = slotKey(*address);
+      if (slotHasSurvivingLoad(key) && !slotReadOnlyByPops(key)) {
         continue;
       }
       ++Summary.ProloguePadsFound;

@@ -363,6 +363,21 @@ bool parseInstCombineOptions(const Object &Options, StringRef Path,
                        Error);
 }
 
+bool parseStackPadSlotOptions(const Object &Options, StringRef Path,
+                              NativeStageConfig &Stage, std::string &Error) {
+  if (!checkKeys(Options,
+                 {"rewrite", "rewrite_reclaims", "unknown_external_callee"},
+                 Path, Error)) {
+    return false;
+  }
+  NativeStackPadSlotConfig &Pad = Stage.StackPadSlot;
+  return readBool(Options, "rewrite", Pad.Rewrite, Path, Error) &&
+         readBool(Options, "rewrite_reclaims", Pad.RewriteReclaims, Path,
+                  Error) &&
+         readBool(Options, "unknown_external_callee",
+                  Pad.UnknownExternalCallee, Path, Error);
+}
+
 bool parseRegisterEliminationOptions(const Object &Options, StringRef Path,
                                      NativeStageConfig &Stage,
                                      std::string &Error) {
@@ -373,7 +388,6 @@ bool parseRegisterEliminationOptions(const Object &Options, StringRef Path,
                   "collapse_zero_extension", "unproven_vararg_bare_read",
                   "uncarried_clobber_bare_read",
                   "return_binding_bare_read",
-                  "stack_pad_slot",
                   "abi_for_all_functions",
                   "attach_metadata",
                   "external_prototypes", "ignored_registers"},
@@ -402,8 +416,6 @@ bool parseRegisterEliminationOptions(const Object &Options, StringRef Path,
                 Elimination.UncarriedClobberBareRead, Path, Error) ||
       !readBool(Options, "return_binding_bare_read",
                 Elimination.ReturnBindingBareRead, Path, Error) ||
-      !readBool(Options, "stack_pad_slot", Elimination.StackPadSlot, Path,
-                Error) ||
       !readBool(Options, "abi_for_all_functions",
                 Elimination.AbiForAllFunctions, Path, Error) ||
       !readBool(Options, "attach_metadata", Elimination.AttachMetadata, Path,
@@ -504,6 +516,8 @@ bool parseNoOptions(const Object &Options, StringRef Path,
 const NativeStageDescriptor StageDescriptors[] = {
     {"instcombine", NativeStageKind::InstCombine, /*Repeatable=*/true,
      /*Filterable=*/true, &parseInstCombineOptions},
+    {"stack-pad-slot", NativeStageKind::StackPadSlot, /*Repeatable=*/false,
+     /*Filterable=*/false, &parseStackPadSlotOptions},
     {"register-elimination", NativeStageKind::RegisterElimination,
      /*Repeatable=*/false, /*Filterable=*/false,
      &parseRegisterEliminationOptions},
@@ -561,6 +575,7 @@ NativeConfig defaultNativeConfig(NativePipelineInput Input) {
   };
 
   append("instcombine");
+  append("stack-pad-slot");
   append("register-elimination");
   append("instcombine");
   if (Input == NativePipelineInput::Binary) {
@@ -882,6 +897,12 @@ Object nativeStageOptionsToJson(const NativeStageConfig &Stage) {
     Options["early_cse"] = Stage.InstCombine.EarlyCSE;
     addSelectorsToJson(Options, "exclude", Stage.InstCombine.Exclude);
     break;
+  case NativeStageKind::StackPadSlot:
+    Options["rewrite"] = Stage.StackPadSlot.Rewrite;
+    Options["rewrite_reclaims"] = Stage.StackPadSlot.RewriteReclaims;
+    Options["unknown_external_callee"] =
+        Stage.StackPadSlot.UnknownExternalCallee;
+    break;
   case NativeStageKind::RegisterElimination: {
     const NativeRegisterEliminationConfig &Elimination =
         Stage.RegisterElimination;
@@ -899,7 +920,6 @@ Object nativeStageOptionsToJson(const NativeStageConfig &Stage) {
     Options["uncarried_clobber_bare_read"] =
         Elimination.UncarriedClobberBareRead;
     Options["return_binding_bare_read"] = Elimination.ReturnBindingBareRead;
-    Options["stack_pad_slot"] = Elimination.StackPadSlot;
     Options["abi_for_all_functions"] = Elimination.AbiForAllFunctions;
     Options["attach_metadata"] = Elimination.AttachMetadata;
     Options["external_prototypes"] = Elimination.ExternalPrototypes;

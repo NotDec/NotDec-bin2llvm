@@ -51,10 +51,6 @@ struct NativeRegisterEliminationOptions {
   // 调用点寄存器读（"调用后这一刻寄存器里是什么"），而不是留成 clobber 残留。
   // 寄存器值表示准则：接口值 > 寄存器读 > 占位。见 Arch2.md §8。
   bool UncarriedClobberBareRead = true;
-  // 栈对齐补位槽识别与消除（见 passes/stack/NativeStackPadSlot.h）：把编译器为了
-  // 16 字节对齐生成的 push/pop 还原成纯 SP 算术，避免假的寄存器读 + 栈槽 store
-  // 进入 summary 的 Demand。
-  bool EnableStackPadSlot = true;
   // 是否要求所有函数都遵守外部 ABI（参数和返回都用 ABI 寄存器）。
   // 默认 false：本地链接、地址没被取的函数属于"接口可改"，参数和返回都可以用自定义
   // 约定（例如把 caller-saved 的 RCX/R8 也当返回通道）。某些编译配置下所有函数都遵守
@@ -102,9 +98,6 @@ struct NativeRegisterEliminationFunctionSummary {
   uint64_t StackFrameAllocaLoadsRemoved = 0;
   uint64_t StackFrameAllocaStoresRemoved = 0;
   uint64_t StackFrameAllocasRemoved = 0;
-  uint64_t StackPadSlotPushesRewritten = 0;
-  uint64_t StackPadSlotPrologueRewritten = 0;
-  uint64_t StackPadSlotReclaimsRewritten = 0;
   uint64_t PartialDemandCandidates = 0;
   uint64_t PartialDemandMatched = 0;
   uint64_t PartialDemandRejected = 0;

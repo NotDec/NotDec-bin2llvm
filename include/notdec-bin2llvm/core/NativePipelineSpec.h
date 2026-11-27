@@ -90,6 +90,17 @@ struct NativeIROverrideOptions {
   bool AttributesFromOverride = false;
 };
 
+// 栈对齐补位槽（见 passes/stack/NativeStackPadSlot.h）。单独成 stage 是为了能从
+// `--config` 只跑这一段：给 IR 输入一份只含 `stack-pad-slot` 的 pipeline，就是
+// 一个秒级的判据调试入口。
+struct NativeStackPadSlotConfig {
+  bool Rewrite = true;
+  // 回收侧 pop 的改写默认开启。删掉 pop 的 store-to-register 会让下游退化成
+  // 寄存器读（hexx64 实测 4952 -> 6670），这是指标代价，不是语义错误。
+  bool RewriteReclaims = true;
+  bool UnknownExternalCallee = false;
+};
+
 struct NativeInstCombineOptions {
   bool EarlyCSE = false;
   std::vector<NativeFunctionSelector> Exclude;
@@ -113,8 +124,6 @@ struct NativeRegisterEliminationConfig {
   // 返回槽的值只能来自"无法解析的 clobber"时落寄存器读，而不是 notdec.unknown
   // （见 NativeRegisterEliminationOptions::ReturnBindingBareRead）。
   bool ReturnBindingBareRead = true;
-  // 栈对齐补位槽消除（见 NativeStackPadSlot.h）。
-  bool StackPadSlot = true;
   bool AbiForAllFunctions = false;
   bool AttachMetadata = true;
   // 原始路径 + 解析后的绝对路径（可能是同一个）。
@@ -139,6 +148,7 @@ struct NativeFinalCleanupOptions {
 
 enum class NativeStageKind {
   InstCombine,
+  StackPadSlot,
   RegisterElimination,
   InterfacePruning,
   FunctionPointerPromotion,
@@ -155,6 +165,7 @@ struct NativeStageConfig {
   // 配置里写的名字，用于诊断和 dump 文件名。
   std::string Name;
   NativeInstCombineOptions InstCombine;
+  NativeStackPadSlotConfig StackPadSlot;
   NativeRegisterEliminationConfig RegisterElimination;
   NativeInterfacePruningConfig InterfacePruning;
   NativeIROverrideOptions IROverride;
