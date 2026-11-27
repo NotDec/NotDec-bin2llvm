@@ -36,6 +36,14 @@ struct NativeRegisterPreSummaryPeepholeSummary {
   // (R8D)`），lowering 落成"partial_write → 回读 → zext → 整存"。净效果就是
   // `G = zext(v)`：写和回读之间没有观察者，可以一起删掉。
   uint64_t ZeroExtensionCollapsed = 0;
+  // 同块 `store <常量>, @REG` → `load @REG` 前递（`.cpp` 的 constant store
+  // forwarding 一段）。提升器把 `repz cmpsb` 展开成
+  // `store N, @RCX; %v = load @RCX; icmp eq %v, 0; br 出口/循环`，N>0 时出口
+  // 分支不可行，但 Summary 没有寄存器常量传播，会把出口块的 flag load 记成
+  // 入口读（hexx64 的 CF/ZF Demand 图）。前递后由常量折叠把分支折掉。
+  uint64_t ConstantStoreLoadForwards = 0;
+  uint64_t ConstantBranchesFolded = 0;
+  uint64_t UnreachableBlocksRemoved = 0;
 };
 
 

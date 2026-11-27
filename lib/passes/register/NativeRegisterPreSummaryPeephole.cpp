@@ -6,8 +6,11 @@
 
 #include "PeepholeUtils.h"
 
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/Analysis/ConstantFolding.h"
 #include "llvm/IR/CFG.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/Function.h"
@@ -18,6 +21,8 @@
 #include "llvm/IR/Metadata.h"
 #include "llvm/IR/Module.h"
 #include "llvm/Support/raw_ostream.h"
+#include "llvm/Transforms/Utils/BasicBlockUtils.h"
+#include "llvm/Transforms/Utils/Local.h"
 
 #include <optional>
 
@@ -678,10 +683,179 @@ uint64_t collapseZeroExtensionMaterializations(
   return summary.ZeroExtensionCollapsed - before;
 }
 
+// ===== 同块寄存器常量前递 + 预检查分支折叠 =====
+//
+// 提升器把寄存器写成 global store、读成 global load。同一基本块里
+// `store <常量>, @REG` 之后再 `load @REG` 很常见，最典型的是 `repz cmpsb` 的
+// 展开：`store N, @RCX; %RCX.old = load @RCX; icmp eq %RCX.old, 0; br 出口/循环`。
+// N>0 时"跳过循环"那条边不可行，但 Summary 没有寄存器常量传播，会把出口块的
+// flag load 记成入口读，再经 callee(ReadEntry)→caller 反向边扩散成假的 Demand
+// （hexx64 的 CF/ZF 整张 Demand 图都来自这里，见
+// logs/20261128-01-native-register-store-forward-plan.md）。这里把同块、中间
+// 没有写/call 的常量 store 前递到 load，再由常量折叠把分支折掉。
+//
+// 只做常量：常量替换不引入新的值依赖，也不需要 ABI/callee-saved 模型；非恒定
+// 值的前递会改变 Summary 看到的"寄存器读"证据，留作单独评估。
+
+bool isRegisterReadOnlyCall(const llvm::CallBase &call) {
+  if (parseNativeRegisterPartialRead(call)) {
+    return true;
+  }
+  llvm::Function *callee = call.getCalledFunction();
+  return callee != nullptr && callee->isIntrinsic();
+}
+
+void forwardConstantRegisterStores(
+    llvm::Module &module, NativeRegisterPreSummaryPeepholeSummary &summary) {
+  for (llvm::Function &function : module) {
+    if (function.isDeclaration()) {
+      continue;
+    }
+    for (llvm::BasicBlock &block : function) {
+      llvm::DenseMap<llvm::GlobalVariable *, llvm::ConstantInt *> constants;
+      llvm::SmallVector<llvm::LoadInst *, 8> forwarded;
+      for (llvm::Instruction &inst : llvm::make_early_inc_range(block)) {
+        if (auto *call = llvm::dyn_cast<llvm::CallBase>(&inst)) {
+          std::optional<NativeRegisterPartialWriteInfo> write =
+              parseNativeRegisterPartialWrite(*call);
+          if (write && write->Global != nullptr) {
+            constants.erase(write->Global);
+            continue;
+          }
+          if (isRegisterReadOnlyCall(*call)) {
+            continue;
+          }
+          // 真实调用（内部/外部/间接）按 ABI 都可能改写寄存器，整张表作废。
+          constants.clear();
+          continue;
+        }
+        if (auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+          auto *global = llvm::dyn_cast<llvm::GlobalVariable>(
+              store->getPointerOperand()->stripPointerCasts());
+          if (global == nullptr ||
+              global->getMetadata("notdec.register") == nullptr) {
+            continue;
+          }
+          // RSP 归栈帧分析，不参与这里的前递。
+          if (global->getName() == "RSP" || store->isVolatile() ||
+              store->isAtomic()) {
+            constants.erase(global);
+            continue;
+          }
+          auto *constant =
+              llvm::dyn_cast<llvm::ConstantInt>(store->getValueOperand());
+          if (constant == nullptr ||
+              constant->getType() != global->getValueType()) {
+            constants.erase(global);
+            continue;
+          }
+          constants[global] = constant;
+          continue;
+        }
+        auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst);
+        if (load == nullptr || load->isVolatile() || load->isAtomic()) {
+          continue;
+        }
+        auto *global = llvm::dyn_cast<llvm::GlobalVariable>(
+            load->getPointerOperand()->stripPointerCasts());
+        if (global == nullptr ||
+            global->getMetadata("notdec.register") == nullptr ||
+            load->getType() != global->getValueType()) {
+          continue;
+        }
+        auto it = constants.find(global);
+        if (it == constants.end()) {
+          continue;
+        }
+        load->replaceAllUsesWith(it->second);
+        forwarded.push_back(load);
+        ++summary.ConstantStoreLoadForwards;
+      }
+      for (llvm::LoadInst *load : forwarded) {
+        load->eraseFromParent();
+      }
+    }
+  }
+}
+
+bool hasIndirectControlFlow(const llvm::Function &function) {
+  for (const llvm::BasicBlock &block : function) {
+    const llvm::Instruction *terminator = block.getTerminator();
+    if (terminator != nullptr &&
+        (llvm::isa<llvm::IndirectBrInst>(terminator) ||
+         llvm::isa<llvm::CallBrInst>(terminator))) {
+      return true;
+    }
+  }
+  for (const llvm::Instruction &inst : llvm::instructions(function)) {
+    for (const llvm::Use &operand : inst.operands()) {
+      if (llvm::isa<llvm::BlockAddress>(operand.get())) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+void foldConstantBranches(llvm::Module &module,
+                          NativeRegisterPreSummaryPeepholeSummary &summary) {
+  const llvm::DataLayout &layout = module.getDataLayout();
+  for (llvm::Function &function : module) {
+    if (function.isDeclaration()) {
+      continue;
+    }
+    // 前递后 `icmp eq <常量>, 0` 这类纯常量运算先折掉，ConstantFoldTerminator
+    // 才能直接看到常量条件。程序序扫描一次即可：SSA 里操作数总在定义之后，
+    // 链上前一条折完，后一条在同一次扫描里就能折。
+    for (llvm::Instruction &inst :
+         llvm::make_early_inc_range(llvm::instructions(function))) {
+      if (!llvm::isa<llvm::ICmpInst>(inst) || inst.getNumOperands() == 0 ||
+          inst.mayHaveSideEffects()) {
+        continue;
+      }
+      bool allConstant = true;
+      for (llvm::Value *operand : inst.operands()) {
+        if (!llvm::isa<llvm::Constant>(operand)) {
+          allConstant = false;
+          break;
+        }
+      }
+      if (!allConstant) {
+        continue;
+      }
+      llvm::Constant *folded =
+          llvm::ConstantFoldInstruction(&inst, layout, nullptr);
+      if (folded == nullptr || folded->getType() != inst.getType()) {
+        continue;
+      }
+      inst.replaceAllUsesWith(folded);
+      inst.eraseFromParent();
+    }
+    for (llvm::BasicBlock &block : function) {
+      if (llvm::ConstantFoldTerminator(&block, /*DeleteDeadConditions=*/false)) {
+        ++summary.ConstantBranchesFolded;
+      }
+    }
+    // 折分支一般不会制造新的不可达块（预检查的出口块还有循环回边），但通用的
+    // 常量分支折叠会；带间接跳转/blockaddress 的函数跳过，避免删掉真实跳转目标。
+    if (hasIndirectControlFlow(function)) {
+      continue;
+    }
+    unsigned before = function.size();
+    (void)llvm::removeUnreachableBlocks(function);
+    summary.UnreachableBlocksRemoved += before - function.size();
+  }
+}
+
 NativeRegisterPreSummaryPeepholeSummary
 runNativeRegisterPreSummaryPeephole(llvm::Module &module,
                                     bool CollapseZeroExtension) {
   NativeRegisterPreSummaryPeepholeSummary summary;
+
+  // 先做常量前递 + 预检查分支折叠：不做的话，`repz cmpsb` 的不可行出口边会让
+  // 后面的死 flag store 判定和 Summary 的入口读归因都看到假路径。
+  forwardConstantRegisterStores(module, summary);
+  foldConstantBranches(module, summary);
 
   // 死标志位生成先做：后面下标收窄的区间检查才看得到干净的值图。反复扫到不动为止——
   // 删掉一条链后，前面那条 flag store 可能也变成死的。
@@ -796,6 +970,10 @@ void printNativeRegisterPreSummaryPeepholeSummary(
      << " flag_stores=" << summary.FlagStoresSeen
      << " dead_flag_stores=" << summary.DeadFlagStoresRemoved
      << " dead_flag_values=" << summary.DeadFlagValuesRemoved
+     << " constant_store_load_forwards="
+     << summary.ConstantStoreLoadForwards
+     << " constant_branches_folded=" << summary.ConstantBranchesFolded
+     << " unreachable_blocks_removed=" << summary.UnreachableBlocksRemoved
      << " zero_extension_collapsed=" << summary.ZeroExtensionCollapsed << '\n';
 }
 

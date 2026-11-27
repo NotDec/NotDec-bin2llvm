@@ -1378,6 +1378,187 @@ bool testNarrowSourceWideningFold() {
          verifyOk(module, "module failed verifier after narrow-source fold");
 }
 
+// `repz cmpsb` 展开的零次预检查：`store 4, @RCX; %v = load @RCX;
+// icmp eq %v, 0; br 出口, 循环`。常量前递后分支应折成"总是进循环"，
+// 出口块成为不可达并被删掉。
+bool testRepzPrecheckBranchFolds() {
+  llvm::LLVMContext context;
+  llvm::Module module("peephole-repz-precheck", context);
+  attachTestAbi(module);
+  llvm::GlobalVariable *rcx = createRegisterGlobal(module, "RCX");
+  auto *functionType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+  llvm::Function *function = llvm::Function::Create(
+      functionType, llvm::GlobalValue::ExternalLinkage, "repz_precheck",
+      module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::BasicBlock *loop =
+      llvm::BasicBlock::Create(context, "loop", function);
+  llvm::BasicBlock *exit =
+      llvm::BasicBlock::Create(context, "exit", function);
+  llvm::IRBuilder<> builder(entry);
+  storeRegister(builder, rcx,
+                llvm::ConstantInt::get(llvm::Type::getInt64Ty(context), 4),
+                "RCX");
+  llvm::Value *loaded = loadRegister(builder, rcx, "RCX", "rcx.old");
+  llvm::Value *condition = builder.CreateICmpEQ(
+      loaded, llvm::ConstantInt::get(llvm::Type::getInt64Ty(context), 0));
+  builder.CreateCondBr(condition, exit, loop);
+  builder.SetInsertPoint(loop);
+  builder.CreateRetVoid();
+  builder.SetInsertPoint(exit);
+  builder.CreateRetVoid();
+
+  auto peephole = notdec::bin2llvm::runNativeRegisterPreSummaryPeephole(module);
+
+  return expect(peephole.ConstantStoreLoadForwards == 1,
+                "expected the RCX store to be forwarded into the load") &&
+         expect(peephole.ConstantBranchesFolded == 1,
+                "expected the repz precheck branch to fold") &&
+         expect(peephole.UnreachableBlocksRemoved == 1,
+                "expected the dead loop-skip block to be removed") &&
+         expect(!hasRegisterLoad(*function, "RCX"),
+                "forwarded RCX load survived the peephole") &&
+         expect(countStoresTo(*function, rcx) == 1,
+                "the repz count store must stay in the IR") &&
+         expect(entry->getTerminator()->getNumSuccessors() == 1 &&
+                    entry->getTerminator()->getSuccessor(0) == loop,
+                "precheck branch did not become an unconditional loop edge") &&
+         verifyOk(module, "module failed verifier after precheck fold");
+}
+
+// 真实调用可能改写寄存器，跨 call 的 store→load 不能前递。
+bool testStoreLoadForwardStopsAtCall() {
+  llvm::LLVMContext context;
+  llvm::Module module("peephole-store-load-call", context);
+  attachTestAbi(module);
+  llvm::GlobalVariable *rcx = createRegisterGlobal(module, "RCX");
+  auto *functionType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+  llvm::Function *callee = llvm::Function::Create(
+      functionType, llvm::GlobalValue::ExternalLinkage, "external_callee",
+      module);
+  llvm::Function *function = llvm::Function::Create(
+      functionType, llvm::GlobalValue::ExternalLinkage, "store_load_call",
+      module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::BasicBlock *loop =
+      llvm::BasicBlock::Create(context, "loop", function);
+  llvm::BasicBlock *exit =
+      llvm::BasicBlock::Create(context, "exit", function);
+  llvm::IRBuilder<> builder(entry);
+  storeRegister(builder, rcx,
+                llvm::ConstantInt::get(llvm::Type::getInt64Ty(context), 4),
+                "RCX");
+  builder.CreateCall(callee);
+  llvm::Value *loaded = loadRegister(builder, rcx, "RCX", "rcx.after");
+  llvm::Value *condition = builder.CreateICmpEQ(
+      loaded, llvm::ConstantInt::get(llvm::Type::getInt64Ty(context), 0));
+  builder.CreateCondBr(condition, loop, exit);
+  builder.SetInsertPoint(loop);
+  builder.CreateRetVoid();
+  builder.SetInsertPoint(exit);
+  builder.CreateRetVoid();
+
+  auto peephole = notdec::bin2llvm::runNativeRegisterPreSummaryPeephole(module);
+
+  return expect(peephole.ConstantStoreLoadForwards == 0,
+                "store->load must not be forwarded across a real call") &&
+         expect(hasRegisterLoad(*function, "RCX"),
+                "the load after the call was unexpectedly forwarded") &&
+         expect(entry->getTerminator()->getNumSuccessors() == 2,
+                "precheck branch after a call must stay conditional") &&
+         verifyOk(module, "module failed verifier after call-boundary test");
+}
+
+// 非恒定值的 store 这次不前递（它会影响 Summary 看到的寄存器读证据）。
+bool testStoreLoadForwardSkipsNonConstantValue() {
+  llvm::LLVMContext context;
+  llvm::Module module("peephole-store-load-value", context);
+  attachTestAbi(module);
+  llvm::GlobalVariable *rcx = createRegisterGlobal(module, "RCX");
+  auto *functionType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+  llvm::Function *function = llvm::Function::Create(
+      functionType, llvm::GlobalValue::ExternalLinkage,
+      "store_load_value", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::BasicBlock *loop =
+      llvm::BasicBlock::Create(context, "loop", function);
+  llvm::BasicBlock *exit =
+      llvm::BasicBlock::Create(context, "exit", function);
+  llvm::IRBuilder<> builder(entry);
+  llvm::GlobalVariable *rdx = createRegisterGlobal(module, "RDX");
+  llvm::Value *nonConstant = loadRegister(builder, rdx, "RDX", "rdx_in");
+  storeRegister(builder, rcx, nonConstant, "RCX");
+  llvm::Value *loaded = loadRegister(builder, rcx, "RCX", "rcx.old");
+  llvm::Value *condition = builder.CreateICmpEQ(
+      loaded, llvm::ConstantInt::get(llvm::Type::getInt64Ty(context), 0));
+  builder.CreateCondBr(condition, loop, exit);
+  builder.SetInsertPoint(loop);
+  builder.CreateRetVoid();
+  builder.SetInsertPoint(exit);
+  builder.CreateRetVoid();
+
+  auto peephole = notdec::bin2llvm::runNativeRegisterPreSummaryPeephole(module);
+
+  return expect(peephole.ConstantStoreLoadForwards == 0,
+                "non-constant store must not be forwarded") &&
+         expect(hasRegisterLoad(*function, "RCX"),
+                "non-constant store load was unexpectedly replaced") &&
+         verifyOk(module,
+                  "module failed verifier after non-constant forward test");
+}
+
+// partial_write 改写了寄存器，之前的常量不再有效。
+bool testStoreLoadForwardInvalidatedByPartialWrite() {
+  llvm::LLVMContext context;
+  llvm::Module module("peephole-store-load-partial", context);
+  attachTestAbi(module);
+  llvm::GlobalVariable *rcx = createRegisterGlobal(module, "RCX");
+  auto *functionType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+  llvm::Function *function = llvm::Function::Create(
+      functionType, llvm::GlobalValue::ExternalLinkage,
+      "store_load_partial", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::BasicBlock *loop =
+      llvm::BasicBlock::Create(context, "loop", function);
+  llvm::BasicBlock *exit =
+      llvm::BasicBlock::Create(context, "exit", function);
+  llvm::IRBuilder<> builder(entry);
+  storeRegister(builder, rcx,
+                llvm::ConstantInt::get(llvm::Type::getInt64Ty(context), 4),
+                "RCX");
+  llvm::Function *partialWrite =
+      notdec::bin2llvm::getOrInsertNativeRegisterPartialWrite(
+          module, rcx->getType(), llvm::Type::getInt32Ty(context), 64, 32);
+  builder.CreateCall(
+      partialWrite,
+      {rcx, llvm::ConstantInt::get(llvm::Type::getInt32Ty(context), 7),
+       llvm::ConstantInt::get(llvm::Type::getInt64Ty(context), 32)});
+  llvm::Value *loaded = loadRegister(builder, rcx, "RCX", "rcx.after");
+  llvm::Value *condition = builder.CreateICmpEQ(
+      loaded, llvm::ConstantInt::get(llvm::Type::getInt64Ty(context), 0));
+  builder.CreateCondBr(condition, loop, exit);
+  builder.SetInsertPoint(loop);
+  builder.CreateRetVoid();
+  builder.SetInsertPoint(exit);
+  builder.CreateRetVoid();
+
+  auto peephole = notdec::bin2llvm::runNativeRegisterPreSummaryPeephole(module);
+
+  return expect(peephole.ConstantStoreLoadForwards == 0,
+                "partial write must invalidate the forwarded constant") &&
+         expect(hasRegisterLoad(*function, "RCX"),
+                "load after partial write was unexpectedly forwarded") &&
+         verifyOk(module, "module failed verifier after partial-write test");
+}
+
 } // namespace
 
 int main() {
@@ -1415,5 +1596,9 @@ int main() {
   ok &= testSignedConstantDivisionMagicFoldX86_64();
   ok &= testNarrowProductMagicFold16Bit();
   ok &= testNarrowSourceWideningFold();
+  ok &= testRepzPrecheckBranchFolds();
+  ok &= testStoreLoadForwardStopsAtCall();
+  ok &= testStoreLoadForwardSkipsNonConstantValue();
+  ok &= testStoreLoadForwardInvalidatedByPartialWrite();
   return ok ? 0 : 1;
 }
