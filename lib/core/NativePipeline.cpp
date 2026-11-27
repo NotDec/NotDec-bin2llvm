@@ -296,6 +296,7 @@ bool runRegisterEliminationStage(const NativeStageConfig &Stage,
   Options.UnprovenVarArgBareRead = Config.UnprovenVarArgBareRead;
   Options.ReturnBindingBareRead = Config.ReturnBindingBareRead;
   Options.UncarriedClobberBareRead = Config.UncarriedClobberBareRead;
+  Options.EnableStackPadSlot = Config.StackPadSlot;
   Options.AbiForAllFunctions = Config.AbiForAllFunctions;
   Options.ForcedExternalAbiFunctions = Context.ForcedExternalAbiFunctions;
   Options.ForcedInternalAbiFunctions = Context.ForcedInternalAbiFunctions;

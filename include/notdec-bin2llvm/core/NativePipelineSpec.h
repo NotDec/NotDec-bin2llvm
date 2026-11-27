@@ -113,6 +113,8 @@ struct NativeRegisterEliminationConfig {
   // 返回槽的值只能来自"无法解析的 clobber"时落寄存器读，而不是 notdec.unknown
   // （见 NativeRegisterEliminationOptions::ReturnBindingBareRead）。
   bool ReturnBindingBareRead = true;
+  // 栈对齐补位槽消除（见 NativeStackPadSlot.h）。
+  bool StackPadSlot = true;
   bool AbiForAllFunctions = false;
   bool AttachMetadata = true;
   // 原始路径 + 解析后的绝对路径（可能是同一个）。

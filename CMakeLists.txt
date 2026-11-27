@@ -254,6 +254,21 @@ if (BUILD_TESTING)
       native_spill_reload_forward_test
   )
 
+  add_executable(native_stack_pad_slot_test
+    tests/native_stack_pad_slot_test.cpp
+  )
+
+  target_link_libraries(native_stack_pad_slot_test
+    PRIVATE
+      notdec-bin2llvm-core
+  )
+
+  add_test(
+    NAME notdec.native_stack_pad_slot
+    COMMAND
+      native_stack_pad_slot_test
+  )
+
   add_executable(native_register_summary_test
     tests/native_register_summary_test.cpp
   )

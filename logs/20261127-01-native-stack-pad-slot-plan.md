@@ -1,0 +1,367 @@
+# native 栈对齐补位槽（stack pad slot）识别与消除计划
+
+## 用户原始 prompt
+
+> 仅关注这种栈对齐的push操作吧。思考是不是在前面lifting的过程中识别更合适？专门识别这种栈
+> 对齐操作。首先，去看看LLVM源码里面，在需要对齐的时候会生成什么样的指令。怎么判断某个函数
+> 是不是需要再push8字节。然后思考怎么在二进制中识别出这种模式和逻辑。
+> 先讨论，不要直接开始改。
+
+> 在序言和尾部的栈调整，一般就是调整当前栈空间的实际大小，使得对齐16字节。那其实感觉不太需
+> 要管。现在要做的就是，在具体调用时，如果因为栈上传参而没有对齐，以及，不要的参数 pop 到
+> 不用的寄存器中，特别是后者，这里识别得还不到位，导致会出问题。怎么样能够很好地判定后者这
+> 里 pop 到的寄存器是不用的呢？……要不在寄存器分析之前单独找到这种情况，然后把对应的 pop 改
+> 成对 RSP 的直接操作？
+
+> 另外还有一个问题，"最多在审计里多一条 load RAX 不影响正确性？"这个可能也不太对，因为我们
+> 当前寄存器分析的是各种使用关系……所以如果能识别出补位槽的话，其实可以同时使得前面的 rax
+> 和后面的比如 R10 都能够去掉变成纯的rsp操作？这里还有一个点，就是可以从这个寄存器当前是否
+> 有用，这个点入手吗？但是可能还是识别补位槽更容易一些，而且更直接一些吗？
+
+> 那么怎么样去识别补位槽呢？另外，对于之前比如 push 0 这个参数，后面对应也会有一个 pop 寄存
+> 器，把这个 0 消除掉，这种也不算是补位槽了，这种需要怎么处理吗？
+
+> 仅讨论，不要改动代码，不要直接开始做。
+
+> 不需要再做这种验证了，就单独前面搞个独立 pass 吧。
+
+## 计划
+
+1. 固化"栈对齐账本"模型与判据（第 1、2 节）。
+2. 新增 pass 模块 `NativeStackPadSlot`（`.h`/`.cpp` + summary + 单元测试），挂在
+   `runNativeStackFrameRewrite` 之前。
+3. 第一阶段只统计不改写（`Rewrite=false`），在 hexx64 上量收益。
+4. 第二阶段做精确改写：序言补位 + 内部 callee 的调用点补位 + 回收侧死写。
+5. 第三阶段再评估未知外部 callee 与变参调用（第一版默认跳过）。
+6. 验证：ctest、fortune、hexx64 audit 数字、Bench2 对拍、性能对比。
+
+## 0. 术语
+
+- **outgoing 区**：调用点为传栈参数而推下去/预留的字节区，实参从 `[sp_call+0]` 起排列。
+- **补位槽（pad slot）**：只为满足 16 字节对齐而存在的 8 字节槽，不是参数、不是局部变量，
+  值恒为 don't care。
+- **回收**：调用后把 outgoing 区还回去的指令，形态是 `add $N,%rsp` 或 `pop <reg>`。
+- **D**：某个调用点实际传给栈的字节数。
+- 其余术语沿用 `Terms.md`：寄存器读、`Demand`、`ExitDemand`、`ReadEntry`。
+
+## 1. 账本模型（本次讨论的结论）
+
+x86-64 SysV 下唯一的硬约定：**执行 `call` 时 RSP ≡ 0 (mod 16)**。
+
+序言负责让函数体里 RSP 恒 16 对齐，于是每个调用点的 outgoing 区必须是 16 的倍数：
+
+```text
+outgoing 区 = D + pad
+pad = alignTo(D, 16) - D  ∈ {0, 8}
+pad ≠ 0  ⟺  D ≡ 8 (mod 16)          （即栈槽个数为奇数）
+pad 槽地址 = [sp_call + D]           （紧贴最后一个实参之上）
+```
+
+两种还债方式（都在 `call` 点被检查，其余时刻不管）：
+
+| 方式 | 形态 | 例 |
+|---|---|---|
+| 常数凑数 | 余数折进 `sub $N` 的立即数，或单独的 `sub $8` | FUN_334770 的 `sub $0x9a8`（2472 ≡ 8） |
+| 掩码清零 | `and rsp,-N` + 强制帧指针，余数问题一次性消失 | `_Alignas(32)` 函数的 `and $-32,%rsp` |
+
+LLVM 侧源码依据：`PrologEpilogInserter.cpp:1131-1141`（StackAlign=16 与 `alignTo`）、
+`X86FrameLowering.cpp:1792-1794`（`NumBytes = StackSize - CalleeSavedFrameSize`）、
+`X86FrameLowering.cpp:3815`（调用点 `alignTo(Amount, 16)`）、
+`X86FrameLowering.cpp:323-346`（剩余量正好一个 slot 时发 `push`/`pop`，压栈侧操作数标 `Undef`）。
+
+### 实测证据（hexx64.so）
+
+FUN_334770：
+
+- 序言 `push rbp,r15,r14,r13,r12,rbx`（6×8=48）+ `sub $0x9a8`（2472）→ T=2520 ≡ 8 (mod 16)；
+- 尾声 `lea -0x28(%rbp),%rsp` + 6 个 `pop`，完全对称，**没有独立的对齐指令**；
+- 0x3396a8 `push %r10`（补位）+ 0x3396b3 `push $0x0`（第 7 个参数）+ 0x3396c7 `call 329c70`
+  → D=8，补位槽 = `[sp_call+8]`；
+- 回收在独立块 0x337a55：`pop %r10`（弹参数槽）+ `pop %r11`（弹补位槽），由 0x3396cc `jmp`
+  和 0x337a50 fall-through 共用；
+- 同一 callee 的另一个调用点 0x337a31 用的是 `push %r14` 而不是 `%r10` → **压的值是
+  don't care**，寄存器身份不可作为判据。
+
+序言侧也存在独立补位：0x36cee 处 4 个 callee-saved push（32 ≡ 0）+ `push %rax`。
+
+全库形态统计（`objdump -d`）：
+
+```text
+sub $0x8,%rsp  1664      add $0x8,%rsp  1527      （主流：add/sub 形态）
+push %r10        16      push %r11        19      （push 形态是少数）
+push %rax       179      push %rdx        35
+```
+
+## 2. 二进制形态清单
+
+| 位置 | 形状 | 是否要治 |
+|---|---|---|
+| 序言 | 余数折进 `sub $N` 立即数 | 否：没有额外 store |
+| 序言 | `push %rax`（或任意死寄存器） | **是**：产生寄存器读 + 栈槽 store |
+| 调用点 | `sub $8,%rsp` / `add $8,%rsp` | 否：本来就是纯 SP 操作 |
+| 调用点 | `push <死寄存器>` 作补位 | **是**：同上 |
+| 调用点 | `pop <寄存器>` 回收补位槽 | **是**：虚假寄存器写 + 一次无意义 load |
+| 调用点 | `pop <寄存器>` 回收**参数**槽（`push $0` 之后） | **是**：不是补位，但回收仍是死写 |
+
+## 3. 为什么现有机制吃不掉（已读代码确认）
+
+`NativeStackFrameRewrite` 只本地化 `EntryStackPointer` 且 `Offset < 0` 的访问
+（`NativeStackFrame.cpp:528-534`），补位槽在 entry-SP 下正是负偏移，会被整成
+`notdec_stack.native` 上的一格；GEP 按 offset CSE（`645-655`），所以"同一个槽"共用一个指针值。
+
+- **序言补位**：`store (load @RAX), [native-k]` 无人 load → `stackAllocaStoreIsLoaded` 为假
+  → 分类为寄存器 spill（`valueIsRegisterSpill`，`766-780`）后按普通活性规则删除
+  （`974`）。**会被删，但是**——
+- **调用点补位**：回收的 `pop` 从同一 native offset 读，指针值相同 → 永远"被 load"
+  → store 永不删除。
+- **时机问题**：`runNativeStackFrameCleanup` 在 `NativeRegisterElimination.cpp:449`，
+  即第一次 summary（232）、第二次 summary（283）、elimination（309）**全部之后**。
+  所以序言补位那对 `load @RAX` + store 在 summary 和 demand 期间一直是存在的。
+
+结论：序言补位和调用点补位都必须在 summary **之前**处理，而且要作为**独立的槽级判定**，
+不能依赖 late cleanup。
+
+## 4. 判据
+
+### 4.1 补位槽（Rule A，作用于 store 侧）
+
+四层，从硬到软：
+
+- **L0 账本约束**：只可能在两处——调用点 `[sp_call + D]`（且 `D ≡ 8 (mod 16)`）、序言
+  `[entry_sp − (callee-saved 字节 + 8)]`。
+- **L1 位置**：D 的来源决定精度。
+
+  | callee | D 来源 | 精度 |
+  |---|---|---|
+  | 内部、非变参、栈地址不逃逸 | `appendInternalStackParams` 已算出（`RegisterSignatureSlots.cpp:392-437`） | 精确 |
+  | 已知 prototype 的外部 | prototype | 精确 |
+  | 未知外部 / 变参 | 不可知 | 走 L3 |
+
+- **L2 不可观察性**：槽必须不在数据流里——(a) 没有把它当值读的 load（或 load 只喂一个死写）；
+  (b) 没有第二个 store 写它（防止它其实是局部变量槽，见 LLVM `k` 例）；
+  (c) 地址没被取走。
+- **L3 值来源（兜底）**：store 的值是"上一个 call 之后没被写过的 caller-saved 寄存器读"
+  → garbage。只对未知外部 callee 使用，必须计入警告。
+
+### 4.2 回收侧死写（Rule B，作用于 load 侧）
+
+> 如果这个槽里存的**不是 `@REG` 自己的旧值**，那么 `@REG` 在 pop 处必然是死的。
+
+```text
+%v = load [slot]                      %v 只有一个使用者（下面的 store）
+store %v, @REG                →       RSP += 8
+RSP += 8
+```
+
+- 槽里是常量（`push $0` → `pop %r10`）→ 改写；
+- 槽里是别的寄存器（`push %r14` → `pop %r11`）→ 改写；
+- 槽里是同寄存器（`push %r10 ... pop %r10`）→ **跳过**（真 spill/restore）。
+
+`push $N` 那条 store 本身**原样保留**（它是真参数）。
+
+**必要条件（逃逸检查）**：push 到 pop 之间，只要有指针指向这块 outgoing 区（作为实参传给任何
+call），就放弃。理由见第 8 节 sret/out-param。这与 `NativeStackFrameCleanup` 的
+`collectEscapedStackAllocas` / `EscapedFrameStoresKept` 是同一个概念。
+
+### 4.3 为什么不用"寄存器是否活"当主判据
+
+- push 侧：`push %reg` 只**读**寄存器，活值也能占位（`push %r14`、`push %rax` 当参数）。
+  "寄存器死"既不必要也不充分。
+- pop 侧：活性是全局性质，被调用副作用模型和不可达块污染；现有
+  `registerValueDiesAfter(..., ignoreCallReads)` 就是在给这些缺陷打补丁。
+- 槽判据是局部的：一次 use-count + 一次向后找 store，无不动点。
+
+## 5. 变换
+
+```text
+# 补位 push
+%v = load @R10 ; store %v, [slot] ; RSP -= 8   →   RSP -= 8
+
+# 回收（补位槽或参数槽）
+%v = load [slot] ; store %v, @R11 ; RSP += 8   →   RSP += 8
+```
+
+**必须保留 SP 效果**：删整条指令会把 T 改掉，后续所有 call 全部错位。
+
+改写后的调用点应该是：
+
+```text
+RSP -= 8                      ; 补位
+store $0, [RSP]               ; 真参数（保留）
+call
+RSP += 8                      ; 回收参数槽
+RSP += 8                      ; 回收补位槽
+```
+
+## 6. 落地位置
+
+```cpp
+truncateKnownNoReturnCalls(module);            // NativeRegisterElimination.cpp:166
+runNativeStackPadSlot(module, options);        // ← 新 pass
+runNativeStackFrameRewrite(module);            // 168
+runNativeStackCanaryCleanup(module);           // 170
+runNativeRegisterPreSummaryPeephole(module);   // 179
+...
+runNativeRegisterSummary(...);                 // 232
+```
+
+硬约束：**必须在 `runNativeStackFrameRewrite` 之前**。rewrite 之后 SP 关系消失，`[sp_call + D]`
+这个位置判据不复存在，补位槽退化成一个普通的 native frame 对象。
+
+形态：pass 模块（自有 `.h`/`.cpp` + summary + 单元测试），挂在 `register-elimination` stage
+内部，**不做成新 stage**——顺序是正确性的一部分，不应暴露成可重排配置。可配置性通过
+`NativeRegisterEliminationConfig` 增加一个布尔项（`RewriteStackPadSlots`，默认先 false）。
+
+## 7. 实施步骤
+
+1. **骨架 + 统计**（不改写）
+   - 新建 `include/notdec-bin2llvm/passes/stack/NativeStackPadSlot.h`、
+     `lib/passes/stack/NativeStackPadSlot.cpp`；
+   - summary 字段：`FunctionsSeen` / `PadSlotsFound` / `ProloguePads` / `CallSitePads` /
+     `PadPushStores` / `PadReclaimLoads` / `ReclaimOnlyLoads`；
+     跳过原因分开计：`SkippedNoD` / `SkippedVariadic` / `SkippedEscaped` / `SkippedAmbiguousSP`；
+   - 只读 `NativeStackAddressAnalysis`，不改 IR。
+2. **序言补位改写**：`push %rax`（callee-saved 区正下方那一格、且槽不可观察）→ `RSP -= 8`。
+3. **内部 callee 的调用点补位改写**：D 由 `appendInternalStackParams` 取；L1+L2 命中后删 store。
+4. **回收侧 Rule B**：局部判据 + 逃逸检查。
+5. **未知外部 / 变参**：先只统计，评估误判率再决定是否开启（默认关闭）。
+
+## 8. 风险与未决问题
+
+1. **共享回收块的 SP 合并歧义**：FUN_334770 的 `pop` 在 0x337a55，由两个调用点共用。若两个
+   调用点的 outgoing 区大小不同，`stackPointerBefore` 在合并点返回 `nullopt`。push 侧不受影响
+   （每个调用点各有自己的补位 push）。缓解：回收侧改用"pop 的 load 地址 == 该块当前的 SP"+
+   Rule B 的局部判据，不依赖跨前驱的 SP 一致。
+2. **D 的欠估**：内部 callee 若声明了栈参数但从不读，D 会被低估。因为"删掉没人读的 store 是
+   无害的"（SP 效果保留），这种误判本身安全；但两个例外必须跳过——**变参 callee**（va_arg
+   动态读）和**栈参数地址被取走**（`&arg` 传给别的函数）。
+3. **sret / out-param 逃逸**：x86-64 SysV 没有"多返回值走栈"，结构体走隐藏指针且内存由调用者
+   提供。但 callee 可以通过指针写回调者的 outgoing 区，此时 `pop` 读到的是真结果 → 必须靠
+   4.2 的逃逸检查兜住。
+4. **序言补位槽可能被复用为局部槽**：LLVM 的 `k`（`push %rax` 之后紧接 `mov %rax,(%rsp)`）
+   就是活例。L2 的"不可观察"必须真的检查，不能只看位置。
+5. **32 位 x86**：cdecl 全栈传参，账本模型不变，但 `main` 历史上带 `and $-16,%esp`，且
+   `call` 点对齐的保证方式不同；第一版只在 x86-64 上验证。
+6. **`and rsp,-N` 函数**：SP 变成 `RelativeStackPointer`，callee 侧栈输入识别本来就不通
+   （`RegisterSignatureSlots.cpp:401` 要求 `EntryStackPointer`）；这是"帧指针锚定"的独立议题，
+   本计划不处理，但 pass 里要显式跳过这类函数并计数。
+
+## 9. 验证
+
+- 单元测试：`tests/native_stack_pad_slot_test.cpp`（补位 push / 补位 pop / 参数槽 pop /
+  同寄存器 save-restore 不误删 / 逃逸不删 / `and rsp` 跳过）。
+- `ctest` 全绿。
+- fortune x86_64：寄存器读 0、unknown 0、verify ok、性能不退化。
+- hexx64（`--register-read-audit`）基线
+  （来自 20261126 讨论，`/tmp/hexx-s5.ll`：寄存器读 4,952：
+  entry=835、range_entry=477、post_call=3,399、unobserved=88；
+  vararg 3,643、external 505、store 492、abi_return 259、control 120、address 84、
+  indirect 40；R10 nodes=453 pass_through=403，R11 421/447）：
+  - 目标 1：R10 / R11 的 `pass_through` 从 403 / 421 显著下降；
+  - 目标 2：`store` 类 492 中的补位 store 归零；
+  - 目标 3：IR 指令数下降，且 verify ok。
+- Bench2 对拍：挑带栈参数（≥7 个参数）的用例，人工核对调用点实参与 callee 形参是否仍一一对应。
+- 性能：同一 pipeline 参数下与改动前对比 fortune 与 hexx64 的耗时。
+
+## 10. 与现有 pass 的关系
+
+- 不重复 `NativeStackFrameCleanup`：那个是在 native frame 建好之后做对象级死存取删除，且在
+  elimination 之后；本 pass 在 frame 建立**之前**做槽级判定。
+- 不重复 `forwardNativeSpillReloads`：那个处理"值级 spill/reload"（`store V ... load 回寄存器`），
+  保留 store；本 pass 判定槽根本不是对象，直接删 store。
+- 两者可以共存：补位槽先被消掉，剩下的 spill/reload 才是 forward 的目标。
+
+## 实现进度（2026-11-27）
+
+### 落地文件
+
+- `include/notdec-bin2llvm/passes/stack/NativeStackPadSlot.h`
+- `lib/passes/stack/NativeStackPadSlot.cpp`
+- `tests/native_stack_pad_slot_test.cpp`（4 个用例：补位 push+回收、序言补位、
+  同寄存器 spill 不误删、统计模式）
+- `NativeRegisterElimination.cpp`：插在 `runNativeStackFrameRewrite` 之前
+- config 键 `stack_pad_slot`（`register-elimination` stage，默认 true；
+  false = 只统计不改写）
+
+### 实现中确认的四个细节（plan 里没料到的）
+
+1. **D 必须按 8 字节槽向上取整**。callee `mov 0x50(%rsp),%r12d` 只读 4 字节，但
+   `[entry+8]` 整槽存在。不取整会把 `D=4` 判成“不需要补位”。
+2. **参数装载夹着提升器 helper**：`push %r10` 和 `call` 之间是
+   `partial_read/partial_write`、`zext`、flag store。按“遇到 CallBase 就停”的
+   扫描永远找不到补位 push，必须只把 `notdec.*` / `llvm.*` 当非真实调用。
+3. **序言补位在 callee-saved 保存之后**，检测必须先跳过它们，且遇到帧分配
+   （一次减 N≠8）就停。
+4. **补位槽被多个调用点共用同一个地址**（FUN_334770：-2528 上有 R10/R11/R14/
+   R8/RCX/RAX/R9/RSI 共 8 条 push）。用“全函数同寄存器 push”否决会过度触发，
+   改成只看本块 + 直接前驱的局部配对，并把序言 callee-saved 槽整体豁免。
+
+### 实测（hexx64，同一 lift，只切 `stack_pad_slot`）
+
+| 版本 | R10 nodes/pass | R11 nodes/pass | pad_pushes | reclaims |
+|---|---|---|---|---|
+| 基线（关） | 453 / 403 | 447 / 421 | 0 | 0 |
+| 修 D + helper 扫描 | 448 / 404 | 444 / 422 | 82 | 2456 |
+| 局部配对（当前） | 453 / 408 | 450 / 427 | 26 | 5967 |
+
+- `FUN_32d250` 的返回值从 `{7 x i64}` **缩到 `{i64,i64,i64}`**：R10/R11 返回槽
+  已经消失，说明补位 push 的 store sink 在大部分调用点被拆掉了。
+- `FUN_334770` 仍剩 **1 条** `store %R10.ret_slot.m, ptr [pad]`（bb_33969c 那个
+  `push %r10`），因此 R10 的 408 函数透传链还在。
+- 阻塞点：该调用点的补位槽上还有一条“未改写”的存活 load，`slotHasSurvivingLoad`
+  把整个槽否掉（`pad_observed_skipped=56`）。
+
+### 下一步
+
+1. 拿到存活 load 的见证（哪个块、什么形状），判断是“同寄存器 pop 被局部配对
+   否决”还是“非 pop 的真实读”。
+2. 若是前者：把局部配对的范围扩到支配前驱，或对“槽只被 pop 读”的槽放开。
+3. 之后重测 R10/R11 透传与 `--register-read-audit` 总量。
+
+### 收敛结论（2026-11-27 收尾）
+
+一个反直觉的实测结果，决定了默认行为：
+
+- **改写回收侧的 pop 是净损失**。pop 的 `store %v, @REG` 是下游读者唯一的定义；
+  删掉它以后，下游全部变成“没有定义”的寄存器读。hexx64 实测
+  `reads 4952 → 6670`（+1718），因此 `RewriteReclaims` 默认关闭。
+- **只删补位 push 的 store 是净收益**：`reads 4952 → 4926`，
+  `range_entry 477 → 456`，R10 pass_through `403 → 399`，R11 `421 → 416`。
+  pop 的 load 之后读到的是“没人写过的槽”，但那本来就是 don't care 的补位内容。
+
+最终配置：`Rewrite=true`、`RewriteReclaims=false`。82 条补位 push 被删，
+`pad_observed_skipped=0`。
+
+### 目标函数 FUN_334770 的验证
+
+| 指标 | 基线 | 现在 |
+|---|---|---|
+| `{7 x i64} @FUN_32d250` 返回值 | 7 个字段 | **`{i64, i64}`** |
+| FUN_334770 里的 `R10.ret_slot` / `R11.ret_slot` | 2 条 | **0 条** |
+| R10 demand 的 sources | `FUN_1d52d0 FUN_334770 FUN_340d90` | `FUN_1d52d0 FUN_340d90` |
+
+即：**补位 push 造成的 R10 返回槽和透传源头已经被消掉**。
+
+### 但全局 R10 透传没有明显下降的原因
+
+R10 的 448 节点 / 399 透传不是由 FUN_334770 单独支撑的。去掉这个源头之后，
+剩下的两个源头仍然覆盖同一片函数：
+
+- `FUN_1d52d0`：`setbe %r10b` + `and %r10d, %r8d` 的高 24 位泄露
+  （`NarrowPartialAccesses` 没收窄），见 plan 里“例子 B”；
+- `FUN_340d90`：尚未分析。
+
+所以下一步要动的是这两个源头，而不是补位槽。
+
+### 回归
+
+- `ctest`：24 项里 23 项通过。失败项 `notdec.register_elimination.stack`
+  已用 `git stash` 核实是**改动前就有的**（干净源码同样失败）。
+- `scripts/native-fortune-x86_64-regression.sh`：通过。
+- 新增 `notdec.native_stack_pad_slot`：5 个用例通过。
+
+### 调试开关
+
+`NOTDEC_TRACE_PAD=<函数名>` 打开该函数的逐调用点追踪（`PADPUSH` / `PADTRACE`，
+含 `no-push-store` / `push_reg=` / `observed_skip` 三种结果），与
+`NOTDEC_TRACE_ZMM0_DEMAND` 同一套用法；不设环境变量时完全静默。
