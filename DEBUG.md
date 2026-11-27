@@ -8,7 +8,7 @@ native discovery 默认读取 DDISASM 生成的 GTIRB facts，并补充 ELF、�
 `.eh_frame` 信息：
 
 ```bash
-/tmp/notdec-bin2llvm-build/bin/notdec-native-discover \
+build/bin/notdec-native-discover \
   --summary-json /sn640/NotDec-Exp/Bench2/rootfs/usr/bin/memcached \
   >/tmp/memcached.discovery.json
 ```
@@ -22,7 +22,7 @@ native discovery 默认读取 DDISASM 生成的 GTIRB facts，并补充 ELF、�
 ## 2. native lower and LLVM 22 verification
 
 ```bash
-/tmp/notdec-bin2llvm-build/bin/notdec-native-llvm \
+build/bin/notdec-native-llvm \
   /sn640/NotDec-Exp/Bench2/rootfs/usr/bin/memcached \
   --all-confirmed --register-ssa-summary \
   -o /tmp/memcached.native.ll
@@ -69,7 +69,7 @@ build/bin/notdec-native-llvm --list-stages
   原型时只改这一份 JSON，不用每次维护整份 pipeline 配置。语义等价于在 `--config` 里
   写同名的 stage option。
 
-## 2.1.1 增量迭代：stage 快照（改外部原型不必重新 lift）
+## 2.1.1 增量迭代：stage 快照
 
 `external_prototypes` 只在 `register-elimination` 里被消费，它之前的
 lift + stage0 instcombine 与原型内容无关。所以可以 lift 一次、把 stage0 之后的模块
@@ -102,6 +102,55 @@ scripts/native-iterate-prototypes.py --elf /path/to/bin --gtirb /tmp/bin.gtirb \
 
   实测 hexx64：全量 ~520 s → 快照迭代 ~220 s（lift+stage0 占 257 s）。
 
+## 2.1.2 只改一个 pass：子 pipeline + 快照缓存
+
+`--config` 只能选 **stage**，stage 内部的子 pass 选不了。所以“只改一个 pass”的前提是
+那个 pass 自己是 stage（`--list-stages` 能查到）。如果它还被内联在某个 stage 里，先把它
+拆成独立 stage —— `stack-pad-slot` 就是这么从 `register-elimination` 里拆出来的。
+
+```bash
+# 1) 一次性：拍快照（每个 stage 前后各一份 .bc）
+build/bin/notdec-native-llvm /path/to/bin --all-confirmed --register-ssa-summary \
+  --dump-stages /tmp/snap --dump-stage-bitcode -o /tmp/bin.ll
+
+# 2) 每轮：从“目标 stage 的输入快照”起跑，pipeline 里只留目标 stage
+cat > /tmp/one.json <<'EOF2'
+{"schema_version": 1,
+ "pipeline": [{"stage": "stack-pad-slot",
+               "options": {"rewrite": true, "rewrite_reclaims": true}}]}
+EOF2
+build/bin/notdec-native-llvm /tmp/snap/000-instcombine-after.bc \
+  --config /tmp/one.json --register-ssa-summary -o /tmp/one.ll
+```
+
+耗时（hexx64，61 MB 快照、6187 个函数）：
+
+| 跑法 | 耗时 | 用在哪 |
+|---|---:|---|
+| 单 stage | **7 s** | 判据、命中率、形状 |
+| 快照 + `register-elimination` | **230 s** | 看 summary / Demand |
+| 快照 + 完整 pipeline | 245 s | 看最终 IR、`--register-read-audit` |
+| binary + 完整 pipeline | ~500 s | bench、fortune、提交前 |
+
+注意第二行的数字：**`register-elimination` 自己就占 ~223 s**（summary 两遍 + 逐函数重写），
+是当前迭代的真正瓶颈；其余所有 stage 加起来只有 ~15 s。所以：
+
+- 改的是 RE **之前/之后**的独立 stage（如 `stack-pad-slot`）→ 7 s 一轮；
+- 改的是 RE **内部**的东西 → 至少要付 230 s，要么先把它拆成独立 stage，要么优化 RE 本身
+  （`logs/20260924-02-native-ssa-stage-performance-plan.md` 分析过它的平方级开销）。
+
+要点：
+
+- 快照是**模块级**的（`!notdec.abi`、`!notdec.memory_map`、重定位元数据都在），所以单独
+  跑某个 stage 与全量跑看到的是同一份输入 —— 这就是“缓存”的依据。
+- 起点必须是**目标 stage 的 before 快照**：`ls /tmp/snap` 里
+  `NNN-<stage>-before.bc`（或等价地取上一个 stage 的 `-after.bc`）。跳着起跑会静默失效，
+  例如 `stack-pad-slot` 依赖 lifting 写下的 `!notdec.abi`，快照选错就全量 `skipped`。
+- 改了 lifter 或更早的 stage 就必须重拍快照。
+- 同一份快照可以直接做 A/B：两份 config（或两份二进制）各跑一次，lift 只付一次。
+- 编译成本单独算：改一个 `.cpp` → `ninja notdec-native-llvm` 约 40 s（要重链 559 MB）。
+  纯判据形状问题先写成单测（编对应的小测试二进制，秒级），别动大二进制。
+
 ## 2.2 指标对比（--metrics-json + 矩阵脚本）
 
 每轮实验都该用同一套口径记录"还剩多少洞"，不要临时 grep 产物（口径会漂）：
@@ -128,9 +177,9 @@ scripts/native-metrics-matrix.sh build/bin/notdec-native-llvm /path/to/bin \
   就没有约定值，不算缺口，不要用声明更宽的返回槽去"消掉"它；
 - `poison_operand_instructions` —— 只应出现在 ABI 保证的死值上（如 x87 空槽）。
 
-## 2.3 需求来源诊断（透传链）
+## 2.3 Demand 来源诊断（透传链）
 
-register-elimination 在需求定点结束后会打印一张需求图摘要（每行一个寄存器）：
+register-elimination 在 Demand 定点结束后会打印一张 Demand 图摘要（每行一个寄存器）：
 
 ```
 Native register demand: ZMM0 nodes=385 edges=1183 sources=1 sinks=49 pass_through=367
@@ -140,8 +189,8 @@ Native register demand: ZMM0 nodes=385 edges=1183 sources=1 sinks=49 pass_throug
   pass_through_examples: ...
 ```
 
-- `sources`：需求图里没有入边的函数——它们自己的需求来自本地读/ABI 种子，**是要修的地方**；
-- `pass_through`：对该寄存器没有任何本地访问、只是把需求传下去的函数——改它们没有意义；
+- `sources`：Demand 图里没有入边的函数——它们自己的 Demand 来自本地读/ABI 种子，**是要修的地方**；
+- `pass_through`：对该寄存器没有任何本地访问、只是把 Demand 传下去的函数——改它们没有意义；
 - 这条链路之前出现过（hexx64 的 ZMM0 128 位返回槽：385 个函数挂在 1 个死读上），
   所以看到"某寄存器一堆 unknown/clobber"时先看这张表，别顺着链一个个修。
 
