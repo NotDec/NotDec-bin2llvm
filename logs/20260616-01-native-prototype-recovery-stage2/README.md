@@ -86,6 +86,6 @@
 ## 文件索引
 
 - `20260616-01-ghidra-register-elimination-mechanisms.md`：Ghidra heritage、copy propagation、cover、trial/use 等机制梳理。
-- `20260616-02-native-register-summary-scc-fixpoint-plan.md`：新 register summary / SCC fixpoint / top-down demand 计划。
+- `20260616-02-native-register-summary-scc-fixpoint-plan.md`：新 register summary / SCC fixpoint / top-down 活跃性计划。
 - `20260617-01-native-external-call-signature-rewrite-plan.md`：signature rewrite 计划，后续应改成统一 internal/external call rewrite。
 - `20260618-01-native-summary-ssa-followup-plan.md`：SummarySSA、Bench2、fortune 等实现记录。

@@ -568,11 +568,11 @@ bool hasStoreInstruction(const llvm::Function &function) {
 
 bool functionHasAnyRegisterSummaryMetadata(const llvm::Function &function) {
   return function.getMetadata("notdec.register.summary") != nullptr ||
-         function.getMetadata("notdec.register.summary.read_entry") !=
+         function.getMetadata("notdec.register.summary.may_use_entry") !=
              nullptr ||
          function.getMetadata("notdec.register.summary.preserves") != nullptr ||
          function.getMetadata("notdec.register.summary.modifies") != nullptr ||
-         function.getMetadata("notdec.register.summary.demanded_returns") !=
+         function.getMetadata("notdec.register.summary.live_returns") !=
              nullptr ||
          function.getMetadata("notdec.register.summary_ssa") != nullptr;
 }
@@ -690,9 +690,9 @@ bool moduleHasOverflowIntrinsicDeclaration(const llvm::Module &module) {
   return false;
 }
 
-bool functionHasZeroDemandOperandMetadata(const llvm::Function &function) {
+bool functionHasZeroDemandedBitsMetadata(const llvm::Function &function) {
   for (const llvm::Instruction &inst : llvm::instructions(function)) {
-    if (inst.getMetadata("notdec.register.summary_ssa.zero_demand_operand") !=
+    if (inst.getMetadata("notdec.register.summary_ssa.zero_demanded_bits") !=
         nullptr) {
       return true;
     }
@@ -700,10 +700,10 @@ bool functionHasZeroDemandOperandMetadata(const llvm::Function &function) {
   return false;
 }
 
-bool functionHasPoisonZeroDemandOperand(const llvm::Function &function) {
+bool functionHasPoisonZeroDemandedBits(const llvm::Function &function) {
   for (const llvm::Instruction &inst : llvm::instructions(function)) {
     const llvm::MDNode *metadata =
-        inst.getMetadata("notdec.register.summary_ssa.zero_demand_operand");
+        inst.getMetadata("notdec.register.summary_ssa.zero_demanded_bits");
     if (metadata == nullptr) {
       continue;
     }

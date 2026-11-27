@@ -14,7 +14,7 @@
 
 ## 1. 结论摘要
 
-1. **瓶颈不在 base summary**。实测两遍 base summary（self-bottom-up + demand）合计：
+1. **瓶颈不在 base summary**。实测两遍 base summary（self-bottom-up + 活跃性）合计：
    lighttpd 41s、ssh 155s、tmux 231s；而 lighttpd 整条 SSA pass 里光是逐函数重写循环
    就 **682s**（占该次运行 ~80%）。交接里"90% 在 base summary"的 perf 结论与当前代码不符
    （应基于更早 revision，或 profiler 归因错了）。
@@ -29,7 +29,7 @@
    - **B. `rewritePartialWrites` 的 per-store 值图递归**：每个寄存器 store 都新建一个
      `visiting` 集合、把该值的操作数 DAG 重走一遍；DAG 是共享的，等于 O(store 数 × DAG)。
      perf：`rewritePartialWrites` 占 **24.5%**；步内计时：store 循环 ~8ms/store
-     （burl_normalize 2031 个 store 花 17.1s，compute-demands 只花 20ms）。
+     （burl_normalize 2031 个 store 花 17.1s，compute-demanded-bits 只花 20ms）。
 3. 次要：`removeDeadStoresByLiveness`（每函数反向 liveness 定点，~5%）、`rewrite-loads`（~4%）。
 4. 重写后的清理循环（最多 10 轮全模块、每轮完整重写管线 + InstCombine）在 lighttpd 上
    **2 轮就收敛**（8.2s + 3.0s），不是主因；但如果某目标的 dead store 每轮都剩一点，
@@ -46,7 +46,7 @@
   `transferBlock` 次数 / 耗时；SCC 组大小与轮数。
 - SSA（`NativeRegisterSummarySSA.cpp`）：各阶段耗时（`ssa-stage`）、每函数耗时
   （`function-enter` / `function-slow`）、`FunctionBuilder::run` 每步耗时（`ssa-steps`）、
-  `rewritePartialWrites` 的 compute-demands / store-loop 拆分（`ssa-pw`）、
+  `rewritePartialWrites` 的 compute-demanded-bits / store-loop 拆分（`ssa-pw`）、
   `isRecordedCallArgValue` 的调用次数与被扫行数。
 - 命令统一为 `build/bin/notdec-native-llvm <bin> --all-confirmed --skip-runtime
   --register-ssa-summary`，LLVM 22 工具验证。
@@ -64,7 +64,7 @@
 | canary / peephole / x87 / vararg | 0.02 / 0.12 / 0.11 / 0.13s |
 | base-summary-1（self-bottom-up） | 15.8s |
 | infer-external-call-shapes | 0.13s |
-| base-summary-2（demand） | 25.3s |
+| base-summary-2（活跃性） | 25.3s |
 | **function-loop（722 个函数）** | **682.5s** |
 | 签名精化 + markSignatureCallArgStores | ~1.2s |
 | rewrite-signature-shapes | 1.9s |
@@ -83,7 +83,7 @@
 | `isRecordedCallArgValue` 扫描行数 | **7.79 亿行** |
 
 `ssa-pw` 拆分（2166 次 `rewritePartialWrites` 调用）：pw-store-loop 合计 **378.5s**，
-pw-compute-demands 合计只有 **1.78s**（平均 0.8ms/次）→ **热点在 store 循环，不在算需求**。
+pw-compute-demanded-bits 合计只有 **1.78s**（平均 0.8ms/次）→ **热点在 store 循环，不在算需求**。
 
 ### 3.3 单函数样本（都是"不大但极慢"）
 
@@ -148,9 +148,9 @@ bool isRecordedCallArgValue(llvm::Value *value) const {
 1. **`isRecordedCallArgValue` 每次调用扫全模块 CallArgs**（5341/5326/5355）。
    调用点在 `removeDeadPartialReads`（5139）、`removeDeadReplacedLoads`（5309），
    两者对"每个被替换/部分读候选"都查一遍；候选数随函数大小增长，表随模块增长 ⇒ 平方。
-2. **`rewriteUndemandedRegisterStoreOperands`（3920）每个 store 重走一遍操作数 DAG**：
+2. **`rewriteZeroDemandedStoreOperands`（3920）每个 store 重走一遍操作数 DAG**：
    `visiting` 集合在 `rewritePartialWrites`（4425/4443）每次 store 新建，跨 store 不共享；
-   `demands` 在同一次 `rewritePartialWrites` 里是常量，因此同一个 DAG 被重复走
+   `demandedBitMap` 在同一次 `rewritePartialWrites` 里是常量，因此同一个 DAG 被重复走
    O(store 数) 次 ⇒ 平方。
 3. 另有 `removeDeadStoresByLiveness`（5330）每函数反向 liveness 定点（次要，~5%）。
 4. 清理循环（9330，最多 10 轮全模块）会把上述逐函数成本乘轮数；本轮 lighttpd 收敛在
@@ -169,7 +169,7 @@ bool isRecordedCallArgValue(llvm::Value *value) const {
    预期：干掉 perf 里那 37.9% 和十亿级 map 查找。
 2. **把 per-store DAG 重走改成一次遍历**：`rewritePartialWrites` 里共享一个
    `std::map<llvm::Value*, bool>`（值 → 处理结果）作为 memo，配一个防环 visiting；
-   `demands` 在一次调用内不变、poison 替换幂等，所以结果可复用。
+   `demandedBitMap` 在一次调用内不变、poison 替换幂等，所以结果可复用。
    预期：store 循环 378s → 几十秒量级。
 3. 修完 1/2 再量测：如果 tmux/ssh 的 cleanup 轮数 >2，再考虑"只对本轮有变化的函数重跑
    清理"（记录每个函数上轮是否删过 dead store / 是否被调用者影响），而不是全模块重跑。
@@ -205,7 +205,7 @@ bool isRecordedCallArgValue(llvm::Value *value) const {
    `isRecordedFunctionReturnValue` 改成一次哈希查询。
    失效点：`collectSignatureCallArgs` / `collectFunctionReturnValues`（表内容变化）
    和四处 `Replacement[...] = ...` 写入（链变长）；**擦除 `Replacement` 不失效**。
-2. **一次遍历值图**：`rewriteUndemandedRegisterStoreOperands` 增加共享的
+2. **一次遍历值图**：`rewriteZeroDemandedStoreOperands` 增加共享的
    `UndemandedWalkClean`（"这棵子树本次已处理完"），每次 `rewritePartialWrites`
    开始时清空；配合原有的 per-store `visiting` 防环。
 
@@ -225,14 +225,14 @@ bool isRecordedCallArgValue(llvm::Value *value) const {
 | 整次运行 | 504s | **138s**（另一次带插桩的测量 173s） |
 | function-loop（722 个函数） | 682s | **53.8s** |
 | `rewritePartialWrites` 的 store 循环合计 | 378.5s | **10.3s** |
-| pw-compute-demands 合计 | 1.8s | 2.2s |
+| pw-compute-demanded-bits 合计 | 1.8s | 2.2s |
 | unknown | 26 | 26 |
 
 ### 8.4 正确性核对
 
 - `/tmp/sig_diff.py`（fix19 vs fix21）：7 个目标**函数签名零变化**（defs 数、形参列表全同）。
 - SSA pass summary 计数完全一致（逐目标比对）：`dead_loads_removed` / `dead_stores_removed` /
-  `partial_demand_matched` / `partial_demand_rejected` 全部相同。
+  `zero_demanded_matched` / `zero_demanded_rejected` 全部相同。
 - unknown 计数相同；IR bytes 只有 ±0.02% 的噪声差（libuv/vsftpd 完全相同）。
 - 7 目标 `llvm-as` + `opt -passes=verify` 全 OK；`ctest` 12/12。
 
@@ -263,8 +263,7 @@ wolfssl（3964 个函数、IR 37MB）现在能跑完并验证通过，但 1782s 
 - 缓存是"链成员"语义，理论上可能多返回 true（保守），实测无差异；如果将来发现
   `dead_loads_removed` 异常下降，先查这里。
 - 临时插桩（`NOTDEC_DEBUG_SSA_TIMING` 那套）已删除，代码里没有 getenv。
-- 下一步可选：`removeDeadStoresByLiveness`（改后占比上升）、base summary 的
-  demand 定点（tmux 44s / ssh 105s，波动大）都不再是瓶颈，但可以作为后续优化。
+- 下一步可选：`removeDeadStoresByLiveness`（改后占比上升）、base summary 的活跃性定点（tmux 44s / ssh 105s，波动大）都不再是瓶颈，但可以作为后续优化。
 
 ## 9. wolfssl 为什么还要 ~1350s（2026-09-24 追加测量）
 
@@ -276,7 +275,7 @@ IR 37MB（lighttpd 是 505 函数 / 69k loads / 102k stores / 4.6MB）。
 |---|---|---|
 | pre-SSA（stack-frame-rewrite 11s + 其他） | ~15s | |
 | base-summary-1（self-bottom-up） | **102s** | 537k transferBlock 调用 |
-| base-summary-2（demand） | **238s** | 其中 solveFunction 只占 ~88s，其余在 demand 机制本身 |
+| base-summary-2（活跃性） | **238s** | 其中 solveFunction 只占 ~88s，其余在活跃性机制本身 |
 | SSA function-loop（3964 个函数） | **449s** | 111ms/函数；最慢 FUN_5b610 12.5s、FUN_931d0 8.9s |
 | shape-refine + rewrite-signature-shapes | ~19s | |
 | cleanup-iteration 0（删 18238 条死 store） | **212s** | 含一次全模块 InstCombine+SimplifyCFG + 每函数完整清理管线 |
@@ -289,10 +288,10 @@ IR 37MB（lighttpd 是 505 函数 / 69k loads / 102k stores / 4.6MB）。
 1. **SSA function-loop 449s**：修完 A/B 之后每函数成本已经和函数指令数近似线性，
    要继续只能压常数（当前 ~111ms/函数，其中最大头是 `rewritePartialWrites` 的
    per-store 处理、`removeDeadStoresByLiveness` 的每函数反向定点）。
-2. **demand pass 238s**：`runTopDownDemand` 是「每轮遍历全部函数 ⇒ `analyzeCallerDemand`」，
-   而 `analyzeCallerDemand(F)` 只依赖 F 自己的 IR 和 F 自己的 ExitDemand（callee 需求是
-   它的输出），所以「本轮 F 的 ExitDemand 没变就跳过 F」可以严格保语义地把
-   轮数 × 全部函数 降到 只算有变化的函数（同一处还能把 `computeValueDemands(F)` 跨轮缓存）。
+2. **活跃性 pass 238s**：`runTopDownLiveness` 是「每轮遍历全部函数 ⇒ `analyzeCallerLiveness`」，
+   而 `analyzeCallerLiveness(F)` 只依赖 F 自己的 IR 和 F 自己的 LiveOut（callee 需求是
+   它的输出），所以「本轮 F 的 LiveOut 没变就跳过 F」可以严格保语义地把
+   轮数 × 全部函数 降到 只算有变化的函数（同一处还能把 `computeDemandedBits(F)` 跨轮缓存）。
 3. **cleanup 两轮 266s**：第 0 轮里全模块 InstCombine 与每函数清理管线各占一半左右（未细分）；
    第 1 轮删 0 条却仍要跑完整轮（54s）。可做的是「用 InstCombine 是否改动过来决定要不要
    再跑一轮」——注意这只能省掉死指令的清理（语义无害），要确认收益再改。
@@ -304,14 +303,14 @@ IR 37MB（lighttpd 是 505 函数 / 69k loads / 102k stores / 4.6MB）。
 如果要让 wolfssl 也进 1500s：优先做 2（改动小、语义等价、预计省 100-150s）和 3 的
 InstCombine 短路（预计省 ~54s+），就能压到 ~1150s；再要快就得动 1 或 4。
 
-## 10. 第二轮优化：demand 跳过 + cleanup 短路（2026-09-24，commit `2577874`）
+## 10. 第二轮优化：活跃性跳过 + cleanup 短路（2026-09-24，commit `2577874`）
 
 ### 10.1 改动
 
-1. `runTopDownDemand`（`NativeRegisterSummary.cpp`）：给每个函数的 ExitDemand 记版本号，
-   只有它自己变过才重算 `analyzeCallerDemand`。依据：该函数只读 F 自己的 IR 和 F 自己的
-   `Demands[&function].ExitDemand`（`liveBeforeBlock` 里唯一的 `Demands[...]` 读），
-   callee 的需求是它的**输出**。原来每轮遍历全部函数，等于重复 `computeValueDemands`
+1. `runTopDownLiveness`（`NativeRegisterSummary.cpp`）：给每个函数的 LiveOut 记版本号，
+   只有它自己变过才重算 `analyzeCallerLiveness`。依据：该函数只读 F 自己的 IR 和 F 自己的
+   `Liveness[&function].LiveOut`（`liveBeforeBlock` 里唯一的 `Liveness[...]` 读），
+   callee 的需求是它的**输出**。原来每轮遍历全部函数，等于重复 `computeDemandedBits`
    加一次块级定点，规模是 轮数 × 全部函数。
 2. `runPostRewriteInstCombine`（`NativeRegisterSummarySSA.cpp`）返回「IR 是否被改动」
    （InstCombine/SimplifyCFG 无改动时返回 `PreservedAnalyses::all()`）；cleanup 循环在
@@ -396,7 +395,7 @@ wolfssl 1782→809s（wolfssl 之前还会被 1500s 超时杀掉）。
   与改动前的行为一致（原来也是拿 `CallArgs` 里的值比）。
 - 工作队列假定转移函数单调（原实现的不动点也依赖同一假设）；如果将来出现非单调规则，
   这里要一起看。
-- 现在最大的剩余成本已经不是单点：wolfssl 809s 里 base summary 两遍 + demand、SSA 逐函数
+- 现在最大的剩余成本已经不是单点：wolfssl 809s 里 base summary 两遍 + 活跃性、SSA 逐函数
   循环、清理轮各占一块，需要重新量一遍才知道下一刀切哪里。
 
 ## 12. 第四轮优化：discovery 补边 + Replacement 反向索引（2026-09-24，commit `69663ff`）
@@ -415,7 +414,7 @@ wolfssl 的完整分解变成：
 | dead-unknown 清理 + 报告 / 写 IR | 0.2 / 0.5s | 0.2 / 0.4s |
 
 两点结论：SSA pass **之后**的所有 pass 一共只有 ~9s（之前猜"tail 很大"是错的，那部分其实在
-discovery/lift 和 SSA pass 自己的收尾里）；SSA pass 内部是 base-summary-1 66s、demand 92s、
+discovery/lift 和 SSA pass 自己的收尾里）；SSA pass 内部是 base-summary-1 66s、活跃性 92s、
 function-loop 228s、cleanup 35s、收尾 ~20s。
 
 ### 12.2 两个平方级扫描

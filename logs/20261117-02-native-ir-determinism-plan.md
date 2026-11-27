@@ -69,7 +69,7 @@ LLVM 的 DCE/ADCE 不会删；但它们在"生成时"已经消耗了 LLVM 的同
    `importFunctions` 按 UUID 顺序往 worklist 里塞函数。地址序函数表最终是稳定的，
    但 first-seed-wins 的 range、worklist 顺序、CFG successor 顺序会受影响。
 2. **寄存器消除内部仍有按指针/创建顺序的遍历**：
-   - `addDemandedExternalReturns` 用 `std::set<CallBase*>` 收集调用点，按指针顺序给
+   - `addLiveExternalReturns` 用 `std::set<CallBase*>` 收集调用点，按指针顺序给
      同一个外部 callee 追加返回槽；
    - `removeDeadPartialReads` 用 `SmallPtrSet` 遍历删除候选；
    - 这些顺序一变，后续 `extractvalue`/`trunc`/`lshr` 的创建顺序和后缀就变。
@@ -95,7 +95,7 @@ LLVM 的 DCE/ADCE 不会删；但它们在"生成时"已经消耗了 LLVM 的同
 ### 4.2 寄存器消除：稳定遍历顺序
 
 - `lib/passes/register/RegisterExternalShapes.cpp`
-  `addDemandedExternalReturns` 改为按 module/指令顺序收集调用点（先按集合判 membership，
+  `addLiveExternalReturns` 改为按 module/指令顺序收集调用点（先按集合判 membership，
   再沿 module 扫一遍），不再遍历 `std::set<CallBase*>`。
 - `lib/passes/register/FunctionBuilderRanges.cpp`
   `removeDeadPartialReads` 的候选改为"记录顺序 + 去重"，不再按 `SmallPtrSet` 遍历。
@@ -198,7 +198,7 @@ wolfssl 同一 GTIRB 两次的 raw diff 约 1.98 万行，ADCE + 去数字后剩
   `--print-config` / `--list-stages` / `--dump-stages` / `--manifest-out`，
   旧逐 pass flag 全部删除。
 - 寄存器值来源收口（`logs/20260927-02-native-register-value-source-plan.md`）：
-  ABI 约定、返回槽/入口形参闭合、双向 demand worklist、非 ABI 返回槽。
+  ABI 约定、返回槽/入口形参闭合、双向活跃性 worklist、非 ABI 返回槽。
 - 本轮：IR 确定性/死占位清理。
 
 ### 7.2 当前 IR 质量（2026-11-17 system-stack，5 个目标）

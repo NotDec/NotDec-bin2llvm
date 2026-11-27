@@ -321,7 +321,7 @@ unknown external 默认仍保留旧的 `AbiInputs` 策略，保证单独调用
 
 unknown external 没有函数体，也没有可靠 prototype。known vararg 虽然有固定 prototype，
 但不同 callsite 的额外参数数量不同。如果第一遍直接假设它们读取全部 ABI 参数，caller
-的 `ReadEntry` 会被放大。
+的 `MayUseEntry` 会被放大。
 当前链路改成固定两遍：
 
 ```text
@@ -342,7 +342,7 @@ unknown external 没有函数体，也没有可靠 prototype。known vararg 虽�
 - known vararg external 只读取固定输入。
 - unknown external 不读取 ABI 输入。
 - 所有 external 仍应用 ABI clobber。
-- 不跑 top-down demand。
+- 不跑 top-down liveness。
 - 不附最终 metadata。
 
 forward solver 同时维护按 bit 的来源状态：
@@ -423,7 +423,7 @@ fixed + Entry, Local        -> fixed
 第二遍使用 known + inferred prototype，以及 known vararg callsite shape：
 
 - 重新做 bottom-up effect。
-- 做 top-down entry/exit demand。
+- 做 top-down liveness（`LiveIn`/`LiveOut`）。
 - 生成最终 metadata。
 - 未推断成功的 external 仍按零输入。
 

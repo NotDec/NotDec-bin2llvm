@@ -43,14 +43,14 @@ common.ret:
 
 ## 2. 根因：出口 provenance 是 Mixed 的返回寄存器缺入口值
 
-1. 这些函数的签名里带返回槽（`shape.Returns`）：summary 说该寄存器 `MayNonEntry && ExitDemand`，
+1. 这些函数的签名里带返回槽（`shape.Returns`）：summary 说该寄存器 `MayBeDefined && LiveOut`，
    于是函数把它当“调用后寄存器值”返回给调用者（`NativeRegisterSummarySSA.cpp:1806`、
-   `addExitLiveRegisters` 的出口活跃性 `:5627`，返回的位是 `ExitDemandMask & MayNonEntryMask`）。
-2. 返回的位里有一部分在**某些路径上没被写过**（`MayEntryMask` 非 0，即出口 provenance 是 Mixed）。
+   `addExitLiveRegisters` 的出口活跃性 `:5627`，返回的位是 `LiveOutMask & MayBeDefinedMask`）。
+2. 返回的位里有一部分在**某些路径上没被写过**（`MayBeEntryMask` 非 0，即出口 provenance 是 Mixed）。
    这些路径上出口值就是入口值，按位 SSA 必须在函数入口给出一个值（`entryRangeInput`）。
 3. 入口值只有两个来源：形参（`entryRangeArgument`）或读寄存器 global（`entryRegisterLoad` /
-   `entryPartialRead`）。形参由 `shapeForInternalFunction` 按 `ReadEntryMask` 建，
-   `ReadEntryMask` 只记“入口处被语义读过”的位——本函数从没读过 RDX，所以没有 RDX 形参，
+   `entryPartialRead`）。形参由 `shapeForInternalFunction` 按 `MayUseEntryMask` 建，
+   `MayUseEntryMask` 只记“入口处被语义读过”的位——本函数从没读过 RDX，所以没有 RDX 形参，
    于是退回读 global。
 
 为什么读 global 是错的：callee 入口的寄存器值在真实机器里等于**调用点那一刻调用者的值**。
@@ -66,16 +66,16 @@ common.ret:
 ```c++
 llvm::APInt returnEntryMask;             // 仅对 abi.InternalReturnRegisters 里的寄存器
 if (internal return register) {
-  returnEntryMask = ExitDemandMask & MayNonEntryMask & MayEntryMask;   // 按寄存器宽度对齐
+  returnEntryMask = LiveOutMask & MayBeDefinedMask & MayBeEntryMask;   // 按寄存器宽度对齐
 }
-if (!ReadEntry && returnEntryMask.isZero()) return;   // 原来的“没读过就不建形参”保留
+if (!MayUseEntry && returnEntryMask.isZero()) return;   // 原来的“没读过就不建形参”保留
 ...
 paramMask |= returnEntryMask;
 ```
 
 - 位宽对齐用 `zextOrTrunc`（mask 来自 hex 文本，前导零会丢），沿用 `addExitLiveRegisters` 的做法。
 - 中段 mask（`countr_zero != 0`）的既有拒绝判据不动：这类仍按原设计退化成入口占位。
-- 不放宽 `ReadEntryMask` 本身（它还被 `rangeMayComeFromEntry` 等消费），只在“建形参”这一处叠加。
+- 不放宽 `MayUseEntryMask` 本身（它还被 `rangeMayComeFromEntry` 等消费），只在“建形参”这一处叠加。
 
 **取舍**：
 - 形参会变多（internal 函数的寄存器形参本来就不是 ABI 签名，DWARF 对照只看真形参是否还在）。
@@ -84,7 +84,7 @@ paramMask |= returnEntryMask;
   变成调用点的显式未知”，语义上更诚实，但要用 unknown 计数核。
 - 备选没做：
   (A) 把占位直接降级成 `notdec.unknown`（诚实但丢信息，unknown 计数会大涨）；
-  (C) 调用点按 callee 的 `MayNonEntryMask` 用“自己的调用前值”补位（对 MayNonEntry 位仍是
+  (C) 调用点按 callee 的 `MayBeDefinedMask` 用“自己的调用前值”补位（对 MayBeDefined 位仍是
       callee 的入口值，解决不了根因）；
   (D) 给寄存器 global 建定义（值仍是假的）。
 
@@ -156,7 +156,7 @@ unknown 涨幅按目标：lighttpd +58、ssh +229、wolfssl +133、redis-cli +6�
 
 1. 新形参在调用点要值，`call_arg_rewrite_missing_binding` 找不到绑定时生成 unknown
    （lighttpd 只 +5，tmux +3；大头是下面这条）。
-2. 第二个 summary 轮次在**已改写过的 IR** 上算 demand，新调用点的实参被当成 observer
+2. 第二个 summary 轮次在**已改写过的 IR** 上算活跃性，新调用点的实参被当成 observer
    （见 `docs/analysis/simple-efficient-ai-register-elimination.md` 的说明），于是部分 callee 的
    出口 provenance 从 Preserve/Clobber 翻成 Mixed → 调用点按既有规则生成值
    `call_effect_mixed` unknown（lighttpd +47，其中 RDX 约 30、RAX 16；tmux 0）。
@@ -178,8 +178,8 @@ stash 掉后该测试失败（`mixed exit register did not get an entry paramete
    `binding == nullptr → notdec.unknown` 换成"取调用点该寄存器的按位 SSA 值 / 入口值"
    （只适用寄存器槽；栈槽不适用）。这样新形参不再按调用点各产生一个 unknown，而是每个
    函数一份共享的入口读，`call_arg_rewrite_missing_binding` 一类可能整体下降。
-2. **demand 侧**：第二个 summary 轮次不要把"按位 SSA 生成的调用点实参"当 observer
-   （或让 demand 跳过这些实参），避免出口 provenance 被翻成 Mixed。
+2. **活跃性侧**：第二个 summary 轮次不要把"按位 SSA 生成的调用点实参"当 observer
+   （或让活跃性跳过这些实参），避免出口 provenance 被翻成 Mixed。
 
 方向 1 更小、收益更直接；方向 2 影响面大。两者都做完后再按 §4 的判据重跑 10 目标。
 

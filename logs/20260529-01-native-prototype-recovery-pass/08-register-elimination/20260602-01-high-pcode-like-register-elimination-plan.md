@@ -3918,7 +3918,7 @@ vector    load         external_input   full     full         no         1
 有没有更好的方案：
 
 - 更完整方案是把 `readBlockEntry/readBlockExit/localValueBefore` 抽成独立 current-value resolver，并给 pending PHI 建明确状态机。
-- 本轮先在现有 on-demand SSA 里补循环 PHI，是因为真实 Bench2 residue 已经直接暴露这个缺口，改动范围较小。
+- 本轮先在现有 on-活跃性 SSA 里补循环 PHI，是因为真实 Bench2 residue 已经直接暴露这个缺口，改动范围较小。
 
 ## 2026-06-02 实现记录：Register SSA 前清理不可达块
 

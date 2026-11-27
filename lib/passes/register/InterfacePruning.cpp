@@ -747,7 +747,7 @@ void Justifier::initializeSinkSet() {
           continue;
         }
         if (auto *load = llvm::dyn_cast<llvm::LoadInst>(&instruction)) {
-          // 非 volatile/atomic 的 load 只在结果被 demand 时处理指针；带副作用
+          // 非 volatile/atomic 的 load 只在结果被需要时处理指针；带副作用
           // 的 load 的地址本身是观察点。
           if (load->isVolatile() || load->isAtomic()) {
             markValue(load->getPointerOperand());
@@ -1041,9 +1041,9 @@ private:
       FieldValues;
 
   bool shouldClone(const llvm::Instruction &instruction) const;
-  llvm::Value *demand(llvm::Value *value, const llvm::BasicBlock *currentOld,
+  llvm::Value *materializeValue(llvm::Value *value, const llvm::BasicBlock *currentOld,
                       llvm::Instruction *insertBefore);
-  llvm::Value *demandField(llvm::Value *value, unsigned field,
+  llvm::Value *materializeField(llvm::Value *value, unsigned field,
                            llvm::BasicBlock *insertBlock,
                            llvm::Instruction *insertBefore);
   llvm::Instruction *clonePlain(llvm::Instruction &instruction,
@@ -1169,7 +1169,7 @@ bool FunctionMaterializer::shouldClone(
   }
   if (llvm::isa<llvm::PHINode>(instruction) ||
       llvm::isa<llvm::SelectInst>(instruction)) {
-    // 整块使用的 phi/select 由主循环克隆；只被 extract 的走 demandField
+    // 整块使用的 phi/select 由主循环克隆；只被 extract 的走 materializeField
     // 逐字段函数体重建（它们不在 UsefulValues 里）。
     return Result.UsefulValues.count(&instruction) != 0;
   }
@@ -1216,7 +1216,7 @@ llvm::Value *FunctionMaterializer::cloneExtract(
           "interface materialization: multi-index extract");
     }
     llvm::Value *field =
-        demandField(aggregate, oldIndex, insertBlock, insertBefore);
+        materializeField(aggregate, oldIndex, insertBlock, insertBefore);
     VMap[&extract] = field;
     return field;
   }
@@ -1232,7 +1232,7 @@ llvm::Value *FunctionMaterializer::cloneExtract(
       auto position =
           std::find(keptReturns.begin(), keptReturns.end(), oldIndex);
       if (position == keptReturns.end()) {
-        llvm::errs() << "materialize: dropped field demanded: fn="
+        llvm::errs() << "materialize: dropped field needed: fn="
                      << extract.getFunction()->getName()
                      << " callee=" << (callee ? callee->getName() : "<null>")
                      << " index=" << oldIndex << " kept=[";
@@ -1241,9 +1241,9 @@ llvm::Value *FunctionMaterializer::cloneExtract(
         }
         llvm::errs() << "] call=" << *call << "\n";
         llvm::report_fatal_error(
-            "interface materialization: demanded dropped return field");
+            "interface materialization: needed dropped return field");
       }
-      llvm::Value *newCall = demand(call, extract.getParent(), insertBefore);
+      llvm::Value *newCall = materializeValue(call, extract.getParent(), insertBefore);
       if (keptReturns.size() == 1) {
         VMap[&extract] = newCall;
         return newCall;
@@ -1261,7 +1261,7 @@ llvm::Value *FunctionMaterializer::cloneExtract(
     }
   }
   llvm::Value *newAggregate =
-      demand(aggregate, extract.getParent(), insertBefore);
+      materializeValue(aggregate, extract.getParent(), insertBefore);
   auto *newExtract = llvm::ExtractValueInst::Create(
       newAggregate, extract.getIndices(), extract.getName() + ".m");
   insertCloned(newExtract, extract, insertBlock, insertBefore);
@@ -1366,7 +1366,7 @@ llvm::Instruction *FunctionMaterializer::clonePlain(
   return clone;
 }
 
-llvm::Value *FunctionMaterializer::demand(
+llvm::Value *FunctionMaterializer::materializeValue(
     llvm::Value *value, const llvm::BasicBlock *currentOld,
     llvm::Instruction *insertBefore) {
   if (value == nullptr) {
@@ -1382,7 +1382,7 @@ llvm::Value *FunctionMaterializer::demand(
     return it->second;
   }
   if (auto *argument = llvm::dyn_cast<llvm::Argument>(value)) {
-    llvm::errs() << "materialize: demanded dropped argument: fn="
+    llvm::errs() << "materialize: needed dropped argument: fn="
                  << Info.New->getName() << " arg=" << argument->getArgNo()
                  << " argfn=" << argument->getParent()->getName()
                  << " kept=[";
@@ -1401,7 +1401,7 @@ llvm::Value *FunctionMaterializer::demand(
     }
     llvm::errs() << "\n";
     llvm::report_fatal_error(
-        "interface materialization: demanded a dropped argument");
+        "interface materialization: needed a dropped argument");
   }
   auto *instruction = llvm::dyn_cast<llvm::Instruction>(value);
   if (instruction == nullptr) {
@@ -1423,7 +1423,7 @@ llvm::Value *FunctionMaterializer::demand(
   return clonePlain(*instruction, before);
 }
 
-llvm::Value *FunctionMaterializer::demandField(
+llvm::Value *FunctionMaterializer::materializeField(
     llvm::Value *value, unsigned field, llvm::BasicBlock *insertBlock,
     llvm::Instruction *insertBefore) {
   if (value == nullptr) {
@@ -1432,7 +1432,7 @@ llvm::Value *FunctionMaterializer::demandField(
   llvm::Value *base = value;
   while (auto *insert = llvm::dyn_cast<llvm::InsertValueInst>(base)) {
     if (insert->getNumIndices() == 1 && insert->getIndices().front() == field) {
-      return demand(insert->getInsertedValueOperand(),
+      return materializeValue(insert->getInsertedValueOperand(),
                     insert->getParent(), insertBefore);
     }
     base = insert->getAggregateOperand();
@@ -1441,7 +1441,7 @@ llvm::Value *FunctionMaterializer::demandField(
   if (!base->getType()->isStructTy()) {
     // 标量返回：唯一的“字段 0”就是值本身，不能对 i64 做 extractvalue。
     llvm::Value *scalar =
-        demand(base, llvm::dyn_cast<llvm::Instruction>(base) == nullptr
+        materializeValue(base, llvm::dyn_cast<llvm::Instruction>(base) == nullptr
                          ? nullptr
                          : llvm::cast<llvm::Instruction>(base)->getParent(),
                insertBefore);
@@ -1464,7 +1464,7 @@ llvm::Value *FunctionMaterializer::demandField(
       llvm::BasicBlock *oldPred = phi->getIncomingBlock(index);
       llvm::BasicBlock *newPred = Blocks.at(oldPred);
       llvm::Value *incoming =
-          demandField(phi->getIncomingValue(index), field, newPred,
+          materializeField(phi->getIncomingValue(index), field, newPred,
                       newPred->getTerminator());
       newPhi->addIncoming(incoming, newPred);
     }
@@ -1476,11 +1476,11 @@ llvm::Value *FunctionMaterializer::demandField(
       return cacheIt->second;
     }
     llvm::Value *condition =
-        demand(select->getCondition(), select->getParent(), insertBefore);
+        materializeValue(select->getCondition(), select->getParent(), insertBefore);
     llvm::Value *trueValue =
-        demandField(select->getTrueValue(), field, insertBlock, insertBefore);
+        materializeField(select->getTrueValue(), field, insertBlock, insertBefore);
     llvm::Value *falseValue =
-        demandField(select->getFalseValue(), field, insertBlock, insertBefore);
+        materializeField(select->getFalseValue(), field, insertBlock, insertBefore);
     auto *newSelect = llvm::SelectInst::Create(
         condition, trueValue, falseValue,
         select->getName() + ".f" + std::to_string(field));
@@ -1496,7 +1496,7 @@ llvm::Value *FunctionMaterializer::demandField(
       const auto &keptReturns = KeptReturnsOf.at(callee);
       auto position = std::find(keptReturns.begin(), keptReturns.end(), field);
       if (position == keptReturns.end()) {
-        llvm::errs() << "materialize: dropped field demanded (field): fn="
+        llvm::errs() << "materialize: dropped field needed (field): fn="
                      << call->getFunction()->getName() << " callee="
                      << (callee ? callee->getName() : "<null>")
                      << " index=" << field << " kept=[";
@@ -1505,9 +1505,9 @@ llvm::Value *FunctionMaterializer::demandField(
         }
         llvm::errs() << "] call=" << *call << "\n";
         llvm::report_fatal_error(
-            "interface materialization: demanded dropped return field");
+            "interface materialization: needed dropped return field");
       }
-      llvm::Value *newCall = demand(call, call->getParent(), insertBefore);
+      llvm::Value *newCall = materializeValue(call, call->getParent(), insertBefore);
       if (keptReturns.size() == 1) {
         return newCall;
       }
@@ -1525,7 +1525,7 @@ llvm::Value *FunctionMaterializer::demandField(
   if (auto *baseInst = llvm::dyn_cast<llvm::Instruction>(base)) {
     baseOldBlock = baseInst->getParent();
   }
-  llvm::Value *aggregate = demand(base, baseOldBlock, insertBefore);
+  llvm::Value *aggregate = materializeValue(base, baseOldBlock, insertBefore);
   auto *newExtract = llvm::ExtractValueInst::Create(aggregate, {field},
                                                     "iface.field");
   insertValue(newExtract, insertBlock, insertBefore);
@@ -1538,7 +1538,7 @@ void FunctionMaterializer::cloneTerminator(
   if (auto *ret = llvm::dyn_cast<llvm::ReturnInst>(&terminator)) {
     llvm::SmallVector<llvm::Value *, 8> fields;
     for (unsigned field : Info.KeptReturns) {
-      fields.push_back(demandField(ret->getReturnValue(), field, newBlock,
+      fields.push_back(materializeField(ret->getReturnValue(), field, newBlock,
                                    nullptr));
     }
     llvm::IRBuilder<> builder(newBlock);
@@ -1658,7 +1658,7 @@ void FunctionMaterializer::run() {
           llvm::BlockAddress::get(newFunction, newBlock);
     }
   }
-  // Pass A：按 Demand 克隆指令（LLVM CloneBasicBlock 风格：先保留旧操作数，
+  // Pass A：按需克隆指令（LLVM CloneBasicBlock 风格：先保留旧操作数，
   // 最后统一 RemapInstruction）。
   for (llvm::BasicBlock &oldBlock : *old) {
     for (llvm::Instruction &instruction : oldBlock) {
@@ -1668,10 +1668,10 @@ void FunctionMaterializer::run() {
       if (!shouldClone(instruction)) {
         continue;
       }
-      demand(&instruction, &oldBlock, nullptr);
+      materializeValue(&instruction, &oldBlock, nullptr);
     }
   }
-  // Pass B：克隆 terminator（包括 ret；ret 的字段来源在 demandField 里生成）。
+  // Pass B：克隆 terminator（包括 ret；ret 的字段来源在 materializeField 里生成）。
   for (llvm::BasicBlock &oldBlock : *old) {
     cloneTerminator(*oldBlock.getTerminator(), oldBlock);
   }
@@ -1746,7 +1746,7 @@ llvm::Metadata *remapMetadata(
 } // namespace
 
 void FunctionMaterializer::materializeMissingOperands() {
-  // 闭包一般已经覆盖所有 live 操作数；个别情况（例如逐字段 demand 新出现的
+  // 闭包一般已经覆盖所有 live 操作数；个别情况（例如逐字段按需新出现的
   // 来源）在这里按需补克隆，循环到不动点，然后统一 RemapInstruction。
   bool changed = true;
   while (changed) {
@@ -1768,7 +1768,7 @@ void FunctionMaterializer::materializeMissingOperands() {
                   Blocks.at(oldInst->getParent());
               llvm::Instruction *insertBefore =
                   operandBlock == &block ? &instruction : nullptr;
-              demand(oldInst, oldInst->getParent(), insertBefore);
+              materializeValue(oldInst, oldInst->getParent(), insertBefore);
               changed = true;
             }
           } else if (auto *oldBlock =
@@ -1834,7 +1834,7 @@ NativeInterfaceMaterializeSummary materializeNativeInterfaces(
     llvm::Module &module, const NativeInterfacePruningResult &result) {
   NativeInterfaceMaterializeSummary summary;
   // 一致性检查：UsefulValues 里的 extract 不允许指向 dropped 字段，否则闭包
-  // 本身矛盾（materializer 会在 demand 时报错）。
+  // 本身矛盾（materializer 会在按需物化时报错）。
   for (const llvm::Value *value : result.UsefulValues) {
     const auto *extract = llvm::dyn_cast<llvm::ExtractValueInst>(value);
     if (extract == nullptr || extract->getNumIndices() != 1) {

@@ -3,23 +3,23 @@
 namespace notdec::bin2llvm {
 
 namespace {
-// 临时诊断（NOTDEC_TRACE_ZMM0_DEMAND=1）：打印 ZMM0 Demand 的"种子读"和
-// "沿调用边传给 callee 的ExitDemand"，用来回答"这个 128 位Demand到底从哪来"。
-const char *tracedDemandRegister() {
-  static const char *name = ::getenv("NOTDEC_TRACE_DEMAND");
+// 临时诊断（NOTDEC_TRACE_ZMM0_LIVENESS=1）：打印 ZMM0 活跃性的初始读和
+// "沿调用边传给 callee 的 LiveOut"，用来回答"这个 128 位活跃性到底从哪来"。
+const char *tracedLivenessRegister() {
+  static const char *name = ::getenv("NOTDEC_TRACE_LIVENESS");
   return name;
 }
 
-bool traceDemandFor(const std::string &registerName) {
-  const char *traced = tracedDemandRegister();
+bool traceLivenessFor(const std::string &registerName) {
+  const char *traced = tracedLivenessRegister();
   return traced != nullptr && registerName == traced;
 }
 } // namespace
 
-RegisterDemand
-  Analyzer::liveBeforeBlock(llvm::BasicBlock &block, RegisterDemand live,
-                  std::map<llvm::Function *, RegisterDemand> &additions,
-                  const std::map<llvm::Value *, llvm::APInt> *valueDemands,
+RegisterLiveSet
+  Analyzer::liveBeforeBlock(llvm::BasicBlock &block, RegisterLiveSet live,
+                  std::map<llvm::Function *, RegisterLiveSet> &additions,
+                  const std::map<llvm::Value *, llvm::APInt> *demandedBits,
                   std::map<llvm::Instruction *, llvm::APInt> *observedWrites) {
     for (llvm::Instruction &inst : llvm::reverse(block)) {
       if (auto *call = llvm::dyn_cast<llvm::CallBase>(&inst)) {
@@ -27,35 +27,35 @@ RegisterDemand
                 parseNativeRegisterPartialRead(*call)) {
           // 只喂给"没人读"的帧槽的死读不产生Demand（见 helper 注释）。
           if (!partialReadFeedsOnlyDeadFrameSlots(*call)) {
-            // valueDemand 是"读结果"的按位Demand（结果坐标，从 bit 0 起）；寄存器
-            // Demand 要放到 partial->BitOffset 处。少了这个移位，读 DH（offset=8）
+            // demandedBitsFor 是"读结果"的按位Demand（结果坐标，从 bit 0 起）；寄存器
+            // 活跃位要放到 partial->BitOffset 处。少了这个移位，读 DH（offset=8）
             // 会把Demand 记到 DL 上，调用点之后真正被读的位永远进不了 callee 的
-            // ExitDemand，签名就不给返回槽 → call_effect_mixed unknown。
-            // valueDemands == nullptr：纯寄存器层，读按声明宽度整段记账（宽度
+            // LiveOut，签名就不给返回槽 → call_effect_mixed unknown。
+            // demandedBits == nullptr：纯寄存器层，读按声明宽度整段记账（宽度
             // 已经是窄化 pass 生成过的真实宽度，不再需要值层的"读需要多少位"）。
             llvm::APInt mask =
-                valueDemands != nullptr
-                    ? valueDemand(call, *valueDemands)
+                demandedBits != nullptr
+                    ? demandedBitsFor(call, *demandedBits)
                     : llvm::APInt::getAllOnes(partial->ReadWidth);
             if (partial->BitOffset != 0 && mask.getBitWidth() != 0) {
               mask = mask.zext(mask.getBitWidth() + partial->BitOffset)
                          .shl(partial->BitOffset);
             }
             // DF 在 ABI 边界上按约定就是 0（isAbiBoundaryZeroRegister），
-            // 值侧已经由入口/调用点直接给常量，Demand 侧不该再向 callee 要：
+            // 值侧已经由入口/调用点直接给常量，活跃性侧不该再向 callee 要：
             // 否则每个读 DF 的 cmp*/sca*/movs* 循环都会给"上一个调用"记一笔
-            // ExitDemand，再沿返回槽透传放大（hexx64 上 1450 个函数）。
+            // LiveOut，再沿返回槽透传放大（hexx64 上 1450 个函数）。
             if (auto unitIt = Units.find(partial->Global);
                 unitIt != Units.end() &&
                 isAbiBoundaryZeroRegister(unitIt->second.Name)) {
               continue;
             }
-            addDemand(live, partial->Global, mask);
-            if (tracedDemandRegister() != nullptr) {
+            addLive(live, partial->Global, mask);
+            if (tracedLivenessRegister() != nullptr) {
               auto unitIt = Units.find(partial->Global);
               if (unitIt != Units.end() &&
-                  traceDemandFor(unitIt->second.Name)) {
-                llvm::errs() << "DEMANDREAD reg=" << unitIt->second.Name
+                  traceLivenessFor(unitIt->second.Name)) {
+                llvm::errs() << "LIVEREAD reg=" << unitIt->second.Name
                              << " fn=" << block.getParent()->getName()
                              << " bb=" << block.getName()
                              << " off=" << partial->BitOffset
@@ -80,26 +80,26 @@ RegisterDemand
           // 只有这些位需要写入值；低位段写的高位在 x86-64 上被清零，不算）。
           if (observedWrites != nullptr) {
             (*observedWrites)[&inst] =
-                demandFor(live, partial->Global) & writeMask;
+                liveBits(live, partial->Global) & writeMask;
           }
           if (low32) {
             // 32 位写把高 32 位清零，整个寄存器都有确定值了。
-            eraseDemand(live, partial->Global);
+            killLive(live, partial->Global);
           } else {
-            // partial write 定义写入位：擦除这些位的 live demand（写覆盖旧
-            // Demand），未写位保留（读改写需要旧值）。写入值自己的位Demand 由
+            // partial write 定义写入位：擦除这些位的 live 集（写覆盖旧
+            // 活跃性），未写位保留（读改写需要旧值）。写入值自己的被观察位由
             // value 链上的显式 load 追踪，不能反过来加到 global 上——否则
             // 调用点之后的传参写（如 lua_pushnumber 的 double 参数写 ZMM0）
-            // 会把 ZMM0 Demand 误传给更早的 callee，给不返回 double 的函数
+            // 会把 ZMM0 活跃位误传给更早的 callee，给不返回 double 的函数
             // 误加 ZMM0 返回槽。
-            eraseDemand(live, partial->Global, writeMask);
+            killLive(live, partial->Global, writeMask);
           }
           continue;
         }
         llvm::Function *calleeF = call->getCalledFunction();
         if (!isNotDecRegisterHelperCall(*call) &&
             (calleeF == nullptr || !calleeF->isIntrinsic())) {
-          applyBackwardCallDemand(*call, live, additions);
+          applyCallLiveness(*call, live, additions);
         }
         continue;
       }
@@ -110,14 +110,14 @@ RegisterDemand
           // ignored 寄存器不产生Demand（读侧也跳过），记 0 即可，避免值层
           // 因为"没有反馈"退回满宽初始观察值。
           if (observedWrites != nullptr) {
-            llvm::APInt observed = demandFor(live, access.Unit->Global);
+            llvm::APInt observed = liveBits(live, access.Unit->Global);
             if (observed.getBitWidth() == 0) {
               observed = llvm::APInt(registerBitWidth(*access.Unit), 0);
             }
             (*observedWrites)[&inst] = std::move(observed);
           }
           if (!isIgnored(*access.Unit, Options)) {
-            eraseDemand(live, access.Unit->Global);
+            killLive(live, access.Unit->Global);
           }
         }
         continue;
@@ -126,9 +126,9 @@ RegisterDemand
         RegisterAccess access = registerLoad(*load, Units);
         if (access.Unit != nullptr && !isIgnored(*access.Unit, Options) &&
             !isAbiBoundaryZeroRegister(access.Unit->Name)) {
-          addDemand(live, access.Unit->Global,
-                    valueDemands != nullptr
-                        ? valueDemand(load, *valueDemands)
+          addLive(live, access.Unit->Global,
+                    demandedBits != nullptr
+                        ? demandedBitsFor(load, *demandedBits)
                         : llvm::APInt::getAllOnes(
                               registerBitWidth(*access.Unit)));
         }
@@ -137,59 +137,59 @@ RegisterDemand
     return live;
   }
 
-void Analyzer::applyBackwardCallDemand(
-      llvm::CallBase &call, RegisterDemand &live,
-      std::map<llvm::Function *, RegisterDemand> &additions) {
+void Analyzer::applyCallLiveness(
+      llvm::CallBase &call, RegisterLiveSet &live,
+      std::map<llvm::Function *, RegisterLiveSet> &additions) {
     llvm::Function *callee = call.getCalledFunction();
     if (callee != nullptr && !callee->isDeclaration() &&
         Effects.count(callee) != 0) {
       const FunctionEffect &effect = Effects[callee];
       if (effect.NoReturn) {
-        // 调用点之后没有"之后"：清掉返回后的 live Demand。但**不能**直接 return：
+        // 调用点之后没有"之后"：清掉返回后的 live 位。但**不能**直接 return：
         // 调用点本身还是要读 callee 的入口位（实参寄存器），那段Demand必须继续
         // 往下走。否则调用前的实参准备会被当成"没人读"（hexx64/fortune 上
         // FUN_4db0 对 noreturn FUN_27a0 的 RDI 实参就是这种情况）。
         live.clear();
       } else {
         for (const auto &[global, unit] : Units) {
-          llvm::APInt mask = demandFor(live, global);
+          llvm::APInt mask = liveBits(live, global);
           if (isIgnored(unit, Options) || mask.getBitWidth() == 0 ||
               mask.isZero()) {
             continue;
           }
           Cell calleeCell = cellIn(effect, global);
-          // 只把 callee 实际改写（MayNonEntry）的位加进 callee 的ExitDemand；
-          // 调用后仍可能是入口值（MayEntry）的位，live Demand保留。
-          llvm::APInt nonEntryBits = calleeCell.MayNonEntry & mask;
+          // 只把 callee 实际改写（MayBeDefined）的位加进 callee 的LiveOut；
+          // 调用后仍可能是入口值（MayBeEntry）的位，live 位保留。
+          llvm::APInt nonEntryBits = calleeCell.MayBeDefined & mask;
           if (maskNonZero(nonEntryBits)) {
-            addDemand(additions[callee], global, nonEntryBits);
-            DemandEdges[unit.Name][call.getFunction()].insert(callee);
-            if (traceDemandFor(unit.Name)) {
-              llvm::errs() << "DEMANDEXIT reg=" << unit.Name << " caller="
+            addLive(additions[callee], global, nonEntryBits);
+            LivenessEdges[unit.Name][call.getFunction()].insert(callee);
+            if (traceLivenessFor(unit.Name)) {
+              llvm::errs() << "LIVEOUT reg=" << unit.Name << " caller="
                            << call.getParent()->getParent()->getName()
                            << " callee=" << callee->getName()
                            << " bits=" << maskToHex(nonEntryBits)
                            << " live=" << maskToHex(mask) << "\n";
             }
           }
-          llvm::APInt killedBits = ~calleeCell.MayEntry & mask;
+          llvm::APInt killedBits = ~calleeCell.MayBeEntry & mask;
           if (maskNonZero(killedBits)) {
-            eraseDemand(live, global, killedBits);
+            killLive(live, global, killedBits);
           }
         }
       }
       // callee 在入口需要的位，调用点必须已经有值——但只要求"签名确实会带进来的位"，
       // 也就是镜像 shapeForInternalFunction 的入口形参判据：
-      //   ReadEntryMask                —— callee 真读的入口位；
+      //   MayUseEntryMask                —— callee 真读的入口位；
       //   ReturnEntryMask ∩ live        —— callee 出口透传、而调用点之后还要用的位
       //                                    （不被需要的透传位是 don't-care，调用点用
       //                                    入口读兜底即可，不必为它造接口值）。
-      // 不用 EntryDemandMask：它含 partial write 的写保留位等垃圾位（见
+      // 不用 LiveInMask：它含 partial write 的写保留位等垃圾位（见
       // shapeForInternalFunction 的注释），拿它传播会把假Demand放大到整条调用链。
-      // 已知外部 callee 的 addInputDemand 做的是同一件事（那边用静态 shape）。
-      // ReturnEntryMask 依赖 callee 的 ExitDemand，所以这个函数不再是"只读自己的
-      // ExitDemand"；ExitDemand 变化由 runTopDownDemand 的 worklist 重新入队 caller。
-      auto calleeDemandIt = Demands.find(callee);
+      // 已知外部 callee 的 addInputLive 做的是同一件事（那边用静态 shape）。
+      // ReturnEntryMask 依赖 callee 的 LiveOut，所以这个函数不再是"只读自己的
+      // LiveOut"；LiveOut 变化由 runTopDownLiveness 的 worklist 重新入队 caller。
+      auto calleeLivenessIt = Liveness.find(callee);
       for (const auto &[global, unit] : Units) {
         if (isIgnored(unit, Options)) {
           continue;
@@ -200,7 +200,7 @@ void Analyzer::applyBackwardCallDemand(
         if (isAbiBoundaryZeroRegister(unit.Name)) {
           continue;
         }
-        llvm::APInt entryNeeds = calleeCell.ReadEntry;
+        llvm::APInt entryNeeds = calleeCell.MayUseEntry;
         // 浮点返回寄存器（XMM/ZMM/ST0）不做入口侧闭合（和
         // shapeForInternalFunction 的取舍一致）：调用点还答不出整条向量。
         bool floatReturnUnit =
@@ -208,18 +208,18 @@ void Analyzer::applyBackwardCallDemand(
             std::find(Abi.IntegerOutputOrder.begin(),
                       Abi.IntegerOutputOrder.end(),
                       unit.Name) == Abi.IntegerOutputOrder.end();
-        llvm::APInt liveMask = demandFor(live, global);
-        llvm::APInt exitDemand =
-            calleeDemandIt == Demands.end()
+        llvm::APInt liveMask = liveBits(live, global);
+        llvm::APInt liveOutMask =
+            calleeLivenessIt == Liveness.end()
                 ? llvm::APInt()
-                : demandFor(calleeDemandIt->second.ExitDemand, global);
+                : liveBits(calleeLivenessIt->second.LiveOut, global);
         if (!floatReturnUnit && !isNativeVarArgFunction(*callee) &&
-            exitDemand.getBitWidth() != 0 && liveMask.getBitWidth() != 0 &&
-            exitDemand.getBitWidth() == liveMask.getBitWidth() &&
-            calleeCell.MayEntry.getBitWidth() == exitDemand.getBitWidth()) {
-          // callee 出口透传（MayEntry ∩ MayNonEntry）∩ 调用点之后还需要（live）
+            liveOutMask.getBitWidth() != 0 && liveMask.getBitWidth() != 0 &&
+            liveOutMask.getBitWidth() == liveMask.getBitWidth() &&
+            calleeCell.MayBeEntry.getBitWidth() == liveOutMask.getBitWidth()) {
+          // callee 出口透传（MayBeEntry ∩ MayBeDefined）∩ 调用点之后还需要（live）
           llvm::APInt returnEntry =
-              calleeCell.MayEntry & calleeCell.MayNonEntry & exitDemand & liveMask;
+              calleeCell.MayBeEntry & calleeCell.MayBeDefined & liveOutMask & liveMask;
           if (maskNonZero(returnEntry)) {
             entryNeeds = entryNeeds.getBitWidth() == 0
                              ? returnEntry
@@ -227,7 +227,7 @@ void Analyzer::applyBackwardCallDemand(
           }
         }
         if (maskNonZero(entryNeeds)) {
-          addDemand(live, global, entryNeeds);
+          addLive(live, global, entryNeeds);
         }
       }
       return;
@@ -240,11 +240,11 @@ void Analyzer::applyBackwardCallDemand(
       }
       llvm::APInt clobberMask = fullMask(unit);
       if (clobberMask.getBitWidth() != 0 && !clobberMask.isZero()) {
-        eraseDemand(live, global, clobberMask);
+        killLive(live, global, clobberMask);
       }
     }
 
-    auto addInputDemand = [&](const NativeRegisterCallInputSlot &input) {
+    auto addInputLive = [&](const NativeRegisterCallInputSlot &input) {
       if (input.Kind != NativeRegisterCallInputSlotKind::Register) {
         return;
       }
@@ -259,7 +259,7 @@ void Analyzer::applyBackwardCallDemand(
       }
       llvm::APInt mask =
           registerRangeMask(global, input.OffsetBits, input.SizeBits);
-      addDemand(live, global, mask);
+      addLive(live, global, mask);
     };
 
     if (const NativeExternalCallShape *shape = externalCallShape(call)) {
@@ -267,7 +267,7 @@ void Analyzer::applyBackwardCallDemand(
         live.clear();
       }
       for (const NativeRegisterCallInputSlot &input : shape->Inputs) {
-        addInputDemand(input);
+        addInputLive(input);
       }
       return;
     }
@@ -286,7 +286,7 @@ void Analyzer::applyBackwardCallDemand(
       }
       const RegisterUnit &unit = Units.at(unitIt->second);
       if (!isIgnored(unit, Options)) {
-        addDemand(live, unit.Global, namedMaskOrFull(Abi.InputMasks, unit));
+        addLive(live, unit.Global, namedMaskOrFull(Abi.InputMasks, unit));
       }
     }
   }
@@ -302,46 +302,46 @@ llvm::MDNode *Analyzer::registerNode(llvm::LLVMContext &context,
 llvm::MDNode *Analyzer::registerSummaryNode(llvm::LLVMContext &context,
                                     llvm::GlobalVariable *global,
                                     const Cell &cell,
-                                    const FunctionDemand &demand) const {
+                                    const FunctionLiveness &liveness) const {
     const RegisterUnit &unit = Units.at(global);
-    bool exitDemand = demand.ExitDemand.count(global) != 0;
+    bool liveOut = liveness.LiveOut.count(global) != 0;
     // bool 字段是 mask 的投影（mask 非零），mask 字段给出按位信息。
     std::vector<llvm::Metadata *> fields{
         llvm::MDString::get(context, "name=" + unit.Name),
-        llvm::MDString::get(context, std::string("read_entry=") +
-                                         (maskNonZero(cell.ReadEntry)
+        llvm::MDString::get(context, std::string("may_use_entry=") +
+                                         (maskNonZero(cell.MayUseEntry)
                                               ? "true"
                                               : "false")),
-        llvm::MDString::get(context, "read_entry_mask=0x" +
-                                         maskToHex(cell.ReadEntry)),
-        llvm::MDString::get(context, std::string("may_entry=") +
-                                         (maskNonZero(cell.MayEntry) ? "true"
+        llvm::MDString::get(context, "may_use_entry_mask=0x" +
+                                         maskToHex(cell.MayUseEntry)),
+        llvm::MDString::get(context, std::string("may_be_entry=") +
+                                         (maskNonZero(cell.MayBeEntry) ? "true"
                                                                      : "false")),
         llvm::MDString::get(context,
-                            "may_entry_mask=0x" + maskToHex(cell.MayEntry)),
+                            "may_be_entry_mask=0x" + maskToHex(cell.MayBeEntry)),
         llvm::MDString::get(context,
-                            std::string("may_non_entry=") +
-                                (maskNonZero(cell.MayNonEntry) ? "true"
+                            std::string("may_be_defined=") +
+                                (maskNonZero(cell.MayBeDefined) ? "true"
                                                                : "false")),
-        llvm::MDString::get(context, "may_non_entry_mask=0x" +
-                                         maskToHex(cell.MayNonEntry)),
-        llvm::MDString::get(context, std::string("exit_demand=") +
-                                         (exitDemand ? "true" : "false")),
+        llvm::MDString::get(context, "may_be_defined_mask=0x" +
+                                         maskToHex(cell.MayBeDefined)),
+        llvm::MDString::get(context, std::string("live_out=") +
+                                         (liveOut ? "true" : "false")),
     };
-    llvm::APInt entryMask = demandFor(demand.EntryDemand, global);
+    llvm::APInt entryMask = liveBits(liveness.LiveIn, global);
     if (entryMask.getBitWidth() != 0 && !entryMask.isZero()) {
-      fields.push_back(llvm::MDString::get(context, "entry_demand_mask=0x" +
+      fields.push_back(llvm::MDString::get(context, "live_in_mask=0x" +
                                                         maskToHex(entryMask)));
     }
-    llvm::APInt exitMask = demandFor(demand.ExitDemand, global);
+    llvm::APInt exitMask = liveBits(liveness.LiveOut, global);
     if (exitMask.getBitWidth() != 0 && !exitMask.isZero()) {
-      fields.push_back(llvm::MDString::get(context, "exit_demand_mask=0x" +
+      fields.push_back(llvm::MDString::get(context, "live_out_mask=0x" +
                                                         maskToHex(exitMask)));
     }
     // 双向位：返回槽要交回、但有些路径上还是入口值的位。出口靠返回槽，入口必须
     // 靠形参，否则按位 SSA 只能寄存器读 global（Arch2.md 第 13 节）。
     llvm::APInt returnEntryMask =
-        intersectBitMasks({exitMask, cell.MayEntry, cell.MayNonEntry});
+        intersectBitMasks({exitMask, cell.MayBeEntry, cell.MayBeDefined});
     if (returnEntryMask.getBitWidth() != 0 && !returnEntryMask.isZero()) {
       fields.push_back(llvm::MDString::get(context, "return_entry_mask=0x" +
                                                         maskToHex(returnEntryMask)));
@@ -356,9 +356,9 @@ void Analyzer::attachMetadata() {
       std::vector<llvm::Metadata *> reads;
       std::vector<llvm::Metadata *> preserves;
       std::vector<llvm::Metadata *> modifies;
-      std::vector<llvm::Metadata *> demandedReturns;
+      std::vector<llvm::Metadata *> liveReturns;
       FunctionEffect &effect = Effects[function];
-      FunctionDemand &demand = Demands[function];
+      FunctionLiveness &liveness = Liveness[function];
       for (const RegisterUnit *unitPtr : unitsInNameOrder(Units)) {
         llvm::GlobalVariable *global = unitPtr->Global;
         const RegisterUnit &unit = *unitPtr;
@@ -366,32 +366,32 @@ void Analyzer::attachMetadata() {
           continue;
         }
         Cell cell = cellIn(effect, global);
-        bool exitDemand = demand.ExitDemand.count(global) != 0;
-        all.push_back(registerSummaryNode(context, global, cell, demand));
-        if (maskNonZero(cell.ReadEntry)) {
+        bool liveOut = liveness.LiveOut.count(global) != 0;
+        all.push_back(registerSummaryNode(context, global, cell, liveness));
+        if (maskNonZero(cell.MayUseEntry)) {
           reads.push_back(registerNode(context, unit));
         }
-        if (maskNonZero(cell.MayEntry) && cell.MayNonEntry.isZero()) {
+        if (maskNonZero(cell.MayBeEntry) && cell.MayBeDefined.isZero()) {
           preserves.push_back(registerNode(context, unit));
         }
-        if (maskNonZero(cell.MayNonEntry)) {
+        if (maskNonZero(cell.MayBeDefined)) {
           modifies.push_back(registerNode(context, unit));
         }
-        if (exitDemand && maskNonZero(cell.MayNonEntry) &&
+        if (liveOut && maskNonZero(cell.MayBeDefined) &&
             Abi.Outputs.count(unit.Name) != 0) {
-          demandedReturns.push_back(registerNode(context, unit));
+          liveReturns.push_back(registerNode(context, unit));
         }
       }
       function->setMetadata("notdec.register.summary",
                             llvm::MDNode::get(context, all));
-      function->setMetadata("notdec.register.summary.read_entry",
+      function->setMetadata("notdec.register.summary.may_use_entry",
                             llvm::MDNode::get(context, reads));
       function->setMetadata("notdec.register.summary.preserves",
                             llvm::MDNode::get(context, preserves));
       function->setMetadata("notdec.register.summary.modifies",
                             llvm::MDNode::get(context, modifies));
-      function->setMetadata("notdec.register.summary.demanded_returns",
-                            llvm::MDNode::get(context, demandedReturns));
+      function->setMetadata("notdec.register.summary.live_returns",
+                            llvm::MDNode::get(context, liveReturns));
       if (effect.NoReturn) {
         function->addFnAttr(llvm::Attribute::NoReturn);
         function->setMetadata("notdec.register.summary.noreturn",
@@ -401,12 +401,12 @@ void Analyzer::attachMetadata() {
   }
 
 
-// (functionTouchesRegister removed; demand origin analysis uses exact per-register backward attribution)
+// (functionTouchesRegister removed; liveness origin analysis uses exact per-register backward attribution)
 
 namespace {
 
 // 从"可观察 sink"反向收集所有被需要的 SSA 值。
-// 和 computeValueDemands 的区别：这里去掉两个会放大 Demand 的初始观察值——
+// 和 computeDemandedBits 的区别：这里去掉两个会放大活跃性的初始观察值——
 //   * partial_write 的值（写回寄存器不等于被观察，只有寄存器后续被可观察读才算）
 //   * icmp 的操作数（比较结果可能只喂给死掉的 flag store）
 // 保留的 sink 都是"函数外可见"的：ret、br/switch 条件、store 到非寄存器内存。
@@ -600,7 +600,7 @@ void Analyzer::reportUnobservableInputs() {
         continue;
       }
       const Cell cell = cellIn(factIt->second, global);
-      if (!maskNonZero(cell.ReadEntry)) {
+      if (!maskNonZero(cell.MayUseEntry)) {
         continue;
       }
       const auto usedIt = UsedInputs.find(function);
@@ -619,7 +619,7 @@ void Analyzer::reportUnobservableInputs() {
         if (factIt == Effects.end()) {
           continue;
         }
-        if (!maskNonZero(cellIn(factIt->second, global).ReadEntry)) {
+        if (!maskNonZero(cellIn(factIt->second, global).MayUseEntry)) {
           continue;
         }
         const auto usedIt = UsedInputs.find(callee);
@@ -634,7 +634,7 @@ void Analyzer::reportUnobservableInputs() {
       continue;
     }
     llvm::errs() << "Native register observable inputs: " << unit.Name
-                 << " read_entry_functions=" << unobservable.size()
+                 << " may_use_entry_functions=" << unobservable.size()
                  << " cuttable_callsites=" << cuttableCallSites;
     if (!unobservable.empty()) {
       llvm::errs() << " examples:";
@@ -687,30 +687,30 @@ void Analyzer::reportWriteObservations() {
 
 namespace {
 
-struct DemandOriginKey {
+struct LivenessOriginKey {
   enum class Kind {
     AbiRoot,
     LocalRead,
     ExternalArg,
-    CalleeReadEntry,
+    CalleeMayUseEntry,
   } OriginKind = Kind::LocalRead;
   llvm::Function *Callee = nullptr;
 
-  bool operator<(const DemandOriginKey &other) const {
+  bool operator<(const LivenessOriginKey &other) const {
     if (OriginKind != other.OriginKind) {
       return OriginKind < other.OriginKind;
     }
     return Callee < other.Callee;
   }
-  bool operator==(const DemandOriginKey &other) const {
+  bool operator==(const LivenessOriginKey &other) const {
     return OriginKind == other.OriginKind && Callee == other.Callee;
   }
 };
 
-using SingleRegisterOriginState = std::map<DemandOriginKey, llvm::APInt>;
+using SingleRegisterOriginState = std::map<LivenessOriginKey, llvm::APInt>;
 
 void mergeOriginMask(SingleRegisterOriginState &state,
-                     const DemandOriginKey &key, const llvm::APInt &mask) {
+                     const LivenessOriginKey &key, const llvm::APInt &mask) {
   if (mask.getBitWidth() == 0 || mask.isZero()) {
     return;
   }
@@ -757,7 +757,7 @@ void eraseOriginBits(SingleRegisterOriginState &state,
   }
 }
 
-std::string formatOriginSource(const NativeRegisterDemandOriginSource &src) {
+std::string formatOriginSource(const NativeRegisterLivenessOriginSource &src) {
   std::string tags;
   auto appendTag = [&](const char *tag) {
     if (!tags.empty()) {
@@ -785,10 +785,10 @@ std::string formatOriginSource(const NativeRegisterDemandOriginSource &src) {
 
 } // namespace
 
-std::vector<NativeRegisterDemandOriginReport>
-Analyzer::computeDemandOrigins() const {
-  std::vector<NativeRegisterDemandOriginReport> reports;
-  for (const auto &[registerName, rawEdges] : DemandEdges) {
+std::vector<NativeRegisterLivenessOriginReport>
+Analyzer::computeLivenessOrigins() const {
+  std::vector<NativeRegisterLivenessOriginReport> reports;
+  for (const auto &[registerName, rawEdges] : LivenessEdges) {
     if (rawEdges.empty()) {
       continue;
     }
@@ -802,9 +802,9 @@ Analyzer::computeDemandOrigins() const {
       continue;
     }
 
-    // 统一 Demand 流向图：
-    //   - caller -> callee：caller 在调用点把 ExitDemand 推给 callee
-    //   - callee -> caller：callee 的 ReadEntry 经 caller 反向传给更早的调用或 caller 入口
+    // 统一活跃性流向图：
+    //   - caller -> callee：caller 在调用点把 LiveOut 推给 callee
+    //   - callee -> caller：callee 的 MayUseEntry 经 caller 反向传给更早的调用或 caller 入口
     std::set<llvm::Function *> nodes;
     std::map<llvm::Function *, std::set<llvm::Function *>> graphEdges;
     for (const auto &[caller, callees] : rawEdges) {
@@ -824,8 +824,8 @@ Analyzer::computeDemandOrigins() const {
     std::map<llvm::Function *, FunctionOriginFlags> originFlags;
 
     // 追踪需要分析的函数：
-    //   needEntry=false：来自 DemandEdges（只关心能到达某条 ExitDemand 调用边的来源）
-    //   needEntry=true ：因 ReadEntry 边被拉入（也关心能到达本函数入口的来源）
+    //   needEntry=false：来自 LivenessEdges（只关心能到达某条 LiveOut 调用边的来源）
+    //   needEntry=true ：因 MayUseEntry 边被拉入（也关心能到达本函数入口的来源）
     std::map<llvm::Function *, bool> analyzedNeedEntry;
     std::deque<std::pair<llvm::Function *, bool>> worklist;
     auto schedule = [&](llvm::Function *fn, bool needEntry) {
@@ -869,20 +869,20 @@ Analyzer::computeDemandOrigins() const {
       llvm::APInt rootMask;
       if (hasNoCallers && isAbiRootRegister) {
         rootMask = namedMaskOrFull(Abi.OutputMasks, unit);
-      } else if (Options.InitializeAllWrittenDemand &&
+      } else if (Options.InitializeAllWrittenLive &&
                  !function->hasExternalLinkage()) {
         auto effIt = Effects.find(function);
         if (effIt != Effects.end() && !effIt->second.NoReturn) {
-          llvm::APInt mayNonEntry = cellIn(effIt->second, global).MayNonEntry;
-          if (maskNonZero(mayNonEntry)) {
-            rootMask = mayNonEntry;
+          llvm::APInt mayBeDefined = cellIn(effIt->second, global).MayBeDefined;
+          if (maskNonZero(mayBeDefined)) {
+            rootMask = mayBeDefined;
           }
         }
       }
 
       std::map<llvm::BasicBlock *, SingleRegisterOriginState> in;
       std::map<llvm::BasicBlock *, SingleRegisterOriginState> out;
-      std::set<DemandOriginKey> contributors;
+      std::set<LivenessOriginKey> contributors;
 
       auto runBlock = [&](llvm::BasicBlock &block,
                           SingleRegisterOriginState state,
@@ -895,7 +895,7 @@ Analyzer::computeDemandOrigins() const {
                   !isAbiBoundaryZeroRegister(unit.Name) &&
                   !partialReadFeedsOnlyDeadFrameSlots(*call)) {
                 mergeOriginMask(
-                    state, {DemandOriginKey::Kind::LocalRead, nullptr},
+                    state, {LivenessOriginKey::Kind::LocalRead, nullptr},
                     registerRangeMask(global, partial->BitOffset,
                                       partial->ReadWidth));
               }
@@ -926,24 +926,24 @@ Analyzer::computeDemandOrigins() const {
               if (effect.NoReturn) {
                 state.clear();
               } else {
-                if (recordContributors && maskNonZero(calleeCell.MayNonEntry)) {
+                if (recordContributors && maskNonZero(calleeCell.MayBeDefined)) {
                   for (const auto &[key, mask] : state) {
                     if (mask.getBitWidth() ==
-                            calleeCell.MayNonEntry.getBitWidth() &&
-                        maskNonZero(mask & calleeCell.MayNonEntry)) {
+                            calleeCell.MayBeDefined.getBitWidth() &&
+                        maskNonZero(mask & calleeCell.MayBeDefined)) {
                       contributors.insert(key);
                     }
                   }
                 }
-                if (calleeCell.MayEntry.getBitWidth() != 0) {
-                  eraseOriginBits(state, ~calleeCell.MayEntry);
+                if (calleeCell.MayBeEntry.getBitWidth() != 0) {
+                  eraseOriginBits(state, ~calleeCell.MayBeEntry);
                 }
               }
               if (!isAbiBoundaryZeroRegister(unit.Name) &&
-                  maskNonZero(calleeCell.ReadEntry)) {
+                  maskNonZero(calleeCell.MayUseEntry)) {
                 mergeOriginMask(
-                    state, {DemandOriginKey::Kind::CalleeReadEntry, calleeF},
-                    calleeCell.ReadEntry);
+                    state, {LivenessOriginKey::Kind::CalleeMayUseEntry, calleeF},
+                    calleeCell.MayUseEntry);
               }
               continue;
             }
@@ -958,7 +958,7 @@ Analyzer::computeDemandOrigins() const {
                 if (input.Kind == NativeRegisterCallInputSlotKind::Register &&
                     input.UnitName == unit.Name) {
                   mergeOriginMask(
-                      state, {DemandOriginKey::Kind::ExternalArg, nullptr},
+                      state, {LivenessOriginKey::Kind::ExternalArg, nullptr},
                       registerRangeMask(global, input.OffsetBits,
                                         input.SizeBits));
                 }
@@ -974,7 +974,7 @@ Analyzer::computeDemandOrigins() const {
                       NativeRegisterUnknownExternalInputPolicy::AbiInputs &&
                   isAbiInputRegister) {
                 mergeOriginMask(state,
-                                {DemandOriginKey::Kind::ExternalArg, nullptr},
+                                {LivenessOriginKey::Kind::ExternalArg, nullptr},
                                 namedMaskOrFull(Abi.InputMasks, unit));
               }
             }
@@ -992,7 +992,7 @@ Analyzer::computeDemandOrigins() const {
             if (access.Unit != nullptr && access.Unit->Global == global &&
                 !isAbiBoundaryZeroRegister(unit.Name)) {
               mergeOriginMask(state,
-                              {DemandOriginKey::Kind::LocalRead, nullptr},
+                              {LivenessOriginKey::Kind::LocalRead, nullptr},
                               fullMask(unit));
             }
           }
@@ -1010,7 +1010,7 @@ Analyzer::computeDemandOrigins() const {
           }
           if (llvm::isa<llvm::ReturnInst>(block.getTerminator()) &&
               maskNonZero(rootMask)) {
-            mergeOriginMask(liveOut, {DemandOriginKey::Kind::AbiRoot, nullptr},
+            mergeOriginMask(liveOut, {LivenessOriginKey::Kind::AbiRoot, nullptr},
                             rootMask);
           }
           SingleRegisterOriginState liveIn =
@@ -1038,18 +1038,18 @@ Analyzer::computeDemandOrigins() const {
         }
       }
 
-      for (const DemandOriginKey &key : contributors) {
+      for (const LivenessOriginKey &key : contributors) {
         switch (key.OriginKind) {
-        case DemandOriginKey::Kind::AbiRoot:
+        case LivenessOriginKey::Kind::AbiRoot:
           originFlags[function].AbiRoot = true;
           break;
-        case DemandOriginKey::Kind::LocalRead:
+        case LivenessOriginKey::Kind::LocalRead:
           originFlags[function].LocalRead = true;
           break;
-        case DemandOriginKey::Kind::ExternalArg:
+        case LivenessOriginKey::Kind::ExternalArg:
           originFlags[function].ExternalArg = true;
           break;
-        case DemandOriginKey::Kind::CalleeReadEntry:
+        case LivenessOriginKey::Kind::CalleeMayUseEntry:
           if (key.Callee != nullptr) {
             if (key.Callee != function) {
               nodes.insert(key.Callee);
@@ -1068,7 +1068,7 @@ Analyzer::computeDemandOrigins() const {
       edgeCount += dsts.size();
     }
 
-    // 计算每个真实源头在 Demand 流向图上的可达范围（影响半径）
+    // 计算每个真实源头在活跃性流向图上的可达范围（影响半径）
     auto countReachable = [&](llvm::Function *start) -> uint64_t {
       std::set<llvm::Function *> visited;
       std::deque<llvm::Function *> q;
@@ -1150,7 +1150,7 @@ Analyzer::computeDemandOrigins() const {
       }
     }
 
-    NativeRegisterDemandOriginReport report;
+    NativeRegisterLivenessOriginReport report;
     report.RegisterName = registerName;
     report.Nodes = nodes.size();
     report.Edges = edgeCount;
@@ -1161,7 +1161,7 @@ Analyzer::computeDemandOrigins() const {
       auto outIt = graphEdges.find(fn);
       const bool hasOutgoing = outIt != graphEdges.end() && !outIt->second.empty();
       if (isOrigin) {
-        NativeRegisterDemandOriginSource src;
+        NativeRegisterLivenessOriginSource src;
         src.FunctionName = fn->getName().str();
         src.LocalRead = flagIt->second.LocalRead;
         src.ExternalArg = flagIt->second.ExternalArg;
@@ -1199,8 +1199,8 @@ Analyzer::computeDemandOrigins() const {
     }
 
     std::sort(report.Sources.begin(), report.Sources.end(),
-              [](const NativeRegisterDemandOriginSource &lhs,
-                 const NativeRegisterDemandOriginSource &rhs) {
+              [](const NativeRegisterLivenessOriginSource &lhs,
+                 const NativeRegisterLivenessOriginSource &rhs) {
                 if (lhs.ReachableNodes != rhs.ReachableNodes) {
                   return lhs.ReachableNodes > rhs.ReachableNodes;
                 }
@@ -1216,7 +1216,7 @@ Analyzer::computeDemandOrigins() const {
   return reports;
 }
 
-void Analyzer::reportDemandOrigins() const {
+void Analyzer::reportLivenessOrigins() const {
   auto printList = [](llvm::StringRef label,
                       const std::vector<std::string> &values) {
     if (values.empty()) {
@@ -1233,8 +1233,8 @@ void Analyzer::reportDemandOrigins() const {
     llvm::errs() << '\n';
   };
 
-  for (const NativeRegisterDemandOriginReport &report : DemandOriginReports) {
-    llvm::errs() << "Native register demand: " << report.RegisterName
+  for (const NativeRegisterLivenessOriginReport &report : LivenessOriginReports) {
+    llvm::errs() << "Native register liveness: " << report.RegisterName
                  << " nodes=" << report.Nodes << " edges=" << report.Edges
                  << " sources=" << report.Sources.size()
                  << " sinks=" << report.Sinks
@@ -1244,13 +1244,13 @@ void Analyzer::reportDemandOrigins() const {
         llvm::errs()
             << "  warning: " << report.PassThrough << '/' << report.Nodes
             << " functions forward a " << report.RegisterName
-            << " demand without originating it; the demand is pass-through,"
+            << " liveness without originating it; the liveness is pass-through,"
                " not a real value need. Fix the source(s) first instead of"
                " chasing the chain.\n";
       }
       std::vector<std::string> formattedSources;
       formattedSources.reserve(report.Sources.size());
-      for (const NativeRegisterDemandOriginSource &src : report.Sources) {
+      for (const NativeRegisterLivenessOriginSource &src : report.Sources) {
         formattedSources.push_back(formatOriginSource(src));
       }
       printList("sources", formattedSources);
@@ -1287,8 +1287,8 @@ NativeRegisterSummary Analyzer::buildPublicSummary() const {
 
       const FunctionEffect &effect = Effects.at(function);
       fn.NoReturn = effect.NoReturn;
-      const FunctionDemand &demand =
-          Demands.count(function) == 0 ? EmptyDemand : Demands.at(function);
+      const FunctionLiveness &liveness =
+          Liveness.count(function) == 0 ? EmptyLiveness : Liveness.at(function);
       for (const RegisterUnit *unitPtr : unitsInNameOrder(Units)) {
         llvm::GlobalVariable *global = unitPtr->Global;
         const RegisterUnit &unit = *unitPtr;
@@ -1296,36 +1296,36 @@ NativeRegisterSummary Analyzer::buildPublicSummary() const {
           continue;
         }
         Cell cell = cellIn(effect, global);
-        bool exitDemand = demand.ExitDemand.count(global) != 0;
+        bool liveOut = liveness.LiveOut.count(global) != 0;
         NativeRegisterSummaryRegister reg;
         reg.Name = unit.Name;
         // bool 字段保留为 mask 非零的投影，测试和计数器继续用它们；
         // 精确的按位信息在新增的 *MaskHex 字段里。
-        reg.ReadEntry = maskNonZero(cell.ReadEntry);
-        reg.MayEntry = maskNonZero(cell.MayEntry);
-        reg.MayNonEntry = maskNonZero(cell.MayNonEntry);
-        reg.ExitDemand = exitDemand;
-        reg.ReadEntryMaskHex = maskToHex(cell.ReadEntry);
-        reg.MayEntryMaskHex = maskToHex(cell.MayEntry);
-        reg.MayNonEntryMaskHex = maskToHex(cell.MayNonEntry);
-        reg.EntryDemandMaskHex =
-            maskToHex(demandFor(demand.EntryDemand, global));
-        reg.ExitDemandMaskHex = maskToHex(demandFor(demand.ExitDemand, global));
+        reg.MayUseEntry = maskNonZero(cell.MayUseEntry);
+        reg.MayBeEntry = maskNonZero(cell.MayBeEntry);
+        reg.MayBeDefined = maskNonZero(cell.MayBeDefined);
+        reg.LiveOut = liveOut;
+        reg.MayUseEntryMaskHex = maskToHex(cell.MayUseEntry);
+        reg.MayBeEntryMaskHex = maskToHex(cell.MayBeEntry);
+        reg.MayBeDefinedMaskHex = maskToHex(cell.MayBeDefined);
+        reg.LiveInMaskHex =
+            maskToHex(liveBits(liveness.LiveIn, global));
+        reg.LiveOutMaskHex = maskToHex(liveBits(liveness.LiveOut, global));
         reg.ReturnEntryMaskHex = maskToHex(intersectBitMasks(
-            {demandFor(demand.ExitDemand, global), cell.MayEntry,
-             cell.MayNonEntry}));
+            {liveBits(liveness.LiveOut, global), cell.MayBeEntry,
+             cell.MayBeDefined}));
         fn.Registers.push_back(reg);
-        if (reg.ReadEntry) {
-          ++fn.ReadEntryRegisters;
+        if (reg.MayUseEntry) {
+          ++fn.MayUseEntryRegisters;
         }
-        if (reg.MayNonEntry) {
+        if (reg.MayBeDefined) {
           ++fn.ModifiedRegisters;
         }
-        if (reg.MayEntry && !reg.MayNonEntry) {
+        if (reg.MayBeEntry && !reg.MayBeDefined) {
           ++fn.PreservedRegisters;
         }
-        if (exitDemand && reg.MayNonEntry && Abi.Outputs.count(unit.Name)) {
-          ++fn.DemandedReturns;
+        if (liveOut && reg.MayBeDefined && Abi.Outputs.count(unit.Name)) {
+          ++fn.LiveReturns;
         }
       }
       summary.LoadsSeen += fn.LoadsSeen;
@@ -1334,13 +1334,13 @@ NativeRegisterSummary Analyzer::buildPublicSummary() const {
       if (fn.NoReturn) {
         ++summary.NoReturnFunctions;
       }
-      summary.ReadEntryRegisters += fn.ReadEntryRegisters;
+      summary.MayUseEntryRegisters += fn.MayUseEntryRegisters;
       summary.ModifiedRegisters += fn.ModifiedRegisters;
       summary.PreservedRegisters += fn.PreservedRegisters;
-      summary.DemandedReturns += fn.DemandedReturns;
+      summary.LiveReturns += fn.LiveReturns;
       summary.Functions.push_back(std::move(fn));
     }
-    summary.DemandOrigins = DemandOriginReports;
+    summary.LivenessOrigins = LivenessOriginReports;
     return summary;
   }
 

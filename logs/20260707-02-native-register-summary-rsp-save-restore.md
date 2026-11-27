@@ -6,7 +6,7 @@
 
 ## 背景
 
-fortune 的 native register summary 里，`main` 一开始的 callee-saved 保存序列会先 `load @R15/@R14/...`，再通过更新后的 `RSP` 写到栈上。之前 `RSP` 在 ignored register 里，summary 只知道第一下入口 `RSP`，连续 push 后的 `entry RSP - N` 没有被继续跟踪，导致保存槽识别不准。结果是 RBX/R12-R15 这类保存寄存器被误判成 `ReadEntry=true`，后面 `shapeForInternalFunction()` 把它们做成函数参数。
+fortune 的 native register summary 里，`main` 一开始的 callee-saved 保存序列会先 `load @R15/@R14/...`，再通过更新后的 `RSP` 写到栈上。之前 `RSP` 在 ignored register 里，summary 只知道第一下入口 `RSP`，连续 push 后的 `entry RSP - N` 没有被继续跟踪，导致保存槽识别不准。结果是 RBX/R12-R15 这类保存寄存器被误判成 `MayUseEntry=true`，后面 `shapeForInternalFunction()` 把它们做成函数参数。
 
 ## 改动
 
@@ -45,4 +45,4 @@ llvm-22.1.0.obj/bin/llvm-as "$OUT/fortune.ll" -o "$OUT/fortune.bc"
 
 ## 判断
 
-这次只修 summary 事实本身：让入口 RSP 派生出来的保存槽能被准确识别，避免 callee-saved 保存动作污染 `ReadEntry` 和函数签名。没有把 ABI preserved register 直接从参数/返回里硬过滤，所以如果函数体真的把 R14/RBX 当局部寄存器使用，后续仍会正常保留对应数据流。
+这次只修 summary 事实本身：让入口 RSP 派生出来的保存槽能被准确识别，避免 callee-saved 保存动作污染 `MayUseEntry` 和函数签名。没有把 ABI preserved register 直接从参数/返回里硬过滤，所以如果函数体真的把 R14/RBX 当局部寄存器使用，后续仍会正常保留对应数据流。

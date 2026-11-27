@@ -6,12 +6,12 @@
 >
 > - `Arch2.md`
 > - 现有“打印 warning”的逻辑（这是本任务的起点）：
->   - `lib/passes/register/RegisterSummarySignature.cpp`：`Analyzer::reportDemandOrigins()`
->     （Demand 图摘要：nodes/edges/sources/sinks/pass_through + warning）、
+>   - `lib/passes/register/RegisterSummarySignature.cpp`：`Analyzer::reportLivenessOrigins()`
+>     （活跃性图摘要：nodes/edges/sources/sinks/pass_through + warning）、
 >     `Analyzer::reportWriteObservations()`（寄存器写的观察位统计）。
->   - Demand 图的数据来源与不动点：`RegisterSummaryInternal.h` 里的 `RegisterDemand`、
->     `DemandEdges`；`RegisterSummaryRewrite.cpp` 的 `runTopDownDemand` /
->     `applyBackwardCallDemand`；`RegisterSummaryCore.cpp` 的 `Analyzer::run()` 顺序。
+>   - 活跃性图的数据来源与不动点：`RegisterSummaryInternal.h` 里的 `RegisterLiveSet`、
+>     `LivenessEdges`；`RegisterSummaryRewrite.cpp` 的 `runTopDownLiveness` /
+>     `applyCallLiveness`；`RegisterSummaryCore.cpp` 的 `Analyzer::run()` 顺序。
 >
 > ## 背景问题
 >
@@ -25,7 +25,7 @@
 > hexx64 = /sn640/NotDec-Exp/Bench2/hexx64.so，已生成好的 GTIRB 在 /tmp/hexx64/hexx64.gtirb
 > （没有的话按 DEBUG.md §1 用 ddisasm 生成，或去掉 --gtirb 让工具内部生成）。
 >
-> 全量跑一轮（约 520 s，stderr 里会打出Demand 图 warning 和 Native register value sources 行）：
+> 全量跑一轮（约 520 s，stderr 里会打出活跃性图 warning 和 Native register value sources 行）：
 >
 >   build/bin/notdec-native-llvm /sn640/NotDec-Exp/Bench2/hexx64.so --all-confirmed \
 >     --gtirb /tmp/hexx64/hexx64.gtirb --register-ssa-summary \
@@ -63,9 +63,9 @@
 1. 接口值范围：**所有被读到的 GPR 位段**（包括读结果之后是死的读）；unknown
    external/indirect 调用后的非 ABI 状态保持寄存器读。
 2. 逐位规则：
-   - `MayNonEntry=0`：callee 没改过，用 caller 的 pre-call 值，不建返回槽；
-   - `MayNonEntry=1`：callee return slot；
-   - `MayNonEntry=1 && MayEntry=1`：return slot + 入口形参；
+   - `MayBeDefined=0`：callee 没改过，用 caller 的 pre-call 值，不建返回槽；
+   - `MayBeDefined=1`：callee return slot；
+   - `MayBeDefined=1 && MayBeEntry=1`：return slot + 入口形参；
    - unknown external/indirect：寄存器读。
 3. 剪枝：register-elimination 结束后，新 stage **只跑一次类型级删除**；不重跑
    register-elimination。
@@ -86,7 +86,7 @@
 
 - 寄存器读 9,654（local 8,925 + boundary 729），unknown 22。
 - 主要来源仍是 post-call residual clobber；F1.0 先按 callee 的
-  `MayNonEntry`/`MayEntry`、ExitDemand 是否存在、读结果是否 dead 分类。
+  `MayBeDefined`/`MayBeEntry`、LiveOut 是否存在、读结果是否 dead 分类。
 
 ## F1：前端全建接口值
 
@@ -95,24 +95,24 @@
 - 在 `FunctionBuilder::callRangeValue` 的 `!carried` 分支和
   `replaceResidualClobberPlaceholders` 上加 env-gated trace
   （`NOTDEC_TRACE_CLOBBER`），记录 callee、unit、bit range、callee 的
-  `MayNonEntry`/`MayEntry`、是否在 callee 的 `ExitDemand` 里、读结果是否 dead。
+  `MayBeDefined`/`MayBeEntry`、是否在 callee 的 `LiveOut` 里、读结果是否 dead。
 - 输出分类计数；确定 residual clobber 里 internal / external / indirect 的占比。
 
-### F1.1 syntactic read demand
+### F1.1 syntactic read 活跃性
 
-- 现在是 value-demand：读结果 dead 时 `valueDemand=0`，callee 的 `ExitDemand`
+- 现在是 demanded-bits：读结果 dead 时 `demandedBitsFor=0`，callee 的 `LiveOut`
   不含该位，shape 不给返回槽，最后落寄存器读。
 - 改成：对已知 internal callee，调用后**任意**寄存器读（`load` /
-  `partial_read`）都把读到的位段加进 callee 的 `ExitDemand`，与读结果是否 dead
+  `partial_read`）都把读到的位段加进 callee 的 `LiveOut`，与读结果是否 dead
   无关。
 - 保留 DF 等 ABI 边界寄存器的特判。
 
 ### F1.2 逐位接口值规则
 
-- `MayNonEntry=0`：用 caller 的 pre-call 值；如果 caller 自己没有接口值，补 caller
+- `MayBeDefined=0`：用 caller 的 pre-call 值；如果 caller 自己没有接口值，补 caller
   的接口值，不在调用点后落寄存器读。
-- `MayNonEntry=1`：callee return slot。
-- `MayNonEntry=1 && MayEntry=1`：return slot + callee entry param（caller 传入
+- `MayBeDefined=1`：callee return slot。
+- `MayBeDefined=1 && MayBeEntry=1`：return slot + callee entry param（caller 传入
   pre-call 值）。
 - unknown external/indirect：寄存器读。
 
@@ -204,15 +204,15 @@
 - 外部调用（`qvector_reserve`/`qfree`/`clear_tinfo_t`/`getinf`/`memcpy` 等）
   按决策保持寄存器读；indirect 保持寄存器读。
 
-### 2026-11-24 F1.2 修复：preserved range 的空 `MayNonEntryMask`
+### 2026-11-24 F1.2 修复：preserved range 的空 `MayBeDefinedMask`
 
-- 根因：`calleeNeverWritesRange` 只检查 `MayNonEntryMask` 的位宽。callee 从不写
+- 根因：`calleeNeverWritesRange` 只检查 `MayBeDefinedMask` 的位宽。callee 从不写
   某个 unit 时，metadata 里是 `may_non_entry=false`、`may_non_entry_mask=0x`
   （APInt 宽度 0）；旧代码在 `mask.getBitWidth()==0` 时返回 false（"无法证明"），
   于是给一个**没被改写的寄存器**建了 clobber 占位，最后落成寄存器读。
   `FUN_e2580` 的 R8/R9/R10/R11 正是 `may_non_entry=false`、`may_entry=true`，
   调用后读到的就是调用者的 pre-call 值。
-- 修复：`!fact.MayNonEntry || mask.getBitWidth()==0` 直接判定"整个 unit 没写"；
+- 修复：`!fact.MayBeDefined || mask.getBitWidth()==0` 直接判定"整个 unit 没写"；
   其余情况把 mask `zextOrTrunc` 到 unit 宽度再按 range `extractBits`。
 - 效果：
   - 寄存器读 9,654 → **8,700**（local 7,971 + boundary 729），unknown 22 不变，
@@ -220,31 +220,31 @@
   - residual 6,216：internal 3,579 → **2,467**；external 3,245 → 3,277
     （含统计归因波动）、indirect 455 → 472。
   - 单测 19/19；fortune 回归见下。
-- 剩余 internal 头部：`FUN_cc790`（vararg，R8/R9 同时 MayNonEntry=true）、
-  `FUN_dfd90`/`FUN_e9dc0`（exit_demand 是全宽，但残余是 partial range）、
-  `FUN_e5a50`（R9 只 demand 0xFFFFFF00，off=0 w=8 的读是死的）。
+- 剩余 internal 头部：`FUN_cc790`（vararg，R8/R9 同时 MayBeDefined=true）、
+  `FUN_dfd90`/`FUN_e9dc0`（exit_活跃性是全宽，但残余是 partial range）、
+  `FUN_e5a50`（R9 只活跃性 0xFFFFFF00，off=0 w=8 的读是死的）。
   下一步按"dead read / partial range 映射 / vararg shape"三分，决定 F1.1
-  syntactic read demand 的落点。
+  syntactic read 活跃性的落点。
 
 ### 2026-11-24 F1.0 分类细分（按 callee facts）
 
 - `summary_clobber` 的元数据增加 `callee=` / `call_kind=`（创建时记录），
   `NOTDEC_TRACE_RESIDUAL_CLOBBER` 直接用它，不再靠"前一个 call"猜测。
 - 修复后 6,216 条 residual：external 3,277、indirect 472、internal 2,467。
-  internal 按 callee 的 `MayNonEntry`/`ExitDemand` 与读的 bit range 分类：
-  - **writes-demanded 1,345**：callee 确实写、ExitDemand 也覆盖，但调用点仍落
+  internal 按 callee 的 `MayBeDefined`/`LiveOut` 与读的 bit range 分类：
+  - **writes-demanded 1,345**：callee 确实写、LiveOut 也覆盖，但调用点仍落
     寄存器读。典型是 vararg `FUN_4e530`（返回 6 字段，部分调用点仍读 R8/R9 寄存器读）；
     说明 shape 的返回槽存在，但第一遍 builder 生成的 `summary_clobber` 占位
     在重写后没有被最终 shape 解析。
-  - **writes-no-demand 981**：callee 写，但 ExitDemand 不含该 range —— 读的结果
-    是死的；属于 F1.1 syntactic read demand。
+  - **writes-no-活跃性 981**：callee 写，但 LiveOut 不含该 range —— 读的结果
+    是死的；属于 F1.1 syntactic read 活跃性。
   - **missing-fact 141**：callee 在最终模块里已不是定义（被替换/删除），
     或 facts 缺失；按 external/indirect 兜底。
 - 下一步：
   1. F1.3：把第一遍 builder 产生的 clobber 占位登记到 `SignatureRewriteState`，
      在 shape 最终确定后统一按 `extractReturnRange` 解析（目标：writes-demanded
      归零）。
-  2. F1.1：给 dead post-call read 加 syntactic demand（目标：writes-no-demand
+  2. F1.1：给 dead post-call read 加 syntactic 活跃性（目标：writes-no-live
      变成可裁剪的返回槽，再由 F2 删除）。
 
 ### 2026-11-24 F1.3：重写后按最终 shape 解析 clobber 占位
@@ -259,12 +259,12 @@
   - 寄存器读 8,700 → **7,098**（local 6,519 + boundary 579），unknown 22 不变，
     verify ok；IR 指令 1,075,125。
   - residual 6,216 → 4,561：external 2,976、indirect 472、internal 1,113。
-  - internal 细分：writes-demanded 1,345 → **74**；writes-no-demand 981；
+  - internal 细分：writes-demanded 1,345 → **74**；writes-no-活跃性 981；
     missing-fact 141 → 58。
 - 单测 19/19；fortune i386 回归通过；`llvm-as` + `opt -passes=verify` 通过。
-- F1.1 的发现：writes-no-demand 981 里有相当一部分是 builder 合成的读
+- F1.1 的发现：writes-no-活跃性 981 里有相当一部分是 builder 合成的读
   （原 IR 的 call 还是 `void`，没有显式 load），Demand层看不到，无法靠
-  `valueDemand` 补。为一条已证明是死的合成读先建返回槽、再在 F2 剪掉，终态
+  `demandedBitsFor` 补。为一条已证明是死的合成读先建返回槽、再在 F2 剪掉，终态
   和直接删一样；因此不再单独做"合成读的临时接口值"，改由 F2 的 `!useful`
   死值链删除直接处理。
 - `native_frame.keep` 标记的帧槽按"可能被回调观察"保守处理（keep 视为逃逸
@@ -364,10 +364,10 @@
   3. 接受 5,737。
 - 已删除无实际效果的 `frame_keep_as_escape` 诊断开关，保持配置简单。
 
-### 2026-11-24 F1.1 简化尝试：MayNonEntry 全量 seed（失败，已回退）
+### 2026-11-24 F1.1 简化尝试：MayBeDefined 全量 seed（失败，已回退）
 
-- 按“不额外加 discovery pass”的想法试了一版：final summary 的 demand 定点前，
-  把每个 internal callee 的 `Effects.MayNonEntry` 全部 OR 进 `ExitDemand`，
+- 按“不额外加 discovery pass”的想法试了一版：final summary 的活跃性定点前，
+  把每个 internal callee 的 `Effects.MayBeDefined` 全部 OR 进 `LiveOut`，
   让现有 shape 规则一次性建出全部返回槽/入口形参，F2 再裁。
 - hexx64（snapshot，默认 F2）结果：
   - F2 分析：`return_fields=58210 dropped_returns=49801
@@ -383,7 +383,7 @@
   时擦 dropped extract 会造成 use-list UAF（大 shape 下必现），现在先快照
   users，循环外再擦。
 - 回退后基线：5,737 寄存器读、unknown 21、verify ok；ctest 20/20。
-- 下一步：F1.1 只能**选择性**地把 builder 实际合成的那部分范围喂回 demand
+- 下一步：F1.1 只能**选择性**地把 builder 实际合成的那部分范围喂回活跃性
   （clone 上 discovery，只收集 `summary_clobber` 的 `(callee, unit, range)`），
   不能全量 seed。
 
@@ -467,13 +467,13 @@ struct 保持小。
 
 1. 25,527 个 external 调用点里只有 1,800 个真的产生调用后寄存器读；大多数调用只
    用 ABI 返回值，没有生成出来的 post-call 状态。
-2. 全量注入把每个 internal callee 的 `MayNonEntry` 全建成返回槽，于是每个
+2. 全量注入把每个 internal callee 的 `MayBeDefined` 全建成返回槽，于是每个
    external 调用后的所有 clobber 位段都被生成寄存器读；这比基线的
    external/indirect 读（约 3.4k）大得多。23k 不是“边界本来就有这么多”，
    而是全量注入把边界读放大了。
 3. **函数入口读全部在 `define internal` 的函数里**（7,197 条；external
-   linkage 函数的入口读为 0）。全量注入只注入了 `MayNonEntry`，没有把
-   `ReadEntry` 注入入口形参；所以这些内部函数仍有入口读。它们不是外部 ABI
+   linkage 函数的入口读为 0）。全量注入只注入了 `MayBeDefined`，没有把
+   `MayUseEntry` 注入入口形参；所以这些内部函数仍有入口读。它们不是外部 ABI
    边界，不能算“合理”；这是入口形参的缺口。
 4. internal 调用后的 126 条是小的边角：
    - `FUN_4f650` 52 条：`define internal ... (i64, ...)` 变参 callee，固定返回
@@ -485,14 +485,14 @@ struct 保持小。
      post-state；这也是入口形参缺口，不是“internal 调用后 clobber 没建接口值”。
 5. 即使把 external/indirect 全部去掉，仍有 7,197 条入口读 + 126 条 internal
    边角，约 7.3k，高于基线 5.7k。所以全量注入要成立，除了 external/indirect
-   边界策略，还必须处理入口读（`ReadEntry` 注入入口形参）和死链/DSE。
+   边界策略，还必须处理入口读（`MayUseEntry` 注入入口形参）和死链/DSE。
 
 ### 2026-11-24 入口形参与寄存器接口元数据
 
 #### 全量入口形参实验（失败，已回退）
 
 按“内部函数每个寄存器单元都先补入口形参”试了一版：全部 unit 的
-`ReadEntryMask` 设为全 1，再走 shape/rewrite/F2。结果：
+`MayUseEntryMask` 设为全 1，再走 shape/rewrite/F2。结果：
 
 - 最终寄存器读 **148,322**（local 128,269 + boundary 20,053），
   unknown **81,746**（其中 `call_effect_mixed` 81,691），IR 2.39M 指令；
@@ -525,7 +525,7 @@ unit/range）并修 builder 的入口 range value（callee-saved/ZMM/RSP 路径�
 - 例子：`!{i32 0, i32 0, !"RAX", i32 0, i32 64}` 表示第 0 个返回字段是 RAX
   的 0..64 位；`ST0` 对应 FloatRegister 槽。
 
-全量注入 `InitializeAllWrittenDemand` 当前关闭（设为 false）：开启时 23k
+全量注入 `InitializeAllWrittenLive` 当前关闭（设为 false）：开启时 23k
 寄存器读且 fortune 的 ST0/ST1 residue 回归失败；关闭后基线 5,719 条寄存器读、
 unknown 21、verify ok、ctest 20/20。
 
@@ -535,7 +535,7 @@ unknown 21、verify ok、ctest 20/20。
 
 - clone 上先跑一遍 register-elimination，收集最终仍存在的入口寄存器读
   `(function, unit, bitOffset, bitWidth)`；
-- 原 module 上只把这些 range 的 `ReadEntryMask` 置位，再走 shape/rewrite/F2。
+- 原 module 上只把这些 range 的 `MayUseEntryMask` 置位，再走 shape/rewrite/F2。
 
 结果：
 

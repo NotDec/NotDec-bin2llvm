@@ -17,27 +17,48 @@
 
 ### seed → initialize
 
-寄存器 Demand / useful 分析里，旧的 `seed` 标识符统一改为 `initialize...`：
+寄存器活跃性 / useful 分析里，旧的 `seed` 标识符统一改为 `initialize...`：
 
-- `seedAbiReturns` → `initializeAbiReturnDemand`；
+- `seedAbiReturns` → `initializeAbiReturnLive`；
 - `seedSinks` → `initializeSinkSet`；
 - `seedOperand` → `initializeObservationRoot`；
-- 原来的 `SeedAllWrittenCarriers` → `InitializeAllWrittenDemand`。
+- 原来的 `SeedAllWrittenCarriers` → `InitializeAllWrittenLive`。
 
 中文按角色说：
 
-- **Demand 分析初始值**：放进 Demand 定点、作为传播起点的位段；
-- **初始观察值**：值层需求分析里作为观察根的值。
+- **活跃性分析初始值**：放进活跃性定点、作为传播起点的位段；
+- **初始观察值**：值层被观察位分析里作为观察根的值。
 
 不新造一个总称。
 
-### 寄存器 Demand
+### 寄存器活跃性（register liveness）
 
-寄存器 Demand 分析里，中文不使用“需求”，统一写 `Demand`（例如 `ExitDemand`、`EntryDemand`、`Demand 定点`）。
+寄存器位级的反向 May 分析，配合跨过程传播：某位在程序点 P 之后是否可能被读到。
+每个函数两个位掩码：
+
+- **入口活跃位（`LiveIn`）**：函数入口处已被需要的寄存器位（live-in）；
+- **出口活跃位（`LiveOut`）**：函数返回后 caller / 外部还会读的寄存器位（live-out）。
+
+中文不写“需求”，也不写 `Demand`。同一套词分四类，不要混用：
+
+- 寄存器层：**活跃性**（`LiveIn` / `LiveOut` / 活跃性定点）；
+- 效应事实：**`MayBeEntry` / `MayBeDefined` / `MayUseEntry`**（见下节）；
+- 值层：**被观察位 / demanded bits**（`computeDemandedBits`）；
+- 接口裁剪：**使用闭包（useful closure）**，不叫 demand 闭包。
+
+### 效应事实（MayBeEntry / MayBeDefined / MayUseEntry）
+
+前向 May 的摘要，描述每个寄存器位在出口处的值来源：
+
+- **`MayBeEntry`**：某条到达出口的路径上，该位仍是入口值（入口定值可能到达出口；补集就是 must-def）；
+- **`MayBeDefined`**：某条到达出口的路径上，该位被本函数或其 callee 改写过（may-def）；
+- **`MayUseEntry`**：入口值在被改写前被读到（向上暴露使用，upward exposed use）。
+
+`ReturnEntryMask = LiveOut ∩ MayBeEntry ∩ MayBeDefined`：返回槽里“可能还是入口值”的混合位。
 
 ### 接口签名重建（interface signature rewrite）
 
-interface-pruning 的执行步骤：按 demand 闭包确定每个函数的新签名，重建函数体以匹配新签名，
+interface-pruning 的执行步骤：按使用闭包（useful closure）确定每个函数的新签名，重建函数体以匹配新签名，
 再整体替换旧函数。子步骤叫“函数体重建（body rebuild）”；不加限定的“签名重写”专指已有的
 register signature rewrite。中文不使用被禁用的旧称，统一用上面的术语。
 

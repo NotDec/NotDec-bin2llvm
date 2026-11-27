@@ -51,7 +51,7 @@ LLVM 改函数接口确实复杂，但有成熟路子：**CloneFunction/CloneMod
 
 ## 3. 目标
 
-- **一次全局 demand 闭包**决定所有函数的最终接口（保留哪些形参/返回字段）；
+- **一次全局 使用闭包**决定所有函数的最终接口（保留哪些形参/返回字段）；
 - **一次函数体重建**：建新函数、按闭包克隆函数体、批量替换旧函数，签名与所有调用点一起改；
 - **删除 8 轮循环**：闭包是不动点，一个 stage 一次分析；
 - **删除默认 pipeline 的第二遍 pruning**：只保留一个 interface-pruning stage；
@@ -72,17 +72,17 @@ LLVM 改函数接口确实复杂，但有成熟路子：**CloneFunction/CloneMod
 - intrinsic 实参（memory-writing 等）；
 - **pin / 外部可见函数自身的接口**（形参与返回字段）也是根。
 
-### 4.2 demand 闭包（最小不动点）
+### 4.2 使用闭包（最小不动点）
 
 从根出发，后向传播：
 
-- 指令被 demand ⇒ 它的操作数被 demand；
-- 调用实参被 demand ⇒ callee 对应形参被 demand；
-- 形参被 demand ⇒ callee 函数体里使用它的指令被 demand；
-- 返回字段被 demand ⇒ callee 的 `ret` 值被 demand，并且**所有调用点**的对应
-  `extractvalue` 被 demand；
-- 调用结果被 demand ⇒ 调用的实参按 callee 形参的 demand 情况处理；
-- **内部调用**：实参只在 callee 对应形参被 demand 时才进入闭包；
+- 指令被活跃性 ⇒ 它的操作数被需要；
+- 调用实参被活跃性 ⇒ callee 对应形参被需要；
+- 形参被活跃性 ⇒ callee 函数体里使用它的指令被需要；
+- 返回字段被活跃性 ⇒ callee 的 `ret` 值被活跃性，并且**所有调用点**的对应
+  `extractvalue` 被需要；
+- 调用结果被活跃性 ⇒ 调用的实参按 callee 形参的活跃性情况处理；
+- **内部调用**：实参只在 callee 对应形参被活跃性时才进入闭包；
 - **外部/间接调用**：所有实参都是根；
 - **pin / 外部可见函数**：接口全部保留，闭包不穿过它改签名。
 
@@ -90,7 +90,7 @@ LLVM 改函数接口确实复杂，但有成熟路子：**CloneFunction/CloneMod
 UsefulReturns` 对应，但**不使用 `usedDroppedReturns` 回退**）：
 
 - 每个函数保留的形参集合、返回字段集合；
-- 被 demand 的指令/值集合（函数体重建内容）。
+- 被活跃性的指令/值集合（函数体重建内容）。
 
 ### 4.3 接口规划
 
@@ -106,7 +106,7 @@ UsefulReturns` 对应，但**不使用 `usedDroppedReturns` 回退**）：
 
 **为什么变参尾参保留：**
 
-1. 固定形参在签名里有名字/位置，闭包可以按“callee 对应形参是否被 demand”逐个决定；
+1. 固定形参在签名里有名字/位置，闭包可以按“callee 对应形参是否被需要”逐个决定；
    `...` 尾参没有对应形参，callee 通过 `va_list` 动态索引读取，闭包无法把某个尾参和某个
    使用点对应起来。
 2. `va_list` 的消费可能是间接的：IR 里 `va_start` 看起来没人用，二进制却可能把 `va_list`
@@ -123,15 +123,15 @@ UsefulReturns` 对应，但**不使用 `usedDroppedReturns` 回退**）：
 
 **Pass B：按闭包克隆函数体。** 对每个函数：
 
-- 从根出发做 demand-driven clone：
+- 从根出发做 on-demand clone：
   - 旧 `Argument` → 新形参；
   - 旧调用 → 新 callee + 新实参（按新签名；变参 callee 的 `...` 尾参原样保留）；
   - 保留字段的旧 `extractvalue` → 新 call 结果的新下标；
-  - 被裁字段的 extract **不会被 demand**，不会出现在新 body；
+  - 被裁字段的 extract **不会被需要**，不会出现在新 body；
   - `ret` 按保留字段的**字段来源**重建（insertvalue 链取插入值，call 结果取新下标，
     phi/select 逐字段），这样旧聚合链不会拖住新 ret；
-  - 副作用指令（call/store/volatile load、terminator）作为根，操作数按 4.2 规则 demand；
-- 若某个“被裁接口值”仍被 demand：说明规划与函数体重建不一致，直接断言（这是算法 bug，
+  - 副作用指令（call/store/volatile load、terminator）作为根，操作数按 4.2 规则按需克隆；
+- 若某个“被裁接口值”仍被需要：说明规划与函数体重建不一致，直接断言（这是算法 bug，
   不允许用“保留字段”蒙混过去）。
 
 **Pass C：批量替换。** 所有新函数建好后：
@@ -143,7 +143,7 @@ UsefulReturns` 对应，但**不使用 `usedDroppedReturns` 回退**）：
 
 ### 4.5 为什么一次分析就够
 
-闭包按定义是最小不动点；函数体重建只去掉不在闭包里的值，保留下来的接口的 demand 链不变。
+闭包按定义是最小不动点；函数体重建只去掉不在闭包里的值，保留下来的接口的活跃性链不变。
 因此函数体重建后的 IR 再跑一次同样的闭包，不会产生新的接口裁剪（除非后面的其它 pass 改变了 IR）。
 8 轮“分析→就地改→再分析”是为部分删除服务的，闭包函数体重建不需要。
 
@@ -161,7 +161,7 @@ UsefulReturns` 对应，但**不使用 `usedDroppedReturns` 回退**）：
 |---|---|---|
 | S0 | 重构骨架：删掉 stage 内 8 轮循环、默认 pipeline 的第二遍、以及旧的**就地 apply**（`usedDroppedReturns` 等）；stage 暂时为 no-op 或从默认 pipeline 移除。不留 fallback，预期指标暂时变化，不作为回退理由 | 代码里不再有就地 apply/8 轮/双份 stage；能编译；hexx64 能跑通（此阶段允许读数变差） |
 | S1 | 闭包分析（只读）：暴露 keptParams/keptReturns/UsefulValues，确认与根集合一致；不改 IR | 单测 + hexx64 上打印统计；pinned/vararg 行为可解释 |
-| S2 | 函数体重建：新函数、demand-driven clone、批量替换；先不删旧 apply | 单测覆盖 pinned、vararg、aggregate ret、phi、store/call 副作用、间接调用；verify |
+| S2 | 函数体重建：新函数、on-demand clone、批量替换；先不删旧 apply | 单测覆盖 pinned、vararg、aggregate ret、phi、store/call 副作用、间接调用；verify |
 | S3 | 接入单 stage，改用函数体重建；hexx64 跑通并抽查关键函数（FUN_2a21b0、FUN_49350 等） | IR verify；接口与闭包一致；ctest / fortune |
 | S4 | 清理配置开关/常量/文档；metrics/audit 更新（旧就地 apply 已在 S0 删除） | 代码里不再有 `usedDroppedReturns`；ctest / fortune |
 | S5 | 收尾：记录方向、限制、后续项 | plan 末尾追加实现与结论 |
@@ -234,7 +234,7 @@ S0 的 hexx64 观察（无 pruning 的中间状态，仅记录，不回退）：
 这是有意为之的中间状态：旧的就地 apply 已删，函数体重建还没接回来。S1 先做闭包只读验证，
 S2 做函数体重建，S3 接回单 stage 后再看真实效果。
 
-### 2026-11-26 S1：全局 demand 闭包（只读）
+### 2026-11-26 S1：全局 使用闭包（只读）
 
 - `NativeInterfacePruningResult` 增加 `KeptParams` / `KeptReturns`（函数体重建直接使用的接口）；
   `UnusedParams` / `DroppedReturns` 保留为同一份闭包的补集；删掉从未赋值的 `DroppedParams`。
@@ -243,7 +243,7 @@ S2 做函数体重建，S3 接回单 stage 后再看真实效果。
   条件分支/switch/resume、ABI/pin 返回、memory-writing intrinsic）沿用原实现。
 - 工具新增只读模式 `--interface-closure`：在 IR 输入上跑闭包并打印
   useful/unused params、useful/dropped returns、useful 值统计，不改 IR。
-- 新增单测 `tests/native_interface_closure_test.cpp`：覆盖内部调用实参按形参 demand、
+- 新增单测 `tests/native_interface_closure_test.cpp`：覆盖内部调用实参按形参是否被需要、
   返回字段逐字段、pin 接口全保留、vararg 固定形参保留/返回可裁、store/间接调用/分支三类根；
   通过。
 - hexx64（S0 的无 pruning 产物，只读观察，1.7 s）：
@@ -264,8 +264,8 @@ S2 做函数体重建，S3 接回单 stage 后再看真实效果。
 
 1. 对每个定义按 `KeptParams` / `KeptReturns` 建新函数（`createReplacementFunction`
    拿旧名、复制属性/metadata，再 `remapRegisterInterfaceMetadata` 按 kept 下标重映射）；
-2. 逐函数 demand-driven clone body：
-   - 旧 `Argument` → 新形参；被裁形参不会被 demand（demand 到就报错）；
+2. 逐函数 on-demand clone body：
+   - 旧 `Argument` → 新形参；被裁形参不会被需要（活跃性到就报错）；
    - 调用点：内部 callee 只传 kept 实参、vararg 尾参原样保留；外部/间接调用全部实参；
    - `extractvalue`：单字段返回直接映射到新 call；多字段按新下标；phi/select/insertvalue
      走 `demandField` 逐字段函数体重建；
@@ -301,9 +301,9 @@ S2 做函数体重建，S3 接回单 stage 后再看真实效果。
     传播 true/false，漏了 condition（FUN_29ea30 的 `%RSI.arg` 因此被误裁）。
   - **本地 store**：只有“被保留下来的 load 读过该栈槽”时才保留，否则连值一起丢；
     和 `markAggregateStores` 的语义对齐。
-  - 函数体重建：phi fixup 放到 terminator 之后（i1 条件 phi 会在 terminator 的 demand
+  - 函数体重建：phi fixup 放到 terminator 之后（i1 条件 phi 会在 terminator 的按需克隆
     里才被克隆）；字段 extract 按块插入、不做跨块缓存（phi 每个前驱边各自成立）；
-    间接调用的 called operand 也要 demand；标量返回不做 extractvalue；
+    间接调用的 called operand 也要活跃性；标量返回不做 extractvalue；
     死掉的 `notdec.*` helper 调用（结果没人用）直接不克隆。
 - hexx64（同 S0 条件，`--start-stage register-elimination`）：
 
@@ -335,7 +335,7 @@ S2 做函数体重建，S3 接回单 stage 后再看真实效果。
 - 术语对齐 `Terms.md`：中文统一“函数体重建（body rebuild）”，不再使用被禁用的旧称；
   `NativeInterfacePruning.h` / `InterfacePruning.cpp` / 工具注释 / 本 plan 已替换。
   顺手去掉 header 里重复的 `<set>`。
-- `DEBUG.md` §2.4 改成单 stage 语义：一次 Demand 闭包 + 一次函数体重建、
+- `DEBUG.md` §2.4 改成单 stage 语义：一次 使用闭包 + 一次函数体重建、
   vararg 尾参按 ABI 边界保留、`--interface-closure` / `--materialize-interfaces`
   两个只读/调试入口，链接指向本 plan。
 - `Arch2.md` §10 规则 3 和效果数字改成函数体重建版本（hexx64 local 6,495→4,154、
@@ -361,7 +361,7 @@ S2 做函数体重建，S3 接回单 stage 后再看真实效果。
 
 - 旧就地 apply、8 轮 analyze→apply、默认 pipeline 两遍 interface-pruning 全部删除；
   没有 fallback，没有双架构。
-- 算法是“一次全局 Demand 闭包 + 一次函数体重建（body rebuild）”：签名和函数体同时
+- 算法是“一次全局 使用闭包 + 一次函数体重建（body rebuild）”：签名和函数体同时
   按闭包生成，死链从头不复制；不再有“先擦谁”的顺序问题，也没有每轮重算。
 - 单 stage 固定在 `final-cleanup` 之后、最后一个 instcombine / erase-dead-helpers 之前。
 - 已知边界：`callbr` 未支持（hexx64 上没有）；整块聚合 phi/select 只在所有字段都
@@ -376,9 +376,9 @@ S2 做函数体重建，S3 接回单 stage 后再看真实效果。
 用户要求克隆实现尽量照 LLVM `CloneFunction.cpp` 抄改，避免手写漏 corner case。
 对照 llvmorg-22.1.0 的 `CloneFunction.cpp` / `ValueMapper.h` 后重构为：
 
-- **Pass A**：按 Demand 用 `Instruction::clone()` 克隆指令（保留旧操作数，不递归改
+- **Pass A**：按活跃性用 `Instruction::clone()` 克隆指令（保留旧操作数，不递归改
   操作数）；维护 `Values`（旧值→新值）和每块的 `OldOrder` / `BlockClones`，新克隆
-  按旧指令下标插入，保证“跨块提前克隆”（例如循环体里的 call 被前驱块先 demand）
+  按旧指令下标插入，保证“跨块提前克隆”（例如循环体里的 call 被前驱块先活跃性）
   不会打乱块内定义顺序。`PhiFixups` 和手写 phi incoming 修补删除。
 - **Pass B**：克隆 terminator（ret 的字段来源在 `demandField` 里生成）。
 - **Pass C**：`materializeMissingOperands` 对闭包外仍被 live 指令引用的旧值按需
@@ -408,7 +408,7 @@ S2 做函数体重建，S3 接回单 stage 后再看真实效果。
   `llvm::ValueToValueMapTy VMap`；`run()` 开始时一次性放入：kept 形参、所有
   `NewFunctions`、旧函数本身、全部旧 block，以及 `hasAddressTaken` 的
   `BlockAddress`。
-- 所有克隆（`clonePhi` / `cloneExtract` / `cloneCall` / `clonePlain` / `demand` /
+- 所有克隆（`clonePhi` / `cloneExtract` / `cloneCall` / `clonePlain` / `materializeValue` /
   `materializeMissingOperands`）直接读写这个 VMap。
 - `remapClonedOperands` 不再临时构建 VMap，直接把成员 VMap 传给
   `RemapInstruction(..., RF_IgnoreMissingLocals)`。

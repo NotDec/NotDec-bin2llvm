@@ -128,14 +128,14 @@ struct NativeRegisterSummaryOptions {
   NativeRegisterUnknownExternalInputPolicy UnknownExternalInputPolicy =
       NativeRegisterUnknownExternalInputPolicy::AbiInputs;
   // Callsite evidence only needs the stable bottom-up states.  The preliminary
-  // external-call pass can skip return-demand propagation.
-  bool RunTopDownDemand = true;
-  // Demand 定点之后做寄存器感知 DCE：观察位为 0 的寄存器写，值换成 0 并删掉
-  // 因此没人用的计算链，然后重新跑一遍分析（Effects/ReadEntry 依赖这些读）。
-  // Demand 定点收敛后，把"这次读实际只要低 N 位 / 这个寄存器写只有低 N 位被观察"
+  // external-call pass can skip return-liveness propagation.
+  bool RunTopDownLiveness = true;
+  // 活跃性定点之后做寄存器感知 DCE：观察位为 0 的寄存器写，值换成 0 并删掉
+  // 因此没人用的计算链，然后重新跑一遍分析（Effects/MayUseEntry 依赖这些读）。
+  // 活跃性定点收敛后，把"这次读实际只要低 N 位 / 这个寄存器写只有低 N 位被观察"
   // 生成到 IR：partial_read 收窄成 iN（+ zext 胶水）、寄存器写入值 trunc+zext
-  // （声明宽度不动），然后重跑前向分析，最后一遍 demand 只做寄存器层。
-  // 这样 IR 自己表达宽度，demand 不需要维护"读需要多少位"的 初始观察值逻辑。
+  // （声明宽度不动），然后重跑前向分析，最后一遍活跃性 只做寄存器层。
+  // 这样 IR 自己表达宽度，活跃性不需要维护"读需要多少位"的 初始观察值逻辑。
   // 见 logs/20261121-01-native-partial-width-ir-narrowing-plan.md。
   //
   // 注意：这里默认 false（直接调用 runNativeRegisterSummary 的 pass/测试要显式
@@ -153,34 +153,34 @@ struct NativeRegisterSummaryOptions {
   bool NarrowDeclaredWriteWidth = false;
   bool CollectExternalCallsiteEvidence = false;
   std::vector<NativeRegisterCallInputSlot> ExternalEvidenceSlots;
-  // carrier-first：在 demand 定点前，把每个 internal callee 的
-  // Effects.MayNonEntry 全部作为 ExitDemand 初始值。任何"调用后还要读"的位段
+  // carrier-first：在 活跃性定点前，把每个 internal callee 的
+  // Effects.MayBeDefined 全部作为 LiveOut 初始值。任何"调用后还要读"的位段
   // 都先有返回槽/入口形参；后置 interface-pruning 再做类型级裁剪。
-  bool InitializeAllWrittenDemand = false;
+  bool InitializeAllWrittenLive = false;
 };
 
-// Per-register result for one function. MayEntry/MayNonEntry describe the value
-// visible at normal exits; ReadEntry records whether the function entry value
+// Per-register result for one function. MayBeEntry/MayBeDefined describe the value
+// visible at normal exits; MayUseEntry records whether the function entry value
 // may have been read before being killed.
 // The bool fields are the whole-register projection (mask non-zero); the
 // *MaskHex fields carry the exact bit ranges, which is what later passes use
 // for parameter/return width decisions.
 struct NativeRegisterSummaryRegister {
   std::string Name;
-  bool ReadEntry = false;
-  bool MayEntry = true;
-  bool MayNonEntry = false;
-  bool ExitDemand = false;
+  bool MayUseEntry = false;
+  bool MayBeEntry = true;
+  bool MayBeDefined = false;
+  bool LiveOut = false;
   // Bit-level facts.  Empty masks mean the whole-register boolean is the only
   // known fact (all-zero / all-one as appropriate).
-  std::string ReadEntryMaskHex;
-  std::string MayEntryMaskHex;
-  std::string MayNonEntryMaskHex;
-  // Bit-level demand refines ReadEntry/ExitDemand for wide backing registers.
+  std::string MayUseEntryMaskHex;
+  std::string MayBeEntryMaskHex;
+  std::string MayBeDefinedMaskHex;
+  // Bit-level masks refine MayUseEntry/LiveOut for wide backing registers.
   // Empty masks mean the old whole-register boolean is the only known fact.
-  std::string EntryDemandMaskHex;
-  std::string ExitDemandMaskHex;
-  // 返回槽里"可能还是入口值"的位（ExitDemand ∩ MayEntry ∩ MayNonEntry）。出口要
+  std::string LiveInMaskHex;
+  std::string LiveOutMaskHex;
+  // 返回槽里"可能还是入口值"的位（LiveOut ∩ MayBeEntry ∩ MayBeDefined）。出口要
   // 把这些位交回调用者，入口就必须有形参承载它们，否则按位 SSA 只能寄存器读
   // global。见 Arch2.md 第 13 节的"双向位"。
   std::string ReturnEntryMaskHex;
@@ -195,15 +195,15 @@ struct NativeRegisterSummaryFunction {
   uint64_t LoadsSeen = 0;
   uint64_t StoresSeen = 0;
   uint64_t CallsSeen = 0;
-  uint64_t ReadEntryRegisters = 0;
+  uint64_t MayUseEntryRegisters = 0;
   uint64_t ModifiedRegisters = 0;
   uint64_t PreservedRegisters = 0;
-  uint64_t DemandedReturns = 0;
+  uint64_t LiveReturns = 0;
   std::vector<NativeRegisterSummaryRegister> Registers;
 };
 
-// Per-source attribution for one register's Demand graph.
-struct NativeRegisterDemandOriginSource {
+// Per-source attribution for one register's liveness graph.
+struct NativeRegisterLivenessOriginSource {
   std::string FunctionName;
   bool LocalRead = false;
   bool ExternalArg = false;
@@ -211,14 +211,14 @@ struct NativeRegisterDemandOriginSource {
   uint64_t ReachableNodes = 0;
 };
 
-// Demand-origin diagnostic summary for one register after Demand fixpoint.
-struct NativeRegisterDemandOriginReport {
+// Liveness-origin diagnostic summary for one register after the liveness fixpoint.
+struct NativeRegisterLivenessOriginReport {
   std::string RegisterName;
   uint64_t Nodes = 0;
   uint64_t Edges = 0;
   uint64_t Sinks = 0;
   uint64_t PassThrough = 0;
-  std::vector<NativeRegisterDemandOriginSource> Sources;
+  std::vector<NativeRegisterLivenessOriginSource> Sources;
   std::vector<std::string> PassThroughExamples;
   std::vector<std::string> UnexplainedSources;
 };
@@ -230,13 +230,13 @@ struct NativeRegisterSummary {
   uint64_t LoadsSeen = 0;
   uint64_t StoresSeen = 0;
   uint64_t CallsSeen = 0;
-  uint64_t ReadEntryRegisters = 0;
+  uint64_t MayUseEntryRegisters = 0;
   uint64_t ModifiedRegisters = 0;
   uint64_t PreservedRegisters = 0;
-  uint64_t DemandedReturns = 0;
+  uint64_t LiveReturns = 0;
   std::vector<NativeRegisterSummaryFunction> Functions;
   std::vector<NativeRegisterExternalCallsite> ExternalCallsites;
-  std::vector<NativeRegisterDemandOriginReport> DemandOrigins;
+  std::vector<NativeRegisterLivenessOriginReport> LivenessOrigins;
 };
 
 NativeRegisterSummary

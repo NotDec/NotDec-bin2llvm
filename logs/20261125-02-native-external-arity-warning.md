@@ -67,6 +67,6 @@ build/bin/notdec-native-llvm /tmp/hexx-ana-snap/000-instcombine-after.bc \
 
 ## 后续（未做）
 
-- 若要根治：`ForwardedEntry` evidence 要求 caller 的 `ReadEntry` 覆盖该 mask；
+- 若要根治：`ForwardedEntry` evidence 要求 caller 的 `MayUseEntry` 覆盖该 mask；
   或零操作数 callsite 的 forwarded 前缀直接按 0 处理。
 - 本次只加 warning + override 验证，未改推断行为。

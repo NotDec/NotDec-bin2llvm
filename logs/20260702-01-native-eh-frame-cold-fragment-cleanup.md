@@ -37,12 +37,12 @@ fallback 函数只来自 `.eh_frame`，并且被 conditional branch 跳入，就
 - `lib/passes/summary/NativeRegisterSummarySSA.cpp:1800`、
   `lib/passes/summary/NativeRegisterSummarySSA.cpp:1822`、
   `lib/passes/summary/NativeRegisterSummarySSA.cpp:1985`：
-  partial demand 把普通内存 load/store 的 pointer 以及 `inttoptr` 的整数输入视为活跃，
+  partial bits 把普通内存 load/store 的 pointer 以及 `inttoptr` 的整数输入视为活跃，
   防止把 `%RDI + offset` 这类真实内存地址改成 0。
 - `tests/native_analysis_facts_test.cpp:142`：
   新增 eh-frame-only branch target 合回 owner 的回归测试。
 - `tests/native_register_summary_ssa_test.cpp:3493`：
-  新增 partial demand 不应把普通内存地址改成 0 的回归测试。
+  新增 partial bits 不应把普通内存地址改成 0 的回归测试。
 
 ## 验证
 

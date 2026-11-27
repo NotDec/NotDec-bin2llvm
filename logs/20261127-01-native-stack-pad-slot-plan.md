@@ -42,7 +42,7 @@
   值恒为 don't care。
 - **回收**：调用后把 outgoing 区还回去的指令，形态是 `add $N,%rsp` 或 `pop <reg>`。
 - **D**：某个调用点实际传给栈的字节数。
-- 其余术语沿用 `Terms.md`：寄存器读、`Demand`、`ExitDemand`、`ReadEntry`。
+- 其余术语沿用 `Terms.md`：寄存器读、`LiveOut`、`LiveIn`、`MayUseEntry`。
 
 ## 1. 账本模型（本次讨论的结论）
 
@@ -116,7 +116,7 @@ push %rax       179      push %rdx        35
   → store 永不删除。
 - **时机问题**：`runNativeStackFrameCleanup` 在 `NativeRegisterElimination.cpp:449`，
   即第一次 summary（232）、第二次 summary（283）、elimination（309）**全部之后**。
-  所以序言补位那对 `load @RAX` + store 在 summary 和 demand 期间一直是存在的。
+  所以序言补位那对 `load @RAX` + store 在 summary 和活跃性期间一直是存在的。
 
 结论：序言补位和调用点补位都必须在 summary **之前**处理，而且要作为**独立的槽级判定**，
 不能依赖 late cleanup。
@@ -320,7 +320,7 @@ runNativeRegisterSummary(...);                 // 232
 
 ### 收敛结论（2026-11-27 收尾；2026-11-28 更正）
 
-- **不能拿寄存器读数量当判据**。关掉回收侧时 R12/R13/R14 的 Demand 图几乎消失，
+- **不能拿寄存器读数量当判据**。关掉回收侧时 R12/R13/R14 的活跃性图几乎消失，
   是因为假的 pop 定义压住了下游，不是因为 pop 真的该保留：hexx64 上
   `reads 4952 → 6670`（+1718）是下游退化的读数，不是“删错了”的证据。
 - **补位 push 和回收 pop 是同一个假“寄存器→内存→寄存器”往返的两端**。只删 push
@@ -341,7 +341,7 @@ runNativeRegisterSummary(...);                 // 232
 |---|---|---|
 | `{7 x i64} @FUN_32d250` 返回值 | 7 个字段 | **`{i64, i64}`** |
 | FUN_334770 里的 `R10.ret_slot` / `R11.ret_slot` | 2 条 | **0 条** |
-| R10 demand 的 sources | `FUN_1d52d0 FUN_334770 FUN_340d90` | `FUN_1d52d0 FUN_340d90` |
+| R10 活跃性的 sources | `FUN_1d52d0 FUN_334770 FUN_340d90` | `FUN_1d52d0 FUN_340d90` |
 
 即：**补位 push 造成的 R10 返回槽和透传源头已经被消掉**。
 
@@ -468,7 +468,7 @@ load [RSP+16]; add RSP,24; store -> @R12   ; pop %r12
 
 1. `rewrite_reclaims` 不应是独立开关，已删除并并入 `rewrite`：true 时 push/pop
    一起删，false 只统计。没有“只删 push”的模式。
-2. “clobber/entry 缺第三态”是删定义后的表示层现象，不是这批 Demand 图膨胀的
+2. “clobber/entry 缺第三态”是删定义后的表示层现象，不是这批活跃性图膨胀的
    根因；根因是回收判定漏掉非 entry 的同寄存器 push。
 3. 判定已修（2026-11-28）：`identifyReclaims` 现在只在“同寄存器的 push 不是
    补位 push”时才保留 pop。实现分成三步：

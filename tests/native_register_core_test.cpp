@@ -161,7 +161,7 @@ bool testX87Fp80StoreStillFeedsRange() {
   builder.CreateStore(value, st0);
   builder.CreateRetVoid();
 
-  // 调用者（root 函数）在调用后读 @ST0 存进内存，让被调函数拿到 ST0 的 ExitDemand。
+  // 调用者（root 函数）在调用后读 @ST0 存进内存，让被调函数拿到 ST0 的 LiveOut。
   auto *callerType =
       llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
   llvm::Function *caller = llvm::Function::Create(
@@ -663,9 +663,9 @@ bool testRewrittenExternalCallPreservesUnaffectedRegister() {
                   "module failed verifier after rewritten preserved call test");
 }
 
-bool testDemandedReturnCreatesCallValue() {
+bool testLiveReturnCreatesCallValue() {
   llvm::LLVMContext context;
-  llvm::Module module("summary-ssa-demanded-return", context);
+  llvm::Module module("summary-ssa-live-return", context);
   attachTestAbi(module);
   llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
 
@@ -695,12 +695,12 @@ bool testDemandedReturnCreatesCallValue() {
   // logs/20260805-12-native-unify-call-return-plan.md）；这里断言占位
   // 证据存在、返回链把寄存器 load 换掉即可。
   return expect(summary.CallClobberValues >= 1,
-                "demanded return helper was not created") &&
+                "live return helper was not created") &&
          expect(summary.CallReturnValues == 0,
                 "first pass must not distinguish return helpers") &&
          expect(summary.DeadLoadsRemoved == 1,
                 "return replaced load was not removed") &&
-         verifyOk(module, "module failed verifier after demanded return test");
+         verifyOk(module, "module failed verifier after live return test");
 }
 
 bool testExternalReturnUsesRangeCallValue() {
@@ -4463,11 +4463,11 @@ bool testKnownUnaryLibmUsesFloatAbiSlots() {
 }
 
 // 寄存器写的值按满宽作为初始观察值（78ce02a）：它的消费者是"之后读这个寄存器的
-// 地方"，不是值图上的后继。所以 demand 走查对寄存器 store 一律 Rejected，
+// 地方"，不是值图上的后继。所以 zero-demanded 走查对寄存器 store 一律 Rejected，
 // 不再把"没有值图后继"的子树毒化；没人读的寄存器写由死 store 清理连根删掉。
 bool testPartialKeepHighDeadStoreIsRemoved() {
   llvm::LLVMContext context;
-  llvm::Module module("summary-ssa-partial-demand", context);
+  llvm::Module module("summary-ssa-partial-bits", context);
   attachTestAbi(module);
   llvm::GlobalVariable *rdx = createRegisterGlobal(module, "RDX");
 
@@ -4501,16 +4501,16 @@ bool testPartialKeepHighDeadStoreIsRemoved() {
     }
   }
 
-  return expect(summary.PartialDemandCandidates >= 1,
+  return expect(summary.ZeroDemandedCandidates >= 1,
                 "partial keep-high store was not seen as a candidate") &&
-         expect(summary.PartialDemandMatched == 0,
-                "register store value was unexpectedly demand rewritten") &&
-         expect(summary.PartialDemandRejected >= 1,
-                "register store value was not rejected by the demand walk") &&
+         expect(summary.ZeroDemandedMatched == 0,
+                "register store value was unexpectedly rewritten for zero demanded bits") &&
+         expect(summary.ZeroDemandedRejected >= 1,
+                "register store value was not rejected by the zero-demandeded walk") &&
          expect(rdxLoads == 0 && rdxStores == 0,
                 "dead register store chain was not removed") &&
          verifyOk(module,
-                  "module failed verifier after partial demand rewrite test");
+                  "module failed verifier after partial bits rewrite test");
 }
 
 bool testPartialWriteHelperIsConsumedBySummarySSA() {
@@ -5158,11 +5158,11 @@ bool testPartialReadHelperNameSurvivesSignatureRewrite() {
                   "module failed verifier after partial read name test");
 }
 
-// 新的契约：寄存器写的值按满宽作为初始观察值，Demand 走查不会把它的操作数毒化，
-// 也不会留下 !notdec.register.zero_demand_operand 归因。
-bool testPartialDemandDoesNotPoisonRegisterStoreValues() {
+// 新的契约：寄存器写的值按满宽作为初始观察值，zero-demanded 走查不会把它的操作数毒化，
+// 也不会留下 !notdec.register.zero_demanded_bits 归因。
+bool testPartialBitsDoesNotPoisonRegisterStoreValues() {
   llvm::LLVMContext context;
-  llvm::Module module("summary-ssa-partial-demand-poison-metadata", context);
+  llvm::Module module("summary-ssa-partial-bits-poison-metadata", context);
   attachTestAbi(module);
   llvm::GlobalVariable *rdx = createRegisterGlobal(module, "RDX");
 
@@ -5187,21 +5187,21 @@ bool testPartialDemandDoesNotPoisonRegisterStoreValues() {
   options.EnablePostRewriteInstCombine = false;
   auto summary = notdec::bin2llvm::runNativeRegisterElimination(module, options);
 
-  return expect(summary.PartialDemandMatched == 0,
-                "register store value was unexpectedly demand rewritten") &&
-         expect(summary.PartialDemandRejected >= 1,
-                "register store value was not rejected by the demand walk") &&
-         expect(!functionHasZeroDemandOperandMetadata(*function),
-                "register store value still carries zero-demand attribution") &&
-         expect(!functionHasPoisonZeroDemandOperand(*function),
-                "register store value was poisoned by the demand walk") &&
+  return expect(summary.ZeroDemandedMatched == 0,
+                "register store value was unexpectedly rewritten for zero demanded bits") &&
+         expect(summary.ZeroDemandedRejected >= 1,
+                "register store value was not rejected by the zero-demandeded walk") &&
+         expect(!functionHasZeroDemandedBitsMetadata(*function),
+                "register store value still carries zero-demanded attribution") &&
+         expect(!functionHasPoisonZeroDemandedBits(*function),
+                "register store value was poisoned by the zero-demandeded walk") &&
          verifyOk(module,
                   "module failed verifier after partial poison metadata test");
 }
 
-bool testPartialDemandKeepsDynamicShiftAmount() {
+bool testPartialBitsKeepsDynamicShiftAmount() {
   llvm::LLVMContext context;
-  llvm::Module module("summary-ssa-partial-demand-dynamic-shift", context);
+  llvm::Module module("summary-ssa-partial-bits-dynamic-shift", context);
   // RDX 必须是 ABI 输入，入口读才对应真实参数；否则入口读会先被换成 unknown。
   attachTestAbiWithInputs(module, {"RDI", "RDX"});
   llvm::GlobalVariable *rdx = createRegisterGlobal(module, "RDX");
@@ -5235,7 +5235,7 @@ bool testPartialDemandKeepsDynamicShiftAmount() {
   builder.CreateCondBr(flag, taken, fallthrough);
 
   // 两条分支必须不一样，否则 SimplifyCFG 会把分支连同条件一起折掉，
-  // 测不到 partial demand 对移位量的处理。
+  // 测不到 partial bits 对移位量的处理。
   builder.SetInsertPoint(taken);
   builder.CreateCall(callee, {});
   builder.CreateRetVoid();
@@ -5263,15 +5263,15 @@ bool testPartialDemandKeepsDynamicShiftAmount() {
     module.print(llvm::errs(), nullptr);
   }
 
-  return expect(summary.PartialDemandCandidates >= 1,
-                "dynamic shift store was not seen as a partial demand "
+  return expect(summary.ZeroDemandedCandidates >= 1,
+                "dynamic shift store was not seen as a partial bits "
                 "candidate") &&
          expect(shiftCount >= 1,
                 "dynamic shift disappeared from the function") &&
          expect(!poisonedShiftOperand,
                 "dynamic shift operand was replaced with poison") &&
          verifyOk(module,
-                  "module failed verifier after dynamic shift demand test");
+                  "module failed verifier after dynamic shift bits test");
 }
 
 bool testPoisonAggregateBaseGetsFilledFields() {
@@ -5414,9 +5414,9 @@ bool testPoisonRangeExtractBecomesAttributedUnknown() {
                   "module failed verifier after poison range extract test");
 }
 
-bool testPartialDemandKeepsSelectCondition() {
+bool testPartialBitsKeepsSelectCondition() {
   llvm::LLVMContext context;
-  llvm::Module module("summary-ssa-partial-demand-select-condition", context);
+  llvm::Module module("summary-ssa-partial-bits-select-condition", context);
   attachTestAbiWithInputs(module, {"RDI", "RSI", "RDX", "RCX"});
   llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
   llvm::GlobalVariable *rsi = createRegisterGlobal(module, "RSI");
@@ -5431,7 +5431,7 @@ bool testPartialDemandKeepsSelectCondition() {
   llvm::Value *value = loadRegister(builder, rsi, "RSI", "value");
   llvm::Value *condition =
       builder.CreateICmpEQ(value, llvm::ConstantInt::get(i64, 0), "cond");
-  // select 的 condition 必须先被 demand 到，否则 partial demand 会把 condition
+  // select 的 condition 必须先被观察到，否则 partial bits 会把 condition
   // 换成 poison（hexx64 FUN_153800 的地址选择 select 就这样毒化了整条地址链）。
   llvm::Value *selected =
       builder.CreateSelect(condition, llvm::ConstantInt::get(i64, 16),
@@ -5439,7 +5439,7 @@ bool testPartialDemandKeepsSelectCondition() {
   storeRegister(builder, rax, selected, "RAX");
   builder.CreateRetVoid();
 
-  // 调用点观察 RAX 返回，select 才有真实 demand。
+  // 调用点观察 RAX 返回，select 才有真实观察位。
   llvm::Function *caller = llvm::Function::Create(
       type, llvm::GlobalValue::ExternalLinkage, "use_select_condition", module);
   llvm::BasicBlock *callerEntry =
@@ -5468,13 +5468,13 @@ bool testPartialDemandKeepsSelectCondition() {
   }
   return expect(select != nullptr, "select was removed") &&
          expect(!llvm::isa<llvm::PoisonValue>(select->getCondition()),
-                "partial demand replaced the select condition with poison") &&
+                "partial bits replaced the select condition with poison") &&
          verifyOk(module, "module failed verifier after select condition test");
 }
 
-bool testPartialDemandKeepsSameWidthMulOperand() {
+bool testPartialBitsKeepsSameWidthMulOperand() {
   llvm::LLVMContext context;
-  llvm::Module module("summary-ssa-partial-demand-same-width-mul", context);
+  llvm::Module module("summary-ssa-partial-bits-same-width-mul", context);
   // RSI 必须是 ABI 输入，入口读才对应真实参数；否则入口读会先被换成 unknown。
   attachTestAbiWithInputs(module, {"RDI", "RSI", "RDX", "RCX"});
   llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
@@ -5497,7 +5497,7 @@ bool testPartialDemandKeepsSameWidthMulOperand() {
   llvm::Value *value = loadRegister(builder, rsi, "RSI", "value");
   llvm::Value *scaled =
       builder.CreateShl(value, llvm::ConstantInt::get(i64, 2), "scaled");
-  // 被后面的 RDX 写覆盖的 dead register store：它的 operand 本来没有 demand。
+  // 被后面的 RDX 写覆盖的 dead register store：它的 operand 本来没有被观察位。
   storeRegister(builder, rdx, scaled, "RDX");
   llvm::Value *lhs = builder.CreateZExt(
       llvm::ConstantInt::get(i64, llvm::APInt(64, 0xAAAAAAAAAAAAAAABULL)), i128);
@@ -5518,7 +5518,7 @@ bool testPartialDemandKeepsSameWidthMulOperand() {
   builder.SetInsertPoint(fallthrough);
   builder.CreateRetVoid();
 
-  // 调用点观察 RAX 返回，乘法链才有真实 demand。
+  // 调用点观察 RAX 返回，乘法链才有真实观察位。
   llvm::Function *caller = llvm::Function::Create(
       type, llvm::GlobalValue::ExternalLinkage, "use_same_width_mul", module);
   llvm::BasicBlock *callerEntry =
@@ -5539,29 +5539,29 @@ bool testPartialDemandKeepsSameWidthMulOperand() {
       sawMul |= inst.getOpcode() == llvm::Instruction::Mul;
     }
   }
-  // 旧 lane 规则下 `%scaled` 零 demand，会被换成 poison：先毒化
-  // `zext i64 poison to i128` 的操作数，mul 结果随之变 poison，demand 链上
+  // 旧 lane 规则下 `%scaled` 零被观察位，会被换成 poison：先毒化
+  // `zext i64 poison to i128` 的操作数，mul 结果随之变 poison，活跃性链上
   // 的所有使用点（分支、返回）一起失效。这里断言这条函数里没有任何
-  // zero-demand poison —— 同宽 mul 的操作数有真实 observer，不该被裁。
+  // zero-demanded poison —— 同宽 mul 的操作数有真实 observer，不该被裁。
   bool poisonedOperand =
-      rewritten != nullptr && functionHasPoisonZeroDemandOperand(*rewritten);
+      rewritten != nullptr && functionHasPoisonZeroDemandedBits(*rewritten);
   if (!sawMul || poisonedOperand) {
     module.print(llvm::errs(), nullptr);
   }
 
-  return expect(summary.PartialDemandCandidates >= 1,
-                "same-width mul store was not seen as a partial demand "
+  return expect(summary.ZeroDemandedCandidates >= 1,
+                "same-width mul store was not seen as a partial bits "
                 "candidate") &&
          expect(sawMul, "same-width mul disappeared from the function") &&
          expect(!poisonedOperand,
                 "same-width mul operand was replaced with poison") &&
          verifyOk(module,
-                  "module failed verifier after same-width mul demand test");
+                  "module failed verifier after same-width mul bits test");
 }
 
-bool testPartialDemandKeepsDivRemOperand() {
+bool testPartialBitsKeepsDivRemOperand() {
   llvm::LLVMContext context;
-  llvm::Module module("summary-ssa-partial-demand-div-rem", context);
+  llvm::Module module("summary-ssa-partial-bits-div-rem", context);
   attachTestAbiWithInputs(module, {"RDI", "RSI", "RDX", "RCX"});
   llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
   llvm::GlobalVariable *rdx = createRegisterGlobal(module, "RDX");
@@ -5594,7 +5594,7 @@ bool testPartialDemandKeepsDivRemOperand() {
   llvm::Value *remainder = builder.CreateSRem(dividend, divisor, "remainder");
   llvm::Value *quotient64 = builder.CreateTrunc(quotient, i64, "quotient64");
   llvm::Value *remainder64 = builder.CreateTrunc(remainder, i64, "remainder64");
-  // 商写 RDX 之后不再被读：这条 register store 的 operand 本来没有 demand；
+  // 商写 RDX 之后不再被读：这条 register store 的 operand 本来没有被观察位；
   // 但除法/取余共享同一份被除数，取余链是活的，被除数高位不能被裁。
   storeRegister(builder, rdx, quotient64, "RDX");
   storeRegister(builder, rax, remainder64, "RAX");
@@ -5608,7 +5608,7 @@ bool testPartialDemandKeepsDivRemOperand() {
   builder.SetInsertPoint(fallthrough);
   builder.CreateRetVoid();
 
-  // 调用点观察 RAX 返回，取余链才有真实 demand。
+  // 调用点观察 RAX 返回，取余链才有真实观察位。
   llvm::Function *caller = llvm::Function::Create(
       type, llvm::GlobalValue::ExternalLinkage, "use_div_rem", module);
   llvm::BasicBlock *callerEntry =
@@ -5631,7 +5631,7 @@ bool testPartialDemandKeepsDivRemOperand() {
         sawSRem = true;
       }
       // 只查被除数的高半段（`shl i128`）和取余自身：商的 register store 是死值，
-      // 那条 dead 链上的 poison 是 zero-demand 的正常结果，不算失败。旧 lane
+      // 那条 dead 链上的 poison 是 zero-demanded 的正常结果，不算失败。旧 lane
       // 规则会把 `shl i128 poison, 64` 的高半段裁掉。
       const bool isDividendHigh = inst.getOpcode() == llvm::Instruction::Shl &&
                                   inst.getType()->isIntegerTy(128);
@@ -5648,17 +5648,17 @@ bool testPartialDemandKeepsDivRemOperand() {
     module.print(llvm::errs(), nullptr);
   }
 
-  return expect(summary.PartialDemandCandidates >= 1,
-                "div/rem store was not seen as a partial demand candidate") &&
+  return expect(summary.ZeroDemandedCandidates >= 1,
+                "div/rem store was not seen as a partial bits candidate") &&
          expect(sawSRem, "srem disappeared from the function") &&
          expect(!poisonedDividend,
                 "shared dividend operand was replaced with poison") &&
-         verifyOk(module, "module failed verifier after div/rem demand test");
+         verifyOk(module, "module failed verifier after div/rem bits test");
 }
 
 bool testPartialZmmKeepHighDeadStoreIsRemoved() {
   llvm::LLVMContext context;
-  llvm::Module module("summary-ssa-partial-zmm-demand", context);
+  llvm::Module module("summary-ssa-partial-zmm-bits", context);
   attachTestAbi(module);
   llvm::Type *zmmType = llvm::IntegerType::get(context, 512);
   llvm::GlobalVariable *zmm0 =
@@ -5689,16 +5689,16 @@ bool testPartialZmmKeepHighDeadStoreIsRemoved() {
     }
   }
 
-  return expect(summary.PartialDemandCandidates >= 1,
+  return expect(summary.ZeroDemandedCandidates >= 1,
                 "partial zmm keep-high store was not seen as a candidate") &&
-         expect(summary.PartialDemandMatched == 0,
-                "zmm register store value was unexpectedly demand rewritten") &&
-         expect(summary.PartialDemandRejected >= 1,
-                "zmm register store value was not rejected by the demand walk") &&
+         expect(summary.ZeroDemandedMatched == 0,
+                "zmm register store value was unexpectedly rewritten for zero demanded bits") &&
+         expect(summary.ZeroDemandedRejected >= 1,
+                "zmm register store value was not rejected by the zero-demandeded walk") &&
          expect(zmmLoads == 0,
                 "partial zmm keep-high old load was not removed") &&
          verifyOk(module,
-                  "module failed verifier after partial zmm demand test");
+                  "module failed verifier after partial zmm bits test");
 }
 
 bool testPartialZmmNakedDeadStoreIsRemoved() {
@@ -5740,18 +5740,18 @@ bool testPartialZmmNakedDeadStoreIsRemoved() {
   }
 
   return expect(
-             summary.PartialDemandCandidates >= 1,
+             summary.ZeroDemandedCandidates >= 1,
              "partial zmm naked keep-high store was not seen as a candidate") &&
-         expect(summary.PartialDemandMatched == 0,
-                "zmm register store value was unexpectedly demand rewritten") &&
-         expect(summary.PartialDemandRejected >= 1,
-                "zmm register store value was not rejected by the demand walk") &&
+         expect(summary.ZeroDemandedMatched == 0,
+                "zmm register store value was unexpectedly rewritten for zero demanded bits") &&
+         expect(summary.ZeroDemandedRejected >= 1,
+                "zmm register store value was not rejected by the zero-demandeded walk") &&
          expect(zmmLoads == 0,
                 "partial zmm naked keep-high old load was not removed") &&
          expect(zmmStores == 0,
                 "partial zmm naked keep-high store was not removed") &&
          verifyOk(module,
-                  "module failed verifier after partial zmm naked demand test");
+                  "module failed verifier after partial zmm naked bits test");
 }
 
 bool testPartialZmmDisjointLaneChainDeadStoreIsRemoved() {
@@ -5798,21 +5798,21 @@ bool testPartialZmmDisjointLaneChainDeadStoreIsRemoved() {
     }
   }
 
-  return expect(summary.PartialDemandCandidates >= 1,
+  return expect(summary.ZeroDemandedCandidates >= 1,
                 "partial zmm lane chain store was not seen as a candidate") &&
-         expect(summary.PartialDemandMatched == 0,
-                "zmm register store value was unexpectedly demand rewritten") &&
-         expect(summary.PartialDemandRejected >= 1,
-                "zmm register store value was not rejected by the demand walk") &&
+         expect(summary.ZeroDemandedMatched == 0,
+                "zmm register store value was unexpectedly rewritten for zero demanded bits") &&
+         expect(summary.ZeroDemandedRejected >= 1,
+                "zmm register store value was not rejected by the zero-demandeded walk") &&
          expect(zmmLoads == 0,
                 "partial zmm lane chain old load was not removed") &&
          verifyOk(module,
                   "module failed verifier after partial zmm lane chain test");
 }
 
-bool testPartialDemandKeepsMemoryPointerRegisterAddress() {
+bool testPartialBitsKeepsMemoryPointerRegisterAddress() {
   llvm::LLVMContext context;
-  llvm::Module module("summary-ssa-partial-memory-pointer-demand", context);
+  llvm::Module module("summary-ssa-partial-memory-pointer-bits", context);
   attachTestAbi(module);
   llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
   llvm::GlobalVariable *rdx = createRegisterGlobal(module, "RDX");
@@ -5823,7 +5823,7 @@ bool testPartialDemandKeepsMemoryPointerRegisterAddress() {
   auto *type = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
   llvm::Function *function =
       llvm::Function::Create(type, llvm::GlobalValue::ExternalLinkage,
-                             "partial_memory_pointer_demand", module);
+                             "partial_memory_pointer_bits", module);
   llvm::BasicBlock *entry =
       llvm::BasicBlock::Create(context, "entry", function);
   llvm::IRBuilder<> builder(entry);
@@ -5888,12 +5888,12 @@ bool testPartialDemandKeepsMemoryPointerRegisterAddress() {
     }
   }
 
-  return expect(summary.PartialDemandCandidates >= 1,
+  return expect(summary.ZeroDemandedCandidates >= 1,
                 "partial memory pointer store was not seen as a candidate") &&
-         expect(summary.PartialDemandMatched == 0,
-                "register store value was unexpectedly demand rewritten") &&
-         expect(summary.PartialDemandRejected >= 1,
-                "register store value was not rejected by the demand walk") &&
+         expect(summary.ZeroDemandedMatched == 0,
+                "register store value was unexpectedly rewritten for zero demanded bits") &&
+         expect(summary.ZeroDemandedRejected >= 1,
+                "register store value was not rejected by the zero-demandeded walk") &&
          expect(memoryPointer != nullptr,
                 "ordinary memory inttoptr was removed") &&
          expect(!addressWasZero, "ordinary memory pointer register address was "
@@ -6897,7 +6897,7 @@ void buildMixedCallBoundaryScenario(llvm::Module &module,
   calleeBuilder.SetInsertPoint(calleeDone);
   calleeBuilder.CreateRetVoid();
 
-  // caller：entry 先读 RDI（ReadEntry=true ⇒ 签名里出现 RDI 参数），调用 Mixed
+  // caller：entry 先读 RDI（MayUseEntry=true ⇒ 签名里出现 RDI 参数），调用 Mixed
   // callee 之后，在没有本地定义的 merge 块再读 RDI：值只能是调用边界丢的。
   llvm::Function *caller = llvm::Function::Create(
       voidType, llvm::GlobalValue::InternalLinkage, "mixed_rdi_caller", module);
@@ -7063,7 +7063,7 @@ int main() {
   ok &= testFsOffsetPreservedAcrossExternalCall();
   ok &= testPreservedCallKeepsPreviousValue();
   ok &= testRewrittenExternalCallPreservesUnaffectedRegister();
-  ok &= testDemandedReturnCreatesCallValue();
+  ok &= testLiveReturnCreatesCallValue();
   ok &= testExternalReturnUsesRangeCallValue();
   ok &= testIndirectCallReturnHelperIsRewritten();
   ok &= testIndirectConservativeReturnShapeExcludesRdx();
@@ -7138,17 +7138,17 @@ int main() {
   ok &= testCallArgSlotSpansPlannedRangeSegments();
   ok &= testPartialWriteHelperNameSurvivesSignatureRewrite();
   ok &= testPartialReadHelperNameSurvivesSignatureRewrite();
-  ok &= testPartialDemandDoesNotPoisonRegisterStoreValues();
-  ok &= testPartialDemandKeepsDynamicShiftAmount();
-  ok &= testPartialDemandKeepsSameWidthMulOperand();
-  ok &= testPartialDemandKeepsSelectCondition();
+  ok &= testPartialBitsDoesNotPoisonRegisterStoreValues();
+  ok &= testPartialBitsKeepsDynamicShiftAmount();
+  ok &= testPartialBitsKeepsSameWidthMulOperand();
+  ok &= testPartialBitsKeepsSelectCondition();
   ok &= testPoisonRangeExtractBecomesAttributedUnknown();
   ok &= testPoisonAggregateBaseGetsFilledFields();
-  ok &= testPartialDemandKeepsDivRemOperand();
+  ok &= testPartialBitsKeepsDivRemOperand();
   ok &= testPartialZmmKeepHighDeadStoreIsRemoved();
   ok &= testPartialZmmNakedDeadStoreIsRemoved();
   ok &= testPartialZmmDisjointLaneChainDeadStoreIsRemoved();
-  ok &= testPartialDemandKeepsMemoryPointerRegisterAddress();
+  ok &= testPartialBitsKeepsMemoryPointerRegisterAddress();
   ok &= testFinalCleanupDropsDeadRegisterGlobalsAndSummaryMetadata();
   ok &= testFinalCleanupKeepsMetadataWhenRegisterAccessRemains();
   ok &= testFinalCleanupReplacesPoisonBranchCondition();

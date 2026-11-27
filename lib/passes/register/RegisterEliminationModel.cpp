@@ -120,13 +120,13 @@ llvm::Function *getOrInsertVarArgUnknownHelper(llvm::Module &module,
       module.getOrInsertFunction(name, functionType).getCallee());
 }
 
-void attachZeroDemandOperandMetadata(llvm::Instruction &instruction,
+void attachZeroDemandedBitsMetadata(llvm::Instruction &instruction,
                                      unsigned operandIndex,
                                      llvm::Value &original) {
   llvm::LLVMContext &context = instruction.getContext();
   std::vector<llvm::Metadata *> entries;
   if (llvm::MDNode *existing = instruction.getMetadata(
-          "notdec.register.summary_ssa.zero_demand_operand")) {
+          "notdec.register.summary_ssa.zero_demanded_bits")) {
     for (const llvm::MDOperand &operand : existing->operands()) {
       if (llvm::Metadata *metadata = operand.get()) {
         entries.push_back(metadata);
@@ -135,7 +135,7 @@ void attachZeroDemandOperandMetadata(llvm::Instruction &instruction,
   }
 
   // Poison cannot carry metadata.  Mark the user instruction instead so a
-  // demand-pruned operand can be traced without changing the operand type.
+  // zero-demanded operand can be traced without changing the operand type.
   std::vector<llvm::Metadata *> fields = {
       llvm::MDString::get(context, "operand=" + std::to_string(operandIndex)),
       llvm::MDString::get(context,
@@ -153,7 +153,7 @@ void attachZeroDemandOperandMetadata(llvm::Instruction &instruction,
   }
 
   entries.push_back(llvm::MDNode::get(context, fields));
-  instruction.setMetadata("notdec.register.summary_ssa.zero_demand_operand",
+  instruction.setMetadata("notdec.register.summary_ssa.zero_demanded_bits",
                           llvm::MDNode::get(context, entries));
 }
 
@@ -714,8 +714,8 @@ collectAbiFacts(const llvm::Module &module,
     }
   }
   // SysV 的 cspec 不写 x87 寄存器，但 long double 返回约定把结果留在 ST0
-  // （80 位）。手工把 ST0 补成浮点输出槽：根函数初始化 ExitDemand、内部函数
-  // 从调用方返回Demand 传播，最后经 floatSlotForDemand 变成 x86_fp80 返回槽。
+  // （80 位）。手工把 ST0 补成浮点输出槽：根函数初始化 LiveOut、内部函数
+  // 从调用方返回Demand 传播，最后经 floatSlotForLiveMask 变成 x86_fp80 返回槽。
   // ST1 只是窗口内部状态（pop 的中间值），不参与 ABI。
   for (const auto &[global, unit] : units) {
     (void)global;
@@ -762,20 +762,20 @@ summaryFactsByFunction(const NativeRegisterSummary &summary,
         return llvm::APInt(std::max<unsigned>(1, text.size() * 4), text, 16);
       };
       SummaryRegisterFact fact;
-      fact.ReadEntry = reg.ReadEntry;
-      fact.MayEntry = reg.MayEntry;
-      fact.MayNonEntry = reg.MayNonEntry;
-      fact.ExitDemand = reg.ExitDemand;
-      fact.ReadEntryMask = parseMask(reg.ReadEntryMaskHex);
-      fact.MayEntryMask = parseMask(reg.MayEntryMaskHex);
-      fact.MayNonEntryMask = parseMask(reg.MayNonEntryMaskHex);
-      fact.EntryDemandMask = parseMask(reg.EntryDemandMaskHex);
-      fact.ExitDemandMask = parseMask(reg.ExitDemandMaskHex);
+      fact.MayUseEntry = reg.MayUseEntry;
+      fact.MayBeEntry = reg.MayBeEntry;
+      fact.MayBeDefined = reg.MayBeDefined;
+      fact.LiveOut = reg.LiveOut;
+      fact.MayUseEntryMask = parseMask(reg.MayUseEntryMaskHex);
+      fact.MayBeEntryMask = parseMask(reg.MayBeEntryMaskHex);
+      fact.MayBeDefinedMask = parseMask(reg.MayBeDefinedMaskHex);
+      fact.LiveInMask = parseMask(reg.LiveInMaskHex);
+      fact.LiveOutMask = parseMask(reg.LiveOutMaskHex);
       fact.ReturnEntryMask = parseMask(reg.ReturnEntryMaskHex);
       if (fact.ReturnEntryMask.getBitWidth() == 0) {
         // 旧 summary 没有这个字段：按定义补算一次（Arch2.md 第 13 节）。
         fact.ReturnEntryMask = intersectBitMasks(
-            {fact.ExitDemandMask, fact.MayEntryMask, fact.MayNonEntryMask});
+            {fact.LiveOutMask, fact.MayBeEntryMask, fact.MayBeDefinedMask});
       }
       facts.Registers.emplace(reg.Name, std::move(fact));
     }

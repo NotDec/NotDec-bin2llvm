@@ -25,9 +25,9 @@ NativeRegisterSummary Analyzer::run() {
     if (Options.CollectExternalCallsiteEvidence) {
       collectExternalCallsiteEvidence();
     }
-    if (Options.RunTopDownDemand) {
-      // 可观察性分析：先算出"入口值有没有人真正观察"，再跑 demand。
-      // 目前只打印（阶段 1），还没有用它裁剪 ReadEntry；诊断输出跟
+    if (Options.RunTopDownLiveness) {
+      // 可观察性分析：先算出"入口值有没有人真正观察"，再跑活跃性。
+      // 目前只打印（阶段 1），还没有用它裁剪 MayUseEntry；诊断输出跟
       // Options.PrintSummary（--register-ssa-summary）走，普通运行保持安静。
       computeUsedInputs();
       if (Options.PrintSummary) {
@@ -36,8 +36,8 @@ NativeRegisterSummary Analyzer::run() {
       if (Options.NarrowPartialAccesses) {
         // 第一遍：带值层的两层定点，收集"读只要 N 位 / 写只有 N 位被观察"
         // （WidthPlans），生成到 IR 后重算前向 summary。
-        UseValueDemandLayer = true;
-        runTopDownDemand();
+        UseDemandedBitsLayer = true;
+        runTopDownLiveness();
         if (const char *dumpPath = ::getenv("NOTDEC_DUMP_PRE_NARROW")) {
           std::error_code ec;
           llvm::raw_fd_ostream out(dumpPath, ec);
@@ -58,23 +58,23 @@ NativeRegisterSummary Analyzer::run() {
             llvm::errs() << "register partial width narrowing: rewrites="
                          << narrowed << '\n';
           }
-          Demands.clear();
-          DemandEdges.clear();
+          Liveness.clear();
+          LivenessEdges.clear();
           runBottomUp();
         }
-        // 最后一遍 demand 只走寄存器层：宽度已经是 IR 的事实，不再需要值层
+        // 最后一遍活跃性只走寄存器层：宽度已经是 IR 的事实，不再需要值层
         // 的"读需要多少位" 初始观察值逻辑。
-        UseValueDemandLayer = false;
-        Demands.clear();
-        DemandEdges.clear();
-        runTopDownDemand();
+        UseDemandedBitsLayer = false;
+        Liveness.clear();
+        LivenessEdges.clear();
+        runTopDownLiveness();
       } else {
-        runTopDownDemand();
+        runTopDownLiveness();
       }
-      DemandOriginReports = computeDemandOrigins();
+      LivenessOriginReports = computeLivenessOrigins();
       if (Options.PrintSummary) {
         reportWriteObservations();
-        reportDemandOrigins();
+        reportLivenessOrigins();
       }
     }
     if (Options.AttachMetadata) {
@@ -272,21 +272,21 @@ FunctionFlow Analyzer::solveFunction(llvm::Function &function) {
       const State &out = flow.Out[&block];
       if (out.EndsInNoReturn) {
         sawNoReturnExit = true;
-        joinReadEntryOnly(noReturnReads, out);
+        joinMayUseEntryOnly(noReturnReads, out);
       }
     }
     if (exits.Reachable) {
       flow.Effect.Registers = std::move(exits.Cells);
       for (const auto &[global, cell] : noReturnReads) {
-        if (cell.ReadEntry.getBitWidth() == 0 || cell.ReadEntry.isZero()) {
+        if (cell.MayUseEntry.getBitWidth() == 0 || cell.MayUseEntry.isZero()) {
           continue;
         }
         auto [it, inserted] =
             flow.Effect.Registers.try_emplace(global, defaultCell(global));
         if (inserted) {
-          it->second.ReadEntry = cell.ReadEntry;
+          it->second.MayUseEntry = cell.MayUseEntry;
         } else {
-          it->second.ReadEntry |= cell.ReadEntry;
+          it->second.MayUseEntry |= cell.MayUseEntry;
         }
       }
     } else if (sawNoReturnExit) {
@@ -385,6 +385,6 @@ bool Analyzer::registerValuePendingAtCall(const llvm::GlobalVariable &global,
     return true;
   }
 
-const FunctionDemand Analyzer::EmptyDemand = {};
+const FunctionLiveness Analyzer::EmptyLiveness = {};
 
 } // namespace notdec::bin2llvm

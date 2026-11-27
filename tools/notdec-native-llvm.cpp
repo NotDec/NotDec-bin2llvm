@@ -98,7 +98,7 @@ struct CliOptions {
   bool SkipRuntimeFunctions = false;
   // 独立只读模式：不跑 pipeline，只审计输入 .ll/.bc 里的残留寄存器读。
   bool RegisterReadAudit = false;
-  // 只读：打印 demand 闭包（kept params/returns、useful 值统计）。
+  // 只读：打印 使用闭包（kept params/returns、useful 值统计）。
   bool InterfaceClosure = false;
   // 在 IR 输入上直接跑闭包 + 函数体重建，输出到 -o（调试/迭代用）。
   bool MaterializeInterfaces = false;
@@ -145,7 +145,7 @@ void printUsage(const char *argv0) {
                "standalone modes:\n"
                "  --list-stages              print the stage registry as JSON\n"
                "  --register-read-audit      audit residual register reads in an IR input (read-only)\n"
-               "  --interface-closure        print the demand closure (kept params/returns, read-only)\n"
+               "  --interface-closure        print the use closure (kept params/returns, read-only)\n"
                "  --materialize-interfaces   run closure+materialization on an IR input (debug)\n"
                "  --register-read-trace FN:VAL  print one read's provenance chain\n"
                "  --print-config [<path>]    print the effective pipeline "

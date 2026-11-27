@@ -44,9 +44,9 @@
    - 变参函数的返回字段永远不裁（`applyNativeInterfacePruning` 见到 `isVarArg()` 直接跳过，
      `InterfacePruning.cpp:1134`），例如 `FUN_2a21b0` 的 8 个返回字段只有 1 个被用过一次；
    - 尾跳转 dispatcher 被建模成“返回整个寄存器状态”，返回字段只被少量调用点读、其余全是自环；
-   - post-call 读的 `ExitDemand` 在重写后已经没有任何使用者，但返回槽还在。
+   - post-call 读的 `LiveOut` 在重写后已经没有任何使用者，但返回槽还在。
 4. 跨函数链本身不长：均值 3.2 个函数、中位数 2、最长 39；真正难找的是**链上的透传帧**
-   （Demand 图里 R9 有 840/1263 个函数是纯透传）。所以打印必须做两件事：**给出终点（真 sink 或
+   （活跃性图里 R9 有 840/1263 个函数是纯透传）。所以打印必须做两件事：**给出终点（真 sink 或
    无观察者）**，并**折叠透传帧**。
 5. 例子 `FUN_2a9cf0` 是“原始汇编里不存在”的典型：二进制只 `mov 0x70(%rax),%rax`，IR 返回
    `{RAX,RCX,RDX,R8,R9}` 五个字段；R9 字段的链是
@@ -106,8 +106,8 @@ verify ok），审计工具为 `scripts/native-register-read-provenance.py`。
 - **无观察者读：798 条（14.9%）**：entry 225 + post_call 441 + range_entry 132。
 - **只通向内部变参的读：3,814 条（71%）**。
 - 链上函数数：均值 3.2、中位数 2、最长 39。
-- 对照 Demand 图的透传比例（同一次运行）：R9 `nodes=1263 pass_through=840`、R8 `510/284`、
-  RCX `136/36`、RDX `384/31`。即“读的链”与“Demand 的链”是同一批透传帧。
+- 对照活跃性图的透传比例（同一次运行）：R9 `nodes=1263 pass_through=840`、R8 `510/284`、
+  RCX `136/36`、RDX `384/31`。即“读的链”与“活跃性的链”是同一批透传帧。
 
 ## 3. 代表用例（全部核对过原始汇编）
 
@@ -266,7 +266,7 @@ IR 返回 `{RCX, RDX[8:32], RSI, RDI, R8, R9, R10, R11}`；入口读 R8/R9/R10/R
 | 1 | 内部变参调用点固定补满 ABI 整型实参寄存器 | `appendAbiVarArgSlots` `FunctionBuilderSignature.cpp:462` + `callParamSlots:541` | 3,814 读（71%） |
 | 2 | 未知外部实参重写：按证据推断 vararg 原型，把调用点寄存器状态生成实参 | `inferExternalCallShapes` `RegisterExternalShapes.cpp:549`、`localDefinitionPrefix:203`、`RegisterSignatureRewrite.cpp` 实参绑定 | `get_func` 103 读 |
 | 3 | 返回槽只能由 clobber 支撑时落成 post-call 读 | `returnBindingBareReadHelper` `FunctionBuilderSignature.cpp:1377` | 441 条无观察者 post-call 读 |
-| 4 | 入口 MayEntry 透传位并进返回槽（Arch2 §8 的 `ReturnEntryMask`） | `RegisterSignatureSlots.cpp` `shapeForInternalFunction` | entry 读 225 条无观察者 |
+| 4 | 入口 MayBeEntry 透传位并进返回槽（Arch2 §8 的 `ReturnEntryMask`） | `RegisterSignatureSlots.cpp` `shapeForInternalFunction` | entry 读 225 条无观察者 |
 | 5 | 尾跳转 dispatcher 建模成“返回整个寄存器状态” | 间接调用 + `addConservativeUnknownReturnSlots` | `FUN_dfd90` 等 7 字段返回 |
 | 6 | 变参函数返回字段不裁 | `InterfacePruning.cpp:1134` | `FUN_2a21b0` 7 个死字段 |
 | 7 | 占位 metadata 缺 `bit_width`，兑现函数跳过 | `RegisterSignatureRewrite.cpp:1630` + `NativeRegisterFinalCleanup.cpp:214` | 241 占位（166 被用） |
@@ -395,7 +395,7 @@ FUN_2a9cf0:%R9.return_read field=None
   - `latent_clobber_reads`（残留占位，被使用的）
   - `unobserved_register_reads`
   - `register_read_sinks{vararg, external, indirect, store, control, load_addr, no_direct_caller}`
-  - `pass_through_frames{REG: carried/total}`（来自 Demand 图，复用现有统计）
+  - `pass_through_frames{REG: carried/total}`（来自活跃性图，复用现有统计）
 - **不改 IR**：本阶段只报告，不删任何东西；删除另立实验（§6）。
 
 ### 5.5 性能
@@ -406,15 +406,15 @@ FUN_2a9cf0:%R9.return_read field=None
 - 若担心最坏情况（dispatcher 全连通），给节点预算（如 2M 节点）并在超预算时降级为
   “budget_exceeded” 计数，不阻塞 pipeline。
 
-### 5.6 与 Demand summary 的关系
+### 5.6 与活跃性 summary 的关系
 
-现有 `Native register demand: REG nodes=… pass_through=… sources=…` 回答的是“谁在要这个寄存器”
+现有 `Native register liveness: REG nodes=… pass_through=… sources=…` 回答的是“谁在要这个寄存器”
 （caller → callee 的需求传播）；本审计回答的是“这条读的值最后被谁真正消费”（read → sink）。
 两者应共用同一套“透传帧”口径，避免出现两个数对不上：
 
-- Demand 的 `sources` = 没有入边的函数（本地读/ABI 初始值）；
+- 活跃性的 `sources` = 没有入边的函数（本地读/ABI 初始值）；
 - Read audit 的 `observed` = 到达真 sink 的读；
-- 同一个 callee（如 `FUN_4f650`）在 Demand 图里是 sink（变参实参），在 read audit 里也是 sink，
+- 同一个 callee（如 `FUN_4f650`）在活跃性图里是 sink（变参实参），在 read audit 里也是 sink，
   但它的上游读是否“有源头”要看它自己的 va_arg 边界，而不是继续往里追。
 
 ### 5.7 C++ 接口草案
@@ -482,7 +482,7 @@ llvm::DenseMap<ReadNode, llvm::SmallVector<ReadRoot, 4>> Roots;
    - 或至少用“调用点本地定义前缀”（与外部 vararg 同一证据规则）收窄，透传/残值槽不补。
    必须单独实验 + fortune 回归，不能和别的改动混在一起。
 5. **未知外部固定点**（待验证）：`FUN_fb2e0` 的 `read_entry_mask` 是六个寄存器全 1，而函数体只
-   用了 RDI/RSI。需要确认是“调用点实参表 → ReadEntry”还是“ReadEntry → 实参表”在先；如果是
+   用了 RDI/RSI。需要确认是“调用点实参表 → MayUseEntry”还是“MayUseEntry → 实参表”在先；如果是
    固定点，把实参表限定在第一遍证据（不随第二遍形参扩张）即可断环。
 6. **无观察者读删除**：在 audit 稳定后，做 channel 级 DAE（删返回字段/形参 → DCE → 再 audit），
    迭代到定点；不要用 value-level DCE 硬删（会留下空壳调用）。

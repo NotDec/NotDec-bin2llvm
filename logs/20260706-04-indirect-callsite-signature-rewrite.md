@@ -74,14 +74,14 @@ external/NotDec-bin2llvm/build/bin/notdec-native-llvm \
 
 ## Direct external return-only 补充修复
 
-`wrk` 暴露了另一类相近问题：有些 direct external call 没有参数证据，只有后续对返回寄存器 range 的 demand。旧逻辑只重写 `CallArgs` 里出现过的 callsite，所以这类调用会先生成 `summary_return` helper，后续 signature rewrite 又不会把 call 改成真正返回值。
+`wrk` 暴露了另一类相近问题：有些 direct external call 没有参数证据，只有后续对返回寄存器 range 的活跃性。旧逻辑只重写 `CallArgs` 里出现过的 callsite，所以这类调用会先生成 `summary_return` helper，后续 signature rewrite 又不会把 call 改成真正返回值。
 
 本次只补这个整数返回路径，不处理 `wrk` 里剩余的 x87 `ST*` 和 `ZMM0` partial read/write。
 
 ### 修改
 
 - `lib/passes/summary/NativeRegisterSummarySSA.cpp:1271` 新增 `integerReturnSlotForUnit()`，优先按 ABI output slot 保留返回寄存器的 offset/size。
-- `lib/passes/summary/NativeRegisterSummarySSA.cpp:1421` 修改 `addDemandedExternalReturns()`，即使 external callee 初始没有 shape，也会为有返回 demand 的 call 建 shape。
+- `lib/passes/summary/NativeRegisterSummarySSA.cpp:1421` 修改 `addLiveExternalReturns()`，即使 external callee 初始没有 shape，也会为有返回活跃性的 call 建 shape。
 - `lib/passes/summary/NativeRegisterSummarySSA.cpp:1706` 补 `extractReturnRange()` 前置声明，供 cleanup 阶段复用已重写 call 的返回值。
 - `lib/passes/summary/NativeRegisterSummarySSA.cpp:4134` 修改 `callEffect()`，post-signature cleanup 遇到已重写 call 时，如果签名说明该寄存器是返回值，就继续按 `ReturnValue` 处理。
 - `lib/passes/summary/NativeRegisterSummarySSA.cpp:4457` 修改 `callRangeValue()`，已重写 call 的 return range 直接从 call 结果拆，不再重新生成 `summary_return` helper。
@@ -126,5 +126,5 @@ external/NotDec-bin2llvm/build/bin/notdec-native-llvm \
 ### 评价
 
 - 实现效果：4/5。整数寄存器和 summary helper 已清零，direct external return-only 场景补上了；浮点和 SIMD 残留仍需单独分析。
-- 复杂度：2/5。没有改主数据流，只把返回 demand 纳入已有签名重写和 cleanup 路径。
+- 复杂度：2/5。没有改主数据流，只把返回活跃性纳入已有签名重写和 cleanup 路径。
 - 维护成本：2/5。逻辑仍集中在 signature rewrite 层，后续如果扩展浮点返回，可以沿用同一入口。

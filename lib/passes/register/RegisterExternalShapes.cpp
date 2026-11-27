@@ -757,7 +757,7 @@ NativeExternalCallsiteShapeMap inferExternalCallShapes(
     prototype.VarArg = inferredVarArg;
     prototype.MaxArgs = inferredVarArg ? maxArity : 0;
     // The first pass only infers input arity.  Do not cap unknown external
-    // returns to the built-in one-register default; later demand decides them.
+    // returns to the built-in one-register default; later liveness decides them.
     prototype.MaxReturnRegisters = std::numeric_limits<unsigned>::max();
     // Prefer the callsite that reaches maxArity with the most float
     // arguments: typed params let the rewrite bind them to XMM slots instead
@@ -923,12 +923,12 @@ void addConservativeUnknownReturnSlots(
       break;
     }
     const bool isFirstInt = firstInt != nullptr && name == firstInt->UnitName;
-    const bool demanded =
+    const bool needed =
         isFirstInt ? ((oldReturnType != nullptr &&
                        !oldReturnType->isVoidTy()) ||
                       hasLiveReadEvidence(name))
                    : hasLiveReadEvidence(name);
-    if (!demanded) {
+    if (!needed) {
       continue;
     }
     if (const RegisterUnit *unit = unitByName(units, name)) {
@@ -1123,7 +1123,7 @@ void propagateForwarderReturns(
   }
 }
 
-void addDemandedExternalReturns(
+void addLiveExternalReturns(
     llvm::Module &module, SignatureRewriteState &state,
     const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
     const AbiFacts &abi, const NativeExternalPrototypeMap &prototypes) {

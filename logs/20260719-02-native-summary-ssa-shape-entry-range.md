@@ -2,16 +2,16 @@
 
 ## 背景
 
-fortune 里 `FUN_3470` 已经被 rewrite 成 6 个参数，但函数体入口的 `RSI/RDX/RCX/R8/R9` range 仍被生成成 `notdec.unknown.*`。这不是调用点没传参数，而是 SummarySSA 在旧函数体里读入口 range 时只看 summary facts 的 `MayEntry`，没有看已经确定的函数 shape。
+fortune 里 `FUN_3470` 已经被 rewrite 成 6 个参数，但函数体入口的 `RSI/RDX/RCX/R8/R9` range 仍被生成成 `notdec.unknown.*`。这不是调用点没传参数，而是 SummarySSA 在旧函数体里读入口 range 时只看 summary facts 的 `MayBeEntry`，没有看已经确定的函数 shape。
 
-当函数先读取入口寄存器、后面又覆盖同一个寄存器时，summary facts 可以出现 `ReadEntry=true` 但 exit `MayEntry=false`。shape 会据此把寄存器加入参数；但 range SSA 入口读取又因为 `MayEntry=false` 拒绝生成 entry range，后续 `allowUnknownSegments` 会把缺段补成 unknown。
+当函数先读取入口寄存器、后面又覆盖同一个寄存器时，summary facts 可以出现 `MayUseEntry=true` 但 exit `MayBeEntry=false`。shape 会据此把寄存器加入参数；但 range SSA 入口读取又因为 `MayBeEntry=false` 拒绝生成 entry range，后续 `allowUnknownSegments` 会把缺段补成 unknown。
 
 ## 实现
 
 - `lib/passes/summary/NativeRegisterSummarySSA.cpp:5064`
   - 增加 `shapeParamCoversRange()`，判断当前函数已确定的 shape 参数是否覆盖某个 register range。
 - `lib/passes/summary/NativeRegisterSummarySSA.cpp:5081`
-  - `rangeMayComeFromEntry()` 优先接受 shape 参数覆盖的 range，再回退到 summary facts 的 `MayEntry`。
+  - `rangeMayComeFromEntry()` 优先接受 shape 参数覆盖的 range，再回退到 summary facts 的 `MayBeEntry`。
 - `tests/native_register_summary_ssa_test.cpp:4236`
   - 增加 `testInternalSignatureShapeParamKeepsOverwrittenEntryRange()`：函数读取 RDI 低 32 位后覆盖 RDI，仍应 rewrite 成 i32 参数，不能留下 partial read 或 unknown。
 - `tests/native_register_summary_ssa_test.cpp:7586`

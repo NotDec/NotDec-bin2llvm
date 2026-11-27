@@ -206,7 +206,7 @@ Ghidra 对 segment base / TLS 不是把 `FS_OFFSET` 当普通参数寄存器消�
 风险：
 
 - flags 也可能被后续条件跳转读取，不能全局按“call 前 flags”删除。
-- 需要用现有 backward demand 或局部 use 检查，只删到下一个真实 flags observer 之前没有被读的 store。
+- 需要用现有 backward 活跃性或局部 use 检查，只删到下一个真实 flags observer 之前没有被读的 store。
 
 # 目标
 
@@ -250,7 +250,7 @@ Ghidra 对 segment base / TLS 不是把 `FS_OFFSET` 当普通参数寄存器消�
 - 在 `runNativeRegisterSummarySSA()` 里找插入点。优先放在 `runNativeStackFrameRewrite(module)` 之后、`runNativeRegisterSummary(module, summaryOptions)` 之前：
   - stack/frame 访问已经过一轮规整。
   - `FS_OFFSET` 还没有被 summary SSA 改成 entry load / phi，模式更直接。
-  - canary 分支不会继续污染后面的 register demand 和 signature rewrite。
+  - canary 分支不会继续污染后面的 register 活跃性和 signature rewrite。
 - 暂不放到更晚的位置。晚于 summary SSA 后，`FS_OFFSET` 可能已经变成 entry load / phi，CFG 和 PHI 也更容易被 canary fail path 污染，matcher 会复杂很多。
 - 如果早期位置覆盖不了某些 wrk 形状，再补一个晚期 cleanup，但第一版先避免支持两套 matcher。
 - matcher 只处理能证明的 stack protector epilogue：
@@ -297,7 +297,7 @@ Ghidra 对 segment base / TLS 不是把 `FS_OFFSET` 当普通参数寄存器消�
 
 路线：
 
-- 复用现有 dead store / partial demand 思路，只针对 flags register。
+- 复用现有 dead store / partial bits 思路，只针对 flags register。
 - 规则要保守：store 后到下一个可能读 flags 的指令之间，如果只有 call 或普通不读 flags 的操作，且该 flags 值不进入内存或返回，就删除。
 - 第一版只覆盖 `OF`，或者按 flags 集合 `CF/PF/AF/ZF/SF/OF` 做同一套逻辑，但测试必须覆盖“后续 branch 读取 flags 时不能删”。
 
@@ -312,7 +312,7 @@ Ghidra 对 segment base / TLS 不是把 `FS_OFFSET` 当普通参数寄存器消�
 风险：
 
 - flags 在 lifted IR 里可能通过 load 后参与 select/branch，不一定直接接 branch。
-- 不能把所有 intrinsic 前 flags store 都删，先按 demand 证明。
+- 不能把所有 intrinsic 前 flags store 都删，先按活跃性证明。
 
 ## 阶段 3：x87 ST 残留分类和最小模型
 

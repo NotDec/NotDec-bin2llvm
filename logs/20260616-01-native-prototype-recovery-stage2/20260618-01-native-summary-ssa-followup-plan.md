@@ -10,7 +10,7 @@
 
 1. `NativeRegisterSummary`：
    - 做 bottom-up register effect summary。
-   - 做 top-down demanded return 分析。
+   - 做 top-down 活跃返回 分析。
 
 2. `NativeRegisterSummarySSA`：
    - 基于 summary 做新的 register SSA。
@@ -197,12 +197,12 @@ notdec.register.summary_ssa.phi
 
 - 参数改写只需要把 call 前 register value 搬到 operand，风险较低。
 - 返回值改写需要处理 call 后 register load、helper value、可能的多返回候选。
-- 当前 top-down demand 还需要更多真实样例确认。
+- 当前 top-down 活跃性还需要更多真实样例确认。
 
 建议顺序：
 
 1. 先审计 `notdec.register.summary_return.*` helper 在真实 IR 里的使用。
-2. 确认 demanded return 能减少误报的返回寄存器。
+2. 确认 活跃返回 能减少误报的返回寄存器。
 3. 再决定是否把 external call 的返回值改成真实 LLVM call result。
 
 第一版只考虑 ABI 主返回寄存器，例如 x86-64 SysV 的 `RAX`。
@@ -228,7 +228,7 @@ internal function signature 改写比 external call 更晚做。
 
 ```text
 bottom-up readEntry -> internal 参数候选
-top-down exitDemand -> internal 返回值候选
+top-down liveOut -> internal 返回值候选
 SummarySSA value binding -> callsite operand
 ```
 
@@ -248,7 +248,7 @@ SummarySSA value binding -> callsite operand
 3. SummarySSA 输出更完整的 call-arg binding。
 4. 跨 basic block 参数进入 call operand，但先不跨 block 删除 store。
 5. metadata 清理开关。
-6. demanded return 审计。
+6. 活跃返回 审计。
 7. external return rewrite。
 8. internal function signature rewrite 另开计划。
 
@@ -5623,7 +5623,7 @@ memcached native 链路暴露了一个 summary-SSA 自身问题：外部调用�
   - signature rewrite 阶段改为先计算类型兼容 replacement，再替换旧 uses。
 - `tests/native_register_summary_ssa_test.cpp:1011-1090`
   - 新增 `testMismatchedDirectCallUseUsesReturnExtract`。
-  - 构造 `strlen` 固定参数外部调用，同时让 RAX/RBX 成为 demanded returns，并保留旧 call 返回值的直接 use，验证新 call 返回 struct 后旧 use 走 `extractvalue`。
+  - 构造 `strlen` 固定参数外部调用，同时让 RAX/RBX 成为 活跃返回s，并保留旧 call 返回值的直接 use，验证新 call 返回 struct 后旧 use 走 `extractvalue`。
 - `tests/native_register_summary_ssa_test.cpp:1692`
   - 接入新增回归测试。
 
@@ -6154,9 +6154,9 @@ lighttpd helper `/usr/sbin/lighttpd-angel` 当前 native 链路可以快速跑�
 - `lib/passes/summary/NativeRegisterSummarySSA.cpp:91-95`
   - `KnownExternalPrototype` 增加 `MaxReturnRegisters`，默认值为 `1`。
 - `lib/passes/summary/NativeRegisterSummarySSA.cpp:1089-1115`
-  - `addDemandedExternalReturns()` 对 known external 限制最多接受 `MaxReturnRegisters` 个 ABI 返回寄存器。
+  - `addLiveExternalReturns()` 对 known external 限制最多接受 `MaxReturnRegisters` 个 ABI 返回寄存器。
   - `NoReturn` 仍按 0 个返回寄存器处理。
-  - 未知 external 不设置限制，继续允许按实际 demand 扩张多返回。
+  - 未知 external 不设置限制，继续允许按实际活跃性扩张多返回。
 - `tests/native_register_summary_ssa_test.cpp:1188-1213`
   - 把多返回 direct-use 回归用例从 `strlen` 改为 `unknown_external`，避免和 known external 的新限制冲突。
 - `tests/native_register_summary_ssa_test.cpp:1234-1300`

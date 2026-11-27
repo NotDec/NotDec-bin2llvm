@@ -29,27 +29,27 @@ rewriteSignatureShapes、cleanup iteration、post-rewrite instcombine 之后各�
 
    ```llvm
    %RAX.partial_range.covered = call i32 @notdec.reg.extract.i64.i32(i64 %1, i64 0)
-   %2 = lshr i32 %RAX.partial_range.covered, poison, !notdec.register.summary_ssa.zero_demand_operand !201
+   %2 = lshr i32 %RAX.partial_range.covered, poison, !notdec.register.summary_ssa.zero_demanded_bits !201
    ```
 
-   即 `lshr` 的**移位量被 partial demand 换成了 poison**（原始形态是
+   即 `lshr` 的**移位量被 partial bits 换成了 poison**（原始形态是
    `%unique_32880_4 = and i32 %EDX, 31`）。`br i1 poison` 允许 InstCombine/SimplifyCFG
    任选分支，于是另一条分支上的 `zcalloc`/`memcpy` 整块被当不可达删除。
 
 # 根因
 
-`lib/passes/summary/NativeRegisterSummarySSA.cpp` 的 `computePartialDemands()`
-worklist 里，`Shl`/`LShr` 在**移位量不是常量**时只给操作数 0 入队 demand，完全没给
-移位量本身入队；`AShr` 更是任何情况都不动操作数 1。于是移位量 demand 为 0，
-`rewriteUndemandedRegisterStoreOperands()` 把它整块替换成 poison
-（该函数只对"整个操作数 demand 为 0"下毒），结果变 poison，分支被折叠。
+`lib/passes/summary/NativeRegisterSummarySSA.cpp` 的 `computeDemandedBitMap()`
+worklist 里，`Shl`/`LShr` 在**移位量不是常量**时只给操作数 0 入队活跃性，完全没给
+移位量本身入队；`AShr` 更是任何情况都不动操作数 1。于是移位量活跃性为 0，
+`rewriteZeroDemandedStoreOperands()` 把它整块替换成 poison
+（该函数只对"整个操作数活跃性为 0"下毒），结果变 poison，分支被折叠。
 
 对动态移位量本来就没有逐位映射：任何源位都可能被移到 demanded 位置，移位量本身也
-完全参与结果。两者都必须保持全量 demand。
+完全参与结果。两者都必须保持全量活跃性。
 
 # 目标
 
-1. 动态移位量的两个操作数保持全量 demand，不再被替换成 poison。
+1. 动态移位量的两个操作数保持全量活跃性，不再被替换成 poison。
 2. wrk：`FUN_a800` 恢复 `zcalloc`/`memcpy` 与 4 块结构；`notdec.unknown` 数量只减不增；
    warning TSV / residue / define 数 / promotion 计数不劣化。
 3. fortune、ctest 不变；性能不退化。
@@ -57,30 +57,30 @@ worklist 里，`Shl`/`LShr` 在**移位量不是常量**时只给操作数 0 入
 
 # 不做什么
 
-- 不改 partial demand 的整体模型，不动 `AShr`（常量移位）与 `Select` 条件的既有行为。
+- 不改 partial bits 的整体模型，不动 `AShr`（常量移位）与 `Select` 条件的既有行为。
 - 不动 `notdec.unknown` 的表示形式（freeze 方案已在 07 号 log 中否掉）。
 - 不做通用 range/bit 值域分析。
 
 # 设计（最小修改）
 
-`computePartialDemands()` 的 worklist switch 中，把 `Shl`/`LShr`/`AShr` 合并处理：
+`computeDemandedBitMap()` 的 worklist switch 中，把 `Shl`/`LShr`/`AShr` 合并处理：
 
 - 移位量不是 `ConstantInt`：对操作数 0 和操作数 1 都入队 `fullMaskFor(...)`；
-- 移位量是常量：`Shl` 走 `shlSourceDemand`、`LShr` 走 `lshrSourceDemand`（原逻辑），
-  `AShr` 保持原来的 `enqueue(操作数 0, inputDemand)` 不收紧。
+- 移位量是常量：`Shl` 走 `shlSourceBits`、`LShr` 走 `lshrSourceBits`（原逻辑），
+  `AShr` 保持原来的 `enqueue(操作数 0, inputBits)` 不收紧。
 
 判断标准：修复后 `FUN_a800` 的分支保持活值；反向验证（临时回退修复）时新测试必须
 失败。
 
 # 实现记录
 
-- `lib/passes/summary/NativeRegisterSummarySSA.cpp`（`FunctionBuilder::computePartialDemands`
+- `lib/passes/summary/NativeRegisterSummarySSA.cpp`（`FunctionBuilder::computeDemandedBitMap`
   的 worklist switch）：`Shl`/`LShr`/`AShr` 三个 case 合并；动态移位量分支新增
   `enqueue(inst->getOperand(0), fullMaskFor(...))` 与
   `enqueue(inst->getOperand(1), fullMaskFor(...))`；常量分支按 opcode 分派到
-  `shlSourceDemand`/`lshrSourceDemand`/`inputDemand`。
+  `shlSourceBits`/`lshrSourceBits`/`inputBits`。
 - `tests/native_register_summary_ssa_test.cpp`：新增
-  `testPartialDemandKeepsDynamicShiftAmount()`，在 `main()` 里注册。测试构造
+  `testPartialBitsKeepsDynamicShiftAmount()`，在 `main()` 里注册。测试构造
   `RDX = ABI 输入`、`%amount = and RDX, 31`、`%shifted = lshr RDX, %amount`、
   `%bit = and %shifted, 1`、`icmp`、`store %shifted, ptr @RDX`、条件分支
   （taken 分支调一个外部函数，避免 SimplifyCFG 把分支和条件一起折掉），断言

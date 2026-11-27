@@ -237,7 +237,7 @@ RAX  = RAX[0:64]
 - `partial_read` / `partial_write` helper 的访问范围。
 - ABI input/output slot。
 - ABI killed / unaffected register。
-- summary facts 里的 `EntryDemandMask` / `ExitDemandMask` 连续区间。
+- summary facts 里的 `LiveInMask` / `LiveOutMask` 连续区间。
 
 规划后，`plannedRangesCovering(global, offset, width)` 必须能用若干相邻 segment 完整覆盖
 一次访问。覆盖不了时返回空，调用方不能静默退回 whole-register SSA。
@@ -506,7 +506,7 @@ extract 对应 range。
 - partial write 只 kill 写到的 ranges，没写到的 ranges 保持 live。
 - call return/clobber kill 受影响 ranges。
 - call read 按 ABI/signature 让输入 ranges 变 live。
-- function exit 用 summary 的 `ExitDemandMask` 只加入实际 demanded ranges。
+- function exit 用 summary 的 `LiveOutMask` 只加入实际 demanded ranges。
 
 这和 SSA 主路径配套：低位需求不会再自动扩散成整个 register live。
 

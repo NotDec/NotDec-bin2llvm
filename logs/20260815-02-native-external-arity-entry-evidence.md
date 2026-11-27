@@ -21,7 +21,7 @@ wrapper 函数把入口参数（通常是 lua_State* L）直接透传给外部�
   （wrapper 透传 handle 参数），local 之后的 entry 是入口残留直接截断；没有任何 local 时返回 0
   （纯 entry 是"入口寄存器没被用过"，不是参数证据）。规则：
   `arity = 开头连续 entry 数 + 后续连续 local 数`。
-- `addExitLiveRegisters`（:4881）：修复 APInt 断言崩溃——`ExitDemandMask & MayNonEntryMask`
+- `addExitLiveRegisters`（:4881）：修复 APInt 断言崩溃——`LiveOutMask & MayBeDefinedMask`
   宽度可能不一致（hex 文本前导零丢失），统一按寄存器宽度 `zextOrTrunc` 后再求交集。
   该 bug 由 entry 修复改变部分函数签名后触发，属于 bit-range 改动（20260815-01）的潜伏问题。
 

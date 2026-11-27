@@ -68,7 +68,7 @@ long double 放不进 XMM pentry 后，会回退到通用栈 pentry，并按类�
   `typedParamSlot()` 选择栈 pentry；`:1708` 的 `typedReturnSlot()` 只选择
   ST0；`:6183` 的 `readStackSlotValueBefore()` 支持等宽 `i80` 与
   `x86_fp80` bitcast。
-- 同文件 `addDemandedExternalReturns()`（`:2593`）把 `TypedReturn` 视为完整
+- 同文件 `addLiveExternalReturns()`（`:2593`）把 `TypedReturn` 视为完整
   可信返回形状，避免旧 i64 call evidence 再追加 RAX。
 - `lib/passes/summary/NativeRegisterSummary.cpp:2129` 的
   `callsiteStackSlot()` 和

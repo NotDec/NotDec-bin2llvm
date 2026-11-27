@@ -224,7 +224,7 @@ runNativeRegisterElimination(llvm::Module &module,
       buildExternalCallShapes(module, units, abi, externalPrototypes);
   baseSummaryOptions.UnknownExternalInputPolicy =
       NativeRegisterUnknownExternalInputPolicy::NoInputs;
-  baseSummaryOptions.RunTopDownDemand = false;
+  baseSummaryOptions.RunTopDownLiveness = false;
   baseSummaryOptions.CollectExternalCallsiteEvidence = true;
   baseSummaryOptions.ExternalEvidenceSlots =
       unknownExternalEvidenceSlots(abi, module);
@@ -234,7 +234,7 @@ runNativeRegisterElimination(llvm::Module &module,
       summaryFactsByFunction(baseRegisterSummary, module);
   // noreturn 闭包：先把已知 noreturn 调用的后继截断，再按"函数体里还有没有
   // 可达的 ret"结构判定新 noreturn，反复到不动点。必须在 final summary 之前
-  // 完成——否则 demand 会为"永远不会到达"的代码要求返回值，随后代码被截断，
+  // 完成——否则活跃性会为"永远不会到达"的代码要求返回值，随后代码被截断，
   // 那些返回槽就只剩 unknown（例如 __cxa_throw 包装函数的调用者）。
   std::set<llvm::Function *> structNoReturnFunctions;
   for (int round = 0; round < 8; ++round) {
@@ -269,7 +269,7 @@ runNativeRegisterElimination(llvm::Module &module,
 
   NativeRegisterSummaryOptions finalSummaryOptions = baseSummaryOptions;
   finalSummaryOptions.AttachMetadata = options.AttachMetadata;
-  finalSummaryOptions.RunTopDownDemand = true;
+  finalSummaryOptions.RunTopDownLiveness = true;
   finalSummaryOptions.NarrowPartialAccesses = options.NarrowPartialAccesses;
   finalSummaryOptions.NarrowPartialWriteValues = options.NarrowPartialWriteValues;
   finalSummaryOptions.NarrowDeclaredWriteWidth = options.NarrowDeclaredWriteWidth;
@@ -278,7 +278,7 @@ runNativeRegisterElimination(llvm::Module &module,
   finalSummaryOptions.ExternalCallsiteShapes = externalCallsiteShapes;
   finalSummaryOptions.CollectExternalCallsiteEvidence = false;
   finalSummaryOptions.ExternalEvidenceSlots.clear();
-  finalSummaryOptions.InitializeAllWrittenDemand = false;
+  finalSummaryOptions.InitializeAllWrittenLive = false;
   NativeRegisterSummary registerSummary =
       runNativeRegisterSummary(module, finalSummaryOptions);
   std::map<llvm::Function *, FunctionSummaryFacts> facts =
@@ -340,7 +340,7 @@ runNativeRegisterElimination(llvm::Module &module,
   if (options.EnableRewrite) {
     refineIndirectCallsiteParamShapes(signatureState);
     refineInternalStackParamShapes(signatureState);
-    addDemandedExternalReturns(module, signatureState, units, abi,
+    addLiveExternalReturns(module, signatureState, units, abi,
                                externalPrototypes);
     // 跳板（单 tail call + ret）的返回槽要落到目标声明上，否则跳板的 ret
     // 只能拿到目标的调用后占位 → unknown。
@@ -404,7 +404,7 @@ runNativeRegisterElimination(llvm::Module &module,
     // 重写会用 takeName 替换函数对象（createReplacementFunction），按旧函数
     // 指针组织的 facts 在清理遍查不到（rangeMayComeFromEntry 等走缺省回退）。
     // summary 内部按函数名记录，重写后按名字重新解析一次，清理遍才能用上
-    // 分析结果（比如 MayEntry=false 的寄存器不允许入口读）。
+    // 分析结果（比如 MayBeEntry=false 的寄存器不允许入口读）。
     std::map<llvm::Function *, FunctionSummaryFacts> cleanupFacts =
         summaryFactsByFunction(registerSummary, module);
     if (options.EnableResidueRemoval) {
@@ -538,9 +538,9 @@ void printNativeRegisterEliminationSummary(
      << summary.StackCanaryFailBlocksRemoved
      << " stack_canary_fail_functions_removed="
      << summary.StackCanaryFailFunctionsRemoved
-     << " partial_demand_candidates=" << summary.PartialDemandCandidates
-     << " partial_demand_matched=" << summary.PartialDemandMatched
-     << " partial_demand_rejected=" << summary.PartialDemandRejected
+     << " zero_demanded_candidates=" << summary.ZeroDemandedCandidates
+     << " zero_demanded_matched=" << summary.ZeroDemandedMatched
+     << " zero_demanded_rejected=" << summary.ZeroDemandedRejected
      << " range_registers_planned=" << summary.RangeRegistersPlanned
      << " range_segments_planned=" << summary.RangeSegmentsPlanned
      << " range_read_events=" << summary.RangeReadEvents
@@ -578,9 +578,9 @@ void printNativeRegisterEliminationSummary(
        << " functions_rewritten=" << function.FunctionsRewritten
        << " preserved_calls=" << function.PreservedCalls
        << " unknown_call_effects=" << function.UnknownCallEffects
-       << " partial_demand_candidates=" << function.PartialDemandCandidates
-       << " partial_demand_matched=" << function.PartialDemandMatched
-       << " partial_demand_rejected=" << function.PartialDemandRejected
+       << " zero_demanded_candidates=" << function.ZeroDemandedCandidates
+       << " zero_demanded_matched=" << function.ZeroDemandedMatched
+       << " zero_demanded_rejected=" << function.ZeroDemandedRejected
        << " range_registers_planned=" << function.RangeRegistersPlanned
        << " range_segments_planned=" << function.RangeSegmentsPlanned
        << " range_read_events=" << function.RangeReadEvents

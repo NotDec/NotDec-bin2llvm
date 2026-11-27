@@ -110,7 +110,7 @@ bool testPartialEntryMaskDoesNotCreateNarrowParam() {
   llvm::BasicBlock *entry = llvm::BasicBlock::Create(context, "entry", function);
   llvm::IRBuilder<> builder(entry);
   // 先无条件写低字节，再读 32 位：入口值只剩 bit 8..32 可能还活着，
-  // ReadEntryMask = 0xFFFFFF00（真正的"部分入口读"）。
+  // MayUseEntryMask = 0xFFFFFF00（真正的"部分入口读"）。
   builder.CreateCall(partialWrite, {r8, llvm::ConstantInt::get(i8Type, 7),
                                     llvm::ConstantInt::get(i64Type, 0)});
   llvm::Value *value =

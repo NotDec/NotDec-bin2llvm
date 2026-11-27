@@ -14,7 +14,7 @@
 
 当前 summary 链路已经做了两件事：
 
-- `NativeRegisterSummary` 计算每个函数对寄存器的 read/modify/preserve/return demand。
+- `NativeRegisterSummary` 计算每个函数对寄存器的 read/modify/preserve/return 活跃性。
 - `NativeRegisterSummarySSA` 根据 summary 构建寄存器 SSA，替换 register load，并清理一部分 register residue。
 
 之前单独写过一个 `NativeExternalCallSignatureRewrite`，只处理 external call 参数：
@@ -138,7 +138,7 @@ external 的真实 C 类型仍不恢复，参数类型用整数寄存器类型�
 
 ## 返回值规则
 
-返回值来自 top-down demand。
+返回值来自 top-down 活跃性。
 
 internal 函数：
 
@@ -160,7 +160,7 @@ internal 函数：
 external 函数：
 
 - 按 ABI 假设 output 寄存器都有值。
-- 仍然用 caller 侧实际 demand 判断用了多少返回寄存器。
+- 仍然用 caller 侧实际活跃性判断用了多少返回寄存器。
 - 多个返回寄存器同样用 struct 表达。
 
 callsite 重写后：
@@ -199,9 +199,9 @@ callee return 重写时，在每个 `ret void` 前读取对应返回寄存器的
 
 返回不统一：
 
-- 返回寄存器集合取所有 caller demand 的并集。
+- 返回寄存器集合取所有 caller 活跃性的并集。
 - 某个 callsite 不使用某个返回 slot，不生成 extract，或生成后交给 DCE。
-- 如果 callsite 原先存在某个 return helper，但统一 return shape 没有这个寄存器，说明 summary/demand 不一致，记录 warning；实现上优先保证 IR 可验证。
+- 如果 callsite 原先存在某个 return helper，但统一 return shape 没有这个寄存器，说明 summary/活跃性不一致，记录 warning；实现上优先保证 IR 可验证。
 
 这样不会出现同一个 `notdec_native_*` 在不同 callsite 变成多个 LLVM 函数类型。
 
@@ -311,7 +311,7 @@ define void @notdec_native_caller() {
 - skipped ABI input slot，例如只读 `RDX` 时生成 3 个参数。
 - 多返回寄存器，生成 struct return。
 - 同一 callee 多 callsite 参数数量不统一时按最大数量统一。
-- 同一 callee 多 callsite 返回 demand 不统一时按并集统一。
+- 同一 callee 多 callsite 返回活跃性不统一时按并集统一。
 - indirect call / address-taken internal function 按统一 FunctionType 创建 call。
 - tail call 保留 tail kind；不使用 `musttail`。
 
@@ -338,9 +338,9 @@ define void @notdec_native_caller() {
 - [NativeRegisterSummarySSA.cpp](/sn640/NotDec/external/NotDec-bin2llvm/lib/passes/summary/NativeRegisterSummarySSA.cpp:69)
   - 新增 `SignatureShape` / `SignatureRewriteState`。
   - internal 参数来自 callee `read_entry`，按 ABI 参数寄存器最大 index 决定参数数量。
-  - internal 返回值来自 `ExitDemand && MayNonEntry` 的 ABI output register。
+  - internal 返回值来自 `LiveOut && MayBeDefined` 的 ABI output register。
   - external 参数使用 known prototype；unknown external 先按 ABI 输入寄存器偏多处理。
-  - external 返回值按实际 `summary_return` helper demand 加入 shape。
+  - external 返回值按实际 `summary_return` helper 活跃性加入 shape。
 - [NativeRegisterSummarySSA.cpp](/sn640/NotDec/external/NotDec-bin2llvm/lib/passes/summary/NativeRegisterSummarySSA.cpp:1380)
   - 新建 replacement function，复制 attributes、metadata、comdat、calling convention。
   - internal function body 移到新函数，entry register load 替换成 LLVM argument。

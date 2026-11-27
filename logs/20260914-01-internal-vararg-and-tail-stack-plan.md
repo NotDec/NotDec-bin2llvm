@@ -15,7 +15,7 @@ char *aprintf(char **s, const char *fmt, ...);
 
 编译器 prologue 会把 GP 参数寄存器 `RDI..R9` 和条件性地把 `XMM0..XMM7` 保存到
 register save area。`NativeRegisterSummary` 看到这些入口值被读取，于是把
-`ReadEntry` 全部置位；`shapeForInternalFunction()` 又只根据 `ReadEntry`
+`MayUseEntry` 全部置位；`shapeForInternalFunction()` 又只根据 `MayUseEntry`
 建固定参数，最终得到：
 
 ```llvm
@@ -42,7 +42,7 @@ aprintf(RDI, RSI, RDX, RCX, R8, R9, ZMM0..7, RAX)
 3. **summary call transfer 优先使用可信 call shape**：
    - `transferCall()` 先查 `externalCallShape(call)`，再退回 internal
      `FunctionEffect`。
-   - 避免 `aprintf` 的 variadic register save area 假 `ReadEntry` 往后传播。
+   - 避免 `aprintf` 的 variadic register save area 假 `MayUseEntry` 往后传播。
 
 4. **tail-call stack 参数转发**：
    - `propagateTailCallStackParams()` 让 tail caller 继承 callee 的 stack 参数；

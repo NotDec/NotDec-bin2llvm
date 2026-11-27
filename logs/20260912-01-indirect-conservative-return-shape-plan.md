@@ -4,7 +4,7 @@
 
 第 8 代之后，`callRangeValue()` 会为每个 ABI 输出寄存器生成
 `RangeReturnHelper` 占位，它表示“调用后状态”，不再表示返回结论。直接外部调用
-的 `addDemandedExternalReturns()` 已经用 live-use / 旧返回类型 / 保守规则来筛选
+的 `addLiveExternalReturns()` 已经用 live-use / 旧返回类型 / 保守规则来筛选
 真正的返回槽；但 `addIndirectCallsiteShapes()` 仍然把每个 `RangeReturnHelper`
 都当成 return slot。
 
@@ -56,7 +56,7 @@ wrk 的 `http_parser_execute` 暴露了这个问题：
 - `http_parser_execute` 的 239 条 `remaining_summary_clobber_value` 和 32 条
   `call_arg_uses_unknown_value` 仍未解决；下一步应继续收紧间接调用参数/clobber
   的数据流，而不是继续放宽返回形状。
-- 本次不改变部分写、x87 和 partial-demand 的既有修复。
+- 本次不改变部分写、x87 和 partial-bits 的既有修复。
 
 ## 后续修订
 

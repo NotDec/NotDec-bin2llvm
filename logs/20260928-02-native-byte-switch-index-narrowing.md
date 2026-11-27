@@ -82,7 +82,7 @@ GCC 出处：`gcc/tree-switch-conversion.cc` 聚跳转表 → `gcc/stmt.cc:expan
 - 单测：正例（命中 + 收窄 + verify）+ 反例（区间里有宽读 / 有真实 call / `%wide` 多用户
   必须原样跳过）；
 - 端到端：5 目标 `llvm-as` + `opt -passes=verify`；`ctest` 12/12；
-- 效果：`buffer_free`/`FUN_26313`/`configparser` 的 RDX `exit_demand` 应消失；
+- 效果：`buffer_free`/`FUN_26313`/`configparser` 的 RDX `live_out` 应消失；
   `return_binding_uses_clobber_value` / unknown / 寄存器读 与 after8 基线、after11 对照；
 - 性能：lighttpd 全量耗时同档（共享机器，同负载下比）。
 
@@ -142,7 +142,7 @@ GCC 出处：`gcc/tree-switch-conversion.cc` 聚跳转表 → `gcc/stmt.cc:expan
 
 - **FUN_16473 的 RDX `read_entry` 从 `0xFFFFFF00` 变成 `0x`（空）**；
 - lighttpd 全模块 RDX `read_entry` 非零函数 183 → 182（只变了 FUN_16473 一个）；
-- `buffer_free` 的 RDX `entry_demand`/`exit_demand` 消失，签名从 HEAD 的
+- `buffer_free` 的 RDX `live_in`/`live_out` 消失，签名从 HEAD 的
   `{ i56, i24, i24 }` 变成 `{ i56, i24 }`（少了 RDX 那一路）。
 
 也就是 §1 里那条"最开始的额外返回值"（RDX/i24）确实被摘掉了，来源正是死标志位生成：
@@ -151,7 +151,7 @@ GCC 出处：`gcc/tree-switch-conversion.cc` 聚跳转表 → `gcc/stmt.cc:expan
       movb 0x19(%rbx), %dl      ; 只写低字节
       decl %edx                 ; 32 位读；结果只写回 DL
       movb %dl, 0x19(%rbx)
-    提升器给这条 decl 发了 5 条 32 位读（OF/SF/ZF/PF 标志位生成 + 取值），MayEntry=[8,64) 时
+    提升器给这条 decl 发了 5 条 32 位读（OF/SF/ZF/PF 标志位生成 + 取值），MayBeEntry=[8,64) 时
     每条都贡献 bit[8,32)。机器码后续（movq/movb/movl/call）根本不读这些标志 → 4 条是死的，
     删掉之后剩下的取值读被字节值收窄规则吃掉，这个函数的 RDX 入口读就没了。
 

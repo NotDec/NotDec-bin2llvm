@@ -24,7 +24,7 @@ bool contains(const std::vector<unsigned> &values, unsigned value) {
 
 } // namespace
 
-// 验证 demand 闭包的语义：内部调用实参只在 callee 形参被 demand 时有用；
+// 验证 使用闭包的语义：内部调用实参只在 callee 形参被需要时有用；
 // 返回字段按字段裁；pin/vararg 边界；store/间接调用/控制流三类根。
 int main() {
   llvm::LLVMContext context;

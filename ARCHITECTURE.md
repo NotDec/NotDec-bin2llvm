@@ -359,8 +359,8 @@ load i64, ptr inttoptr (<slot address>)
    - known non-vararg external 使用内置或 JSON prototype 映射后的准确输入 slot。
    - known vararg external 只读取固定参数，不读取任何额外参数。
    - unknown external 假设不读取 ABI 输入，但仍应用 ABI caller-saved clobber。
-   - 只跑 bottom-up effect fixpoint，不跑 top-down demand，也不附最终 metadata。
-   - effect 域仍是 `ReadEntry`、`MayEntry`、`MayNonEntry`。
+   - 只跑 bottom-up effect fixpoint，不跑 top-down liveness，也不附最终 metadata。
+   - effect 域仍是 `MayUseEntry`、`MayBeEntry`、`MayBeDefined`。
    - 额外按 bit 跟踪 callsite 前寄存器来源：
      - `LocalDefinition`
      - `ForwardedEntry`
@@ -399,9 +399,9 @@ load i64, ptr inttoptr (<slot address>)
    - 使用 known + inferred external prototype，以及 known vararg 的 callsite shape。
    - external call 查询顺序是 callsite shape、callee fixed shape、unknown policy。
    - 未推断成功的 external 仍按零输入处理。
-   - 重新做 bottom-up effect 和 top-down demand：
-     - `EntryDemandMask`：入口寄存器哪些 bit 被真实观察。
-     - `ExitDemandMask`：返回寄存器哪些 bit 被 caller 需要。
+   - 重新做 bottom-up effect 和 top-down liveness：
+     - `LiveInMask`：入口寄存器哪些 bit 被真实观察。
+     - `LiveOutMask`：返回寄存器哪些 bit 被 caller 需要。
    - 这一遍附最终 metadata，并作为后续唯一的 summary facts。
    - partial write、x86-64 低 32 位零扩展和 callee-saved save/restore 都在同一 solver
      中处理。
@@ -409,8 +409,8 @@ load i64, ptr inttoptr (<slot address>)
 9. **构建初始 signature shape**
    - 外部 declaration 使用最终 prototype；unknown external 使用零参数 shape。
    - known vararg declaration 仍是固定参数加 `...`，额外参数只挂在具体 callsite。
-   - 内部函数根据最终 `ReadEntry`、`ExitDemand` 和 ABI register class 决定参数与返回值。
-   - demand mask 用于收窄整数宽度和 float/double lane。
+   - 内部函数根据最终 `MayUseEntry`、`LiveOut` 和 ABI register class 决定参数与返回值。
+   - 活跃性 mask 用于收窄整数宽度和 float/double lane。
 
 10. **FunctionBuilder per-function SummarySSA**
    - 对每个非 declaration 函数运行 `FunctionBuilder::run()`。
@@ -420,19 +420,19 @@ load i64, ptr inttoptr (<slot address>)
      - 窄 slot / 窄 range 读取可以先找完整包含它的 planned range，再用 value
        extract 截出请求的 bit 段，避免“32 位参数读 64 位寄存器”因覆盖检查失败。
      - ST0/ST1 的 x87 window-shift load（push/pop/fxch 槽位搬移）只转移内部
-       状态，不参与真实 demand/clobber 传播。
+       状态，不参与真实活跃性/clobber 传播。
      - 为入口值创建 canonical entry read 或 range entry read。
      - 按 CFG 构造 SSA value，必要时插入 PHI。
      - 调用点对每个 ABI 输出寄存器统一生成“调用后状态”占位（`summary_clobber`），
        第一遍不再区分 return/clobber；“是不是返回寄存器”唯一由签名
        （`shape.Returns`）决定。
-     - 用 zero-demand metadata 标记被 demand 剪掉的 lane，并用裸 `poison` 替代
+     - 用 zero-活跃性 metadata 标记被活跃性剪掉的 lane，并用裸 `poison` 替代
        其数据流 operand，避免把遗漏的 observer 静默变成常量 0。
      - 第一遍只读退出点槽位产生“调用后被读”证据（
        `collectFunctionReturnValues(recordBinding=false)`）；返回绑定收集移到
        重写后的清理遍（见第 16 步）。
-     - 上述返回槽读取同时记录为 partial-demand 的 observer seed。即使真正
-       返回绑定延迟，返回槽对应 bit 也不会被 zero-demand rewrite 误判成死值
+     - 上述返回槽读取同时记录为 partial-bits 的 observer seed。即使真正
+       返回绑定延迟，返回槽对应 bit 也不会被 zero-活跃性 rewrite 误判成死值
        并替换成 `poison`。
      - 按最终 callsite shape 收集 argument store binding。
 
@@ -455,7 +455,7 @@ load i64, ptr inttoptr (<slot address>)
       binding，直接把 caller 新签名中的对应 stack argument 传给 callee。
 
 12. **补外部返回值**
-    - 入口：`addDemandedExternalReturns(...)`。
+    - 入口：`addLiveExternalReturns(...)`。
     - 可信原型（内置/JSON 表，`MaxReturnRegisters != UINT_MAX`）按 `MaxReturnRegisters`
       上限补 ABI return slot。
     - 未知外部（含 arity 推断产物）走保守规则：
@@ -488,7 +488,7 @@ load i64, ptr inttoptr (<slot address>)
         （重写时 ret 先建 unknown；后续轮次 partial-write helper 被删后范围退化成
         整寄存器，返回链会整体变 unknown）。
       - 返回绑定收集先于本轮 `rewritePartialWrites()`：收集时同时登记返回槽
-        observer seed，保证 partial-demand 不会先污染马上要变成返回值的 preserved
+        observer seed，保证 partial-bits 不会先污染马上要变成返回值的 preserved
         lane。
       - 删除签名重写后暴露的死 register store。
     - 清理遍用的 summary facts 按函数名重建（重写会用 `takeName` 替换函数对象，
@@ -572,7 +572,7 @@ external/NotDec-bin2llvm/
     RegisterSignatureSlots.cpp      签名 slot 与 shape
     RegisterExternalShapes.cpp      外部调用形状与变参推断
     RegisterSignatureRewrite.cpp    函数/调用点签名重写
-    FunctionBuilderCore.cpp         demand 计算、partial write、metadata
+    FunctionBuilderCore.cpp         活跃性计算、partial write、metadata
     FunctionBuilderRanges.cpp       区间边界、planning、liveness
     FunctionBuilderSsa.cpp          区间 SSA、phi、range transfer
     FunctionBuilderSignature.cpp    调用点实参、栈槽、返回值

@@ -65,9 +65,9 @@ bool testX87StackReturnBecomesX86Fp80ReturnSlot() {
                       st0);
   builder.CreateRetVoid();
 
-  // 调用者（根函数，无初始值的 ST0 Demand）在调用后读 @ST0 并存进内存，模拟
+  // 调用者（根函数，无初始值的 ST0 活跃性）在调用后读 @ST0 并存进内存，模拟
   // fstpt 接住 long double 返回值，让 x87_stack_return 从调用点获得 ST0 的
-  // ExitDemand。
+  // LiveOut。
   auto *callerType =
       llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
   llvm::Function *caller = llvm::Function::Create(
@@ -160,7 +160,7 @@ bool testDeadFrameSpillPartialReadCreatesNoEntryParam() {
     hasZmmParam |= argument.getName().starts_with("ZMM0");
   }
   return expect(!hasZmmParam,
-                "dead frame spill still demanded a ZMM0 entry parameter") &&
+                "dead frame spill still needed a ZMM0 entry parameter") &&
          expect(!moduleHasUsedFunctionNamed(module, "notdec.unknown.i128"),
                 "dead frame spill created an unknown vector value") &&
          verifyOk(module,
@@ -1180,7 +1180,7 @@ bool testStaticRspStackRewriteKeepsSavedRegisterEvidence() {
                 "native stack alloca was not created") &&
          expect(rbxSummary != nullptr,
                 "missing RBX summary after stack rewrite") &&
-         expect(rbxSummary->MayEntry && !rbxSummary->MayNonEntry,
+         expect(rbxSummary->MayBeEntry && !rbxSummary->MayBeDefined,
                 "saved RBX was not preserved through native stack alloca") &&
          verifyOk(module, "module failed verifier after stack rewrite test");
 }
@@ -1215,8 +1215,8 @@ bool testCallerSavedEntryStackSpillCountsAsReadEntry() {
 
   return expect(rdiSummary != nullptr,
                 "missing RDI summary for caller-saved stack spill") &&
-         expect(rdiSummary->ReadEntry,
-                "caller-saved stack spill did not count as ReadEntry") &&
+         expect(rdiSummary->MayUseEntry,
+                "caller-saved stack spill did not count as MayUseEntry") &&
          verifyOk(module,
                   "module failed verifier after caller-saved spill test");
 }
@@ -1313,7 +1313,7 @@ bool testFramePointerRewriteDoesNotHideRbpRegisterFlow() {
                 "local RBP frame use leaked into module ignored registers") &&
          expect(rdiSummary != nullptr,
                 "missing RDI summary after local RBP frame rewrite") &&
-         expect(rdiSummary->ReadEntry,
+         expect(rdiSummary->MayUseEntry,
                 "RDI entry flow through ordinary RBP store was hidden") &&
          verifyOk(module, "module failed verifier after local RBP ignore test");
 }
@@ -2038,9 +2038,9 @@ bool testPlannerSplitsZmmForFloatAbiSlot() {
          verifyOk(module, "module failed verifier after zmm planner test");
 }
 
-bool testPlannerSplitsRegisterForDemandMask() {
+bool testPlannerSplitsRegisterForLiveMask() {
   llvm::LLVMContext context;
-  llvm::Module module("summary-ssa-demand-mask-range-planner", context);
+  llvm::Module module("summary-ssa-live-mask-range-planner", context);
   attachTestAbi(module);
   llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
   auto *sink = new llvm::GlobalVariable(
@@ -2051,7 +2051,7 @@ bool testPlannerSplitsRegisterForDemandMask() {
       llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
   llvm::Function *callee =
       llvm::Function::Create(calleeType, llvm::GlobalValue::ExternalLinkage,
-                             "planner_demand_mask_callee", module);
+                             "planner_live_mask_callee", module);
   llvm::BasicBlock *calleeEntry =
       llvm::BasicBlock::Create(context, "entry", callee);
   llvm::IRBuilder<> builder(calleeEntry);
@@ -2066,7 +2066,7 @@ bool testPlannerSplitsRegisterForDemandMask() {
 
   llvm::Function *caller =
       llvm::Function::Create(calleeType, llvm::GlobalValue::ExternalLinkage,
-                             "planner_demand_mask_caller", module);
+                             "planner_live_mask_caller", module);
   llvm::BasicBlock *callerEntry =
       llvm::BasicBlock::Create(context, "entry", caller);
   builder.SetInsertPoint(callerEntry);
@@ -2081,15 +2081,15 @@ bool testPlannerSplitsRegisterForDemandMask() {
   options.EnableRewrite = false;
   auto summary = notdec::bin2llvm::runNativeRegisterElimination(module, options);
   return expect(summary.RangeSegmentsPlanned >= 2,
-                "demand mask did not split RAX range") &&
+                "bits mask did not split RAX range") &&
          expect(summarySsaMetadataUInt(*callee, "range_segments_planned") >= 2,
-                "demand mask split was not exposed in callee metadata") &&
-         verifyOk(module, "module failed verifier after demand planner test");
+                "bits mask split was not exposed in callee metadata") &&
+         verifyOk(module, "module failed verifier after live-mask planner test");
 }
 
-bool testRecordedReturnValueSurvivesPartialDemandRewrite() {
+bool testRecordedReturnValueSurvivesPartialBitsRewrite() {
   llvm::LLVMContext context;
-  llvm::Module module("summary-ssa-return-partial-demand", context);
+  llvm::Module module("summary-ssa-return-partial-bits", context);
   attachTestAbi(module);
   llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
   auto *condition = new llvm::GlobalVariable(
@@ -2139,14 +2139,14 @@ bool testRecordedReturnValueSurvivesPartialDemandRewrite() {
       module.getFunction("return_entry_or_partial");
   return expect(summary.FunctionsRewritten >= 1,
                 "callee signature was not rewritten for RAX return") &&
-         expect(summary.PartialDemandCandidates >= 1,
-                "partial return path was not seen by demand rewrite") &&
+         expect(summary.ZeroDemandedCandidates >= 1,
+                "partial return path was not seen by bits rewrite") &&
          expect(rewrittenCallee != nullptr,
                 "rewritten callee was not found") &&
          expect(!functionReturnGraphsContainPoison(*rewrittenCallee),
-                "partial-demand poisoned a delayed return observation") &&
+                "partial-bits poisoned a delayed return observation") &&
          verifyOk(module,
-                  "module failed verifier after return partial-demand test");
+                  "module failed verifier after return partial-bits test");
 }
 
 bool testFramePointerLoadFoldsAcrossLoop() {
@@ -2400,8 +2400,8 @@ int main() {
   ok &= testSelfPhiFsBaseStackCanaryCheckIsRemoved();
   ok &= testKnownSqrtlUsesLongDoubleStackAndSt0();
   ok &= testPlannerSplitsZmmForFloatAbiSlot();
-  ok &= testPlannerSplitsRegisterForDemandMask();
-  ok &= testRecordedReturnValueSurvivesPartialDemandRewrite();
+  ok &= testPlannerSplitsRegisterForLiveMask();
+  ok &= testRecordedReturnValueSurvivesPartialBitsRewrite();
   ok &= testFramePointerLoadFoldsAcrossLoop();
   ok &= testStackAdjustmentPushDoesNotCreateEntryParam();
   ok &= testFramePointerLoadAfterRestoreIsKept();

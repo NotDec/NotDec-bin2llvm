@@ -170,7 +170,7 @@ State Analyzer::exitStateWithSavedRegisters(const State &state) const {
         continue;
       }
       Cell cell = cellIn(adjusted, global);
-      if (!cell.MayNonEntry.isZero() && hasSavedEntryRegister(state, global)) {
+      if (!cell.MayBeDefined.isZero() && hasSavedEntryRegister(state, global)) {
         restoreRegister(adjusted, global, fullRegisterMask(global));
       }
     }
@@ -228,7 +228,7 @@ void Analyzer::applyFunctionEffect(const FunctionEffect &effect, State &state) {
         continue;
       }
       // callee-saved（ABI unaffected）寄存器由 ABI 保证 callee 原样保留：callee
-      // summary 里的 may_non_entry 只说明它内部“存了又读回来”证不出相等，不能
+      // summary 里的 MayBeDefined 只说明它内部“存了又读回来”证不出相等，不能
       // 当成调用后的新值。否则调用方会为一次普通调用凭空造出 RBP/RBX 的
       // unknown（memcached FUN_16bb0 调 FUN_15820 就是这种）。对外部调用，
       // applyAbiCallClobbers 已经做同样的跳过。
@@ -240,14 +240,14 @@ void Analyzer::applyFunctionEffect(const FunctionEffect &effect, State &state) {
       Cell post;
       // 三个事实都按 bit 组合：callee 只改写的位影响调用者对应位，未写
       // 位保持调用者状态。
-      post.ReadEntry = pre.ReadEntry | (callee.ReadEntry & pre.MayEntry);
-      post.MayEntry = callee.MayEntry & pre.MayEntry;
-      post.MayNonEntry =
-          (callee.MayEntry & pre.MayNonEntry) | callee.MayNonEntry;
+      post.MayUseEntry = pre.MayUseEntry | (callee.MayUseEntry & pre.MayBeEntry);
+      post.MayBeEntry = callee.MayBeEntry & pre.MayBeEntry;
+      post.MayBeDefined =
+          (callee.MayBeEntry & pre.MayBeDefined) | callee.MayBeDefined;
       state.Cells[global] = post;
-      bool calleeWroteAll = callee.MayEntry.isZero() && !callee.MayNonEntry.isZero();
+      bool calleeWroteAll = callee.MayBeEntry.isZero() && !callee.MayBeDefined.isZero();
       bool calleeWroteSome =
-          !callee.MayEntry.isZero() && !callee.MayNonEntry.isZero();
+          !callee.MayBeEntry.isZero() && !callee.MayBeDefined.isZero();
       if (calleeWroteAll) {
         setFullRegisterOrigin(state, global, RegisterOriginKind::CallClobber);
       } else if (calleeWroteSome) {
@@ -318,11 +318,11 @@ void Analyzer::applyUnknownExternalCallEffect(State &state) {
     applyAbiCallClobbers(state);
   }
 
-void Analyzer::runTopDownDemand() {
-    // carrier-first：callee 所有可能写出（MayNonEntry）的位段先全部要返回槽。
-    // 合成读是 builder 运行时才知道的，这里用 MayNonEntry 做一个保守上界；
+void Analyzer::runTopDownLiveness() {
+    // carrier-first：callee 所有可能写出（MayBeDefined）的位段先全部要返回槽。
+    // 合成读是 builder 运行时才知道的，这里用 MayBeDefined 做一个保守上界；
     // 入口侧由下面的 callee→caller 规则按 ReturnEntryMask 自动补形参/调用点。
-    if (Options.InitializeAllWrittenDemand) {
+    if (Options.InitializeAllWrittenLive) {
       for (llvm::Function *function : Functions) {
         if (function->isDeclaration() || function->hasExternalLinkage()) {
           continue;
@@ -332,20 +332,20 @@ void Analyzer::runTopDownDemand() {
           continue;
         }
         for (auto &[global, cell] : effectIt->second.Registers) {
-          if (cell.MayNonEntry.isZero() ||
+          if (cell.MayBeDefined.isZero() ||
               Options.IgnoredRegisters.count(global->getName().str()) != 0) {
             continue;
           }
-          addDemand(Demands[function].ExitDemand, global, cell.MayNonEntry);
+          addLive(Liveness[function].LiveOut, global, cell.MayBeDefined);
         }
       }
     }
-    // Demand 是双向的，所以这里是一个普通的单调 worklist 定点，而不是"自顶向下扫描"：
-    //   caller -> callee：调用点用到的位进 callee 的 ExitDemand（callee 要返回它）；
-    //   callee -> caller：调用点规则读 callee 的 ExitDemand（透传Demand = ExitDemand ∩
-    //                     MayEntry ∩ MayNonEntry ∩ 调用点的 live），所以 callee 的
-    //                     ExitDemand 变了要重算它的所有 caller。
-    // 两个方向都只置位（mergeDemand / addDemand 只 OR），有限格 → 一定收敛；递归、
+    // 活跃性是双向的，所以这里是一个普通的单调 worklist 定点，而不是"自顶向下扫描"：
+    //   caller -> callee：调用点用到的位进 callee 的 LiveOut（callee 要返回它）；
+    //   callee -> caller：调用点规则读 callee 的 LiveOut（透传Demand = LiveOut ∩
+    //                     MayBeEntry ∩ MayBeDefined ∩ 调用点的 live），所以 callee 的
+    //                     LiveOut 变了要重算它的所有 caller。
+    // 两个方向都只置位（mergeLive / addLive 只 OR），有限格 → 一定收敛；递归、
     // 互递归也一样，每轮只会多置几位。用 inQueue 去重，避免同一函数被反复入队。
     std::set<llvm::Function *> inQueue;
     std::deque<llvm::Function *> worklist;
@@ -356,9 +356,9 @@ void Analyzer::runTopDownDemand() {
     };
     for (llvm::Function *function : Functions) {
       if (Callers[function].empty()) {
-        initializeAbiReturnDemand(Demands[function]);
+        initializeAbiReturnLive(Liveness[function]);
       }
-      // 每个函数至少要分析一次：EntryDemand 是 caller 侧Demand 的输入。
+      // 每个函数至少要分析一次：LiveIn 是 caller 侧活跃性的输入。
       enqueue(function);
     }
 
@@ -366,13 +366,13 @@ void Analyzer::runTopDownDemand() {
       llvm::Function *function = worklist.front();
       worklist.pop_front();
       inQueue.erase(function);
-      std::map<llvm::Function *, RegisterDemand> additions =
-          analyzeCallerDemand(*function);
-      for (auto &[callee, demand] : additions) {
-        if (mergeDemand(Demands[callee].ExitDemand, demand)) {
+      std::map<llvm::Function *, RegisterLiveSet> additions =
+          analyzeCallerLiveness(*function);
+      for (auto &[callee, live] : additions) {
+        if (mergeLive(Liveness[callee].LiveOut, live)) {
           enqueue(callee);
-          // 调用点规则也读 callee 的 ExitDemand（取它和 MayEntry ∩ MayNonEntry 的
-          // 交集当透传Demand），所以 callee 的 ExitDemand 变了，它的所有 caller 也要
+          // 调用点规则也读 callee 的 LiveOut（取它和 MayBeEntry ∩ MayBeDefined 的
+          // 交集当透传活跃性），所以 callee 的 LiveOut 变了，它的所有 caller 也要
           // 重算：这正是 callee → caller 那条反向Demand 边。
           auto callersIt = Callers.find(callee);
           if (callersIt != Callers.end()) {
@@ -385,67 +385,67 @@ void Analyzer::runTopDownDemand() {
     }
   }
 
-void Analyzer::initializeAbiReturnDemand(FunctionDemand &demand) const {
-    auto initializeReturnDemand = [&](const std::string &name) {
+void Analyzer::initializeAbiReturnLive(FunctionLiveness &liveness) const {
+    auto initializeReturnLive = [&](const std::string &name) {
       auto it = UnitsByName.find(name);
       if (it == UnitsByName.end()) {
         return;
       }
       const RegisterUnit &unit = Units.at(it->second);
-      addDemand(demand.ExitDemand, it->second,
+      addLive(liveness.LiveOut, it->second,
                 namedMaskOrFull(Abi.OutputMasks, unit));
     };
     if (!Abi.IntegerOutputOrder.empty()) {
-      initializeReturnDemand(Abi.IntegerOutputOrder.front());
+      initializeReturnLive(Abi.IntegerOutputOrder.front());
     }
     // ST0（SysV long double 返回）不初始化根函数：与 RAX 不同，根入口点
-    // 几乎不会真的用 ST0 返回，初始化会让 ST0 Demand 沿调用图反向级联，给
+    // 几乎不会真的用 ST0 返回，初始化会让 ST0 活跃性沿调用图反向级联，给
     // 一堆只在返回路径上被调用点 clobber 的函数误加 x86_fp80 返回槽。
-    // ST0 的 ExitDemand 只来自真正读 @ST0 的调用点（调用方把 long double
+    // ST0 的 LiveOut 只来自真正读 @ST0 的调用点（调用方把 long double
     // 返回值接走），见 collectSummaryAbiFacts 的 ST0 输出槽补充。
   }
 
 llvm::APInt
-  Analyzer::valueDemand(llvm::Value *value,
-              const std::map<llvm::Value *, llvm::APInt> &valueDemands) const {
+  Analyzer::demandedBitsFor(llvm::Value *value,
+              const std::map<llvm::Value *, llvm::APInt> &demandedBits) const {
     unsigned width = valueBitWidth(value);
     if (width == 0) {
       return llvm::APInt();
     }
-    auto it = valueDemands.find(value);
-    if (it == valueDemands.end()) {
+    auto it = demandedBits.find(value);
+    if (it == demandedBits.end()) {
       return llvm::APInt::getAllOnes(width);
     }
     return it->second.zextOrTrunc(width);
   }
 
-std::map<llvm::Function *, RegisterDemand>
-  Analyzer::analyzeCallerDemand(llvm::Function &function) {
+std::map<llvm::Function *, RegisterLiveSet>
+  Analyzer::analyzeCallerLiveness(llvm::Function &function) {
     // 两种模式：
-    // - UseValueDemandLayer = true：两层定点（Arch2 §10.1），产出的是"每条例读
+    // - UseDemandedBitsLayer = true：两层定点（Arch2 §10.1），产出的是"每条例读
     //   的Demand位宽"（宽度计划），供 NarrowPartialAccesses 生成到 IR；值层与
     //   寄存器层交替到不动点，观察位是上界、单调收窄。
-    // - UseValueDemandLayer = false：纯寄存器层一遍。读按 IR 声明宽度记账，
+    // - UseDemandedBitsLayer = false：纯寄存器层一遍。读按 IR 声明宽度记账，
     //   产出最终 facts；此时不需要值层的"读需要多少位"的初始观察值。
-    std::map<llvm::BasicBlock *, RegisterDemand> in;
-    std::map<llvm::BasicBlock *, RegisterDemand> out;
-    std::map<llvm::Function *, RegisterDemand> additions;
+    std::map<llvm::BasicBlock *, RegisterLiveSet> in;
+    std::map<llvm::BasicBlock *, RegisterLiveSet> out;
+    std::map<llvm::Function *, RegisterLiveSet> additions;
     std::map<llvm::Instruction *, llvm::APInt> observedWrites;
-    std::map<llvm::Value *, llvm::APInt> valueDemands;
+    std::map<llvm::Value *, llvm::APInt> demandedBits;
 
     // 一般 2 轮就稳定（第二轮收窄，第三轮确认）；上限只防退化输入。纯寄存器层
-    // （UseValueDemandLayer == false）没有两层交替，一遍就够。
-    const unsigned MaxRounds = UseValueDemandLayer ? 8 : 1;
+    // （UseDemandedBitsLayer == false）没有两层交替，一遍就够。
+    const unsigned MaxRounds = UseDemandedBitsLayer ? 8 : 1;
     for (unsigned round = 0;; ++round) {
-      if (UseValueDemandLayer) {
-        valueDemands = computeValueDemands(
+      if (UseDemandedBitsLayer) {
+        demandedBits = computeDemandedBits(
             function, Units, round == 0 ? nullptr : &observedWrites);
       }
-      // 诊断（NOTDEC_TRACE_DEMAND=<寄存器名>）：按轮打印读的位Demand 和写的观察位，
+      // 诊断（NOTDEC_TRACE_LIVENESS=<寄存器名>）：按轮打印读的位Demand 和写的观察位，
       // 用来判断两层定点是否还在收窄、卡在哪一轮。
       llvm::GlobalVariable *tracedGlobal = nullptr;
-      if (UseValueDemandLayer) {
-        if (const char *traced = ::getenv("NOTDEC_TRACE_DEMAND")) {
+      if (UseDemandedBitsLayer) {
+        if (const char *traced = ::getenv("NOTDEC_TRACE_LIVENESS")) {
           auto unitIt = UnitsByName.find(traced);
           if (unitIt != UnitsByName.end()) {
             tracedGlobal = unitIt->second;
@@ -466,8 +466,8 @@ std::map<llvm::Function *, RegisterDemand>
             if (read && read->Global == tracedGlobal) {
               llvm::errs() << "  READ bb=" << block.getName()
                            << " off=" << read->BitOffset
-                           << " width=" << read->ReadWidth << " demand="
-                           << maskToHex(valueDemand(call, valueDemands)) << "\n";
+                           << " width=" << read->ReadWidth << " demanded="
+                           << maskToHex(demandedBitsFor(call, demandedBits)) << "\n";
             }
           }
         }
@@ -484,16 +484,16 @@ std::map<llvm::Function *, RegisterDemand>
         // 稳定解，否则观察位可能是中途状态的欠近似。
         nextObservations.clear();
         for (llvm::BasicBlock &block : llvm::reverse(function)) {
-          RegisterDemand liveOut;
+          RegisterLiveSet liveOut;
           for (llvm::BasicBlock *succ : llvm::successors(&block)) {
-            mergeDemand(liveOut, in[succ]);
+            mergeLive(liveOut, in[succ]);
           }
           if (llvm::isa<llvm::ReturnInst>(block.getTerminator())) {
-            mergeDemand(liveOut, Demands[&function].ExitDemand);
+            mergeLive(liveOut, Liveness[&function].LiveOut);
           }
-          RegisterDemand live =
+          RegisterLiveSet live =
               liveBeforeBlock(block, liveOut, additions,
-                              UseValueDemandLayer ? &valueDemands : nullptr,
+                              UseDemandedBitsLayer ? &demandedBits : nullptr,
                               &nextObservations);
           if (out[&block] != liveOut) {
             out[&block] = std::move(liveOut);
@@ -508,8 +508,8 @@ std::map<llvm::Function *, RegisterDemand>
 
       if (tracedGlobal != nullptr && round != 0) {
         for (llvm::BasicBlock &block : function) {
-          llvm::APInt inMask = demandFor(in[&block], tracedGlobal);
-          llvm::APInt outMask = demandFor(out[&block], tracedGlobal);
+          llvm::APInt inMask = liveBits(in[&block], tracedGlobal);
+          llvm::APInt outMask = liveBits(out[&block], tracedGlobal);
           if (maskNonZero(inMask) || maskNonZero(outMask)) {
             llvm::errs() << "  LIVEMASK bb=" << block.getName()
                          << " in=" << maskToHex(inMask)
@@ -537,8 +537,8 @@ std::map<llvm::Function *, RegisterDemand>
                          << " observed=" << maskToHex(mask) << "\n";
           }
         }
-        llvm::errs() << "  ENTRY round=" << round << " demand="
-                     << maskToHex(demandFor(in[&function.getEntryBlock()],
+        llvm::errs() << "  ENTRY round=" << round << " liveness="
+                     << maskToHex(liveBits(in[&function.getEntryBlock()],
                                             tracedGlobal))
                      << "\n";
       }
@@ -585,9 +585,9 @@ std::map<llvm::Function *, RegisterDemand>
     WriteObservationStats[&function] = {deadWrites, liveWrites};
 
     // 宽度窄化计划：值层两层定点收敛后，记录"这次读实际只要 N 位 / 这个寄存器
-    // 写只有 N 位被观察"。run() 在 demand 之后把它生成到 IR，然后重跑前向分析，
-    // 最后一遍 demand 只走寄存器层（宽度已经是 IR 的事实）。
-    if (UseValueDemandLayer && Options.NarrowPartialAccesses) {
+    // 写只有 N 位被观察"。run() 在 liveness 之后把它生成到 IR，然后重跑前向分析，
+    // 最后一遍 liveness 只走寄存器层（宽度已经是 IR 的事实）。
+    if (UseDemandedBitsLayer && Options.NarrowPartialAccesses) {
       PartialWidthPlan plan;
       auto roundedWidth = [](unsigned needed) -> unsigned {
         if (needed == 0) {
@@ -637,9 +637,9 @@ std::map<llvm::Function *, RegisterDemand>
               if (usableUnit(read->Global) == nullptr) {
                 continue;
               }
-              llvm::APInt demand = valueDemand(call, valueDemands);
+              llvm::APInt bits = demandedBitsFor(call, demandedBits);
               unsigned needed =
-                  demand.getBitWidth() == 0 ? 0 : demand.getActiveBits();
+                  bits.getBitWidth() == 0 ? 0 : bits.getActiveBits();
               unsigned target = roundedWidth(needed);
               if (target == 0 || target >= read->ReadWidth) {
                 continue;
@@ -666,16 +666,16 @@ std::map<llvm::Function *, RegisterDemand>
                     ? observedIt->second.zextOrTrunc(write->WriteWidth)
                     : observedIt->second.lshr(write->BitOffset)
                           .zextOrTrunc(write->WriteWidth);
-            // ExitDemand 要的位不能被写窄化清零：返回槽/callee-saved 透传是
+            // LiveOut 要的位不能被写窄化清零：返回槽/callee-saved 透传是
             // "函数外"的读者，函数内 liveness 看不到（plan §8.1）。
-            llvm::APInt exitDemand =
-                demandFor(Demands[&function].ExitDemand, write->Global);
+            llvm::APInt liveOutMask =
+                liveBits(Liveness[&function].LiveOut, write->Global);
             llvm::APInt exitInValue;
-            if (exitDemand.getBitWidth() != 0) {
+            if (liveOutMask.getBitWidth() != 0) {
               exitInValue =
                   write->BitOffset == 0
-                      ? exitDemand.zextOrTrunc(write->WriteWidth)
-                      : exitDemand.lshr(write->BitOffset)
+                      ? liveOutMask.zextOrTrunc(write->WriteWidth)
+                      : liveOutMask.lshr(write->BitOffset)
                             .zextOrTrunc(write->WriteWidth);
             }
             unsigned target = roundedWidth(std::max(
@@ -705,7 +705,7 @@ std::map<llvm::Function *, RegisterDemand>
               continue;
             }
             unsigned target =
-                roundedWidth(valueDemand(load, valueDemands).getActiveBits());
+                roundedWidth(demandedBitsFor(load, demandedBits).getActiveBits());
             if (target == 0 || target >= declared) {
               continue;
             }
@@ -732,11 +732,11 @@ std::map<llvm::Function *, RegisterDemand>
               observedIt->second.getBitWidth() == 0) {
             continue;
           }
-          // 整寄存器 store：ExitDemand 的位同样不能被清零。
-          llvm::APInt exitDemand = demandFor(
-              Demands[&function].ExitDemand, access.Unit->Global);
+          // 整寄存器 store：LiveOut 的位同样不能被清零。
+          llvm::APInt liveOutMask = liveBits(
+              Liveness[&function].LiveOut, access.Unit->Global);
           unsigned requiredBits =
-              exitDemand.getBitWidth() == 0 ? 0u : exitDemand.getActiveBits();
+              liveOutMask.getBitWidth() == 0 ? 0u : liveOutMask.getActiveBits();
           unsigned target = roundedWidth(
               std::max(observedIt->second.getActiveBits(), requiredBits));
           if (target == 0 || target >= declared) {
@@ -749,7 +749,7 @@ std::map<llvm::Function *, RegisterDemand>
       WidthPlans[&function] = std::move(plan);
     }
 
-    Demands[&function].EntryDemand = in[&function.getEntryBlock()];
+    Liveness[&function].LiveIn = in[&function.getEntryBlock()];
     return additions;
   }
 

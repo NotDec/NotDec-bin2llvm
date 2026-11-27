@@ -23,7 +23,7 @@ wrk 最终 IR 有 70 处 `call iN @notdec.unknown.iN()`、5 个 declare，按
 1. 表示形式：`call iN @notdec.unknown.iN()` -> `freeze iN poison`，
    `!notdec.unknown.source` 挂到 freeze 指令上。
 2. 返回形状：caller 对 callee 未定义位的读取用 freeze 表达，不再当成“需要
-   callee 提供返回值”的 demand。
+   callee 提供返回值”的活跃性。
 3. jump table / switch 后继块的寄存器范围传播：解析得出的值应沿间接分支边流入
    后继块，而不是每个后继重新当 entry 读 unknown。
 4. `void` 函数不因为 caller 读 RAX 就被重写成返回 i64；caller 那次读取用 freeze。
@@ -64,7 +64,7 @@ call，只在两处 `unknownValueAt()` 加了注释说明为什么不能用 free
 `range_return_helper_clobbered_register` 现在表达的是“寄存器里 caller 读的位
 callee 没定义”。这本身就是真实的未定义读，用 freeze 表示即可；另外检查
 `rewriteCallReturns` 一侧的重建，确保只在 callee 返回形状定义的位上做
-`extractvalue`，未定义的位直接用 freeze，而不是先 demand 一个宽返回槽。
+`extractvalue`，未定义的位直接用 freeze，而不是先活跃性一个宽返回槽。
 
 ## 3. jump table 传播
 

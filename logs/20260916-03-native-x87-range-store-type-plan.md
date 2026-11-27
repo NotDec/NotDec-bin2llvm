@@ -210,8 +210,7 @@ stats_mean：
 可选处理（都不建议单独开一轮）：
 
 1. 保持现状：保守、忠实，只是 2 条 IR 噪音；
-2. 把"下移槽的读"归入窗口移位内部动作（像 `isX87WindowShiftLoad` 那样不产生
-   demand）：unknown 消失，但语义变成"ST0 保持旧值"——对未定义槽同样合法，只是不如
+2. 把"下移槽的读"归入窗口移位内部动作（像 `isX87WindowShiftLoad` 那样不产生活跃性）：unknown 消失，但语义变成"ST0 保持旧值"——对未定义槽同样合法，只是不如
    unknown 诚实；
 3. 用 `poison`/`undef` 表示死槽：能让 LLVM 折叠整条链，但 poison 会传播（可能被
    当 UB），不符合项目现在"unknown 用不透明调用"的约定。

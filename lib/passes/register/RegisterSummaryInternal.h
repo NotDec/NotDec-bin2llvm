@@ -64,7 +64,7 @@ struct ValueOrigin {
   llvm::GlobalVariable *Base = nullptr;
   int64_t Offset = 0;
   // 该值实际来自 Base 寄存器中的哪些位：整寄存器读是全宽，窄 partial
-  // read 只带读到的位区间。入口读（ReadEntry）按这个范围记录，避免窄值
+  // read 只带读到的位区间。入口读（MayUseEntry）按这个范围记录，避免窄值
   // 沿整寄存器扩散成全宽参数。
   llvm::APInt Mask;
 
@@ -76,13 +76,13 @@ struct ValueOrigin {
 };
 
 struct Cell {
-  llvm::APInt MayEntry;
-  llvm::APInt MayNonEntry;
-  llvm::APInt ReadEntry;
+  llvm::APInt MayBeEntry;
+  llvm::APInt MayBeDefined;
+  llvm::APInt MayUseEntry;
 
   bool operator==(const Cell &other) const {
-    return MayEntry == other.MayEntry && MayNonEntry == other.MayNonEntry &&
-           ReadEntry == other.ReadEntry;
+    return MayBeEntry == other.MayBeEntry && MayBeDefined == other.MayBeDefined &&
+           MayUseEntry == other.MayUseEntry;
   }
 };
 
@@ -160,12 +160,12 @@ struct FunctionFlow {
   FunctionEffect Effect;
 };
 
-struct FunctionDemand {
-  std::map<llvm::GlobalVariable *, llvm::APInt> ExitDemand;
-  std::map<llvm::GlobalVariable *, llvm::APInt> EntryDemand;
+struct FunctionLiveness {
+  std::map<llvm::GlobalVariable *, llvm::APInt> LiveOut;
+  std::map<llvm::GlobalVariable *, llvm::APInt> LiveIn;
 
-  bool operator==(const FunctionDemand &other) const {
-    return ExitDemand == other.ExitDemand && EntryDemand == other.EntryDemand;
+  bool operator==(const FunctionLiveness &other) const {
+    return LiveOut == other.LiveOut && LiveIn == other.LiveIn;
   }
 };
 
@@ -184,7 +184,7 @@ struct SummaryAbiFacts {
   uint64_t StackShift = 0;
 };
 
-using RegisterDemand = std::map<llvm::GlobalVariable *, llvm::APInt>;
+using RegisterLiveSet = std::map<llvm::GlobalVariable *, llvm::APInt>;
 
 enum class RegisterOriginKind {
   Entry,
@@ -224,18 +224,18 @@ bool maskNonZero(const llvm::APInt &mask);
 
 unsigned globalBitWidth(llvm::GlobalVariable *global);
 
-bool addDemand(RegisterDemand &demand, llvm::GlobalVariable *global,
+bool addLive(RegisterLiveSet &liveness, llvm::GlobalVariable *global,
                llvm::APInt mask);
 
-void eraseDemand(RegisterDemand &demand, llvm::GlobalVariable *global);
+void killLive(RegisterLiveSet &liveness, llvm::GlobalVariable *global);
 
-void eraseDemand(RegisterDemand &demand, llvm::GlobalVariable *global,
+void killLive(RegisterLiveSet &liveness, llvm::GlobalVariable *global,
                  llvm::APInt mask);
 
-llvm::APInt demandFor(const RegisterDemand &demand,
+llvm::APInt liveBits(const RegisterLiveSet &liveness,
                       llvm::GlobalVariable *global);
 
-bool mergeDemand(RegisterDemand &target, const RegisterDemand &source);
+bool mergeLive(RegisterLiveSet &target, const RegisterLiveSet &source);
 
 void mergeNamedMask(std::map<std::string, llvm::APInt> &masks,
                     const std::string &name, const llvm::APInt &mask);
@@ -255,14 +255,14 @@ llvm::APInt trimmedMask(const llvm::APInt &mask, unsigned width);
 //
 // 用途已经收窄：它只服务宽度窄化 pass（NarrowPartialAccesses）——把每条例读的
 // Demand位宽算出来，生成到 IR（partial_read 收窄 / 寄存器写入值截断）。最终交给
-// 签名重写/IR 重写的 facts 来自纯寄存器层 demand（liveBeforeBlock 的
-// valueDemands == nullptr 路径），不再消费这里的掩码，所以 demand 侧不需要再
+// 签名重写/IR 重写的 facts 来自纯寄存器层 liveness（liveBeforeBlock 的
+// demandedBits == nullptr 路径），不再消费这里的掩码，所以 liveness 侧不需要再
 // 维护"读需要多少位"的初始观察值。
 //
 // observedWrites 是寄存器层反馈（见 liveBeforeBlock 的注释）：寄存器写指令 →
 // 该写之后该寄存器还会被读的位（寄存器坐标，可能为 0）。为空表示第一轮，所有
 // 寄存器写按满宽作为初始观察值；非空时按观察位收窄。两层交替迭代到不动点才对齐。
-std::map<llvm::Value *, llvm::APInt> computeValueDemands(
+std::map<llvm::Value *, llvm::APInt> computeDemandedBits(
     llvm::Function &function,
     const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
     const std::map<llvm::Instruction *, llvm::APInt> *observedWrites = nullptr);
@@ -283,7 +283,7 @@ Cell cellIn(const FunctionEffect &effect, llvm::GlobalVariable *global);
 
 bool joinCell(Cell &lhs, const Cell &rhs);
 
-void joinReadEntryOnly(std::map<llvm::GlobalVariable *, Cell> &target,
+void joinMayUseEntryOnly(std::map<llvm::GlobalVariable *, Cell> &target,
                        const State &source);
 
 unsigned registerBitWidth(llvm::GlobalVariable *global);
@@ -334,10 +334,10 @@ bool isIgnored(const RegisterUnit &unit,
                const NativeRegisterSummaryOptions &options);
 
 // DF 在 ABI 边界（函数入口、调用之后）按约定必须是 0；值侧由入口/调用点直接
-// 给常量，Demand 侧也据此跳过（见 RegisterEliminationModel.cpp 的实现注释）。
+// 给常量，活跃性侧也据此跳过（见 RegisterEliminationModel.cpp 的实现注释）。
 bool isAbiBoundaryZeroRegister(llvm::StringRef name);
 
-// Demand 定点收敛后生成到 IR 的宽度计划（result/value 坐标，已按受支持宽度取整）。
+// 活跃性定点收敛后生成到 IR 的宽度计划（result/value 坐标，已按受支持宽度取整）。
 // Reads: partial_read 调用 → 收窄后的读宽度；Writes: 寄存器写（partial_write 调用
 // 或整寄存器 store）→ 写入值里真正被观察到的低位数（0 = 不参与值窄化）。
 struct PartialWidthPlan {
@@ -484,7 +484,7 @@ public:
 
   void applyUnknownExternalCallEffect(State &state);
 
-  void runTopDownDemand();
+  void runTopDownLiveness();
 
   // 可观察性分析（第 9 代的第一步，只用于诊断/裁剪Demand 分析初始值）：
   // 对每个函数 × 寄存器，判断"入口值 U 是否可能被可观察地使用"。
@@ -496,65 +496,65 @@ public:
   // 调用"没有函数体"的 callee 的实参（外部代码看不到，一律算 used）。
   // 保守规则：拿不准就算 used；地址被取/接口不可改的函数全算 used。
   //
-  // 用途：`ReadEntry` 里没有被可观察使用的位不应该成为参数，也不应该向
-  // callee 要值——hexx64 的 ZMM0 128 位返回槽就是被一个死读经EntryDemand放大出来的
+  // 用途：`MayUseEntry` 里没有被可观察使用的位不应该成为参数，也不应该向
+  // callee 要值——hexx64 的 ZMM0 128 位返回槽就是被一个死读经LiveIn放大出来的
   // （见 logs/20261119-02-abi-undefined-bits-plan.md）。
   void computeUsedInputs();
-  // 诊断输出：按寄存器汇总"ReadEntry 存在但不可观察"的函数数，以及可剪掉的
+  // 诊断输出：按寄存器汇总"MayUseEntry 存在但不可观察"的函数数，以及可剪掉的
   // 调用点实参Demand 数。不动 IR，用于评估裁剪收益。
   void reportUnobservableInputs();
 
   // 诊断输出：寄存器写的观察位统计（observed=0 表示"写了没人读"）。只统计，
-  // 不据此改 IR——"Demand 没覆盖"不等于"值没人观察"。
+  // 不据此改 IR——"活跃位没覆盖"不等于"值没人观察"。
   void reportWriteObservations();
   std::map<llvm::Function *, std::pair<uint64_t, uint64_t>>
       WriteObservationStats;
   std::map<llvm::Function *, std::map<std::string, uint64_t>>
       DeadWritesByRegister;
 
-  // 定点结束后计算并打印"Demand从哪来"：基于最终收敛的 Demand 图与单寄存器
-  // 后向归因，追踪本地读 / 外部实参 / ABI 根函数以及经 callee ReadEntry 反向
+  // 定点结束后计算并打印"Demand从哪来"：基于最终收敛的 活跃性图与单寄存器
+  // 后向归因，追踪本地读 / 外部实参 / ABI 根函数以及经 callee MayUseEntry 反向
   // 传播的边，区分真实源头与纯透传节点。
-  std::vector<NativeRegisterDemandOriginReport> computeDemandOrigins() const;
-  void reportDemandOrigins() const;
+  std::vector<NativeRegisterLivenessOriginReport> computeLivenessOrigins() const;
+  void reportLivenessOrigins() const;
 
-  void initializeAbiReturnDemand(FunctionDemand &demand) const;
+  void initializeAbiReturnLive(FunctionLiveness &liveness) const;
 
   // 读结果的值Demand。值层没分析到的值按满宽处理（三道保险之一，见
-  // computeValueDemands 的注释）。
+  // computeDemandedBits 的注释）。
   llvm::APInt
-  valueDemand(llvm::Value *value,
-              const std::map<llvm::Value *, llvm::APInt> &valueDemands) const;
+  demandedBitsFor(llvm::Value *value,
+              const std::map<llvm::Value *, llvm::APInt> &demandedBits) const;
 
-  std::map<llvm::Function *, RegisterDemand>
-  analyzeCallerDemand(llvm::Function &function);
+  std::map<llvm::Function *, RegisterLiveSet>
+  analyzeCallerLiveness(llvm::Function &function);
 
-  // true = 当前这遍 demand 用值层（读掩码 + 写观察位初始值的两层定点，供宽度
+  // true = 当前这遍 liveness 用值层（读掩码 + 写观察位初始值的两层定点，供宽度
   // 窄化收集计划）；false = 纯寄存器层（读按声明宽度、写按声明范围擦除）。
-  bool UseValueDemandLayer = true;
+  bool UseDemandedBitsLayer = true;
 
-  // 每个函数的宽度计划。analyzeCallerDemand 每次覆盖该函数的表，外层 worklist
+  // 每个函数的宽度计划。analyzeCallerLiveness 每次覆盖该函数的表，外层 worklist
   // 排空时留下的就是定点解。
   std::map<llvm::Function *, PartialWidthPlan> WidthPlans;
 
   // 把 WidthPlans 生成到 IR（读收窄 + 写值截断），返回改动条数。
   uint64_t applyPartialWidthNarrowing();
 
-  // 块级寄存器后向走查。valueDemands 非空时（宽度窄化 pass）读按值层Demand位记账；
-  // 为空时（最终 demand）读按 IR 里的声明宽度整段记账——宽度已经在 IR 里，不需要
+  // 块级寄存器后向走查。demandedBits 非空时（宽度窄化 pass）读按值层Demand位记账；
+  // 为空时（最终 liveness）读按 IR 里的声明宽度整段记账——宽度已经在 IR 里，不需要
   // 值层。observedWrites 非空时额外记录每个寄存器写指令在"该写之后"仍被读的位
   // （寄存器坐标）：写覆盖的位里只有这些位需要写入值，这是宽度窄化 pass 用来
   // 收窄写入值的按位活跃信息。store 记录整寄存器、
   // partial_write 记录写入位段，未写位不算该写提供的值。
-  RegisterDemand
-  liveBeforeBlock(llvm::BasicBlock &block, RegisterDemand live,
-                  std::map<llvm::Function *, RegisterDemand> &additions,
-                  const std::map<llvm::Value *, llvm::APInt> *valueDemands,
+  RegisterLiveSet
+  liveBeforeBlock(llvm::BasicBlock &block, RegisterLiveSet live,
+                  std::map<llvm::Function *, RegisterLiveSet> &additions,
+                  const std::map<llvm::Value *, llvm::APInt> *demandedBits,
                   std::map<llvm::Instruction *, llvm::APInt> *observedWrites);
 
-  void applyBackwardCallDemand(
-      llvm::CallBase &call, RegisterDemand &live,
-      std::map<llvm::Function *, RegisterDemand> &additions);
+  void applyCallLiveness(
+      llvm::CallBase &call, RegisterLiveSet &live,
+      std::map<llvm::Function *, RegisterLiveSet> &additions);
 
   llvm::MDNode *registerNode(llvm::LLVMContext &context,
                              const RegisterUnit &unit) const;
@@ -562,7 +562,7 @@ public:
   llvm::MDNode *registerSummaryNode(llvm::LLVMContext &context,
                                     llvm::GlobalVariable *global,
                                     const Cell &cell,
-                                    const FunctionDemand &demand) const;
+                                    const FunctionLiveness &liveness) const;
 
   void attachMetadata();
 
@@ -578,20 +578,20 @@ private:
   std::map<llvm::Function *, std::set<llvm::Function *>> Calls;
   std::map<llvm::Function *, std::set<llvm::Function *>> Callers;
   // 可观察性分析结果：函数 × 寄存器的入口值是否可能被可观察地使用。
-  // 注意与 Effects 里的 ReadEntry 区分：ReadEntry 是"入口值被读过"（定义线索），
+  // 注意与 Effects 里的 MayUseEntry 区分：MayUseEntry 是"入口值被读过"（定义线索），
   // 这里是"读到的值最终有没有人观察"（使用线索）。
   std::map<llvm::Function *, std::set<std::string>> UsedInputs;
 
-  // Demand 来源诊断：按寄存器记录"caller 在调用点把该寄存器的Demand传给 callee"的边。
-  // 定点结束后用它找Demand 的源头（没有入边的函数）和纯透传节点（既不读也不写该
-  // 寄存器、只是把Demand传下去的函数）。见 reportDemandOrigins。
+  // 活跃性来源诊断：按寄存器记录"caller 在调用点把该寄存器的Demand传给 callee"的边。
+  // 定点结束后用它找活跃性的源头（没有入边的函数）和纯透传节点（既不读也不写该
+  // 寄存器、只是把Demand传下去的函数）。见 reportLivenessOrigins。
   std::map<std::string,
            std::map<llvm::Function *, std::set<llvm::Function *>>>
-      DemandEdges;
-  std::vector<NativeRegisterDemandOriginReport> DemandOriginReports;
+      LivenessEdges;
+  std::vector<NativeRegisterLivenessOriginReport> LivenessOriginReports;
 
   std::map<llvm::Function *, FunctionEffect> Effects;
-  std::map<llvm::Function *, FunctionDemand> Demands;
+  std::map<llvm::Function *, FunctionLiveness> Liveness;
   std::set<llvm::Value *> CrossBlockValues;
   std::map<llvm::Function *, FunctionFlow> StableFlows;
   std::vector<NativeRegisterExternalCallsite> ExternalCallsites;
@@ -599,7 +599,7 @@ private:
                    std::unique_ptr<NativeStackAddressAnalysis>>
       StackAddressAnalyses;
   mutable std::map<llvm::Function *, std::set<StackSlotKey>> StackAdjustmentSlots;
-  static const FunctionDemand EmptyDemand;
+  static const FunctionLiveness EmptyLiveness;
 };
 
 } // namespace notdec::bin2llvm

@@ -4,17 +4,17 @@
 
 首先在 CallGraph SCC 上自底向上分析，收集每个寄存器按位的三类事实（与调用者无关）：
 
-1. **ReadEntry**：入口值在被覆盖前被读过（参数候选）。入口值被读过说明很可能存在参数；反之即使原本有参数，函数内完全不用，也等价于无此参数。
+1. **MayUseEntry**：入口值在被覆盖前被读过（参数候选）。入口值被读过说明很可能存在参数；反之即使原本有参数，函数内完全不用，也等价于无此参数。
    - 特殊情况：参数在原位置直接透传给其他函数，中间没有任何显式读写。
-2. **MayNonEntry**：出口处可能已被本函数（或内部调用）改写过。对调用者而言，被改写过的位不能再假定保留原值（callee-saved 寄存器通过保存槽识别单独处理）。
-3. **MayEntry**：出口处可能仍是入口值。若为 false，说明该位在调用后一定不再是原值。
+2. **MayBeDefined**：出口处可能已被本函数（或内部调用）改写过。对调用者而言，被改写过的位不能再假定保留原值（callee-saved 寄存器通过保存槽识别单独处理）。
+3. **MayBeEntry**：出口处可能仍是入口值。若为 false，说明该位在调用后一定不再是原值。
 
 外部导入函数严格按**调用约定（ABI）**建模被改动与被保留的寄存器：
 
-- **内部函数（有函数体）**：参数和返回值都按"使用线索"判定。参数来自自底向上 `ReadEntry`；返回值需汇总所有 caller，看调用点之后用到了哪些被该函数改写过的位。
+- **内部函数（有函数体）**：参数和返回值都按"使用线索"判定。参数来自自底向上 `MayUseEntry`；返回值需汇总所有 caller，看调用点之后用到了哪些被该函数改写过的位。
 - **外部导入函数**：返回值同样可按调用点后续使用推断；参数则没有函数体，需按调用点的"定义线索"推断（见下节）。
 
-第一遍自底向上分析时，未知外部函数按 clobber 处理（不假设其输入），这会漏掉"入口值直接透传给外部函数"的场景（例如 `int f(int x) { g(x); }` 中 `g` 的参数尚未确定时，`f` 无法推出对 `x` 的读取）。因此流程拆成两遍：第一遍收集调用点证据并推断外部函数参数与 vararg 尾参，第二遍带入最终外部签名重跑完整分析。内部调用在第一遍就能直接代入 callee 的 `ReadEntry`，因此不受影响。
+第一遍自底向上分析时，未知外部函数按 clobber 处理（不假设其输入），这会漏掉"入口值直接透传给外部函数"的场景（例如 `int f(int x) { g(x); }` 中 `g` 的参数尚未确定时，`f` 无法推出对 `x` 的读取）。因此流程拆成两遍：第一遍收集调用点证据并推断外部函数参数与 vararg 尾参，第二遍带入最终外部签名重跑完整分析。内部调用在第一遍就能直接代入 callee 的 `MayUseEntry`，因此不受影响。
 
 ## 未知外部参数与 vararg 处理
 
@@ -26,15 +26,15 @@
 - **CallClobber**：前一次调用弄脏的（不算）
 - **Mixed**：多条路径合并后来源不唯一
 
-## Demand 传播（双向不动点）
+## 活跃性传播（双向不动点）
 
-汇总所有 caller 对 callee 的使用Demand，反推每个函数的返回值和调用点活跃位：
+汇总所有 caller 对 callee 的使用活跃性，反推每个函数的返回值和调用点活跃位：
 
-- **根函数（顶层导出 / 无内部 caller）**：按 ABI 主输出寄存器（如 `RAX`）注入初始 `ExitDemand`。
-- **ExitDemand（返回值判定的关键）**：函数退出时调用者还会使用的寄存器位。多个 caller 的Demand取并集（部分调用点可能忽略返回值）。`shapeForInternalFunction` 要求 `MayNonEntry && ExitDemand`，返回槽按 `ExitDemandMask & MayNonEntryMask` 收窄。
-- **函数内计算**：采用"寄存器级按位反向 liveness + SSA 值级位Demand"两层不动点，把寄存器写的实际观察位反馈给值层，收窄宽读带来的虚假位Demand。
-- **跨函数传播**：Demand在调用边界上是双向的（caller → callee 传 `ExitDemand`；callee → caller 传入口与返回透传Demand），因此以单调 worklist 不动点迭代至收敛。
-- **EntryDemand**：函数入口处活跃（live-in）的寄存器位。因可能包含部分写（读改写）的保留位，内部函数形参实际以 `ReadEntryMask`（以及返回槽透传位 `ReturnEntryMask`）为准，不直接使用 `EntryDemand`。
+- **根函数（顶层导出 / 无内部 caller）**：按 ABI 主输出寄存器（如 `RAX`）注入初始 `LiveOut`。
+- **LiveOut（返回值判定的关键）**：函数退出时调用者还会使用的寄存器位。多个 caller 的活跃性取并集（部分调用点可能忽略返回值）。`shapeForInternalFunction` 要求 `MayBeDefined && LiveOut`，返回槽按 `LiveOutMask & MayBeDefinedMask` 收窄。
+- **函数内计算**：采用"寄存器级按位反向活跃性 + SSA 值级被观察位"两层不动点，把寄存器写的实际观察位反馈给值层，收窄宽读带来的虚假被观察位。
+- **跨函数传播**：活跃性在调用边界上是双向的（caller → callee 传 `LiveOut`；callee → caller 传入口与返回透传活跃性），因此以单调 worklist 不动点迭代至收敛。
+- **LiveIn**：函数入口处活跃（live-in）的寄存器位。因可能包含部分写（读改写）的保留位，内部函数形参实际以 `MayUseEntryMask`（以及返回槽透传位 `ReturnEntryMask`）为准，不直接使用 `LiveIn`。
 
 ---
 
@@ -100,8 +100,8 @@
 机器码 -> p-code -> PcodeToLLVM
   -> 前置栈帧/变参/canary 处理
   -> NativeRegisterSummary
-      自底向上 SCC 不动点（ReadEntry / MayEntry / MayNonEntry）
-      跨函数Demand 传播（ExitDemand）
+      自底向上 SCC 不动点（MayUseEntry / MayBeEntry / MayBeDefined）
+      跨函数活跃性传播（LiveOut）
   -> NativeRegisterElimination
 ```
 
@@ -142,7 +142,7 @@ x86 指令大量只读写寄存器的一部分（写 `EAX` 清零 `RAX` 高 32 �
 方案将粒度从"整寄存器"细化为"寄存器的 bit 区间（range）"：
 
 - **提升层**：部分读写统一展开为 `notdec.partial_read` / `notdec.partial_write` intrinsic；
-- **分析与 SSA**：`NativeRegisterSummary` 的 effect/demand 和 `NativeRegisterElimination` 的 SSA 变量均按 bit 区间维护，`RAX[0:32]`、`RAX[32:32]`、`ZMM0[0:64]` 各自拥有独立的 SSA 值与 PHI，整寄存器访问化为区间的拆分与拼装；
+- **分析与 SSA**：`NativeRegisterSummary` 的 effect/活跃性和 `NativeRegisterElimination` 的 SSA 变量均按 bit 区间维护，`RAX[0:32]`、`RAX[32:32]`、`ZMM0[0:64]` 各自拥有独立的 SSA 值与 PHI，整寄存器访问化为区间的拆分与拼装；
 - **前置规整与终态清理**：前置 `canonicalizeRegisterPointerPhiLoads` 将 InstCombine 生成的"PHI 指针的 load"规整回"load 的 PHI"；末尾由 `NativeRegisterFinalCleanup` 统一清理无用寄存器全局与 helper。
 
 ## 6. 第 5 代：外部函数签名推断、两遍 summary 与特殊寄存器
@@ -152,14 +152,14 @@ x86 指令大量只读写寄存器的一部分（写 `EAX` 清零 `RAX` 高 32 �
 ```text
 第一遍 NativeRegisterSummary（仅自底向上 effect + 收集未知外部/vararg 调用点证据）
   -> inferExternalCallShapes（外部参数与 vararg 尾参推断）
-  -> 第二遍 NativeRegisterSummary（带入外部签名，跑完整 effect + 双向Demand + metadata）
+  -> 第二遍 NativeRegisterSummary（带入外部签名，跑完整 effect + 双向活跃性 + metadata）
 ```
 
 - **外部参数推断**：依据调用点前的 `Local`/`FloatLocal`/`Entry`/`CallClobber`/`Mixed` 证据，只统计调用前被本函数显式写入（`Local`）的连续 ABI 参数前缀，排除 `CallClobber` 与已消费的临时值；浮点槽要求 `FloatLocal`（`float_write` 标记），避免把 `movq` 等整数打包误判为浮点参数；vararg 外部函数按各调用点独立推断尾参。
 - **未知外部返回槽（保守规则）**：整型返回（`RAX`，排除 `RDX`）与浮点返回（`XMM0` 优先，有 x87 证据时选 `ST0`）互斥；旧 call 若已有非 void 返回类型则作为最高优先级证据，否则退回"调用后状态占位被实际读取（非死值）"的证据。
 - **特殊寄存器处理**：
-  - **DF 标志**：ABI 规定函数入口与调用返回后 `DF` 恒为 0。值侧在边界直接定为常量 0，Demand 侧跳过 `DF` 不记录Demand（`isAbiBoundaryZeroRegister`），避免 `repz cmpsb`/`movs*` 等循环在调用图上扩散无意义的Demand 链。
-  - **x87（`ST0`/`ST1` 窗口）**：p-code 提升层将 `ST0`/`ST1` 建模为 80 位寄存器全局并直接展开窗口内运算，深层栈 `ST2`..`ST7` 留在库内（仅保留 push/pop/peek/poke 四个衔接 intrinsic）。由此 `ST0`（SysV `long double` 返回）直接复用与 `RAX`/`XMM0` 相同的静态分析、Demand 传播与签名路径。
+  - **DF 标志**：ABI 规定函数入口与调用返回后 `DF` 恒为 0。值侧在边界直接定为常量 0，活跃性侧跳过 `DF` 不记录Demand（`isAbiBoundaryZeroRegister`），避免 `repz cmpsb`/`movs*` 等循环在调用图上扩散无意义的活跃性链。
+  - **x87（`ST0`/`ST1` 窗口）**：p-code 提升层将 `ST0`/`ST1` 建模为 80 位寄存器全局并直接展开窗口内运算，深层栈 `ST2`..`ST7` 留在库内（仅保留 push/pop/peek/poke 四个衔接 intrinsic）。由此 `ST0`（SysV `long double` 返回）直接复用与 `RAX`/`XMM0` 相同的静态分析、活跃性传播与签名路径。
 
 ## 7. 当前完整流程
 
@@ -176,10 +176,10 @@ ELF 机器码
       canonicalizeRegisterPointerPhiLoads / PreSummaryPeephole / x87 窗口规整
       NativeVarArgRewrite（变参序言 -> llvm.va_start）
   -> 第一遍 NativeRegisterSummary
-      自底向上 effect + 收集未知外部/vararg 调用点证据（不跑 demand）
+      自底向上 effect + 收集未知外部/vararg 调用点证据（不跑活跃性）
   -> inferExternalCallShapes（外部参数 / vararg 尾参推断）
   -> 第二遍 NativeRegisterSummary
-      自底向上 effect -> 双向Demand 不动点（含函数内寄存器/值两层定点）
+      自底向上 effect -> 双向活跃性不动点（含函数内寄存器/值两层定点）
       -> 可选寄存器感知 DCE -> 写入 metadata
   -> 构建初始签名形状（含间接调用输入推断与尾调用栈参数传播）
   -> 逐函数构建 range SSA（调用点统一占位 + 收集被读证据）
@@ -211,10 +211,10 @@ ELF 机器码
 2. **禁用 `poison` / `undef` / `freeze(poison)` 表示未知**
    - LLVM 允许将 `poison` 细化为任意具体值（如 `freeze(poison)` 会被 InstCombine 折叠为 0），会静默篡改语义并丢失归因。凡表示"寄存器值未知"一律使用 `notdec.unknown.*` + `!notdec.unknown.source`。
 
-3. **边界两侧的位必须闭合（双向Demand）**
-   - **返回侧收窄**：返回槽只覆盖 `ExitDemand ∩ MayNonEntry`；callee 从未改写过的位直接由调用者调用前值保留，不塞入返回槽。
-   - **入口侧闭合**：返回槽中"某些路径上仍为入口值"的位（`ReturnEntryMask = ExitDemand ∩ MayEntry ∩ MayNonEntry`）必须并入入口形参（`paramMask = ReadEntryMask | ReturnEntryMask`），否则函数体在未写路径上只能寄存器读（适用于接口可改的内部通用寄存器；浮点返回与变参函数暂不扩展）。
-   - **调用点侧闭合**：若只扩入口形参而不要求调用点提供对应位，会把函数内寄存器读转嫁成调用点 unknown。因此在 `applyBackwardCallDemand` 中同步将 callee 入口需要的位（`ReadEntry | (ReturnEntryMask ∩ live)`）加回调用点的 live Demand；跨函数Demand 传播也随之成为**双向单调 worklist 不动点**（caller → callee 传 `ExitDemand`，callee → caller 传入口/透传Demand），保证接口值在调用边界两侧闭合。
+3. **边界两侧的位必须闭合（双向活跃性）**
+   - **返回侧收窄**：返回槽只覆盖 `LiveOut ∩ MayBeDefined`；callee 从未改写过的位直接由调用者调用前值保留，不塞入返回槽。
+   - **入口侧闭合**：返回槽中"某些路径上仍为入口值"的位（`ReturnEntryMask = LiveOut ∩ MayBeEntry ∩ MayBeDefined`）必须并入入口形参（`paramMask = MayUseEntryMask | ReturnEntryMask`），否则函数体在未写路径上只能寄存器读（适用于接口可改的内部通用寄存器；浮点返回与变参函数暂不扩展）。
+   - **调用点侧闭合**：若只扩入口形参而不要求调用点提供对应位，会把函数内寄存器读转嫁成调用点 unknown。因此在 `applyCallLiveness` 中同步将 callee 入口需要的位（`MayUseEntry | (ReturnEntryMask ∩ live)`）加回调用点的 live 位；跨函数活跃性传播也随之成为**双向单调 worklist 不动点**（caller → callee 传 `LiveOut`，callee → caller 传入口/透传活跃性），保证接口值在调用边界两侧闭合。
 
 ## 9. 已知边界与押后项
 
@@ -222,12 +222,12 @@ ELF 机器码
 - 外部 libm `long double` 原型（`sqrtl`/`round`）、`complex long double` 返回及多 `long double` 结构体返回押后。
 - 栈参数绑定（将调用前压栈参数还原为 call 实参）仍在持续收口。
 
-## 10. 寄存器接口：按 Demand 建返回槽，入口形参按共享成本保留，后置按真 sink 裁剪
+## 10. 寄存器接口：按 LiveOut 建返回槽，入口形参按共享成本保留，后置按真 sink 裁剪
 
 早期想法是"接口激进：先把 clobber 都建成返回槽/入口形参，再单独 pass 裁剪"。
 2026-11-25 的实测否定了这个方向：
 
-- 全量 `MayNonEntry` seed 会把返回 struct 撑大，aggregate 整块转发让 useful 分析
+- 全量 `MayBeDefined` seed 会把返回 struct 撑大，aggregate 整块转发让 useful 分析
   把接口图连成大分量；hexx64 寄存器读 5,737 → 23,689。
 - 从 clone 里"发现残读再注入入口形参"没有 feed 检查；hexx64 5,719 → 22,057，
   unknown 21 → 6,165，fortune 回归失败。
@@ -236,17 +236,17 @@ ELF 机器码
 
 因此当前规则是：
 
-1. **返回槽按 Demand 建**：只建 `ExitDemand ∩ MayNonEntry`；`MayNonEntry=0`
-   用 caller 的 pre-call 值；`MayNonEntry=1 && MayEntry=1` 的透传位并入入口
+1. **返回槽按活跃性建**：只建 `LiveOut ∩ MayBeDefined`；`MayBeDefined=0`
+   用 caller 的 pre-call 值；`MayBeDefined=1 && MayBeEntry=1` 的透传位并入入口
    形参。不建"所有写过的位"的返回槽。
-2. **入口形参按 `ReadEntry` 建，不做无来源的扩张**：形参的价值在于让 caller
+2. **入口形参按 `MayUseEntry` 建，不做无来源的扩张**：形参的价值在于让 caller
    算一次、多个调用点共享；没有真实来源时 callee 自己读寄存器是等价的，甚至
    更好（不会把 unknown 摊到每个调用点）。selective entry-param 已回退。
 3. **interface-pruning 只裁发明通道**：
    - sink 只认 ABI 输出槽（外部可见定义）、ABI 实参、逃逸内存 store、
      branch/switch、resume；外部可见定义的发明返回字段不是 sink；
    - address-taken 仍保守整块当 sink（间接 callee 不可解析）；
-   - 一次全局 Demand 闭包决定每个函数的新签名，按闭包做一次函数体重建
+   - 一次全局 使用闭包决定每个函数的新签名，按闭包做一次函数体重建
      （body rebuild）、批量替换旧函数；不再有 scalarize / 多轮 apply。
 4. **边界保持寄存器读**：unknown external/indirect 调用后的非 ABI post-state
    是信息缺失边界。剩余读的大头是调用前的窄寄存器读（caller 为 callee 形参

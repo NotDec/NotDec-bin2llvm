@@ -77,7 +77,7 @@ O(ops × blocks log blocks)。改成进循环前算一次。
    `Replacement` 在阶段内只做删除、不做新增，可以用保守集合），或把绑定值索引起来。
 2. `forgetReplacementValue()` 每次删指令都线性扫整个 `Replacement` map（≈6%），
    可加反向索引。
-3. `std::map<llvm::Value*, ...>` 系列本身（`resolve`/`Demands`/`ValueMap`）可换
+3. `std::map<llvm::Value*, ...>` 系列本身（`resolve`/`demandedBitMap`/`ValueMap`）可换
    `DenseMap`。
 
 # 附带发现：输出不确定（同一二进制两次运行不同）

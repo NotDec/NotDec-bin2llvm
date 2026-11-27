@@ -38,20 +38,20 @@
 
 | 文件 | 内容 |
 |---|---|
-| `lib/passes/register/RegisterSummaryInternal.h` | `computeValueDemands` 增加 `observedWrites` 参数；`liveBeforeBlock` 增加观察输出参数与注释 |
+| `lib/passes/register/RegisterSummaryInternal.h` | `computeDemandedBits` 增加 `observedWrites` 参数；`liveBeforeBlock` 增加观察输出参数与注释 |
 | `lib/passes/register/RegisterSummarySupport.cpp` | 新增 `observedValueMask`（寄存器坐标 → 值坐标）；寄存器 store / partial_write 的值按观察位 seed（第一轮/未记录仍满宽）；`icmp`/`fcmp` 从"无条件 seed 操作数"改成 transfer（结果有需求才要操作数全位）；`select` 条件补需求 |
-| `lib/passes/register/RegisterSummarySignature.cpp` | 走查时在 `eraseDemand` 之前记录 `live ∩ 写入位段`；32 位 GPR 写只观察低 32 位；`reportWriteObservations` 诊断 |
-| `lib/passes/register/RegisterSummaryRewrite.cpp` | `analyzeCallerDemand` 两层交替到不动点；收集死写；`NOTDEC_TRACE_DEMAND` 按轮输出 |
+| `lib/passes/register/RegisterSummarySignature.cpp` | 走查时在 `killLive` 之前记录 `live ∩ 写入位段`；32 位 GPR 写只观察低 32 位；`reportWriteObservations` 诊断 |
+| `lib/passes/register/RegisterSummaryRewrite.cpp` | `analyzeCallerLiveness` 两层交替到不动点；收集死写；`NOTDEC_TRACE_LIVENESS` 按轮输出 |
 
 语义要点：
 
-- 观察位 = "该写之后、被下一次写覆盖之前"仍被读的位：走查在 `eraseDemand`
+- 观察位 = "该写之后、被下一次写覆盖之前"仍被读的位：走查在 `killLive`
   之前取 `live ∩ 写入位段`，天然就是这个集合。整寄存器 store 记整寄存器；
   partial_write 记写入位段；x86-64 的 32 位 GPR 写只记低 32 位（高位是清零，
   不是这次写提供的值）。
 - 单调性：观察位越窄 → 值层 seed 越窄 → 读的位需求越窄 → 走查 live 越窄，
   每轮都是上界；从满宽下降，停在最大不动点，不会比真实需求少。
-- 三道保险不变：表里查不到的值仍按全宽（`valueDemand` 默认全 1）、未记录的写
+- 三道保险不变：表里查不到的值仍按全宽（`demandedBitsFor` 默认全 1）、未记录的写
   按满宽、未知调用/别名走查给宽解。
 - 内层块级走查只在"这一遍没有改动任何块"时采用该遍的观察结果（否则观察位是
   中途状态的欠近似）。
@@ -59,14 +59,14 @@
 
 ### 诊断
 
-`NOTDEC_TRACE_DEMAND=<寄存器名>` 现在会额外输出：
+`NOTDEC_TRACE_LIVENESS=<寄存器名>` 现在会额外输出：
 
 ```
 DEMANDROUND fn=... round=N
-  READ bb=... off=... width=... demand=...
+  READ bb=... off=... width=... bits=...
   LIVEMASK bb=... in=... out=...
   WRITE bb=... observed=...
-  ENTRY round=N demand=...
+  ENTRY round=N bits=...
 ```
 
 `--register-ssa-summary` 会多一行：
@@ -85,17 +85,17 @@ Native register write observations: dead=62032 live=400223 RAX:98128 ...
   算值 intrinsic、`notdec.partial_read.*`、`notdec.unknown.*`、位段抽取插入）。
   绝不删 store、真实调用、终结指令、alloca、`notdec.register.*` 里的有状态 helper。
 - `RegisterSummaryAnalyzer::run` 增加 `PruneDeadRegisterValues`：DCE 之后**重跑
-  一遍完整分析**（Effects/ReadEntry 依赖这些读），然后才 attach metadata。
+  一遍完整分析**（Effects/MayUseEntry 依赖这些读），然后才 attach metadata。
 - pipeline 配置新增 `register-elimination.value_dce`（默认 false）。
 
 **为什么默认关**：拿 fortune 做实验（172 个死写、清 164 个值、删 104 条指令），
 `register-elimination` 之后的 IR 出现新的 callee-saved 入口寄存器读、`FUN_4db0` 的
 返回类型从 `void` 变成 `i64`（多出 RBP 返回槽）。排查出第一个根因是：
 
-- `applyBackwardCallDemand` 对 noreturn callee 直接 `live.clear(); return;`，
+- `applyCallLiveness` 对 noreturn callee 直接 `live.clear(); return;`，
   **跳过了 callee 的入口需求**。于是 `FUN_4db0` 在 `call @FUN_27a0()`（noreturn）之前
   给 RDI 准备的实参被当成死写，DCE 把值换成 0 → 实参丢了。已修：noreturn 只清
-  返回后的 live，调用点读的入口位继续往下走（`DEMANDEXIT` 语义不变）。
+  返回后的 live，调用点读的入口位继续往下走（`LIVEOUT` 语义不变）。
 
 修完后 fortune 仍不通过（callee-saved 返回槽差异），说明还有别的地方"需求没覆盖
 = 没人用"不成立（例如 ABI 边界/返回槽的闭环依赖签名决策，而不是纯 liveness）。
@@ -105,7 +105,7 @@ Native register write observations: dead=62032 live=400223 RAX:98128 ...
 
 ### 顺带修掉的 bug：noreturn 调用的入口需求
 
-`applyBackwardCallDemand` 原来：
+`applyCallLiveness` 原来：
 
 ```cpp
 if (effect.NoReturn) { live.clear(); return; }   // 入口需求也被跳过了
@@ -148,10 +148,10 @@ lifted IR 里 `%R11D = partial_read.i64.i32(@R11)` 的值确实被写进 R15、�
 的 R11 垃圾，但 IR 语义上会被返回。需求分析要求 R11 入口位是"忠实"的，
 要切断只能把"整数返回的高位是 ABI 未定义"建模出来（交接文档 §7 的待办），
 不能靠收窄/删除。`FUN_1d01c0` 的 `setcc/and/test` 那条链在单函数视角下已经能
-收到 8 位（`DEMANDROUND` round 2 起 `demand=FF`，入口需求为空），但全量里它的
+收到 8 位（`DEMANDROUND` round 2 起 `bits=FF`，入口需求为空），但全量里它的
 `read_entry_mask` 仍是 `0xFFFFFF00`——那是 forward 分析的"读过哪些入口位"，
-不是收窄后的 demand；两者的口径差异见 `RegisterSignatureSlots.cpp` 的
-ReadEntryMask/EntryDemandMask 注释。
+不是收窄后的位掩码；两者的口径差异见 `RegisterSignatureSlots.cpp` 的
+MayUseEntryMask/LiveInMask 注释。
 
 ## 下一步（按收益排序）
 
@@ -159,9 +159,9 @@ ReadEntryMask/EntryDemandMask 注释。
    RAX 高位标成 `notdec.abi_undefined`，并让需求不在这些位上闭环。这是切断
    R10/R11/R8/R9 链的关键，预计能消掉 30+31+36+96 个 `return_binding` unknown
    里的一部分。
-2. **可观察性阶段 2**：用 `UsedInputs` 裁剪 `ReadEntry`（RDI 144 / RAX 181 /
+2. **可观察性阶段 2**：用 `UsedInputs` 裁剪 `MayUseEntry`（RDI 144 / RAX 181 /
    RSI 38 个 cuttable_callsites），把"读了但没人观察"的入口需求从源头去掉。
-3. **统一 worklist**：把 `computeValueDemands` 和 `liveBeforeBlock` 合并成
+3. **统一 worklist**：把 `computeDemandedBits` 和 `liveBeforeBlock` 合并成
    一个工作项分 `ValueNeeds`/`RegisterNeeds` 的定点，sink 判定换成 LLVM 的
    `wouldInstructionBeTriviallyDead`。本轮的两层交替已经把这个定点的语义固定
    下来，合并主要是省一层循环和让删除判据更硬。
@@ -172,9 +172,9 @@ ReadEntryMask/EntryDemandMask 注释。
 
 | 文件 | 内容 |
 |---|---|
-| `lib/passes/register/RegisterSummarySupport.cpp` | `computeValueDemands` 观察位 seed、icmp/fcmp/select transfer |
+| `lib/passes/register/RegisterSummarySupport.cpp` | `computeDemandedBits` 观察位 seed、icmp/fcmp/select transfer |
 | `lib/passes/register/RegisterSummarySignature.cpp` | `liveBeforeBlock` 观察位、noreturn 入口需求修复、死写诊断 |
-| `lib/passes/register/RegisterSummaryRewrite.cpp` | `analyzeCallerDemand` 两层定点、死写收集、按轮诊断 |
+| `lib/passes/register/RegisterSummaryRewrite.cpp` | `analyzeCallerLiveness` 两层定点、死写收集、按轮诊断 |
 | `lib/passes/register/RegisterSummaryCore.cpp` | DCE 钩子（PruneDeadRegisterValues） |
 | `lib/passes/register/NativeRegisterValueDce.cpp` / `include/.../NativeRegisterValueDce.h` | 寄存器感知 DCE（默认关） |
 | `lib/passes/register/NativeRegisterElimination.cpp`、`lib/core/NativePipeline*.{cpp,h}` | `value_dce` 选项接线（默认 false） |
@@ -205,7 +205,7 @@ ReadEntryMask/EntryDemandMask 注释。
 保留内容：
 
 - 观察位统计（`reportWriteObservations`，`Native register write observations:` 行）；
-- 需求两层定点（P1）与需求图 warning（`reportDemandOrigins`）；
+- 需求两层定点（P1）与需求图 warning（`reportLivenessOrigins`）；
 - 宽度窄化用的 observed bits（`observedValueMask`）。
 
 hexx64 验证：删除前后指标完全一致（unknown 22、本地寄存器读 9230、boundary 783、

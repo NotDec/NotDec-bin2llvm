@@ -40,7 +40,7 @@ struct NativeRegisterPreSummaryPeepholeSummary {
   // forwarding 一段）。提升器把 `repz cmpsb` 展开成
   // `store N, @RCX; %v = load @RCX; icmp eq %v, 0; br 出口/循环`，N>0 时出口
   // 分支不可行，但 Summary 没有寄存器常量传播，会把出口块的 flag load 记成
-  // 入口读（hexx64 的 CF/ZF Demand 图）。前递后由常量折叠把分支折掉。
+  // 入口读（hexx64 的 CF/ZF 活跃性图）。前递后由常量折叠把分支折掉。
   uint64_t ConstantStoreLoadForwards = 0;
   uint64_t ConstantBranchesFolded = 0;
   uint64_t UnreachableBlocksRemoved = 0;

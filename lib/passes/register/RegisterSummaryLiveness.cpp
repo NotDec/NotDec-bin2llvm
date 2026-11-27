@@ -80,8 +80,8 @@ bool Analyzer::callMayReadRegister(const llvm::CallBase &call,
     if (regIt == effectIt->second.Registers.end()) {
       return false;
     }
-    const llvm::APInt &readEntry = regIt->second.ReadEntry;
-    return readEntry.getBitWidth() != 0 && !readEntry.isZero();
+    const llvm::APInt &mayUseEntry = regIt->second.MayUseEntry;
+    return mayUseEntry.getBitWidth() != 0 && !mayUseEntry.isZero();
   }
 
 bool Analyzer::registerValueDiesAfter(llvm::StoreInst &store,

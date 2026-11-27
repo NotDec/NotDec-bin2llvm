@@ -292,9 +292,9 @@ bool testKilledReadDoesNotBecomeInput() {
   const auto *rdiSummary =
       fn == nullptr ? nullptr : registerSummary(*fn, "RDI");
   return expect(rdiSummary != nullptr, "missing RDI summary") &&
-         expect(!rdiSummary->ReadEntry,
-                "killed RDI read was incorrectly marked readEntry") &&
-         expect(rdiSummary->MayNonEntry, "RDI write was not marked modified");
+         expect(!rdiSummary->MayUseEntry,
+                "killed RDI read was incorrectly marked MayUseEntry") &&
+         expect(rdiSummary->MayBeDefined, "RDI write was not marked modified");
 }
 
 bool testPartialWriteDoesNotReadEntryByItself() {
@@ -328,17 +328,17 @@ bool testPartialWriteDoesNotReadEntryByItself() {
     return text;
   };
   return expect(raxSummary != nullptr, "missing partial write RAX summary") &&
-         expect(!raxSummary->ReadEntry,
-                "partial write helper was incorrectly marked readEntry") &&
-         expect(raxSummary->MayEntry,
+         expect(!raxSummary->MayUseEntry,
+                "partial write helper was incorrectly marked MayUseEntry") &&
+         expect(raxSummary->MayBeEntry,
                 "partial write did not preserve untouched RAX bits") &&
-         expect(raxSummary->MayNonEntry,
+         expect(raxSummary->MayBeDefined,
                 "partial write was not marked as modifying RAX") &&
-         expect(lower(raxSummary->ReadEntryMaskHex) == "",
+         expect(lower(raxSummary->MayUseEntryMaskHex) == "",
                 "partial write read entry bits") &&
-         expect(lower(raxSummary->MayEntryMaskHex) == "ffffffff",
+         expect(lower(raxSummary->MayBeEntryMaskHex) == "ffffffff",
                 "partial write killed untouched low bits") &&
-         expect(lower(raxSummary->MayNonEntryMaskHex) == "ffffffff00000000",
+         expect(lower(raxSummary->MayBeDefinedMaskHex) == "ffffffff00000000",
                 "partial write did not mark written high bits");
 }
 
@@ -386,26 +386,26 @@ bool testPartialWriteBitwiseReadEntry() {
   const auto *raxSummary =
       fn == nullptr ? nullptr : registerSummary(*fn, "RAX");
   std::string readMask =
-      raxSummary == nullptr ? "" : raxSummary->ReadEntryMaskHex;
+      raxSummary == nullptr ? "" : raxSummary->MayUseEntryMaskHex;
   std::transform(
       readMask.begin(), readMask.end(), readMask.begin(),
       [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
-  std::string mayEntryMask =
-      raxSummary == nullptr ? "" : raxSummary->MayEntryMaskHex;
+  std::string MayBeEntryMask =
+      raxSummary == nullptr ? "" : raxSummary->MayBeEntryMaskHex;
   std::transform(
-      mayEntryMask.begin(), mayEntryMask.end(), mayEntryMask.begin(),
+      MayBeEntryMask.begin(), MayBeEntryMask.end(), MayBeEntryMask.begin(),
       [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
-  std::string mayNonEntryMask =
-      raxSummary == nullptr ? "" : raxSummary->MayNonEntryMaskHex;
+  std::string mayBeDefinedMask =
+      raxSummary == nullptr ? "" : raxSummary->MayBeDefinedMaskHex;
   std::transform(
-      mayNonEntryMask.begin(), mayNonEntryMask.end(), mayNonEntryMask.begin(),
+      mayBeDefinedMask.begin(), mayBeDefinedMask.end(), mayBeDefinedMask.begin(),
       [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
   return expect(raxSummary != nullptr, "missing bitwise RAX summary") &&
          expect(readMask == "ffffffff",
                 "killed bits were counted as entry reads, kept bits were not") &&
-         expect(mayEntryMask == "ffffffff",
+         expect(MayBeEntryMask == "ffffffff",
                 "untouched low bits lost entry preservation") &&
-         expect(mayNonEntryMask == "ffffffff00000000",
+         expect(mayBeDefinedMask == "ffffffff00000000",
                 "partial write high bits were not marked modified");
 }
 
@@ -437,24 +437,24 @@ bool testPartialReadReadsEntry() {
   const auto *raxSummary =
       fn == nullptr ? nullptr : registerSummary(*fn, "RAX");
   std::string entryMask =
-      raxSummary == nullptr ? "" : raxSummary->EntryDemandMaskHex;
+      raxSummary == nullptr ? "" : raxSummary->LiveInMaskHex;
   std::transform(
       entryMask.begin(), entryMask.end(), entryMask.begin(),
       [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
   return expect(raxSummary != nullptr, "missing partial read RAX summary") &&
-         expect(raxSummary->ReadEntry,
-                "partial read helper was not marked readEntry") &&
+         expect(raxSummary->MayUseEntry,
+                "partial read helper was not marked MayUseEntry") &&
          expect(entryMask == "ffffffff",
-                "partial read did not keep low 32-bit demand mask") &&
-         expect(raxSummary->MayEntry,
+                "partial read did not keep low 32-bit bits mask") &&
+         expect(raxSummary->MayBeEntry,
                 "partial read lost entry value preservation") &&
-         expect(!raxSummary->MayNonEntry,
+         expect(!raxSummary->MayBeDefined,
                 "partial read was incorrectly marked as modifying RAX");
 }
 
-bool testKnownVarArgExternalKeepsFullInputDemand() {
+bool testKnownVarArgExternalKeepsFullInputBits() {
   llvm::LLVMContext context;
-  llvm::Module module("summary-vararg-full-input-demand", context);
+  llvm::Module module("summary-vararg-full-input-bits", context);
 
   notdec::bin2llvm::NativeAbiSpec abi;
   abi.PrototypeName = "__summary_vararg_test";
@@ -505,15 +505,15 @@ bool testKnownVarArgExternalKeepsFullInputDemand() {
   const auto *rcxSummary =
       fn == nullptr ? nullptr : registerSummary(*fn, "RCX");
   std::string entryMask =
-      rcxSummary == nullptr ? "" : rcxSummary->EntryDemandMaskHex;
+      rcxSummary == nullptr ? "" : rcxSummary->LiveInMaskHex;
   std::transform(
       entryMask.begin(), entryMask.end(), entryMask.begin(),
       [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
   return expect(rcxSummary != nullptr, "missing vararg RCX summary") &&
-         expect(rcxSummary->ReadEntry,
+         expect(rcxSummary->MayUseEntry,
                 "known vararg call did not read entry RCX") &&
          expect(entryMask == "ffffffffffffffff",
-                "known vararg call did not keep full RCX demand mask");
+                "known vararg call did not keep full RCX bits mask");
 }
 
 bool testUnknownExternalNoInputsDoesNotReadAbiArguments() {
@@ -545,9 +545,9 @@ bool testUnknownExternalNoInputsDoesNotReadAbiArguments() {
       fn == nullptr ? nullptr : registerSummary(*fn, rsi->getName().str());
   return expect(rdiSummary != nullptr, "missing no-input RDI summary") &&
          expect(rsiSummary != nullptr, "missing no-input RSI summary") &&
-         expect(!rdiSummary->ReadEntry,
+         expect(!rdiSummary->MayUseEntry,
                 "unknown no-input call read entry RDI") &&
-         expect(!rsiSummary->ReadEntry, "unknown no-input call read entry RSI");
+         expect(!rsiSummary->MayUseEntry, "unknown no-input call read entry RSI");
 }
 
 bool testKnownExternalShapeReadsOnlyDeclaredRegister() {
@@ -582,9 +582,9 @@ bool testKnownExternalShapeReadsOnlyDeclaredRegister() {
       fn == nullptr ? nullptr : registerSummary(*fn, rsi->getName().str());
   return expect(rdiSummary != nullptr, "missing known-shape RDI summary") &&
          expect(rsiSummary != nullptr, "missing known-shape RSI summary") &&
-         expect(!rdiSummary->ReadEntry,
+         expect(!rdiSummary->MayUseEntry,
                 "known external shape read undeclared RDI") &&
-         expect(rsiSummary->ReadEntry,
+         expect(rsiSummary->MayUseEntry,
                 "known external shape did not read declared RSI");
 }
 
@@ -639,9 +639,9 @@ bool testKnownVarArgUsesFixedThenCallsiteInputs() {
       evidence = &candidate;
     }
   }
-  if (!expect(baseRdi != nullptr && baseRdi->ReadEntry,
+  if (!expect(baseRdi != nullptr && baseRdi->MayUseEntry,
               "known vararg base summary did not read fixed RDI") ||
-      !expect(baseRsi != nullptr && !baseRsi->ReadEntry,
+      !expect(baseRsi != nullptr && !baseRsi->MayUseEntry,
               "known vararg base summary read RSI tail") ||
       !expect(evidence != nullptr && evidence->Slots.size() == 2,
               "known vararg base summary did not collect tail evidence")) {
@@ -662,9 +662,9 @@ bool testKnownVarArgUsesFixedThenCallsiteInputs() {
   const auto *finalRdx = finalFn == nullptr
                              ? nullptr
                              : registerSummary(*finalFn, rdx->getName().str());
-  return expect(finalRsi != nullptr && finalRsi->ReadEntry,
+  return expect(finalRsi != nullptr && finalRsi->MayUseEntry,
                 "known vararg final summary did not read inferred RSI") &&
-         expect(finalRdx != nullptr && !finalRdx->ReadEntry,
+         expect(finalRdx != nullptr && !finalRdx->MayUseEntry,
                 "known vararg final summary read uninferred RDX");
 }
 
@@ -903,8 +903,8 @@ bool testCalleeReadPropagatesToCallerEntry() {
   const auto *rdiSummary =
       fn == nullptr ? nullptr : registerSummary(*fn, "RDI");
   return expect(rdiSummary != nullptr, "missing caller RDI summary") &&
-         expect(rdiSummary->ReadEntry,
-                "callee readEntry did not propagate to caller entry RDI");
+         expect(rdiSummary->MayUseEntry,
+                "callee MayUseEntry did not propagate to caller entry RDI");
 }
 
 bool testSparseJoinKeepsUntouchedPath() {
@@ -943,17 +943,17 @@ bool testSparseJoinKeepsUntouchedPath() {
   const auto *rdiSummary =
       fn == nullptr ? nullptr : registerSummary(*fn, "RDI");
   return expect(rdiSummary != nullptr, "missing branch RDI summary") &&
-         expect(rdiSummary->ReadEntry,
+         expect(rdiSummary->MayUseEntry,
                 "sparse join lost untouched path before read") &&
-         expect(rdiSummary->MayEntry,
-                "sparse join lost mayEntry from untouched path") &&
-         expect(rdiSummary->MayNonEntry,
-                "sparse join lost mayNonEntry from write path");
+         expect(rdiSummary->MayBeEntry,
+                "sparse join lost MayBeEntry from untouched path") &&
+         expect(rdiSummary->MayBeDefined,
+                "sparse join lost MayBeDefined from write path");
 }
 
-bool testTopDownDemandKeepsOnlyUsedReturn() {
+bool testTopDownLivenessKeepsOnlyUsedReturn() {
   llvm::LLVMContext context;
-  llvm::Module module("summary-demanded-return", context);
+  llvm::Module module("summary-live-return", context);
   attachTestAbi(module);
   llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
   llvm::GlobalVariable *rdx = createRegisterGlobal(module, "RDX");
@@ -988,17 +988,17 @@ bool testTopDownDemandKeepsOnlyUsedReturn() {
       fn == nullptr ? nullptr : registerSummary(*fn, "RDX");
   return expect(raxSummary != nullptr, "missing callee RAX summary") &&
          expect(rdxSummary != nullptr, "missing callee RDX summary") &&
-         expect(raxSummary->MayNonEntry, "RAX write was not marked modified") &&
-         expect(rdxSummary->MayNonEntry, "RDX write was not marked modified") &&
-         expect(raxSummary->ExitDemand,
-                "used RAX return was not marked demanded") &&
-         expect(!rdxSummary->ExitDemand,
-                "unused RDX return was incorrectly marked demanded");
+         expect(raxSummary->MayBeDefined, "RAX write was not marked modified") &&
+         expect(rdxSummary->MayBeDefined, "RDX write was not marked modified") &&
+         expect(raxSummary->LiveOut,
+                "used RAX return was not marked as a live return") &&
+         expect(!rdxSummary->LiveOut,
+                "unused RDX return was incorrectly marked as a live return");
 }
 
-bool testRootDemandSkipsFloatOnlyAbiOutput() {
+bool testRootLivenessSkipsFloatOnlyAbiOutput() {
   llvm::LLVMContext context;
-  llvm::Module module("summary-root-demand-skips-float-output", context);
+  llvm::Module module("summary-root-liveness-skips-float-output", context);
   attachTestFloatOnlyAbi(module);
   llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
   llvm::GlobalVariable *zmm0 = createRegisterGlobal(
@@ -1022,10 +1022,10 @@ bool testRootDemandSkipsFloatOnlyAbiOutput() {
       fn == nullptr ? nullptr : registerSummary(*fn, "ZMM0");
   return expect(raxSummary != nullptr, "missing root RAX summary") &&
          expect(zmmSummary != nullptr, "missing root ZMM0 summary") &&
-         expect(raxSummary->ExitDemand,
-                "root integer ABI return was not demanded") &&
-         expect(!zmmSummary->ExitDemand,
-                "root float ABI output was incorrectly demanded");
+         expect(raxSummary->LiveOut,
+                "root integer ABI return was not live") &&
+         expect(!zmmSummary->LiveOut,
+                "root float ABI output was incorrectly live");
 }
 
 bool testSavedRegisterRestoreIsPreserved() {
@@ -1059,8 +1059,8 @@ bool testSavedRegisterRestoreIsPreserved() {
   const auto *rbxSummary =
       fn == nullptr ? nullptr : registerSummary(*fn, "RBX");
   return expect(rbxSummary != nullptr, "missing RBX summary") &&
-         expect(rbxSummary->MayEntry, "restored RBX lost entry value") &&
-         expect(!rbxSummary->MayNonEntry,
+         expect(rbxSummary->MayBeEntry, "restored RBX lost entry value") &&
+         expect(!rbxSummary->MayBeDefined,
                 "restored RBX was still marked modified");
 }
 
@@ -1096,7 +1096,7 @@ bool testOverwrittenSavedRegisterSlotIsNotPreserved() {
   const auto *rbxSummary =
       fn == nullptr ? nullptr : registerSummary(*fn, "RBX");
   return expect(rbxSummary != nullptr, "missing overwritten RBX summary") &&
-         expect(rbxSummary->MayNonEntry,
+         expect(rbxSummary->MayBeDefined,
                 "overwritten saved RBX slot was incorrectly preserved");
 }
 
@@ -1162,9 +1162,9 @@ bool testStackAdjustmentPushIsNotEntryRead() {
   const auto *raxSummary =
       fn == nullptr ? nullptr : registerSummary(*fn, "RAX");
   return expect(rcxSummary != nullptr, "missing RCX summary") &&
-         expect(!rcxSummary->ReadEntry,
+         expect(!rcxSummary->MayUseEntry,
                 "stack alignment push made the scratch register an input") &&
-         expect(raxSummary != nullptr && raxSummary->MayNonEntry,
+         expect(raxSummary != nullptr && raxSummary->MayBeDefined,
                 "dead pop target was not recorded as a write");
 }
 
@@ -1194,7 +1194,7 @@ bool testCallerSavedSaveRestoreIsEntryRead() {
   const auto *rcxSummary =
       fn == nullptr ? nullptr : registerSummary(*fn, "RCX");
   return expect(rcxSummary != nullptr, "missing RCX summary after restore") &&
-         expect(rcxSummary->ReadEntry,
+         expect(rcxSummary->MayUseEntry,
                 "real caller-saved save/restore lost the entry read");
 }
 
@@ -1229,7 +1229,7 @@ bool testStackAdjustmentPopUseKeepsEntryRead() {
   const auto *rcxSummary =
       fn == nullptr ? nullptr : registerSummary(*fn, "RCX");
   return expect(rcxSummary != nullptr, "missing RCX summary after used pop") &&
-         expect(rcxSummary->ReadEntry,
+         expect(rcxSummary->MayUseEntry,
                 "pop value that is read afterwards was treated as padding");
 }
 
@@ -1261,9 +1261,9 @@ bool testImplicitCalleeSavedRestoreIsPreserved() {
   const auto *rbxSummary =
       fn == nullptr ? nullptr : registerSummary(*fn, "RBX");
   return expect(rbxSummary != nullptr, "missing implicit RBX summary") &&
-         expect(rbxSummary->MayEntry,
+         expect(rbxSummary->MayBeEntry,
                 "implicit restored RBX lost entry value") &&
-         expect(!rbxSummary->MayNonEntry,
+         expect(!rbxSummary->MayBeDefined,
                 "implicit restored RBX was still marked modified");
 }
 
@@ -1491,22 +1491,22 @@ bool testNarrowPartialAccessesShrinksWriteDeclaredWidth() {
 }
 
 // §8.1：出口需求（返回槽/callee-saved 透传）要的位不能被写窄化清零。
-bool testNarrowPartialAccessesKeepsExitDemandWide() {
+bool testNarrowPartialAccessesKeepsLiveOutWide() {
   llvm::LLVMContext context;
-  llvm::Module module("summary-narrow-exit-demand", context);
+  llvm::Module module("summary-narrow-live-out", context);
   attachTestAbi(module);
   llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
   auto *i8Type = llvm::Type::getInt8Ty(context);
   auto *i64Type = llvm::Type::getInt64Ty(context);
   auto *source = new llvm::GlobalVariable(
       module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
-      "exit_demand_source");
+      "live_out_source");
   auto *sink = new llvm::GlobalVariable(
       module, i8Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
-      "exit_demand_sink");
+      "live_out_sink");
   auto *type = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
   llvm::Function *function = llvm::Function::Create(
-      type, llvm::GlobalValue::ExternalLinkage, "narrow_exit_demand", module);
+      type, llvm::GlobalValue::ExternalLinkage, "narrow_live_out", module);
   llvm::BasicBlock *entry =
       llvm::BasicBlock::Create(context, "entry", function);
   llvm::IRBuilder<> builder(entry);
@@ -1526,9 +1526,9 @@ bool testNarrowPartialAccessesKeepsExitDemandWide() {
   notdec::bin2llvm::NativeRegisterSummaryOptions options;
   options.NarrowPartialAccesses = true;
   (void)notdec::bin2llvm::runNativeRegisterSummary(module, options);
-  llvm::Function *rewritten = module.getFunction("narrow_exit_demand");
+  llvm::Function *rewritten = module.getFunction("narrow_live_out");
   if (rewritten == nullptr) {
-    return expect(false, "exit demand function disappeared");
+    return expect(false, "live-out function disappeared");
   }
   llvm::StoreInst *registerStore = nullptr;
   for (llvm::BasicBlock &block : *rewritten) {
@@ -1546,7 +1546,7 @@ bool testNarrowPartialAccessesKeepsExitDemandWide() {
   return expect(keptWide,
                 "register store feeding the ABI return value was narrowed") &&
          expect(!llvm::verifyModule(module, &llvm::errs()),
-                "module failed verifier after exit demand test");
+                "module failed verifier after live-out test");
 }
 
 // §8.3：喂地址的寄存器值必须满宽需求，不能被"窄观察"带到窄化。
@@ -1640,10 +1640,10 @@ bool testNarrowPartialAccessesOffByDefault() {
                 "module failed verifier after default narrow test");
 }
 
-const notdec::bin2llvm::NativeRegisterDemandOriginReport *
-demandOriginReport(const notdec::bin2llvm::NativeRegisterSummary &summary,
+const notdec::bin2llvm::NativeRegisterLivenessOriginReport *
+livenessOriginReport(const notdec::bin2llvm::NativeRegisterSummary &summary,
                    const std::string &registerName) {
-  for (const auto &report : summary.DemandOrigins) {
+  for (const auto &report : summary.LivenessOrigins) {
     if (report.RegisterName == registerName) {
       return &report;
     }
@@ -1652,7 +1652,7 @@ demandOriginReport(const notdec::bin2llvm::NativeRegisterSummary &summary,
 }
 
 bool hasOriginSource(
-    const notdec::bin2llvm::NativeRegisterDemandOriginReport &report,
+    const notdec::bin2llvm::NativeRegisterLivenessOriginReport &report,
     const std::string &fnName) {
   for (const auto &src : report.Sources) {
     if (src.FunctionName == fnName) {
@@ -1662,9 +1662,9 @@ bool hasOriginSource(
   return false;
 }
 
-bool testDemandOriginCalleeReadEntryThroughCaller() {
+bool testLivenessOriginCalleeMayUseEntryThroughCaller() {
   llvm::LLVMContext context;
-  llvm::Module module("demand-origin-callee-read-entry", context);
+  llvm::Module module("liveness-origin-callee-read-entry", context);
   attachTestAbi(module);
   llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
   llvm::GlobalVariable *r10 = createRegisterGlobal(module, "R10");
@@ -1698,8 +1698,8 @@ bool testDemandOriginCalleeReadEntryThroughCaller() {
 
   notdec::bin2llvm::NativeRegisterSummary summary =
       notdec::bin2llvm::runNativeRegisterSummary(module);
-  const auto *r10Report = demandOriginReport(summary, "R10");
-  if (!expect(r10Report != nullptr, "missing R10 demand origin report")) {
+  const auto *r10Report = livenessOriginReport(summary, "R10");
+  if (!expect(r10Report != nullptr, "missing R10 liveness origin report")) {
     return false;
   }
   return expect(r10Report->Sources.size() == 1,
@@ -1714,9 +1714,9 @@ bool testDemandOriginCalleeReadEntryThroughCaller() {
                 "expected no unexplained sources for R10");
 }
 
-bool testDemandOriginCycleFindsLocalReader() {
+bool testLivenessOriginCycleFindsLocalReader() {
   llvm::LLVMContext context;
-  llvm::Module module("demand-origin-cycle", context);
+  llvm::Module module("liveness-origin-cycle", context);
   attachTestAbi(module);
   llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
   llvm::GlobalVariable *r10 = createRegisterGlobal(module, "R10");
@@ -1754,7 +1754,7 @@ bool testDemandOriginCycleFindsLocalReader() {
 
   notdec::bin2llvm::NativeRegisterSummary summary =
       notdec::bin2llvm::runNativeRegisterSummary(module);
-  const auto *r10Report = demandOriginReport(summary, "R10");
+  const auto *r10Report = livenessOriginReport(summary, "R10");
   if (!expect(r10Report != nullptr, "missing R10 report in cycle test")) {
     return false;
   }
@@ -1768,9 +1768,9 @@ bool testDemandOriginCycleFindsLocalReader() {
                 "expected no unexplained sources in cycle test");
 }
 
-bool testDemandOriginKilledCalleeReadEntryNotAdded() {
+bool testLivenessOriginKilledCalleeMayUseEntryNotAdded() {
   llvm::LLVMContext context;
-  llvm::Module module("demand-origin-killed-read", context);
+  llvm::Module module("liveness-origin-killed-read", context);
   attachTestAbi(module);
   llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
   llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
@@ -1809,21 +1809,21 @@ bool testDemandOriginKilledCalleeReadEntryNotAdded() {
 
   notdec::bin2llvm::NativeRegisterSummary summary =
       notdec::bin2llvm::runNativeRegisterSummary(module);
-  const auto *rdiReport = demandOriginReport(summary, "RDI");
+  const auto *rdiReport = livenessOriginReport(summary, "RDI");
   if (!expect(rdiReport != nullptr, "missing RDI report in killed-read test")) {
     return false;
   }
   return expect(hasOriginSource(*rdiReport, "caller"),
                 "expected caller to be local_read source") &&
          expect(!hasOriginSource(*rdiReport, "normal_arg_callee"),
-                "killed callee ReadEntry should not be pulled into demand graph") &&
+                "killed callee MayUseEntry should not be pulled into liveness graph") &&
          expect(rdiReport->UnexplainedSources.empty(),
                 "expected no unexplained sources in killed-read test");
 }
 
-bool testDemandOriginExternalArgSource() {
+bool testLivenessOriginExternalArgSource() {
   llvm::LLVMContext context;
-  llvm::Module module("demand-origin-external-arg", context);
+  llvm::Module module("liveness-origin-external-arg", context);
   attachTestAbi(module);
   llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
   auto *voidFnTy = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
@@ -1851,7 +1851,7 @@ bool testDemandOriginExternalArgSource() {
       registerInputSlot("RDI"));
   notdec::bin2llvm::NativeRegisterSummary summary =
       notdec::bin2llvm::runNativeRegisterSummary(module, options);
-  const auto *rdiReport = demandOriginReport(summary, "RDI");
+  const auto *rdiReport = livenessOriginReport(summary, "RDI");
   if (!expect(rdiReport != nullptr, "missing RDI report in external-arg test")) {
     return false;
   }
@@ -1863,9 +1863,9 @@ bool testDemandOriginExternalArgSource() {
                 "expected no unexplained sources in external-arg test");
 }
 
-bool testDemandOriginSelfRecursionEntryRead() {
+bool testLivenessOriginSelfRecursionEntryRead() {
   llvm::LLVMContext context;
-  llvm::Module module("demand-origin-self-recursion", context);
+  llvm::Module module("liveness-origin-self-recursion", context);
   attachTestAbi(module);
   llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
   llvm::GlobalVariable *r8 = createRegisterGlobal(module, "R8");
@@ -1900,7 +1900,7 @@ bool testDemandOriginSelfRecursionEntryRead() {
 
   notdec::bin2llvm::NativeRegisterSummary summary =
       notdec::bin2llvm::runNativeRegisterSummary(module);
-  const auto *r8Report = demandOriginReport(summary, "R8");
+  const auto *r8Report = livenessOriginReport(summary, "R8");
   if (!expect(r8Report != nullptr, "missing R8 report in self-recursion test")) {
     return false;
   }
@@ -1921,7 +1921,7 @@ int main() {
   ok &= testNarrowPartialAccessesNarrowsWriteValue();
   ok &= testNarrowPartialAccessesOffByDefault();
   ok &= testPartialReadReadsEntry();
-  ok &= testKnownVarArgExternalKeepsFullInputDemand();
+  ok &= testKnownVarArgExternalKeepsFullInputBits();
   ok &= testUnknownExternalNoInputsDoesNotReadAbiArguments();
   ok &= testKnownExternalShapeReadsOnlyDeclaredRegister();
   ok &= testKnownVarArgUsesFixedThenCallsiteInputs();
@@ -1931,18 +1931,18 @@ int main() {
   ok &= testI386RewrittenFrameStackEvidenceMatchesAllocaSlot();
   ok &= testCalleeReadPropagatesToCallerEntry();
   ok &= testSparseJoinKeepsUntouchedPath();
-  ok &= testTopDownDemandKeepsOnlyUsedReturn();
-  ok &= testRootDemandSkipsFloatOnlyAbiOutput();
+  ok &= testTopDownLivenessKeepsOnlyUsedReturn();
+  ok &= testRootLivenessSkipsFloatOnlyAbiOutput();
   ok &= testSavedRegisterRestoreIsPreserved();
   ok &= testOverwrittenSavedRegisterSlotIsNotPreserved();
   ok &= testStackAdjustmentPushIsNotEntryRead();
   ok &= testCallerSavedSaveRestoreIsEntryRead();
   ok &= testStackAdjustmentPopUseKeepsEntryRead();
   ok &= testImplicitCalleeSavedRestoreIsPreserved();
-  ok &= testDemandOriginCalleeReadEntryThroughCaller();
-  ok &= testDemandOriginCycleFindsLocalReader();
-  ok &= testDemandOriginKilledCalleeReadEntryNotAdded();
-  ok &= testDemandOriginExternalArgSource();
-  ok &= testDemandOriginSelfRecursionEntryRead();
+  ok &= testLivenessOriginCalleeMayUseEntryThroughCaller();
+  ok &= testLivenessOriginCycleFindsLocalReader();
+  ok &= testLivenessOriginKilledCalleeMayUseEntryNotAdded();
+  ok &= testLivenessOriginExternalArgSource();
+  ok &= testLivenessOriginSelfRecursionEntryRead();
   return ok ? EXIT_SUCCESS : EXIT_FAILURE;
 }

@@ -1,4 +1,4 @@
-# 20260805-10 native summary：partial write 只擦除写入位，不再反向加 demand
+# 20260805-10 native summary：partial write 只擦除写入位，不再反向加活跃性
 
 ## 原始 prompt
 
@@ -9,7 +9,7 @@
 ## 背景
 
 上一轮（20260805-09）后 wrk 还剩 3 条 ST0 warning，其中 `stats_stdev` 的返回槽是
-`{ x86_fp80, double }`，double 槽是多余的：调用点之后的传参写把 ZMM0 demand 误传给了
+`{ x86_fp80, double }`，double 槽是多余的：调用点之后的传参写把 ZMM0 活跃性误传给了
 更早的 `call stats_stdev`，给不返回 double 的函数误加 ZMM0 返回槽。进一步查发现大量
 `range_return_helper_rewrite_missing_value`（FUN_8530/FUN_88c0/FUN_9ea0/FUN_a030/
 aeResizeSetSize 等）都是同一根因。
@@ -17,17 +17,17 @@ aeResizeSetSize 等）都是同一根因。
 ## 根因
 
 `NativeRegisterSummary.cpp` 的 `liveBeforeBlock`（约 2264 行）对
-`notdec.partial_write` 调用执行 `addDemand(live, global, valueDemand(partial->Value))`，
-把写入值自身的位需求反加到 global 的 live demand 上。这条 demand 沿调用点向后传播，
+`notdec.partial_write` 调用执行 `addLive(live, global, demandedBitsFor(partial->Value))`，
+把写入值自身的位需求反加到 global 的 live 活跃性上。这条活跃性沿调用点向后传播，
 使更早的 callee 被误认为返回该寄存器位段（如 `lua_pushnumber` 的 double 参数经
-`partial_write @ZMM0`，把 ZMM0 demand 反向传给 `call stats_stdev`，函数被加上
+`partial_write @ZMM0`，把 ZMM0 活跃性反向传给 `call stats_stdev`，函数被加上
 ZMM0/double 返回槽）。
 
 ## 修复
 
 `liveBeforeBlock` 的 `parseNativeRegisterPartialWrite` 分支（else 分支）：
 
-- partial write 定义写入位：`eraseDemand(live, global, writeMask)`，写覆盖旧需求；
+- partial write 定义写入位：`killLive(live, global, writeMask)`，写覆盖旧需求；
   未写位保留（读改写需要旧值）。
 - 写入值自己的位需求由 value 链上的显式 load 追踪，不再反加到 global。
 

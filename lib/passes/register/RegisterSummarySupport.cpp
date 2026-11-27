@@ -107,9 +107,9 @@ Cell defaultCell(llvm::GlobalVariable *global) {
   Cell cell;
   unsigned width = registerBitWidth(global);
   if (width != 0) {
-    cell.MayEntry = llvm::APInt::getAllOnes(width);
-    cell.MayNonEntry = llvm::APInt(width, 0);
-    cell.ReadEntry = llvm::APInt(width, 0);
+    cell.MayBeEntry = llvm::APInt::getAllOnes(width);
+    cell.MayBeDefined = llvm::APInt(width, 0);
+    cell.MayUseEntry = llvm::APInt(width, 0);
   }
   return cell;
 }
@@ -155,7 +155,7 @@ llvm::APInt storageMaskForUnit(const NativeAbiStorage &storage,
   if (storage.Space.empty()) {
     // ABI aliases like XMM0_Qa are mapped to the lifted ZMM0 unit by name.
     // Cspec metadata often omits the storage space for those aliases, so treat
-    // them as low-lane accesses instead of falling back to whole-ZMM demand.
+    // them as low-lane accesses instead of falling back to whole-ZMM liveness.
     offsetBits = 0;
   } else if (storage.Space == unit.Space && storage.Offset >= unit.Offset &&
              storage.Offset < unit.Offset + unit.Size) {
@@ -198,7 +198,7 @@ unsigned globalBitWidth(llvm::GlobalVariable *global) {
   return 0;
 }
 
-bool addDemand(RegisterDemand &demand, llvm::GlobalVariable *global,
+bool addLive(RegisterLiveSet &liveness, llvm::GlobalVariable *global,
                llvm::APInt mask) {
   unsigned width = globalBitWidth(global);
   if (width != 0) {
@@ -207,9 +207,9 @@ bool addDemand(RegisterDemand &demand, llvm::GlobalVariable *global,
   if (global == nullptr || mask.getBitWidth() == 0 || mask.isZero()) {
     return false;
   }
-  auto it = demand.find(global);
-  if (it == demand.end()) {
-    demand.emplace(global, std::move(mask));
+  auto it = liveness.find(global);
+  if (it == liveness.end()) {
+    liveness.emplace(global, std::move(mask));
     return true;
   }
   if (it->second.getBitWidth() == 0) {
@@ -221,36 +221,36 @@ bool addDemand(RegisterDemand &demand, llvm::GlobalVariable *global,
   return it->second != old;
 }
 
-void eraseDemand(RegisterDemand &demand, llvm::GlobalVariable *global) {
-  demand.erase(global);
+void killLive(RegisterLiveSet &liveness, llvm::GlobalVariable *global) {
+  liveness.erase(global);
 }
 
-void eraseDemand(RegisterDemand &demand, llvm::GlobalVariable *global,
+void killLive(RegisterLiveSet &liveness, llvm::GlobalVariable *global,
                  llvm::APInt mask) {
-  auto it = demand.find(global);
-  if (it == demand.end() || mask.getBitWidth() == 0 || mask.isZero()) {
+  auto it = liveness.find(global);
+  if (it == liveness.end() || mask.getBitWidth() == 0 || mask.isZero()) {
     return;
   }
   mask = mask.zextOrTrunc(it->second.getBitWidth());
   it->second &= ~mask;
   if (it->second.isZero()) {
-    demand.erase(it);
+    liveness.erase(it);
   }
 }
 
-llvm::APInt demandFor(const RegisterDemand &demand,
+llvm::APInt liveBits(const RegisterLiveSet &liveness,
                       llvm::GlobalVariable *global) {
-  auto it = demand.find(global);
-  if (it == demand.end()) {
+  auto it = liveness.find(global);
+  if (it == liveness.end()) {
     return llvm::APInt();
   }
   return it->second;
 }
 
-bool mergeDemand(RegisterDemand &target, const RegisterDemand &source) {
+bool mergeLive(RegisterLiveSet &target, const RegisterLiveSet &source) {
   bool changed = false;
   for (const auto &[global, mask] : source) {
-    changed |= addDemand(target, global, mask);
+    changed |= addLive(target, global, mask);
   }
   return changed;
 }
@@ -325,11 +325,11 @@ llvm::APInt observedValueMask(const llvm::APInt &registerMask,
 }
 } // namespace
 
-std::map<llvm::Value *, llvm::APInt> computeValueDemands(
+std::map<llvm::Value *, llvm::APInt> computeDemandedBits(
     llvm::Function &function,
     const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
     const std::map<llvm::Instruction *, llvm::APInt> *observedWrites) {
-  std::map<llvm::Value *, llvm::APInt> demands;
+  std::map<llvm::Value *, llvm::APInt> demandedBitMap;
   std::vector<llvm::Value *> worklist;
 
   // 上一轮寄存器走查的反馈：这个寄存器写之后还有哪些位会被读。
@@ -342,23 +342,23 @@ std::map<llvm::Value *, llvm::APInt> computeValueDemands(
     return it == observedWrites->end() ? nullptr : &it->second;
   };
 
-  auto enqueue = [&](llvm::Value *value, llvm::APInt demand) {
+  auto enqueue = [&](llvm::Value *value, llvm::APInt bits) {
     unsigned width = valueBitWidth(value);
-    if (value == nullptr || width == 0 || demand.getBitWidth() == 0) {
+    if (value == nullptr || width == 0 || bits.getBitWidth() == 0) {
       return;
     }
-    demand = trimmedMask(demand, width);
-    if (demand.isZero()) {
+    bits = trimmedMask(bits, width);
+    if (bits.isZero()) {
       return;
     }
-    auto it = demands.find(value);
-    if (it == demands.end()) {
-      demands.emplace(value, demand);
+    auto it = demandedBitMap.find(value);
+    if (it == demandedBitMap.end()) {
+      demandedBitMap.emplace(value, bits);
       worklist.push_back(value);
       return;
     }
     llvm::APInt merged =
-        it->second | demand.zextOrTrunc(it->second.getBitWidth());
+        it->second | bits.zextOrTrunc(it->second.getBitWidth());
     if (merged != it->second) {
       it->second = merged;
       worklist.push_back(value);
@@ -369,7 +369,7 @@ std::map<llvm::Value *, llvm::APInt> computeValueDemands(
     enqueue(value, fullMaskForValue(value));
   };
 
-  // 地址链满宽（plan §8.3）：任何进入地址计算的整数位都必须满宽Demand，否则
+  // 地址链满宽（plan §8.3）：任何进入地址计算的整数位都必须满宽活跃性，否则
   // 宽度窄化会把参与地址计算的高位截掉、生成错误地址。指针类型的值沿操作数
   // 往下走（getelementptr 的 base/下标、bitcast、select、phi、inttoptr 的源），
   // 走到整数就把整条整数链按满宽作为初始观察值。
@@ -469,7 +469,7 @@ std::map<llvm::Value *, llvm::APInt> computeValueDemands(
   while (!worklist.empty()) {
     llvm::Value *value = worklist.back();
     worklist.pop_back();
-    llvm::APInt demand = demands[value];
+    llvm::APInt bits = demandedBitMap[value];
     auto *inst = llvm::dyn_cast<llvm::Instruction>(value);
     if (inst == nullptr) {
       continue;
@@ -477,54 +477,54 @@ std::map<llvm::Value *, llvm::APInt> computeValueDemands(
 
     switch (inst->getOpcode()) {
     case llvm::Instruction::Trunc:
-      enqueue(inst->getOperand(0), demand);
+      enqueue(inst->getOperand(0), bits);
       break;
     case llvm::Instruction::ZExt:
       enqueue(inst->getOperand(0),
-              trimmedMask(demand, valueBitWidth(inst->getOperand(0))));
+              trimmedMask(bits, valueBitWidth(inst->getOperand(0))));
       break;
     case llvm::Instruction::SExt: {
       unsigned srcWidth = valueBitWidth(inst->getOperand(0));
-      llvm::APInt srcDemand = trimmedMask(demand, srcWidth);
-      llvm::APInt high = demand & ~lowBitsMask(valueBitWidth(inst), srcWidth);
+      llvm::APInt srcBits = trimmedMask(bits, srcWidth);
+      llvm::APInt high = bits & ~lowBitsMask(valueBitWidth(inst), srcWidth);
       if (!high.isZero() && srcWidth != 0) {
-        srcDemand |= llvm::APInt::getSignMask(srcWidth);
+        srcBits |= llvm::APInt::getSignMask(srcWidth);
       }
-      enqueue(inst->getOperand(0), srcDemand);
+      enqueue(inst->getOperand(0), srcBits);
       break;
     }
     case llvm::Instruction::BitCast:
     case llvm::Instruction::Freeze:
-      enqueue(inst->getOperand(0), demand);
+      enqueue(inst->getOperand(0), bits);
       break;
     case llvm::Instruction::PHI:
       for (llvm::Value *incoming : inst->operand_values()) {
-        enqueue(incoming, demand);
+        enqueue(incoming, bits);
       }
       break;
     case llvm::Instruction::Select:
       // 条件本身也是被观察的值：漏掉它，select 条件上的比较链就收不到Demand。
       enqueue(inst->getOperand(0), llvm::APInt::getAllOnes(1));
-      enqueue(inst->getOperand(1), demand);
-      enqueue(inst->getOperand(2), demand);
+      enqueue(inst->getOperand(1), bits);
+      enqueue(inst->getOperand(2), bits);
       break;
     case llvm::Instruction::ICmp:
     case llvm::Instruction::FCmp:
       // 比较结果被需要（1 位）就意味着两个操作数的所有位都被需要；结果没有
-      // Demand 时不能作为初始观察值——否则死标志位的计算链会把寄存器读重新拉成全宽
+      // 被观察位时不能作为初始观察值——否则死标志位的计算链会把寄存器读重新拉成全宽
       // （FUN_1d01c0 的 R11 高 24 位就是这么来的）。
       enqueue(inst->getOperand(0), fullMaskForValue(inst->getOperand(0)));
       enqueue(inst->getOperand(1), fullMaskForValue(inst->getOperand(1)));
       break;
     case llvm::Instruction::And:
       if (auto *lhs = llvm::dyn_cast<llvm::ConstantInt>(inst->getOperand(0))) {
-        enqueue(inst->getOperand(1), demand & lhs->getValue());
+        enqueue(inst->getOperand(1), bits & lhs->getValue());
       } else if (auto *rhs =
                      llvm::dyn_cast<llvm::ConstantInt>(inst->getOperand(1))) {
-        enqueue(inst->getOperand(0), demand & rhs->getValue());
+        enqueue(inst->getOperand(0), bits & rhs->getValue());
       } else {
-        enqueue(inst->getOperand(0), demand);
-        enqueue(inst->getOperand(1), demand);
+        enqueue(inst->getOperand(0), bits);
+        enqueue(inst->getOperand(1), bits);
       }
       break;
     case llvm::Instruction::LShr:
@@ -534,10 +534,10 @@ std::map<llvm::Value *, llvm::APInt> computeValueDemands(
         unsigned amount = shift->getLimitedValue();
         if (amount < srcWidth) {
           enqueue(inst->getOperand(0),
-                  demand.shl(amount).zextOrTrunc(srcWidth));
+                  bits.shl(amount).zextOrTrunc(srcWidth));
         }
       } else {
-        enqueue(inst->getOperand(0), demand);
+        enqueue(inst->getOperand(0), bits);
       }
       break;
     case llvm::Instruction::Shl:
@@ -549,7 +549,7 @@ std::map<llvm::Value *, llvm::APInt> computeValueDemands(
         unsigned amount = shift->getLimitedValue();
         if (amount < srcWidth) {
           enqueue(inst->getOperand(0),
-                  demand.lshr(amount).zextOrTrunc(srcWidth));
+                  bits.lshr(amount).zextOrTrunc(srcWidth));
         }
       } else {
         for (llvm::Value *operand : inst->operand_values()) {
@@ -559,17 +559,17 @@ std::map<llvm::Value *, llvm::APInt> computeValueDemands(
       break;
     case llvm::Instruction::AShr:
       // 算术右移：结果低位来自源 [c, ...)，高位是符号扩展，所以源至少要
-      // 符号位；保守地按 demand 左移 c 再并上符号位。
+      // 符号位；保守地按 bits 左移 c 再并上符号位。
       if (auto *shift =
               llvm::dyn_cast<llvm::ConstantInt>(inst->getOperand(1))) {
         unsigned srcWidth = valueBitWidth(inst->getOperand(0));
         unsigned amount = shift->getLimitedValue();
         if (amount < srcWidth && srcWidth != 0) {
-          llvm::APInt srcDemand = demand.shl(amount).zextOrTrunc(srcWidth);
-          if (!demand.isZero()) {
-            srcDemand |= llvm::APInt::getSignMask(srcWidth);
+          llvm::APInt srcBits = bits.shl(amount).zextOrTrunc(srcWidth);
+          if (!bits.isZero()) {
+            srcBits |= llvm::APInt::getSignMask(srcWidth);
           }
-          enqueue(inst->getOperand(0), srcDemand);
+          enqueue(inst->getOperand(0), srcBits);
         }
       } else {
         for (llvm::Value *operand : inst->operand_values()) {
@@ -582,7 +582,7 @@ std::map<llvm::Value *, llvm::APInt> computeValueDemands(
     case llvm::Instruction::URem:
     case llvm::Instruction::SRem:
       // 除数/被除数只要有一位不同，商/余数就可能整条变化：两边都按满宽
-      // Demand，绝不窄化（与 pre-summary peephole 的 testWidthNarrowSkipsDivision
+      // 活跃性，绝不窄化（与 pre-summary peephole 的 testWidthNarrowSkipsDivision
       // 同一条规则）。
       for (llvm::Value *operand : inst->operand_values()) {
         enqueue(operand, fullMaskForValue(operand));
@@ -593,18 +593,18 @@ std::map<llvm::Value *, llvm::APInt> computeValueDemands(
       // op would make the cleared register look like a real entry-register
       // input, especially for XMM/ZMM lanes.
       if (inst->getOperand(0) != inst->getOperand(1)) {
-        enqueue(inst->getOperand(0), demand);
-        enqueue(inst->getOperand(1), demand);
+        enqueue(inst->getOperand(0), bits);
+        enqueue(inst->getOperand(1), bits);
       }
       break;
     default:
       for (llvm::Value *operand : inst->operand_values()) {
-        enqueue(operand, demand);
+        enqueue(operand, bits);
       }
       break;
     }
   }
-  return demands;
+  return demandedBitMap;
 }
 
 std::optional<std::pair<std::string, llvm::APInt>>
@@ -669,7 +669,7 @@ collectSummaryAbiFacts(const llvm::Module &module,
     }
   }
   // SysV 的 cspec 不写 x87 寄存器，但 long double 返回约定把结果留在 ST0
-  // （80 位）。手工补进输出集合，让根函数初始化 ExitDemand、调用点把 ST0
+  // （80 位）。手工补进输出集合，让根函数初始化 LiveOut、调用点把 ST0
   // 当作返回/破坏寄存器处理；ST1 只是窗口内部状态，不参与 ABI。
   for (const auto &[global, unit] : units) {
     (void)global;
@@ -712,23 +712,23 @@ Cell cellIn(const FunctionEffect &effect, llvm::GlobalVariable *global) {
 
 bool joinCell(Cell &lhs, const Cell &rhs) {
   Cell old = lhs;
-  lhs.MayEntry |= rhs.MayEntry;
-  lhs.MayNonEntry |= rhs.MayNonEntry;
-  lhs.ReadEntry |= rhs.ReadEntry;
+  lhs.MayBeEntry |= rhs.MayBeEntry;
+  lhs.MayBeDefined |= rhs.MayBeDefined;
+  lhs.MayUseEntry |= rhs.MayUseEntry;
   return !(lhs == old);
 }
 
-void joinReadEntryOnly(std::map<llvm::GlobalVariable *, Cell> &target,
+void joinMayUseEntryOnly(std::map<llvm::GlobalVariable *, Cell> &target,
                        const State &source) {
   for (const auto &[global, cell] : source.Cells) {
-    if (cell.ReadEntry.getBitWidth() == 0 || cell.ReadEntry.isZero()) {
+    if (cell.MayUseEntry.getBitWidth() == 0 || cell.MayUseEntry.isZero()) {
       continue;
     }
     auto [it, inserted] = target.try_emplace(global, defaultCell(global));
     if (inserted) {
-      it->second.ReadEntry = cell.ReadEntry;
+      it->second.MayUseEntry = cell.MayUseEntry;
     } else {
-      it->second.ReadEntry |= cell.ReadEntry;
+      it->second.MayUseEntry |= cell.MayUseEntry;
     }
   }
 }
@@ -917,8 +917,8 @@ void readRegister(State &state, llvm::GlobalVariable *global,
     return;
   }
   Cell &cell = cellFor(state, global);
-  llvm::APInt bounded = readMask.zextOrTrunc(cell.MayEntry.getBitWidth());
-  cell.ReadEntry |= (cell.MayEntry & bounded);
+  llvm::APInt bounded = readMask.zextOrTrunc(cell.MayBeEntry.getBitWidth());
+  cell.MayUseEntry |= (cell.MayBeEntry & bounded);
 }
 
 void writeRegister(State &state, llvm::GlobalVariable *global,
@@ -927,9 +927,9 @@ void writeRegister(State &state, llvm::GlobalVariable *global,
     return;
   }
   Cell &cell = cellFor(state, global);
-  llvm::APInt bounded = writeMask.zextOrTrunc(cell.MayEntry.getBitWidth());
-  cell.MayEntry &= ~bounded;
-  cell.MayNonEntry |= bounded;
+  llvm::APInt bounded = writeMask.zextOrTrunc(cell.MayBeEntry.getBitWidth());
+  cell.MayBeEntry &= ~bounded;
+  cell.MayBeDefined |= bounded;
 }
 
 bool isX64GprName(llvm::StringRef name) {
@@ -956,8 +956,8 @@ void restoreRegister(State &state, llvm::GlobalVariable *global,
     return;
   }
   Cell &cell = cellFor(state, global);
-  cell.MayEntry |= restoreMask;
-  cell.MayNonEntry &= ~restoreMask;
+  cell.MayBeEntry |= restoreMask;
+  cell.MayBeDefined &= ~restoreMask;
 }
 
 bool isKeepHighPartialStoreValue(llvm::Value *value,

@@ -31,7 +31,7 @@ add_library(notdec-bin2llvm-core STATIC
   passes/register/RegisterSummarySupport.cpp
   passes/register/RegisterSummaryCore.cpp
   passes/register/RegisterSummaryFlow.cpp
-  passes/register/RegisterSummaryDemand.cpp
+  passes/register/RegisterSummaryLiveness.cpp
   passes/register/RegisterSummaryRewrite.cpp
   passes/register/RegisterSummarySignature.cpp
   passes/register/RegisterEliminationModel.cpp

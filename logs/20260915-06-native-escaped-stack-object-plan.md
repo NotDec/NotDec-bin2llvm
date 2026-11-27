@@ -1,7 +1,7 @@
 # 原始 prompt
 
 ```text
-直接按照B这个做吧，escape的栈对象就不参与dead-store/partial-demand 删除。后面就看看
+直接按照B这个做吧，escape的栈对象就不参与dead-store/partial-bits 删除。后面就看看
 notdec.unknown的值为什么被生成吧，思考是否应该转换成别的更好的表示形式，而不是用
 unknown调用
 ```
@@ -34,15 +34,15 @@ callee 会读到的表内容被删光，最终 IR 语义错误。
 # 目标
 
 1. escape 的 `notdec_stack.native` 对象不参与 alloca dead-store 删除。
-2. 顺带把同一份 escape 判断用于 partial-demand 侧（按用户要求），确保 escape 对象
-   上的值不会因为 “没有本地 demand” 被丢掉。
+2. 顺带把同一份 escape 判断用于 partial-bits 侧（按用户要求），确保 escape 对象
+   上的值不会因为 “没有本地活跃性” 被丢掉。
 3. wrk：`ptrtoint(@function)` 使用数、define 数与 no-SSA IR 对齐；warning /
    residue / RSP.entry 不变；fortune、ctest 不变。
 
 # 不做什么
 
 - 不做通用指针 escape 分析，不做 IPA。
-- 不改寄存器 liveness / partial-demand 的判定规则本身，只加 “escape 对象豁免”。
+- 不改寄存器 liveness / partial-bits 的判定规则本身，只加 “escape 对象豁免”。
 - 不恢复 data image、不做 base+offset。
 
 # 设计
@@ -73,7 +73,7 @@ callee 会读到的表内容被删光，最终 IR 语义错误。
 - `cleanupStackAllocaAccesses()` 里收集 escaped 集合，store 删除循环跳过
   escaped 对象的 store；并把 `EscapedStackObjects` 计数加进 summary 打印。
 
-partial-demand 侧的豁免：`partial_demand_rejected` 的候选如果落在 escape 栈对象上，
+partial-bits 侧的豁免：`zero_demanded_rejected` 的候选如果落在 escape 栈对象上，
 不参与删除；实现时先看这一轮修复后行为，再决定是否需要单独改（wrk 的 9 个函数是
 否回来就是判据）。
 

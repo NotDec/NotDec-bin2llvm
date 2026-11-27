@@ -25,7 +25,7 @@ store i512 %new, ptr @ZMM3
 %ret = call double @pow(double %x, double %y)
 ```
 
-然后由普通 SSA 和 partial demand cleanup 消掉不再需要的 ZMM register global 访问。
+然后由普通 SSA 和 partial bits cleanup 消掉不再需要的 ZMM register global 访问。
 
 ## Ghidra / Sleigh 侧 ABI 信息
 
@@ -206,7 +206,7 @@ struct SignatureShape {
 %wide = zext i64 %bits to i512
 ```
 
-这可以作为 `XMM0_Qa` / `ZMM0` 的新 low-lane value。高位不要手工保留；如果后面确实 demand 高位，partial demand 会保留旧值，否则可以清掉。
+这可以作为 `XMM0_Qa` / `ZMM0` 的新 low-lane value。高位不要手工保留；如果后面确实活跃性高位，partial bits 会保留旧值，否则可以清掉。
 
 第一版可以把 typed return value 接入现有 `ReturnHelpers` / call value 机制，让后续 `readValueBefore()` 读到 call 后的 `ZMM0` 时拿到这个 low-lane 组合值。
 
@@ -219,7 +219,7 @@ struct SignatureShape {
 %low = zext/bitcast ret to i512
 ```
 
-如果需要 keep-high，由现有 partial demand 决定是否引入旧值。第一版可以保守只返回 low value，不保留高位，因为 x86 SSE scalar 返回对高位通常不是有意义返回；但这条需要结合 lifted p-code 语义验证，不能硬猜。
+如果需要 keep-high，由现有 partial bits 决定是否引入旧值。第一版可以保守只返回 low value，不保留高位，因为 x86 SSE scalar 返回对高位通常不是有意义返回；但这条需要结合 lifted p-code 语义验证，不能硬猜。
 
 ## external prototype 表扩展
 
@@ -370,7 +370,7 @@ external float return：
 原因：
 
 - internal 函数的真实 ABI 可能被编译器改写，不一定遵守 external SysV 的 XMM 顺序。
-- 当前 summary 的 `ReadEntry` / `ExitDemand` 能识别寄存器是否用到，但不能单独恢复 `float` vs `double`。
+- 当前 summary 的 `MayUseEntry` / `LiveOut` 能识别寄存器是否用到，但不能单独恢复 `float` vs `double`。
 - 对 internal 直接引入 float 类型容易把类型恢复问题提前混进寄存器消除。
 
 第一版只做 known external typed prototype。internal 仍保持当前整数寄存器策略。
@@ -385,7 +385,7 @@ external float return：
 - 源级 prototype 不能只从 fixed args 判断所有浮点参数。
 - 当前目标残留来自 `pow` 这类 fixed libm 函数，不需要 vararg。
 
-## 和 partial bit/lane demand 的关系
+## 和 partial bit/lane 活跃性的关系
 
 typed float signature rewrite 应该在 SummarySSA 里和现有流程配合，而不是另开旧链路 pass。
 
@@ -393,9 +393,9 @@ typed float signature rewrite 应该在 SummarySSA 里和现有流程配合，�
 
 - signature rewrite 把 `pow` 这类 call 改成 typed LLVM call。
 - 参数/返回低 lane 通过 bitcast/trunc/zext 连接到 backing register value。
-- partial bit/lane demand 继续负责删除不再被观察的 keep-high 旧值。
+- partial bit/lane 活跃性继续负责删除不再被观察的 keep-high 旧值。
 
-不要让 bit/lane demand 去猜 `double`。float 类型必须来自 known external prototype 或 ABI metadata。
+不要让 bit/lane 活跃性去猜 `double`。float 类型必须来自 known external prototype 或 ABI metadata。
 
 ## 阶段计划
 
@@ -498,7 +498,7 @@ call double @pow(double ..., double ...)
 - `wrk`
 - `memcached`
 
-确保已有整数和 partial demand 效果不退化。
+确保已有整数和 partial bits 效果不退化。
 
 ## 判断标准
 

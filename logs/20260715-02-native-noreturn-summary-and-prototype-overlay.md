@@ -15,10 +15,10 @@ fortune 的 `FUN_4db0` 里有一条失败路径调用本地 helper `FUN_27a0`。
 - `include/notdec-bin2llvm/passes/summary/NativeRegisterSummary.h:23`：`NativeExternalCallShape` 增加 `NoReturn`，让 RegisterSummary 能消费外部原型里的 noreturn。
 - `include/notdec-bin2llvm/passes/summary/NativeRegisterSummary.h:120`、`:134`：公共 summary 增加函数级 `NoReturn` 和模块级计数，方便调试。
 - `lib/passes/summary/NativeRegisterSummary.cpp:105`、`:142`：在 forward state 和 `FunctionEffect` 中记录 no-return 终止事实。
-- `lib/passes/summary/NativeRegisterSummary.cpp:810`、`:1296`：no-return 路径只合并 `ReadEntry`，不把它当正常返回出口。
+- `lib/passes/summary/NativeRegisterSummary.cpp:810`、`:1296`：no-return 路径只合并 `MayUseEntry`，不把它当正常返回出口。
 - `lib/passes/summary/NativeRegisterSummary.cpp:1446`、`:1466`：forward transfer 和 callsite evidence replay 遇到 no-return 后停止扫同一基本块后续旧指令。
 - `lib/passes/summary/NativeRegisterSummary.cpp:1889`：call transfer 遇到外部或内部 noreturn callee 后把当前状态标成无 fallthrough。
-- `lib/passes/summary/NativeRegisterSummary.cpp:2139`：backward demand 遇到 noreturn call 清掉 call 后面的假 live，避免制造虚假的返回 demand。
+- `lib/passes/summary/NativeRegisterSummary.cpp:2139`：backward 活跃性遇到 noreturn call 清掉 call 后面的假 live，避免制造虚假的返回活跃性。
 - `lib/passes/summary/NativeRegisterSummary.cpp:2304`、`:2346`、`:2412`：把 noreturn 写入 LLVM function attribute、metadata 和 summary 打印。
 - `lib/passes/summary/NativeRegisterSummarySSA.cpp:410`：`truncateKnownNoReturnCalls()` 支持外部 prototype 和内部 summary fact 两种来源。
 - `lib/passes/summary/NativeRegisterSummarySSA.cpp:1458`：从 known external prototype 构造 call shape 时保留 `NoReturn`。

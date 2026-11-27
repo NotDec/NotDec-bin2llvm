@@ -1,21 +1,21 @@
-# native：同块寄存器常量前递 + 预检查分支折叠（CF/ZF 假 Demand 修复）
+# native：同块寄存器常量前递 + 预检查分支折叠（CF/ZF 假活跃性修复）
 
 ## 用户原始 prompt
 
 > 阅读 Arch2.md，深入理解代码架构。阅读下面的内容，分析下面提到的 CF 和 ZF 两个根因，
 > 看说的对不对，是不是这个问题，并思考该怎么修复？
 >
-> （后面附 commit 17a6a43 的 Demand 源头追踪报告：CF sources=4
+> （后面附 commit 17a6a43 的活跃性源头追踪报告：CF sources=4
 > FUN_2fe470/FUN_3198b0/FUN_17fec0/FUN_29e3b0，ZF sources=3，以及
 > "用追踪结果替代寄存器读数量作为指标"的讨论。）
 
 > 对按照这个方式修一下吧。当前时间紧迫，确认正确之后就可以，没有时间跑全量了。不要做顺带的小修部分，
-> 不要"把 walk 的 return 初始状态改成 Demands[F].ExitDemand、load 只在被观察位非空时记 origin"。
+> 不要"把 walk 的 return 初始状态改成 Liveness[F].LiveOut、load 只在被观察位非空时记 origin"。
 > 不要太在意指标，关键是 IR 形态按照期望的方式变成正确的就可以。
 
 ## 结论（讨论阶段，已和用户对齐）
 
-CF/ZF 的 Demand 图不是四个函数对 flag 的读造成的，而是这些函数里 `repz cmpsb`
+CF/ZF 的活跃性图不是四个函数对 flag 的读造成的，而是这些函数里 `repz cmpsb`
 展开循环的"零次预检查"路径不可行却仍被当成可行：
 
 ```llvm
@@ -26,8 +26,8 @@ br i1 %.old, label %exit, label %loop   ; exit 不可行
 ```
 
 出口块读 CF/ZF（`seta`/`sbb`），Summary 没有寄存器常量传播，于是把这条边当成
-入口可达，把出口的 flag load 记成入口读（`ReadEntry=1`），再经
-`callee(ReadEntry)→caller` 反向边扩散成整张 Demand 图。
+入口可达，把出口的 flag load 记成入口读（`MayUseEntry=1`），再经
+`callee(MayUseEntry)→caller` 反向边扩散成整张活跃性图。
 
 实验（只在 /tmp 的 IR 文本上做，不改代码）：把全模块 159 个可证明恒假的预检查
 分支折成无条件后重跑 summary，CF/ZF 报告整体消失（22/8 节点 → 0），其余 15 个
@@ -47,7 +47,7 @@ source。结论：source 定位是对的，但修复点在这些函数（以及�
    非恒定值不前递）。
 4. 验证：peephole 单测 → pad 快照 summary A/B（CF/ZF 报告应消失，
    R10/R11/R8/R9/RCX 不变）→ hexx64 产物 verify + fortune 快速回归。
-5. 不做：Demand 源头追踪的归因小修（seed ExitDemand / load 按 demand 记 origin），
+5. 不做：活跃性源头追踪的归因小修（seed LiveOut / load 按活跃性记 origin），
    按用户要求这次只修 IR。
 
 ## 实现
@@ -76,7 +76,7 @@ source。结论：source 定位是对的，但修复点在这些函数（以及�
 - hexx64 pad 快照 summary A/B（`register-elimination`、`rewrite:false`）：
   - peephole：`constant_store_load_forwards=5774`、`constant_branches_folded=159`、
     `unreachable_blocks_removed=0`；
-  - **CF / ZF 的 `Native register demand:` 报告整体消失**（基线 22/23/4 与
+  - **CF / ZF 的 `Native register liveness:` 报告整体消失**（基线 22/23/4 与
     8/6/3）；R10/R11/R8/R9/RCX/RAX 的 nodes/edges/sources 逐字不变；
   - `read_entry` 18,774 → 18,763；`loads` 348,449 → 343,966；
     `stores` 392,552 → 391,456；`range_read_events` 876,163 → 867,409。

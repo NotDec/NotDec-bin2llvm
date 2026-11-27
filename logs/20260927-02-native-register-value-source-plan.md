@@ -36,11 +36,11 @@
 | `call_effect_mixed` | 534 | wolfssl 478 / ssh 48 / ffmpeg 4 / tmux 4 | 调用点需要某寄存器的值，而 callee 的出口 provenance 是 Mixed，调用点直接“判丢” | 缺口 |
 | `call_arg_rewrite_missing_binding` | 61 | wolfssl 43 / tmux 14 / ssh 4 | 实参改写只认 store 绑定，找不到就当 unknown | 缺口 |
 | `return_binding_uses_clobber_value` | 52 | wolfssl 14 / ssh 11 / lighttpd 10 / libuv 8 | 返回绑定用了 clobber 占位（值是“调用后寄存器”占位，不是真值） | 缺口 |
-| `entry_range_rejected` | 39 | lighttpd 16 / wolfssl 16 / tmux 6 / ssh 1 | 按位 SSA 走到函数入口要入口值，却被“出口级”的 MayEntry 闸门拒掉 | 缺口（判据粒度错） |
+| `entry_range_rejected` | 39 | lighttpd 16 / wolfssl 16 / tmux 6 / ssh 1 | 按位 SSA 走到函数入口要入口值，却被“出口级”的 MayBeEntry 闸门拒掉 | 缺口（判据粒度错） |
 | `range_return_rewrite_missing_value` | 5 | wolfssl 4 / ssh 1 | 返回重写时找不到要返回的值 | 缺口 |
 | `foreign_call_argument_replacement` | 1 | wolfssl 1 | 给未建模调用传参时造 unknown | 缺口 |
 
-**（c）当前“三个选项”的落地状态**：pass 是混着的——返回槽按 `MayNonEntry && ExitDemand` 建（`NativeRegisterSummarySSA.cpp:1806`、出口活跃性 `:5616`），入口形参按 `ReadEntryMask` 建（`shapeForInternalFunction` `:1676` / `addParamForUnit` `:1713`）。两者不闭合的地方就掉进寄存器读或 unknown。这正是“混合的错误情况”。
+**（c）当前“三个选项”的落地状态**：pass 是混着的——返回槽按 `MayBeDefined && LiveOut` 建（`NativeRegisterSummarySSA.cpp:1806`、出口活跃性 `:5616`），入口形参按 `MayUseEntryMask` 建（`shapeForInternalFunction` `:1676` / `addParamForUnit` `:1713`）。两者不闭合的地方就掉进寄存器读或 unknown。这正是“混合的错误情况”。
 
 ## 2. 目标：把“值的来源”变成不变量
 
@@ -51,7 +51,7 @@
   - **不透明 callee 的 clobber**：被未知外部或未知间接 callee 改写的寄存器（`!notdec.register.opaque_clobber`）。
   并且要用手段把这两类压到最小（见阶段 4），每一条都要能说出“具体是哪个外部来源”。
 - **I4（闭合性）**：对每个函数，
-  - 对外要的出口位（`ExitDemand ∩ MayNonEntry`）在入口需要的位（`∩ MayEntry`）必须出现在形参里；
+  - 对外要的出口位（`LiveOut ∩ MayBeDefined`）在入口需要的位（`∩ MayBeEntry`）必须出现在形参里；
   - 需要从 callee 拿的出口位必须出现在该 callee 的返回槽里。
   两条任一不满足，就是 I1/I3 的违规点，不允许再出现第三种出口。
 
@@ -72,8 +72,8 @@
 ## 4. 六个缺口的根因与修法
 
 1. **`call_effect_mixed`（534）**
-   根因：调用点分派对 Mixed（`MayEntry ∧ MayNonEntry`）只有“判丢”一条路（`unknownCallEffectCause` / `callRangeValue` 的 Mixed 分支）。
-   修法：**按位合并**。callee 的返回槽覆盖的位取 callee 的返回；`~MayNonEntryMask` 的位（callee 任何路径都没写过）取调用者自己的调用前值——这个值调用者的按位 SSA 一定有。分界线用 callee summary 的 `MayNonEntryMask`（`callEffect` `:6749` 现在已经在读 callee facts，成本可控）。
+   根因：调用点分派对 Mixed（`MayBeEntry ∧ MayBeDefined`）只有“判丢”一条路（`unknownCallEffectCause` / `callRangeValue` 的 Mixed 分支）。
+   修法：**按位合并**。callee 的返回槽覆盖的位取 callee 的返回；`~MayBeDefinedMask` 的位（callee 任何路径都没写过）取调用者自己的调用前值——这个值调用者的按位 SSA 一定有。分界线用 callee summary 的 `MayBeDefinedMask`（`callEffect` `:6749` 现在已经在读 callee facts，成本可控）。
 2. **`call_arg_rewrite_missing_binding`（61）**
    根因：实参改写（`:8886-8902`）只认 `bindingForIndex` 给的 store 绑定，绑定缺失就造 unknown。
    修法：绑定缺失时取**调用点该寄存器的按位 SSA 值**（和 `entryRangeInput` 同一套 range 机制）；只有当该值在模块内确实无定义（走不到入口、也走不到任何写）时，才轮到 I3 的外部来源。
@@ -81,7 +81,7 @@
    根因：返回绑定（`:7740-7780`）在缺少真值时用 clobber 占位顶上。
    修法：返回绑定优先取“按位 SSA 值 / 形参链 / callee 返回槽”，clobber（`notdec.register.summary_clobber`）只允许出现在不透明 callee 处，并且要走 I3 标注；这条和 I4 的闭合检查是同一件事的两面。
 4. **`entry_range_rejected`（39）**
-   根因：`rangeMayComeFromEntry`（`:6597`）拿**出口级**的 `MayEntryMask` 去回答“这个 range 在函数入口是不是入口值”这个**点**问题，粒度不对。
+   根因：`rangeMayComeFromEntry`（`:6597`）拿**出口级**的 `MayBeEntryMask` 去回答“这个 range 在函数入口是不是入口值”这个**点**问题，粒度不对。
    修法：按位 SSA 的 range 走查本身已经知道“这个 range 在当前路径上有没有被写过、是否一路走到函数入口”——走到入口就说明它的来源就是入口值（入口值本来就是合法来源）。把这道闸门改成点敏感（或直接让走查结果说话），它现在只会把正确结果拒掉、把值推给寄存器读/unknown。
 5. **`range_return_rewrite_missing_value`（5）**
    根因：返回重写（`:7620-7630`）找不到值。
@@ -111,7 +111,7 @@
 ## 6. 风险、成本、不做的事
 
 - 不做：把寄存器读换个名字（变 unknown / 变 clobber / 变 `machine_state`）当作修好；不加新的兜底 fallback；不为指标好看而收紧/放宽判据；不动导出函数 ABI 和地址逃逸函数；不放宽“中段 mask/浮点/变参”的既有取舍而不给量化。
-- 风险：阶段 2 的按位合并依赖调用点能读到 callee 的 `MayNonEntryMask`（现在 `callEffect` 已读，风险低）；阶段 4 的 promotion 有多目标/逃逸风险，必须保守（宁可留 opaque clobber 也不能猜）。
+- 风险：阶段 2 的按位合并依赖调用点能读到 callee 的 `MayBeDefinedMask`（现在 `callEffect` 已读，风险低）；阶段 4 的 promotion 有多目标/逃逸风险，必须保守（宁可留 opaque clobber 也不能猜）。
 - 理解成本：把“值来自哪里”写成一张表 + 四条不变量，比现在散落的 fallback 好维护；代价是调用点/返回点要显式做按位合并，代码会多一点。
 - 维护成本：审计脚本和 summary 计数要跟着判据一起改（规则变化时同步）。
 
@@ -182,11 +182,11 @@ FUN_3acd0 RAX×2、FUN_e78d RCX、FUN_23a73 RAX、FUN_23c64 R10、buffer_copy_st
    源码对应 connections.c 的 `log_pri(...)`。summary 的 `collectStackAdjustmentSlots`
    已判定它是“栈对齐 push，值 undef”（`NativeRegisterSummary.cpp:2076`），所以
    `read_entry` 里没有 RAX；但按位 SSA 仍把 `push` 的**值**（入口 RAX）生成出来，
-   出口级 `MayEntryMask` 闸门再拒掉 → 3 个 unknown。同型：FUN_f147、FUN_f8e6、
+   出口级 `MayBeEntryMask` 闸门再拒掉 → 3 个 unknown。同型：FUN_f147、FUN_f8e6、
    FUN_e78d（`push rcx … pop rdx`）、FUN_23c64（`push r10`）。
    **修法**：在“已判定为填充/保存区”的槽位 store 处直接写 poison（IR 侧的
    `getUndefRegState`），不给它找值 —— 寄存器读和 unknown 一起消失。
-2. **真入口值**：请求发生在函数入口、这些位确实还没被写过，只是出口级 `MayEntryMask`
+2. **真入口值**：请求发生在函数入口、这些位确实还没被写过，只是出口级 `MayBeEntryMask`
    为 0（函数在别的路径上覆盖过）。点查询用了出口级 mask。
    **修法**：按位 SSA 走到函数入口就说明来源就是入口值，闸门只留诊断（warning 类），
    值走形参 / 边界读。
@@ -214,7 +214,7 @@ FUN_3acd0 RAX×2、FUN_e78d RCX、FUN_23a73 RAX、FUN_23c64 R10、buffer_copy_st
 
 | 目标 reason | 位置 | 现状与修法 |
 |---|---|---|
-| `call_effect_mixed`（534） | 分派 `NativeRegisterSummarySSA.cpp:6167-6216`；返回槽条件 `:1806` 一带 | Mixed 时若 `signatureReturnUsesUnit` 为真已走 `callRangeValue`（正确）；为假才 `markBlockRangeUnknown`。根因是 **callee 的返回槽没覆盖该寄存器**（`ExitDemand` 没算上这个调用点的需求）。修法：(i) demand 侧让 callers 的需求进 `ExitDemand`；(ii) 分派侧第一遍对 Mixed 生成可替换占位，交给 cleanup 按签名解析（cleanup 的 `callEffect` 已经分 ReturnValue/Preserve/Clobber）。两条都做才闭合：只做 (ii) 会退化成 clobber 占位（ABI 上不算错，但不是真值） |
+| `call_effect_mixed`（534） | 分派 `NativeRegisterSummarySSA.cpp:6167-6216`；返回槽条件 `:1806` 一带 | Mixed 时若 `signatureReturnUsesUnit` 为真已走 `callRangeValue`（正确）；为假才 `markBlockRangeUnknown`。根因是 **callee 的返回槽没覆盖该寄存器**（`LiveOut` 没算上这个调用点的需求）。修法：(i) 活跃性侧让 callers 的需求进 `LiveOut`；(ii) 分派侧第一遍对 Mixed 生成可替换占位，交给 cleanup 按签名解析（cleanup 的 `callEffect` 已经分 ReturnValue/Preserve/Clobber）。两条都做才闭合：只做 (ii) 会退化成 clobber 占位（ABI 上不算错，但不是真值） |
 | `call_arg_rewrite_missing_binding`（61） | `:8943` 一带 | 绑定缺失时先试若干 fallback，最后造 unknown；要补"取调用点该寄存器按位 SSA 值" |
 | `return_binding_uses_clobber_value`（52） | `:7825` 一带 | 返回绑定直接用 clobber 占位；改成优先取按位 SSA 值 / 形参链 |
 | `range_return_rewrite_missing_value`（5） | `:7693` | 返回重写找不到值，靠上面的闭合修 |
@@ -225,7 +225,7 @@ FUN_3acd0 RAX×2、FUN_e78d RCX、FUN_23a73 RAX、FUN_23c64 R10、buffer_copy_st
 每步按 §5 判据量测（审计行 + unknown 直方图 + verify + ctest）。
 
 
-## 11. 返回侧试改记录：折叠是**有意的**，得从 demand 侧修
+## 11. 返回侧试改记录：折叠是**有意的**，得从活跃性侧修
 
 按 §10 的顺序先动返回侧：把 `collectFunctionReturnValues`（`NativeRegisterSummarySSA.cpp`
 `:7812` 一带）里"出口值全是 clobber 占位 → 折叠成 `return_binding_uses_clobber_value`
@@ -240,22 +240,22 @@ unknown"的 `else` 分支删掉，让占位留给重写/清理遍按签名解析
 说明这个折叠是**有意的设计**：内部函数的出口值里不允许暴露 clobber helper 占位，出口处宁可
 给显式 unknown。已回退（工作区干净，单测恢复通过）。
 
-结论（修正 §10 的顺序）：**返回侧的 52 个 unknown 不能就地修**，得先修 demand 侧 ——
+结论（修正 §10 的顺序）：**返回侧的 52 个 unknown 不能就地修**，得先修活跃性侧 ——
 只要 callee 的返回槽覆盖了调用者需要的寄存器，clobber 图在到达 `ret` 之前就已经被解析成
 真实返回值，折叠根本不会触发。所以顺序改为：
 
-1. `call_effect_mixed` 的 (i) demand 侧：让 `analyzeCallerDemand` / `ExitDemand` 把
+1. `call_effect_mixed` 的 (i) 活跃性侧：让 `analyzeCallerLiveness` / `LiveOut` 把
    "调用点之后仍被读"的 Mixed 寄存器算进去（callee 的 `shape.Returns` 因此覆盖它）；
 2. 再看 (ii) 分派侧是否还需要"第一遍可替换占位"；
 3. 返回侧与 `call_arg_rewrite_missing_binding` 顺带消失或大幅下降。
 
 
-## 12. 阶段 2 (i) 第一步：partial_read 的 demand 位偏移（已修，量测中性）
+## 12. 阶段 2 (i) 第一步：partial_read 的活跃性位偏移（已修，量测中性）
 
 **改动**：`NativeRegisterSummary.cpp` 的 `liveBeforeBlock` 里，partial_read 分支原来把
-`valueDemand(call, valueDemands)`（读结果坐标，从 bit 0 起）直接 `addDemand` 到寄存器上，
+`demandedBitsFor(call, demandedBits)`（读结果坐标，从 bit 0 起）直接 `addLive` 到寄存器上，
 没有按 `partial->BitOffset` 移位。改成先 `zext+shl(BitOffset)` 再 add。理由：读 `DH`
-（offset=8）的需求会记到 DL 上，调用点之后真正被读的位进不了 callee 的 ExitDemand。
+（offset=8）的需求会记到 DL 上，调用点之后真正被读的位进不了 callee 的 LiveOut。
 
 **量测**（lighttpd 97s、libuv 49s，与基线逐项对比）：
 
@@ -269,11 +269,11 @@ unknown"的 `else` 分支删掉，让占位留给重写/清理遍按签名解析
 **结论**：这个移位是**对的**（坐标语义），但**不是** 534 个 `call_effect_mixed` 的成因
 （很多消费方按 mask 非零判断，位偏移不影响"有没有需求"）。下一步要查的是需求链上的另外两处：
 
-1. `applyBackwardCallDemand` 只在 `Effects.count(callee) != 0` 时把 `MayNonEntry & mask`
-   加进 callee 的 ExitDemand；effect 没算出来的 callee 会走到"不透明调用"分支，需求被擦掉
+1. `applyCallLiveness` 只在 `Effects.count(callee) != 0` 时把 `MayBeDefined & mask`
+   加进 callee 的 LiveOut；effect 没算出来的 callee 会走到"不透明调用"分支，需求被擦掉
    而不是传下去（`NativeRegisterSummary.cpp:3025/3053`）。
-2. 返回槽/`signatureReturnUsesUnit` 的**range 覆盖**：slot 类型由 `ExitDemandMask` 经
-   `integerSlotForSingleDemandRange` 决定，若 mask 落在非连续区间会退回整寄存器，而调用点
+2. 返回槽/`signatureReturnUsesUnit` 的**range 覆盖**：slot 类型由 `LiveOutMask` 经
+   `integerSlotForSingleLiveRange` 决定，若 mask 落在非连续区间会退回整寄存器，而调用点
    需要的 range 可能仍不在覆盖范围内。
 
 
@@ -301,7 +301,7 @@ unknown 等于**把已经知道的值扔掉**，比寄存器读更糟。所以�
 
 **修正后的下一步（一个组合改动）**：
 
-1. callee 侧：入口形参判据从 `ReadEntryMask | returnEntryMask` 扩到"按位 SSA 在入口要过的
+1. callee 侧：入口形参判据从 `MayUseEntryMask | returnEntryMask` 扩到"按位 SSA 在入口要过的
    所有 range"（出口 3 成为默认接口值）；
 2. caller 侧：`call_arg_rewrite_missing_binding` 与调用点分派改成"先取调用者自己的按位
    SSA 值"，确实没有才落到 unknown / 边界读；
@@ -323,9 +323,9 @@ unknown 等于**把已经知道的值扔掉**，比寄存器读更糟。所以�
    **在 FunctionBuilder 构建期把"该调用点每个寄存器 range 的 SSA 值"记录下来**（沿用已有的
    recorded-value 机制：`CallArgRecordedValues/…ByFunction`），改写阶段缺绑定时直接取它；
    取不到（确实无定义）才允许落到寄存器读/边界读，最后才是 unknown。
-2. **再做 callee 侧（扩容半边）**：入口形参判据从 `ReadEntryMask | returnEntryMask` 扩到
-   "按位 SSA 在入口要过的 range"（候选：`ReadEntryMask | returnEntryMask | (EntryDemandMask & MayEntryMask)`；
-   注意 `EntryDemandMask` 含写保留位，注释里明确说会撑大参数，所以必须量测）。
+2. **再做 callee 侧（扩容半边）**：入口形参判据从 `MayUseEntryMask | returnEntryMask` 扩到
+   "按位 SSA 在入口要过的 range"（候选：`MayUseEntryMask | returnEntryMask | (LiveInMask & MayBeEntryMask)`；
+   注意 `LiveInMask` 含写保留位，注释里明确说会撑大参数，所以必须量测）。
 3. **顺序反了会先涨 unknown**：只扩 callee 侧（§9.1 已量到 lighttpd 26 → 84），因为调用点还不知道
    该给什么。caller 侧先做好，扩容才不会引入新 unknown。
 
@@ -387,11 +387,11 @@ unknown 等于**把已经知道的值扔掉**，比寄存器读更糟。所以�
    （`load @REG` / `notdec.partial_read.*`），不再直接造 unknown。落地后
    `call_arg_rewrite_missing_binding` 应归零，代价是 local 寄存器读上升——这是准则允许的中间状态。
 3. **callee 侧闭合**：重放 §9.1 的 1c patch（入口 `paramMask` 并上
-   `returnEntryMask = ExitDemandMask & MayNonEntryMask & MayEntryMask`，保留"跳过浮点返回寄存器与
+   `returnEntryMask = LiveOutMask & MayBeDefinedMask & MayBeEntryMask`，保留"跳过浮点返回寄存器与
    变参函数"的取舍）。验收：新增形参的位能在调用点答出来（missing_binding 不净增）、返回槽相关的
    寄存器读下降、`entry_range_rejected` 不涨。
 4. **策略**：闭合之后才调"某个寄存器/某些位要不要进返回槽、要不要整条进形参"（§14 的三档变成逐位旋钮）。
-5. **poison 清理**：x87 空槽入口读、`vararg_unknown` 占位降级、zero-demand 操作数三处逐个评估换 unknown。
+5. **poison 清理**：x87 空槽入口读、`vararg_unknown` 占位降级、zero-活跃性操作数三处逐个评估换 unknown。
 
 例子（lighttpd `fdevent_fdnode_event_set` 的 RDX）见 `Arch2.md` 第 13 节：现状是"低半形参 + 整条返回 +
 高半寄存器读"的混合态，闭合后是 `i64 %RDX.arg` + `i64` 返回、无寄存器读、无 unknown。
@@ -404,15 +404,15 @@ unknown 等于**把已经知道的值扔掉**，比寄存器读更糟。所以�
 **落地的东西**
 
 1. **返回槽只覆盖"真写过 且 被需要"的位**：`shapeForInternalFunction` 返回槽循环改用
-   `returnMask = ExitDemandMask & MayNonEntryMask`；交集为空就不建返回槽。
+   `returnMask = LiveOutMask & MayBeDefinedMask`；交集为空就不建返回槽。
 2. **逐 range 的"callee 从不写就保留调用者前值"**：新增 `calleeNeverWritesRange()`，
-   调用分派按 range 判断（`MayNonEntryMask` 全 0 的位出口值就是入口值）。这是 (1) 的前提；
+   调用分派按 range 判断（`MayBeDefinedMask` 全 0 的位出口值就是入口值）。这是 (1) 的前提；
    整寄存器的 Mixed 布尔在这里被细化到每一位。
 3. **caller 侧第三档**：`assembleRangeReadIfDominating / readSlotRangeBefore / readSlotValueBefore`
    增加 `entryFallback`，绑定收集在 range 状态答不上时退到入口读（寄存器读），不再直接落 unknown；
    入口闸门 `rangeMayComeFromEntry` 仍然生效（填充/junk 位不在此列）。
 4. **`ReturnEntryMask` 显式标记**：summary 写 `return_entry_mask=0x…`
-   （`ExitDemand ∩ MayEntry ∩ MayNonEntry`），SSA 侧解析进 `SummaryRegisterFact::ReturnEntryMask`。
+   （`LiveOut ∩ MayBeEntry ∩ MayBeDefined`），SSA 侧解析进 `SummaryRegisterFact::ReturnEntryMask`。
 5. **入口形参侧的消费（`paramMask |= ReturnEntryMask`）试过后回退**，patch 停在
    `/tmp/fix-return-entry-param.patch`（回退理由见下）。
 
@@ -438,35 +438,35 @@ unknown。实例：lighttpd `h1_reqbody_read` 在 `chunkqueue_mark_written` 之�
 `ReturnEntryMask` 新增了 `%RAX.arg`，调用点必须提供 RAX。
 
 **结论**：按位闭合方向正确（`fdevent_fdnode_event_set` 的 RDX 已从"半形参 + 整条返回 + 高半
-寄存器读"变成 `i64 %RDX.arg` + i64 返回、无寄存器读），但**必须先闭合 demand 侧**
-（§10 (i)：把"调用点之后 / 作为实参被读"的需求算进前一个 callee 的 ExitDemand），否则只是把
+寄存器读"变成 `i64 %RDX.arg` + i64 返回、无寄存器读），但**必须先闭合活跃性侧**
+（§10 (i)：把"调用点之后 / 作为实参被读"的需求算进前一个 callee 的 LiveOut），否则只是把
 寄存器读换成调用点的 unknown。
 
 **一处修正**：早先以为"从不写但被需要"的位（A 类）会建出多余返回槽——实际不会，返回槽还有
-`MayNonEntry` 布尔闸门挡着（如 lighttpd `sys_setjmp_sigbus` 在基线和现在都是 `void`）。
+`MayBeDefined` 布尔闸门挡着（如 lighttpd `sys_setjmp_sigbus` 在基线和现在都是 `void`）。
 返回槽收窄真正生效的是"部分写过"的寄存器（如 wolfssl 的 RAX 只有低字节写过）。
 
 **下一步（按依赖顺序）**
 
-1. demand 侧闭合（§10 (i)）：让"实参/调用后被读"的需求进前一个 callee 的 ExitDemand；
+1. 活跃性侧闭合（§10 (i)）：让"实参/调用后被读"的需求进前一个 callee 的 LiveOut；
 2. 再重放 `/tmp/fix-return-entry-param.patch`，验收"unknown 不净增 + 返回槽寄存器读下降"；
 3. 栈槽跨块（tmux 7 + wolfssl 12）单独一条线。
 
-## 18. demand 入口需求 + 入口形参闭合（2026-09-28 第二轮）
+## 18. 活跃性入口需求 + 入口形参闭合（2026-09-28 第二轮）
 
-第一轮实测（§17）：单独打开入口形参闭合 → 寄存器读换成调用点 unknown。根因是 demand 没有把
-"callee 入口需要的位"算成调用点的需求，调用点拿不到值。本轮先补 demand 输入，再打开闭合。
+第一轮实测（§17）：单独打开入口形参闭合 → 寄存器读换成调用点 unknown。根因是活跃性没有把
+"callee 入口需要的位"算成调用点的需求，调用点拿不到值。本轮先补活跃性输入，再打开闭合。
 
 **改动**
 
-1. `NativeRegisterSummary.cpp` 的 `applyBackwardCallDemand`（**已有机制**，不是新加的）在内部
+1. `NativeRegisterSummary.cpp` 的 `applyCallLiveness`（**已有机制**，不是新加的）在内部
    callee 分支补一段：callee 入口需要的位也要在调用点活着——
-   `entryNeeds = callee.ReadEntry | (callee.MayEntry & live)`。
-   - `ReadEntry`：callee 真会读入口值；
-   - `MayEntry ∩ live`：调用点之后还需要这位，而 callee 可能原样交回，所以它必须从调用前就在。
+   `entryNeeds = callee.MayUseEntry | (callee.MayBeEntry & live)`。
+   - `MayUseEntry`：callee 真会读入口值；
+   - `MayBeEntry ∩ live`：调用点之后还需要这位，而 callee 可能原样交回，所以它必须从调用前就在。
    实参准备 store 会在更早的位置把这条需求擦掉（值走 value 链），所以真正受影响的是
    "没有 store、靠寄存器透传"的位：需求继续往上游传，直到真正的生产者（某次调用的返回槽）。
-   已知外部 callee 的 `addInputDemand` 本来就在做同一件事，这里只是把内部 callee 补齐。
+   已知外部 callee 的 `addInputLive` 本来就在做同一件事，这里只是把内部 callee 补齐。
 2. 重放 §17 停下的入口形参闭合 patch（`paramMask |= ReturnEntryMask`），
    `/tmp/fix-return-entry-param.patch`。
 
@@ -489,13 +489,13 @@ unknown。实例：lighttpd `h1_reqbody_read` 在 `chunkqueue_mark_written` 之�
   高半按 x86-64 规则为 0），`connection_state_machine` 传 `%16` 并把返回的 RDX 高低半接着用。
 - 验证：5 目标 `llvm-as` + `opt -passes=verify` OK、`ctest` 12/12、两个 summary 单测通过。
 
-**demand 侧待办（下一轮，先量化后改）**
+**活跃性侧待办（下一轮，先量化后改）**
 
 "非全位需求最后变成整寄存器需求"的候选点（都已定位，未量测）：
 
-1. `valueDemand()`（`NativeRegisterSummary.cpp:2931`）：值不在 `valueDemands` 表里就返回
+1. `demandedBitsFor()`（`NativeRegisterSummary.cpp:2931`）：值不在 `demandedBits` 表里就返回
    **全位**需求——"没有信息"被当成"全都要"。
-2. `computeValueDemands()` 的种子集合（`:678-725`）：只 seed ret 值、call 实参、**非寄存器**
+2. `computeDemandedBits()` 的种子集合（`:678-725`）：只 seed ret 值、call 实参、**非寄存器**
    store 操作数、分支/switch/icmp 操作数、partial write 值；**load 结果不 seed，写寄存器 global
    的 store 操作数也不 seed**。于是 `load @R; store %v, @RDX; call f` 这条实参搬运链里，
    `%v` 不在表里 → `load @R` 的需求是全位，而 callee 真正需要的可能只有几位。
@@ -504,40 +504,40 @@ unknown。实例：lighttpd `h1_reqbody_read` 在 `chunkqueue_mark_written` 之�
    （镜像问题：需求被低估）。
 4. `seedAbiReturns`（`:2911`）：根函数按 ABI 输出整寄存器 seed——有意为之，不算 bug。
 5. 不透明 callee 分支（`:3078-3087`）：`clobberMask = fullMask(unit)` 把整条 live 需求擦掉；
-   已知外部靠 `addInputDemand` 按位补回，未知外部只能整条丢——边界取舍。
+   已知外部靠 `addInputLive` 按位补回，未知外部只能整条丢——边界取舍。
 
 第 1、2 条正好解释 §17 里发现的"死 phi 网仍然产生整条 RDX 需求"：一个只用于寄存器间搬运、
 最终没有真实消费者的 load 也会产生全位需求。修法方向：给"只喂给寄存器 store 的 load"按
-callee 的入口宽度（`ReadEntryMask` / 输入槽）给需求，而不是全位；以及把"没有信息"从
+callee 的入口宽度（`MayUseEntryMask` / 输入槽）给需求，而不是全位；以及把"没有信息"从
 "全位"改成"只保留调用点确实需要的位"。
 
-## 19. demand 改成双向 worklist（2026-09-28 第三轮）
+## 19. 活跃性改成双向 worklist（2026-09-28 第三轮）
 
 用户结论：这种结构问题是理论完整性问题，不做收益量化，直接实现——需求有两个方向，
 不该硬套"自顶向下"，用单调 worklist 定点。
 
 **改动（`lib/passes/summary/NativeRegisterSummary.cpp`）**
 
-1. `runTopDownDemand`：版本号循环 → **worklist**。
-   - caller → callee：调用点的 `additions[callee]` 进 callee 的 ExitDemand，变化则入队 callee；
-   - callee → caller：callee 的 **ExitDemand** 变化 → 入队它的所有 caller（因为调用点规则要读
-     它的 ExitDemand 取透传需求）——这就是那条反向需求边；
-   - `inQueue` 去重；所有量只置位（`mergeDemand`/`addDemand` 只 OR），有限格 → 收敛；
+1. `runTopDownLiveness`：版本号循环 → **worklist**。
+   - caller → callee：调用点的 `additions[callee]` 进 callee 的 LiveOut，变化则入队 callee；
+   - callee → caller：callee 的 **LiveOut** 变化 → 入队它的所有 caller（因为调用点规则要读
+     它的 LiveOut 取透传需求）——这就是那条反向需求边；
+   - `inQueue` 去重；所有量只置位（`mergeLive`/`addLive` 只 OR），有限格 → 收敛；
      递归/互递归同样终止。
-2. `applyBackwardCallDemand` 的入口需求改成**镜像签名判据**：
-   `entryNeeds = ReadEntryMask | (MayEntryMask ∩ MayNonEntryMask ∩ callee.ExitDemandMask ∩ live)`，
+2. `applyCallLiveness` 的入口需求改成**镜像签名判据**：
+   `entryNeeds = MayUseEntryMask | (MayBeEntryMask ∩ MayBeDefinedMask ∩ callee.LiveOutMask ∩ live)`，
    浮点返回寄存器和变参函数沿用 `shapeForInternalFunction` 的取舍。
    即"调用点必须提供的位" = callee 真读的入口位 + callee 出口透传、而调用点之后还要用的位。
 
-**走过的一段弯路（记录备查）**：第一版直接用 callee 的 `EntryDemand` 当入口需求，实测是回归——
+**走过的一段弯路（记录备查）**：第一版直接用 callee 的 `LiveIn` 当入口需求，实测是回归——
 
-| 目标 | EntryDemand 版 | 镜像判据版（最终） |
+| 目标 | LiveIn 版 | 镜像判据版（最终） |
 |---|---|---|
 | lighttpd unknowns / local | 35 / 163 | **26 / 117** |
 | tmux unknowns / local | 76 / 815 | **22 / 312** |
 | wolfssl unknowns / local / boundary | 552 / 1040 / 1859 | **535 / 646 / 905** |
 
-原因：`EntryDemand` 是"入口 live-in"，含 partial write 的写保留位等垃圾位（
+原因：`LiveIn` 是"入口 live-in"，含 partial write 的写保留位等垃圾位（
 `shapeForInternalFunction` 的注释里解释过为什么不用它定形参宽度），而且它被假需求放大后
 会沿整条调用链继续传播。镜像判据才是"调用点确实必须提供的位"。
 
@@ -551,14 +551,14 @@ callee 的入口宽度（`ReadEntryMask` / 输入槽）给需求，而不是全�
 | tmux | 308 → 312 | 473 | 6830 → 6854 | 25 → **22** | 14 → **11** |
 | wolfssl | 648 → **646** | 903 → 905 | 2900 → **2690** | 556 → **535** | 43 → **22** |
 
-数字与第二轮（§18）持平或略好，但结构上是完整的双向定点：callee 的 ExitDemand 变化会重算
+数字与第二轮（§18）持平或略好，但结构上是完整的双向定点：callee 的 LiveOut 变化会重算
 caller，需求可以沿调用链一路往上传。`fdevent_fdnode_event_set` 仍是
 `i64 %RDX.arg` + i64 返回、无 `partial_read`。5 目标 verify OK、`ctest` 12/12、两个 summary
 单测通过。
 
-**仍然存在的边界**：形参判据还是 `ReadEntry`（不含 ReturnEntryMask 之外传播上来的入口需求），
+**仍然存在的边界**：形参判据还是 `MayUseEntry`（不含 ReturnEntryMask 之外传播上来的入口需求），
 所以"只透传、自己从不读"的函数仍以入口寄存器读收尾（准则允许：寄存器读 > unknown）。要把它也变成
-形参，需要让形参判据吃"传播上来的入口需求"，并且先把假需求（`valueDemand` 的 all-ones
+形参，需要让形参判据吃"传播上来的入口需求"，并且先把假需求（`demandedBitsFor` 的 all-ones
 fallback、种子集合漏寄存器 store 操作数，见 §18）收窄。
 
 ## 20. 试改记录："转交需求"进形参判据（2026-09-28 第四轮，已回退）
@@ -568,13 +568,13 @@ fallback、种子集合漏寄存器 store 操作数，见 §18）收窄。
 
 **实现**（已回退，工作区干净）
 
-1. `FunctionDemand` 新增 `CallInputNeeds`：`liveBeforeBlock` 在每个调用点算出的入口需求
-   （callee 的 ReadEntry + 出口透传位 + callee 自己的转交位）并集，最后和 `EntryDemand` 求交
+1. `FunctionLiveness` 新增 `CallInputNeeds`：`liveBeforeBlock` 在每个调用点算出的入口需求
+   （callee 的 MayUseEntry + 出口透传位 + callee 自己的转交位）并集，最后和 `LiveIn` 求交
    （函数自己定义过的位被滤掉）。
 2. 调用点规则把 callee 的 `CallInputNeeds` 也算进调用点的 live（继续往上游传）。
 3. worklist 增加一条失效源：callee 的 `CallInputNeeds` 变化 → 重算它的 caller。
 4. 导出成 metadata `call_input_mask`，SSA 侧 `addParamForUnit` 并进 `paramMask`
-   （`paramMask = ReadEntryMask | ReturnEntryMask | CallInputMask`，并放宽 `!ReadEntry` 早退）。
+   （`paramMask = MayUseEntryMask | ReturnEntryMask | CallInputMask`，并放宽 `!MayUseEntry` 早退）。
 
 **量测（after8 → 本轮）**
 
@@ -588,7 +588,7 @@ fallback、种子集合漏寄存器 store 操作数，见 §18）收窄。
 
 寄存器读确实降了（lighttpd 117 → 55），但 unknown 爆炸，全部集中在 `call_effect_mixed`。
 
-**原因（已定位）**：`CallInputNeeds` 的 "callee 真读的入口位" 用的是 `ReadEntryMask`，而它里面
+**原因（已定位）**：`CallInputNeeds` 的 "callee 真读的入口位" 用的是 `MayUseEntryMask`，而它里面
 含**只为了重建 partial write 才被读的位**。例：lighttpd `array_get_element_klen` 从
 `(RDI, RSI, i32 RDX)` 变成 `(RDI, RSI, i64 RDX, RCX, R8)`，`buffer_extend` 多了 `RCX/R8`。
 这些位并不是源码语义上的参数（多数来自 `mov cl, …` / `mov r8b, …` 这类半寄存器写之后的
@@ -598,11 +598,11 @@ fallback、种子集合漏寄存器 store 操作数，见 §18）收窄。
 **结论**：这一步本身是对的（它就是把 §13 的"接口值 > 寄存器读"再往前推一格），但**必须先修需求
 源头**——§18 列的第 1、2 条：
 
-1. `valueDemand()` 对不在需求表里的值返回全位需求；
-2. `computeValueDemands()` 不 seed 写寄存器 global 的 store 操作数，而 partial write 的
+1. `demandedBitsFor()` 对不在需求表里的值返回全位需求；
+2. `computeDemandedBits()` 不 seed 写寄存器 global 的 store 操作数，而 partial write 的
    `Value` 又被 `fullMaskForValue` 整条 seed。
 
-把 partial write 造成的"读改写"需求从 `ReadEntryMask` / `EntryDemand` 里摘掉之后，
+把 partial write 造成的"读改写"需求从 `MayUseEntryMask` / `LiveIn` 里摘掉之后，
 `CallInputMask` 才只剩真正的转发位，这一步再打开就不会级联。回退后状态仍是 §19 的
 `bd3c54e`（unknown 不净增、fdevent 干净）。
 
@@ -680,7 +680,7 @@ fallback、种子集合漏寄存器 store 操作数，见 §18）收窄。
 **待讨论的选项**
 
 - **A（推荐先做）**：返回槽判据加一条"出口值必须有真实来源"：summary 侧区分"本函数自己
-  写过"与"只被调用 clobber 过"（现在只有 MayNonEntry 一个 bool/mask，两者混在一起），
+  写过"与"只被调用 clobber 过"（现在只有 MayBeDefined 一个 bool/mask，两者混在一起），
   只有 `需求 ∩ (本地写过 ∪ 可能还是入口值)` 非空才建返回槽。这样 §2 那类"出口只来自
   `waitpid`"的寄存器不会再被当成返回通道。
 - **B**：按新准则重新设计 §11 的折叠——clobber 是"不透明 callee 的出口"（I3 里的已知来源），

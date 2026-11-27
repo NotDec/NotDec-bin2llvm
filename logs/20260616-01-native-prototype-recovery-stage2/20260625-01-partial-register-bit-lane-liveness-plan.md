@@ -65,7 +65,7 @@ notdec.register.summary_ssa.replaced
 
 - 把 external call 的寄存器参数改成 LLVM call operand。
 - 把 internal function 的 entry register load 改成 LLVM function parameter。
-- 把 demanded return register 改成 LLVM return value。
+- 把被观察位ed return register 改成 LLVM return value。
 - 删除已经被签名消费的参数 store。
 
 这一步已经让大量 `store @RDI; call @foo()` 变成 `call @foo(arg)`。
@@ -130,7 +130,7 @@ store i64 %new, ptr @RDX
 
 ## 改进目标
 
-新增一套 partial register 的 bit/lane demand 分析，目标是回答：
+新增一套 partial register 的 bit/lane 活跃性分析，目标是回答：
 
 > 某个 register value 的哪些 bit 或 lane 会被后续真实观察？
 
@@ -146,7 +146,7 @@ store i64 %new, ptr @RDX
 
 ## 抽象域
 
-对每个 register global 维护一个 demand mask。
+对每个 register global 维护一个活跃性 mask。
 
 整数寄存器可以用 bit range set：
 
@@ -160,7 +160,7 @@ SIMD 可以先用 lane/byte range set：
 ZMM0: { [0,64), [128,256) }
 ```
 
-第一版可以统一叫 `DemandMask`：
+第一版可以统一叫 `LiveMask`：
 
 ```text
 empty      没有任何 bit/lane 被需要
@@ -190,7 +190,7 @@ store i64 %reg, ptr %mem
 call foo(%reg)
 ```
 
-则 demand 是 full。
+则活跃性是 full。
 
 ### 2. 截断读取
 
@@ -206,9 +206,9 @@ call foo(%reg)
 %x = and i64 %reg, C
 ```
 
-只需要 mask 中可能影响后续 demand 的 bit。
+只需要 mask 中可能影响后续活跃性的 bit。
 
-如果后续只 demand `%x` 的 `[0,8)`，且 `C` 在高位为 1、低位为 0，那么对 `%reg` 的 demand 可能是 empty。
+如果后续只活跃性 `%x` 的 `[0,8)`，且 `C` 在高位为 1、低位为 0，那么对 `%reg` 的活跃性可能是 empty。
 
 ### 4. or
 
@@ -216,7 +216,7 @@ call foo(%reg)
 %new = or %keep, %low
 ```
 
-把 downstream demand 分配给两个 operand：
+把 downstream 活跃性分配给两个 operand：
 
 - 对 `keep`：只需求由 `keep` 贡献的 bit。
 - 对 `low`：只需求由 `low` 贡献的 bit。
@@ -234,33 +234,33 @@ new = keep | lowBits
 store new, @REG
 ```
 
-如果 store 后对 `REG` 的 demand 和 `keepMask` 没交集，则 old load 可以删。
+如果 store 后对 `REG` 的活跃性和 `keepMask` 没交集，则 old load 可以删。
 
 如果有交集，则这些高位确实需要 old load，不能删。
 
 ### 6. PHI
 
-PHI 的 demand 分发到每个 incoming value：
+PHI 的活跃性分发到每个 incoming value：
 
 ```text
 需求(PHI) = D
 需求(incoming_i) += D
 ```
 
-这是普通 SSA demand 规则。控制流层面仍然是 union。
+这是普通 SSA 活跃性规则。控制流层面仍然是 union。
 
 ### 7. call
 
 call 的处理保持保守：
 
-- 如果 register 是 ABI input，按 full demand。
-- 如果 external call clobber 某 register，call 前的旧值不需要被 call 后 demand 继承。
+- 如果 register 是 ABI input，按 full 活跃性。
+- 如果 external call clobber 某 register，call 前的旧值不需要被 call 后活跃性继承。
 - 如果 call 返回某 register，返回值定义覆盖这个 register 的 demanded bits。
 - unknown call 第一版按 full clobber 或现有 ABI summary 处理，不新增复杂规则。
 
 ## Rewrite 策略
 
-分析得到 demand 后，再做 rewrite。
+分析得到活跃性后，再做 rewrite。
 
 ### 情况 1：keep-high 完全不需要
 
@@ -271,7 +271,7 @@ call 的处理保持保守：
 store i64 %new, ptr @RDX
 ```
 
-如果高位没有 demand，可以改成：
+如果高位没有被观察位，可以改成：
 
 ```llvm
 %new = zext/trunc %low8 to i64
@@ -282,7 +282,7 @@ store i64 %new, ptr @RDX
 
 这里用 0 填高位是否安全，需要按语义区分：
 
-- 如果后续高位无 demand，填 0、poison、undef 在可观察行为上都不应影响。
+- 如果后续高位无活跃性，填 0、poison、undef 在可观察行为上都不应影响。
 - 为了 IR 稳定和避免 poison 扩散，第一版建议填 0。
 
 ### 情况 2：keep-high 部分需要
@@ -290,7 +290,7 @@ store i64 %new, ptr @RDX
 如果只需要部分高位，则保留对应 mask：
 
 ```text
-neededOldMask = demand & keepMask
+neededOldMask = 活跃性 & keepMask
 ```
 
 把 `old & keepMask` 改成 `old & neededOldMask`。
@@ -299,7 +299,7 @@ neededOldMask = demand & keepMask
 
 ### 情况 3：完整需要
 
-如果 demand 覆盖 keepMask，则不改。
+如果活跃性覆盖 keepMask，则不改。
 
 ## 放在 pipeline 的位置
 
@@ -310,7 +310,7 @@ neededOldMask = demand & keepMask
 2. runNativeRegisterSummary()
 3. SummarySSA rewriteLoads()
 4. Signature rewrite planning
-5. bit/lane demand analysis
+5. bit/lane 活跃性 analysis
 6. partial write rewrite
 7. removeDeadStoresByLiveness()
 8. rewriteSignatureShapes()
@@ -330,7 +330,7 @@ neededOldMask = demand & keepMask
 新增 debug 统计：
 
 - 找到多少 keep-high partial write。
-- 其中多少 old bits 没有后续 demand。
+- 其中多少 old bits 没有后续活跃性。
 - 按 register 分类：`RDX/RCX/ZMM0/...`。
 - 不改 IR。
 
@@ -349,7 +349,7 @@ neededOldMask = demand & keepMask
 load @REG -> and constant keepMask -> or lowValue -> store @REG
 ```
 
-只在 `demand & keepMask == 0` 时改写。
+只在 `活跃性 & keepMask == 0` 时改写。
 
 判断标准：
 
@@ -357,20 +357,18 @@ load @REG -> and constant keepMask -> or lowValue -> store @REG
 - 四个 Bench2 目标通过 `llvm-as` 和 verifier。
 - 不增加 summary_return helper。
 
-### 阶段 3：跨 basic block demand
+### 阶段 3：跨 basic block 活跃性把活跃性做成真正 CFG 反向 fixpoint。
 
-把 demand 做成真正 CFG 反向 fixpoint。
-
-- 每个 block 有 `liveInDemand` / `liveOutDemand`。
+- 每个 block 有 `liveInMask` / `liveOutMask`。
 - join 是 range union。
-- 对 PHI 按 incoming edge 分发 demand。
+- 对 PHI 按 incoming edge 分发活跃性。
 
 判断标准：
 
 - 不能只在单 basic block 内有效。
 - `memcached/redis-cli` 的跨 block partial write 能解释。
 
-### 阶段 4：SIMD/ZMM lane demand
+### 阶段 4：SIMD/ZMM lane 被观察位
 
 扩展到 `i512` / `ZMM*`。
 
@@ -395,7 +393,7 @@ load @REG -> and constant keepMask -> or lowValue -> store @REG
 加一个选项，例如：
 
 ```text
-EnablePartialRegisterDemandRewrite
+EnablePartialRegisterLiveSetRewrite
 ```
 
 默认是否开启要等真实样例稳定后决定。第一版可以默认关，Bench2 验证稳定后再打开。
@@ -404,15 +402,15 @@ EnablePartialRegisterDemandRewrite
 
 ### 1. 误删旧高位
 
-最大风险是误判高位没人看，实际后面完整寄存器被观察。解决方式：第一版只在明确 downstream demand 不覆盖 high mask 时改。
+最大风险是误判高位没人看，实际后面完整寄存器被观察。解决方式：第一版只在明确 downstream 活跃性不覆盖 high mask 时改。
 
 ### 2. poison/undef 语义
 
-如果用 poison 填未需求 bit，后续优化可能把 poison 扩散。第一版建议用 0 填不被 demand 的 bit，避免 IR 语义过激。
+如果用 poison 填未需求 bit，后续优化可能把 poison 扩散。第一版建议用 0 填不被活跃性的 bit，避免 IR 语义过激。
 
 ### 3. SIMD lane 复杂
 
-ZMM 的真实语义比整数复杂，特别是浮点、向量 lane、mask register。第一版只按 bit/byte demand，不恢复高层 SIMD 类型。
+ZMM 的真实语义比整数复杂，特别是浮点、向量 lane、mask register。第一版只按 bit/byte 活跃性，不恢复高层 SIMD 类型。
 
 ### 4. 和 signature rewrite 顺序耦合
 
@@ -443,28 +441,28 @@ signature rewrite 会删除 call arg store，也会重建函数体。partial rew
 
 partial-register 不是没有算法，而是当前 SummarySSA 的寄存器粒度太粗。
 
-继续补局部 liveness 规则会越来越像启发式。更稳的路线是引入 bit/lane demand：先回答“哪些 bit/lane 真被观察”，再删除不必要的 keep-high old value。
+继续补局部 liveness 规则会越来越像启发式。更稳的路线是引入 bit/lane 被观察位：先回答“哪些 bit/lane 真被观察”，再删除不必要的 keep-high old value。
 
 建议先做整数寄存器的最小版本，再扩展到 ZMM lane。不要一开始就试图完整覆盖所有 LLVM 位运算和 SIMD 指令。
 
 ## 实现记录
 
-这次先落了最小可工作的第一版，不再把 `isKeepHighPartialLoadUse()` 当最终逻辑，而是在 `NativeRegisterSummarySSA` 里直接加了一层 demand 计算和 rewrite。
+这次先落了最小可工作的第一版，不再把 `isKeepHighPartialLoadUse()` 当最终逻辑，而是在 `NativeRegisterSummarySSA` 里直接加了一层活跃性计算和 rewrite。
 
-- `lib/passes/summary/NativeRegisterSummarySSA.cpp:92-157` 新增 `PartialDemandState`，存每个 value 的 bit demand。
+- `lib/passes/summary/NativeRegisterSummarySSA.cpp:92-157` 新增 `DemandedBitsState`，存每个 value 的 bit 活跃性。
 - `lib/passes/summary/NativeRegisterSummarySSA.cpp:1245-1637` 在 `FunctionBuilder::run()` 里先做 `rewriteLoads()`，再做 `rewritePartialWrites()`，然后继续走原来的 call/signature/liveness 流程。
-- `lib/passes/summary/NativeRegisterSummarySSA.cpp:1406-1577` 新增 `computePartialDemands()`，先从 return、call、branch、switch、icmp/fcmp 这些真正观察点反推 demand，再沿 `trunc/zext/sext/bitcast/phi/select/and/or/xor/shl/lshr/ptrtoint/inttoptr` 往回传播。
-- `lib/passes/summary/NativeRegisterSummarySSA.cpp:1580-1637` 新增 `rewritePartialWrites()`，先匹配 `load @REG -> and mask -> or low -> store @REG`，如果 `keep` 部分没有 downstream demand，就直接把 store 改成只写 `low`，再删掉变成死链的 `or/load`。
-- `lib/passes/summary/NativeRegisterSummarySSA.cpp:2410-2427, 2918-2968` 把 `PartialDemandCandidates/Matched/Rejected` 汇总并打印到 summary。
-- `tests/native_register_summary_ssa_test.cpp:1973-2016` 新增 `testPartialKeepHighStoreIsDemandRewritten()`，确认 `RDX` 的 keep-high 模式在没有高位需求时会被切掉。
+- `lib/passes/summary/NativeRegisterSummarySSA.cpp:1406-1577` 新增 `computeDemandedBitMap()`，先从 return、call、branch、switch、icmp/fcmp 这些真正观察点反推活跃性，再沿 `trunc/zext/sext/bitcast/phi/select/and/or/xor/shl/lshr/ptrtoint/inttoptr` 往回传播。
+- `lib/passes/summary/NativeRegisterSummarySSA.cpp:1580-1637` 新增 `rewritePartialWrites()`，先匹配 `load @REG -> and mask -> or low -> store @REG`，如果 `keep` 部分没有 downstream 活跃性，就直接把 store 改成只写 `low`，再删掉变成死链的 `or/load`。
+- `lib/passes/summary/NativeRegisterSummarySSA.cpp:2410-2427, 2918-2968` 把 `ZeroDemandedCandidates/Matched/Rejected` 汇总并打印到 summary。
+- `tests/native_register_summary_ssa_test.cpp:1973-2016` 新增 `testPartialKeepHighStoreIsBitsRewritten()`，确认 `RDX` 的 keep-high 模式在没有高位需求时会被切掉。
 
 验证结果：
 
 - `cmake --build build --target native_register_summary_ssa_test -j2`
 - `./build/bin/native_register_summary_ssa_test`
-- `fortune` 目标重新跑过，IR 和 verifier 都能过；当前输出里仍然有 `RDX.entry`，但这次新增的 keep-high old load 路径已经能被这层 demand rewrite 覆盖。
+- `fortune` 目标重新跑过，IR 和 verifier 都能过；当前输出里仍然有 `RDX.entry`，但这次新增的 keep-high old load 路径已经能被这层活跃性 rewrite 覆盖。
 
-后续又补了 `or` / `sext` / `add-sub-mul` 的 demand 传播，并加了一个最小 `ZMM0` keep-high 回归，证明整数和最小 ZMM keep-high 都能切掉。
+后续又补了 `or` / `sext` / `add-sub-mul` 的活跃性传播，并加了一个最小 `ZMM0` keep-high 回归，证明整数和最小 ZMM keep-high 都能切掉。
 但真实 `memcached` / `redis-cli` 里还残着不少 `ZMM*`，而且它们多半不是单条 keep-high，而是更长的向量链：
 
 - `load i512 @ZMM*`
@@ -474,21 +472,21 @@ partial-register 不是没有算法，而是当前 SummarySSA 的寄存器粒度
 - `lshr/shl i512`
 - 再回写 `store i512 @ZMM*`
 
-这说明当前 plan 里写的 bit/lane demand 骨架已经能跑，但还没有把 ZMM 的 lane 来源/去向按这种组合链完整建模。继续往下做，已经不是“补一个局部规则”了，而是要单独定向量 lane 的语义边界。
+这说明当前 plan 里写的 bit/lane 活跃性骨架已经能跑，但还没有把 ZMM 的 lane 来源/去向按这种组合链完整建模。继续往下做，已经不是“补一个局部规则”了，而是要单独定向量 lane 的语义边界。
 
-### 2026-06-26 更新：推进 ZMM lane demand
+### 2026-06-26 更新：推进 ZMM lane 被观察位
 
-这轮继续按 bit/lane demand 路线推进，没有回到旧的 keep-high 局部 liveness 规则。
+这轮继续按 bit/lane 活跃性路线推进，没有回到旧的 keep-high 局部 liveness 规则。
 
 代码改动：
 
-- `lib/passes/summary/NativeRegisterSummarySSA.cpp:92` 给 `PartialDemandState` 补注释，明确它是反向 bit demand，不把 register store 当真实观察点。
-- `lib/passes/summary/NativeRegisterSummarySSA.cpp:1299` 新增 `lshrSourceDemand()`，修正 `trunc(lshr x, N)` 反推 demand 时的方向：结果低位对应 source 的 `[N, N+width)`，不是 source 的低位。
-- `lib/passes/summary/NativeRegisterSummarySSA.cpp:1307` 新增 `isDisjointOr()`，只在 LLVM 标记为 `or disjoint` 时做精确 operand demand 拆分。普通 `or/xor` 仍保守传给两边。
-- `lib/passes/summary/NativeRegisterSummarySSA.cpp:1381` 新增 `rewriteDeadKeepHighParts()`，在 store value 的 `or disjoint` 组合链里，把没有 downstream demand 的 `load @REG -> and keepMask` 子表达式替换成 0，再交给 DCE 删除旧 load 链。
+- `lib/passes/summary/NativeRegisterSummarySSA.cpp:92` 给 `DemandedBitsState` 补注释，明确它是反向 bit 活跃性，不把 register store 当真实观察点。
+- `lib/passes/summary/NativeRegisterSummarySSA.cpp:1299` 新增 `lshrSourceBits()`，修正 `trunc(lshr x, N)` 反推活跃性时的方向：结果低位对应 source 的 `[N, N+width)`，不是 source 的低位。
+- `lib/passes/summary/NativeRegisterSummarySSA.cpp:1307` 新增 `isDisjointOr()`，只在 LLVM 标记为 `or disjoint` 时做精确 operand 活跃性拆分。普通 `or/xor` 仍保守传给两边。
+- `lib/passes/summary/NativeRegisterSummarySSA.cpp:1381` 新增 `rewriteDeadKeepHighParts()`，在 store value 的 `or disjoint` 组合链里，把没有 downstream 活跃性的 `load @REG -> and keepMask` 子表达式替换成 0，再交给 DCE 删除旧 load 链。
 - `lib/passes/summary/NativeRegisterSummarySSA.cpp:1567` 把普通内存 store value 作为真实观察点；register global store 仍不作为观察点，因为是否需要由后续 load / call / return 决定。
-- `lib/passes/summary/NativeRegisterSummarySSA.cpp:1662` 调整 `or` transfer：只有 `or disjoint` 使用已知贡献 mask 拆 demand，避免普通 `or` 误删。
-- `tests/native_register_summary_ssa_test.cpp:2062` 新增 `testPartialZmmDisjointLaneChainIsDemandRewritten()`，覆盖 `and keep-high -> or disjoint -> shl/or disjoint -> store -> lshr/trunc use` 这种更接近真实 ZMM lane 的链。
+- `lib/passes/summary/NativeRegisterSummarySSA.cpp:1662` 调整 `or` transfer：只有 `or disjoint` 使用已知贡献 mask 拆活跃性，避免普通 `or` 误删。
+- `tests/native_register_summary_ssa_test.cpp:2062` 新增 `testPartialZmmDisjointLaneChainIsBitsRewritten()`，覆盖 `and keep-high -> or disjoint -> shl/or disjoint -> store -> lshr/trunc use` 这种更接近真实 ZMM lane 的链。
 
 验证：
 
@@ -523,34 +521,34 @@ fortune 本轮耗时：`elapsed=8.59 user=8.56 sys=0.03 maxrss=170008`。
 剩余问题：
 
 - memcached 里还剩 34 个 ZMM load 和 26 个 ZMM store。抽样看，有些是 entry load，属于真实输入候选；有些 store 后低 128 位又被写回内存，不能按死 keep-high 删除。
-- 这轮只把 `or disjoint` 组合链纳入正式 demand transfer。更复杂的 SIMD 语义，比如向量 shuffle、浮点 lane、mask register，还没有建模。
+- 这轮只把 `or disjoint` 组合链纳入正式活跃性 transfer。更复杂的 SIMD 语义，比如向量 shuffle、浮点 lane、mask register，还没有建模。
 - 四个当前关注目标 `fortune`、`wrk`、`memcached`、`redis-cli` 都已重新生成并通过 LLVM 22 verifier。
 - `redis-cli` 还剩少量 RCX/RDX/ZMM 残留。抽样看包含 entry load、真实 register store、以及 store 后仍被观察的 ZMM 值；下一步应逐个分类，而不是继续扩大 keep-high 删除。
-- `redis-cli` 的 `powerLawRand` 里还看到 `pow` 相关 ZMM 残留：当前 IR 仍是 `call void @pow(i64 0, ...)`，前后用 `store @ZMM3` 表达浮点参数/返回。这不是 bit/lane demand 能单独解决的问题，而是 external FP/SIMD ABI signature rewrite 没覆盖。是否把 `double pow(double,double)` 这类 libc/libm 原型和 XMM/ZMM 参数返回纳入 summary signature rewrite，需要单独决策。
+- `redis-cli` 的 `powerLawRand` 里还看到 `pow` 相关 ZMM 残留：当前 IR 仍是 `call void @pow(i64 0, ...)`，前后用 `store @ZMM3` 表达浮点参数/返回。这不是 bit/lane 活跃性能单独解决的问题，而是 external FP/SIMD ABI signature rewrite 没覆盖。是否把 `double pow(double,double)` 这类 libc/libm 原型和 XMM/ZMM 参数返回纳入 summary signature rewrite，需要单独决策。
 
 复杂度评分：
 
 - 实现效果：8/10。真实 memcached 残留明显下降，且 verifier 通过。
-- 理解成本：5/10。新增的是反向 demand transfer，局部集中在 `NativeRegisterSummarySSA`，但 bit mask 方向需要小心。
+- 理解成本：5/10。新增的是反向活跃性 transfer，局部集中在 `NativeRegisterSummarySSA`，但 bit mask 方向需要小心。
 - 维护成本：5/10。规则仍基于 LLVM integer IR，后续 SIMD 专用指令会继续扩展 transfer。
 
 更好的方案：
 
-长期看，最好把 `DemandMask` 从单个 `APInt` 抽成小类，统一处理 bit range、lane range、mask 截断和 shift。当前先用 `APInt` 是为了少改代码，并且已经能覆盖整数和一批 ZMM lane 组合。
+长期看，最好把 `LiveMask` 从单个 `APInt` 抽成小类，统一处理 bit range、lane range、mask 截断和 shift。当前先用 `APInt` 是为了少改代码，并且已经能覆盖整数和一批 ZMM lane 组合。
 
-## 2026-09-11 后续修订：zero-demand 改用 poison
+## 2026-09-11 后续修订：zero-活跃性改用 poison
 
-`script_parse_url` 的 wrk IR 暴露出原方案的诊断风险：partial-demand 在返回
-binding 登记前把无 demand 的寄存器数据流替换成真实常量 `0`，后续即使漏掉了
+`script_parse_url` 的 wrk IR 暴露出原方案的诊断风险：partial-bits 在返回
+binding 登记前把无活跃性的寄存器数据流替换成真实常量 `0`，后续即使漏掉了
 返回观察，也只会得到一个看似合法的恒定返回值。
 
-因此撤销“zero-demand 填 0”的实现取舍，但不改变 demand transfer 或改写边界：
-`rewriteUndemandedRegisterStoreOperands()` 仍只处理寄存器 store 数据流中的整数
-operand；当 demand mask 为零时改用 LLVM 裸 `poison`。保留
-`notdec.register.summary_ssa.zero_demand_operand` metadata，并增加
+因此撤销“zero-活跃性填 0”的实现取舍，但不改变活跃性 transfer 或改写边界：
+`rewriteZeroDemandedStoreOperands()` 仍只处理寄存器 store 数据流中的整数
+operand；当活跃性 mask 为零时改用 LLVM 裸 `poison`。保留
+`notdec.register.summary_ssa.zero_demanded_bits` metadata，并增加
 `replacement=poison` 字段，用于定位发生过这类替换。
 
 这里选择裸 `poison` 而非 `freeze poison`，因为目标是让遗漏的 observer 直接在
 IR 中可见。它可能在后续优化中传播到控制流、指针或返回值；这不是用更宽松值
-掩盖的理由，而是应继续追查 demand 或 binding 阶段的信号。其他 unknown fallback
+掩盖的理由，而是应继续追查活跃性或 binding 阶段的信号。其他 unknown fallback
 仍按现有 opaque unknown helper 规则处理。

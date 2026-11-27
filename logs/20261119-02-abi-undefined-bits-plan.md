@@ -133,7 +133,7 @@
 ### S3.1 `call_effect_mixed`（默认 2 / abi_for_all 59）
 
 - 默认配置的 2 个都在 `FUN_326470 → FUN_2d6a40`：RDI 的上下两个 32 位各一个。
-  机制（`callEffect`）：callee 的 RDI 事实是 `MayEntry && MayNonEntry`——某些路径
+  机制（`callEffect`）：callee 的 RDI 事实是 `MayBeEntry && MayBeDefined`——某些路径
   保持入口值、某些路径改写；调用点在 RDI 之后要值，但 callee 遵守 ABI 时只有
   RAX/XMM0 能给返回槽，RDI 拿不到接口值 → `call_effect_mixed`。
 - 这 2 个值确实被用着（喂给 `%RDI.range_summary_ssa` 的 phi），不是死值。
@@ -164,7 +164,7 @@
 - **正确的修法（下一步的特性，不是 bug fix）**：把调用实参槽也当成入口需求
   （现在只有显式 `partial_read`/`load` 才算读），给这些位加入口形参，让透传
   沿调用链上升，最终在导出边界落成 ABI 未定义位（就是本轮新加的类别）。
-  代价：1–2 天，要改需求分析（`liveBeforeBlock`/`applyBackwardCallDemand`）
+  代价：1–2 天，要改需求分析（`liveBeforeBlock`/`applyCallLiveness`）
   和签名构建；签名会变宽（每个透传寄存器一个形参）。
 - 顺带确认的两件事：
   - 73 个源节点对 176 个调用点，是因为 poison 占位按"函数 × 类型"复用
@@ -188,7 +188,7 @@
   （取出它的函数自己也返回 i128），唯一一次"本地使用"（`FUN_2b12e0`）是把值当
   实参传给 `@FUN_29a940(i64, i128)`，而那个 i128 形参在函数体里**没有任何使用**。
   → 这 128 位值没有任何可观察的消费者，是一个自我循环。
-- 374 个带 `exit_demand[ZMM0]` 的函数里，**352 个在 pre-RE 函数体里连 ZMM0 都
+- 374 个带 `live_out[ZMM0]` 的函数里，**352 个在 pre-RE 函数体里连 ZMM0 都
   没出现过**。需求不是从这些函数的读来的。
 
 **结论**：这不是"二进制真的读 ABI 未定义位"，而是**两个建模选择叠加出来的人造值流**：
@@ -209,7 +209,7 @@
 用户要求"把'返回槽 → 实参 → 返回槽'追到源头，如果消掉源头这些是不是都能消掉"。做了：
 
 **方法**：临时诊断 `NOTDEC_TRACE_ZMM0_DEMAND=1`，在
-`applyBackwardCallDemand` 里按寄存器记录"caller 在调用点把需求传给 callee"的边，
+`applyCallLiveness` 里按寄存器记录"caller 在调用点把需求传给 callee"的边，
 另在 `liveBeforeBlock` 的 partial_read 处记录"种子读"，跑一遍全量 hexx64 后离线构图
 （`/tmp/hexx64/trace.err`）。
 
@@ -232,15 +232,15 @@
 3. `FUN_29a940` 的 pre-RE 体里有 16 处 ZMM0 访问（`partial_read.i512.i32` ×8、
    `partial_write.i512.i32` ×4、`partial_read.i512.i128` ×4），重写后全部消失——
    这些读本来就是**死读**（结果只喂给没人用的计算）。
-4. 链条：死读 → `ReadEntry[ZMM0]=true` → 签名加 `i128` 形参 → 调用点必须提供值 →
-   调用者在"上一个调用"处的 live 需求带上 ZMM0 → 那个 callee 的 ExitDemand 带上 128 位
+4. 链条：死读 → `MayUseEntry[ZMM0]=true` → 签名加 `i128` 形参 → 调用点必须提供值 →
+   调用者在"上一个调用"处的 live 需求带上 ZMM0 → 那个 callee 的 LiveOut 带上 128 位
    → 它的返回槽又要求自己的 callee 提供……**385 个函数、1183 条边，全部挂在 1 个死读上**。
 
 **结论**：这批"ABI 未定义位"不是 ABI 事实，也不是"二进制真的读了未定义值"，而是
 **一个死读经过"入口需求"和"返回槽透传"两轮放大**。消掉源头，384 个函数的 ZMM0 槽
 会一起消失（和用户的猜测一致）。
 
-**已加的工具**：`Analyzer::reportDemandOrigins()`（定点结束后打印，见下），
+**已加的工具**：`Analyzer::reportLivenessOrigins()`（定点结束后打印，见下），
 以及 env 诊断 `NOTDEC_TRACE_ZMM0_DEMAND=1`。
 
 **待做的真正修法**（按性价比排序）：
@@ -250,14 +250,14 @@
    `FUN_29a940` 的死读会被整棵删掉，源头消失。
 2. **死形参裁剪**：签名重写后，形参在函数体里没有使用就从签名删掉并同步调用点。
    更窄，但直接命中本次源头。
-3. 槽宽按需求位宽：**其实已经是这样** —— `integerSlotForSingleDemandRange` 用
+3. 槽宽按需求位宽：**其实已经是这样** —— `integerSlotForSingleLiveRange` 用
    `returnMask` 建槽；只有 mask 不连续时才退化成整个单元宽。本例 mask 是满 128 位，
    所以换宽度不解决问题；真正要换的是 mask 的来源（即 1/2）。
 
 ## 可观察性分析（阶段 1）与源头的真正性质（2026-11-19 晚）
 
 按讨论实现阶段 1：`Analyzer::computeUsedInputs()` + `reportUnobservableInputs()`，
-在第二遍 summary 的 effect 与 demand 之间跑一个"入口值有没有被可观察地使用"的定点
+在第二遍 summary 的 effect 与活跃性之间跑一个"入口值有没有被可观察地使用"的定点
 （保守规则：ret/br/store 到内存/外部调用 ABI 输入/内部 callee 递归/地址被取）。
 Arch2.md 新增 11.1 节记录设计，§10 全貌和 §12 边界同步更新。
 
@@ -266,7 +266,7 @@ Arch2.md 新增 11.1 节记录设计，§10 全貌和 §12 边界同步更新。
 - 报告里 **ZMM0 根本没出现**（`read_entry_functions=0 cuttable_callsites=0`）——
   因为 `FUN_29a940` 的 16 字节 XMM0 读**确实被 store 到内存**（`movups` 到
   `RDI+0x28/0x38/0x9c/0xac`），是可观察使用。所以阶段 2 按"可观察性"过滤
-  `ReadEntry` **不会**消掉 ZMM0 这条链。
+  `MayUseEntry` **不会**消掉 ZMM0 这条链。
 - 继续看 asm 找到真正的原因：
 
   ```asm
@@ -289,7 +289,7 @@ Arch2.md 新增 11.1 节记录设计，§10 全貌和 §12 边界同步更新。
   ```
 
   两条 `partial_read` 是同一个寄存器同一个位置，但 summary 的 SSA 不认为它们相等
-  （是两个独立的调用），于是 `icmp eq` 的操作数被当成"入口值读"→ `ReadEntry[ZMM0]`
+  （是两个独立的调用），于是 `icmp eq` 的操作数被当成"入口值读"→ `MayUseEntry[ZMM0]`
   → 形参 → 385 个函数的返回槽。而**重写后 `icmp eq %a, %a` 被 InstCombine 折成
   true**，值变成 `-1`（最终 IR 里就是 `store i128 -1`），形参因此没人用。
 
@@ -298,7 +298,7 @@ Arch2.md 新增 11.1 节记录设计，§10 全貌和 §12 边界同步更新。
 **结论 / 下一步**：真正的修法是**在 p-code 降级阶段把同一个 p-code 指令内的重复
 寄存器读 CSE 掉**（同 `(global, offset, width)` 的 `partial_read` 复用同一个调用，
 遇到写失效）。这样 `icmp eq %v, %v` 直接折成 true，`partial_write` 变成常量，
-`ReadEntry` 不再有 ZMM0，整条 385 函数的链自然消失。这比"死读 DCE"更小更准，
+`MayUseEntry` 不再有 ZMM0，整条 385 函数的链自然消失。这比"死读 DCE"更小更准，
 而且是通用收益（IR 也会变小）。
 
 阶段 1 的价值就在这：**在动需求种子之前就否掉了错的假设**。报告里其余寄存器
@@ -353,7 +353,7 @@ clobber 占位污染），但**需求侧没跟上**，于是每个读 DF 的 `cm
 
 两处补齐（`RegisterSummarySignature.cpp`）：
 1. `liveBeforeBlock` 的 `partial_read` / `load` 分支：DF 不加需求（值由边界规则给 0）；
-2. `applyBackwardCallDemand` 的 `entryNeeds` 循环：DF 跳过（callee 读入口 DF 不需要
+2. `applyCallLiveness` 的 `entryNeeds` 循环：DF 跳过（callee 读入口 DF 不需要
    调用点准备值）。
 
 效果：需求图里 `DF nodes=1450 edges=4430 sources=106` **整行消失**。指标不变
@@ -361,10 +361,10 @@ clobber 占位污染），但**需求侧没跟上**，于是每个读 DF 的 `cm
 所以这条链此前只是纯记账噪音和定点开销；修它主要是让需求图恢复可信。
 
 ## 诊断工具升级
-`NOTDEC_TRACE_ZMM0_DEMAND` 改成 `NOTDEC_TRACE_DEMAND=<寄存器名>`，可以给任意寄存器
-打种子读（`DEMANDREAD`）和需求边（`DEMANDEXIT`）。DF 的定位就是靠它：先看到
-`DEMANDEXIT` 有 19 万条、`DEMANDREAD` 一条都没有，才意识到种子在 `load` 分支和
-callee 的 `ReadEntry` 上，而不是 `partial_read`。
+`NOTDEC_TRACE_ZMM0_DEMAND` 改成 `NOTDEC_TRACE_LIVENESS=<寄存器名>`，可以给任意寄存器
+打种子读（`LIVEREAD`）和需求边（`LIVEOUT`）。DF 的定位就是靠它：先看到
+`LIVEOUT` 有 19 万条、`LIVEREAD` 一条都没有，才意识到种子在 `load` 分支和
+callee 的 `MayUseEntry` 上，而不是 `partial_read`。
 
 ## 下一条链：R10 / R11（487 / 478 节点，各 4 个源头）
 - 源头函数：`FUN_1d52d0`、`FUN_334770`、`FUN_340d90`（R10 另有 `FUN_2244e0`，
@@ -373,11 +373,11 @@ callee 的 `ReadEntry` 上，而不是 `partial_read`。
   R10=33、R11=30 个 unknown，**修掉是有指标收益的**；
 - 已确认它们确实是普通寄存器写/读（`FUN_334770` 的 asm 里就有对 R10/R11 的写），
   不是 idiom；源头是"某条路径上读了一个本函数没写过的 R10/R11"，下一步用
-  `NOTDEC_TRACE_DEMAND=R11` 的 `DEMANDREAD` 定位到具体 block 再对照 asm。
+  `NOTDEC_TRACE_LIVENESS=R11` 的 `LIVEREAD` 定位到具体 block 再对照 asm。
 
 ## R10/R11 链的根因（2026-11-19 晚，已定位到具体指令）
 
-排查路径：`NOTDEC_TRACE_DEMAND=R11` → 4 个源头 → 逐个看它们的 R11 访问 → 最终落在
+排查路径：`NOTDEC_TRACE_LIVENESS=R11` → 4 个源头 → 逐个看它们的 R11 访问 → 最终落在
 **3 个函数**（`FUN_dd270`、`FUN_1d01c0`，以及经由调用合并继承的 `FUN_1d0fd0`），
 summary 里它们的 `read_entry_mask[R11]` 都是 **0xFFFFFF00**。
 
@@ -401,10 +401,10 @@ call void @notdec.partial_write.i64.i8(ptr @R11, i8 %unique_e900_1, i64 0)  ; �
 ```
 
 **链条**：`setcc` 只写寄存器低字节 → 后面的 32 位 `and` 读整寄存器 → 高 24 位没有
-本地定义 → 需求 `0xFFFFFF00` 一路传到函数入口 → `ReadEntry[R11]` → 形参/返回槽 →
+本地定义 → 需求 `0xFFFFFF00` 一路传到函数入口 → `MayUseEntry[R11]` → 形参/返回槽 →
 沿调用链放大成 478/487 个节点。
 
-**放大器在 `computeValueDemands`（RegisterSummarySupport.cpp:342-378）**：
+**放大器在 `computeDemandedBits`（RegisterSummarySupport.cpp:342-378）**：
 
 ```cpp
 if (std::optional<NativeRegisterPartialWriteInfo> partial = parseNativeRegisterPartialWrite(*call)) {
@@ -415,15 +415,15 @@ if (std::optional<NativeRegisterPartialWriteInfo> partial = parseNativeRegisterP
 
 于是 `and` 的 32 位结果被满宽 seed → 两个操作数都要 32 位 → `%R11D` 要 32 位 →
 本地那次 8 位写只擦掉 8 位，剩 `0xFFFFFF00` 记到入口。**这正是"高 24 位其实是垃圾"
-的位被当成真需求的原因**；再加 `valueDemand` 对"不在 map 里的值"默认返回全 1
+的位被当成真需求的原因**；再加 `demandedBitsFor` 对"不在 map 里的值"默认返回全 1
 （RegisterSummaryRewrite.cpp:387-389），把这条放大固化了。
 
 **修法（下一步）**：把 `usedInputs` 那套"可观察性"用到**值**上，而不是只用在入口：
 
 1. 寄存器写的 seed 改成"只 seed 该寄存器后续被观察到的位"（用后向寄存器
    liveness 算，而不是 `fullMask`）；
-2. `valueDemand` 的默认值从"全 1"改成"0"（前提是 transfer 覆盖完整，`default:`
-   已经把所有操作数按 demand 传下去，所以"不在 map 里"确实等于"到不了可观察使用"）；
+2. `demandedBitsFor` 的默认值从"全 1"改成"0"（前提是 transfer 覆盖完整，`default:`
+   已经把所有操作数按活跃性传下去，所以"不在 map 里"确实等于"到不了可观察使用"）；
 3. 更针对性的快修：`setcc` 写低字节后，未写的高位在**下一次整寄存器写之前**都是
    don't-care（x86 的 `setcc` 语义就是不定义高位），可以给这些位标成 ABI 未定义
    而不是向入口要值——这和第 9 代的 `!notdec.abi_undefined` 是同一类。

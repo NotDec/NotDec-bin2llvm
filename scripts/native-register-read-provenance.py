@@ -8,7 +8,7 @@ stage diagnostic described in
 register read left in the final `.ll`:
 
   * what the value is consumed by (first hop),
-  * which function / call site demands it (cross-function chain), and
+  * which function / call site needs it (cross-function chain), and
   * whether any real sink observes it at all (`dead`/`cycle` only -> the read
     has no source and should not survive cleanup).
 

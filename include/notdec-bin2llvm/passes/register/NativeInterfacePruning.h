@@ -63,7 +63,7 @@ struct NativeInterfaceMaterializeSummary {
   uint64_t ReturnFieldsRemoved = 0;
 };
 
-// 按闭包结果一次性函数体重建：建新函数（新签名）、demand-driven clone body、
+// 按闭包结果一次性函数体重建：建新函数（新签名）、on-demand clone body、
 // 批量替换旧函数。只复制闭包里的值；死链不会出现在新函数里。
 NativeInterfaceMaterializeSummary materializeNativeInterfaces(
     llvm::Module &module, const NativeInterfacePruningResult &result);

@@ -35,8 +35,7 @@ native `NativeHeritageSSA` 加 `NativePrototypeRecovery` 的旧寄存器和原�
 和 `fspec.cc`，关键机制包括 `ParamEntry`、`ParamTrial`、`ParamActive`、
 `ParamListStandard::possibleParamWithSlot()`、`FuncProto::deriveInputMap()`、
 `FuncCallSpecs::checkInputTrialUse()` 和 `buildInputFromTrials()`。这些机制只作为
-历史背景记录，本次不再复刻或迁移；SummarySSA 保持现有静态 summary/SCC/demand
-策略。
+历史背景记录，本次不再复刻或迁移；SummarySSA 保持现有静态 summary/SCC/活跃性策略。
 
 # 实施路线
 

@@ -207,8 +207,8 @@ void Analyzer::transferInstruction(llvm::Instruction &inst, State &state) {
         // 整寄存器 load 只有在所有位都可能仍是入口值时，load 结果才是纯
         // 入口值（ValueOrigins 只按整寄存器追踪）。
         bool pureEntryValue =
-            before.MayEntry.getBitWidth() != 0 &&
-            before.MayEntry.isAllOnes() && before.MayNonEntry.isZero();
+            before.MayBeEntry.getBitWidth() != 0 &&
+            before.MayBeEntry.isAllOnes() && before.MayBeDefined.isZero();
         if (!isIgnored(*access.Unit, Options) && !keepHighUse &&
             !pureEntryValue) {
           readRegister(state, access.Unit->Global,
@@ -335,9 +335,9 @@ void Analyzer::transferInstruction(llvm::Instruction &inst, State &state) {
             !partialReadFeedsOnlyDeadFrameSlots(*call)) {
           Cell before = cellIn(state, partialRead->Global);
           bool pureEntryValue =
-              before.MayEntry.getBitWidth() != 0 &&
-              before.MayEntry.isAllOnes() &&
-              before.MayNonEntry.isZero();
+              before.MayBeEntry.getBitWidth() != 0 &&
+              before.MayBeEntry.isAllOnes() &&
+              before.MayBeDefined.isZero();
           llvm::APInt readMask =
               registerRangeMask(partialRead->Global, partialRead->BitOffset,
                                 partialRead->ReadWidth);
@@ -380,7 +380,7 @@ void Analyzer::transferInstruction(llvm::Instruction &inst, State &state) {
             }
           } else {
             // 部分写只覆盖写到的位：未写位保留入口值，只有写到的位变成
-            // 非入口定义。整寄存器粒度的保守 MayEntry 保留不再需要。
+            // 非入口定义。整寄存器粒度的保守 MayBeEntry 保留不再需要。
             writeRegister(state, partial->Global, writeMask);
             setRegisterOrigin(state, partial->Global, writeMask, partialKind);
             if (partialKind == RegisterOriginKind::Local) {

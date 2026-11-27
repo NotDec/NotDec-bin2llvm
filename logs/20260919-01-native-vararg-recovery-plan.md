@@ -21,7 +21,7 @@
   **`runNativeStackFrameRewrite`(:8795)** → canary → `canonicalizeRegisterPointerPhiLoads` →
   pre-summary peephole(:8806) → base/final summary → shape → builder(SSA) → rewrite → cleanup。
   变参识别要放在 peephole 之后、base summary 之前：此时帧访问已是 alloca+GEP 形式（好匹配），
-  而且删掉保存区读取后，summary 自然不会再记 ReadEntry、不会再生成变参寄存器参数。
+  而且删掉保存区读取后，summary 自然不会再记 MayUseEntry、不会再生成变参寄存器参数。
 
 ## 参考实现（ground truth，本地可复现）
 
@@ -156,10 +156,10 @@ store i64 <overflow_arg_area>, ptr %notdec_stack.native.ptr195; va_list+8
     它读 va_list 内存，va_start 之后 `reg_save_area` 指向后端在入口保存的真实寄存器区，
     语义等价。
 - 签名：`shapeForInternalFunction` 见 `!notdec.vararg` 就 `shape.VarArg = true`；固定参数
-  仍由 ReadEntry 决定（保存区读删掉后，变参寄存器不再是入口参数）。
+  仍由 MayUseEntry 决定（保存区读删掉后，变参寄存器不再是入口参数）。
 - 调用点：`callParamSlots` 在"变参 callee + 无 external callsite shape"时按 ABI 把固定参数
   之后的输入槽也当变参传下去（GP `IntegerInputsInOrder`；FP `FloatInputsInOrder` +
-  `floatSlotForDemand` 全掩码）。未证明的实参交给已有的 `shouldPoisonUnprovenVarArg`
+  `floatSlotForLiveMask` 全掩码）。未证明的实参交给已有的 `shouldPoisonUnprovenVarArg`
   → `vararg_unknown` → `lowerVarArgUnknownHelpers` 降级成 poison。
 - CLI：`--no-vararg-recovery`（A/B 对照用）。
 - 单测：`testVarArgPrologueBecomesVaStart`（识别 → va_start → 无残留变参读 → 签名带 `...`
@@ -205,10 +205,10 @@ call void (i64, i64, i64, i8, ...) @FUN_293a0(i64 207008, i64 %RDI.arg, i64 2051
 ### 两个要留意的点
 
 1. **raw 入口 load 6 → 7**：新增的是 `FUN_c4c0` 里 `bb_c4c9` 的 `%RAX.entry = load @RAX`
-   （该函数在一条路径上直接返回入口 RAX，是真实的入口读；由既有的"MayEntryMask 允许、
+   （该函数在一条路径上直接返回入口 RAX，是真实的入口读；由既有的"MayBeEntryMask 允许、
    但没有对应参数"分支产生，不是这次新引入的建模错误）。A/B 也确认：`--no-vararg-recovery`
    下 RAX 入口 load 2 条，改后 3 条。
-2. **`i8 %RAX.arg`（AL 隐藏参数）仍在签名里**：改前就有（RAX 作为返回寄存器被 ReadEntry
+2. **`i8 %RAX.arg`（AL 隐藏参数）仍在签名里**：改前就有（RAX 作为返回寄存器被 MayUseEntry
    加进参数）。现在函数已是变参，LLVM 在调用点自己会设置 AL，这个显式 i8 参数冗余但无害
    （callee 的 va_start 用的是后端保存的 AL）。清掉它属于另一件事（"返回寄存器不该因为
    入口读而变成参数"）。
@@ -401,7 +401,7 @@ applyPlan 只插一个 `llvm.va_start` —— 另一条路径的手工 va_list �
   机制：调用点的变参实参证据在识别之前就没了——callee 的 XMM 保存读被
   `partialReadFeedsOnlyDeadFrameSlots`（NativeRegisterSummary.cpp:98）判成"只喂没人
   本地读的帧槽"而不产生寄存器需求；栈上的变参则通过逃逸的 va_list 被外面读，同样看不见。
-  要补上得让这条规则考虑"帧地址被拿出去用"（发现 2 的 demand 侧），见下一节。
+  要补上得让这条规则考虑"帧地址被拿出去用"（发现 2 的活跃性侧），见下一节。
 - 度量补充：warning 计数也会 run-to-run 抖动（libuv 在 fix14 那次是 68，用 P1/P2 两个
   二进制各重跑两次都是 66），跨 run 只比 unknown/verify/vararg 计数。
 
@@ -460,7 +460,7 @@ unknown（reason=`call_effect_mixed`），于是变成 poison。
 
 **问题**：第三个调用点压进栈的 RDX，来源是前面三个 parse 调用（`FUN_23a73` /
 `FUN_428d0` / `FUN_23a0d`）出口的 RDX。这些 callee 把 RDX 当第 3 个参数读、又只在
-部分路径写它 → summary 的出口 provenance 是 Mixed（`MayEntry && MayNonEntry`）。按位 SSA 的
+部分路径写它 → summary 的出口 provenance 是 Mixed（`MayBeEntry && MayBeDefined`）。按位 SSA 的
 调用点分派里只有 `Clobber`/`ReturnValue` 才生成"调用后状态"占位（`callRangeValue`），
 Mixed 走的是 `markBlockRangeUnknown`：直接判丢，后面生成不可替换的
 `notdec.unknown`（`NativeRegisterSummarySSA.cpp` 的 6007 起）。于是签名里明明有 RDX

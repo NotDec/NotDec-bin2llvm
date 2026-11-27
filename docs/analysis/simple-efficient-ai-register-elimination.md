@@ -34,8 +34,8 @@ metadata.  This gives a cheap bottom-up summary of which registers are read,
 preserved, and modified by each lifted function.
 
 The current implementation extends that base model in two directions.  First,
-the summary also computes a top-down demand: changed return registers are kept
-only if callers observe them.  Second, demand is tracked as a bit mask, so wide
+the summary also computes top-down liveness: changed return registers are kept
+only if callers observe them.  Second, liveness is tracked as a bit mask, so wide
 backing registers such as `ZMM0` can be refined to ABI low-lane slots such as
 `XMM0_Qa`.  This matters for x86-64 because the ABI describes floating-point
 arguments and returns through XMM aliases, while the lifted register model may
@@ -43,7 +43,7 @@ store them in larger ZMM globals.
 
 The implementation is split across three passes:
 
-- `NativeRegisterSummary` computes register effects and demand metadata.
+- `NativeRegisterSummary` computes register effects and liveness metadata.
 - `NativeRegisterElimination` consumes the metadata, builds SSA values for live
   register state, rewrites function signatures, and removes dead register
   residue.
@@ -73,10 +73,10 @@ The analysis has two main stages.
    value, whether it may be a new value, and whether the entry value may have
    been read.  Recursive functions are handled by SCC iteration on the call
    graph.
-2. **Top-down demand summary.**  Starting from externally visible roots and
+2. **Top-down liveness summary.**  Starting from externally visible roots and
    caller observations, demanded output registers are propagated back through
    internal calls.  This filters out modified registers that nobody uses.  The
-   demand is a bit mask, not just a boolean.
+   Liveness is tracked as a bit mask, not just a boolean.
 
 After these summaries, `NativeRegisterElimination` rewrites the IR:
 
@@ -121,7 +121,7 @@ RAX    -> RAX full 64 bits
 
 The mask is used in both directions:
 
-- ABI inputs and outputs seed demand only for the relevant lane.
+- ABI inputs and outputs seed liveness only for the relevant lane.
 - SummarySSA can lower a demanded ZMM low lane into a `float` or `double`
   signature slot instead of exposing `i512`.
 
@@ -229,46 +229,46 @@ of `REG`.  It may only preserve lanes outside the write.  The summary pass
 recognizes this keep-high pattern and avoids turning that load into input
 evidence.
 
-Later, SummarySSA has a stronger partial-demand rewrite.  If only the written
+Later, SummarySSA has a stronger partial-bits rewrite.  If only the written
 lane is demanded, the old preserved lane can be replaced by poison and marked
-with `notdec.register.summary_ssa.zero_demand_operand`.  The metadata records
-that the demand mask was zero, while the poison keeps a missed observer from
+with `notdec.register.summary_ssa.zero_demanded_bits`.  The metadata records
+that the demanded-bits mask was zero, while the poison keeps a missed observer from
 being silently turned into a valid-looking constant.
 
-### 2.6 Top-Down Demand Analysis
+### 2.6 Top-Down Liveness (`LiveIn` / `LiveOut`)
 
 The bottom-up summary says what a function may change.  It does not say whether
-callers care.  The top-down pass computes that second fact.
+callers care.  The top-down pass computes that second fact as bit-level
+interprocedural liveness.
 
 For every function:
 
 ```text
-FunctionDemand = {
-  exitDemand:  Register -> APInt mask,
-  entryDemand: Register -> APInt mask
+FunctionLiveness = {
+  LiveOut: Register -> APInt mask,   // live-out: still read after return
+  LiveIn:  Register -> APInt mask    // live-in:  already needed at entry
 }
 ```
 
-`exitDemand` says which changed exit bits are observed by callers or roots.
-`entryDemand` says which function-entry bits feed demanded observations.  The
-mask is important for wide registers.  A demand of `0xffffffffffffffff` on
-`ZMM0` means low 64 bits only if the mask width is interpreted against the ZMM
-backing unit.
+`LiveOut` says which exit bits are observed by callers or roots; `LiveIn` says
+which function-entry bits feed those observations.  Masks matter for wide
+registers: a `LiveOut` mask of `0xffffffffffffffff` on `ZMM0` means the low 64
+bits only when the mask width is interpreted against the ZMM backing unit.
 
-Root functions seed demand for the first integer ABI output.  Float ABI outputs
-are not seeded as default root returns.  This avoids turning ordinary entry
-points into accidental `double` or `i512` returns.
+Root functions seed `LiveOut` for the first integer ABI output.  Float ABI
+outputs are not seeded as default root returns.  This avoids turning ordinary
+entry points into accidental `double` or `i512` returns.
 
-Inside a caller, demand is propagated backwards through the CFG:
+Inside a caller, liveness is propagated backwards through the CFG:
 
-- A demanded register load adds demand for the loaded register.
-- A register store kills previous demand for that register.
-- A direct internal call propagates live demand to the callee's exit demand when
+- A live register load adds liveness for the loaded register.
+- A register store kills liveness for the bits it definitely defines.
+- A direct internal call propagates live-out bits to the callee's `LiveOut` when
   the callee may produce a non-entry value.
-- ABI outputs and killed-by-call effects kill previous demand across external or
+- ABI outputs and killed-by-call effects kill liveness across external or
   indirect calls.
 
-The bit mask for a register load comes from a local value-demand analysis.
+The bit mask for a register load comes from a local demanded-bits analysis.
 This analysis currently walks from observers such as returns, branches, ordinary
 stores, and call arguments back through integer operations.  For
 example:
@@ -282,18 +282,18 @@ ret i64 %y
 Only the low 64 bits of `ZMM0` are demanded.
 
 The current implementation still treats all call arguments as observers in the
-local value-demand pass.  This is conservative, but it can keep self-sustaining
+local demanded-bits pass.  This is conservative, but it can keep self-sustaining
 recursive pass-through values.  A pure cycle such as:
 
 ```text
 f(zmm) -> f(zmm)
 ```
 
-has both the empty demand and the full demand as mathematical fixed points.  For
+has both the empty set and the full set as mathematical fixed points.  For
 register elimination we want the least fixed point: if no real observer reads
-the value, the demand should be empty.  The intended refinement is to avoid
+the value, the live set should be empty.  The intended refinement is to avoid
 seeding direct internal call arguments locally; instead, internal call arguments
-should receive demand only from the callee's computed entry demand.  External
+should receive liveness only from the callee's computed `LiveIn`.  External
 and indirect call arguments remain real observers.
 
 ### 2.7 Summary Metadata
@@ -302,27 +302,27 @@ The summary is attached to each function as metadata:
 
 ```text
 notdec.register.summary
-notdec.register.summary.read_entry
+notdec.register.summary.may_use_entry
 notdec.register.summary.preserves
 notdec.register.summary.modifies
-notdec.register.summary.demanded_returns
+notdec.register.summary.live_returns
 ```
 
 Each per-register entry records:
 
 ```text
 name
-read_entry
-may_entry
-may_non_entry
-exit_demand
-entry_demand_mask
-exit_demand_mask
+may_use_entry
+may_be_entry_mask
+may_be_defined_mask
+live_out
+live_in_mask
+live_out_mask
 ```
 
 The metadata drives SummarySSA and is also useful for debugging.  It is not a
 fresh post-cleanup fact.  Later IR rewrites can remove all concrete register
-uses from a function while old summary metadata still mentions `read_entry`.
+uses from a function while old summary metadata still mentions `may_use_entry`.
 The final cleanup pass removes summary metadata only when register residue has
 fully disappeared according to the cleanup rules.
 
@@ -335,7 +335,7 @@ For each function, the builder lazily creates values:
 
 - Entry loads for registers that are function inputs.
 - PHIs at CFG joins.
-- Call return helpers for demanded call outputs that cannot yet be rewritten.
+- Call return helpers for observed call outputs that cannot yet be rewritten.
 - Call clobber helpers for still-used clobbered registers.
 - Frozen poison when a value is unknown and cannot be represented safely.
 
@@ -350,7 +350,7 @@ The builder scans backwards from each register load:
 Block entry values are recursively resolved from predecessors.  Multiple
 predecessors create a PHI.  Trivial PHIs are simplified.  This is close in
 spirit to pruned SSA construction: values are created only for register loads
-that survive demand and cleanup.
+that survive liveness and cleanup.
 
 ### 2.9 Signature Recovery and Rewrite
 
@@ -367,11 +367,11 @@ and returns:
 
 - Entry-read registers become parameters when they are in the internal parameter
   register set.
-- Changed and demanded exit registers become returns when they are in the
+- Changed and live-out exit registers become returns when they are in the
   internal return register set.
-- Float ABI backing units use demand masks.  If the demand fits the ABI low
-  lane, the slot becomes `float` or `double`.  If a real non-lane demand remains,
-  the pass may keep the whole integer backing register.
+- Float ABI backing units use liveness masks.  If the mask fits the ABI low
+  lane, the slot becomes `float` or `double`.  If real non-lane live-out bits
+  remain, the pass may keep the whole integer backing register.
 
 After shapes are chosen, the rewriter:
 
@@ -410,7 +410,7 @@ LLVM's normal global-dead-code logic.
 The useful property of this design is that each analysis is small:
 
 - Bottom-up effects use three booleans per register.
-- Demand uses finite APInt masks.
+- Liveness uses finite APInt masks.
 - SSA construction is lazy and local to observed loads.
 - Signature rewrite consumes summaries instead of re-solving register dataflow.
 
@@ -418,12 +418,12 @@ This makes the chain fast enough for batch binary analysis while still removing
 most artificial register state.
 
 The main precision risk is recursion.  A direct internal call should not create
-demand by itself; otherwise a recursive pass-through value can justify its own
+liveness by itself; otherwise a recursive pass-through value can justify its own
 existence.  The least fixed point for such a cycle is empty unless some real
 observer exists.  This is the next place where the current implementation should
-be tightened: internal call arguments should be demanded from the callee's entry
-demand, while external and indirect call arguments remain conservative roots.
+be tightened: internal call arguments should take liveness from the callee's
+`LiveIn`, while external and indirect call arguments remain conservative roots.
 
 Another risk is stale metadata.  Summary metadata records facts before later IR
 cleanup.  Final IR should be audited by concrete register accesses and function
-signatures, not by `read_entry` metadata alone.
+signatures, not by `may_use_entry` metadata alone.

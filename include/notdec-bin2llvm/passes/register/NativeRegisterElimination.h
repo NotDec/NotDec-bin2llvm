@@ -25,14 +25,14 @@ struct NativeRegisterEliminationOptions {
   bool AttachMetadata = true;
   // 识别编译器生成的变参序言并恢复成 llvm.va_start + 变参签名（默认开）。
   bool EnableVarArgRecovery = true;
-  // 寄存器感知 DCE（默认关）：Demand 定点后把"写了没人读"的寄存器写的值换成 0，
+  // 寄存器感知 DCE（默认关）：活跃性定点后把"写了没人读"的寄存器写的值换成 0，
   // 删掉死掉的计算链，再重跑一遍 summary。
-  // 关掉的原因：Demand 的死写判定只对"签名要不要这几位"负责，还没证明对"删除值"
+  // 关掉的原因：活跃性的死写判定只对"签名要不要这几位"负责，还没证明对"删除值"
   // 是 sound 的（hexx64/fortune 上已经抓到 noreturn 调用的实参被误判成死写，
   // 修掉之后仍有 callee-saved 返回槽上的差异）。要打开需要先把Demand 分析做成
-  // 严格的上界，见 logs/20261120-01-native-demand-dce-plan.md。
-  // Demand 定点之后把宽度计划生成到 IR（partial_read 收窄 + 寄存器写入值截断），
-  // 最后一遍 demand 只做寄存器层。见 logs/20261121-01-native-partial-width-ir-narrowing-plan.md。
+  // 严格的上界，见 logs/20261120-01-native-liveness-dce-plan.md。
+  // 活跃性定点之后把宽度计划生成到 IR（partial_read 收窄 + 寄存器写入值截断），
+  // 最后一遍活跃性 只做寄存器层。见 logs/20261121-01-native-partial-width-ir-narrowing-plan.md。
   bool NarrowPartialAccesses = true;
   bool NarrowPartialWriteValues = true;
   bool NarrowDeclaredWriteWidth = true;
@@ -98,9 +98,9 @@ struct NativeRegisterEliminationFunctionSummary {
   uint64_t StackFrameAllocaLoadsRemoved = 0;
   uint64_t StackFrameAllocaStoresRemoved = 0;
   uint64_t StackFrameAllocasRemoved = 0;
-  uint64_t PartialDemandCandidates = 0;
-  uint64_t PartialDemandMatched = 0;
-  uint64_t PartialDemandRejected = 0;
+  uint64_t ZeroDemandedCandidates = 0;
+  uint64_t ZeroDemandedMatched = 0;
+  uint64_t ZeroDemandedRejected = 0;
   uint64_t RangeRegistersPlanned = 0;
   uint64_t RangeSegmentsPlanned = 0;
   uint64_t RangeReadEvents = 0;
@@ -163,9 +163,9 @@ struct NativeRegisterEliminationSummary {
   uint64_t StackCanaryChecksRemoved = 0;
   uint64_t StackCanaryFailBlocksRemoved = 0;
   uint64_t StackCanaryFailFunctionsRemoved = 0;
-  uint64_t PartialDemandCandidates = 0;
-  uint64_t PartialDemandMatched = 0;
-  uint64_t PartialDemandRejected = 0;
+  uint64_t ZeroDemandedCandidates = 0;
+  uint64_t ZeroDemandedMatched = 0;
+  uint64_t ZeroDemandedRejected = 0;
   uint64_t RangeRegistersPlanned = 0;
   uint64_t RangeSegmentsPlanned = 0;
   uint64_t RangeReadEvents = 0;

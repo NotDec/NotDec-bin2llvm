@@ -136,9 +136,9 @@ NativeSignatureSlot integerSignatureSlot(const RegisterUnit &unit) {
 }
 
 std::optional<NativeSignatureSlot>
-integerSlotForSingleDemandRange(const RegisterUnit &unit,
-                                const llvm::APInt &demand) {
-  if (demand.getBitWidth() == 0 || demand.isZero()) {
+integerSlotForSingleLiveRange(const RegisterUnit &unit,
+                                const llvm::APInt &liveMask) {
+  if (liveMask.getBitWidth() == 0 || liveMask.isZero()) {
     return std::nullopt;
   }
   auto *registerType =
@@ -147,7 +147,7 @@ integerSlotForSingleDemandRange(const RegisterUnit &unit,
     return std::nullopt;
   }
   unsigned registerBits = registerType->getBitWidth();
-  llvm::APInt trimmed = demand.zextOrTrunc(registerBits);
+  llvm::APInt trimmed = liveMask.zextOrTrunc(registerBits);
   unsigned start = 0;
   while (start < registerBits && !trimmed[start]) {
     ++start;
@@ -324,13 +324,13 @@ llvm::APInt fullMaskForSlot(unsigned registerBits,
   return llvm::APInt::getBitsSet(registerBits, slot.OffsetBits, end);
 }
 
-bool demandFitsSlot(const llvm::APInt &demand,
+bool liveMaskFitsSlot(const llvm::APInt &liveMask,
                     const AbiFacts::RegisterSlot &slot, unsigned registerBits) {
-  if (demand.getBitWidth() == 0 || demand.isZero()) {
+  if (liveMask.getBitWidth() == 0 || liveMask.isZero()) {
     return false;
   }
   llvm::APInt slotMask = fullMaskForSlot(registerBits, slot);
-  llvm::APInt trimmed = demand.zextOrTrunc(registerBits);
+  llvm::APInt trimmed = liveMask.zextOrTrunc(registerBits);
   return !(trimmed & ~slotMask).getBoolValue();
 }
 
@@ -354,16 +354,16 @@ llvm::Type *floatTypeForSlot(llvm::LLVMContext &context,
 }
 
 std::optional<NativeSignatureSlot>
-floatSlotForDemand(llvm::LLVMContext &context,
+floatSlotForLiveMask(llvm::LLVMContext &context,
                    const AbiFacts::RegisterSlot &abiSlot,
                    const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
-                   const llvm::APInt &demand) {
+                   const llvm::APInt &liveMask) {
   const RegisterUnit *unit = unitByName(units, abiSlot.UnitName);
   if (unit == nullptr) {
     return std::nullopt;
   }
   unsigned registerBits = unit->Global->getValueType()->getScalarSizeInBits();
-  if (!demandFitsSlot(demand, abiSlot, registerBits)) {
+  if (!liveMaskFitsSlot(liveMask, abiSlot, registerBits)) {
     return std::nullopt;
   }
   llvm::Type *type = floatTypeForSlot(context, abiSlot);
@@ -494,7 +494,7 @@ SignatureShape shapeForInternalFunction(
 
   // 变参识别结果（NativeVarArgRewrite 的 !notdec.vararg）：函数体里的手写保存区
   // 已经换成 llvm.va_start，变参寄存器不再是入口参数；签名要带 ...，调用点才能
-  // 只传固定参数 + 真正的变参。固定参数仍然由 facts 的 ReadEntry 决定。
+  // 只传固定参数 + 真正的变参。固定参数仍然由 facts 的 MayUseEntry 决定。
   shape.VarArg = isNativeVarArgFunction(function);
 
   // Internal native functions can be compiled with interprocedural register
@@ -512,7 +512,7 @@ SignatureShape shapeForInternalFunction(
       return;
     }
     auto regIt = facts.Registers.find(unit.Name);
-    if (regIt == facts.Registers.end() || !regIt->second.ReadEntry) {
+    if (regIt == facts.Registers.end() || !regIt->second.MayUseEntry) {
       return;
     }
     // 遵守 ABI 的函数：形参只能是 ABI 输入寄存器（facts.Inputs 就是 cspec 标注的
@@ -527,18 +527,18 @@ SignatureShape shapeForInternalFunction(
                !isValueCarryingRegisterName(unit.Name)) {
       return;
     }
-    // 返回槽里"可能还是入口值"的位（ReturnEntryMask = ExitDemand ∩ MayEntry ∩
-    // MayNonEntry）也必须由形参承载：出口要交回它们，而"没写过的路径"上它们的值
-    // 只能从入口来（Arch2.md 第 13 节）。调用点侧靠 demand 把"callee 入口需要的
-    // 位"算成调用点的 live Demand，值才能从更早的返回槽接上（见
-    // NativeRegisterSummary.cpp 的 applyBackwardCallDemand）。
+    // 返回槽里"可能还是入口值"的位（ReturnEntryMask = LiveOut ∩ MayBeEntry ∩
+    // MayBeDefined）也必须由形参承载：出口要交回它们，而"没写过的路径"上它们的值
+    // 只能从入口来（Arch2.md 第 13 节）。调用点侧靠 liveMask 把"callee 入口需要的
+    // 位"算成调用点的 live 活跃性，值才能从更早的返回槽接上（见
+    // NativeRegisterSummary.cpp 的 applyCallLiveness）。
     // 两类先不做（沿用 1c 的实验取舍）：浮点返回寄存器、变参函数——调用点侧还答
     // 不出整条向量/被变参占用的槽。
-    // 参数宽度以 ReadEntryMask 为准："入口值在被覆盖前被读过"的位才是
-    // 函数真正需要的参数位。不用 EntryDemandMask：它是反向 liveness 的
+    // 参数宽度以 MayUseEntryMask 为准："入口值在被覆盖前被读过"的位才是
+    // 函数真正需要的参数位。不用 LiveInMask：它是反向 liveness 的
     // "入口处有有效值"，包含写保留（partial write 读改写）这类没被语义
-    // 读过的位，会把参数宽度撑大。旧产物没有 ReadEntryMask 时退回
-    // EntryDemandMask，再退到整寄存器；返回槽透传的位并进 paramMask。
+    // 读过的位，会把参数宽度撑大。旧产物没有 MayUseEntryMask 时退回
+    // LiveInMask，再退到整寄存器；返回槽透传的位并进 paramMask。
     // "返回槽里可能还是入口值"的位要形参承载，这属于自定义约定的一部分：遵守 ABI
     // 的函数不能凭空多出形参，所以只在接口可改的函数上做。
     // 参数侧和返回侧必须用同一个集合：能在返回侧承载值的通用寄存器，也要能从形参
@@ -550,13 +550,13 @@ SignatureShape shapeForInternalFunction(
         !shape.VarArg && !isFloatAbiOutputUnit(abi, unit.Name)) {
       returnEntryMask = regIt->second.ReturnEntryMask;
     }
-    if (!regIt->second.ReadEntry &&
+    if (!regIt->second.MayUseEntry &&
         (returnEntryMask.getBitWidth() == 0 || returnEntryMask.isZero())) {
       return;
     }
-    llvm::APInt paramMask = regIt->second.ReadEntryMask;
+    llvm::APInt paramMask = regIt->second.MayUseEntryMask;
     if (paramMask.getBitWidth() == 0) {
-      paramMask = regIt->second.EntryDemandMask;
+      paramMask = regIt->second.LiveInMask;
     }
     if (returnEntryMask.getBitWidth() != 0 && !returnEntryMask.isZero()) {
       unsigned width =
@@ -580,24 +580,24 @@ SignatureShape shapeForInternalFunction(
     if (floatSlot != nullptr) {
       if (paramMask.getBitWidth() != 0 && !paramMask.isZero()) {
         if (std::optional<NativeSignatureSlot> slot =
-                floatSlotForDemand(function.getContext(), *floatSlot, units,
+                floatSlotForLiveMask(function.getContext(), *floatSlot, units,
                                    paramMask)) {
           shape.Params.push_back(*slot);
         } else if (std::optional<NativeSignatureSlot> rangeSlot =
-                       integerSlotForSingleDemandRange(unit, paramMask)) {
+                       integerSlotForSingleLiveRange(unit, paramMask)) {
           shape.Params.push_back(*rangeSlot);
         } else {
           shape.Params.push_back(integerSignatureSlot(unit));
         }
       } else {
-        // ReadEntry already says the internal function needs an incoming
+        // MayUseEntry already says the internal function needs an incoming
         // value.  If the mask walker did not recover a float lane mask, use
         // the backing register type rather than leaving an entry global load
         // in the IR.
         shape.Params.push_back(integerSignatureSlot(unit));
       }
     } else if (std::optional<NativeSignatureSlot> rangeSlot =
-                   integerSlotForSingleDemandRange(unit, paramMask)) {
+                   integerSlotForSingleLiveRange(unit, paramMask)) {
       shape.Params.push_back(*rangeSlot);
     } else {
       shape.Params.push_back(integerSignatureSlot(unit));
@@ -644,26 +644,26 @@ SignatureShape shapeForInternalFunction(
       continue;
     }
     auto regIt = factsIt->second.Registers.find(unit->Name);
-    if (regIt != factsIt->second.Registers.end() && regIt->second.MayNonEntry &&
-        regIt->second.ExitDemand) {
+    if (regIt != factsIt->second.Registers.end() && regIt->second.MayBeDefined &&
+        regIt->second.LiveOut) {
       // 返回槽只覆盖"真被写过 且 被需要"的位：从不写的位出口值就等于入口值，
       // 调用者自己的调用前值就是答案，塞进返回槽只会逼入口给它找接口值
       // （Arch2.md 第 13 节）。
       llvm::APInt returnMask = intersectBitMasks(
-          {regIt->second.ExitDemandMask, regIt->second.MayNonEntryMask});
+          {regIt->second.LiveOutMask, regIt->second.MayBeDefinedMask});
       if (returnMask.getBitWidth() != 0 && returnMask.isZero()) {
         continue;
       }
       if (const AbiFacts::RegisterSlot *slot =
               floatAbiOutputSlotForUnit(abi, unit->Name)) {
         if (std::optional<NativeSignatureSlot> floatSlot =
-                floatSlotForDemand(function.getContext(), *slot, units,
+                floatSlotForLiveMask(function.getContext(), *slot, units,
                                    returnMask)) {
           shape.Returns.push_back(*floatSlot);
         } else if (function.getReturnType()->isVoidTy() &&
                    returnMask.getBitWidth() != 0 && !returnMask.isZero()) {
           if (std::optional<NativeSignatureSlot> rangeSlot =
-                  integerSlotForSingleDemandRange(*unit, returnMask)) {
+                  integerSlotForSingleLiveRange(*unit, returnMask)) {
             shape.Returns.push_back(*rangeSlot);
           } else {
             shape.Returns.push_back(integerSignatureSlot(*unit));
@@ -672,7 +672,7 @@ SignatureShape shapeForInternalFunction(
         continue;
       }
       if (std::optional<NativeSignatureSlot> rangeSlot =
-              integerSlotForSingleDemandRange(*unit, returnMask)) {
+              integerSlotForSingleLiveRange(*unit, returnMask)) {
         shape.Returns.push_back(*rangeSlot);
       } else {
         shape.Returns.push_back(integerSignatureSlot(*unit));

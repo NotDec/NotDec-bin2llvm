@@ -41,10 +41,10 @@ namespace {
 
 constexpr std::array<llvm::StringRef, 6> FunctionMetadataKeys = {
     "notdec.register.summary",
-    "notdec.register.summary.read_entry",
+    "notdec.register.summary.may_use_entry",
     "notdec.register.summary.preserves",
     "notdec.register.summary.modifies",
-    "notdec.register.summary.demanded_returns",
+    "notdec.register.summary.live_returns",
     "notdec.register.summary_ssa",
 };
 
@@ -54,7 +54,7 @@ constexpr std::array<llvm::StringRef, 6> InstructionMetadataKeys = {
     "notdec.register.summary_ssa.phi",
     "notdec.register.summary_ssa.range_entry",
     "notdec.register.summary_ssa.replaced",
-    "notdec.register.summary_ssa.zero_demand_operand",
+    "notdec.register.summary_ssa.zero_demanded_bits",
 };
 
 bool isRegisterGlobal(const llvm::GlobalVariable &global) {
@@ -766,7 +766,7 @@ uint64_t replacePoisonCallArguments(llvm::Module &module) {
 // - br/switch 条件是 poison：整个函数 UB；
 // - ret 的值是 poison：调用点拿到的返回值 UB。
 // 这两处都只是"值未知"，用不透明调用表示；值层面的其它 poison 保持不动，
-// 仍作为 demand 分析缺口的信号。
+// 仍作为活跃性分析缺口的信号。
 //
 NativePoisonTerminatorSummary
 replacePoisonTerminatorValues(llvm::Module &module) {

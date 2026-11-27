@@ -293,10 +293,9 @@ discovery 把这些 stub 块挂到引用它们的函数上，导致 971 个函�
 
 这违反 `AGENTS.md` 的硬性规则（“不要用 poison/undef/freeze(poison) 表示
 寄存器值未知”），而且 `br i1 poison`、`ret i32 poison` 会直接把 lifted IR 变成
-UB。仓库里既有的设计是**故意**用 poison 暴露“partial demand 漏掉的 observer”
+UB。仓库里既有的设计是**故意**用 poison 暴露“partial bits 漏掉的 observer”
 （见 `logs/20260917-03-callee-saved-and-df-plan.md`、
-`logs/20260915-08-native-dynamic-shift-demand-plan.md`），所以这些站点是
-demand 分析的 bug 报告，应该逐个反推根因，而不是把 poison 一把换成 unknown。
+`logs/20260915-08-native-dynamic-shift-bits-plan.md`），所以这些站点是活跃性分析的 bug 报告，应该逐个反推根因，而不是把 poison 一把换成 unknown。
 
 ### 9.2 按 stage 归因
 
@@ -316,8 +315,8 @@ demand 分析的 bug 报告，应该逐个反推根因，而不是把 poison 一
 
 1. lowering 本身不产生 poison（此前的怀疑排除）。
 2. register elimination 引入 1816：来自
-   `FunctionBuilderCore::rewriteUndemandedRegisterStoreOperands`
-   （`!notdec.register.summary_ssa.zero_demand_operand` 机制）和
+   `FunctionBuilderCore::rewriteZeroDemandedStoreOperands`
+   （`!notdec.register.summary_ssa.zero_demanded_bits` 机制）和
    summary 覆盖范围读（`readAccessRangeIfDominating`）。
 3. final cleanup 又加 3167：`lowerVarArgUnknownHelpers` 把
    `notdec.register.vararg_unknown.*`（3226 个 helper 调用，自带
@@ -340,9 +339,9 @@ demand 分析的 bug 报告，应该逐个反推根因，而不是把 poison 一
 
 ### 9.4 下一步
 
-1. 先把 `FUN_1456d0` 的 sdiv 链追到底：确认是 `or disjoint` 的 lane demand、
-   `zext/trunc` 还是 partial_read covered-range 的哪一步把 RAX 的 demand 归零。
-   修法参照 20260915-08（shift 操作数保持全量 demand）的模式，只动那一条传播
+1. 先把 `FUN_1456d0` 的 sdiv 链追到底：确认是 `or disjoint` 的 lane 被观察位、
+   `zext/trunc` 还是 partial_read covered-range 的哪一步把 RAX 的活跃性归零。
+   修法参照 20260915-08（shift 操作数保持全量活跃性）的模式，只动那一条传播
    规则。
 2. 评估 `vararg_unknown → poison`：它与 AGENTS 的“unknown 用 notdec.unknown”
    规则冲突，且占了 3167/4462。若确认改成 `notdec.unknown.<type>` 不改变现有
@@ -357,7 +356,7 @@ demand 分析的 bug 报告，应该逐个反推根因，而不是把 poison 一
 
 `FunctionBuilder::run()` 的第一遍里，`rewritePartialReads()` 先跑、`rewritePartialWrites()`
 后跑，但有些读在第一遍解析不掉：它们读的位是由 `notdec.partial_write` 写的，而这个
-call 要到 `rewritePartialWrites()` 里才落成 `insert`/`store`。于是 demand 链断在
+call 要到 `rewritePartialWrites()` 里才落成 `insert`/`store`。于是活跃性链断在
 这个还没替换的读上：
 
 ```llvm
@@ -365,13 +364,13 @@ call 要到 `rewritePartialWrites()` 里才落成 `insert`/`store`。于是 dema
 call void @notdec.partial_write.i64.i32(ptr @RAX, i32 %unique_de00_41509, i64 0)
 %EAX1510 = call i32 @notdec.partial_read.i64.i32(ptr @RAX, i64 0)  ; 第一遍解析不掉
 %709 = zext i32 %EAX1510 to i64
-store i64 %709, ptr @RAX                        ; demand=0 → 被换成 poison
+store i64 %709, ptr @RAX                        ; bits=0 → 被换成 poison
 ...
 %unique_45880_8 = sdiv ...                      ; 真正的观察者在后面
 icmp ult → br                                   ; 第二遍解析读以后整条链被折掉
 ```
 
-`rewritePartialWrites()` 里从 `store` 的 value 往回走，发现 `%709` 零 demand，就按
+`rewritePartialWrites()` 里从 `store` 的 value 往回走，发现 `%709` 零被观察位，就按
 "undemanded store operand" 的设计换成 poison；第二遍（`PostSignatureCleanup`）
 把读替换成 `extract(insert(poison, ...))`，InstCombine 再把比较折成
 `br i1 poison`，sdiv 链整个被 DCE 掉。hexx64 的 `FUN_1456d0` 就是这样。
@@ -383,7 +382,7 @@ icmp ult → br                                   ; 第二遍解析读以后整�
 寄存器还在这个集合里就跳过（把决定推迟到读解析完的下一遍；如果一直解析不掉，
 就保留原值/寄存器读，而不是 poison）。
 
-定位手段：在 `rewriteUndemandedRegisterStoreOperands` 的替换点临时加
+定位手段：在 `rewriteZeroDemandedStoreOperands` 的替换点临时加
 `NOTDEC_TRACE_POISON=<函数名>` 的 stderr 打印（打出被下毒的指令和 operand），
 全量跑一遍就能看到调用链；验证完已删除。
 
@@ -412,9 +411,9 @@ hexx64.so 全量（7257 函数、0 skip、`llvm-as` + `opt -passes=verify` 通�
 
 - 3167 个来自 final cleanup 的 `vararg_unknown → poison`（见 9.4，待定表示）。
 - 剩下的 RSP 地址链 poison（`%RSP.entry → add -8 → …`）是"栈地址只写不读"的死值，
-  属于 zero-demand 的正常结果；要确认它们不会经 phi/调用再回流到观察者。
+  属于 zero-活跃性的正常结果；要确认它们不会经 phi/调用再回流到观察者。
 
-## 11. P4 修复二：div/rem 的 demand 传播
+## 11. P4 修复二：div/rem 的活跃性传播
 
 ### 11.1 根因（FUN_1bad80）
 
@@ -431,25 +430,25 @@ hexx64.so 全量（7257 函数、0 skip、`llvm-as` + `opt -passes=verify` 通�
 icmp eq %r64, 0 → @ZF → br
 ```
 
-`trunc` 把 demand 裁到低 64 位，`computePartialDemands` 的 default 传播把这份
+`trunc` 把活跃性裁到低 64 位，`computeDemandedBitMap` 的 default 传播把这份
 low-64 直接塞给 `sdiv/srem` 的操作数；`or disjoint` 再按 lane 拆分，高半段
-（`shl`）拿到 0 demand，被 `rewriteUndemandedRegisterStoreOperands` 换成
+（`shl`）拿到 0 活跃性，被 `rewriteZeroDemandedStoreOperands` 换成
 `shl i128 poison, 64`。这份被除数是商和余数共享的，余数链上的
 `icmp → @ZF → br` 随即折成 `br i1 poison`（hexx64 里 7 个函数同类）。
 
-除法/取余没有逐位映射：商/余数的低位同样依赖被除数全部位，demand 必须全量。
+除法/取余没有逐位映射：商/余数的低位同样依赖被除数全部位，活跃性必须全量。
 这和 20260915-08 修动态移位量是同一类问题。
 
 ### 11.2 修复
 
-- `computePartialDemands` 增加 `SDiv/UDiv/SRem/URem`：两个操作数 enqueue 全量
+- `computeDemandedBitMap` 增加 `SDiv/UDiv/SRem/URem`：两个操作数 enqueue 全量
   mask。
 - 第 10 节的“跳过未解析读”守卫从**扫描 IR 里剩下的 `partial_read`** 改成在
   `rewritePartialReads()/rewriteLoads()` 里**精确记录没解析掉的读**
   （`UnresolvedReadGlobals`）。扫描版会把 `rewriteLoads()` 新建的 entry read
   也算进去，保护面过大（native6 的 poison 3461 主要是它压下去的），会掩盖
   poison 这个 bug 信号；精确版只在真的解析失败时暂缓下毒。
-- 新单测 `testPartialDemandKeepsDivRemOperand`：128 位 `sdiv/srem` 共享被除数、
+- 新单测 `testPartialBitsKeepsDivRemOperand`：128 位 `sdiv/srem` 共享被除数、
   商写死值、余数走分支；旧规则下出现 `shl i128 poison, 64`，修复后高半段保留
   （已确认该单测在去掉修复时会失败）。
 
@@ -466,7 +465,7 @@ low-64 直接塞给 `sdiv/srem` 的操作数；`or disjoint` 再按 lane 拆分�
 - `FUN_1456d0` 的 `sdiv` 链、`FUN_1bad80` 的 128 位 `srem` 链都保留下来，
   `br i1 poison` 消失。
 - `llvm-as` + `opt -passes=verify` 通过；`ctest` 19/19（含 fortune x86_64/i386）。
-- 剩下 3 个 `br i1 poison` 在其它函数，留作下一批 demand 缺口。
+- 剩下 3 个 `br i1 poison` 在其它函数，留作下一批活跃性缺口。
 
 ## 12. 第 4 轮：剩余 3 个 poison 分支的刻画 + vararg 表示试验（回退）
 
@@ -479,7 +478,7 @@ low-64 直接塞给 `sdiv/srem` 的操作数；`or disjoint` 再按 lane 拆分�
 | FUN_2ca720 | bb_2cadbc | 循环头 phi `%storemerge6347` 的入边被下毒，条件随后折成 poison |
 
 共同点：poison 从“只写不读的地址/循环携带值”经 phi / covered-range 回流到分支条件。
-要修需要按 phi 的 demand 传播逐例分析，可能还有 1–2 条独立的 demand 规则缺口，
+要修需要按 phi 的活跃性传播逐例分析，可能还有 1–2 条独立的活跃性规则缺口，
 本轮没有收口。
 
 ### 12.2 `vararg_unknown` 表示试验（已回退）
@@ -500,7 +499,7 @@ low-64 直接塞给 `sdiv/srem` 的操作数；`or disjoint` 再按 lane 拆分�
 
 ### 12.3 下一步候选
 
-1. 按 phi 的 demand 传播逐例修这 3 个 poison 分支；
+1. 按 phi 的活跃性传播逐例修这 3 个 poison 分支；
 2. 或者转向收益面更大的 688 个 unknown：其中 451 个是
    `return_binding_uses_clobber_value`（间接调用返回槽），217 个是
    `range_return_rewrite_missing_value`（外部 callee 的返回槽），与间接调用收敛
@@ -526,7 +525,7 @@ low-64 直接塞给 `sdiv/srem` 的操作数；`or disjoint` 再按 lane 拆分�
 - 统计进 `PoisonControlFlowConditionsReplaced`；pipeline 的 final-cleanup stage
   在计数非 0 时打印
   `Native final cleanup: poison control-flow conditions replaced=N`。
-- **值层面的 poison 不动**，仍作为 demand 分析缺口的信号；只保证控制流不再
+- **值层面的 poison 不动**，仍作为活跃性分析缺口的信号；只保证控制流不再
   直接依赖 poison。
 - 新增单测 `testFinalCleanupReplacesPoisonBranchCondition`。
 
@@ -538,7 +537,7 @@ low-64 直接塞给 `sdiv/srem` 的操作数；`or disjoint` 再按 lane 拆分�
 - `llvm-as` + `opt -passes=verify` 通过；`ctest` 19/19（含 fortune x86_64/i386）。
 - 已知边界：如果 poison 条件在 final cleanup **之前**就被 InstCombine/SimplifyCFG
   折掉（小函数里很常见），这个兜底看不到它；hexx64 这 3 条都是活到最后的。
-  更根本的修法仍是逐例补 phi/covered-range 的 demand 规则。
+  更根本的修法仍是逐例补 phi/covered-range 的活跃性规则。
 
 ## 14. 第 6 轮：终结指令兜底扩展到 `ret`，并在最后一次 InstCombine 之后再兜一次
 
@@ -586,29 +585,29 @@ InstCombine/SimplifyCFG 当死代码删掉了。
 
 ### 15.2 根因（两个叠加）
 
-1. `computePartialDemands` 的 `Select` 分支只给两个候选值（operand 1/2）传 demand，
-   **没有给 condition（operand 0）传**。select 一旦被 demand（例如它的结果被当作
-   load/store 的地址），condition 在 demand 表里仍是零，走到它时被当成死值。
-2. `rewriteUndemandedRegisterStoreOperands` 按“零 demand → poison”处理 operand，
+1. `computeDemandedBitMap` 的 `Select` 分支只给两个候选值（operand 1/2）传活跃性，
+   **没有给 condition（operand 0）传**。select 一旦被需要（例如它的结果被当作
+   load/store 的地址），condition 在活跃性表里仍是零，走到它时被当成死值。
+2. `rewriteZeroDemandedStoreOperands` 按“零被观察位 → poison”处理 operand，
    于是 select 的 condition 被换成 `poison`；condition 又是内存地址的一部分，
    `load ptr (inttoptr (select i1 poison, ...))` 变成 UB，InstCombine/SimplifyCFG
    把该块折成 `unreachable`，再把指向它的分支折成 `llvm.assume` + 单边跳转，
    级联删掉整个函数体。
 
 用 `NOTDEC_DUMP_PREINST` 在 register elimination 内部的每次 InstCombine 前 dump
-可复现：修 demand 前 `preinst_0` 已有 `select i1 poison`；补上 demand 后
+可复现：修活跃性前 `preinst_0` 已有 `select i1 poison`；补上活跃性后
 `preinst_0` 干净，但第二遍清理（iteration 1）的 walk 又把新 select 的 condition
 毒化（`preinst_1` 出现 `select i1 poison`）。所以两处都需要修。
 
 ### 15.3 修复
 
-- `computePartialDemands` 的 `Select` 分支补上
+- `computeDemandedBitMap` 的 `Select` 分支补上
   `enqueue(operand(0), fullMaskFor(...))`：condition 决定选哪个值，结果被使用就
   必须完整。
-- `rewriteUndemandedRegisterStoreOperands` 里，`select` 的 condition 子树**保留
-  原样、不按零 demand 下毒**：最坏退化成寄存器读，符合“接口值 > 寄存器读 > unknown”。
-- 新增单测 `testPartialDemandKeepsSelectCondition`（去掉任一修复都会失败：
-  “partial demand replaced the select condition with poison”）。
+- `rewriteZeroDemandedStoreOperands` 里，`select` 的 condition 子树**保留
+  原样、不按零被观察位 下毒**：最坏退化成寄存器读，符合“接口值 > 寄存器读 > unknown”。
+- 新增单测 `testPartialBitsKeepsSelectCondition`（去掉任一修复都会失败：
+  “partial bits replaced the select condition with poison”）。
 
 ### 15.4 验证
 
@@ -788,7 +787,7 @@ ret i64 <unknown>          ; return_binding_uses_clobber_value
 `notdec.unknown` 门槛不受影响）。
 
 剩下的 170 个内部调用 poison 实参不是签名重写时带进去的：它们在重写**之后**由
-同一遍的 partial-demand walk 毒化了实参的 def 链（下一轮再追）。
+同一遍的 partial-bits walk 毒化了实参的 def 链（下一轮再追）。
 
 ## 20. 第 12 轮：变参槽同样不允许 poison
 
@@ -819,7 +818,7 @@ ret i64 <unknown>          ; return_binding_uses_clobber_value
 `llvm-as` + `opt verify` 通过；`ctest` 19/19。
 
 剩余 168 个内部调用 poison 实参在签名重写时**还不是** poison：它们是重写之后由
-同一遍的 partial-demand walk 毒化实参的 def 链产生的（下一轮在 walk 侧封住）。
+同一遍的 partial-bits walk 毒化实参的 def 链产生的（下一轮在 walk 侧封住）。
 
 ## 21. 第 13 轮：内部 callee 的 poison 实参在 final cleanup 兜底
 
@@ -909,9 +908,9 @@ unknown 归因分布：`poison_phi_incoming` 462、`return_binding_uses_clobber_
 
 ### 23.2 保留的改动
 
-`rewriteUndemandedRegisterStoreOperands` 增加守卫：要下毒的操作数如果**还被某个
+`rewriteZeroDemandedStoreOperands` 增加守卫：要下毒的操作数如果**还被某个
 PHINode 当作入边使用**，就保留原值（`isPhiIncomingValue`）。理由：phi 会把值带到
-ret/br/store 等观察点，而入边的 demand 往往要在后续遍才确定。
+ret/br/store 等观察点，而入边的活跃性往往要在后续遍才确定。
 
 ### 23.3 验证
 
@@ -938,7 +937,7 @@ dump 整个 module），全量跑一次得到寄存器消除后的真实状态�
 - 典型形态：`%range_segment336 = call i32 @notdec.reg.extract.i64.i32(i64 poison, i64 0)`
   再被 select 使用。
 
-结论：extract 创建时源还是真实值，是后续迭代的 partial-demand walk 把源下毒；
+结论：extract 创建时源还是真实值，是后续迭代的 partial-bits walk 把源下毒；
 post-rewrite peephole 把 `extract(poison)` 折成 poison，poison 再顺着 select/phi
 流到 ret/br/store。所以第 23 节在 `currentSegment`/`materializeCoveredAccess` 加的
 "poison 不作源"守卫没用（创建时源还不是 poison）。
@@ -998,7 +997,7 @@ post-rewrite peephole 把 `extract(poison)` 折成 poison，poison 再顺着 sel
 已确认：把 `replacePoisonRangeExtracts(module)` 注释掉时该测试失败（poison 源的
 extract 残留），恢复后通过。`ctest` 19/19。
 
-## 26. 第 18 轮：位段胶水链的操作数不再按零 demand 下毒
+## 26. 第 18 轮：位段胶水链的操作数不再按零被观察位 下毒
 
 ### 26.1 溯源结论
 
@@ -1007,7 +1006,7 @@ extract 残留），恢复后通过。`ctest` 19/19。
 `recordReplacement`（target=poison）——**全部 0 命中**。结合 dump 里 0 个 poison
 store，机制是：
 
-1. partial-demand walk 把某个"位段重建计算"（binop 链）的**操作数**换成 poison；
+1. partial-bits walk 把某个"位段重建计算"（binop 链）的**操作数**换成 poison；
 2. InstCombine 随后把整个 binop 折成 literal poison 常量并 RAUW，于是
    `notdec.reg.extract.i64.i32(i64 poison, 0)` 出现（创建时源还是真实值）。
 
@@ -1015,7 +1014,7 @@ store，机制是：
 
 ### 26.2 修复
 
-`rewriteUndemandedRegisterStoreOperands` 新增守卫：当前指令的值还被
+`rewriteZeroDemandedStoreOperands` 新增守卫：当前指令的值还被
 `notdec.reg.extract.*` / `notdec.reg.insert.*` 这类位段胶水 helper 当源使用时，
 不下毒它的操作数（`isRangeHelperSource`）。
 
@@ -1107,7 +1106,7 @@ LocalDefinition、RDX/R8/R9 是 ForwardedEntry，前缀规则按设计停在 2�
 - hexx64.so 全量（native40）：带实参的间接调用 **1943 → 1985**（+42 个调用点恢复
   实参）；poison 仍 8、unknown 仍 1223；`llvm-as`/`opt verify` 通过，`ctest` 19/19。
 
-## 29. 第 21 轮：调用实参的依赖闭包不再按零 demand 下毒
+## 29. 第 21 轮：调用实参的依赖闭包不再按零被观察位 下毒
 
 ### 29.1 现象
 
@@ -1124,7 +1123,7 @@ LocalDefinition、RDX/R8/R9 是 ForwardedEntry，前缀规则按设计停在 2�
 ### 29.2 根因
 
 walk 跑在签名重写**之前**：此时外部调用的实参还没出现在 `call` 指令上（`call`
-是无参的），所以实参寄存器的写入链没有任何 observer、零 demand。`rewriteLoads`
+是无参的），所以实参寄存器的写入链没有任何 observer、零被观察位。`rewriteLoads`
 先把 `load @RAX` 之类的读换成共享的 SSA 值，之后 walk 看到某个 store 是死的，
 就把它的操作数下毒——而那个操作数链和实参链是**同一个值**，于是实参链
 `valueDependsOnPoison` 成立，调用点只能落成 unknown。

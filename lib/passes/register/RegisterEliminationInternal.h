@@ -64,16 +64,16 @@ using KnownExternalPrototype = NativeExternalPrototype;
 
 struct SummaryRegisterFact {
   // bool 字段是 mask 的整寄存器投影；精确判断用 mask 字段。
-  bool ReadEntry = false;
-  bool MayEntry = true;
-  bool MayNonEntry = false;
-  bool ExitDemand = false;
-  llvm::APInt ReadEntryMask;
-  llvm::APInt MayEntryMask;
-  llvm::APInt MayNonEntryMask;
-  llvm::APInt EntryDemandMask;
-  llvm::APInt ExitDemandMask;
-  // 返回槽里"可能还是入口值"的位（ExitDemand ∩ MayEntry ∩ MayNonEntry）。出口
+  bool MayUseEntry = false;
+  bool MayBeEntry = true;
+  bool MayBeDefined = false;
+  bool LiveOut = false;
+  llvm::APInt MayUseEntryMask;
+  llvm::APInt MayBeEntryMask;
+  llvm::APInt MayBeDefinedMask;
+  llvm::APInt LiveInMask;
+  llvm::APInt LiveOutMask;
+  // 返回槽里"可能还是入口值"的位（LiveOut ∩ MayBeEntry ∩ MayBeDefined）。出口
   // 要交回这些位，入口就必须有形参承载（Arch2.md 第 13 节的"双向位"）。
   llvm::APInt ReturnEntryMask;
 };
@@ -178,8 +178,8 @@ struct RelativeStoreGroup {
   std::map<int64_t, llvm::StoreInst *> Stores;
 };
 
-struct PartialDemandState {
-  std::map<llvm::Value *, llvm::APInt> Demands;
+struct DemandedBitsState {
+  std::map<llvm::Value *, llvm::APInt> Bits;
   std::vector<llvm::Value *> Worklist;
 
   static llvm::APInt fullMask(unsigned bitWidth) {
@@ -207,37 +207,37 @@ struct PartialDemandState {
     return type->getScalarSizeInBits();
   }
 
-  void addDemand(llvm::Value *value, llvm::APInt demand) {
-    if (value == nullptr || demand.isZero()) {
+  void addBits(llvm::Value *value, llvm::APInt bits) {
+    if (value == nullptr || bits.isZero()) {
       return;
     }
     unsigned bitWidth = bitWidthOf(*value);
     if (bitWidth == 0) {
       return;
     }
-    demand = trimmedMask(demand, bitWidth);
-    if (demand.isZero()) {
+    bits = trimmedMask(bits, bitWidth);
+    if (bits.isZero()) {
       return;
     }
-    auto it = Demands.find(value);
-    if (it == Demands.end()) {
-      Demands.emplace(value, demand);
+    auto it = Bits.find(value);
+    if (it == Bits.end()) {
+      Bits.emplace(value, bits);
       Worklist.push_back(value);
       return;
     }
-    llvm::APInt combined = it->second | demand;
+    llvm::APInt combined = it->second | bits;
     if (combined != it->second) {
       it->second = combined;
       Worklist.push_back(value);
     }
   }
 
-  llvm::APInt demandOf(llvm::Value *value) const {
+  llvm::APInt bitsOf(llvm::Value *value) const {
     if (value == nullptr) {
       return llvm::APInt();
     }
-    auto it = Demands.find(value);
-    if (it == Demands.end()) {
+    auto it = Bits.find(value);
+    if (it == Bits.end()) {
       return llvm::APInt(bitWidthOf(*value), 0);
     }
     return it->second;
@@ -402,7 +402,7 @@ llvm::Value *unknownValueBefore(llvm::Instruction &insertBefore,
 llvm::Function *getOrInsertVarArgUnknownHelper(llvm::Module &module,
                                                llvm::Type *type);
 
-void attachZeroDemandOperandMetadata(llvm::Instruction &instruction,
+void attachZeroDemandedBitsMetadata(llvm::Instruction &instruction,
                                      unsigned operandIndex,
                                      llvm::Value &original);
 
@@ -428,7 +428,7 @@ bool isKnownNoReturnCall(
 
 // 把"已知 noreturn 调用"之后改成 unreachable。extraNoReturn 是结构化推导出来的
 // noreturn 集合（函数体没有可达的 ret），用于在 final summary 之前把 noreturn
-// 沿调用图传播到不动点——否则 demand 会为死代码要返回值，截断后只剩 unknown。
+// 沿调用图传播到不动点——否则 bits 会为死代码要返回值，截断后只剩 unknown。
 // 返回值：本轮是否真的截断了东西。
 bool truncateKnownNoReturnCalls(
     llvm::Module &module, const NativeExternalPrototypeMap &prototypes,
@@ -514,8 +514,8 @@ bool isFloatKnownValue(NativeExternalPrototype::ValueType type);
 NativeSignatureSlot integerSignatureSlot(const RegisterUnit &unit);
 
 std::optional<NativeSignatureSlot>
-integerSlotForSingleDemandRange(const RegisterUnit &unit,
-                                const llvm::APInt &demand);
+integerSlotForSingleLiveRange(const RegisterUnit &unit,
+                                const llvm::APInt &bits);
 
 std::optional<NativeSignatureSlot> signatureSlotFromAbi(
     const AbiFacts::RegisterSlot &abiSlot,
@@ -550,7 +550,7 @@ const AbiFacts::RegisterSlot *floatAbiOutputSlotForUnit(const AbiFacts &abi,
 llvm::APInt fullMaskForSlot(unsigned registerBits,
                             const AbiFacts::RegisterSlot &slot);
 
-bool demandFitsSlot(const llvm::APInt &demand,
+bool liveMaskFitsSlot(const llvm::APInt &bits,
                     const AbiFacts::RegisterSlot &slot, unsigned registerBits);
 
 llvm::Type *floatTypeForSizeBits(llvm::LLVMContext &context,
@@ -560,10 +560,10 @@ llvm::Type *floatTypeForSlot(llvm::LLVMContext &context,
                              const AbiFacts::RegisterSlot &slot);
 
 std::optional<NativeSignatureSlot>
-floatSlotForDemand(llvm::LLVMContext &context,
+floatSlotForLiveMask(llvm::LLVMContext &context,
                    const AbiFacts::RegisterSlot &abiSlot,
                    const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
-                   const llvm::APInt &demand);
+                   const llvm::APInt &bits);
 
 const RegisterUnit *
 stackPointerUnit(const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
@@ -752,7 +752,7 @@ void propagateForwarderReturns(
     const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
     NativeRegisterEliminationSummary &summary);
 
-void addDemandedExternalReturns(
+void addLiveExternalReturns(
     llvm::Module &module, SignatureRewriteState &state,
     const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
     const AbiFacts &abi, const NativeExternalPrototypeMap &prototypes);
@@ -987,7 +987,7 @@ private:
   SignatureRewriteState &SignatureState;
   std::vector<llvm::LoadInst *> Loads;
   std::vector<llvm::WeakVH> PartialReads;
-  // 本遍 rewritePartialReads()/rewriteLoads() 没能替换掉的寄存器读（demand 链会
+  // 本遍 rewritePartialReads()/rewriteLoads() 没能替换掉的寄存器读（bits 链会
   // 断在这些读上）。rewritePartialWrites() 用它对写侧暂缓下毒。
   std::set<llvm::GlobalVariable *> UnresolvedReadGlobals;
   std::vector<llvm::WeakVH> ReplacedLoads;
@@ -1004,7 +1004,7 @@ private:
   std::map<llvm::BasicBlock *, llvm::Instruction *> CurrentDefPosition;
   std::map<llvm::Value *, llvm::Value *> Replacement;
   std::map<llvm::Value *, std::vector<llvm::Value *>> ReplacementSources;
-  llvm::DenseSet<llvm::Value *> UndemandedWalkClean;
+  llvm::DenseSet<llvm::Value *> ZeroDemandedWalkClean;
   mutable const std::vector<llvm::Value *> *LocalRecordedValues = nullptr;
   mutable bool LocalRecordedValuesLooked = false;
   mutable bool FunctionReturnCacheDirty = true;
@@ -1029,10 +1029,10 @@ private:
   static llvm::APInt shiftedMask(const llvm::APInt &mask, unsigned shift,
                                  unsigned width);
 
-  static llvm::APInt lshrSourceDemand(const llvm::APInt &resultDemand,
+  static llvm::APInt lshrSourceBits(const llvm::APInt &resultBits,
                                       unsigned shift, unsigned sourceWidth);
 
-  static llvm::APInt shlSourceDemand(const llvm::APInt &resultDemand,
+  static llvm::APInt shlSourceBits(const llvm::APInt &resultBits,
                                      unsigned shift, unsigned sourceWidth);
 
   static llvm::APInt partialWriteMask(unsigned fullWidth, unsigned writeWidth,
@@ -1042,9 +1042,9 @@ private:
 
   llvm::APInt
   demandedBits(llvm::Value *value,
-               const std::map<llvm::Value *, llvm::APInt> &demands) const;
+               const std::map<llvm::Value *, llvm::APInt> &demandedBitMap) const;
 
-  llvm::Value *undemandedStoreOperandPoison(llvm::Type *type) const;
+  llvm::Value *zeroDemandedStorePoison(llvm::Type *type) const;
 
   llvm::Value *
   replacePartialRegisterValue(const RegisterUnit &unit, llvm::Value *oldValue,
@@ -1075,12 +1075,12 @@ private:
 
   void eraseTriviallyDeadNonPhiTree(llvm::Instruction *root);
 
-  bool rewriteUndemandedRegisterStoreOperands(
-      llvm::Value *value, const std::map<llvm::Value *, llvm::APInt> &demands,
+  bool rewriteZeroDemandedStoreOperands(
+      llvm::Value *value, const std::map<llvm::Value *, llvm::APInt> &demandedBitMap,
       llvm::SmallPtrSetImpl<llvm::Value *> &visiting);
 
-  std::map<llvm::Value *, llvm::APInt> computePartialDemands();
-  // 本函数里"喂给调用实参"的值的依赖闭包：这些指令的操作数不能按零 demand
+  std::map<llvm::Value *, llvm::APInt> computeDemandedBitMap();
+  // 本函数里"喂给调用实参"的值的依赖闭包：这些指令的操作数不能按零 bits
   // 下毒（调用实参是最高优先级的接口值，链上任何一段变成 poison 都会让整个实参
   // 退化成 unknown；hexx64 里 memmove/memset 的长度参数就是这样丢的）。
   void collectCallArgDependencies();
@@ -1110,7 +1110,7 @@ private:
 
   void addAbiRangeBoundaries();
 
-  void addSummaryDemandRangeBoundaries();
+  void addSummaryLiveOutRangeBoundaries();
 
   void addCallParamRangeBoundaries();
 

@@ -59,7 +59,7 @@ FUN_9990/FUN_99d0/FUN_6480。**根因**：帧的“逃逸”状态会在 SSA 阶
 两处 gate：
 
 1. 前向 transfer 的 partial read 分支不再 `readRegister`（不记入口读）；
-2. 反向 demand 的 partial read 分支不再 `addDemand`（不再向上游要值）。
+2. 反向活跃性的 partial read 分支不再 `addLive`（不再向上游要值）。
 
 依据：帧清理本来就会把“值来自寄存器溢出、同槽位没有 load”的 store 当死值删掉，所以这个值
 在管线里已经被判死，只是需求分析还没跟上。方案 B **不删任何 IR**，只影响需求，因此没有

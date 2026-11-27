@@ -689,8 +689,8 @@ uint64_t collapseZeroExtensionMaterializations(
 // `store <常量>, @REG` 之后再 `load @REG` 很常见，最典型的是 `repz cmpsb` 的
 // 展开：`store N, @RCX; %RCX.old = load @RCX; icmp eq %RCX.old, 0; br 出口/循环`。
 // N>0 时"跳过循环"那条边不可行，但 Summary 没有寄存器常量传播，会把出口块的
-// flag load 记成入口读，再经 callee(ReadEntry)→caller 反向边扩散成假的 Demand
-// （hexx64 的 CF/ZF 整张 Demand 图都来自这里，见
+// flag load 记成入口读，再经 callee(MayUseEntry)→caller 反向边扩散成假的活跃性
+// （hexx64 的 CF/ZF 整张活跃性图都来自这里，见
 // logs/20261128-01-native-register-store-forward-plan.md）。这里把同块、中间
 // 没有写/call 的常量 store 前递到 load，再由常量折叠把分支折掉。
 //

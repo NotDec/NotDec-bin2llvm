@@ -28,7 +28,7 @@ DF 在调用点（外部 clobber 或内部函数返回）都定值为常量 0，
 
 - 加 `isPostCallZeroRegister()`：DF。
 - `callRangeValue()`（SummarySSA 生成调用点寄存器值处）对 DF 直接返回常量 0，覆盖 clobber 和 return 两条路径（return 路径原本生成 `range_return_unknown`）。
-- 第一遍 register summary（NativeRegisterSummary.cpp）不改：Cell 域只区分 Entry/NonEntry，clobber 与"调用点写 0"域等价，backward demand 在调用点截断逻辑不变。
+- 第一遍 register summary（NativeRegisterSummary.cpp）不改：Cell 域只区分 Entry/NonEntry，clobber 与"调用点写 0"域等价，backward 活跃性在调用点截断逻辑不变。
 
 ## 风险与判断标准
 
@@ -39,7 +39,7 @@ DF 在调用点（外部 clobber 或内部函数返回）都定值为常量 0，
 
 - `lib/passes/summary/NativeRegisterSummarySSA.cpp` 约 890 行：新增文件作用域 `isPostCallZeroRegister()`，注释说明 DF ABI 语义和为什么不用 cspec unaffected。
 - `lib/passes/summary/NativeRegisterSummarySSA.cpp` `SummarySSA::callRangeValue()`（约 6255 行）：在 return 检查前，对 `isPostCallZeroRegister(unit->Name)` 直接 `ConstantInt::get(rangeType(range), 0)` 并缓存，不再生成 `summary_clobber` / `range_return_unknown` 占位。
-- 顺带收尾：删除工作区里排查 3930 EAX 返回值遗留的 DBG 打印（`NativeRegisterSummary.cpp` applyBackwardCallDemand、`NativeRegisterSummarySSA.cpp` buildInitialSignatureShapes）；保留 functional 的 intrinsic 跳过改动（applyBackwardCallDemand 跳过 intrinsic call）。
+- 顺带收尾：删除工作区里排查 3930 EAX 返回值遗留的 DBG 打印（`NativeRegisterSummary.cpp` applyCallLiveness、`NativeRegisterSummarySSA.cpp` buildInitialSignatureShapes）；保留 functional 的 intrinsic 跳过改动（applyCallLiveness 跳过 intrinsic call）。
 
 ## 验证
 

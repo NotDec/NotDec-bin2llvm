@@ -14,10 +14,10 @@
 
 ## 结论摘要
 
-1. **"保守多建返回槽"只应建在 Demand 上，不能建在 MayNonEntry 上。** 当前默认实现是 demand-driven（`InitializeAllWrittenDemand=false`），这部分是对的；全量 MayNonEntry seed 的失败（23k 寄存器读）不是调参问题，而是把返回 struct 变成大 aggregate 后 useful 分析无法按字段裁剪。
+1. **"保守多建返回槽"只应建在 LiveOut 上，不能建在 MayBeDefined 上。** 当前默认实现是 liveness-driven（`InitializeAllWrittenLive=false`），这部分是对的；全量 MayBeDefined seed 的失败（23k 寄存器读）不是调参问题，而是把返回 struct 变成大 aggregate 后 useful 分析无法按字段裁剪。
 2. **"保守多建入口形参"在语义上不成立。** 形参不是免费的接口值通道：它把 callee 的一条入口寄存器读变成**每个调用点**各一条读，调用点没有真实来源时还会落成 unknown。正确判据是 **must-feed：所有调用点都有真实来源**，而不是当前 F2 的 may-fed。2026-11-24 的 selective entry-param 实验（842f92b）因此是净回归：hexx64 5,719 → 22,057 条寄存器读，unknown 21 → 6,165，fortune x86_64 回归失败（ctest 19/20）。
 3. **F2 的清理判据不是"可观察性"判据，而是"值可达性"判据**，存在四个结构性问题：外部可见函数的全部返回字段都被当 sink（包括我们发明的字段）、aggregate 整块使用不按字段传播、把 DCE 混进 interface pruning、apply 的保守回退与两次固定运行互相矛盾。它只能删掉"局部没人用"的通道，删不掉"自维持接口环"。
-4. **更好的方案是"先建值图、后定接口"**：builder 先产出带符号 Entry/CallResult 节点的 range SSA，再在图上同时解 Demand（返回槽）和 must-feed（入口形参），最后一次签名重建；清理只做 channel 级 dead interface elimination（DAE 式定点）+ 标准 DCE/DSE，不再做 value-level useful/fed。
+4. **更好的方案是"先建值图、后定接口"**：builder 先产出带符号 Entry/CallResult 节点的 range SSA，再在图上同时解活跃性（返回槽）和 must-feed（入口形参），最后一次签名重建；清理只做 channel 级 dead interface elimination（DAE 式定点）+ 标准 DCE/DSE，不再做 value-level useful/fed。
 5. **短期先回退/关掉 selective entry-param 的 clone 双跑**，恢复到 5.7k/21 的基线，再按 must-feed 重做；F2 改为迭代到定点，且对参数区分 keep/demote。
 
 ## 1. 当前实现状态
@@ -49,7 +49,7 @@ erase-dead-helpers
 - 寄存器接口 metadata：`!notdec.register.params` / `!notdec.register.returns`
   （`RegisterSignatureRewrite.cpp`，`4ddae0c`）。
 - selective entry-param discovery：在 clone 上完整跑一遍 register-elimination，
-  收集最终仍存在的入口寄存器读，再在原 module 上把这些 range 的 `ReadEntry`
+  收集最终仍存在的入口寄存器读，再在原 module 上把这些 range 的 `MayUseEntry`
   置位（`NativeRegisterElimination.cpp:591`）。
 - `runNativeRegisterElimination` 现在只要 `EnableRewrite` 就 **clone + 实跑两遍**
   完整消除流程（`NativeRegisterElimination.cpp:596-602`）。
@@ -88,28 +88,28 @@ ctest：19/20；`notdec.native_llvm.realworld_fortune_x86_64` 失败
 
 ## 2. 前端"保守建接口值"逐条检查
 
-### 2.1 返回槽：按 Demand 建，不是按 MayNonEntry 建（正确）
+### 2.1 返回槽：按活跃性建，不是按 MayBeDefined 建（正确）
 
 `shapeForInternalFunction`（`RegisterSignatureSlots.cpp:646`）：
 
 ```cpp
-if (regIt->second.MayNonEntry && regIt->second.ExitDemand) {
-  returnMask = ExitDemandMask & MayNonEntryMask;
+if (regIt->second.MayBeDefined && regIt->second.LiveOut) {
+  returnMask = LiveOutMask & MayBeDefinedMask;
   ...
 }
 ```
 
-`MayNonEntry=0` 的位由 `calleeNeverWritesRange` 判定，调用点直接用 pre-call 值，
+`MayBeDefined=0` 的位由 `calleeNeverWritesRange` 判定，调用点直接用 pre-call 值，
 不建返回槽（`FunctionBuilderSignature.cpp:1284`，空 mask 的 bug 已修）。
-`MayNonEntry=1 && MayEntry=1` 的透传位走 `ReturnEntryMask`，并入入口形参
-（`RegisterSignatureSlots.cpp:530`），并由 `applyBackwardCallDemand` 把
-callee 入口需要的位加回调用点 live Demand（`RegisterSummarySignature.cpp:140`）。
+`MayBeDefined=1 && MayBeEntry=1` 的透传位走 `ReturnEntryMask`，并入入口形参
+（`RegisterSignatureSlots.cpp:530`），并由 `applyCallLiveness` 把
+callee 入口需要的位加回调用点 live 位（`RegisterSummarySignature.cpp:140`）。
 
 这条链路与 Arch2 §8 的"边界两侧闭合"一致，是当前实现里最正确的部分。
 
-### 2.2 全量 MayNonEntry seed：已关掉（正确）
+### 2.2 全量 MayBeDefined seed：已关掉（正确）
 
-`InitializeAllWrittenDemand` 默认 false，`NativeRegisterElimination.cpp:334`
+`InitializeAllWrittenLive` 默认 false，`NativeRegisterElimination.cpp:334`
 也显式置 false。全量 seed 的失败数据（return fields 7,479 → 58,210，
 寄存器读 5,737 → 23,689）说明：返回槽本身不贵，贵的是把返回 struct 撑大后，
 F2 的 aggregate 整块使用会把整个接口图连成大分量。
@@ -148,13 +148,13 @@ runNativeRegisterEliminationImpl(module, options, &discovered, nullptr);
   形参是"有的调用点有来源、有的没有"，同样会在没有来源的调用点产生读，但不在
   `useful_unfed_params` 里。
 
-### 2.5 注入发生在 Demand 定点之后，shape 和 metadata 会分叉
+### 2.5 注入发生在活跃性定点之后，shape 和 metadata 会分叉
 
-`ExtraEntryDemands` 的注入点在 `runNativeRegisterSummary` 之后、`buildInitialSignatureShapes`
-之前（`NativeRegisterElimination.cpp:347`）。它只改 `ReadEntry`/`ReadEntryMask`：
+`ExtraLiveIns` 的注入点在 `runNativeRegisterSummary` 之后、`buildInitialSignatureShapes`
+之前（`NativeRegisterElimination.cpp:347`）。它只改 `MayUseEntry`/`MayUseEntryMask`：
 
-- 没有把注入位重新算进 `EntryDemandMask` 和调用点 live Demand
-  （`applyBackwardCallDemand` 已经跑完）；这次注入没有回溯影响到调用点 Demand，
+- 没有把注入位重新算进 `LiveInMask` 和调用点 live 位
+  （`applyCallLiveness` 已经跑完）；这次注入没有回溯影响到调用点活跃性，
   因此调用点不会为注入位提前生成接口值（入口形参/返回槽/调用点实参）；
 - 没有更新 `!notdec.register.summary.read_entry`，但 `!notdec.register.params`
   会按注入后的 shape 生成。fortune 的 `FUN_3470` 就是 11 个 params / 7 个
@@ -282,7 +282,7 @@ CallResult(callee, unit, range) // 调用后状态，尚未决定是返回槽还
 
 然后在这张图上同时解两个方向：
 
-- **返回槽（Demand，反向）**：`CallResult` 节点若可达真实 sink，就给 callee
+- **返回槽（活跃性，反向）**：`CallResult` 节点若可达真实 sink，就给 callee
   建 `Out(unit, range)`。sink 只包括：ABI 输出槽、escaped memory store、
   branch/switch、外部调用 ABI 实参、resume。**不包括我们自己发明的 internal/
   external 返回字段。**
@@ -293,7 +293,7 @@ CallResult(callee, unit, range) // 调用后状态，尚未决定是返回槽还
 - 递归/互递归 SCC 上做单调定点：返回槽只增，形参只减（从"全部候选"开始，
   逐轮删掉不可 feed 的），有限格必然收敛。
 
-这一步取代了当前的 `clone 双跑 + ExtraEntryDemands 注入`，也不需要 F2 的
+这一步取代了当前的 `clone 双跑 + ExtraLiveIns 注入`，也不需要 F2 的
 "事后审计"。它把"要不要接口值"从**启发式 + 事后修补**变成**图上可判定的性质**。
 
 **Layer 2：边界策略**
@@ -327,7 +327,7 @@ DAE 式删除是局部的、非循环的，适合做常规清理；channel 图�
 
 | 维度 | 当前 | 建议 |
 |---|---|---|
-| 返回槽 | Demand 驱动（对） | 不变，但 sink 只认 ABI/内存/控制 |
+| 返回槽 | 活跃性驱动（对） | 不变，但 sink 只认 ABI/内存/控制 |
 | 入口形参 | 先建后剪，clone 发现，may-fed 只报告 | must-feed 后建；没有来源就让 callee 读 |
 | 接口决定时机 | summary 后、range SSA 前 | range SSA 后，图上解 |
 | 清理 | value-level useful/fed + 类型删除 | channel 级 DAE 定点 + 标准 DCE/DSE |
@@ -345,7 +345,7 @@ aggregate；要拆还是得自己写同样的字段分析。它只是把 channel
 ## 5. 短期修复顺序
 
 1. **回退/关闭 selective entry-param 的 clone 双跑**（842f92b 的核心）。
-   先恢复到 5,719 / 21 / ctest 20/20，把回归止住。保留 `collectEntryCarrierDemands`
+   先恢复到 5,719 / 21 / ctest 20/20，把回归止住。保留 `collectEntryCarrierLive`
    的代码可以，但默认不启用，或只在 `--config` 里显式打开做实验。
 2. **把 F2 的 `useful && !fed` 对参数改成 demote**：删形参、callee 落入口读，
    而不是保留。先在 hexx64 上验证 22k 能回到 ~6k。
@@ -405,7 +405,7 @@ aggregate；要拆还是得自己写同样的字段分析。它只是把 channel
 
 ### 2026-11-25 回退 selective entry-param（已提交 15f1760）
 
-- 删除 clone 双跑和 `ExtraEntryCarrierDemand` 注入，register-elimination 恢复单跑。
+- 删除 clone 双跑和 `ExtraEntryCarrierLive` 注入，register-elimination 恢复单跑。
 - hexx64 从 `/tmp/hexx-ana-snap/000-instcombine-after.bc` 重跑：
   寄存器读 **5,719**（local 5,268 + boundary 451），unknown **21**，verify ok，
   IR 1,057,282 指令；ctest **20/20**。
@@ -423,7 +423,7 @@ aggregate；要拆还是得自己写同样的字段分析。它只是把 channel
 - 原因：调用点的"坏"实参不一定是新增读。一个 caller 的入口读通常被多个
   调用点共享；删掉其中一个实参不会删掉那条读，而 demote 会给 callee 新增
   一条读。33,896 个调用点实参只换掉了约 766 条读，新增 2,496 条 callee 读。
-- 结论：**不要对 demand-driven 已有形参做事后 demote**。形参由 ReadEntry 建出
+- 结论：**不要对 liveness-driven 已有形参做事后 demote**。形参由 MayUseEntry 建出
   时，调用点读是共享的，demote 是负优化。must-feed 只应约束"额外造的形参"
   （即 selective discovery），而 selective 已经回退。保留 2.3 的判据分析作为
   设计依据，代码不保留。

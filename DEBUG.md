@@ -2,18 +2,18 @@
 
 这个文件只记录当前这台机器上跑 Bench2 真实项目的常用方式。
 
-## 0. 迭代指标：用 Demand 源头追踪替代“寄存器读数量”
+## 0. 迭代指标：用活跃性源头追踪替代“寄存器读数量”
 
 不要拿最终 IR 的**寄存器读数量**当优化目标：
 
 - 单个虚假根源经调用图透传会放大出成百上千条寄存器读，总量对单点修复不敏感；
 - 修对语义时（例如 `stack-pad-slot` 删掉虚假补位 `pop` 之后），原本被假定义遮住的缺口会暴露出来，寄存器读数量反而会临时上升。
 
-日常迭代应以 `register-elimination` 在 Demand 定点结束后输出的 **Demand 源头追踪结果**（`Native register demand:`，带 `--register-ssa-summary` 打印）为准。它会做单寄存器后向归因，覆盖 `caller -> callee` 的 `ExitDemand`、`callee(ReadEntry) -> caller` 的反向传播以及调用环/自递归：
+日常迭代应以 `register-elimination` 在活跃性定点结束后输出的 **活跃性源头追踪结果**（`Native register liveness:`，带 `--register-ssa-summary` 打印）为准。它会做单寄存器后向归因，覆盖 `caller -> callee` 的 `LiveOut`、`callee(MayUseEntry) -> caller` 的反向传播以及调用环/自递归：
 
 ```text
-Native register demand: R10 nodes=448 edges=1149 sources=3 sinks=93 pass_through=352
-  warning: 352/448 functions forward a R10 demand without originating it; the demand is
+Native register liveness: R10 nodes=448 edges=1149 sources=3 sinks=93 pass_through=352
+  warning: 352/448 functions forward a R10 liveness without originating it; the liveness is
   pass-through, not a real value need. Fix the source(s) first instead of chasing the chain.
   sources: FUN_340d90(local_read,reach=428) FUN_1156e0(local_read,reach=373) FUN_1d52d0(local_read,reach=71)
   pass_through_examples: ...
@@ -21,20 +21,20 @@ Native register demand: R10 nodes=448 edges=1149 sources=3 sinks=93 pass_through
 
 重点盯非 ABI 返回寄存器（`R10`/`R11`/`CF`/`ZF`/`R8`/`R9`/`RCX`/`RDX`/`RSI`/`RDI` 等）的三组数：
 
-1. **`sources` 数量**：真正本地产生 Demand 的独立根源（按 `local_read` / `external_arg` / `abi_root` 归因），修掉 1 个根源就实打实减 1；
-2. **`pass_through` 数量**：不产生本地 Demand、只转发 Demand 的透传函数数（与 `sources` 互斥），衡量虚假 Demand 的扩散规模；
-3. **Top source 的 `reach`**：该源头在 Demand 流向图上的影响半径，按 `reach` 从大到小排定排查优先级；同时检查 `unexplained_sources` 必须为空（若出现说明追踪本身有漏）。
+1. **`sources` 数量**：真正本地产生活跃性的独立根源（按 `local_read` / `external_arg` / `abi_root` 归因），修掉 1 个根源就实打实减 1；
+2. **`pass_through` 数量**：不产生本地活跃位、只转发活跃性的透传函数数（与 `sources` 互斥），衡量虚假活跃性的扩散规模；
+3. **Top source 的 `reach`**：该源头在活跃性流向图上的影响半径，按 `reach` 从大到小排定排查优先级；同时检查 `unexplained_sources` 必须为空（若出现说明追踪本身有漏）。
 
 常用定位命令：
 
-- **只跑 summary 看 Demand 源头**（在快照上给 `register-elimination` 配 `"rewrite": false`，跳过重写阶段，hexx64 从 ~230 s 降到 ~113 s）：
+- **只跑 summary 看活跃性源头**（在快照上给 `register-elimination` 配 `"rewrite": false`，跳过重写阶段，hexx64 从 ~230 s 降到 ~113 s）：
   ```json
   {"schema_version": 1,
    "pipeline": [{"stage": "register-elimination", "options": {"rewrite": false}}]}
   ```
-- **追某个寄存器的逐边/逐块 Demand 细节**：
+- **追某个寄存器的逐边/逐块活跃性细节**：
   ```bash
-  NOTDEC_TRACE_DEMAND=R10 build/bin/notdec-native-llvm ... 2> trace.err
+  NOTDEC_TRACE_LIVENESS=R10 build/bin/notdec-native-llvm ... 2> trace.err
   ```
 - **在最终 `.ll` 上按需抽查单条残留寄存器读的消费链**（只做定位辅助，不拿总数当目标）：
   ```bash
@@ -172,7 +172,7 @@ build/bin/notdec-native-llvm /tmp/snap/000-instcombine-after.bc \
 | 跑法 | 耗时 | 用在哪 |
 |---|---:|---|
 | 单 stage | **7 s** | 判据、命中率、形状 |
-| 快照 + `register-elimination` | **230 s** | 看 summary / Demand |
+| 快照 + `register-elimination` | **230 s** | 看 summary / 活跃性 |
 | 快照 + 完整 pipeline | 245 s | 看最终 IR、`--register-read-audit` |
 | binary + 完整 pipeline | ~500 s | bench、fortune、提交前 |
 

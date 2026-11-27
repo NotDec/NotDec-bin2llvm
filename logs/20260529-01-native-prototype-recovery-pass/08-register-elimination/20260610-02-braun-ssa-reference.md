@@ -6,7 +6,7 @@
 
 ## 结论
 
-当前 `NativeRegisterSSA` 的思路接近 Braun et al. 的 lazy/on-demand SSA，但实现缺了完整的 `incomplete phi` / `sealed block` 收尾机制。
+当前 `NativeRegisterSSA` 的思路接近 Braun et al. 的 lazy/on-活跃性 SSA，但实现缺了完整的 `incomplete phi` / `sealed block` 收尾机制。
 
 可作为代码参考的实现：
 

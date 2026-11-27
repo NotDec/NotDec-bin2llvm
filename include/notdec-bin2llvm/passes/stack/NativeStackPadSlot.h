@@ -22,7 +22,7 @@ namespace notdec::bin2llvm {
 // 编译器把这个 8 字节写成 `push %rxx` 时，lifter 会把它落成一次寄存器读 + 一次栈槽
 // store；回收侧的 `pop %rxx` 又会落成一次栈槽 load + 一次寄存器写。这些访问没有语义，
 // 却会被 register summary 当成真实的数据流（store 是 sink，load 是入口依赖的来源），
-// 从而把同一个 8 字节槽上的寄存器 Demand 沿着调用链传播出去。
+// 从而把同一个 8 字节槽上的寄存器 活跃性沿着调用链传播出去。
 //
 // 这个 pass 在 NativeStackFrameRewrite 之前把它们还原成纯 SP 算术：
 //

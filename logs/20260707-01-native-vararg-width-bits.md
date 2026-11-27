@@ -1,4 +1,4 @@
-# Native vararg tail width demand cleanup
+# Native vararg tail width 活跃性 cleanup
 
 ## 背景
 
@@ -12,7 +12,7 @@ fortune 里 `FUN_4750` 调 `open` 时，`open` 已知是 vararg，固定参数�
 - `lib/passes/summary/NativeRegisterSummary.cpp:120` 在 `AbiFacts` 里保留 ABI 输入顺序，用于判断哪些寄存器属于 vararg tail。
 - `lib/passes/summary/NativeRegisterSummary.cpp:657` 和 `:664` 改成从默认外部原型表判断 vararg 以及 fixed arg 数量。
 - `lib/passes/summary/NativeRegisterSummary.cpp:681` 记录输入寄存器顺序。
-- `lib/passes/summary/NativeRegisterSummary.cpp:1504` 对已知 vararg 外部调用，fixed 参数保留 ABI mask，超过 fixed 的 tail 参数只按低 32 位加 demand，避免误拉高 32 位入口值。
+- `lib/passes/summary/NativeRegisterSummary.cpp:1504` 对已知 vararg 外部调用，fixed 参数保留 ABI mask，超过 fixed 的 tail 参数只按低 32 位加活跃性，避免误拉高 32 位入口值。
 - `lib/passes/summary/NativeRegisterSummarySSA.cpp:147` 在 call-arg binding 里记录实际 value type。
 - `lib/passes/summary/NativeRegisterSummarySSA.cpp:4397` 对 vararg tail 参数读低 32 位，不再默认按完整 i64 读取。
 - `lib/passes/summary/NativeRegisterSummarySSA.cpp:5554` 重写 vararg 调用时只追加类型仍匹配的 tail 参数，避免 localize 后重新混入不匹配的整寄存器值。
@@ -72,10 +72,9 @@ vararg 函数类型，但 native 签名重写时不应该把所有 ABI 输入寄
 - `lib/passes/summary/NativeRegisterSummarySSA.cpp:4395` 在 call-arg binding 阶段限制
   bounded vararg 的最大实参数。
 
-实现时试过把 `MaxArgs` 也接进 `NativeRegisterSummary` 的 backward demand，但 fortune 会回退：
-`FUN_3470` 里重新残留 `@R14` 和 `!notdec.register.summary_ssa`。原因是 bottom-up demand
-仍需要完整看见调用前后的寄存器数据流，过早按外部实参数剪掉 ABI 输入会破坏后面的 SSA
-重写清理。所以最终只在签名/实参重写阶段使用 `MaxArgs`，不改 summary demand。
+实现时试过把 `MaxArgs` 也接进 `NativeRegisterSummary` 的 backward 活跃性，但 fortune 会回退：
+`FUN_3470` 里重新残留 `@R14` 和 `!notdec.register.summary_ssa`。原因是 bottom-up 活跃性仍需要完整看见调用前后的寄存器数据流，过早按外部实参数剪掉 ABI 输入会破坏后面的 SSA
+重写清理。所以最终只在签名/实参重写阶段使用 `MaxArgs`，不改 summary 活跃性。
 
 补充验证：
 

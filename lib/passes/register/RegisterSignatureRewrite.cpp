@@ -31,9 +31,9 @@ void addFunctionSummary(NativeRegisterEliminationSummary &total,
   total.StackFrameAllocaLoadsRemoved += fn.StackFrameAllocaLoadsRemoved;
   total.StackFrameAllocaStoresRemoved += fn.StackFrameAllocaStoresRemoved;
   total.StackFrameAllocasRemoved += fn.StackFrameAllocasRemoved;
-  total.PartialDemandCandidates += fn.PartialDemandCandidates;
-  total.PartialDemandMatched += fn.PartialDemandMatched;
-  total.PartialDemandRejected += fn.PartialDemandRejected;
+  total.ZeroDemandedCandidates += fn.ZeroDemandedCandidates;
+  total.ZeroDemandedMatched += fn.ZeroDemandedMatched;
+  total.ZeroDemandedRejected += fn.ZeroDemandedRejected;
   total.RangeRegistersPlanned += fn.RangeRegistersPlanned;
   total.RangeSegmentsPlanned += fn.RangeSegmentsPlanned;
   total.RangeReadEvents += fn.RangeReadEvents;

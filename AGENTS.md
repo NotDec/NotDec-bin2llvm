@@ -11,10 +11,12 @@
 
 ### 术语
 
-- 术语表 `Terms.md` 只登记已经讨论一致的术语（当前：寄存器读、seed→initialize、寄存器 Demand 用英文）；未登记的概念必须先定义或先讨论。
+- 术语表 `Terms.md` 只登记已经讨论一致的术语（当前：寄存器读、seed→initialize、寄存器活跃性、效应事实、demanded bits）；未登记的概念必须先定义或先讨论。
 - 不使用“裸读”，统一说“寄存器读”。
-- 寄存器 Demand 分析里不写中文“需求”，统一用 `Demand`（`ExitDemand`、`EntryDemand`、`Demand 定点`）。
-- 原来的 `seed` 标识符统一改 `initialize...`；中文说“Demand 分析初始值”/“初始观察值”，不设总称。
+- 寄存器层统一用活跃性（liveness）词汇：`LiveIn`/`LiveOut`/活跃性定点；中文不写“需求”，也不写 `Demand`。
+- 效应事实用 `MayBeEntry`（入口定值可能到达出口）、`MayBeDefined`（may-def）、`MayUseEntry`（向上暴露使用）；不再用 `MayEntry`/`MayNonEntry`/`ReadEntry`。
+- 值层说“被观察位 / demanded bits”；接口裁剪说“使用闭包（useful closure）”，不叫 demand 闭包。
+- 原来的 `seed` 标识符统一改 `initialize...`；中文说“活跃性分析初始值”/“初始观察值”，不设总称。
 - 未登记的术语/概念，首次出现必须用一句话精确定义，或先讨论定下来；不得自造术语或混用同义词。
 
 ### 技术细节

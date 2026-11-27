@@ -65,18 +65,18 @@ void printNativeRegisterSummary(const NativeRegisterSummary &summary,
      << " noreturn=" << summary.NoReturnFunctions
      << " loads=" << summary.LoadsSeen << " stores=" << summary.StoresSeen
      << " calls=" << summary.CallsSeen
-     << " read_entry=" << summary.ReadEntryRegisters
+     << " may_use_entry=" << summary.MayUseEntryRegisters
      << " modified=" << summary.ModifiedRegisters
      << " preserved=" << summary.PreservedRegisters
-     << " demanded_returns=" << summary.DemandedReturns << "\n";
+     << " live_returns=" << summary.LiveReturns << "\n";
   for (const NativeRegisterSummaryFunction &function : summary.Functions) {
     os << "  " << function.FunctionName << ": loads=" << function.LoadsSeen
        << " stores=" << function.StoresSeen << " calls=" << function.CallsSeen
        << " noreturn=" << (function.NoReturn ? "true" : "false")
-       << " read_entry=" << function.ReadEntryRegisters
+       << " may_use_entry=" << function.MayUseEntryRegisters
        << " modified=" << function.ModifiedRegisters
        << " preserved=" << function.PreservedRegisters
-       << " demanded_returns=" << function.DemandedReturns << "\n";
+       << " live_returns=" << function.LiveReturns << "\n";
   }
 }
 

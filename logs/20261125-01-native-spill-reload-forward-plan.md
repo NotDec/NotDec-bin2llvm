@@ -68,7 +68,7 @@ store %T, @REG        ->  store V, @REG
 - post-call 的 `partial_read @R9` / `load @R9` 消失；
 - `store V, @REG` 的 origin 由 V 决定：如果 V 是入口 R9，就是 Entry；如果是本地
   值，就是 Local；如果是上一次调用结果，就是对应来源。这样 summary 的
-  `MayNonEntry`/`ExitDemand` 不会再凭空造 R9 返回槽；
+  `MayBeDefined`/`LiveOut` 不会再凭空造 R9 返回槽；
 - save 点的 `load @R9` 仍可能保留，但它是 **调用前** 的读，由现有 entry/param/
   返回槽逻辑处理，不再是 caller-saved post-state。
 
@@ -132,7 +132,7 @@ store %T, @REG        ->  store V, @REG
 - restore 可能是条件路径、可能 reload 到**不同寄存器**（spill slot 是值，不是寄存
   器）；marker 会把这些情况判错。
 - 没有 call 的 spill/reload（纯寄存器压力）覆盖不到。
-- 不会消除 IR 里的 stack 往返；`MayNonEntry`/`ExitDemand`/返回槽仍可能错，需要再
+- 不会消除 IR 里的 stack 往返；`MayBeDefined`/`LiveOut`/返回槽仍可能错，需要再
   加 exit 侧特判。
 - metadata 是假设，后续 CFG 变换/内联/复制 call 后可能失效。
 
@@ -148,8 +148,8 @@ store %T, @REG        ->  store V, @REG
 - 修 provenance：store back 到 @REG 的值来源变成 V，而不是 Local/CallClobber。
 
 补充：store back 的 origin 是 Entry 时，summary 的 store 处理不能只
-`writeRegister`（会把 MayNonEntry 置 true），应走 `restoreRegister`/恢复
-`MayEntry` 的路径，否则 R9 的返回槽仍可能被建出来。这是一个小的 store-handler
+`writeRegister`（会把 MayBeDefined 置 true），应走 `restoreRegister`/恢复
+`MayBeEntry` 的路径，否则 R9 的返回槽仍可能被建出来。这是一个小的 store-handler
 修改，不需要扩展 `StackSlots`。
 
 结论：主方案用 IR forwarding；call 标记最多作为诊断 metadata，不作为 source of
@@ -194,9 +194,9 @@ truth。
 - `bb_16bfae` 的 `%R9.range_summary_ssa315` phi 一方面来自 entry R9，另一方面来自
   `bb_16c220` 的 `%R9.call_read2699/2698`（另一个 `qvector_reserve` 调用后的
   R9，无 save/restore）。
-- 该 clobber/return 值进入 R9 返回槽，调用者再读 R9，形成 `ExitDemand`。
-- 这说明返回槽判据仍需要“出口值是否有定义”的 provenance：`MayNonEntry &&
-  ExitDemand` 会把纯 CallClobber 的位也建返回槽。这是下一步，不应由 spill
+- 该 clobber/return 值进入 R9 返回槽，调用者再读 R9，形成 `LiveOut`。
+- 这说明返回槽判据仍需要“出口值是否有定义”的 provenance：`MayBeDefined &&
+  LiveOut` 会把纯 CallClobber 的位也建返回槽。这是下一步，不应由 spill
   forward 单独解决。
 
 ## 后续

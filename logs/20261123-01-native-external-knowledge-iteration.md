@@ -28,7 +28,7 @@
    nop 填充，`--all-confirmed` 按 ddisasm 的 confirmed 集合照样 lift。section 判据只能
    看**跳转目标**的 section，函数自己的 section 不够。
 2. **noreturn 必须在 final summary 之前闭合**：只给外部函数加 noreturn 会让
-   “noreturn 包装函数”（如 `FUN_2e4e70` 末尾 `__cxa_throw`）的调用者先被 demand 要求
+   “noreturn 包装函数”（如 `FUN_2e4e70` 末尾 `__cxa_throw`）的调用者先被活跃性要求
    返回值、随后代码被截断，返回槽无处取值 → 反而 +72 个 unknown（338 → 410）。
    把 `truncateKnownNoReturnCalls` 放在 base summary 之后、final summary 之前反复到
    不动点（结构判据：函数体里没有可达的 `ret`）后，同一个改动从 +72 变成 −92。

@@ -23,7 +23,7 @@ ST0 unknown，一条在 FUN_81d0、一条在 stats_mean。本轮先确认它们�
   `store v -> @ST0; store 旧 ST0 -> @ST1; call @notdec.x87.push(旧 ST1)`；窗口搬移读来自
   `readX87ST(1, true)`（`load i80, ptr @ST1` + bitcast，带 `notdec.x87.window.shift` 标记或
   由 use 形态识别）。
-- summary 侧 `registerLoad()` 默认把窗口搬移读当内部搬移跳过（不产生 demand）；range 重写
+- summary 侧 `registerLoad()` 默认把窗口搬移读当内部搬移跳过（不产生活跃性）；range 重写
   侧此前也跟着跳过，于是这类 load 一律保持成读 global。
 
 ## 先回答：这两条 unknown 是被有意义地使用吗
@@ -68,7 +68,7 @@ summary 把窗口内的 `store ... -> @ST1` 收进 range 状态后不再写 glob
 - 方案 B（采纳）：只认“本块里前面刚写过”的值——`transferRangeBlockUntil` + `currentSegment`
   单条完整 range，同类型才替换；拿不到就保持原样。搬移读总是紧跟在写之后，这个范围覆盖了
   FUN_81d0 / stats_mean / FUN_88c0 / main 的实际形态，且不触发 entry/phi 解析。
-- 不动：`registerLoad()` 默认语义（搬移读仍然不产生 demand）、`NativeRegisterSummary` 需求
+- 不动：`registerLoad()` 默认语义（搬移读仍然不产生活跃性）、`NativeRegisterSummary` 需求
   分析、x87 库（push/pop/peek/poke）语义。
 
 ## 实现
@@ -155,7 +155,7 @@ wrk 整体 `load x86_fp80, ptr @ST1` 39 → 30（少 9 条读 global 的搬移�
 
 - ~~跨块搬移读仍读 global~~：本块版（commit `7bdf6e4`）的这条缺口已在下面“补全”一节修掉
   （用户选定完整语义）：FUN_7300 第 3 次 push 现在拿到第一次 `fld` 的值 A。
-- 没有改 `registerLoad()` 的默认行为，没有动 x87 库语义：搬移读依然不产生 demand。
+- 没有改 `registerLoad()` 的默认行为，没有动 x87 库语义：搬移读依然不产生活跃性。
 - 没有引入 poison/undef 表示死槽（沿用项目“unknown 用不透明调用”的约定）。
 
 ## 补全：跨块搬移读也走 range 解析（2026-09-17，用户选定“完整语义”）

@@ -23,10 +23,10 @@ bin2llvm 的 register summary + SummarySSA 链路在 wrk 上留了两个问题�
 ## 讨论过程与思路历程
 
 1. 先定位两个问题的根因：`sqrtl` arity=0（栈参不可见）和 ST0 外部返回链断裂。
-2. 提出两个修法：方案 A（long double libm 函数族进已知原型表 + LongDouble 类型）与方案 B（未知外部推断推广到栈证据）。同时提出"浮点 ABI 输出按 RAX 同等待遇"的三处小改（callEffect/callRangeValue/addDemandedExternalReturns）。
+2. 提出两个修法：方案 A（long double libm 函数族进已知原型表 + LongDouble 类型）与方案 B（未知外部推断推广到栈证据）。同时提出"浮点 ABI 输出按 RAX 同等待遇"的三处小改（callEffect/callRangeValue/addLiveExternalReturns）。
 3. 用户追问 callEffect 的 return/clobber 区分发生在哪一遍、RAX 是怎么处理的、第一遍为什么区分、以及"本质都是被改动过的寄存器，是否交由后续参数推理阶段判断"。
 4. 讨论确认：clobber 占位参与 phi 不会传播假值（占位语义就是显式未知）；phi 层面本来就对缺失分支填 unknown，真正"整体放弃"发生在返回绑定的 `mayDependOnSummaryClobberValue` 判死，这是信息损失最大的点。
-5. 收敛到最终方向：**返回信息唯一来源是签名（`shape.Returns`）**。第一遍 SSA 构建只产"调用后状态"占位 + "ABI 输出寄存器被读"证据，不产生任何返回结论；未知外部返回槽由 `addDemandedExternalReturns` 基于读证据补进签名；重写后清理遍查签名，命中返回槽就 `extractReturnRange` 填真实值，否则保持 unknown。
+5. 收敛到最终方向：**返回信息唯一来源是签名（`shape.Returns`）**。第一遍 SSA 构建只产"调用后状态"占位 + "ABI 输出寄存器被读"证据，不产生任何返回结论；未知外部返回槽由 `addLiveExternalReturns` 基于读证据补进签名；重写后清理遍查签名，命中返回槽就 `extractReturnRange` 填真实值，否则保持 unknown。
 6. 落地路径：返回绑定值（phi/占位）跨函数重写存活不了（`localizeReturnValue` 会把旧函数指令替换成 unknown），因此返回绑定收集从第一遍移到重写后的清理遍，重写时 ret 先建 unknown，清理遍再按最终链值更新。
 
 ## 目标
@@ -38,9 +38,9 @@ bin2llvm 的 register summary + SummarySSA 链路在 wrk 上留了两个问题�
 
 ## 技术路线（模块级）
 
-1. `callEffect` 第一遍分支去掉 `ReturnValue` 产生（外部声明的 `signatureReturnUsesUnit`/整型 ABI 输出默认、内部函数的 `ExitDemand` 分支都不再产生返回结论），只留 Preserve / Clobber / Unknown；清理遍分支保留（按 shape 判断，供 `extractReturnRange`）。
+1. `callEffect` 第一遍分支去掉 `ReturnValue` 产生（外部声明的 `signatureReturnUsesUnit`/整型 ABI 输出默认、内部函数的 `LiveOut` 分支都不再产生返回结论），只留 Preserve / Clobber / Unknown；清理遍分支保留（按 shape 判断，供 `extractReturnRange`）。
 2. `transferRangeInstruction` / `callRangeValue` 去掉 `kind`（return/clobber）参数：第一遍统一生成 clobber 占位；`ReturnHelpers` 改语义为"调用点后 ABI 输出寄存器被读"的证据（内部函数/已知外部签名已定，不受影响）。
-3. `addDemandedExternalReturns`：基于读证据给未知外部补返回槽，浮点输出（XMM0/ST0）补 `double`/`x86_fp80` 返回槽；已知外部仍受原型 + `MaxReturnRegisters` 约束。
+3. `addLiveExternalReturns`：基于读证据给未知外部补返回槽，浮点输出（XMM0/ST0）补 `double`/`x86_fp80` 返回槽；已知外部仍受原型 + `MaxReturnRegisters` 约束。
 4. 返回绑定移到重写后：第一遍不再收集（删 `collectFunctionReturnValues` 调用），重写时 ret 建 unknown，清理遍（`PostSignatureCleanup`）重新读槽位链值（此时已过重写，命中 `extractReturnRange`）并更新 ret operand。
 5. 删除/放宽返回绑定的 `mayDependOnSummaryClobberValue` 整体判死（该函数保留，供参数 binding 的前缀保守用）。
 
@@ -70,7 +70,7 @@ bin2llvm 的 register summary + SummarySSA 链路在 wrk 上留了两个问题�
 
 计划第 3 步"基于读证据补返回槽"落地时发现：第一遍 `callRangeValue` 对**每个** ABI 输出寄存器都生成"调用后状态"占位并记 RangeReturnHelpers，所以"读证据"天然恒真——`round`（RAX+RDX+ST0+ZMM0/ZMM1 全被"读出"）和 `sqrtl`（RAX+ZMM0/ZMM1+ST0）被多推返回槽，重写成 `{ i64, i64, x86_fp80 } @round(double)`、`{ i64, double, double, x86_fp80 } @sqrtl()`。
 
-修正为保守约束（`addDemandedExternalReturns`）：
+修正为保守约束（`addLiveExternalReturns`）：
 
 1. 区分可信返回形状：arity 推断产物 `MaxReturnRegisters = UINT_MAX` 不算可信，和完全未知外部走同一套保守规则；内置/JSON 原型才按 `MaxReturnRegisters` 上限补槽。
 2. 读证据收紧为"占位被实际读取（`use_empty()` 为假）"，死值不算。
@@ -81,7 +81,7 @@ bin2llvm 的 register summary + SummarySSA 链路在 wrk 上留了两个问题�
 ### 修改的文件与函数
 
 - `lib/passes/summary/NativeRegisterSummarySSA.cpp`：
-  - `addDemandedExternalReturns`（2535 行起）：重写未知外部返回槽选择逻辑（上述保守约束）；`hasAnyRangeHelper`/`hasLiveReadEvidence` 两个证据 lambda；`trustedReturns` 区分可信原型；删除 `getenv("NRSSA_DEBUG_RET")` 调试块和 `rangeReturnHelpersUseRegister`。
+  - `addLiveExternalReturns`（2535 行起）：重写未知外部返回槽选择逻辑（上述保守约束）；`hasAnyRangeHelper`/`hasLiveReadEvidence` 两个证据 lambda；`trustedReturns` 区分可信原型；删除 `getenv("NRSSA_DEBUG_RET")` 调试块和 `rangeReturnHelpersUseRegister`。
   - `floatReturnSlotForUnit`（1737 行）：新增，按浮点输出槽位宽生成 `double`/`x86_fp80` 返回槽。
   - `isLikelyNonReturnIntegerAbiOutput`（1710 行）：保留恢复，RDX 排除只在未知外部整型循环里用。
   - `callRangeValue`（6414 行）：去掉 `kind` 参数，占位统一 `clobber`；记录 ABI 输出寄存器 RangeReturnHelpers 作为证据。
@@ -111,6 +111,6 @@ llvm-22.1.0.obj/bin/opt -passes=verify /tmp/wrk-fix2.bc -o /dev/null   # VERIFY-
 ### 评分与后续
 
 - 实现效果：外部浮点/整型返回和 RAX 同待遇的目标达成，`sqrtl`/`stats_stdev` 返回链恢复，wrk warning 净减 104 条且不再有 ST0 噪音。
-- 复杂度：`addDemandedExternalReturns` 按"可信原型 / 未知外部"分两条路径，证据分"旧返回类型 / 读证据"两类，规则集中在单个函数内，可读性尚可；代价是规则里带了一点 SysV 特化（RDX 排除、XMM0 优先 ST0 次之）。
+- 复杂度：`addLiveExternalReturns` 按"可信原型 / 未知外部"分两条路径，证据分"旧返回类型 / 读证据"两类，规则集中在单个函数内，可读性尚可；代价是规则里带了一点 SysV 特化（RDX 排除、XMM0 优先 ST0 次之）。
 - 维护成本：后续加已知原型（如把 `round`/`sqrtl` 直接写进原型表）会走可信路径，不受这套启发式影响；未知外部启发式的边界（如"调用后同时读 XMM0 和 ST0 的 long double 函数"会误选 XMM0）已记录在函数注释里。
 - 更好的方案：对未知外部做"后向数据流：调用后被读的寄存器值是否到达本函数 ret"再定返回槽，比当前"有 use 就算证据"更准，但需要跨函数重写前跑一遍数据流，改动面大，押后。

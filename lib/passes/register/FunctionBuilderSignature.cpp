@@ -128,18 +128,18 @@ bool FunctionBuilder::rangeMayComeFromEntry(const RegisterRangeKey &range) const
       return true;
     }
     // 按 bit 判断：range 覆盖的位里，只要还有位可能仍是入口值，该 range
-    // 就可能来自入口。被本函数覆盖过的位（MayEntry=0）不再误当入口。
-    const llvm::APInt &mayEntry = regIt->second.MayEntryMask;
-    if (mayEntry.getBitWidth() == 0) {
-      return regIt->second.MayEntry;
+    // 就可能来自入口。被本函数覆盖过的位（MayBeEntry=0）不再误当入口。
+    const llvm::APInt &mayBeEntry = regIt->second.MayBeEntryMask;
+    if (mayBeEntry.getBitWidth() == 0) {
+      return regIt->second.MayBeEntry;
     }
-    if (range.BitOffset >= mayEntry.getBitWidth()) {
+    if (range.BitOffset >= mayBeEntry.getBitWidth()) {
       return false;
     }
     uint64_t bits = std::min<uint64_t>(
-        range.BitWidth, mayEntry.getBitWidth() - range.BitOffset);
+        range.BitWidth, mayBeEntry.getBitWidth() - range.BitOffset);
     return bits != 0 &&
-           !mayEntry.extractBits(bits, range.BitOffset).isZero();
+           !mayBeEntry.extractBits(bits, range.BitOffset).isZero();
   }
 
 llvm::Value *FunctionBuilder::entryRangeInput(llvm::BasicBlock &block,
@@ -242,7 +242,7 @@ CallRegisterEffect FunctionBuilder::callEffect(const llvm::CallBase &call,
       return CallRegisterEffect::Clobber;
     }
     // ABI unaffected（callee-saved）寄存器由 ABI 保证原样保留，优先于 callee 的
-    // summary 事实：callee 的 may_non_entry 只说明它内部改过（例如把 RBP 当帧
+    // summary 事实：callee 的 MayBeDefined 只说明它内部改过（例如把 RBP 当帧
     // 指针用、再从事先存好的槽里恢复），不能当成调用后的新值，否则调用方会为
     // 一次普通调用凭空造出 RBP/RBX 的 unknown（memcached FUN_16bb0 就是这种）。
     if (callPreservesRegisterByAbi(unit)) {
@@ -264,14 +264,14 @@ CallRegisterEffect FunctionBuilder::callEffect(const llvm::CallBase &call,
       if (regIt != fnIt->second.Registers.end()) {
         fact = regIt->second;
       }
-      if (!fact.MayNonEntry) {
+      if (!fact.MayBeDefined) {
         return CallRegisterEffect::Preserve;
       }
-      // 第一遍不再区分 return：ExitDemand 是"函数确实返回这个寄存器"的
+      // 第一遍不再区分 return：LiveOut 是"函数确实返回这个寄存器"的
       // summary 事实，但调用点只需要知道"被改动"，该寄存器是否返回由
       // 签名（shape.Returns）在重写后按需解析。见
       // logs/20260805-12-native-unify-call-return-plan.md。
-      if (!fact.MayEntry) {
+      if (!fact.MayBeEntry) {
         return CallRegisterEffect::Clobber;
       }
       return CallRegisterEffect::Unknown;
@@ -295,7 +295,7 @@ bool FunctionBuilder::callReadsRegister(const llvm::CallBase &call,
         return Abi.Inputs.count(unit.Name) != 0;
       }
       auto regIt = fnIt->second.Registers.find(unit.Name);
-      return regIt != fnIt->second.Registers.end() && regIt->second.ReadEntry;
+      return regIt != fnIt->second.Registers.end() && regIt->second.MayUseEntry;
     }
     if (callee == nullptr) {
       return Abi.Inputs.count(unit.Name) != 0;
@@ -481,7 +481,7 @@ void FunctionBuilder::appendAbiVarArgSlots(std::vector<NativeSignatureSlot> &slo
         continue;
       }
       unsigned bits = unit->Global->getValueType()->getScalarSizeInBits();
-      std::optional<NativeSignatureSlot> slot = floatSlotForDemand(
+      std::optional<NativeSignatureSlot> slot = floatSlotForLiveMask(
           Function.getContext(), regSlot, Units,
           bits == 0 ? llvm::APInt() : llvm::APInt::getAllOnes(bits));
       if (slot.has_value()) {
@@ -1117,7 +1117,7 @@ struct AbiUndefinedReturnInfo {
 };
 
 // 只有"没有函数体的 callee"才有 ABI 未定义的位：内部 callee 的返回槽是我们按
-// Demand 自己建的，缺位属于建模缺口，必须继续算 unknown（见 logs/20261119-02）。
+// 活跃性自己建的，缺位属于建模缺口，必须继续算 unknown（见 logs/20261119-02）。
 //
 // SysV x86-64 的浮点返回只有低 32/64 位有意义（float/double）；高半在二进制里
 // 是调用前残留的位，没有任何约定。当前只在"请求位段整个落在窄浮点返回槽之上"
@@ -1243,7 +1243,7 @@ llvm::Value *FunctionBuilder::callRangeValue(llvm::CallBase &call,
                            static_cast<uint32_t>(range.BitWidth)});
     ++Summary.CallClobberValues;
     // 调用点后 ABI 输出寄存器被读的证据：返回槽唯一由签名决定，
-    // addDemandedExternalReturns 用这份证据给未知外部补返回槽，
+    // addLiveExternalReturns 用这份证据给未知外部补返回槽，
     // 重写时按 shape 解析成真实返回值或 unknown。
     if (isIntegerAbiOutput(Abi, unit->Name) ||
         isFloatAbiOutputUnit(Abi, unit->Name)) {
@@ -1300,17 +1300,17 @@ bool FunctionBuilder::calleeNeverWritesRange(const llvm::CallBase &call,
       return false;
     }
     const SummaryRegisterFact &fact = regIt->second;
-    // MayNonEntry=false（或 mask 为空）表示这个 unit 一位都没被 callee
+    // MayBeDefined=false（或 mask 为空）表示这个 unit 一位都没被 callee
     // 写过：出口值就是调用者的 pre-call 值，整段都该保留，不能因为
     // mask 的 APInt 宽度是 0 就退化成"无法证明"。
-    if (!fact.MayNonEntry || fact.MayNonEntryMask.getBitWidth() == 0) {
+    if (!fact.MayBeDefined || fact.MayBeDefinedMask.getBitWidth() == 0) {
       return true;
     }
     unsigned width = registerBitWidth(*unit);
     if (width == 0) {
       return false;
     }
-    llvm::APInt mask = fact.MayNonEntryMask.zextOrTrunc(width);
+    llvm::APInt mask = fact.MayBeDefinedMask.zextOrTrunc(width);
     if (range.BitOffset + range.BitWidth > width) {
       return false;
     }

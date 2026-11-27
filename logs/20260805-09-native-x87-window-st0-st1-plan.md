@@ -17,7 +17,7 @@
 - 是"ret 前模式匹配"的启发式，不走 register summary 的静态分析，和其他寄存器（RAX/XMM）的参数/返回值推理不一致。
 - 函数只要体内有 x87 intrinsic 且某条返回路径最后是 x87 指令就会被判定，容易误报/漏报。
 
-本轮改为：**ST0/ST1 建成真正的 LLVM 寄存器全局（i80），窗口内的操作直接展开成 LLVM 指令；ST2..ST7 留在库内部状态**，库只保留 4 个衔接 intrinsic。这样 ST0 走完整的 register summary 静态分析：函数尾 `store @ST0` → `ExitDemand` → 返回槽 `x86_fp80`，调用点拿返回值和传参走和 RAX/XMM0 相同的路径。
+本轮改为：**ST0/ST1 建成真正的 LLVM 寄存器全局（i80），窗口内的操作直接展开成 LLVM 指令；ST2..ST7 留在库内部状态**，库只保留 4 个衔接 intrinsic。这样 ST0 走完整的 register summary 静态分析：函数尾 `store @ST0` → `LiveOut` → 返回槽 `x86_fp80`，调用点拿返回值和传参走和 RAX/XMM0 相同的路径。
 
 ## 目标
 
@@ -44,8 +44,8 @@
 2. **summary（`lib/passes/summary/NativeRegisterSummarySSA.cpp`）**：
    - 删除 `functionReturnsX87StackValue` 及其辅助函数（`isX87StackPreservingIntrinsic`、`instructionIsX87StackReturn`、`blockLastComputationIsX87`、`blockIsStackCleanup` 等，先确认无其他引用）。
    - `collectAbiFacts`：手工把 ST0 加进 `FloatOutputsInOrder`/`Outputs`/`InternalReturnRegisters`（cspec 没有 x87 槽，类似 DF 的手工补充）；ST0/ST1 不进 `InternalParamRegisters`，且 `shapeForInternalFunction` 的加参路径显式跳过 ST0/ST1（SysV 不传 x87 参数，入口读 ST0 = unknown）。
-   - `seedAbiReturns`：根函数除 RAX 外也 seed ST0 的 ExitDemand。
-   - `floatTypeForSizeBits`：80 位 → `x86_fp80`，让 `floatSlotForDemand` 产出 f80 返回槽。
+   - `seedAbiReturns`：根函数除 RAX 外也 seed ST0 的 LiveOut。
+   - `floatTypeForSizeBits`：80 位 → `x86_fp80`，让 `floatSlotForLiveMask` 产出 f80 返回槽。
    - 调用点破坏：ST0/ST1 不在 cspec `Unaffected`，通用 clobber 路径自动在调用点写全量 + CallClobber，无需手工。
 3. **测试**：`tests/pcode_to_llvm_test.cpp` 的 x87 用例按窗口模型重写（fild/fstp/fldz/fdivrp st(2)/fsubr st(3)/fcomi 等）；`tests/native_register_summary_ssa_test.cpp` 的 `testX87StackReturnKeepsVoidReturnType` 换成"fldt 形态函数恢复出 `x86_fp80` 返回槽"的正向用例。
 
@@ -71,8 +71,8 @@
 - `lib/PcodeToLLVM.cpp`：`readX87ST(uint32_t, bool windowShift=false)` 给窗口移位读打 `notdec.x87.window.shift` 标记；`x87WindowPush`（读 oldST0/oldST1）、`x87WindowPop`（读 oldST1）、`lowerX87Fxch`（st(1) 交换）传 `windowShift=true`。窗口移位读（push/pop/fxch 的槽位搬移）只转移窗口内部状态，不是对寄存器值的真实消费。
 - `lib/passes/summary/NativeRegisterSummary.cpp`：`registerLoad` 跳过带 `notdec.x87.window.shift` 的 load，并新增 `isX87WindowShiftLoad` 兜底识别（InstCombine 会重写 load 丢 metadata）。识别规则：load 的 global 是 ST0/ST1 且**所有 use**（剥 bitcast 单链）都是 store 到寄存器全局或 `notdec.x87.*` 库调用；任一 use 是内存 store / 浮点运算则不是纯移位（fld %st(0) 与 fstpt 共享同一 load 的缓存复用场景）。
 - `lib/passes/summary/NativeRegisterSummarySSA.cpp`：只保留窗口模型轮次的改动（collectAbiFacts 补 ST0 输出、floatTypeForSizeBits 80 位、addParamForUnit 跳过 ST0/ST1、去掉 functionReturnsX87StackValue）；**没有**在 SSA 阶段跳过窗口移位 load（会导致 readRangeEntry/completeRangePhi 无限递归崩溃，SSA 阶段依赖这些 load 参与 range 流）。
-- `lib/passes/summary/NativeRegisterSummary.cpp`：`seedAbiReturns` **不 seed 根函数 ST0**（计划里写的是 seed，实现时发现 seed 会让 ST0 需求沿调用图反向级联，给只在返回路径被调用点 clobber 的函数误加 x86_fp80 返回槽，fortune i386 大量误报；改为只靠真正读 @ST0 的调用点产生 ExitDemand）。
-- `tests/native_register_summary_ssa_test.cpp`：`testX87StackReturnBecomesX86Fp80ReturnSlot` 改为加一个调用者（根函数）在调用后 `load @ST0` 存内存模拟 fstpt 接住返回值，由调用点提供 ST0 ExitDemand（无调用者的 internal 函数不恢复返回槽是正确的，seed 已去掉）。
+- `lib/passes/summary/NativeRegisterSummary.cpp`：`seedAbiReturns` **不 seed 根函数 ST0**（计划里写的是 seed，实现时发现 seed 会让 ST0 需求沿调用图反向级联，给只在返回路径被调用点 clobber 的函数误加 x86_fp80 返回槽，fortune i386 大量误报；改为只靠真正读 @ST0 的调用点产生 LiveOut）。
+- `tests/native_register_summary_ssa_test.cpp`：`testX87StackReturnBecomesX86Fp80ReturnSlot` 改为加一个调用者（根函数）在调用后 `load @ST0` 存内存模拟 fstpt 接住返回值，由调用点提供 ST0 LiveOut（无调用者的 internal 函数不恢复返回槽是正确的，seed 已去掉）。
 - `tests/pcode_to_llvm_test.cpp`：fildl 窗口 push 用例补断言 `notdec.x87.window.shift` 标记存在。
 - `scripts/native-fortune-i386-regression.sh`：断言从"无 @ST 全局 + fild/fstp intrinsic"更新为"有 @ST0/@ST1、无 @ST2..@ST7、有 notdec.x87.push/pop、warning 里无 ST[2-7]"。
 

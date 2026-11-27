@@ -81,7 +81,7 @@
 | `passes/register/RegisterSummarySupport.cpp` | ~300 |
 | `passes/register/RegisterSummaryCore.cpp` | ~400 |
 | `passes/register/RegisterSummaryFlow.cpp` | ~400 |
-| `passes/register/RegisterSummaryDemand.cpp` | ~380 |
+| `passes/register/RegisterSummaryLiveness.cpp` | ~380 |
 | `passes/register/RegisterSummaryRewrite.cpp` | ~430 |
 | `passes/register/RegisterSummarySignature.cpp` | ~400 |
 
@@ -212,7 +212,7 @@
 | `RegisterSignatureSlots.cpp` | 805 | 签名 slot 与 shape 构造 |
 | `RegisterExternalShapes.cpp` | 1434 | 外部调用形状、变参推断、间接调用证据 |
 | `RegisterSignatureRewrite.cpp` | 1446 | 函数/调用点签名重写辅助 |
-| `FunctionBuilderCore.cpp` | 944 | demand 计算、partial write、metadata |
+| `FunctionBuilderCore.cpp` | 944 | 活跃性计算、partial write、metadata |
 | `FunctionBuilderRanges.cpp` | 1150 | 区间边界、planning、liveness |
 | `FunctionBuilderSsa.cpp` | 830 | 区间 SSA、phi、range transfer |
 | `FunctionBuilderSignature.cpp` | 1351 | 调用点实参、栈槽、返回值 |

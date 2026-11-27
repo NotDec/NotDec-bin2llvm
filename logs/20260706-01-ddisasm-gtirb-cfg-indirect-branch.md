@@ -94,7 +94,7 @@ external/NotDec-bin2llvm/build/bin/notdec-native-llvm \
 
 继续检查 fortune 最新 IR 时发现，真实寄存器全局访问、`summary_return`、`summary_clobber` 都已清零，
 但仍有大量 `!notdec.register.summary_ssa.*` 指令级 metadata。原因是 final cleanup 只清理了
-函数级 metadata 和死全局，没有清理 PHI、entry value、zero-demand 这类指令上的调试标注。
+函数级 metadata 和死全局，没有清理 PHI、entry value、zero-活跃性这类指令上的调试标注。
 
 修改：
 
@@ -102,7 +102,7 @@ external/NotDec-bin2llvm/build/bin/notdec-native-llvm \
   `NativeRegisterFinalCleanupSummary` 增加 `InstructionMetadataCleared` 统计。
 - `lib/passes/summary/NativeRegisterFinalCleanup.cpp:31`：
   增加 `InstructionMetadataKeys`，覆盖 `call_value`、`entry`、`phi`、`range_entry`、`replaced`、
-  `zero_demand_operand`。
+  `zero_demanded_bits`。
 - `lib/passes/summary/NativeRegisterFinalCleanup.cpp:92`：
   增加 `clearInstructionMetadata(...)`，只在函数已经没有寄存器 load/store/helper 残留时清理这些标注。
 - `lib/passes/summary/NativeRegisterFinalCleanup.cpp:159`：

@@ -114,7 +114,7 @@ void FunctionBuilder::addAbiRangeBoundaries() {
     }
   }
 
-void FunctionBuilder::addSummaryDemandRangeBoundaries() {
+void FunctionBuilder::addSummaryLiveOutRangeBoundaries() {
     auto factsIt = SummaryFacts.find(&Function);
     if (factsIt == SummaryFacts.end()) {
       return;
@@ -124,8 +124,8 @@ void FunctionBuilder::addSummaryDemandRangeBoundaries() {
       if (regIt == factsIt->second.Registers.end()) {
         continue;
       }
-      addRangeBoundariesForMask(global, regIt->second.ReadEntryMask);
-      addRangeBoundariesForMask(global, regIt->second.ExitDemandMask);
+      addRangeBoundariesForMask(global, regIt->second.MayUseEntryMask);
+      addRangeBoundariesForMask(global, regIt->second.LiveOutMask);
     }
   }
 
@@ -195,7 +195,7 @@ void FunctionBuilder::planRegisterRanges() {
     }
 
     addAbiRangeBoundaries();
-    addSummaryDemandRangeBoundaries();
+    addSummaryLiveOutRangeBoundaries();
     addCallParamRangeBoundaries();
 
     // Iterate registers in name order, not std::map<GlobalVariable*> order:
@@ -634,7 +634,7 @@ void FunctionBuilder::rewritePartialReads() {
           unitIt->second.Name + ".partial_range", domTree,
           /*allowUnknownSegments=*/true);
       if (value == nullptr || value->getType() != call->getType()) {
-        // 读没解析掉：demand 链会断在这里，写侧这一遍不能按零 demand 下毒。
+        // 读没解析掉：活跃性链会断在这里，写侧这一遍不能按零被观察位下毒。
         UnresolvedReadGlobals.insert(partial->Global);
         continue;
       }
@@ -1150,8 +1150,8 @@ void FunctionBuilder::addExitLiveRegisters(LiveRegisterRanges &live) const {
         continue;
       }
       const SummaryRegisterFact &fact = regIt->second;
-      if (fact.ExitDemand && fact.MayNonEntry) {
-        // 返回Demand 只取"被本函数改过"（MayNonEntry）的位：ExitDemandMask
+      if (fact.LiveOut && fact.MayBeDefined) {
+        // 返回Demand 只取"被本函数改过"（MayBeDefined）的位：LiveOutMask
         // 可能包含写保留位，那些位不是返回值。两个 mask 来自 hex 文本，
         // 前导零丢失会让宽度不一致，统一按寄存器宽度对齐再求交集。
         unsigned width = registerBitWidth(unit);
@@ -1159,8 +1159,8 @@ void FunctionBuilder::addExitLiveRegisters(LiveRegisterRanges &live) const {
           continue;
         }
         llvm::APInt returnedMask =
-            fact.ExitDemandMask.zextOrTrunc(width) &
-            fact.MayNonEntryMask.zextOrTrunc(width);
+            fact.LiveOutMask.zextOrTrunc(width) &
+            fact.MayBeDefinedMask.zextOrTrunc(width);
         if (returnedMask.getBitWidth() != 0 && !returnedMask.isZero()) {
           insertMaskRanges(live, global, returnedMask);
         }

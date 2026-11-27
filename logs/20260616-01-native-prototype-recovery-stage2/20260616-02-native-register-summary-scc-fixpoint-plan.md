@@ -26,9 +26,9 @@
 
 > 第八节开头强调一下，是对每个函数，从所有的caller角度观察call的效果中，真正起作用的有哪些。
 >
-> 每个callsite的感觉不一定要保存，就top-down遍历的过程中，对每个函数的所有caller（callsite）分析就可以了。顶层就按照ABI调用约定来就行。直接根据作为参数的寄存器中，之前bottom up的结果中，使用了entry进来的值的情况来确定真正的参数数量。确定之后就可以top-down一路传播下来。比如说，如果entry恰好有call，则几乎所有的参数寄存器都传递给callee了，此时难以确定到底传了几个参数。根据callee的使用可以分析得到一定存在的参数，根据top-down分析，此时caller的参数数量已经确定了，则不存在的参数（那些调用约定里面可以是参数，但是不一定有参数的地方）一定没有被传递给callee。此时也算是函数的参数数量有个上界和下界的约束，函数的参数数量在这两个之间。这个思路的问题是，顶层如果按照上界的思路（即仅从所有caller的角度黑盒观察目标函数，允许出现那种完全没有被用到的函数）那其实上界就是当做所有寄存器都存了参数，只不过没用上。上界的意义可能不大？（即entryDemand信息）
+> 每个callsite的感觉不一定要保存，就top-down遍历的过程中，对每个函数的所有caller（callsite）分析就可以了。顶层就按照ABI调用约定来就行。直接根据作为参数的寄存器中，之前bottom up的结果中，使用了entry进来的值的情况来确定真正的参数数量。确定之后就可以top-down一路传播下来。比如说，如果entry恰好有call，则几乎所有的参数寄存器都传递给callee了，此时难以确定到底传了几个参数。根据callee的使用可以分析得到一定存在的参数，根据top-down分析，此时caller的参数数量已经确定了，则不存在的参数（那些调用约定里面可以是参数，但是不一定有参数的地方）一定没有被传递给callee。此时也算是函数的参数数量有个上界和下界的约束，函数的参数数量在这两个之间。这个思路的问题是，顶层如果按照上界的思路（即仅从所有caller的角度黑盒观察目标函数，允许出现那种完全没有被用到的函数）那其实上界就是当做所有寄存器都存了参数，只不过没用上。上界的意义可能不大？（即liveIn信息）
 >
-> exitDemand是主要的，分析返回值真正被use的有多少。这个肯定非常有意义，top-down主要计算这个，同时可以顺带根据所有信息综合确定每个函数的参数和返回值情况
+> liveOut是主要的，分析返回值真正被use的有多少。这个肯定非常有意义，top-down主要计算这个，同时可以顺带根据所有信息综合确定每个函数的参数和返回值情况
 
 用户再次补充：
 
@@ -414,7 +414,7 @@ readEntry: bool
 transfer function 仍然是 monotone，worklist 里的 in-state 通过 join 增长；domain 有限，所以仍然收敛。
 保存/恢复这类精化放在 fixpoint 后的 postpass，避免破坏单调迭代。
 
-### 8. Top-down demand analysis
+### 8. Top-down 活跃性 analysis
 
 bottom-up summary 解决“函数本身可能做什么”：
 
@@ -424,36 +424,36 @@ exit mayEntry / mayNonEntry
 callee 对 caller 的 register effect
 ```
 
-top-down demand analysis 解决另一个问题：对每个函数，从它所有 caller 的 call 效果里看，哪些寄存器效果真正起作用。
+top-down 活跃性 analysis 解决另一个问题：对每个函数，从它所有 caller 的 call 效果里看，哪些寄存器效果真正起作用。
 最重要的是返回值：如果某个函数同时修改 `RAX/RDX/RCX`，bottom-up 只能说这些 register 都可能是 non-entry。
 但如果所有 caller 在 call 后只读取 `RAX`，那么 `RAX` 才是强返回值证据，`RDX/RCX` 更像 dead changed register。
 
-因此在 bottom-up SCC fixpoint 收敛后，再加一个 top-down demand analysis。
+因此在 bottom-up SCC fixpoint 收敛后，再加一个 top-down 活跃性 analysis。
 它不修改 `EffectSummary`，只产出第二套结果：
 
 ```text
-DemandSummary = {
-  exitDemand[R]: 函数返回时 R 是否被 caller / 顶层 ABI 观察,
-  entryDemand[R]: 函数入口 R 是否影响被观察结果，第一版只作为辅助信息
+LivenessSummary = {
+  liveOut[R]: 函数返回时 R 是否被 caller / 顶层 ABI 观察,
+  liveIn[R]: 函数入口 R 是否影响被观察结果，第一版只作为辅助信息
 }
 ```
 
 `callsite` 不一定需要保存成长期 metadata。
-top-down 遍历 caller 时，可以临时分析每个 callsite 的 call 前后状态，把结果直接合并到 callee 的 `DemandSummary`。
+top-down 遍历 caller 时，可以临时分析每个 callsite 的 call 前后状态，把结果直接合并到 callee 的 `LivenessSummary`。
 后续如果要调试，再选择性输出 callsite audit。
 
-#### 8.1 Demand 种子
+#### 8.1 活跃性初始值
 
 顶层函数、exported function、外部可调用入口按 ABI 加初始返回值需求：
 
 ```text
-ABI return registers -> exitDemand
+ABI return registers -> liveOut
 ```
 
 第一版可以先只放常规返回寄存器，例如 x86-64 SysV 下的 `RAX`。
-callee-saved register 不是返回值 demand，它是 ABI preservation obligation，仍由 bottom-up preserved 判断处理。
+callee-saved register 不是返回值活跃性，它是 ABI preservation obligation，仍由 bottom-up preserved 判断处理。
 
-top-down 的主收益仍然是 `exitDemand`，也就是确认哪些返回寄存器真的被使用。
+top-down 的主收益仍然是 `liveOut`，也就是确认哪些返回寄存器真的被使用。
 参数第一版不做 top-down 精化，只使用 bottom-up `readEntry` 作为输入参数证据。
 
 #### 8.2 从所有 caller 观察函数效果
@@ -470,8 +470,8 @@ callee exit mayNonEntry[R] = true
 多个 caller、多个 callsite 的结果用 OR 聚合：
 
 ```text
-callee.exitDemand[R] =
-  OR(callsiteDemand(callsite, R) for all direct callsites to callee)
+callee.liveOut[R] =
+  OR(callsiteLive(callsite, R) for all direct callsites to callee)
   OR root/export ABI seed
 ```
 
@@ -480,7 +480,7 @@ callee.exitDemand[R] =
 ```text
 caller 在 call 后读取 R
 callee summary 显示 R 可能是 non-entry
-  -> callsiteDemand(callsite, R) = true
+  -> callsiteLive(callsite, R) = true
 ```
 
 如果 callee 的出口是混合状态：
@@ -492,15 +492,15 @@ mayEntry=true, mayNonEntry=true
 则 call 后对 `R` 的需求要拆成两部分：
 
 ```text
-callee.exitDemand[R] = true
-caller call 前 R 继续 demand
+callee.liveOut[R] = true
+caller call 前 R 继续被需要
 ```
 
 如果某个 changed register 从来没有被 caller 读取，也不是顶层 ABI return register，它就只是 dead changed register，不应作为强返回值证据。
 
-#### 8.3 函数内 backward demand
+#### 8.3 函数内 backward 活跃性
 
-top-down 进入某个函数后，用 `exitDemand` 在函数 CFG 上做 backward analysis。
+top-down 进入某个函数后，用 `liveOut` 在函数 CFG 上做 backward analysis。
 这个阶段仍然只追 register，不引入 stack/memory alias。
 
 普通指令规则：
@@ -516,71 +516,71 @@ top-down 进入某个函数后，用 `exitDemand` 在函数 CFG 上做 backward 
   R 加入 demand_before
 ```
 
-对当前第一版，分支条件读取的 register 应该保守加入 demand。
+对当前第一版，分支条件读取的 register 应该保守加入活跃性。
 一般内存/栈暂不追；后续如果加内存输出，只处理明确的占空间 frame-local 内存，不做全局 alias。
 
 函数入口处可以得到辅助信息：
 
 ```text
-entryDemand[R]
+liveIn[R]
 ```
 
 它表示入口 register `R` 的值可能影响被观察结果。
 但它不是 top-down 第一版的主要产物；参数恢复仍然优先用 bottom-up `readEntry` 判断。
 
-#### 8.4 Call 指令的 demand 传播
+#### 8.4 Call 指令的活跃性传播
 
 call 是 top-down 的核心。
-设 caller 在 call 后 demand `R`：
+设 caller 在 call 后活跃性 `R`：
 
 ```text
 callee exit mayEntry=true
-  -> caller call 前 R 继续 demand
+  -> caller call 前 R 继续被需要
 
 callee exit mayNonEntry=true
-  -> callee.exitDemand[R] = true
+  -> callee.liveOut[R] = true
 ```
 
 参数方向第一版不在 top-down 中精化。
 callee 的输入参数仍由 bottom-up `readEntry` 给出。
-如果后续 `entryDemand` 稳定，可以作为审计信息输出，但不用于直接改 prototype。
+如果后续 `liveIn` 稳定，可以作为审计信息输出，但不用于直接改 prototype。
 
 #### 8.5 Top-down SCC fixpoint
 
-demand 沿 call graph 从 caller 传向 callee。
+活跃性沿 call graph 从 caller 传向 callee。
 递归和互递归仍然需要 SCC fixpoint：
 
 ```text
 先跑 bottom-up SCC，得到稳定 EffectSummary
-再按 call graph 从 roots / exports 向下传播 demand
+再按 call graph 从 roots / exports 向下传播活跃性
 
 for each SCC:
-  初始化 SCC 内函数 DemandSummary
+  初始化 SCC 内函数 LivenessSummary
   repeat:
-    用当前 demand 分析 SCC 内每个函数
+    用当前活跃性分析 SCC 内每个函数
     遍历这些函数内的 callsite，临时计算 observation
-    把 observation 合并到 callee DemandSummary
-  until DemandSummary 不变
+    把 observation 合并到 callee LivenessSummary
+  until LivenessSummary 不变
 ```
 
 这个 fixpoint 的 lattice 是有限的：
 
 ```text
-exitDemand[R]: false -> true
-entryDemand[R]: false -> true
+liveOut[R]: false -> true
+liveIn[R]: false -> true
 ```
 
 CFG backward 合流使用 OR。
-`exitDemand/entryDemand` 只增不减，最终会收敛。
+`liveOut/liveIn` 只增不减，最终会收敛。
 
 #### 8.6 消费规则
 
-最终 prototype / residue 删除不只看 bottom-up changed，还看 top-down demand。
+最终 prototype / residue 删除不只看 bottom-up changed，还看 top-down 活跃性。
 返回值优先级最高：
 
 ```text
 EffectSummary.exit mayNonEntry[R] = true
-DemandSummary.exitDemand[R] = true
+LivenessSummary.liveOut[R] = true
 R 属于 ABI return register
   -> 强返回值候选
 ```
@@ -589,7 +589,7 @@ R 属于 ABI return register
 
 ```text
 EffectSummary.exit mayNonEntry[R] = true
-DemandSummary.exitDemand[R] = false
+LivenessSummary.liveOut[R] = false
 ```
 
 则 `R` 只是函数可能写过的 dead changed register。
@@ -615,7 +615,7 @@ callsite: 当前 RDI 抽象状态
 ```
 
 第一版不再维护参数上下界，也不区分参数强弱。
-`entryDemand` 只作为审计信息，不直接决定参数数量。
+`liveIn` 只作为审计信息，不直接决定参数数量。
 
 函数返回也分两层。
 bottom-up 只产出 weak return candidate：
@@ -629,7 +629,7 @@ callee exit mayNonEntry[RAX] = true
 top-down 确认 caller / root 真的观察这个寄存器后，再升级：
 
 ```text
-DemandSummary.exitDemand[RAX] = true
+LivenessSummary.liveOut[RAX] = true
   -> RAX 是 strong 返回值候选
 ```
 
@@ -637,12 +637,12 @@ DemandSummary.exitDemand[RAX] = true
 
 ### 10. Register SSA 与寄存器消除
 
-summary / demand 标记完成后，下一步不直接大规模删除 register residue。
+summary / 活跃性标记完成后，下一步不直接大规模删除 register residue。
 更稳的路线是先构建 register SSA，再基于 SSA def-use 删除确认无用的 register residue：
 
 ```text
-register summary / demand
-  -> 标记函数 input / demanded return / preserved / clobbered
+register summary / 活跃性
+  -> 标记函数 input / 活跃返回 / preserved / clobbered
   -> register SSA
   -> 基于 SSA def-use 做 register residue 消除
   -> 后续如果需要，再让其他 pass 消费这些结果
@@ -650,7 +650,7 @@ register summary / demand
 
 现有 `RegisterSSA` 如果和之前模仿 Ghidra heritage 的链路耦合太深，不要继续在里面硬塞新逻辑。
 可以把当前实现重命名为 `HeritageSSA`，保留给旧链路使用。
-然后新写一个独立 `RegisterSSA`，只面向当前 summary/demand 链路。
+然后新写一个独立 `RegisterSSA`，只面向当前 summary/活跃性链路。
 
 新的 register SSA 必须参考：
 
@@ -672,7 +672,7 @@ writeVariable(register, block, value):
   记录当前 block 的 register SSA definition
 
 call transfer:
-  按 EffectSummary / DemandSummary 解释 preserved、demanded return、clobber
+  按 EffectSummary / LivenessSummary 解释 preserved、活跃返回、clobber
 ```
 
 实现上要保留 Braun 算法的关键机制：
@@ -688,10 +688,10 @@ call transfer:
 寄存器消除消费 SSA 时：
 
 - `readEntry=true` 的 register entry value 不能当成无用 residue 删除。
-- `exitDemand=true` 且 `mayNonEntry=true` 的 ABI return register 不能当成无用 residue 删除。
+- `liveOut=true` 且 `mayNonEntry=true` 的 ABI return register 不能当成无用 residue 删除。
 - preserved register 在 call 前后的 SSA value 应保持同一条 def-use 链。
 - clobbered register 不应沿用 call 前 SSA value。
-- 没有被 SSA def-use 消费、也不属于 entry input / demanded return / preserved obligation 的 register load/store，才进入删除候选。
+- 没有被 SSA def-use 消费、也不属于 entry input / 活跃返回 / preserved obligation 的 register load/store，才进入删除候选。
 
 真正删除 residue 放在 SSA 验证稳定之后。
 
@@ -719,7 +719,7 @@ call transfer:
 - direct call graph 不完整时，部分 internal call 会退到 ABI。
 - SCC fixpoint 如果 lattice 设计太细，容易震荡或实现复杂。
 - `mayEntry=true, mayNonEntry=true` 的混合状态如果消费侧处理不严，可能误当 precise value。
-- top-down demand 如果 root/export 的 ABI seed 不准，会把真实返回值误判为未使用。
+- top-down 活跃性如果 root/export 的 ABI seed 不准，会把真实返回值误判为未使用。
 - 只看 caller 读取寄存器时，未建模的内存/异常/间接调用可能隐藏真实观察点。
 - 现有 `RegisterSSA` 如果和 heritage 旧链路耦合太深，直接改可能影响旧路径。
 - 新 register SSA 如果没有完整处理 incomplete PHI / finalize，容易重新出现 PHI incoming 不完整的 verifier 错误。
@@ -728,7 +728,7 @@ call transfer:
 
 - 第一版宁可保守，不从混合状态生成 signature rewrite。
 - top-down 结果主要用于增强返回值置信度，不删除 bottom-up effect summary。
-- root/export 使用 ABI return register 作为 demand seed；不确定入口先保守保留 weak return candidate。
+- root/export 使用 ABI return register 作为活跃性 seed；不确定入口先保守保留 weak return candidate。
 - 旧 `RegisterSSA` 难改时先重命名为 `HeritageSSA`，新链路使用独立 `RegisterSSA`。
 - 新 SSA 必须按 Braun 风格实现 incomplete PHI / finalize / trivial PHI 删除。
 - summary 先写 metadata / 日志，不直接大规模删 IR。
@@ -746,8 +746,8 @@ call transfer:
 - 简单递归 SCC 能收敛。
 - `mayEntry=true, mayNonEntry=true` 不参与 prototype rewrite。
 - 修改 `RAX/RDX` 但 caller 只读取 `RAX` 的函数：top-down 标记 `RAX` 为 demanded output，`RDX` 不作为强返回值。
-- caller call 后读取 preserved register：demand 继续传到 call 前，不误传成 callee return。
-- 递归 SCC 内 demand 能收敛。
+- caller call 后读取 preserved register：活跃性继续传到 call 前，不误传成 callee return。
+- 递归 SCC 内活跃性能收敛。
 - register SSA 里保留下来的每个 PHI incoming 数量等于 predecessor 数量。
 - trivial PHI 能被删除或替换，缓存不保留已删除 PHI。
 - preserved register 在 call 前后保持同一条 SSA def-use 链。
@@ -771,18 +771,18 @@ Bench2 判断标准：
   - 第 15-60 行新增 `NativeRegisterSummaryOptions`、`NativeRegisterSummaryRegister`、`NativeRegisterSummaryFunction`、`NativeRegisterSummary`。
   - 第 62-67 行新增 `runNativeRegisterSummary()` 和 `printNativeRegisterSummary()`。
 - `lib/passes/summary/NativeRegisterSummary.cpp`
-  - 第 28-88 行新增 register unit、`Cell { mayEntry, mayNonEntry, readEntry }`、`State`、`FunctionEffect`、`FunctionDemand`、ABI fallback 数据。
+  - 第 28-88 行新增 register unit、`Cell { mayEntry, mayNonEntry, readEntry }`、`State`、`FunctionEffect`、`FunctionLiveness`、ABI fallback 数据。
   - 第 90-224 行新增 register metadata 识别和 ABI metadata 读取。
   - 第 247-287 行实现 `joinCell()` / `joinState()` / register read-write transfer，其中 `joinState()` 处理稀疏 map 的默认 untouched 路径。
   - 第 329-444 行实现 direct call graph、SCC 和 bottom-up fixpoint。
   - 第 446-540 行 `Analyzer::analyzeFunction()` / `Analyzer::applyFunctionEffect()` 实现 CFG forward fixpoint 和 callee summary 应用。
-  - 第 560-686 行 `Analyzer::runTopDownDemand()` / `Analyzer::applyBackwardCallDemand()` 实现 caller 视角的返回值 demand 聚合。
+  - 第 560-686 行 `Analyzer::runTopDownLiveness()` / `Analyzer::applyCallLiveness()` 实现 caller 视角的返回值活跃性聚合。
   - 第 714-755 行输出 metadata：
     - `notdec.register.summary`
     - `notdec.register.summary.read_entry`
     - `notdec.register.summary.preserves`
     - `notdec.register.summary.modifies`
-    - `notdec.register.summary.demanded_returns`
+    - `notdec.register.summary.live_returns`
   - 第 758-858 行生成公开 summary 和打印统计。
 - `lib/CMakeLists.txt`
   - 第 10 行把 `passes/summary/NativeRegisterSummary.cpp` 加入 `notdec-bin2llvm-core`。
@@ -792,11 +792,11 @@ Bench2 判断标准：
   - 第 130-154 行覆盖 killed 后读取不算入口参数。
   - 第 156-187 行覆盖 callee `readEntry` 传播到 caller entry。
   - 第 189-231 行覆盖稀疏 map 合流时 untouched 路径不能被 predecessor 顺序丢掉。
-  - 第 233-275 行覆盖 caller 只读取 `RAX` 时，callee 的 `RDX` 不作为 demanded return。
+  - 第 233-275 行覆盖 caller 只读取 `RAX` 时，callee 的 `RDX` 不作为 活跃返回。
 
 实现时确认的一点：
 
-- 顶层/root 的 ABI demand seed 第一版只取 ABI outputs 中的第一个 register。否则 `RAX/RDX` 同时作为 ABI output 时，会把没有被 caller 使用的 `RDX` 也误标成 demanded return。这个和计划中“第一版先只放常规返回寄存器”一致。
+- 顶层/root 的 ABI 活跃性 seed 第一版只取 ABI outputs 中的第一个 register。否则 `RAX/RDX` 同时作为 ABI output 时，会把没有被 caller 使用的 `RDX` 也误标成 活跃返回。这个和计划中“第一版先只放常规返回寄存器”一致。
 
 验证：
 
@@ -809,9 +809,9 @@ git diff --check
 
 复杂度评估：
 
-- 实现效果：7/10。bottom-up summary 和 top-down exit demand 已经能跑通核心用例，但还没有接入 pipeline，也没有处理 stack 保存/恢复。
+- 实现效果：7/10。bottom-up summary 和 top-down exit 活跃性已经能跑通核心用例，但还没有接入 pipeline，也没有处理 stack 保存/恢复。
 - 理解成本：6/10。新增了一条独立分析链路，代码集中在一个文件里，暂时没有影响旧链路。
-- 维护成本：6/10。后续主要风险在 demand seed、间接调用和 frame-local 保存/恢复；当前 metadata 输出先作为审计入口。
+- 维护成本：6/10。后续主要风险在活跃性 seed、间接调用和 frame-local 保存/恢复；当前 metadata 输出先作为审计入口。
 
 ## 实现记录：summary-based Register SSA 第一版
 
@@ -830,7 +830,7 @@ git diff --check
   - 第 212-615 行新增 `FunctionBuilder`，实现只面向完整 backing register 的 SSA 构建。
   - 第 278-331 行 `rewriteLoads()` / `readValueBefore()` 替换 load，并按 summary 解释 call 后寄存器值。
   - 第 334-487 行 `readBlockEntry()` / `readBlockExit()` / `ensurePhi()` / `completePhi()` / `finalizePendingPhis()` 实现 Braun 风格 lazy SSA 和 PHI 收尾。
-  - 第 489-563 行按 callee summary / ABI 判断 preserved、demanded return、clobber、unknown call effect。
+  - 第 489-563 行按 callee summary / ABI 判断 preserved、活跃返回、clobber、unknown call effect。
   - 第 633-661 行 `runNativeRegisterSummarySSA()` 先运行 `runNativeRegisterSummary()`，再消费 summary 构建 SSA。
 - `lib/CMakeLists.txt`
   - 第 11 行把 `passes/summary/NativeRegisterSummarySSA.cpp` 加入 `notdec-bin2llvm-core`。
@@ -839,7 +839,7 @@ git diff --check
 - `tests/native_register_summary_ssa_test.cpp`
   - 第 120-154 行覆盖 join block PHI incoming 数量等于 predecessor 数量，并通过 verifier。
   - 第 156-187 行覆盖 preserved call 后的 load 沿用 call 前 value。
-  - 第 189-221 行覆盖 demanded return 生成 `notdec.register.summary_return.*` helper，并替换 call 后 load。
+  - 第 189-221 行覆盖 活跃返回 生成 `notdec.register.summary_return.*` helper，并替换 call 后 load。
 
 这一步只做 SSA 的最小可验证链路：
 
@@ -862,7 +862,7 @@ git diff --check
 
 复杂度评估：
 
-- 实现效果：6/10。已经能消费 summary/demand、构建 PHI、处理 preserved call 和 demanded return，但还没做 residue 删除。
+- 实现效果：6/10。已经能消费 summary/活跃性、构建 PHI、处理 preserved call 和 活跃返回，但还没做 residue 删除。
 - 理解成本：5/10。新 pass 独立，代码比旧 `NativeRegisterSSA` 窄很多；代价是短期存在新旧两套 SSA。
 - 维护成本：5/10。后续需要把 residue 删除和 pipeline 消费点接到新 metadata/helper 上，再决定旧 SSA 是否重命名为 `HeritageSSA`。
 
@@ -1070,7 +1070,7 @@ memcached summary SSA: 179.46s, 218409 lines, llvm-as/opt verify passed
   - 外部 / 间接 call 按 ABI `Inputs` 处理。
   - `ReturnValue` / `Clobber` 会杀掉 call 前旧值的活跃性。
   - `Unknown` 保守保留旧值。
-- 函数出口：只把 summary 里 `ExitDemand=true && MayNonEntry=true` 的 ABI return register 作为 live seed。
+- 函数出口：只把 summary 里 `LiveOut=true && MayBeDefined=true` 的 ABI return register 作为 live seed。
 
 改动文件：
 
@@ -1255,7 +1255,7 @@ memcached summary-residue:    10s, 2146 lines, loads_replaced=294, dead_loads_re
 ```text
 NativeRegisterSummary
   -> bottom-up SCC summary
-  -> top-down exit demand
+  -> top-down 出口活跃性
   -> summary-based Register SSA
   -> CFG 级 register residue 删除
   -> notdec-native-llvm opt-in pipeline
@@ -1268,13 +1268,13 @@ NativeRegisterSummary
 - killed 后读取不算入口参数：`native_register_summary_test.cpp::testKilledReadDoesNotBecomeInput()`。
 - callee 读 entry register 可以传回 caller entry：`testCalleeReadPropagatesToCallerEntry()`。
 - sparse join 不丢 untouched path：`testSparseJoinKeepsUntouchedPath()`。
-- `RAX/RDX` 都被写但 caller 只读 `RAX`：`testTopDownDemandKeepsOnlyUsedReturn()`。
+- `RAX/RDX` 都被写但 caller 只读 `RAX`：`testTopDownLivenessKeepsOnlyUsedReturn()`。
 - external / indirect call ABI fallback：summary 和 summary SSA 都读取 ABI input/output/effect metadata，Bench2 native pipeline 使用默认 x86-64 cspec metadata。
-- SCC fixpoint：`NativeRegisterSummary.cpp` 已用 direct call graph SCC 做 bottom-up summary 和 top-down demand fixpoint；递归 SCC 走同一套有限 bit lattice。
+- SCC fixpoint：`NativeRegisterSummary.cpp` 已用 direct call graph SCC 做 bottom-up summary 和 top-down 活跃性 fixpoint；递归 SCC 走同一套有限 bit lattice。
 - PHI incoming 数量：`native_register_summary_ssa_test.cpp::testPhiIncomingMatchesPredecessors()` 和 `testDuplicatePredecessorEdgesKeepPhiComplete()`。
 - trivial PHI：`NativeRegisterSummarySSA.cpp::simplifyPhi()` 只在 PHI 完整后替换，并更新 `Replacement` 缓存。
 - preserved call：`testPreservedCallKeepsPreviousValue()`。
-- demanded return / clobber 不沿用 call 前 value：`testDemandedReturnCreatesCallValue()` 覆盖 demanded return helper，`callEffect()` 对 clobber 会生成独立 helper。
+- 活跃返回 / clobber 不沿用 call 前 value：`testLiveReturnCreatesCallValue()` 覆盖 活跃返回 helper，`callEffect()` 对 clobber 会生成独立 helper。
 - residue 删除：`testOverwrittenStoreIsRemoved()`、`testCrossBlockDeadStoreIsRemoved()`、`testAbiInputStoreBeforeCallIsKept()`。
 - 不开启 residue 删除也能 verify：`--no-summary-register-residue-removal` 已接入 CLI，并在 `wrk -f 0x8300` 验证。
 - Bench2 verify：`wrk` 全量、`vsftpd/libuv/memcached` seed50、以及 `vsftpd/libuv/memcached` all-confirmed summary SSA 都通过 LLVM 22 assemble/verify。
@@ -2389,7 +2389,7 @@ call void @notdec_native_5270(...)
 read_entry=true
 may_entry=true
 may_non_entry=true
-exit_demand=true
+exit_bits=true
 ```
 
 这不是典型 saved-register preserve。它表示函数确实把 R12/RBX 当作跨 call 的状态传递。旧 `shapeForInternalFunction()` 只按 ABI output 寄存器生成返回值，所以这类 helper 无法被 signature rewrite 替换。
@@ -2406,8 +2406,8 @@ exit_demand=true
 - [NativeRegisterSummarySSA.cpp](/sn640/NotDec/external/NotDec-bin2llvm/lib/passes/summary/NativeRegisterSummarySSA.cpp:460)
   - `shapeForInternalFunction()` 不再只看 `InputsInOrder` / `OutputsInOrder`。
   - 对 internal function，在候选寄存器集合内直接用 summary facts 判断真实参数和返回：
-    - `ReadEntry` -> 参数。
-    - `MayNonEntry && ExitDemand` -> 返回。
+    - `MayUseEntry` -> 参数。
+    - `MayBeDefined && LiveOut` -> 返回。
 - [NativeRegisterSummarySSA.cpp](/sn640/NotDec/external/NotDec-bin2llvm/lib/passes/summary/NativeRegisterSummarySSA.cpp:1127)
   - call 没有参数但有返回时，也要进入 rewrite 队列。否则无参数 internal return call 会留下 helper。
 - [native_register_summary_ssa_test.cpp](/sn640/NotDec/external/NotDec-bin2llvm/tests/native_register_summary_ssa_test.cpp:516)
@@ -2479,7 +2479,7 @@ define { i64, i64 } @notdec_native_5270(...)
 本次改动：
 
 - [NativeRegisterSummarySSA.cpp](/sn640/NotDec/external/NotDec-bin2llvm/lib/passes/summary/NativeRegisterSummarySSA.cpp:725)
-  - post-signature cleanup 阶段不再用 summary exit-demand 保活寄存器全局 store。
+  - post-signature cleanup 阶段不再用 summary exit-活跃性保活寄存器全局 store。
   - 原因：函数返回值已经由改写后的 LLVM `ret` 显式携带。
 - [NativeRegisterSummarySSA.cpp](/sn640/NotDec/external/NotDec-bin2llvm/lib/passes/summary/NativeRegisterSummarySSA.cpp:806)
   - `transferLoadLiveness()` 在 post-signature cleanup 阶段忽略 `summary_ssa.entry` 和 `summary_ssa.replaced` load。
@@ -2825,7 +2825,7 @@ summary_ssa_rsp_rbp_entry: 12
 
 - fortune 剩余 register access 只剩 `R9`：一处 load、一处 store。
 - ZMM0/ZMM1 的 raw register access 已经消失。
-- 当前 keep-high 识别仍是模式匹配，不做完整 bit/lane demand；后续如果遇到更复杂的 SIMD lane 组合，仍需要扩展。
+- 当前 keep-high 识别仍是模式匹配，不做完整 bit/lane 被观察位；后续如果遇到更复杂的 SIMD lane 组合，仍需要扩展。
 
 复杂度评估：
 

@@ -11,7 +11,7 @@
 - `lib/passes/summary/NativeRegisterSummarySSA.cpp:435`：新增 `eraseDeadSummarySSAEntryReads()`，清掉后续签名重写后无用的 canonical entry read。
 - `lib/passes/summary/NativeRegisterSummarySSA.cpp:1814`：post-signature cleanup 末尾调用 `removeDeadEntryReads()`，避免签名替换后留下无用入口读取。
 - `lib/passes/summary/NativeRegisterSummarySSA.cpp:1858`：新增 `EntryRegisterLoads` 缓存，同一个函数里同一个完整寄存器入口值只生成一次。
-- `lib/passes/summary/NativeRegisterSummarySSA.cpp:1952`：把 `zeroDemandReplacement()` 改名为 `undemandedStoreOperandZero()`，明确它只处理寄存器 store 数据流里无人需求的 bit，不代表未知入口值。
+- `lib/passes/summary/NativeRegisterSummarySSA.cpp:1952`：把 `zeroDemandedReplacement()` 改名为 `zeroDemandedStoreOperandZero()`，明确它只处理寄存器 store 数据流里无人需求的 bit，不代表未知入口值。
 - `lib/passes/summary/NativeRegisterSummarySSA.cpp:2570`：`collectAccesses()` 跳过带 `notdec.register.summary_ssa.range_entry` 的 canonical partial read，避免把入口读取当普通 partial read 再处理。
 - `lib/passes/summary/NativeRegisterSummarySSA.cpp:3080`：新增函数级 `removeDeadEntryReads()`。
 - `lib/passes/summary/NativeRegisterSummarySSA.cpp:4179`：新增 `entryRegisterLoad()`，完整入口 range 生成 canonical `load @REG`。

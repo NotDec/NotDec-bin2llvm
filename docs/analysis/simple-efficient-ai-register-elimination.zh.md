@@ -22,11 +22,11 @@ readEntry = false
 
 CFG 合流使用 may-style union。读寄存器时，只有当前值仍可能是入口值，才设置 `readEntry`。写寄存器会清掉 `mayEntry` 并设置 `mayNonEntry`。内部调用使用 callee summary；外部调用或间接调用使用 ABI metadata。这样可以便宜地得到每个 lifted 函数读取、保留、修改哪些寄存器。
 
-当前实现沿着两个方向扩展了这个基础模型。第一，summary 还会计算 top-down demand：只有 caller 真正观察的 changed return register 才会保留。第二，demand 用 bit mask 跟踪，所以 `ZMM0` 这种宽 backing register 可以细化到 `XMM0_Qa` 这种 ABI low-lane slot。对 x86-64 来说这很重要，因为 ABI 通过 XMM alias 描述浮点参数和返回值，而 lifted register model 可能把它们存进更大的 ZMM global。
+当前实现沿着两个方向扩展了这个基础模型。第一，summary 还会计算 top-down 活跃性：只有 caller 真正观察的 changed return register 才会保留。第二，活跃性用 bit mask 跟踪，所以 `ZMM0` 这种宽 backing register 可以细化到 `XMM0_Qa` 这种 ABI low-lane slot。对 x86-64 来说这很重要，因为 ABI 通过 XMM alias 描述浮点参数和返回值，而 lifted register model 可能把它们存进更大的 ZMM global。
 
 实现分成三个 pass：
 
-- `NativeRegisterSummary` 计算寄存器 effect 和 demand metadata。
+- `NativeRegisterSummary` 计算寄存器 effect 和活跃性 metadata。
 - `NativeRegisterElimination` 消费 metadata，给 live register state 构建 SSA 值，重写函数签名，并移除死的 register residue。
 - `NativeRegisterFinalCleanup` 在 SSA rewrite 之后运行。它调用 GlobalDCE，并且只在函数里不再有具体 register residue 时清掉 summary metadata。
 
@@ -46,7 +46,7 @@ CFG 合流使用 may-style union。读寄存器时，只有当前值仍可能是
 分析有两个主要阶段。
 
 1. **Bottom-up effect summary。** 对每个有定义的函数，在它的 CFG 上做分析。结果说明每个寄存器的出口值是否可能仍然是入口值、是否可能是新值，以及入口值是否可能被读取过。递归函数通过 call graph SCC 迭代处理。
-2. **Top-down demand summary。** 从外部可见 root 和 caller observation 开始，把 demanded output register 反向传播到内部调用。这样可以过滤掉没人使用的 modified register。demand 是 bit mask，不只是 bool。
+2. **Top-down 活跃性 summary。** 从外部可见 root 和 caller observation 开始，把 demanded output register 反向传播到内部调用。这样可以过滤掉没人使用的 modified register。活跃性是 bit mask，不只是 bool。
 
 得到这些 summary 后，`NativeRegisterElimination` 重写 IR：
 
@@ -83,7 +83,7 @@ RAX    -> RAX full 64 bits
 
 mask 会双向使用：
 
-- ABI input 和 output 只对相关 lane seed demand。
+- ABI input 和 output 只对相关 lane seed 活跃性。
 - SummarySSA 可以把 demanded ZMM low lane 降成 `float` 或 `double` 签名 slot，而不是暴露 `i512`。
 
 如果 ABI storage 不能精确映射，pass 会退回到 full register mask。这样是保守的，但可能留下更宽的签名。
@@ -175,33 +175,33 @@ store (or keep, insert), @REG
 
 这里读取 `old` 不表示函数语义上使用了 `REG` 的入口值。它可能只是为了保留写入范围之外的 lane。summary pass 会识别这种 keep-high pattern，避免把这个 load 当成输入证据。
 
-之后 SummarySSA 还有更强的 partial-demand rewrite。如果只有写入 lane 被 demand，旧的 preserved lane 可以替换成 poison，并用 `notdec.register.summary_ssa.zero_demand_operand` 标记。这个 metadata 表示 demand mask 为零；poison 可以避免把漏掉的 observer 静默伪装成合法的常量 0。
+之后 SummarySSA 还有更强的 partial-bits rewrite。如果只有写入 lane 被观察到，旧的 preserved lane 可以替换成 poison，并用 `notdec.register.summary_ssa.zero_demanded_bits` 标记。这个 metadata 表示被观察位 mask 为零；poison 可以避免把漏掉的 observer 静默伪装成合法的常量 0。
 
-### 2.6 Top-Down Demand Analysis
+### 2.6 Top-Down Liveness（`LiveIn` / `LiveOut`）
 
 bottom-up summary 说明函数可能修改什么。它不说明 caller 是否关心这些修改。top-down pass 计算的就是第二件事。
 
 对每个函数：
 
 ```text
-FunctionDemand = {
-  exitDemand:  Register -> APInt mask,
-  entryDemand: Register -> APInt mask
+FunctionLiveness = {
+  LiveOut: Register -> APInt mask,   // 出口活跃位
+  LiveIn:  Register -> APInt mask    // 入口活跃位
 }
 ```
 
-`exitDemand` 表示 caller 或 root 观察了哪些 changed exit bit。`entryDemand` 表示哪些函数入口 bit 会流到 demanded observation。mask 对宽寄存器很重要。比如 `ZMM0` 上的 `0xffffffffffffffff` demand，只有按 ZMM backing unit 的宽度解释时才表示低 64 bit。
+`LiveOut`（出口活跃位）表示 caller 或 root 观察了哪些 changed exit bit；`LiveIn`（入口活跃位）表示哪些函数入口 bit 会流到这些观察。mask 对宽寄存器很重要：比如 `ZMM0` 上的 `0xffffffffffffffff`，只有按 ZMM backing unit 的宽度解释时才表示低 64 bit。
 
-root function 会给第一个整数 ABI output seed demand。浮点 ABI output 不作为默认 root return seed。这样可以避免把普通入口点误判成返回 `double` 或 `i512`。
+root function 会给第一个整数 ABI output seed 活跃性。浮点 ABI output 不作为默认 root return seed。这样可以避免把普通入口点误判成返回 `double` 或 `i512`。
 
-在 caller 内部，demand 沿 CFG 反向传播：
+在 caller 内部，活跃性沿 CFG 反向传播：
 
-- demanded register load 会给被加载的 register 增加 demand。
-- register store 会 kill 该 register 之前的 demand。
-- direct internal call 在 callee 可能产生 non-entry value 时，把 live demand 传播到 callee 的 exit demand。
-- external 或 indirect call 处，ABI output 和 killed-by-call effect 会 kill 之前的 demand。
+- 活跃的 register load 会给被加载的 register 增加活跃位。
+- register store 会 kill 它必定定义的位之前的活跃性。
+- direct internal call 在 callee 可能产生 non-entry value 时，把 live-out 位传播到 callee 的 `LiveOut`。
+- external 或 indirect call 处，ABI output 和 killed-by-call effect 会 kill 之前的活跃性。
 
-register load 的 bit mask 来自局部 value-demand analysis。这个分析目前从 return、branch、ordinary store、call argument 这类 observer 开始，沿整数运算反向传播。例如：
+register load 的 bit mask 来自局部 demanded-bits 分析。这个分析目前从 return、branch、ordinary store、call argument 这类 observer 开始，沿整数运算反向传播。例如：
 
 ```llvm
 %x = load i512, ptr @ZMM0
@@ -209,15 +209,15 @@ register load 的 bit mask 来自局部 value-demand analysis。这个分析目�
 ret i64 %y
 ```
 
-这里只有 `ZMM0` 的低 64 bit 被 demand。
+这里只有 `ZMM0` 的低 64 bit 被观察到。
 
-当前实现仍然把所有 call argument 都当成局部 value-demand pass 的 observer。这样比较保守，但可能保留自我支撑的递归 pass-through 值。比如纯循环：
+当前实现仍然把所有 call argument 都当成局部 demanded-bits pass 的 observer。这样比较保守，但可能保留自我支撑的递归 pass-through 值。比如纯循环：
 
 ```text
 f(zmm) -> f(zmm)
 ```
 
-它在数学上同时有 empty demand 和 full demand 两个 fixed point。对寄存器消除来说，我们想要 least fixed point：如果没有真实 observer 读取这个值，demand 就应该是空。后续应收紧的地方是：不要在局部分析里直接 seed direct internal call argument；internal call argument 应只从 callee 计算出来的 entry demand 接收 demand。external 和 indirect call argument 仍然保持为保守 root。
+它在数学上同时有空集和全集两个 fixed point。对寄存器消除来说，我们想要 least fixed point：如果没有真实 observer 读取这个值，活跃位就应该是空。后续应收紧的地方是：不要在局部分析里直接 seed direct internal call argument；internal call argument 应只从 callee 计算出来的 `LiveIn` 接收活跃性。external 和 indirect call argument 仍然保持为保守 root。
 
 ### 2.7 Summary Metadata
 
@@ -225,25 +225,25 @@ summary 会作为 metadata 挂到每个函数上：
 
 ```text
 notdec.register.summary
-notdec.register.summary.read_entry
+notdec.register.summary.may_use_entry
 notdec.register.summary.preserves
 notdec.register.summary.modifies
-notdec.register.summary.demanded_returns
+notdec.register.summary.live_returns
 ```
 
 每个寄存器 entry 记录：
 
 ```text
 name
-read_entry
-may_entry
-may_non_entry
-exit_demand
-entry_demand_mask
-exit_demand_mask
+may_use_entry
+may_be_entry_mask
+may_be_defined_mask
+live_out
+live_in_mask
+live_out_mask
 ```
 
-metadata 驱动 SummarySSA，也方便 debug。它不是 cleanup 之后的新事实。后续 IR rewrite 可能已经从某个函数里移除了所有具体 register use，但旧 summary metadata 仍然提到 `read_entry`。final cleanup pass 只会在 register residue 按 cleanup rule 完全消失后移除 summary metadata。
+metadata 驱动 SummarySSA，也方便 debug。它不是 cleanup 之后的新事实。后续 IR rewrite 可能已经从某个函数里移除了所有具体 register use，但旧 summary metadata 仍然提到 `may_use_entry`。final cleanup pass 只会在 register residue 按 cleanup rule 完全消失后移除 summary metadata。
 
 ### 2.8 SummarySSA Construction
 
@@ -253,7 +253,7 @@ metadata 驱动 SummarySSA，也方便 debug。它不是 cleanup 之后的新事
 
 - 作为函数输入的 register 的 entry load。
 - CFG 合流点上的 PHI。
-- 还不能重写时，为 demanded call output 创建 call return helper。
+- 还不能重写时，为被观察的 call output 创建 call return helper。
 - 为仍被使用的 clobbered register 创建 call clobber helper。
 - 当某个值未知且不能安全表示时，使用 frozen poison。
 
@@ -264,7 +264,7 @@ builder 从每个 register load 开始向后扫描：
 3. 如果前面的 call 返回或 clobber 该 register，materialize 对应 call value。
 4. 否则读取 block entry value。
 
-block entry value 会从 predecessor 递归求解。多个 predecessor 会创建 PHI。trivial PHI 会被简化。整体上接近 pruned SSA construction：只有 survive demand 和 cleanup 的 register load 才会创建值。
+block entry value 会从 predecessor 递归求解。多个 predecessor 会创建 PHI。trivial PHI 会被简化。整体上接近 pruned SSA construction：只有 survive 活跃性和 cleanup 的 register load 才会创建值。
 
 ### 2.9 Signature Recovery and Rewrite
 
@@ -275,8 +275,8 @@ pass 会为每个函数构造初始 signature shape。
 对内部函数，summary 决定哪些寄存器变成参数和返回值：
 
 - entry-read register 在属于 internal parameter register set 时变成参数。
-- changed 且 demanded exit register 在属于 internal return register set 时变成返回值。
-- float ABI backing unit 使用 demand mask。如果 demand 落在 ABI low lane 内，slot 变成 `float` 或 `double`。如果还存在真实 non-lane demand，pass 可能保留整个 integer backing register。
+- changed 且出口活跃的 register 在属于 internal return register set 时变成返回值。
+- float ABI backing unit 使用活跃性 mask。如果 mask 落在 ABI low lane 内，slot 变成 `float` 或 `double`。如果还存在真实 non-lane 活跃位，pass 可能保留整个 integer backing register。
 
 shape 选好后，rewriter 会：
 
@@ -306,12 +306,12 @@ signature rewrite 会暴露更多 dead store 和 dead helper call。因此 Summa
 这个设计有用的性质是每个分析都很小：
 
 - bottom-up effect 每个寄存器只用三个 bool。
-- demand 使用有限 APInt mask。
+- 活跃性使用有限 APInt mask。
 - SSA construction 是惰性的，只围绕实际观察到的 load。
 - signature rewrite 消费 summary，不重新求解 register dataflow。
 
 这让整条链路足够快，可以用于批量二进制分析，同时仍能移除大多数人为引入的 register state。
 
-主要精度风险是递归。direct internal call 不应该自己制造 demand；否则递归 pass-through value 会证明自己应该存在。对这种 cycle，least fixed point 应该是空，除非存在某个真实 observer。这是当前实现下一步应该收紧的地方：internal call argument 应从 callee 的 entry demand 接收 demand，而 external 和 indirect call argument 仍然作为保守 root。
+主要精度风险是递归。direct internal call 不应该自己制造活跃性；否则递归 pass-through value 会证明自己应该存在。对这种 cycle，least fixed point 应该是空，除非存在某个真实 observer。这是当前实现下一步应该收紧的地方：internal call argument 应从 callee 的 `LiveIn` 接收活跃性，而 external 和 indirect call argument 仍然作为保守 root。
 
-另一个风险是 stale metadata。Summary metadata 记录的是后续 IR cleanup 之前的事实。最终 IR 应该通过具体 register access 和函数签名来审计，而不是只看 `read_entry` metadata。
+另一个风险是 stale metadata。Summary metadata 记录的是后续 IR cleanup 之前的事实。最终 IR 应该通过具体 register access 和函数签名来审计，而不是只看 `may_use_entry` metadata。

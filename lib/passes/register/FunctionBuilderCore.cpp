@@ -15,9 +15,9 @@ void FunctionBuilder::run() {
       addIndirectCallsiteShapes(SignatureState, Units, Abi);
       collectSignatureCallArgs(/*stackSlotsOnly=*/false);
       // 第一遍只读退出点前 ABI 输出槽位生成"调用后被读"证据
-      // （RangeReturnHelpers），供 addDemandedExternalReturns 给未知外部
+      // （RangeReturnHelpers），供 addLiveExternalReturns 给未知外部
       // 补返回槽（sqrtl 的 ST0 就靠它）；不记录返回绑定、不改 ret。
-      // 但返回槽值本身仍是 partial-demand 的 observer，会记录到
+      // 但返回槽值本身仍是 partial-bits 的 observer，会记录到
       // ReturnObservationValues，不能被延迟绑定一起丢掉。
       // 真正的返回绑定在重写后的清理遍收集：第一遍时 callee 返回槽可能
       // 还没补全，且链上占位跨函数重写存活不了。
@@ -105,7 +105,7 @@ llvm::APInt FunctionBuilder::shiftedMask(const llvm::APInt &mask, unsigned shift
     if (width == 0) {
       return llvm::APInt();
     }
-    llvm::APInt wide = PartialDemandState::trimmedMask(mask, width);
+    llvm::APInt wide = DemandedBitsState::trimmedMask(mask, width);
     if (wide.isZero()) {
       return wide;
     }
@@ -113,23 +113,23 @@ llvm::APInt FunctionBuilder::shiftedMask(const llvm::APInt &mask, unsigned shift
       return llvm::APInt(width, 0);
     }
     wide <<= shift;
-    return PartialDemandState::trimmedMask(wide, width);
+    return DemandedBitsState::trimmedMask(wide, width);
   }
 
-llvm::APInt FunctionBuilder::lshrSourceDemand(const llvm::APInt &resultDemand,
+llvm::APInt FunctionBuilder::lshrSourceBits(const llvm::APInt &resultBits,
                                       unsigned shift, unsigned sourceWidth) {
     if (sourceWidth == 0 || shift >= sourceWidth) {
       return llvm::APInt(sourceWidth, 0);
     }
-    return shiftedMask(resultDemand, shift, sourceWidth);
+    return shiftedMask(resultBits, shift, sourceWidth);
   }
 
-llvm::APInt FunctionBuilder::shlSourceDemand(const llvm::APInt &resultDemand,
+llvm::APInt FunctionBuilder::shlSourceBits(const llvm::APInt &resultBits,
                                      unsigned shift, unsigned sourceWidth) {
     if (sourceWidth == 0 || shift >= sourceWidth) {
       return llvm::APInt(sourceWidth, 0);
     }
-    return PartialDemandState::trimmedMask(resultDemand.lshr(shift),
+    return DemandedBitsState::trimmedMask(resultBits.lshr(shift),
                                            sourceWidth);
   }
 
@@ -149,19 +149,19 @@ bool FunctionBuilder::isDisjointOr(const llvm::Instruction &inst) {
 
 llvm::APInt
   FunctionBuilder::demandedBits(llvm::Value *value,
-               const std::map<llvm::Value *, llvm::APInt> &demands) const {
+               const std::map<llvm::Value *, llvm::APInt> &demandedBitMap) const {
     unsigned width = valueBitWidth(value);
     if (width == 0) {
       return llvm::APInt();
     }
-    auto it = demands.find(value);
-    if (it == demands.end()) {
+    auto it = demandedBitMap.find(value);
+    if (it == demandedBitMap.end()) {
       return llvm::APInt(width, 0);
     }
-    return PartialDemandState::trimmedMask(it->second, width);
+    return DemandedBitsState::trimmedMask(it->second, width);
   }
 
-llvm::Value *FunctionBuilder::undemandedStoreOperandPoison(llvm::Type *type) const {
+llvm::Value *FunctionBuilder::zeroDemandedStorePoison(llvm::Type *type) const {
     if (type == nullptr || !type->isIntegerTy()) {
       return nullptr;
     }
@@ -340,20 +340,20 @@ bool isRangeHelperSource(const llvm::Value *value) {
 }
 } // namespace
 
-bool FunctionBuilder::rewriteUndemandedRegisterStoreOperands(
-      llvm::Value *value, const std::map<llvm::Value *, llvm::APInt> &demands,
+bool FunctionBuilder::rewriteZeroDemandedStoreOperands(
+      llvm::Value *value, const std::map<llvm::Value *, llvm::APInt> &demandedBitMap,
       llvm::SmallPtrSetImpl<llvm::Value *> &visiting) {
     auto *inst = llvm::dyn_cast_or_null<llvm::Instruction>(value);
     if (inst == nullptr || !visiting.insert(inst).second) {
       return false;
     }
-    // 这棵子树在本次 rewritePartialWrites 里已经处理完：demands 不变、poison 替换
-    // 幂等，重走一遍不会再有任何改动（见 UndemandedWalkClean 的注释）。
-    if (UndemandedWalkClean.count(inst) != 0) {
+    // 这棵子树在本次 rewritePartialWrites 里已经处理完：demandedBitMap 不变、poison 替换
+    // 幂等，重走一遍不会再有任何改动（见 ZeroDemandedWalkClean 的注释）。
+    if (ZeroDemandedWalkClean.count(inst) != 0) {
       return false;
     }
     if (llvm::isa<llvm::CallBase>(inst) || inst->mayHaveSideEffects()) {
-      UndemandedWalkClean.insert(inst);
+      ZeroDemandedWalkClean.insert(inst);
       return false;
     }
 
@@ -366,19 +366,19 @@ bool FunctionBuilder::rewriteUndemandedRegisterStoreOperands(
         continue;
       }
 
-      llvm::APInt demand = demandedBits(operand, demands);
-      if (!demand.isZero()) {
+      llvm::APInt bits = demandedBits(operand, demandedBitMap);
+      if (!bits.isZero()) {
         changed |=
-            rewriteUndemandedRegisterStoreOperands(operand, demands, visiting);
+            rewriteZeroDemandedStoreOperands(operand, demandedBitMap, visiting);
         continue;
       }
 
-      // This only rewrites register-store dataflow.  Replacing an undemanded
+      // This only rewrites register-store dataflow.  Replacing a zero-demanded
       // integer operand with poison keeps a missed observer visible instead of
       // silently manufacturing a valid-looking zero; normal DCE can still
-      // remove stale register loads when the demand result is correct.
+      // remove stale register loads when the bits result is correct.
       // select 的 condition 决定选哪个值，可能是地址/控制流的一部分；按零
-      // demand 把它换成 poison 会让整条地址链变成 UB（hexx64 FUN_153800：
+      // bits 把它换成 poison 会让整条地址链变成 UB（hexx64 FUN_153800：
       // condition 的 icmp 被毒化，load 地址成 poison，整个函数体被 InstCombine
       // 折成 unreachable 删掉）。condition 子树保留原样，最坏退化成寄存器读。
       if (llvm::isa<llvm::SelectInst>(inst) && currentOperandIndex == 0) {
@@ -402,26 +402,26 @@ bool FunctionBuilder::rewriteUndemandedRegisterStoreOperands(
         continue;
       }
       llvm::Value *poison =
-          undemandedStoreOperandPoison(operand->getType());
+          zeroDemandedStorePoison(operand->getType());
       if (poison == nullptr) {
         changed |=
-            rewriteUndemandedRegisterStoreOperands(operand, demands, visiting);
+            rewriteZeroDemandedStoreOperands(operand, demandedBitMap, visiting);
         continue;
       }
 
-      attachZeroDemandOperandMetadata(*inst, currentOperandIndex, *operand);
+      attachZeroDemandedBitsMetadata(*inst, currentOperandIndex, *operand);
       operandUse.set(poison);
       if (auto *operandInst = llvm::dyn_cast<llvm::Instruction>(operand)) {
         eraseTriviallyDeadNonPhiTree(operandInst);
       }
       changed = true;
     }
-    UndemandedWalkClean.insert(inst);
+    ZeroDemandedWalkClean.insert(inst);
     return changed;
   }
 
-std::map<llvm::Value *, llvm::APInt> FunctionBuilder::computePartialDemands() {
-    std::map<llvm::Value *, llvm::APInt> demands;
+std::map<llvm::Value *, llvm::APInt> FunctionBuilder::computeDemandedBitMap() {
+    std::map<llvm::Value *, llvm::APInt> demandedBitMap;
     std::map<llvm::Value *, llvm::APInt> knownMasks;
     std::vector<llvm::Value *> worklist;
     std::function<llvm::APInt(llvm::Value *)> knownValueMask =
@@ -439,7 +439,7 @@ std::map<llvm::Value *, llvm::APInt> FunctionBuilder::computePartialDemands() {
       }
       llvm::APInt result(width, 0);
       if (auto *constant = llvm::dyn_cast<llvm::ConstantInt>(value)) {
-        result = PartialDemandState::trimmedMask(constant->getValue(), width);
+        result = DemandedBitsState::trimmedMask(constant->getValue(), width);
         knownMasks.emplace(value, result);
         return result;
       }
@@ -475,12 +475,12 @@ std::map<llvm::Value *, llvm::APInt> FunctionBuilder::computePartialDemands() {
       case llvm::Instruction::And:
         if (auto *lhs =
                 llvm::dyn_cast<llvm::ConstantInt>(inst->getOperand(0))) {
-          result = PartialDemandState::trimmedMask(lhs->getValue(), width);
+          result = DemandedBitsState::trimmedMask(lhs->getValue(), width);
           break;
         }
         if (auto *rhs =
                 llvm::dyn_cast<llvm::ConstantInt>(inst->getOperand(1))) {
-          result = PartialDemandState::trimmedMask(rhs->getValue(), width);
+          result = DemandedBitsState::trimmedMask(rhs->getValue(), width);
           break;
         }
         result = computeUnaryMask(0) & computeUnaryMask(1);
@@ -534,7 +534,7 @@ std::map<llvm::Value *, llvm::APInt> FunctionBuilder::computePartialDemands() {
         break;
       case llvm::Instruction::ExtractValue:
       case llvm::Instruction::InsertValue:
-        // Partial demand tracks scalar register bits, not aggregate layout.
+        // Partial bits tracks scalar register bits, not aggregate layout.
         // Conservatively keep the scalar result instead of merging masks from
         // aggregate operands with unrelated or zero bit widths.
         result = fullMaskFor(value);
@@ -546,25 +546,25 @@ std::map<llvm::Value *, llvm::APInt> FunctionBuilder::computePartialDemands() {
       knownMasks.emplace(value, result);
       return result;
     };
-    auto enqueue = [&](llvm::Value *value, llvm::APInt demand) {
-      if (value == nullptr || demand.isZero()) {
+    auto enqueue = [&](llvm::Value *value, llvm::APInt bits) {
+      if (value == nullptr || bits.isZero()) {
         return;
       }
       unsigned bitWidth = valueBitWidth(value);
       if (bitWidth == 0) {
         return;
       }
-      demand = PartialDemandState::trimmedMask(demand, bitWidth);
-      if (demand.isZero()) {
+      bits = DemandedBitsState::trimmedMask(bits, bitWidth);
+      if (bits.isZero()) {
         return;
       }
-      auto it = demands.find(value);
-      if (it == demands.end()) {
-        demands.emplace(value, demand);
+      auto it = demandedBitMap.find(value);
+      if (it == demandedBitMap.end()) {
+        demandedBitMap.emplace(value, bits);
         worklist.push_back(value);
         return;
       }
-      llvm::APInt merged = it->second | demand;
+      llvm::APInt merged = it->second | bits;
       if (merged != it->second) {
         it->second = merged;
         worklist.push_back(value);
@@ -673,88 +673,88 @@ std::map<llvm::Value *, llvm::APInt> FunctionBuilder::computePartialDemands() {
     while (!worklist.empty()) {
       llvm::Value *value = worklist.back();
       worklist.pop_back();
-      llvm::APInt demand = demands[value];
+      llvm::APInt bits = demandedBitMap[value];
       auto *inst = llvm::dyn_cast<llvm::Instruction>(value);
       if (inst == nullptr) {
         continue;
       }
-      llvm::APInt inputDemand = demand;
+      llvm::APInt inputBits = bits;
       if (auto *call = llvm::dyn_cast<llvm::CallBase>(inst)) {
         if (std::optional<NativeRegisterValueExtractInfo> extract =
                 parseNativeRegisterValueExtract(*call)) {
           enqueue(
               extract->FullValue,
-              shiftedMask(inputDemand, extract->BitOffset, extract->FullWidth));
+              shiftedMask(inputBits, extract->BitOffset, extract->FullWidth));
           continue;
         }
         if (std::optional<NativeRegisterValueInsertInfo> insert =
                 parseNativeRegisterValueInsert(*call)) {
           llvm::APInt writeMask = partialWriteMask(
               insert->FullWidth, insert->WriteWidth, insert->BitOffset);
-          enqueue(insert->Base, inputDemand & ~writeMask);
+          enqueue(insert->Base, inputBits & ~writeMask);
           enqueue(insert->Value,
-                  shlSourceDemand(inputDemand & writeMask, insert->BitOffset,
+                  shlSourceBits(inputBits & writeMask, insert->BitOffset,
                                   insert->WriteWidth));
           continue;
         }
       }
       switch (inst->getOpcode()) {
       case llvm::Instruction::Trunc:
-        enqueue(inst->getOperand(0), inputDemand);
+        enqueue(inst->getOperand(0), inputBits);
         break;
       case llvm::Instruction::ZExt:
         enqueue(inst->getOperand(0),
-                PartialDemandState::trimmedMask(
-                    inputDemand, valueBitWidth(inst->getOperand(0))));
+                DemandedBitsState::trimmedMask(
+                    inputBits, valueBitWidth(inst->getOperand(0))));
         break;
       case llvm::Instruction::SExt:
         if (auto *srcType = llvm::dyn_cast<llvm::IntegerType>(
                 inst->getOperand(0)->getType())) {
           unsigned srcWidth = srcType->getBitWidth();
-          llvm::APInt sourceDemand =
-              PartialDemandState::trimmedMask(inputDemand, srcWidth);
+          llvm::APInt sourceBits =
+              DemandedBitsState::trimmedMask(inputBits, srcWidth);
           llvm::APInt highMask =
-              inputDemand & ~maskForLowBits(valueBitWidth(inst), srcWidth);
+              inputBits & ~maskForLowBits(valueBitWidth(inst), srcWidth);
           if (!highMask.isZero() && srcWidth > 0) {
-            sourceDemand |= llvm::APInt::getSignMask(srcWidth);
+            sourceBits |= llvm::APInt::getSignMask(srcWidth);
           }
-          enqueue(inst->getOperand(0), sourceDemand);
+          enqueue(inst->getOperand(0), sourceBits);
         } else {
-          enqueue(inst->getOperand(0), inputDemand);
+          enqueue(inst->getOperand(0), inputBits);
         }
         break;
       case llvm::Instruction::BitCast:
       case llvm::Instruction::Freeze:
-        enqueue(inst->getOperand(0), inputDemand);
+        enqueue(inst->getOperand(0), inputBits);
         break;
       case llvm::Instruction::PHI:
         for (llvm::Value *incoming : inst->operand_values()) {
-          enqueue(incoming, inputDemand);
+          enqueue(incoming, inputBits);
         }
         break;
       case llvm::Instruction::Select:
         // condition 决定选哪个分支：结果一旦被使用，condition 就必须完整，否则
-        // 按 demand 走的时候 condition 是零 demand，会被 partial demand 当成死值
+        // 按 bits 走的时候 condition 是零 bits，会被 partial bits 当成死值
         // 换成 poison。hexx64 FUN_153800：select 的 condition 参与内存地址计算，
         // 被毒化后 load 变成 UB，InstCombine/SimplifyCFG 把整个函数体（128 个块）
         // 折成 unreachable 删掉。
         enqueue(inst->getOperand(0), fullMaskFor(inst->getOperand(0)));
-        enqueue(inst->getOperand(1), inputDemand);
-        enqueue(inst->getOperand(2), inputDemand);
+        enqueue(inst->getOperand(1), inputBits);
+        enqueue(inst->getOperand(2), inputBits);
         break;
       case llvm::Instruction::And: {
         llvm::ConstantInt *constOp = nullptr;
         if (auto *lhs =
                 llvm::dyn_cast<llvm::ConstantInt>(inst->getOperand(0))) {
           constOp = lhs;
-          enqueue(inst->getOperand(1), inputDemand & lhs->getValue());
+          enqueue(inst->getOperand(1), inputBits & lhs->getValue());
         } else if (auto *rhs =
                        llvm::dyn_cast<llvm::ConstantInt>(inst->getOperand(1))) {
           constOp = rhs;
-          enqueue(inst->getOperand(0), inputDemand & rhs->getValue());
+          enqueue(inst->getOperand(0), inputBits & rhs->getValue());
         } else {
-          enqueue(inst->getOperand(0), inputDemand);
-          enqueue(inst->getOperand(1), inputDemand);
+          enqueue(inst->getOperand(0), inputBits);
+          enqueue(inst->getOperand(1), inputBits);
         }
         (void)constOp;
         break;
@@ -772,11 +772,11 @@ std::map<llvm::Value *, llvm::APInt> FunctionBuilder::computePartialDemands() {
                         lhsMask.getBitWidth() == rhsMask.getBitWidth() &&
                         !lhsMask.isZero() && !rhsMask.isZero();
         if (canSplit) {
-          enqueue(inst->getOperand(0), inputDemand & lhsMask);
-          enqueue(inst->getOperand(1), inputDemand & rhsMask);
+          enqueue(inst->getOperand(0), inputBits & lhsMask);
+          enqueue(inst->getOperand(1), inputBits & rhsMask);
         } else {
-          enqueue(inst->getOperand(0), inputDemand);
-          enqueue(inst->getOperand(1), inputDemand);
+          enqueue(inst->getOperand(0), inputBits);
+          enqueue(inst->getOperand(1), inputBits);
         }
         break;
       }
@@ -788,25 +788,25 @@ std::map<llvm::Value *, llvm::APInt> FunctionBuilder::computePartialDemands() {
         // 乘积位 [0,W) 只依赖两个操作数的 [0,W)（模 2^W 可交换），位 [W,R) 依赖
         // 操作数的全部位。操作数与结果同宽时（W == R，lift 出来的 mulq 就是
         // `mul nuw i128 (zext),(zext)`）`~maskForLowBits(R, W)` 恒为空，旧代码
-        // 会把高位段按 lane 只 demand 操作数的同一段；两个 zext 操作数一裁剪就
-        // 得到零 demand，被 partial-demand 当成无用值替换成 poison，进而毒化整条
+        // 会把高位段按 lane 只 bits 操作数的同一段；两个 zext 操作数一裁剪就
+        // 得到零 bits，被 partial-bits 当成无用值替换成 poison，进而毒化整条
         // 乘法链（连分支条件一起）。同宽乘法没有"低位段"可依赖，任何一位Demand都
-        // 必须 demand 全部操作数。Add/Sub 不在此列：它们的 lane demand 只是保守
+        // 必须 bits 全部操作数。Add/Sub 不在此列：它们的 lane bits 只是保守
         // 度问题，改动会放大全程序的Demand 面。
         bool sameWidthMul = inst->getOpcode() == llvm::Instruction::Mul &&
                             srcWidth >= resultWidth;
-        llvm::APInt lowDemand =
-            PartialDemandState::trimmedMask(inputDemand, srcWidth);
-        llvm::APInt highDemand =
+        llvm::APInt lowBits =
+            DemandedBitsState::trimmedMask(inputBits, srcWidth);
+        llvm::APInt highBits =
             sameWidthMul
-                ? inputDemand
-                : inputDemand & ~maskForLowBits(resultWidth, srcWidth);
-        if (!highDemand.isZero()) {
+                ? inputBits
+                : inputBits & ~maskForLowBits(resultWidth, srcWidth);
+        if (!highBits.isZero()) {
           enqueue(inst->getOperand(0), fullMaskFor(inst->getOperand(0)));
           enqueue(inst->getOperand(1), fullMaskFor(inst->getOperand(1)));
         } else {
-          enqueue(inst->getOperand(0), lowDemand);
-          enqueue(inst->getOperand(1), lowDemand);
+          enqueue(inst->getOperand(0), lowBits);
+          enqueue(inst->getOperand(1), lowBits);
         }
         break;
       }
@@ -816,7 +816,7 @@ std::map<llvm::Value *, llvm::APInt> FunctionBuilder::computePartialDemands() {
       case llvm::Instruction::URem: {
         // 除法/取余没有逐位映射：结果任意一位都可能依赖操作数全部位（`sdiv
         // 71/8` 的低位同样受被除数高位影响，余数也是）。default 的"按结果
-        // demand 裁操作数"会把高半段裁成零 demand，partial demand 随即把
+        // bits 裁操作数"会把高半段裁成零 bits，partial bits 随即把
         // 共享的被除数高位换成 poison，毒化整条链（hexx64 FUN_1bad80 的
         // 128 位 idiv：被除数 or disjoint 的高、低半段分别来自 RDX/RAX）。
         enqueue(inst->getOperand(0), fullMaskFor(inst->getOperand(0)));
@@ -828,9 +828,9 @@ std::map<llvm::Value *, llvm::APInt> FunctionBuilder::computePartialDemands() {
       case llvm::Instruction::AShr: {
         auto *shift = llvm::dyn_cast<llvm::ConstantInt>(inst->getOperand(1));
         if (shift == nullptr) {
-          // 动态移位量没有逐位映射关系：任何源位都可能被移到 demanded 位置，
-          // 移位量本身也完全参与结果。两者都必须保持全量 demand，否则
-          // partial demand 会把移位量整块替换成 poison，结果随之变成 poison，
+          // 动态移位量没有逐位映射关系：任何源位都可能被移到被观察的位置，
+          // 移位量本身也完全参与结果。两者都必须保持全量 bits，否则
+          // partial bits 会把移位量整块替换成 poison，结果随之变成 poison，
           // InstCombine/SimplifyCFG 再把依赖它的分支折叠成常量，删掉另一条
           // 分支上的真实调用和基本块。
           enqueue(inst->getOperand(0), fullMaskFor(inst->getOperand(0)));
@@ -841,17 +841,17 @@ std::map<llvm::Value *, llvm::APInt> FunctionBuilder::computePartialDemands() {
         switch (inst->getOpcode()) {
         case llvm::Instruction::Shl:
           enqueue(inst->getOperand(0),
-                  shlSourceDemand(inputDemand, amount,
+                  shlSourceBits(inputBits, amount,
                                   valueBitWidth(inst->getOperand(0))));
           break;
         case llvm::Instruction::LShr:
           enqueue(inst->getOperand(0),
-                  lshrSourceDemand(inputDemand, amount,
+                  lshrSourceBits(inputBits, amount,
                                    valueBitWidth(inst->getOperand(0))));
           break;
         default:
-          // AShr 符号位扩散没有逐位逆映射，保持原有 demand 行为。
-          enqueue(inst->getOperand(0), inputDemand);
+          // AShr 符号位扩散没有逐位逆映射，保持原有 bits 行为。
+          enqueue(inst->getOperand(0), inputBits);
           break;
         }
         break;
@@ -859,7 +859,7 @@ std::map<llvm::Value *, llvm::APInt> FunctionBuilder::computePartialDemands() {
       case llvm::Instruction::PtrToInt:
       case llvm::Instruction::IntToPtr:
       case llvm::Instruction::AddrSpaceCast:
-        enqueue(inst->getOperand(0), inputDemand);
+        enqueue(inst->getOperand(0), inputBits);
         break;
       case llvm::Instruction::Load:
         initializeMemoryPointerObservation(inst->getOperand(0));
@@ -867,17 +867,17 @@ std::map<llvm::Value *, llvm::APInt> FunctionBuilder::computePartialDemands() {
       case llvm::Instruction::InsertValue:
       case llvm::Instruction::ExtractValue:
         for (llvm::Value *operand : inst->operand_values()) {
-          enqueue(operand, inputDemand);
+          enqueue(operand, inputBits);
         }
         break;
       default:
         for (llvm::Value *operand : inst->operand_values()) {
-          enqueue(operand, inputDemand);
+          enqueue(operand, inputBits);
         }
         break;
       }
     }
-    return demands;
+    return demandedBitMap;
   }
 
 void FunctionBuilder::collectCallArgDependencies() {
@@ -910,12 +910,12 @@ void FunctionBuilder::collectCallArgDependencies() {
   }
 
 void FunctionBuilder::rewritePartialWrites() {
-    UndemandedWalkClean.clear();
+    ZeroDemandedWalkClean.clear();
     collectCallArgDependencies();
-    std::map<llvm::Value *, llvm::APInt> demands = computePartialDemands();
+    std::map<llvm::Value *, llvm::APInt> demandedBitMap = computeDemandedBitMap();
     // rewritePartialReads()/rewriteLoads() 已经跑过；它们这遍没能替换掉的读都在
-    // UnresolvedReadGlobals 里。这些读的 demand 在 SSA 上接不到写侧，此时若按
-    // "零 demand"把写侧 operand 换成 poison，第二遍才能解析到的值就被提前毒化
+    // UnresolvedReadGlobals 里。这些读的 bits 在 SSA 上接不到写侧，此时若按
+    // "零 bits"把写侧 operand 换成 poison，第二遍才能解析到的值就被提前毒化
     // 了（hexx64 FUN_1456d0 的 sdiv 链 / FUN_1bad80 的 ZF 链）。对这些寄存器
     // 先跳过下毒，等读解析完的下一遍再处理；最坏保留原值/寄存器读，不产生 UB。
     std::vector<llvm::StoreInst *> stores;
@@ -939,24 +939,24 @@ void FunctionBuilder::rewritePartialWrites() {
       if (access.Unit == nullptr || !access.IsStorageValue) {
         continue;
       }
-      ++Summary.PartialDemandCandidates;
+      ++Summary.ZeroDemandedCandidates;
       if (access.Unit->Global != nullptr &&
           UnresolvedReadGlobals.count(access.Unit->Global) != 0) {
-        ++Summary.PartialDemandRejected;
+        ++Summary.ZeroDemandedRejected;
         continue;
       }
       if (!PostSignatureCleanup &&
           (isRecordedCallArgStore(store) ||
            isRecordedCallArgValue(store->getValueOperand()))) {
-        ++Summary.PartialDemandRejected;
+        ++Summary.ZeroDemandedRejected;
         continue;
       }
       llvm::SmallPtrSet<llvm::Value *, 16> visiting;
-      if (rewriteUndemandedRegisterStoreOperands(store->getValueOperand(),
-                                                 demands, visiting)) {
-        ++Summary.PartialDemandMatched;
+      if (rewriteZeroDemandedStoreOperands(store->getValueOperand(),
+                                                 demandedBitMap, visiting)) {
+        ++Summary.ZeroDemandedMatched;
       } else {
-        ++Summary.PartialDemandRejected;
+        ++Summary.ZeroDemandedRejected;
       }
     }
     for (llvm::CallBase *call : partialWrites) {
@@ -968,18 +968,18 @@ void FunctionBuilder::rewritePartialWrites() {
       if (!partial || Units.count(partial->Global) == 0) {
         continue;
       }
-      ++Summary.PartialDemandCandidates;
+      ++Summary.ZeroDemandedCandidates;
       if (partial->Global != nullptr &&
           UnresolvedReadGlobals.count(partial->Global) != 0) {
-        ++Summary.PartialDemandRejected;
+        ++Summary.ZeroDemandedRejected;
         continue;
       }
       llvm::SmallPtrSet<llvm::Value *, 16> visiting;
-      if (rewriteUndemandedRegisterStoreOperands(partial->Value, demands,
+      if (rewriteZeroDemandedStoreOperands(partial->Value, demandedBitMap,
                                                  visiting)) {
-        ++Summary.PartialDemandMatched;
+        ++Summary.ZeroDemandedMatched;
       } else {
-        ++Summary.PartialDemandRejected;
+        ++Summary.ZeroDemandedRejected;
       }
     }
   }

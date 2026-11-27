@@ -129,7 +129,7 @@ unknown/走 clobber，也不让 pass 凭空多出一条寄存器 global 读。
   “RDI 入口读记入需求”这条机制本身是通的；`main` 的 `read_entry=false, mask=0x` 是个案。
 - `main` 原始 lift 里，第一次读 RDI 是 `partial_read.i64.i32(ptr @RDI, 0)`（argc），紧跟着就
   出现 `store i64 48, ptr @RDI`（RDI 被当 scratch 复用），说明 main 里 RDI 既有“入口读”又
-  有“本函数写”，summary 的按位 `ReadEntry |= readMask & MayEntry` 在这条链上没记到入口读。
+  有“本函数写”，summary 的按位 `MayUseEntry |= readMask & MayBeEntry` 在这条链上没记到入口读。
 - 待做：对 `main` 的 RDI cell 做一次定点 trace（第一个 RDI 读之前到底有没有 @RDI 写、是
   `store` 还是 `partial_write`、在哪个块），确认是事实计算把它标成 non-entry，还是读取点
   判定（①）需要先修；随后按“① 按读取点判定 + ② 按位记需求”落地，验收标准：内部函数不得
@@ -152,7 +152,7 @@ unknown/走 clobber，也不让 pass 凭空多出一条寄存器 global 读。
    此前没有任何 @RDI 写，`store i64 48, ptr @RDI` 在其后——是真入口读。
 2. 该读结果存进 `%notdec_stack.native.ptr10742`（alloca+280）。在 summary 看到的 IR 里
    这个 GEP 只有 store、没有 load，于是 `partialReadFeedsOnlyDeadFrameSlots` 判成
-   "死溢出"：前向不记 `ReadEntry`、反向不产生需求。
+   "死溢出"：前向不记 `MayUseEntry`、反向不产生需求。
 3. 同一内存的读在 `bb_6e98`，拼写是早期帧重写没折过来的
    `inttoptr(add (%RBP268 = load @RBP), -1992)`（RBP=入口SP-8，-1992-8+2280=280）。
    晚期帧清理（SSA 重写之后）才把它折成 ptr10742（旧指标 `stack_frame_accesses_rewritten=591`）。
@@ -160,8 +160,8 @@ unknown/走 clobber，也不让 pass 凭空多出一条寄存器 global 读。
    都当成 `nullptr`，第一轮扫描时循环头被自己的回边毒化，结论自我确认、修不回来。
    用 Python 精确复刻 C++ 语义：main 821 个块只有 entry 一个块知道 RBP 的值，
    `bb_6e98` 的 39 个前驱全是"没有值"。
-5. 因果链：丢读 → `addParamForUnit` 要求 `ReadEntry` → 不加 `%RDI.arg`；同时 range 重写的
-   `rangeMayComeFromEntry` 用 exit 级 `MayEntryMask`（main 的 RDI 全 0）→ 3 条 unknown
+5. 因果链：丢读 → `addParamForUnit` 要求 `MayUseEntry` → 不加 `%RDI.arg`；同时 range 重写的
+   `rangeMayComeFromEntry` 用 exit 级 `MayBeEntryMask`（main 的 RDI 全 0）→ 3 条 unknown
    （offset 0/8/16）。所以修 `entryRangeInput` 是治标；闸门本身不用动。
 
 ### 中间实验（已量、已弃用）：帧指针数据流三值格
@@ -416,7 +416,7 @@ wrk       total=37 [entry_range_rejected:ST0=7, entry_range_rejected:ST1=8,
 - **P2**：ST0/ST1 入口窗口那 15 条另立策略（`entry_range_rejected` 这个 reason 已经把"窗口拒绝"
   和"调用边界丢失"分开，先留作基线）。
 - **P3（不建议现在做）**：让 Mixed callee 返回被改写的寄存器（调用点对 Mixed 位也产生 exit
-  demand、callee 加返回槽）。能消掉 memcached 6 条，但那是把机器级临时值如实带回，签名/调用点
+  活跃性、callee 加返回槽）。能消掉 memcached 6 条，但那是把机器级临时值如实带回，签名/调用点
   改动面大、语义收益低；真要做，先用 P1 把"占位与调用点绑定"铺好。
 - **P4**：`FUN_1a380` 的 1 条 RAX 单独看。
 
@@ -489,7 +489,7 @@ wrk 15 条（x87 窗口 ST0/ST1 入口值，属于窗口建模/表示层话题�
    partial-write 边界、helper 被提前删就退化成 unknown"的通用机制仍要单独查。
 
 
-## 魔数方案实测作废：FUN_1a380 的真实根因是同宽 mul 的 lane demand（2026-09-20 续）
+## 魔数方案实测作废：FUN_1a380 的真实根因是同宽 mul 的 lane 被观察位（2026-09-20 续）
 
 用户原始 prompt：
 
@@ -513,33 +513,32 @@ wrk 15 条（x87 窗口 ST0/ST1 入口值，属于窗口建模/表示层话题�
 ### 真实根因
 
 `rewritePartialWrites()`（`lib/passes/summary/NativeRegisterSummarySSA.cpp`，约 4273 行）
-对每个 register store 的数据流跑 `rewriteUndemandedRegisterStoreOperands()`，把 demand
-为零的整数 operand 换成 `poison` + `!notdec.register.summary_ssa.zero_demand_operand`
+对每个 register store 的数据流跑 `rewriteZeroDemandedStoreOperands()`，把被观察位
+为零的整数 operand 换成 `poison` + `!notdec.register.summary_ssa.zero_demanded_bits`
 （20260911-01 的"用 poison 暴露漏掉的 observer"设计）。FUN_1a380 的 `mulq` 被 lift 成：
 
 ```llvm
 %unique_4c80_8 = shl i64 %RSI, 2
-store i64 %unique_4c80_8, ptr @RDX      ; 随即被 RDX 的新定义覆盖，这条 store 没有 demand
+store i64 %unique_4c80_8, ptr @RDX      ; 随即被 RDX 的新定义覆盖，这条 store 没有被观察位
 %a = zext i64 0xAAAAAAAAAAAAAAAB to i128
 %b = zext i64 %unique_4c80_8 to i128
 %m = mul nuw i128 %a, %b
 %hi = lshr i128 %m, 64
 ```
 
-partial demand 的 Add/Sub/Mul lane 规则（同文件约 4199 行）是：
+partial bits 的 Add/Sub/Mul lane 规则（同文件约 4199 行）是：
 
 ```cpp
 unsigned srcWidth = valueBitWidth(inst->getOperand(0));
-llvm::APInt lowDemand  = trimmedMask(inputDemand, srcWidth);
-llvm::APInt highDemand = inputDemand & ~maskForLowBits(valueBitWidth(inst), srcWidth);
+llvm::APInt lowBits  = trimmedMask(inputBits, srcWidth);
+llvm::APInt highBits = inputBits & ~maskForLowBits(valueBitWidth(inst), srcWidth);
 ```
 
 `mul nuw i128` 两个操作数都是 i128，`srcWidth == resultWidth == 128`，
 `~maskForLowBits(128, 128)` 恒为空 → 永远走 lane 分支：只有 `%hi` 需求的 bit[64,128)
-被原样传给 i128 操作数，`%b = zext i64 ...` 再被 `trimmedMask(..., 64)` 一裁剪就剩零
-demand → `%unique_4c80_8` 被换成 poison → mul 变 poison → 由它算出的分支条件、RDX、
+被原样传给 i128 操作数，`%b = zext i64 ...` 再被 `trimmedMask(..., 64)` 一裁剪就剩零活跃性 → `%unique_4c80_8` 被换成 poison → mul 变 poison → 由它算出的分支条件、RDX、
 返回值全部 poison，LLVM 按 UB 删掉函数体。签名重写后的 cleanup 读不到任何 RAX 定义，
-退回入口 range，被 `rangeMayComeFromEntry`（RAX MayEntry=0）拒绝——就是那条
+退回入口 range，被 `rangeMayComeFromEntry`（RAX MayBeEntry=0）拒绝——就是那条
 `entry_range_rejected:RAX`。
 
 定位手段（一次性，已删除不入库）：在 `attributedRangeUnknown()` 与 `entryRangeInput()`
@@ -552,23 +551,23 @@ block。两者一对比就把"值被 poison"和"返回绑定读不到定义"接�
 ### 修复
 
 同宽乘法没有"低位段"可依赖——乘积的每一位都依赖两个操作数的全部位——任何一位需求都
-必须 demand 全部操作数：
+必须活跃性全部操作数：
 
 ```cpp
 bool sameWidthMul = inst->getOpcode() == llvm::Instruction::Mul &&
                     srcWidth >= resultWidth;
-llvm::APInt highDemand = sameWidthMul ? inputDemand
-                                      : inputDemand & ~maskForLowBits(resultWidth, srcWidth);
+llvm::APInt highBits = sameWidthMul ? inputBits
+                                      : inputBits & ~maskForLowBits(resultWidth, srcWidth);
 ```
 
-Add/Sub 不动：它们的 lane demand 只是保守程度问题（进位链），一起改会把全程序的需求面
+Add/Sub 不动：它们的 lane 活跃性只是保守程度问题（进位链），一起改会把全程序的需求面
 放大。改动 15 行，理解成本低；维护上把"lane 规则只对窄操作数成立"写进了注释。
 
 ### 验证
 
 - 单测：`tests/native_register_summary_ssa_test.cpp` 新增
-  `testPartialDemandKeepsSameWidthMulOperand`（dead register store + `mul i128` + 调用点
-  读 RAX，断言这条函数里没有 zero-demand poison）。把修复 revert 后该断言失败
+  `testPartialBitsKeepsSameWidthMulOperand`（dead register store + `mul i128` + 调用点
+  读 RAX，断言这条函数里没有 zero-活跃性 poison）。把修复 revert 后该断言失败
   （`same-width mul operand was replaced with poison`），恢复修复后通过。
 - `-f 0x1a380`：改前 `total=1 [entry_range_rejected:RAX=1]`、函数体被清空；改后
   `total=0`，函数是 237 行的正常函数，base64 解码循环与
@@ -587,7 +586,7 @@ Add/Sub 不动：它们的 lane demand 只是保守程度问题（进位链）�
   话题而不是正确性话题。
 - 返回绑定"延迟到签名重写后的 cleanup + 依赖 residue removal 保活"的通用机制没有改：
   这次修的是它的上游（真值被 poison 掉、定义提前消失）。再遇到"返回绑定读到
-  入口/unknown"的函数，先查 demand 链上有没有 zero-demand poison，而不是先怪
+  入口/unknown"的函数，先查活跃性链上有没有 zero-活跃性 poison，而不是先怪
   partial-write 边界。
 
 
@@ -1271,7 +1270,7 @@ root `%13 = lshr i32 %12, 2`；`%12 = trunc(zext(%10))`、`%10 = add i32 %3, %9`
 
 上一轮扫描在**最终 IR** 里看到 fortune-x86_64 的 4 处 `(c - 52) % 26` 是
 `lshr i64 %m, 35` + `mul i32 %q, 230`（230 ≡ -26 (mod 256)），据此写了一版认
-"demand 折叠后的 add + 230"的 matcher，结果一处也没折。把 peephole 输入 dump 出来
+"活跃性折叠后的 add + 230"的 matcher，结果一处也没折。把 peephole 输入 dump 出来
 才看清（`NOTDEC_DEBUG_PEEPHOLE=4db0`）：
 
 - peephole 阶段是**原始形态**：
@@ -1289,7 +1288,7 @@ root `%13 = lshr i32 %12, 2`；`%12 = trunc(zext(%10))`、`%10 = add i32 %3, %9`
 
 **教训**：`docs §1.3` 说"dump 目标 pass 那一刻的 IR"，这次指的是**两种方向**——
 最终 IR 既可能比 peephole 脏（helper 还没降级），也可能比 peephole **干净**
-（InstCombine 事后做了等价的 demand 改写）。按最终 IR 反推 matcher 会写错形态。
+（InstCombine 事后做了等价的活跃性改写）。按最终 IR 反推 matcher 会写错形态。
 
 ### 改动（`lib/passes/summary/NativeRegisterPeephole.cpp`）
 
@@ -1474,7 +1473,7 @@ root `%13 = lshr i32 %12, 2`；`%12 = trunc(zext(%10))`、`%10 = add i32 %3, %9`
 6 个函数全是 internal：`format_time_us/s`、`stats_mean/stdev/percentile/within_stdev`、
 `FUN_81d0`。形态：窗口模型在入口读 `@ST0`/`@ST1`（load 上带
 `!notdec.x87.window.shift`），当作"被挤出窗口的旧值"传给 `notdec.x87.push`；
-range 侧 `rangeMayComeFromEntry` 用**函数出口级**的 MayEntry=0 拒绝入口值
+range 侧 `rangeMayComeFromEntry` 用**函数出口级**的 MayBeEntry=0 拒绝入口值
 （`NativeRegisterSummarySSA.cpp:6435`，和当初 main 的 RDI 是同一类"口径按整函数
 而不是按读取点"的问题），于是 phi 兜底生成 `notdec.unknown.i80`。
 
@@ -1736,9 +1735,9 @@ native frame store 使用；77 个 missing_binding 告警里 **19** 个属于这
 
 修法候选（要先定一个再动手）：
 
-1. **后向 demand / 活跃性**：void 函数里 @RAX 没有 exit demand → `store @RAX` 死
+1. **后向活跃性 / 活跃性**：void 函数里 @RAX 没有 exit 活跃性 → `store @RAX` 死
    → pop load 死 → frame 槽没有活 load → push store 死 → RCX 入口读消失。
-   最根本，等于给 summary 补一条"寄存器 store 看 exit demand、frame store 看槽的
+   最根本，等于给 summary 补一条"寄存器 store 看 出口活跃性、frame store 看槽的
    活 load"的后向活跃性；改动最大，但一次能扫掉一大片。
 2. **frame 层结构性匹配**：push 的源寄存器与 pop 的目标寄存器不同（`push %rcx` /
    `pop %rax`），且弹出值在块内没有被读 → 判为对齐填充，删掉这一对。
@@ -1761,11 +1760,11 @@ void），这一类别算预期内的保守占位。
 RSI/R8/R9 的 range 值变成 unknown，phi 一路汇到 `call void %84(...)` 的实参。
 这些寄存器在该调用点并不是真实参数（compiler 只把 SIL 等低位当 scratch 用），
 所以按 (A) 把伪形参去掉后，这一层会跟着大幅下降；剩下真正路径不敏感的部分再单独
-评估（需要 per-path demand，属于大改）。
+评估（需要 per-path 活跃性，属于大改）。
 
 ### 6. 下一步
 
-下一个动手目标定为 (A)，三个候选里先选 1（后向 demand）还是 2（结构性匹配）需要
+下一个动手目标定为 (A)，三个候选里先选 1（后向活跃性）还是 2（结构性匹配）需要
 先定：1 更根本、覆盖面大但风险高；2 小、能立刻消掉这批，但只治 push/pop 这一种
 写法。
 
@@ -1776,7 +1775,7 @@ RSI/R8/R9 的 range 值变成 unknown，phi 一路汇到 `call void %84(...)` �
 > 对，在 planRegisterRanges 里也考虑一下调用边界吧。应该还好
 
 做法：新增 `addCallParamRangeBoundaries`（NativeRegisterSummarySSA.cpp，紧挨
-addSummaryDemandRangeBoundaries 之后调用）。遍历本函数里 `isAnalyzableCall` 的
+addSummaryLiveOutRangeBoundaries 之后调用）。遍历本函数里 `isAnalyzableCall` 的
 调用点，对拿得到 shape 的（直接调用；间接调用的 shape 是规划之后
 addIndirectCallsiteShapes 现推的，这里拿不到）把 `callParamSlots()` 里每个带
 Unit 的槽位 [offset, size) 加成边界。这样 callee 形参槽位请求天然整段平铺，走
@@ -1913,18 +1912,18 @@ NativeRegisterSummary.cpp 里早就有保存/恢复建模：
 - 改成"一切调用都算读"又太粗：FUN_17f60 错误分支的 pop 走
   `pop %rdx; jmp die`，被当成活，修复失效。
 - 最终按**逐寄存器**判断：callMayReadRegister 对外部调用看 shape 的输入槽、对内部
-  调用看 bottom-up effect 的 ReadEntry，未知外部/间接/effect 未算出才保守当读；
+  调用看 bottom-up effect 的 MayUseEntry，未知外部/间接/effect 未算出才保守当读；
   callee 不碰这个寄存器就继续往后走。这样 FUN_17f60 的两条 pop 路径都判死，
   真实 spill 又保住。
 
 ### 4. 单测（native_register_summary_test.cpp）
 
 - testStackAdjustmentPushIsNotEntryRead：`push RCX（入口值）→ call → pop 进
-  RAX → ret`，断言 RCX.ReadEntry == false；
+  RAX → ret`，断言 RCX.MayUseEntry == false；
 - testCallerSavedSaveRestoreIsEntryRead：同样 push，但 pop 写回 RCX，断言
-  ReadEntry == true（真 save/restore 不能被吃掉）；
+  MayUseEntry == true（真 save/restore 不能被吃掉）；
 - testStackAdjustmentPopUseKeepsEntryRead：pop 进 RAX 后又有 `load @RAX`，
-  断言 ReadEntry == true（保守不放行）。
+  断言 MayUseEntry == true（保守不放行）。
 
 ### 5. 效果
 
@@ -2160,7 +2159,7 @@ FUN_3acd0 2、FUN_e78d / FUN_23c64 / buffer_copy_string_len_lc 各 1。
   有 LocalDefinition 证据，于是没走兜底、也没出 unknown；
 - 无证据时 addIndirectCallsiteShapes 走 addAbiInputParamSlots 兜底：把 6 个 SysV
   整型入参寄存器全当形参 → 调用点凭空要 5 个值 → range SSA 沿循环回边把需求拉回
-  函数入口 → 这些寄存器在 summary 里 MayEntry=0（被调用 clobber 过），
+  函数入口 → 这些寄存器在 summary 里 MayBeEntry=0（被调用 clobber 过），
   entryRangeInput 拒绝 → `notdec.unknown`。
 
 ### 2. 修法
@@ -2199,7 +2198,7 @@ lighttpd 的 config_plugin_values_init / network_init 签名里挂着 `i24 %R8.a
 
 - 函数在某处读了 R8 的 32 位（`partial_read.i64.i32(@R8, 0)`）；
 - 但低字节在那之前被**无条件**写过（`partial_write.i64.i8(@R8, ..., 0)`）→
-  MayEntry 只剩 bit 8..32；readRegister 记 `ReadEntry = MayEntry & readMask =
+  MayBeEntry 只剩 bit 8..32；readRegister 记 `MayUseEntry = MayBeEntry & readMask =
   0xFFFFFF00`；
 - buildInitialSignatureShapes 把这个连续段变成 i24 形参槽 [8:32) → 所有调用点都要给
   R8 补这 24 位；调用点那边 R8 又来自别的 Mixed 调用 → unknown。
@@ -2239,13 +2238,13 @@ testPartialEntryMaskDoesNotCreateNarrowParam：先无条件写 R8 低字节再�
 config_plugin_values_init、config_read、main 都在其中）。
 
 临时调试（`readRegister` 记录"谁把入口读记到 R9 上" + `transferCall` 打印
-callee effect 的 ReadEntry）指向一个源头：
+callee effect 的 MayUseEntry）指向一个源头：
 
 - `log_pri` 的 body 里 R9 被当成**固定形参** R9。它的 DWARF 原型是
   `void log_pri(log_error_st*, const char*, unsigned, int, const char*, ...)`，
   5 个固定 GP 参数，变参只剩 R9；
 - 于是所有调过 `log_pri` 的函数都被记成"读过自己的入口 R9"
-  （`applyFunctionEffect` 把 callee 的 ReadEntry 按 caller 的 MayEntry 传播回来）；
+  （`applyFunctionEffect` 把 callee 的 MayUseEntry 按 caller 的 MayBeEntry 传播回来）；
 - 这些函数（`network_init` = FUN_10e2f 等）的签名多出一个 `i64 %R9.arg`，
   它们自己的调用点没有 R9 值，只能退化成 `call_effect_mixed` 占位，级联。
 
