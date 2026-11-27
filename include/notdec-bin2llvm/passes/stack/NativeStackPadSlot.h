@@ -31,18 +31,18 @@ namespace notdec::bin2llvm {
 //
 // 判定不依赖寄存器活性：
 //   - 补位槽按“位置 + 槽不可观察”判定（D 已知时精确）；
-//   - 回收侧按“槽里存的不是该寄存器自己的旧值 ⇒ 该寄存器必死”判定（局部判据）。
+//   - 回收侧按“槽里存的不是该寄存器自己的旧值 ⇒ 该寄存器必死”判定。这个判据
+//     目前是局部的（当前块 + 直接前驱），会漏掉非 entry block 的同寄存器 push；
+//     FUN_100ec0 这类 shrink-wrapped 序言因此会误删真实的 callee-saved 恢复。
+//     这是已知问题，修判定之前不要把它当成“补位 pop 一定可删”的证据。
 struct NativeStackPadSlotOptions {
-  // false 时只统计不改写，用于在真实二进制上量收益。
+  // false 时只统计不改写，用于在真实二进制上量收益。true 时补位 push 和回收
+  // pop 一起改写——没有“只改一半”的模式：它们本来就是同一个假内存往返的两端。
   bool Rewrite = true;
   bool PrintExamples = false;
   unsigned MaxExamples = 8;
   // 没有可靠 D 的外部 callee 是否也按启发式识别调用点补位。默认关闭。
   bool UnknownExternalCallee = false;
-  // 回收侧的 pop 也改写成纯 SP 加法。默认开：补位槽的 push/pop 本来就是假的
-  // 内存往返，消掉它是对的；删掉 pop 的 `store @REG` 会让下游退化成寄存器读
-  // （hexx64 实测 4952 -> 6670），这是“寄存器读”这个指标的代价，不是错误。
-  bool RewriteReclaims = true;
 };
 
 struct NativeStackPadSlotSummary {

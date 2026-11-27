@@ -94,10 +94,8 @@ struct NativeIROverrideOptions {
 // `--config` 只跑这一段：给 IR 输入一份只含 `stack-pad-slot` 的 pipeline，就是
 // 一个秒级的判据调试入口。
 struct NativeStackPadSlotConfig {
+  // true：补位 push 和回收 pop 一起改写；false：只统计不改写。
   bool Rewrite = true;
-  // 回收侧 pop 的改写默认开启。删掉 pop 的 store-to-register 会让下游退化成
-  // 寄存器读（hexx64 实测 4952 -> 6670），这是指标代价，不是语义错误。
-  bool RewriteReclaims = true;
   bool UnknownExternalCallee = false;
 };
 

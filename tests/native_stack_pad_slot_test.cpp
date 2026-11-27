@@ -200,32 +200,6 @@ void testPadPushAndReclaim() {
         "module verifies after the pass");
 }
 
-// 显式关掉回收侧改写时，只删补位 push 的 store，回收 pop 原样保留。
-void testReclaimRewriteOptOut() {
-  llvm::LLVMContext context;
-  llvm::Module module("stack-pad-slot-push-only", context);
-  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
-  llvm::GlobalVariable *r10 = createRegisterGlobal(module, "R10");
-  llvm::GlobalVariable *r11 = createRegisterGlobal(module, "R11");
-  (void)createRegisterGlobal(module, "RDI");
-  attachAbi(module);
-  buildCallee(module, rsp);
-  llvm::Function *caller = buildCaller(module, rsp, r10, r11);
-
-  notdec::bin2llvm::NativeStackPadSlotOptions options;
-  options.Rewrite = true;
-  options.RewriteReclaims = false;
-  auto summary = notdec::bin2llvm::runNativeStackPadSlot(module, options);
-
-  check(summary.PadPushesFound == 1, "pad push found when reclaims are kept");
-  check(summary.PadPushesRewritten == 1, "pad push rewritten");
-  check(summary.ReclaimLoadsRewritten == 0, "reclaim pops kept on opt-out");
-  check(countLoadsOf(*caller, r10) == 0, "pad push register read removed");
-  check(countStoresTo(*caller, r11) == 1, "reclaim register write kept");
-  check(!llvm::verifyModule(module, &llvm::errs()),
-        "module verifies after the push-only rewrite");
-}
-
 // 序言补位：callee-saved 保存之后、帧分配之前的那条 -8 register push。
 void testProloguePad() {
   llvm::LLVMContext context;
@@ -343,7 +317,6 @@ void testStatisticsOnly() {
 
 int main() {
   testPadPushAndReclaim();
-  testReclaimRewriteOptOut();
   testProloguePad();
   testSameRegisterSpillKept();
   testStatisticsOnly();

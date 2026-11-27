@@ -318,18 +318,20 @@ runNativeRegisterSummary(...);                 // 232
 2. 若是前者：把局部配对的范围扩到支配前驱，或对“槽只被 pop 读”的槽放开。
 3. 之后重测 R10/R11 透传与 `--register-read-audit` 总量。
 
-### 收敛结论（2026-11-27 收尾）
+### 收敛结论（2026-11-27 收尾；2026-11-28 更正）
 
-一个反直觉的实测结果，决定了默认行为：
+- **不能拿寄存器读数量当判据**。关掉回收侧时 R12/R13/R14 的 Demand 图几乎消失，
+  是因为假的 pop 定义压住了下游，不是因为 pop 真的该保留：hexx64 上
+  `reads 4952 → 6670`（+1718）是下游退化的读数，不是“删错了”的证据。
+- **补位 push 和回收 pop 是同一个假“寄存器→内存→寄存器”往返的两端**。只删 push
+  的半改写既不是生产口径，也会让统计和改写看到不同的槽分类。现在只有一个开关：
+  `rewrite=true` 时两者一起删，`rewrite=false` 时只统计不改 IR。
+- **已知问题**：回收判定用的是局部同寄存器配对（当前块 + 直接前驱）和 entry-only
+  的 prologue save 扫描。`FUN_100ec0` 的 push R12/RBP/RBX 在 bb_100ec5、pop 在
+  bb_100f01，三条真实 restore 被误删；final IR 返回 `{i64,i64}`，RBX 返回槽取的是
+  循环里的下一个指针，而不是被保存的入口 RBX。详见文末“根因更正”。
 
-- **改写回收侧的 pop 是净损失**。pop 的 `store %v, @REG` 是下游读者唯一的定义；
-  删掉它以后，下游全部变成“没有定义”的寄存器读。hexx64 实测
-  `reads 4952 → 6670`（+1718），因此 `RewriteReclaims` 默认关闭。
-- **只删补位 push 的 store 是净收益**：`reads 4952 → 4926`，
-  `range_entry 477 → 456`，R10 pass_through `403 → 399`，R11 `421 → 416`。
-  pop 的 load 之后读到的是“没人写过的槽”，但那本来就是 don't care 的补位内容。
-
-最终配置：`Rewrite=true`、`RewriteReclaims=false`。82 条补位 push 被删，
+82 条补位 push + 5967 条回收 `load+store` 在 `rewrite=true` 下一起改写，
 `pad_observed_skipped=0`。
 
 ### 目标函数 FUN_334770 的验证
@@ -355,10 +357,14 @@ R10 的 448 节点 / 399 透传不是由 FUN_334770 单独支撑的。去掉这�
 
 ### 回归
 
-- `ctest`：24 项里 23 项通过。失败项 `notdec.register_elimination.stack`
+- `ctest`：当时 24 项里 23 项通过。失败项 `notdec.register_elimination.stack`
   已用 `git stash` 核实是**改动前就有的**（干净源码同样失败）。
+  2026-11-28 现状：`stack-pad-slot` 变成独立 stage 后，`notdec.native_pipeline_config`
+  的 stage 数量期望（9/8）没更新，ctest 变成 22/24；这是测试未更新，不是本 pass
+  的语义回归。
 - `scripts/native-fortune-x86_64-regression.sh`：通过。
-- 新增 `notdec.native_stack_pad_slot`：5 个用例通过。
+- 新增 `notdec.native_stack_pad_slot`：当时 5 个用例通过；2026-11-28 删除
+  “只删 push”的 opt-out 用例后剩 4 个。
 
 ### 调试开关
 
@@ -373,7 +379,7 @@ R10 的 448 节点 / 399 透传不是由 FUN_334770 单独支撑的。去掉这�
 
 - `NativeStageKind::StackPadSlot` + 描述符 `"stack-pad-slot"`，默认 pipeline 里
   紧贴在 `register-elimination` 之前（顺序仍然由配置固定，没有变松）；
-- options：`rewrite`（默认 true）、`rewrite_reclaims`（默认 false）、
+- options：`rewrite`（默认 true；false = 只统计不改写）、
   `unknown_external_callee`（默认 false）；
 - 支持 IR 输入（`.bc`/`.ll`）+ 任意 pipeline 子集。
 
@@ -390,7 +396,7 @@ R10 的 448 节点 / 399 透传不是由 FUN_334770 单独支撑的。去掉这�
 ```json
 {"schema_version": 1,
  "pipeline": [{"stage": "stack-pad-slot",
-               "options": {"rewrite": true, "rewrite_reclaims": false}}]}
+               "options": {"rewrite": true}}]}
 ```
 
 ````bash
@@ -403,9 +409,9 @@ notdec-native-llvm /tmp/snap/000-instcombine-after.bc \
 补位槽的 push/pop 本来就是假的“寄存器→内存→寄存器”往返，**push 和 pop 都必须消掉**。
 先前为了压“寄存器读”把回收侧关掉，是把指标当成了目标。现在的口径：
 
-- `rewrite` 与 `rewrite_reclaims` 默认都开；
-- 下游裸寄存器读变多是**值表示**问题的代价，不在这个 pass 里做缓解（不做 clobber
-  占位、不做 unknown 替换）。
+- `rewrite` 是唯一开关：true 时补位 push 和回收 pop 一起删；false 只统计；
+- 下游裸寄存器读变多不能反过来当“保留 pop”的理由；但也不能把它全部归因成
+  “缺第三种状态”（见下一节）。
 
 实测代价（hexx64，同一 lift）：
 
@@ -421,5 +427,48 @@ notdec-native-llvm /tmp/snap/000-instcombine-after.bc \
 从 `void @FUN_2300a0(i64)` 变成 `{i64,i64,i64,i64} @FUN_2300a0(i64)`，
 返回槽 metadata `!{i32 0, i32 0, !"RCX", i32 0, i32 64}`。
 
-**这是独立的“寄存器值表示”问题**（clobber 与 entry 之间缺第三种状态），应单独立项，
-不在补位槽 pass 里打补丁。
+**这不是单纯“缺第三种状态”就能解释的**：`FUN_2300a0` 这类函数里，被删的 pop
+到底是真的补位回收，还是 callee-saved 恢复，取决于 push 有没有被局部配对找到。
+局部判据漏掉非 entry 的 push 时，删掉的就是语义相关的 restore；range-SSA 的
+entry fallback 只是删定义后的表示层现象。第三态是独立议题，但先要把“哪些 pop
+真的可删”判对。
+
+### 根因更正（2026-11-28）
+
+上面的“净损失”结论和“第三态”归因都误导了后续排查。具体反例：
+
+`FUN_100ec0` 的序言在 `bb_100ec5`（不是 entry block）：
+
+```text
+load @R12; sub RSP,8; store -> [RSP]    ; push %r12
+load @RDI; store @R12                   ; 函数体把 R12 当临时寄存器
+load @RBP; push %rbp
+load @RBX; push %rbx
+```
+
+尾声在 `bb_100f01`（前驱是循环块 `bb_100ecf`）：
+
+```text
+load [RSP];    add RSP,8;  store -> @RBX   ; pop %rbx
+load [RSP+8];  add RSP,16; store -> @RBP   ; pop %rbp
+load [RSP+16]; add RSP,24; store -> @R12   ; pop %r12
+```
+
+三条都是正常的 callee-saved 恢复，但旧开关打开时它们被当回收 pop 删了：
+
+- `collectPrologueSaveSlots()` 只扫 entry block，这三个 push 没被登记；
+- `pushOfSameRegisterNear()` 只看当前块 + 直接前驱，pop 和 push 隔着循环块，
+  配不上；
+- 于是函数不再恢复 RBX/RBP/R12；final IR 把 `FUN_100ec0` 改成
+  `{i64,i64}`，RBX 返回槽取循环里的下一个指针（`%unique_df00_820`），
+  不是被保存的入口 RBX。
+
+结论：
+
+1. `rewrite_reclaims` 不应是独立开关，已删除并并入 `rewrite`：true 时 push/pop
+   一起删，false 只统计。没有“只删 push”的模式。
+2. “clobber/entry 缺第三态”是删定义后的表示层现象，不是这批 Demand 图膨胀的
+   根因；根因是回收判定漏掉非 entry 的同寄存器 push。
+3. 判定本身待修：需要函数级（或按槽的）同寄存器 push/pop 配对，至少覆盖
+   shrink-wrapped 序言和共享尾声；修好之前，`FUN_100ec0` 这类形态仍会被误删。
+

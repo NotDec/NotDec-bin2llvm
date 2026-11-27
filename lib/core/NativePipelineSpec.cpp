@@ -365,15 +365,12 @@ bool parseInstCombineOptions(const Object &Options, StringRef Path,
 
 bool parseStackPadSlotOptions(const Object &Options, StringRef Path,
                               NativeStageConfig &Stage, std::string &Error) {
-  if (!checkKeys(Options,
-                 {"rewrite", "rewrite_reclaims", "unknown_external_callee"},
-                 Path, Error)) {
+  if (!checkKeys(Options, {"rewrite", "unknown_external_callee"}, Path,
+                 Error)) {
     return false;
   }
   NativeStackPadSlotConfig &Pad = Stage.StackPadSlot;
   return readBool(Options, "rewrite", Pad.Rewrite, Path, Error) &&
-         readBool(Options, "rewrite_reclaims", Pad.RewriteReclaims, Path,
-                  Error) &&
          readBool(Options, "unknown_external_callee",
                   Pad.UnknownExternalCallee, Path, Error);
 }
@@ -899,7 +896,6 @@ Object nativeStageOptionsToJson(const NativeStageConfig &Stage) {
     break;
   case NativeStageKind::StackPadSlot:
     Options["rewrite"] = Stage.StackPadSlot.Rewrite;
-    Options["rewrite_reclaims"] = Stage.StackPadSlot.RewriteReclaims;
     Options["unknown_external_callee"] =
         Stage.StackPadSlot.UnknownExternalCallee;
     break;

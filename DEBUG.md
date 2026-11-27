@@ -161,7 +161,7 @@ build/bin/notdec-native-llvm /path/to/bin --all-confirmed --register-ssa-summary
 cat > /tmp/one.json <<'EOF2'
 {"schema_version": 1,
  "pipeline": [{"stage": "stack-pad-slot",
-               "options": {"rewrite": true, "rewrite_reclaims": true}}]}
+               "options": {"rewrite": true}}]}
 EOF2
 build/bin/notdec-native-llvm /tmp/snap/000-instcombine-after.bc \
   --config /tmp/one.json --register-ssa-summary -o /tmp/one.ll

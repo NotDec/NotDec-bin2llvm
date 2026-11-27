@@ -689,9 +689,9 @@ private:
       }
       example("RECLAIM", "off=" + std::to_string(access->Address.Offset) +
                              " reg=" + record.Register);
-      if (Options.RewriteReclaims) {
-        ReclaimLoadsToRemove.insert(load);
-      }
+      // 回收 pop 的 load 不算补位槽的“存活读者”，无论这次是否真的改写；
+      // 统计模式和改写模式必须看到同一个槽分类。
+      ReclaimLoadsToRemove.insert(load);
       PendingReclaims.push_back(record);
     }
   }
@@ -731,10 +731,9 @@ private:
       llvm::RecursivelyDeleteTriviallyDeadInstructions(value);
       llvm::RecursivelyDeleteTriviallyDeadInstructions(pointer);
     }
-    if (!Options.RewriteReclaims) {
-      return;
-    }
-    // 回收：删掉 load 和寄存器写，保留 SP 更新。
+    // 回收：删掉 load 和寄存器写，保留 SP 更新。补位 push/pop 是同一个假
+    // 内存往返的两端；`Rewrite=true` 就一起删，没有只删 push 的模式。
+    // 已知问题：回收判定是局部的，会漏掉非 entry 的同寄存器 push（见头文件）。
     for (const PopRecord &record : PendingReclaims) {
       if (record.RegisterStore->getParent() == nullptr ||
           record.Load->getParent() == nullptr) {

@@ -287,7 +287,6 @@ bool runStackPadSlotStage(const NativeStageConfig &Stage,
   const NativeStackPadSlotConfig &Config = Stage.StackPadSlot;
   NativeStackPadSlotOptions Options;
   Options.Rewrite = Config.Rewrite;
-  Options.RewriteReclaims = Config.RewriteReclaims;
   Options.UnknownExternalCallee = Config.UnknownExternalCallee;
   Options.PrintExamples = Context.PrintSummary;
   NativeStackPadSlotSummary Summary =
