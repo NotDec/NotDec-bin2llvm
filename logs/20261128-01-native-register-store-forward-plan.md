@@ -88,5 +88,17 @@ source。结论：source 定位是对的，但修复点在这些函数（以及�
 - `ctest`：22/24 通过，仍只剩既有的 `native_pipeline_config` 与
   `register_elimination.stack` 两个失败。
 - fortune x86_64 / i386 回归脚本：通过（0.75 s / 0.81 s）。
-- 全量 hexx64 pipeline（`/tmp/new_final.ll`）正在后台跑，完成后补：
-  verify、`@CF/@ZF` 残留、与 `/tmp/base_final.ll` 的差异。（见后续更新。）
+- 全量 hexx64 pipeline（`/tmp/new_final.ll`，与 `/tmp/base_final.ll` 同输入同参数）：
+  - `llvm-as` + `opt -passes=verify` 通过；
+  - `--register-read-audit`：reads 6,667 两边一样，`unobserved` 138 → 69
+    （`dead` 136 → 69，`cycle` 2 → 0），unknown 两边都是 28，
+    `@CF/@ZF` 残留两边都是 0；
+  - 逐函数 diff：3,850 个函数只是 SSA 编号位移（指令条数不变），42 个函数
+    大小变了、总共 +1,243 行。最大一处是 FUN_112e30（35 → 785 行）：两边
+    summary IR 的 CFG 完全一样（84 个块），是 rewrite 阶段的 DCE/接口裁剪
+    决策不同（前递把一个 `load @RAX` 变成常量，常量指针存进参数缓冲后
+    escape 判定更保守），不是折叠本身产出的代码。最终 IR verify 通过，
+    register read 总量不变，先按"少裁了"记录；是否要收敛这 42 个函数的
+    裁剪，另开一轮评估。
+  - 同二进制的第二次全量跑正在后台做确定性对照（若两次输出不同，上面逐函数
+    diff 的解释要打折扣）。
