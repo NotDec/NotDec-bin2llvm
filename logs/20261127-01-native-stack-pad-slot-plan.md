@@ -326,13 +326,14 @@ runNativeRegisterSummary(...);                 // 232
 - **补位 push 和回收 pop 是同一个假“寄存器→内存→寄存器”往返的两端**。只删 push
   的半改写既不是生产口径，也会让统计和改写看到不同的槽分类。现在只有一个开关：
   `rewrite=true` 时两者一起删，`rewrite=false` 时只统计不改 IR。
-- **已知问题**：回收判定用的是局部同寄存器配对（当前块 + 直接前驱）和 entry-only
-  的 prologue save 扫描。`FUN_100ec0` 的 push R12/RBP/RBX 在 bb_100ec5、pop 在
-  bb_100f01，三条真实 restore 被误删；final IR 返回 `{i64,i64}`，RBX 返回槽取的是
-  循环里的下一个指针，而不是被保存的入口 RBX。详见文末“根因更正”。
+- **当时的问题（2026-11-28 已修）**：回收判定用的是局部同寄存器配对（当前块 +
+  直接前驱）和 entry-only 的 prologue save 扫描。`FUN_100ec0` 的 push
+  R12/RBP/RBX 在 bb_100ec5、pop 在 bb_100f01，三条真实 restore 被误删；
+  final IR 返回 `{i64,i64}`，RBX 返回槽取的是循环里的下一个指针，而不是被保存的
+  入口 RBX。修法见文末“根因更正”。
 
-82 条补位 push + 5967 条回收 `load+store` 在 `rewrite=true` 下一起改写，
-`pad_observed_skipped=0`。
+82 条补位 push + 5967 条回收 `load+store` 在旧判定下被改写；修判定后回收改写
+2472 条（真实 restore 保留），`pad_observed_skipped=0` 不变。
 
 ### 目标函数 FUN_334770 的验证
 
@@ -469,6 +470,22 @@ load [RSP+16]; add RSP,24; store -> @R12   ; pop %r12
    一起删，false 只统计。没有“只删 push”的模式。
 2. “clobber/entry 缺第三态”是删定义后的表示层现象，不是这批 Demand 图膨胀的
    根因；根因是回收判定漏掉非 entry 的同寄存器 push。
-3. 判定本身待修：需要函数级（或按槽的）同寄存器 push/pop 配对，至少覆盖
-   shrink-wrapped 序言和共享尾声；修好之前，`FUN_100ec0` 这类形态仍会被误删。
+3. 判定已修（2026-11-28）：`identifyReclaims` 现在只在“同寄存器的 push 不是
+   补位 push”时才保留 pop。实现分成三步：
+   - `collectReclaimCandidates()` 先把所有 pop 形态的 load 归类（让补位槽判定
+     不把 pop 自己当存活读者），不决定删不删；
+   - `identifyCallsitePads()` / `identifyProloguePad()` 先识别补位 push；
+   - `buildNonPadPushRegisters()` 收集“非补位”的 (槽, 寄存器)，`identifyReclaims()`
+     对每个 pop 查这张表；局部配对仍保留，先做便宜的判断。
+   这样 `FUN_100ec0` 的 R12/RBP/RBX push 在非补位表里，pop 保留；`FUN_334770`
+   共享槽上的 pad push 被排除，`pop %r11/%r12` 仍删。
+
+   验证（hexx64 快照，只跑 `stack-pad-slot`，7 s）：
+   - `pad_pushes_rewritten=82`、`pad_observed_skipped=0`，补位 push 收益不变；
+   - `reclaims_rewritten 5967 → 2472`，`reclaim_same_reg 17665 → 21160`，
+     多保留的正是真实 save/restore；
+   - `FUN_100ec0` 的 pad 输出与“完全不做回收改写”的 IR 逐行一致
+     （RBX/RBP/R12 三条 `load+store` 都在）；
+   - `FUN_334770` 共享尾声上的 `pop %r11/%r12` 仍被删。
+   未重跑完整 RE / ctest（时间原因）；本次只保证 pad stage 的 IR 形态正确。
 

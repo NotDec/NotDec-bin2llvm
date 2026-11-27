@@ -31,10 +31,10 @@ namespace notdec::bin2llvm {
 //
 // 判定不依赖寄存器活性：
 //   - 补位槽按“位置 + 槽不可观察”判定（D 已知时精确）；
-//   - 回收侧按“槽里存的不是该寄存器自己的旧值 ⇒ 该寄存器必死”判定。这个判据
-//     目前是局部的（当前块 + 直接前驱），会漏掉非 entry block 的同寄存器 push；
-//     FUN_100ec0 这类 shrink-wrapped 序言因此会误删真实的 callee-saved 恢复。
-//     这是已知问题，修判定之前不要把它当成“补位 pop 一定可删”的证据。
+//   - 回收侧按“槽里存过同一个寄存器、且那个 push 不是补位 push”判定：
+//     局部配对覆盖同块/直接前驱，函数级 NonPadPushRegistersBySlot 兜底
+//     非 entry 序言和共享尾声（FUN_100ec0）；共享补位槽上同寄存器的 pad push
+//     不算真实保存，pop 仍可删。
 struct NativeStackPadSlotOptions {
   // false 时只统计不改写，用于在真实二进制上量收益。true 时补位 push 和回收
   // pop 一起改写——没有“只改一半”的模式：它们本来就是同一个假内存往返的两端。

@@ -218,10 +218,14 @@ public:
 
   void run() {
     collectSlotFacts();
-    // 回收侧先判定：补位槽的“没有存活读者”要用到它的结果。
-    identifyReclaims();
+    // 先把所有 pop 形态的 load 归类：补位槽的“没有存活读者”要用到它。
+    // 真正删不删在 identifyReclaims 里决定——那之前要先知道哪些 push 是补位 push，
+    // 才能区分“同寄存器的补位 push”（pop 可删）和“同寄存器的真实保存”（不能删）。
+    collectReclaimCandidates();
     identifyCallsitePads();
     identifyProloguePad();
+    buildNonPadPushRegisters();
+    identifyReclaims();
     if (Options.Rewrite) {
       applyRewrites();
     }
@@ -239,6 +243,7 @@ private:
     llvm::StoreInst *RegisterStore = nullptr;
     SlotKey Key;
     std::string Register;
+    int64_t Offset = 0;
   };
 
   void example(llvm::StringRef kind, llvm::StringRef detail) {
@@ -277,7 +282,6 @@ private:
         record.Store = store;
         record.Key = access->Key;
         record.Register = registerNameOf(value->getPointerOperand());
-        PushRegistersBySlot[access->Key].insert(record.Register);
         PushRecordByStore[store] = record;
       }
     }
@@ -609,6 +613,35 @@ private:
   }
 
 
+  // 函数级同寄存器 push：覆盖非 entry 的序言（shrink-wrapped）和共享尾声。
+  // 局部配对只看当前块 + 直接前驱，会漏掉 push 在远端块、pop 在共享尾声的
+  // 真实 save/restore（FUN_100ec0：push 在 bb_100ec5，pop 在 bb_100f01）。
+  // 只统计“非补位”的 push：共享补位槽上的同寄存器 pad push 不应该让 pop 保留，
+  // 否则 FUN_334770 那种一个槽被多个调用点共用的形态就永远删不掉。
+  bool slotHasNonPadSameRegisterPush(const SlotKey &key,
+                                     const std::string &reg) const {
+    auto found = NonPadPushRegistersBySlot.find(key);
+    return found != NonPadPushRegistersBySlot.end() &&
+           found->second.count(reg) != 0;
+  }
+
+  void buildNonPadPushRegisters() {
+    std::set<llvm::StoreInst *> padPushes;
+    for (llvm::StoreInst *store : PendingCallsitePushes) {
+      padPushes.insert(store);
+    }
+    for (llvm::StoreInst *store : PendingProloguePushes) {
+      padPushes.insert(store);
+    }
+    NonPadPushRegistersBySlot.clear();
+    for (const auto &[store, record] : PushRecordByStore) {
+      if (padPushes.count(store) != 0) {
+        continue;
+      }
+      NonPadPushRegistersBySlot[record.Key].insert(record.Register);
+    }
+  }
+
   bool pushOfSameRegisterNear(llvm::Instruction &pop, const SlotKey &key,
                               const std::string &reg) {
     llvm::BasicBlock *block = pop.getParent();
@@ -648,7 +681,10 @@ private:
     return false;
   }
 
-  void identifyReclaims() {
+  // 第一遍：只找 pop 形态的 load（load [SP] + store @REG），不决定删不删。
+  // 把它们放进 ReclaimLoadsToRemove，让后续补位槽判定不把 pop 自身当成
+  // “存活读者”；真正的删除在 identifyReclaims 里由 push 的性质决定。
+  void collectReclaimCandidates() {
     for (llvm::Instruction &inst : llvm::instructions(F)) {
       auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst);
       if (load == nullptr || load->isVolatile() || load->isAtomic()) {
@@ -676,24 +712,35 @@ private:
       record.RegisterStore = store;
       record.Key = access->Key;
       record.Register = registerNameOf(store->getPointerOperand());
-      // 序言保存槽：尾声的 pop 是真恢复，永远不动。
-      if (PrologueSaveSlots.count(access->Key) != 0) {
-        ++Summary.ReclaimSameRegisterSkipped;
-        continue;
-      }
-      // 局部配对：只看本块和直接前驱里写这个槽的 push。补位槽会被多个调用点
-      // 共用，用“全函数里有没有同寄存器 push”会过度否决。
-      if (pushOfSameRegisterNear(*load, access->Key, record.Register)) {
-        ++Summary.ReclaimSameRegisterSkipped;
-        continue;
-      }
-      example("RECLAIM", "off=" + std::to_string(access->Address.Offset) +
-                             " reg=" + record.Register);
-      // 回收 pop 的 load 不算补位槽的“存活读者”，无论这次是否真的改写；
-      // 统计模式和改写模式必须看到同一个槽分类。
+      record.Offset = access->Address.Offset;
       ReclaimLoadsToRemove.insert(load);
       PendingReclaims.push_back(record);
     }
+  }
+
+  // 第二遍：在补位 push 已经识别出来之后，决定哪些 pop 真的可以删。
+  void identifyReclaims() {
+    std::vector<PopRecord> pending;
+    pending.reserve(PendingReclaims.size());
+    for (const PopRecord &record : PendingReclaims) {
+      // 序言保存槽：尾声的 pop 是真恢复，永远不动。
+      if (PrologueSaveSlots.count(record.Key) != 0) {
+        ++Summary.ReclaimSameRegisterSkipped;
+        continue;
+      }
+      // 槽里存过同一个寄存器的非补位 push：这是真实的 save/restore，或至少
+      // 不能证明是补位回收。局部配对先覆盖常见情形；函数级集合兜底非 entry
+      // 序言和共享尾声（FUN_100ec0）。保守起见宁可保留，不误删。
+      if (pushOfSameRegisterNear(*record.Load, record.Key, record.Register) ||
+          slotHasNonPadSameRegisterPush(record.Key, record.Register)) {
+        ++Summary.ReclaimSameRegisterSkipped;
+        continue;
+      }
+      example("RECLAIM",
+              "off=" + std::to_string(record.Offset) + " reg=" + record.Register);
+      pending.push_back(record);
+    }
+    PendingReclaims = std::move(pending);
   }
 
   static bool isRegisterGlobalUser(const llvm::LoadInst *load) {
@@ -733,7 +780,7 @@ private:
     }
     // 回收：删掉 load 和寄存器写，保留 SP 更新。补位 push/pop 是同一个假
     // 内存往返的两端；`Rewrite=true` 就一起删，没有只删 push 的模式。
-    // 已知问题：回收判定是局部的，会漏掉非 entry 的同寄存器 push（见头文件）。
+    // 真实 save/restore 在 identifyReclaims 里已经排除。
     for (const PopRecord &record : PendingReclaims) {
       if (record.RegisterStore->getParent() == nullptr ||
           record.Load->getParent() == nullptr) {
@@ -765,10 +812,12 @@ public:
 
 private:
   std::string TraceFunction;
-  std::map<SlotKey, std::set<std::string>> PushRegistersBySlot;
   std::map<SlotKey, std::vector<llvm::LoadInst *>> LoadsBySlot;
+  // 所有 pop 形态的 load；补位槽判定把它们当“非观察读”，避免 pop 自己把槽否掉。
+  // 真正删除的集合是 PendingReclaims（identifyReclaims 过滤后的结果）。
   llvm::SmallPtrSet<llvm::LoadInst *, 16> ReclaimLoadsToRemove;
   std::set<SlotKey> PrologueSaveSlots;
+  std::map<SlotKey, std::set<std::string>> NonPadPushRegistersBySlot;
   std::map<llvm::StoreInst *, PushRecord> PushRecordByStore;
   std::vector<llvm::StoreInst *> PendingCallsitePushes;
   std::vector<llvm::StoreInst *> PendingProloguePushes;
