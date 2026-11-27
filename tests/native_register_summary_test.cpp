@@ -1640,6 +1640,278 @@ bool testNarrowPartialAccessesOffByDefault() {
                 "module failed verifier after default narrow test");
 }
 
+const notdec::bin2llvm::NativeRegisterDemandOriginReport *
+demandOriginReport(const notdec::bin2llvm::NativeRegisterSummary &summary,
+                   const std::string &registerName) {
+  for (const auto &report : summary.DemandOrigins) {
+    if (report.RegisterName == registerName) {
+      return &report;
+    }
+  }
+  return nullptr;
+}
+
+bool hasOriginSource(
+    const notdec::bin2llvm::NativeRegisterDemandOriginReport &report,
+    const std::string &fnName) {
+  for (const auto &src : report.Sources) {
+    if (src.FunctionName == fnName) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool testDemandOriginCalleeReadEntryThroughCaller() {
+  llvm::LLVMContext context;
+  llvm::Module module("demand-origin-callee-read-entry", context);
+  attachTestAbi(module);
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  llvm::GlobalVariable *r10 = createRegisterGlobal(module, "R10");
+  auto *voidFnTy = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+
+  llvm::Function *clobberer = llvm::Function::Create(
+      voidFnTy, llvm::GlobalValue::InternalLinkage, "clobberer", module);
+  {
+    llvm::IRBuilder<> b(llvm::BasicBlock::Create(context, "entry", clobberer));
+    storeRegister(b, r10, 7, "R10");
+    b.CreateRetVoid();
+  }
+
+  llvm::Function *reader = llvm::Function::Create(
+      voidFnTy, llvm::GlobalValue::InternalLinkage, "reader", module);
+  {
+    llvm::IRBuilder<> b(llvm::BasicBlock::Create(context, "entry", reader));
+    llvm::Value *v = loadRegister(b, r10, "R10", "r10_in");
+    storeRegisterValue(b, rax, v, "RAX");
+    b.CreateRetVoid();
+  }
+
+  llvm::Function *caller = llvm::Function::Create(
+      voidFnTy, llvm::GlobalValue::ExternalLinkage, "caller", module);
+  {
+    llvm::IRBuilder<> b(llvm::BasicBlock::Create(context, "entry", caller));
+    b.CreateCall(clobberer);
+    b.CreateCall(reader);
+    b.CreateRetVoid();
+  }
+
+  notdec::bin2llvm::NativeRegisterSummary summary =
+      notdec::bin2llvm::runNativeRegisterSummary(module);
+  const auto *r10Report = demandOriginReport(summary, "R10");
+  if (!expect(r10Report != nullptr, "missing R10 demand origin report")) {
+    return false;
+  }
+  return expect(r10Report->Sources.size() == 1,
+                "expected exactly 1 R10 source") &&
+         expect(r10Report->Sources[0].FunctionName == "reader",
+                "expected reader to be the R10 source, not caller") &&
+         expect(r10Report->Sources[0].LocalRead,
+                "expected reader source to be LocalRead") &&
+         expect(r10Report->PassThrough == 1,
+                "expected caller to be counted as pass_through") &&
+         expect(r10Report->UnexplainedSources.empty(),
+                "expected no unexplained sources for R10");
+}
+
+bool testDemandOriginCycleFindsLocalReader() {
+  llvm::LLVMContext context;
+  llvm::Module module("demand-origin-cycle", context);
+  attachTestAbi(module);
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  llvm::GlobalVariable *r10 = createRegisterGlobal(module, "R10");
+  auto *voidFnTy = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+
+  llvm::Function *fnA = llvm::Function::Create(
+      voidFnTy, llvm::GlobalValue::InternalLinkage, "fnA", module);
+  llvm::Function *fnB = llvm::Function::Create(
+      voidFnTy, llvm::GlobalValue::InternalLinkage, "fnB", module);
+
+  {
+    auto *entry = llvm::BasicBlock::Create(context, "entry", fnA);
+    auto *rec = llvm::BasicBlock::Create(context, "rec", fnA);
+    auto *exit = llvm::BasicBlock::Create(context, "exit", fnA);
+    llvm::IRBuilder<> b(entry);
+    llvm::Value *cond =
+        b.CreateICmpNE(loadRegister(b, rax, "RAX"), b.getInt64(0));
+    b.CreateCondBr(cond, rec, exit);
+    b.SetInsertPoint(rec);
+    b.CreateCall(fnB);
+    llvm::Value *v = loadRegister(b, r10, "R10", "r10_after_b");
+    storeRegisterValue(b, rax, v, "RAX");
+    b.CreateBr(exit);
+    b.SetInsertPoint(exit);
+    storeRegister(b, r10, 1, "R10");
+    b.CreateRetVoid();
+  }
+
+  {
+    auto *entry = llvm::BasicBlock::Create(context, "entry", fnB);
+    llvm::IRBuilder<> b(entry);
+    b.CreateCall(fnA);
+    b.CreateRetVoid();
+  }
+
+  notdec::bin2llvm::NativeRegisterSummary summary =
+      notdec::bin2llvm::runNativeRegisterSummary(module);
+  const auto *r10Report = demandOriginReport(summary, "R10");
+  if (!expect(r10Report != nullptr, "missing R10 report in cycle test")) {
+    return false;
+  }
+  return expect(hasOriginSource(*r10Report, "fnA"),
+                "expected fnA to be detected as source even inside cycle") &&
+         expect(!hasOriginSource(*r10Report, "fnB"),
+                "expected fnB not to be reported as source") &&
+         expect(r10Report->PassThrough == 1,
+                "expected fnB to be pass_through") &&
+         expect(r10Report->UnexplainedSources.empty(),
+                "expected no unexplained sources in cycle test");
+}
+
+bool testDemandOriginKilledCalleeReadEntryNotAdded() {
+  llvm::LLVMContext context;
+  llvm::Module module("demand-origin-killed-read", context);
+  attachTestAbi(module);
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  auto *voidFnTy = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+
+  llvm::Function *clobberer = llvm::Function::Create(
+      voidFnTy, llvm::GlobalValue::InternalLinkage, "clobberer", module);
+  {
+    llvm::IRBuilder<> b(llvm::BasicBlock::Create(context, "entry", clobberer));
+    storeRegister(b, rdi, 9, "RDI");
+    b.CreateRetVoid();
+  }
+
+  llvm::Function *normalArgCallee = llvm::Function::Create(
+      voidFnTy, llvm::GlobalValue::InternalLinkage, "normal_arg_callee",
+      module);
+  {
+    llvm::IRBuilder<> b(
+        llvm::BasicBlock::Create(context, "entry", normalArgCallee));
+    llvm::Value *v = loadRegister(b, rdi, "RDI");
+    storeRegisterValue(b, rax, v, "RAX");
+    b.CreateRetVoid();
+  }
+
+  llvm::Function *caller = llvm::Function::Create(
+      voidFnTy, llvm::GlobalValue::ExternalLinkage, "caller", module);
+  {
+    llvm::IRBuilder<> b(llvm::BasicBlock::Create(context, "entry", caller));
+    b.CreateCall(clobberer);
+    llvm::Value *v = loadRegister(b, rdi, "RDI");
+    storeRegisterValue(b, rax, v, "RAX");
+    storeRegister(b, rdi, 42, "RDI");
+    b.CreateCall(normalArgCallee);
+    b.CreateRetVoid();
+  }
+
+  notdec::bin2llvm::NativeRegisterSummary summary =
+      notdec::bin2llvm::runNativeRegisterSummary(module);
+  const auto *rdiReport = demandOriginReport(summary, "RDI");
+  if (!expect(rdiReport != nullptr, "missing RDI report in killed-read test")) {
+    return false;
+  }
+  return expect(hasOriginSource(*rdiReport, "caller"),
+                "expected caller to be local_read source") &&
+         expect(!hasOriginSource(*rdiReport, "normal_arg_callee"),
+                "killed callee ReadEntry should not be pulled into demand graph") &&
+         expect(rdiReport->UnexplainedSources.empty(),
+                "expected no unexplained sources in killed-read test");
+}
+
+bool testDemandOriginExternalArgSource() {
+  llvm::LLVMContext context;
+  llvm::Module module("demand-origin-external-arg", context);
+  attachTestAbi(module);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  auto *voidFnTy = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+
+  llvm::Function *extFn = llvm::Function::Create(
+      voidFnTy, llvm::GlobalValue::ExternalLinkage, "ext_fn", module);
+  llvm::Function *clobberer = llvm::Function::Create(
+      voidFnTy, llvm::GlobalValue::InternalLinkage, "clobberer", module);
+  {
+    llvm::IRBuilder<> b(llvm::BasicBlock::Create(context, "entry", clobberer));
+    storeRegister(b, rdi, 3, "RDI");
+    b.CreateRetVoid();
+  }
+  llvm::Function *caller = llvm::Function::Create(
+      voidFnTy, llvm::GlobalValue::ExternalLinkage, "caller", module);
+  {
+    llvm::IRBuilder<> b(llvm::BasicBlock::Create(context, "entry", caller));
+    b.CreateCall(clobberer);
+    b.CreateCall(extFn);
+    b.CreateRetVoid();
+  }
+
+  notdec::bin2llvm::NativeRegisterSummaryOptions options;
+  options.ExternalCallShapes["ext_fn"].Inputs.push_back(
+      registerInputSlot("RDI"));
+  notdec::bin2llvm::NativeRegisterSummary summary =
+      notdec::bin2llvm::runNativeRegisterSummary(module, options);
+  const auto *rdiReport = demandOriginReport(summary, "RDI");
+  if (!expect(rdiReport != nullptr, "missing RDI report in external-arg test")) {
+    return false;
+  }
+  return expect(rdiReport->Sources.size() == 1 &&
+                    rdiReport->Sources[0].FunctionName == "caller" &&
+                    rdiReport->Sources[0].ExternalArg,
+                "expected caller to be ExternalArg source") &&
+         expect(rdiReport->UnexplainedSources.empty(),
+                "expected no unexplained sources in external-arg test");
+}
+
+bool testDemandOriginSelfRecursionEntryRead() {
+  llvm::LLVMContext context;
+  llvm::Module module("demand-origin-self-recursion", context);
+  attachTestAbi(module);
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  llvm::GlobalVariable *r8 = createRegisterGlobal(module, "R8");
+  auto *voidFnTy = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+
+  llvm::Function *clobberer = llvm::Function::Create(
+      voidFnTy, llvm::GlobalValue::InternalLinkage, "clobberer", module);
+  {
+    llvm::IRBuilder<> b(llvm::BasicBlock::Create(context, "entry", clobberer));
+    storeRegister(b, r8, 5, "R8");
+    b.CreateRetVoid();
+  }
+
+  llvm::Function *rec = llvm::Function::Create(
+      voidFnTy, llvm::GlobalValue::ExternalLinkage, "self_rec", module);
+  {
+    auto *entry = llvm::BasicBlock::Create(context, "entry", rec);
+    auto *go = llvm::BasicBlock::Create(context, "go", rec);
+    auto *done = llvm::BasicBlock::Create(context, "done", rec);
+    llvm::IRBuilder<> b(entry);
+    llvm::Value *v = loadRegister(b, r8, "R8");
+    storeRegisterValue(b, rax, v, "RAX");
+    llvm::Value *cond = b.CreateICmpNE(v, b.getInt64(0));
+    b.CreateCondBr(cond, go, done);
+    b.SetInsertPoint(go);
+    b.CreateCall(clobberer);
+    b.CreateCall(rec);
+    b.CreateBr(done);
+    b.SetInsertPoint(done);
+    b.CreateRetVoid();
+  }
+
+  notdec::bin2llvm::NativeRegisterSummary summary =
+      notdec::bin2llvm::runNativeRegisterSummary(module);
+  const auto *r8Report = demandOriginReport(summary, "R8");
+  if (!expect(r8Report != nullptr, "missing R8 report in self-recursion test")) {
+    return false;
+  }
+  return expect(r8Report->Sources.size() == 1 &&
+                    r8Report->Sources[0].FunctionName == "self_rec" &&
+                    r8Report->Sources[0].LocalRead,
+                "expected self_rec to be LocalRead source") &&
+         expect(r8Report->UnexplainedSources.empty(),
+                "expected no unexplained sources in self-recursion test");
+}
+
 int main() {
   bool ok = true;
   ok &= testKilledReadDoesNotBecomeInput();
@@ -1667,5 +1939,10 @@ int main() {
   ok &= testCallerSavedSaveRestoreIsEntryRead();
   ok &= testStackAdjustmentPopUseKeepsEntryRead();
   ok &= testImplicitCalleeSavedRestoreIsPreserved();
+  ok &= testDemandOriginCalleeReadEntryThroughCaller();
+  ok &= testDemandOriginCycleFindsLocalReader();
+  ok &= testDemandOriginKilledCalleeReadEntryNotAdded();
+  ok &= testDemandOriginExternalArgSource();
+  ok &= testDemandOriginSelfRecursionEntryRead();
   return ok ? EXIT_SUCCESS : EXIT_FAILURE;
 }

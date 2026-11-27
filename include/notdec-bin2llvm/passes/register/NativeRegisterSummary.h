@@ -202,6 +202,27 @@ struct NativeRegisterSummaryFunction {
   std::vector<NativeRegisterSummaryRegister> Registers;
 };
 
+// Per-source attribution for one register's Demand graph.
+struct NativeRegisterDemandOriginSource {
+  std::string FunctionName;
+  bool LocalRead = false;
+  bool ExternalArg = false;
+  bool AbiRoot = false;
+  uint64_t ReachableNodes = 0;
+};
+
+// Demand-origin diagnostic summary for one register after Demand fixpoint.
+struct NativeRegisterDemandOriginReport {
+  std::string RegisterName;
+  uint64_t Nodes = 0;
+  uint64_t Edges = 0;
+  uint64_t Sinks = 0;
+  uint64_t PassThrough = 0;
+  std::vector<NativeRegisterDemandOriginSource> Sources;
+  std::vector<std::string> PassThroughExamples;
+  std::vector<std::string> UnexplainedSources;
+};
+
 // Module-level summary for the new SCC/fixpoint register analysis chain.
 struct NativeRegisterSummary {
   uint64_t FunctionsSeen = 0;
@@ -215,6 +236,7 @@ struct NativeRegisterSummary {
   uint64_t DemandedReturns = 0;
   std::vector<NativeRegisterSummaryFunction> Functions;
   std::vector<NativeRegisterExternalCallsite> ExternalCallsites;
+  std::vector<NativeRegisterDemandOriginReport> DemandOrigins;
 };
 
 NativeRegisterSummary

@@ -401,38 +401,7 @@ void Analyzer::attachMetadata() {
   }
 
 
-namespace {
-
-bool functionTouchesRegister(llvm::Function &function,
-                             llvm::GlobalVariable *global) {
-  for (llvm::BasicBlock &block : function) {
-    for (llvm::Instruction &inst : block) {
-      if (auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst)) {
-        if (load->getPointerOperand()->stripPointerCasts() == global) {
-          return true;
-        }
-      } else if (auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
-        if (store->getPointerOperand()->stripPointerCasts() == global) {
-          return true;
-        }
-      } else if (auto *call = llvm::dyn_cast<llvm::CallBase>(&inst)) {
-        if (std::optional<NativeRegisterPartialReadInfo> read =
-                parseNativeRegisterPartialRead(*call);
-            read && read->Global == global) {
-          return true;
-        }
-        if (std::optional<NativeRegisterPartialWriteInfo> write =
-                parseNativeRegisterPartialWrite(*call);
-            write && write->Global == global) {
-          return true;
-        }
-      }
-    }
-  }
-  return false;
-}
-
-} // namespace
+// (functionTouchesRegister removed; demand origin analysis uses exact per-register backward attribution)
 
 namespace {
 
@@ -716,9 +685,111 @@ void Analyzer::reportWriteObservations() {
   llvm::errs() << '\n';
 }
 
-void Analyzer::reportDemandOrigins() {
-  for (const auto &[registerName, edges] : DemandEdges) {
-    if (edges.empty()) {
+namespace {
+
+struct DemandOriginKey {
+  enum class Kind {
+    AbiRoot,
+    LocalRead,
+    ExternalArg,
+    CalleeReadEntry,
+  } OriginKind = Kind::LocalRead;
+  llvm::Function *Callee = nullptr;
+
+  bool operator<(const DemandOriginKey &other) const {
+    if (OriginKind != other.OriginKind) {
+      return OriginKind < other.OriginKind;
+    }
+    return Callee < other.Callee;
+  }
+  bool operator==(const DemandOriginKey &other) const {
+    return OriginKind == other.OriginKind && Callee == other.Callee;
+  }
+};
+
+using SingleRegisterOriginState = std::map<DemandOriginKey, llvm::APInt>;
+
+void mergeOriginMask(SingleRegisterOriginState &state,
+                     const DemandOriginKey &key, const llvm::APInt &mask) {
+  if (mask.getBitWidth() == 0 || mask.isZero()) {
+    return;
+  }
+  auto it = state.find(key);
+  if (it == state.end()) {
+    state.emplace(key, mask);
+    return;
+  }
+  if (it->second.getBitWidth() != mask.getBitWidth()) {
+    unsigned width = std::max(it->second.getBitWidth(), mask.getBitWidth());
+    it->second = it->second.zext(width) | mask.zext(width);
+    return;
+  }
+  it->second |= mask;
+}
+
+void mergeOriginState(SingleRegisterOriginState &dest,
+                      const SingleRegisterOriginState &src) {
+  for (const auto &[key, mask] : src) {
+    mergeOriginMask(dest, key, mask);
+  }
+}
+
+void eraseOriginBits(SingleRegisterOriginState &state,
+                     const llvm::APInt &killMask) {
+  if (killMask.getBitWidth() == 0 || killMask.isZero()) {
+    return;
+  }
+  for (auto it = state.begin(); it != state.end();) {
+    llvm::APInt remaining = it->second;
+    if (remaining.getBitWidth() == killMask.getBitWidth()) {
+      remaining &= ~killMask;
+    } else {
+      unsigned width =
+          std::max(remaining.getBitWidth(), killMask.getBitWidth());
+      remaining = remaining.zext(width) & ~killMask.zext(width);
+    }
+    if (remaining.isZero()) {
+      it = state.erase(it);
+    } else {
+      it->second = std::move(remaining);
+      ++it;
+    }
+  }
+}
+
+std::string formatOriginSource(const NativeRegisterDemandOriginSource &src) {
+  std::string tags;
+  auto appendTag = [&](const char *tag) {
+    if (!tags.empty()) {
+      tags += '+';
+    }
+    tags += tag;
+  };
+  if (src.LocalRead) {
+    appendTag("local_read");
+  }
+  if (src.ExternalArg) {
+    appendTag("external_arg");
+  }
+  if (src.AbiRoot) {
+    appendTag("abi_root");
+  }
+  std::string out = src.FunctionName;
+  out += '(';
+  out += tags;
+  out += ",reach=";
+  out += std::to_string(src.ReachableNodes);
+  out += ')';
+  return out;
+}
+
+} // namespace
+
+std::vector<NativeRegisterDemandOriginReport>
+Analyzer::computeDemandOrigins() const {
+  std::vector<NativeRegisterDemandOriginReport> reports;
+  for (const auto &[registerName, rawEdges] : DemandEdges) {
+    if (rawEdges.empty()) {
       continue;
     }
     auto unitIt = UnitsByName.find(registerName);
@@ -726,66 +797,465 @@ void Analyzer::reportDemandOrigins() {
       continue;
     }
     llvm::GlobalVariable *global = unitIt->second;
+    const RegisterUnit &unit = Units.at(global);
+    if (isIgnored(unit, Options)) {
+      continue;
+    }
 
+    // 统一 Demand 流向图：
+    //   - caller -> callee：caller 在调用点把 ExitDemand 推给 callee
+    //   - callee -> caller：callee 的 ReadEntry 经 caller 反向传给更早的调用或 caller 入口
     std::set<llvm::Function *> nodes;
-    std::map<llvm::Function *, unsigned> inDegree;
-    uint64_t edgeCount = 0;
-    for (const auto &[caller, callees] : edges) {
+    std::map<llvm::Function *, std::set<llvm::Function *>> graphEdges;
+    for (const auto &[caller, callees] : rawEdges) {
       nodes.insert(caller);
       for (llvm::Function *callee : callees) {
         nodes.insert(callee);
-        ++inDegree[callee];
-        ++edgeCount;
+        graphEdges[caller].insert(callee);
       }
     }
 
-    std::vector<std::string> sources;
-    std::vector<std::string> passThrough;
-    std::vector<std::string> sinks;
-    for (llvm::Function *function : nodes) {
-      const bool hasIncoming = inDegree[function] != 0;
-      const auto outIt = edges.find(function);
-      const bool hasOutgoing = outIt != edges.end() && !outIt->second.empty();
-      if (!hasIncoming) {
-        sources.push_back(function->getName().str());
+    struct FunctionOriginFlags {
+      bool LocalRead = false;
+      bool ExternalArg = false;
+      bool AbiRoot = false;
+      bool any() const { return LocalRead || ExternalArg || AbiRoot; }
+    };
+    std::map<llvm::Function *, FunctionOriginFlags> originFlags;
+
+    // 追踪需要分析的函数：
+    //   needEntry=false：来自 DemandEdges（只关心能到达某条 ExitDemand 调用边的来源）
+    //   needEntry=true ：因 ReadEntry 边被拉入（也关心能到达本函数入口的来源）
+    std::map<llvm::Function *, bool> analyzedNeedEntry;
+    std::deque<std::pair<llvm::Function *, bool>> worklist;
+    auto schedule = [&](llvm::Function *fn, bool needEntry) {
+      if (fn == nullptr || fn->isDeclaration()) {
+        return;
+      }
+      auto it = analyzedNeedEntry.find(fn);
+      if (it == analyzedNeedEntry.end()) {
+        analyzedNeedEntry.emplace(fn, needEntry);
+        worklist.emplace_back(fn, needEntry);
+      } else if (needEntry && !it->second) {
+        it->second = true;
+        worklist.emplace_back(fn, true);
+      }
+    };
+    for (const auto &[caller, callees] : rawEdges) {
+      if (!callees.empty()) {
+        schedule(caller, false);
+      }
+    }
+
+    const bool isAbiRootRegister =
+        !Abi.IntegerOutputOrder.empty() &&
+        Abi.IntegerOutputOrder.front() == unit.Name;
+    const bool isAbiInputRegister =
+        std::find(Abi.InputOrder.begin(), Abi.InputOrder.end(), unit.Name) !=
+        Abi.InputOrder.end();
+    const bool externalClobbersUnit =
+        Abi.Unaffected.count(unit.Name) == 0 && !isSegmentBaseUnit(unit.Name);
+
+    while (!worklist.empty()) {
+      auto [function, needEntry] = worklist.front();
+      worklist.pop_front();
+      if (function->empty()) {
+        continue;
+      }
+
+      const auto callersIt = Callers.find(function);
+      const bool hasNoCallers =
+          callersIt == Callers.end() || callersIt->second.empty();
+      llvm::APInt rootMask;
+      if (hasNoCallers && isAbiRootRegister) {
+        rootMask = namedMaskOrFull(Abi.OutputMasks, unit);
+      } else if (Options.InitializeAllWrittenDemand &&
+                 !function->hasExternalLinkage()) {
+        auto effIt = Effects.find(function);
+        if (effIt != Effects.end() && !effIt->second.NoReturn) {
+          llvm::APInt mayNonEntry = cellIn(effIt->second, global).MayNonEntry;
+          if (maskNonZero(mayNonEntry)) {
+            rootMask = mayNonEntry;
+          }
+        }
+      }
+
+      std::map<llvm::BasicBlock *, SingleRegisterOriginState> in;
+      std::map<llvm::BasicBlock *, SingleRegisterOriginState> out;
+      std::set<DemandOriginKey> contributors;
+
+      auto runBlock = [&](llvm::BasicBlock &block,
+                          SingleRegisterOriginState state,
+                          bool recordContributors) {
+        for (llvm::Instruction &inst : llvm::reverse(block)) {
+          if (auto *call = llvm::dyn_cast<llvm::CallBase>(&inst)) {
+            if (std::optional<NativeRegisterPartialReadInfo> partial =
+                    parseNativeRegisterPartialRead(*call)) {
+              if (partial->Global == global &&
+                  !isAbiBoundaryZeroRegister(unit.Name) &&
+                  !partialReadFeedsOnlyDeadFrameSlots(*call)) {
+                mergeOriginMask(
+                    state, {DemandOriginKey::Kind::LocalRead, nullptr},
+                    registerRangeMask(global, partial->BitOffset,
+                                      partial->ReadWidth));
+              }
+              continue;
+            }
+            if (std::optional<NativeRegisterPartialWriteInfo> partial =
+                    parseNativeRegisterPartialWrite(*call)) {
+              if (partial->Global == global) {
+                if (isX64Low32GprWrite(*partial, unit)) {
+                  state.clear();
+                } else {
+                  eraseOriginBits(
+                      state, registerRangeMask(global, partial->BitOffset,
+                                               partial->WriteWidth));
+                }
+              }
+              continue;
+            }
+            llvm::Function *calleeF = call->getCalledFunction();
+            if (isNotDecRegisterHelperCall(*call) ||
+                (calleeF != nullptr && calleeF->isIntrinsic())) {
+              continue;
+            }
+            if (calleeF != nullptr && !calleeF->isDeclaration() &&
+                Effects.count(calleeF) != 0) {
+              const FunctionEffect &effect = Effects.at(calleeF);
+              Cell calleeCell = cellIn(effect, global);
+              if (effect.NoReturn) {
+                state.clear();
+              } else {
+                if (recordContributors && maskNonZero(calleeCell.MayNonEntry)) {
+                  for (const auto &[key, mask] : state) {
+                    if (mask.getBitWidth() ==
+                            calleeCell.MayNonEntry.getBitWidth() &&
+                        maskNonZero(mask & calleeCell.MayNonEntry)) {
+                      contributors.insert(key);
+                    }
+                  }
+                }
+                if (calleeCell.MayEntry.getBitWidth() != 0) {
+                  eraseOriginBits(state, ~calleeCell.MayEntry);
+                }
+              }
+              if (!isAbiBoundaryZeroRegister(unit.Name) &&
+                  maskNonZero(calleeCell.ReadEntry)) {
+                mergeOriginMask(
+                    state, {DemandOriginKey::Kind::CalleeReadEntry, calleeF},
+                    calleeCell.ReadEntry);
+              }
+              continue;
+            }
+
+            // 外部/间接调用
+            if (const NativeExternalCallShape *shape =
+                    externalCallShape(*call)) {
+              if (shape->NoReturn || externalClobbersUnit) {
+                state.clear();
+              }
+              for (const NativeRegisterCallInputSlot &input : shape->Inputs) {
+                if (input.Kind == NativeRegisterCallInputSlotKind::Register &&
+                    input.UnitName == unit.Name) {
+                  mergeOriginMask(
+                      state, {DemandOriginKey::Kind::ExternalArg, nullptr},
+                      registerRangeMask(global, input.OffsetBits,
+                                        input.SizeBits));
+                }
+              }
+            } else {
+              const bool isNoReturn =
+                  calleeF != nullptr && calleeF->isDeclaration() &&
+                  calleeF->hasFnAttribute(llvm::Attribute::NoReturn);
+              if (isNoReturn || externalClobbersUnit) {
+                state.clear();
+              }
+              if (Options.UnknownExternalInputPolicy ==
+                      NativeRegisterUnknownExternalInputPolicy::AbiInputs &&
+                  isAbiInputRegister) {
+                mergeOriginMask(state,
+                                {DemandOriginKey::Kind::ExternalArg, nullptr},
+                                namedMaskOrFull(Abi.InputMasks, unit));
+              }
+            }
+            continue;
+          }
+          if (auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+            RegisterAccess access = registerStore(*store, Units);
+            if (access.Unit != nullptr && access.Unit->Global == global) {
+              state.clear();
+            }
+            continue;
+          }
+          if (auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst)) {
+            RegisterAccess access = registerLoad(*load, Units);
+            if (access.Unit != nullptr && access.Unit->Global == global &&
+                !isAbiBoundaryZeroRegister(unit.Name)) {
+              mergeOriginMask(state,
+                              {DemandOriginKey::Kind::LocalRead, nullptr},
+                              fullMask(unit));
+            }
+          }
+        }
+        return state;
+      };
+
+      bool changed = true;
+      while (changed) {
+        changed = false;
+        for (llvm::BasicBlock &block : llvm::reverse(*function)) {
+          SingleRegisterOriginState liveOut;
+          for (llvm::BasicBlock *succ : llvm::successors(&block)) {
+            mergeOriginState(liveOut, in[succ]);
+          }
+          if (llvm::isa<llvm::ReturnInst>(block.getTerminator()) &&
+              maskNonZero(rootMask)) {
+            mergeOriginMask(liveOut, {DemandOriginKey::Kind::AbiRoot, nullptr},
+                            rootMask);
+          }
+          SingleRegisterOriginState liveIn =
+              runBlock(block, liveOut, /*recordContributors=*/false);
+          if (out[&block] != liveOut) {
+            out[&block] = std::move(liveOut);
+            changed = true;
+          }
+          if (in[&block] != liveIn) {
+            in[&block] = std::move(liveIn);
+            changed = true;
+          }
+        }
+      }
+
+      // 在稳定解上做一次归因收集
+      for (llvm::BasicBlock &block : *function) {
+        (void)runBlock(block, out[&block], /*recordContributors=*/true);
+      }
+      if (needEntry) {
+        for (const auto &[key, mask] : in[&function->getEntryBlock()]) {
+          if (maskNonZero(mask)) {
+            contributors.insert(key);
+          }
+        }
+      }
+
+      for (const DemandOriginKey &key : contributors) {
+        switch (key.OriginKind) {
+        case DemandOriginKey::Kind::AbiRoot:
+          originFlags[function].AbiRoot = true;
+          break;
+        case DemandOriginKey::Kind::LocalRead:
+          originFlags[function].LocalRead = true;
+          break;
+        case DemandOriginKey::Kind::ExternalArg:
+          originFlags[function].ExternalArg = true;
+          break;
+        case DemandOriginKey::Kind::CalleeReadEntry:
+          if (key.Callee != nullptr) {
+            if (key.Callee != function) {
+              nodes.insert(key.Callee);
+              graphEdges[key.Callee].insert(function);
+            }
+            schedule(key.Callee, /*needEntry=*/true);
+          }
+          break;
+        }
+      }
+    }
+
+    uint64_t edgeCount = 0;
+    for (const auto &[src, dsts] : graphEdges) {
+      (void)src;
+      edgeCount += dsts.size();
+    }
+
+    // 计算每个真实源头在 Demand 流向图上的可达范围（影响半径）
+    auto countReachable = [&](llvm::Function *start) -> uint64_t {
+      std::set<llvm::Function *> visited;
+      std::deque<llvm::Function *> q;
+      visited.insert(start);
+      q.push_back(start);
+      while (!q.empty()) {
+        llvm::Function *cur = q.front();
+        q.pop_front();
+        auto it = graphEdges.find(cur);
+        if (it == graphEdges.end()) {
+          continue;
+        }
+        for (llvm::Function *next : it->second) {
+          if (visited.insert(next).second) {
+            q.push_back(next);
+          }
+        }
+      }
+      return visited.size();
+    };
+
+    // Tarjan SCC：检查是否存在"没有任何本地来源的源头 SCC"（完备性自检）
+    std::map<llvm::Function *, unsigned> indexOf;
+    std::map<llvm::Function *, unsigned> lowLink;
+    std::set<llvm::Function *> onStack;
+    std::vector<llvm::Function *> stack;
+    std::vector<std::vector<llvm::Function *>> sccs;
+    unsigned nextIndex = 0;
+    std::function<void(llvm::Function *)> strongConnect =
+        [&](llvm::Function *v) {
+          indexOf[v] = nextIndex;
+          lowLink[v] = nextIndex;
+          ++nextIndex;
+          stack.push_back(v);
+          onStack.insert(v);
+          if (auto it = graphEdges.find(v); it != graphEdges.end()) {
+            for (llvm::Function *w : it->second) {
+              if (indexOf.count(w) == 0) {
+                strongConnect(w);
+                lowLink[v] = std::min(lowLink[v], lowLink[w]);
+              } else if (onStack.count(w) != 0) {
+                lowLink[v] = std::min(lowLink[v], indexOf[w]);
+              }
+            }
+          }
+          if (lowLink[v] == indexOf[v]) {
+            std::vector<llvm::Function *> comp;
+            while (true) {
+              llvm::Function *w = stack.back();
+              stack.pop_back();
+              onStack.erase(w);
+              comp.push_back(w);
+              if (w == v) {
+                break;
+              }
+            }
+            sccs.push_back(std::move(comp));
+          }
+        };
+    for (llvm::Function *fn : nodes) {
+      if (indexOf.count(fn) == 0) {
+        strongConnect(fn);
+      }
+    }
+    std::map<llvm::Function *, size_t> sccId;
+    for (size_t i = 0; i < sccs.size(); ++i) {
+      for (llvm::Function *fn : sccs[i]) {
+        sccId[fn] = i;
+      }
+    }
+    std::vector<unsigned> sccInDegree(sccs.size(), 0);
+    for (const auto &[src, dsts] : graphEdges) {
+      size_t srcScc = sccId[src];
+      for (llvm::Function *dst : dsts) {
+        size_t dstScc = sccId[dst];
+        if (srcScc != dstScc) {
+          ++sccInDegree[dstScc];
+        }
+      }
+    }
+
+    NativeRegisterDemandOriginReport report;
+    report.RegisterName = registerName;
+    report.Nodes = nodes.size();
+    report.Edges = edgeCount;
+
+    for (llvm::Function *fn : nodes) {
+      auto flagIt = originFlags.find(fn);
+      const bool isOrigin = flagIt != originFlags.end() && flagIt->second.any();
+      auto outIt = graphEdges.find(fn);
+      const bool hasOutgoing = outIt != graphEdges.end() && !outIt->second.empty();
+      if (isOrigin) {
+        NativeRegisterDemandOriginSource src;
+        src.FunctionName = fn->getName().str();
+        src.LocalRead = flagIt->second.LocalRead;
+        src.ExternalArg = flagIt->second.ExternalArg;
+        src.AbiRoot = flagIt->second.AbiRoot;
+        src.ReachableNodes = countReachable(fn);
+        report.Sources.push_back(std::move(src));
+      } else if (hasOutgoing) {
+        ++report.PassThrough;
+        report.PassThroughExamples.push_back(fn->getName().str());
       }
       if (!hasOutgoing) {
-        sinks.push_back(function->getName().str());
-      }
-      if (!functionTouchesRegister(*function, global)) {
-        passThrough.push_back(function->getName().str());
+        ++report.Sinks;
       }
     }
 
-    llvm::errs() << "Native register demand: " << registerName
-                 << " nodes=" << nodes.size() << " edges=" << edgeCount
-                 << " sources=" << sources.size()
-                 << " sinks=" << sinks.size()
-                 << " pass_through=" << passThrough.size() << '\n';
-    if (!passThrough.empty()) {
-      llvm::errs()
-          << "  warning: " << passThrough.size() << '/' << nodes.size()
-          << " functions carry a " << registerName
-          << " demand without any local access to that register; the demand is"
-             " pass-through, not a real value need. Fix the source(s) first"
-             " instead of chasing the chain.\n";
-      auto printList = [&](llvm::StringRef label,
-                           const std::vector<std::string> &values) {
-        if (values.empty()) {
-          return;
+    for (size_t i = 0; i < sccs.size(); ++i) {
+      if (sccInDegree[i] != 0) {
+        continue;
+      }
+      bool hasOriginInScc = false;
+      for (llvm::Function *fn : sccs[i]) {
+        auto flagIt = originFlags.find(fn);
+        if (flagIt != originFlags.end() && flagIt->second.any()) {
+          hasOriginInScc = true;
+          break;
         }
-        llvm::errs() << "  " << label << ":";
-        const size_t limit = std::min<size_t>(values.size(), 8);
-        for (size_t index = 0; index < limit; ++index) {
-          llvm::errs() << ' ' << values[index];
-        }
-        if (values.size() > limit) {
-          llvm::errs() << " ...(+" << values.size() - limit << ')';
-        }
-        llvm::errs() << '\n';
-      };
-      printList("sources", sources);
-      printList("pass_through_examples", passThrough);
+      }
+      if (!hasOriginInScc && !sccs[i].empty()) {
+        std::sort(sccs[i].begin(), sccs[i].end(),
+                  [](llvm::Function *lhs, llvm::Function *rhs) {
+                    return lhs->getName() < rhs->getName();
+                  });
+        report.UnexplainedSources.push_back(sccs[i].front()->getName().str());
+      }
+    }
+
+    std::sort(report.Sources.begin(), report.Sources.end(),
+              [](const NativeRegisterDemandOriginSource &lhs,
+                 const NativeRegisterDemandOriginSource &rhs) {
+                if (lhs.ReachableNodes != rhs.ReachableNodes) {
+                  return lhs.ReachableNodes > rhs.ReachableNodes;
+                }
+                return lhs.FunctionName < rhs.FunctionName;
+              });
+    std::sort(report.PassThroughExamples.begin(),
+              report.PassThroughExamples.end());
+    std::sort(report.UnexplainedSources.begin(),
+              report.UnexplainedSources.end());
+
+    reports.push_back(std::move(report));
+  }
+  return reports;
+}
+
+void Analyzer::reportDemandOrigins() const {
+  auto printList = [](llvm::StringRef label,
+                      const std::vector<std::string> &values) {
+    if (values.empty()) {
+      return;
+    }
+    llvm::errs() << "  " << label << ":";
+    const size_t limit = std::min<size_t>(values.size(), 8);
+    for (size_t index = 0; index < limit; ++index) {
+      llvm::errs() << ' ' << values[index];
+    }
+    if (values.size() > limit) {
+      llvm::errs() << " ...(+" << values.size() - limit << ')';
+    }
+    llvm::errs() << '\n';
+  };
+
+  for (const NativeRegisterDemandOriginReport &report : DemandOriginReports) {
+    llvm::errs() << "Native register demand: " << report.RegisterName
+                 << " nodes=" << report.Nodes << " edges=" << report.Edges
+                 << " sources=" << report.Sources.size()
+                 << " sinks=" << report.Sinks
+                 << " pass_through=" << report.PassThrough << '\n';
+    if (report.PassThrough != 0 || !report.UnexplainedSources.empty()) {
+      if (report.PassThrough != 0) {
+        llvm::errs()
+            << "  warning: " << report.PassThrough << '/' << report.Nodes
+            << " functions forward a " << report.RegisterName
+            << " demand without originating it; the demand is pass-through,"
+               " not a real value need. Fix the source(s) first instead of"
+               " chasing the chain.\n";
+      }
+      std::vector<std::string> formattedSources;
+      formattedSources.reserve(report.Sources.size());
+      for (const NativeRegisterDemandOriginSource &src : report.Sources) {
+        formattedSources.push_back(formatOriginSource(src));
+      }
+      printList("sources", formattedSources);
+      printList("unexplained_sources", report.UnexplainedSources);
+      printList("pass_through_examples", report.PassThroughExamples);
     }
   }
 }
@@ -870,6 +1340,7 @@ NativeRegisterSummary Analyzer::buildPublicSummary() const {
       summary.DemandedReturns += fn.DemandedReturns;
       summary.Functions.push_back(std::move(fn));
     }
+    summary.DemandOrigins = DemandOriginReports;
     return summary;
   }
 

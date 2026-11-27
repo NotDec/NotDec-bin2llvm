@@ -71,6 +71,7 @@ NativeRegisterSummary Analyzer::run() {
       } else {
         runTopDownDemand();
       }
+      DemandOriginReports = computeDemandOrigins();
       if (Options.PrintSummary) {
         reportWriteObservations();
         reportDemandOrigins();

@@ -512,10 +512,11 @@ public:
   std::map<llvm::Function *, std::map<std::string, uint64_t>>
       DeadWritesByRegister;
 
-  // 定点结束后打印"Demand从哪来"：按寄存器统计Demand 图规模、源头（无入边的函数）、
-  // 纯透传节点（对寄存器没有任何本地访问），并提示"先处理源头，不要顺着透传链
-  // 一个个修"。hexx64 的 ZMM0 128 位返回槽就是 385 个函数挂在唯一一个源头上。
-  void reportDemandOrigins();
+  // 定点结束后计算并打印"Demand从哪来"：基于最终收敛的 Demand 图与单寄存器
+  // 后向归因，追踪本地读 / 外部实参 / ABI 根函数以及经 callee ReadEntry 反向
+  // 传播的边，区分真实源头与纯透传节点。
+  std::vector<NativeRegisterDemandOriginReport> computeDemandOrigins() const;
+  void reportDemandOrigins() const;
 
   void initializeAbiReturnDemand(FunctionDemand &demand) const;
 
@@ -587,6 +588,7 @@ private:
   std::map<std::string,
            std::map<llvm::Function *, std::set<llvm::Function *>>>
       DemandEdges;
+  std::vector<NativeRegisterDemandOriginReport> DemandOriginReports;
 
   std::map<llvm::Function *, FunctionEffect> Effects;
   std::map<llvm::Function *, FunctionDemand> Demands;
