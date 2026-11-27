@@ -2,7 +2,51 @@
 
 这个文件只记录当前这台机器上跑 Bench2 真实项目的常用方式。
 
-## 1. native discovery
+## 0. 迭代指标：用 Demand 源头追踪替代“寄存器读数量”
+
+不要拿最终 IR 的**寄存器读数量**当优化目标：
+
+- 单个虚假根源经调用图透传会放大出成百上千条寄存器读，总量对单点修复不敏感；
+- 修对语义时（例如 `stack-pad-slot` 删掉虚假补位 `pop` 之后），原本被假定义遮住的缺口会暴露出来，寄存器读数量反而会临时上升。
+
+日常迭代应以 `register-elimination` 在 Demand 定点结束后输出的 **Demand 源头追踪结果**（`Native register demand:`，带 `--register-ssa-summary` 打印）为准。它会做单寄存器后向归因，覆盖 `caller -> callee` 的 `ExitDemand`、`callee(ReadEntry) -> caller` 的反向传播以及调用环/自递归：
+
+```text
+Native register demand: R10 nodes=448 edges=1149 sources=3 sinks=93 pass_through=352
+  warning: 352/448 functions forward a R10 demand without originating it; the demand is
+  pass-through, not a real value need. Fix the source(s) first instead of chasing the chain.
+  sources: FUN_340d90(local_read,reach=428) FUN_1156e0(local_read,reach=373) FUN_1d52d0(local_read,reach=71)
+  pass_through_examples: ...
+```
+
+重点盯非 ABI 返回寄存器（`R10`/`R11`/`CF`/`ZF`/`R8`/`R9`/`RCX`/`RDX`/`RSI`/`RDI` 等）的三组数：
+
+1. **`sources` 数量**：真正本地产生 Demand 的独立根源（按 `local_read` / `external_arg` / `abi_root` 归因），修掉 1 个根源就实打实减 1；
+2. **`pass_through` 数量**：不产生本地 Demand、只转发 Demand 的透传函数数（与 `sources` 互斥），衡量虚假 Demand 的扩散规模；
+3. **Top source 的 `reach`**：该源头在 Demand 流向图上的影响半径，按 `reach` 从大到小排定排查优先级；同时检查 `unexplained_sources` 必须为空（若出现说明追踪本身有漏）。
+
+常用定位命令：
+
+- **只跑 summary 看 Demand 源头**（在快照上给 `register-elimination` 配 `"rewrite": false`，跳过重写阶段，hexx64 从 ~230 s 降到 ~113 s）：
+  ```json
+  {"schema_version": 1,
+   "pipeline": [{"stage": "register-elimination", "options": {"rewrite": false}}]}
+  ```
+- **追某个寄存器的逐边/逐块 Demand 细节**：
+  ```bash
+  NOTDEC_TRACE_DEMAND=R10 build/bin/notdec-native-llvm ... 2> trace.err
+  ```
+- **在最终 `.ll` 上按需抽查单条残留寄存器读的消费链**（只做定位辅助，不拿总数当目标）：
+  ```bash
+  build/bin/notdec-native-llvm /tmp/hexx.ll --register-read-audit
+  build/bin/notdec-native-llvm /tmp/hexx.ll --register-read-audit --register-read-trace 'FUN_2a9cf0:%R9.return_read'
+  ```
+
+## 1. native discovery (只做“发现”，不产出 IR)
+
+输入一个 ELF，输出一份 discovery JSON：函数边界、基本块、CFG、重定位表、.eh_frame 信息。它默认读 DDISASM 生成的 GTIRB facts，再用 ELF/LIEF 补全。
+
+产出的 JSON 是后面 lift 的输入之一。它不产出 IR，也不跑任何 pass。
 
 native discovery 默认读取 DDISASM 生成的 GTIRB facts，并补充 ELF、重定位和
 `.eh_frame` 信息：
@@ -176,77 +220,6 @@ scripts/native-metrics-matrix.sh build/bin/notdec-native-llvm /path/to/bin \
 - `abi_undefined.calls` —— ABI 未定义位（`!notdec.abi_undefined`），二进制里本来
   就没有约定值，不算缺口，不要用声明更宽的返回槽去"消掉"它；
 - `poison_operand_instructions` —— 只应出现在 ABI 保证的死值上（如 x87 空槽）。
-
-## 2.3 Demand 来源诊断（透传链）
-
-register-elimination 在 Demand 定点结束后会打印一张 Demand 图摘要（每行一个寄存器）：
-
-```
-Native register demand: ZMM0 nodes=385 edges=1183 sources=1 sinks=49 pass_through=367
-  warning: 367/385 functions carry a ZMM0 demand without any local access to that register;
-  the demand is pass-through, not a real value need. Fix the source(s) first ...
-  sources: FUN_2b12e0
-  pass_through_examples: ...
-```
-
-- `sources`：Demand 图里没有入边的函数——它们自己的 Demand 来自本地读/ABI 种子，**是要修的地方**；
-- `pass_through`：对该寄存器没有任何本地访问、只是把 Demand 传下去的函数——改它们没有意义；
-- 这条链路之前出现过（hexx64 的 ZMM0 128 位返回槽：385 个函数挂在 1 个死读上），
-  所以看到"某寄存器一堆 unknown/clobber"时先看这张表，别顺着链一个个修。
-
-要拿到每条边的细节（谁会话、哪个 block 的读是种子），用临时诊断：
-
-```bash
-NOTDEC_TRACE_ZMM0_DEMAND=1 build/bin/notdec-native-llvm ... 2> trace.err
-# ZMM0READ fn=... bb=... off=... width=... mask=...
-# ZMM0EXIT caller=... callee=... bits=... live=...
-```
-
-## 2.4 残留寄存器读的源头诊断（只读）
-
-`scripts/native-register-read-provenance.py` 在最终 `.ll` 上按值依赖追踪每条残留读，回答
-“值最后被谁消费”：真 sink（外部/变参/间接调用实参、store、控制流、地址）、dead、还是环。
-它同时统计 `summary_clobber` 残留占位（不在 `register_reads` 指标里）。
-
-```bash
-# 总量 / 按寄存器 / 终点分布 / 无观察者分组
-scripts/native-register-read-provenance.py /tmp/hexx.ll
-
-# 只看 R9，并给每个 (读类型, 首个使用) 组打印两条例子链
-scripts/native-register-read-provenance.py /tmp/hexx.ll --unit R9 --examples 2
-
-# 追一条具体读（函数:SSA 值[,字段]）
-scripts/native-register-read-provenance.py /tmp/hexx.ll \
-  --trace 'FUN_2a9cf0:%R9.return_read'
-```
-
-口径：`unobserved`（只有 dead/cycle）= 没有任何观察者的读，是清理应该删掉的部分；
-`vararg` = 内部变参调用点（`appendAbiVarArgSlots` 固定补满 6 个整型实参寄存器）。
-
-同样的分析已经落到 C++（更快，且 pipeline 内的裁剪判据以它为准）：
-
-```bash
-# 不跑 pipeline，只审计输入 IR；1s 级别
-build/bin/notdec-native-llvm /tmp/hexx.ll --register-read-audit
-
-# 追一条读，打印每类终点的见证路径
-build/bin/notdec-native-llvm /tmp/hexx.ll --register-read-audit \
-  --register-read-trace 'FUN_2a9cf0:%R9.return_read'
-```
-
-`--register-read-audit` 额外给每个变参 callee 的 va_list 消费状态：
-`unused`（可安全裁尾参）、`unused-but-indirect`（IR 可能丢了间接调用的 va_list 实参，不裁）、
-`consumed-external` / `consumed-indirect`、`bounded`、`escaped`。`interface-pruning` 现在
-只做一次全局 Demand 闭包 + 一次函数体重建（body rebuild）：闭包的 `keptParams` /
-`keptReturns` 直接建新签名，按 Demand 复制函数体，最后批量替换旧函数；vararg 尾参按
-ABI 边界原样保留，不再按审计状态裁尾参。`--interface-closure` 只读打印闭包；
-`--materialize-interfaces` 在 IR 输入上直接跑闭包 + 函数体重建（调试用）。
-`--metrics-json` 现在也输出 `register_reads.unobserved`、`latent_clobber_reads`、
-`by_sink`、`vararg_by_status`。
-
-设计、实测数据和例子见
-[`logs/20261126-03-native-interface-materialization-plan.md`](logs/20261126-03-native-interface-materialization-plan.md)
-（旧的源头审计记录在 [`logs/20261126-01-native-read-source-audit-plan.md`](logs/20261126-01-native-read-source-audit-plan.md)）。
 
 ## 3. 当前已经跑过的样本
 
