@@ -4,6 +4,7 @@
 
 #include "notdec-bin2llvm/abi/NativeAbi.h"
 #include "notdec-bin2llvm/passes/stack/NativeStackAddress.h"
+#include "notdec-bin2llvm/passes/stack/NativeStackFrame.h"
 
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/IR/CFG.h"
@@ -132,12 +133,72 @@ std::set<std::string> calleeSavedRegisters(const NativeAbiSpec &abi) {
 // ---------------------------------------------------------------------------
 
 struct CalleeStackInfo {
-  // Known=false 表示 D 不可靠（外部函数、变参、栈地址逃逸）。
+  // Known=false 表示 D 不可靠（外部函数、变参、栈地址逃逸、帧指针读不完整）。
   bool Known = false;
   uint64_t Bytes = 0;
   bool Variadic = false;
   bool Escaped = false;
+  // 帧指针折叠之后仍有无法解析的 RBP 派生访存，D 只是一部分。
+  bool Incomplete = false;
 };
+
+// value 是否被当作内存指针使用（或经过算术/phi 之后被当作指针）。
+// 用于发现“帧指针 load 折叠没覆盖到、但仍被当栈基址使用”的 RBP 读。
+bool valueFeedsMemoryAccess(llvm::Value *value,
+                            llvm::SmallPtrSetImpl<llvm::Value *> &seen,
+                            unsigned depth = 0) {
+  if (value == nullptr || depth > 8 || !seen.insert(value).second) {
+    return false;
+  }
+  for (llvm::User *user : value->users()) {
+    auto *inst = llvm::dyn_cast<llvm::Instruction>(user);
+    if (inst == nullptr) {
+      continue;
+    }
+    if (auto *load = llvm::dyn_cast<llvm::LoadInst>(inst)) {
+      if (load->getPointerOperand()->stripPointerCasts() == value) {
+        return true;
+      }
+      continue;
+    }
+    if (auto *store = llvm::dyn_cast<llvm::StoreInst>(inst)) {
+      if (store->getPointerOperand()->stripPointerCasts() == value) {
+        return true;
+      }
+      continue;
+    }
+    if (llvm::isa<llvm::BinaryOperator>(inst) ||
+        llvm::isa<llvm::CastInst>(inst) ||
+        llvm::isa<llvm::GetElementPtrInst>(inst) ||
+        llvm::isa<llvm::PHINode>(inst) ||
+        llvm::isa<llvm::SelectInst>(inst)) {
+      if (valueFeedsMemoryAccess(inst, seen, depth + 1)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+// 该函数是否有一个把 RSP 派生值写进 @RBP 的 setter（`mov %rsp,%rbp`）。
+// 没有 setter 时 RBP 只是普通寄存器，它的 load 不是栈基址，不能按帧指针
+// 不完整处理。
+bool hasFramePointerSetter(llvm::Function &function,
+                          NativeStackAddressAnalysis &addresses) {
+  for (llvm::Instruction &inst : llvm::instructions(function)) {
+    auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst);
+    if (store == nullptr) {
+      continue;
+    }
+    if (registerNameOf(store->getPointerOperand()) != "RBP") {
+      continue;
+    }
+    if (addresses.addressForIntegerValue(store->getValueOperand())) {
+      return true;
+    }
+  }
+  return false;
+}
 
 // D = callee 实际会读的栈字节数（从 entry_sp + StackShift 起算）。
 // 用“读到的最高偏移 + size - StackShift”当下界：删掉没人读的 store 是无害的
@@ -197,6 +258,25 @@ CalleeStackInfo computeCalleeStackInfo(llvm::Function &function,
             memory->getOperand(1) == cast));
       if (!direct) {
         info.Escaped = true;
+        return info;
+      }
+    }
+  }
+  // phase 0 之后还剩 load @RBP 被当作内存指针使用，说明这条 RBP 读没有
+  // 被证明是帧基址（例如帧指针没有被唯一 setter 证明、或 RBP 被当普通寄存器）。
+  // 这时 D 只是部分读集，不能当作 exact；保守标 Incomplete，调用方跳过。
+  if (hasFramePointerSetter(function, addresses)) {
+    for (llvm::Instruction &inst : llvm::instructions(function)) {
+      auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst);
+      if (load == nullptr || load->isVolatile() || load->isAtomic()) {
+        continue;
+      }
+      if (registerNameOf(load->getPointerOperand()) != "RBP") {
+        continue;
+      }
+      llvm::SmallPtrSet<llvm::Value *, 16> seen;
+      if (valueFeedsMemoryAccess(load, seen)) {
+        info.Incomplete = true;
         return info;
       }
     }
@@ -626,6 +706,14 @@ private:
       }
       if (info.Escaped) {
         ++Summary.SkippedEscapedCallee;
+        continue;
+      }
+      if (info.Incomplete) {
+        ++Summary.SkippedIncompleteStackInputs;
+        if (trace) {
+          llvm::errs() << "PADTRACE " << F.getName() << " call="
+                       << callee->getName() << " incomplete-stack-inputs\n";
+        }
         continue;
       }
       if (!info.Known) {
@@ -1141,6 +1229,22 @@ runNativeStackPadSlot(llvm::Module &module,
   if (!abi || abi->StackPointerRegister.empty()) {
     return summary;
   }
+  // 只支持 x86-64 SysV：8 字节 push/pop、call 点 16 字节对齐、caller 清栈。
+  // 32 位 i386（ESP/StackShift=4）等不能用 `D % 16 == 8` 和 8 字节槽模型。
+  // 注意不能拿 ABI 的 `extrapop` 当判据：hexx64 的默认 cspec 标成 __stdcall、
+  // extrapop=8，但实际是 x86-64 调用者清栈。用指针宽度 + RSP/StackShift 判。
+  const bool isX86_64 = abi->StackPointerRegister == "RSP" &&
+                        abi->StackShift == 8 &&
+                        module.getDataLayout().getPointerSize() == 8;
+  if (!isX86_64) {
+    ++summary.SkippedUnsupportedAbi;
+    return summary;
+  }
+  // phase 0：帧指针 load 归一化，总是执行；这样 callee 的 RBP 栈参数读
+  // 对 NativeStackAddressAnalysis 来说就是 RSP 派生值。
+  NativeFramePointerFoldSummary fold = runNativeFramePointerFold(module);
+  summary.FramePointerLoadsFolded = fold.LoadsFolded;
+  summary.FunctionsFramePointerFolded = fold.FunctionsFolded;
   llvm::GlobalVariable *stackPointer =
       findNativeStackPointerGlobal(module, abi->StackPointerRegister);
   if (stackPointer == nullptr) {
@@ -1188,6 +1292,9 @@ void printNativeStackPadSlotSummary(const NativeStackPadSlotSummary &summary,
      << " calls=" << summary.CallsSeen
      << " stack_pushes=" << summary.StackPushesSeen
      << " register_pushes=" << summary.RegisterPushesSeen
+     << " frame_pointer_loads_folded=" << summary.FramePointerLoadsFolded
+     << " functions_frame_pointer_folded=" << summary.FunctionsFramePointerFolded
+     << " skipped_unsupported_abi=" << summary.SkippedUnsupportedAbi
      << " pad_slots=" << summary.PadSlotsFound
      << " pad_pushes=" << summary.PadPushesFound
      << " pad_cross_block=" << summary.PadPushesCrossBlock
@@ -1208,6 +1315,8 @@ void printNativeStackPadSlotSummary(const NativeStackPadSlotSummary &summary,
      << " skipped_outgoing_escaped=" << summary.SkippedOutgoingEscaped
      << " skipped_no_sp=" << summary.SkippedNoStackPointer
      << " skipped_unknown_callee=" << summary.SkippedUnknownCallee
+     << " skipped_incomplete_stack_inputs="
+     << summary.SkippedIncompleteStackInputs
      << " skipped_variadic=" << summary.SkippedVariadicCallee
      << " skipped_escaped=" << summary.SkippedEscapedCallee
      << " skipped_multi_use=" << summary.SkippedMultiUse

@@ -576,3 +576,99 @@ load [RSP+16]; add RSP,24; store -> @R12   ; pop %r12
   R11 96 → 70；R10 39 → 43（另一个来源，非本次目标）；store sink 2099 → 1904。
 - `llvm-as` + `opt -passes=verify`：通过。
 - `return_fields_removed` 2171 → 1747：发明返回字段少了，总寄存器读同时下降，不是退化。
+
+## 2026-11-28 与 frame rewrite 结合：phase 0 帧指针折叠
+
+### 用户原始 prompt
+
+> 和 frame rewrite 结合：分成三块是好的，但是感觉没必要独立为三个Pass，要不就合并做成一个pass吧？
+> 和 vararg 结合真的不行吗？……能不能迁移到 frame rewrite 之后的形式上？
+> 那vararg那一块先不要太在意，先不处理吧。先做这里提到的pad识别和frame rewrite的结合。
+> 替换掉旧的代码，旧版代码就不要留着了。另外rewrite=false 的语义重新定义是没问题的，
+> “FP 归一化总是执行，rewrite 只控制 pad 改写”这样可以，或者直接去掉rewrite这个选项也行。
+> 先做这个吧，一个 pass，内部三 phase。
+> 另外，当前这个pad 改写部分，应该是只在x86系列架构上启用吧？看看有没有这一块架构判定的逻辑。
+
+### 设计
+
+不再让 `computeCalleeStackInfo` 自己实现第二套 RBP 分析，而是复用它已经在
+`NativeStackFrameRewrite` 里的帧指针模型：
+
+```text
+stack-pad-slot pass
+  phase 0  runNativeFramePointerFold(module)
+           = replaceFramePointerLoads 的模块级包装；只把
+             `load @RBP`（可证明来自 mov %rsp,%rbp）折成 RSP 派生值，
+             不建立 native frame。总是执行，不受 Rewrite 控制。
+   phase 1  computeCalleeStackInfo(module)
+           现在 callee 的 `RBP+16` 已经变成 `RSP+16`，D 才能算全。
+            对还残留的、被当作内存指针使用的 load @RBP 标 Incomplete，
+            该 callee 整体跳过（Known=false）。
+   phase 2  identify/rewrite pad push/pop（原有到达定义 + 成对定点）
+            Rewrite=false 只跳过这一步。
+```
+
+架构判定加在 pass 入口：
+
+- `StackPointerRegister == "RSP"`；
+- `StackShift == 8`；
+- `DataLayout.getPointerSize() == 8`。
+
+不拿 ABI 的 `extrapop` 当判据：hexx64 的默认 cspec 标成 `__stdcall`、
+`extrapop=8`，但实际是 x86-64 调用者清栈；用 `extrapop` 会把整个 pass 关掉。
+i386 的 `ESP/StackShift=4` 会直接 `skipped_unsupported_abi=1`。
+
+`NativeStackFrameRewrite` 里的 `replaceFramePointerLoads` 保留（自定义 pipeline
+可能没有 pad stage），pad stage 先折之后它再跑是幂等的；默认 pipeline 里
+`NativeStackFrameRewriteSummary.FramePointerLoadsReplaced` 会变成 0，
+折叠计数由 pad summary 的 `frame_pointer_loads_folded` 报告。
+
+变参按用户要求暂不处理：`skipped_variadic` 仍然是 0。为了确认没有因为
+RBP 折叠把变参 callee 误判成定参，临时打印了所有 `D % 16 == 8` 的 callee，
+37 个内部变参函数没有一个命中；风险在当前 hexx64 上没有实际触发，但
+pre-frame 变参检测仍应作为后续项。
+
+### 实测（hexx64，`000-stack-pad-slot-before.bc`，只跑 pad stage）
+
+| 指标 | b091640 | 现在 |
+|---|---:|---:|
+| frame_pointer_loads_folded | — | 23533 |
+| functions_frame_pointer_folded | — | 495 |
+| pad_slots | 464 | 645 |
+| pad_pushes / rewritten | 126 / 126 | **157 / 157** |
+| pad_cross_block | 42 | 42 |
+| pad_shared_defs | 13 | 13 |
+| pad_defs_missing（sub 形态） | 359 | 508 |
+| skipped_incomplete_stack_inputs | — | 284 |
+| reclaims_rewritten | 2591 | 2713 |
+| pair_unmarked / unrewritten | 0 / 0 | 0 / 0 |
+| skipped_unsupported_abi | — | 0 |
+
+- `FUN_10ba70` / `FUN_effc0`：在 `FUN_1156e0` 里的调用从 D=0 变成 **D=8**，
+  `-768` 的补位 push（R11/RSI/R8/RAX…）被找到并改写。
+- `FUN_1156e0` 的 `-768` pop：23 个全部 `rewrite`，旧 trace 里的
+  `keep=same-reg` 消失。
+- 37 个内部变参函数：D 仍为 0 或不满足 `D % 16 == 8`，没有新的 pad 判定。
+- 单测新增：帧指针 callee 的 pad、`Rewrite=false` 仍做 phase 0、
+  非 x86-64 ABI 整体跳过；`native_stack_pad_slot_test` 全过。
+
+### full pipeline / audit / verify
+
+- `FUN_32d250` 仍是 `i64`，entry 没有 `load @R10/@R11`。
+- `FUN_340d90` 的 `%16` 仍是 3 条真实参数 `store 0`、0 条 load；
+  R10/R11 ret_slot store = 0。
+- `FUN_334770` 的 `bb_33969c` R10 pad store 消失。
+- audit：reads 2935 → **2843**；post_call 1997 → 1930；R11 70 → **24**；
+  store sink 1904 → **1762**；vararg sink 84 不变。
+- value sources：local_register_reads 5374 → **2407**；boundary 636 → 337；
+  clobber placeholders 308 → 99。
+- `llvm-as` + `opt -passes=verify` 通过。
+- `ctest -j8`：24/24 通过（1ec4385 已刷新 core test 的旧期望）。
+- pad stage 8.01 s（旧 7.4 s，+0.6 s 是 FP 折叠）。
+
+### 待补
+
+- pre-frame 变参检测（按用户要求押后）。已经临时确认：37 个内部变参函数
+  没有一个在 FP 折叠后满足 `D % 16 == 8`，当前 hexx64 上没有实际触发误判。
+- `runNativeStackFrameRewriteSummary.FramePointerLoadsReplaced` 在默认
+  pipeline 变为 0，需要在使用方/文档里说明，或加已折叠标记避免二次统计。

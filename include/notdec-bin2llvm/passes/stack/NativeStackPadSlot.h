@@ -26,6 +26,17 @@ namespace notdec::bin2llvm {
 //
 // 这个 pass 在 NativeStackFrameRewrite 之前把它们还原成纯 SP 算术：
 //
+//   phase 0（总是执行）：调用 runNativeFramePointerFold，把 callee 里可证明
+//     来自 `mov %rsp,%rbp` 的 `load @RBP` 折成 RSP 派生值。这样 `RBP+16`
+//     的栈参数读对 NativeStackAddressAnalysis 来说就是 `RSP+16`，D 才算得全。
+//     phase 0 是语义保持的归一化，不受 Rewrite 开关控制。
+//   phase 1/2：算 D、识别并改写补位 push/pop；Rewrite=false 只跳过这里的
+//     pad 改写，仍然做 phase 0 和统计。
+//
+// 仅支持 x86-64 SysV：要求 ABI 的栈指针是 RSP、StackShift=8、ExtraPop=0。
+// 32 位/其它 ABI 直接跳过，避免把 4 字节 push/pop 或 callee 清栈当成 8 字节
+// 补位槽处理。
+//
 //     %v = load @REG ; %n = sp - 8 ; store %n,@SP ; store %v,[%n]   ->   sp -= 8
 //     %v = load [sp] ; sp += 8 ; store %v,@REG                      ->   sp += 8
 //
@@ -41,8 +52,9 @@ namespace notdec::bin2llvm {
 //   - 补位 push 和回收 pop 用同一组到达定义，最后再做成对定点：有存活 load
 //     的补位 push 取消，失去补位定义的 pop 也取消。
 struct NativeStackPadSlotOptions {
-  // false 时只统计不改写，用于在真实二进制上量收益。true 时补位 push 和回收
-  // pop 一起改写——没有“只改一半”的模式：它们本来就是同一个假内存往返的两端。
+  // false 时只统计 pad 判定，不改写 pad push/pop；phase 0 的帧指针归一化
+  // 仍然执行（它是前置归一化，不是 pad 改写）。true 时补位 push 和回收 pop
+  // 一起改写——没有“只改一半”的模式。
   bool Rewrite = true;
   bool PrintExamples = false;
   unsigned MaxExamples = 8;
@@ -52,6 +64,10 @@ struct NativeStackPadSlotOptions {
 
 struct NativeStackPadSlotSummary {
   uint64_t FunctionsSeen = 0;
+  // phase 0：帧指针 load 折叠；以及因为 ABI 不是 x86-64 SysV 而整体跳过的次数。
+  uint64_t FramePointerLoadsFolded = 0;
+  uint64_t FunctionsFramePointerFolded = 0;
+  uint64_t SkippedUnsupportedAbi = 0;
   uint64_t FunctionsWithPads = 0;
   uint64_t CallsSeen = 0;
   // 所有“store 到当前 SP”的 push 形态；RegisterPushesSeen 是其中值来自
@@ -84,10 +100,14 @@ struct NativeStackPadSlotSummary {
   uint64_t PairUnmarkedPushes = 0;
   uint64_t PairUnrewrittenPops = 0;
   uint64_t SkippedUnknownCallee = 0;
+  // callee 里有无法解析的帧指针派生访存，D 不完整，保守跳过。
+  uint64_t SkippedIncompleteStackInputs = 0;
   uint64_t SkippedNoStackPointer = 0;
   // 保留字段：旧实现用于“补位槽上还有别的读者”。新实现由成对定点处理，
   // 该计数恒为 0，保留是为了旧脚本兼容。
   uint64_t SkippedObservedPad = 0;
+  // 当前只在 isVarArg()/!notdec.vararg 已设置时生效；pad stage 在
+  // NativeVarArgRewrite 之前，pre-frame 变参检测尚未实现，所以现在通常为 0。
   uint64_t SkippedVariadicCallee = 0;
   uint64_t SkippedEscapedCallee = 0;
   uint64_t SkippedMultiUse = 0;

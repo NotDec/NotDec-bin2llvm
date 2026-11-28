@@ -1092,6 +1092,38 @@ void cleanupRegisterBookkeeping(llvm::Function &function,
 
 } // namespace
 
+NativeFramePointerFoldSummary
+runNativeFramePointerFold(llvm::Module &module) {
+  NativeFramePointerFoldSummary summary;
+  std::optional<NativeAbiSpec> abi = readNativeAbiMetadata(module);
+  if (!abi || abi->StackPointerRegister.empty()) {
+    return summary;
+  }
+  std::vector<std::string> framePointers = framePointerRegisterNames(*abi);
+  if (framePointers.empty()) {
+    return summary;
+  }
+  for (llvm::Function &function : module) {
+    if (function.isDeclaration()) {
+      continue;
+    }
+    ++summary.FunctionsSeen;
+    bool folded = false;
+    for (const std::string &framePointer : framePointers) {
+      uint64_t replaced = replaceFramePointerLoads(
+          function, framePointer, abi->StackPointerRegister);
+      summary.LoadsFolded += replaced;
+      if (replaced != 0) {
+        folded = true;
+      }
+    }
+    if (folded) {
+      ++summary.FunctionsFolded;
+    }
+  }
+  return summary;
+}
+
 NativeStackFrameRewriteSummary
 runNativeStackFrameRewrite(llvm::Module &module,
                            const NativeStackFrameRewriteOptions &options) {

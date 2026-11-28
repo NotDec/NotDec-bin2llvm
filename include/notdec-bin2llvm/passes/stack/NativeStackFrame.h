@@ -11,6 +11,19 @@ class raw_ostream;
 
 namespace notdec::bin2llvm {
 
+struct NativeFramePointerFoldSummary {
+  uint64_t FunctionsSeen = 0;
+  uint64_t FunctionsFolded = 0;
+  uint64_t LoadsFolded = 0;
+};
+
+// Phase 0 of stack-slot normalization: fold `load @RBP` that are provably the
+// frame base (`mov %rsp, %rbp`) into the RSP-derived value, without building
+// the native frame.  After this, a callee's `RBP + 16` argument read is
+// visible to NativeStackAddressAnalysis as `RSP + 16`.
+NativeFramePointerFoldSummary
+runNativeFramePointerFold(llvm::Module &module);
+
 struct NativeStackFrameRewriteOptions {
   bool PrintSummary = false;
 };

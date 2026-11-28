@@ -92,12 +92,44 @@ void buildCallee(llvm::Module &module, llvm::GlobalVariable *rsp) {
   builder.CreateRetVoid();
 }
 
+// 被调函数：标准帧指针序言 + 通过 RBP 读第 7 个参数。
+// push %rbp / mov %rsp,%rbp / mov 16(%rbp), ...
+llvm::Function *buildFramePointerCallee(llvm::Module &module,
+                                        llvm::GlobalVariable *rsp,
+                                        llvm::GlobalVariable *rbp) {
+  llvm::LLVMContext &context = module.getContext();
+  auto *type = llvm::FunctionType::get(llvm::Type::getVoidTy(context), false);
+  llvm::Function *callee = llvm::Function::Create(
+      type, llvm::GlobalValue::InternalLinkage, "fp_callee", module);
+  llvm::BasicBlock *entry = llvm::BasicBlock::Create(context, "entry", callee);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Type *i64 = builder.getInt64Ty();
+  auto *pointerType = llvm::PointerType::get(context, 0);
+
+  // push %rbp
+  llvm::Value *oldRbp = builder.CreateLoad(i64, rbp);
+  llvm::Value *sp0 = builder.CreateLoad(i64, rsp);
+  llvm::Value *sp1 = builder.CreateAdd(sp0, builder.getInt64(-8));
+  builder.CreateStore(sp1, rsp);
+  builder.CreateStore(oldRbp, builder.CreateIntToPtr(sp1, pointerType));
+  // mov %rsp, %rbp
+  builder.CreateStore(sp1, rbp);
+  // mov 16(%rbp), %rax
+  llvm::Value *base = builder.CreateLoad(i64, rbp);
+  llvm::Value *addr = builder.CreateAdd(base, builder.getInt64(16));
+  builder.CreateLoad(i64, builder.CreateIntToPtr(addr, pointerType));
+  builder.CreateRetVoid();
+  return callee;
+}
+
+// 主函数：补位 push(%R10) + 栈参数 push(0) + call + 两次 pop 回收。
 // 主函数：补位 push(%R10) + 栈参数 push(0) + call + 两次 pop 回收。
 llvm::Function *buildCaller(llvm::Module &module, llvm::GlobalVariable *rsp,
                             llvm::GlobalVariable *r10,
-                            llvm::GlobalVariable *r11) {
+                            llvm::GlobalVariable *r11,
+                            llvm::StringRef calleeName = "callee") {
   llvm::LLVMContext &context = module.getContext();
-  llvm::FunctionCallee callee = module.getFunction("callee");
+  llvm::FunctionCallee callee = module.getFunction(calleeName);
   auto *type =
       llvm::FunctionType::get(llvm::Type::getVoidTy(context), false);
   llvm::Function *caller = llvm::Function::Create(
@@ -515,6 +547,82 @@ void testRealSaveAtReusedAddress() {
   check(!llvm::verifyModule(module, &llvm::errs()), "reused module verifies");
 }
 
+
+// 帧指针 callee：phase 0 先折 RBP load，D 才能看到 RBP+16 的第 7 个参数。
+void testFramePointerCalleePad() {
+  llvm::LLVMContext context;
+  llvm::Module module("stack-pad-slot-frame-pointer", context);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *rbp = createRegisterGlobal(module, "RBP");
+  llvm::GlobalVariable *r10 = createRegisterGlobal(module, "R10");
+  llvm::GlobalVariable *r11 = createRegisterGlobal(module, "R11");
+  (void)createRegisterGlobal(module, "RDI");
+  attachAbi(module);
+  buildFramePointerCallee(module, rsp, rbp);
+  llvm::Function *caller = buildCaller(module, rsp, r10, r11, "fp_callee");
+
+  notdec::bin2llvm::NativeStackPadSlotOptions options;
+  options.Rewrite = true;
+  auto summary = notdec::bin2llvm::runNativeStackPadSlot(module, options);
+
+  check(summary.FramePointerLoadsFolded >= 1,
+        "frame pointer load was not folded");
+  check(summary.PadPushesFound == 1, "frame pointer callee pad found");
+  check(summary.PadPushesRewritten == 1, "frame pointer callee pad rewritten");
+  check(summary.ReclaimLoadsRewritten == 2,
+        "frame pointer callee reclaims rewritten");
+  check(countLoadsOf(*caller, r10) == 0, "frame pointer pad read removed");
+  check(countStoresTo(*caller, r10) == 0, "frame pointer pad write removed");
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "frame pointer module verifies");
+}
+
+// Rewrite=false 仍做 phase 0 归一化，但不改写 pad。
+void testFramePointerFoldInStatisticsMode() {
+  llvm::LLVMContext context;
+  llvm::Module module("stack-pad-slot-frame-pointer-stats", context);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *rbp = createRegisterGlobal(module, "RBP");
+  llvm::GlobalVariable *r10 = createRegisterGlobal(module, "R10");
+  llvm::GlobalVariable *r11 = createRegisterGlobal(module, "R11");
+  (void)createRegisterGlobal(module, "RDI");
+  attachAbi(module);
+  buildFramePointerCallee(module, rsp, rbp);
+  llvm::Function *caller = buildCaller(module, rsp, r10, r11, "fp_callee");
+
+  notdec::bin2llvm::NativeStackPadSlotOptions options;
+  options.Rewrite = false;
+  auto summary = notdec::bin2llvm::runNativeStackPadSlot(module, options);
+
+  check(summary.FramePointerLoadsFolded >= 1,
+        "statistics mode still folds frame pointer loads");
+  check(summary.PadPushesFound == 1, "statistics mode sees the pad");
+  check(summary.PadPushesRewritten == 0, "statistics mode does not rewrite pad");
+  check(countLoadsOf(*caller, r10) == 1,
+        "statistics mode leaves the pad push in place");
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "frame pointer statistics module verifies");
+}
+
+// 非 x86-64 SysV 的 ABI 直接整体跳过。
+void testUnsupportedAbiSkipped() {
+  llvm::LLVMContext context;
+  llvm::Module module("stack-pad-slot-unsupported-abi", context);
+  (void)createRegisterGlobal(module, "ESP");
+  (void)createRegisterGlobal(module, "EAX");
+
+  notdec::bin2llvm::NativeAbiSpec abi;
+  abi.PrototypeName = "__cdecl";
+  abi.StackPointerRegister = "ESP";
+  abi.StackPointerSpace = "register";
+  abi.StackShift = 4;
+  notdec::bin2llvm::attachNativeAbiMetadata(module, abi);
+
+  auto summary = notdec::bin2llvm::runNativeStackPadSlot(module);
+  check(summary.SkippedUnsupportedAbi == 1, "i386 ABI is skipped");
+  check(summary.FunctionsSeen == 0, "unsupported ABI does not scan functions");
+}
+
 } // namespace
 
 int main() {
@@ -526,6 +634,9 @@ int main() {
   testSharedPadDefs();
   testSameRegisterPadPop();
   testRealSaveAtReusedAddress();
+  testFramePointerCalleePad();
+  testFramePointerFoldInStatisticsMode();
+  testUnsupportedAbiSkipped();
   if (Failures != 0) {
     std::cerr << Failures << " failure(s)\n";
     return 1;
