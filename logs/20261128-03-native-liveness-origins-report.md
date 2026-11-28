@@ -143,3 +143,44 @@ build/bin/notdec-native-llvm /tmp/hexx-pad-snap/000-stack-pad-slot-before.bc \
 build/bin/notdec-native-llvm /tmp/hexx-cur2/snap/000-stack-pad-slot-after.bc \
   --start-stage register-elimination --register-ssa-summary -o /tmp/hexx-cur2/full.ll
 ```
+
+## 补充：setcc 模式归谁（2026-11-28 追加）
+
+`setcc` 是 x86 条件置位指令族（`setne`/`setbe`/`sete`/`setl` …）：按上一条 `cmp`/`test`
+的标志把 **低 8 位** 写成 0/1（如 `%r8b`），64 位寄存器的其余位不动。
+
+`FUN_1d01c0` @0x1d0521 的二进制：
+
+```asm
+setne %r8b
+setbe %r11b
+and   %r11d,%r8d     ; 32 位 and：读满 32 位，高 24 位是保留的陈旧位
+test  %r8b           ; 真正被观察的只有 bit 0
+```
+
+IR（`partial_write.i64.i8` + `partial_read.i64.i32`）是 x86 语义的忠实展开，**不是 lifter 的错**；
+effect 事实也只是如实把 32 位读记成 `MayUseEntry{R8,R11}`，是受害者不是原因。
+
+问题在两层定点的耦合：`observedWrites` 用寄存器级活跃位当"这次写的观察位"
+（`RegisterSummarySignature.cpp:107`）。本机 trace（`NOTDEC_TRACE_LIVENESS=R8`）证据：
+
+- 首个分析轮里该读的 demand = `0xFF`（值层知道只需要低字节）；
+- 收敛后 demand 变回 `0xFFFFFFFF`：`store i64 %174, @R8` 的 observed = `0xFFFFFFFF`，
+  因为 `LIVEMASK bb=bb_1d0521 in=FFFFFF00 out=FFFFFFFF`——循环回边/返回侧 LiveOut 把整个
+  R8 记成"之后还要读"，并不是这条 AND 的值真被 32 位使用；
+- 于是 8 位 demand 被顶回 32 位，`NARROWSITE` 里 FUN_1d01c0 有 RAX/RDX/R15 的读窄化，
+  但这两条 R8/R11 读没有窄化。
+
+自持环：读 32 位 → 写观察 32 位 → demand 32 位 → 读不窄化 → 高位成为入口值
+（`LiveIn=0xFFFFFF00`）→ 调用者必须传 R8 → 被调函数要返回 R8（`return_entry_mask`）→
+LiveOut 又让写观察保持 32 位。纯返回侧透传的证据：`FUN_1d0fd0` 的 IR 里没有任何 @R8 访问，
+却有 `LIVEOUT caller=FUN_1d0fd0 callee=FUN_1d01c0 bits=FFFFFF00`。
+
+候选修法：
+
+- A（principled）：写观察位改成按 def/按值观察（从这条值真正的消费者算，这里只有 `test %r8b`
+  的 8 位），不再用寄存器级 may-liveness 当观察位；
+- B（idiom）：识别 `partial_write byte + 32 位 and`，把 and 的 demand 夹到被写宽度；
+- C（止血）：demand 初值不从 LiveOut 侧注入，只从函数内真实消费者算，先断开环。
+
+R9 有同样的签名（5 个函数 `LiveIn=0xFFFFFF00`），属同一族。
