@@ -29,12 +29,17 @@ namespace notdec::bin2llvm {
 //     %v = load @REG ; %n = sp - 8 ; store %n,@SP ; store %v,[%n]   ->   sp -= 8
 //     %v = load [sp] ; sp += 8 ; store %v,@REG                      ->   sp += 8
 //
-// 判定不依赖寄存器活性：
-//   - 补位槽按“位置 + 槽不可观察”判定（D 已知时精确）；
-//   - 回收侧按“槽里存过同一个寄存器、且那个 push 不是补位 push”判定：
-//     局部配对覆盖同块/直接前驱，函数级 NonPadPushRegistersBySlot 兜底
-//     非 entry 序言和共享尾声（FUN_100ec0）；共享补位槽上同寄存器的 pad push
-//     不算真实保存，pop 仍可删。
+// 判定以调用点为锚，用“到达定义”而不是“地址 + 同寄存器”：
+//   - 对每个 D 已知、D ≡ 8 (mod 16) 的 call，补位地址 A = sp_before(call) + D；
+//     从 call 沿 CFG 反向找 A 的到达定义。定义可以落在前驱块（编译器会把相同
+//     的 call 提到合并块，push 留在各分支上），也可以是多个前驱各有一条。
+//   - 只有所有到达定义都是“8 字节 push 到 A”时，才把它们标成补位 push；
+//     有真实 call 截断、SP 未知、非 push 定义就整体放弃（不半改）。
+//   - 回收侧从 pop 反向找最近的 call（遇到 push 或 call 就停），把这些
+//     call 处该槽的到达定义取并集；有“同寄存器的非补位 push”就保留，否则
+//     改写。补位 push 已标记，所以同寄存器的 pad push/pop 也能删。
+//   - 补位 push 和回收 pop 用同一组到达定义，最后再做成对定点：有存活 load
+//     的补位 push 取消，失去补位定义的 pop 也取消。
 struct NativeStackPadSlotOptions {
   // false 时只统计不改写，用于在真实二进制上量收益。true 时补位 push 和回收
   // pop 一起改写——没有“只改一半”的模式：它们本来就是同一个假内存往返的两端。
@@ -49,12 +54,23 @@ struct NativeStackPadSlotSummary {
   uint64_t FunctionsSeen = 0;
   uint64_t FunctionsWithPads = 0;
   uint64_t CallsSeen = 0;
+  // 所有“store 到当前 SP”的 push 形态；RegisterPushesSeen 是其中值来自
+  // load @REG 的子集。
+  uint64_t StackPushesSeen = 0;
   uint64_t RegisterPushesSeen = 0;
   // 调用点：D ≡ 8 (mod 16)，该点必须有一个 8 字节补位槽。
   uint64_t PadSlotsFound = 0;
-  // 补位槽上真的有一条 register push（其余形态是 sub，无需处理）。
+  // 补位槽上真的找到了 push 形态的到达定义（其余是 sub 形态，无需处理）。
   uint64_t PadPushesFound = 0;
   uint64_t PadPushesRewritten = 0;
+  // 补位 push 的到达定义跨块 / 一个调用点有多个到达定义。
+  uint64_t PadPushesCrossBlock = 0;
+  uint64_t PadPushesSharedDefs = 0;
+  // 调用点没有找到任何到达定义（sub 形态）或定义不合法。
+  uint64_t PadDefsMissing = 0;
+  uint64_t PadDefsNonPush = 0;
+  uint64_t PadDefsUnresolved = 0;
+  uint64_t SkippedOutgoingEscaped = 0;
   // 序言：callee-saved 区正下方那一格，且从没被读过。
   uint64_t ProloguePadsFound = 0;
   uint64_t ProloguePadsRewritten = 0;
@@ -62,9 +78,15 @@ struct NativeStackPadSlotSummary {
   uint64_t ReclaimLoadsFound = 0;
   uint64_t ReclaimLoadsRewritten = 0;
   uint64_t ReclaimSameRegisterSkipped = 0;
+  // 到达定义或调用点 SP 无法确定，保守保留。
+  uint64_t ReclaimUnresolvedKept = 0;
+  // 成对定点：有存活 load 的补位 push 被取消 / 失去补位定义的 pop 被取消。
+  uint64_t PairUnmarkedPushes = 0;
+  uint64_t PairUnrewrittenPops = 0;
   uint64_t SkippedUnknownCallee = 0;
   uint64_t SkippedNoStackPointer = 0;
-  // 补位槽上还有别的读者（不是可删除的 reclaim），保守跳过。
+  // 保留字段：旧实现用于“补位槽上还有别的读者”。新实现由成对定点处理，
+  // 该计数恒为 0，保留是为了旧脚本兼容。
   uint64_t SkippedObservedPad = 0;
   uint64_t SkippedVariadicCallee = 0;
   uint64_t SkippedEscapedCallee = 0;

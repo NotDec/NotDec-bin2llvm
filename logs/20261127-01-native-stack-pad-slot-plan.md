@@ -489,3 +489,90 @@ load [RSP+16]; add RSP,24; store -> @R12   ; pop %r12
    - `FUN_334770` 共享尾声上的 `pop %r11/%r12` 仍被删。
    未重跑完整 RE / ctest（时间原因）；本次只保证 pad stage 的 IR 形态正确。
 
+
+## 2026-11-28 重构：call-anchored 到达定义（pop/push 同生共死）
+
+### 用户原始 prompt
+
+> 当前时间非常紧迫，必须快速迭代和开发。在那边第二个worktree做吧，当前项目有另外一个任务在开发。
+> 总之要确保pop 侧和 push 侧一致，要删就都删掉，不要独立决策。直接重构，不要有任何这种“最小安全版”的想法。
+
+### 诊断
+
+旧实现的两个缺陷：
+
+1. `findPushStoreBefore` 只在 call 所在基本块内反向扫。编译器做 cross-jumping/tail-merging 时，
+   相同 call 被提到合并块，`push pad` 留在各分支前驱；push 找不到就被当成 `sub` 形态静默跳过
+   （`no-push-store`，无计数器）。
+2. pop 侧按“地址 + 同寄存器 push”独立决策，和 push 侧不共享任何关系。push 漏识别时 pop 仍可能
+   被删，或反过来 pop 被无关的 push 保留，留下半对。
+
+在 `FUN_340d90` 上可复现：15 个 `call @FUN_329c70` 的补位 push 在 `bb_3421fd`/`bb_342335` 等
+前驱，call 在 `bb_34223e`/`bb_341d4f`；旧 pass 全部打印 `no-push-store`。对应 full.ll 里
+`%16 = gep %1, 8` 有 15 条 store、0 条 load，`%R11.ret_slot4757.m` 的 store 把 R11 推成
+`FUN_32d250` 的 LiveOut，于是 `FUN_32d250` 变成 `{i64,i64}` 并在 entry 读 R11。
+
+### 新模型
+
+不再用“地址级寄存器名匹配”，改为以调用点为锚的到达定义：
+
+- `collectDefs(target, before)`：从 `before` 沿 CFG 反向走，每个路径遇到第一笔写 target 的 store
+  就停；遇到更早的真实 call 标 `BlockedByCall`（本区域到此为止），SP 未知/超上限标
+  `Unresolved`。允许补位 push 落在前驱块，也允许一个调用点有多个前驱定义。
+- 补位 push：对每个 `D` 已知且 `D ≡ 8 (mod 16)` 的 call，`A = sp_before(call) + D`；
+  `defs = collectDefs(A, call)`。只有所有定义都是“8 字节 push 到 A”时整组标记；有非 push
+  定义或 `Unresolved` 就整体跳过。`BlockedByCall` 且无定义按 sub 形态处理。
+- 回收 pop：从 pop 反向找最近的 call，遇到 push 或 call 就停；把这些 call 处该槽的到达定义
+  取并集。只要定义里有“同寄存器的非补位 push”就保留，否则改写。补位 push 已被标记，所以
+  同寄存器的 pad push/pop 也能删；常量/别的寄存器说明 pop 目标寄存器是死的。
+- 成对定点：有存活 load 的 pad push 取消；因 pad push 取消而失去依据的 pop 也取消。重复到
+  不再变化。没有“只删一半”的模式。
+- 序言 callee-saved 保存槽仍单独豁免（真实 save/restore，不是补位）。
+- 补位 push 形态不再要求值来自 `load @REG`：常量、指针、任意 8 字节值都可能是补位 push。
+- 加了 caller 侧 outgoing 区逃逸检查：outgoing 区里的指针值作为实参/栈值传出去时跳过。
+
+### 实测（hexx64，`000-stack-pad-slot-before.bc`，只跑 `stack-pad-slot`，7.4 s）
+
+| 指标 | 旧实现 | 新实现 |
+|---|---|---|
+| pad_slots | 464 | 464 |
+| pad_pushes | 82 | 126 |
+| pad_pushes_rewritten | 82 | 126 |
+| pad_cross_block | — | 42 |
+| pad_shared_defs | — | 13 |
+| pad_defs_missing（sub 形态） | — | 359 |
+| pad_defs_nonpush | — | 4 |
+| pad_defs_unresolved | — | 3 |
+| reclaims | 23632 | 23632 |
+| reclaims_rewritten | 2472 | 2591 |
+| reclaim_same_reg | 21160 | 20981 |
+| reclaim_unresolved | — | 60 |
+| pair_unmarked_pushes | — | 0 |
+| pair_unrewritten_pops | — | 0 |
+
+- `FUN_340d90`：15 个跨块 `call @FUN_329c70` 的补位 push 全部找到；`-592` 槽的 57 个 pop
+  全部改写；`bb_341d68` 的 `push %r10`、`bb_3421fd` 的 `push %r11` 及其回收都消失。
+- `FUN_334770`：`bb_33969c` 的 `push %r10`（`-2528`）也消失，旧计划里剩余的 R10 返回槽源头
+  被清掉。
+- `pad-pushes=126` 与 `pad_pushes_rewritten=126` 相等，`pair_unmarked_pushes=0`：没有半对。
+- 新增单测：跨块 push、两个前驱各推不同寄存器的 shared defs、同寄存器 pad push/pop、
+  同地址上的真实 save/restore 保留。`native_stack_pad_slot_test` 全过。
+
+### 验证
+
+- `ctest -j8`：24 项里 23 项通过；`notdec.register_elimination.core` 失败（“external clobber
+  effect was not observed”），在第一个 worktree 的 main 基线构建上同样失败，与 pad pass 无关。
+- `notdec.native_llvm.realworld_fortune_x86_64` / `_i386` 通过。
+- 性能：pad stage 7.39 s，与旧实现 7.4 s 持平。
+- full pipeline：`FUN_32d250` 的 `%R11` 返回槽消失；`FUN_340d90` 的 `%16` 只剩 3 条真实
+  参数 `store 0`，没有 R10/R11 派生的 store；`FUN_334770` 的 R10 pad store 消失。
+
+### 最终 full pipeline 观察（hexx64，`--start-stage stack-pad-slot`，4m07s）
+
+- `FUN_32d250`：`{ i64, i64 }` → **`i64`**；entry 的 `load @R10/@R11` 全部消失。
+- `FUN_340d90`：`%16`（`-592`）只剩 3 条真实参数 `store 0`，没有 R10/R11 派生的 store。
+- `FUN_334770`：`bb_33969c` 的 R10 pad store 消失。
+- `--register-read-audit`：reads 6538 → 6318；entry 917 → 855；post_call 4801 → 4645；
+  R11 96 → 70；R10 39 → 43（另一个来源，非本次目标）；store sink 2099 → 1904。
+- `llvm-as` + `opt -passes=verify`：通过。
+- `return_fields_removed` 2171 → 1747：发明返回字段少了，总寄存器读同时下降，不是退化。

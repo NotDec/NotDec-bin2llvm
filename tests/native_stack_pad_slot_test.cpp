@@ -136,6 +136,42 @@ llvm::Function *buildCaller(llvm::Module &module, llvm::GlobalVariable *rsp,
   return caller;
 }
 
+void pushRegister(llvm::IRBuilder<> &builder, llvm::GlobalVariable *rsp,
+                  llvm::GlobalVariable *reg) {
+  llvm::Type *i64 = builder.getInt64Ty();
+  llvm::Value *value = builder.CreateLoad(i64, reg);
+  llvm::Value *sp = builder.CreateLoad(i64, rsp);
+  llvm::Value *next = builder.CreateAdd(sp, builder.getInt64(-8));
+  builder.CreateStore(next, rsp);
+  builder.CreateStore(
+      value, builder.CreateIntToPtr(next, llvm::PointerType::get(
+                                             builder.getContext(), 0)));
+}
+
+void pushConstant(llvm::IRBuilder<> &builder, llvm::GlobalVariable *rsp,
+                  uint64_t value) {
+  llvm::Type *i64 = builder.getInt64Ty();
+  llvm::Value *sp = builder.CreateLoad(i64, rsp);
+  llvm::Value *next = builder.CreateAdd(sp, builder.getInt64(-8));
+  builder.CreateStore(next, rsp);
+  builder.CreateStore(
+      builder.getInt64(value),
+      builder.CreateIntToPtr(next, llvm::PointerType::get(
+                                     builder.getContext(), 0)));
+}
+
+void popRegister(llvm::IRBuilder<> &builder, llvm::GlobalVariable *rsp,
+                 llvm::GlobalVariable *reg) {
+  llvm::Type *i64 = builder.getInt64Ty();
+  llvm::Value *sp = builder.CreateLoad(i64, rsp);
+  llvm::Value *popped = builder.CreateLoad(
+      i64, builder.CreateIntToPtr(sp, llvm::PointerType::get(
+                                          builder.getContext(), 0)));
+  llvm::Value *next = builder.CreateAdd(sp, builder.getInt64(8));
+  builder.CreateStore(next, rsp);
+  builder.CreateStore(popped, reg);
+}
+
 size_t countStoresTo(llvm::Function &function, llvm::GlobalVariable *global) {
   size_t count = 0;
   for (llvm::Instruction &inst : llvm::instructions(function)) {
@@ -313,6 +349,172 @@ void testStatisticsOnly() {
   check(countLoadsOf(*caller, r10) == 1, "IR unchanged in statistics mode");
 }
 
+
+// 补位 push 在前驱块、call 在合并块：push 必须按 CFG 到达定义找到。
+void testCrossBlockPad() {
+  llvm::LLVMContext context;
+  llvm::Module module("stack-pad-slot-cross-block", context);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *r10 = createRegisterGlobal(module, "R10");
+  llvm::GlobalVariable *r11 = createRegisterGlobal(module, "R11");
+  (void)createRegisterGlobal(module, "RDI");
+  attachAbi(module);
+  buildCallee(module, rsp);
+
+  auto *type = llvm::FunctionType::get(llvm::Type::getVoidTy(context), false);
+  llvm::Function *caller = llvm::Function::Create(
+      type, llvm::GlobalValue::InternalLinkage, "cross_block", module);
+  llvm::BasicBlock *entry = llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::BasicBlock *callBlock =
+      llvm::BasicBlock::Create(context, "call", caller);
+  llvm::IRBuilder<> builder(entry);
+  pushRegister(builder, rsp, r10);
+  pushConstant(builder, rsp, 0);
+  builder.CreateBr(callBlock);
+  builder.SetInsertPoint(callBlock);
+  builder.CreateCall(module.getFunction("callee"));
+  popRegister(builder, rsp, r11);
+  popRegister(builder, rsp, r10);
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeStackPadSlotOptions options;
+  options.Rewrite = true;
+  auto summary = notdec::bin2llvm::runNativeStackPadSlot(module, options);
+
+  check(summary.PadPushesFound == 1, "cross-block pad push found");
+  check(summary.PadPushesCrossBlock == 1, "pad push counted as cross-block");
+  check(summary.PadPushesRewritten == 1, "cross-block pad push rewritten");
+  check(summary.ReclaimLoadsRewritten == 2, "cross-block reclaims rewritten");
+  check(countLoadsOf(*caller, r10) == 0, "cross-block pad read removed");
+  check(countStoresTo(*caller, r10) == 0, "cross-block pad write removed");
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "cross-block module verifies");
+}
+
+// 两个前驱各推一个不同的补位寄存器，合并块里只有一个 call。
+void testSharedPadDefs() {
+  llvm::LLVMContext context;
+  llvm::Module module("stack-pad-slot-shared", context);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *r8 = createRegisterGlobal(module, "R8");
+  llvm::GlobalVariable *r9 = createRegisterGlobal(module, "R9");
+  llvm::GlobalVariable *r10 = createRegisterGlobal(module, "R10");
+  llvm::GlobalVariable *r11 = createRegisterGlobal(module, "R11");
+  (void)createRegisterGlobal(module, "RDI");
+  attachAbi(module);
+  buildCallee(module, rsp);
+
+  auto *type = llvm::FunctionType::get(llvm::Type::getVoidTy(context), false);
+  llvm::Function *caller = llvm::Function::Create(
+      type, llvm::GlobalValue::InternalLinkage, "shared_defs", module);
+  llvm::BasicBlock *entry = llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::BasicBlock *left = llvm::BasicBlock::Create(context, "left", caller);
+  llvm::BasicBlock *right = llvm::BasicBlock::Create(context, "right", caller);
+  llvm::BasicBlock *join = llvm::BasicBlock::Create(context, "join", caller);
+  llvm::IRBuilder<> builder(entry);
+  builder.CreateCondBr(builder.getInt1(true), left, right);
+  builder.SetInsertPoint(left);
+  pushRegister(builder, rsp, r8);
+  pushConstant(builder, rsp, 0);
+  builder.CreateBr(join);
+  builder.SetInsertPoint(right);
+  pushRegister(builder, rsp, r9);
+  pushConstant(builder, rsp, 0);
+  builder.CreateBr(join);
+  builder.SetInsertPoint(join);
+  builder.CreateCall(module.getFunction("callee"));
+  popRegister(builder, rsp, r11);
+  popRegister(builder, rsp, r10);
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeStackPadSlotOptions options;
+  options.Rewrite = true;
+  auto summary = notdec::bin2llvm::runNativeStackPadSlot(module, options);
+
+  check(summary.PadPushesFound == 2, "both shared pad pushes found");
+  check(summary.PadPushesSharedDefs == 1, "shared pad defs counted");
+  check(summary.PadPushesRewritten == 2, "both shared pad pushes rewritten");
+  check(summary.ReclaimLoadsRewritten == 2, "shared reclaims rewritten");
+  check(countLoadsOf(*caller, r10) == 0, "shared pad read removed");
+  check(countStoresTo(*caller, r10) == 0, "shared pad write removed");
+  check(!llvm::verifyModule(module, &llvm::errs()), "shared module verifies");
+}
+
+// 补位 push 和回收 pop 同寄存器：仍然是补位，必须一起删。
+void testSameRegisterPadPop() {
+  llvm::LLVMContext context;
+  llvm::Module module("stack-pad-slot-same-reg-pad", context);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *r10 = createRegisterGlobal(module, "R10");
+  llvm::GlobalVariable *r11 = createRegisterGlobal(module, "R11");
+  (void)createRegisterGlobal(module, "RDI");
+  attachAbi(module);
+  buildCallee(module, rsp);
+
+  auto *type = llvm::FunctionType::get(llvm::Type::getVoidTy(context), false);
+  llvm::Function *caller = llvm::Function::Create(
+      type, llvm::GlobalValue::InternalLinkage, "same_reg_pad", module);
+  llvm::BasicBlock *entry = llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::IRBuilder<> builder(entry);
+  pushRegister(builder, rsp, r10);
+  pushConstant(builder, rsp, 0);
+  builder.CreateCall(module.getFunction("callee"));
+  popRegister(builder, rsp, r11);
+  popRegister(builder, rsp, r10);
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeStackPadSlotOptions options;
+  options.Rewrite = true;
+  auto summary = notdec::bin2llvm::runNativeStackPadSlot(module, options);
+
+  check(summary.PadPushesRewritten == 1, "same-register pad push rewritten");
+  check(summary.ReclaimLoadsRewritten == 2, "same-register pad pop rewritten");
+  check(summary.ReclaimSameRegisterSkipped == 0,
+        "pad push is not treated as a spill");
+  check(countLoadsOf(*caller, r10) == 0, "pad read removed");
+  check(countStoresTo(*caller, r10) == 0, "pad write removed");
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "same-register pad module verifies");
+}
+
+// 同一地址上，补位 pair 后面还有一个真正的 push/pop：后者必须保留。
+void testRealSaveAtReusedAddress() {
+  llvm::LLVMContext context;
+  llvm::Module module("stack-pad-slot-reused", context);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *r10 = createRegisterGlobal(module, "R10");
+  llvm::GlobalVariable *r11 = createRegisterGlobal(module, "R11");
+  (void)createRegisterGlobal(module, "RDI");
+  attachAbi(module);
+  buildCallee(module, rsp);
+
+  auto *type = llvm::FunctionType::get(llvm::Type::getVoidTy(context), false);
+  llvm::Function *caller = llvm::Function::Create(
+      type, llvm::GlobalValue::InternalLinkage, "reused", module);
+  llvm::BasicBlock *entry = llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::IRBuilder<> builder(entry);
+  pushRegister(builder, rsp, r10);
+  pushConstant(builder, rsp, 0);
+  builder.CreateCall(module.getFunction("callee"));
+  popRegister(builder, rsp, r11);
+  popRegister(builder, rsp, r10);
+  // 同一个地址上的真实 save/restore。
+  pushRegister(builder, rsp, r10);
+  popRegister(builder, rsp, r10);
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeStackPadSlotOptions options;
+  options.Rewrite = true;
+  auto summary = notdec::bin2llvm::runNativeStackPadSlot(module, options);
+
+  check(summary.PadPushesRewritten == 1, "pad push rewritten");
+  check(summary.ReclaimLoadsRewritten == 2, "pad reclaims rewritten");
+  check(summary.ReclaimSameRegisterSkipped == 1, "real save/restore kept");
+  check(countLoadsOf(*caller, r10) == 1, "real save read kept");
+  check(countStoresTo(*caller, r10) == 1, "real restore write kept");
+  check(!llvm::verifyModule(module, &llvm::errs()), "reused module verifies");
+}
+
 } // namespace
 
 int main() {
@@ -320,6 +522,10 @@ int main() {
   testProloguePad();
   testSameRegisterSpillKept();
   testStatisticsOnly();
+  testCrossBlockPad();
+  testSharedPadDefs();
+  testSameRegisterPadPop();
+  testRealSaveAtReusedAddress();
   if (Failures != 0) {
     std::cerr << Failures << " failure(s)\n";
     return 1;

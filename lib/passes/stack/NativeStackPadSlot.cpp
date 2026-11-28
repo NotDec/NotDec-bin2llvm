@@ -63,6 +63,24 @@ SlotKey slotKey(const NativeStackAddress &address) {
   return SlotKey(static_cast<int>(address.Kind), address.Base, address.Offset);
 }
 
+NativeStackAddress addressFromKey(const SlotKey &key) {
+  NativeStackAddress address;
+  address.Kind = static_cast<NativeStackAddressKind>(std::get<0>(key));
+  address.Base = const_cast<llvm::Value *>(
+      static_cast<const llvm::Value *>(std::get<1>(key)));
+  address.Offset = std::get<2>(key);
+  return address;
+}
+
+bool addressInRange(const NativeStackAddress &address,
+                    const NativeStackAddress &low,
+                    const NativeStackAddress &high) {
+  if (address.Kind != low.Kind || address.Base != low.Base) {
+    return false;
+  }
+  return address.Offset >= low.Offset && address.Offset < high.Offset;
+}
+
 std::optional<NativeStackAddress>
 slotOf(llvm::Value *pointer, const NativeStackAddressAnalysis &addresses) {
   return addresses.addressForPointer(pointer);
@@ -193,11 +211,6 @@ CalleeStackInfo computeCalleeStackInfo(llvm::Function &function,
 // 单个函数
 // ---------------------------------------------------------------------------
 
-struct PendingErase {
-  llvm::Instruction *Instruction = nullptr;
-  llvm::Value *DeadOperand = nullptr;
-};
-
 class FunctionProcessor {
 public:
   FunctionProcessor(llvm::Function &function, llvm::GlobalVariable *stackPointer,
@@ -218,14 +231,12 @@ public:
 
   void run() {
     collectSlotFacts();
-    // 先把所有 pop 形态的 load 归类：补位槽的“没有存活读者”要用到它。
-    // 真正删不删在 identifyReclaims 里决定——那之前要先知道哪些 push 是补位 push，
-    // 才能区分“同寄存器的补位 push”（pop 可删）和“同寄存器的真实保存”（不能删）。
     collectReclaimCandidates();
     identifyCallsitePads();
     identifyProloguePad();
-    buildNonPadPushRegisters();
-    identifyReclaims();
+    Summary.PadPushesFound += CallsitePadPushes.size();
+    decideReclaims();
+    applyPairFixpoint();
     if (Options.Rewrite) {
       applyRewrites();
     }
@@ -235,6 +246,7 @@ private:
   struct PushRecord {
     llvm::StoreInst *Store = nullptr;
     SlotKey Key;
+    // 空串表示值不是 load @REG（例如 push 常量）；补位判定不看这个字段。
     std::string Register;
   };
 
@@ -244,6 +256,26 @@ private:
     SlotKey Key;
     std::string Register;
     int64_t Offset = 0;
+    // 这个 pop 的到达定义。keep 的 pop 用它和补位 push 做成对定点。
+    std::vector<llvm::StoreInst *> Defs;
+    bool Rewrite = false;
+    bool Unresolved = false;
+    // 某些路径走到更早的 call 才停：定义集不完整，但已知定义仍然可用。
+    bool Blocked = false;
+  };
+
+  struct SlotDefs {
+    std::vector<llvm::StoreInst *> Stores;
+    // 未知 SP 或超出上限：不能证明定义集完整。
+    bool Unresolved = false;
+    // 某条路径走到了更早的真实 call 还没见到定义：这条路径属于上一个区域，
+    // 没有本区域的 store 可删；对 pop 侧则意味着可能读的是更早的 push。
+    bool BlockedByCall = false;
+  };
+
+  struct ReachingCalls {
+    std::vector<llvm::CallBase *> Calls;
+    bool Unresolved = false;
   };
 
   void example(llvm::StringRef kind, llvm::StringRef detail) {
@@ -254,6 +286,10 @@ private:
     llvm::errs() << kind << " fn=" << F.getName() << " " << detail << "\n";
   }
 
+  // -------------------------------------------------------------------------
+  // 收集 push / pop 形态
+  // -------------------------------------------------------------------------
+
   void collectSlotFacts() {
     for (llvm::Instruction &inst : llvm::instructions(F)) {
       if (auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
@@ -261,9 +297,9 @@ private:
           ++Summary.SkippedVolatile;
           continue;
         }
-        auto *value = llvm::dyn_cast<llvm::LoadInst>(store->getValueOperand());
-        if (value == nullptr || value->isVolatile() || value->isAtomic() ||
-            !isRegisterGlobal(value->getPointerOperand())) {
+        // push 是 8 字节写栈顶。补位槽的值是 don't care，形态不能要求
+        // 它必须来自 load @REG：常量、指针、任意值都可能是补位 push。
+        if (Layout.getTypeStoreSize(store->getValueOperand()->getType()) != 8) {
           continue;
         }
         std::optional<SlotAccess> access =
@@ -271,22 +307,21 @@ private:
         if (!access) {
           continue;
         }
-        ++Summary.RegisterPushesSeen;
-        if (TraceFunction == F.getName()) {
-          llvm::errs() << "PADPUSH fn=" << F.getName()
-                       << " off=" << access->Address.Offset
-                       << " reg=" << registerNameOf(value->getPointerOperand())
-                       << "\n";
-        }
+        ++Summary.StackPushesSeen;
         PushRecord record;
         record.Store = store;
         record.Key = access->Key;
-        record.Register = registerNameOf(value->getPointerOperand());
+        auto *value = llvm::dyn_cast<llvm::LoadInst>(store->getValueOperand());
+        if (value != nullptr && !value->isVolatile() && !value->isAtomic() &&
+            isRegisterGlobal(value->getPointerOperand())) {
+          ++Summary.RegisterPushesSeen;
+          record.Register = registerNameOf(value->getPointerOperand());
+        }
         PushRecordByStore[store] = record;
+        PushesBySlot[access->Key].push_back(store);
       }
     }
     collectPrologueSaveSlots();
-    // 记下每个槽上的所有 load：补位槽的判定要用“还有没有存活的读者”。
     for (llvm::Instruction &inst : llvm::instructions(F)) {
       auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst);
       if (load == nullptr || load->isVolatile() || load->isAtomic()) {
@@ -300,7 +335,275 @@ private:
     }
   }
 
+  // 序言的 callee-saved 保存槽一定会在尾声读回来，永远不当回收/补位处理。
+  // 这是真实 save/restore 的豁免，不是补位判定的一部分。
+  void collectPrologueSaveSlots() {
+    if (F.empty() || CalleeSaved.empty()) {
+      return;
+    }
+    for (llvm::Instruction &inst : F.getEntryBlock()) {
+      if (llvm::isa<llvm::CallBase>(inst)) {
+        break;
+      }
+      auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst);
+      if (store == nullptr) {
+        continue;
+      }
+      if (isRegisterGlobal(store->getPointerOperand()) &&
+          registerNameOf(store->getPointerOperand()) == SPName) {
+        std::optional<int64_t> delta = spDeltaOfStore(store);
+        if (delta && *delta != -8) {
+          break;
+        }
+        continue;
+      }
+      auto found = PushRecordByStore.find(store);
+      if (found == PushRecordByStore.end() || found->second.Register.empty()) {
+        continue;
+      }
+      if (CalleeSaved.count(found->second.Register) == 0) {
+        continue;
+      }
+      PrologueSaveSlots.insert(found->second.Key);
+    }
+  }
+
+  std::optional<int64_t> spDeltaOfStore(llvm::StoreInst *store) {
+    llvm::BasicBlock *block = store->getParent();
+    if (block == nullptr) {
+      return std::nullopt;
+    }
+    std::optional<NativeStackAddress> after =
+        Addresses.stackPointerBefore(*store);
+    if (!after) {
+      return std::nullopt;
+    }
+    for (auto it = store->getIterator(); it != block->begin();) {
+      --it;
+      auto *previous = llvm::dyn_cast<llvm::StoreInst>(&*it);
+      if (previous == nullptr ||
+          !isRegisterGlobal(previous->getPointerOperand()) ||
+          registerNameOf(previous->getPointerOperand()) != SPName) {
+        continue;
+      }
+      std::optional<NativeStackAddress> before =
+          Addresses.stackPointerBefore(*previous);
+      if (!before || before->Kind != after->Kind ||
+          before->Base != after->Base) {
+        return std::nullopt;
+      }
+      return after->Offset - before->Offset;
+    }
+    return std::nullopt;
+  }
+
+  // 序言补位：callee-saved 保存之后、帧分配之前的一条 -8 register push。
+  // 没有 callee-saved 保存时不判：那种 push 更可能是 shrink-wrapped 的真
+  // spill，宁可漏掉也不能把真实 save/restore 拆成半对。
+  void identifyProloguePad() {
+    if (F.empty() || CalleeSaved.empty()) {
+      return;
+    }
+    bool sawCalleeSavedSave = false;
+    for (llvm::Instruction &inst : F.getEntryBlock()) {
+      if (llvm::isa<llvm::CallBase>(inst)) {
+        return;
+      }
+      auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst);
+      if (store == nullptr) {
+        continue;
+      }
+      if (isRegisterGlobal(store->getPointerOperand()) &&
+          registerNameOf(store->getPointerOperand()) == SPName) {
+        std::optional<int64_t> delta = spDeltaOfStore(store);
+        if (delta && *delta != -8) {
+          // 帧分配开始，序言 push 区结束。
+          return;
+        }
+        continue;
+      }
+      auto found = PushRecordByStore.find(store);
+      if (found == PushRecordByStore.end() || found->second.Register.empty()) {
+        continue;
+      }
+      if (CalleeSaved.count(found->second.Register) != 0) {
+        sawCalleeSavedSave = true;
+        continue;
+      }
+      if (!sawCalleeSavedSave) {
+        continue;
+      }
+      auto address = Addresses.addressForPointer(store->getPointerOperand());
+      if (!address) {
+        continue;
+      }
+      ProloguePadPush = store;
+      PadPushSet.insert(store);
+      ++Summary.ProloguePadsFound;
+      example("PROLOGUE_PAD", "off=" + std::to_string(address->Offset) +
+                                  " reg=" + found->second.Register);
+      return;
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // 到达定义
+  // -------------------------------------------------------------------------
+
+  bool isLifterHelper(const llvm::CallBase &call) {
+    const llvm::Function *callee = call.getCalledFunction();
+    if (callee == nullptr) {
+      return false;
+    }
+    llvm::StringRef name = callee->getName();
+    return name.starts_with("notdec.") || name.starts_with("llvm.");
+  }
+
+  std::optional<NativeStackAddress>
+  stackPointerAtBlockEntry(llvm::BasicBlock &block) {
+    for (llvm::Instruction &inst : block) {
+      if (llvm::isa<llvm::PHINode>(&inst)) {
+        continue;
+      }
+      return Addresses.stackPointerBefore(inst);
+    }
+    return std::nullopt;
+  }
+
+  // 从 before 沿 CFG 反向找 target 槽的到达定义：每个路径遇到第一笔写就停。
+  // 真实 call 表示“这个区域已经结束/还没建立”，SP 未知或超出上限表示不能
+  // 证明定义集完整；两者都让调用方整体放弃，而不是猜一个定义。
+  SlotDefs collectDefs(const NativeStackAddress &target,
+                       llvm::Instruction &before) {
+    SlotDefs result;
+    struct WorkItem {
+      llvm::BasicBlock *Block = nullptr;
+      llvm::Instruction *Stop = nullptr;
+    };
+    std::vector<WorkItem> work;
+    llvm::SmallPtrSet<llvm::BasicBlock *, 32> visited;
+    work.push_back({before.getParent(), &before});
+    constexpr size_t MaxBlocks = 64;
+    constexpr size_t MaxInstructions = 16384;
+    size_t scanned = 0;
+    while (!work.empty()) {
+      WorkItem item = work.back();
+      work.pop_back();
+      if (item.Block == nullptr || !visited.insert(item.Block).second) {
+        continue;
+      }
+      if (visited.size() > MaxBlocks) {
+        result.Unresolved = true;
+        break;
+      }
+      bool pathStopped = false;
+      llvm::Instruction *inst =
+          item.Stop ? item.Stop->getPrevNode() : item.Block->getTerminator();
+      for (; inst != nullptr; inst = inst->getPrevNode()) {
+        if (++scanned > MaxInstructions) {
+          result.Unresolved = true;
+          pathStopped = true;
+          break;
+        }
+        if (auto *call = llvm::dyn_cast<llvm::CallBase>(inst)) {
+          if (!isLifterHelper(*call)) {
+            result.BlockedByCall = true;
+            pathStopped = true;
+            break;
+          }
+          continue;
+        }
+        auto *store = llvm::dyn_cast<llvm::StoreInst>(inst);
+        if (store == nullptr) {
+          continue;
+        }
+        std::optional<NativeStackAddress> address =
+            Addresses.addressForPointer(store->getPointerOperand());
+        if (address && *address == target) {
+          result.Stores.push_back(store);
+          pathStopped = true;
+          break;
+        }
+      }
+      if (pathStopped) {
+        continue;
+      }
+      if (!stackPointerAtBlockEntry(*item.Block)) {
+        result.Unresolved = true;
+        continue;
+      }
+      for (llvm::BasicBlock *predecessor : llvm::predecessors(item.Block)) {
+        work.push_back({predecessor, nullptr});
+      }
+    }
+    return result;
+  }
+
+  SlotDefs defsAt(llvm::CallBase *call, const SlotKey &key) {
+    auto cacheKey = std::make_pair(call, key);
+    auto found = DefsCache.find(cacheKey);
+    if (found != DefsCache.end()) {
+      return found->second;
+    }
+    SlotDefs result = collectDefs(addressFromKey(key), *call);
+    DefsCache.emplace(cacheKey, result);
+    return result;
+  }
+
+  // 从 pop 反向找它紧邻的 call。遇到 push 就停：那说明 pop 读的是本条
+  // push 的 save/restore，而不是某个调用点的 outgoing 区回收。遇到 call
+  // 也停：再往前是更早的区域。
+  ReachingCalls collectReachingCalls(llvm::LoadInst &load) {
+    ReachingCalls result;
+    std::vector<llvm::BasicBlock *> work;
+    llvm::SmallPtrSet<llvm::BasicBlock *, 32> visited;
+    work.push_back(load.getParent());
+    constexpr size_t MaxBlocks = 64;
+    while (!work.empty()) {
+      llvm::BasicBlock *block = work.back();
+      work.pop_back();
+      if (block == nullptr || !visited.insert(block).second) {
+        continue;
+      }
+      if (visited.size() > MaxBlocks) {
+        result.Unresolved = true;
+        break;
+      }
+      bool pathStopped = false;
+      llvm::Instruction *inst = (block == load.getParent())
+                                    ? load.getPrevNode()
+                                    : block->getTerminator();
+      for (; inst != nullptr; inst = inst->getPrevNode()) {
+        if (auto *call = llvm::dyn_cast<llvm::CallBase>(inst)) {
+          if (!isLifterHelper(*call)) {
+            result.Calls.push_back(call);
+            pathStopped = true;
+            break;
+          }
+          continue;
+        }
+        auto *store = llvm::dyn_cast<llvm::StoreInst>(inst);
+        if (store != nullptr && PushRecordByStore.count(store) != 0) {
+          pathStopped = true;
+          break;
+        }
+      }
+      if (pathStopped) {
+        continue;
+      }
+      for (llvm::BasicBlock *predecessor : llvm::predecessors(block)) {
+        work.push_back(predecessor);
+      }
+    }
+    return result;
+  }
+
+  // -------------------------------------------------------------------------
+  // 调用点补位 push
+  // -------------------------------------------------------------------------
+
   void identifyCallsitePads() {
+    llvm::SmallPtrSet<llvm::StoreInst *, 16> crossBlockCounted;
     for (llvm::Instruction &inst : llvm::instructions(F)) {
       auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
       if (call == nullptr) {
@@ -350,14 +653,36 @@ private:
       }
       std::optional<NativeStackAddress> pad =
           nativeStackAddressWithOffset(*sp, static_cast<int64_t>(info.Bytes));
-      if (!pad) {
+      std::optional<NativeStackAddress> high =
+          nativeStackAddressWithOffset(*sp,
+                                       static_cast<int64_t>(
+                                           llvm::alignTo(info.Bytes, 16)));
+      if (!pad || !high) {
         continue;
       }
       ++Summary.PadSlotsFound;
-      // 最近的、写这个槽的 store 才算这个调用点的补位 push。
-      llvm::StoreInst *push = findPushStoreBefore(*call, *pad);
-      if (push == nullptr) {
+      if (outgoingRegionEscapes(*call, *sp, *high)) {
+        ++Summary.SkippedOutgoingEscaped;
+        if (trace) {
+          llvm::errs() << "PADTRACE " << F.getName() << " call="
+                       << callee->getName() << " D=" << info.Bytes
+                       << " pad_off=" << pad->Offset << " outgoing-escaped\n";
+        }
+        continue;
+      }
+      SlotDefs defs = defsAt(call, slotKey(*pad));
+      if (defs.Unresolved) {
+        ++Summary.PadDefsUnresolved;
+        if (trace) {
+          llvm::errs() << "PADTRACE " << F.getName() << " call="
+                       << callee->getName() << " D=" << info.Bytes
+                       << " pad_off=" << pad->Offset << " defs-unresolved\n";
+        }
+        continue;
+      }
+      if (defs.Stores.empty()) {
         // sub 形态：补位是纯 SP 调整，没有寄存器污染。
+        ++Summary.PadDefsMissing;
         if (trace) {
           llvm::errs() << "PADTRACE " << F.getName() << " call="
                        << callee->getName() << " D=" << info.Bytes
@@ -365,325 +690,109 @@ private:
         }
         continue;
       }
+      bool allPush = true;
+      for (llvm::StoreInst *store : defs.Stores) {
+        auto record = PushRecordByStore.find(store);
+        if (record == PushRecordByStore.end() ||
+            record->second.Key != slotKey(*pad)) {
+          allPush = false;
+          break;
+        }
+      }
+      if (!allPush) {
+        ++Summary.PadDefsNonPush;
+        if (trace) {
+          llvm::errs() << "PADTRACE " << F.getName() << " call="
+                       << callee->getName() << " D=" << info.Bytes
+                       << " pad_off=" << pad->Offset << " defs-non-push\n";
+        }
+        continue;
+      }
+      if (defs.Stores.size() > 1) {
+        ++Summary.PadPushesSharedDefs;
+      }
+      std::string registers;
+      for (llvm::StoreInst *store : defs.Stores) {
+        CallsitePadPushes.insert(store);
+        PadPushSet.insert(store);
+        if (store->getParent() != call->getParent() &&
+            crossBlockCounted.insert(store).second) {
+          ++Summary.PadPushesCrossBlock;
+        }
+        auto record = PushRecordByStore.find(store);
+        if (record != PushRecordByStore.end()) {
+          if (!registers.empty()) {
+            registers += ",";
+          }
+          registers += record->second.Register.empty()
+                           ? std::string("?")
+                           : record->second.Register;
+        }
+      }
       if (trace) {
         llvm::errs() << "PADTRACE " << F.getName() << " call="
                      << callee->getName() << " D=" << info.Bytes
-                     << " pad_off=" << pad->Offset << " push_reg="
-                     << PushRecordByStore[push].Register << "\n";
+                     << " pad_off=" << pad->Offset
+                     << " defs=" << defs.Stores.size()
+                     << " push_regs=" << registers
+                     << (defs.Stores.size() > 1 ? " shared" : "")
+                     << (defs.Stores.front()->getParent() != call->getParent()
+                             ? " cross-block"
+                             : "")
+                     << (defs.BlockedByCall ? " blocked" : "")
+                     << "\n";
       }
-      if (slotHasSurvivingLoad(slotKey(*pad)) &&
-          !slotReadOnlyByPops(slotKey(*pad))) {
-        ++Summary.SkippedObservedPad;
-        if (trace) {
-          llvm::LoadInst *witness = firstSurvivingLoad(slotKey(*pad));
-          llvm::errs() << "PADTRACE " << F.getName() << " call="
-                       << callee->getName() << " pad_off=" << pad->Offset
-                       << " observed_skip";
-          if (witness != nullptr) {
-            llvm::errs() << " witness_bb="
-                         << witness->getParent()->getName() << " witness=";
-            witness->print(llvm::errs());
-          }
-          llvm::errs() << "\n";
-        }
-        continue;
-      }
-      ++Summary.PadPushesFound;
-      example("CALLSITE_PAD",
-              "callee=" + callee->getName().str() + " D=" +
-                  std::to_string(info.Bytes) + " off=" +
-                  std::to_string(pad->Offset) + " reg=" +
-                  PushRecordByStore[push].Register);
-      PendingCallsitePushes.push_back(push);
     }
   }
 
-  // 提升器自己的 helper（notdec.* / llvm.*）不算真实调用，不能截断扫描：
-  // 参数装载会夹着一堆 partial_read/partial_write。
-  static bool isLifterHelper(const llvm::CallBase &call) {
-    const llvm::Function *callee = call.getCalledFunction();
-    if (callee == nullptr) {
-      return false;
-    }
-    llvm::StringRef name = callee->getName();
-    return name.starts_with("notdec.") || name.starts_with("llvm.");
-  }
-
-  llvm::StoreInst *findPushStoreBefore(llvm::CallBase &call,
-                                       const NativeStackAddress &pad) {
-    llvm::BasicBlock *block = call.getParent();
-    if (block == nullptr) {
-      return nullptr;
-    }
-    for (auto it = call.getIterator(); it != block->begin();) {
-      --it;
-      llvm::Instruction &inst = *it;
-      if (auto *other = llvm::dyn_cast<llvm::CallBase>(&inst)) {
-        // 真实的调用会切断这个调用点的 outgoing 区建立过程；提升器 helper 不会。
-        if (!isLifterHelper(*other)) {
-          return nullptr;
-        }
-        continue;
-      }
-      auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst);
-      if (store == nullptr) {
-        continue;
-      }
-      auto found = PushRecordByStore.find(store);
-      if (found == PushRecordByStore.end()) {
-        continue;
-      }
-      std::optional<NativeStackAddress> address =
-          Addresses.addressForPointer(store->getPointerOperand());
-      if (address && *address == pad) {
-        return store;
-      }
-    }
-    return nullptr;
-  }
-
-  // 序言里（帧分配之前）的那些 register push 是 callee-saved 的真实保存：
-  // 它们的槽在尾声一定会被读回来，永远不能当回收处理。
-  void collectPrologueSaveSlots() {
-    if (F.empty()) {
-      return;
-    }
-    for (llvm::Instruction &inst : F.getEntryBlock()) {
-      if (llvm::isa<llvm::CallBase>(inst)) {
-        break;
-      }
-      auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst);
-      if (store == nullptr) {
-        continue;
-      }
-      if (isRegisterGlobal(store->getPointerOperand()) &&
-          registerNameOf(store->getPointerOperand()) == SPName) {
-        std::optional<int64_t> delta = spDeltaOfStore(store);
-        if (delta && *delta != -8) {
-          // 帧分配开始，序言 push 区结束。
-          break;
-        }
-        continue;
-      }
-      auto found = PushRecordByStore.find(store);
-      if (found == PushRecordByStore.end()) {
-        continue;
-      }
-      // 只有 callee-saved 的序言 push 才是“一定会在尾声读回来”的保存。
-      // 没有 callee-saved 集合时保守地把全部序言 push 都算进去。
-      if (!CalleeSaved.empty() &&
-          CalleeSaved.count(found->second.Register) == 0) {
-        continue;
-      }
-      PrologueSaveSlots.insert(found->second.Key);
-    }
-  }
-
-  // 一条写 SP 的 store 的增量。
-  std::optional<int64_t> spDeltaOfStore(llvm::StoreInst *store) {
-    llvm::BasicBlock *block = store->getParent();
-    if (block == nullptr) {
-      return std::nullopt;
-    }
-    std::optional<NativeStackAddress> after =
-        Addresses.stackPointerBefore(*store);
-    if (!after) {
-      return std::nullopt;
-    }
-    for (auto it = store->getIterator(); it != block->begin();) {
-      --it;
-      auto *previous = llvm::dyn_cast<llvm::StoreInst>(&*it);
-      if (previous == nullptr ||
-          !isRegisterGlobal(previous->getPointerOperand()) ||
-          registerNameOf(previous->getPointerOperand()) != SPName) {
-        continue;
-      }
-      std::optional<NativeStackAddress> before =
-          Addresses.stackPointerBefore(*previous);
-      if (!before || before->Kind != after->Kind ||
-          before->Base != after->Base) {
-        return std::nullopt;
-      }
-      return after->Offset - before->Offset;
-    }
-    return std::nullopt;
-  }
-
-  void identifyProloguePad() {
-    if (F.empty() || CalleeSaved.empty()) {
-      // 没有 callee-saved 集合时无法区分“补位”和“真实保存”，整体跳过。
-      return;
-    }
-    // 序言补位 = callee-saved 保存之后、帧分配之前的一条 -8 register push，
-    // 且它的槽没有存活的读者。
-    for (llvm::Instruction &inst : F.getEntryBlock()) {
-      if (llvm::isa<llvm::CallBase>(inst)) {
-        return;
-      }
-      auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst);
-      if (store == nullptr) {
-        continue;
-      }
-      if (isRegisterGlobal(store->getPointerOperand()) &&
-          registerNameOf(store->getPointerOperand()) == SPName) {
-        std::optional<int64_t> delta = spDeltaOfStore(store);
-        if (delta && *delta != -8) {
-          return;
-        }
-        continue;
-      }
-      auto found = PushRecordByStore.find(store);
-      if (found == PushRecordByStore.end()) {
-        continue;
-      }
-      if (CalleeSaved.count(found->second.Register) != 0) {
-        continue;
-      }
-      std::optional<NativeStackAddress> address =
-          Addresses.addressForPointer(store->getPointerOperand());
-      if (!address) {
-        continue;
-      }
-      // 与调用点补位同一套判据：除了回收 pop 之外没有别的读者。
-      SlotKey key = slotKey(*address);
-      if (slotHasSurvivingLoad(key) && !slotReadOnlyByPops(key)) {
-        continue;
-      }
-      ++Summary.ProloguePadsFound;
-      example("PROLOGUE_PAD", "off=" + std::to_string(address->Offset) +
-                                  " reg=" + found->second.Register);
-      PendingProloguePushes.push_back(store);
-      return;
-    }
-  }
-
-
-  // 槽上的读全部是 pop 形态（地址==当时的 SP，值只喂一次寄存器写）时，这个
-  // 槽只可能被“回收”读。付不起代价的那些 pop（目标寄存器同名、或落在
-  // canary 失败这类不可达路径里）读到的也就是补位槽里的垃圾。
-  bool slotReadOnlyByPops(const SlotKey &key) {
-    auto found = LoadsBySlot.find(key);
-    if (found == LoadsBySlot.end()) {
-      return true;
-    }
-    for (llvm::LoadInst *load : found->second) {
-      if (ReclaimLoadsToRemove.count(load) != 0) {
-        continue;
-      }
-      std::optional<NativeStackAddress> address =
-          Addresses.addressForPointer(load->getPointerOperand());
-      std::optional<NativeStackAddress> sp =
-          Addresses.stackPointerBefore(*load);
-      if (!address || !sp || *address != *sp || !load->hasOneUse()) {
-        return false;
-      }
-      auto *store = llvm::dyn_cast<llvm::StoreInst>(*load->user_begin());
-      if (store == nullptr || !isRegisterGlobal(store->getPointerOperand())) {
-        return false;
-      }
-    }
-    return true;
-  }
-
-  llvm::LoadInst *firstSurvivingLoad(const SlotKey &key) {
-    auto found = LoadsBySlot.find(key);
-    if (found == LoadsBySlot.end()) {
-      return nullptr;
-    }
-    for (llvm::LoadInst *load : found->second) {
-      if (ReclaimLoadsToRemove.count(load) == 0) {
-        return load;
-      }
-    }
-    return nullptr;
-  }
-
-  // 槽上还有没有“存活”的读者：已被判定要删掉的 reclaim load 不算。
-  bool slotHasSurvivingLoad(const SlotKey &key) {
-    auto found = LoadsBySlot.find(key);
-    if (found == LoadsBySlot.end()) {
-      return false;
-    }
-    for (llvm::LoadInst *load : found->second) {
-      if (ReclaimLoadsToRemove.count(load) == 0) {
+  // outgoing 区里的指针值一旦作为实参传给 callee，callee 就可能读到补位槽；
+  // 这时不能把补位 store 当死值删掉。
+  bool outgoingRegionEscapes(llvm::CallBase &call,
+                             const NativeStackAddress &low,
+                             const NativeStackAddress &high) {
+    for (llvm::Use &argument : call.args()) {
+      if (valueInRegion(argument.get(), low, high)) {
         return true;
+      }
+    }
+    int64_t span = high.Offset - low.Offset;
+    for (int64_t offset = 0; offset < span; offset += 8) {
+      std::optional<NativeStackAddress> slot =
+          nativeStackAddressWithOffset(low, offset);
+      if (!slot) {
+        continue;
+      }
+      SlotDefs defs = defsAt(&call, slotKey(*slot));
+      for (llvm::StoreInst *store : defs.Stores) {
+        if (valueInRegion(store->getValueOperand(), low, high)) {
+          return true;
+        }
       }
     }
     return false;
   }
 
-
-  // 函数级同寄存器 push：覆盖非 entry 的序言（shrink-wrapped）和共享尾声。
-  // 局部配对只看当前块 + 直接前驱，会漏掉 push 在远端块、pop 在共享尾声的
-  // 真实 save/restore（FUN_100ec0：push 在 bb_100ec5，pop 在 bb_100f01）。
-  // 只统计“非补位”的 push：共享补位槽上的同寄存器 pad push 不应该让 pop 保留，
-  // 否则 FUN_334770 那种一个槽被多个调用点共用的形态就永远删不掉。
-  bool slotHasNonPadSameRegisterPush(const SlotKey &key,
-                                     const std::string &reg) const {
-    auto found = NonPadPushRegistersBySlot.find(key);
-    return found != NonPadPushRegistersBySlot.end() &&
-           found->second.count(reg) != 0;
-  }
-
-  void buildNonPadPushRegisters() {
-    std::set<llvm::StoreInst *> padPushes;
-    for (llvm::StoreInst *store : PendingCallsitePushes) {
-      padPushes.insert(store);
-    }
-    for (llvm::StoreInst *store : PendingProloguePushes) {
-      padPushes.insert(store);
-    }
-    NonPadPushRegistersBySlot.clear();
-    for (const auto &[store, record] : PushRecordByStore) {
-      if (padPushes.count(store) != 0) {
-        continue;
-      }
-      NonPadPushRegistersBySlot[record.Key].insert(record.Register);
-    }
-  }
-
-  bool pushOfSameRegisterNear(llvm::Instruction &pop, const SlotKey &key,
-                              const std::string &reg) {
-    llvm::BasicBlock *block = pop.getParent();
-    if (block == nullptr) {
+  bool valueInRegion(llvm::Value *value, const NativeStackAddress &low,
+                     const NativeStackAddress &high) {
+    if (value == nullptr) {
       return false;
     }
-    if (blockWritesSlotWithRegister(*block, key, reg, &pop)) {
-      return true;
-    }
-    for (llvm::BasicBlock *predecessor : llvm::predecessors(block)) {
-      if (blockWritesSlotWithRegister(*predecessor, key, reg, nullptr)) {
+    if (value->getType()->isPointerTy()) {
+      std::optional<NativeStackAddress> address =
+          Addresses.addressForPointer(value);
+      if (address && addressInRange(*address, low, high)) {
         return true;
       }
     }
-    return false;
+    std::optional<NativeStackAddress> address =
+        Addresses.addressForIntegerValue(value);
+    return address && addressInRange(*address, low, high);
   }
 
-  bool blockWritesSlotWithRegister(llvm::BasicBlock &block, const SlotKey &key,
-                                   const std::string &reg,
-                                   const llvm::Instruction *before) {
-    for (llvm::Instruction &inst : block) {
-      if (before != nullptr && &inst == before) {
-        break;
-      }
-      auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst);
-      if (store == nullptr) {
-        continue;
-      }
-      auto found = PushRecordByStore.find(store);
-      if (found == PushRecordByStore.end() || found->second.Key != key) {
-        continue;
-      }
-      if (found->second.Register == reg) {
-        return true;
-      }
-    }
-    return false;
-  }
+  // -------------------------------------------------------------------------
+  // 回收 pop
+  // -------------------------------------------------------------------------
 
-  // 第一遍：只找 pop 形态的 load（load [SP] + store @REG），不决定删不删。
-  // 把它们放进 ReclaimLoadsToRemove，让后续补位槽判定不把 pop 自身当成
-  // “存活读者”；真正的删除在 identifyReclaims 里由 push 的性质决定。
   void collectReclaimCandidates() {
     for (llvm::Instruction &inst : llvm::instructions(F)) {
       auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst);
@@ -713,34 +822,232 @@ private:
       record.Key = access->Key;
       record.Register = registerNameOf(store->getPointerOperand());
       record.Offset = access->Address.Offset;
-      ReclaimLoadsToRemove.insert(load);
       PendingReclaims.push_back(record);
     }
   }
 
-  // 第二遍：在补位 push 已经识别出来之后，决定哪些 pop 真的可以删。
-  void identifyReclaims() {
-    std::vector<PopRecord> pending;
-    pending.reserve(PendingReclaims.size());
-    for (const PopRecord &record : PendingReclaims) {
-      // 序言保存槽：尾声的 pop 是真恢复，永远不动。
-      if (PrologueSaveSlots.count(record.Key) != 0) {
-        ++Summary.ReclaimSameRegisterSkipped;
-        continue;
-      }
-      // 槽里存过同一个寄存器的非补位 push：这是真实的 save/restore，或至少
-      // 不能证明是补位回收。局部配对先覆盖常见情形；函数级集合兜底非 entry
-      // 序言和共享尾声（FUN_100ec0）。保守起见宁可保留，不误删。
-      if (pushOfSameRegisterNear(*record.Load, record.Key, record.Register) ||
-          slotHasNonPadSameRegisterPush(record.Key, record.Register)) {
-        ++Summary.ReclaimSameRegisterSkipped;
-        continue;
-      }
-      example("RECLAIM",
-              "off=" + std::to_string(record.Offset) + " reg=" + record.Register);
-      pending.push_back(record);
+  bool hasSameRegisterPushAt(const SlotKey &key,
+                             const std::string &registerName) {
+    auto found = PushesBySlot.find(key);
+    if (found == PushesBySlot.end()) {
+      return false;
     }
-    PendingReclaims = std::move(pending);
+    for (llvm::StoreInst *store : found->second) {
+      auto record = PushRecordByStore.find(store);
+      if (record == PushRecordByStore.end() ||
+          record->second.Register.empty()) {
+        continue;
+      }
+      if (PadPushSet.count(store) != 0) {
+        continue;
+      }
+      if (record->second.Register == registerName) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // pop 的值是否可能是它自己寄存器的旧值：看“到达 pop 的那些 call”处该槽的
+  // 到达定义里有没有同寄存器的非补位 push。补位 push、常量、别的寄存器都说明
+  // pop 的目标寄存器是死的，可以删。没有 call 时看 pop 自己的到达定义（本地
+  // spill/restore 或序言补位）。
+  void decideReclaims() {
+    for (PopRecord &record : PendingReclaims) {
+      const bool trace = TraceFunction == F.getName();
+      auto tracePop = [&](llvm::StringRef verdict, unsigned calls,
+                          unsigned defs) {
+        if (!trace) {
+          return;
+        }
+        llvm::errs() << "PADPOP " << F.getName()
+                     << " off=" << record.Offset << " reg=" << record.Register
+                     << " calls=" << calls << " defs=" << defs << " "
+                     << verdict << "\n";
+      };
+      if (PrologueSaveSlots.count(record.Key) != 0) {
+        // 真实 callee-saved restore。
+        ++Summary.ReclaimSameRegisterSkipped;
+        tracePop("keep=prologue-save", 0, 0);
+        continue;
+      }
+      ReachingCalls reaching = collectReachingCalls(*record.Load);
+      if (reaching.Unresolved) {
+        record.Unresolved = true;
+        ++Summary.ReclaimUnresolvedKept;
+        tracePop("keep=reaching-unresolved", reaching.Calls.size(), 0);
+        continue;
+      }
+      llvm::SmallPtrSet<llvm::StoreInst *, 8> defs;
+      if (reaching.Calls.empty()) {
+        SlotDefs local =
+            collectDefs(addressFromKey(record.Key), *record.Load);
+        if (local.Unresolved) {
+          record.Unresolved = true;
+          ++Summary.ReclaimUnresolvedKept;
+          tracePop("keep=local-unresolved", 0, local.Stores.size());
+          continue;
+        }
+        record.Blocked = local.BlockedByCall;
+        for (llvm::StoreInst *store : local.Stores) {
+          defs.insert(store);
+        }
+      } else {
+        for (llvm::CallBase *call : reaching.Calls) {
+          SlotDefs callDefs = defsAt(call, record.Key);
+          if (callDefs.Unresolved) {
+            record.Unresolved = true;
+            break;
+          }
+          if (callDefs.BlockedByCall) {
+            record.Blocked = true;
+          }
+          for (llvm::StoreInst *store : callDefs.Stores) {
+            defs.insert(store);
+          }
+        }
+        if (record.Unresolved) {
+          ++Summary.ReclaimUnresolvedKept;
+          tracePop("keep=defs-unresolved", reaching.Calls.size(), 0);
+          continue;
+        }
+      }
+      record.Defs.assign(defs.begin(), defs.end());
+      bool keep = false;
+      for (llvm::StoreInst *store : defs) {
+        auto found = PushRecordByStore.find(store);
+        if (found == PushRecordByStore.end() ||
+            found->second.Register.empty()) {
+          continue;
+        }
+        if (PadPushSet.count(store) != 0) {
+          // 已认定是补位 push：槽里的值不是目标寄存器的旧值。
+          continue;
+        }
+        if (found->second.Register == record.Register) {
+          keep = true;
+          break;
+        }
+      }
+      if (!keep && record.Blocked &&
+          hasSameRegisterPushAt(record.Key, record.Register)) {
+        // 被更早的 call 截断的路径上可能还有真实 save/restore，保守保留。
+        keep = true;
+      }
+      if (keep) {
+        ++Summary.ReclaimSameRegisterSkipped;
+        tracePop("keep=same-reg", reaching.Calls.size(), defs.size());
+        continue;
+      }
+      tracePop("rewrite", reaching.Calls.size(), defs.size());
+      record.Rewrite = true;
+    }
+  }
+
+  // 成对定点：补位 push 和回收 pop 必须同生共死。
+  //   - 有存活 load 的补位 push 取消；
+  //   - 因补位 push 被取消而失去依据的 pop 也取消。
+  void applyPairFixpoint() {
+    const bool trace = TraceFunction == F.getName();
+    std::map<llvm::LoadInst *, PopRecord *> byLoad;
+    for (PopRecord &record : PendingReclaims) {
+      byLoad[record.Load] = &record;
+    }
+    constexpr unsigned MaxIterations = 8;
+    for (unsigned iteration = 0; iteration < MaxIterations; ++iteration) {
+      bool changed = false;
+      llvm::SmallPtrSet<llvm::LoadInst *, 32> rewrittenLoads;
+      for (PopRecord &record : PendingReclaims) {
+        if (record.Rewrite) {
+          rewrittenLoads.insert(record.Load);
+        }
+      }
+      std::vector<llvm::StoreInst *> toUnmark;
+      for (llvm::StoreInst *store : PadPushSet) {
+        auto found = PushRecordByStore.find(store);
+        if (found == PushRecordByStore.end()) {
+          continue;
+        }
+        auto loads = LoadsBySlot.find(found->second.Key);
+        if (loads == LoadsBySlot.end()) {
+          continue;
+        }
+        for (llvm::LoadInst *load : loads->second) {
+          if (rewrittenLoads.count(load) != 0) {
+            continue;
+          }
+          auto pop = byLoad.find(load);
+          if (pop != byLoad.end()) {
+            PopRecord *record = pop->second;
+            // 只有确实出现在这个 pop 已知到达定义里的 pad 才可能被它读到。
+            // 别的调用点的 pad 不会因为这个 pop 保留；Unresolved/Blocked 的
+            // 路径最多让 pop 读到 don't-care 值，pop 的目标寄存器是死的。
+            if (std::find(record->Defs.begin(), record->Defs.end(), store) !=
+                record->Defs.end()) {
+              if (trace) {
+                llvm::errs() << "PADUNMARK " << F.getName()
+                             << " off=" << std::get<2>(found->second.Key)
+                             << " witness=kept-pop bb="
+                             << load->getParent()->getName() << "\n";
+              }
+              toUnmark.push_back(store);
+              break;
+            }
+            continue;
+          }
+          // 不是可删除的 pop：这个 store 一定可观察。
+          if (trace) {
+            llvm::errs() << "PADUNMARK " << F.getName()
+                         << " off=" << std::get<2>(found->second.Key)
+                         << " witness=non-pop bb="
+                         << load->getParent()->getName() << " inst=";
+            load->print(llvm::errs());
+            llvm::errs() << "\n";
+          }
+          toUnmark.push_back(store);
+          break;
+        }
+      }
+      for (llvm::StoreInst *store : toUnmark) {
+        if (PadPushSet.erase(store)) {
+          ++Summary.PairUnmarkedPushes;
+          changed = true;
+        }
+      }
+      for (PopRecord &record : PendingReclaims) {
+        if (!record.Rewrite) {
+          continue;
+        }
+        for (llvm::StoreInst *def : record.Defs) {
+          auto found = PushRecordByStore.find(def);
+          if (found == PushRecordByStore.end() ||
+              found->second.Register.empty()) {
+            continue;
+          }
+          if (PadPushSet.count(def) == 0 &&
+              found->second.Register == record.Register) {
+            record.Rewrite = false;
+            ++Summary.PairUnrewrittenPops;
+            changed = true;
+            break;
+          }
+        }
+      }
+      if (!changed) {
+        break;
+      }
+    }
+    PendingCallsitePushes.clear();
+    for (llvm::StoreInst *store : CallsitePadPushes) {
+      if (store == ProloguePadPush || PadPushSet.count(store) == 0) {
+        continue;
+      }
+      PendingCallsitePushes.push_back(store);
+    }
+    PendingProloguePushes.clear();
+    if (ProloguePadPush != nullptr && PadPushSet.count(ProloguePadPush) != 0) {
+      PendingProloguePushes.push_back(ProloguePadPush);
+    }
   }
 
   static bool isRegisterGlobalUser(const llvm::LoadInst *load) {
@@ -754,9 +1061,9 @@ private:
   }
 
   void applyRewrites() {
-    // 调用点补位 push：删掉 store，保留 SP 更新。
+    llvm::SmallPtrSet<llvm::Instruction *, 32> applied;
     for (llvm::StoreInst *store : PendingCallsitePushes) {
-      if (store->getParent() == nullptr) {
+      if (!applied.insert(store).second || store->getParent() == nullptr) {
         continue;
       }
       llvm::Value *value = store->getValueOperand();
@@ -766,9 +1073,8 @@ private:
       llvm::RecursivelyDeleteTriviallyDeadInstructions(value);
       llvm::RecursivelyDeleteTriviallyDeadInstructions(pointer);
     }
-    // 序言补位 push。
     for (llvm::StoreInst *store : PendingProloguePushes) {
-      if (store->getParent() == nullptr) {
+      if (!applied.insert(store).second || store->getParent() == nullptr) {
         continue;
       }
       llvm::Value *value = store->getValueOperand();
@@ -778,10 +1084,10 @@ private:
       llvm::RecursivelyDeleteTriviallyDeadInstructions(value);
       llvm::RecursivelyDeleteTriviallyDeadInstructions(pointer);
     }
-    // 回收：删掉 load 和寄存器写，保留 SP 更新。补位 push/pop 是同一个假
-    // 内存往返的两端；`Rewrite=true` 就一起删，没有只删 push 的模式。
-    // 真实 save/restore 在 identifyReclaims 里已经排除。
-    for (const PopRecord &record : PendingReclaims) {
+    for (PopRecord &record : PendingReclaims) {
+      if (!record.Rewrite) {
+        continue;
+      }
       if (record.RegisterStore->getParent() == nullptr ||
           record.Load->getParent() == nullptr) {
         continue;
@@ -813,12 +1119,13 @@ public:
 private:
   std::string TraceFunction;
   std::map<SlotKey, std::vector<llvm::LoadInst *>> LoadsBySlot;
-  // 所有 pop 形态的 load；补位槽判定把它们当“非观察读”，避免 pop 自己把槽否掉。
-  // 真正删除的集合是 PendingReclaims（identifyReclaims 过滤后的结果）。
-  llvm::SmallPtrSet<llvm::LoadInst *, 16> ReclaimLoadsToRemove;
-  std::set<SlotKey> PrologueSaveSlots;
-  std::map<SlotKey, std::set<std::string>> NonPadPushRegistersBySlot;
+  std::map<SlotKey, std::vector<llvm::StoreInst *>> PushesBySlot;
   std::map<llvm::StoreInst *, PushRecord> PushRecordByStore;
+  std::map<std::pair<const llvm::CallBase *, SlotKey>, SlotDefs> DefsCache;
+  std::set<SlotKey> PrologueSaveSlots;
+  llvm::SmallPtrSet<llvm::StoreInst *, 32> PadPushSet;
+  llvm::SmallPtrSet<llvm::StoreInst *, 32> CallsitePadPushes;
+  llvm::StoreInst *ProloguePadPush = nullptr;
   std::vector<llvm::StoreInst *> PendingCallsitePushes;
   std::vector<llvm::StoreInst *> PendingProloguePushes;
   std::vector<PopRecord> PendingReclaims;
@@ -879,9 +1186,15 @@ void printNativeStackPadSlotSummary(const NativeStackPadSlotSummary &summary,
   os << "Native stack pad slots: functions=" << summary.FunctionsSeen
      << " with_pads=" << summary.FunctionsWithPads
      << " calls=" << summary.CallsSeen
+     << " stack_pushes=" << summary.StackPushesSeen
      << " register_pushes=" << summary.RegisterPushesSeen
      << " pad_slots=" << summary.PadSlotsFound
      << " pad_pushes=" << summary.PadPushesFound
+     << " pad_cross_block=" << summary.PadPushesCrossBlock
+     << " pad_shared_defs=" << summary.PadPushesSharedDefs
+     << " pad_defs_missing=" << summary.PadDefsMissing
+     << " pad_defs_nonpush=" << summary.PadDefsNonPush
+     << " pad_defs_unresolved=" << summary.PadDefsUnresolved
      << " pad_observed_skipped=" << summary.SkippedObservedPad
      << " pad_pushes_rewritten=" << summary.PadPushesRewritten
      << " prologue_pads=" << summary.ProloguePadsFound
@@ -889,6 +1202,10 @@ void printNativeStackPadSlotSummary(const NativeStackPadSlotSummary &summary,
      << " reclaims=" << summary.ReclaimLoadsFound
      << " reclaims_rewritten=" << summary.ReclaimLoadsRewritten
      << " reclaim_same_reg=" << summary.ReclaimSameRegisterSkipped
+     << " reclaim_unresolved=" << summary.ReclaimUnresolvedKept
+     << " pair_unmarked_pushes=" << summary.PairUnmarkedPushes
+     << " pair_unrewritten_pops=" << summary.PairUnrewrittenPops
+     << " skipped_outgoing_escaped=" << summary.SkippedOutgoingEscaped
      << " skipped_no_sp=" << summary.SkippedNoStackPointer
      << " skipped_unknown_callee=" << summary.SkippedUnknownCallee
      << " skipped_variadic=" << summary.SkippedVariadicCallee
