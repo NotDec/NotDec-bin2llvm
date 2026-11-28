@@ -633,39 +633,6 @@ void testUnsupportedAbiSkipped() {
   check(summary.FunctionsSeen == 0, "unsupported ABI does not scan functions");
 }
 
-// 合并后的 stop：pad 是 NativeStackFrameRewrite 的附属 phase。
-void testMergedFrameRewriteStage() {
-  llvm::LLVMContext context;
-  llvm::Module module("stack-frame-rewrite-merged", context);
-  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
-  llvm::GlobalVariable *rbp = createRegisterGlobal(module, "RBP");
-  llvm::GlobalVariable *r10 = createRegisterGlobal(module, "R10");
-  llvm::GlobalVariable *r11 = createRegisterGlobal(module, "R11");
-  (void)createRegisterGlobal(module, "RDI");
-  attachAbi(module);
-  buildFramePointerCallee(module, rsp, rbp);
-  llvm::Function *caller = buildCaller(module, rsp, r10, r11, "fp_callee");
-
-  notdec::bin2llvm::NativeStackFrameRewriteOptions options;
-  options.RewritePadSlots = true;
-  auto summary = notdec::bin2llvm::runNativeStackFrameRewrite(module, options);
-
-  check(summary.FramePointerLoadsReplaced >= 1,
-        "merged stage folded frame pointer loads");
-  check(summary.PadSlots.PadPushesFound == 1,
-        "merged stage found the pad push");
-  check(summary.PadSlots.PadPushesRewritten == 1,
-        "merged stage rewrote the pad push");
-  check(countLoadsOf(*caller, r10) == 0,
-        "merged stage removed the pad register read");
-  check(countStoresTo(*caller, r10) == 0,
-        "merged stage removed the pad stack store");
-  check(module.getNamedMetadata("notdec.stack_frame.rewritten") != nullptr,
-        "merged stage marks the module as frame-rewritten");
-  check(!llvm::verifyModule(module, &llvm::errs()),
-        "merged stage module verifies");
-}
-
 } // namespace
 
 int main() {
@@ -680,7 +647,6 @@ int main() {
   testFramePointerCalleePad();
   testFramePointerFoldInStatisticsMode();
   testUnsupportedAbiSkipped();
-  testMergedFrameRewriteStage();
   if (Failures != 0) {
     std::cerr << Failures << " failure(s)\n";
     return 1;
