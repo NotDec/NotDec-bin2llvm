@@ -1,4 +1,5 @@
 #include "notdec-bin2llvm/passes/register/NativeInterfacePruning.h"
+#include "notdec-bin2llvm/passes/register/RegisterReadProvenance.h"
 
 #include "RegisterEliminationInternal.h"
 #include "core/NotDecIntrinsics.h"
@@ -267,6 +268,7 @@ private:
   std::map<llvm::Function *, std::set<unsigned>> UsefulParams;
   std::map<llvm::Function *, std::set<unsigned>> UsefulReturns;
   llvm::DenseSet<llvm::Value *> UsefulValues;
+  std::set<llvm::Function *> UnusedVarArgFunctions;
   std::deque<llvm::Value *> Worklist;
 };
 
@@ -292,6 +294,12 @@ void Justifier::build() {
     }
     External[&function] = external;
     ReturnFields[&function] = returnFieldCount(function);
+    if (!external && !hasExternalAbiConvention(function) &&
+        function.isVarArg() &&
+        classifyVarArgFunction(function).Kind ==
+            VarArgConsumptionKind::Unused) {
+      UnusedVarArgFunctions.insert(&function);
+    }
     if (!pinned && function.hasAddressTaken()) {
       // 地址被取：间接 call 的 callee 解析不出来，字段无法传播，保守整块当
       // sink（initializeSinkSet 的 fallback 会 mark 所有字段）。
@@ -758,7 +766,8 @@ void Justifier::initializeSinkSet() {
           llvm::Function *callee = call->getCalledFunction();
           if (callee != nullptr && !callee->isDeclaration() &&
               callee->isVarArg() &&
-              !isNotDecRegisterHelperCall(*call)) {
+              !isNotDecRegisterHelperCall(*call) &&
+              UnusedVarArgFunctions.count(callee) == 0) {
             // 内部 vararg callee 的尾参没有命名形参，消费是动态的；按 ABI 边界
             // 当根处理（函数体重建时也要原样保留这些尾参）。
             for (unsigned index = callee->arg_size();
@@ -843,6 +852,9 @@ NativeInterfacePruningResult Justifier::run() {
         }
       }
     }
+  }
+  for (llvm::Function *fn : UnusedVarArgFunctions) {
+    result.PrunedVarArgTails.insert(fn->getName().str());
   }
   result.Summary.UsefulValues = usefulInstructionValues;
 
@@ -1019,9 +1031,11 @@ public:
       MaterializeFunction &info,
       const std::map<llvm::Function *, llvm::Function *> &newFunctions,
       const std::map<llvm::Function *, std::vector<unsigned>> &keptParamsOf,
-      const std::map<llvm::Function *, std::vector<unsigned>> &keptReturnsOf)
+      const std::map<llvm::Function *, std::vector<unsigned>> &keptReturnsOf,
+      const std::set<llvm::Function *> &prunedVarArgTailsOf)
       : Module(module), Result(result), Info(info), NewFunctions(newFunctions),
-        KeptParamsOf(keptParamsOf), KeptReturnsOf(keptReturnsOf) {}
+        KeptParamsOf(keptParamsOf), KeptReturnsOf(keptReturnsOf),
+        PrunedVarArgTailsOf(prunedVarArgTailsOf) {}
 
   void run();
 
@@ -1032,6 +1046,7 @@ private:
   const std::map<llvm::Function *, llvm::Function *> &NewFunctions;
   const std::map<llvm::Function *, std::vector<unsigned>> &KeptParamsOf;
   const std::map<llvm::Function *, std::vector<unsigned>> &KeptReturnsOf;
+  const std::set<llvm::Function *> &PrunedVarArgTailsOf;
   std::map<const llvm::BasicBlock *, llvm::BasicBlock *> Blocks;
   llvm::ValueToValueMapTy VMap;
   std::map<const llvm::Instruction *, unsigned> OldOrder;
@@ -1192,7 +1207,7 @@ llvm::PHINode *FunctionMaterializer::clonePhi(llvm::PHINode &phi) {
   }
   llvm::BasicBlock *block = Blocks.at(phi.getParent());
   auto *newPhi = llvm::cast<llvm::PHINode>(phi.clone());
-  insertCloned(newPhi, phi, block, nullptr);
+  insertCloned(newPhi, phi, block, block->getFirstNonPHI());
   VMap[&phi] = newPhi;
   return newPhi;
 }
@@ -1289,7 +1304,8 @@ llvm::CallBase *FunctionMaterializer::cloneCall(
     for (unsigned index : keptParams) {
       arguments.push_back(call.getArgOperand(index));
     }
-    if (oldCallee->isVarArg()) {
+    if (oldCallee->isVarArg() &&
+        PrunedVarArgTailsOf.count(oldCallee) == 0) {
       for (unsigned index = oldCallee->arg_size(); index < call.arg_size();
            ++index) {
         arguments.push_back(call.getArgOperand(index));
@@ -1337,9 +1353,12 @@ llvm::CallBase *FunctionMaterializer::cloneCall(
     for (unsigned index : keptParams) {
       paramAttrs.push_back(oldAttrs.getParamAttrs(index));
     }
-    for (unsigned index = oldCallee->arg_size(); index < call.arg_size();
-         ++index) {
-      paramAttrs.push_back(oldAttrs.getParamAttrs(index));
+    if (!oldCallee->isVarArg() ||
+        PrunedVarArgTailsOf.count(oldCallee) == 0) {
+      for (unsigned index = oldCallee->arg_size(); index < call.arg_size();
+           ++index) {
+        paramAttrs.push_back(oldAttrs.getParamAttrs(index));
+      }
     }
     newCall->setAttributes(llvm::AttributeList::get(
         Module.getContext(), oldAttrs.getFnAttrs(), oldAttrs.getRetAttrs(),
@@ -1864,11 +1883,15 @@ NativeInterfaceMaterializeSummary materializeNativeInterfaces(
   std::vector<MaterializeFunction> functions;
   std::map<llvm::Function *, std::vector<unsigned>> keptParamsOf;
   std::map<llvm::Function *, std::vector<unsigned>> keptReturnsOf;
+  std::set<llvm::Function *> prunedVarArgTailsOf;
   for (llvm::Function &function : module) {
     if (function.isDeclaration()) {
       continue;
     }
     const std::string name = function.getName().str();
+    if (result.PrunedVarArgTails.count(name) != 0) {
+      prunedVarArgTailsOf.insert(&function);
+    }
     auto paramsIt = result.KeptParams.find(name);
     auto returnsIt = result.KeptReturns.find(name);
     std::vector<unsigned> keptParams;
@@ -1942,7 +1965,8 @@ NativeInterfaceMaterializeSummary materializeNativeInterfaces(
   // 克隆 body。
   for (MaterializeFunction &info : functions) {
     FunctionMaterializer materializer(module, result, info, newFunctions,
-                                      keptParamsOf, keptReturnsOf);
+                                      keptParamsOf, keptReturnsOf,
+                                      prunedVarArgTailsOf);
     materializer.run();
   }
 

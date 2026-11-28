@@ -568,6 +568,9 @@ NativeExternalCallsiteShapeMap inferExternalCallShapes(
   std::map<std::string, std::vector<UnknownExternalSite>> unknownSitesByCallee;
   for (const NativeRegisterExternalCallsite &callsite :
        baseSummary.ExternalCallsites) {
+    if (callsite.Kind == NativeRegisterExternalCallsiteKind::InternalVarArg) {
+      continue;
+    }
     if (callsite.Kind == NativeRegisterExternalCallsiteKind::UnknownExternal) {
       if (!callsite.Indirect) {
         // Integer and float (SSE) arguments occupy independent register

@@ -97,6 +97,7 @@ struct NativeRegisterCallsiteSlotEvidence {
 enum class NativeRegisterExternalCallsiteKind {
   UnknownExternal,
   KnownVarArg,
+  InternalVarArg,
 };
 
 // Evidence is tied to the original call instruction and is only valid until

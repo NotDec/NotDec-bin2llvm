@@ -130,6 +130,11 @@ void Analyzer::recordExternalCallsite(llvm::Function &caller, llvm::CallBase &ca
       evidence.MaxArgs = shape->MaxArgs;
       evidence.FixedInputsComplete = shape->FixedInputsComplete;
       evidence.Slots = callsiteEvidence(state, call, shape->VarArgInputs);
+    } else if (callee != nullptr && !callee->isDeclaration() &&
+               isNativeVarArgFunction(*callee)) {
+      evidence.Kind = NativeRegisterExternalCallsiteKind::InternalVarArg;
+      evidence.Slots =
+          callsiteEvidence(state, call, Options.ExternalEvidenceSlots);
     } else {
       evidence.Kind = NativeRegisterExternalCallsiteKind::UnknownExternal;
       evidence.Slots =
@@ -160,10 +165,16 @@ void Analyzer::collectExternalCallsiteEvidence() {
             break;
           }
           if (auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
-              call != nullptr && isAnalyzableCall(inst) &&
-              (isUnknownExternalCall(*call) ||
-               knownVarArgExternalShape(*call) != nullptr)) {
-            recordExternalCallsite(*function, *call, state);
+              call != nullptr && isAnalyzableCall(inst)) {
+            llvm::Function *callee = call->getCalledFunction();
+            const bool isInternalVarArg = callee != nullptr &&
+                                          !callee->isDeclaration() &&
+                                          isNativeVarArgFunction(*callee);
+            if (isUnknownExternalCall(*call) ||
+                knownVarArgExternalShape(*call) != nullptr ||
+                isInternalVarArg) {
+              recordExternalCallsite(*function, *call, state);
+            }
           }
           transferInstruction(inst, state);
         }

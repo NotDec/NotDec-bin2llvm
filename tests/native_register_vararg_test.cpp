@@ -1,4 +1,5 @@
 #include "RegisterTestHarness.h"
+#include "notdec-bin2llvm/passes/register/NativeInterfacePruning.h"
 
 namespace {
 
@@ -1685,6 +1686,235 @@ bool testUnprovenVarArgSlotUsesBareRead() {
                   "module failed verifier after unproven vararg bare read");
 }
 
+bool testInternalVarArgCallsiteNarrowsIntegerAndZeroAlFloatSlots() {
+  llvm::LLVMContext context;
+  llvm::Module module("internal-vararg-callsite-narrow", context);
+  attachTestIntegerAndFloatVarArgAbi(module);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rsi = createRegisterGlobal(module, "RSI");
+  (void)createRegisterGlobal(module, "RDX");
+  (void)createRegisterGlobal(module, "RCX");
+  (void)createRegisterGlobal(module, "R8");
+  (void)createRegisterGlobal(module, "R9");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  auto *zmmType = llvm::IntegerType::get(context, 512);
+  (void)createRegisterGlobal(module, "ZMM0", zmmType, 4608, 64);
+  (void)createRegisterGlobal(module, "ZMM1", zmmType, 4672, 64);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  auto *voidType = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+
+  // 内部 vararg callee：仅固定使用 RDI，且把 va_list 传给外部消费者。
+  llvm::Function *extConsumer = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {ptrType}, false),
+      llvm::GlobalValue::ExternalLinkage, "ext_vprintf", module);
+  llvm::Function *callee = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "internal_log", module);
+  callee->setMetadata(
+      "notdec.vararg",
+      llvm::MDNode::get(context, {llvm::MDString::get(context, "fixed_gp=1")}));
+  {
+    llvm::BasicBlock *entry =
+        llvm::BasicBlock::Create(context, "entry", callee);
+    llvm::IRBuilder<> builder(entry);
+    llvm::LoadInst *fmt = loadRegister(builder, rdi, "RDI", "fmt");
+    llvm::Value *sinkPtr = builder.CreateIntToPtr(fmt, ptrType);
+    builder.CreateStore(llvm::ConstantInt::get(i64Type, 1), sinkPtr);
+    llvm::AllocaInst *va = builder.CreateAlloca(i64Type, nullptr, "va");
+    llvm::Function *vaStart = llvm::Intrinsic::getOrInsertDeclaration(
+        &module, llvm::Intrinsic::vastart, {ptrType});
+    builder.CreateCall(vaStart, {va});
+    builder.CreateCall(extConsumer, {va});
+    builder.CreateRetVoid();
+  }
+
+  // caller：只写 RDI、RSI，并把 AL 清 0；不写 RDX/RCX/R8/R9 与 ZMM0/ZMM1。
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "caller_narrow", module);
+  {
+    llvm::BasicBlock *entry =
+        llvm::BasicBlock::Create(context, "entry", caller);
+    llvm::IRBuilder<> builder(entry);
+    storeRegister(builder, rdi, llvm::ConstantInt::get(i64Type, 4096), "RDI");
+    storeRegister(builder, rsi, llvm::ConstantInt::get(i64Type, 42), "RSI");
+    storeRegister(builder, rax, llvm::ConstantInt::get(i64Type, 0), "RAX");
+    builder.CreateCall(voidType, callee);
+    builder.CreateRetVoid();
+  }
+
+  notdec::bin2llvm::runNativeRegisterElimination(module);
+  llvm::Function *rewrittenCaller = module.getFunction("caller_narrow");
+  llvm::CallBase *callsite = nullptr;
+  if (rewrittenCaller != nullptr) {
+    for (llvm::Instruction &inst : llvm::instructions(*rewrittenCaller)) {
+      auto *candidate = llvm::dyn_cast<llvm::CallBase>(&inst);
+      if (candidate != nullptr && candidate->getCalledFunction() != nullptr &&
+          candidate->getCalledFunction()->getName() == "internal_log") {
+        callsite = candidate;
+      }
+    }
+  }
+  return expect(callsite != nullptr, "internal vararg callsite missing") &&
+         expect(callsite->arg_size() == 2,
+                "internal vararg callsite did not narrow to RDI+RSI only") &&
+         verifyOk(module,
+                  "module failed verifier after internal vararg narrowing");
+}
+
+bool testInternalVarArgCallsiteKeepsFloatSlotWhenAlNonZero() {
+  llvm::LLVMContext context;
+  llvm::Module module("internal-vararg-callsite-float", context);
+  attachTestIntegerAndFloatVarArgAbi(module);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  (void)createRegisterGlobal(module, "RSI");
+  (void)createRegisterGlobal(module, "RDX");
+  (void)createRegisterGlobal(module, "RCX");
+  (void)createRegisterGlobal(module, "R8");
+  (void)createRegisterGlobal(module, "R9");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  auto *zmmType = llvm::IntegerType::get(context, 512);
+  llvm::GlobalVariable *zmm0 =
+      createRegisterGlobal(module, "ZMM0", zmmType, 4608, 64);
+  (void)createRegisterGlobal(module, "ZMM1", zmmType, 4672, 64);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  auto *voidType = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+
+  llvm::Function *extConsumer = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {ptrType}, false),
+      llvm::GlobalValue::ExternalLinkage, "ext_vprintf", module);
+  llvm::Function *callee = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "internal_log_f", module);
+  callee->setMetadata(
+      "notdec.vararg",
+      llvm::MDNode::get(context, {llvm::MDString::get(context, "fixed_gp=1")}));
+  {
+    llvm::BasicBlock *entry =
+        llvm::BasicBlock::Create(context, "entry", callee);
+    llvm::IRBuilder<> builder(entry);
+    llvm::LoadInst *fmt = loadRegister(builder, rdi, "RDI", "fmt");
+    llvm::Value *sinkPtr = builder.CreateIntToPtr(fmt, ptrType);
+    builder.CreateStore(llvm::ConstantInt::get(i64Type, 1), sinkPtr);
+    llvm::AllocaInst *va = builder.CreateAlloca(i64Type, nullptr, "va");
+    llvm::Function *vaStart = llvm::Intrinsic::getOrInsertDeclaration(
+        &module, llvm::Intrinsic::vastart, {ptrType});
+    builder.CreateCall(vaStart, {va});
+    builder.CreateCall(extConsumer, {va});
+    builder.CreateRetVoid();
+  }
+
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "caller_float", module);
+  {
+    llvm::BasicBlock *entry =
+        llvm::BasicBlock::Create(context, "entry", caller);
+    llvm::IRBuilder<> builder(entry);
+    storeRegister(builder, rdi, llvm::ConstantInt::get(i64Type, 4096), "RDI");
+    llvm::StoreInst *zmmStore = storeRegister(
+        builder, zmm0,
+        llvm::ConstantInt::get(zmmType,
+                               llvm::APInt(512, 0x3ff0000000000000ULL)),
+        "ZMM0");
+    zmmStore->setMetadata(
+        "notdec.register.float_write",
+        llvm::MDNode::get(context, llvm::MDString::get(context, "1")));
+    storeRegister(builder, rax, llvm::ConstantInt::get(i64Type, 1), "RAX");
+    builder.CreateCall(voidType, callee);
+    builder.CreateRetVoid();
+  }
+
+  notdec::bin2llvm::runNativeRegisterElimination(module);
+  llvm::Function *rewrittenCaller = module.getFunction("caller_float");
+  llvm::CallBase *callsite = nullptr;
+  if (rewrittenCaller != nullptr) {
+    for (llvm::Instruction &inst : llvm::instructions(*rewrittenCaller)) {
+      auto *candidate = llvm::dyn_cast<llvm::CallBase>(&inst);
+      if (candidate != nullptr && candidate->getCalledFunction() != nullptr &&
+          candidate->getCalledFunction()->getName() == "internal_log_f") {
+        callsite = candidate;
+      }
+    }
+  }
+  return expect(callsite != nullptr, "float internal vararg callsite missing") &&
+         expect(callsite->arg_size() == 2,
+                "float internal vararg callsite did not keep RDI+ZMM0 only") &&
+         expect(callsite->getArgOperand(1)->getType()->isDoubleTy(),
+                "float internal vararg slot is not double") &&
+         verifyOk(module,
+                  "module failed verifier after float internal vararg narrowing");
+}
+
+bool testInterfacePruningDropsUnusedInternalVarArgTail() {
+  llvm::LLVMContext context;
+  llvm::Module module("pruning-unused-internal-vararg", context);
+  llvm::GlobalVariable *r9 = createRegisterGlobal(module, "R9");
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+
+  auto *calleeType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {i64Type}, true);
+  llvm::Function *callee = llvm::Function::Create(
+      calleeType, llvm::GlobalValue::InternalLinkage, "unused_vararg", module);
+  {
+    llvm::BasicBlock *entry =
+        llvm::BasicBlock::Create(context, "entry", callee);
+    llvm::IRBuilder<> builder(entry);
+    llvm::AllocaInst *va = builder.CreateAlloca(i64Type, nullptr, "va");
+    llvm::Function *vaStart = llvm::Intrinsic::getOrInsertDeclaration(
+        &module, llvm::Intrinsic::vastart, {ptrType});
+    builder.CreateCall(vaStart, {va});
+    llvm::Value *sinkPtr = builder.CreateIntToPtr(callee->getArg(0), ptrType);
+    builder.CreateStore(llvm::ConstantInt::get(i64Type, 7), sinkPtr);
+    builder.CreateRetVoid();
+  }
+
+  auto *callerType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {i64Type}, false);
+  llvm::Function *caller = llvm::Function::Create(
+      callerType, llvm::GlobalValue::ExternalLinkage, "caller_unused_vararg",
+      module);
+  {
+    llvm::BasicBlock *entry =
+        llvm::BasicBlock::Create(context, "entry", caller);
+    llvm::IRBuilder<> builder(entry);
+    llvm::LoadInst *junk = loadRegister(builder, r9, "R9", "junk_r9");
+    builder.CreateCall(calleeType, callee,
+                       {caller->getArg(0), junk,
+                        llvm::ConstantInt::get(i64Type, 99)});
+    builder.CreateRetVoid();
+  }
+
+  auto pruning = notdec::bin2llvm::analyzeNativeInterface(module);
+  (void)notdec::bin2llvm::materializeNativeInterfaces(module, pruning);
+
+  llvm::Function *rewrittenCaller = module.getFunction("caller_unused_vararg");
+  llvm::CallBase *callsite = nullptr;
+  bool hasR9Load = false;
+  if (rewrittenCaller != nullptr) {
+    for (llvm::Instruction &inst : llvm::instructions(*rewrittenCaller)) {
+      if (auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst)) {
+        if (load->getPointerOperand()->stripPointerCasts() == r9) {
+          hasR9Load = true;
+        }
+      }
+      auto *candidate = llvm::dyn_cast<llvm::CallBase>(&inst);
+      if (candidate != nullptr && candidate->getCalledFunction() != nullptr &&
+          candidate->getCalledFunction()->getName() == "unused_vararg") {
+        callsite = candidate;
+      }
+    }
+  }
+  return expect(pruning.PrunedVarArgTails.count("unused_vararg") != 0,
+                "unused internal vararg callee was not marked for tail pruning") &&
+         expect(callsite != nullptr, "pruned vararg callsite missing") &&
+         expect(callsite->arg_size() == 1,
+                "unused internal vararg tail args were not dropped") &&
+         expect(!hasR9Load,
+                "dead R9 register read survived after pruning vararg tail") &&
+         verifyOk(module,
+                  "module failed verifier after pruning unused vararg tail");
+}
+
 } // namespace
 
 int main() {
@@ -1711,5 +1941,8 @@ int main() {
   ok &= testVarArgPrologueWithSingleGpSaveIsDetected();
   ok &= testVarArgPrologueBecomesVaStart();
   ok &= testManualVaArgDiamondBecomesVaArgInstruction();
+  ok &= testInternalVarArgCallsiteNarrowsIntegerAndZeroAlFloatSlots();
+  ok &= testInternalVarArgCallsiteKeepsFloatSlotWhenAlNonZero();
+  ok &= testInterfacePruningDropsUnusedInternalVarArgTail();
   return ok ? 0 : 1;
 }

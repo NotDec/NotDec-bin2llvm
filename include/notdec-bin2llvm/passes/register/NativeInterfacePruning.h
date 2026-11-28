@@ -51,6 +51,8 @@ struct NativeInterfacePruningResult {
   std::vector<std::string> DeadRegisterReadExamples;
   // 分析时被判为 useful 的值；不在集合里的 instruction 是 dead。
   std::set<const llvm::Value *> UsefulValues;
+  // va_list 完全未被消费的内部 vararg 函数：重建调用点时裁掉全部 vararg 尾参。
+  std::set<std::string> PrunedVarArgTails;
 };
 
 NativeInterfacePruningResult analyzeNativeInterface(

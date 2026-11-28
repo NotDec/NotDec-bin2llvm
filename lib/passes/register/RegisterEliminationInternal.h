@@ -346,6 +346,15 @@ struct SignatureRewriteState {
   // Known vararg tails are inferred per callsite between the two register
   // summary runs.  The declaration shape still contains fixed parameters only.
   const NativeExternalCallsiteShapeMap *ExternalCallsiteShapes = nullptr;
+  // 内部 vararg 调用点的前向寄存器来源证据（由第一遍 NativeRegisterSummary
+  // 收集，供 FunctionBuilder::callParamSlots 按调用点收窄尾参）。
+  // SseVarArgCount 必须在任何 IR 重写之前预计算，避免后续删掉 store @RAX。
+  struct InternalVarArgCallsiteInfo {
+    NativeRegisterExternalCallsite Evidence;
+    std::optional<unsigned> SseVarArgCount;
+  };
+  std::map<const llvm::CallBase *, InternalVarArgCallsiteInfo>
+      InternalVarArgCallsites;
   // Calls rebuilt by SummarySSA already carry their ABI inputs as LLVM
   // operands, so the later register-store liveness pass must not treat them as
   // users of @RDI/@RSI/... globals.
@@ -1411,6 +1420,9 @@ private:
   signatureSlotForCallInput(const NativeRegisterCallInputSlot &input) const;
 
   void appendAbiVarArgSlots(std::vector<NativeSignatureSlot> &slots) const;
+  void appendNarrowedInternalVarArgSlots(
+      const SignatureRewriteState::InternalVarArgCallsiteInfo &info,
+      std::vector<NativeSignatureSlot> &slots) const;
 
   void appendAbiStackVarArgSlots(llvm::CallBase &call,
                                  std::vector<NativeSignatureSlot> &slots);

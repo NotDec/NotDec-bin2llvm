@@ -288,6 +288,17 @@ runNativeRegisterElimination(llvm::Module &module,
   SignatureRewriteState signatureState;
   signatureState.ExternalPrototypes = &externalPrototypes;
   signatureState.ExternalCallsiteShapes = &externalCallsiteShapes;
+  for (const NativeRegisterExternalCallsite &callsite :
+       baseRegisterSummary.ExternalCallsites) {
+    if (callsite.Kind == NativeRegisterExternalCallsiteKind::InternalVarArg &&
+        callsite.Call != nullptr) {
+      SignatureRewriteState::InternalVarArgCallsiteInfo info;
+      info.SseVarArgCount = constantLowByteBeforeCall(callsite, units, "RAX");
+      info.Evidence = callsite;
+      signatureState.InternalVarArgCallsites.emplace(callsite.Call,
+                                                     std::move(info));
+    }
+  }
   inferIndirectCallInputs(baseRegisterSummary, signatureState.IndirectCallInputs);
   signatureState.Warnings = std::move(inferenceWarnings);
   if (options.EnableRewrite) {

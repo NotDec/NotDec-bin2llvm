@@ -868,25 +868,27 @@ VarArgConsumptionInfo
 classifyVarArgFunction(const llvm::Function &function) {
   VarArgConsumptionInfo info;
   const llvm::Module *module = function.getParent();
-  const llvm::CallBase *vaStart = nullptr;
+  llvm::SmallVector<const llvm::CallBase *, 2> vaStarts;
   for (const llvm::Instruction &instruction : llvm::instructions(function)) {
     const auto *call = llvm::dyn_cast<llvm::CallBase>(&instruction);
     if (call == nullptr) {
       continue;
     }
     const llvm::Function *callee = call->getCalledFunction();
-    if (callee != nullptr && callee->getName().starts_with("llvm.va_start")) {
-      vaStart = call;
-      break;
+    if (callee != nullptr && callee->getName().starts_with("llvm.va_start") &&
+        call->arg_size() != 0) {
+      vaStarts.push_back(call);
     }
   }
-  if (vaStart == nullptr || vaStart->arg_size() == 0 || module == nullptr) {
+  if (vaStarts.empty() || module == nullptr) {
     info.Kind = VarArgConsumptionKind::NoVaStart;
     return info;
   }
   VaListScan scan;
   llvm::SmallPtrSet<const llvm::Value *, 16> seen;
-  scanVaListValue(*module, *vaStart->getArgOperand(0), scan, seen);
+  for (const llvm::CallBase *vaStart : vaStarts) {
+    scanVaListValue(*module, *vaStart->getArgOperand(0), scan, seen);
+  }
   info.MaxEndBits = scan.MaxEndBits;
   if (scan.External) {
     info.Kind = VarArgConsumptionKind::ConsumedExternal;

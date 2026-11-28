@@ -490,6 +490,73 @@ void FunctionBuilder::appendAbiVarArgSlots(std::vector<NativeSignatureSlot> &slo
     }
   }
 
+void FunctionBuilder::appendNarrowedInternalVarArgSlots(
+    const SignatureRewriteState::InternalVarArgCallsiteInfo &info,
+    std::vector<NativeSignatureSlot> &slots) const {
+  const NativeRegisterExternalCallsite &evidence = info.Evidence;
+  auto covered = [&](const RegisterUnit &unit) {
+    return std::any_of(
+        slots.begin(), slots.end(), [&](const NativeSignatureSlot &slot) {
+          return slot.Unit != nullptr && slot.Unit->Global == unit.Global;
+        });
+  };
+  std::vector<NativeRegisterCallsiteSlotEvidence> integerSlots;
+  std::vector<NativeRegisterCallsiteSlotEvidence> floatSlots;
+  for (NativeRegisterCallsiteSlotEvidence slot : evidence.Slots) {
+    if (slot.Kind != NativeRegisterCallInputSlotKind::Register) {
+      continue;
+    }
+    const RegisterUnit *unit =
+        notdec::bin2llvm::unitByName(Units, slot.UnitName);
+    if (unit == nullptr || covered(*unit)) {
+      continue;
+    }
+    if (slot.Float) {
+      slot.Index = floatSlots.size();
+      floatSlots.push_back(std::move(slot));
+    } else {
+      slot.Index = integerSlots.size();
+      integerSlots.push_back(std::move(slot));
+    }
+  }
+
+  const unsigned integerCount = localDefinitionPrefix(integerSlots);
+  for (unsigned index = 0; index < integerCount; ++index) {
+    const RegisterUnit *unit =
+        notdec::bin2llvm::unitByName(Units, integerSlots[index].UnitName);
+    if (unit != nullptr && !covered(*unit)) {
+      slots.push_back(integerSignatureSlot(*unit));
+    }
+  }
+
+  auto appendFloatSlot = [&](const NativeRegisterCallsiteSlotEvidence &slot) {
+    if (std::optional<NativeSignatureSlot> sigSlot =
+            signatureSlotForCallInput(callInputSlot(slot))) {
+      slots.push_back(*sigSlot);
+    }
+  };
+
+  const std::optional<unsigned> &sseVarArgs = info.SseVarArgCount;
+  if (sseVarArgs.has_value()) {
+    const unsigned wanted =
+        std::min<unsigned>(*sseVarArgs, floatSlots.size());
+    unsigned added = 0;
+    for (const NativeRegisterCallsiteSlotEvidence &slot : floatSlots) {
+      if (added >= wanted ||
+          slot.Origin != NativeRegisterCallsiteValueOrigin::LocalDefinition) {
+        break;
+      }
+      appendFloatSlot(slot);
+      ++added;
+    }
+  } else {
+    const unsigned floatCount = localDefinitionPrefix(floatSlots);
+    for (unsigned index = 0; index < floatCount; ++index) {
+      appendFloatSlot(floatSlots[index]);
+    }
+  }
+}
+
 void FunctionBuilder::appendAbiStackVarArgSlots(llvm::CallBase &call,
                                  std::vector<NativeSignatureSlot> &slots) {
     if (Abi.StackInputsInOrder.empty()) {
@@ -551,7 +618,12 @@ std::vector<NativeSignatureSlot> FunctionBuilder::callParamSlots(llvm::CallBase 
       llvm::Function *callee = call.getCalledFunction();
       if (callee != nullptr && !callee->isDeclaration() &&
           isNativeVarArgFunction(*callee)) {
-        appendAbiVarArgSlots(slots);
+        auto evidenceIt = SignatureState.InternalVarArgCallsites.find(&call);
+        if (evidenceIt != SignatureState.InternalVarArgCallsites.end()) {
+          appendNarrowedInternalVarArgSlots(evidenceIt->second, slots);
+        } else {
+          appendAbiVarArgSlots(slots);
+        }
         appendAbiStackVarArgSlots(call, slots);
       }
       return slots;
