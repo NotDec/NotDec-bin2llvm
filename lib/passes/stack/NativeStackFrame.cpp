@@ -1135,33 +1135,36 @@ runNativeStackFrameRewrite(llvm::Module &module,
 
   summary.StackPointerRegister = abi->StackPointerRegister;
   summary.IgnoredRegisters.insert(abi->StackPointerRegister);
-  std::vector<std::string> framePointers = framePointerRegisterNames(*abi);
+
+  // phase 0：帧指针 load 折叠（总是执行）。做完之后 callee 的 RBP+16
+  // 栈参数读对 NativeStackAddressAnalysis 来说就是 RSP+16。
+  NativeFramePointerFoldSummary fold = runNativeFramePointerFold(module);
+  summary.FramePointerLoadsReplaced = fold.LoadsFolded;
+
+  // phase 1：pad slot 识别/改写（附属功能）。必须在 native frame 改写之前，
+  // 因为 `sp_call + D` 的位置关系只在 pre-frame 形式上存在。
+  NativeStackPadSlotOptions padOptions;
+  padOptions.Rewrite = options.RewritePadSlots;
+  padOptions.UnknownExternalCallee = options.UnknownExternalCallee;
+  padOptions.PrintExamples = options.PrintPadExamples;
+  padOptions.MaxExamples = options.MaxPadExamples;
+  summary.PadSlots = runNativeStackPadSlotPhase(module, padOptions);
+
+  // phase 2：把 SP 访存改写成 native frame。
   for (llvm::Function &function : module) {
     if (function.isDeclaration()) {
       continue;
     }
     ++summary.FunctionsSeen;
-    bool rewritten = false;
-    for (const std::string &framePointer : framePointers) {
-      uint64_t replaced = replaceFramePointerLoads(function, framePointer,
-                                                   abi->StackPointerRegister);
-      if (replaced != 0) {
-        summary.FramePointerLoadsReplaced += replaced;
-        // The replacement is path-sensitive: it only changes loads whose
-        // current value is proven to come from RSP.  The same register may
-        // still carry arguments or ordinary local values elsewhere in this
-        // function or another function, so it cannot be ignored module-wide.
-        rewritten = true;
-      }
-    }
     if (rewriteFunctionStackAccesses(function, abi->StackPointerRegister,
                                      summary)) {
-      rewritten = true;
-    }
-    if (rewritten) {
       ++summary.FunctionsRewritten;
     }
   }
+
+  // register-elimination 用这个标记判断 frame rewrite 是否已经作为 stage
+  // 跑过；没有就跑 fallback，避免自定义 pipeline 缺 stage 时静默出错。
+  module.getOrInsertNamedMetadata("notdec.stack_frame.rewritten");
 
   if (options.PrintSummary) {
     printNativeStackFrameRewriteSummary(summary, llvm::errs());

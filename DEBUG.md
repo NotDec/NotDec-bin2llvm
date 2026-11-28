@@ -7,7 +7,7 @@
 不要拿最终 IR 的**寄存器读数量**当优化目标：
 
 - 单个虚假根源经调用图透传会放大出成百上千条寄存器读，总量对单点修复不敏感；
-- 修对语义时（例如 `stack-pad-slot` 删掉虚假补位 `pop` 之后），原本被假定义遮住的缺口会暴露出来，寄存器读数量反而会临时上升。
+- 修对语义时（例如 `stack-frame-rewrite` 的 pad phase 删掉虚假补位 `pop` 之后），原本被假定义遮住的缺口会暴露出来，寄存器读数量反而会临时上升。
 
 日常迭代应以 `register-elimination` 在活跃性定点结束后输出的 **活跃性源头追踪结果**（`Native register liveness:`，带 `--register-ssa-summary` 打印）为准。它会做单寄存器后向归因，覆盖 `caller -> callee` 的 `LiveOut`、`callee(MayUseEntry) -> caller` 的反向传播以及调用环/自递归：
 
@@ -146,7 +146,8 @@ scripts/native-iterate-prototypes.py --elf /path/to/bin --gtirb /tmp/bin.gtirb \
 
 `--config` 只能选 **stage**，stage 内部的子 pass 选不了。所以“只改一个 pass”的前提是
 那个 pass 自己是 stage（`--list-stages` 能查到）。如果它还被内联在某个 stage 里，先把它
-拆成独立 stage —— `stack-pad-slot` 就是这么从 `register-elimination` 里拆出来的。
+拆成独立 stage —— `stack-frame-rewrite` 现在就是从 `register-elimination` 里拆出来的
+（pad slot 识别是它的 phase，不再是独立 stage）。
 
 ```bash
 # 1) 一次性：拍快照（每个 stage 前后各一份 .bc）
@@ -156,10 +157,10 @@ build/bin/notdec-native-llvm /path/to/bin --all-confirmed --register-ssa-summary
 # 2) 每轮：从“目标 stage 的输入快照”起跑，pipeline 里只留目标 stage
 cat > /tmp/one.json <<'EOF2'
 {"schema_version": 1,
- "pipeline": [{"stage": "stack-pad-slot",
-               "options": {"rewrite": true}}]}
+ "pipeline": [{"stage": "stack-frame-rewrite",
+               "options": {"rewrite_pads": true}}]}
 EOF2
-build/bin/notdec-native-llvm /tmp/snap/000-instcombine-after.bc \
+build/bin/notdec-native-llvm /tmp/snap/000-stack-frame-rewrite-before.bc \
   --config /tmp/one.json --register-ssa-summary -o /tmp/one.ll
 ```
 
@@ -167,7 +168,7 @@ build/bin/notdec-native-llvm /tmp/snap/000-instcombine-after.bc \
 
 | 跑法 | 耗时 | 用在哪 |
 |---|---:|---|
-| 单 stage | **7 s** | 判据、命中率、形状 |
+| 单 stage | **9 s** | 判据、命中率、形状 |
 | 快照 + `register-elimination` | **230 s** | 看 summary / 活跃性 |
 | 快照 + 完整 pipeline | 245 s | 看最终 IR、`--register-read-audit` |
 | binary + 完整 pipeline | ~500 s | bench、fortune、提交前 |
@@ -175,7 +176,7 @@ build/bin/notdec-native-llvm /tmp/snap/000-instcombine-after.bc \
 注意第二行的数字：**`register-elimination` 自己就占 ~223 s**（summary 两遍 + 逐函数重写），
 是当前迭代的真正瓶颈；其余所有 stage 加起来只有 ~15 s。所以：
 
-- 改的是 RE **之前/之后**的独立 stage（如 `stack-pad-slot`）→ 7 s 一轮；
+- 改的是 RE **之前/之后**的独立 stage（如 `stack-frame-rewrite`）→ 9 s 一轮；
 - 改的是 RE **内部**的东西 → 至少要付 230 s，要么先把它拆成独立 stage，要么优化 RE 本身
   （`logs/20260924-02-native-ssa-stage-performance-plan.md` 分析过它的平方级开销）。
 
@@ -185,7 +186,7 @@ build/bin/notdec-native-llvm /tmp/snap/000-instcombine-after.bc \
   跑某个 stage 与全量跑看到的是同一份输入 —— 这就是“缓存”的依据。
 - 起点必须是**目标 stage 的 before 快照**：`ls /tmp/snap` 里
   `NNN-<stage>-before.bc`（或等价地取上一个 stage 的 `-after.bc`）。跳着起跑会静默失效，
-  例如 `stack-pad-slot` 依赖 lifting 写下的 `!notdec.abi`，快照选错就全量 `skipped`。
+  例如 `stack-frame-rewrite` 依赖 lifting 写下的 `!notdec.abi`，快照选错就全量 `skipped`。
 - 改了 lifter 或更早的 stage 就必须重拍快照。
 - 同一份快照可以直接做 A/B：两份 config（或两份二进制）各跑一次，lift 只付一次。
 - 编译成本单独算：改一个 `.cpp` → `ninja notdec-native-llvm` 约 40 s（要重链 559 MB）。

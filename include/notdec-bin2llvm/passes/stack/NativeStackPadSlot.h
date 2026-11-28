@@ -26,12 +26,10 @@ namespace notdec::bin2llvm {
 //
 // 这个 pass 在 NativeStackFrameRewrite 之前把它们还原成纯 SP 算术：
 //
-//   phase 0（总是执行）：调用 runNativeFramePointerFold，把 callee 里可证明
-//     来自 `mov %rsp,%rbp` 的 `load @RBP` 折成 RSP 派生值。这样 `RBP+16`
-//     的栈参数读对 NativeStackAddressAnalysis 来说就是 `RSP+16`，D 才算得全。
-//     phase 0 是语义保持的归一化，不受 Rewrite 开关控制。
-//   phase 1/2：算 D、识别并改写补位 push/pop；Rewrite=false 只跳过这里的
-//     pad 改写，仍然做 phase 0 和统计。
+// 这个 phase 是 NativeStackFrameRewrite 的附属功能（pad slot 识别），由
+// frame rewrite 在 phase 0（runNativeFramePointerFold）之后、native frame
+// 改写之前调用。它假设 RBP 帧基址已经折叠成 RSP 派生值，不再自己折叠。
+//   phase：算 D、识别并改写补位 push/pop；Rewrite=false 只跳过 pad 改写。
 //
 // 仅支持 x86-64 SysV：要求 ABI 的栈指针是 RSP、StackShift=8、ExtraPop=0。
 // 32 位/其它 ABI 直接跳过，避免把 4 字节 push/pop 或 callee 清栈当成 8 字节
@@ -64,9 +62,7 @@ struct NativeStackPadSlotOptions {
 
 struct NativeStackPadSlotSummary {
   uint64_t FunctionsSeen = 0;
-  // phase 0：帧指针 load 折叠；以及因为 ABI 不是 x86-64 SysV 而整体跳过的次数。
-  uint64_t FramePointerLoadsFolded = 0;
-  uint64_t FunctionsFramePointerFolded = 0;
+  // 因为 ABI 不是 x86-64 SysV 而整体跳过的次数。
   uint64_t SkippedUnsupportedAbi = 0;
   uint64_t FunctionsWithPads = 0;
   uint64_t CallsSeen = 0;
@@ -116,9 +112,11 @@ struct NativeStackPadSlotSummary {
   uint64_t ExamplesPrinted = 0;
 };
 
+// pad phase：调用方必须先跑 runNativeFramePointerFold。不是独立 stage；
+// NativeStackFrameRewrite 负责 phase 顺序。
 NativeStackPadSlotSummary
-runNativeStackPadSlot(llvm::Module &module,
-                      const NativeStackPadSlotOptions &options = {});
+runNativeStackPadSlotPhase(llvm::Module &module,
+                           const NativeStackPadSlotOptions &options = {});
 
 void printNativeStackPadSlotSummary(const NativeStackPadSlotSummary &summary,
                                     llvm::raw_ostream &os);

@@ -90,12 +90,14 @@ struct NativeIROverrideOptions {
   bool AttributesFromOverride = false;
 };
 
-// 栈对齐补位槽（见 passes/stack/NativeStackPadSlot.h）。单独成 stage 是为了能从
-// `--config` 只跑这一段：给 IR 输入一份只含 `stack-pad-slot` 的 pipeline，就是
-// 一个秒级的判据调试入口。
-struct NativeStackPadSlotConfig {
-  // true：补位 push 和回收 pop 一起改写；false：只统计不改写。
-  bool Rewrite = true;
+// stack frame rewrite（见 passes/stack/NativeStackFrame.h）：phase 0 帧指针
+// 折叠、phase 1 pad slot 识别/改写、phase 2 native frame 改写。单独成 stage
+// 是为了能从 `--config` 只跑这一段：给 IR 输入一份只含 `stack-frame-rewrite`
+// 的 pipeline，就是一个秒级的判据调试入口。
+struct NativeStackFrameRewriteConfig {
+  // 只控制 pad 子功能：true 时补位 push/pop 一起改写；false 只统计。
+  // frame rewrite 本身（FP 折叠 + native frame 改写）总是执行。
+  bool RewritePads = true;
   bool UnknownExternalCallee = false;
 };
 
@@ -146,7 +148,7 @@ struct NativeFinalCleanupOptions {
 
 enum class NativeStageKind {
   InstCombine,
-  StackPadSlot,
+  StackFrameRewrite,
   RegisterElimination,
   InterfacePruning,
   FunctionPointerPromotion,
@@ -163,7 +165,7 @@ struct NativeStageConfig {
   // 配置里写的名字，用于诊断和 dump 文件名。
   std::string Name;
   NativeInstCombineOptions InstCombine;
-  NativeStackPadSlotConfig StackPadSlot;
+  NativeStackFrameRewriteConfig StackFrameRewrite;
   NativeRegisterEliminationConfig RegisterElimination;
   NativeInterfacePruningConfig InterfacePruning;
   NativeIROverrideOptions IROverride;

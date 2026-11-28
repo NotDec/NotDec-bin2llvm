@@ -1,5 +1,7 @@
 #pragma once
 
+#include "notdec-bin2llvm/passes/stack/NativeStackPadSlot.h"
+
 #include <cstdint>
 #include <set>
 #include <string>
@@ -26,6 +28,12 @@ runNativeFramePointerFold(llvm::Module &module);
 
 struct NativeStackFrameRewriteOptions {
   bool PrintSummary = false;
+  // 附属功能：pad slot 识别/改写。frame rewrite 本身（FP 折叠 + native
+  // frame 改写）总是执行；这里只控制 pad push/pop 是否改写。
+  bool RewritePadSlots = true;
+  bool UnknownExternalCallee = false;
+  bool PrintPadExamples = false;
+  unsigned MaxPadExamples = 8;
 };
 
 struct NativeStackFrameRewriteSummary {
@@ -33,6 +41,8 @@ struct NativeStackFrameRewriteSummary {
   uint64_t FunctionsRewritten = 0;
   uint64_t AccessesRewritten = 0;
   uint64_t FramePointerLoadsReplaced = 0;
+  // pad slot 子功能的统计。
+  NativeStackPadSlotSummary PadSlots;
   std::string StackPointerRegister;
   // Only registers whose complete semantics are handled by the stack rewrite
   // belong here.  A frame-register load can be rewritten locally without

@@ -671,4 +671,77 @@ pre-frame 变参检测仍应作为后续项。
 - pre-frame 变参检测（按用户要求押后）。已经临时确认：37 个内部变参函数
   没有一个在 FP 折叠后满足 `D % 16 == 8`，当前 hexx64 上没有实际触发误判。
 - `runNativeStackFrameRewriteSummary.FramePointerLoadsReplaced` 在默认
-  pipeline 变为 0，需要在使用方/文档里说明，或加已折叠标记避免二次统计。
+  pipeline 变为 0 的问题已随“合并为 stack-frame-rewrite 一等 stage”修复；
+  折叠计数回到 frame rewrite summary。
+
+## 2026-11-28 合并为 stack-frame-rewrite 一等 stage
+
+### 用户原始 prompt
+
+> 讨论一下，vararg当前是怎么做的，怎么样能够和vararg 结合，并且基于frame rewrite之后的形式上去识别这种push pop。
+> 这一块思路我没有跟上。
+> ……（架构讨论）
+> 等一下，之前不是应该合并成一个Pass了吗，名字叫什么？我觉得应该名字保持stack frame rewrite这样，
+> 识别pad slot只是附属的功能。
+> ……（选择 B）
+> B. 把 stack-frame-rewrite 提成默认 pipeline 的一等 stage，RE 不再调用它
+
+### 设计
+
+`NativeStackFrameRewrite` 成为唯一的 pass，`stack-pad-slot` 不再是独立 stage：
+
+```text
+默认 pipeline:
+  instcombine
+  stack-frame-rewrite        ← 一等 stage（本次新增）
+  register-elimination
+
+runNativeStackFrameRewrite:
+  phase 0  runNativeFramePointerFold
+  phase 1  runNativeStackPadSlotPhase   （pad 子功能）
+  phase 2  rewriteFunctionStackAccesses （native frame）
+  设置 !notdec.stack_frame.rewritten
+```
+
+- `NativeStackPadSlot` 保留为实现文件/内部 phase，入口改名为
+  `runNativeStackPadSlotPhase`；它假设 phase 0 已经跑过，不再自己折叠 RBP。
+- 配置：`NativeStackFrameRewriteConfig { RewritePads, UnknownExternalCallee }`，
+  JSON 键为 `rewrite_pads` / `unknown_external_callee`；默认 pipeline 用
+  `stack-frame-rewrite` 替换 `stack-pad-slot`。
+- RE 不再无条件调用 frame rewrite：先检查 `!notdec.stack_frame.rewritten`，
+  缺失时静默补跑（兼容自定义 pipeline，不打印 warning，避免 smoke test
+  把 stderr 判成失败）。
+- RE 需要的 SP/ignored register 改为从 `!notdec.abi` 读取；不再依赖
+  `NativeStackFrameRewriteSummary` 的返回值。
+- `NativeStackFrameRewriteSummary` 增加嵌套的 `PadSlots`，
+  `runStackFrameRewriteStage` 同时打印 frame summary 和 pad summary。
+- 旧的 `NativeStackPadSlotSummary.FramePointerLoadsFolded` /
+  `FunctionsFramePointerFolded` 删除，折叠计数回到
+  `NativeStackFrameRewriteSummary.FramePointerLoadsReplaced`。
+
+### 当前结果
+
+- `--list-stages` 只有 `stack-frame-rewrite`，没有 `stack-pad-slot`。
+- 单跑 `stack-frame-rewrite`（hexx64 快照）：9.18 s，
+  `functions=6187 rewritten=4855 accesses=310144 frame_pointer_loads=23533`；
+  pad summary 仍然 `pad_slots=645 pad_pushes=157 rewritten=157`，
+  `pair_unmarked=0 pair_unrewritten=0`。
+- IR 里写入 `!notdec.stack_frame.rewritten = !{}`。
+- `ctest -j8`：24/24 通过。
+- full pipeline / audit 结果见下一节。
+
+### full pipeline / audit（一等 stage 版本）
+
+- 默认 pipeline：`instcombine -> stack-frame-rewrite -> register-elimination -> ...`；
+  `--print-config` 里只有 `stack-frame-rewrite`，`rewrite_pads` 默认 true。
+- full pipeline（hexx64 快照起跑）3m53s；stderr 里 frame rewrite summary 只出现一次
+  （stage 打印；pass 内部不再重复打印），pad summary 一次。
+- `FUN_32d250` 仍是 `i64`；`FUN_340d90` 的 `%16` 仍是 3 条真实 `store 0`、0 条 load；
+  `FUN_334770` 的 `bb_33969c` R10 pad store 消失。
+- audit：reads=2843 entry=469 post_call=1930；R11=24；store sink=1762；
+  value sources local=2407 boundary=337 clobber=99 unknowns=23。
+- `llvm-as` + `opt -passes=verify` 通过；`ctest -j8` 24/24。
+- 单跑 `stack-frame-rewrite` 9.18 s；pad summary `pad_slots=645 pad_pushes=157
+  pad_pushes_rewritten=157`，与合并前一致。
+- `cli_signature_rewrite_ll_smoke` 的自定义 pipeline 不含该 stage，RE 静默 fallback；
+  去掉 warning 后 stderr 保持为空。

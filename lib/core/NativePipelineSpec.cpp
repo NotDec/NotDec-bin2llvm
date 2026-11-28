@@ -363,16 +363,17 @@ bool parseInstCombineOptions(const Object &Options, StringRef Path,
                        Error);
 }
 
-bool parseStackPadSlotOptions(const Object &Options, StringRef Path,
-                              NativeStageConfig &Stage, std::string &Error) {
-  if (!checkKeys(Options, {"rewrite", "unknown_external_callee"}, Path,
+bool parseStackFrameRewriteOptions(const Object &Options, StringRef Path,
+                                   NativeStageConfig &Stage,
+                                   std::string &Error) {
+  if (!checkKeys(Options, {"rewrite_pads", "unknown_external_callee"}, Path,
                  Error)) {
     return false;
   }
-  NativeStackPadSlotConfig &Pad = Stage.StackPadSlot;
-  return readBool(Options, "rewrite", Pad.Rewrite, Path, Error) &&
+  NativeStackFrameRewriteConfig &Frame = Stage.StackFrameRewrite;
+  return readBool(Options, "rewrite_pads", Frame.RewritePads, Path, Error) &&
          readBool(Options, "unknown_external_callee",
-                  Pad.UnknownExternalCallee, Path, Error);
+                  Frame.UnknownExternalCallee, Path, Error);
 }
 
 bool parseRegisterEliminationOptions(const Object &Options, StringRef Path,
@@ -513,8 +514,9 @@ bool parseNoOptions(const Object &Options, StringRef Path,
 const NativeStageDescriptor StageDescriptors[] = {
     {"instcombine", NativeStageKind::InstCombine, /*Repeatable=*/true,
      /*Filterable=*/true, &parseInstCombineOptions},
-    {"stack-pad-slot", NativeStageKind::StackPadSlot, /*Repeatable=*/false,
-     /*Filterable=*/false, &parseStackPadSlotOptions},
+    {"stack-frame-rewrite", NativeStageKind::StackFrameRewrite,
+     /*Repeatable=*/false, /*Filterable=*/false,
+     &parseStackFrameRewriteOptions},
     {"register-elimination", NativeStageKind::RegisterElimination,
      /*Repeatable=*/false, /*Filterable=*/false,
      &parseRegisterEliminationOptions},
@@ -572,7 +574,7 @@ NativeConfig defaultNativeConfig(NativePipelineInput Input) {
   };
 
   append("instcombine");
-  append("stack-pad-slot");
+  append("stack-frame-rewrite");
   append("register-elimination");
   append("instcombine");
   if (Input == NativePipelineInput::Binary) {
@@ -894,10 +896,10 @@ Object nativeStageOptionsToJson(const NativeStageConfig &Stage) {
     Options["early_cse"] = Stage.InstCombine.EarlyCSE;
     addSelectorsToJson(Options, "exclude", Stage.InstCombine.Exclude);
     break;
-  case NativeStageKind::StackPadSlot:
-    Options["rewrite"] = Stage.StackPadSlot.Rewrite;
+  case NativeStageKind::StackFrameRewrite:
+    Options["rewrite_pads"] = Stage.StackFrameRewrite.RewritePads;
     Options["unknown_external_callee"] =
-        Stage.StackPadSlot.UnknownExternalCallee;
+        Stage.StackFrameRewrite.UnknownExternalCallee;
     break;
   case NativeStageKind::RegisterElimination: {
     const NativeRegisterEliminationConfig &Elimination =

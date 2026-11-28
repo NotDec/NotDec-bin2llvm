@@ -4,7 +4,6 @@
 
 #include "notdec-bin2llvm/abi/NativeAbi.h"
 #include "notdec-bin2llvm/passes/stack/NativeStackAddress.h"
-#include "notdec-bin2llvm/passes/stack/NativeStackFrame.h"
 
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/IR/CFG.h"
@@ -1222,8 +1221,8 @@ private:
 } // namespace
 
 NativeStackPadSlotSummary
-runNativeStackPadSlot(llvm::Module &module,
-                      const NativeStackPadSlotOptions &options) {
+runNativeStackPadSlotPhase(llvm::Module &module,
+                           const NativeStackPadSlotOptions &options) {
   NativeStackPadSlotSummary summary;
   std::optional<NativeAbiSpec> abi = readNativeAbiMetadata(module);
   if (!abi || abi->StackPointerRegister.empty()) {
@@ -1240,11 +1239,9 @@ runNativeStackPadSlot(llvm::Module &module,
     ++summary.SkippedUnsupportedAbi;
     return summary;
   }
-  // phase 0：帧指针 load 归一化，总是执行；这样 callee 的 RBP 栈参数读
-  // 对 NativeStackAddressAnalysis 来说就是 RSP 派生值。
-  NativeFramePointerFoldSummary fold = runNativeFramePointerFold(module);
-  summary.FramePointerLoadsFolded = fold.LoadsFolded;
-  summary.FunctionsFramePointerFolded = fold.FunctionsFolded;
+  // 调用方（NativeStackFrameRewrite）已经跑过 phase 0（帧指针 load 折叠），
+  // 这里只做 pad 判定；如果还有无法解析的 RBP 读，computeCalleeStackInfo
+  // 会把它标成 Incomplete 并跳过。
   llvm::GlobalVariable *stackPointer =
       findNativeStackPointerGlobal(module, abi->StackPointerRegister);
   if (stackPointer == nullptr) {
@@ -1292,8 +1289,6 @@ void printNativeStackPadSlotSummary(const NativeStackPadSlotSummary &summary,
      << " calls=" << summary.CallsSeen
      << " stack_pushes=" << summary.StackPushesSeen
      << " register_pushes=" << summary.RegisterPushesSeen
-     << " frame_pointer_loads_folded=" << summary.FramePointerLoadsFolded
-     << " functions_frame_pointer_folded=" << summary.FunctionsFramePointerFolded
      << " skipped_unsupported_abi=" << summary.SkippedUnsupportedAbi
      << " pad_slots=" << summary.PadSlotsFound
      << " pad_pushes=" << summary.PadPushesFound

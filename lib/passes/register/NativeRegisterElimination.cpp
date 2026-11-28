@@ -165,14 +165,23 @@ runNativeRegisterElimination(llvm::Module &module,
 
   truncateKnownNoReturnCalls(module, externalPrototypes);
 
-  NativeStackFrameRewriteSummary stackFrameSummary =
-      runNativeStackFrameRewrite(module);
+  // stack-frame-rewrite 现在是默认 pipeline 里的一等 stage，RE 不再无条件
+  // 调用它。自定义 pipeline 缺这个 stage 时跑 fallback，避免静默产出错误 IR。
+  if (module.getNamedMetadata("notdec.stack_frame.rewritten") == nullptr) {
+    // 自定义 pipeline 可能没把 stack-frame-rewrite 作为 stage；这里静默补跑，
+    // 保持旧行为。默认 pipeline 里 stage 已经设过标记，不会走到这里。
+    (void)runNativeStackFrameRewrite(module);
+  }
+  std::string stackPointerRegister;
+  if (std::optional<NativeAbiSpec> abi = readNativeAbiMetadata(module)) {
+    stackPointerRegister = abi->StackPointerRegister;
+  }
   NativeStackCanaryCleanupSummary canarySummary =
       runNativeStackCanaryCleanup(module);
   NativeRegisterEliminationOptions effectiveOptions = options;
-  effectiveOptions.IgnoredRegisters.insert(
-      stackFrameSummary.IgnoredRegisters.begin(),
-      stackFrameSummary.IgnoredRegisters.end());
+  if (!stackPointerRegister.empty()) {
+    effectiveOptions.IgnoredRegisters.insert(stackPointerRegister);
+  }
   std::map<llvm::GlobalVariable *, RegisterUnit> units =
       collectRegisterUnits(module);
   (void)canonicalizeRegisterPointerPhiLoads(module, units);
@@ -453,8 +462,7 @@ runNativeRegisterElimination(llvm::Module &module,
         }
       }
       NativeStackFrameCleanupOptions cleanupOptions;
-      cleanupOptions.StackPointerRegister =
-          stackFrameSummary.StackPointerRegister;
+      cleanupOptions.StackPointerRegister = stackPointerRegister;
       cleanupOptions.Registers = effectiveOptions.IgnoredRegisters;
       NativeStackFrameCleanupSummary cleanupSummary =
           runNativeStackFrameCleanup(module, cleanupOptions);

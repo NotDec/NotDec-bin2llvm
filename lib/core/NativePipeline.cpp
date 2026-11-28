@@ -7,7 +7,7 @@
 #include "notdec-bin2llvm/passes/register/NativeRegisterFinalCleanup.h"
 #include "notdec-bin2llvm/passes/register/NativeInterfacePruning.h"
 #include "notdec-bin2llvm/passes/register/NativeRegisterPostRewritePeephole.h"
-#include "notdec-bin2llvm/passes/stack/NativeStackPadSlot.h"
+#include "notdec-bin2llvm/passes/stack/NativeStackFrame.h"
 
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/Bitcode/BitcodeWriter.h"
@@ -279,20 +279,23 @@ bool runInstCombineStage(const NativeStageConfig &Stage,
   return true;
 }
 
-bool runStackPadSlotStage(const NativeStageConfig &Stage,
-                          NativePipelineContext &Context, StringRef Path,
-                          std::string &Error) {
+bool runStackFrameRewriteStage(const NativeStageConfig &Stage,
+                               NativePipelineContext &Context, StringRef Path,
+                               std::string &Error) {
   (void)Path;
   (void)Error;
-  const NativeStackPadSlotConfig &Config = Stage.StackPadSlot;
-  NativeStackPadSlotOptions Options;
-  Options.Rewrite = Config.Rewrite;
+  const NativeStackFrameRewriteConfig &Config = Stage.StackFrameRewrite;
+  NativeStackFrameRewriteOptions Options;
+  // stage 自己打印 frame + pad 两份 summary，避免 pass 内部再打印一次。
+  Options.PrintSummary = false;
+  Options.RewritePadSlots = Config.RewritePads;
   Options.UnknownExternalCallee = Config.UnknownExternalCallee;
-  Options.PrintExamples = Context.PrintSummary;
-  NativeStackPadSlotSummary Summary =
-      runNativeStackPadSlot(Context.Module, Options);
+  Options.PrintPadExamples = Context.PrintSummary;
+  NativeStackFrameRewriteSummary Summary =
+      runNativeStackFrameRewrite(Context.Module, Options);
   if (Context.PrintSummary) {
-    printNativeStackPadSlotSummary(Summary, llvm::errs());
+    printNativeStackFrameRewriteSummary(Summary, llvm::errs());
+    printNativeStackPadSlotSummary(Summary.PadSlots, llvm::errs());
   }
   return true;
 }
@@ -545,8 +548,8 @@ bool runNativeStage(const NativeStageConfig &Stage,
   switch (Stage.Kind) {
   case NativeStageKind::InstCombine:
     return runInstCombineStage(Stage, Context, Path, Error);
-  case NativeStageKind::StackPadSlot:
-    return runStackPadSlotStage(Stage, Context, Path, Error);
+  case NativeStageKind::StackFrameRewrite:
+    return runStackFrameRewriteStage(Stage, Context, Path, Error);
   case NativeStageKind::RegisterElimination:
     return runRegisterEliminationStage(Stage, Context, Path, Error);
   case NativeStageKind::InterfacePruning:

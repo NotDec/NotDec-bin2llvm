@@ -1,3 +1,4 @@
+#include "notdec-bin2llvm/passes/stack/NativeStackFrame.h"
 #include "notdec-bin2llvm/passes/stack/NativeStackPadSlot.h"
 
 #include "notdec-bin2llvm/abi/NativeAbi.h"
@@ -249,7 +250,8 @@ void testPadPushAndReclaim() {
 
   notdec::bin2llvm::NativeStackPadSlotOptions options;
   options.Rewrite = true;
-  auto summary = notdec::bin2llvm::runNativeStackPadSlot(module, options);
+  (void)notdec::bin2llvm::runNativeFramePointerFold(module);
+  auto summary = notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
   if (getenv("PAD_TEST_DEBUG") != nullptr) {
     notdec::bin2llvm::printNativeStackPadSlotSummary(summary, llvm::errs());
   }
@@ -309,7 +311,8 @@ void testProloguePad() {
 
   notdec::bin2llvm::NativeStackPadSlotOptions options;
   options.Rewrite = true;
-  auto summary = notdec::bin2llvm::runNativeStackPadSlot(module, options);
+  (void)notdec::bin2llvm::runNativeFramePointerFold(module);
+  auto summary = notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
 
   check(summary.ProloguePadsFound == 1, "prologue pad found");
   check(summary.ProloguePadsRewritten == 1, "prologue pad rewritten");
@@ -350,7 +353,8 @@ void testSameRegisterSpillKept() {
 
   notdec::bin2llvm::NativeStackPadSlotOptions options;
   options.Rewrite = true;
-  auto summary = notdec::bin2llvm::runNativeStackPadSlot(module, options);
+  (void)notdec::bin2llvm::runNativeFramePointerFold(module);
+  auto summary = notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
 
   check(summary.ReclaimSameRegisterSkipped == 1,
         "same-register pop is treated as a real restore");
@@ -374,7 +378,8 @@ void testStatisticsOnly() {
 
   notdec::bin2llvm::NativeStackPadSlotOptions options;
   options.Rewrite = false;
-  auto summary = notdec::bin2llvm::runNativeStackPadSlot(module, options);
+  (void)notdec::bin2llvm::runNativeFramePointerFold(module);
+  auto summary = notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
 
   check(summary.PadSlotsFound == 1, "statistics still see the pad slot");
   check(summary.PadPushesRewritten == 0, "statistics mode does not rewrite");
@@ -411,7 +416,8 @@ void testCrossBlockPad() {
 
   notdec::bin2llvm::NativeStackPadSlotOptions options;
   options.Rewrite = true;
-  auto summary = notdec::bin2llvm::runNativeStackPadSlot(module, options);
+  (void)notdec::bin2llvm::runNativeFramePointerFold(module);
+  auto summary = notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
 
   check(summary.PadPushesFound == 1, "cross-block pad push found");
   check(summary.PadPushesCrossBlock == 1, "pad push counted as cross-block");
@@ -461,7 +467,8 @@ void testSharedPadDefs() {
 
   notdec::bin2llvm::NativeStackPadSlotOptions options;
   options.Rewrite = true;
-  auto summary = notdec::bin2llvm::runNativeStackPadSlot(module, options);
+  (void)notdec::bin2llvm::runNativeFramePointerFold(module);
+  auto summary = notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
 
   check(summary.PadPushesFound == 2, "both shared pad pushes found");
   check(summary.PadPushesSharedDefs == 1, "shared pad defs counted");
@@ -497,7 +504,8 @@ void testSameRegisterPadPop() {
 
   notdec::bin2llvm::NativeStackPadSlotOptions options;
   options.Rewrite = true;
-  auto summary = notdec::bin2llvm::runNativeStackPadSlot(module, options);
+  (void)notdec::bin2llvm::runNativeFramePointerFold(module);
+  auto summary = notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
 
   check(summary.PadPushesRewritten == 1, "same-register pad push rewritten");
   check(summary.ReclaimLoadsRewritten == 2, "same-register pad pop rewritten");
@@ -537,7 +545,8 @@ void testRealSaveAtReusedAddress() {
 
   notdec::bin2llvm::NativeStackPadSlotOptions options;
   options.Rewrite = true;
-  auto summary = notdec::bin2llvm::runNativeStackPadSlot(module, options);
+  (void)notdec::bin2llvm::runNativeFramePointerFold(module);
+  auto summary = notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
 
   check(summary.PadPushesRewritten == 1, "pad push rewritten");
   check(summary.ReclaimLoadsRewritten == 2, "pad reclaims rewritten");
@@ -563,10 +572,10 @@ void testFramePointerCalleePad() {
 
   notdec::bin2llvm::NativeStackPadSlotOptions options;
   options.Rewrite = true;
-  auto summary = notdec::bin2llvm::runNativeStackPadSlot(module, options);
+  auto fold = notdec::bin2llvm::runNativeFramePointerFold(module);
+  auto summary = notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
 
-  check(summary.FramePointerLoadsFolded >= 1,
-        "frame pointer load was not folded");
+  check(fold.LoadsFolded >= 1, "frame pointer load was not folded");
   check(summary.PadPushesFound == 1, "frame pointer callee pad found");
   check(summary.PadPushesRewritten == 1, "frame pointer callee pad rewritten");
   check(summary.ReclaimLoadsRewritten == 2,
@@ -592,9 +601,10 @@ void testFramePointerFoldInStatisticsMode() {
 
   notdec::bin2llvm::NativeStackPadSlotOptions options;
   options.Rewrite = false;
-  auto summary = notdec::bin2llvm::runNativeStackPadSlot(module, options);
+  auto fold = notdec::bin2llvm::runNativeFramePointerFold(module);
+  auto summary = notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
 
-  check(summary.FramePointerLoadsFolded >= 1,
+  check(fold.LoadsFolded >= 1,
         "statistics mode still folds frame pointer loads");
   check(summary.PadPushesFound == 1, "statistics mode sees the pad");
   check(summary.PadPushesRewritten == 0, "statistics mode does not rewrite pad");
@@ -618,9 +628,42 @@ void testUnsupportedAbiSkipped() {
   abi.StackShift = 4;
   notdec::bin2llvm::attachNativeAbiMetadata(module, abi);
 
-  auto summary = notdec::bin2llvm::runNativeStackPadSlot(module);
+  auto summary = notdec::bin2llvm::runNativeStackPadSlotPhase(module);
   check(summary.SkippedUnsupportedAbi == 1, "i386 ABI is skipped");
   check(summary.FunctionsSeen == 0, "unsupported ABI does not scan functions");
+}
+
+// 合并后的 stop：pad 是 NativeStackFrameRewrite 的附属 phase。
+void testMergedFrameRewriteStage() {
+  llvm::LLVMContext context;
+  llvm::Module module("stack-frame-rewrite-merged", context);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *rbp = createRegisterGlobal(module, "RBP");
+  llvm::GlobalVariable *r10 = createRegisterGlobal(module, "R10");
+  llvm::GlobalVariable *r11 = createRegisterGlobal(module, "R11");
+  (void)createRegisterGlobal(module, "RDI");
+  attachAbi(module);
+  buildFramePointerCallee(module, rsp, rbp);
+  llvm::Function *caller = buildCaller(module, rsp, r10, r11, "fp_callee");
+
+  notdec::bin2llvm::NativeStackFrameRewriteOptions options;
+  options.RewritePadSlots = true;
+  auto summary = notdec::bin2llvm::runNativeStackFrameRewrite(module, options);
+
+  check(summary.FramePointerLoadsReplaced >= 1,
+        "merged stage folded frame pointer loads");
+  check(summary.PadSlots.PadPushesFound == 1,
+        "merged stage found the pad push");
+  check(summary.PadSlots.PadPushesRewritten == 1,
+        "merged stage rewrote the pad push");
+  check(countLoadsOf(*caller, r10) == 0,
+        "merged stage removed the pad register read");
+  check(countStoresTo(*caller, r10) == 0,
+        "merged stage removed the pad stack store");
+  check(module.getNamedMetadata("notdec.stack_frame.rewritten") != nullptr,
+        "merged stage marks the module as frame-rewritten");
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "merged stage module verifies");
 }
 
 } // namespace
@@ -637,6 +680,7 @@ int main() {
   testFramePointerCalleePad();
   testFramePointerFoldInStatisticsMode();
   testUnsupportedAbiSkipped();
+  testMergedFrameRewriteStage();
   if (Failures != 0) {
     std::cerr << Failures << " failure(s)\n";
     return 1;
