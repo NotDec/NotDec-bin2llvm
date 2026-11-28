@@ -14,7 +14,8 @@
    `/tmp/hexx-cur2/snap/000-stack-pad-slot-after.bc`。
 3. 全量跑（`--start-stage register-elimination`）：**4m07s**，产物 `/tmp/hexx-cur2/full.err`、`full.ll`。
 4. A/B 用的 summary-only 跑（`register-elimination` + `rewrite:false`，1m54s）：
-   `/tmp/hexx-cur2/re.err`、`re.ll`；另跑 `NOTDEC_TRACE_LIVENESS=R10`。
+   `re.err`/`re.ll` 与 `NOTDEC_TRACE_LIVENESS=R10` 的 trace 产物；**这些 rewrite:false
+   残留已按要求清理**，只保留 `full.err`/`full.ll` 与 `snap/` 快照链。
 
 **结论先行**：summary-only 的 `rewrite:false` 会跳过 vararg 恢复（见 §2），所以 vararg 保存区
 会漏进 `MayUseEntry`；汇报口径必须用**全量跑**。下面表格以全量跑为准，summary-only 只作对照。
