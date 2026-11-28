@@ -745,3 +745,58 @@ runNativeStackFrameRewrite:
   pad_pushes_rewritten=157`，与合并前一致。
 - `cli_signature_rewrite_ll_smoke` 的自定义 pipeline 不含该 stage，RE 静默 fallback；
   去掉 warning 后 stderr 保持为空。
+
+## 2026-11-28 变参 callee 一律跳过
+
+### 用户原始 prompt
+
+> 那就一律都跳过吧，当做一个vararg算了。当前是这么做的吗？
+
+### 现状
+
+不是。`computeCalleeStackInfo` 里虽然有
+
+```cpp
+if (function.isVarArg() || function.hasMetadata("notdec.vararg")) {
+  info.Variadic = true;
+  return info;
+}
+```
+
+但 pad stage 在 `NativeVarArgRewrite` 之前，lift 出来的内部函数类型是定参，
+`!notdec.vararg` 也还没挂，所以这个 guard 实际不生效，`skipped_variadic=0`。
+之前没出事只是因为 RSP-only 的 D 通常算成 0，`D % 16 != 8` 碰巧跳过。
+
+### 实现
+
+在 `computeCalleeStackInfo` 里加 pre-frame 检测
+`isPreFrameVarArg(function, addresses)`：
+
+1. **AL 测试**：`partial_read.i64.i8(@RAX, 0)`；
+2. **register save area**：`load @RDI..R9` 单用 -> store 到
+   `EntryStackPointer` 槽，按 `offset - 8*index` 分组，至少 2 个不同寄存器；
+3. **va_list 初始化**：同一段负偏移槽上相邻 i32 常量
+   `gp_offset = 8k (0..48)`、`fp_offset = 48 + 16m (>=48)`。
+
+判据是 `hasVaListPair && (hasSaveArea || hasAlTest)`。va_list 对是最强信号，
+避免把普通函数的 AL 测试或参数 spill 误判成变参。命中就
+`Variadic=true`，该 callee 的所有调用点在 `identifyCallsitePads` 里
+`++SkippedVariadicCallee` 后整体跳过。
+
+### 实测
+
+- 检出 **38** 个函数：`NativeVarArgRewrite` 检测到的 37 个内部变参全部命中，
+  另加 `FUN_2ec260`（其 pre-frame 形状满足，保守跳过；它不在 post-frame
+  rewrite 的 37 个里，可能是一个漏检的变参）。
+- `skipped_variadic=707`（37 个的 706 个调用点 + `FUN_2ec260` 的 1 个）。
+- `pad_slots=645`、`pad_pushes=157`、`pad_pushes_rewritten=157` 与检测前完全一致。
+- 带/不带检测器的 `stack-frame-rewrite` 输出 IR **byte-identical**，说明 hexx64
+  上这 707 个调用点本来就没有被错误改写；这次是补上语义保险。
+- `native_stack_pad_slot_test` 通过；`ctest -j8` 24/24。
+
+### 后续
+
+- 没有 va_list 对、但确实是变参的 callee 仍可能漏检；pad 侧还有
+  `SkippedIncompleteStackInputs` 作为第二道保险。
+- 如果以后要精确到 call site，还是需要 call 的实际参数列表 + ABI 分类；
+  当前选择是“检测到变参就整体跳过”。

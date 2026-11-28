@@ -2,6 +2,8 @@
 
 #include "core/NotDecMetadata.h"
 
+#include "notdec-bin2llvm/intrinsics/NativeRegisterPartialRead.h"
+
 #include "notdec-bin2llvm/abi/NativeAbi.h"
 #include "notdec-bin2llvm/passes/stack/NativeStackAddress.h"
 
@@ -199,6 +201,117 @@ bool hasFramePointerSetter(llvm::Function &function,
   return false;
 }
 
+// pre-frame 变参检测：AL 测试（partial_read.i64.i8(@RAX,0)）或
+// 连续保存 RDI..R9 的 register save area。pad stage 在 NativeVarArgRewrite
+// 之前，!notdec.vararg 还不存在，所以需要这个前置信号。
+int gpArgIndex(llvm::StringRef name) {
+  static const llvm::StringRef names[] = {"RDI", "RSI", "RDX",
+                                          "RCX", "R8",  "R9"};
+  for (int i = 0; i < 6; ++i) {
+    if (name == names[i]) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+llvm::Value *stripValueCasts(llvm::Value *value) {
+  while (auto *cast = llvm::dyn_cast<llvm::CastInst>(value)) {
+    value = cast->getOperand(0);
+  }
+  return value;
+}
+
+bool isPreFrameVarArg(llvm::Function &function,
+                      NativeStackAddressAnalysis &addresses) {
+  bool hasAlTest = false;
+  std::map<int64_t, std::set<int>> saveGroups;
+  for (llvm::Instruction &inst : llvm::instructions(function)) {
+    if (auto *call = llvm::dyn_cast<llvm::CallBase>(&inst)) {
+      std::optional<NativeRegisterPartialReadInfo> read =
+          parseNativeRegisterPartialRead(*call);
+      if (read && read->Global != nullptr &&
+          read->Global->getName() == "RAX" && read->ReadWidth == 8) {
+        hasAlTest = true;
+      }
+    }
+    auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst);
+    if (store == nullptr ||
+        !store->getValueOperand()->getType()->isIntegerTy(64)) {
+      continue;
+    }
+    auto *load = llvm::dyn_cast<llvm::LoadInst>(
+        stripValueCasts(store->getValueOperand()));
+    if (load == nullptr || !load->hasOneUse()) {
+      continue;
+    }
+    auto *global = llvm::dyn_cast<llvm::GlobalVariable>(
+        load->getPointerOperand()->stripPointerCasts());
+    if (global == nullptr) {
+      continue;
+    }
+    int index = gpArgIndex(global->getName());
+    if (index < 0) {
+      continue;
+    }
+    std::optional<NativeStackAddress> address =
+        addresses.addressForPointer(store->getPointerOperand());
+    if (!address || address->Kind != NativeStackAddressKind::EntryStackPointer) {
+      continue;
+    }
+    int64_t base = address->Offset - 8 * index;
+    if (base >= 0) {
+      continue;
+    }
+    saveGroups[base].insert(index);
+  }
+  bool hasSaveArea = false;
+  for (const auto &[base, indices] : saveGroups) {
+    (void)base;
+    if (indices.size() >= 2) {
+      hasSaveArea = true;
+      break;
+    }
+  }
+
+  // va_list 初始化：同一段槽上相邻的 i32 常量
+  //   gp_offset = 8k (0..48), fp_offset = 48 + 16m (>=48)
+  // 这是编译器 LowerVASTART 的固定形状，比 AL 测试更精确。
+  std::map<int64_t, uint64_t> i32Stores;
+  for (llvm::Instruction &inst : llvm::instructions(function)) {
+    auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst);
+    if (store == nullptr ||
+        !store->getValueOperand()->getType()->isIntegerTy(32)) {
+      continue;
+    }
+    auto *constant =
+        llvm::dyn_cast<llvm::ConstantInt>(store->getValueOperand());
+    if (constant == nullptr) {
+      continue;
+    }
+    std::optional<NativeStackAddress> address =
+        addresses.addressForPointer(store->getPointerOperand());
+    if (!address || address->Kind != NativeStackAddressKind::EntryStackPointer ||
+        address->Offset >= 0) {
+      continue;
+    }
+    i32Stores[address->Offset] = constant->getZExtValue();
+  }
+  bool hasVaListPair = false;
+  for (const auto &[offset, gp] : i32Stores) {
+    auto next = i32Stores.find(offset + 4);
+    if (next == i32Stores.end()) {
+      continue;
+    }
+    uint64_t fp = next->second;
+    if (gp <= 48 && gp % 8 == 0 && fp >= 48 && (fp - 48) % 16 == 0) {
+      hasVaListPair = true;
+      break;
+    }
+  }
+  return hasVaListPair && (hasSaveArea || hasAlTest);
+}
+
 // D = callee 实际会读的栈字节数（从 entry_sp + StackShift 起算）。
 // 用“读到的最高偏移 + size - StackShift”当下界：删掉没人读的 store 是无害的
 // （SP 效果保留），所以下界足够安全；变参和栈地址逃逸才是不安全的情况。
@@ -211,11 +324,12 @@ CalleeStackInfo computeCalleeStackInfo(llvm::Function &function,
   if (function.isDeclaration()) {
     return info;
   }
-  if (function.isVarArg() || function.hasMetadata("notdec.vararg")) {
+  NativeStackAddressAnalysis addresses(function, stackPointer, stackPointerName);
+  if (function.isVarArg() || function.hasMetadata("notdec.vararg") ||
+      isPreFrameVarArg(function, addresses)) {
     info.Variadic = true;
     return info;
   }
-  NativeStackAddressAnalysis addresses(function, stackPointer, stackPointerName);
   uint64_t extent = 0;
   bool sawStackInput = false;
   for (llvm::Instruction &inst : llvm::instructions(function)) {
