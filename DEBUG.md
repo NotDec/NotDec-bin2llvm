@@ -27,7 +27,7 @@ Native register liveness: R10 nodes=448 edges=1149 sources=3 sinks=93 pass_throu
 
 常用定位命令：
 
-- **看活跃性源头**：用 `register-elimination` 的 before 快照跑完整该 stage（默认配置，`"rewrite": true`），加 `--register-ssa-summary`。
+- **看活跃性源头**：用 `register-elimination` 的 before 快照跑完整该 stage（rewrite 恒开，不再有 summary-only 模式），加 `--register-ssa-summary`。
 - **追某个寄存器的逐边/逐块活跃性细节**：
   ```bash
   NOTDEC_TRACE_LIVENESS=R10 build/bin/notdec-native-llvm ... 2> trace.err

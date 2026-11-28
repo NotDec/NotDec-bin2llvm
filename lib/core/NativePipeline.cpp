@@ -307,7 +307,6 @@ bool runRegisterEliminationStage(const NativeStageConfig &Stage,
   (void)Error;
   NativeRegisterEliminationOptions Options;
   const NativeRegisterEliminationConfig &Config = Stage.RegisterElimination;
-  Options.EnableRewrite = Config.Rewrite;
   Options.EnableResidueRemoval = Config.ResidueRemoval;
   Options.EnablePostRewriteInstCombine = Config.PostRewriteInstCombine;
   Options.EnableVarArgRecovery = Config.VarArgRecovery;

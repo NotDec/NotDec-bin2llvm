@@ -16,7 +16,8 @@ class raw_ostream;
 namespace notdec::bin2llvm {
 
 struct NativeRegisterEliminationOptions {
-  bool EnableRewrite = true;
+  // rewrite 恒开：SSA 构建、签名重写与清理是同一个整体，不再提供“只分析不改写”
+  // 的模式（旧 rewrite:false 会静默跳过 vararg 恢复，活跃性报告口径会失真）。
   bool EnableResidueRemoval = true;
   // Signature rewrite can expose new dead register stores only after LLVM has
   // folded the now-local dataflow.  Keep this behind an option so

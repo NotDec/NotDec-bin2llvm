@@ -199,8 +199,7 @@ runNativeRegisterElimination(llvm::Module &module,
   // 参数 + 真正的变参，不再为 R8/R9 凑垃圾值）。语义与依据见
   // logs/20260919-01-native-vararg-recovery-plan.md。
   NativeVarArgRewriteOptions varArgOptions;
-  varArgOptions.RewriteVarArgs =
-      options.EnableVarArgRecovery && options.EnableRewrite;
+  varArgOptions.RewriteVarArgs = options.EnableVarArgRecovery;
   varArgOptions.AttachMetadata = options.EnableVarArgRecovery;
   NativeVarArgRewriteSummary varArgSummary =
       runNativeVarArgRewrite(module, varArgOptions);
@@ -208,21 +207,19 @@ runNativeRegisterElimination(llvm::Module &module,
     printNativeVarArgRewriteSummary(varArgSummary, llvm::errs());
   }
 
-  if (options.EnableRewrite) {
-    // caller-saved 值的 spill/reload：store V,[slot] ... call ... load [slot]
-    // 前向替换成 V。放在 summary 之前，让后续分析看到普通 SSA 值，而不是
-    // 调用后的寄存器读。
-    std::vector<llvm::GlobalVariable *> registerGlobals;
-    registerGlobals.reserve(units.size());
-    for (auto &[global, unit] : units) {
-      (void)unit;
-      registerGlobals.push_back(global);
-    }
-    NativeSpillReloadForwardSummary spillForward =
-        forwardNativeSpillReloads(module, abi.StackPointer, registerGlobals);
-    if (options.PrintSummary) {
-      printNativeSpillReloadForwardSummary(spillForward, llvm::errs());
-    }
+  // caller-saved 值的 spill/reload：store V,[slot] ... call ... load [slot]
+  // 前向替换成 V。放在 summary 之前，让后续分析看到普通 SSA 值，而不是
+  // 调用后的寄存器读。
+  std::vector<llvm::GlobalVariable *> registerGlobals;
+  registerGlobals.reserve(units.size());
+  for (auto &[global, unit] : units) {
+    (void)unit;
+    registerGlobals.push_back(global);
+  }
+  NativeSpillReloadForwardSummary spillForward =
+      forwardNativeSpillReloads(module, abi.StackPointer, registerGlobals);
+  if (options.PrintSummary) {
+    printNativeSpillReloadForwardSummary(spillForward, llvm::errs());
   }
 
   NativeRegisterSummaryOptions baseSummaryOptions;
@@ -310,32 +307,30 @@ runNativeRegisterElimination(llvm::Module &module,
   }
   inferIndirectCallInputs(baseRegisterSummary, signatureState.IndirectCallInputs);
   signatureState.Warnings = std::move(inferenceWarnings);
-  if (options.EnableRewrite) {
-    signatureState.Shapes = buildInitialSignatureShapes(
-        module, units, facts, abi, externalPrototypes,
-        options.AbiForAllFunctions, &options.ForcedExternalAbiFunctions,
-        &options.ForcedInternalAbiFunctions, &options.PinnedSignatures);
-    propagateTailCallStackParams(module, signatureState);
-    // 跳板识别要在 builder 之前做（builder 之后函数体已经不是 call+ret 形态）。
-    collectForwarderTargets(module, signatureState);
-    // 每个函数的调用约定标记（Arch2.md 第 13 节）：external = 参数/返回都按外部 ABI；
-    // internal = 接口可改，可以用自定义约定。审计和后续 pass 只读这个标记，不再重算。
-    if (options.AttachMetadata) {
-      for (llvm::Function &function : module) {
-        if (function.isIntrinsic()) {
-          continue;
-        }
-        AbiConvention convention =
-            abiConventionFor(function, options.AbiForAllFunctions,
-                             &options.ForcedExternalAbiFunctions,
-                             &options.ForcedInternalAbiFunctions);
-        llvm::Metadata *fields[] = {llvm::MDString::get(
-            module.getContext(),
-            convention == AbiConvention::External ? "conventions=external"
-                                                  : "conventions=internal")};
-        function.setMetadata("notdec.abi",
-                             llvm::MDNode::get(module.getContext(), fields));
+  signatureState.Shapes = buildInitialSignatureShapes(
+      module, units, facts, abi, externalPrototypes,
+      options.AbiForAllFunctions, &options.ForcedExternalAbiFunctions,
+      &options.ForcedInternalAbiFunctions, &options.PinnedSignatures);
+  propagateTailCallStackParams(module, signatureState);
+  // 跳板识别要在 builder 之前做（builder 之后函数体已经不是 call+ret 形态）。
+  collectForwarderTargets(module, signatureState);
+  // 每个函数的调用约定标记（Arch2.md 第 13 节）：external = 参数/返回都按外部 ABI；
+  // internal = 接口可改，可以用自定义约定。审计和后续 pass 只读这个标记，不再重算。
+  if (options.AttachMetadata) {
+    for (llvm::Function &function : module) {
+      if (function.isIntrinsic()) {
+        continue;
       }
+      AbiConvention convention =
+          abiConventionFor(function, options.AbiForAllFunctions,
+                           &options.ForcedExternalAbiFunctions,
+                           &options.ForcedInternalAbiFunctions);
+      llvm::Metadata *fields[] = {llvm::MDString::get(
+          module.getContext(),
+          convention == AbiConvention::External ? "conventions=external"
+                                                : "conventions=internal")};
+      function.setMetadata("notdec.abi",
+                           llvm::MDNode::get(module.getContext(), fields));
     }
   }
 
@@ -357,145 +352,143 @@ runNativeRegisterElimination(llvm::Module &module,
     addFunctionSummary(summary, fn);
     summary.Functions.push_back(std::move(fn));
   }
-  if (options.EnableRewrite) {
-    refineIndirectCallsiteParamShapes(signatureState);
-    refineInternalStackParamShapes(signatureState);
-    addLiveExternalReturns(module, signatureState, units, abi,
-                               externalPrototypes);
-    // 跳板（单 tail call + ret）的返回槽要落到目标声明上，否则跳板的 ret
-    // 只能拿到目标的调用后占位 → unknown。
-    propagateForwarderReturns(module, signatureState, units, summary);
-    markSignatureCallArgStores(signatureState, summary);
-    rewriteSignatureShapes(module, signatureState, units, abi, summary,
-                           options.UnprovenVarArgBareRead);
-    // 第一遍 builder 的 clobber 占位是在 shape 定稿前生成的；重写完成后
-    // 按最终 shape 统一解析一次，能解析的直接换成调用结果，不留给最终
-    // cleanup 落寄存器读。
-    {
-      uint64_t resolved = 0;
-      for (const ClobberPlaceholder &record :
-           signatureState.ClobberPlaceholders) {
-        auto *placeholder =
-            llvm::dyn_cast_or_null<llvm::CallInst>(record.Placeholder);
-        if (placeholder == nullptr || placeholder->getParent() == nullptr ||
-            placeholder->use_empty()) {
-          continue;
-        }
-        llvm::CallBase *producer = nullptr;
-        for (auto it = placeholder->getIterator();
-             it != placeholder->getParent()->begin();) {
-          --it;
-          auto *candidate = llvm::dyn_cast<llvm::CallBase>(&*it);
-          if (candidate == nullptr) {
-            continue;
-          }
-          llvm::Function *callee = candidate->getCalledFunction();
-          if (callee != nullptr &&
-              callee->getName().starts_with("notdec.")) {
-            continue;
-          }
-          producer = candidate;
-          break;
-        }
-        if (producer == nullptr || producer->getType()->isVoidTy()) {
-          continue;
-        }
-        const SignatureShape *shape = shapeForCall(signatureState, *producer);
-        if (shape == nullptr) {
-          continue;
-        }
-        RegisterRangeKey key{record.Global, record.BitOffset,
-                             record.BitWidth};
-        llvm::IRBuilder<> builder(placeholder);
-        llvm::Value *value =
-            extractReturnRange(builder, *shape, *producer, key);
-        if (value == nullptr || value->getType() != placeholder->getType()) {
-          continue;
-        }
-        placeholder->replaceAllUsesWith(value);
-        placeholder->eraseFromParent();
-        ++resolved;
+  refineIndirectCallsiteParamShapes(signatureState);
+  refineInternalStackParamShapes(signatureState);
+  addLiveExternalReturns(module, signatureState, units, abi,
+                             externalPrototypes);
+  // 跳板（单 tail call + ret）的返回槽要落到目标声明上，否则跳板的 ret
+  // 只能拿到目标的调用后占位 → unknown。
+  propagateForwarderReturns(module, signatureState, units, summary);
+  markSignatureCallArgStores(signatureState, summary);
+  rewriteSignatureShapes(module, signatureState, units, abi, summary,
+                         options.UnprovenVarArgBareRead);
+  // 第一遍 builder 的 clobber 占位是在 shape 定稿前生成的；重写完成后
+  // 按最终 shape 统一解析一次，能解析的直接换成调用结果，不留给最终
+  // cleanup 落寄存器读。
+  {
+    uint64_t resolved = 0;
+    for (const ClobberPlaceholder &record :
+         signatureState.ClobberPlaceholders) {
+      auto *placeholder =
+          llvm::dyn_cast_or_null<llvm::CallInst>(record.Placeholder);
+      if (placeholder == nullptr || placeholder->getParent() == nullptr ||
+          placeholder->use_empty()) {
+        continue;
       }
-      summary.ClobberPlaceholdersResolved = resolved;
+      llvm::CallBase *producer = nullptr;
+      for (auto it = placeholder->getIterator();
+           it != placeholder->getParent()->begin();) {
+        --it;
+        auto *candidate = llvm::dyn_cast<llvm::CallBase>(&*it);
+        if (candidate == nullptr) {
+          continue;
+        }
+        llvm::Function *callee = candidate->getCalledFunction();
+        if (callee != nullptr &&
+            callee->getName().starts_with("notdec.")) {
+          continue;
+        }
+        producer = candidate;
+        break;
+      }
+      if (producer == nullptr || producer->getType()->isVoidTy()) {
+        continue;
+      }
+      const SignatureShape *shape = shapeForCall(signatureState, *producer);
+      if (shape == nullptr) {
+        continue;
+      }
+      RegisterRangeKey key{record.Global, record.BitOffset,
+                           record.BitWidth};
+      llvm::IRBuilder<> builder(placeholder);
+      llvm::Value *value =
+          extractReturnRange(builder, *shape, *producer, key);
+      if (value == nullptr || value->getType() != placeholder->getType()) {
+        continue;
+      }
+      placeholder->replaceAllUsesWith(value);
+      placeholder->eraseFromParent();
+      ++resolved;
     }
-    // Stage 2：签名/SSA 都稳定之后，把"自己取变参"的手写菱形折成 va_arg。
-    (void)foldManualVaArgSequences(module);
-    eraseUnusedSummaryHelperDeclarations(module);
-    // 重写会用 takeName 替换函数对象（createReplacementFunction），按旧函数
-    // 指针组织的 facts 在清理遍查不到（rangeMayComeFromEntry 等走缺省回退）。
-    // summary 内部按函数名记录，重写后按名字重新解析一次，清理遍才能用上
-    // 分析结果（比如 MayBeEntry=false 的寄存器不允许入口读）。
-    std::map<llvm::Function *, FunctionSummaryFacts> cleanupFacts =
-        summaryFactsByFunction(registerSummary, module);
-    if (options.EnableResidueRemoval) {
-      constexpr unsigned maxPostRewriteCleanupIterations = 10;
-      for (unsigned iteration = 0; iteration < maxPostRewriteCleanupIterations;
-           ++iteration) {
-        bool instCombineChanged = false;
-        if (effectiveOptions.EnablePostRewriteInstCombine) {
-          instCombineChanged = runPostRewriteInstCombine(module);
-          // 第一轮之后 InstCombine/SimplifyCFG 一点没改 IR：这一轮清理面对的 IR 和
-          // 上一轮结束时完全相同，上一轮的"改写完再删死值"已经是同一个 IR 上的定点，
-          // 再跑一轮只是重复劳动。剩在 IR 里的死 store 不影响语义。
-          if (iteration > 0 && !instCombineChanged) {
-            break;
-          }
-        }
-
-        uint64_t deadStoresRemovedThisIteration = 0;
-        for (llvm::Function &function : module) {
-          if (function.isDeclaration()) {
-            continue;
-          }
-          NativeRegisterEliminationFunctionSummary cleanupFn;
-          FunctionBuilder cleanup(function, units, cleanupFacts, abi, options,
-                                  cleanupFn, signatureState);
-          cleanup.removeDeadStoresAfterSignatureRewrite(
-              /*collectReturns=*/iteration == 0);
-          deadStoresRemovedThisIteration += cleanupFn.DeadStoresRemoved;
-        }
-        summary.DeadStoresRemoved += deadStoresRemovedThisIteration;
-
-        if (!effectiveOptions.EnablePostRewriteInstCombine ||
-            deadStoresRemovedThisIteration == 0) {
+    summary.ClobberPlaceholdersResolved = resolved;
+  }
+  // Stage 2：签名/SSA 都稳定之后，把"自己取变参"的手写菱形折成 va_arg。
+  (void)foldManualVaArgSequences(module);
+  eraseUnusedSummaryHelperDeclarations(module);
+  // 重写会用 takeName 替换函数对象（createReplacementFunction），按旧函数
+  // 指针组织的 facts 在清理遍查不到（rangeMayComeFromEntry 等走缺省回退）。
+  // summary 内部按函数名记录，重写后按名字重新解析一次，清理遍才能用上
+  // 分析结果（比如 MayBeEntry=false 的寄存器不允许入口读）。
+  std::map<llvm::Function *, FunctionSummaryFacts> cleanupFacts =
+      summaryFactsByFunction(registerSummary, module);
+  if (options.EnableResidueRemoval) {
+    constexpr unsigned maxPostRewriteCleanupIterations = 10;
+    for (unsigned iteration = 0; iteration < maxPostRewriteCleanupIterations;
+         ++iteration) {
+      bool instCombineChanged = false;
+      if (effectiveOptions.EnablePostRewriteInstCombine) {
+        instCombineChanged = runPostRewriteInstCombine(module);
+        // 第一轮之后 InstCombine/SimplifyCFG 一点没改 IR：这一轮清理面对的 IR 和
+        // 上一轮结束时完全相同，上一轮的"改写完再删死值"已经是同一个 IR 上的定点，
+        // 再跑一轮只是重复劳动。剩在 IR 里的死 store 不影响语义。
+        if (iteration > 0 && !instCombineChanged) {
           break;
         }
       }
-      NativeStackFrameCleanupOptions cleanupOptions;
-      cleanupOptions.StackPointerRegister = stackPointerRegister;
-      cleanupOptions.Registers = effectiveOptions.IgnoredRegisters;
-      NativeStackFrameCleanupSummary cleanupSummary =
-          runNativeStackFrameCleanup(module, cleanupOptions);
-      summary.StackFrameAccessesRewritten += cleanupSummary.AccessesRewritten;
-      summary.StackFramePointerLoadsReplaced +=
-          cleanupSummary.FramePointerLoadsReplaced;
-      summary.StackFrameRegisterLoadsRemoved +=
-          cleanupSummary.RegisterLoadsRemoved;
-      summary.StackFrameRegisterStoresRemoved +=
-          cleanupSummary.RegisterStoresRemoved;
-      summary.StackFrameAllocaLoadsRemoved +=
-          cleanupSummary.StackAllocaLoadsRemoved;
-      summary.StackFrameAllocaStoresRemoved +=
-          cleanupSummary.StackAllocaStoresRemoved;
-      summary.StackFrameAllocasRemoved += cleanupSummary.StackAllocasRemoved;
-      NativeStackCanaryCleanupSummary lateCanarySummary =
-          runNativeStackCanaryCleanup(module);
-      summary.StackCanaryChecksRemoved += lateCanarySummary.CanaryChecksRemoved;
-      summary.StackCanaryFailBlocksRemoved +=
-          lateCanarySummary.FailBlocksRemoved;
-      summary.StackCanaryFailFunctionsRemoved +=
-          lateCanarySummary.FailFunctionsRemoved;
-      eraseDeadSummaryCallValueHelpers(module);
-      summary.DeadLoadsRemoved += eraseDeadSummarySSAEntryReads(module);
-      eraseUnusedSummaryHelperDeclarations(module);
+
+      uint64_t deadStoresRemovedThisIteration = 0;
+      for (llvm::Function &function : module) {
+        if (function.isDeclaration()) {
+          continue;
+        }
+        NativeRegisterEliminationFunctionSummary cleanupFn;
+        FunctionBuilder cleanup(function, units, cleanupFacts, abi, options,
+                                cleanupFn, signatureState);
+        cleanup.removeDeadStoresAfterSignatureRewrite(
+            /*collectReturns=*/iteration == 0);
+        deadStoresRemovedThisIteration += cleanupFn.DeadStoresRemoved;
+      }
+      summary.DeadStoresRemoved += deadStoresRemovedThisIteration;
+
+      if (!effectiveOptions.EnablePostRewriteInstCombine ||
+          deadStoresRemovedThisIteration == 0) {
+        break;
+      }
     }
-    // Signature rewrite and late stack cleanup can remove the final real use of
-    // a summary call-value helper.  Do one unconditional sweep before emitting
-    // warnings/output so dead clobber helpers do not leak into final IR when no
-    // residue cleanup iteration was needed for them.
+    NativeStackFrameCleanupOptions cleanupOptions;
+    cleanupOptions.StackPointerRegister = stackPointerRegister;
+    cleanupOptions.Registers = effectiveOptions.IgnoredRegisters;
+    NativeStackFrameCleanupSummary cleanupSummary =
+        runNativeStackFrameCleanup(module, cleanupOptions);
+    summary.StackFrameAccessesRewritten += cleanupSummary.AccessesRewritten;
+    summary.StackFramePointerLoadsReplaced +=
+        cleanupSummary.FramePointerLoadsReplaced;
+    summary.StackFrameRegisterLoadsRemoved +=
+        cleanupSummary.RegisterLoadsRemoved;
+    summary.StackFrameRegisterStoresRemoved +=
+        cleanupSummary.RegisterStoresRemoved;
+    summary.StackFrameAllocaLoadsRemoved +=
+        cleanupSummary.StackAllocaLoadsRemoved;
+    summary.StackFrameAllocaStoresRemoved +=
+        cleanupSummary.StackAllocaStoresRemoved;
+    summary.StackFrameAllocasRemoved += cleanupSummary.StackAllocasRemoved;
+    NativeStackCanaryCleanupSummary lateCanarySummary =
+        runNativeStackCanaryCleanup(module);
+    summary.StackCanaryChecksRemoved += lateCanarySummary.CanaryChecksRemoved;
+    summary.StackCanaryFailBlocksRemoved +=
+        lateCanarySummary.FailBlocksRemoved;
+    summary.StackCanaryFailFunctionsRemoved +=
+        lateCanarySummary.FailFunctionsRemoved;
     eraseDeadSummaryCallValueHelpers(module);
+    summary.DeadLoadsRemoved += eraseDeadSummarySSAEntryReads(module);
     eraseUnusedSummaryHelperDeclarations(module);
   }
+  // Signature rewrite and late stack cleanup can remove the final real use of
+  // a summary call-value helper.  Do one unconditional sweep before emitting
+  // warnings/output so dead clobber helpers do not leak into final IR when no
+  // residue cleanup iteration was needed for them.
+  eraseDeadSummaryCallValueHelpers(module);
+  eraseUnusedSummaryHelperDeclarations(module);
   // 位段读取的源如果被下毒，`notdec.reg.extract.iFULL.iW(poison, off)` 会在
   // post-rewrite peephole 里被折成 poison，再顺着 select/phi 流到 ret/br/store。
   // 这里统一换成带归因的 unknown：表示层兜底，代价是这些位段变成未知值。

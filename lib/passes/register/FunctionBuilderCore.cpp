@@ -8,38 +8,36 @@ void FunctionBuilder::run() {
     Summary.FunctionName = Function.getName().str();
     collectAccesses();
     planRegisterRanges();
-    if (Options.EnableRewrite) {
-      rewritePartialReads();
-      foldDuplicatePartialReadXors();
-      rewriteLoads();
-      addIndirectCallsiteShapes(SignatureState, Units, Abi);
-      collectSignatureCallArgs(/*stackSlotsOnly=*/false);
-      // 第一遍只读退出点前 ABI 输出槽位生成"调用后被读"证据
-      // （RangeReturnHelpers），供 addLiveExternalReturns 给未知外部
-      // 补返回槽（sqrtl 的 ST0 就靠它）；不记录返回绑定、不改 ret。
-      // 但返回槽值本身仍是 partial-bits 的 observer，会记录到
-      // ReturnObservationValues，不能被延迟绑定一起丢掉。
-      // 真正的返回绑定在重写后的清理遍收集：第一遍时 callee 返回槽可能
-      // 还没补全，且链上占位跨函数重写存活不了。
-      collectFunctionReturnValues(/*recordBinding=*/false);
-      rewritePartialWrites();
-      finalizePendingPhis();
-      // Stack addresses can depend on loop-carried RSP/RBP range phis.  Bind
-      // stack arguments only after those phis have reached their final value.
-      collectSignatureCallArgs(/*stackSlotsOnly=*/true);
-      if (Options.EnableResidueRemoval) {
-        removeDeadStoresByLiveness();
-        // Keep replaced reads/xors/loads physically alive until every range
-        // read and call binding is done.  They stay as Replacement keys while
-        // the builder is active; deleting them earlier can leave stale keys if
-        // LLVM later reuses the same address for a new helper.
-        removeDeadPartialReads();
-        removeDeadFoldedZeroXors();
-        removeDeadReplacedLoads();
-        removeDeadEntryReads();
-      }
-      eraseDeadPhis();
+    rewritePartialReads();
+    foldDuplicatePartialReadXors();
+    rewriteLoads();
+    addIndirectCallsiteShapes(SignatureState, Units, Abi);
+    collectSignatureCallArgs(/*stackSlotsOnly=*/false);
+    // 第一遍只读退出点前 ABI 输出槽位生成"调用后被读"证据
+    // （RangeReturnHelpers），供 addLiveExternalReturns 给未知外部
+    // 补返回槽（sqrtl 的 ST0 就靠它）；不记录返回绑定、不改 ret。
+    // 但返回槽值本身仍是 partial-bits 的 observer，会记录到
+    // ReturnObservationValues，不能被延迟绑定一起丢掉。
+    // 真正的返回绑定在重写后的清理遍收集：第一遍时 callee 返回槽可能
+    // 还没补全，且链上占位跨函数重写存活不了。
+    collectFunctionReturnValues(/*recordBinding=*/false);
+    rewritePartialWrites();
+    finalizePendingPhis();
+    // Stack addresses can depend on loop-carried RSP/RBP range phis.  Bind
+    // stack arguments only after those phis have reached their final value.
+    collectSignatureCallArgs(/*stackSlotsOnly=*/true);
+    if (Options.EnableResidueRemoval) {
+      removeDeadStoresByLiveness();
+      // Keep replaced reads/xors/loads physically alive until every range
+      // read and call binding is done.  They stay as Replacement keys while
+      // the builder is active; deleting them earlier can leave stale keys if
+      // LLVM later reuses the same address for a new helper.
+      removeDeadPartialReads();
+      removeDeadFoldedZeroXors();
+      removeDeadReplacedLoads();
+      removeDeadEntryReads();
     }
+    eraseDeadPhis();
     if (Options.AttachMetadata) {
       attachMetadata();
     }

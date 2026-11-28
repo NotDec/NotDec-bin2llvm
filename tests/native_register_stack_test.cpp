@@ -2028,12 +2028,14 @@ bool testPlannerSplitsZmmForFloatAbiSlot() {
   builder.CreateRetVoid();
 
   notdec::bin2llvm::NativeRegisterEliminationOptions options;
-  options.EnableRewrite = false;
   auto summary = notdec::bin2llvm::runNativeRegisterElimination(module, options);
+  // rewrite 恒开：签名重写会用同名新函数替换旧函数对象，按名字重新取。
+  llvm::Function *rewritten = module.getFunction("planner_zmm_abi_slot");
   return expect(summary.RangeSegmentsPlanned >= 2,
                 "float ABI slot did not split backing ZMM range") &&
-         expect(summarySsaMetadataUInt(*function, "range_segments_planned") >=
-                    2,
+         expect(rewritten != nullptr &&
+                    summarySsaMetadataUInt(*rewritten, "range_segments_planned") >=
+                        2,
                 "float ABI slot split was not exposed in metadata") &&
          verifyOk(module, "module failed verifier after zmm planner test");
 }
@@ -2078,11 +2080,15 @@ bool testPlannerSplitsRegisterForLiveMask() {
   builder.CreateRetVoid();
 
   notdec::bin2llvm::NativeRegisterEliminationOptions options;
-  options.EnableRewrite = false;
   auto summary = notdec::bin2llvm::runNativeRegisterElimination(module, options);
+  // rewrite 恒开：签名重写会用同名新函数替换旧函数对象，按名字重新取。
+  llvm::Function *rewrittenCallee =
+      module.getFunction("planner_live_mask_callee");
   return expect(summary.RangeSegmentsPlanned >= 2,
                 "bits mask did not split RAX range") &&
-         expect(summarySsaMetadataUInt(*callee, "range_segments_planned") >= 2,
+         expect(rewrittenCallee != nullptr &&
+                    summarySsaMetadataUInt(*rewrittenCallee,
+                                           "range_segments_planned") >= 2,
                 "bits mask split was not exposed in callee metadata") &&
          verifyOk(module, "module failed verifier after live-mask planner test");
 }
