@@ -6,8 +6,9 @@
 
 当前时间非常紧迫，需要快速迭代。必须时刻使用DEBUG.md §2.1.1里面的快照机制。而且，如果仅修改某个pass，可以使用DEBUG.md §2.1.2里面描述的机制只跑具体的Pass。
 
-认真阅读Arch2.md，深入理解代码架构。
-第二个worktree在 /sn640/NotDec-bin2llvm2，使用前需要让它追上main分支的最新commit的状态，再进行开发。
+在做核心算法的问题分析和改动前，必须认真阅读Arch2.md，结合代码深入理解架构。
+
+如果提及要使用第二个worktree并行开发时，第二个worktree在 /sn640/NotDec-bin2llvm2，使用前需要让它追上main分支的最新commit的状态，再进行开发。
 
 ### 术语
 
