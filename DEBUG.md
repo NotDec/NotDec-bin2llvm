@@ -27,11 +27,7 @@ Native register liveness: R10 nodes=448 edges=1149 sources=3 sinks=93 pass_throu
 
 常用定位命令：
 
-- **只跑 summary 看活跃性源头**（在快照上给 `register-elimination` 配 `"rewrite": false`，跳过重写阶段，hexx64 从 ~230 s 降到 ~113 s）：
-  ```json
-  {"schema_version": 1,
-   "pipeline": [{"stage": "register-elimination", "options": {"rewrite": false}}]}
-  ```
+- **看活跃性源头**：用 `register-elimination` 的 before 快照跑完整该 stage（默认配置，`"rewrite": true`），加 `--register-ssa-summary`。
 - **追某个寄存器的逐边/逐块活跃性细节**：
   ```bash
   NOTDEC_TRACE_LIVENESS=R10 build/bin/notdec-native-llvm ... 2> trace.err
