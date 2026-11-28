@@ -336,6 +336,15 @@ void Analyzer::runTopDownLiveness() {
               Options.IgnoredRegisters.count(global->getName().str()) != 0) {
             continue;
           }
+          // 向量寄存器不参与 carrier-first：512/128 位整块转发会让每个调用点
+          // 都带巨大的向量返回槽，实测 hexx64 sound 模式 unknown 86,940、
+          // 寄存器读 142,221（2026-11-28）。scalar 载体（GPR + 标志位）已经
+          // 覆盖 Sound 模式要保证的“值来源不丢”，向量继续走按活跃性建槽。
+          auto unitIt = Units.find(global);
+          if (unitIt != Units.end() &&
+              registerBitWidth(unitIt->second) > 64) {
+            continue;
+          }
           addLive(Liveness[function].LiveOut, global, cell.MayBeDefined);
         }
       }

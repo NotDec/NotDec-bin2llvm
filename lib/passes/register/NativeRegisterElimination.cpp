@@ -198,6 +198,11 @@ runNativeRegisterElimination(llvm::Module &module,
   // llvm.va_start，并挂 !notdec.vararg 让签名推断带 ...（这样调用点只传固定
   // 参数 + 真正的变参，不再为 R8/R9 凑垃圾值）。语义与依据见
   // logs/20260919-01-native-vararg-recovery-plan.md。
+  // sound 模式：给 interface-pruning 留一个模块级标记（见 runInterfacePruningStage）。
+  if (options.Sound) {
+    module.getOrInsertNamedMetadata("notdec.sound");
+  }
+
   NativeVarArgRewriteOptions varArgOptions;
   varArgOptions.RewriteVarArgs = options.EnableVarArgRecovery;
   varArgOptions.AttachMetadata = options.EnableVarArgRecovery;
@@ -228,6 +233,10 @@ runNativeRegisterElimination(llvm::Module &module,
   baseSummaryOptions.IgnoredRegisters = effectiveOptions.IgnoredRegisters;
   baseSummaryOptions.ExternalCallShapes =
       buildExternalCallShapes(module, units, abi, externalPrototypes);
+  // 未知外部函数仍按调用点证据推断（NoInputs + inferExternalCallShapes）。
+  // sound 模式不用 AbiInputs：那会把每个未知外部调用都当成“读全部 ABI 输入”
+  // （含 8 个向量参数寄存器），hexx64 实测 ZMM 的 call_effect_mixed unknown
+  // 86,254 条、IR 228 MB，不是“载体不丢”而是换了另一种爆法。
   baseSummaryOptions.UnknownExternalInputPolicy =
       NativeRegisterUnknownExternalInputPolicy::NoInputs;
   baseSummaryOptions.RunTopDownLiveness = false;
@@ -284,7 +293,8 @@ runNativeRegisterElimination(llvm::Module &module,
   finalSummaryOptions.ExternalCallsiteShapes = externalCallsiteShapes;
   finalSummaryOptions.CollectExternalCallsiteEvidence = false;
   finalSummaryOptions.ExternalEvidenceSlots.clear();
-  finalSummaryOptions.InitializeAllWrittenLive = false;
+  // carrier-first（sound）：所有 MayBeDefined 位先当 LiveOut，接口只多不少。
+  finalSummaryOptions.InitializeAllWrittenLive = options.Sound;
   NativeRegisterSummary registerSummary =
       runNativeRegisterSummary(module, finalSummaryOptions);
   std::map<llvm::Function *, FunctionSummaryFacts> facts =
@@ -310,7 +320,8 @@ runNativeRegisterElimination(llvm::Module &module,
   signatureState.Shapes = buildInitialSignatureShapes(
       module, units, facts, abi, externalPrototypes,
       options.AbiForAllFunctions, &options.ForcedExternalAbiFunctions,
-      &options.ForcedInternalAbiFunctions, &options.PinnedSignatures);
+      &options.ForcedInternalAbiFunctions, &options.PinnedSignatures,
+      options.Sound);
   propagateTailCallStackParams(module, signatureState);
   // 跳板识别要在 builder 之前做（builder 之后函数体已经不是 call+ret 形态）。
   collectForwarderTargets(module, signatureState);

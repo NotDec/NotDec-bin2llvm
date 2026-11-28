@@ -1429,7 +1429,8 @@ std::map<llvm::Function *, SignatureShape> buildInitialSignatureShapes(
     const AbiFacts &abi, const NativeExternalPrototypeMap &prototypes,
     bool abiForAllFunctions, const std::set<std::string> *forcedExternal,
     const std::set<std::string> *forcedInternal,
-    const std::map<std::string, NativeSignaturePin> *pinnedSignatures) {
+    const std::map<std::string, NativeSignaturePin> *pinnedSignatures,
+    bool allowMidRegisterParams) {
   std::map<llvm::Function *, SignatureShape> shapes;
   for (llvm::Function &function : module) {
     // 内置 intrinsic（notdec.register.* 命名空间 + 历史前缀）不参与签名重写，
@@ -1452,7 +1453,8 @@ std::map<llvm::Function *, SignatureShape> buildInitialSignatureShapes(
             : shapeForInternalFunction(
                   function, units, summaryFacts, abi,
                   abiConventionFor(function, abiForAllFunctions,
-                                   forcedExternal, forcedInternal));
+                                   forcedExternal, forcedInternal),
+                  allowMidRegisterParams);
     if (pinnedSignatures != nullptr) {
       auto pinnedIt = pinnedSignatures->find(function.getName().str());
       if (pinnedIt != pinnedSignatures->end()) {

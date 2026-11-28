@@ -307,6 +307,7 @@ bool runRegisterEliminationStage(const NativeStageConfig &Stage,
   (void)Error;
   NativeRegisterEliminationOptions Options;
   const NativeRegisterEliminationConfig &Config = Stage.RegisterElimination;
+  Options.Sound = Config.Sound;
   Options.EnableResidueRemoval = Config.ResidueRemoval;
   Options.EnablePostRewriteInstCombine = Config.PostRewriteInstCombine;
   Options.EnableVarArgRecovery = Config.VarArgRecovery;
@@ -425,6 +426,13 @@ bool runInterfacePruningStage(const NativeStageConfig &Stage,
   (void)Error;
   const NativeInterfacePruningConfig &Config = Stage.InterfacePruning;
   if (!Config.Enable) {
+    return true;
+  }
+  // sound 模式（register-elimination 写的模块标记）：保留全部通道，不裁剪。
+  if (Context.Module.getNamedMetadata("notdec.sound") != nullptr) {
+    if (Config.Report) {
+      llvm::errs() << "interface pruning: skipped (sound mode)\n";
+    }
     return true;
   }
   NativeInterfacePruningOptions Options;

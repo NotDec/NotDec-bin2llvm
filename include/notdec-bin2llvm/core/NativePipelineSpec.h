@@ -107,6 +107,7 @@ struct NativeInstCombineOptions {
 };
 
 struct NativeRegisterEliminationConfig {
+  bool Sound = false;
   bool ResidueRemoval = true;
   bool PostRewriteInstCombine = true;
   bool VarArgRecovery = true;

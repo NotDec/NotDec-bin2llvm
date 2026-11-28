@@ -468,7 +468,7 @@ SignatureShape shapeForInternalFunction(
     llvm::Function &function,
     const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
     const std::map<llvm::Function *, FunctionSummaryFacts> &summaryFacts,
-    const AbiFacts &abi, AbiConvention own) {
+    const AbiFacts &abi, AbiConvention own, bool allowMidRegisterParams) {
   SignatureShape shape;
   auto factsIt = summaryFacts.find(&function);
   if (factsIt == summaryFacts.end()) {
@@ -573,8 +573,10 @@ SignatureShape shapeForInternalFunction(
     // 不建形参：调用点不再要这几位；函数体内那一次入口读退化成寄存器读（partial_read，
     // 保留寄存器/位/位置），不再落成 notdec.unknown —— 一个寄存器读通常比每个调用点
     // 各一个 unknown 划算，而且后续还能把它提成形参/实参。
-    if (paramMask.getBitWidth() != 0 && !paramMask.isZero() &&
-        paramMask.countr_zero() != 0) {
+    // sound 模式例外：中段位段也建形参（可能是一条窄 range 槽，掩码有洞时
+    // 退回整寄存器槽）。默认模式的取舍见上面的注释。
+    if (!allowMidRegisterParams && paramMask.getBitWidth() != 0 &&
+        !paramMask.isZero() && paramMask.countr_zero() != 0) {
       return;
     }
     if (floatSlot != nullptr) {

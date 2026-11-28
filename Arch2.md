@@ -2,12 +2,12 @@
 
 ## 两遍自底向上分析
 
-首先在 CallGraph SCC 上自底向上分析，收集每个寄存器按位的三类事实（与调用者无关）：
+两遍分析，第一遍只做自底向上，第二遍再做自底向上和自顶向下的完整版。第一遍结束后根据分析结果给出未知外部函数的初始签名。首先在 CallGraph SCC 上自底向上分析，收集每个寄存器按位的三类事实（与调用者无关）：
 
-1. **MayUseEntry**：入口值在被覆盖前被读过（参数候选）。入口值被读过说明很可能存在参数；反之即使原本有参数，函数内完全不用，也等价于无此参数。
+1. **MayUseEntry**：针对参数寄存器，分析寄存器是否在被写入前读过，即来自函数开头之前就准备好的上下文（参数候选）。入口值被读过说明很可能存在参数；反之即使原本有参数，函数内完全不用，也等价于无此参数。
    - 特殊情况：参数在原位置直接透传给其他函数，中间没有任何显式读写。
-2. **MayBeDefined**：出口处可能已被本函数（或内部调用）改写过。对调用者而言，被改写过的位不能再假定保留原值（callee-saved 寄存器通过保存槽识别单独处理）。
-3. **MayBeEntry**：出口处可能仍是入口值。若为 false，说明该位在调用后一定不再是原值。
+2. **MayBeDefined**：针对性识别出当前函数透传，不会改动的寄存器（识别出可能被改动的，剩下的就是一定不会动的）。表示出口处可能已被本函数（或内部调用）改写过。对调用者而言，被改写过的位不能再假定保留原值（callee-saved 寄存器通过保存槽识别单独处理）。
+3. **MayBeEntry**：出口处可能仍是入口值。若为 false，说明该位在调用后一定不再是原值。识别出那些为false的，一定被改写的值。
 
 外部导入函数严格按**调用约定（ABI）**建模被改动与被保留的寄存器：
 
@@ -222,40 +222,65 @@ ELF 机器码
 - 外部 libm `long double` 原型（`sqrtl`/`round`）、`complex long double` 返回及多 `long double` 结构体返回押后。
 - 栈参数绑定（将调用前压栈参数还原为 call 实参）仍在持续收口。
 
-## 10. 寄存器接口：按 LiveOut 建返回槽，入口形参按共享成本保留，后置按真 sink 裁剪
+## 10. 接口的两种模式：默认模式与 sound 模式
 
-早期想法是"接口激进：先把 clobber 都建成返回槽/入口形参，再单独 pass 裁剪"。
-2026-11-25 的实测否定了这个方向：
+2026-11-25 的实测否定了早期"接口激进、事后裁剪"的方向：全量 `MayBeDefined` seed 会把返回
+struct 撑大，aggregate 整块转发让使用闭包把接口图连成大分量（hexx64 寄存器读 5,737 → 23,689）；
+"从 clone 里发现残读再注入入口形参"没有 feed 检查（5,719 → 22,057）；事后把已有形参 demote
+也是负优化（5,719 → 7,449）。所以接口分两种模式：**默认模式**按活跃性建通道、后置裁剪；
+**sound 模式**（`register-elimination.options.sound = true`，默认关）保留保守载体，只作论文对照。
 
-- 全量 `MayBeDefined` seed 会把返回 struct 撑大，aggregate 整块转发让 useful 分析
-  把接口图连成大分量；hexx64 寄存器读 5,737 → 23,689。
-- 从 clone 里"发现残读再注入入口形参"没有 feed 检查；hexx64 5,719 → 22,057，
-  unknown 21 → 6,165，fortune 回归失败。
-- 事后把已有形参 demote 成 callee 内部读也是负优化：调用点的入口读通常被多个
-  调用点共享，demote 新增 callee 读却删不掉共享读；hexx64 5,719 → 7,449。
+### 10.1 默认模式（`sound=false`）
 
-因此当前规则是：
+1. **返回槽按活跃性建**：只建 `LiveOut ∩ MayBeDefined`；`MayBeDefined=0` 的位由 caller
+   保留 pre-call 值，不建返回槽。混合位（`MayBeDefined=1 && MayBeEntry=1`）的入口值由
+   `ReturnEntryMask = LiveOut ∩ MayBeEntry ∩ MayBeDefined` 并进入口形参。
+2. **入口形参按 `MayUseEntry | ReturnEntryMask` 建，不做无来源的扩张**；**中段位段
+   （mask 不从 bit 0 开始）不建形参**：这类读是"部分重读局部写过的值 + 死 scratch 位"，
+   窄形参（`i24 R9.arg`）会逼所有调用点凑那几位；函数体内保留一次寄存器读
+   （`range_entry`，保留寄存器/位/位置），后续还能提成形参/实参。
+3. **调用点只管自己真正要的位**：`applyCallLiveness` 把 callee 的 `MayUseEntry` 与
+   `ReturnEntryMask ∩ live` 加回调用点的 live，跨函数活跃性因此是双向 worklist 定点。
+4. **interface-pruning 只裁发明通道**：sink 只认 ABI 输出槽、ABI 实参、逃逸内存 store、
+   branch/switch、resume；address-taken 整块保守；一次全局使用闭包决定签名、一次函数体重建。
+5. **边界保持寄存器读**：unknown external / indirect 调用后的非 ABI post-state 是信息缺失
+   边界，宁可留寄存器读也不落 `notdec.unknown`（值优先级：接口值 > 寄存器读 > unknown）。
+6. **未知外部参数仍按调用点证据推断**（`Local` 前缀 + vararg 尾参），不用"假设读全部 ABI
+   输入"的保守策略——后者会把 8 个向量参数寄存器也当成输入，hexx64 实测 ZMM 的
+   `call_effect_mixed` unknown 86,254 条、IR 228 MB。
 
-1. **返回槽按活跃性建**：只建 `LiveOut ∩ MayBeDefined`；`MayBeDefined=0`
-   用 caller 的 pre-call 值；`MayBeDefined=1 && MayBeEntry=1` 的透传位并入入口
-   形参。不建"所有写过的位"的返回槽。
-2. **入口形参按 `MayUseEntry` 建，不做无来源的扩张**：形参的价值在于让 caller
-   算一次、多个调用点共享；没有真实来源时 callee 自己读寄存器是等价的，甚至
-   更好（不会把 unknown 摊到每个调用点）。selective entry-param 已回退。
-3. **interface-pruning 只裁发明通道**：
-   - sink 只认 ABI 输出槽（外部可见定义）、ABI 实参、逃逸内存 store、
-     branch/switch、resume；外部可见定义的发明返回字段不是 sink；
-   - address-taken 仍保守整块当 sink（间接 callee 不可解析）；
-   - 一次全局 使用闭包决定每个函数的新签名，按闭包做一次函数体重建
-     （body rebuild）、批量替换旧函数；不再有 scalarize / 多轮 apply。
-4. **边界保持寄存器读**：unknown external/indirect 调用后的非 ABI post-state
-   是信息缺失边界。剩余读的大头是调用前的窄寄存器读（caller 为 callee 形参
-   准备的 clobber 状态），不是接口裁剪能消除的。
-5. 效果（hexx64，函数体重建）：local 6,495 → 4,154，boundary 577 → 555，
-   unknown calls 22 → 21，verify ok，ctest 22/23（既有 stack 失败），
-   fortune x86_64/i386 通过。字段级 channel 重写经测量收益 <0.5%
-   （返回 struct 的 call 里只有 0.3–0.5% 有整块用户），不做。
+效果（hexx64，2026-11-28，`--start-stage register-elimination` 全量）：13,601 个形参、
+5,652 个返回字段（最大 11 参 / 8 返回字段）；寄存器读 2,407 local + 337 boundary；
+`notdec.unknown` 23；IR 54 MB；250 s。
 
-设计记录与失败实验见
-`logs/20261126-03-native-interface-materialization-plan.md` 和
-`logs/20261124-02-native-register-interface-review.md`。
+### 10.2 sound 模式（`sound=true`，论文对照）
+
+目标：不拒绝载体、不裁剪通道，接口只多不少；用接口规模换"值来源显式"。
+
+1. **中段位段也建形参**：去掉"`paramMask` 必须从 bit 0 开始"的限制；能收成单段 range 的
+   用 `iN@offset`，掩码有洞退回整寄存器槽。
+2. **carrier-first**：内部函数所有 `MayBeDefined` 的 **scalar** 位先当 `LiveOut`
+   （`InitializeAllWrittenLive`），返回槽/入口形参只多不少。>64 位的向量寄存器例外：
+   512 位整块转发会把每个调用点撑成巨大向量槽（实测 8.6 万条 ZMM unknown、IR 228 MB）。
+3. **不裁剪**：写模块标记 `!notdec.sound`，interface-pruning 见到直接跳过。
+4. 未知外部参数仍按调用点证据推断（同默认模式）。
+
+效果（同条件）：14,151 个形参、**47,871 个返回字段**（最大 15）、寄存器读
+**40,123 local + 9,081 boundary**、`notdec.unknown` **30**、IR **115 MB**、214 s。
+R9 的活跃性图从默认模式的 `nodes=1245 sources=10 pass_through=1000` 变成
+`nodes=3904 sources=3020 pass_through=68`：透传链被显式形参"摊开"，代价是接口和 IR。
+
+结论：sound 模式是接口规模的**上界参考**，不是更好的产物；默认模式的启发式正是把它
+收回来的部分。两者共用同一套事实/活跃性框架，差异只在"物化规则"。
+
+### 10.3 已知问题与下一步（默认模式的 blast radius）
+
+- **传播大于物化**：中段位段被形状侧拒绝建形参，但 `applyCallLiveness` 仍把它当作
+  callee 的入口需要传播给调用点，一个中段读会沿调用图放大整条链（hexx64 的 R9[8:32]）。
+- 试过在 `applyCallLiveness` 里同步拒绝（`AllowMidRegisterParams=false` 时跳过
+  `countr_zero != 0` 的 `entryNeeds`）：本地寄存器读 2,407 → 2,289（-118），但调用点的
+  返回侧载体随之收窄，`call_effect_mixed` unknown 23 → 98。按"接口值 > 寄存器读 >
+  unknown"这是负优化，已回退。
+- 正确方向：把 **`MayUseEntry`（入口侧需要）** 与 **`ReturnEntryMask`（返回侧载体）**
+  两条传播拆开——只掐"callee 自己要读入口值"那一半，保留"caller 还要用返回槽"那一半；
+  同时让 `LivenessOriginReports` 按这两类分别归因（现在都记成 `local_read`）。

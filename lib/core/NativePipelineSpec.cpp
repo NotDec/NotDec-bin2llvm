@@ -380,7 +380,7 @@ bool parseRegisterEliminationOptions(const Object &Options, StringRef Path,
                                      NativeStageConfig &Stage,
                                      std::string &Error) {
   if (!checkKeys(Options,
-                 {"residue_removal", "post_rewrite_instcombine",
+                 {"sound", "residue_removal", "post_rewrite_instcombine",
                   "vararg_recovery", "narrow_partial_accesses",
                   "narrow_partial_write_values", "narrow_declared_write_width",
                   "collapse_zero_extension", "unproven_vararg_bare_read",
@@ -393,7 +393,8 @@ bool parseRegisterEliminationOptions(const Object &Options, StringRef Path,
     return false;
   }
   NativeRegisterEliminationConfig &Elimination = Stage.RegisterElimination;
-  if (!readBool(Options, "residue_removal", Elimination.ResidueRemoval, Path,
+  if (!readBool(Options, "sound", Elimination.Sound, Path, Error) ||
+      !readBool(Options, "residue_removal", Elimination.ResidueRemoval, Path,
                 Error) ||
       !readBool(Options, "post_rewrite_instcombine",
                 Elimination.PostRewriteInstCombine, Path, Error) ||
@@ -903,6 +904,7 @@ Object nativeStageOptionsToJson(const NativeStageConfig &Stage) {
   case NativeStageKind::RegisterElimination: {
     const NativeRegisterEliminationConfig &Elimination =
         Stage.RegisterElimination;
+    Options["sound"] = Elimination.Sound;
     Options["residue_removal"] = Elimination.ResidueRemoval;
     Options["post_rewrite_instcombine"] =
         Elimination.PostRewriteInstCombine;

@@ -19,6 +19,15 @@ struct NativeRegisterEliminationOptions {
   // rewrite 恒开：SSA 构建、签名重写与清理是同一个整体，不再提供“只分析不改写”
   // 的模式（旧 rewrite:false 会静默跳过 vararg 恢复，活跃性报告口径会失真）。
   bool EnableResidueRemoval = true;
+  // sound 模式（默认关，给论文做“保守接口”对照）：
+  //   * 中段位段（不从 bit 0 开始）也建形参，不再退化成寄存器读；
+  //   * carrier-first：内部函数所有 MayBeDefined 位先当 LiveOut，返回槽/入口
+  //     形参全建，宁可接口爆炸；
+  //   * 未知外部函数按 ABI 输入“全读”建模，不做 NoInputs 假设；
+  //   * 写模块标记 !notdec.sound，interface-pruning 见到它就不裁通道。
+  // 目标是“不丢任何值来源”，代价是参数/返回值数量爆炸；默认模式继续走
+  // 按活跃性建通道 + interface-pruning 的激进路线。
+  bool Sound = false;
   // Signature rewrite can expose new dead register stores only after LLVM has
   // folded the now-local dataflow.  Keep this behind an option so
   // --no-instcombine-pass can still disable all InstCombine work.

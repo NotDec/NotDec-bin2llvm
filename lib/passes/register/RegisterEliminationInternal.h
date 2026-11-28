@@ -592,7 +592,8 @@ SignatureShape shapeForInternalFunction(
     llvm::Function &function,
     const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
     const std::map<llvm::Function *, FunctionSummaryFacts> &summaryFacts,
-    const AbiFacts &abi, AbiConvention own);
+    const AbiFacts &abi, AbiConvention own,
+    bool allowMidRegisterParams = false);
 
 std::optional<NativeSignatureSlot>
 typedParamSlot(NativeExternalPrototype::ValueType type, unsigned &integerIndex,
@@ -802,7 +803,8 @@ std::map<llvm::Function *, SignatureShape> buildInitialSignatureShapes(
     const std::set<std::string> *forcedExternal = nullptr,
     const std::set<std::string> *forcedInternal = nullptr,
     const std::map<std::string, NativeSignaturePin> *pinnedSignatures =
-        nullptr);
+        nullptr,
+    bool allowMidRegisterParams = false);
 
 bool isStackSignatureSlot(const NativeSignatureSlot &slot);
 
