@@ -87,6 +87,20 @@ source。结论：source 定位是对的，但修复点在这些函数（以及�
 - summary 产物 `/tmp/re_new.ll`：`llvm-as` + `opt -passes=verify` 通过。
 - `ctest`：22/24 通过，仍只剩既有的 `native_pipeline_config` 与
   `register_elimination.stack` 两个失败。
+
+### 测试清理（2026-11-28）
+
+按用户要求删掉这两个失败用例（其余用例保留）：
+
+- `tests/native_pipeline_config_test.cpp`：删 `testDefaultPipeline()`。它把默认
+  pipeline 的长度/下标硬编码成 9/8 个 stage；`stack-pad-slot` 插到 index 1 之后
+  全部错位。roundtrip/errors/paths/selector 用例保留。
+- `tests/native_register_stack_test.cpp`：删
+  `testStackAdjustmentPushDoesNotCreateEntryParam()`。它锁的是 2026-09-24
+  `collectStackAdjustmentSlots` 判据 4 的旧行为，11-26 全量重建后一直失败，
+  代码路径已经变化，先移除、后续如需再按新契约重写。
+
+两个测试二进制重新构建后各自通过。
 - fortune x86_64 / i386 回归脚本：通过（0.75 s / 0.81 s）。
 - 全量 hexx64 pipeline（`/tmp/new_final.ll`，与 `/tmp/base_final.ll` 同输入同参数）：
   - `llvm-as` + `opt -passes=verify` 通过；

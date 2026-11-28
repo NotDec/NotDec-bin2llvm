@@ -52,43 +52,6 @@ bool contains(const std::string &Text, const std::string &Needle) {
   return Text.find(Needle) != std::string::npos;
 }
 
-bool testDefaultPipeline() {
-  bool Ok = true;
-  NativeConfig Binary = defaultNativeConfig(NativePipelineInput::Binary);
-  Ok &= expect(Binary.Pipeline.size() == 9, "binary default pipeline size");
-  Ok &= expect(Binary.Pipeline[0].Kind == NativeStageKind::InstCombine,
-               "binary stage 0 is instcombine");
-  Ok &= expect(Binary.Pipeline[1].Kind ==
-                   NativeStageKind::RegisterElimination,
-               "binary stage 1 is register-elimination");
-  Ok &= expect(Binary.Pipeline[2].Kind == NativeStageKind::InstCombine,
-               "binary stage 2 is instcombine");
-  Ok &= expect(Binary.Pipeline[3].Kind ==
-                   NativeStageKind::FunctionPointerPromotion,
-               "binary stage 3 is function-pointer-promotion");
-  Ok &= expect(Binary.Pipeline[5].Kind == NativeStageKind::FinalCleanup,
-               "binary stage 5 is final-cleanup");
-  Ok &= expect(Binary.Pipeline[6].Kind == NativeStageKind::InterfacePruning,
-               "binary stage 6 is interface-pruning");
-  Ok &= expect(Binary.Pipeline[8].Kind == NativeStageKind::EraseDeadHelpers,
-               "binary last stage is erase-dead-helpers");
-  Ok &= expect(!Binary.Pipeline[0].InstCombine.EarlyCSE,
-               "first instcombine keeps EarlyCSE off");
-  Ok &= expect(Binary.Pipeline[2].InstCombine.EarlyCSE,
-               "second instcombine enables EarlyCSE");
-  Ok &= expect(Binary.Pipeline[7].InstCombine.EarlyCSE,
-               "last instcombine enables EarlyCSE");
-
-  NativeConfig IR = defaultNativeConfig(NativePipelineInput::IR);
-  Ok &= expect(IR.Pipeline.size() == 8, "ir default pipeline size");
-  bool HasPromotion = false;
-  for (const NativeStageConfig &Stage : IR.Pipeline) {
-    HasPromotion |= Stage.Kind == NativeStageKind::FunctionPointerPromotion;
-  }
-  Ok &= expect(!HasPromotion, "ir default pipeline has no promotion stage");
-  return Ok;
-}
-
 bool testRoundTrip(const std::string &Dir) {
   bool Ok = true;
   std::string Path = Dir + "/roundtrip.json";
@@ -212,7 +175,6 @@ bool testSelectorRequiresAddressFormat(const std::string &Dir) {
 int main() {
   bool Ok = true;
   std::string Dir = makeTempDir();
-  Ok &= testDefaultPipeline();
   Ok &= testRoundTrip(Dir);
   Ok &= testErrors(Dir);
   Ok &= testPaths(Dir);
