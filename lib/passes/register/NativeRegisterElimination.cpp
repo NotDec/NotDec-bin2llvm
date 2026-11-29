@@ -367,6 +367,10 @@ runNativeRegisterElimination(llvm::Module &module,
   refineInternalStackParamShapes(signatureState);
   addLiveExternalReturns(module, signatureState, units, abi,
                              externalPrototypes);
+  // 间接尾调用的返回通道：尾调用的返回值就是本函数的返回值。间接调用没有
+  // callee Function 对象，addLiveExternalReturns 不覆盖它们；这里把 caller
+  // 的 ABI 输出返回槽补到调用点的 shape 上，重写后才能接出 callee 的返回值。
+  propagateIndirectTailCallReturns(module, signatureState, units, abi, summary);
   // 跳板（单 tail call + ret）的返回槽要落到目标声明上，否则跳板的 ret
   // 只能拿到目标的调用后占位 → unknown。
   propagateForwarderReturns(module, signatureState, units, summary);
@@ -541,6 +545,9 @@ void printNativeRegisterEliminationSummary(
      << " uncarried_bare_reads=" << summary.UncarriedBareReads
      << " forwarders=" << summary.ForwardersDetected
      << " forwarder_return_slots=" << summary.ForwarderReturnSlots
+     << " indirect_tail_call_return_slots="
+     << summary.IndirectTailCallReturnSlots
+     << " indirect_tail_call_no_shape=" << summary.IndirectTailCallNoShape
      << " stack_frame_accesses_rewritten="
      << summary.StackFrameAccessesRewritten
      << " stack_frame_pointer_loads_replaced="

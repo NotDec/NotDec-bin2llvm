@@ -1126,6 +1126,76 @@ void propagateForwarderReturns(
   }
 }
 
+// 间接尾调用的返回通道。尾调用（`tail call %p()`）返回后直接回到本函数的
+// 调用者，所以本函数的返回槽就是这条调用的返回槽：caller 的
+// shape.Returns 是"调用者会观察的寄存器"，尾调用执行完之后这些寄存器的值
+// 就是 callee 留下的值。间接调用没有 callee Function 对象，签名表
+// （IndirectCallShapes）按调用指令指针存，这里把 caller 的 ABI 输出返回槽
+// 补到调用点的 shape 上，签名重写后调用点就能把 callee 的返回值接出来。
+//
+// 边界（都会让这条修法失效，必须保守跳过）：
+//   - 只增补已经存在的 IndirectCallShapes 条目：凭空建一个只有 Returns 的
+//     shape 会让重写拿不到 Params，把实参全部丢掉。
+//   - 只补 ABI 输出寄存器：未知间接 callee 只按 ABI 承诺返回值；callee-saved
+//     寄存器的值来自调用者入口（ABI 保证保留），不是 callee 返回的。
+//   - 已知 void/typed 原型、noreturn 的目标不在这一步处理（这里只看间接调用，
+//     直接目标的返回槽由 callee 自己的 shape / propagateForwarderReturns 负责）。
+void propagateIndirectTailCallReturns(
+    llvm::Module &module, SignatureRewriteState &state,
+    const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
+    const AbiFacts &abi, NativeRegisterEliminationSummary &summary) {
+  (void)units;
+  for (llvm::Function &function : module) {
+    if (function.isDeclaration()) {
+      continue;
+    }
+    auto callerShapeIt = state.Shapes.find(&function);
+    if (callerShapeIt == state.Shapes.end() ||
+        callerShapeIt->second.Returns.empty()) {
+      continue;
+    }
+    const SignatureShape &callerShape = callerShapeIt->second;
+    for (llvm::BasicBlock &block : function) {
+      if (!llvm::isa<llvm::ReturnInst>(block.getTerminator())) {
+        continue;
+      }
+      for (llvm::Instruction &inst : block) {
+        auto *call = llvm::dyn_cast<llvm::CallInst>(&inst);
+        if (call == nullptr || !call->isTailCall() ||
+            call->getCalledFunction() != nullptr) {
+          continue;
+        }
+        auto callsiteShapeIt = state.IndirectCallShapes.find(call);
+        if (callsiteShapeIt == state.IndirectCallShapes.end()) {
+          ++summary.IndirectTailCallNoShape;
+          continue;
+        }
+        SignatureShape &callsiteShape = callsiteShapeIt->second;
+        for (const NativeSignatureSlot &slot : callerShape.Returns) {
+          if (slot.Unit == nullptr) {
+            continue;
+          }
+          if (slot.Kind != NativeSignatureSlotKind::IntegerRegister &&
+              slot.Kind != NativeSignatureSlotKind::FloatRegister) {
+            continue;
+          }
+          if (abi.Outputs.count(slot.Unit->Name) == 0) {
+            continue;
+          }
+          if (abi.Unaffected.count(slot.Unit->Name) != 0) {
+            continue;
+          }
+          if (signatureHasReturnForRegister(callsiteShape, *slot.Unit)) {
+            continue;
+          }
+          callsiteShape.Returns.push_back(slot);
+          ++summary.IndirectTailCallReturnSlots;
+        }
+      }
+    }
+  }
+}
+
 void addLiveExternalReturns(
     llvm::Module &module, SignatureRewriteState &state,
     const std::map<llvm::GlobalVariable *, RegisterUnit> &units,

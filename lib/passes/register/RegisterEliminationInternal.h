@@ -762,6 +762,15 @@ void propagateForwarderReturns(
     const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
     NativeRegisterEliminationSummary &summary);
 
+// 间接尾调用的返回通道：尾调用返回后直接回到本函数的调用者，所以本函数的
+// 返回槽就是这条调用的返回槽。间接调用没有 callee Function 对象，签名表按
+// 调用指令指针存；把 caller 的 ABI 输出返回槽补到调用点的 shape 上，调用点
+// 重写后就能把 callee 的返回值接出来，而不是落成调用后寄存器读。
+void propagateIndirectTailCallReturns(
+    llvm::Module &module, SignatureRewriteState &state,
+    const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
+    const AbiFacts &abi, NativeRegisterEliminationSummary &summary);
+
 void addLiveExternalReturns(
     llvm::Module &module, SignatureRewriteState &state,
     const std::map<llvm::GlobalVariable *, RegisterUnit> &units,

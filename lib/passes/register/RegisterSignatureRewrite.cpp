@@ -1494,6 +1494,19 @@ void rewriteSignatureShapes(
     llvm::CallInst *newCall =
         rewriteCallInst(*oldCall, *newCallee, *newCallType, args);
     state.RewrittenCalls.insert(newCall);
+    // 间接调用没有 callee Function 对象，shape 挂在调用指令指针上。重写把
+    // 旧指令换成了新指令，条目必须跟着调用点搬过去，否则重写后的所有查询
+    // （shapeForCall / callEffect / clobber 占位解析）都查不到，post-call
+    // 状态会被当成 clobber，最终落成调用后寄存器读。
+    if (oldCall->getCalledFunction() == nullptr) {
+      auto indirectShapeIt = state.IndirectCallShapes.find(oldCall);
+      if (indirectShapeIt != state.IndirectCallShapes.end()) {
+        state.IndirectCallShapes.emplace(newCall,
+                                         std::move(indirectShapeIt->second));
+        // 旧指令马上会被 erase，旧 key 必须删掉，避免留下悬空指针。
+        state.IndirectCallShapes.erase(indirectShapeIt);
+      }
+    }
     if (!oldCall->use_empty()) {
       llvm::IRBuilder<> builder(newCall->getNextNode());
       llvm::Value *replacement =
