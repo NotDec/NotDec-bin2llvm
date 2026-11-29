@@ -217,3 +217,56 @@ A/B 做法（DEBUG.md §2.1.1/§2.1.2）：同一份 `002-register-elimination-b
 `tests/native_register_peephole_test.cpp:testSetccAndSplitsWideBitwiseByLowPrefixWrite`：
 `setne %r8b` + `and %r11d,%r8d` + `test %r8b` 的 lifted 形态，跑
 `runNativeRegisterPreSummaryPeephole` 后断言 `and i32` 变成 `and i8` + `and i24`。
+
+### 6.5 hexx64 A/B（同一份 `002-register-elimination-before.bc`）
+
+| 指标 | 基线（78b1424） | 拆分后 | 差 |
+|---|---:|---:|---:|
+| peephole 统计 | — | candidates=6265 sites=72 segments=144 | — |
+| `FUN_1d01c0` 签名 | `{i32,i24,i24}` | **`i32`** | i24 返回槽消失 |
+| `FUN_1d01c0` 内 i24@8 读 | 17 | **0** | -17 |
+| 模块 i24@8 读 | 227 | 216 | -11 |
+| `register_reads.local` | 926 | 902 | -24 |
+| `register_reads.boundary` | 183 | 185 | +2 |
+| `latent_clobber_reads` / `clobber_placeholders` | 32 | 66 | +34 |
+| `unknown.calls`（call_effect_mixed） | 24（5） | **57（38）** | **+33** |
+| `unobserved` | 103 | 39 | -64 |
+| `llvm-as` + `opt -passes=verify` | 通过 | 通过 | — |
+| ctest | 24/24 | 24/24 | — |
+
+结论：**形态层面按预期工作**（`FUN_1d01c0` 的 8/24 拆分让整条 i24 返回通道消失），
+但**总量没降**：中段/窄段寄存器读 522 → 523，而且 `unknown` 涨 33（
+`call_effect_mixed` 5 → 38，`clobber_placeholders` 32 → 66）。说明：
+1. 中段读的主体不是 setcc+and 现场，而是接口 relay（见 6.6）；
+2. 拆出来的中段写/读在部分调用点变成了"答不出来的中段通道"，落成 unknown
+   （违反"接口值 > 寄存器读 > unknown"）；典型形态是一对
+   `notdec.unknown.i8()` + `notdec.unknown.i16()`（= 24 位中段）拼在
+   返回槽 phi 的某条入边上（例：`FUN_d8670` 16 条）。
+3. 下一轮要做的两件事：**① 把中段通道的 binding 失败回退成寄存器读而不是
+   unknown**（值优先级规则）；**② interface-pruning 的段级 DAE**。
+
+### 6.6 归因诊断："8~32 位到底哪里用到了"
+
+方法：在最终 IR 上取所有"中段/窄段"寄存器读（`partial_read` 且 offset≠0 或
+width<32），沿函数内 def-use 正向走到第一个终止点，分类：
+`internal_return` / `internal_call_arg` / `external_call_arg` / `control`（br、
+switch 条件）/ 可观察 `store` / `local_spill`（再跟到该 alloca 的 load）/
+`dead`。调用点一律作为第一跳终止（callee 是另一个 hop，属于 DAE 的问题）。
+
+| 终止点 | 基线 | 拆分后 |
+|---|---:|---:|
+| `internal_return`（返回给内部函数） | 243 | 227 |
+| `internal_call_arg`（作为内部调用的实参） | 191 | 214 |
+| `local_spill`（本地栈槽） | 53 | 53 |
+| `control`（branch/switch 条件） | 25 | 20 |
+| `external_call_arg`（外部调用实参） | 5 | 5 |
+| `dead` | 1 | 1 |
+| 合计 | 522 | 523 |
+
+即 **84% 的中段/窄段寄存器读在第一跳就是纯 relay**（43% 返回、41% 做实参），
+直接到达真实 sink 的只有 ~5%（控制流 20 + 外部实参 5），其余是本地栈槽。
+按寄存器：R9 的 251/408（150 实参 + 101 返回）、RDX 71、RAX 41、RCX 27+10。
+
+这解释了为什么"拆分 + 本地 DCE"只能修掉 `FUN_1d01c0` 这种"链的锚点就是 AND
+现场"的个例，而对总量没用：**剩下的是跨函数的接口 relay**，本地分析看不到
+"最终有没有人用"。要清掉它们必须在接口层做段级 DAE（或让段通道根本不产生）。
