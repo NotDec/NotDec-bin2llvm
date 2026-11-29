@@ -284,3 +284,56 @@ switch 条件）/ 可观察 `store` / `local_spill`（再跟到该 alloca 的 lo
 结论不变：拆分本身按预期工作，但净收益被 +33 unknown 抵消；下一步先修
 "中段通道 binding 失败回退 unknown"（值优先级：接口值 > 寄存器读 > unknown），
 再评估是否值得保留全部 72 个拆点（也可以只在"高段本函数内无消费者"时拆）。
+
+### 6.8 为什么 or/xor 不能一起拆："混合态答不出来"
+
+只拆 `and` 后 A/B（同一份快照）：
+
+| 指标 | 基线 | and+or+xor | **and-only** |
+|---|---:|---:|---:|
+| 拆点 / 段 | — | 72 / 144 | **35 / 70** |
+| `register_reads.local` | 926 | 902 | **854** |
+| `boundary` | 183 | 185 | 183 |
+| `latent_clobber_reads` | 32 | 66 | 32 |
+| `unknown.calls`（call_effect_mixed） | 24（5） | 57（38） | **24（5）** |
+| 模块 i24@8 读 | 227 | 216 | **180** |
+| `FUN_1d01c0` | `{i32,i24,i24}`，19 条 i24 读 | `i32`，0 | **`i32`，0** |
+
+`or/xor` 的代价来自事实分类：调用点绑定在 `FunctionBuilder::callEffect()`
+（`FunctionBuilderSignature.cpp:224-250`）里按 callee 事实三分：
+
+- `!MayBeDefined` → `Preserve`（用调用前值）
+- `MayBeDefined && !MayBeEntry` → `Clobber`（只能来自返回槽）
+- `MayBeDefined && MayBeEntry` → `Unknown`（"可能改过、也可能还是入口值"，签名又没这个
+  范围的返回槽）→ `notdec.unknown.*`，`reason=call_effect_mixed`
+
+拆分把"高位没写、保持入口值"（干净的 `MayBeDefined=0, MayBeEntry=1` → `Preserve`）变成了
+"有些路径写、有些路径没写"（`MayBeDefined=1, MayBeEntry=1` → `Unknown`）。
+
+两个实测对照：
+
+1. **拆点本身**（`FUN_13d6b0`，`or %dl,%al`，post-narrow IR）
+   - 基线：只有 `partial_write.i64.i8(@RDX, %228, 0)` —— 高 24 位**没写**（值层宽度窄化
+     把没观察者的高段整个丢掉，保留"入口值"语义）；
+   - 拆分：多出 `partial_read.i64.i24(@RDX,8)` / `(@RAX,8)` + `or i24` +
+     `partial_write.i64.i24(@RDX, %231, 8)` —— 高段变成显式定义。
+2. **被调函数侧**（`FUN_e2580`，函数体一行没改）
+   - 签名 `i32(i64,i64,i8)` → `{i32,i24}(i64,i64,i32)`；
+   - RDX 事实 `may_be_defined=0xFFFFFFFF000000FF, live_out=false` →
+     `may_be_defined=full, live_out=true, return_entry_mask=0xFFFFFF00`；
+   - post-narrow IR 里同一条 `movzbl %dl,%edx`：基线被窄化成 `partial_write.i64.i8`，
+     拆分后保持 `partial_write.i64.i32`（`observedWrites` 从 `[0:8)` 变成 `[0:32)`）。
+   - 调用点 `FUN_d8670`：第 3 个实参从 `i8 0` 变成
+     `i32 (zext(i8 phi RDX[8:16)) << 8) | (zext(i16 phi RDX[16:32)) << 16)`，
+     两个 phi 在 clobber 来源的入边上就是 `unknown.i8/i16`
+     （`reason=call_effect_mixed, callee=FUN_d6aa0, register=RDX, offset=8/16`）。
+
+根因一句话：**拆分把"没写=保持入口值"变成"部分路径写了"的混合态，而混合态在调用点
+没有载体**。`and` 族（setcc 布尔物化）的消费者是同一条链上的布尔值，拆开是净收益；
+`or/xor` 的逐字节合并在基线里本来就靠"高段不写"省掉通道，拆开只会把中段推进接口。
+
+下一步（按优先级）：
+1. 让 `callEffect` 在 `MayBeDefined && MayBeEntry` 且签名没有该范围返回槽时按值优先级
+   回退成本地寄存器读（而不是 `unknown`）——这条对任何来源的混合态都成立；
+2. interface-pruning 的段级 DAE（6.6 的 84% relay）；
+3. 需要的话再考虑"高段本函数内无消费者才拆"的 gate，把 `or/xor` 也纳入。

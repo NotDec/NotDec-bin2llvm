@@ -1020,6 +1020,14 @@ uint64_t splitWideBitwiseRegisterOps(
         if (op == nullptr || !isIntegerBitwiseOp(*op)) {
           continue;
         }
+        // 第一版只拆 and：setcc(布尔物化)+and 的目标形态就是 and。or/xor 在这批
+        // 二进制里多是"逐字节合并"（or %dl,%al），高段在拆分前被值层宽度窄化
+        // 直接丢掉了（高位保持入口值、不建通道）；拆开后高段变成显式定义，
+        // 会把中段通道推进接口，在 clobber 来源的调用点落成 unknown。or/xor
+        // 等 and 的收益和接口代价量清楚后再开。
+        if (op->getOpcode() != llvm::Instruction::And) {
+          continue;
+        }
         auto *opType = llvm::dyn_cast<llvm::IntegerType>(op->getType());
         unsigned width = opType->getBitWidth();
         if (width < 16 || width > 64) {
@@ -1156,6 +1164,15 @@ uint64_t splitWideBitwiseRegisterOps(
         }
         ++splitSites;
         summary.BitwiseSplitSegments += site.Segments.size();
+        if (::getenv("NOTDEC_TRACE_SPLIT") != nullptr) {
+          llvm::errs() << "SPLIT fn=" << function.getName()
+                       << " dst=" << writeInfo.Global->getName()
+                       << " width=" << width << " segments=";
+          for (const auto &[off, len] : site.Segments) {
+            llvm::errs() << off << '+' << len << ',';
+          }
+          llvm::errs() << "\n";
+        }
         writeCall->eraseFromParent();
         op->eraseFromParent();
         // partial_read 是声明函数，未使用的 call 不会被 DCE 掉，显式删。
