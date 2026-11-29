@@ -24,7 +24,10 @@
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
 #include "llvm/Transforms/Utils/Local.h"
 
+#include <algorithm>
+#include <map>
 #include <optional>
+#include <tuple>
 
 namespace notdec::bin2llvm {
 namespace {
@@ -847,6 +850,332 @@ void foldConstantBranches(llvm::Module &module,
   }
 }
 
+// ===== 8/16 位写 + 宽位运算：按段拆分（setcc + and 族） =====
+//
+// x86 的 8/16 位写只覆盖寄存器低位，高位保留旧值。提升器把
+//
+//   setne %r8b          ; partial_write.i64.i8  @R8, %b, 0
+//   and   %r11d, %r8d   ; %r8d  = partial_read.i64.i32(@R8, 0)
+//                       ; %r11d = partial_read.i64.i32(@R11, 0)
+//                       ; %and  = and i32 %r8d, %r11d
+//                       ; partial_write.i64.i32 @R8, %and, 0
+//                       ; partial_write.i64.i32 @R8, 0, 32
+//   test  %r8b, %r8b    ; 只有低 8 位有消费者
+//
+// 落成上面的形态。高 24 位是"两个保留位段相与"的值，但它和低 8 位挤在同一个
+// i32 值里：值层的 demanded bits 与寄存器层的写观察位都只能按整条 i32 算，
+// "低 8 位有人读"于是让高 24 位的读也活下来，再沿返回槽/形参扩散（hexx64 的
+// R8/R9/R10/R11 中段活跃性主要来自这里，见
+// logs/20261129-05-native-setcc-and-segment-split-plan.md）。
+//
+// and/or/xor 逐位独立（`(hi:lo) op (hi':lo') == (hi op hi'):(lo op lo')`），
+// 所以可以按段拆成互相独立的读、运算和写：每段一条 partial_write，写观察位
+// 按段生效，没人读的段自然被删。
+//
+// 判据（只认能静默证明的形态，不做跨块支配分析）：
+// - op 是 and/or/xor，整数宽度 W ∈ {16,32,64}；
+// - 至少一个操作数是覆盖 [0,W) 的寄存器读（partial_read.i64.iW @G,0 或整宽 load @G）；
+// - 该寄存器在同一基本块里、op 之前最近一次写是低位前缀写 [0,k)，0<k<W；
+//   拆点取各操作数 k 的并集；
+// - op 结果只允许一个使用者：同宽、偏移 0 的 partial_write（低 32 位写；
+//   W==32 时清零高 32 位的那条常量写是另一条指令，不受影响）。
+//
+// 非寄存器操作数（计算出的值）用 trunc / lshr+trunc 取段，对任意整数都成立。
+
+bool isIntegerBitwiseOp(const llvm::BinaryOperator &op) {
+  if (!op.getType()->isIntegerTy()) {
+    return false;
+  }
+  switch (op.getOpcode()) {
+  case llvm::Instruction::And:
+  case llvm::Instruction::Or:
+  case llvm::Instruction::Xor:
+    return true;
+  default:
+    return false;
+  }
+}
+
+llvm::GlobalVariable *
+peepholeRegisterGlobal(llvm::Value *pointer) {
+  if (pointer == nullptr) {
+    return nullptr;
+  }
+  auto *global =
+      llvm::dyn_cast<llvm::GlobalVariable>(pointer->stripPointerCasts());
+  if (global == nullptr || global->getMetadata("notdec.register") == nullptr) {
+    return nullptr;
+  }
+  return global;
+}
+
+// 只拆通用整数寄存器的段：标志位、段基址、x87 窗口和向量窗口各有自己的
+// 部分写模型（isAbiBoundaryZeroRegister / x87 窗口 / float lane），不能按
+// GPR 的"低位前缀写"规则拆。
+bool isSplittableRegisterGlobal(llvm::GlobalVariable *global) {
+  if (global == nullptr || global->getMetadata("notdec.register") == nullptr) {
+    return false;
+  }
+  if (llvm::dyn_cast<llvm::IntegerType>(global->getValueType()) == nullptr) {
+    return false;
+  }
+  llvm::StringRef name = global->getName();
+  static const char *const Excluded[] = {"AF",  "CF", "DF", "OF",
+                                         "PF",  "SF", "ZF", "FS_OFFSET",
+                                         "GS_OFFSET"};
+  for (const char *excluded : Excluded) {
+    if (name == excluded) {
+      return false;
+    }
+  }
+  return !name.starts_with("ST") && !name.starts_with("XMM") &&
+         !name.starts_with("YMM") && !name.starts_with("ZMM") &&
+         !name.starts_with("xmmTmp");
+}
+
+llvm::Value *sliceInteger(llvm::IRBuilder<> &builder, llvm::Value *value,
+                          unsigned bitOffset, unsigned width) {
+  llvm::Type *type = llvm::Type::getIntNTy(builder.getContext(), width);
+  if (auto *constant = llvm::dyn_cast<llvm::ConstantInt>(value)) {
+    llvm::APInt bits = constant->getValue();
+    if (bitOffset != 0) {
+      bits = bits.lshr(bitOffset);
+    }
+    return llvm::ConstantInt::get(type, bits.trunc(width));
+  }
+  if (bitOffset == 0) {
+    return value->getType() == type ? value
+                                    : builder.CreateTrunc(value, type);
+  }
+  llvm::Value *shifted = builder.CreateLShr(
+      value, llvm::ConstantInt::get(value->getType(), bitOffset));
+  return builder.CreateTrunc(shifted, type);
+}
+
+uint64_t splitWideBitwiseRegisterOps(
+    llvm::Module &module, NativeRegisterPreSummaryPeepholeSummary &summary) {
+  struct SplitSite {
+    llvm::BinaryOperator *Op = nullptr;
+    llvm::CallBase *Write = nullptr;
+    NativeRegisterPartialWriteInfo WriteInfo;
+    llvm::SmallVector<std::pair<unsigned, unsigned>, 4> Segments;
+  };
+  uint64_t splitSites = 0;
+  for (llvm::Function &function : module) {
+    if (function.isDeclaration()) {
+      continue;
+    }
+    for (llvm::BasicBlock &block : function) {
+      // 本块里"值 -> 寄存器读 (global, readWidth)"。只认同块、op 之前的读。
+      llvm::DenseMap<llvm::Value *,
+                     std::pair<llvm::GlobalVariable *, unsigned>>
+          reads;
+      // 同块的"低位前缀"宽度：寄存器 [0,k) 由最近一次写定义。
+      llvm::DenseMap<llvm::GlobalVariable *, unsigned> lowPrefix;
+      llvm::SmallVector<SplitSite, 4> sites;
+      // 第一遍只收集（不删指令），保证遍历迭代器稳定。
+      for (llvm::Instruction &inst : block) {
+        if (auto *call = llvm::dyn_cast<llvm::CallBase>(&inst)) {
+          if (std::optional<NativeRegisterPartialReadInfo> read =
+                  parseNativeRegisterPartialRead(*call)) {
+            if (isSplittableRegisterGlobal(read->Global)) {
+              reads[call] = {read->Global, read->ReadWidth};
+            }
+            continue;
+          }
+          if (std::optional<NativeRegisterPartialWriteInfo> write =
+                  parseNativeRegisterPartialWrite(*call)) {
+            if (write->BitOffset == 0) {
+              lowPrefix[write->Global] = write->WriteWidth;
+            }
+            continue;
+          }
+          continue;
+        }
+        if (auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+          llvm::GlobalVariable *global =
+              peepholeRegisterGlobal(store->getPointerOperand());
+          auto *type = llvm::dyn_cast<llvm::IntegerType>(
+              store->getValueOperand()->getType());
+          if (global != nullptr && type != nullptr) {
+            lowPrefix[global] = type->getBitWidth();
+          }
+          continue;
+        }
+        if (auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst)) {
+          llvm::GlobalVariable *global =
+              peepholeRegisterGlobal(load->getPointerOperand());
+          auto *type = llvm::dyn_cast<llvm::IntegerType>(load->getType());
+          auto *globalType =
+              global != nullptr
+                  ? llvm::dyn_cast<llvm::IntegerType>(global->getValueType())
+                  : nullptr;
+          if (global != nullptr && type != nullptr && globalType != nullptr &&
+              type == globalType && isSplittableRegisterGlobal(global)) {
+            reads[load] = {global, type->getBitWidth()};
+          }
+          continue;
+        }
+        auto *op = llvm::dyn_cast<llvm::BinaryOperator>(&inst);
+        if (op == nullptr || !isIntegerBitwiseOp(*op)) {
+          continue;
+        }
+        auto *opType = llvm::dyn_cast<llvm::IntegerType>(op->getType());
+        unsigned width = opType->getBitWidth();
+        if (width < 16 || width > 64) {
+          continue;
+        }
+        ++summary.BitwiseSplitCandidates;
+        llvm::SmallVector<unsigned, 4> boundaries;
+        for (llvm::Value *operand : op->operands()) {
+          auto readIt = reads.find(operand);
+          if (readIt == reads.end() || readIt->second.second != width) {
+            continue;
+          }
+          unsigned prefix = lowPrefix.lookup(readIt->second.first);
+          if (prefix == 0 || prefix >= width) {
+            continue;
+          }
+          if (std::find(boundaries.begin(), boundaries.end(), prefix) ==
+              boundaries.end()) {
+            boundaries.push_back(prefix);
+          }
+        }
+        if (boundaries.empty() || !op->hasOneUse()) {
+          continue;
+        }
+        auto *writeCall = llvm::dyn_cast_or_null<llvm::CallBase>(
+            llvm::dyn_cast<llvm::Instruction>(op->user_back()));
+        if (writeCall == nullptr) {
+          continue;
+        }
+        std::optional<NativeRegisterPartialWriteInfo> writeInfo =
+            parseNativeRegisterPartialWrite(*writeCall);
+        if (!writeInfo || writeInfo->BitOffset != 0 ||
+            writeInfo->WriteWidth != width || writeInfo->Value != op ||
+            !isSplittableRegisterGlobal(writeInfo->Global)) {
+          continue;
+        }
+        std::sort(boundaries.begin(), boundaries.end());
+        SplitSite site;
+        site.Op = op;
+        site.Write = writeCall;
+        site.WriteInfo = *writeInfo;
+        unsigned segmentOffset = 0;
+        for (unsigned boundary : boundaries) {
+          if (boundary > segmentOffset) {
+            site.Segments.emplace_back(segmentOffset,
+                                       boundary - segmentOffset);
+          }
+          segmentOffset = boundary;
+        }
+        site.Segments.emplace_back(segmentOffset, width - segmentOffset);
+        if (site.Segments.size() < 2) {
+          continue;
+        }
+        sites.push_back(std::move(site));
+      }
+      // 第二遍改写 + 删旧指令（此时不再遍历，迭代器已失效也无所谓）。
+      for (SplitSite &site : sites) {
+        llvm::BinaryOperator *op = site.Op;
+        llvm::CallBase *writeCall = site.Write;
+        const NativeRegisterPartialWriteInfo &writeInfo = site.WriteInfo;
+        if (op->getParent() == nullptr || writeCall->getParent() == nullptr) {
+          continue;
+        }
+        unsigned width = op->getType()->getIntegerBitWidth();
+        llvm::SmallVector<llvm::Value *, 2> originalOperands;
+        for (llvm::Use &use : op->operands()) {
+          originalOperands.push_back(use.get());
+        }
+        llvm::IRBuilder<> builder(writeCall);
+        std::map<std::tuple<llvm::GlobalVariable *, unsigned, unsigned>,
+                 llvm::Value *>
+            readCache;
+        for (const auto &[segOffset, segWidth] : site.Segments) {
+          llvm::SmallVector<llvm::Value *, 2> operands;
+          for (llvm::Value *operand : originalOperands) {
+            auto readIt = reads.find(operand);
+            if (readIt != reads.end() && readIt->second.second == width) {
+              llvm::GlobalVariable *global = readIt->second.first;
+              if (segOffset == 0 && segWidth == width) {
+                operands.push_back(operand);
+                continue;
+              }
+              auto key = std::make_tuple(global, segOffset, segWidth);
+              auto cached = readCache.find(key);
+              if (cached != readCache.end()) {
+                operands.push_back(cached->second);
+                continue;
+              }
+              llvm::Function *narrowRead =
+                  getOrInsertNativeRegisterPartialRead(
+                      module, global->getType(),
+                      llvm::Type::getIntNTy(module.getContext(), segWidth),
+                      writeInfo.FullWidth, segWidth);
+              llvm::CallInst *narrow =
+                  builder.CreateCall(narrowRead,
+                                     {global, builder.getInt64(segOffset)});
+              if (auto *readInst = llvm::dyn_cast<llvm::Instruction>(operand)) {
+                if (llvm::MDNode *metadata =
+                        readInst->getMetadata("notdec.register.access")) {
+                  narrow->setMetadata("notdec.register.access", metadata);
+                }
+              }
+              readCache.emplace(key, narrow);
+              operands.push_back(narrow);
+              continue;
+            }
+            operands.push_back(
+                sliceInteger(builder, operand, segOffset, segWidth));
+          }
+          llvm::Value *result = nullptr;
+          switch (op->getOpcode()) {
+          case llvm::Instruction::And:
+            result = builder.CreateAnd(operands[0], operands[1]);
+            break;
+          case llvm::Instruction::Or:
+            result = builder.CreateOr(operands[0], operands[1]);
+            break;
+          default:
+            result = builder.CreateXor(operands[0], operands[1]);
+            break;
+          }
+          llvm::Function *partialWrite =
+              getOrInsertNativeRegisterPartialWrite(
+                  module, writeInfo.Global->getType(),
+                  llvm::Type::getIntNTy(module.getContext(), segWidth),
+                  writeInfo.FullWidth, segWidth);
+          llvm::CallInst *segmentWrite = builder.CreateCall(
+              partialWrite, {writeInfo.Global, result,
+                             builder.getInt64(segOffset)});
+          if (llvm::MDNode *metadata =
+                  writeCall->getMetadata("notdec.register.access")) {
+            segmentWrite->setMetadata("notdec.register.access", metadata);
+          }
+        }
+        ++splitSites;
+        summary.BitwiseSplitSegments += site.Segments.size();
+        writeCall->eraseFromParent();
+        op->eraseFromParent();
+        // partial_read 是声明函数，未使用的 call 不会被 DCE 掉，显式删。
+        for (llvm::Value *operand : originalOperands) {
+          auto *readCall = llvm::dyn_cast_or_null<llvm::CallInst>(operand);
+          if (readCall == nullptr || readCall->getParent() == nullptr ||
+              !readCall->use_empty()) {
+            continue;
+          }
+          if (parseNativeRegisterPartialRead(*readCall)) {
+            readCall->eraseFromParent();
+          }
+        }
+      }
+    }
+  }
+  summary.BitwiseSplitSites += splitSites;
+  return splitSites;
+}
+
 NativeRegisterPreSummaryPeepholeSummary
 runNativeRegisterPreSummaryPeephole(llvm::Module &module,
                                     bool CollapseZeroExtension) {
@@ -953,6 +1282,11 @@ runNativeRegisterPreSummaryPeephole(llvm::Module &module,
   if (CollapseZeroExtension) {
     (void)collapseZeroExtensionMaterializations(module, summary);
   }
+
+  // setcc(8/16 位写) + 宽位运算：按段拆开（见 splitWideBitwiseRegisterOps 的
+  // 注释）。放在最后：前面的收窄/零扩展消冗余会改读的宽度和写回读，先让形态
+  // 稳定再拆，拆完 summary 直接看到互相独立的段。
+  (void)splitWideBitwiseRegisterOps(module, summary);
   return summary;
 }
 
@@ -974,7 +1308,10 @@ void printNativeRegisterPreSummaryPeepholeSummary(
      << summary.ConstantStoreLoadForwards
      << " constant_branches_folded=" << summary.ConstantBranchesFolded
      << " unreachable_blocks_removed=" << summary.UnreachableBlocksRemoved
-     << " zero_extension_collapsed=" << summary.ZeroExtensionCollapsed << '\n';
+     << " zero_extension_collapsed=" << summary.ZeroExtensionCollapsed
+     << " bitwise_split_candidates=" << summary.BitwiseSplitCandidates
+     << " bitwise_split_sites=" << summary.BitwiseSplitSites
+     << " bitwise_split_segments=" << summary.BitwiseSplitSegments << '\n';
 }
 
 } // namespace notdec::bin2llvm

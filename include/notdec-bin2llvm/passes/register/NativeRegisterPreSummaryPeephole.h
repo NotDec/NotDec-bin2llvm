@@ -36,6 +36,11 @@ struct NativeRegisterPreSummaryPeepholeSummary {
   // (R8D)`），lowering 落成"partial_write → 回读 → zext → 整存"。净效果就是
   // `G = zext(v)`：写和回读之间没有观察者，可以一起删掉。
   uint64_t ZeroExtensionCollapsed = 0;
+  // 8/16 位写 + 宽位运算（and/or/xor）：按"同块低位前缀写"的宽度把运算和
+  // 结果写拆成互相独立的段（见 .cpp 的 splitWideBitwiseRegisterOps）。
+  uint64_t BitwiseSplitCandidates = 0;
+  uint64_t BitwiseSplitSites = 0;
+  uint64_t BitwiseSplitSegments = 0;
   // 同块 `store <常量>, @REG` → `load @REG` 前递（`.cpp` 的 constant store
   // forwarding 一段）。提升器把 `repz cmpsb` 展开成
   // `store N, @RCX; %v = load @RCX; icmp eq %v, 0; br 出口/循环`，N>0 时出口

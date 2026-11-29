@@ -1559,6 +1559,85 @@ bool testStoreLoadForwardInvalidatedByPartialWrite() {
          verifyOk(module, "module failed verifier after partial-write test");
 }
 
+
+// setcc(8 位写) + 32 位 and：按"同块低位前缀写"的宽度拆成 8/24 两段。
+// 只依赖 and/or/xor 的逐位独立性；高 24 位没有本函数消费者时由后续 DCE 判死。
+bool testSetccAndSplitsWideBitwiseByLowPrefixWrite() {
+  llvm::LLVMContext context;
+  llvm::Module module("peephole-setcc-and-split", context);
+  attachTestAbi(module);
+  llvm::GlobalVariable *r8 = createRegisterGlobal(module, "R8");
+  llvm::GlobalVariable *r11 = createRegisterGlobal(module, "R11");
+  auto *i8Type = llvm::Type::getInt8Ty(context);
+  auto *i32Type = llvm::Type::getInt32Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *partialRead8 = notdec::bin2llvm::getOrInsertNativeRegisterPartialRead(
+      module, r8->getType(), i8Type, 64, 8);
+  auto *partialRead24 = notdec::bin2llvm::getOrInsertNativeRegisterPartialRead(
+      module, r8->getType(), llvm::Type::getIntNTy(context, 24), 64, 24);
+  auto *partialRead32 = notdec::bin2llvm::getOrInsertNativeRegisterPartialRead(
+      module, r8->getType(), i32Type, 64, 32);
+  auto *partialWrite8 = notdec::bin2llvm::getOrInsertNativeRegisterPartialWrite(
+      module, r8->getType(), i8Type, 64, 8);
+  auto *partialWrite24 = notdec::bin2llvm::getOrInsertNativeRegisterPartialWrite(
+      module, r8->getType(), llvm::Type::getIntNTy(context, 24), 64, 24);
+  auto *partialWrite32 = notdec::bin2llvm::getOrInsertNativeRegisterPartialWrite(
+      module, r8->getType(), i32Type, 64, 32);
+  (void)partialRead24;
+  (void)partialWrite24;
+  auto *type = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *function =
+      llvm::Function::Create(type, llvm::GlobalValue::ExternalLinkage,
+                             "setcc_and_split", module);
+  llvm::BasicBlock *entry = llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Value *condition = builder.CreateICmpEQ(
+      llvm::ConstantInt::get(i64Type, 1), llvm::ConstantInt::get(i64Type, 1));
+  llvm::Value *byte = builder.CreateZExt(condition, i8Type);
+  // setne %r8b
+  builder.CreateCall(partialWrite8, {r8, byte, builder.getInt64(0)});
+  // and %r11d, %r8d
+  llvm::Value *r8d = builder.CreateCall(partialRead32, {r8, builder.getInt64(0)});
+  llvm::Value *r11d = builder.CreateCall(
+      notdec::bin2llvm::getOrInsertNativeRegisterPartialRead(
+          module, r11->getType(), i32Type, 64, 32),
+      {r11, builder.getInt64(0)});
+  llvm::Value *andValue = builder.CreateAnd(r8d, r11d);
+  builder.CreateCall(partialWrite32, {r8, andValue, builder.getInt64(0)});
+  builder.CreateCall(partialWrite32, {r8, builder.getInt32(0), builder.getInt64(32)});
+  // test %r8b,%r8b
+  llvm::Value *low = builder.CreateCall(partialRead8, {r8, builder.getInt64(0)});
+  llvm::Value *isZero = builder.CreateICmpEQ(low, llvm::ConstantInt::get(i8Type, 0));
+  llvm::BasicBlock *taken = llvm::BasicBlock::Create(context, "taken", function);
+  llvm::BasicBlock *fallthroughBlock =
+      llvm::BasicBlock::Create(context, "fallthrough", function);
+  builder.CreateCondBr(isZero, taken, fallthroughBlock);
+  builder.SetInsertPoint(taken);
+  builder.CreateRetVoid();
+  builder.SetInsertPoint(fallthroughBlock);
+  builder.CreateRetVoid();
+
+  auto peephole = notdec::bin2llvm::runNativeRegisterPreSummaryPeephole(module);
+  unsigned and8 = 0;
+  unsigned and24 = 0;
+  unsigned and32 = 0;
+  for (llvm::Instruction &inst : llvm::instructions(function)) {
+    auto *op = llvm::dyn_cast<llvm::BinaryOperator>(&inst);
+    if (op == nullptr || op->getOpcode() != llvm::Instruction::And) {
+      continue;
+    }
+    unsigned width = op->getType()->getIntegerBitWidth();
+    if (width == 8) ++and8;
+    else if (width == 24) ++and24;
+    else if (width == 32) ++and32;
+  }
+  return expect(peephole.BitwiseSplitSites == 1,
+                "expected exactly one split bitwise site") &&
+         expect(and8 == 1 && and24 == 1 && and32 == 0,
+                "expected the 32-bit and to be split into 8 + 24 bits") &&
+         verifyOk(module, "module failed verifier after setcc+and split test");
+}
+
 } // namespace
 
 int main() {
@@ -1600,5 +1679,6 @@ int main() {
   ok &= testStoreLoadForwardStopsAtCall();
   ok &= testStoreLoadForwardSkipsNonConstantValue();
   ok &= testStoreLoadForwardInvalidatedByPartialWrite();
+  ok &= testSetccAndSplitsWideBitwiseByLowPrefixWrite();
   return ok ? 0 : 1;
 }
