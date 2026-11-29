@@ -122,3 +122,152 @@ grep -A 8 "Native register liveness:" /tmp/pad-fix.err
 - **不做什么**：
   - 不在 `NativeStackPadSlot` 里做通用逃逸分析或改写 `NativeStackFrameRewrite` 的帧指针折叠算法；
   - 不放宽变参函数（`Variadic`）和 `outgoingEscaped` 的安全护栏。
+
+---
+
+## 6. 实现与实测结果（2026-11-30）
+
+按本计划实现，`hexx64.so` 上两个阶段都验证通过。实现与计划有两处偏差（都是
+把判据做得更准，改动位置不变），记在 6.1。
+
+### 6.1 实现要点（相对计划的修正）
+
+**阶段 1 没有采用"布尔 `rbpMayBeStackPtr`"**，因为布尔量判不出"这个偏移到底
+读没读进栈实参区"，实测反而比原实现更保守（第一版落地时
+`skipped_incomplete_stack_inputs` 从 297 涨到 3 352）。改成**按 `load @RBP`
+逐点判定**（[NativeStackPadSlot.cpp](../../lib/passes/stack/NativeStackPadSlot.cpp)）：
+
+1. `probeMemoryAccessOffset`：从 `load @RBP` 顺着 SSA use 链找"被当内存指针用"
+   的点，同时累积常量偏移（`add`/`sub` 常量、常量 GEP、cast、phi/select、对齐
+   `and`），得到 `{Found, Unbounded, MaxDelta}`。只回答"有没有访存"不够，
+   偏移决定能不能越界。
+2. `collectRbpReachingValues`：从该 load 反向沿 CFG 找 `@RBP` 的到达定义（每条
+   路径停在最近一次写，块数 ≤ 64、定义数 ≤ 16），把 `partial_write` 也当写。
+3. `rbpValueReachesStackArguments`：逐个到达值判定
+   - `partial_write` 的"常量 0 写到 offset ≥ 32"（`mov ebp,x` 的零扩展就是这条）
+     → 结果 < 2^32，不可能是 64 位栈地址 ⇒ 安全；
+   - 其余 `partial_write`（高位保留）⇒ 不安全；
+   - 可解析的栈地址：`NativeFrame` ⇒ 安全（本地帧永远在 `entry_sp` 以下）；
+     `EntryStackPointer` ⇒ `Offset + MaxDelta >= StackShift` 才不安全；
+     对齐基址 `RelativeStackPointer` ⇒ 不安全（换算未知）；
+   - 解析不出来的值（纯寄存器、堆 load、调用结果）⇒ 安全。
+4. 到达定义看不全（路径超限 / 有看不清的 part 写）时，退回**函数级全部 RBP 写**
+   做兜底证明；能证明没有写进栈实参区就继续，不能才标 `Incomplete`。
+
+与计划 §3 阶段的差别：不再用 `hasFramePointerSetter` 整函数一刀切
+（`FUN_ef3f0` 的 `lea rbp,[rsp+0x10]` 只是本地地址）。同时**故意不把"从栈上读
+回来的 `@RBP`"当可疑**：`pop rbp`/spill reload 到处都是，把它们算进来会让几乎
+每个保存 RBP 的函数都被标 `Incomplete`；"栈指针 spill 后再装回 RBP"与现有直接
+地址路径一样，属于已知不覆盖的别名盲区（记在 §7）。
+
+**阶段 2 的传播改用单调不动点（max/OR），不再为环单独标 `Incomplete`**：
+`CalleeStackInfo::TailTargets` 记录 `(callee, 尾跳点 SP 相对 entry_sp 偏移)`，
+在 `runNativeStackPadSlotPhase` 里迭代 ≤ 8 轮把 `Bytes/ Variadic / Escaped /
+Incomplete / Known` 传下去。环天然收敛：D 是"读到的最远偏移"的上确界，环内成员
+各自贡献自己的读集，没有额外信息能流进来。尾跳点 SP 未知或相对基址非
+`EntryStackPointer` 时才标 `Incomplete`；`offset < 0` 也标 `Incomplete`
+（栈实参整体下移，无法换算）。
+
+新增环境变量 `NOTDEC_TRACE_PAD_INFO=1`：打印每个 `Incomplete` 函数触发它的
+`load @RBP`、累积偏移、到达定义值及其分类（`kind/off` 或 `opaque`）。排查
+`skipped_incomplete_stack_inputs` 时先用它，不用再猜。
+
+### 6.2 `hexx64.so` 单 stage 实测（`001-stack-frame-rewrite-before.bc`，9 s）
+
+| 指标 | 基线 | 修复后 |
+|---|---:|---:|
+| `skipped_incomplete_stack_inputs` | 297 | **66** |
+| `pad_pushes_rewritten` | 157 | **168** |
+| `reclaims_rewritten` | 1 241 | **1 361** |
+| `pad_slots` | 645 | **694** |
+| `with_pads`（函数数） | 324 | **345** |
+| `skipped_variadic` | 707 | 736 |
+| `Incomplete` 函数数 | — | **31**（`NOTDEC_TRACE_PAD_INFO` 计数） |
+
+四个目标调用点全部按预期改写（`NOTDEC_TRACE_PAD` 实测）：
+- `FUN_1a7130 call=FUN_175eb0 D=8 pad_off=-240 defs=1 push_regs=R9`（thunk 穿透生效）；
+- `FUN_84610 call=FUN_ef3f0 D=8 ... push_regs=R9`；
+- `FUN_eee80 call=FUN_ef3f0 ... push_regs=RAX/R9/RSI`；
+- `FUN_334770 call=FUN_29f8a0 ... push_regs=R8/R11`。
+
+对照原始汇编逐条核对一致，例如 `FUN_1a7130`（`1a794f`）
+`push r9; lea rax,[rsp+0x34]; push rax; call FUN_175eb0; pop r10; pop r11`
+⇒ 1 个栈实参（`rax`）+ 1 个补位（`r9`），`D=8` 与 `push_regs=R9` 吻合；
+改写后这条 `load @R9` 与两个回收 `pop` 都消失，只剩两处纯 SP 加法。
+
+`skipped_variadic` 涨 29 是阶段 2 的预期副作用：尾跳变参外部函数（printf 类）
+的 thunk 现在继承 `Variadic`，调用点保守跳过——这是修正，不是回归。
+
+### 6.3 端到端实测（同一快照，`--start-stage register-elimination`，A/B）
+
+A/B 用同一份 stage 输入的两个 pad 产物（旧实现 / 新实现），下游完全相同。
+
+| 指标 | 旧 | 新 |
+|---|---:|---:|
+| R9 活跃性 | `nodes=1242 sources=7 pass_through=997` | `nodes=1241 sources=4 pass_through=999` |
+| R9 源头 | `FUN_1a7130(1130) FUN_84610(1129) FUN_e9a20(1129) FUN_eee80(1129) …` | `FUN_e9a20(1129) FUN_1d52d0(73) FUN_fb2e0(70) FUN_1f0550(43)` |
+| R8 活跃性 | `nodes=478 sources=5 pass_through=362` | **`nodes=139 sources=4 pass_through=86`** |
+| RSI 活跃性 | `nodes=65 sources=2`（含 `FUN_eee80`） | 掉出 Top 列表（源头消失） |
+| interface-pruning `register_reads` | 3 407 | **2 331** |
+| `return_fields` | 6 734 | **5 994** |
+| `local_register_reads` | 504 | 516 |
+| `notdec.unknown` | 19 | 27 |
+| 最终 IR 寄存器读（`--register-read-audit`） | 677 | 691 |
+| IR 大小 | 52.78 MB | 52.60 MB |
+
+`llvm-as` + `opt -passes=verify`（LLVM 22）通过。
+
+**R9 为什么没跟着塌**：三个 reach≈1130 的源头（`FUN_1a7130`/`FUN_84610`/
+`FUN_eee80`）确实没了，但 `FUN_e9a20` 一个源头自己 reach=1129，节点集不变。
+它的 `source_sites` 直接指出根因（`LivenessOriginReports` 的新归因能力在这里
+一步到位）：
+
+```text
+source_sites:
+  FUN_e9a20(reach=1129): bb_e9ad3[8:32) local_read/partial_read(and)
+  FUN_1d52d0(reach=73):  bb_1d5660[8:32) local_read/partial_read(and)
+  FUN_fb2e0(reach=70):   entry[0:64) external_arg/external_call(get_func)
+```
+
+正是**问题 3.2**（`and i24 %RAX_hi, %RCX_hi` 的 `RCX[8:32)`/`R9[8:32)` 需求没在
+summary 之前折成常量 0），交给 `20261129-10` 计划。
+
+### 6.4 代价与后续
+
+- **`notdec.unknown` 19 → 27（+8）**：全部是
+  `range_return_rewrite_missing_value:qfree:R9=8`。原因是 `qfree` 的返回 shape
+  从 `RAX[0:64) RCX[8:24) RDX[8:24) RSI[0:64) R8[0:64) R9[0:64) R11[0:64)`
+  （旧，后 4 个整宽字段本身就是补位 `push/pop` 制造出来的）收成
+  `RAX[0:64) RCX[8:24) RDX[8:24) R9[8:24)`，其中 `R9[8:24)` 是中段需求
+  （`FUN_e9a20` 那条 `and`）沿调用图传来的。旧 IR 里这 8 个调用点的
+  R9 后态是被补位 `pop` 的栈重载"顶掉"的（拿一个垃圾值当值），现在如实落成
+  `notdec.unknown`——**不是新洞，是原来被垃圾定义遮住的洞露出来了**，属
+  `Arch2.md §10.3` 记的"中段位段传播大于物化"。修完 `20261129-10`（同块常量
+  partial_write → partial_read 转发）后 `R9[8:32)` 需求应消失，这 8 条应回落到 19。
+- **最终 IR 寄存器读 677 → 691（+14）**：按 `DEBUG.md §0` 的口径这不是优化目标
+  （假定义消失会把真实缺口暴露成寄存器读/unknown）。逐函数 diff 后只涉及 6 个
+  函数（`FUN_2e9f80`/`FUN_2c6360`/`FUN_248370`/`FUN_2e9550`/`FUN_fb2e0` 各 +1~2
+  个 R8 读，`FUN_28aba0` −2 个 R9 读），全部是"补位 pop 不再定义 R9/R8 之后，
+  函数里本来就有的 `load @R8` 变成调用后读"。方向正确（值优先级：接口值 >
+  寄存器读 > unknown），且 `interface-pruning` 的寄存器读总数降了 1 076。
+- **后续**：①`20261129-10` 的 3.2（`and` 中段常量折叠）能同时收掉 R9 的
+  reach=1129 和这 8 条 unknown；②`20261129-09`（native_frame.keep 死 store）
+  打掉 237 条 callee-saved 入口读；③若还想压 `skipped_incomplete_stack_inputs`
+  的 66：现在剩的都是 `RelativeStackPointer`（动态栈对齐）与 `Unbounded` 偏移
+  （`[rbp+变量索引]`），要做得往下需要真正的偏移区间分析，收益不大。
+
+### 6.5 测试
+
+- `tests/native_stack_pad_slot_test.cpp` 新增 3 个用例，全部通过：
+  - `testScratchRbpIsNotIncomplete`（用例 A：`mov rbp,rdi` + `lea rbp,[rsp-0x20]`
+    两条到达值都读不进栈实参区 ⇒ 不标 `Incomplete`，补位 push 照改）；
+  - `testUnfoldedFramePointerStaysIncomplete`（用例 B：真帧指针 + 第二个 setter
+    使 phase 0 折不动，`[rbp+16]` 读到 `entry_sp+8` ⇒ 仍标 `Incomplete`，不改写）；
+  - `testTailCallThunkStackInputs`（用例 C：两层纯尾调用 thunk 串起来，`D=8`
+    传到底，调用点补位 push 改写）。
+- `ctest -R "native_stack|native_register"`：4/4 通过。
+- `ctest`：仅 `notdec.register_elimination.core`
+  （`mixed call boundary unknown was not attributed to the call`）失败，
+  **已确认与本改动无关**（`git stash` 掉本改动后同样失败，属既有问题）。
+- `scripts/native-fortune-x86_64-regression.sh`、`native-fortune-i386-regression.sh`
+  全通过。

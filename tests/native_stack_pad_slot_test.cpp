@@ -758,6 +758,208 @@ void testUnsupportedAbiSkipped() {
   check(summary.FunctionsSeen == 0, "unsupported ABI does not scan functions");
 }
 
+// Case A：callee 把 RBP 当普通指针寄存器用（`mov rbp,rdi; mov rsi,[rbp+0x60]`），
+// 另一条路径上 `lea rbp,[rsp-0x20]` 只是本地地址、之后也没有访存。
+// phase 0 因为有两个 setter 折不动，但两条 RBP 值都读不进栈实参区，
+// 所以不能把 callee 标成 Incomplete（旧实现只看"有没有 SP 派生值写进 RBP"，
+// 会整函数跳过）。
+void testScratchRbpIsNotIncomplete() {
+  llvm::LLVMContext context;
+  llvm::Module module("stack-pad-slot-scratch-rbp", context);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *rbp = createRegisterGlobal(module, "RBP");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  llvm::GlobalVariable *r10 = createRegisterGlobal(module, "R10");
+  llvm::GlobalVariable *r11 = createRegisterGlobal(module, "R11");
+  (void)createRegisterGlobal(module, "RDI");
+  attachAbi(module);
+
+  auto *type =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), false);
+  llvm::Function *callee = llvm::Function::Create(
+      type, llvm::GlobalValue::InternalLinkage, "scratch_rbp", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", callee);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Type *i64 = builder.getInt64Ty();
+  auto *pointerType = llvm::PointerType::get(context, 0);
+
+  // mov rbp,rdi：RBP 变成调用者传进来的普通指针。
+  llvm::Value *argument = builder.CreateLoad(i64, rbp);
+  builder.CreateStore(argument, rbp);
+  llvm::Value *condition = builder.CreateICmpEQ(argument, builder.getInt64(0));
+  llvm::BasicBlock *heapPath =
+      llvm::BasicBlock::Create(context, "heap_path", callee);
+  llvm::BasicBlock *localPath =
+      llvm::BasicBlock::Create(context, "local_path", callee);
+  builder.CreateCondBr(condition, heapPath, localPath);
+
+  // 堆路径：mov rsi,[rbp+0x60] + 读第 7 个参数（entry_sp+8 -> D = 8）。
+  builder.SetInsertPoint(heapPath);
+  llvm::Value *base = builder.CreateLoad(i64, rbp);
+  builder.CreateLoad(i64, builder.CreateIntToPtr(
+                              builder.CreateAdd(base, builder.getInt64(96)),
+                              pointerType));
+  llvm::Value *stackSlot =
+      builder.CreateAdd(builder.CreateLoad(i64, rsp), builder.getInt64(8));
+  builder.CreateLoad(i64, builder.CreateIntToPtr(stackSlot, pointerType));
+  builder.CreateRetVoid();
+
+  // 本地路径：lea rbp,[rsp-0x20]，之后只把 RBP 当值搬走，不访存。
+  builder.SetInsertPoint(localPath);
+  llvm::Value *local =
+      builder.CreateAdd(builder.CreateLoad(i64, rsp), builder.getInt64(-32));
+  builder.CreateStore(local, rbp);
+  builder.CreateStore(builder.CreateLoad(i64, rbp), rax);
+  builder.CreateRetVoid();
+
+  llvm::Function *caller = buildCaller(module, rsp, r10, r11, "scratch_rbp");
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "scratch-rbp module verifies before the pass");
+
+  notdec::bin2llvm::NativeStackPadSlotOptions options;
+  options.Rewrite = true;
+  (void)notdec::bin2llvm::runNativeFramePointerFold(module);
+  auto summary = notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
+
+  check(summary.SkippedIncompleteStackInputs == 0,
+        "scratch RBP use does not mark the callee incomplete");
+  check(summary.PadPushesRewritten == 1, "scratch RBP callee pad rewritten");
+  check(countLoadsOf(*caller, r10) == 0, "scratch RBP pad register read removed");
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "scratch-rbp module verifies after the pass");
+}
+
+// Case B：真帧指针序言（`mov rbp,rsp`）+ 另一个栈派生 setter，phase 0 折不动。
+// 通过 RBP 读到 entry_sp+8，说明 D 不完整，必须保守跳过。
+void testUnfoldedFramePointerStaysIncomplete() {
+  llvm::LLVMContext context;
+  llvm::Module module("stack-pad-slot-unfolded-frame-pointer", context);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *rbp = createRegisterGlobal(module, "RBP");
+  llvm::GlobalVariable *r10 = createRegisterGlobal(module, "R10");
+  llvm::GlobalVariable *r11 = createRegisterGlobal(module, "R11");
+  (void)createRegisterGlobal(module, "RDI");
+  attachAbi(module);
+
+  auto *type =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), false);
+  llvm::Function *callee = llvm::Function::Create(
+      type, llvm::GlobalValue::InternalLinkage, "unfolded_fp", module);
+  llvm::BasicBlock *entry = llvm::BasicBlock::Create(context, "entry", callee);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Type *i64 = builder.getInt64Ty();
+  auto *pointerType = llvm::PointerType::get(context, 0);
+
+  // push rbp / mov rbp,rsp
+  llvm::Value *savedRbp = builder.CreateLoad(i64, rbp);
+  llvm::Value *sp0 = builder.CreateLoad(i64, rsp);
+  llvm::Value *sp1 = builder.CreateAdd(sp0, builder.getInt64(-8));
+  builder.CreateStore(sp1, rsp);
+  builder.CreateStore(savedRbp, builder.CreateIntToPtr(sp1, pointerType));
+  builder.CreateStore(sp1, rbp);
+  llvm::BasicBlock *framePath =
+      llvm::BasicBlock::Create(context, "frame_path", callee);
+  llvm::BasicBlock *otherPath =
+      llvm::BasicBlock::Create(context, "other_path", callee);
+  builder.CreateCondBr(builder.CreateICmpEQ(savedRbp, builder.getInt64(0)),
+                       framePath, otherPath);
+
+  // 帧指针路径：mov 16(%rbp) -> entry_sp+8，而且这条访问解析不出来。
+  builder.SetInsertPoint(framePath);
+  builder.CreateLoad(
+      i64, builder.CreateIntToPtr(
+               builder.CreateAdd(builder.CreateLoad(i64, rbp),
+                                 builder.getInt64(16)),
+               pointerType));
+  builder.CreateRetVoid();
+
+  // 另一条路径：lea rbp,[rsp-0x20]（第二个 setter，phase 0 因此放弃折叠）。
+  builder.SetInsertPoint(otherPath);
+  builder.CreateStore(
+      builder.CreateAdd(builder.CreateLoad(i64, rsp), builder.getInt64(-32)),
+      rbp);
+  builder.CreateRetVoid();
+
+  llvm::Function *caller = buildCaller(module, rsp, r10, r11, "unfolded_fp");
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "unfolded-frame-pointer module verifies before the pass");
+
+  notdec::bin2llvm::NativeStackPadSlotOptions options;
+  options.Rewrite = true;
+  (void)notdec::bin2llvm::runNativeFramePointerFold(module);
+  auto summary = notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
+
+  check(summary.SkippedIncompleteStackInputs == 1,
+        "unfolded frame pointer stays incomplete");
+  check(summary.PadPushesRewritten == 0,
+        "unknown callee stack inputs are not rewritten");
+  check(countLoadsOf(*caller, r10) == 1, "pad push register read kept");
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "unfolded-frame-pointer module verifies after the pass");
+}
+
+// Case C：纯尾调用 thunk（寄存器重排后 jmp）。thunk 自己不读栈，但目标读
+// 1 个栈参数，所以 thunk 的 D 也是 8，调用点的补位 push 必须被改写。
+// 顺便串两层 thunk，验证传递不动点。
+void testTailCallThunkStackInputs() {
+  llvm::LLVMContext context;
+  llvm::Module module("stack-pad-slot-tail-thunk", context);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rsi = createRegisterGlobal(module, "RSI");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  llvm::GlobalVariable *r10 = createRegisterGlobal(module, "R10");
+  llvm::GlobalVariable *r11 = createRegisterGlobal(module, "R11");
+  attachAbi(module);
+  buildCallee(module, rsp); // "callee"：读 entry_sp+8 -> D = 8
+
+  auto *type =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), false);
+  auto buildThunk = [&](llvm::StringRef name, llvm::StringRef target) {
+    llvm::Function *thunk = llvm::Function::Create(
+        type, llvm::GlobalValue::InternalLinkage, name, module);
+    llvm::BasicBlock *entry = llvm::BasicBlock::Create(context, "entry", thunk);
+    llvm::IRBuilder<> builder(entry);
+    llvm::Type *i64 = builder.getInt64Ty();
+    // mov rax,rdi / mov rdi,rsi / mov rsi,rax（不碰 RSP）
+    llvm::Value *first = builder.CreateLoad(i64, rdi);
+    builder.CreateStore(first, rax);
+    llvm::Value *second = builder.CreateLoad(i64, rsi);
+    builder.CreateStore(second, rdi);
+    builder.CreateStore(first, rsi);
+    llvm::CallInst *call = builder.CreateCall(module.getFunction(target));
+    call->setTailCall(true);
+    builder.CreateRetVoid();
+    return thunk;
+  };
+  buildThunk("thunk_inner", "callee");
+  buildThunk("thunk_outer", "thunk_inner");
+
+  llvm::Function *caller =
+      buildCaller(module, rsp, r10, r11, "thunk_outer");
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "thunk module verifies before the pass");
+
+  notdec::bin2llvm::NativeStackPadSlotOptions options;
+  options.Rewrite = true;
+  (void)notdec::bin2llvm::runNativeFramePointerFold(module);
+  auto summary = notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
+
+  check(summary.SkippedIncompleteStackInputs == 0,
+        "thunk is not marked incomplete");
+  // 三个调用点都说 D=8（thunk_outer->thunk_inner、thunk_inner->callee、
+  // caller->thunk_outer），但只有 caller 那个有真的 push 形态。
+  check(summary.PadSlotsFound == 3, "all three calls with D=8 see a pad slot");
+  check(summary.PadPushesFound == 1, "only the caller has a pad push");
+  check(summary.PadPushesRewritten == 1,
+        "thunk caller pad push rewritten through the tail-call chain");
+  check(countLoadsOf(*caller, r10) == 0,
+        "thunk pad register read removed");
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "thunk module verifies after the pass");
+}
+
 } // namespace
 
 int main() {
@@ -773,6 +975,9 @@ int main() {
   testRealSaveAtReusedAddress();
   testFramePointerCalleePad();
   testFramePointerFoldInStatisticsMode();
+  testScratchRbpIsNotIncomplete();
+  testUnfoldedFramePointerStaysIncomplete();
+  testTailCallThunkStackInputs();
   testUnsupportedAbiSkipped();
   if (Failures != 0) {
     std::cerr << Failures << " failure(s)\n";

@@ -3,6 +3,7 @@
 #include "core/NotDecMetadata.h"
 
 #include "notdec-bin2llvm/intrinsics/NativeRegisterPartialRead.h"
+#include "notdec-bin2llvm/intrinsics/NativeRegisterPartialWrite.h"
 
 #include "notdec-bin2llvm/abi/NativeAbi.h"
 #include "notdec-bin2llvm/passes/stack/NativeStackAddress.h"
@@ -22,6 +23,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <limits>
 #include <map>
 #include <optional>
 #include <set>
@@ -139,17 +141,45 @@ struct CalleeStackInfo {
   uint64_t Bytes = 0;
   bool Variadic = false;
   bool Escaped = false;
-  // 帧指针折叠之后仍有无法解析的 RBP 派生访存，D 只是一部分。
+  // 帧指针折叠之后仍有无法解析且可能进入栈实参区的访存，D 只是一部分。
   bool Incomplete = false;
+  // 零栈偏移的纯尾调用目标：(callee, 尾跳点的 SP 相对 entry_sp 的偏移)。
+  // 本函数没有调整栈帧时，callee 读的栈实参就是本函数读的栈实参，
+  // 所以 D 要取两者的并集。
+  std::vector<std::pair<const llvm::Function *, int64_t>> TailTargets;
 };
 
-// value 是否被当作内存指针使用（或经过算术/phi 之后被当作指针）。
-// 用于发现“帧指针 load 折叠没覆盖到、但仍被当栈基址使用”的 RBP 读。
-bool valueFeedsMemoryAccess(llvm::Value *value,
+// value 是否被当作内存指针使用（或经过算术/phi 之后被当作指针），
+// 同时记录"从 value 到访存点累积的常量偏移"。
+//
+// 只回答"有没有访存"不够：`lea rbp,[rsp-0x58]` 也是 SP 派生值，但它指向的
+// 是本地栈槽，`[rbp+0x20]` 仍然在 entry_sp 以下，不会读到栈实参。是否越界
+// 取决于累积偏移，所以这里一起算出来。
+struct MemoryAccessProbe {
+  bool Found = false;
+  // 偏移不是常量（变量加法、未知指针算术…）：无法界定访问位置。
+  bool Unbounded = false;
+  int64_t MaxDelta = std::numeric_limits<int64_t>::min();
+
+  void note(int64_t delta) {
+    Found = true;
+    MaxDelta = std::max(MaxDelta, delta);
+  }
+  void noteUnbounded() {
+    Found = true;
+    Unbounded = true;
+  }
+  int64_t outreach() const {
+    return MaxDelta == std::numeric_limits<int64_t>::min() ? 0 : MaxDelta;
+  }
+};
+
+void probeMemoryAccessOffset(llvm::Value *value,
                             llvm::SmallPtrSetImpl<llvm::Value *> &seen,
-                            unsigned depth = 0) {
+                            int64_t delta, unsigned depth,
+                            MemoryAccessProbe &probe) {
   if (value == nullptr || depth > 8 || !seen.insert(value).second) {
-    return false;
+    return;
   }
   for (llvm::User *user : value->users()) {
     auto *inst = llvm::dyn_cast<llvm::Instruction>(user);
@@ -158,45 +188,246 @@ bool valueFeedsMemoryAccess(llvm::Value *value,
     }
     if (auto *load = llvm::dyn_cast<llvm::LoadInst>(inst)) {
       if (load->getPointerOperand()->stripPointerCasts() == value) {
-        return true;
+        probe.note(delta);
       }
       continue;
     }
     if (auto *store = llvm::dyn_cast<llvm::StoreInst>(inst)) {
       if (store->getPointerOperand()->stripPointerCasts() == value) {
-        return true;
+        probe.note(delta);
       }
       continue;
     }
-    if (llvm::isa<llvm::BinaryOperator>(inst) ||
-        llvm::isa<llvm::CastInst>(inst) ||
-        llvm::isa<llvm::GetElementPtrInst>(inst) ||
-        llvm::isa<llvm::PHINode>(inst) ||
-        llvm::isa<llvm::SelectInst>(inst)) {
-      if (valueFeedsMemoryAccess(inst, seen, depth + 1)) {
-        return true;
+    if (auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(inst)) {
+      if (gep->getPointerOperand()->stripPointerCasts() != value) {
+        continue;
       }
+      llvm::APInt byteOffset(
+          gep->getModule()->getDataLayout().getIndexSizeInBits(
+              gep->getPointerAddressSpace()),
+          0);
+      if (gep->hasAllConstantIndices() &&
+          gep->accumulateConstantOffset(gep->getModule()->getDataLayout(),
+                                        byteOffset)) {
+        probeMemoryAccessOffset(gep, seen, delta + byteOffset.getSExtValue(),
+                                depth + 1, probe);
+      } else {
+        probe.noteUnbounded();
+      }
+      continue;
+    }
+    if (llvm::isa<llvm::CastInst>(inst) || llvm::isa<llvm::PHINode>(inst) ||
+        llvm::isa<llvm::SelectInst>(inst)) {
+      probeMemoryAccessOffset(inst, seen, delta, depth + 1, probe);
+      continue;
+    }
+    auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(inst);
+    if (binary == nullptr) {
+      continue;
+    }
+    llvm::Value *other = binary->getOperand(0) == value ? binary->getOperand(1)
+                                                        : binary->getOperand(0);
+    auto *constant = llvm::dyn_cast<llvm::ConstantInt>(other);
+    switch (binary->getOpcode()) {
+    case llvm::Instruction::Add:
+      if (constant != nullptr) {
+        probeMemoryAccessOffset(inst, seen, delta + constant->getSExtValue(),
+                                depth + 1, probe);
+      } else {
+        probe.noteUnbounded();
+      }
+      break;
+    case llvm::Instruction::Sub:
+      // 只有 value 是被减数时偏移方向才确定。
+      if (constant != nullptr && binary->getOperand(0) == value) {
+        probeMemoryAccessOffset(inst, seen, delta - constant->getSExtValue(),
+                                depth + 1, probe);
+      } else {
+        probe.noteUnbounded();
+      }
+      break;
+    case llvm::Instruction::And:
+      // 对齐掩码只会让地址不高于原值，偏移上界不变。
+      probeMemoryAccessOffset(inst, seen, delta, depth + 1, probe);
+      break;
+    default:
+      probe.noteUnbounded();
+      break;
+    }
+  }
+}
+
+// `load @RBP` 的到达定义值：每条路径停在最近的一次写。
+struct RbpReachingValue {
+  // 整寄存器写时为 store 的值；看不全的 part 写时为 nullptr。
+  llvm::Value *Value = nullptr;
+  // 这次写已经把 RBP 变成"不可能是 64 位栈地址"的值：常量 0 写进
+  // offset >= 32 的高半部分（`mov ebp, x` 的零扩展就是这条）。
+  // 此时 RBP 只可能是一个 < 2^32 的偏移，不可能是 entry_sp 坐标系里的地址。
+  bool KillsStackPointer = false;
+};
+
+// 判断一次 partial_write 是"整寄存器写"、"清掉指针高位"还是"看不全"。
+// 返回 true 表示已把这次写归类完（整写 / 清高位），false 表示看不全。
+bool classifyPartialWrite(const NativeRegisterPartialWriteInfo &partial,
+                          RbpReachingValue &value) {
+  if (partial.BitOffset == 0 && partial.WriteWidth == partial.FullWidth) {
+    value.Value = partial.Value;
+    return true;
+  }
+  // `mov ebp,x` 的零扩展由 lifter 单独发一次"常量 0 写到 offset 32"的
+  // part 写表示；只有这次写才真的把 RBP 变成 < 2^32 的偏移。低 32 位那次
+  // part 写本身不清高位，所以不能单独据此判定安全。
+  if (auto *constant =
+          llvm::dyn_cast_or_null<llvm::ConstantInt>(partial.Value)) {
+    if (constant->isZero() && partial.BitOffset >= 32) {
+      value.KillsStackPointer = true;
+      return true;
     }
   }
   return false;
 }
 
-// 该函数是否有一个把 RSP 派生值写进 @RBP 的 setter（`mov %rsp,%rbp`）。
-// 没有 setter 时 RBP 只是普通寄存器，它的 load 不是栈基址，不能按帧指针
-// 不完整处理。
-bool hasFramePointerSetter(llvm::Function &function,
-                          NativeStackAddressAnalysis &addresses) {
+struct RbpReachingValues {
+  std::vector<RbpReachingValue> Values;
+  // 路径太多 / 有看不清的 part 写：不能证明定义集完整。
+  bool Unresolved = false;
+  // 某条路径一直到函数入口都没有再写 RBP：值是调用者的 RBP。
+  bool ReachedEntry = false;
+};
+
+void collectRbpReachingValues(llvm::LoadInst &load,
+                              RbpReachingValues &result) {
+  constexpr size_t MaxBlocks = 64;
+  constexpr size_t MaxValues = 16;
+  std::vector<llvm::BasicBlock *> work{load.getParent()};
+  llvm::SmallPtrSet<llvm::BasicBlock *, 16> visited;
+  while (!work.empty()) {
+    llvm::BasicBlock *block = work.back();
+    work.pop_back();
+    if (!visited.insert(block).second) {
+      continue;
+    }
+    if (visited.size() > MaxBlocks) {
+      result.Unresolved = true;
+      break;
+    }
+    bool pathStopped = false;
+    llvm::Instruction *inst = block == load.getParent() ? load.getPrevNode()
+                                                        : block->getTerminator();
+    for (; inst != nullptr; inst = inst->getPrevNode()) {
+      if (auto *store = llvm::dyn_cast<llvm::StoreInst>(inst)) {
+        if (registerNameOf(store->getPointerOperand()) != "RBP") {
+          continue;
+        }
+        RbpReachingValue value;
+        value.Value = store->getValueOperand();
+        result.Values.push_back(value);
+        pathStopped = true;
+        break;
+      }
+      if (auto *call = llvm::dyn_cast<llvm::CallBase>(inst)) {
+        std::optional<NativeRegisterPartialWriteInfo> partial =
+            parseNativeRegisterPartialWrite(*call);
+        if (!partial || partial->Global == nullptr ||
+            registerNameOf(partial->Global) != "RBP") {
+          continue;
+        }
+        RbpReachingValue value;
+        if (!classifyPartialWrite(*partial, value)) {
+          result.Unresolved = true;
+        }
+        result.Values.push_back(value);
+        pathStopped = true;
+        break;
+      }
+    }
+    if (pathStopped) {
+      if (result.Values.size() > MaxValues) {
+        result.Unresolved = true;
+        break;
+      }
+      continue;
+    }
+    if (llvm::pred_empty(block)) {
+      result.ReachedEntry = true;
+      continue;
+    }
+    for (llvm::BasicBlock *predecessor : llvm::predecessors(block)) {
+      work.push_back(predecessor);
+    }
+  }
+}
+
+// 兜底：函数里所有写 RBP 的值（不分路径、不管是否到达）。
+// 到达定义集不完整（路径太多 / 有看不清的 part 写）时用它证明"没有一个
+// 写能落进栈实参区"。它比到达定义集更宽，所以只会多标，不会漏标。
+void collectAllRbpWrites(llvm::Function &function,
+                         std::vector<RbpReachingValue> &out,
+                         bool &overflow) {
+  constexpr size_t MaxWrites = 64;
   for (llvm::Instruction &inst : llvm::instructions(function)) {
-    auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst);
-    if (store == nullptr) {
+    RbpReachingValue value;
+    if (auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+      if (registerNameOf(store->getPointerOperand()) != "RBP") {
+        continue;
+      }
+      value.Value = store->getValueOperand();
+    } else if (auto *call = llvm::dyn_cast<llvm::CallBase>(&inst)) {
+      std::optional<NativeRegisterPartialWriteInfo> partial =
+          parseNativeRegisterPartialWrite(*call);
+      if (!partial || partial->Global == nullptr ||
+          registerNameOf(partial->Global) != "RBP") {
+        continue;
+      }
+      if (!classifyPartialWrite(*partial, value)) {
+        value = RbpReachingValue();
+      }
+    } else {
       continue;
     }
-    if (registerNameOf(store->getPointerOperand()) != "RBP") {
-      continue;
+    out.push_back(value);
+    if (out.size() > MaxWrites) {
+      overflow = true;
+      return;
     }
-    if (addresses.addressForIntegerValue(store->getValueOperand())) {
+  }
+}
+
+// 这个 RBP 值（配合访问偏移）是否可能落进本函数的栈实参区。
+bool rbpValueReachesStackArguments(const RbpReachingValue &value,
+                                   const NativeStackAddressAnalysis &addresses,
+                                   const MemoryAccessProbe &probe,
+                                   uint64_t stackShift) {
+  if (value.KillsStackPointer) {
+    return false;
+  }
+  // 看不全的 part 写：高位可能是之前的栈基址。
+  if (value.Value == nullptr) {
+    return true;
+  }
+  std::optional<NativeStackAddress> address =
+      addresses.addressForIntegerValue(value.Value);
+  if (!address) {
+    // 不是可解析的栈地址。这里不再把"从栈上读回来的值"当成可疑：栈槽里
+    // 装的更常见的是栈实参本身或普通局部变量，把它们当可疑会让几乎每个
+    // 保存/恢复 RBP 的函数都被标 Incomplete，而"spill 后再装回 RBP"这类
+    // 形态与现有直接地址路径一样，属于已知不覆盖的别名盲区。
+    return false;
+  }
+  switch (address->Kind) {
+  case NativeStackAddressKind::NativeFrame:
+    // 本地栈帧（相位 2 之后才出现），永远在 entry_sp 以下。
+    return false;
+  case NativeStackAddressKind::RelativeStackPointer:
+    // 对齐过的 SP 基址：与 entry_sp 的换算未知，保守。
+    return true;
+  case NativeStackAddressKind::EntryStackPointer:
+    if (probe.Unbounded) {
       return true;
     }
+    return address->Offset + probe.outreach() >=
+           static_cast<int64_t>(stackShift);
   }
   return false;
 }
@@ -375,24 +606,120 @@ CalleeStackInfo computeCalleeStackInfo(llvm::Function &function,
       }
     }
   }
-  // phase 0 之后还剩 load @RBP 被当作内存指针使用，说明这条 RBP 读没有
-  // 被证明是帧基址（例如帧指针没有被唯一 setter 证明、或 RBP 被当普通寄存器）。
-  // 这时 D 只是部分读集，不能当作 exact；保守标 Incomplete，调用方跳过。
-  if (hasFramePointerSetter(function, addresses)) {
-    for (llvm::Instruction &inst : llvm::instructions(function)) {
-      auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst);
-      if (load == nullptr || load->isVolatile() || load->isAtomic()) {
+  // phase 0 之后还剩 load @RBP 被当内存指针使用，说明这条 RBP 读没有被证明
+  // 是帧基址。但 phase 0 折不动不等于它就是栈基址：-fomit-frame-pointer 下
+  // 编译器常拿 RBP 当普通指针寄存器（`mov rbp,rdi; mov rsi,[rbp+0x60]`），
+  // 或者存一个本地地址（`lea rbp,[rsp+0x10]`，偏移在 entry_sp 以下）。
+  // 只有"某个到达定义可能 entry_sp 派生、且累积偏移能越过 stackShift"时，
+  // D 才真的不完整。
+  const char *traceInfo = getenv("NOTDEC_TRACE_PAD_INFO");
+  for (llvm::Instruction &inst : llvm::instructions(function)) {
+    auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst);
+    if (load == nullptr || load->isVolatile() || load->isAtomic()) {
+      continue;
+    }
+    if (registerNameOf(load->getPointerOperand()) != "RBP") {
+      continue;
+    }
+    llvm::SmallPtrSet<llvm::Value *, 16> seen;
+    MemoryAccessProbe probe;
+    probeMemoryAccessOffset(load, seen, 0, 0, probe);
+    if (!probe.Found) {
+      continue;
+    }
+    RbpReachingValues reaching;
+    collectRbpReachingValues(*load, reaching);
+    bool dangerous = false;
+    if (reaching.Unresolved ||
+        (reaching.Values.empty() && !reaching.ReachedEntry)) {
+      // 到达定义看不全：退回函数级的全部 RBP 写，能证明安全就继续。
+      std::vector<RbpReachingValue> writes;
+      bool overflow = false;
+      collectAllRbpWrites(function, writes, overflow);
+      if (overflow) {
+        dangerous = true;
+      }
+      for (const RbpReachingValue &value : writes) {
+        if (!dangerous &&
+            rbpValueReachesStackArguments(value, addresses, probe, stackShift)) {
+          dangerous = true;
+        }
+      }
+      if (!dangerous) {
         continue;
       }
-      if (registerNameOf(load->getPointerOperand()) != "RBP") {
-        continue;
-      }
-      llvm::SmallPtrSet<llvm::Value *, 16> seen;
-      if (valueFeedsMemoryAccess(load, seen)) {
-        info.Incomplete = true;
-        return info;
+      reaching.Values = std::move(writes);
+      reaching.Unresolved = true;
+    }
+    for (const RbpReachingValue &value : reaching.Values) {
+      if (!dangerous &&
+          rbpValueReachesStackArguments(value, addresses, probe, stackShift)) {
+        dangerous = true;
       }
     }
+    if (!dangerous) {
+      continue;
+    }
+    info.Incomplete = true;
+    if (traceInfo != nullptr) {
+      llvm::errs() << "PADINFO incomplete fn=" << function.getName()
+                   << " rbp_load=" << load->getParent()->getName()
+                   << " delta=" << (probe.Unbounded ? -1 : probe.outreach())
+                   << " unbounded=" << (probe.Unbounded ? 1 : 0)
+                   << " bases=" << reaching.Values.size()
+                   << " unresolved=" << (reaching.Unresolved ? 1 : 0)
+                   << " reached_entry=" << (reaching.ReachedEntry ? 1 : 0)
+                   << "\n";
+      for (const RbpReachingValue &value : reaching.Values) {
+        llvm::errs() << "PADINFO   base=";
+        if (value.KillsStackPointer) {
+          llvm::errs() << "zeroed-high-half\n";
+          continue;
+        }
+        if (value.Value == nullptr) {
+          llvm::errs() << "partial-write\n";
+          continue;
+        }
+        std::string detail;
+        llvm::raw_string_ostream stream(detail);
+        value.Value->printAsOperand(stream, false);
+        stream.flush();
+        llvm::errs() << detail;
+        if (std::optional<NativeStackAddress> resolved =
+                addresses.addressForIntegerValue(value.Value)) {
+          llvm::errs() << " kind=" << static_cast<int>(resolved->Kind)
+                       << " off=" << resolved->Offset;
+        } else {
+          llvm::errs() << " kind=opaque";
+        }
+        llvm::errs() << "\n";
+      }
+    }
+    return info;
+  }
+
+  // 纯尾调用（控制转移）目标：本函数没有调整过栈帧就跳过去，callee 看到的
+  // 栈实参位置与本函数完全相同。这里先记下目标，传递闭包在调用方做。
+  for (llvm::Instruction &inst : llvm::instructions(function)) {
+    auto *call = llvm::dyn_cast<llvm::CallInst>(&inst);
+    if (call == nullptr || !call->isTailCall()) {
+      continue;
+    }
+    llvm::Function *callee = call->getCalledFunction();
+    if (callee == nullptr || callee->isDeclaration() || callee == &function) {
+      continue;
+    }
+    std::optional<NativeStackAddress> sp = addresses.stackPointerBefore(*call);
+    if (!sp) {
+      // 尾跳点的 SP 不明：目标读哪些栈槽无法换算。
+      info.Incomplete = true;
+      continue;
+    }
+    if (sp->Kind != NativeStackAddressKind::EntryStackPointer) {
+      info.Incomplete = true;
+      continue;
+    }
+    info.TailTargets.emplace_back(callee, sp->Offset);
   }
   (void)sawStackInput;
   info.Known = true;
@@ -1418,6 +1745,63 @@ runNativeStackPadSlotPhase(llvm::Module &module,
                        computeCalleeStackInfo(function, stackPointer,
                                               abi->StackPointerRegister,
                                               abi->StackShift, layout));
+  }
+
+  // 沿纯尾调用边做单调不动点（max/OR），把 thunk 的 D 与保守标记传下去。
+  // 环天然收敛：D 是"读到的最远偏移"的上确界，环里的成员各自贡献自己的
+  // 读集，没有额外信息可以流进来，所以不需要为环单独标 Incomplete。
+  // 传递必须在 pad 判定之前完成，否则 thunk 的 D 还是本地那个 0。
+  std::vector<const llvm::Function *> tailThunks;
+  for (const auto &entry : calleeInfo) {
+    if (!entry.second.TailTargets.empty()) {
+      tailThunks.push_back(entry.first);
+    }
+  }
+  constexpr unsigned MaxPropagationRounds = 8;
+  for (unsigned round = 0; round < MaxPropagationRounds; ++round) {
+    bool changed = false;
+    for (const llvm::Function *function : tailThunks) {
+      CalleeStackInfo &info = calleeInfo[function];
+      for (const auto &[target, offset] : info.TailTargets) {
+        auto found = calleeInfo.find(target);
+        if (found == calleeInfo.end()) {
+          continue;
+        }
+        const CalleeStackInfo &callee = found->second;
+        if (callee.Variadic && !info.Variadic) {
+          info.Variadic = true;
+          changed = true;
+        }
+        if (callee.Escaped && !info.Escaped) {
+          info.Escaped = true;
+          changed = true;
+        }
+        if (callee.Incomplete && !info.Incomplete) {
+          info.Incomplete = true;
+          changed = true;
+        }
+        if (!callee.Known && info.Known) {
+          info.Known = false;
+          changed = true;
+        }
+        if (offset < 0) {
+          // 尾跳点比 entry_sp 还低：栈实参的位置要整体下移，无法换算。
+          if (!info.Incomplete) {
+            info.Incomplete = true;
+            changed = true;
+          }
+          continue;
+        }
+        uint64_t shifted = callee.Bytes + static_cast<uint64_t>(offset);
+        if (shifted > info.Bytes) {
+          info.Bytes = shifted;
+          changed = true;
+        }
+      }
+    }
+    if (!changed) {
+      break;
+    }
   }
 
   for (llvm::Function &function : module) {
