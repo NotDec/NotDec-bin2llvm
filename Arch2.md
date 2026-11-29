@@ -188,6 +188,9 @@ ELF 机器码
   -> post-rewrite cleanup 循环
       首轮按最终值链收集返回绑定填 ret；多轮 InstCombine + 删死 store；再清残余栈帧/canary
   -> NativeRegisterFinalCleanup（删无用全局/helper，统计残留）
+  -> InstCombine + BDCE（final-cleanup 把 reg.insert/extract 展开成位运算后，先把
+       "只喂给死位"的生产链按位切掉；没有这一步 interface-pruning 会把假依赖当真实消费）
+  -> interface-pruning（外层收敛：裁 → 化简+BDCE → 再裁，无删改即停）
   -> .ll / .bc
 ```
 
@@ -243,6 +246,10 @@ struct 撑大，aggregate 整块转发让使用闭包把接口图连成大分量
    `ReturnEntryMask ∩ live` 加回调用点的 live，跨函数活跃性因此是双向 worklist 定点。
 4. **interface-pruning 只裁发明通道**：sink 只认 ABI 输出槽、ABI 实参、逃逸内存 store、
    branch/switch、resume；address-taken 整块保守；一次全局使用闭包决定签名、一次函数体重建。
+   裁剪只改签名、不改函数体内的值图（重建时保留下来的指令会把它需要的 operand 全部拉回来），
+   所以"死值"必须先由上游（BDCE/段拆分）清掉，pruning 才能看到干净的消费关系；
+   stage 自带外层收敛（`interface-pruning.options.rounds`，默认 2）：裁完跑一轮
+   InstCombine+BDCE 再裁，无新增裁剪即停。
 5. **边界保持寄存器读**：unknown external / indirect 调用后的非 ABI post-state 是信息缺失
    边界，宁可留寄存器读也不落 `notdec.unknown`（值优先级：接口值 > 寄存器读 > unknown）。
 6. **未知外部参数仍按调用点证据推断**（`Local` 前缀 + vararg 尾参），不用"假设读全部 ABI

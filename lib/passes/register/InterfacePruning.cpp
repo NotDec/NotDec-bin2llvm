@@ -1085,6 +1085,12 @@ llvm::Value *FunctionMaterializer::insertValue(llvm::Value *created,
                                                llvm::BasicBlock *block,
                                                llvm::Instruction *insertBefore) {
   auto *instruction = llvm::cast<llvm::Instruction>(created);
+  // insertBefore 可能属于另一块（逐字段填充 phi 入边时会带着前驱的终结符往
+  // 下传）。跨块时按 block 自己的位置收尾，否则会把指令插进错误的块，
+  // 造成"Instruction does not dominate all uses"。
+  if (insertBefore != nullptr && insertBefore->getParent() != block) {
+    insertBefore = nullptr;
+  }
   if (insertBefore != nullptr) {
     instruction->insertBefore(insertBefore);
   } else if (llvm::Instruction *terminator = block->getTerminator()) {
@@ -1098,19 +1104,21 @@ llvm::Value *FunctionMaterializer::insertValue(llvm::Value *created,
 void FunctionMaterializer::insertCloned(
     llvm::Instruction *clone, const llvm::Instruction &oldInst,
     llvm::BasicBlock *block, llvm::Instruction *insertBefore) {
+  // 克隆一律按"旧指令在旧块里的相对顺序"落位。不能用 insertBefore：
+  // 逐字段填充 phi 入边 / ret 时会带着插入点做 DFS 式按需克隆，同一个块里的
+  // 多条克隆会被依次塞到插入点前面，块内顺序变成 DFS 序（被依赖的定义可能
+  // 排在用它之后），导致 "Instruction does not dominate all uses"。
+  // 按旧顺序号落位既保持块内支配关系，也保证被拉进来的定义仍在本块原位。
   unsigned index = OldOrder.at(&oldInst);
-  if (insertBefore != nullptr) {
-    clone->insertBefore(insertBefore);
+  (void)insertBefore;
+  auto &clones = BlockClones[block];
+  auto next = clones.upper_bound(index);
+  if (next != clones.end()) {
+    clone->insertBefore(next->second);
+  } else if (llvm::Instruction *terminator = block->getTerminator()) {
+    clone->insertBefore(terminator);
   } else {
-    auto &clones = BlockClones[block];
-    auto next = clones.upper_bound(index);
-    if (next != clones.end()) {
-      clone->insertBefore(next->second);
-    } else if (llvm::Instruction *terminator = block->getTerminator()) {
-      clone->insertBefore(terminator);
-    } else {
-      clone->insertInto(block, block->end());
-    }
+    clone->insertInto(block, block->end());
   }
   BlockClones[block][index] = clone;
 }

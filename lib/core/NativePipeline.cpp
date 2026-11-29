@@ -29,6 +29,7 @@
 #include "llvm/Support/ModRef.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Transforms/InstCombine/InstCombine.h"
+#include "llvm/Transforms/Scalar/BDCE.h"
 #include "llvm/Transforms/Scalar/EarlyCSE.h"
 #include "llvm/Transforms/Scalar/SimplifyCFG.h"
 
@@ -234,19 +235,13 @@ bool verifyStageOutput(NativePipelineContext &Context, size_t Index,
 
 // --- 各 stage 的执行 --------------------------------------------------------
 
-bool runInstCombineStage(const NativeStageConfig &Stage,
-                         NativePipelineContext &Context, StringRef Path,
-                         std::string &Error) {
-  std::set<std::string> Excluded;
-  std::string OptionsPath = (Path + ".options").str();
-  if (!resolveNativeFunctionSelectors(Context.Module,
-                                      Context.FunctionIdentities,
-                                      Stage.InstCombine.Exclude,
-                                      OptionsPath + ".exclude",
-                                      /*IncludeDeclarations=*/false, Excluded,
-                                      Error)) {
-    return false;
-  }
+// 跑"函数级化简"（InstCombine [+BDCE] [+EarlyCSE]）。除了 instcombine stage，
+// interface-pruning 的收敛轮次也复用它：重建函数体之后必须先把新露出的
+// zext/shl/and/or 死位切掉，再裁一次才有收益。
+bool runFunctionSimplification(llvm::Module &Module,
+                               const std::set<std::string> &Pinned,
+                               bool EarlyCSE, bool Bdce,
+                               const std::set<std::string> &Excluded) {
   llvm::LoopAnalysisManager LoopAnalysis;
   llvm::FunctionAnalysisManager FunctionAnalysis;
   llvm::CGSCCAnalysisManager CGSCCAnalysis;
@@ -260,22 +255,45 @@ bool runInstCombineStage(const NativeStageConfig &Stage,
                                ModuleAnalysis);
 
   llvm::FunctionPassManager FunctionPasses;
-  if (Stage.InstCombine.EarlyCSE) {
+  if (EarlyCSE) {
     FunctionPasses.addPass(llvm::EarlyCSEPass());
   }
   FunctionPasses.addPass(llvm::InstCombinePass());
+  if (Bdce) {
+    FunctionPasses.addPass(llvm::BDCEPass());
+    // BDCE 删掉死位生产者后常留下可折叠的残余（zext/trunc/or 链），再折一次。
+    FunctionPasses.addPass(llvm::InstCombinePass());
+  }
   FunctionPasses.addPass(llvm::SimplifyCFGPass());
-  for (llvm::Function &Function : Context.Module) {
+  for (llvm::Function &Function : Module) {
     if (Function.isDeclaration()) {
       continue;
     }
     std::string Name = Function.getName().str();
-    if (Context.PinnedFunctions.count(Name) != 0 ||
-        Excluded.count(Name) != 0) {
+    if (Pinned.count(Name) != 0 || Excluded.count(Name) != 0) {
       continue;
     }
     FunctionPasses.run(Function, FunctionAnalysis);
   }
+  return true;
+}
+
+bool runInstCombineStage(const NativeStageConfig &Stage,
+                         NativePipelineContext &Context, StringRef Path,
+                         std::string &Error) {
+  std::set<std::string> Excluded;
+  std::string OptionsPath = (Path + ".options").str();
+  if (!resolveNativeFunctionSelectors(Context.Module,
+                                      Context.FunctionIdentities,
+                                      Stage.InstCombine.Exclude,
+                                      OptionsPath + ".exclude",
+                                      /*IncludeDeclarations=*/false, Excluded,
+                                      Error)) {
+    return false;
+  }
+  runFunctionSimplification(Context.Module, Context.PinnedFunctions,
+                            Stage.InstCombine.EarlyCSE,
+                            Stage.InstCombine.Bdce, Excluded);
   return true;
 }
 
@@ -438,44 +456,77 @@ bool runInterfacePruningStage(const NativeStageConfig &Stage,
   NativeInterfacePruningOptions Options;
   Options.Report = Config.Report;
   Options.PinnedFunctions = &Context.PinnedFunctions;
-  NativeInterfacePruningResult Result =
-      analyzeNativeInterface(Context.Module, Options);
-  // 配置开关：不裁返回/形参时，把 kept 集合补全（闭包本身不变）。
-  if (!Config.RemoveReturns) {
-    for (auto &[name, kept] : Result.KeptReturns) {
-      kept.clear();
-      llvm::Function *function = Context.Module.getFunction(name);
-      if (function == nullptr) {
-        continue;
+  const unsigned Rounds = std::max(1u, Config.Rounds);
+  NativeInterfacePruningResult Result;
+  NativeInterfaceMaterializeSummary Applied;
+  for (unsigned Round = 0; Round < Rounds; ++Round) {
+    // 第 2 轮起：先把上一轮重建函数体后露出来的死值切掉，再重新分析。
+    if (Round != 0) {
+      runFunctionSimplification(Context.Module, Context.PinnedFunctions,
+                                /*EarlyCSE=*/true, /*Bdce=*/true, {});
+    }
+    Result = analyzeNativeInterface(Context.Module, Options);
+    if (Round != 0) {
+      // 分析已经说明没有可裁的了：不必再重建一次整个模块。
+      size_t Removable = 0;
+      for (const auto &Entry : Result.UnusedParams) {
+        Removable += Entry.second.size();
       }
-      llvm::Type *returnType = function->getReturnType();
-      unsigned fields = 0;
-      if (auto *structType = llvm::dyn_cast<llvm::StructType>(returnType)) {
-        fields = structType->getNumElements();
-      } else if (!returnType->isVoidTy()) {
-        fields = 1;
+      for (const auto &Entry : Result.DroppedReturns) {
+        Removable += Entry.second.size();
       }
-      for (unsigned index = 0; index < fields; ++index) {
-        kept.push_back(index);
+      if (Removable == 0) {
+        break;
       }
     }
-  }
-  if (!Config.RemoveParams) {
-    for (auto &[name, kept] : Result.KeptParams) {
-      kept.clear();
-      llvm::Function *function = Context.Module.getFunction(name);
-      if (function == nullptr) {
-        continue;
-      }
-      for (unsigned index = 0; index < function->arg_size(); ++index) {
-        kept.push_back(index);
+    // 配置开关：不裁返回/形参时，把 kept 集合补全（闭包本身不变）。
+    if (!Config.RemoveReturns) {
+      for (auto &[name, kept] : Result.KeptReturns) {
+        kept.clear();
+        llvm::Function *function = Context.Module.getFunction(name);
+        if (function == nullptr) {
+          continue;
+        }
+        llvm::Type *returnType = function->getReturnType();
+        unsigned fields = 0;
+        if (auto *structType = llvm::dyn_cast<llvm::StructType>(returnType)) {
+          fields = structType->getNumElements();
+        } else if (!returnType->isVoidTy()) {
+          fields = 1;
+        }
+        for (unsigned index = 0; index < fields; ++index) {
+          kept.push_back(index);
+        }
       }
     }
+    if (!Config.RemoveParams) {
+      for (auto &[name, kept] : Result.KeptParams) {
+        kept.clear();
+        llvm::Function *function = Context.Module.getFunction(name);
+        if (function == nullptr) {
+          continue;
+        }
+        for (unsigned index = 0; index < function->arg_size(); ++index) {
+          kept.push_back(index);
+        }
+      }
+    }
+    NativeInterfaceMaterializeSummary RoundApplied =
+        materializeNativeInterfaces(Context.Module, Result);
+    Applied.Functions = RoundApplied.Functions;
+    Applied.ParamsRemoved += RoundApplied.ParamsRemoved;
+    Applied.ReturnFieldsRemoved += RoundApplied.ReturnFieldsRemoved;
+    if (Config.Report) {
+      llvm::errs() << "Native interface pruning round " << Round + 1 << ": ";
+      printNativeInterfacePruning(Result, llvm::errs());
+    }
+    // 本轮没有裁掉任何东西：已经收敛，没必要再化简 + 重分析。
+    if (RoundApplied.ParamsRemoved == 0 &&
+        RoundApplied.ReturnFieldsRemoved == 0) {
+      break;
+    }
   }
-  NativeInterfaceMaterializeSummary Applied =
-      materializeNativeInterfaces(Context.Module, Result);
   if (Config.Report) {
-    printNativeInterfacePruning(Result, llvm::errs());
     llvm::errs() << "Native interface materialization: functions="
                  << Applied.Functions
                  << " params_removed=" << Applied.ParamsRemoved

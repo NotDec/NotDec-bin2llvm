@@ -103,6 +103,10 @@ struct NativeStackFrameRewriteConfig {
 
 struct NativeInstCombineOptions {
   bool EarlyCSE = false;
+  // BDCE（Bit-Tracking DCE）：按"被杀死的位"删指令。native 侧的
+  // notdec.reg.insert/extract 展开成 zext/shl/and/or 之后，高段只有死位参与，
+  // InstCombine 局部看不到跨多层的死位，必须靠 BDCE 的位级 DCE 才能切掉。
+  bool Bdce = false;
   std::vector<NativeFunctionSelector> Exclude;
 };
 
@@ -138,6 +142,9 @@ struct NativeInterfacePruningConfig {
   bool RemoveReturns = true;
   bool RemoveParams = true;
   bool Report = true;
+  // 外层收敛：裁掉字段/形参后重建函数体会暴露新的死值，跑一轮
+  // InstCombine+BDCE 再裁一次；没有新增裁剪就提前停。1 = 只裁一轮。
+  unsigned Rounds = 2;
 };
 
 struct NativeFinalCleanupOptions {

@@ -67,6 +67,20 @@ bool readBool(const Object &Obj, StringRef Key, bool &Out, StringRef Path,
   return true;
 }
 
+bool readUnsigned(const Object &Obj, StringRef Key, unsigned &Out,
+                  StringRef Path, std::string &Error) {
+  const Value *V = Obj.get(Key);
+  if (V == nullptr) {
+    return true;
+  }
+  std::optional<int64_t> Parsed = V->getAsInteger();
+  if (!Parsed || *Parsed < 0) {
+    return fail(Error, joinPath(Path, Key), "expected non-negative integer");
+  }
+  Out = static_cast<unsigned>(*Parsed);
+  return true;
+}
+
 bool readString(const Object &Obj, StringRef Key, std::string &Out,
                 StringRef Path, std::string &Error) {
   const Value *V = Obj.get(Key);
@@ -352,11 +366,12 @@ bool hashFile(const std::string &Path, std::string &Sha256,
 
 bool parseInstCombineOptions(const Object &Options, StringRef Path,
                              NativeStageConfig &Stage, std::string &Error) {
-  if (!checkKeys(Options, {"early_cse", "exclude"}, Path, Error)) {
+  if (!checkKeys(Options, {"early_cse", "bdce", "exclude"}, Path, Error)) {
     return false;
   }
   if (!readBool(Options, "early_cse", Stage.InstCombine.EarlyCSE, Path,
-                Error)) {
+                Error) ||
+      !readBool(Options, "bdce", Stage.InstCombine.Bdce, Path, Error)) {
     return false;
   }
   return readSelectors(Options, "exclude", Stage.InstCombine.Exclude, Path,
@@ -491,18 +506,22 @@ bool parseInterfacePruningOptions(const Object &Options, StringRef Path,
                                    NativeStageConfig &Stage,
                                    std::string &Error) {
   if (!checkKeys(Options, {"enable", "remove_returns", "remove_params",
-                           "report", "frame_keep_as_escape"},
+                           "report", "rounds", "frame_keep_as_escape"},
                  Path, Error)) {
     return false;
   }
-  return readBool(Options, "enable", Stage.InterfacePruning.Enable, Path,
-                  Error) &&
-         readBool(Options, "remove_returns",
-                  Stage.InterfacePruning.RemoveReturns, Path, Error) &&
-         readBool(Options, "remove_params", Stage.InterfacePruning.RemoveParams,
-                  Path, Error) &&
-         readBool(Options, "report", Stage.InterfacePruning.Report, Path,
-                  Error);
+  if (!readBool(Options, "enable", Stage.InterfacePruning.Enable, Path,
+                Error) ||
+      !readBool(Options, "remove_returns",
+                Stage.InterfacePruning.RemoveReturns, Path, Error) ||
+      !readBool(Options, "remove_params", Stage.InterfacePruning.RemoveParams,
+                Path, Error) ||
+      !readBool(Options, "report", Stage.InterfacePruning.Report, Path,
+                Error)) {
+    return false;
+  }
+  return readUnsigned(Options, "rounds", Stage.InterfacePruning.Rounds,
+                      Path, Error);
 }
 
 bool parseNoOptions(const Object &Options, StringRef Path,
@@ -582,14 +601,24 @@ NativeConfig defaultNativeConfig(NativePipelineInput Input) {
   }
   append("post-rewrite-peephole");
   append("final-cleanup");
+  // final-cleanup 会把 notdec.reg.insert/extract 展开成 zext/shl/and/or；不先
+  // 化简 + BDCE，interface-pruning 会把"只喂给死位"的生产链当成真实消费，
+  // 于是把上游中段寄存器读/返回槽一路留住。
+  append("instcombine");
   append("interface-pruning");
   append("instcombine");
   append("erase-dead-helpers");
 
   // 默认序列里只有第一次 InstCombine 不开 EarlyCSE：后续几次都在寄存器
-  // 重写之后，需要先折叠重复的 lane 链。
+  // 重写之后，需要先折叠重复的 lane 链。final-cleanup 之后那次额外开 BDCE（位级
+  // DCE），它是 interface-pruning 之前唯一能切掉"死位生产链"的手段。
   bool FirstInstCombine = true;
+  bool AfterFinalCleanup = false;
   for (NativeStageConfig &Stage : Config.Pipeline) {
+    if (Stage.Kind == NativeStageKind::FinalCleanup) {
+      AfterFinalCleanup = true;
+      continue;
+    }
     if (Stage.Kind != NativeStageKind::InstCombine) {
       continue;
     }
@@ -598,6 +627,10 @@ NativeConfig defaultNativeConfig(NativePipelineInput Input) {
       continue;
     }
     Stage.InstCombine.EarlyCSE = true;
+    if (AfterFinalCleanup) {
+      Stage.InstCombine.Bdce = true;
+      AfterFinalCleanup = false;
+    }
   }
   return Config;
 }
@@ -894,6 +927,7 @@ Object nativeStageOptionsToJson(const NativeStageConfig &Stage) {
   switch (Stage.Kind) {
   case NativeStageKind::InstCombine:
     Options["early_cse"] = Stage.InstCombine.EarlyCSE;
+    Options["bdce"] = Stage.InstCombine.Bdce;
     addSelectorsToJson(Options, "exclude", Stage.InstCombine.Exclude);
     break;
   case NativeStageKind::StackFrameRewrite:
@@ -934,6 +968,7 @@ Object nativeStageOptionsToJson(const NativeStageConfig &Stage) {
     Options["remove_returns"] = Pruning.RemoveReturns;
     Options["remove_params"] = Pruning.RemoveParams;
     Options["report"] = Pruning.Report;
+    Options["rounds"] = static_cast<int64_t>(Pruning.Rounds);
     break;
   }
   case NativeStageKind::FunctionPointerPromotion:
