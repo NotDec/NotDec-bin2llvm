@@ -132,6 +132,25 @@ int main() {
   builder.SetInsertPoint(no);
   builder.CreateRetVoid();
 
+  // 本地未逃逸 alloca 偏移敏感：偏移 0 被读，偏移 8 没人读。
+  llvm::Function *frameSlots = llvm::Function::Create(
+      llvm::FunctionType::get(voidTy, {i64, i64}, false),
+      llvm::GlobalValue::InternalLinkage, "frame_slots", module);
+  builder.SetInsertPoint(
+      llvm::BasicBlock::Create(context, "entry", frameSlots));
+  llvm::AllocaInst *frame = builder.CreateAlloca(
+      llvm::ArrayType::get(llvm::Type::getInt8Ty(context), 16), nullptr,
+      "frame");
+  llvm::Value *slot0 = builder.CreateConstInBoundsGEP1_64(
+      llvm::Type::getInt8Ty(context), frame, 0);
+  llvm::Value *slot8 = builder.CreateConstInBoundsGEP1_64(
+      llvm::Type::getInt8Ty(context), frame, 8);
+  builder.CreateStore(frameSlots->getArg(0), slot0);
+  builder.CreateStore(frameSlots->getArg(1), slot8);
+  llvm::Value *loaded0 = builder.CreateLoad(i64, slot0);
+  builder.CreateStore(loaded0, global);
+  builder.CreateRetVoid();
+
   notdec::bin2llvm::NativeInterfacePruningOptions options;
   notdec::bin2llvm::NativeInterfacePruningResult result =
       notdec::bin2llvm::analyzeNativeInterface(module, options);
@@ -166,6 +185,10 @@ int main() {
                "indirect call args and callee are roots");
   ok &= expect(result.KeptParams["br"] == std::vector<unsigned>{0},
                "branch condition is a root");
+  ok &= expect(result.KeptParams["frame_slots"] == std::vector<unsigned>{0},
+               "alloca offset-sensitive store should keep only slot 0 param");
+  ok &= expect(contains(result.UnusedParams["frame_slots"], 1),
+               "alloca offset-sensitive store should drop unread slot 8 param");
   if (!ok) {
     return 1;
   }

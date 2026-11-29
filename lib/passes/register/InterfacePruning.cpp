@@ -5,6 +5,7 @@
 #include "core/NotDecIntrinsics.h"
 #include "passes/register/RegisterModel.h"
 
+#include "llvm/ADT/APInt.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SmallPtrSet.h"
@@ -12,6 +13,7 @@
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/CFG.h"
 #include "llvm/IR/Constants.h"
+#include "llvm/IR/DataLayout.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/GlobalValue.h"
 #include "llvm/IR/GlobalVariable.h"
@@ -28,6 +30,7 @@
 
 #include <algorithm>
 #include <deque>
+#include <limits>
 #include <map>
 #include <set>
 #include <string>
@@ -162,7 +165,52 @@ bool allocaEscapes(const llvm::AllocaInst &alloca) {
   return false;
 }
 
+struct AllocaByteRange {
+  int64_t Start = 0;
+  int64_t End = 0;
+};
+
+std::optional<AllocaByteRange> constantAllocaAccessRange(
+    const llvm::DataLayout &dataLayout, const llvm::Value *pointer,
+    llvm::Type *accessType, const llvm::AllocaInst &alloca) {
+  if (pointer == nullptr || accessType == nullptr || !accessType->isSized()) {
+    return std::nullopt;
+  }
+  const llvm::TypeSize storeSize = dataLayout.getTypeStoreSize(accessType);
+  if (storeSize.isScalable()) {
+    return std::nullopt;
+  }
+  const uint64_t sizeBytes = storeSize.getFixedValue();
+  if (sizeBytes == 0) {
+    return std::nullopt;
+  }
+  llvm::APInt offset(dataLayout.getIndexTypeSizeInBits(pointer->getType()), 0);
+  const llvm::Value *base = pointer->stripAndAccumulateConstantOffsets(
+      dataLayout, offset, /*AllowNonInbounds=*/true);
+  if (base != &alloca || !offset.isSignedIntN(64)) {
+    return std::nullopt;
+  }
+  const int64_t start = offset.getSExtValue();
+  if (sizeBytes > static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) ||
+      start > std::numeric_limits<int64_t>::max() -
+                  static_cast<int64_t>(sizeBytes)) {
+    return std::nullopt;
+  }
+  return AllocaByteRange{start, start + static_cast<int64_t>(sizeBytes)};
+}
+
+bool allocaRangesOverlap(const std::optional<AllocaByteRange> &lhs,
+                         const std::optional<AllocaByteRange> &rhs) {
+  if (!lhs || !rhs) {
+    return true;
+  }
+  return lhs->Start < rhs->End && rhs->Start < lhs->End;
+}
+
 bool storeIsObservableSink(const llvm::StoreInst &store) {
+  if (store.isVolatile() || store.isAtomic()) {
+    return true;
+  }
   const llvm::Value *pointer = store.getPointerOperand();
   if (isRegisterGlobalPointer(pointer)) {
     return false;
@@ -229,17 +277,183 @@ std::optional<uint64_t> mdUInt(llvm::MDNode *entry, unsigned index) {
   return integer->getZExtValue();
 }
 
+struct TraceNode {
+  enum class Kind : uint8_t { None, Sink, Value, Param, Return };
+  Kind NodeKind = Kind::None;
+  const void *Ptr = nullptr;
+  unsigned Index = 0;
+
+  bool operator<(const TraceNode &other) const {
+    return std::tie(NodeKind, Ptr, Index) <
+           std::tie(other.NodeKind, other.Ptr, other.Index);
+  }
+  bool operator==(const TraceNode &other) const {
+    return NodeKind == other.NodeKind && Ptr == other.Ptr &&
+           Index == other.Index;
+  }
+
+  static TraceNode sink(unsigned id) {
+    return TraceNode{Kind::Sink, nullptr, id};
+  }
+  static TraceNode value(const llvm::Value *v) {
+    return TraceNode{Kind::Value, v, 0};
+  }
+  static TraceNode param(const llvm::Function *f, unsigned idx) {
+    return TraceNode{Kind::Param, f, idx};
+  }
+  static TraceNode ret(const llvm::Function *f, unsigned idx) {
+    return TraceNode{Kind::Return, f, idx};
+  }
+};
+
+struct TraceEdge {
+  TraceNode Parent;
+  const char *Reason = "";
+};
+
+std::string summarizeTraceValue(const llvm::Value *value) {
+  if (value == nullptr) {
+    return "<null>";
+  }
+  if (auto *arg = llvm::dyn_cast<llvm::Argument>(value)) {
+    return arg->getParent()->getName().str() + ":arg" +
+           std::to_string(arg->getArgNo());
+  }
+  if (auto *inst = llvm::dyn_cast<llvm::Instruction>(value)) {
+    std::string out = inst->getFunction()->getName().str() + ":";
+    if (auto *call = llvm::dyn_cast<llvm::CallBase>(inst)) {
+      if (llvm::Function *callee = call->getCalledFunction()) {
+        out += "call@" + callee->getName().str();
+      } else {
+        out += "indirect_call";
+      }
+    } else {
+      out += inst->getOpcodeName();
+    }
+    if (inst->hasName()) {
+      out += "(" + inst->getName().str() + ")";
+    }
+    return out;
+  }
+  return value->hasName() ? value->getName().str() : "<val>";
+}
+
 class Justifier {
 public:
   Justifier(llvm::Module &module,
             const NativeInterfacePruningOptions &options)
       : Module(module), Options(options) {
+    const char *trace = ::getenv("NOTDEC_JUSTIFY_TRACE");
+    TraceEnabled = trace != nullptr && trace[0] != '\0';
     build();
   }
 
   NativeInterfacePruningResult run();
 
 private:
+  struct ScopedOrigin {
+    Justifier &Owner;
+    TraceNode PrevNode;
+    const char *PrevReason;
+    ScopedOrigin(Justifier &owner, TraceNode node, const char *reason)
+        : Owner(owner), PrevNode(owner.CurrentOrigin),
+          PrevReason(owner.CurrentEdgeReason) {
+      if (owner.TraceEnabled) {
+        owner.CurrentOrigin = node;
+        owner.CurrentEdgeReason = reason;
+      }
+    }
+    ~ScopedOrigin() {
+      if (Owner.TraceEnabled) {
+        Owner.CurrentOrigin = PrevNode;
+        Owner.CurrentEdgeReason = PrevReason;
+      }
+    }
+  };
+
+  TraceNode makeSinkNode(std::string label) {
+    if (!TraceEnabled) {
+      return TraceNode{};
+    }
+    unsigned id = static_cast<unsigned>(TraceSinks.size());
+    TraceSinks.push_back(std::move(label));
+    return TraceNode::sink(id);
+  }
+
+  void recordTraceEdge(const TraceNode &child) {
+    if (!TraceEnabled || CurrentOrigin.NodeKind == TraceNode::Kind::None) {
+      return;
+    }
+    TraceParents.emplace(child, TraceEdge{CurrentOrigin, CurrentEdgeReason});
+  }
+
+  std::string formatTraceNode(const TraceNode &node) const {
+    switch (node.NodeKind) {
+    case TraceNode::Kind::None:
+      return "<none>";
+    case TraceNode::Kind::Sink:
+      return node.Index < TraceSinks.size() ? TraceSinks[node.Index] : "<sink>";
+    case TraceNode::Kind::Value:
+      return summarizeTraceValue(static_cast<const llvm::Value *>(node.Ptr));
+    case TraceNode::Kind::Param:
+      return "param:" +
+             static_cast<const llvm::Function *>(node.Ptr)->getName().str() +
+             "[" + std::to_string(node.Index) + "]";
+    case TraceNode::Kind::Return:
+      return "ret:" +
+             static_cast<const llvm::Function *>(node.Ptr)->getName().str() +
+             "[" + std::to_string(node.Index) + "]";
+    }
+    return "<unknown>";
+  }
+
+  std::string formatAnchorPath(TraceNode node, unsigned maxHops = 12) const {
+    std::string out = formatTraceNode(node);
+    std::set<TraceNode> visited{node};
+    for (unsigned hop = 0; hop < maxHops; ++hop) {
+      auto it = TraceParents.find(node);
+      if (it == TraceParents.end()) {
+        break;
+      }
+      const TraceEdge &edge = it->second;
+      out += " <-(";
+      out += edge.Reason;
+      out += ")- ";
+      out += formatTraceNode(edge.Parent);
+      if (edge.Parent.NodeKind == TraceNode::Kind::Sink) {
+        return out;
+      }
+      if (!visited.insert(edge.Parent).second) {
+        out += " <cycle>";
+        return out;
+      }
+      node = edge.Parent;
+    }
+    if (TraceParents.count(node) != 0) {
+      // 继续走到根 sink，把最终锚点名补在末尾。
+      TraceNode cur = node;
+      std::set<TraceNode> tailVisited = visited;
+      unsigned extra = 0;
+      while (true) {
+        auto it = TraceParents.find(cur);
+        if (it == TraceParents.end()) {
+          break;
+        }
+        cur = it->second.Parent;
+        ++extra;
+        if (cur.NodeKind == TraceNode::Kind::Sink) {
+          out += " ...(" + std::to_string(extra) + " hops)-> " +
+                 formatTraceNode(cur);
+          break;
+        }
+        if (!tailVisited.insert(cur).second) {
+          break;
+        }
+      }
+    }
+    return out;
+  }
+
   void build();
   void initializeSinkSet();
   void drainWorklist();
@@ -254,11 +468,17 @@ private:
   // insertvalue/phi/select/call 传播；不把整个 aggregate 标 useful。
   void markAggregateField(llvm::Value *value, unsigned index);
   void markAllInsertedValues(llvm::Value *value);
-  void markAggregateStores(llvm::AllocaInst &alloca);
+  void markAggregateStores(llvm::AllocaInst &alloca,
+                           const std::optional<AllocaByteRange> &loadRange);
   bool isExternal(const llvm::Function &function) const;
 
   llvm::Module &Module;
   const NativeInterfacePruningOptions &Options;
+  bool TraceEnabled = false;
+  TraceNode CurrentOrigin;
+  const char *CurrentEdgeReason = "";
+  std::vector<std::string> TraceSinks;
+  std::map<TraceNode, TraceEdge> TraceParents;
   std::map<llvm::Function *, bool> External;
   std::map<llvm::Function *, unsigned> ReturnFields;
   // 外部可见定义只有 ABI 输出槽可观察；发明字段不是外部 sink。
@@ -369,6 +589,7 @@ void Justifier::markValue(llvm::Value *value) {
   if (!UsefulValues.insert(value).second) {
     return;
   }
+  recordTraceEdge(TraceNode::value(value));
   Worklist.push_back(value);
 }
 
@@ -380,11 +601,15 @@ void Justifier::markParam(llvm::Function *function, unsigned index) {
   if (!UsefulParams[function].insert(index).second) {
     return;
   }
+  TraceNode paramNode = TraceNode::param(function, index);
+  recordTraceEdge(paramNode);
+  ScopedOrigin scope(*this, paramNode, "param");
   markValue(function->getArg(index));
   auto it = CallSites.find(function);
   if (it == CallSites.end()) {
     return;
   }
+  ScopedOrigin argScope(*this, paramNode, "call_arg");
   for (llvm::CallBase *call : it->second) {
     if (index < call->arg_size()) {
       markValue(call->getArgOperand(index));
@@ -400,6 +625,9 @@ void Justifier::markReturn(llvm::Function *function, unsigned index) {
   if (!UsefulReturns[function].insert(index).second) {
     return;
   }
+  TraceNode retNode = TraceNode::ret(function, index);
+  recordTraceEdge(retNode);
+  ScopedOrigin scope(*this, retNode, "ret_field");
   for (llvm::BasicBlock &block : *function) {
     auto *ret = llvm::dyn_cast<llvm::ReturnInst>(block.getTerminator());
     if (ret == nullptr || ret->getReturnValue() == nullptr) {
@@ -551,9 +779,12 @@ void Justifier::markAllInsertedValues(llvm::Value *value) {
   }
 }
 
-void Justifier::markAggregateStores(llvm::AllocaInst &alloca) {
-  // 通过派生指针（GEP/bitcast）找 store：只看 alloca 的直接 user 会漏掉
-  // `store ..., gep alloca, i`，从而把喂给本地栈槽的参数误判成 dead。
+void Justifier::markAggregateStores(
+    llvm::AllocaInst &alloca,
+    const std::optional<AllocaByteRange> &loadRange) {
+  // 通过派生指针（GEP/bitcast/addrspacecast）找 store：按常量偏移区间过滤，
+  // 避免同一帧 alloca 上互不重叠的栈槽互相点亮；非常量偏移保守全标。
+  const llvm::DataLayout &dataLayout = Module.getDataLayout();
   llvm::SmallVector<const llvm::Value *, 8> worklist{&alloca};
   llvm::SmallPtrSet<const llvm::Value *, 16> seen;
   while (!worklist.empty()) {
@@ -564,13 +795,27 @@ void Justifier::markAggregateStores(llvm::AllocaInst &alloca) {
     for (const llvm::User *user : value->users()) {
       if (auto *store = llvm::dyn_cast<llvm::StoreInst>(user)) {
         if (llvm::getUnderlyingObject(store->getPointerOperand()) == &alloca) {
-          markValue(const_cast<llvm::Value *>(store->getValueOperand()));
-          markValue(const_cast<llvm::Value *>(store->getPointerOperand()));
+          std::optional<AllocaByteRange> storeRange =
+              constantAllocaAccessRange(dataLayout, store->getPointerOperand(),
+                                        store->getValueOperand()->getType(),
+                                        alloca);
+          if (allocaRangesOverlap(loadRange, storeRange)) {
+            auto *mutableStore = const_cast<llvm::StoreInst *>(store);
+            // 把命中的本地 store 本身也记进 UsefulValues，供 materializer
+            // 直接复用偏移敏感判定，避免两边口径不一致。
+            UsefulValues.insert(mutableStore);
+            recordTraceEdge(TraceNode::value(mutableStore));
+            ScopedOrigin storeScope(*this, TraceNode::value(mutableStore),
+                                    "alloca_store");
+            markValue(mutableStore->getValueOperand());
+            markValue(mutableStore->getPointerOperand());
+          }
         }
         continue;
       }
       if (llvm::isa<llvm::GetElementPtrInst>(user) ||
-          llvm::isa<llvm::BitCastInst>(user)) {
+          llvm::isa<llvm::BitCastInst>(user) ||
+          llvm::isa<llvm::AddrSpaceCastInst>(user)) {
         worklist.push_back(user);
       }
     }
@@ -578,6 +823,7 @@ void Justifier::markAggregateStores(llvm::AllocaInst &alloca) {
 }
 
 void Justifier::processValue(llvm::Value *value) {
+  ScopedOrigin scope(*this, TraceNode::value(value), "use");
   if (auto *argument = llvm::dyn_cast<llvm::Argument>(value)) {
     markParam(argument->getParent(), argument->getArgNo());
     return;
@@ -623,7 +869,11 @@ void Justifier::processInstruction(llvm::Instruction &instruction) {
     if (auto *alloca = llvm::dyn_cast_or_null<llvm::AllocaInst>(
             const_cast<llvm::Value *>(underlying))) {
       if (alloca->getFunction() == load->getFunction()) {
-        markAggregateStores(*alloca);
+        std::optional<AllocaByteRange> loadRange = constantAllocaAccessRange(
+            Module.getDataLayout(), load->getPointerOperand(), load->getType(),
+            *alloca);
+        ScopedOrigin loadScope(*this, TraceNode::value(load), "alloca_load");
+        markAggregateStores(*alloca, loadRange);
       }
     }
     return;
@@ -713,11 +963,21 @@ void Justifier::initializeSinkSet() {
     auto fixedIt = FixedReturnSinks.find(&function);
     if (fixedIt != FixedReturnSinks.end()) {
       for (unsigned index : fixedIt->second) {
+        ScopedOrigin scope(
+            *this,
+            makeSinkNode("abi_return:" + function.getName().str() + "[" +
+                         std::to_string(index) + "]"),
+            "sink");
         markReturn(&function, index);
       }
       continue;
     }
     for (unsigned index = 0; index < returnFieldCount(function); ++index) {
+      ScopedOrigin scope(
+          *this,
+          makeSinkNode("external_return:" + function.getName().str() + "[" +
+                       std::to_string(index) + "]"),
+          "sink");
       markReturn(&function, index);
     }
   }
@@ -729,6 +989,9 @@ void Justifier::initializeSinkSet() {
       for (llvm::Instruction &instruction : block) {
         if (auto *store = llvm::dyn_cast<llvm::StoreInst>(&instruction)) {
           if (storeIsObservableSink(*store)) {
+            ScopedOrigin scope(
+                *this, makeSinkNode("store:" + function.getName().str()),
+                "sink");
             markValue(store->getValueOperand());
             markValue(store->getPointerOperand());
           }
@@ -736,29 +999,44 @@ void Justifier::initializeSinkSet() {
         }
         if (auto *branch = llvm::dyn_cast<llvm::BranchInst>(&instruction)) {
           if (branch->isConditional()) {
+            ScopedOrigin scope(
+                *this, makeSinkNode("branch:" + function.getName().str()),
+                "sink");
             markValue(branch->getCondition());
           }
           continue;
         }
         if (auto *switchInst =
                 llvm::dyn_cast<llvm::SwitchInst>(&instruction)) {
+          ScopedOrigin scope(
+              *this, makeSinkNode("switch:" + function.getName().str()),
+              "sink");
           markValue(switchInst->getCondition());
           continue;
         }
         if (auto *resume = llvm::dyn_cast<llvm::ResumeInst>(&instruction)) {
+          ScopedOrigin scope(
+              *this, makeSinkNode("resume:" + function.getName().str()),
+              "sink");
           markValue(resume->getValue());
           continue;
         }
         if (auto *indirectbr =
                 llvm::dyn_cast<llvm::IndirectBrInst>(&instruction)) {
+          ScopedOrigin scope(
+              *this, makeSinkNode("indirectbr:" + function.getName().str()),
+              "sink");
           markValue(indirectbr->getAddress());
           continue;
         }
         if (auto *load = llvm::dyn_cast<llvm::LoadInst>(&instruction)) {
           // 非 volatile/atomic 的 load 只在结果被需要时处理指针；带副作用
-          // 的 load 的地址本身是观察点。
+          // 的 load 本身是观察点（若读本地 alloca，对应槽的 store 也要保留）。
           if (load->isVolatile() || load->isAtomic()) {
-            markValue(load->getPointerOperand());
+            ScopedOrigin scope(
+                *this, makeSinkNode("volatile_load:" + function.getName().str()),
+                "sink");
+            markValue(load);
           }
           continue;
         }
@@ -770,6 +1048,11 @@ void Justifier::initializeSinkSet() {
               UnusedVarArgFunctions.count(callee) == 0) {
             // 内部 vararg callee 的尾参没有命名形参，消费是动态的；按 ABI 边界
             // 当根处理（函数体重建时也要原样保留这些尾参）。
+            ScopedOrigin scope(
+                *this,
+                makeSinkNode("vararg_tail:" + function.getName().str() + "->" +
+                             callee->getName().str()),
+                "sink");
             for (unsigned index = callee->arg_size();
                  index < call->arg_size(); ++index) {
               markValue(call->getArgOperand(index));
@@ -777,6 +1060,9 @@ void Justifier::initializeSinkSet() {
           }
           if (llvm::isa<llvm::CallBrInst>(call)) {
             // callbr（inline asm 等）：callee 语义不可分析，所有实参都当根。
+            ScopedOrigin scope(
+                *this, makeSinkNode("callbr:" + function.getName().str()),
+                "sink");
             for (unsigned index = 0; index < call->arg_size(); ++index) {
               markValue(call->getArgOperand(index));
             }
@@ -784,6 +1070,13 @@ void Justifier::initializeSinkSet() {
             continue;
           }
           if (isExternalCall(*call, External)) {
+            std::string sinkLabel =
+                call->isIndirectCall()
+                    ? ("indirect_call:" + function.getName().str())
+                    : ("external_call:" + function.getName().str() + "->" +
+                       (callee != nullptr ? callee->getName().str() : "<null>"));
+            ScopedOrigin scope(*this, makeSinkNode(std::move(sinkLabel)),
+                               "sink");
             for (unsigned index = 0; index < call->arg_size(); ++index) {
               markValue(call->getArgOperand(index));
             }
@@ -794,6 +1087,11 @@ void Justifier::initializeSinkSet() {
           }
           auto *intrinsic = llvm::dyn_cast<llvm::IntrinsicInst>(call);
           if (intrinsic != nullptr && intrinsic->mayWriteToMemory()) {
+            ScopedOrigin scope(
+                *this,
+                makeSinkNode("mem_intrinsic:" + function.getName().str() +
+                             "->" + intrinsic->getCalledFunction()->getName().str()),
+                "sink");
             for (unsigned index = 0; index < call->arg_size(); ++index) {
               markValue(call->getArgOperand(index));
             }
@@ -995,6 +1293,35 @@ NativeInterfacePruningResult Justifier::run() {
                                                   .size()
                                             : 0);
       result.Examples.push_back(std::move(info));
+      if (TraceEnabled) {
+        llvm::errs() << "[justify-trace] " << function.getName()
+                     << " external=" << (isExternal(function) ? "true" : "false")
+                     << " return_fields=" << returnFieldCount(function)
+                     << " params=" << function.arg_size() << "\n";
+        for (unsigned idx : UsefulReturns[&function]) {
+          llvm::errs() << "  anchor "
+                       << formatAnchorPath(TraceNode::ret(&function, idx))
+                       << "\n";
+        }
+        for (unsigned idx : UsefulParams[&function]) {
+          llvm::errs() << "  anchor "
+                       << formatAnchorPath(TraceNode::param(&function, idx))
+                       << "\n";
+        }
+        unsigned regReadsShown = 0;
+        for (llvm::Instruction &inst : llvm::instructions(function)) {
+          if (!isBareRegisterRead(inst) || UsefulValues.count(&inst) == 0) {
+            continue;
+          }
+          if (regReadsShown >= 8) {
+            llvm::errs() << "  ... (more useful register reads omitted)\n";
+            break;
+          }
+          llvm::errs() << "  reg_read "
+                       << formatAnchorPath(TraceNode::value(&inst)) << "\n";
+          ++regReadsShown;
+        }
+      }
     }
   }
   for (llvm::Value *value : UsefulValues) {
@@ -1113,7 +1440,17 @@ void FunctionMaterializer::insertCloned(
   (void)insertBefore;
   auto &clones = BlockClones[block];
   auto next = clones.upper_bound(index);
-  if (next != clones.end()) {
+  if (llvm::isa<llvm::PHINode>(clone)) {
+    // PHI 必须永远排在基本块顶部（任何非 PHI 指令之前），防止 Pass B/C 里
+    // insertValue 合成的非 PHI 指令把按需克隆的旧 PHI 顶到非 PHI 后面。
+    if (next != clones.end() && llvm::isa<llvm::PHINode>(next->second)) {
+      clone->insertBefore(next->second);
+    } else if (llvm::Instruction *firstNonPhi = block->getFirstNonPHI()) {
+      clone->insertBefore(firstNonPhi);
+    } else {
+      clone->insertInto(block, block->end());
+    }
+  } else if (next != clones.end()) {
     clone->insertBefore(next->second);
   } else if (llvm::Instruction *terminator = block->getTerminator()) {
     clone->insertBefore(terminator);
@@ -1140,8 +1477,7 @@ bool FunctionMaterializer::shouldClone(
           name.starts_with("notdec.reg.extract.") ||
           name.starts_with("notdec.reg.insert.") ||
           name.starts_with("notdec.register.summary_");
-      if (deadHelper && call->use_empty() &&
-          Result.UsefulValues.count(call) == 0) {
+      if (deadHelper && Result.UsefulValues.count(call) == 0) {
         return false;
       }
     }
@@ -1158,30 +1494,9 @@ bool FunctionMaterializer::shouldClone(
     if (alloca == nullptr || alloca->getFunction() != store->getFunction()) {
       return true;
     }
-    // 本地栈槽的 store 只有在栈槽被读过时才必须保留；没人读的栈槽
-    // 是死 store，可以连同值一起丢。
-    llvm::SmallVector<const llvm::Value *, 8> worklist{alloca};
-    llvm::SmallPtrSet<const llvm::Value *, 16> seen;
-    while (!worklist.empty()) {
-      const llvm::Value *value = worklist.pop_back_val();
-      if (!seen.insert(value).second) {
-        continue;
-      }
-      for (const llvm::User *user : value->users()) {
-        if (auto *load = llvm::dyn_cast<llvm::LoadInst>(user)) {
-          if (load->isVolatile() || load->isAtomic() ||
-              Result.UsefulValues.count(load) != 0) {
-            return true;
-          }
-        }
-        if (llvm::isa<llvm::GetElementPtrInst>(user) ||
-            llvm::isa<llvm::BitCastInst>(user) ||
-            llvm::isa<llvm::AddrSpaceCastInst>(user)) {
-          worklist.push_back(user);
-        }
-      }
-    }
-    return false;
+    // 非逃逸本地栈槽的 store 是否需要保留，已由 Justifier 的偏移敏感
+    // markAggregateStores 统一记录在 UsefulValues 中。
+    return Result.UsefulValues.count(store) != 0;
   }
   if (auto *load = llvm::dyn_cast<llvm::LoadInst>(&instruction)) {
     return load->isVolatile() || load->isAtomic() ||

@@ -171,3 +171,29 @@ build/bin/notdec-native-llvm /tmp/hexx-p2-snap/002-register-elimination-before.b
   --start-stage register-elimination --register-ssa-summary \
   --metrics-json /tmp/e2e-def.metrics.json -o /tmp/e2e-def.ll
 ```
+
+## 6. 复核与第二期补齐（2026-11-29）
+
+复核 `8cbff7e` 后修了 2 处边界隐患，并补齐了 `interface-pruning` 的诊断与精准度：
+
+1. **修复 `insertCloned` 对 `PHINode` 的落位**（`InterfacePruning.cpp`）：
+   按 `OldOrder` 落位时，若 Pass B/C 通过 `insertValue` 在块内插入了不在 `BlockClones` 里的非 PHI 合成指令，按需克隆的旧 PHI 可能被插到非 PHI 之后触发 verifier 报错。改为 `isa<PHINode>(clone)` 时永不晚于 `block->getFirstNonPHI()`。
+2. **修复第 2 轮早停条件**（`NativePipeline.cpp`）：
+   `Removable` 按 `Config.RemoveParams` / `Config.RemoveReturns` 分别累计，避免关掉某项裁剪时仍空跑一次全模块重建。
+3. **修复 `shouldClone` 误克隆死 helper**（`InterfacePruning.cpp`）：
+   去掉 `deadHelper && call->use_empty()` 中的 `call->use_empty()` 限制（旧函数里的死 `partial_read` / `unknown` 只要还有死 user 就会被误克隆）；只要不在 `UsefulValues` 里就跳过。
+4. **本地未逃逸 `alloca` 偏移敏感**（`InterfacePruning.cpp`）：
+   `markAggregateStores` 通过 `stripAndAccumulateConstantOffsets` 按字节区间 `[start, end)` 过滤，互不重叠的局部栈槽不再互相点亮；命中的局部 `store` 记入 `UsefulValues` 供 `shouldClone` 直接复用（同时 `volatile`/`atomic` load/store 统一按可观察处理）。
+5. **归因诊断（锚点追踪）**（`InterfacePruning.cpp`）：
+   开启 `NOTDEC_JUSTIFY_TRACE=<fn1>,<fn2>` 时记录 BFS 父指针，打印每个 useful 返回字段 / 形参 / 寄存器读到达根 sink 的最短路径（平时零开销）。
+
+### 验证结果
+
+- `hexx64` 同一份 `/tmp/hexx-p2-snap/007-interface-pruning-before.bc`（`instcombine(bdce=true) → interface-pruning(rounds=2) → instcombine → erase-dead-helpers`）：
+  - `unused_params`: 209 → **211**（+2）；
+  - `instructions`: 1,030,112 → **1,030,022**（-90）；
+  - `register_reads.local`: 510，`unobserved`: 0，`unknown.calls`: 19；
+  - `llvm-as` + `opt -passes=verify` 通过。
+- 实测 `NOTDEC_JUSTIFY_TRACE=FUN_dfd90,FUN_1d0fd0` 直接定位了 `FUN_dfd90` 的 `RDX[8:32)` 锚点：
+  `FUN_dfd90:partial_read(RDX[8:32)) -> ret[2] -> FUN_effc0 -> FUN_f18e0 -> FUN_f1ab0 (zext+shl+or 拼进 RAX) -> ... -> external_return:FUN_f3f40[0]`。
+- 新增单测：`native_interface_closure_test`（本地 `alloca` 偏移敏感）、`native_interface_materialize_test`（带死 user 的死 `partial_read` 不再被克隆）；`native_interface_*` 与 `fortune` x86_64/i386 全通过。

@@ -469,11 +469,15 @@ bool runInterfacePruningStage(const NativeStageConfig &Stage,
     if (Round != 0) {
       // 分析已经说明没有可裁的了：不必再重建一次整个模块。
       size_t Removable = 0;
-      for (const auto &Entry : Result.UnusedParams) {
-        Removable += Entry.second.size();
+      if (Config.RemoveParams) {
+        for (const auto &Entry : Result.UnusedParams) {
+          Removable += Entry.second.size();
+        }
       }
-      for (const auto &Entry : Result.DroppedReturns) {
-        Removable += Entry.second.size();
+      if (Config.RemoveReturns) {
+        for (const auto &Entry : Result.DroppedReturns) {
+          Removable += Entry.second.size();
+        }
       }
       if (Removable == 0) {
         break;

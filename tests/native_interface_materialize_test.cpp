@@ -159,6 +159,32 @@ int main() {
   builder.CreateCall(sink, {phiField});
   builder.CreateRetVoid();
 
+  // 死 helper（在旧函数里仍有死 user，use_empty()==false）不应被误克隆进新函数。
+  llvm::Type *i24 = llvm::Type::getIntNTy(context, 24);
+  llvm::Type *ptr = llvm::PointerType::get(context, 0);
+  auto *regGlobal = new llvm::GlobalVariable(
+      module, i64, false, llvm::GlobalValue::ExternalLinkage,
+      llvm::ConstantInt::get(i64, 0), "R8");
+  regGlobal->setMetadata(
+      "notdec.register",
+      llvm::MDNode::get(context, {llvm::MDString::get(context, "name=R8")}));
+  llvm::Function *partialReadDecl = llvm::Function::Create(
+      llvm::FunctionType::get(i24, {ptr, i64}, false),
+      llvm::GlobalValue::ExternalLinkage, "notdec.partial_read.i64.i24",
+      module);
+  llvm::Function *deadHelperFn = llvm::Function::Create(
+      llvm::FunctionType::get(voidTy, {i64}, false),
+      llvm::GlobalValue::InternalLinkage, "dead_helper_fn", module);
+  builder.SetInsertPoint(
+      llvm::BasicBlock::Create(context, "entry", deadHelperFn));
+  llvm::Value *deadRead = builder.CreateCall(
+      partialReadDecl, {regGlobal, llvm::ConstantInt::get(i64, 8)});
+  llvm::Value *deadUse =
+      builder.CreateAdd(deadRead, llvm::ConstantInt::get(i24, 1));
+  (void)deadUse;
+  builder.CreateCall(sink, {deadHelperFn->getArg(0)});
+  builder.CreateRetVoid();
+
   notdec::bin2llvm::NativeInterfacePruningOptions options;
   notdec::bin2llvm::NativeInterfacePruningResult result =
       notdec::bin2llvm::analyzeNativeInterface(module, options);
@@ -217,6 +243,11 @@ int main() {
   ok &= expect(findCall(newPhiUser, "pair2") != nullptr &&
                    findCall(newPhiUser, "pair2")->getType() == i64,
                "phi user call returns i64");
+  llvm::Function *newDeadHelperFn = module.getFunction("dead_helper_fn");
+  ok &= expect(newDeadHelperFn != nullptr &&
+                   findCall(newDeadHelperFn, "notdec.partial_read.i64.i24") ==
+                       nullptr,
+               "dead partial_read with dead user should not be cloned");
   ok &= expect(summary.ParamsRemoved >= 2 && summary.ReturnFieldsRemoved >= 3,
                "summary should count removals");
   std::string verifyError;
