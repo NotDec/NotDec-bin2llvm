@@ -158,6 +158,9 @@ struct NativeRegisterEliminationSummary {
   // 纯跳板（单 tail call + ret）被识别出来、并把返回槽补到目标声明上的次数。
   uint64_t ForwardersDetected = 0;
   uint64_t ForwarderReturnSlots = 0;
+  // 跳板自己的返回槽按目标返回槽重写的次数（含内部目标；尾调用返回后直接回到
+  // 跳板的调用者，所以两者必须一致）。
+  uint64_t ForwarderReturnCopies = 0;
   // 间接尾调用：把 caller 的 ABI 输出返回槽补到调用点 shape 上的次数。
   uint64_t IndirectTailCallReturnSlots = 0;
   // 间接尾调用的调用点没有 shape（无法安全重写）而跳过的次数。

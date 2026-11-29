@@ -750,13 +750,16 @@ void addIndirectCallsiteShapes(
     const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
     const AbiFacts &abi);
 
-// builder 之前收集纯跳板：函数体 = 单条 tail call + ret，目标是声明。
+// builder 之前收集纯跳板：函数体 = 单条 tail call + ret。目标是声明（`jmp`
+// 到 PLT/未知外部）或内部函数都收；链式跳板解析到最终目标，环放弃。
 void collectForwarderTargets(llvm::Module &module,
                              SignatureRewriteState &state);
 
-// 纯跳板识别：函数体 = 单条 tail call + ret，目标为声明时，把跳板的返回槽
-// 复制到目标的返回槽上。跳板只是把目标的 ABI 输出原样交回，签名必须与目标
-// 一致；否则目标的调用后值没有通道，跳板的 ret 只能落 unknown。
+// 纯跳板识别：函数体 = 单条 tail call + ret。尾调用返回后直接回到跳板的调用
+// 者，所以（1）目标是声明时，跳板是目标返回侧的唯一证据来源，把跳板的返回槽
+// 并进目标声明；（2）跳板自己的返回槽复制目标声明的返回槽（内部目标同样适用，
+// 目标自己有 summary 时就以它为准）。否则目标的调用后值没有通道，跳板的 ret
+// 只能落 unknown。
 void propagateForwarderReturns(
     llvm::Module &module, SignatureRewriteState &state,
     const std::map<llvm::GlobalVariable *, RegisterUnit> &units,

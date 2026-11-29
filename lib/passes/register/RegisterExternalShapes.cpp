@@ -1032,46 +1032,113 @@ void addIndirectCallsiteShapes(
   }
 }
 
-// builder 之前收集纯跳板：函数体 = 单条 tail call + ret，目标是声明。
+namespace {
+
+// 纯跳板判据：单块、恰好一条 tail call + ret（允许 dbg intrinsic），没有别的
+// 指令。命中时返回那条 tail call。
+llvm::CallInst *pureForwarderCall(llvm::Function &function) {
+  if (function.isDeclaration() || function.isIntrinsic()) {
+    return nullptr;
+  }
+  if (function.size() != 1) {
+    return nullptr;
+  }
+  llvm::CallInst *forwarded = nullptr;
+  for (llvm::Instruction &inst : function.getEntryBlock()) {
+    if (auto *call = llvm::dyn_cast<llvm::CallInst>(&inst)) {
+      if (!call->isTailCall() || forwarded != nullptr) {
+        return nullptr;
+      }
+      forwarded = call;
+      continue;
+    }
+    if (llvm::isa<llvm::ReturnInst>(inst) ||
+        llvm::isa<llvm::DbgInfoIntrinsic>(inst)) {
+      continue;
+    }
+    return nullptr;
+  }
+  return forwarded;
+}
+
+bool isStackKind(NativeSignatureSlotKind kind) {
+  return kind == NativeSignatureSlotKind::IntegerStack ||
+         kind == NativeSignatureSlotKind::FloatStack;
+}
+
+// 同槽判据：寄存器槽看 unit + 位段，栈槽看 space/offset/size。
+bool sameSignatureSlot(const NativeSignatureSlot &lhs,
+                       const NativeSignatureSlot &rhs) {
+  if (lhs.Kind != rhs.Kind) {
+    return false;
+  }
+  if (isStackKind(lhs.Kind)) {
+    return lhs.StackSpace == rhs.StackSpace &&
+           lhs.StackOffset == rhs.StackOffset &&
+           lhs.StackSize == rhs.StackSize;
+  }
+  return lhs.Unit == rhs.Unit && lhs.OffsetBits == rhs.OffsetBits &&
+         lhs.SizeBits == rhs.SizeBits;
+}
+
+bool sameSignatureSlots(llvm::ArrayRef<NativeSignatureSlot> lhs,
+                        llvm::ArrayRef<NativeSignatureSlot> rhs) {
+  if (lhs.size() != rhs.size()) {
+    return false;
+  }
+  for (size_t index = 0; index < lhs.size(); ++index) {
+    if (!sameSignatureSlot(lhs[index], rhs[index])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+} // namespace
+
+// builder 之前收集纯跳板：函数体 = 单条 tail call + ret。
+//
+// 目标可以是声明（`jmp qfree@plt` → 未知外部），也可以是内部函数（`jmp` 到
+// 本模块里的另一个函数）。以前只收声明，内部目标的跳板完全不进 forwarder
+// 机制：返回槽拿不到目标的返回，`ret` 只能绑定目标调用后的占位 → 返回值丢失
+// （hexx64 FUN_1f06b0 这类 `jmp` 到内部函数的跳板）。
+//
+// 链式跳板（`jmp` → `jmp` → …）解析到最终目标，环直接放弃。
 void collectForwarderTargets(llvm::Module &module,
                              SignatureRewriteState &state) {
+  std::map<llvm::Function *, llvm::Function *> direct;
   for (llvm::Function &function : module) {
-    if (function.isDeclaration() || function.isIntrinsic()) {
-      continue;
-    }
-    if (function.size() != 1) {
-      continue;
-    }
-    llvm::CallInst *forwarded = nullptr;
-    bool forwarder = true;
-    for (llvm::Instruction &inst : function.getEntryBlock()) {
-      if (auto *call = llvm::dyn_cast<llvm::CallInst>(&inst)) {
-        if (!call->isTailCall() || forwarded != nullptr) {
-          forwarder = false;
-          break;
-        }
-        forwarded = call;
-        continue;
-      }
-      if (llvm::isa<llvm::ReturnInst>(inst) ||
-          llvm::isa<llvm::DbgInfoIntrinsic>(inst)) {
-        continue;
-      }
-      forwarder = false;
-      break;
-    }
-    if (!forwarder || forwarded == nullptr) {
+    llvm::CallInst *forwarded = pureForwarderCall(function);
+    if (forwarded == nullptr) {
       continue;
     }
     llvm::Function *target = forwarded->getCalledFunction();
-    if (target == nullptr || !target->isDeclaration()) {
+    if (target == nullptr) {
+      // 间接尾调用没有 callee Function 对象，返回通道由
+      // propagateIndirectTailCallReturns 按调用点 shape 处理。
+      continue;
+    }
+    direct.emplace(&function, target);
+  }
+  for (const auto &[forwarder, target] : direct) {
+    llvm::Function *ultimate = target;
+    std::set<llvm::Function *> seen{forwarder};
+    while (direct.count(ultimate) != 0) {
+      if (!seen.insert(ultimate).second) {
+        ultimate = nullptr;
+        break;
+      }
+      ultimate = direct.find(ultimate)->second;
+    }
+    if (ultimate == nullptr) {
       continue;
     }
     if (std::getenv("NOTDEC_TRACE_FORWARDERS") != nullptr) {
-      llvm::errs() << "trace-forwarder: " << function.getName() << " -> @"
-                   << target->getName() << '\n';
+      llvm::errs() << "trace-forwarder: " << forwarder->getName() << " -> @"
+                   << ultimate->getName()
+                   << (ultimate == target ? "" : " (via chain)") << '\n';
     }
-    state.ForwarderTargets.emplace(&function, target);
+    state.ForwarderTargets.emplace(forwarder, ultimate);
   }
 }
 
@@ -1079,17 +1146,36 @@ void collectForwarderTargets(llvm::Module &module,
 // 目标的 ABI 输出原样交回，签名应当与目标一致。否则目标的调用后值没有通道，
 // 跳板的 ret 只能落 notdec.unknown（return_binding_uses_clobber_value）。
 //
-// 只处理目标是"声明"的情形：目标有函数体时它自己的分析已经给出返回槽。
+// 两个方向：
+//   1. 目标是声明：跳板是目标返回侧的**唯一证据来源**（声明没有函数体），把跳板
+//      观察到的返回槽并进目标声明。
+//   2. 跳板自己：尾调用返回后直接回到跳板的调用者，所以**跳板的返回槽就是目标
+//      的返回槽**（和 propagateIndirectTailCallReturns 的定义式相同）。目标有
+//      返回槽时直接复制过来，覆盖跳板按自己调用者的 LiveOut 推出来的那份——
+//      后者只会更窄，或者被中段 mask（setcc 族）污染。
 void propagateForwarderReturns(
     llvm::Module &module, SignatureRewriteState &state,
     const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
     NativeRegisterEliminationSummary &summary) {
-  (void)module;
   (void)units;
+  // 按 module 顺序遍历：state.ForwarderTargets 以 Function* 为 key，直接遍历它
+  // 会让"并进目标声明的返回槽顺序"取决于堆布局（IR 文本不稳定）。
+  std::vector<std::pair<llvm::Function *, llvm::Function *>> orderedForwarders;
+  for (llvm::Function &function : module) {
+    auto it = state.ForwarderTargets.find(&function);
+    if (it != state.ForwarderTargets.end()) {
+      orderedForwarders.emplace_back(it->first, it->second);
+    }
+  }
   // 不按 "ABI 输出寄存器" 过滤：对未知外部函数而言，"该寄存器是返回值" 等价于
   // "调用后这个寄存器里有调用者会读的值"，建模成返回槽就是给它一个接口值；过滤
   // 掉非 ABI 输出的部分只会把这些位重新变回 unknown（实测 246 -> 375）。
-  for (const auto &[forwarder, target] : state.ForwarderTargets) {
+  for (const auto &[forwarder, target] : orderedForwarders) {
+    if (!target->isDeclaration() || target->isIntrinsic()) {
+      // 目标有函数体：它自己的 summary 已经给出返回槽（下一步按目标复制）。
+      // intrinsic 不参与签名重写，不能给它加返回槽。
+      continue;
+    }
     auto forwarderIt = state.Shapes.find(forwarder);
     if (forwarderIt == state.Shapes.end() ||
         forwarderIt->second.Returns.empty()) {
@@ -1123,6 +1209,35 @@ void propagateForwarderReturns(
     if (changed) {
       ++summary.ForwardersDetected;
     }
+  }
+  // 跳板自己的返回槽跟着目标走。只对内部目标做：目标有函数体时它的 summary
+  // 是权威的，跳板返回的就是目标调用后的值（尾调用直接回到跳板的调用者）。
+  for (const auto &[forwarder, target] : orderedForwarders) {
+    if (target->isDeclaration()) {
+      // 声明目标的返回槽是"调用点证据 + 保守补槽"推出来的（未知外部可能带
+      // 8 个 i64 槽），不是目标的真实返回；复制过来会把整族 deleter 跳板
+      // 撑成 8 返回字段，反而和间接调用点的类型不一致。声明目标沿用上面的
+      // 证据方向就够了。
+      continue;
+    }
+    auto targetIt = state.Shapes.find(target);
+    if (targetIt == state.Shapes.end() || targetIt->second.Returns.empty()) {
+      continue;
+    }
+    // 只在跳板本来就有 shape 时才覆盖：shape 不存在的跳板，它的调用点在
+    // builder 阶段没收集过实参绑定（shapeForCall 为空），事后给它造一个新类型
+    // 会让那些调用点保留旧实参列表 → 调用元数和形参对不上（opaque pointer 下
+    // 验证器发现不了）。宁可不修返回槽，也不要造出错误的调用点。
+    auto forwarderIt = state.Shapes.find(forwarder);
+    if (forwarderIt == state.Shapes.end()) {
+      continue;
+    }
+    if (sameSignatureSlots(forwarderIt->second.Returns,
+                           targetIt->second.Returns)) {
+      continue;
+    }
+    forwarderIt->second.Returns = targetIt->second.Returns;
+    ++summary.ForwarderReturnCopies;
   }
 }
 

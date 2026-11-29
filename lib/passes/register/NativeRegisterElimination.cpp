@@ -545,6 +545,7 @@ void printNativeRegisterEliminationSummary(
      << " uncarried_bare_reads=" << summary.UncarriedBareReads
      << " forwarders=" << summary.ForwardersDetected
      << " forwarder_return_slots=" << summary.ForwarderReturnSlots
+     << " forwarder_return_copies=" << summary.ForwarderReturnCopies
      << " indirect_tail_call_return_slots="
      << summary.IndirectTailCallReturnSlots
      << " indirect_tail_call_no_shape=" << summary.IndirectTailCallNoShape
