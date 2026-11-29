@@ -178,6 +178,15 @@ public:
 
   void narrowMaskedRegisterReads();
 
+  // x86-64 的 32 位 GPR 写会清零高 32 位。Sleigh 把这件事展开成第二条 p-code
+  // （RAX = INT_ZEXT(EAX)），落到 IR 就是 `store i64 (zext i32 v), @RAX`。
+  // 这里把它改写成两条显式的部分写：
+  //     partial_write.i32(@RAX, v, 0)     ; [0:32) = v
+  //     partial_write.i32(@RAX, 0, 32)    ; [32:64) = 0
+  // 清零因此成为一条独立的状态写，而不是一条把值变宽的数据流；后续按位段拆分
+  // 32 位写时不再需要绕开 zext / 整存。
+  void expandZeroExtensionRegisterWrites();
+
   bool usesNativeCfg() const;
 
   std::vector<std::pair<uint64_t, uint64_t>> sortedNativeRanges() const;
@@ -592,6 +601,7 @@ private:
   std::unique_ptr<RegisterStorage> Registers;
   std::vector<RegisterRead> RegisterReads;
   uint64_t MaskedRegisterReadsNarrowed = 0;
+  uint64_t ZeroExtensionWritesExpanded = 0;
 };
 
 } // namespace notdec::bin2llvm

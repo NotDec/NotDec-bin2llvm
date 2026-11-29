@@ -1,5 +1,10 @@
 #include "PcodeToLLVMInternal.h"
 
+#include "notdec-bin2llvm/intrinsics/NativeRegisterPartialRead.h"
+#include "notdec-bin2llvm/intrinsics/NativeRegisterPartialWrite.h"
+
+#include "llvm/ADT/SmallVector.h"
+
 namespace notdec::bin2llvm {
 
 PcodeLowerer::PcodeLowerer(llvm::LLVMContext &context, llvm::Module &module,
@@ -147,8 +152,167 @@ bool PcodeLowerer::lower(const PcodeProgram &program, std::string &errorMessage)
     }
 
     narrowMaskedRegisterReads();
+    expandZeroExtensionRegisterWrites();
     llvm::EliminateUnreachableBlocks(Function);
     return true;
+  }
+
+namespace {
+
+bool isX64GprUnitName(llvm::StringRef name) {
+  static const char *const Names[] = {"RAX", "RBX", "RCX", "RDX", "RSI",
+                                      "RDI", "RBP", "RSP", "R8",  "R9",
+                                      "R10", "R11", "R12", "R13", "R14",
+                                      "R15"};
+  for (const char *candidate : Names) {
+    if (name == candidate) {
+      return true;
+    }
+  }
+  return false;
+}
+
+llvm::GlobalVariable *registerGlobalForPointer(llvm::Value *pointer) {
+  if (pointer == nullptr) {
+    return nullptr;
+  }
+  auto *global = llvm::dyn_cast<llvm::GlobalVariable>(
+      pointer->stripPointerCasts());
+  if (global == nullptr || global->getMetadata("notdec.register") == nullptr) {
+    return nullptr;
+  }
+  return global;
+}
+
+} // namespace
+
+void PcodeLowerer::expandZeroExtensionRegisterWrites() {
+    llvm::SmallVector<llvm::StoreInst *, 32> candidates;
+    for (llvm::BasicBlock &block : Function) {
+      for (llvm::Instruction &inst : block) {
+        auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst);
+        if (store == nullptr) {
+          continue;
+        }
+        llvm::GlobalVariable *global =
+            registerGlobalForPointer(store->getPointerOperand());
+        if (global == nullptr || !isX64GprUnitName(global->getName())) {
+          continue;
+        }
+        auto *globalType =
+            llvm::dyn_cast<llvm::IntegerType>(global->getValueType());
+        if (globalType == nullptr || globalType->getBitWidth() != 64) {
+          continue;
+        }
+        auto *extend = llvm::dyn_cast<llvm::ZExtInst>(store->getValueOperand());
+        if (extend == nullptr) {
+          continue;
+        }
+        auto *sourceType =
+            llvm::dyn_cast<llvm::IntegerType>(extend->getSrcTy());
+        if (sourceType == nullptr || sourceType->getBitWidth() != 32) {
+          continue;
+        }
+        candidates.push_back(store);
+      }
+    }
+    if (candidates.empty()) {
+      return;
+    }
+
+    llvm::Type *writeType = llvm::Type::getInt32Ty(Context);
+    llvm::Type *offsetType = llvm::Type::getInt64Ty(Context);
+    auto emitPartialWrite = [&](llvm::IRBuilder<> &builder,
+                                llvm::GlobalVariable *global,
+                                llvm::Value *value, uint64_t bitOffset,
+                                llvm::MDNode *accessMetadata,
+                                llvm::MDNode *floatMetadata) {
+      llvm::Function *callee = getOrInsertNativeRegisterPartialWrite(
+          Module, global->getType(), writeType, /*fullWidth=*/64,
+          /*writeWidth=*/32);
+      llvm::CallInst *call = builder.CreateCall(
+          callee, {global, value, llvm::ConstantInt::get(offsetType, bitOffset)});
+      if (accessMetadata != nullptr) {
+        call->setMetadata("notdec.register.access", accessMetadata);
+      }
+      if (floatMetadata != nullptr) {
+        call->setMetadata("notdec.register.float_write", floatMetadata);
+      }
+      return call;
+    };
+
+    for (llvm::StoreInst *store : candidates) {
+      if (store->getParent() == nullptr) {
+        continue;
+      }
+      llvm::GlobalVariable *global =
+          registerGlobalForPointer(store->getPointerOperand());
+      auto *extend = llvm::cast<llvm::ZExtInst>(store->getValueOperand());
+      llvm::Value *low = extend->getOperand(0);
+      llvm::MDNode *accessMetadata = store->getMetadata("notdec.register.access");
+      llvm::MDNode *floatMetadata = store->getMetadata("notdec.register.float_write");
+
+      // "写 32 位子寄存器" 的标准形态：低位值就是同一寄存器 [0:32) 的读，而且
+      // 读与写之间没有对同一寄存器的写。这时低位写等于把刚读到的值写回去，
+      // 可以省掉，只留清零那条。
+      bool lowAlreadyInPlace = false;
+      auto *readCall = llvm::dyn_cast_or_null<llvm::CallInst>(low);
+      if (readCall != nullptr && readCall->hasOneUse() &&
+          readCall->getParent() == store->getParent()) {
+        std::optional<NativeRegisterPartialReadInfo> read =
+            parseNativeRegisterPartialRead(*readCall);
+        if (read && read->Global == global && read->BitOffset == 0 &&
+            read->ReadWidth == 32) {
+          lowAlreadyInPlace = true;
+          bool sawStore = false;
+          for (llvm::Instruction *it = readCall->getNextNode(); it != nullptr;
+               it = it->getNextNode()) {
+            if (it == store) {
+              sawStore = true;
+              break;
+            }
+            if (auto *otherStore = llvm::dyn_cast<llvm::StoreInst>(it)) {
+              if (registerGlobalForPointer(otherStore->getPointerOperand()) ==
+                  global) {
+                lowAlreadyInPlace = false;
+                break;
+              }
+              continue;
+            }
+            auto *otherCall = llvm::dyn_cast<llvm::CallBase>(it);
+            if (otherCall == nullptr) {
+              continue;
+            }
+            std::optional<NativeRegisterPartialWriteInfo> otherWrite =
+                parseNativeRegisterPartialWrite(*otherCall);
+            if (otherWrite && otherWrite->Global == global) {
+              lowAlreadyInPlace = false;
+              break;
+            }
+          }
+          if (!sawStore) {
+            lowAlreadyInPlace = false;
+          }
+        }
+      }
+
+      llvm::IRBuilder<> builder(store);
+      if (!lowAlreadyInPlace) {
+        emitPartialWrite(builder, global, low, /*bitOffset=*/0, accessMetadata,
+                         floatMetadata);
+      }
+      emitPartialWrite(builder, global, llvm::ConstantInt::get(writeType, 0),
+                       /*bitOffset=*/32, accessMetadata, /*floatMetadata=*/nullptr);
+      ++ZeroExtensionWritesExpanded;
+
+      store->eraseFromParent();
+      if (extend->use_empty()) {
+        extend->eraseFromParent();
+      }
+      if (lowAlreadyInPlace && readCall->use_empty()) {
+        readCall->eraseFromParent();
+      }
+    }
   }
 
 void PcodeLowerer::narrowMaskedRegisterReads() {
