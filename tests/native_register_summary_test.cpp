@@ -1863,6 +1863,73 @@ bool testLivenessOriginExternalArgSource() {
                 "expected no unexplained sources in external-arg test");
 }
 
+// 效应定点必须从 identity（⊥）起步：自递归函数里对"还没算出来的自己"的调用
+// 不能按未知外部调用（全 clobber）处理，否则 untouched 寄存器会凭空变成
+// MayBeDefined，hexx64 上就是返回值/入口形参/寄存器读的整条透传链。
+bool testSelfRecursionPreservesUntouchedRegister() {
+  llvm::LLVMContext context;
+  llvm::Module module("summary-self-recursion-preserves", context);
+  attachTestAbi(module);
+  llvm::GlobalVariable *r10 = createRegisterGlobal(module, "R10");
+  (void)r10;
+  auto *voidFnTy = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+
+  llvm::Function *rec = llvm::Function::Create(
+      voidFnTy, llvm::GlobalValue::InternalLinkage, "self_rec", module);
+  {
+    llvm::IRBuilder<> b(llvm::BasicBlock::Create(context, "entry", rec));
+    b.CreateCall(rec);
+    b.CreateRetVoid();
+  }
+
+  auto summary = notdec::bin2llvm::runNativeRegisterSummary(module);
+  const auto *fn = functionSummary(summary, "self_rec");
+  const auto *r10Summary =
+      fn == nullptr ? nullptr : registerSummary(*fn, "R10");
+  return expect(r10Summary != nullptr, "missing R10 summary") &&
+         expect(!r10Summary->MayBeDefined,
+                "self-recursive function spuriously clobbers an untouched "
+                "register") &&
+         expect(r10Summary->MayBeEntry,
+                "self-recursive function should preserve an untouched "
+                "register");
+}
+
+// 从 identity 起步的迭代必须能把真实写补上：互递归里另一方写 R10，
+// 本函数最终也要标 MayBeDefined，不能因为第一轮"对方什么都没做"就漏掉。
+bool testMutualRecursionStillFindsRealWrite() {
+  llvm::LLVMContext context;
+  llvm::Module module("summary-mutual-recursion-write", context);
+  attachTestAbi(module);
+  llvm::GlobalVariable *r10 = createRegisterGlobal(module, "R10");
+  auto *voidFnTy = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+
+  llvm::Function *first = llvm::Function::Create(
+      voidFnTy, llvm::GlobalValue::InternalLinkage, "first", module);
+  llvm::Function *second = llvm::Function::Create(
+      voidFnTy, llvm::GlobalValue::InternalLinkage, "second", module);
+  {
+    llvm::IRBuilder<> b(llvm::BasicBlock::Create(context, "entry", first));
+    b.CreateCall(second);
+    b.CreateRetVoid();
+  }
+  {
+    llvm::IRBuilder<> b(llvm::BasicBlock::Create(context, "entry", second));
+    b.CreateCall(first);
+    b.CreateStore(llvm::ConstantInt::get(llvm::Type::getInt64Ty(context), 7),
+                  r10);
+    b.CreateRetVoid();
+  }
+
+  auto summary = notdec::bin2llvm::runNativeRegisterSummary(module);
+  const auto *firstFn = functionSummary(summary, "first");
+  const auto *firstR10 =
+      firstFn == nullptr ? nullptr : registerSummary(*firstFn, "R10");
+  return expect(firstR10 != nullptr, "missing first/R10 summary") &&
+         expect(firstR10->MayBeDefined,
+                "mutual recursion lost the real R10 write");
+}
+
 bool testLivenessOriginSelfRecursionEntryRead() {
   llvm::LLVMContext context;
   llvm::Module module("liveness-origin-self-recursion", context);
@@ -1944,5 +2011,7 @@ int main() {
   ok &= testLivenessOriginKilledCalleeMayUseEntryNotAdded();
   ok &= testLivenessOriginExternalArgSource();
   ok &= testLivenessOriginSelfRecursionEntryRead();
+  ok &= testSelfRecursionPreservesUntouchedRegister();
+  ok &= testMutualRecursionStillFindsRealWrite();
   return ok ? EXIT_SUCCESS : EXIT_FAILURE;
 }

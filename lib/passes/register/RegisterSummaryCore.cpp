@@ -170,6 +170,32 @@ std::vector<std::vector<llvm::Function *>> Analyzer::sccs() const {
   }
 
 void Analyzer::runBottomUp() {
+    // 效应定点的初始值必须是 identity（⊥），不能是"未知外部调用"的 clobber（⊤）。
+    //
+    // 自底向上按 SCC 求解时，SCC 内部的调用（自递归、互递归）在第一次
+    // solveFunction 时还没有 Effects 条目。旧实现在 transferCall 里只判
+    // `Effects.count(callee) != 0`，缺条目就落到 applyUnknownExternalCallEffect
+    // （全 clobber）。这会把"有函数体、只是还没算到"和"没有函数体"混为一谈：
+    // 从 ⊤ 出发的混沌迭代收敛到最大不动点，而且 clobber 是自洽的
+    // （post.MayBeDefined = (callee.P & pre.D) | callee.D，自己代回去仍是全 1），
+    // 一旦置顶就再也收不回来。hexx64 FUN_10b230 就是这样：汇编里一条都不写
+    // R8/R9/R10/RCX，却因为自递归调用被记成 MayBeDefined=全 1，凭空长出返回槽
+    // 和入口寄存器读（Arch2.md 的透传链）。
+    //
+    // 正确做法：有函数体的函数先按 identity 预置。Cell 的 identity 恰好就是
+    // defaultCell（MayBeEntry=全 1、MayBeDefined=MayUseEntry=0），所以一个空的
+    // FunctionEffect 就是 identity；applyFunctionEffect 对它是无操作。
+    // 这样 SCC 内部调用第一轮按"什么都没做"起步，再由混沌迭代把真实的读写补上，
+    // 收敛到最小不动点（may 分析的正确解）。declaration / 间接调用仍然没有条目，
+    // 继续走 clobber 路径。
+    //
+    // 每次 runBottomUp 都要重来：窄化之后的第二次求解如果复用窄化前的 effect，
+    // 过宽的读/写会被带进来，从大值出发是收不回去的。
+    Effects.clear();
+    for (llvm::Function *function : Functions) {
+      Effects[function] = FunctionEffect{};
+    }
+
     std::vector<std::vector<llvm::Function *>> components = sccs();
     std::map<llvm::Function *, unsigned> componentOf;
     for (unsigned id = 0; id < components.size(); ++id) {
