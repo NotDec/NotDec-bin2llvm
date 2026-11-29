@@ -151,9 +151,14 @@ bool PcodeLowerer::lower(const PcodeProgram &program, std::string &errorMessage)
       Builder.CreateRetVoid();
     }
 
+    // 主 lowering 已经结束：块内缓存不再有"当前块"的意义，而且后处理会在任意
+    // 指令位置插入新的读，前向值可能不支配插入点，必须先把表清掉。
+    RegisterReadCache.clear();
+    if (Registers != nullptr) {
+      Registers->clearCachedRanges();
+    }
     narrowMaskedRegisterReads();
-    expandZeroExtensionRegisterWrites();
-    llvm::EliminateUnreachableBlocks(Function);
+    expandZeroExtensionRegisterWrites();    llvm::EliminateUnreachableBlocks(Function);
     return true;
   }
 
@@ -185,6 +190,43 @@ llvm::GlobalVariable *registerGlobalForPointer(llvm::Value *pointer) {
 }
 
 } // namespace
+
+// zext 的低位值是否已经由紧邻的前一条 [0:32) 部分写写进同一寄存器。lift 层
+// 做完"写后读回"前向之后，`EAX = ...` 就是一条 partial_write，紧随其后的
+// `RAX = zext(EAX)` 的操作数直接指向前者的写入值，低位不需要再写一次。
+static bool lowBitsWrittenBefore(llvm::StoreInst *store,
+                                 llvm::GlobalVariable *global,
+                                 llvm::Value *low) {
+  for (llvm::Instruction *it = store->getPrevNode(); it != nullptr;
+       it = it->getPrevNode()) {
+    auto *call = llvm::dyn_cast<llvm::CallBase>(it);
+    if (call != nullptr) {
+      if (std::optional<NativeRegisterPartialWriteInfo> write =
+              parseNativeRegisterPartialWrite(*call)) {
+        if (write->Global != global) {
+          continue;
+        }
+        if (write->BitOffset != 0 || write->WriteWidth != 32) {
+          return false;
+        }
+        return call->getArgOperand(1) == low;
+      }
+      llvm::Function *callee = call->getCalledFunction();
+      if (callee != nullptr && callee->getName().starts_with("notdec.")) {
+        // 其余 notdec helper（partial_read / x87 / 段基址）不改写整数 GPR。
+        continue;
+      }
+      // 普通调用可能改写目标寄存器，保守放弃。
+      return false;
+    }
+    if (auto *otherStore = llvm::dyn_cast<llvm::StoreInst>(it)) {
+      if (registerGlobalForPointer(otherStore->getPointerOperand()) == global) {
+        return false;
+      }
+    }
+  }
+  return false;
+}
 
 void PcodeLowerer::expandZeroExtensionRegisterWrites() {
     llvm::SmallVector<llvm::StoreInst *, 32> candidates;
@@ -295,6 +337,12 @@ void PcodeLowerer::expandZeroExtensionRegisterWrites() {
           }
         }
       }
+      // lift 层现在会把"读刚写过的位段"直接前向（RegisterStorage 的按位区间
+      // 值表），所以 zext 的操作数常常不再是 partial_read，而是紧邻的前一条
+      // [0:32) partial_write 的写入值。这种情况下低位同样已经在寄存器里。
+      if (!lowAlreadyInPlace) {
+        lowAlreadyInPlace = lowBitsWrittenBefore(store, global, low);
+      }
 
       llvm::IRBuilder<> builder(store);
       if (!lowAlreadyInPlace) {
@@ -309,13 +357,17 @@ void PcodeLowerer::expandZeroExtensionRegisterWrites() {
       if (extend->use_empty()) {
         extend->eraseFromParent();
       }
-      if (lowAlreadyInPlace && readCall->use_empty()) {
+      if (lowAlreadyInPlace && readCall != nullptr && readCall->use_empty()) {
         readCall->eraseFromParent();
       }
     }
   }
 
 void PcodeLowerer::narrowMaskedRegisterReads() {
+    // 这里给每条已有读在"原位置"补一条收窄读：插入点可能在任何块、任何指令
+    // 之前，且不经过 PcodeLowerer 的换块检查，前向表会跨块命中 → 不支配的 use。
+    // 直接关掉前向（读仍然按原来的方式发）。
+    Registers->setRangeCacheEnabled(false);
     // 掩码用和宽用是两个独立的读：掩码那次读收窄成 partial_read，宽用那次
     // 保持整寄存器读（同一个整寄存器读既喂 and 掩码又喂宽的算术时，只收窄
     // 掩码这一路；全部使用者都是掩码时才把整读整个删掉）。

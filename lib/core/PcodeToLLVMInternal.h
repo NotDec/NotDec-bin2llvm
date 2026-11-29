@@ -450,6 +450,10 @@ public:
 
   llvm::Value *read(const VarnodeView &varnode);
 
+  // 换块时丢弃寄存器读缓存和"按位区间的寄存器值"表：两者都只有块内作用域
+  // （寄存器写 / 调用 / 换块都会让它们失效）。
+  void syncRegisterCacheBlock();
+
   std::optional<uint64_t> sourceRam(const VarnodeView &varnode) const;
 
   llvm::Function *functionForCodeAddress(uint64_t address);
