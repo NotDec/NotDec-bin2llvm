@@ -100,3 +100,25 @@ ret i64 %8
 - hexx64 全量 binary 跑（`llvm-as` + `opt -passes=verify`）；
 - 修复不了的情况（不在本次范围）：已知 void 的外部尾调用 4 条（address-taken ABI root）、
   非 ABI 返回槽 4 条（setcc 族）、非尾“调用结果转返回”8 条（需要返回需求通道）。
+
+## 全量 binary 复核（2026-11-29，534 s）
+
+从 `hexx64.so` 完整跑（不是快照），与 pad 修复后的全量产物对比：
+
+| 指标 | 修前 | 修后 |
+|---|---:|---:|
+| 最终 IR 寄存器读（audit） | 859 | **751**（−108） |
+| RAX 读 | 189 | **77** |
+| post-call 读 | 324（residual 265 + return_binding 59） | **212** |
+| `abi_return` sinks | 266 | **177** |
+| `local_register_reads` | 632 | **590** |
+| `boundary_register_reads` | 207 | **141** |
+| `notdec.unknown` | 21 | 21（不变） |
+| `clobber_placeholders` | 20 | 20（不变） |
+| IR 大小 | 52.39 MB | 52.37 MB |
+| 带 tail call 且后面读寄存器的函数 | 43 | **8** |
+
+- `indirect_tail_call_return_slots=21 no_shape=0`；
+- `FUN_79680` 全量产物：`%8 = tail call i64 %7(i64 %3)` + `ret i64 %8`；
+- 剩余 8 个函数与快照跑完全一致（4 已知 void 外部回调 + 4 非 ABI 返回槽）；
+- `llvm-as` + `opt -passes=verify` 通过；ctest 24/24；fortune x86_64 / i386 通过。
