@@ -270,3 +270,17 @@ switch 条件）/ 可观察 `store` / `local_spill`（再跟到该 alloca 的 lo
 这解释了为什么"拆分 + 本地 DCE"只能修掉 `FUN_1d01c0` 这种"链的锚点就是 AND
 现场"的个例，而对总量没用：**剩下的是跨函数的接口 relay**，本地分析看不到
 "最终有没有人用"。要清掉它们必须在接口层做段级 DAE（或让段通道根本不产生）。
+
+### 6.7 全量跑确认（binary 输入，`hexx64.so --all-confirmed`，~9 min）
+
+与 6.5 的 RE 快照 A/B 一致：
+
+- `register_reads.local` 926 → **900**，`boundary` 183 → 185；
+- `latent_clobber_reads` 32 → 66，`unknown.calls` 24 → **57**（call_effect_mixed 5 → 38）；
+- `FUN_1d01c0` 最终签名 `i32`（无 i24 字段），函数内 i24@8 读 0；模块 i24@8 读 227 → 216；
+- `bitwise_split_sites=72 segments=144`；
+- `llvm-as` + `opt -passes=verify` 通过，ctest 24/24。
+
+结论不变：拆分本身按预期工作，但净收益被 +33 unknown 抵消；下一步先修
+"中段通道 binding 失败回退 unknown"（值优先级：接口值 > 寄存器读 > unknown），
+再评估是否值得保留全部 72 个拆点（也可以只在"高段本函数内无消费者"时拆）。
