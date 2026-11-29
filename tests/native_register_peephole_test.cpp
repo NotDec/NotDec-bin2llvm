@@ -1640,6 +1640,145 @@ bool testSetccAndSplitsWideBitwiseByLowPrefixWrite() {
 
 } // namespace
 
+
+// `xor eax,eax` 的常量 0 必须能前递到拆段产生的 `partial_read.i64.i24(@R8, 8)`：
+// 折成常量之后 `and i24` 整条消失，`R11[8:32)` 不再被记成使用（hexx64 的
+// R9/RCX 中段活跃性源头，见 logs/20261129-10）。
+bool testConstantPartialReadForwardFoldsAndZero() {
+  llvm::LLVMContext context;
+  llvm::Module module("peephole-constant-partial-read-forward", context);
+  attachTestAbi(module);
+  llvm::GlobalVariable *r8 = createRegisterGlobal(module, "R8");
+  llvm::GlobalVariable *r11 = createRegisterGlobal(module, "R11");
+  auto *i8Type = llvm::Type::getInt8Ty(context);
+  auto *i32Type = llvm::Type::getInt32Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *partialRead8 = notdec::bin2llvm::getOrInsertNativeRegisterPartialRead(
+      module, r8->getType(), i8Type, 64, 8);
+  auto *partialRead32 = notdec::bin2llvm::getOrInsertNativeRegisterPartialRead(
+      module, r8->getType(), i32Type, 64, 32);
+  auto *partialWrite8 = notdec::bin2llvm::getOrInsertNativeRegisterPartialWrite(
+      module, r8->getType(), i8Type, 64, 8);
+  auto *partialWrite32 = notdec::bin2llvm::getOrInsertNativeRegisterPartialWrite(
+      module, r8->getType(), i32Type, 64, 32);
+  auto *type = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *function = llvm::Function::Create(
+      type, llvm::GlobalValue::ExternalLinkage, "const_forward_and", module);
+  llvm::BasicBlock *entry = llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  // xor eax,eax：整寄存器写常量 0（lifter 落成 store，不是 partial_write）。
+  builder.CreateStore(llvm::ConstantInt::get(i64Type, 0), r8);
+  llvm::Value *condition = builder.CreateICmpEQ(
+      llvm::ConstantInt::get(i64Type, 1), llvm::ConstantInt::get(i64Type, 1));
+  llvm::Value *byte = builder.CreateZExt(condition, i8Type);
+  // setne %r8b：只盖低 8 位，高 24 位保持 0。
+  builder.CreateCall(partialWrite8, {r8, byte, builder.getInt64(0)});
+  // and %r11d, %r8d
+  llvm::Value *r8d = builder.CreateCall(partialRead32, {r8, builder.getInt64(0)});
+  llvm::Value *r11d = builder.CreateCall(
+      notdec::bin2llvm::getOrInsertNativeRegisterPartialRead(
+          module, r11->getType(), i32Type, 64, 32),
+      {r11, builder.getInt64(0)});
+  llvm::Value *andValue = builder.CreateAnd(r8d, r11d);
+  builder.CreateCall(partialWrite32, {r8, andValue, builder.getInt64(0)});
+  builder.CreateCall(partialWrite32, {r8, builder.getInt32(0), builder.getInt64(32)});
+  // test %r8b,%r8b
+  llvm::Value *low = builder.CreateCall(partialRead8, {r8, builder.getInt64(0)});
+  llvm::Value *isZero =
+      builder.CreateICmpEQ(low, llvm::ConstantInt::get(i8Type, 0));
+  llvm::BasicBlock *taken = llvm::BasicBlock::Create(context, "taken", function);
+  llvm::BasicBlock *fallthroughBlock =
+      llvm::BasicBlock::Create(context, "fallthrough", function);
+  builder.CreateCondBr(isZero, taken, fallthroughBlock);
+  builder.SetInsertPoint(taken);
+  builder.CreateRetVoid();
+  builder.SetInsertPoint(fallthroughBlock);
+  builder.CreateRetVoid();
+
+  auto peephole = notdec::bin2llvm::runNativeRegisterPreSummaryPeephole(module);
+  unsigned and24 = 0;
+  for (llvm::Instruction &inst : llvm::instructions(function)) {
+    auto *op = llvm::dyn_cast<llvm::BinaryOperator>(&inst);
+    if (op != nullptr && op->getOpcode() == llvm::Instruction::And &&
+        op->getType()->isIntegerTy(24)) {
+      ++and24;
+    }
+  }
+  return expect(peephole.BitwiseSplitSites == 1,
+                "expected exactly one split bitwise site") &&
+         expect(and24 == 0,
+                "constant 0 should fold the 24-bit and away") &&
+         expect(countPartialReadCalls(*function, r11, 8, 24) == 0,
+                "R11 high 24-bit read should be gone") &&
+         verifyOk(module, "module failed verifier after constant forward test");
+}
+
+// `setne %cl; mov %ecx, %ebx`：32 位纯拷贝按 [0,8)/[8,32) 拆成两段读+写，
+// 只有被读的那一段留下（hexx64 的 FUN_8fd00，见 logs/20261129-10）。
+bool testNarrowWriteWideCopySplitsIntoHalves() {
+  llvm::LLVMContext context;
+  llvm::Module module("peephole-narrow-write-wide-copy", context);
+  attachTestAbi(module);
+  llvm::GlobalVariable *rcx = createRegisterGlobal(module, "RCX");
+  llvm::GlobalVariable *rbx = createRegisterGlobal(module, "RBX");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  auto *i8Type = llvm::Type::getInt8Ty(context);
+  auto *i32Type = llvm::Type::getInt32Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *partialRead8 = notdec::bin2llvm::getOrInsertNativeRegisterPartialRead(
+      module, rcx->getType(), i8Type, 64, 8);
+  auto *partialRead32 = notdec::bin2llvm::getOrInsertNativeRegisterPartialRead(
+      module, rcx->getType(), i32Type, 64, 32);
+  auto *partialWrite8 = notdec::bin2llvm::getOrInsertNativeRegisterPartialWrite(
+      module, rcx->getType(), i8Type, 64, 8);
+  auto *partialWrite32 = notdec::bin2llvm::getOrInsertNativeRegisterPartialWrite(
+      module, rbx->getType(), i32Type, 64, 32);
+  auto *type = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *function = llvm::Function::Create(
+      type, llvm::GlobalValue::ExternalLinkage, "narrow_copy", module);
+  llvm::BasicBlock *entry = llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  // setne %cl
+  llvm::Value *condition = builder.CreateICmpEQ(
+      llvm::ConstantInt::get(i64Type, 1), llvm::ConstantInt::get(i64Type, 1));
+  llvm::Value *byte = builder.CreateZExt(condition, i8Type);
+  builder.CreateCall(partialWrite8, {rcx, byte, builder.getInt64(0)});
+  // mov %ecx, %ebx（GCC 规避 partial-register stall 的写法）
+  llvm::Value *ecx = builder.CreateCall(partialRead32, {rcx, builder.getInt64(0)});
+  builder.CreateCall(partialWrite32, {rbx, ecx, builder.getInt64(0)});
+  builder.CreateCall(
+      notdec::bin2llvm::getOrInsertNativeRegisterPartialWrite(
+          module, rbx->getType(), i32Type, 64, 32),
+      {rbx, builder.getInt32(0), builder.getInt64(32)});
+  // and %al, %bl：只读 RBX[0:8)
+  llvm::Value *bl = builder.CreateCall(
+      notdec::bin2llvm::getOrInsertNativeRegisterPartialRead(
+          module, rbx->getType(), i8Type, 64, 8),
+      {rbx, builder.getInt64(0)});
+  llvm::Value *al = builder.CreateCall(partialRead8, {rax, builder.getInt64(0)});
+  llvm::Value *andValue = builder.CreateAnd(bl, al);
+  builder.CreateStore(andValue,
+                      new llvm::GlobalVariable(
+                          module, i8Type, false,
+                          llvm::GlobalValue::ExternalLinkage, nullptr, "sink8"));
+  builder.CreateRetVoid();
+
+  // 这个 phase 默认关（见 runNativeRegisterPreSummaryPeephole 里的说明：
+  // 它会把中段位段从"保留入口值"变成显式定义），测试里显式打开。
+  ::setenv("NOTDEC_ENABLE_COPY_SPLIT", "1", 1);
+  auto peephole = notdec::bin2llvm::runNativeRegisterPreSummaryPeephole(module);
+  ::unsetenv("NOTDEC_ENABLE_COPY_SPLIT");
+  return expect(peephole.NarrowCopySites == 1,
+                "expected one narrow-write wide-copy split") &&
+         expect(countPartialReadCalls(*function, rcx, 0, 8) == 1,
+                "copy source should keep an 8-bit read") &&
+         expect(countPartialReadCalls(*function, rcx, 8, 24) == 1,
+                "copy source should get a separate high 24-bit read") &&
+         expect(countPartialReadCalls(*function, rcx, 0, 32) == 0,
+                "the 32-bit copy read should be gone") &&
+         verifyOk(module, "module failed verifier after narrow copy test");
+}
+
 int main() {
   bool ok = true;
   ok &= testDeadFlagStoreBeforeCallIsRemoved();
@@ -1680,5 +1819,7 @@ int main() {
   ok &= testStoreLoadForwardSkipsNonConstantValue();
   ok &= testStoreLoadForwardInvalidatedByPartialWrite();
   ok &= testSetccAndSplitsWideBitwiseByLowPrefixWrite();
+  ok &= testConstantPartialReadForwardFoldsAndZero();
+  ok &= testNarrowWriteWideCopySplitsIntoHalves();
   return ok ? 0 : 1;
 }

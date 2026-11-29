@@ -1164,6 +1164,26 @@ void Justifier::initializeSinkSet() {
               markValue(call->getArgOperand(index));
             }
           }
+          // 内部 vararg callee 的**固定**形参同样一个都不会被裁（vararg 形参表
+          // 是 ABI 的一部分，裁了调用点就没法按原型传参），而调用点重建时是按
+          // callee 的 kept params 原样取实参的。所以这些实参也是根：否则会出现
+          // "callee 形参保留、caller 实参被裁"的不一致，materializer 直接报
+          // dropped argument。
+          if (callee != nullptr && !callee->isDeclaration() &&
+              callee->isVarArg() && !isNotDecRegisterHelperCall(*call) &&
+              External.count(callee) != 0 &&
+              UnusedVarArgFunctions.count(callee) == 0) {
+            ScopedOrigin scope(
+                *this,
+                makeSinkNode("vararg_fixed:" + function.getName().str() + "->" +
+                             callee->getName().str()),
+                "sink");
+            for (unsigned index = 0; index < callee->arg_size(); ++index) {
+              if (index < call->arg_size()) {
+                markValue(call->getArgOperand(index));
+              }
+            }
+          }
           if (llvm::isa<llvm::CallBrInst>(call)) {
             // callbr（inline asm 等）：callee 语义不可分析，所有实参都当根。
             ScopedOrigin scope(
@@ -2211,6 +2231,15 @@ void FunctionMaterializer::materializeMissingOperands() {
           if (auto *argument = llvm::dyn_cast<llvm::Argument>(operand)) {
             if (argument->getParent() == Info.Old &&
                 VMap.count(argument) == 0) {
+              std::string text;
+              llvm::raw_string_ostream stream(text);
+              instruction.print(stream);
+              stream.flush();
+              llvm::errs() << "materialize: dropped argument fn="
+                           << Info.Old->getName()
+                           << " arg=" << argument->getArgNo()
+                           << " newfn=" << Info.New->getName() << "\n  user: "
+                           << text << "\n";
               llvm::report_fatal_error(
                   "interface materialization: live value uses a dropped argument");
             }

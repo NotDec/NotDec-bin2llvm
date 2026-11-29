@@ -155,3 +155,130 @@ grep -A 8 "Native register liveness:" /tmp/const-proto.err
 - **不做什么**：
   - 不做跨块常量传播（交给 LLVM/SSA）；
   - 不往通用内置原型表里硬编码 IDA/hexx64 专有函数（如 `interr`、`qfree`、`get_func`）。
+
+---
+
+## 6. 实现与实测结果（2026-11-30）
+
+三个阶段的代码都落地了，**默认生效的是阶段 1（同块常量前递）和阶段 3 的
+`<math.h>` 原型**；阶段 2（`setne` + 32 位拷贝拆段）和阶段 3 的
+`_ZdlPv`/`_ZdaPv` 族（void 释放函数）都实现了但**默认不开**，原因是 hexx64
+上的 A/B 显示它们是负优化（数据见 6.3 / 6.4）。计划 §5 要求阶段 2 单独做一次
+A/B 再决定，这里就是那次 A/B 的结论。
+
+### 6.1 阶段 1：同块常量 `partial_write` → 子区间 `partial_read` 前递
+
+`NativeRegisterPreSummaryPeephole.cpp` 新增 `forwardSameBlockConstantPartialReads`，
+在 `splitWideBitwiseRegisterOps` **之后**调用：
+
+- 每个基本块维护"每个通用整数寄存器哪些位已知、值是多少"（`KnownPartialBits`
+  的 `Mask`/`Value`）：整寄存器 `store` 常量 = 全已知，`store` 非恒量 = 全清；
+  `partial_write` 按 `[off, off+w)` 置/清；真实调用整表作废（`partial_read`/
+  intrinsic 不清）。
+- `partial_read` 的整个读区间已知时直接折成 `ConstantInt`。
+- 之后把 `and/or/xor` 的"单侧常量即吸收"折掉（`and X, 0`、`or X, -1`、
+  `xor X, 0`）。**注意**：第一版图省事用了
+  `ConstantFoldBinaryInstruction(op, 常量, undef)`，结果 `and %x, 255` 被折成 0
+  （undef 当另一个操作数），hexx64 上折了 9 657 条、误删参数；已改成显式的
+  吸收律判断（7 条）。
+- 只删"这次折叠搬空的 `partial_read`"，不扫全块的死读：`partial_read` 是声明
+  函数、没读者的 call 不会被 DCE，但"死读"有自己的计数口径
+  （summary SSA 的 `DeadLoadsRemoved`），提前扫会把口径改掉
+  （`native_register_core_test` 有一条用例就是断言这个计数）。
+
+### 6.2 阶段 3：`<math.h>` 内置原型
+
+`NativeExternalPrototype.cpp` 的内置表新增 73 个原型（`TypedParams` +
+`TypedReturn`，`intArgCount = 0`）：单/双 `double`→`double`（`floor`/`ceil`/
+`round`/`trunc`/`fabs`/`exp`/`log`/`sin`…/`fmod`/`pow`/`atan2`/`hypot`/
+`copysign`/`fmin`/`fmax`/`remainder`/`nextafter`/`fdim`），以及对应的 `float`
+版本（`floorf`…`fmodf`/`powf`/…）。`native_register_core_test` 新增
+`testBuiltinMathExternalPrototypes` 校验 `floor`（1 double、0 个整数形参、
+double 返回）、`pow`（2 double）、`floorf`。
+
+效果（计划预期的那条）：`FUN_326470` 的 **12 条虚假 `RDI` `call_effect_read`
+归零**（全模块 `RDI` 读 21 → 7）。
+
+### 6.3 阶段 2：`setne` + 32 位拷贝拆段（实现，默认关）
+
+`splitNarrowWriteWideCopy`：`r = partial_read.i64.iW(@SRC,0)` 唯一使用者是
+`partial_write.i64.iW(@DST, r, 0)`、且 `@SRC` 同块最近一次写是低位前缀写
+`[0,k)`（`0<k<W`）时，拆成 `[0,k)`/`[k,W)` 两次读+两次写；新读插在原读位置、
+新写插在原写位置（中间即使有对 `@SRC` 的写也不会读错值）。
+
+hexx64 A/B（同一输入，只差这个 phase，`NOTDEC_ENABLE_COPY_SPLIT` 控制）：
+
+| 指标 | 不开 | 开 |
+|---|---:|---:|
+| 最终寄存器读 | 494 | **484** |
+| R8 单元读 | 75 | **65** |
+| R8 活跃性 | `nodes=139 sources=4` | `nodes=446 sources=6` |
+| R8 新源头 | — | `FUN_12c5a0 bb_12c5f8[8:32) reg_copy(partial_write@R14)` reach=361 |
+| `notdec.unknown` | 19 | **29**（`qfree:R8=10`）|
+
+即：省下 10 条读，但把高 24 位从"保留入口值"变成显式定义，活跃性图涨 3 倍、
+多 10 条 unknown。按 AGENTS.md 的"unknown 不能恶化"和 Arch2.md §10.3 的
+"中段位段传播大于物化"，判为负优化，**默认关**，等中段收口后再开。
+单测 `testNarrowWriteWideCopySplitsIntoHalves` 里用
+`setenv("NOTDEC_ENABLE_COPY_SPLIT", ...)` 显式打开来覆盖这段代码。
+
+### 6.4 阶段 3 的 void 释放函数（实现后回退）
+
+`_ZdlPv`/`_ZdaPv`/`_ZdlPvm`/`_ZdaPvm` 按 `MaxReturnRegisters = 0`（void）加进
+内置表后实测：
+
+| 指标 | 不加 | 加 |
+|---|---:|---:|
+| 最终寄存器读 | 507 | **616** |
+| `post_call` | 168 | **280** |
+| `RAX` 单元读 | 75 | **205** |
+| `RDI` 单元读 | 21 | 9 |
+
+原因：hexx64 里这批 `<deleting destructor>` 形 thunk（`FUN_c7bf0` 这种
+`tail call @_ZdlPvm; %1 = load @RAX; ret %1`）的 `RAX` 活出**来自它们的调用者**，
+不是来自 delete 调用。把 callee 声明成 void 之后，原来"编造出来的返回槽"变成
+调用点的 `call_effect_read`（130 条），按"接口值 > 寄存器读"的准则这是降级；
+计划里预期的 `FUN_64800` 收益也没有出现（它照样返回 `i64`，`RAX` 读 1 → 1）。
+所以回退了这 4 条原型，只在日志里留下结论：`void` 原型本身没错，但要先修
+"RAX 活出向下传"这条链才划算。
+
+### 6.5 端到端（`sfr-final.bc` 起跑 `register-elimination`，A/B）
+
+| 指标 | 基线 | 本次 |
+|---|---:|---:|
+| 最终寄存器读（`--register-read-audit`） | 507 | **496** |
+| `post_call` / `range_entry` | 168 / 154 | **160 / 151** |
+| `RDI` 单元读 | 21 | **9** |
+| `R8` / `RDX` 单元读 | 75 / 61 | **73 / 61** |
+| `R9` 单元读 | 61 | 64 |
+| `local_register_reads` | 349 | **338** |
+| `boundary_register_reads` | 131 | 131 |
+| `notdec.unknown` | 19 | **19** |
+| R9 活跃性 | `nodes=1241 sources=4`（含 `FUN_e9a20` reach=1129） | **`nodes=139 sources=2`** |
+
+计划目标对照：
+- ✅ `FUN_e9a20`（`bb_e9ad3[8:32) partial_read(and)`，reach=1129）从 R9 源头
+  消失，R9 的活跃性图从 1 241 个节点掉到 139；
+- ✅ `FUN_326470` 的 12 条 `RDI` `call_effect_read` 归零；
+- ❌ `FUN_1ef7d0` 本来就是干净的（它在最终 IR 里只剩 72 行，没有 `RCX` 读）；
+- ❌ `FUN_8fd00` 的 `RCX i24@8` 读没消掉：它已经变成
+  `!notdec.register.summary_ssa.range_entry` 的入口读并进了 phi，属于
+  "中段位段不建形参"（Arch2.md §10.1 第 2 条）的已知形态，不是死拷贝；
+- ❌ `_ZdlPv` 族按 6.4 回退。
+
+`llvm-as` + `opt -passes=verify` 通过；fortune x86_64（0 寄存器读）/i386 回归
+通过；全量 CTest 只有既有的 `notdec.register_elimination.core`
+（`mixed call boundary unknown`）失败。
+
+### 6.6 期间发现并修掉的一个既有 bug
+
+改阶段 1 之后 materializer 报 `live value uses a dropped argument` 崩溃：
+`FUN_92c90` 的 `%RSI.arg` 被裁掉，但同一函数里 `call @FUN_2a21b0(i64, i64, i32,
+i8, ...)`（**内部 vararg callee**）仍然引用它。根因在
+`InterfacePruning.cpp` 的使用闭包：内部 vararg callee 的固定形参一个都不会
+被裁（vararg 形参表是 ABI 的一部分），调用点重建时按 kept params 原样取实参，
+但闭包从来没把这些实参当根——只有 `vararg_tail` 那条 sink 管了尾参。
+基线没崩只是因为那条实参碰巧还有别的用处。现在补了
+`vararg_fixed:` 这条 sink（`initializeSinkSet` 里），把内部 vararg callee 的
+固定实参也当根。顺带给 `materializeMissingOperands` 的 fatal error 加了函数名/
+形参号/使用指令的打印，下次能直接定位。

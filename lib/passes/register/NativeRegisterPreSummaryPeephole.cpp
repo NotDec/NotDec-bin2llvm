@@ -1193,10 +1193,405 @@ uint64_t splitWideBitwiseRegisterOps(
   return splitSites;
 }
 
+// ===== 同块常量 partial_write -> 子区间 partial_read 转发 =====
+//
+// `xor eax,eax` 清了 RAX 的高半部分，随后的 `setne al` 只盖低 8 位，所以
+// `and eax, ecx` 拆出来的 [8:32) 段里 `%rax_hi = partial_read.i64.i24(@RAX, 8)`
+// 其实是常量 0。但 Summary 只看得到"读了 @RAX 的 [8:32)"，于是 `and i24 0, %rcx_hi`
+// 把 `RCX[8:32)` 记成被使用，再沿调用图扩散（hexx64 的 `RCX` reach=42、
+// `R9` 的中段 reach=1129，见 logs/20261129-10）。
+//
+// 这里只做**同块**的常量区间追踪：块内对每个通用整数寄存器维护
+// "哪些位已知、值是多少"，遇到被已知位完全覆盖的 `partial_read` 就折成常量；
+// 之后再把因此出现的 `and/or/xor 常量` 折掉。不做跨块、不做值编号，遇到真实
+// 调用或非整寄存器的写就整表作废。
+struct KnownPartialBits {
+  unsigned Width = 0;
+  llvm::APInt Mask;
+  llvm::APInt Value;
+
+  void reset(unsigned width) {
+    Width = width;
+    Mask = llvm::APInt(width, 0);
+    Value = llvm::APInt(width, 0);
+  }
+  bool ready() const { return Mask.getBitWidth() == Width && Width != 0; }
+
+  void setBits(unsigned offset, unsigned width, const llvm::APInt &value) {
+    Mask.setBits(offset, offset + width);
+    Value.clearBits(offset, offset + width);
+    Value |= value.zext(Mask.getBitWidth()).shl(offset);
+  }
+  void clearBits(unsigned offset, unsigned width) {
+    Mask.clearBits(offset, offset + width);
+    Value.clearBits(offset, offset + width);
+  }
+  void clearAll() {
+    Mask.clearAllBits();
+    Value.clearAllBits();
+  }
+  bool rangeKnown(unsigned offset, unsigned width) const {
+    return Mask.extractBits(width, offset).isAllOnes();
+  }
+  llvm::APInt extract(unsigned offset, unsigned width) const {
+    return Value.extractBits(width, offset);
+  }
+};
+
+bool knownBitsFor(llvm::DenseMap<llvm::GlobalVariable *, KnownPartialBits> &map,
+                  llvm::GlobalVariable *global,
+                  const llvm::DataLayout &layout) {
+  if (global == nullptr || !isSplittableRegisterGlobal(global)) {
+    return false;
+  }
+  auto *type = llvm::dyn_cast<llvm::IntegerType>(global->getValueType());
+  if (type == nullptr || type->getBitWidth() == 0 ||
+      type->getBitWidth() > 64) {
+    return false;
+  }
+  (void)layout;
+  KnownPartialBits &state = map[global];
+  if (!state.ready()) {
+    state.reset(type->getBitWidth());
+  }
+  return true;
+}
+
+// 被折叠搬空的 partial_read 要显式删：`partial_read` 是声明函数，没有读者
+// 的 call 不会被 DCE 处理。只删"这次折叠之后变成死的"读——不要去扫全块的死
+// 读，那些读有自己的计数口径（summary SSA 的 DeadLoadsRemoved），提前删会
+// 把口径改掉。
+void eraseDeadPartialReadOperands(llvm::ArrayRef<llvm::Value *> candidates) {
+  for (llvm::Value *candidate : candidates) {
+    auto *call = llvm::dyn_cast_or_null<llvm::CallInst>(candidate);
+    if (call == nullptr || call->getParent() == nullptr || !call->use_empty()) {
+      continue;
+    }
+    if (parseNativeRegisterPartialRead(*call)) {
+      call->eraseFromParent();
+    }
+  }
+}
+
+// 常量前递之后把 `and/or/xor` 上的常量折叠掉（`and i24 0, %x` → 0）。只折
+// 逐位运算：它们不关心另一侧的取值，折叠不会引入新的值依赖。
+void foldConstantBitwiseOps(llvm::BasicBlock &block,
+                            llvm::SmallVectorImpl<llvm::Value *> &vacated,
+                            NativeRegisterPreSummaryPeepholeSummary &summary) {
+  for (llvm::Instruction &inst : llvm::make_early_inc_range(block)) {
+    auto *op = llvm::dyn_cast<llvm::BinaryOperator>(&inst);
+    if (op == nullptr || !isIntegerBitwiseOp(*op)) {
+      continue;
+    }
+    auto *lhsConstant =
+        llvm::dyn_cast<llvm::ConstantInt>(op->getOperand(0));
+    auto *rhsConstant =
+        llvm::dyn_cast<llvm::ConstantInt>(op->getOperand(1));
+    if (lhsConstant == nullptr && rhsConstant == nullptr) {
+      continue;
+    }
+    // 只折"单侧常量即吸收"的情形。**不能**把另一侧当 undef 交给
+    // ConstantFoldBinaryInstruction：`and %x, 255` 会被它折成 0。
+    llvm::Value *other =
+        lhsConstant != nullptr ? op->getOperand(1) : op->getOperand(0);
+    llvm::ConstantInt *constant =
+        lhsConstant != nullptr ? lhsConstant : rhsConstant;
+    llvm::APInt bits = constant->getValue();
+    const bool allOnes = bits.isAllOnes();
+    const bool allZero = bits.isZero();
+    llvm::Value *folded = nullptr;
+    switch (op->getOpcode()) {
+    case llvm::Instruction::And:
+      if (allZero) {
+        folded = llvm::ConstantInt::get(op->getType(), 0);
+      } else if (allOnes) {
+        folded = other;
+      }
+      break;
+    case llvm::Instruction::Or:
+      if (allOnes) {
+        folded = constant;
+      } else if (allZero) {
+        folded = other;
+      }
+      break;
+    default:
+      if (allZero) {
+        folded = other;
+      }
+      break;
+    }
+    if (folded == nullptr || folded->getType() != op->getType()) {
+      continue;
+    }
+    for (llvm::Value *operand : op->operands()) {
+      vacated.push_back(operand);
+    }
+    op->replaceAllUsesWith(folded);
+    op->eraseFromParent();
+    ++summary.ConstantBinaryOpsFolded;
+  }
+}
+
+void forwardSameBlockConstantPartialReads(
+    llvm::Module &module, NativeRegisterPreSummaryPeepholeSummary &summary) {
+  const llvm::DataLayout &layout = module.getDataLayout();
+  for (llvm::Function &function : module) {
+    if (function.isDeclaration()) {
+      continue;
+    }
+    for (llvm::BasicBlock &block : function) {
+      llvm::DenseMap<llvm::GlobalVariable *, KnownPartialBits> known;
+      llvm::SmallVector<std::pair<llvm::CallInst *, llvm::ConstantInt *>, 8>
+          folds;
+      for (llvm::Instruction &inst : block) {
+        if (auto *call = llvm::dyn_cast<llvm::CallBase>(&inst)) {
+          if (std::optional<NativeRegisterPartialReadInfo> read =
+                  parseNativeRegisterPartialRead(*call)) {
+            if (!knownBitsFor(known, read->Global, layout)) {
+              continue;
+            }
+            const KnownPartialBits &state = known.lookup(read->Global);
+            if (!state.rangeKnown(static_cast<unsigned>(read->BitOffset),
+                                  read->ReadWidth)) {
+              continue;
+            }
+            llvm::APInt bits =
+                state.extract(static_cast<unsigned>(read->BitOffset),
+                              read->ReadWidth);
+            folds.emplace_back(
+                llvm::cast<llvm::CallInst>(call),
+                llvm::cast<llvm::ConstantInt>(llvm::ConstantInt::get(
+                    llvm::Type::getIntNTy(module.getContext(),
+                                          read->ReadWidth),
+                    bits)));
+            continue;
+          }
+          if (std::optional<NativeRegisterPartialWriteInfo> write =
+                  parseNativeRegisterPartialWrite(*call)) {
+            if (!knownBitsFor(known, write->Global, layout)) {
+              continue;
+            }
+            KnownPartialBits &state = known[write->Global];
+            auto *constant =
+                llvm::dyn_cast_or_null<llvm::ConstantInt>(write->Value);
+            if (write->BitOffset == 0 && write->WriteWidth == write->FullWidth) {
+              if (constant != nullptr) {
+                state.setBits(0, write->FullWidth, constant->getValue());
+              } else {
+                state.clearAll();
+              }
+              continue;
+            }
+            if (constant != nullptr) {
+              state.setBits(static_cast<unsigned>(write->BitOffset),
+                            write->WriteWidth, constant->getValue());
+            } else {
+              state.clearBits(static_cast<unsigned>(write->BitOffset),
+                              write->WriteWidth);
+            }
+            continue;
+          }
+          if (isRegisterReadOnlyCall(*call)) {
+            continue;
+          }
+          // 真实调用按 ABI 都可能改写寄存器：整表作废。
+          known.clear();
+          continue;
+        }
+        if (auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+          llvm::GlobalVariable *global =
+              peepholeRegisterGlobal(store->getPointerOperand());
+          if (!knownBitsFor(known, global, layout) || store->isVolatile() ||
+              store->isAtomic()) {
+            if (global != nullptr) {
+              known.erase(global);
+            }
+            continue;
+          }
+          KnownPartialBits &state = known[global];
+          auto *constant =
+              llvm::dyn_cast<llvm::ConstantInt>(store->getValueOperand());
+          auto *globalType =
+              llvm::dyn_cast<llvm::IntegerType>(global->getValueType());
+          if (constant != nullptr && globalType != nullptr &&
+              constant->getType() == globalType) {
+            state.setBits(0, globalType->getBitWidth(), constant->getValue());
+          } else {
+            state.clearAll();
+          }
+          continue;
+        }
+      }
+      for (auto &[read, constant] : folds) {
+        if (read->getParent() == nullptr) {
+          continue;
+        }
+        read->replaceAllUsesWith(constant);
+        read->eraseFromParent();
+        ++summary.ConstantPartialReadForwards;
+      }
+      llvm::SmallVector<llvm::Value *, 8> vacated;
+      foldConstantBitwiseOps(block, vacated, summary);
+      eraseDeadPartialReadOperands(vacated);
+    }
+  }
+}
+
+// ===== 8 位前缀写之后的 32 位纯拷贝：按段拆 =====
+//
+// GCC 为了避开 partial-register stall，会把 `mov bl, cl` 写成 `mov ebx, ecx`：
+//
+//   setne %cl           ; partial_write.i64.i8  @RCX, %b, 0
+//   mov   %ecx, %ebx    ; %ECX = partial_read.i64.i32(@RCX, 0)
+//                       ; partial_write.i64.i32 @RBX, %ECX, 0
+//                       ; partial_write.i64.i32 @RBX, 0, 32
+//   and   %al, %bl      ; 只有 RBX[0:8) 有消费者
+//
+// 高低两段其实是两份独立的数据流（拷贝是逐位独立的），拆成 [0,k) 和 [k,W)
+// 两次读+两次写之后，没人读的那一段自然死掉，不会再把 `RCX[8:32)` 记成使用。
+//
+// 判据（只认同块、能静默证明的形态）：
+// - 读是 `partial_read.i64.iW(@SRC, 0)`，W ∈ {16,32,64}；
+// - `@SRC` 在同一块里、读之前最近一次写是低位前缀写 [0,k)，0 < k < W；
+// - 读只有一个使用者：`partial_write.i64.iW(@DST, %read, 0)`，`@DST != @SRC`；
+// - 两者都是可拆的通用整数寄存器。
+//
+// 新读插在原读的位置、新写插在原写的位置：中间即使有对 @SRC 的写也不会读错值。
+uint64_t splitNarrowWriteWideCopy(llvm::Module &module,
+                                  NativeRegisterPreSummaryPeepholeSummary &summary) {
+  struct CopySite {
+    llvm::CallBase *Read = nullptr;
+    llvm::CallBase *Write = nullptr;
+    llvm::GlobalVariable *Source = nullptr;
+    llvm::GlobalVariable *Destination = nullptr;
+    unsigned LowWidth = 0;
+    unsigned Width = 0;
+  };
+  uint64_t splitSites = 0;
+  for (llvm::Function &function : module) {
+    if (function.isDeclaration()) {
+      continue;
+    }
+    for (llvm::BasicBlock &block : function) {
+      llvm::DenseMap<llvm::GlobalVariable *, unsigned> lowPrefix;
+      llvm::SmallVector<CopySite, 4> sites;
+      for (llvm::Instruction &inst : block) {
+        auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+        if (call == nullptr) {
+          continue;
+        }
+        if (std::optional<NativeRegisterPartialWriteInfo> write =
+                parseNativeRegisterPartialWrite(*call)) {
+          if (write->BitOffset == 0) {
+            lowPrefix[write->Global] = write->WriteWidth;
+          }
+          continue;
+        }
+        std::optional<NativeRegisterPartialReadInfo> read =
+            parseNativeRegisterPartialRead(*call);
+        if (!read || read->BitOffset != 0 || !read->Global ||
+            !isSplittableRegisterGlobal(read->Global)) {
+          continue;
+        }
+        const unsigned width = read->ReadWidth;
+        if (width < 16 || width > 64) {
+          continue;
+        }
+        unsigned prefix = lowPrefix.lookup(read->Global);
+        if (prefix == 0 || prefix >= width) {
+          continue;
+        }
+        ++summary.NarrowCopyCandidates;
+        if (!call->hasOneUse()) {
+          continue;
+        }
+        auto *writeCall =
+            llvm::dyn_cast_or_null<llvm::CallBase>(call->user_back());
+        if (writeCall == nullptr) {
+          continue;
+        }
+        std::optional<NativeRegisterPartialWriteInfo> writeInfo =
+            parseNativeRegisterPartialWrite(*writeCall);
+        if (!writeInfo || writeInfo->BitOffset != 0 ||
+            writeInfo->WriteWidth != width || writeInfo->Value != call ||
+            !isSplittableRegisterGlobal(writeInfo->Global) ||
+            writeInfo->Global == read->Global) {
+          continue;
+        }
+        CopySite site;
+        site.Read = call;
+        site.Write = writeCall;
+        site.Source = read->Global;
+        site.Destination = writeInfo->Global;
+        site.LowWidth = prefix;
+        site.Width = width;
+        sites.push_back(site);
+      }
+      for (CopySite &site : sites) {
+        if (site.Read->getParent() == nullptr ||
+            site.Write->getParent() == nullptr) {
+          continue;
+        }
+        llvm::LLVMContext &context = module.getContext();
+        llvm::Type *sourceType = site.Source->getType();
+        llvm::MDNode *readMetadata = site.Read->getMetadata("notdec.register.access");
+        llvm::MDNode *writeMetadata =
+            site.Write->getMetadata("notdec.register.access");
+        const unsigned highOffset = site.LowWidth;
+        const unsigned highWidth = site.Width - site.LowWidth;
+        llvm::IRBuilder<> readBuilder(site.Read);
+        llvm::CallInst *lowRead = readBuilder.CreateCall(
+            getOrInsertNativeRegisterPartialRead(
+                module, sourceType,
+                llvm::Type::getIntNTy(context, site.LowWidth), 64,
+                site.LowWidth),
+            {site.Source, readBuilder.getInt64(0)});
+        llvm::IRBuilder<> highReadBuilder(site.Read);
+        llvm::CallInst *highRead = highReadBuilder.CreateCall(
+            getOrInsertNativeRegisterPartialRead(
+                module, sourceType,
+                llvm::Type::getIntNTy(context, highWidth), 64, highWidth),
+            {site.Source, highReadBuilder.getInt64(highOffset)});
+        llvm::IRBuilder<> writeBuilder(site.Write);
+        for (auto [value, offset, callWidth] :
+             {std::tuple<llvm::Value *, unsigned, unsigned>{lowRead, 0,
+                                                            site.LowWidth},
+              std::tuple<llvm::Value *, unsigned, unsigned>{
+                  highRead, highOffset, highWidth}}) {
+          llvm::CallInst *segmentWrite = writeBuilder.CreateCall(
+              getOrInsertNativeRegisterPartialWrite(
+                  module, site.Destination->getType(),
+                  llvm::Type::getIntNTy(context, callWidth), 64, callWidth),
+              {site.Destination, value, writeBuilder.getInt64(offset)});
+          if (writeMetadata != nullptr) {
+            segmentWrite->setMetadata("notdec.register.access", writeMetadata);
+          }
+        }
+        if (readMetadata != nullptr) {
+          lowRead->setMetadata("notdec.register.access", readMetadata);
+          highRead->setMetadata("notdec.register.access", readMetadata);
+        }
+        ++splitSites;
+        if (::getenv("NOTDEC_TRACE_SPLIT") != nullptr) {
+          llvm::errs() << "COPYSPLIT fn=" << function.getName()
+                       << " src=" << site.Source->getName()
+                       << " dst=" << site.Destination->getName()
+                       << " width=" << site.Width
+                       << " low=" << site.LowWidth << "\n";
+        }
+        site.Write->eraseFromParent();
+        site.Read->eraseFromParent();
+      }
+    }
+  }
+  summary.NarrowCopySites += splitSites;
+  return splitSites;
+}
+
 NativeRegisterPreSummaryPeepholeSummary
 runNativeRegisterPreSummaryPeephole(llvm::Module &module,
-                                    bool CollapseZeroExtension) {
-  NativeRegisterPreSummaryPeepholeSummary summary;
+                                    bool CollapseZeroExtension) {  NativeRegisterPreSummaryPeepholeSummary summary;
 
   // 先做常量前递 + 预检查分支折叠：不做的话，`repz cmpsb` 的不可行出口边会让
   // 后面的死 flag store 判定和 Summary 的入口读归因都看到假路径。
@@ -1304,6 +1699,18 @@ runNativeRegisterPreSummaryPeephole(llvm::Module &module,
   // 注释）。放在最后：前面的收窄/零扩展消冗余会改读的宽度和写回读，先让形态
   // 稳定再拆，拆完 summary 直接看到互相独立的段。
   (void)splitWideBitwiseRegisterOps(module, summary);
+  // 拆段之后 `%rax_hi = partial_read(@RAX, 8)` 才露出来；同块常量前递把它折成
+  // 常量，`and i24 0, %rcx_hi` 才能在进 Summary 之前消失。
+  forwardSameBlockConstantPartialReads(module, summary);
+  // 8 位前缀写之后的 32 位纯拷贝（`setne cl; mov ebx, ecx`）：拆段后只有被读的
+  // 那一段活下来。**默认不开**：hexx64 实测它把最终寄存器读从 494 压到 484、
+  // R8 的 10 条读消掉，但代价是把高 24 位从"保留入口值"变成显式定义，
+  // R8 的活跃性图从 139 个节点涨到 446、新增一个 reach=361 的中段源头，还多
+  // 出 10 条 `qfree:R8` 的 notdec.unknown（19 → 29）。按"unknown 不能恶化"
+  // 的口径这是负优化，等中段位段（Arch2.md §10.3）收口后再开。
+  if (::getenv("NOTDEC_ENABLE_COPY_SPLIT") != nullptr) {
+    (void)splitNarrowWriteWideCopy(module, summary);
+  }
   return summary;
 }
 
@@ -1328,7 +1735,11 @@ void printNativeRegisterPreSummaryPeepholeSummary(
      << " zero_extension_collapsed=" << summary.ZeroExtensionCollapsed
      << " bitwise_split_candidates=" << summary.BitwiseSplitCandidates
      << " bitwise_split_sites=" << summary.BitwiseSplitSites
-     << " bitwise_split_segments=" << summary.BitwiseSplitSegments << '\n';
+     << " bitwise_split_segments=" << summary.BitwiseSplitSegments
+     << " constant_partial_read_forwards="
+     << summary.ConstantPartialReadForwards
+     << " constant_bitwise_folds=" << summary.ConstantBinaryOpsFolded
+     << " narrow_copy_sites=" << summary.NarrowCopySites << '\n';
 }
 
 } // namespace notdec::bin2llvm

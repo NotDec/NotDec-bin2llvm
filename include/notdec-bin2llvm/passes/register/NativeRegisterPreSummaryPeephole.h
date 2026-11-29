@@ -41,6 +41,16 @@ struct NativeRegisterPreSummaryPeepholeSummary {
   uint64_t BitwiseSplitCandidates = 0;
   uint64_t BitwiseSplitSites = 0;
   uint64_t BitwiseSplitSegments = 0;
+  // 同块常量 `partial_write` → 子区间 `partial_read` 转发（`.cpp` 的
+  // same-block constant partial read forwarding 一段）。`xor eax,eax` 的
+  // 常量 0 只有折进后续 `partial_read.i24(@RAX, 8)` 之后，`and i24 0, %rcx_hi`
+  // 才会在进 Summary 之前变成常量，不再把 `RCX[8:32)` 记成被使用。
+  uint64_t ConstantPartialReadForwards = 0;
+  uint64_t ConstantBinaryOpsFolded = 0;
+  // 8 位前缀写之后的 32 位纯寄存器拷贝（`setne cl; mov ebx, ecx`）按
+  // [0,k) / [k,W) 拆段（`.cpp` 的 splitNarrowWriteWideCopy）。
+  uint64_t NarrowCopyCandidates = 0;
+  uint64_t NarrowCopySites = 0;
   // 同块 `store <常量>, @REG` → `load @REG` 前递（`.cpp` 的 constant store
   // forwarding 一段）。提升器把 `repz cmpsb` 展开成
   // `store N, @RCX; %v = load @RCX; icmp eq %v, 0; br 出口/循环`，N>0 时出口
