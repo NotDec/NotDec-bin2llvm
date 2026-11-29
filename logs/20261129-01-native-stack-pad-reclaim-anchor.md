@@ -80,3 +80,12 @@ IR 形态：`FUN_3004e0` 恢复为 `define internal void … ret void`（无 RDI
 - 后台：ctest 全套、fortune 回归、hexx64 全量 binary 跑。
 - 剩余 R9/R8/R10 读属于另一族（setcc 字节写 + 宽读 / 返回槽闭环），与本修无关；
   tail call 返回值通道也是独立问题（28 个函数）。
+
+## 全量 binary 复核（2026-11-29，521 s）
+
+- 最终 IR 读 **2843 -> 859（−70%）**：RDI 539->17、RSI 730->35、R9 394->65、
+  RCX 184->47、RDX 267->56、R8 145->102、R11 24->5；
+- `local_register_reads` 2407 -> **632**，`boundary_register_reads` 337 -> 207，
+  `clobber_placeholders` 99 -> **20**，`notdec.unknown` 23 -> 21；
+- RDI 不再有活跃性行（没有 LivenessEdges）；RSI 667/107/408 -> **65/2/44**；
+- `llvm-as` + `opt -passes=verify` 通过；ctest 24/24；fortune x86_64/i386 通过。
