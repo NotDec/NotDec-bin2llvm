@@ -93,10 +93,25 @@ callee 不再被误判为写 R9 后，值改从本函数入口取；B 不修时�
 
 `ctest` 24/24 通过（含 fortune x86_64/i386）。
 
-## 后续（挂后台）
+## 后续验证（后台，已完成）
 
-1. 其他 realworld 二进制（memcached / lighttpd / openssh 等）端到端跑一遍，
-   llvm-as + verify，确认没有语义/崩溃回归；
-2. `modified` 掉了 1051 个 unit，逐族抽查是否都是"自递归/SCC 误判"；
-3. B 不修的前提下，观察 read 搬家的分布（range_entry +14 落在哪些函数），
+1. **hexx64 端到端**（原始 ELF 走 lift + 全 pipeline，801.6 s）：
+   `params_removed=229`、`return_fields_removed=2008`、`local_register_reads=2417`、
+   `boundary_register_reads=337`、`unknown=23`，与快照跑逐项一致；IR 54.6 MB；
+   `llvm-as` + `opt -passes=verify` 通过。说明改后的口径与快照链一致。
+2. **realworld 回归**（`--all-confirmed`，生成 + llvm-as + verify 全通过）：
+
+   | 目标 | 时间 | 寄存器读（entry/range/post_call） | unknown | IR |
+   |---|---:|---|---:|---:|
+   | memcached | 15.1 s | 66（17 / 4 / 30） | 2 | 2.9 MB |
+   | lighttpd | 18.7 s | 1345（187 / 125 / 1016） | 17 | 4.1 MB |
+   | vsftpd | 6.9 s | 142（13 / 8 / 103） | 0 | 1.4 MB |
+
+   三者 `unobserved=0`。没有做修复前同条件基线，只能确认不崩、IR 合法、
+   unknown 无异常。
+
+## 待办
+
+1. `modified` 掉了 1051 个 unit，逐族抽查是否都是"自递归/SCC 误判"；
+2. B 不修的前提下，观察 read 搬家的分布（range_entry +14 落在哪些函数），
    评估是否需要把"载体边界"改成调用点寄存器读而不是函数入口读。
