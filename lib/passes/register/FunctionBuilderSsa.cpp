@@ -192,6 +192,47 @@ llvm::Value *FunctionBuilder::attributedRangeUnknown(llvm::Instruction &insertBe
                                       llvm::StringRef fallbackReason) {
     const RangeLossCause *cause =
         rangeLossCause({insertBefore.getParent(), range});
+    // 混合态（callee MayBeDefined && MayBeEntry）且签名里没有该范围的返回槽：
+    // 调用点答不出这个值。按寄存器值的表示准则（Arch2 §8：接口值 > 寄存器读 >
+    // unknown）退成"调用后这一刻的寄存器读"——寄存器读就是硬件在这一刻的真实
+    // 内容，而且保留了寄存器/位/位置（后续还能提成实参/返回槽）；unknown 只能
+    // 靠人重新分析。这里只改"怎么落值"：callEffect 的分类、活跃性里"入口值
+    // 可能活过这次调用"那条都不动。
+    if (cause != nullptr && cause->Reason == "call_effect_mixed") {
+      const RegisterUnit *unit = unitForRange(range);
+      unsigned fullWidth = unit != nullptr ? registerBitWidth(*unit) : 0;
+      if (unit != nullptr && fullWidth != 0 &&
+          range.BitOffset + range.BitWidth <= fullWidth) {
+        llvm::LLVMContext &context = Function.getContext();
+        llvm::IRBuilder<> builder(&insertBefore);
+        llvm::Value *read = nullptr;
+        if (range.BitOffset == 0 && range.BitWidth == fullWidth) {
+          read = builder.CreateLoad(unit->Global->getValueType(), unit->Global,
+                                    unit->Name + ".call_read");
+        } else {
+          llvm::Function *partialRead = getOrInsertNativeRegisterPartialRead(
+              *Function.getParent(), unit->Global->getType(), rangeType(range),
+              fullWidth, range.BitWidth);
+          llvm::Value *offset = llvm::ConstantInt::get(
+              llvm::Type::getInt64Ty(context), range.BitOffset);
+          read = builder.CreateCall(partialRead, {unit->Global, offset},
+                                    unit->Name + ".call_read");
+        }
+        auto *readInst = llvm::cast<llvm::Instruction>(read);
+        readInst->setMetadata("notdec.register.access",
+                              registerAccessNode(context, *unit));
+        llvm::Metadata *fields[] = {
+            llvm::MDString::get(context, "reason=call_effect_mixed")};
+        readInst->setMetadata(
+            "notdec.register.summary_ssa.call_effect_read",
+            llvm::MDNode::get(context, fields));
+        // 这个读定义在 insertBefore 之前、同一块内，后续同块读复用它。
+        CurrentDef[{insertBefore.getParent(), range}] =
+            RangedSSAValue{read, range};
+        UnknownCurrentDef.erase({insertBefore.getParent(), range});
+        return read;
+      }
+    }
     if (cause == nullptr || cause->Reason.empty()) {
       return unknownRangeBefore(insertBefore, range, fallbackReason);
     }
