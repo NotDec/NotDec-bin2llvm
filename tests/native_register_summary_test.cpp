@@ -1979,6 +1979,88 @@ bool testLivenessOriginSelfRecursionEntryRead() {
                 "expected no unexplained sources in self-recursion test");
 }
 
+bool testLivenessOriginSiteAttribution() {
+  llvm::LLVMContext context;
+  llvm::Module module("liveness-origin-site-attribution", context);
+  attachTestAbi(module);
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  llvm::GlobalVariable *r9 = createRegisterGlobal(module, "R9");
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  auto *voidFnTy = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+
+  llvm::Function *clobberer = llvm::Function::Create(
+      voidFnTy, llvm::GlobalValue::InternalLinkage, "clobberer", module);
+  {
+    llvm::IRBuilder<> b(llvm::BasicBlock::Create(context, "entry", clobberer));
+    storeRegister(b, r9, 123, "R9");
+    b.CreateRetVoid();
+  }
+
+  // caller has:
+  //   - bb_harmless: store @R9 then load @R9 (killed by local store -> MUST NOT be attributed)
+  //   - bb_dead: use_empty load @R9 after call (dead -> MUST NOT be attributed)
+  //   - bb_pad_push: load @R9 -> store to stack slot (real contributor!)
+  llvm::Function *caller = llvm::Function::Create(
+      voidFnTy, llvm::GlobalValue::ExternalLinkage, "caller", module);
+  {
+    auto *entry = llvm::BasicBlock::Create(context, "entry", caller);
+    auto *harmless = llvm::BasicBlock::Create(context, "bb_harmless", caller);
+    auto *padPush = llvm::BasicBlock::Create(context, "bb_pad_push", caller);
+    auto *exit = llvm::BasicBlock::Create(context, "exit", caller);
+
+    llvm::IRBuilder<> b(entry);
+    llvm::Value *cond =
+        b.CreateICmpNE(loadRegister(b, rax, "RAX"), b.getInt64(0));
+    b.CreateCall(clobberer);
+    // Dead load with no uses should be ignored.
+    (void)loadRegister(b, r9, "R9", "dead_r9");
+    b.CreateCondBr(cond, harmless, padPush);
+
+    b.SetInsertPoint(harmless);
+    storeRegister(b, r9, 42, "R9");
+    llvm::Value *reloaded = loadRegister(b, r9, "R9", "reloaded_r9");
+    storeRegisterValue(b, rax, reloaded, "RAX");
+    b.CreateBr(exit);
+
+    b.SetInsertPoint(padPush);
+    llvm::Value *r9Val = loadRegister(b, r9, "R9", "pad_r9");
+    llvm::Value *spVal = loadRegister(b, rsp, "RSP", "sp_val");
+    llvm::Value *slot = b.CreateIntToPtr(
+        b.CreateAdd(spVal, b.getInt64(-8)), llvm::PointerType::getUnqual(context));
+    b.CreateStore(r9Val, slot);
+    b.CreateBr(exit);
+
+    b.SetInsertPoint(exit);
+    b.CreateRetVoid();
+  }
+
+  notdec::bin2llvm::NativeRegisterSummary summary =
+      notdec::bin2llvm::runNativeRegisterSummary(module);
+  const auto *r9Report = livenessOriginReport(summary, "R9");
+  if (!expect(r9Report != nullptr, "missing R9 report in site attribution test")) {
+    return false;
+  }
+  if (!expect(r9Report->Sources.size() == 1 &&
+                  r9Report->Sources[0].FunctionName == "caller",
+              "expected caller to be the only R9 source")) {
+    return false;
+  }
+  const auto &src = r9Report->Sources[0];
+  if (!expect(src.Sites.size() == 1,
+              "expected exactly 1 contributing site (bb_pad_push only)")) {
+    return false;
+  }
+  const auto &site = src.Sites[0];
+  return expect(site.BlockName == "bb_pad_push",
+                "expected contributing block to be bb_pad_push") &&
+         expect(site.Kind == "local_read", "expected local_read kind") &&
+         expect(site.SubKind == "stack_store",
+                "expected stack_store sub-kind for stack push") &&
+         expect(site.BitRange == "[0:64)", "expected [0:64) bit range") &&
+         expect(src.ContributedMaskHex == "FFFFFFFFFFFFFFFF",
+                "expected full 64-bit contributed mask");
+}
+
 int main() {
   bool ok = true;
   ok &= testKilledReadDoesNotBecomeInput();
@@ -2011,6 +2093,7 @@ int main() {
   ok &= testLivenessOriginKilledCalleeMayUseEntryNotAdded();
   ok &= testLivenessOriginExternalArgSource();
   ok &= testLivenessOriginSelfRecursionEntryRead();
+  ok &= testLivenessOriginSiteAttribution();
   ok &= testSelfRecursionPreservesUntouchedRegister();
   ok &= testMutualRecursionStillFindsRealWrite();
   return ok ? EXIT_SUCCESS : EXIT_FAILURE;

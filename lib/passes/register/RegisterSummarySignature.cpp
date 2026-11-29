@@ -695,28 +695,49 @@ struct LivenessOriginKey {
     CalleeMayUseEntry,
   } OriginKind = Kind::LocalRead;
   llvm::Function *Callee = nullptr;
+  const llvm::Instruction *Site = nullptr;
 
   bool operator<(const LivenessOriginKey &other) const {
     if (OriginKind != other.OriginKind) {
       return OriginKind < other.OriginKind;
     }
-    return Callee < other.Callee;
+    if (Callee != other.Callee) {
+      return Callee < other.Callee;
+    }
+    return Site < other.Site;
   }
   bool operator==(const LivenessOriginKey &other) const {
-    return OriginKind == other.OriginKind && Callee == other.Callee;
+    return OriginKind == other.OriginKind && Callee == other.Callee &&
+           Site == other.Site;
   }
 };
 
 using SingleRegisterOriginState = std::map<LivenessOriginKey, llvm::APInt>;
+
+constexpr size_t kMaxTrackedOriginSitesPerKind = 8;
 
 void mergeOriginMask(SingleRegisterOriginState &state,
                      const LivenessOriginKey &key, const llvm::APInt &mask) {
   if (mask.getBitWidth() == 0 || mask.isZero()) {
     return;
   }
-  auto it = state.find(key);
+  LivenessOriginKey effectiveKey = key;
+  if (effectiveKey.Site != nullptr && state.find(effectiveKey) == state.end()) {
+    size_t sameKindSites = 0;
+    for (const auto &[existingKey, _] : state) {
+      if (existingKey.OriginKind == effectiveKey.OriginKind &&
+          existingKey.Callee == effectiveKey.Callee &&
+          existingKey.Site != nullptr) {
+        ++sameKindSites;
+      }
+    }
+    if (sameKindSites >= kMaxTrackedOriginSitesPerKind) {
+      effectiveKey.Site = nullptr;
+    }
+  }
+  auto it = state.find(effectiveKey);
   if (it == state.end()) {
-    state.emplace(key, mask);
+    state.emplace(effectiveKey, mask);
     return;
   }
   if (it->second.getBitWidth() != mask.getBitWidth()) {
@@ -725,6 +746,174 @@ void mergeOriginMask(SingleRegisterOriginState &state,
     return;
   }
   it->second |= mask;
+}
+
+std::string formatOriginBitRange(const llvm::APInt &mask) {
+  if (mask.getBitWidth() == 0 || mask.isZero()) {
+    return "[empty]";
+  }
+  const unsigned lo = mask.countr_zero();
+  const unsigned hi = mask.getBitWidth() - mask.countl_zero();
+  const unsigned span = hi - lo;
+  if (mask.popcount() == span) {
+    return "[" + std::to_string(lo) + ":" + std::to_string(hi) + ")";
+  }
+  return "0x" + maskToHex(mask);
+}
+
+std::string originBlockName(const llvm::Instruction *inst) {
+  if (inst == nullptr || inst->getParent() == nullptr) {
+    return "<unknown>";
+  }
+  const llvm::BasicBlock *bb = inst->getParent();
+  if (bb->hasName()) {
+    return bb->getName().str();
+  }
+  if (bb == &bb->getParent()->getEntryBlock()) {
+    return "<entry>";
+  }
+  return "<unnamed>";
+}
+
+bool isStackLikePointer(const llvm::Value *ptr, unsigned depth = 0) {
+  if (ptr == nullptr || depth > 4) {
+    return false;
+  }
+  ptr = ptr->stripPointerCasts();
+  if (llvm::isa<llvm::AllocaInst>(ptr)) {
+    return true;
+  }
+  if (auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(ptr)) {
+    return isStackLikePointer(gep->getPointerOperand(), depth + 1);
+  }
+  if (auto *i2p = llvm::dyn_cast<llvm::IntToPtrInst>(ptr)) {
+    return isStackLikePointer(i2p->getOperand(0), depth + 1);
+  }
+  if (auto *bin = llvm::dyn_cast<llvm::BinaryOperator>(ptr)) {
+    return isStackLikePointer(bin->getOperand(0), depth + 1) ||
+           isStackLikePointer(bin->getOperand(1), depth + 1);
+  }
+  if (auto *load = llvm::dyn_cast<llvm::LoadInst>(ptr)) {
+    if (auto *gv = llvm::dyn_cast<llvm::GlobalVariable>(
+            load->getPointerOperand()->stripPointerCasts())) {
+      llvm::StringRef name = gv->getName();
+      return name == "RSP" || name == "ESP" || name == "SP" || name == "RBP" ||
+             name == "EBP";
+    }
+  }
+  return false;
+}
+
+std::string describeReadConsumer(const llvm::Instruction &readInst,
+                                 std::string &subKindOut) {
+  bool isPartial = false;
+  if (auto *call = llvm::dyn_cast<llvm::CallBase>(&readInst)) {
+    isPartial = parseNativeRegisterPartialRead(*call).has_value();
+  }
+  subKindOut = isPartial ? "partial_read" : "full_load";
+
+  const llvm::Instruction *firstUser = nullptr;
+  for (const llvm::User *user : readInst.users()) {
+    auto *inst = llvm::dyn_cast<llvm::Instruction>(user);
+    if (inst == nullptr) {
+      continue;
+    }
+    if (firstUser == nullptr) {
+      firstUser = inst;
+    }
+    if (auto *store = llvm::dyn_cast<llvm::StoreInst>(inst)) {
+      if (store->getValueOperand() == &readInst) {
+        const llvm::Value *dst = store->getPointerOperand()->stripPointerCasts();
+        if (auto *gv = llvm::dyn_cast<llvm::GlobalVariable>(dst)) {
+          if (gv->hasMetadata("notdec.register")) {
+            subKindOut = "reg_copy";
+            return "store@" + gv->getName().str();
+          }
+        }
+        if (isStackLikePointer(dst)) {
+          subKindOut = "stack_store";
+          return "store->stack";
+        }
+        return "store";
+      }
+    }
+    if (auto *call = llvm::dyn_cast<llvm::CallBase>(inst)) {
+      if (auto partial = parseNativeRegisterPartialWrite(*call)) {
+        if (partial->Value == &readInst && partial->Global != nullptr) {
+          subKindOut = "reg_copy";
+          return "partial_write@" + partial->Global->getName().str();
+        }
+      }
+      if (llvm::Function *callee = call->getCalledFunction()) {
+        return "call@" + callee->getName().str();
+      }
+      return "call<indirect>";
+    }
+  }
+  if (firstUser != nullptr) {
+    return firstUser->getOpcodeName();
+  }
+  return "dead";
+}
+
+NativeRegisterLivenessOriginSite
+buildOriginSite(const LivenessOriginKey &key, const llvm::APInt &mask) {
+  NativeRegisterLivenessOriginSite site;
+  site.BitMaskHex = maskToHex(mask);
+  site.BitRange = formatOriginBitRange(mask);
+  site.BlockName = originBlockName(key.Site);
+  switch (key.OriginKind) {
+  case LivenessOriginKey::Kind::LocalRead:
+    site.Kind = "local_read";
+    if (key.Site != nullptr) {
+      site.Detail = describeReadConsumer(*key.Site, site.SubKind);
+    } else {
+      site.SubKind = "overflow";
+      site.Detail = "multiple_sites";
+    }
+    break;
+  case LivenessOriginKey::Kind::ExternalArg:
+    site.Kind = "external_arg";
+    site.SubKind = "external_call";
+    if (auto *call = llvm::dyn_cast_or_null<llvm::CallBase>(key.Site)) {
+      if (llvm::Function *callee = call->getCalledFunction()) {
+        site.Detail = callee->getName().str();
+      } else {
+        site.Detail = "<indirect>";
+      }
+    } else {
+      site.Detail = "<multiple>";
+    }
+    break;
+  case LivenessOriginKey::Kind::AbiRoot:
+    site.Kind = "abi_root";
+    site.SubKind = "abi_return";
+    site.Detail = "ret";
+    break;
+  case LivenessOriginKey::Kind::CalleeMayUseEntry:
+    site.Kind = "callee_entry";
+    site.SubKind = "callee_entry";
+    site.Detail = key.Callee != nullptr ? key.Callee->getName().str() : "";
+    break;
+  }
+  return site;
+}
+
+std::string formatOriginSite(const NativeRegisterLivenessOriginSite &site) {
+  std::string out = site.BlockName;
+  out += site.BitRange;
+  out += ' ';
+  out += site.Kind;
+  if (!site.SubKind.empty()) {
+    out += '/';
+    out += site.SubKind;
+  }
+  if (!site.Detail.empty()) {
+    out += '(';
+    out += site.Detail;
+    out += ')';
+  }
+  return out;
 }
 
 void mergeOriginState(SingleRegisterOriginState &dest,
@@ -819,6 +1008,8 @@ Analyzer::computeLivenessOrigins() const {
       bool LocalRead = false;
       bool ExternalArg = false;
       bool AbiRoot = false;
+      llvm::APInt ContributedMask;
+      std::map<LivenessOriginKey, llvm::APInt> Sites;
       bool any() const { return LocalRead || ExternalArg || AbiRoot; }
     };
     std::map<llvm::Function *, FunctionOriginFlags> originFlags;
@@ -882,7 +1073,7 @@ Analyzer::computeLivenessOrigins() const {
 
       std::map<llvm::BasicBlock *, SingleRegisterOriginState> in;
       std::map<llvm::BasicBlock *, SingleRegisterOriginState> out;
-      std::set<LivenessOriginKey> contributors;
+      std::map<LivenessOriginKey, llvm::APInt> contributors;
 
       auto runBlock = [&](llvm::BasicBlock &block,
                           SingleRegisterOriginState state,
@@ -892,10 +1083,12 @@ Analyzer::computeLivenessOrigins() const {
             if (std::optional<NativeRegisterPartialReadInfo> partial =
                     parseNativeRegisterPartialRead(*call)) {
               if (partial->Global == global &&
+                  !call->use_empty() &&
                   !isAbiBoundaryZeroRegister(unit.Name) &&
                   !partialReadFeedsOnlyDeadFrameSlots(*call)) {
                 mergeOriginMask(
-                    state, {LivenessOriginKey::Kind::LocalRead, nullptr},
+                    state,
+                    {LivenessOriginKey::Kind::LocalRead, nullptr, call},
                     registerRangeMask(global, partial->BitOffset,
                                       partial->ReadWidth));
               }
@@ -929,9 +1122,11 @@ Analyzer::computeLivenessOrigins() const {
                 if (recordContributors && maskNonZero(calleeCell.MayBeDefined)) {
                   for (const auto &[key, mask] : state) {
                     if (mask.getBitWidth() ==
-                            calleeCell.MayBeDefined.getBitWidth() &&
-                        maskNonZero(mask & calleeCell.MayBeDefined)) {
-                      contributors.insert(key);
+                        calleeCell.MayBeDefined.getBitWidth()) {
+                      llvm::APInt overlap = mask & calleeCell.MayBeDefined;
+                      if (maskNonZero(overlap)) {
+                        mergeOriginMask(contributors, key, overlap);
+                      }
                     }
                   }
                 }
@@ -942,7 +1137,9 @@ Analyzer::computeLivenessOrigins() const {
               if (!isAbiBoundaryZeroRegister(unit.Name) &&
                   maskNonZero(calleeCell.MayUseEntry)) {
                 mergeOriginMask(
-                    state, {LivenessOriginKey::Kind::CalleeMayUseEntry, calleeF},
+                    state,
+                    {LivenessOriginKey::Kind::CalleeMayUseEntry, calleeF,
+                     nullptr},
                     calleeCell.MayUseEntry);
               }
               continue;
@@ -958,7 +1155,8 @@ Analyzer::computeLivenessOrigins() const {
                 if (input.Kind == NativeRegisterCallInputSlotKind::Register &&
                     input.UnitName == unit.Name) {
                   mergeOriginMask(
-                      state, {LivenessOriginKey::Kind::ExternalArg, nullptr},
+                      state,
+                      {LivenessOriginKey::Kind::ExternalArg, nullptr, call},
                       registerRangeMask(global, input.OffsetBits,
                                         input.SizeBits));
                 }
@@ -973,9 +1171,10 @@ Analyzer::computeLivenessOrigins() const {
               if (Options.UnknownExternalInputPolicy ==
                       NativeRegisterUnknownExternalInputPolicy::AbiInputs &&
                   isAbiInputRegister) {
-                mergeOriginMask(state,
-                                {LivenessOriginKey::Kind::ExternalArg, nullptr},
-                                namedMaskOrFull(Abi.InputMasks, unit));
+                mergeOriginMask(
+                    state,
+                    {LivenessOriginKey::Kind::ExternalArg, nullptr, call},
+                    namedMaskOrFull(Abi.InputMasks, unit));
               }
             }
             continue;
@@ -990,10 +1189,11 @@ Analyzer::computeLivenessOrigins() const {
           if (auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst)) {
             RegisterAccess access = registerLoad(*load, Units);
             if (access.Unit != nullptr && access.Unit->Global == global &&
+                !load->use_empty() &&
                 !isAbiBoundaryZeroRegister(unit.Name)) {
-              mergeOriginMask(state,
-                              {LivenessOriginKey::Kind::LocalRead, nullptr},
-                              fullMask(unit));
+              mergeOriginMask(
+                  state, {LivenessOriginKey::Kind::LocalRead, nullptr, load},
+                  fullMask(unit));
             }
           }
         }
@@ -1010,8 +1210,11 @@ Analyzer::computeLivenessOrigins() const {
           }
           if (llvm::isa<llvm::ReturnInst>(block.getTerminator()) &&
               maskNonZero(rootMask)) {
-            mergeOriginMask(liveOut, {LivenessOriginKey::Kind::AbiRoot, nullptr},
-                            rootMask);
+            mergeOriginMask(
+                liveOut,
+                {LivenessOriginKey::Kind::AbiRoot, nullptr,
+                 block.getTerminator()},
+                rootMask);
           }
           SingleRegisterOriginState liveIn =
               runBlock(block, liveOut, /*recordContributors=*/false);
@@ -1033,21 +1236,39 @@ Analyzer::computeLivenessOrigins() const {
       if (needEntry) {
         for (const auto &[key, mask] : in[&function->getEntryBlock()]) {
           if (maskNonZero(mask)) {
-            contributors.insert(key);
+            mergeOriginMask(contributors, key, mask);
           }
         }
       }
 
-      for (const LivenessOriginKey &key : contributors) {
+      for (const auto &[key, mask] : contributors) {
         switch (key.OriginKind) {
         case LivenessOriginKey::Kind::AbiRoot:
           originFlags[function].AbiRoot = true;
+          mergeOriginMask(originFlags[function].Sites, key, mask);
+          if (originFlags[function].ContributedMask.getBitWidth() == 0) {
+            originFlags[function].ContributedMask = mask;
+          } else {
+            originFlags[function].ContributedMask |= mask;
+          }
           break;
         case LivenessOriginKey::Kind::LocalRead:
           originFlags[function].LocalRead = true;
+          mergeOriginMask(originFlags[function].Sites, key, mask);
+          if (originFlags[function].ContributedMask.getBitWidth() == 0) {
+            originFlags[function].ContributedMask = mask;
+          } else {
+            originFlags[function].ContributedMask |= mask;
+          }
           break;
         case LivenessOriginKey::Kind::ExternalArg:
           originFlags[function].ExternalArg = true;
+          mergeOriginMask(originFlags[function].Sites, key, mask);
+          if (originFlags[function].ContributedMask.getBitWidth() == 0) {
+            originFlags[function].ContributedMask = mask;
+          } else {
+            originFlags[function].ContributedMask |= mask;
+          }
           break;
         case LivenessOriginKey::Kind::CalleeMayUseEntry:
           if (key.Callee != nullptr) {
@@ -1167,6 +1388,28 @@ Analyzer::computeLivenessOrigins() const {
         src.ExternalArg = flagIt->second.ExternalArg;
         src.AbiRoot = flagIt->second.AbiRoot;
         src.ReachableNodes = countReachable(fn);
+        if (flagIt->second.ContributedMask.getBitWidth() != 0) {
+          src.ContributedMaskHex = maskToHex(flagIt->second.ContributedMask);
+        }
+        for (const auto &[siteKey, siteMask] : flagIt->second.Sites) {
+          src.Sites.push_back(buildOriginSite(siteKey, siteMask));
+        }
+        auto siteTuple = [](const NativeRegisterLivenessOriginSite &s) {
+          return std::tie(s.BlockName, s.Kind, s.SubKind, s.BitRange, s.Detail,
+                          s.BitMaskHex);
+        };
+        std::sort(src.Sites.begin(), src.Sites.end(),
+                  [&](const NativeRegisterLivenessOriginSite &lhs,
+                      const NativeRegisterLivenessOriginSite &rhs) {
+                    return siteTuple(lhs) < siteTuple(rhs);
+                  });
+        src.Sites.erase(
+            std::unique(src.Sites.begin(), src.Sites.end(),
+                        [&](const NativeRegisterLivenessOriginSite &lhs,
+                            const NativeRegisterLivenessOriginSite &rhs) {
+                          return siteTuple(lhs) == siteTuple(rhs);
+                        }),
+            src.Sites.end());
         report.Sources.push_back(std::move(src));
       } else if (hasOutgoing) {
         ++report.PassThrough;
@@ -1254,6 +1497,29 @@ void Analyzer::reportLivenessOrigins() const {
         formattedSources.push_back(formatOriginSource(src));
       }
       printList("sources", formattedSources);
+      const size_t sourceDetailLimit =
+          std::min<size_t>(report.Sources.size(), 5);
+      bool printedHeader = false;
+      for (size_t i = 0; i < sourceDetailLimit; ++i) {
+        const NativeRegisterLivenessOriginSource &src = report.Sources[i];
+        if (src.Sites.empty()) {
+          continue;
+        }
+        if (!printedHeader) {
+          llvm::errs() << "  source_sites:\n";
+          printedHeader = true;
+        }
+        llvm::errs() << "    " << src.FunctionName
+                     << "(reach=" << src.ReachableNodes << "):";
+        const size_t siteLimit = std::min<size_t>(src.Sites.size(), 4);
+        for (size_t j = 0; j < siteLimit; ++j) {
+          llvm::errs() << ' ' << formatOriginSite(src.Sites[j]);
+        }
+        if (src.Sites.size() > siteLimit) {
+          llvm::errs() << " ...(+" << (src.Sites.size() - siteLimit) << ')';
+        }
+        llvm::errs() << '\n';
+      }
       printList("unexplained_sources", report.UnexplainedSources);
       printList("pass_through_examples", report.PassThroughExamples);
     }
