@@ -101,8 +101,12 @@ A/B 口径：同一份快照、同一份源码（基线 = HEAD `32f3fbc` 编出�
 IR +0.27 MB，而寄存器读 **0 变化**；且这些 deleter 是 address-taken、调用点是间接
 调用（类型仍是 `i64`），两边类型反而不一致。故只对**内部**目标复制。
 
-## 后续（挂后台）
+## 后台验证（同一提交）
 
-- hexx64 全量 binary（不是快照）跑 + `llvm-as` / `opt -passes=verify` + audit 对比；
-- fortune x86_64 / i386 完整回归脚本（ctest 里是增量/缓存口径）；
-- 观察其他 bench 的 `forwarder_return_copies`（预期只影响“目标是内部函数”的纯跳板）。
+- **确定性**：同一份快照连跑两次，最终 `.ll` 逐字节相同（`cmp` 通过）。module 顺序
+  遍历 forwarder 就是为了这个（`state.ForwarderTargets` 是 `Function*` key）。
+- **fortune x86_64 / i386 完整回归脚本**（`NOTDEC_NATIVE_FORTUNE_*_OUT_DIR` 指到新目录，
+  强制重跑）：`register-residue-audit.tsv` 与 `register-ssa-warnings.tsv` 和改动前
+  **逐行相同**（x86_64 0 条残留，i386 23 条，行内容一致）。
+- **ctest**：24/24 通过。
+- **hexx64 全量 binary 跑**（不是快照）：见下节补充。
