@@ -110,3 +110,14 @@ IR +0.27 MB，而寄存器读 **0 变化**；且这些 deleter 是 address-taken
   **逐行相同**（x86_64 0 条残留，i386 23 条，行内容一致）。
 - **ctest**：24/24 通过。
 - **hexx64 全量 binary 跑**（不是快照）：见下节补充。
+
+### hexx64 全量 binary 跑（不是快照，13m21s）
+
+`forwarders=33 forwarder_return_slots=42 forwarder_return_copies=5`；最终 IR：
+`reads=751`（entry=327 range_entry=192 post_call=212）、`local_register_reads=590`
+`boundary_register_reads=141`、`unknowns=21`、`clobber_placeholders=20`、52.37 MB——
+和改动前记录的全量数字（751 / 590 / 141 / 21 / 20 / 52.37 MB）**逐项相同**，说明本改动
+对寄存器读是零影响。231 个纯跳板里 `ret` 仍然是 `trunc` 的：**0 个**（改动前
+FUN_1f06b0 / FUN_1ef880 / FUN_1f03e0 这类是 `trunc`）。
+
+`llvm-as` + `opt -passes=verify` 通过（LLVM 22）。
