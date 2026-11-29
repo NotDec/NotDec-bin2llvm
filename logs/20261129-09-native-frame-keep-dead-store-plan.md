@@ -144,3 +144,96 @@ build/bin/notdec-native-llvm /tmp/frame-keep-fix.ll --register-read-audit
 - **不做什么**：
   - 不在 `NativeStackFrameRewrite` 阶段去掉 `native_frame.keep`（保持中游保护不变）；
   - 不修改 `NativeRegisterSummary` 的 callee-saved 识别逻辑（留作独立工作）。
+
+---
+
+## 6. 实现与实测结果（2026-11-30）
+
+按本计划实现，`hexx64.so` 上 `RBX/RBP/R12-R15` 入口读从 **261 条降到 85 条**
+（-67%，51 个函数受影响，没有任何函数变多），最终 IR 总寄存器读 683 → 507。
+实现与计划的差异只有一处：计划 §3 阶段 1 的条件 (2) 描述成“函数里不存在
+`@RSP`/`@RBP` 残留读”，直接照做会把几乎所有函数都挡掉（`push %rbp` 自己就
+留一条 `load @RBP`）。落地时按计划 §3 阶段 2 的提示改成“残留读**参与指针运算
+/`inttoptr`/实参传递**才算可疑”。
+
+### 6.1 实现要点
+
+改动都在 [InterfacePruning.cpp](../../lib/passes/register/InterfacePruning.cpp)：
+
+1. **`allocaEscapes` 把 `keep` 从逃逸改成占位**（`isFrameKeepCall`）：
+   遍历 alloca 的使用者时，`notdec.register.native_frame.keep` 不再
+   `return true`，只记 `sawFrameKeep`；其它任何非 `GEP`/`BitCast`/`Load`/
+   `Store(ptr 操作数)`/`lifetime` 的使用者仍然立即判逃逸。
+2. **`functionHasOpaqueFrameAliasSource` 决定 keep 还要不要按逃逸处理**：
+   帧地址没有离开函数时，唯一还能从外面读到本帧的途径是来源不明的指针，
+   所以只要函数里存在 `notdec.unknown*` / `notdec.vararg_unknown*` /
+   `notdec.register.summary_clobber*` 调用，或存在"参与指针用途"的
+   `@RSP`/`@RBP` 残留读（`valueFeedsPointerUse`：被解引用、参与地址算术、
+   或作为实参传给别的函数；只写进栈槽不算），就退回旧的保守行为。
+3. **materializer 跟着帧一起丢 keep**：`shouldClone` 里
+   `notdec.register.native_frame.keep` 只在它的 alloca 还在 `UsefulValues`
+   里时才克隆。否则 `materializeMissingOperands` 会按需把一个已经死掉的
+   大 alloca 又拉回来（keep 调用永远是 CallBase 默认保留）。
+
+级联本身不用改：`markAggregateStores` 本来就是"被标为有用的 load 反向点亮
+重叠区间内 store"，一旦偏移 64 的 store 不再是 sink，就没有任何有用 load
+落在这个区间，整条 `pop → 错位 push` 链（含喂它的 `partial_read @RBX/@R12…`）
+一次性全部不进使用闭包。
+
+### 6.2 `hexx64.so` 半程快照实测（`007-interface-pruning-before.bc`，13 s）
+
+同一份输入、同一份 pipeline（`instcombine+bdce → interface-pruning(rounds=2)
+→ instcombine → erase-dead-helpers`）A/B：
+
+| 指标 | 基线 | 修复后 |
+|---|---:|---:|
+| 最终 IR 寄存器读（`--register-read-audit`） | 683 | **499** |
+| `RBX` | 81 | **28** |
+| `RBP` | 74 | **21** |
+| `R12` / `R13` / `R14` / `R15` | 40 / 34 / 18 / 14 | **15 / 9 / 6 / 6** |
+| callee-saved 合计 | 261 | **85** |
+| `register_reads.local`（metrics） | 510 | **341** |
+| `register_reads.boundary` | 146 | 131 |
+| `notdec.unknown` | 19 | 19（不变） |
+| `by_sink/store` | 341 | 161 |
+| 模块指令数 | 1 030 022 | 1 024 127 |
+| `native_frame.keep` 调用数 | 4 856 | 2 618 |
+| 耗时 | 13.42 s | 13.47 s |
+
+`FUN_15b140` 验证（计划的典型例子）：8 条 callee-saved 读全部消失，
+`ptr645..ptr649`（offset 24..64）整条 `pop`/`push` 链被删除，只剩真实局部变量
+`getelementptr %frame, 12` 的 store/load，帧 alloca 与 keep 因为仍有活使用者
+而保留 ✓。
+
+### 6.3 正确性核查
+
+1. **逃逸帧一条都没放过**：全模块里有"帧地址 `ptrtoint` 或作为实参传给非
+   keep 函数"的函数数，修复前后都是 **2 324 个**（集合完全相同）；丢掉的
+   2 238 个 keep 全部来自"帧地址从未离开函数"的函数。
+2. **没有出现"读到没人写的帧槽"**：逐函数逐偏移比对"帧 load 与其重叠 store"，
+   修复后相对基线**新增 0 个无 store 的帧读**（`newly orphaned = 0`）；
+   基线里 2 831 个"看起来无 store"的读是脚本没跟上 `memcpy`/多级 GEP 的
+   统计口径问题，两边一致。
+3. `llvm-as` + `opt -passes=verify`（LLVM 22）通过；fortune x86_64 / i386
+   回归脚本通过；全量 CTest 只有既有的
+   `notdec.register_elimination.core`（`mixed call boundary unknown`）失败，
+   与本改动无关。
+4. 剩余 85 条落在 30 个函数里：其中 25 个函数的帧地址被 `ptrtoint` 成整数
+   （例如 `FUN_32f150` 有 15 条，帧 GEP 全都被 `ptrtoint`），按计划 §2 的
+   "保守暂缓"保留，不再追。
+
+### 6.4 与第一份计划（pad slot）合并后的端到端
+
+`/tmp/sfr-final.bc`（pad 修复后的 stage 输入）起跑 `register-elimination`
+及下游：
+
+| 指标 | 原始基线 | pad 修复后 | pad + 本修复 |
+|---|---:|---:|---:|
+| 最终 IR 寄存器读 | 677 | 691 | **507** |
+| `local_register_reads` | 504 | 516 | **349** |
+| `boundary_register_reads` | 146 | 146 | **131** |
+| callee-saved 读 | 261 | 261 | **85** |
+| `notdec.unknown` | 19 | 27 | 27 |
+
+`notdec.unknown` 保持 27（那 8 条 `qfree:R9` 是 `20261129-10` 的问题 3.2，
+本改动既不加剧也不消解）。

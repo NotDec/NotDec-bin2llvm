@@ -151,6 +151,111 @@ int main() {
   builder.CreateStore(loaded0, global);
   builder.CreateRetVoid();
 
+  // 模拟"寄存器读"的全局值：被 push 保存进栈帧，之后只被搬来搬去。
+  auto *savedReg = new llvm::GlobalVariable(
+      module, i64, false, llvm::GlobalValue::ExternalLinkage,
+      llvm::ConstantInt::get(i64, 0), "saved_reg");
+  auto *savedReg2 = new llvm::GlobalVariable(
+      module, i64, false, llvm::GlobalValue::ExternalLinkage,
+      llvm::ConstantInt::get(i64, 0), "saved_reg2");
+  auto *savedReg3 = new llvm::GlobalVariable(
+      module, i64, false, llvm::GlobalValue::ExternalLinkage,
+      llvm::ConstantInt::get(i64, 0), "saved_reg3");
+  llvm::Function *keep = llvm::cast<llvm::Function>(
+      module.getOrInsertFunction("notdec.register.native_frame.keep",
+                                 llvm::FunctionType::get(voidTy, {ptr}, false))
+          .getCallee());
+  llvm::Function *consumeI64 = llvm::cast<llvm::Function>(
+      module.getOrInsertFunction("consume_i64",
+                                 llvm::FunctionType::get(voidTy, {i64}, false))
+          .getCallee());
+  llvm::Function *unknownI64 = llvm::cast<llvm::Function>(
+      module.getOrInsertFunction("notdec.unknown.i64",
+                                 llvm::FunctionType::get(i64, {}, false))
+          .getCallee());
+  auto allocaBytes = [&](llvm::IRBuilder<> &b, uint64_t size,
+                         const char *name) {
+    return b.CreateAlloca(
+        llvm::ArrayType::get(llvm::Type::getInt8Ty(context), size), nullptr,
+        name);
+  };
+  auto slotAt = [&](llvm::IRBuilder<> &b, llvm::AllocaInst *storage,
+                    uint64_t offset) {
+    return b.CreateConstInBoundsGEP1_64(llvm::Type::getInt8Ty(context),
+                                        storage, offset);
+  };
+
+  // 用例 A：纯尾调用内联留下的 push/pop 链。帧地址没有离开函数，只有一个
+  // keep 占位标记 —— 只有 offset 12 那个槽真的被读，其余（mov 转存的)槽
+  // 全都没有读者，整条链都应该不进使用闭包。
+  llvm::Function *frameChain = llvm::Function::Create(
+      llvm::FunctionType::get(voidTy, {i64}, false),
+      llvm::GlobalValue::InternalLinkage, "frame_keep_chain", module);
+  builder.SetInsertPoint(
+      llvm::BasicBlock::Create(context, "entry", frameChain));
+  llvm::AllocaInst *chainFrame = allocaBytes(builder, 72, "chain_frame");
+  builder.CreateCall(keep, {chainFrame});
+  llvm::Value *chain12 = slotAt(builder, chainFrame, 12);
+  llvm::Value *chain24 = slotAt(builder, chainFrame, 24);
+  llvm::Value *chain32 = slotAt(builder, chainFrame, 32);
+  llvm::Value *chain40 = slotAt(builder, chainFrame, 40);
+  llvm::Value *chain48 = slotAt(builder, chainFrame, 48);
+  llvm::Value *chain64 = slotAt(builder, chainFrame, 64);
+  llvm::Value *saved = builder.CreateLoad(i64, savedReg, "callee_saved");
+  builder.CreateStore(frameChain->getArg(0), chain12);
+  builder.CreateStore(saved, chain24);
+  builder.CreateStore(saved, chain32);
+  builder.CreateStore(saved, chain40);
+  builder.CreateStore(saved, chain48);
+  // 尾调用目标入 CFG 后的"先 pop 再错位 push"：全部没有一个读者。
+  llvm::Value *pop24 = builder.CreateLoad(i64, chain24, "pop24");
+  llvm::Value *pop32 = builder.CreateLoad(i64, chain32, "pop32");
+  llvm::Value *pop40 = builder.CreateLoad(i64, chain40, "pop40");
+  llvm::Value *pop48 = builder.CreateLoad(i64, chain48, "pop48");
+  builder.CreateStore(pop48, chain64);
+  builder.CreateStore(pop40, chain48);
+  builder.CreateStore(pop32, chain40);
+  builder.CreateStore(pop24, chain32);
+  // offset 12 是真实局部变量：读出来喂外部 sink。
+  llvm::Value *live12 = builder.CreateLoad(i64, chain12, "live12");
+  builder.CreateStore(live12, global);
+  builder.CreateRetVoid();
+
+  // 用例 B：帧地址真的逃逸（ptrtoint 传出去）—— store 必须仍是 sink。
+  llvm::Function *frameEscapes = llvm::Function::Create(
+      llvm::FunctionType::get(voidTy, {}, false),
+      llvm::GlobalValue::InternalLinkage, "frame_escapes", module);
+  builder.SetInsertPoint(
+      llvm::BasicBlock::Create(context, "entry", frameEscapes));
+  llvm::AllocaInst *escapeFrame = allocaBytes(builder, 16, "escape_frame");
+  builder.CreateCall(keep, {escapeFrame});
+  llvm::Value *escapeSlot = slotAt(builder, escapeFrame, 0);
+  llvm::Value *escapeSaved =
+      builder.CreateLoad(i64, savedReg2, "escape_saved");
+  builder.CreateStore(escapeSaved, escapeSlot);
+  builder.CreateCall(
+      consumeI64,
+      {builder.CreatePtrToInt(escapeFrame, i64, "frame_address")});
+  builder.CreateRetVoid();
+
+  // 用例 C：函数里有来源不明的指针（notdec.unknown）—— 保守把 keep 当逃逸。
+  llvm::Function *frameOpaque = llvm::Function::Create(
+      llvm::FunctionType::get(voidTy, {}, false),
+      llvm::GlobalValue::InternalLinkage, "frame_opaque", module);
+  builder.SetInsertPoint(
+      llvm::BasicBlock::Create(context, "entry", frameOpaque));
+  llvm::AllocaInst *opaqueFrame = allocaBytes(builder, 16, "opaque_frame");
+  builder.CreateCall(keep, {opaqueFrame});
+  llvm::Value *opaqueSlot = slotAt(builder, opaqueFrame, 0);
+  llvm::Value *opaqueSaved =
+      builder.CreateLoad(i64, savedReg3, "opaque_saved");
+  builder.CreateStore(opaqueSaved, opaqueSlot);
+  llvm::Value *opaqueValue = builder.CreateCall(unknownI64, {});
+  llvm::Value *opaquePointer = builder.CreateIntToPtr(opaqueValue, ptr);
+  builder.CreateCall(
+      consumeI64, {builder.CreateLoad(i64, opaquePointer, "opaque_read")});
+  builder.CreateRetVoid();
+
   notdec::bin2llvm::NativeInterfacePruningOptions options;
   notdec::bin2llvm::NativeInterfacePruningResult result =
       notdec::bin2llvm::analyzeNativeInterface(module, options);
@@ -189,6 +294,29 @@ int main() {
                "alloca offset-sensitive store should keep only slot 0 param");
   ok &= expect(contains(result.UnusedParams["frame_slots"], 1),
                "alloca offset-sensitive store should drop unread slot 8 param");
+  // 用例 A：keep 只是保护标记，帧没有逃逸时死 push/pop 链整条不进闭包。
+  ok &= expect(result.UsefulValues.count(saved) == 0,
+               "frame_keep_chain: dead push value should not be useful");
+  ok &= expect(result.UsefulValues.count(pop24) == 0 &&
+                   result.UsefulValues.count(pop32) == 0 &&
+                   result.UsefulValues.count(pop40) == 0 &&
+                   result.UsefulValues.count(pop48) == 0,
+               "frame_keep_chain: rotated pop values should not be useful");
+  ok &= expect(result.UsefulValues.count(chain64) == 0,
+               "frame_keep_chain: store to unread slot should not be useful");
+  ok &= expect(result.UsefulValues.count(live12) != 0,
+               "frame_keep_chain: live slot read stays useful");
+  ok &= expect(result.KeptParams["frame_keep_chain"] ==
+                   std::vector<unsigned>{0},
+               "frame_keep_chain: only the live slot argument survives");
+  // 用例 B：ptrtoint 把帧地址传出去，store 仍是可观察 sink。
+  ok &= expect(result.UsefulValues.count(escapeSaved) != 0,
+               "frame_escapes: escaping frame keeps its stores");
+  ok &= expect(result.KeptParams["frame_escapes"].empty(),
+               "frame_escapes: kept param set is unaffected");
+  // 用例 C：notdec.unknown 指针可能别名本帧，keep 仍按逃逸处理。
+  ok &= expect(result.UsefulValues.count(opaqueSaved) != 0,
+               "frame_opaque: opaque pointer keeps the frame conservative");
   if (!ok) {
     return 1;
   }

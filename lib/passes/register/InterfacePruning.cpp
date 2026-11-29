@@ -112,9 +112,118 @@ const llvm::AllocaInst *localAllocaOf(const llvm::Value *pointer,
   return alloca;
 }
 
+constexpr llvm::StringLiteral FrameKeepName =
+    "notdec.register.native_frame.keep";
+
+bool isFrameKeepCall(const llvm::User *user) {
+  const auto *call = llvm::dyn_cast_or_null<llvm::CallBase>(user);
+  if (call == nullptr) {
+    return false;
+  }
+  const llvm::Function *callee = call->getCalledFunction();
+  return callee != nullptr && callee->getName() == FrameKeepName;
+}
+
+std::string registerGlobalNameOf(const llvm::Value *pointer) {
+  if (pointer == nullptr) {
+    return std::string();
+  }
+  const auto *global = llvm::dyn_cast<llvm::GlobalVariable>(
+      llvm::getUnderlyingObject(pointer));
+  if (global == nullptr || global->getMetadata("notdec.register") == nullptr) {
+    return std::string();
+  }
+  return global->getName().str();
+}
+
+// value 是否被当指针用（会被解引用、参与地址算术，或作为实参交给别的函数）。
+// 只用来判断"来源不明的栈寄存器读"有没有可能别名到本函数自己的栈帧。
+bool valueFeedsPointerUse(const llvm::Value *value,
+                          llvm::SmallPtrSetImpl<const llvm::Value *> &seen,
+                          unsigned depth = 0) {
+  if (value == nullptr || depth > 8 || !seen.insert(value).second) {
+    return false;
+  }
+  for (const llvm::User *user : value->users()) {
+    const auto *instruction = llvm::dyn_cast<llvm::Instruction>(user);
+    if (instruction == nullptr) {
+      continue;
+    }
+    if (auto *load = llvm::dyn_cast<llvm::LoadInst>(instruction)) {
+      if (load->getPointerOperand()->stripPointerCasts() == value) {
+        return true;
+      }
+      continue;
+    }
+    if (auto *store = llvm::dyn_cast<llvm::StoreInst>(instruction)) {
+      // 只写进内存不算"当指针用"：帧槽里存的是值，不是地址别名。
+      if (store->getPointerOperand()->stripPointerCasts() == value) {
+        return true;
+      }
+      continue;
+    }
+    if (llvm::isa<llvm::GetElementPtrInst>(instruction) ||
+        llvm::isa<llvm::CastInst>(instruction) ||
+        llvm::isa<llvm::PHINode>(instruction) ||
+        llvm::isa<llvm::SelectInst>(instruction) ||
+        llvm::isa<llvm::BinaryOperator>(instruction)) {
+      if (valueFeedsPointerUse(instruction, seen, depth + 1)) {
+        return true;
+      }
+      continue;
+    }
+    if (llvm::isa<llvm::CallBase>(instruction)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// 帧地址从未离开本函数时，唯一还可能"从外面读到这个帧"的途径是来源不明的
+// 指针：notdec.unknown 之类的占位值，或者还没被帧改写吸收的 @RSP/@RBP 读。
+// 有这类来源时 keep 仍然按逃逸处理（保守）。
+bool functionHasOpaqueFrameAliasSource(const llvm::Function &function) {
+  for (const llvm::Instruction &instruction : llvm::instructions(function)) {
+    if (const auto *call = llvm::dyn_cast<llvm::CallBase>(&instruction)) {
+      const llvm::Function *callee = call->getCalledFunction();
+      if (callee == nullptr) {
+        continue;
+      }
+      llvm::StringRef name = callee->getName();
+      if (name.starts_with("notdec.unknown") ||
+          name.starts_with("notdec.vararg_unknown") ||
+          name.starts_with("notdec.register.summary_clobber")) {
+        return true;
+      }
+      continue;
+    }
+    const auto *load = llvm::dyn_cast<llvm::LoadInst>(&instruction);
+    if (load == nullptr) {
+      continue;
+    }
+    llvm::StringRef registerName =
+        llvm::StringRef(registerGlobalNameOf(load->getPointerOperand()));
+    if (registerName != "RSP" && registerName != "RBP") {
+      continue;
+    }
+    llvm::SmallPtrSet<const llvm::Value *, 16> seen;
+    if (valueFeedsPointerUse(load, seen)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 // 本地 alloca 是否逃逸。逃逸的 alloca 的 store 是 sink；不逃逸的只当函数内
 // 数据流处理（store 通过后续 useful load 反向标记）。
+//
+// `notdec.register.native_frame.keep` 本身不算逃逸：它是 NativeStackFrameRewrite
+// 加的保护标记，用来防止 InstCombine 把"看起来只写不读"的栈帧整个删掉。到
+// interface-pruning 时（final-cleanup + InstCombine+BDCE 之后）帧的读写都已经
+// 物化成显式的 load/store，如果帧地址从来没有离开过函数，标记就只剩占位作用，
+// 这时按 offset 敏感的死 store 消除才有机会把尾调用内联留下的 pop/push 链剪掉。
 bool allocaEscapes(const llvm::AllocaInst &alloca) {
+  bool sawFrameKeep = false;
   llvm::SmallVector<const llvm::Value *, 8> worklist{&alloca};
   llvm::SmallPtrSet<const llvm::Value *, 16> seen;
   while (!worklist.empty()) {
@@ -149,18 +258,15 @@ bool allocaEscapes(const llvm::AllocaInst &alloca) {
         }
         return true;
       }
-      if (auto *call = llvm::dyn_cast<llvm::CallBase>(user)) {
-        llvm::Function *callee = call->getCalledFunction();
-        // keep 标记说明帧可能被回调/未知指针观察；保守当成逃逸 sink。
-        if (callee != nullptr &&
-            callee->getName().starts_with(
-                "notdec.register.native_frame.keep")) {
-          return true;
-        }
-        return true;
+      if (isFrameKeepCall(user)) {
+        sawFrameKeep = true;
+        continue;
       }
       return true;
     }
+  }
+  if (sawFrameKeep) {
+    return functionHasOpaqueFrameAliasSource(*alloca.getFunction());
   }
   return false;
 }
@@ -1468,6 +1574,12 @@ bool FunctionMaterializer::shouldClone(
   if (auto *call = llvm::dyn_cast<llvm::CallBase>(&instruction)) {
     if (auto *callee = call->getCalledFunction()) {
       llvm::StringRef name = callee->getName();
+      // 帧保护标记跟着帧一起活着：帧已经没有任何活使用者时，标记也该丢，
+      // 否则 materializeMissingOperands 会按需把一个死掉的大 alloca 拉回来。
+      if (name == "notdec.register.native_frame.keep") {
+        return call->arg_size() != 0 &&
+               Result.UsefulValues.count(call->getArgOperand(0)) != 0;
+      }
       const bool deadHelper =
           name.starts_with("notdec.unknown.") ||
           name.starts_with("notdec.vararg_unknown") ||
