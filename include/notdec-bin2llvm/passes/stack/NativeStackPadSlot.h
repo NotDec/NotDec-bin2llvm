@@ -47,6 +47,12 @@ namespace notdec::bin2llvm {
 //   - 回收侧从 pop 反向找最近的 call（遇到 push 或 call 就停），把这些
 //     call 处该槽的到达定义取并集；有“同寄存器的非补位 push”就保留，否则
 //     改写。补位 push 已标记，所以同寄存器的 pad push/pop 也能删。
+//   - 回收侧的前提：这个 load 必须是**它自己到达的那个调用点的 outgoing 参数区**
+//     里的槽（地址 ∈ [sp_before(call), sp_before(call)+alignTo(D,16))）。区外的
+//     “栈顶 load → 寄存器”不是回收 pop，而是局部变量的重载（编译器把
+//     scratch 放在当前 SP 上时很常见，如 `mov rdi,[rsp]`），删掉会让该寄存器
+//     在调用后失去定义，进而被误判成“callee 必须返回它”。D=0 的调用点贡献
+//     空区；D 未知（外部/间接/变参）的调用点不登记，回收侧保守保留。
 //   - 补位 push 和回收 pop 用同一组到达定义，最后再做成对定点：有存活 load
 //     的补位 push 取消，失去补位定义的 pop 也取消。
 struct NativeStackPadSlotOptions {
@@ -92,6 +98,9 @@ struct NativeStackPadSlotSummary {
   uint64_t ReclaimSameRegisterSkipped = 0;
   // 到达定义或调用点 SP 无法确定，保守保留。
   uint64_t ReclaimUnresolvedKept = 0;
+  // 候选 load 的槽不在任何已知调用点的 outgoing 区：它不是回收 pop，
+  // 而是栈顶局部变量的重载（例如 `mov rdi,[rsp]`），必须保留。
+  uint64_t ReclaimNonOutgoingKept = 0;
   // 成对定点：有存活 load 的补位 push 被取消 / 失去补位定义的 pop 被取消。
   uint64_t PairUnmarkedPushes = 0;
   uint64_t PairUnrewrittenPops = 0;

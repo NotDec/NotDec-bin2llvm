@@ -386,6 +386,131 @@ void testStatisticsOnly() {
   check(countLoadsOf(*caller, r10) == 1, "IR unchanged in statistics mode");
 }
 
+// 栈顶局部变量重载：`mov rdi,[rsp]` 形态的 load 不是补位/参数回收。
+// 调用点 D=0 时它不在任何 outgoing 区，必须保留，否则该寄存器在调用后
+// 失去定义，会被 register summary 误判成 callee 的返回槽。
+void testStackTopLocalReloadKept() {
+  llvm::LLVMContext context;
+  llvm::Module module("stack-pad-slot-local-reload", context);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  llvm::GlobalVariable *r11 = createRegisterGlobal(module, "R11");
+  (void)createRegisterGlobal(module, "RDI");
+  attachAbi(module);
+
+  // callee0：没有栈参数，D = 0。
+  auto *type =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), false);
+  llvm::Function *callee = llvm::Function::Create(
+      type, llvm::GlobalValue::InternalLinkage, "callee0", module);
+  llvm::BasicBlock *calleeEntry =
+      llvm::BasicBlock::Create(context, "entry", callee);
+  llvm::IRBuilder<> calleeBuilder(calleeEntry);
+  calleeBuilder.CreateRetVoid();
+
+  llvm::Function *caller = llvm::Function::Create(
+      type, llvm::GlobalValue::InternalLinkage, "local_reload", module);
+  llvm::BasicBlock *entry = llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Type *i64 = builder.getInt64Ty();
+  auto *pointerType = llvm::PointerType::get(context, 0);
+  // 栈顶局部变量：直接写在当前 SP 上，没有任何 SP 调整。
+  llvm::Value *value = builder.CreateLoad(i64, rax);
+  llvm::Value *sp0 = builder.CreateLoad(i64, rsp);
+  builder.CreateStore(value, builder.CreateIntToPtr(sp0, pointerType));
+  builder.CreateCall(callee);
+  // 调用后重载到 R11：被误删的 `mov rdi,[rsp]` 形态。
+  llvm::Value *sp1 = builder.CreateLoad(i64, rsp);
+  llvm::Value *reloaded =
+      builder.CreateLoad(i64, builder.CreateIntToPtr(sp1, pointerType));
+  builder.CreateStore(reloaded, r11);
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeStackPadSlotOptions options;
+  options.Rewrite = true;
+  (void)notdec::bin2llvm::runNativeFramePointerFold(module);
+  auto summary = notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
+
+  check(summary.ReclaimLoadsFound == 1, "the reload is still a raw candidate");
+  check(summary.ReclaimLoadsRewritten == 0,
+        "stack-top local reload is not a pad pop");
+  check(summary.ReclaimNonOutgoingKept == 1,
+        "kept because the slot is outside the outgoing region");
+  check(countStoresTo(*caller, r11) == 1, "register write stays");
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "module verifies after the pass");
+}
+
+// D=16（两个栈参数、没有补位槽）：outgoing 区仍然要登记，
+// 两次 pop 都按死值回收；不能因为 D%16!=8 就放弃整个区域。
+void testOutgoingArgSlotReclaim() {
+  llvm::LLVMContext context;
+  llvm::Module module("stack-pad-slot-outgoing-args", context);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *r10 = createRegisterGlobal(module, "R10");
+  llvm::GlobalVariable *r11 = createRegisterGlobal(module, "R11");
+  (void)createRegisterGlobal(module, "RDI");
+  attachAbi(module);
+
+  // callee16：读 [entry_sp+8] 和 [entry_sp+16]，D = 16。
+  auto *type =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), false);
+  llvm::Function *callee = llvm::Function::Create(
+      type, llvm::GlobalValue::InternalLinkage, "callee16", module);
+  llvm::BasicBlock *calleeEntry =
+      llvm::BasicBlock::Create(context, "entry", callee);
+  llvm::IRBuilder<> calleeBuilder(calleeEntry);
+  llvm::Type *i64 = calleeBuilder.getInt64Ty();
+  auto *pointerType = llvm::PointerType::get(context, 0);
+  llvm::Value *calleeSp = calleeBuilder.CreateLoad(i64, rsp);
+  llvm::Value *arg0 = calleeBuilder.CreateAdd(calleeSp, calleeBuilder.getInt64(8));
+  llvm::Value *arg1 = calleeBuilder.CreateAdd(calleeSp, calleeBuilder.getInt64(16));
+  calleeBuilder.CreateLoad(i64, calleeBuilder.CreateIntToPtr(arg0, pointerType));
+  calleeBuilder.CreateLoad(i64, calleeBuilder.CreateIntToPtr(arg1, pointerType));
+  calleeBuilder.CreateRetVoid();
+
+  llvm::Function *caller = llvm::Function::Create(
+      type, llvm::GlobalValue::InternalLinkage, "outgoing_args", module);
+  llvm::BasicBlock *entry = llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::IRBuilder<> builder(entry);
+  // push 0x11（arg1），push 0x22（arg0）：D=16，没有补位槽。
+  llvm::Value *sp0 = builder.CreateLoad(i64, rsp);
+  llvm::Value *sp1 = builder.CreateAdd(sp0, builder.getInt64(-8));
+  builder.CreateStore(sp1, rsp);
+  builder.CreateStore(builder.getInt64(0x11),
+                      builder.CreateIntToPtr(sp1, pointerType));
+  llvm::Value *sp2 = builder.CreateAdd(sp1, builder.getInt64(-8));
+  builder.CreateStore(sp2, rsp);
+  builder.CreateStore(builder.getInt64(0x22),
+                      builder.CreateIntToPtr(sp2, pointerType));
+  builder.CreateCall(callee);
+  // 回收两个参数槽。
+  for (llvm::GlobalVariable *target : {r10, r11}) {
+    llvm::Value *sp = builder.CreateLoad(i64, rsp);
+    llvm::Value *popped =
+        builder.CreateLoad(i64, builder.CreateIntToPtr(sp, pointerType));
+    llvm::Value *next = builder.CreateAdd(sp, builder.getInt64(8));
+    builder.CreateStore(next, rsp);
+    builder.CreateStore(popped, target);
+  }
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeStackPadSlotOptions options;
+  options.Rewrite = true;
+  (void)notdec::bin2llvm::runNativeFramePointerFold(module);
+  auto summary = notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
+
+  check(summary.ReclaimLoadsFound == 2, "both arg-slot reloads are candidates");
+  check(summary.ReclaimLoadsRewritten == 2,
+        "outgoing arg slots are still reclaimed without a pad slot");
+  check(summary.ReclaimNonOutgoingKept == 0,
+        "arg slots are inside the outgoing region");
+  check(countStoresTo(*caller, r10) == 0, "arg reclaim register write removed");
+  check(countStoresTo(*caller, r11) == 0, "arg reclaim register write removed");
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "module verifies after the pass");
+}
+
 
 // 补位 push 在前驱块、call 在合并块：push 必须按 CFG 到达定义找到。
 void testCrossBlockPad() {
@@ -639,6 +764,8 @@ int main() {
   testPadPushAndReclaim();
   testProloguePad();
   testSameRegisterSpillKept();
+  testStackTopLocalReloadKept();
+  testOutgoingArgSlotReclaim();
   testStatisticsOnly();
   testCrossBlockPad();
   testSharedPadDefs();

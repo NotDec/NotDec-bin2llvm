@@ -837,10 +837,8 @@ private:
         }
         continue;
       }
-      // 补位只在这个调用点的 outgoing 区不是 16 的倍数时存在。
-      if (info.Bytes % 16 != 8) {
-        continue;
-      }
+      // 不论有没有补位槽，先把该调用点的 outgoing 参数区登记下来：
+      // 回收 pop 只可能出现在这些槽上（见 header 的不变式）。
       std::optional<NativeStackAddress> sp =
           Addresses.stackPointerBefore(*call);
       if (!sp) {
@@ -852,17 +850,38 @@ private:
         }
         continue;
       }
-      std::optional<NativeStackAddress> pad =
-          nativeStackAddressWithOffset(*sp, static_cast<int64_t>(info.Bytes));
       std::optional<NativeStackAddress> high =
           nativeStackAddressWithOffset(*sp,
                                        static_cast<int64_t>(
                                            llvm::alignTo(info.Bytes, 16)));
-      if (!pad || !high) {
+      if (!high) {
+        continue;
+      }
+      const bool outgoingEscaped =
+          outgoingRegionEscapes(*call, *sp, *high);
+      if (!outgoingEscaped) {
+        std::vector<SlotKey> region;
+        for (int64_t off = 0; off < high->Offset - sp->Offset; off += 8) {
+          if (std::optional<NativeStackAddress> slot =
+                  nativeStackAddressWithOffset(*sp, off)) {
+            region.push_back(slotKey(*slot));
+          }
+        }
+        if (!region.empty()) {
+          OutgoingRegionKeys.emplace(call, std::move(region));
+        }
+      }
+      // 补位只在这个调用点的 outgoing 区不是 16 的倍数时存在。
+      if (info.Bytes % 16 != 8) {
+        continue;
+      }
+      std::optional<NativeStackAddress> pad =
+          nativeStackAddressWithOffset(*sp, static_cast<int64_t>(info.Bytes));
+      if (!pad) {
         continue;
       }
       ++Summary.PadSlotsFound;
-      if (outgoingRegionEscapes(*call, *sp, *high)) {
+      if (outgoingEscaped) {
         ++Summary.SkippedOutgoingEscaped;
         if (trace) {
           llvm::errs() << "PADTRACE " << F.getName() << " call="
@@ -1140,6 +1159,27 @@ private:
         tracePop("keep=same-reg", reaching.Calls.size(), defs.size());
         continue;
       }
+      // 槽必须落在**这个 pop 自己到达的某个调用点**的 outgoing 参数区里，
+      // 才可能是“调用后回收栈参数/补位槽”的 pop。区外的栈顶 load 是局部
+      // 变量重载（例如 `mov rdi,[rsp]`），它的目标寄存器在调用后还要用，
+      // 删掉会让 RDI 失去定义、被误判成 callee 的返回槽。见 header 的不变式。
+      bool inOutgoingRegion = false;
+      for (llvm::CallBase *call : reaching.Calls) {
+        auto regionIt = OutgoingRegionKeys.find(call);
+        if (regionIt == OutgoingRegionKeys.end()) {
+          continue;
+        }
+        if (std::find(regionIt->second.begin(), regionIt->second.end(),
+                      record.Key) != regionIt->second.end()) {
+          inOutgoingRegion = true;
+          break;
+        }
+      }
+      if (!inOutgoingRegion) {
+        ++Summary.ReclaimNonOutgoingKept;
+        tracePop("keep=non-outgoing", reaching.Calls.size(), defs.size());
+        continue;
+      }
       tracePop("rewrite", reaching.Calls.size(), defs.size());
       record.Rewrite = true;
     }
@@ -1324,6 +1364,11 @@ private:
   std::map<llvm::StoreInst *, PushRecord> PushRecordByStore;
   std::map<std::pair<const llvm::CallBase *, SlotKey>, SlotDefs> DefsCache;
   std::set<SlotKey> PrologueSaveSlots;
+  // 每个已知 D 的调用点的 outgoing 参数区里所有 8 字节槽。
+  // 回收 pop 只可能从它自己到达的那个调用的 outgoing 区里读；区外的栈顶
+  // load 是局部变量重载。按调用点分开存，避免把“某个 D=8 调用点的槽”
+  // 误用到同地址的另一个 D=0 调用点后面。
+  std::map<const llvm::CallBase *, std::vector<SlotKey>> OutgoingRegionKeys;
   llvm::SmallPtrSet<llvm::StoreInst *, 32> PadPushSet;
   llvm::SmallPtrSet<llvm::StoreInst *, 32> CallsitePadPushes;
   llvm::StoreInst *ProloguePadPush = nullptr;
@@ -1419,6 +1464,7 @@ void printNativeStackPadSlotSummary(const NativeStackPadSlotSummary &summary,
      << " reclaims_rewritten=" << summary.ReclaimLoadsRewritten
      << " reclaim_same_reg=" << summary.ReclaimSameRegisterSkipped
      << " reclaim_unresolved=" << summary.ReclaimUnresolvedKept
+     << " reclaim_non_outgoing=" << summary.ReclaimNonOutgoingKept
      << " pair_unmarked_pushes=" << summary.PairUnmarkedPushes
      << " pair_unrewritten_pops=" << summary.PairUnrewrittenPops
      << " skipped_outgoing_escaped=" << summary.SkippedOutgoingEscaped
