@@ -2456,6 +2456,247 @@ bool testConsumedRegisterBeforeLaterArgumentKeepsArity() {
          verifyOk(module, "module failed verifier after middle arity test");
 }
 
+bool testExternalStackInitDoesNotPullEntryRegisters() {
+  llvm::LLVMContext context;
+  llvm::Module module("summary-ssa-external-stack-init", context);
+  module.setDataLayout("e-p:64:64");
+  attachX64StackTestAbi(module);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *r8 = createRegisterGlobal(module, "R8");
+  llvm::GlobalVariable *r9 = createRegisterGlobal(module, "R9");
+  for (llvm::StringRef name : {"RDI", "RSI", "RDX", "RCX"}) {
+    (void)createRegisterGlobal(module, name.str());
+  }
+
+  auto *voidType = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+  llvm::Function *external = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "unknown_stack_init",
+      module);
+  llvm::Function *function = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "stack_init_caller",
+      module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  auto *frameType = llvm::ArrayType::get(llvm::Type::getInt8Ty(context), 72);
+  llvm::AllocaInst *frame =
+      builder.CreateAlloca(frameType, nullptr, "notdec_stack.native");
+  for (unsigned offset : {0u, 8u, 16u, 24u}) {
+    llvm::Value *slot = builder.CreateInBoundsGEP(
+        llvm::Type::getInt8Ty(context), frame,
+        llvm::ConstantInt::get(llvm::Type::getInt64Ty(context), offset));
+    builder.CreateStore(
+        llvm::ConstantInt::get(llvm::Type::getInt64Ty(context), 0), slot);
+  }
+  // Mimic the lifted SP bookkeeping: at the call the outgoing argument area
+  // starts at the native frame base (entry SP - 72).
+  llvm::LoadInst *entryRsp = loadRegister(builder, rsp, "RSP", "entry.rsp");
+  llvm::Value *localRsp = builder.CreateSub(
+      entryRsp, llvm::ConstantInt::get(llvm::Type::getInt64Ty(context), 72),
+      "rsp.local");
+  storeRegister(builder, rsp, localRsp, "RSP");
+  builder.CreateCall(voidType, external);
+  builder.CreateRetVoid();
+
+  (void)notdec::bin2llvm::runNativeRegisterElimination(module);
+  llvm::Function *rewritten = module.getFunction("stack_init_caller");
+  llvm::CallInst *call = nullptr;
+  bool readsR8OrR9 = false;
+  if (rewritten != nullptr) {
+    for (llvm::Instruction &inst : llvm::instructions(*rewritten)) {
+      if (auto *candidate = llvm::dyn_cast<llvm::CallInst>(&inst);
+          candidate != nullptr && candidate->getCalledFunction() != nullptr &&
+          candidate->getCalledFunction()->getName() == "unknown_stack_init") {
+        call = candidate;
+      }
+      auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst);
+      if (load == nullptr) {
+        continue;
+      }
+      llvm::Value *pointer = load->getPointerOperand()->stripPointerCasts();
+      readsR8OrR9 |= pointer == r8 || pointer == r9;
+    }
+  }
+
+  return expect(rewritten != nullptr, "stack-init caller missing") &&
+         expect(rewritten->arg_empty(),
+                "local stack init pulled entry registers into the "
+                "signature") &&
+         expect(call != nullptr, "stack-init external call missing") &&
+         expect(call->arg_empty(),
+                "local stack init was counted as outgoing stack arguments") &&
+         expect(!readsR8OrR9,
+                "local stack init pulled R8/R9 register reads") &&
+         verifyOk(module, "module failed verifier after stack-init arity test");
+}
+
+bool testAllConsumedLocalsDropLeadingEntryArguments() {
+  llvm::LLVMContext context;
+  llvm::Module module("summary-ssa-consumed-local-prefix", context);
+  attachTestAbiWithInputs(module, {"RDI", "RSI", "RDX"});
+  (void)createRegisterGlobal(module, "RDI");
+  (void)createRegisterGlobal(module, "RSI");
+  llvm::GlobalVariable *rdx = createRegisterGlobal(module, "RDX");
+  llvm::GlobalVariable *rbx = createRegisterGlobal(module, "RBX");
+
+  auto *voidType = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+  llvm::Function *external = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "consumed_local_external",
+      module);
+  llvm::Function *function = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "consumed_local_caller",
+      module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  // RDX is a local definition whose value is read (moved away) before the
+  // call, so it is not argument evidence; RDI/RSI are untouched entry values.
+  // The seed is a global load, not a constant, so the peephole does not fold
+  // the RDX reload away (a folded reload would leave no consumption evidence).
+  auto *seed = new llvm::GlobalVariable(
+      module, llvm::Type::getInt64Ty(context), false,
+      llvm::GlobalValue::ExternalLinkage, nullptr, "seed");
+  llvm::Value *seedValue = builder.CreateLoad(seed->getValueType(), seed);
+  storeRegister(builder, rdx, seedValue, "RDX");
+  llvm::LoadInst *loaded = loadRegister(builder, rdx, "RDX", "consumed");
+  storeRegister(builder, rbx, loaded, "RBX");
+  builder.CreateCall(voidType, external);
+  builder.CreateRetVoid();
+
+  (void)notdec::bin2llvm::runNativeRegisterElimination(module);
+  llvm::Function *rewritten = module.getFunction("consumed_local_external");
+  return expect(rewritten != nullptr, "consumed-local external missing") &&
+         expect(rewritten->arg_empty(),
+                "consumed local kept leading entry arguments") &&
+         verifyOk(module, "module failed verifier after consumed-local test");
+}
+
+bool testCrossRegisterEntryCopyCountsAsArgument() {
+  llvm::LLVMContext context;
+  llvm::Module module("summary-ssa-cross-register-copy-arity", context);
+  attachTestAbiWithInputs(module, {"RDI", "RSI"});
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rsi = createRegisterGlobal(module, "RSI");
+
+  auto *voidType = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+  llvm::Function *external = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "cross_copy_external",
+      module);
+  llvm::Function *function = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "cross_copy_caller",
+      module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  // `mov rdi, rsi`: explicitly preparing RDI from the entry value of RSI.  RDI
+  // must count as a local definition, otherwise the call loses its argument.
+  llvm::LoadInst *entryRsi = loadRegister(builder, rsi, "RSI", "entry.rsi");
+  storeRegister(builder, rdi, entryRsi, "RDI");
+  builder.CreateCall(voidType, external);
+  builder.CreateRetVoid();
+
+  (void)notdec::bin2llvm::runNativeRegisterElimination(module);
+  llvm::Function *rewritten = module.getFunction("cross_copy_external");
+  return expect(rewritten != nullptr, "cross-copy external missing") &&
+         expect(rewritten->arg_size() == 1,
+                "cross-register entry copy was not counted as an argument") &&
+         verifyOk(module,
+                  "module failed verifier after cross-register copy test");
+}
+
+bool testEntryCopiesKeepForwardedMiddleArgument() {
+  llvm::LLVMContext context;
+  llvm::Module module("summary-ssa-entry-copy-forwarded-middle", context);
+  attachTestAbiWithInputs(module, {"RDI", "RSI", "RDX", "RCX"});
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rsi = createRegisterGlobal(module, "RSI");
+  (void)createRegisterGlobal(module, "RDX");
+  llvm::GlobalVariable *rcx = createRegisterGlobal(module, "RCX");
+
+  auto *voidType = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+  llvm::Function *external = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "entry_copy_external",
+      module);
+  llvm::Function *function = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "entry_copy_caller",
+      module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  // Swap RDI/RSI through entry copies, leave RDX untouched, then explicitly
+  // write RCX: the call needs all four registers.  RDX is a forwarded entry
+  // that must not be treated as a barrier between RDI/RSI and RCX.
+  llvm::LoadInst *entryRdi = loadRegister(builder, rdi, "RDI", "entry.rdi");
+  llvm::LoadInst *entryRsi = loadRegister(builder, rsi, "RSI", "entry.rsi");
+  storeRegister(builder, rdi, entryRsi, "RDI");
+  storeRegister(builder, rsi, entryRdi, "RSI");
+  storeRegister(builder, rcx, llvm::ConstantInt::get(rcx->getValueType(), 3),
+                "RCX");
+  builder.CreateCall(voidType, external);
+  builder.CreateRetVoid();
+
+  (void)notdec::bin2llvm::runNativeRegisterElimination(module);
+  llvm::Function *rewritten = module.getFunction("entry_copy_external");
+  return expect(rewritten != nullptr, "entry-copy external missing") &&
+         expect(rewritten->arg_size() == 4,
+                "forwarded entry between entry copies was treated as a "
+                "barrier") &&
+         verifyOk(module, "module failed verifier after entry-copy test");
+}
+
+bool testEntryCopyBeforeStackInitKeepsSingleArgument() {
+  llvm::LLVMContext context;
+  llvm::Module module("summary-ssa-entry-copy-stack-init", context);
+  module.setDataLayout("e-p:64:64");
+  attachX64StackTestAbi(module);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *rsi = createRegisterGlobal(module, "RSI");
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  for (llvm::StringRef name : {"RDX", "RCX", "R8", "R9"}) {
+    (void)createRegisterGlobal(module, name.str());
+  }
+
+  auto *voidType = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+  llvm::Function *external = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "copy_stack_init_external",
+      module);
+  llvm::Function *function = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "copy_stack_init_caller",
+      module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  // `mov rdi, rsi` (explicit argument) followed by a local struct init and a
+  // call: only RDI is an argument, the stack stores are local init.
+  llvm::LoadInst *entryRsi = loadRegister(builder, rsi, "RSI", "entry.rsi");
+  storeRegister(builder, rdi, entryRsi, "RDI");
+  auto *frameType = llvm::ArrayType::get(llvm::Type::getInt8Ty(context), 72);
+  llvm::AllocaInst *frame =
+      builder.CreateAlloca(frameType, nullptr, "notdec_stack.native");
+  for (unsigned offset : {0u, 8u, 16u, 24u}) {
+    llvm::Value *slot = builder.CreateInBoundsGEP(
+        llvm::Type::getInt8Ty(context), frame,
+        llvm::ConstantInt::get(llvm::Type::getInt64Ty(context), offset));
+    builder.CreateStore(
+        llvm::ConstantInt::get(llvm::Type::getInt64Ty(context), 0), slot);
+  }
+  llvm::LoadInst *entryRsp = loadRegister(builder, rsp, "RSP", "entry.rsp");
+  llvm::Value *localRsp = builder.CreateSub(
+      entryRsp, llvm::ConstantInt::get(llvm::Type::getInt64Ty(context), 72),
+      "rsp.local");
+  storeRegister(builder, rsp, localRsp, "RSP");
+  builder.CreateCall(voidType, external);
+  builder.CreateRetVoid();
+
+  (void)notdec::bin2llvm::runNativeRegisterElimination(module);
+  llvm::Function *rewritten = module.getFunction("copy_stack_init_external");
+  return expect(rewritten != nullptr, "copy stack-init external missing") &&
+         expect(rewritten->arg_size() == 1,
+                "stack init widened a single copied argument") &&
+         verifyOk(module,
+                  "module failed verifier after copy stack-init test");
+}
+
 bool testExternalPrototypeJsonOverridesInferredArity() {
   llvm::LLVMContext context;
   llvm::Module module("summary-ssa-external-json-priority", context);
@@ -7128,6 +7369,11 @@ int main() {
   ok &= testFlagOnlyRegisterReadKeepsArgumentArity();
   ok &= testIndirectCallWithoutEvidenceHasNoArguments();
   ok &= testConsumedRegisterBeforeLaterArgumentKeepsArity();
+  ok &= testExternalStackInitDoesNotPullEntryRegisters();
+  ok &= testAllConsumedLocalsDropLeadingEntryArguments();
+  ok &= testCrossRegisterEntryCopyCountsAsArgument();
+  ok &= testEntryCopiesKeepForwardedMiddleArgument();
+  ok &= testEntryCopyBeforeStackInitKeepsSingleArgument();
   ok &= testExternalPrototypeJsonOverridesInferredArity();
   ok &= testExternalPrototypeJsonAcceptsLongDouble();
   ok &= testExternalPrototypeJsonAcceptsVector128();

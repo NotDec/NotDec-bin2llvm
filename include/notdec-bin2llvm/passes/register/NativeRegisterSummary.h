@@ -92,6 +92,12 @@ struct NativeRegisterCallsiteSlotEvidence {
   // （`lea name,%rcx; mov %rcx,%rdx; call f`、或先 `mov %rcx,-0x90(%rbp)`
   // 再调用）。推断时只在"连续证据的尾部"把它排除，见 localDefinitionPrefix()。
   bool ConsumedLocal = false;
+  // 该槽当前持有的值只由入口值组成（未触碰的 Entry 或整寄存器入口值拷贝），
+  // 没有本地计算：即"透传值"。用于 localDefinitionPrefix 的前导透传段计数。
+  bool ForwardedEntryLike = false;
+  // 该槽是显式整寄存器拷贝（`mov rdi, rsi`）写出来的：即使后面跟着别的
+  // 未触碰 Entry，也说明调用至少准备到了这个寄存器。
+  bool ExplicitCopy = false;
 };
 
 enum class NativeRegisterExternalCallsiteKind {

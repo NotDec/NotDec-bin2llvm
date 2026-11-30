@@ -92,6 +92,22 @@ std::vector<NativeRegisterCallsiteSlotEvidence>
       StackSlotKey resolvedKey;
       evidence.Origin =
           callsiteOrigin(state, call, slot, &resolvedKey);
+      if (slot.Kind != NativeRegisterCallInputSlotKind::Stack) {
+        auto unitIt = UnitsByName.find(slot.UnitName);
+        if (unitIt != UnitsByName.end()) {
+          llvm::GlobalVariable *global = unitIt->second;
+          llvm::APInt mask =
+              registerRangeMask(global, slot.OffsetBits, slot.SizeBits);
+          if (mask.getBitWidth() != 0 && !mask.isZero()) {
+            RegisterOriginBits bits = originIn(state, global);
+            const bool copied = state.EntryCopies.count(global) != 0;
+            // 整寄存器入口拷贝：值还是透传值，但目标寄存器被显式写。
+            evidence.ExplicitCopy = copied;
+            evidence.ForwardedEntryLike =
+                copied || (bits.Entry & mask) == mask;
+          }
+        }
+      }
       if (evidence.Origin ==
               NativeRegisterCallsiteValueOrigin::LocalDefinition &&
           slot.Kind != NativeRegisterCallInputSlotKind::Stack) {
@@ -262,6 +278,7 @@ void Analyzer::transferInstruction(llvm::Instruction &inst, State &state) {
                         fullRegisterMask(access.Unit->Global));
           setFullRegisterOrigin(state, access.Unit->Global,
                                 RegisterOriginKind::Mixed);
+          state.EntryCopies.erase(access.Unit->Global);
           state.ValueOrigins.erase(store);
           return;
         }
@@ -278,14 +295,24 @@ void Analyzer::transferInstruction(llvm::Instruction &inst, State &state) {
           restoreRegister(state, access.Unit->Global, restoreMask);
           setFullRegisterOrigin(state, access.Unit->Global,
                                 RegisterOriginKind::Entry);
+          state.EntryCopies.erase(access.Unit->Global);
         } else {
           markEntryValueRead(store->getValueOperand(), state);
           writeRegister(state, access.Unit->Global,
                         fullRegisterMask(access.Unit->Global));
           RegisterOriginKind storedKind =
               registerOriginKindForStoredValue(store->getValueOperand(),
-                                               state);
+                                               state,
+                                               access.Unit->Global);
           setFullRegisterOrigin(state, access.Unit->Global, storedKind);
+          // 整寄存器拷贝入口值（源寄存器 != 目标寄存器）：值仍是透传的，
+          // 但目标寄存器被显式写过，调用点推断两边都要用这条事实。
+          if (origin && origin->Offset == 0 &&
+              origin->Base != access.Unit->Global) {
+            state.EntryCopies.insert(access.Unit->Global);
+          } else {
+            state.EntryCopies.erase(access.Unit->Global);
+          }
           if (storedKind == RegisterOriginKind::Local) {
             recordRegisterFloatWrite(
                 state, access.Unit->Global,
@@ -371,9 +398,12 @@ void Analyzer::transferInstruction(llvm::Instruction &inst, State &state) {
       if (partial) {
         auto unitIt = Units.find(partial->Global);
         if (unitIt != Units.end() && !isIgnored(unitIt->second, Options)) {
+          // 部分写之后寄存器不再是"另一个入口值的整寄存器拷贝"。
+          state.EntryCopies.erase(partial->Global);
           markEntryValueRead(partial->Value, state);
           RegisterOriginKind partialKind =
-              registerOriginKindForStoredValue(partial->Value, state);
+              registerOriginKindForStoredValue(partial->Value, state,
+                                               partial->Global);
           bool floatWrite = hasFloatWriteMetadata(*call);
           llvm::APInt writeMask = registerRangeMask(
               partial->Global, partial->BitOffset, partial->WriteWidth);

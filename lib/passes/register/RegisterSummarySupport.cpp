@@ -866,6 +866,14 @@ bool joinState(State &target, const State &source) {
       changed = true;
     }
   }
+  for (auto it = target.EntryCopies.begin(); it != target.EntryCopies.end();) {
+    if (source.EntryCopies.count(*it) == 0) {
+      it = target.EntryCopies.erase(it);
+      changed = true;
+    } else {
+      ++it;
+    }
+  }
   for (auto it = target.StackSlots.begin(); it != target.StackSlots.end();) {
     auto sourceIt = source.StackSlots.find(it->first);
     if (sourceIt == source.StackSlots.end() || sourceIt->second != it->second) {

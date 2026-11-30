@@ -143,3 +143,91 @@ build/bin/notdec-native-llvm /tmp/fix1.ll --register-read-audit
 
 - **风险**：极少数真实的“7+ 参转发包装函数”如果前 6 个参数完全原位透传、只额外压第 7 个栈参，会被保守判为 0 参。可通过 `hexx64.so` + `fortune` + `ctest` 验证是否存在误伤（检查 `unknown.calls` 和 `call_arg_rewrite_missing_binding` 是否增加）。
 - **不做什么**：不修改 i386 cdecl 栈参数推断；不把特定二进制（IDA）函数硬编码进内置原型表。
+
+---
+
+## 6. 实现记录（2026-11-30，按本规划落地）
+
+### 6.1 已实现内容
+
+1. **`localDefinitionPrefix` 重写**（`lib/passes/register/RegisterExternalShapes.cpp`）
+   - 前导透传段改为数 `ForwardedEntryLike` 槽（未触碰入口值 / 整寄存器入口值拷贝）。
+   - 新增 `copiesPrefix`：透传段内显式拷贝过的最右位置 + 1，作为实参个数下界。
+   - 栈槽拦截：透传段直接走到栈槽时（`slots[leadingEntry].Kind == Stack`），
+     栈槽按本地栈对象初始化处理，只返回 `copiesPrefix`（`FUN_fb2e0` 的
+     `mov QWORD PTR [rsp], 0` 不再把 RSI..R9 点亮）。
+   - 连续本地段之后的 "全部 local 已被消费" 分支返回 `copiesPrefix` 而不是
+     规划里的 `0`（若前面有显式拷贝，那些仍是实参；没有拷贝时就是 0，
+     与规划一致）。
+   - i386 cdecl（无寄存器槽）整段按栈槽数，行为不变。
+
+2. **跨寄存器入口拷贝按 LocalDefinition 记**（规划步骤 1b，`RegisterSummaryRewrite.cpp`）
+   - `registerOriginKindForStoredValue` 增加 `target` 参数：只有"原样入口值写回
+     同一个寄存器"才是 `Entry`；`mov rdi, rsi` 这类跨寄存器拷贝记 `Local`，
+     这样 `mov rdi,rsi; call f` 的 RDI 会计入实参（`FUN_2a8f60` 的
+     `get_func` 从 0 参修成 1 参）。
+
+3. **新增"显式拷贝"事实**（实现中发现的必要补充，规划未覆盖）
+   - 规划只做了 1b 时，`FUN_e13c0` 的 `call *0x10(%rax)` 从基线 4 参退化成 2 参：
+     `mov rdi,rsi / mov rsi,rdi` 交换后 RDI/RSI 变成 Local，打断了
+     `leadingEntry` 前导段，中间的透传实参 RDX 被当成入口残留截断。
+   - 因此 `State` 增加 `EntryCopies`（整寄存器入口值拷贝的目标寄存器集合，
+     `joinState` 取交集、调用/部分写/其它写一律清除），调用点证据增加
+     `ForwardedEntryLike` / `ExplicitCopy` 两个字段：
+     - `ForwardedEntryLike`：值仍全是入口值（未触碰或整寄存器拷贝），用于
+       前导透传段计数；
+     - `ExplicitCopy`：该槽是显式整寄存器拷贝，用于 `copiesPrefix`。
+   - 效果：`FUN_e13c0` 的间接调用恢复 4 参；`FUN_fb2e0`/`FUN_2a8f60` 仍是 1 参。
+
+### 6.2 单元测试（`tests/native_register_core_test.cpp`）
+
+- `testExternalStackInitDoesNotPullEntryRegisters`：6 个寄存器全未写 + 本地帧
+  `[rsp+0..0x18]` 清零 + 未知外部调用 → 0 参、无 R8/R9 读。
+- `testAllConsumedLocalsDropLeadingEntryArguments`：RDI/RSI 透传、RDX 本地写且
+  已被读 → 0 参（而不是 2 参）。
+- `testCrossRegisterEntryCopyCountsAsArgument`：`mov rdi,rsi; call f` → 1 参。
+- `testEntryCopiesKeepForwardedMiddleArgument`：交换 RDI/RSI、RDX 未触碰、
+  RCX 本地写 → 4 参（防止上面第 3 条的退化）。
+- `testEntryCopyBeforeStackInitKeepsSingleArgument`：
+  `mov rdi,rsi` + 本地栈清零 + 调用 → 1 参（不是 10 参）。
+
+`ctest -R "register_elimination|native_register_summary|native_spill"` 除
+`notdec.register_elimination.core` 里既有的
+`mixed call boundary unknown was not attributed to the call`（基线代码同样失败，
+与本改动无关）外全部通过；`notdec.native_llvm.realworld_fortune_x86_64/i386`
+通过。
+
+### 6.3 hexx64 快照 A/B（`/tmp/sfr-final.bc`，`register-elimination` + 下游）
+
+| 指标 | 基线 | 修复后 |
+|---|---:|---:|
+| 寄存器读总量（`--register-read-audit`） | 491 | **358** |
+| `local` / `boundary` | 331 / 131 | **226 / 113** |
+| R8 / R9 / RCX / RDX 读 | 75 / 64 / 44 / 53 | **22 / 12 / 27 / 37** |
+| `external` sink | 61 | **12** |
+| `notdec.unknown` | 18 | 18（不变） |
+| `poison_operand_instructions` | 0 | 0 |
+| `verify.ok` | true | true |
+
+关键函数：
+- `FUN_fb2e0`：从 `{i64,i64,i64}`、6 参、`get_func(10 参)`变成 `i64`、2 参、
+  `get_func(i64 %1)`；不再是任何寄存器的 `external_arg` 源头。
+- `FUN_2a9cf0`：返回值从 5 个寄存器字段变成 `i64`（不再有 R8/R9 返回槽）。
+- `FUN_2a8f60`：`call get_func()`（0 参）变成 `call get_func(i64 %1)`。
+- `FUN_51620`：`call [rax+0x50]` 从 10 参变成 1 参。
+- `FUN_a3d80`：`invoke_callbacks(0)` 变成 `invoke_callbacks(0, %arg1, &va_list)`，
+  与其汇编一致（`mov %edi,%esi; mov %rsp,%rdx; xor %edi,%edi`）。
+
+调用点实参变化（对齐后逐点比较）：增加集中在 `pack_dd`/`copy_tinfo_t`/
+`qvector_reserve`/`qsnprintf`/`_Rb_tree_*` 等真实需要更多实参的调用点；
+减少只有基线里被 R8/R9/R10/R11 透传链污染的 `FUN_fb2e0`/`FUN_fb420`/
+`FUN_2ac090`/`FUN_103120`/`FUN_103a20` 以及 `get_func` 的 10→1。
+
+### 6.4 未做/后续
+
+- 规划步骤 3（调用后仍被本函数读/取地址的栈槽不算栈参数）没有单独做：
+  当前栈槽只在"寄存器参数区被占满"时参与计数，`FUN_fb2e0` 类问题已消除；
+  变参函数（`FUN_a3d80` 等）的栈实参仍会跟着函数体里的帧写扩张，属既有机制，
+  留待后续单独处理。
+- `notdec.register_elimination.core` 的 `mixed call boundary` 失败是基线既有，
+  与本规划无关。

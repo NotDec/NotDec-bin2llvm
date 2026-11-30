@@ -48,13 +48,21 @@ std::optional<ValueOrigin> Analyzer::entryValueOrigin(llvm::Value *value,
 
 RegisterOriginKind
   Analyzer::registerOriginKindForStoredValue(llvm::Value *value,
-                                   const State &state) const {
-    // 只有"原样入口值"（Offset == 0）才是透传证据。入口值加常量偏移
-    // （例如 `add rdi, 8` 后写回 RDI）是本地计算出来的新值；把它记成 Entry
-    // 会让调用点推断的"前导 Entry 算实参"规则把后面的寄存器也拉成实参
-    // （hexx64 上 clear_tinfo_t 的 RSI 链就是一例）。
+                                   const State &state,
+                                   llvm::GlobalVariable *target) const {
+    // 只有"原样入口值"（Offset == 0）写回**同一个**寄存器才是透传证据。
+    // 入口值加常量偏移（例如 `add rdi, 8` 后写回 RDI）是本地计算出来的
+    // 新值；把它记成 Entry 会让调用点推断的"前导 Entry 算实参"规则把后面的
+    // 寄存器也拉成实参（hexx64 上 clear_tinfo_t 的 RSI 链就是一例）。
+    //
+    // 跨寄存器拷贝（`mov rdi, rsi`）同样不是"未触碰的原位透传"：目标寄存器
+    // 被这条指令显式赋了值，说明这段代码在为调用准备该寄存器。若仍记成
+    // Entry，`mov rdi, rsi; call f` 会被当成"RDI 从未被写"，整个前导
+    // 寄存器序列都是 Entry，localCount 为 0，参数会被全部丢掉（hexx64 的
+    // FUN_fb2e0 / FUN_2a8f60 调 get_func 就是这种形状）。因此跨寄存器拷贝
+    // 按 LocalDefinition 记。
     if (std::optional<ValueOrigin> origin = entryValueOrigin(value, state)) {
-      if (origin->Offset == 0) {
+      if (origin->Offset == 0 && origin->Base == target) {
         return RegisterOriginKind::Entry;
       }
     }
@@ -172,6 +180,7 @@ State Analyzer::exitStateWithSavedRegisters(const State &state) const {
       Cell cell = cellIn(adjusted, global);
       if (!cell.MayBeDefined.isZero() && hasSavedEntryRegister(state, global)) {
         restoreRegister(adjusted, global, fullRegisterMask(global));
+        adjusted.EntryCopies.erase(global);
       }
     }
     return adjusted;
@@ -250,8 +259,10 @@ void Analyzer::applyFunctionEffect(const FunctionEffect &effect, State &state) {
           !callee.MayBeEntry.isZero() && !callee.MayBeDefined.isZero();
       if (calleeWroteAll) {
         setFullRegisterOrigin(state, global, RegisterOriginKind::CallClobber);
+        state.EntryCopies.erase(global);
       } else if (calleeWroteSome) {
         setFullRegisterOrigin(state, global, RegisterOriginKind::Mixed);
+        state.EntryCopies.erase(global);
       }
     }
   }
@@ -301,6 +312,7 @@ void Analyzer::applyAbiCallClobbers(State &state) {
       writeRegister(state, global, clobberMask);
       setRegisterOrigin(state, global, clobberMask,
                         RegisterOriginKind::CallClobber);
+      state.EntryCopies.erase(global);
     }
   }
 

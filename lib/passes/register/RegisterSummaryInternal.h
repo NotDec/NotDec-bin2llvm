@@ -106,6 +106,12 @@ struct State {
   bool EndsInNoReturn = false;
   std::map<llvm::GlobalVariable *, Cell> Cells;
   std::map<llvm::GlobalVariable *, RegisterOriginBits> Origins;
+  // 调用点前"该寄存器的当前值是把另一个寄存器的入口值整寄存器拷贝过来"
+  // （`mov rdi, rsi`）。这类写已经按 LocalDefinition 记（显式准备目标
+  // 寄存器），但它同时保留了入口值的透传性质：调用点推断时它可以继续算
+  // "前导透传实参"，不能被当成 computed local 截断（否则
+  // `mov rdi,rsi; mov rsi,rdi; call *rax` 这种交换会丢掉中间的透传实参）。
+  std::set<llvm::GlobalVariable *> EntryCopies;
   // Narrow frame-local model for saved-register recognition.  It only tracks
   // fixed entry-SP offsets or notdec_stack.native alloca offsets, not arbitrary
   // memory.
@@ -437,9 +443,9 @@ public:
   std::optional<ValueOrigin> entryValueOrigin(llvm::Value *value,
                                               const State &state) const;
 
-  RegisterOriginKind
-  registerOriginKindForStoredValue(llvm::Value *value,
-                                   const State &state) const;
+  RegisterOriginKind registerOriginKindForStoredValue(
+      llvm::Value *value, const State &state,
+      llvm::GlobalVariable *target) const;
 
   void markEntryValueRead(llvm::Value *value, State &state) const;
 

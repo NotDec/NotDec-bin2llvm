@@ -202,21 +202,42 @@ bool isLikelyX86_64SysVAbi(const AbiFacts &abi) {
 
 unsigned localDefinitionPrefix(
     llvm::ArrayRef<NativeRegisterCallsiteSlotEvidence> slots) {
-  // 参数证据 = 调用点前槽被显式写（LocalDefinition），入口值透传
-  // （ForwardedEntry）在 local 之前算"有值"：wrapper 函数把自己收到的
-  // 参数（第一个参数通常是 handle）直接传下去时，该寄存器从未被写过，
-  // 只会留下 Entry 标记。local 之后的 entry 是入口残留不是参数，直接
-  // 截断（避免 local 之后夹 entry 再续 local 的过估）。没有任何 local
-  // 时按 0 处理。
+  // 参数证据由两类槽组成：
+  //   - 透传槽（ForwardedEntryLike）：未触碰的入口值，或整寄存器入口值拷贝
+  //     （`mov rdi, rsi`；这类写的 Origin 已经按 LocalDefinition 记——目标
+  //     寄存器被显式写过——但值仍然是透传值）；
+  //   - 本地定义槽（LocalDefinition）：调用点前显式写出的计算值。
+  //
+  // 计数规则（2026-11-30 修订）：
+  //   1. 前导透传段：从 0 开始连续的 ForwardedEntryLike 槽。wrapper 把入口
+  //      参数原位传下去时这些寄存器不会留下 Local 标记。段内显式拷贝过的
+  //      位置给出实参个数的下界 copiesPrefix：`mov rdi, rsi; call f` 里 RDI
+  //      是实参，后面未触碰的 RSI..R9 不是。
+  //   2. 连续本地段：透传段之后连续的 LocalDefinition 槽（包含拷贝写）。
+  //      尾部已被本函数读过的 local 只是给别的用途准备的临时值，不计。
+  //   3. 栈槽：寄存器参数区没被占满时，第一个 Local 栈槽说明 [rsp+0..] 是
+  //      本地栈对象初始化（FUN_fb2e0 的 `mov QWORD PTR [rsp], 0`），不能借
+  //      它把前面几个未写的寄存器槽反向点亮成实参；此时只保留 copiesPrefix。
+  //      i386 cdecl 没有寄存器输入槽，整段按栈槽数。
   unsigned leadingEntry = 0;
   for (const NativeRegisterCallsiteSlotEvidence &slot : slots) {
     if (slot.Index != leadingEntry) {
       break;
     }
-    if (slot.Origin != NativeRegisterCallsiteValueOrigin::ForwardedEntry) {
+    if (!slot.ForwardedEntryLike) {
       break;
     }
     ++leadingEntry;
+  }
+  unsigned copiesPrefix = 0;
+  for (unsigned index = 0; index < leadingEntry; ++index) {
+    if (slots[index].ExplicitCopy) {
+      copiesPrefix = index + 1;
+    }
+  }
+  if (leadingEntry > 0 && leadingEntry < slots.size() &&
+      slots[leadingEntry].Kind == NativeRegisterCallInputSlotKind::Stack) {
+    return copiesPrefix;
   }
   unsigned localCount = 0;
   unsigned trailingConsumed = 0;
@@ -231,9 +252,11 @@ unsigned localDefinitionPrefix(
     // `mov %r8,%rdx` 填 prefix，此时 R8 和 RDX 都是实参。
     trailingConsumed = slot.ConsumedLocal ? trailingConsumed + 1 : 0;
   }
-  // 纯 entry（没有任何 local）是"入口寄存器没被用过"，不是参数证据。
-  if (localCount == 0) {
-    return 0;
+  // 纯透传（没有任何本地写）时，只有显式拷贝过的寄存器才是实参证据；
+  // 连续本地段全部已被本函数读过时同理——这些写只是给别的用途准备的
+  // 临时值，不能仅凭它们把前面的透传段保留成实参。
+  if (localCount == 0 || localCount == trailingConsumed) {
+    return copiesPrefix;
   }
   return leadingEntry + localCount - trailingConsumed;
 }
