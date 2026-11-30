@@ -282,3 +282,77 @@ i8, ...)`（**内部 vararg callee**）仍然引用它。根因在
 `vararg_fixed:` 这条 sink（`initializeSinkSet` 里），把内部 vararg callee 的
 固定实参也当根。顺带给 `materializeMissingOperands` 的 fatal error 加了函数名/
 形参号/使用指令的打印，下次能直接定位。
+
+---
+
+## 7. 追加：中段位段只留寄存器读（2026-11-30 下午）
+
+§6 里把「拷贝拆段」判为负优化时，取舍建立在"unknown 不能恶化"这条口径上。事后
+把根因拆开看，真正不对的地方不是拆段，而是**中段位段被物化成了接口**。这一节
+按"语义优先"重做了三件事，默认配置改成 A + B + C，拷贝拆段常驻开启。
+
+### 7.1 先把"残留"定位清楚
+
+`FUN_12c5a0` 这个新出现的 `R8[8:32)` 源头，最终 IR 里**一条 `@R8`/`@R14` 读都
+没有**——死段确实被寄存器消除吃掉了（函数体是按位区间 SSA 重建的）。留下的
+不是指令，而是它**制造的 Demand 进了签名**：qfree 的返回 shape 从
+`{RAX[0:64) RCX[8:32) RDX[8:32)}` 长成 5 个字段，多出 `R8[8:32)`、`R9[8:32)`
+两个中段槽；调用点凑不出那几位，就落成 `range_return_rewrite_missing_value`
+（10 条 `notdec.unknown`）。
+
+根因是**中段位段的处理在形参侧和返回侧不一致**：形参侧拒绝中段
+（`Arch2.md` §10.1 第 2 条，因为会逼所有调用点凑位），返回侧却接受中段。
+而拷贝拆段做的事，恰好是把"可物化的前缀读 `i32@0`"改写成"不可物化的中段读
+`i24@8`"。
+
+### 7.2 A：`range_return_rewrite_missing_value` 的回退改成寄存器读
+
+[FunctionBuilderSignature.cpp](../../lib/passes/register/FunctionBuilderSignature.cpp)
+里"返回槽声称带这几位、但取不出来"的分支原来落 `notdec.unknown`（丢掉寄存器/
+位段/位置三条信息），现在落该位区间的 `notdec.partial_read`，并保留
+`call_value` 元数据指向该调用点。新增计数
+`range_return_register_read_fallbacks`。这条是"接口值 > 寄存器读 > unknown"
+准则在返回槽重写里的落地点。
+
+### 7.3 B：拷贝拆段只在"目标高段没人读"时拆，并常驻开启
+
+[NativeRegisterPreSummaryPeephole.cpp](../../lib/passes/register/NativeRegisterPreSummaryPeephole.cpp)
+的 `splitNarrowWriteWideCopy` 增加判据：**目标寄存器的高段 `[k,W)` 在本函数内
+没有任何读者**（整宽 load 或重叠 `partial_read`）才拆；有读者说明高段是真需求，
+拆开只是把前缀读换成中段读。新增计数
+`narrow_copy_high_seg_read_skipped`。原来的 `NOTDEC_ENABLE_COPY_SPLIT` 开关
+去掉，默认开启。
+
+hexx64：49 个候选里 **40 个被挡掉**，只剩 9 个真正"高段是死的"站点——这就是
+"8~32 位为什么之前消不掉"的直接答案：那 40 处的高段本来就有人读。
+
+### 7.4 C：返回槽起点必须在 bit 0（默认模式）
+
+[RegisterSignatureSlots.cpp](../../lib/passes/register/RegisterSignatureSlots.cpp)
+的 `shapeForInternalFunction` 里，返回 mask 起点不在 bit 0 就不建返回槽，与
+形参侧同一条判据（`allowMidRegisterParams`）。中段位段留在调用点当寄存器读
+（`call_effect_read`），不落 unknown。
+
+**sound 模式例外**：`sound = true` 时中段返回槽照建（与 §10.2 的"中段位段也
+建形参"一致）。单测 `testNarrowReturnSlotKeepsRangeCoordinates`（窄 `i24@8`
+返回槽的相对坐标不能被二次移位）改成 sound 模式运行。
+
+试过但**不采纳**的做法：把中段 mask 沿 `MayBeDefined` 向下**扩到 bit 0** 再建槽。
+它会让 callee 多背一段没人要的低位（hexx64 上 +10 条 RDX 读，`ret` 处补读），
+和"只有起点在 0 才建槽"是相反方向。
+
+### 7.5 实测（同一 stage 输入 `sfr-final.bc`，A/B 同下游）
+
+| 指标 | 基线 | 本次（A+B+C） |
+|---|---:|---:|
+| 最终寄存器读 | 496 | **487** |
+| `notdec.unknown` | 19 | **18**（`range_return_rewrite_missing_value` 一类归零） |
+| `R8[8:32)`/`RDX[8:32)` 等**中段返回槽** | 22 | **0** |
+| 返回字段总数 | 4 855 | 4 833 |
+| `RDX` 单元读 | 61 | **51** |
+| `post_call` / `range_entry` | 160 / 151 | **153 / 147** |
+| 拷贝拆段站点 | 0（关） | **9**（挡掉 40） |
+| `range_return_register_read_fallbacks` | — | 0 |
+
+对照：同一份代码只把中段返回槽"扩到 bit 0"时是 506 读 / 18 unknown，多要的
+10 条读全在 RDX —— 这就是"扩"和"拒绝"的方向差异。

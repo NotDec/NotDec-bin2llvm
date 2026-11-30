@@ -1458,6 +1458,40 @@ void forwardSameBlockConstantPartialReads(
 // - 两者都是可拆的通用整数寄存器。
 //
 // 新读插在原读的位置、新写插在原写的位置：中间即使有对 @SRC 的写也不会读错值。
+// 函数内这个寄存器全局"被读到"的位：整宽 load 读全部，`partial_read` 读它那一段。
+// 只用来回答"拆段之后目标寄存器的高段还有没有人读"。
+llvm::APInt registerReadBitsInFunction(llvm::Function &function,
+                                       llvm::GlobalVariable *global) {
+  auto *type = llvm::dyn_cast<llvm::IntegerType>(global->getValueType());
+  if (type == nullptr || type->getBitWidth() == 0) {
+    return llvm::APInt();
+  }
+  llvm::APInt bits(type->getBitWidth(), 0);
+  for (llvm::Instruction &inst : llvm::instructions(function)) {
+    if (auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst)) {
+      if (peepholeRegisterGlobal(load->getPointerOperand()) == global &&
+          load->getType() == global->getValueType()) {
+        bits.setAllBits();
+      }
+      continue;
+    }
+    auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+    if (call == nullptr) {
+      continue;
+    }
+    std::optional<NativeRegisterPartialReadInfo> read =
+        parseNativeRegisterPartialRead(*call);
+    if (!read || read->Global != global) {
+      continue;
+    }
+    if (read->BitOffset + read->ReadWidth <= bits.getBitWidth()) {
+      bits.setBits(static_cast<unsigned>(read->BitOffset),
+                   static_cast<unsigned>(read->BitOffset + read->ReadWidth));
+    }
+  }
+  return bits;
+}
+
 uint64_t splitNarrowWriteWideCopy(llvm::Module &module,
                                   NativeRegisterPreSummaryPeepholeSummary &summary) {
   struct CopySite {
@@ -1518,6 +1552,17 @@ uint64_t splitNarrowWriteWideCopy(llvm::Module &module,
             !isSplittableRegisterGlobal(writeInfo->Global) ||
             writeInfo->Global == read->Global) {
           continue;
+        }
+        // 只在"目标寄存器的高段 [k,W) 没有任何读者"时才拆：有读者说明高段是真需求，
+        // 拆开等于把一次前缀读换成一次中段读，而中段位段没有合法的接口通道。
+        llvm::APInt dstReads =
+            registerReadBitsInFunction(function, writeInfo->Global);
+        if (dstReads.getBitWidth() != 0) {
+          llvm::APInt highSegment = dstReads.extractBits(width - prefix, prefix);
+          if (!highSegment.isZero()) {
+            ++summary.NarrowCopyHighSegmentReadSkipped;
+            continue;
+          }
         }
         CopySite site;
         site.Read = call;
@@ -1702,15 +1747,9 @@ runNativeRegisterPreSummaryPeephole(llvm::Module &module,
   // 拆段之后 `%rax_hi = partial_read(@RAX, 8)` 才露出来；同块常量前递把它折成
   // 常量，`and i24 0, %rcx_hi` 才能在进 Summary 之前消失。
   forwardSameBlockConstantPartialReads(module, summary);
-  // 8 位前缀写之后的 32 位纯拷贝（`setne cl; mov ebx, ecx`）：拆段后只有被读的
-  // 那一段活下来。**默认不开**：hexx64 实测它把最终寄存器读从 494 压到 484、
-  // R8 的 10 条读消掉，但代价是把高 24 位从"保留入口值"变成显式定义，
-  // R8 的活跃性图从 139 个节点涨到 446、新增一个 reach=361 的中段源头，还多
-  // 出 10 条 `qfree:R8` 的 notdec.unknown（19 → 29）。按"unknown 不能恶化"
-  // 的口径这是负优化，等中段位段（Arch2.md §10.3）收口后再开。
-  if (::getenv("NOTDEC_ENABLE_COPY_SPLIT") != nullptr) {
-    (void)splitNarrowWriteWideCopy(module, summary);
-  }
+  // 8 位前缀写之后的 32 位纯拷贝（`setne cl; mov ebx, ecx`）：只在目标寄存器的高段
+  // 没有任何读者时拆（判据见 splitNarrowWriteWideCopy），拆出来的高段一定是死的。
+  (void)splitNarrowWriteWideCopy(module, summary);
   return summary;
 }
 
@@ -1739,7 +1778,9 @@ void printNativeRegisterPreSummaryPeepholeSummary(
      << " constant_partial_read_forwards="
      << summary.ConstantPartialReadForwards
      << " constant_bitwise_folds=" << summary.ConstantBinaryOpsFolded
-     << " narrow_copy_sites=" << summary.NarrowCopySites << '\n';
+     << " narrow_copy_sites=" << summary.NarrowCopySites
+     << " narrow_copy_high_seg_read_skipped="
+     << summary.NarrowCopyHighSegmentReadSkipped << '\n';
 }
 
 } // namespace notdec::bin2llvm

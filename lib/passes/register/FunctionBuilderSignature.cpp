@@ -1292,11 +1292,36 @@ llvm::Value *FunctionBuilder::callRangeValue(llvm::CallBase &call,
           return value;
         }
       }
-      llvm::Value *value = unknownValueAt(builder, rangeType(range),
-                                          unit->Name + ".range_return_unknown");
-      attachUnknownValueMetadata(value, "range_return_rewrite_missing_value",
-                                 Function.getName(), calleeNameForWarning(call),
-                                 unit->Name, "return");
+      // 返回槽声称带这几位、但这里取不出来：按"接口值 > 寄存器读 > notdec.unknown"
+      // 退化成该位区间的寄存器读，保留寄存器/位段/位置三条信息，而不是丢掉它们。
+      llvm::Module *module = Function.getParent();
+      auto *globalType =
+          llvm::dyn_cast<llvm::IntegerType>(unit->Global->getValueType());
+      llvm::Function *readHelper = nullptr;
+      if (module != nullptr && globalType != nullptr &&
+          globalType->getBitWidth() != 0) {
+        readHelper = getOrInsertNativeRegisterPartialRead(
+            *module, unit->Global->getType(), rangeType(range),
+            globalType->getBitWidth(), range.BitWidth);
+      }
+      llvm::Value *value = nullptr;
+      if (readHelper != nullptr) {
+        llvm::Value *offset =
+            llvm::ConstantInt::get(llvm::Type::getInt64Ty(Function.getContext()),
+                                   range.BitOffset);
+        llvm::CallInst *read = builder.CreateCall(readHelper, {unit->Global, offset});
+        read->setMetadata("notdec.register.summary_ssa.call_value",
+                          callRangeValueNode(range, &call));
+        value = read;
+        ++Summary.RangeReturnRegisterReadFallbacks;
+      } else {
+        value = unknownValueAt(builder, rangeType(range),
+                               unit->Name + ".range_return_unknown");
+        attachUnknownValueMetadata(value, "range_return_rewrite_missing_value",
+                                   Function.getName(),
+                                   calleeNameForWarning(call), unit->Name,
+                                   "return");
+      }
       CallRangeValues.emplace(key, value);
       return value;
     }

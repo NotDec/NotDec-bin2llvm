@@ -656,6 +656,15 @@ SignatureShape shapeForInternalFunction(
       if (returnMask.getBitWidth() != 0 && returnMask.isZero()) {
         continue;
       }
+      // 返回槽的起点必须在 bit 0，和入口参数用同一条判据：ABI 返回通道永远从
+      // bit 0 开始，中段 mask 的"返回槽"实际上是在裁剪一个更宽的定义，调用点
+      // 没有东西可填（只能落成 range_return_rewrite_missing_value）。这种位段
+      // 留在调用点当寄存器读：值优先级是 接口值 > 寄存器读 > notdec.unknown。
+      // sound 模式例外：中段返回槽照建，与中段形参一致（Arch2.md §10.2）。
+      if (!allowMidRegisterParams && returnMask.getBitWidth() != 0 &&
+          !returnMask.isZero() && returnMask.countr_zero() != 0) {
+        continue;
+      }
       if (const AbiFacts::RegisterSlot *slot =
               floatAbiOutputSlotForUnit(abi, unit->Name)) {
         if (std::optional<NativeSignatureSlot> floatSlot =

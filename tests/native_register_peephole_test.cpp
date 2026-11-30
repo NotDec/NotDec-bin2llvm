@@ -384,7 +384,12 @@ bool testNarrowReturnSlotKeepsRangeCoordinates() {
     builder.CreateRetVoid();
   }
 
-  auto summary = notdec::bin2llvm::runNativeRegisterElimination(module);
+  // 中段返回槽只在 sound 模式里建：默认模式要求返回槽起点在 bit 0（与形参同一
+  // 条判据），中段位段留在调用点当寄存器读。这个用例验证的是 sound 模式下
+  // 窄 range 槽的相对坐标不被二次移位。
+  notdec::bin2llvm::NativeRegisterEliminationOptions options;
+  options.Sound = true;
+  auto summary = notdec::bin2llvm::runNativeRegisterElimination(module, options);
   (void)summary;
   if (::getenv("NOTDEC_DUMP_TEST_IR") != nullptr) {
     module.print(llvm::errs(), nullptr);
@@ -1763,11 +1768,7 @@ bool testNarrowWriteWideCopySplitsIntoHalves() {
                           llvm::GlobalValue::ExternalLinkage, nullptr, "sink8"));
   builder.CreateRetVoid();
 
-  // 这个 phase 默认关（见 runNativeRegisterPreSummaryPeephole 里的说明：
-  // 它会把中段位段从"保留入口值"变成显式定义），测试里显式打开。
-  ::setenv("NOTDEC_ENABLE_COPY_SPLIT", "1", 1);
   auto peephole = notdec::bin2llvm::runNativeRegisterPreSummaryPeephole(module);
-  ::unsetenv("NOTDEC_ENABLE_COPY_SPLIT");
   return expect(peephole.NarrowCopySites == 1,
                 "expected one narrow-write wide-copy split") &&
          expect(countPartialReadCalls(*function, rcx, 0, 8) == 1,

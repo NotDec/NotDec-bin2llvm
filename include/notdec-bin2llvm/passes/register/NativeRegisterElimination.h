@@ -94,6 +94,9 @@ struct NativeRegisterEliminationFunctionSummary {
   // 调用点补的"ABI 未定义位"值（!notdec.abi_undefined）。和 unknown 分开计，
   // 它们不是建模缺口，而是二进制里本来就没有约定的位。
   uint64_t AbiUndefinedReturnValues = 0;
+  // 返回槽声称带某几位、但重写时取不出来，退化成"该寄存器该位区间的寄存器读"的
+  // 次数（值优先级：接口值 > 寄存器读 > unknown，见 logs/20261129-10）。
+  uint64_t RangeReturnRegisterReadFallbacks = 0;
   uint64_t CallArgStoresMarked = 0;
   uint64_t CallsRewritten = 0;
   uint64_t FunctionsRewritten = 0;
@@ -148,6 +151,7 @@ struct NativeRegisterEliminationSummary {
   // 调用点补的"ABI 未定义位"值（!notdec.abi_undefined）。和 unknown 分开计，
   // 它们不是建模缺口，而是二进制里本来就没有约定的位。
   uint64_t AbiUndefinedReturnValues = 0;
+  uint64_t RangeReturnRegisterReadFallbacks = 0;
   uint64_t CallArgStoresMarked = 0;
   uint64_t CallsRewritten = 0;
   uint64_t FunctionsRewritten = 0;

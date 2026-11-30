@@ -51,6 +51,8 @@ struct NativeRegisterPreSummaryPeepholeSummary {
   // [0,k) / [k,W) 拆段（`.cpp` 的 splitNarrowWriteWideCopy）。
   uint64_t NarrowCopyCandidates = 0;
   uint64_t NarrowCopySites = 0;
+  // 目标寄存器高段有读者、因而不拆的次数（拆了只会把前缀需求变成中段需求）。
+  uint64_t NarrowCopyHighSegmentReadSkipped = 0;
   // 同块 `store <常量>, @REG` → `load @REG` 前递（`.cpp` 的 constant store
   // forwarding 一段）。提升器把 `repz cmpsb` 展开成
   // `store N, @RCX; %v = load @RCX; icmp eq %v, 0; br 出口/循环`，N>0 时出口

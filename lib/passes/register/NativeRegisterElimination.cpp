@@ -536,6 +536,8 @@ void printNativeRegisterEliminationSummary(
      << " clobber_placeholders_resolved="
      << summary.ClobberPlaceholdersResolved
      << " abi_undefined_returns=" << summary.AbiUndefinedReturnValues
+     << " range_return_register_read_fallbacks="
+     << summary.RangeReturnRegisterReadFallbacks
      << " call_arg_stores_marked=" << summary.CallArgStoresMarked
      << " calls_rewritten=" << summary.CallsRewritten
      << " functions_rewritten=" << summary.FunctionsRewritten
