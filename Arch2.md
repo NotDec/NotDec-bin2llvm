@@ -161,6 +161,21 @@ x86 指令大量只读写寄存器的一部分（写 `EAX` 清零 `RAX` 高 32 �
   - **DF 标志**：ABI 规定函数入口与调用返回后 `DF` 恒为 0。值侧在边界直接定为常量 0，活跃性侧跳过 `DF` 不记录Demand（`isAbiBoundaryZeroRegister`），避免 `repz cmpsb`/`movs*` 等循环在调用图上扩散无意义的活跃性链。
   - **x87（`ST0`/`ST1` 窗口）**：p-code 提升层将 `ST0`/`ST1` 建模为 80 位寄存器全局并直接展开窗口内运算，深层栈 `ST2`..`ST7` 留在库内（仅保留 push/pop/peek/poke 四个衔接 intrinsic）。由此 `ST0`（SysV `long double` 返回）直接复用与 `RAX`/`XMM0` 相同的静态分析、活跃性传播与签名路径。
 
+其中第二遍自顶向下分析的步骤如下：
+
+```
+runBottomUp()                          // ① effect 自底向上定点
+computeUsedInputs()                    // ② 可观察性（目前只做诊断，见下）
+UseDemandedBitsLayer = true
+runTopDownLiveness()                   // ③ 第一遍活跃性：值层
+applyPartialWidthNarrowing()           // ④ 把宽度写回 IR（+ 02 删死写）
+if (changed) runBottomUp()             // ⑤ IR 变了，重跑 effect
+UseDemandedBitsLayer = false
+runTopDownLiveness()                   // ⑥ 第二遍活跃性：寄存器层
+computeLivenessOrigins() + 报告         // ⑦
+attachMetadata(); buildPublicSummary() // ⑧
+```
+
 ## 7. 当前完整流程
 
 ```text
@@ -235,6 +250,7 @@ struct 撑大，aggregate 整块转发让使用闭包把接口图连成大分量
 
 ### 10.1 默认模式（`sound=false`）
 
+1. 参数和返回槽都必须从bit0开始。如果只有8-32bit这种需求，保留作为寄存器读，而不是构建为参数或者返回值。
 1. **返回槽按活跃性建**：只建 `LiveOut ∩ MayBeDefined`；`MayBeDefined=0` 的位由 caller
    保留 pre-call 值，不建返回槽。混合位（`MayBeDefined=1 && MayBeEntry=1`）的入口值由
    `ReturnEntryMask = LiveOut ∩ MayBeEntry ∩ MayBeDefined` 并进入口形参。
@@ -278,16 +294,4 @@ R9 的活跃性图从默认模式的 `nodes=1245 sources=10 pass_through=1000` �
 `nodes=3904 sources=3020 pass_through=68`：透传链被显式形参"摊开"，代价是接口和 IR。
 
 结论：sound 模式是接口规模的**上界参考**，不是更好的产物；默认模式的启发式正是把它
-收回来的部分。两者共用同一套事实/活跃性框架，差异只在"物化规则"。
-
-### 10.3 已知问题与下一步（默认模式的 blast radius）
-
-- **传播大于物化**：中段位段被形状侧拒绝建形参，但 `applyCallLiveness` 仍把它当作
-  callee 的入口需要传播给调用点，一个中段读会沿调用图放大整条链（hexx64 的 R9[8:32]）。
-- 试过在 `applyCallLiveness` 里同步拒绝（`AllowMidRegisterParams=false` 时跳过
-  `countr_zero != 0` 的 `entryNeeds`）：本地寄存器读 2,407 → 2,289（-118），但调用点的
-  返回侧载体随之收窄，`call_effect_mixed` unknown 23 → 98。按"接口值 > 寄存器读 >
-  unknown"这是负优化，已回退。
-- 正确方向：把 **`MayUseEntry`（入口侧需要）** 与 **`ReturnEntryMask`（返回侧载体）**
-  两条传播拆开——只掐"callee 自己要读入口值"那一半，保留"caller 还要用返回槽"那一半；
-  同时让 `LivenessOriginReports` 按这两类分别归因（现在都记成 `local_read`）。
+收回来的部分。两者共用同一套事实/活跃性框架。

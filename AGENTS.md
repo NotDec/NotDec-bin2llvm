@@ -8,7 +8,7 @@
 
 在做核心算法的问题分析和改动前，必须认真阅读Arch2.md，结合代码深入理解架构。
 
-如果提及要使用第二个worktree并行开发时，第二个worktree在 /sn640/NotDec-bin2llvm2，使用前需要让它追上main分支的最新commit的状态，再进行开发。
+如果提及要使用第二个worktree并行开发时，第二个worktree在 /sn640/NotDec-bin2llvm2，使用前需要让它追上main分支的最新commit的状态，再进行开发。当前/sn640/NotDec/external/NotDec-bin2llvm 也被称为主worktree。
 
 ### 术语
 
@@ -27,7 +27,7 @@
 - IR 用 `/sn640/NotDec/llvm-22.1.0.obj` 下的 LLVM 22 工具验证，不能用系统 `llvm-as` 或 `opt`。
 - 仓库目标是为真实二进制生成语义正确的 LLVM IR。能被 `llvm-as` 接受只是底线，真正正确与否需要手动检查IR语义是否与二进制对应的原始源码是否一致。
 - Bench2是一个专门用来实验的文件夹。数据和产物位于 `/sn640/NotDec-Exp/Bench2`：`rootfs/`、`manifest/benchmark-targets.tsv`、`manifest/benchmark-needed.tsv`、`bin2llvm-ir/`。
-- 需要对照 Ghidra的逻辑 时直接读 `/sn640/ghidra`。
+- 提到需要参考 Ghidra的逻辑时，Ghidra源码在`/sn640/ghidra`。没有提及时不要参考。
 
 ## 模式匹配类 pass 的设计理念
 
@@ -42,7 +42,6 @@
 - 代码在 `include/notdec-bin2llvm/passes/register/`、`lib/passes/register/`
 - `NativeRegisterSummary` 与 `NativeRegisterElimination` 负责寄存器 SSA、寄存器消除和 native 函数签名重写。
 - `notdec-native-llvm` 默认且唯一使用该路；Pass 顺序与参数统一通过 `--config <pipeline.json>` 控制（`--print-config` 导出默认配置、`--list-stages` 查 stage/参数），不再提供逐 pass 的 CLI 开关。
-- 新的寄存器消除、call/internal signature rewrite 都基于 summary 结果，不依赖 Ghidra `notdec.prototype.*` metadata。相关 plan/记录在 `logs/20260616-01-native-prototype-recovery-stage2/`。
 
 **寄存器值的表示准则（硬性，2026-09-28 定）**
 
@@ -61,5 +60,3 @@
 
 背景、例子和演进见 `Arch2.md` 第 13 节；收口计划见
 `logs/20260927-02-native-register-value-source-plan.md`。
-
-
