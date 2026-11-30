@@ -2061,6 +2061,133 @@ bool testLivenessOriginSiteAttribution() {
                 "expected full 64-bit contributed mask");
 }
 
+bool testLivenessOriginDeadWriteAttribution() {
+  llvm::LLVMContext context;
+  llvm::Module module("liveness-origin-dead-write", context);
+  attachTestAbi(module);
+  llvm::GlobalVariable *r8 = createRegisterGlobal(module, "R8");
+  llvm::GlobalVariable *r10 = createRegisterGlobal(module, "R10");
+  auto *voidFnTy = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+  auto *i24Ty = llvm::Type::getIntNTy(context, 24);
+  auto *i64Ty = llvm::Type::getInt64Ty(context);
+  auto *ptrTy = llvm::PointerType::getUnqual(context);
+  auto *prFn = llvm::Function::Create(
+      llvm::FunctionType::get(i24Ty, {ptrTy, i64Ty}, false),
+      llvm::GlobalValue::ExternalLinkage, "notdec.partial_read.i64.i24",
+      module);
+  auto *pwFn = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context),
+                              {ptrTy, i24Ty, i64Ty}, false),
+      llvm::GlobalValue::ExternalLinkage, "notdec.partial_write.i64.i24",
+      module);
+
+  llvm::Function *clobberer = llvm::Function::Create(
+      voidFnTy, llvm::GlobalValue::InternalLinkage, "clobberer", module);
+  {
+    llvm::IRBuilder<> b(llvm::BasicBlock::Create(context, "entry", clobberer));
+    storeRegister(b, r10, 7, "R10");
+    b.CreateRetVoid();
+  }
+
+  // reader reads R10[8:32) and R8[8:32), ANDs them, and writes to dead R8[8:32).
+  llvm::Function *reader = llvm::Function::Create(
+      voidFnTy, llvm::GlobalValue::InternalLinkage, "reader", module);
+  {
+    llvm::IRBuilder<> b(llvm::BasicBlock::Create(context, "entry", reader));
+    llvm::Value *r10Hi = b.CreateCall(prFn, {r10, b.getInt64(8)});
+    llvm::Value *r8Hi = b.CreateCall(prFn, {r8, b.getInt64(8)});
+    llvm::Value *andHi = b.CreateAnd(r8Hi, r10Hi);
+    b.CreateCall(pwFn, {r8, andHi, b.getInt64(8)});
+    b.CreateRetVoid();
+  }
+
+  llvm::Function *caller = llvm::Function::Create(
+      voidFnTy, llvm::GlobalValue::ExternalLinkage, "caller", module);
+  {
+    llvm::IRBuilder<> b(llvm::BasicBlock::Create(context, "entry", caller));
+    b.CreateCall(clobberer);
+    b.CreateCall(reader);
+    b.CreateRetVoid();
+  }
+
+  notdec::bin2llvm::NativeRegisterSummary summary =
+      notdec::bin2llvm::runNativeRegisterSummary(module);
+  const auto *r10Report = livenessOriginReport(summary, "R10");
+  if (!expect(r10Report != nullptr, "missing R10 report in dead-write test")) {
+    return false;
+  }
+  if (!expect(r10Report->Sources.size() == 1 &&
+                  r10Report->Sources[0].FunctionName == "reader",
+              "expected reader to be the only R10 source")) {
+    return false;
+  }
+  const auto &src = r10Report->Sources[0];
+  if (!expect(src.DeadWriteOnly,
+              "expected reader R10 source to be flagged DeadWriteOnly")) {
+    return false;
+  }
+  if (!expect(src.Sites.size() == 1, "expected 1 site in dead-write test")) {
+    return false;
+  }
+  const auto &site = src.Sites[0];
+  return expect(site.FeedsDeadWriteOnly, "expected site FeedsDeadWriteOnly") &&
+         expect(site.SubKind == "dead_write",
+                "expected site SubKind dead_write") &&
+         expect(site.Detail.find("dead@R8[8:32)") != std::string::npos,
+                "expected dead@R8[8:32) in site detail");
+}
+
+bool testLivenessOriginEntryOnlyAnomalousRegister() {
+  llvm::LLVMContext context;
+  llvm::Module module("liveness-origin-entry-only", context);
+  attachTestAbi(module);
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  llvm::GlobalVariable *r11 = createRegisterGlobal(module, "R11");
+  auto *voidFnTy = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+
+  // No clobberer at all: R11 never creates a LiveOut edge, only an entry-only
+  // MayUseEntry propagation chain leaf -> mid -> top.
+  llvm::Function *leaf = llvm::Function::Create(
+      voidFnTy, llvm::GlobalValue::InternalLinkage, "leaf", module);
+  {
+    llvm::IRBuilder<> b(llvm::BasicBlock::Create(context, "entry", leaf));
+    llvm::Value *v = loadRegister(b, r11, "R11", "r11_in");
+    storeRegisterValue(b, rax, v, "RAX");
+    b.CreateRetVoid();
+  }
+
+  llvm::Function *mid = llvm::Function::Create(
+      voidFnTy, llvm::GlobalValue::InternalLinkage, "mid", module);
+  {
+    llvm::IRBuilder<> b(llvm::BasicBlock::Create(context, "entry", mid));
+    b.CreateCall(leaf);
+    b.CreateRetVoid();
+  }
+
+  llvm::Function *top = llvm::Function::Create(
+      voidFnTy, llvm::GlobalValue::ExternalLinkage, "top", module);
+  {
+    llvm::IRBuilder<> b(llvm::BasicBlock::Create(context, "entry", top));
+    b.CreateCall(mid);
+    b.CreateRetVoid();
+  }
+
+  notdec::bin2llvm::NativeRegisterSummary summary =
+      notdec::bin2llvm::runNativeRegisterSummary(module);
+  const auto *r11Report = livenessOriginReport(summary, "R11");
+  if (!expect(r11Report != nullptr, "missing entry-only R11 report")) {
+    return false;
+  }
+  return expect(r11Report->EntryOnly, "expected R11 report to be EntryOnly") &&
+         expect(r11Report->Sources.size() == 1 &&
+                    r11Report->Sources[0].FunctionName == "leaf",
+                "expected leaf to be the only R11 entry-only source") &&
+         expect(r11Report->PassThrough == 1,
+                "expected mid to be pass_through in entry-only R11 chain") &&
+         expect(r11Report->UnexplainedSources.empty(),
+                "expected no unexplained sources in entry-only R11 chain");
+}
+
 int main() {
   bool ok = true;
   ok &= testKilledReadDoesNotBecomeInput();
@@ -2094,6 +2221,8 @@ int main() {
   ok &= testLivenessOriginExternalArgSource();
   ok &= testLivenessOriginSelfRecursionEntryRead();
   ok &= testLivenessOriginSiteAttribution();
+  ok &= testLivenessOriginDeadWriteAttribution();
+  ok &= testLivenessOriginEntryOnlyAnomalousRegister();
   ok &= testSelfRecursionPreservesUntouchedRegister();
   ok &= testMutualRecursionStillFindsRealWrite();
   return ok ? EXIT_SUCCESS : EXIT_FAILURE;

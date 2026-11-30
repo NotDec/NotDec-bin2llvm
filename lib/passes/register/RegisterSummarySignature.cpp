@@ -221,6 +221,7 @@ void Analyzer::applyCallLiveness(
           llvm::APInt returnEntry =
               calleeCell.MayBeEntry & calleeCell.MayBeDefined & liveOutMask & liveMask;
           if (maskNonZero(returnEntry)) {
+            ReturnEntryLivenessEdges[unit.Name][callee].insert(call.getFunction());
             entryNeeds = entryNeeds.getBitWidth() == 0
                              ? returnEntry
                              : entryNeeds | returnEntry;
@@ -804,13 +805,101 @@ bool isStackLikePointer(const llvm::Value *ptr, unsigned depth = 0) {
   return false;
 }
 
-std::string describeReadConsumer(const llvm::Instruction &readInst,
-                                 std::string &subKindOut) {
+bool isPureValueForwardingOp(const llvm::Instruction &inst) {
+  return llvm::isa<llvm::BinaryOperator>(&inst) ||
+         llvm::isa<llvm::CastInst>(&inst) ||
+         llvm::isa<llvm::SelectInst>(&inst) ||
+         llvm::isa<llvm::PHINode>(&inst) ||
+         llvm::isa<llvm::FreezeInst>(&inst);
+}
+
+std::string formatDeadWriteTarget(const llvm::Instruction &inst) {
+  if (auto *call = llvm::dyn_cast<llvm::CallBase>(&inst)) {
+    if (auto partial = parseNativeRegisterPartialWrite(*call)) {
+      if (partial->Global != nullptr) {
+        return "dead@" + partial->Global->getName().str() + "[" +
+               std::to_string(partial->BitOffset) + ":" +
+               std::to_string(partial->BitOffset + partial->WriteWidth) + ")";
+      }
+    }
+  }
+  if (auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+    if (auto *gv = llvm::dyn_cast<llvm::GlobalVariable>(
+            store->getPointerOperand()->stripPointerCasts())) {
+      return "dead@" + gv->getName().str();
+    }
+  }
+  return "dead_write";
+}
+
+bool feedsOnlyDeadRegisterWrites(
+    const llvm::Instruction &readInst,
+    const std::set<const llvm::Instruction *> *deadWrites,
+    std::string &deadTargetOut) {
+  if (deadWrites == nullptr || deadWrites->empty() || readInst.use_empty()) {
+    return false;
+  }
+  std::set<const llvm::Instruction *> visited;
+  std::deque<const llvm::Instruction *> worklist;
+  visited.insert(&readInst);
+  worklist.push_back(&readInst);
+  unsigned deadCount = 0;
+  constexpr unsigned MaxVisited = 32;
+  while (!worklist.empty()) {
+    const llvm::Instruction *cur = worklist.front();
+    worklist.pop_front();
+    for (const llvm::User *user : cur->users()) {
+      const auto *inst = llvm::dyn_cast<llvm::Instruction>(user);
+      if (inst == nullptr) {
+        return false;
+      }
+      if (deadWrites->count(inst) != 0) {
+        if (deadTargetOut.empty()) {
+          deadTargetOut = formatDeadWriteTarget(*inst);
+        }
+        ++deadCount;
+        continue;
+      }
+      if (isPureValueForwardingOp(*inst)) {
+        if (visited.insert(inst).second) {
+          if (visited.size() > MaxVisited) {
+            return false;
+          }
+          worklist.push_back(inst);
+        }
+        continue;
+      }
+      return false;
+    }
+  }
+  return deadCount > 0;
+}
+
+std::string describeReadConsumer(
+    const llvm::Instruction &readInst,
+    const std::set<const llvm::Instruction *> *deadWrites,
+    std::string &subKindOut, bool &feedsDeadWriteOnlyOut) {
+  feedsDeadWriteOnlyOut = false;
   bool isPartial = false;
   if (auto *call = llvm::dyn_cast<llvm::CallBase>(&readInst)) {
     isPartial = parseNativeRegisterPartialRead(*call).has_value();
   }
   subKindOut = isPartial ? "partial_read" : "full_load";
+
+  std::string deadTarget;
+  if (feedsOnlyDeadRegisterWrites(readInst, deadWrites, deadTarget)) {
+    feedsDeadWriteOnlyOut = true;
+    subKindOut = "dead_write";
+    for (const llvm::User *user : readInst.users()) {
+      if (auto *inst = llvm::dyn_cast<llvm::Instruction>(user)) {
+        if (deadWrites != nullptr && deadWrites->count(inst) != 0) {
+          return deadTarget;
+        }
+        return std::string(inst->getOpcodeName()) + "->" + deadTarget;
+      }
+    }
+    return deadTarget;
+  }
 
   const llvm::Instruction *firstUser = nullptr;
   for (const llvm::User *user : readInst.users()) {
@@ -841,7 +930,9 @@ std::string describeReadConsumer(const llvm::Instruction &readInst,
       if (auto partial = parseNativeRegisterPartialWrite(*call)) {
         if (partial->Value == &readInst && partial->Global != nullptr) {
           subKindOut = "reg_copy";
-          return "partial_write@" + partial->Global->getName().str();
+          return "partial_write@" + partial->Global->getName().str() + "[" +
+                 std::to_string(partial->BitOffset) + ":" +
+                 std::to_string(partial->BitOffset + partial->WriteWidth) + ")";
         }
       }
       if (llvm::Function *callee = call->getCalledFunction()) {
@@ -856,8 +947,9 @@ std::string describeReadConsumer(const llvm::Instruction &readInst,
   return "dead";
 }
 
-NativeRegisterLivenessOriginSite
-buildOriginSite(const LivenessOriginKey &key, const llvm::APInt &mask) {
+NativeRegisterLivenessOriginSite buildOriginSite(
+    const LivenessOriginKey &key, const llvm::APInt &mask,
+    const std::set<const llvm::Instruction *> *deadWrites) {
   NativeRegisterLivenessOriginSite site;
   site.BitMaskHex = maskToHex(mask);
   site.BitRange = formatOriginBitRange(mask);
@@ -866,7 +958,8 @@ buildOriginSite(const LivenessOriginKey &key, const llvm::APInt &mask) {
   case LivenessOriginKey::Kind::LocalRead:
     site.Kind = "local_read";
     if (key.Site != nullptr) {
-      site.Detail = describeReadConsumer(*key.Site, site.SubKind);
+      site.Detail = describeReadConsumer(*key.Site, deadWrites, site.SubKind,
+                                         site.FeedsDeadWriteOnly);
     } else {
       site.SubKind = "overflow";
       site.Detail = "multiple_sites";
@@ -955,7 +1048,7 @@ std::string formatOriginSource(const NativeRegisterLivenessOriginSource &src) {
     tags += tag;
   };
   if (src.LocalRead) {
-    appendTag("local_read");
+    appendTag(src.DeadWriteOnly ? "dead_write" : "local_read");
   }
   if (src.ExternalArg) {
     appendTag("external_arg");
@@ -977,10 +1070,86 @@ std::string formatOriginSource(const NativeRegisterLivenessOriginSource &src) {
 std::vector<NativeRegisterLivenessOriginReport>
 Analyzer::computeLivenessOrigins() const {
   std::vector<NativeRegisterLivenessOriginReport> reports;
+
+  // 收集要报告的寄存器：
+  //   1. 所有在 LivenessEdges 里有 caller->callee LiveOut 边的寄存器（主路径）；
+  //   2. 没有 LiveOut 边、但存在“异常入口读透传”（非 ABI 输入寄存器或中段位段
+  //      countr_zero != 0 且至少有一个内部 caller 透传它）的寄存器（entry_only），
+  //      避免 RSI[32:64) / R15 等不触发 LiveOut 边的虚假链进入盲区。
+  struct CandidateRegister {
+    std::string Name;
+    bool EntryOnly = false;
+    std::vector<llvm::Function *> EntrySeeds;
+  };
+  std::vector<CandidateRegister> candidates;
+  std::set<std::string> seenRegisters;
   for (const auto &[registerName, rawEdges] : LivenessEdges) {
     if (rawEdges.empty()) {
       continue;
     }
+    candidates.push_back({registerName, false, {}});
+    seenRegisters.insert(registerName);
+  }
+  for (const auto &[registerName, global] : UnitsByName) {
+    if (seenRegisters.count(registerName) != 0) {
+      continue;
+    }
+    const RegisterUnit &unit = Units.at(global);
+    if (isIgnored(unit, Options) || isAbiBoundaryZeroRegister(unit.Name) ||
+        isSegmentBaseUnit(unit.Name)) {
+      continue;
+    }
+    const bool isAbiInputRegister =
+        std::find(Abi.InputOrder.begin(), Abi.InputOrder.end(), unit.Name) !=
+        Abi.InputOrder.end();
+    std::vector<llvm::Function *> seeds;
+    for (llvm::Function *fn : Functions) {
+      auto effIt = Effects.find(fn);
+      if (effIt == Effects.end()) {
+        continue;
+      }
+      llvm::APInt mayUse = cellIn(effIt->second, global).MayUseEntry;
+      if (!maskNonZero(mayUse)) {
+        continue;
+      }
+      const bool isMidSegment = mayUse.countr_zero() != 0;
+      if (isAbiInputRegister && !isMidSegment) {
+        continue;
+      }
+      auto callersIt = Callers.find(fn);
+      if (callersIt == Callers.end() || callersIt->second.empty()) {
+        continue;
+      }
+      // 至少有一个 caller 也把这部分位透传到了自己的入口，或从该 callee 拿了入口需要。
+      bool hasCallerNeed = false;
+      for (llvm::Function *caller : callersIt->second) {
+        auto callerEffIt = Effects.find(caller);
+        if (callerEffIt == Effects.end()) {
+          continue;
+        }
+        llvm::APInt callerMayUse = cellIn(callerEffIt->second, global).MayUseEntry;
+        if (callerMayUse.getBitWidth() == mayUse.getBitWidth() &&
+            maskNonZero(callerMayUse & mayUse)) {
+          hasCallerNeed = true;
+          break;
+        }
+      }
+      if (hasCallerNeed) {
+        seeds.push_back(fn);
+      }
+    }
+    if (!seeds.empty()) {
+      candidates.push_back({registerName, true, std::move(seeds)});
+      seenRegisters.insert(registerName);
+    }
+  }
+  std::sort(candidates.begin(), candidates.end(),
+            [](const CandidateRegister &lhs, const CandidateRegister &rhs) {
+              return lhs.Name < rhs.Name;
+            });
+
+  for (const CandidateRegister &cand : candidates) {
+    const std::string &registerName = cand.Name;
     auto unitIt = UnitsByName.find(registerName);
     if (unitIt == UnitsByName.end()) {
       continue;
@@ -996,11 +1165,14 @@ Analyzer::computeLivenessOrigins() const {
     //   - callee -> caller：callee 的 MayUseEntry 经 caller 反向传给更早的调用或 caller 入口
     std::set<llvm::Function *> nodes;
     std::map<llvm::Function *, std::set<llvm::Function *>> graphEdges;
-    for (const auto &[caller, callees] : rawEdges) {
-      nodes.insert(caller);
-      for (llvm::Function *callee : callees) {
-        nodes.insert(callee);
-        graphEdges[caller].insert(callee);
+    if (!cand.EntryOnly) {
+      const auto &rawEdges = LivenessEdges.at(registerName);
+      for (const auto &[caller, callees] : rawEdges) {
+        nodes.insert(caller);
+        for (llvm::Function *callee : callees) {
+          nodes.insert(callee);
+          graphEdges[caller].insert(callee);
+        }
       }
     }
 
@@ -1032,9 +1204,50 @@ Analyzer::computeLivenessOrigins() const {
         worklist.emplace_back(fn, true);
       }
     };
-    for (const auto &[caller, callees] : rawEdges) {
-      if (!callees.empty()) {
-        schedule(caller, false);
+    if (!cand.EntryOnly) {
+      const auto &rawEdges = LivenessEdges.at(registerName);
+      for (const auto &[caller, callees] : rawEdges) {
+        if (!callees.empty()) {
+          schedule(caller, false);
+        }
+      }
+    } else {
+      // entry_only 模式：从异常 MayUseEntry 函数及其透传 caller 链起跑。
+      std::deque<llvm::Function *> upQueue;
+      std::set<llvm::Function *> upVisited;
+      for (llvm::Function *seed : cand.EntrySeeds) {
+        if (upVisited.insert(seed).second) {
+          upQueue.push_back(seed);
+        }
+      }
+      while (!upQueue.empty()) {
+        llvm::Function *cur = upQueue.front();
+        upQueue.pop_front();
+        schedule(cur, /*needEntry=*/true);
+        nodes.insert(cur);
+        auto callersIt = Callers.find(cur);
+        if (callersIt == Callers.end()) {
+          continue;
+        }
+        auto curEffIt = Effects.find(cur);
+        if (curEffIt == Effects.end()) {
+          continue;
+        }
+        llvm::APInt curMayUse = cellIn(curEffIt->second, global).MayUseEntry;
+        for (llvm::Function *caller : callersIt->second) {
+          auto callerEffIt = Effects.find(caller);
+          if (callerEffIt == Effects.end()) {
+            continue;
+          }
+          llvm::APInt callerMayUse =
+              cellIn(callerEffIt->second, global).MayUseEntry;
+          if (callerMayUse.getBitWidth() == curMayUse.getBitWidth() &&
+              maskNonZero(callerMayUse & curMayUse)) {
+            if (upVisited.insert(caller).second) {
+              upQueue.push_back(caller);
+            }
+          }
+        }
       }
     }
 
@@ -1375,6 +1588,14 @@ Analyzer::computeLivenessOrigins() const {
     report.RegisterName = registerName;
     report.Nodes = nodes.size();
     report.Edges = edgeCount;
+    report.EntryOnly = cand.EntryOnly;
+    if (auto retEdgeIt = ReturnEntryLivenessEdges.find(registerName);
+        retEdgeIt != ReturnEntryLivenessEdges.end()) {
+      for (const auto &[calleeFn, callers] : retEdgeIt->second) {
+        (void)calleeFn;
+        report.ReturnEntryEdges += callers.size();
+      }
+    }
 
     for (llvm::Function *fn : nodes) {
       auto flagIt = originFlags.find(fn);
@@ -1391,12 +1612,15 @@ Analyzer::computeLivenessOrigins() const {
         if (flagIt->second.ContributedMask.getBitWidth() != 0) {
           src.ContributedMaskHex = maskToHex(flagIt->second.ContributedMask);
         }
+        auto deadIt = DeadRegisterWrites.find(fn);
+        const std::set<const llvm::Instruction *> *deadWrites =
+            deadIt == DeadRegisterWrites.end() ? nullptr : &deadIt->second;
         for (const auto &[siteKey, siteMask] : flagIt->second.Sites) {
-          src.Sites.push_back(buildOriginSite(siteKey, siteMask));
+          src.Sites.push_back(buildOriginSite(siteKey, siteMask, deadWrites));
         }
         auto siteTuple = [](const NativeRegisterLivenessOriginSite &s) {
           return std::tie(s.BlockName, s.Kind, s.SubKind, s.BitRange, s.Detail,
-                          s.BitMaskHex);
+                          s.BitMaskHex, s.FeedsDeadWriteOnly);
         };
         std::sort(src.Sites.begin(), src.Sites.end(),
                   [&](const NativeRegisterLivenessOriginSite &lhs,
@@ -1410,6 +1634,14 @@ Analyzer::computeLivenessOrigins() const {
                           return siteTuple(lhs) == siteTuple(rhs);
                         }),
             src.Sites.end());
+        if (src.LocalRead && !src.ExternalArg && !src.AbiRoot &&
+            !src.Sites.empty() &&
+            std::all_of(src.Sites.begin(), src.Sites.end(),
+                        [](const NativeRegisterLivenessOriginSite &s) {
+                          return s.FeedsDeadWriteOnly;
+                        })) {
+          src.DeadWriteOnly = true;
+        }
         report.Sources.push_back(std::move(src));
       } else if (hasOutgoing) {
         ++report.PassThrough;
@@ -1477,12 +1709,27 @@ void Analyzer::reportLivenessOrigins() const {
   };
 
   for (const NativeRegisterLivenessOriginReport &report : LivenessOriginReports) {
+    uint64_t deadWriteSources = 0;
+    for (const NativeRegisterLivenessOriginSource &src : report.Sources) {
+      if (src.DeadWriteOnly) {
+        ++deadWriteSources;
+      }
+    }
     llvm::errs() << "Native register liveness: " << report.RegisterName
+                 << (report.EntryOnly ? " [entry_only]" : "")
                  << " nodes=" << report.Nodes << " edges=" << report.Edges
                  << " sources=" << report.Sources.size()
                  << " sinks=" << report.Sinks
-                 << " pass_through=" << report.PassThrough << '\n';
-    if (report.PassThrough != 0 || !report.UnexplainedSources.empty()) {
+                 << " pass_through=" << report.PassThrough;
+    if (report.ReturnEntryEdges != 0) {
+      llvm::errs() << " return_entry_edges=" << report.ReturnEntryEdges;
+    }
+    if (deadWriteSources != 0) {
+      llvm::errs() << " dead_write_sources=" << deadWriteSources;
+    }
+    llvm::errs() << '\n';
+    if (report.PassThrough != 0 || !report.UnexplainedSources.empty() ||
+        report.EntryOnly || deadWriteSources != 0) {
       if (report.PassThrough != 0) {
         llvm::errs()
             << "  warning: " << report.PassThrough << '/' << report.Nodes
@@ -1490,6 +1737,12 @@ void Analyzer::reportLivenessOrigins() const {
             << " liveness without originating it; the liveness is pass-through,"
                " not a real value need. Fix the source(s) first instead of"
                " chasing the chain.\n";
+      }
+      if (deadWriteSources != 0) {
+        llvm::errs()
+            << "  note: " << deadWriteSources << '/' << report.Sources.size()
+            << " source(s) only feed dead register writes (value-layer dead,"
+               " not pruned before final liveness).\n";
       }
       std::vector<std::string> formattedSources;
       formattedSources.reserve(report.Sources.size());

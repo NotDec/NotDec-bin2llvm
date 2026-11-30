@@ -60,6 +60,8 @@ NativeRegisterSummary Analyzer::run() {
           }
           Liveness.clear();
           LivenessEdges.clear();
+          ReturnEntryLivenessEdges.clear();
+          DeadRegisterWrites.clear();
           runBottomUp();
         }
         // 最后一遍活跃性只走寄存器层：宽度已经是 IR 的事实，不再需要值层
@@ -67,6 +69,8 @@ NativeRegisterSummary Analyzer::run() {
         UseDemandedBitsLayer = false;
         Liveness.clear();
         LivenessEdges.clear();
+        ReturnEntryLivenessEdges.clear();
+        DeadRegisterWrites.clear();
         runTopDownLiveness();
       } else {
         runTopDownLiveness();

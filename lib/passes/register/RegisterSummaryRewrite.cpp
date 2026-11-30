@@ -561,6 +561,8 @@ std::map<llvm::Function *, RegisterLiveSet>
     // 按函数指令顺序收集，保证 DCE 的输入顺序确定。
     uint64_t deadWrites = 0;
     uint64_t liveWrites = 0;
+    DeadWritesByRegister[&function].clear();
+    DeadRegisterWrites[&function].clear();
     for (llvm::BasicBlock &block : function) {
       for (llvm::Instruction &candidate : block) {
         auto it = observedWrites.find(&candidate);
@@ -588,6 +590,7 @@ std::map<llvm::Function *, RegisterLiveSet>
         ++(dead ? deadWrites : liveWrites);
         if (dead) {
           ++DeadWritesByRegister[&function][unitIt->second.Name];
+          DeadRegisterWrites[&function].insert(&candidate);
         }
       }
     }

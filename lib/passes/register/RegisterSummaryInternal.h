@@ -511,6 +511,8 @@ public:
       WriteObservationStats;
   std::map<llvm::Function *, std::map<std::string, uint64_t>>
       DeadWritesByRegister;
+  std::map<llvm::Function *, std::set<const llvm::Instruction *>>
+      DeadRegisterWrites;
 
   // 定点结束后计算并打印"Demand从哪来"：基于最终收敛的 活跃性图与单寄存器
   // 后向归因，追踪本地读 / 外部实参 / ABI 根函数以及经 callee MayUseEntry 反向
@@ -588,6 +590,9 @@ private:
   std::map<std::string,
            std::map<llvm::Function *, std::set<llvm::Function *>>>
       LivenessEdges;
+  std::map<std::string,
+           std::map<llvm::Function *, std::set<llvm::Function *>>>
+      ReturnEntryLivenessEdges;
   std::vector<NativeRegisterLivenessOriginReport> LivenessOriginReports;
 
   std::map<llvm::Function *, FunctionEffect> Effects;

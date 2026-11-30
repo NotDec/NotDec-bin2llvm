@@ -206,11 +206,12 @@ struct NativeRegisterSummaryFunction {
 // Per-site attribution for one source in a register's liveness graph.
 struct NativeRegisterLivenessOriginSite {
   std::string Kind;       // "local_read", "external_arg", "abi_root"
-  std::string SubKind;    // e.g. "stack_store", "reg_copy", "partial_read", "full_load", "external_call", "abi_return"
+  std::string SubKind;    // e.g. "dead_write", "stack_store", "reg_copy", "partial_read", "full_load", "external_call", "abi_return"
   std::string BlockName;  // basic block name where the origin occurs
   std::string Detail;     // compact consumer/callee description
   std::string BitMaskHex; // hex mask of bits that actually contributed
   std::string BitRange;   // compact bit range e.g. "[0:64)", "[8:32)", or hex mask
+  bool FeedsDeadWriteOnly = false;
 };
 
 // Per-source attribution for one register's liveness graph.
@@ -219,6 +220,7 @@ struct NativeRegisterLivenessOriginSource {
   bool LocalRead = false;
   bool ExternalArg = false;
   bool AbiRoot = false;
+  bool DeadWriteOnly = false;
   uint64_t ReachableNodes = 0;
   std::string ContributedMaskHex;
   std::vector<NativeRegisterLivenessOriginSite> Sites;
@@ -231,6 +233,8 @@ struct NativeRegisterLivenessOriginReport {
   uint64_t Edges = 0;
   uint64_t Sinks = 0;
   uint64_t PassThrough = 0;
+  uint64_t ReturnEntryEdges = 0;
+  bool EntryOnly = false;
   std::vector<NativeRegisterLivenessOriginSource> Sources;
   std::vector<std::string> PassThroughExamples;
   std::vector<std::string> UnexplainedSources;
