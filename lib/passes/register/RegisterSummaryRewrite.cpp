@@ -260,9 +260,11 @@ void Analyzer::applyFunctionEffect(const FunctionEffect &effect, State &state) {
       if (calleeWroteAll) {
         setFullRegisterOrigin(state, global, RegisterOriginKind::CallClobber);
         state.EntryCopies.erase(global);
+        state.ConsumedLocals.erase(global);
       } else if (calleeWroteSome) {
         setFullRegisterOrigin(state, global, RegisterOriginKind::Mixed);
         state.EntryCopies.erase(global);
+        state.ConsumedLocals.erase(global);
       }
     }
   }

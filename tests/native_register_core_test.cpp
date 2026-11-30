@@ -2604,6 +2604,115 @@ bool testCrossRegisterEntryCopyCountsAsArgument() {
                   "module failed verifier after cross-register copy test");
 }
 
+bool testDevirtConstantCompareConsumesLocalAcrossBlock() {
+  llvm::LLVMContext context;
+  llvm::Module module("summary-ssa-devirt-consumed-local", context);
+  attachTestAbiWithInputs(module, {"RDI", "RSI", "RDX"});
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  (void)createRegisterGlobal(module, "RSI");
+  llvm::GlobalVariable *rdx = createRegisterGlobal(module, "RDX");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  auto *sink = new llvm::GlobalVariable(
+      module, llvm::Type::getInt64Ty(context), false,
+      llvm::GlobalValue::ExternalLinkage, nullptr, "sink");
+
+  auto *voidType = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+  llvm::Function *devirtTarget = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "devirt_target", module);
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "devirt_caller", module);
+  llvm::BasicBlock *entry = llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::BasicBlock *callBlock =
+      llvm::BasicBlock::Create(context, "bb_call", caller);
+  llvm::BasicBlock *done =
+      llvm::BasicBlock::Create(context, "bb_done", caller);
+
+  llvm::IRBuilder<> builder(entry);
+  // RDI is used as an input of the caller (so it may be forwarded for free).
+  llvm::Value *rdiValue = loadRegister(builder, rdi, "RDI", "entry.rdi");
+  builder.CreateStore(rdiValue, sink);
+  // GCC devirtualization: RDX holds the constant address, and the lifted
+  // compare folded the register load into the same ConstantExpr.
+  llvm::Constant *targetAddress = llvm::ConstantExpr::getPtrToInt(
+      devirtTarget, llvm::Type::getInt64Ty(context));
+  storeRegister(builder, rdx, targetAddress, "RDX");
+  llvm::Value *raxValue = loadRegister(builder, rax, "RAX", "target.slot");
+  llvm::Value *isKnown = builder.CreateICmpEQ(raxValue, targetAddress);
+  builder.CreateCondBr(isKnown, done, callBlock);
+
+  // The devirtualized virtual call: only `this` (RDI) is passed.
+  builder.SetInsertPoint(callBlock);
+  llvm::Value *fn = loadRegister(builder, rax, "RAX", "fn");
+  llvm::Value *fnPointer =
+      builder.CreateIntToPtr(fn, llvm::PointerType::get(context, 0));
+  llvm::CallInst *indirect = builder.CreateCall(voidType, fnPointer);
+  builder.CreateBr(done);
+
+  builder.SetInsertPoint(done);
+  builder.CreateRetVoid();
+
+  (void)notdec::bin2llvm::runNativeRegisterElimination(module);
+  llvm::Function *rewritten = module.getFunction("devirt_caller");
+  llvm::CallInst *call = nullptr;
+  if (rewritten != nullptr) {
+    for (llvm::Instruction &inst : llvm::instructions(*rewritten)) {
+      auto *candidate = llvm::dyn_cast<llvm::CallInst>(&inst);
+      if (candidate != nullptr && candidate->getCalledFunction() == nullptr) {
+        call = candidate;
+      }
+    }
+  }
+  (void)indirect;
+  return expect(rewritten != nullptr, "devirt caller missing") &&
+         expect(call != nullptr, "devirt indirect call missing") &&
+         expect(call->arg_size() == 1,
+                "devirt compare did not consume the cross-block local "
+                "argument") &&
+         verifyOk(module, "module failed verifier after devirt test");
+}
+
+bool testNullCheckDoesNotConsumeArgument() {
+  llvm::LLVMContext context;
+  llvm::Module module("summary-ssa-nullcheck-consumed-local", context);
+  attachTestAbiWithInputs(module, {"RDX"});
+  llvm::GlobalVariable *rdx = createRegisterGlobal(module, "RDX");
+
+  auto *voidType = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+  llvm::Function *external = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "nullcheck_external",
+      module);
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "nullcheck_caller", module);
+  llvm::BasicBlock *entry = llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::BasicBlock *callBlock =
+      llvm::BasicBlock::Create(context, "bb_call", caller);
+  llvm::BasicBlock *done =
+      llvm::BasicBlock::Create(context, "bb_done", caller);
+
+  llvm::IRBuilder<> builder(entry);
+  // A real argument that is also checked against zero (`test rdx, rdx`)
+  // before the call: the null check must not count as consumption.
+  storeRegister(builder, rdx, llvm::ConstantInt::get(rdx->getValueType(), 42),
+                "RDX");
+  llvm::LoadInst *value = loadRegister(builder, rdx, "RDX", "checked");
+  llvm::Value *isNull = builder.CreateICmpEQ(value, builder.getInt64(0));
+  builder.CreateCondBr(isNull, done, callBlock);
+
+  builder.SetInsertPoint(callBlock);
+  builder.CreateCall(voidType, external);
+  builder.CreateBr(done);
+
+  builder.SetInsertPoint(done);
+  builder.CreateRetVoid();
+
+  (void)notdec::bin2llvm::runNativeRegisterElimination(module);
+  llvm::Function *rewritten = module.getFunction("nullcheck_external");
+  return expect(rewritten != nullptr, "null-check external missing") &&
+         expect(rewritten->arg_size() == 1,
+                "null check consumed a real argument") &&
+         verifyOk(module, "module failed verifier after null-check test");
+}
+
 bool testEntryCopiesKeepForwardedMiddleArgument() {
   llvm::LLVMContext context;
   llvm::Module module("summary-ssa-entry-copy-forwarded-middle", context);
@@ -7373,6 +7482,8 @@ int main() {
   ok &= testAllConsumedLocalsDropLeadingEntryArguments();
   ok &= testCrossRegisterEntryCopyCountsAsArgument();
   ok &= testEntryCopiesKeepForwardedMiddleArgument();
+  ok &= testDevirtConstantCompareConsumesLocalAcrossBlock();
+  ok &= testNullCheckDoesNotConsumeArgument();
   ok &= testEntryCopyBeforeStackInitKeepsSingleArgument();
   ok &= testExternalPrototypeJsonOverridesInferredArity();
   ok &= testExternalPrototypeJsonAcceptsLongDouble();

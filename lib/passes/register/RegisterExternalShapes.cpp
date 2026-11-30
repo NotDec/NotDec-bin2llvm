@@ -230,9 +230,18 @@ unsigned localDefinitionPrefix(
     ++leadingEntry;
   }
   unsigned copiesPrefix = 0;
+  unsigned inputPrefix = 0;
   for (unsigned index = 0; index < leadingEntry; ++index) {
-    if (slots[index].ExplicitCopy) {
+    const NativeRegisterCallsiteSlotEvidence &slot = slots[index];
+    if (slot.ExplicitCopy) {
       copiesPrefix = index + 1;
+    }
+    // 只有"函数自己的输入"或显式拷贝过的寄存器才值得转发：转发一个函数
+    // 从未当输入用过的寄存器只会在调用点凭空造一条入口读。
+    if (slot.ExplicitCopy ||
+        (slot.Origin == NativeRegisterCallsiteValueOrigin::ForwardedEntry &&
+         slot.CallerInput)) {
+      inputPrefix = index + 1;
     }
   }
   if (leadingEntry > 0 && leadingEntry < slots.size() &&
@@ -252,11 +261,16 @@ unsigned localDefinitionPrefix(
     // `mov %r8,%rdx` 填 prefix，此时 R8 和 RDX 都是实参。
     trailingConsumed = slot.ConsumedLocal ? trailingConsumed + 1 : 0;
   }
-  // 纯透传（没有任何本地写）时，只有显式拷贝过的寄存器才是实参证据；
-  // 连续本地段全部已被本函数读过时同理——这些写只是给别的用途准备的
-  // 临时值，不能仅凭它们把前面的透传段保留成实参。
-  if (localCount == 0 || localCount == trailingConsumed) {
+  // 纯透传（没有任何本地写）时，只有显式拷贝过的寄存器才是实参证据。
+  if (localCount == 0) {
     return copiesPrefix;
+  }
+  // 连续本地段全部已被本函数读过：这些写只是给别的用途准备的临时值，
+  // 不能凭它们保留整个前导透传段；但前导段里"函数自己的输入 / 显式拷贝"
+  // 的寄存器仍然是能免费转发下去的实参（hexx64 FUN_4b090 的 devirt 调用：
+  // RDX 被 cmp 消费、RSI 不是函数输入 → 只剩 RDI）。
+  if (localCount == trailingConsumed) {
+    return copiesPrefix > inputPrefix ? copiesPrefix : inputPrefix;
   }
   return leadingEntry + localCount - trailingConsumed;
 }

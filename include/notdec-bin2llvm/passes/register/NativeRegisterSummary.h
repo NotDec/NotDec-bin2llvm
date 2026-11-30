@@ -95,6 +95,11 @@ struct NativeRegisterCallsiteSlotEvidence {
   // 该槽当前持有的值只由入口值组成（未触碰的 Entry 或整寄存器入口值拷贝），
   // 没有本地计算：即"透传值"。用于 localDefinitionPrefix 的前导透传段计数。
   bool ForwardedEntryLike = false;
+  // 该寄存器是**当前函数自己的输入**（其入口值在本调用点之前已经被读过，
+  // 即 forward 状态的 MayUseEntry 覆盖该槽）。前导透传段里只有这种槽才算
+  // "函数自己拥有的、可以免费转发下去的实参"：把函数从未当输入用过的
+  // 寄存器转发给 callee 只会凭空造一条入口读。
+  bool CallerInput = false;
   // 该槽是显式整寄存器拷贝（`mov rdi, rsi`）写出来的：即使后面跟着别的
   // 未触碰 Entry，也说明调用至少准备到了这个寄存器。
   bool ExplicitCopy = false;

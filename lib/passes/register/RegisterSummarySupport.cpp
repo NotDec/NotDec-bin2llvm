@@ -874,6 +874,15 @@ bool joinState(State &target, const State &source) {
       ++it;
     }
   }
+  for (auto it = target.ConsumedLocals.begin();
+       it != target.ConsumedLocals.end();) {
+    if (source.ConsumedLocals.count(*it) == 0) {
+      it = target.ConsumedLocals.erase(it);
+      changed = true;
+    } else {
+      ++it;
+    }
+  }
   for (auto it = target.StackSlots.begin(); it != target.StackSlots.end();) {
     auto sourceIt = source.StackSlots.find(it->first);
     if (sourceIt == source.StackSlots.end() || sourceIt->second != it->second) {
@@ -938,6 +947,8 @@ void writeRegister(State &state, llvm::GlobalVariable *global,
   llvm::APInt bounded = writeMask.zextOrTrunc(cell.MayBeEntry.getBitWidth());
   cell.MayBeEntry &= ~bounded;
   cell.MayBeDefined |= bounded;
+  // 新写出的值还没有被消费。
+  state.ConsumedLocals.erase(global);
 }
 
 bool isX64GprName(llvm::StringRef name) {
@@ -966,6 +977,7 @@ void restoreRegister(State &state, llvm::GlobalVariable *global,
   Cell &cell = cellFor(state, global);
   cell.MayBeEntry |= restoreMask;
   cell.MayBeDefined &= ~restoreMask;
+  state.ConsumedLocals.erase(global);
 }
 
 bool isKeepHighPartialStoreValue(llvm::Value *value,

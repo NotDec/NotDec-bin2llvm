@@ -2,6 +2,88 @@
 
 namespace notdec::bin2llvm {
 
+namespace {
+
+bool isZeroConstant(const llvm::Value *value) {
+  if (auto *integer = llvm::dyn_cast<llvm::ConstantInt>(value)) {
+    return integer->isZero();
+  }
+  return llvm::isa<llvm::ConstantPointerNull>(value);
+}
+
+// 函数/全局地址（`ptrtoint @FUN_...`、`@FUN_...`）：devirtualization 比较
+// 的对端通常就是这种常量。
+bool isGlobalAddressConstant(const llvm::Value *value) {
+  const llvm::Value *inner = value;
+  if (auto *expression = llvm::dyn_cast<llvm::ConstantExpr>(inner)) {
+    if (expression->getNumOperands() != 1) {
+      return false;
+    }
+    inner = expression->getOperand(0);
+  }
+  return llvm::isa<llvm::GlobalValue>(inner);
+}
+
+// 比较的对端只认函数/全局地址常量（devirtualization 检查的对端）。
+// 与普通整数立即数的比较（符号位测试、位测试）和与变量的比较（循环边界、
+// 排序比较等）都不算消费——那类比较之后寄存器值仍然要传给 callee；
+// 把它们当消费会在 hexx64 上误删 bitcount / _ZdlPv / _Rb_tree_* 的真实实参。
+bool isAddressConstantCounterpart(const llvm::Value *other) {
+  return !isZeroConstant(other) && llvm::isa<llvm::Constant>(other) &&
+         isGlobalAddressConstant(other);
+}
+
+// 非判零比较（`cmp rax, rdx` / 与函数地址常量比较）说明这个值被比较消费
+// 了；普通整数立即数比较只是测试位，不算。
+bool isNonNullComparisonConsumer(const llvm::Value &value) {
+  for (const llvm::User *user : value.users()) {
+    auto *compare = llvm::dyn_cast<llvm::ICmpInst>(user);
+    if (compare == nullptr) {
+      continue;
+    }
+    for (unsigned index = 0; index < 2; ++index) {
+      if (compare->getOperand(index) != &value) {
+        continue;
+      }
+      if (isAddressConstantCounterpart(compare->getOperand(1 - index))) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+// GCC devirtualization 在 lift 后常常是：`store <函数地址常量>, @RDX` 紧跟
+// `icmp eq %target, <同一个常量>`（常量被直接折进 icmp，寄存器 load 被折掉）。
+// 这种写只是为了那次比较，寄存器值是死定义，不是调用实参；用"同一个函数地址
+// 常量在本块后面被比较读过"来识别。普通整数常量（清零、符号位测试等）不参与。
+bool constantIsComparedAfter(const llvm::StoreInst &store) {
+  auto *constant = llvm::dyn_cast<llvm::Constant>(store.getValueOperand());
+  if (constant == nullptr || !isGlobalAddressConstant(constant)) {
+    return false;
+  }
+  const llvm::BasicBlock *block = store.getParent();
+  for (auto it = std::next(store.getIterator()); it != block->end(); ++it) {
+    auto *compare = llvm::dyn_cast<llvm::ICmpInst>(&*it);
+    if (compare == nullptr) {
+      continue;
+    }
+    for (unsigned index = 0; index < 2; ++index) {
+      if (compare->getOperand(index) != constant) {
+        continue;
+      }
+      // devirtualization：比较的另一侧通常是"调用目标"这个变量（lift 后
+      // 是加载出来的值），所以这里只排除与 0 的比较。
+      if (!isZeroConstant(compare->getOperand(1 - index))) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+} // namespace
+
 NativeRegisterCallsiteValueOrigin
   Analyzer::callsiteOrigin(const State &state, llvm::CallBase &call,
                  const NativeRegisterCallInputSlot &slot,
@@ -105,6 +187,8 @@ std::vector<NativeRegisterCallsiteSlotEvidence>
             evidence.ExplicitCopy = copied;
             evidence.ForwardedEntryLike =
                 copied || (bits.Entry & mask) == mask;
+            evidence.CallerInput =
+                (cellIn(state, global).MayUseEntry & mask) == mask;
           }
         }
       }
@@ -114,7 +198,8 @@ std::vector<NativeRegisterCallsiteSlotEvidence>
         auto unitIt = UnitsByName.find(slot.UnitName);
         evidence.ConsumedLocal =
             unitIt != UnitsByName.end() &&
-            !registerValuePendingAtCall(*unitIt->second, call);
+            (state.ConsumedLocals.count(unitIt->second) != 0 ||
+             !registerValuePendingAtCall(*unitIt->second, call));
       }
       if (slot.Kind == NativeRegisterCallInputSlotKind::Stack &&
           evidence.Origin == NativeRegisterCallsiteValueOrigin::LocalDefinition) {
@@ -250,6 +335,14 @@ void Analyzer::transferInstruction(llvm::Instruction &inst, State &state) {
         } else {
           state.ValueOrigins.erase(load);
         }
+        // 只把"与函数地址比较"算作跨块的消费证据。`loadValueIsMovedAway`
+        // （读到值后搬到栈上）跨块传播会误伤 spill/reload：编译器把寄存器
+        // 存到栈上再读回来，寄存器值仍然要传给 callee（hexx64 FUN_1cc580
+        // 的 `_Rb_tree_rebalance_for_erase` 第二实参就是这样被误删的）。
+        // 同块的 moved-away 判定仍由 registerValuePendingAtCall 负责。
+        if (isNonNullComparisonConsumer(*load)) {
+          state.ConsumedLocals.insert(access.Unit->Global);
+        }
         return;
       }
       if (std::optional<StackSlotKey> slot =
@@ -312,6 +405,11 @@ void Analyzer::transferInstruction(llvm::Instruction &inst, State &state) {
             state.EntryCopies.insert(access.Unit->Global);
           } else {
             state.EntryCopies.erase(access.Unit->Global);
+          }
+          // lift 把 devirtualization 比较折成"常量直接进 icmp"时，寄存器
+          // 里只剩一个死常量；它不是调用实参。
+          if (constantIsComparedAfter(*store)) {
+            state.ConsumedLocals.insert(access.Unit->Global);
           }
           if (storedKind == RegisterOriginKind::Local) {
             recordRegisterFloatWrite(
@@ -382,6 +480,9 @@ void Analyzer::transferInstruction(llvm::Instruction &inst, State &state) {
           // 无论是否纯入口值，都按读到的位记录入口读（被覆盖的位不会
           // 置位）；纯入口时才把值标记成入口派生，供后续 store 转发。
           readRegister(state, partialRead->Global, readMask);
+          if (isNonNullComparisonConsumer(*call)) {
+            state.ConsumedLocals.insert(partialRead->Global);
+          }
           if (pureEntryValue) {
             state.ValueOrigins[&inst] =
                 ValueOrigin{partialRead->Global, 0, readMask};

@@ -112,6 +112,13 @@ struct State {
   // "前导透传实参"，不能被当成 computed local 截断（否则
   // `mov rdi,rsi; mov rsi,rdi; call *rax` 这种交换会丢掉中间的透传实参）。
   std::set<llvm::GlobalVariable *> EntryCopies;
+  // 该寄存器当前的值在本次写之后已经被"消费"过：devirtualization 形态的
+  // 比较读过它（load/partial read 与函数/全局地址常量比较），或它只是一个
+  // 死常量写（常量被直接折进 icmp，见 constantIsComparedAfter）。写该
+  // 寄存器 / 调用 clobber 会清掉；多前驱汇合取交集。调用点推断据此把
+  // "已经用掉的临时值"从实参里排除（见 localDefinitionPrefix 的尾部
+  // consumed 规则）。
+  std::set<llvm::GlobalVariable *> ConsumedLocals;
   // Narrow frame-local model for saved-register recognition.  It only tracks
   // fixed entry-SP offsets or notdec_stack.native alloca offsets, not arbitrary
   // memory.
