@@ -3,3 +3,4 @@ Prompt.md
 tests/fixtures/native/downloads/
 __pycache__/
 paper/
+build-asan/
