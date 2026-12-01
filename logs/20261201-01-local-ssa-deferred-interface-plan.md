@@ -1205,7 +1205,11 @@ x86_64 的 7 读（旧路径 0）作为已知差距记录在案，不为了凑�
     - `main` 中 `bb_2cc4` 不再出现 `RAX.clobber_read`，`%random` 返回值直接流向 `sext i64 -> i128; srem 100`；`fortune x86_64` 寄存器读从 7 降到 `<= 3`。
   - **汇报**：改动文件、构建与测试命令及退出码、`fortune x86_64` 变更前后指标与 `main` `bb_2cc4` IR 片段。
 
-- [ ] **工单 T2（P0 语义修复）：修复 `RegisterSummaryFlow::markEntryValueRead` 错杀跨调用存活的入口形参**
+- [x] **工单 T2（P0 语义修复）：修复 `RegisterSummaryFlow::markEntryValueRead` 错杀跨调用存活的入口形参**（2026-12-02 已由 `dsh` 实现并通过编排者审计）
+  - **实测结果**：
+    - `lib/passes/register/RegisterSummaryRewrite.cpp` 中 `markEntryValueRead` 直接置位 `cellFor(state, origin->Base).MayUseEntry |= mask`，不再被消费点已被中途写/调用清零的 `MayBeEntry` 拦截；新增单测 `testPrologueReloadAfterClobberKeepsEntryParam`（反向验证通过）；
+    - `fortune x86_64`（新默认路径）LLVM 22 verify 通过：`reads` **3 → 1**，`FUN_3eb0` 恢复为 `i32(i64 %RDI.arg, i32 %RSI.arg)`，`FUN_3470` 恢复为 `i32(i32, i64 x5)`，与旧基线完全一致；
+    - 剩余唯一 1 条读经反汇编确认为 `FUN_4750` 调 `open(path, 0)` 时 `appendVarArgTails` 把未触碰入口 `RDX` 误传成第 3 变参（归入工单 T3 一并解决）。
   - **目标**：修复 `forwardCrossBlockSaves` + `RegisterSummaryFlow::markEntryValueRead` 导致的形参丢失，恢复 `fortune x86_64` 中 `FUN_3eb0(i64, i32)`、`FUN_3470(6 参)`、`FUN_4750` 正确签名，消除全部 3 条 `entry.gap_read`。
   - **范围**：只改 `lib/passes/register/RegisterSummaryRewrite.cpp`（`markEntryValueRead`）、`lib/passes/stack/NativeSpillReloadForward.cpp`（如需核对 caller-saved 转发）、`tests/native_register_core_test.cpp` 与 `tests/native_register_interface_test.cpp`；不 `git push`。
   - **做法**：

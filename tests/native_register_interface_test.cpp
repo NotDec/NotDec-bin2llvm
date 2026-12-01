@@ -394,6 +394,108 @@ bool testCallOutSinksToSuccessorBlock() {
   return ok && verifyOk(module, "module failed verifier after sunk call_out");
 }
 
+
+// 序言把 RDI 存进 native 帧槽，随后覆盖 RDI，跨块再把帧槽读回来当地址用。
+// forwardCrossBlockSaves 会把跨块 reload 前向成序言处的入口 load 并删掉保存
+// store；消费点处 RDI 已经被覆盖，但 ValueOrigin 仍证明这个 SSA 值就是入口
+// 值，summary 必须把 RDI 记成 MayUseEntry，接口才能恢复成 i64 %RDI.arg。
+// 同一函数里 RBX 只做 callee-saved 的保存/恢复，不能因此产生形参或寄存器读。
+bool testPrologueReloadAfterClobberKeepsEntryParam() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-prologue-reload-clobber", context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAbi(module);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rbx = createRegisterGlobal(module, "RBX");
+  (void)createRegisterGlobal(module, "RSP");
+  auto *sink = new llvm::GlobalVariable(
+      module, llvm::Type::getInt64Ty(context), false,
+      llvm::GlobalValue::ExternalLinkage, nullptr, "sink");
+
+  llvm::FunctionCallee keep = module.getOrInsertFunction(
+      "notdec.register.native_frame.keep",
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context),
+                              {llvm::PointerType::get(context, 0)}, false));
+
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *function = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "prologue_reload", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::BasicBlock *middle =
+      llvm::BasicBlock::Create(context, "middle", function);
+  llvm::BasicBlock *exit =
+      llvm::BasicBlock::Create(context, "exit", function);
+
+  llvm::IRBuilder<> builder(entry);
+  auto *frameType = llvm::ArrayType::get(llvm::Type::getInt8Ty(context), 64);
+  llvm::AllocaInst *frame =
+      builder.CreateAlloca(frameType, nullptr, "notdec_stack.native");
+  builder.CreateCall(keep, {frame});
+  llvm::Value *rdiSlot = builder.CreateInBoundsGEP(
+      llvm::Type::getInt8Ty(context), frame,
+      llvm::ConstantInt::get(llvm::Type::getInt64Ty(context), 8), "rdi.slot");
+  llvm::Value *rbxSlot = builder.CreateInBoundsGEP(
+      llvm::Type::getInt8Ty(context), frame,
+      llvm::ConstantInt::get(llvm::Type::getInt64Ty(context), 24), "rbx.slot");
+  llvm::Value *entryRdi = loadRegister(builder, rdi, "RDI", "entry.rdi");
+  builder.CreateStore(entryRdi, rdiSlot);
+  // 覆盖入口 RDI：跨块重载之后，消费点的 MayBeEntry 已经不含 RDI。
+  storeRegister(
+      builder, rdi,
+      llvm::ConstantInt::get(llvm::Type::getInt64Ty(context), 0), "RDI");
+  builder.CreateBr(middle);
+
+  builder.SetInsertPoint(middle);
+  llvm::Value *entryRbx = loadRegister(builder, rbx, "RBX", "entry.rbx");
+  builder.CreateStore(entryRbx, rbxSlot);
+  llvm::LoadInst *reload =
+      builder.CreateLoad(llvm::Type::getInt64Ty(context), rdiSlot, "reload.rdi");
+  llvm::Value *address = builder.CreateIntToPtr(reload, builder.getPtrTy());
+  llvm::Value *loaded = builder.CreateLoad(builder.getInt64Ty(), address);
+  builder.CreateStore(loaded, sink);
+  builder.CreateBr(exit);
+
+  builder.SetInsertPoint(exit);
+  llvm::LoadInst *rbxReload =
+      builder.CreateLoad(llvm::Type::getInt64Ty(context), rbxSlot, "reload.rbx");
+  storeRegister(builder, rbx, rbxReload, "RBX");
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+
+  function = module.getFunction("prologue_reload");
+  bool ok = expect(function != nullptr, "rewritten function is missing");
+  if (function == nullptr) {
+    return false;
+  }
+  ok &= expect(function->arg_size() == 1,
+               "RDI entry value was not recovered as one parameter");
+  if (function->arg_size() == 1) {
+    llvm::Argument *arg = function->getArg(0);
+    ok &= expect(arg->getType()->isIntegerTy(64),
+                 "recovered parameter is not i64");
+    ok &= expect(arg->getName() == "RDI.arg",
+                 "recovered parameter is not RDI.arg");
+  }
+  // 入口 load 已被形参替换；不能残留 RDI.entry.gap_read。
+  ok &= expect(!hasRegisterLoad(*function, "RDI"),
+               "RDI.entry.gap_read survived the interface rewrite");
+  // callee-saved RBX 只有保存/恢复：既不能进形参，也不能留下寄存器读。
+  for (const llvm::Argument &arg : function->args()) {
+    ok &= expect(arg.getName() != "RBX.arg",
+                 "callee-saved RBX save/restore became a parameter");
+  }
+  ok &= expect(!hasRegisterLoad(*function, "RBX"),
+               "callee-saved RBX save/restore left a register read");
+  ok &= expect(!hasRegisterStore(*function, "RBX"),
+               "callee-saved RBX save/restore left a register write");
+  return ok &&
+         verifyOk(module, "module failed verifier after prologue reload test");
+}
+
 } // namespace
 
 int main() {
@@ -403,5 +505,6 @@ int main() {
   ok &= testNarrowParameterConnects();
   ok &= testPartialWriteThroughBitsUsePre();
   ok &= testCallOutSinksToSuccessorBlock();
+  ok &= testPrologueReloadAfterClobberKeepsEntryParam();
   return ok ? 0 : 1;
 }

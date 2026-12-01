@@ -76,10 +76,19 @@ void Analyzer::markEntryValueRead(llvm::Value *value, State &state) const {
     }
     // 按该值实际用到的位记录入口读：整寄存器值是全宽，窄 partial read
     // 值只带读到的位，避免入口读沿整寄存器扩散。
+    //
+    // ValueOrigin 已经证明这个 SSA 值就是函数入口处（MayBeEntry 全 1 且
+    // MayBeDefined 为 0 时）读出的原始入口值；它可能在跨块消费前经过一次
+    // 覆盖 / 调用，消费点当下的 MayBeEntry 已经不含这些位。此时不能再走
+    // readRegister 的 `mask & MayBeEntry` 过滤，否则会把真实入口读清零
+    // （`forwardCrossBlockSaves` 把序言保存/跨块恢复前向成直接入口 load 后，
+    // 消费点通常已在寄存器被写掉之后）。注意这里只处理"值被普通指令消费"；
+    // 写回同一个寄存器的保存/恢复仍走 restoreRegister，不会经过本函数，
+    // callee-saved 的保存/恢复对不会被误记成入口读。
     llvm::APInt mask = origin->Mask.getBitWidth() == 0
                            ? fullRegisterMask(origin->Base)
                            : origin->Mask;
-    readRegister(state, origin->Base, mask);
+    cellFor(state, origin->Base).MayUseEntry |= mask;
   }
 
 void Analyzer::markInstructionEntryValueReads(llvm::Instruction &inst,
