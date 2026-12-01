@@ -1077,3 +1077,44 @@ x86_64/i386 旧路径 fixture 回归都通过。
 **剩余 fortune 读**：4 条 RAX clobber read、若干 FS_OFFSET 段基址读、
 RDI/RDX 的窄 gap read、1 个 thunk；下一步先处理段基址（TLS 基址不是函数
 输入，应该落成模块级 pinned 值而不是入口读）和 RAX 的 call-clobber 位。
+
+### 6.18 Phase 3 收尾第二轮：canary 清理与 x64 低 32 位写（2026-12-01 第九轮）
+
+**x86_64 canary**：`NativeStackCanaryCleanup` 原来要求 icmp 只被分支使用；
+lifter 常把比较结果同时 `zext → store @ZF`、分支直接用 icmp，导致
+`conditionUseChainIsPrivate` 拒绝。现在允许"分支 + 私有 ZF store"这一形态，
+清理时把 flag store 一起删掉。fortune x64 4 个 canary 检查全部识别
+（`checks_removed=4`），`FS_OFFSET` 入口读随之消失。
+
+**i386 canary**：glibc 把 fail 内联成 `__stack_chk_fail_local`（保存/恢复
+EBX 后再 fail），fail 块里 `call helper; br common.ret`，helper 的函数体也不是
+"每块只含 fail setup"。现在：
+- `functionOnlyCallsStackCheckFail` 放宽：函数里有直呼 `__stack_chk_fail`
+  且所有 ret 都在该调用之后（fail 之前的 ret 不可达）即算 fail-only；
+- fail 调用后的 `ret` / 无条件 `br`（lifter 的 common.ret 归并）视为不可达。
+fortune i386 `checks_removed=7`，`GS_OFFSET` 入口读消失。
+
+**x64 低 32 位写**：`FunctionBuilder::transferRangeInstruction` 处理
+`partial_write.i64.i32(@R, 0)` 时按 x86-64 语义把它当**整宽零扩展写**
+（写 EAX/EDI 清零高 32 位），不再从入口值保留高位；与 summary 的
+`isX64Low32GprWrite` 规则一致。
+
+**入口位过滤**：`addEntryDemanded` 的允许集合补上 `wanted & ~MayBeDefined`
+（本函数从未写过的位只能是入口值）。
+
+**指标**（默认路径，变参恢复打开）：
+
+| 输入 | 函数 | 形参 | 寄存器读 | 写 | verify |
+|---|---:|---:|---:|---:|---|
+| fortune x86_64 | 13 | 16 | **7**（本轮 31 → 14 → 7） | 1 | OK |
+| fortune i386 | 29 | 19 | **25**（本轮 45 → 31 → 25） | 9 | OK |
+| hexx64 | 6,390 | — | **181,145**（本轮 196,352 起） | **3,414**（原 11,442~14,331） | OK |
+
+回归：ctest 27/28（仅既存 core 失败）；fortune x86_64/i386 旧路径 fixture 回归
+均通过。
+
+**fortune x64 剩余 7 读**：4 条是 `main` 里 RAX 的 call-clobber 位（call_out
+保留位），3 条是 RDI/RDX/R8 在"partial write 之后另一条路径仍用入口值"的
+地址计算（summary 的 MayUseEntry 在 x64 低 32 位写规则下把入口值判死）。
+下一步：把 call_out 的保留位也按"未被观察则填 0"处理，并修 summary 的
+join（写路径与未写路径汇合时 MayBeEntry 不应丢）。

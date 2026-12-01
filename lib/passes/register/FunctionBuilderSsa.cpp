@@ -1,4 +1,5 @@
 #include "RegisterEliminationInternal.h"
+#include "RegisterSummaryInternal.h"
 
 namespace notdec::bin2llvm {
 
@@ -556,11 +557,28 @@ bool FunctionBuilder::transferRangeInstruction(llvm::Instruction &inst,
             parseNativeRegisterPartialWrite(*call)) {
       auto unitIt = Units.find(partial->Global);
       if (unitIt != Units.end()) {
-        (void)writeAccessRange(*call, partial->Global, partial->BitOffset,
-                               partial->WriteWidth, partial->Value,
-                               partial->BitOffset,
-                               rangeWriteInsertPoint(*call, readBefore),
-                               unitIt->second.Name + ".range_partial_write");
+        llvm::Instruction *insertBefore = rangeWriteInsertPoint(*call, readBefore);
+        if (isX64Low32GprWrite(*partial, unitIt->second)) {
+          // x86-64：写 EAX/EDI 等低 32 位会清零对应 R* 的高 32 位。按整宽
+          // 零扩展写处理，未写高位不保留入口值——旧路径同样按此规则处理
+          // 否则 partial write 之后的高位入口读会变成假形参/寄存器读。
+          unsigned fullWidth = registerBitWidth(unitIt->second);
+          llvm::Value *wide = partial->Value;
+          if (valueBitWidth(wide) < fullWidth) {
+            llvm::IRBuilder<> builder(insertBefore);
+            wide = builder.CreateZExt(wide,
+                                      llvm::IntegerType::get(insertBefore->getContext(),
+                                                             fullWidth));
+          }
+          (void)writeAccessRange(*call, partial->Global, 0, fullWidth, wide, 0,
+                                 insertBefore,
+                                 unitIt->second.Name + ".low32_zext_write");
+        } else {
+          (void)writeAccessRange(*call, partial->Global, partial->BitOffset,
+                                 partial->WriteWidth, partial->Value,
+                                 partial->BitOffset, insertBefore,
+                                 unitIt->second.Name + ".range_partial_write");
+        }
       }
       return true;
     }

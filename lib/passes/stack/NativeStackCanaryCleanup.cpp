@@ -13,6 +13,8 @@
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/Instructions.h"
+
+#include <cstdlib>
 #include "llvm/IR/Metadata.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/Operator.h"
@@ -726,11 +728,49 @@ zfConditionTrueMeansCanaryEqual(llvm::Value *condition,
   return std::nullopt;
 }
 
+llvm::StoreInst *flagStoreForCompare(llvm::ICmpInst &equalCmp) {
+  for (llvm::User *user : equalCmp.users()) {
+    auto *zext = llvm::dyn_cast<llvm::ZExtInst>(user);
+    if (zext == nullptr) {
+      continue;
+    }
+    for (llvm::User *zextUser : zext->users()) {
+      auto *store = llvm::dyn_cast<llvm::StoreInst>(zextUser);
+      if (store != nullptr && store->getValueOperand() == zext) {
+        return store;
+      }
+    }
+  }
+  return nullptr;
+}
+
 bool conditionUseChainIsPrivate(llvm::BranchInst &branch,
                                 llvm::ICmpInst &equalCmp) {
   llvm::Value *condition = branch.getCondition();
   if (condition == &equalCmp) {
-    return hasOnlyUser(equalCmp, branch);
+    if (hasOnlyUser(equalCmp, branch)) {
+      return true;
+    }
+    // lifter 常把比较结果同时 zext 存进 @ZF：分支直接吃 icmp，@ZF 只是
+    // 副作用投影。允许"分支 + 私有 ZF store"两种用户，清理时把 flag store
+    // 一起删。
+    llvm::StoreInst *flagStore = flagStoreForCompare(equalCmp);
+    if (flagStore == nullptr) {
+      return false;
+    }
+    auto *zext = llvm::dyn_cast<llvm::ZExtInst>(flagStore->getValueOperand());
+    if (zext == nullptr || zext->getOperand(0) != &equalCmp ||
+        !hasOnlyUser(*zext, *flagStore)) {
+      return false;
+    }
+    unsigned users = 0;
+    for (llvm::User *user : equalCmp.users()) {
+      if (user != &branch && user != zext) {
+        return false;
+      }
+      ++users;
+    }
+    return users == 2;
   }
 
   auto *outer = llvm::dyn_cast<llvm::ICmpInst>(condition);
@@ -790,6 +830,9 @@ matchCanaryCondition(llvm::BranchInst &branch) {
     if (match.EqualCmp != nullptr &&
         conditionUseChainIsPrivate(branch, *match.EqualCmp)) {
       match.TrueMeansEqual = *trueMeansEqual;
+      if (match.FlagStore == nullptr) {
+        match.FlagStore = flagStoreForCompare(*match.EqualCmp);
+      }
       return match;
     }
   }
@@ -949,7 +992,14 @@ bool blockOnlyCallsStackCheckFail(llvm::BasicBlock &block,
       continue;
     }
 
-    if (llvm::isa<llvm::UnreachableInst>(inst)) {
+    if (llvm::isa<llvm::UnreachableInst>(inst) ||
+        llvm::isa<llvm::ReturnInst>(inst)) {
+      continue;
+    }
+    // fail 调用是 noreturn，后面的无条件跳转一定不可达（lifter 把 ret 统一到
+    // common.ret 时常见）。
+    if (auto *branch = llvm::dyn_cast<llvm::BranchInst>(&inst);
+        branch != nullptr && branch->isUnconditional()) {
       continue;
     }
     return false;
@@ -982,6 +1032,50 @@ bool functionOnlyCallsStackCheckFail(
         break;
       }
     }
+  }
+  if (!result && !function.empty()) {
+    // 放宽：函数体里有直呼 __stack_chk_fail 的调用，且所有 ret 都在这次
+    // 调用之后（fail 之前的 ret 不可达），则整个函数只可能以 fail 结束。
+    // i386 glibc 会把 canary fail 内联成 __stack_chk_fail_local：保存/恢复
+    // EBX（一次普通 setup 调用）后再 fail，这种 helper 不属于逐块的
+    // "只含 fail setup" 形态，但语义上仍是 fail-only。
+    llvm::CallInst *directFail = nullptr;
+    for (llvm::BasicBlock &block : function) {
+      for (llvm::Instruction &inst : block) {
+        auto *call = llvm::dyn_cast<llvm::CallInst>(&inst);
+        if (call != nullptr &&
+            isDirectStackCheckFailCallee(call->getCalledFunction())) {
+          directFail = call;
+        }
+      }
+    }
+    bool ok = directFail != nullptr;
+    if (ok) {
+      for (llvm::BasicBlock &block : function) {
+        auto *ret = llvm::dyn_cast<llvm::ReturnInst>(block.getTerminator());
+        if (ret == nullptr) {
+          continue;
+        }
+        if (ret->getParent() != directFail->getParent()) {
+          ok = false;
+          break;
+        }
+        bool sawFail = false;
+        for (llvm::Instruction &inst : block) {
+          if (&inst == directFail) {
+            sawFail = true;
+          }
+          if (&inst == ret) {
+            ok = sawFail;
+            break;
+          }
+        }
+        if (!ok) {
+          break;
+        }
+      }
+    }
+    result = ok;
   }
 
   visiting.erase(&function);
