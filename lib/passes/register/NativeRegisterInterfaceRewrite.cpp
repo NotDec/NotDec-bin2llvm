@@ -147,7 +147,7 @@ private:
       }
       const NativeExternalPrototype *prototype =
           lookupNativeExternalPrototype(Prototypes, function.getName());
-      if (prototype == nullptr || prototype->VarArg) {
+      if (prototype == nullptr) {
         continue;
       }
       SignatureShape shape =
@@ -158,6 +158,207 @@ private:
       }
       ExternalShapes.emplace(&function, std::move(shape));
     }
+    inferUnknownExternalShapes();
+  }
+
+  struct UnknownExternalEvidence {
+    unsigned IntegerPrefix = 0;
+    unsigned FloatPrefix = 0;
+    bool ReadsIntegerReturn = false;
+    bool ReadsFloatReturn = false;
+    bool HasCallsite = false;
+  };
+
+  unsigned abiInputIndex(llvm::GlobalVariable *global, bool &isFloat) const {
+    isFloat = false;
+    auto *type = llvm::dyn_cast<llvm::IntegerType>(global->getValueType());
+    if (type == nullptr) {
+      return ~0u;
+    }
+    for (unsigned index = 0; index < Abi.IntegerInputsInOrder.size(); ++index) {
+      const AbiFacts::RegisterSlot &slot = Abi.IntegerInputsInOrder[index];
+      if (unitForGlobalName(slot.UnitName) == global) {
+        return index;
+      }
+    }
+    for (unsigned index = 0; index < Abi.FloatInputsInOrder.size(); ++index) {
+      const AbiFacts::RegisterSlot &slot = Abi.FloatInputsInOrder[index];
+      if (unitForGlobalName(slot.UnitName) == global) {
+        isFloat = true;
+        return index;
+      }
+    }
+    return ~0u;
+  }
+
+  llvm::GlobalVariable *unitForGlobalName(llvm::StringRef name) const {
+    for (auto &[global, unit] : Units) {
+      if (unit.Name == name) {
+        return global;
+      }
+    }
+    return nullptr;
+  }
+
+  void inferUnknownExternalShapes() {
+    std::map<llvm::Function *, UnknownExternalEvidence> evidence;
+    for (llvm::Function &function : Module) {
+      if (function.isDeclaration()) {
+        continue;
+      }
+      for (llvm::Instruction &inst : llvm::instructions(function)) {
+        auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+        if (call == nullptr) {
+          continue;
+        }
+        llvm::Function *callee = call->getCalledFunction();
+        if (callee == nullptr || !callee->isDeclaration() ||
+            ExternalShapes.count(callee) != 0 ||
+            callee->getName().starts_with("notdec.") || callee->isIntrinsic()) {
+          continue;
+        }
+        UnknownExternalEvidence &site = evidence[callee];
+        site.HasCallsite = true;
+        std::set<llvm::GlobalVariable *> seen;
+        std::vector<llvm::CallInst *> ins = callInsBefore(call);
+        for (llvm::CallInst *node : ins) {
+          std::optional<NativeRegisterBoundaryInfo> info =
+              parseNativeRegisterBoundary(*node);
+          if (!info) {
+            continue;
+          }
+          seen.insert(info->Global);
+        }
+        bool integersComplete = true;
+        unsigned integerPrefix = 0;
+        for (const AbiFacts::RegisterSlot &slot : Abi.IntegerInputsInOrder) {
+          llvm::GlobalVariable *global = unitForGlobalName(slot.UnitName);
+          if (global == nullptr || seen.count(global) == 0) {
+            integersComplete = false;
+            break;
+          }
+          ++integerPrefix;
+        }
+        if (!integersComplete) {
+          // 只统计连续前缀；不连续的证据说明中间有 clobber，停止。
+        }
+        bool floatsComplete = true;
+        unsigned floatPrefix = 0;
+        for (const AbiFacts::RegisterSlot &slot : Abi.FloatInputsInOrder) {
+          llvm::GlobalVariable *global = unitForGlobalName(slot.UnitName);
+          if (global == nullptr || seen.count(global) == 0) {
+            floatsComplete = false;
+            break;
+          }
+          ++floatPrefix;
+        }
+        site.IntegerPrefix = std::max(site.IntegerPrefix, integerPrefix);
+        site.FloatPrefix = std::max(site.FloatPrefix, floatPrefix);
+        for (llvm::CallInst *node : callOutsAfter(call)) {
+          std::optional<NativeRegisterBoundaryInfo> info =
+              parseNativeRegisterBoundary(*node);
+          if (!info) {
+            continue;
+          }
+          if (unitIsAbiOutput(info->Global, /*isFloat=*/false)) {
+            site.ReadsIntegerReturn = true;
+          }
+          if (unitIsAbiOutput(info->Global, /*isFloat=*/true)) {
+            site.ReadsFloatReturn = true;
+          }
+        }
+      }
+    }
+    for (auto &[callee, site] : evidence) {
+      if (!site.HasCallsite) {
+        continue;
+      }
+      SignatureShape shape;
+      unsigned integerCount = site.IntegerPrefix;
+      for (unsigned index = 0; index < integerCount; ++index) {
+        llvm::GlobalVariable *global = unitForGlobalName(
+            Abi.IntegerInputsInOrder[index].UnitName);
+        if (global == nullptr) {
+          continue;
+        }
+        NativeSignatureSlot slot;
+        slot.Kind = NativeSignatureSlotKind::IntegerRegister;
+        slot.Unit = &Units.at(global);
+        slot.OffsetBits = Abi.IntegerInputsInOrder[index].OffsetBits;
+        slot.SizeBits =
+            AbiSlotSizeBits(Abi.IntegerInputsInOrder[index], Widths[global]);
+        slot.LlvmType = llvm::IntegerType::get(Module.getContext(), slot.SizeBits);
+        shape.Params.push_back(slot);
+      }
+      for (unsigned index = 0; index < site.FloatPrefix; ++index) {
+        llvm::GlobalVariable *global = unitForGlobalName(
+            Abi.FloatInputsInOrder[index].UnitName);
+        if (global == nullptr) {
+          continue;
+        }
+        NativeSignatureSlot slot;
+        slot.Kind = NativeSignatureSlotKind::FloatRegister;
+        slot.Unit = &Units.at(global);
+        slot.OffsetBits = Abi.FloatInputsInOrder[index].OffsetBits;
+        slot.SizeBits =
+            AbiSlotSizeBits(Abi.FloatInputsInOrder[index], Widths[global]);
+        slot.LlvmType = slot.SizeBits <= 32
+                            ? llvm::Type::getFloatTy(Module.getContext())
+                            : llvm::Type::getDoubleTy(Module.getContext());
+        shape.Params.push_back(slot);
+      }
+      if (site.ReadsIntegerReturn && !Abi.IntegerOutputsInOrder.empty()) {
+        const AbiFacts::RegisterSlot &abiSlot = Abi.IntegerOutputsInOrder.front();
+        llvm::GlobalVariable *global = unitForGlobalName(abiSlot.UnitName);
+        if (global != nullptr) {
+          NativeSignatureSlot slot;
+          slot.Kind = NativeSignatureSlotKind::IntegerRegister;
+          slot.Unit = &Units.at(global);
+          slot.OffsetBits = abiSlot.OffsetBits;
+          slot.SizeBits = AbiSlotSizeBits(abiSlot, Widths[global]);
+          slot.LlvmType =
+              llvm::IntegerType::get(Module.getContext(), slot.SizeBits);
+          shape.Returns.push_back(slot);
+        }
+      }
+      if (site.ReadsFloatReturn && !Abi.FloatOutputsInOrder.empty()) {
+        const AbiFacts::RegisterSlot &abiSlot = Abi.FloatOutputsInOrder.front();
+        llvm::GlobalVariable *global = unitForGlobalName(abiSlot.UnitName);
+        if (global != nullptr) {
+          NativeSignatureSlot slot;
+          slot.Kind = NativeSignatureSlotKind::FloatRegister;
+          slot.Unit = &Units.at(global);
+          slot.OffsetBits = abiSlot.OffsetBits;
+          slot.SizeBits = AbiSlotSizeBits(abiSlot, Widths[global]);
+          slot.LlvmType = llvm::Type::getDoubleTy(Module.getContext());
+          shape.Returns.push_back(slot);
+        }
+      }
+      if (shape.Params.empty() && shape.Returns.empty()) {
+        continue;
+      }
+      if (shapeHasStackSlot(shape)) {
+        continue;
+      }
+      ExternalShapes.emplace(callee, std::move(shape));
+      ++Summary.ExternalCallsMaterialized;
+    }
+  }
+
+  static unsigned AbiSlotSizeBits(const AbiFacts::RegisterSlot &slot,
+                                  unsigned registerBits) {
+    return slot.SizeBits == 0 ? registerBits : slot.SizeBits;
+  }
+
+  bool unitIsAbiOutput(llvm::GlobalVariable *global, bool isFloat) const {
+    const auto &slots = isFloat ? Abi.FloatOutputsInOrder
+                                : Abi.IntegerOutputsInOrder;
+    for (const AbiFacts::RegisterSlot &slot : slots) {
+      if (unitForGlobalName(slot.UnitName) == global) {
+        return true;
+      }
+    }
+    return false;
   }
 
   void gatherDemandAndShapes() {
@@ -598,6 +799,82 @@ private:
     }
   }
 
+  bool coveredByFixedSlot(const NativeRegisterBoundaryInfo &info,
+                          const SignatureShape &shape) const {
+    for (const NativeSignatureSlot &slot : shape.Params) {
+      if (slot.Unit == nullptr || slot.Unit->Global != info.Global) {
+        continue;
+      }
+      if (slot.OffsetBits <= info.BitOffset &&
+          info.BitOffset + info.BitWidth <= slot.OffsetBits + slot.SizeBits) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // 变参调用：把没被固定形参消费的 call_in 证据按 ABI 顺序作为 ... 实参。
+  // 整数寄存器 → i64，浮点寄存器 → double/float；调用点证据本身已经过滤过
+  // clobber 派生值（builder 的 emitLocalCallEvidence），所以这里传的就是
+  // 编译器真正为这次调用准备的值。
+  void appendVarArgTails(llvm::IRBuilder<> &builder,
+                         llvm::ArrayRef<llvm::CallInst *> callIns,
+                         const SignatureShape &shape,
+                         std::vector<llvm::Value *> &args) {
+    struct Tail {
+      llvm::Value *Value = nullptr;
+      bool Float = false;
+      unsigned Index = ~0u;
+      unsigned Bits = 0;
+    };
+    std::vector<Tail> tails;
+    for (llvm::CallInst *node : callIns) {
+      std::optional<NativeRegisterBoundaryInfo> info =
+          parseNativeRegisterBoundary(*node);
+      if (!info || coveredByFixedSlot(*info, shape)) {
+        continue;
+      }
+      bool isFloat = false;
+      unsigned index = abiInputIndex(info->Global, isFloat);
+      if (index == ~0u) {
+        continue;
+      }
+      Tail tail;
+      tail.Value = info->Value;
+      tail.Float = isFloat;
+      tail.Index = index;
+      tail.Bits = info->BitWidth;
+      tails.push_back(tail);
+    }
+    std::sort(tails.begin(), tails.end(), [](const Tail &lhs, const Tail &rhs) {
+      if (lhs.Float != rhs.Float) {
+        return !lhs.Float;
+      }
+      return lhs.Index < rhs.Index;
+    });
+    for (const Tail &tail : tails) {
+      if (shape.MaxArgs != 0 && args.size() >= shape.MaxArgs) {
+        break;
+      }
+      llvm::Value *bits = bitsOf(builder, tail.Value, tail.Bits);
+      if (bits == nullptr) {
+        continue;
+      }
+      if (tail.Float && tail.Bits <= 32) {
+        args.push_back(builder.CreateBitCast(
+            bits, llvm::Type::getFloatTy(Module.getContext())));
+      } else if (tail.Float) {
+        llvm::Value *wide = builder.CreateZExtOrTrunc(
+            bits, llvm::Type::getInt64Ty(Module.getContext()));
+        args.push_back(
+            builder.CreateBitCast(wide, llvm::Type::getDoubleTy(Module.getContext())));
+      } else {
+        args.push_back(builder.CreateZExtOrTrunc(
+            bits, llvm::Type::getInt64Ty(Module.getContext())));
+      }
+    }
+  }
+
   void rewriteInternalCall(llvm::CallBase &call) {
     llvm::Function *callee = call.getCalledFunction();
     auto newIt = NewFunctions.find(callee);
@@ -626,6 +903,9 @@ private:
         ++Summary.MissingArgs;
       }
       args.push_back(arg);
+    }
+    if (shape.VarArg) {
+      appendVarArgTails(builder, callIns, shape, args);
     }
     llvm::CallInst *newCall = builder.CreateCall(newCallee, args);
     newCall->setCallingConv(call.getCallingConv());
@@ -1068,6 +1348,18 @@ private:
     }
     for (llvm::Function *function : dead) {
       function->eraseFromParent();
+    }
+    // partial_read 是"读全局寄存器"的纯值操作：lifter 建的声明没有属性，
+    // InstCombine/BDCE 不会删没人用的读。补上 readnone + nounwind + willreturn，
+    // 接口重建后没人观察的读取就会自然消失。
+    for (llvm::Function &function : Module) {
+      if (!function.isDeclaration() ||
+          !function.getName().starts_with("notdec.partial_read.")) {
+        continue;
+      }
+      function.setMemoryEffects(llvm::MemoryEffects::none());
+      function.addFnAttr(llvm::Attribute::NoUnwind);
+      function.addFnAttr(llvm::Attribute::WillReturn);
     }
     runInterfaceSimplification(Module);
   }
