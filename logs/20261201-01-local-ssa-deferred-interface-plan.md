@@ -49,12 +49,17 @@
   - 定义边界 helper（入口值、调用前/调用后寄存器状态、出口值），实现独立的函数内 pass `NativeLocalRegisterSSA`（不依赖函数签名，100% 保持语义等价）。
   - 在局部 Range SSA 中将函数内部分读写直接转成标准位运算 / SSA 值流（含 x86-64 低 32 位写显式 `zext i32 -> i64`），紧接标准 LLVM `InstCombine + BDCE + DCE`。
   - 验证此阶段后 IR 语义等价（LLVM 22 `verify`），并统计自动消除的死标志位、局部死写与局部宽读数量。
-- [ ] **Phase 2：纯只读跨函数分析（`NativeRegisterSummaryAnalysis`）**（下一阶段）
+- [x] **Phase 2：纯只读跨函数分析**（2026-12-01 完成：`register-demand-analysis`
+  stage、边界位级工作队列、入口/返回/边界读/外部返回事实、shape 推导与旧
+  pipeline 交叉验证；见 §6.7–6.8）
   - 基于局部 Range SSA 的符号边界实现只读跨函数分析，**彻底不再修改 IR**：
     1. 第一遍（外部调用点证据采集）：直接检查 `call_in` 的 SSA 定义来源（替代全局 `State` 上手工维护的 `RegisterOriginBits`/`EntryCopies`/`ValueOrigins`），复用 `inferExternalCallShapes` 推断未知外部 / vararg 签名，并完成 `noreturn` 闭包截断。
     2. 第二遍——结构效应（自底向上 SCC，只跑一遍）：计算不变的 `MayBeDefined`、`MayBeEntry`、`NoReturn`，并对内部 callee `MayBeDefined = 0` 的寄存器位接通调用前后的透传关系。
     3. 第二遍——统一跨函数按位被观察位 / 活跃性单调不动点（只跑一遍）：从可观察 sink 与 ABI 根出发，沿函数内 SSA def-use 边与跨函数调用边单调 `|=` 收敛，直接产出精确的 `EntryDemanded`（替代经窄化修正的 `MayUseEntry`）与 `LiveOut`。
-- [ ] **Phase 3：延后接口签名重建（`NativeRegisterInterfaceRewrite`）**
+- [~] **Phase 3：延后接口签名重建（`NativeRegisterInterfaceRewrite`）**
+  （2026-12-01：新 pass/stage 已落地，内部接口、已知/未知外部调用类型化、
+  地址取用 thunk 全部接通，fortune 双架构与 hexx64 verify 通过；剩
+  `interface-pruning` 收口、默认 pipeline 切换与指标对齐）
   - 复用 `RegisterSignatureSlots` / `RegisterSignatureRewrite` 的签名规则（保持默认模式与 `sound` 模式两套策略不变），基于 Phase 2 的只读分析结果确定函数与调用点签名。
   - 将 Phase 1 留下的符号边界节点直接替换为函数形参、调用实参、调用返回值与 `ret` 值；未被接口承载的边界按“接口值 > 寄存器读 > `notdec.unknown`”准则退化为寄存器读。
   - 保留独立的 `post-rewrite cleanup` + `NativeRegisterFinalCleanup` + `InstCombine + BDCE` + `interface-pruning` 收口。
