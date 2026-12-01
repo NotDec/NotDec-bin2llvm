@@ -25,9 +25,9 @@ namespace notdec::bin2llvm {
 //   - 本阶段真正计算的是值层的按位 demanded bits 与跨函数活跃性：
 //       * 从函数内可观察 sink（store/branch/call 实参/ret）与 ABI 根出发；
 //       * 沿 SSA def-use 边反向传播到 entry / call_in / call_out；
-//       * call_out 的需求按 callee 的 MayBeDefined 路由到 callee 的 exit 值
-//         （LiveOut + exit 值需求），未写位回流到 pre；
-//       * 外部/未知 callee 的 call_out 需求：ABI 输出槽位由调用返回值承载，
+//       * call_out 的被观察位按 callee 的 MayBeDefined 路由到 callee 的 exit 值
+//         （LiveOut + exit 值被观察位），未写位回流到 pre；
+//       * 外部/未知 callee 的 call_out 被观察位：ABI 输出槽位由调用返回值承载，
 //         其余位落边界寄存器读（Phase 3 物化）。
 //   单调 worklist，只做按位 `|=`，一遍收敛。见
 //   logs/20261201-01-local-ssa-deferred-interface-plan.md §2.4。
@@ -55,7 +55,7 @@ struct NativeRegisterDemandRegisterFacts {
   llvm::APInt EntryObserved;
   // 函数退出时 caller 还会观察的位。
   llvm::APInt LiveOut;
-  // 入口需求里"可能仍是入口值、且被本函数改写过"的位（旧 ReturnEntryMask）。
+  // 入口被观察位里"可能仍是入口值、且被本函数改写过"的位（旧 ReturnEntryMask）。
   llvm::APInt ReturnEntry;
   // 出口需要、但没有值通道的位（call-clobbered / 无 exit 锚点）：Phase 3 落
   // 寄存器读。
@@ -70,7 +70,7 @@ struct NativeRegisterDemandFunctionFacts {
   std::map<std::string, NativeRegisterDemandRegisterFacts> Registers;
 };
 
-// 单个调用点的需求事实（Phase 3 接口重建按调用点消费）。
+// 单个调用点的被观察位事实（Phase 3 接口重建按调用点消费）。
 struct NativeRegisterDemandCallsiteFacts {
   const llvm::CallBase *Call = nullptr;
   std::string CalleeName;
@@ -81,7 +81,7 @@ struct NativeRegisterDemandCallsiteFacts {
   std::map<std::string, llvm::APInt> MissingEntry;
 };
 
-// 由需求事实按现有 shape 规则推出的"将要重建的接口"（Phase 3 的输入）。
+// 由被观察位事实按现有 shape 规则推出的"将要重建的接口"（Phase 3 的输入）。
 struct NativeRegisterDemandShapeFacts {
   std::string FunctionName;
   unsigned Params = 0;

@@ -166,21 +166,30 @@
     dsh --profile headless \
       --session-id "$SESSION_ID" \
       --permission-mode danger-full-access \
+      --approval-policy never \
       --json - < followup.md > followup.jsonl 2> followup.err
 
 前提：
 
 - 上一次进程必须已经退出（包括被 kill 后，等它真正结束）。
 - 会话必须不是 subagent 会话、有记录的工作目录、且当前 profile 组合了同一个 preset。
-- 权限选项不会被保存，续跑时要重新传 `--permission-mode danger-full-access`。
+- 权限选项不会被保存，续跑时要重新传 `--permission-mode danger-full-access --approval-policy never`。
+- **实战经验（何时不要续跑）**：若原会话已跑超过 ~100 步或上下文超过 ~200k tokens（尤其经历过多轮编译/调试失败），用 `--session-id` 续跑既慢又容易沿用旧假设；不如由编排者总结现状与最小复现，直接起一个**全新的聚焦跟进工单**（例如 `T3b`），效率和准确度都高得多。
 
 不要在同一个会话上并行发两次；第二个调用会失败。
 
 ## 9. 超时与取消
 
-- 建议外层加超时，例如 `timeout 1800 dsh ...`；没有 `timeout` 命令的平台用调用方的
-  子进程超时能力。
-- 超时/中断后：先确认进程退出，再决定是否续跑；被中断的轮次是 `aborted`，不算成功。
+- 建议外层加超时：
+  - 普通代码改动 + 增量单测：`timeout 1800`；
+  - 含 C++ 重链接（`notdec-native-llvm` 单次链接 ~40s）+ 大型快照基准（如 `hexx64` 单次 ~100s）或跨 5+ 文件的复杂工单：`timeout 2400`；
+  - 没有 `timeout` 命令的平台用调用方的子进程超时能力。
+- **超时（`exit=124`）后的处理规范**：先确认进程退出，**不要盲目重跑或 `git checkout`**。实战中 `dsh` 常在最后一步验收/等待长命令时撞超时，实际上代码修改、构建与大部分测试已经完成。正确做法：
+  1. 先查 `git status -s`、`git diff --stat` 和 `tail -n 20 run.jsonl` 判断已做到哪一步；
+  2. 若核心改动和构建已就绪，由编排者独立补跑最后一步验证与 `git diff` 审计，通过即可直接验收提交；
+  3. 若确有未完成项，再开聚焦跟进工单补齐。
+- 观察后台运行中的 `dsh` 进度时，用单次快照命令查看即可（不要在循环里高频轮询）：
+  `tail -n 8 run.jsonl | jq -c '{type, step, tool: (.name // .tool // null)}'`
 - 不要对失败、超时、被取消的运行自动重试；先读 `final.reason` / `error` 再判断。
 
 ## 10. 并发
@@ -188,7 +197,7 @@
 - 一个会话同一时刻只允许一个写者。同一 `session-id` 并行调用会报
   “already owned by an active write handle”。
 - 需要并行：不要传 `--session-id`，每路各跑一个新会话，各自记录 sessionId。
-- 并行任务不要写同一个目录，否则 agent 之间会互相覆盖。
+- 并行任务不要写同一个目录，否则 agent 之间会互相覆盖；**编排者在 `dsh` 运行期间也不要编辑同一工作区里的任何文件**（包括文档/日志），等 `dsh` 退出后再统一审计、更新日志并提交。
 
 ## 11. 常见现象与处理
 
@@ -199,6 +208,7 @@
 | `dsh: TRANSPORT: ... ECONNRESET` | 宿主 shell 注入了 `LD_PRELOAD=libproxychains.so.4`，导致 Node.js 异步 TLS 建连失败 | 经用户确认允许直连时用 `env -u LD_PRELOAD dsh ...`，或改用 `HTTP_PROXY`/`HTTPS_PROXY` + `NODE_USE_ENV_PROXY=1` |
 | 输出空行，退出 1 | 没有产生任何 assistant 消息 | 检查任务是否为空、模型是否可用 |
 | 退出 0 但 `final.reason.kind != completed` | 轮次没正常闭合 | 按失败报告，不要重试 |
+| 退出 124 且 stderr 出现 `flush on a closed handle` | 外层 `timeout` 触发 SIGTERM，日志句柄关闭时缓冲未刷完 | 正常超时现象；按 §9 检查 `git diff` 与 `tail run.jsonl` 评估是否已完成主要工作 |
 | `session ... already owned` | 同会话有别的进程在写 | 等它退出，或换新会话 |
 | 事件里出现 `truncated` | 单条事件超限 | 去会话日志读完整内容 |
 | 首次运行很慢 | headless profile 首次初始化 | 正常，不要中断 |

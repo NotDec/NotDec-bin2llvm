@@ -10,6 +10,7 @@
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/STLExtras.h"
 
 #include <cstdlib>
 #include "llvm/IR/CFG.h"
@@ -87,69 +88,126 @@ llvm::APInt normalize(const llvm::APInt &mask, unsigned width) {
 
 // 未逃逸 native frame 的识别。Phase 2 的未逃逸帧槽 store 不是观察点，只有
 // 同帧存在被观察的 load、或该槽是某个可分析调用点的传出栈实参时，store 的
-// value 才进入使用闭包。复制自 stack/NativeSpillReloadForward.cpp 的保守判据：
-// keep 标记不算逃逸，其他把帧指针交给 callee / 存进内存 / 返回的用法都跳过。
-llvm::AllocaInst *nativeFrameAllocaOf(llvm::Value *value) {
-  value = value->stripPointerCasts();
-  if (auto *alloca = llvm::dyn_cast<llvm::AllocaInst>(value)) {
-    if (alloca->hasName() &&
-        alloca->getName().starts_with("notdec_stack.native")) {
-      return alloca;
+// value 才进入使用闭包。所以逃逸判定必须沿整数派生的地址链完整走到叶子：
+// 只要帧地址可能交给 callee、存进内存或返回，整个函数就不能按未逃逸帧处理。
+// 允许穿透常量地址派生（cast/GEP/ptrtoint/inttoptr/zext/trunc/add/sub/or），
+// 只接受 load/store 的指针操作数与 native_frame.keep 作为终端使用。
+bool nativeFrameEscapes(llvm::AllocaInst &frame) {
+  llvm::SmallVector<llvm::Value *, 16> worklist{&frame};
+  llvm::SmallPtrSet<llvm::Value *, 16> seen;
+  while (!worklist.empty()) {
+    llvm::Value *value = worklist.pop_back_val();
+    if (!seen.insert(value).second) {
+      continue;
     }
-    return nullptr;
-  }
-  if (auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(value)) {
-    return nativeFrameAllocaOf(gep->getPointerOperand());
-  }
-  return nullptr;
-}
-
-bool nativeFrameObjectEscapes(llvm::Function &function) {
-  for (llvm::Instruction &instruction : llvm::instructions(function)) {
-    for (llvm::Use &operand : instruction.operands()) {
-      llvm::Value *value = operand.get();
-      if (nativeFrameAllocaOf(value) == nullptr) {
+    for (llvm::User *user : value->users()) {
+      if (auto *cast = llvm::dyn_cast<llvm::BitCastInst>(user)) {
+        if (cast->getOperand(0) != value) {
+          return true;
+        }
+        worklist.push_back(cast);
         continue;
       }
-      if (auto *load = llvm::dyn_cast<llvm::LoadInst>(&instruction)) {
-        if (load->getPointerOperand() == value) {
-          continue;
+      if (auto *cast = llvm::dyn_cast<llvm::AddrSpaceCastInst>(user)) {
+        if (cast->getOperand(0) != value) {
+          return true;
         }
+        worklist.push_back(cast);
+        continue;
       }
-      if (auto *store = llvm::dyn_cast<llvm::StoreInst>(&instruction)) {
-        if (store->getPointerOperand() == value) {
+      if (auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(user)) {
+        if (gep->getPointerOperand() != value) {
+          return true;
+        }
+        worklist.push_back(gep);
+        continue;
+      }
+      if (auto *cast = llvm::dyn_cast<llvm::PtrToIntInst>(user)) {
+        if (cast->getOperand(0) != value) {
+          return true;
+        }
+        worklist.push_back(cast);
+        continue;
+      }
+      if (auto *cast = llvm::dyn_cast<llvm::IntToPtrInst>(user)) {
+        if (cast->getOperand(0) != value) {
+          return true;
+        }
+        worklist.push_back(cast);
+        continue;
+      }
+      if (auto *cast = llvm::dyn_cast<llvm::ZExtInst>(user)) {
+        if (cast->getOperand(0) != value) {
+          return true;
+        }
+        worklist.push_back(cast);
+        continue;
+      }
+      if (auto *cast = llvm::dyn_cast<llvm::TruncInst>(user)) {
+        if (cast->getOperand(0) != value) {
+          return true;
+        }
+        worklist.push_back(cast);
+        continue;
+      }
+      if (auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(user)) {
+        // 只允许与常量做 add/sub/or：非常量二元运算可能把帧地址与任意值
+        // 混合，无法再证明它仍是帧内偏移。
+        bool constantDerived = false;
+        if (binary->getOperand(0) == value) {
+          constantDerived =
+              llvm::isa<llvm::ConstantInt>(binary->getOperand(1));
+        } else if (binary->getOperand(1) == value) {
+          constantDerived =
+              llvm::isa<llvm::ConstantInt>(binary->getOperand(0));
+        }
+        if (!constantDerived ||
+            (binary->getOpcode() != llvm::Instruction::Add &&
+             binary->getOpcode() != llvm::Instruction::Sub &&
+             binary->getOpcode() != llvm::Instruction::Or)) {
+          return true;
+        }
+        worklist.push_back(binary);
+        continue;
+      }
+      if (auto *load = llvm::dyn_cast<llvm::LoadInst>(user)) {
+        if (load->getPointerOperand() != value) {
+          return true;
+        }
+        continue;
+      }
+      if (auto *store = llvm::dyn_cast<llvm::StoreInst>(user)) {
+        // 作为 value 存进内存就是逃逸；只有 pointer 操作数是允许的终端使用。
+        if (store->getPointerOperand() != value ||
+            store->getValueOperand() == value) {
+          return true;
+        }
+        continue;
+      }
+      if (auto *call = llvm::dyn_cast<llvm::CallBase>(user)) {
+        llvm::Function *callee = call->getCalledFunction();
+        if (callee != nullptr &&
+            callee->getName() == "notdec.register.native_frame.keep" &&
+            llvm::is_contained(call->args(), value)) {
           continue;
         }
         return true;
       }
-      if (auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(&instruction)) {
-        if (gep->getPointerOperand() == value) {
-          continue;
-        }
-      }
-      if (auto *cast = llvm::dyn_cast<llvm::BitCastInst>(&instruction)) {
-        if (cast->getOperand(0) == value) {
-          continue;
-        }
-      }
-      if (auto *cast =
-              llvm::dyn_cast<llvm::AddrSpaceCastInst>(&instruction)) {
-        if (cast->getOperand(0) == value) {
-          continue;
-        }
-      }
-      if (llvm::isa<llvm::PtrToIntInst>(instruction) ||
-          llvm::isa<llvm::IntToPtrInst>(instruction) ||
-          llvm::isa<llvm::BinaryOperator>(instruction)) {
-        continue;
-      }
-      if (auto *call = llvm::dyn_cast<llvm::CallBase>(&instruction)) {
-        llvm::Function *callee = call->getCalledFunction();
-        if (callee != nullptr &&
-            callee->getName() == "notdec.register.native_frame.keep") {
-          continue;
-        }
-      }
+      // ret / phi / select / call_in / 普通 call / 其他内建：一律逃逸。
+      return true;
+    }
+  }
+  return false;
+}
+
+bool nativeFrameObjectEscapes(llvm::Function &function) {
+  for (llvm::Instruction &instruction : llvm::instructions(function)) {
+    auto *alloca = llvm::dyn_cast<llvm::AllocaInst>(&instruction);
+    if (alloca == nullptr || !alloca->hasName() ||
+        !alloca->getName().starts_with("notdec_stack.native")) {
+      continue;
+    }
+    if (nativeFrameEscapes(*alloca)) {
       return true;
     }
   }
@@ -267,7 +325,7 @@ public:
 
   NativeRegisterDemandSummary run() {
     countInstructions(beforeInstructionCount, beforeMetadataCount);
-    seed();
+    initializeObservations();
     while (!Worklist.empty()) {
       llvm::Value *value = Worklist.front();
       Worklist.pop_front();
@@ -692,7 +750,7 @@ private:
   // 调用点的传出栈实参槽是 store 的另一类观察者：槽位在 callee 入口坐标
   // [StackOffset, StackOffset+Size) 上。按调用点的当前 SP 映射回 caller 的
   // native frame，再把最近到达 store 的 value 纳入使用闭包。
-  void seedOutgoingStackArguments(llvm::CallBase &call) {
+  void initializeOutgoingStackArguments(llvm::CallBase &call) {
     llvm::Function *function = call.getFunction();
     if (function == nullptr || !isAnalyzableCall(call)) {
       return;
@@ -773,16 +831,16 @@ private:
     return it == Demand.end() ? llvm::APInt() : it->second;
   }
 
-  void seed() {
+  void initializeObservations() {
     for (llvm::Function &function : Module) {
       if (function.isDeclaration()) {
         continue;
       }
       if (Callers.count(&function) == 0) {
-        seedAbiReturnLive(function);
+        initializeAbiReturnLive(function);
       }
       if (Options.Sound) {
-        seedCarrierFirst(function);
+        initializeCarrierFirst(function);
       }
       for (llvm::Instruction &inst : llvm::instructions(function)) {
         if (auto *ret = llvm::dyn_cast<llvm::ReturnInst>(&inst)) {
@@ -813,7 +871,7 @@ private:
           if (nonEscapingFrameAddress(*store, store->getPointerOperand())) {
             continue;
           }
-          seedAddressChain(store->getPointerOperand());
+          initializeAddressChain(store->getPointerOperand());
           enqueue(store->getValueOperand(), fullMaskFor(store->getValueOperand()));
           continue;
         }
@@ -824,7 +882,7 @@ private:
             // 残留的寄存器读（x87/未解析）：边界读，不再往上传。
             continue;
           }
-          seedAddressChain(load->getPointerOperand());
+          initializeAddressChain(load->getPointerOperand());
           continue;
         }
         auto *call = llvm::dyn_cast<llvm::CallInst>(&inst);
@@ -849,7 +907,7 @@ private:
             bool calleeHasFacts =
                 callee != nullptr && !callee->isDeclaration() &&
                 Facts.count(callee) != 0;
-            // 外部/未知 callee 会读这些 ABI 输入槽；内部 callee 的入口需求由
+            // 外部/未知 callee 会读这些 ABI 输入槽；内部 callee 的入口被观察位由
             // EntryDemanded 反向驱动（见 addEntryDemanded）。
             if (!calleeHasFacts) {
               enqueue(boundary->Value, fullMaskFor(boundary->Value));
@@ -860,7 +918,7 @@ private:
         if (!isAnalyzableCall(*call)) {
           continue;
         }
-        seedOutgoingStackArguments(*call);
+        initializeOutgoingStackArguments(*call);
         for (llvm::Value *arg : call->args()) {
           enqueue(arg, fullMaskFor(arg));
         }
@@ -868,7 +926,7 @@ private:
     }
   }
 
-  void seedAddressChain(llvm::Value *value) {
+  void initializeAddressChain(llvm::Value *value) {
     llvm::SmallVector<llvm::Value *, 8> worklist{value};
     llvm::SmallPtrSet<llvm::Value *, 8> seen;
     unsigned budget = 32;
@@ -895,7 +953,7 @@ private:
     }
   }
 
-  void seedAbiReturnLive(llvm::Function &function) {
+  void initializeAbiReturnLive(llvm::Function &function) {
     if (Abi.IntegerOutputsInOrder.empty()) {
       return;
     }
@@ -921,7 +979,7 @@ private:
     addLiveOut(&function, global, mask);
   }
 
-  void seedCarrierFirst(llvm::Function &function) {
+  void initializeCarrierFirst(llvm::Function &function) {
     auto factsIt = Facts.find(&function);
     if (factsIt == Facts.end()) {
       return;
@@ -1325,14 +1383,14 @@ private:
       if (observeFrameLoad(llvm::cast<llvm::LoadInst>(inst), bits)) {
         return;
       }
-      seedAddressChain(inst.getOperand(0));
+      initializeAddressChain(inst.getOperand(0));
       return;
     }
     case llvm::Instruction::GetElementPtr:
     case llvm::Instruction::IntToPtr:
     case llvm::Instruction::PtrToInt:
     case llvm::Instruction::AddrSpaceCast:
-      seedAddressChain(&inst);
+      initializeAddressChain(&inst);
       return;
     case llvm::Instruction::InsertValue:
     case llvm::Instruction::ExtractValue:
@@ -1350,7 +1408,7 @@ private:
       enqueueOperand(1, bits);
       return;
     default:
-      // 没有逐位映射的指令：操作数按满宽保守需求。
+      // 没有逐位映射的指令：操作数按满宽保守地进入被观察位。
       for (llvm::Value *operand : inst.operand_values()) {
         enqueue(operand, fullMaskFor(operand));
       }

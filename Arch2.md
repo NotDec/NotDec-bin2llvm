@@ -295,3 +295,78 @@ R9 的活跃性图从默认模式的 `nodes=1245 sources=10 pass_through=1000` �
 
 结论：sound 模式是接口规模的**上界参考**，不是更好的产物；默认模式的启发式正是把它
 收回来的部分。两者共用同一套事实/活跃性框架。
+
+## 11. 三阶段寄存器消除架构（local SSA → 被观察位分析 → 接口重建）
+
+2026-12-02 收口后的默认寄存器路径不再是单体 `register-elimination`，而是拆成三个职责固定的阶段：
+
+```text
+NativeLocalRegisterSSA
+  -> NativeRegisterDemandAnalysis
+  -> NativeRegisterInterfaceRewrite
+```
+
+CLI stage 名保持不变：`local-register-ssa`、`register-demand-analysis`、`register-interface-rewrite`。默认 pipeline 在 `register-interface-rewrite` 内部调用只读的被观察位分析；独立 stage 保留给快照、诊断和按 stage 重跑。旧 `register-elimination` 只作对照，不再进入默认路径。
+
+### 11.1 阶段职责
+
+1. **`NativeLocalRegisterSSA`（建局部 range SSA 与符号边界）**
+   - 前置规整：noreturn 截断、canary 清理、寄存器指针 PHI / x87 窗口规整、变参序言恢复、spill/reload 前向。
+   - 先跑一遍 summary 取得结构效应，再逐函数构建按位区间的 SSA；寄存器全局的读写成显式值、PHI 和 `notdec.partial_read` / `notdec.partial_write`。
+   - 每个真实调用点拆成 `call_in`（调用前值）与 `call_out`（调用后状态）节点；函数入口/出口生成 `entry` / `exit` 节点。之后跑局部 InstCombine/BDCE/SimplifyCFG，但保留这些边界节点。
+   - 产出是“值图 + 符号边界”，接口签名尚未确定。
+
+2. **`NativeRegisterDemandAnalysis`（纯只读的被观察位分析）**
+   - 从 `!notdec.register.summary` 读取结构效应事实（`MayBeEntry` / `MayBeDefined` / `MayUseEntry` / `NoReturn`），不修改 IR，也不重算这些事实。
+   - 从 store、branch/switch、ret、调用实参与 ABI 根出发，沿 SSA def-use 反向传播按位被观察位，单调 worklist 只做 `|=`。
+   - 每个函数 × 寄存器产出 `EntryDemanded`、`EntryObserved`、`LiveOut`、`ReturnEntry`、`BoundaryRead`、`ExternalReturn`；`call_out` 的被观察位按 callee 的 `MayBeDefined` 路由到 callee 的 `exit` 值，外部/未知 callee 的输出位走调用返回值，其余位落边界寄存器读。
+   - 同时生成每个调用点的被观察位事实和待重建接口 shape，供第三阶段直接消费。
+
+3. **`NativeRegisterInterfaceRewrite`（接口重建与物化）**
+   - 按 shape 创建替换函数，重写内部调用、间接调用和函数体，最后删除旧函数。
+   - 接口值优先：能由入口形参 / 返回槽 / 调用点实参承载的位用接口值；承载不了的位才落寄存器读；寄存器读仍保留寄存器、位段和位置。`notdec.unknown` 只作为最后手段。
+   - 边界两侧闭合：callee 返回槽里可能仍是入口值的位由入口形参承载；callee 入口需要的位在每个调用点都必须有 range SSA 值、调用者形参或寄存器读答得出来。
+   - 未读帧槽的保存只在调用点重写完成后才允许删除，避免把“唯一读者在 callee 的传出栈实参”提前清掉。
+
+### 11.2 边界节点与调用点绑定
+
+四类节点都只是寄存器值流的显式表示，不读写真实内存：
+
+```text
+entry   : %v = call iW @notdec.reg.entry.iW(ptr @REG, i64 bitOffset)
+call_in :      call void @notdec.reg.call_in.iW(ptr @REG, i64 bitOffset, iW %pre, i64 callsiteId)
+call_out: %post = call iW @notdec.reg.call_out.iW(ptr @REG, i64 bitOffset, iW %pre, i64 callsiteId)
+exit    :      call void @notdec.reg.exit.iW(ptr @REG, i64 bitOffset, iW %val)
+```
+
+- `entry` / `call_out` 是纯值节点，无使用者时可被 DCE；`call_in` / `exit` 是锚点，防止另一侧还要用的值被提前删掉。
+- `!notdec.callsite` 元数据和常量 `callsiteId` 同时挂在真实调用与 `call_in` / `call_out` 上。块克隆产生多个同 id 调用时，`call_in` 在本块向后找所属调用，`call_out` 先在本块向前找，再按支配关系解析；无法唯一归属时不绑定，避免跨调用点串值。
+
+### 11.3 值优先级与未逃逸帧槽使用闭包
+
+- **值优先级（硬性）**：接口值（入口形参 / 返回槽 / 调用点实参） > 寄存器读 > `notdec.unknown`。未知值优先保留为寄存器读，因为寄存器读保留了“哪个寄存器、哪几位、在哪个位置”，后续还能提升为接口值。
+- **未逃逸帧槽**：`notdec_stack.native` 帧内的 store 默认不是观察点。只有同帧被观察的 load、或该槽是某个可分析调用点的传出栈实参时，最近到达 store 的 value 才进入使用闭包；callee-saved 序言保存因此不会凭空拉出入口形参。
+- **逃逸判定必须覆盖整数派生链**：从函数内所有 `notdec_stack.native` alloca 出发做 worklist，允许穿透 `bitcast` / `addrspacecast` / GEP（仅指针操作数）/ `ptrtoint` / `inttoptr` / `zext` / `trunc` / 与常量做 `add` / `sub` / `or`；只接受 load/store 的指针操作数和 `notdec.register.native_frame.keep` 作为终端。store 的 value 操作数、普通 call / `call_in`、ret、phi、select、非常量二元运算等一律判逃逸。函数内任一帧逃逸，该函数的帧槽 store 就回到普通观察点，防止 `ptrtoint(frame) + off -> call_in(@REG)` 这类传给外部 callee 的地址被误判为未逃逸。
+
+### 11.4 与旧 `register-elimination` 的同条件实测
+
+所有产物都用 LLVM 22 `llvm-as` + `opt -passes=verify` 校验，退出码均为 0；时间用 `/usr/bin/time -f '%e'` 计墙钟。fortune 使用同一 ELF；hexx64 新、旧两路都从同一个快照 `/tmp/phase0-base-snap/001-stack-frame-rewrite-after.bc` 起跑，旧路只把默认配置里的 `local-register-ssa` + `register-interface-rewrite` 换成 `register-elimination`，前后 `instcombine` / `function-pointer-promotion` / `post-rewrite-peephole` / `final-cleanup` / `instcombine` / `erase-dead-helpers` 完全相同。
+
+| 输入 | 路径 | wall s | reads（entry/range/post/place） | reg_stores | partial_writes | unknowns | IR | defs | params |
+|---|---|---:|---|---:|---:|---:|---:|---:|---:|
+| fortune x86_64 | 旧 `register-elimination` | 0.63 | 0 (0/0/0/0) | 0 | 0 | 0 | 291.8 KiB | 13 | 19 |
+| fortune x86_64 | 新默认三阶段 | 0.53 | 0 (0/0/0/0) | 0 | 0 | 0 | 280.2 KiB | 13 | 18 |
+| fortune i386 | 旧 `register-elimination` | 0.65 | 20 (17/0/0/3) | 0 | 0 | 0 | 264.8 KiB | 34 | 46 |
+| fortune i386 | 新默认三阶段 | 0.60 | 20 (20/0/0/0) | 0 | 0 | 0 | 264.6 KiB | 34 | 38 |
+| hexx64 | 旧 `register-elimination` | 179.91 | 601 (343/179/61/18) | 6 | 0 | 19 | 73.74 MiB | 6187 | 13747 |
+| hexx64 | 新默认三阶段 | 99.60 | 1567 (1044/523/0/0) | 14 | 57 | 0 | 69.85 MiB | 6187 | 13435 |
+
+fortune 旧路使用 fixture 里的外部原型覆盖（含 `recode_new_request`），新默认路使用内置原型表；其余输入和下游 stage 相同。hexx64 两路都没有外部原型覆盖。
+
+读数解释：
+
+- 新路径在 hexx64 上少 19 条 `notdec.unknown`、少 312 个入口形参、IR 小 3.89 MiB、墙钟快 44.6%，并且没有 `post_call` / `placeholder` 读；代价是寄存器读从 601 升到 1567、`partial_writes` 从 0 升到 57、`reg_stores` 从 6 升到 14。
+- 多出的读里最大的一项是 8 个 ZMM 各 59 次整宽 `load i512`（共 472 条），实际只取低 64 位；这是接口重建对宽向量 gap read 的当前形态，不是观察不到的死读（`unobserved=0`）。其余增量主要是入口/range_entry 读：旧路用 `post_call` 占位和少量 unknown 换掉的位，新路保留成可继续提升的寄存器读。
+- 按“接口值 > 寄存器读 > unknown”的优先级，这些寄存器读比旧路的 unknown 更可恢复；但它们仍是 Phase 4 应继续收窄的对象。
+
+**结论**：新三阶段路径具备作为默认路径进入 Phase 4 的正确性和性能条件（6/6 产物 verify 通过，hexx64 更快更小、unknown 清零、形参更少）。Phase 4 删除旧窄化代码可以启动，但建议把“ZMM 整宽 gap read 收窄为按被观察位的 partial read”和“57 条 partial_write 收口”作为 Phase 4 的第一组任务；若要求寄存器读数量先与旧路持平，则应先完成这两项再删旧码，而不是回退到旧路的 unknown / post_call 占位表示。

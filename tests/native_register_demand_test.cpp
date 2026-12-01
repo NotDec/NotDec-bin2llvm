@@ -307,6 +307,89 @@ bool testNonEscapingFrameUseClosure() {
          verifyOk(module, "module failed verifier after frame closure demand");
 }
 
+// ptrtoint 派生的帧地址经 call_in 交给外部 callee 时，该帧已经逃逸，不能再按
+// 未逃逸帧槽跳过它的 store：写入该帧的入口值必须进入被观察位并成为入口形参，
+// 即使函数内没有对该偏移的 load。
+bool testPtrToIntDerivedFrameEscape() {
+  llvm::LLVMContext context;
+  llvm::Module module("demand-ptrtoint-frame-escape", context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAbi(module);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  (void)createRegisterGlobal(module, "RSP");
+
+  llvm::FunctionCallee keep = module.getOrInsertFunction(
+      "notdec.register.native_frame.keep",
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context),
+                              {llvm::PointerType::get(context, 0)}, false));
+  llvm::Function *external = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {i64}, false),
+      llvm::GlobalValue::ExternalLinkage, "external_callee", module);
+  (void)external;
+
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *function = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "ptrtoint_escape", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Value *entryRdi = notdec::bin2llvm::createNativeRegisterBoundary(
+      builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, rdi, i64,
+      64, 0, nullptr, "RDI.entry");
+  llvm::AllocaInst *frame =
+      builder.CreateAlloca(llvm::ArrayType::get(builder.getInt8Ty(), 32),
+                           nullptr, "notdec_stack.native");
+  builder.CreateCall(keep, {frame});
+  llvm::Value *slot = builder.CreateInBoundsGEP(
+      frame->getAllocatedType(), frame,
+      {builder.getInt64(0), builder.getInt64(0)}, "frame.slot");
+  builder.CreateStore(entryRdi, slot);
+  // 帧地址经 ptrtoint -> add 变成整数，再作为调用点 RDI 的值交给外部 callee。
+  llvm::Value *frameInt = builder.CreatePtrToInt(frame, i64, "frame.int");
+  llvm::Value *derived =
+      builder.CreateAdd(frameInt, builder.getInt64(8), "frame.int.slot");
+  notdec::bin2llvm::createNativeRegisterBoundary(
+      builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn, rdi, i64,
+      64, 0, derived, "RDI.call_in", /*callsiteId=*/1);
+  llvm::CallInst *call = builder.CreateCall(external, {derived});
+  notdec::bin2llvm::setNativeRegisterCallsiteId(*call, 1);
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  const auto *facts = functionFacts(summary, "ptrtoint_escape");
+  bool ok = expect(facts != nullptr, "ptrtoint escape function facts missing");
+  if (facts != nullptr) {
+    const auto *rdiFacts = registerFacts(*facts, "RDI");
+    ok &= expect(rdiFacts != nullptr, "ptrtoint escape RDI facts missing");
+    ok &= expect(rdiFacts != nullptr &&
+                     maskEquals(rdiFacts->EntryDemanded, 64, ~0ULL),
+                 "escaping frame store no longer observed the RDI entry value");
+    ok &= expect(rdiFacts != nullptr &&
+                     maskEquals(rdiFacts->EntryObserved, 64, ~0ULL),
+                 "escaping frame store was not recorded as observed");
+  }
+  const notdec::bin2llvm::NativeRegisterDemandShapeFacts *shape = nullptr;
+  for (const auto &candidate : summary.Shapes) {
+    if (candidate.FunctionName == "ptrtoint_escape") {
+      shape = &candidate;
+    }
+  }
+  ok &= expect(shape != nullptr, "ptrtoint escape demand shape missing");
+  ok &= expect(shape != nullptr && shape->Params == 1 &&
+                   shape->ParamWidths.count("RDI") != 0 &&
+                   shape->ParamWidths.at("RDI") == 64,
+               "escaping frame store did not turn RDI into an entry parameter");
+  return ok &&
+         verifyOk(module, "module failed verifier after ptrtoint frame escape");
+}
+
 } // namespace
 
 int main() {
@@ -315,5 +398,6 @@ int main() {
   ok &= testDeadEntryReadIsNotDemanded();
   ok &= testExternalCallBoundaryRead();
   ok &= testNonEscapingFrameUseClosure();
+  ok &= testPtrToIntDerivedFrameEscape();
   return ok ? 0 : 1;
 }

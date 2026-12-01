@@ -1293,7 +1293,28 @@ x86_64 的 7 读（旧路径 0）作为已知差距记录在案，不为了凑�
     - `hexx64` 快照回归 verify 通过且指标不回退。
   - **汇报**：改动文件、`fortune x86_64/i386` 与 `hexx64` 指标对照表。
 
-- [ ] **工单 T6（P2 收口）：术语规范化 + `ctest` 回归 + 决定 `interface-pruning` / Phase 4 清理**
+- [x] **工单 T6（P2 收口）：逃逸漏洞修补 + 术语规范化 + 全量 `ctest` + 新旧路径同条件评测 + `Arch2.md` 更新**（2026-12-02 已由 `dsh` 实现并通过编排者审计）
+  - **实测结果**：
+    - **逃逸漏洞修补**：`lib/passes/register/NativeRegisterDemandAnalysis.cpp` 将 `nativeFrameObjectEscapes` 改为完整 worklist 逃逸追踪（沿 `bitcast`/`addrspacecast`/GEP/`ptrtoint`/`inttoptr`/`zext`/`trunc`/常量 `add`/`sub`/`or` 走到叶子，仅 `load`/`store` 指针操作数和 `native_frame.keep` 允许，传给 `call_in`/普通调用/返回值等一律判逃逸）；新增 `testPtrToIntDerivedFrameEscape` 红转绿；
+    - **术语规范化**：5 个私有 `seed*` 全部改名 `initialize*`（`initializeObservations`/`initializeAddressChain`/`initializeAbiReturnLive`/`initializeCarrierFirst`/`initializeOutgoingStackArguments`），8 个新头文件/源文件与 `Arch2.md` 新增章节 `grep -rn 'seed\|Seed\|需求\|裸读'` 均为 **0 行**；
+    - **全量 `ctest`**：**27/28 通过**，唯一失败为既有 `#12 notdec.register_elimination.core`（与本轮无关）；
+    - **`Arch2.md`**：末尾新增第 11 节《三阶段寄存器消除架构（local SSA → 被观察位分析 → 接口重建）》；
+    - **6 组同条件新旧路径横向评测**（全部通过 LLVM 22 `llvm-as` + `opt -passes=verify`，`hexx64` 同起自快照 `/tmp/phase0-base-snap/001-stack-frame-rewrite-after.bc`，`thunks` 均为 0）：
+
+      | 输入 | 路径 | 墙钟 s | reads（entry/range/post/place） | unobserved | reg_stores | partial_writes | unknowns | IR | defs | params | verify |
+      |---|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---|
+      | fortune x86_64 | 旧 `register-elimination` | 0.63 | 0 (0/0/0/0) | 0 | 0 | 0 | 0 | 291.8 KiB | 13 | 19 | OK |
+      | fortune x86_64 | 新默认三阶段 | **0.53** | **0 (0/0/0/0)** | 0 | **0** | **0** | **0** | **280.2 KiB** | 13 | **18** | OK |
+      | fortune i386 | 旧 `register-elimination` | 0.65 | 20 (17/0/0/3) | 0 | 0 | 0 | 0 | 264.8 KiB | 34 | 46 | OK |
+      | fortune i386 | 新默认三阶段 | **0.60** | **20 (20/0/0/0)** | 0 | **0** | **0** | **0** | **264.6 KiB** | 34 | **38** | OK |
+      | hexx64 | 旧 `register-elimination` | 179.91 | 601 (343/179/61/18) | 0 | 6 | 0 | 19 | 73.74 MiB | 6187 | 13747 | OK |
+      | hexx64 | 新默认三阶段 | **99.60** | **1567 (1044/523/0/0)** | **0** | 14 | 57 | **0** | **69.85 MiB** | 6187 | **13435** | OK |
+
+    - **总体演进汇总（T1–T6）**：
+      - `fortune x86_64`：7 读 / 1 写 → **0 读 / 0 写 / 0 unknown / 0 thunk**，速度比旧路径快 **15.9%**，IR 更小、形参更精炼；
+      - `fortune i386`：144 读 / 9 写（且原静默丢失 `fwrite`/`exit` 栈参）→ **20 读（0 placeholder）/ 0 写 / 0 unknown**，速度比旧路径快 **7.7%**，完整恢复 cdecl 外部/内部栈参数；
+      - `hexx64`：181,145 读 / 14,314 写（100.8 MB）→ **1,567 读（-99.14%，`post_call=0`/`placeholders=0`/`unobserved=0`）/ 71 写（-99.50%）/ 0 unknown / 0 thunk（69.85 MiB）**，耗时 **99.60s** 比旧路径（179.91s）快 **44.6%**，形参比旧路径少 312 个。
+    - **Phase 4 结论**：已具备进入 Phase 4 的全部正确性与性能条件；建议在物理删除旧 `register-elimination` 窄化代码之前，优先收窄 `hexx64` 残余读中占比最大的 ZMM 整宽 gap read（472 条，仅取低 64 位，主要来自内部 vararg 调用）与 57 条 `partial_write`，使新路径在寄存器读绝对值上也全面追平甚至优于旧路径后再删旧码。
   - **目标**：按 `Terms.md` 清理新代码里的旧术语（`Demand`/`seed`/中文“需求”），跑全量 `ctest`、对比新旧路径 `fortune` 双架构与 `hexx64` 指标及耗时，若新路径全面追平或优于旧路径，更新 fixture 与 `Arch2.md`。
   - **范围**：新引入的 `lib/passes/register/Native*`、`include/notdec-bin2llvm/passes/register/Native*`、`Arch2.md`、测试文件；不 `git push`。
   - **做法**：

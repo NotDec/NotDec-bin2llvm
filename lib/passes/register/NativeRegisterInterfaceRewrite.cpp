@@ -362,7 +362,7 @@ public:
       auto *type = llvm::dyn_cast<llvm::IntegerType>(global->getValueType());
       Widths.emplace(global, type == nullptr ? 0u : type->getBitWidth());
     }
-    // 栈指针不是函数接口值：接口重建、需求分析和后置栈帧清理都必须把它
+    // 栈指针不是函数接口值：接口重建、被观察位分析和后置栈帧清理都必须把它
     // 当作 ignored register，否则会为 ESP/RSP 生成入口形参/边界读。
     if (!Abi.StackPointer.empty()) {
       Options.IgnoredRegisters.insert(Abi.StackPointer);
