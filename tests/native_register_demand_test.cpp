@@ -1,5 +1,7 @@
 #include "RegisterTestHarness.h"
 
+#include "notdec-bin2llvm/intrinsics/NativeRegisterBoundary.h"
+
 #include "notdec-bin2llvm/passes/register/NativeLocalRegisterSSA.h"
 #include "notdec-bin2llvm/passes/register/NativeRegisterDemandAnalysis.h"
 
@@ -213,6 +215,98 @@ bool testExternalCallBoundaryRead() {
   return ok && verifyOk(module, "module failed verifier after external boundary");
 }
 
+// Phase 2 未逃逸帧槽使用闭包：
+// - 只被存进帧槽、槽从未被 load 的 callee-saved 入口值不产生形参；
+// - 同偏移有被观察 load 时，反向传播到 store 的 value；
+// - 槽是已知外部调用点的传出栈实参时，也从调用点观察 store 的 value。
+bool testNonEscapingFrameUseClosure() {
+  llvm::LLVMContext context;
+  llvm::Module module("demand-frame-closure", context);
+  module.setDataLayout("e-p:32:32");
+  attachI386StackTestAbi(module);
+  llvm::Type *i32 = llvm::Type::getInt32Ty(context);
+  (void)createRegisterGlobal(module, "ESP", i32, 0, 4);
+  llvm::GlobalVariable *ebx =
+      createRegisterGlobal(module, "EBX", i32, 0, 4);
+  auto *sink = new llvm::GlobalVariable(
+      module, i32, false, llvm::GlobalValue::ExternalLinkage, nullptr, "sink");
+
+  llvm::FunctionCallee keep = module.getOrInsertFunction(
+      "notdec.register.native_frame.keep",
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context),
+                              {llvm::PointerType::get(context, 0)}, false));
+  llvm::Function *exitDecl = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false),
+      llvm::GlobalValue::ExternalLinkage, "exit", module);
+  (void)exitDecl;
+
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  auto buildFunction = [&](llvm::StringRef name, bool observedLoad,
+                           bool outgoingStackArg) -> llvm::Function * {
+    llvm::Function *function = llvm::Function::Create(
+        voidType, llvm::GlobalValue::InternalLinkage, name, module);
+    llvm::BasicBlock *entry =
+        llvm::BasicBlock::Create(context, "entry", function);
+    llvm::IRBuilder<> builder(entry);
+    llvm::Value *entryEbx = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, ebx, i32,
+        32, 0, nullptr, "EBX.entry");
+    llvm::AllocaInst *frame =
+        builder.CreateAlloca(llvm::ArrayType::get(builder.getInt8Ty(), 32),
+                             nullptr, "notdec_stack.native");
+    builder.CreateCall(keep, {frame});
+    llvm::Value *slot = builder.CreateInBoundsGEP(
+        frame->getAllocatedType(), frame,
+        {builder.getInt64(0), builder.getInt64(0)}, "frame.slot");
+    builder.CreateStore(entryEbx, slot);
+    if (observedLoad) {
+      llvm::Value *reloaded = builder.CreateLoad(i32, slot, "frame.reload");
+      builder.CreateStore(reloaded, sink);
+    }
+    if (outgoingStackArg) {
+      builder.CreateCall(exitDecl);
+      builder.CreateRetVoid();
+    } else {
+      builder.CreateRetVoid();
+    }
+    return function;
+  };
+
+  buildFunction("frame_unread", false, false);
+  buildFunction("frame_observed_load", true, false);
+  buildFunction("frame_outgoing_arg", false, true);
+
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  auto ebxDemand = [&](llvm::StringRef name, uint64_t expected,
+                       const char *message) {
+    const auto *facts = functionFacts(summary, name);
+    if (!expect(facts != nullptr, "frame closure function facts missing")) {
+      return false;
+    }
+    const auto *ebxFacts = registerFacts(*facts, "EBX");
+    if (!expect(ebxFacts != nullptr, "frame closure EBX facts missing")) {
+      return false;
+    }
+    return expect(maskEquals(ebxFacts->EntryDemanded, 32, expected), message);
+  };
+
+  bool ok = true;
+  ok &= ebxDemand("frame_unread", 0,
+                  "unread frame slot store demanded a callee-saved entry value");
+  ok &= ebxDemand("frame_observed_load", 0xffffffffULL,
+                  "observed frame load did not propagate to its store value");
+  ok &= ebxDemand("frame_outgoing_arg", 0xffffffffULL,
+                  "outgoing stack argument store was not observed at the call");
+  return ok &&
+         verifyOk(module, "module failed verifier after frame closure demand");
+}
+
 } // namespace
 
 int main() {
@@ -220,5 +314,6 @@ int main() {
   ok &= testCrossFunctionDemand();
   ok &= testDeadEntryReadIsNotDemanded();
   ok &= testExternalCallBoundaryRead();
+  ok &= testNonEscapingFrameUseClosure();
   return ok ? 0 : 1;
 }

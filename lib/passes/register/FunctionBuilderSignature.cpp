@@ -196,8 +196,48 @@ llvm::Value *FunctionBuilder::entryRangeInput(llvm::BasicBlock &block,
         return value;
       }
     }
+    if (Options.IgnoredRegisters.count(unit->Name) != 0) {
+      // 栈指针等 IgnoredRegisters 不是接口值，入口读保持普通 `load @ESP` /
+      // `load @RSP`。窄区间也从同一条整宽 load 里切位，不再生成
+      // notdec.partial_read.* 的窄入口读：一条普通 load 既符合旧路径，也
+      // 不会把一个寄存器拆成多条可审计的寄存器读。
+      llvm::Instruction *insertBefore =
+          &*Function.getEntryBlock().getFirstInsertionPt();
+      if (insertBefore == nullptr) {
+        RangeLossCause cause;
+        cause.Reason = "entry_value_unavailable";
+        RangeLossCauses[{&block, range}] = cause;
+        return nullptr;
+      }
+      llvm::Value *full = entryRegisterLoad(*unit, *insertBefore);
+      llvm::Value *value = full;
+      unsigned fullWidth = registerBitWidth(*unit);
+      if (range.BitOffset != 0 || range.BitWidth != fullWidth) {
+        auto *entryInst = llvm::dyn_cast<llvm::Instruction>(full);
+        llvm::Instruction *sliceInsert =
+            entryInst != nullptr && entryInst->getNextNode() != nullptr
+                ? entryInst->getNextNode()
+                : insertBefore;
+        value = extractBitsFromIntegerValue(full, range.BitWidth,
+                                            range.BitOffset, sliceInsert,
+                                            unit->Name + ".entry_part");
+      }
+      if (value == nullptr) {
+        RangeLossCause cause;
+        cause.Reason = "entry_value_unavailable";
+        RangeLossCauses[{&block, range}] = cause;
+        return nullptr;
+      }
+      EntryRangeInputs.emplace(range, value);
+      EntryInputRanges.emplace(value, range);
+      ++Summary.RangeEntryInputs;
+      return value;
+    }
     if (LocalBoundary) {
       // 局部 SSA：函数入口读用整宽 notdec.reg.entry 表示，区间读从它切。
+      // 栈指针等 IgnoredRegisters 例外：它们不是函数接口值，入口读必须保持
+      // 普通 `load @ESP/@RSP`（旧路径行为），否则 notdec.reg.entry(@ESP)
+      // 会被当作真实入口值，后续栈参数/栈帧清理都失去可分析的 SP 坐标。
       llvm::Value *full = entryBoundaryValue(*unit);
       if (full == nullptr) {
         RangeLossCause cause;

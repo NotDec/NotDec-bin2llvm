@@ -15,6 +15,7 @@
 
 #include <cstdlib>
 #include <map>
+#include <set>
 #include <optional>
 #include <tuple>
 #include <utility>
@@ -243,6 +244,7 @@ uint64_t forwardFunction(
       }
     }
   }
+  std::set<llvm::StoreInst *> forwardedSaveStores;
   if (forwardCrossBlockSaves) {
   // 跨块保存/恢复：callee-saved 的 prologue/epilogue 存的是寄存器入口值，
   // 恢复 load 却在 exit 块。同一帧槽只有一个 store、且该 store 支配全部
@@ -302,6 +304,7 @@ uint64_t forwardFunction(
       if (!allDomininated) {
         continue;
       }
+      bool forwardedAny = false;
       for (llvm::LoadInst *load : loadsIt->second) {
         if (stored->getType() != load->getType()) {
           ++summary.SkippedTypeMismatch;
@@ -315,10 +318,18 @@ uint64_t forwardFunction(
         load->replaceAllUsesWith(stored);
         load->eraseFromParent();
         ++summary.Forwards;
+        forwardedAny = true;
+      }
+      if (forwardedAny) {
+        forwardedSaveStores.insert(store);
       }
     }
   }
 
+  }
+  // 同块 spill/reload 前向与跨块保存/恢复是两个独立开关：forwardCrossBlockSaves
+  // 只控制 callee-saved 的跨块保存/恢复，不能把同块转发一起关掉（旧单测和
+  // 旧路径都依赖同块转发）。
   for (auto &[load, value] : replacements) {
     value = resolveForwarded(value, forwarded);
     if (value == load || load->getParent() == nullptr) {
@@ -334,12 +345,11 @@ uint64_t forwardFunction(
     load->eraseFromParent();
     ++summary.Forwards;
   }
-  }
   if (forwardCrossBlockSaves) {
-  // 上面把所有恢复 load 都前向掉之后，保存 store 的槽没有任何读者，store
-  // 本身也死了（函数级 frame 不逃逸已在入口保证）。删掉它，寄存器入口读就
-  // 没有使用者，后续 DCE 能把 `load @RBX` 一起收掉，callee-saved 保存/恢复
-  // 不再进接口。fortune 的 RBX/RBP/R12-R15 入口读就是这一步留下的。
+  // 只删除确实承载了上面跨块前向替换的保存 store，并且必须确认该槽已经
+  // 没有任何剩余 reader。绝不能按"单次写 + 无 load"的泛化条件删除：调用点
+  // 的传出栈实参槽（fortune i386 的 fwrite 第 2/3/4 参、exit 第 1 参）同样
+  // 是单次写且函数内无 load，但它们的读者在 callee 里，删掉就是静默丢参数。
   {
     std::map<FrameSlot, llvm::StoreInst *> singleStore;
     for (llvm::BasicBlock &block : function) {
@@ -360,7 +370,8 @@ uint64_t forwardFunction(
       }
     }
     for (auto &[slot, store] : singleStore) {
-      if (store == nullptr || store->getParent() == nullptr) {
+      if (store == nullptr || store->getParent() == nullptr ||
+          forwardedSaveStores.count(store) == 0) {
         continue;
       }
       bool hasReader = false;

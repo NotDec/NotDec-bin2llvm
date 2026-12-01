@@ -123,6 +123,181 @@ bool testCrossFunctionInterface() {
   return ok && verifyOk(module, "module failed verifier after interface rewrite");
 }
 
+// i386 cdecl：内部函数读 [ESP+4]，调用者把实参写进 notdec_stack.native 的
+// 传出栈参数槽。接口重建必须把内部栈形参、已知外部 malloc/fwrite 的栈实参
+// 都从帧槽读出来，并且不能在读取前把传出槽 store 当死保存删掉。
+bool testI386StackParameters() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-i386-stack", context);
+  module.setDataLayout("e-p:32:32");
+  attachI386StackTestAbi(module);
+  llvm::Type *i32 = llvm::Type::getInt32Ty(context);
+  llvm::GlobalVariable *esp =
+      createRegisterGlobal(module, "ESP", i32, 0, 4);
+  llvm::GlobalVariable *eax =
+      createRegisterGlobal(module, "EAX", i32, 0, 4);
+  auto *sink = new llvm::GlobalVariable(
+      module, i32, false, llvm::GlobalValue::ExternalLinkage, nullptr, "sink");
+
+  llvm::FunctionCallee keep = module.getOrInsertFunction(
+      "notdec.register.native_frame.keep",
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context),
+                              {llvm::PointerType::get(context, 0)}, false));
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+
+  llvm::Function *callee = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "stack_callee", module);
+  llvm::BasicBlock *calleeEntry =
+      llvm::BasicBlock::Create(context, "entry", callee);
+  llvm::IRBuilder<> calleeBuilder(calleeEntry);
+  llvm::Value *espValue = calleeBuilder.CreateLoad(i32, esp, "ESP.entry");
+  llvm::Value *argAddress = calleeBuilder.CreateAdd(
+      espValue, llvm::ConstantInt::get(i32, 4), "stack.arg.address");
+  llvm::Value *argPointer =
+      calleeBuilder.CreateIntToPtr(argAddress, calleeBuilder.getPtrTy());
+  llvm::Value *stackArg =
+      calleeBuilder.CreateLoad(i32, argPointer, "stack.arg.load");
+  calleeBuilder.CreateStore(stackArg, sink);
+  calleeBuilder.CreateRetVoid();
+
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "stack_caller", module);
+  llvm::BasicBlock *callerEntry =
+      llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::IRBuilder<> callerBuilder(callerEntry);
+  llvm::AllocaInst *callerFrame = callerBuilder.CreateAlloca(
+      llvm::ArrayType::get(callerBuilder.getInt8Ty(), 16), nullptr,
+      "notdec_stack.native");
+  callerBuilder.CreateCall(keep, {callerFrame});
+  llvm::Value *callerSlot = callerBuilder.CreateInBoundsGEP(
+      callerFrame->getAllocatedType(), callerFrame,
+      {callerBuilder.getInt64(0), callerBuilder.getInt64(0)}, "outgoing.slot");
+  callerBuilder.CreateStore(llvm::ConstantInt::get(i32, 42), callerSlot);
+  callerBuilder.CreateCall(callee);
+  callerBuilder.CreateRetVoid();
+
+  llvm::Function *mallocDecl = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "malloc", module);
+  llvm::Function *fwriteDecl = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "fwrite", module);
+
+  llvm::Function *externalCaller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "stack_external_caller",
+      module);
+  llvm::BasicBlock *externalEntry =
+      llvm::BasicBlock::Create(context, "entry", externalCaller);
+  llvm::IRBuilder<> externalBuilder(externalEntry);
+  llvm::AllocaInst *externalFrame = externalBuilder.CreateAlloca(
+      llvm::ArrayType::get(externalBuilder.getInt8Ty(), 32), nullptr,
+      "notdec_stack.native");
+  externalBuilder.CreateCall(keep, {externalFrame});
+  auto frameSlot = [&](uint64_t offset) {
+    return externalBuilder.CreateInBoundsGEP(
+        externalFrame->getAllocatedType(), externalFrame,
+        {externalBuilder.getInt64(0), externalBuilder.getInt64(offset)},
+        "stack.arg.slot");
+  };
+  externalBuilder.CreateStore(llvm::ConstantInt::get(i32, 24), frameSlot(0));
+  externalBuilder.CreateCall(mallocDecl);
+  llvm::Value *mallocReturn = notdec::bin2llvm::createNativeRegisterBoundary(
+      externalBuilder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallOut,
+      eax, i32, 32, 0, llvm::ConstantInt::get(i32, 0), "EAX.call_out");
+  externalBuilder.CreateStore(mallocReturn, sink);
+  externalBuilder.CreateStore(llvm::ConstantInt::get(i32, 11), frameSlot(0));
+  externalBuilder.CreateStore(llvm::ConstantInt::get(i32, 22), frameSlot(4));
+  externalBuilder.CreateStore(llvm::ConstantInt::get(i32, 33), frameSlot(8));
+  externalBuilder.CreateStore(llvm::ConstantInt::get(i32, 44), frameSlot(12));
+  externalBuilder.CreateCall(fwriteDecl);
+  externalBuilder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  bool ok = expect(summary.RemainingBoundaryNodes == 0,
+                   "i386 stack test left boundary nodes");
+  callee = module.getFunction("stack_callee");
+  caller = module.getFunction("stack_caller");
+  externalCaller = module.getFunction("stack_external_caller");
+  ok &= expect(callee != nullptr && caller != nullptr &&
+                   externalCaller != nullptr,
+               "i386 stack test functions are missing");
+  if (callee != nullptr) {
+    ok &= expect(callee->arg_size() == 1,
+                 "internal stack parameter was not added");
+    if (callee->arg_size() == 1) {
+      ok &= expect(callee->getArg(0)->getType()->isIntegerTy(32),
+                   "internal stack parameter is not i32");
+      ok &= expect(callee->getArg(0)->getName() == "stack+4.arg",
+                   "internal stack parameter has the wrong name");
+    }
+    ok &= expect(!hasRegisterLoad(*callee, "ESP"),
+                 "rewritten stack callee still reads ESP");
+  }
+  if (caller != nullptr && callee != nullptr) {
+    const llvm::CallBase *call = nullptr;
+    for (const llvm::Instruction &inst : llvm::instructions(*caller)) {
+      if (const auto *cb = llvm::dyn_cast<llvm::CallBase>(&inst);
+          cb != nullptr && cb->getCalledFunction() == callee) {
+        call = cb;
+      }
+    }
+    ok &= expect(call != nullptr, "internal stack call disappeared");
+    if (call != nullptr) {
+      const auto *argument =
+          llvm::dyn_cast<llvm::ConstantInt>(call->getArgOperand(0));
+      ok &= expect(call->arg_size() == 1 && argument != nullptr &&
+                       argument->getZExtValue() == 42,
+                   "internal stack argument was not read from the frame slot");
+    }
+  }
+  if (externalCaller != nullptr) {
+    const llvm::CallBase *mallocCall = nullptr;
+    const llvm::CallBase *fwriteCall = nullptr;
+    for (const llvm::Instruction &inst : llvm::instructions(*externalCaller)) {
+      const auto *cb = llvm::dyn_cast<llvm::CallBase>(&inst);
+      if (cb == nullptr || cb->getCalledFunction() == nullptr) {
+        continue;
+      }
+      if (cb->getCalledFunction()->getName() == "malloc") {
+        mallocCall = cb;
+      } else if (cb->getCalledFunction()->getName() == "fwrite") {
+        fwriteCall = cb;
+      }
+    }
+    llvm::Function *malloc = module.getFunction("malloc");
+    llvm::Function *fwrite = module.getFunction("fwrite");
+    ok &= expect(malloc != nullptr && malloc->getFunctionType()->getNumParams() == 1 &&
+                     malloc->getReturnType()->isIntegerTy(32),
+                 "malloc did not become i32(i32) on i386");
+    ok &= expect(fwrite != nullptr &&
+                     fwrite->getFunctionType()->getNumParams() == 4,
+                 "fwrite did not get its four i386 stack parameters");
+    ok &= expect(mallocCall != nullptr && mallocCall->arg_size() == 1 &&
+                     llvm::isa<llvm::ConstantInt>(mallocCall->getArgOperand(0)) &&
+                     llvm::cast<llvm::ConstantInt>(mallocCall->getArgOperand(0))
+                             ->getZExtValue() == 24,
+                 "malloc stack argument was not read from the frame");
+    if (fwriteCall != nullptr && fwriteCall->arg_size() == 4) {
+      uint64_t expected[] = {11, 22, 33, 44};
+      for (unsigned index = 0; index < 4; ++index) {
+        const auto *argument = llvm::dyn_cast<llvm::ConstantInt>(
+            fwriteCall->getArgOperand(index));
+        ok &= expect(argument != nullptr &&
+                         argument->getZExtValue() == expected[index],
+                     "fwrite stack argument was not preserved");
+      }
+    } else {
+      ok &= expect(false, "fwrite call does not have four arguments");
+    }
+  }
+  return ok && verifyOk(module,
+                        "module failed verifier after i386 stack parameters");
+}
+
 // 间接调用（函数指针）按逐调用点输入证据和观察到的 ABI 返回类型化：
 // `store @RDI 9; call void %fp(); load @RAX` 应变成 `call i64 %fp(i64 9)`，
 // 调用返回值直接接到原来的 RAX 使用者，不再落 call_in 寄存器写 / clobber_read。
@@ -1129,6 +1304,7 @@ bool testIndirectTailCallInheritsReturnSlots() {
 int main() {
   bool ok = true;
   ok &= testCrossFunctionInterface();
+  ok &= testI386StackParameters();
   ok &= testIndirectCallIsTypedFromEvidence();
   ok &= testAddressTakenFunctionIsRetypedWithoutThunk();
   ok &= testIndirectCallWithoutEvidenceStaysZeroArg();

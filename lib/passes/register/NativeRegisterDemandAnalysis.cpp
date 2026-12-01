@@ -85,6 +85,77 @@ llvm::APInt normalize(const llvm::APInt &mask, unsigned width) {
   return mask.zextOrTrunc(width);
 }
 
+// 未逃逸 native frame 的识别。Phase 2 的未逃逸帧槽 store 不是观察点，只有
+// 同帧存在被观察的 load、或该槽是某个可分析调用点的传出栈实参时，store 的
+// value 才进入使用闭包。复制自 stack/NativeSpillReloadForward.cpp 的保守判据：
+// keep 标记不算逃逸，其他把帧指针交给 callee / 存进内存 / 返回的用法都跳过。
+llvm::AllocaInst *nativeFrameAllocaOf(llvm::Value *value) {
+  value = value->stripPointerCasts();
+  if (auto *alloca = llvm::dyn_cast<llvm::AllocaInst>(value)) {
+    if (alloca->hasName() &&
+        alloca->getName().starts_with("notdec_stack.native")) {
+      return alloca;
+    }
+    return nullptr;
+  }
+  if (auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(value)) {
+    return nativeFrameAllocaOf(gep->getPointerOperand());
+  }
+  return nullptr;
+}
+
+bool nativeFrameObjectEscapes(llvm::Function &function) {
+  for (llvm::Instruction &instruction : llvm::instructions(function)) {
+    for (llvm::Use &operand : instruction.operands()) {
+      llvm::Value *value = operand.get();
+      if (nativeFrameAllocaOf(value) == nullptr) {
+        continue;
+      }
+      if (auto *load = llvm::dyn_cast<llvm::LoadInst>(&instruction)) {
+        if (load->getPointerOperand() == value) {
+          continue;
+        }
+      }
+      if (auto *store = llvm::dyn_cast<llvm::StoreInst>(&instruction)) {
+        if (store->getPointerOperand() == value) {
+          continue;
+        }
+        return true;
+      }
+      if (auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(&instruction)) {
+        if (gep->getPointerOperand() == value) {
+          continue;
+        }
+      }
+      if (auto *cast = llvm::dyn_cast<llvm::BitCastInst>(&instruction)) {
+        if (cast->getOperand(0) == value) {
+          continue;
+        }
+      }
+      if (auto *cast =
+              llvm::dyn_cast<llvm::AddrSpaceCastInst>(&instruction)) {
+        if (cast->getOperand(0) == value) {
+          continue;
+        }
+      }
+      if (llvm::isa<llvm::PtrToIntInst>(instruction) ||
+          llvm::isa<llvm::IntToPtrInst>(instruction) ||
+          llvm::isa<llvm::BinaryOperator>(instruction)) {
+        continue;
+      }
+      if (auto *call = llvm::dyn_cast<llvm::CallBase>(&instruction)) {
+        llvm::Function *callee = call->getCalledFunction();
+        if (callee != nullptr &&
+            callee->getName() == "notdec.register.native_frame.keep") {
+          continue;
+        }
+      }
+      return true;
+    }
+  }
+  return false;
+}
+
 // !notdec.register.summary 的读取端：Phase 1 pre-pass 写好的结构效应事实。
 std::map<llvm::Function *, FunctionSummaryFacts>
 readRegisterSummaryFacts(llvm::Module &module) {
@@ -185,7 +256,13 @@ public:
       (void)global;
       Widths.emplace(unit.Global, unitWidth(unit));
     }
+    if (!Abi.StackPointer.empty()) {
+      StackPointer =
+          findNativeStackPointerGlobal(Module, Abi.StackPointer);
+      Prototypes = &defaultNativeExternalPrototypes();
+    }
     index();
+    indexFrameAccesses();
   }
 
   NativeRegisterDemandSummary run() {
@@ -212,6 +289,13 @@ private:
   struct PendingCall {
     llvm::CallBase *Call = nullptr;
     NativeRegisterBoundaryInfo Info;
+  };
+
+  struct FrameStore {
+    llvm::StoreInst *Store = nullptr;
+    llvm::AllocaInst *Base = nullptr;
+    int64_t Offset = 0;
+    uint64_t Size = 0;
   };
 
   bool isCallsiteCandidate(const llvm::CallBase &call,
@@ -390,6 +474,260 @@ private:
     }
   }
 
+  NativeStackAddressAnalysis *stackAnalysis(llvm::Function &function) {
+    if (StackPointer == nullptr) {
+      return nullptr;
+    }
+    auto it = StackAnalyses.find(&function);
+    if (it == StackAnalyses.end()) {
+      it = StackAnalyses
+               .emplace(&function,
+                        std::make_unique<NativeStackAddressAnalysis>(
+                            function, StackPointer, Abi.StackPointer))
+               .first;
+    }
+    return it->second.get();
+  }
+
+  std::optional<NativeStackAddress>
+  nonEscapingFrameAddress(llvm::Instruction &instruction, llvm::Value *pointer) {
+    llvm::Function *function = instruction.getFunction();
+    if (function == nullptr) {
+      return std::nullopt;
+    }
+    NativeStackAddressAnalysis *analysis = stackAnalysis(*function);
+    if (analysis == nullptr) {
+      return std::nullopt;
+    }
+    std::optional<NativeStackAddress> address =
+        analysis->addressForPointer(pointer);
+    if (!address || address->Kind != NativeStackAddressKind::NativeFrame) {
+      return std::nullopt;
+    }
+    auto *base = llvm::dyn_cast_or_null<llvm::AllocaInst>(address->Base);
+    if (base == nullptr || NonEscapingFrames.count(base) == 0) {
+      return std::nullopt;
+    }
+    return address;
+  }
+
+  void indexFrameAccesses() {
+    if (StackPointer == nullptr) {
+      return;
+    }
+    uint64_t order = 0;
+    for (llvm::Function &function : Module) {
+      if (function.isDeclaration()) {
+        continue;
+      }
+      std::vector<llvm::AllocaInst *> frames;
+      for (llvm::Instruction &instruction : llvm::instructions(function)) {
+        InstructionOrder[&instruction] = order++;
+        auto *alloca = llvm::dyn_cast<llvm::AllocaInst>(&instruction);
+        if (alloca != nullptr && alloca->hasName() &&
+            alloca->getName().starts_with("notdec_stack.native")) {
+          frames.push_back(alloca);
+        }
+      }
+      if (frames.empty() || nativeFrameObjectEscapes(function)) {
+        continue;
+      }
+      for (llvm::AllocaInst *frame : frames) {
+        NonEscapingFrames.insert(frame);
+        FrameBases[&function].push_back(frame);
+      }
+      NativeStackAddressAnalysis *analysis = stackAnalysis(function);
+      if (analysis == nullptr) {
+        continue;
+      }
+      for (llvm::Instruction &instruction : llvm::instructions(function)) {
+        if (auto *store = llvm::dyn_cast<llvm::StoreInst>(&instruction)) {
+          std::optional<NativeStackAddress> address =
+              nonEscapingFrameAddress(instruction, store->getPointerOperand());
+          if (!address) {
+            continue;
+          }
+          auto *base = llvm::cast<llvm::AllocaInst>(address->Base);
+          uint64_t size = Module.getDataLayout()
+                              .getTypeStoreSize(store->getValueOperand()
+                                                    ->getType())
+                              .getFixedValue();
+          if (size == 0) {
+            continue;
+          }
+          FrameStores[base].push_back(
+              FrameStore{store, base, address->Offset, size});
+          continue;
+        }
+        // Loads themselves are handled on demand in transferInstruction().
+        if (auto *load = llvm::dyn_cast<llvm::LoadInst>(&instruction)) {
+          (void)load;
+        }
+      }
+    }
+  }
+
+  bool storeReachesBefore(llvm::StoreInst &store,
+                          llvm::Instruction &before) {
+    if (store.getParent() == before.getParent()) {
+      return store.comesBefore(&before);
+    }
+    llvm::Function *function = before.getFunction();
+    if (function == nullptr || store.getFunction() != function) {
+      return false;
+    }
+    return dominatorTree(*function).dominates(&store, &before);
+  }
+
+  llvm::StoreInst *nearestFrameStoreBefore(llvm::Instruction &before,
+                                           llvm::AllocaInst *base,
+                                           int64_t offset, uint64_t size) {
+    auto storesIt = FrameStores.find(base);
+    if (storesIt == FrameStores.end()) {
+      return nullptr;
+    }
+    llvm::StoreInst *best = nullptr;
+    uint64_t bestOrder = 0;
+    for (const FrameStore &candidate : storesIt->second) {
+      llvm::StoreInst *store = candidate.Store;
+      if (store == nullptr || store->getParent() == nullptr ||
+          !storeReachesBefore(*store, before)) {
+        continue;
+      }
+      if (candidate.Offset >= offset + static_cast<int64_t>(size) ||
+          offset >= candidate.Offset +
+                        static_cast<int64_t>(candidate.Size)) {
+        continue;
+      }
+      auto orderIt = InstructionOrder.find(store);
+      uint64_t order =
+          orderIt == InstructionOrder.end() ? 0 : orderIt->second;
+      if (best == nullptr || order > bestOrder) {
+        best = store;
+        bestOrder = order;
+      }
+    }
+    return best;
+  }
+
+  // 被观察的帧 load 把使用闭包反向传播到同帧重叠 store 的 value。未逃逸帧的
+  // store 不再直接作为初始观察值，避免 callee-saved 序言保存把入口寄存器拉进
+  // 形参。
+  bool observeFrameLoad(llvm::LoadInst &load, const llvm::APInt &bits) {
+    if (bits.getBitWidth() == 0 || bits.isZero()) {
+      return false;
+    }
+    std::optional<NativeStackAddress> address =
+        nonEscapingFrameAddress(load, load.getPointerOperand());
+    if (!address) {
+      return false;
+    }
+    auto *base = llvm::cast<llvm::AllocaInst>(address->Base);
+    uint64_t size =
+        Module.getDataLayout().getTypeStoreSize(load.getType()).getFixedValue();
+    if (size == 0) {
+      return true;
+    }
+    if (llvm::StoreInst *store =
+            nearestFrameStoreBefore(load, base, address->Offset, size)) {
+      enqueue(store->getValueOperand(),
+              fullMaskFor(store->getValueOperand()));
+    }
+    return true;
+  }
+
+  std::optional<int64_t>
+  callerFrameOffsetForStackSlot(llvm::CallBase &call,
+                                const NativeSignatureSlot &slot) {
+    llvm::Function *function = call.getFunction();
+    if (function == nullptr) {
+      return std::nullopt;
+    }
+    int64_t delta = static_cast<int64_t>(slot.StackOffset) -
+                    static_cast<int64_t>(Abi.StackShift);
+    NativeStackAddressAnalysis *analysis = stackAnalysis(*function);
+    if (analysis == nullptr) {
+      return delta;
+    }
+    std::optional<NativeStackAddress> stack = analysis->stackPointerBefore(call);
+    if (stack && stack->Kind == NativeStackAddressKind::NativeFrame) {
+      return stack->Offset + delta;
+    }
+    // The rewritten frame alloca starts at the function's deepest localized
+    // stack pointer; at a call point that base is the current SP.  Entry /
+    // relative SP states therefore map the ABI slot directly onto the frame.
+    return delta;
+  }
+
+  llvm::ArrayRef<NativeSignatureSlot>
+  outgoingStackSlots(llvm::CallBase &call) {
+    llvm::Function *callee = call.getCalledFunction();
+    if (callee == nullptr) {
+      return {};
+    }
+    auto cached = CalleeStackParams.find(callee);
+    if (cached == CalleeStackParams.end()) {
+      SignatureShape shape;
+      if (!callee->isDeclaration()) {
+        appendInternalStackParams(shape, *callee, Units, Abi);
+      } else if (Prototypes != nullptr) {
+        if (lookupNativeExternalPrototype(*Prototypes, callee->getName()) !=
+            nullptr) {
+          shape = shapeForKnownExternal(*callee, Units, Abi, *Prototypes);
+        }
+      }
+      std::vector<NativeSignatureSlot> stackSlots;
+      for (const NativeSignatureSlot &slot : shape.Params) {
+        if (slot.Kind == NativeSignatureSlotKind::IntegerStack ||
+            slot.Kind == NativeSignatureSlotKind::FloatStack) {
+          stackSlots.push_back(slot);
+        }
+      }
+      cached =
+          CalleeStackParams.emplace(callee, std::move(stackSlots)).first;
+    }
+    return cached->second;
+  }
+
+  // 调用点的传出栈实参槽是 store 的另一类观察者：槽位在 callee 入口坐标
+  // [StackOffset, StackOffset+Size) 上。按调用点的当前 SP 映射回 caller 的
+  // native frame，再把最近到达 store 的 value 纳入使用闭包。
+  void seedOutgoingStackArguments(llvm::CallBase &call) {
+    llvm::Function *function = call.getFunction();
+    if (function == nullptr || !isAnalyzableCall(call)) {
+      return;
+    }
+    auto framesIt = FrameBases.find(function);
+    if (framesIt == FrameBases.end()) {
+      return;
+    }
+    for (const NativeSignatureSlot &slot : outgoingStackSlots(call)) {
+      std::optional<int64_t> frameOffset =
+          callerFrameOffsetForStackSlot(call, slot);
+      if (!frameOffset) {
+        continue;
+      }
+      uint64_t size = slot.StackSize;
+      if (size == 0) {
+        llvm::Type *type = slotType(slot);
+        if (type == nullptr || !type->isSized()) {
+          continue;
+        }
+        size = Module.getDataLayout().getTypeStoreSize(type).getFixedValue();
+      }
+      if (size == 0) {
+        continue;
+      }
+      for (llvm::AllocaInst *base : framesIt->second) {
+        if (llvm::StoreInst *store = nearestFrameStoreBefore(
+                call, base, *frameOffset, size)) {
+          enqueue(store->getValueOperand(),
+                  fullMaskFor(store->getValueOperand()));
+        }
+      }
+    }
+  }
+
   void countInstructions(uint64_t &instructions, uint64_t &metadata) {
     instructions = 0;
     metadata = 0;
@@ -470,6 +808,11 @@ private:
           if (global != nullptr && Units.count(global) != 0) {
             continue;
           }
+          // 未逃逸 notdec_stack.native 帧槽 store 不是初始观察值：只有同帧
+          // 被观察 load 或调用点的传出栈实参槽才通过使用闭包传播它的 value。
+          if (nonEscapingFrameAddress(*store, store->getPointerOperand())) {
+            continue;
+          }
           seedAddressChain(store->getPointerOperand());
           enqueue(store->getValueOperand(), fullMaskFor(store->getValueOperand()));
           continue;
@@ -517,6 +860,7 @@ private:
         if (!isAnalyzableCall(*call)) {
           continue;
         }
+        seedOutgoingStackArguments(*call);
         for (llvm::Value *arg : call->args()) {
           enqueue(arg, fullMaskFor(arg));
         }
@@ -978,6 +1322,9 @@ private:
       if (global != nullptr && Units.count(global) != 0) {
         return;
       }
+      if (observeFrameLoad(llvm::cast<llvm::LoadInst>(inst), bits)) {
+        return;
+      }
       seedAddressChain(inst.getOperand(0));
       return;
     }
@@ -1170,6 +1517,17 @@ private:
 
   llvm::Module &Module;
   NativeRegisterDemandOptions Options;
+  llvm::GlobalVariable *StackPointer = nullptr;
+  const NativeExternalPrototypeMap *Prototypes = nullptr;
+  std::map<llvm::Function *,
+           std::unique_ptr<NativeStackAddressAnalysis>>
+      StackAnalyses;
+  std::set<llvm::AllocaInst *> NonEscapingFrames;
+  std::map<llvm::AllocaInst *, std::vector<FrameStore>> FrameStores;
+  std::map<llvm::Function *, std::vector<llvm::AllocaInst *>> FrameBases;
+  std::map<const llvm::Instruction *, uint64_t> InstructionOrder;
+  std::map<llvm::Function *, std::vector<NativeSignatureSlot>>
+      CalleeStackParams;
   std::map<llvm::GlobalVariable *, RegisterUnit> Units;
   AbiFacts Abi;
   std::map<llvm::Function *, FunctionSummaryFacts> Facts;

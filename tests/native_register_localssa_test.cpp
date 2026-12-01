@@ -379,6 +379,63 @@ bool testLocalCallInEvidence() {
   return ok && verifyOk(module, "module failed verifier after call_in evidence");
 }
 
+// IgnoredRegisters（ESP/RSP）在 LocalBoundary 下不能生成
+// notdec.reg.entry(@ESP)：入口读必须保留普通 load @ESP，否则后续栈参数
+// 识别和 NativeStackFrameCleanup 都失去可分析的 SP 坐标。
+bool testIgnoredStackPointerKeepsPlainLoad() {
+  llvm::LLVMContext context;
+  llvm::Module module("local-ssa-ignored-stack-pointer", context);
+  module.setDataLayout("e-p:32:32");
+  attachI386StackTestAbi(module);
+  llvm::Type *i32 = llvm::Type::getInt32Ty(context);
+  llvm::GlobalVariable *esp =
+      createRegisterGlobal(module, "ESP", i32, 0, 4);
+  auto *sink = new llvm::GlobalVariable(
+      module, i32, false, llvm::GlobalValue::ExternalLinkage, nullptr, "sink");
+
+  auto *functionType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *function = llvm::Function::Create(
+      functionType, llvm::GlobalValue::InternalLinkage, "ignored_sp_user",
+      module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Value *espValue = builder.CreateLoad(i32, esp, "ESP.entry");
+  llvm::Value *argAddress = builder.CreateAdd(
+      espValue, llvm::ConstantInt::get(i32, 4), "stack.arg.address");
+  llvm::Value *argPointer =
+      builder.CreateIntToPtr(argAddress, builder.getPtrTy());
+  llvm::Value *stackArg =
+      builder.CreateLoad(i32, argPointer, "stack.arg.load");
+  builder.CreateStore(stackArg, sink);
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  function = module.getFunction("ignored_sp_user");
+  bool ok = expect(function != nullptr, "ignored SP function is missing");
+  if (function == nullptr) {
+    return false;
+  }
+  ok &= expect(countRegisterLoads(*function, "ESP") >= 1,
+               "ESP entry read was not kept as a plain register load");
+  for (llvm::Instruction &inst : llvm::instructions(*function)) {
+    auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+    if (call == nullptr) {
+      continue;
+    }
+    std::optional<notdec::bin2llvm::NativeRegisterBoundaryInfo> info =
+        notdec::bin2llvm::parseNativeRegisterBoundary(*call);
+    ok &= expect(!(info &&
+                   info->Kind ==
+                       notdec::bin2llvm::NativeRegisterBoundaryKind::Entry &&
+                   info->Global == esp),
+                 "ESP still has a notdec.reg.entry boundary");
+  }
+  return ok && verifyOk(module,
+                        "module failed verifier after ignored SP entry test");
+}
+
 } // namespace
 
 int main() {
@@ -387,5 +444,6 @@ int main() {
   ok &= testLocalStandardBitOps();
   ok &= testLocalWriteKeepsOtherRangeCallChain();
   ok &= testLocalCallInEvidence();
+  ok &= testIgnoredStackPointerKeepsPlainLoad();
   return ok ? 0 : 1;
 }

@@ -1266,7 +1266,22 @@ x86_64 的 7 读（旧路径 0）作为已知差距记录在案，不为了凑�
     - `hexx64` 快照（`/tmp/phase0-base-snap/000-instcombine-after.bc`）+ LLVM 22 verify 通过：`store @REG` 从 `3,414` 大幅下降，`--register-read-audit` 中 `indirect` 与 `entry.gap_read` 同步下降；`FUN_e4610` 抽查语义正确。
   - **汇报**：改动文件、`hexx64` 读写前后对比表、`FUN_e4610` 改后 IR 片段。
 
-- [ ] **工单 T5（P1 i386 栈参数 + Phase 2 未逃逸帧槽使用闭包）**：
+- [x] **工单 T5（P1 i386 栈参数 + 误删传出栈实参修复 + Phase 2 未逃逸帧槽使用闭包）**（2026-12-02 已由 `dsh` 实现并通过编排者审计）
+  - **实测结果**：
+    - 修复两处静默删除传出栈实参的严重语义 bug：
+      1. `NativeSpillReloadForward.cpp` 改为只删除确实发生过跨块前向替换的 `forwardedSaveStores`，同时修复同块前向循环被错嵌在 `if (forwardCrossBlockSaves)` 内的历史 bug（`native_spill_reload_forward_test` 恢复通过）；
+      2. 移除 `InterfaceRewriter::run()` 开头在调用点读取栈实参前执行的前置 `eraseDeadNativeFrameSaves`，改为 Phase 2 未逃逸 `notdec_stack.native` 使用闭包传播（仅由被观察 `load` 或调用点传出栈实参槽反向观察 store value）；
+    - `FunctionBuilderSignature::entryRangeInput` 对 `IgnoredRegisters`（`ESP`/`RSP`）保留普通整宽 `load @ESP/@RSP` 并切片，三个产物 `notdec.reg.entry(@ESP/@RSP)` 均为 0；
+    - `NativeRegisterInterfaceRewrite` 移除已知/未知外部 shape 的 `shapeHasStackSlot` 跳过，接入内部函数栈参数（`appendInternalStackParams` + 调用点连续前缀精化 + 函数体入口 `[ESP+off]` 替换 + 调用点帧槽提取），并在 `finalize()` 接入后置 `runNativeStackFrameCleanup` + 晚期 `runNativeStackCanaryCleanup`；
+    - `ctest` 7/7 全绿（`native_spill_reload_forward`、`boundary`、`localssa`、`demand`、`interface`、`fortune_x86_64`、`fortune_i386`）；
+    - **`fortune i386`**（新默认路径）LLVM 22 verify 通过：
+      - `reads` **`144 → 19`**（与旧路径 `18`/`20` 持平，`entry=19, range_entry=0, post_call=0, placeholders=0, unobserved=0`），`reg_stores` **`9 → 0`**，`partial_writes=0`、`unknowns=0`（IR 280.9 KB → 261.0 KB）；
+      - `@malloc(i32)->i32`、`@strlen(i32)->i32`、`@fwrite(i32,i32,i32,i32)->void`、`@exit(i32)->void`、`@FUN_1490(i32 %EBX.arg)`（完整保留 `fwrite` 4 实参与 `exit(1)`）、`@FUN_1d10(i32 %EBX.arg, i32 %"stack+4.arg", i32 %"stack+8.arg")` 全部恢复；
+    - **`fortune x86_64`**（新默认路径）LLVM 22 verify 通过：**`reads=0`、`reg_stores=0`、`partial_writes=0`、`unknowns=0`、`thunks=0`**，全部 12 函数签名与 T4 逐字一致；
+    - **`hexx64`**（正确快照 `001-stack-frame-rewrite-after.bc`）LLVM 22 verify 通过：
+      - 寄存器读 **`1,740 → 1,626`**（较初始 `181,145` 下降 **99.10%**），`unobserved` **`5 → 0`**，`RSP` **`120 → 30`（-75%）**；
+      - `reg_stores` `16 → 14`、`partial_writes` `102 → 62`、`unknowns=0`、`thunks=0`。
+    - **审计附带发现（纳入 T6 收紧）**：`NativeRegisterDemandAnalysis.cpp` 中 `nativeFrameObjectEscapes` 沿用了未追踪 `ptrtoint`/`add` 派生值的浅层检查，若局部帧通过 `ptrtoint -> add -> call_in` 传给被调函数可能漏判逃逸；将在 T6 改为完整 worklist 逃逸追踪并补单测。
   - **目标**：解决 `fortune i386` 的 15 条 `ESP.entry.gap_read`（栈参数 + `NativeStackFrameCleanup`）与残余 `EBX` 读写，并把 `NativeRegisterDemandAnalysis` 的未逃逸 `notdec_stack.native` 帧槽升级为使用闭包传播（替代事后 `eraseDeadNativeFrameSaves`）。
   - **范围**：`lib/passes/register/NativeLocalRegisterSSA.cpp`、`lib/passes/register/NativeRegisterDemandAnalysis.cpp`、`lib/passes/register/NativeRegisterInterfaceRewrite.cpp`、`tests/`；不 `git push`。
   - **做法**：

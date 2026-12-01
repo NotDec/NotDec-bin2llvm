@@ -362,16 +362,23 @@ public:
       auto *type = llvm::dyn_cast<llvm::IntegerType>(global->getValueType());
       Widths.emplace(global, type == nullptr ? 0u : type->getBitWidth());
     }
+    // 栈指针不是函数接口值：接口重建、需求分析和后置栈帧清理都必须把它
+    // 当作 ignored register，否则会为 ESP/RSP 生成入口形参/边界读。
+    if (!Abi.StackPointer.empty()) {
+      Options.IgnoredRegisters.insert(Abi.StackPointer);
+    }
   }
 
   NativeRegisterInterfaceRewriteSummary run() {
     Summary = {};
-    // 边界 IR 上先清掉"只保存进 native frame、槽从未被读"的死保存：这些
-    // store 会把入口值误当成被观察，需求分析和接口都会多出形参。
-    eraseDeadNativeFrameSaves(Module);
+    // 不能在 rewriteInternalCalls() 读取传出栈实参之前删除未读帧槽 store：
+    // fwrite/exit 的栈实参槽在函数内没有 load，唯一的读者在 callee 里。
+    // 未逃逸帧槽的使用闭包由 NativeRegisterDemandAnalysis 负责；真正死掉的
+    // 保存只允许在 finalize 的调用点重写完成之后清理。
     indexCallsiteBindings();
     gatherDemandAndShapes();
     gatherIndirectCallsiteShapes();
+    refineInternalStackParams();
     if (Options.DryRun) {
       reportShapes();
       return Summary;
@@ -417,20 +424,6 @@ private:
     }
   }
 
-  bool shapeHasStackSlot(const SignatureShape &shape) const {
-    for (const NativeSignatureSlot &slot : shape.Params) {
-      if (slot.Unit == nullptr) {
-        return true;
-      }
-    }
-    for (const NativeSignatureSlot &slot : shape.Returns) {
-      if (slot.Unit == nullptr) {
-        return true;
-      }
-    }
-    return false;
-  }
-
   void gatherExternalShapes() {
     for (llvm::Function &function : Module) {
       if (!function.isDeclaration() || function.isIntrinsic() ||
@@ -444,10 +437,11 @@ private:
       }
       SignatureShape shape =
           shapeForKnownExternal(function, Units, Abi, Prototypes);
-      if ((shape.Params.empty() && shape.Returns.empty()) ||
-          shapeHasStackSlot(shape)) {
+      if (shape.Params.empty() && shape.Returns.empty()) {
         continue;
       }
+      // 外部声明的栈参也必须进入 ExternalShapes：i386 cdecl 的 malloc/
+      // fwrite/exit 等全部实参都在栈上，跳过栈槽会把声明退化成 void()。
       ExternalShapes.emplace(&function, std::move(shape));
     }
     inferUnknownExternalShapes();
@@ -727,10 +721,8 @@ private:
           built = true;
         }
         if (built && (!shape.Params.empty() || shape.VarArg)) {
-          if (!shapeHasStackSlot(shape)) {
-            existing = ExternalShapes.emplace(callee, std::move(shape)).first;
-            ++Summary.ExternalCallsMaterialized;
-          }
+          existing = ExternalShapes.emplace(callee, std::move(shape)).first;
+          ++Summary.ExternalCallsMaterialized;
         }
       }
       // 已知原型无返回类型（getopt/perror）或未知外部：按 Demand 观察到的
@@ -1093,8 +1085,8 @@ private:
       newFunction->splice(newFunction->end(), function);
       unsigned index = 0;
       for (llvm::Argument &arg : newFunction->args()) {
-        if (index < shape.Params.size() && shape.Params[index].Unit != nullptr) {
-          arg.setName(shape.Params[index].Unit->Name + ".arg");
+        if (index < shape.Params.size()) {
+          arg.setName(slotRegisterName(shape.Params[index]) + ".arg");
         } else {
           arg.setName("arg" + llvm::Twine(index).str());
         }
@@ -1538,12 +1530,194 @@ private:
     return dominatorTree(*function).dominates(&node, &call);
   }
 
+  NativeStackAddressAnalysis *stackAnalysis(llvm::Function &function) {
+    auto it = StackAnalyses.find(&function);
+    if (it != StackAnalyses.end()) {
+      return it->second.get();
+    }
+    llvm::GlobalVariable *stackPointer =
+        findNativeStackPointerGlobal(Module, Abi.StackPointer);
+    if (stackPointer == nullptr) {
+      StackAnalyses.emplace(&function, nullptr);
+      return nullptr;
+    }
+    return StackAnalyses
+        .emplace(&function,
+                 std::make_unique<NativeStackAddressAnalysis>(
+                     function, stackPointer, Abi.StackPointer))
+        .first->second.get();
+  }
+
+  std::optional<int64_t>
+  callerFrameOffsetForStackSlot(llvm::CallBase &call,
+                                const NativeSignatureSlot &slot) {
+    llvm::Function *function = call.getFunction();
+    if (function == nullptr) {
+      return std::nullopt;
+    }
+    int64_t delta = static_cast<int64_t>(slot.StackOffset) -
+                    static_cast<int64_t>(Abi.StackShift);
+    NativeStackAddressAnalysis *analysis = stackAnalysis(*function);
+    if (analysis == nullptr) {
+      return delta;
+    }
+    std::optional<NativeStackAddress> stack = analysis->stackPointerBefore(call);
+    if (stack && stack->Kind == NativeStackAddressKind::NativeFrame) {
+      return stack->Offset + delta;
+    }
+    return delta;
+  }
+
+  llvm::StoreInst *findStackStoreBefore(llvm::CallBase &call,
+                                        int64_t frameOffset, uint64_t size) {
+    llvm::Function *function = call.getFunction();
+    if (function == nullptr || size == 0) {
+      return nullptr;
+    }
+    NativeStackAddressAnalysis *analysis = stackAnalysis(*function);
+    if (analysis == nullptr) {
+      return nullptr;
+    }
+    llvm::DominatorTree &dominator = dominatorTree(*function);
+    llvm::StoreInst *best = nullptr;
+    uint64_t bestOrder = 0;
+    uint64_t order = 0;
+    for (llvm::BasicBlock &block : *function) {
+      for (llvm::Instruction &inst : block) {
+        ++order;
+        auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst);
+        if (store == nullptr) {
+          continue;
+        }
+        std::optional<NativeStackAddress> address =
+            analysis->addressForPointer(store->getPointerOperand());
+        if (!address ||
+            address->Kind != NativeStackAddressKind::NativeFrame ||
+            address->Offset >= frameOffset + static_cast<int64_t>(size) ||
+            frameOffset >= address->Offset +
+                               static_cast<int64_t>(Module.getDataLayout()
+                                                       .getTypeStoreSize(
+                                                           store->getValueOperand()
+                                                               ->getType())
+                                                       .getFixedValue())) {
+          continue;
+        }
+        bool reaches = store->getParent() == call.getParent()
+                           ? store->comesBefore(&call)
+                           : dominator.dominates(store, &call);
+        if (!reaches) {
+          continue;
+        }
+        if (best == nullptr || order > bestOrder) {
+          best = store;
+          bestOrder = order;
+        }
+      }
+    }
+    return best;
+  }
+
+  bool stackValueFitsSlot(llvm::Value *value,
+                          const NativeSignatureSlot &slot) {
+    llvm::Type *target = slotType(slot);
+    if (value == nullptr || target == nullptr || !value->getType()->isSized() ||
+        !target->isSized()) {
+      return false;
+    }
+    if (value->getType() == target) {
+      return true;
+    }
+    unsigned valueBits = value->getType()->getScalarSizeInBits();
+    unsigned targetBits = target->getScalarSizeInBits();
+    bool valueInteger = value->getType()->isIntegerTy();
+    bool targetInteger = target->isIntegerTy();
+    if (valueInteger && targetInteger) {
+      return true;
+    }
+    return valueBits == targetBits &&
+           ((valueInteger && target->isFloatingPointTy()) ||
+            (value->getType()->isFloatingPointTy() && targetInteger));
+  }
+
+  llvm::Value *coerceStackValue(llvm::IRBuilder<> &builder, llvm::Value *value,
+                                llvm::Type *target, llvm::Twine name) {
+    if (value == nullptr || target == nullptr) {
+      return nullptr;
+    }
+    if (value->getType() == target) {
+      return value;
+    }
+    if (value->getType()->isIntegerTy() && target->isIntegerTy()) {
+      return builder.CreateZExtOrTrunc(value, target, name);
+    }
+    if (value->getType()->isIntegerTy() &&
+        target->isFloatingPointTy() &&
+        value->getType()->getScalarSizeInBits() ==
+            target->getScalarSizeInBits()) {
+      return builder.CreateBitCast(value, target, name);
+    }
+    if (value->getType()->isFloatingPointTy() && target->isIntegerTy() &&
+        value->getType()->getScalarSizeInBits() ==
+            target->getScalarSizeInBits()) {
+      return builder.CreateBitCast(value, target, name);
+    }
+    return nullptr;
+  }
+
+  llvm::StoreInst *stackStoreForSlot(llvm::CallBase &call,
+                                     const NativeSignatureSlot &slot,
+                                     int64_t &frameOffset, uint64_t &size) {
+    std::optional<int64_t> offset =
+        callerFrameOffsetForStackSlot(call, slot);
+    if (!offset) {
+      return nullptr;
+    }
+    frameOffset = *offset;
+    size = slot.StackSize;
+    if (size == 0) {
+      llvm::Type *type = slotType(slot);
+      if (type == nullptr || !type->isSized()) {
+        return nullptr;
+      }
+      size = Module.getDataLayout().getTypeStoreSize(type).getFixedValue();
+    }
+    if (size == 0) {
+      return nullptr;
+    }
+    return findStackStoreBefore(call, frameOffset, size);
+  }
+
+  bool canReadStackSlotBefore(llvm::CallBase &call,
+                              const NativeSignatureSlot &slot) {
+    int64_t frameOffset = 0;
+    uint64_t size = 0;
+    llvm::StoreInst *store = stackStoreForSlot(call, slot, frameOffset, size);
+    return store != nullptr &&
+           stackValueFitsSlot(store->getValueOperand(), slot);
+  }
+
+  llvm::Value *buildStackArgForSlot(llvm::IRBuilder<> &builder,
+                                    const NativeSignatureSlot &slot,
+                                    llvm::CallBase &call) {
+    int64_t frameOffset = 0;
+    uint64_t size = 0;
+    llvm::StoreInst *store = stackStoreForSlot(call, slot, frameOffset, size);
+    if (store == nullptr) {
+      return nullptr;
+    }
+    return coerceStackValue(builder, store->getValueOperand(), slotType(slot),
+                            "stack.arg.cast");
+  }
+
   llvm::Value *buildArgForSlot(llvm::IRBuilder<> &builder,
                                llvm::ArrayRef<llvm::CallInst *> callIns,
                                const NativeSignatureSlot &slot,
                                llvm::CallBase *targetCall) {
     if (slot.Unit == nullptr) {
-      return nullptr;
+      if (targetCall == nullptr) {
+        return nullptr;
+      }
+      return buildStackArgForSlot(builder, slot, *targetCall);
     }
     std::vector<BitSource> sources;
     for (llvm::CallInst *node : callIns) {
@@ -1567,6 +1741,80 @@ private:
     return bitsToSlot(builder, assembled, slot);
   }
 
+  bool functionReferencesGlobal(llvm::Function &function,
+                                llvm::GlobalVariable *global) {
+    if (global == nullptr) {
+      return false;
+    }
+    for (llvm::Instruction &inst : llvm::instructions(function)) {
+      for (llvm::Value *operand : inst.operand_values()) {
+        if (operand->stripPointerCasts() == global) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  // 内部函数栈形参的调用点精化：形状规则按 callee 入口 load 收集了候选
+  // 栈参，但只有真正能从某个直接调用点之前的帧槽读出值的连续前缀才有实参
+  // 证据。尾调用/显式 PreserveParam 由 caller 的入口栈槽承载，不裁剪。
+  void refineInternalStackParams() {
+    for (auto &[function, shape] : Shapes) {
+      if (function == nullptr || function->isDeclaration()) {
+        continue;
+      }
+      auto firstStack = std::find_if(
+          shape.Params.begin(), shape.Params.end(),
+          [](const NativeSignatureSlot &slot) {
+            return slot.Kind == NativeSignatureSlotKind::IntegerStack ||
+                   slot.Kind == NativeSignatureSlotKind::FloatStack;
+          });
+      if (firstStack == shape.Params.end()) {
+        continue;
+      }
+      bool hasDirectCall = false;
+      bool hasTailCall = false;
+      bool hasPreservedStackParam = false;
+      unsigned finalArity = shape.Params.size();
+      for (const NativeSignatureSlot &slot : shape.Params) {
+        if ((slot.Kind == NativeSignatureSlotKind::IntegerStack ||
+             slot.Kind == NativeSignatureSlotKind::FloatStack) &&
+            slot.PreserveParam) {
+          hasPreservedStackParam = true;
+        }
+      }
+      for (llvm::User *user : function->users()) {
+        auto *call = llvm::dyn_cast<llvm::CallBase>(user);
+        if (call == nullptr || call->getCalledFunction() != function) {
+          continue;
+        }
+        hasDirectCall = true;
+        if (auto *callInst = llvm::dyn_cast<llvm::CallInst>(call);
+            callInst != nullptr && callInst->isTailCall()) {
+          hasTailCall = true;
+        }
+        unsigned bound = 0;
+        for (const NativeSignatureSlot &slot : shape.Params) {
+          if (slot.Unit != nullptr) {
+            ++bound;
+            continue;
+          }
+          if (!canReadStackSlotBefore(*call, slot)) {
+            break;
+          }
+          ++bound;
+        }
+        finalArity = std::min(finalArity, bound);
+      }
+      if (!hasDirectCall || finalArity >= shape.Params.size() ||
+          hasTailCall || hasPreservedStackParam) {
+        continue;
+      }
+      shape.Params.resize(finalArity);
+    }
+  }
+
   void rewriteInternalCalls() {
     std::vector<llvm::CallBase *> calls;
     for (llvm::Function &function : Module) {
@@ -1581,7 +1829,8 @@ private:
         llvm::Function *callee = call->getCalledFunction();
         if (callee == nullptr ||
             (NewFunctions.count(callee) == 0 &&
-             ExternalShapes.count(callee) == 0)) {
+             ExternalShapes.count(callee) == 0 &&
+             ActiveShapes.count(callee) == 0)) {
           continue;
         }
         calls.push_back(call);
@@ -1706,6 +1955,30 @@ private:
     // 返回值载体。只在它确实有绑定的 call_out 时消费证据，避免改变没有
     // call_out 的外部调用原有物化行为。
     if (newIt == NewFunctions.end()) {
+      // 类型未变化的内部函数也走 ActiveShapes：它的 call_in 只是局部 SSA
+      // 交接证据，shape 已经不消费的寄存器绝不能再落成调用前寄存器写；
+      // call_out 仍按 callee 的 MayBeDefined/返回槽解析。
+      const bool internalActiveShape =
+          !callee->isDeclaration() && ActiveShapes.count(callee) != 0;
+      if (internalActiveShape) {
+        for (llvm::CallInst *node : callIns) {
+          std::optional<NativeRegisterBoundaryInfo> info =
+              parseNativeRegisterBoundary(*node);
+          // 只丢弃 callee 函数体完全不引用的寄存器证据：如果 callee 还会
+          // 以寄存器读的形式使用该全局，这条 call_in 仍是它的实参通道，
+          // 必须留给 rewriteBody 物化成调用前寄存器写。
+          if (info && functionReferencesGlobal(*callee, info->Global)) {
+            continue;
+          }
+          node->eraseFromParent();
+        }
+        if (!callOuts.empty()) {
+          rewriteCallOuts(callee, *shape, &call, /*externalCallee=*/false,
+                          callOuts);
+        }
+        ++Summary.CallsRewritten;
+        return;
+      }
       if (callOuts.empty()) {
         return;
       }
@@ -2012,6 +2285,102 @@ private:
     }
   }
 
+  void rewriteStackParamLoads(llvm::Function &function,
+                             const SignatureShape &shape) {
+    bool hasStackParam = false;
+    for (const NativeSignatureSlot &slot : shape.Params) {
+      if (slot.Kind == NativeSignatureSlotKind::IntegerStack ||
+          slot.Kind == NativeSignatureSlotKind::FloatStack) {
+        hasStackParam = true;
+        break;
+      }
+    }
+    if (!hasStackParam) {
+      return;
+    }
+    NativeStackAddressAnalysis *analysis = stackAnalysis(function);
+    if (analysis == nullptr) {
+      return;
+    }
+    std::vector<llvm::LoadInst *> loads;
+    for (llvm::Instruction &inst : llvm::instructions(function)) {
+      if (auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst)) {
+        loads.push_back(load);
+      }
+    }
+    for (llvm::LoadInst *load : loads) {
+      if (load == nullptr || load->getParent() == nullptr ||
+          !load->getType()->isSized()) {
+        continue;
+      }
+      std::optional<NativeStackAddress> address =
+          analysis->addressForPointer(load->getPointerOperand());
+      if (!address ||
+          address->Kind != NativeStackAddressKind::EntryStackPointer ||
+          address->Offset < 0) {
+        continue;
+      }
+      uint64_t loadSize =
+          Module.getDataLayout().getTypeStoreSize(load->getType())
+              .getFixedValue();
+      if (loadSize == 0) {
+        continue;
+      }
+      const NativeSignatureSlot *matched = nullptr;
+      for (const NativeSignatureSlot &slot : shape.Params) {
+        if (slot.Kind != NativeSignatureSlotKind::IntegerStack &&
+            slot.Kind != NativeSignatureSlotKind::FloatStack) {
+          continue;
+        }
+        uint64_t slotSize = slot.StackSize;
+        if (slotSize == 0) {
+          llvm::Type *type = slotType(slot);
+          if (type == nullptr || !type->isSized()) {
+            continue;
+          }
+          slotSize =
+              Module.getDataLayout().getTypeStoreSize(type).getFixedValue();
+        }
+        if (static_cast<uint64_t>(address->Offset) < slot.StackOffset ||
+            static_cast<uint64_t>(address->Offset) + loadSize >
+                slot.StackOffset + slotSize) {
+          continue;
+        }
+        if (stackValueFitsSlot(load, slot)) {
+          matched = &slot;
+          break;
+        }
+      }
+      if (matched == nullptr) {
+        continue;
+      }
+      llvm::Argument *argument = nullptr;
+      unsigned index = 0;
+      for (llvm::Argument &arg : function.args()) {
+        if (index >= shape.Params.size()) {
+          break;
+        }
+        if (&shape.Params[index] == matched) {
+          argument = &arg;
+          break;
+        }
+        ++index;
+      }
+      if (argument == nullptr) {
+        continue;
+      }
+      llvm::IRBuilder<> builder(load);
+      llvm::Value *value =
+          coerceStackValue(builder, argument, load->getType(),
+                           "stack.arg.load");
+      if (value == nullptr) {
+        continue;
+      }
+      load->replaceAllUsesWith(value);
+      load->eraseFromParent();
+    }
+  }
+
   void rewriteBody(llvm::Function &function) {
     auto shapeIt = ActiveShapes.find(&function);
     const SignatureShape *shape =
@@ -2066,6 +2435,10 @@ private:
       node->replaceAllUsesWith(value);
       node->eraseFromParent();
       ++Summary.EntryNodes;
+    }
+
+    if (shape != nullptr) {
+      rewriteStackParamLoads(function, *shape);
     }
 
     // 没有被内部调用重写消费的 call_in：调用前落寄存器写（外部/间接调用）。
@@ -2228,10 +2601,18 @@ private:
       function.addFnAttr(llvm::Attribute::NoUnwind);
       function.addFnAttr(llvm::Attribute::WillReturn);
     }
-    // 死保存可能要到接口重建后的化简才暴露（restore 的 load 先变成死代码，
-    // 保存写才死），所以"清理 -> 化简"迭代两轮。
+    // 调用点栈实参已经全部读入实参列表，现在才允许清死保存。
+    runInterfaceSimplification(Module);
     eraseDeadNativeFrameSaves(Module);
     runInterfaceSimplification(Module);
+    // 后置 native 栈帧/canary 清理：删掉死 @ESP/@RSP 读写、死 alloca/store，
+    // 再跑一轮轻量收尾简化。旧 register-elimination 路径在 L473-L495 做的是
+    // 同一组收尾。
+    NativeStackFrameCleanupOptions cleanupOptions;
+    cleanupOptions.StackPointerRegister = Abi.StackPointer;
+    cleanupOptions.Registers = Options.IgnoredRegisters;
+    (void)runNativeStackFrameCleanup(Module, cleanupOptions);
+    (void)runNativeStackCanaryCleanup(Module);
     eraseDeadNativeFrameSaves(Module);
     runInterfaceSimplification(Module);
     // !notdec.callsite 只是局部 SSA 到接口重建之间的临时绑定，不进入最终 IR。
@@ -2276,6 +2657,9 @@ private:
       CallsiteById;
   std::map<llvm::Function *, std::unique_ptr<llvm::DominatorTree>>
       DominatorTrees;
+  std::map<llvm::Function *,
+           std::unique_ptr<NativeStackAddressAnalysis>>
+      StackAnalyses;
   std::map<llvm::CallBase *, std::vector<llvm::CallInst *>> CallInsByOwner;
   std::map<llvm::CallBase *, std::vector<llvm::CallInst *>> CallOutsByOwner;
   // 重建后的 Function 对象 → shape（旧对象在 Shapes 里；类型没变的函数直接复用）。
