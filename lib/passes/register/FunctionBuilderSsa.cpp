@@ -965,11 +965,257 @@ llvm::DominatorTree &FunctionBuilder::localBoundaryDomTree() {
     return *LocalBoundaryDomTree;
   }
 
+llvm::Value *FunctionBuilder::localRangeValueAtCall(llvm::BasicBlock &block,
+                                                    const RegisterRangeKey &range,
+                                                    llvm::CallBase &call) {
+    llvm::Value *value = resolve(currentSegment(block, range, &call));
+    if (value == nullptr) {
+      if (LocalCallChains.count({&block, range}) != 0) {
+        value = materializeLocalCallChain(block, range, &call);
+      } else {
+        value = localBlockEntryValue(block, range);
+      }
+    }
+    value = resolve(value);
+    if (value == nullptr || value->getType() != rangeType(range)) {
+      return nullptr;
+    }
+    return value;
+  }
+
+namespace {
+// 值是否"调用后状态派生"：同一个寄存器的 call_out（或包含它的 phi/select/
+// 位运算）。这类值在给定的调用点只是"上一次调用弄脏的"，按旧证据分类是
+// CallClobber/Mixed，不需要（也不该）为了证据把整条调用链物化出来。
+bool isCallClobberDerived(llvm::Value *value, llvm::GlobalVariable *global) {
+  llvm::SmallVector<llvm::Value *, 32> worklist{value};
+  llvm::SmallPtrSet<llvm::Value *, 32> seen;
+  unsigned budget = 512;
+  while (!worklist.empty() && budget-- != 0) {
+    llvm::Value *current = worklist.pop_back_val();
+    if (current == nullptr || !seen.insert(current).second) {
+      continue;
+    }
+    if (auto *call = llvm::dyn_cast<llvm::CallBase>(current)) {
+      std::optional<NativeRegisterBoundaryInfo> info =
+          parseNativeRegisterBoundary(*call);
+      if (info && info->Kind == NativeRegisterBoundaryKind::CallOut &&
+          info->Global == global) {
+        return true;
+      }
+      continue;
+    }
+    auto *inst = llvm::dyn_cast<llvm::Instruction>(current);
+    if (inst == nullptr) {
+      continue;
+    }
+    switch (inst->getOpcode()) {
+    case llvm::Instruction::Trunc:
+    case llvm::Instruction::ZExt:
+    case llvm::Instruction::SExt:
+    case llvm::Instruction::BitCast:
+    case llvm::Instruction::Freeze:
+      worklist.push_back(inst->getOperand(0));
+      break;
+    case llvm::Instruction::And:
+    case llvm::Instruction::Or:
+    case llvm::Instruction::Xor:
+    case llvm::Instruction::LShr:
+    case llvm::Instruction::Shl:
+    case llvm::Instruction::Select:
+    case llvm::Instruction::PHI:
+      for (llvm::Value *operand : inst->operand_values()) {
+        worklist.push_back(operand);
+      }
+      break;
+    default:
+      break;
+    }
+  }
+  return false;
+}
+} // namespace
+
+void FunctionBuilder::emitLocalCallEvidence(llvm::CallBase &call) {
+    llvm::BasicBlock *block = call.getParent();
+    if (block == nullptr) {
+      return;
+    }
+    llvm::Function *callee = call.getCalledFunction();
+    // 需要调用前值的 range 分三类：
+    // 1) callee 可能读的位（内部函数按 facts 的 MayUseEntry；这是实参值本身，
+    //    不生成就会丢掉"寄存器传参"这个语义）；
+    // 2) 已知外部原型的输入槽；
+    // 3) 未知外部 / 间接 / vararg 调用的 ABI 候选输入槽（证据采集）。
+    std::set<RegisterRangeKey> wanted;
+    auto addUnitRanges = [&](const RegisterUnit &unit, uint64_t offset,
+                             uint32_t width, bool useMayUseEntry) {
+      if (width == 0) {
+        return;
+      }
+      std::vector<RegisterRangeKey> ranges =
+          plannedRangesCovering(unit.Global, offset, width);
+      if (ranges.empty() && offset == 0 && width == registerBitWidth(unit)) {
+        ranges = plannedRangesCovering(unit.Global, 0, registerBitWidth(unit));
+      }
+      for (const RegisterRangeKey &range : ranges) {
+        if (useMayUseEntry && callee != nullptr && !callee->isDeclaration()) {
+          auto fnIt = SummaryFacts.find(callee);
+          if (fnIt == SummaryFacts.end()) {
+            return;
+          }
+          auto regIt = fnIt->second.Registers.find(unit.Name);
+          if (regIt == fnIt->second.Registers.end()) {
+            return;
+          }
+          unsigned fullWidth = registerBitWidth(unit);
+          llvm::APInt mask =
+              regIt->second.MayUseEntryMask.zextOrTrunc(fullWidth);
+          llvm::APInt rangeMask =
+              llvm::APInt::getLowBitsSet(fullWidth, range.BitWidth)
+                  .shl(range.BitOffset)
+                  .zextOrTrunc(fullWidth);
+          if ((mask & rangeMask).isZero()) {
+            return;
+          }
+        }
+        wanted.insert(range);
+      }
+    };
+
+    const NativeExternalCallShape *shape = nullptr;
+    if (callee != nullptr && SignatureState.LocalExternalShapes != nullptr) {
+      auto shapeIt =
+          SignatureState.LocalExternalShapes->find(callee->getName().str());
+      if (shapeIt != SignatureState.LocalExternalShapes->end()) {
+        shape = &shapeIt->second;
+      }
+    }
+
+    if (shape != nullptr) {
+      for (const NativeRegisterCallInputSlot &slot : shape->Inputs) {
+        if (slot.Kind != NativeRegisterCallInputSlotKind::Register) {
+          continue;
+        }
+        const RegisterUnit *unit = unitForName(slot.UnitName);
+        if (unit != nullptr) {
+          addUnitRanges(*unit, slot.OffsetBits, slot.SizeBits, false);
+        }
+      }
+      for (const NativeRegisterCallInputSlot &slot : shape->VarArgInputs) {
+        if (slot.Kind != NativeRegisterCallInputSlotKind::Register) {
+          continue;
+        }
+        const RegisterUnit *unit = unitForName(slot.UnitName);
+        if (unit != nullptr) {
+          addUnitRanges(*unit, slot.OffsetBits, slot.SizeBits, false);
+        }
+      }
+    } else if (callee != nullptr && !callee->isDeclaration() &&
+               SummaryFacts.count(callee) != 0 &&
+               !isNativeVarArgFunction(*callee)) {
+      // 内部函数：按 callee 的入口读事实收集，覆盖"寄存器传参"。
+      auto fnIt = SummaryFacts.find(callee);
+      for (const RegisterUnit *unitPtr :
+           unitsInCreationOrder(*Function.getParent(), Units)) {
+        const RegisterUnit &unit = *unitPtr;
+        if (Options.IgnoredRegisters.count(unit.Name) != 0 ||
+            isSegmentBaseUnit(unit.Name) || isX87StackRegisterName(unit.Name)) {
+          continue;
+        }
+        addUnitRanges(unit, 0, registerBitWidth(unit), true);
+      }
+    } else {
+      for (const NativeRegisterCallInputSlot &slot :
+           SignatureState.LocalEvidenceSlots) {
+        if (slot.Kind != NativeRegisterCallInputSlotKind::Register) {
+          continue;
+        }
+        const RegisterUnit *unit = unitForName(slot.UnitName);
+        if (unit == nullptr) {
+          continue;
+        }
+        if (Options.IgnoredRegisters.count(unit->Name) != 0 ||
+            isX87StackRegisterName(unit->Name)) {
+          continue;
+        }
+        addUnitRanges(*unit, slot.OffsetBits, slot.SizeBits, false);
+      }
+    }
+
+    for (const RegisterRangeKey &range : wanted) {
+      if (!EmittedCallEvidence.insert({&call, range}).second) {
+        continue;
+      }
+      llvm::Value *value = localRangeValueAtCall(*block, range, call);
+      if (value == nullptr) {
+        continue;
+      }
+      const RegisterUnit *unit = unitForRange(range);
+      if (unit == nullptr) {
+        continue;
+      }
+      // 调用前值本身就是"上一次调用弄脏的"：旧证据分类是 CallClobber/Mixed，
+      // 不是实参候选。不为它物化整条 call_out 链（否则 loop 里的外部调用会
+      // 把每个 ABI 输入槽的链都拉出来）。
+      if (isCallClobberDerived(value, unit->Global)) {
+        continue;
+      }
+      llvm::IRBuilder<> builder(&call);
+      createNativeRegisterBoundary(
+          builder, NativeRegisterBoundaryKind::CallIn, range.Global,
+          rangeType(range), range.BitWidth, range.BitOffset, value,
+          unit->Name + ".call_in");
+    }
+  }
+
+void FunctionBuilder::sweepLocalCallBoundaries() {
+    if (!LocalBoundary) {
+      return;
+    }
+    llvm::DominatorTree domTree(Function);
+    for (llvm::BasicBlock &block : Function) {
+      llvm::Instruction *terminator = block.getTerminator();
+      if (terminator == nullptr) {
+        continue;
+      }
+      (void)transferRangeBlockUntil(block, terminator, &domTree);
+    }
+  }
+
+void FunctionBuilder::pruneClobberDerivedCallEvidence() {
+    // 证据是在前向 transfer 过程中生成的，那时 loop header 的块入口 phi 还没
+    // 补全，看不到"这个值其实来自上一次调用"。等 finalizePendingPhis 把 phi
+    // 补全、simplify 之后再做一次判定：值确实是调用后状态派生的（CallClobber/
+    // Mixed），就删掉证据锚点；它引出的死 phi/链由后面的 InstCombine/DCE 收掉。
+    std::vector<llvm::CallInst *> toErase;
+    for (llvm::Instruction &inst : llvm::instructions(Function)) {
+      auto *call = llvm::dyn_cast<llvm::CallInst>(&inst);
+      if (call == nullptr) {
+        continue;
+      }
+      std::optional<NativeRegisterBoundaryInfo> info =
+          parseNativeRegisterBoundary(*call);
+      if (!info || info->Kind != NativeRegisterBoundaryKind::CallIn) {
+        continue;
+      }
+      if (isCallClobberDerived(info->Value, info->Global)) {
+        toErase.push_back(call);
+      }
+    }
+    for (llvm::CallInst *call : toErase) {
+      call->eraseFromParent();
+    }
+  }
+
 void FunctionBuilder::handleLocalCallBoundary(llvm::CallBase &call) {
     llvm::BasicBlock *block = call.getParent();
     if (block == nullptr) {
       return;
     }
+    // 先记录调用前的证据锚点（用的是调用前那一刻的状态），再记录调用后的
+    // 边界链。证据锚点只对外部/间接/vararg 调用生成。
+    emitLocalCallEvidence(call);
     // invoke/callbr 的调用后状态不在同一块内，局部 SSA 暂时不支持（native
     // 提升层不产生这两种指令）；保守起见保持原寄存器读，不制造边界值。
     if (llvm::isa<llvm::InvokeInst>(call) || llvm::isa<llvm::CallBrInst>(call)) {
@@ -1013,6 +1259,10 @@ void FunctionBuilder::handleLocalCallBoundary(llvm::CallBase &call) {
         // 只记录边界链；真正的 call_out 在有人读这个 range（或出口锚点）时
         // 才物化（见 materializeLocalCallChain）。
         PendingLocalCallChain &chain = LocalCallChains[{block, range}];
+        if (std::find(chain.Calls.begin(), chain.Calls.end(), &call) !=
+            chain.Calls.end()) {
+          continue;
+        }
         if (chain.Calls.empty()) {
           chain.PreAtStart = resolve(currentSegment(*block, range, &call));
         }
@@ -1108,8 +1358,17 @@ void FunctionBuilder::emitLocalExitAnchors() {
             defined = regIt->second.MayBeDefinedMask.zextOrTrunc(width);
           }
         }
+        if (Options.ExitAnchorsUseLiveOut && fnIt != SummaryFacts.end()) {
+          auto regIt = fnIt->second.Registers.find(unit.Name);
+          if (regIt != fnIt->second.Registers.end()) {
+            defined &= regIt->second.LiveOutMask.zextOrTrunc(width);
+          } else {
+            defined = llvm::APInt(width, 0);
+          }
+        }
         if (defined.getBitWidth() == 0 || defined.isZero()) {
-          // 函数内完全没写过（也没有调用可能写）：纯入口透传，不需要锚点。
+          // 函数内完全没写过（也没有调用可能写），或者没人观察这些位：
+          // 纯入口透传/死出口，不需要锚点。
           continue;
         }
         std::vector<RegisterRangeKey> ranges =

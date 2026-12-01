@@ -79,6 +79,7 @@ runNativeLocalRegisterSSA(llvm::Module &module,
   NativeRegisterEliminationOptions eliminationOptions;
   eliminationOptions.IgnoredRegisters = options.IgnoredRegisters;
   eliminationOptions.AttachMetadata = options.AttachMetadata;
+  eliminationOptions.ExitAnchorsUseLiveOut = options.UseLiveOutFacts;
   if (std::optional<NativeAbiSpec> abiSpec = readNativeAbiMetadata(module);
       abiSpec && !abiSpec->StackPointerRegister.empty()) {
     eliminationOptions.IgnoredRegisters.insert(abiSpec->StackPointerRegister);
@@ -91,15 +92,22 @@ runNativeLocalRegisterSSA(llvm::Module &module,
   }
   AbiFacts abi = collectAbiFacts(module, units);
 
+  NativeExternalCallShapeMap externalShapes =
+      buildExternalCallShapes(module, units, abi, externalPrototypes);
+  std::vector<NativeRegisterCallInputSlot> evidenceSlots =
+      unknownExternalEvidenceSlots(abi, module);
+
   NativeRegisterSummaryOptions summaryOptions;
   summaryOptions.AttachMetadata = false;
   summaryOptions.PrintSummary = false;
   summaryOptions.IgnoredRegisters = eliminationOptions.IgnoredRegisters;
-  summaryOptions.ExternalCallShapes =
-      buildExternalCallShapes(module, units, abi, externalPrototypes);
+  summaryOptions.ExternalCallShapes = externalShapes;
   summaryOptions.UnknownExternalInputPolicy =
       NativeRegisterUnknownExternalInputPolicy::NoInputs;
-  summaryOptions.RunTopDownLiveness = false;
+  summaryOptions.RunTopDownLiveness = options.UseLiveOutFacts;
+  summaryOptions.NarrowPartialAccesses = false;
+  summaryOptions.NarrowPartialWriteValues = false;
+  summaryOptions.NarrowDeclaredWriteWidth = false;
   summaryOptions.CollectExternalCallsiteEvidence = false;
   NativeRegisterSummary preSummary =
       runNativeRegisterSummary(module, summaryOptions);
@@ -107,6 +115,8 @@ runNativeLocalRegisterSSA(llvm::Module &module,
       summaryFactsByFunction(preSummary, module);
 
   SignatureRewriteState signatureState;
+  signatureState.LocalEvidenceSlots = evidenceSlots;
+  signatureState.LocalExternalShapes = &externalShapes;
   for (llvm::Function &function : module) {
     if (function.isDeclaration()) {
       continue;

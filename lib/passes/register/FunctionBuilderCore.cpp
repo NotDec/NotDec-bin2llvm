@@ -16,7 +16,11 @@ void FunctionBuilder::run() {
       rewritePartialReads();
       foldDuplicatePartialReadXors();
       rewriteLoads();
+      // 读是 demand-driven 的：块尾的调用（最后一次读之后）必须显式扫到，
+      // 否则它的证据锚点/调用后状态链不会生成，寄存器实参的值会丢。
+      sweepLocalCallBoundaries();
       finalizePendingPhis();
+      pruneClobberDerivedCallEvidence();
       // 出口锚点必须在所有读解析完之后生成：它要把"最后一个写"的 SSA 值
       // 钉在 ret 上，之后原来的寄存器 store/partial_write 才可以全部删除。
       emitLocalExitAnchors();

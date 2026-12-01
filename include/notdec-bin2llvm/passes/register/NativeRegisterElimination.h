@@ -43,6 +43,9 @@ struct NativeRegisterEliminationOptions {
   // 严格的上界，见 logs/20261120-01-native-liveness-dce-plan.md。
   // 活跃性定点之后把宽度计划生成到 IR（partial_read 收窄 + 寄存器写入值截断），
   // 最后一遍活跃性 只做寄存器层。见 logs/20261121-01-native-partial-width-ir-narrowing-plan.md。
+  // 局部 Range SSA：出口锚点是否存在只看 LiveOut（需要 pre-pass 跑过只读
+  // 活跃性）。默认关：只有 MayBeDefined 时对每个可能被改写的 range 都发锚点。
+  bool ExitAnchorsUseLiveOut = false;
   bool NarrowPartialAccesses = true;
   bool NarrowPartialWriteValues = true;
   // 改声明宽度（partial_write.i32 → .i8）：会让原本被清零的高位重新变回

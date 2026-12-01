@@ -546,6 +546,10 @@ hexx64（惰性链 + 同寄存器 call_out 出口省略）：call_out 753k、exi
 entry 103k、phi 创建 1.48M（InstCombine/DCE 后剩 438k）、IR 272 MB、72 s、
 RSS 1.8 GB、verify ok、残余 load/store = 2/0。eager 版本对照：1.78M call_out、
 2.91M phi、IR 490 MB、89 s。
+第二轮（补上 call_in 证据 + 块尾扫描，未开 `use_live_out_facts`）：call_out
+1.02M、call_in 246k、exit 164k、entry 121k、phi 创建 1.90M、IR 373 MB。
+出口锚点几乎不随 LiveOut 剪枝下降（fortune 上 321→10），说明主要成本是
+"调用后值链"，后续 Phase 2 的 demanded 分析要负责把这些链按需裁掉。
 
 已知限制（下一步）：
 - `call_in` 还没生成（外部/间接调用点的证据采集要等 Phase 2 的
@@ -556,3 +560,62 @@ RSS 1.8 GB、verify ok、残余 load/store = 2/0。eager 版本对照：1.78M ca
 - 出口锚点的省略条件必须限定为"同一寄存器的 call_out"：`%rax = 调用后的
   %rdi` 这种跨寄存器拷贝是本地计算，出口锚点不能省（否则值丢失）。已按此
   实现并在单测里固定。
+
+### 6.6 Phase 1 收口：call_in 证据、回放 A/B 与发现的 bug（2026-12-01 第二轮）
+
+**新增实现**
+
+- `notdec.reg.call_in` 证据锚点（局部 SSA 的调用边界里生成，值 = 调用前那一刻的
+  SSA 值）：
+  - 已知外部原型：只为其 `Inputs`/`VarArgInputs` 寄存器槽生成；
+  - 内部函数：按 callee facts 的 `MayUseEntryMask` 逐 range 生成（这些位是
+    **真实寄存器实参**，不生成就会把值丢掉）；
+  - 未知外部 / 间接 / 内部变参：按 `unknownExternalEvidenceSlots` 的 ABI 候选槽
+    生成。
+  - 调用前值来自 `localRangeValueAtCall`：本块当前 def → 待物化调用链 → 块首
+    phi / 入口节点。
+  - **剪枝 1**：值本身是"同寄存器 call_out 派生"（CallClobber/Mixed）的，不在
+    生成点生成证据（避免 loop 里外部调用把每个 ABI 输入槽的链都拉出来）。
+  - **剪枝 2**：证据是在前向 transfer 里生成的，那时 loop header 的块入口 phi
+    还没补全；`pruneClobberDerivedCallEvidence` 在 `finalizePendingPhis` 之后
+    再判一次，删掉补全后才发现是 clobber 派生的证据锚点。
+- **块尾扫描**（关键 bug 修复）：读是 demand-driven 的，`rewriteLoads` 只把
+  块 transfer 到最后一次读；块尾的调用（如 `perror(); store 1,@RDI; exit()`）
+  之前根本没被访问，于是 `call_in`/调用后链/`exit` 都漏掉，存进寄存器的常量
+  实参会被当死值删掉。新增 `sweepLocalCallBoundaries()`：读解析完后把每个块
+  transfer 到终止符；证据锚点按 (call, range) 去重，调用链按 call 去重。
+- 出口锚点剪枝选项 `use_live_out_facts`（pre-pass 多跑一遍只读 top-down
+  liveness，锚点只保留 `LiveOut ∩ MayBeDefined`）。**仅用于 Phase 1 的回放 A/B
+  验证**；目标架构里这个判断由 Phase 2 的只读 demanded/liveness 分析给出。
+
+**回放验证（`boundary-materialize`）**
+
+新增 `NativeRegisterBoundaryMaterialize` 与 stage `boundary-materialize`：
+`entry → 寄存器读`、`call_in → 调用前寄存器写`（纯入口值跳过）、
+`call_out → 调用后寄存器读`、`exit → ret 前寄存器写`。A/B 配置：
+`[instcombine, stack-frame-rewrite, (local-register-ssa, boundary-materialize,)
+register-elimination, instcombine, post-rewrite-peephole, final-cleanup,
+instcombine, interface-pruning, instcombine, erase-dead-helpers]`。
+
+fortune x86_64 结果（同一份输入、LLVM 22 verify 均通过）：
+
+| 指标 | 基线（旧 RE 直接跑） | 回放（局部 SSA→回放→旧 RE） |
+|---|---:|---:|
+| 指令数 | 3,421 | 3,792 |
+| 残余寄存器读 local | 0 | 2 |
+| 残余 clobber 占位 | 0 | 48 |
+| IR 文本 | 211 KB | 233 KB |
+| 关键函数 `FUN_27a0` | `perror(%0); exit(1)` | **完全相同** |
+
+48 个残余占位全部在 `main`：`getopt` 之后的 RSI/RDI clobber 状态被回放成
+调用前 store，旧 RE 没有返回通道→落占位。根因是**旧流水线对"调用后未知值"
+采取乐观回退**（`readSlotValueBefore` 的 entryFallback 直接用 main 的入口
+参数 argv），而局部 SSA 忠实建模 ABI clobber（走 `call_out`）。这是 Phase 2/3
+要显式决定的策略点，不是局部 SSA 的语义错误；回放路径下这些占位仍然是
+"寄存器读"一档（表示准则允许），且 IR verify 通过。
+
+回放过程中修掉两个**旧 builder 的潜在 bug**（对生产路径也是修复）：
+1. `readSlotValueBefore` 在参数值是一个 PHI 时，把 cast 插到该 phi 的
+   `getNextNode()`，即可能夹在 phi 之间 → `PHI nodes not grouped at top of
+   basic block`。改为插在块首非 phi 指令之前。
+2. 同一位置的 float arg bitcast 问题同理（同一处修复覆盖）。

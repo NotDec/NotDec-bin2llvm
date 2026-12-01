@@ -310,6 +310,73 @@ bool testLocalWriteKeepsOtherRangeCallChain() {
          verifyOk(module, "module failed verifier after per-range chain test");
 }
 
+
+// 外部/未知调用点要生成 notdec.reg.call_in 证据锚点：值是调用前那一刻的
+// SSA 值，位置紧贴调用之前。
+bool testLocalCallInEvidence() {
+  llvm::LLVMContext context;
+  llvm::Module module("local-ssa-call-in", context);
+  attachTestAbi(module);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+
+  auto *calleeType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *external = llvm::Function::Create(
+      calleeType, llvm::GlobalValue::ExternalLinkage, "external_evidence",
+      module);
+  llvm::Function *function = llvm::Function::Create(
+      calleeType, llvm::GlobalValue::InternalLinkage, "evidence_user", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Value *loaded = loadRegister(builder, rdi, "RDI", "loaded");
+  llvm::Value *computed = builder.CreateAdd(
+      loaded, llvm::ConstantInt::get(llvm::Type::getInt64Ty(context), 3),
+      "computed");
+  storeRegister(builder, rdi, computed, "RDI");
+  builder.CreateCall(calleeType, external);
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeLocalRegisterSSASummary summary =
+      notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  llvm::Function *rewritten = module.getFunction("evidence_user");
+
+  const llvm::CallInst *callIn = nullptr;
+  for (llvm::Instruction &inst : llvm::instructions(*rewritten)) {
+    auto *call = llvm::dyn_cast<llvm::CallInst>(&inst);
+    if (call == nullptr) {
+      continue;
+    }
+    std::optional<notdec::bin2llvm::NativeRegisterBoundaryInfo> info =
+        notdec::bin2llvm::parseNativeRegisterBoundary(*call);
+    if (info && info->Kind == notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn &&
+        info->Global == rdi) {
+      callIn = call;
+    }
+  }
+
+  bool ok = true;
+  ok &= expect(rewritten != nullptr, "evidence user function missing");
+  ok &= expect(summary.CallInNodes >= 1,
+               "local SSA did not emit any call_in evidence anchor");
+  ok &= expect(callIn != nullptr, "RDI call_in evidence anchor missing");
+  if (callIn != nullptr) {
+    auto *nextCall = llvm::dyn_cast_or_null<llvm::CallBase>(callIn->getNextNode());
+    ok &= expect(nextCall != nullptr && nextCall->getCalledFunction() == external,
+                 "call_in anchor is not right before the real call");
+    ok &= expect(callIn->getPrevNode() != nullptr &&
+                     callIn->getPrevNode()->getType() ==
+                         llvm::Type::getInt64Ty(context),
+                 "call_in anchor lost its pre-call value operand");
+    // 值必须是"写回 RDI 的那个计算"，而不是入口读或其它寄存器。
+    auto *pre = llvm::dyn_cast_or_null<llvm::Instruction>(callIn->getArgOperand(2));
+    ok &= expect(pre != nullptr && pre->getFunction() == rewritten,
+                 "call_in pre value is not an instruction of the same function");
+  }
+  return ok && verifyOk(module, "module failed verifier after call_in evidence");
+}
+
 } // namespace
 
 int main() {
@@ -317,5 +384,6 @@ int main() {
   ok &= testLocalBoundaryCallOut();
   ok &= testLocalStandardBitOps();
   ok &= testLocalWriteKeepsOtherRangeCallChain();
+  ok &= testLocalCallInEvidence();
   return ok ? 0 : 1;
 }

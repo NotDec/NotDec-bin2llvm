@@ -144,6 +144,7 @@ struct NativeRegisterEliminationConfig {
 // logs/20261201-01-local-ssa-deferred-interface-plan.md。
 struct NativeLocalRegisterSSAConfig {
   bool PrintSummary = false;
+  bool UseLiveOutFacts = false;
   bool StandardSimplification = true;
   std::string ExternalPrototypes;
   std::vector<std::string> IgnoredRegisters;
@@ -169,6 +170,7 @@ enum class NativeStageKind {
   InstCombine,
   StackFrameRewrite,
   LocalRegisterSSA,
+  BoundaryMaterialize,
   RegisterElimination,
   InterfacePruning,
   FunctionPointerPromotion,

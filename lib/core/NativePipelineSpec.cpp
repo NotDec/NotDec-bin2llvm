@@ -396,7 +396,8 @@ bool parseLocalRegisterSSAOptions(const Object &Options, StringRef Path,
                                   std::string &Error) {
   if (!checkKeys(Options,
                  {"print_summary", "standard_simplification",
-                  "external_prototypes", "ignored_registers"},
+                  "use_live_out_facts", "external_prototypes",
+                  "ignored_registers"},
                  Path, Error)) {
     return false;
   }
@@ -404,6 +405,8 @@ bool parseLocalRegisterSSAOptions(const Object &Options, StringRef Path,
   return readBool(Options, "print_summary", Local.PrintSummary, Path, Error) &&
          readBool(Options, "standard_simplification",
                   Local.StandardSimplification, Path, Error) &&
+         readBool(Options, "use_live_out_facts", Local.UseLiveOutFacts, Path,
+                  Error) &&
          readString(Options, "external_prototypes", Local.ExternalPrototypes,
                     Path, Error) &&
          readStringArray(Options, "ignored_registers", Local.IgnoredRegisters,
@@ -558,6 +561,8 @@ const NativeStageDescriptor StageDescriptors[] = {
     {"local-register-ssa", NativeStageKind::LocalRegisterSSA,
      /*Repeatable=*/false, /*Filterable=*/false,
      &parseLocalRegisterSSAOptions},
+    {"boundary-materialize", NativeStageKind::BoundaryMaterialize,
+     /*Repeatable=*/false, /*Filterable=*/false, &parseNoOptions},
     {"register-elimination", NativeStageKind::RegisterElimination,
      /*Repeatable=*/false, /*Filterable=*/false,
      &parseRegisterEliminationOptions},
@@ -961,6 +966,7 @@ Object nativeStageOptionsToJson(const NativeStageConfig &Stage) {
     const NativeLocalRegisterSSAConfig &Local = Stage.LocalRegisterSSA;
     Options["print_summary"] = Local.PrintSummary;
     Options["standard_simplification"] = Local.StandardSimplification;
+    Options["use_live_out_facts"] = Local.UseLiveOutFacts;
     Options["external_prototypes"] = Local.ExternalPrototypes;
     Array Registers;
     for (const std::string &Register : Local.IgnoredRegisters) {
@@ -1005,6 +1011,7 @@ Object nativeStageOptionsToJson(const NativeStageConfig &Stage) {
     Options["rounds"] = static_cast<int64_t>(Pruning.Rounds);
     break;
   }
+  case NativeStageKind::BoundaryMaterialize:
   case NativeStageKind::FunctionPointerPromotion:
   case NativeStageKind::PostRewritePeephole:
     break;

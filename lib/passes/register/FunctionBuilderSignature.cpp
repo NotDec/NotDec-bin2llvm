@@ -868,7 +868,11 @@ llvm::Value *FunctionBuilder::readSlotRangeBefore(llvm::Instruction &before,
     if (auto *bitsInst = llvm::dyn_cast<llvm::Instruction>(bits);
         bitsInst != nullptr && bitsInst->getParent() == before.getParent() &&
         bitsInst->comesBefore(&before)) {
-      if (llvm::Instruction *next = bitsInst->getNextNode()) {
+      if (llvm::isa<llvm::PHINode>(bitsInst)) {
+        // phi 的下一节点可能还是 phi：cast 必须插在整组 phi 之后，否则会
+        // 把非 phi 指令夹在两个 phi 中间（verifier: PHI nodes not grouped）。
+        castBefore = &*before.getParent()->getFirstNonPHIIt();
+      } else if (llvm::Instruction *next = bitsInst->getNextNode()) {
         castBefore = next;
       }
     }

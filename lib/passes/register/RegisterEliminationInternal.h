@@ -297,6 +297,11 @@ struct ClobberPlaceholder {
 
 struct SignatureRewriteState {
   std::map<llvm::Function *, SignatureShape> Shapes;
+  // 局部 Range SSA 阶段填充：调用点证据需要的 ABI 输入候选槽，以及已知外部
+  // 函数的调用形状（与 summary 用的是同一份 map）。builder 在局部模式下用它
+  // 生成 notdec.reg.call_in 证据锚点。
+  std::vector<NativeRegisterCallInputSlot> LocalEvidenceSlots;
+  const NativeExternalCallShapeMap *LocalExternalShapes = nullptr;
   // Indirect calls do not have a callee Function to hang a rewritten type on.
   // Keep their inferred type on the callsite, then rebuild the call with the
   // typed function pointer during signature rewrite.
@@ -1048,6 +1053,8 @@ private:
     std::vector<llvm::CallBase *> Calls;
   };
   std::map<BlockRangeKey, PendingLocalCallChain> LocalCallChains;
+  // 同一 (call, range) 的证据锚点只生成一次：transfer 可能因为回退重放同一块。
+  std::set<std::pair<llvm::CallBase *, RegisterRangeKey>> EmittedCallEvidence;
   std::map<llvm::GlobalVariable *, std::set<uint64_t>> RangeBoundaries;
   std::map<llvm::GlobalVariable *, std::vector<RegisterRangeKey>> PlannedRanges;
   std::map<CallRangeValueKey, llvm::Value *> CallRangeValues;
@@ -1386,6 +1393,17 @@ private:
   llvm::Value *materializeLocalCallChain(llvm::BasicBlock &block,
                                          const RegisterRangeKey &range,
                                          llvm::Instruction *before);
+
+  // 局部 SSA：在调用点前生成 notdec.reg.call_in 证据锚点（外部/间接/vararg
+  // 调用），值是调用前那一刻该 range 的 SSA 值。
+  void emitLocalCallEvidence(llvm::CallBase &call);
+  void pruneClobberDerivedCallEvidence();
+  // 把每个块都前向 transfer 到终止符：读是 demand-driven 的，块尾的调用
+  // （最后一次读之后）否则不会被访问，证据/边界链就会漏掉。
+  void sweepLocalCallBoundaries();
+  llvm::Value *localRangeValueAtCall(llvm::BasicBlock &block,
+                                     const RegisterRangeKey &range,
+                                     llvm::CallBase &call);
   llvm::Value *localBlockEntryValue(llvm::BasicBlock &block,
                                     const RegisterRangeKey &range);
 
