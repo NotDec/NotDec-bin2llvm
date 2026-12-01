@@ -39,14 +39,17 @@
 
 ## 实施计划总览
 
-- [ ] **Phase 0：止血与基线快照**
+- [x] **Phase 0：止血与基线快照**（2026-12-01 完成：Mode B 默认关闭、x64 低 32 位
+  零扩展回归测试、hexx64 快照与基线指标；fortune 两架构回归通过）
   - 关闭存在语义风险的写声明宽度窄化（`NarrowDeclaredWriteWidth` / Mode B），补充回归测试覆盖 x86-64 低 32 位写零扩展场景。
   - 按 `DEBUG.md` §2.1.1 保存 `fortune`（x86_64/i386）与 `Bench2`（如 `hexx64`）在 `register-elimination` 前的快照及当前指标基线（IR 体积、寄存器读、unknown、形参/返回槽数、耗时）。
-- [ ] **Phase 1：引入符号边界表示 + 函数内局部 Range SSA + 局部标准优化**
+- [~] **Phase 1：引入符号边界表示 + 函数内局部 Range SSA + 局部标准优化**
+  （2026-12-01：边界节点、局部 SSA、标准位运算、InstCombine/BDCE、call_in 证据、
+  块尾扫描、回放 A/B 已完成；剩 x87 纳入与 hexx64 回放 A/B）
   - 定义边界 helper（入口值、调用前/调用后寄存器状态、出口值），实现独立的函数内 pass `NativeLocalRegisterSSA`（不依赖函数签名，100% 保持语义等价）。
   - 在局部 Range SSA 中将函数内部分读写直接转成标准位运算 / SSA 值流（含 x86-64 低 32 位写显式 `zext i32 -> i64`），紧接标准 LLVM `InstCombine + BDCE + DCE`。
   - 验证此阶段后 IR 语义等价（LLVM 22 `verify`），并统计自动消除的死标志位、局部死写与局部宽读数量。
-- [ ] **Phase 2：纯只读跨函数分析（`NativeRegisterSummaryAnalysis`）**
+- [ ] **Phase 2：纯只读跨函数分析（`NativeRegisterSummaryAnalysis`）**（下一阶段）
   - 基于局部 Range SSA 的符号边界实现只读跨函数分析，**彻底不再修改 IR**：
     1. 第一遍（外部调用点证据采集）：直接检查 `call_in` 的 SSA 定义来源（替代全局 `State` 上手工维护的 `RegisterOriginBits`/`EntryCopies`/`ValueOrigins`），复用 `inferExternalCallShapes` 推断未知外部 / vararg 签名，并完成 `noreturn` 闭包截断。
     2. 第二遍——结构效应（自底向上 SCC，只跑一遍）：计算不变的 `MayBeDefined`、`MayBeEntry`、`NoReturn`，并对内部 callee `MayBeDefined = 0` 的寄存器位接通调用前后的透传关系。
