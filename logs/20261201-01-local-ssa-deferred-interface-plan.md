@@ -1244,7 +1244,17 @@ x86_64 的 7 读（旧路径 0）作为已知差距记录在案，不为了凑�
       - `hexx64` 寄存器读从 `181,145` 大幅下降（目标 `< 15,000`，并记录 `sinks` 分类明细供下一工单定位）。
   - **汇报**：改动文件、单测结果、`hexx64` 快照前后对比表（含 `--register-read-audit` 全量摘要、耗时、verify 退出码）以及 `fortune x86_64` 检查。
 
-- [ ] **工单 T4（P1 消除 3k+ `store @REG`）：间接调用推断 + 禁止无意义入口透传写回**
+- [x] **工单 T4（P1 消除 3k+ `store @REG`）：间接调用推断 + 取消寄存器接口 thunk + 禁止无意义入口透传写回**（2026-12-02 已由 `dsh` 实现并通过编排者审计）
+  - **实测结果**：
+    - `NativeLocalRegisterSSA` 复用 `inferIndirectCallInputs`（并通过 `!notdec.indirect_inputs` 交接，空列表显式表示 0 参，不再退回全 14 个 ABI `LocalEvidenceSlots`）；`NativeRegisterInterfaceRewrite` 对间接调用重建 `SignatureShape`（含尾调用继承 caller ABI 返回槽）并类型化重写，同时对地址被取走的函数移除 `buildRegisterThunk` / `!notdec.register.thunk`，改用直接调用点换 callee + `Value::replaceAllUsesWith` 保持与类型化间接调用一致的 ABI 约定；补充 `FactIndexByName` 避免函数对象替换后 `rewriteCallOuts` 找不到内部 callee 的 `MayBeDefined`；对剩余未重写 `call_in` 增加 `valueIsSameRegisterEntryRead` 跳过自读写回；
+    - `ctest` 6/6 全绿（含新增 4 个间接调用与地址取用回归测试）；
+    - **`fortune x86_64`**（新默认路径）LLVM 22 verify 通过：**`reads=0`、`reg_stores=0`、`partial_writes=0`、`unknowns=0`、`thunks=0`**（IR 280.6 KB）；
+    - **`hexx64`**（正确快照 `001-stack-frame-rewrite-after.bc`）LLVM 22 verify 通过（耗时 94.15s）：
+      - 寄存器读 **`7,448 → 1,740`**（较初始 `181,145` 下降 **99.04%**）；
+      - 寄存器写 **`14,314`（3,414 `store` + 10,900 `partial_write`）→ `118`（16 `store` + 102 `partial_write`，-99.18%）**；
+      - `unknowns=0`、`thunks=0`，IR 体积 `74.1 MB → 68.2 MB`；
+      - `FUN_e4610` `bb_e4617` 间接尾调用已类型化为 `%7 = tail call i64 %6()` 直接流入返回 PHI，14 条垃圾 `store @REG` 彻底消除（剩余 `ZMM0..7` 来自 `bb_e462b` 调内部 vararg 函数 `@FUN_4e530`，属 `vararg=609` 分类）。
+    - **审计附带发现（纳入 T5 一并解决）**：`fortune i386` 上带栈参数的已知原型外部函数（如 `malloc`/`strlen`/`strcmp`）因 T3 中 `buildKnownExternalShape` 跳过栈参且 `inferUnknownExternalShapes` 跳过 `hasKnownPrototype`，变成了 `declare void @malloc()` 产生 118 条 `EAX.clobber_read`（总读 144），将在 T5 接入 i386 栈参数时彻底解决。
   - **目标**：消除 `hexx64` 中未类型化间接调用产生的 3,109 条 `store @REG`（如 `FUN_e4610` 中 14 条 `store (load @REG), @REG`），并清理未使用的 thunk。
   - **范围**：`lib/passes/register/NativeRegisterInterfaceRewrite.cpp`、`lib/passes/register/NativeRegisterDemandAnalysis.cpp`、`tests/native_register_interface_test.cpp`；不 `git push`。
   - **做法**：

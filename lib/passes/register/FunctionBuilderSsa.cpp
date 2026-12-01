@@ -1185,7 +1185,27 @@ void FunctionBuilder::emitLocalCallEvidence(llvm::CallBase &call) {
       }
     }
 
-    if (shape != nullptr) {
+    // 间接调用：只用逐调用点推断出的输入槽。空列表表示 0 参，必须吃掉这个
+    // 分支，不能落回 LocalEvidenceSlots（那会把 14 个 ABI 槽全部变成 call_in）。
+    const std::vector<NativeRegisterCallInputSlot> *indirectInputs = nullptr;
+    if (callee == nullptr) {
+      auto indirectIt = SignatureState.IndirectCallInputs.find(&call);
+      if (indirectIt != SignatureState.IndirectCallInputs.end()) {
+        indirectInputs = &indirectIt->second;
+      }
+    }
+
+    if (indirectInputs != nullptr) {
+      for (const NativeRegisterCallInputSlot &slot : *indirectInputs) {
+        if (slot.Kind != NativeRegisterCallInputSlotKind::Register) {
+          continue;
+        }
+        const RegisterUnit *unit = unitForName(slot.UnitName);
+        if (unit != nullptr) {
+          addUnitRanges(*unit, slot.OffsetBits, slot.SizeBits, false);
+        }
+      }
+    } else if (shape != nullptr) {
       // 只物化推断出的实参槽。VarArgInputs 是“候选尾巴”，其中大量槽是
       // 根本没被触碰的入口寄存器（FUN_4750: open(path, 0) 的 RDX）；把它们
       // 全变成 call_in 会被下游误当成第 3 个变参。

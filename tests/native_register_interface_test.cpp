@@ -2,12 +2,37 @@
 
 #include "notdec-bin2llvm/passes/register/NativeLocalRegisterSSA.h"
 #include "notdec-bin2llvm/intrinsics/NativeRegisterBoundary.h"
+#include "notdec-bin2llvm/intrinsics/NativeRegisterPartialRead.h"
 #include "notdec-bin2llvm/intrinsics/NativeRegisterPartialWrite.h"
 #include "notdec-bin2llvm/passes/register/NativeRegisterInterfaceRewrite.h"
 
 #include "llvm/IR/Instructions.h"
 
 namespace {
+
+bool instructionTouchesRegister(const llvm::Instruction &inst,
+                                llvm::GlobalVariable *global) {
+  if (global == nullptr) {
+    return false;
+  }
+  if (const auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst)) {
+    return load->getPointerOperand()->stripPointerCasts() == global;
+  }
+  if (const auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+    return store->getPointerOperand()->stripPointerCasts() == global;
+  }
+  if (const auto *call = llvm::dyn_cast<llvm::CallBase>(&inst)) {
+    if (std::optional<notdec::bin2llvm::NativeRegisterPartialReadInfo> partial =
+            notdec::bin2llvm::parseNativeRegisterPartialRead(*call)) {
+      return partial->Global == global;
+    }
+    if (std::optional<notdec::bin2llvm::NativeRegisterPartialWriteInfo> partial =
+            notdec::bin2llvm::parseNativeRegisterPartialWrite(*call)) {
+      return partial->Global == global;
+    }
+  }
+  return false;
+}
 
 // 跨函数：callee 读 RDI、写 RAX；caller 用常量传参、用返回值。
 // Phase 3 之后应该是 callee(i64) -> i64、caller() 用调用返回值。
@@ -98,10 +123,12 @@ bool testCrossFunctionInterface() {
   return ok && verifyOk(module, "module failed verifier after interface rewrite");
 }
 
-// 外部调用没有接口 shape：call_in/call_out 落寄存器写/读，语义保留。
-bool testExternalCallKeepsRegisterInterface() {
+// 间接调用（函数指针）按逐调用点输入证据和观察到的 ABI 返回类型化：
+// `store @RDI 9; call void %fp(); load @RAX` 应变成 `call i64 %fp(i64 9)`，
+// 调用返回值直接接到原来的 RAX 使用者，不再落 call_in 寄存器写 / clobber_read。
+bool testIndirectCallIsTypedFromEvidence() {
   llvm::LLVMContext context;
-  llvm::Module module("interface-external", context);
+  llvm::Module module("interface-indirect-typed", context);
   attachTestAbi(module);
   llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
   llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
@@ -113,7 +140,6 @@ bool testExternalCallKeepsRegisterInterface() {
       llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
   llvm::Function *external = llvm::Function::Create(
       voidType, llvm::GlobalValue::ExternalLinkage, "external_callee", module);
-  // 间接调用（函数指针）没有可推断的 callee shape，寄存器接口必须原样保留。
   auto *fnptr = new llvm::GlobalVariable(
       module, llvm::PointerType::get(context, 0), false,
       llvm::GlobalValue::InternalLinkage, external, "indirect_target");
@@ -125,9 +151,9 @@ bool testExternalCallKeepsRegisterInterface() {
                 llvm::ConstantInt::get(llvm::Type::getInt64Ty(context), 9),
                 "RDI");
   llvm::Value *target = builder.CreateLoad(fnptr->getValueType(), fnptr);
-  builder.CreateCall(llvm::FunctionType::get(llvm::Type::getVoidTy(context), {},
-                                             false),
-                     target);
+  llvm::CallInst *indirectCall = builder.CreateCall(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false),
+      target);
   llvm::Value *returned = loadRegister(builder, rax, "RAX", "returned");
   builder.CreateStore(returned, sink);
   builder.CreateRetVoid();
@@ -136,39 +162,49 @@ bool testExternalCallKeepsRegisterInterface() {
   notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
       notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
 
-  bool ok = true;
-  ok &= expect(summary.RemainingBoundaryNodes == 0,
-               "boundary nodes survived around the external call");
-  // 函数体被搬到了新的 Function 对象里。
+  bool ok = summary.RemainingBoundaryNodes == 0;
   caller = module.getFunction("external_caller");
   ok &= expect(caller != nullptr, "rewritten external caller is missing");
   if (caller == nullptr) {
     return false;
   }
-  ok &= expect(!module.getFunction("notdec.reg.call_in.i64"),
-               "call_in declaration survived");
-  // 外部调用前的实参与调用后的寄存器状态必须仍然可见。
-  bool sawCall = false;
-  bool sawRegisterWrite = false;
-  bool sawRegisterRead = false;
+  llvm::CallBase *typedCall = nullptr;
+  const llvm::StoreInst *stored = nullptr;
   for (const llvm::Instruction &inst : llvm::instructions(*caller)) {
-    if (const auto *cb = llvm::dyn_cast<llvm::CallBase>(&inst)) {
-      if (cb->getCalledFunction() == nullptr &&
-          !notdec::bin2llvm::parseNativeRegisterBoundary(*cb).has_value()) {
-        sawCall = true;
+    if (const auto *call = llvm::dyn_cast<llvm::CallBase>(&inst)) {
+      if (call->getCalledFunction() == nullptr &&
+          !notdec::bin2llvm::parseNativeRegisterBoundary(*call).has_value()) {
+        typedCall = const_cast<llvm::CallBase *>(call);
       }
     }
-    if (llvm::isa<llvm::StoreInst>(inst)) {
-      sawRegisterWrite = true;
+    if (const auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+      if (store->getPointerOperand() == sink) {
+        stored = store;
+      }
     }
-    if (llvm::isa<llvm::LoadInst>(inst)) {
-      sawRegisterRead = true;
+    ok &= expect(!instructionTouchesRegister(inst, rdi) &&
+                     !instructionTouchesRegister(inst, rax),
+                 "indirect call kept a register read/write");
+  }
+  ok &= expect(typedCall != nullptr, "indirect call disappeared");
+  if (typedCall != nullptr) {
+    ok &= expect(typedCall->getFunctionType()->getReturnType()->isIntegerTy(64),
+                 "indirect call did not return i64");
+    ok &= expect(typedCall->arg_size() == 1,
+                 "indirect call did not take exactly one argument");
+    if (typedCall->arg_size() == 1) {
+      const auto *argument =
+          llvm::dyn_cast<llvm::ConstantInt>(typedCall->getArgOperand(0));
+      ok &= expect(argument != nullptr && argument->getZExtValue() == 9,
+                   "indirect call argument was not the RDI constant");
     }
   }
-  ok &= expect(sawCall, "external call disappeared");
-  ok &= expect(sawRegisterWrite, "external call arguments were not materialized");
-  ok &= expect(sawRegisterRead, "external call clobber was not materialized");
-  return ok && verifyOk(module, "module failed verifier after external rewrite");
+  ok &= expect(stored != nullptr, "post-call value was not stored");
+  if (stored != nullptr && typedCall != nullptr) {
+    ok &= expect(stored->getValueOperand() == typedCall,
+                 "stored value does not come from the indirect call");
+  }
+  return ok && verifyOk(module, "module failed verifier after indirect typing");
 }
 
 
@@ -794,12 +830,309 @@ bool testDuplicateCallsiteIdInSiblingBlocks() {
                   "module failed verifier after duplicate-callsite test");
 }
 
+// 地址被取走的内部函数：直接调用点和函数指针全局都必须切到同一套类型化 ABI，
+// 不能再保留读 @RDI / 写 @RAX 的寄存器接口 thunk。
+bool testAddressTakenFunctionIsRetypedWithoutThunk() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-address-taken", context);
+  attachTestAbi(module);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  auto *directSink = new llvm::GlobalVariable(
+      module, llvm::Type::getInt64Ty(context), false,
+      llvm::GlobalValue::ExternalLinkage, nullptr, "direct_sink");
+  auto *indirectSink = new llvm::GlobalVariable(
+      module, llvm::Type::getInt64Ty(context), false,
+      llvm::GlobalValue::ExternalLinkage, nullptr, "indirect_sink");
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+
+  llvm::Function *target = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "addr_target", module);
+  llvm::BasicBlock *targetEntry =
+      llvm::BasicBlock::Create(context, "entry", target);
+  llvm::IRBuilder<> targetBuilder(targetEntry);
+  llvm::Value *incoming =
+      loadRegister(targetBuilder, rdi, "RDI", "addr_target.input");
+  llvm::Value *sum = targetBuilder.CreateAdd(
+      incoming, llvm::ConstantInt::get(i64Type, 1), "addr_target.sum");
+  storeRegister(targetBuilder, rax, sum, "RAX");
+  targetBuilder.CreateRetVoid();
+
+  auto *fnptr = new llvm::GlobalVariable(
+      module, llvm::PointerType::get(context, 0), false,
+      llvm::GlobalValue::InternalLinkage, target, "addr_target_ptr");
+  auto *addressInt = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::InternalLinkage,
+      llvm::ConstantExpr::getPtrToInt(target, i64Type), "addr_target_int");
+
+  llvm::Function *directCaller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "addr_direct_caller",
+      module);
+  llvm::IRBuilder<> directBuilder(
+      llvm::BasicBlock::Create(context, "entry", directCaller));
+  storeRegister(directBuilder, rdi, llvm::ConstantInt::get(i64Type, 7), "RDI");
+  directBuilder.CreateCall(target);
+  llvm::Value *directReturn =
+      loadRegister(directBuilder, rax, "RAX", "direct.return");
+  directBuilder.CreateStore(directReturn, directSink);
+  directBuilder.CreateRetVoid();
+
+  llvm::Function *indirectCaller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "addr_indirect_caller",
+      module);
+  llvm::IRBuilder<> indirectBuilder(
+      llvm::BasicBlock::Create(context, "entry", indirectCaller));
+  storeRegister(indirectBuilder, rdi, llvm::ConstantInt::get(i64Type, 41),
+                "RDI");
+  llvm::Value *pointer =
+      indirectBuilder.CreateLoad(fnptr->getValueType(), fnptr, "addr_target.fp");
+  indirectBuilder.CreateCall(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false),
+      pointer);
+  llvm::Value *indirectReturn =
+      loadRegister(indirectBuilder, rax, "RAX", "indirect.return");
+  indirectBuilder.CreateStore(indirectReturn, indirectSink);
+  indirectBuilder.CreateRetVoid();
+
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+
+  bool ok = summary.RemainingBoundaryNodes == 0;
+  target = module.getFunction("addr_target");
+  directCaller = module.getFunction("addr_direct_caller");
+  indirectCaller = module.getFunction("addr_indirect_caller");
+  ok &= expect(target != nullptr && directCaller != nullptr &&
+                   indirectCaller != nullptr,
+               "address-taken target/callers are missing");
+  if (target == nullptr || directCaller == nullptr ||
+      indirectCaller == nullptr) {
+    return false;
+  }
+  ok &= expect(target->getMetadata("notdec.register.thunk") == nullptr,
+               "register-interface thunk marker survived");
+  ok &= expect(module.getFunction("0") == nullptr,
+               "register-interface thunk function survived");
+  ok &= expect(target->arg_size() == 1, "address-taken target has no RDI arg");
+  ok &= expect(target->getReturnType()->isIntegerTy(64),
+               "address-taken target does not return RAX as i64");
+  ok &= expect(fnptr->getInitializer() == target,
+               "function pointer global was not retargeted to the typed function");
+  auto *addressExpr =
+      llvm::dyn_cast<llvm::ConstantExpr>(addressInt->getInitializer());
+  ok &= expect(addressExpr != nullptr &&
+                   addressExpr->getOpcode() == llvm::Instruction::PtrToInt &&
+                   addressExpr->getOperand(0)->stripPointerCasts() == target,
+               "ptrtoint function address constant was not rebuilt");
+
+  const llvm::CallBase *directCall = nullptr;
+  for (const llvm::Instruction &inst : llvm::instructions(*directCaller)) {
+    const auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+    if (call != nullptr && call->getCalledFunction() == target) {
+      directCall = call;
+    }
+  }
+  ok &= expect(directCall != nullptr,
+               "direct call to the retyped function disappeared");
+  ok &= expect(directCall != nullptr &&
+                   directCall->getFunctionType() == target->getFunctionType() &&
+                   directCall->arg_size() == 1,
+               "direct call does not use the typed function interface");
+  ok &= expect(!hasRegisterLoad(*directCaller, "RDI") &&
+                   !hasRegisterLoad(*directCaller, "RAX") &&
+                   !hasRegisterStore(*directCaller, "RDI") &&
+                   !hasRegisterStore(*directCaller, "RAX"),
+               "direct call kept a register interface read/write");
+
+  const llvm::CallBase *indirectCall = nullptr;
+  const llvm::StoreInst *stored = nullptr;
+  for (const llvm::Instruction &inst : llvm::instructions(*indirectCaller)) {
+    if (const auto *call = llvm::dyn_cast<llvm::CallBase>(&inst)) {
+      if (call->getCalledFunction() == nullptr) {
+        indirectCall = call;
+      }
+    }
+    if (const auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+      if (store->getPointerOperand() == indirectSink) {
+        stored = store;
+      }
+    }
+    ok &= expect(!instructionTouchesRegister(inst, rdi) &&
+                     !instructionTouchesRegister(inst, rax),
+                 "indirect call kept a register interface read/write");
+  }
+  ok &= expect(indirectCall != nullptr, "indirect call disappeared");
+  if (indirectCall != nullptr) {
+    ok &= expect(indirectCall->getFunctionType() == target->getFunctionType(),
+                 "indirect call type differs from the address-taken target");
+    ok &= expect(indirectCall->arg_size() == 1,
+                 "indirect call did not pass the RDI argument");
+  }
+  ok &= expect(stored != nullptr && indirectCall != nullptr &&
+                   stored->getValueOperand() == indirectCall,
+               "indirect call return was not connected to its RAX user");
+  return ok &&
+         verifyOk(module,
+                  "module failed verifier after address-taken retyping");
+}
+
+// 无输入证据、无可观察返回的间接调用必须保持 0 参 void，不能退回 14 个 ABI
+// 证据槽。
+bool testIndirectCallWithoutEvidenceStaysZeroArg() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-indirect-zero-arg", context);
+  attachTestAbi(module);
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *target = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "zero_arg_target", module);
+  llvm::IRBuilder<> targetBuilder(
+      llvm::BasicBlock::Create(context, "entry", target));
+  targetBuilder.CreateRetVoid();
+  auto *fnptr = new llvm::GlobalVariable(
+      module, llvm::PointerType::get(context, 0), false,
+      llvm::GlobalValue::InternalLinkage, target, "zero_arg_target_ptr");
+
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "zero_arg_caller", module);
+  llvm::IRBuilder<> builder(
+      llvm::BasicBlock::Create(context, "entry", caller));
+  llvm::Value *pointer =
+      builder.CreateLoad(fnptr->getValueType(), fnptr, "zero_arg.fp");
+  builder.CreateCall(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false),
+      pointer);
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+
+  bool ok = summary.RemainingBoundaryNodes == 0;
+  caller = module.getFunction("zero_arg_caller");
+  ok &= expect(caller != nullptr, "zero-arg caller is missing");
+  if (caller == nullptr) {
+    return false;
+  }
+  const llvm::CallBase *indirectCall = nullptr;
+  for (const llvm::Instruction &inst : llvm::instructions(*caller)) {
+    const auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+    if (call != nullptr && call->getCalledFunction() == nullptr) {
+      indirectCall = call;
+    }
+  }
+  ok &= expect(indirectCall != nullptr, "zero-arg indirect call disappeared");
+  ok &= expect(indirectCall != nullptr && indirectCall->arg_size() == 0 &&
+                   indirectCall->getType()->isVoidTy(),
+               "zero-arg indirect call grew arguments or a return value");
+  ok &= expect(summary.CallInNodes == 0,
+               "zero-arg indirect call emitted call_in register writes");
+  return ok && verifyOk(module,
+                        "module failed verifier after zero-arg indirect call");
+}
+
+// 间接尾调用的返回通道：尾调用返回后直接回到 caller 的调用者，所以调用点
+// 必须继承 forwarder 的 ABI 返回槽（RAX），类型化成 `tail call i64 %fp()`，
+// 不能落成 RAX clobber_read。
+bool testIndirectTailCallInheritsReturnSlots() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-indirect-tail", context);
+  attachTestAbi(module);
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  auto *sink = new llvm::GlobalVariable(
+      module, llvm::Type::getInt64Ty(context), false,
+      llvm::GlobalValue::ExternalLinkage, nullptr, "tail_sink");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *target = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "tail_target", module);
+  auto *fnptr = new llvm::GlobalVariable(
+      module, llvm::PointerType::get(context, 0), false,
+      llvm::GlobalValue::InternalLinkage, target, "tail_target_ptr");
+
+  llvm::Function *forwarder = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "tail_forwarder", module);
+  llvm::IRBuilder<> forwardBuilder(
+      llvm::BasicBlock::Create(context, "entry", forwarder));
+  llvm::Value *pointer =
+      forwardBuilder.CreateLoad(fnptr->getValueType(), fnptr, "tail.fp");
+  llvm::CallInst *tailCall = forwardBuilder.CreateCall(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false),
+      pointer);
+  tailCall->setTailCall(true);
+  forwardBuilder.CreateRetVoid();
+
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "tail_caller", module);
+  llvm::IRBuilder<> callerBuilder(
+      llvm::BasicBlock::Create(context, "entry", caller));
+  callerBuilder.CreateCall(forwarder);
+  llvm::Value *returned =
+      loadRegister(callerBuilder, rax, "RAX", "tail.return");
+  callerBuilder.CreateStore(returned, sink);
+  callerBuilder.CreateRetVoid();
+
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+
+  bool ok = summary.RemainingBoundaryNodes == 0;
+  forwarder = module.getFunction("tail_forwarder");
+  caller = module.getFunction("tail_caller");
+  ok &= expect(forwarder != nullptr && caller != nullptr,
+               "tail forwarder/caller are missing");
+  if (forwarder == nullptr || caller == nullptr) {
+    return false;
+  }
+  const llvm::CallBase *indirectTailCall = nullptr;
+  for (const llvm::Instruction &inst : llvm::instructions(*forwarder)) {
+    const auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+    if (call != nullptr && call->getCalledFunction() == nullptr) {
+      indirectTailCall = call;
+    }
+  }
+  ok &= expect(indirectTailCall != nullptr,
+               "indirect tail call disappeared");
+  if (indirectTailCall != nullptr) {
+    ok &= expect(indirectTailCall->isTailCall(),
+                 "typed indirect call lost its tail-call marker");
+    ok &= expect(indirectTailCall->getFunctionType()->getReturnType()
+                     ->isIntegerTy(64),
+                 "indirect tail call did not inherit the RAX return slot");
+  }
+  ok &= expect(!hasRegisterLoad(*forwarder, "RAX"),
+               "indirect tail call degraded to an RAX register read");
+  ok &= expect(!hasRegisterLoad(*caller, "RAX"),
+               "tail call return was not propagated to the caller");
+  const llvm::StoreInst *stored = nullptr;
+  for (const llvm::Instruction &inst : llvm::instructions(*caller)) {
+    if (const auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+      if (store->getPointerOperand() == sink) {
+        stored = store;
+      }
+    }
+  }
+  ok &= expect(stored != nullptr, "tail call result was not stored");
+  if (stored != nullptr) {
+    const llvm::Value *value = stored->getValueOperand();
+    ok &= expect(llvm::isa<llvm::CallBase>(value),
+                 "stored tail result does not come from a typed call");
+  }
+  return ok && verifyOk(module,
+                        "module failed verifier after indirect tail call");
+}
+
 } // namespace
 
 int main() {
   bool ok = true;
   ok &= testCrossFunctionInterface();
-  ok &= testExternalCallKeepsRegisterInterface();
+  ok &= testIndirectCallIsTypedFromEvidence();
+  ok &= testAddressTakenFunctionIsRetypedWithoutThunk();
+  ok &= testIndirectCallWithoutEvidenceStaysZeroArg();
+  ok &= testIndirectTailCallInheritsReturnSlots();
   ok &= testNarrowParameterConnects();
   ok &= testPartialWriteThroughBitsUsePre();
   ok &= testCallOutSinksToSuccessorBlock();

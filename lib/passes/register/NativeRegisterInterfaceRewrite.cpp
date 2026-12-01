@@ -371,12 +371,14 @@ public:
     eraseDeadNativeFrameSaves(Module);
     indexCallsiteBindings();
     gatherDemandAndShapes();
+    gatherIndirectCallsiteShapes();
     if (Options.DryRun) {
       reportShapes();
       return Summary;
     }
     createReplacementFunctions();
     rewriteInternalCalls();
+    rewriteIndirectCalls();
     rewriteBodies();
     finalize();
     return Summary;
@@ -746,6 +748,92 @@ private:
     }
   }
 
+  // 间接调用没有 Function 对象承载类型：在调用指令上重建 SignatureShape。
+  // 输入只来自局部 SSA 交接的 !notdec.indirect_inputs（空列表 = 0 参）；返回
+  // 来自 Demand 在该调用点观察到的 ABI 输出。尾调用还要继承 caller 的 ABI
+  // 返回槽：尾调用返回后直接回到 caller 的调用者，寄存器状态就是 callee 的。
+  void gatherIndirectCallsiteShapes() {
+    IndirectCallShapes.clear();
+    for (const auto &[call, inputs] : IndirectCallInputs) {
+      if (call == nullptr || call->getParent() == nullptr ||
+          call->getCalledFunction() != nullptr) {
+        continue;
+      }
+      SignatureShape shape;
+      for (const NativeRegisterCallInputSlot &input : inputs) {
+        std::optional<NativeSignatureSlot> slot =
+            makeSignatureSlotForCallInput(input, Units, Module.getContext());
+        if (slot) {
+          shape.Params.push_back(*slot);
+        }
+      }
+      IndirectCallShapes[const_cast<llvm::CallBase *>(call)] = std::move(shape);
+    }
+
+    for (auto &[call, shape] : IndirectCallShapes) {
+      const NativeRegisterDemandCallsiteFacts *facts = demandFactsForCall(call);
+      if (facts == nullptr) {
+        continue;
+      }
+      auto hasLiveReadEvidence = [&](llvm::StringRef name) {
+        auto it = facts->ExternalReturn.find(name.str());
+        return it != facts->ExternalReturn.end() && !it->second.isZero();
+      };
+      if (!observedExternalReturns({call}).empty()) {
+        addConservativeUnknownReturnSlots(shape, call->getType(), Units, Abi,
+                                          hasLiveReadEvidence);
+      }
+    }
+
+    for (llvm::Function &function : Module) {
+      if (function.isDeclaration()) {
+        continue;
+      }
+      auto callerShapeIt = Shapes.find(&function);
+      if (callerShapeIt == Shapes.end() ||
+          callerShapeIt->second.Returns.empty()) {
+        continue;
+      }
+      const SignatureShape &callerShape = callerShapeIt->second;
+      for (llvm::BasicBlock &block : function) {
+        if (!llvm::isa<llvm::ReturnInst>(block.getTerminator())) {
+          continue;
+        }
+        for (llvm::Instruction &inst : block) {
+          auto *call = llvm::dyn_cast<llvm::CallInst>(&inst);
+          if (call == nullptr || !call->isTailCall() ||
+              call->getCalledFunction() != nullptr) {
+            continue;
+          }
+          auto callsiteShapeIt = IndirectCallShapes.find(call);
+          if (callsiteShapeIt == IndirectCallShapes.end()) {
+            continue;
+          }
+          SignatureShape &callsiteShape = callsiteShapeIt->second;
+          for (const NativeSignatureSlot &slot : callerShape.Returns) {
+            if (slot.Unit == nullptr) {
+              continue;
+            }
+            if (slot.Kind != NativeSignatureSlotKind::IntegerRegister &&
+                slot.Kind != NativeSignatureSlotKind::FloatRegister) {
+              continue;
+            }
+            if (Abi.Outputs.count(slot.Unit->Name) == 0) {
+              continue;
+            }
+            if (Abi.Unaffected.count(slot.Unit->Name) != 0) {
+              continue;
+            }
+            if (signatureHasReturnForRegister(callsiteShape, *slot.Unit)) {
+              continue;
+            }
+            callsiteShape.Returns.push_back(slot);
+          }
+        }
+      }
+    }
+  }
+
   static unsigned AbiSlotSizeBits(const AbiFacts::RegisterSlot &slot,
                                   unsigned registerBits) {
     return slot.SizeBits == 0 ? registerBits : slot.SizeBits;
@@ -929,12 +1017,14 @@ private:
       }
       for (const auto &[name, reg] : function.Registers) {
         FactIndex[fn][name] = &reg;
+        FactIndexByName[function.FunctionName][name] = &reg;
       }
     }
     Shapes = buildDemandSignatureShapes(Module, Demand, Units, Abi,
                                         /*abiForAllFunctions=*/false);
     loadPrototypes();
     InferredExternalDeclShapes = readNativeExternalInputMetadata(Module);
+    IndirectCallInputs = readNativeIndirectInputMetadata(Module);
     gatherExternalShapes();
   }
 
@@ -966,9 +1056,9 @@ private:
     return false;
   }
 
-  // 只有"非直接调用"的地址使用（ptrtoint/store ptr/函数指针表）才需要 thunk；
-  // 直接调用点在 rewriteInternalCalls 里会被改写成新签名。
-  bool needsRegisterThunk(const llvm::Function &function) const {
+  // 只有"非直接调用"的地址使用（ptrtoint/store ptr/函数指针表）才需要把
+  // 旧 Function 对象的所有使用者切到新对象；直接调用点在下面单独换 callee。
+  bool hasAddressTakenUses(const llvm::Function &function) const {
     for (const llvm::User *user : function.users()) {
       const auto *call = llvm::dyn_cast<llvm::CallBase>(user);
       if (call != nullptr && call->getCalledFunction() == &function) {
@@ -981,49 +1071,6 @@ private:
       return true;
     }
     return false;
-  }
-
-  void buildRegisterThunk(llvm::Function &oldFunction,
-                          llvm::Function &newFunction,
-                          const SignatureShape &shape) {
-    llvm::BasicBlock *entry =
-        llvm::BasicBlock::Create(Module.getContext(), "entry", &oldFunction);
-    llvm::IRBuilder<> builder(entry);
-    std::vector<llvm::Value *> args;
-    args.reserve(shape.Params.size());
-    for (const NativeSignatureSlot &slot : shape.Params) {
-      if (slot.Unit == nullptr) {
-        args.push_back(llvm::Constant::getNullValue(slotType(slot)));
-        continue;
-      }
-      llvm::Value *bits =
-          registerRead(builder, slot.Unit->Global, slot.OffsetBits,
-                       slot.SizeBits, slot.Unit->Name + ".thunk_in");
-      args.push_back(bitsToSlot(builder, bits, slot));
-    }
-    llvm::CallInst *call = builder.CreateCall(&newFunction, args);
-    for (unsigned index = 0; index < shape.Returns.size(); ++index) {
-      const NativeSignatureSlot &slot = shape.Returns[index];
-      if (slot.Unit == nullptr) {
-        continue;
-      }
-      llvm::Value *value = extractSlotResult(builder, shape, call, index);
-      if (value == nullptr) {
-        continue;
-      }
-      llvm::Value *bits = bitsOf(builder, value, slot.SizeBits);
-      if (bits == nullptr) {
-        continue;
-      }
-      registerWrite(builder, slot.Unit->Global, slot.OffsetBits,
-                    slot.SizeBits, bits, slot.Unit->Name + ".thunk_out");
-    }
-    if (oldFunction.getReturnType()->isVoidTy()) {
-      builder.CreateRetVoid();
-    } else {
-      builder.CreateRet(
-          llvm::Constant::getNullValue(oldFunction.getReturnType()));
-    }
   }
 
   void createReplacementFunctions() {
@@ -1057,18 +1104,25 @@ private:
       NewFunctions[function] = newFunction;
       ActiveShapes[newFunction] = &shape;
       ++Summary.FunctionsRewritten;
-      // 地址被取走的函数：旧对象仍是函数指针的目标。给它留一个寄存器接口
-      // 的 thunk（读入口寄存器 -> 调新函数 -> 写返回寄存器），指针调用点
-      // 的语义就还在。
-      if (needsRegisterThunk(*function)) {
-        buildRegisterThunk(*function, *newFunction, shape);
-        // 让 interface-pruning 跳过 thunk 和它的目标：thunk 里的
-        // "store 返回值 -> 寄存器" 不是 pruning 的观察点，裁掉返回槽会让
-        // store 拿到 void 值；两边的签名必须一起保持。
-        llvm::MDNode *thunkMarker =
-            llvm::MDNode::get(Module.getContext(), {});
-        function->setMetadata("notdec.register.thunk", thunkMarker);
-        newFunction->setMetadata("notdec.register.thunk", thunkMarker);
+      // 地址被取走的函数必须和间接调用使用同一套类型化 ABI 约定，不能再留
+      // 寄存器接口 thunk（否则 `call i64 %fp(i64 %a)` 会跳到读 @RDI 的旧接口）。
+      // 直接调用点先换 callee（同步 call 的 FunctionType），其余使用点
+      // （ptrtoint / 函数指针全局 / llvm.used）统一走 Value::replaceAllUsesWith：
+      // 它会分派到 Constant::handleOperandChange，正确重建 uniqued 常量。
+      if (hasAddressTakenUses(*function)) {
+        std::vector<llvm::CallBase *> directCalls;
+        for (llvm::User *user : function->users()) {
+          auto *call = llvm::dyn_cast<llvm::CallBase>(user);
+          if (call != nullptr && call->getCalledOperand() == function) {
+            directCalls.push_back(call);
+          }
+        }
+        for (llvm::CallBase *call : directCalls) {
+          call->setCalledFunction(newFunction);
+        }
+        function->replaceAllUsesWith(newFunction);
+        // 直接调用点已经指向新对象；让 rewriteInternalCalls 也认得这个 callee。
+        NewFunctions[newFunction] = newFunction;
       }
     }
     // 已知原型的外部函数：换一个带类型的声明，调用点按原型传参/取返回值。
@@ -1209,7 +1263,6 @@ private:
       llvm::IRBuilder<> &builder, llvm::GlobalVariable *global, uint64_t begin,
       unsigned width, llvm::ArrayRef<BitSource> sources, bool readGaps,
       llvm::Twine name, const llvm::APInt *gapMask = nullptr) {
-    llvm::Type *bitsType = llvm::IntegerType::get(Module.getContext(), width);
     llvm::APInt remaining = llvm::APInt::getAllOnes(width);
     std::vector<std::tuple<llvm::Value *, unsigned, unsigned>> parts;
     for (const BitSource &source : sources) {
@@ -1624,16 +1677,29 @@ private:
   void rewriteInternalCall(llvm::CallBase &call) {
     llvm::Function *callee = call.getCalledFunction();
     auto newIt = NewFunctions.find(callee);
-    auto shapeIt = Shapes.find(callee);
+    const SignatureShape *shape = nullptr;
     bool externalCallee = false;
-    if (shapeIt == Shapes.end()) {
-      shapeIt = ExternalShapes.find(callee);
-      externalCallee = true;
+    auto shapeIt = Shapes.find(callee);
+    if (shapeIt != Shapes.end()) {
+      shape = &shapeIt->second;
+    } else {
+      auto externalIt = ExternalShapes.find(callee);
+      if (externalIt != ExternalShapes.end()) {
+        shape = &externalIt->second;
+        externalCallee = true;
+      }
     }
-    if (shapeIt == Shapes.end()) {
+    // 地址被取走的函数已经 RAUW 成新对象：直接调用点的 callee 就是新对象，
+    // shape 要从 ActiveShapes 取。
+    if (shape == nullptr) {
+      auto activeIt = ActiveShapes.find(callee);
+      if (activeIt != ActiveShapes.end()) {
+        shape = activeIt->second;
+      }
+    }
+    if (shape == nullptr) {
       return;
     }
-    const SignatureShape &shape = shapeIt->second;
     std::vector<llvm::CallInst *> callIns = callInsBefore(&call);
     std::vector<llvm::CallInst *> callOuts = callOutsAfter(&call);
     // 外部声明已经就是 shape 的类型（没有重建新声明）：原 call 本身就是
@@ -1646,15 +1712,15 @@ private:
       for (llvm::CallInst *node : callIns) {
         node->eraseFromParent();
       }
-      rewriteCallOuts(*callee, shape, &call, externalCallee, callOuts);
+      rewriteCallOuts(callee, *shape, &call, externalCallee, callOuts);
       ++Summary.CallsRewritten;
       return;
     }
     llvm::Function *newCallee = newIt->second;
     llvm::IRBuilder<> builder(&call);
     std::vector<llvm::Value *> args;
-    args.reserve(shape.Params.size());
-    for (const NativeSignatureSlot &slot : shape.Params) {
+    args.reserve(shape->Params.size());
+    for (const NativeSignatureSlot &slot : shape->Params) {
       llvm::Value *arg = buildArgForSlot(builder, callIns, slot, &call);
       if (arg == nullptr) {
         arg = llvm::Constant::getNullValue(slotType(slot));
@@ -1662,8 +1728,8 @@ private:
       }
       args.push_back(arg);
     }
-    if (shape.VarArg) {
-      appendVarArgTails(builder, callIns, shape, externalCallee, args);
+    if (shape->VarArg) {
+      appendVarArgTails(builder, callIns, *shape, externalCallee, args);
     }
     llvm::CallInst *newCall = builder.CreateCall(newCallee, args);
     newCall->setCallingConv(call.getCallingConv());
@@ -1681,16 +1747,99 @@ private:
     }
     call.eraseFromParent();
     ++Summary.CallsRewritten;
-    rewriteCallOuts(*callee, shape, callPointer, externalCallee, callOuts);
+    rewriteCallOuts(newCallee, *shape, callPointer, externalCallee, callOuts);
   }
 
-  void rewriteCallOuts(llvm::Function &callee, const SignatureShape &shape,
+  void rewriteIndirectCalls() {
+    std::vector<llvm::CallBase *> calls;
+    for (llvm::Function &function : Module) {
+      if (function.isDeclaration()) {
+        continue;
+      }
+      for (llvm::Instruction &inst : llvm::instructions(function)) {
+        auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+        if (call == nullptr || call->getCalledFunction() != nullptr ||
+            IndirectCallShapes.count(call) == 0) {
+          continue;
+        }
+        calls.push_back(call);
+      }
+    }
+    for (llvm::CallBase *call : calls) {
+      rewriteIndirectCall(*call);
+    }
+  }
+
+  void rewriteIndirectCall(llvm::CallBase &call) {
+    auto shapeIt = IndirectCallShapes.find(&call);
+    if (shapeIt == IndirectCallShapes.end()) {
+      return;
+    }
+    const SignatureShape &shape = shapeIt->second;
+    std::vector<llvm::CallInst *> callIns = callInsBefore(&call);
+    std::vector<llvm::CallInst *> callOuts = callOutsAfter(&call);
+    llvm::IRBuilder<> builder(&call);
+    std::vector<llvm::Value *> args;
+    args.reserve(shape.Params.size());
+    for (const NativeSignatureSlot &slot : shape.Params) {
+      llvm::Value *arg = buildArgForSlot(builder, callIns, slot, &call);
+      if (arg == nullptr) {
+        arg = llvm::Constant::getNullValue(slotType(slot));
+        ++Summary.MissingArgs;
+      }
+      args.push_back(arg);
+    }
+    llvm::FunctionType *newType =
+        functionTypeForShape(Module.getContext(), shape);
+    llvm::CallInst *newCall = builder.CreateCall(
+        newType, call.getCalledOperand(), args, call.getName());
+    newCall->setCallingConv(call.getCallingConv());
+    newCall->setDebugLoc(call.getDebugLoc());
+    if (auto *oldCall = llvm::dyn_cast<llvm::CallInst>(&call)) {
+      // 保留 tail / musttail / notail，否则间接尾调用的返回通道会退化。
+      newCall->setTailCallKind(oldCall->getTailCallKind());
+    }
+    newCall->copyMetadata(call);
+    if (!call.getType()->isVoidTy()) {
+      if (newCall->getType() != call.getType()) {
+        // 旧调用有返回值、新签名没有同类型返回：保留旧调用和它的 call_in。
+        newCall->eraseFromParent();
+        return;
+      }
+      call.replaceAllUsesWith(newCall);
+    }
+    for (llvm::CallInst *node : callIns) {
+      node->eraseFromParent();
+    }
+    call.eraseFromParent();
+    ++Summary.CallsRewritten;
+    // 间接 callee 的寄存器状态不可知，按外部 callee 处理：调用后未由返回槽
+    // 覆盖的位才落 clobber_read。
+    rewriteCallOuts(nullptr, shape, newCall, /*externalCallee=*/true, callOuts);
+  }
+
+  void rewriteCallOuts(llvm::Function *callee, const SignatureShape &shape,
                        llvm::Instruction *newCall, bool externalCallee,
                        llvm::ArrayRef<llvm::CallInst *> outs) {
     if (outs.empty()) {
       return;
     }
-    auto factsIt = FactIndex.find(&callee);
+    // 函数对象可能已经换过（类型化替换）：先按 Function* 查，失败再按函数名
+    // 查同一份 Demand facts。否则内部 callee 的 MayBeDefined 会丢成 0，
+    // call_out 把本应完整的返回值误判成部分写、带回调用前的寄存器位。
+    const std::map<std::string, const NativeRegisterDemandRegisterFacts *> *
+        facts = nullptr;
+    if (callee != nullptr) {
+      auto factsIt = FactIndex.find(callee);
+      if (factsIt != FactIndex.end()) {
+        facts = &factsIt->second;
+      } else {
+        auto byNameIt = FactIndexByName.find(callee->getName().str());
+        if (byNameIt != FactIndexByName.end()) {
+          facts = &byNameIt->second;
+        }
+      }
+    }
     std::unique_ptr<llvm::DominatorTree> domTree;
     for (llvm::CallInst *node : outs) {
       std::optional<NativeRegisterBoundaryInfo> info =
@@ -1718,9 +1867,9 @@ private:
       if (externalCallee) {
         // 外部 callee 的寄存器状态不可知：保守认为全部被改写。
         defined = llvm::APInt::getAllOnes(regWidth);
-      } else if (factsIt != FactIndex.end()) {
-        auto regIt = factsIt->second.find(unitName(info->Global));
-        if (regIt != factsIt->second.end()) {
+      } else if (facts != nullptr) {
+        auto regIt = facts->find(unitName(info->Global));
+        if (regIt != facts->end()) {
           defined = regIt->second->MayBeDefined.zextOrTrunc(regWidth);
         }
       }
@@ -1826,6 +1975,34 @@ private:
     return {};
   }
 
+  // 剩余（未重写）call_in 的回写防呆：值本身就是同一寄存器的入口读
+  // （未改动的 entry 边界节点，或 entry 已替换成的 load / partial_read）时，
+  // `store (load @REG), @REG` 是自读写回，没有任何语义，直接丢掉。
+  bool valueIsSameRegisterEntryRead(llvm::Value *value,
+                                    llvm::GlobalVariable *global) const {
+    if (value == nullptr || global == nullptr) {
+      return false;
+    }
+    if (auto *call = llvm::dyn_cast<llvm::CallInst>(value)) {
+      if (std::optional<NativeRegisterBoundaryInfo> info =
+              parseNativeRegisterBoundary(*call);
+          info && info->Kind == NativeRegisterBoundaryKind::Entry &&
+          info->Global == global) {
+        return true;
+      }
+      if (std::optional<NativeRegisterPartialReadInfo> info =
+              parseNativeRegisterPartialRead(*call);
+          info && info->Global == global) {
+        return true;
+      }
+      return false;
+    }
+    if (auto *load = llvm::dyn_cast<llvm::LoadInst>(value)) {
+      return load->getPointerOperand()->stripPointerCasts() == global;
+    }
+    return false;
+  }
+
   void rewriteBodies() {
     for (llvm::Function &function : Module) {
       if (function.isDeclaration()) {
@@ -1896,6 +2073,11 @@ private:
       std::optional<NativeRegisterBoundaryInfo> info =
           parseNativeRegisterBoundary(*node);
       if (!info) {
+        continue;
+      }
+      if (valueIsSameRegisterEntryRead(info->Value, info->Global)) {
+        node->eraseFromParent();
+        ++Summary.CallInNodes;
         continue;
       }
       llvm::IRBuilder<> builder(node);
@@ -2054,8 +2236,9 @@ private:
     runInterfaceSimplification(Module);
     // !notdec.callsite 只是局部 SSA 到接口重建之间的临时绑定，不进入最终 IR。
     removeNativeRegisterCallsiteMetadata(Module);
-    // Phase 1 交接的未知外部固定前缀也是临时 metadata。
+    // Phase 1 交接的未知外部固定前缀和间接调用输入槽也是临时 metadata。
     removeNativeExternalInputMetadata(Module);
+    removeNativeIndirectInputMetadata(Module);
   }
 
   llvm::Module &Module;
@@ -2067,9 +2250,20 @@ private:
   std::map<const llvm::CallBase *,
            const NativeRegisterDemandCallsiteFacts *>
       CallsiteDemand;
+  // 局部 SSA 交接的逐间接调用输入槽（空列表 = 推断为 0 参）。
+  std::map<const llvm::CallBase *,
+           std::vector<NativeRegisterCallInputSlot>>
+      IndirectCallInputs;
+  // 间接调用点的类型化 shape（参数来自上面的输入槽，返回来自 Demand / 尾调用
+  // 继承）。间接调用没有 Function 对象，只能按调用指令指针保存。
+  std::map<llvm::CallBase *, SignatureShape> IndirectCallShapes;
   std::map<llvm::Function *,
            std::map<std::string, const NativeRegisterDemandRegisterFacts *>>
       FactIndex;
+  // 函数对象被类型化替换后按名字仍能找到同一份 facts（见 rewriteCallOuts）。
+  std::map<std::string,
+           std::map<std::string, const NativeRegisterDemandRegisterFacts *>>
+      FactIndexByName;
   std::map<llvm::Function *, SignatureShape> Shapes;
   NativeExternalPrototypeMap Prototypes;
   // Phase 1 交接的未知外部固定输入前缀。只按声明使用；调用点尾巴仍来自

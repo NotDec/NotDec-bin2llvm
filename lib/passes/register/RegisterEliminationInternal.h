@@ -757,6 +757,20 @@ readNativeExternalInputMetadata(llvm::Module &module);
 
 void removeNativeExternalInputMetadata(llvm::Module &module);
 
+// 局部 SSA -> 接口重建的间接调用输入槽交接。按调用指令挂
+// !notdec.indirect_inputs；空槽列表也要落一条（表示"这个间接调用推断为 0 参"），
+// 否则接口重建阶段无法区分"没有推断结果"和"推断结果为 0 参"。
+void attachNativeIndirectInputMetadata(
+    llvm::Module &module,
+    const std::map<const llvm::CallBase *,
+                   std::vector<NativeRegisterCallInputSlot>> &inputs);
+
+std::map<const llvm::CallBase *,
+         std::vector<NativeRegisterCallInputSlot>>
+readNativeIndirectInputMetadata(llvm::Module &module);
+
+void removeNativeIndirectInputMetadata(llvm::Module &module);
+
 void inferIndirectCallInputs(
     const NativeRegisterSummary &baseSummary,
     std::map<const llvm::CallBase *,

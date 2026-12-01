@@ -344,6 +344,82 @@ void removeNativeExternalInputMetadata(llvm::Module &module) {
   }
 }
 
+void attachNativeIndirectInputMetadata(
+    llvm::Module &module,
+    const std::map<const llvm::CallBase *,
+                   std::vector<NativeRegisterCallInputSlot>> &inputs) {
+  llvm::LLVMContext &context = module.getContext();
+  for (const auto &[call, slots] : inputs) {
+    if (call == nullptr) {
+      continue;
+    }
+    auto *instruction =
+        llvm::dyn_cast<llvm::Instruction>(const_cast<llvm::CallBase *>(call));
+    if (instruction == nullptr) {
+      continue;
+    }
+    std::string encoded;
+    for (const NativeRegisterCallInputSlot &slot : slots) {
+      if (!encoded.empty()) {
+        encoded += ';';
+      }
+      encoded += encodeExternalInputSlot(slot);
+    }
+    llvm::Metadata *fields[] = {
+        llvm::MDString::get(context, "inputs=" + encoded),
+    };
+    instruction->setMetadata("notdec.indirect_inputs",
+                             llvm::MDNode::get(context, fields));
+  }
+}
+
+std::map<const llvm::CallBase *,
+         std::vector<NativeRegisterCallInputSlot>>
+readNativeIndirectInputMetadata(llvm::Module &module) {
+  std::map<const llvm::CallBase *,
+           std::vector<NativeRegisterCallInputSlot>>
+      result;
+  for (llvm::Function &function : module) {
+    for (llvm::Instruction &instruction : llvm::instructions(function)) {
+      auto *call = llvm::dyn_cast<llvm::CallBase>(&instruction);
+      if (call == nullptr) {
+        continue;
+      }
+      llvm::MDNode *node = instruction.getMetadata("notdec.indirect_inputs");
+      if (node == nullptr) {
+        continue;
+      }
+      std::vector<NativeRegisterCallInputSlot> slots;
+      if (std::optional<std::string> inputs =
+              externalMetadataField(*node, "inputs");
+          inputs && !inputs->empty()) {
+        llvm::SmallVector<llvm::StringRef, 16> entries;
+        llvm::StringRef(*inputs).split(entries, ';');
+        for (llvm::StringRef entry : entries) {
+          NativeRegisterCallInputSlot slot;
+          if (!decodeExternalInputSlot(entry, slot)) {
+            slots.clear();
+            break;
+          }
+          slots.push_back(std::move(slot));
+        }
+      }
+      result.emplace(call, std::move(slots));
+    }
+  }
+  return result;
+}
+
+void removeNativeIndirectInputMetadata(llvm::Module &module) {
+  for (llvm::Function &function : module) {
+    for (llvm::Instruction &instruction : llvm::instructions(function)) {
+      if (instruction.getMetadata("notdec.indirect_inputs") != nullptr) {
+        instruction.setMetadata("notdec.indirect_inputs", nullptr);
+      }
+    }
+  }
+}
+
 bool isLikelyX86_64SysVAbi(const AbiFacts &abi) {
   static constexpr const char *expected[] = {"RDI", "RSI", "RDX",
                                              "RCX", "R8",  "R9"};

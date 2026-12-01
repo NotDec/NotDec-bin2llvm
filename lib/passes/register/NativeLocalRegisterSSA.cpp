@@ -317,12 +317,33 @@ runNativeLocalRegisterSSA(llvm::Module &module,
     attachNativeExternalInputMetadata(module, inferredDeclarationShapes);
   }
 
+  // 间接调用没有 callee Function 对象。复用旧路径已经验证过的逐调用点证据
+  // 推断（LocalDefinition / ForwardedEntry / CallClobber 分类），把结果同时交给
+  // builder（只对本调用点推断出的槽生成 call_in）和接口重建（按同一份槽列表
+  // 构造类型化函数指针调用）。空列表也要记录：它表示这个调用点推断为 0 参，
+  // 不能退回“所有 ABI 证据槽”的盲采集。
+  std::map<const llvm::CallBase *,
+           std::vector<NativeRegisterCallInputSlot>>
+      indirectInputs;
+  inferIndirectCallInputs(preSummary, indirectInputs);
+  for (const NativeRegisterExternalCallsite &callsite :
+       preSummary.ExternalCallsites) {
+    if (callsite.Call == nullptr || !callsite.Indirect ||
+        callsite.Kind != NativeRegisterExternalCallsiteKind::UnknownExternal) {
+      continue;
+    }
+    indirectInputs.emplace(callsite.Call,
+                           std::vector<NativeRegisterCallInputSlot>{});
+  }
+  attachNativeIndirectInputMetadata(module, indirectInputs);
+
   printLocalTiming("summary", localSecondsSince(tPhase));
   tPhase = std::chrono::steady_clock::now();
   SignatureRewriteState signatureState;
   signatureState.LocalEvidenceSlots = evidenceSlots;
   signatureState.LocalExternalShapes = &externalShapes;
   signatureState.LocalExternalCallsiteShapes = &externalCallsiteShapes;
+  signatureState.IndirectCallInputs = std::move(indirectInputs);
   for (llvm::Function &function : module) {
     if (function.isDeclaration()) {
       continue;
