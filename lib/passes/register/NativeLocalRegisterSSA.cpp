@@ -14,6 +14,11 @@
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/PassManager.h"
 #include "llvm/IR/Verifier.h"
+#include "llvm/Support/Format.h"
+#include "llvm/Support/raw_ostream.h"
+
+#include <chrono>
+#include <cstdlib>
 #include "llvm/Passes/PassBuilder.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Transforms/InstCombine/InstCombine.h"
@@ -26,6 +31,20 @@
 namespace notdec::bin2llvm {
 
 namespace {
+
+bool localTimingEnabled() { return std::getenv("NOTDEC_TIMING") != nullptr; }
+
+double localSecondsSince(std::chrono::steady_clock::time_point start) {
+  return std::chrono::duration<double>(std::chrono::steady_clock::now() - start)
+      .count();
+}
+
+void printLocalTiming(llvm::StringRef what, double seconds) {
+  if (localTimingEnabled()) {
+    llvm::errs() << "[timing] local-register-ssa " << what << ": "
+                 << llvm::format("%.2f", seconds) << " s\n";
+  }
+}
 
 void runLocalSimplification(llvm::Module &module) {
   llvm::LoopAnalysisManager loopAnalysis;
@@ -78,31 +97,22 @@ void retypeVarArgFunctions(llvm::Module &module) {
         old->getReturnType(), params, /*isVarArg=*/true);
     llvm::Function *newFunction = createReplacementFunction(*old, *newType);
     newFunction->splice(newFunction->end(), old);
-    // 先收集所有使用点再改：setCalledFunction 会删掉旧的 callee 操作数并新增
-    // 一个，边遍历边改会破坏 use 链。
-    std::vector<std::pair<llvm::CallBase *, bool>> calls;
-    std::vector<llvm::User *> others;
+    // 直接调用点：换 callee 并同步 call 的 FunctionType。
+    std::vector<llvm::CallBase *> calleeCalls;
     for (llvm::User *user : old->users()) {
-      if (auto *call = llvm::dyn_cast<llvm::CallBase>(user)) {
-        if (call->getCalledOperand() == old) {
-          calls.emplace_back(call, true);
-        } else {
-          calls.emplace_back(call, false);
-        }
-      } else {
-        others.push_back(user);
+      auto *call = llvm::dyn_cast<llvm::CallBase>(user);
+      if (call != nullptr && call->getCalledOperand() == old) {
+        calleeCalls.push_back(call);
       }
     }
-    for (auto &[call, isCallee] : calls) {
-      if (isCallee) {
-        call->setCalledFunction(newFunction);
-      } else {
-        call->replaceUsesOfWith(old, newFunction);
-      }
+    for (llvm::CallBase *call : calleeCalls) {
+      call->setCalledFunction(newFunction);
     }
-    for (llvm::User *user : others) {
-      user->replaceUsesOfWith(old, newFunction);
-    }
+    // 其余使用点（函数指针全局初始化器、ConstantExpr、llvm.used 等）必须走
+    // Value::replaceAllUsesWith：它会分派到 Constant::handleOperandChange，
+    // 重新构建 uniqued 常量。手写 User::replaceUsesOfWith 会直接改常量操作数、
+    // 破坏常量的 uniquing map（在超大模块上表现为退出阶段堆损坏）。
+    old->replaceAllUsesWith(newFunction);
     if (old->use_empty()) {
       old->eraseFromParent();
     }
@@ -131,9 +141,13 @@ runNativeLocalRegisterSSA(llvm::Module &module,
                    << errorMessage << '\n';
     }
   }
+  auto tStart = std::chrono::steady_clock::now();
+  auto tPhase = tStart;
   // 已知 noreturn 调用的后继截断：结构规范化，且必须在局部 SSA 之前完成，
   // 否则边界值会建立在不可达代码上。
   truncateKnownNoReturnCalls(module, externalPrototypes);
+  printLocalTiming("noreturn-truncation", localSecondsSince(tPhase));
+  tPhase = std::chrono::steady_clock::now();
 
   NativeRegisterEliminationOptions eliminationOptions;
   eliminationOptions.IgnoredRegisters = options.IgnoredRegisters;
@@ -154,6 +168,8 @@ runNativeLocalRegisterSSA(llvm::Module &module,
     }
   }
 
+  printLocalTiming("canary-cleanup", localSecondsSince(tPhase));
+  tPhase = std::chrono::steady_clock::now();
   std::map<llvm::GlobalVariable *, RegisterUnit> units =
       collectRegisterUnits(module);
   if (units.empty()) {
@@ -165,6 +181,8 @@ runNativeLocalRegisterSSA(llvm::Module &module,
     (void)canonicalizeRegisterPointerPhiLoads(module, units);
     (void)canonicalizeX87WindowAccesses(module, units);
   }
+  printLocalTiming("canonicalize", localSecondsSince(tPhase));
+  tPhase = std::chrono::steady_clock::now();
   AbiFacts abi = collectAbiFacts(module, units);
 
   if (options.RunPreNormalization && options.EnableVarArgRecovery) {
@@ -178,6 +196,8 @@ runNativeLocalRegisterSSA(llvm::Module &module,
       printNativeVarArgRewriteSummary(varArgSummary, llvm::errs());
     }
     retypeVarArgFunctions(module);
+    printLocalTiming("vararg-rewrite", localSecondsSince(tPhase));
+    tPhase = std::chrono::steady_clock::now();
   }
 
   // 前置规整：把"寄存器 spill 到固定栈槽、调用后 reload 回来再写回寄存器"的
@@ -197,6 +217,8 @@ runNativeLocalRegisterSSA(llvm::Module &module,
     }
   }
 
+  printLocalTiming("spill-forward", localSecondsSince(tPhase));
+  tPhase = std::chrono::steady_clock::now();
   NativeExternalCallShapeMap externalShapes =
       buildExternalCallShapes(module, units, abi, externalPrototypes);
   std::vector<NativeRegisterCallInputSlot> evidenceSlots =
@@ -221,6 +243,8 @@ runNativeLocalRegisterSSA(llvm::Module &module,
   std::map<llvm::Function *, FunctionSummaryFacts> facts =
       summaryFactsByFunction(preSummary, module);
 
+  printLocalTiming("summary", localSecondsSince(tPhase));
+  tPhase = std::chrono::steady_clock::now();
   SignatureRewriteState signatureState;
   signatureState.LocalEvidenceSlots = evidenceSlots;
   signatureState.LocalExternalShapes = &externalShapes;
@@ -240,10 +264,16 @@ runNativeLocalRegisterSSA(llvm::Module &module,
     summary.DeadStoresRemoved += functionSummary.DeadStoresRemoved;
   }
 
+  printLocalTiming("builder", localSecondsSince(tPhase));
+  tPhase = std::chrono::steady_clock::now();
   if (options.RunStandardSimplification) {
     runLocalSimplification(module);
+    printLocalTiming("simplification", localSecondsSince(tPhase));
+    tPhase = std::chrono::steady_clock::now();
   }
 
+  printLocalTiming("residual-stats", localSecondsSince(tPhase));
+  tPhase = std::chrono::steady_clock::now();
   // 统计残余：入口锚点（entry/live-in 寄存器读）、未解析读、被忽略寄存器。
   for (llvm::Function &function : module) {
     if (function.isDeclaration()) {
@@ -315,6 +345,7 @@ runNativeLocalRegisterSSA(llvm::Module &module,
   if (options.PrintSummary) {
     printNativeLocalRegisterSSASummary(summary, llvm::errs());
   }
+  printLocalTiming("total", localSecondsSince(tStart));
   return summary;
 }
 

@@ -143,6 +143,7 @@ struct NativeRegisterEliminationConfig {
 // 函数内局部 Range SSA（阶段 1）。见
 // logs/20261201-01-local-ssa-deferred-interface-plan.md。
 struct NativeLocalRegisterSSAConfig {
+  bool EnableVarArgRecovery = true;
   bool PrintSummary = false;
   bool UseLiveOutFacts = false;
   bool StandardSimplification = true;

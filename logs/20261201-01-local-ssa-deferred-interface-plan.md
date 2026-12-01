@@ -995,3 +995,47 @@ hexx64 的读里 119k 是整寄存器 `load`、101k 是 gap_read，几乎全是
   `initialize...` / "被观察位"。
 - fortune 的 fixture 回归仍跑旧 `register-elimination` 路径（0 残留门槛）；
   新路径目前 31/45 读，等 ZMM/x87 收口后再切 fixture。
+
+### 6.16 变参堆损坏的根因与修复（2026-12-01 第七轮续，ASAN + gdb）
+
+**根因**：`retypeVarArgFunctions` 里给"非调用使用点"做替换时用了
+`user->replaceUsesOfWith(old, newFunction)`。旧函数可能被 `ConstantExpr`
+（`ptrtoint @F`）、全局初始化器或 `llvm.used` 聚合常量引用；这些是
+**uniqued 常量**，`User::replaceUsesOfWith` 直接改操作数、不会重建常量，破坏
+了 context 的常量 uniquing map。表现是运行结束时 `LLVMContext` 析构里对
+56 字节对象的重复释放（非 ASAN 下是 `corrupted size vs. prev_size in
+fastbins`），只有在"有变参函数且被常量引用"的大模块上才触发（hexx64）；
+小规模抽取（37 个变参函数 + 441 个调用者）不含这种引用，复现不出来。
+
+**修法**：直接调用点用 `CallBase::setCalledFunction`（同步 call 的
+FunctionType），其余所有使用点统一走 `Value::replaceAllUsesWith`——它会分派到
+`Constant::handleOperandChange`，正确重建/替换 uniqued 常量。修完后：
+
+- 全量 hexx64 默认路径（变参恢复打开）：exit 0，LLVM 22 verify 通过；
+- ASAN 复跑同一 case（`001-stack-frame-rewrite-after.bc` + 变参恢复）不再报
+  重复释放；
+- 变参恢复改为**默认打开**（`NativeLocalRegisterSSAConfig.EnableVarArgRecovery
+  = true`，stage 选项 `enable_vararg_recovery` 可关）。
+
+**gdb 的作用**（本轮把 `kernel.yama.ptrace_scope` 设为 0，可直接 attach）：
+- 12 分钟"跑不完"的 ASAN 进程 attach 上去，栈是
+  `operator new -> __sanitizer::BufferedStackTrace::UnwindSlow`，调用来自
+  `std::map<GlobalVariable*, Cell>` 的 `_M_copy`——说明慢在 **ASAN 每次分配
+  都做完整的 libgcc 栈回溯**（我当时设了 `fast_unwind_on_malloc=0`），不是
+  某个 pass 卡住。默认 fast unwind 下同样的 ASAN 跑约 5 分钟。
+- 正常构建的阶段耗时（`NOTDEC_TIMING=1`，hexx64 快照 000 全量 116 s）：
+  pipeline 112.7 s，其中 local-register-ssa 62 s（summary 22 s、builder
+  31.5 s、simplification 6.6 s），write-module 0.9 s；其余约 50 s 是
+  instcombine + stack-frame-rewrite + interface-rewrite + 收尾。
+
+**当前指标**（默认路径，变参恢复打开）：
+
+| 输入 | 函数 | 形参 | 寄存器读 | 写 | verify |
+|---|---:|---:|---:|---:|---|
+| fortune x86_64 | 13 | 18 | 31 | 1 | OK |
+| fortune i386 | 30 | 23 | 45 | 11 | OK |
+| hexx64 | 6,390 | — | 196,352 | 11,442 | OK |
+
+hexx64 寄存器读从 227,519 降到 196,352（变参保存区只覆盖 37 个真变参函数；
+剩余大头仍是 ZMM/x87 窗口读，见 §6.15 的遗留清单）。**注意**：`--timing`
+只测了阶段；ASAN 慢是配置问题，不要再用 `fast_unwind_on_malloc=0` 跑大模块。

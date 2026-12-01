@@ -333,6 +333,7 @@ bool runLocalRegisterSSAStage(const NativeStageConfig &Stage,
   Options.PrintSummary = Config.PrintSummary;
   Options.RunStandardSimplification = Config.StandardSimplification;
   Options.UseLiveOutFacts = Config.UseLiveOutFacts;
+  Options.EnableVarArgRecovery = Config.EnableVarArgRecovery;
   Options.ExternalPrototypesJsonPath = Config.ExternalPrototypes;
   for (const std::string &Register : Config.IgnoredRegisters) {
     Options.IgnoredRegisters.insert(Register);

@@ -10,6 +10,11 @@
 #include "notdec-bin2llvm/passes/register/NativeInterfacePruning.h"
 #include "notdec-bin2llvm/passes/register/RegisterReadProvenance.h"
 #include "notdec-bin2llvm/passes/register/NativeRegisterPostRewritePeephole.h"
+#include <chrono>
+#include <iomanip>
+
+#include "llvm/Support/Format.h"
+
 #include "notdec-bin2llvm/core/NativePipeline.h"
 #include "notdec-bin2llvm/passes/register/NativeRegisterElimination.h"
 
@@ -1576,7 +1581,17 @@ int main(int argc, char **argv) {
                    << " params_removed=" << summary.ParamsRemoved
                    << " return_fields_removed="
                    << summary.ReturnFieldsRemoved << "\n";
-      return writeModule(*module, options->OutputPath);
+      auto writeStart = std::chrono::steady_clock::now();
+      bool wrote = writeModule(*module, options->OutputPath);
+      if (std::getenv("NOTDEC_TIMING") != nullptr) {
+        double seconds =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() -
+                                          writeStart)
+                .count();
+        std::cerr << "[timing] write-module: " << std::fixed
+                  << std::setprecision(2) << seconds << " s\n";
+      }
+      return wrote;
     }
 
     notdec::bin2llvm::NativePipelineInput inputKind =
@@ -1645,9 +1660,18 @@ int main(int argc, char **argv) {
       pipeline.DumpStagesBitcode = options->DumpStageBitcode;
       pipeline.PrintSummary = options->PrintRegisterSSASummary;
       std::string pipelineError;
+      auto pipelineStart = std::chrono::steady_clock::now();
       if (!notdec::bin2llvm::runNativePipeline(pipeline, pipelineError)) {
         std::cerr << "pipeline failed: " << pipelineError << '\n';
         return 1;
+      }
+      if (std::getenv("NOTDEC_TIMING") != nullptr) {
+        double seconds =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() -
+                                          pipelineStart)
+                .count();
+        std::cerr << "[timing] pipeline total: " << std::fixed
+                  << std::setprecision(2) << seconds << " s\n";
       }
       if (!writeManifestIfRequested(*options, config)) {
         return 1;
@@ -1666,7 +1690,17 @@ int main(int argc, char **argv) {
                             pipeline.AbiForAllFunctions)) {
         return 1;
       }
-      return writeModule(*module, options->OutputPath);
+      auto writeStart = std::chrono::steady_clock::now();
+      bool wrote = writeModule(*module, options->OutputPath);
+      if (std::getenv("NOTDEC_TIMING") != nullptr) {
+        double seconds =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() -
+                                          writeStart)
+                .count();
+        std::cerr << "[timing] write-module: " << std::fixed
+                  << std::setprecision(2) << seconds << " s\n";
+      }
+      return wrote;
     }
 
     std::unique_ptr<LIEF::ELF::Binary> binary =
