@@ -14,6 +14,7 @@
 #include <cstdlib>
 #include "llvm/IR/CFG.h"
 #include "llvm/IR/Constants.h"
+#include "llvm/IR/Dominators.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/GlobalVariable.h"
 #include "llvm/IR/InstrTypes.h"
@@ -25,6 +26,7 @@
 #include <algorithm>
 #include <deque>
 #include <map>
+#include <memory>
 #include <set>
 #include <string>
 
@@ -212,12 +214,98 @@ private:
     NativeRegisterBoundaryInfo Info;
   };
 
+  bool isCallsiteCandidate(const llvm::CallBase &call,
+                           uint64_t callsiteId) const {
+    return isAnalyzableCall(call) &&
+           getNativeRegisterCallsiteId(call) == callsiteId;
+  }
+
+  llvm::CallBase *callsiteForwardInBlock(llvm::CallInst &node,
+                                         uint64_t callsiteId) {
+    for (llvm::Instruction *cursor = node.getNextNode(); cursor != nullptr;
+         cursor = cursor->getNextNode()) {
+      auto *call = llvm::dyn_cast<llvm::CallBase>(cursor);
+      if (call != nullptr && isCallsiteCandidate(*call, callsiteId)) {
+        return call;
+      }
+    }
+    return nullptr;
+  }
+
+  llvm::CallBase *callsiteBackwardInBlock(llvm::CallInst &node,
+                                          uint64_t callsiteId) {
+    for (llvm::Instruction *cursor = node.getPrevNode(); cursor != nullptr;
+         cursor = cursor->getPrevNode()) {
+      auto *call = llvm::dyn_cast<llvm::CallBase>(cursor);
+      if (call != nullptr && isCallsiteCandidate(*call, callsiteId)) {
+        return call;
+      }
+    }
+    return nullptr;
+  }
+
+  llvm::DominatorTree &dominatorTree(llvm::Function &function) {
+    auto it = Dominators.find(&function);
+    if (it == Dominators.end()) {
+      it = Dominators
+               .emplace(&function,
+                        std::make_unique<llvm::DominatorTree>(function))
+               .first;
+    }
+    return *it->second;
+  }
+
+  // 同一次 SimplifyCFG 块克隆会留下多个同 id 调用。call_out 被搬到后继块时，
+  // 只有支配它的那条调用才是来源；同 id 候选不唯一时保守地不绑定。
+  llvm::CallBase *
+  uniqueDominatingCallsite(llvm::CallInst &node,
+                           llvm::ArrayRef<llvm::CallBase *> candidates) {
+    llvm::Function *function = node.getFunction();
+    if (function == nullptr) {
+      return nullptr;
+    }
+    llvm::DominatorTree &dominator = dominatorTree(*function);
+    llvm::CallBase *found = nullptr;
+    for (llvm::CallBase *candidate : candidates) {
+      if (candidate == nullptr || !dominator.dominates(candidate, &node)) {
+        continue;
+      }
+      if (found != nullptr) {
+        return nullptr;
+      }
+      found = candidate;
+    }
+    return found;
+  }
+
   llvm::CallBase *ownerOf(llvm::CallInst &node,
                           const NativeRegisterBoundaryInfo &info) {
     if (info.CallsiteId != 0 && node.getFunction() != nullptr) {
       auto it = CallsiteById.find({node.getFunction(), info.CallsiteId});
-      if (it != CallsiteById.end()) {
-        return it->second;
+      if (it != CallsiteById.end() && !it->second.empty()) {
+        llvm::ArrayRef<llvm::CallBase *> candidates = it->second;
+        if (candidates.size() == 1) {
+          return candidates.front();
+        }
+        // 同一 id 出现在多个块（SimplifyCFG 块克隆）。call_in 是
+        // inaccessibleMemOnly(ReadWrite) 锚点，不会跨块、跨调用移动，所以
+        // 本块内向后第一条同 id 的可分析调用就是它的所属调用。
+        if (info.Kind == NativeRegisterBoundaryKind::CallIn) {
+          if (llvm::CallBase *owner =
+                  callsiteForwardInBlock(node, info.CallsiteId)) {
+            return owner;
+          }
+          return nullptr;
+        }
+        // call_out 在本块内先向前找；被下沉到后继块时再用支配关系定位。
+        if (info.Kind == NativeRegisterBoundaryKind::CallOut) {
+          if (llvm::CallBase *owner =
+                  callsiteBackwardInBlock(node, info.CallsiteId)) {
+            return owner;
+          }
+          return uniqueDominatingCallsite(node, candidates);
+        }
+        return nullptr;
       }
     }
     // 兼容没有 callsiteId 的手写/旧 IR：退回相邻指令扫描。
@@ -238,7 +326,10 @@ private:
         }
         uint64_t callsiteId = getNativeRegisterCallsiteId(*call);
         if (callsiteId != 0) {
-          CallsiteById[{&function, callsiteId}] = call;
+          // 同一个 id 可能有多个调用：SimplifyCFG 会克隆含调用的基本块，
+          // 克隆体保留相同的 !notdec.callsite。用 vector 保留全部候选，
+          // 归属时再按基本块/支配关系解析。
+          CallsiteById[{&function, callsiteId}].push_back(call);
         }
       }
     }
@@ -1085,7 +1176,10 @@ private:
   std::set<std::string> Ignored;
   std::map<llvm::GlobalVariable *, unsigned> Widths;
   std::map<llvm::Function *, std::vector<llvm::CallInst *>> ExitNodes;
-  std::map<std::pair<llvm::Function *, uint64_t>, llvm::CallBase *> CallsiteById;
+  std::map<std::pair<llvm::Function *, uint64_t>,
+           std::vector<llvm::CallBase *>>
+      CallsiteById;
+  std::map<llvm::Function *, std::unique_ptr<llvm::DominatorTree>> Dominators;
   std::map<llvm::CallBase *, std::map<RegisterRangeKey, llvm::CallInst *>>
       CallIns;
   std::map<llvm::CallBase *, std::map<RegisterRangeKey, llvm::CallInst *>>

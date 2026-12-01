@@ -187,6 +187,163 @@ unknownExternalEvidenceSlots(const AbiFacts &abi, llvm::Module &module) {
   return result;
 }
 
+namespace {
+
+std::string encodeExternalInputSlot(const NativeRegisterCallInputSlot &input) {
+  std::string encoded = input.Kind == NativeRegisterCallInputSlotKind::Stack
+                            ? "S,"
+                            : "R,";
+  encoded += input.UnitName;
+  encoded += ',';
+  encoded += input.StackSpace;
+  encoded += ',';
+  encoded += std::to_string(input.StackOffset);
+  encoded += ',';
+  encoded += std::to_string(input.StackSize);
+  encoded += ',';
+  encoded += std::to_string(input.StackAlign);
+  encoded += ',';
+  encoded += std::to_string(input.OffsetBits);
+  encoded += ',';
+  encoded += std::to_string(input.SizeBits);
+  encoded += ',';
+  encoded += input.Float ? '1' : '0';
+  return encoded;
+}
+
+bool decodeExternalInputSlot(llvm::StringRef text,
+                             NativeRegisterCallInputSlot &input) {
+  llvm::SmallVector<llvm::StringRef, 10> fields;
+  text.split(fields, ',');
+  if (fields.size() != 9) {
+    return false;
+  }
+  if (fields[0] == "S") {
+    input.Kind = NativeRegisterCallInputSlotKind::Stack;
+  } else if (fields[0] == "R") {
+    input.Kind = NativeRegisterCallInputSlotKind::Register;
+  } else {
+    return false;
+  }
+  input.UnitName = fields[1].str();
+  input.StackSpace = fields[2].str();
+  if (fields[3].getAsInteger(10, input.StackOffset) ||
+      fields[4].getAsInteger(10, input.StackSize) ||
+      fields[5].getAsInteger(10, input.StackAlign) ||
+      fields[6].getAsInteger(10, input.OffsetBits) ||
+      fields[7].getAsInteger(10, input.SizeBits)) {
+    return false;
+  }
+  if (fields[8] == "1") {
+    input.Float = true;
+  } else if (fields[8] == "0") {
+    input.Float = false;
+  } else {
+    return false;
+  }
+  return true;
+}
+
+std::optional<std::string> externalMetadataField(const llvm::MDNode &node,
+                                                  llvm::StringRef name) {
+  std::string prefix = (name + "=").str();
+  for (const llvm::MDOperand &operand : node.operands()) {
+    auto *text = llvm::dyn_cast_or_null<llvm::MDString>(operand.get());
+    if (text == nullptr) {
+      continue;
+    }
+    llvm::StringRef value = text->getString();
+    if (value.consume_front(prefix)) {
+      return value.str();
+    }
+  }
+  return std::nullopt;
+}
+
+} // namespace
+
+void attachNativeExternalInputMetadata(
+    llvm::Module &module,
+    const std::map<std::string, NativeExternalCallShape, std::less<>>
+        &shapes) {
+  llvm::NamedMDNode *named =
+      module.getOrInsertNamedMetadata("notdec.external_inputs");
+  named->clearOperands();
+  llvm::LLVMContext &context = module.getContext();
+  for (const auto &[callee, shape] : shapes) {
+    std::string inputs;
+    for (const NativeRegisterCallInputSlot &input : shape.Inputs) {
+      if (!inputs.empty()) {
+        inputs += ';';
+      }
+      inputs += encodeExternalInputSlot(input);
+    }
+    llvm::Metadata *fields[] = {
+        llvm::MDString::get(context, "callee=" + callee),
+        llvm::MDString::get(context,
+                            "fixed=" + std::to_string(shape.FixedArgs)),
+        llvm::MDString::get(context,
+                            shape.VarArg ? "vararg=1" : "vararg=0"),
+        llvm::MDString::get(context,
+                            "maxargs=" + std::to_string(shape.MaxArgs)),
+        llvm::MDString::get(context, "inputs=" + inputs),
+    };
+    named->addOperand(llvm::MDNode::get(context, fields));
+  }
+}
+
+std::map<std::string, NativeExternalCallShape, std::less<>>
+readNativeExternalInputMetadata(llvm::Module &module) {
+  std::map<std::string, NativeExternalCallShape, std::less<>> result;
+  llvm::NamedMDNode *named = module.getNamedMetadata("notdec.external_inputs");
+  if (named == nullptr) {
+    return result;
+  }
+  for (llvm::MDNode *node : named->operands()) {
+    if (node == nullptr) {
+      continue;
+    }
+    std::optional<std::string> callee = externalMetadataField(*node, "callee");
+    if (!callee || callee->empty()) {
+      continue;
+    }
+    NativeExternalCallShape shape;
+    if (std::optional<std::string> fixed = externalMetadataField(*node, "fixed");
+        fixed && !fixed->empty()) {
+      (void)llvm::StringRef(*fixed).getAsInteger(10, shape.FixedArgs);
+    }
+    if (std::optional<std::string> vararg = externalMetadataField(*node, "vararg")) {
+      shape.VarArg = *vararg == "1";
+    }
+    if (std::optional<std::string> maxArgs = externalMetadataField(*node, "maxargs");
+        maxArgs && !maxArgs->empty()) {
+      (void)llvm::StringRef(*maxArgs).getAsInteger(10, shape.MaxArgs);
+    }
+    if (std::optional<std::string> inputs = externalMetadataField(*node, "inputs");
+        inputs && !inputs->empty()) {
+      llvm::SmallVector<llvm::StringRef, 16> entries;
+      llvm::StringRef(*inputs).split(entries, ';');
+      for (llvm::StringRef entry : entries) {
+        NativeRegisterCallInputSlot input;
+        if (!decodeExternalInputSlot(entry, input)) {
+          shape.Inputs.clear();
+          break;
+        }
+        shape.Inputs.push_back(std::move(input));
+      }
+    }
+    result.emplace(std::move(*callee), std::move(shape));
+  }
+  return result;
+}
+
+void removeNativeExternalInputMetadata(llvm::Module &module) {
+  if (llvm::NamedMDNode *named =
+          module.getNamedMetadata("notdec.external_inputs")) {
+    named->eraseFromParent();
+  }
+}
+
 bool isLikelyX86_64SysVAbi(const AbiFacts &abi) {
   static constexpr const char *expected[] = {"RDI", "RSI", "RDX",
                                              "RCX", "R8",  "R9"};

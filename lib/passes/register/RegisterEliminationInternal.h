@@ -303,6 +303,10 @@ struct SignatureRewriteState {
   // 生成 notdec.reg.call_in 证据锚点。
   std::vector<NativeRegisterCallInputSlot> LocalEvidenceSlots;
   const NativeExternalCallShapeMap *LocalExternalShapes = nullptr;
+  // 局部 SSA 阶段用 inferExternalCallShapes 得到的逐调用点精确形状（已知
+  // vararg 的尾巴、未知外部的逐点实参）。只能按调用点查，不能退化成按
+  // callee 名字取所有证据槽，否则未触碰的入口寄存器会被当成实参。
+  const NativeExternalCallsiteShapeMap *LocalExternalCallsiteShapes = nullptr;
   // Indirect calls do not have a callee Function to hang a rewritten type on.
   // Keep their inferred type on the callsite, then rebuild the call with the
   // typed function pointer during signature rewrite.
@@ -737,6 +741,21 @@ NativeExternalCallsiteShapeMap inferExternalCallShapes(
     const NativeRegisterSummary &baseSummary,
     const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
     std::vector<NativeRegisterEliminationWarning> &warnings);
+
+// Phase 1 -> Phase 3 的临时外部输入形状交接。局部 SSA 已经用
+// inferExternalCallShapes 推好了未知外部 callee 的固定前缀/vararg 元数；
+// 接口重建阶段不能再从 call_in 证据对同一 callee 的所有调用点取 max（那会
+// 把只传 1 个参数的调用点膨胀成 14 参）。这份 metadata 只承载按声明的统一
+// 固定输入槽，调用点自己的尾巴仍由精确的 call_in 证据承载。
+void attachNativeExternalInputMetadata(
+    llvm::Module &module,
+    const std::map<std::string, NativeExternalCallShape, std::less<>>
+        &shapes);
+
+std::map<std::string, NativeExternalCallShape, std::less<>>
+readNativeExternalInputMetadata(llvm::Module &module);
+
+void removeNativeExternalInputMetadata(llvm::Module &module);
 
 void inferIndirectCallInputs(
     const NativeRegisterSummary &baseSummary,

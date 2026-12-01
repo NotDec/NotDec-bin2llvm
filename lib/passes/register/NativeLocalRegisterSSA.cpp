@@ -222,6 +222,20 @@ runNativeLocalRegisterSSA(llvm::Module &module,
   tPhase = std::chrono::steady_clock::now();
   NativeExternalCallShapeMap externalShapes =
       buildExternalCallShapes(module, units, abi, externalPrototypes);
+  // 记录推断前没有内置/JSON 原型的外部声明。inferExternalCallShapes 会把
+  // 推断出的未知外部原型写回 externalPrototypes；接口重建阶段拿不到这份
+  // 可变 map，所以只对这些声明落一份临时 metadata 交接固定前缀。
+  std::set<std::string> inferredExternalCallees;
+  for (llvm::Function &function : module) {
+    if (!function.isDeclaration() || function.isIntrinsic() ||
+        function.getName().starts_with("notdec.")) {
+      continue;
+    }
+    if (lookupNativeExternalPrototype(externalPrototypes,
+                                      function.getName()) == nullptr) {
+      inferredExternalCallees.insert(function.getName().str());
+    }
+  }
   std::vector<NativeRegisterCallInputSlot> evidenceSlots =
       unknownExternalEvidenceSlots(abi, module);
 
@@ -238,17 +252,77 @@ runNativeLocalRegisterSSA(llvm::Module &module,
   summaryOptions.NarrowPartialAccesses = false;
   summaryOptions.NarrowPartialWriteValues = false;
   summaryOptions.NarrowDeclaredWriteWidth = false;
-  summaryOptions.CollectExternalCallsiteEvidence = false;
+  // 未知外部/已知 vararg 的调用点证据只在底部向上状态稳定时采集。这里仍然
+  // 是只读 pre-pass，不能用 top-down 活跃性改写证据语义。
+  summaryOptions.CollectExternalCallsiteEvidence = true;
+  summaryOptions.ExternalEvidenceSlots = evidenceSlots;
   NativeRegisterSummary preSummary =
       runNativeRegisterSummary(module, summaryOptions);
   std::map<llvm::Function *, FunctionSummaryFacts> facts =
       summaryFactsByFunction(preSummary, module);
+
+  // 复用旧路径已经验证过的逐调用点形状推断：FloatLocal / ConsumedLocal /
+  // CallerInput / ExplicitCopy / 栈槽边界 / 已知 vararg 尾参都在这里处理。
+  // 推断会为未知外部 callee 生成统一原型（固定 min + 逐点尾巴），并把已知
+  // vararg 的精确尾参写进对应调用点 shape。
+  std::vector<NativeRegisterEliminationWarning> externalInferenceWarnings;
+  NativeExternalCallsiteShapeMap externalCallsiteShapes =
+      inferExternalCallShapes(externalPrototypes, preSummary, units,
+                              externalInferenceWarnings);
+  // 推断写回了未知外部原型：重新构建声明形状，未命中逐点 shape 的调用点
+  // （例如各点元数一致的未知外部）才能拿到固定参数而不是所有证据槽。
+  externalShapes =
+      buildExternalCallShapes(module, units, abi, externalPrototypes);
+  // 元数为 0 的未知外部调用点不会被 inferExternalCallShapes 写进 map。
+  // 给它一个空 shape，builder 就不会退回“所有 ABI 证据槽”的盲采集。
+  for (const NativeRegisterExternalCallsite &callsite :
+       preSummary.ExternalCallsites) {
+    if (callsite.Call == nullptr ||
+        callsite.Kind != NativeRegisterExternalCallsiteKind::UnknownExternal ||
+        callsite.Indirect ||
+        externalCallsiteShapes.count(callsite.Call) != 0) {
+      continue;
+    }
+    if (lookupNativeExternalPrototype(externalPrototypes,
+                                      callsite.CalleeName) == nullptr) {
+      externalCallsiteShapes.emplace(callsite.Call, NativeExternalCallShape{});
+    }
+  }
+
+  // 未命中逐点 shape 的未知外部 callee 用声明的统一固定前缀；变参声明
+  // 的固定前缀取“元数恰好等于 FixedArgs”的调用点证据，保留整数/浮点槽的
+  // 真实寄存器顺序（不能只按 untyped integer 槽猜）。
+  std::map<std::string, NativeExternalCallShape, std::less<>>
+      inferredDeclarationShapes;
+  for (const std::string &callee : inferredExternalCallees) {
+    NativeExternalCallShape shape;
+    auto declarationIt = externalShapes.find(callee);
+    if (declarationIt != externalShapes.end()) {
+      shape = declarationIt->second;
+    }
+    if (shape.VarArg) {
+      for (const auto &[call, callsiteShape] : externalCallsiteShapes) {
+        llvm::Function *called = call->getCalledFunction();
+        if (called == nullptr || called->getName() != callee ||
+            callsiteShape.Inputs.size() != shape.FixedArgs) {
+          continue;
+        }
+        shape.Inputs = callsiteShape.Inputs;
+        break;
+      }
+    }
+    inferredDeclarationShapes.emplace(callee, std::move(shape));
+  }
+  if (!inferredDeclarationShapes.empty()) {
+    attachNativeExternalInputMetadata(module, inferredDeclarationShapes);
+  }
 
   printLocalTiming("summary", localSecondsSince(tPhase));
   tPhase = std::chrono::steady_clock::now();
   SignatureRewriteState signatureState;
   signatureState.LocalEvidenceSlots = evidenceSlots;
   signatureState.LocalExternalShapes = &externalShapes;
+  signatureState.LocalExternalCallsiteShapes = &externalCallsiteShapes;
   for (llvm::Function &function : module) {
     if (function.isDeclaration()) {
       continue;

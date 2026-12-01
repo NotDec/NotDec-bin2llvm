@@ -496,6 +496,304 @@ bool testPrologueReloadAfterClobberKeepsEntryParam() {
          verifyOk(module, "module failed verifier after prologue reload test");
 }
 
+
+// 多调用点未知外部：一个点只写 RDI，另一个点写 RDI/RSI 和非浮点 XMM0。
+// 非浮点 XMM0 是整数打包写，不能算浮点参数证据；inferExternalCallShapes
+// 应把声明收成“固定 1 参 + vararg”，逐点保持 1/2 个实参，绝不能对所有
+// 调用点取 max 或把 14 个 ABI 证据槽全塞进去。
+bool testUnknownExternalMultiCallsiteDoesNotInflate() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-unknown-multi-callsite", context);
+  attachTestIntegerAndFloatVarArgAbi(module);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rsi = createRegisterGlobal(module, "RSI");
+  llvm::GlobalVariable *xmm0 = createRegisterGlobal(module, "XMM0_Qa");
+
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *external = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "multi_site_external",
+      module);
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "multi_site_caller", module);
+  llvm::BasicBlock *entry = llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::IRBuilder<> builder(entry);
+  storeRegister(builder, rdi,
+                llvm::ConstantInt::get(llvm::Type::getInt64Ty(context), 1),
+                "RDI");
+  builder.CreateCall(external);
+  storeRegister(builder, rdi,
+                llvm::ConstantInt::get(llvm::Type::getInt64Ty(context), 2),
+                "RDI");
+  storeRegister(builder, rsi,
+                llvm::ConstantInt::get(llvm::Type::getInt64Ty(context), 3),
+                "RSI");
+  storeRegister(builder, xmm0,
+                llvm::ConstantInt::get(llvm::Type::getInt64Ty(context),
+                                       0x3ff0000000000000ULL),
+                "XMM0_Qa");
+  builder.CreateCall(external);
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  bool ok = summary.RemainingBoundaryNodes == 0;
+  external = module.getFunction("multi_site_external");
+  caller = module.getFunction("multi_site_caller");
+  ok &= expect(external != nullptr && caller != nullptr,
+               "multi-callsite external declaration/caller is missing");
+  if (external == nullptr || caller == nullptr) {
+    return false;
+  }
+  ok &= expect(external->isVarArg(),
+               "multi-callsite unknown external was not modeled as vararg");
+  ok &= expect(external->getFunctionType()->getNumParams() == 1,
+               "multi-callsite unknown external inflated the fixed prefix");
+  std::vector<unsigned> argCounts;
+  for (const llvm::Instruction &inst : llvm::instructions(*caller)) {
+    const auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+    if (call != nullptr && call->getCalledFunction() == external) {
+      argCounts.push_back(call->arg_size());
+    }
+  }
+  std::sort(argCounts.begin(), argCounts.end());
+  ok &= expect(argCounts == std::vector<unsigned>({1u, 2u}),
+               "per-callsite vararg tails were not preserved exactly");
+  return ok &&
+         verifyOk(module, "module failed verifier after multi-callsite test");
+}
+
+// 调用后没有任何被观察的 RAX/XMM0：Demand.ExternalReturn 为空，不能凭空
+// 生成整型+浮点返回（{ i64, double }）。
+bool testUnobservedExternalReturnStaysVoid() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-unobserved-return", context);
+  attachMultiOutputTestAbi(module);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *external = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "unobserved_only", module);
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "unobserved_caller", module);
+  llvm::BasicBlock *entry = llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::IRBuilder<> builder(entry);
+  storeRegister(builder, rdi,
+                llvm::ConstantInt::get(llvm::Type::getInt64Ty(context), 7),
+                "RDI");
+  builder.CreateCall(external);
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  bool ok = summary.RemainingBoundaryNodes == 0;
+  external = module.getFunction("unobserved_only");
+  ok &= expect(external != nullptr, "unobserved external declaration missing");
+  if (external != nullptr) {
+    ok &= expect(external->getReturnType()->isVoidTy(),
+                 "unobserved ABI output became an external return");
+  }
+  return ok && verifyOk(module,
+                        "module failed verifier after unobserved return test");
+}
+
+// open(path, 0)：RDX 只是未触碰的入口值，不是第 3 个变参。声明固定 2 参
+// + vararg，调用点只传 2 个实参，且 caller 里不能残留 RDX 寄存器读。
+bool testKnownVarArgOpenDoesNotPassUntouchedEntry() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-open-vararg", context);
+  attachTestAbiWithInputs(module, {"RDI", "RSI", "RDX"});
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rsi = createRegisterGlobal(module, "RSI");
+  (void)createRegisterGlobal(module, "RDX");
+
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *open = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "open", module);
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "open_caller", module);
+  llvm::BasicBlock *entry = llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::IRBuilder<> builder(entry);
+  storeRegister(builder, rdi,
+                llvm::ConstantInt::get(llvm::Type::getInt64Ty(context), 0x1000),
+                "RDI");
+  storeRegister(builder, rsi,
+                llvm::ConstantInt::get(llvm::Type::getInt64Ty(context), 0),
+                "RSI");
+  builder.CreateCall(open);
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  bool ok = summary.RemainingBoundaryNodes == 0;
+  open = module.getFunction("open");
+  caller = module.getFunction("open_caller");
+  ok &= expect(open != nullptr && caller != nullptr,
+               "open declaration/caller is missing");
+  if (open == nullptr || caller == nullptr) {
+    return false;
+  }
+  ok &= expect(open->isVarArg(), "open was not rewritten as vararg");
+  ok &= expect(open->getFunctionType()->getNumParams() == 2,
+               "open fixed parameter count is not 2");
+  const llvm::CallBase *openCall = nullptr;
+  for (const llvm::Instruction &inst : llvm::instructions(*caller)) {
+    const auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+    if (call != nullptr && call->getCalledFunction() == open) {
+      openCall = call;
+      break;
+    }
+  }
+  ok &= expect(openCall != nullptr, "open call disappeared");
+  ok &= expect(openCall != nullptr && openCall->arg_size() == 2,
+               "open(path, 0) grew a third vararg from untouched RDX");
+  ok &= expect(!hasRegisterLoad(*caller, "RDX"),
+               "untouched RDX left a register read");
+  return ok && verifyOk(module, "module failed verifier after open vararg test");
+}
+
+
+// SimplifyCFG 会克隆含 call + call_in 的基本块，克隆体保留相同的
+// !notdec.callsite id。同一函数内因此可能有两个共享 id 的调用点。调用点归属
+// 必须按基本块解析：每个 call 只能用自己块里的 call_in，不能把兄弟块的值
+// 拼进来（否则会造出跨块 use，verifier 直接失败）。
+bool testDuplicateCallsiteIdInSiblingBlocks() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-duplicate-callsite-id", context);
+  attachTestAbiWithInputs(module, {"RDI", "RSI"});
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rsi = createRegisterGlobal(module, "RSI");
+  auto *sinkRdi = new llvm::GlobalVariable(
+      module, llvm::Type::getInt64Ty(context), false,
+      llvm::GlobalValue::ExternalLinkage, nullptr, "dup_sink_rdi");
+  auto *sinkRsi = new llvm::GlobalVariable(
+      module, llvm::Type::getInt64Ty(context), false,
+      llvm::GlobalValue::ExternalLinkage, nullptr, "dup_sink_rsi");
+
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *callee = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "dup_callee", module);
+  llvm::BasicBlock *calleeEntry =
+      llvm::BasicBlock::Create(context, "entry", callee);
+  llvm::IRBuilder<> calleeBuilder(calleeEntry);
+  llvm::Value *rdiIn = notdec::bin2llvm::createNativeRegisterBoundary(
+      calleeBuilder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, rdi,
+      i64Type, 64, 0, nullptr, "RDI.entry");
+  llvm::Value *rsiIn = notdec::bin2llvm::createNativeRegisterBoundary(
+      calleeBuilder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, rsi,
+      i64Type, 64, 0, nullptr, "RSI.entry");
+  calleeBuilder.CreateStore(rdiIn, sinkRdi);
+  calleeBuilder.CreateStore(rsiIn, sinkRsi);
+  calleeBuilder.CreateRetVoid();
+
+  auto *conditional = new llvm::GlobalVariable(
+      module, llvm::Type::getInt1Ty(context), false,
+      llvm::GlobalValue::ExternalLinkage, nullptr, "dup_which");
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "dup_caller", module);
+  llvm::BasicBlock *entry = llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::BasicBlock *left = llvm::BasicBlock::Create(context, "left", caller);
+  llvm::BasicBlock *right = llvm::BasicBlock::Create(context, "right", caller);
+  llvm::BasicBlock *exit = llvm::BasicBlock::Create(context, "exit", caller);
+
+  llvm::IRBuilder<> entryBuilder(entry);
+  entryBuilder.CreateCondBr(entryBuilder.CreateLoad(
+                                llvm::Type::getInt1Ty(context), conditional,
+                                "which"),
+                            left, right);
+
+  auto emitCall = [&](llvm::BasicBlock *block, int64_t rdiValue,
+                      int64_t rsiValue) {
+    llvm::IRBuilder<> builder(block);
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn, rdi,
+        i64Type, 64, 0, llvm::ConstantInt::get(i64Type, rdiValue),
+        "RDI.call_in", 1);
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn, rsi,
+        i64Type, 64, 0, llvm::ConstantInt::get(i64Type, rsiValue),
+        "RSI.call_in", 1);
+    llvm::CallInst *call = builder.CreateCall(callee);
+    notdec::bin2llvm::setNativeRegisterCallsiteId(*call, 1);
+    builder.CreateBr(exit);
+  };
+  emitCall(left, 11, 22);
+  emitCall(right, 33, 44);
+
+  llvm::IRBuilder<> exitBuilder(exit);
+  exitBuilder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  bool ok = summary.RemainingBoundaryNodes == 0;
+  callee = module.getFunction("dup_callee");
+  caller = module.getFunction("dup_caller");
+  ok &= expect(callee != nullptr && caller != nullptr,
+               "duplicate-callsite callee/caller is missing");
+  if (callee == nullptr || caller == nullptr) {
+    return false;
+  }
+  ok &= expect(callee->getFunctionType()->getNumParams() == 2,
+               "duplicate-callsite callee does not take two arguments");
+
+  std::map<std::string, std::vector<int64_t>> argsByBlock;
+  for (const llvm::Instruction &inst : llvm::instructions(*caller)) {
+    const auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+    if (call == nullptr || call->getCalledFunction() != callee) {
+      continue;
+    }
+    for (const llvm::Use &argument : call->args()) {
+      const auto *constant =
+          llvm::dyn_cast<llvm::ConstantInt>(argument.get());
+      if (constant == nullptr) {
+        continue;
+      }
+      argsByBlock[call->getParent()->getName().str()].push_back(
+          constant->getSExtValue());
+    }
+  }
+  auto expectArgs = [&](const char *blockName,
+                        std::initializer_list<int64_t> expected) {
+    auto it = argsByBlock.find(blockName);
+    if (it == argsByBlock.end() ||
+        it->second.size() != expected.size()) {
+      std::cerr << "block " << blockName
+                << " did not get its own call_in arguments\n";
+      return false;
+    }
+    return std::equal(it->second.begin(), it->second.end(), expected.begin(),
+                      expected.end());
+  };
+  ok &= expectArgs("left", {11, 22});
+  ok &= expectArgs("right", {33, 44});
+  return ok &&
+         verifyOk(module,
+                  "module failed verifier after duplicate-callsite test");
+}
+
 } // namespace
 
 int main() {
@@ -506,5 +804,9 @@ int main() {
   ok &= testPartialWriteThroughBitsUsePre();
   ok &= testCallOutSinksToSuccessorBlock();
   ok &= testPrologueReloadAfterClobberKeepsEntryParam();
+  ok &= testUnknownExternalMultiCallsiteDoesNotInflate();
+  ok &= testUnobservedExternalReturnStaysVoid();
+  ok &= testKnownVarArgOpenDoesNotPassUntouchedEntry();
+  ok &= testDuplicateCallsiteIdInSiblingBlocks();
   return ok ? 0 : 1;
 }

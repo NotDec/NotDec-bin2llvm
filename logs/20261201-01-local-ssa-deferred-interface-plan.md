@@ -1222,7 +1222,12 @@ x86_64 的 7 读（旧路径 0）作为已知差距记录在案，不为了凑�
     - 旧路径 `fortune` fixture 回归保持全绿。
   - **汇报**：改动文件、测试退出码、`fortune x86_64` 签名与读写数量对照表。
 
-- [ ] **工单 T3（P0 最大指标收益）：复用 `inferExternalCallShapes` + 被观察位驱动的外部返回槽推断，砍掉 `hexx64` 96% 寄存器读**
+- [x] **工单 T3（P0 最大指标收益）：复用 `inferExternalCallShapes` + 被观察位驱动的外部返回槽推断，砍掉 `hexx64` 96% 寄存器读**（2026-12-02 已由 `dsh` 分 T3/T3b 实现并通过编排者审计）
+  - **实测结果**：
+    - `NativeLocalRegisterSSA` 复用已有前向 summary 一次跑出 `inferExternalCallShapes` 并传给 `LocalBoundary` 与 `NativeRegisterInterfaceRewrite`；返回槽改为只认 `Demand` 真正观察到的 `call_out` 并走互斥 `addConservativeUnknownReturnSlots`；同时修补 `SimplifyCFG` 克隆基本块导致重复 `!notdec.callsite` ID 的多候选消歧 bug（按同块/支配关系精确匹配）；
+    - `fortune x86_64`（新默认路径）LLVM 22 verify 通过：**`reads=0`**（1 → 0），`perror(i64) -> void`、`open(i64, i64, ...) -> i64`、`putc(i64, i64) -> void`；
+    - `hexx64`（正确快照 `001-stack-frame-rewrite-after.bc`）LLVM 22 verify 通过：**寄存器读 `181,145 → 7,448`（-95.9%）**，`external` 读 **`173,936 → 397`（-99.8%）**，IR 体积 `100.8 MB → 74.1 MB`，`@memset`/`@memcpy` 恢复为 `(i64,i64,i64)->i64`，0 个 `{ i64, double }` 声明；
+    - 残余定位：剩余 14,314 次写中 **13,981 次（97.7%）** 以及剩余读中的大部分（~3,136 `ZMM0..7` + ~2,000 `RAX.clobber_read`）均来自未类型化间接调用（归入 T4）。
   - **目标**：彻底替换 `NativeRegisterInterfaceRewrite` 里有严重缺陷的简化版 `inferUnknownExternalShapes`，消除 531 个被错推成 14 参 / `{i64, double}` 返回的外部声明，将 `hexx64` 寄存器读从 ~181k 压回与旧路径同量级（数千级）。
   - **范围**：只改 `lib/passes/register/NativeRegisterInterfaceRewrite.cpp`、`lib/passes/register/NativeRegisterDemandAnalysis.h/.cpp`、`lib/passes/register/RegisterExternalShapes.cpp`（只做必要的公开接口复用，不破坏旧路径）及 `tests/native_register_interface_test.cpp`；不 `git push`。
   - **做法**：

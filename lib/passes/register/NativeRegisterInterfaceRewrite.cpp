@@ -10,6 +10,7 @@
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DerivedTypes.h"
+#include "llvm/IR/Dominators.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/GlobalVariable.h"
 #include "llvm/IR/IRBuilder.h"
@@ -24,6 +25,7 @@
 #include "llvm/Transforms/IPO/StripDeadPrototypes.h"
 
 #include <algorithm>
+#include <limits>
 #include <map>
 #include <set>
 #include <string>
@@ -449,14 +451,6 @@ private:
     inferUnknownExternalShapes();
   }
 
-  struct UnknownExternalEvidence {
-    unsigned IntegerPrefix = 0;
-    unsigned FloatPrefix = 0;
-    bool ReadsIntegerReturn = false;
-    bool ReadsFloatReturn = false;
-    bool HasCallsite = false;
-  };
-
   unsigned abiInputIndex(llvm::GlobalVariable *global, bool &isFloat) const {
     isFloat = false;
     auto *type = llvm::dyn_cast<llvm::IntegerType>(global->getValueType());
@@ -528,17 +522,28 @@ private:
              valueIsLocalDefinition(select->getFalseValue(), seen);
     }
     if (auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(value)) {
-      // 常量的位运算（掩码/移位/异或）不改变"来自入口"这个事实；非常量
-      // 参与时按混合处理（保守当非本地证据）。
+      // 只有位型变换（掩码/位或/异或/移位）才保留“来自入口”这个事实：
+      // `and %entry, 0xff` 仍然是入口值的位段。普通算术（add/sub/mul 等）
+      // 会在本函数内产生新值，即使另一个操作数是常量，也是本地定义的实参。
       bool constantOperand = llvm::isa<llvm::Constant>(binary->getOperand(0)) ||
                              llvm::isa<llvm::Constant>(binary->getOperand(1));
-      if (constantOperand) {
-        llvm::Value *other = llvm::isa<llvm::Constant>(binary->getOperand(0))
-                                 ? binary->getOperand(1)
-                                 : binary->getOperand(0);
-        return valueIsLocalDefinition(other, seen);
+      switch (binary->getOpcode()) {
+      case llvm::Instruction::And:
+      case llvm::Instruction::Or:
+      case llvm::Instruction::Xor:
+      case llvm::Instruction::Shl:
+      case llvm::Instruction::LShr:
+      case llvm::Instruction::AShr:
+        if (constantOperand) {
+          llvm::Value *other = llvm::isa<llvm::Constant>(binary->getOperand(0))
+                                   ? binary->getOperand(1)
+                                   : binary->getOperand(0);
+          return valueIsLocalDefinition(other, seen);
+        }
+        return true;
+      default:
+        return true;
       }
-      return true;
     }
     // load / GEP / 其它指令：本函数内定义的实参值。
     return true;
@@ -549,8 +554,144 @@ private:
     return valueIsLocalDefinition(value, seen);
   }
 
+  const NativeRegisterDemandCallsiteFacts *
+  demandFactsForCall(const llvm::CallBase *call) const {
+    if (call == nullptr) {
+      return nullptr;
+    }
+    auto it = CallsiteDemand.find(call);
+    return it == CallsiteDemand.end() ? nullptr : it->second;
+  }
+
+  std::set<std::string>
+  observedExternalReturns(llvm::ArrayRef<const llvm::CallBase *> calls) const {
+    std::set<std::string> observed;
+    for (const llvm::CallBase *call : calls) {
+      const NativeRegisterDemandCallsiteFacts *facts = demandFactsForCall(call);
+      if (facts == nullptr) {
+        continue;
+      }
+      for (const auto &[name, bits] : facts->ExternalReturn) {
+        if (!bits.isZero()) {
+          observed.insert(name);
+        }
+      }
+    }
+    return observed;
+  }
+
+  bool buildShapeFromMetadata(const NativeExternalCallShape &meta,
+                              SignatureShape &shape) const {
+    shape.VarArg = meta.VarArg;
+    shape.MaxArgs = meta.MaxArgs;
+    for (const NativeRegisterCallInputSlot &input : meta.Inputs) {
+      std::optional<NativeSignatureSlot> slot = makeSignatureSlotForCallInput(
+          input, Units, Module.getContext());
+      if (!slot) {
+        return false;
+      }
+      shape.Params.push_back(*slot);
+    }
+    return true;
+  }
+
+  // 没有 metadata 的兼容路径（例如只跑 interface-rewrite 的调试配置）。
+  // 只取所有调用点共同拥有的连续前缀，不把某个调用点的最大参数个数强加给
+  // 其它调用点；超出的部分按 vararg 尾巴处理。
+  SignatureShape inferShapeFromCallEvidence(
+      llvm::ArrayRef<const llvm::CallBase *> calls) {
+    unsigned minInteger = std::numeric_limits<unsigned>::max();
+    unsigned minFloat = std::numeric_limits<unsigned>::max();
+    unsigned maxTotal = 0;
+    for (const llvm::CallBase *call : calls) {
+      std::set<llvm::GlobalVariable *> seen;
+      for (llvm::CallInst *node :
+           callInsBefore(const_cast<llvm::CallBase *>(call))) {
+        std::optional<NativeRegisterBoundaryInfo> info =
+            parseNativeRegisterBoundary(*node);
+        if (!info || !valueIsLocalDefinition(info->Value)) {
+          continue;
+        }
+        seen.insert(info->Global);
+      }
+      unsigned integerPrefix = 0;
+      for (const AbiFacts::RegisterSlot &abiSlot : Abi.IntegerInputsInOrder) {
+        llvm::GlobalVariable *global = unitForGlobalName(abiSlot.UnitName);
+        if (global == nullptr || seen.count(global) == 0) {
+          break;
+        }
+        ++integerPrefix;
+      }
+      unsigned floatPrefix = 0;
+      for (const AbiFacts::RegisterSlot &abiSlot : Abi.FloatInputsInOrder) {
+        llvm::GlobalVariable *global = unitForGlobalName(abiSlot.UnitName);
+        if (global == nullptr || seen.count(global) == 0) {
+          break;
+        }
+        ++floatPrefix;
+      }
+      minInteger = std::min(minInteger, integerPrefix);
+      minFloat = std::min(minFloat, floatPrefix);
+      maxTotal = std::max(maxTotal, integerPrefix + floatPrefix);
+    }
+    if (minInteger == std::numeric_limits<unsigned>::max()) {
+      minInteger = 0;
+    }
+    if (minFloat == std::numeric_limits<unsigned>::max()) {
+      minFloat = 0;
+    }
+    SignatureShape shape;
+    unsigned fixed = minInteger + minFloat;
+    shape.VarArg = maxTotal > fixed;
+    shape.MaxArgs = shape.VarArg ? maxTotal : 0;
+    for (unsigned index = 0; index < minInteger; ++index) {
+      std::optional<NativeSignatureSlot> slot = makeSignatureSlotForCallInput(
+          callInputSlot(Abi.IntegerInputsInOrder[index]), Units,
+          Module.getContext());
+      if (!slot) {
+        return SignatureShape{};
+      }
+      shape.Params.push_back(*slot);
+    }
+    for (unsigned index = 0; index < minFloat; ++index) {
+      std::optional<NativeSignatureSlot> slot = makeSignatureSlotForCallInput(
+          callInputSlot(Abi.FloatInputsInOrder[index]), Units,
+          Module.getContext());
+      if (!slot) {
+        return SignatureShape{};
+      }
+      shape.Params.push_back(*slot);
+    }
+    return shape;
+  }
+
+  void appendObservedExternalReturns(
+      llvm::Function &callee, llvm::ArrayRef<const llvm::CallBase *> calls,
+      SignatureShape &shape) {
+    // 显式原型（TypedReturn / ReturnSlots）已经是完整返回类型，不得追加。
+    if (!shape.Returns.empty()) {
+      return;
+    }
+    const NativeExternalPrototype *prototype =
+        lookupNativeExternalPrototype(Prototypes, callee.getName());
+    if (prototype != nullptr &&
+        (prototype->TypedReturn || !prototype->ReturnSlots.empty())) {
+      return;
+    }
+    std::set<std::string> observed = observedExternalReturns(calls);
+    if (observed.empty()) {
+      return;
+    }
+    // 只看 Demand 真正观察到的 call_out；整型主输出与浮点输出互斥，绝不
+    // 生成 { i64, double }。未观察的 XMM0/RAX 不会进入这里。
+    addConservativeUnknownReturnSlots(
+        shape, /*oldReturnType=*/nullptr, Units, Abi,
+        [&](llvm::StringRef name) { return observed.count(name.str()) != 0; });
+  }
+
   void inferUnknownExternalShapes() {
-    std::map<llvm::Function *, UnknownExternalEvidence> evidence;
+    std::map<llvm::Function *, std::vector<const llvm::CallBase *>>
+        callsByCallee;
     for (llvm::Function &function : Module) {
       if (function.isDeclaration()) {
         continue;
@@ -565,148 +706,43 @@ private:
             callee->getName().starts_with("notdec.") || callee->isIntrinsic()) {
           continue;
         }
-        UnknownExternalEvidence &site = evidence[callee];
-        site.HasCallsite = true;
-        std::set<llvm::GlobalVariable *> seen;
-        std::vector<llvm::CallInst *> ins = callInsBefore(call);
-        for (llvm::CallInst *node : ins) {
-          std::optional<NativeRegisterBoundaryInfo> info =
-              parseNativeRegisterBoundary(*node);
-          if (!info || !valueIsLocalDefinition(info->Value)) {
-            continue;
-          }
-          seen.insert(info->Global);
-        }
-        bool integersComplete = true;
-        unsigned integerPrefix = 0;
-        for (const AbiFacts::RegisterSlot &slot : Abi.IntegerInputsInOrder) {
-          llvm::GlobalVariable *global = unitForGlobalName(slot.UnitName);
-          if (global == nullptr || seen.count(global) == 0) {
-            integersComplete = false;
-            break;
-          }
-          ++integerPrefix;
-        }
-        if (!integersComplete) {
-          // 只统计连续前缀；不连续的证据说明中间有 clobber，停止。
-        }
-        bool floatsComplete = true;
-        unsigned floatPrefix = 0;
-        for (const AbiFacts::RegisterSlot &slot : Abi.FloatInputsInOrder) {
-          llvm::GlobalVariable *global = unitForGlobalName(slot.UnitName);
-          if (global == nullptr || seen.count(global) == 0) {
-            floatsComplete = false;
-            break;
-          }
-          ++floatPrefix;
-        }
-        site.IntegerPrefix = std::max(site.IntegerPrefix, integerPrefix);
-        site.FloatPrefix = std::max(site.FloatPrefix, floatPrefix);
-        for (llvm::CallInst *node : callOutsAfter(call)) {
-          std::optional<NativeRegisterBoundaryInfo> info =
-              parseNativeRegisterBoundary(*node);
-          if (!info) {
-            continue;
-          }
-          if (unitIsAbiOutput(info->Global, /*isFloat=*/false)) {
-            site.ReadsIntegerReturn = true;
-          }
-          if (unitIsAbiOutput(info->Global, /*isFloat=*/true)) {
-            site.ReadsFloatReturn = true;
-          }
-        }
+        callsByCallee[callee].push_back(call);
       }
     }
-    auto appendReturnSlots = [&](SignatureShape &shape,
-                                 const UnknownExternalEvidence &site) {
-      if (site.ReadsIntegerReturn && shape.Returns.empty() &&
-          !Abi.IntegerOutputsInOrder.empty()) {
-        const AbiFacts::RegisterSlot &abiSlot = Abi.IntegerOutputsInOrder.front();
-        if (llvm::GlobalVariable *global =
-                unitForGlobalName(abiSlot.UnitName)) {
-          NativeSignatureSlot slot;
-          slot.Kind = NativeSignatureSlotKind::IntegerRegister;
-          slot.Unit = &Units.at(global);
-          slot.OffsetBits = abiSlot.OffsetBits;
-          slot.SizeBits = AbiSlotSizeBits(abiSlot, Widths[global]);
-          slot.LlvmType =
-              llvm::IntegerType::get(Module.getContext(), slot.SizeBits);
-          shape.Returns.push_back(slot);
-        }
-      }
-      bool hasFloatReturn = llvm::any_of(
-          shape.Returns, [](const NativeSignatureSlot &slot) {
-            return slot.Kind == NativeSignatureSlotKind::FloatRegister;
-          });
-      if (site.ReadsFloatReturn && !hasFloatReturn &&
-          !Abi.FloatOutputsInOrder.empty()) {
-        const AbiFacts::RegisterSlot &abiSlot = Abi.FloatOutputsInOrder.front();
-        if (llvm::GlobalVariable *global =
-                unitForGlobalName(abiSlot.UnitName)) {
-          NativeSignatureSlot slot;
-          slot.Kind = NativeSignatureSlotKind::FloatRegister;
-          slot.Unit = &Units.at(global);
-          slot.OffsetBits = abiSlot.OffsetBits;
-          slot.SizeBits = AbiSlotSizeBits(abiSlot, Widths[global]);
-          slot.LlvmType = llvm::Type::getDoubleTy(Module.getContext());
-          shape.Returns.push_back(slot);
-        }
-      }
-    };
-    for (auto &[callee, site] : evidence) {
-      if (!site.HasCallsite) {
-        continue;
-      }
+    for (auto &[callee, calls] : callsByCallee) {
+      const bool hasKnownPrototype =
+          lookupNativeExternalPrototype(Prototypes, callee->getName()) != nullptr;
       auto existing = ExternalShapes.find(callee);
-      if (existing != ExternalShapes.end()) {
-        // 已知原型的 shape 常常只有参数没有返回类型：用调用点的 RAX/XMM0
-        // 被观察证据补返回槽（getopt/strtol 这类）。
-        appendReturnSlots(existing->second, site);
-        continue;
-      }
-      SignatureShape shape;
-      unsigned integerCount = site.IntegerPrefix;
-      for (unsigned index = 0; index < integerCount; ++index) {
-        llvm::GlobalVariable *global = unitForGlobalName(
-            Abi.IntegerInputsInOrder[index].UnitName);
-        if (global == nullptr) {
-          continue;
+      if (existing == ExternalShapes.end() && !hasKnownPrototype) {
+        SignatureShape shape;
+        auto metadataIt =
+            InferredExternalDeclShapes.find(callee->getName().str());
+        bool built = false;
+        if (metadataIt != InferredExternalDeclShapes.end()) {
+          built = buildShapeFromMetadata(metadataIt->second, shape);
+        } else {
+          shape = inferShapeFromCallEvidence(calls);
+          built = true;
         }
-        NativeSignatureSlot slot;
-        slot.Kind = NativeSignatureSlotKind::IntegerRegister;
-        slot.Unit = &Units.at(global);
-        slot.OffsetBits = Abi.IntegerInputsInOrder[index].OffsetBits;
-        slot.SizeBits =
-            AbiSlotSizeBits(Abi.IntegerInputsInOrder[index], Widths[global]);
-        slot.LlvmType = llvm::IntegerType::get(Module.getContext(), slot.SizeBits);
-        shape.Params.push_back(slot);
-      }
-      for (unsigned index = 0; index < site.FloatPrefix; ++index) {
-        llvm::GlobalVariable *global = unitForGlobalName(
-            Abi.FloatInputsInOrder[index].UnitName);
-        if (global == nullptr) {
-          continue;
+        if (built && (!shape.Params.empty() || shape.VarArg)) {
+          if (!shapeHasStackSlot(shape)) {
+            existing = ExternalShapes.emplace(callee, std::move(shape)).first;
+            ++Summary.ExternalCallsMaterialized;
+          }
         }
-        NativeSignatureSlot slot;
-        slot.Kind = NativeSignatureSlotKind::FloatRegister;
-        slot.Unit = &Units.at(global);
-        slot.OffsetBits = Abi.FloatInputsInOrder[index].OffsetBits;
-        slot.SizeBits =
-            AbiSlotSizeBits(Abi.FloatInputsInOrder[index], Widths[global]);
-        slot.LlvmType = slot.SizeBits <= 32
-                            ? llvm::Type::getFloatTy(Module.getContext())
-                            : llvm::Type::getDoubleTy(Module.getContext());
-        shape.Params.push_back(slot);
       }
-      appendReturnSlots(shape, site);
-      if (shape.Params.empty() && shape.Returns.empty()) {
-        continue;
+      // 已知原型无返回类型（getopt/perror）或未知外部：按 Demand 观察到的
+      // call_out 补单个互斥返回槽。已有返回槽的 shape 不改。
+      if (!observedExternalReturns(calls).empty()) {
+        if (existing == ExternalShapes.end() && !hasKnownPrototype &&
+            InferredExternalDeclShapes.count(callee->getName().str()) != 0) {
+          existing =
+              ExternalShapes.emplace(callee, SignatureShape{}).first;
+        }
+        if (existing != ExternalShapes.end()) {
+          appendObservedExternalReturns(*callee, calls, existing->second);
+        }
       }
-      if (shapeHasStackSlot(shape)) {
-        continue;
-      }
-      ExternalShapes.emplace(callee, std::move(shape));
-      ++Summary.ExternalCallsMaterialized;
     }
   }
 
@@ -726,18 +762,106 @@ private:
     return false;
   }
 
-  llvm::CallBase *callsiteOwner(llvm::Function *function, uint64_t id) const {
-    if (function == nullptr || id == 0) {
+  bool isCallsiteCandidate(const llvm::CallBase &call,
+                           uint64_t callsiteId) const {
+    return isAnalyzableCall(call) &&
+           getNativeRegisterCallsiteId(call) == callsiteId;
+  }
+
+  llvm::CallBase *callsiteForwardInBlock(llvm::CallInst &node,
+                                         uint64_t callsiteId) {
+    for (llvm::Instruction *cursor = node.getNextNode(); cursor != nullptr;
+         cursor = cursor->getNextNode()) {
+      auto *call = llvm::dyn_cast<llvm::CallBase>(cursor);
+      if (call != nullptr && isCallsiteCandidate(*call, callsiteId)) {
+        return call;
+      }
+    }
+    return nullptr;
+  }
+
+  llvm::CallBase *callsiteBackwardInBlock(llvm::CallInst &node,
+                                          uint64_t callsiteId) {
+    for (llvm::Instruction *cursor = node.getPrevNode(); cursor != nullptr;
+         cursor = cursor->getPrevNode()) {
+      auto *call = llvm::dyn_cast<llvm::CallBase>(cursor);
+      if (call != nullptr && isCallsiteCandidate(*call, callsiteId)) {
+        return call;
+      }
+    }
+    return nullptr;
+  }
+
+  llvm::DominatorTree &dominatorTree(llvm::Function &function) {
+    auto it = DominatorTrees.find(&function);
+    if (it == DominatorTrees.end()) {
+      it = DominatorTrees
+               .emplace(&function,
+                        std::make_unique<llvm::DominatorTree>(function))
+               .first;
+    }
+    return *it->second;
+  }
+
+  llvm::CallBase *
+  uniqueDominatingCallsite(llvm::CallInst &node,
+                           llvm::ArrayRef<llvm::CallBase *> candidates) {
+    llvm::Function *function = node.getFunction();
+    if (function == nullptr) {
       return nullptr;
     }
-    auto it = CallsiteById.find({function, id});
-    return it == CallsiteById.end() ? nullptr : it->second;
+    llvm::DominatorTree &dominator = dominatorTree(*function);
+    llvm::CallBase *found = nullptr;
+    for (llvm::CallBase *candidate : candidates) {
+      if (candidate == nullptr || !dominator.dominates(candidate, &node)) {
+        continue;
+      }
+      if (found != nullptr) {
+        return nullptr;
+      }
+      found = candidate;
+    }
+    return found;
+  }
+
+  // 按 (Function*, callsiteId) 找到边界节点真正归属的调用。SimplifyCFG
+  // 克隆包含 call + call_in/call_out 的块之后，同一个 id 在函数里会有多个
+  // 调用；此时必须按基本块（再按支配关系）区分，绝不能用 map 覆盖。
+  llvm::CallBase *
+  resolveCallsiteOwner(llvm::CallInst &node,
+                       const NativeRegisterBoundaryInfo &info) {
+    llvm::Function *function = node.getFunction();
+    if (function == nullptr || info.CallsiteId == 0) {
+      return nullptr;
+    }
+    auto it = CallsiteById.find({function, info.CallsiteId});
+    if (it == CallsiteById.end() || it->second.empty()) {
+      return nullptr;
+    }
+    llvm::ArrayRef<llvm::CallBase *> candidates = it->second;
+    if (candidates.size() == 1) {
+      return candidates.front();
+    }
+    if (info.Kind == NativeRegisterBoundaryKind::CallIn) {
+      // call_in 是 inaccessibleMemOnly(ReadWrite) 锚点，不会跨块、跨调用
+      // 移动：本块内向后第一条同 id 的可分析调用就是所属调用。
+      return callsiteForwardInBlock(node, info.CallsiteId);
+    }
+    if (info.Kind == NativeRegisterBoundaryKind::CallOut) {
+      if (llvm::CallBase *owner =
+              callsiteBackwardInBlock(node, info.CallsiteId)) {
+        return owner;
+      }
+      return uniqueDominatingCallsite(node, candidates);
+    }
+    return nullptr;
   }
 
   void indexCallsiteBindings() {
     CallsiteById.clear();
     CallInsByOwner.clear();
     CallOutsByOwner.clear();
+    DominatorTrees.clear();
     for (llvm::Function &function : Module) {
       if (function.isDeclaration()) {
         continue;
@@ -751,7 +875,7 @@ private:
         if (id == 0) {
           continue;
         }
-        CallsiteById[{&function, id}] = call;
+        CallsiteById[{&function, id}].push_back(call);
         CallInsByOwner[call];
         CallOutsByOwner[call];
       }
@@ -770,7 +894,7 @@ private:
         if (!info || info->CallsiteId == 0) {
           continue;
         }
-        llvm::CallBase *owner = callsiteOwner(&function, info->CallsiteId);
+        llvm::CallBase *owner = resolveCallsiteOwner(*node, *info);
         if (owner == nullptr) {
           continue;
         }
@@ -788,6 +912,12 @@ private:
     demandOptions.Sound = Options.Sound;
     demandOptions.IgnoredRegisters = Options.IgnoredRegisters;
     Demand = runNativeRegisterDemandAnalysis(Module, demandOptions);
+    CallsiteDemand.clear();
+    for (const NativeRegisterDemandCallsiteFacts &facts : Demand.Callsites) {
+      if (facts.Call != nullptr) {
+        CallsiteDemand[facts.Call] = &facts;
+      }
+    }
     for (auto &[global, unit] : Units) {
       (void)global;
       (void)unit;
@@ -804,6 +934,7 @@ private:
     Shapes = buildDemandSignatureShapes(Module, Demand, Units, Abi,
                                         /*abiForAllFunctions=*/false);
     loadPrototypes();
+    InferredExternalDeclShapes = readNativeExternalInputMetadata(Module);
     gatherExternalShapes();
   }
 
@@ -1341,9 +1472,23 @@ private:
 
   // 从一批 call_in 里拼出某个槽的调用前值。call_in 可能比槽宽（整寄存器
   // 证据 + 窄形参）或只覆盖槽的一部分：按区间求交取位段，缺的位落寄存器读。
+  // 防御性检查：call_in 是调用点的调用前证据，只接受与目标 call 同块、
+  // 或（旧 IR/下沉场景）支配目标 call 的节点，避免把克隆块里的实参拼进来。
+  bool callInScopedToCall(llvm::CallInst &node, llvm::CallBase &call) {
+    llvm::Function *function = node.getFunction();
+    if (function == nullptr || function != call.getFunction()) {
+      return false;
+    }
+    if (node.getParent() == call.getParent()) {
+      return true;
+    }
+    return dominatorTree(*function).dominates(&node, &call);
+  }
+
   llvm::Value *buildArgForSlot(llvm::IRBuilder<> &builder,
                                llvm::ArrayRef<llvm::CallInst *> callIns,
-                               const NativeSignatureSlot &slot) {
+                               const NativeSignatureSlot &slot,
+                               llvm::CallBase *targetCall) {
     if (slot.Unit == nullptr) {
       return nullptr;
     }
@@ -1352,6 +1497,9 @@ private:
       std::optional<NativeRegisterBoundaryInfo> info =
           parseNativeRegisterBoundary(*node);
       if (!info || info->Global != slot.Unit->Global) {
+        continue;
+      }
+      if (targetCall != nullptr && !callInScopedToCall(*node, *targetCall)) {
         continue;
       }
       sources.push_back(BitSource{info->Value, info->BitOffset, info->BitWidth});
@@ -1411,7 +1559,7 @@ private:
   // 编译器真正为这次调用准备的值。
   void appendVarArgTails(llvm::IRBuilder<> &builder,
                          llvm::ArrayRef<llvm::CallInst *> callIns,
-                         const SignatureShape &shape,
+                         const SignatureShape &shape, bool externalCallee,
                          std::vector<llvm::Value *> &args) {
     struct Tail {
       llvm::Value *Value = nullptr;
@@ -1424,6 +1572,12 @@ private:
       std::optional<NativeRegisterBoundaryInfo> info =
           parseNativeRegisterBoundary(*node);
       if (!info || coveredByFixedSlot(*info, shape)) {
+        continue;
+      }
+      // 外部变参尾巴只能来自本调用点真正写过的值。未触碰的 entry(@REG)
+      // （FUN_4750: open(path, 0) 透传的 RDX）不是实参证据，绝不能当成
+      // 第 3 个变参；内部 vararg 的透传参数仍要保留（wrapper 语义）。
+      if (externalCallee && !valueIsLocalDefinition(info->Value)) {
         continue;
       }
       bool isFloat = false;
@@ -1501,7 +1655,7 @@ private:
     std::vector<llvm::Value *> args;
     args.reserve(shape.Params.size());
     for (const NativeSignatureSlot &slot : shape.Params) {
-      llvm::Value *arg = buildArgForSlot(builder, callIns, slot);
+      llvm::Value *arg = buildArgForSlot(builder, callIns, slot, &call);
       if (arg == nullptr) {
         arg = llvm::Constant::getNullValue(slotType(slot));
         ++Summary.MissingArgs;
@@ -1509,7 +1663,7 @@ private:
       args.push_back(arg);
     }
     if (shape.VarArg) {
-      appendVarArgTails(builder, callIns, shape, args);
+      appendVarArgTails(builder, callIns, shape, externalCallee, args);
     }
     llvm::CallInst *newCall = builder.CreateCall(newCallee, args);
     newCall->setCallingConv(call.getCallingConv());
@@ -1900,6 +2054,8 @@ private:
     runInterfaceSimplification(Module);
     // !notdec.callsite 只是局部 SSA 到接口重建之间的临时绑定，不进入最终 IR。
     removeNativeRegisterCallsiteMetadata(Module);
+    // Phase 1 交接的未知外部固定前缀也是临时 metadata。
+    removeNativeExternalInputMetadata(Module);
   }
 
   llvm::Module &Module;
@@ -1908,13 +2064,24 @@ private:
   AbiFacts Abi;
   std::map<llvm::GlobalVariable *, unsigned> Widths;
   NativeRegisterDemandSummary Demand;
+  std::map<const llvm::CallBase *,
+           const NativeRegisterDemandCallsiteFacts *>
+      CallsiteDemand;
   std::map<llvm::Function *,
            std::map<std::string, const NativeRegisterDemandRegisterFacts *>>
       FactIndex;
   std::map<llvm::Function *, SignatureShape> Shapes;
   NativeExternalPrototypeMap Prototypes;
+  // Phase 1 交接的未知外部固定输入前缀。只按声明使用；调用点尾巴仍来自
+  // 精确的 call_in 证据。
+  std::map<std::string, NativeExternalCallShape, std::less<>>
+      InferredExternalDeclShapes;
   std::map<llvm::Function *, SignatureShape> ExternalShapes;
-  std::map<std::pair<llvm::Function *, uint64_t>, llvm::CallBase *> CallsiteById;
+  std::map<std::pair<llvm::Function *, uint64_t>,
+           std::vector<llvm::CallBase *>>
+      CallsiteById;
+  std::map<llvm::Function *, std::unique_ptr<llvm::DominatorTree>>
+      DominatorTrees;
   std::map<llvm::CallBase *, std::vector<llvm::CallInst *>> CallInsByOwner;
   std::map<llvm::CallBase *, std::vector<llvm::CallInst *>> CallOutsByOwner;
   // 重建后的 Function 对象 → shape（旧对象在 Shapes 里；类型没变的函数直接复用）。
