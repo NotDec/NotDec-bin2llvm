@@ -2375,6 +2375,19 @@ NativeInterfaceMaterializeSummary materializeNativeInterfaces(
         keptReturns.push_back(index);
       }
     }
+    // 寄存器接口 thunk 的目标函数：thunk 把返回值写回寄存器、把形参从寄存器
+    // 读出来，这些"寄存器写/读"不是 pruning 的观察点。整个接口必须原样保留，
+    // 否则 thunk 里的 store 会拿到 void 值/形参被裁而无法物化。
+    if (function.getMetadata("notdec.register.thunk") != nullptr) {
+      keptParams.clear();
+      for (unsigned index = 0; index < function.arg_size(); ++index) {
+        keptParams.push_back(index);
+      }
+      keptReturns.clear();
+      for (unsigned index = 0; index < returnFieldCount(function); ++index) {
+        keptReturns.push_back(index);
+      }
+    }
     keptParamsOf[&function] = keptParams;
     keptReturnsOf[&function] = keptReturns;
     functions.push_back(MaterializeFunction{&function, nullptr, keptParams,

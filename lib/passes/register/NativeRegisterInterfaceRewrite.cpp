@@ -455,6 +455,23 @@ private:
     return false;
   }
 
+  // 只有"非直接调用"的地址使用（ptrtoint/store ptr/函数指针表）才需要 thunk；
+  // 直接调用点在 rewriteInternalCalls 里会被改写成新签名。
+  bool needsRegisterThunk(const llvm::Function &function) const {
+    for (const llvm::User *user : function.users()) {
+      const auto *call = llvm::dyn_cast<llvm::CallBase>(user);
+      if (call != nullptr && call->getCalledFunction() == &function) {
+        continue;
+      }
+      const auto *constant = llvm::dyn_cast<llvm::Constant>(user);
+      if (constant != nullptr && llvm::isa<llvm::BlockAddress>(constant)) {
+        continue;
+      }
+      return true;
+    }
+    return false;
+  }
+
   void buildRegisterThunk(llvm::Function &oldFunction,
                           llvm::Function &newFunction,
                           const SignatureShape &shape) {
@@ -532,7 +549,7 @@ private:
       // 地址被取走的函数：旧对象仍是函数指针的目标。给它留一个寄存器接口
       // 的 thunk（读入口寄存器 -> 调新函数 -> 写返回寄存器），指针调用点
       // 的语义就还在。
-      if (!function->use_empty()) {
+      if (needsRegisterThunk(*function)) {
         buildRegisterThunk(*function, *newFunction, shape);
         // 让 interface-pruning 跳过 thunk 和它的目标：thunk 里的
         // "store 返回值 -> 寄存器" 不是 pruning 的观察点，裁掉返回槽会让

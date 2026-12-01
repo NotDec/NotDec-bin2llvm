@@ -896,3 +896,30 @@ LLVM 22 verify 通过。缺失入口通道 324,835 位落成调用点寄存器�
 （pruning 会把它裁掉）、以及 callee-saved 入口值被存进逃逸的 native frame。
 下一步：给新路径做等价于 pruning 的"使用闭包裁剪"（在 shape 阶段直接按
 LiveIn/返回值使用闭包裁形参，而不是在 IR 上裁剪），然后更新 fixture 门槛。
+
+### 6.13 thunk 判定修正 + interface-pruning 在新 IR 上的实验（2026-12-01 第五轮续）
+
+- thunk 判定从 `!function->use_empty()` 改成"**非直接调用**的地址使用"：直接
+  调用点在 `rewriteInternalCalls` 里会被改写，不需要 thunk。原来会给一批只有
+  直接调用者的函数也建 thunk，并把它们标成 `!notdec.register.thunk`，导致
+  pruning 整块跳过、拿不到任何裁剪效果。
+- 给 `InterfacePruning` 加了两个**只对带 `!notdec.register.thunk` 的函数生效**
+  的规则：justify 阶段跳过、materialization 阶段强制保留全部形参/返回槽。
+  旧路径不会设置这个元数据，行为不变（fortune 双架构 fixture 回归仍全绿）。
+
+**实验**：把 interface-pruning 接到新路径后面（`/tmp/nd-prune.json`）能跑通
+两轮：19 → 15 形参、4 个形参被裁、verify OK、寄存器读 99 → 70。但裁掉的 4 个
+形参里有 `main` 的 RDI 这类**旧 pipeline 会保留**的参数，pruning 把它们的
+使用替换成入口寄存器读（`main` 里冒出 `load @RDI`），属于"裁过头"。
+原因：pruning 的观察点集合是按旧 IR 的约定调的（寄存器写不算观察点、栈槽
+使用闭包），而新 IR 里形参的第一用途经常是"存回 native frame"。
+
+**结论**：pruning 暂不接进默认路径（默认路径 fortune 99 读 / 1 写，旧路径
+0/0）。下一步二选一：
+1. 在 Phase 2 里做**使用闭包（useful closure）**：不从"所有 store"播种，而是
+   先算"哪些内存/返回值真正可观察"，把只喂给死栈槽的值排除（等价于 pruning
+   的 Justifier，但在只读分析里做，接口自然就窄）；
+2. 在接口重建后加一个**死保存/恢复消除**：如果某入口值只被存进本地栈槽、
+   且该栈槽的 load 只再写回同一寄存器（或根本没人读），整条链删掉。
+两条都能把 fortune 的 99 条读压下去；优先 1（架构上把"观察点"定义对，而不是
+事后擦屁股）。
