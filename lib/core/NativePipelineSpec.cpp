@@ -426,6 +426,28 @@ bool parseRegisterDemandOptions(const Object &Options, StringRef Path,
                          Path, Error);
 }
 
+bool parseRegisterInterfaceRewriteOptions(const Object &Options,
+                                          StringRef Path,
+                                          NativeStageConfig &Stage,
+                                          std::string &Error) {
+  if (!checkKeys(Options,
+                 {"print_summary", "sound", "dry_run", "external_prototypes",
+                  "ignored_registers"},
+                 Path, Error)) {
+    return false;
+  }
+  NativeRegisterInterfaceRewriteConfig &Rewrite =
+      Stage.RegisterInterfaceRewrite;
+  return readBool(Options, "print_summary", Rewrite.PrintSummary, Path,
+                  Error) &&
+         readBool(Options, "sound", Rewrite.Sound, Path, Error) &&
+         readBool(Options, "dry_run", Rewrite.DryRun, Path, Error) &&
+         readString(Options, "external_prototypes",
+                    Rewrite.ExternalPrototypesJsonPath, Path, Error) &&
+         readStringArray(Options, "ignored_registers", Rewrite.IgnoredRegisters,
+                         Path, Error);
+}
+
 bool parseRegisterEliminationOptions(const Object &Options, StringRef Path,
                                      NativeStageConfig &Stage,
                                      std::string &Error) {
@@ -578,6 +600,9 @@ const NativeStageDescriptor StageDescriptors[] = {
      /*Repeatable=*/false, /*Filterable=*/false, &parseNoOptions},
     {"register-demand-analysis", NativeStageKind::RegisterDemandAnalysis,
      /*Repeatable=*/false, /*Filterable=*/false, &parseRegisterDemandOptions},
+    {"register-interface-rewrite",
+     NativeStageKind::RegisterInterfaceRewrite, /*Repeatable=*/false,
+     /*Filterable=*/false, &parseRegisterInterfaceRewriteOptions},
     {"register-elimination", NativeStageKind::RegisterElimination,
      /*Repeatable=*/false, /*Filterable=*/false,
      &parseRegisterEliminationOptions},
@@ -996,6 +1021,20 @@ Object nativeStageOptionsToJson(const NativeStageConfig &Stage) {
     Options["sound"] = Demand.Sound;
     Array Registers;
     for (const std::string &Register : Demand.IgnoredRegisters) {
+      Registers.push_back(Register);
+    }
+    Options["ignored_registers"] = std::move(Registers);
+    break;
+  }
+  case NativeStageKind::RegisterInterfaceRewrite: {
+    const NativeRegisterInterfaceRewriteConfig &Rewrite =
+        Stage.RegisterInterfaceRewrite;
+    Options["print_summary"] = Rewrite.PrintSummary;
+    Options["sound"] = Rewrite.Sound;
+    Options["dry_run"] = Rewrite.DryRun;
+    Options["external_prototypes"] = Rewrite.ExternalPrototypesJsonPath;
+    Array Registers;
+    for (const std::string &Register : Rewrite.IgnoredRegisters) {
       Registers.push_back(Register);
     }
     Options["ignored_registers"] = std::move(Registers);

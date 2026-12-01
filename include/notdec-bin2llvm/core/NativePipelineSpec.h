@@ -157,6 +157,15 @@ struct NativeRegisterDemandConfig {
   std::vector<std::string> IgnoredRegisters;
 };
 
+// Phase 3：用需求结果延后重建接口并替换边界节点。
+struct NativeRegisterInterfaceRewriteConfig {
+  bool PrintSummary = false;
+  bool Sound = false;
+  bool DryRun = false;
+  std::string ExternalPrototypesJsonPath;
+  std::vector<std::string> IgnoredRegisters;
+};
+
 struct NativeInterfacePruningConfig {
   bool Enable = true;
   bool RemoveReturns = true;
@@ -179,6 +188,7 @@ enum class NativeStageKind {
   LocalRegisterSSA,
   BoundaryMaterialize,
   RegisterDemandAnalysis,
+  RegisterInterfaceRewrite,
   RegisterElimination,
   InterfacePruning,
   FunctionPointerPromotion,
@@ -198,6 +208,7 @@ struct NativeStageConfig {
   NativeStackFrameRewriteConfig StackFrameRewrite;
   NativeLocalRegisterSSAConfig LocalRegisterSSA;
   NativeRegisterDemandConfig RegisterDemand;
+  NativeRegisterInterfaceRewriteConfig RegisterInterfaceRewrite;
   NativeRegisterEliminationConfig RegisterElimination;
   NativeInterfacePruningConfig InterfacePruning;
   NativeIROverrideOptions IROverride;

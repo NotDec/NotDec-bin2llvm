@@ -861,55 +861,15 @@ private:
   }
 
   void buildShapes(NativeRegisterDemandSummary &summary) {
-    // 用需求事实合成为 shape 规则消费的 facts：MayUseEntry 换成 EntryDemanded，
-    // LiveOut/ReturnEntry 用需求分析的精确结果。这样 shapeForInternalFunction
-    // 的既有规则（ABI 顺序、中段位段、float 返回、变参…）可以直接复用。
-    std::map<llvm::Function *, FunctionSummaryFacts> synth;
-    for (llvm::Function &function : Module) {
-      if (function.isDeclaration()) {
-        continue;
-      }
-      FunctionSummaryFacts facts;
-      auto factIt = Facts.find(&function);
-      if (factIt != Facts.end()) {
-        facts = factIt->second;
-      }
-      for (auto &[global, unit] : Units) {
-        unsigned width = Widths[global];
-        if (width == 0) {
-          continue;
-        }
-        SummaryRegisterFact &reg = facts.Registers[unit.Name];
-        if (reg.MayBeDefinedMask.getBitWidth() == 0) {
-          reg.MayBeDefinedMask = llvm::APInt(width, 0);
-          reg.MayBeEntryMask = llvm::APInt::getAllOnes(width);
-          reg.MayUseEntryMask = llvm::APInt(width, 0);
-        }
-        llvm::APInt entry = normalize(entryMask(&function, global), width);
-        llvm::APInt live = normalize(liveMask(&function, global), width);
-        llvm::APInt defined = normalize(reg.MayBeDefinedMask, width);
-        llvm::APInt mayEntry = normalize(reg.MayBeEntryMask, width);
-        reg.MayUseEntryMask = entry;
-        reg.MayUseEntry = !entry.isZero();
-        reg.LiveOutMask = live;
-        reg.LiveOut = !live.isZero();
-        reg.ReturnEntryMask = entry & mayEntry & defined;
-      }
-      synth[&function] = std::move(facts);
-    }
-    for (llvm::Function &function : Module) {
-      if (function.isDeclaration()) {
-        continue;
-      }
-      // 和生产路径一致：遵守 ABI 的函数也走 shapeForInternalFunction，只是
-      // 形参被限制在 ABI 输入寄存器；返回槽仍由 LiveOut ∩ MayBeDefined 决定。
-      AbiConvention own = abiConventionFor(function, /*abiForAllFunctions=*/false);
-      SignatureShape shape =
-          shapeForInternalFunction(function, Units, synth, Abi, own, false);
+    std::map<llvm::Function *, SignatureShape> shapes =
+        buildDemandSignatureShapes(Module, summary, Units, Abi,
+                                   /*abiForAllFunctions=*/false);
+    for (auto &[function, shape] : shapes) {
       NativeRegisterDemandShapeFacts out;
+      AbiConvention own = abiConventionFor(*function, false);
       out.FunctionName =
           (own == AbiConvention::Internal ? "" : "ext:") +
-          function.getName().str();
+          function->getName().str();
       out.VarArg = shape.VarArg;
       for (const NativeSignatureSlot &slot : shape.Params) {
         ++out.Params;
@@ -1155,6 +1115,93 @@ void printNativeRegisterDemandSummary(
     }
     os << "\n";
   }
+}
+
+
+std::map<llvm::Function *, FunctionSummaryFacts>
+synthesizeDemandFacts(
+    llvm::Module &module, const NativeRegisterDemandSummary &demand,
+    const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
+    const AbiFacts &abi) {
+  (void)abi;
+  std::map<llvm::Function *, FunctionSummaryFacts> facts =
+      readRegisterSummaryFacts(module);
+  std::map<std::string, const NativeRegisterDemandFunctionFacts *> byName;
+  for (const auto &function : demand.Functions) {
+    byName.emplace(function.FunctionName, &function);
+  }
+  auto widthOf = [&](llvm::GlobalVariable *global) {
+    for (auto &[candidate, unit] : units) {
+      if (candidate != global) {
+        continue;
+      }
+      auto *type = llvm::dyn_cast<llvm::IntegerType>(global->getValueType());
+      return type == nullptr ? 0u : type->getBitWidth();
+    }
+    return 0u;
+  };
+  for (llvm::Function &function : module) {
+    if (function.isDeclaration()) {
+      continue;
+    }
+    FunctionSummaryFacts &fn = facts[&function];
+    auto demandIt = byName.find(function.getName().str());
+    for (auto &[global, unit] : units) {
+      unsigned width = widthOf(global);
+      if (width == 0) {
+        continue;
+      }
+      SummaryRegisterFact &reg = fn.Registers[unit.Name];
+      if (reg.MayBeDefinedMask.getBitWidth() == 0) {
+        reg.MayBeDefinedMask = llvm::APInt(width, 0);
+        reg.MayBeEntryMask = llvm::APInt::getAllOnes(width);
+        reg.MayUseEntryMask = llvm::APInt(width, 0);
+      }
+      const NativeRegisterDemandRegisterFacts *demandReg = nullptr;
+      if (demandIt != byName.end()) {
+        auto regIt = demandIt->second->Registers.find(unit.Name);
+        if (regIt != demandIt->second->Registers.end()) {
+          demandReg = &regIt->second;
+        }
+      }
+      llvm::APInt entry = llvm::APInt(width, 0);
+      llvm::APInt live = llvm::APInt(width, 0);
+      if (demandReg != nullptr) {
+        entry = normalize(demandReg->EntryDemanded, width);
+        live = normalize(demandReg->LiveOut, width);
+      }
+      llvm::APInt defined = normalize(reg.MayBeDefinedMask, width);
+      llvm::APInt mayEntry = normalize(reg.MayBeEntryMask, width);
+      llvm::APInt useEntry = normalize(reg.MayUseEntryMask, width);
+      (void)useEntry;
+      reg.MayUseEntryMask = entry;
+      reg.MayUseEntry = !entry.isZero();
+      reg.LiveOutMask = live;
+      reg.LiveOut = !live.isZero();
+      reg.ReturnEntryMask = entry & mayEntry & defined;
+    }
+  }
+  return facts;
+}
+
+std::map<llvm::Function *, SignatureShape>
+buildDemandSignatureShapes(
+    llvm::Module &module, const NativeRegisterDemandSummary &demand,
+    const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
+    const AbiFacts &abi, bool abiForAllFunctions) {
+  std::map<llvm::Function *, FunctionSummaryFacts> facts =
+      synthesizeDemandFacts(module, demand, units, abi);
+  std::map<llvm::Function *, SignatureShape> shapes;
+  for (llvm::Function &function : module) {
+    if (function.isDeclaration() || function.isIntrinsic() ||
+        function.getName().starts_with("notdec.")) {
+      continue;
+    }
+    AbiConvention own = abiConventionFor(function, abiForAllFunctions);
+    shapes[&function] =
+        shapeForInternalFunction(function, units, facts, abi, own, false);
+  }
+  return shapes;
 }
 
 } // namespace notdec::bin2llvm

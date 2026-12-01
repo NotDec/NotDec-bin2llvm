@@ -13,6 +13,7 @@
 #include "notdec-bin2llvm/intrinsics/NativeRegisterPartialWrite.h"
 #include "notdec-bin2llvm/intrinsics/NativeRegisterValueRange.h"
 #include "notdec-bin2llvm/passes/register/NativeRegisterPreSummaryPeephole.h"
+#include "notdec-bin2llvm/passes/register/NativeRegisterDemandAnalysis.h"
 #include "notdec-bin2llvm/passes/register/NativeRegisterSummary.h"
 #include "notdec-bin2llvm/passes/stack/NativeStackAddress.h"
 #include "notdec-bin2llvm/passes/stack/NativeStackCanaryCleanup.h"
@@ -844,6 +845,21 @@ llvm::Value *buildReturnValue(llvm::IRBuilder<> &builder,
                               const std::vector<llvm::Value *> &values);
 
 bool runPostRewriteInstCombine(llvm::Module &module);
+
+// 由 Phase 2 的需求事实合成 shape 规则消费的 facts，并跑 shapeForInternalFunction。
+// 命令：MayUseEntry := EntryDemanded、LiveOut := demand LiveOut、
+// ReturnEntry := EntryDemanded ∩ MayBeEntry ∩ MayBeDefined。
+std::map<llvm::Function *, FunctionSummaryFacts>
+synthesizeDemandFacts(
+    llvm::Module &module, const NativeRegisterDemandSummary &demand,
+    const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
+    const AbiFacts &abi);
+
+std::map<llvm::Function *, SignatureShape>
+buildDemandSignatureShapes(
+    llvm::Module &module, const NativeRegisterDemandSummary &demand,
+    const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
+    const AbiFacts &abi, bool abiForAllFunctions = false);
 
 void addFunctionSummary(NativeRegisterEliminationSummary &total,
                         const NativeRegisterEliminationFunctionSummary &fn);

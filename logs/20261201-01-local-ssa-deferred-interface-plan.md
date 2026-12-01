@@ -722,3 +722,54 @@ interface-pruning 之前"的旧 pipeline 产物）：
 
 `native_register_demand_test` 增加 shape 断言（callee 的 shape 必须是
 `(RDI) -> RAX`）。
+
+### 6.9 Phase 3 v1：延后接口重建（2026-12-01 第四轮）
+
+新 pass `NativeRegisterInterfaceRewrite` + stage `register-interface-rewrite`
+（`--list-stages` 可见）。它自己跑一遍 Phase 2 只读分析，然后：
+
+1. `buildDemandSignatureShapes` 用需求事实按现有 shape 规则推出接口；
+2. 内部函数换 `Function` 对象、搬函数体（`createReplacementFunction` +
+   `splice`）、附 `!notdec.register.params/returns`；
+3. `entry` → 形参切片；`exit` → 返回槽（按 block 收集 exit 值拼装，缺位用
+   覆盖该寄存器的形参，再退寄存器读）；内部调用的 `call_in` → 实参、
+   `call_out` → 调用返回值切片（被调函数没写的 through 位用 pre，写了但没
+   返回槽的位退寄存器读）；
+4. 已知原型的外部函数（`defaultNativeExternalPrototypes` + `--external-prototypes`
+   JSON，非变参、无栈槽）换带类型的声明，调用点按原型传参/取返回值；
+   变参/未知/间接调用保持原寄存器接口：`call_in` 在调用前落寄存器写、
+   `call_out` 在调用后落寄存器读；
+5. 地址被取走的函数、变参函数不改类型（保持原寄存器接口），保证函数指针
+   使用不被破坏；
+6. 收尾：InstCombine+BDCE+InstCombine+SimplifyCFG，删残留边界声明。
+
+**不能跑 GlobalDCE**：库（hexx64）里函数可能全是 internal linkage、只被
+`!notdec.relocation.function_pointer` 等元数据引用，IR 里没有根，GlobalDCE
+会把模块删空（实测 hexx64 输出 0 个函数）。只跑 `StripDeadPrototypes`。
+
+实测（新路径 = instcombine → stack-frame-rewrite → local-register-ssa →
+register-interface-rewrite）：
+
+| 输入 | 函数 | 重写 | 调用重写 | 边界节点残留 | verify |
+|---|---:|---:|---:|---:|---|
+| fortune x86_64 | 17 | 15 | 234 | 0 | OK |
+| fortune i386 | 57 | 44 | 90 | 0 | OK |
+| hexx64 | 6,187 | 5,683 | 31,816 | 0 | OK |
+
+fortune x86_64 的接口和旧 pipeline（停在 interface-pruning 前）逐项一致：
+12 个函数、19 个形参；`main(i32,i64)`、`FUN_3470(i32,i64,i64,i64,i64,i64)->i32`、
+`FUN_3eb0(i64,i32)->i32`、`FUN_27a0(i64,i64)->void` 全部对上。
+已知外部调用已经类型化（`exit(i64 1)`、`malloc(i64 ...)` 等）。
+
+**残留差距**（下一轮）：
+- 变参/未知/间接调用还是寄存器接口：fortune 剩 2,329 条寄存器读、hexx64 剩
+  869,839 条（主要是调用后 clobber 读）。下一步用 `call_in` 证据给未知外部
+  callee 推 shape（变参固定参数 + ABI 输入），把 ABI 输出位的 `call_out` 换成
+  调用返回值。
+- 地址被取走的函数（fortune 的 `FUN_2000`）没改类型，旧 pipeline 会给它
+  `() -> i64`；需要函数指针调用点的签名协商。
+- `interface-pruning` 不能直接接在这个 pass 后面：它看到"形参被 store 回
+  寄存器全局"（外部调用实参物化）会 abort（`live value uses a dropped
+  argument`）。当前需求 shape 本身已经很精确，先不接；后续要么让 pruning
+  理解寄存器写，要么在 shape 阶段做使用闭包裁剪。
+- 还没切默认 pipeline（等外部调用类型化 + pruning 收口）。

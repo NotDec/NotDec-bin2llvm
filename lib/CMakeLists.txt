@@ -27,6 +27,7 @@ add_library(notdec-bin2llvm-core STATIC
   passes/register/NativeLocalRegisterSSA.cpp
   passes/register/NativeRegisterDemandAnalysis.cpp
   passes/register/NativeRegisterBoundaryMaterialize.cpp
+  passes/register/NativeRegisterInterfaceRewrite.cpp
   passes/register/NativeRegisterElimination.cpp
   passes/register/NativeRegisterFinalCleanup.cpp
   passes/register/NativeRegisterPostRewritePeephole.cpp

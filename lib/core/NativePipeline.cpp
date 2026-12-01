@@ -7,6 +7,7 @@
 #include "notdec-bin2llvm/passes/register/NativeLocalRegisterSSA.h"
 #include "notdec-bin2llvm/passes/register/NativeRegisterBoundaryMaterialize.h"
 #include "notdec-bin2llvm/passes/register/NativeRegisterDemandAnalysis.h"
+#include "notdec-bin2llvm/passes/register/NativeRegisterInterfaceRewrite.h"
 #include "notdec-bin2llvm/passes/register/NativeRegisterFinalCleanup.h"
 #include "notdec-bin2llvm/passes/register/NativeInterfacePruning.h"
 #include "notdec-bin2llvm/passes/register/NativeRegisterPostRewritePeephole.h"
@@ -377,6 +378,25 @@ bool runRegisterDemandAnalysisStage(const NativeStageConfig &Stage,
   return true;
 }
 
+bool runRegisterInterfaceRewriteStage(const NativeStageConfig &Stage,
+                                       NativePipelineContext &Context,
+                                       StringRef Path, std::string &Error) {
+  (void)Path;
+  (void)Error;
+  const NativeRegisterInterfaceRewriteConfig &Config =
+      Stage.RegisterInterfaceRewrite;
+  NativeRegisterInterfaceRewriteOptions Options;
+  Options.PrintSummary = Config.PrintSummary;
+  Options.Sound = Config.Sound;
+  Options.DryRun = Config.DryRun;
+  Options.ExternalPrototypesJsonPath = Config.ExternalPrototypesJsonPath;
+  for (const std::string &Register : Config.IgnoredRegisters) {
+    Options.IgnoredRegisters.insert(Register);
+  }
+  runNativeRegisterInterfaceRewrite(Context.Module, Options);
+  return true;
+}
+
 bool runRegisterEliminationStage(const NativeStageConfig &Stage,
                                  NativePipelineContext &Context, StringRef Path,
                                  std::string &Error) {
@@ -677,6 +697,8 @@ bool runNativeStage(const NativeStageConfig &Stage,
     return runBoundaryMaterializeStage(Stage, Context, Path, Error);
   case NativeStageKind::RegisterDemandAnalysis:
     return runRegisterDemandAnalysisStage(Stage, Context, Path, Error);
+  case NativeStageKind::RegisterInterfaceRewrite:
+    return runRegisterInterfaceRewriteStage(Stage, Context, Path, Error);
   case NativeStageKind::RegisterElimination:
     return runRegisterEliminationStage(Stage, Context, Path, Error);
   case NativeStageKind::InterfacePruning:
