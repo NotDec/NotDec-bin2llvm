@@ -33,13 +33,25 @@ std::optional<uint32_t> parseWidth(llvm::StringRef text) {
   return width;
 }
 
-// entry / call_out：纯值节点。没有使用者时允许被 DCE 删掉；InstCombine 可以
-// 沿位切片传播（边界本身是不透明的，但它的使用者是标准位运算）。
+// entry：纯值节点。没有使用者时允许被 DCE 删掉；InstCombine 可以沿位切片
+// 传播（边界本身是不透明的，但它的使用者是标准位运算）。
 void markPureBoundaryAttributes(llvm::Function &function) {
   function.addFnAttr(llvm::Attribute::NoUnwind);
   function.addFnAttr(llvm::Attribute::WillReturn);
   function.addFnAttr(llvm::Attribute::NoSync);
   function.setMemoryEffects(llvm::MemoryEffects::none());
+}
+
+// call_out：读"调用后的寄存器状态"。它不是纯值：标成 readnone 会让
+// InstCombine/EarlyCSE 把同一 pre 的两条 call_out 合并、或把它上提到调用前。
+// 用 inaccessiblemem(read) 当屏障（call_in 是 inaccessiblemem(readwrite)），
+// 同时保留 nounwind+willreturn，没有使用者时仍可被 DCE。
+void markCallStateReadAttributes(llvm::Function &function) {
+  function.addFnAttr(llvm::Attribute::NoUnwind);
+  function.addFnAttr(llvm::Attribute::WillReturn);
+  function.addFnAttr(llvm::Attribute::NoSync);
+  function.setMemoryEffects(
+      llvm::MemoryEffects::inaccessibleMemOnly(llvm::ModRefInfo::Ref));
 }
 
 // call_in / exit：锚点。只和同类锚点排序（inaccessiblemem），不阻挡普通
@@ -124,11 +136,17 @@ llvm::Function *getOrInsertNativeRegisterBoundary(
   llvm::FunctionCallee callee = module.getOrInsertFunction(
       nativeRegisterBoundaryName(kind, bitWidth), functionType);
   auto *function = llvm::cast<llvm::Function>(callee.getCallee());
-  if (kind == NativeRegisterBoundaryKind::Entry ||
-      kind == NativeRegisterBoundaryKind::CallOut) {
+  switch (kind) {
+  case NativeRegisterBoundaryKind::Entry:
     markPureBoundaryAttributes(*function);
-  } else {
+    break;
+  case NativeRegisterBoundaryKind::CallOut:
+    markCallStateReadAttributes(*function);
+    break;
+  case NativeRegisterBoundaryKind::CallIn:
+  case NativeRegisterBoundaryKind::Exit:
     markAnchorBoundaryAttributes(*function);
+    break;
   }
   return function;
 }

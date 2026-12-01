@@ -923,3 +923,75 @@ LiveIn/返回值使用闭包裁形参，而不是在 IR 上裁剪），然后更
    且该栈槽的 load 只再写回同一寄存器（或根本没人读），整条链删掉。
 两条都能把 fortune 的 99 条读压下去；优先 1（架构上把"观察点"定义对，而不是
 事后擦屁股）。
+
+### 6.15 外部复核（/tmp/bugs.md）的核查与修复（2026-12-01 第七轮，暂停交接点）
+
+外部复核列出的问题逐条核实后的结论：**基本都成立**，其中 Bug 1/2/3/4/5/6
+都在代码里确认并修掉；少数建议（复用 `inferExternalCallShapes`、使用闭包
+播种）同意但还没做。
+
+已修：
+1. **入口/实参/返回的位段一律改成区间求交**（`assembleRange`）：窄形参
+   （main 的 `i32 %RDI.arg`）以前因为入口节点是整宽 64 位而完全接不上
+   （0 个使用点、入口退化成 `load @RDI`），现在是 `%RDI.arg` 87 个使用点；
+   比槽宽的 call_in/exit、非零偏移子段、跨段读取也一起修好。
+2. **through 位按掩码复用 pre**：不再只认从 bit 0 连续的段；
+   `and pre, throughMask` 整段并进返回值/调用后值。
+3. **`partial_read` 从 readnone 改成 `argMemOnly(Ref)`**：readnone 会让
+   InstCombine/EarlyCSE 跨 store/调用 CSE 或上提寄存器读。
+4. **`call_out` 从 readnone 改成 `inaccessibleMemOnly(Ref)`**：它是"调用后
+   寄存器状态"的读，必须和 call_in/真实调用构成排序屏障，否则会被 CSE/移动。
+5. **ReturnEntry 闭合**：入口被观察位的允许集合改为
+   `MayUseEntry | (LiveOut ∩ MayBeEntry ∩ MayBeDefined)`，`addLiveOut` 增量
+   回喂入口；`ReturnEntryMask` 公式改成 `LiveOut ∩ MayBeEntry ∩ MayBeDefined`
+   （原来写成了 EntryDemanded ∩ …）。
+6. **未知外部实参推断的证据分类**：只沿 cast/freeze/phi/select/常量位运算
+   传递"来自入口"；load/GEP/算术/调用返回值都算本地定义。另修了
+   `addUnitRanges` 的 `return`→`continue`（低位段没读会连带丢高位段的实参
+   通道），以及 `isInternalArgumentChannel` 不跳过普通指令（和
+   `callInsBefore` 同步）。
+7. **已知原型的外部 callee 也补返回槽**：`getopt` 这类原型只有参数没有返回
+   类型，用调用点 RAX/XMM0 的 call_out 证据补 `i64` 返回，避免整片调用后
+   寄存器读。
+8. 小坑：`seedCarrierFirst` 跳过 >64 位向量（sound 模式不再为 ZMM 播种）、
+   重复注册 loop analysis、形参 fallback 误计 `FallbackRegisterReads`
+   （重构后自然消失）。
+
+新增前置规整（`NativeLocalRegisterSSA` 的 `RunPreNormalization`）：栈 canary
+清理、寄存器指针 PHI load 规整、x87 窗口规整。变参序言恢复
+（`runNativeVarArgRewrite` + 立即把函数重类型化成变参）也接上了，但**默认
+关闭**（`EnableVarArgRecovery=false`）：打开后 hexx64 在 ~120s 处堆损坏
+（`corrupted size vs. prev_size`），尚未定位；关闭时 hexx64 全流程 verify
+通过。
+
+**当前指标**（新默认路径）：
+
+| 输入 | 函数 | 形参 | 寄存器读 | 寄存器写 | verify |
+|---|---:|---:|---:|---:|---|
+| fortune x86_64 | 13 | 18 | **31**（99→31） | 1 | OK |
+| fortune i386 | 30 | 23 | **45**（83→45） | 11 | OK |
+| hexx64（快照 000 起跑，118s） | 6,390 | — | 227,519 | 11,336 | OK |
+
+hexx64 的读里 119k 是整寄存器 `load`、101k 是 gap_read，几乎全是
+**ZMM0-7**：局部 SSA/接口重建还没有把 x87/SSE 窗口读成"被观察位"再决定
+是否落读（旧 pipeline 靠 summary 的 x87 规则 + canonicalize 收掉）。这是
+下一阶段最大的单点。
+
+**遗留问题清单（交接）**：
+- hexx64 的 ZMM 窗口读（227k 读的主体）：要么在局部 SSA 把 x87/SSE 窗口
+  访问按窗口规则 SSA 化，要么在 Phase 2 对窗口读做"被观察位"过滤；需要先
+  读 `logs/20260919-01-native-vararg-recovery-plan.md` 和
+  `NativeX87Window` 相关代码。
+- `EnableVarArgRecovery` 打开后的 hexx64 堆损坏：怀疑在
+  `retypeVarArgFunctions`（替换 Function + 改调用点）或 vararg 改写与
+  function-pointer-promotion 的交互；先跑单 stage 快照复现。
+- `interface-pruning` 现在在新 IR 上 0 unused params、可安全运行，但默认
+  路径没接（测量为无收益）；旧 fixture 路径仍用它。
+- 复用 `inferExternalCallShapes`（复核建议 3）：新路径手写的 arity/返回推断
+  在 hexx64 C++ 上仍偏保守，旧代码里的证据规则更全。
+- 使用闭包播种（复核建议 4）：把"未逃逸帧槽 store 不直接当观察点"做进
+  Phase 2，替代事后 `eraseDeadNativeFrameSaves`。
+- 术语：新代码里的 `seed` / 中文"需求"要按 `Terms.md` 改成
+  `initialize...` / "被观察位"。
+- fortune 的 fixture 回归仍跑旧 `register-elimination` 路径（0 残留门槛）；
+  新路径目前 31/45 读，等 ZMM/x87 收口后再切 fixture。

@@ -464,7 +464,9 @@ private:
       return;
     }
     for (auto &[global, unit] : Units) {
-      if (Ignored.count(unit.Name) != 0 || isSegmentBaseUnit(unit.Name)) {
+      if (Ignored.count(unit.Name) != 0 || isSegmentBaseUnit(unit.Name) ||
+          Widths[global] > 64) {
+        // sound 模式不为 ZMM 这类宽向量初始化 carrier（否则 hexx64 会爆）。
         continue;
       }
       auto regIt = factsIt->second.Registers.find(unit.Name);
@@ -557,6 +559,17 @@ private:
     if (!uncovered.isZero()) {
       BoundaryRead[function][global] |= uncovered;
     }
+    // 返回槽里"可能还是入口值"的位要反向喂回入口（ReturnEntry 闭合）：
+    // LiveOut ∩ MayBeEntry ∩ MayBeDefined 的增量就是需要形参承载的位。
+    if (const SummaryRegisterFact *fact = factFor(function, global)) {
+      llvm::APInt canBeEntry =
+          normalize(fact->MayBeEntryMask, width) &
+          normalize(fact->MayBeDefinedMask, width);
+      llvm::APInt returnEntry = stored & canBeEntry;
+      if (!returnEntry.isZero()) {
+        addEntryDemanded(function, global, returnEntry);
+      }
+    }
   }
 
   void addEntryDemanded(llvm::Function *function, llvm::GlobalVariable *global,
@@ -566,14 +579,23 @@ private:
     if (wanted.isZero()) {
       return;
     }
-    // 需求是"实际读"的子集：MayUseEntry 是前向 effect 分析在原 IR 上算出来的
-    // 入口读集合，它把 callee-saved 的保存/恢复（存到栈槽再读回）识别成存储
-    // 值、不算语义读。局部 SSA 把保存写变回普通 store 后，这些位会重新看起来
-    // 像"被观察"，必须用 MayUseEntry 过滤掉，否则接口里会凭空多出
-    // RBX/RBP/R12-R15 形参。
+    // 入口被观察位的允许集合 = "入口值作为数据被读" ∪ "返回槽里可能还是入口
+    // 值的双向位"。
+    // - MayUseEntry 是前向 effect 分析在原 IR 上算出来的入口读集合，它把
+    //   callee-saved 的保存/恢复（存到栈槽再读回）识别成存储值、不算语义读；
+    //   局部 SSA 把保存写变回普通 store 后这些位会重新看起来像"被观察"，必须
+    //   过滤掉，否则接口里凭空多出 RBX/RBP/R12-R15 形参。
+    // - 但"一条分支写了 RAX、另一条没写"时，未写路径的入口值会经 exit phi
+    //   回流到入口：这些位 MayUseEntry=0 却必须由形参承载（ReturnEntry）。
     const SummaryRegisterFact *fact = factFor(function, global);
     if (fact != nullptr) {
-      wanted &= normalize(fact->MayUseEntryMask, width);
+      llvm::APInt allowed = normalize(fact->MayUseEntryMask, width);
+      llvm::APInt live = normalize(liveMask(function, global), width);
+      llvm::APInt canBeEntry =
+          normalize(fact->MayBeEntryMask, width) &
+          normalize(fact->MayBeDefinedMask, width);
+      allowed |= live & canBeEntry;
+      wanted &= allowed;
       if (wanted.isZero()) {
         return;
       }
@@ -1182,7 +1204,7 @@ synthesizeDemandFacts(
       reg.MayUseEntry = !entry.isZero();
       reg.LiveOutMask = live;
       reg.LiveOut = !live.isZero();
-      reg.ReturnEntryMask = entry & mayEntry & defined;
+      reg.ReturnEntryMask = live & mayEntry & defined;
     }
   }
   return facts;

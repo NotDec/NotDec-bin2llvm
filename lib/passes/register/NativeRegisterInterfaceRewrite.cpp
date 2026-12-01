@@ -33,6 +33,162 @@ namespace notdec::bin2llvm {
 
 namespace {
 
+namespace {
+
+// 计算"alloca 指针 + 常量偏移"的字节偏移；解析不出来返回 false。
+bool constantAllocaOffset(llvm::Value *pointer, const llvm::AllocaInst *alloca,
+                          int64_t &offset) {
+  offset = 0;
+  llvm::Value *current = pointer;
+  for (unsigned depth = 0; depth < 16; ++depth) {
+    if (current == alloca) {
+      return true;
+    }
+    if (auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(current)) {
+      if (gep->getPointerOperandType() !=
+          llvm::PointerType::get(alloca->getContext(), 0)) {
+        return false;
+      }
+      llvm::APInt accumulated(alloca->getModule()
+                                  ->getDataLayout()
+                                  .getIndexTypeSizeInBits(gep->getType()),
+                              0);
+      llvm::APInt variable;
+      if (!gep->accumulateConstantOffset(alloca->getModule()->getDataLayout(),
+                                         accumulated)) {
+        return false;
+      }
+      offset += static_cast<int64_t>(accumulated.getSExtValue());
+      current = gep->getPointerOperand();
+      continue;
+    }
+    if (auto *cast = llvm::dyn_cast<llvm::BitCastInst>(current)) {
+      current = cast->getOperand(0);
+      continue;
+    }
+    if (auto *cast = llvm::dyn_cast<llvm::AddrSpaceCastInst>(current)) {
+      current = cast->getOperand(0);
+      continue;
+    }
+    return false;
+  }
+  return false;
+}
+
+// native frame 的死保存消除：入口寄存器只被保存进帧槽、而该槽从来没有被读过
+// 时，这条 store（和它的入口读）没有任何语义。
+uint64_t eraseDeadNativeFrameSaves(llvm::Module &module) {
+  uint64_t erased = 0;
+  for (llvm::Function &function : module) {
+    if (function.isDeclaration()) {
+      continue;
+    }
+    std::vector<llvm::AllocaInst *> frames;
+    for (llvm::Instruction &inst : llvm::instructions(function)) {
+      auto *alloca = llvm::dyn_cast<llvm::AllocaInst>(&inst);
+      if (alloca == nullptr) {
+        continue;
+      }
+      for (llvm::User *user : alloca->users()) {
+        auto *call = llvm::dyn_cast<llvm::CallInst>(user);
+        if (call != nullptr && call->getCalledFunction() != nullptr &&
+            call->getCalledFunction()->getName() ==
+                "notdec.register.native_frame.keep") {
+          frames.push_back(alloca);
+          break;
+        }
+      }
+    }
+    for (llvm::AllocaInst *frame : frames) {
+      // 收集该帧的所有指针使用；只有常量偏移的 load/store/GEP 才可分析。
+      std::vector<std::pair<int64_t, uint64_t>> loadRanges;
+      std::vector<std::pair<llvm::StoreInst *, std::pair<int64_t, uint64_t>>>
+          stores;
+      bool escaped = false;
+      std::vector<llvm::Value *> worklist(frame->users().begin(),
+                                          frame->users().end());
+      std::set<llvm::Value *> seen;
+      while (!worklist.empty() && !escaped) {
+        llvm::Value *user = worklist.back();
+        worklist.pop_back();
+        if (!seen.insert(user).second) {
+          continue;
+        }
+        if (auto *cast = llvm::dyn_cast<llvm::BitCastInst>(user)) {
+          worklist.insert(worklist.end(), cast->users().begin(),
+                          cast->users().end());
+          continue;
+        }
+        if (auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(user)) {
+          int64_t offset = 0;
+          if (!constantAllocaOffset(gep, frame, offset)) {
+            escaped = true;
+            break;
+          }
+          worklist.insert(worklist.end(), gep->users().begin(),
+                          gep->users().end());
+          continue;
+        }
+        if (auto *load = llvm::dyn_cast<llvm::LoadInst>(user)) {
+          int64_t offset = 0;
+          if (!constantAllocaOffset(load->getPointerOperand(), frame, offset)) {
+            escaped = true;
+            break;
+          }
+          loadRanges.emplace_back(
+              offset, module.getDataLayout().getTypeStoreSize(
+                          load->getType()).getFixedValue());
+          continue;
+        }
+        if (auto *store = llvm::dyn_cast<llvm::StoreInst>(user)) {
+          int64_t offset = 0;
+          if (!constantAllocaOffset(store->getPointerOperand(), frame,
+                                    offset)) {
+            escaped = true;
+            break;
+          }
+          stores.push_back(
+              {store, {offset, module.getDataLayout()
+                                   .getTypeStoreSize(store->getValueOperand()
+                                                         ->getType())
+                                   .getFixedValue()}});
+          continue;
+        }
+        if (auto *call = llvm::dyn_cast<llvm::CallInst>(user)) {
+          if (call->getCalledFunction() != nullptr &&
+              call->getCalledFunction()->getName() ==
+                  "notdec.register.native_frame.keep") {
+            continue;
+          }
+          escaped = true;
+          break;
+        }
+        escaped = true;
+      }
+      if (escaped) {
+        continue;
+      }
+      for (auto &[store, range] : stores) {
+        bool read = false;
+        for (auto &[loadOffset, loadSize] : loadRanges) {
+          if (range.first < loadOffset + static_cast<int64_t>(loadSize) &&
+              loadOffset < range.first + static_cast<int64_t>(range.second)) {
+            read = true;
+            break;
+          }
+        }
+        if (!read) {
+          store->eraseFromParent();
+          ++erased;
+        }
+      }
+    }
+  }
+  return erased;
+}
+
+} // namespace
+
 void runInterfaceSimplification(llvm::Module &module) {
   llvm::LoopAnalysisManager loopAnalysis;
   llvm::FunctionAnalysisManager functionAnalysis;
@@ -42,7 +198,6 @@ void runInterfaceSimplification(llvm::Module &module) {
   builder.registerModuleAnalyses(moduleAnalysis);
   builder.registerCGSCCAnalyses(cgsccAnalysis);
   builder.registerFunctionAnalyses(functionAnalysis);
-  builder.registerLoopAnalyses(loopAnalysis);
   builder.registerLoopAnalyses(loopAnalysis);
   builder.crossRegisterProxies(loopAnalysis, functionAnalysis, cgsccAnalysis,
                                moduleAnalysis);
@@ -80,6 +235,9 @@ public:
 
   NativeRegisterInterfaceRewriteSummary run() {
     Summary = {};
+    // 边界 IR 上先清掉"只保存进 native frame、槽从未被读"的死保存：这些
+    // store 会把入口值误当成被观察，需求分析和接口都会多出形参。
+    eraseDeadNativeFrameSaves(Module);
     gatherDemandAndShapes();
     if (Options.DryRun) {
       reportShapes();
@@ -201,36 +359,58 @@ private:
   }
 
   // 调用点证据分类：值是不是"本函数内定义"的（旧 summary 的 LocalDefinition）。
-  // 入口值/形参（Entry/Argument）和调用后残留（CallOut）都不是实参证据；常量、
-  // alloca/栈槽、调用返回值属于本地定义。phi 混合时按非本地处理。
+  // 只有"原寄存器未改动的透传"才不是本地定义：Entry 边界、形参、CallOut
+  // 残留，以及只经 trunc/zext/bitcast 等位型转换/常量掩码传递的它们。
+  // load/GEP/算术/调用返回值都是本函数内新算出来的实参值。
   bool valueIsLocalDefinition(llvm::Value *value,
                               std::set<llvm::Value *> &seen) const {
     if (value == nullptr || !seen.insert(value).second) {
       return true;
     }
-    if (llvm::isa<llvm::Constant>(value)) {
+    if (llvm::isa<llvm::Constant>(value) || llvm::isa<llvm::GlobalValue>(value)) {
       return true;
     }
     if (llvm::isa<llvm::Argument>(value)) {
       return false;
     }
     if (auto *call = llvm::dyn_cast<llvm::CallBase>(value)) {
-      std::optional<NativeRegisterBoundaryInfo> info =
-          parseNativeRegisterBoundary(*call);
-      if (info) {
+      if (parseNativeRegisterBoundary(*call).has_value()) {
         return false;
       }
-      return true; // 调用返回值：本函数内定义的实参值
-    }
-    auto *user = llvm::dyn_cast<llvm::User>(value);
-    if (user == nullptr) {
       return true;
     }
-    for (llvm::Value *operand : user->operands()) {
-      if (!valueIsLocalDefinition(operand, seen)) {
-        return false;
-      }
+    if (auto *cast = llvm::dyn_cast<llvm::CastInst>(value)) {
+      return valueIsLocalDefinition(cast->getOperand(0), seen);
     }
+    if (auto *freeze = llvm::dyn_cast<llvm::FreezeInst>(value)) {
+      return valueIsLocalDefinition(freeze->getOperand(0), seen);
+    }
+    if (auto *phi = llvm::dyn_cast<llvm::PHINode>(value)) {
+      for (llvm::Value *incoming : phi->incoming_values()) {
+        if (!valueIsLocalDefinition(incoming, seen)) {
+          return false;
+        }
+      }
+      return true;
+    }
+    if (auto *select = llvm::dyn_cast<llvm::SelectInst>(value)) {
+      return valueIsLocalDefinition(select->getTrueValue(), seen) &&
+             valueIsLocalDefinition(select->getFalseValue(), seen);
+    }
+    if (auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(value)) {
+      // 常量的位运算（掩码/移位/异或）不改变"来自入口"这个事实；非常量
+      // 参与时按混合处理（保守当非本地证据）。
+      bool constantOperand = llvm::isa<llvm::Constant>(binary->getOperand(0)) ||
+                             llvm::isa<llvm::Constant>(binary->getOperand(1));
+      if (constantOperand) {
+        llvm::Value *other = llvm::isa<llvm::Constant>(binary->getOperand(0))
+                                 ? binary->getOperand(1)
+                                 : binary->getOperand(0);
+        return valueIsLocalDefinition(other, seen);
+      }
+      return true;
+    }
+    // load / GEP / 其它指令：本函数内定义的实参值。
     return true;
   }
 
@@ -252,7 +432,6 @@ private:
         }
         llvm::Function *callee = call->getCalledFunction();
         if (callee == nullptr || !callee->isDeclaration() ||
-            ExternalShapes.count(callee) != 0 ||
             callee->getName().starts_with("notdec.") || callee->isIntrinsic()) {
           continue;
         }
@@ -308,8 +487,51 @@ private:
         }
       }
     }
+    auto appendReturnSlots = [&](SignatureShape &shape,
+                                 const UnknownExternalEvidence &site) {
+      if (site.ReadsIntegerReturn && shape.Returns.empty() &&
+          !Abi.IntegerOutputsInOrder.empty()) {
+        const AbiFacts::RegisterSlot &abiSlot = Abi.IntegerOutputsInOrder.front();
+        if (llvm::GlobalVariable *global =
+                unitForGlobalName(abiSlot.UnitName)) {
+          NativeSignatureSlot slot;
+          slot.Kind = NativeSignatureSlotKind::IntegerRegister;
+          slot.Unit = &Units.at(global);
+          slot.OffsetBits = abiSlot.OffsetBits;
+          slot.SizeBits = AbiSlotSizeBits(abiSlot, Widths[global]);
+          slot.LlvmType =
+              llvm::IntegerType::get(Module.getContext(), slot.SizeBits);
+          shape.Returns.push_back(slot);
+        }
+      }
+      bool hasFloatReturn = llvm::any_of(
+          shape.Returns, [](const NativeSignatureSlot &slot) {
+            return slot.Kind == NativeSignatureSlotKind::FloatRegister;
+          });
+      if (site.ReadsFloatReturn && !hasFloatReturn &&
+          !Abi.FloatOutputsInOrder.empty()) {
+        const AbiFacts::RegisterSlot &abiSlot = Abi.FloatOutputsInOrder.front();
+        if (llvm::GlobalVariable *global =
+                unitForGlobalName(abiSlot.UnitName)) {
+          NativeSignatureSlot slot;
+          slot.Kind = NativeSignatureSlotKind::FloatRegister;
+          slot.Unit = &Units.at(global);
+          slot.OffsetBits = abiSlot.OffsetBits;
+          slot.SizeBits = AbiSlotSizeBits(abiSlot, Widths[global]);
+          slot.LlvmType = llvm::Type::getDoubleTy(Module.getContext());
+          shape.Returns.push_back(slot);
+        }
+      }
+    };
     for (auto &[callee, site] : evidence) {
       if (!site.HasCallsite) {
+        continue;
+      }
+      auto existing = ExternalShapes.find(callee);
+      if (existing != ExternalShapes.end()) {
+        // 已知原型的 shape 常常只有参数没有返回类型：用调用点的 RAX/XMM0
+        // 被观察证据补返回槽（getopt/strtol 这类）。
+        appendReturnSlots(existing->second, site);
         continue;
       }
       SignatureShape shape;
@@ -346,33 +568,7 @@ private:
                             : llvm::Type::getDoubleTy(Module.getContext());
         shape.Params.push_back(slot);
       }
-      if (site.ReadsIntegerReturn && !Abi.IntegerOutputsInOrder.empty()) {
-        const AbiFacts::RegisterSlot &abiSlot = Abi.IntegerOutputsInOrder.front();
-        llvm::GlobalVariable *global = unitForGlobalName(abiSlot.UnitName);
-        if (global != nullptr) {
-          NativeSignatureSlot slot;
-          slot.Kind = NativeSignatureSlotKind::IntegerRegister;
-          slot.Unit = &Units.at(global);
-          slot.OffsetBits = abiSlot.OffsetBits;
-          slot.SizeBits = AbiSlotSizeBits(abiSlot, Widths[global]);
-          slot.LlvmType =
-              llvm::IntegerType::get(Module.getContext(), slot.SizeBits);
-          shape.Returns.push_back(slot);
-        }
-      }
-      if (site.ReadsFloatReturn && !Abi.FloatOutputsInOrder.empty()) {
-        const AbiFacts::RegisterSlot &abiSlot = Abi.FloatOutputsInOrder.front();
-        llvm::GlobalVariable *global = unitForGlobalName(abiSlot.UnitName);
-        if (global != nullptr) {
-          NativeSignatureSlot slot;
-          slot.Kind = NativeSignatureSlotKind::FloatRegister;
-          slot.Unit = &Units.at(global);
-          slot.OffsetBits = abiSlot.OffsetBits;
-          slot.SizeBits = AbiSlotSizeBits(abiSlot, Widths[global]);
-          slot.LlvmType = llvm::Type::getDoubleTy(Module.getContext());
-          shape.Returns.push_back(slot);
-        }
-      }
+      appendReturnSlots(shape, site);
       if (shape.Params.empty() && shape.Returns.empty()) {
         continue;
       }
@@ -445,13 +641,10 @@ private:
         function.getName().starts_with("notdec.")) {
       return true;
     }
-    // 变参函数的固定参数/变参尾的处理还没接进来，先保持原寄存器接口。
-    // 地址被取走的函数仍然可以改类型：LLVM 是不透明指针，函数地址的
-    // ptrtoint/store 不受签名影响；间接调用点本来就按寄存器接口原样保留
-    // （见 rewriteBodies 的 call_in/call_out 物化）。
-    if (isNativeVarArgFunction(function)) {
-      return true;
-    }
+    // 变参函数也照常重建：shapeForInternalFunction 会给出 VarArg=true 和
+    // 固定参数，调用点按 VarArg 把剩余的 call_in 证据作为 ... 实参传下去。
+    // （不重建的话 NativeVarArgRewrite 插入的 llvm.va_start 会落在非变参
+    // 函数里，模块直接 verify 失败。）
     return false;
   }
 
@@ -685,6 +878,122 @@ private:
     return result;
   }
 
+  struct BitSource {
+    llvm::Value *Bits = nullptr;
+    uint64_t Begin = 0;
+    unsigned Width = 0;
+  };
+
+  // 在寄存器坐标 [begin, begin+width) 上按优先级拼一个值：每个 source 覆盖
+  // 自己的位段（已被前面 source 覆盖的位跳过），剩下的位段按需落寄存器读。
+  // 这样窄形参/窄返回槽、跨段的 call_in/exit、非零偏移子段都能正确取位。
+  llvm::Value *assembleRange(
+      llvm::IRBuilder<> &builder, llvm::GlobalVariable *global, uint64_t begin,
+      unsigned width, llvm::ArrayRef<BitSource> sources, bool readGaps,
+      llvm::Twine name) {
+    llvm::Type *bitsType = llvm::IntegerType::get(Module.getContext(), width);
+    llvm::APInt remaining = llvm::APInt::getAllOnes(width);
+    std::vector<std::tuple<llvm::Value *, unsigned, unsigned>> parts;
+    for (const BitSource &source : sources) {
+      if (source.Bits == nullptr || remaining.isZero()) {
+        continue;
+      }
+      uint64_t sourceEnd = source.Begin + source.Width;
+      uint64_t low = std::max(begin, source.Begin);
+      uint64_t high = std::min(begin + width, sourceEnd);
+      if (low >= high) {
+        continue;
+      }
+      llvm::APInt overlap =
+          llvm::APInt::getLowBitsSet(width, high - low).shl(low - begin);
+      llvm::APInt take = overlap & remaining;
+      if (take.isZero()) {
+        continue;
+      }
+      llvm::Value *bits = bitsOf(builder, source.Bits, source.Width);
+      if (bits == nullptr) {
+        continue;
+      }
+      unsigned cursor = 0;
+      while (cursor < width) {
+        if (!take[cursor]) {
+          ++cursor;
+          continue;
+        }
+        unsigned end = cursor;
+        while (end < width && take[end]) {
+          ++end;
+        }
+        llvm::Value *piece = extractBits(
+            builder, bits, (begin + cursor) - source.Begin, end - cursor,
+            name + ".piece");
+        if (piece != nullptr) {
+          parts.emplace_back(piece, cursor, end - cursor);
+          remaining.clearBits(cursor, end);
+        }
+        cursor = end;
+      }
+    }
+    if (readGaps && !remaining.isZero()) {
+      unsigned cursor = 0;
+      while (cursor < width) {
+        if (!remaining[cursor]) {
+          ++cursor;
+          continue;
+        }
+        unsigned end = cursor;
+        while (end < width && remaining[end]) {
+          ++end;
+        }
+        llvm::Value *read =
+            registerRead(builder, global, begin + cursor, end - cursor,
+                         (name + ".gap_read").str());
+        if (read != nullptr) {
+          parts.emplace_back(read, cursor, end - cursor);
+        }
+        remaining.clearBits(cursor, end);
+        cursor = end;
+      }
+    }
+    return assembleBits(builder, parts, width, nullptr, name, nullptr);
+  }
+
+  // 形参槽 -> 位来源（bit 0 对应 slot.OffsetBits）。
+  std::vector<BitSource> paramSources(llvm::Function &function,
+                                      const SignatureShape &shape,
+                                      llvm::GlobalVariable *global,
+                                      llvm::IRBuilder<> &builder) {
+    std::vector<BitSource> sources;
+    for (unsigned index = 0; index < shape.Params.size(); ++index) {
+      const NativeSignatureSlot &slot = shape.Params[index];
+      if (slot.Unit == nullptr || slot.Unit->Global != global ||
+          index >= function.arg_size()) {
+        continue;
+      }
+      auto argIt = function.arg_begin();
+      std::advance(argIt, index);
+      llvm::Value *bits = bitsOf(builder, &*argIt, slot.SizeBits);
+      if (bits == nullptr) {
+        continue;
+      }
+      sources.push_back(BitSource{bits, slot.OffsetBits, slot.SizeBits});
+    }
+    return sources;
+  }
+
+  // entry 节点可能比形参槽宽（入口节点对 GPR 常常是整宽 64 位，而形参被
+  // 观察位收窄成 i32/i16/i8）：按区间求交取形参覆盖的位，其余位落寄存器读。
+  llvm::Value *buildEntryValue(llvm::Function &function,
+                               const SignatureShape &shape,
+                               const NativeRegisterBoundaryInfo &info,
+                               llvm::IRBuilder<> &builder) {
+    std::vector<BitSource> sources =
+        paramSources(function, shape, info.Global, builder);
+    return assembleRange(builder, info.Global, info.BitOffset, info.BitWidth,
+                         sources, /*readGaps=*/true,
+                         unitName(info.Global) + ".entry");
+  }
+
   llvm::Value *registerRead(llvm::IRBuilder<> &builder,
                             llvm::GlobalVariable *global, uint64_t bitOffset,
                             unsigned width, llvm::StringRef name) {
@@ -808,46 +1117,30 @@ private:
     return result;
   }
 
-  // 从一批 call_in 里拼出某个槽的调用前值。
+  // 从一批 call_in 里拼出某个槽的调用前值。call_in 可能比槽宽（整寄存器
+  // 证据 + 窄形参）或只覆盖槽的一部分：按区间求交取位段，缺的位落寄存器读。
   llvm::Value *buildArgForSlot(llvm::IRBuilder<> &builder,
                                llvm::ArrayRef<llvm::CallInst *> callIns,
                                const NativeSignatureSlot &slot) {
     if (slot.Unit == nullptr) {
       return nullptr;
     }
-    unsigned fullWidth = Widths[slot.Unit->Global];
-    std::vector<std::tuple<llvm::Value *, unsigned, unsigned>> parts;
+    std::vector<BitSource> sources;
     for (llvm::CallInst *node : callIns) {
       std::optional<NativeRegisterBoundaryInfo> info =
           parseNativeRegisterBoundary(*node);
       if (!info || info->Global != slot.Unit->Global) {
         continue;
       }
-      uint64_t nodeEnd = info->BitOffset + info->BitWidth;
-      uint64_t slotEnd = slot.OffsetBits + slot.SizeBits;
-      if (info->BitOffset < slot.OffsetBits || nodeEnd > slotEnd) {
-        continue;
-      }
-      llvm::Value *bitsValue = bitsOf(builder, info->Value, info->BitWidth);
-      llvm::Value *extracted = extractBits(
-          builder, bitsValue, info->BitOffset - slot.OffsetBits,
-          info->BitWidth, slot.Unit->Name + ".arg_part");
-      if (extracted != nullptr) {
-        parts.emplace_back(extracted, info->BitOffset - slot.OffsetBits,
-                           info->BitWidth);
-      }
+      sources.push_back(BitSource{info->Value, info->BitOffset, info->BitWidth});
     }
-    if (parts.empty()) {
-      llvm::Value *read = registerRead(builder, slot.Unit->Global,
-                                       slot.OffsetBits, slot.SizeBits,
-                                       slot.Unit->Name + ".arg_read");
+    if (sources.empty()) {
       ++Summary.MissingArgs;
-      return bitsToSlot(builder, read, slot);
     }
     llvm::Value *assembled =
-        assembleBits(builder, parts, slot.SizeBits, nullptr,
-                     slot.Unit->Name + ".arg_bits", nullptr);
-    (void)fullWidth;
+        assembleRange(builder, slot.Unit->Global, slot.OffsetBits,
+                      slot.SizeBits, sources, /*readGaps=*/true,
+                      slot.Unit->Name + ".arg");
     return bitsToSlot(builder, assembled, slot);
   }
 
@@ -1066,33 +1359,25 @@ private:
       }
       // 被调函数没写过的位：沿用 pre。
       llvm::APInt throughMask =
-          llvm::APInt::getLowBitsSet(regWidth, width).shl(offset) &
-          ~defined;
-      llvm::Value *throughValue = nullptr;
-      unsigned throughLocalOffset = 0;
-      unsigned throughWidth = 0;
+          llvm::APInt::getLowBitsSet(regWidth, width).shl(offset) & ~defined;
       if (!throughMask.isZero()) {
+        // 被调函数没写的位直接复用 pre：按掩码 and 后整段并进来（任意掩码
+        // 都行，不要求从 bit 0 连续）。
         llvm::APInt localThrough =
             throughMask.lshr(offset).zextOrTrunc(width);
-        llvm::APInt contiguous = localThrough;
-        // 只有连续前缀能直接当 pre 的子段用；其余位走寄存器读保底。
-        unsigned throughBits = 0;
-        while (throughBits < width && contiguous[throughBits]) {
-          ++throughBits;
-        }
-        if (throughBits != 0) {
-          throughLocalOffset = 0;
-          throughWidth = throughBits;
-          throughValue = extractBits(builder, info->Value, throughLocalOffset,
-                                     throughWidth,
-                                     unitName(info->Global) + ".through");
-        }
-      }
-      if (throughValue != nullptr) {
-        parts.emplace_back(throughValue, throughLocalOffset, throughWidth);
-        for (unsigned bit = throughLocalOffset;
-             bit < throughLocalOffset + throughWidth; ++bit) {
-          coveredBits.insert(bit);
+        llvm::Value *preBits = bitsOf(builder, info->Value, width);
+        if (preBits != nullptr) {
+          llvm::Value *masked = builder.CreateAnd(
+              preBits, llvm::ConstantInt::get(
+                           llvm::IntegerType::get(Module.getContext(), width),
+                           localThrough),
+              unitName(info->Global) + ".through");
+          parts.emplace_back(masked, 0, width);
+          for (unsigned bit = 0; bit < width; ++bit) {
+            if (localThrough[bit]) {
+              coveredBits.insert(bit);
+            }
+          }
         }
       }
       // 保底：无法承载的位（clobber 但没有返回槽）落寄存器读。
@@ -1136,43 +1421,6 @@ private:
       }
     }
     return {};
-  }
-
-  const NativeSignatureSlot *paramCovering(llvm::Function &function,
-                                           const SignatureShape &shape,
-                                           llvm::GlobalVariable *global,
-                                           uint64_t bitOffset,
-                                           unsigned width) const {
-    for (const NativeSignatureSlot &slot : shape.Params) {
-      if (slot.Unit == nullptr || slot.Unit->Global != global) {
-        continue;
-      }
-      if (slot.OffsetBits <= bitOffset &&
-          bitOffset + width <= slot.OffsetBits + slot.SizeBits) {
-        return &slot;
-      }
-    }
-    return nullptr;
-  }
-
-  llvm::Value *paramValue(llvm::Function &function, const SignatureShape &shape,
-                          const NativeSignatureSlot &slot,
-                          llvm::IRBuilder<> &builder, uint64_t bitOffset,
-                          unsigned width) {
-    unsigned index = 0;
-    for (; index < shape.Params.size(); ++index) {
-      if (&shape.Params[index] == &slot) {
-        break;
-      }
-    }
-    if (index >= function.arg_size()) {
-      return nullptr;
-    }
-    auto argIt = function.arg_begin();
-    std::advance(argIt, index);
-    llvm::Value *bits = bitsOf(builder, &*argIt, slot.SizeBits);
-    return extractBits(builder, bits, bitOffset - slot.OffsetBits, width,
-                       slot.Unit->Name + ".param_part");
   }
 
   void rewriteBodies() {
@@ -1226,19 +1474,12 @@ private:
         continue;
       }
       llvm::IRBuilder<> builder(node);
-      llvm::Value *value = nullptr;
-      if (shape != nullptr) {
-        const NativeSignatureSlot *slot = paramCovering(
-            function, *shape, info->Global, info->BitOffset, info->BitWidth);
-        if (slot != nullptr) {
-          value = paramValue(function, *shape, *slot, builder, info->BitOffset,
-                             info->BitWidth);
-        }
-      }
-      if (value == nullptr) {
-        value = registerRead(builder, info->Global, info->BitOffset,
-                             info->BitWidth, unitName(info->Global) + ".entry_read");
-      }
+      llvm::Value *value =
+          shape != nullptr
+              ? buildEntryValue(function, *shape, *info, builder)
+              : registerRead(builder, info->Global, info->BitOffset,
+                             info->BitWidth,
+                             unitName(info->Global) + ".entry_read");
       if (value == nullptr) {
         continue;
       }
@@ -1308,9 +1549,10 @@ private:
       llvm::IRBuilder<> builder(ret);
       std::vector<llvm::Value *> values;
       for (const NativeSignatureSlot &slot : shape->Returns) {
-        std::vector<std::tuple<llvm::Value *, unsigned, unsigned>> parts;
-        std::set<unsigned> covered;
+        std::vector<BitSource> sources;
         if (slot.Unit != nullptr) {
+          // 先 exit（写过的位），再形参（ReturnEntry 双向位）；重叠的位不会
+          // 被重复拼，剩下的位落寄存器读。
           for (llvm::CallInst *node : exits) {
             if (node->getParent() != &block) {
               continue;
@@ -1320,56 +1562,17 @@ private:
             if (!info || info->Global != slot.Unit->Global) {
               continue;
             }
-            if (info->BitOffset < slot.OffsetBits ||
-                info->BitOffset + info->BitWidth >
-                    slot.OffsetBits + slot.SizeBits) {
-              continue;
-            }
-            llvm::Value *bitsValue =
-                bitsOf(builder, info->Value, info->BitWidth);
-            llvm::Value *extracted = extractBits(
-                builder, bitsValue, info->BitOffset - slot.OffsetBits,
-                info->BitWidth, slot.Unit->Name + ".ret_part");
-            if (extracted == nullptr) {
-              continue;
-            }
-            parts.emplace_back(extracted,
-                               static_cast<unsigned>(info->BitOffset -
-                                                     slot.OffsetBits),
-                               info->BitWidth);
-            for (unsigned bit = 0; bit < info->BitWidth; ++bit) {
-              covered.insert(static_cast<unsigned>(info->BitOffset -
-                                                   slot.OffsetBits) + bit);
-            }
+            sources.push_back(
+                BitSource{info->Value, info->BitOffset, info->BitWidth});
+          }
+          for (const BitSource &source :
+               paramSources(function, *shape, slot.Unit->Global, builder)) {
+            sources.push_back(source);
           }
         }
-        llvm::Value *fallback = nullptr;
-        if (slot.Unit != nullptr && covered.size() < slot.SizeBits) {
-          // 没写过的位：优先用覆盖它的形参（ReturnEntry 双向位），否则寄存器读。
-          const NativeSignatureSlot *param = nullptr;
-          for (const NativeSignatureSlot &candidate : shape->Params) {
-            if (candidate.Unit != nullptr &&
-                candidate.Unit->Global == slot.Unit->Global &&
-                candidate.OffsetBits <= slot.OffsetBits &&
-                slot.OffsetBits + slot.SizeBits <=
-                    candidate.OffsetBits + candidate.SizeBits) {
-              param = &candidate;
-              break;
-            }
-          }
-          if (param != nullptr) {
-            fallback = paramValue(function, *shape, *param, builder,
-                                  slot.OffsetBits, slot.SizeBits);
-            ++Summary.FallbackRegisterReads;
-          } else {
-            fallback = registerRead(builder, slot.Unit->Global, slot.OffsetBits,
-                                    slot.SizeBits,
-                                    slot.Unit->Name + ".ret_read");
-          }
-        }
-        llvm::Value *bits =
-            assembleBits(builder, parts, slot.SizeBits, fallback,
-                         slot.Unit->Name + ".ret_bits", nullptr);
+        llvm::Value *bits = assembleRange(
+            builder, slot.Unit->Global, slot.OffsetBits, slot.SizeBits,
+            sources, /*readGaps=*/true, slot.Unit->Name + ".ret_bits");
         llvm::Value *value = bitsToSlot(builder, bits, slot);
         if (value == nullptr) {
           value = llvm::Constant::getNullValue(slotType(slot));
@@ -1432,10 +1635,19 @@ private:
           !function.getName().starts_with("notdec.partial_read.")) {
         continue;
       }
-      function.setMemoryEffects(llvm::MemoryEffects::none());
+      // partial_read 只读它自己的 @REG 参数指向的全局，不能标成 readnone：
+      // 否则 InstCombine/EarlyCSE 会跨 store/外部调用把它 CSE 或上提。
+      // argMemOnly(Ref) 仍然让"没有使用者的读"可以被 DCE 掉。
+      function.setMemoryEffects(
+          llvm::MemoryEffects::argMemOnly(llvm::ModRefInfo::Ref));
       function.addFnAttr(llvm::Attribute::NoUnwind);
       function.addFnAttr(llvm::Attribute::WillReturn);
     }
+    // 死保存可能要到接口重建后的化简才暴露（restore 的 load 先变成死代码，
+    // 保存写才死），所以"清理 -> 化简"迭代两轮。
+    eraseDeadNativeFrameSaves(Module);
+    runInterfaceSimplification(Module);
+    eraseDeadNativeFrameSaves(Module);
     runInterfaceSimplification(Module);
   }
 
@@ -1456,6 +1668,7 @@ private:
   std::map<llvm::Function *, llvm::Function *> NewFunctions;
   NativeRegisterInterfaceRewriteSummary Summary;
 };
+
 
 NativeRegisterInterfaceRewriteSummary runNativeRegisterInterfaceRewrite(
     llvm::Module &module,

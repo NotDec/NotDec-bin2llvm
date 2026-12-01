@@ -1076,7 +1076,9 @@ void FunctionBuilder::emitLocalCallEvidence(llvm::CallBase &call) {
                   .shl(range.BitOffset)
                   .zextOrTrunc(fullWidth);
           if ((mask & rangeMask).isZero()) {
-            return;
+            // 这一段被调函数不读：跳过这一段，不要放弃后面更高位的段
+            // （否则 [0:8) 没读就连带 [8:16) 的实参通道也丢了）。
+            continue;
           }
         }
         wanted.insert(range);
@@ -1192,11 +1194,16 @@ void FunctionBuilder::sweepLocalCallBoundaries() {
 
 bool FunctionBuilder::isInternalArgumentChannel(llvm::CallInst &node) const {
     llvm::Instruction *cursor = node.getNextNode();
-    unsigned budget = 256;
+    unsigned budget = 4096;
     while (cursor != nullptr && budget-- != 0) {
       auto *call = llvm::dyn_cast<llvm::CallBase>(cursor);
       if (call == nullptr) {
-        return false;
+        // 证据节点和调用之间可能被实参计算指令（trunc/lshr/…）隔开。
+        if (cursor->isTerminator()) {
+          return false;
+        }
+        cursor = cursor->getNextNode();
+        continue;
       }
       if (parseNativeRegisterBoundary(*call).has_value()) {
         cursor = call->getNextNode();

@@ -41,6 +41,12 @@ struct NativeLocalRegisterSSAOptions {
   bool PrintSummary = false;
   // 阶段 1b：跑 InstCombine + BDCE + SimplifyCFG。
   bool RunStandardSimplification = true;
+  // 前置规整：栈 canary 清理、寄存器指针 PHI load 规整、x87 窗口规整、
+  // 变参序言恢复（与旧 register-elimination 的前置步骤保持一致）。
+  bool RunPreNormalization = true;
+  // 变参序言恢复 + 立即把函数改成变参签名。hexx64 上还在修（见 plan §6.15），
+  // 先默认关闭；打开前必须确认 va_start 与签名同步、以及重类型化没有 UAF。
+  bool EnableVarArgRecovery = false;
 };
 
 struct NativeLocalRegisterSSASummary {

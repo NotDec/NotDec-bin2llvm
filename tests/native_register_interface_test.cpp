@@ -1,6 +1,8 @@
 #include "RegisterTestHarness.h"
 
 #include "notdec-bin2llvm/passes/register/NativeLocalRegisterSSA.h"
+#include "notdec-bin2llvm/intrinsics/NativeRegisterBoundary.h"
+#include "notdec-bin2llvm/intrinsics/NativeRegisterPartialWrite.h"
 #include "notdec-bin2llvm/passes/register/NativeRegisterInterfaceRewrite.h"
 
 #include "llvm/IR/Instructions.h"
@@ -111,6 +113,10 @@ bool testExternalCallKeepsRegisterInterface() {
       llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
   llvm::Function *external = llvm::Function::Create(
       voidType, llvm::GlobalValue::ExternalLinkage, "external_callee", module);
+  // 间接调用（函数指针）没有可推断的 callee shape，寄存器接口必须原样保留。
+  auto *fnptr = new llvm::GlobalVariable(
+      module, llvm::PointerType::get(context, 0), false,
+      llvm::GlobalValue::InternalLinkage, external, "indirect_target");
   llvm::Function *caller = llvm::Function::Create(
       voidType, llvm::GlobalValue::ExternalLinkage, "external_caller", module);
   llvm::BasicBlock *entry = llvm::BasicBlock::Create(context, "entry", caller);
@@ -118,7 +124,10 @@ bool testExternalCallKeepsRegisterInterface() {
   storeRegister(builder, rdi,
                 llvm::ConstantInt::get(llvm::Type::getInt64Ty(context), 9),
                 "RDI");
-  builder.CreateCall(external);
+  llvm::Value *target = builder.CreateLoad(fnptr->getValueType(), fnptr);
+  builder.CreateCall(llvm::FunctionType::get(llvm::Type::getVoidTy(context), {},
+                                             false),
+                     target);
   llvm::Value *returned = loadRegister(builder, rax, "RAX", "returned");
   builder.CreateStore(returned, sink);
   builder.CreateRetVoid();
@@ -144,7 +153,8 @@ bool testExternalCallKeepsRegisterInterface() {
   bool sawRegisterRead = false;
   for (const llvm::Instruction &inst : llvm::instructions(*caller)) {
     if (const auto *cb = llvm::dyn_cast<llvm::CallBase>(&inst)) {
-      if (cb->getCalledFunction() == external) {
+      if (cb->getCalledFunction() == nullptr &&
+          !notdec::bin2llvm::parseNativeRegisterBoundary(*cb).has_value()) {
         sawCall = true;
       }
     }
@@ -161,11 +171,132 @@ bool testExternalCallKeepsRegisterInterface() {
   return ok && verifyOk(module, "module failed verifier after external rewrite");
 }
 
+
+// 窄形参：入口节点对 GPR 是整宽 64 位，形参被被观察位收窄成 i32。重建后
+// 形参必须真的接上入口节点（不能再落一条整宽寄存器读）。
+bool testNarrowParameterConnects() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-narrow-param", context);
+  attachTestAbi(module);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  auto *sink = new llvm::GlobalVariable(
+      module, llvm::Type::getInt32Ty(context), false,
+      llvm::GlobalValue::ExternalLinkage, nullptr, "sink32");
+
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *callee = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "narrow_callee", module);
+  llvm::BasicBlock *entry = llvm::BasicBlock::Create(context, "entry", callee);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Value *input = loadRegister(builder, rdi, "RDI", "input");
+  llvm::Value *low = builder.CreateTrunc(input, llvm::Type::getInt32Ty(context));
+  builder.CreateStore(low, sink);
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+
+  bool ok = summary.RemainingBoundaryNodes == 0;
+  callee = module.getFunction("narrow_callee");
+  ok &= expect(callee != nullptr, "narrow callee missing");
+  if (callee != nullptr) {
+    ok &= expect(callee->arg_size() == 1 &&
+                     callee->getArg(0)->getType()->isIntegerTy(32),
+                 "narrow callee does not take one i32 parameter");
+    unsigned uses = 0;
+    for (llvm::User *user : callee->getArg(0)->users()) {
+      if (llvm::isa<llvm::Instruction>(user)) {
+        ++uses;
+      }
+    }
+    ok &= expect(uses != 0, "narrow parameter has no uses in the body");
+  }
+  for (const llvm::Instruction &inst : llvm::instructions(*callee)) {
+    if (const auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst)) {
+      ok &= expect(!llvm::isa<llvm::GlobalVariable>(load->getPointerOperand()),
+                   "narrow parameter degraded to a register read");
+    }
+  }
+  return ok && verifyOk(module, "module failed verifier after narrow parameter");
+}
+
+// 部分写透传：callee 只写 RDI 低 8 位，call_out 的高 56 位必须复用 pre，
+// 不能落成调用后寄存器读。
+bool testPartialWriteThroughBitsUsePre() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-through-bits", context);
+  attachTestAbi(module);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  auto *sink = new llvm::GlobalVariable(
+      module, llvm::Type::getInt64Ty(context), false,
+      llvm::GlobalValue::ExternalLinkage, nullptr, "sink64");
+
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *callee = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "partial_callee", module);
+  llvm::BasicBlock *calleeEntry =
+      llvm::BasicBlock::Create(context, "entry", callee);
+  llvm::IRBuilder<> cb(calleeEntry);
+  llvm::Function *partialWrite = notdec::bin2llvm::getOrInsertNativeRegisterPartialWrite(
+      module, rdi->getType(), llvm::Type::getInt8Ty(context), 64, 8);
+  cb.CreateCall(partialWrite,
+                {rdi,
+                 llvm::ConstantInt::get(llvm::Type::getInt8Ty(context), 0xAB),
+                 cb.getInt64(0)});
+  cb.CreateRetVoid();
+
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "partial_caller", module);
+  llvm::BasicBlock *callerEntry =
+      llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::IRBuilder<> b(callerEntry);
+  storeRegister(b, rdi, llvm::ConstantInt::get(llvm::Type::getInt64Ty(context), 5),
+                "RDI");
+  b.CreateCall(callee);
+  llvm::Value *after = loadRegister(b, rdi, "RDI", "after");
+  b.CreateStore(after, sink);
+  b.CreateRetVoid();
+
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+
+  bool ok = summary.RemainingBoundaryNodes == 0;
+  caller = module.getFunction("partial_caller");
+  ok &= expect(caller != nullptr, "partial caller missing");
+  if (caller != nullptr) {
+    for (const llvm::Instruction &inst : llvm::instructions(*caller)) {
+      if (const auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+          call != nullptr &&
+          call->getCalledFunction() != nullptr &&
+          call->getCalledFunction()->getName().starts_with(
+              "notdec.partial_read")) {
+        ok &= expect(false, "through bits degraded to a register read");
+      }
+    }
+    bool stored = false;
+    for (const llvm::Instruction &inst : llvm::instructions(*caller)) {
+      if (const auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+        if (store->getPointerOperand() == sink) {
+          stored = true;
+        }
+      }
+    }
+    ok &= expect(stored, "caller lost the stored post-call value");
+  }
+  return ok && verifyOk(module, "module failed verifier after through bits");
+}
+
 } // namespace
 
 int main() {
   bool ok = true;
   ok &= testCrossFunctionInterface();
   ok &= testExternalCallKeepsRegisterInterface();
+  ok &= testNarrowParameterConnects();
+  ok &= testPartialWriteThroughBitsUsePre();
   return ok ? 0 : 1;
 }

@@ -4,6 +4,8 @@
 
 #include "notdec-bin2llvm/passes/register/NativeRegisterSummary.h"
 #include "notdec-bin2llvm/passes/stack/NativeSpillReloadForward.h"
+#include "notdec-bin2llvm/passes/stack/NativeStackCanaryCleanup.h"
+#include "notdec-bin2llvm/passes/vararg/NativeVarArgRewrite.h"
 
 #include "llvm/Analysis/CGSCCPassManager.h"
 #include "llvm/Analysis/LoopAnalysisManager.h"
@@ -53,6 +55,62 @@ void runLocalSimplification(llvm::Module &module) {
 
 } // namespace
 
+
+namespace {
+
+// NativeVarArgRewrite 只挂 !notdec.vararg / 插 va_start，改签名留给接口重建。
+// 但 va_start 要求所在函数本身是变参的：在局部阶段先把带 metadata 的函数
+// 换成"同样的参数 + ..."的新函数对象，调用点同步改，模块才能过 verify。
+void retypeVarArgFunctions(llvm::Module &module) {
+  std::vector<llvm::Function *> varargFunctions;
+  for (llvm::Function &function : module) {
+    if (!function.isDeclaration() && isNativeVarArgFunction(function) &&
+        !function.isVarArg()) {
+      varargFunctions.push_back(&function);
+    }
+  }
+  for (llvm::Function *old : varargFunctions) {
+    std::vector<llvm::Type *> params;
+    for (llvm::Argument &arg : old->args()) {
+      params.push_back(arg.getType());
+    }
+    llvm::FunctionType *newType = llvm::FunctionType::get(
+        old->getReturnType(), params, /*isVarArg=*/true);
+    llvm::Function *newFunction = createReplacementFunction(*old, *newType);
+    newFunction->splice(newFunction->end(), old);
+    // 先收集所有使用点再改：setCalledFunction 会删掉旧的 callee 操作数并新增
+    // 一个，边遍历边改会破坏 use 链。
+    std::vector<std::pair<llvm::CallBase *, bool>> calls;
+    std::vector<llvm::User *> others;
+    for (llvm::User *user : old->users()) {
+      if (auto *call = llvm::dyn_cast<llvm::CallBase>(user)) {
+        if (call->getCalledOperand() == old) {
+          calls.emplace_back(call, true);
+        } else {
+          calls.emplace_back(call, false);
+        }
+      } else {
+        others.push_back(user);
+      }
+    }
+    for (auto &[call, isCallee] : calls) {
+      if (isCallee) {
+        call->setCalledFunction(newFunction);
+      } else {
+        call->replaceUsesOfWith(old, newFunction);
+      }
+    }
+    for (llvm::User *user : others) {
+      user->replaceUsesOfWith(old, newFunction);
+    }
+    if (old->use_empty()) {
+      old->eraseFromParent();
+    }
+  }
+}
+
+} // namespace
+
 NativeLocalRegisterSSASummary
 runNativeLocalRegisterSSA(llvm::Module &module,
                           const NativeLocalRegisterSSAOptions &options) {
@@ -86,12 +144,41 @@ runNativeLocalRegisterSSA(llvm::Module &module,
     eliminationOptions.IgnoredRegisters.insert(abiSpec->StackPointerRegister);
   }
 
+  if (options.RunPreNormalization) {
+    // 栈 canary 检查会制造"读 canary -> 比较 -> 分支"的死依赖，先把整段
+    // 识别掉；否则局部 SSA 会给 canary 寄存器造入口读。
+    NativeStackCanaryCleanupSummary canary =
+        runNativeStackCanaryCleanup(module);
+    if (options.PrintSummary) {
+      printNativeStackCanaryCleanupSummary(canary, llvm::errs());
+    }
+  }
+
   std::map<llvm::GlobalVariable *, RegisterUnit> units =
       collectRegisterUnits(module);
   if (units.empty()) {
     return summary;
   }
+  if (options.RunPreNormalization) {
+    // 寄存器指针 PHI load（InstCombine 折叠出来的 `%p = phi ptr [...]` 形式）
+    // 和 x87 窗口访问必须先规整成局部 SSA 认得的形态。
+    (void)canonicalizeRegisterPointerPhiLoads(module, units);
+    (void)canonicalizeX87WindowAccesses(module, units);
+  }
   AbiFacts abi = collectAbiFacts(module, units);
+
+  if (options.RunPreNormalization && options.EnableVarArgRecovery) {
+    // 变参序言恢复：否则保存区会把 6 个 GPR + 8 个 XMM 全变成假形参。
+    NativeVarArgRewriteOptions varArgOptions;
+    varArgOptions.RewriteVarArgs = true;
+    varArgOptions.AttachMetadata = true;
+    NativeVarArgRewriteSummary varArgSummary =
+        runNativeVarArgRewrite(module, varArgOptions);
+    if (options.PrintSummary) {
+      printNativeVarArgRewriteSummary(varArgSummary, llvm::errs());
+    }
+    retypeVarArgFunctions(module);
+  }
 
   // 前置规整：把"寄存器 spill 到固定栈槽、调用后 reload 回来再写回寄存器"的
   // 模式前向成普通 SSA 值。否则局部 SSA 会把 callee-saved 的保存/恢复当成
