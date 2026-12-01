@@ -622,3 +622,62 @@ fortune x86_64 结果（同一份输入、LLVM 22 verify 均通过）：
    `getNextNode()`，即可能夹在 phi 之间 → `PHI nodes not grouped at top of
    basic block`。改为插在块首非 phi 指令之前。
 2. 同一位置的 float arg bitcast 问题同理（同一处修复覆盖）。
+
+### 6.7 Phase 2 实施记录：只读 demanded/liveness 分析（2026-12-01 第三轮）
+
+实现 `NativeRegisterDemandAnalysis.h` + `NativeRegisterDemandAnalysis.cpp` +
+stage `register-demand-analysis`（`--list-stages` 可见）：
+
+- **输入**：Phase 1 的边界 IR + Phase 1 pre-pass 写到
+  `!notdec.register.summary` 的结构效应事实（MayBeDefined/MayBeEntry/
+  MayUseEntry/NoReturn）。边界 IR 里已经没有寄存器读写可以扫描，所以事实必须
+  由 metadata 携带（`NativeLocalRegisterSSA` 现在默认 `AttachFactsMetadata`，
+  pre-pass 用 `AttachMetadata=true` 跑）。
+- **单调 worklist**（按位 `|=`，只跑一遍）：
+  - 种子：函数内 sink（store 值/地址链、br/switch 条件、分析调用的实参、非 void
+    ret）、ABI 根（无内部 caller 的函数的第一个 ABI 输出槽）、sound 模式下的
+    carrier-first（所有 MayBeDefined 当 LiveOut）。
+  - 值层反向传播：`trunc/zext/sext/bitcast/freeze/phi/select/icmp/fcmp/and/or/
+    xor/shl/lshr/ashr/add/sub/mul/div/rem` 按位映射；没有逐位映射的指令把操作数
+    按满宽保守需求；load/GEP/inttoptr 走地址链满宽。
+  - `entry`：需求 → `EntryDemanded[F][寄存器] |= bits`；
+  - `call_in`：需求 → 调用前值（pre）；外部/未知 callee 的 call_in 值本身是
+    sink（按满宽种子）。
+  - `call_out`：按 callee 的 `MayBeDefined` 拆成"被写位 → callee LiveOut（并
+    把需求喂到 callee 的 exit 值）"+"through 位 → pre"；外部/间接 callee 的
+    ABI 输出位记 `ExternalReturn`（调用返回值承载），其余位记 `BoundaryRead`。
+  - `exit`：需求从 `LiveOut` 来；exit 值被喂需求。
+  - callee 的 `EntryDemanded` 增量反向驱动**所有调用点**的 call_in pre 值；
+    某个调用点没有 call_in 覆盖的位记 `MissingEntry`（Phase 3 落该调用点的
+    寄存器读）。
+- **只读自检**：分析前后统计指令数/命名元数据数，不一致时 stage 直接报错
+  （`ir_unchanged`）。
+- 产出：每函数 × 寄存器的 `EntryDemanded / LiveOut / ReturnEntry(=EntryDemanded
+  ∩ MayBeEntry ∩ MayBeDefined) / BoundaryRead / ExternalReturn`，以及按调用点
+  的 `ExternalReturn` / `MissingEntry` 事实，供 Phase 3 直接消费。
+
+实测：
+
+| 输入 | 函数 | 需求值 | call_out 边 | 外部边界读位 | 缺失入口通道位 | 只读 | 耗时/RSS |
+|---|---:|---:|---:|---:|---:|---|---|
+| fortune x86_64 | 17 | 4,674 | 201 | 128 | 600 | true | <1s |
+| hexx64 | 6,187 | 1,151,152 | 50,826 | 18,976 | 325,581 | true | 66s / 2.2 GB |
+
+单测 `native_register_demand_test`（跨函数入口需求/返回活跃性、死入口读不产生
+需求、外部调用后 ABI 输出走调用返回值而非边界读）全绿。
+
+**实施中修正的一个设计错误**：Phase 1 曾经把"同一寄存器的纯 call_out"出口
+锚点省略掉（认为 effect 事实足够）。但 call_out 的 pre 操作数里带着被调函数
+没写的 through 位，省略锚点后这些位会随死值删除而**真正丢失**，Phase 2 只能
+落寄存器读（而寄存器全局里并没有这个值）。已恢复：exit 锚点覆盖所有
+MayBeDefined 位（只有纯入口值省略）。代价是 hexx64 的 exit 锚点 164k→234k、
+call_out 1.02M→1.20M、IR 373→400 MB；这是"边界 IR 自描述"的必要成本，后续
+由 Phase 3 的接口重建统一收掉。
+
+已知限制（Phase 3 处理）：
+- `MissingEntry` 位（hexx64 约 32.6 万位）没有 call_in 通道：Phase 3 在调用点
+  落寄存器读（与旧流水线 `call_effect_read` 一档）；
+- `ExternalReturn` 现在按函数/调用点记录，还没有把"哪个调用返回值"和返回槽
+  字段一一绑定；
+- 逐调用点的 `ReturnEntry` 精化（区分 RealUse vs ReturnEntry 的传播路径）暂用
+  旧公式 `EntryDemanded ∩ MayBeEntry ∩ MayBeDefined` 近似。

@@ -150,6 +150,13 @@ struct NativeLocalRegisterSSAConfig {
   std::vector<std::string> IgnoredRegisters;
 };
 
+// Phase 2：边界 IR 上的纯只读跨函数 demanded/liveness 分析。
+struct NativeRegisterDemandConfig {
+  bool PrintSummary = false;
+  bool Sound = false;
+  std::vector<std::string> IgnoredRegisters;
+};
+
 struct NativeInterfacePruningConfig {
   bool Enable = true;
   bool RemoveReturns = true;
@@ -171,6 +178,7 @@ enum class NativeStageKind {
   StackFrameRewrite,
   LocalRegisterSSA,
   BoundaryMaterialize,
+  RegisterDemandAnalysis,
   RegisterElimination,
   InterfacePruning,
   FunctionPointerPromotion,
@@ -189,6 +197,7 @@ struct NativeStageConfig {
   NativeInstCombineOptions InstCombine;
   NativeStackFrameRewriteConfig StackFrameRewrite;
   NativeLocalRegisterSSAConfig LocalRegisterSSA;
+  NativeRegisterDemandConfig RegisterDemand;
   NativeRegisterEliminationConfig RegisterElimination;
   NativeInterfacePruningConfig InterfacePruning;
   NativeIROverrideOptions IROverride;

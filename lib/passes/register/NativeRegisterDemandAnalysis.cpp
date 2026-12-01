@@ -1,0 +1,1010 @@
+#include "notdec-bin2llvm/passes/register/NativeRegisterDemandAnalysis.h"
+
+#include "RegisterEliminationInternal.h"
+
+#include "notdec-bin2llvm/intrinsics/NativeRegisterBoundary.h"
+#include "notdec-bin2llvm/intrinsics/NativeRegisterPartialRead.h"
+#include "notdec-bin2llvm/intrinsics/NativeRegisterPartialWrite.h"
+
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/ADT/SmallVector.h"
+#include "llvm/IR/CFG.h"
+#include "llvm/IR/Constants.h"
+#include "llvm/IR/Function.h"
+#include "llvm/IR/GlobalVariable.h"
+#include "llvm/IR/InstrTypes.h"
+#include "llvm/IR/Instructions.h"
+#include "llvm/IR/Metadata.h"
+#include "llvm/IR/Module.h"
+#include "llvm/Support/raw_ostream.h"
+
+#include <algorithm>
+#include <deque>
+#include <map>
+#include <set>
+#include <string>
+
+namespace notdec::bin2llvm {
+
+namespace {
+
+unsigned valueBitWidth(llvm::Value *value) {
+  if (value == nullptr) {
+    return 0;
+  }
+  llvm::Type *type = value->getType();
+  if (type == nullptr || !type->isSized()) {
+    return 0;
+  }
+  if (auto *integer = llvm::dyn_cast<llvm::IntegerType>(type)) {
+    return integer->getBitWidth();
+  }
+  if (type->isIntegerTy() || type->isFloatingPointTy()) {
+    return type->getScalarSizeInBits();
+  }
+  return 0;
+}
+
+llvm::APInt fullMaskFor(llvm::Value *value) {
+  unsigned width = valueBitWidth(value);
+  return width == 0 ? llvm::APInt() : llvm::APInt::getAllOnes(width);
+}
+
+llvm::APInt parseHexMask(llvm::StringRef text) {
+  if (!text.consume_front("0x") || text.empty()) {
+    return llvm::APInt();
+  }
+  unsigned width = static_cast<unsigned>(text.size()) * 4;
+  return llvm::APInt(width, text, 16);
+}
+
+unsigned unitWidth(const RegisterUnit &unit) {
+  auto *type = llvm::dyn_cast<llvm::IntegerType>(unit.Global->getValueType());
+  return type == nullptr ? 0 : type->getBitWidth();
+}
+
+llvm::APInt rangeMask(unsigned width, uint64_t offset, unsigned partWidth) {
+  if (width == 0 || partWidth == 0 || offset + partWidth > width) {
+    return llvm::APInt(width, 0);
+  }
+  return llvm::APInt::getLowBitsSet(width, partWidth)
+      .shl(offset)
+      .zextOrTrunc(width);
+}
+
+llvm::APInt normalize(const llvm::APInt &mask, unsigned width) {
+  if (width == 0) {
+    return llvm::APInt();
+  }
+  return mask.zextOrTrunc(width);
+}
+
+// !notdec.register.summary 的读取端：Phase 1 pre-pass 写好的结构效应事实。
+std::map<llvm::Function *, FunctionSummaryFacts>
+readRegisterSummaryFacts(llvm::Module &module) {
+  std::map<llvm::Function *, FunctionSummaryFacts> result;
+  for (llvm::Function &function : module) {
+    if (function.isDeclaration()) {
+      continue;
+    }
+    FunctionSummaryFacts facts;
+    facts.NoReturn =
+        function.hasFnAttribute(llvm::Attribute::NoReturn) ||
+        function.getMetadata("notdec.register.summary.noreturn") != nullptr;
+    if (llvm::MDNode *summary =
+            function.getMetadata("notdec.register.summary")) {
+      for (const llvm::MDOperand &operand : summary->operands()) {
+        auto *node = llvm::dyn_cast_or_null<llvm::MDNode>(operand.get());
+        if (node == nullptr) {
+          continue;
+        }
+        std::string name;
+        SummaryRegisterFact fact;
+        for (const llvm::MDOperand &field : node->operands()) {
+          auto *text = llvm::dyn_cast_or_null<llvm::MDString>(field.get());
+          if (text == nullptr) {
+            continue;
+          }
+          llvm::StringRef value = text->getString();
+          if (value.consume_front("name=")) {
+            name = value.str();
+          } else if (value.consume_front("may_use_entry_mask=")) {
+            fact.MayUseEntryMask = parseHexMask(value);
+          } else if (value.consume_front("may_be_entry_mask=")) {
+            fact.MayBeEntryMask = parseHexMask(value);
+          } else if (value.consume_front("may_be_defined_mask=")) {
+            fact.MayBeDefinedMask = parseHexMask(value);
+          } else if (value.consume_front("live_out_mask=")) {
+            fact.LiveOutMask = parseHexMask(value);
+          } else if (value.consume_front("may_use_entry=")) {
+            fact.MayUseEntry = value == "true";
+          } else if (value.consume_front("may_be_entry=")) {
+            fact.MayBeEntry = value == "true";
+          } else if (value.consume_front("may_be_defined=")) {
+            fact.MayBeDefined = value == "true";
+          } else if (value.consume_front("live_out=")) {
+            fact.LiveOut = value == "true";
+          }
+        }
+        if (!name.empty()) {
+          facts.Registers[name] = std::move(fact);
+        }
+      }
+    }
+    result[&function] = std::move(facts);
+  }
+  return result;
+}
+
+// 找 boundary 节点所属的真实调用：call_in 紧贴调用之前，call_out 紧贴之后。
+llvm::CallBase *owningCall(llvm::CallInst &node,
+                           NativeRegisterBoundaryKind kind) {
+  llvm::Instruction *candidate =
+      kind == NativeRegisterBoundaryKind::CallIn ? node.getNextNode()
+                                                 : node.getPrevNode();
+  auto *call = llvm::dyn_cast_or_null<llvm::CallBase>(candidate);
+  if (call == nullptr || parseNativeRegisterBoundary(*call).has_value() ||
+      !isAnalyzableCall(*call)) {
+    return nullptr;
+  }
+  return call;
+}
+
+} // namespace
+
+class DemandAnalyzer {
+public:
+  DemandAnalyzer(llvm::Module &module, const NativeRegisterDemandOptions &options)
+      : Module(module), Options(options), Units(collectRegisterUnits(module)),
+        Abi(collectAbiFacts(module, Units)),
+        Facts(readRegisterSummaryFacts(module)) {
+    Ignored = options.IgnoredRegisters;
+    if (!Abi.StackPointer.empty()) {
+      Ignored.insert(Abi.StackPointer);
+    }
+    for (auto &[global, unit] : Units) {
+      (void)global;
+      Widths.emplace(unit.Global, unitWidth(unit));
+    }
+    index();
+  }
+
+  NativeRegisterDemandSummary run() {
+    countInstructions(beforeInstructionCount, beforeMetadataCount);
+    seed();
+    while (!Worklist.empty()) {
+      llvm::Value *value = Worklist.front();
+      Worklist.pop_front();
+      InWorklist.erase(value);
+      auto it = Demand.find(value);
+      if (it == Demand.end()) {
+        continue;
+      }
+      llvm::APInt bits = it->second;
+      if (processValue(value, bits)) {
+        ++DemandedValuesSeen;
+      }
+    }
+    countInstructions(afterInstructionCount, afterMetadataCount);
+    return buildSummary();
+  }
+
+private:
+  struct PendingCall {
+    llvm::CallBase *Call = nullptr;
+    NativeRegisterBoundaryInfo Info;
+  };
+
+  void index() {
+    for (llvm::Function &function : Module) {
+      if (function.isDeclaration()) {
+        continue;
+      }
+      for (llvm::Instruction &inst : llvm::instructions(function)) {
+        auto *call = llvm::dyn_cast<llvm::CallInst>(&inst);
+        if (call == nullptr) {
+          continue;
+        }
+        std::optional<NativeRegisterBoundaryInfo> info =
+            parseNativeRegisterBoundary(*call);
+        if (!info) {
+          continue;
+        }
+        switch (info->Kind) {
+        case NativeRegisterBoundaryKind::Exit:
+          ExitNodes[&function].push_back(call);
+          break;
+        case NativeRegisterBoundaryKind::CallIn: {
+          llvm::CallBase *owner =
+              owningCall(*call, NativeRegisterBoundaryKind::CallIn);
+          if (owner != nullptr) {
+            CallIns[owner][RegisterRangeKey{info->Global, info->BitOffset,
+                                            info->BitWidth}] = call;
+          }
+          break;
+        }
+        case NativeRegisterBoundaryKind::CallOut: {
+          llvm::CallBase *owner =
+              owningCall(*call, NativeRegisterBoundaryKind::CallOut);
+          if (owner != nullptr) {
+            CallOuts[owner][RegisterRangeKey{info->Global, info->BitOffset,
+                                             info->BitWidth}] = call;
+            ++CallOutEdgeCount;
+          }
+          break;
+        }
+        case NativeRegisterBoundaryKind::Entry:
+          break;
+        }
+      }
+    }
+    for (llvm::Function &function : Module) {
+      if (function.isDeclaration()) {
+        continue;
+      }
+      for (llvm::Instruction &inst : llvm::instructions(function)) {
+        auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+        if (call == nullptr || !isAnalyzableCall(*call)) {
+          continue;
+        }
+        llvm::Function *callee = call->getCalledFunction();
+        if (callee != nullptr && !callee->isDeclaration()) {
+          Callers[callee].push_back(call);
+        }
+      }
+    }
+  }
+
+  void countInstructions(uint64_t &instructions, uint64_t &metadata) {
+    instructions = 0;
+    metadata = 0;
+    for (llvm::Function &function : Module) {
+      if (function.isDeclaration()) {
+        continue;
+      }
+      for (llvm::BasicBlock &block : function) {
+        instructions += block.size();
+      }
+    }
+    for (llvm::NamedMDNode &named : Module.named_metadata()) {
+      (void)named;
+      ++metadata;
+    }
+  }
+
+  void enqueue(llvm::Value *value, const llvm::APInt &bits) {
+    if (value == nullptr || bits.getBitWidth() == 0 || bits.isZero()) {
+      return;
+    }
+    unsigned width = valueBitWidth(value);
+    if (width == 0) {
+      return;
+    }
+    llvm::APInt trimmed = bits.zextOrTrunc(width);
+    if (trimmed.isZero()) {
+      return;
+    }
+    auto [it, inserted] = Demand.try_emplace(value, llvm::APInt(width, 0));
+    llvm::APInt merged = it->second | trimmed;
+    if (!inserted && merged == it->second) {
+      return;
+    }
+    it->second = std::move(merged);
+    if (InWorklist.insert(value).second) {
+      Worklist.push_back(value);
+    }
+  }
+
+  llvm::APInt demandOf(llvm::Value *value) const {
+    auto it = Demand.find(value);
+    return it == Demand.end() ? llvm::APInt() : it->second;
+  }
+
+  void seed() {
+    for (llvm::Function &function : Module) {
+      if (function.isDeclaration()) {
+        continue;
+      }
+      if (Callers.count(&function) == 0) {
+        seedAbiReturnLive(function);
+      }
+      if (Options.Sound) {
+        seedCarrierFirst(function);
+      }
+      for (llvm::Instruction &inst : llvm::instructions(function)) {
+        if (auto *ret = llvm::dyn_cast<llvm::ReturnInst>(&inst)) {
+          if (ret->getReturnValue() != nullptr) {
+            enqueue(ret->getReturnValue(), fullMaskFor(ret->getReturnValue()));
+          }
+          continue;
+        }
+        if (auto *branch = llvm::dyn_cast<llvm::BranchInst>(&inst)) {
+          if (branch->isConditional()) {
+            enqueue(branch->getCondition(), fullMaskFor(branch->getCondition()));
+          }
+          continue;
+        }
+        if (auto *switchInst = llvm::dyn_cast<llvm::SwitchInst>(&inst)) {
+          llvm::Value *condition = switchInst->getCondition();
+          enqueue(condition, fullMaskFor(condition));
+          continue;
+        }
+        if (auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+          auto *global = llvm::dyn_cast<llvm::GlobalVariable>(
+              store->getPointerOperand()->stripPointerCasts());
+          if (global != nullptr && Units.count(global) != 0) {
+            continue;
+          }
+          seedAddressChain(store->getPointerOperand());
+          enqueue(store->getValueOperand(), fullMaskFor(store->getValueOperand()));
+          continue;
+        }
+        if (auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst)) {
+          auto *global = llvm::dyn_cast<llvm::GlobalVariable>(
+              load->getPointerOperand()->stripPointerCasts());
+          if (global != nullptr && Units.count(global) != 0) {
+            // 残留的寄存器读（x87/未解析）：边界读，不再往上传。
+            continue;
+          }
+          seedAddressChain(load->getPointerOperand());
+          continue;
+        }
+        auto *call = llvm::dyn_cast<llvm::CallInst>(&inst);
+        if (call == nullptr) {
+          continue;
+        }
+        if (std::optional<NativeRegisterPartialWriteInfo> partial =
+                parseNativeRegisterPartialWrite(*call)) {
+          enqueue(partial->Value, fullMaskFor(partial->Value));
+          continue;
+        }
+        if (parseNativeRegisterPartialRead(*call)) {
+          continue;
+        }
+        std::optional<NativeRegisterBoundaryInfo> boundary =
+            parseNativeRegisterBoundary(*call);
+        if (boundary) {
+          if (boundary->Kind == NativeRegisterBoundaryKind::CallIn) {
+            llvm::CallBase *owner =
+                owningCall(*call, NativeRegisterBoundaryKind::CallIn);
+            llvm::Function *callee =
+                owner != nullptr ? owner->getCalledFunction() : nullptr;
+            bool calleeHasFacts =
+                callee != nullptr && !callee->isDeclaration() &&
+                Facts.count(callee) != 0;
+            // 外部/未知 callee 会读这些 ABI 输入槽；内部 callee 的入口需求由
+            // EntryDemanded 反向驱动（见 addEntryDemanded）。
+            if (!calleeHasFacts) {
+              enqueue(boundary->Value, fullMaskFor(boundary->Value));
+            }
+          }
+          continue;
+        }
+        if (!isAnalyzableCall(*call)) {
+          continue;
+        }
+        for (llvm::Value *arg : call->args()) {
+          enqueue(arg, fullMaskFor(arg));
+        }
+      }
+    }
+  }
+
+  void seedAddressChain(llvm::Value *value) {
+    llvm::SmallVector<llvm::Value *, 8> worklist{value};
+    llvm::SmallPtrSet<llvm::Value *, 8> seen;
+    unsigned budget = 32;
+    while (!worklist.empty() && budget-- != 0) {
+      llvm::Value *current = worklist.pop_back_val();
+      if (current == nullptr || !seen.insert(current).second) {
+        continue;
+      }
+      llvm::Value *stripped = current->stripPointerCasts();
+      if (stripped->getType()->isIntegerTy()) {
+        enqueue(stripped, fullMaskFor(stripped));
+        continue;
+      }
+      if (!stripped->getType()->isPointerTy()) {
+        continue;
+      }
+      auto *user = llvm::dyn_cast<llvm::User>(stripped);
+      if (user == nullptr) {
+        continue;
+      }
+      for (llvm::Value *operand : user->operand_values()) {
+        worklist.push_back(operand);
+      }
+    }
+  }
+
+  void seedAbiReturnLive(llvm::Function &function) {
+    if (Abi.IntegerOutputsInOrder.empty()) {
+      return;
+    }
+    const AbiFacts::RegisterSlot &slot = Abi.IntegerOutputsInOrder.front();
+    llvm::GlobalVariable *global = nullptr;
+    for (auto &[candidate, unit] : Units) {
+      if (unit.Name == slot.UnitName) {
+        global = candidate;
+        break;
+      }
+    }
+    if (global == nullptr) {
+      return;
+    }
+    unsigned width = Widths[global];
+    llvm::APInt mask(width, 0);
+    if (slot.SizeBits != 0) {
+      mask = rangeMask(width, slot.OffsetBits, slot.SizeBits);
+    }
+    if (mask.isZero()) {
+      mask = llvm::APInt::getAllOnes(width);
+    }
+    addLiveOut(&function, global, mask);
+  }
+
+  void seedCarrierFirst(llvm::Function &function) {
+    auto factsIt = Facts.find(&function);
+    if (factsIt == Facts.end()) {
+      return;
+    }
+    for (auto &[global, unit] : Units) {
+      if (Ignored.count(unit.Name) != 0 || isSegmentBaseUnit(unit.Name)) {
+        continue;
+      }
+      auto regIt = factsIt->second.Registers.find(unit.Name);
+      if (regIt == factsIt->second.Registers.end()) {
+        continue;
+      }
+      llvm::APInt defined =
+          normalize(regIt->second.MayBeDefinedMask, Widths[global]);
+      if (!defined.isZero()) {
+        addLiveOut(&function, global, defined);
+      }
+    }
+  }
+
+  const SummaryRegisterFact *factFor(llvm::Function *function,
+                                     llvm::GlobalVariable *global) const {
+    auto fnIt = Facts.find(function);
+    if (fnIt == Facts.end()) {
+      return nullptr;
+    }
+    for (auto &[candidate, unit] : Units) {
+      if (candidate == global) {
+        auto regIt = fnIt->second.Registers.find(unit.Name);
+        return regIt == fnIt->second.Registers.end() ? nullptr : &regIt->second;
+      }
+    }
+    return nullptr;
+  }
+
+  llvm::APInt abiOutputMask(llvm::GlobalVariable *global) const {
+    unsigned width = Widths.at(global);
+    llvm::APInt mask(width, 0);
+    auto addSlot = [&](const AbiFacts::RegisterSlot &slot) {
+      for (auto &[candidate, unit] : Units) {
+        if (candidate != global || unit.Name != slot.UnitName) {
+          continue;
+        }
+        if (slot.SizeBits != 0) {
+          mask |= rangeMask(width, slot.OffsetBits, slot.SizeBits);
+        }
+        return;
+      }
+    };
+    for (const AbiFacts::RegisterSlot &slot : Abi.IntegerOutputsInOrder) {
+      addSlot(slot);
+    }
+    for (const AbiFacts::RegisterSlot &slot : Abi.FloatOutputsInOrder) {
+      addSlot(slot);
+    }
+    return mask;
+  }
+
+  void addLiveOut(llvm::Function *function, llvm::GlobalVariable *global,
+                  const llvm::APInt &bits) {
+    unsigned width = Widths.at(global);
+    llvm::APInt wanted = normalize(bits, width);
+    if (wanted.isZero()) {
+      return;
+    }
+    llvm::APInt &stored = LiveOut[function][global];
+    if (stored.getBitWidth() != width) {
+      stored = llvm::APInt(width, 0);
+    }
+    llvm::APInt delta = wanted & ~stored;
+    if (delta.isZero()) {
+      return;
+    }
+    stored |= delta;
+    llvm::APInt covered(width, 0);
+    auto exitsIt = ExitNodes.find(function);
+    if (exitsIt != ExitNodes.end()) {
+      for (llvm::CallInst *node : exitsIt->second) {
+        std::optional<NativeRegisterBoundaryInfo> info =
+            parseNativeRegisterBoundary(*node);
+        if (!info || info->Global != global) {
+          continue;
+        }
+        llvm::APInt nodeMask =
+            rangeMask(width, info->BitOffset, info->BitWidth);
+        covered |= nodeMask;
+        llvm::APInt want = delta & nodeMask;
+        if (want.isZero()) {
+          continue;
+        }
+        enqueue(info->Value,
+                want.lshr(info->BitOffset).zextOrTrunc(info->BitWidth));
+      }
+    }
+    llvm::APInt uncovered = delta & ~covered;
+    if (!uncovered.isZero()) {
+      BoundaryRead[function][global] |= uncovered;
+    }
+  }
+
+  void addEntryDemanded(llvm::Function *function, llvm::GlobalVariable *global,
+                        const llvm::APInt &bits) {
+    unsigned width = Widths.at(global);
+    llvm::APInt wanted = normalize(bits, width);
+    if (wanted.isZero()) {
+      return;
+    }
+    llvm::APInt &stored = EntryDemanded[function][global];
+    if (stored.getBitWidth() != width) {
+      stored = llvm::APInt(width, 0);
+    }
+    llvm::APInt delta = wanted & ~stored;
+    if (delta.isZero()) {
+      return;
+    }
+    stored |= delta;
+    auto callersIt = Callers.find(function);
+    if (callersIt == Callers.end()) {
+      return;
+    }
+    for (llvm::CallBase *call : callersIt->second) {
+      llvm::APInt remaining = delta;
+      auto insIt = CallIns.find(call);
+      if (insIt != CallIns.end()) {
+        for (auto &[range, node] : insIt->second) {
+          if (range.Global != global) {
+            continue;
+          }
+          llvm::APInt nodeMask =
+              rangeMask(width, range.BitOffset, range.BitWidth);
+          llvm::APInt want = remaining & nodeMask;
+          if (want.isZero()) {
+            continue;
+          }
+          enqueue(node->getArgOperand(2),
+                  want.lshr(range.BitOffset).zextOrTrunc(range.BitWidth));
+          remaining &= ~nodeMask;
+        }
+      }
+      if (!remaining.isZero()) {
+        ++MissingEntryChannelBits;
+        CallsiteFacts[call].MissingEntry[
+            unitNameForGlobal(global)] |= remaining;
+        if (Options.PrintSummary) {
+          llvm::errs() << "demand analysis: missing call_in channel fn="
+                       << function->getName() << " reg="
+                       << unitNameForGlobal(global) << " bits=0x";
+          llvm::SmallVector<char, 32> text;
+          remaining.toStringUnsigned(text, 16);
+          llvm::errs() << llvm::StringRef(text.data(), text.size()) << "\n";
+        }
+      }
+    }
+  }
+
+  void processCallOut(llvm::CallInst *node,
+                      const NativeRegisterBoundaryInfo &info,
+                      const llvm::APInt &bits) {
+    llvm::Function *caller = node->getFunction();
+    unsigned width = Widths.at(info.Global);
+    llvm::APInt nodeMask = rangeMask(width, info.BitOffset, info.BitWidth);
+    // 统一换到寄存器坐标再和 MayBeDefined / ABI 输出掩码求交。
+    llvm::APInt wanted =
+        bits.shl(info.BitOffset).zextOrTrunc(width) & nodeMask;
+    if (wanted.isZero()) {
+      return;
+    }
+    llvm::CallBase *owner =
+        owningCall(*node, NativeRegisterBoundaryKind::CallOut);
+    llvm::Function *callee =
+        owner != nullptr ? owner->getCalledFunction() : nullptr;
+    const SummaryRegisterFact *calleeFact =
+        callee != nullptr ? factFor(callee, info.Global) : nullptr;
+    if (callee != nullptr && !callee->isDeclaration() &&
+        Facts.count(callee) != 0) {
+      llvm::APInt defined(width, 0);
+      if (calleeFact != nullptr) {
+        defined = normalize(calleeFact->MayBeDefinedMask, width) & nodeMask;
+      }
+      llvm::APInt writeBits = wanted & defined;
+      if (!writeBits.isZero()) {
+        addLiveOut(callee, info.Global, writeBits);
+      }
+      llvm::APInt throughBits = wanted & ~defined;
+      if (!throughBits.isZero()) {
+        enqueue(info.Value,
+                throughBits.lshr(info.BitOffset).zextOrTrunc(info.BitWidth));
+      }
+      return;
+    }
+    // 外部 / 间接 / 缺事实：ABI 输出位由调用返回值承载，其余落边界读。
+    llvm::APInt outputMask = abiOutputMask(info.Global) & nodeMask;
+    llvm::APInt outBits = wanted & outputMask;
+    if (!outBits.isZero()) {
+      ExternalReturn[caller][info.Global] |= outBits;
+      if (owner != nullptr) {
+        CallsiteFacts[owner].ExternalReturn[unitNameForGlobal(info.Global)] |=
+            outBits;
+      }
+    }
+    llvm::APInt rest = wanted & ~outputMask;
+    if (!rest.isZero()) {
+      BoundaryRead[caller][info.Global] |= rest;
+    }
+  }
+
+  bool processValue(llvm::Value *value, const llvm::APInt &bits) {
+    if (auto *call = llvm::dyn_cast<llvm::CallInst>(value)) {
+      std::optional<NativeRegisterBoundaryInfo> info =
+          parseNativeRegisterBoundary(*call);
+      if (info) {
+        switch (info->Kind) {
+        case NativeRegisterBoundaryKind::Entry:
+          if (llvm::Function *function = call->getFunction()) {
+            addEntryDemanded(function, info->Global,
+                             bits.shl(info->BitOffset)
+                                 .zextOrTrunc(Widths.at(info->Global)));
+          }
+          return true;
+        case NativeRegisterBoundaryKind::CallIn:
+          enqueue(info->Value, bits);
+          return true;
+        case NativeRegisterBoundaryKind::CallOut:
+          processCallOut(call, *info, bits);
+          return true;
+        case NativeRegisterBoundaryKind::Exit:
+          enqueue(info->Value, bits);
+          return true;
+        }
+      }
+      if (std::optional<NativeRegisterPartialWriteInfo> partial =
+              parseNativeRegisterPartialWrite(*call)) {
+        enqueue(partial->Value, bits);
+        return true;
+      }
+      if (parseNativeRegisterPartialRead(*call)) {
+        return true;
+      }
+      if (!isAnalyzableCall(*call)) {
+        return true;
+      }
+      for (llvm::Value *arg : call->args()) {
+        enqueue(arg, fullMaskFor(arg));
+      }
+      return true;
+    }
+    auto *inst = llvm::dyn_cast<llvm::Instruction>(value);
+    if (inst == nullptr) {
+      return false;
+    }
+    transferInstruction(*inst, bits);
+    return true;
+  }
+
+  void transferInstruction(llvm::Instruction &inst, const llvm::APInt &bits) {
+    auto enqueueOperand = [&](unsigned index, const llvm::APInt &operandBits) {
+      if (index < inst.getNumOperands()) {
+        enqueue(inst.getOperand(index), operandBits);
+      }
+    };
+    switch (inst.getOpcode()) {
+    case llvm::Instruction::Trunc:
+    case llvm::Instruction::BitCast:
+    case llvm::Instruction::Freeze:
+      enqueueOperand(0, bits);
+      return;
+    case llvm::Instruction::ZExt:
+      enqueueOperand(0, bits);
+      return;
+    case llvm::Instruction::SExt: {
+      unsigned srcWidth = valueBitWidth(inst.getOperand(0));
+      llvm::APInt sourceBits = bits.zextOrTrunc(srcWidth);
+      llvm::APInt high = bits & ~llvm::APInt::getLowBitsSet(
+                                    bits.getBitWidth(), srcWidth);
+      if (!high.isZero() && srcWidth != 0) {
+        sourceBits |= llvm::APInt::getSignMask(srcWidth);
+      }
+      enqueueOperand(0, sourceBits);
+      return;
+    }
+    case llvm::Instruction::PHI:
+      for (llvm::Value *incoming : inst.operand_values()) {
+        enqueue(incoming, bits);
+      }
+      return;
+    case llvm::Instruction::Select:
+      // 条件本身被观察（决定选哪个值），按 1 位、再走 icmp 的传播。
+      enqueueOperand(0, llvm::APInt::getAllOnes(1));
+      enqueueOperand(1, bits);
+      enqueueOperand(2, bits);
+      return;
+    case llvm::Instruction::ICmp:
+    case llvm::Instruction::FCmp:
+      enqueueOperand(0, fullMaskFor(inst.getOperand(0)));
+      enqueueOperand(1, fullMaskFor(inst.getOperand(1)));
+      return;
+    case llvm::Instruction::And:
+      if (auto *constant =
+              llvm::dyn_cast<llvm::ConstantInt>(inst.getOperand(0))) {
+        enqueueOperand(1, bits & constant->getValue());
+      } else if (auto *constant =
+                     llvm::dyn_cast<llvm::ConstantInt>(inst.getOperand(1))) {
+        enqueueOperand(0, bits & constant->getValue());
+      } else {
+        enqueueOperand(0, bits);
+        enqueueOperand(1, bits);
+      }
+      return;
+    case llvm::Instruction::Or:
+    case llvm::Instruction::Xor:
+      if (inst.getOpcode() == llvm::Instruction::Xor &&
+          inst.getOperand(0) == inst.getOperand(1)) {
+        return;
+      }
+      enqueueOperand(0, bits);
+      enqueueOperand(1, bits);
+      return;
+    case llvm::Instruction::LShr:
+      if (auto *shift =
+              llvm::dyn_cast<llvm::ConstantInt>(inst.getOperand(1))) {
+        unsigned amount = static_cast<unsigned>(shift->getLimitedValue());
+        unsigned srcWidth = valueBitWidth(inst.getOperand(0));
+        if (amount < srcWidth) {
+          enqueueOperand(0, bits.shl(amount).zextOrTrunc(srcWidth));
+        }
+        return;
+      }
+      enqueueOperand(0, fullMaskFor(inst.getOperand(0)));
+      enqueueOperand(1, fullMaskFor(inst.getOperand(1)));
+      return;
+    case llvm::Instruction::Shl:
+      if (auto *shift =
+              llvm::dyn_cast<llvm::ConstantInt>(inst.getOperand(1))) {
+        unsigned amount = static_cast<unsigned>(shift->getLimitedValue());
+        if (amount < bits.getBitWidth()) {
+          enqueueOperand(0, bits.lshr(amount));
+        }
+        return;
+      }
+      enqueueOperand(0, fullMaskFor(inst.getOperand(0)));
+      enqueueOperand(1, fullMaskFor(inst.getOperand(1)));
+      return;
+    case llvm::Instruction::AShr:
+      enqueueOperand(0, fullMaskFor(inst.getOperand(0)));
+      return;
+    case llvm::Instruction::UDiv:
+    case llvm::Instruction::SDiv:
+    case llvm::Instruction::URem:
+    case llvm::Instruction::SRem:
+      enqueueOperand(0, fullMaskFor(inst.getOperand(0)));
+      enqueueOperand(1, fullMaskFor(inst.getOperand(1)));
+      return;
+    case llvm::Instruction::Load: {
+      auto *global = llvm::dyn_cast<llvm::GlobalVariable>(
+          inst.getOperand(0)->stripPointerCasts());
+      if (global != nullptr && Units.count(global) != 0) {
+        return;
+      }
+      seedAddressChain(inst.getOperand(0));
+      return;
+    }
+    case llvm::Instruction::GetElementPtr:
+    case llvm::Instruction::IntToPtr:
+    case llvm::Instruction::PtrToInt:
+    case llvm::Instruction::AddrSpaceCast:
+      seedAddressChain(&inst);
+      return;
+    case llvm::Instruction::InsertValue:
+    case llvm::Instruction::ExtractValue:
+    case llvm::Instruction::InsertElement:
+    case llvm::Instruction::ExtractElement:
+    case llvm::Instruction::ShuffleVector:
+      for (llvm::Value *operand : inst.operand_values()) {
+        enqueue(operand, fullMaskFor(operand));
+      }
+      return;
+    case llvm::Instruction::Add:
+    case llvm::Instruction::Sub:
+    case llvm::Instruction::Mul:
+      enqueueOperand(0, bits);
+      enqueueOperand(1, bits);
+      return;
+    default:
+      // 没有逐位映射的指令：操作数按满宽保守需求。
+      for (llvm::Value *operand : inst.operand_values()) {
+        enqueue(operand, fullMaskFor(operand));
+      }
+      return;
+    }
+  }
+
+  NativeRegisterDemandSummary buildSummary() {
+    NativeRegisterDemandSummary summary;
+    for (auto &[global, unit] : Units) {
+      (void)global;
+      (void)unit;
+    }
+    for (llvm::Function &function : Module) {
+      if (function.isDeclaration()) {
+        continue;
+      }
+      NativeRegisterDemandFunctionFacts out;
+      out.FunctionName = function.getName().str();
+      auto factsIt = Facts.find(&function);
+      out.NoReturn = factsIt != Facts.end() && factsIt->second.NoReturn;
+      for (const RegisterUnit *unitPtr : unitsInCreationOrder(Module, Units)) {
+        const RegisterUnit &unit = *unitPtr;
+        if (Ignored.count(unit.Name) != 0 || isSegmentBaseUnit(unit.Name)) {
+          continue;
+        }
+        unsigned width = Widths[unit.Global];
+        if (width == 0) {
+          continue;
+        }
+        NativeRegisterDemandRegisterFacts reg;
+        reg.Name = unit.Name;
+        reg.MayBeDefined = llvm::APInt(width, 0);
+        reg.MayBeEntry = llvm::APInt::getAllOnes(width);
+        reg.MayUseEntry = llvm::APInt(width, 0);
+        if (factsIt != Facts.end()) {
+          auto factIt = factsIt->second.Registers.find(unit.Name);
+          if (factIt != factsIt->second.Registers.end()) {
+            reg.MayBeDefined = normalize(factIt->second.MayBeDefinedMask, width);
+            reg.MayBeEntry = normalize(factIt->second.MayBeEntryMask, width);
+            reg.MayUseEntry = normalize(factIt->second.MayUseEntryMask, width);
+          }
+        }
+        reg.EntryDemanded = normalize(entryMask(&function, unit.Global), width);
+        reg.LiveOut = normalize(liveMask(&function, unit.Global), width);
+        reg.ReturnEntry = reg.EntryDemanded & reg.MayBeEntry & reg.MayBeDefined;
+        reg.BoundaryRead = normalize(boundaryMask(&function, unit.Global), width);
+        reg.ExternalReturn = normalize(externalMask(&function, unit.Global), width);
+        summary.ExternalBoundaryReadBits +=
+            static_cast<uint64_t>(reg.BoundaryRead.popcount());
+        out.Registers.emplace(unit.Name, std::move(reg));
+      }
+      summary.Functions.push_back(std::move(out));
+    }
+    for (auto &[call, facts] : CallsiteFacts) {
+      NativeRegisterDemandCallsiteFacts out;
+      out.Call = call;
+      out.CalleeName =
+          call->getCalledFunction() != nullptr
+              ? call->getCalledFunction()->getName().str()
+              : std::string("<indirect>");
+      out.ExternalReturn = std::move(facts.ExternalReturn);
+      out.MissingEntry = std::move(facts.MissingEntry);
+      summary.Callsites.push_back(std::move(out));
+    }
+    summary.DemandedValues = DemandedValuesSeen;
+    summary.CallOutEdges = CallOutEdgeCount;
+    summary.MissingEntryChannelBits = MissingEntryChannelBits;
+    summary.IrUnchanged = beforeInstructionCount == afterInstructionCount &&
+                          beforeMetadataCount == afterMetadataCount;
+    return summary;
+  }
+
+  std::string unitNameForGlobal(llvm::GlobalVariable *global) const {
+    for (auto &[candidate, unit] : Units) {
+      if (candidate == global) {
+        return unit.Name;
+      }
+    }
+    return {};
+  }
+
+  llvm::APInt entryMask(llvm::Function *function,
+                        llvm::GlobalVariable *global) const {
+    auto fnIt = EntryDemanded.find(function);
+    if (fnIt == EntryDemanded.end()) {
+      return llvm::APInt();
+    }
+    auto it = fnIt->second.find(global);
+    return it == fnIt->second.end() ? llvm::APInt() : it->second;
+  }
+
+  llvm::APInt liveMask(llvm::Function *function,
+                       llvm::GlobalVariable *global) const {
+    auto fnIt = LiveOut.find(function);
+    if (fnIt == LiveOut.end()) {
+      return llvm::APInt();
+    }
+    auto it = fnIt->second.find(global);
+    return it == fnIt->second.end() ? llvm::APInt() : it->second;
+  }
+
+  llvm::APInt boundaryMask(llvm::Function *function,
+                           llvm::GlobalVariable *global) const {
+    auto fnIt = BoundaryRead.find(function);
+    if (fnIt == BoundaryRead.end()) {
+      return llvm::APInt();
+    }
+    auto it = fnIt->second.find(global);
+    return it == fnIt->second.end() ? llvm::APInt() : it->second;
+  }
+
+  llvm::APInt externalMask(llvm::Function *function,
+                           llvm::GlobalVariable *global) const {
+    auto fnIt = ExternalReturn.find(function);
+    if (fnIt == ExternalReturn.end()) {
+      return llvm::APInt();
+    }
+    auto it = fnIt->second.find(global);
+    return it == fnIt->second.end() ? llvm::APInt() : it->second;
+  }
+
+  llvm::Module &Module;
+  NativeRegisterDemandOptions Options;
+  std::map<llvm::GlobalVariable *, RegisterUnit> Units;
+  AbiFacts Abi;
+  std::map<llvm::Function *, FunctionSummaryFacts> Facts;
+  std::set<std::string> Ignored;
+  std::map<llvm::GlobalVariable *, unsigned> Widths;
+  std::map<llvm::Function *, std::vector<llvm::CallInst *>> ExitNodes;
+  std::map<llvm::CallBase *, std::map<RegisterRangeKey, llvm::CallInst *>>
+      CallIns;
+  std::map<llvm::CallBase *, std::map<RegisterRangeKey, llvm::CallInst *>>
+      CallOuts;
+  std::map<llvm::Function *, std::vector<llvm::CallBase *>> Callers;
+  llvm::DenseMap<llvm::Value *, llvm::APInt> Demand;
+  std::deque<llvm::Value *> Worklist;
+  llvm::DenseSet<llvm::Value *> InWorklist;
+  std::map<llvm::Function *, std::map<llvm::GlobalVariable *, llvm::APInt>>
+      LiveOut;
+  std::map<llvm::Function *, std::map<llvm::GlobalVariable *, llvm::APInt>>
+      EntryDemanded;
+  std::map<llvm::Function *, std::map<llvm::GlobalVariable *, llvm::APInt>>
+      BoundaryRead;
+  std::map<llvm::Function *, std::map<llvm::GlobalVariable *, llvm::APInt>>
+      ExternalReturn;
+  std::map<llvm::CallBase *, NativeRegisterDemandCallsiteFacts> CallsiteFacts;
+  uint64_t DemandedValuesSeen = 0;
+  uint64_t CallOutEdgeCount = 0;
+  uint64_t MissingEntryChannelBits = 0;
+  uint64_t beforeInstructionCount = 0;
+  uint64_t beforeMetadataCount = 0;
+  uint64_t afterInstructionCount = 0;
+  uint64_t afterMetadataCount = 0;
+};
+
+NativeRegisterDemandSummary
+runNativeRegisterDemandAnalysis(llvm::Module &module,
+                                const NativeRegisterDemandOptions &options) {
+  DemandAnalyzer analyzer(module, options);
+  NativeRegisterDemandSummary summary = analyzer.run();
+  if (options.PrintSummary) {
+    printNativeRegisterDemandSummary(summary, llvm::errs());
+  }
+  return summary;
+}
+
+void printNativeRegisterDemandSummary(
+    const NativeRegisterDemandSummary &summary, llvm::raw_ostream &os) {
+  os << "Native register demand: functions=" << summary.Functions.size()
+     << " demanded_values=" << summary.DemandedValues
+     << " call_out_edges=" << summary.CallOutEdges
+     << " external_boundary_read_bits=" << summary.ExternalBoundaryReadBits
+     << " missing_entry_channel_bits=" << summary.MissingEntryChannelBits
+     << " ir_unchanged=" << (summary.IrUnchanged ? "true" : "false") << "\n";
+}
+
+} // namespace notdec::bin2llvm

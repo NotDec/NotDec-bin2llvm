@@ -32,6 +32,8 @@ struct NativeLocalRegisterSSAOptions {
   // 同一份文件）。原型只影响"已知外部 callee 是否可能写某个寄存器"的判断。
   std::string ExternalPrototypesJsonPath;
   bool AttachMetadata = false;
+  // 把 pre-pass 的结构效应事实写到 !notdec.register.summary（Phase 2 消费）。
+  bool AttachFactsMetadata = true;
   // 出口锚点按只读活跃性（LiveOut）裁剪：pre-pass 多跑一遍 top-down liveness。
   // 仅供 Phase 1 的回放 A/B 验证使用；目标架构里这层判断由 Phase 2 的只读
   // demanded/liveness 分析负责。

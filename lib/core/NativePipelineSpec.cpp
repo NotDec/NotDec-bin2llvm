@@ -413,6 +413,19 @@ bool parseLocalRegisterSSAOptions(const Object &Options, StringRef Path,
                          Path, Error);
 }
 
+bool parseRegisterDemandOptions(const Object &Options, StringRef Path,
+                                NativeStageConfig &Stage, std::string &Error) {
+  if (!checkKeys(Options, {"print_summary", "sound", "ignored_registers"}, Path,
+                 Error)) {
+    return false;
+  }
+  NativeRegisterDemandConfig &Demand = Stage.RegisterDemand;
+  return readBool(Options, "print_summary", Demand.PrintSummary, Path, Error) &&
+         readBool(Options, "sound", Demand.Sound, Path, Error) &&
+         readStringArray(Options, "ignored_registers", Demand.IgnoredRegisters,
+                         Path, Error);
+}
+
 bool parseRegisterEliminationOptions(const Object &Options, StringRef Path,
                                      NativeStageConfig &Stage,
                                      std::string &Error) {
@@ -563,6 +576,8 @@ const NativeStageDescriptor StageDescriptors[] = {
      &parseLocalRegisterSSAOptions},
     {"boundary-materialize", NativeStageKind::BoundaryMaterialize,
      /*Repeatable=*/false, /*Filterable=*/false, &parseNoOptions},
+    {"register-demand-analysis", NativeStageKind::RegisterDemandAnalysis,
+     /*Repeatable=*/false, /*Filterable=*/false, &parseRegisterDemandOptions},
     {"register-elimination", NativeStageKind::RegisterElimination,
      /*Repeatable=*/false, /*Filterable=*/false,
      &parseRegisterEliminationOptions},
@@ -970,6 +985,17 @@ Object nativeStageOptionsToJson(const NativeStageConfig &Stage) {
     Options["external_prototypes"] = Local.ExternalPrototypes;
     Array Registers;
     for (const std::string &Register : Local.IgnoredRegisters) {
+      Registers.push_back(Register);
+    }
+    Options["ignored_registers"] = std::move(Registers);
+    break;
+  }
+  case NativeStageKind::RegisterDemandAnalysis: {
+    const NativeRegisterDemandConfig &Demand = Stage.RegisterDemand;
+    Options["print_summary"] = Demand.PrintSummary;
+    Options["sound"] = Demand.Sound;
+    Array Registers;
+    for (const std::string &Register : Demand.IgnoredRegisters) {
       Registers.push_back(Register);
     }
     Options["ignored_registers"] = std::move(Registers);

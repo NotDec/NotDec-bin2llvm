@@ -1391,21 +1391,10 @@ void FunctionBuilder::emitLocalExitAnchors() {
           if (entryIt != EntryRangeInputs.end() && resolve(entryIt->second) == value) {
             continue;
           }
-          // 纯 call_out 且就是同一寄存器：出口值就是"被调函数留下的该寄存器"，
-          // 不物化整条调用链——effect 事实已经表达"这些位可能被改写"，值本身
-          // 留到接口重建阶段按 LiveOut 落寄存器读（寄存器读就是这一刻的硬件
-          // 值，见 Arch2 §8 的表示准则）。
-          // 注意：别的寄存器的 call_out（例如 `%rax = 调用后的 %rdi`）是本地
-          // 拷贝，必须保留出口锚点，否则这个值就丢了。
-          if (auto *boundaryCall = llvm::dyn_cast<llvm::CallBase>(value)) {
-            if (std::optional<NativeRegisterBoundaryInfo> info =
-                    parseNativeRegisterBoundary(*boundaryCall);
-                info && info->Kind == NativeRegisterBoundaryKind::CallOut &&
-                info->Global == unit.Global) {
-              ++Summary.UnknownCallEffects;
-              continue;
-            }
-          }
+          // 出口锚点必须承载"被调函数留下的值"：call_out 的 pre 操作数里带着
+          // 被调函数没写的位（through 位），不发锚点这些位就随死值删除而丢失，
+          // Phase 2 只能落寄存器读（而寄存器全局里并没有这个值）。
+          // 只对"纯入口值"省略（隐式 MayBeDefined=0 / MayBeEntry=1）。
           llvm::IRBuilder<> builder(ret);
           createNativeRegisterBoundary(
               builder, NativeRegisterBoundaryKind::Exit, unit.Global,

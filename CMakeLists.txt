@@ -284,7 +284,7 @@ if (BUILD_TESTING)
       native_register_summary_test
   )
 
-  foreach(register_test_group core vararg stack peephole audit boundary localssa)
+  foreach(register_test_group core vararg stack peephole audit boundary localssa demand)
     add_executable(native_register_${register_test_group}_test
       tests/native_register_${register_test_group}_test.cpp
     )

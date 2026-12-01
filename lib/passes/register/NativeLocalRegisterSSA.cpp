@@ -98,7 +98,9 @@ runNativeLocalRegisterSSA(llvm::Module &module,
       unknownExternalEvidenceSlots(abi, module);
 
   NativeRegisterSummaryOptions summaryOptions;
-  summaryOptions.AttachMetadata = false;
+  // Phase 2 从 !notdec.register.summary 读结构效应事实（边界 IR 里已经没有
+  // 寄存器读写可以扫描了），所以这里必须把事实落到 metadata 上。
+  summaryOptions.AttachMetadata = options.AttachFactsMetadata;
   summaryOptions.PrintSummary = false;
   summaryOptions.IgnoredRegisters = eliminationOptions.IgnoredRegisters;
   summaryOptions.ExternalCallShapes = externalShapes;
