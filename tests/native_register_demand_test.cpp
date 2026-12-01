@@ -119,6 +119,17 @@ bool testCrossFunctionDemand() {
     ok &= expect(raxFacts != nullptr && maskEquals(raxFacts->BoundaryRead, 64, 0),
                  "internal call rare-return turned into a boundary read");
   }
+  // 需求事实喂给 shape 规则后，callee 的接口必须正好是 (RDI) -> RAX。
+  const notdec::bin2llvm::NativeRegisterDemandShapeFacts *calleeShape = nullptr;
+  for (const auto &shape : summary.Shapes) {
+    if (shape.FunctionName == "callee") {
+      calleeShape = &shape;
+    }
+  }
+  ok &= expect(calleeShape != nullptr, "callee demand shape missing");
+  ok &= expect(calleeShape != nullptr && calleeShape->Params == 1 &&
+                   calleeShape->Returns == 1,
+               "callee demand shape is not (RDI) -> RAX");
   return ok && verifyOk(module, "module failed verifier after cross function demand");
 }
 

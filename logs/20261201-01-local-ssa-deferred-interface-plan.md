@@ -661,10 +661,13 @@ stage `register-demand-analysis`（`--list-stages` 可见）：
 | 输入 | 函数 | 需求值 | call_out 边 | 外部边界读位 | 缺失入口通道位 | 只读 | 耗时/RSS |
 |---|---:|---:|---:|---:|---:|---|---|
 | fortune x86_64 | 17 | 4,674 | 201 | 128 | 600 | true | <1s |
-| hexx64 | 6,187 | 1,151,152 | 50,826 | 18,976 | 325,581 | true | 66s / 2.2 GB |
+| hexx64（修正后） | 6,187 | 1,163,224 | 1,099,571 | 19,112 | 62,586 | true | 66s / 2.25 GB |
 
 单测 `native_register_demand_test`（跨函数入口需求/返回活跃性、死入口读不产生
 需求、外部调用后 ABI 输出走调用返回值而非边界读）全绿。
+
+hexx64 的 shape 推导：6,187 个函数、13,994 个形参、4,399 个返回槽
+（旧 pipeline 同阶段的口径待 Phase 3 切换时再对比）。
 
 **实施中修正的一个设计错误**：Phase 1 曾经把"同一寄存器的纯 call_out"出口
 锚点省略掉（认为 effect 事实足够）。但 call_out 的 pre 操作数里带着被调函数
@@ -681,3 +684,41 @@ call_out 1.02M→1.20M、IR 373→400 MB；这是"边界 IR 自描述"的必要�
   字段一一绑定；
 - 逐调用点的 `ReturnEntry` 精化（区分 RealUse vs ReturnEntry 的传播路径）暂用
   旧公式 `EntryDemanded ∩ MayBeEntry ∩ MayBeDefined` 近似。
+
+### 6.8 Phase 2 修正与 shape 验证（2026-12-01 第三轮续）
+
+第一版 demand 分析有三个实际错误，都在 fortune 上暴露并修掉：
+
+1. **入口需求必须与 `MayUseEntry` 求交**。局部 SSA 把 callee-saved 的保存
+   （`store entry(RBX) -> 栈槽`）变回普通 store，store 是内存 sink，entry 值
+   于是被"观察"；但前向 effect 分析本来就把保存/恢复识别成存储值、不算语义
+   读（`MayUseEntry=0`）。需求 ⊆ 实际读 ⊆ MayUseEntry，所以
+   `EntryDemanded &= MayUseEntryMask` 是语义上有依据的过滤，不是启发式。
+   效果：fortune 的接口形参 66 → 17（旧 pipeline 同条件 19），
+   RBX/RBP/R12-R15 的假形参全部消失。
+2. **同一调用点的多条 boundary 节点要跨过彼此找真实调用**。一个调用点按
+   range 生成多条 call_in/call_out，它们是连续的：只有第一条紧贴调用。原来
+   `owningCall` 只看 `prev/next` 一条，导致大量 call_out 被判成"无 owner"、
+   按外部 callee 处理（`LiveOut` 传不上去、返回槽全丢）。修成跳过同类
+   boundary 调用再判定后，fortune 的 call_out 边 201 → 2156，shape 的返回
+   从 2 个恢复到 8 个。
+3. **寄存器坐标转换顺序**：`bits` 是节点宽度，`bits.shl(offset)` 在节点宽度
+   内左移会把位丢光；必须 `bits.zext(寄存器宽度).shl(offset)`。修掉后
+   FUN_3eb0 的 RAX LiveOut 从 0xFF 恢复成 0xFFFFFFFF。
+
+**shape 交叉验证**（fortune，和旧 pipeline 同输入、同条件；旧值取"停在
+interface-pruning 之前"的旧 pipeline 产物）：
+
+| 指标 | 旧 pipeline（pre-prune） | 新 demand shape |
+|---|---:|---:|
+| 有接口的函数 | 12 | 17（含旧 pipeline 已折叠/删除的 thunk） |
+| 形参总数 | 19 | 19 |
+| 返回槽函数数 | 5 | 9（多出 4 个 thunk/dtor 的 ABI 根返回，interface-pruning 可裁） |
+
+关键函数逐个一致：`FUN_3470 (RDI,RSI,RDX,RCX,R8,R9) -> i32`、
+`FUN_3eb0 (RDI,RSI) -> i32`、`FUN_27a0 (RDI,RAX) -> void`、
+`FUN_2000 () -> i64`、`main (RDI,RSI) -> void`（旧 pipeline：
+`main(i32, i64)`；我们的 RDI 只观察到低 32 位，宽度更精确）。
+
+`native_register_demand_test` 增加 shape 断言（callee 的 shape 必须是
+`(RDI) -> RAX`）。

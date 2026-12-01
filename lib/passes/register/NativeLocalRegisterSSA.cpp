@@ -3,6 +3,7 @@
 #include "RegisterEliminationInternal.h"
 
 #include "notdec-bin2llvm/passes/register/NativeRegisterSummary.h"
+#include "notdec-bin2llvm/passes/stack/NativeSpillReloadForward.h"
 
 #include "llvm/Analysis/CGSCCPassManager.h"
 #include "llvm/Analysis/LoopAnalysisManager.h"
@@ -91,6 +92,23 @@ runNativeLocalRegisterSSA(llvm::Module &module,
     return summary;
   }
   AbiFacts abi = collectAbiFacts(module, units);
+
+  // 前置规整：把"寄存器 spill 到固定栈槽、调用后 reload 回来再写回寄存器"的
+  // 模式前向成普通 SSA 值。否则局部 SSA 会把 callee-saved 的保存/恢复当成
+  // 真正的入口读，接口里凭空多出 RBX/RBP/R12-R15 形参。
+  {
+    std::vector<llvm::GlobalVariable *> registerGlobals;
+    registerGlobals.reserve(units.size());
+    for (auto &[global, unit] : units) {
+      (void)unit;
+      registerGlobals.push_back(global);
+    }
+    NativeSpillReloadForwardSummary spillForward =
+        forwardNativeSpillReloads(module, abi.StackPointer, registerGlobals);
+    if (options.PrintSummary) {
+      printNativeSpillReloadForwardSummary(spillForward, llvm::errs());
+    }
+  }
 
   NativeExternalCallShapeMap externalShapes =
       buildExternalCallShapes(module, units, abi, externalPrototypes);

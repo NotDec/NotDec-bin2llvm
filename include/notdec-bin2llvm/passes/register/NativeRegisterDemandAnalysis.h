@@ -77,9 +77,20 @@ struct NativeRegisterDemandCallsiteFacts {
   std::map<std::string, llvm::APInt> MissingEntry;
 };
 
+// 由需求事实按现有 shape 规则推出的"将要重建的接口"（Phase 3 的输入）。
+struct NativeRegisterDemandShapeFacts {
+  std::string FunctionName;
+  unsigned Params = 0;
+  unsigned Returns = 0;
+  bool VarArg = false;
+  std::map<std::string, int64_t> ParamWidths;
+  std::map<std::string, int64_t> ReturnWidths;
+};
+
 struct NativeRegisterDemandSummary {
   std::vector<NativeRegisterDemandFunctionFacts> Functions;
   std::vector<NativeRegisterDemandCallsiteFacts> Callsites;
+  std::vector<NativeRegisterDemandShapeFacts> Shapes;
   uint64_t DemandedValues = 0;
   uint64_t CallOutEdges = 0;
   uint64_t ExternalBoundaryReadBits = 0;

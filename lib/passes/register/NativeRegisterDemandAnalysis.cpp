@@ -138,18 +138,27 @@ readRegisterSummaryFacts(llvm::Module &module) {
   return result;
 }
 
-// 找 boundary 节点所属的真实调用：call_in 紧贴调用之前，call_out 紧贴之后。
+// 找 boundary 节点所属的真实调用。同一个调用点会按 range 生成多条 call_in /
+// call_out，它们是连续的：call_in 在调用前一段、call_out 在调用后一段。所以
+// 要跳过同类的 boundary 调用，找到真正的那条调用。
 llvm::CallBase *owningCall(llvm::CallInst &node,
                            NativeRegisterBoundaryKind kind) {
+  bool forward = kind == NativeRegisterBoundaryKind::CallIn;
   llvm::Instruction *candidate =
-      kind == NativeRegisterBoundaryKind::CallIn ? node.getNextNode()
-                                                 : node.getPrevNode();
-  auto *call = llvm::dyn_cast_or_null<llvm::CallBase>(candidate);
-  if (call == nullptr || parseNativeRegisterBoundary(*call).has_value() ||
-      !isAnalyzableCall(*call)) {
-    return nullptr;
+      forward ? node.getNextNode() : node.getPrevNode();
+  unsigned budget = 64;
+  while (candidate != nullptr && budget-- != 0) {
+    auto *call = llvm::dyn_cast<llvm::CallBase>(candidate);
+    if (call == nullptr) {
+      return nullptr;
+    }
+    if (parseNativeRegisterBoundary(*call).has_value()) {
+      candidate = forward ? call->getNextNode() : call->getPrevNode();
+      continue;
+    }
+    return isAnalyzableCall(*call) ? call : nullptr;
   }
-  return call;
+  return nullptr;
 }
 
 } // namespace
@@ -553,6 +562,18 @@ private:
     if (wanted.isZero()) {
       return;
     }
+    // 需求是"实际读"的子集：MayUseEntry 是前向 effect 分析在原 IR 上算出来的
+    // 入口读集合，它把 callee-saved 的保存/恢复（存到栈槽再读回）识别成存储
+    // 值、不算语义读。局部 SSA 把保存写变回普通 store 后，这些位会重新看起来
+    // 像"被观察"，必须用 MayUseEntry 过滤掉，否则接口里会凭空多出
+    // RBX/RBP/R12-R15 形参。
+    const SummaryRegisterFact *fact = factFor(function, global);
+    if (fact != nullptr) {
+      wanted &= normalize(fact->MayUseEntryMask, width);
+      if (wanted.isZero()) {
+        return;
+      }
+    }
     llvm::APInt &stored = EntryDemanded[function][global];
     if (stored.getBitWidth() != width) {
       stored = llvm::APInt(width, 0);
@@ -608,8 +629,9 @@ private:
     unsigned width = Widths.at(info.Global);
     llvm::APInt nodeMask = rangeMask(width, info.BitOffset, info.BitWidth);
     // 统一换到寄存器坐标再和 MayBeDefined / ABI 输出掩码求交。
+    // 先扩到寄存器宽度再移位：bits 只有 node 宽度，直接 shl 会把位丢掉。
     llvm::APInt wanted =
-        bits.shl(info.BitOffset).zextOrTrunc(width) & nodeMask;
+        bits.zextOrTrunc(width).shl(info.BitOffset) & nodeMask;
     if (wanted.isZero()) {
       return;
     }
@@ -660,9 +682,10 @@ private:
         switch (info->Kind) {
         case NativeRegisterBoundaryKind::Entry:
           if (llvm::Function *function = call->getFunction()) {
-            addEntryDemanded(function, info->Global,
-                             bits.shl(info->BitOffset)
-                                 .zextOrTrunc(Widths.at(info->Global)));
+            unsigned regWidth = Widths.at(info->Global);
+            addEntryDemanded(
+                function, info->Global,
+                bits.zextOrTrunc(regWidth).shl(info->BitOffset));
           }
           return true;
         case NativeRegisterBoundaryKind::CallIn:
@@ -837,6 +860,75 @@ private:
     }
   }
 
+  void buildShapes(NativeRegisterDemandSummary &summary) {
+    // 用需求事实合成为 shape 规则消费的 facts：MayUseEntry 换成 EntryDemanded，
+    // LiveOut/ReturnEntry 用需求分析的精确结果。这样 shapeForInternalFunction
+    // 的既有规则（ABI 顺序、中段位段、float 返回、变参…）可以直接复用。
+    std::map<llvm::Function *, FunctionSummaryFacts> synth;
+    for (llvm::Function &function : Module) {
+      if (function.isDeclaration()) {
+        continue;
+      }
+      FunctionSummaryFacts facts;
+      auto factIt = Facts.find(&function);
+      if (factIt != Facts.end()) {
+        facts = factIt->second;
+      }
+      for (auto &[global, unit] : Units) {
+        unsigned width = Widths[global];
+        if (width == 0) {
+          continue;
+        }
+        SummaryRegisterFact &reg = facts.Registers[unit.Name];
+        if (reg.MayBeDefinedMask.getBitWidth() == 0) {
+          reg.MayBeDefinedMask = llvm::APInt(width, 0);
+          reg.MayBeEntryMask = llvm::APInt::getAllOnes(width);
+          reg.MayUseEntryMask = llvm::APInt(width, 0);
+        }
+        llvm::APInt entry = normalize(entryMask(&function, global), width);
+        llvm::APInt live = normalize(liveMask(&function, global), width);
+        llvm::APInt defined = normalize(reg.MayBeDefinedMask, width);
+        llvm::APInt mayEntry = normalize(reg.MayBeEntryMask, width);
+        reg.MayUseEntryMask = entry;
+        reg.MayUseEntry = !entry.isZero();
+        reg.LiveOutMask = live;
+        reg.LiveOut = !live.isZero();
+        reg.ReturnEntryMask = entry & mayEntry & defined;
+      }
+      synth[&function] = std::move(facts);
+    }
+    for (llvm::Function &function : Module) {
+      if (function.isDeclaration()) {
+        continue;
+      }
+      // 和生产路径一致：遵守 ABI 的函数也走 shapeForInternalFunction，只是
+      // 形参被限制在 ABI 输入寄存器；返回槽仍由 LiveOut ∩ MayBeDefined 决定。
+      AbiConvention own = abiConventionFor(function, /*abiForAllFunctions=*/false);
+      SignatureShape shape =
+          shapeForInternalFunction(function, Units, synth, Abi, own, false);
+      NativeRegisterDemandShapeFacts out;
+      out.FunctionName =
+          (own == AbiConvention::Internal ? "" : "ext:") +
+          function.getName().str();
+      out.VarArg = shape.VarArg;
+      for (const NativeSignatureSlot &slot : shape.Params) {
+        ++out.Params;
+        if (slot.Unit != nullptr) {
+          out.ParamWidths[slot.Unit->Name] +=
+              static_cast<int64_t>(slot.SizeBits);
+        }
+      }
+      for (const NativeSignatureSlot &slot : shape.Returns) {
+        ++out.Returns;
+        if (slot.Unit != nullptr) {
+          out.ReturnWidths[slot.Unit->Name] +=
+              static_cast<int64_t>(slot.SizeBits);
+        }
+      }
+      summary.Shapes.push_back(std::move(out));
+    }
+  }
+
   NativeRegisterDemandSummary buildSummary() {
     NativeRegisterDemandSummary summary;
     for (auto &[global, unit] : Units) {
@@ -895,6 +987,7 @@ private:
       out.MissingEntry = std::move(facts.MissingEntry);
       summary.Callsites.push_back(std::move(out));
     }
+    buildShapes(summary);
     summary.DemandedValues = DemandedValuesSeen;
     summary.CallOutEdges = CallOutEdgeCount;
     summary.MissingEntryChannelBits = MissingEntryChannelBits;
@@ -1005,6 +1098,63 @@ void printNativeRegisterDemandSummary(
      << " external_boundary_read_bits=" << summary.ExternalBoundaryReadBits
      << " missing_entry_channel_bits=" << summary.MissingEntryChannelBits
      << " ir_unchanged=" << (summary.IrUnchanged ? "true" : "false") << "\n";
+  uint64_t params = 0;
+  uint64_t returns = 0;
+  uint64_t varargs = 0;
+  uint64_t internalShapes = 0;
+  for (const auto &shape : summary.Shapes) {
+    ++internalShapes;
+    params += shape.Params;
+    returns += shape.Returns;
+    varargs += shape.VarArg ? 1 : 0;
+  }
+  os << "Native register demand shapes: internal_functions=" << internalShapes
+     << " params=" << params << " returns=" << returns
+     << " varargs=" << varargs << "\n";
+  const char *dumpName = ::getenv("NOTDEC_DEMAND_DUMP");
+  if (dumpName != nullptr) {
+    for (const auto &function : summary.Functions) {
+      if (function.FunctionName != dumpName) {
+        continue;
+      }
+      os << "demand dump fn=" << function.FunctionName << "\n";
+      for (const auto &[name, reg] : function.Registers) {
+        auto hex = [](const llvm::APInt &mask) {
+          if (mask.getBitWidth() == 0 || mask.isZero()) {
+            return std::string("0");
+          }
+          llvm::SmallVector<char, 32> text;
+          mask.toStringUnsigned(text, 16);
+          return std::string(text.begin(), text.end());
+        };
+        os << "  " << name << " def=0x" << hex(reg.MayBeDefined)
+           << " entry=0x" << hex(reg.MayBeEntry) << " use=0x"
+           << hex(reg.MayUseEntry) << " demanded=0x" << hex(reg.EntryDemanded)
+           << " liveout=0x" << hex(reg.LiveOut) << " returnEntry=0x"
+           << hex(reg.ReturnEntry) << " boundary=0x" << hex(reg.BoundaryRead)
+           << " ext=0x" << hex(reg.ExternalReturn) << "\n";
+      }
+    }
+  }
+  for (const auto &shape : summary.Shapes) {
+    os << "  shape " << shape.FunctionName << " params=" << shape.Params
+       << " returns=" << shape.Returns;
+    if (!shape.ParamWidths.empty()) {
+      os << " p:[";
+      for (const auto &[name, bits] : shape.ParamWidths) {
+        os << name << "=" << bits << " ";
+      }
+      os << "]";
+    }
+    if (!shape.ReturnWidths.empty()) {
+      os << " r:[";
+      for (const auto &[name, bits] : shape.ReturnWidths) {
+        os << name << "=" << bits << " ";
+      }
+      os << "]";
+    }
+    os << "\n";
+  }
 }
 
 } // namespace notdec::bin2llvm
