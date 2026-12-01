@@ -1,6 +1,6 @@
 # dsh 命令行委派任务使用说明
 
-适用版本：DSH 0.2.3-alpha.2（执行前用 `dsh --version` 核对）
+适用版本：DSH 0.2.2-rc.1 ～ 0.2.3-alpha.2（执行前用 `dsh --version` 核对；不同小版本的 JSON 事件细节见 §7.3）
 默认权限：完全访问（danger-full-access）+ 无人值守（approval: never）
 
 ## 1. 这是什么
@@ -29,10 +29,26 @@
 
 1. `command -v dsh` 能找到可执行文件；找不到就停止并报告，不要自行安装。
 2. `dsh --version` 记录版本。
-3. 模型凭据：`DEEPSEEK_API_KEY` 必须在环境变量里，或在运行目录的 `.env`、
-   或 `$DSH_HOME/.env`。headless 不读取 GUI 里保存的 key。
+3. 模型凭据：`DEEPSEEK_API_KEY`（或自定义 provider 对应的 `apiKeyEnv`，如 `OPENCODE_GO_API_KEY`）必须在环境变量里，或在运行目录的 `.env`、
+   或 `$DSH_HOME/.env`。
+   - **原因**：`headless` profile 默认把 `@deepseek-ai/dsh-credentials-local` 设为 `disabled: true`（可用 `dsh --profile headless --dump-config` 确认），因此不会读取 Web/GUI 里保存的 key。
+   - 若本机 Web profile 配置了自定义 provider（例如 `~/.dsh/profiles/web/cordis.patch.yml` 中的 `opencode-go`），可在调用时追加 `--patch ~/.dsh/profiles/web/cordis.patch.yml`，并同样通过环境变量 / `.env` / `$DSH_HOME/.env` 提供该 provider 声明的 `apiKeyEnv`。
 4. 在目标任务所在目录运行命令；该目录会成为会话的工作目录。
 5. 首次使用 headless profile 会自动初始化，第一次启动会慢一些。
+
+### 3.1 预检（Preflight，派发正式工单前必跑）
+
+在连续委派多个工单之前，先做一次只读预检，避免环境/凭据问题浪费规划与等待时间：
+
+    command -v dsh && dsh --version
+    timeout 60 dsh --profile headless \
+      --permission-mode danger-full-access \
+      --json "只回答 OK，不要调用任何工具，不要修改任何文件。" \
+      > /tmp/dsh-ping.jsonl 2> /tmp/dsh-ping.err
+    echo "exit=$?"
+    tail -n 3 /tmp/dsh-ping.jsonl
+
+只有 `exit=0` 且 `final.reason.kind == "completed"` 才继续派发正式工单；若返回 `dsh: MISSING_CREDENTIAL`（退出 1），先配置 `DEEPSEEK_API_KEY`（环境变量、工作目录 `.env` 或 `$DSH_HOME/.env`）再启动。
 
 ## 4. 最小可用调用
 
@@ -81,6 +97,26 @@
 
 任务越像“工单”，一次跑完的概率越高。不要写“帮我看看这个仓库”这种开放式任务。
 
+### 6.1 本仓库（NotDec-bin2llvm）工单附加规范与验收闭环
+
+在本仓库通过 `dsh` 执行多步迭代时，主 agent（规划/编排者）与 `dsh`（执行者）应遵守以下协作约定：
+
+1. **工单必须写明增量构建与快照入口**：
+   - 写明目标单测的增量构建命令（例如 `ninja -C build native_register_interface_test notdec-native-llvm`），禁止无故全量重编或跑耗时过长的无关目标；
+   - 涉及 `hexx64` / Bench2 验证时，必须按 `DEBUG.md` §2.1.1 / §2.1.2 指定已有 `.bc` 快照路径与 `--start-stage`（例如 `/tmp/phase0-base-snap/000-instcombine-after.bc`），避免每次从 ELF 重新 lift；
+   - 写明 LLVM 22 校验命令（`/sn640/NotDec/llvm-22.1.0.obj/bin/llvm-as` 与 `opt -passes=verify`），禁止使用系统 `llvm-as`/`opt`。
+2. **工单必须写明 `git` 与文件修改边界**：
+   - 明确列出允许修改的文件/目录，明确禁止 `git push` 和越界修改；
+   - 若要求 `dsh` 提交，写明仅在验收全部通过后提交，否则保留工作区改动由编排者审查。
+3. **单工单单目标（一次只解决一类根因）**：
+   - 不要把“修语义 bug + 重写外部推断 + 术语重构”塞进同一个 `dsh` 会话；拆成独立工单，每步都有可量化的前后对比指标。
+4. **编排者强制二次审计（不盲信 `dsh` 自报结果）**：
+   每轮 `dsh` 退出后，编排者必须依次核查：
+   - 退出码为 `0` 且 `final.reason.kind == "completed"`；
+   - 读实际 `git diff`（检查是否引入不 sound 的特判、是否触碰越界文件、是否遗漏边界条件）；
+   - 独立复核关键指标与抽查真实 IR 语义（必要时跑 `--register-read-audit` 或比对旧基线 IR）；
+   - 通过后再把结果记入对应 `logs/` 规划文件并派发下一工单；未通过则基于同一 `session-id`（见 §8）或开新工单精准纠偏。
+
 ## 7. 判读结果
 
 ### 7.1 事件流
@@ -110,7 +146,7 @@
 
 ### 7.3 常见误读
 
-- `error` 事件且没有 `final`：runner 没跑起来（参数、凭据、配置问题），不是任务失败。
+- `error` 事件且没有 `final`，**或** `final.reason.kind == "error"` 且 `final.reason.error.code` 为 `MISSING_CREDENTIAL` 等配置错误码（DSH `0.2.2-rc.1` 实测在缺凭据时会同时输出 `status`、`final(reason.kind="error")` 与 stderr `dsh: MISSING_CREDENTIAL: ...`）：均属于 runner/环境未就绪，不是任务本身失败。
 - `tool_result` 里的 `completed` 只表示“工具返回了”，其中 shell 命令仍可能是非零退出。
 - 事件里的长字段会被截断（单键 8 KiB、单行 32 KiB）；需要完整内容去会话日志里读。
 - 退出码 1 且 stderr 是 `dsh: <code>: <message>`：配置或凭据错误，先修环境再重跑。
@@ -118,6 +154,10 @@
 ### 7.4 快速提取
 
     jq -c 'select(.type=="session" or .type=="final" or .type=="error")' run.jsonl
+
+脚本判定成功示例：
+
+    jq -e 'select(.type=="final") | .reason.kind == "completed"' run.jsonl >/dev/null
 
 没有 `jq` 就取第一行和最后一行解析，或按行 `grep`。
 
@@ -156,6 +196,7 @@
 |---|---|---|
 | `command not found: dsh` | PATH 问题 | 停止，报告，不要自行安装 |
 | `dsh: <code>: <message>`，退出 1 | 凭据/配置/参数错误 | 按 code 修环境；不是任务失败 |
+| `dsh: TRANSPORT: ... ECONNRESET` | 宿主 shell 注入了 `LD_PRELOAD=libproxychains.so.4`，导致 Node.js 异步 TLS 建连失败 | 经用户确认允许直连时用 `env -u LD_PRELOAD dsh ...`，或改用 `HTTP_PROXY`/`HTTPS_PROXY` + `NODE_USE_ENV_PROXY=1` |
 | 输出空行，退出 1 | 没有产生任何 assistant 消息 | 检查任务是否为空、模型是否可用 |
 | 退出 0 但 `final.reason.kind != completed` | 轮次没正常闭合 | 按失败报告，不要重试 |
 | `session ... already owned` | 同会话有别的进程在写 | 等它退出，或换新会话 |

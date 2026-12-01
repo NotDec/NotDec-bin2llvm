@@ -290,6 +290,110 @@ bool testPartialWriteThroughBitsUsePre() {
   return ok && verifyOk(module, "module failed verifier after through bits");
 }
 
+// 跨块下沉回归：前驱块里的 call 产生返回值，只在条件分支的一个后继块里读
+// 寄存器。call_out 即使被 InstCombine/SimplifyCFG 搬到后继块，也必须按
+// callsiteId 找回调用点，用调用返回值替换，而不是落 clobber_read。
+bool testCallOutSinksToSuccessorBlock() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-callout-sink", context);
+  attachTestAbi(module);
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  auto *sink = new llvm::GlobalVariable(
+      module, llvm::Type::getInt64Ty(context), false,
+      llvm::GlobalValue::ExternalLinkage, nullptr, "sink64");
+
+  auto *randomType =
+      llvm::FunctionType::get(llvm::Type::getInt64Ty(context), {}, false);
+  (void)llvm::Function::Create(randomType, llvm::GlobalValue::ExternalLinkage,
+                               "random", module);
+
+  auto *conditional = new llvm::GlobalVariable(
+      module, llvm::Type::getInt1Ty(context), false,
+      llvm::GlobalValue::ExternalLinkage, nullptr, "conditional");
+  auto *mainType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *main = llvm::Function::Create(
+      mainType, llvm::GlobalValue::ExternalLinkage, "sunk_call_main", module);
+  llvm::BasicBlock *entry = llvm::BasicBlock::Create(context, "entry", main);
+  llvm::BasicBlock *use = llvm::BasicBlock::Create(context, "use", main);
+  llvm::BasicBlock *exit = llvm::BasicBlock::Create(context, "exit", main);
+  llvm::IRBuilder<> entryBuilder(entry);
+  llvm::Value *randomValue =
+      entryBuilder.CreateCall(randomType, module.getFunction("random"));
+  (void)randomValue;
+  llvm::Value *condition = entryBuilder.CreateLoad(
+      llvm::Type::getInt1Ty(context), conditional, "condition");
+  entryBuilder.CreateCondBr(condition, use, exit);
+
+  llvm::IRBuilder<> useBuilder(use);
+  llvm::Value *after = loadRegister(useBuilder, rax, "RAX", "rax.after");
+  llvm::Value *remainder = useBuilder.CreateSRem(
+      after, llvm::ConstantInt::get(llvm::Type::getInt64Ty(context), 100),
+      "remainder");
+  useBuilder.CreateStore(remainder, sink);
+  useBuilder.CreateBr(exit);
+
+  llvm::IRBuilder<> exitBuilder(exit);
+  exitBuilder.CreateRetVoid();
+
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  bool ok = summary.RemainingBoundaryNodes == 0;
+  main = module.getFunction("sunk_call_main");
+  ok &= expect(main != nullptr, "sunk call main function is missing");
+  if (main == nullptr) {
+    return false;
+  }
+  llvm::CallBase *randomCall = nullptr;
+  llvm::StoreInst *stored = nullptr;
+  bool sawClobberRead = false;
+  for (const llvm::Instruction &inst : llvm::instructions(*main)) {
+    if (const auto *call = llvm::dyn_cast<llvm::CallBase>(&inst)) {
+      llvm::Function *callee = call->getCalledFunction();
+      if (callee != nullptr && callee->getName() == "random") {
+        randomCall = const_cast<llvm::CallBase *>(call);
+      }
+      if (callee != nullptr &&
+          callee->getName().starts_with("notdec.partial_read")) {
+        sawClobberRead = true;
+      }
+    }
+    if (const auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+      if (store->getPointerOperand() == sink) {
+        stored = const_cast<llvm::StoreInst *>(store);
+      }
+    }
+  }
+  ok &= expect(randomCall != nullptr, "random call disappeared");
+  ok &= expect(!sawClobberRead, "sunk call_out degraded to a register read");
+  ok &= expect(stored != nullptr, "post-call value was not stored");
+  if (stored != nullptr) {
+    llvm::Value *value = stored->getValueOperand();
+    auto *remainder = llvm::dyn_cast<llvm::BinaryOperator>(value);
+    ok &= expect(remainder != nullptr &&
+                     remainder->getOpcode() == llvm::Instruction::SRem,
+                 "stored value is not the expected srem");
+    if (remainder != nullptr && randomCall != nullptr) {
+      llvm::Value *operand = remainder->getOperand(0);
+      while (auto *cast = llvm::dyn_cast<llvm::CastInst>(operand)) {
+        operand = cast->getOperand(0);
+      }
+      ok &= expect(operand == randomCall,
+                   "srem input does not come directly from the call return");
+    }
+  }
+  for (const llvm::Instruction &inst : llvm::instructions(*main)) {
+    ok &= expect(notdec::bin2llvm::getNativeRegisterCallsiteId(inst) == 0,
+                 "temporary callsite metadata survived finalize");
+  }
+  return ok && verifyOk(module, "module failed verifier after sunk call_out");
+}
+
 } // namespace
 
 int main() {
@@ -298,5 +402,6 @@ int main() {
   ok &= testExternalCallKeepsRegisterInterface();
   ok &= testNarrowParameterConnects();
   ok &= testPartialWriteThroughBitsUsePre();
+  ok &= testCallOutSinksToSuccessorBlock();
   return ok ? 0 : 1;
 }

@@ -212,7 +212,36 @@ private:
     NativeRegisterBoundaryInfo Info;
   };
 
+  llvm::CallBase *ownerOf(llvm::CallInst &node,
+                          const NativeRegisterBoundaryInfo &info) {
+    if (info.CallsiteId != 0 && node.getFunction() != nullptr) {
+      auto it = CallsiteById.find({node.getFunction(), info.CallsiteId});
+      if (it != CallsiteById.end()) {
+        return it->second;
+      }
+    }
+    // 兼容没有 callsiteId 的手写/旧 IR：退回相邻指令扫描。
+    return owningCall(node, info.Kind);
+  }
+
   void index() {
+    // 先按 !notdec.callsite 建 (Function*, id) -> 真实 call 索引，再挂
+    // call_in/call_out；这样即使边界节点被 InstCombine 下沉到后继块也能归属。
+    for (llvm::Function &function : Module) {
+      if (function.isDeclaration()) {
+        continue;
+      }
+      for (llvm::Instruction &inst : llvm::instructions(function)) {
+        auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+        if (call == nullptr || !isAnalyzableCall(*call)) {
+          continue;
+        }
+        uint64_t callsiteId = getNativeRegisterCallsiteId(*call);
+        if (callsiteId != 0) {
+          CallsiteById[{&function, callsiteId}] = call;
+        }
+      }
+    }
     for (llvm::Function &function : Module) {
       if (function.isDeclaration()) {
         continue;
@@ -232,8 +261,7 @@ private:
           ExitNodes[&function].push_back(call);
           break;
         case NativeRegisterBoundaryKind::CallIn: {
-          llvm::CallBase *owner =
-              owningCall(*call, NativeRegisterBoundaryKind::CallIn);
+          llvm::CallBase *owner = ownerOf(*call, *info);
           if (owner != nullptr) {
             CallIns[owner][RegisterRangeKey{info->Global, info->BitOffset,
                                             info->BitWidth}] = call;
@@ -241,8 +269,7 @@ private:
           break;
         }
         case NativeRegisterBoundaryKind::CallOut: {
-          llvm::CallBase *owner =
-              owningCall(*call, NativeRegisterBoundaryKind::CallOut);
+          llvm::CallBase *owner = ownerOf(*call, *info);
           if (owner != nullptr) {
             CallOuts[owner][RegisterRangeKey{info->Global, info->BitOffset,
                                              info->BitWidth}] = call;
@@ -382,8 +409,7 @@ private:
             parseNativeRegisterBoundary(*call);
         if (boundary) {
           if (boundary->Kind == NativeRegisterBoundaryKind::CallIn) {
-            llvm::CallBase *owner =
-                owningCall(*call, NativeRegisterBoundaryKind::CallIn);
+            llvm::CallBase *owner = ownerOf(*call, *boundary);
             llvm::Function *callee =
                 owner != nullptr ? owner->getCalledFunction() : nullptr;
             bool calleeHasFacts =
@@ -670,8 +696,7 @@ private:
     if (wanted.isZero()) {
       return;
     }
-    llvm::CallBase *owner =
-        owningCall(*node, NativeRegisterBoundaryKind::CallOut);
+    llvm::CallBase *owner = ownerOf(*node, info);
     llvm::Function *callee =
         owner != nullptr ? owner->getCalledFunction() : nullptr;
     const SummaryRegisterFact *calleeFact =
@@ -1060,6 +1085,7 @@ private:
   std::set<std::string> Ignored;
   std::map<llvm::GlobalVariable *, unsigned> Widths;
   std::map<llvm::Function *, std::vector<llvm::CallInst *>> ExitNodes;
+  std::map<std::pair<llvm::Function *, uint64_t>, llvm::CallBase *> CallsiteById;
   std::map<llvm::CallBase *, std::map<RegisterRangeKey, llvm::CallInst *>>
       CallIns;
   std::map<llvm::CallBase *, std::map<RegisterRangeKey, llvm::CallInst *>>

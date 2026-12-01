@@ -367,6 +367,7 @@ public:
     // 边界 IR 上先清掉"只保存进 native frame、槽从未被读"的死保存：这些
     // store 会把入口值误当成被观察，需求分析和接口都会多出形参。
     eraseDeadNativeFrameSaves(Module);
+    indexCallsiteBindings();
     gatherDemandAndShapes();
     if (Options.DryRun) {
       reportShapes();
@@ -723,6 +724,63 @@ private:
       }
     }
     return false;
+  }
+
+  llvm::CallBase *callsiteOwner(llvm::Function *function, uint64_t id) const {
+    if (function == nullptr || id == 0) {
+      return nullptr;
+    }
+    auto it = CallsiteById.find({function, id});
+    return it == CallsiteById.end() ? nullptr : it->second;
+  }
+
+  void indexCallsiteBindings() {
+    CallsiteById.clear();
+    CallInsByOwner.clear();
+    CallOutsByOwner.clear();
+    for (llvm::Function &function : Module) {
+      if (function.isDeclaration()) {
+        continue;
+      }
+      for (llvm::Instruction &inst : llvm::instructions(function)) {
+        auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+        if (call == nullptr || !isAnalyzableCall(*call)) {
+          continue;
+        }
+        uint64_t id = getNativeRegisterCallsiteId(*call);
+        if (id == 0) {
+          continue;
+        }
+        CallsiteById[{&function, id}] = call;
+        CallInsByOwner[call];
+        CallOutsByOwner[call];
+      }
+    }
+    for (llvm::Function &function : Module) {
+      if (function.isDeclaration()) {
+        continue;
+      }
+      for (llvm::Instruction &inst : llvm::instructions(function)) {
+        auto *node = llvm::dyn_cast<llvm::CallInst>(&inst);
+        if (node == nullptr) {
+          continue;
+        }
+        std::optional<NativeRegisterBoundaryInfo> info =
+            parseNativeRegisterBoundary(*node);
+        if (!info || info->CallsiteId == 0) {
+          continue;
+        }
+        llvm::CallBase *owner = callsiteOwner(&function, info->CallsiteId);
+        if (owner == nullptr) {
+          continue;
+        }
+        if (info->Kind == NativeRegisterBoundaryKind::CallIn) {
+          CallInsByOwner[owner].push_back(node);
+        } else if (info->Kind == NativeRegisterBoundaryKind::CallOut) {
+          CallOutsByOwner[owner].push_back(node);
+        }
+      }
+    }
   }
 
   void gatherDemandAndShapes() {
@@ -1217,6 +1275,12 @@ private:
 
   // 调用点之前连续的一批 call_in（同一调用按 range 生成多条）。
   std::vector<llvm::CallInst *> callInsBefore(llvm::Instruction *call) {
+    if (auto *base = llvm::dyn_cast_or_null<llvm::CallBase>(call)) {
+      auto indexed = CallInsByOwner.find(base);
+      if (indexed != CallInsByOwner.end()) {
+        return indexed->second;
+      }
+    }
     // 证据节点在插入后可能被后续生成的实参计算指令（trunc/lshr/…）与调用
     // 隔开，所以不能只看紧邻的一条：向前扫到"上一个真正的调用"为止，跳过
     // 普通指令和上一调用的 call_out。
@@ -1244,6 +1308,12 @@ private:
   }
 
   std::vector<llvm::CallInst *> callOutsAfter(llvm::Instruction *call) {
+    if (auto *base = llvm::dyn_cast_or_null<llvm::CallBase>(call)) {
+      auto indexed = CallOutsByOwner.find(base);
+      if (indexed != CallOutsByOwner.end()) {
+        return indexed->second;
+      }
+    }
     std::vector<llvm::CallInst *> result;
     llvm::Instruction *cursor = call != nullptr ? call->getNextNode() : nullptr;
     unsigned budget = 4096;
@@ -1308,7 +1378,9 @@ private:
           continue;
         }
         llvm::Function *callee = call->getCalledFunction();
-        if (callee == nullptr || NewFunctions.count(callee) == 0) {
+        if (callee == nullptr ||
+            (NewFunctions.count(callee) == 0 &&
+             ExternalShapes.count(callee) == 0)) {
           continue;
         }
         calls.push_back(call);
@@ -1398,10 +1470,6 @@ private:
   void rewriteInternalCall(llvm::CallBase &call) {
     llvm::Function *callee = call.getCalledFunction();
     auto newIt = NewFunctions.find(callee);
-    if (newIt == NewFunctions.end()) {
-      return;
-    }
-    llvm::Function *newCallee = newIt->second;
     auto shapeIt = Shapes.find(callee);
     bool externalCallee = false;
     if (shapeIt == Shapes.end()) {
@@ -1413,6 +1481,22 @@ private:
     }
     const SignatureShape &shape = shapeIt->second;
     std::vector<llvm::CallInst *> callIns = callInsBefore(&call);
+    std::vector<llvm::CallInst *> callOuts = callOutsAfter(&call);
+    // 外部声明已经就是 shape 的类型（没有重建新声明）：原 call 本身就是
+    // 返回值载体。只在它确实有绑定的 call_out 时消费证据，避免改变没有
+    // call_out 的外部调用原有物化行为。
+    if (newIt == NewFunctions.end()) {
+      if (callOuts.empty()) {
+        return;
+      }
+      for (llvm::CallInst *node : callIns) {
+        node->eraseFromParent();
+      }
+      rewriteCallOuts(*callee, shape, &call, externalCallee, callOuts);
+      ++Summary.CallsRewritten;
+      return;
+    }
+    llvm::Function *newCallee = newIt->second;
     llvm::IRBuilder<> builder(&call);
     std::vector<llvm::Value *> args;
     args.reserve(shape.Params.size());
@@ -1443,21 +1527,34 @@ private:
     }
     call.eraseFromParent();
     ++Summary.CallsRewritten;
-    rewriteCallOuts(*callee, shape, callPointer, externalCallee);
+    rewriteCallOuts(*callee, shape, callPointer, externalCallee, callOuts);
   }
 
   void rewriteCallOuts(llvm::Function &callee, const SignatureShape &shape,
-                       llvm::Instruction *newCall, bool externalCallee) {
-    std::vector<llvm::CallInst *> outs = callOutsAfter(newCall);
+                       llvm::Instruction *newCall, bool externalCallee,
+                       llvm::ArrayRef<llvm::CallInst *> outs) {
     if (outs.empty()) {
       return;
     }
     auto factsIt = FactIndex.find(&callee);
+    std::unique_ptr<llvm::DominatorTree> domTree;
     for (llvm::CallInst *node : outs) {
       std::optional<NativeRegisterBoundaryInfo> info =
           parseNativeRegisterBoundary(*node);
       if (!info) {
         continue;
+      }
+      // newCall 必须支配 call_out 所在位置才能用返回值替换；被移动/异常
+      // 布局不满足时退回寄存器读兜底。
+      bool returnDominates = newCall != nullptr &&
+                             !newCall->getType()->isVoidTy() &&
+                             newCall->getFunction() == node->getFunction();
+      if (returnDominates) {
+        if (!domTree) {
+          domTree =
+              std::make_unique<llvm::DominatorTree>(*node->getFunction());
+        }
+        returnDominates = domTree->dominates(newCall, node);
       }
       llvm::IRBuilder<> builder(node);
       unsigned regWidth = Widths[info->Global];
@@ -1476,7 +1573,7 @@ private:
       std::vector<std::tuple<llvm::Value *, unsigned, unsigned>> parts;
       std::set<unsigned> coveredBits;
       // 返回槽覆盖的位：从调用返回值里取。
-      if (newCall != nullptr && !newCall->getType()->isVoidTy()) {
+      if (returnDominates) {
         for (unsigned index = 0; index < shape.Returns.size(); ++index) {
           const NativeSignatureSlot &slot = shape.Returns[index];
           if (slot.Unit == nullptr || slot.Unit->Global != info->Global) {
@@ -1801,6 +1898,8 @@ private:
     runInterfaceSimplification(Module);
     eraseDeadNativeFrameSaves(Module);
     runInterfaceSimplification(Module);
+    // !notdec.callsite 只是局部 SSA 到接口重建之间的临时绑定，不进入最终 IR。
+    removeNativeRegisterCallsiteMetadata(Module);
   }
 
   llvm::Module &Module;
@@ -1815,6 +1914,9 @@ private:
   std::map<llvm::Function *, SignatureShape> Shapes;
   NativeExternalPrototypeMap Prototypes;
   std::map<llvm::Function *, SignatureShape> ExternalShapes;
+  std::map<std::pair<llvm::Function *, uint64_t>, llvm::CallBase *> CallsiteById;
+  std::map<llvm::CallBase *, std::vector<llvm::CallInst *>> CallInsByOwner;
+  std::map<llvm::CallBase *, std::vector<llvm::CallInst *>> CallOutsByOwner;
   // 重建后的 Function 对象 → shape（旧对象在 Shapes 里；类型没变的函数直接复用）。
   std::map<llvm::Function *, const SignatureShape *> ActiveShapes;
   std::map<llvm::Function *, llvm::Function *> NewFunctions;

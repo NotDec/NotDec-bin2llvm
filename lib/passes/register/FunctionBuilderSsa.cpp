@@ -1054,6 +1054,71 @@ bool isCallClobberDerived(llvm::Value *value, llvm::GlobalVariable *global) {
 }
 } // namespace
 
+void FunctionBuilder::assignLocalCallsiteIds() {
+    LocalCallsiteIds.clear();
+    LocalCallsitesById.clear();
+    std::vector<llvm::CallBase *> calls;
+    for (llvm::Instruction &inst : llvm::instructions(Function)) {
+      auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+      if (call != nullptr && isAnalyzableCall(*call)) {
+        calls.push_back(call);
+      }
+    }
+    // 保留输入 IR 上已有的合法编号（重跑本 pass 时 call_in/call_out 仍绑定
+    // 同一个 call），重复编号的后者重新分配。
+    std::set<uint64_t> used;
+    for (llvm::CallBase *call : calls) {
+      uint64_t id = getNativeRegisterCallsiteId(*call);
+      if (id == 0 || !used.insert(id).second) {
+        continue;
+      }
+      LocalCallsiteIds[call] = id;
+      LocalCallsitesById[id] = call;
+      setNativeRegisterCallsiteId(*call, id);
+    }
+    NextLocalCallsiteId = 1;
+    for (llvm::CallBase *call : calls) {
+      if (LocalCallsiteIds.count(call) != 0) {
+        continue;
+      }
+      while (used.count(NextLocalCallsiteId) != 0) {
+        ++NextLocalCallsiteId;
+      }
+      uint64_t id = NextLocalCallsiteId++;
+      used.insert(id);
+      LocalCallsiteIds[call] = id;
+      LocalCallsitesById[id] = call;
+      setNativeRegisterCallsiteId(*call, id);
+    }
+  }
+
+uint64_t FunctionBuilder::callsiteIdFor(llvm::CallBase &call) {
+    auto it = LocalCallsiteIds.find(&call);
+    if (it != LocalCallsiteIds.end()) {
+      return it->second;
+    }
+    uint64_t existing = getNativeRegisterCallsiteId(call);
+    if (existing != 0 && LocalCallsitesById.count(existing) == 0) {
+      LocalCallsiteIds[&call] = existing;
+      LocalCallsitesById[existing] = &call;
+      return existing;
+    }
+    while (LocalCallsitesById.count(NextLocalCallsiteId) != 0) {
+      ++NextLocalCallsiteId;
+    }
+    uint64_t id = NextLocalCallsiteId++;
+    LocalCallsiteIds[&call] = id;
+    LocalCallsitesById[id] = &call;
+    setNativeRegisterCallsiteId(call, id);
+    return id;
+  }
+
+llvm::CallBase *
+FunctionBuilder::callsiteOwner(uint64_t callsiteId) const {
+    auto it = LocalCallsitesById.find(callsiteId);
+    return it == LocalCallsitesById.end() ? nullptr : it->second;
+  }
+
 void FunctionBuilder::emitLocalCallEvidence(llvm::CallBase &call) {
     llvm::BasicBlock *block = call.getParent();
     if (block == nullptr) {
@@ -1192,7 +1257,7 @@ void FunctionBuilder::emitLocalCallEvidence(llvm::CallBase &call) {
       createNativeRegisterBoundary(
           builder, NativeRegisterBoundaryKind::CallIn, range.Global,
           rangeType(range), range.BitWidth, range.BitOffset, value,
-          unit->Name + ".call_in");
+          unit->Name + ".call_in", callsiteIdFor(call));
     }
   }
 
@@ -1211,6 +1276,17 @@ void FunctionBuilder::sweepLocalCallBoundaries() {
   }
 
 bool FunctionBuilder::isInternalArgumentChannel(llvm::CallInst &node) const {
+    // 显式调用点绑定优先：call_in 即使被优化搬到别处，也能直接找到真实 call。
+    if (std::optional<NativeRegisterBoundaryInfo> info =
+            parseNativeRegisterBoundary(node);
+        info && info->CallsiteId != 0) {
+      if (llvm::CallBase *owner = callsiteOwner(info->CallsiteId)) {
+        llvm::Function *callee = owner->getCalledFunction();
+        return callee != nullptr && !callee->isDeclaration() &&
+               SummaryFacts.count(callee) != 0 &&
+               !isNativeVarArgFunction(*callee);
+      }
+    }
     llvm::Instruction *cursor = node.getNextNode();
     unsigned budget = 4096;
     while (cursor != nullptr && budget-- != 0) {
@@ -1265,6 +1341,11 @@ void FunctionBuilder::handleLocalCallBoundary(llvm::CallBase &call) {
     llvm::BasicBlock *block = call.getParent();
     if (block == nullptr) {
       return;
+    }
+    // 第一次进入调用边界时按函数指令顺序给所有可分析调用点分配编号；之后
+    // 生成的 call_in/call_out 都复用同一编号。
+    if (LocalCallsiteIds.empty()) {
+      assignLocalCallsiteIds();
     }
     // 先记录调用前的证据锚点（用的是调用前那一刻的状态），再记录调用后的
     // 边界链。证据锚点只对外部/间接/vararg 调用生成。
@@ -1373,7 +1454,7 @@ llvm::Value *FunctionBuilder::materializeLocalCallChain(
       llvm::CallInst *post = createNativeRegisterBoundary(
           builder, NativeRegisterBoundaryKind::CallOut, range.Global,
           rangeType(range), range.BitWidth, range.BitOffset, pre,
-          unit->Name + ".call_out");
+          unit->Name + ".call_out", callsiteIdFor(*call));
       CurrentDef[{&block, range}] = RangedSSAValue{post, range};
       UnknownCurrentDef.erase({&block, range});
       RangeLossCauses.erase({&block, range});

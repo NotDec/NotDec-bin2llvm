@@ -1142,3 +1142,129 @@ x86_64 的 7 读（旧路径 0）作为已知差距记录在案，不为了凑�
 **Phase 4 前置条件**：`applyPartialWidthNarrowing`/`WidthPlans`/
 `UseDemandedBitsLayer` 仍被旧 `register-elimination` 路径和 fortune fixture
 使用；要等新路径接管 fixture、指标对齐后才能删，不能先删。
+
+---
+
+## 七、实现深度审计与 `dsh` 分解工单规划（2026-12-01 23:25）
+
+> 本节基于 `HEAD`（`24d3f90`）及最新产物（`/tmp/r2-hexx.ll`、`/tmp/r2-x86_64.ll`、`/tmp/r2-i386.ll`，对照旧基线 `/tmp/ab-fortune-baseline.ll`）的逐指令与源码审计，拆解为可逐个委派给 `dsh` 执行的独立工单。
+
+### 7.1 实测审计结论（纠正 §6.15 与 §6.19 的两处关键误判）
+
+当前新默认路径相对旧 `register-elimination` 的退化非常严重（`hexx64` 寄存器读 **181,145 vs 旧 ~2,744**、写 **3,414 vs 旧 0**；`fortune x86_64` 读 **7 vs 旧 0** 且存在语义错误；`fortune i386` 读 **25** / 写 **9**）。逐项审计 IR 后的真实根因如下：
+
+1. **`hexx64` 181,145 条寄存器读的真正罪魁祸首（占 96% = 173,936 条）不是“ZMM/x87 窗口读”，而是 `inferUnknownExternalShapes()` 严重错误推断了 531 个外部声明**：
+   - `NativeRegisterInterfaceRewrite.cpp`（L551–L618）的 `inferUnknownExternalShapes()` 对所有调用点取 **`std::max`**，且缺少 `FloatLocal`（`float_write` 元数据）、`ConsumedLocal`、`CallerInput`、栈边界等经过验证的规则；
+   - 同时 `callOutsAfter` **不检查 `Demand` 是否非零**，也不跳过已知原型（如 `memset`/`memcpy`/`perror`/`putc`），把 **531 个外部声明**错推成了多达 **14 个参数（6 GPR + 8 ZMM）+ `{ i64, double }` 返回值**！
+   - 典型铁证（直接取自 `/tmp/r2-hexx.ll` 与 `/tmp/r2-x86_64.ll`）：
+     - `@qfree`（实为 1 参 void）被推成 `declare { i64, double } @qfree(i64 x6, double x8)`，每个普通调用点凭空补出 13 条 `arg.gap_read`（仅 `arg.gap_read` 就占 **71,890 次 load + ~95k 次 ZMM0..7 `partial_read`**，`entry.gap_read` 占 **13,469 次**）；
+     - `@memset` / `@memcpy` / `@memmove` / `@__gmon_start__` / `@__cxa_atexit` / `@_ZdlPv` / `@putc` 全部被强行挂上 `{ i64, double }` 返回；`fortune x64` 里 `@perror` 甚至变成了 `call double @perror(i64 ...)`！
+   - 此外 `valueIsLocalDefinition`（L529–L541）对所有带常量操作数的 `BinaryOperator`（包括 `add %entry, 8`）都按“来自入口”判 `false`，与注释不符。
+
+2. **`fortune x86_64` `main` 的 4 条 `RAX.clobber_read` 是真实的语义错误（不是 §6.19 所称“lifter 缺 `movsxd`”）**：
+   - 对照 `/tmp/ab-fortune-baseline.ll`（L648–L664）与 `/tmp/r2-x86_64.ll`（L683–L710）：
+     - `bb_2caa` 中已经存在 `%102 = call i64 @random()`，但 `%102` **完全无人使用（死值）**；
+     - 4 条 `RAX.clobber_read`（`[0:8), [8:16), [16:32), [32:64)` = 全部 64 位）出现在后继块 `bb_2cc4` 里，直接给 `sext i64 -> i128; srem 100` 喂了未绑定的 `@RAX` 垃圾读！
+   - **根因**：`materializeLocalCallChain` 把 4 条 `notdec.reg.call_out` 插在了 `bb_2caa` 的 `call @random()` 之后；但 `call_out` 是 `inaccessibleMemOnly(Ref)`（只读），`bb_2caa` 末尾分支前没有 `inaccessiblemem` 写，于是 `NativeLocalRegisterSSA` 末尾的 `InstCombinePass` 合法地把这 4 条 `call_out` **下沉到了后继块 `bb_2cc4`**！随后 `NativeRegisterInterfaceRewrite::callOutsAfter()` 只扫 `bb_2caa` 同块指令，彻底漏掉这 4 条 `call_out`！
+   - **影响面极大**：在 `hexx64`（6,390 函数）里，凡是“调用返回值仅在单侧分支使用”的代码都会触发同样下沉并静默丢失返回值。
+
+3. **`fortune x86_64` 3 条 `entry.gap_read`（`FUN_3eb0` 丢 `RDI`、`FUN_4750` 丢 `RDX`、`FUN_3470` 丢 `R8`）是真实的形参丢失 bug（不是 §6.19 所称“summary join 丢 `MayBeEntry`”）**：
+   - 旧基线：`FUN_3eb0(i64, i32)`、`FUN_3470(i32, i64 x5)`；新路径：`FUN_3eb0(i32)`（丢了 `RDI`）、`FUN_3470(i32, i64 x4)`（丢了 `R8`）！
+   - **根因**：`NativeLocalRegisterSSA` 在 `runNativeRegisterSummary` 之前启用了 `forwardCrossBlockSaves = true`，把 caller-saved 寄存器的序言栈保存/跨块恢复（`store (load @RDI), [frame]` → 跨调用/覆盖后 `load [frame]`）前向替换为直接引用入口 `load @RDI` 并删掉了保存 `store`；
+   - 而 `RegisterSummaryFlow` 对 `pureEntryValue` 的入口 `load @RDI` 不当场记 `MayUseEntry`，只放进 `ValueOrigins` 等到消费指令调 `markEntryValueRead` → `readRegister(state, Base, mask)`；等到跨块消费点时 `@RDI` 早已被中途指令/调用覆盖（`cell.MayBeEntry == 0`），`readRegister` 计算 `MayUseEntry |= mask & 0 = 0`！
+   - 随后 `NativeRegisterDemandAnalysis::addEntryDemanded` 用错误的 `MayUseEntryMask (= 0)` 过滤，把真实形参清零并退化成 `entry.gap_read`！该 bug 在 `hexx64` 上同样会大量错杀跨调用存活的 caller-saved 形参。
+
+4. **`hexx64` 3,109 条非 thunk `store @REG` 来自未类型化的间接调用**：
+   - 例如 `FUN_e4610`（L8510–L8520）在间接调用前把全部 14 个 ABI `call_in`（包括未触碰的 `R8.entry.gap_read`、`R9.entry.gap_read`、`ZMM0..7.entry_part`）落成了 `store (load @REG), @REG`；
+   - 原因是新路径尚未接入间接调用输入/返回推断，且对“未触碰入口透传的 `call_in`”盲目物化了无意义的自读写。
+
+5. **`fortune i386` 25 读 / 9 写的构成**：
+   - **15 条 `%ESP.entry.gap_read`**：i386 栈参数 `[ESP+4]`/`[ESP+8]` 尚未接入新接口重建，且缺少后置 `NativeStackFrameCleanup`，同时 `LocalBoundary` 在 `rewriteLoads` 仍把 `@ESP` 建成了 `notdec.reg.entry(@ESP)`；
+   - **8 条 `@EBX` store + 若干 `EBX.entry.gap_read`**：i386 PIC thunk（`FUN_1740` / `__x86.get_pc_thunk.bx`）相关寄存器流。
+
+---
+
+### 7.2 委派 `dsh` 执行的分解工单清单
+
+每个工单严格遵循 `DSH-AGENT.md` §6 的五段式结构，按**“先修语义正确性 → 再斩断 96% 寄存器读源头 → 再清间接调用与 i386 → 最后收口与清理”**顺序串行推进；每完成一个工单由主 agent 复核 `git diff`、LLVM 22 `verify` 与指标后再派发下一工单。
+
+- [x] **工单 T1（P0 语义修复）：`call_in`/`call_out` 显式调用点绑定，消灭跨块下沉丢返回值**（2026-12-02 已由 `dsh` 实现并通过编排者审计）
+  - **实测结果**：
+    - `call` / `call_in` / `call_out` 绑定显式 `callsiteId`（`!notdec.callsite` + 索引表 + `DominatorTree` 支配性校验，并在 `finalize()` 清理临时元数据）；同时修补外部声明类型与 shape 相同（未重建 `NewFunctions`）时漏走 `rewriteCallOuts` 的路径；
+    - `ctest` 6/6 全绿（`boundary`/`localssa`/`demand`/`interface`/`fortune_x86_64`/`fortune_i386`），新增跨块下沉回归测试；
+    - `fortune x86_64`（新默认路径）LLVM 22 verify 通过：`reads` **7 → 3**（仅剩 T2 的 `R8`/`RDI`/`RDX` 三条 `entry.gap_read`），`main` `bb_2cc4` 的 4 条 `RAX.clobber_read` 彻底消失，`%102 = call i64 @random()` 直接流入 `sext i64 -> i128; srem 100`。
+  - **目标**：彻底修复 `InstCombine` 跨块下沉 `call_out` 导致 `fortune x86_64` `main` 丢失 `random()` 返回值（4 条 `RAX.clobber_read`）及 `hexx64` 潜在静默丢返回值问题。
+  - **范围**：只改 `include/notdec-bin2llvm/intrinsics/NativeRegisterBoundary.h`、`lib/intrinsics/NativeRegisterBoundary.cpp`、`lib/passes/register/FunctionBuilderSsa.cpp`、`lib/passes/register/NativeRegisterDemandAnalysis.cpp`、`lib/passes/register/NativeRegisterInterfaceRewrite.cpp` 及相关单测（`tests/native_register_boundary_test.cpp`、`tests/native_register_interface_test.cpp`）；不改旧 `register-elimination` 行为；不 `git push`。
+  - **做法**：
+    1. 在 `FunctionBuilder` 生成 `call_in` / `call_out` 时，为每个可分析调用点分配唯一单调 `uint64_t callsiteId`，在真实 `call`、对应 `call_in`、对应 `call_out` 上挂同一 `!notdec.callsite !{i64 id}` 元数据（或在 `call_in`/`call_out` 增加显式 `i64 callsiteId` 常量参数 + `call` 挂元数据，确保 `InstCombine` 既不剥离也不跨调用点 CSE 两个不同 `call` 的 `call_out`）；
+    2. `NativeRegisterDemandAnalysis` 与 `NativeRegisterInterfaceRewrite` 通过 `callsiteId -> CallBase*` 索引表替代脆弱的前后指令链表扫描（`owningCall`/`callInsBefore`/`callOutsAfter`），支持 `call_out` 已被下沉到被调用点支配的后继块时仍正确绑定到 `newCall`（因为 `newCall` 支配下沉后的 `call_out`）；
+    3. 补充单测覆盖“`call` 返回值仅在后继分支块使用，经 `InstCombine` 下沉 `call_out` 后仍正确替换为 `%call` 而非 `clobber_read`”。
+  - **验收**：
+    - `ninja -C build native_register_boundary_test native_register_demand_test native_register_interface_test notdec-native-llvm` 退出 0，三个单测全绿；
+    - 跑 `fortune x86_64`（新默认路径）并经 `/sn640/NotDec/llvm-22.1.0.obj/bin/llvm-as` + `opt -passes=verify` 退出 0；
+    - `main` 中 `bb_2cc4` 不再出现 `RAX.clobber_read`，`%random` 返回值直接流向 `sext i64 -> i128; srem 100`；`fortune x86_64` 寄存器读从 7 降到 `<= 3`。
+  - **汇报**：改动文件、构建与测试命令及退出码、`fortune x86_64` 变更前后指标与 `main` `bb_2cc4` IR 片段。
+
+- [ ] **工单 T2（P0 语义修复）：修复 `RegisterSummaryFlow::markEntryValueRead` 错杀跨调用存活的入口形参**
+  - **目标**：修复 `forwardCrossBlockSaves` + `RegisterSummaryFlow::markEntryValueRead` 导致的形参丢失，恢复 `fortune x86_64` 中 `FUN_3eb0(i64, i32)`、`FUN_3470(6 参)`、`FUN_4750` 正确签名，消除全部 3 条 `entry.gap_read`。
+  - **范围**：只改 `lib/passes/register/RegisterSummaryRewrite.cpp`（`markEntryValueRead`）、`lib/passes/stack/NativeSpillReloadForward.cpp`（如需核对 caller-saved 转发）、`tests/native_register_core_test.cpp` 与 `tests/native_register_interface_test.cpp`；不 `git push`。
+  - **做法**：
+    1. 检查 `RegisterSummaryRewrite.cpp` L72–L83 `markEntryValueRead`：`ValueOrigin{Base, Offset==0, Mask}` 已经证明该 SSA 值是在函数入口（`MayBeEntry` 全 1 时）加载的原始入口值；当它被非恢复指令消费时，不应再按消费点当下（可能已被中途写/调用清零的）`cell.MayBeEntry` 过滤，而应直接置位 `cellFor(state, origin->Base).MayUseEntry |= mask`（注意保留 `store` 写回同寄存器走 `restoreRegister` 而不走 `markEntryValueRead` 的既有分支，确保 callee-saved 保存/恢复不被误计）；
+    2. 复查 `NativeRegisterDemandAnalysis::addEntryDemanded` 是否还有多余的过严过滤（如 `~MayBeDefined` 补丁在修完本 bug 后是否仍需保留）；
+    3. 补充单测：函数序言将 `RDI` 存进栈帧 → 覆盖 `RDI` 或调用其他函数 → 跨块重载栈帧并作为地址/数据使用，断言 `MayUseEntry` 包含 `RDI` 且最终签名包含 `i64 %RDI.arg`、无 `RDI.entry.gap_read`。
+  - **验收**：
+    - `ninja -C build native_register_interface_test notdec-native-llvm` 与单测全绿；
+    - 跑 `fortune x86_64`（新默认路径）+ LLVM 22 verify 退出 0：`FUN_3eb0` 恢复 `(i64, i32) -> i32`，`FUN_3470` 恢复 6 形参，寄存器读降到 **0**（或仅剩必要的地址取用 thunk 读），与旧基线签名逐项一致；
+    - 旧路径 `fortune` fixture 回归保持全绿。
+  - **汇报**：改动文件、测试退出码、`fortune x86_64` 签名与读写数量对照表。
+
+- [ ] **工单 T3（P0 最大指标收益）：复用 `inferExternalCallShapes` + 被观察位驱动的外部返回槽推断，砍掉 `hexx64` 96% 寄存器读**
+  - **目标**：彻底替换 `NativeRegisterInterfaceRewrite` 里有严重缺陷的简化版 `inferUnknownExternalShapes`，消除 531 个被错推成 14 参 / `{i64, double}` 返回的外部声明，将 `hexx64` 寄存器读从 ~181k 压回与旧路径同量级（数千级）。
+  - **范围**：只改 `lib/passes/register/NativeRegisterInterfaceRewrite.cpp`、`lib/passes/register/NativeRegisterDemandAnalysis.h/.cpp`、`lib/passes/register/RegisterExternalShapes.cpp`（只做必要的公开接口复用，不破坏旧路径）及 `tests/native_register_interface_test.cpp`；不 `git push`。
+  - **做法**：
+    1. **参数推断**：在 Phase 2/3 中从边界 IR 的 `call_in`（配合栈地址分析）构造标准 `NativeRegisterExternalCallsite` 证据，**直接复用 `inferExternalCallShapes`**（完整保留 `LocalDefinition` / `FloatLocal` / `ForwardedEntryLike` / `CallerInput` / `ExplicitCopy` / `ConsumedLocal` / 栈初始化边界 / 跨调用点保守交集等规则）；同时修正 `valueIsLocalDefinition` 中 `add/sub/mul` 常量操作数被误判为入口值的问题；
+    2. **返回槽推断**：
+       - **绝不覆盖已知原型**（`prototype != nullptr && (prototype->TypedReturn || !prototype->ReturnSlots.empty() || 显式 void 返回)`，如 `perror`/`memset`/`memcpy` 不允许再被强加 `double` 返回）；仅对无返回说明的外部声明按证据补返回槽；
+       - 返回证据**必须只看 `NativeRegisterDemandAnalysis` 中实际被观察（`Demand` 非零）的 `call_out`**（或 `CallsiteFacts[call].ExternalReturn` 非零），绝不无条件扫描所有未观察 `call_out`；
+       - 严格遵循 `Arch2.md` §6 的**互斥保守规则**：整型返回（仅主输出 `RAX`，排除 `RDX`）与浮点返回（`XMM0` / `ST0`）互斥，绝不给未知外部函数生成 `{ i64, double }` 双返回；
+    3. 补充单测覆盖：多调用点外部函数（一点有脏 `RSI..ZMM7`、一点仅设 `RDI`）必须推成 1 参而非 14 参；已知 `void` 原型（如 `perror`）不补 `double` 返回；仅未观察 `call_out` 不产生返回槽。
+  - **验收**：
+    - 单测全绿；
+    - 使用 `/tmp/phase0-base-snap/000-instcombine-after.bc`（按 `DEBUG.md` §2.1.1，从快照起跑避免重 lift！）跑新默认路径 + LLVM 22 verify + `--register-read-audit`：
+      - `@qfree` 恢复为 1 参 void、`@memset` / `@memcpy` / `@perror` / `@putc` / `@__gmon_start__` 不再出现 `{ i64, double }` 返回；
+      - `hexx64` 寄存器读从 `181,145` 大幅下降（目标 `< 15,000`，并记录 `sinks` 分类明细供下一工单定位）。
+  - **汇报**：改动文件、单测结果、`hexx64` 快照前后对比表（含 `--register-read-audit` 全量摘要、耗时、verify 退出码）以及 `fortune x86_64` 检查。
+
+- [ ] **工单 T4（P1 消除 3k+ `store @REG`）：间接调用推断 + 禁止无意义入口透传写回**
+  - **目标**：消除 `hexx64` 中未类型化间接调用产生的 3,109 条 `store @REG`（如 `FUN_e4610` 中 14 条 `store (load @REG), @REG`），并清理未使用的 thunk。
+  - **范围**：`lib/passes/register/NativeRegisterInterfaceRewrite.cpp`、`lib/passes/register/NativeRegisterDemandAnalysis.cpp`、`tests/native_register_interface_test.cpp`；不 `git push`。
+  - **做法**：
+    1. 未类型化调用点物化剩余 `call_in` 时：若 `call_in` 的值就是同寄存器的未改动入口值（`entry(@SAME_REG)`），跳过 `store @REG`（不要读入口再原样写回同一寄存器！），避免凭空把 14 个寄存器全部拉进 `entry.gap_read` + `store`；
+    2. 对间接调用点复用 `inferIndirectCallInputs` / `refineIndirectCallsiteParamShapes` / `propagateIndirectTailCallReturns` 逻辑，按证据类型化间接调用实参与返回值，减少回退到寄存器读写；
+    3. 同步核查 `propagateForwarderReturns`（跳板尾调用返回槽）是否已接入新路径。
+  - **验收**：
+    - 单测全绿；
+    - `hexx64` 快照（`/tmp/phase0-base-snap/000-instcombine-after.bc`）+ LLVM 22 verify 通过：`store @REG` 从 `3,414` 大幅下降，`--register-read-audit` 中 `indirect` 与 `entry.gap_read` 同步下降；`FUN_e4610` 抽查语义正确。
+  - **汇报**：改动文件、`hexx64` 读写前后对比表、`FUN_e4610` 改后 IR 片段。
+
+- [ ] **工单 T5（P1 i386 栈参数 + Phase 2 未逃逸帧槽使用闭包）**：
+  - **目标**：解决 `fortune i386` 的 15 条 `ESP.entry.gap_read`（栈参数 + `NativeStackFrameCleanup`）与残余 `EBX` 读写，并把 `NativeRegisterDemandAnalysis` 的未逃逸 `notdec_stack.native` 帧槽升级为使用闭包传播（替代事后 `eraseDeadNativeFrameSaves`）。
+  - **范围**：`lib/passes/register/NativeLocalRegisterSSA.cpp`、`lib/passes/register/NativeRegisterDemandAnalysis.cpp`、`lib/passes/register/NativeRegisterInterfaceRewrite.cpp`、`tests/`；不 `git push`。
+  - **做法**：
+    1. 检查 `LocalBoundary` 下 `@ESP` / `@RSP` 为何仍生成 `notdec.reg.entry(@ESP)`，确保栈指针在 `rewriteLoads` 遵守 `IgnoredRegisters`；
+    2. 在 `NativeRegisterInterfaceRewrite` 接入栈参数识别与重写（复用 `appendInternalStackParams`、`refineInternalStackParamShapes`）并在收尾调用 `runNativeStackFrameCleanup`；
+    3. 在 `NativeRegisterDemandAnalysis` 中区分“逃逸内存 `store`（初始观察值）”与“未逃逸 `notdec_stack.native` 帧槽 `store`（仅当同偏移有被观察 `load` 时才传播被观察位）”。
+  - **验收**：
+    - `fortune i386` 与 `fortune x86_64`（新默认路径）+ LLVM 22 verify 全通过，寄存器读/写显著下降（目标对齐旧路径 0 残留门槛）；
+    - `hexx64` 快照回归 verify 通过且指标不回退。
+  - **汇报**：改动文件、`fortune x86_64/i386` 与 `hexx64` 指标对照表。
+
+- [ ] **工单 T6（P2 收口）：术语规范化 + `ctest` 回归 + 决定 `interface-pruning` / Phase 4 清理**
+  - **目标**：按 `Terms.md` 清理新代码里的旧术语（`Demand`/`seed`/中文“需求”），跑全量 `ctest`、对比新旧路径 `fortune` 双架构与 `hexx64` 指标及耗时，若新路径全面追平或优于旧路径，更新 fixture 与 `Arch2.md`。
+  - **范围**：新引入的 `lib/passes/register/Native*`、`include/notdec-bin2llvm/passes/register/Native*`、`Arch2.md`、测试文件；不 `git push`。
+  - **做法**：
+    1. 在 `fortune x86_64/i386` 和 `hexx64` 上用相同快照对比“新路径（不开 vs 开 `interface-pruning`）”与“旧 `register-elimination` 路径”的全维度指标（寄存器读、`notdec.unknown`、形参/返回槽数、IR 体积、耗时）；
+    2. 按 `Terms.md` 统一命名（`seed` → `initialize...`，中文“需求” → “被观察位 / 活跃性”）；
+    3. 跑 `ctest` 确认全绿（并单独记录 `testMixedCallBoundaryAttributesUnknownToCallee` 状态）。
+  - **验收**：全量对照表落入本 plan 文档；所有验证通过 LLVM 22 verify。
+  - **汇报**：完整新旧路径指标对比表、遗留项清单与是否具备进入 Phase 4 删除旧窄化代码的结论。

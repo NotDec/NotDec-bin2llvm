@@ -278,18 +278,20 @@ bool testLocalWriteKeepsOtherRangeCallChain() {
   llvm::Value *lowBits =
       builder.CreateCall(partialRead32, {rdi, builder.getInt64(0)}, "low");
   builder.CreateCall(calleeType, external);
-  // 调用之后先写低 32 位，再读高 32 位：高 32 位必须来自 call_out 链。
-  builder.CreateCall(partialWrite32, {rdi, lowBits, builder.getInt64(0)});
-  llvm::Value *high =
-      builder.CreateCall(partialRead32, {rdi, builder.getInt64(32)}, "high");
-  builder.CreateStore(high, sink);
+  // 调用之后先写高 32 位，再读低 32 位：低 32 位必须来自 call_out 链。
+  // 不能写 offset 0 的 32 位段：x86-64 的 E* 写会清零高 32 位，是整寄存器
+  // 写语义，与本测试要验证的"只清覆盖 range"不是一回事。
+  builder.CreateCall(partialWrite32, {rdi, lowBits, builder.getInt64(32)});
+  llvm::Value *postLow =
+      builder.CreateCall(partialRead32, {rdi, builder.getInt64(0)}, "post_low");
+  builder.CreateStore(postLow, sink);
   builder.CreateRetVoid();
 
   notdec::bin2llvm::NativeLocalRegisterSSASummary summary =
       notdec::bin2llvm::runNativeLocalRegisterSSA(module);
   llvm::Function *rewritten = module.getFunction("chain_per_range");
 
-  bool sawHighCallOut = false;
+  bool sawLowCallOut = false;
   for (llvm::Instruction &inst : llvm::instructions(*rewritten)) {
     auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
     if (call == nullptr) {
@@ -298,15 +300,15 @@ bool testLocalWriteKeepsOtherRangeCallChain() {
     std::optional<notdec::bin2llvm::NativeRegisterBoundaryInfo> info =
         notdec::bin2llvm::parseNativeRegisterBoundary(*call);
     if (info && info->Kind == notdec::bin2llvm::NativeRegisterBoundaryKind::CallOut &&
-        info->Global == rdi && info->BitOffset == 32) {
-      sawHighCallOut = true;
+        info->Global == rdi && info->BitOffset == 0) {
+      sawLowCallOut = true;
     }
   }
   return expect(rewritten != nullptr, "chain-per-range function missing") &&
          expect(summary.CallOutNodes >= 1,
                 "no call_out boundary was materialized") &&
-         expect(sawHighCallOut,
-                "high range lost its post-call value after a low-range write") &&
+         expect(sawLowCallOut,
+                "low range lost its post-call value after a high-range write") &&
          verifyOk(module, "module failed verifier after per-range chain test");
 }
 

@@ -7,7 +7,9 @@
 #include "llvm/IR/Function.h"
 #include "llvm/IR/GlobalVariable.h"
 #include "llvm/IR/IRBuilder.h"
+#include "llvm/IR/InstIterator.h"
 #include "llvm/IR/InstrTypes.h"
+#include "llvm/IR/Metadata.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/Type.h"
 #include "llvm/Support/ModRef.h"
@@ -21,6 +23,7 @@ constexpr llvm::StringLiteral EntryPrefix("notdec.reg.entry.");
 constexpr llvm::StringLiteral CallInPrefix("notdec.reg.call_in.");
 constexpr llvm::StringLiteral CallOutPrefix("notdec.reg.call_out.");
 constexpr llvm::StringLiteral ExitPrefix("notdec.reg.exit.");
+constexpr llvm::StringLiteral CallsiteMetadata("notdec.callsite");
 
 std::optional<uint32_t> parseWidth(llvm::StringRef text) {
   if (!text.consume_front("i")) {
@@ -64,7 +67,52 @@ void markAnchorBoundaryAttributes(llvm::Function &function) {
       llvm::MemoryEffects::inaccessibleMemOnly(llvm::ModRefInfo::ModRef));
 }
 
+llvm::MDNode *callsiteMetadataNode(llvm::LLVMContext &context, uint64_t id) {
+  llvm::Metadata *fields[] = {llvm::ConstantAsMetadata::get(
+      llvm::ConstantInt::get(llvm::Type::getInt64Ty(context), id))};
+  return llvm::MDNode::get(context, fields);
+}
+
 } // namespace
+
+llvm::StringRef nativeRegisterCallsiteMetadataName() { return CallsiteMetadata; }
+
+uint64_t getNativeRegisterCallsiteId(const llvm::Instruction &instruction) {
+  llvm::MDNode *node = instruction.getMetadata(CallsiteMetadata);
+  if (node == nullptr || node->getNumOperands() != 1) {
+    return 0;
+  }
+  auto *constant =
+      llvm::dyn_cast_or_null<llvm::ConstantAsMetadata>(node->getOperand(0).get());
+  if (constant == nullptr) {
+    return 0;
+  }
+  auto *integer = llvm::dyn_cast<llvm::ConstantInt>(constant->getValue());
+  return integer == nullptr ? 0 : integer->getZExtValue();
+}
+
+void setNativeRegisterCallsiteId(llvm::Instruction &instruction, uint64_t id) {
+  if (id == 0) {
+    instruction.setMetadata(CallsiteMetadata, nullptr);
+    return;
+  }
+  instruction.setMetadata(
+      CallsiteMetadata,
+      callsiteMetadataNode(instruction.getContext(), id));
+}
+
+void removeNativeRegisterCallsiteMetadata(llvm::Module &module) {
+  for (llvm::Function &function : module) {
+    if (function.isDeclaration()) {
+      continue;
+    }
+    for (llvm::Instruction &instruction : llvm::instructions(function)) {
+      if (instruction.getMetadata(CallsiteMetadata) != nullptr) {
+        instruction.setMetadata(CallsiteMetadata, nullptr);
+      }
+    }
+  }
+}
 
 llvm::StringRef nativeRegisterBoundaryPrefix(NativeRegisterBoundaryKind kind) {
   switch (kind) {
@@ -122,10 +170,12 @@ llvm::Function *getOrInsertNativeRegisterBoundary(
     break;
   case NativeRegisterBoundaryKind::CallIn:
     params.push_back(valueType);
+    params.push_back(offsetType);
     break;
   case NativeRegisterBoundaryKind::CallOut:
     returnType = valueType;
     params.push_back(valueType);
+    params.push_back(offsetType);
     break;
   case NativeRegisterBoundaryKind::Exit:
     params.push_back(valueType);
@@ -154,7 +204,8 @@ llvm::Function *getOrInsertNativeRegisterBoundary(
 llvm::CallInst *createNativeRegisterBoundary(
     llvm::IRBuilderBase &builder, NativeRegisterBoundaryKind kind,
     llvm::GlobalVariable *global, llvm::Type *valueType, uint32_t bitWidth,
-    uint64_t bitOffset, llvm::Value *value, llvm::StringRef name) {
+    uint64_t bitOffset, llvm::Value *value, llvm::StringRef name,
+    uint64_t callsiteId) {
   llvm::Module *module = global->getParent();
   llvm::Function *callee = getOrInsertNativeRegisterBoundary(
       *module, kind, global->getType(), valueType, bitWidth);
@@ -163,7 +214,14 @@ llvm::CallInst *createNativeRegisterBoundary(
   if (kind != NativeRegisterBoundaryKind::Entry) {
     args.push_back(value);
   }
+  if (kind == NativeRegisterBoundaryKind::CallIn ||
+      kind == NativeRegisterBoundaryKind::CallOut) {
+    args.push_back(builder.getInt64(callsiteId));
+  }
   llvm::CallInst *call = builder.CreateCall(callee, args);
+  if (callsiteId != 0) {
+    setNativeRegisterCallsiteId(*call, callsiteId);
+  }
   if (call->getType()->isVoidTy()) {
     return call;
   }
@@ -191,7 +249,14 @@ parseNativeRegisterBoundary(const llvm::CallBase &call) {
     return std::nullopt;
   }
   const bool hasValue = *kind != NativeRegisterBoundaryKind::Entry;
-  if (call.arg_size() != (hasValue ? 3u : 2u)) {
+  const bool hasCallsite = *kind == NativeRegisterBoundaryKind::CallIn ||
+                           *kind == NativeRegisterBoundaryKind::CallOut;
+  if (hasCallsite) {
+    // 兼容没有 callsiteId 常量操作数的旧边界 IR。
+    if (call.arg_size() != 3u && call.arg_size() != 4u) {
+      return std::nullopt;
+    }
+  } else if (call.arg_size() != (hasValue ? 3u : 2u)) {
     return std::nullopt;
   }
   auto *global = llvm::dyn_cast<llvm::GlobalVariable>(
@@ -210,6 +275,18 @@ parseNativeRegisterBoundary(const llvm::CallBase &call) {
     if (info.Value == nullptr || !info.Value->getType()->isIntegerTy() ||
         info.Value->getType()->getIntegerBitWidth() != info.BitWidth) {
       return std::nullopt;
+    }
+  }
+  if (hasCallsite) {
+    if (call.arg_size() == 4u) {
+      auto *callsite = llvm::dyn_cast<llvm::ConstantInt>(call.getArgOperand(3));
+      if (callsite == nullptr || !callsite->getType()->isIntegerTy(64)) {
+        return std::nullopt;
+      }
+      info.CallsiteId = callsite->getZExtValue();
+    }
+    if (info.CallsiteId == 0) {
+      info.CallsiteId = getNativeRegisterCallsiteId(call);
     }
   }
   return info;

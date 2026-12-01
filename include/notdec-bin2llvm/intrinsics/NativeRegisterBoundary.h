@@ -12,6 +12,7 @@ class CallInst;
 class Function;
 class GlobalVariable;
 class IRBuilderBase;
+class Instruction;
 class Module;
 class Type;
 class Value;
@@ -25,9 +26,14 @@ namespace notdec::bin2llvm {
 // 见 logs/20261201-01-local-ssa-deferred-interface-plan.md §2.2。
 //
 //   entry   : %v = call iW @notdec.reg.entry.iW(ptr @REG, i64 bitOffset)
-//   call_in :      call void @notdec.reg.call_in.iW(ptr @REG, i64 bitOffset, iW %pre)
-//   call_out: %post = call iW @notdec.reg.call_out.iW(ptr @REG, i64 bitOffset, iW %pre)
+//   call_in :      call void @notdec.reg.call_in.iW(ptr @REG, i64 bitOffset, iW %pre, i64 callsiteId)
+//   call_out: %post = call iW @notdec.reg.call_out.iW(ptr @REG, i64 bitOffset, iW %pre, i64 callsiteId)
 //   exit    :      call void @notdec.reg.exit.iW(ptr @REG, i64 bitOffset, iW %val)
+//
+// call_in/call_out 末尾的 callsiteId 是该函数内真实调用点的唯一编号（从 1
+// 起步），同时以 !notdec.callsite 元数据挂在真实 call 与边界节点上。显式
+// callsiteId 让跨块下沉后的 call_out 仍能精确归属调用点；作为常量操作数它还
+// 天然阻止了不同调用点、参数相同的 call_out 被 CSE 合并。
 //
 // `iW` 是这一段位宽的整数类型；位段在寄存器里的起点由 bitOffset 给出。<=64 位
 // 的 GPR/标志位总是用整寄存器一段（offset 0、width = 寄存器宽度），因此常用
@@ -55,7 +61,21 @@ struct NativeRegisterBoundaryInfo {
   uint32_t BitWidth = 0;
   // call_in / call_out 的调用前值、exit 的出口值；entry 为 nullptr。
   llvm::Value *Value = nullptr;
+  // call_in / call_out 绑定的调用点编号；其它节点或旧 IR 为 0。
+  uint64_t CallsiteId = 0;
 };
+
+// call_in / call_out 与真实调用共享的调用点编号元数据：!notdec.callsite !{i64 id}。
+llvm::StringRef nativeRegisterCallsiteMetadataName();
+
+// 读取节点上的 !notdec.callsite；没有或格式不对返回 0。
+uint64_t getNativeRegisterCallsiteId(const llvm::Instruction &instruction);
+
+// 绑定调用点编号；id 为 0 时清除元数据。
+void setNativeRegisterCallsiteId(llvm::Instruction &instruction, uint64_t id);
+
+// 接口重建完成后清掉临时调用点元数据。
+void removeNativeRegisterCallsiteMetadata(llvm::Module &module);
 
 bool isNativeRegisterBoundaryName(llvm::StringRef name);
 
@@ -78,7 +98,7 @@ llvm::CallInst *createNativeRegisterBoundary(
     llvm::IRBuilderBase &builder, NativeRegisterBoundaryKind kind,
     llvm::GlobalVariable *global, llvm::Type *valueType, uint32_t bitWidth,
     uint64_t bitOffset, llvm::Value *value = nullptr,
-    llvm::StringRef name = {});
+    llvm::StringRef name = {}, uint64_t callsiteId = 0);
 
 std::optional<NativeRegisterBoundaryInfo>
 parseNativeRegisterBoundary(const llvm::CallBase &call);

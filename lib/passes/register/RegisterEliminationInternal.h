@@ -1069,6 +1069,12 @@ private:
     std::vector<llvm::CallBase *> Calls;
   };
   std::map<BlockRangeKey, PendingLocalCallChain> LocalCallChains;
+  // 局部 SSA：函数内每个可分析调用点的唯一编号（从 1 起步）。真实 call 与
+  // 它生成的 call_in/call_out 共用 !notdec.callsite / i64 常量操作数，跨块
+  // 下沉后仍能精确归属。
+  std::map<llvm::CallBase *, uint64_t> LocalCallsiteIds;
+  std::map<uint64_t, llvm::CallBase *> LocalCallsitesById;
+  uint64_t NextLocalCallsiteId = 1;
   // 同一 (call, range) 的证据锚点只生成一次：transfer 可能因为回退重放同一块。
   std::set<std::pair<llvm::CallBase *, RegisterRangeKey>> EmittedCallEvidence;
   std::map<llvm::GlobalVariable *, std::set<uint64_t>> RangeBoundaries;
@@ -1399,8 +1405,13 @@ private:
                                 llvm::DominatorTree *domTree = nullptr);
 
   // 局部 Range SSA 的调用边界：callee 可能写的 range 在调用后得到
-  // notdec.reg.call_out(REG, off, pre) 值；callee 不写的 range 保持 pre。
+  // notdec.reg.call_out(REG, off, pre, callsiteId) 值；callee 不写的 range 保持 pre。
   void handleLocalCallBoundary(llvm::CallBase &call);
+
+  // 给函数内每个可分析调用点分配唯一递增编号，并挂 !notdec.callsite。
+  void assignLocalCallsiteIds();
+  uint64_t callsiteIdFor(llvm::CallBase &call);
+  llvm::CallBase *callsiteOwner(uint64_t callsiteId) const;
 
   // 局部 Range SSA 的出口锚点：每个 ret 上，对"可能被改写"的 range 计算当前
   // SSA 值并生成 notdec.reg.exit(REG, off, value)；纯入口值不生成（隐式透传）。

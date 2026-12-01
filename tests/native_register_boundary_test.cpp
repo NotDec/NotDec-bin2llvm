@@ -94,11 +94,11 @@ bool testCreateAndParse() {
       rax->getValueType(), 64, 0, nullptr, "rax.entry");
   llvm::CallInst *callIn = createNativeRegisterBoundary(
       builder, NativeRegisterBoundaryKind::CallIn, rax, rax->getValueType(), 64,
-      0, entryNode, "rax.call_in");
+      0, entryNode, "rax.call_in", /*callsiteId=*/41);
   llvm::Value *low32 = builder.CreateTrunc(entryNode, i32Type, "low32");
   llvm::CallInst *callOut = createNativeRegisterBoundary(
       builder, NativeRegisterBoundaryKind::CallOut, rax, i32Type, 32, 32,
-      low32, "rax.call_out");
+      low32, "rax.call_out", /*callsiteId=*/41);
   llvm::CallInst *exitNode = createNativeRegisterBoundary(
       builder, NativeRegisterBoundaryKind::Exit, rax, i32Type, 32, 32, callOut,
       "rax.exit");
@@ -140,6 +140,12 @@ bool testCreateAndParse() {
                      parsedCallOut->BitWidth == 32 &&
                      parsedCallOut->Value == low32,
                  "call_out boundary fields wrong");
+    ok &= expect(parsedCallIn->CallsiteId == 41 &&
+                     parsedCallOut->CallsiteId == 41,
+                 "call boundary callsite id wrong");
+    ok &= expect(getNativeRegisterCallsiteId(*callIn) == 41 &&
+                     getNativeRegisterCallsiteId(*callOut) == 41,
+                 "call boundary callsite metadata wrong");
     ok &= expect(parsedExit->Kind == NativeRegisterBoundaryKind::Exit &&
                      parsedExit->BitOffset == 32 &&
                      parsedExit->BitWidth == 32 &&
@@ -154,9 +160,13 @@ bool testCreateAndParse() {
   auto *exitFunction = exitNode->getCalledFunction();
   ok &= expect(entryFunction != nullptr && entryFunction->doesNotAccessMemory(),
                "entry node must be readnone");
+  // call_out 是"调用后寄存器状态"读：不能标 readnone，否则会被 CSE/上提；
+  // 保留 inaccessiblemem(read) + nounwind/willreturn，无人使用时仍可 DCE。
   ok &= expect(callOutFunction != nullptr &&
-                   callOutFunction->doesNotAccessMemory(),
-               "call_out node must be readnone");
+                   !callOutFunction->doesNotAccessMemory() &&
+                   callOutFunction->onlyAccessesInaccessibleMemory() &&
+                   callOutFunction->onlyReadsMemory(),
+               "call_out node must be an inaccessiblemem read");
   ok &= expect(callInFunction != nullptr &&
                    !callInFunction->doesNotAccessMemory() &&
                    callInFunction->onlyAccessesInaccessibleMemory(),
