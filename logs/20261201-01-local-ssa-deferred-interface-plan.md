@@ -773,3 +773,34 @@ fortune x86_64 的接口和旧 pipeline（停在 interface-pruning 前）逐项�
   argument`）。当前需求 shape 本身已经很精确，先不接；后续要么让 pruning
   理解寄存器写，要么在 shape 阶段做使用闭包裁剪。
 - 还没切默认 pipeline（等外部调用类型化 + pruning 收口）。
+
+### 6.10 Phase 3 补丁：地址被取走的函数 + 寄存器接口 thunk（2026-12-01 第四轮续）
+
+上一版对 `hasAddressTaken()` 的函数直接跳过（坚持"改类型会破坏函数指针"），
+结果 fortune 的 `FUN_3470`（被取地址）保持寄存器接口，留下 668 条寄存器读；
+旧 pipeline 对它是 `(RDI,RSI,RDX,RCX,R8,R9) -> i32`。实际上 LLVM 是不透明
+指针：改函数签名不会破坏 `ptrtoint`/`store ptr` 这类地址使用，只有**间接
+调用点**的签名协商需要处理。
+
+改法：
+- 地址被取走的函数照常重建类型（直接调用点按新签名重写）；
+- 旧 Function 对象留一个**寄存器接口 thunk**：入口按 shape 的参数槽读寄存器
+  → 调新函数 → 按返回槽把结果写回寄存器 → `ret void`。函数指针调用点仍走
+  寄存器约定，语义不变；
+- 变参函数仍然跳过（固定参数/变参尾还没接）。
+
+效果（fortune x86_64）：17 个原函数 + 12 个 thunk = 30 个函数；`FUN_3470`
+变成 `(i32,i64,i64,i64,i64,i64) -> i32`、`FUN_2000` 变成 `() -> i64`
+（和旧 pipeline 完全一致）；verify OK。i386 verify OK。
+
+**新的主要残留**：寄存器读 2,329 → 2,357（局部 SSA 的 x87/ZMM 窗口 + 未类型化
+外部调用的调用后 clobber 读 + `missing_args` 281）。读最多的 `FUN_3470`
+(940) 内部全是对 `fprintf`/`perror` 这类变参外部调用的 call_in/call_out
+物化：变参原型被跳过 → 所有 clobber 位都落寄存器读。下一轮的核心是把
+**变参外部调用**和**未知外部 callee** 用 `call_in` 证据类型化：
+- 已知变参原型：固定参数按原型传，尾部按 ABI 输入顺序把 `call_in` 值作为
+  `...` 实参传（整数 i64、浮点 double），ABI 输出位的 `call_out` 取调用返回值；
+- 未知外部 callee：按各调用点 `call_in` 前缀推 arity（min/max），min==max
+  时定型为 i64 参数 + ABI 输出返回，min!=max 时按"固定 min + 每点尾巴"建模；
+- 这样 ABI 输出寄存器的 clobber 读会变成调用返回值，剩下的才是真正的
+  调用后 clobber（应尽量少）。

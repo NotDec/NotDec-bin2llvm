@@ -205,12 +205,57 @@ private:
         function.getName().starts_with("notdec.")) {
       return true;
     }
-    // 变参函数的固定参数/变参尾的处理还没接进来；地址被取走的函数改类型会
-    // 破坏函数指针使用。两者都保持原寄存器接口（调用点落寄存器读写）。
-    if (isNativeVarArgFunction(function) || function.hasAddressTaken()) {
+    // 变参函数的固定参数/变参尾的处理还没接进来，先保持原寄存器接口。
+    // 地址被取走的函数仍然可以改类型：LLVM 是不透明指针，函数地址的
+    // ptrtoint/store 不受签名影响；间接调用点本来就按寄存器接口原样保留
+    // （见 rewriteBodies 的 call_in/call_out 物化）。
+    if (isNativeVarArgFunction(function)) {
       return true;
     }
     return false;
+  }
+
+  void buildRegisterThunk(llvm::Function &oldFunction,
+                          llvm::Function &newFunction,
+                          const SignatureShape &shape) {
+    llvm::BasicBlock *entry =
+        llvm::BasicBlock::Create(Module.getContext(), "entry", &oldFunction);
+    llvm::IRBuilder<> builder(entry);
+    std::vector<llvm::Value *> args;
+    args.reserve(shape.Params.size());
+    for (const NativeSignatureSlot &slot : shape.Params) {
+      if (slot.Unit == nullptr) {
+        args.push_back(llvm::Constant::getNullValue(slotType(slot)));
+        continue;
+      }
+      llvm::Value *bits =
+          registerRead(builder, slot.Unit->Global, slot.OffsetBits,
+                       slot.SizeBits, slot.Unit->Name + ".thunk_in");
+      args.push_back(bitsToSlot(builder, bits, slot));
+    }
+    llvm::CallInst *call = builder.CreateCall(&newFunction, args);
+    for (unsigned index = 0; index < shape.Returns.size(); ++index) {
+      const NativeSignatureSlot &slot = shape.Returns[index];
+      if (slot.Unit == nullptr) {
+        continue;
+      }
+      llvm::Value *value = extractSlotResult(builder, shape, call, index);
+      if (value == nullptr) {
+        continue;
+      }
+      llvm::Value *bits = bitsOf(builder, value, slot.SizeBits);
+      if (bits == nullptr) {
+        continue;
+      }
+      registerWrite(builder, slot.Unit->Global, slot.OffsetBits,
+                    slot.SizeBits, bits, slot.Unit->Name + ".thunk_out");
+    }
+    if (oldFunction.getReturnType()->isVoidTy()) {
+      builder.CreateRetVoid();
+    } else {
+      builder.CreateRet(
+          llvm::Constant::getNullValue(oldFunction.getReturnType()));
+    }
   }
 
   void createReplacementFunctions() {
@@ -244,6 +289,12 @@ private:
       NewFunctions[function] = newFunction;
       ActiveShapes[newFunction] = &shape;
       ++Summary.FunctionsRewritten;
+      // 地址被取走的函数：旧对象仍是函数指针的目标。给它留一个寄存器接口
+      // 的 thunk（读入口寄存器 -> 调新函数 -> 写返回寄存器），指针调用点
+      // 的语义就还在。
+      if (!function->use_empty()) {
+        buildRegisterThunk(*function, *newFunction, shape);
+      }
     }
     // 已知原型的外部函数：换一个带类型的声明，调用点按原型传参/取返回值。
     for (auto &[declaration, shape] : ExternalShapes) {
