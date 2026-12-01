@@ -1414,6 +1414,8 @@ private:
   // 调用），值是调用前那一刻该 range 的 SSA 值。
   void emitLocalCallEvidence(llvm::CallBase &call);
   void pruneClobberDerivedCallEvidence();
+
+  bool isInternalArgumentChannel(llvm::CallInst &node) const;
   // 把每个块都前向 transfer 到终止符：读是 demand-driven 的，块尾的调用
   // （最后一次读之后）否则不会被访问，证据/边界链就会漏掉。
   void sweepLocalCallBoundaries();

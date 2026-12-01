@@ -661,18 +661,20 @@ NativeConfig defaultNativeConfig(NativePipelineInput Input) {
 
   append("instcombine");
   append("stack-frame-rewrite");
-  append("register-elimination");
+  // Phase 3 默认路径：函数内局部 Range SSA（符号边界）→ 只读需求分析
+  // → 延后接口重建。旧的 register-elimination 仍可通过 --config 显式选择。
+  append("local-register-ssa");
+  append("register-interface-rewrite");
   append("instcombine");
   if (Input == NativePipelineInput::Binary) {
     append("function-pointer-promotion");
   }
   append("post-rewrite-peephole");
   append("final-cleanup");
-  // final-cleanup 会把 notdec.reg.insert/extract 展开成 zext/shl/and/or；不先
-  // 化简 + BDCE，interface-pruning 会把"只喂给死位"的生产链当成真实消费，
-  // 于是把上游中段寄存器读/返回槽一路留住。
-  append("instcombine");
-  append("interface-pruning");
+  // final-cleanup 会把 notdec.reg.insert/extract 展开成 zext/shl/and/or，再
+  // 化简 + BDCE 收掉死位生产链。
+  // interface-pruning 暂不接（§6.12）：它会把外部调用实参物化产生的
+  // "形参 store 回寄存器全局"当成不可用参数而 abort。接口本身已由需求分析裁过。
   append("instcombine");
   append("erase-dead-helpers");
 

@@ -146,11 +146,15 @@ llvm::CallBase *owningCall(llvm::CallInst &node,
   bool forward = kind == NativeRegisterBoundaryKind::CallIn;
   llvm::Instruction *candidate =
       forward ? node.getNextNode() : node.getPrevNode();
-  unsigned budget = 64;
+  unsigned budget = 4096;
   while (candidate != nullptr && budget-- != 0) {
     auto *call = llvm::dyn_cast<llvm::CallBase>(candidate);
     if (call == nullptr) {
-      return nullptr;
+      if (!forward && candidate->isEHPad()) {
+        return nullptr;
+      }
+      candidate = forward ? candidate->getNextNode() : candidate->getPrevNode();
+      continue;
     }
     if (parseNativeRegisterBoundary(*call).has_value()) {
       candidate = forward ? call->getNextNode() : call->getPrevNode();

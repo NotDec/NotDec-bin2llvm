@@ -850,3 +850,49 @@ hexx64（同一条新路径，快照 `002-register-elimination-before.bc`）：6
 边界节点；寄存器读 881,752 → **367,159**、写 120,276；IR 234 → 172 MB；
 LLVM 22 verify 通过。缺失入口通道 324,835 位落成调用点寄存器读（见 §6.9 的
 限制；下一步用实测的 `MissingEntry` 证据决定哪些应该反向扩形参）。
+
+### 6.12 Phase 3 收尾：默认路径切换 + 证据扫描 bug（2026-12-01 第五轮）
+
+**切默认**：`defaultNativeConfig` 现在是
+`instcombine → stack-frame-rewrite → local-register-ssa → register-interface-rewrite
+→ instcombine → function-pointer-promotion → post-rewrite-peephole → final-cleanup
+→ instcombine → erase-dead-helpers`。旧的 `register-elimination` 仍可用
+`--config` 显式选择，fixture 回归仍跑旧路径（旧的 0 残留门槛保留）。
+
+**核心 bug（这一轮最大的发现）**：一个调用点按 range 生成的多条 call_in/call_out
+在插入后会被"实参计算指令"（trunc/lshr/and…）与调用隔开。原来的证据收集只看
+紧邻的一条（`getPrevNode`/`getNextNode` 遇到非 boundary 调用就停），于是
+**整个调用点的实参/返回值通道全部丢失**：Phase 3 只能落寄存器读。
+- 修法：向前/向后扫到"上一个/下一个真正的调用"为止，跳过普通指令和上一调用
+  的同类边界节点（`callInsBefore`/`callOutsAfter`；Phase 2 的 `owningCall` 也
+  同样修）。
+- fortune x86_64：寄存器读 427 → **99**、寄存器写 622 → **1**；
+  `call i32 @FUN_3470(i32 %…, i64 %…, i64 0, i64 41112, i64 41104, i64 0)`
+  与旧 pipeline 的实参**逐字一致**。
+
+**其他修正**：
+- 内部 callee 的实参通道不再因为"调用前值是 clobber 派生"被剪掉
+  （证据分类和实参传递是两件事）。
+- 未知外部 callee 的 arity 推断改用"本地定义"证据：入口值/形参（Entry/
+  Argument）和调用后残留（CallOut）都不算实参。`__gmon_start__` 恢复成
+  `()`（和旧 pipeline 一致）。
+- thunk 和它的目标函数都打 `!notdec.register.thunk`，`interface-pruning`
+  跳过它们；否则 pruning 会把 thunk 写回寄存器的返回值裁掉
+  （`storing unsized types`）。
+
+**现状对比**（新默认 vs 旧 fixture 路径）：
+
+| 输入 | 函数 | 形参 | 寄存器读 | 寄存器写 | verify |
+|---|---:|---:|---:|---:|---|
+| fortune x86_64（新） | 13 | 19 | 99 | 1 | OK |
+| fortune x86_64（旧） | 12 | 18 | 0 | 0 | OK |
+| fortune i386（新） | 30 | 27 | 83 | — | OK |
+| hexx64（新，快照 000 起跑） | 10,407 | — | 147,709 | 12,962 | OK（108 s） |
+
+**没接 interface-pruning**：除了 thunk 的 store 问题（已用元数据跳过），它还有
+`live value uses a dropped argument`——把"形参只被 store 回寄存器"当成不可用
+参数后，materializer 拒绝替换。旧 fixture 路径仍然跑 pruning 且回归全绿。
+剩下的 99 条读主要是：`FUN_27a0` 这类 callee 的 RAX 形参只被用于保存到栈槽
+（pruning 会把它裁掉）、以及 callee-saved 入口值被存进逃逸的 native frame。
+下一步：给新路径做等价于 pruning 的"使用闭包裁剪"（在 shape 阶段直接按
+LiveIn/返回值使用闭包裁形参，而不是在 IR 上裁剪），然后更新 fixture 门槛。

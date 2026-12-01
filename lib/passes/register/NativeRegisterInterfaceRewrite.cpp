@@ -200,6 +200,45 @@ private:
     return nullptr;
   }
 
+  // 调用点证据分类：值是不是"本函数内定义"的（旧 summary 的 LocalDefinition）。
+  // 入口值/形参（Entry/Argument）和调用后残留（CallOut）都不是实参证据；常量、
+  // alloca/栈槽、调用返回值属于本地定义。phi 混合时按非本地处理。
+  bool valueIsLocalDefinition(llvm::Value *value,
+                              std::set<llvm::Value *> &seen) const {
+    if (value == nullptr || !seen.insert(value).second) {
+      return true;
+    }
+    if (llvm::isa<llvm::Constant>(value)) {
+      return true;
+    }
+    if (llvm::isa<llvm::Argument>(value)) {
+      return false;
+    }
+    if (auto *call = llvm::dyn_cast<llvm::CallBase>(value)) {
+      std::optional<NativeRegisterBoundaryInfo> info =
+          parseNativeRegisterBoundary(*call);
+      if (info) {
+        return false;
+      }
+      return true; // 调用返回值：本函数内定义的实参值
+    }
+    auto *user = llvm::dyn_cast<llvm::User>(value);
+    if (user == nullptr) {
+      return true;
+    }
+    for (llvm::Value *operand : user->operands()) {
+      if (!valueIsLocalDefinition(operand, seen)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  bool valueIsLocalDefinition(llvm::Value *value) const {
+    std::set<llvm::Value *> seen;
+    return valueIsLocalDefinition(value, seen);
+  }
+
   void inferUnknownExternalShapes() {
     std::map<llvm::Function *, UnknownExternalEvidence> evidence;
     for (llvm::Function &function : Module) {
@@ -224,7 +263,7 @@ private:
         for (llvm::CallInst *node : ins) {
           std::optional<NativeRegisterBoundaryInfo> info =
               parseNativeRegisterBoundary(*node);
-          if (!info) {
+          if (!info || !valueIsLocalDefinition(info->Value)) {
             continue;
           }
           seen.insert(info->Global);
@@ -495,6 +534,13 @@ private:
       // 的语义就还在。
       if (!function->use_empty()) {
         buildRegisterThunk(*function, *newFunction, shape);
+        // 让 interface-pruning 跳过 thunk 和它的目标：thunk 里的
+        // "store 返回值 -> 寄存器" 不是 pruning 的观察点，裁掉返回槽会让
+        // store 拿到 void 值；两边的签名必须一起保持。
+        llvm::MDNode *thunkMarker =
+            llvm::MDNode::get(Module.getContext(), {});
+        function->setMetadata("notdec.register.thunk", thunkMarker);
+        newFunction->setMetadata("notdec.register.thunk", thunkMarker);
       }
     }
     // 已知原型的外部函数：换一个带类型的声明，调用点按原型传参/取返回值。
@@ -693,20 +739,26 @@ private:
 
   // 调用点之前连续的一批 call_in（同一调用按 range 生成多条）。
   std::vector<llvm::CallInst *> callInsBefore(llvm::Instruction *call) {
+    // 证据节点在插入后可能被后续生成的实参计算指令（trunc/lshr/…）与调用
+    // 隔开，所以不能只看紧邻的一条：向前扫到"上一个真正的调用"为止，跳过
+    // 普通指令和上一调用的 call_out。
     std::vector<llvm::CallInst *> result;
     llvm::Instruction *cursor = call != nullptr ? call->getPrevNode() : nullptr;
-    unsigned budget = 256;
+    unsigned budget = 4096;
     while (cursor != nullptr && budget-- != 0) {
-      auto *inst = llvm::dyn_cast<llvm::CallInst>(cursor);
+      auto *inst = llvm::dyn_cast<llvm::CallBase>(cursor);
       if (inst == nullptr) {
-        break;
+        cursor = cursor->getPrevNode();
+        continue;
       }
       std::optional<NativeRegisterBoundaryInfo> info =
           parseNativeRegisterBoundary(*inst);
-      if (!info || info->Kind != NativeRegisterBoundaryKind::CallIn) {
+      if (!info) {
         break;
       }
-      result.push_back(inst);
+      if (info->Kind == NativeRegisterBoundaryKind::CallIn) {
+        result.push_back(llvm::cast<llvm::CallInst>(inst));
+      }
       cursor = cursor->getPrevNode();
     }
     std::reverse(result.begin(), result.end());
@@ -716,18 +768,24 @@ private:
   std::vector<llvm::CallInst *> callOutsAfter(llvm::Instruction *call) {
     std::vector<llvm::CallInst *> result;
     llvm::Instruction *cursor = call != nullptr ? call->getNextNode() : nullptr;
-    unsigned budget = 256;
+    unsigned budget = 4096;
     while (cursor != nullptr && budget-- != 0) {
-      auto *inst = llvm::dyn_cast<llvm::CallInst>(cursor);
+      auto *inst = llvm::dyn_cast<llvm::CallBase>(cursor);
       if (inst == nullptr) {
-        break;
+        if (cursor->isTerminator()) {
+          break;
+        }
+        cursor = cursor->getNextNode();
+        continue;
       }
       std::optional<NativeRegisterBoundaryInfo> info =
           parseNativeRegisterBoundary(*inst);
-      if (!info || info->Kind != NativeRegisterBoundaryKind::CallOut) {
+      if (!info) {
         break;
       }
-      result.push_back(inst);
+      if (info->Kind == NativeRegisterBoundaryKind::CallOut) {
+        result.push_back(llvm::cast<llvm::CallInst>(inst));
+      }
       cursor = cursor->getNextNode();
     }
     return result;

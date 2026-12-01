@@ -626,7 +626,8 @@ void Justifier::build() {
             VarArgConsumptionKind::Unused) {
       UnusedVarArgFunctions.insert(&function);
     }
-    if (!pinned && function.hasAddressTaken()) {
+    if (!pinned && (function.hasAddressTaken() ||
+                    function.getMetadata("notdec.register.thunk") != nullptr)) {
       // 地址被取：间接 call 的 callee 解析不出来，字段无法传播，保守整块当
       // sink（initializeSinkSet 的 fallback 会 mark 所有字段）。
       continue;

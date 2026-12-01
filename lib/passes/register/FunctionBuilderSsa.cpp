@@ -1158,7 +1158,14 @@ void FunctionBuilder::emitLocalCallEvidence(llvm::CallBase &call) {
       // 调用前值本身就是"上一次调用弄脏的"：旧证据分类是 CallClobber/Mixed，
       // 不是实参候选。不为它物化整条 call_out 链（否则 loop 里的外部调用会
       // 把每个 ABI 输入槽的链都拉出来）。
-      if (isCallClobberDerived(value, unit->Global)) {
+      // 例外：内部 callee 的入口读位是**真实实参**，值即使来自上一次调用也
+      // 必须传下去，否则调用点的参数通道丢失（Phase 3 只能落寄存器读）。
+      bool internalArgumentChannel =
+          callee != nullptr && !callee->isDeclaration() &&
+          SummaryFacts.count(callee) != 0 &&
+          !isNativeVarArgFunction(*callee);
+      if (!internalArgumentChannel &&
+          isCallClobberDerived(value, unit->Global)) {
         continue;
       }
       llvm::IRBuilder<> builder(&call);
@@ -1183,6 +1190,26 @@ void FunctionBuilder::sweepLocalCallBoundaries() {
     }
   }
 
+bool FunctionBuilder::isInternalArgumentChannel(llvm::CallInst &node) const {
+    llvm::Instruction *cursor = node.getNextNode();
+    unsigned budget = 256;
+    while (cursor != nullptr && budget-- != 0) {
+      auto *call = llvm::dyn_cast<llvm::CallBase>(cursor);
+      if (call == nullptr) {
+        return false;
+      }
+      if (parseNativeRegisterBoundary(*call).has_value()) {
+        cursor = call->getNextNode();
+        continue;
+      }
+      llvm::Function *callee = call->getCalledFunction();
+      return callee != nullptr && !callee->isDeclaration() &&
+             SummaryFacts.count(callee) != 0 &&
+             !isNativeVarArgFunction(*callee);
+    }
+    return false;
+  }
+
 void FunctionBuilder::pruneClobberDerivedCallEvidence() {
     // 证据是在前向 transfer 过程中生成的，那时 loop header 的块入口 phi 还没
     // 补全，看不到"这个值其实来自上一次调用"。等 finalizePendingPhis 把 phi
@@ -1199,7 +1226,8 @@ void FunctionBuilder::pruneClobberDerivedCallEvidence() {
       if (!info || info->Kind != NativeRegisterBoundaryKind::CallIn) {
         continue;
       }
-      if (isCallClobberDerived(info->Value, info->Global)) {
+      if (!isInternalArgumentChannel(*call) &&
+          isCallClobberDerived(info->Value, info->Global)) {
         toErase.push_back(call);
       }
     }
