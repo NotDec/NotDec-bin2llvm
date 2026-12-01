@@ -1,5 +1,7 @@
 #include "RegisterEliminationInternal.h"
 
+#include "notdec-bin2llvm/intrinsics/NativeRegisterBoundary.h"
+
 #include <cstdlib>
 #include <set>
 #include <string>
@@ -1659,6 +1661,7 @@ std::map<llvm::Function *, SignatureShape> buildInitialSignatureShapes(
     // 也就不会在调用点生成 summary_clobber 占位。
     if (function.isIntrinsic() ||
         function.getName().starts_with("notdec.register.") ||
+        isNativeRegisterBoundaryName(function.getName()) ||
         isNotDecOpaqueUnknownName(function.getName()) ||
         isNativeRegisterValueRangeName(function.getName()) ||
         isNativeRegisterPartialReadName(function.getName()) ||

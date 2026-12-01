@@ -1,5 +1,7 @@
 #include "RegisterEliminationInternal.h"
 
+#include "notdec-bin2llvm/intrinsics/NativeRegisterBoundary.h"
+
 namespace notdec::bin2llvm {
 
 const CallArgStoreBinding *
@@ -191,6 +193,7 @@ bool isUnknownExternalFunction(const llvm::Function &function,
   // 函数"：寄存器影响由各自的语义表达，不能按未知外部调用来处理。
   return function.isDeclaration() && !function.isIntrinsic() &&
          !function.getName().starts_with("notdec.register.") &&
+         !isNativeRegisterBoundaryName(function.getName()) &&
          !isNotDecOpaqueUnknownName(function.getName()) &&
          !isNativeRegisterValueRangeName(function.getName()) &&
          !isNativeRegisterPartialReadName(function.getName()) &&

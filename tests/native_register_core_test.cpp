@@ -7432,12 +7432,162 @@ bool testAbiUndefinedValuesAreAuditedSeparately() {
          verifyOk(module, "module failed verifier after abi undefined audit test");
 }
 
+// Phase 0 回归（logs/20261201-01-local-ssa-deferred-interface-plan.md §1.2
+// Case 3）：x86-64 低 32 位 GPR 写在提升层是两条写
+//
+//   notdec.partial_write.i64.i32(@RAX, %low, 0)   ; 写 EAX，[8:32) 也必须是新值
+//   notdec.partial_write.i64.i32(@RAX, 0, 32)     ; 显式清 [32:64)
+//
+// 也就是说 [0:32) 里没有被读到的高位仍然是"写出的 0"，不是旧值。B 模式
+// （NarrowDeclaredWriteWidth）会把这条写改窄成 .i8，[8:32) 于是退回旧值；
+// 默认关闭之后必须看不到这种声明宽度改写，且调用者对 RAX 的 64 位读必须
+// 由零扩展的返回值承载。
+llvm::Value *low32ReturnedScalar(llvm::Value *value) {
+  if (auto *insert = llvm::dyn_cast<llvm::InsertValueInst>(value)) {
+    if (insert->getNumIndices() == 1 && insert->getIndices()[0] == 0) {
+      return insert->getInsertedValueOperand();
+    }
+  }
+  return value;
+}
+
+bool sliceHasZextLow32(llvm::Value *root) {
+  llvm::SmallVector<llvm::Value *, 16> worklist{root};
+  llvm::SmallPtrSet<llvm::Value *, 16> seen;
+  unsigned budget = 32;
+  while (!worklist.empty() && budget-- != 0) {
+    llvm::Value *value = worklist.pop_back_val();
+    if (value == nullptr || !seen.insert(value).second) {
+      continue;
+    }
+    if (auto *zext = llvm::dyn_cast<llvm::ZExtInst>(value)) {
+      if (zext->getType()->isIntegerTy(64) &&
+          zext->getSrcTy()->isIntegerTy(32)) {
+        return true;
+      }
+    }
+    auto *inst = llvm::dyn_cast<llvm::Instruction>(value);
+    if (inst == nullptr || llvm::isa<llvm::CallBase>(inst)) {
+      continue;
+    }
+    for (llvm::Value *operand : inst->operand_values()) {
+      worklist.push_back(operand);
+    }
+  }
+  return false;
+}
+
+bool returnValueIsZextLow32(llvm::Function &function) {
+  for (llvm::BasicBlock &block : function) {
+    auto *ret = llvm::dyn_cast<llvm::ReturnInst>(block.getTerminator());
+    if (ret == nullptr || ret->getReturnValue() == nullptr) {
+      continue;
+    }
+    if (sliceHasZextLow32(low32ReturnedScalar(ret->getReturnValue()))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool testX64Low32WriteKeepsZeroExtension() {
+  llvm::LLVMContext context;
+  llvm::Module module("summary-ssa-x64-low32-zext", context);
+  attachTestAbi(module);
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  auto *byteSink = new llvm::GlobalVariable(
+      module, llvm::Type::getInt8Ty(context), false,
+      llvm::GlobalValue::ExternalLinkage, nullptr, "byte_sink");
+
+  llvm::Function *partialRead32 =
+      notdec::bin2llvm::getOrInsertNativeRegisterPartialRead(
+          module, rdi->getType(), llvm::Type::getInt32Ty(context), 64, 32);
+  llvm::Function *partialRead8 =
+      notdec::bin2llvm::getOrInsertNativeRegisterPartialRead(
+          module, rax->getType(), llvm::Type::getInt8Ty(context), 64, 8);
+  llvm::Function *partialWrite32 =
+      notdec::bin2llvm::getOrInsertNativeRegisterPartialWrite(
+          module, rax->getType(), llvm::Type::getInt32Ty(context), 64, 32);
+  llvm::Type *i32 = llvm::Type::getInt32Ty(context);
+
+  auto *voidType = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+  auto emitLow32Write = [&](llvm::IRBuilder<> &builder, llvm::Value *low) {
+    builder.CreateCall(partialWrite32, {rax, low, builder.getInt64(0)});
+    builder.CreateCall(partialWrite32,
+                       {rax, llvm::ConstantInt::get(i32, 0),
+                        builder.getInt64(32)});
+  };
+
+  // (1) 函数内只观察 AL、调用者忽略 RAX：B 模式会在这里把低 32 位写收窄成
+  //     .i8（observed=[0:8)、LiveOut=0）。
+  llvm::Function *narrowObserver = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "low32_al_observer", module);
+  llvm::BasicBlock *observerEntry =
+      llvm::BasicBlock::Create(context, "entry", narrowObserver);
+  llvm::IRBuilder<> observerBuilder(observerEntry);
+  llvm::Value *low = observerBuilder.CreateCall(
+      partialRead32, {rdi, observerBuilder.getInt64(0)}, "low");
+  emitLow32Write(observerBuilder, low);
+  llvm::Value *al = observerBuilder.CreateCall(
+      partialRead8, {rax, observerBuilder.getInt64(0)}, "al");
+  observerBuilder.CreateStore(al, byteSink);
+  observerBuilder.CreateRetVoid();
+
+  // (2) 调用者在调用后 64 位读 RAX：零扩展必须由返回槽承载。
+  llvm::Function *writer = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "low32_writer", module);
+  llvm::BasicBlock *writerEntry =
+      llvm::BasicBlock::Create(context, "entry", writer);
+  llvm::IRBuilder<> writerBuilder(writerEntry);
+  llvm::Value *writerLow = writerBuilder.CreateCall(
+      partialRead32, {rdi, writerBuilder.getInt64(0)}, "low");
+  emitLow32Write(writerBuilder, writerLow);
+  writerBuilder.CreateRetVoid();
+
+  auto *callerType =
+      llvm::FunctionType::get(llvm::Type::getInt64Ty(context), {});
+  llvm::Function *caller = llvm::Function::Create(
+      callerType, llvm::GlobalValue::ExternalLinkage, "uses_full_rax", module);
+  llvm::BasicBlock *callerEntry =
+      llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::IRBuilder<> callerBuilder(callerEntry);
+  callerBuilder.CreateCall(writer);
+  llvm::Value *after = loadRegister(callerBuilder, rax, "RAX", "after_call");
+  callerBuilder.CreateRet(after);
+
+  auto summary = notdec::bin2llvm::runNativeRegisterElimination(module);
+  notdec::bin2llvm::runNativeRegisterFinalCleanup(module);
+  if (::getenv("NOTDEC_DUMP_LOW32_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+  llvm::Function *rewrittenWriter = module.getFunction("low32_writer");
+  llvm::Function *rewrittenCaller = module.getFunction("uses_full_rax");
+
+  return expect(rewrittenWriter != nullptr, "low32 writer missing") &&
+         expect(rewrittenCaller != nullptr, "low32 caller missing") &&
+         expect(!moduleHasUsedFunctionNamed(
+                    module, "notdec.partial_write.i64.i8"),
+                "declared write width was narrowed (B mode must stay off)") &&
+         expect(!moduleHasUsedFunctionNamed(
+                    module, "notdec.partial_read.i64.i8"),
+                "partial read was not consumed by range SSA") &&
+         expect(!hasRegisterLoad(*rewrittenCaller, "RAX"),
+                "caller still reads RAX after the call") &&
+         expect(returnValueIsZextLow32(*rewrittenWriter),
+                "low32 writer no longer returns the zero-extended low half") &&
+         expect(summary.DeadStoresRemoved >= 1,
+                "low32 write chain did not reach the SSA path") &&
+         verifyOk(module, "module failed verifier after low32 zero extension");
+}
+
 } // namespace
 
 
 int main() {
   bool ok = true;
   ok &= testBuiltinMathExternalPrototypes();
+  ok &= testX64Low32WriteKeepsZeroExtension();
   ok &= testDuplicatePredecessorEdgesKeepPhiComplete();
   ok &= testPartialReadLoopPassthroughUsesDominatorTree();
   ok &= testX87Fp80StoreStillFeedsRange();

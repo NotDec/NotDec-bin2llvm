@@ -1127,6 +1127,11 @@ void FunctionBuilder::transferCallLiveness(llvm::CallBase &call,
     if (!isAnalyzableCall(call)) {
       return;
     }
+    if (LocalBoundary) {
+      // 局部 SSA 已经把调用前后状态换成 call_out 值；残余 store 不再因为
+      // "调用可能读寄存器"而保活。
+      return;
+    }
     for (const auto &[global, unit] : Units) {
       CallRegisterEffect effect = callEffect(call, unit);
       if (effect == CallRegisterEffect::ReturnValue ||
@@ -1150,6 +1155,11 @@ void FunctionBuilder::addExitLiveRegisters(LiveRegisterRanges &live) const {
         continue;
       }
       const SummaryRegisterFact &fact = regIt->second;
+      if (LocalBoundary) {
+        // 局部 SSA 的出口状态已经由 notdec.reg.exit 锚点显式承载，寄存器
+        // store 不再需要保持活跃：让 liveness 把残余 store 全部判死删掉。
+        continue;
+      }
       if (fact.LiveOut && fact.MayBeDefined) {
         // 返回Demand 只取"被本函数改过"（MayBeDefined）的位：LiveOutMask
         // 可能包含写保留位，那些位不是返回值。两个 mask 来自 hex 文本，

@@ -391,6 +391,25 @@ bool parseStackFrameRewriteOptions(const Object &Options, StringRef Path,
                   Frame.UnknownExternalCallee, Path, Error);
 }
 
+bool parseLocalRegisterSSAOptions(const Object &Options, StringRef Path,
+                                  NativeStageConfig &Stage,
+                                  std::string &Error) {
+  if (!checkKeys(Options,
+                 {"print_summary", "standard_simplification",
+                  "external_prototypes", "ignored_registers"},
+                 Path, Error)) {
+    return false;
+  }
+  NativeLocalRegisterSSAConfig &Local = Stage.LocalRegisterSSA;
+  return readBool(Options, "print_summary", Local.PrintSummary, Path, Error) &&
+         readBool(Options, "standard_simplification",
+                  Local.StandardSimplification, Path, Error) &&
+         readString(Options, "external_prototypes", Local.ExternalPrototypes,
+                    Path, Error) &&
+         readStringArray(Options, "ignored_registers", Local.IgnoredRegisters,
+                         Path, Error);
+}
+
 bool parseRegisterEliminationOptions(const Object &Options, StringRef Path,
                                      NativeStageConfig &Stage,
                                      std::string &Error) {
@@ -536,6 +555,9 @@ const NativeStageDescriptor StageDescriptors[] = {
     {"stack-frame-rewrite", NativeStageKind::StackFrameRewrite,
      /*Repeatable=*/false, /*Filterable=*/false,
      &parseStackFrameRewriteOptions},
+    {"local-register-ssa", NativeStageKind::LocalRegisterSSA,
+     /*Repeatable=*/false, /*Filterable=*/false,
+     &parseLocalRegisterSSAOptions},
     {"register-elimination", NativeStageKind::RegisterElimination,
      /*Repeatable=*/false, /*Filterable=*/false,
      &parseRegisterEliminationOptions},
@@ -935,6 +957,18 @@ Object nativeStageOptionsToJson(const NativeStageConfig &Stage) {
     Options["unknown_external_callee"] =
         Stage.StackFrameRewrite.UnknownExternalCallee;
     break;
+  case NativeStageKind::LocalRegisterSSA: {
+    const NativeLocalRegisterSSAConfig &Local = Stage.LocalRegisterSSA;
+    Options["print_summary"] = Local.PrintSummary;
+    Options["standard_simplification"] = Local.StandardSimplification;
+    Options["external_prototypes"] = Local.ExternalPrototypes;
+    Array Registers;
+    for (const std::string &Register : Local.IgnoredRegisters) {
+      Registers.push_back(Register);
+    }
+    Options["ignored_registers"] = std::move(Registers);
+    break;
+  }
   case NativeStageKind::RegisterElimination: {
     const NativeRegisterEliminationConfig &Elimination =
         Stage.RegisterElimination;

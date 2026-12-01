@@ -45,7 +45,9 @@ struct NativeRegisterEliminationOptions {
   // 最后一遍活跃性 只做寄存器层。见 logs/20261121-01-native-partial-width-ir-narrowing-plan.md。
   bool NarrowPartialAccesses = true;
   bool NarrowPartialWriteValues = true;
-  bool NarrowDeclaredWriteWidth = true;
+  // 改声明宽度（partial_write.i32 → .i8）：会让原本被清零的高位重新变回
+  // "可能仍是入口值"，把窄化结果反向塞回 effect 分析。Phase 0 起默认关。
+  bool NarrowDeclaredWriteWidth = false;
   bool CollapseZeroExtension = true;
   // 变参槽里"依赖 unknown 占位"的实参（原来走 vararg_unknown → poison →
   // unknown 往返）改成调用点寄存器读（partial_read / load @REG）：寄存器读保留"哪个

@@ -8,6 +8,7 @@
 #include "notdec-bin2llvm/abi/NativeAbi.h"
 #include "notdec-bin2llvm/abi/NativeExternalPrototype.h"
 #include "notdec-bin2llvm/intrinsics/NativeX87Intrinsic.h"
+#include "notdec-bin2llvm/intrinsics/NativeRegisterBoundary.h"
 #include "notdec-bin2llvm/intrinsics/NativeRegisterPartialRead.h"
 #include "notdec-bin2llvm/intrinsics/NativeRegisterPartialWrite.h"
 #include "notdec-bin2llvm/intrinsics/NativeRegisterValueRange.h"
@@ -994,7 +995,7 @@ collectRemainingCallValueWarnings(const llvm::Module &module);
 
 class FunctionBuilder {
 public:
-  FunctionBuilder( llvm::Function &function, const std::map<llvm::GlobalVariable *, RegisterUnit> &units, const std::map<llvm::Function *, FunctionSummaryFacts> &summaryFacts, const AbiFacts &abiFacts, const NativeRegisterEliminationOptions &options, NativeRegisterEliminationFunctionSummary &summary, SignatureRewriteState &signatureState);
+  FunctionBuilder( llvm::Function &function, const std::map<llvm::GlobalVariable *, RegisterUnit> &units, const std::map<llvm::Function *, FunctionSummaryFacts> &summaryFacts, const AbiFacts &abiFacts, const NativeRegisterEliminationOptions &options, NativeRegisterEliminationFunctionSummary &summary, SignatureRewriteState &signatureState, bool localBoundary = false);
 
   void run();
 
@@ -1036,11 +1037,33 @@ private:
   std::map<RegisterRangeKey, llvm::Value *> EntryRangeInputs;
   std::map<llvm::Value *, RegisterRangeKey> EntryInputRanges;
   std::map<llvm::GlobalVariable *, llvm::LoadInst *> EntryRegisterLoads;
+  // 局部 SSA 模式：每个寄存器最多一个整宽 notdec.reg.entry 节点，区间读从它
+  // 用标准位运算切出来（见 logs/20261201-01-local-ssa-deferred-interface-plan.md）。
+  std::map<llvm::GlobalVariable *, llvm::Value *> EntryBoundaryValues;
+  // 局部 SSA：块内某 range 在"最后一次本地写"之后经过的调用链（按顺序）。
+  // 真正的 notdec.reg.call_out 只在有人读这个 range（或出口锚点）时物化，
+  // 避免每个调用点 × 每个可能被写的 range 都造边界节点（hexx64 实测 178 万条）。
+  struct PendingLocalCallChain {
+    llvm::Value *PreAtStart = nullptr;
+    std::vector<llvm::CallBase *> Calls;
+  };
+  std::map<BlockRangeKey, PendingLocalCallChain> LocalCallChains;
   std::map<llvm::GlobalVariable *, std::set<uint64_t>> RangeBoundaries;
   std::map<llvm::GlobalVariable *, std::vector<RegisterRangeKey>> PlannedRanges;
   std::map<CallRangeValueKey, llvm::Value *> CallRangeValues;
   std::unique_ptr<NativeStackAddressAnalysis> StackAddresses;
   bool PostSignatureCleanup = false;
+  // 局部 Range SSA（符号边界）模式：函数内寄存器读写全部 SSA 化，只在调用点
+  // 保留 call_out 边界、在函数入口保留寄存器读；不做签名相关步骤。
+  // 见 logs/20261201-01-local-ssa-deferred-interface-plan.md。
+  bool LocalBoundary = false;
+  // LocalBoundary 下用标准 LLVM 位运算展开区间拼装（而不是不透明的
+  // notdec.reg.extract/insert），让 InstCombine/BDCE 能按位优化。
+  bool UseStandardBitOps = false;
+  std::unique_ptr<llvm::DominatorTree> LocalBoundaryDomTree;
+  // 局部模式下：读在调用点之后、且 callee 可能写这个 range 时，post 值用
+  // notdec.reg.call_out 表示；pre 值在调用点处按当前 range 状态解析。
+  llvm::DominatorTree &localBoundaryDomTree();
   static unsigned valueBitWidth(llvm::Value *value);
 
   static llvm::APInt fullMaskFor(llvm::Value *value);
@@ -1349,10 +1372,26 @@ private:
   const RangeLossCause *rangeLossCause(const BlockRangeKey &key) const;
 
   bool transferRangeInstruction(llvm::Instruction &inst,
-                                llvm::Instruction *readBefore);
+                                llvm::Instruction *readBefore,
+                                llvm::DominatorTree *domTree = nullptr);
+
+  // 局部 Range SSA 的调用边界：callee 可能写的 range 在调用后得到
+  // notdec.reg.call_out(REG, off, pre) 值；callee 不写的 range 保持 pre。
+  void handleLocalCallBoundary(llvm::CallBase &call);
+
+  // 局部 Range SSA 的出口锚点：每个 ret 上，对"可能被改写"的 range 计算当前
+  // SSA 值并生成 notdec.reg.exit(REG, off, value)；纯入口值不生成（隐式透传）。
+  void emitLocalExitAnchors();
+
+  llvm::Value *materializeLocalCallChain(llvm::BasicBlock &block,
+                                         const RegisterRangeKey &range,
+                                         llvm::Instruction *before);
+  llvm::Value *localBlockEntryValue(llvm::BasicBlock &block,
+                                    const RegisterRangeKey &range);
 
   bool transferRangeBlockUntil(llvm::BasicBlock &block,
-                               llvm::Instruction *before);
+                               llvm::Instruction *before,
+                               llvm::DominatorTree *domTree = nullptr);
 
   llvm::Value *readRangeBefore(llvm::BasicBlock &block,
                                const RegisterRangeKey &range,
@@ -1414,6 +1453,8 @@ private:
   bool shapeParamCoversRange(const RegisterRangeKey &range) const;
 
   bool rangeMayComeFromEntry(const RegisterRangeKey &range) const;
+
+  llvm::Value *entryBoundaryValue(const RegisterUnit &unit);
 
   llvm::Value *entryRangeInput(llvm::BasicBlock &block,
                                const RegisterRangeKey &range);

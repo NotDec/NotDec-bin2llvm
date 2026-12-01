@@ -2,10 +2,37 @@
 
 namespace notdec::bin2llvm {
 
-FunctionBuilder::FunctionBuilder( llvm::Function &function, const std::map<llvm::GlobalVariable *, RegisterUnit> &units, const std::map<llvm::Function *, FunctionSummaryFacts> &summaryFacts, const AbiFacts &abiFacts, const NativeRegisterEliminationOptions &options, NativeRegisterEliminationFunctionSummary &summary, SignatureRewriteState &signatureState) : Function(function), Units(units), SummaryFacts(summaryFacts), Abi(abiFacts), Options(options), Summary(summary), SignatureState(signatureState) {}
+FunctionBuilder::FunctionBuilder( llvm::Function &function, const std::map<llvm::GlobalVariable *, RegisterUnit> &units, const std::map<llvm::Function *, FunctionSummaryFacts> &summaryFacts, const AbiFacts &abiFacts, const NativeRegisterEliminationOptions &options, NativeRegisterEliminationFunctionSummary &summary, SignatureRewriteState &signatureState, bool localBoundary) : Function(function), Units(units), SummaryFacts(summaryFacts), Abi(abiFacts), Options(options), Summary(summary), SignatureState(signatureState), LocalBoundary(localBoundary) {}
 
 void FunctionBuilder::run() {
     Summary.FunctionName = Function.getName().str();
+    if (LocalBoundary) {
+      // 函数内局部 Range SSA：不消费函数签名，只把寄存器读写换成 SSA 值，
+      // 调用点的寄存器后状态用 notdec.reg.call_out 占位。签名相关的收集
+      // （实参槽、返回绑定、demanded-bits 下毒）都不做。
+      UseStandardBitOps = true;
+      collectAccesses();
+      planRegisterRanges();
+      rewritePartialReads();
+      foldDuplicatePartialReadXors();
+      rewriteLoads();
+      finalizePendingPhis();
+      // 出口锚点必须在所有读解析完之后生成：它要把"最后一个写"的 SSA 值
+      // 钉在 ret 上，之后原来的寄存器 store/partial_write 才可以全部删除。
+      emitLocalExitAnchors();
+      if (Options.EnableResidueRemoval) {
+        removeDeadStoresByLiveness();
+        removeDeadPartialReads();
+        removeDeadFoldedZeroXors();
+        removeDeadReplacedLoads();
+        removeDeadEntryReads();
+      }
+      eraseDeadPhis();
+      if (Options.AttachMetadata) {
+        attachMetadata();
+      }
+      return;
+    }
     collectAccesses();
     planRegisterRanges();
     rewritePartialReads();
@@ -210,6 +237,24 @@ llvm::Value *FunctionBuilder::insertBitsIntoInteger(llvm::Value *base, llvm::Val
     }
 
     llvm::IRBuilder<> builder(before);
+    if (UseStandardBitOps) {
+      // 用标准位运算展开区间拼装，让 InstCombine/BDCE 能按位优化（而不是面对
+      // 不透明的 notdec.reg.insert）。
+      llvm::APInt writeMask = llvm::APInt::getLowBitsSet(
+          baseType->getBitWidth(), writeWidth);
+      llvm::Value *wide = value;
+      if (writeWidth < baseType->getBitWidth()) {
+        wide = builder.CreateZExt(value, baseType, name + ".wide");
+      }
+      llvm::Value *shifted = builder.CreateShl(
+          wide, llvm::ConstantInt::get(baseType, bitOffset), name + ".shl");
+      llvm::APInt keepMask =
+          ~(writeMask.shl(bitOffset)).zextOrTrunc(baseType->getBitWidth());
+      llvm::Value *kept =
+          builder.CreateAnd(base, llvm::ConstantInt::get(baseType, keepMask),
+                            name + ".keep");
+      return builder.CreateOr(kept, shifted, name);
+    }
     llvm::Function *callee = getOrInsertNativeRegisterValueInsert(
         *Function.getParent(), baseType, value->getType(),
         baseType->getBitWidth(), writeWidth);
@@ -237,6 +282,18 @@ llvm::Value *FunctionBuilder::extractBitsFromIntegerValue(llvm::Value *value,
     }
 
     llvm::IRBuilder<> builder(before);
+    if (UseStandardBitOps) {
+      llvm::Value *shifted = value;
+      if (bitOffset != 0) {
+        shifted = builder.CreateLShr(
+            value, llvm::ConstantInt::get(sourceType, bitOffset),
+            name + ".shr");
+      }
+      if (readWidth == sourceType->getBitWidth()) {
+        return shifted;
+      }
+      return builder.CreateTrunc(shifted, resultType, name);
+    }
     llvm::Function *callee = getOrInsertNativeRegisterValueExtract(
         *Function.getParent(), sourceType, resultType,
         sourceType->getBitWidth(), readWidth);

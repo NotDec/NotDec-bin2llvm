@@ -117,7 +117,10 @@ struct NativeRegisterEliminationConfig {
   bool VarArgRecovery = true;
   bool NarrowPartialAccesses = true;
   bool NarrowPartialWriteValues = true;
-  bool NarrowDeclaredWriteWidth = true;
+  // 改声明宽度（partial_write.i32 → .i8）会复活"原本被清零/覆盖的高位"的
+  // MayBeEntry，并把写宽度反馈进 effect 分析；局部 Range SSA 落地前先默认关掉。
+  // 见 logs/20261201-01-local-ssa-deferred-interface-plan.md §1.2 Case 3。
+  bool NarrowDeclaredWriteWidth = false;
   bool CollapseZeroExtension = true;
   // 未被证明的变参槽实参落成调用点寄存器读而不是 vararg_unknown（默认关，见
   // NativeRegisterEliminationOptions::UnprovenVarArgBareRead）。
@@ -134,6 +137,15 @@ struct NativeRegisterEliminationConfig {
   std::string ExternalPrototypes;
   std::string ResolvedExternalPrototypes;
   std::string ExternalPrototypesSha256;
+  std::vector<std::string> IgnoredRegisters;
+};
+
+// 函数内局部 Range SSA（阶段 1）。见
+// logs/20261201-01-local-ssa-deferred-interface-plan.md。
+struct NativeLocalRegisterSSAConfig {
+  bool PrintSummary = false;
+  bool StandardSimplification = true;
+  std::string ExternalPrototypes;
   std::vector<std::string> IgnoredRegisters;
 };
 
@@ -156,6 +168,7 @@ struct NativeFinalCleanupOptions {
 enum class NativeStageKind {
   InstCombine,
   StackFrameRewrite,
+  LocalRegisterSSA,
   RegisterElimination,
   InterfacePruning,
   FunctionPointerPromotion,
@@ -173,6 +186,7 @@ struct NativeStageConfig {
   std::string Name;
   NativeInstCombineOptions InstCombine;
   NativeStackFrameRewriteConfig StackFrameRewrite;
+  NativeLocalRegisterSSAConfig LocalRegisterSSA;
   NativeRegisterEliminationConfig RegisterElimination;
   NativeInterfacePruningConfig InterfacePruning;
   NativeIROverrideOptions IROverride;

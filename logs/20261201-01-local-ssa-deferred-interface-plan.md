@@ -1,0 +1,558 @@
+# 局部 Range SSA + 纯只读跨函数分析 + 延后接口重建架构规划
+
+## 原始 Prompt
+
+> 当前在第二遍那边带有自顶向下的算法的设计上，我还是有点没想清楚，怎么弄合适，下面是之前讨论的我的思考过程
+>
+> ```text
+> 阅读Arch2.md，充分理解代码。当前第二遍NativeRegisterSummary中，两遍liveness分析中，有个窄化这个步骤。当前第二遍NativeRegisterSummary中，自底向上和自顶向下的分析主要是为了什么，是不是主要是为寄存器消除，即range SSA服务的？如果是的话，那中间有个窄化这个会改变IR的步骤就不太合理。窄化应该都拆开，拆成有价值的部分，以及没有价值的部分。然后没有价值的部分交由后续的DCE消除。特别是当前存在这个矛盾的点：为什么窄化后需要重算facts，重跑 runBottomUp，这个结构就不合理。
+>
+> 认真思考，我说的对不对。只阅读文档和代码，不要阅读logs/下面的日志
+>
+> 我依然觉得，寄存器消除部分就不应该引入这种导致语义变化的部分，从而保证语义一致，分析不需要算两遍。这样架构上更加简洁，分工明确。
+>
+> 窄化的具体场景到底是什么，使用到了哪些分析的结果？
+> - 是否可以不使用这些静态分析的结果，挪到summary前面，
+> - 或者保证语义一致，挪到summary后面？（可能思路还是从“把窄化拆开，拆成有价值的部分和无价值的部分”这一点出发。读部分的窄化对接口的影响，可以算法内怎么注意和处理一下吧，即不把没有价值的窄化纳入接口的分析上。）
+>
+> 能不能把自底向上和自顶向下的分析弄成一个Analysis Pass，然后这个改写弄成一个使用它的pass，但是preserve前面的analysis Pass，比如通过调整分析结果，映射到重写后的IR？
+> 然后后面的签名细化和重写也用签名的自底向上和自顶向下的分析的Analysis Pass的结果，总之分析Pass只需要跑一遍。
+> 后续的post-rewrite cleanup弄成一个Pass，不需要使用Analysis Pass的结果。
+>
+> 这种分析Pass，以及Pass的拆分还是比较外围的改动。当前我觉得最重要的核心还是，我还是不太理解，为什么窄化这个操作必须放在这个位置，它解决的是什么问题，可以通过在其他位置弄独立的Pass解决吗？难道它影响了函数接口的推断？
+>
+> 感觉得回退到加入窄化之前，比如先把窄化关掉，看看IR里会出现什么问题？然后再重新思考窄化的这种解决方式对不对。需要这样做吗？还是可以直接举出例子？
+>
+> 写和读怎么理解，寄存器写对应的可能是某个值的定义，所以如果后面没有使用点的话，就很容易被消除掉，留着也行。读的话，寄存器读代表可能有对应的使用，所以应该多消除读吗？
+> 另外，第一个例子里面，寄存器读的话，我们读出来是SSA Value，有哪些使用都是确定的，毕竟后面别的地方要用的话，直接会重新从全局变量寄存器里面load。第一个例子真的依赖我们的自底向上自顶向下静态分析吗？举例的同时，分析一下窄化对应的几个情况（好像是4个），具体为什么依赖我们静态分析的结果
+>
+> range SSA是负责消除寄存器的吗？它是怎么做的来着？能不能先跑一个初步的range SSA，在不知道函数签名的情况下，消除函数内确定可以消除的寄存器部分。
+>
+> 或者，有没有可能这样更好：把range-SSA构建算法直接拓展到跨函数？感觉就是和函数签名的确定这一块怎么合并一下？感觉好像有点复杂，可能不如前面的方法？我也不太确定
+> ```
+>
+> 什么样的分析架构更加合理？窄化处理的几种情况，能否有更好的方式去处理？或者说当前的各种分析怎么更合理地组织起来
+>
+> 针对中长期的最合理的架构，这个方向直接改的话，大致要怎么改？logs/下写一个规划文件吧。同时涵盖当前对话给出的整体的问题分析和思路流程
+
+---
+
+## 实施计划总览
+
+- [ ] **Phase 0：止血与基线快照**
+  - 关闭存在语义风险的写声明宽度窄化（`NarrowDeclaredWriteWidth` / Mode B），补充回归测试覆盖 x86-64 低 32 位写零扩展场景。
+  - 按 `DEBUG.md` §2.1.1 保存 `fortune`（x86_64/i386）与 `Bench2`（如 `hexx64`）在 `register-elimination` 前的快照及当前指标基线（IR 体积、寄存器读、unknown、形参/返回槽数、耗时）。
+- [ ] **Phase 1：引入符号边界表示 + 函数内局部 Range SSA + 局部标准优化**
+  - 定义边界 helper（入口值、调用前/调用后寄存器状态、出口值），实现独立的函数内 pass `NativeLocalRegisterSSA`（不依赖函数签名，100% 保持语义等价）。
+  - 在局部 Range SSA 中将函数内部分读写直接转成标准位运算 / SSA 值流（含 x86-64 低 32 位写显式 `zext i32 -> i64`），紧接标准 LLVM `InstCombine + BDCE + DCE`。
+  - 验证此阶段后 IR 语义等价（LLVM 22 `verify`），并统计自动消除的死标志位、局部死写与局部宽读数量。
+- [ ] **Phase 2：纯只读跨函数分析（`NativeRegisterSummaryAnalysis`）**
+  - 基于局部 Range SSA 的符号边界实现只读跨函数分析，**彻底不再修改 IR**：
+    1. 第一遍（外部调用点证据采集）：直接检查 `call_in` 的 SSA 定义来源（替代全局 `State` 上手工维护的 `RegisterOriginBits`/`EntryCopies`/`ValueOrigins`），复用 `inferExternalCallShapes` 推断未知外部 / vararg 签名，并完成 `noreturn` 闭包截断。
+    2. 第二遍——结构效应（自底向上 SCC，只跑一遍）：计算不变的 `MayBeDefined`、`MayBeEntry`、`NoReturn`，并对内部 callee `MayBeDefined = 0` 的寄存器位接通调用前后的透传关系。
+    3. 第二遍——统一跨函数按位被观察位 / 活跃性单调不动点（只跑一遍）：从可观察 sink 与 ABI 根出发，沿函数内 SSA def-use 边与跨函数调用边单调 `|=` 收敛，直接产出精确的 `EntryDemanded`（替代经窄化修正的 `MayUseEntry`）与 `LiveOut`。
+- [ ] **Phase 3：延后接口签名重建（`NativeRegisterInterfaceRewrite`）**
+  - 复用 `RegisterSignatureSlots` / `RegisterSignatureRewrite` 的签名规则（保持默认模式与 `sound` 模式两套策略不变），基于 Phase 2 的只读分析结果确定函数与调用点签名。
+  - 将 Phase 1 留下的符号边界节点直接替换为函数形参、调用实参、调用返回值与 `ret` 值；未被接口承载的边界按“接口值 > 寄存器读 > `notdec.unknown`”准则退化为寄存器读。
+  - 保留独立的 `post-rewrite cleanup` + `NativeRegisterFinalCleanup` + `InstCombine + BDCE` + `interface-pruning` 收口。
+- [ ] **Phase 4：清理历史补丁与全面回归验证**
+  - 移除第二遍 Summary 中的 `applyPartialWidthNarrowing`、`WidthPlans`、`UseDemandedBitsLayer` 以及重复的 `runBottomUp()` / 第二遍 `runTopDownLiveness()`。
+  - 移除 `FunctionBuilder` 中重复的寄存器 SSA 构建与 `computeDemandedBitMap` / `rewriteZeroDemandedStoreOperands`。
+  - 逐项审查并清理已被“局部 Range SSA + `InstCombine/BDCE/DCE`”覆盖的 `NativeRegisterPreSummaryPeephole` 启发式补丁；按相同条件对比 `fortune` 与 `Bench2` 性能及 IR 质量。
+
+---
+
+## 一、现状问题分析：为什么当前第二遍 Summary 的“夹心窄化”不合理
+
+### 1.1 当前结构及其矛盾
+
+在 `lib/passes/register/RegisterSummaryCore.cpp`（`Analyzer::run()`）中，第二遍 `NativeRegisterSummary` 的实际步骤是：
+
+```text
+① runBottomUp()                    // 按 IR 声明宽度自底向上算 MayUseEntry / MayBeEntry / MayBeDefined
+② computeUsedInputs()              // 仅诊断输出，未接入裁剪
+③ UseDemandedBitsLayer = true
+   runTopDownLiveness()            // 函数内做"值层 computeDemandedBits ↔ 寄存器层反向活跃性"两层不动点 -> 产出 WidthPlans
+④ applyPartialWidthNarrowing()     // 【修改 IR】把宽度计划生成到 IR
+⑤ if (narrowed != 0) runBottomUp() // 因为 IR 变了，清空结果重跑前向效应定点
+⑥ UseDemandedBitsLayer = false
+   runTopDownLiveness()            // 按纯寄存器层再跑一遍跨函数活跃性定点
+⑦ attachMetadata() / buildPublicSummary()
+```
+
+这个夹心结构暴露出两个核心矛盾：
+1. **分析与改写耦合，被迫重复求解**：分析本应是只读的，但这里把 IR 当成分析的“中间暂存区”，改写 IR 后又把整套自底向上 + 跨函数活跃性重跑一遍。
+2. **根因不是“窄化本身”，而是“在全局寄存器 IR 上硬做跨函数分析”**：
+   - `runBottomUp()`（`RegisterSummaryFlow.cpp`）按 IR 里的声明宽度盲扫，见到 `partial_read.i32(@RAX, 0)` 就把 32 位全记进 `MayUseEntry`，不懂值层被观察位（demanded bits）。
+   - 如果一条宽读的高位其实是死位，它会直接**污染函数接口**：不仅把形参撑宽（`i8` 变 `i32`），更会在“先写 `AL`、再读 `EAX` 但只用 `AL`”时，在 `MayBeEntry` 仍为 1 的 `[8:32)` 上造出**中段假入口读**，随后经 `applyCallLiveness` 沿调用图向所有 caller 扩散假活跃位。
+   - 同时因为寄存器还未转成 SSA，一旦一个值写进另一个寄存器全局变量（如 `@RCX`）再被读出，SSA 的 def-use 链就断了，值层 `computeDemandedBits` 无法穿透，只能靠寄存器层把 `observedWrites` 反向喂回值层，做两层交替迭代。
+
+### 1.2 读与写的本质区别，以及窄化 4 种情况的精确拆解
+
+在 `RegisterSummaryRewrite.cpp` 中，`applyPartialWidthNarrowing()` 实际涵盖 4 类改写站点（2 类读 + 2 类写）。
+
+**先区分读与写的语义角色**：
+- **寄存器读**（`partial_read` / 整寄存器 `load`）是 `MayUseEntry` 和活跃性的源头：读的死高位如果进入接口分析，会直接扭曲形参宽度、制造假入口读和假跨函数活跃性。
+- **寄存器写**（`partial_write` / 整寄存器 `store`）是值的定义，并杀死（kill）被覆盖位上的旧值：写出的高位如果后续没人观察，**不改声明宽度、留给后续 DCE/BDCE 消除**完全等价于窄化；相反，改窄写的声明宽度不仅多余，还可能破坏语义。
+
+**4 种窄化站点按真实依赖拆解如下**：
+
+| 窄化站点 | 具体改写 | 细分场景与例子 | 真正依赖的分析 | 归属判断 |
+|---|---|---|---|---|
+| **Case 1: `partial_read`**<br>**Case 2: 整寄存器 `load`** | 把宽读换成窄 `partial_read.iN + zext` | **子场景 A（纯 SSA 值链）**：`%x = partial_read.i32(@RDI, 0)` → `add` → `trunc i8` → `store mem`/`br`，中间不经过其他寄存器。 | 仅依赖**函数内 SSA 值层 demanded bits**。读出来已是确定 SSA 值，所有用户确定。 | **完全不依赖跨函数分析**；局部 SSA + BDCE 直接解决。 |
+| 同上 | 同上 | **子场景 B（经由函数内另一个寄存器中转）**：GCC 常见形态 `leal -lo(%rdx), %ecx; cmpb $range, %cl`（读 32 位 `@RDX` → 算完写 32 位 `@RCX` → 后面只读 8 位 `@RCX`）。 | 当前依赖“值层 ↔ 寄存器层两层不动点”，**唯一原因是 `@RCX` 还没 SSA 化**（`NativeRegisterPreSummaryPeephole.cpp` 的 `narrowObservedReads` 只是该场景的脆弱局部模式匹配）。 | **本质不依赖跨函数分析**；先做函数内局部 Range SSA 打通 `@RCX` 后退化为子场景 A，标准 BDCE 一网打尽。 |
+| 同上 | 同上 | **子场景 C（经由函数出口或调用点跨函数传递）**：`f` 读 32 位 `@RDI` → `add 1` → 写 32 位 `@RAX` → `ret`，而所有 caller 只观察 `f` 返回后的 `AL`（`LiveOut[f][RAX] = 0xFF`）。 | 真正依赖**跨函数 `LiveOut`（或 callee 实参位宽）**与函数内值层 demanded bits 联动。 | **唯一真正跨函数的窄化场景**；应在纯只读跨函数按位活跃性 / demanded-bits 不动点中直接算出精确 `EntryDemanded`，**无需改 IR、无需重跑**。 |
+| **Case 3: `partial_write`**<br>**Case 4: 整寄存器 `store`** | **B' 模式**：声明宽度不变，写入值改 `trunc + zext` | 截断写入值的死高位，便于上游 DCE 删死计算。 | 依赖 `observedWrites` + `LiveOut`。 | **无需在 Summary 中改写 IR**：局部 SSA 化后，函数内中间写直接变成普通 SSA 值（由 BDCE 自动删死高位）；边界写由 `LiveOut` 控制。 |
+| **Case 3: `partial_write`** | **B 模式**（`NarrowDeclaredWriteWidth = true`，当前默认开启）：真改声明宽度 `.i32 -> .i8` | 企图缩小 `MayBeDefined` 宽度。 | 依赖 `observedWrites` + `LiveOut`。 | **有害且多余，应立即移除**：<br>1. 返回槽宽度本就是 `LiveOut ∩ MayBeDefined`，`LiveOut` 窄时无需缩小 `MayBeDefined`；<br>2. 改窄写声明宽度会把原本 `MayBeEntry = 0` 的高位改回 `1`，反向制造入口透传依赖；<br>3. **存在真实语义 bug**：x86-64 低 32 位 GPR 写（`isX64Low32GprWrite`）会零扩展清零高 32 位，但 `RegisterSummarySignature.cpp` 的 `observedWrites` 只与 `[0:32)` 求交，`RegisterSummaryRewrite.cpp` 又把 `observedInValue` 和 `exitInValue` 都截断到 32 位，**完全漏检 `[32:64)` 是否活跃**——若后续 64 位读依赖零扩展，Mode B 会把它改写成保留高位的 `.i8` 写，直接篡改语义。 |
+
+### 1.3 备选方案评估：为什么选“函数内局部 Range SSA → 纯只读跨函数分析 → 延后接口重建”
+
+对话中评估了三种思路：
+
+1. **仅把现有分析拆成 Analysis Pass + 改写 Pass（靠 preserve 映射更新分析结果）**：
+   - 行不通。读窄化的核心价值就是改变 `MayUseEntry` 并把变窄效应沿调用图连锁传播到所有 caller 的 `LiveOut` 和 `ReturnEntryMask`，它必然让旧分析失效，不是局部映射能 preserve 的。
+   - 若把窄化挪到 Summary 和签名重写之后，则退化为已有的 `InstCombine + BDCE + interface-pruning`；一旦前期假入口读退化成寄存器读（`range_entry`），后续 `interface-pruning` 无法将其清除。
+2. **把 Range SSA 构建直接拓展到跨函数**：
+   - 复杂度过高、耦合过重。跨函数边界并非普通 CFG PHI，还受外部 ABI、变参、未知外部推断、间接调用、地址被取、默认模式“拒绝中段位段形参”等规则约束；全局切分区间会在调用图上引发位段碎片化爆炸，且递归 SCC 上的按需建 PHI 极难维护。
+3. **两阶段解耦：先做函数内局部 Range SSA + 标准局部优化，再做跨函数纯只读 SSA 级分析，最后做延后接口重建（选定目标架构）**：
+   - 彻底把**“函数内寄存器消除”**（局部、与签名无关、100% 语义等价）和**“跨函数接口推断与重建”**（全局、纯只读分析、策略集中）正交拆开；
+   - 让 LLVM 成熟的 `InstCombine + BDCE + DCE` 替代 `PreSummaryPeephole` 里大量脆弱的手写寄存器级补丁、`Summary` 里的两层交替不动点以及 `FunctionBuilder` 里重复的 demanded-bits 逻辑；
+   - 整个跨函数分析变为严格只读：结构效应只跑一遍，跨函数位级活跃性 / 被观察位单调不动点只跑一遍，彻底消灭“分析中途改 IR + 重跑”。
+
+---
+
+## 二、目标架构设计
+
+### 2.1 整体流水线总览
+
+```text
+ELF 机器码 -> Sleigh p-code -> PcodeToLLVM
+  -> 加载外部原型 & 截断已知 noreturn 调用
+  -> 前置栈/变参处理：
+       NativeStackFrameRewrite（RSP/RBP -> alloca）
+       NativeStackCanaryCleanup（删栈保护检查）
+       canonicalizeRegisterPointerPhiLoads / x87 窗口规整
+       NativeVarArgRewrite（变参序言 -> llvm.va_start）
+       forwardNativeSpillReloads（帧内 spill/reload 前向转发，含 callee-saved 保存恢复）
+  -------------------------------------------------------------------------
+  -> [阶段 1] NativeLocalRegisterSSA（函数内局部 Range SSA，不依赖函数签名）
+       * 把所有函数内寄存器 load/store/partial_read/partial_write 消除为普通 SSA + PHI
+       * 仅在函数边界（入口、调用点、返回点）保留显式符号边界节点
+       * 局部区间组合/拆解直接降低为标准 LLVM 位运算（x86-64 低 32 位写显式 zext i32->i64）
+  -> [阶段 1b] 标准函数内优化（InstCombine + BDCE + DCE + SimplifyCFG）
+       * 自动消除：死标志位、局部死写、常量分支、窄化子场景 A & B、零扩展冗余
+  -------------------------------------------------------------------------
+  -> [阶段 2] NativeRegisterSummaryAnalysis（跨函数纯只读 Analysis，绝不改 IR）
+       * Pass 1（存在未知外部 / vararg 调用时）：
+           直接从 call_in 的 SSA 值读取来源分类 -> inferExternalCallShapes
+           + noreturn 闭包截断（仅结构性截断不可达代码，不影响前序局部 SSA 不变量）
+       * Pass 2a（自底向上 SCC 结构效应，只跑一遍）：
+           计算 MayBeDefined / MayBeEntry / NoReturn（不依赖读宽度，永不重算）
+       * Pass 2b（跨函数统一位级被观察位 / 活跃性单调不动点，只跑一遍）：
+           从可观察 sink 与 ABI 根出发，沿函数内 SSA 边 + 跨函数调用边单调 |= 收敛
+           -> 直接产出精确的 EntryDemanded（按位）与 LiveOut（按位）
+           [自动覆盖：窄化子场景 C、不可观察死读过滤、ReturnEntryMask 闭合]
+  -------------------------------------------------------------------------
+  -> [阶段 3] NativeRegisterInterfaceRewrite（延后接口签名重建）
+       * 依据只读分析结果 + ABI/默认/sound 规则确定最终 SignatureShape
+       * 将符号边界节点直接替换为真实形参 / 调用实参 / 调用返回值 / ret 值
+       * 未被接口承载的边界按"接口值 > 寄存器读 > notdec.unknown"落成寄存器读
+       * 折叠手写 va_arg（foldManualVaArgSequences）
+  -------------------------------------------------------------------------
+  -> [阶段 4] 后置清理与终态裁剪（不依赖 Summary Analysis）
+       * InstCombine + SimplifyCFG + 残余栈帧/canary 清理
+       * NativeRegisterFinalCleanup
+       * InstCombine + BDCE
+       * interface-pruning（外层收敛）
+  -> .ll / .bc
+```
+
+### 2.2 核心 IR 表示：符号边界节点（Symbolic Boundary Nodes）
+
+**定义**：符号边界节点是指在函数内局部 Range SSA 完成之后、函数接口签名尚未确定之前，用来在 IR 中显式表示跨函数寄存器值交互的专用 intrinsic 调用（不读写全局内存，或仅带最小必要副作用标注，防止局部优化误删未决边界）。
+
+规划 4 个最小化的边界 helper（命名对齐现有 `include/notdec-bin2llvm/intrinsics/NativeRegister*.h` 风格，新建 `NativeRegisterBoundary.h`）：
+
+1. **入口值**：`%v = call iW @notdec.reg.entry.iW(ptr @REG)`
+   - 含义：函数入口时寄存器 `@REG` 的完整初始值（全宽 `iW`，例如 `i64`、`i512`、`i80`、`i1`；入口块按需生成，每个被读到的寄存器最多 1 条）。
+   - 属性：`readnone` / `willreturn`（纯值节点，无副作用；若最终无使用点，标准 DCE 直接删掉）。
+   - 为什么按整寄存器宽 `iW` 表示入口值？
+     - 避免不同基本块的不同窄读造出多个互相割裂的入口符号节点；函数内需要某子位段时直接用标准 `trunc` / `lshr + trunc` 从 `%v` 切片。
+     - 局部 `BDCE` 立即就能知道 `%v` 的哪几位被观察，不会引入不透明 helper 阻断 LLVM 优化！
+
+2. **调用点入/出状态**：在每个可分析的真实调用 `call @callee(...)` 处：
+   - **调用前快照（仅对可能逃逸给该调用的寄存器）**：
+     `%tok = call token @notdec.reg.call_in(ptr @REG, iW %pre_val)`（或用 bundle / 带 `call` 锚定的只读观测 intrinsic，绑定在 `call` 紧前方）
+   - **调用后状态（仅对调用后实际还会被读到、且非 ABI `Unaffected` 的寄存器）**：
+     `%post = call iW @notdec.reg.call_out.iW(ptr @REG, iW %pre_val)`（紧贴在 `call` 后，并与该 `call` 关联，保留 `%pre_val` 作为入参！）
+   - **关键设计考量**：
+     - **为什么 `call_out` 带着 `%pre_val`？**
+       1. 对内部 callee，若阶段 2a 证明 `callee` 的某位段 `MayBeDefined = 0`（从不改写），那么 `%post` 在该位段上**直接等价于 `%pre_val`**！跨函数分析可以直接穿透 `%post` 沿着 `%pre_val` 传播被观察位；阶段 3 重写时未写位直接取 `%pre_val`，不需要重新建 SSA 或查旧 `CurrentDef`。
+       2. 对 `MayBeDefined = 1 && MayBeEntry = 1`（混合位），在阶段 2b 的跨函数不动点里，`%post` 自动按 `MayBeDefined` 路由给 callee 的 `ret_out`，而在 callee 内部 `ret_out` 的 PHI 里又会流回 callee 的 `entry`，形成完全闭合的数据流。
+     - **为什么不让局部 `InstCombine`/`BDCE` 误删 `call_in` 的实参准备？**
+       - 在阶段 1b（局部优化）期间，`call_in` 带有 `inaccessiblememonly`（或 `nosync` 非 `readnone`）副作用标记，保证调用前的寄存器实参计算不会被局部 DCE 删掉；
+       - 同时，**调用前同一寄存器的早先被覆盖写**已经在局部 Range SSA 中被覆盖掉、没有连到 `call_in`，所以局部 DCE 仍然能 100% 删掉所有死写和死标志位！
+       - 注意对 `call_in` 的粒度：并非每个 `call` 都要为全部 50+ 寄存器发 `call_in`——
+         - 已知外部函数：只为原型中 `Inputs` 列表的寄存器发 `call_in`；
+         - 未知外部 / 间接 / 内部 vararg 调用：只为 ABI 输入候选槽（`ExternalEvidenceSlots`）且当前有本地或入口值的寄存器发 `call_in`；
+         - 内部直接调用：仅为**该寄存器在当前函数内有非入口本地写或入口透传、且属于可能传参/值承载寄存器**发 `call_in`（标志位若非外部观察可按需省略，或仅在 callee 存在入口读时保留——见 §2.4 细节）。
+
+3. **出口值（每个 `ret` 前）**：
+   - `call void @notdec.reg.exit.iW(ptr @REG, iW %exit_val)`
+   - **关键剪枝（避免膨胀 IR）**：
+     - 若某寄存器在函数内**从未被写过**（`%exit_val` 字面上就是 `notdec.reg.entry(@REG)`，或者该函数根本没碰过 `@REG`），**完全不需要发 `reg.exit`**！没有 `reg.exit` 的寄存器隐式代表 `MayBeDefined = 0, MayBeEntry = 1`（纯透传）。
+     - 特别地，对于 `push rbx; ...; pop rbx` 这类 callee-saved 保存恢复，只要 `forwardNativeSpillReloads` 在局部 Range SSA 之前把栈槽读写转发掉，`pop rbx` 恢复出来的 `%exit_val` 字面上就是 `notdec.reg.entry(@RBX)`，直接识别为纯透传，连 `reg.exit` 都不用发！
+
+### 2.3 阶段 1 细节：函数内局部 Range SSA（`NativeLocalRegisterSSA`）
+
+1. **输入与不变量**：
+   - 输入：已完成 `NativeStackFrameRewrite`、`NativeStackCanaryCleanup`、`canonicalizeRegisterPointerPhiLoads`、`canonicalizeX87WindowAccesses`、`NativeVarArgRewrite`、`forwardNativeSpillReloads` 的模块。
+   - 忽略列表：沿用现有 `IgnoredRegisters`（含 `RSP` 等栈指针）、`isAbiBoundaryZeroRegister`（`DF` 在入口和调用后直接用常量 `i1 0` / `i8 0` 代替，不生成任何边界节点）。
+2. **区间切分与值表达**：
+   - 复用现有 Braun 风格按需 Range SSA（从 `FunctionBuilderRanges.cpp` / `FunctionBuilderSsa.cpp` 抽取纯粹的**函数内**逻辑，剥离所有 `SignatureRewriteState`、`SummaryFacts`、`ClobberPlaceholder`）。
+   - **关键变化——用标准 LLVM 整数位运算替代不透明的 `notdec.reg.extract`/`insert`**：
+     - 现有 `FunctionBuilder` 用 `notdec.reg.extract`/`insert` 包装位段拼装，导致 LLVM 标准 `InstCombine` / `BDCE` 看不透位运算语义（必须等到 `NativeRegisterFinalCleanup` 展开后才能跑 `BDCE`）。
+     - 在阶段 1 中，局部 Range SSA 读写区间直接在函数内展开为标准 LLVM 指令（`trunc`、`zext`、`lshr`、`shl`、`and`、`or`），特别是：
+       - **x86-64 低 32 位 GPR 写**（`isX64Low32GprWrite`）：直接生成 `zext i32 %val to i64` 作为整 64 位寄存器的新 `CurrentDef`！从此 `[32:64)` 恒为常量 0 的语义被直接编码进标准 SSA，后续任何 pass 都无需特判 `isX64Low32GprWrite`。
+       - **读局部区间**：如果 `CurrentDef` 是整块覆盖值，直接 `trunc` / `lshr + trunc`；跨多段拼接用 `zext + shl + or disjoint`。
+     - 唯一例外：>64 位的宽向量寄存器（`ZMM0..ZMM31`）与 `ST0`/`ST1`（80 位 x87 窗口）可以保持分段 `CurrentDef`（例如按 64/128 位 lane 切分），避免生成 512 位巨型位运算掩码拖慢 `InstCombine`。
+3. **局部优化（阶段 1b）**：
+   - 对每个函数运行标准 LLVM 函数级管线：`InstCombine` + `BDCE` + `SimplifyCFG` + `ADCE`/`DCE`（注意禁用把未定义行为激进折叠成 `unreachable` 的危险配置，保持现有 `runPostRewriteInstCombine` 的安全配置）。
+   - **立竿见影的效果**：
+     - 死标志位计算链：没有连到 `br`/`select`/`call_in`/`reg.exit`，普通 DCE 一键清空；
+     - 窄化子场景 A（纯 SSA 宽读）和子场景 B（经局部寄存器中转的宽读，如 GCC 32 位算 8 位 switch 下标、字节自增自减、寄存器搬移）：`InstCombine + BDCE` 自动发现高位是死位，并把对 `notdec.reg.entry` 的截断直接下推；
+     - 常量前递 + 不可达分支折叠（如 `repz cmpsb`）、`setcc + 宽位运算`、`movzbl` 零扩展冗余：全部由 `InstCombine + BDCE` 通用完成。
+
+### 2.4 阶段 2 细节：纯只读跨函数分析（`NativeRegisterSummaryAnalysis`）
+
+阶段 2 **绝对不修改任何 IR 指令**（唯一的例外是 Pass 1 与 Pass 2 之间已有的 `noreturn` 不可达后继截断，属于独立的 CFG 规范化步骤，不改变前序 SSA 不变量）。
+
+#### Pass 2.0：未知外部 / vararg 调用点证据采集（仅第一遍）
+- 遍历模块中所有未知外部、已知 vararg、内部 vararg 和间接调用点；
+- 对于每个候选寄存器槽（`ExternalEvidenceSlots`），直接取该调用点对应 `notdec.reg.call_in(@REG, %pre)` 中的 `%pre`（栈槽仍复用 `NativeStackAddressAnalysis` 追踪最近 store）：
+  - `%pre` 是 `notdec.reg.entry(@REG)` → `ForwardedEntry`；
+  - `%pre` 是 `notdec.reg.entry(@Other)` → `LocalDefinition` 且 `ExplicitCopy = true, ForwardedEntryLike = true`；
+  - `%pre` 是 `notdec.reg.call_out(...)` → `CallClobber`；
+  - `%pre` 是其他计算/常量 → `LocalDefinition`（通过 `hasFloatWriteMetadata` 或指令浮点类型判 `FloatLocal`）；
+  - `%pre` 是多来源 `PHI` → `Mixed`；
+  - `ConsumedLocal` 直接通过检查 `%pre` 的 SSA `users()` 是否包含 devirtualization 地址比较即可判定（不再需要块内手工倒扫！）。
+- 输出 `NativeExternalCallsiteShapeMap`，完全复用现有 `inferExternalCallShapes`（`RegisterExternalShapes.cpp`）。
+
+#### Pass 2a：自底向上 SCC 结构效应（只跑一遍，永不重算）
+- 仅计算每个内部函数每个寄存器的**写侧结构事实**：`MayBeDefined`（按位）、`MayBeEntry`（按位）、`NoReturn`（以及用于保存恢复兜底的栈槽检查，针对 frame 逃逸未能被 `forwardNativeSpillReloads` 转发的少数函数）。
+- **初值**：有函数体的函数按 identity（`MayBeDefined = 0, MayBeEntry = 全 1`）预置，确保自递归/互递归 SCC 收敛到最小不动点（沿用已有修复）。
+- **在 SSA 边界 IR 上的计算极其简单且精确**：
+  - 若函数内没有 `@REG` 的 `notdec.reg.exit`：`MayBeDefined = 0, MayBeEntry = 全 1`。
+  - 若有 `notdec.reg.exit(@REG, %v)`：对 `%v` 做简单的按位来源分析（只需沿 `PHI`/`select`/`or`/`and`/`zext`/`shl`/`call_out` 向上追踪到 `notdec.reg.entry(@REG)`，利用 `KnownBits` 区分“哪些位仍是原 `entry(@REG)` 的对应位、哪些位被改写过”）：
+    - 某位在所有出口路径上仍是 `entry(@REG)` 的同位 → `MayBeDefined = 0, MayBeEntry = 1`；
+    - 某位在某条路径上不是 `entry(@REG)` → `MayBeDefined = 1`；
+    - 某位在所有出口路径上都不是 `entry(@REG)` → `MayBeEntry = 0`；
+    - 遇到 `call_out(c, @REG, %pre)` 时，按 callee 的 `FunctionEffect` 组合：
+      - `post.MayBeEntry = callee.MayBeEntry & pre.MayBeEntry`
+      - `post.MayBeDefined = (callee.MayBeEntry & pre.MayBeDefined) | callee.MayBeDefined`
+- **关键性质**：`MayBeDefined` 与 `MayBeEntry` 完全不依赖读宽度，一旦算完就是**最终真值**，后续绝不需要重算。
+
+#### Pass 2b：跨函数统一位级被观察位 / 活跃性单调不动点（只跑一遍）
+这一步把原先分散的“值层 `computeDemandedBits` ↔ 寄存器层 `liveBeforeBlock` 两层迭代 + `applyPartialWidthNarrowing` + 第二遍 `runTopDownLiveness` + `computeUsedInputs`”**统一为单次单调工作队列不动点**！
+
+1. **状态域**（有限格，初值全 0，只做按位 `|=`，单调递增保证有限步收敛到精确最小不动点）：
+   - `Demanded[llvm::Value *]`：每个 SSA 值的被观察位掩码；
+   - `LiveOut[Function *][GlobalVariable *]`：函数退出后外部/caller 还会观察的寄存器位；
+   - `EntryDemanded[Function *][GlobalVariable *]`：函数入口处**真正被可观察消费**的寄存器位（即 `Demanded[entry_node]`，它直接取代旧版被死读和宽读污染的 `MayUseEntry`！）。
+2. **初始观察值（初始入队）**：
+   - **函数内可观察 sink**：非寄存器内存 `store` 的值与地址链（地址链满宽，保持现有 `initializeAddressObservation` 规则）、`br`/`switch` 条件、已有非 void `ret` 操作数；
+   - **外部 / 间接调用实参**：
+     - 已知外部 / 已推断外部调用：对应 `call_in(@REG, %pre)` 按外部形参槽位宽入队 `%pre`；
+     - 无法推断的外部/间接调用：按策略（默认 `NoInputs` 或 `AbiInputs`）入队；
+   - **ABI 根函数出口**：无内部 caller（或导出/地址被取）的函数按 `initializeAbiReturnLive` 将 ABI 主返回寄存器（如 `RAX`）加入 `LiveOut` 并入队对应的 `reg.exit` 值；
+   - **`sound` 模式（`InitializeAllWrittenLive`）**：将内部函数所有 `<= 64` 位 scalar 寄存器的 `MayBeDefined` 位作为 `LiveOut` 初始值入队（与现有 `Arch2.md` §10.2 完全一致）。
+3. **传播规则（全为单调 `|=`）**：
+   - **函数内 SSA 边**：沿普通 LLVM 指令反向传播被观察位（直接复用 `computeDemandedBits` 已经验证完善的转移函数：`Trunc`/`ZExt`/`SExt`/`BitCast`/`Freeze`/`PHI`/`Select`/`ICmp`/`FCmp`/`And`/`Or`/`Xor`/`Shl`/`LShr`/`AShr`/`Add`/`Sub`/`Mul`/`UDiv`/`SDiv`/`URem`/`SRem` 等）。
+     - **注意**：因为函数内寄存器已全部 SSA 化，这里**没有任何“寄存器写反馈墙”**，一次反向传播直接贯通全函数！
+   - **规则 1（`call_out`：caller → callee `LiveOut` + 未写位透传）**：
+     - 当 `Demanded[%post]`（其中 `%post = call_out(c, @R, %pre)`，调用内部函数 `G`）新增位 `Δ`：
+       - 若 `G` 是 `NoReturn`：忽略（不可达）；
+       - `Δ_def = Δ & MayBeDefined(G, R)`：并入 `LiveOut[G][R]`，并将 `Δ_def` 入队 `G` 中所有 `reg.exit(@R, %exit_val)` 的 `%exit_val`！
+       - `Δ_thru = Δ & ~MayBeDefined(G, R)`（`G` 从未改写过的位）：直接把 `Δ_thru` 传给 `%pre`！
+       - **关于混合位（`ReturnEntryMask = LiveOut[G][R] & MayBeEntry(G, R) & MayBeDefined(G, R)`）**：
+         - `Δ_def` 进入 `G` 的 `%exit_val` 后，在 `G` 内部沿未写路径自然回流到 `G` 的 `entry(@R)`，从而在 `EntryDemanded[G][R]` 中自动点亮 `ReturnEntryMask`！
+         - **策略对齐点（重要细节）**：当 `G` 有多个调用点 `c1`、`c2`，只有 `c1` 在调用后观察 `@R` 时：
+           - 若希望严格镜像当前 `applyCallLiveness` 的克制策略（不对 `c2` 强行追讨仅来自 `ReturnEntryMask` 的透传位，除非 `c2` 自己调用后也要它），可以在不动点中把 `EntryDemanded` 拆成两个位掩码区分来源：
+             - `RealUseEntry[G][R]`：由 `G` 内部真实计算/sink/外部实参引起的入口被观察位 → **传播给所有调用点 `c`** 的 `call_in`；
+             - `ReturnEntry[G][R]`：仅由 `G` 自身 `reg.exit` 未写路径回流引起的入口位 → 仅传播给**调用后确实观察对应位**的调用点 `c`（即 `ReturnEntry[G][R] & Demanded[call_out(c, @R)]`）！
+           - 两者都在有限格上单调递增，完全保持一遍收敛，且与当前默认模式在 `hexx64` 上验证过的克制策略 100% 一致！
+   - **规则 2（`entry`：callee → caller `call_in`）**：
+     - 当 `G` 的 `RealUseEntry[G][R]` 新增位 `Δ`：对所有调用 `G` 的调用点 `c`，将 `Δ` 入队 `call_in(c, @R, %pre)` 的 `%pre`！
+     - 当 `G` 的 `ReturnEntry[G][R]` 新增位 `Δ`：对所有调用 `G` 且 `Demanded[call_out(c, @R)] & Δ != 0` 的调用点 `c`，将交集位入队 `call_in(c, @R, %pre)` 的 `%pre`！
+     - 当 `G` 是 `hasAddressTaken()`（接口不可改）：对其 ABI 输入寄存器保守保留。
+4. **自然解决的所有历史痛点**：
+   - **窄化子场景 C 自动解决**：`f` 读 32 位 `entry(@RDI)` 算完从 `reg.exit(@RAX)` 返回，所有 caller 只观察 `AL` → `LiveOut[f][RAX] = 0xFF` → 反向传过 `f` 的 SSA 图后 `EntryDemanded[f][RDI]` 自动只有 `0xFF`（8 位）！
+   - **不可观察死读（原 `computeUsedInputs`）按位粒度彻底解决**：没被任何可观察 sink 或活跃出口拉到的读，其 `Demanded` 恒为 0，永远不会污染 `EntryDemanded`！
+   - **彻底无需改写 IR，彻底无需重跑 `runBottomUp()` 或第二遍 `runTopDownLiveness()`！**
+
+### 2.5 阶段 3 细节：延后接口签名重建（`NativeRegisterInterfaceRewrite`）
+
+1. **签名确定（复用现有规则）**：
+   - 将阶段 2 的只读结果（`MayBeDefined`、`MayBeEntry`、`EntryDemanded = RealUseEntry | ReturnEntry`、`LiveOut`、`ReturnEntry`）打包成 `FunctionSummaryFacts`（接口数据结构几乎无需大改！），直接喂给现有的 `buildInitialSignatureShapes`（`RegisterSignatureSlots.cpp`）、`propagateTailCallStackParams`、`collectForwarderTargets`、`refineIndirectCallsiteParamShapes`、`refineInternalStackParamShapes`、`addLiveExternalReturns`、`propagateIndirectTailCallReturns`、`propagateForwarderReturns`。
+   - 保持默认模式（要求从 bit 0 开始、拒绝中段位段形参/返回槽、未知边界保寄存器读）与 `sound` 模式两套策略完全不变。
+2. **边界节点替换（极简重写，不再需要第二遍 Range SSA！）**：
+   - **入口 `notdec.reg.entry(@R)`**：
+     - 若签名有对应形参槽（如 `i8` 覆盖 `[0:8)`）：
+       - 仅被观察 `[0:8)` 时，直接用 `zext i8 %arg to iW` 替换 `entry(@R)`（后续 `InstCombine/BDCE` 会把多余的 `zext`/`trunc` 折掉）；
+       - 若除了形参槽外，IR 中还残余了对未被形参承载的中段位段（例如默认模式拒绝的 `[8:32)`）的真实使用：用形参拼上对未被承载位段的**寄存器读**（`notdec.partial_read(@R, off)`），严格遵守“接口值 > 寄存器读 > `notdec.unknown`”。
+     - 若签名无该寄存器形参但入口节点仍有使用：直接替换为对应活跃位段的**寄存器读**（`partial_read` / `load @R`）。
+   - **调用前 `notdec.reg.call_in(c, @R, %pre)`**：
+     - 签名需要该寄存器实参槽：从 `%pre` 按槽位 `[off, off+w)` 提取（`trunc`/`lshr+trunc`/`bitcast`）作为新 `call` 的实参；
+     - 完成后删除所有 `notdec.reg.call_in` 锚点。
+   - **调用后 `notdec.reg.call_out(c, @R, %pre)`**：
+     - 对 `MayBeDefined = 0` 的未写位：直接取 `%pre`；
+     - 对在 `shape.Returns` 中被返回槽承载的位：直接取新 `call` 返回值（`extractvalue` + 必要位拼接）；
+     - 对既被 callee 改写又未被返回槽承载（如未知外部/间接调用后的非 ABI 槽、默认模式拒绝的中段返回槽）：按表示准则在 `call` 紧后方生成**寄存器读**（`partial_read` / `load @R`），绝不静默落 `poison` 或过早落 `notdec.unknown`。
+   - **出口 `notdec.reg.exit(@R, %val)`**：
+     - 签名有返回槽：从 `%val` 按返回槽位提取并填入 `ret`（多返回槽组装为 `insertvalue` 结构体）；
+     - 删除所有 `notdec.reg.exit` 锚点。
+3. **阶段 4（后置清理 + `interface-pruning`）**：
+   - 不依赖阶段 2 的分析结果。
+   - 运行 `InstCombine + SimplifyCFG`、残余栈帧/canary 清理、`NativeRegisterFinalCleanup`、`InstCombine + BDCE`、`interface-pruning` 收口。
+
+---
+
+## 三、关键边界条件与工程坑点清单
+
+落地时以下 6 个边界必须显式处理，不能遗漏：
+
+1. **Callee-saved 保存恢复（`push`/`pop`）与帧逃逸兜底**
+   - 大多数函数的 `push rbx; ...; pop rbx` 会先经过 `NativeStackFrameRewrite`（转为 `notdec_stack.native` alloca）+ `forwardNativeSpillReloads`（直接将 reload 替换为保存的值）。
+   - **注意执行顺序**：目前 `forwardNativeSpillReloads` 在 `NativeRegisterElimination.cpp` 内部跑在 `NativeRegisterSummary` 之前；但在它的眼里 `push rbx` 存进去的是一个 `load @RBX`。如果 `forwardNativeSpillReloads` 在 `NativeLocalRegisterSSA` 之前跑完，`pop rbx` 写回 `@RBX` 的就是同一个 `load @RBX`，进 `NativeLocalRegisterSSA` 后两者天然合并成同一个 `notdec.reg.entry(@RBX)`，出口即自动判为纯透传！
+   - **帧逃逸兜底**：对于 `frameObjectEscapes(F) == true` 的少数函数，`forwardNativeSpillReloads` 会保守跳过；此时需保留现有 `RegisterSummaryFlow` 的 `StackSlots` + `stackAdjustmentSlots` 识别逻辑（仅对帧逃逸函数启用），防止 `push`/`pop` 把 callee-saved 寄存器误判为 `MayBeDefined` 或 `EntryDemanded`。
+
+2. **栈参数（Stack Arguments）与间接调用**
+   - 栈参数不走寄存器全局变量，仍依赖 `NativeStackAddressAnalysis`（`appendInternalStackParams`、`collectSignatureCallArgs(/*stackSlotsOnly=*/true)`、`refineInternalStackParamShapes`）。
+   - `NativeLocalRegisterSSA` 不会破坏 `RSP`/`RBP`（它们在 `IgnoredRegisters` 中，或已经由 `NativeStackFrameRewrite` 转为 `alloca`），现有栈参数识别逻辑可直接复用。
+
+3. **未知外部函数返回槽推断（`addLiveExternalReturns`）**
+   - 现有流程靠 `FunctionBuilder` 收集“未知外部调用后 ABI 输出寄存器（`RAX`/`XMM0`/`ST0`）被实际读取”的证据。
+   - 在新架构下更干净：直接检查该未知外部调用的 `notdec.reg.call_out(c, @RAX/@XMM0/@ST0, %pre)` 在阶段 2b 中是否 `Demanded[%post] != 0`（被真实可观察地读取）即可！
+
+4. **变参函数（`NativeVarArgRewrite` 与 `foldManualVaArgSequences`）**
+   - `NativeVarArgRewrite` 仍在阶段 1 之前运行（识别序言保存区为 `llvm.va_start` 并挂 `!notdec.vararg`）。
+   - `foldManualVaArgSequences` 仍在阶段 3 签名重写完成之后运行。
+
+5. **向量寄存器（`ZMM` 512 位）与 `x87`（`ST0`/`ST1` 80 位）**
+   - 局部 Range SSA 对 `<= 64` 位 GPR/标志位展开为标准整数位运算让 `InstCombine`/`BDCE` 全速工作；
+   - 对 `ZMM`（512 位）建议在局部 SSA 阶段保留 64/128 位 lane 粒度（或只展开被访问到的低 lane，高位用独立段），避免生成 512 位 `and/or/shl` 导致 `InstCombine` 退化；
+   - `ST0`/`ST1` 保持 `x86_fp80` / `i80` 窗口语义，不参与普通整数位窄化。
+
+6. **阶段 1b 优化的安全性与性能控制**
+   - 阶段 1b 的 `InstCombine + BDCE + DCE` 面向整个模块的所有函数；大二进制（如 `hexx64`）上要监控编译耗时，只跑必要轮次（1 轮 `InstCombine + BDCE + SimplifyCFG`），避免引入多余的 GVN/Loop 优化开销。
+   - 严禁在未确认语义的占位上引入 `poison`/`undef`/`freeze(poison)`（遵循 `Arch2.md` §8 硬性准则）。
+
+---
+
+## 四、分阶段实施与代码改动映射
+
+| 阶段 | 涉及主要文件 | 核心改动内容 | 验证与验收标准 |
+|---|---|---|---|
+| **Phase 0**<br>止血与基线 | `include/notdec-bin2llvm/passes/register/NativeRegisterElimination.h`<br>`lib/core/NativePipelineSpec.cpp`<br>`lib/passes/register/RegisterSummaryRewrite.cpp` | 将 `NarrowDeclaredWriteWidth` 默认改 `false`（或移除 Mode B 分支），补充 x86-64 低 32 位零扩展被高 32 位观察的单元测试；使用 `DEBUG.md` §2.1.1 保存 `fortune` 和 `hexx64` 的快照与指标基线。 | 单元测试通过；`fortune`（x86_64/i386）与 `hexx64` 对比基线无语义退化、无明显指标恶化。 |
+| **Phase 1**<br>局部 Range SSA | 新增：<br>`include/notdec-bin2llvm/intrinsics/NativeRegisterBoundary.h`<br>`lib/intrinsics/NativeRegisterBoundary.cpp`<br>`include/notdec-bin2llvm/passes/register/NativeLocalRegisterSSA.h`<br>`lib/passes/register/NativeLocalRegisterSSA.cpp`<br>修改：`lib/core/NativePipeline.cpp` / `NativePipelineSpec.h` | 实现 `notdec.reg.entry` / `call_in` / `call_out` / `exit` intrinsic；从 `FunctionBuilderRanges`/`FunctionBuilderSsa` 抽取纯函数内 Range SSA（低 32 位写显式 `zext i32->i64`、局部区间展开为标准位运算）；接入标准 `InstCombine + BDCE + DCE`；注册为独立 pipeline stage（可配合 `--stop-stage` / `--start-stage` 单独调试）。 | 1. 阶段 1 输出 IR 通过 LLVM 22 `llvm-as` & `opt -passes=verify`；<br>2. 手工抽查 `fortune` 与 GCC 典型模式（switch 下标、字节自增、死标志位、callee-saved `push`/`pop`），确认语义与原汇编一致且局部寄存器读写已消除。 |
+| **Phase 2**<br>纯只读跨函数分析 | 重构：<br>`include/notdec-bin2llvm/passes/register/NativeRegisterSummary.h`<br>`lib/passes/register/RegisterSummaryCore.cpp`<br>`lib/passes/register/RegisterSummaryFlow.cpp`<br>`lib/passes/register/RegisterSummarySignature.cpp`<br>`lib/passes/register/RegisterSummarySupport.cpp` | 实现面向符号边界 IR 的只读分析：<br>1. 基于 `call_in` SSA 来源采集外部调用点证据；<br>2. 单遍自底向上结构效应（`MayBeDefined`/`MayBeEntry`/`NoReturn`）；<br>3. 单遍单调跨函数位级被观察位 / 活跃性不动点（区分 `RealUseEntry` 与 `ReturnEntry`，直接产出精确 `EntryDemanded` 与 `LiveOut`）。<br>彻底删除 `applyPartialWidthNarrowing`、`WidthPlans`、`UseDemandedBitsLayer`。 | 1. 分析全程**零 IR 修改**（断言 IR 未变更）；<br>2. 自底向上与跨函数活跃性各只执行 1 遍；<br>3. 对比旧版 `NativeRegisterSummary` 的 `MayBeDefined`/`MayBeEntry`/`EntryDemanded`/`LiveOut` 差异，确认窄化子场景 A/B/C 与死读过滤均正确收敛。 |
+| **Phase 3**<br>延后接口重建 | 重构：<br>`lib/passes/register/NativeRegisterElimination.cpp`<br>`lib/passes/register/RegisterSignatureRewrite.cpp`<br>`lib/passes/register/FunctionBuilder*.cpp` | 基于 Phase 2 只读结果构建 `SignatureShape`；将 `entry`/`call_in`/`call_out`/`exit` 直接替换为形参/实参/返回值/寄存器读；将 `post-rewrite cleanup` 拆为不依赖 Summary 的独立清理步骤；支持默认模式与 `sound` 模式。 | 1. 全量跑通 `fortune`（i386/x86_64）与 `Bench2`（`hexx64` 等）；<br>2. 对比 Phase 0 基线：检查寄存器读、`notdec.unknown`、形参/返回槽数、IR 体积、编译耗时；<br>3. 人工核对关键函数最终 IR 语义与源码一致。 |
+| **Phase 4**<br>清理历史补丁 | `lib/passes/register/NativeRegisterPreSummaryPeephole.cpp`<br>`lib/passes/register/RegisterSummaryRewrite.cpp`<br>`lib/passes/register/FunctionBuilderCore.cpp` | 清理已废弃的 `RegisterSummaryRewrite` 窄化代码、`FunctionBuilder` 中重复的 SSA 与 `computeDemandedBitMap`/`rewriteZeroDemandedStoreOperands`；逐项消融验证并精简 `NativeRegisterPreSummaryPeephole` 中已被局部 SSA + BDCE 覆盖的补丁；同步更新 `Arch2.md`。 | 消融对比 `fortune` 与 `hexx64` 无指标回退；代码量显著精简；所有单元与回归测试全绿。 |
+
+---
+
+## 五、后续实现日志
+
+> 后续按 Phase 0 → Phase 4 实施时，直接在本文件下方追加实现记录与对比数据，不再单开新的 plan 文件。
+
+---
+
+## 六、复核结论（2026-12-01，实施前）
+
+> 结论：**规划的核心判断成立，按该架构实施**；但有 6 处需要在实施时修正/补全，
+> 其中 §1.2 Case 3 的"真实语义 bug"论证不成立，Phase 0 的默认关闭理由要改成
+> "分析只读 + 事实不被改写污染"。
+
+### 6.1 为什么核心判断成立（对照代码）
+
+1. **`Analyzer::run()` 的夹心结构确实存在**（`RegisterSummaryCore.cpp:36-77`）：
+   `runBottomUp → 两层 liveness → applyPartialWidthNarrowing（改 IR） → 若改动
+   runBottomUp → 再跑 liveness`。窄化把 IR 当分析中间暂存区，分析结束后 IR
+   已经被改过一次，`Effects` 与活跃性结果都依赖"这次改动"，所以只能重解。
+2. **值层 demanded bits 只服务窄化**（`RegisterSummaryInternal.h:267-281` 与
+   `RegisterSummaryRewrite.cpp:451-461`）：最终 facts 走的是
+   `UseDemandedBitsLayer=false` 的纯寄存器层路径。也就是说，删掉窄化就能同时
+   删掉值层与重解，不损失接口判定所需的事实——这正是"分析只读、只跑一遍"的
+   依据。
+3. **窄化的三类真实价值都可以在别处表达**：
+   - 子场景 A/B（函数内宽读的死高位、经局部寄存器中转的宽读）本质上是函数内
+     SSA 的值链问题；现在之所以做不了，是因为 `@RCX` 这类中转还没 SSA 化
+     （`NativeRegisterPreSummaryPeephole::narrowObservedReads` 只是它的局部
+     模式匹配），以及 `notdec.reg.extract/insert` 对 InstCombine/BDCE 不透明
+     （`NativeRegisterValueRange.cpp` 只加了 readnone 属性，语义不可见）。
+   - 子场景 C（返回宽度由所有 caller 收窄）只需要"跨函数 live-out ∩ 值层
+     被观察位"，不需要改 IR：把它做成纯只读的 demanded-bits 不动点即可直接
+     得到 `EntryDemanded`。
+   - 写侧（B/B'）本来就是"把没人观察的高位截掉"，SSA 化后由 BDCE 完成；没有
+     理由在 summary 里改声明宽度。
+4. **局部 SSA 先行确实能简化跨函数分析**：寄存器读写 SSA 化后，`MayBeEntry`/
+   `MayBeDefined` 可以从 exit 节点的按位来源一次性解出（计划 §2.4 Pass 2a），
+   而 demanded/liveness 变成一条沿 SSACFG + 调用边的单调 `|=` 不动点，不需要
+   寄存器层与值层交替。这个简化在现有代码里也能验证：`applyCallLiveness` 的
+   双向边、`ReturnEntryMask` 闭合规则都可以一一映射到 SSA 边上的规则。
+5. **延后接口重建是可行的**：`shapeForInternalFunction`/`RegisterSignatureSlots`
+   只消费按寄存器/位段的 mask 事实（`MayUseEntryMask`、`MayBeEntryMask`、
+   `LiveOutMask`），不消费 IR 形态；Phase 2 产出的 `EntryDemanded`/`LiveOut`
+   可以直接喂进去。真正依赖 IR 形态的是 `FunctionBuilder` 的两遍重写
+   （entry read → arg、占位 → 返回值），而边界节点让这一步变成纯替换。
+
+### 6.2 需要修正/补全的点
+
+1. **Case 3 的"真实语义 bug"不成立（重要）**。提升层把 x64 低 32 位写展开成
+   **两条** `partial_write`（`PcodeLowererCore.cpp::expandZeroExtensionRegisterWrites`）：
+   `partial_write.i64.i32(@RAX, low, 0)` + `partial_write.i64.i32(@RAX, 0, 32)`。
+   Mode B 的 `observedWrites` 对低 32 位写用 `[0:32)` 掩码、`exitInValue` 截断到
+   `WriteWidth`，只会让 `target ≤ 32`；`[32:64)` 由伴随的零写负责。`[8:32)` 只要
+   被任何读/LiveOut 观察就会进 `observedInValue`/`exitInValue`，因此 Mode B 只在
+   "确实没人观察"的位上收窄。真正的危害是计划自己列的第 2 条：改窄后
+   `MayBeDefined` 变小、`MayBeEntry` 在原本被清零的高位上复活，把假入口读喂回
+   effect/接口分析（以及窄化结果反过来改变分析输入这件事本身）。Phase 0 仍然
+   默认关闭 Mode B，但理由与回归测试的断言都要按"声明宽度不再被改写 + 零扩展
+   语义保留"来写，不能声称抓到了一个可复现的语义 bug。
+2. **frame-escape 兜底必须在 local SSA 内部**（计划 §3.1 语焉不详）。寄存器
+   global 被 local SSA 消除之后，分析 pass 已经看不到 `push`/`pop` 形态，
+   `RegisterSummaryFlow` 的 `StackSlots`/`stackAdjustmentSlots` 逻辑无法在
+   Phase 2 复用。应当明确：callee-saved 的保存/恢复识别、栈对齐槽、"透传"
+   判定都在 `NativeLocalRegisterSSA` 内完成（前置 `forwardNativeSpillReloads`
+   处理大多数函数，帧逃逸函数在 local SSA 里走保守路径，输出显式的
+   save/restore 或 entry 直连）。Phase 2 只消费归一化后的边界 IR。
+3. **`call_in`/`call_out` 必须惰性生成**。若每个调用点对每个 caller-saved
+   寄存器都发一条，hexx64 量级会凭空多出几十万条 helper。建议：
+   - `call_out` 用 pending 边界标记，读路径真正需要时才在调用后物化；
+   - `call_in` 只为"该 evidence 槽在调用点有非纯入口本地值"生成；未生成时的
+     语义固定为 `ForwardedEntry`（当前值就是入口值/未定义），这样
+     `inferExternalCallShapes` 不会把"没发 call_in"误当成 Unknown/Mixed。
+4. **结构效应的 join 与 call_out 组合公式要写死**：多返回路径 join 是按位
+   `|=`（may 事实），`call_out` 组合沿用现有
+   `post.MayBeEntry = callee.MayBeEntry & pre.MayBeEntry`、
+   `post.MayBeDefined = callee.MayBeDefined | (callee.MayBeEntry & pre.MayBeDefined)`。
+   计划 §2.4 只给了单条规则，没有写 join，容易在实现里误写成 `&`。
+5. **低 32 位写在局部 SSA 里要落成"整寄存器定义"**：不能只写 `[0:32)` 这个
+   range，必须同时把 `[32:64)` 定义成常量 0（计划写的 `zext i32 -> i64` 正确，
+   实现时用 `writeCoveredValue({global,0,64}, zext)` 或等价方式），否则后续
+   `[32:64)` 的读会拼到旧值。
+6. **实施顺序改为"双路径 + 可回放"**：
+   - 新路径实现为独立 stage：`local-register-ssa` →（可选的
+     `boundary-materialize` 回放）→ 旧 `register-elimination`，用于 **A/B 验证
+     Phase 1**：local SSA 把边界节点再物化回 `load/store + summary_clobber`
+     形态后，旧路径的产物应当与基线一致（这是 Phase 1 "100% 语义等价"的最强
+     检查）。
+   - Phase 2 的只读分析与 Phase 3 的接口重写各自独立成 stage，等 fortune/
+     Bench2 与旧路径一致后再切默认、删旧代码（Phase 4）。
+   - 这样每一步都有可回退的配置，而不是一次性替换整条 RE。
+
+### 6.3 Phase 0 实施记录（2026-12-01）
+
+- `NarrowDeclaredWriteWidth` 默认改为 `false`
+  （`NativePipelineSpec.h`、`NativeRegisterElimination.h`）；
+  `NativeRegisterSummaryOptions::NarrowDeclaredWriteWidth` 本来就是 `false`。
+  配置项保留，便于做 B/B' 的 A/B 对比。
+- 新增回归 `testX64Low32WriteKeepsZeroExtension`（`tests/native_register_core_test.cpp`）：
+  (1) 函数内只观察 AL、调用者忽略 RAX 的低 32 位写者——B 模式会在这里把声明宽度
+  收窄成 `.i64.i8`，默认关闭后必须看不到；(2) 调用者调用后 64 位读 RAX——
+  断言返回链由 `zext i32 -> i64` 承载、没有残留寄存器读。该测试在 Mode B 打开时
+  会因 `.i64.i8` 出现而失败（已验证），在默认关闭下通过。
+- 已知问题（与本次改动无关，HEAD 上就失败）：
+  `testMixedCallBoundaryAttributesUnknownToCallee`（`call_effect_mixed` 归因
+  丢失）。已在 `git stash` 的干净 HEAD 上复现，Phase 2 重写该路径时一并处理。
+- 基线（hexx64，HEAD，`--all-confirmed --gtirb /tmp/hexx64/hexx64.gtirb`，
+  `--dump-stages /tmp/phase0-base-snap`）：低估口径见下节实测表。
+
+### 6.4 实施中发现的规划缺口与修正（2026-12-01）
+
+1. **"call-clobbered 出口"没有表示**（计划 §2.2.3 / §2.4 Pass 2a 的漏洞）。
+   计划说"函数内从未被写过的寄存器不发 `reg.exit`，隐式 `MayBeDefined=0,
+   MayBeEntry=1`"，但 `call G` 之后直接 `ret` 的函数，出口寄存器值其实是
+   `G` 的出口值（或调用前值），不是入口值。若因此不发出口锚点，分析会把
+   "被调用改写过"的位当成纯透传，调用者拿到错误的值。
+   修正：`exit` 锚点按 `MayBeDefined` 位生成——只要函数内（含被调函数）可能
+   改写该位，就在 ret 上解析当前 SSA 值并生成锚点；只有"纯入口值"的 range
+   才省略。`call_out` 的链会按需物化（见下），因此出口锚点的代价是每个 ret
+   × 可能被改写的 range，而不是每次调用。
+2. **eager `call_out` 会爆炸**。按"每个调用点 × 每个可能被写的 range 立刻生成"
+   实现后，hexx64 实测 **1,782,187 条 call_out + 2,914,007 个 phi、IR 490 MB**
+   （阶段耗时 89 s，RSS 3.5 GB）。这验证了计划 §2.2 的担心：边界节点必须
+   **惰性物化**。修正后的实现：调用点只为每个 range 记录一条"待物化调用链"
+   （`PreAtStart` + `Calls`），真正的 `notdec.reg.call_out` 只在有人读该 range
+   （或出口锚点解析它）时按链顺序生成；本地写会清空该 range 的链。同一份
+   fortune 上 call_out 3456 → 1881、phi 7973 → 3376、IR 1.12 MB → 0.75 MB。
+3. **调用前的块入口值不能用 `readRangeEntry` 在 transfer 内部递归**。
+   它会对同块的前驱调用 `readRangeExit`，把本块的前向 transfer 位置推到调用
+   之后，随后生成的 `call_out` 会拿到更晚的值（实测 fortune 上 verifier 报
+   "Instruction does not dominate all uses"）。修正：用
+   `localBlockEntryValue()`——入口块走 `entryRangeInput`，非入口块用
+   `ensureRangePhi` 建块首占位 phi，由 `finalizePendingPhis` 在 transfer 之外
+   补入边。
+4. **"分析在前、SSA 在后"的顺序要调整**（计划 §2.1 的阶段 1 → 阶段 2）。
+   局部 SSA 需要知道"callee 是否可能写这个 range"来生成 `call_out`（否则只能
+   对全部 caller-saved 无差别生成，退化回第 2 条的爆炸）。因此实施顺序改为：
+   **(a) 只读的写侧 effect 预分析（现有 `runBottomUp`，`RunTopDownLiveness=false`）
+   → (b) 局部 Range SSA（消费 (a) 的 `MayBeDefined` 做边界裁剪）
+   → (c) 只读的 demanded/liveness 分析（在边界 IR 上跑单一不动点）
+   → (d) 接口重建**。
+   (a) 仍然是"只跑一遍、永不重算"；它不消费读宽度做接口决策，接口宽度由
+   (c) 的 `EntryDemanded` 决定。这样也避免重写已经验证过的前向 effect 分析。
+5. **局部 SSA 的出口表示先用 `notdec.reg.exit` 锚点，不再保留寄存器 store**。
+   实现里 `addExitLiveRegisters` 在局部模式下不再把 `MayBeDefined` 位当作出口
+   活跃，`transferCallLiveness` 也不再因为调用可能读寄存器而保活；所有残余
+   store/partial_write 在 liveness 里判死删除，出口状态完全由 `exit` 锚点承载
+   （fortune/hexx64 上 remaining_loads/stores 均为 0/0）。
+
+### 6.5 Phase 1 实施记录：`local-register-ssa` stage（2026-12-01）
+
+实现（新增/修改）：
+
+- `include/notdec-bin2llvm/intrinsics/NativeRegisterBoundary.h` +
+  `lib/intrinsics/NativeRegisterBoundary.cpp`：四类边界节点
+  `notdec.reg.entry/call_in/call_out/exit`（`(ptr @REG, i64 bitOffset[, iW value])`，
+  宽度在名字里）。`entry/call_out` 是 readnone+willreturn（可 DCE、可被
+  InstCombine 沿切片优化）；`call_in/exit` 是 `inaccessiblemem readwrite`
+  锚点（只与同类锚点排序，不挡普通优化）。
+- `FunctionBuilder` 新增 `LocalBoundary` 模式（构造参数）：
+  - 入口读 → 整宽 `notdec.reg.entry`（每寄存器一个），区间读用标准位运算切；
+  - 调用点 → 惰性 `call_out` 链（只对 may-write 的 range 记录，读/出口才物化）；
+  - 出口 → `notdec.reg.exit` 锚点（按 `MayBeDefined` 位，纯入口值省略）；
+  - 区间拼装/拆解改为标准 `trunc/zext/shl/lshr/and/or`（`UseStandardBitOps`），
+    不再生成不透明的 `notdec.reg.extract/insert`；
+  - 不做签名相关步骤（实参槽、返回绑定、demanded-bits 下毒）；
+  - 结束后跑 InstCombine + BDCE + InstCombine + SimplifyCFG。
+- 新 stage `local-register-ssa`（`--list-stages` 可见，`--config` 可选），
+  新 pass 文件 `NativeLocalRegisterSSA.cpp`（内部先跑只读写侧 summary 拿
+  `MayBeDefined`，再逐函数构建局部 SSA）。
+- 新测试 `tests/native_register_boundary_test.cpp`（边界节点语义/属性/解析）
+  与 `tests/native_register_localssa_test.cpp`（call_out 边界、出口锚点、
+  标准位运算零扩展）。
+
+验证（`--config` 只跑 `instcombine, stack-frame-rewrite, local-register-ssa,
+instcombine(bdce)`，LLVM 22 verify）：
+
+| 输入 | 函数 | loads_replaced | phis | call_out | exit | entry | 残余 load/store/partial | IR 文本 | verify |
+|---|---|---:|---:|---:|---:|---:|---|---:|---|
+| fortune x86_64 | 17 | 940 | 3,376 | 1,873 | 321 | 179 | 0/0/0/0 | 0.75 MB（处理前 0.78 MB） | ok |
+| fortune i386 | 57 | 1,440 | 1,423 | 478 | 309 | 191 | 6/13/0/0 | — | ok |
+| hexx64（预分析+局部 SSA+instcombine） | 6,187 | 283,212 | 见下 | 见下 | 226,372 | 102,863 | 2/0/0/0 | 见下 | ok |
+
+hexx64（惰性链 + 同寄存器 call_out 出口省略）：call_out 753k、exit 164k、
+entry 103k、phi 创建 1.48M（InstCombine/DCE 后剩 438k）、IR 272 MB、72 s、
+RSS 1.8 GB、verify ok、残余 load/store = 2/0。eager 版本对照：1.78M call_out、
+2.91M phi、IR 490 MB、89 s。
+
+已知限制（下一步）：
+- `call_in` 还没生成（外部/间接调用点的证据采集要等 Phase 2 的
+  `inferExternalCallShapes` 接入）。
+- x87（`ST0`/`ST1`）单元在局部 SSA 里被跳过（保持原寄存器访问）。
+- 还没有"边界 → 原寄存器表示"的回放 pass；Phase 1 的语义等价验证
+  （局部 SSA → 回放 → 旧 RE → 与基线对比）是下一步的验收门槛。
+- 出口锚点的省略条件必须限定为"同一寄存器的 call_out"：`%rax = 调用后的
+  %rdi` 这种跨寄存器拷贝是本地计算，出口锚点不能省（否则值丢失）。已按此
+  实现并在单测里固定。

@@ -363,6 +363,7 @@ llvm::Value *FunctionBuilder::coerceStoreValueToRangeWidth(llvm::Value *value,
 
 llvm::Value *FunctionBuilder::writeSegment(llvm::Instruction &writeInst,
                             const RegisterRangeKey &range, llvm::Value *value) {
+    LocalCallChains.erase({writeInst.getParent(), range});
     value = resolve(value);
     if (value == nullptr || value->getType() != rangeType(range)) {
       return nullptr;
@@ -386,6 +387,9 @@ bool FunctionBuilder::writeCoveredValue(llvm::Instruction &writeInst,
       return false;
     }
     for (const RegisterRangeKey &range : ranges) {
+      // 只清掉这次写真正覆盖的 range 的待物化调用链；同寄存器别的 range 的
+      // 调用后状态仍然有效（否则它们的 call_out 会被静默丢弃）。
+      LocalCallChains.erase({writeInst.getParent(), range});
       CurrentDef[{writeInst.getParent(), range}] =
           RangedSSAValue{value, coveredRange};
       UnknownCurrentDef.erase({writeInst.getParent(), range});
@@ -447,6 +451,13 @@ llvm::Value *FunctionBuilder::currentSegment(llvm::BasicBlock &block,
 
 void FunctionBuilder::clearBlockRangeDefs(llvm::BasicBlock &block,
                            llvm::GlobalVariable *global) {
+    for (auto it = LocalCallChains.begin(); it != LocalCallChains.end();) {
+      if (it->first.first == &block && it->first.second.Global == global) {
+        it = LocalCallChains.erase(it);
+      } else {
+        ++it;
+      }
+    }
     for (auto it = CurrentDef.begin(); it != CurrentDef.end();) {
       if (it->first.first == &block && it->first.second.Global == global) {
         it = CurrentDef.erase(it);
@@ -464,6 +475,13 @@ void FunctionBuilder::clearBlockRangeDefs(llvm::BasicBlock &block,
   }
 
 void FunctionBuilder::clearAllBlockRangeDefs(llvm::BasicBlock &block) {
+    for (auto it = LocalCallChains.begin(); it != LocalCallChains.end();) {
+      if (it->first.first == &block) {
+        it = LocalCallChains.erase(it);
+      } else {
+        ++it;
+      }
+    }
     for (auto it = CurrentDef.begin(); it != CurrentDef.end();) {
       if (it->first.first == &block) {
         it = CurrentDef.erase(it);
@@ -508,7 +526,8 @@ const RangeLossCause *FunctionBuilder::rangeLossCause(const BlockRangeKey &key) 
   }
 
 bool FunctionBuilder::transferRangeInstruction(llvm::Instruction &inst,
-                                llvm::Instruction *readBefore) {
+                                llvm::Instruction *readBefore,
+                                llvm::DominatorTree *domTree) {
     llvm::BasicBlock &block = *inst.getParent();
     if (auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
       RegisterAccess access = registerStore(*store, Units);
@@ -546,6 +565,10 @@ bool FunctionBuilder::transferRangeInstruction(llvm::Instruction &inst,
       return true;
     }
     if (!isAnalyzableCall(*call)) {
+      return true;
+    }
+    if (LocalBoundary) {
+      handleLocalCallBoundary(*call);
       return true;
     }
 
@@ -606,7 +629,8 @@ bool FunctionBuilder::transferRangeInstruction(llvm::Instruction &inst,
   }
 
 bool FunctionBuilder::transferRangeBlockUntil(llvm::BasicBlock &block,
-                               llvm::Instruction *before) {
+                               llvm::Instruction *before,
+                               llvm::DominatorTree *domTree) {
     if (before == nullptr || before->getParent() != &block) {
       return false;
     }
@@ -627,7 +651,7 @@ bool FunctionBuilder::transferRangeBlockUntil(llvm::BasicBlock &block,
     auto it = position == nullptr ? block.begin()
                                   : std::next(position->getIterator());
     for (; it != block.end() && &*it != before; ++it) {
-      (void)transferRangeInstruction(*it, before);
+      (void)transferRangeInstruction(*it, before, domTree);
       CurrentDefPosition[&block] = &*it;
     }
     return true;
@@ -642,8 +666,11 @@ llvm::Value *FunctionBuilder::readRangeBefore(llvm::BasicBlock &block,
       return nullptr;
     }
 
-    if (!transferRangeBlockUntil(block, before)) {
+    if (!transferRangeBlockUntil(block, before, &domTree)) {
       return nullptr;
+    }
+    if (llvm::Value *value = materializeLocalCallChain(block, range, before)) {
+      return value;
     }
     if (llvm::Value *value = currentSegment(block, range, before)) {
       return value;
@@ -928,6 +955,206 @@ std::pair<llvm::Argument *, const NativeSignatureSlot *>
       ++arg;
     }
     return {nullptr, nullptr};
+  }
+
+
+llvm::DominatorTree &FunctionBuilder::localBoundaryDomTree() {
+    if (!LocalBoundaryDomTree) {
+      LocalBoundaryDomTree = std::make_unique<llvm::DominatorTree>(Function);
+    }
+    return *LocalBoundaryDomTree;
+  }
+
+void FunctionBuilder::handleLocalCallBoundary(llvm::CallBase &call) {
+    llvm::BasicBlock *block = call.getParent();
+    if (block == nullptr) {
+      return;
+    }
+    // invoke/callbr 的调用后状态不在同一块内，局部 SSA 暂时不支持（native
+    // 提升层不产生这两种指令）；保守起见保持原寄存器读，不制造边界值。
+    if (llvm::isa<llvm::InvokeInst>(call) || llvm::isa<llvm::CallBrInst>(call)) {
+      for (const RegisterUnit *unitPtr :
+           unitsInCreationOrder(*Function.getParent(), Units)) {
+        if (Options.IgnoredRegisters.count(unitPtr->Name) == 0) {
+          clearBlockRangeDefs(*block, unitPtr->Global);
+        }
+      }
+      return;
+    }
+    for (const RegisterUnit *unitPtr :
+         unitsInCreationOrder(*Function.getParent(), Units)) {
+      const RegisterUnit &unit = *unitPtr;
+      if (Options.IgnoredRegisters.count(unit.Name) != 0 ||
+          isSegmentBaseUnit(unit.Name) ||
+          callPreservesRegisterByAbi(unit) ||
+          isX87StackRegisterName(unit.Name)) {
+        continue;
+      }
+      std::vector<RegisterRangeKey> ranges =
+          plannedRangesCovering(unit.Global, 0, registerBitWidth(unit));
+      if (ranges.empty()) {
+        clearBlockRangeDefs(*block, unit.Global);
+        continue;
+      }
+      if (isAbiBoundaryZeroRegister(unit.Name)) {
+        // ABI 规定调用返回后 DF 恒为 0：不生成边界节点，直接给常量。
+        for (const RegisterRangeKey &range : ranges) {
+          writeSegment(call, range,
+                       llvm::ConstantInt::get(rangeType(range), 0));
+          LocalCallChains.erase({block, range});
+        }
+        continue;
+      }
+      for (const RegisterRangeKey &range : ranges) {
+        if (calleeNeverWritesRange(call, range)) {
+          // callee 从不写这些位：调用后值就是调用前的值，不生成节点。
+          continue;
+        }
+        // 只记录边界链；真正的 call_out 在有人读这个 range（或出口锚点）时
+        // 才物化（见 materializeLocalCallChain）。
+        PendingLocalCallChain &chain = LocalCallChains[{block, range}];
+        if (chain.Calls.empty()) {
+          chain.PreAtStart = resolve(currentSegment(*block, range, &call));
+        }
+        chain.Calls.push_back(&call);
+        CurrentDef.erase({block, range});
+        UnknownCurrentDef.erase({block, range});
+        RangeLossCauses.erase({block, range});
+      }
+    }
+  }
+
+llvm::Value *FunctionBuilder::localBlockEntryValue(llvm::BasicBlock &block,
+                                                   const RegisterRangeKey &range) {
+    if (auto cached = EntryRangeValue.find({&block, range});
+        cached != EntryRangeValue.end()) {
+      if (llvm::Value *value = resolve(cached->second)) {
+        return value;
+      }
+    }
+    if (llvm::pred_empty(&block)) {
+      return entryRangeInput(block, range);
+    }
+    // 非入口块：用一个块首占位 phi 表示块入口值。phi 的入边由
+    // finalizePendingPhis 补齐（那里已经不在前向 transfer 里，允许回读本块出口），
+    // 因此这里不会把本块的 transfer 位置推到调用之后。
+    return ensureRangePhi(block, range);
+  }
+
+llvm::Value *FunctionBuilder::materializeLocalCallChain(
+      llvm::BasicBlock &block, const RegisterRangeKey &range,
+      llvm::Instruction *before) {
+    auto it = LocalCallChains.find({&block, range});
+    if (it == LocalCallChains.end()) {
+      return nullptr;
+    }
+    PendingLocalCallChain chain = std::move(it->second);
+    LocalCallChains.erase(it);
+    const RegisterUnit *unit = unitForRange(range);
+    if (unit == nullptr) {
+      return nullptr;
+    }
+    llvm::Value *pre = resolve(chain.PreAtStart);
+    if (pre == nullptr) {
+      pre = localBlockEntryValue(block, range);
+    }
+    pre = resolve(pre);
+    if (pre == nullptr || pre->getType() != rangeType(range)) {
+      return nullptr;
+    }
+    for (llvm::CallBase *call : chain.Calls) {
+      if (call->getParent() != &block || call->getNextNode() == nullptr) {
+        return nullptr;
+      }
+      llvm::IRBuilder<> builder(call->getNextNode());
+      llvm::CallInst *post = createNativeRegisterBoundary(
+          builder, NativeRegisterBoundaryKind::CallOut, range.Global,
+          rangeType(range), range.BitWidth, range.BitOffset, pre,
+          unit->Name + ".call_out");
+      CurrentDef[{&block, range}] = RangedSSAValue{post, range};
+      UnknownCurrentDef.erase({&block, range});
+      RangeLossCauses.erase({&block, range});
+      pre = post;
+    }
+    (void)before;
+    return pre;
+  }
+
+void FunctionBuilder::emitLocalExitAnchors() {
+    llvm::DominatorTree &domTree = localBoundaryDomTree();
+    for (llvm::BasicBlock &block : Function) {
+      auto *ret = llvm::dyn_cast<llvm::ReturnInst>(block.getTerminator());
+      if (ret == nullptr) {
+        continue;
+      }
+      for (const RegisterUnit *unitPtr :
+           unitsInCreationOrder(*Function.getParent(), Units)) {
+        const RegisterUnit &unit = *unitPtr;
+        if (Options.IgnoredRegisters.count(unit.Name) != 0 ||
+            isSegmentBaseUnit(unit.Name) ||
+            isX87StackRegisterName(unit.Name) ||
+            isAbiBoundaryZeroRegister(unit.Name)) {
+          continue;
+        }
+        unsigned width = registerBitWidth(unit);
+        if (width == 0) {
+          continue;
+        }
+        llvm::APInt defined;
+        auto fnIt = SummaryFacts.find(&Function);
+        if (fnIt != SummaryFacts.end()) {
+          auto regIt = fnIt->second.Registers.find(unit.Name);
+          if (regIt != fnIt->second.Registers.end()) {
+            defined = regIt->second.MayBeDefinedMask.zextOrTrunc(width);
+          }
+        }
+        if (defined.getBitWidth() == 0 || defined.isZero()) {
+          // 函数内完全没写过（也没有调用可能写）：纯入口透传，不需要锚点。
+          continue;
+        }
+        std::vector<RegisterRangeKey> ranges =
+            plannedRangesCovering(unit.Global, 0, width);
+        for (const RegisterRangeKey &range : ranges) {
+          llvm::APInt rangeMask =
+              llvm::APInt::getLowBitsSet(width, range.BitWidth)
+                  .shl(range.BitOffset)
+                  .zextOrTrunc(width);
+          if ((defined & rangeMask).isZero()) {
+            continue;
+          }
+          llvm::Value *value = readRangeBefore(block, range, ret, domTree);
+          value = resolve(value);
+          if (value == nullptr || value->getType() != rangeType(range)) {
+            continue;
+          }
+          // 纯入口值：隐式 MayBeDefined = 0 / MayBeEntry = 1，不生成锚点。
+          auto entryIt = EntryRangeInputs.find(range);
+          if (entryIt != EntryRangeInputs.end() && resolve(entryIt->second) == value) {
+            continue;
+          }
+          // 纯 call_out 且就是同一寄存器：出口值就是"被调函数留下的该寄存器"，
+          // 不物化整条调用链——effect 事实已经表达"这些位可能被改写"，值本身
+          // 留到接口重建阶段按 LiveOut 落寄存器读（寄存器读就是这一刻的硬件
+          // 值，见 Arch2 §8 的表示准则）。
+          // 注意：别的寄存器的 call_out（例如 `%rax = 调用后的 %rdi`）是本地
+          // 拷贝，必须保留出口锚点，否则这个值就丢了。
+          if (auto *boundaryCall = llvm::dyn_cast<llvm::CallBase>(value)) {
+            if (std::optional<NativeRegisterBoundaryInfo> info =
+                    parseNativeRegisterBoundary(*boundaryCall);
+                info && info->Kind == NativeRegisterBoundaryKind::CallOut &&
+                info->Global == unit.Global) {
+              ++Summary.UnknownCallEffects;
+              continue;
+            }
+          }
+          llvm::IRBuilder<> builder(ret);
+          createNativeRegisterBoundary(
+              builder, NativeRegisterBoundaryKind::Exit, unit.Global,
+              rangeType(range), range.BitWidth, range.BitOffset, value,
+              unit.Name + ".exit");
+        }
+      }
+    }
   }
 
 } // namespace notdec::bin2llvm

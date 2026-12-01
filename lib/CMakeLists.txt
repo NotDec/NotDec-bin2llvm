@@ -14,6 +14,7 @@ add_library(notdec-bin2llvm-core STATIC
   core/PcodeLowererOps.cpp
   core/RegisterStorage.cpp
   elf/NativeRelocationMetadata.cpp
+  intrinsics/NativeRegisterBoundary.cpp
   intrinsics/NativeRegisterPartialRead.cpp
   intrinsics/NativeRegisterPartialWrite.cpp
   intrinsics/NativeRegisterValueRange.cpp
@@ -23,6 +24,7 @@ add_library(notdec-bin2llvm-core STATIC
   passes/register/FunctionBuilderRanges.cpp
   passes/register/FunctionBuilderSignature.cpp
   passes/register/FunctionBuilderSsa.cpp
+  passes/register/NativeLocalRegisterSSA.cpp
   passes/register/NativeRegisterElimination.cpp
   passes/register/NativeRegisterFinalCleanup.cpp
   passes/register/NativeRegisterPostRewritePeephole.cpp

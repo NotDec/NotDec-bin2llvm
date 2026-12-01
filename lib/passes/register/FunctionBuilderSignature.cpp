@@ -142,6 +142,31 @@ bool FunctionBuilder::rangeMayComeFromEntry(const RegisterRangeKey &range) const
            !mayBeEntry.extractBits(bits, range.BitOffset).isZero();
   }
 
+llvm::Value *FunctionBuilder::entryBoundaryValue(const RegisterUnit &unit) {
+    if (auto cached = EntryBoundaryValues.find(unit.Global);
+        cached != EntryBoundaryValues.end()) {
+      return resolve(cached->second);
+    }
+    auto *baseType =
+        llvm::dyn_cast<llvm::IntegerType>(unit.Global->getValueType());
+    unsigned fullWidth = registerBitWidth(unit);
+    if (baseType == nullptr || fullWidth == 0) {
+      return nullptr;
+    }
+    llvm::Instruction *insertBefore =
+        &*Function.getEntryBlock().getFirstInsertionPt();
+    if (insertBefore == nullptr) {
+      return nullptr;
+    }
+    llvm::IRBuilder<> builder(insertBefore);
+    llvm::CallInst *entry = createNativeRegisterBoundary(
+        builder, NativeRegisterBoundaryKind::Entry, unit.Global, baseType,
+        fullWidth, /*bitOffset=*/0, /*value=*/nullptr, unit.Name + ".entry");
+    EntryBoundaryValues.emplace(unit.Global, entry);
+    ++Summary.RangeEntryInputs;
+    return entry;
+  }
+
 llvm::Value *FunctionBuilder::entryRangeInput(llvm::BasicBlock &block,
                                const RegisterRangeKey &range) {
     if (auto cached = EntryRangeInputs.find(range);
@@ -170,6 +195,39 @@ llvm::Value *FunctionBuilder::entryRangeInput(llvm::BasicBlock &block,
         EntryInputRanges.emplace(value, range);
         return value;
       }
+    }
+    if (LocalBoundary) {
+      // 局部 SSA：函数入口读用整宽 notdec.reg.entry 表示，区间读从它切。
+      llvm::Value *full = entryBoundaryValue(*unit);
+      if (full == nullptr) {
+        RangeLossCause cause;
+        cause.Reason = "entry_value_unavailable";
+        RangeLossCauses[{&block, range}] = cause;
+        return nullptr;
+      }
+      // 切片必须插在 entry 节点之后（entry 节点本身插在入口块首）。用
+      // getFirstInsertionPt() 会插到 entry 节点前面，形成 use-before-def。
+      llvm::Instruction *entryInst = llvm::dyn_cast<llvm::Instruction>(full);
+      llvm::Instruction *insertBefore =
+          entryInst != nullptr && entryInst->getNextNode() != nullptr
+              ? entryInst->getNextNode()
+              : &*Function.getEntryBlock().getFirstInsertionPt();
+      llvm::Value *value = full;
+      unsigned fullWidth = registerBitWidth(*unit);
+      if (range.BitOffset != 0 || range.BitWidth != fullWidth) {
+        value = extractBitsFromIntegerValue(full, range.BitWidth,
+                                            range.BitOffset, insertBefore,
+                                            unit->Name + ".entry_part");
+      }
+      if (value == nullptr) {
+        RangeLossCause cause;
+        cause.Reason = "entry_value_unavailable";
+        RangeLossCauses[{&block, range}] = cause;
+        return nullptr;
+      }
+      EntryRangeInputs.emplace(range, value);
+      EntryInputRanges.emplace(value, range);
+      return value;
     }
     if (isX87StackRegisterName(unit->Name) && isLikelyX86_64SysVAbi(Abi)) {
       // x86-64 的入口 x87 栈为空（见 isX87StackRegisterName 注释）：这里是
