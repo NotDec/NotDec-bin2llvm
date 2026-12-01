@@ -1039,3 +1039,41 @@ FunctionType），其余所有使用点统一走 `Value::replaceAllUsesWith`—�
 hexx64 寄存器读从 227,519 降到 196,352（变参保存区只覆盖 37 个真变参函数；
 剩余大头仍是 ZMM/x87 窗口读，见 §6.15 的遗留清单）。**注意**：`--timing`
 只测了阶段；ASAN 慢是配置问题，不要再用 `fast_unwind_on_malloc=0` 跑大模块。
+
+### 6.17 Phase 3 收尾第一轮：callee-saved 保存/恢复前向（2026-12-01 第八轮）
+
+**问题**：fortune x86_64 的 31 条寄存器读里 20 条是 callee-saved
+（RBX/RBP/R12-R15）的入口 gap read：prologue 把入口值存进 native frame，
+epilogue 再 load 回来写回寄存器。旧路径的 RE 把这对保存/恢复当透明，产物
+0 读；新路径的局部 SSA 把它建成 `entry 读 → store → load → exit`，于是入口
+值被当成"真被读"。
+
+**修法**：`NativeSpillReloadForward` 增加可选的**跨块**保存/恢复前向
+（`forwardCrossBlockSaves`，只在新的 `local-register-ssa` 打开，旧
+`register-elimination` 保持原行为）：
+
+- 同一 native-frame 槽只有一个 store、且该 store 支配全部 load 时，把 load
+  直接换成 store 的值（SSA 值/入口读）；保存/恢复对整对消失；
+- 所有 load 前向完后，没有读者的保存 store 一并删除；入口读随之变死，被
+  后续 DCE 收掉；
+- 帧逃逸分析补上 `ptrtoint/inttoptr/trunc/zext/or 常量` 链（lifter 的
+  `ptrtoint(gep) → trunc → zext → or` 段地址模型），否则 fortune 整个函数被
+  判为逃逸、什么都做不了。
+
+同时把接口重建的 `eraseDeadNativeFrameSaves` 改为：不算死 load、忽略
+`use_empty()` 的恢复 load、按槽循环到不动点。
+
+**指标**（默认路径，变参恢复打开）：
+
+| 输入 | 函数 | 形参 | 寄存器读 | 写 | verify |
+|---|---:|---:|---:|---:|---|
+| fortune x86_64 | 13 | 16 | **14**（原 31） | 1 | OK |
+| fortune i386 | 30 | 19 | **31**（原 45） | 15 | OK |
+| hexx64 | 6,390 | — | **183,458**（原 196,352） | 14,331 | OK |
+
+回归：ctest 27/28（仅既存 `notdec.register_elimination.core` 失败）；fortune
+x86_64/i386 旧路径 fixture 回归都通过。
+
+**剩余 fortune 读**：4 条 RAX clobber read、若干 FS_OFFSET 段基址读、
+RDI/RDX 的窄 gap read、1 个 thunk；下一步先处理段基址（TLS 基址不是函数
+输入，应该落成模块级 pinned 值而不是入口读）和 RAX 的 call-clobber 位。

@@ -10,6 +10,8 @@
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
+
+#include <cstdlib>
 #include "llvm/IR/CFG.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/Function.h"
@@ -587,6 +589,13 @@ private:
     //   过滤掉，否则接口里凭空多出 RBX/RBP/R12-R15 形参。
     // - 但"一条分支写了 RAX、另一条没写"时，未写路径的入口值会经 exit phi
     //   回流到入口：这些位 MayUseEntry=0 却必须由形参承载（ReturnEntry）。
+    {
+      llvm::APInt &observed = EntryObserved[function][global];
+      if (observed.getBitWidth() != width) {
+        observed = llvm::APInt(width, 0);
+      }
+      observed |= wanted;
+    }
     const SummaryRegisterFact *fact = factFor(function, global);
     if (fact != nullptr) {
       llvm::APInt allowed = normalize(fact->MayUseEntryMask, width);
@@ -952,6 +961,8 @@ private:
           }
         }
         reg.EntryDemanded = normalize(entryMask(&function, unit.Global), width);
+        reg.EntryObserved =
+            normalize(observedMask(&function, unit.Global), width);
         reg.LiveOut = normalize(liveMask(&function, unit.Global), width);
         reg.ReturnEntry = reg.EntryDemanded & reg.MayBeEntry & reg.MayBeDefined;
         reg.BoundaryRead = normalize(boundaryMask(&function, unit.Global), width);
@@ -989,6 +1000,16 @@ private:
       }
     }
     return {};
+  }
+
+  llvm::APInt observedMask(llvm::Function *function,
+                           llvm::GlobalVariable *global) const {
+    auto fnIt = EntryObserved.find(function);
+    if (fnIt == EntryObserved.end()) {
+      return llvm::APInt();
+    }
+    auto regIt = fnIt->second.find(global);
+    return regIt == fnIt->second.end() ? llvm::APInt() : regIt->second;
   }
 
   llvm::APInt entryMask(llvm::Function *function,
@@ -1051,6 +1072,9 @@ private:
       LiveOut;
   std::map<llvm::Function *, std::map<llvm::GlobalVariable *, llvm::APInt>>
       EntryDemanded;
+  // addEntryDemanded 在 MayUseEntry 过滤之前请求过的位。
+  std::map<llvm::Function *, std::map<llvm::GlobalVariable *, llvm::APInt>>
+      EntryObserved;
   std::map<llvm::Function *, std::map<llvm::GlobalVariable *, llvm::APInt>>
       BoundaryRead;
   std::map<llvm::Function *, std::map<llvm::GlobalVariable *, llvm::APInt>>

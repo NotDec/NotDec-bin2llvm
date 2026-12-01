@@ -211,7 +211,8 @@ runNativeLocalRegisterSSA(llvm::Module &module,
       registerGlobals.push_back(global);
     }
     NativeSpillReloadForwardSummary spillForward =
-        forwardNativeSpillReloads(module, abi.StackPointer, registerGlobals);
+        forwardNativeSpillReloads(module, abi.StackPointer, registerGlobals,
+                                  /*forwardCrossBlockSaves=*/true);
     if (options.PrintSummary) {
       printNativeSpillReloadForwardSummary(spillForward, llvm::errs());
     }

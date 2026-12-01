@@ -36,6 +36,11 @@ namespace {
 namespace {
 
 // 计算"alloca 指针 + 常量偏移"的字节偏移；解析不出来返回 false。
+// 整数形态的帧地址（lifter 的 `ptrtoint(gep)` 链）：`add/sub` 常量偏移、
+// `ptrtoint(帧指针)` 都能折回 (frame, offset)。用于穿透 ptrtoint/inttoptr。
+bool integerFrameOffset(llvm::Value *value, const llvm::AllocaInst *alloca,
+                        int64_t &offset);
+
 bool constantAllocaOffset(llvm::Value *pointer, const llvm::AllocaInst *alloca,
                           int64_t &offset) {
   offset = 0;
@@ -70,6 +75,67 @@ bool constantAllocaOffset(llvm::Value *pointer, const llvm::AllocaInst *alloca,
       current = cast->getOperand(0);
       continue;
     }
+    if (auto *toPtr = llvm::dyn_cast<llvm::IntToPtrInst>(current)) {
+      return integerFrameOffset(toPtr->getOperand(0), alloca, offset);
+    }
+    return false;
+  }
+  return false;
+}
+
+bool integerFrameOffset(llvm::Value *value, const llvm::AllocaInst *alloca,
+                        int64_t &offset) {
+  offset = 0;
+  llvm::Value *current = value;
+  for (unsigned depth = 0; depth < 16; ++depth) {
+    if (auto *toInt = llvm::dyn_cast<llvm::PtrToIntInst>(current)) {
+      return constantAllocaOffset(toInt->getPointerOperand(), alloca, offset);
+    }
+    if (auto *zext = llvm::dyn_cast<llvm::ZExtInst>(current)) {
+      int64_t base = 0;
+      if (!integerFrameOffset(zext->getOperand(0), alloca, base)) {
+        return false;
+      }
+      unsigned bits = zext->getOperand(0)->getType()->getIntegerBitWidth();
+      if (bits < 64) {
+        base &= static_cast<int64_t>((1ULL << bits) - 1ULL);
+      }
+      offset = base;
+      return true;
+    }
+    if (auto *trunc = llvm::dyn_cast<llvm::TruncInst>(current)) {
+      int64_t base = 0;
+      if (!integerFrameOffset(trunc->getOperand(0), alloca, base)) {
+        return false;
+      }
+      unsigned bits = trunc->getType()->getIntegerBitWidth();
+      if (bits < 64) {
+        base &= static_cast<int64_t>((1ULL << bits) - 1ULL);
+      }
+      offset = base;
+      return true;
+    }
+    if (auto *bin = llvm::dyn_cast<llvm::BinaryOperator>(current)) {
+      if (bin->getOpcode() == llvm::Instruction::Add ||
+          bin->getOpcode() == llvm::Instruction::Sub ||
+          bin->getOpcode() == llvm::Instruction::Or) {
+        int64_t base = 0;
+        if (integerFrameOffset(bin->getOperand(0), alloca, base)) {
+          if (auto *constant =
+                  llvm::dyn_cast<llvm::ConstantInt>(bin->getOperand(1))) {
+            int64_t delta = static_cast<int64_t>(constant->getSExtValue());
+            if (bin->getOpcode() == llvm::Instruction::Add) {
+              offset = base + delta;
+            } else if (bin->getOpcode() == llvm::Instruction::Sub) {
+              offset = base - delta;
+            } else {
+              offset = base | delta;
+            }
+            return true;
+          }
+        }
+      }
+    }
     return false;
   }
   return false;
@@ -79,6 +145,9 @@ bool constantAllocaOffset(llvm::Value *pointer, const llvm::AllocaInst *alloca,
 // 时，这条 store（和它的入口读）没有任何语义。
 uint64_t eraseDeadNativeFrameSaves(llvm::Module &module) {
   uint64_t erased = 0;
+  bool changed = true;
+  while (changed) {
+    changed = false;
   for (llvm::Function &function : module) {
     if (function.isDeclaration()) {
       continue;
@@ -119,6 +188,58 @@ uint64_t eraseDeadNativeFrameSaves(llvm::Module &module) {
                           cast->users().end());
           continue;
         }
+        if (auto *toInt = llvm::dyn_cast<llvm::PtrToIntInst>(user)) {
+          int64_t offset = 0;
+          if (!constantAllocaOffset(toInt->getPointerOperand(), frame, offset)) {
+            escaped = true;
+            break;
+          }
+          worklist.insert(worklist.end(), toInt->users().begin(),
+                          toInt->users().end());
+          continue;
+        }
+        if (auto *toPtr = llvm::dyn_cast<llvm::IntToPtrInst>(user)) {
+          int64_t offset = 0;
+          if (!constantAllocaOffset(toPtr, frame, offset)) {
+            escaped = true;
+            break;
+          }
+          worklist.insert(worklist.end(), toPtr->users().begin(),
+                          toPtr->users().end());
+          continue;
+        }
+        if (auto *zext = llvm::dyn_cast<llvm::ZExtInst>(user)) {
+          int64_t offset = 0;
+          if (!integerFrameOffset(zext, frame, offset)) {
+            escaped = true;
+            break;
+          }
+          worklist.insert(worklist.end(), zext->users().begin(),
+                          zext->users().end());
+          continue;
+        }
+        if (auto *trunc = llvm::dyn_cast<llvm::TruncInst>(user)) {
+          int64_t offset = 0;
+          if (!integerFrameOffset(trunc, frame, offset)) {
+            escaped = true;
+            break;
+          }
+          worklist.insert(worklist.end(), trunc->users().begin(),
+                          trunc->users().end());
+          continue;
+        }
+        if (auto *bin = llvm::dyn_cast<llvm::BinaryOperator>(user)) {
+          if ((bin->getOpcode() == llvm::Instruction::Add ||
+               bin->getOpcode() == llvm::Instruction::Sub ||
+               bin->getOpcode() == llvm::Instruction::Or) &&
+              llvm::isa<llvm::ConstantInt>(bin->getOperand(1))) {
+            worklist.insert(worklist.end(), bin->users().begin(),
+                            bin->users().end());
+            continue;
+          }
+          escaped = true;
+          break;
+        }
         if (auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(user)) {
           int64_t offset = 0;
           if (!constantAllocaOffset(gep, frame, offset)) {
@@ -130,6 +251,12 @@ uint64_t eraseDeadNativeFrameSaves(llvm::Module &module) {
           continue;
         }
         if (auto *load = llvm::dyn_cast<llvm::LoadInst>(user)) {
+          // 死 load 不算"槽被读过"：接口重建把 callee-saved 的恢复值丢掉后，
+          // 恢复 load 还在但已经没人用；它会把保存 store 连带入口读一起吊住
+          // （fortune 的 RBX/RBP/R12-R15 入口读就是这么来的）。
+          if (load->use_empty()) {
+            continue;
+          }
           int64_t offset = 0;
           if (!constantAllocaOffset(load->getPointerOperand(), frame, offset)) {
             escaped = true;
@@ -180,9 +307,11 @@ uint64_t eraseDeadNativeFrameSaves(llvm::Module &module) {
         if (!read) {
           store->eraseFromParent();
           ++erased;
+          changed = true;
         }
       }
     }
+  }
   }
   return erased;
 }
@@ -890,7 +1019,7 @@ private:
   llvm::Value *assembleRange(
       llvm::IRBuilder<> &builder, llvm::GlobalVariable *global, uint64_t begin,
       unsigned width, llvm::ArrayRef<BitSource> sources, bool readGaps,
-      llvm::Twine name) {
+      llvm::Twine name, const llvm::APInt *gapMask = nullptr) {
     llvm::Type *bitsType = llvm::IntegerType::get(Module.getContext(), width);
     llvm::APInt remaining = llvm::APInt::getAllOnes(width);
     std::vector<std::tuple<llvm::Value *, unsigned, unsigned>> parts;
@@ -935,6 +1064,9 @@ private:
       }
     }
     if (readGaps && !remaining.isZero()) {
+      if (gapMask != nullptr) {
+        remaining &= *gapMask;
+      }
       unsigned cursor = 0;
       while (cursor < width) {
         if (!remaining[cursor]) {
@@ -989,9 +1121,29 @@ private:
                                llvm::IRBuilder<> &builder) {
     std::vector<BitSource> sources =
         paramSources(function, shape, info.Global, builder);
+    // 只给"数据流真的从入口值请求过的位"落 gap read。请求位之外的位没有任何
+    // 观察点（partial write 的保留位、窗口垃圾位），填 0 即可；否则整宽
+    // read-modify-write 会把 448/512 位的死读带进产物（hexx64 的 ZMM 大头）。
+    unsigned fullWidth = Widths[info.Global];
+    llvm::APInt observed;
+    auto fnIt = FactIndex.find(&function);
+    if (fnIt != FactIndex.end()) {
+      auto regIt = fnIt->second.find(unitName(info.Global));
+      if (regIt != fnIt->second.end() && regIt->second != nullptr &&
+          regIt->second->EntryObserved.getBitWidth() == fullWidth) {
+        observed = regIt->second->EntryObserved;
+      }
+    }
+    llvm::APInt gapMask;
+    if (observed.getBitWidth() == fullWidth) {
+      gapMask = observed.lshr(info.BitOffset)
+                    .zextOrTrunc(info.BitWidth);
+    }
     return assembleRange(builder, info.Global, info.BitOffset, info.BitWidth,
                          sources, /*readGaps=*/true,
-                         unitName(info.Global) + ".entry");
+                         unitName(info.Global) + ".entry",
+                         gapMask.getBitWidth() == info.BitWidth ? &gapMask
+                                                                : nullptr);
   }
 
   llvm::Value *registerRead(llvm::IRBuilder<> &builder,

@@ -49,6 +49,10 @@ struct NativeRegisterDemandRegisterFacts {
   llvm::APInt MayUseEntry;
   // 入口处真正被观察到的位（取代旧 MayUseEntry 作为形参宽度依据）。
   llvm::APInt EntryDemanded;
+  // 数据流从入口值请求过的全部位（MayUseEntry 过滤之前）。接口重建用它决定
+  // 哪些"没被任何参数/返回值覆盖"的位需要落寄存器读：未被请求的位一定没人
+  // 观察，直接填 0，不再生成 read-modify-write 的整宽 gap read。
+  llvm::APInt EntryObserved;
   // 函数退出时 caller 还会观察的位。
   llvm::APInt LiveOut;
   // 入口需求里"可能仍是入口值、且被本函数改写过"的位（旧 ReturnEntryMask）。

@@ -33,7 +33,10 @@ struct NativeSpillReloadForwardSummary {
 NativeSpillReloadForwardSummary
 forwardNativeSpillReloads(
     llvm::Module &module, llvm::StringRef stackPointerName,
-    llvm::ArrayRef<llvm::GlobalVariable *> registerGlobals);
+    llvm::ArrayRef<llvm::GlobalVariable *> registerGlobals,
+    // 跨块保存/恢复前向（callee-saved prologue/epilogue）：默认关闭，旧
+    // register-elimination 路径保持原行为；新的 local-register-ssa 打开。
+    bool forwardCrossBlockSaves = false);
 
 void printNativeSpillReloadForwardSummary(
     const NativeSpillReloadForwardSummary &summary, llvm::raw_ostream &os);

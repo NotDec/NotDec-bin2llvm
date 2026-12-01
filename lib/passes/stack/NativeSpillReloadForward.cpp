@@ -8,6 +8,7 @@
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/InstIterator.h"
+#include "llvm/IR/Dominators.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Module.h"
 #include "llvm/Support/raw_ostream.h"
@@ -178,7 +179,7 @@ uint64_t forwardFunction(
     llvm::Function &function, llvm::GlobalVariable *stackPointer,
     llvm::StringRef stackPointerName,
     const llvm::DenseSet<const llvm::GlobalVariable *> &registerGlobals,
-    NativeSpillReloadForwardSummary &summary) {
+    NativeSpillReloadForwardSummary &summary, bool forwardCrossBlockSaves) {
   if (frameObjectEscapes(function)) {
     ++summary.SkippedEscapedFunctions;
     if (std::getenv("NOTDEC_TRACE_SPILL") != nullptr) {
@@ -242,6 +243,82 @@ uint64_t forwardFunction(
       }
     }
   }
+  if (forwardCrossBlockSaves) {
+  // 跨块保存/恢复：callee-saved 的 prologue/epilogue 存的是寄存器入口值，
+  // 恢复 load 却在 exit 块。同一帧槽只有一个 store、且该 store 支配全部
+  // load 时，可以把 load 直接换成 store 的值（SSA 值 / 入口读），保存/恢复
+  // 对就整对消失；否则进入 SSA 后它会被当成真寄存器读（fortune 的 RBX/RBP/
+  // R12-R15 入口读）。
+  {
+    llvm::DominatorTree dominator(function);
+    std::map<FrameSlot, llvm::StoreInst *> singleStore;
+    std::map<FrameSlot, std::vector<llvm::LoadInst *>> slotLoads;
+    for (llvm::BasicBlock &block : function) {
+      for (llvm::Instruction &instruction : block) {
+        if (auto *store = llvm::dyn_cast<llvm::StoreInst>(&instruction)) {
+          if (store->isVolatile() || store->isAtomic()) {
+            continue;
+          }
+          std::optional<FrameSlot> slot =
+              slotOf(analysis, store->getPointerOperand());
+          if (!slot) {
+            continue;
+          }
+          auto [it, inserted] = singleStore.emplace(*slot, store);
+          if (!inserted) {
+            it->second = nullptr; // 多个写：放弃该槽
+          }
+          continue;
+        }
+        if (auto *load = llvm::dyn_cast<llvm::LoadInst>(&instruction)) {
+          if (load->isVolatile() || load->isAtomic()) {
+            continue;
+          }
+          std::optional<FrameSlot> slot =
+              slotOf(analysis, load->getPointerOperand());
+          if (!slot) {
+            continue;
+          }
+          slotLoads[*slot].push_back(load);
+        }
+      }
+    }
+    for (auto &[slot, store] : singleStore) {
+      if (store == nullptr) {
+        continue;
+      }
+      auto loadsIt = slotLoads.find(slot);
+      if (loadsIt == slotLoads.end()) {
+        continue;
+      }
+      llvm::Value *stored = resolveForwarded(store->getValueOperand(), forwarded);
+      bool allDomininated = true;
+      for (llvm::LoadInst *load : loadsIt->second) {
+        if (!dominator.dominates(store, load)) {
+          allDomininated = false;
+          break;
+        }
+      }
+      if (!allDomininated) {
+        continue;
+      }
+      for (llvm::LoadInst *load : loadsIt->second) {
+        if (stored->getType() != load->getType()) {
+          ++summary.SkippedTypeMismatch;
+          continue;
+        }
+        if (std::getenv("NOTDEC_TRACE_SPILL") != nullptr) {
+          llvm::errs() << "SPILL forward-cross-block function="
+                       << function.getName() << " load=" << load->getName()
+                       << "\n";
+        }
+        load->replaceAllUsesWith(stored);
+        load->eraseFromParent();
+        ++summary.Forwards;
+      }
+    }
+  }
+
   for (auto &[load, value] : replacements) {
     value = resolveForwarded(value, forwarded);
     if (value == load || load->getParent() == nullptr) {
@@ -257,6 +334,60 @@ uint64_t forwardFunction(
     load->eraseFromParent();
     ++summary.Forwards;
   }
+  }
+  if (forwardCrossBlockSaves) {
+  // 上面把所有恢复 load 都前向掉之后，保存 store 的槽没有任何读者，store
+  // 本身也死了（函数级 frame 不逃逸已在入口保证）。删掉它，寄存器入口读就
+  // 没有使用者，后续 DCE 能把 `load @RBX` 一起收掉，callee-saved 保存/恢复
+  // 不再进接口。fortune 的 RBX/RBP/R12-R15 入口读就是这一步留下的。
+  {
+    std::map<FrameSlot, llvm::StoreInst *> singleStore;
+    for (llvm::BasicBlock &block : function) {
+      for (llvm::Instruction &instruction : block) {
+        auto *store = llvm::dyn_cast<llvm::StoreInst>(&instruction);
+        if (store == nullptr) {
+          continue;
+        }
+        std::optional<FrameSlot> slot =
+            slotOf(analysis, store->getPointerOperand());
+        if (!slot) {
+          continue;
+        }
+        auto [it, inserted] = singleStore.emplace(*slot, store);
+        if (!inserted) {
+          it->second = nullptr;
+        }
+      }
+    }
+    for (auto &[slot, store] : singleStore) {
+      if (store == nullptr || store->getParent() == nullptr) {
+        continue;
+      }
+      bool hasReader = false;
+      for (llvm::BasicBlock &block : function) {
+        for (llvm::Instruction &instruction : block) {
+          auto *load = llvm::dyn_cast<llvm::LoadInst>(&instruction);
+          if (load == nullptr) {
+            continue;
+          }
+          std::optional<FrameSlot> loadSlot =
+              slotOf(analysis, load->getPointerOperand());
+          if (loadSlot && loadSlot->Base == slot.Base &&
+              loadSlot->Offset == slot.Offset) {
+            hasReader = true;
+            break;
+          }
+        }
+        if (hasReader) {
+          break;
+        }
+      }
+      if (!hasReader) {
+        store->eraseFromParent();
+      }
+    }
+  }
+  }
   return replacements.size();
 }
 
@@ -265,7 +396,8 @@ uint64_t forwardFunction(
 NativeSpillReloadForwardSummary
 forwardNativeSpillReloads(
     llvm::Module &module, llvm::StringRef stackPointerName,
-    llvm::ArrayRef<llvm::GlobalVariable *> registerGlobals) {
+    llvm::ArrayRef<llvm::GlobalVariable *> registerGlobals,
+    bool forwardCrossBlockSaves) {
   NativeSpillReloadForwardSummary summary;
   if (stackPointerName.empty()) {
     return summary;
@@ -283,7 +415,7 @@ forwardNativeSpillReloads(
     }
     ++summary.FunctionsSeen;
     forwardFunction(function, stackPointer, stackPointerName, registerSet,
-                    summary);
+                    summary, forwardCrossBlockSaves);
   }
   return summary;
 }
