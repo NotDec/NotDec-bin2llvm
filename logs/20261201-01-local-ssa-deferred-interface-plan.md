@@ -1118,3 +1118,27 @@ fortune i386 `checks_removed=7`，`GS_OFFSET` 入口读消失。
 地址计算（summary 的 MayUseEntry 在 x64 低 32 位写规则下把入口值判死）。
 下一步：把 call_out 的保留位也按"未被观察则填 0"处理，并修 summary 的
 join（写路径与未写路径汇合时 MayBeEntry 不应丢）。
+
+### 6.19 fortune x64 剩余 7 读的归因（2026-12-01 第十轮）
+
+**4 条 `RAX.clobber_read`（main）**：lifter 把 `movsxd rax, eax`（32 位除法
+idiom 里的符号扩展）建模成了"低 32 位 partial write + 高位从 RAX 读"：IR 里
+是 `or(zext low32, shl(zext clobber_high, 32))`，随后整 64 位被
+`sext i64 → i128` 送进 `srem i128, 100`。`srem` 需要全部 128 位，于是高位
+clobber 读被保留。语义上原始指令的高位是符号扩展，不是 RAX 旧值——这是
+**lifter 的 `movsxd` 还原缺失**，不是 demand 层的精度问题；在寄存器层做任何
+"把高位换成符号扩展"的折叠都不是等价变换（`sext` 的最低位 63 会变）。
+
+**3 条入口读（RDI/RDX/R8）**：partial write 之后、另一条路径仍用入口值
+（地址计算），summary 在 x64 低 32 位写规则下把入口值判死（MayUseEntry=0），
+但 builder 的 SSA 在该路径上确实需要入口值。需要在 summary 的 join 点保留
+`MayBeEntry`（写路径与未写路径汇合时入口值仍可能到达），属于 flow 精度问题。
+
+**结论**：这两类都不是"再加一个 filter 放宽"能 sound 解决的；下一步要么在
+lifter 侧补 `movsxd`/`Int_SEXT` 还原（推荐，见 `docs/MatchingCompiler.md` 的
+idiom 流程），要么在 summary 的 merge 语义上做定点修正。在此之前 fortune
+x86_64 的 7 读（旧路径 0）作为已知差距记录在案，不为了凑数做不 sound 的删读。
+
+**Phase 4 前置条件**：`applyPartialWidthNarrowing`/`WidthPlans`/
+`UseDemandedBitsLayer` 仍被旧 `register-elimination` 路径和 fortune fixture
+使用；要等新路径接管 fixture、指标对齐后才能删，不能先删。
