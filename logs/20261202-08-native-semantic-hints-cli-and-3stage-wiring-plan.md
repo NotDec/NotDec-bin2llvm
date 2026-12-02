@@ -145,4 +145,29 @@
 
 ## 4. 实测与验收记录
 
-（待 Wave 2/3 `dsh` 执行与里程碑验收后补充）
+### 4.1 实施提交
+- **`f163812`**（子工单 8a，副 worktree 线性 rebase 快进合流）：
+  - `include/notdec-bin2llvm/abi/NativeExternalPrototype.h` / `lib/abi/NativeExternalPrototype.cpp`：新增 `CallingConvention`（校验 `sysv`/`cdecl`/`stdcall`/`fastcall`/`win64`）、`ParamSlots`、`NativeCallsiteHint`、`parseNativeExternalPrototypesObject`；
+  - `include/notdec-bin2llvm/core/NativePipelineSpec.{h,cpp}` / `NativePipeline.{h,cpp}`：三阶段全量补齐 `external_prototypes` 路径解析/sha256/manifest/`!notdec.config`；新增顶层 `external_prototypes`、`callsites[]`、`functions[].name` 简写与 `loadNativeSemanticHintsIntoConfig()`；
+  - `tools/notdec-native-llvm.cpp`：修复 `--external-prototypes` 覆盖全部 4 个寄存器 stage；新增 `--semantic-hints <hints.json>` CLI 入口；
+  - `tests/native_pipeline_config_test.cpp`：新增 schema 解析、校验与三阶段传递单测。
+- **`af90ac9`**（子工单 8b）：
+  - 接通 `ExternalPrototypes`、`PinnedSignatures`、`ForcedExternal/InternalAbiFunctions`、`CallsiteHints`、`ParamSlots` 至 `NativeLocalRegisterSSA`、`NativeRegisterDemandAnalysis`（保持纯只读 `IrUnchanged == true`）、`NativeRegisterInterfaceRewrite` 与 `RegisterSignatureSlots`；
+  - `tests/native_register_demand_test.cpp` 与 `tests/native_register_interface_test.cpp` 新增 5 项端到端回归单测（`interr`/`qfree`/`doesNotReturn()`、`PinnedSignatures`、`CallsiteHints` 变参截断与间接调用覆写）。
+
+### 4.2 里程碑实测对比（`e1f7dfa`，LLVM 22 `llvm-as` + `opt -passes=verify` 均通过）
+
+`hexx64.so`（6,187 个函数，从 `/tmp/phase0-base-snap/001-stack-frame-rewrite-after.bc` `--start-stage local-register-ssa` 起跑）：
+
+| 模式 | 总 reads（entry/range） | unknowns / poison | 主要寄存器分布 | verify |
+|---|---:|---:|---|---|
+| 基线（`09d1781`，Wave 0） | 306 (266/40) | 0 / 0 | FS_OFFSET=73, RAX=49, RDX=39, RSP=30, RBX=17, ... | OK |
+| 本轮前基线（`16e749c`） | 177 (127/50) | 0 / 0 | RSP=30, RDX=29, RAX=24, RBX=17, RBP=13, R12=10, R8=9, RCX=9, RSI=10, ... | OK |
+| **纯静态三阶段（`e1f7dfa`，无 hints）** | **86 (62/24)** | **0 / 0** | RSP=14, RDX=11, R8=9, RCX=9, RBX=8, RSI=8, R12=6, RAX=5, RDI=5, R10=3, R9=3, RBP=1, R11=1, R13=1, R15=1, FS_OFFSET=1 | **OK** |
+| **AI/CLI 交互模式（`--semantic-hints`）** | **48 (32/16)** | **0 / 0** | RSP=14, RAX=13, RBX=7, R12=6, RCX=2, RDX=2, RSI=1, R13=1, R15=1, FS_OFFSET=1；**R8/R9/R10/R11/R14/RBP/RDI/ZMM/vararg 全归零** | **OK** |
+
+其中 `--semantic-hints` 仅传入了 6 条 `libida64.so` 私有外部原型（`interr`/`verror`/`qexit` 为 `noreturn`，`qfree`/`clear_tinfo_t`/`cleanup_argloc` 为 `void`）与 4 条根回调 `bool` 返回宽度提示（`FUN_28e570`..`FUN_28e5d0` 返回 `RAX:8`）：
+- 全部 **46 条**由 `@interr` 污染产生的 `clobber_read` 与伪 `RBX`/`RBP` 形参（`FUN_28aba0` 26 条等）彻底归零；
+- 4 个根 `bool` 回调 `FUN_28e570`..`FUN_28e5d0` 全部归零；
+- 声明 `qfree`/`clear_tinfo_t`/`cleanup_argloc` 为 `void` 后，额外暴露出 4 个尾调它们的根 `void` 函数（`FUN_2478f0`/`FUN_2857d0`/`FUN_2aa790`/`FUN_305d90`，合计 12 条 `RAX.clobber_read`），后续可通过同样接口标 `returns: []` 或在 Phase 2 扩展尾调 `void` 门控进一步归零。
+- 墙钟耗时观察：`HEXX_STATIC_WALL=256.83s` / `HEXX_HINTS_WALL=251.74s`（相比基线 113–126s 上升约 130s，主要在 `local-register-ssa` 阶段，怀疑由 `captureCallsiteStackPointerOffsets` 在未简化前对超大函数 `FUN_2b3900` 额外构建一次 `NativeStackAddressAnalysis` 引起，留待后续性能专项优化）。

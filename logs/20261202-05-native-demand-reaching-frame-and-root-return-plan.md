@@ -72,4 +72,21 @@
 
 ## 4. 实测与验收记录
 
-（待 `dsh` 执行与里程碑验收后补充）
+### 4.1 实施提交
+- **`83cf3e7`**：
+  - `lib/passes/register/NativeRegisterDemandAnalysis.cpp`：实现 `collectReachingFrameStores`（含循环回边安全的有界反向 CFG 到达写收集）并接入 `observeFrameLoad` 与 `initializeOutgoingStackArguments`；在 `initializeAbiReturnLive` 增加任意路径 known-void clobber 门控（`exitRegisterHasAnyKnownVoidClobberPath`，对 `MayBeDefined[0:8]==0` 的保留型内部 callee 穿透至 `pre` 值）与根函数 `bool`/8 位返回高位垃圾收窄（判据 A + 判据 B，严格按目标返回寄存器过滤 `ExitNodes`/`CallOut`）；
+  - `tests/native_register_demand_test.cpp`：新增 7 项正/负向回归单测（含循环携带 store、非返回寄存器退出节点防误收窄、保留型内部 void helper 防误判）。
+- **`61fd64a`**（里程碑验证热修）：修复 `valueLowByteDefinitelyZero` 在 `PHINode`/`SelectInst`/`Or` 递归分支中新建空 `visited` 导致循环 PHI 栈溢出的缺陷（改为沿递归路径共享 `visited` + RAII 退出擦除 + 32 层深度上限），并补循环 PHI 回归单测 `testLoopPhiThroughOrExitDoesNotRecurseForever`。
+
+### 4.2 验收结果（合流 `e1f7dfa`）
+- **单测**：`native_register_demand_test` 全部通过（退出 0）。
+- **`fortune` 双架构**（LLVM 22 `llvm-as` + `opt -passes=verify` 通过）：
+  - `fortune x86_64`：`0.72s`，`reads=0`；
+  - `fortune i386`：`0.87s`，`reads=19 → 14`（-5）。
+- **`hexx64` 纯静态里程碑对比**（`16e749c` `/tmp/w3-hexx.bc` → `e1f7dfa` `/tmp/w5-hexx-static.bc`，无外部原型/语义提示，LLVM 22 `llvm-as` + `opt -passes=verify` 通过，`unknowns=0`、`poison=0`）：
+  - 总残留寄存器读：**`177 → 86`（-91，-51.4%）**；
+  - `RAX`：**`24 → 5`（-19，-79.2%）**，`abi_return` sink **`46 → 10`（-36）**；
+  - 根因 R1（`FUN_56eb0` × 4、`FUN_2c6590` × 1 间接调用返回值丢失）：**全部消除（0 reads）**，真实 IR 复核确认间接调用均恢复 `call i64 %fp(...)` 返回值；
+  - 根因 R2（`FUN_286430`/`FUN_2869f0`/`FUN_286fb0`/`FUN_555a0`/`FUN_16c680`/`FUN_647b0`）：**全部恢复 `void` 且 0 reads**；
+  - 根因 R3（`FUN_87210 -> FUN_f1ab0 -> FUN_effc0 -> FUN_e9dc0/FUN_dfd90/FUN_29a670/...` 的 18 条 `RDX` 级联与 `FUN_159290`/`FUN_159470`/`FUN_3239b0`/`FUN_861b0`）：**全部消除（0 reads）**；`FUN_87210`、`FUN_f1ab0` 正确收窄为 `i8` 返回。
+- **已知遗留小项**：`FUN_28e570..28e5d0`（4 条 `RAX.entry.gap_read`）可通过 `--semantic-hints` 的 `functions[].signature` 直接收窄为 `i8` 并清零（见 Plan 08 实测）。

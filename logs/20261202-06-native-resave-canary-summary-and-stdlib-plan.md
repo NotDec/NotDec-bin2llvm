@@ -85,4 +85,21 @@
 
 ## 4. 实测与验收记录
 
-（待 `dsh` 执行与里程碑验收后补充）
+### 4.1 实施提交
+- **`4656798`**（副 worktree `fbf86ca` 线性合流）：
+  - `lib/passes/register/NativeRegisterInterfaceRewrite.cpp`：`isPurePreservedCalleeSavedSaveValue` 扩展为跨槽位多跳保存链（支持 `LoadInst`/`PHINode`/`SelectInst` 与递归栈语义防 DAG 误成环），允许逃逸帧中低偏移局部缓冲区触发 `hasUnknownEscape`/`hasUnknownLoad` 时继续安全删除高位未读、未取址的已证保留 callee-saved 死保存；`appendVarArgTails` 过滤非变参调用者中非形参的未触碰 `entry(@REG)`；
+  - `lib/passes/register/RegisterSummaryLiveness.cpp`：`collectStackAdjustmentSlots` 增加栈槽逃逸检测，并禁止非成对栈顶 `push/pop` 将写入 ABI 输出寄存器后直达 `ret` 的局部槽误判为栈对齐 padding；
+  - `lib/passes/stack/NativeStackCanaryCleanup.cpp`：新增 `eraseOrphanPrologueCanaryStores` 清理无活跃读者且未逃逸的孤儿序言 TLS canary 保存；
+  - `lib/abi/NativeExternalPrototype.cpp`：补充标准 `libstdc++` `_Rb_tree`、`std::exception::~exception`、`nothrow` `new/delete` 内置原型；
+  - 新增 5 项回归单测至 `native_register_{interface,stack,summary}_test.cpp`。
+- **`61fd64a`**（性能热修）：将 `collectStackAdjustmentSlots` 的逃逸检查提升为函数级单遍预扫描（`escapedSlotOffsets` + `lower_bound` 区间查询），消除 6 万行 `FUN_2b3900` 上的 O(N²) 退化。
+- **`e1f7dfa`**（验收暴露的 P0 修复）：补充 `_ZSt29_Rb_tree_insert_and_rebalancebPSt18_Rb_tree_node_baseS0_RS_`（4 参）后暴露出 `FunctionBuilderSsa.cpp` L1475/L1596 对外部声明固定输入槽未豁免 `isCallClobberDerived`（导致前一次 `_M_get_insert_unique_pos` 返回的 `RDX` 在 78 处调用点丢失 `call_in` 并落成 `%RDX.arg.gap_read`）；新增 `isExternalFixedArgumentChannel` 并在两处同步豁免，补回归单测 `testExternalFixedArgumentFromPriorCallRdx`。
+
+### 4.2 验收结果（合流 `e1f7dfa`）
+- **单测**：`native_register_interface_test`、`native_register_stack_test`、`native_register_summary_test`、`native_register_localssa_test` 全部通过（退出 0）。
+- **`hexx64` 纯静态里程碑对比**（`16e749c` → `e1f7dfa`，LLVM 22 `llvm-as` + `opt -passes=verify` 通过）：
+  - callee-saved 残留读（`RBX`/`RBP`/`R12..R15`）：**`51 → 17`（-34，-66.7%）**，`R14=0`、`RBP=1`（仅剩 `FUN_2b3900` 调 `FUN_28aba0`，接入 `interr` 后进一步归 0）；`FUN_1f95f0`（6）、`FUN_2766b0`（6）、`FUN_282830`（4）、`FUN_268730`（3）、`FUN_103a20`（2）、`FUN_319210`（2）全部清零；
+  - `FUN_298950` 恢复正确 2 参签名 `i64 @FUN_298950(i64 %RDI.arg, i64 %RSI.arg)` 且 **0 reads**；
+  - `FS_OFFSET`：**`3 → 1`**（`FUN_2ab820`、`FUN_2e83c0` 清零，仅剩 `FUN_32f150`）；
+  - `FUN_2ce490` 内部变参调用 `FUN_4f650` 的 `RSI`/`RDX` 读全部消除（**0 reads**）；
+  - `FUN_555a0` 正确以 `%ret.RDX` 作为第 3 实参调用 `void @_ZSt29_Rb_tree_insert_and_rebalance...` 且 **0 reads**。

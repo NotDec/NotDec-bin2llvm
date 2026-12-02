@@ -63,4 +63,20 @@
 
 ## 4. 实测与验收记录
 
-（待 Wave 2 `dsh` 执行与里程碑验收后补充）
+### 4.1 实施提交
+- **`ff603d4`**：
+  - `lib/passes/register/NativeLocalRegisterSSA.cpp`：新增 `captureCallsiteStackPointerOffsets`（在 vararg/spill/局部 SSA 删写 `@RSP` 之前对非叶函数固化 `!notdec.callsite_sp_offset`）；
+  - `lib/passes/register/NativeRegisterDemandAnalysis.cpp` & `NativeRegisterInterfaceRewrite.cpp`：`callerFrameOffsetForStackSlot` 优先消费 `!notdec.callsite_sp_offset`；`findStackStoreBefore` 升级为有界（256 块）反向 CFG 到达写搜索；收尾清理 `!notdec.callsite_sp_offset`；
+  - `lib/passes/register/RegisterSignatureSlots.cpp`：`appendInternalStackParams` 按 `StackOffset` 分组合并同偏移重叠栈参读（保留最宽槽）；
+  - `lib/passes/register/NativeRegisterInterfaceRewrite.cpp`：`rewriteStackParamLoads` 对原地修改的入口栈参槽插入入口 `alloca` 初始化并重写全部读写指针；
+  - `tests/native_register_interface_test.cpp`：新增 3 项回归单测并全部通过。
+
+### 4.2 验收结果（合流 `e1f7dfa`）
+- **单测**：`native_register_demand_test`、`native_register_interface_test`、`native_register_localssa_test` 全部通过；`fortune i386` 残余读 **`19 → 14`（-5）**。
+- **`hexx64` 纯静态里程碑对比**（`16e749c` → `e1f7dfa`，LLVM 22 `llvm-as` + `opt -passes=verify` 通过）：
+  - `RSP` 残留读：**`30 → 14`（-16，-53.3%）**；
+  - 真实 IR 抽检确认：
+    - `FUN_f1ab0` 同偏移重叠槽合并为单个 `i32 %"stack+8.arg"`，原地写入改写至 `%"stack+8.local" = alloca i32`，读回值精确保持修改后语义，**0 条 `%RSP.entry`**；
+    - `FUN_6ef10` 成功从非零帧偏移调用者 `FUN_76980` 恢复 `i32 %"stack+8.arg"`，**0 条 `%RSP.entry`**；
+    - `FUN_53c00`、`FUN_54a00`、`FUN_55140`、`FUN_ebef0`、`FUN_135f80`、`FUN_f2220`、`FUN_effc0`、`FUN_13aa80`、`FUN_1ccbc0`、`FUN_2c7500`、`FUN_72fd0`、`FUN_8e220`、`FUN_a6b50`、`FUN_e31a0`、`FUN_f1a00`、`FUN_15b3b0`、`FUN_174c00`、`FUN_206d20` 均彻底消除 `%RSP.entry`；
+    - 剩余 14 条 `RSP` 包含 4 个 GCC `.cold` 拆分块（`FUN_2975a`/`328ec`/`34bd2`/`3b37e`）与 1 个 vararg（`FUN_2ad560`）。
