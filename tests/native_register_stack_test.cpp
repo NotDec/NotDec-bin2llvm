@@ -1,5 +1,9 @@
 #include "RegisterTestHarness.h"
 
+#include "notdec-bin2llvm/passes/stack/NativeStackCanaryCleanup.h"
+
+#include "llvm/IR/ValueHandle.h"
+
 namespace {
 
 bool testPhiIncomingMatchesPredecessors() {
@@ -1578,6 +1582,174 @@ bool testLateStackIntegerAccessReusesDominatedFrameSlot() {
                   "module failed verifier after late stack integer reuse");
 }
 
+struct CanaryXorStoreFixture {
+  llvm::Function *Function = nullptr;
+  llvm::GlobalVariable *Rax = nullptr;
+  llvm::StoreInst *PrologueSave = nullptr;
+  llvm::StoreInst *DiffStore = nullptr;
+};
+
+CanaryXorStoreFixture createCanaryXorStoreFunction(llvm::Module &module,
+                                                   bool readRaxOnSuccess) {
+  llvm::LLVMContext &context = module.getContext();
+  llvm::Type *i8Type = llvm::Type::getInt8Ty(context);
+  llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::GlobalVariable *fsOffset =
+      createRegisterGlobal(module, "FS_OFFSET");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  llvm::GlobalVariable *sf = createRegisterGlobal(module, "SF", i8Type, 0, 1);
+  llvm::GlobalVariable *pf = createRegisterGlobal(module, "PF", i8Type, 0, 1);
+  llvm::GlobalVariable *zf = createRegisterGlobal(module, "ZF", i8Type, 0, 1);
+  auto *sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "canary_scratch_sink");
+
+  auto *failType = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+  llvm::Function *failFunction = llvm::Function::Create(
+      failType, llvm::GlobalValue::ExternalLinkage, "__stack_chk_fail",
+      module);
+  llvm::Function *function = llvm::Function::Create(
+      failType, llvm::GlobalValue::ExternalLinkage,
+      "canary_xor_store_epilogue", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::BasicBlock *check =
+      llvm::BasicBlock::Create(context, "check", function);
+  llvm::BasicBlock *success =
+      llvm::BasicBlock::Create(context, "success", function);
+  llvm::BasicBlock *failBlock =
+      llvm::BasicBlock::Create(context, "fail", function);
+
+  llvm::IRBuilder<> builder(entry);
+  auto *stack = builder.CreateAlloca(
+      llvm::ArrayType::get(i8Type, 64), nullptr, "notdec_stack.native");
+  llvm::Value *slot = builder.CreateInBoundsGEP(
+      i8Type, stack, llvm::ConstantInt::get(i64Type, 24), "saved_canary_ptr");
+  llvm::LoadInst *prologueBase =
+      loadRegister(builder, fsOffset, "FS_OFFSET", "fs_base_save");
+  llvm::Value *prologueAddress = builder.CreateAdd(
+      prologueBase, llvm::ConstantInt::get(i64Type, 40),
+      "tls_canary_save_addr");
+  llvm::Value *prologuePointer = builder.CreateIntToPtr(
+      prologueAddress, llvm::PointerType::get(context, 0),
+      "tls_canary_save_ptr");
+  llvm::Value *prologueCanary = builder.CreateLoad(
+      i64Type, prologuePointer, "tls_canary_save");
+  llvm::StoreInst *prologueSave =
+      builder.CreateStore(prologueCanary, slot);
+  builder.CreateBr(check);
+
+  builder.SetInsertPoint(check);
+  llvm::LoadInst *savedLoad =
+      builder.CreateLoad(i64Type, slot, "saved_canary");
+  storeRegister(builder, rax, savedLoad, "RAX");
+  llvm::LoadInst *tlsBase =
+      loadRegister(builder, fsOffset, "FS_OFFSET", "fs_base");
+  llvm::Value *tlsAddress =
+      builder.CreateAdd(tlsBase, llvm::ConstantInt::get(i64Type, 40),
+                        "tls_canary_addr");
+  llvm::Value *tlsPointer = builder.CreateIntToPtr(
+      tlsAddress, llvm::PointerType::get(context, 0), "tls_canary_ptr");
+  llvm::LoadInst *tlsCanary =
+      builder.CreateLoad(i64Type, tlsPointer, "tls_canary");
+  llvm::Value *diff = builder.CreateXor(savedLoad, tlsCanary, "canary_diff");
+  llvm::StoreInst *diffStore = storeRegister(builder, rax, diff, "RAX");
+
+  llvm::Value *zero64 = llvm::ConstantInt::get(i64Type, 0);
+  llvm::Value *one64 = llvm::ConstantInt::get(i64Type, 1);
+  llvm::Value *signFlag = builder.CreateSExt(
+      builder.CreateICmpSLT(diff, zero64, "sf_compare"), i8Type, "sf_value");
+  storeRegister(builder, sf, signFlag, "SF", 1);
+  llvm::Value *parityFlag = builder.CreateZExt(
+      builder.CreateICmpEQ(builder.CreateAnd(diff, one64, "parity_low"),
+                           zero64, "pf_compare"),
+      i8Type, "pf_value");
+  storeRegister(builder, pf, parityFlag, "PF", 1);
+  llvm::Value *zeroFlag = builder.CreateZExt(
+      builder.CreateICmpEQ(diff, zero64, "zf_compare"), i8Type, "zf_value");
+  storeRegister(builder, zf, zeroFlag, "ZF", 1);
+
+  llvm::Value *same =
+      builder.CreateICmpEQ(savedLoad, tlsCanary, "canary_same");
+  builder.CreateCondBr(same, success, failBlock);
+
+  builder.SetInsertPoint(success);
+  if (readRaxOnSuccess) {
+    llvm::LoadInst *observable =
+        loadRegister(builder, rax, "RAX", "canary_diff_out");
+    builder.CreateStore(observable, sink);
+  }
+  builder.CreateRetVoid();
+
+  builder.SetInsertPoint(failBlock);
+  builder.CreateCall(failType, failFunction, {});
+  builder.CreateUnreachable();
+
+  CanaryXorStoreFixture fixture;
+  fixture.Function = function;
+  fixture.Rax = rax;
+  fixture.PrologueSave = prologueSave;
+  fixture.DiffStore = diffStore;
+  return fixture;
+}
+
+unsigned countInstructionsWithOpcode(const llvm::Function &function,
+                                     unsigned opcode) {
+  unsigned count = 0;
+  for (const llvm::Instruction &inst : llvm::instructions(function)) {
+    if (inst.getOpcode() == opcode) {
+      ++count;
+    }
+  }
+  return count;
+}
+
+bool testStackCanaryXorRegisterStoreIsRemoved() {
+  llvm::LLVMContext context;
+  llvm::Module module("summary-ssa-canary-xor-store-remove", context);
+  attachTestAbi(module);
+  CanaryXorStoreFixture fixture = createCanaryXorStoreFunction(module, false);
+
+  auto summary = notdec::bin2llvm::runNativeStackCanaryCleanup(module);
+  return expect(summary.CanaryChecksRemoved == 1,
+                "canary xor register store check was not removed") &&
+         expect(!hasCallTo(*fixture.Function, "__stack_chk_fail"),
+                "canary xor register store kept the fail call") &&
+         expect(!hasRegisterLoad(*fixture.Function, "FS_OFFSET"),
+                "canary xor register store kept the FS_OFFSET load") &&
+         expect(!hasRegisterStore(*fixture.Function, "RAX"),
+                "canary xor register store kept a RAX write") &&
+         expect(countStoresTo(*fixture.Function, fixture.Rax) == 0,
+                "canary xor register store kept a raw RAX store") &&
+         expect(countInstructionsWithOpcode(*fixture.Function,
+                                            llvm::Instruction::Xor) == 0,
+                "canary xor register store kept the xor") &&
+         verifyOk(module,
+                  "module failed verifier after canary xor store removal");
+}
+
+bool testStackCanaryXorRegisterStoreKeptWhenRead() {
+  llvm::LLVMContext context;
+  llvm::Module module("summary-ssa-canary-xor-store-keep", context);
+  attachTestAbi(module);
+  CanaryXorStoreFixture fixture = createCanaryXorStoreFunction(module, true);
+  llvm::WeakTrackingVH diffStoreHandle(fixture.DiffStore);
+  llvm::WeakTrackingVH prologueSaveHandle(fixture.PrologueSave);
+
+  auto summary = notdec::bin2llvm::runNativeStackCanaryCleanup(module);
+  return expect(summary.CanaryChecksRemoved == 1,
+                "readable canary scratch register check was not removed") &&
+         expect(llvm::dyn_cast_or_null<llvm::StoreInst>(diffStoreHandle) !=
+                    nullptr,
+                "observable canary diff store was incorrectly removed") &&
+         expect(llvm::dyn_cast_or_null<llvm::StoreInst>(prologueSaveHandle) !=
+                    nullptr,
+                "canary prologue save was removed while the slot was still "
+                "read") &&
+         verifyOk(module,
+                  "module failed verifier after kept canary xor store");
+}
+
 bool testStackCanaryCheckIsRemoved() {
   llvm::LLVMContext context;
   llvm::Module module("summary-ssa-stack-canary-remove", context);
@@ -2334,6 +2506,8 @@ int main() {
   ok &= testLateStackCleanupReusesExistingNativeFrameAlloca();
   ok &= testLateStackIntegerAccessReusesDominatedFrameSlot();
   ok &= testStackCanaryCheckIsRemoved();
+  ok &= testStackCanaryXorRegisterStoreIsRemoved();
+  ok &= testStackCanaryXorRegisterStoreKeptWhenRead();
   ok &= testI386GsStackCanaryCheckIsRemoved();
   ok &= testDeadStackCanaryFailThunkIsRemoved();
   ok &= testStackCanaryPrologueSaveIsRemoved();

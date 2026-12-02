@@ -3,6 +3,8 @@
 #include "core/NotDecMetadata.h"
 
 #include "notdec-bin2llvm/abi/NativeAbi.h"
+#include "notdec-bin2llvm/intrinsics/NativeRegisterPartialRead.h"
+#include "notdec-bin2llvm/intrinsics/NativeRegisterPartialWrite.h"
 
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/CFG.h"
@@ -13,6 +15,7 @@
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/Instructions.h"
+#include "llvm/IR/IntrinsicInst.h"
 
 #include <cstdlib>
 #include "llvm/IR/Metadata.h"
@@ -23,6 +26,7 @@
 #include "llvm/Transforms/Utils/Local.h"
 
 #include <algorithm>
+#include <iterator>
 #include <map>
 #include <optional>
 #include <set>
@@ -1219,6 +1223,231 @@ void eraseDeadFlagStoreAndValue(llvm::StoreInst &store) {
   llvm::RecursivelyDeleteTriviallyDeadInstructions(value);
 }
 
+llvm::GlobalVariable *registerGlobalFromPointer(llvm::Value *pointer) {
+  auto *global = llvm::dyn_cast<llvm::GlobalVariable>(
+      pointer->stripPointerCasts());
+  if (global == nullptr || global->getMetadata("notdec.register") == nullptr) {
+    return nullptr;
+  }
+  return global;
+}
+
+bool storeOverwritesRegisterGlobal(const llvm::StoreInst &store,
+                                   const llvm::GlobalVariable &global) {
+  return store.getPointerOperand()->stripPointerCasts() == &global &&
+         store.getValueOperand()->getType() == global.getValueType();
+}
+
+bool instructionReadsRegisterGlobal(const llvm::Instruction &inst,
+                                    const llvm::GlobalVariable &global) {
+  if (auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst)) {
+    if (load->getPointerOperand()->stripPointerCasts() == &global) {
+      return true;
+    }
+    return accessMatchesRegister(load->getMetadata("notdec.register.access"),
+                                 registerName(global));
+  }
+  if (auto *call = llvm::dyn_cast<llvm::CallBase>(&inst)) {
+    if (std::optional<NativeRegisterPartialReadInfo> read =
+            parseNativeRegisterPartialRead(*call)) {
+      return read->Global == &global;
+    }
+  }
+  return false;
+}
+
+bool isIgnorableHelperCall(const llvm::CallBase &call) {
+  if (call.getIntrinsicID() != llvm::Intrinsic::not_intrinsic) {
+    return true;
+  }
+  llvm::Function *callee = call.getCalledFunction();
+  if (callee == nullptr) {
+    return false;
+  }
+  llvm::StringRef name = callee->getName();
+  return name.starts_with("notdec.") || name.starts_with("llvm.") ||
+         name.starts_with("notdec_native_");
+}
+
+bool isFlagRegisterName(llvm::StringRef name) {
+  return name == "SF" || name == "PF" || name == "CF" || name == "OF" ||
+         name == "ZF" || name == "AF";
+}
+
+// The canary diff is written back to a scratch register (usually RAX) purely as
+// a side effect of setting flags.  It is only safe to erase that write when the
+// register is neither read nor passed to an analyzable call on any path that
+// leaves the check block.  Bounded BFS keeps this conservative on unusual CFGs.
+bool registerStoreIsDeadAfterCheck(llvm::StoreInst &store,
+                                   llvm::GlobalVariable &regGlobal,
+                                   llvm::BasicBlock &successBlock) {
+  llvm::BasicBlock *checkBlock = store.getParent();
+  if (checkBlock == nullptr) {
+    return false;
+  }
+
+  for (auto it = std::next(store.getIterator()); it != checkBlock->end();
+       ++it) {
+    llvm::Instruction &inst = *it;
+    if (instructionReadsRegisterGlobal(inst, regGlobal)) {
+      return false;
+    }
+    if (auto *call = llvm::dyn_cast<llvm::CallBase>(&inst)) {
+      if (!isIgnorableHelperCall(*call)) {
+        return false;
+      }
+    }
+    if (auto *laterStore = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+      if (storeOverwritesRegisterGlobal(*laterStore, regGlobal)) {
+        return true;
+      }
+    }
+  }
+
+  constexpr std::size_t MaxBlocks = 32;
+  std::vector<llvm::BasicBlock *> worklist;
+  std::set<llvm::BasicBlock *> visited;
+  worklist.push_back(&successBlock);
+  while (!worklist.empty()) {
+    llvm::BasicBlock *block = worklist.back();
+    worklist.pop_back();
+    if (block == nullptr || !visited.insert(block).second) {
+      continue;
+    }
+    if (visited.size() > MaxBlocks) {
+      return false;
+    }
+
+    bool overwritten = false;
+    for (llvm::Instruction &inst : *block) {
+      if (instructionReadsRegisterGlobal(inst, regGlobal)) {
+        return false;
+      }
+      if (auto *call = llvm::dyn_cast<llvm::CallBase>(&inst)) {
+        if (!isIgnorableHelperCall(*call)) {
+          return false;
+        }
+      }
+      if (auto *laterStore = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+        if (storeOverwritesRegisterGlobal(*laterStore, regGlobal)) {
+          overwritten = true;
+          break;
+        }
+      }
+    }
+    if (overwritten) {
+      continue;
+    }
+
+    llvm::Instruction *terminator = block->getTerminator();
+    if (terminator == nullptr || llvm::isa<llvm::ReturnInst>(terminator)) {
+      continue;
+    }
+    if (auto *branch = llvm::dyn_cast<llvm::BranchInst>(terminator)) {
+      for (llvm::BasicBlock *successor : branch->successors()) {
+        worklist.push_back(successor);
+      }
+      continue;
+    }
+    for (llvm::BasicBlock *successor : llvm::successors(block)) {
+      worklist.push_back(successor);
+    }
+  }
+  return true;
+}
+
+// GCC emits `mov rax, [saved]; xor rax, fs:0x28; store rax, @RAX`.  The first
+// write is dead once the second one is removed, provided nothing reads the
+// register in between.
+llvm::StoreInst *findPrecedingSavedRegisterStore(
+    llvm::StoreInst &target, llvm::GlobalVariable &regGlobal,
+    llvm::LoadInst &savedLoad) {
+  llvm::BasicBlock *block = target.getParent();
+  if (block == nullptr) {
+    return nullptr;
+  }
+
+  llvm::StoreInst *lastRegisterStore = nullptr;
+  for (llvm::Instruction &inst : *block) {
+    if (&inst == &target) {
+      break;
+    }
+    if (instructionReadsRegisterGlobal(inst, regGlobal)) {
+      lastRegisterStore = nullptr;
+      continue;
+    }
+    if (auto *call = llvm::dyn_cast<llvm::CallBase>(&inst)) {
+      if (!isIgnorableHelperCall(*call)) {
+        lastRegisterStore = nullptr;
+        continue;
+      }
+      if (std::optional<NativeRegisterPartialWriteInfo> write =
+              parseNativeRegisterPartialWrite(*call)) {
+        if (write->Global == &regGlobal) {
+          lastRegisterStore = nullptr;
+        }
+      }
+      continue;
+    }
+    if (auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+      if (store->getPointerOperand()->stripPointerCasts() == &regGlobal) {
+        lastRegisterStore = store;
+      }
+    }
+  }
+
+  if (lastRegisterStore == nullptr ||
+      !storeOverwritesRegisterGlobal(*lastRegisterStore, regGlobal) ||
+      lastRegisterStore->getValueOperand() != &savedLoad) {
+    return nullptr;
+  }
+  return lastRegisterStore;
+}
+
+bool valueDerivesOnlyFromDiff(llvm::Value *value, llvm::Value &diff,
+                              llvm::BasicBlock &block,
+                              std::set<llvm::Value *> &visiting) {
+  if (value == &diff || llvm::isa<llvm::Constant>(value)) {
+    return true;
+  }
+  auto *inst = llvm::dyn_cast<llvm::Instruction>(value);
+  if (inst == nullptr || inst->getParent() != &block ||
+      !visiting.insert(inst).second) {
+    return false;
+  }
+  if (auto *intrinsic = llvm::dyn_cast<llvm::IntrinsicInst>(inst)) {
+    return intrinsic->getIntrinsicID() == llvm::Intrinsic::ctpop &&
+           valueDerivesOnlyFromDiff(intrinsic->getArgOperand(0), diff, block,
+                                    visiting);
+  }
+
+  switch (inst->getOpcode()) {
+  case llvm::Instruction::Add:
+  case llvm::Instruction::Sub:
+  case llvm::Instruction::Mul:
+  case llvm::Instruction::And:
+  case llvm::Instruction::Or:
+  case llvm::Instruction::Xor:
+  case llvm::Instruction::Shl:
+  case llvm::Instruction::LShr:
+  case llvm::Instruction::AShr:
+  case llvm::Instruction::ICmp:
+  case llvm::Instruction::Trunc:
+  case llvm::Instruction::ZExt:
+  case llvm::Instruction::SExt:
+  case llvm::Instruction::BitCast:
+    break;
+  default:
+    return false;
+  }
+  for (llvm::Use &operand : inst->operands()) {
+    if (!valueDerivesOnlyFromDiff(operand.get(), diff, block, visiting)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 bool eraseStackCanaryPredecessor(llvm::BranchInst &branch,
                                  llvm::BasicBlock &fail,
                                  llvm::StringRef stackPointerRegister,
@@ -1287,19 +1516,122 @@ bool eraseStackCanaryPredecessor(llvm::BranchInst &branch,
   llvm::Value *oldCondition = branch.getCondition();
   llvm::WeakTrackingVH savedLoadHandle(savedLoad);
   llvm::WeakTrackingVH tlsCanaryLoadHandle(tlsCanaryLoad);
-  eraseSavedCanaryStore(*savedLoad);
+  llvm::WeakTrackingVH savedCanaryStoreHandle(findSavedCanaryStore(*savedLoad));
+  llvm::WeakTrackingVH conditionFlagStoreHandle(condition->FlagStore);
+
+  // The canary compare is often lowered as `xor saved, tls; store diff, @RAX`
+  // and the xor/sub result is then projected into SF/PF/ZF.  Collect the diff
+  // and the side-effect stores that can safely disappear with the check before
+  // touching the CFG.
+  std::vector<llvm::WeakTrackingVH> canaryDiffs;
+  for (llvm::Instruction &inst : *checkBlock) {
+    auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(&inst);
+    if (binary == nullptr ||
+        (binary->getOpcode() != llvm::Instruction::Xor &&
+         binary->getOpcode() != llvm::Instruction::Sub)) {
+      continue;
+    }
+    llvm::Value *lhs = binary->getOperand(0);
+    llvm::Value *rhs = binary->getOperand(1);
+    if ((lhs == savedLoad && rhs == tlsCanaryLoad) ||
+        (lhs == tlsCanaryLoad && rhs == savedLoad)) {
+      canaryDiffs.emplace_back(binary);
+    }
+  }
+
+  std::vector<llvm::WeakTrackingVH> registerStoresToErase;
+  std::vector<llvm::WeakTrackingVH> flagStoresToErase;
+  for (llvm::WeakTrackingVH &diffHandle : canaryDiffs) {
+    auto *diff = llvm::dyn_cast_or_null<llvm::BinaryOperator>(diffHandle);
+    if (diff == nullptr) {
+      continue;
+    }
+
+    for (llvm::User *user : diff->users()) {
+      auto *store = llvm::dyn_cast<llvm::StoreInst>(user);
+      if (store == nullptr || store->getParent() != checkBlock ||
+          store->getValueOperand() != diff) {
+        continue;
+      }
+      llvm::GlobalVariable *registerGlobal =
+          registerGlobalFromPointer(store->getPointerOperand());
+      if (registerGlobal == nullptr ||
+          !registerStoreIsDeadAfterCheck(*store, *registerGlobal, *success)) {
+        continue;
+      }
+      if (llvm::StoreInst *previous = findPrecedingSavedRegisterStore(
+              *store, *registerGlobal, *savedLoad)) {
+        registerStoresToErase.emplace_back(previous);
+      }
+      registerStoresToErase.emplace_back(store);
+    }
+
+    for (llvm::Instruction &inst : *checkBlock) {
+      auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst);
+      if (store == nullptr) {
+        continue;
+      }
+      llvm::GlobalVariable *registerGlobal =
+          registerGlobalFromPointer(store->getPointerOperand());
+      if (registerGlobal == nullptr ||
+          !isFlagRegisterName(registerName(*registerGlobal))) {
+        continue;
+      }
+      std::set<llvm::Value *> visiting;
+      if (!valueDerivesOnlyFromDiff(store->getValueOperand(), *diff,
+                                    *checkBlock, visiting)) {
+        continue;
+      }
+      if (!registerStoreIsDeadAfterCheck(*store, *registerGlobal, *success)) {
+        continue;
+      }
+      flagStoresToErase.emplace_back(store);
+    }
+  }
+
   fail.removePredecessor(checkBlock);
   llvm::IRBuilder<> builder(&branch);
   builder.CreateBr(success);
   branch.eraseFromParent();
 
   llvm::RecursivelyDeleteTriviallyDeadInstructions(oldCondition);
-  if (condition->FlagStore != nullptr) {
-    eraseDeadFlagStoreAndValue(*condition->FlagStore);
+  if (auto *flagStore =
+          llvm::dyn_cast_or_null<llvm::StoreInst>(conditionFlagStoreHandle)) {
+    eraseDeadFlagStoreAndValue(*flagStore);
   }
-  if (auto *remainingSavedLoad =
-          llvm::dyn_cast_or_null<llvm::LoadInst>(savedLoadHandle)) {
-    eraseDeadLoadAndPointer(*remainingSavedLoad);
+  for (llvm::WeakTrackingVH &handle : registerStoresToErase) {
+    if (auto *store = llvm::dyn_cast_or_null<llvm::StoreInst>(handle)) {
+      store->eraseFromParent();
+    }
+  }
+  for (llvm::WeakTrackingVH &handle : flagStoresToErase) {
+    if (auto *store = llvm::dyn_cast_or_null<llvm::StoreInst>(handle)) {
+      eraseDeadFlagStoreAndValue(*store);
+    }
+  }
+  for (llvm::WeakTrackingVH &handle : canaryDiffs) {
+    if (auto *diff = llvm::dyn_cast_or_null<llvm::BinaryOperator>(handle)) {
+      llvm::RecursivelyDeleteTriviallyDeadInstructions(diff);
+    }
+  }
+
+  // Only drop the prologue save when the epilogue load really became dead.
+  // Otherwise a non-canary user still reads the stack slot and removing the
+  // store would turn it into a read of uninitialized stack memory.
+  auto *remainingSavedLoad =
+      llvm::dyn_cast_or_null<llvm::LoadInst>(savedLoadHandle);
+  if (remainingSavedLoad != nullptr) {
+    if (remainingSavedLoad->use_empty()) {
+      eraseSavedCanaryStore(*remainingSavedLoad);
+      eraseDeadLoadAndPointer(*remainingSavedLoad);
+    }
+  } else if (auto *savedStore = llvm::dyn_cast_or_null<llvm::StoreInst>(
+                 savedCanaryStoreHandle)) {
+    llvm::Value *storedValue = savedStore->getValueOperand();
+    savedStore->eraseFromParent();
+    if (auto *storedLoad = llvm::dyn_cast<llvm::LoadInst>(storedValue)) {
+      eraseDeadLoadAndPointer(*storedLoad);
+    }
   }
   if (auto *remainingTlsCanaryLoad =
           llvm::dyn_cast_or_null<llvm::LoadInst>(tlsCanaryLoadHandle)) {
