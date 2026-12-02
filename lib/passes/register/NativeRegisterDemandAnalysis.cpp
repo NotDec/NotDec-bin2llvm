@@ -1561,11 +1561,25 @@ private:
 
   // 低 8 位是否可以证明恒为零（用于判断 Or/And 的另一个操作数是否可能
   // 影响低字节）。只在能证明时返回 true，保守情形返回 false。
+  // visited 沿当前递归路径共享：插入失败即回边（循环 PHI / 自引用 select /
+  // or），按不可证明返回 false；返回前必须 erase，让兄弟分支各自独立判断，
+  // 避免同一个值在两条分支上出现时被误当成回边。depth 再给一条硬上限，
+  // 防止病态表达式图把栈打爆。
   bool valueLowByteDefinitelyZero(llvm::Value *value,
-                                  std::set<const llvm::Value *> &visited) {
-    if (value == nullptr || !visited.insert(value).second) {
+                                  std::set<const llvm::Value *> &visited,
+                                  unsigned depth = 0) {
+    if (value == nullptr || depth > 32) {
       return false;
     }
+    if (!visited.insert(value).second) {
+      // 环路回边：没有能证明成立的基础情形，保守返回 false。
+      return false;
+    }
+    struct EraseOnReturn {
+      std::set<const llvm::Value *> &Visited;
+      const llvm::Value *Key;
+      ~EraseOnReturn() { Visited.erase(Key); }
+    } eraseOnReturn{visited, value};
     if (auto *constant = llvm::dyn_cast<llvm::ConstantInt>(value)) {
       const llvm::APInt &bits = constant->getValue();
       if (bits.getBitWidth() <= 8) {
@@ -1579,26 +1593,25 @@ private:
         return false;
       }
       for (llvm::Value *incoming : phi->incoming_values()) {
-        std::set<const llvm::Value *> incomingVisited;
-        if (!valueLowByteDefinitelyZero(incoming, incomingVisited)) {
+        if (!valueLowByteDefinitelyZero(incoming, visited, depth + 1)) {
           return false;
         }
       }
       return true;
     }
     if (auto *select = llvm::dyn_cast<llvm::SelectInst>(value)) {
-      std::set<const llvm::Value *> trueVisited;
-      std::set<const llvm::Value *> falseVisited;
-      return valueLowByteDefinitelyZero(select->getTrueValue(), trueVisited) &&
-             valueLowByteDefinitelyZero(select->getFalseValue(), falseVisited);
+      return valueLowByteDefinitelyZero(select->getTrueValue(), visited,
+                                        depth + 1) &&
+             valueLowByteDefinitelyZero(select->getFalseValue(), visited,
+                                        depth + 1);
     }
     if (auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(value)) {
       switch (binary->getOpcode()) {
       case llvm::Instruction::Or: {
-        std::set<const llvm::Value *> leftVisited;
-        std::set<const llvm::Value *> rightVisited;
-        return valueLowByteDefinitelyZero(binary->getOperand(0), leftVisited) &&
-               valueLowByteDefinitelyZero(binary->getOperand(1), rightVisited);
+        return valueLowByteDefinitelyZero(binary->getOperand(0), visited,
+                                          depth + 1) &&
+               valueLowByteDefinitelyZero(binary->getOperand(1), visited,
+                                          depth + 1);
       }
       case llvm::Instruction::And: {
         auto *constant =

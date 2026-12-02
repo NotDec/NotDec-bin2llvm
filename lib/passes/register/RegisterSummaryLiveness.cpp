@@ -283,61 +283,59 @@ void Analyzer::collectStackAdjustmentSlots(llvm::Function &function,
         candidates.push_back({*slot, access.Unit->Global, stackTop, size});
       }
     }
+    // 判据 0 的逃逸目标只取决于函数本身，与 candidate 无关。先在
+    // candidates 循环外单遍扫描整个函数，把所有经 ptrtoint / 调用实参 /
+    // 指针 store 值 / 指针 return 值逃逸的栈槽按 Base 分组记录偏移；
+    // candidate 循环里只做一次集合查询。否则大函数（hexx64 的 6 万行
+    // FUN_2b3900）上会对每个 candidate 重扫全函数，退化成 O(N²)。
+    std::map<llvm::Value *, std::set<int64_t>> escapedSlotOffsets;
+    auto recordEscapedValue = [&](llvm::Value *value,
+                                  llvm::Instruction &inst) {
+      std::optional<StackSlotKey> slot = fixedStackSlot(value, inst);
+      if (slot) {
+        escapedSlotOffsets[slot->Base].insert(slot->Offset);
+      }
+    };
+    for (llvm::BasicBlock &block : function) {
+      for (llvm::Instruction &inst : block) {
+        if (auto *toInt = llvm::dyn_cast<llvm::PtrToIntInst>(&inst)) {
+          recordEscapedValue(toInt->getPointerOperand(), *toInt);
+        } else if (auto *call = llvm::dyn_cast<llvm::CallBase>(&inst)) {
+          if (call->getCalledFunction() != nullptr &&
+              call->getCalledFunction()->getName() ==
+                  "notdec.register.native_frame.keep") {
+            continue;
+          }
+          for (llvm::Value *operand : call->args()) {
+            recordEscapedValue(operand, *call);
+          }
+        } else if (auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+          if (store->getValueOperand()->getType()->isPointerTy()) {
+            recordEscapedValue(store->getValueOperand(), *store);
+          }
+        } else if (auto *ret = llvm::dyn_cast<llvm::ReturnInst>(&inst)) {
+          if (ret->getReturnValue() != nullptr &&
+              ret->getReturnValue()->getType()->isPointerTy()) {
+            recordEscapedValue(ret->getReturnValue(), *ret);
+          }
+        }
+      }
+    }
     for (const Candidate &candidate : candidates) {
       if (result.count(candidate.Slot) != 0) {
         continue;
       }
       // 判据 0：栈对齐 padding 槽的地址不能被 ptrtoint、调用参数、退回或
       // 存入内存等非 load/store 通道取址逃逸；否则它可能是真实局部变量
-      // （FUN_298950 的 [rsp+8] 被 lea 后传给 call）。
-      auto slotContainsAddress = [&](const StackSlotKey &slot) {
-        return slot.Base == candidate.Slot.Base &&
-               slot.Offset >= candidate.Slot.Offset &&
-               slot.Offset < candidate.Slot.Offset +
-                                  static_cast<int64_t>(candidate.Size);
-      };
-      auto pointerEscapesCandidate = [&](llvm::Value *value,
-                                         llvm::Instruction &inst) {
-        std::optional<StackSlotKey> slot = fixedStackSlot(value, inst);
-        return slot && slotContainsAddress(*slot);
-      };
+      // （FUN_298950 的 [rsp+8] 被 lea 后传给 call）。只查预收集表：
+      // 逃逸偏移落在 [candidate.Offset, candidate.Offset + Size) 即命中。
       bool escapedSlot = false;
-      for (llvm::BasicBlock &block : function) {
-        for (llvm::Instruction &inst : block) {
-          if (auto *toInt = llvm::dyn_cast<llvm::PtrToIntInst>(&inst)) {
-            escapedSlot =
-                pointerEscapesCandidate(toInt->getPointerOperand(), *toInt);
-          } else if (auto *call = llvm::dyn_cast<llvm::CallBase>(&inst)) {
-            if (call->getCalledFunction() != nullptr &&
-                call->getCalledFunction()->getName() ==
-                    "notdec.register.native_frame.keep") {
-              continue;
-            }
-            for (llvm::Value *operand : call->args()) {
-              if (pointerEscapesCandidate(operand, *call)) {
-                escapedSlot = true;
-                break;
-              }
-            }
-          } else if (auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
-            if (store->getValueOperand()->getType()->isPointerTy()) {
-              escapedSlot = pointerEscapesCandidate(store->getValueOperand(),
-                                                    *store);
-            }
-          } else if (auto *ret = llvm::dyn_cast<llvm::ReturnInst>(&inst)) {
-            if (ret->getReturnValue() != nullptr &&
-                ret->getReturnValue()->getType()->isPointerTy()) {
-              escapedSlot =
-                  pointerEscapesCandidate(ret->getReturnValue(), *ret);
-            }
-          }
-          if (escapedSlot) {
-            break;
-          }
-        }
-        if (escapedSlot) {
-          break;
-        }
+      auto escapedIt = escapedSlotOffsets.find(candidate.Slot.Base);
+      if (escapedIt != escapedSlotOffsets.end()) {
+        int64_t begin = candidate.Slot.Offset;
+        int64_t end = begin + static_cast<int64_t>(candidate.Size);
+        auto first = escapedIt->second.lower_bound(begin);
+        escapedSlot = first != escapedIt->second.end() && *first < end;
       }
       if (escapedSlot) {
         continue;

@@ -2009,6 +2009,78 @@ bool testPinnedSignatureInjectsExactLiveOutAndEntryDemand() {
                         "module failed verifier after pinned signature demand");
 }
 
+// 循环 PHI 互引后经 or 馈入 exit(@RAX)：valueLowByteDefinitelyZero 在
+// PHI / select / or 递归里必须共享同一个 visited（回边返回 false）并受深度
+// 上限约束。旧实现每个递归分支都新建空集合，%p1 -> %p2 -> %p1 永远命不中
+// visited，直接无限递归栈溢出。这里要求分析能正常收敛；环路本身不能证明
+// 低字节恒为零，所以 ABI 返回槽 LiveOut 保持完整。
+bool testLoopPhiThroughOrExitDoesNotRecurseForever() {
+  llvm::LLVMContext context;
+  llvm::Module module("demand-loop-phi-or-exit", context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAbi(module);
+  llvm::Type *i1 = llvm::Type::getInt1Ty(context);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  (void)createRegisterGlobal(module, "RSP");
+  auto *loopCondition = new llvm::GlobalVariable(
+      module, i1, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "loop_phi_condition");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+
+  llvm::Function *root = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "loop_phi_or_exit_root",
+      module);
+  llvm::BasicBlock *entry = llvm::BasicBlock::Create(context, "entry", root);
+  llvm::BasicBlock *loop = llvm::BasicBlock::Create(context, "loop", root);
+  llvm::BasicBlock *done = llvm::BasicBlock::Create(context, "done", root);
+  {
+    llvm::IRBuilder<> builder(entry);
+    builder.CreateBr(loop);
+
+    llvm::IRBuilder<> loopBuilder(loop);
+    llvm::PHINode *p1 = loopBuilder.CreatePHI(i64, 2, "p1");
+    llvm::PHINode *p2 = loopBuilder.CreatePHI(i64, 2, "p2");
+    p1->addIncoming(p2, loop);
+    p1->addIncoming(llvm::ConstantInt::get(i64, 1), entry);
+    p2->addIncoming(p1, loop);
+    p2->addIncoming(llvm::ConstantInt::get(i64, 2), entry);
+    llvm::Value *combined = loopBuilder.CreateOr(p1, p2, "p1.or.p2");
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        loopBuilder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, rax,
+        i64, 64, 0, combined, "RAX.exit");
+    llvm::Value *take = loopBuilder.CreateLoad(i1, loopCondition, "take");
+    loopBuilder.CreateCondBr(take, loop, done);
+
+    llvm::IRBuilder<> doneBuilder(done);
+    doneBuilder.CreateRetVoid();
+  }
+  // 进入 initializeAbiReturnLive 的“根函数可能有返回值”判定路径：
+  // RAX 曾被定义，且入口读为零。
+  overrideRegisterSummaryMasks(*root, "RAX", llvm::APInt(64, 0),
+                               llvm::APInt(64, 0),
+                               llvm::APInt::getAllOnes(64));
+
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  const auto *facts = functionFacts(summary, "loop_phi_or_exit_root");
+  bool ok = expect(facts != nullptr, "loop phi root facts missing");
+  if (facts != nullptr) {
+    const auto *raxFacts = registerFacts(*facts, "RAX");
+    ok &= expect(raxFacts != nullptr, "loop phi root RAX facts missing");
+    ok &= expect(
+        raxFacts != nullptr && maskEquals(raxFacts->LiveOut, 64, ~0ULL),
+        "cyclic PHI through or was misproven low-byte-zero and lost LiveOut");
+  }
+  return ok &&
+         verifyOk(module, "module failed verifier after loop phi or exit root");
+}
+
 } // namespace
 
 int main() {
@@ -2036,5 +2108,6 @@ int main() {
   ok &= testRootNormalReturnIgnoresNonReturnRegisterExit();
   ok &= testRootKnownVoidClobberPathRespectsPreservingHelper();
   ok &= testPinnedSignatureInjectsExactLiveOutAndEntryDemand();
+  ok &= testLoopPhiThroughOrExitDoesNotRecurseForever();
   return ok ? 0 : 1;
 }
