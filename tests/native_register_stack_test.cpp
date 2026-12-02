@@ -2472,6 +2472,144 @@ bool testTwoFramePointerSettersAreNotFolded() {
                   "module failed verifier after two setter frame test");
 }
 
+// fortune FUN_5270 lowers `sub reg, fs:0x28` into three independent TLS canary
+// loads plus a scalar sub.  The CF/OF parts are projected from a separate
+// `icmp ult` and `llvm.ssub.with.overflow`; both must die with the canary check
+// so the saved-load slot and the prologue canary save become dead as well.
+bool testStackCanarySubWithCfOfFlagsIsFullyRemoved() {
+  llvm::LLVMContext context;
+  llvm::Module module("summary-ssa-canary-sub-cf-of", context);
+  attachTestAbi(module);
+
+  llvm::Type *i8Type = llvm::Type::getInt8Ty(context);
+  llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::GlobalVariable *fsOffset =
+      createRegisterGlobal(module, "FS_OFFSET");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  llvm::GlobalVariable *cf = createRegisterGlobal(module, "CF", i8Type, 0, 1);
+  llvm::GlobalVariable *of = createRegisterGlobal(module, "OF", i8Type, 0, 1);
+  llvm::GlobalVariable *sf = createRegisterGlobal(module, "SF", i8Type, 0, 1);
+  llvm::GlobalVariable *pf = createRegisterGlobal(module, "PF", i8Type, 0, 1);
+
+  auto *failType = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+  llvm::Function *failFunction = llvm::Function::Create(
+      failType, llvm::GlobalValue::ExternalLinkage, "__stack_chk_fail",
+      module);
+  llvm::Function *function = llvm::Function::Create(
+      failType, llvm::GlobalValue::ExternalLinkage,
+      "canary_sub_cf_of_epilogue", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::BasicBlock *check =
+      llvm::BasicBlock::Create(context, "check", function);
+  llvm::BasicBlock *success =
+      llvm::BasicBlock::Create(context, "success", function);
+  llvm::BasicBlock *failBlock =
+      llvm::BasicBlock::Create(context, "fail", function);
+
+  llvm::IRBuilder<> builder(entry);
+  auto *stack = builder.CreateAlloca(
+      llvm::ArrayType::get(i8Type, 64), nullptr, "notdec_stack.native");
+  llvm::Value *slot = builder.CreateInBoundsGEP(
+      i8Type, stack, llvm::ConstantInt::get(i64Type, 24), "saved_canary_ptr");
+  llvm::LoadInst *prologueBase =
+      loadRegister(builder, fsOffset, "FS_OFFSET", "fs_base_save");
+  llvm::Value *prologueAddress = builder.CreateAdd(
+      prologueBase, llvm::ConstantInt::get(i64Type, 40),
+      "tls_canary_save_addr");
+  llvm::Value *prologuePointer = builder.CreateIntToPtr(
+      prologueAddress, llvm::PointerType::get(context, 0),
+      "tls_canary_save_ptr");
+  llvm::Value *prologueCanary = builder.CreateLoad(
+      i64Type, prologuePointer, "tls_canary_save");
+  llvm::StoreInst *prologueSave =
+      builder.CreateStore(prologueCanary, slot);
+  builder.CreateBr(check);
+
+  builder.SetInsertPoint(check);
+  llvm::LoadInst *savedLoad =
+      builder.CreateLoad(i64Type, slot, "saved_canary");
+  auto loadTlsCanary = [&](const char *baseName, const char *addressName,
+                           const char *pointerName, const char *canaryName) {
+    llvm::LoadInst *base =
+        loadRegister(builder, fsOffset, "FS_OFFSET", baseName);
+    llvm::Value *address = builder.CreateAdd(
+        base, llvm::ConstantInt::get(i64Type, 40), addressName);
+    llvm::Value *pointer = builder.CreateIntToPtr(
+        address, llvm::PointerType::get(context, 0), pointerName);
+    return builder.CreateLoad(i64Type, pointer, canaryName);
+  };
+  llvm::LoadInst *subCanary = loadTlsCanary(
+      "fs_base_sub", "tls_sub_addr", "tls_sub_ptr", "tls_canary_sub");
+  llvm::LoadInst *cfCanary = loadTlsCanary(
+      "fs_base_cf", "tls_cf_addr", "tls_cf_ptr", "tls_canary_cf");
+  llvm::LoadInst *ofCanary = loadTlsCanary(
+      "fs_base_of", "tls_of_addr", "tls_of_ptr", "tls_canary_of");
+
+  llvm::Value *diff = builder.CreateSub(savedLoad, subCanary, "canary_sub");
+  storeRegister(builder, rax, diff, "RAX");
+
+  llvm::Value *zero64 = llvm::ConstantInt::get(i64Type, 0);
+  llvm::Value *one64 = llvm::ConstantInt::get(i64Type, 1);
+  llvm::Value *signFlag = builder.CreateSExt(
+      builder.CreateICmpSLT(diff, zero64, "sf_compare"), i8Type, "sf_value");
+  storeRegister(builder, sf, signFlag, "SF", 1);
+  llvm::Value *parityFlag = builder.CreateZExt(
+      builder.CreateICmpEQ(builder.CreateAnd(diff, one64, "parity_low"),
+                           zero64, "pf_compare"),
+      i8Type, "pf_value");
+  storeRegister(builder, pf, parityFlag, "PF", 1);
+
+  llvm::Value *carry = builder.CreateICmpULT(savedLoad, cfCanary, "cf_compare");
+  storeRegister(builder, cf, builder.CreateZExt(carry, i8Type, "cf_value"),
+                "CF", 1);
+
+  llvm::Function *overflowDeclaration = llvm::Intrinsic::getOrInsertDeclaration(
+      &module, llvm::Intrinsic::ssub_with_overflow, {i64Type});
+  llvm::CallInst *overflow = builder.CreateCall(
+      overflowDeclaration, {savedLoad, ofCanary}, "of_overflow");
+  llvm::Value *overflowBit =
+      builder.CreateExtractValue(overflow, 1, "of_bit");
+  storeRegister(builder, of,
+                builder.CreateZExt(overflowBit, i8Type, "of_value"), "OF", 1);
+
+  llvm::Value *same =
+      builder.CreateICmpEQ(savedLoad, subCanary, "canary_same");
+  builder.CreateCondBr(same, success, failBlock);
+
+  builder.SetInsertPoint(success);
+  builder.CreateRetVoid();
+
+  builder.SetInsertPoint(failBlock);
+  builder.CreateCall(failType, failFunction, {});
+  builder.CreateUnreachable();
+
+  llvm::WeakTrackingVH prologueSaveHandle(prologueSave);
+
+  auto summary = notdec::bin2llvm::runNativeStackCanaryCleanup(module);
+  return expect(summary.CanaryChecksRemoved == 1,
+                "canary sub CF/OF check was not removed") &&
+         expect(llvm::dyn_cast_or_null<llvm::StoreInst>(prologueSaveHandle) ==
+                    nullptr,
+                "canary sub CF/OF prologue save was kept") &&
+         expect(!hasCallTo(*function, "__stack_chk_fail"),
+                "canary sub CF/OF kept the fail call") &&
+         expect(!hasRegisterLoad(*function, "FS_OFFSET"),
+                "canary sub CF/OF kept an FS_OFFSET load") &&
+         expect(!hasRegisterStore(*function, "RAX"),
+                "canary sub CF/OF kept a RAX write") &&
+         expect(!hasRegisterStore(*function, "CF"),
+                "canary sub CF/OF kept a CF write") &&
+         expect(!hasRegisterStore(*function, "OF"),
+                "canary sub CF/OF kept an OF write") &&
+         expect(!hasRegisterStore(*function, "SF"),
+                "canary sub CF/OF kept an SF write") &&
+         expect(!hasRegisterStore(*function, "PF"),
+                "canary sub CF/OF kept a PF write") &&
+         verifyOk(module,
+                  "module failed verifier after canary sub CF/OF removal");
+}
+
 } // namespace
 
 int main() {
@@ -2531,5 +2669,6 @@ int main() {
   ok &= testFramePointerLoadFoldsAcrossLoop();
   ok &= testFramePointerLoadAfterRestoreIsKept();
   ok &= testTwoFramePointerSettersAreNotFolded();
+  ok &= testStackCanarySubWithCfOfFlagsIsFullyRemoved();
   return ok ? 0 : 1;
 }

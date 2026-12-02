@@ -6,6 +6,7 @@
 #include "notdec-bin2llvm/intrinsics/NativeRegisterPartialRead.h"
 #include "notdec-bin2llvm/intrinsics/NativeRegisterPartialWrite.h"
 
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/CFG.h"
 #include "llvm/IR/Constants.h"
@@ -1404,10 +1405,10 @@ llvm::StoreInst *findPrecedingSavedRegisterStore(
   return lastRegisterStore;
 }
 
-bool valueDerivesOnlyFromDiff(llvm::Value *value, llvm::Value &diff,
-                              llvm::BasicBlock &block,
-                              std::set<llvm::Value *> &visiting) {
-  if (value == &diff || llvm::isa<llvm::Constant>(value)) {
+bool valueDerivesOnlyFromDiff(
+    llvm::Value *value, llvm::SmallPtrSetImpl<llvm::Value *> &roots,
+    llvm::BasicBlock &block, std::set<llvm::Value *> &visiting) {
+  if (roots.contains(value) || llvm::isa<llvm::Constant>(value)) {
     return true;
   }
   auto *inst = llvm::dyn_cast<llvm::Instruction>(value);
@@ -1415,9 +1416,23 @@ bool valueDerivesOnlyFromDiff(llvm::Value *value, llvm::Value &diff,
       !visiting.insert(inst).second) {
     return false;
   }
+  if (auto *extract = llvm::dyn_cast<llvm::ExtractValueInst>(inst)) {
+    // Flag-producing overflow intrinsics return `{ iN, i1 }`; the i1 element
+    // is the only flag projection this cleanup understands.
+    auto *aggregateType = llvm::dyn_cast<llvm::StructType>(
+        extract->getAggregateOperand()->getType());
+    if (aggregateType == nullptr || aggregateType->getNumElements() != 2 ||
+        !aggregateType->getElementType(0)->isIntegerTy(64) ||
+        !aggregateType->getElementType(1)->isIntegerTy(1) ||
+        extract->getNumIndices() != 1 || extract->getIndices()[0] != 1) {
+      return false;
+    }
+    return valueDerivesOnlyFromDiff(extract->getAggregateOperand(), roots,
+                                    block, visiting);
+  }
   if (auto *intrinsic = llvm::dyn_cast<llvm::IntrinsicInst>(inst)) {
     return intrinsic->getIntrinsicID() == llvm::Intrinsic::ctpop &&
-           valueDerivesOnlyFromDiff(intrinsic->getArgOperand(0), diff, block,
+           valueDerivesOnlyFromDiff(intrinsic->getArgOperand(0), roots, block,
                                     visiting);
   }
 
@@ -1441,7 +1456,7 @@ bool valueDerivesOnlyFromDiff(llvm::Value *value, llvm::Value &diff,
     return false;
   }
   for (llvm::Use &operand : inst->operands()) {
-    if (!valueDerivesOnlyFromDiff(operand.get(), diff, block, visiting)) {
+    if (!valueDerivesOnlyFromDiff(operand.get(), roots, block, visiting)) {
       return false;
     }
   }
@@ -1515,27 +1530,66 @@ bool eraseStackCanaryPredecessor(llvm::BranchInst &branch,
   llvm::BasicBlock *checkBlock = branch.getParent();
   llvm::Value *oldCondition = branch.getCondition();
   llvm::WeakTrackingVH savedLoadHandle(savedLoad);
-  llvm::WeakTrackingVH tlsCanaryLoadHandle(tlsCanaryLoad);
   llvm::WeakTrackingVH savedCanaryStoreHandle(findSavedCanaryStore(*savedLoad));
   llvm::WeakTrackingVH conditionFlagStoreHandle(condition->FlagStore);
 
-  // The canary compare is often lowered as `xor saved, tls; store diff, @RAX`
-  // and the xor/sub result is then projected into SF/PF/ZF.  Collect the diff
-  // and the side-effect stores that can safely disappear with the check before
-  // touching the CFG.
-  std::vector<llvm::WeakTrackingVH> canaryDiffs;
+  // `sub reg, fs:0x28` is lifted into several independent TLS canary loads:
+  // the scalar sub feeds SF/PF, an `icmp ult` feeds CF and a
+  // `llvm.*sub.with.overflow` feeds OF.  Collect every TLS canary load in the
+  // check block so all of these projections die together.
+  llvm::SmallPtrSet<llvm::Value *, 8> tlsCanaryLoads;
+  std::vector<llvm::WeakTrackingVH> tlsCanaryLoadHandles;
   for (llvm::Instruction &inst : *checkBlock) {
-    auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(&inst);
-    if (binary == nullptr ||
-        (binary->getOpcode() != llvm::Instruction::Xor &&
-         binary->getOpcode() != llvm::Instruction::Sub)) {
+    auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst);
+    if (load == nullptr || !findTlsCanaryAddress(*load)) {
       continue;
     }
-    llvm::Value *lhs = binary->getOperand(0);
-    llvm::Value *rhs = binary->getOperand(1);
-    if ((lhs == savedLoad && rhs == tlsCanaryLoad) ||
-        (lhs == tlsCanaryLoad && rhs == savedLoad)) {
-      canaryDiffs.emplace_back(binary);
+    tlsCanaryLoads.insert(load);
+    tlsCanaryLoadHandles.emplace_back(load);
+  }
+  if (!tlsCanaryLoads.contains(tlsCanaryLoad)) {
+    tlsCanaryLoads.insert(tlsCanaryLoad);
+    tlsCanaryLoadHandles.emplace_back(tlsCanaryLoad);
+  }
+
+  auto isCanaryDifference = [&](llvm::Value *lhs, llvm::Value *rhs) {
+    return (lhs == savedLoad && tlsCanaryLoads.contains(rhs)) ||
+           (rhs == savedLoad && tlsCanaryLoads.contains(lhs));
+  };
+
+  // The canary compare is often lowered as `xor/sub saved, tls; store diff,
+  // @RAX`.  Its CF/OF projections can come from independent `icmp ult` and
+  // overflow intrinsics, so keep both kinds of roots for the dead-store scan.
+  std::vector<llvm::WeakTrackingVH> canaryDiffs;
+  std::vector<llvm::WeakTrackingVH> canaryFlagRoots;
+  llvm::SmallPtrSet<llvm::Value *, 8> canaryRoots;
+  for (llvm::Instruction &inst : *checkBlock) {
+    if (auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(&inst)) {
+      if ((binary->getOpcode() == llvm::Instruction::Xor ||
+           binary->getOpcode() == llvm::Instruction::Sub) &&
+          isCanaryDifference(binary->getOperand(0), binary->getOperand(1))) {
+        canaryDiffs.emplace_back(binary);
+        canaryRoots.insert(binary);
+      }
+      continue;
+    }
+    if (auto *cmp = llvm::dyn_cast<llvm::ICmpInst>(&inst)) {
+      if (isCanaryDifference(cmp->getOperand(0), cmp->getOperand(1))) {
+        canaryFlagRoots.emplace_back(cmp);
+        canaryRoots.insert(cmp);
+      }
+      continue;
+    }
+    if (auto *intrinsic = llvm::dyn_cast<llvm::IntrinsicInst>(&inst)) {
+      llvm::Intrinsic::ID id = intrinsic->getIntrinsicID();
+      if ((id == llvm::Intrinsic::ssub_with_overflow ||
+           id == llvm::Intrinsic::usub_with_overflow) &&
+          intrinsic->arg_size() == 2 &&
+          isCanaryDifference(intrinsic->getArgOperand(0),
+                             intrinsic->getArgOperand(1))) {
+        canaryFlagRoots.emplace_back(intrinsic);
+        canaryRoots.insert(intrinsic);
+      }
     }
   }
 
@@ -1565,28 +1619,28 @@ bool eraseStackCanaryPredecessor(llvm::BranchInst &branch,
       }
       registerStoresToErase.emplace_back(store);
     }
+  }
 
-    for (llvm::Instruction &inst : *checkBlock) {
-      auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst);
-      if (store == nullptr) {
-        continue;
-      }
-      llvm::GlobalVariable *registerGlobal =
-          registerGlobalFromPointer(store->getPointerOperand());
-      if (registerGlobal == nullptr ||
-          !isFlagRegisterName(registerName(*registerGlobal))) {
-        continue;
-      }
-      std::set<llvm::Value *> visiting;
-      if (!valueDerivesOnlyFromDiff(store->getValueOperand(), *diff,
-                                    *checkBlock, visiting)) {
-        continue;
-      }
-      if (!registerStoreIsDeadAfterCheck(*store, *registerGlobal, *success)) {
-        continue;
-      }
-      flagStoresToErase.emplace_back(store);
+  for (llvm::Instruction &inst : *checkBlock) {
+    auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst);
+    if (store == nullptr) {
+      continue;
     }
+    llvm::GlobalVariable *registerGlobal =
+        registerGlobalFromPointer(store->getPointerOperand());
+    if (registerGlobal == nullptr ||
+        !isFlagRegisterName(registerName(*registerGlobal))) {
+      continue;
+    }
+    std::set<llvm::Value *> visiting;
+    if (!valueDerivesOnlyFromDiff(store->getValueOperand(), canaryRoots,
+                                  *checkBlock, visiting)) {
+      continue;
+    }
+    if (!registerStoreIsDeadAfterCheck(*store, *registerGlobal, *success)) {
+      continue;
+    }
+    flagStoresToErase.emplace_back(store);
   }
 
   fail.removePredecessor(checkBlock);
@@ -1614,6 +1668,11 @@ bool eraseStackCanaryPredecessor(llvm::BranchInst &branch,
       llvm::RecursivelyDeleteTriviallyDeadInstructions(diff);
     }
   }
+  for (llvm::WeakTrackingVH &handle : canaryFlagRoots) {
+    if (auto *root = llvm::dyn_cast_or_null<llvm::Instruction>(handle)) {
+      llvm::RecursivelyDeleteTriviallyDeadInstructions(root);
+    }
+  }
 
   // Only drop the prologue save when the epilogue load really became dead.
   // Otherwise a non-canary user still reads the stack slot and removing the
@@ -1633,9 +1692,10 @@ bool eraseStackCanaryPredecessor(llvm::BranchInst &branch,
       eraseDeadLoadAndPointer(*storedLoad);
     }
   }
-  if (auto *remainingTlsCanaryLoad =
-          llvm::dyn_cast_or_null<llvm::LoadInst>(tlsCanaryLoadHandle)) {
-    eraseDeadLoadAndPointer(*remainingTlsCanaryLoad);
+  for (llvm::WeakTrackingVH &handle : tlsCanaryLoadHandles) {
+    if (auto *tlsLoad = llvm::dyn_cast_or_null<llvm::LoadInst>(handle)) {
+      eraseDeadLoadAndPointer(*tlsLoad);
+    }
   }
 
   size_t blockCountBefore = function->size();
