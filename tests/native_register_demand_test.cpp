@@ -135,6 +135,91 @@ bool testCrossFunctionDemand() {
   return ok && verifyOk(module, "module failed verifier after cross function demand");
 }
 
+// Add/Sub/Mul 的低位进位会决定结果的高位：即使上层只观察
+// `(ret + 4095) & -4096` 的 bit 12..63，操作数 bit 0..11 的进位也必须被
+// 传播，否则 callee 的 LiveOut 只剩高 52 位，返回槽会被误判为中段读。
+bool testAddSubMulPropagatesCarryDemandedBits() {
+  llvm::LLVMContext context;
+  llvm::Module module("demand-add-sub-mul-carry", context);
+  attachTestAbi(module);
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  auto *sink = new llvm::GlobalVariable(
+      module, llvm::Type::getInt64Ty(context), false,
+      llvm::GlobalValue::ExternalLinkage, nullptr, "carry_sink");
+  auto *i64 = llvm::Type::getInt64Ty(context);
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+
+  auto buildPair = [&](llvm::StringRef name,
+                       llvm::Instruction::BinaryOps opcode) {
+    llvm::Function *callee = llvm::Function::Create(
+        voidType, llvm::GlobalValue::InternalLinkage,
+        (name + "_callee").str(), module);
+    llvm::IRBuilder<> calleeBuilder(
+        llvm::BasicBlock::Create(context, "entry", callee));
+    storeRegister(calleeBuilder, rax,
+                  llvm::ConstantInt::get(i64, 0x12345000), "RAX");
+    calleeBuilder.CreateRetVoid();
+
+    llvm::Function *caller = llvm::Function::Create(
+        voidType, llvm::GlobalValue::InternalLinkage,
+        (name + "_caller").str(), module);
+    llvm::IRBuilder<> callerBuilder(
+        llvm::BasicBlock::Create(context, "entry", caller));
+    callerBuilder.CreateCall(callee);
+    llvm::Value *returned = loadRegister(callerBuilder, rax, "RAX", "returned");
+    llvm::Value *sum = callerBuilder.CreateBinOp(
+        opcode, returned, llvm::ConstantInt::get(i64, 4095), "sum");
+    llvm::Value *aligned = callerBuilder.CreateAnd(
+        sum, llvm::ConstantInt::get(i64, -4096LL), "page.aligned");
+    callerBuilder.CreateStore(aligned, sink);
+    callerBuilder.CreateRetVoid();
+
+    // caller 自己也要有调用者：否则顶层函数的 ABI 返回槽会把 RAX 全宽当成
+    // live-out，掩盖 Add/Sub/Mul 进位传播本身的效果。
+    llvm::Function *root = llvm::Function::Create(
+        voidType, llvm::GlobalValue::InternalLinkage,
+        (name + "_root").str(), module);
+    llvm::Function *rootTail = llvm::Function::Create(
+        voidType, llvm::GlobalValue::ExternalLinkage,
+        (name + "_root_tail").str(), module);
+    llvm::IRBuilder<> rootBuilder(
+        llvm::BasicBlock::Create(context, "entry", root));
+    rootBuilder.CreateCall(caller);
+    // 顶层函数的 ABI 返回槽会把 RAX 全宽标成 live-out。最后一条调用是外部
+    // 函数，出口 RAX 状态挂在它上面，不会沿着 caller 的 call_out 反向污染
+    // callee 的 LiveOut。
+    rootBuilder.CreateCall(rootTail);
+    rootBuilder.CreateRetVoid();
+  };
+
+  buildPair("add_carry", llvm::Instruction::Add);
+  buildPair("sub_carry", llvm::Instruction::Sub);
+  buildPair("mul_carry", llvm::Instruction::Mul);
+
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+
+  bool ok = true;
+  for (llvm::StringRef name : {"add_carry", "sub_carry", "mul_carry"}) {
+    const auto *facts =
+        functionFacts(summary, (name + "_callee").str());
+    ok &= expect(facts != nullptr, "carry operation callee facts missing");
+    const auto *raxFacts =
+        facts == nullptr ? nullptr : registerFacts(*facts, "RAX");
+    ok &= expect(raxFacts != nullptr, "carry operation RAX facts missing");
+    ok &= expect(raxFacts != nullptr &&
+                     maskEquals(raxFacts->LiveOut, 64, ~0ULL),
+                 "Add/Sub/Mul did not propagate low carry bits to LiveOut");
+  }
+  return ok &&
+         verifyOk(module, "module failed verifier after carry propagation");
+}
+
 // 死读：入口被读但结果没有任何可观察 sink ⇒ EntryDemanded = 0。
 bool testDeadEntryReadIsNotDemanded() {
   llvm::LLVMContext context;
@@ -395,6 +480,7 @@ bool testPtrToIntDerivedFrameEscape() {
 int main() {
   bool ok = true;
   ok &= testCrossFunctionDemand();
+  ok &= testAddSubMulPropagatesCarryDemandedBits();
   ok &= testDeadEntryReadIsNotDemanded();
   ok &= testExternalCallBoundaryRead();
   ok &= testNonEscapingFrameUseClosure();

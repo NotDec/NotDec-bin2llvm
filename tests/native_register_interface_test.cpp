@@ -1299,6 +1299,366 @@ bool testIndirectTailCallInheritsReturnSlots() {
                         "module failed verifier after indirect tail call");
 }
 
+
+// `(%ret + 4095) & -4096` 的页对齐：Add 必须把低 12 位进位也当成返回值的
+// 被观察位，否则 callee 的 RAX 返回槽只剩高位，被中段返回槽规则丢弃，
+// 调用点退回 RAX.clobber_read。
+bool testAlignedReturnValueNotDroppedByAddCarry() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-aligned-return-add-carry", context);
+  attachTestAbi(module);
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  auto *sink = new llvm::GlobalVariable(
+      module, llvm::Type::getInt64Ty(context), false,
+      llvm::GlobalValue::ExternalLinkage, nullptr, "aligned_sink");
+  auto *i64 = llvm::Type::getInt64Ty(context);
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+
+  llvm::Function *callee = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "aligned_callee", module);
+  llvm::IRBuilder<> calleeBuilder(
+      llvm::BasicBlock::Create(context, "entry", callee));
+  storeRegister(calleeBuilder, rax,
+                llvm::ConstantInt::get(i64, 0x12345000), "RAX");
+  calleeBuilder.CreateRetVoid();
+
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "aligned_caller", module);
+  llvm::IRBuilder<> callerBuilder(
+      llvm::BasicBlock::Create(context, "entry", caller));
+  llvm::CallInst *originalCall = callerBuilder.CreateCall(callee);
+  llvm::Value *returned = loadRegister(callerBuilder, rax, "RAX", "returned");
+  llvm::Value *sum = callerBuilder.CreateAdd(
+      returned, llvm::ConstantInt::get(i64, 4095), "page.offset");
+  llvm::Value *aligned = callerBuilder.CreateAnd(
+      sum, llvm::ConstantInt::get(i64, -4096LL), "page.aligned");
+  callerBuilder.CreateStore(aligned, sink);
+  callerBuilder.CreateRetVoid();
+  (void)originalCall;
+
+  // 给 caller 一个调用者，避免顶层 ABI 返回槽把 callee 的 RAX 全宽标成
+  // live-out；这样 LiveOut 只由页对齐的 Add 掩码驱动。
+  llvm::Function *root = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "aligned_root", module);
+  llvm::Function *rootTail = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "aligned_root_tail",
+      module);
+  llvm::IRBuilder<> rootBuilder(
+      llvm::BasicBlock::Create(context, "entry", root));
+  rootBuilder.CreateCall(caller);
+  rootBuilder.CreateCall(rootTail);
+  rootBuilder.CreateRetVoid();
+
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  bool ok = summary.RemainingBoundaryNodes == 0;
+  callee = module.getFunction("aligned_callee");
+  caller = module.getFunction("aligned_caller");
+  ok &= expect(callee != nullptr && caller != nullptr,
+               "aligned return callee/caller is missing");
+  if (callee == nullptr || caller == nullptr) {
+    return false;
+  }
+  ok &= expect(callee->getReturnType()->isIntegerTy(64),
+               "aligned callee did not recover its i64 RAX return");
+  const llvm::CallBase *typedCall = nullptr;
+  for (const llvm::Instruction &inst : llvm::instructions(*caller)) {
+    if (const auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+        call != nullptr && call->getCalledFunction() == callee) {
+      typedCall = call;
+    }
+    ok &= expect(!instructionTouchesRegister(inst, rax),
+                 "aligned return kept an RAX register read/write");
+  }
+  ok &= expect(typedCall != nullptr, "aligned callee call disappeared");
+  ok &= expect(typedCall != nullptr &&
+                   typedCall->getFunctionType()->getReturnType()
+                       ->isIntegerTy(64),
+               "aligned call did not use the recovered i64 return");
+  return ok &&
+         verifyOk(module, "module failed verifier after aligned return carry");
+}
+
+// 调用者只观察返回值的高位（`and %ret, 0xFF00`）：只要 callee 的
+// MayBeDefined 覆盖 bit 0，返回槽就不能被当成中段读丢弃，也不能退回 i64，
+// 而应恢复成自然宽度 i16。
+bool testHighBitReturnMaskKeepsReturnSlot() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-high-bit-return-mask", context);
+  attachTestAbi(module);
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  auto *i64 = llvm::Type::getInt64Ty(context);
+  auto *sink = new llvm::GlobalVariable(
+      module, i64, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "high_return_sink");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+
+  llvm::Function *callee = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "high_return_callee",
+      module);
+  llvm::IRBuilder<> calleeBuilder(
+      llvm::BasicBlock::Create(context, "entry", callee));
+  storeRegister(calleeBuilder, rax, llvm::ConstantInt::get(i64, 0xABCD),
+                "RAX");
+  calleeBuilder.CreateRetVoid();
+
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "high_return_caller",
+      module);
+  llvm::IRBuilder<> callerBuilder(
+      llvm::BasicBlock::Create(context, "entry", caller));
+  callerBuilder.CreateCall(callee);
+  llvm::Value *returned =
+      loadRegister(callerBuilder, rax, "RAX", "returned");
+  llvm::Value *highBits = callerBuilder.CreateAnd(
+      returned, llvm::ConstantInt::get(i64, 0xFF00), "return.bits8_15");
+  callerBuilder.CreateStore(highBits, sink);
+  callerBuilder.CreateRetVoid();
+
+  // 同上：caller 不能是顶层 ABI 根，否则返回槽会被整宽 ABI live-out 撑满。
+  llvm::Function *root = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "high_return_root",
+      module);
+  llvm::Function *rootTail = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "high_return_root_tail",
+      module);
+  llvm::IRBuilder<> rootBuilder(
+      llvm::BasicBlock::Create(context, "entry", root));
+  rootBuilder.CreateCall(caller);
+  rootBuilder.CreateCall(rootTail);
+  rootBuilder.CreateRetVoid();
+
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  bool ok = summary.RemainingBoundaryNodes == 0;
+  callee = module.getFunction("high_return_callee");
+  caller = module.getFunction("high_return_caller");
+  ok &= expect(callee != nullptr && caller != nullptr,
+               "high return callee/caller is missing");
+  if (callee == nullptr || caller == nullptr) {
+    return false;
+  }
+  ok &= expect(callee->getReturnType()->isIntegerTy(16),
+               "high-bit return mask did not recover the natural i16 return");
+  for (const llvm::Instruction &inst : llvm::instructions(*caller)) {
+    ok &= expect(!instructionTouchesRegister(inst, rax),
+                 "high-bit return kept an RAX register read/write");
+  }
+  return ok &&
+         verifyOk(module, "module failed verifier after high-bit return mask");
+}
+
+// 稀疏被观察位（`and %edx, 1` / `and %edx, 8` -> mask 0x09）不能把 RDX 形参
+// 退回整寄存器 i64。调用点只写 32 位 EDX（x64 零扩展），形参必须 <= 32 位，
+// 才能被 Phase 1 的 call_in 完整覆盖，不生成 RDX.arg.gap_read。
+bool testSparseDemandedMaskDoesNotWidenToI64() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-sparse-demanded-mask", context);
+  attachTestAbiWithInputs(module, {"RDX"});
+  llvm::GlobalVariable *rdx = createRegisterGlobal(module, "RDX");
+  auto *i32 = llvm::Type::getInt32Ty(context);
+  auto *sink = new llvm::GlobalVariable(
+      module, i32, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "sparse_branch_sink");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+
+  llvm::Function *partialRead32 =
+      notdec::bin2llvm::getOrInsertNativeRegisterPartialRead(
+          module, rdx->getType(), i32, 64, 32);
+  llvm::Function *partialWrite32 =
+      notdec::bin2llvm::getOrInsertNativeRegisterPartialWrite(
+          module, rdx->getType(), i32, 64, 32);
+
+  llvm::Function *callee = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "sparse_callee", module);
+  llvm::BasicBlock *calleeEntry =
+      llvm::BasicBlock::Create(context, "entry", callee);
+  llvm::BasicBlock *calleeTaken =
+      llvm::BasicBlock::Create(context, "taken", callee);
+  llvm::BasicBlock *calleeZero =
+      llvm::BasicBlock::Create(context, "zero", callee);
+  llvm::IRBuilder<> calleeBuilder(calleeEntry);
+  llvm::Value *entry = calleeBuilder.CreateCall(
+      partialRead32, {rdx, llvm::ConstantInt::get(llvm::Type::getInt64Ty(context), 0)},
+      "entry.edx");
+  llvm::Value *bit0 = calleeBuilder.CreateAnd(entry, 1, "edx.bit0");
+  llvm::Value *bit3 = calleeBuilder.CreateAnd(entry, 8, "edx.bit3");
+  llvm::Value *test0 = calleeBuilder.CreateICmpNE(
+      bit0, llvm::ConstantInt::get(i32, 0), "test.bit0");
+  llvm::Value *test3 = calleeBuilder.CreateICmpNE(
+      bit3, llvm::ConstantInt::get(i32, 0), "test.bit3");
+  llvm::Value *condition = calleeBuilder.CreateOr(test0, test3, "sparse.any");
+  calleeBuilder.CreateCondBr(condition, calleeTaken, calleeZero);
+  llvm::IRBuilder<> takenBuilder(calleeTaken);
+  takenBuilder.CreateStore(llvm::ConstantInt::get(i32, 1), sink);
+  takenBuilder.CreateRetVoid();
+  llvm::IRBuilder<> zeroBuilder(calleeZero);
+  zeroBuilder.CreateStore(llvm::ConstantInt::get(i32, 0), sink);
+  zeroBuilder.CreateRetVoid();
+
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "sparse_caller", module);
+  llvm::IRBuilder<> callerBuilder(
+      llvm::BasicBlock::Create(context, "entry", caller));
+  // x86-64 写 EDX 会零扩展清掉 RDX 高 32 位；这里只发 32 位 call_in 证据。
+  callerBuilder.CreateCall(partialWrite32,
+                          {rdx, llvm::ConstantInt::get(i32, 9),
+                           llvm::ConstantInt::get(llvm::Type::getInt64Ty(context), 0)});
+  callerBuilder.CreateCall(callee);
+  callerBuilder.CreateRetVoid();
+
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  bool ok = summary.RemainingBoundaryNodes == 0;
+  callee = module.getFunction("sparse_callee");
+  caller = module.getFunction("sparse_caller");
+  ok &= expect(callee != nullptr && caller != nullptr,
+               "sparse demand callee/caller is missing");
+  if (callee == nullptr || caller == nullptr) {
+    return false;
+  }
+  ok &= expect(callee->arg_size() == 1,
+               "sparse RDX entry did not become exactly one parameter");
+  if (callee->arg_size() == 1) {
+    llvm::Type *type = callee->getArg(0)->getType();
+    ok &= expect(type->isIntegerTy() && type->getIntegerBitWidth() <= 32,
+                 "sparse RDX parameter widened beyond i32 (likely i64)");
+  }
+  ok &= expect(!hasRegisterLoad(*callee, "RDX"),
+               "sparse RDX parameter degraded to a register read");
+  ok &= expect(!hasRegisterLoad(*caller, "RDX"),
+               "sparse callsite degraded to an RDX register read");
+  for (const llvm::Instruction &inst : llvm::instructions(*caller)) {
+    const auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+    if (call == nullptr) {
+      continue;
+    }
+    if (std::optional<notdec::bin2llvm::NativeRegisterPartialReadInfo> partial =
+            notdec::bin2llvm::parseNativeRegisterPartialRead(*call)) {
+      ok &= expect(partial->Global != rdx,
+                   "sparse callsite emitted RDX.arg.gap_read");
+    }
+    ok &= expect(!call->getName().contains("RDX.arg.gap_read"),
+                 "sparse callsite emitted a named RDX.arg.gap_read");
+  }
+  return ok &&
+         verifyOk(module, "module failed verifier after sparse demanded mask");
+}
+
+// `and %rdi, 0x600` 的位级 EntryDemanded 只有 bits 9..10，但原始结构效应
+// MayUseEntryMask 含 bit 0，它仍是真正的 RDI 参数，应恢复成自然宽度 i16；
+// 而"先写 AL 再读 EAX"的原始入口读从 bit 8 开始，默认模式必须继续拒绝形参。
+bool testHighBitMaskTestKeepsEntryParameter() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-high-bit-mask-entry-param", context);
+  attachTestAbi(module);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  auto *i8 = llvm::Type::getInt8Ty(context);
+  auto *i32 = llvm::Type::getInt32Ty(context);
+  auto *i64 = llvm::Type::getInt64Ty(context);
+  auto *sink = new llvm::GlobalVariable(
+      module, i32, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "mid_entry_sink");
+  auto *highSink = new llvm::GlobalVariable(
+      module, i32, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "high_mask_sink");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+
+  llvm::Function *highCallee = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "high_mask_callee", module);
+  llvm::BasicBlock *highEntry =
+      llvm::BasicBlock::Create(context, "entry", highCallee);
+  llvm::BasicBlock *highTaken =
+      llvm::BasicBlock::Create(context, "taken", highCallee);
+  llvm::BasicBlock *highZero =
+      llvm::BasicBlock::Create(context, "zero", highCallee);
+  llvm::IRBuilder<> highBuilder(highEntry);
+  llvm::Value *incoming = loadRegister(highBuilder, rdi, "RDI", "entry.rdi");
+  llvm::Value *masked = highBuilder.CreateAnd(
+      incoming, llvm::ConstantInt::get(i64, 0x600), "rdi.bits9_10");
+  llvm::Value *test = highBuilder.CreateICmpNE(
+      masked, llvm::ConstantInt::get(i64, 0), "rdi.mask.nonzero");
+  highBuilder.CreateCondBr(test, highTaken, highZero);
+  llvm::IRBuilder<> highTakenBuilder(highTaken);
+  highTakenBuilder.CreateStore(llvm::ConstantInt::get(i32, 1), highSink);
+  highTakenBuilder.CreateRetVoid();
+  llvm::IRBuilder<> highZeroBuilder(highZero);
+  highZeroBuilder.CreateStore(llvm::ConstantInt::get(i32, 0), highSink);
+  highZeroBuilder.CreateRetVoid();
+
+  llvm::Function *midCallee = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "mid_entry_callee", module);
+  llvm::IRBuilder<> midBuilder(
+      llvm::BasicBlock::Create(context, "entry", midCallee));
+  llvm::Function *partialWrite =
+      notdec::bin2llvm::getOrInsertNativeRegisterPartialWrite(
+          module, rdi->getType(), i8, 64, 8);
+  llvm::Function *partialRead =
+      notdec::bin2llvm::getOrInsertNativeRegisterPartialRead(
+          module, rdi->getType(), i32, 64, 32);
+  midBuilder.CreateCall(partialWrite,
+                        {rdi, llvm::ConstantInt::get(i8, 7),
+                         llvm::ConstantInt::get(i64, 0)});
+  llvm::Value *midValue = midBuilder.CreateCall(
+      partialRead, {rdi, llvm::ConstantInt::get(i64, 0)}, "entry.eax");
+  midBuilder.CreateStore(midValue, sink);
+  midBuilder.CreateRetVoid();
+
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  bool ok = summary.RemainingBoundaryNodes == 0;
+  highCallee = module.getFunction("high_mask_callee");
+  midCallee = module.getFunction("mid_entry_callee");
+  ok &= expect(highCallee != nullptr && midCallee != nullptr,
+               "high/mid mask callee is missing");
+  if (highCallee == nullptr || midCallee == nullptr) {
+    return false;
+  }
+  ok &= expect(highCallee->arg_size() == 1,
+               "high-bit mask dropped the real RDI parameter");
+  if (highCallee->arg_size() == 1) {
+    llvm::Argument *arg = highCallee->getArg(0);
+    ok &= expect(arg->getName() == "RDI.arg",
+                 "high-bit mask parameter has the wrong name");
+    ok &= expect(arg->getType()->isIntegerTy(16),
+                 "high-bit mask parameter is not the natural-width i16");
+  }
+  ok &= expect(!hasRegisterLoad(*highCallee, "RDI"),
+               "high-bit mask left an RDI.entry.gap_read");
+  bool midHasRdiArg = false;
+  for (const llvm::Argument &arg : midCallee->args()) {
+    midHasRdiArg |= arg.getName().starts_with("RDI");
+  }
+  ok &= expect(!midHasRdiArg,
+               "true mid-register read created an RDI parameter in default mode");
+  return ok &&
+         verifyOk(module, "module failed verifier after high-bit mask test");
+}
+
 } // namespace
 
 int main() {
@@ -1309,6 +1669,10 @@ int main() {
   ok &= testAddressTakenFunctionIsRetypedWithoutThunk();
   ok &= testIndirectCallWithoutEvidenceStaysZeroArg();
   ok &= testIndirectTailCallInheritsReturnSlots();
+  ok &= testAlignedReturnValueNotDroppedByAddCarry();
+  ok &= testHighBitReturnMaskKeepsReturnSlot();
+  ok &= testSparseDemandedMaskDoesNotWidenToI64();
+  ok &= testHighBitMaskTestKeepsEntryParameter();
   ok &= testNarrowParameterConnects();
   ok &= testPartialWriteThroughBitsUsePre();
   ok &= testCallOutSinksToSuccessorBlock();

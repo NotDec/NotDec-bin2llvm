@@ -71,6 +71,13 @@ struct SummaryRegisterFact {
   bool MayBeDefined = false;
   bool LiveOut = false;
   llvm::APInt MayUseEntryMask;
+  // Phase 1 结构效应里的原始入口读掩码（!notdec.register.summary 的
+  // may_use_entry_mask，未被值层 EntryDemanded 裁剪）。旧 summary 读取端
+  // 可能不填它；空位宽表示"没有原始事实可用"，此时调用方回退到
+  // MayUseEntryMask 的旧语义。Phase 2 synthesizeDemandFacts 必须保留它：
+  // 判断"入口读是否从 bit 0 开始"只能看这个原始集合，不能用位级裁剪后的
+  // 稀疏掩码。
+  llvm::APInt RawMayUseEntryMask;
   llvm::APInt MayBeEntryMask;
   llvm::APInt MayBeDefinedMask;
   llvm::APInt LiveInMask;

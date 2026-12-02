@@ -245,6 +245,7 @@ readRegisterSummaryFacts(llvm::Module &module) {
             name = value.str();
           } else if (value.consume_front("may_use_entry_mask=")) {
             fact.MayUseEntryMask = parseHexMask(value);
+            fact.RawMayUseEntryMask = fact.MayUseEntryMask;
           } else if (value.consume_front("may_be_entry_mask=")) {
             fact.MayBeEntryMask = parseHexMask(value);
           } else if (value.consume_front("may_be_defined_mask=")) {
@@ -1403,10 +1404,19 @@ private:
       return;
     case llvm::Instruction::Add:
     case llvm::Instruction::Sub:
-    case llvm::Instruction::Mul:
-      enqueueOperand(0, bits);
-      enqueueOperand(1, bits);
+    case llvm::Instruction::Mul: {
+      // 低位进位会一路影响最高被观察位：即使只观察结果的 bit 12..63
+      // （例如 `(x + 4095) & -4096`），bit 0..11 的进位也决定这些高位。
+      // 因此 Add/Sub/Mul 的任一操作数都要从 bit 0 连续观察到结果最高位。
+      if (bits.isZero()) {
+        return;
+      }
+      llvm::APInt operandBits = llvm::APInt::getLowBitsSet(
+          bits.getBitWidth(), bits.getActiveBits());
+      enqueueOperand(0, operandBits);
+      enqueueOperand(1, operandBits);
       return;
+    }
     default:
       // 没有逐位映射的指令：操作数按满宽保守地进入被观察位。
       for (llvm::Value *operand : inst.operand_values()) {
@@ -1758,8 +1768,22 @@ synthesizeDemandFacts(
       }
       llvm::APInt defined = normalize(reg.MayBeDefinedMask, width);
       llvm::APInt mayEntry = normalize(reg.MayBeEntryMask, width);
-      llvm::APInt useEntry = normalize(reg.MayUseEntryMask, width);
-      (void)useEntry;
+      // 保留 Phase 1 的原始结构效应入口读集合，供接口重建区分"真正的入口
+      // 参数"与"低位已被局部写覆盖的中段读"。这里不能拿已经裁剪的位级
+      // EntryDemanded 当这个判据：`and %rdi, 0x600` 的 EntryDemanded 只有
+      // bits 9..10，但原始 MayUseEntry 明确从 bit 0 开始。
+      llvm::APInt rawUseEntry = normalize(
+          reg.RawMayUseEntryMask.getBitWidth() != 0
+              ? reg.RawMayUseEntryMask
+              : reg.MayUseEntryMask,
+          width);
+      if (rawUseEntry.getBitWidth() == 0) {
+        // 结构效应明确"没有入口读"时也留下一个零值（位宽完整）的原始集合，
+        // 让接口重建知道这是 Phase 2 的完整事实（返回槽仍可能从 MayBeDefined
+        // 从 bit 0 起闭合成形），而不是旧路径缺少原始字段。
+        rawUseEntry = llvm::APInt(width, 0);
+      }
+      reg.RawMayUseEntryMask = rawUseEntry;
       reg.MayUseEntryMask = entry;
       reg.MayUseEntry = !entry.isZero();
       reg.LiveOutMask = live;

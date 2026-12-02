@@ -66,6 +66,40 @@ unsigned defaultSlotWidth(llvm::StringRef name, const RegisterUnit &unit) {
   return static_cast<unsigned>(unit.Size * 8);
 }
 
+// 从 bit 0 开始的标量整数 ABI 槽的自然宽度包络。ABI 参数/返回通道从 bit 0
+// 起算，位级被观察集合可能只是里面的稀疏子集（`and %rdi, 0x600` 只观察
+// bits 9..10，`and %edx, 9` 只观察 bits 0/3）。槽宽必须覆盖最高被观察位，
+// 圆整到 ABI 自然宽度，才能被 Phase 1 的 call_in 证据完整承载；否则会退回
+// 整寄存器 i64，对只发出 [0:32) call_in 的调用点制造 arg.gap_read。
+static unsigned naturalAbiWidth(unsigned high, unsigned registerBits) {
+  if (registerBits == 0) {
+    return 0;
+  }
+  // 1/2/4 位的标志位寄存器本身就是自然宽度，不要扩成 i8。
+  if (registerBits < 8) {
+    return registerBits;
+  }
+  for (unsigned width : {8u, 16u, 32u, 64u}) {
+    if (width >= high && width <= registerBits) {
+      return width;
+    }
+  }
+  return registerBits;
+}
+
+static llvm::APInt naturalAbiEnvelope(const llvm::APInt &mask,
+                                      unsigned registerBits) {
+  if (registerBits == 0 || mask.getBitWidth() == 0 || mask.isZero()) {
+    return mask;
+  }
+  llvm::APInt trimmed = mask.zextOrTrunc(registerBits);
+  unsigned width = naturalAbiWidth(trimmed.getActiveBits(), registerBits);
+  if (width == 0) {
+    return trimmed;
+  }
+  return llvm::APInt::getLowBitsSet(registerBits, width);
+}
+
 // 用户显式声明的返回槽（`returns: [{"register": ..., "width": ...}]`）。
 std::optional<NativeSignatureSlot> explicitRegisterSlot(
     const NativeRegisterSlotSpec &spec,
@@ -573,11 +607,35 @@ SignatureShape shapeForInternalFunction(
     // 不建形参：调用点不再要这几位；函数体内那一次入口读退化成寄存器读（partial_read，
     // 保留寄存器/位/位置），不再落成 notdec.unknown —— 一个寄存器读通常比每个调用点
     // 各一个 unknown 划算，而且后续还能把它提成形参/实参。
+    //
+    // Phase 2 的位级事实要看原始结构效应 RawMayUseEntryMask 判断"中段"：位级
+    // EntryDemanded 会因为使用处的 `and` 出现空洞/高位（例如 `and %rdi, 0x600`
+    // 只剩 bits 9..10），但原始入口读明确从 bit 0 开始，它是真正的 ABI 参数。
+    // 只有原始结构效应本身都不含 bit 0（低位先被局部写覆盖）才是中段假读。
     // sound 模式例外：中段位段也建形参（可能是一条窄 range 槽，掩码有洞时
     // 退回整寄存器槽）。默认模式的取舍见上面的注释。
+    unsigned registerBits =
+        unit.Global->getValueType()->getScalarSizeInBits();
+    llvm::APInt rawParamMask = regIt->second.RawMayUseEntryMask;
+    const bool hasRawParamMask = rawParamMask.getBitWidth() != 0;
     if (!allowMidRegisterParams && paramMask.getBitWidth() != 0 &&
-        !paramMask.isZero() && paramMask.countr_zero() != 0) {
-      return;
+        !paramMask.isZero()) {
+      if (hasRawParamMask) {
+        llvm::APInt raw = rawParamMask.zextOrTrunc(paramMask.getBitWidth());
+        const bool rawStartsAtZero =
+            raw.isZero() ? paramMask[0] : raw[0];
+        if (!rawStartsAtZero) {
+          return;
+        }
+      } else if (paramMask.countr_zero() != 0) {
+        return;
+      }
+      // 从 bit 0 起的标量整数槽收口到自然 ABI 宽度包络。ABI 通道从 bit 0
+      // 起算，稀疏位（0x09）或只有高位被观察（0x600）时都不能退回整寄存器
+      // i64；否则会超过 Phase 1 已发出的 call_in 范围，调用点只能补 gap read。
+      if (hasRawParamMask && registerBits <= 64 && floatSlot == nullptr) {
+        paramMask = naturalAbiEnvelope(paramMask, registerBits);
+      }
     }
     if (floatSlot != nullptr) {
       if (paramMask.getBitWidth() != 0 && !paramMask.isZero()) {
@@ -660,13 +718,38 @@ SignatureShape shapeForInternalFunction(
       // bit 0 开始，中段 mask 的"返回槽"实际上是在裁剪一个更宽的定义，调用点
       // 没有东西可填（只能落成 range_return_rewrite_missing_value）。这种位段
       // 留在调用点当寄存器读：值优先级是 接口值 > 寄存器读 > notdec.unknown。
+      //
+      // Phase 2 的返回位可能因为调用者的 `and` 只观察高位（`and %ret, 0xFF00`）
+      // 或稀疏位（0x09）。只要 MayBeDefined 覆盖 bit 0，这个更宽的定义就是
+      // 从 bit 0 起的标量返回槽，不能丢弃；按自然 ABI 宽度包络后由调用返回值
+      // 承载，也不会退回整寄存器 i64。
       // sound 模式例外：中段返回槽照建，与中段形参一致（Arch2.md §10.2）。
+      const AbiFacts::RegisterSlot *floatOutputSlot =
+          floatAbiOutputSlotForUnit(abi, unit->Name);
+      unsigned returnRegisterBits =
+          unit->Global->getValueType()->getScalarSizeInBits();
+      llvm::APInt rawReturnEntryMask = regIt->second.RawMayUseEntryMask;
+      const bool hasDemandReturnFacts =
+          rawReturnEntryMask.getBitWidth() != 0;
       if (!allowMidRegisterParams && returnMask.getBitWidth() != 0 &&
           !returnMask.isZero() && returnMask.countr_zero() != 0) {
-        continue;
+        bool definedStartsAtZero = false;
+        if (hasDemandReturnFacts && returnRegisterBits <= 64 &&
+            floatOutputSlot == nullptr) {
+          llvm::APInt defined =
+              regIt->second.MayBeDefinedMask.zextOrTrunc(returnRegisterBits);
+          definedStartsAtZero = !defined.isZero() && defined[0];
+        }
+        if (!definedStartsAtZero) {
+          continue;
+        }
       }
-      if (const AbiFacts::RegisterSlot *slot =
-              floatAbiOutputSlotForUnit(abi, unit->Name)) {
+      if (!allowMidRegisterParams && hasDemandReturnFacts &&
+          returnMask.getBitWidth() != 0 && !returnMask.isZero() &&
+          returnRegisterBits <= 64 && floatOutputSlot == nullptr) {
+        returnMask = naturalAbiEnvelope(returnMask, returnRegisterBits);
+      }
+      if (const AbiFacts::RegisterSlot *slot = floatOutputSlot) {
         if (std::optional<NativeSignatureSlot> floatSlot =
                 floatSlotForLiveMask(function.getContext(), *slot, units,
                                    returnMask)) {
