@@ -37,11 +37,11 @@
 
 ## 寄存器消除路线
 
-当前默认且后续重点是 `summary`：
+当前默认且唯一重点是**三阶段架构**（局部 range SSA → 纯只读跨函数分析 → 延后接口重建）：
 
 - 代码在 `include/notdec-bin2llvm/passes/register/`、`lib/passes/register/`
-- `NativeRegisterSummary` 与 `NativeRegisterElimination` 负责寄存器 SSA、寄存器消除和 native 函数签名重写。
-- `notdec-native-llvm` 默认且唯一使用该路；Pass 顺序与参数统一通过 `--config <pipeline.json>` 控制（`--print-config` 导出默认配置、`--list-stages` 查 stage/参数），不再提供逐 pass 的 CLI 开关。
+- 默认三阶段链路为 `NativeLocalRegisterSSA`（`local-register-ssa`，内置单遍只读自底向上 `NativeRegisterSummary`）→ `NativeRegisterDemandAnalysis`（只读跨函数被观察位与双向活跃性）→ `NativeRegisterInterfaceRewrite`（`register-interface-rewrite`，延后接口重建）；旧单体 `register-elimination` 中的夹心窄化代码已物理删除。
+- Pass 顺序与参数统一通过 `--config <pipeline.json>` 控制（`--print-config` 导出默认配置、`--list-stages` 查 stage/参数），不再提供逐 pass 的 CLI 开关。
 
 **寄存器值的表示准则（硬性，2026-09-28 定）**
 
@@ -56,9 +56,10 @@
   `!notdec.unknown.source` 归因。占位统一用 `notdec.unknown.*` + `!notdec.unknown.source`。
 - **边界两侧的位要闭合**：callee 返回槽里"可能还是入口值"的位，必须由该 callee 的入口形参承载；
   callee 形参要的位，必须在每个调用点答得出来（调用点 range SSA 值 / 调用者自己的形参 / 寄存器读）。
-  只做单边（例如只扩入口形参）会把寄存器读换成调用点的 unknown。
+  只做单边（例如只扩入口形参）会把寄存器读换成调用点的 unknown 或调用点寄存器读放大。
 
-背景、例子和演进见 `Arch2.md` 第 13 节；收口计划见
+背景、架构与演进见 `Arch2.md` 第 7–8 节；详细规划与实测记录见
+`logs/20261201-01-local-ssa-deferred-interface-plan.md` 与
 `logs/20260927-02-native-register-value-source-plan.md`。
 
 
@@ -79,3 +80,25 @@
 - **按文件集正交拆单**：同时并行派发的两路任务必须尽量做到修改文件零交集（例如不同 pass/模块修复、或一路开发 + 一路基准/清理），且各自使用独立的 `/tmp/dsh-*.jsonl` 与临时产物前缀；避免两路同时并发重链大型二进制 `notdec-native-llvm` 争抢内存。
 - **工作区写隔离**：任一 worktree 有活跃 `dsh` 运行时，编排者绝不编辑该 worktree 内任何文件（包括文档与日志）；另一空闲 worktree 可安全操作。
 - **审后线性合流**：副 worktree 完成后，先在其本地完成 `git diff` 审计、单测验证与 commit；等主 worktree 合入最新提交后，在副 worktree 执行 `git rebase main` 解决可能冲突，再切回主 worktree 执行 `git merge --ff-only <branch>` 保持线性历史，最后在合流后的 `main` 上统一跑阶段性增量快照验收。
+
+
+## 寄存器读问题排查：先追根因，勿盲追单个读
+
+后续在大型二进制或 Bench2 样本上排查残余寄存器读时，**绝不要随便挑一条寄存器读就直接分析并局部打补丁**：一个单点根因（例如公共 callee 漏形参、未闭合的透传槽、调用点证据缺失、逃逸帧误折叠等）会把某个寄存器的活跃性 / 被观察位沿调用图透传扩散出去，放大成几十甚至上百条衍生寄存器读，顺着表象逐条追大概率追不到根因。
+
+优先使用 `lib/passes/register/RegisterReadProvenance.cpp` 提供的两个只读 CLI 诊断（直接读取最终 `.ll`/`.bc` 产物，天然支持默认三阶段路径）：
+
+1. **按终结 sink 全局归类**：
+   ```bash
+   build/bin/notdec-native-llvm <out.ll> --register-read-audit
+   ```
+   把所有残留寄存器读按跨函数终结 sink 归类（`sinks: vararg=... control=... abi_return=... address=... external=... indirect=... store=...`）与寄存器单位（`units:`）统计，并直接列出 `vararg consumers` 根源函数及调用点数，先锁定影响最大的源头类别。
+2. **沿跨函数值链追单条 witness 路径**（需配合 `--register-read-audit` 使用）：
+   ```bash
+   build/bin/notdec-native-llvm <out.ll> --register-read-audit --register-read-trace 'FN:%VAL'
+   ```
+   对指定函数里的单条残留读，沿跨函数实参 / 返回值 / PHI 链打印完整 witness 路径，直接定位到真正的 terminal sink，避免人工沿调用图肉眼倒推。
+
+补充定位手段：
+- **分析阶段掩码排查**：若要排查 Phase 2 为什么把某位拉进了接口形参或返回槽（而不是查最终 IR 的残留读），可用 `NOTDEC_DEMAND_DUMP=<FN>` 导出该函数的 `MayBeDefined`/`MayBeEntry`/`MayUseEntry`/`EntryDemanded`/`LiveOut`/`ReturnEntry` 掩码；需要跨函数传播链路时，再在 `NativeRegisterDemandAnalysis` 中按需补充传播溯源诊断。
+- **务必核对真实 IR 语义**：追到 terminal sink 后，必须对照 `stack-frame-rewrite` 之前的快照与反汇编检查真实 IR 语义（而非只盯读数增减），防止类似逃逸帧误折叠这类会静默破坏逻辑的根因被表象掩盖。

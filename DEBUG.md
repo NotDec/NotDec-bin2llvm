@@ -2,41 +2,33 @@
 
 这个文件只记录当前这台机器上跑 Bench2 真实项目的常用方式。
 
-## 0. 迭代指标：用活跃性源头追踪替代“寄存器读数量”
+## 0. 迭代指标：先追终结根因，不要盲盯“寄存器读总数”
 
-不要拿最终 IR 的**寄存器读数量**当优化目标：
+不要拿最终 IR 的**寄存器读总数**当唯一优化目标，也不要随便挑一条残留寄存器读就开始分析：
 
-- 单个虚假根源经调用图透传会放大出成百上千条寄存器读，总量对单点修复不敏感；
-- 修对语义时（例如 `stack-frame-rewrite` 的 pad phase 删掉虚假补位 `pop` 之后），原本被假定义遮住的缺口会暴露出来，寄存器读数量反而会临时上升。
+- 单个虚假根源经调用图透传会放大出成百上千条衍生寄存器读，总量对单点修复不敏感，盲追单个读大概率抓不到根因；
+- 修对语义时（例如删掉虚假补位或修复逃逸帧误折叠后），原本被假定义遮住的缺口会暴露出来，寄存器读数量反而可能临时上升。
 
-日常迭代应以 `register-elimination` 在活跃性定点结束后输出的 **活跃性源头追踪结果**（`Native register liveness:`，带 `--register-ssa-summary` 打印）为准。它会做单寄存器后向归因，覆盖 `caller -> callee` 的 `LiveOut`、`callee(MayUseEntry) -> caller` 的反向传播以及调用环/自递归：
+**默认三阶段路径的首选只读定位命令**（`lib/passes/register/RegisterReadProvenance.cpp`，直接吃最终 `.ll`/`.bc` 产物）：
 
-```text
-Native register liveness: R10 nodes=448 edges=1149 sources=3 sinks=93 pass_through=352
-  warning: 352/448 functions forward a R10 liveness without originating it; the liveness is
-  pass-through, not a real value need. Fix the source(s) first instead of chasing the chain.
-  sources: FUN_340d90(local_read,reach=428) FUN_1156e0(local_read,reach=373) FUN_1d52d0(local_read,reach=71)
-  pass_through_examples: ...
-```
+1. **按跨函数终结 sink 全局归类**（先看 `sinks`、`units` 与 `vararg consumers` 抓大头）：
+   ```bash
+   build/bin/notdec-native-llvm /tmp/hexx.ll --register-read-audit
+   ```
+2. **追单条残留读的跨函数 witness 路径**（沿实参 / 返回值 / PHI 链直达真正 terminal sink，需与 `--register-read-audit` 同传）：
+   ```bash
+   build/bin/notdec-native-llvm /tmp/hexx.ll --register-read-audit --register-read-trace 'FUN_2a9cf0:%R9.entry.gap_read'
+   ```
+3. **查 Phase 2 单函数被观察位 / 活跃性掩码**（定位某位为何被拉进形参或返回槽）：
+   ```bash
+   NOTDEC_DEMAND_DUMP=FUN_168250 build/bin/notdec-native-llvm /tmp/snap/002-local-register-ssa-after.bc \
+     --start-stage register-interface-rewrite --register-ssa-summary -o /tmp/out.ll
+   ```
 
-重点盯非 ABI 返回寄存器（`R10`/`R11`/`CF`/`ZF`/`R8`/`R9`/`RCX`/`RDX`/`RSI`/`RDI` 等）的三组数：
+**旧 `register-elimination` stage 专用诊断**（仅在 `--config` 显式跑 `register-elimination` stage 时输出）：
 
-1. **`sources` 数量**：真正本地产生活跃性的独立根源（按 `local_read` / `external_arg` / `abi_root` 归因），修掉 1 个根源就实打实减 1；
-2. **`pass_through` 数量**：不产生本地活跃位、只转发活跃性的透传函数数（与 `sources` 互斥），衡量虚假活跃性的扩散规模；
-3. **Top source 的 `reach`**：该源头在活跃性流向图上的影响半径，按 `reach` 从大到小排定排查优先级；同时检查 `unexplained_sources` 必须为空（若出现说明追踪本身有漏）。
-
-常用定位命令：
-
-- **看活跃性源头**：用 `register-elimination` 的 before 快照跑完整该 stage（rewrite 恒开，不再有 summary-only 模式），加 `--register-ssa-summary`。
-- **追某个寄存器的逐边/逐块活跃性细节**：
-  ```bash
-  NOTDEC_TRACE_LIVENESS=R10 build/bin/notdec-native-llvm ... 2> trace.err
-  ```
-- **在最终 `.ll` 上按需抽查单条残留寄存器读的消费链**（只做定位辅助，不拿总数当目标）：
-  ```bash
-  build/bin/notdec-native-llvm /tmp/hexx.ll --register-read-audit
-  build/bin/notdec-native-llvm /tmp/hexx.ll --register-read-audit --register-read-trace 'FUN_2a9cf0:%R9.return_read'
-  ```
+- 带 `--register-ssa-summary` 会打印活跃性源头追踪（`Native register liveness: <REG> nodes=... sources=... pass_through=...`），按 `sources` / `pass_through` / Top source `reach` 排查透传源头；
+- `NOTDEC_TRACE_LIVENESS=R10` 可追踪旧 `NativeRegisterSummary` 中单寄存器的逐边/逐块活跃性细节。
 
 ## 1. native discovery (只做“发现”，不产出 IR)
 
@@ -104,35 +96,40 @@ build/bin/notdec-native-llvm --list-stages
 - 旧的逐 pass 开关（`--no-instcombine-pass`、`--no-register-ssa-pass`、
   `--no-summary-register-residue-removal`、`--no-vararg-recovery`、`--abi-for-all-functions`）
   已删除，统一走 `--config`。
-- 例外：`--external-prototypes <file>`。它不是 pass 开关，只是"覆盖
-  `register-elimination.options.external_prototypes` 这一个键"的快捷方式：迭代外部函数
-  原型时只改这一份 JSON，不用每次维护整份 pipeline 配置。语义等价于在 `--config` 里
-  写同名的 stage option。
+- 例外：`--external-prototypes <file>` 目前仅覆盖 `register-elimination.options.external_prototypes`。在默认三阶段路径中，需通过 `--config` 在 `local-register-ssa.options.external_prototypes` 与 `register-interface-rewrite.options.external_prototypes` 中指定外部原型路径（注意：当前这两个新 stage 按进程 CWD 解析相对路径，推荐填绝对路径或从对应目录运行）。
 
 ## 2.1.1 增量迭代：stage 快照
 
-`external_prototypes` 只在 `register-elimination` 里被消费，它之前的
-lift + stage0 instcombine 与原型内容无关。所以可以 lift 一次、把 stage0 之后的模块
-存成 bitcode 快照，之后每次只改原型重跑 RE 及下游：
+lift + stage0 `instcombine` + `stack-frame-rewrite` 与寄存器消除三阶段本身无关。因此可以 lift 一次、保存每个 stage 前后的 `.bc` 快照，之后按改动的 stage 选择最近的快照起跑：
 
 ```bash
 # 1) 一次性：lift + 全量跑，同时存每个 stage 前后的 .bc 快照
 build/bin/notdec-native-llvm /path/to/bin --all-confirmed --gtirb /tmp/bin.gtirb \
   --dump-stages /tmp/bin-snap --dump-stage-bitcode -o /tmp/bin.ll
 
-# 2) 每次迭代：从 stage0 快照起跑，只跑 register-elimination 及下游
-build/bin/notdec-native-llvm /tmp/bin-snap/000-instcombine-after.bc \
-  --start-stage register-elimination \
-  --external-prototypes /tmp/prototypes.v2.json \
+# 2a) 改了 Phase 1（local-register-ssa）或外部原型：从 stack-frame-rewrite-after 起跑
+build/bin/notdec-native-llvm /tmp/bin-snap/001-stack-frame-rewrite-after.bc \
+  --start-stage local-register-ssa \
   --register-ssa-summary --metrics-json /tmp/v2.metrics.json -o /tmp/v2.ll
+
+# 2b) 仅改 Phase 2/3（DemandAnalysis / SignatureSlots / InterfaceRewrite）：
+#     直接从 local-register-ssa-after 起跑，跳过 Phase 1（hexx64 耗时压至 ~30s）
+build/bin/notdec-native-llvm /tmp/bin-snap/002-local-register-ssa-after.bc \
+  --start-stage register-interface-rewrite -o /tmp/v2.ll
 ```
 
+- **防踩坑**：默认三阶段从 Phase 1 起跑必须用 `001-stack-frame-rewrite-after.bc` 配 `--start-stage local-register-ssa`，**绝不能**用 `000-instcombine-after.bc` 配 `--start-stage local-register-ssa`（那会跳过 `stack-frame-rewrite`）。
 - `--dump-stage-bitcode` 让 `--dump-stages` 写 `.bc`（解析比 `.ll` 快一个数量级）。
 - `--start-stage <name>` 截断配置 pipeline 里该 stage 之前的 stage。
 - 快照里带 `notdec.preserved.functions` named metadata（final-cleanup 的 `@llvm.used`
   需要它），所以从 `.bc` 重跑与全量跑指标一致，只有未命名值的编号会漂移。
 - 已知限制：走 IR 输入重跑时 `functions[].select` 里的**地址选择器**不可用（没有 lift
   现场的 `NativeFunctionIdentity` 表）；按名字选仍然可用。
+- 若只需快速验证 1–3 个具体函数，可用 LLVM 22 `llvm-extract` 从快照抽取微型 `.bc`（秒级完成）：
+  ```bash
+  /sn640/NotDec/llvm-22.1.0.obj/bin/llvm-extract -func=FUN_4acf0 -func=FUN_4adb0 \
+    /tmp/bin-snap/001-stack-frame-rewrite-after.bc -o /tmp/mini.bc
+  ```
 - 驱动脚本（自动判断快照是否过期，按 elf/gtirb/tool 的 size+mtime 指纹）：
 
 ```bash
@@ -140,14 +137,14 @@ scripts/native-iterate-prototypes.py --elf /path/to/bin --gtirb /tmp/bin.gtirb \
   --workdir /tmp/bin-iter --prototypes v1.json v2.json
 ```
 
-  实测 hexx64：全量 ~520 s → 快照迭代 ~220 s（lift+stage0 占 257 s）。
+  实测 hexx64：全量 ~400 s → 三阶段快照（`local-register-ssa` 起）**~113 s** → Phase 2/3 快照（`register-interface-rewrite` 起）**~30 s**。
 
 ## 2.1.2 只改一个 pass：子 pipeline + 快照缓存
 
 `--config` 只能选 **stage**，stage 内部的子 pass 选不了。所以“只改一个 pass”的前提是
-那个 pass 自己是 stage（`--list-stages` 能查到）。如果它还被内联在某个 stage 里，先把它
-拆成独立 stage —— `stack-frame-rewrite` 现在就是从 `register-elimination` 里拆出来的
-（pad slot 识别是它的 phase，不再是独立 stage）。
+那个 pass 自己是 stage（`--list-stages` 能查到）。默认三阶段已把原先的单体
+`register-elimination` 拆为独立 stage：`stack-frame-rewrite`、`local-register-ssa`、
+`register-demand-analysis`（只读快照/诊断用）、`register-interface-rewrite`。
 
 ```bash
 # 1) 一次性：拍快照（每个 stage 前后各一份 .bc）
@@ -160,25 +157,21 @@ cat > /tmp/one.json <<'EOF2'
  "pipeline": [{"stage": "stack-frame-rewrite",
                "options": {"rewrite_pads": true}}]}
 EOF2
-build/bin/notdec-native-llvm /tmp/snap/000-stack-frame-rewrite-before.bc \
+build/bin/notdec-native-llvm /tmp/snap/001-stack-frame-rewrite-before.bc \
   --config /tmp/one.json --register-ssa-summary -o /tmp/one.ll
 ```
 
-耗时（hexx64，61 MB 快照、6187 个函数）：
+耗时（hexx64，6187 个函数，默认三阶段实测）：
 
 | 跑法 | 耗时 | 用在哪 |
 |---|---:|---|
-| 单 stage | **9 s** | 判据、命中率、形状 |
-| 快照 + `register-elimination` | **230 s** | 看 summary / 活跃性 |
-| 快照 + 完整 pipeline | 245 s | 看最终 IR、`--register-read-audit` |
-| binary + 完整 pipeline | ~500 s | bench、fortune、提交前 |
-
-注意第二行的数字：**`register-elimination` 自己就占 ~223 s**（summary 两遍 + 逐函数重写），
-是当前迭代的真正瓶颈；其余所有 stage 加起来只有 ~15 s。所以：
-
-- 改的是 RE **之前/之后**的独立 stage（如 `stack-frame-rewrite`）→ 9 s 一轮；
-- 改的是 RE **内部**的东西 → 至少要付 230 s，要么先把它拆成独立 stage，要么优化 RE 本身
-  （`logs/20260924-02-native-ssa-stage-performance-plan.md` 分析过它的平方级开销）。
+| 小单测二进制（`native_register_*_test`） | **< 1 s** | 判据、边界逻辑、回归测试 |
+| `fortune` 双架构真实二进制（`tests/fixtures/native/downloads/fortune-{x86_64,i386}/usr/games/fortune`） | **~0.6 s** | 轻量真实端到端回归 |
+| `llvm-extract` 微型快照（1–3 个目标函数） | **< 1 s** | 定点复现大二进制单个函数 |
+| 单前置 stage（如 `stack-frame-rewrite`） | **~9 s** | 栈帧/pad 判据迭代 |
+| Phase 2/3 快照（`002-local-register-ssa-after.bc` + `--start-stage register-interface-rewrite`） | **~30 s** | 只改被观察位分析 / 槽映射 / 接口重建 |
+| 完整三阶段快照（`001-stack-frame-rewrite-after.bc` + `--start-stage local-register-ssa`） | **~113 s** | 里程碑验证、`--register-read-audit`、LLVM 22 verify |
+| binary + 完整 pipeline（含 lift） | ~400 s | 改 lifter 后重拍快照 / Bench2 全量 |
 
 要点：
 
