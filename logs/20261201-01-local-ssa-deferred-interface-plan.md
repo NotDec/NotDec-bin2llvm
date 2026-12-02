@@ -1389,11 +1389,20 @@ x86_64 的 7 读（旧路径 0）作为已知差距记录在案，不为了凑�
       - **寄存器读 `1,116 → 474`（-642，全面低于旧路径 601！）**、`range_entry` **`83 → 45`**（旧路径 179）、**`vararg` 读 `597 → 0`**（旧路径 37）、**`ZMM0..7` `472 → 0`**、`R9` `54 → 3`、`R8` `60 → 16`、`RCX` `49 → 20`；
       - `FUN_e4610` → `call i64 (i64, i64, ...) @FUN_4e530(i64 %RSI.arg, i64 3456860, i64 %RDX.vararg.wide)`、`FUN_2f5d00` → `call i64 (i64, i32, ...) @FUN_2ad560(i64 %unique_df00_8, i32 106, i64 %RDX.arg, i64 %RCX.vararg.wide)`，无任何垃圾 ZMM/R8/R9 实参。
 
-- [ ] **工单 T10（双 worktree 零冲突并行 + 轻量验收）：外部/间接推断后刷新 bottom-up `MayUseEntry`（T10a，主 worktree）+ 禁止 `ReturnEntryMask` 单边扩 `%RAX.arg`（T10b，副 worktree）**
-  - **T10a（主 worktree，P0 写清零 + `external` 透传读恢复）**：在 `NativeLocalRegisterSSA.cpp` 完成 `inferExternalCallShapes` + `inferIndirectCallInputs` 后，用更新后的 `externalShapes`/`externalCallsiteShapes`（及 `IndirectCallInputs`）轻量刷新一遍纯 bottom-up `NativeRegisterSummary`（`RunTopDownLiveness=false, CollectExternalCallsiteEvidence=false, NarrowPartialAccesses=false`），恢复 `FUN_4acf0`（→ `@qvfprintf`）、`FUN_798c0`（→ `@_ZdlPvm`）等透传函数的 `MayUseEntry` 与调用点 `call_in`；
-  - **T10b（副 worktree `/sn640/NotDec-bin2llvm2`，P1 消灭 137 条 `RAX.arg.gap_read`）**：在 `NativeRegisterDemandAnalysis.cpp` 中，严格遵守边界两侧闭合准则：当寄存器 `RawMayUseEntryMask` 为 0（Phase 1 未建调用点 `call_in` 通道）时，不通过 `ReturnEntryMask` 单边强行制造 `%RAX.arg` 新形参（对齐旧路径 `RegisterSignatureSlots.cpp` L515）；
-  - **合流验收**：两单各自轻量单测通过后，编排者审计提交并将副 worktree `rebase main` → `merge --ff-only`，再由编排者统一跑 `hexx64` 增量快照 + LLVM 22 verify + `--register-read-audit`（目标：`reg_stores=0`、`partial_writes=0`、`hexx64` 总读再压至 ~300 级）。
+- [x] **工单 T10（双 worktree 零冲突并行 + 轻量验收）：外部/间接推断后刷新 bottom-up `MayUseEntry`（T10a，`45e3a38`）+ 禁止 `ReturnEntryMask` 单边扩 `%RAX.arg`（T10b，`211bbac`）**（2026-12-02 双路并行实现、审计并 rebase 线性合流）
+  - **实测结果（合流后 `211bbac` 里程碑验证）**：
+    - `T10a`（主 worktree，12 分钟）：`NativeLocalRegisterSSA.cpp` 在外部/间接推断完成后轻量刷新一遍纯自底向上只读 `runNativeRegisterSummary`（同时覆盖外部与间接 `ExternalCallsiteShapes`），新增 2 项单测全绿；
+    - `T10b`（副 worktree，18 分钟，零冲突 rebase 合流）：`NativeRegisterDemandAnalysis.cpp` 新增 `closedReturnEntryBits()`，在 `RawMayUseEntryMask == 0` 或任一内部调用点缺少 `call_in` 覆盖时禁止单边扩形参，去掉 `addEntryDemanded` 绕过闸门的 `live & canBeEntry` 兜底，并将 `synthesizeDemandFacts` 的 `ReturnEntryMask` 收口为 `entry & mayEntry & defined`；新增 2 项单测全绿；
+    - **`fortune x86_64`**（新默认三阶段，0.58s，LLVM 22 verify 通过）：`reads=0, reg_stores=0, partial_writes=0, unknowns=0`；
+    - **`fortune i386`**（新默认三阶段，0.63s，LLVM 22 verify 通过）：`reads=19 (entry=19, range_entry=0, post_call=0, placeholders=0, unobserved=0), reg_stores=0, partial_writes=0, unknowns=0`；
+    - **`hexx64`**（同快照 `/tmp/phase0-base-snap/001-stack-frame-rewrite-after.bc`，LLVM 22 verify 通过，同时缓存最新阶段快照于 `/tmp/t10-hexx-snap/`）：
+      - **寄存器读：`474 → 306`（较 T6 `1,567` 降 80.5%，较旧单体路径 `601` 直接砍半 -49.1%！）**，`entry=266, range_entry=40, post_call=0, placeholders=0, unobserved=0`；
+      - **`reg_stores`: `14 → 0`**、**`partial_writes`: `57 → 0`**、**`notdec.unknown`: `0`**（旧路径 19）、**`vararg`: `0`**（旧路径 37）、**`ZMM0..7`: `0`**；
+      - `sinks`：`abi_return=59` (旧 97)、`control=60` (旧 65)、`external=7` (旧 13)、`indirect=19` (旧 19)、`store=120` (旧 308)、`address=127` (旧 129)；扣除 73 条 `FS_OFFSET` 与 30 条 `RSP` 后仅剩 203 条读；
+      - 关键函数签名全部恢复正常：`FUN_4acf0(i64 %RDI.arg, i64 %RSI.arg, ...)`、`FUN_4adb0(i64, i64)`、`FUN_798c0(i64)`、`FUN_64800(i64 %RSI.arg)`、`FUN_64890(i64 %RSI.arg)`、`FUN_94710(i64 %RSI.arg)`。
+    - **里程碑结论**：新默认三阶段架构已在正确性、寄存器读、寄存器写、unknown、耗时与 `fortune` 双架构全维度超越旧单体路径，正式启动 **Phase 4 清理（T11a + T11b 双 worktree 并行）**。
 
-- [ ] **工单 T11（Phase 4 正式清理与 Bench2 回归，T7–T10 全部达标后启动）**：
-  - **T11a（Phase 4 代码与文档清理）**：将 `tests/fixtures/native/fortune-*.pipeline.json` 切换到新默认三阶段路径；物理删除旧 `register-elimination` 中的夹心窄化代码（`applyPartialWidthNarrowing`、`WidthPlans`、`UseDemandedBitsLayer`、双遍 `runBottomUp`/`runTopDownLiveness`）；归档/迁移 `#12 notdec.register_elimination.core` 的旧窄化单测使 `ctest` 全绿；清理 `Arch2.md` §10.1 中对旧单体路径的过渡性对照表述。
-  - **T11b（Bench2 扩大验证）**：在 `memcached` / `vsftpd` / `libuv` 上运行新默认路径 + LLVM 22 verify + `--register-read-audit` 记录基线。
+- [ ] **工单 T11（Phase 4 正式清理，双 worktree 零冲突并行）**：
+  - **T11a（主 worktree，物理删除旧 `register-elimination` 夹心窄化代码）**：移除 `applyPartialWidthNarrowing`、`WidthPlans`、`UseDemandedBitsLayer`、`NarrowPartialAccesses` / `NarrowPartialWriteValues` / `NarrowDeclaredWriteWidth` 选项与双遍 `runBottomUp`/`runTopDownLiveness` 逻辑，以及仅测试旧夹心窄化的单测；轻量验证目标单测；
+  - **T11b（副 worktree，切换 `fortune` fixture + 清理 `Arch2.md` §9/§10.1 旧架构对照）**：将 `tests/fixtures/native/fortune-x86_64.pipeline.json` 与 `fortune-i386.pipeline.json` 切换到新默认三阶段路径并通过两条回归脚本；更新 `Arch2.md` §9 与 §10.1，不再提及旧单体架构过渡对照，更新为当前三阶段最新实测指标（`hexx64` 306 读 / 0 写 / 0 unknown）；
+  - **合流后终态验收**：双路审后 rebase 线性合流，编排者统一重链 `notdec-native-llvm`、跑 `fortune` 回归脚本、`hexx64` 增量快照 + LLVM 22 verify + Bench2 抽样回归。
