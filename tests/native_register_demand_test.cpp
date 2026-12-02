@@ -1096,6 +1096,229 @@ bool testEscapedFrameSkipsProvenCalleeSavedPrologueStore() {
          verifyOk(module, "module failed verifier after escaped frame prologue");
 }
 
+// 根函数的出口值只来自已知 void 外部调用（_ZdlPvm）的 clobber 时，它只是
+// deleting destructor，并没有真正的返回值，不能注入 ABI 返回槽的出口活跃性。
+// 对照：未知外部调用可能真的返回调用者观察的值，返回常量的根函数也有返回值，
+// 两者都必须保留 LiveOut[RAX]。
+bool testRootFunctionEndingInKnownVoidDeleteCallSkipsAbiReturnLive() {
+  llvm::LLVMContext context;
+  llvm::Module module("demand-root-known-void-delete", context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAbi(module);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::PointerType *ptrType = llvm::PointerType::get(context, 0);
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  (void)createRegisterGlobal(module, "RSP");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::FunctionCallee deleteSized = module.getOrInsertFunction(
+      "_ZdlPvm",
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context),
+                              {ptrType, i64}, false));
+  llvm::FunctionCallee unknownExternal =
+      module.getOrInsertFunction("root_unknown_external", voidType);
+
+  llvm::Function *deleteRoot = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "known_void_delete_root",
+      module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", deleteRoot));
+    llvm::Value *pre = builder.CreateLoad(i64, rax, "RAX.pre");
+    builder.CreateCall(deleteSized,
+                       {llvm::ConstantPointerNull::get(ptrType),
+                        llvm::ConstantInt::get(i64, 8)});
+    llvm::Value *post = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallOut, rax,
+        i64, 64, 0, pre, "RAX.call_out");
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, rax, i64,
+        64, 0, post, "RAX.exit");
+    builder.CreateRetVoid();
+  }
+
+  llvm::Function *unknownRoot = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "unknown_external_root",
+      module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", unknownRoot));
+    llvm::Value *pre = builder.CreateLoad(i64, rax, "RAX.pre");
+    builder.CreateCall(unknownExternal);
+    llvm::Value *post = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallOut, rax,
+        i64, 64, 0, pre, "RAX.call_out");
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, rax, i64,
+        64, 0, post, "RAX.exit");
+    builder.CreateRetVoid();
+  }
+
+  llvm::Function *constantRoot = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "constant_return_root",
+      module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", constantRoot));
+    llvm::Value *constant = llvm::ConstantInt::get(i64, 1);
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, rax, i64,
+        64, 0, constant, "RAX.exit");
+    builder.CreateRetVoid();
+  }
+
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  auto liveOut = [&](llvm::StringRef name, uint64_t expected,
+                     const char *message) {
+    const auto *facts = functionFacts(summary, name);
+    if (!expect(facts != nullptr, "root function facts missing")) {
+      return false;
+    }
+    const auto *raxFacts = registerFacts(*facts, "RAX");
+    if (!expect(raxFacts != nullptr, "root RAX facts missing")) {
+      return false;
+    }
+    return expect(maskEquals(raxFacts->LiveOut, 64, expected), message);
+  };
+
+  bool ok = true;
+  ok &= liveOut("known_void_delete_root", 0,
+                "known void delete clobber still got ABI return live-out");
+  ok &= liveOut("unknown_external_root", ~0ULL,
+                "unknown external call lost its ABI return live-out");
+  ok &= liveOut("constant_return_root", ~0ULL,
+                "constant-return root lost its ABI return live-out");
+  return ok && verifyOk(module, "module failed verifier after void delete root");
+}
+
+// 根函数先写 RAX 再尾调内部 void helper：helper 可能改写 RAX（自身递归和
+// _ZdlPv clobber），但它的全部低字节出口都只来自 void 外部调用或未写入的
+// 入口值。根函数的尾调用不是真正的返回值，两者的 LiveOut[RAX] 都必须为 0。
+bool testRootFunctionTailCallingVoidInternalHelperSkipsAbiReturnLive() {
+  llvm::LLVMContext context;
+  llvm::Module module("demand-root-void-helper", context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAbi(module);
+  llvm::Type *i1 = llvm::Type::getInt1Ty(context);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::PointerType *ptrType = llvm::PointerType::get(context, 0);
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  (void)createRegisterGlobal(module, "RSP");
+  auto *condition = new llvm::GlobalVariable(
+      module, i1, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "erase_condition");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::FunctionCallee deleteVoid = module.getOrInsertFunction(
+      "_ZdlPv",
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {ptrType},
+                              false));
+
+  llvm::Function *eraseTree = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "erase_tree", module);
+  llvm::BasicBlock *eraseEntry =
+      llvm::BasicBlock::Create(context, "entry", eraseTree);
+  llvm::BasicBlock *eraseDealloc =
+      llvm::BasicBlock::Create(context, "dealloc", eraseTree);
+  llvm::BasicBlock *eraseRecurse =
+      llvm::BasicBlock::Create(context, "recurse", eraseTree);
+  llvm::BasicBlock *eraseEarly =
+      llvm::BasicBlock::Create(context, "early", eraseTree);
+  {
+    llvm::IRBuilder<> builder(eraseEntry);
+    llvm::Value *entryRax = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, rax, i64,
+        64, 0, nullptr, "RAX.entry");
+    llvm::Value *take = builder.CreateLoad(i1, condition, "take");
+    builder.CreateCondBr(take, eraseDealloc, eraseEarly);
+
+    llvm::IRBuilder<> deallocBuilder(eraseDealloc);
+    deallocBuilder.CreateCall(deleteVoid,
+                              {llvm::ConstantPointerNull::get(ptrType)});
+    llvm::Value *deletePost =
+        notdec::bin2llvm::createNativeRegisterBoundary(
+            deallocBuilder,
+            notdec::bin2llvm::NativeRegisterBoundaryKind::CallOut, rax, i64,
+            64, 0, entryRax, "RAX.call_out.delete");
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        deallocBuilder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit,
+        rax, i64, 64, 0, deletePost, "RAX.exit.delete");
+    deallocBuilder.CreateBr(eraseRecurse);
+
+    llvm::IRBuilder<> recurseBuilder(eraseRecurse);
+    recurseBuilder.CreateCall(eraseTree);
+    llvm::Value *recursivePost =
+        notdec::bin2llvm::createNativeRegisterBoundary(
+            recurseBuilder,
+            notdec::bin2llvm::NativeRegisterBoundaryKind::CallOut, rax, i64,
+            64, 0, entryRax, "RAX.call_out.self");
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        recurseBuilder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit,
+        rax, i64, 64, 0, recursivePost, "RAX.exit.self");
+    recurseBuilder.CreateBr(eraseEarly);
+
+    llvm::IRBuilder<> earlyBuilder(eraseEarly);
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        earlyBuilder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, rax,
+        i64, 64, 0, entryRax, "RAX.exit.entry");
+    earlyBuilder.CreateRetVoid();
+  }
+
+  llvm::Function *rootDtor = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "root_dtor", module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", rootDtor));
+    storeRegister(builder, rax, llvm::ConstantInt::get(i64, 0x1234), "RAX");
+    llvm::Value *pre = builder.CreateLoad(i64, rax, "RAX.pre");
+    builder.CreateCall(eraseTree);
+    llvm::Value *post = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallOut, rax,
+        i64, 64, 0, pre, "RAX.call_out");
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, rax, i64,
+        64, 0, post, "RAX.exit");
+    builder.CreateRetVoid();
+  }
+
+  // erase_tree 可能改写 RAX（自递归 / _ZdlPv clobber），但原始入口读为零、
+  // 早退路径保留入口值。
+  overrideRegisterSummaryMasks(*eraseTree, "RAX", llvm::APInt(64, 0),
+                               llvm::APInt::getAllOnes(64),
+                               llvm::APInt::getAllOnes(64));
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  auto liveOut = [&](llvm::StringRef name, uint64_t expected,
+                     const char *message) {
+    const auto *facts = functionFacts(summary, name);
+    if (!expect(facts != nullptr, "void helper function facts missing")) {
+      return false;
+    }
+    const auto *raxFacts = registerFacts(*facts, "RAX");
+    if (!expect(raxFacts != nullptr, "void helper RAX facts missing")) {
+      return false;
+    }
+    return expect(maskEquals(raxFacts->LiveOut, 64, expected), message);
+  };
+
+  bool ok = true;
+  ok &= liveOut("root_dtor", 0,
+                "root dtor tail-calling a void helper got ABI return live-out");
+  ok &= liveOut("erase_tree", 0,
+                "void helper's void/entry exit sources leaked ABI return live-out");
+  return ok && verifyOk(module,
+                        "module failed verifier after void helper tail call");
+}
+
 } // namespace
 
 int main() {
@@ -1111,6 +1334,8 @@ int main() {
   ok &= testIndirectCallTargetOperandDemandsEntryParam();
   ok &= testMulByConstantTrailingZerosNarrowsDemand();
   ok &= testRootFunctionWithUnwrittenReturnPathSkipsAbiReturnLive();
+  ok &= testRootFunctionEndingInKnownVoidDeleteCallSkipsAbiReturnLive();
+  ok &= testRootFunctionTailCallingVoidInternalHelperSkipsAbiReturnLive();
   ok &= testFrameICmpDoesNotCauseFrameEscape();
   ok &= testEscapedFrameSkipsProvenCalleeSavedPrologueStore();
   return ok ? 0 : 1;

@@ -1134,6 +1134,13 @@ private:
           }
         }
       }
+      // 出口值全部来自已知 void 外部调用的 clobber 或未写入的入口值：
+      // 该根函数没有真正的返回值，不能注入 ABI 返回槽的出口活跃性。
+      std::set<const llvm::Function *> visitedFunctions;
+      if (exitRegisterHasOnlyVoidOrEntrySources(function, global,
+                                                visitedFunctions)) {
+        return;
+      }
     }
     llvm::APInt mask(width, 0);
     if (slot.SizeBits != 0) {
@@ -1181,6 +1188,142 @@ private:
       }
     }
     return nullptr;
+  }
+
+  // 判断一个出口值最终的来源是否只是“已知 void 外部调用造成的 clobber”或
+  // “从未写过的入口值”。用于识别析构 / 清除树这类根函数：它们的出口值不是
+  // 真正的返回值。visitedValues 用来截断循环 PHI / 递归调用形成环。
+  bool exitValueIsVoidOrEntrySource(
+      llvm::Value *value, llvm::Function &function, llvm::GlobalVariable *global,
+      std::set<const llvm::Value *> &visitedValues,
+      std::set<const llvm::Function *> &visitedFunctions) {
+    if (value == nullptr) {
+      return false;
+    }
+    if (!visitedValues.insert(value).second) {
+      // 环上回边：循环 PHI 或递归自调。外层至少要有一条非自环来源，否则
+      // 单靠回边不能证明出口值来自 void/入口值。
+      return true;
+    }
+    if (auto *cast = llvm::dyn_cast<llvm::CastInst>(value)) {
+      return exitValueIsVoidOrEntrySource(cast->getOperand(0), function, global,
+                                          visitedValues, visitedFunctions);
+    }
+    if (auto *phi = llvm::dyn_cast<llvm::PHINode>(value)) {
+      if (phi->getNumIncomingValues() == 0) {
+        return false;
+      }
+      for (unsigned index = 0; index < phi->getNumIncomingValues(); ++index) {
+        if (!exitValueIsVoidOrEntrySource(phi->getIncomingValue(index),
+                                          function, global, visitedValues,
+                                          visitedFunctions)) {
+          return false;
+        }
+      }
+      return true;
+    }
+    auto *call = llvm::dyn_cast<llvm::CallInst>(value);
+    if (call == nullptr) {
+      // ConstantInt / Add / Load 等真实计算值：不是 void/入口来源。
+      return false;
+    }
+    std::optional<NativeRegisterBoundaryInfo> boundary =
+        parseNativeRegisterBoundary(*call);
+    if (!boundary) {
+      return false;
+    }
+    if (boundary->Kind == NativeRegisterBoundaryKind::Entry) {
+      return boundary->Global == global;
+    }
+    if (boundary->Kind != NativeRegisterBoundaryKind::CallOut ||
+        boundary->Global != global) {
+      return false;
+    }
+    llvm::CallBase *owner = ownerOf(*call, *boundary);
+    if (owner == nullptr || owner->getFunction() != &function) {
+      return false;
+    }
+    llvm::Function *callee = owner->getCalledFunction();
+    if (callee == nullptr) {
+      // 间接尾调用可能真的写返回值，保守地不认定。
+      return false;
+    }
+    if (callee->isDeclaration()) {
+      // 只有已知 void / noreturn 外部调用的 clobber 才算；未知外部调用可能
+      // 返回一个真正被 caller 观察的值。
+      if (Prototypes == nullptr) {
+        return false;
+      }
+      const NativeExternalPrototype *prototype =
+          lookupNativeExternalPrototype(*Prototypes, callee->getName());
+      return prototype != nullptr &&
+             (prototype->MaxReturnRegisters == 0 || prototype->NoReturn);
+    }
+    const SummaryRegisterFact *fact = factFor(callee, global);
+    if (fact == nullptr) {
+      return false;
+    }
+    unsigned width = Widths[global];
+    if (normalize(fact->MayBeDefinedMask, width).isZero()) {
+      // callee 不改写该寄存器，call_out 透传调用前的值。
+      return exitValueIsVoidOrEntrySource(boundary->Value, function, global,
+                                          visitedValues, visitedFunctions);
+    }
+    // callee 可能改写该寄存器：只有 callee 自己的全部低字节出口也只来自
+    // void/入口值时才认定。
+    return exitRegisterHasOnlyVoidOrEntrySources(*callee, global,
+                                                 visitedFunctions);
+  }
+
+  // 函数内与 global 的低 8 位 [0, 8) 重叠的全部 exit 节点是否都只来自
+  // void/入口值。要求至少一条低字节 exit，且至少一条不是纯自递归的证据，
+  // 避免只靠递归回边就得到真值。
+  bool exitRegisterHasOnlyVoidOrEntrySources(
+      llvm::Function &function, llvm::GlobalVariable *global,
+      std::set<const llvm::Function *> &visitedFunctions) {
+    if (!visitedFunctions.insert(&function).second) {
+      // 自递归（例如 erase_tree 调自身）：由非递归出口决定。
+      return true;
+    }
+    auto exitsIt = ExitNodes.find(&function);
+    if (exitsIt == ExitNodes.end()) {
+      return false;
+    }
+    bool hasLowByteExit = false;
+    bool hasRealEvidence = false;
+    for (llvm::CallInst *node : exitsIt->second) {
+      std::optional<NativeRegisterBoundaryInfo> boundary =
+          parseNativeRegisterBoundary(*node);
+      if (!boundary || boundary->Global != global || boundary->BitWidth == 0 ||
+          boundary->BitOffset >= 8) {
+        continue;
+      }
+      hasLowByteExit = true;
+      // 直接以本函数为 callee 的尾调用只是自递归回边，不算真实证据。
+      bool selfRecursive = false;
+      llvm::Value *source = boundary->Value;
+      while (auto *cast = llvm::dyn_cast_or_null<llvm::CastInst>(source)) {
+        source = cast->getOperand(0);
+      }
+      if (auto *sourceCall = llvm::dyn_cast_or_null<llvm::CallInst>(source)) {
+        if (std::optional<NativeRegisterBoundaryInfo> sourceBoundary =
+                parseNativeRegisterBoundary(*sourceCall)) {
+          if (sourceBoundary->Kind == NativeRegisterBoundaryKind::CallOut) {
+            llvm::CallBase *owner = ownerOf(*sourceCall, *sourceBoundary);
+            selfRecursive = owner != nullptr &&
+                            owner->getCalledFunction() == &function;
+          }
+        }
+      }
+      std::set<const llvm::Value *> visitedValues;
+      if (!exitValueIsVoidOrEntrySource(boundary->Value, function, global,
+                                        visitedValues, visitedFunctions)) {
+        return false;
+      }
+      if (!selfRecursive) {
+        hasRealEvidence = true;
+      }    }
+    return hasLowByteExit && hasRealEvidence;
   }
 
   // ReturnEntry 单边并入 EntryDemanded 前的边界闭合判据。callee 入口形参
