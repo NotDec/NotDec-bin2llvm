@@ -750,6 +750,352 @@ bool testPtrToIntDerivedFrameEscape() {
          verifyOk(module, "module failed verifier after ptrtoint frame escape");
 }
 
+// 间接调用目标操作数：目标来自入口寄存器时，调用点必须观察该操作数，否则
+// 目标寄存器的入口活跃性为空，函数指针形参会在 Phase 2/3 丢失并留下
+// `inttoptr %RCX.entry` 的寄存器读。
+bool testIndirectCallTargetOperandDemandsEntryParam() {
+  llvm::LLVMContext context;
+  llvm::Module module("demand-indirect-target", context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAbi(module);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::GlobalVariable *rcx = createRegisterGlobal(module, "RCX");
+  (void)createRegisterGlobal(module, "RSP");
+
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *function = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "indirect_target_user",
+      module);
+  llvm::IRBuilder<> builder(
+      llvm::BasicBlock::Create(context, "entry", function));
+  llvm::Value *entryRcx = notdec::bin2llvm::createNativeRegisterBoundary(
+      builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, rcx, i64,
+      64, 0, nullptr, "RCX.entry");
+  llvm::Value *target =
+      builder.CreateIntToPtr(entryRcx, builder.getPtrTy(), "callback.target");
+  builder.CreateCall(voidType, target);
+  builder.CreateRetVoid();
+
+  overrideRegisterSummaryMasks(*function, "RCX", llvm::APInt::getAllOnes(64),
+                               llvm::APInt(64, 0), llvm::APInt(64, 0));
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  const auto *facts = functionFacts(summary, "indirect_target_user");
+  bool ok = expect(facts != nullptr, "indirect target function facts missing");
+  if (facts != nullptr) {
+    const auto *rcxFacts = registerFacts(*facts, "RCX");
+    ok &= expect(rcxFacts != nullptr, "indirect target RCX facts missing");
+    ok &= expect(rcxFacts != nullptr &&
+                     maskEquals(rcxFacts->EntryDemanded, 64, ~0ULL),
+                 "indirect call target operand did not demand the entry value");
+  }
+  return ok &&
+         verifyOk(module, "module failed verifier after indirect target");
+}
+
+// 常量乘数的尾随零位：`(x >> 8) * -256` 的结果低 8 位恒为零，只观察结果的
+// 低 32 位时，x 的 bit 32..39 不应被观察。奇数常量与非常量乘数仍按进位从
+// bit 0 连续观察。
+bool testMulByConstantTrailingZerosNarrowsDemand() {
+  llvm::LLVMContext context;
+  llvm::Module module("demand-mul-trailing-zeros", context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAbi(module);
+  llvm::Type *i32 = llvm::Type::getInt32Ty(context);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::GlobalVariable *rcx = createRegisterGlobal(module, "RCX");
+  (void)createRegisterGlobal(module, "RSP");
+  auto *sink = new llvm::GlobalVariable(
+      module, i32, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "mul_sink");
+
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  auto build = [&](llvm::StringRef name, bool trailingZeroMultiplier,
+                   bool nonConstant) {
+    llvm::Function *function = llvm::Function::Create(
+        voidType, llvm::GlobalValue::InternalLinkage, name, module);
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", function));
+    llvm::Value *entry = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, rcx, i64,
+        64, 0, nullptr, "RCX.entry");
+    llvm::Value *shifted = builder.CreateLShr(
+        entry, llvm::ConstantInt::get(i64, 8), "shifted");
+    llvm::Value *low = builder.CreateTrunc(shifted, i32, "low");
+    llvm::Value *product = nullptr;
+    if (nonConstant) {
+      product = builder.CreateMul(low, low, "product");
+    } else {
+      uint64_t multiplier = trailingZeroMultiplier ? 0xffffff00ULL : 3ULL;
+      product = builder.CreateMul(low,
+                                  llvm::ConstantInt::get(i32, multiplier),
+                                  "product");
+    }
+    builder.CreateStore(product, sink);
+    builder.CreateRetVoid();
+    overrideRegisterSummaryMasks(*function, "RCX",
+                                 llvm::APInt::getAllOnes(64),
+                                 llvm::APInt(64, 0), llvm::APInt(64, 0));
+  };
+
+  build("mul_trailing_zeros", true, false);
+  build("mul_odd_constant", false, false);
+  build("mul_non_constant", false, true);
+
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  auto entryDemand = [&](llvm::StringRef name, uint64_t expected,
+                         const char *message) {
+    const auto *facts = functionFacts(summary, name);
+    if (!expect(facts != nullptr, "mul function facts missing")) {
+      return false;
+    }
+    const auto *rcxFacts = registerFacts(*facts, "RCX");
+    if (!expect(rcxFacts != nullptr, "mul RCX facts missing")) {
+      return false;
+    }
+    return expect(maskEquals(rcxFacts->EntryDemanded, 64, expected), message);
+  };
+
+  bool ok = true;
+  ok &= entryDemand("mul_trailing_zeros", 0xffffff00ULL,
+                    "mul by -256 still observed bits 32..39 of the entry value");
+  ok &= entryDemand("mul_odd_constant", 0xffffffff00ULL,
+                    "mul by an odd constant no longer propagates low carry bits");
+  ok &= entryDemand("mul_non_constant", 0xffffffff00ULL,
+                    "mul by a non-constant no longer propagates low carry bits");
+  return ok && verifyOk(module, "module failed verifier after mul narrowing");
+}
+
+// 根函数返回槽：结构效应事实里入口 RAX 低字节可以原样到达出口、且从未被
+// 读，说明存在一条完全未写返回寄存器的正常 ret 路径，该根函数是 void，不能
+// 注入 ABI 返回槽的出口活跃性。对照组低字节必被定值，仍要注入。
+bool testRootFunctionWithUnwrittenReturnPathSkipsAbiReturnLive() {
+  llvm::LLVMContext context;
+  llvm::Module module("demand-root-return-liveness", context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAbi(module);
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  (void)createRegisterGlobal(module, "RSP");
+  auto *condition = new llvm::GlobalVariable(
+      module, llvm::Type::getInt1Ty(context), false,
+      llvm::GlobalValue::ExternalLinkage, nullptr, "root_condition");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *release = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "root_release", module);
+  (void)release;
+
+  auto buildRoot = [&](llvm::StringRef name) {
+    llvm::Function *function = llvm::Function::Create(
+        voidType, llvm::GlobalValue::InternalLinkage, name, module);
+    llvm::BasicBlock *entry =
+        llvm::BasicBlock::Create(context, "entry", function);
+    llvm::BasicBlock *releaseBlock =
+        llvm::BasicBlock::Create(context, "release", function);
+    llvm::BasicBlock *exit =
+        llvm::BasicBlock::Create(context, "exit", function);
+    llvm::IRBuilder<> builder(entry);
+    llvm::Value *take = builder.CreateLoad(
+        llvm::Type::getInt1Ty(context), condition, "take");
+    builder.CreateCondBr(take, releaseBlock, exit);
+    llvm::IRBuilder<> releaseBuilder(releaseBlock);
+    releaseBuilder.CreateCall(release);
+    releaseBuilder.CreateBr(exit);
+    llvm::IRBuilder<> exitBuilder(exit);
+    exitBuilder.CreateRetVoid();
+    return function;
+  };
+
+  llvm::Function *voidRoot = buildRoot("unwritten_void_root");
+  llvm::Function *boolRoot = buildRoot("bool_root");
+  // void 析构：RAX 从未被读，未定值的入口低字节可以到达出口；另一分支调用
+  // 释放函数时 RAX 被 clobber，所以 MayBeDefined 非零。
+  overrideRegisterSummaryMasks(*voidRoot, "RAX", llvm::APInt(64, 0),
+                               llvm::APInt::getAllOnes(64),
+                               llvm::APInt::getAllOnes(64));
+  // bool 根函数：低字节必被定值，不满足“未写返回寄存器”的判据。
+  overrideRegisterSummaryMasks(*boolRoot, "RAX", llvm::APInt(64, 0),
+                               llvm::APInt(64, 0xffffffffffffff00ULL),
+                               llvm::APInt::getAllOnes(64));
+
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  auto liveOut = [&](llvm::StringRef name, uint64_t expected,
+                     const char *message) {
+    const auto *facts = functionFacts(summary, name);
+    if (!expect(facts != nullptr, "root function facts missing")) {
+      return false;
+    }
+    const auto *raxFacts = registerFacts(*facts, "RAX");
+    if (!expect(raxFacts != nullptr, "root RAX facts missing")) {
+      return false;
+    }
+    return expect(maskEquals(raxFacts->LiveOut, 64, expected), message);
+  };
+
+  bool ok = true;
+  ok &= liveOut("unwritten_void_root", 0,
+                "void root with an unwritten return path got ABI return live-out");
+  ok &= liveOut("bool_root", ~0ULL,
+                "bool root lost its ABI return live-out");
+  return ok &&
+         verifyOk(module, "module failed verifier after root return liveness");
+}
+
+// 帧地址参与比较只产生 i1，不构成逃逸。帧未逃逸时，未被 load 的序言保存
+// 不属于初始观察值，callee-saved 入口值不应进入入口活跃性。
+bool testFrameICmpDoesNotCauseFrameEscape() {
+  llvm::LLVMContext context;
+  llvm::Module module("demand-frame-icmp", context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAbi(module);
+  llvm::Type *i1 = llvm::Type::getInt1Ty(context);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::GlobalVariable *rbx = createRegisterGlobal(module, "RBX");
+  (void)createRegisterGlobal(module, "RSP");
+  auto *flag = new llvm::GlobalVariable(
+      module, i1, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "frame_cmp_flag");
+
+  llvm::FunctionCallee keep = module.getOrInsertFunction(
+      "notdec.register.native_frame.keep",
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context),
+                              {llvm::PointerType::get(context, 0)}, false));
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *function = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "frame_icmp_only", module);
+  llvm::IRBuilder<> builder(
+      llvm::BasicBlock::Create(context, "entry", function));
+  llvm::Value *entryRbx = notdec::bin2llvm::createNativeRegisterBoundary(
+      builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, rbx, i64,
+      64, 0, nullptr, "RBX.entry");
+  llvm::AllocaInst *frame =
+      builder.CreateAlloca(llvm::ArrayType::get(builder.getInt8Ty(), 32),
+                           nullptr, "notdec_stack.native");
+  builder.CreateCall(keep, {frame});
+  llvm::Value *slot =
+      builder.CreateInBoundsGEP(builder.getInt8Ty(), frame, {builder.getInt64(8)},
+                                "frame.slot");
+  builder.CreateStore(entryRbx, slot);
+  llvm::Value *limit =
+      builder.CreateIntToPtr(builder.getInt64(-25), builder.getPtrTy(),
+                             "frame.limit");
+  llvm::Value *outside =
+      builder.CreateICmpUGT(frame, limit, "frame.outside");
+  builder.CreateStore(outside, flag);
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  const auto *facts = functionFacts(summary, "frame_icmp_only");
+  bool ok = expect(facts != nullptr, "frame icmp function facts missing");
+  if (facts != nullptr) {
+    const auto *rbxFacts = registerFacts(*facts, "RBX");
+    ok &= expect(rbxFacts != nullptr, "frame icmp RBX facts missing");
+    ok &= expect(rbxFacts != nullptr &&
+                     maskEquals(rbxFacts->EntryDemanded, 64, 0),
+                 "frame comparison made the dead prologue save observable");
+  }
+  return ok && verifyOk(module, "module failed verifier after frame icmp");
+}
+
+// 逃逸帧上的 callee-saved 序言保存：整宽入口节点 + ABI Unaffected + 结构
+// 效应事实证明纯保存/恢复 + 没有同区间的 ptrtoint，跳过该保存；作为对照，
+// 普通入口参数 RDI 存进同一逃逸帧仍必须被观察。
+bool testEscapedFrameSkipsProvenCalleeSavedPrologueStore() {
+  llvm::LLVMContext context;
+  llvm::Module module("demand-escaped-frame-prologue", context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAbi(module);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::GlobalVariable *rbx = createRegisterGlobal(module, "RBX");
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  (void)createRegisterGlobal(module, "RSP");
+
+  llvm::FunctionCallee keep = module.getOrInsertFunction(
+      "notdec.register.native_frame.keep",
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context),
+                              {llvm::PointerType::get(context, 0)}, false));
+  llvm::Function *sink = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {i64}, false),
+      llvm::GlobalValue::ExternalLinkage, "escaped_frame_sink", module);
+  (void)sink;
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *function = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "escaped_frame_prologue",
+      module);
+  llvm::IRBuilder<> builder(
+      llvm::BasicBlock::Create(context, "entry", function));
+  llvm::Value *entryRbx = notdec::bin2llvm::createNativeRegisterBoundary(
+      builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, rbx, i64,
+      64, 0, nullptr, "RBX.entry");
+  llvm::Value *entryRdi = notdec::bin2llvm::createNativeRegisterBoundary(
+      builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, rdi, i64,
+      64, 0, nullptr, "RDI.entry");
+  llvm::AllocaInst *frame =
+      builder.CreateAlloca(llvm::ArrayType::get(builder.getInt8Ty(), 32),
+                           nullptr, "notdec_stack.native");
+  builder.CreateCall(keep, {frame});
+  llvm::Value *savedRbx =
+      builder.CreateInBoundsGEP(builder.getInt8Ty(), frame, {builder.getInt64(8)},
+                                "frame.saved_rbx");
+  builder.CreateStore(entryRbx, savedRbx);
+  llvm::Value *savedRdi = builder.CreateInBoundsGEP(
+      builder.getInt8Ty(), frame, {builder.getInt64(16)}, "frame.saved_rdi");
+  builder.CreateStore(entryRdi, savedRdi);
+  // 偏移 0 的局部缓冲区经 ptrtoint 交给外部函数，整帧因此逃逸。
+  llvm::Value *frameInt = builder.CreatePtrToInt(frame, i64, "frame.int");
+  builder.CreateCall(sink, {frameInt});
+  builder.CreateRetVoid();
+
+  overrideRegisterSummaryMasks(*function, "RBX", llvm::APInt(64, 0),
+                               llvm::APInt::getAllOnes(64),
+                               llvm::APInt(64, 0));
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  const auto *facts = functionFacts(summary, "escaped_frame_prologue");
+  bool ok = expect(facts != nullptr, "escaped frame function facts missing");
+  if (facts != nullptr) {
+    const auto *rbxFacts = registerFacts(*facts, "RBX");
+    const auto *rdiFacts = registerFacts(*facts, "RDI");
+    ok &= expect(rbxFacts != nullptr, "escaped frame RBX facts missing");
+    ok &= expect(rdiFacts != nullptr, "escaped frame RDI facts missing");
+    ok &= expect(rbxFacts != nullptr &&
+                     maskEquals(rbxFacts->EntryDemanded, 64, 0),
+                 "proven callee-saved prologue store was observed on an escaped frame");
+    ok &= expect(rdiFacts != nullptr &&
+                     maskEquals(rdiFacts->EntryDemanded, 64, ~0ULL),
+                 "ordinary parameter store on an escaped frame was not observed");
+  }
+  return ok &&
+         verifyOk(module, "module failed verifier after escaped frame prologue");
+}
+
 } // namespace
 
 int main() {
@@ -762,5 +1108,10 @@ int main() {
   ok &= testExternalCallBoundaryRead();
   ok &= testNonEscapingFrameUseClosure();
   ok &= testPtrToIntDerivedFrameEscape();
+  ok &= testIndirectCallTargetOperandDemandsEntryParam();
+  ok &= testMulByConstantTrailingZerosNarrowsDemand();
+  ok &= testRootFunctionWithUnwrittenReturnPathSkipsAbiReturnLive();
+  ok &= testFrameICmpDoesNotCauseFrameEscape();
+  ok &= testEscapedFrameSkipsProvenCalleeSavedPrologueStore();
   return ok ? 0 : 1;
 }

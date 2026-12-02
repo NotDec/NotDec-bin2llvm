@@ -122,6 +122,10 @@ bool nativeFrameEscapes(llvm::AllocaInst &frame) {
         worklist.push_back(gep);
         continue;
       }
+      if (llvm::isa<llvm::ICmpInst>(user)) {
+        // 比较只产生 i1，既不捕获指针，也不会经该指针写内存。
+        continue;
+      }
       if (auto *cast = llvm::dyn_cast<llvm::PtrToIntInst>(user)) {
         if (cast->getOperand(0) != value) {
           return true;
@@ -548,8 +552,10 @@ private:
     return it->second.get();
   }
 
+  // 解析指针落在哪个 native frame 的常量偏移上，不判断帧是否逃逸。逃逸帧上
+  // 的序言保存仍需要这个偏移来确认它没有被同帧的地址取整使用真正观察。
   std::optional<NativeStackAddress>
-  nonEscapingFrameAddress(llvm::Instruction &instruction, llvm::Value *pointer) {
+  frameAddress(llvm::Instruction &instruction, llvm::Value *pointer) {
     llvm::Function *function = instruction.getFunction();
     if (function == nullptr) {
       return std::nullopt;
@@ -564,10 +570,99 @@ private:
       return std::nullopt;
     }
     auto *base = llvm::dyn_cast_or_null<llvm::AllocaInst>(address->Base);
-    if (base == nullptr || NonEscapingFrames.count(base) == 0) {
+    if (base == nullptr) {
       return std::nullopt;
     }
     return address;
+  }
+
+  std::optional<NativeStackAddress>
+  nonEscapingFrameAddress(llvm::Instruction &instruction, llvm::Value *pointer) {
+    std::optional<NativeStackAddress> address =
+        frameAddress(instruction, pointer);
+    if (!address) {
+      return std::nullopt;
+    }
+    auto *base = llvm::cast<llvm::AllocaInst>(address->Base);
+    if (NonEscapingFrames.count(base) == 0) {
+      return std::nullopt;
+    }
+    return address;
+  }
+
+  // 逃逸帧上已证保留的 callee-saved 序言保存：存进帧槽的是整宽入口边界
+  // 节点，寄存器属于 ABI Unaffected，且本函数的结构效应事实表明它从不读
+  // 入口值、也从不定义它（只保存/恢复）。若帧内没有 ptrtoint 的常量偏移落
+  // 在该 store 的字节区间内，该保存不会成为任何观察者的值来源，跳过它以免
+  // 把死序言保存拉进入口活跃性。
+  bool isProvenCalleeSavedFrameStore(llvm::StoreInst &store) {
+    llvm::Function *function = store.getFunction();
+    if (function == nullptr) {
+      return false;
+    }
+    std::optional<NativeStackAddress> address =
+        frameAddress(store, store.getPointerOperand());
+    if (!address) {
+      return false;
+    }
+    auto *base = llvm::cast<llvm::AllocaInst>(address->Base);
+    auto *entryCall =
+        llvm::dyn_cast<llvm::CallInst>(store.getValueOperand());
+    if (entryCall == nullptr) {
+      return false;
+    }
+    std::optional<NativeRegisterBoundaryInfo> boundary =
+        parseNativeRegisterBoundary(*entryCall);
+    if (!boundary || boundary->Kind != NativeRegisterBoundaryKind::Entry ||
+        boundary->Global == nullptr || boundary->BitOffset != 0) {
+      return false;
+    }
+    auto widthIt = Widths.find(boundary->Global);
+    if (widthIt == Widths.end() || boundary->BitWidth != widthIt->second) {
+      return false;
+    }
+    auto unitIt = Units.find(boundary->Global);
+    if (unitIt == Units.end() ||
+        Abi.Unaffected.count(unitIt->second.Name) == 0) {
+      return false;
+    }
+    const SummaryRegisterFact *fact = factFor(function, boundary->Global);
+    if (fact == nullptr) {
+      return false;
+    }
+    unsigned width = widthIt->second;
+    llvm::APInt rawUse = normalize(
+        fact->RawMayUseEntryMask.getBitWidth() != 0
+            ? fact->RawMayUseEntryMask
+            : fact->MayUseEntryMask,
+        width);
+    if (!rawUse.isZero() ||
+        !normalize(fact->MayBeDefinedMask, width).isZero()) {
+      return false;
+    }
+    uint64_t size = Module.getDataLayout()
+                        .getTypeStoreSize(store.getValueOperand()->getType())
+                        .getFixedValue();
+    if (size == 0) {
+      return false;
+    }
+    int64_t offset = address->Offset;
+    for (llvm::Instruction &candidate : llvm::instructions(*function)) {
+      auto *ptrToInt = llvm::dyn_cast<llvm::PtrToIntInst>(&candidate);
+      if (ptrToInt == nullptr) {
+        continue;
+      }
+      std::optional<NativeStackAddress> castAddress =
+          frameAddress(*ptrToInt, ptrToInt->getOperand(0));
+      if (!castAddress || castAddress->Base != base) {
+        continue;
+      }
+      if (castAddress->Offset >= offset &&
+          castAddress->Offset < offset + static_cast<int64_t>(size)) {
+        return false;
+      }
+    }
+    return true;
   }
 
   void indexFrameAccesses() {
@@ -872,6 +967,11 @@ private:
           if (nonEscapingFrameAddress(*store, store->getPointerOperand())) {
             continue;
           }
+          // 帧因其他局部缓冲区逃逸时，顶部已证保留的 callee-saved 序言保存
+          // 仍不是观察点：它的值不会被任何 load/ptrtoint 使用观察到。
+          if (isProvenCalleeSavedFrameStore(*store)) {
+            continue;
+          }
           initializeAddressChain(store->getPointerOperand());
           enqueue(store->getValueOperand(), fullMaskFor(store->getValueOperand()));
           continue;
@@ -957,6 +1057,13 @@ private:
         for (llvm::Value *arg : call->args()) {
           enqueue(arg, fullMaskFor(arg));
         }
+        // 间接调用的目标操作数同样是调用点必须观察的值：目标来自入口寄存器
+        // 时，它必须进入该寄存器的入口活跃性并成为函数指针形参。
+        if (call->getCalledFunction() == nullptr ||
+            !llvm::isa<llvm::Function>(
+                call->getCalledOperand()->stripPointerCasts())) {
+          initializeAddressChain(call->getCalledOperand());
+        }
       }
     }
   }
@@ -1004,6 +1111,30 @@ private:
       return;
     }
     unsigned width = Widths[global];
+    if (!Options.Sound && Abi.Inputs.count(slot.UnitName) == 0 &&
+        !isNativeVarArgFunction(function)) {
+      // 无调用者的根函数不一定是返回值函数：析构 / `_M_erase` 这类 void
+      // 函数可能在一条正常 ret 路径上从未写过返回寄存器。结构效应事实里
+      // “入口值低字节可以原样到达出口、且从未被读”说明该路径存在，此时不
+      // 能注入 ABI 返回槽的出口活跃性。
+      if (const SummaryRegisterFact *fact = factFor(&function, global)) {
+        if (normalize(fact->MayBeDefinedMask, width).isZero()) {
+          return;
+        }
+        llvm::APInt rawUse = normalize(
+            fact->RawMayUseEntryMask.getBitWidth() != 0
+                ? fact->RawMayUseEntryMask
+                : fact->MayUseEntryMask,
+            width);
+        llvm::APInt mayEntry = normalize(fact->MayBeEntryMask, width);
+        if (rawUse.isZero() && width >= 8) {
+          llvm::APInt lowByte = llvm::APInt::getLowBitsSet(width, 8);
+          if ((mayEntry & lowByte) == lowByte) {
+            return;
+          }
+        }
+      }
+    }
     llvm::APInt mask(width, 0);
     if (slot.SizeBits != 0) {
       mask = rangeMask(width, slot.OffsetBits, slot.SizeBits);
@@ -1489,11 +1620,10 @@ private:
       }
       return;
     case llvm::Instruction::Add:
-    case llvm::Instruction::Sub:
-    case llvm::Instruction::Mul: {
+    case llvm::Instruction::Sub: {
       // 低位进位会一路影响最高被观察位：即使只观察结果的 bit 12..63
       // （例如 `(x + 4095) & -4096`），bit 0..11 的进位也决定这些高位。
-      // 因此 Add/Sub/Mul 的任一操作数都要从 bit 0 连续观察到结果最高位。
+      // 因此 Add/Sub 的任一操作数都要从 bit 0 连续观察到结果最高位。
       if (bits.isZero()) {
         return;
       }
@@ -1501,6 +1631,34 @@ private:
           bits.getBitWidth(), bits.getActiveBits());
       enqueueOperand(0, operandBits);
       enqueueOperand(1, operandBits);
+      return;
+    }
+    case llvm::Instruction::Mul: {
+      // 常量乘数的尾随零位会让结果低 tz 位恒为零：只观察结果的 bit
+      // [0, active) 时，该操作数只需从 bit 0 观察到 active - tz
+      // （例如 `(x >> 8) * -256` 只观察 x 的 bit 8..31）。
+      if (bits.isZero()) {
+        return;
+      }
+      unsigned width = bits.getBitWidth();
+      unsigned active = bits.getActiveBits();
+      for (unsigned index = 0; index < 2; ++index) {
+        auto *otherConst = llvm::dyn_cast<llvm::ConstantInt>(
+            inst.getOperand(1 - index));
+        if (otherConst != nullptr) {
+          if (otherConst->isZero()) {
+            continue;
+          }
+          unsigned trailingZeros = otherConst->getValue().countr_zero();
+          if (active > trailingZeros) {
+            enqueueOperand(index,
+                           llvm::APInt::getLowBitsSet(
+                               width, active - trailingZeros));
+          }
+          continue;
+        }
+        enqueueOperand(index, llvm::APInt::getLowBitsSet(width, active));
+      }
       return;
     }
     default:
