@@ -7438,10 +7438,9 @@ bool testAbiUndefinedValuesAreAuditedSeparately() {
 //   notdec.partial_write.i64.i32(@RAX, %low, 0)   ; 写 EAX，[8:32) 也必须是新值
 //   notdec.partial_write.i64.i32(@RAX, 0, 32)     ; 显式清 [32:64)
 //
-// 也就是说 [0:32) 里没有被读到的高位仍然是"写出的 0"，不是旧值。B 模式
-// （NarrowDeclaredWriteWidth）会把这条写改窄成 .i8，[8:32) 于是退回旧值；
-// 默认关闭之后必须看不到这种声明宽度改写，且调用者对 RAX 的 64 位读必须
-// 由零扩展的返回值承载。
+// 也就是说 [0:32) 里没有被读到的高位仍然是"写出的 0"，不是旧值。按声明宽度
+// 窄化（B 模式）会把这条写改窄成 .i8，[8:32) 于是退回旧值；该模式默认关闭，所以
+// 必须看不到这种声明宽度改写，且调用者对 RAX 的 64 位读必须由零扩展的返回值承载。
 llvm::Value *low32ReturnedScalar(llvm::Value *value) {
   if (auto *insert = llvm::dyn_cast<llvm::InsertValueInst>(value)) {
     if (insert->getNumIndices() == 1 && insert->getIndices()[0] == 0) {

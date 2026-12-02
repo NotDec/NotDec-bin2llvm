@@ -1,9 +1,5 @@
 #include "RegisterSummaryInternal.h"
 
-#include "llvm/Support/FileSystem.h"
-#include "llvm/Support/raw_ostream.h"
-
-
 namespace notdec::bin2llvm {
 
 Analyzer::Analyzer(llvm::Module &module, NativeRegisterSummaryOptions options)
@@ -33,48 +29,7 @@ NativeRegisterSummary Analyzer::run() {
       if (Options.PrintSummary) {
         reportUnobservableInputs();
       }
-      if (Options.NarrowPartialAccesses) {
-        // 第一遍：带值层的两层定点，收集"读只要 N 位 / 写只有 N 位被观察"
-        // （WidthPlans），生成到 IR 后重算前向 summary。
-        UseDemandedBitsLayer = true;
-        runTopDownLiveness();
-        if (const char *dumpPath = ::getenv("NOTDEC_DUMP_PRE_NARROW")) {
-          std::error_code ec;
-          llvm::raw_fd_ostream out(dumpPath, ec);
-          if (!ec) {
-            Module.print(out, nullptr);
-          }
-        }
-        const uint64_t narrowed = applyPartialWidthNarrowing();
-        if (const char *dumpPath = ::getenv("NOTDEC_DUMP_POST_NARROW")) {
-          std::error_code ec;
-          llvm::raw_fd_ostream out(dumpPath, ec);
-          if (!ec) {
-            Module.print(out, nullptr);
-          }
-        }
-        if (narrowed != 0) {
-          if (Options.PrintSummary) {
-            llvm::errs() << "register partial width narrowing: rewrites="
-                         << narrowed << '\n';
-          }
-          Liveness.clear();
-          LivenessEdges.clear();
-          ReturnEntryLivenessEdges.clear();
-          DeadRegisterWrites.clear();
-          runBottomUp();
-        }
-        // 最后一遍活跃性只走寄存器层：宽度已经是 IR 的事实，不再需要值层
-        // 的"读需要多少位" 初始观察值逻辑。
-        UseDemandedBitsLayer = false;
-        Liveness.clear();
-        LivenessEdges.clear();
-        ReturnEntryLivenessEdges.clear();
-        DeadRegisterWrites.clear();
-        runTopDownLiveness();
-      } else {
-        runTopDownLiveness();
-      }
+      runTopDownLiveness();
       LivenessOriginReports = computeLivenessOrigins();
       if (Options.PrintSummary) {
         reportWriteObservations();
@@ -193,8 +148,8 @@ void Analyzer::runBottomUp() {
     // 收敛到最小不动点（may 分析的正确解）。declaration / 间接调用仍然没有条目，
     // 继续走 clobber 路径。
     //
-    // 每次 runBottomUp 都要重来：窄化之后的第二次求解如果复用窄化前的 effect，
-    // 过宽的读/写会被带进来，从大值出发是收不回去的。
+    // 每次 runBottomUp 都要重来：如果复用旧 effect，过宽的读/写会被带进来，
+    // 从大值出发是收不回去的。
     Effects.clear();
     for (llvm::Function *function : Functions) {
       Effects[function] = FunctionEffect{};

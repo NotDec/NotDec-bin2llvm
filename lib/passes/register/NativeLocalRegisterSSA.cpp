@@ -249,9 +249,6 @@ runNativeLocalRegisterSSA(llvm::Module &module,
   summaryOptions.UnknownExternalInputPolicy =
       NativeRegisterUnknownExternalInputPolicy::NoInputs;
   summaryOptions.RunTopDownLiveness = options.UseLiveOutFacts;
-  summaryOptions.NarrowPartialAccesses = false;
-  summaryOptions.NarrowPartialWriteValues = false;
-  summaryOptions.NarrowDeclaredWriteWidth = false;
   // 未知外部/已知 vararg 的调用点证据只在底部向上状态稳定时采集。这里仍然
   // 是只读 pre-pass，不能用 top-down 活跃性改写证据语义。
   summaryOptions.CollectExternalCallsiteEvidence = true;
@@ -371,9 +368,6 @@ runNativeLocalRegisterSSA(llvm::Module &module,
         NativeRegisterUnknownExternalInputPolicy::NoInputs;
     refreshOptions.RunTopDownLiveness = options.UseLiveOutFacts;
     refreshOptions.CollectExternalCallsiteEvidence = false;
-    refreshOptions.NarrowPartialAccesses = false;
-    refreshOptions.NarrowPartialWriteValues = false;
-    refreshOptions.NarrowDeclaredWriteWidth = false;
     NativeRegisterSummary refreshedSummary =
         runNativeRegisterSummary(module, refreshOptions);
     facts = summaryFactsByFunction(refreshedSummary, module);

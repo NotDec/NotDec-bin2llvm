@@ -264,13 +264,8 @@ llvm::APInt lowBitsMask(unsigned width, unsigned bits);
 
 llvm::APInt trimmedMask(const llvm::APInt &mask, unsigned width);
 
-// 值层Demand：从函数内"可观察使用"反向传播位掩码，回答"这次读需要多少位"。
-//
-// 用途已经收窄：它只服务宽度窄化 pass（NarrowPartialAccesses）——把每条例读的
-// Demand位宽算出来，生成到 IR（partial_read 收窄 / 寄存器写入值截断）。最终交给
-// 签名重写/IR 重写的 facts 来自纯寄存器层 liveness（liveBeforeBlock 的
-// demandedBits == nullptr 路径），不再消费这里的掩码，所以 liveness 侧不需要再
-// 维护"读需要多少位"的初始观察值。
+// 值层 demanded bits：从函数内"可观察使用"反向传播位掩码，回答"这次读需要多少位"。
+// 当前 summary 分析路径只走纯寄存器层 liveness，不消费这里的掩码。
 //
 // observedWrites 是寄存器层反馈（见 liveBeforeBlock 的注释）：寄存器写指令 →
 // 该写之后该寄存器还会被读的位（寄存器坐标，可能为 0）。为空表示第一轮，所有
@@ -349,23 +344,6 @@ bool isIgnored(const RegisterUnit &unit,
 // DF 在 ABI 边界（函数入口、调用之后）按约定必须是 0；值侧由入口/调用点直接
 // 给常量，活跃性侧也据此跳过（见 RegisterEliminationModel.cpp 的实现注释）。
 bool isAbiBoundaryZeroRegister(llvm::StringRef name);
-
-// 活跃性定点收敛后生成到 IR 的宽度计划（result/value 坐标，已按受支持宽度取整）。
-// Reads: partial_read 调用 → 收窄后的读宽度；Writes: 寄存器写（partial_write 调用
-// 或整寄存器 store）→ 写入值里真正被观察到的低位数（0 = 不参与值窄化）。
-struct PartialWidthPlan {
-  struct ReadEntry {
-    unsigned Declared = 0;
-    unsigned Target = 0;
-  };
-  struct WriteEntry {
-    unsigned Declared = 0;
-    unsigned Target = 0;
-  };
-  std::map<llvm::CallBase *, ReadEntry> Reads;
-  std::map<llvm::LoadInst *, ReadEntry> Loads;
-  std::map<llvm::Instruction *, WriteEntry> Writes;
-};
 
 class Analyzer {
 public:
@@ -535,36 +513,15 @@ public:
 
   void initializeAbiReturnLive(FunctionLiveness &liveness) const;
 
-  // 读结果的值Demand。值层没分析到的值按满宽处理（三道保险之一，见
-  // computeDemandedBits 的注释）。
-  llvm::APInt
-  demandedBitsFor(llvm::Value *value,
-              const std::map<llvm::Value *, llvm::APInt> &demandedBits) const;
-
   std::map<llvm::Function *, RegisterLiveSet>
   analyzeCallerLiveness(llvm::Function &function);
 
-  // true = 当前这遍 liveness 用值层（读掩码 + 写观察位初始值的两层定点，供宽度
-  // 窄化收集计划）；false = 纯寄存器层（读按声明宽度、写按声明范围擦除）。
-  bool UseDemandedBitsLayer = true;
-
-  // 每个函数的宽度计划。analyzeCallerLiveness 每次覆盖该函数的表，外层 worklist
-  // 排空时留下的就是定点解。
-  std::map<llvm::Function *, PartialWidthPlan> WidthPlans;
-
-  // 把 WidthPlans 生成到 IR（读收窄 + 写值截断），返回改动条数。
-  uint64_t applyPartialWidthNarrowing();
-
-  // 块级寄存器后向走查。demandedBits 非空时（宽度窄化 pass）读按值层Demand位记账；
-  // 为空时（最终 liveness）读按 IR 里的声明宽度整段记账——宽度已经在 IR 里，不需要
-  // 值层。observedWrites 非空时额外记录每个寄存器写指令在"该写之后"仍被读的位
-  // （寄存器坐标）：写覆盖的位里只有这些位需要写入值，这是宽度窄化 pass 用来
-  // 收窄写入值的按位活跃信息。store 记录整寄存器、
-  // partial_write 记录写入位段，未写位不算该写提供的值。
+  // 块级寄存器后向走查。读按 IR 里的声明宽度整段记账；observedWrites 非空时额外
+  // 记录每个寄存器写指令在"该写之后"仍被读的位（寄存器坐标），用于诊断死写。
+  // store 记录整寄存器、partial_write 记录写入位段，未写位不算该写提供的值。
   RegisterLiveSet
   liveBeforeBlock(llvm::BasicBlock &block, RegisterLiveSet live,
                   std::map<llvm::Function *, RegisterLiveSet> &additions,
-                  const std::map<llvm::Value *, llvm::APInt> *demandedBits,
                   std::map<llvm::Instruction *, llvm::APInt> *observedWrites);
 
   void applyCallLiveness(

@@ -19,7 +19,6 @@ bool traceLivenessFor(const std::string &registerName) {
 RegisterLiveSet
   Analyzer::liveBeforeBlock(llvm::BasicBlock &block, RegisterLiveSet live,
                   std::map<llvm::Function *, RegisterLiveSet> &additions,
-                  const std::map<llvm::Value *, llvm::APInt> *demandedBits,
                   std::map<llvm::Instruction *, llvm::APInt> *observedWrites) {
     for (llvm::Instruction &inst : llvm::reverse(block)) {
       if (auto *call = llvm::dyn_cast<llvm::CallBase>(&inst)) {
@@ -27,16 +26,12 @@ RegisterLiveSet
                 parseNativeRegisterPartialRead(*call)) {
           // 只喂给"没人读"的帧槽的死读不产生Demand（见 helper 注释）。
           if (!partialReadFeedsOnlyDeadFrameSlots(*call)) {
-            // demandedBitsFor 是"读结果"的按位Demand（结果坐标，从 bit 0 起）；寄存器
-            // 活跃位要放到 partial->BitOffset 处。少了这个移位，读 DH（offset=8）
-            // 会把Demand 记到 DL 上，调用点之后真正被读的位永远进不了 callee 的
-            // LiveOut，签名就不给返回槽 → call_effect_mixed unknown。
-            // demandedBits == nullptr：纯寄存器层，读按声明宽度整段记账（宽度
-            // 已经是窄化 pass 生成过的真实宽度，不再需要值层的"读需要多少位"）。
-            llvm::APInt mask =
-                demandedBits != nullptr
-                    ? demandedBitsFor(call, *demandedBits)
-                    : llvm::APInt::getAllOnes(partial->ReadWidth);
+            // 纯寄存器层：读按声明宽度整段记账，Demand位即读取结果的
+            // [0, ReadWidth)；寄存器活跃位要放到 partial->BitOffset 处。少了
+            // 这个移位，读 DH（offset=8）会把Demand 记到 DL 上，调用点之后真正
+            // 被读的位永远进不了 callee 的 LiveOut，签名就不给返回槽 →
+            // call_effect_mixed unknown。
+            llvm::APInt mask = llvm::APInt::getAllOnes(partial->ReadWidth);
             if (partial->BitOffset != 0 && mask.getBitWidth() != 0) {
               mask = mask.zext(mask.getBitWidth() + partial->BitOffset)
                          .shl(partial->BitOffset);
@@ -127,10 +122,7 @@ RegisterLiveSet
         if (access.Unit != nullptr && !isIgnored(*access.Unit, Options) &&
             !isAbiBoundaryZeroRegister(access.Unit->Name)) {
           addLive(live, access.Unit->Global,
-                    demandedBits != nullptr
-                        ? demandedBitsFor(load, *demandedBits)
-                        : llvm::APInt::getAllOnes(
-                              registerBitWidth(*access.Unit)));
+                  llvm::APInt::getAllOnes(registerBitWidth(*access.Unit)));
         }
       }
     }

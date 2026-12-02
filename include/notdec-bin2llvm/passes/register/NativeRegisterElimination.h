@@ -41,16 +41,9 @@ struct NativeRegisterEliminationOptions {
   // 是 sound 的（hexx64/fortune 上已经抓到 noreturn 调用的实参被误判成死写，
   // 修掉之后仍有 callee-saved 返回槽上的差异）。要打开需要先把Demand 分析做成
   // 严格的上界，见 logs/20261120-01-native-liveness-dce-plan.md。
-  // 活跃性定点之后把宽度计划生成到 IR（partial_read 收窄 + 寄存器写入值截断），
-  // 最后一遍活跃性 只做寄存器层。见 logs/20261121-01-native-partial-width-ir-narrowing-plan.md。
   // 局部 Range SSA：出口锚点是否存在只看 LiveOut（需要 pre-pass 跑过只读
   // 活跃性）。默认关：只有 MayBeDefined 时对每个可能被改写的 range 都发锚点。
   bool ExitAnchorsUseLiveOut = false;
-  bool NarrowPartialAccesses = true;
-  bool NarrowPartialWriteValues = true;
-  // 改声明宽度（partial_write.i32 → .i8）：会让原本被清零的高位重新变回
-  // "可能仍是入口值"，把窄化结果反向塞回 effect 分析。Phase 0 起默认关。
-  bool NarrowDeclaredWriteWidth = false;
   bool CollapseZeroExtension = true;
   // 变参槽里"依赖 unknown 占位"的实参（原来走 vararg_unknown → poison →
   // unknown 往返）改成调用点寄存器读（partial_read / load @REG）：寄存器读保留"哪个

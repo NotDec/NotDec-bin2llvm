@@ -455,9 +455,8 @@ bool parseRegisterEliminationOptions(const Object &Options, StringRef Path,
                                      std::string &Error) {
   if (!checkKeys(Options,
                  {"sound", "residue_removal", "post_rewrite_instcombine",
-                  "vararg_recovery", "narrow_partial_accesses",
-                  "narrow_partial_write_values", "narrow_declared_write_width",
-                  "collapse_zero_extension", "unproven_vararg_bare_read",
+                  "vararg_recovery", "collapse_zero_extension",
+                  "unproven_vararg_bare_read",
                   "uncarried_clobber_bare_read",
                   "return_binding_bare_read",
                   "abi_for_all_functions",
@@ -474,12 +473,6 @@ bool parseRegisterEliminationOptions(const Object &Options, StringRef Path,
                 Elimination.PostRewriteInstCombine, Path, Error) ||
       !readBool(Options, "vararg_recovery", Elimination.VarArgRecovery, Path,
                 Error) ||
-      !readBool(Options, "narrow_partial_accesses",
-                Elimination.NarrowPartialAccesses, Path, Error) ||
-      !readBool(Options, "narrow_partial_write_values",
-                Elimination.NarrowPartialWriteValues, Path, Error) ||
-      !readBool(Options, "narrow_declared_write_width",
-                Elimination.NarrowDeclaredWriteWidth, Path, Error) ||
       !readBool(Options, "collapse_zero_extension",
                 Elimination.CollapseZeroExtension, Path, Error) ||
       !readBool(Options, "unproven_vararg_bare_read",
@@ -1053,9 +1046,6 @@ Object nativeStageOptionsToJson(const NativeStageConfig &Stage) {
     Options["post_rewrite_instcombine"] =
         Elimination.PostRewriteInstCombine;
     Options["vararg_recovery"] = Elimination.VarArgRecovery;
-    Options["narrow_partial_accesses"] = Elimination.NarrowPartialAccesses;
-    Options["narrow_partial_write_values"] = Elimination.NarrowPartialWriteValues;
-    Options["narrow_declared_write_width"] = Elimination.NarrowDeclaredWriteWidth;
     Options["collapse_zero_extension"] = Elimination.CollapseZeroExtension;
     Options["unproven_vararg_bare_read"] =
         Elimination.UnprovenVarArgBareRead;

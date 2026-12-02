@@ -285,9 +285,6 @@ runNativeRegisterElimination(llvm::Module &module,
   NativeRegisterSummaryOptions finalSummaryOptions = baseSummaryOptions;
   finalSummaryOptions.AttachMetadata = options.AttachMetadata;
   finalSummaryOptions.RunTopDownLiveness = true;
-  finalSummaryOptions.NarrowPartialAccesses = options.NarrowPartialAccesses;
-  finalSummaryOptions.NarrowPartialWriteValues = options.NarrowPartialWriteValues;
-  finalSummaryOptions.NarrowDeclaredWriteWidth = options.NarrowDeclaredWriteWidth;
   finalSummaryOptions.ExternalCallShapes =
       buildExternalCallShapes(module, units, abi, externalPrototypes);
   finalSummaryOptions.ExternalCallsiteShapes = externalCallsiteShapes;

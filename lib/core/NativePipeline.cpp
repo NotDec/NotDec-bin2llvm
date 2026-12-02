@@ -409,9 +409,6 @@ bool runRegisterEliminationStage(const NativeStageConfig &Stage,
   Options.EnableResidueRemoval = Config.ResidueRemoval;
   Options.EnablePostRewriteInstCombine = Config.PostRewriteInstCombine;
   Options.EnableVarArgRecovery = Config.VarArgRecovery;
-  Options.NarrowPartialAccesses = Config.NarrowPartialAccesses;
-  Options.NarrowPartialWriteValues = Config.NarrowPartialWriteValues;
-  Options.NarrowDeclaredWriteWidth = Config.NarrowDeclaredWriteWidth;
   Options.CollapseZeroExtension = Config.CollapseZeroExtension;
   Options.UnprovenVarArgBareRead = Config.UnprovenVarArgBareRead;
   Options.ReturnBindingBareRead = Config.ReturnBindingBareRead;

@@ -142,27 +142,6 @@ struct NativeRegisterSummaryOptions {
   // Callsite evidence only needs the stable bottom-up states.  The preliminary
   // external-call pass can skip return-liveness propagation.
   bool RunTopDownLiveness = true;
-  // 活跃性定点之后做寄存器感知 DCE：观察位为 0 的寄存器写，值换成 0 并删掉
-  // 因此没人用的计算链，然后重新跑一遍分析（Effects/MayUseEntry 依赖这些读）。
-  // 活跃性定点收敛后，把"这次读实际只要低 N 位 / 这个寄存器写只有低 N 位被观察"
-  // 生成到 IR：partial_read 收窄成 iN（+ zext 胶水）、寄存器写入值 trunc+zext
-  // （声明宽度不动），然后重跑前向分析，最后一遍活跃性 只做寄存器层。
-  // 这样 IR 自己表达宽度，活跃性不需要维护"读需要多少位"的 初始观察值逻辑。
-  // 见 logs/20261121-01-native-partial-width-ir-narrowing-plan.md。
-  //
-  // 注意：这里默认 false（直接调用 runNativeRegisterSummary 的 pass/测试要显式
-  // 打开），register-elimination 的默认配置（NativeRegisterEliminationConfig /
-  // pipeline 的 narrow_partial_accesses）是 **true**，所以生产路径默认走窄化。
-  bool NarrowPartialAccesses = false;
-  // 窄化时是否也改寄存器写入值（B'：声明宽度不动，值换成 trunc+zext）。
-  // 关掉只窄化读/load，用来分离两类改动对指标的影响。
-  bool NarrowPartialWriteValues = true;
-  // B 模式：partial_write 真改声明宽度（.i32 → .i8），未写位保留旧值。
-  // 只在"写覆盖位里没人读"（observed ∩ exit 都为空）的位上启用，所以未写位
-  // 的旧值不会被观察到。整寄存器 store 不能改宽度，仍走 B'（值 trunc+zext）。
-  // hexx64 实测 B 比 B' 全面更好：指令 1,131,470→1,128,730、IR −200 KB、
-  // clobber 8,641→8,623、寄存器读 2,203→2,201，unknown 不变。
-  bool NarrowDeclaredWriteWidth = false;
   bool CollectExternalCallsiteEvidence = false;
   std::vector<NativeRegisterCallInputSlot> ExternalEvidenceSlots;
   // carrier-first：在 活跃性定点前，把每个 internal callee 的
