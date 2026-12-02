@@ -3427,6 +3427,139 @@ bool testCallsiteIndirectParamsAndReturnsEndToEnd() {
                    module, "module failed verifier after indirect callsite hint");
 }
 
+// 外部函数声明第 3 个固定输入槽 RDX 的值直接来自前一次内部调用 pair_callee
+// 的 RDX 返回值：Phase 1 的证据和 Phase 3 的调用点都不允许把这条 call_out
+// 来源当成 clobber 丢掉，否则 RDX 实参退化成 %RDX.arg.gap_read。
+bool testExternalFixedArgumentFromPriorCallRdx() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-external-fixed-prior-call-rdx", context);
+  attachTestAbiWithInputs(module, {"RDI", "RSI", "RDX", "RCX"});
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rsi = createRegisterGlobal(module, "RSI");
+  llvm::GlobalVariable *rdx = createRegisterGlobal(module, "RDX");
+  llvm::GlobalVariable *rcx = createRegisterGlobal(module, "RCX");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  auto *pairSink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "external_fixed_pair_sink");
+
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *pair = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "pair_callee", module);
+  llvm::IRBuilder<> pairBuilder(
+      llvm::BasicBlock::Create(context, "entry", pair));
+  storeRegister(pairBuilder, rax, llvm::ConstantInt::get(i64Type, 0x1111),
+                "RAX");
+  storeRegister(pairBuilder, rdx, llvm::ConstantInt::get(i64Type, 0x2222),
+                "RDX");
+  pairBuilder.CreateRetVoid();
+
+  const llvm::StringRef externalName =
+      "_ZSt29_Rb_tree_insert_and_rebalancebPSt18_Rb_tree_node_baseS0_RS_";
+  llvm::Function *external = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, externalName, module);
+
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "call_pair_as_external_arg",
+      module);
+  llvm::IRBuilder<> builder(
+      llvm::BasicBlock::Create(context, "entry", caller));
+  // 外部调用的第 1/2/4 实参是本地定义值；RDX（第 3 实参）保持 pair_callee
+  // 的返回值，不重写。
+  storeRegister(builder, rdi, llvm::ConstantInt::get(i64Type, 1), "RDI");
+  storeRegister(builder, rsi, llvm::ConstantInt::get(i64Type, 2), "RSI");
+  storeRegister(builder, rcx, llvm::ConstantInt::get(i64Type, 4), "RCX");
+  builder.CreateCall(pair);
+  // 观察 RAX，保证 pair_callee 同时返回 RAX/RDX 两个槽。
+  builder.CreateStore(loadRegister(builder, rax, "RAX", "pair.rax"), pairSink);
+  builder.CreateCall(external);
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  notdec::bin2llvm::NativeRegisterDemandSummary demand =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  bool ok = expect(demand.IrUnchanged,
+                   "external fixed argument demand analysis modified the IR");
+  ok &= expect(summary.RemainingBoundaryNodes == 0,
+               "external fixed argument rewrite left boundary nodes");
+  pair = module.getFunction("pair_callee");
+  caller = module.getFunction("call_pair_as_external_arg");
+  external = module.getFunction(externalName);
+  ok &= expect(pair != nullptr && caller != nullptr && external != nullptr,
+               "pair/external caller functions are missing");
+  if (pair == nullptr || caller == nullptr || external == nullptr) {
+    return false;
+  }
+
+  auto *pairReturns = llvm::dyn_cast<llvm::StructType>(pair->getReturnType());
+  ok &= expect(pairReturns != nullptr && pairReturns->getNumElements() == 2,
+               "pair_callee did not recover an RAX/RDX return pair");
+  if (pairReturns != nullptr && pairReturns->getNumElements() == 2) {
+    for (unsigned index = 0; index < 2; ++index) {
+      ok &= expect(pairReturns->getElementType(index)->isIntegerTy(64),
+                   "pair_callee return element is not i64");
+    }
+  }
+  std::optional<unsigned> rdxField;
+  if (llvm::MDNode *returns = pair->getMetadata("notdec.register.returns")) {
+    for (const llvm::MDOperand &operand : returns->operands()) {
+      auto *entry = llvm::dyn_cast_or_null<llvm::MDNode>(operand.get());
+      if (entry == nullptr || entry->getNumOperands() < 5) {
+        continue;
+      }
+      auto *field = llvm::mdconst::dyn_extract<llvm::ConstantInt>(
+          entry->getOperand(0));
+      auto *unitName =
+          llvm::dyn_cast_or_null<llvm::MDString>(entry->getOperand(2));
+      if (field != nullptr && unitName != nullptr &&
+          unitName->getString() == "RDX") {
+        rdxField = static_cast<unsigned>(field->getZExtValue());
+      }
+    }
+  }
+  ok &= expect(rdxField.has_value(),
+               "pair_callee has no RDX return slot metadata");
+
+  llvm::CallBase *call = findCallTo(*caller, externalName);
+  ok &= expect(call != nullptr, "external Rb_tree call disappeared");
+  if (call != nullptr) {
+    ok &= expect(call->arg_size() == 4,
+                 "external fixed-argument call did not keep four arguments");
+    if (call->arg_size() == 4) {
+      auto *extract =
+          llvm::dyn_cast<llvm::ExtractValueInst>(call->getArgOperand(2));
+      ok &= expect(extract != nullptr,
+                   "external fixed RDX argument is not a pair field extract");
+      if (extract != nullptr) {
+        ok &= expect(extract->getNumIndices() == 1 &&
+                         rdxField.has_value() &&
+                         extract->getIndices().front() == *rdxField,
+                     "external fixed RDX argument is not pair_callee's RDX "
+                     "return field");
+        auto *pairCall =
+            llvm::dyn_cast<llvm::CallBase>(extract->getAggregateOperand());
+        ok &= expect(pairCall != nullptr &&
+                         pairCall->getCalledFunction() == pair,
+                     "external fixed RDX argument does not come from "
+                     "pair_callee");
+      }
+    }
+  }
+  ok &= expect(countLoadsOfGlobal(module, rdx) == 0,
+               "external fixed RDX argument left an @RDX register read");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after external fixed argument test");
+}
+
 } // namespace
 
 int main() {
@@ -3459,6 +3592,7 @@ int main() {
   ok &= testEraseMultiHopAndColdBlockPreservedCalleeSavedSaves();
   ok &= testInternalVarArgCallSkipsNonParamCallerEntryRegisters();
   ok &= testStdlibRbTreeInsertAndRebalanceIsVoid();
+  ok &= testExternalFixedArgumentFromPriorCallRdx();
   ok &= testCallsiteSpOffsetPreservesNonZeroFrameStackArg();
   ok &= testOverlappingStackParamLoadsMergeToWidestSlot();
   ok &= testMutatedIncomingStackParamRewritesLoadsAndStoresToLocalAlloca();

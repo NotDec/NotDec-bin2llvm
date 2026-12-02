@@ -1464,15 +1464,18 @@ void FunctionBuilder::emitLocalCallEvidence(llvm::CallBase &call) {
       // 调用前值本身就是"上一次调用弄脏的"：旧证据分类是 CallClobber/Mixed，
       // 不是实参候选。不为它物化整条 call_out 链（否则 loop 里的外部调用会
       // 把每个 ABI 输入槽的链都拉出来）。
-      // 例外：内部 callee 的入口读位是**真实实参**，值即使来自上一次调用也
-      // 必须传下去，否则调用点的参数通道丢失（Phase 3 只能落寄存器读）。
+      // 例外：内部 callee 的入口读位和外部声明的固定输入槽都是**真实实参**，
+      // 值即使来自上一次调用也必须传下去，否则调用点的参数通道丢失（Phase 3
+      // 只能落寄存器读）。
       bool internalArgumentChannel =
           callee != nullptr && !callee->isDeclaration() &&
           SummaryFacts.count(callee) != 0 &&
           (!isNativeVarArgFunction(*callee) ||
            isInternalFixedArgumentRange(callee, range.Global,
                                         range.BitOffset, range.BitWidth));
-      if (!internalArgumentChannel &&
+      bool externalFixedArgumentChannel = isExternalFixedArgumentChannel(
+          &call, range.Global, range.BitOffset, range.BitWidth);
+      if (!internalArgumentChannel && !externalFixedArgumentChannel &&
           isCallClobberDerived(value, unit->Global)) {
         continue;
       }
@@ -1532,6 +1535,82 @@ bool FunctionBuilder::isInternalFixedArgumentRange(
     return !(mask & rangeMask).isZero();
   }
 
+bool FunctionBuilder::isExternalFixedArgumentChannel(
+    llvm::CallBase *owner, llvm::GlobalVariable *global, uint64_t bitOffset,
+    uint32_t bitWidth) const {
+    if (owner == nullptr || global == nullptr || bitWidth == 0) {
+      return false;
+    }
+    const NativeExternalCallShape *shape = nullptr;
+    if (SignatureState.LocalExternalCallsiteShapes != nullptr) {
+      auto callsiteIt =
+          SignatureState.LocalExternalCallsiteShapes->find(owner);
+      if (callsiteIt != SignatureState.LocalExternalCallsiteShapes->end()) {
+        shape = &callsiteIt->second;
+      }
+    }
+    if (shape == nullptr) {
+      llvm::Function *callee = owner->getCalledFunction();
+      if (callee != nullptr && SignatureState.LocalExternalShapes != nullptr) {
+        auto shapeIt =
+            SignatureState.LocalExternalShapes->find(callee->getName().str());
+        if (shapeIt != SignatureState.LocalExternalShapes->end()) {
+          shape = &shapeIt->second;
+        }
+      }
+    }
+    if (shape == nullptr) {
+      return false;
+    }
+    for (const NativeRegisterCallInputSlot &slot : shape->Inputs) {
+      if (slot.Kind != NativeRegisterCallInputSlotKind::Register ||
+          slot.SizeBits == 0) {
+        continue;
+      }
+      const RegisterUnit *unit = unitForName(slot.UnitName);
+      if (unit == nullptr || unit->Global != global) {
+        continue;
+      }
+      uint64_t slotBegin = slot.OffsetBits;
+      uint64_t slotEnd = slotBegin + slot.SizeBits;
+      if (slotBegin <= bitOffset && bitOffset + bitWidth <= slotEnd) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+llvm::CallBase *FunctionBuilder::evidenceCallsiteOwner(
+    llvm::CallInst &node) const {
+    std::optional<NativeRegisterBoundaryInfo> nodeInfo =
+        parseNativeRegisterBoundary(node);
+    // 显式调用点绑定优先：call_in 即使被优化搬到别处，也能直接找到真实 call。
+    if (nodeInfo && nodeInfo->CallsiteId != 0) {
+      if (llvm::CallBase *owner = callsiteOwner(nodeInfo->CallsiteId)) {
+        return owner;
+      }
+    }
+    llvm::Instruction *cursor = node.getNextNode();
+    unsigned budget = 4096;
+    while (cursor != nullptr && budget-- != 0) {
+      auto *call = llvm::dyn_cast<llvm::CallBase>(cursor);
+      if (call == nullptr) {
+        // 证据节点和调用之间可能被实参计算指令（trunc/lshr/…）隔开。
+        if (cursor->isTerminator()) {
+          return nullptr;
+        }
+        cursor = cursor->getNextNode();
+        continue;
+      }
+      if (parseNativeRegisterBoundary(*call).has_value()) {
+        cursor = call->getNextNode();
+        continue;
+      }
+      return call;
+    }
+    return nullptr;
+  }
+
 bool FunctionBuilder::isInternalArgumentChannel(llvm::CallInst &node) const {
     std::optional<NativeRegisterBoundaryInfo> nodeInfo =
         parseNativeRegisterBoundary(node);
@@ -1550,31 +1629,8 @@ bool FunctionBuilder::isInternalArgumentChannel(llvm::CallInst &node) const {
                                           nodeInfo->BitOffset,
                                           nodeInfo->BitWidth);
     };
-    // 显式调用点绑定优先：call_in 即使被优化搬到别处，也能直接找到真实 call。
-    if (nodeInfo && nodeInfo->CallsiteId != 0) {
-      if (llvm::CallBase *owner = callsiteOwner(nodeInfo->CallsiteId)) {
-        return isChannelFor(owner->getCalledFunction());
-      }
-    }
-    llvm::Instruction *cursor = node.getNextNode();
-    unsigned budget = 4096;
-    while (cursor != nullptr && budget-- != 0) {
-      auto *call = llvm::dyn_cast<llvm::CallBase>(cursor);
-      if (call == nullptr) {
-        // 证据节点和调用之间可能被实参计算指令（trunc/lshr/…）隔开。
-        if (cursor->isTerminator()) {
-          return false;
-        }
-        cursor = cursor->getNextNode();
-        continue;
-      }
-      if (parseNativeRegisterBoundary(*call).has_value()) {
-        cursor = call->getNextNode();
-        continue;
-      }
-      return isChannelFor(call->getCalledFunction());
-    }
-    return false;
+    llvm::CallBase *owner = evidenceCallsiteOwner(node);
+    return owner != nullptr && isChannelFor(owner->getCalledFunction());
   }
 
 void FunctionBuilder::pruneClobberDerivedCallEvidence() {
@@ -1594,6 +1650,9 @@ void FunctionBuilder::pruneClobberDerivedCallEvidence() {
         continue;
       }
       if (!isInternalArgumentChannel(*call) &&
+          !isExternalFixedArgumentChannel(
+              evidenceCallsiteOwner(*call), info->Global, info->BitOffset,
+              info->BitWidth) &&
           isCallClobberDerived(info->Value, info->Global)) {
         toErase.push_back(call);
       }

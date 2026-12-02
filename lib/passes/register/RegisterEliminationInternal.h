@@ -1467,6 +1467,16 @@ private:
   void pruneClobberDerivedCallEvidence();
 
   bool isInternalArgumentChannel(llvm::CallInst &node) const;
+  // call_in 证据节点对应的真实调用点：优先用 !notdec.callsite 显式绑定，
+  // 否则向后扫过边界节点和实参计算指令，返回第一个普通调用。
+  llvm::CallBase *evidenceCallsiteOwner(llvm::CallInst &node) const;
+  // 外部函数声明的固定输入槽：callsite/声明 shape 的 Inputs 里有 Register
+  // 槽完整覆盖 [bitOffset, bitOffset+bitWidth) 时，该值即使来自上一次调用
+  // 的返回值也是真实实参，不能被 call_out 派生过滤删掉。
+  bool isExternalFixedArgumentChannel(llvm::CallBase *owner,
+                                      llvm::GlobalVariable *global,
+                                      uint64_t bitOffset,
+                                      uint32_t bitWidth) const;
   // 内部 vararg 调用点的固定形参通道：range 的位被 callee 的
   // MayUseEntryMask 覆盖（至少部分覆盖）时，它属于固定形参而不是 `...` 尾巴。
   // 固定通道即使值来自上一次调用返回值也必须保留；尾巴仍走 clobber 过滤。
