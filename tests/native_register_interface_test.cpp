@@ -2120,6 +2120,260 @@ bool testVarArgPassthroughToInferredUnknownExternal() {
                    "module failed verifier after vararg external passthrough test");
 }
 
+// `_ZdlPv` 是标准 void 外部原型：即使调用点观察了 RAX（存在 call_out），
+// 也不能把它推断成返回 i64；声明必须保持 void(i64)，调用点保持 void。
+bool testKnownVoidExternalDeleteStaysVoid() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-known-void-delete", context);
+  attachTestAbi(module);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  auto *sink = new llvm::GlobalVariable(
+      module, llvm::Type::getInt64Ty(context), false,
+      llvm::GlobalValue::ExternalLinkage, nullptr, "delete_sink");
+
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *external = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "_ZdlPv", module);
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "call_delete", module);
+  llvm::BasicBlock *entry = llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::IRBuilder<> builder(entry);
+  storeRegister(builder, rdi,
+                llvm::ConstantInt::get(llvm::Type::getInt64Ty(context), 0x1000),
+                "RDI");
+  builder.CreateCall(external);
+  builder.CreateStore(loadRegister(builder, rax, "RAX", "delete.ret"), sink);
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  bool ok = summary.RemainingBoundaryNodes == 0;
+  external = module.getFunction("_ZdlPv");
+  caller = module.getFunction("call_delete");
+  ok &= expect(external != nullptr, "known void _ZdlPv declaration is missing");
+  ok &= expect(caller != nullptr, "caller of _ZdlPv is missing");
+  if (external != nullptr) {
+    ok &= expect(external->getReturnType()->isVoidTy(),
+                 "_ZdlPv was inferred to return i64");
+    ok &= expect(external->getFunctionType()->getNumParams() == 1,
+                 "_ZdlPv did not keep its size argument");
+    if (external->getFunctionType()->getNumParams() == 1) {
+      ok &= expect(external->getArg(0)->getType()->isIntegerTy(64),
+                   "_ZdlPv size argument is not i64");
+    }
+  }
+  if (caller != nullptr) {
+    llvm::CallBase *call = findCallTo(*caller, "_ZdlPv");
+    ok &= expect(call != nullptr, "call_delete does not call _ZdlPv");
+    if (call != nullptr) {
+      ok &= expect(call->getType()->isVoidTy(),
+                   "_ZdlPv call site was given a return value");
+    }
+  }
+  return ok &&
+         verifyOk(module, "module failed verifier after void delete test");
+}
+
+// libgcc __udivti3：4 个 i64 实参，128 位结果由 {RAX, RDX} 返回。调用后
+// 同时读 RAX/RDX 必须变成 { i64, i64 } 返回的两个分量，不能把 RDX 落成
+// clobber_read。
+bool testUdivti3ReturnsRaxAndRdxPair() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-udivti3-pair", context);
+  attachTestIntegerAndFloatVarArgAbi(module);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rsi = createRegisterGlobal(module, "RSI");
+  llvm::GlobalVariable *rdx = createRegisterGlobal(module, "RDX");
+  llvm::GlobalVariable *rcx = createRegisterGlobal(module, "RCX");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  auto *hiSink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "udiv_hi_sink");
+  auto *loSink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "udiv_lo_sink");
+
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *external = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "__udivti3", module);
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "call_udivti3", module);
+  llvm::BasicBlock *entry = llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::IRBuilder<> builder(entry);
+  storeRegister(builder, rdi, llvm::ConstantInt::get(i64Type, 100), "RDI");
+  storeRegister(builder, rsi, llvm::ConstantInt::get(i64Type, 0), "RSI");
+  storeRegister(builder, rdx, llvm::ConstantInt::get(i64Type, 1), "RDX");
+  storeRegister(builder, rcx, llvm::ConstantInt::get(i64Type, 0), "RCX");
+  builder.CreateCall(external);
+  builder.CreateStore(loadRegister(builder, rax, "RAX", "udiv.hi"), hiSink);
+  builder.CreateStore(loadRegister(builder, rdx, "RDX", "udiv.lo"), loSink);
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  bool ok = summary.RemainingBoundaryNodes == 0;
+  external = module.getFunction("__udivti3");
+  caller = module.getFunction("call_udivti3");
+  ok &= expect(external != nullptr, "__udivti3 declaration is missing");
+  ok &= expect(caller != nullptr, "caller of __udivti3 is missing");
+  if (external != nullptr) {
+    llvm::FunctionType *type = external->getFunctionType();
+    ok &= expect(type->getNumParams() == 4,
+                 "__udivti3 did not get four 64-bit arguments");
+    for (unsigned index = 0; index < type->getNumParams(); ++index) {
+      ok &= expect(type->getParamType(index)->isIntegerTy(64),
+                   "__udivti3 argument is not i64");
+    }
+    ok &= expect(external->getReturnType()->isStructTy(),
+                 "__udivti3 return is not an RAX/RDX pair");
+    if (auto *structType =
+            llvm::dyn_cast<llvm::StructType>(external->getReturnType())) {
+      ok &= expect(structType->getNumElements() == 2,
+                   "__udivti3 return does not have two registers");
+      for (unsigned index = 0; index < structType->getNumElements(); ++index) {
+        ok &= expect(structType->getElementType(index)->isIntegerTy(64),
+                     "__udivti3 return element is not i64");
+      }
+    }
+  }
+  if (caller != nullptr) {
+    ok &= expect(!hasRegisterLoad(*caller, "RDX"),
+                 "__udivti3 left an RDX clobber read");
+    llvm::CallBase *call = findCallTo(*caller, "__udivti3");
+    ok &= expect(call != nullptr, "call_udivti3 does not call __udivti3");
+    if (call != nullptr && external != nullptr) {
+      ok &= expect(call->getType() == external->getReturnType(),
+                   "__udivti3 call site type does not match its declaration");
+    }
+  }
+  return ok &&
+         verifyOk(module, "module failed verifier after __udivti3 pair test");
+}
+
+// (a) 帧上只有地址比较（icmp）时不能把整帧判成逃逸：死 RBX 保存仍要删。
+// (b) 帧低偏移经 ptrtoint 逃逸给调用后，未取址槽上已证保留 RBX 的死保存
+// 可以删，但逃逸低偏移上的普通 store 必须保留。
+bool testEraseDeadCalleeSavedStoreOnEscapedAndICmpFrame() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-frame-save-cleanup", context);
+  attachTestAbi(module);
+  auto *i8Type = llvm::Type::getInt8Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  llvm::GlobalVariable *rbx = createRegisterGlobal(module, "RBX");
+  auto *cmpSink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "frame_cmp_sink");
+  auto *opaqueSlot = new llvm::GlobalVariable(
+      module, ptrType, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "frame_opaque_slot");
+  llvm::Function *escapeSink = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {i64Type}, false),
+      llvm::GlobalValue::ExternalLinkage, "frame_escape_sink", module);
+  llvm::FunctionCallee keep = module.getOrInsertFunction(
+      "notdec.register.native_frame.keep",
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {ptrType}, false));
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+
+  // (a) 帧只被 icmp 比较（结果仍然活跃，避免被 InstCombine 提前删掉），
+  // 槽里的 RBX 保存没有任何读者。
+  llvm::Function *icmpOnly = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "icmp_only_frame", module);
+  llvm::BasicBlock *icmpEntry =
+      llvm::BasicBlock::Create(context, "entry", icmpOnly);
+  llvm::IRBuilder<> ib(icmpEntry);
+  auto *icmpFrameType = llvm::ArrayType::get(i8Type, 32);
+  llvm::AllocaInst *icmpFrame =
+      ib.CreateAlloca(icmpFrameType, nullptr, "notdec_stack.native");
+  ib.CreateCall(keep, {icmpFrame});
+  llvm::Value *icmpRbxSlot = ib.CreateInBoundsGEP(
+      i8Type, icmpFrame,
+      llvm::ConstantInt::get(i64Type, 8), "rbx.slot");
+  ib.CreateStore(loadRegister(ib, rbx, "RBX", "entry.rbx"), icmpRbxSlot);
+  llvm::Value *opaque = ib.CreateLoad(ptrType, opaqueSlot, "opaque");
+  llvm::Value *cmp = ib.CreateICmpEQ(icmpFrame, opaque, "frame.cmp");
+  llvm::Value *selected =
+      ib.CreateSelect(cmp, llvm::ConstantInt::get(i64Type, 7),
+                      llvm::ConstantInt::get(i64Type, 9), "frame.sel");
+  ib.CreateStore(selected, cmpSink);
+  ib.CreateRetVoid();
+
+  // (b) 低偏移 16 被 ptrtoint 取址并逃逸；RBX 保存在 40，无任何读者。
+  llvm::Function *escaped = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "escaped_frame", module);
+  llvm::BasicBlock *escapedEntry =
+      llvm::BasicBlock::Create(context, "entry", escaped);
+  llvm::IRBuilder<> eb(escapedEntry);
+  auto *escapedFrameType = llvm::ArrayType::get(i8Type, 64);
+  llvm::AllocaInst *escapedFrame =
+      eb.CreateAlloca(escapedFrameType, nullptr, "notdec_stack.native");
+  eb.CreateCall(keep, {escapedFrame});
+  llvm::Value *lowSlot = eb.CreateInBoundsGEP(
+      i8Type, escapedFrame, llvm::ConstantInt::get(i64Type, 16), "low.slot");
+  eb.CreateStore(llvm::ConstantInt::get(i64Type, 0x1234), lowSlot);
+  llvm::Value *rbxSlot = eb.CreateInBoundsGEP(
+      i8Type, escapedFrame, llvm::ConstantInt::get(i64Type, 40), "rbx.slot");
+  eb.CreateStore(loadRegister(eb, rbx, "RBX", "entry.rbx"), rbxSlot);
+  llvm::Value *lowAddress = eb.CreatePtrToInt(lowSlot, i64Type, "low.addr");
+  eb.CreateCall(escapeSink, {lowAddress});
+  eb.CreateRetVoid();
+
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  bool ok = summary.RemainingBoundaryNodes == 0;
+  icmpOnly = module.getFunction("icmp_only_frame");
+  escaped = module.getFunction("escaped_frame");
+  ok &= expect(icmpOnly != nullptr && escaped != nullptr,
+               "frame-save cleanup functions are missing");
+  if (icmpOnly != nullptr) {
+    ok &= expect(!hasRegisterLoad(*icmpOnly, "RBX"),
+                 "dead RBX save survived the icmp-only frame");
+    ok &= expect(!hasRegisterStore(*icmpOnly, "RBX"),
+                 "dead RBX save kept an RBX register write");
+  }
+  if (escaped != nullptr) {
+    ok &= expect(!hasRegisterLoad(*escaped, "RBX"),
+                 "dead RBX save on an escaped frame kept its entry read");
+    bool lowStoreFound = false;
+    for (const llvm::Instruction &inst : llvm::instructions(*escaped)) {
+      const auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst);
+      if (store == nullptr) {
+        continue;
+      }
+      const auto *value =
+          llvm::dyn_cast<llvm::ConstantInt>(store->getValueOperand());
+      if (value != nullptr && value->getZExtValue() == 0x1234) {
+        lowStoreFound = true;
+      }
+    }
+    ok &= expect(lowStoreFound,
+                 "ordinary store at the escaped low slot was deleted");
+  }
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after frame-save cleanup test");
+}
+
 } // namespace
 
 int main() {
@@ -2146,5 +2400,8 @@ int main() {
   ok &= testDuplicateCallsiteIdInSiblingBlocks();
   ok &= testPassthroughToInferredUnknownExternalKeepsEntryParam();
   ok &= testVarArgPassthroughToInferredUnknownExternal();
+  ok &= testKnownVoidExternalDeleteStaysVoid();
+  ok &= testUdivti3ReturnsRaxAndRdxPair();
+  ok &= testEraseDeadCalleeSavedStoreOnEscapedAndICmpFrame();
   return ok ? 0 : 1;
 }

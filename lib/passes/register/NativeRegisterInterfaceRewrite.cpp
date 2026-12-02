@@ -23,6 +23,7 @@
 #include "llvm/Transforms/Scalar/BDCE.h"
 #include "llvm/Transforms/Scalar/SimplifyCFG.h"
 #include "llvm/Transforms/IPO/StripDeadPrototypes.h"
+#include "llvm/Transforms/Utils/Local.h"
 
 #include <algorithm>
 #include <limits>
@@ -143,9 +144,88 @@ bool integerFrameOffset(llvm::Value *value, const llvm::AllocaInst *alloca,
   return false;
 }
 
+// 已证保留的 callee-saved 寄存器：ABI 声明为 unaffected，且 Phase 2 的
+// 被观察位事实证明该函数既不向上暴露入口值（MayUseEntry=0），也不改写它
+// （MayBeDefined=0）。只有这类寄存器的入口保存链才可以当作死保存清理。
+std::map<std::string, std::set<std::string>>
+collectPreservedCalleeSavedRegisters(const AbiFacts &abi,
+                                     const NativeRegisterDemandSummary &demand) {
+  std::map<std::string, std::set<std::string>> preserved;
+  for (const NativeRegisterDemandFunctionFacts &function : demand.Functions) {
+    for (const auto &[name, registerFacts] : function.Registers) {
+      if (abi.Unaffected.count(name) == 0 || name == abi.StackPointer) {
+        continue;
+      }
+      if (!registerFacts.MayUseEntry.isZero() ||
+          !registerFacts.MayBeDefined.isZero()) {
+        continue;
+      }
+      preserved[function.FunctionName].insert(name);
+    }
+  }
+  return preserved;
+}
+
+// store 的值是否只是"已证保留的 callee-saved 寄存器保存链"：直接 load 该
+// 寄存器全局；或从本帧同一槽位读回再写回（内容不变）；或所有 incoming
+// 都来自同一条保存链的 PHI。循环 PHI 通过 visiting 截断，保守接受自引用。
+bool isPurePreservedCalleeSavedSaveValue(
+    llvm::Value *value, llvm::AllocaInst *frame, int64_t slotOffset,
+    const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
+    const std::set<std::string> &preserved,
+    llvm::SmallPtrSetImpl<llvm::Value *> &visiting) {
+  if (value == nullptr || !visiting.insert(value).second) {
+    return false;
+  }
+  if (auto *load = llvm::dyn_cast<llvm::LoadInst>(value)) {
+    if (load->isVolatile() || load->isAtomic()) {
+      return false;
+    }
+    if (auto *global = llvm::dyn_cast<llvm::GlobalVariable>(
+            load->getPointerOperand()->stripPointerCasts())) {
+      auto unitIt = units.find(global);
+      return unitIt != units.end() &&
+             preserved.count(unitIt->second.Name) != 0;
+    }
+    int64_t loadOffset = 0;
+    return constantAllocaOffset(load->getPointerOperand(), frame, loadOffset) &&
+           loadOffset == slotOffset;
+  }
+  if (auto *phi = llvm::dyn_cast<llvm::PHINode>(value)) {
+    for (llvm::Value *incoming : phi->incoming_values()) {
+      if (incoming == phi) {
+        continue;
+      }
+      if (!isPurePreservedCalleeSavedSaveValue(incoming, frame, slotOffset,
+                                               units, preserved, visiting)) {
+        return false;
+      }
+    }
+    return true;
+  }
+  return false;
+}
+
+// 逃逸指针直接指到的槽不能被当作死保存删掉。区间按 [offset, offset+size)
+// 判断；escape 偏移落在这个区间内即保护整条 store。
+bool storeRangeContainsEscapedPointer(
+    const std::pair<int64_t, uint64_t> &range,
+    llvm::ArrayRef<int64_t> escapedPtrOffsets) {
+  const int64_t end = range.first + static_cast<int64_t>(range.second);
+  for (int64_t offset : escapedPtrOffsets) {
+    if (offset >= range.first && offset < end) {
+      return true;
+    }
+  }
+  return false;
+}
+
 // native frame 的死保存消除：入口寄存器只被保存进帧槽、而该槽从来没有被读过
 // 时，这条 store（和它的入口读）没有任何语义。
-uint64_t eraseDeadNativeFrameSaves(llvm::Module &module) {
+uint64_t eraseDeadNativeFrameSaves(
+    llvm::Module &module,
+    const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
+    const std::map<std::string, std::set<std::string>> &preservedCalleeSaved) {
   uint64_t erased = 0;
   bool changed = true;
   while (changed) {
@@ -153,6 +233,11 @@ uint64_t eraseDeadNativeFrameSaves(llvm::Module &module) {
   for (llvm::Function &function : module) {
     if (function.isDeclaration()) {
       continue;
+    }
+    const std::set<std::string> *preserved = nullptr;
+    auto preservedIt = preservedCalleeSaved.find(function.getName().str());
+    if (preservedIt != preservedCalleeSaved.end()) {
+      preserved = &preservedIt->second;
     }
     std::vector<llvm::AllocaInst *> frames;
     for (llvm::Instruction &inst : llvm::instructions(function)) {
@@ -175,14 +260,26 @@ uint64_t eraseDeadNativeFrameSaves(llvm::Module &module) {
       std::vector<std::pair<int64_t, uint64_t>> loadRanges;
       std::vector<std::pair<llvm::StoreInst *, std::pair<int64_t, uint64_t>>>
           stores;
+      // 被 ptrtoint 直接取址的常量偏移：即使整数只用于比较，也保守保护
+      // 该槽；若随调用逃逸，该槽上的保存链绝不能删。
+      std::vector<int64_t> escapedPtrOffsets;
       bool escaped = false;
+      // 有 load 无法折算到常量偏移：逃逸帧的常量槽集合不完整，一条都不删。
+      bool hasUnknownLoad = false;
+      // 帧经非 ptrtoint 通道逃逸且偏移未知（直接传指针、存进别的内存等）。
+      bool hasUnknownEscape = false;
       std::vector<llvm::Value *> worklist(frame->users().begin(),
                                           frame->users().end());
       std::set<llvm::Value *> seen;
-      while (!worklist.empty() && !escaped) {
+      while (!worklist.empty()) {
         llvm::Value *user = worklist.back();
         worklist.pop_back();
         if (!seen.insert(user).second) {
+          continue;
+        }
+        // 地址比较不读写槽内容。死比较（如 add rsp 后的标志比较）以前会把
+        // 整帧误判成逃逸，放过全部死保存。
+        if (llvm::isa<llvm::ICmpInst>(user)) {
           continue;
         }
         if (auto *cast = llvm::dyn_cast<llvm::BitCastInst>(user)) {
@@ -194,8 +291,10 @@ uint64_t eraseDeadNativeFrameSaves(llvm::Module &module) {
           int64_t offset = 0;
           if (!constantAllocaOffset(toInt->getPointerOperand(), frame, offset)) {
             escaped = true;
-            break;
+            hasUnknownEscape = true;
+            continue;
           }
+          escapedPtrOffsets.push_back(offset);
           worklist.insert(worklist.end(), toInt->users().begin(),
                           toInt->users().end());
           continue;
@@ -204,7 +303,8 @@ uint64_t eraseDeadNativeFrameSaves(llvm::Module &module) {
           int64_t offset = 0;
           if (!constantAllocaOffset(toPtr, frame, offset)) {
             escaped = true;
-            break;
+            hasUnknownEscape = true;
+            continue;
           }
           worklist.insert(worklist.end(), toPtr->users().begin(),
                           toPtr->users().end());
@@ -214,7 +314,8 @@ uint64_t eraseDeadNativeFrameSaves(llvm::Module &module) {
           int64_t offset = 0;
           if (!integerFrameOffset(zext, frame, offset)) {
             escaped = true;
-            break;
+            hasUnknownEscape = true;
+            continue;
           }
           worklist.insert(worklist.end(), zext->users().begin(),
                           zext->users().end());
@@ -224,7 +325,8 @@ uint64_t eraseDeadNativeFrameSaves(llvm::Module &module) {
           int64_t offset = 0;
           if (!integerFrameOffset(trunc, frame, offset)) {
             escaped = true;
-            break;
+            hasUnknownEscape = true;
+            continue;
           }
           worklist.insert(worklist.end(), trunc->users().begin(),
                           trunc->users().end());
@@ -240,13 +342,15 @@ uint64_t eraseDeadNativeFrameSaves(llvm::Module &module) {
             continue;
           }
           escaped = true;
-          break;
+          hasUnknownEscape = true;
+          continue;
         }
         if (auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(user)) {
           int64_t offset = 0;
           if (!constantAllocaOffset(gep, frame, offset)) {
             escaped = true;
-            break;
+            hasUnknownEscape = true;
+            continue;
           }
           worklist.insert(worklist.end(), gep->users().begin(),
                           gep->users().end());
@@ -262,7 +366,8 @@ uint64_t eraseDeadNativeFrameSaves(llvm::Module &module) {
           int64_t offset = 0;
           if (!constantAllocaOffset(load->getPointerOperand(), frame, offset)) {
             escaped = true;
-            break;
+            hasUnknownLoad = true;
+            continue;
           }
           loadRanges.emplace_back(
               offset, module.getDataLayout().getTypeStoreSize(
@@ -274,7 +379,8 @@ uint64_t eraseDeadNativeFrameSaves(llvm::Module &module) {
           if (!constantAllocaOffset(store->getPointerOperand(), frame,
                                     offset)) {
             escaped = true;
-            break;
+            hasUnknownEscape = true;
+            continue;
           }
           stores.push_back(
               {store, {offset, module.getDataLayout()
@@ -289,12 +395,29 @@ uint64_t eraseDeadNativeFrameSaves(llvm::Module &module) {
                   "notdec.register.native_frame.keep") {
             continue;
           }
+          // 调用把帧地址带出本函数：逐个记录能折回常量偏移的实参，供
+          // "该槽是否被直接取址"的保守判断；一个都折不出来就整帧放弃清理。
+          bool sawFrameOperand = false;
+          for (llvm::Value *operand : call->operands()) {
+            int64_t offset = 0;
+            if (constantAllocaOffset(operand, frame, offset) ||
+                integerFrameOffset(operand, frame, offset)) {
+              escapedPtrOffsets.push_back(offset);
+              sawFrameOperand = true;
+            }
+          }
           escaped = true;
-          break;
+          if (!sawFrameOperand) {
+            hasUnknownEscape = true;
+          }
+          continue;
         }
         escaped = true;
+        hasUnknownEscape = true;
       }
-      if (escaped) {
+      // 逃逸帧的常量偏移集合必须完整才能只删"没有活跃读"的槽；有未知
+      // load 或未知逃逸通道时一律不删。
+      if (escaped && (hasUnknownLoad || hasUnknownEscape)) {
         continue;
       }
       for (auto &[store, range] : stores) {
@@ -306,11 +429,33 @@ uint64_t eraseDeadNativeFrameSaves(llvm::Module &module) {
             break;
           }
         }
-        if (!read) {
+        if (read) {
+          continue;
+        }
+        llvm::Value *storedValue = store->getValueOperand();
+        if (!escaped) {
           store->eraseFromParent();
+          llvm::RecursivelyDeleteTriviallyDeadInstructions(storedValue);
           ++erased;
           changed = true;
+          continue;
         }
+        // 逃逸帧不能按"本帧没读过"删普通 store：逃逸 callee 可能读该槽。
+        // 只删已证保留 callee-saved 寄存器的入口保存链，且该槽没有被
+        // ptrtoint 直接取址。
+        if (preserved == nullptr ||
+            storeRangeContainsEscapedPointer(range, escapedPtrOffsets)) {
+          continue;
+        }
+        llvm::SmallPtrSet<llvm::Value *, 8> visiting;
+        if (!isPurePreservedCalleeSavedSaveValue(storedValue, frame, range.first,
+                                                 units, *preserved, visiting)) {
+          continue;
+        }
+        store->eraseFromParent();
+        llvm::RecursivelyDeleteTriviallyDeadInstructions(storedValue);
+        ++erased;
+        changed = true;
       }
     }
   }
@@ -664,14 +809,17 @@ private:
   void appendObservedExternalReturns(
       llvm::Function &callee, llvm::ArrayRef<const llvm::CallBase *> calls,
       SignatureShape &shape) {
-    // 显式原型（TypedReturn / ReturnSlots）已经是完整返回类型，不得追加。
+    // 显式原型（TypedReturn / ReturnSlots）已经是完整返回类型，不得追加；
+    // MaxReturnRegisters == 0 / NoReturn 的 void 原型同样是完整声明，不能
+    // 因为调用点观察了 RAX 就补出 i64 返回槽。
     if (!shape.Returns.empty()) {
       return;
     }
     const NativeExternalPrototype *prototype =
         lookupNativeExternalPrototype(Prototypes, callee.getName());
     if (prototype != nullptr &&
-        (prototype->TypedReturn || !prototype->ReturnSlots.empty())) {
+        (prototype->TypedReturn || !prototype->ReturnSlots.empty() ||
+         prototype->MaxReturnRegisters == 0 || prototype->NoReturn)) {
       return;
     }
     std::set<std::string> observed = observedExternalReturns(calls);
@@ -2646,8 +2794,10 @@ private:
       function.addFnAttr(llvm::Attribute::WillReturn);
     }
     // 调用点栈实参已经全部读入实参列表，现在才允许清死保存。
+    const std::map<std::string, std::set<std::string>> preservedCalleeSaved =
+        collectPreservedCalleeSavedRegisters(Abi, Demand);
     runInterfaceSimplification(Module);
-    eraseDeadNativeFrameSaves(Module);
+    eraseDeadNativeFrameSaves(Module, Units, preservedCalleeSaved);
     runInterfaceSimplification(Module);
     // 后置 native 栈帧/canary 清理：删掉死 @ESP/@RSP 读写、死 alloca/store，
     // 再跑一轮轻量收尾简化。旧 register-elimination 路径在 L473-L495 做的是
@@ -2657,7 +2807,7 @@ private:
     cleanupOptions.Registers = Options.IgnoredRegisters;
     (void)runNativeStackFrameCleanup(Module, cleanupOptions);
     (void)runNativeStackCanaryCleanup(Module);
-    eraseDeadNativeFrameSaves(Module);
+    eraseDeadNativeFrameSaves(Module, Units, preservedCalleeSaved);
     runInterfaceSimplification(Module);
     // !notdec.callsite 只是局部 SSA 到接口重建之间的临时绑定，不进入最终 IR。
     removeNativeRegisterCallsiteMetadata(Module);
