@@ -1,6 +1,6 @@
 # dsh 命令行委派任务使用说明
 
-适用版本：DSH 0.2.2-rc.1 ～ 0.2.3-alpha.2（执行前用 `dsh --version` 核对；不同小版本的 JSON 事件细节见 §7.3）
+用户明确指定的时候，只需要规划，不要实际去做，而是将规划的步骤分解，交由dsh去执行。阅读本文档了解dsh的用法。当前还在完善这种工作模式，因此也可以改进DSH-AGENT.md的内容。
 默认权限：完全访问（danger-full-access）+ 无人值守（approval: never）
 
 ## 1. 这是什么
@@ -101,21 +101,42 @@
 
 在本仓库通过 `dsh` 执行多步迭代时，主 agent（规划/编排者）与 `dsh`（执行者）应遵守以下协作约定：
 
-1. **工单必须写明增量构建与快照入口**：
-   - 写明目标单测的增量构建命令（例如 `ninja -C build native_register_interface_test notdec-native-llvm`），禁止无故全量重编或跑耗时过长的无关目标；
-   - 涉及 `hexx64` / Bench2 验证时，必须按 `DEBUG.md` §2.1.1 / §2.1.2 指定已有 `.bc` 快照路径与 `--start-stage`（例如 `/tmp/phase0-base-snap/000-instcombine-after.bc`），避免每次从 ELF 重新 lift；
-   - 写明 LLVM 22 校验命令（`/sn640/NotDec/llvm-22.1.0.obj/bin/llvm-as` 与 `opt -passes=verify`），禁止使用系统 `llvm-as`/`opt`。
-2. **工单必须写明 `git` 与文件修改边界**：
-   - 明确列出允许修改的文件/目录，明确禁止 `git push` 和越界修改；
-   - 若要求 `dsh` 提交，写明仅在验收全部通过后提交，否则保留工作区改动由编排者审查。
-3. **单工单单目标（一次只解决一类根因）**：
-   - 不要把“修语义 bug + 重写外部推断 + 术语重构”塞进同一个 `dsh` 会话；拆成独立工单，每步都有可量化的前后对比指标。
+1. **轻量分级验收与增量构建（提速关键）**：
+   - **默认只编跑目标小单测**：工单内优先只编并运行目标单元测试二进制（如 `ninja -C build native_register_demand_test native_register_interface_test` + 直接运行 `build/bin/...`，秒级完成、无需重链 559 MB 的 `notdec-native-llvm`）；代码全部写完后再统一编译一次，避免改几行就重链；
+   - **禁止工单内自行加跑全量检查**：明确告知 `dsh` 不要自行加跑全量 `ctest`、不要为了复现已知既有失败（如 `#12 notdec.register_elimination.core`）而回退 `HEAD` 重编；
+   - **大二进制按里程碑或微型抽取验证**：整包 `hexx64` + `llvm-as`/`verify`/`--register-read-audit` 由编排者在阶段性合流后统一跑，不必在每个小工单内重复；若需在工单内验证单个真实函数，可用 LLVM 22 `llvm-extract` 从快照抽取微型 `.bc` 秒级运行；
+   - **必须指定精确快照与真实 fixture 路径**：
+     - 涉及 `hexx64` 增量跑时，Phase 1 起跑用 `/tmp/phase0-base-snap/001-stack-frame-rewrite-after.bc` + `--start-stage local-register-ssa`（切勿用 `000-instcombine-after.bc` 跳过 `stack-frame-rewrite`）；若仅修改 Phase 2/3，优先复用最新缓存的 `local-register-ssa-after.bc` + `--start-stage register-interface-rewrite`（~30s）；
+     - `fortune` 测试二进制真实路径为 `tests/fixtures/native/downloads/fortune-x86_64/usr/games/fortune` 与 `tests/fixtures/native/downloads/fortune-i386/usr/games/fortune`；
+   - **LLVM 22 校验**：只能用 `/sn640/NotDec/llvm-22.1.0.obj/bin/llvm-as` 与 `opt -passes=verify`，禁止使用系统 `llvm-as`/`opt`。
+2. **工单必须写明精确行号、`git` 与文件修改边界**：
+   - 在工单“做法”中标出待读文件的精确行号段，提示 `dsh` 不要通读几千行全文件，减少无效推理轮次；
+   - 明确列出允许修改的文件/目录，明确禁止 `git commit`（由编排者审完后提交）与 `git push`；
+   - **每单默认新开独立 session**（不复用 `--session-id`），避免上下文膨胀与旧假设污染。
+3. **单工单单目标（先溯源再拆单）**：
+   - 拆单前先由编排者用 `--register-read-audit`、`--register-read-trace` 和真实 IR 抽查定位根因；不要把无关问题塞进同一个 `dsh` 会话；
+   - 若两个独立根因改动文件集零交集，可利用主/副双 worktree 并行派发（见 §10）。
 4. **编排者强制二次审计（不盲信 `dsh` 自报结果）**：
    每轮 `dsh` 退出后，编排者必须依次核查：
    - 退出码为 `0` 且 `final.reason.kind == "completed"`；
    - 读实际 `git diff`（检查是否引入不 sound 的特判、是否触碰越界文件、是否遗漏边界条件）；
-   - 独立复核关键指标与抽查真实 IR 语义（必要时跑 `--register-read-audit` 或比对旧基线 IR）；
-   - 通过后再把结果记入对应 `logs/` 规划文件并派发下一工单；未通过则基于同一 `session-id`（见 §8）或开新工单精准纠偏。
+   - 独立复核关键单测/指标与抽查真实 IR 语义；
+   - 通过后再提交并把结果记入对应 `logs/` 规划文件；未通过则开新聚焦工单精准纠偏。
+
+### 6.2 本机已验证稳定调用模板
+
+```bash
+timeout 1800 env -u LD_PRELOAD dsh --profile headless \
+  --patch /home/wjk/.dsh/profiles/web/cordis.patch.yml \
+  --permission-mode danger-full-access \
+  --approval-policy never \
+  --json - <<'TASK' > /tmp/dsh-task.jsonl 2> /tmp/dsh-task.err
+...
+TASK
+```
+
+- 必须加 `env -u LD_PRELOAD`（避开宿主 `libproxychains.so.4` 引发的 Node TLS `ECONNRESET`）；
+- 轻量单测工单用 `timeout 1200`–`1800` 即可，含 `hexx64` 整包验证的复杂工单用 `timeout 2400`。
 
 ## 7. 判读结果
 
@@ -192,12 +213,17 @@
   `tail -n 8 run.jsonl | jq -c '{type, step, tool: (.name // .tool // null)}'`
 - 不要对失败、超时、被取消的运行自动重试；先读 `final.reason` / `error` 再判断。
 
-## 10. 并发
+## 10. 并发与双 worktree 并行
 
 - 一个会话同一时刻只允许一个写者。同一 `session-id` 并行调用会报
   “already owned by an active write handle”。
-- 需要并行：不要传 `--session-id`，每路各跑一个新会话，各自记录 sessionId。
-- 并行任务不要写同一个目录，否则 agent 之间会互相覆盖；**编排者在 `dsh` 运行期间也不要编辑同一工作区里的任何文件**（包括文档/日志），等 `dsh` 退出后再统一审计、更新日志并提交。
+- 需要并行：不要传 `--session-id`，每路各跑一个新会话，各自记录 sessionId 与独立的 `/tmp/dsh-*.jsonl` / `.err` 路径。
+- **双 worktree 并行开发规范**：
+  - 主 worktree：`/sn640/NotDec/external/NotDec-bin2llvm`（`main`）；副 worktree：`/sn640/NotDec-bin2llvm2`（`dev`，拥有独立 `build/` 目录）；
+  - 派发副 worktree 工单前，先让它追上 `main` 最新 commit（`git -C /sn640/NotDec-bin2llvm2 reset --hard main`），在任务里 `cd /sn640/NotDec-bin2llvm2` 执行；
+  - 并行的两路工单改动文件集尽量零交集，且避免两路同时重链大型二进制 `notdec-native-llvm` 抢占内存（小单测可安全并行）；
+  - 编排者在任一 worktree 有活跃 `dsh` 期间，不要编辑**该** worktree 里的任何文件（包括文档/日志），等其退出后再审计、更新日志并提交；
+  - 合流方式：副 worktree 审完提交后，执行 `git -C /sn640/NotDec-bin2llvm2 rebase main`，再到主 worktree 执行 `git merge --ff-only dev` 线性合并，并在合流后统一跑阶段性增量验收。
 
 ## 11. 常见现象与处理
 

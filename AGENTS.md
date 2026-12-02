@@ -60,3 +60,22 @@
 
 背景、例子和演进见 `Arch2.md` 第 13 节；收口计划见
 `logs/20260927-02-native-register-value-source-plan.md`。
+
+
+## 并行开发（双 worktree）与轻量迭代提速规范
+
+在通过 `dsh`（见 `DSH-AGENT.md`）或独立任务推进多步迭代时，遵循以下提速与并行约定：
+
+### 1. 轻量分级验收（不要每单都全量跑大二进制）
+
+- **小工单默认走轻量验收**：增量构建并只运行相关小单测二进制（秒级、低内存，无需重链 559 MB 的 `notdec-native-llvm`）；需要验证真实二进制行为时优先用 `fortune`（~0.6s）或用 LLVM 22 `llvm-extract` 从快照抽取 1–3 个目标函数形成微型 `.bc` 秒级验证。
+- **禁止工单内自行加跑耗时的无关全量检查**：明确禁止 `dsh` 自行跑全量 `ctest`、禁止为了确认已知既有失败而回退 `HEAD` 重编验证；只在所有改动写完后统一编译一次。
+- **大快照分阶段增量 + 里程碑统一验收**：`hexx64` 等大型二进制必须从最近的 stage 快照起跑（例如改 Phase 1 用 `001-stack-frame-rewrite-after.bc` + `--start-stage local-register-ssa`；仅改 Phase 2/3 时缓存并使用 `local-register-ssa-after.bc` + `--start-stage register-interface-rewrite`，耗时压至 ~30s）。整包 `hexx64` + `llvm-as`/`verify`/`--register-read-audit` 留给编排者在一组工单合流后统一执行，不必每单重复。
+- **每次新开独立 `dsh` session**：不同工单默认新开会话，避免上下文膨胀、旧假设污染与超时；大文件在工单内标明精确行号段，减少无关通读轮次。
+
+### 2. 双 worktree 并行与 rebase 合流
+
+- **两个工作树独立构建**：主 worktree 为 `/sn640/NotDec/external/NotDec-bin2llvm`（`main`），副 worktree 为 `/sn640/NotDec-bin2llvm2`（拥有独立 `build/` 目录）。开工前先让副 worktree 追上主 worktree `main` 的最新 commit（`git -C /sn640/NotDec-bin2llvm2 reset --hard main` 或 `rebase main`）。
+- **按文件集正交拆单**：同时并行派发的两路任务必须尽量做到修改文件零交集（例如不同 pass/模块修复、或一路开发 + 一路基准/清理），且各自使用独立的 `/tmp/dsh-*.jsonl` 与临时产物前缀；避免两路同时并发重链大型二进制 `notdec-native-llvm` 争抢内存。
+- **工作区写隔离**：任一 worktree 有活跃 `dsh` 运行时，编排者绝不编辑该 worktree 内任何文件（包括文档与日志）；另一空闲 worktree 可安全操作。
+- **审后线性合流**：副 worktree 完成后，先在其本地完成 `git diff` 审计、单测验证与 commit；等主 worktree 合入最新提交后，在副 worktree 执行 `git rebase main` 解决可能冲突，再切回主 worktree 执行 `git merge --ff-only <branch>` 保持线性历史，最后在合流后的 `main` 上统一跑阶段性增量快照验收。

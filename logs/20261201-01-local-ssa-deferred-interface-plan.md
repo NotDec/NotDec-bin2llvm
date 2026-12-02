@@ -1323,3 +1323,77 @@ x86_64 的 7 读（旧路径 0）作为已知差距记录在案，不为了凑�
     3. 跑 `ctest` 确认全绿（并单独记录 `testMixedCallBoundaryAttributesUnknownToCallee` 状态）。
   - **验收**：全量对照表落入本 plan 文档；所有验证通过 LLVM 22 verify。
   - **汇报**：完整新旧路径指标对比表、遗留项清单与是否具备进入 Phase 4 删除旧窄化代码的结论。
+
+
+---
+
+## 八、Phase 4 前置收口：`hexx64` 1,567 读 / 71 写深度根因审计与 `dsh` 工单规划（2026-12-02）
+
+> 本节基于 `HEAD`（`9528370`）下 `/tmp/t6-hexx-new.ll`（1,567 读 / 14 `reg_stores` / 57 `partial_writes` / 0 `unknown`）与 `/tmp/t6-hexx-old.ll`（601 读 / 6 `reg_stores` / 0 `partial_writes` / 19 `unknown`）的 `--register-read-audit` 全量对照、单函数 IR 语义抽查与源码审计，定位全部根因并拆解为独立单目标工单 **T7–T11**，逐单交由 `dsh` 执行并由编排者二次审计。
+
+### 8.1 `--register-read-audit` 对比与 6 大根因定位
+
+新旧路径对照（`hexx64`，同起自 `/tmp/phase0-base-snap/001-stack-frame-rewrite-after.bc`）：
+
+- **新三阶段**：`reads=1567 (entry=1044, range_entry=523, post_call=0, placeholders=0, unobserved=0)`，`reg_stores=14`，`partial_writes=57`，`unknowns=0`
+  - `sinks`: `vararg=606` (旧 37), `control=519` (旧 65), `abi_return=157` (旧 97), `address=123` (旧 129), `external=108` (旧 13), `store=89` (旧 308), `indirect=41` (旧 19), `intrinsic=29` (旧 13)
+  - `units`: `ZMM0..7` 各 59 (**472** vs 旧 **0**), `RDX=367` (旧 37), `RAX=195` (旧 91), `RCX=155` (旧 24), `R8=69` (旧 17), `R9=61` (旧 5), `RDI=61` (旧 9), `RSI=38` (旧 26), `FS_OFFSET=79`, `RSP=30`；而 callee-saved 寄存器新路径已大幅优于旧路径（`RBX 12 vs 85`、`RBP 5 vs 76`、`R12..15 19 vs 124`）。
+
+逐例溯源与源码审计确认的全部根因如下：
+
+1. **【P0 严重静默语义 BUG】`NativeSpillReloadForward.cpp` 浅层逃逸检查放过 `ptrtoint`，且 `forwardCrossBlockSaves` 无条件跨调用前向转发常量写**：
+   - **铁证**：`FUN_2a3840` 中 `store i64 0, ptr %notdec_stack.native` → `call @get_func_ranges(%notdec_stack.native.int210, ...)`（往帧槽写出结构体）→ `load i64, ptr %notdec_stack.native` 传给 `qfree` 并计算返回值；新路径将其错误折叠为 `call @qfree(i64 0)`，吞掉后续整个分支逻辑并把 `FUN_2a3840` 变成 `void`，导致调用者 `FUN_2a3910` 出现 `%RAX.clobber_read`。`FUN_4adb0` 中 `call @tag_remove(%notdec_stack.native.int88, ...)` 后的读也被同样折叠成 `qfree(0)` 并吞掉 `select`！
+   - **源码根因**：`lib/passes/stack/NativeSpillReloadForward.cpp` L55–L105 `frameObjectEscapes()` 见到 `PtrToIntInst` 直接 `continue`（未沿 worklist 追踪 `ptrtoint -> store @RDI` 逃逸），且 L248–L327 `forwardCrossBlockSaves` 未限定只转发 `isRegisterValue` 保存、也未按字节区间 `[offset, offset+size)` 检查重叠写。
+
+2. **【P0 语义 + 437 条读大头】位级 `EntryDemanded`/`LiveOut` 与 `RegisterSignatureSlots` 接口槽映射错配**：
+   - **铁证 A（437 条高 32 位 `arg.gap_read`，`FUN_ea2b0`=290、`FUN_e9dc0`=83、`FUN_168250`=19）**：`FUN_e9dc0` 在 `!notdec.register.summary` 中 `MayUseEntryMask[RCX] = 0xFFFFFFFF`（仅 32 位），体内执行 `and i32 %0, 1` 与 `and i32 %0, 8`，Phase 2 算出稀疏位掩码（如 `0x09`，bit 1–2 为 0）；`RegisterSignatureSlots.cpp` L140–L177 `integerSlotForSingleLiveRange` 遇空洞返回 `std::nullopt`，L605 回退到**整寄存器 64 位 `i64 %RCX.arg`**（超过 `MayUseEntryMask = 0xFFFFFFFF`），而 Phase 1 只发了 `[0:32)` 的 `call_in`，导致全部 437 个调用点的高 32 位退化为 `partial_read.i64.i32(@RDX/@RCX, 32)`（语义上把清零的高 32 位读成了垃圾寄存器高位！）。
+   - **铁证 B（数十个函数形参被错杀，`FUN_17d300`/`FUN_2d4d40`/`FUN_de660`/`FUN_f3790`/`FUN_2d36f0` 错变 0 参）**：函数做高位 flag 掩码测试（如 `flags & 0x600` / `flags & 0xF0` / `flags & 0xC000`），原始 `MayUseEntryMask` 从 bit 0 起（`0xFFFFFFFF`），但 Phase 2 位级 `EntryDemanded` 的 `countr_zero() != 0`，被 `RegisterSignatureSlots.cpp` L578 误判为中段假读并直接丢弃形参！
+   - **铁证 C（非自然奇宽形参）**：`FUN_9b440` 生成 `i63 %RSI.arg` + `partial_read.i64.i1(@RSI, 63)`。
+   - **统一修法**：区分“原始结构效应 `rawMayUseEntryMask` 是否含 bit 0”（仅当原始 `MayUseEntryMask` 不含 bit 0 才判中段假读），对从 bit 0 起（或 `rawMayUseEntryMask` 含 bit 0）的标量整数参数/返回槽，按有效最高位 `activeBits()` 向上包络至自然 ABI 宽度 `{8, 16, 32, 64}`（`<= registerBits`；保持 `sound=true` 中段槽行为不变）。
+
+3. **【P0/P1 最大读数源头：`vararg=606` vs 旧 `37`，含 `ZMM0..7` 472 条】内部 vararg 调用点未接入 `InternalVarArg` 窄化证据与 `SseVarArgCount`**：
+   - **铁证**：`FUN_e4610` 调 `FUN_4e530`、`FUN_2f5d00` 调 `FUN_2ad560` 等 59 处调用点，旧路径经 `FunctionBuilderSignature.cpp::appendNarrowedInternalVarArgSlots`（复用 `localDefinitionPrefix` + `AL` 的 `SseVarArgCount`）仅传实际准备的实参（0 条 `ZMM`）；新路径 `FunctionBuilderSsa.cpp` L1221–L1251 让所有 `isNativeVarArgFunction(*callee)` 落进 `else`，盲发全部 14 个 ABI `LocalEvidenceSlots`（含未触碰的 `ZMM0..7` 和 `R8`/`R9`），且 `NativeRegisterInterfaceRewrite.cpp` L1882 `appendVarArgTails` 对内部 vararg 不做本地定义过滤，在 59 处调用点各塞入 8 个 `load i512 @ZMM0..7`（472 条）+ ~134 条 GPR 读。
+
+4. **【P0 全部 71 条写残留 + `external=108` vs 旧 `13`】`NativeLocalRegisterSSA` 中 `preSummary` 跑在外部/间接推断之前，透传入口参数的函数 `MayUseEntry=0`**：
+   - **铁证 A（100% 全部 14 `reg_stores` + 57 `partial_writes` 来自 `@FUN_4acf0`）**：`FUN_4acf0` 直接将入口 `RDI`/`RSI` 透传给未知外部 `@qvfprintf`；因 `preSummary` 跑在 `inferExternalCallShapes` 之前（`NativeLocalRegisterSSA.cpp` L259 vs L269），`preSummary` 不知 `qvfprintf(i64,i64,i64)`，记 `FUN_4acf0` 的 `MayUseEntry[RDI/RSI] = 0`，Phase 2 `addEntryDemanded` 将其过滤掉，导致 `FUN_4acf0` 签名退化为 `void (...)`，全部 5 个调用者（`FUN_4adb0`/`FUN_166c00`/`FUN_16e4d0`/`FUN_2abeb0`/`FUN_2e4fa0`）全部把 `call_in` 落成寄存器写！
+   - **铁证 B（`external=108`）**：`FUN_798c0`/`FUN_a01d0`/`FUN_c7bf0` 等数十个 C++ deleting destructor thunk 透传 `RDI` 给未知外部 `@_ZdlPvm(i64, i64)`，因同样原因全部丢失 `%RDI.arg` 变成 0 参函数 + `load @RDI`。
+   - **修法**：在 `NativeLocalRegisterSSA.cpp` 完成 `inferExternalCallShapes` + `inferIndirectCallInputs` 更新 `externalShapes`/`externalCallsiteShapes` 后，用纯自底向上只读配置（`RunTopDownLiveness=false, CollectExternalCallsiteEvidence=false, NarrowPartialAccesses=false`，并将推断出的外部/间接输入传入）刷新 `facts` 与 `!notdec.register.summary`，保证内部 callee 和其直接调用点双侧闭合。
+
+5. **【P1 137 条 `RAX.arg.gap_read`】`ReturnEntryMask` 在 `rawMayUseEntry == 0` 时单边造 `%RAX.arg`，调用点缺 `call_in(@RAX)` 违反边界闭合准则**：
+   - **铁证**：`FUN_64890`（65 处调用点）、`FUN_64800`（21 处）、`FUN_94710`（16 处）等 47 个函数体内从未作为输入读过 `RAX`（`rawMayUseEntry[RAX] == 0`），仅因某条分支未写 `RAX` 且被无 caller 根函数尾调用而获得 `ReturnEntryMask[RAX]`；Phase 2 将其写入 `EntryDemanded` 并在 `synthesizeDemandFacts` 中置 `MayUseEntry = true` 绕过了旧路径 `RegisterSignatureSlots.cpp` L515 的门控，而 Phase 1 未给调用点发 `call_in(@RAX)`，导致单边扩形参将 1 条函数内读放大成 **137 条调用点 `%RAX.arg.gap_read`**！
+   - **修法**：遵循 `AGENTS.md` 硬性准则（边界两侧闭合，禁止单边扩形参）并对齐旧路径 `RegisterSignatureSlots.cpp` L515：在 `NativeRegisterDemandAnalysis::addLiveOut` / `addEntryDemanded` 中，仅当该寄存器在原始 `MayUseEntryMask` 中非零（或所有调用点均已建 `call_in` 通道）时，才通过 `ReturnEntryMask` 扩展入口形参；未建调用点通道的纯 `ReturnEntry` 寄存器不凭空制造假 `%RAX.arg` 形参。
+
+---
+
+### 8.2 委派 `dsh` 执行的分解工单清单（T7–T11）
+
+- [x] **工单 T7（P0 语义修复）：`NativeSpillReloadForward` 完整 worklist 逃逸追踪 + `forwardCrossBlockSaves` 加固**（2026-12-02 已由 `dsh` 实现、编排者审计并提交 `56b0e94`）
+  - **实测结果**：
+    - `lib/passes/stack/NativeSpillReloadForward.cpp` 升级为完整 worklist `frameEscapes()`（与 `NativeRegisterDemandAnalysis` 同步），同时加固 `forwardCrossBlockSaves`（仅允许 `isRegisterValue` 保存、按字节区间 `[Begin, End)` 检查重叠 store 与重叠 load）；`tests/native_spill_reload_forward_test.cpp` 新增 4 项回归用例并全绿；
+    - `fortune x86_64`（新默认路径）LLVM 22 verify 通过：`reads=0`、`reg_stores=0`（0.57s）；
+    - `hexx64`（正确快照 `001-stack-frame-rewrite-after.bc`）LLVM 22 verify 通过（97.23s）：**寄存器读 `1,567 → 1,203`（-364，-23.2%）**、`range_entry` **`523 → 144`（-379）**、`RDX` `367 → 71`、`RCX` `155 → 68`、`control` `519 → 143`；`FUN_ea2b0`/`FUN_e9dc0`/`FUN_9b440` 签名同步恢复；`FUN_4adb0` 与 `FUN_2a3840` 的 `qfree` 实参恢复为从栈帧读取的真实值（不再是 `qfree(0)`）；
+    - **审计附带定位到新 P0 语义 BUG（纳入 T8 一并修复）**：`FUN_2a3840` 仍退化为 `void`（导致 `FUN_2a3910` `bb_2a3a88` 出现 `RAX.clobber_read`）的真实根因是 **`NativeRegisterDemandAnalysis.cpp` L1404–L1409 对 `Add`/`Sub`/`Mul` 漏了低位进位传播**——`(%ret + 4095) & -4096` 把 `bits = 0xFFFFFFFFFFFFF000` 直接透传过 `add`，未置位低 12 位进位位，导致 `FUN_2a3840` 的 `LiveOut[RAX]` 满足 `countr_zero() == 12 != 0` 并被 `RegisterSignatureSlots.cpp` L664 丢弃整个返回值！
+
+- [x] **工单 T8（P0 语义 + 读数大头）：修复 `Add/Sub/Mul` 进位被观察位传播 + 自然宽度包络与真实中段读区分**（2026-12-02 已由 `dsh` 实现、编排者审计并提交 `2776713`）
+  - **实测结果**：
+    - `NativeRegisterDemandAnalysis.cpp` 修复 `Add`/`Sub`/`Mul` 进位被观察位传播（`getLowBitsSet(width, bits.getActiveBits())`），并在 `SummaryRegisterFact` 保留原始 `RawMayUseEntryMask`；`RegisterSignatureSlots.cpp` 实现从 bit 0 起标量整数槽的 `naturalAbiEnvelope`（`{8, 16, 32, 64}`），并用原始结构效应区分真实中段假读与 `and` 高位掩码测试；新增 5 项单测全绿（含负向验证）；
+    - `fortune x86_64`：`reads=0`、`reg_stores=0`（0.57s，LLVM 22 verify 通过）；
+    - `hexx64`（正确快照 `001-stack-frame-rewrite-after.bc`）LLVM 22 verify 通过（98.79s）：**寄存器读 `1,203 → 1,116`（较 T6 `1,567` 已降 -451）**、`range_entry` **`144 → 83`**（低于旧路径 179）、`control` **`143 → 60`**（低于旧路径 65）、`RDX` `71 → 50`、`RCX` `68 → 49`；
+    - 抽查 IR：`FUN_2a3840` 完整恢复 `i64` 返回值与 `qfree(%unique_df00_845)`，`FUN_2a3910` `bb_2a3a88` 消除 `%RAX.clobber_read` 直接使用 `%25 = call i64 @FUN_2a3840(...)`；`FUN_168250` 恢复 `i8 %RDX.arg`；`FUN_17d300(i8)`/`FUN_2d4d40(i8)`/`FUN_de660(i16)`/`FUN_f3790(i16)` 全部恢复 `RDI` 形参。
+
+- [x] **工单 T9（P0/P1 最大读数源头）：内部 vararg 调用点接入 `InternalVarArg` 窄化证据与 `SseVarArgCount`**（2026-12-02 已由 `dsh` 实现、编排者审计并提交 `aa79b02`）
+  - **实测结果**：
+    - `NativeLocalRegisterSSA.cpp` 在 `FunctionBuilder` 改 IR 前预计算全部 `InternalVarArg` 调用点的 `SseVarArgCount`（`AL`）；`FunctionBuilderSsa.cpp` 拆分内部 vararg 的固定前缀实参通道（免 clobber 过滤）与 `...` 尾参通道（整数走 `localDefinitionPrefix`、浮点按 `SseVarArgCount` 取真实位宽槽，`AL=0` 时 0 个 ZMM）；`NativeRegisterDemandAnalysis.cpp` 将内部 vararg `...` 尾槽 `call_in` 纳入初始观察值；`NativeRegisterInterfaceRewrite.cpp` 将 `appendVarArgTails` 改为按寄存器分组拼装单实参（修复分段 GPR 被拆成双 i64 变参的 bug）；新增 2 项回归单测全绿；
+    - `fortune x86_64`：`reads=0`（0.56s）；`fortune i386`：`reads=19`（0.61s），均通过 LLVM 22 verify；
+    - **`hexx64`（正确快照 `001-stack-frame-rewrite-after.bc`）LLVM 22 verify 通过（95.36s）**：
+      - **寄存器读 `1,116 → 474`（-642，全面低于旧路径 601！）**、`range_entry` **`83 → 45`**（旧路径 179）、**`vararg` 读 `597 → 0`**（旧路径 37）、**`ZMM0..7` `472 → 0`**、`R9` `54 → 3`、`R8` `60 → 16`、`RCX` `49 → 20`；
+      - `FUN_e4610` → `call i64 (i64, i64, ...) @FUN_4e530(i64 %RSI.arg, i64 3456860, i64 %RDX.vararg.wide)`、`FUN_2f5d00` → `call i64 (i64, i32, ...) @FUN_2ad560(i64 %unique_df00_8, i32 106, i64 %RDX.arg, i64 %RCX.vararg.wide)`，无任何垃圾 ZMM/R8/R9 实参。
+
+- [ ] **工单 T10（双 worktree 零冲突并行 + 轻量验收）：外部/间接推断后刷新 bottom-up `MayUseEntry`（T10a，主 worktree）+ 禁止 `ReturnEntryMask` 单边扩 `%RAX.arg`（T10b，副 worktree）**
+  - **T10a（主 worktree，P0 写清零 + `external` 透传读恢复）**：在 `NativeLocalRegisterSSA.cpp` 完成 `inferExternalCallShapes` + `inferIndirectCallInputs` 后，用更新后的 `externalShapes`/`externalCallsiteShapes`（及 `IndirectCallInputs`）轻量刷新一遍纯 bottom-up `NativeRegisterSummary`（`RunTopDownLiveness=false, CollectExternalCallsiteEvidence=false, NarrowPartialAccesses=false`），恢复 `FUN_4acf0`（→ `@qvfprintf`）、`FUN_798c0`（→ `@_ZdlPvm`）等透传函数的 `MayUseEntry` 与调用点 `call_in`；
+  - **T10b（副 worktree `/sn640/NotDec-bin2llvm2`，P1 消灭 137 条 `RAX.arg.gap_read`）**：在 `NativeRegisterDemandAnalysis.cpp` 中，严格遵守边界两侧闭合准则：当寄存器 `RawMayUseEntryMask` 为 0（Phase 1 未建调用点 `call_in` 通道）时，不通过 `ReturnEntryMask` 单边强行制造 `%RAX.arg` 新形参（对齐旧路径 `RegisterSignatureSlots.cpp` L515）；
+  - **合流验收**：两单各自轻量单测通过后，编排者审计提交并将副 worktree `rebase main` → `merge --ff-only`，再由编排者统一跑 `hexx64` 增量快照 + LLVM 22 verify + `--register-read-audit`（目标：`reg_stores=0`、`partial_writes=0`、`hexx64` 总读再压至 ~300 级）。
+
+- [ ] **工单 T11（Phase 4 正式清理与 Bench2 回归，T7–T10 全部达标后启动）**：
+  - **T11a（Phase 4 代码与文档清理）**：将 `tests/fixtures/native/fortune-*.pipeline.json` 切换到新默认三阶段路径；物理删除旧 `register-elimination` 中的夹心窄化代码（`applyPartialWidthNarrowing`、`WidthPlans`、`UseDemandedBitsLayer`、双遍 `runBottomUp`/`runTopDownLiveness`）；归档/迁移 `#12 notdec.register_elimination.core` 的旧窄化单测使 `ctest` 全绿；清理 `Arch2.md` §10.1 中对旧单体路径的过渡性对照表述。
+  - **T11b（Bench2 扩大验证）**：在 `memcached` / `vsftpd` / `libuv` 上运行新默认路径 + LLVM 22 verify + `--register-read-audit` 记录基线。
