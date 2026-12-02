@@ -1871,6 +1871,58 @@ bool testLivenessOriginEntryOnlyAnomalousRegister() {
                 "expected no unexplained sources in entry-only R11 chain");
 }
 
+// FUN_298950 形态：真实入参 RSI 先存进 frame+8，槽地址经 ptrtoint 传给
+// 调用点，之后又 load 回来写 ABI 输出 RAX 再 ret。这个槽不是栈对齐 padding：
+// RSI 必须保持 MayUseEntry。第二个函数去掉 ptrtoint，单独覆盖"非成对
+// push/pop 写 RAX 后直达 ret 也不能当死 pop"的安全条件。
+bool testEscapedStackSlotReturnedInRaxIsNotStackAdjustment() {
+  llvm::LLVMContext context;
+  llvm::Module module("summary-escaped-slot-returned-in-rax", context);
+  attachExternalEvidenceAbi(module);
+  llvm::GlobalVariable *rsi = createRegisterGlobal(module, "RSI");
+  llvm::GlobalVariable *rdx = createRegisterGlobal(module, "RDX");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  auto *i8Type = llvm::Type::getInt8Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *voidType = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+
+  auto build = [&](llvm::StringRef name, bool escapeAddress) {
+    llvm::Function *function = llvm::Function::Create(
+        voidType, llvm::GlobalValue::ExternalLinkage, name, module);
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", function));
+    llvm::AllocaInst *frame = builder.CreateAlloca(
+        llvm::ArrayType::get(i8Type, 32), nullptr, "notdec_stack.native");
+    llvm::Value *slot = builder.CreateConstGEP1_64(i8Type, frame, 8,
+                                                   "frame.slot");
+    builder.CreateStore(loadRegister(builder, rsi, "RSI", "rsi.entry"), slot);
+    if (escapeAddress) {
+      llvm::Value *address = builder.CreatePtrToInt(slot, i64Type, "slot.addr");
+      storeRegisterValue(builder, rdx, address, "RDX");
+    }
+    llvm::Value *saved = builder.CreateLoad(i64Type, slot, "frame.reload");
+    storeRegisterValue(builder, rax, saved, "RAX");
+    builder.CreateRetVoid();
+    return function;
+  };
+  build("escaped_slot_returned_in_rax", true);
+  build("plain_slot_returned_in_rax", false);
+
+  auto summary = notdec::bin2llvm::runNativeRegisterSummary(module);
+  const auto *escaped = functionSummary(summary, "escaped_slot_returned_in_rax");
+  const auto *escapedRsi =
+      escaped == nullptr ? nullptr : registerSummary(*escaped, "RSI");
+  const auto *plain = functionSummary(summary, "plain_slot_returned_in_rax");
+  const auto *plainRsi =
+      plain == nullptr ? nullptr : registerSummary(*plain, "RSI");
+  return expect(escapedRsi != nullptr, "missing escaped_slot/Rsi summary") &&
+         expect(escapedRsi != nullptr && escapedRsi->MayUseEntry,
+                "ptrtoint-escaped RSI slot was treated as stack padding") &&
+         expect(plainRsi != nullptr, "missing plain_slot/Rsi summary") &&
+         expect(plainRsi != nullptr && plainRsi->MayUseEntry,
+                "RAX return from a non-stack-top slot lost the RSI entry read");
+}
+
 int main() {
   bool ok = true;
   ok &= testKilledReadDoesNotBecomeInput();
@@ -1906,5 +1958,6 @@ int main() {
   ok &= testSelfRecursionPreservesUntouchedRegister();
   ok &= testMutualRecursionStillFindsRealWrite();
   ok &= testMutualRecursionSpillNotTreatedAsStackPadding();
+  ok &= testEscapedStackSlotReturnedInRaxIsNotStackAdjustment();
   return ok ? EXIT_SUCCESS : EXIT_FAILURE;
 }

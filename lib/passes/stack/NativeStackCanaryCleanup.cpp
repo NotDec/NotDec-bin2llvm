@@ -1769,6 +1769,200 @@ void eraseDeadFailOnlyFunctions(
   }
 }
 
+std::optional<std::pair<llvm::AllocaInst *, int64_t>>
+nativeFrameConstantOffset(llvm::Value *value,
+                          const llvm::DataLayout &layout) {
+  value = value->stripPointerCasts();
+  int64_t offset = 0;
+  while (auto *gep = llvm::dyn_cast<llvm::GEPOperator>(value)) {
+    llvm::APInt accumulated(
+        layout.getIndexSizeInBits(gep->getPointerAddressSpace()), 0);
+    if (!gep->accumulateConstantOffset(layout, accumulated)) {
+      return std::nullopt;
+    }
+    offset += accumulated.getSExtValue();
+    value = gep->getPointerOperand()->stripPointerCasts();
+  }
+  auto *alloca = llvm::dyn_cast<llvm::AllocaInst>(value);
+  if (alloca == nullptr || !alloca->hasName() ||
+      !alloca->getName().starts_with("notdec_stack.native")) {
+    return std::nullopt;
+  }
+  return std::make_pair(alloca, offset);
+}
+
+bool pointerDerivesFromAlloca(llvm::Value *value,
+                              const llvm::AllocaInst *alloca,
+                              llvm::SmallPtrSetImpl<llvm::Value *> &seen) {
+  value = value->stripPointerCasts();
+  if (value == alloca) {
+    return true;
+  }
+  if (!seen.insert(value).second) {
+    return false;
+  }
+  if (auto *gep = llvm::dyn_cast<llvm::GEPOperator>(value)) {
+    return pointerDerivesFromAlloca(gep->getPointerOperand(), alloca, seen);
+  }
+  if (auto *phi = llvm::dyn_cast<llvm::PHINode>(value)) {
+    for (llvm::Value *incoming : phi->incoming_values()) {
+      if (pointerDerivesFromAlloca(incoming, alloca, seen)) {
+        return true;
+      }
+    }
+    return false;
+  }
+  if (auto *select = llvm::dyn_cast<llvm::SelectInst>(value)) {
+    return pointerDerivesFromAlloca(select->getTrueValue(), alloca, seen) ||
+           pointerDerivesFromAlloca(select->getFalseValue(), alloca, seen);
+  }
+  auto *op = llvm::dyn_cast<llvm::Operator>(value);
+  if (op == nullptr) {
+    return false;
+  }
+  switch (op->getOpcode()) {
+  case llvm::Instruction::IntToPtr:
+  case llvm::Instruction::PtrToInt:
+  case llvm::Instruction::Add:
+  case llvm::Instruction::Sub:
+  case llvm::Instruction::And:
+  case llvm::Instruction::Or:
+  case llvm::Instruction::ZExt:
+  case llvm::Instruction::SExt:
+  case llvm::Instruction::Trunc:
+    return llvm::any_of(op->operands(), [&](llvm::Use &operand) {
+      return pointerDerivesFromAlloca(operand.get(), alloca, seen);
+    });
+  default:
+    return false;
+  }
+}
+
+bool orphanCanaryStoreIsSafe(llvm::StoreInst &store, llvm::AllocaInst &frame,
+                             int64_t offset, uint64_t size) {
+  llvm::Function *function = store.getFunction();
+  if (function == nullptr) {
+    return false;
+  }
+  const llvm::DataLayout &layout = function->getParent()->getDataLayout();
+  auto slotContainsAddress = [&](int64_t addressOffset) {
+    return addressOffset >= offset &&
+           addressOffset < offset + static_cast<int64_t>(size);
+  };
+  auto pointerEscapesSlot = [&](llvm::Value *value, llvm::Instruction &inst) {
+    std::optional<std::pair<llvm::AllocaInst *, int64_t>> slot =
+        nativeFrameConstantOffset(value, layout);
+    if (slot) {
+      return slot->first == &frame && slotContainsAddress(slot->second);
+    }
+    llvm::SmallPtrSet<llvm::Value *, 16> seen;
+    return pointerDerivesFromAlloca(value, &frame, seen);
+  };
+  for (llvm::BasicBlock &block : *function) {
+    for (llvm::Instruction &inst : block) {
+      if (auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst)) {
+        // 死 load 不构成读者；活跃 load 只要与该槽重叠就保留 store。
+        if (load->use_empty()) {
+          continue;
+        }
+        std::optional<std::pair<llvm::AllocaInst *, int64_t>> slot =
+            nativeFrameConstantOffset(load->getPointerOperand(), layout);
+        if (slot) {
+          if (slot->first != &frame) {
+            continue;
+          }
+          uint64_t loadSize =
+              layout.getTypeStoreSize(load->getType()).getFixedValue();
+          if (offset < slot->second + static_cast<int64_t>(loadSize) &&
+              slot->second <
+                  offset + static_cast<int64_t>(size)) {
+            return false;
+          }
+          continue;
+        }
+        llvm::SmallPtrSet<llvm::Value *, 16> seen;
+        if (pointerDerivesFromAlloca(load->getPointerOperand(), &frame,
+                                     seen)) {
+          return false;
+        }
+        continue;
+      }
+      if (auto *toInt = llvm::dyn_cast<llvm::PtrToIntInst>(&inst)) {
+        if (pointerEscapesSlot(toInt->getPointerOperand(), *toInt)) {
+          return false;
+        }
+        continue;
+      }
+      if (auto *call = llvm::dyn_cast<llvm::CallBase>(&inst)) {
+        if (call->getCalledFunction() != nullptr &&
+            call->getCalledFunction()->getName() ==
+                "notdec.register.native_frame.keep") {
+          continue;
+        }
+        for (llvm::Value *operand : call->args()) {
+          if (pointerEscapesSlot(operand, *call)) {
+            return false;
+          }
+        }
+        continue;
+      }
+      if (auto *escapeStore = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+        if (escapeStore->getValueOperand()->getType()->isPointerTy() &&
+            pointerEscapesSlot(escapeStore->getValueOperand(), *escapeStore)) {
+          return false;
+        }
+        continue;
+      }
+      if (auto *ret = llvm::dyn_cast<llvm::ReturnInst>(&inst)) {
+        if (ret->getReturnValue() != nullptr &&
+            ret->getReturnValue()->getType()->isPointerTy() &&
+            pointerEscapesSlot(ret->getReturnValue(), *ret)) {
+          return false;
+        }
+      }
+    }
+  }
+  return true;
+}
+
+// 序言已把 TLS canary 保存进 native 帧，但函数没有可识别的尾声检查
+// （noreturn 截断、verror/abort 路径等），槽位也没有任何活跃读者。此类
+// 保存和它的 TLS load 都是孤儿，可安全删除；仍被读取或经 ptrtoint/调用
+// 取址的槽保持原样。
+void eraseOrphanPrologueCanaryStores(
+    llvm::Function &function, NativeStackCanaryCleanupSummary &summary) {
+  (void)summary;
+  const llvm::DataLayout &layout = function.getParent()->getDataLayout();
+  for (llvm::BasicBlock &block : function) {
+    for (llvm::Instruction &inst : llvm::make_early_inc_range(block)) {
+      auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst);
+      if (store == nullptr || store->isVolatile() || store->isAtomic()) {
+        continue;
+      }
+      auto *tlsLoad =
+          llvm::dyn_cast<llvm::LoadInst>(store->getValueOperand());
+      if (tlsLoad == nullptr || !findTlsCanaryAddress(*tlsLoad)) {
+        continue;
+      }
+      std::optional<std::pair<llvm::AllocaInst *, int64_t>> slot =
+          nativeFrameConstantOffset(store->getPointerOperand(), layout);
+      if (!slot) {
+        continue;
+      }
+      uint64_t size = layout.getTypeStoreSize(store->getValueOperand()->getType())
+                          .getFixedValue();
+      if (size != 4 && size != 8) {
+        continue;
+      }
+      if (!orphanCanaryStoreIsSafe(*store, *slot->first, slot->second, size)) {
+        continue;
+      }
+      store->eraseFromParent();
+      eraseDeadLoadAndPointer(*tlsLoad);
+    }
+  }
+}
+
 } // namespace
 
 NativeStackCanaryCleanupSummary
@@ -1787,6 +1981,7 @@ runNativeStackCanaryCleanup(llvm::Module &module,
     ++summary.FunctionsSeen;
     eraseStackCanaryChecks(function, stackPointerRegister, summary,
                            failOnlyFunctions);
+    eraseOrphanPrologueCanaryStores(function, summary);
   }
   eraseDeadFailOnlyFunctions(failOnlyFunctions, summary);
   if (options.PrintSummary) {

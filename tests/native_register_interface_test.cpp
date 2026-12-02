@@ -2374,6 +2374,304 @@ bool testEraseDeadCalleeSavedStoreOnEscapedAndICmpFrame() {
                    "module failed verifier after frame-save cleanup test");
 }
 
+// 跨槽多跳 re-save + 逃逸低偏移缓冲区：entry RBX -> slotA -> load/phi ->
+// slotB 必须整条链删掉；同帧低偏移的普通 store 即使帧已逃逸也必须保留。
+bool testEraseMultiHopAndColdBlockPreservedCalleeSavedSaves() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-multi-hop-frame-save", context);
+  attachTestAbi(module);
+  auto *i8Type = llvm::Type::getInt8Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  llvm::GlobalVariable *rbx = createRegisterGlobal(module, "RBX");
+  auto *lowSink = new llvm::GlobalVariable(
+      module, i8Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "multi_hop_low_sink");
+  auto *branchCondition = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "multi_hop_branch_condition");
+  llvm::FunctionCallee keep = module.getOrInsertFunction(
+      "notdec.register.native_frame.keep",
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {ptrType}, false));
+
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *function = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "multi_hop_resave", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::BasicBlock *loop =
+      llvm::BasicBlock::Create(context, "loop", function);
+  llvm::BasicBlock *exit =
+      llvm::BasicBlock::Create(context, "exit", function);
+  llvm::BasicBlock *left =
+      llvm::BasicBlock::Create(context, "left", function);
+  llvm::BasicBlock *right =
+      llvm::BasicBlock::Create(context, "right", function);
+  llvm::BasicBlock *merge =
+      llvm::BasicBlock::Create(context, "merge", function);
+
+  llvm::IRBuilder<> builder(entry);
+  auto *frameType = llvm::ArrayType::get(i8Type, 64);
+  llvm::AllocaInst *frame =
+      builder.CreateAlloca(frameType, nullptr, "notdec_stack.native");
+  builder.CreateCall(keep, {frame});
+  llvm::Value *slotA = builder.CreateInBoundsGEP(
+      i8Type, frame, llvm::ConstantInt::get(i64Type, 8), "slot.a");
+  builder.CreateStore(loadRegister(builder, rbx, "RBX", "rbx.entry"), slotA);
+  llvm::Value *lowSlot = builder.CreateInBoundsGEP(
+      i8Type, frame, llvm::ConstantInt::get(i64Type, 16), "low.slot");
+  builder.CreateStore(llvm::ConstantInt::get(i64Type, 0x1234), lowSlot);
+  builder.CreateBr(loop);
+
+  builder.SetInsertPoint(loop);
+  llvm::PHINode *index =
+      builder.CreatePHI(i64Type, 2, "low.index");
+  index->addIncoming(llvm::ConstantInt::get(i64Type, 0), entry);
+  llvm::Value *lowPointer =
+      builder.CreateGEP(i8Type, frame, index, "low.index.ptr");
+  builder.CreateStore(builder.CreateLoad(i8Type, lowPointer, "low.value"),
+                      lowSink);
+  llvm::Value *next =
+      builder.CreateAdd(index, llvm::ConstantInt::get(i64Type, 1), "next");
+  index->addIncoming(next, loop);
+  builder.CreateCondBr(
+      builder.CreateICmpEQ(next, llvm::ConstantInt::get(i64Type, 8), "done"),
+      exit, loop);
+
+  builder.SetInsertPoint(exit);
+  builder.CreateCondBr(
+      builder.CreateICmpNE(
+          builder.CreateLoad(i64Type, branchCondition, "branch.cond"),
+          llvm::ConstantInt::get(i64Type, 0), "take.left"),
+      left, right);
+
+  builder.SetInsertPoint(left);
+  llvm::Value *leftValue =
+      builder.CreateLoad(i64Type, slotA, "slot.a.left");
+  builder.CreateBr(merge);
+
+  builder.SetInsertPoint(right);
+  llvm::Value *rightValue =
+      builder.CreateLoad(i64Type, slotA, "slot.a.right");
+  builder.CreateBr(merge);
+
+  builder.SetInsertPoint(merge);
+  llvm::PHINode *reloaded = builder.CreatePHI(i64Type, 2, "slot.a.phi");
+  reloaded->addIncoming(leftValue, left);
+  reloaded->addIncoming(rightValue, right);
+  llvm::Value *slotB = builder.CreateInBoundsGEP(
+      i8Type, frame, llvm::ConstantInt::get(i64Type, 40), "slot.b");
+  builder.CreateStore(reloaded, slotB);
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  function = module.getFunction("multi_hop_resave");
+  bool ok = expect(function != nullptr, "multi-hop resave function is missing");
+  if (function == nullptr) {
+    return false;
+  }
+  ok &= expect(!hasRegisterLoad(*function, "RBX"),
+               "multi-hop RBX save chain kept an entry read");
+  ok &= expect(!hasRegisterStore(*function, "RBX"),
+               "multi-hop RBX save chain kept a register write");
+  bool lowStoreFound = false;
+  for (const llvm::Instruction &inst : llvm::instructions(*function)) {
+    const auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst);
+    const auto *value =
+        store == nullptr
+            ? nullptr
+            : llvm::dyn_cast<llvm::ConstantInt>(store->getValueOperand());
+    if (value != nullptr && value->getZExtValue() == 0x1234) {
+      lowStoreFound = true;
+    }
+  }
+  ok &= expect(lowStoreFound,
+               "ordinary store in the escaped low frame buffer was deleted");
+  return ok &&
+         verifyOk(module, "module failed verifier after multi-hop frame test");
+}
+
+// 内部变参调用的尾巴过滤：非变参、仅 1 个形参的调用者不能把未触碰的
+// RSI/RDX 入口值当 ... 实参；真正的变参 wrapper 仍应把这些入口寄存器
+// 原样转下去。
+bool testInternalVarArgCallSkipsNonParamCallerEntryRegisters() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-internal-vararg-caller-filter", context);
+  attachTestAbiWithInputs(module, {"RDI", "RSI", "RDX"});
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rsi = createRegisterGlobal(module, "RSI");
+  llvm::GlobalVariable *rdx = createRegisterGlobal(module, "RDX");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "internal_single_vararg_sink");
+  auto *consumer = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {ptrType}, false),
+      llvm::GlobalValue::ExternalLinkage, "internal_single_vararg_consumer",
+      module);
+  llvm::Function *callee = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, true),
+      llvm::GlobalValue::InternalLinkage, "internal_single_vararg", module);
+  callee->setMetadata(
+      "notdec.vararg",
+      llvm::MDNode::get(context,
+                        {llvm::MDString::get(context, "fixed_gp=1")}));
+  {
+    llvm::IRBuilder<> cb(llvm::BasicBlock::Create(context, "entry", callee));
+    cb.CreateStore(loadRegister(cb, rdi, "RDI", "fmt"), sink);
+    llvm::AllocaInst *va = cb.CreateAlloca(i64Type, nullptr, "va");
+    llvm::Function *vaStart = llvm::Intrinsic::getOrInsertDeclaration(
+        &module, llvm::Intrinsic::vastart, {ptrType});
+    cb.CreateCall(vaStart, {va});
+    cb.CreateCall(consumer, {va});
+    cb.CreateRetVoid();
+  }
+
+  llvm::Function *plain = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false),
+      llvm::GlobalValue::InternalLinkage, "plain_single_vararg_caller", module);
+  {
+    llvm::IRBuilder<> pb(llvm::BasicBlock::Create(context, "entry", plain));
+    pb.CreateCall(callee,
+                  {loadRegister(pb, rdi, "RDI", "plain.rdi.arg")});
+    pb.CreateRetVoid();
+  }
+  llvm::Function *wrapper = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {i64Type}, true),
+      llvm::GlobalValue::InternalLinkage, "vararg_wrapper_caller", module);
+  wrapper->setMetadata(
+      "notdec.vararg",
+      llvm::MDNode::get(context,
+                        {llvm::MDString::get(context, "fixed_gp=1")}));
+  {
+    llvm::IRBuilder<> wb(llvm::BasicBlock::Create(context, "entry", wrapper));
+    wb.CreateCall(callee,
+                  {loadRegister(wb, rdi, "RDI", "wrapper.rdi.arg")});
+    wb.CreateRetVoid();
+  }
+
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+
+  auto clearCallIns = [](llvm::CallBase &call) {
+    uint64_t id = notdec::bin2llvm::getNativeRegisterCallsiteId(call);
+    std::vector<llvm::CallInst *> nodes;
+    for (llvm::Instruction &inst :
+         llvm::instructions(*call.getFunction())) {
+      auto *boundary = llvm::dyn_cast<llvm::CallInst>(&inst);
+      if (boundary == nullptr || boundary == &call) {
+        continue;
+      }
+      std::optional<notdec::bin2llvm::NativeRegisterBoundaryInfo> info =
+          notdec::bin2llvm::parseNativeRegisterBoundary(*boundary);
+      if (info && info->Kind ==
+                      notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn &&
+          info->CallsiteId == id) {
+        nodes.push_back(boundary);
+      }
+    }
+    for (llvm::CallInst *node : nodes) {
+      node->eraseFromParent();
+    }
+  };
+  auto addBoundary = [&](llvm::IRBuilder<> &builder,
+                         notdec::bin2llvm::NativeRegisterBoundaryKind kind,
+                         llvm::GlobalVariable *global, llvm::Value *value,
+                         uint64_t id, llvm::StringRef name) {
+    return notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, kind, global, i64Type, 64, 0, value, name, id);
+  };
+
+  for (llvm::Function *caller : {plain, wrapper}) {
+    llvm::CallBase *call = findCallTo(*caller, "internal_single_vararg");
+    if (call == nullptr) {
+      continue;
+    }
+    clearCallIns(*call);
+    uint64_t id = notdec::bin2llvm::getNativeRegisterCallsiteId(*call);
+    llvm::IRBuilder<> entryBuilder(
+        &*caller->getEntryBlock().getFirstInsertionPt());
+    llvm::Value *entryRdi = addBoundary(
+        entryBuilder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, rdi,
+        nullptr, 0, "entry.rdi");
+    llvm::Value *entryRsi = addBoundary(
+        entryBuilder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, rsi,
+        nullptr, 0, "entry.rsi");
+    llvm::Value *entryRdx = addBoundary(
+        entryBuilder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, rdx,
+        nullptr, 0, "entry.rdx");
+    llvm::IRBuilder<> callBuilder(call);
+    addBoundary(callBuilder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn,
+                rdi, entryRdi, id, "call_in.rdi");
+    addBoundary(callBuilder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn,
+                rsi, entryRsi, id, "call_in.rsi");
+    addBoundary(callBuilder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn,
+                rdx, entryRdx, id, "call_in.rdx");
+  }
+
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+  notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+  plain = module.getFunction("plain_single_vararg_caller");
+  wrapper = module.getFunction("vararg_wrapper_caller");
+  bool ok = expect(plain != nullptr && wrapper != nullptr,
+                   "internal vararg caller filter functions are missing");
+  if (plain != nullptr) {
+    llvm::CallBase *call = findCallTo(*plain, "internal_single_vararg");
+    ok &= expect(call != nullptr, "plain caller lost its internal vararg call");
+    ok &= expect(call != nullptr && call->arg_size() == 1,
+                 "plain caller grew RSI/RDX vararg tails from untouched entries");
+    ok &= expect(!hasRegisterLoad(*plain, "RSI") &&
+                     !hasRegisterLoad(*plain, "RDX"),
+                 "plain caller left untouched RSI/RDX entry reads");
+  }
+  if (wrapper != nullptr) {
+    llvm::CallBase *call = findCallTo(*wrapper, "internal_single_vararg");
+    ok &= expect(call != nullptr, "vararg wrapper lost its internal vararg call");
+    ok &= expect(call != nullptr && call->arg_size() == 3,
+                 "vararg wrapper did not forward its RSI/RDX register tail");
+  }
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after internal vararg filter test");
+}
+
+// 标准 libstdc++ 红黑树重平衡入口是 4 参 void，不能被调用点观察出的 RAX
+// 用法推成有返回值。
+bool testStdlibRbTreeInsertAndRebalanceIsVoid() {
+  const notdec::bin2llvm::NativeExternalPrototypeMap &prototypes =
+      notdec::bin2llvm::defaultNativeExternalPrototypes();
+  auto insert = prototypes.find(
+      "_ZSt29_Rb_tree_insert_and_rebalancebPSt18_Rb_tree_node_baseS0_RS_");
+  auto increment = prototypes.find(
+      "_ZSt18_Rb_tree_incrementPKSt18_Rb_tree_node_base");
+  return expect(insert != prototypes.end(),
+                "libstdc++ Rb_tree insert prototype is missing") &&
+         expect(insert != prototypes.end() && insert->second.FixedArgs == 4,
+                "Rb_tree insert prototype does not take four arguments") &&
+         expect(insert != prototypes.end() &&
+                    insert->second.MaxReturnRegisters == 0 &&
+                    !insert->second.TypedReturn.has_value(),
+                "Rb_tree insert prototype is not void") &&
+         expect(increment != prototypes.end() &&
+                    increment->second.FixedArgs == 1 &&
+                    increment->second.TypedReturn ==
+                        notdec::bin2llvm::NativeExternalPrototype::ValueType::
+                            PointerSized,
+                "Rb_tree increment prototype is not a one-argument pointer "
+                "return");
+}
+
 } // namespace
 
 int main() {
@@ -2403,5 +2701,8 @@ int main() {
   ok &= testKnownVoidExternalDeleteStaysVoid();
   ok &= testUdivti3ReturnsRaxAndRdxPair();
   ok &= testEraseDeadCalleeSavedStoreOnEscapedAndICmpFrame();
+  ok &= testEraseMultiHopAndColdBlockPreservedCalleeSavedSaves();
+  ok &= testInternalVarArgCallSkipsNonParamCallerEntryRegisters();
+  ok &= testStdlibRbTreeInsertAndRebalanceIsVoid();
   return ok ? 0 : 1;
 }

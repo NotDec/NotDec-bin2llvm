@@ -166,45 +166,8 @@ collectPreservedCalleeSavedRegisters(const AbiFacts &abi,
   return preserved;
 }
 
-// store 的值是否只是"已证保留的 callee-saved 寄存器保存链"：直接 load 该
-// 寄存器全局；或从本帧同一槽位读回再写回（内容不变）；或所有 incoming
-// 都来自同一条保存链的 PHI。循环 PHI 通过 visiting 截断，保守接受自引用。
-bool isPurePreservedCalleeSavedSaveValue(
-    llvm::Value *value, llvm::AllocaInst *frame, int64_t slotOffset,
-    const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
-    const std::set<std::string> &preserved,
-    llvm::SmallPtrSetImpl<llvm::Value *> &visiting) {
-  if (value == nullptr || !visiting.insert(value).second) {
-    return false;
-  }
-  if (auto *load = llvm::dyn_cast<llvm::LoadInst>(value)) {
-    if (load->isVolatile() || load->isAtomic()) {
-      return false;
-    }
-    if (auto *global = llvm::dyn_cast<llvm::GlobalVariable>(
-            load->getPointerOperand()->stripPointerCasts())) {
-      auto unitIt = units.find(global);
-      return unitIt != units.end() &&
-             preserved.count(unitIt->second.Name) != 0;
-    }
-    int64_t loadOffset = 0;
-    return constantAllocaOffset(load->getPointerOperand(), frame, loadOffset) &&
-           loadOffset == slotOffset;
-  }
-  if (auto *phi = llvm::dyn_cast<llvm::PHINode>(value)) {
-    for (llvm::Value *incoming : phi->incoming_values()) {
-      if (incoming == phi) {
-        continue;
-      }
-      if (!isPurePreservedCalleeSavedSaveValue(incoming, frame, slotOffset,
-                                               units, preserved, visiting)) {
-        return false;
-      }
-    }
-    return true;
-  }
-  return false;
-}
+using FrameStoreRange =
+    std::pair<llvm::StoreInst *, std::pair<int64_t, uint64_t>>;
 
 // 逃逸指针直接指到的槽不能被当作死保存删掉。区间按 [offset, offset+size)
 // 判断；escape 偏移落在这个区间内即保护整条 store。
@@ -218,6 +181,90 @@ bool storeRangeContainsEscapedPointer(
     }
   }
   return false;
+}
+
+bool rangesOverlap(int64_t lhsOffset, uint64_t lhsSize, int64_t rhsOffset,
+                   uint64_t rhsSize) {
+  return lhsOffset < rhsOffset + static_cast<int64_t>(rhsSize) &&
+         rhsOffset < lhsOffset + static_cast<int64_t>(lhsSize);
+}
+
+// store 的值是否只是"已证保留的 callee-saved 寄存器保存链"：直接 load 该
+// 寄存器全局；或从本帧任意常量偏移读回（该区间没有直接取址逃逸，且每条
+// 重叠写的值都递归满足本条件）；或所有 incoming 都来自同一条保存链的
+// PHI/Select。循环通过 visiting 截断；共享子值在递归返回后移出 visiting，
+// 避免把 DAG 误判成环。
+bool isPurePreservedCalleeSavedSaveValue(
+    llvm::Value *value, llvm::AllocaInst *frame,
+    const std::vector<FrameStoreRange> &stores,
+    llvm::ArrayRef<int64_t> escapedPtrOffsets,
+    const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
+    const std::set<std::string> &preserved,
+    llvm::SmallPtrSetImpl<llvm::Value *> &visiting) {
+  if (value == nullptr || !visiting.insert(value).second) {
+    return false;
+  }
+  bool pure = false;
+  if (auto *load = llvm::dyn_cast<llvm::LoadInst>(value)) {
+    if (load->isVolatile() || load->isAtomic()) {
+      pure = false;
+    } else if (auto *global = llvm::dyn_cast<llvm::GlobalVariable>(
+                   load->getPointerOperand()->stripPointerCasts())) {
+      auto unitIt = units.find(global);
+      pure = unitIt != units.end() &&
+             preserved.count(unitIt->second.Name) != 0;
+    } else {
+      int64_t loadOffset = 0;
+      if (constantAllocaOffset(load->getPointerOperand(), frame, loadOffset)) {
+        uint64_t loadSize =
+            load->getModule()
+                ->getDataLayout()
+                .getTypeStoreSize(load->getType())
+                .getFixedValue();
+        if (!storeRangeContainsEscapedPointer({loadOffset, loadSize},
+                                              escapedPtrOffsets)) {
+          bool sawStore = false;
+          pure = true;
+          for (const auto &[store, range] : stores) {
+            if (!rangesOverlap(range.first, range.second, loadOffset,
+                               loadSize)) {
+              continue;
+            }
+            sawStore = true;
+            if (!isPurePreservedCalleeSavedSaveValue(
+                    store->getValueOperand(), frame, stores, escapedPtrOffsets,
+                    units, preserved, visiting)) {
+              pure = false;
+              break;
+            }
+          }
+          pure &= sawStore;
+        }
+      }
+    }
+  } else if (auto *phi = llvm::dyn_cast<llvm::PHINode>(value)) {
+    pure = true;
+    for (llvm::Value *incoming : phi->incoming_values()) {
+      if (incoming == phi) {
+        continue;
+      }
+      if (!isPurePreservedCalleeSavedSaveValue(
+              incoming, frame, stores, escapedPtrOffsets, units, preserved,
+              visiting)) {
+        pure = false;
+        break;
+      }
+    }
+  } else if (auto *select = llvm::dyn_cast<llvm::SelectInst>(value)) {
+    pure = isPurePreservedCalleeSavedSaveValue(
+               select->getTrueValue(), frame, stores, escapedPtrOffsets, units,
+               preserved, visiting) &&
+           isPurePreservedCalleeSavedSaveValue(
+               select->getFalseValue(), frame, stores, escapedPtrOffsets,
+               units, preserved, visiting);
+  }
+  visiting.erase(value);
+  return pure;
 }
 
 // native frame 的死保存消除：入口寄存器只被保存进帧槽、而该槽从来没有被读过
@@ -415,9 +462,10 @@ uint64_t eraseDeadNativeFrameSaves(
         escaped = true;
         hasUnknownEscape = true;
       }
-      // 逃逸帧的常量偏移集合必须完整才能只删"没有活跃读"的槽；有未知
-      // load 或未知逃逸通道时一律不删。
-      if (escaped && (hasUnknownLoad || hasUnknownEscape)) {
+      // 逃逸帧的未知 load/escape 只阻止"普通 store"清理；已证保留的
+      // callee-saved 保存链仍可按下述逐条判据删除（没有 preserved 集合时
+      // 整帧没有可删目标，直接跳过）。
+      if (escaped && (hasUnknownLoad || hasUnknownEscape) && preserved == nullptr) {
         continue;
       }
       for (auto &[store, range] : stores) {
@@ -442,14 +490,16 @@ uint64_t eraseDeadNativeFrameSaves(
         }
         // 逃逸帧不能按"本帧没读过"删普通 store：逃逸 callee 可能读该槽。
         // 只删已证保留 callee-saved 寄存器的入口保存链，且该槽没有被
-        // ptrtoint 直接取址。
+        // ptrtoint/调用等直接取址；低偏移局部缓冲区的未知 load/escape 不
+        // 影响高位保存槽的这条判据。
         if (preserved == nullptr ||
             storeRangeContainsEscapedPointer(range, escapedPtrOffsets)) {
           continue;
         }
         llvm::SmallPtrSet<llvm::Value *, 8> visiting;
-        if (!isPurePreservedCalleeSavedSaveValue(storedValue, frame, range.first,
-                                                 units, *preserved, visiting)) {
+        if (!isPurePreservedCalleeSavedSaveValue(
+                storedValue, frame, stores, escapedPtrOffsets, units,
+                *preserved, visiting)) {
           continue;
         }
         store->eraseFromParent();
@@ -2023,6 +2073,22 @@ private:
           Sources;
     };
     std::map<llvm::GlobalVariable *, TailGroup> groups;
+    llvm::Function *caller =
+        callIns.empty() ? nullptr : callIns.front()->getFunction();
+    const SignatureShape *callerShape = nullptr;
+    if (caller != nullptr) {
+      auto shapeIt = Shapes.find(caller);
+      if (shapeIt != Shapes.end()) {
+        callerShape = &shapeIt->second;
+      } else {
+        auto activeIt = ActiveShapes.find(caller);
+        if (activeIt != ActiveShapes.end()) {
+          callerShape = activeIt->second;
+        }
+      }
+    }
+    const bool callerVarArg =
+        caller != nullptr && isNativeVarArgFunction(*caller);
     for (llvm::CallInst *node : callIns) {
       std::optional<NativeRegisterBoundaryInfo> info =
           parseNativeRegisterBoundary(*node);
@@ -2033,6 +2099,15 @@ private:
       // （FUN_4750: open(path, 0) 透传的 RDX）不是实参证据，绝不能当成
       // 第 3 个变参；内部 vararg 的透传参数仍要保留（wrapper 语义）。
       if (externalCallee && !valueIsLocalDefinition(info->Value)) {
+        continue;
+      }
+      // 内部变参也一样：未触碰的入口值只有在调用者自己就是变参函数（要把
+      // 自己的 ... 尾巴转下去）或该寄存器本来就是调用者形参时才透传。
+      // 否则会给仅有 1 个形参的非变参调用者凭空补出 RSI/RDX 入口读。
+      if (!externalCallee && !valueIsLocalDefinition(info->Value) &&
+          !callerVarArg &&
+          (callerShape == nullptr ||
+           !registerConsumedByFixedSlot(info->Global, *callerShape))) {
         continue;
       }
       bool isFloat = false;

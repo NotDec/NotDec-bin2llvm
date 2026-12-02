@@ -253,6 +253,7 @@ void Analyzer::collectStackAdjustmentSlots(llvm::Function &function,
       llvm::GlobalVariable *Register = nullptr;
       // store 正好写在当前栈顶（push 那一侧，判据 4）。
       bool StackTop = false;
+      uint64_t Size = 0;
     };
     std::vector<Candidate> candidates;
     for (llvm::BasicBlock &block : function) {
@@ -276,18 +277,77 @@ void Analyzer::collectStackAdjustmentSlots(llvm::Function &function,
         if (!slot) {
           continue;
         }
+        const uint64_t size = valueSizeInBytes(store->getValueOperand());
         const bool stackTop = isStackAdjustmentAccess(
-            inst, store->getPointerOperand(),
-            valueSizeInBytes(store->getValueOperand()), /*push=*/true);
-        candidates.push_back({*slot, access.Unit->Global, stackTop});
+            inst, store->getPointerOperand(), size, /*push=*/true);
+        candidates.push_back({*slot, access.Unit->Global, stackTop, size});
       }
     }
     for (const Candidate &candidate : candidates) {
       if (result.count(candidate.Slot) != 0) {
         continue;
       }
+      // 判据 0：栈对齐 padding 槽的地址不能被 ptrtoint、调用参数、退回或
+      // 存入内存等非 load/store 通道取址逃逸；否则它可能是真实局部变量
+      // （FUN_298950 的 [rsp+8] 被 lea 后传给 call）。
+      auto slotContainsAddress = [&](const StackSlotKey &slot) {
+        return slot.Base == candidate.Slot.Base &&
+               slot.Offset >= candidate.Slot.Offset &&
+               slot.Offset < candidate.Slot.Offset +
+                                  static_cast<int64_t>(candidate.Size);
+      };
+      auto pointerEscapesCandidate = [&](llvm::Value *value,
+                                         llvm::Instruction &inst) {
+        std::optional<StackSlotKey> slot = fixedStackSlot(value, inst);
+        return slot && slotContainsAddress(*slot);
+      };
+      bool escapedSlot = false;
+      for (llvm::BasicBlock &block : function) {
+        for (llvm::Instruction &inst : block) {
+          if (auto *toInt = llvm::dyn_cast<llvm::PtrToIntInst>(&inst)) {
+            escapedSlot =
+                pointerEscapesCandidate(toInt->getPointerOperand(), *toInt);
+          } else if (auto *call = llvm::dyn_cast<llvm::CallBase>(&inst)) {
+            if (call->getCalledFunction() != nullptr &&
+                call->getCalledFunction()->getName() ==
+                    "notdec.register.native_frame.keep") {
+              continue;
+            }
+            for (llvm::Value *operand : call->args()) {
+              if (pointerEscapesCandidate(operand, *call)) {
+                escapedSlot = true;
+                break;
+              }
+            }
+          } else if (auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+            if (store->getValueOperand()->getType()->isPointerTy()) {
+              escapedSlot = pointerEscapesCandidate(store->getValueOperand(),
+                                                    *store);
+            }
+          } else if (auto *ret = llvm::dyn_cast<llvm::ReturnInst>(&inst)) {
+            if (ret->getReturnValue() != nullptr &&
+                ret->getReturnValue()->getType()->isPointerTy()) {
+              escapedSlot =
+                  pointerEscapesCandidate(ret->getReturnValue(), *ret);
+            }
+          }
+          if (escapedSlot) {
+            break;
+          }
+        }
+        if (escapedSlot) {
+          break;
+        }
+      }
+      if (escapedSlot) {
+        continue;
+      }
       bool padding = true;
       bool sawLoad = false;
+      auto sourceUnitIt = Units.find(candidate.Register);
+      const bool sourceIsAbiInput =
+          sourceUnitIt != Units.end() &&
+          Abi.Inputs.count(sourceUnitIt->second.Name) != 0;
       for (llvm::BasicBlock &block : function) {
         for (llvm::Instruction &inst : block) {
           auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst);
@@ -317,12 +377,23 @@ void Analyzer::collectStackAdjustmentSlots(llvm::Function &function,
             }
             // 判据 3：普通保存槽，目的寄存器在下次写之前不能被显式读、也不能被
             // 调用消费。
+            const bool pairedStackTop = candidate.StackTop && stackTopLoad;
             if (registerValueDiesAfter(*store, *access.Unit->Global)) {
+              // 非成对 push/pop：写入 ABI 输出寄存器后直达 ret 不是"死
+              // pop"，而是函数真实返回值（FUN_298950 的 RAX=RDI 实参）。
+              // 只有当 store/load 都在栈顶、由编译器保证目的寄存器为死
+              // 寄存器时才允许忽略这种消费。来源必须是真正的 ABI 入口：
+              // 栈对齐 push 保存的临时寄存器（如 RCX）不在此列。
+              if (!pairedStackTop && sourceIsAbiInput &&
+                  Abi.Outputs.count(access.Unit->Name) != 0) {
+                padding = false;
+                break;
+              }
               continue;
             }
             // 判据 4：push/pop 对（store 写在栈顶、load 也从栈顶读）里目的寄存器
             // 由编译器保证是死的，调用对它的消费不算真实使用。
-            if (candidate.StackTop && stackTopLoad &&
+            if (pairedStackTop &&
                 registerValueDiesAfter(*store, *access.Unit->Global,
                                        /*ignoreCallReads=*/true)) {
               continue;

@@ -2610,6 +2610,72 @@ bool testStackCanarySubWithCfOfFlagsIsFullyRemoved() {
                   "module failed verifier after canary sub CF/OF removal");
 }
 
+// 只有序言 TLS canary 保存、没有可识别尾声检查时，孤儿保存和它的 TLS load
+// 应被回收；同一槽仍有活跃读者时必须原样保留。
+bool testOrphanPrologueCanaryStoreIsErasedWithoutEpilogueCheck() {
+  llvm::LLVMContext context;
+  llvm::Module module("summary-ssa-orphan-canary-prologue", context);
+  attachTestAbi(module);
+  llvm::GlobalVariable *fsOffset = createRegisterGlobal(module, "FS_OFFSET");
+  auto *i8Type = llvm::Type::getInt8Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  auto *sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "orphan_canary_sink");
+  auto *voidType = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+
+  auto build = [&](llvm::StringRef name, bool keepReader) {
+    llvm::Function *function = llvm::Function::Create(
+        voidType, llvm::GlobalValue::ExternalLinkage, name, module);
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", function));
+    llvm::AllocaInst *frame = builder.CreateAlloca(
+        llvm::ArrayType::get(i8Type, 64), nullptr, "notdec_stack.native");
+    llvm::Value *tlsBase =
+        loadRegister(builder, fsOffset, "FS_OFFSET", "tls.base");
+    llvm::Value *canaryAddress =
+        builder.CreateAdd(tlsBase, llvm::ConstantInt::get(i64Type, 40),
+                          "tls.canary.addr");
+    llvm::Value *canaryPointer =
+        builder.CreateIntToPtr(canaryAddress, ptrType, "tls.canary.ptr");
+    llvm::LoadInst *canary =
+        builder.CreateLoad(i64Type, canaryPointer, "tls.canary");
+    llvm::Value *savedPointer = builder.CreateConstGEP1_64(
+        i8Type, frame, 24, "saved.canary.ptr");
+    builder.CreateStore(canary, savedPointer);
+    if (keepReader) {
+      llvm::Value *saved =
+          builder.CreateLoad(i64Type, savedPointer, "saved.canary");
+      builder.CreateStore(saved, sink);
+    }
+    builder.CreateRetVoid();
+    return function;
+  };
+  llvm::Function *orphan = build("orphan_canary_prologue", false);
+  llvm::Function *kept = build("kept_canary_prologue", true);
+
+  notdec::bin2llvm::runNativeStackCanaryCleanup(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  orphan = module.getFunction("orphan_canary_prologue");
+  kept = module.getFunction("kept_canary_prologue");
+  bool ok = expect(orphan != nullptr && kept != nullptr,
+                   "orphan canary prologue functions are missing");
+  if (orphan != nullptr) {
+    ok &= expect(!hasRegisterLoad(*orphan, "FS_OFFSET"),
+                 "orphan prologue canary kept its TLS load");
+  }
+  if (kept != nullptr) {
+    ok &= expect(hasRegisterLoad(*kept, "FS_OFFSET"),
+                 "live-read canary slot lost its TLS load");
+  }
+  return ok &&
+         verifyOk(module, "module failed verifier after orphan canary test");
+}
+
 } // namespace
 
 int main() {
@@ -2670,5 +2736,6 @@ int main() {
   ok &= testFramePointerLoadAfterRestoreIsKept();
   ok &= testTwoFramePointerSettersAreNotFolded();
   ok &= testStackCanarySubWithCfOfFlagsIsFullyRemoved();
+  ok &= testOrphanPrologueCanaryStoreIsErasedWithoutEpilogueCheck();
   return ok ? 0 : 1;
 }
