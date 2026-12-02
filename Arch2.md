@@ -28,7 +28,7 @@
 
 ## 被观察位分析与跨函数活跃性传播（纯只读双向不动点）
 
-在局部 range SSA 建好“值图 + 符号边界（`entry` / `exit` / `call_in` / `call_out`）”并完成常规 LLVM 局部化简后，不再通过原地修改 IR 窄化再重跑 summary，而是直接在边界 SSA IR 上运行一遍**纯只读**的按位被观察位分析（`NativeRegisterDemandAnalysis`），配合跨函数活跃性传播反推每个函数的接口：
+在局部 range SSA 建好“值图 + 符号边界（`entry` / `exit` / `call_in` / `call_out`）”并完成常规 LLVM 局部化简后，直接在边界 SSA IR 上运行一遍**纯只读**的按位被观察位分析（`NativeRegisterDemandAnalysis`），配合跨函数活跃性传播反推每个函数的接口：
 
 - **初始观察值与使用闭包**：从逃逸内存 `store`、分支/switch 条件、`ret`、调用实参、以及根函数（顶层导出 / 无内部 caller）的 ABI 输出寄存器注入初始观察值。对未逃逸的 `notdec_stack.native` 本地帧槽，其 `store` 默认不作为初始观察值，仅当同帧存在被观察的重叠 `load` 或该槽是后续调用点的传出栈实参时，才反向观察最近到达的 `store` 值（避免 callee-saved 序言保存拉出假形参）。
 - **`LiveOut`（返回值判定的关键）**：函数退出时调用者还会观察的寄存器位。多个 caller 的活跃性取并集（部分调用点可能忽略返回值）。`shapeForInternalFunction` 要求 `MayBeDefined && LiveOut`，返回槽按 `LiveOut ∩ MayBeDefined` 收窄。
@@ -155,13 +155,8 @@ x86 指令大量只读写寄存器的一部分（写 `EAX` 清零 `RAX` 高 32 �
   - **DF 标志**：ABI 规定函数入口与调用返回后 `DF` 恒为 0。值侧在边界直接定为常量 0，活跃性侧跳过 `DF` 不记录活跃位（`isAbiBoundaryZeroRegister`），避免 `repz cmpsb`/`movs*` 等循环在调用图上扩散无意义的活跃性链。
   - **x87（`ST0`/`ST1` 窗口）**：p-code 提升层将 `ST0`/`ST1` 建模为 80 位寄存器全局并直接展开窗口内运算，深层栈 `ST2`..`ST7` 留在库内（仅保留 push/pop/peek/poke 四个衔接 intrinsic）。由此 `ST0`（SysV `long double` 返回）直接复用与 `RAX`/`XMM0` 相同的静态分析、活跃性传播与签名路径。
 
-**第 5 代暴露的架构矛盾**：
-
-旧 `NativeRegisterSummary` 在第二遍自顶向下分析中间夹带了原地改写 IR 的 `applyPartialWidthNarrowing()`：必须先跑一遍值层活跃性 → 把部分宽度窄化写回 IR（并删死写）→ 因为 IR 被改了，被迫重跑一遍 `runBottomUp()` 重算效应事实 → 再跑一遍寄存器层活跃性。更根本的问题在于：在寄存器还是全局变量 `load`/`store` 的 IR 上做按位窄化，本质上是替后续 SSA + BDCE 干“消除死高位/死写”的活，却把“只读分析”和“会改语义的 IR 变换”揉在同一遍里，导致整个单体 `register-elimination` 既耦合又耗时（`hexx64` 需 ~180 s），还要靠末尾多轮 `interface-pruning` 事后收口。
 
 ## 7. 第 6 代：局部 range SSA 与延后接口重建（当前默认三阶段架构）
-
-为彻底解耦“消除函数内寄存器读写”、“只读分析函数接口”和“重写函数签名”，2026-12 切为默认的三阶段架构（旧单体 `register-elimination` 仅保留作 `--config` 对照）：
 
 ```text
 NativeLocalRegisterSSA          (stage: local-register-ssa)
@@ -186,7 +181,7 @@ NativeLocalRegisterSSA          (stage: local-register-ssa)
      exit    :         call void @notdec.reg.exit.iW(ptr @REG, i64 bitOffset, iW %val)
      ```
 
-   - **显式调用点绑定**：每个可分析调用点分配唯一 `callsiteId`，同时以 `!notdec.callsite` 元数据和常量操作数挂在真实 `call` 与其 `call_in` / `call_out` 上。随后直接运行标准 LLVM `InstCombine + BDCE + InstCombine + SimplifyCFG`：高位死位、零扩展链和未观察的 `entry`/`call_out` 由 LLVM 原生按位优化直接切掉，彻底取代旧窄化；即使 `InstCombine` 把 `call_out` 跨块下沉到后继块，或 `SimplifyCFG` 克隆基本块产生多个同 ID 调用，下游仍能按 `callsiteId` + 同块/支配关系精确归属，不会丢返回值或跨调用点串值。
+   - **显式调用点绑定**：每个可分析调用点分配唯一 `callsiteId`，同时以 `!notdec.callsite` 元数据和常量操作数挂在真实 `call` 与其 `call_in` / `call_out` 上。随后直接运行标准 LLVM `InstCombine + BDCE + InstCombine + SimplifyCFG`：高位死位、零扩展链和未观察的 `entry`/`call_out` 由 LLVM 原生按位优化直接切掉；即使 `InstCombine` 把 `call_out` 跨块下沉到后继块，或 `SimplifyCFG` 克隆基本块产生多个同 ID 调用，下游仍能按 `callsiteId` + 同块/支配关系精确归属，不会丢返回值或跨调用点串值。
 
 2. **`NativeRegisterDemandAnalysis`（纯只读的被观察位与活跃性分析）**
    - 直接读取 `!notdec.register.summary` 效应事实，不修改 IR、不重算 summary。
@@ -259,7 +254,7 @@ ELF 机器码
 
 ## 9. 已知边界与后续收口项
 
-- **`hexx64` 宽向量与少量写残留（Phase 4 前置收口）**：当前新三阶段路径在 `hexx64` 上总读数 1,567（`unobserved=0`），其中最大单项是内部 vararg 调用点引出的 8 个 `ZMM` 各 59 次整宽 `load i512`（共 472 条，实际只取低 64 位），以及 57 条 `notdec.partial_write` 和 14 条寄存器 `store`。按“接口值 > 寄存器读 > unknown”优先级，这些优于旧路径的 19 条 `notdec.unknown`，但建议先将 ZMM 整宽 gap read 收窄为按被观察位的 partial read 并收口这批 `partial_write`，再在 Phase 4 物理删除旧 `register-elimination` 窄化代码。
+- **`hexx64` 宽向量与少量写残留（Phase 4 前置收口）**：当前新三阶段路径在 `hexx64` 上总读数 1,567（`unobserved=0`），其中最大单项是内部 vararg 调用点引出的 8 个 `ZMM` 各 59 次整宽 `load i512`（共 472 条，实际只取低 64 位），以及 57 条 `notdec.partial_write` 和 14 条寄存器 `store`。按“接口值 > 寄存器读 > unknown”优先级，这些优于旧路径的 19 条 `notdec.unknown`，但建议先将 ZMM 整宽 gap read 收窄为按被观察位的 partial read 并收口这批 `partial_write`，再在 Phase 4 物理删除旧单体 `register-elimination` 代码。
 - **未知外部 `long double` 返回启发式**：调用后同时读 `XMM0` 和 `ST0` 的 `long double` 外部函数可能误选 `XMM0`；外部 libm `long double` 原型（`sqrtl`/`round`）、`complex long double` 返回及多 `long double` 结构体返回押后。
 - **既有旧单测失败**：`ctest` 中 `#12 notdec.register_elimination.core` 有两条既有失败（`testPartialWriteLiveness` 与 `testMixedCallBoundaryAttributesUnknownToCallee`，属于旧路径历史回归，其余 27/28 全绿）。
 
