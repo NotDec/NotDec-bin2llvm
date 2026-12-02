@@ -337,6 +337,48 @@ runNativeLocalRegisterSSA(llvm::Module &module,
   }
   attachNativeIndirectInputMetadata(module, indirectInputs);
 
+  // preSummary 是在形状推断之前算的：那时未知外部/间接调用还没有 Inputs，
+  // 只穿过寄存器把入口参数透传给它们的内部包装函数（hexx64 的
+  // FUN_4acf0 -> @qvfprintf、FUN_798c0 -> @_ZdlPvm）不会留下 MayUseEntry，
+  // 调用点也不会生成 call_in。形状和间接输入现在都定了，按同一份调用点
+  // 形状纯只读地重跑一次自底向上 summary，刷新 facts 和 Phase 2 读取的
+  // !notdec.register.summary。preSummary 仍保留：刷新时
+  // CollectExternalCallsiteEvidence=false，InternalVarArg 的调用点证据只能
+  // 从 preSummary.ExternalCallsites 取。
+  if (!inferredDeclarationShapes.empty() || !externalCallsiteShapes.empty() ||
+      !indirectInputs.empty()) {
+    NativeExternalCallsiteShapeMap refreshCallsiteShapes =
+        externalCallsiteShapes;
+    for (const auto &[call, inputs] : indirectInputs) {
+      if (call == nullptr || refreshCallsiteShapes.count(call) != 0) {
+        continue;
+      }
+      NativeExternalCallShape shape;
+      shape.Inputs = inputs;
+      refreshCallsiteShapes.emplace(call, std::move(shape));
+    }
+    NativeRegisterSummaryOptions refreshOptions;
+    // attachMetadata 对五个 summary 键都是 setMetadata 覆写；这里再跑一次
+    // AttachMetadata=true 只是替换旧节点，不会留下重复条目。
+    refreshOptions.AttachMetadata = options.AttachFactsMetadata;
+    refreshOptions.PrintSummary = false;
+    refreshOptions.IgnoredRegisters = eliminationOptions.IgnoredRegisters;
+    refreshOptions.ExternalCallShapes = externalShapes;
+    refreshOptions.ExternalCallsiteShapes = std::move(refreshCallsiteShapes);
+    // NoInputs 只作用于仍未推断出形状的调用；刷新时那些调用的 Inputs 已经
+    // 由上面的 map 表达，不能再退回“所有 ABI 证据槽”的盲采集。
+    refreshOptions.UnknownExternalInputPolicy =
+        NativeRegisterUnknownExternalInputPolicy::NoInputs;
+    refreshOptions.RunTopDownLiveness = options.UseLiveOutFacts;
+    refreshOptions.CollectExternalCallsiteEvidence = false;
+    refreshOptions.NarrowPartialAccesses = false;
+    refreshOptions.NarrowPartialWriteValues = false;
+    refreshOptions.NarrowDeclaredWriteWidth = false;
+    NativeRegisterSummary refreshedSummary =
+        runNativeRegisterSummary(module, refreshOptions);
+    facts = summaryFactsByFunction(refreshedSummary, module);
+  }
+
   printLocalTiming("summary", localSecondsSince(tPhase));
   tPhase = std::chrono::steady_clock::now();
   SignatureRewriteState signatureState;

@@ -1891,6 +1891,235 @@ bool testHighBitMaskTestKeepsEntryParameter() {
          verifyOk(module, "module failed verifier after high-bit mask test");
 }
 
+// 未知外部 @custom_ext 由 @setup_ext 的两个显式 store（以及 @wrap_ext 本地
+// 物化的第三个实参）推出固定 2 参 + 尾巴。@wrap_ext 自己不读写 RDI/RSI，
+// 只把入口值透传给 @custom_ext。刷新后的 summary 必须把这两个入口值记成
+// MayUseEntry，给 @wrap_ext 恢复两个形参，并让 @call_wrap 的调用点直接传
+// (10, 20) 而不是回退成寄存器 store。
+bool testPassthroughToInferredUnknownExternalKeepsEntryParam() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-passthrough-unknown-external", context);
+  attachTestAbiWithInputs(module, {"RDI", "RSI", "RDX"});
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rsi = createRegisterGlobal(module, "RSI");
+  llvm::GlobalVariable *rdx = createRegisterGlobal(module, "RDX");
+
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *external = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "custom_ext", module);
+
+  llvm::Function *setup = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "setup_ext", module);
+  llvm::IRBuilder<> setupBuilder(
+      llvm::BasicBlock::Create(context, "entry", setup));
+  storeRegister(setupBuilder, rdi, llvm::ConstantInt::get(i64Type, 1), "RDI");
+  storeRegister(setupBuilder, rsi, llvm::ConstantInt::get(i64Type, 2), "RSI");
+  setupBuilder.CreateCall(external);
+  setupBuilder.CreateRetVoid();
+
+  llvm::Function *wrapper = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "wrap_ext", module);
+  llvm::IRBuilder<> wrapperBuilder(
+      llvm::BasicBlock::Create(context, "entry", wrapper));
+  // 第三个实参是本地值（对应 FUN_4acf0 调用 qvfprintf 前 `mov %rsp,%rdx`），
+  // 它让形状推断看到 3 个实参证据，而 RDI/RSI 仍然只是入口透传。
+  storeRegister(wrapperBuilder, rdx, llvm::ConstantInt::get(i64Type, 0),
+                "RDX");
+  wrapperBuilder.CreateCall(external);
+  wrapperBuilder.CreateRetVoid();
+
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "call_wrap", module);
+  llvm::IRBuilder<> callerBuilder(
+      llvm::BasicBlock::Create(context, "entry", caller));
+  storeRegister(callerBuilder, rdi, llvm::ConstantInt::get(i64Type, 10),
+                "RDI");
+  storeRegister(callerBuilder, rsi, llvm::ConstantInt::get(i64Type, 20),
+                "RSI");
+  callerBuilder.CreateCall(wrapper);
+  callerBuilder.CreateRetVoid();
+
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  bool ok = summary.RemainingBoundaryNodes == 0;
+  wrapper = module.getFunction("wrap_ext");
+  caller = module.getFunction("call_wrap");
+  ok &= expect(wrapper != nullptr && caller != nullptr,
+               "passthrough external wrapper/caller is missing");
+  if (wrapper == nullptr || caller == nullptr) {
+    return false;
+  }
+  ok &= expect(wrapper->arg_size() == 2,
+               "wrap_ext did not recover both passthrough parameters");
+  ok &= expect(wrapper->getFunctionType()->getNumParams() == 2,
+               "wrap_ext type has the wrong fixed parameter count");
+  if (wrapper->arg_size() == 2) {
+    ok &= expect(wrapper->getArg(0)->getType()->isIntegerTy(64) &&
+                     wrapper->getArg(1)->getType()->isIntegerTy(64),
+                 "wrap_ext passthrough parameters are not i64");
+    ok &= expect(wrapper->getArg(0)->getName() == "RDI.arg" &&
+                     wrapper->getArg(1)->getName() == "RSI.arg",
+                 "wrap_ext passthrough parameter names are wrong");
+  }
+  ok &= expect(!hasRegisterLoad(*wrapper, "RDI"),
+               "wrap_ext kept an RDI register read");
+  ok &= expect(!hasRegisterLoad(*wrapper, "RSI"),
+               "wrap_ext kept an RSI register read");
+  llvm::CallBase *call = findCallTo(*caller, "wrap_ext");
+  ok &= expect(call != nullptr, "call_wrap does not call wrap_ext");
+  if (call != nullptr) {
+    ok &= expect(call->arg_size() == 2,
+                 "call_wrap did not pass both recovered arguments");
+    if (call->arg_size() == 2) {
+      auto *arg0 = llvm::dyn_cast<llvm::ConstantInt>(call->getArgOperand(0));
+      auto *arg1 = llvm::dyn_cast<llvm::ConstantInt>(call->getArgOperand(1));
+      ok &= expect(arg0 != nullptr && arg0->getZExtValue() == 10,
+                   "call_wrap first argument is not 10");
+      ok &= expect(arg1 != nullptr && arg1->getZExtValue() == 20,
+                   "call_wrap second argument is not 20");
+    }
+  }
+  ok &= expect(!hasRegisterStore(*caller, "RDI"),
+               "call_wrap kept a store to RDI");
+  ok &= expect(!hasRegisterStore(*caller, "RSI"),
+               "call_wrap kept a store to RSI");
+  return ok &&
+         verifyOk(module, "module failed verifier after external passthrough test");
+}
+
+// FUN_4acf0 形态：内部 vararg 函数（含 va_start）不显式读写入口 RDI/RSI，而是
+// 把它们直接透传给未知外部 @custom_vfprintf；@setup_vfprintf 用三个显式 store
+// 把 @custom_vfprintf 推成 (i64, i64, i64)。内部函数里的 RDX 是本地常量，所以
+// 真正来自入口的固定参数只有 RDI/RSI。刷新 summary 后它必须恢复成
+// (i64, i64, ...)，调用者按实参调用且不留下寄存器 store / partial_write。
+bool testVarArgPassthroughToInferredUnknownExternal() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-vararg-passthrough-unknown-external", context);
+  attachTestIntegerAndFloatVarArgAbi(module);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rsi = createRegisterGlobal(module, "RSI");
+  llvm::GlobalVariable *rdx = createRegisterGlobal(module, "RDX");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *external = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "custom_vfprintf", module);
+
+  llvm::Function *setup = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "setup_vfprintf", module);
+  llvm::IRBuilder<> setupBuilder(
+      llvm::BasicBlock::Create(context, "entry", setup));
+  storeRegister(setupBuilder, rdi, llvm::ConstantInt::get(i64Type, 1), "RDI");
+  storeRegister(setupBuilder, rsi, llvm::ConstantInt::get(i64Type, 2), "RSI");
+  storeRegister(setupBuilder, rdx, llvm::ConstantInt::get(i64Type, 3), "RDX");
+  setupBuilder.CreateCall(external);
+  setupBuilder.CreateRetVoid();
+
+  llvm::Function *internal = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context),
+                              {i64Type, i64Type}, /*isVarArg=*/true),
+      llvm::GlobalValue::InternalLinkage, "internal_vfprintf", module);
+  internal->setMetadata(
+      "notdec.vararg",
+      llvm::MDNode::get(context,
+                        {llvm::MDString::get(context, "fixed_gp=2")}));
+  llvm::IRBuilder<> internalBuilder(
+      llvm::BasicBlock::Create(context, "entry", internal));
+  llvm::AllocaInst *va = internalBuilder.CreateAlloca(i64Type, nullptr, "va");
+  llvm::Function *vaStart = llvm::Intrinsic::getOrInsertDeclaration(
+      &module, llvm::Intrinsic::vastart, {ptrType});
+  internalBuilder.CreateCall(vaStart, {va});
+  // 第三个外部实参是本地常量，不是入口值：只有 RDI/RSI 是真正透传的固定参数。
+  storeRegister(internalBuilder, rdx, llvm::ConstantInt::get(i64Type, 0),
+                "RDX");
+  internalBuilder.CreateCall(external);
+  internalBuilder.CreateRetVoid();
+
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "call_internal_vfprintf",
+      module);
+  llvm::IRBuilder<> callerBuilder(
+      llvm::BasicBlock::Create(context, "entry", caller));
+  storeRegister(callerBuilder, rdi, llvm::ConstantInt::get(i64Type, 10),
+                "RDI");
+  storeRegister(callerBuilder, rsi, llvm::ConstantInt::get(i64Type, 20),
+                "RSI");
+  storeRegister(callerBuilder, rax, llvm::ConstantInt::get(i64Type, 0),
+                "RAX");
+  callerBuilder.CreateCall(internal,
+                           {llvm::ConstantInt::get(i64Type, 0),
+                            llvm::ConstantInt::get(i64Type, 0)});
+  callerBuilder.CreateRetVoid();
+
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  bool ok = summary.RemainingBoundaryNodes == 0;
+  internal = module.getFunction("internal_vfprintf");
+  caller = module.getFunction("call_internal_vfprintf");
+  ok &= expect(internal != nullptr && caller != nullptr,
+               "vararg passthrough callee/caller is missing");
+  if (internal == nullptr || caller == nullptr) {
+    return false;
+  }
+  ok &= expect(internal->isVarArg(),
+               "internal_vfprintf lost its vararg signature");
+  ok &= expect(internal->getFunctionType()->getNumParams() == 2,
+               "internal_vfprintf did not recover two fixed parameters");
+  if (internal->getFunctionType()->getNumParams() == 2) {
+    ok &= expect(internal->getArg(0)->getType()->isIntegerTy(64) &&
+                     internal->getArg(1)->getType()->isIntegerTy(64),
+                 "internal_vfprintf fixed parameters are not i64");
+    ok &= expect(internal->getArg(0)->getName() == "RDI.arg" &&
+                     internal->getArg(1)->getName() == "RSI.arg",
+                 "internal_vfprintf fixed parameter names are wrong");
+  }
+  ok &= expect(!hasRegisterLoad(*internal, "RDI"),
+               "internal_vfprintf kept an RDI register read");
+  ok &= expect(!hasRegisterLoad(*internal, "RSI"),
+               "internal_vfprintf kept an RSI register read");
+  llvm::CallBase *call = findCallTo(*caller, "internal_vfprintf");
+  ok &= expect(call != nullptr,
+               "call_internal_vfprintf does not call internal_vfprintf");
+  if (call != nullptr) {
+    ok &= expect(call->arg_size() == 2,
+                 "call_internal_vfprintf did not pass both fixed arguments");
+    if (call->arg_size() == 2) {
+      auto *arg0 = llvm::dyn_cast<llvm::ConstantInt>(call->getArgOperand(0));
+      auto *arg1 = llvm::dyn_cast<llvm::ConstantInt>(call->getArgOperand(1));
+      ok &= expect(arg0 != nullptr && arg0->getZExtValue() == 10,
+                   "call_internal_vfprintf first argument is not 10");
+      ok &= expect(arg1 != nullptr && arg1->getZExtValue() == 20,
+                   "call_internal_vfprintf second argument is not 20");
+    }
+  }
+  ok &= expect(!hasRegisterStore(*caller, "RDI"),
+               "call_internal_vfprintf kept a store to RDI");
+  ok &= expect(!hasRegisterStore(*caller, "RSI"),
+               "call_internal_vfprintf kept a store to RSI");
+  ok &= expect(!hasPartialWriteCall(*caller),
+               "call_internal_vfprintf kept a partial_write");
+  ok &= expect(!hasPartialWriteCall(*internal),
+               "internal_vfprintf kept a partial_write");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after vararg external passthrough test");
+}
+
 } // namespace
 
 int main() {
@@ -1915,5 +2144,7 @@ int main() {
   ok &= testInternalVarArgRespectsAlZeroAndSkipsUntouchedZmm();
   ok &= testInternalVarArgPassesFloatWhenAlNonZero();
   ok &= testDuplicateCallsiteIdInSiblingBlocks();
+  ok &= testPassthroughToInferredUnknownExternalKeepsEntryParam();
+  ok &= testVarArgPassthroughToInferredUnknownExternal();
   return ok ? 0 : 1;
 }
