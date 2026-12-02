@@ -151,6 +151,8 @@ void Analyzer::runBottomUp() {
     // 每次 runBottomUp 都要重来：如果复用旧 effect，过宽的读/写会被带进来，
     // 从大值出发是收不回去的。
     Effects.clear();
+    CompletedFunctions.clear();
+    StackAdjustmentSlots.clear();
     for (llvm::Function *function : Functions) {
       Effects[function] = FunctionEffect{};
     }
@@ -197,6 +199,9 @@ void Analyzer::runBottomUp() {
         }
       }
       done.insert(id);
+      for (llvm::Function *function : components[id]) {
+        CompletedFunctions.insert(function);
+      }
     };
 
     for (unsigned id = 0; id < components.size(); ++id) {

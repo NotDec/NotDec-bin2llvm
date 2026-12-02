@@ -71,6 +71,11 @@ bool Analyzer::callMayReadRegister(const llvm::CallBase &call,
     if (callee == nullptr || callee->isDeclaration()) {
       return true;
     }
+    if (CompletedFunctions.count(callee) == 0) {
+      // 同 SCC 内部尚未收敛的 callee：Effects[callee] 只是 identity 下界
+      // （什么都没有读写），不能拿它下结论说"这次调用不读该寄存器"。
+      return true;
+    }
     auto effectIt = Effects.find(callee);
     if (effectIt == Effects.end()) {
       return true;

@@ -479,7 +479,8 @@ uint64_t canonicalizeRegisterPointerPhiLoads(
       if (load == nullptr || load->isVolatile() || load->isAtomic()) {
         continue;
       }
-      if (llvm::isa<llvm::PHINode>(load->getPointerOperand())) {
+      if (llvm::isa<llvm::PHINode>(load->getPointerOperand()) ||
+          llvm::isa<llvm::SelectInst>(load->getPointerOperand())) {
         loads.push_back(load);
       }
     }
@@ -487,6 +488,55 @@ uint64_t canonicalizeRegisterPointerPhiLoads(
 
   uint64_t rewritten = 0;
   for (llvm::LoadInst *load : loads) {
+    // InstCombine also folds a select of register pointers into
+    // `load(select i1 %cond, ptr @R1, ptr @R2)`.  Expose both sides as direct
+    // register loads so local range SSA sees the reads instead of leaving a
+    // raw load that bypasses the SSA value graph.
+    if (auto *pointerSelect =
+            llvm::dyn_cast<llvm::SelectInst>(load->getPointerOperand())) {
+      if (pointerSelect->getParent() != load->getParent()) {
+        continue;
+      }
+      llvm::GlobalVariable *trueGlobal = registerGlobalFromValue(
+          pointerSelect->getTrueValue(), units);
+      llvm::GlobalVariable *falseGlobal = registerGlobalFromValue(
+          pointerSelect->getFalseValue(), units);
+      if (trueGlobal == nullptr || falseGlobal == nullptr ||
+          !valueTypeMatchesRegisterStorage(load->getType(), *trueGlobal) ||
+          !valueTypeMatchesRegisterStorage(load->getType(), *falseGlobal)) {
+        continue;
+      }
+
+      llvm::IRBuilder<> builder(load);
+      const RegisterUnit &trueUnit = units.find(trueGlobal)->second;
+      const RegisterUnit &falseUnit = units.find(falseGlobal)->second;
+      std::string baseName = load->getName().str();
+      auto *trueLoad = builder.CreateLoad(
+          load->getType(), trueGlobal,
+          baseName.empty() ? "" : baseName + ".regload.true");
+      trueLoad->setAlignment(load->getAlign());
+      trueLoad->copyMetadata(*load);
+      trueLoad->setMetadata("notdec.register.access",
+                            registerAccessNode(module.getContext(), trueUnit));
+      auto *falseLoad = builder.CreateLoad(
+          load->getType(), falseGlobal,
+          baseName.empty() ? "" : baseName + ".regload.false");
+      falseLoad->setAlignment(load->getAlign());
+      falseLoad->copyMetadata(*load);
+      falseLoad->setMetadata("notdec.register.access",
+                             registerAccessNode(module.getContext(), falseUnit));
+      auto *valueSelect = builder.CreateSelect(
+          pointerSelect->getCondition(), trueLoad, falseLoad,
+          baseName.empty() ? "" : baseName + ".regsel");
+      load->replaceAllUsesWith(valueSelect);
+      load->eraseFromParent();
+      if (pointerSelect->use_empty()) {
+        pointerSelect->eraseFromParent();
+      }
+      ++rewritten;
+      continue;
+    }
+
     auto *pointerPhi = llvm::dyn_cast<llvm::PHINode>(load->getPointerOperand());
     if (pointerPhi == nullptr || pointerPhi->getParent() != load->getParent()) {
       continue;

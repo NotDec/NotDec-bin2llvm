@@ -436,6 +436,91 @@ bool testIgnoredStackPointerKeepsPlainLoad() {
                         "module failed verifier after ignored SP entry test");
 }
 
+// InstCombine 会把寄存器指针 PHI 折成 `load(select i1, ptr @R1, ptr @R2)`。
+// 规整阶段必须把 select 两侧都展开成直接寄存器 load 再交给局部 SSA，
+// 否则裸 load 会绕过 SSA 值图，读到未初始化的寄存器全局。
+bool testCanonicalizeRegisterPointerSelectLoad() {
+  llvm::LLVMContext context;
+  llvm::Module module("local-ssa-select-pointer-load", context);
+  attachTestAbi(module);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rbx = createRegisterGlobal(module, "RBX");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  auto *sink = new llvm::GlobalVariable(
+      module, llvm::Type::getInt64Ty(context), false,
+      llvm::GlobalValue::ExternalLinkage, nullptr, "select_pointer_sink");
+
+  auto *functionType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *function = llvm::Function::Create(
+      functionType, llvm::GlobalValue::InternalLinkage, "select_pointer_user",
+      module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  storeRegister(builder, rbx,
+                llvm::ConstantInt::get(llvm::Type::getInt64Ty(context), 0x11),
+                "RBX");
+  storeRegister(builder, rax,
+                llvm::ConstantInt::get(llvm::Type::getInt64Ty(context), 0x22),
+                "RAX");
+  llvm::Value *flag = loadRegister(builder, rdi, "RDI", "flag");
+  llvm::Value *condition = builder.CreateICmpNE(
+      flag, llvm::ConstantInt::get(llvm::Type::getInt64Ty(context), 0));
+  llvm::Value *pointerSelect =
+      builder.CreateSelect(condition, rbx, rax, "register.pointer");
+  llvm::Value *selected = builder.CreateLoad(
+      llvm::Type::getInt64Ty(context), pointerSelect, "selected");
+  builder.CreateStore(selected, sink);
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+
+  llvm::Function *rewritten = module.getFunction("select_pointer_user");
+  bool ok = expect(rewritten != nullptr, "select pointer user missing");
+  if (rewritten == nullptr) {
+    return false;
+  }
+  ok &= expect(countRegisterLoads(*rewritten, "RBX") == 0,
+               "select pointer load left a raw RBX register load");
+  ok &= expect(countRegisterLoads(*rewritten, "RAX") == 0,
+               "select pointer load left a raw RAX register load");
+
+  llvm::StoreInst *sinkStore = nullptr;
+  for (llvm::Instruction &inst : llvm::instructions(*rewritten)) {
+    auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst);
+    if (store != nullptr &&
+        store->getPointerOperand()->stripPointerCasts() == sink) {
+      sinkStore = store;
+    }
+  }
+  ok &= expect(sinkStore != nullptr, "select pointer sink store missing");
+  if (sinkStore != nullptr) {
+    auto *valueSelect =
+        llvm::dyn_cast<llvm::SelectInst>(sinkStore->getValueOperand());
+    ok &= expect(valueSelect != nullptr,
+                 "select pointer load value did not become an SSA select");
+    if (valueSelect != nullptr) {
+      auto *trueValue =
+          llvm::dyn_cast<llvm::ConstantInt>(valueSelect->getTrueValue());
+      auto *falseValue =
+          llvm::dyn_cast<llvm::ConstantInt>(valueSelect->getFalseValue());
+      ok &= expect(trueValue != nullptr && falseValue != nullptr,
+                   "select operands did not come from the SSA register writes");
+      if (trueValue != nullptr && falseValue != nullptr) {
+        ok &= expect(
+            (trueValue->getZExtValue() == 0x11 &&
+             falseValue->getZExtValue() == 0x22) ||
+                (trueValue->getZExtValue() == 0x22 &&
+                 falseValue->getZExtValue() == 0x11),
+            "select operands do not match the RBX/RAX SSA writes");
+      }
+    }
+  }
+  return ok && verifyOk(module,
+                        "module failed verifier after select pointer load test");
+}
+
 } // namespace
 
 int main() {
@@ -445,5 +530,6 @@ int main() {
   ok &= testLocalWriteKeepsOtherRangeCallChain();
   ok &= testLocalCallInEvidence();
   ok &= testIgnoredStackPointerKeepsPlainLoad();
+  ok &= testCanonicalizeRegisterPointerSelectLoad();
   return ok ? 0 : 1;
 }

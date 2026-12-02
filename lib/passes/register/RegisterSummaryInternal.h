@@ -566,6 +566,11 @@ private:
   std::vector<NativeRegisterLivenessOriginReport> LivenessOriginReports;
 
   std::map<llvm::Function *, FunctionEffect> Effects;
+  // 已经收敛的 SCC 成员。callMayReadRegister 用它区分"已收敛、Effects 是
+  // 最终结果"和"当前 SCC 内尚未收敛、Effects 只是 identity 下界"，后者必须
+  // 保守视为可能读寄存器，否则栈对齐 padding 判定会在首轮把真实 spill 槽
+  // 永久缓存成 padding。
+  std::set<llvm::Function *> CompletedFunctions;
   std::map<llvm::Function *, FunctionLiveness> Liveness;
   std::set<llvm::Value *> CrossBlockValues;
   std::map<llvm::Function *, FunctionFlow> StableFlows;

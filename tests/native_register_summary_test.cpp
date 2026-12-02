@@ -1560,6 +1560,59 @@ bool testMutualRecursionStillFindsRealWrite() {
                 "mutual recursion lost the real R10 write");
 }
 
+// SCC 首轮里同 SCC callee 的 Effects 只是 identity 下界，不能据此判定
+// "调用不读 RSI"。否则 fnA 里保存 RDI 的普通 spill 槽会被 registerValueDiesAfter
+// 误判成栈对齐 padding 并被 StackAdjustmentSlots 永久缓存，RDI 入口读丢失。
+bool testMutualRecursionSpillNotTreatedAsStackPadding() {
+  llvm::LLVMContext context;
+  llvm::Module module("summary-mutual-recursion-spill", context);
+  attachTestAbi(module);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rsi = createRegisterGlobal(module, "RSI");
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  auto *sink = new llvm::GlobalVariable(
+      module, llvm::Type::getInt64Ty(context), false,
+      llvm::GlobalValue::ExternalLinkage, nullptr, "mutual_spill_sink");
+  auto *voidFnTy = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+
+  llvm::Function *fnA = llvm::Function::Create(
+      voidFnTy, llvm::GlobalValue::InternalLinkage, "mutual_spill_a", module);
+  llvm::Function *fnB = llvm::Function::Create(
+      voidFnTy, llvm::GlobalValue::InternalLinkage, "mutual_spill_b", module);
+  {
+    llvm::IRBuilder<> b(llvm::BasicBlock::Create(context, "entry", fnA));
+    llvm::Value *rdiValue = loadRegister(b, rdi, "RDI", "rdi.entry");
+    llvm::Value *rspValue = loadRegister(b, rsp, "RSP", "rsp.entry");
+    llvm::Value *slotAddress = b.CreateAdd(
+        rspValue, llvm::ConstantInt::get(llvm::Type::getInt64Ty(context), -8,
+                                         true));
+    llvm::Value *slot = b.CreateIntToPtr(
+        slotAddress, llvm::PointerType::getUnqual(context));
+    b.CreateStore(rdiValue, slot);
+    llvm::Value *reloaded =
+        b.CreateLoad(llvm::Type::getInt64Ty(context), slot, "rdi.reload");
+    storeRegisterValue(b, rsi, reloaded, "RSI");
+    b.CreateCall(voidFnTy, fnB);
+    b.CreateRetVoid();
+  }
+  {
+    llvm::IRBuilder<> b(llvm::BasicBlock::Create(context, "entry", fnB));
+    llvm::Value *rsiValue = loadRegister(b, rsi, "RSI", "rsi.entry");
+    b.CreateStore(rsiValue, sink);
+    b.CreateCall(voidFnTy, fnA);
+    b.CreateRetVoid();
+  }
+
+  auto summary = notdec::bin2llvm::runNativeRegisterSummary(module);
+  const auto *fn = functionSummary(summary, "mutual_spill_a");
+  const auto *rdiSummary =
+      fn == nullptr ? nullptr : registerSummary(*fn, "RDI");
+  return expect(rdiSummary != nullptr, "missing mutual_spill_a/RDI summary") &&
+         expect(rdiSummary->MayUseEntry,
+                "mutual-recursion spill was treated as stack padding and lost "
+                "the RDI entry read");
+}
+
 bool testLivenessOriginSelfRecursionEntryRead() {
   llvm::LLVMContext context;
   llvm::Module module("liveness-origin-self-recursion", context);
@@ -1852,5 +1905,6 @@ int main() {
   ok &= testLivenessOriginEntryOnlyAnomalousRegister();
   ok &= testSelfRecursionPreservesUntouchedRegister();
   ok &= testMutualRecursionStillFindsRealWrite();
+  ok &= testMutualRecursionSpillNotTreatedAsStackPadding();
   return ok ? EXIT_SUCCESS : EXIT_FAILURE;
 }
