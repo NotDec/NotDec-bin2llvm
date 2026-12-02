@@ -63,7 +63,7 @@
   - 复用 `RegisterSignatureSlots` / `RegisterSignatureRewrite` 的签名规则（保持默认模式与 `sound` 模式两套策略不变），基于 Phase 2 的只读分析结果确定函数与调用点签名。
   - 将 Phase 1 留下的符号边界节点直接替换为函数形参、调用实参、调用返回值与 `ret` 值；未被接口承载的边界按“接口值 > 寄存器读 > `notdec.unknown`”准则退化为寄存器读。
   - 保留独立的 `post-rewrite cleanup` + `NativeRegisterFinalCleanup` + `InstCombine + BDCE` + `interface-pruning` 收口。
-- [ ] **Phase 4：清理历史补丁与全面回归验证**
+- [x] **Phase 4：清理历史补丁与全面回归验证**（2026-12-02 已完成核心清理：`T11a` 删除旧夹心窄化代码 1,047 行、`T11b` 切换 `fortune` fixtures 与清理 `Arch2.md` §9/§10.1）
   - 移除第二遍 Summary 中的 `applyPartialWidthNarrowing`、`WidthPlans`、`UseDemandedBitsLayer` 以及重复的 `runBottomUp()` / 第二遍 `runTopDownLiveness()`。
   - 移除 `FunctionBuilder` 中重复的寄存器 SSA 构建与 `computeDemandedBitMap` / `rewriteZeroDemandedStoreOperands`。
   - 逐项审查并清理已被“局部 Range SSA + `InstCombine/BDCE/DCE`”覆盖的 `NativeRegisterPreSummaryPeephole` 启发式补丁；按相同条件对比 `fortune` 与 `Bench2` 性能及 IR 质量。
@@ -1402,7 +1402,11 @@ x86_64 的 7 读（旧路径 0）作为已知差距记录在案，不为了凑�
       - 关键函数签名全部恢复正常：`FUN_4acf0(i64 %RDI.arg, i64 %RSI.arg, ...)`、`FUN_4adb0(i64, i64)`、`FUN_798c0(i64)`、`FUN_64800(i64 %RSI.arg)`、`FUN_64890(i64 %RSI.arg)`、`FUN_94710(i64 %RSI.arg)`。
     - **里程碑结论**：新默认三阶段架构已在正确性、寄存器读、寄存器写、unknown、耗时与 `fortune` 双架构全维度超越旧单体路径，正式启动 **Phase 4 清理（T11a + T11b 双 worktree 并行）**。
 
-- [ ] **工单 T11（Phase 4 正式清理，双 worktree 零冲突并行）**：
-  - **T11a（主 worktree，物理删除旧 `register-elimination` 夹心窄化代码）**：移除 `applyPartialWidthNarrowing`、`WidthPlans`、`UseDemandedBitsLayer`、`NarrowPartialAccesses` / `NarrowPartialWriteValues` / `NarrowDeclaredWriteWidth` 选项与双遍 `runBottomUp`/`runTopDownLiveness` 逻辑，以及仅测试旧夹心窄化的单测；轻量验证目标单测；
-  - **T11b（副 worktree，切换 `fortune` fixture + 清理 `Arch2.md` §9/§10.1 旧架构对照）**：将 `tests/fixtures/native/fortune-x86_64.pipeline.json` 与 `fortune-i386.pipeline.json` 切换到新默认三阶段路径并通过两条回归脚本；更新 `Arch2.md` §9 与 §10.1，不再提及旧单体架构过渡对照，更新为当前三阶段最新实测指标（`hexx64` 306 读 / 0 写 / 0 unknown）；
-  - **合流后终态验收**：双路审后 rebase 线性合流，编排者统一重链 `notdec-native-llvm`、跑 `fortune` 回归脚本、`hexx64` 增量快照 + LLVM 22 verify + Bench2 抽样回归。
+- [x] **工单 T11（Phase 4 正式清理，双 worktree 零冲突并行）**（2026-12-02 已由 `dsh` 双路并行完成、编排者审计并 rebase 线性合流 `06f84ad` → `9e66843`）
+  - **实测结果**：
+    - `T11a`（主 worktree，12 分钟，`06f84ad`）：物理删除 `applyPartialWidthNarrowing`、`WidthPlans`、`PartialWidthPlan`、`UseDemandedBitsLayer`、`NarrowPartialAccesses` / `NarrowPartialWriteValues` / `NarrowDeclaredWriteWidth` 选项、双遍 `runBottomUp`/`runTopDownLiveness` 及旧窄化单测，13 个文件净删 **1,008 行**（`+39/-1047`），全仓 grep 0 命中；
+    - `T11b`（副 worktree，8 分钟，`9e66843`）：`tests/fixtures/native/fortune-{x86_64,i386}.pipeline.json` 切换到新默认三阶段路径，`Arch2.md` §9/§10.1 移除旧单体架构对照并更新为当前三阶段实测基线（`Terms.md` 检查 0 违规）；
+    - **合流终态验收**：
+      - `ctest` 核心回归 **9/9 全绿**（`realworld_fortune_x86_64` 0.67s、`realworld_fortune_i386` 0.74s、`native_pipeline_config`、`native_spill_reload_forward`、`native_register_summary.fixpoint`、`audit`、`boundary`、`localssa`、`residue_audit`）；
+      - `hexx64` 纯净增量快照（`/tmp/phase0-base-snap/001-stack-frame-rewrite-after.bc` + `--start-stage local-register-ssa`）：墙钟 **113.15s**，LLVM 22 `llvm-as` + `opt -passes=verify` 通过，**`reads=306` (`entry=266, range_entry=40, post_call=0, placeholders=0, unobserved=0`)、`reg_stores=0`、`partial_writes=0`、`unknowns=0`、`vararg=0`、`ZMM=0`**，与 T10 逐项一致。
+    - **遗留小项记录**：`local-register-ssa` / `register-interface-rewrite` 的 `external_prototypes` 相对路径当前按 CWD 解析而非 config 文件目录（不影响默认内置原型表与测试退出码，后续可一并对齐）；`RegisterSummarySupport.cpp` 中已无调用点的 `computeDemandedBits()` 以及 Bench2（`memcached`/`vsftpd`/`libuv`）扩大回归留作下一轮跟进。
