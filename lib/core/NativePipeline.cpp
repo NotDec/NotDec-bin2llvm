@@ -334,7 +334,10 @@ bool runLocalRegisterSSAStage(const NativeStageConfig &Stage,
   Options.RunStandardSimplification = Config.StandardSimplification;
   Options.UseLiveOutFacts = Config.UseLiveOutFacts;
   Options.EnableVarArgRecovery = Config.EnableVarArgRecovery;
-  Options.ExternalPrototypesJsonPath = Config.ExternalPrototypes;
+  Options.ExternalPrototypesJsonPath =
+      Config.ResolvedExternalPrototypes.empty()
+          ? Config.ExternalPrototypes
+          : Config.ResolvedExternalPrototypes;
   for (const std::string &Register : Config.IgnoredRegisters) {
     Options.IgnoredRegisters.insert(Register);
   }
@@ -390,7 +393,10 @@ bool runRegisterInterfaceRewriteStage(const NativeStageConfig &Stage,
   Options.PrintSummary = Config.PrintSummary;
   Options.Sound = Config.Sound;
   Options.DryRun = Config.DryRun;
-  Options.ExternalPrototypesJsonPath = Config.ExternalPrototypesJsonPath;
+  Options.ExternalPrototypesJsonPath =
+      Config.ResolvedExternalPrototypes.empty()
+          ? Config.ExternalPrototypesJsonPath
+          : Config.ResolvedExternalPrototypes;
   for (const std::string &Register : Config.IgnoredRegisters) {
     Options.IgnoredRegisters.insert(Register);
   }
@@ -717,6 +723,10 @@ bool runNativeStage(const NativeStageConfig &Stage,
 }
 
 bool runNativePipeline(NativePipelineContext &Context, std::string &Error) {
+  if (Context.Config.InlineExternalPrototypes) {
+    Context.ExternalPrototypes = *Context.Config.InlineExternalPrototypes;
+  }
+  Context.CallsiteHints = Context.Config.Callsites;
   if (!applyFunctionClaims(Context, Error)) {
     return false;
   }

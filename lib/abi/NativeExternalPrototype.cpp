@@ -150,6 +150,11 @@ bool readRegisterSlotArray(const llvm::json::Object &object,
   return true;
 }
 
+bool isKnownCallingConvention(llvm::StringRef text) {
+  return text.empty() || text == "sysv" || text == "cdecl" ||
+         text == "stdcall" || text == "fastcall" || text == "win64";
+}
+
 std::optional<Prototype> parsePrototype(const llvm::json::Object &object,
                                         std::string &errorMessage) {
   Prototype prototype;
@@ -161,7 +166,16 @@ std::optional<Prototype> parsePrototype(const llvm::json::Object &object,
       !readUnsigned(object, "max_args", prototype.MaxArgs, errorMessage) ||
       !readTypeArray(object, "params", prototype.TypedParams, errorMessage) ||
       !readRegisterSlotArray(object, "returns", prototype.ReturnSlots,
-                             errorMessage)) {
+                             errorMessage) ||
+      !readRegisterSlotArray(object, "param_slots", prototype.ParamSlots,
+                             errorMessage) ||
+      !readString(object, "calling_convention",
+                  prototype.CallingConvention, errorMessage)) {
+    return std::nullopt;
+  }
+  if (!isKnownCallingConvention(prototype.CallingConvention)) {
+    errorMessage = "unknown calling_convention: " + prototype.CallingConvention +
+                   " (expected sysv/cdecl/stdcall/fastcall/win64)";
     return std::nullopt;
   }
   if (!prototype.ReturnSlots.empty() &&
@@ -1036,6 +1050,13 @@ loadNativeExternalPrototypesJson(llvm::StringRef path,
 
   errorMessage = path.str() + ": root must be object or array";
   return std::nullopt;
+}
+
+bool parseNativeExternalPrototypesObject(
+    const llvm::json::Object &object,
+    NativeExternalPrototypeMap &prototypes,
+    std::string &errorMessage) {
+  return loadPrototypeMap(object, prototypes, errorMessage);
 }
 
 } // namespace notdec::bin2llvm

@@ -141,7 +141,10 @@ struct NativeLocalRegisterSSAConfig {
   bool PrintSummary = false;
   bool UseLiveOutFacts = false;
   bool StandardSimplification = true;
+  // 原始路径 + 解析后的绝对路径与内容 sha256（load 阶段填充）。
   std::string ExternalPrototypes;
+  std::string ResolvedExternalPrototypes;
+  std::string ExternalPrototypesSha256;
   std::vector<std::string> IgnoredRegisters;
 };
 
@@ -149,6 +152,9 @@ struct NativeLocalRegisterSSAConfig {
 struct NativeRegisterDemandConfig {
   bool PrintSummary = false;
   bool Sound = false;
+  std::string ExternalPrototypes;
+  std::string ResolvedExternalPrototypes;
+  std::string ExternalPrototypesSha256;
   std::vector<std::string> IgnoredRegisters;
 };
 
@@ -157,7 +163,10 @@ struct NativeRegisterInterfaceRewriteConfig {
   bool PrintSummary = false;
   bool Sound = false;
   bool DryRun = false;
+  // 兼容旧字段名；ResolvedExternalPrototypes 是解析后的绝对路径。
   std::string ExternalPrototypesJsonPath;
+  std::string ResolvedExternalPrototypes;
+  std::string ExternalPrototypesSha256;
   std::vector<std::string> IgnoredRegisters;
 };
 
@@ -220,6 +229,10 @@ struct NativeConfig {
   std::string RootPath;
   std::vector<NativeStageConfig> Pipeline;
   std::vector<NativeFunctionConfig> Functions;
+  // --config 顶层或 --semantic-hints 合并进来的内联外部原型。
+  std::optional<NativeExternalPrototypeMap> InlineExternalPrototypes;
+  // 逐调用点语义覆盖。
+  std::vector<NativeCallsiteHint> Callsites;
 };
 
 // 默认 pipeline（与重构前的硬编码序列一致）。binary 输入包含
@@ -232,6 +245,16 @@ NativeConfig defaultNativeConfig(NativePipelineInput Input);
 std::optional<NativeConfig> loadNativeConfig(llvm::StringRef Path,
                                              NativePipelineInput Input,
                                              std::string &Error);
+
+// 读取独立的语义提示 JSON（顶层可含 external_prototypes/functions/callsites，
+// 均可选），并合并进 Config：
+//   - external_prototypes 可以是内联映射对象，也可以是原型文件路径字符串；
+//   - functions 与 --config 的 functions[] 同 schema（支持 "name" 简写）；
+//   - callsites 追加到 Config.Callsites。
+// 相对路径按提示文件所在目录解析。成功返回 true；失败时 Error 带 JSON 路径。
+bool loadNativeSemanticHintsIntoConfig(llvm::StringRef Path,
+                                       NativeConfig &Config,
+                                       std::string &Error);
 
 // 解析内存里的配置文本（单测用）。ConfigPath 只用于定位相对路径的基准目录
 // 和错误信息，不需要真实存在。

@@ -14,6 +14,7 @@
 #include <array>
 #include <cstdio>
 #include <filesystem>
+#include <iterator>
 #include <string>
 #include <system_error>
 #include <utility>
@@ -69,6 +70,21 @@ bool readBool(const Object &Obj, StringRef Key, bool &Out, StringRef Path,
 
 bool readUnsigned(const Object &Obj, StringRef Key, unsigned &Out,
                   StringRef Path, std::string &Error) {
+  const Value *V = Obj.get(Key);
+  if (V == nullptr) {
+    return true;
+  }
+  std::optional<int64_t> Parsed = V->getAsInteger();
+  if (!Parsed || *Parsed < 0) {
+    return fail(Error, joinPath(Path, Key), "expected non-negative integer");
+  }
+  Out = static_cast<unsigned>(*Parsed);
+  return true;
+}
+
+bool readOptionalUnsigned(const Object &Obj, StringRef Key,
+                          std::optional<unsigned> &Out, StringRef Path,
+                          std::string &Error) {
   const Value *V = Obj.get(Key);
   if (V == nullptr) {
     return true;
@@ -327,6 +343,82 @@ bool parseAttributes(const Value &V, StringRef Path,
   return true;
 }
 
+// --- 调用点语义覆盖 --------------------------------------------------------
+
+bool parseCallsiteHint(const Value &V, StringRef Path, NativeCallsiteHint &Out,
+                       std::string &Error) {
+  const Object *Item = V.getAsObject();
+  if (Item == nullptr) {
+    return fail(Error, Path, "expected object");
+  }
+  if (!checkKeys(*Item,
+                 {"caller", "callee", "block", "indirect", "occurrence",
+                  "vararg_int_args", "vararg_float_args", "params", "returns",
+                  "noreturn"},
+                 Path, Error)) {
+    return false;
+  }
+  if (!readString(*Item, "caller", Out.Caller, Path, Error) ||
+      !readString(*Item, "callee", Out.Callee, Path, Error) ||
+      !readString(*Item, "block", Out.Block, Path, Error) ||
+      !readBool(*Item, "indirect", Out.Indirect, Path, Error) ||
+      !readUnsigned(*Item, "occurrence", Out.Occurrence, Path, Error) ||
+      !readOptionalUnsigned(*Item, "vararg_int_args", Out.VarArgIntArgs, Path,
+                            Error) ||
+      !readOptionalUnsigned(*Item, "vararg_float_args", Out.VarArgFloatArgs,
+                            Path, Error)) {
+    return false;
+  }
+  if (Out.Caller.empty()) {
+    return fail(Error, joinPath(Path, "caller"), "needs a non-empty caller");
+  }
+  if (Out.Callee.empty() && !Out.Indirect) {
+    return fail(Error, Path, "needs callee or indirect=true");
+  }
+  if (Item->get("params") != nullptr) {
+    std::vector<NativeRegisterSlotSpec> Slots;
+    if (!parseRegisterSlotArray(*Item, "params", Slots,
+                                joinPath(Path, "params"), Error)) {
+      return false;
+    }
+    Out.Params = std::move(Slots);
+  }
+  if (Item->get("returns") != nullptr) {
+    std::vector<NativeRegisterSlotSpec> Slots;
+    if (!parseRegisterSlotArray(*Item, "returns", Slots,
+                                joinPath(Path, "returns"), Error)) {
+      return false;
+    }
+    Out.Returns = std::move(Slots);
+  }
+  if (const Value *NoReturn = Item->get("noreturn")) {
+    std::optional<bool> Parsed = NoReturn->getAsBoolean();
+    if (!Parsed) {
+      return fail(Error, joinPath(Path, "noreturn"), "expected bool");
+    }
+    Out.NoReturn = *Parsed;
+  }
+  return true;
+}
+
+bool parseCallsites(const Value &V, StringRef Path,
+                    std::vector<NativeCallsiteHint> &Out, std::string &Error) {
+  const Array *Items = V.getAsArray();
+  if (Items == nullptr) {
+    return fail(Error, Path, "expected array");
+  }
+  for (size_t I = 0; I < Items->size(); ++I) {
+    NativeCallsiteHint Hint;
+    std::string ItemPath =
+        (Path + "[" + llvm::Twine(I) + "]").str();
+    if (!parseCallsiteHint((*Items)[I], ItemPath, Hint, Error)) {
+      return false;
+    }
+    Out.push_back(std::move(Hint));
+  }
+  return true;
+}
+
 // --- 路径解析 --------------------------------------------------------------
 
 std::string normalizePath(const fs::path &Path) {
@@ -359,6 +451,23 @@ bool hashFile(const std::string &Path, std::string &Sha256,
   Hash.update((*Buffer)->getBuffer());
   std::array<uint8_t, 32> Digest = Hash.final();
   Sha256 = llvm::toHex(Digest, /*LowerCase=*/true);
+  return true;
+}
+
+bool resolveExternalPrototypesPath(const std::string &RawPath,
+                                   const std::string &RootPath,
+                                   StringRef OptionsPath,
+                                   std::string &ResolvedPath,
+                                   std::string &Sha256, std::string &Error) {
+  ResolvedPath = resolveAgainstRoot(RootPath, RawPath);
+  if (!fs::exists(ResolvedPath)) {
+    return fail(Error, OptionsPath,
+                "file not found: " + ResolvedPath);
+  }
+  if (!hashFile(ResolvedPath, Sha256, Error)) {
+    Error = OptionsPath.str() + ": " + Error;
+    return false;
+  }
   return true;
 }
 
@@ -417,13 +526,17 @@ bool parseLocalRegisterSSAOptions(const Object &Options, StringRef Path,
 
 bool parseRegisterDemandOptions(const Object &Options, StringRef Path,
                                 NativeStageConfig &Stage, std::string &Error) {
-  if (!checkKeys(Options, {"print_summary", "sound", "ignored_registers"}, Path,
-                 Error)) {
+  if (!checkKeys(Options,
+                 {"print_summary", "sound", "external_prototypes",
+                  "ignored_registers"},
+                 Path, Error)) {
     return false;
   }
   NativeRegisterDemandConfig &Demand = Stage.RegisterDemand;
   return readBool(Options, "print_summary", Demand.PrintSummary, Path, Error) &&
          readBool(Options, "sound", Demand.Sound, Path, Error) &&
+         readString(Options, "external_prototypes", Demand.ExternalPrototypes,
+                    Path, Error) &&
          readStringArray(Options, "ignored_registers", Demand.IgnoredRegisters,
                          Path, Error);
 }
@@ -582,6 +695,110 @@ bool parseNoOptions(const Object &Options, StringRef Path,
   return checkKeys(Options, llvm::ArrayRef<StringRef>(), Path, Error);
 }
 
+// `functions[]` 的单个元素。`name` 是 `select: {name: ...}` 的简洁别名。
+bool parseFunctionConfig(const Object &Item, StringRef Path,
+                         NativeFunctionConfig &Function, std::string &Error) {
+  if (!checkKeys(Item, {"select", "name", "pin", "attributes", "abi",
+                        "signature"},
+                 Path, Error)) {
+    return false;
+  }
+  const Value *Select = Item.get("select");
+  const Value *Name = Item.get("name");
+  if (Select != nullptr && Name != nullptr) {
+    return fail(Error, Path, "name cannot be combined with select");
+  }
+  if (Select != nullptr) {
+    if (!parseSelector(*Select, joinPath(Path, "select"), Function.Select,
+                       Error)) {
+      return false;
+    }
+  } else if (Name != nullptr) {
+    std::optional<StringRef> Text = Name->getAsString();
+    if (!Text || Text->empty()) {
+      return fail(Error, joinPath(Path, "name"),
+                  "expected non-empty string");
+    }
+    Function.Select.Name = Text->str();
+  } else {
+    return fail(Error, joinPath(Path, "select"),
+                "missing required key (select or name)");
+  }
+  if (!readBool(Item, "pin", Function.Pin, Path, Error)) {
+    return false;
+  }
+  if (const Value *Attributes = Item.get("attributes")) {
+    if (!parseAttributes(*Attributes, joinPath(Path, "attributes"),
+                         Function.Attributes, Error)) {
+      return false;
+    }
+  }
+  if (const Value *Abi = Item.get("abi")) {
+    std::optional<StringRef> Text = Abi->getAsString();
+    if (!Text) {
+      return fail(Error, joinPath(Path, "abi"), "expected string");
+    }
+    if (*Text == "external") {
+      Function.AbiConvention = NativeFunctionConfig::Abi::External;
+    } else if (*Text == "internal") {
+      Function.AbiConvention = NativeFunctionConfig::Abi::Internal;
+    } else {
+      return fail(Error, joinPath(Path, "abi"),
+                  "expected \"external\" or \"internal\"");
+    }
+  }
+  if (const Value *Signature = Item.get("signature")) {
+    const Object *SignatureObject = Signature->getAsObject();
+    if (SignatureObject == nullptr) {
+      return fail(Error, joinPath(Path, "signature"), "expected object");
+    }
+    if (!checkKeys(*SignatureObject, {"params", "returns"},
+                   joinPath(Path, "signature"), Error)) {
+      return false;
+    }
+    NativeSignaturePin Pin;
+    if (!parseRegisterSlotArray(*SignatureObject, "params", Pin.Params,
+                                joinPath(joinPath(Path, "signature"), "params"),
+                                Error) ||
+        !parseRegisterSlotArray(
+            *SignatureObject, "returns", Pin.Returns,
+            joinPath(joinPath(Path, "signature"), "returns"), Error)) {
+      return false;
+    }
+    Function.Signature = std::move(Pin);
+  }
+  if (!Function.Pin && Function.Attributes.empty() &&
+      Function.AbiConvention == NativeFunctionConfig::Abi::Unset &&
+      !Function.Signature.has_value()) {
+    return fail(Error, Path,
+                "needs at least one of pin/attributes/abi/signature");
+  }
+  return true;
+}
+
+bool parseFunctionArray(const Value &V, StringRef Path,
+                        std::vector<NativeFunctionConfig> &Out,
+                        std::string &Error) {
+  const Array *Items = V.getAsArray();
+  if (Items == nullptr) {
+    return fail(Error, Path, "expected array");
+  }
+  for (size_t I = 0; I < Items->size(); ++I) {
+    const Object *Item = (*Items)[I].getAsObject();
+    std::string ItemPath =
+        (Path + "[" + llvm::Twine(I) + "]").str();
+    if (Item == nullptr) {
+      return fail(Error, ItemPath, "expected object");
+    }
+    NativeFunctionConfig Function;
+    if (!parseFunctionConfig(*Item, ItemPath, Function, Error)) {
+      return false;
+    }
+    Out.push_back(std::move(Function));
+  }
+  return true;
+}
+
 const NativeStageDescriptor StageDescriptors[] = {
     {"instcombine", NativeStageKind::InstCombine, /*Repeatable=*/true,
      /*Filterable=*/true, &parseInstCombineOptions},
@@ -714,7 +931,9 @@ std::optional<NativeConfig> parseNativeConfig(StringRef Text,
     Error = "root: expected object";
     return std::nullopt;
   }
-  if (!checkKeys(*Root, {"schema_version", "root", "pipeline", "functions"},
+  if (!checkKeys(*Root,
+                 {"schema_version", "root", "pipeline", "functions",
+                  "external_prototypes", "callsites"},
                  "root", Error)) {
     return std::nullopt;
   }
@@ -830,99 +1049,88 @@ std::optional<NativeConfig> parseNativeConfig(StringRef Text,
         return std::nullopt;
       }
     }
-    if (Stage.Kind == NativeStageKind::RegisterElimination &&
-        !Stage.RegisterElimination.ExternalPrototypes.empty()) {
-      NativeRegisterEliminationConfig &Elimination =
-          Stage.RegisterElimination;
-      Elimination.ResolvedExternalPrototypes = resolveAgainstRoot(
-          Config.RootPath, Elimination.ExternalPrototypes);
-      if (!fs::exists(Elimination.ResolvedExternalPrototypes)) {
-        Error = Path +
-                ".options.external_prototypes: file not found: " +
-                Elimination.ResolvedExternalPrototypes;
+    switch (Stage.Kind) {
+    case NativeStageKind::LocalRegisterSSA: {
+      NativeLocalRegisterSSAConfig &Local = Stage.LocalRegisterSSA;
+      if (!Local.ExternalPrototypes.empty() &&
+          !resolveExternalPrototypesPath(
+              Local.ExternalPrototypes, Config.RootPath,
+              Path + ".options.external_prototypes",
+              Local.ResolvedExternalPrototypes,
+              Local.ExternalPrototypesSha256, Error)) {
         return std::nullopt;
       }
+      break;
+    }
+    case NativeStageKind::RegisterDemandAnalysis: {
+      NativeRegisterDemandConfig &Demand = Stage.RegisterDemand;
+      if (!Demand.ExternalPrototypes.empty() &&
+          !resolveExternalPrototypesPath(
+              Demand.ExternalPrototypes, Config.RootPath,
+              Path + ".options.external_prototypes",
+              Demand.ResolvedExternalPrototypes,
+              Demand.ExternalPrototypesSha256, Error)) {
+        return std::nullopt;
+      }
+      break;
+    }
+    case NativeStageKind::RegisterInterfaceRewrite: {
+      NativeRegisterInterfaceRewriteConfig &Rewrite =
+          Stage.RegisterInterfaceRewrite;
+      if (!Rewrite.ExternalPrototypesJsonPath.empty() &&
+          !resolveExternalPrototypesPath(
+              Rewrite.ExternalPrototypesJsonPath, Config.RootPath,
+              Path + ".options.external_prototypes",
+              Rewrite.ResolvedExternalPrototypes,
+              Rewrite.ExternalPrototypesSha256, Error)) {
+        return std::nullopt;
+      }
+      break;
+    }
+    case NativeStageKind::RegisterElimination: {
+      NativeRegisterEliminationConfig &Elimination =
+          Stage.RegisterElimination;
+      if (!Elimination.ExternalPrototypes.empty() &&
+          !resolveExternalPrototypesPath(
+              Elimination.ExternalPrototypes, Config.RootPath,
+              Path + ".options.external_prototypes",
+              Elimination.ResolvedExternalPrototypes,
+              Elimination.ExternalPrototypesSha256, Error)) {
+        return std::nullopt;
+      }
+      break;
+    }
+    default:
+      break;
     }
     Config.Pipeline.push_back(std::move(Stage));
   }
 
-  if (const Value *Functions = Root->get("functions")) {
-    const Array *Items = Functions->getAsArray();
-    if (Items == nullptr) {
-      Error = "functions: expected array";
+  if (const Value *ExternalPrototypes = Root->get("external_prototypes")) {
+    const Object *ExternalObject = ExternalPrototypes->getAsObject();
+    if (ExternalObject == nullptr) {
+      Error = "external_prototypes: expected inline object";
       return std::nullopt;
     }
-    for (size_t I = 0; I < Items->size(); ++I) {
-      std::string Path = "functions[" + std::to_string(I) + "]";
-      const Object *Item = (*Items)[I].getAsObject();
-      if (Item == nullptr) {
-        Error = Path + ": expected object";
-        return std::nullopt;
-      }
-      if (!checkKeys(*Item, {"select", "pin", "attributes", "abi",
-                             "signature"}, Path, Error)) {
-        return std::nullopt;
-      }
-      NativeFunctionConfig Function;
-      const Value *Select = Item->get("select");
-      if (Select == nullptr) {
-        Error = Path + ".select: missing required key";
-        return std::nullopt;
-      }
-      if (!parseSelector(*Select, Path + ".select", Function.Select, Error)) {
-        return std::nullopt;
-      }
-      if (!readBool(*Item, "pin", Function.Pin, Path, Error)) {
-        return std::nullopt;
-      }
-      if (const Value *Attributes = Item->get("attributes")) {
-        if (!parseAttributes(*Attributes, Path + ".attributes",
-                             Function.Attributes, Error)) {
-          return std::nullopt;
-        }
-      }
-      if (const Value *Abi = Item->get("abi")) {
-        std::optional<StringRef> Text = Abi->getAsString();
-        if (!Text) {
-          Error = Path + ".abi: expected string";
-          return std::nullopt;
-        }
-        if (*Text == "external") {
-          Function.AbiConvention = NativeFunctionConfig::Abi::External;
-        } else if (*Text == "internal") {
-          Function.AbiConvention = NativeFunctionConfig::Abi::Internal;
-        } else {
-          Error = Path + ".abi: expected \"external\" or \"internal\"";
-          return std::nullopt;
-        }
-      }
-      if (const Value *Signature = Item->get("signature")) {
-        const Object *SignatureObject = Signature->getAsObject();
-        if (SignatureObject == nullptr) {
-          Error = Path + ".signature: expected object";
-          return std::nullopt;
-        }
-        if (!checkKeys(*SignatureObject, {"params", "returns"},
-                       Path + ".signature", Error)) {
-          return std::nullopt;
-        }
-        NativeSignaturePin Pin;
-        if (!parseRegisterSlotArray(*SignatureObject, "params", Pin.Params,
-                                    Path + ".signature.params", Error) ||
-            !parseRegisterSlotArray(*SignatureObject, "returns", Pin.Returns,
-                                    Path + ".signature.returns", Error)) {
-          return std::nullopt;
-        }
-        Function.Signature = std::move(Pin);
-      }
-      if (!Function.Pin && Function.Attributes.empty() &&
-          Function.AbiConvention == NativeFunctionConfig::Abi::Unset &&
-          !Function.Signature.has_value()) {
-        Error = Path +
-                ": needs at least one of pin/attributes/abi/signature";
-        return std::nullopt;
-      }
-      Config.Functions.push_back(std::move(Function));
+    NativeExternalPrototypeMap Prototypes;
+    if (!parseNativeExternalPrototypesObject(*ExternalObject, Prototypes,
+                                             Error)) {
+      Error = "external_prototypes: " + Error;
+      return std::nullopt;
+    }
+    Config.InlineExternalPrototypes = std::move(Prototypes);
+  }
+
+  if (const Value *Functions = Root->get("functions")) {
+    if (!parseFunctionArray(*Functions, "functions", Config.Functions,
+                            Error)) {
+      return std::nullopt;
+    }
+  }
+
+  if (const Value *Callsites = Root->get("callsites")) {
+    if (!parseCallsites(*Callsites, "callsites", Config.Callsites, Error)) {
+      return std::nullopt;
     }
   }
 
@@ -940,6 +1148,100 @@ std::optional<NativeConfig> loadNativeConfig(StringRef Path,
     return std::nullopt;
   }
   return parseNativeConfig((*Buffer)->getBuffer(), Path, Input, Error);
+}
+
+bool loadNativeSemanticHintsIntoConfig(StringRef Path, NativeConfig &Config,
+                                       std::string &Error) {
+  llvm::ErrorOr<std::unique_ptr<llvm::MemoryBuffer>> Buffer =
+      llvm::MemoryBuffer::getFile(Path);
+  if (!Buffer) {
+    Error = "failed to read semantic hints " + Path.str() + ": " +
+            Buffer.getError().message();
+    return false;
+  }
+  llvm::Expected<Value> Parsed = llvm::json::parse(Buffer.get()->getBuffer());
+  if (!Parsed) {
+    Error = "failed to parse semantic hints " + Path.str() + ": " +
+            llvm::toString(Parsed.takeError());
+    return false;
+  }
+  const Object *Root = Parsed->getAsObject();
+  if (Root == nullptr) {
+    Error = Path.str() + ": root: expected object";
+    return false;
+  }
+  std::string KeyError;
+  if (!checkKeys(*Root, {"external_prototypes", "functions", "callsites"},
+                 "root", KeyError)) {
+    Error = Path.str() + ": " + KeyError;
+    return false;
+  }
+
+  std::string AbsoluteHintsPath =
+      normalizePath(fs::absolute(fs::path(Path.str())));
+  std::string BaseDir =
+      normalizePath(fs::path(AbsoluteHintsPath).parent_path());
+
+  if (const Value *ExternalPrototypes = Root->get("external_prototypes")) {
+    NativeExternalPrototypeMap ParsedPrototypes;
+    if (const Object *ExternalObject = ExternalPrototypes->getAsObject()) {
+      std::string PrototypeError;
+      if (!parseNativeExternalPrototypesObject(
+              *ExternalObject, ParsedPrototypes, PrototypeError)) {
+        Error = Path.str() + ": external_prototypes: " + PrototypeError;
+        return false;
+      }
+    } else if (std::optional<StringRef> PrototypePath =
+                   ExternalPrototypes->getAsString()) {
+      std::string ResolvedPath =
+          resolveAgainstRoot(BaseDir, PrototypePath->str());
+      std::string PrototypeError;
+      std::optional<NativeExternalPrototypeMap> Loaded =
+          loadNativeExternalPrototypesJson(ResolvedPath, PrototypeError);
+      if (!Loaded) {
+        Error = Path.str() + ": external_prototypes: " + PrototypeError;
+        return false;
+      }
+      ParsedPrototypes = std::move(*Loaded);
+    } else {
+      Error = Path.str() +
+              ": external_prototypes: expected object or string path";
+      return false;
+    }
+    if (!Config.InlineExternalPrototypes) {
+      Config.InlineExternalPrototypes.emplace();
+    }
+    for (auto &Entry : ParsedPrototypes) {
+      (*Config.InlineExternalPrototypes)[Entry.first] =
+          std::move(Entry.second);
+    }
+  }
+
+  if (const Value *Functions = Root->get("functions")) {
+    std::vector<NativeFunctionConfig> ParsedFunctions;
+    if (!parseFunctionArray(*Functions, "functions", ParsedFunctions, Error)) {
+      Error = Path.str() + ": " + Error;
+      return false;
+    }
+    Config.Functions.insert(
+        Config.Functions.end(),
+        std::make_move_iterator(ParsedFunctions.begin()),
+        std::make_move_iterator(ParsedFunctions.end()));
+  }
+
+  if (const Value *Callsites = Root->get("callsites")) {
+    std::vector<NativeCallsiteHint> ParsedCallsites;
+    if (!parseCallsites(*Callsites, "callsites", ParsedCallsites, Error)) {
+      Error = Path.str() + ": " + Error;
+      return false;
+    }
+    Config.Callsites.insert(
+        Config.Callsites.end(),
+        std::make_move_iterator(ParsedCallsites.begin()),
+        std::make_move_iterator(ParsedCallsites.end()));
+  }
+
+  return true;
 }
 
 namespace {
@@ -984,6 +1286,120 @@ Object selectorArrayToJson(
   return Object{{"select", std::move(Items)}};
 }
 
+StringRef prototypeValueTypeName(NativeExternalPrototype::ValueType Type) {
+  switch (Type) {
+  case NativeExternalPrototype::ValueType::I32:
+    return "i32";
+  case NativeExternalPrototype::ValueType::I64:
+    return "i64";
+  case NativeExternalPrototype::ValueType::PointerSized:
+    return "ptr";
+  case NativeExternalPrototype::ValueType::Float:
+    return "float";
+  case NativeExternalPrototype::ValueType::Double:
+    return "double";
+  case NativeExternalPrototype::ValueType::LongDouble:
+    return "long_double";
+  case NativeExternalPrototype::ValueType::Vector128:
+    return "xmm128";
+  }
+  return "i64";
+}
+
+Object registerSlotToJson(const NativeRegisterSlotSpec &Spec) {
+  Object Slot;
+  Slot["register"] = Spec.Register;
+  if (Spec.Width != 0) {
+    Slot["width"] = static_cast<int64_t>(Spec.Width);
+  }
+  return Slot;
+}
+
+Array registerSlotsToJson(const std::vector<NativeRegisterSlotSpec> &Specs) {
+  Array Slots;
+  for (const NativeRegisterSlotSpec &Spec : Specs) {
+    Slots.push_back(registerSlotToJson(Spec));
+  }
+  return Slots;
+}
+
+Object externalPrototypeToJson(const NativeExternalPrototype &Prototype) {
+  Object Out;
+  Out["fixed_args"] = static_cast<int64_t>(Prototype.FixedArgs);
+  if (Prototype.VarArg) {
+    Out["vararg"] = true;
+  }
+  if (Prototype.NoReturn) {
+    Out["noreturn"] = true;
+  }
+  if (!Prototype.ReturnSlots.empty()) {
+    Out["returns"] = registerSlotsToJson(Prototype.ReturnSlots);
+  } else if (Prototype.TypedReturn) {
+    Out["return"] = prototypeValueTypeName(*Prototype.TypedReturn);
+  } else {
+    Out["max_return_registers"] =
+        static_cast<int64_t>(Prototype.MaxReturnRegisters);
+  }
+  if (Prototype.MaxArgs != 0) {
+    Out["max_args"] = static_cast<int64_t>(Prototype.MaxArgs);
+  }
+  if (!Prototype.TypedParams.empty()) {
+    Array Types;
+    for (NativeExternalPrototype::ValueType Type : Prototype.TypedParams) {
+      Types.push_back(prototypeValueTypeName(Type));
+    }
+    Out["params"] = std::move(Types);
+  }
+  if (!Prototype.CallingConvention.empty()) {
+    Out["calling_convention"] = Prototype.CallingConvention;
+  }
+  if (!Prototype.ParamSlots.empty()) {
+    Out["param_slots"] = registerSlotsToJson(Prototype.ParamSlots);
+  }
+  return Out;
+}
+
+Object externalPrototypeMapToJson(const NativeExternalPrototypeMap &Map) {
+  Object Out;
+  for (const auto &Entry : Map) {
+    Out[Entry.first] = externalPrototypeToJson(Entry.second);
+  }
+  return Out;
+}
+
+Object callsiteHintToJson(const NativeCallsiteHint &Hint) {
+  Object Out;
+  Out["caller"] = Hint.Caller;
+  if (!Hint.Callee.empty()) {
+    Out["callee"] = Hint.Callee;
+  }
+  if (!Hint.Block.empty()) {
+    Out["block"] = Hint.Block;
+  }
+  if (Hint.Indirect) {
+    Out["indirect"] = true;
+  }
+  if (Hint.Occurrence != 0) {
+    Out["occurrence"] = static_cast<int64_t>(Hint.Occurrence);
+  }
+  if (Hint.VarArgIntArgs) {
+    Out["vararg_int_args"] = static_cast<int64_t>(*Hint.VarArgIntArgs);
+  }
+  if (Hint.VarArgFloatArgs) {
+    Out["vararg_float_args"] = static_cast<int64_t>(*Hint.VarArgFloatArgs);
+  }
+  if (Hint.Params) {
+    Out["params"] = registerSlotsToJson(*Hint.Params);
+  }
+  if (Hint.Returns) {
+    Out["returns"] = registerSlotsToJson(*Hint.Returns);
+  }
+  if (Hint.NoReturn) {
+    Out["noreturn"] = *Hint.NoReturn;
+  }
+  return Out;
+}
+
 } // namespace
 
 Object nativeStageOptionsToJson(const NativeStageConfig &Stage) {
@@ -1017,6 +1433,7 @@ Object nativeStageOptionsToJson(const NativeStageConfig &Stage) {
     const NativeRegisterDemandConfig &Demand = Stage.RegisterDemand;
     Options["print_summary"] = Demand.PrintSummary;
     Options["sound"] = Demand.Sound;
+    Options["external_prototypes"] = Demand.ExternalPrototypes;
     Array Registers;
     for (const std::string &Register : Demand.IgnoredRegisters) {
       Registers.push_back(Register);
@@ -1207,6 +1624,20 @@ void printNativeConfig(const NativeConfig &Config, llvm::raw_ostream &OS) {
       });
       J.attributeEnd();
     }
+    if (Config.InlineExternalPrototypes) {
+      J.attribute("external_prototypes",
+                  Value(externalPrototypeMapToJson(
+                      *Config.InlineExternalPrototypes)));
+    }
+    if (!Config.Callsites.empty()) {
+      J.attributeBegin("callsites");
+      J.array([&] {
+        for (const NativeCallsiteHint &Hint : Config.Callsites) {
+          J.value(Value(callsiteHintToJson(Hint)));
+        }
+      });
+      J.attributeEnd();
+    }
   });
   OS << "\n";
 }
@@ -1335,14 +1766,42 @@ llvm::json::Object nativeConfigManifest(const NativeConfig &Config) {
     Manifest["config"] = Config.SourcePath;
   }
   llvm::json::Array Files;
+  std::set<std::string> SeenExternalPrototypes;
+  auto addExternalPrototypeFile = [&](const std::string &Path,
+                                      const std::string &Sha256) {
+    if (Path.empty() || !SeenExternalPrototypes.insert(Path).second) {
+      return;
+    }
+    llvm::json::Object File;
+    File["role"] = "external_prototypes";
+    File["path"] = Path;
+    File["sha256"] = Sha256;
+    Files.push_back(std::move(File));
+  };
   for (const NativeStageConfig &Stage : Config.Pipeline) {
-    if (Stage.Kind == NativeStageKind::RegisterElimination &&
-        !Stage.RegisterElimination.ResolvedExternalPrototypes.empty()) {
-      llvm::json::Object File;
-      File["role"] = "external_prototypes";
-      File["path"] = Stage.RegisterElimination.ResolvedExternalPrototypes;
-      File["sha256"] = Stage.RegisterElimination.ExternalPrototypesSha256;
-      Files.push_back(std::move(File));
+    switch (Stage.Kind) {
+    case NativeStageKind::LocalRegisterSSA:
+      addExternalPrototypeFile(
+          Stage.LocalRegisterSSA.ResolvedExternalPrototypes,
+          Stage.LocalRegisterSSA.ExternalPrototypesSha256);
+      break;
+    case NativeStageKind::RegisterDemandAnalysis:
+      addExternalPrototypeFile(
+          Stage.RegisterDemand.ResolvedExternalPrototypes,
+          Stage.RegisterDemand.ExternalPrototypesSha256);
+      break;
+    case NativeStageKind::RegisterInterfaceRewrite:
+      addExternalPrototypeFile(
+          Stage.RegisterInterfaceRewrite.ResolvedExternalPrototypes,
+          Stage.RegisterInterfaceRewrite.ExternalPrototypesSha256);
+      break;
+    case NativeStageKind::RegisterElimination:
+      addExternalPrototypeFile(
+          Stage.RegisterElimination.ResolvedExternalPrototypes,
+          Stage.RegisterElimination.ExternalPrototypesSha256);
+      break;
+    default:
+      break;
     }
     if (Stage.Kind == NativeStageKind::IROverride) {
       llvm::json::Object File;
@@ -1374,18 +1833,43 @@ void attachNativeConfigMetadata(llvm::Module &Module,
       llvm::MDString::get(Context, Config.SourcePath),
   };
   Node->addOperand(llvm::MDNode::get(Context, Header));
+  std::set<std::string> SeenExternalPrototypes;
+  auto addExternalPrototypeNode = [&](const std::string &Path,
+                                      const std::string &Sha256) {
+    if (Path.empty() || !SeenExternalPrototypes.insert(Path).second) {
+      return;
+    }
+    llvm::Metadata *Fields[] = {
+        llvm::MDString::get(Context, "file"),
+        llvm::MDString::get(Context, "external_prototypes"),
+        llvm::MDString::get(Context, Path),
+        llvm::MDString::get(Context, Sha256),
+    };
+    Node->addOperand(llvm::MDNode::get(Context, Fields));
+  };
   for (const NativeStageConfig &Stage : Config.Pipeline) {
-    if (Stage.Kind == NativeStageKind::RegisterElimination &&
-        !Stage.RegisterElimination.ResolvedExternalPrototypes.empty()) {
-      llvm::Metadata *Fields[] = {
-          llvm::MDString::get(Context, "file"),
-          llvm::MDString::get(Context, "external_prototypes"),
-          llvm::MDString::get(
-              Context, Stage.RegisterElimination.ResolvedExternalPrototypes),
-          llvm::MDString::get(
-              Context, Stage.RegisterElimination.ExternalPrototypesSha256),
-      };
-      Node->addOperand(llvm::MDNode::get(Context, Fields));
+    switch (Stage.Kind) {
+    case NativeStageKind::LocalRegisterSSA:
+      addExternalPrototypeNode(
+          Stage.LocalRegisterSSA.ResolvedExternalPrototypes,
+          Stage.LocalRegisterSSA.ExternalPrototypesSha256);
+      break;
+    case NativeStageKind::RegisterDemandAnalysis:
+      addExternalPrototypeNode(Stage.RegisterDemand.ResolvedExternalPrototypes,
+                               Stage.RegisterDemand.ExternalPrototypesSha256);
+      break;
+    case NativeStageKind::RegisterInterfaceRewrite:
+      addExternalPrototypeNode(
+          Stage.RegisterInterfaceRewrite.ResolvedExternalPrototypes,
+          Stage.RegisterInterfaceRewrite.ExternalPrototypesSha256);
+      break;
+    case NativeStageKind::RegisterElimination:
+      addExternalPrototypeNode(
+          Stage.RegisterElimination.ResolvedExternalPrototypes,
+          Stage.RegisterElimination.ExternalPrototypesSha256);
+      break;
+    default:
+      break;
     }
     if (Stage.Kind == NativeStageKind::IROverride) {
       llvm::Metadata *Fields[] = {

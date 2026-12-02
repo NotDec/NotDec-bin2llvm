@@ -33,6 +33,10 @@ struct NativePipelineContext {
   std::set<std::string> ForcedInternalAbiFunctions;
   // 由 Config.Functions 里 signature 声明解析出的按函数钉死的输入/输出寄存器。
   std::map<std::string, NativeSignaturePin> PinnedSignatures;
+  // 来自 --config 顶层 / --semantic-hints 的内联外部原型（阶段 8b 消费）。
+  NativeExternalPrototypeMap ExternalPrototypes;
+  // 逐调用点语义覆盖（阶段 8b 消费）。
+  std::vector<NativeCallsiteHint> CallsiteHints;
   // 非空时在每个 stage 前后写 <NN>-<name>-{before,after}.ll。
   std::string DumpStagesDir;
   // 快照用 LLVM bitcode（.bc）写：解析比 .ll 快一个数量级，供"改原型后从

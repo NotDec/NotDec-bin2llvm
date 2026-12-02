@@ -1,5 +1,7 @@
 #include "notdec-bin2llvm/core/NativePipelineSpec.h"
 
+#include "llvm/IR/LLVMContext.h"
+#include "llvm/IR/Module.h"
 #include "llvm/Support/raw_ostream.h"
 
 #include <cstdlib>
@@ -170,6 +172,331 @@ bool testSelectorRequiresAddressFormat(const std::string &Dir) {
                 "bad address string is rejected");
 }
 
+bool parsePrototypeObject(const std::string &Text,
+                          NativeExternalPrototypeMap &Prototypes,
+                          std::string &Error) {
+  auto Parsed = llvm::json::parse(Text);
+  if (!Parsed) {
+    Error = llvm::toString(Parsed.takeError());
+    return false;
+  }
+  const llvm::json::Object *Object = Parsed->getAsObject();
+  if (Object == nullptr) {
+    Error = "expected object";
+    return false;
+  }
+  return parseNativeExternalPrototypesObject(*Object, Prototypes, Error);
+}
+
+bool testExternalPrototypeFields() {
+  bool Ok = true;
+  std::string Error;
+  NativeExternalPrototypeMap Prototypes;
+  Ok &= expect(
+      parsePrototypeObject(
+          R"({"foo": {"fixed_args": 2, "calling_convention": "sysv",
+                      "param_slots": [{"register": "RDI", "width": 64},
+                                      "RSI"],
+                      "returns": [{"register": "RAX", "width": 64}]}})",
+          Prototypes, Error),
+      "calling_convention/param_slots parse: " + Error);
+  if (!Prototypes.empty()) {
+    const NativeExternalPrototype &Foo = Prototypes.at("foo");
+    Ok &= expect(Foo.CallingConvention == "sysv",
+                 "calling_convention is stored");
+    Ok &= expect(Foo.ParamSlots.size() == 2,
+                 "param_slots count is parsed");
+    if (Foo.ParamSlots.size() == 2) {
+      Ok &= expect(Foo.ParamSlots[0].Register == "RDI" &&
+                       Foo.ParamSlots[0].Width == 64,
+                   "param slot object is parsed");
+      Ok &= expect(Foo.ParamSlots[1].Register == "RSI" &&
+                       Foo.ParamSlots[1].Width == 0,
+                   "param slot string alias is parsed");
+    }
+    Ok &= expect(Foo.ReturnSlots.size() == 1,
+                 "return_slots still parse");
+  } else {
+    Ok = false;
+  }
+
+  for (const char *Convention :
+       {"sysv", "cdecl", "stdcall", "fastcall", "win64", ""}) {
+    NativeExternalPrototypeMap Accepted;
+    Error.clear();
+    std::string Text = "{\"f\": {\"calling_convention\": \"" +
+                       std::string(Convention) + "\"}}";
+    Ok &= expect(parsePrototypeObject(Text, Accepted, Error),
+                 std::string("calling_convention accepts ") + Convention +
+                     " (got: " + Error + ")");
+  }
+
+  NativeExternalPrototypeMap Rejected;
+  Error.clear();
+  bool Parsed = parsePrototypeObject(
+      R"({"f": {"calling_convention": "pascal"}})", Rejected, Error);
+  Ok &= expect(!Parsed && contains(Error, "calling_convention"),
+               "unknown calling_convention is rejected (got: " + Error + ")");
+  return Ok;
+}
+
+bool testThreeStageExternalPrototypePaths(const std::string &Dir) {
+  bool Ok = true;
+  writeFile(Dir + "/local-protos.json",
+            "{\"local\": {\"fixed_args\": 1, \"noreturn\": true}}\n");
+  writeFile(Dir + "/demand-protos.json",
+            "{\"demand\": {\"fixed_args\": 2}}\n");
+  writeFile(Dir + "/rewrite-protos.json",
+            "{\"rewrite\": {\"fixed_args\": 3}}\n");
+  std::string Path = Dir + "/three-stages.json";
+  std::string Text = R"({
+    "schema_version": 1,
+    "pipeline": [
+      {"stage": "local-register-ssa", "options": {
+        "external_prototypes": "local-protos.json"}},
+      {"stage": "register-demand-analysis", "options": {
+        "external_prototypes": "demand-protos.json"}},
+      {"stage": "register-interface-rewrite", "options": {
+        "external_prototypes": "rewrite-protos.json"}}
+    ]
+  })";
+  std::string Error;
+  auto Config = parseText(Text, Path, Error);
+  if (!expect(Config.has_value(), "three-stage paths parse: " + Error)) {
+    return false;
+  }
+  const std::string ExpectedLocal =
+      (std::filesystem::path(Dir) / "local-protos.json").string();
+  const std::string ExpectedDemand =
+      (std::filesystem::path(Dir) / "demand-protos.json").string();
+  const std::string ExpectedRewrite =
+      (std::filesystem::path(Dir) / "rewrite-protos.json").string();
+  const NativeLocalRegisterSSAConfig &Local =
+      Config->Pipeline[0].LocalRegisterSSA;
+  const NativeRegisterDemandConfig &Demand =
+      Config->Pipeline[1].RegisterDemand;
+  const NativeRegisterInterfaceRewriteConfig &Rewrite =
+      Config->Pipeline[2].RegisterInterfaceRewrite;
+  Ok &= expect(Local.ResolvedExternalPrototypes == ExpectedLocal,
+               "local-register-ssa path resolves next to the config");
+  Ok &= expect(Demand.ResolvedExternalPrototypes == ExpectedDemand,
+               "register-demand-analysis path resolves next to the config");
+  Ok &= expect(Rewrite.ResolvedExternalPrototypes == ExpectedRewrite,
+               "register-interface-rewrite path resolves next to the config");
+  Ok &= expect(!Local.ExternalPrototypesSha256.empty() &&
+                   !Demand.ExternalPrototypesSha256.empty() &&
+                   !Rewrite.ExternalPrototypesSha256.empty(),
+               "all three stages record the external prototype sha256");
+
+  llvm::json::Object Manifest = nativeConfigManifest(*Config);
+  const llvm::json::Array *Files = Manifest.getArray("files");
+  Ok &= expect(Files != nullptr && Files->size() == 3,
+               "manifest records all three external prototype files");
+  if (Files != nullptr && Files->size() == 3) {
+    auto checkFile = [&](size_t Index, const std::string &ExpectedPath,
+                         const std::string &ExpectedSha) {
+      const llvm::json::Object *File = (*Files)[Index].getAsObject();
+      if (File == nullptr) {
+        return expect(false, "manifest file entry is an object");
+      }
+      std::optional<llvm::StringRef> Role = File->getString("role");
+      std::optional<llvm::StringRef> FilePath = File->getString("path");
+      std::optional<llvm::StringRef> Sha = File->getString("sha256");
+      return expect(Role && *Role == "external_prototypes",
+                    "manifest role is external_prototypes") &&
+             expect(FilePath && *FilePath == ExpectedPath,
+                    "manifest records the resolved path") &&
+             expect(Sha && *Sha == ExpectedSha,
+                    "manifest records the stage sha256");
+    };
+    Ok &= checkFile(0, ExpectedLocal, Local.ExternalPrototypesSha256);
+    Ok &= checkFile(1, ExpectedDemand, Demand.ExternalPrototypesSha256);
+    Ok &= checkFile(2, ExpectedRewrite, Rewrite.ExternalPrototypesSha256);
+  }
+
+  llvm::LLVMContext Context;
+  llvm::Module Module("config-metadata", Context);
+  attachNativeConfigMetadata(Module, *Config);
+  llvm::NamedMDNode *Node = Module.getNamedMetadata("notdec.config");
+  Ok &= expect(Node != nullptr, "!notdec.config metadata is attached");
+  if (Node != nullptr) {
+    Ok &= expect(Node->getNumOperands() == 4,
+                 "metadata records all three external prototype files");
+  }
+  return Ok;
+}
+
+bool testInlinePrototypesAndCallsites(const std::string &Dir) {
+  bool Ok = true;
+  std::string Path = Dir + "/inline.json";
+  std::string Error;
+  std::string Text = R"({
+    "schema_version": 1,
+    "pipeline": [],
+    "external_prototypes": {
+      "interr": {"fixed_args": 1, "noreturn": true,
+                 "max_return_registers": 0},
+      "weird": {"fixed_args": 1, "calling_convention": "win64",
+                "param_slots": [{"register": "RCX", "width": 64}],
+                "returns": [{"register": "RAX", "width": 64}]}
+    },
+    "functions": [
+      {"name": "FUN_1", "abi": "external",
+       "attributes": {"noreturn": false}}
+    ],
+    "callsites": [
+      {"caller": "FUN_2", "callee": "FUN_3", "block": "bb_2",
+       "occurrence": 1, "vararg_int_args": 0, "vararg_float_args": 2},
+      {"caller": "FUN_4", "block": "bb_4", "indirect": true,
+       "params": [{"register": "RDI", "width": 64}],
+       "returns": [], "noreturn": false}
+    ]
+  })";
+  auto Config = parseText(Text, Path, Error);
+  if (!expect(Config.has_value(), "inline hints config parses: " + Error)) {
+    return false;
+  }
+  Ok &= expect(Config->InlineExternalPrototypes.has_value(),
+               "top-level external_prototypes is stored inline");
+  if (Config->InlineExternalPrototypes) {
+    const NativeExternalPrototypeMap &Prototypes =
+        *Config->InlineExternalPrototypes;
+    Ok &= expect(Prototypes.size() == 2, "inline prototype map is complete");
+    Ok &= expect(Prototypes.count("interr") == 1 &&
+                     Prototypes.at("interr").NoReturn,
+                 "inline noreturn prototype is parsed");
+    Ok &= expect(Prototypes.count("weird") == 1 &&
+                     Prototypes.at("weird").CallingConvention == "win64" &&
+                     Prototypes.at("weird").ParamSlots.size() == 1,
+                 "inline calling_convention/param_slots are parsed");
+  }
+  Ok &= expect(Config->Functions.size() == 1,
+               "functions[] entry is parsed");
+  if (!Config->Functions.empty()) {
+    Ok &= expect(Config->Functions[0].Select.Name == "FUN_1",
+                 "functions[].name is a shorthand for select.name");
+    Ok &= expect(Config->Functions[0].AbiConvention ==
+                     NativeFunctionConfig::Abi::External,
+                 "functions[].abi still parses with name shorthand");
+  }
+  Ok &= expect(Config->Callsites.size() == 2, "callsites[] is parsed");
+  if (Config->Callsites.size() == 2) {
+    const NativeCallsiteHint &VarArg = Config->Callsites[0];
+    Ok &= expect(VarArg.Caller == "FUN_2" && VarArg.Callee == "FUN_3" &&
+                     VarArg.Block == "bb_2" && VarArg.Occurrence == 1,
+                 "vararg callsite identity is parsed");
+    Ok &= expect(VarArg.VarArgIntArgs.has_value() &&
+                     *VarArg.VarArgIntArgs == 0 &&
+                     VarArg.VarArgFloatArgs.has_value() &&
+                     *VarArg.VarArgFloatArgs == 2,
+                 "vararg_int_args/vararg_float_args are parsed");
+    const NativeCallsiteHint &Indirect = Config->Callsites[1];
+    Ok &= expect(Indirect.Indirect && Indirect.Caller == "FUN_4",
+                 "indirect callsite flag is parsed");
+    Ok &= expect(Indirect.Params.has_value() &&
+                     Indirect.Params->size() == 1 &&
+                     (*Indirect.Params)[0].Register == "RDI",
+                 "indirect callsite params are parsed");
+    Ok &= expect(Indirect.Returns.has_value() && Indirect.Returns->empty(),
+                 "explicit empty returns array is preserved");
+    Ok &= expect(Indirect.NoReturn.has_value() && !*Indirect.NoReturn,
+                 "callsite noreturn=false is preserved");
+  }
+
+  std::string Printed = printConfig(*Config);
+  auto Reparsed = parseText(Printed, Path, Error);
+  Ok &= expect(Reparsed.has_value(),
+               "printed inline hints config re-parses: " + Error);
+  if (Reparsed) {
+    Ok &= expect(printConfig(*Reparsed) == Printed,
+                 "inline hints print/parse/print is stable");
+    Ok &= expect(Reparsed->Callsites.size() == 2,
+                 "callsites survive roundtrip");
+    Ok &= expect(Reparsed->InlineExternalPrototypes.has_value() &&
+                     Reparsed->InlineExternalPrototypes->size() == 2,
+                 "inline prototypes survive roundtrip");
+  }
+  return Ok;
+}
+
+bool testSemanticHintsMerge(const std::string &Dir) {
+  bool Ok = true;
+  writeFile(Dir + "/hint-protos.json",
+            "{\"qfree\": {\"fixed_args\": 1, "
+            "\"max_return_registers\": 0}}\n");
+  std::string HintsPath = Dir + "/hints.json";
+  writeFile(HintsPath, R"({
+    "external_prototypes": {
+      "interr": {"fixed_args": 1, "noreturn": true,
+                 "max_return_registers": 0}
+    },
+    "functions": [
+      {"name": "FUN_28e570",
+       "signature": {"params": [{"register": "RDI", "width": 64}],
+                     "returns": []}}
+    ],
+    "callsites": [
+      {"caller": "FUN_2ce490", "callee": "FUN_4f650",
+       "block": "bb_2ce4c8", "occurrence": 0,
+       "vararg_int_args": 0, "vararg_float_args": 0}
+    ]
+  })");
+  std::string ConfigPath = Dir + "/base-with-inline.json";
+  std::string Error;
+  auto Config = parseText(
+      R"({"schema_version": 1, "pipeline": [],
+          "external_prototypes": {"existing": {"fixed_args": 0}}})",
+      ConfigPath, Error);
+  if (!expect(Config.has_value(), "base config parses: " + Error)) {
+    return false;
+  }
+  if (!expect(loadNativeSemanticHintsIntoConfig(HintsPath, *Config, Error),
+              "semantic hints load: " + Error)) {
+    return false;
+  }
+  Ok &= expect(Config->InlineExternalPrototypes.has_value() &&
+                   Config->InlineExternalPrototypes->size() == 2,
+               "hint prototypes merge with existing inline prototypes");
+  if (Config->InlineExternalPrototypes) {
+    Ok &= expect(Config->InlineExternalPrototypes->count("existing") == 1,
+                 "existing inline prototype survives merge");
+    Ok &= expect(Config->InlineExternalPrototypes->count("interr") == 1 &&
+                     Config->InlineExternalPrototypes->at("interr").NoReturn,
+                 "hint noreturn prototype is merged");
+  }
+  Ok &= expect(Config->Functions.size() == 1,
+               "hint functions are merged");
+  if (!Config->Functions.empty()) {
+    Ok &= expect(Config->Functions[0].Select.Name == "FUN_28e570",
+                 "hint function name shorthand is merged");
+    Ok &= expect(Config->Functions[0].Signature.has_value(),
+                 "hint function signature is merged");
+  }
+  Ok &= expect(Config->Callsites.size() == 1,
+               "hint callsites are merged");
+  if (!Config->Callsites.empty()) {
+    Ok &= expect(Config->Callsites[0].Caller == "FUN_2ce490" &&
+                     Config->Callsites[0].Callee == "FUN_4f650" &&
+                     Config->Callsites[0].VarArgIntArgs.has_value() &&
+                     *Config->Callsites[0].VarArgIntArgs == 0,
+                 "hint vararg callsite fields are merged");
+  }
+
+  std::string PathHints = Dir + "/hints-path.json";
+  writeFile(PathHints,
+            R"({"external_prototypes": "hint-protos.json"})");
+  NativeConfig PathConfig;
+  Error.clear();
+  if (!expect(loadNativeSemanticHintsIntoConfig(PathHints, PathConfig, Error),
+              "path-form external_prototypes loads: " + Error)) {
+    return false;
+  }
+  Ok &= expect(PathConfig.InlineExternalPrototypes.has_value() &&
+                   PathConfig.InlineExternalPrototypes->count("qfree") == 1,
+               "external_prototypes string path is read and merged");
+  return Ok;
+}
+
 } // namespace
 
 int main() {
@@ -179,6 +506,10 @@ int main() {
   Ok &= testErrors(Dir);
   Ok &= testPaths(Dir);
   Ok &= testSelectorRequiresAddressFormat(Dir);
+  Ok &= testExternalPrototypeFields();
+  Ok &= testThreeStageExternalPrototypePaths(Dir);
+  Ok &= testInlinePrototypesAndCallsites(Dir);
+  Ok &= testSemanticHintsMerge(Dir);
   std::filesystem::remove_all(Dir);
   if (!Ok) {
     return EXIT_FAILURE;

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "llvm/ADT/StringRef.h"
+#include "llvm/Support/JSON.h"
 
 #include <map>
 #include <optional>
@@ -20,6 +21,22 @@ struct NativeRegisterSlotSpec {
 struct NativeSignaturePin {
   std::vector<NativeRegisterSlotSpec> Params;
   std::vector<NativeRegisterSlotSpec> Returns;
+};
+
+// 单个调用点的语义覆盖（配置/语义提示文件的 `callsites[]`）。这些信息静态
+// 无法从二进制恢复：变参调用点的精确实参个数、间接调用点的寄存器接口、
+// 单个调用点的 noreturn 等。
+struct NativeCallsiteHint {
+  std::string Caller;
+  std::string Callee;
+  std::string Block;
+  bool Indirect = false;
+  unsigned Occurrence = 0;
+  std::optional<unsigned> VarArgIntArgs;
+  std::optional<unsigned> VarArgFloatArgs;
+  std::optional<std::vector<NativeRegisterSlotSpec>> Params;
+  std::optional<std::vector<NativeRegisterSlotSpec>> Returns;
+  std::optional<bool> NoReturn;
 };
 
 // External library prototypes used by native register SSA.  These are not
@@ -56,6 +73,11 @@ struct NativeExternalPrototype {
   // 显式声明这个 callee 在哪些寄存器、多少位里返回值。非空时优先于
   // TypedReturn / MaxReturnRegisters（一个 callee 可以同时在多个寄存器里返回）。
   std::vector<NativeRegisterSlotSpec> ReturnSlots;
+  // 可选调用约定。空串表示沿用模块/ABI 默认；接受
+  // ""/"sysv"/"cdecl"/"stdcall"/"fastcall"/"win64"，其它值解析报错。
+  std::string CallingConvention;
+  // 可选的非标准寄存器传参槽（与 `returns` 同形）。为空时按 ABI 推断。
+  std::vector<NativeRegisterSlotSpec> ParamSlots;
 };
 
 using NativeExternalPrototypeMap =
@@ -70,5 +92,12 @@ lookupNativeExternalPrototype(const NativeExternalPrototypeMap &prototypes,
 std::optional<NativeExternalPrototypeMap>
 loadNativeExternalPrototypesJson(llvm::StringRef path,
                                  std::string &errorMessage);
+
+// 解析内联的外部原型映射（JSON object 的 key 是符号名，value 是原型对象），
+// 结果合并进 prototypes（同名条目覆盖）。失败时 errorMessage 带符号名前缀。
+bool parseNativeExternalPrototypesObject(
+    const llvm::json::Object &object,
+    NativeExternalPrototypeMap &prototypes,
+    std::string &errorMessage);
 
 } // namespace notdec::bin2llvm
