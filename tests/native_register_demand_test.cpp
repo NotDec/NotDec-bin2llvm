@@ -43,6 +43,104 @@ bool maskEquals(const llvm::APInt &mask, unsigned width, uint64_t expected) {
   return false;
 }
 
+// 汇总某函数里针对 global 的所有 call_in range 覆盖（寄存器坐标）。
+llvm::APInt callInCoverage(llvm::Function &function,
+                           llvm::GlobalVariable *global) {
+  unsigned width = global->getValueType()->getScalarSizeInBits();
+  llvm::APInt covered(width, 0);
+  for (llvm::Instruction &inst : llvm::instructions(function)) {
+    auto *call = llvm::dyn_cast<llvm::CallInst>(&inst);
+    if (call == nullptr) {
+      continue;
+    }
+    std::optional<notdec::bin2llvm::NativeRegisterBoundaryInfo> info =
+        notdec::bin2llvm::parseNativeRegisterBoundary(*call);
+    if (!info ||
+        info->Kind !=
+            notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn ||
+        info->Global != global) {
+      continue;
+    }
+    covered |= llvm::APInt::getLowBitsSet(width, info->BitWidth)
+                   .shl(info->BitOffset)
+                   .zextOrTrunc(width);
+  }
+  return covered;
+}
+
+const notdec::bin2llvm::NativeRegisterDemandShapeFacts *
+functionShape(const notdec::bin2llvm::NativeRegisterDemandSummary &summary,
+              llvm::StringRef name) {
+  for (const auto &shape : summary.Shapes) {
+    if (shape.FunctionName == name) {
+      return &shape;
+    }
+  }
+  return nullptr;
+}
+
+std::string maskHex(const llvm::APInt &mask) {
+  if (mask.getBitWidth() == 0 || mask.isZero()) {
+    return "0x0";
+  }
+  llvm::SmallVector<char, 32> text;
+  mask.toStringUnsigned(text, 16);
+  return "0x" + std::string(text.begin(), text.end());
+}
+
+// 覆盖局部 SSA 写出的 !notdec.register.summary 里某个寄存器的 Phase 1
+// 结构效应掩码，用来精确构造"原始入口读为零/只有低位"的场景。
+void overrideRegisterSummaryMasks(llvm::Function &function,
+                                  llvm::StringRef unitName,
+                                  const llvm::APInt &mayUseEntryMask,
+                                  const llvm::APInt &mayBeEntryMask,
+                                  const llvm::APInt &mayBeDefinedMask) {
+  llvm::LLVMContext &context = function.getContext();
+  std::vector<llvm::Metadata *> units;
+  if (llvm::MDNode *summary =
+          function.getMetadata("notdec.register.summary")) {
+    for (const llvm::MDOperand &operand : summary->operands()) {
+      auto *node = llvm::dyn_cast_or_null<llvm::MDNode>(operand.get());
+      if (node == nullptr) {
+        continue;
+      }
+      llvm::StringRef name;
+      for (const llvm::MDOperand &field : node->operands()) {
+        auto *text = llvm::dyn_cast_or_null<llvm::MDString>(field.get());
+        if (text != nullptr && text->getString().starts_with("name=")) {
+          name = text->getString().drop_front(5);
+          break;
+        }
+      }
+      if (name != unitName) {
+        units.push_back(node);
+      }
+    }
+  }
+  auto booleanField = [](llvm::StringRef name, const llvm::APInt &mask) {
+    return (name + (mask.isZero() ? "=false" : "=true")).str();
+  };
+  llvm::Metadata *fields[] = {
+      llvm::MDString::get(context, "name=" + unitName.str()),
+      llvm::MDString::get(context,
+                          booleanField("may_use_entry", mayUseEntryMask)),
+      llvm::MDString::get(
+          context, "may_use_entry_mask=" + maskHex(mayUseEntryMask)),
+      llvm::MDString::get(context,
+                          booleanField("may_be_entry", mayBeEntryMask)),
+      llvm::MDString::get(
+          context, "may_be_entry_mask=" + maskHex(mayBeEntryMask)),
+      llvm::MDString::get(context,
+                          booleanField("may_be_defined", mayBeDefinedMask)),
+      llvm::MDString::get(
+          context, "may_be_defined_mask=" + maskHex(mayBeDefinedMask)),
+      llvm::MDString::get(context, "live_out=false"),
+  };
+  units.push_back(llvm::MDNode::get(context, fields));
+  function.setMetadata("notdec.register.summary",
+                       llvm::MDNode::get(context, units));
+}
+
 // 跨函数：callee 入口读 RDI（有 sink）⇒ EntryDemanded；caller 用本地常量传参
 // ⇒ caller 自己不需要 RDI 入口；caller 用 callee 的 RAX 返回值 ⇒ callee LiveOut。
 bool testCrossFunctionDemand() {
@@ -133,6 +231,183 @@ bool testCrossFunctionDemand() {
                    calleeShape->Returns == 1,
                "callee demand shape is not (RDI) -> RAX");
   return ok && verifyOk(module, "module failed verifier after cross function demand");
+}
+
+// 返回槽单向扩展的拒绝路径：callee 从未读过入口 RAX（分支 A 不写、分支 B
+// 写），调用者只观察返回值。Phase 1 因此不会为 RAX 建 call_in；Phase 2 也
+// 不能通过 ReturnEntryMask 单边把 RAX 塞进 EntryDemanded，否则会凭空造出
+// %RAX.arg 并污染所有调用点。
+bool testReturnEntryDoesNotFabricateParamWithoutEntryUseOrCallIn() {
+  llvm::LLVMContext context;
+  llvm::Module module("demand-return-entry-unclosed", context);
+  attachTestAbi(module);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  auto *condition = new llvm::GlobalVariable(
+      module, llvm::Type::getInt1Ty(context), false,
+      llvm::GlobalValue::ExternalLinkage, nullptr, "callee_condition");
+
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *callee = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "entryless_callee",
+      module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", callee);
+  llvm::BasicBlock *written =
+      llvm::BasicBlock::Create(context, "written", callee);
+  llvm::BasicBlock *merge =
+      llvm::BasicBlock::Create(context, "merge", callee);
+  llvm::IRBuilder<> entryBuilder(entry);
+  llvm::Value *take = entryBuilder.CreateLoad(
+      llvm::Type::getInt1Ty(context), condition, "take");
+  entryBuilder.CreateCondBr(take, written, merge);
+  llvm::IRBuilder<> writtenBuilder(written);
+  storeRegister(writtenBuilder, rax, llvm::ConstantInt::get(i64, 7), "RAX");
+  writtenBuilder.CreateBr(merge);
+  llvm::IRBuilder<> mergeBuilder(merge);
+  mergeBuilder.CreateRetVoid();
+
+  auto *callerType = llvm::FunctionType::get(i64, {}, false);
+  llvm::Function *caller = llvm::Function::Create(
+      callerType, llvm::GlobalValue::InternalLinkage, "entryless_root",
+      module);
+  llvm::IRBuilder<> callerBuilder(
+      llvm::BasicBlock::Create(context, "entry", caller));
+  callerBuilder.CreateCall(callee);
+  llvm::Value *returned = loadRegister(callerBuilder, rax, "RAX", "returned");
+  callerBuilder.CreateRet(returned);
+
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+  // 精确构造 FUN_64800 类事实：体内从未读 RAX，但可能定义它、且返回槽里
+  // 未写路径的入口值仍可能到达出口。
+  overrideRegisterSummaryMasks(
+      *module.getFunction("entryless_callee"), "RAX", llvm::APInt(64, 0),
+      llvm::APInt::getAllOnes(64), llvm::APInt::getAllOnes(64));
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+
+  bool ok = true;
+  ok &= expect(callInCoverage(*caller, rax).isZero(),
+               "test setup: entryless callee unexpectedly got call_in(@RAX)");
+  const auto *calleeFacts = functionFacts(summary, "entryless_callee");
+  ok &= expect(calleeFacts != nullptr, "entryless callee facts missing");
+  if (calleeFacts != nullptr) {
+    const auto *raxFacts = registerFacts(*calleeFacts, "RAX");
+    ok &= expect(raxFacts != nullptr, "entryless callee RAX facts missing");
+    ok &= expect(raxFacts != nullptr && !raxFacts->LiveOut.isZero(),
+                 "caller-observed return no longer marks callee RAX live-out");
+    ok &= expect(raxFacts != nullptr &&
+                     maskEquals(raxFacts->EntryDemanded, 64, 0),
+                 "ReturnEntry fabricated an entry parameter without call_in");
+  }
+  ok &= expect(summary.MissingEntryChannelBits == 0,
+               "unclosed ReturnEntry reported a missing call_in channel");
+  const auto *calleeShape = functionShape(summary, "entryless_callee");
+  ok &= expect(calleeShape != nullptr, "entryless callee shape missing");
+  ok &= expect(calleeShape != nullptr &&
+                   calleeShape->ParamWidths.count("RAX") == 0,
+               "entryless callee shape contains a fabricated RAX parameter");
+  return ok &&
+         verifyOk(module, "module failed verifier after unclosed ReturnEntry");
+}
+
+// 返回槽单向扩展的闭合路径：callee 入口读 RAX 低 32 位（原始
+// MayUseEntryMask 非零），高位只作为返回透传；调用点有完整的 call_in(@RAX)
+// range。此时 ReturnEntry 位可以闭合进 EntryDemanded 并成为入口形参。
+bool testReturnEntryExtendsParamWhenCallInChannelExists() {
+  llvm::LLVMContext context;
+  llvm::Module module("demand-return-entry-closed", context);
+  attachTestAbi(module);
+  llvm::Type *i32 = llvm::Type::getInt32Ty(context);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  auto *sink = new llvm::GlobalVariable(
+      module, i32, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "entryless_sink");
+  auto *condition = new llvm::GlobalVariable(
+      module, llvm::Type::getInt1Ty(context), false,
+      llvm::GlobalValue::ExternalLinkage, nullptr, "closed_condition");
+  llvm::Function *partialRead32 =
+      notdec::bin2llvm::getOrInsertNativeRegisterPartialRead(
+          module, rax->getType(), i32, 64, 32);
+
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *callee = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "closed_callee", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", callee);
+  llvm::BasicBlock *written =
+      llvm::BasicBlock::Create(context, "written", callee);
+  llvm::BasicBlock *merge =
+      llvm::BasicBlock::Create(context, "merge", callee);
+  llvm::IRBuilder<> entryBuilder(entry);
+  llvm::Value *low = entryBuilder.CreateCall(
+      partialRead32, {rax, llvm::ConstantInt::get(i64, 0)}, "entry.eax");
+  entryBuilder.CreateStore(low, sink);
+  llvm::Value *take = entryBuilder.CreateLoad(
+      llvm::Type::getInt1Ty(context), condition, "take");
+  entryBuilder.CreateCondBr(take, written, merge);
+  llvm::IRBuilder<> writtenBuilder(written);
+  storeRegister(writtenBuilder, rax, llvm::ConstantInt::get(i64, 0x12345000),
+                "RAX");
+  writtenBuilder.CreateBr(merge);
+  llvm::IRBuilder<> mergeBuilder(merge);
+  mergeBuilder.CreateRetVoid();
+
+  auto *callerType = llvm::FunctionType::get(i64, {}, false);
+  llvm::Function *caller = llvm::Function::Create(
+      callerType, llvm::GlobalValue::InternalLinkage, "closed_root", module);
+  llvm::IRBuilder<> callerBuilder(
+      llvm::BasicBlock::Create(context, "entry", caller));
+  callerBuilder.CreateCall(callee);
+  llvm::Value *returned = loadRegister(callerBuilder, rax, "RAX", "returned");
+  callerBuilder.CreateRet(returned);
+
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+  // 原始入口读只有低 32 位；高 32 位只能通过 ReturnEntry + 完整 call_in
+  // 通道闭合（调用点的 call_in range 覆盖整个 64 位）。
+  overrideRegisterSummaryMasks(
+      *module.getFunction("closed_callee"), "RAX",
+      llvm::APInt(64, 0xffffffffULL), llvm::APInt::getAllOnes(64),
+      llvm::APInt::getAllOnes(64));
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+
+  bool ok = true;
+  ok &= expect(callInCoverage(*caller, rax).isAllOnes(),
+               "test setup: caller lacks a complete call_in(@RAX) channel");
+  const auto *calleeFacts = functionFacts(summary, "closed_callee");
+  ok &= expect(calleeFacts != nullptr, "closed callee facts missing");
+  if (calleeFacts != nullptr) {
+    const auto *raxFacts = registerFacts(*calleeFacts, "RAX");
+    ok &= expect(raxFacts != nullptr, "closed callee RAX facts missing");
+    ok &= expect(raxFacts != nullptr && !raxFacts->LiveOut.isZero(),
+                 "closed callee RAX live-out missing");
+    ok &= expect(raxFacts != nullptr &&
+                     maskEquals(raxFacts->EntryDemanded, 64, ~0ULL),
+                 "ReturnEntry bits were not closed into EntryDemanded");
+    ok &= expect(raxFacts != nullptr &&
+                     maskEquals(raxFacts->ReturnEntry, 64, ~0ULL),
+                 "closed ReturnEntry bits missing from demand facts");
+  }
+  ok &= expect(summary.MissingEntryChannelBits == 0,
+               "closed ReturnEntry still reported a missing call_in channel");
+  const auto *calleeShape = functionShape(summary, "closed_callee");
+  ok &= expect(calleeShape != nullptr, "closed callee shape missing");
+  ok &= expect(calleeShape != nullptr &&
+                   calleeShape->ParamWidths.count("RAX") != 0 &&
+                   calleeShape->ParamWidths.at("RAX") == 64,
+               "closed ReturnEntry bits did not become a RAX parameter");
+  return ok &&
+         verifyOk(module, "module failed verifier after closed ReturnEntry");
 }
 
 // Add/Sub/Mul 的低位进位会决定结果的高位：即使上层只观察
@@ -480,6 +755,8 @@ bool testPtrToIntDerivedFrameEscape() {
 int main() {
   bool ok = true;
   ok &= testCrossFunctionDemand();
+  ok &= testReturnEntryDoesNotFabricateParamWithoutEntryUseOrCallIn();
+  ok &= testReturnEntryExtendsParamWhenCallInChannelExists();
   ok &= testAddSubMulPropagatesCarryDemandedBits();
   ok &= testDeadEntryReadIsNotDemanded();
   ok &= testExternalCallBoundaryRead();

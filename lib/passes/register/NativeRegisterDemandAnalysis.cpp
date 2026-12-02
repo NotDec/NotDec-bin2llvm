@@ -1052,6 +1052,49 @@ private:
     return nullptr;
   }
 
+  // ReturnEntry 单边并入 EntryDemanded 前的边界闭合判据。callee 入口形参
+  // 要的位必须在每个内部调用点都有 call_in 通道答得出来；边界两侧不闭合的
+  // 位只能留在函数体内的寄存器读/返回槽，不能反向扩入口形参。
+  llvm::APInt closedReturnEntryBits(llvm::Function *function,
+                                    llvm::GlobalVariable *global,
+                                    const SummaryRegisterFact &fact,
+                                    const llvm::APInt &bits) {
+    unsigned width = Widths.at(global);
+    llvm::APInt wanted = normalize(bits, width);
+    // Phase 1 的原始结构效应入口读为零：emitLocalCallEvidence 从未给任何
+    // 调用点建过该寄存器的 call_in。典型是"一条分支写、一条分支不写"的
+    // 返回槽：体内从未读过入口值，返回透传位只是隐式的，不能造入口形参。
+    if (wanted.isZero() ||
+        normalize(fact.MayUseEntryMask, width).isZero()) {
+      return llvm::APInt(width, 0);
+    }
+    auto callersIt = Callers.find(function);
+    if (callersIt == Callers.end()) {
+      // 没有内部调用点（顶层/导出函数）：没有需要闭合的调用点侧。
+      return wanted;
+    }
+    for (llvm::CallBase *call : callersIt->second) {
+      llvm::APInt covered(width, 0);
+      auto insIt = CallIns.find(call);
+      if (insIt != CallIns.end()) {
+        for (auto &[range, node] : insIt->second) {
+          (void)node;
+          if (range.Global == global) {
+            covered |= rangeMask(width, range.BitOffset, range.BitWidth);
+          }
+        }
+      }
+      // 逐位收口：某个调用点答不出的位不单边强扩。原始入口读非零时，
+      // call_in range 可能比入口读更宽（低位被读、高位是 ReturnEntry），
+      // 只要该 range 在调用点存在覆盖，高位也可以经 ReturnEntry 闭合。
+      wanted &= covered;
+      if (wanted.isZero()) {
+        return wanted;
+      }
+    }
+    return wanted;
+  }
+
   llvm::APInt abiOutputMask(llvm::GlobalVariable *global) const {
     unsigned width = Widths.at(global);
     llvm::APInt mask(width, 0);
@@ -1117,32 +1160,41 @@ private:
     }
     // 返回槽里"可能还是入口值"的位要反向喂回入口（ReturnEntry 闭合）：
     // LiveOut ∩ MayBeEntry ∩ MayBeDefined 的增量就是需要形参承载的位。
+    // 但只允许并入边界两侧真正闭合的位：原始入口读为零（Phase 1 没有给
+    // 任何调用点建 call_in）时一位都不并入；原始入口读非零时，还要逐位
+    // 确认每个内部调用点都有 call_in 覆盖。
     if (const SummaryRegisterFact *fact = factFor(function, global)) {
       llvm::APInt canBeEntry =
           normalize(fact->MayBeEntryMask, width) &
           normalize(fact->MayBeDefinedMask, width);
-      llvm::APInt returnEntry = stored & canBeEntry;
+      llvm::APInt returnEntry = closedReturnEntryBits(
+          function, global, *fact, stored & canBeEntry);
       if (!returnEntry.isZero()) {
-        addEntryDemanded(function, global, returnEntry);
+        addEntryDemanded(function, global, returnEntry,
+                         /*closedReturnEntry=*/true);
       }
     }
   }
 
   void addEntryDemanded(llvm::Function *function, llvm::GlobalVariable *global,
-                        const llvm::APInt &bits) {
+                        const llvm::APInt &bits,
+                        bool closedReturnEntry = false) {
     unsigned width = Widths.at(global);
     llvm::APInt wanted = normalize(bits, width);
     if (wanted.isZero()) {
       return;
     }
-    // 入口被观察位的允许集合 = "入口值作为数据被读" ∪ "返回槽里可能还是入口
-    // 值的双向位"。
-    // - MayUseEntry 是前向 effect 分析在原 IR 上算出来的入口读集合，它把
-    //   callee-saved 的保存/恢复（存到栈槽再读回）识别成存储值、不算语义读；
-    //   局部 SSA 把保存写变回普通 store 后这些位会重新看起来像"被观察"，必须
-    //   过滤掉，否则接口里凭空多出 RBX/RBP/R12-R15 形参。
-    // - 但"一条分支写了 RAX、另一条没写"时，未写路径的入口值会经 exit phi
-    //   回流到入口：这些位 MayUseEntry=0 却必须由形参承载（ReturnEntry）。
+    // 入口被观察位有两类来源：
+    // - 普通入口读：由 Entry 边界节点/实际使用传播过来，只放行原始结构
+    //   效应 MayUseEntryMask 里确实被读过的位。MayUseEntry 是前向 effect
+    //   分析在原 IR 上算出来的入口读集合，它把 callee-saved 的保存/恢复
+    //   （存到栈槽再读回）识别成存储值、不算语义读；局部 SSA 把保存写变回
+    //   普通 store 后这些位会重新看起来像"被观察"，必须过滤掉，否则接口里
+    //   凭空多出 RBX/RBP/R12-R15 形参。
+    // - ReturnEntry 返回透传位：由 addLiveOut 按"原始入口读非零 + 每个内部
+    //   调用点都有 call_in 覆盖"逐位闭合后传入，closedReturnEntry=true。
+    //   这些位可以超出 MayUseEntryMask 的位级范围（低位被读、高位透传），
+    //   但必须已经通过边界两侧闭合验证。
     {
       llvm::APInt &observed = EntryObserved[function][global];
       if (observed.getBitWidth() != width) {
@@ -1151,13 +1203,13 @@ private:
       observed |= wanted;
     }
     const SummaryRegisterFact *fact = factFor(function, global);
-    if (fact != nullptr) {
+    if (fact != nullptr && !closedReturnEntry) {
+      // 普通入口读只放行原始结构效应里确实被读过的位。局部 SSA 会给返回槽
+      // 的"未写路径"造入口节点（%R.entry），这些位 MayUseEntryMask=0；
+      // 若拿 live & canBeEntry 兜底，就会把没有 call_in 通道的返回透传位
+      // 从 Entry 节点单边拉成形参。已经在 addLiveOut 里按调用点 call_in
+      // 覆盖闭合验证过的 ReturnEntry 位走 closedReturnEntry，不受此限。
       llvm::APInt allowed = normalize(fact->MayUseEntryMask, width);
-      llvm::APInt live = normalize(liveMask(function, global), width);
-      llvm::APInt canBeEntry =
-          normalize(fact->MayBeEntryMask, width) &
-          normalize(fact->MayBeDefinedMask, width);
-      allowed |= live & canBeEntry;
       wanted &= allowed;
       if (wanted.isZero()) {
         return;
@@ -1822,7 +1874,11 @@ synthesizeDemandFacts(
       reg.MayUseEntry = !entry.isZero();
       reg.LiveOutMask = live;
       reg.LiveOut = !live.isZero();
-      reg.ReturnEntryMask = live & mayEntry & defined;
+      // 只把真正已被入口形参闭合承载的 ReturnEntry 位交给签名侧：用
+      // EntryDemanded（已按原始入口读 + 调用点 call_in 覆盖闭合）与
+      // MayBeEntry/MayBeDefined 求交，不能再用 LiveOut，否则
+      // RegisterSignatureSlots 会把未闭合的 live 位重新并进 paramMask。
+      reg.ReturnEntryMask = entry & mayEntry & defined;
     }
   }
   return facts;
