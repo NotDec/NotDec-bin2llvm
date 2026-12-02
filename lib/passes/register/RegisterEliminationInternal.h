@@ -1467,6 +1467,13 @@ private:
   void pruneClobberDerivedCallEvidence();
 
   bool isInternalArgumentChannel(llvm::CallInst &node) const;
+  // 内部 vararg 调用点的固定形参通道：range 的位被 callee 的
+  // MayUseEntryMask 覆盖（至少部分覆盖）时，它属于固定形参而不是 `...` 尾巴。
+  // 固定通道即使值来自上一次调用返回值也必须保留；尾巴仍走 clobber 过滤。
+  bool isInternalFixedArgumentRange(llvm::Function *callee,
+                                    llvm::GlobalVariable *global,
+                                    uint64_t bitOffset,
+                                    uint32_t bitWidth) const;
   // 把每个块都前向 transfer 到终止符：读是 demand-driven 的，块尾的调用
   // （最后一次读之后）否则不会被访问，证据/边界链就会漏掉。
   void sweepLocalCallBoundaries();

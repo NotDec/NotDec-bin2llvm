@@ -908,9 +908,43 @@ private:
             bool calleeHasFacts =
                 callee != nullptr && !callee->isDeclaration() &&
                 Facts.count(callee) != 0;
+            // 内部 vararg 调用点：固定形参通道由 EntryDemanded 反向驱动；
+            // 但传给 `...` 尾巴的 call_in 不属于 callee 的入口固定形参，
+            // 必须作为初始观察值保留，否则 caller 为变参准备的计算链会被
+            // 误判为死值。判据用原始结构效应 RawMayUseEntryMask（未发生
+            // 位级裁剪）：range 的位不完全被覆盖就是尾巴。
+            bool internalVarArgTail = false;
+            if (calleeHasFacts && isNativeVarArgFunction(*callee)) {
+              unsigned width = 0;
+              auto unitIt = Units.find(boundary->Global);
+              if (unitIt != Units.end()) {
+                auto widthIt = Widths.find(unitIt->second.Global);
+                if (widthIt != Widths.end()) {
+                  width = widthIt->second;
+                }
+              }
+              llvm::APInt covered;
+              auto fnIt = Facts.find(callee);
+              if (fnIt != Facts.end()) {
+                auto regIt =
+                    fnIt->second.Registers.find(unitNameForGlobal(
+                        boundary->Global));
+                if (regIt != fnIt->second.Registers.end()) {
+                  const llvm::APInt &raw =
+                      regIt->second.RawMayUseEntryMask.getBitWidth() != 0
+                          ? regIt->second.RawMayUseEntryMask
+                          : regIt->second.MayUseEntryMask;
+                  covered = normalize(raw, width);
+                }
+              }
+              llvm::APInt range =
+                  rangeMask(width, boundary->BitOffset, boundary->BitWidth);
+              internalVarArgTail =
+                  range.isZero() || (covered & range) != range;
+            }
             // 外部/未知 callee 会读这些 ABI 输入槽；内部 callee 的入口被观察位由
             // EntryDemanded 反向驱动（见 addEntryDemanded）。
-            if (!calleeHasFacts) {
+            if (!calleeHasFacts || internalVarArgTail) {
               enqueue(boundary->Value, fullMaskFor(boundary->Value));
             }
           }

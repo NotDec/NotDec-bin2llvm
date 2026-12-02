@@ -881,6 +881,238 @@ bool testKnownVarArgOpenDoesNotPassUntouchedEntry() {
 }
 
 
+struct InternalVarArgInterfaceFixture {
+  llvm::Function *Callee = nullptr;
+  llvm::GlobalVariable *Rdi = nullptr;
+  llvm::GlobalVariable *Rsi = nullptr;
+  llvm::GlobalVariable *Rdx = nullptr;
+  llvm::GlobalVariable *R8 = nullptr;
+  llvm::GlobalVariable *R9 = nullptr;
+  llvm::GlobalVariable *Rax = nullptr;
+  std::vector<llvm::GlobalVariable *> Zmm;
+  llvm::GlobalVariable *Sink = nullptr;
+  llvm::GlobalVariable *Sink2 = nullptr;
+};
+
+// 带 va_start 的内部变参函数（固定 2 参 RDI/RSI）+ 调用者骨架。两个新路径
+// 用例共用它，只在 caller 写入的实参和 AL 上不同。
+InternalVarArgInterfaceFixture
+buildInternalVarArgInterfaceFixture(llvm::Module &module,
+                                    llvm::StringRef calleeName) {
+  llvm::LLVMContext &context = module.getContext();
+  attachTestIntegerAndFloatVarArgAbi(module);
+  InternalVarArgInterfaceFixture fixture;
+  fixture.Rdi = createRegisterGlobal(module, "RDI");
+  fixture.Rsi = createRegisterGlobal(module, "RSI");
+  fixture.Rdx = createRegisterGlobal(module, "RDX");
+  (void)createRegisterGlobal(module, "RCX");
+  fixture.R8 = createRegisterGlobal(module, "R8");
+  fixture.R9 = createRegisterGlobal(module, "R9");
+  fixture.Rax = createRegisterGlobal(module, "RAX");
+  auto *zmmType = llvm::IntegerType::get(context, 512);
+  for (unsigned index = 0; index < 8; ++index) {
+    fixture.Zmm.push_back(createRegisterGlobal(
+        module, "ZMM" + std::to_string(index), zmmType, 4608 + 64 * index,
+        64));
+  }
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  fixture.Sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      calleeName + "_sink");
+  fixture.Sink2 = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      calleeName + "_sink2");
+  llvm::Function *consumer = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {ptrType}, false),
+      llvm::GlobalValue::ExternalLinkage, calleeName + "_consumer", module);
+  auto *calleeType = llvm::FunctionType::get(
+      llvm::Type::getVoidTy(context), {i64Type, i64Type}, true);
+  fixture.Callee = llvm::Function::Create(
+      calleeType, llvm::GlobalValue::InternalLinkage, calleeName, module);
+  fixture.Callee->setMetadata(
+      "notdec.vararg",
+      llvm::MDNode::get(context,
+                        {llvm::MDString::get(context, "fixed_gp=2")}));
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", fixture.Callee);
+  llvm::IRBuilder<> builder(entry);
+  // 两个固定参数必须写到不同地址，否则同一 sink 的后一次 store 会把前一次
+  // 判成死写，RDI 的入口读随之消失，测试就退化成“固定 1 参”。
+  builder.CreateStore(loadRegister(builder, fixture.Rdi, "RDI", "fmt"),
+                      fixture.Sink);
+  builder.CreateStore(loadRegister(builder, fixture.Rsi, "RSI", "arg1"),
+                      fixture.Sink2);
+  llvm::AllocaInst *va = builder.CreateAlloca(i64Type, nullptr, "va");
+  llvm::Function *vaStart = llvm::Intrinsic::getOrInsertDeclaration(
+      &module, llvm::Intrinsic::vastart, {ptrType});
+  builder.CreateCall(vaStart, {va});
+  builder.CreateCall(consumer, {va});
+  builder.CreateRetVoid();
+  return fixture;
+}
+
+llvm::CallBase *findCallTo(llvm::Function &caller, llvm::StringRef calleeName) {
+  for (llvm::Instruction &inst : llvm::instructions(caller)) {
+    auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+    if (call != nullptr && call->getCalledFunction() != nullptr &&
+        call->getCalledFunction()->getName() == calleeName) {
+      return call;
+    }
+  }
+  return nullptr;
+}
+
+bool expectNoRegisterLoads(llvm::Function *function,
+                           llvm::ArrayRef<llvm::StringRef> names,
+                           const char *message) {
+  if (function == nullptr) {
+    return false;
+  }
+  bool ok = true;
+  for (llvm::StringRef name : names) {
+    ok &= expect(!hasRegisterLoad(*function, name), message);
+  }
+  return ok;
+}
+
+// 新路径（local-register-ssa + register-interface-rewrite）的内部 vararg：
+// AL=0 时浮点尾巴必须为 0，不能把未触碰的 ZMM0..7 / R8/R9 全变成 call_in。
+bool testInternalVarArgRespectsAlZeroAndSkipsUntouchedZmm() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-internal-vararg-al-zero", context);
+  InternalVarArgInterfaceFixture fixture =
+      buildInternalVarArgInterfaceFixture(module, "internal_vararg_zero");
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::Function *caller = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false),
+      llvm::GlobalValue::ExternalLinkage, "caller_internal_vararg_zero",
+      module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::IRBuilder<> builder(entry);
+  storeRegister(builder, fixture.Rdi,
+                llvm::ConstantInt::get(i64Type, 4096), "RDI");
+  storeRegister(builder, fixture.Rsi, llvm::ConstantInt::get(i64Type, 42),
+                "RSI");
+  storeRegister(builder, fixture.Rdx, llvm::ConstantInt::get(i64Type, 7),
+                "RDX");
+  storeRegister(builder, fixture.Rax, llvm::ConstantInt::get(i64Type, 0),
+                "RAX");
+  builder.CreateCall(fixture.Callee,
+                     {llvm::ConstantInt::get(i64Type, 0),
+                      llvm::ConstantInt::get(i64Type, 0)});
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  caller = module.getFunction("caller_internal_vararg_zero");
+  llvm::Function *callee = module.getFunction("internal_vararg_zero");
+  llvm::CallBase *call =
+      caller != nullptr
+          ? findCallTo(*caller, "internal_vararg_zero")
+          : nullptr;
+  bool ok = expect(caller != nullptr && callee != nullptr && call != nullptr,
+                   "internal vararg AL=0 callsite disappeared");
+  ok &= expect(callee != nullptr &&
+                   callee->getFunctionType()->getNumParams() == 2,
+               "AL=0 internal vararg did not keep its two fixed parameters");
+  ok &= expect(call != nullptr && call->arg_size() == 3,
+               "AL=0 internal vararg did not narrow to (i64, i64, i64)");
+  if (call != nullptr && call->arg_size() == 3) {
+    for (unsigned index = 0; index < 3; ++index) {
+      ok &= expect(call->getArgOperand(index)->getType()->isIntegerTy(64),
+                   "AL=0 internal vararg argument is not i64");
+    }
+  }
+  ok &= expectNoRegisterLoads(
+      caller, {"R8", "R9", "ZMM0", "ZMM1", "ZMM2", "ZMM3", "ZMM4", "ZMM5",
+               "ZMM6", "ZMM7"},
+      "AL=0 internal vararg left an untouched register read");
+  return ok && verifyOk(module,
+                        "module failed verifier after internal vararg AL=0 test");
+}
+
+// AL=1：同一内部 vararg 调用点只应带 1 个浮点尾巴（ZMM0 的低 64 位），
+// 不能把 ZMM1..7 也塞成 double 实参。
+bool testInternalVarArgPassesFloatWhenAlNonZero() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-internal-vararg-al-one", context);
+  InternalVarArgInterfaceFixture fixture =
+      buildInternalVarArgInterfaceFixture(module, "internal_vararg_float");
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *zmmType = llvm::IntegerType::get(context, 512);
+  llvm::Function *caller = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false),
+      llvm::GlobalValue::ExternalLinkage, "caller_internal_vararg_float",
+      module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::IRBuilder<> builder(entry);
+  storeRegister(builder, fixture.Rdi,
+                llvm::ConstantInt::get(i64Type, 4096), "RDI");
+  storeRegister(builder, fixture.Rsi, llvm::ConstantInt::get(i64Type, 42),
+                "RSI");
+  llvm::StoreInst *zmmStore = storeRegister(
+      builder, fixture.Zmm[0],
+      llvm::ConstantInt::get(zmmType,
+                             llvm::APInt(512, 0x3ff0000000000000ULL)),
+      "ZMM0");
+  zmmStore->setMetadata(
+      "notdec.register.float_write",
+      llvm::MDNode::get(context, llvm::MDString::get(context, "1")));
+  storeRegister(builder, fixture.Rax, llvm::ConstantInt::get(i64Type, 1),
+                "RAX");
+  builder.CreateCall(fixture.Callee,
+                     {llvm::ConstantInt::get(i64Type, 0),
+                      llvm::ConstantInt::get(i64Type, 0)});
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  caller = module.getFunction("caller_internal_vararg_float");
+  llvm::Function *callee = module.getFunction("internal_vararg_float");
+  llvm::CallBase *call =
+      caller != nullptr
+          ? findCallTo(*caller, "internal_vararg_float")
+          : nullptr;
+  bool ok = expect(caller != nullptr && callee != nullptr && call != nullptr,
+                   "internal vararg AL=1 callsite disappeared");
+  ok &= expect(callee != nullptr &&
+                   callee->getFunctionType()->getNumParams() == 2,
+               "AL=1 internal vararg did not keep its two fixed parameters");
+  ok &= expect(call != nullptr && call->arg_size() == 3,
+               "AL=1 internal vararg did not keep exactly one float tail");
+  unsigned floatArgs = 0;
+  if (call != nullptr) {
+    for (llvm::Value *arg : call->args()) {
+      if (arg->getType()->isFloatingPointTy()) {
+        ++floatArgs;
+      }
+    }
+    ok &= expect(floatArgs == 1,
+                 "AL=1 internal vararg passed more than one float argument");
+    ok &= expect(call->arg_size() == 3 &&
+                     call->getArgOperand(2)->getType()->isDoubleTy(),
+                 "AL=1 internal vararg float tail is not double");
+  }
+  ok &= expectNoRegisterLoads(
+      caller, {"ZMM1", "ZMM2", "ZMM3", "ZMM4", "ZMM5", "ZMM6", "ZMM7"},
+      "AL=1 internal vararg read more than the first ZMM tail");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after internal vararg AL=1 test");
+}
+
+
 // SimplifyCFG 会克隆含 call + call_in 的基本块，克隆体保留相同的
 // !notdec.callsite id。同一函数内因此可能有两个共享 id 的调用点。调用点归属
 // 必须按基本块解析：每个 call 只能用自己块里的 call_in，不能把兄弟块的值
@@ -1680,6 +1912,8 @@ int main() {
   ok &= testUnknownExternalMultiCallsiteDoesNotInflate();
   ok &= testUnobservedExternalReturnStaysVoid();
   ok &= testKnownVarArgOpenDoesNotPassUntouchedEntry();
+  ok &= testInternalVarArgRespectsAlZeroAndSkipsUntouchedZmm();
+  ok &= testInternalVarArgPassesFloatWhenAlNonZero();
   ok &= testDuplicateCallsiteIdInSiblingBlocks();
   return ok ? 0 : 1;
 }

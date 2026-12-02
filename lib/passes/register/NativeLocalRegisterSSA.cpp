@@ -344,6 +344,22 @@ runNativeLocalRegisterSSA(llvm::Module &module,
   signatureState.LocalExternalShapes = &externalShapes;
   signatureState.LocalExternalCallsiteShapes = &externalCallsiteShapes;
   signatureState.IndirectCallInputs = std::move(indirectInputs);
+  // 复用旧路径已经验证过的内部 vararg 逐调用点证据：preSummary 在
+  // CollectExternalCallsiteEvidence=true 下采集了全部 InternalVarArg 调用点，
+  // 这里必须在 builder 改任何 IR 之前把 AL（SseVarArgCount）算出来——builder
+  // 后续会删除/改写 @RAX 的 store，之后就算不出来了。
+  for (const NativeRegisterExternalCallsite &callsite :
+       preSummary.ExternalCallsites) {
+    if (callsite.Kind != NativeRegisterExternalCallsiteKind::InternalVarArg ||
+        callsite.Call == nullptr) {
+      continue;
+    }
+    SignatureRewriteState::InternalVarArgCallsiteInfo info;
+    info.SseVarArgCount = constantLowByteBeforeCall(callsite, units, "RAX");
+    info.Evidence = callsite;
+    signatureState.InternalVarArgCallsites.emplace(callsite.Call,
+                                                   std::move(info));
+  }
   for (llvm::Function &function : module) {
     if (function.isDeclaration()) {
       continue;

@@ -1841,14 +1841,13 @@ private:
     }
   }
 
-  bool coveredByFixedSlot(const NativeRegisterBoundaryInfo &info,
-                          const SignatureShape &shape) const {
+  bool registerConsumedByFixedSlot(llvm::GlobalVariable *global,
+                                   const SignatureShape &shape) const {
+    if (global == nullptr) {
+      return true;
+    }
     for (const NativeSignatureSlot &slot : shape.Params) {
-      if (slot.Unit == nullptr || slot.Unit->Global != info.Global) {
-        continue;
-      }
-      if (slot.OffsetBits <= info.BitOffset &&
-          info.BitOffset + info.BitWidth <= slot.OffsetBits + slot.SizeBits) {
+      if (slot.Unit != nullptr && slot.Unit->Global == global) {
         return true;
       }
     }
@@ -1859,21 +1858,27 @@ private:
   // 整数寄存器 → i64，浮点寄存器 → double/float；调用点证据本身已经过滤过
   // clobber 派生值（builder 的 emitLocalCallEvidence），所以这里传的就是
   // 编译器真正为这次调用准备的值。
+  //
+  // 同一寄存器的 call_in 可能被 plannedRanges 切成多段（例如 [0:32) +
+  // [32:64)）。必须先按寄存器分组、用 assembleRange 拼成一个值，再生成一个
+  // 实参；否则一个 64 位 GPR 会被当成两个 i64 变参。
   void appendVarArgTails(llvm::IRBuilder<> &builder,
                          llvm::ArrayRef<llvm::CallInst *> callIns,
                          const SignatureShape &shape, bool externalCallee,
                          std::vector<llvm::Value *> &args) {
-    struct Tail {
-      llvm::Value *Value = nullptr;
+    struct TailGroup {
+      llvm::GlobalVariable *Global = nullptr;
       bool Float = false;
       unsigned Index = ~0u;
-      unsigned Bits = 0;
+      uint64_t End = 0;
+      std::vector<std::pair<llvm::Value *, std::pair<uint64_t, unsigned>>>
+          Sources;
     };
-    std::vector<Tail> tails;
+    std::map<llvm::GlobalVariable *, TailGroup> groups;
     for (llvm::CallInst *node : callIns) {
       std::optional<NativeRegisterBoundaryInfo> info =
           parseNativeRegisterBoundary(*node);
-      if (!info || coveredByFixedSlot(*info, shape)) {
+      if (!info || registerConsumedByFixedSlot(info->Global, shape)) {
         continue;
       }
       // 外部变参尾巴只能来自本调用点真正写过的值。未触碰的 entry(@REG)
@@ -1887,38 +1892,77 @@ private:
       if (index == ~0u) {
         continue;
       }
-      Tail tail;
-      tail.Value = info->Value;
-      tail.Float = isFloat;
-      tail.Index = index;
-      tail.Bits = info->BitWidth;
-      tails.push_back(tail);
+      TailGroup &group = groups[info->Global];
+      group.Global = info->Global;
+      group.Float = isFloat;
+      group.Index = index;
+      group.End = std::max<uint64_t>(group.End,
+                                     info->BitOffset + info->BitWidth);
+      group.Sources.push_back(
+          {info->Value, {info->BitOffset, info->BitWidth}});
     }
-    std::sort(tails.begin(), tails.end(), [](const Tail &lhs, const Tail &rhs) {
+
+    std::vector<TailGroup> tails;
+    tails.reserve(groups.size());
+    for (auto &[global, group] : groups) {
+      (void)global;
+      if (group.End == 0) {
+        continue;
+      }
+      tails.push_back(std::move(group));
+    }
+    std::sort(tails.begin(), tails.end(), [](const TailGroup &lhs,
+                                             const TailGroup &rhs) {
       if (lhs.Float != rhs.Float) {
         return !lhs.Float;
       }
       return lhs.Index < rhs.Index;
     });
-    for (const Tail &tail : tails) {
+    for (const TailGroup &tail : tails) {
       if (shape.MaxArgs != 0 && args.size() >= shape.MaxArgs) {
         break;
       }
-      llvm::Value *bits = bitsOf(builder, tail.Value, tail.Bits);
+      // 一个变参实参最大 64 位；ZMM 的 call_in 只应覆盖低 64 位。
+      const unsigned width =
+          static_cast<unsigned>(std::min<uint64_t>(tail.End, 64));
+      if (width == 0) {
+        continue;
+      }
+      std::vector<BitSource> sources;
+      sources.reserve(tail.Sources.size());
+      for (const auto &[value, range] : tail.Sources) {
+        sources.push_back(BitSource{value, range.first, range.second});
+      }
+      // 尾巴的位段缺口表示"这个调用点没有该位的证据"，不能为它补一条
+      // 寄存器读：那会把编译器没触碰的寄存器值当成实参（hexx64 的 ZMM/
+      // 分段 GPR 读膨胀）。缺口按 0 占位，寄存器顺序和实参个数保持不变。
+      llvm::Value *assembled = assembleRange(
+          builder, tail.Global, 0, width, sources, /*readGaps=*/false,
+          tail.Global->getName() + ".vararg");
+      llvm::Value *bits = bitsOf(builder, assembled, width);
       if (bits == nullptr) {
         continue;
       }
-      if (tail.Float && tail.Bits <= 32) {
+      if (tail.Float && width <= 32) {
+        llvm::Value *f32Bits = bitsOf(builder, bits, 32);
+        if (f32Bits == nullptr) {
+          continue;
+        }
         args.push_back(builder.CreateBitCast(
-            bits, llvm::Type::getFloatTy(Module.getContext())));
+            f32Bits, llvm::Type::getFloatTy(Module.getContext())));
       } else if (tail.Float) {
-        llvm::Value *wide = builder.CreateZExtOrTrunc(
-            bits, llvm::Type::getInt64Ty(Module.getContext()));
+        llvm::Value *wide = bitsOf(builder, bits, 64);
+        if (wide == nullptr) {
+          continue;
+        }
         args.push_back(
             builder.CreateBitCast(wide, llvm::Type::getDoubleTy(Module.getContext())));
       } else {
-        args.push_back(builder.CreateZExtOrTrunc(
-            bits, llvm::Type::getInt64Ty(Module.getContext())));
+        llvm::Value *wide = bitsOf(builder, bits, 64);
+        if (wide == nullptr) {
+          continue;
+        }
+        args.push_back(wide);
       }
     }
   }
