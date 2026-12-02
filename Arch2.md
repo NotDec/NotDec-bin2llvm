@@ -222,7 +222,7 @@ ELF 机器码
   -> function-pointer-promotion
   -> post-rewrite-peephole
   -> final-cleanup（NativeRegisterFinalCleanup）
-  -> instcombine (early_cse=true)
+  -> instcombine (early_cse=true, bdce=true)
   -> erase-dead-helpers
   -> .ll / .bc
 ```
@@ -254,11 +254,9 @@ ELF 机器码
 
 ## 9. 已知边界与后续收口项
 
-- **`hexx64` 宽向量与少量写残留（Phase 4 前置收口）**：当前新三阶段路径在 `hexx64` 上总读数 1,567（`unobserved=0`），其中最大单项是内部 vararg 调用点引出的 8 个 `ZMM` 各 59 次整宽 `load i512`（共 472 条，实际只取低 64 位），以及 57 条 `notdec.partial_write` 和 14 条寄存器 `store`。按“接口值 > 寄存器读 > unknown”优先级，这些优于旧路径的 19 条 `notdec.unknown`，但建议先将 ZMM 整宽 gap read 收窄为按被观察位的 partial read 并收口这批 `partial_write`，再在 Phase 4 物理删除旧单体 `register-elimination` 代码。
 - **未知外部 `long double` 返回启发式**：调用后同时读 `XMM0` 和 `ST0` 的 `long double` 外部函数可能误选 `XMM0`；外部 libm `long double` 原型（`sqrtl`/`round`）、`complex long double` 返回及多 `long double` 结构体返回押后。
-- **既有旧单测失败**：`ctest` 中 `#12 notdec.register_elimination.core` 有两条既有失败（`testPartialWriteLiveness` 与 `testMixedCallBoundaryAttributesUnknownToCallee`，属于旧路径历史回归，其余 27/28 全绿）。
 
-## 10. 接口的两种模式与同条件实测对照
+## 10. 接口的两种模式与实测基线
 
 2026-11-25 的实测否定了早期“接口激进、事后裁剪”的方向：全量 `MayBeDefined` 初始活跃位会把返回 struct 撑大，aggregate 整块转发让使用闭包把接口图连成大分量（hexx64 寄存器读 5,737 → 23,689）；“从 clone 里发现残读再注入入口形参”没有 feed 检查（5,719 → 22,057）；事后把已有形参 demote 也是负优化（5,719 → 7,449）。所以接口分两种模式：**默认模式**按被观察位与活跃性建通道；**sound 模式**（`sound = true`，默认关）保留保守载体，只作论文对照。
 
@@ -266,24 +264,21 @@ ELF 机器码
 
 1. **槽位起点约束**：参数和返回槽都必须从 bit 0 开始。如果只有 `8..32` 这种中段被观察位，函数体内保留一次寄存器读（`range_entry`，保留寄存器/位段/位置），不构造中段窄形参（如 `i24 R9.arg`）去强迫所有调用点拼凑。
 2. **返回槽按活跃性建**：只建 `LiveOut ∩ MayBeDefined`；`MayBeDefined=0` 的位由 caller 保留 pre-call 值，不建返回槽。混合位（`MayBeDefined=1 && MayBeEntry=1`）的入口值由 `ReturnEntryMask = LiveOut ∩ MayBeEntry ∩ MayBeDefined` 并进入口形参。
-3. **入口形参按 `(EntryDemanded ∩ MayUseEntry) | ReturnEntryMask` 建**：不做无来源扩张；未逃逸 `notdec_stack.native` 帧槽按使用闭包传播，直接在分析阶段排除死保存，默认路径不再需要后置 `interface-pruning`（`interface-pruning` 保留供旧路径与按需配置使用）。
+3. **入口形参按 `(EntryDemanded ∩ MayUseEntry) | ReturnEntryMask` 建**：不做无来源扩张；未逃逸 `notdec_stack.native` 帧槽按使用闭包传播，直接在分析阶段排除死保存。
 4. **边界保持寄存器读**：未知外部 / 间接调用后的非 ABI post-state 是信息缺失边界，宁可留寄存器读也不落 `notdec.unknown`（值优先级：接口值 > 寄存器读 > unknown）。
 5. **未知外部与间接调用参数按调用点证据推断**（`Local` 前缀 + vararg 尾参，不用“假设读全部 ABI 输入”的保守策略——后者会把 8 个向量参数寄存器也当成输入，hexx64 实测 ZMM 的 `call_effect_mixed` unknown 86,254 条、IR 228 MB）。
 
-**同条件实测对照（2026-12-02，旧单体 `register-elimination` vs 当前默认三阶段）**：
+**当前默认三阶段实测基线（2026-12-02）**：
 
-全部产物经 LLVM 22 `llvm-as` + `opt -passes=verify` 校验通过（退出码 0）；墙钟时间由 `/usr/bin/time -f '%e'` 测量；6 组产物 `thunks` 均为 0。`hexx64` 两路均从同一快照 `/tmp/phase0-base-snap/001-stack-frame-rewrite-after.bc` 起跑，且均无外部原型覆盖，前后下游 stage 完全相同（`fortune` 旧路使用 fixture 原型覆盖，新默认路使用内置原型表）：
+全部产物经 LLVM 22 `llvm-as` + `opt -passes=verify` 校验通过（退出码 0）；墙钟时间由 `/usr/bin/time -f '%e'` 测量；3 组产物 `thunks` 均为 0。`hexx64` 从快照 `/tmp/phase0-base-snap/001-stack-frame-rewrite-after.bc` 起跑，且无外部原型覆盖：
 
-| 输入 | 路径 | 墙钟 s | reads（entry/range/post/place） | unobserved | reg_stores | partial_writes | unknowns | IR | defs | params |
-|---|---|---:|---|---:|---:|---:|---:|---:|---:|---:|
-| fortune x86_64 | 旧 `register-elimination` | 0.63 | 0 (0/0/0/0) | 0 | 0 | 0 | 0 | 291.8 KiB | 13 | 19 |
-| fortune x86_64 | **新默认三阶段** | **0.53** | **0 (0/0/0/0)** | 0 | **0** | **0** | **0** | **280.2 KiB** | 13 | **18** |
-| fortune i386 | 旧 `register-elimination` | 0.65 | 20 (17/0/0/3) | 0 | 0 | 0 | 0 | 264.8 KiB | 34 | 46 |
-| fortune i386 | **新默认三阶段** | **0.60** | **20 (20/0/0/0)** | 0 | **0** | **0** | **0** | **264.6 KiB** | 34 | **38** |
-| hexx64 | 旧 `register-elimination` | 179.91 | 601 (343/179/61/18) | 0 | 6 | 0 | 19 | 73.74 MiB | 6187 | 13747 |
-| hexx64 | **新默认三阶段** | **99.60** | **1567 (1044/523/0/0)** | **0** | 14 | 57 | **0** | **69.85 MiB** | 6187 | **13435** |
+| 输入 | 墙钟 s | reads（entry/range/post/place） | unobserved | reg_stores | partial_writes | unknowns | verify |
+|---|---:|---|---:|---:|---:|---:|---|
+| fortune x86_64 | 0.58 | 0 (0/0/0/0) | 0 | 0 | 0 | 0 | OK |
+| fortune i386 | 0.63 | 19 (19/0/0/0) | 0 | 0 | 0 | 0 | OK |
+| hexx64 | — | 306 (266/40/0/0) | 0 | 0 | 0 | 0 | OK |
 
-相比旧路径，新默认三阶段在 `hexx64` 上墙钟快 **44.6%**、IR 小 **3.89 MiB**、形参少 **312**、`notdec.unknown` 从 **19 → 0** 且无 `post_call`/`placeholder` 读；`fortune` 双架构也全面更小、更快、形参更精炼。
+`hexx64` 补充指标：`defs=6187`、`params=13551`、`IR=76.34 MiB`；306 条残余读中 `FS_OFFSET=73`、`RSP=30`，`vararg=0`、`ZMM=0`。当前默认三阶段在 `fortune` 双架构上已无 `notdec.unknown`、无寄存器写、无 partial write，`hexx64` 的宽向量与 vararg 读也已清零。
 
 ### 10.2 sound 模式（`sound=true`，论文对照）
 
