@@ -58,4 +58,16 @@
 
 ## 4. 实测与验收记录
 
-（待 `dsh` 执行、编排者审计并合流后补填）
+### 4.1 实施提交
+- **`a2e8814`**：在 `NativeRegisterDemandAnalysis.cpp` 落地 4 项修复（间接调用 `getCalledOperand()` 初始观察值、`Mul` 常量尾随零收窄、根函数 `initializeAbiReturnLive` 排除低字节 `MayBeEntry` 未写路径、`nativeFrameEscapes` 放行 `ICmpInst` + 逃逸帧豁免已证保留 callee-saved 序言 `store`），`tests/native_register_demand_test.cpp` 新增 5 项单测。
+- **`c65bf7e`**（Wave 3 根函数 `void` 外部调用 clobber 门控）：配合 Plan 4 给 `_ZdlPvm`/`_ZdlPv` 补全 `void` 原型后，暴露出 158 个 C++ deleting destructor 根函数（如 `FUN_798c0`）以及尾调用 `void` 内部辅助函数的根函数（如 `FUN_b78b0 -> FUN_64890`）因 `MayBeEntry[RAX]=0` 且 `MayBeDefined[RAX]=all-ones`（仅由 `_ZdlPvm`/`_ZdlPv` clobber 引起）被注入虚假 `LiveOut[RAX]`；新增 `exitValueIsVoidOrEntrySource` 与 `exitRegisterHasOnlyVoidOrEntrySources`，在 `initializeAbiReturnLive()` 中排除全部低字节出口仅来自已知 void/noreturn 外部调用 clobber 或未写入入口值的根函数（间接调用、未知外部调用、真实计算值均保守放行），并在 `tests/native_register_demand_test.cpp` 新增 2 项回归单测。
+
+### 4.2 验收结果（合流 `c65bf7e`）
+- **单测**：`native_register_demand_test` 退出 0；12 项核心 `ctest` 12/12 通过。
+- **`hexx64` 里程碑对比**（基线 `09d1781` → `c65bf7e`，LLVM 22 `llvm-as` + `opt -passes=verify` 通过）：
+  - `indirect` sink 残留读：**`19 → 5`（-14）**，全部 14 个回调函数指针形参恢复（抽检 `FUN_28ec90(i64 %RDI.arg, i64 %RSI.arg, i64 %RDX.arg, i64 %RCX.arg)` 为 0 reads）；
+  - `RAX` 残留读：**`49 → 24`（-25）**（相对 Wave 2 暴露的 185 下降 **-161**）；抽检 `FUN_798c0(i64 %RDI.arg) -> void`（仅 `call void @_ZdlPvm; ret void`）、`FUN_b78b0 -> void`、`FUN_64890 -> void`、`FUN_531b0 -> void` 均恢复为 `void` 且 0 reads；
+  - `FUN_270b80` 因 `ICmpInst` 误判逃逸产生的 5 条 callee-saved 读完全消除（`define internal void @FUN_270b80(...)`，0 reads）。
+- **已知遗留小项**：
+  - `FUN_ed520`/`FUN_e7a50`/`FUN_1fbb90`（3 条高 32 位 `partial_read`）：Phase 2 已正确收窄形参为 `i32`，但 Phase 3 构造 `%REG.entry` 高 32 位 `gap_read` 后，LLVM `BDCE` 未化简 `mul i32 (trunc (lshr (or (shl gap, 32), arg), 8)), -256`，留待后续单独处理。
+  - `FUN_87210 -> FUN_f1ab0 -> ...` 一组根 `bool` 函数（`setne dl; mov eax, edx`）仍因根函数注入 64 位 `LiveOut[RAX]` 拉入 `RDX[8:32]` 级联，留待下轮专项排查。

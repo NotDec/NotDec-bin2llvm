@@ -57,4 +57,18 @@
 
 ## 4. 实测与验收记录
 
-（待 `dsh` 执行、编排者审计并合流后补填）
+### 4.1 实施提交
+- **`852bfb8`**：
+  - `lib/abi/NativeExternalPrototype.cpp`：补充标准 C++ Itanium ABI（`_ZdlPv`/`_ZdlPvm`/`_ZdaPv`/`_ZdaPvm`/`_Znwm`/`_Znam`）与 libgcc 128 位算术（`__udivti3`/`__divti3`/`__umodti3`/`__modti3`，`{RAX, RDX}`）内置原型；
+  - `lib/passes/register/NativeRegisterInterfaceRewrite.cpp`：`buildKnownExternalReturnSlots` 补齐 `prototype->MaxReturnRegisters == 0 || prototype->NoReturn` 门控；`eraseDeadNativeFrameSaves` 放行 `ICmpInst` 并在逃逸帧上安全删除无读者的已证保留 callee-saved 序言 `store` 及级联死读；
+  - `tests/native_register_interface_test.cpp` 新增 3 项回归单测。
+
+### 4.2 验收结果（合流 `c65bf7e`）
+- **单测**：`native_register_interface_test` 退出 0；12 项核心 `ctest` 12/12 通过。
+- **`hexx64` 里程碑对比**（基线 `09d1781` `/tmp/t11-hexx.bc` → `c65bf7e` `/tmp/w3-hexx.bc`，LLVM 22 `llvm-as` + `opt -passes=verify` 通过，`HEXX64_WALL=126.67s`）：
+  - 总残留寄存器读：**`306 → 177`（-129，下降 42.2%）**，`unknowns=0`、`partial_writes=0`、`poison_operand_instructions=0`；
+  - `RDX` 残留读：**`39 → 29`（-10）**，`intrinsic` sink **`12 → 6`（-6）**，`FUN_da7a0` 的 6 条 `__udivti3` `RDX.clobber_read` 全部消除（0 reads）；
+  - `FUN_270b80` 全部 5 条 callee-saved 读消除（0 reads）；
+  - `_ZdlPvm`/`_ZdlPv` 恢复标准 `void` 签名（配合 Plan 3 `c65bf7e` 根函数门控，158 个 deleting destructor 与 `_M_erase` 全部恢复 `void` 且 0 reads）。
+- **已知遗留小项**：
+  - `FUN_1f95f0`（6 条 callee-saved 读）因帧指针参与非常量 `sub i64 (add frame+32, 1024), %cur`，`eraseDeadNativeFrameSaves` 保守标 `hasUnknownEscape = true` 未清理，留待下轮处理。

@@ -61,4 +61,14 @@
 
 ## 4. 实测与验收记录
 
-（待 `dsh` 执行、编排者审计并合流后补填）
+### 4.1 实施提交
+- **`cbbdcf6`**：
+  - 在 `RegisterSummaryInternal.h` / `RegisterSummaryCore.cpp` / `RegisterSummaryLiveness.cpp` 中增加 `CompletedFunctions`，`callMayReadRegister()` 对尚未收敛的当前 SCC 内部 callee 保守返回 `true`，彻底消除 `StackAdjustmentSlots` 在 SCC 首轮被误缓存的 BUG；
+  - 在 `RegisterEliminationModel.cpp` 的 `canonicalizeRegisterPointerPhiLoads` 中补齐 `load(select i1, ptr @R1, ptr @R2)` 规整；
+  - 在 `tests/native_register_summary_test.cpp` 与 `tests/native_register_localssa_test.cpp` 各新增 1 项回归单测。
+
+### 4.2 验收结果（合流 `c65bf7e`）
+- **单测**：`native_register_summary_test`、`native_register_localssa_test` 均退出 0；12 项核心 `ctest` 12/12 通过（`fortune_x86_64` `0.69s`/0 reads、`fortune_i386` `0.77s`/19 reads）。
+- **`hexx64` 里程碑实测**（`/tmp/w3-hexx.ll`，LLVM 22 `llvm-as` + `opt -passes=verify` 通过）：
+  - 原 12 个丢参函数全部恢复完整寄存器形参、寄存器读归零（抽检 `FUN_85f70(i64 %RDI.arg, i64 %RSI.arg, i64 %RDX.arg, i64 %RCX.arg, i32 %R8.arg)`、`FUN_6cd80(i64 %RDI.arg, i64 %RSI.arg, i64 %RDX.arg, i64 %RCX.arg, i64 %R8.arg, i64 %R9.arg)` 均为 0 reads、0 unknowns）；
+  - `FUN_15d620` 原 `load(select ptr @RBX, ptr @RAX)` 语义错误修复，最终签名为 `define internal i32 @FUN_15d620(i64 %RDI.arg)`，0 reads、0 unknowns。

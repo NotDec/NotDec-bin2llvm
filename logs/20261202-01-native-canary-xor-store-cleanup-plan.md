@@ -64,4 +64,15 @@
 
 ## 4. 实测与验收记录
 
-（待 `dsh` 执行、编排者审计并合流后补填）
+### 4.1 实施提交
+- **`81e1b04`**：在 `NativeStackCanaryCleanup.cpp` 清理 canary `xor`/`sub` 写回 scratch 寄存器及死标志 store，并改为仅在 `savedLoad->use_empty()` 时擦除序言 canary `store`；`tests/native_register_stack_test.cpp` 新增 2 项正/负向单测。
+- **`01f58a1`**（Wave 3 回归修复）：验收 `fortune_x86_64` 时暴露 `sub reg, fs:0x28` 形态（`FUN_3eb0`/`FUN_5270`/`FUN_5040`/`FUN_3470`）会发出 3 条独立 TLS canary load，分别经 `icmp ult` 写 `@CF`、经 `llvm.ssub.with.overflow` 的 `extractvalue 1` 写 `@OF`；扩展 `eraseStackCanaryPredecessor` 收集 `checkBlock` 内全部 TLS canary load 与 `ICmpInst`/`ssub_with_overflow`/`usub_with_overflow` 根，在 `registerStoreIsDeadAfterCheck` 守卫下同步清理死 `CF`/`OF` store 并擦除全部死 TLS load；新增回归单测 `testStackCanarySubWithCfOfFlagsIsFullyRemoved`。
+
+### 4.2 验收结果（合流 `c65bf7e`）
+- **单测**：`ninja -C build native_register_stack_test && build/bin/native_register_stack_test` 退出 0；12 项核心 `ctest` 全部通过（12/12，`1.57s`）。
+- **`fortune` 双架构**：
+  - `fortune_x86_64`：`0.69s`，`--register-read-audit` `reads=0`（4 条 `FS_OFFSET` 回归全部消除）；
+  - `fortune_i386`：`0.77s`，`--register-read-audit` `reads=19`（与基线持平）。
+- **`hexx64` 里程碑对比**（基线 `09d1781` `/tmp/t11-hexx.bc` → `c65bf7e` `/tmp/w3-hexx.bc`，LLVM 22 `llvm-as` + `opt -passes=verify` 通过）：
+  - `FS_OFFSET` 残留读：**`73 → 3`（-70）**，70 个被 canary `xor` 污染返回 `(uninit ^ fs:0x28)` 的函数全部消除 canary 读与未初始化栈槽读（抽检 `FUN_4adb0`/`FUN_5cc50`/`FUN_44750` 均为 0 条寄存器读、0 条 `unknown`）。
+  - 剩余 3 条 `FS_OFFSET` 均非 `xor`/`sub` canary 形态（属独立 TLS 用法）。
