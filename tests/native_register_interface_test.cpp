@@ -2672,6 +2672,351 @@ bool testStdlibRbTreeInsertAndRebalanceIsVoid() {
                 "return");
 }
 
+unsigned countLoadsOfGlobal(llvm::Module &module,
+                            llvm::GlobalVariable *global) {
+  unsigned count = 0;
+  for (llvm::Function &function : module) {
+    for (llvm::Instruction &inst : llvm::instructions(function)) {
+      auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst);
+      if (load != nullptr &&
+          load->getPointerOperand()->stripPointerCasts() == global) {
+        ++count;
+      }
+    }
+  }
+  return count;
+}
+
+const llvm::StoreInst *findStoreToGlobal(const llvm::Function &function,
+                                         llvm::GlobalVariable *global) {
+  for (const llvm::Instruction &inst : llvm::instructions(function)) {
+    const auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst);
+    if (store != nullptr &&
+        store->getPointerOperand()->stripPointerCasts() == global) {
+      return store;
+    }
+  }
+  return nullptr;
+}
+
+// 调用点 SP 不落在 notdec_stack.native+0 的场景：caller 先 sub rsp，使
+// 当前 SP = native frame + 16，第 7 个栈实参写在该槽。Phase 1 必须在
+// 删除 @RSP 写之前把 +16 固化到调用点；否则 Phase 3 会去 frame+0 找实参
+// 失败并把 callee 的栈形参裁掉。
+bool testCallsiteSpOffsetPreservesNonZeroFrameStackArg() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-callsite-sp-offset", context);
+  module.setDataLayout("e-p:64:64");
+  attachX64StackTestAbi(module);
+  auto *i8Type = llvm::Type::getInt8Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  (void)createRegisterGlobal(module, "RAX");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "callsite_sp_offset_sink");
+  llvm::FunctionCallee keep = module.getOrInsertFunction(
+      "notdec.register.native_frame.keep",
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {ptrType}, false));
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  const uint64_t wanted = 0x1122334455667788ULL;
+
+  llvm::Function *callee = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "callsite_sp_callee",
+      module);
+  llvm::BasicBlock *calleeEntry =
+      llvm::BasicBlock::Create(context, "entry", callee);
+  llvm::IRBuilder<> calleeBuilder(calleeEntry);
+  llvm::Value *calleeRsp =
+      loadRegister(calleeBuilder, rsp, "RSP", "RSP.entry");
+  llvm::Value *calleeAddress = calleeBuilder.CreateAdd(
+      calleeRsp, llvm::ConstantInt::get(i64Type, 8), "stack.arg.address");
+  llvm::Value *calleePointer =
+      calleeBuilder.CreateIntToPtr(calleeAddress, ptrType);
+  llvm::Value *calleeArg =
+      calleeBuilder.CreateLoad(i64Type, calleePointer, "stack.arg.load");
+  calleeBuilder.CreateStore(calleeArg, sink);
+  calleeBuilder.CreateRetVoid();
+
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "callsite_sp_caller",
+      module);
+  llvm::BasicBlock *callerEntry =
+      llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::IRBuilder<> callerBuilder(callerEntry);
+  llvm::AllocaInst *frame = callerBuilder.CreateAlloca(
+      llvm::ArrayType::get(i8Type, 32), nullptr, "notdec_stack.native");
+  callerBuilder.CreateCall(keep, {frame});
+  llvm::Value *callerRsp =
+      loadRegister(callerBuilder, rsp, "RSP", "RSP.entry");
+  llvm::Value *adjustedRsp = callerBuilder.CreateSub(
+      callerRsp, llvm::ConstantInt::get(i64Type, 16), "RSP.adjust");
+  storeRegister(callerBuilder, rsp, adjustedRsp, "RSP");
+  llvm::Value *outgoing = callerBuilder.CreateInBoundsGEP(
+      i8Type, frame, llvm::ConstantInt::get(i64Type, 16), "outgoing.slot");
+  callerBuilder.CreateStore(llvm::ConstantInt::get(i64Type, wanted), outgoing);
+  callerBuilder.CreateCall(callee);
+  callerBuilder.CreateRetVoid();
+
+  (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  bool ok = expect(summary.RemainingBoundaryNodes == 0,
+                   "callsite SP offset test left boundary nodes");
+  callee = module.getFunction("callsite_sp_callee");
+  caller = module.getFunction("callsite_sp_caller");
+  ok &= expect(callee != nullptr && caller != nullptr,
+               "callsite SP offset functions are missing");
+  if (callee != nullptr) {
+    ok &= expect(callee->arg_size() == 1,
+                 "non-zero SP offset stack argument was not recovered");
+    if (callee->arg_size() == 1) {
+      ok &= expect(callee->getArg(0)->getType()->isIntegerTy(64),
+                   "recovered stack argument is not i64");
+      ok &= expect(callee->getArg(0)->getName() == "stack+8.arg",
+                   "recovered stack argument has the wrong name");
+    }
+    const llvm::StoreInst *sinkStore = findStoreToGlobal(*callee, sink);
+    ok &= expect(sinkStore != nullptr &&
+                     sinkStore->getValueOperand() == callee->getArg(0),
+                 "callee did not read the incoming stack argument");
+  }
+  if (caller != nullptr) {
+    const llvm::CallBase *call = findCallTo(*caller, "callsite_sp_callee");
+    const auto *argument =
+        call == nullptr || call->arg_size() != 1
+            ? nullptr
+            : llvm::dyn_cast<llvm::ConstantInt>(call->getArgOperand(0));
+    ok &= expect(argument != nullptr && argument->getZExtValue() == wanted,
+                 "caller did not pass the non-zero-offset frame argument");
+  }
+  ok &= expect(countLoadsOfGlobal(module, rsp) == 0,
+               "callsite SP offset test kept a %RSP.entry load");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after callsite SP offset test");
+}
+
+// callee 以 i8 和 i32 两次读 [RSP_entry+8]；同偏移必须合并成一个最宽
+// i32 形参，窄读从该形参 trunc 提取，而不是 bolting 出两个重叠形参。
+bool testOverlappingStackParamLoadsMergeToWidestSlot() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-overlap-stack-params", context);
+  module.setDataLayout("e-p:64:64");
+  attachX64StackTestAbi(module);
+  auto *i8Type = llvm::Type::getInt8Ty(context);
+  auto *i32Type = llvm::Type::getInt32Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  (void)createRegisterGlobal(module, "RAX");
+  auto *wideSink = new llvm::GlobalVariable(
+      module, i32Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "merge_wide_sink");
+  auto *narrowSink = new llvm::GlobalVariable(
+      module, i8Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "merge_narrow_sink");
+  llvm::FunctionCallee keep = module.getOrInsertFunction(
+      "notdec.register.native_frame.keep",
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {ptrType}, false));
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+
+  llvm::Function *callee = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "overlap_stack_callee",
+      module);
+  llvm::BasicBlock *calleeEntry =
+      llvm::BasicBlock::Create(context, "entry", callee);
+  llvm::IRBuilder<> calleeBuilder(calleeEntry);
+  llvm::Value *calleeRsp =
+      loadRegister(calleeBuilder, rsp, "RSP", "RSP.entry");
+  llvm::Value *calleeAddress = calleeBuilder.CreateAdd(
+      calleeRsp, llvm::ConstantInt::get(i64Type, 8), "stack.arg.address");
+  llvm::Value *calleePointer =
+      calleeBuilder.CreateIntToPtr(calleeAddress, ptrType);
+  llvm::Value *wide =
+      calleeBuilder.CreateLoad(i32Type, calleePointer, "stack.arg.wide");
+  calleeBuilder.CreateStore(wide, wideSink);
+  llvm::Value *narrow =
+      calleeBuilder.CreateLoad(i8Type, calleePointer, "stack.arg.narrow");
+  calleeBuilder.CreateStore(narrow, narrowSink);
+  calleeBuilder.CreateRetVoid();
+
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "overlap_stack_caller",
+      module);
+  llvm::BasicBlock *callerEntry =
+      llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::IRBuilder<> callerBuilder(callerEntry);
+  llvm::AllocaInst *frame = callerBuilder.CreateAlloca(
+      llvm::ArrayType::get(i8Type, 16), nullptr, "notdec_stack.native");
+  callerBuilder.CreateCall(keep, {frame});
+  llvm::Value *callerRsp =
+      loadRegister(callerBuilder, rsp, "RSP", "RSP.entry");
+  llvm::Value *adjustedRsp = callerBuilder.CreateSub(
+      callerRsp, llvm::ConstantInt::get(i64Type, 8), "RSP.adjust");
+  storeRegister(callerBuilder, rsp, adjustedRsp, "RSP");
+  llvm::Value *outgoing = callerBuilder.CreateInBoundsGEP(
+      i8Type, frame, llvm::ConstantInt::get(i64Type, 8), "outgoing.slot");
+  callerBuilder.CreateStore(llvm::ConstantInt::get(i32Type, 0x12345678),
+                            outgoing);
+  callerBuilder.CreateCall(callee);
+  callerBuilder.CreateRetVoid();
+
+  (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  bool ok = expect(summary.RemainingBoundaryNodes == 0,
+                   "overlapping stack parameter test left boundary nodes");
+  callee = module.getFunction("overlap_stack_callee");
+  caller = module.getFunction("overlap_stack_caller");
+  ok &= expect(callee != nullptr && caller != nullptr,
+               "overlapping stack parameter functions are missing");
+  if (callee != nullptr) {
+    ok &= expect(callee->arg_size() == 1,
+                 "overlapping stack reads were not merged into one parameter");
+    if (callee->arg_size() == 1) {
+      ok &= expect(callee->getArg(0)->getType()->isIntegerTy(32),
+                   "merged stack parameter is not the widest i32 slot");
+      ok &= expect(callee->getArg(0)->getName() == "stack+8.arg",
+                   "merged stack parameter was duplicated");
+    }
+    const llvm::StoreInst *wideStore = findStoreToGlobal(*callee, wideSink);
+    ok &= expect(wideStore != nullptr &&
+                     wideStore->getValueOperand() == callee->getArg(0),
+                 "wide stack read did not use the merged argument");
+    const llvm::StoreInst *narrowStore = findStoreToGlobal(*callee, narrowSink);
+    const auto *narrowValue =
+        narrowStore == nullptr
+            ? nullptr
+            : llvm::dyn_cast<llvm::TruncInst>(narrowStore->getValueOperand());
+    ok &= expect(narrowValue != nullptr &&
+                     narrowValue->getOperand(0) == callee->getArg(0),
+                 "narrow stack read was not extracted from the merged argument");
+  }
+  ok &= expect(countLoadsOfGlobal(module, rsp) == 0,
+               "overlapping stack parameter test kept a %RSP.entry load");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after overlapping stack params test");
+}
+
+// callee 原地修改 [RSP_entry+8] 再读回：必须插入局部 alloca 承载形参初始
+// 值并把该区间的 load/store 全部改到 alloca，读回值必须是修改后的值。
+bool testMutatedIncomingStackParamRewritesLoadsAndStoresToLocalAlloca() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-mutated-stack-param", context);
+  module.setDataLayout("e-p:64:64");
+  attachX64StackTestAbi(module);
+  auto *i8Type = llvm::Type::getInt8Ty(context);
+  auto *i32Type = llvm::Type::getInt32Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  (void)createRegisterGlobal(module, "RAX");
+  auto *sink = new llvm::GlobalVariable(
+      module, i32Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "mutated_stack_sink");
+  llvm::FunctionCallee keep = module.getOrInsertFunction(
+      "notdec.register.native_frame.keep",
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {ptrType}, false));
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+
+  llvm::Function *callee = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "mutated_stack_callee",
+      module);
+  llvm::BasicBlock *calleeEntry =
+      llvm::BasicBlock::Create(context, "entry", callee);
+  llvm::IRBuilder<> calleeBuilder(calleeEntry);
+  llvm::Value *calleeRsp =
+      loadRegister(calleeBuilder, rsp, "RSP", "RSP.entry");
+  llvm::Value *calleeAddress = calleeBuilder.CreateAdd(
+      calleeRsp, llvm::ConstantInt::get(i64Type, 8), "stack.arg.address");
+  llvm::Value *calleePointer =
+      calleeBuilder.CreateIntToPtr(calleeAddress, ptrType);
+  llvm::Value *incoming =
+      calleeBuilder.CreateLoad(i32Type, calleePointer, "stack.arg.old");
+  llvm::Value *updated = calleeBuilder.CreateAdd(
+      incoming, llvm::ConstantInt::get(i32Type, 5), "stack.arg.updated");
+  calleeBuilder.CreateStore(updated, calleePointer);
+  llvm::Value *readBack =
+      calleeBuilder.CreateLoad(i32Type, calleePointer, "stack.arg.back");
+  calleeBuilder.CreateStore(readBack, sink);
+  calleeBuilder.CreateRetVoid();
+
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "mutated_stack_caller",
+      module);
+  llvm::BasicBlock *callerEntry =
+      llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::IRBuilder<> callerBuilder(callerEntry);
+  llvm::AllocaInst *frame = callerBuilder.CreateAlloca(
+      llvm::ArrayType::get(i8Type, 16), nullptr, "notdec_stack.native");
+  callerBuilder.CreateCall(keep, {frame});
+  llvm::Value *callerRsp =
+      loadRegister(callerBuilder, rsp, "RSP", "RSP.entry");
+  llvm::Value *adjustedRsp = callerBuilder.CreateSub(
+      callerRsp, llvm::ConstantInt::get(i64Type, 8), "RSP.adjust");
+  storeRegister(callerBuilder, rsp, adjustedRsp, "RSP");
+  llvm::Value *outgoing = callerBuilder.CreateInBoundsGEP(
+      i8Type, frame, llvm::ConstantInt::get(i64Type, 8), "outgoing.slot");
+  callerBuilder.CreateStore(llvm::ConstantInt::get(i32Type, 7), outgoing);
+  callerBuilder.CreateCall(callee);
+  callerBuilder.CreateRetVoid();
+
+  (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  bool ok = expect(summary.RemainingBoundaryNodes == 0,
+                   "mutated stack parameter test left boundary nodes");
+  callee = module.getFunction("mutated_stack_callee");
+  caller = module.getFunction("mutated_stack_caller");
+  ok &= expect(callee != nullptr && caller != nullptr,
+               "mutated stack parameter functions are missing");
+  if (callee != nullptr) {
+    ok &= expect(callee->arg_size() == 1,
+                 "mutated incoming stack parameter was not materialized");
+    if (callee->arg_size() == 1) {
+      ok &= expect(callee->getArg(0)->getName() == "stack+8.arg",
+                   "mutated stack parameter has the wrong name");
+    }
+    const llvm::StoreInst *sinkStore = findStoreToGlobal(*callee, sink);
+    const auto *updated =
+        sinkStore == nullptr
+            ? nullptr
+            : llvm::dyn_cast<llvm::BinaryOperator>(
+                  sinkStore->getValueOperand());
+    const bool addsFive =
+        updated != nullptr && updated->getOpcode() == llvm::Instruction::Add &&
+        ((updated->getOperand(0) == callee->getArg(0) &&
+          llvm::isa<llvm::ConstantInt>(updated->getOperand(1))) ||
+         (updated->getOperand(1) == callee->getArg(0) &&
+          llvm::isa<llvm::ConstantInt>(updated->getOperand(0))));
+    ok &= expect(addsFive,
+                 "read-back value is not the modified stack parameter");
+  }
+  ok &= expect(countLoadsOfGlobal(module, rsp) == 0,
+               "mutated stack parameter test kept a %RSP.entry load");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after mutated stack param test");
+}
+
 } // namespace
 
 int main() {
@@ -2704,5 +3049,8 @@ int main() {
   ok &= testEraseMultiHopAndColdBlockPreservedCalleeSavedSaves();
   ok &= testInternalVarArgCallSkipsNonParamCallerEntryRegisters();
   ok &= testStdlibRbTreeInsertAndRebalanceIsVoid();
+  ok &= testCallsiteSpOffsetPreservesNonZeroFrameStackArg();
+  ok &= testOverlappingStackParamLoadsMergeToWidestSlot();
+  ok &= testMutatedIncomingStackParamRewritesLoadsAndStoresToLocalAlloca();
   return ok ? 0 : 1;
 }

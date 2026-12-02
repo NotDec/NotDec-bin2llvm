@@ -880,6 +880,27 @@ private:
     return true;
   }
 
+  // Phase 1 固化的调用点 SP 偏移（相对 notdec_stack.native）。局部 SSA 之后
+  // @RSP 写已经不存在，这个 metadata 是唯一还能复原栈实参槽的证据。
+  std::optional<int64_t>
+  callsiteStackPointerOffset(llvm::CallBase &call) const {
+    llvm::MDNode *node = call.getMetadata("notdec.callsite_sp_offset");
+    if (node == nullptr || node->getNumOperands() != 1) {
+      return std::nullopt;
+    }
+    auto *constant = llvm::dyn_cast_or_null<llvm::ConstantAsMetadata>(
+        node->getOperand(0).get());
+    if (constant == nullptr) {
+      return std::nullopt;
+    }
+    auto *integer = llvm::dyn_cast_or_null<llvm::ConstantInt>(
+        constant->getValue());
+    if (integer == nullptr) {
+      return std::nullopt;
+    }
+    return integer->getSExtValue();
+  }
+
   std::optional<int64_t>
   callerFrameOffsetForStackSlot(llvm::CallBase &call,
                                 const NativeSignatureSlot &slot) {
@@ -889,6 +910,9 @@ private:
     }
     int64_t delta = static_cast<int64_t>(slot.StackOffset) -
                     static_cast<int64_t>(Abi.StackShift);
+    if (std::optional<int64_t> spOffset = callsiteStackPointerOffset(call)) {
+      return *spOffset + delta;
+    }
     NativeStackAddressAnalysis *analysis = stackAnalysis(*function);
     if (analysis == nullptr) {
       return delta;

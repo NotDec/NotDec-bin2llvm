@@ -1,6 +1,7 @@
 #include "notdec-bin2llvm/passes/register/NativeLocalRegisterSSA.h"
 
 #include "RegisterEliminationInternal.h"
+#include "RegisterSummaryInternal.h"
 
 #include "notdec-bin2llvm/passes/register/NativeRegisterSummary.h"
 #include "notdec-bin2llvm/passes/stack/NativeSpillReloadForward.h"
@@ -9,9 +10,12 @@
 
 #include "llvm/Analysis/CGSCCPassManager.h"
 #include "llvm/Analysis/LoopAnalysisManager.h"
+#include "llvm/IR/Constants.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/GlobalVariable.h"
 #include "llvm/IR/InstIterator.h"
+#include "llvm/IR/Instructions.h"
+#include "llvm/IR/Metadata.h"
 #include "llvm/IR/PassManager.h"
 #include "llvm/IR/Verifier.h"
 #include "llvm/Support/Format.h"
@@ -43,6 +47,84 @@ void printLocalTiming(llvm::StringRef what, double seconds) {
   if (localTimingEnabled()) {
     llvm::errs() << "[timing] local-register-ssa " << what << ": "
                  << llvm::format("%.2f", seconds) << " s\n";
+  }
+}
+
+// 在局部 range SSA 清理 @RSP 读写之前，把每个可分析调用点的当前 SP
+// 相对 notdec_stack.native 的字节偏移固化成临时 metadata。Phase 2/3 只
+// 看到清理后的 IR，无法再重建该偏移；没有它时 ABI 栈实参槽会被错误地
+// 映射到 native frame+0。
+void captureCallsiteStackPointerOffsets(llvm::Module &module,
+                                        llvm::StringRef stackPointerName) {
+  if (stackPointerName.empty()) {
+    return;
+  }
+  llvm::GlobalVariable *stackPointer =
+      findNativeStackPointerGlobal(module, stackPointerName);
+  if (stackPointer == nullptr) {
+    return;
+  }
+  llvm::Type *i64 = llvm::Type::getInt64Ty(module.getContext());
+  for (llvm::Function &function : module) {
+    if (function.isDeclaration() || function.empty()) {
+      continue;
+    }
+    std::optional<std::pair<llvm::AllocaInst *, int64_t>> frame =
+        nativeFrameOrigin(function);
+    if (!frame) {
+      continue;
+    }
+    // nativeFrameOrigin 把 alloca 起点定位在 EntrySP - frameSize。
+    int64_t frameSize = -frame->second;
+    if (frameSize <= 0) {
+      continue;
+    }
+    // 叶函数没有可分析的调用点，没必要为它建整函数的栈地址定点。
+    bool hasCall = false;
+    for (llvm::Instruction &inst : llvm::instructions(function)) {
+      auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+      if (call != nullptr && isAnalyzableCall(*call)) {
+        hasCall = true;
+        break;
+      }
+    }
+    if (!hasCall) {
+      continue;
+    }
+    NativeStackAddressAnalysis analysis(function, stackPointer,
+                                        stackPointerName);
+    for (llvm::Instruction &inst : llvm::instructions(function)) {
+      auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+      if (call == nullptr || !isAnalyzableCall(*call)) {
+        continue;
+      }
+      std::optional<NativeStackAddress> address =
+          analysis.stackPointerBefore(*call);
+      if (!address) {
+        continue;
+      }
+      int64_t frameOffset = 0;
+      if (address->Kind == NativeStackAddressKind::NativeFrame) {
+        // 其它 alloca 的偏移不能套到本函数的 notdec_stack.native 上。
+        if (address->Base != frame->first) {
+          continue;
+        }
+        frameOffset = address->Offset;
+      } else if (address->Kind == NativeStackAddressKind::EntryStackPointer) {
+        // frame 覆盖 [EntrySP - frameSize, EntrySP)，入口偏移 entryOff
+        // 对应的帧内偏移是 entryOff + frameSize。
+        frameOffset = address->Offset - frame->second;
+      } else {
+        continue;
+      }
+      if (frameOffset < 0 || frameOffset >= frameSize) {
+        continue;
+      }
+      llvm::Metadata *fields[] = {llvm::ConstantAsMetadata::get(
+          llvm::ConstantInt::get(i64, frameOffset))};
+      call->setMetadata("notdec.callsite_sp_offset",
+                        llvm::MDNode::get(module.getContext(), fields));
+    }
   }
 }
 
@@ -184,6 +266,9 @@ runNativeLocalRegisterSSA(llvm::Module &module,
   printLocalTiming("canonicalize", localSecondsSince(tPhase));
   tPhase = std::chrono::steady_clock::now();
   AbiFacts abi = collectAbiFacts(module, units);
+  // 必须在 vararg 改写 / spill-reload 前向等前置规整之前采集：这些步骤可能
+  // 删除或改写 @RSP 的 store。也必须在 builder 删除 @RSP 读写之前。
+  captureCallsiteStackPointerOffsets(module, abi.StackPointer);
 
   if (options.RunPreNormalization && options.EnableVarArgRecovery) {
     // 变参序言恢复：否则保存区会把 6 个 GPR + 8 个 XMM 全变成假形参。

@@ -8,6 +8,8 @@
 #include "notdec-bin2llvm/passes/register/NativeRegisterDemandAnalysis.h"
 
 #include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/ADT/SmallVector.h"
+#include "llvm/IR/CFG.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/Dominators.h"
@@ -16,6 +18,7 @@
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/Instructions.h"
+#include "llvm/IR/Metadata.h"
 #include "llvm/IR/Module.h"
 #include "llvm/Passes/PassBuilder.h"
 #include "llvm/Support/raw_ostream.h"
@@ -543,6 +546,21 @@ void runInterfaceSimplification(llvm::Module &module) {
   llvm::ModulePassManager modulePasses;
   modulePasses.addPass(llvm::StripDeadPrototypesPass());
   modulePasses.run(module, moduleAnalysis);
+}
+
+// !notdec.callsite_sp_offset 只是 Phase 1 到 Phase 3 之间的临时交接，
+// 不属于最终 IR。
+void removeCallsiteStackPointerOffsetMetadata(llvm::Module &module) {
+  for (llvm::Function &function : module) {
+    if (function.isDeclaration()) {
+      continue;
+    }
+    for (llvm::Instruction &instruction : llvm::instructions(function)) {
+      if (instruction.getMetadata("notdec.callsite_sp_offset") != nullptr) {
+        instruction.setMetadata("notdec.callsite_sp_offset", nullptr);
+      }
+    }
+  }
 }
 
 } // namespace
@@ -1746,6 +1764,27 @@ private:
         .first->second.get();
   }
 
+  // Phase 1 固化的调用点 SP 偏移（相对 notdec_stack.native）。局部 SSA 之后
+  // @RSP 写已经不存在，这个 metadata 是唯一还能复原栈实参槽的证据。
+  std::optional<int64_t>
+  callsiteStackPointerOffset(llvm::CallBase &call) const {
+    llvm::MDNode *node = call.getMetadata("notdec.callsite_sp_offset");
+    if (node == nullptr || node->getNumOperands() != 1) {
+      return std::nullopt;
+    }
+    auto *constant = llvm::dyn_cast_or_null<llvm::ConstantAsMetadata>(
+        node->getOperand(0).get());
+    if (constant == nullptr) {
+      return std::nullopt;
+    }
+    auto *integer = llvm::dyn_cast_or_null<llvm::ConstantInt>(
+        constant->getValue());
+    if (integer == nullptr) {
+      return std::nullopt;
+    }
+    return integer->getSExtValue();
+  }
+
   std::optional<int64_t>
   callerFrameOffsetForStackSlot(llvm::CallBase &call,
                                 const NativeSignatureSlot &slot) {
@@ -1755,6 +1794,9 @@ private:
     }
     int64_t delta = static_cast<int64_t>(slot.StackOffset) -
                     static_cast<int64_t>(Abi.StackShift);
+    if (std::optional<int64_t> spOffset = callsiteStackPointerOffset(call)) {
+      return *spOffset + delta;
+    }
     NativeStackAddressAnalysis *analysis = stackAnalysis(*function);
     if (analysis == nullptr) {
       return delta;
@@ -1766,6 +1808,12 @@ private:
     return delta;
   }
 
+  // 有界反向 CFG 到达写搜索。旧实现只接受支配调用点的 store，分支内写入
+  // 实参槽时会漏找；这里沿前驱块收集所有到达写：
+  //   - 唯一到达写；
+  //   - 或多条到达写但 value 操作数相同，且该值在调用点可用；
+  // 才返回该 store。不同值的多条分支写入保守返回 nullptr（由调用方按缺参
+  // 处理，避免把某条分支的值错误地用到所有路径上）。
   llvm::StoreInst *findStackStoreBefore(llvm::CallBase &call,
                                         int64_t frameOffset, uint64_t size) {
     llvm::Function *function = call.getFunction();
@@ -1776,43 +1824,109 @@ private:
     if (analysis == nullptr) {
       return nullptr;
     }
-    llvm::DominatorTree &dominator = dominatorTree(*function);
-    llvm::StoreInst *best = nullptr;
-    uint64_t bestOrder = 0;
-    uint64_t order = 0;
-    for (llvm::BasicBlock &block : *function) {
-      for (llvm::Instruction &inst : block) {
-        ++order;
-        auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst);
+    const llvm::DataLayout &layout = Module.getDataLayout();
+    const int64_t wantedEnd = frameOffset + static_cast<int64_t>(size);
+    auto storeRange = [&](llvm::StoreInst &store, int64_t &begin,
+                          int64_t &end) {
+      std::optional<NativeStackAddress> address =
+          analysis->addressForPointer(store.getPointerOperand());
+      if (!address || address->Kind != NativeStackAddressKind::NativeFrame) {
+        return false;
+      }
+      uint64_t storeSize =
+          layout.getTypeStoreSize(store.getValueOperand()->getType())
+              .getFixedValue();
+      if (storeSize == 0) {
+        return false;
+      }
+      begin = address->Offset;
+      end = begin + static_cast<int64_t>(storeSize);
+      return begin < wantedEnd && frameOffset < end;
+    };
+
+    llvm::SmallVector<llvm::StoreInst *, 8> reaching;
+    llvm::SmallPtrSet<llvm::StoreInst *, 8> emitted;
+    bool conflict = false;
+    auto emit = [&](llvm::StoreInst *store) {
+      if (store == nullptr || !emitted.insert(store).second) {
+        return;
+      }
+      if (!reaching.empty() &&
+          reaching.front()->getValueOperand() != store->getValueOperand()) {
+        conflict = true;
+      }
+      reaching.push_back(store);
+    };
+
+    uint64_t blockBudget = 256;
+    bool budgetExhausted = false;
+    auto scanBlock = [&](llvm::BasicBlock *block, bool onlyBefore) {
+      if (blockBudget == 0) {
+        budgetExhausted = true;
+        return false;
+      }
+      --blockBudget;
+      bool killed = false;
+      for (auto it = block->rbegin(); it != block->rend(); ++it) {
+        if (onlyBefore && !it->comesBefore(&call)) {
+          continue;
+        }
+        auto *store = llvm::dyn_cast<llvm::StoreInst>(&*it);
         if (store == nullptr) {
           continue;
         }
-        std::optional<NativeStackAddress> address =
-            analysis->addressForPointer(store->getPointerOperand());
-        if (!address ||
-            address->Kind != NativeStackAddressKind::NativeFrame ||
-            address->Offset >= frameOffset + static_cast<int64_t>(size) ||
-            frameOffset >= address->Offset +
-                               static_cast<int64_t>(Module.getDataLayout()
-                                                       .getTypeStoreSize(
-                                                           store->getValueOperand()
-                                                               ->getType())
-                                                       .getFixedValue())) {
+        int64_t begin = 0;
+        int64_t end = 0;
+        if (!storeRange(*store, begin, end)) {
           continue;
         }
-        bool reaches = store->getParent() == call.getParent()
-                           ? store->comesBefore(&call)
-                           : dominator.dominates(store, &call);
-        if (!reaches) {
-          continue;
-        }
-        if (best == nullptr || order > bestOrder) {
-          best = store;
-          bestOrder = order;
+        emit(store);
+        if (begin <= frameOffset && end >= wantedEnd) {
+          killed = true;
+          break;
         }
       }
+      return killed;
+    };
+
+    llvm::BasicBlock *initialBlock = call.getParent();
+    if (initialBlock == nullptr) {
+      return nullptr;
     }
-    return best;
+    // 先只看调用点之前：本块内更早的完全覆盖写被更近的写杀死。initialBlock
+    // 不放进 visitedBlocks，回边携带的块尾写仍会在前驱扫描时看到。
+    bool killed = scanBlock(initialBlock, /*onlyBefore=*/true);
+    llvm::SmallVector<llvm::BasicBlock *, 32> worklist;
+    llvm::SmallPtrSet<llvm::BasicBlock *, 32> visitedBlocks;
+    if (!budgetExhausted && !killed) {
+      for (llvm::BasicBlock *predecessor : llvm::predecessors(initialBlock)) {
+        worklist.push_back(predecessor);
+      }
+    }
+    while (!worklist.empty() && !budgetExhausted) {
+      llvm::BasicBlock *block = worklist.pop_back_val();
+      if (block == nullptr || !visitedBlocks.insert(block).second) {
+        continue;
+      }
+      if (scanBlock(block, /*onlyBefore=*/false) || budgetExhausted) {
+        continue;
+      }
+      for (llvm::BasicBlock *predecessor : llvm::predecessors(block)) {
+        worklist.push_back(predecessor);
+      }
+    }
+    if (budgetExhausted || conflict || reaching.empty()) {
+      return nullptr;
+    }
+    llvm::Value *value = reaching.front()->getValueOperand();
+    if (auto *definition = llvm::dyn_cast<llvm::Instruction>(value)) {
+      // 到达写的值必须真的支配调用点，否则把它作为调用实参是非法 IR。
+      if (definition->getParent() == nullptr ||
+          !dominatorTree(*function).dominates(definition, &call)) {
+        return nullptr;
+      }
+    }
+    return reaching.front();
   }
 
   bool stackValueFitsSlot(llvm::Value *value,
@@ -2552,6 +2666,80 @@ private:
     }
   }
 
+  // 从合并后的栈形参里取出一次访问所需的字节片段（小端）：先按相对字节
+  // 偏移右移，再截到访问类型。访问比槽窄时截断，相同宽度时直接复用。
+  llvm::Value *extractStackSlotValue(llvm::IRBuilder<> &builder,
+                                     llvm::Value *argument,
+                                     uint64_t relativeBytes,
+                                     llvm::Type *accessType,
+                                     llvm::StringRef name) {
+    if (argument == nullptr || accessType == nullptr ||
+        !accessType->isSized()) {
+      return nullptr;
+    }
+    llvm::Type *argType = argument->getType();
+    if (!argType->isSized()) {
+      return nullptr;
+    }
+    if (relativeBytes == 0 && argType == accessType) {
+      return argument;
+    }
+    unsigned accessBits = accessType->getScalarSizeInBits();
+    unsigned argBits = argType->getScalarSizeInBits();
+    if (accessBits == 0 || argBits == 0) {
+      return nullptr;
+    }
+    llvm::Type *argIntType =
+        llvm::IntegerType::get(accessType->getContext(), argBits);
+    llvm::Value *bits = argument;
+    if (!argType->isIntegerTy()) {
+      if (!argType->isFloatingPointTy()) {
+        return nullptr;
+      }
+      bits = builder.CreateBitCast(argument, argIntType,
+                                   name + ".bits");
+    }
+    if (relativeBytes != 0) {
+      uint64_t shift = relativeBytes * 8;
+      if (shift >= argBits) {
+        return nullptr;
+      }
+      bits = builder.CreateLShr(bits,
+                                llvm::ConstantInt::get(argIntType, shift),
+                                name + ".shr");
+    }
+    if (accessType->isIntegerTy()) {
+      if (accessBits == argBits) {
+        return bits;
+      }
+      if (accessBits > argBits) {
+        return builder.CreateZExt(bits, accessType, name + ".zext");
+      }
+      return builder.CreateTrunc(bits, accessType, name + ".trunc");
+    }
+    if (accessType->isFloatingPointTy()) {
+      if (accessBits > argBits) {
+        return nullptr;
+      }
+      llvm::Value *narrow = bits;
+      if (accessBits != argBits) {
+        llvm::Type *accessIntType =
+            llvm::IntegerType::get(accessType->getContext(), accessBits);
+        narrow =
+            builder.CreateTrunc(bits, accessIntType, name + ".trunc");
+      }
+      return builder.CreateBitCast(narrow, accessType, name + ".cast");
+    }
+    return nullptr;
+  }
+
+  struct StackSlotAccess {
+    llvm::Instruction *Inst = nullptr;
+    uint64_t Offset = 0;
+    uint64_t Size = 0;
+    bool IsStore = false;
+  };
+
   void rewriteStackParamLoads(llvm::Function &function,
                              const SignatureShape &shape) {
     bool hasStackParam = false;
@@ -2569,82 +2757,150 @@ private:
     if (analysis == nullptr) {
       return;
     }
-    std::vector<llvm::LoadInst *> loads;
+    const llvm::DataLayout &layout = Module.getDataLayout();
+    std::vector<StackSlotAccess> accesses;
     for (llvm::Instruction &inst : llvm::instructions(function)) {
+      llvm::Value *pointer = nullptr;
+      llvm::Type *type = nullptr;
+      bool isStore = false;
       if (auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst)) {
-        loads.push_back(load);
-      }
-    }
-    for (llvm::LoadInst *load : loads) {
-      if (load == nullptr || load->getParent() == nullptr ||
-          !load->getType()->isSized()) {
+        if (!load->getType()->isSized()) {
+          continue;
+        }
+        pointer = load->getPointerOperand();
+        type = load->getType();
+      } else if (auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+        if (!store->getValueOperand()->getType()->isSized()) {
+          continue;
+        }
+        pointer = store->getPointerOperand();
+        type = store->getValueOperand()->getType();
+        isStore = true;
+      } else {
         continue;
       }
       std::optional<NativeStackAddress> address =
-          analysis->addressForPointer(load->getPointerOperand());
+          analysis->addressForPointer(pointer);
       if (!address ||
           address->Kind != NativeStackAddressKind::EntryStackPointer ||
           address->Offset < 0) {
         continue;
       }
-      uint64_t loadSize =
-          Module.getDataLayout().getTypeStoreSize(load->getType())
-              .getFixedValue();
-      if (loadSize == 0) {
+      uint64_t size = layout.getTypeStoreSize(type).getFixedValue();
+      if (size == 0) {
         continue;
       }
-      const NativeSignatureSlot *matched = nullptr;
-      for (const NativeSignatureSlot &slot : shape.Params) {
-        if (slot.Kind != NativeSignatureSlotKind::IntegerStack &&
-            slot.Kind != NativeSignatureSlotKind::FloatStack) {
-          continue;
-        }
-        uint64_t slotSize = slot.StackSize;
-        if (slotSize == 0) {
-          llvm::Type *type = slotType(slot);
-          if (type == nullptr || !type->isSized()) {
-            continue;
-          }
-          slotSize =
-              Module.getDataLayout().getTypeStoreSize(type).getFixedValue();
-        }
-        if (static_cast<uint64_t>(address->Offset) < slot.StackOffset ||
-            static_cast<uint64_t>(address->Offset) + loadSize >
-                slot.StackOffset + slotSize) {
-          continue;
-        }
-        if (stackValueFitsSlot(load, slot)) {
-          matched = &slot;
-          break;
-        }
-      }
-      if (matched == nullptr) {
+      accesses.push_back(StackSlotAccess{&inst,
+                                         static_cast<uint64_t>(address->Offset),
+                                         size, isStore});
+    }
+    if (accesses.empty()) {
+      return;
+    }
+
+    unsigned paramIndex = 0;
+    for (const NativeSignatureSlot &slot : shape.Params) {
+      llvm::Argument *argument =
+          paramIndex < function.arg_size() ? function.getArg(paramIndex)
+                                           : nullptr;
+      ++paramIndex;
+      if (slot.Kind != NativeSignatureSlotKind::IntegerStack &&
+          slot.Kind != NativeSignatureSlotKind::FloatStack) {
         continue;
-      }
-      llvm::Argument *argument = nullptr;
-      unsigned index = 0;
-      for (llvm::Argument &arg : function.args()) {
-        if (index >= shape.Params.size()) {
-          break;
-        }
-        if (&shape.Params[index] == matched) {
-          argument = &arg;
-          break;
-        }
-        ++index;
       }
       if (argument == nullptr) {
         continue;
       }
-      llvm::IRBuilder<> builder(load);
-      llvm::Value *value =
-          coerceStackValue(builder, argument, load->getType(),
-                           "stack.arg.load");
-      if (value == nullptr) {
+      uint64_t slotSize = slot.StackSize;
+      if (slotSize == 0) {
+        llvm::Type *type = slotType(slot);
+        if (type == nullptr || !type->isSized()) {
+          continue;
+        }
+        slotSize = layout.getTypeStoreSize(type).getFixedValue();
+      }
+      if (slotSize == 0) {
         continue;
       }
-      load->replaceAllUsesWith(value);
-      load->eraseFromParent();
+      const uint64_t slotEnd = slot.StackOffset + slotSize;
+      std::vector<size_t> contained;
+      bool mutated = false;
+      bool unsafe = false;
+      for (size_t index = 0; index < accesses.size(); ++index) {
+        const StackSlotAccess &access = accesses[index];
+        const uint64_t accessEnd = access.Offset + access.Size;
+        bool overlaps =
+            access.Offset < slotEnd && slot.StackOffset < accessEnd;
+        if (!overlaps) {
+          continue;
+        }
+        bool isContained = access.Offset >= slot.StackOffset &&
+                           accessEnd <= slotEnd;
+        if (!isContained) {
+          // 跨槽 store 不能只改到局部 alloca：它还会写槽外字节。
+          if (access.IsStore) {
+            unsafe = true;
+            break;
+          }
+          continue;
+        }
+        contained.push_back(index);
+        if (access.IsStore) {
+          mutated = true;
+        }
+      }
+      if (unsafe || contained.empty()) {
+        continue;
+      }
+      std::string slotName =
+          slot.AbiName.empty() ? "stack.local" : slot.AbiName;
+      if (!mutated) {
+        for (size_t index : contained) {
+          StackSlotAccess &access = accesses[index];
+          if (access.IsStore || access.Inst == nullptr ||
+              access.Inst->getParent() == nullptr) {
+            continue;
+          }
+          auto *load = llvm::cast<llvm::LoadInst>(access.Inst);
+          llvm::IRBuilder<> builder(load);
+          llvm::Value *value = extractStackSlotValue(
+              builder, argument, access.Offset - slot.StackOffset,
+              load->getType(), slotName + ".load");
+          if (value == nullptr) {
+            continue;
+          }
+          load->replaceAllUsesWith(value);
+          load->eraseFromParent();
+          access.Inst = nullptr;
+        }
+        continue;
+      }
+      // 被原地修改的入口栈参数槽：入口处 local alloca 承载形参初始值，再把
+      // 区间内所有 load/store 改到这个局部对象。后续 InstCombine 会把
+      // store->load 前向成 SSA，既保留“修改后值”的语义，也彻底去掉
+      // %RSP.entry 的使用者。
+      llvm::BasicBlock &entryBlock = function.getEntryBlock();
+      llvm::IRBuilder<> entryBuilder(&entryBlock, entryBlock.begin());
+      llvm::AllocaInst *local = entryBuilder.CreateAlloca(
+          argument->getType(), nullptr, slotName + ".local");
+      entryBuilder.CreateStore(argument, local);
+      for (size_t index : contained) {
+        StackSlotAccess &access = accesses[index];
+        if (access.Inst == nullptr || access.Inst->getParent() == nullptr) {
+          continue;
+        }
+        uint64_t relative = access.Offset - slot.StackOffset;
+        llvm::IRBuilder<> builder(access.Inst);
+        llvm::Value *pointer = local;
+        if (relative != 0) {
+          pointer = builder.CreateInBoundsGEP(
+              llvm::Type::getInt8Ty(Module.getContext()), local,
+              llvm::ConstantInt::get(
+                  llvm::Type::getInt64Ty(Module.getContext()), relative),
+              slotName + ".local.ptr");
+        }
+        access.Inst->setOperand(access.IsStore ? 1 : 0, pointer);
+      }
     }
   }
 
@@ -2889,6 +3145,7 @@ private:
     // Phase 1 交接的未知外部固定前缀和间接调用输入槽也是临时 metadata。
     removeNativeExternalInputMetadata(Module);
     removeNativeIndirectInputMetadata(Module);
+    removeCallsiteStackPointerOffsetMetadata(Module);
   }
 
   llvm::Module &Module;

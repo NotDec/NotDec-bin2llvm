@@ -480,20 +480,38 @@ void appendInternalStackParams(
   }
   NativeStackAddressAnalysis stackAddresses(function, stackPointer->Global,
                                             abi.StackPointer);
-  std::map<std::pair<uint64_t, unsigned>, NativeSignatureSlot> stackSlots;
+  // 按 StackOffset 分组：同一偏移的 i8 + i32 读是同一个 ABI 栈槽的不同
+  // 宽度访问，必须合并成单个最宽形参。按 (offset, sizeBits) 建键会生成
+  // stack+8.arg / stack+8.arg1 两个重叠形参，调用点无法同时绑定。
+  std::map<uint64_t, NativeSignatureSlot> stackSlots;
   for (llvm::Instruction &inst : llvm::instructions(function)) {
     auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst);
     if (load == nullptr || load->use_empty()) {
       continue;
     }
-    if (std::optional<NativeSignatureSlot> slot =
-            stackInputSlotForLoad(*load, stackAddresses, abi)) {
-      stackSlots.emplace(std::make_pair(slot->StackOffset, slot->SizeBits),
-                         *slot);
+    std::optional<NativeSignatureSlot> slot =
+        stackInputSlotForLoad(*load, stackAddresses, abi);
+    if (!slot) {
+      continue;
+    }
+    auto found = stackSlots.find(slot->StackOffset);
+    if (found == stackSlots.end()) {
+      stackSlots.emplace(slot->StackOffset, *slot);
+      continue;
+    }
+    // 保留最宽槽；等宽时优先整数类型（栈形参按整数字节槽承载）。
+    bool wider = found->second.SizeBits < slot->SizeBits;
+    bool preferInteger =
+        found->second.SizeBits == slot->SizeBits &&
+        found->second.LlvmType != nullptr && slot->LlvmType != nullptr &&
+        !found->second.LlvmType->isIntegerTy() &&
+        slot->LlvmType->isIntegerTy();
+    if (wider || preferInteger) {
+      found->second = *slot;
     }
   }
-  for (const auto &[key, slot] : stackSlots) {
-    (void)key;
+  for (const auto &[offset, slot] : stackSlots) {
+    (void)offset;
     shape.Params.push_back(slot);
   }
 }
