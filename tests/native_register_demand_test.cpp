@@ -1931,6 +1931,84 @@ bool testRootKnownVoidClobberPathRespectsPreservingHelper() {
                         "module failed verifier after preserving helper root");
 }
 
+// 用户 signature pin 必须直接决定 Phase 2 的 LiveOut / EntryDemanded：
+// Returns 非空时只注入用户钉死的位（i8 而不是 ABI i64）；Returns 为空时
+// 精确表示 void，完全跳过 ABI 返回槽注入。Params 不受 MayUseEntry 裁剪。
+bool testPinnedSignatureInjectsExactLiveOutAndEntryDemand() {
+  llvm::LLVMContext context;
+  llvm::Module module("demand-pinned-signature", context);
+  attachTestAbi(module);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  auto *sink = new llvm::GlobalVariable(
+      module, llvm::Type::getInt64Ty(context), false,
+      llvm::GlobalValue::ExternalLinkage, nullptr, "pin_sink");
+
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  auto makeRoot = [&](llvm::StringRef name,
+                      uint64_t returnConstant) -> llvm::Function * {
+    llvm::Function *root = llvm::Function::Create(
+        voidType, llvm::GlobalValue::InternalLinkage, name, module);
+    llvm::BasicBlock *entry = llvm::BasicBlock::Create(context, "entry", root);
+    llvm::IRBuilder<> builder(entry);
+    builder.CreateStore(loadRegister(builder, rdi, "RDI", "pinned.arg"), sink);
+    storeRegister(builder, rax,
+                  llvm::ConstantInt::get(llvm::Type::getInt64Ty(context),
+                                         returnConstant),
+                  "RAX");
+    builder.CreateRetVoid();
+    return root;
+  };
+  makeRoot("pinned_i8_root", 1);
+  makeRoot("pinned_void_root", 7);
+
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+
+  notdec::bin2llvm::NativeSignaturePin i8Pin;
+  i8Pin.Params.push_back(notdec::bin2llvm::NativeRegisterSlotSpec{"RDI", 64});
+  i8Pin.Returns.push_back(
+      notdec::bin2llvm::NativeRegisterSlotSpec{"RAX", 8});
+  notdec::bin2llvm::NativeSignaturePin voidPin;
+  voidPin.Params.push_back(notdec::bin2llvm::NativeRegisterSlotSpec{"RDI", 64});
+
+  notdec::bin2llvm::NativeRegisterDemandOptions options;
+  options.PinnedSignatures["pinned_i8_root"] = i8Pin;
+  options.PinnedSignatures["pinned_void_root"] = voidPin;
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module, options);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  bool ok = expect(summary.IrUnchanged,
+                   "pinned signature demand analysis modified the module");
+  const auto *i8Facts = functionFacts(summary, "pinned_i8_root");
+  ok &= expect(i8Facts != nullptr, "pinned i8 root facts missing");
+  if (i8Facts != nullptr) {
+    const auto *raxFacts = registerFacts(*i8Facts, "RAX");
+    ok &= expect(raxFacts != nullptr && maskEquals(raxFacts->LiveOut, 64, 0xff),
+                 "pinned i8 return did not narrow LiveOut to low 8 bits");
+    const auto *rdiFacts = registerFacts(*i8Facts, "RDI");
+    ok &= expect(rdiFacts != nullptr &&
+                     maskEquals(rdiFacts->EntryDemanded, 64, ~0ULL),
+                 "pinned RDI parameter was not injected into EntryDemanded");
+  }
+  const auto *voidFacts = functionFacts(summary, "pinned_void_root");
+  ok &= expect(voidFacts != nullptr, "pinned void root facts missing");
+  if (voidFacts != nullptr) {
+    const auto *raxFacts = registerFacts(*voidFacts, "RAX");
+    ok &= expect(raxFacts == nullptr || maskEquals(raxFacts->LiveOut, 64, 0),
+                 "pinned empty Returns did not suppress ABI return LiveOut");
+    const auto *rdiFacts = registerFacts(*voidFacts, "RDI");
+    ok &= expect(rdiFacts != nullptr &&
+                     maskEquals(rdiFacts->EntryDemanded, 64, ~0ULL),
+                 "pinned void root RDI parameter was not injected");
+  }
+  return ok && verifyOk(module,
+                        "module failed verifier after pinned signature demand");
+}
+
 } // namespace
 
 int main() {
@@ -1957,5 +2035,6 @@ int main() {
   ok &= testLoopCarriedFrameStoreAfterLoadReachesNextIteration();
   ok &= testRootNormalReturnIgnoresNonReturnRegisterExit();
   ok &= testRootKnownVoidClobberPathRespectsPreservingHelper();
+  ok &= testPinnedSignatureInjectsExactLiveOutAndEntryDemand();
   return ok ? 0 : 1;
 }

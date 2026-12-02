@@ -338,6 +338,8 @@ bool runLocalRegisterSSAStage(const NativeStageConfig &Stage,
       Config.ResolvedExternalPrototypes.empty()
           ? Config.ExternalPrototypes
           : Config.ResolvedExternalPrototypes;
+  Options.ExternalPrototypes = Context.ExternalPrototypes;
+  Options.CallsiteHints = Context.CallsiteHints;
   for (const std::string &Register : Config.IgnoredRegisters) {
     Options.IgnoredRegisters.insert(Register);
   }
@@ -370,6 +372,14 @@ bool runRegisterDemandAnalysisStage(const NativeStageConfig &Stage,
   NativeRegisterDemandOptions Options;
   Options.PrintSummary = Config.PrintSummary;
   Options.Sound = Config.Sound;
+  Options.ExternalPrototypesJsonPath =
+      Config.ResolvedExternalPrototypes.empty()
+          ? Config.ExternalPrototypes
+          : Config.ResolvedExternalPrototypes;
+  Options.ExternalPrototypes = Context.ExternalPrototypes;
+  Options.PinnedSignatures = Context.PinnedSignatures;
+  Options.ForcedExternalAbiFunctions = Context.ForcedExternalAbiFunctions;
+  Options.ForcedInternalAbiFunctions = Context.ForcedInternalAbiFunctions;
   for (const std::string &Register : Config.IgnoredRegisters) {
     Options.IgnoredRegisters.insert(Register);
   }
@@ -397,6 +407,11 @@ bool runRegisterInterfaceRewriteStage(const NativeStageConfig &Stage,
       Config.ResolvedExternalPrototypes.empty()
           ? Config.ExternalPrototypesJsonPath
           : Config.ResolvedExternalPrototypes;
+  Options.ExternalPrototypes = Context.ExternalPrototypes;
+  Options.PinnedSignatures = Context.PinnedSignatures;
+  Options.ForcedExternalAbiFunctions = Context.ForcedExternalAbiFunctions;
+  Options.ForcedInternalAbiFunctions = Context.ForcedInternalAbiFunctions;
+  Options.CallsiteHints = Context.CallsiteHints;
   for (const std::string &Register : Config.IgnoredRegisters) {
     Options.IgnoredRegisters.insert(Register);
   }

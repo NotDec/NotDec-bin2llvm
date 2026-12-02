@@ -950,6 +950,22 @@ SignatureShape shapeForKnownExternal(
   if (known == nullptr) {
     return shape;
   }
+  // 用户显式声明的非标准寄存器传参槽优先于 fixed_args / typed_params。
+  auto appendExplicitParamSlots = [&]() -> bool {
+    llvm::Module *module = function.getParent();
+    if (module == nullptr) {
+      return false;
+    }
+    for (const NativeRegisterSlotSpec &spec : known->ParamSlots) {
+      std::optional<NativeSignatureSlot> slot =
+          explicitRegisterSlot(spec, units, *module);
+      if (!slot) {
+        return false;
+      }
+      shape.Params.push_back(*slot);
+    }
+    return true;
+  };
   if (!known->ReturnSlots.empty()) {
     // 显式多寄存器返回：一个 callee 可以同时在 RAX/XMM0 等多个寄存器里返回，
     // 每个槽自己带宽度（i128 之类可以直接铺到 ZMM0 的 128 位子范围）。
@@ -960,7 +976,11 @@ SignatureShape shapeForKnownExternal(
     unsigned integerIndex = 0;
     unsigned floatIndex = 0;
     unsigned stackIndex = 0;
-    if (!known->TypedParams.empty()) {
+    if (!known->ParamSlots.empty()) {
+      if (!appendExplicitParamSlots()) {
+        return SignatureShape{};
+      }
+    } else if (!known->TypedParams.empty()) {
       for (NativeExternalPrototype::ValueType type : known->TypedParams) {
         std::optional<NativeSignatureSlot> slot = typedParamSlot(
             type, integerIndex, floatIndex, stackIndex, units, abi, *module);
@@ -1001,7 +1021,11 @@ SignatureShape shapeForKnownExternal(
     unsigned integerIndex = 0;
     unsigned floatIndex = 0;
     unsigned stackIndex = 0;
-    if (!known->TypedParams.empty()) {
+    if (!known->ParamSlots.empty()) {
+      if (!appendExplicitParamSlots()) {
+        return shape;
+      }
+    } else if (!known->TypedParams.empty()) {
       for (NativeExternalPrototype::ValueType type : known->TypedParams) {
         std::optional<NativeSignatureSlot> slot = typedParamSlot(
             type, integerIndex, floatIndex, stackIndex, units, abi, *module);
@@ -1036,7 +1060,11 @@ SignatureShape shapeForKnownExternal(
   }
   shape.VarArg = known->VarArg;
   shape.MaxArgs = known->MaxArgs;
-  if (llvm::Module *module = function.getParent()) {
+  if (!known->ParamSlots.empty()) {
+    if (!appendExplicitParamSlots()) {
+      return SignatureShape{};
+    }
+  } else if (llvm::Module *module = function.getParent()) {
     for (unsigned index = 0; index < known->FixedArgs; ++index) {
       std::optional<NativeSignatureSlot> slot =
           untypedIntegerParamSlot(index, units, abi, *module);

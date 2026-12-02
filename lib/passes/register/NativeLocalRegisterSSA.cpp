@@ -28,6 +28,7 @@
 #include "llvm/Transforms/InstCombine/InstCombine.h"
 #include "llvm/Transforms/Scalar/BDCE.h"
 #include "llvm/Transforms/Scalar/SimplifyCFG.h"
+#include "llvm/Transforms/Utils/Local.h"
 
 #include <map>
 #include <string>
@@ -47,6 +48,168 @@ void printLocalTiming(llvm::StringRef what, double seconds) {
   if (localTimingEnabled()) {
     llvm::errs() << "[timing] local-register-ssa " << what << ": "
                  << llvm::format("%.2f", seconds) << " s\n";
+  }
+}
+
+// 调用点提示的身份匹配：caller 必须相同；block 非空时还要匹配基本块；
+// indirect=true 只匹配没有直接 callee 的调用，否则 callee 名必须相同。
+bool callsiteHintIdentityMatches(const NativeCallsiteHint &hint,
+                                 const llvm::CallBase &call) {
+  const llvm::Function *function = call.getFunction();
+  if (function == nullptr || hint.Caller != function->getName()) {
+    return false;
+  }
+  if (!hint.Block.empty() &&
+      (call.getParent() == nullptr ||
+       hint.Block != call.getParent()->getName())) {
+    return false;
+  }
+  llvm::Function *callee = call.getCalledFunction();
+  if (hint.Indirect) {
+    return callee == nullptr;
+  }
+  return callee != nullptr && !hint.Callee.empty() &&
+         hint.Callee == callee->getName();
+}
+
+// occurrence 是同一身份（caller/block/indirect 或 callee）下的 0 基序号。
+unsigned callsiteHintOccurrence(const NativeCallsiteHint &hint,
+                                const llvm::CallBase &call) {
+  unsigned occurrence = 0;
+  if (call.getFunction() == nullptr) {
+    return occurrence;
+  }
+  auto matchesBefore = [&](const llvm::Instruction &inst) {
+    if (&inst == &call) {
+      return false;
+    }
+    const auto *candidate = llvm::dyn_cast<llvm::CallBase>(&inst);
+    return candidate != nullptr &&
+           callsiteHintIdentityMatches(hint, *candidate);
+  };
+  if (!hint.Block.empty()) {
+    if (call.getParent() == nullptr) {
+      return occurrence;
+    }
+    for (const llvm::Instruction &inst : *call.getParent()) {
+      if (&inst == &call) {
+        break;
+      }
+      if (matchesBefore(inst)) {
+        ++occurrence;
+      }
+    }
+    return occurrence;
+  }
+  for (const llvm::BasicBlock &block : *call.getFunction()) {
+    for (const llvm::Instruction &inst : block) {
+      if (&inst == &call) {
+        return occurrence;
+      }
+      if (matchesBefore(inst)) {
+        ++occurrence;
+      }
+    }
+  }
+  return occurrence;
+}
+
+const NativeCallsiteHint *findCallsiteHint(
+    const llvm::CallBase &call,
+    llvm::ArrayRef<NativeCallsiteHint> hints) {
+  for (const NativeCallsiteHint &hint : hints) {
+    if (!callsiteHintIdentityMatches(hint, call)) {
+      continue;
+    }
+    if (callsiteHintOccurrence(hint, call) == hint.Occurrence) {
+      return &hint;
+    }
+  }
+  return nullptr;
+}
+
+std::optional<NativeRegisterCallInputSlot>
+callInputSlotForHintParam(const NativeRegisterSlotSpec &spec,
+                          const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
+                          llvm::Module &module) {
+  std::optional<NativeSignatureSlot> slot =
+      explicitRegisterSlot(spec, units, module);
+  if (!slot) {
+    return std::nullopt;
+  }
+  return callInputSlot(*slot);
+}
+
+// 用户标注的 noreturn 调用点：和已知外部原型一样截断其后继。
+bool truncateCallsiteHintNoReturnCalls(
+    llvm::Module &module, llvm::ArrayRef<NativeCallsiteHint> hints) {
+  std::vector<std::pair<llvm::Instruction *, llvm::Function *>> work;
+  for (llvm::Function &function : module) {
+    if (function.isDeclaration()) {
+      continue;
+    }
+    for (llvm::BasicBlock &block : function) {
+      for (llvm::Instruction &inst : block) {
+        auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+        if (call == nullptr || call->getNextNode() == nullptr) {
+          continue;
+        }
+        const NativeCallsiteHint *hint = findCallsiteHint(*call, hints);
+        if (hint == nullptr || !hint->NoReturn.has_value() ||
+            !*hint->NoReturn) {
+          continue;
+        }
+        work.push_back({call->getNextNode(), &function});
+        break;
+      }
+    }
+  }
+  std::set<llvm::Function *> changedFunctions;
+  for (auto [truncatePoint, function] : work) {
+    llvm::changeToUnreachable(truncatePoint);
+    changedFunctions.insert(function);
+  }
+  for (llvm::Function *function : changedFunctions) {
+    llvm::removeUnreachableBlocks(*function);
+  }
+  return !work.empty();
+}
+
+// 把逐调用点的变参个数固化成临时 metadata，供只读 Phase 2 与 Phase 3 消费。
+// 缺省的一侧用 -1 表示不限制。
+void attachCallsiteVarArgHintMetadata(
+    llvm::Module &module, llvm::ArrayRef<NativeCallsiteHint> hints) {
+  llvm::LLVMContext &context = module.getContext();
+  for (llvm::Function &function : module) {
+    if (function.isDeclaration()) {
+      continue;
+    }
+    for (llvm::Instruction &inst : llvm::instructions(function)) {
+      auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+      if (call == nullptr) {
+        continue;
+      }
+      const NativeCallsiteHint *hint = findCallsiteHint(*call, hints);
+      if (hint == nullptr ||
+          (!hint->VarArgIntArgs.has_value() &&
+           !hint->VarArgFloatArgs.has_value())) {
+        continue;
+      }
+      int64_t intCount =
+          hint->VarArgIntArgs ? static_cast<int64_t>(*hint->VarArgIntArgs) : -1;
+      int64_t floatCount = hint->VarArgFloatArgs
+                               ? static_cast<int64_t>(*hint->VarArgFloatArgs)
+                               : -1;
+      llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+      llvm::Metadata *fields[] = {
+          llvm::ConstantAsMetadata::get(
+              llvm::ConstantInt::get(i64, intCount, /*isSigned=*/true)),
+          llvm::ConstantAsMetadata::get(
+              llvm::ConstantInt::get(i64, floatCount, /*isSigned=*/true)),
+      };
+      call->setMetadata("notdec.callsite_vararg_hint",
+                        llvm::MDNode::get(context, fields));
+    }
   }
 }
 
@@ -223,11 +386,27 @@ runNativeLocalRegisterSSA(llvm::Module &module,
                    << errorMessage << '\n';
     }
   }
+  // 内联原型优先级最高，覆盖 JSON 与内置表。
+  for (const auto &[name, prototype] : options.ExternalPrototypes) {
+    externalPrototypes[name] = prototype;
+  }
   auto tStart = std::chrono::steady_clock::now();
   auto tPhase = tStart;
   // 已知 noreturn 调用的后继截断：结构规范化，且必须在局部 SSA 之前完成，
-  // 否则边界值会建立在不可达代码上。
-  truncateKnownNoReturnCalls(module, externalPrototypes);
+  // 否则边界值会建立在不可达代码上。用户通过 functions[].attributes 声明的
+  // doesNotReturn 与外部原型同等对待。
+  std::set<llvm::Function *> declaredNoReturnFunctions;
+  for (llvm::Function &function : module) {
+    if (function.doesNotReturn()) {
+      declaredNoReturnFunctions.insert(&function);
+    }
+  }
+  truncateKnownNoReturnCalls(module, externalPrototypes, nullptr,
+                             &declaredNoReturnFunctions);
+  truncateCallsiteHintNoReturnCalls(module, options.CallsiteHints);
+  // 变参提示在结构规整之前挂到真实调用指令上：此时还没有 call_in/call_out
+  // 边界 helper 干扰 occurrence，block 名也还是用户配置里看到的名字。
+  attachCallsiteVarArgHintMetadata(module, options.CallsiteHints);
   printLocalTiming("noreturn-truncation", localSecondsSince(tPhase));
   tPhase = std::chrono::steady_clock::now();
 
@@ -416,6 +595,32 @@ runNativeLocalRegisterSSA(llvm::Module &module,
     }
     indirectInputs.emplace(callsite.Call,
                            std::vector<NativeRegisterCallInputSlot>{});
+  }
+  // 用户显式给出的间接调用输入槽覆盖静态推断：空列表同样合法（0 参）。
+  for (llvm::Function &function : module) {
+    if (function.isDeclaration()) {
+      continue;
+    }
+    for (llvm::Instruction &inst : llvm::instructions(function)) {
+      auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+      if (call == nullptr) {
+        continue;
+      }
+      const NativeCallsiteHint *hint =
+          findCallsiteHint(*call, options.CallsiteHints);
+      if (hint == nullptr || !hint->Indirect || !hint->Params.has_value()) {
+        continue;
+      }
+      std::vector<NativeRegisterCallInputSlot> slots;
+      for (const NativeRegisterSlotSpec &spec : *hint->Params) {
+        std::optional<NativeRegisterCallInputSlot> slot =
+            callInputSlotForHintParam(spec, units, module);
+        if (slot) {
+          slots.push_back(std::move(*slot));
+        }
+      }
+      indirectInputs[call] = std::move(slots);
+    }
   }
   attachNativeIndirectInputMetadata(module, indirectInputs);
 

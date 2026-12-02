@@ -563,6 +563,129 @@ void removeCallsiteStackPointerOffsetMetadata(llvm::Module &module) {
   }
 }
 
+// !notdec.callsite_vararg_hint 同样是 Phase 1 → 2 → 3 的临时交接。
+void removeCallsiteVarArgHintMetadata(llvm::Module &module) {
+  for (llvm::Function &function : module) {
+    if (function.isDeclaration()) {
+      continue;
+    }
+    for (llvm::Instruction &instruction : llvm::instructions(function)) {
+      if (instruction.getMetadata("notdec.callsite_vararg_hint") != nullptr) {
+        instruction.setMetadata("notdec.callsite_vararg_hint", nullptr);
+      }
+    }
+  }
+}
+
+bool callsiteHintIdentityMatches(const NativeCallsiteHint &hint,
+                                 const llvm::CallBase &call) {
+  const llvm::Function *function = call.getFunction();
+  if (function == nullptr || hint.Caller != function->getName()) {
+    return false;
+  }
+  if (!hint.Block.empty() &&
+      (call.getParent() == nullptr ||
+       hint.Block != call.getParent()->getName())) {
+    return false;
+  }
+  llvm::Function *callee = call.getCalledFunction();
+  if (hint.Indirect) {
+    return callee == nullptr;
+  }
+  return callee != nullptr && !hint.Callee.empty() &&
+         hint.Callee == callee->getName();
+}
+
+unsigned callsiteHintOccurrence(const NativeCallsiteHint &hint,
+                                const llvm::CallBase &call) {
+  unsigned occurrence = 0;
+  if (call.getFunction() == nullptr) {
+    return occurrence;
+  }
+  auto matchesBefore = [&](const llvm::Instruction &inst) {
+    if (&inst == &call) {
+      return false;
+    }
+    const auto *candidate = llvm::dyn_cast<llvm::CallBase>(&inst);
+    return candidate != nullptr &&
+           callsiteHintIdentityMatches(hint, *candidate);
+  };
+  if (!hint.Block.empty()) {
+    if (call.getParent() == nullptr) {
+      return occurrence;
+    }
+    for (const llvm::Instruction &inst : *call.getParent()) {
+      if (&inst == &call) {
+        break;
+      }
+      if (matchesBefore(inst)) {
+        ++occurrence;
+      }
+    }
+    return occurrence;
+  }
+  for (const llvm::BasicBlock &block : *call.getFunction()) {
+    for (const llvm::Instruction &inst : block) {
+      if (&inst == &call) {
+        return occurrence;
+      }
+      if (matchesBefore(inst)) {
+        ++occurrence;
+      }
+    }
+  }
+  return occurrence;
+}
+
+const NativeCallsiteHint *findCallsiteHint(
+    const llvm::CallBase &call,
+    llvm::ArrayRef<NativeCallsiteHint> hints) {
+  for (const NativeCallsiteHint &hint : hints) {
+    if (!callsiteHintIdentityMatches(hint, call)) {
+      continue;
+    }
+    if (callsiteHintOccurrence(hint, call) == hint.Occurrence) {
+      return &hint;
+    }
+  }
+  return nullptr;
+}
+
+struct CallsiteVarArgHintCounts {
+  int64_t Int = -1;
+  int64_t Float = -1;
+};
+
+std::optional<CallsiteVarArgHintCounts>
+readCallsiteVarArgHint(const llvm::CallBase &call) {
+  llvm::MDNode *node = call.getMetadata("notdec.callsite_vararg_hint");
+  if (node == nullptr || node->getNumOperands() != 2) {
+    return std::nullopt;
+  }
+  auto readCount = [&](unsigned index) -> std::optional<int64_t> {
+    auto *constant = llvm::dyn_cast_or_null<llvm::ConstantAsMetadata>(
+        node->getOperand(index).get());
+    if (constant == nullptr) {
+      return std::nullopt;
+    }
+    auto *integer =
+        llvm::dyn_cast_or_null<llvm::ConstantInt>(constant->getValue());
+    if (integer == nullptr) {
+      return std::nullopt;
+    }
+    return integer->getSExtValue();
+  };
+  std::optional<int64_t> intCount = readCount(0);
+  std::optional<int64_t> floatCount = readCount(1);
+  if (!intCount || !floatCount) {
+    return std::nullopt;
+  }
+  CallsiteVarArgHintCounts counts;
+  counts.Int = *intCount;
+  counts.Float = *floatCount;
+  return counts;
+}
+
 } // namespace
 
 class InterfaceRewriter {
@@ -629,11 +752,72 @@ private:
                                            error);
       if (!loaded) {
         llvm::errs() << "register-interface-rewrite: " << error << "\n";
-        return;
+      } else {
+        for (auto &[name, prototype] : *loaded) {
+          Prototypes[name] = prototype;
+        }
       }
-      for (auto &[name, prototype] : *loaded) {
-        Prototypes[name] = prototype;
+    }
+    // 内联原型优先级最高：覆盖 JSON 与内置表。
+    for (const auto &[name, prototype] : Options.ExternalPrototypes) {
+      Prototypes[name] = prototype;
+    }
+  }
+
+  bool buildSlotsFromSpecs(llvm::ArrayRef<NativeRegisterSlotSpec> specs,
+                           std::vector<NativeSignatureSlot> &slots) {
+    slots.clear();
+    for (const NativeRegisterSlotSpec &spec : specs) {
+      std::optional<NativeSignatureSlot> slot =
+          explicitRegisterSlot(spec, Units, Module);
+      if (!slot) {
+        slots.clear();
+        return false;
       }
+      slots.push_back(std::move(*slot));
+    }
+    return true;
+  }
+
+  // 强制 ABI 约定与用户钉死签名在 Demand shape 之后应用：前者重跑相应
+  // convention 的 shape 规则，后者精确覆写参数/返回槽（空列表 = void）。
+  void applyForcedAbiAndPinnedShapes() {
+    if (Options.ForcedExternalAbiFunctions.empty() &&
+        Options.ForcedInternalAbiFunctions.empty() &&
+        Options.PinnedSignatures.empty()) {
+      return;
+    }
+    const std::map<llvm::Function *, FunctionSummaryFacts> facts =
+        synthesizeDemandFacts(Module, Demand, Units, Abi);
+    for (auto &[function, shape] : Shapes) {
+      const std::string name = function->getName().str();
+      if (Options.ForcedExternalAbiFunctions.count(name) != 0) {
+        shape = shapeForInternalFunction(*function, Units, facts, Abi,
+                                         AbiConvention::External,
+                                         /*allowMidRegisterParams=*/false);
+      } else if (Options.ForcedInternalAbiFunctions.count(name) != 0) {
+        shape = shapeForInternalFunction(*function, Units, facts, Abi,
+                                         AbiConvention::Internal,
+                                         /*allowMidRegisterParams=*/false);
+      }
+      auto pinIt = Options.PinnedSignatures.find(name);
+      if (pinIt == Options.PinnedSignatures.end()) {
+        continue;
+      }
+      SignatureShape pinned = shape;
+      if (!buildSlotsFromSpecs(pinIt->second.Params, pinned.Params)) {
+        llvm::errs() << "register-interface-rewrite: cannot resolve pinned "
+                        "params for "
+                     << name << "\n";
+        continue;
+      }
+      if (!buildSlotsFromSpecs(pinIt->second.Returns, pinned.Returns)) {
+        llvm::errs() << "register-interface-rewrite: cannot resolve pinned "
+                        "returns for "
+                     << name << "\n";
+        continue;
+      }
+      shape = std::move(pinned);
     }
   }
 
@@ -1040,6 +1224,36 @@ private:
         }
       }
     }
+
+    // 用户显式给出的间接调用 params/returns 最后覆写：params 在局部 SSA
+    // metadata 缺失时（例如直接从 Phase 2/3 快照起跑）也能生效；returns
+    // 包括显式空列表 []，必须压过保守返回槽补全与尾调用继承。
+    for (llvm::Function &function : Module) {
+      if (function.isDeclaration()) {
+        continue;
+      }
+      for (llvm::Instruction &inst : llvm::instructions(function)) {
+        auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+        if (call == nullptr || call->getCalledFunction() != nullptr) {
+          continue;
+        }
+        const NativeCallsiteHint *hint =
+            findCallsiteHint(*call, Options.CallsiteHints);
+        if (hint == nullptr ||
+            (!hint->Params.has_value() && !hint->Returns.has_value())) {
+          continue;
+        }
+        SignatureShape &shape = IndirectCallShapes[call];
+        if (hint->Params.has_value()) {
+          // 用户槽带显式宽度；Phase 1 metadata 只保留寄存器名，直接按提示
+          // 重建才能保留宽度。
+          (void)buildSlotsFromSpecs(*hint->Params, shape.Params);
+        }
+        if (hint->Returns.has_value()) {
+          (void)buildSlotsFromSpecs(*hint->Returns, shape.Returns);
+        }
+      }
+    }
   }
 
   static unsigned AbiSlotSizeBits(const AbiFacts::RegisterSlot &slot,
@@ -1207,6 +1421,14 @@ private:
     NativeRegisterDemandOptions demandOptions;
     demandOptions.Sound = Options.Sound;
     demandOptions.IgnoredRegisters = Options.IgnoredRegisters;
+    demandOptions.ExternalPrototypesJsonPath =
+        Options.ExternalPrototypesJsonPath;
+    demandOptions.ExternalPrototypes = Options.ExternalPrototypes;
+    demandOptions.PinnedSignatures = Options.PinnedSignatures;
+    demandOptions.ForcedExternalAbiFunctions =
+        Options.ForcedExternalAbiFunctions;
+    demandOptions.ForcedInternalAbiFunctions =
+        Options.ForcedInternalAbiFunctions;
     Demand = runNativeRegisterDemandAnalysis(Module, demandOptions);
     CallsiteDemand.clear();
     for (const NativeRegisterDemandCallsiteFacts &facts : Demand.Callsites) {
@@ -1230,6 +1452,7 @@ private:
     }
     Shapes = buildDemandSignatureShapes(Module, Demand, Units, Abi,
                                         /*abiForAllFunctions=*/false);
+    applyForcedAbiAndPinnedShapes();
     loadPrototypes();
     InferredExternalDeclShapes = readNativeExternalInputMetadata(Module);
     IndirectCallInputs = readNativeIndirectInputMetadata(Module);
@@ -2176,7 +2399,8 @@ private:
   // 实参；否则一个 64 位 GPR 会被当成两个 i64 变参。
   void appendVarArgTails(llvm::IRBuilder<> &builder,
                          llvm::ArrayRef<llvm::CallInst *> callIns,
-                         const SignatureShape &shape, bool externalCallee,
+                         llvm::CallBase *call, const SignatureShape &shape,
+                         bool externalCallee,
                          std::vector<llvm::Value *> &args) {
     struct TailGroup {
       llvm::GlobalVariable *Global = nullptr;
@@ -2255,7 +2479,43 @@ private:
       }
       return lhs.Index < rhs.Index;
     });
+    std::optional<CallsiteVarArgHintCounts> varArgCounts;
+    if (call != nullptr) {
+      varArgCounts = readCallsiteVarArgHint(*call);
+      if (!varArgCounts) {
+        if (const NativeCallsiteHint *hint =
+                findCallsiteHint(*call, Options.CallsiteHints)) {
+          if (hint->VarArgIntArgs.has_value() ||
+              hint->VarArgFloatArgs.has_value()) {
+            CallsiteVarArgHintCounts counts;
+            counts.Int = hint->VarArgIntArgs
+                             ? static_cast<int64_t>(*hint->VarArgIntArgs)
+                             : -1;
+            counts.Float = hint->VarArgFloatArgs
+                               ? static_cast<int64_t>(*hint->VarArgFloatArgs)
+                               : -1;
+            varArgCounts = counts;
+          }
+        }
+      }
+    }
+    unsigned integerTailCount = 0;
+    unsigned floatTailCount = 0;
     for (const TailGroup &tail : tails) {
+      // 用户逐调用点声明的变参个数：只保留前 N 个整数/浮点尾巴。
+      if (!tail.Float) {
+        if (varArgCounts && varArgCounts->Int >= 0 &&
+            static_cast<int64_t>(integerTailCount) >= varArgCounts->Int) {
+          continue;
+        }
+        ++integerTailCount;
+      } else {
+        if (varArgCounts && varArgCounts->Float >= 0 &&
+            static_cast<int64_t>(floatTailCount) >= varArgCounts->Float) {
+          continue;
+        }
+        ++floatTailCount;
+      }
       if (shape.MaxArgs != 0 && args.size() >= shape.MaxArgs) {
         break;
       }
@@ -2383,17 +2643,24 @@ private:
       args.push_back(arg);
     }
     if (shape->VarArg) {
-      appendVarArgTails(builder, callIns, *shape, externalCallee, args);
+      appendVarArgTails(builder, callIns, &call, *shape, externalCallee, args);
     }
     llvm::CallInst *newCall = builder.CreateCall(newCallee, args);
     newCall->setCallingConv(call.getCallingConv());
     if (!call.getType()->isVoidTy()) {
       if (newCall->getType()->isVoidTy()) {
-        // 旧调用有返回值、新调用没有：无法替换使用，保留旧调用。
+        // 旧调用有返回值、新调用没有：返回值无使用者时可以安全改写成 void；
+        // 仍被使用时无法替换，保留旧调用。
+        if (!call.use_empty()) {
+          newCall->eraseFromParent();
+          return;
+        }
+      } else if (newCall->getType() == call.getType()) {
+        call.replaceAllUsesWith(newCall);
+      } else {
         newCall->eraseFromParent();
         return;
       }
-      call.replaceAllUsesWith(newCall);
     }
     llvm::Instruction *callPointer = newCall;
     for (llvm::CallInst *node : callIns) {
@@ -2455,12 +2722,19 @@ private:
     }
     newCall->copyMetadata(call);
     if (!call.getType()->isVoidTy()) {
-      if (newCall->getType() != call.getType()) {
+      if (newCall->getType()->isVoidTy()) {
+        // 显式 returns: [] 强制 void：旧返回值没有使用者时才允许改写。
+        if (!call.use_empty()) {
+          newCall->eraseFromParent();
+          return;
+        }
+      } else if (newCall->getType() == call.getType()) {
+        call.replaceAllUsesWith(newCall);
+      } else {
         // 旧调用有返回值、新签名没有同类型返回：保留旧调用和它的 call_in。
         newCall->eraseFromParent();
         return;
       }
-      call.replaceAllUsesWith(newCall);
     }
     for (llvm::CallInst *node : callIns) {
       node->eraseFromParent();
@@ -3146,6 +3420,7 @@ private:
     removeNativeExternalInputMetadata(Module);
     removeNativeIndirectInputMetadata(Module);
     removeCallsiteStackPointerOffsetMetadata(Module);
+    removeCallsiteVarArgHintMetadata(Module);
   }
 
   llvm::Module &Module;

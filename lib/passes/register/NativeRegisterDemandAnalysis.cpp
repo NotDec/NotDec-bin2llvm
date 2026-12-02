@@ -303,6 +303,41 @@ llvm::CallBase *owningCall(llvm::CallInst &node,
   return nullptr;
 }
 
+struct CallsiteVarArgHintCounts {
+  int64_t Int = -1;
+  int64_t Float = -1;
+};
+
+std::optional<CallsiteVarArgHintCounts>
+readCallsiteVarArgHint(const llvm::CallBase &call) {
+  llvm::MDNode *node = call.getMetadata("notdec.callsite_vararg_hint");
+  if (node == nullptr || node->getNumOperands() != 2) {
+    return std::nullopt;
+  }
+  auto readCount = [&](unsigned index) -> std::optional<int64_t> {
+    auto *constant = llvm::dyn_cast_or_null<llvm::ConstantAsMetadata>(
+        node->getOperand(index).get());
+    if (constant == nullptr) {
+      return std::nullopt;
+    }
+    auto *integer =
+        llvm::dyn_cast_or_null<llvm::ConstantInt>(constant->getValue());
+    if (integer == nullptr) {
+      return std::nullopt;
+    }
+    return integer->getSExtValue();
+  };
+  std::optional<int64_t> intCount = readCount(0);
+  std::optional<int64_t> floatCount = readCount(1);
+  if (!intCount || !floatCount) {
+    return std::nullopt;
+  }
+  CallsiteVarArgHintCounts counts;
+  counts.Int = *intCount;
+  counts.Float = *floatCount;
+  return counts;
+}
+
 } // namespace
 
 class DemandAnalyzer {
@@ -322,8 +357,29 @@ public:
     if (!Abi.StackPointer.empty()) {
       StackPointer =
           findNativeStackPointerGlobal(Module, Abi.StackPointer);
-      Prototypes = &defaultNativeExternalPrototypes();
     }
+    // 外部原型：默认内置表 + JSON + 内联覆盖（内联优先级最高）。Phase 2
+    // 必须看到与 Phase 1/3 完全相同的原型集合。
+    OwnedPrototypes = defaultNativeExternalPrototypes();
+    if (!Options.ExternalPrototypesJsonPath.empty()) {
+      std::string errorMessage;
+      std::optional<NativeExternalPrototypeMap> loaded =
+          loadNativeExternalPrototypesJson(Options.ExternalPrototypesJsonPath,
+                                           errorMessage);
+      if (loaded) {
+        for (auto &[name, prototype] : *loaded) {
+          OwnedPrototypes[name] = std::move(prototype);
+        }
+      } else {
+        llvm::errs() << "warning: register-demand-analysis failed to load "
+                        "external prototypes: "
+                     << errorMessage << '\n';
+      }
+    }
+    for (const auto &[name, prototype] : Options.ExternalPrototypes) {
+      OwnedPrototypes[name] = prototype;
+    }
+    Prototypes = &OwnedPrototypes;
     index();
     indexFrameAccesses();
   }
@@ -1043,12 +1099,125 @@ private:
     return it == Demand.end() ? llvm::APInt() : it->second;
   }
 
+  // 用户按函数钉死的接口：Returns 精确决定 LiveOut（空列表 = void），
+  // Params 精确决定入口被观察位并驱动直接调用点的 call_in。
+  void initializePinnedSignature(llvm::Function &function,
+                                 const NativeSignaturePin &pin) {
+    for (const NativeRegisterSlotSpec &spec : pin.Returns) {
+      std::optional<NativeSignatureSlot> slot =
+          explicitRegisterSlot(spec, Units, Module);
+      if (!slot || slot->Unit == nullptr) {
+        continue;
+      }
+      llvm::GlobalVariable *global = slot->Unit->Global;
+      auto widthIt = Widths.find(global);
+      if (widthIt == Widths.end()) {
+        continue;
+      }
+      addLiveOut(&function, global,
+                 rangeMask(widthIt->second, slot->OffsetBits, slot->SizeBits));
+    }
+    for (const NativeRegisterSlotSpec &spec : pin.Params) {
+      std::optional<NativeSignatureSlot> slot =
+          explicitRegisterSlot(spec, Units, Module);
+      if (!slot || slot->Unit == nullptr) {
+        continue;
+      }
+      llvm::GlobalVariable *global = slot->Unit->Global;
+      auto widthIt = Widths.find(global);
+      if (widthIt == Widths.end()) {
+        continue;
+      }
+      // 用户钉死的形参必须原样进入 EntryDemanded，不受 MayUseEntry 裁剪。
+      addEntryDemanded(&function, global,
+                       rangeMask(widthIt->second, slot->OffsetBits,
+                                 slot->SizeBits),
+                       /*closedReturnEntry=*/true);
+    }
+  }
+
+  // 变参调用点的固定形参集合：已知外部原型取声明 shape；内部函数取结构
+  // 效应事实推出的 shape。只用于区分"固定形参"与"变参尾巴"。
+  std::set<llvm::GlobalVariable *>
+  fixedParamUnitsForCallee(llvm::Function *callee) {
+    std::set<llvm::GlobalVariable *> fixed;
+    if (callee == nullptr) {
+      return fixed;
+    }
+    SignatureShape shape;
+    if (callee->isDeclaration()) {
+      if (Prototypes != nullptr &&
+          lookupNativeExternalPrototype(*Prototypes, callee->getName()) !=
+              nullptr) {
+        shape = shapeForKnownExternal(*callee, Units, Abi, *Prototypes);
+      }
+    } else if (Facts.count(callee) != 0) {
+      shape = shapeForInternalFunction(*callee, Units, Facts, Abi,
+                                       AbiConvention::Internal,
+                                       /*allowMidRegisterParams=*/false);
+    }
+    for (const NativeSignatureSlot &slot : shape.Params) {
+      if (slot.Unit != nullptr) {
+        fixed.insert(slot.Unit->Global);
+      }
+    }
+    return fixed;
+  }
+
+  // 寄存器在变参尾巴里的序号：跳过固定形参已占用的 ABI 输入寄存器后，
+  // 该寄存器在整数/浮点输入序列中的 0 基位置。
+  std::optional<unsigned>
+  varArgTailIndex(llvm::GlobalVariable *global, bool &isFloat,
+                  const std::set<llvm::GlobalVariable *> &fixed) const {
+    isFloat = false;
+    unsigned tailIndex = 0;
+    for (const AbiFacts::RegisterSlot &slot : Abi.IntegerInputsInOrder) {
+      llvm::GlobalVariable *candidate = nullptr;
+      for (auto &[unitGlobal, unit] : Units) {
+        if (unit.Name == slot.UnitName) {
+          candidate = unitGlobal;
+          break;
+        }
+      }
+      if (candidate == nullptr || fixed.count(candidate) != 0) {
+        continue;
+      }
+      if (candidate == global) {
+        isFloat = false;
+        return tailIndex;
+      }
+      ++tailIndex;
+    }
+    tailIndex = 0;
+    for (const AbiFacts::RegisterSlot &slot : Abi.FloatInputsInOrder) {
+      llvm::GlobalVariable *candidate = nullptr;
+      for (auto &[unitGlobal, unit] : Units) {
+        if (unit.Name == slot.UnitName) {
+          candidate = unitGlobal;
+          break;
+        }
+      }
+      if (candidate == nullptr || fixed.count(candidate) != 0) {
+        continue;
+      }
+      if (candidate == global) {
+        isFloat = true;
+        return tailIndex;
+      }
+      ++tailIndex;
+    }
+    return std::nullopt;
+  }
+
   void initializeObservations() {
     for (llvm::Function &function : Module) {
       if (function.isDeclaration()) {
         continue;
       }
-      if (Callers.count(&function) == 0) {
+      auto pinIt = Options.PinnedSignatures.find(function.getName().str());
+      if (pinIt != Options.PinnedSignatures.end()) {
+        initializePinnedSignature(function, pinIt->second);
+      } else if (Callers.count(&function) == 0) {
         initializeAbiReturnLive(function);
       }
       if (Options.Sound) {
@@ -1124,6 +1293,28 @@ private:
             bool calleeHasFacts =
                 callee != nullptr && !callee->isDeclaration() &&
                 Facts.count(callee) != 0;
+            // 逐调用点变参个数：不属于固定形参的 call_in 是 `...` 尾巴。
+            // 用户只声明了前 N 个尾巴时，序号 >= N 的多余寄存器不作为初始
+            // 观察值，避免把调用点没传的寄存器值拉进使用闭包。
+            if (owner != nullptr) {
+              std::optional<CallsiteVarArgHintCounts> counts =
+                  readCallsiteVarArgHint(*owner);
+              if (counts) {
+                std::set<llvm::GlobalVariable *> fixed =
+                    fixedParamUnitsForCallee(callee);
+                bool isFloat = false;
+                std::optional<unsigned> tailIndex =
+                    varArgTailIndex(boundary->Global, isFloat, fixed);
+                if (tailIndex) {
+                  const int64_t index = static_cast<int64_t>(*tailIndex);
+                  if ((!isFloat && counts->Int >= 0 && index >= counts->Int) ||
+                      (isFloat && counts->Float >= 0 &&
+                       index >= counts->Float)) {
+                    continue;
+                  }
+                }
+              }
+            }
             // 内部 vararg 调用点：固定形参通道由 EntryDemanded 反向驱动；
             // 但传给 `...` 尾巴的 call_in 不属于 callee 的入口固定形参，
             // 必须作为初始观察值保留，否则 caller 为变参准备的计算链会被
@@ -2787,6 +2978,7 @@ private:
   llvm::Module &Module;
   NativeRegisterDemandOptions Options;
   llvm::GlobalVariable *StackPointer = nullptr;
+  NativeExternalPrototypeMap OwnedPrototypes;
   const NativeExternalPrototypeMap *Prototypes = nullptr;
   std::map<llvm::Function *,
            std::unique_ptr<NativeStackAddressAnalysis>>

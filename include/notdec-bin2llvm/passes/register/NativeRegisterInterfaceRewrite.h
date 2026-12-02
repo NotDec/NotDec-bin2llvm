@@ -1,8 +1,12 @@
 #pragma once
 
+#include "notdec-bin2llvm/abi/NativeExternalPrototype.h"
+
 #include <cstdint>
+#include <map>
 #include <set>
 #include <string>
+#include <vector>
 
 namespace llvm {
 class Module;
@@ -28,6 +32,15 @@ struct NativeRegisterInterfaceRewriteOptions {
   bool PrintSummary = false;
   bool Sound = false;
   std::string ExternalPrototypesJsonPath;
+  // 内联外部原型：在默认内置表与 JSON 之上合并（同名覆盖 JSON）。
+  NativeExternalPrototypeMap ExternalPrototypes;
+  // 按函数钉死的输入/输出寄存器；空 Returns 精确表示 void。
+  std::map<std::string, NativeSignaturePin> PinnedSignatures;
+  // 强制内部函数按外部/内部调用约定解释接口。
+  std::set<std::string> ForcedExternalAbiFunctions;
+  std::set<std::string> ForcedInternalAbiFunctions;
+  // 逐调用点语义覆盖（变参尾参个数 / 间接调用输入输出槽）。
+  std::vector<NativeCallsiteHint> CallsiteHints;
   std::set<std::string> IgnoredRegisters;
   // 只推导/打印接口，不动 IR（调试用）。
   bool DryRun = false;

@@ -4,6 +4,7 @@
 #include "notdec-bin2llvm/intrinsics/NativeRegisterBoundary.h"
 #include "notdec-bin2llvm/intrinsics/NativeRegisterPartialRead.h"
 #include "notdec-bin2llvm/intrinsics/NativeRegisterPartialWrite.h"
+#include "notdec-bin2llvm/passes/register/NativeRegisterDemandAnalysis.h"
 #include "notdec-bin2llvm/passes/register/NativeRegisterInterfaceRewrite.h"
 
 #include "llvm/IR/Instructions.h"
@@ -29,6 +30,21 @@ bool instructionTouchesRegister(const llvm::Instruction &inst,
     if (std::optional<notdec::bin2llvm::NativeRegisterPartialWriteInfo> partial =
             notdec::bin2llvm::parseNativeRegisterPartialWrite(*call)) {
       return partial->Global == global;
+    }
+  }
+  return false;
+}
+
+bool moduleHasInstructionMetadata(llvm::Module &module,
+                                  llvm::StringRef name) {
+  for (llvm::Function &function : module) {
+    if (function.isDeclaration()) {
+      continue;
+    }
+    for (llvm::Instruction &inst : llvm::instructions(function)) {
+      if (inst.getMetadata(name) != nullptr) {
+        return true;
+      }
     }
   }
   return false;
@@ -3017,6 +3033,400 @@ bool testMutatedIncomingStackParamRewritesLoadsAndStoresToLocalAlloca() {
                    "module failed verifier after mutated stack param test");
 }
 
+// 用户外部原型端到端：interr 的 noreturn 截断 call 之后的 clobber；qfree 的
+// void 原型让外部声明与析构根函数都保持 void，且不产生 RAX 返回路径。
+bool testUserExternalPrototypeNoreturnAndVoid() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-user-external-prototypes", context);
+  attachTestAbi(module);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  auto *sink = new llvm::GlobalVariable(
+      module, llvm::Type::getInt64Ty(context), false,
+      llvm::GlobalValue::ExternalLinkage, nullptr, "external_proto_sink");
+
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *voidType = llvm::Type::getVoidTy(context);
+  llvm::Function *interr = llvm::Function::Create(
+      llvm::FunctionType::get(voidType, {i64Type}, false),
+      llvm::GlobalValue::ExternalLinkage, "interr", module);
+  llvm::Function *qfree = llvm::Function::Create(
+      llvm::FunctionType::get(i64Type, {}, false),
+      llvm::GlobalValue::ExternalLinkage, "qfree", module);
+  llvm::Function *declaredNoReturn = llvm::Function::Create(
+      llvm::FunctionType::get(voidType, {}, false),
+      llvm::GlobalValue::ExternalLinkage, "declared_noreturn", module);
+  declaredNoReturn->setDoesNotReturn();
+
+  llvm::Function *noReturnCaller = llvm::Function::Create(
+      llvm::FunctionType::get(voidType, {}, false),
+      llvm::GlobalValue::InternalLinkage, "call_interr", module);
+  llvm::BasicBlock *noReturnEntry =
+      llvm::BasicBlock::Create(context, "entry", noReturnCaller);
+  llvm::IRBuilder<> noReturnBuilder(noReturnEntry);
+  noReturnBuilder.CreateCall(interr,
+                             {llvm::ConstantInt::get(i64Type, 3)});
+  noReturnBuilder.CreateStore(
+      loadRegister(noReturnBuilder, rax, "RAX", "interr.clobber"), sink);
+  noReturnBuilder.CreateRetVoid();
+
+  llvm::Function *attributeCaller = llvm::Function::Create(
+      llvm::FunctionType::get(voidType, {}, false),
+      llvm::GlobalValue::InternalLinkage, "call_declared_noreturn", module);
+  llvm::BasicBlock *attributeEntry =
+      llvm::BasicBlock::Create(context, "entry", attributeCaller);
+  llvm::IRBuilder<> attributeBuilder(attributeEntry);
+  attributeBuilder.CreateCall(declaredNoReturn);
+  attributeBuilder.CreateStore(
+      loadRegister(attributeBuilder, rax, "RAX", "attr.clobber"), sink);
+  attributeBuilder.CreateRetVoid();
+
+  llvm::Function *destructor = llvm::Function::Create(
+      llvm::FunctionType::get(voidType, {}, false),
+      llvm::GlobalValue::InternalLinkage, "qfree_dtor", module);
+  llvm::BasicBlock *destructorEntry =
+      llvm::BasicBlock::Create(context, "entry", destructor);
+  llvm::IRBuilder<> destructorBuilder(destructorEntry);
+  storeRegister(destructorBuilder, rdi,
+                llvm::ConstantInt::get(i64Type, 0x1000), "RDI");
+  destructorBuilder.CreateCall(qfree);
+  destructorBuilder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeExternalPrototype interrPrototype;
+  interrPrototype.FixedArgs = 1;
+  interrPrototype.NoReturn = true;
+  interrPrototype.MaxReturnRegisters = 0;
+  notdec::bin2llvm::NativeExternalPrototype qfreePrototype;
+  qfreePrototype.FixedArgs = 1;
+  qfreePrototype.MaxReturnRegisters = 0;
+  notdec::bin2llvm::NativeExternalPrototypeMap prototypes;
+  prototypes["interr"] = interrPrototype;
+  prototypes["qfree"] = qfreePrototype;
+
+  notdec::bin2llvm::NativeLocalRegisterSSAOptions localOptions;
+  localOptions.ExternalPrototypes = prototypes;
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module, localOptions);
+  notdec::bin2llvm::NativeRegisterDemandOptions demandOptions;
+  demandOptions.ExternalPrototypes = prototypes;
+  notdec::bin2llvm::NativeRegisterDemandSummary demand =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module, demandOptions);
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteOptions rewriteOptions;
+  rewriteOptions.ExternalPrototypes = prototypes;
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module,
+                                                          rewriteOptions);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  bool ok = expect(demand.IrUnchanged,
+                   "user prototype demand analysis modified the module");
+  ok &= expect(summary.RemainingBoundaryNodes == 0,
+               "user prototype rewrite left boundary nodes");
+  noReturnCaller = module.getFunction("call_interr");
+  attributeCaller = module.getFunction("call_declared_noreturn");
+  destructor = module.getFunction("qfree_dtor");
+  qfree = module.getFunction("qfree");
+  ok &= expect(noReturnCaller != nullptr && attributeCaller != nullptr &&
+                   destructor != nullptr && qfree != nullptr,
+               "user prototype functions are missing");
+  if (noReturnCaller != nullptr) {
+    bool hasClobber = false;
+    for (llvm::BasicBlock &block : *noReturnCaller) {
+      for (llvm::Instruction &inst : block) {
+        hasClobber |= instructionTouchesRegister(inst, rax);
+      }
+    }
+    ok &= expect(!hasClobber,
+                 "noreturn interr did not truncate the post-call RAX clobber");
+  }
+  if (attributeCaller != nullptr) {
+    bool hasClobber = false;
+    for (llvm::BasicBlock &block : *attributeCaller) {
+      for (llvm::Instruction &inst : block) {
+        hasClobber |= instructionTouchesRegister(inst, rax);
+      }
+    }
+    ok &= expect(!hasClobber,
+                 "doesNotReturn attribute did not truncate the post-call clobber");
+  }
+  if (qfree != nullptr) {
+    ok &= expect(qfree->getReturnType()->isVoidTy(),
+                 "void qfree prototype still returns a value");
+    ok &= expect(qfree->getFunctionType()->getNumParams() == 1 &&
+                     qfree->getArg(0)->getType()->isIntegerTy(64),
+                 "void qfree prototype lost its pointer argument");
+  }
+  if (destructor != nullptr) {
+    ok &= expect(destructor->getReturnType()->isVoidTy(),
+                 "qfree destructor root did not recover void");
+    llvm::CallBase *call = findCallTo(*destructor, "qfree");
+    ok &= expect(call != nullptr && call->getType()->isVoidTy(),
+                 "qfree call site was not rewritten to void");
+    ok &= expect(call != nullptr && call->arg_size() == 1,
+                 "qfree call site does not pass exactly one argument");
+  }
+  ok &= expect(countLoadsOfGlobal(module, rax) == 0,
+               "user prototypes left a RAX register read");
+  return ok && verifyOk(module,
+                        "module failed verifier after user prototype test");
+}
+
+// 用户 signature pin：Phase 2/3 都必须按 pin 精确钉死返回宽度与 void。
+bool testPinnedSignaturesEndToEnd() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-pinned-signatures", context);
+  attachTestAbi(module);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  auto *sink = new llvm::GlobalVariable(
+      module, llvm::Type::getInt64Ty(context), false,
+      llvm::GlobalValue::ExternalLinkage, nullptr, "pin_interface_sink");
+
+  auto *voidType = llvm::Type::getVoidTy(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto makeRoot = [&](llvm::StringRef name,
+                      uint64_t returnConstant) -> llvm::Function * {
+    llvm::Function *root = llvm::Function::Create(
+        llvm::FunctionType::get(voidType, {}, false),
+        llvm::GlobalValue::InternalLinkage, name, module);
+    llvm::BasicBlock *entry = llvm::BasicBlock::Create(context, "entry", root);
+    llvm::IRBuilder<> builder(entry);
+    builder.CreateStore(loadRegister(builder, rdi, "RDI", "pin.arg"), sink);
+    storeRegister(builder, rax,
+                  llvm::ConstantInt::get(i64Type, returnConstant), "RAX");
+    builder.CreateRetVoid();
+    return root;
+  };
+  makeRoot("pinned_i8_root", 1);
+  makeRoot("pinned_void_root", 7);
+
+  notdec::bin2llvm::NativeSignaturePin i8Pin;
+  i8Pin.Params.push_back(notdec::bin2llvm::NativeRegisterSlotSpec{"RDI", 64});
+  i8Pin.Returns.push_back(
+      notdec::bin2llvm::NativeRegisterSlotSpec{"RAX", 8});
+  notdec::bin2llvm::NativeSignaturePin voidPin;
+  voidPin.Params.push_back(notdec::bin2llvm::NativeRegisterSlotSpec{"RDI", 64});
+
+  notdec::bin2llvm::NativeLocalRegisterSSAOptions localOptions;
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module, localOptions);
+  notdec::bin2llvm::NativeRegisterDemandOptions demandOptions;
+  demandOptions.PinnedSignatures["pinned_i8_root"] = i8Pin;
+  demandOptions.PinnedSignatures["pinned_void_root"] = voidPin;
+  notdec::bin2llvm::NativeRegisterDemandSummary demand =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module, demandOptions);
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteOptions rewriteOptions;
+  rewriteOptions.PinnedSignatures = demandOptions.PinnedSignatures;
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module,
+                                                          rewriteOptions);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  bool ok = expect(demand.IrUnchanged,
+                   "pinned interface demand analysis modified the module");
+  ok &= expect(summary.RemainingBoundaryNodes == 0,
+               "pinned interface rewrite left boundary nodes");
+  llvm::Function *i8Root = module.getFunction("pinned_i8_root");
+  llvm::Function *voidRoot = module.getFunction("pinned_void_root");
+  ok &= expect(i8Root != nullptr && voidRoot != nullptr,
+               "pinned root functions are missing");
+  if (i8Root != nullptr) {
+    ok &= expect(i8Root->getReturnType()->isIntegerTy(8),
+                 "pinned i8 root was not narrowed to an i8 return");
+    ok &= expect(i8Root->arg_size() == 1 &&
+                     i8Root->getArg(0)->getType()->isIntegerTy(64),
+                 "pinned i8 root did not keep exactly one i64 RDI parameter");
+  }
+  if (voidRoot != nullptr) {
+    ok &= expect(voidRoot->getReturnType()->isVoidTy(),
+                 "pinned empty Returns did not force a void return");
+    ok &= expect(voidRoot->arg_size() == 1 &&
+                     voidRoot->getArg(0)->getType()->isIntegerTy(64),
+                 "pinned void root did not keep exactly one i64 RDI parameter");
+  }
+  return ok && verifyOk(module,
+                        "module failed verifier after pinned signature test");
+}
+
+// CallsiteHints vararg_int_args=0：多余整数尾巴既不进入 Phase 2 初始观察值，
+// 也不进入 Phase 3 调用实参；临时 metadata 必须从最终 IR 清除。
+bool testCallsiteVarArgHintIntZeroEndToEnd() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-callsite-vararg-hint", context);
+  InternalVarArgInterfaceFixture fixture =
+      buildInternalVarArgInterfaceFixture(module, "vararg_hint_callee");
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::Function *caller = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false),
+      llvm::GlobalValue::ExternalLinkage, "caller_vararg_hint", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::IRBuilder<> builder(entry);
+  storeRegister(builder, fixture.Rdi,
+                llvm::ConstantInt::get(i64Type, 4096), "RDI");
+  storeRegister(builder, fixture.Rsi, llvm::ConstantInt::get(i64Type, 42),
+                "RSI");
+  llvm::Value *tail = builder.CreateAdd(
+      loadRegister(builder, fixture.Rdx, "RDX", "tail.base"),
+      llvm::ConstantInt::get(i64Type, 1), "tail");
+  storeRegister(builder, fixture.Rdx, tail, "RDX");
+  storeRegister(builder, fixture.Rax,
+                llvm::ConstantInt::get(i64Type, 0), "RAX");
+  builder.CreateCall(fixture.Callee,
+                     {llvm::ConstantInt::get(i64Type, 0),
+                      llvm::ConstantInt::get(i64Type, 0)});
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeCallsiteHint hint;
+  hint.Caller = "caller_vararg_hint";
+  hint.Callee = "vararg_hint_callee";
+  hint.Block = "entry";
+  hint.Occurrence = 0;
+  hint.VarArgIntArgs = 0;
+  notdec::bin2llvm::NativeLocalRegisterSSAOptions localOptions;
+  localOptions.CallsiteHints.push_back(hint);
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module, localOptions);
+  notdec::bin2llvm::NativeRegisterDemandSummary demand =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+  bool tailEntryDemanded = false;
+  for (const auto &function : demand.Functions) {
+    if (function.FunctionName != "caller_vararg_hint") {
+      continue;
+    }
+    auto regIt = function.Registers.find("RDX");
+    if (regIt != function.Registers.end()) {
+      tailEntryDemanded = !regIt->second.EntryDemanded.isZero();
+    }
+  }
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteOptions rewriteOptions;
+  rewriteOptions.CallsiteHints.push_back(hint);
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module,
+                                                          rewriteOptions);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  bool ok = expect(demand.IrUnchanged,
+                   "vararg hint demand analysis modified the module");
+  ok &= expect(!tailEntryDemanded,
+               "vararg_int_args=0 tail was still observed by Phase 2");
+  ok &= expect(summary.RemainingBoundaryNodes == 0,
+               "vararg hint rewrite left boundary nodes");
+  caller = module.getFunction("caller_vararg_hint");
+  llvm::Function *callee = module.getFunction("vararg_hint_callee");
+  llvm::CallBase *call =
+      caller != nullptr ? findCallTo(*caller, "vararg_hint_callee") : nullptr;
+  ok &= expect(caller != nullptr && callee != nullptr && call != nullptr,
+               "vararg hint callsite disappeared");
+  ok &= expect(callee != nullptr &&
+                   callee->getFunctionType()->getNumParams() == 2,
+               "vararg hint callee lost its fixed parameters");
+  ok &= expect(call != nullptr && call->arg_size() == 2,
+               "vararg_int_args=0 still passed extra integer tails");
+  ok &= expect(!moduleHasInstructionMetadata(module,
+                                             "notdec.callsite_vararg_hint"),
+               "!notdec.callsite_vararg_hint survived the final IR");
+  return ok && verifyOk(module,
+                        "module failed verifier after vararg callsite hint");
+}
+
+// CallsiteHints 间接调用：params 精确给实参，returns 精确给返回槽；显式空
+// returns 强制 void，且不能被保守返回槽补全。
+bool testCallsiteIndirectParamsAndReturnsEndToEnd() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-callsite-indirect-hint", context);
+  attachTestAbi(module);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rsi = createRegisterGlobal(module, "RSI");
+  (void)createRegisterGlobal(module, "RAX");
+  auto *pointerType = llvm::PointerType::get(context, 0);
+  auto *functionPointer = new llvm::GlobalVariable(
+      module, pointerType, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "indirect_hint_fp");
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *voidType = llvm::Type::getVoidTy(context);
+
+  llvm::Function *caller = llvm::Function::Create(
+      llvm::FunctionType::get(voidType, {}, false),
+      llvm::GlobalValue::InternalLinkage, "indirect_hint_caller", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::IRBuilder<> builder(entry);
+  storeRegister(builder, rdi, llvm::ConstantInt::get(i64Type, 0x1000), "RDI");
+  builder.CreateCall(llvm::FunctionType::get(voidType, {}, false),
+                     functionPointer, {});
+  storeRegister(builder, rdi, llvm::ConstantInt::get(i64Type, 0x2000), "RDI");
+  storeRegister(builder, rsi, llvm::ConstantInt::get(i64Type, 0x3000), "RSI");
+  builder.CreateCall(llvm::FunctionType::get(i64Type, {}, false),
+                     functionPointer, {});
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeCallsiteHint withReturn;
+  withReturn.Caller = "indirect_hint_caller";
+  withReturn.Block = "entry";
+  withReturn.Indirect = true;
+  withReturn.Occurrence = 0;
+  withReturn.Params = std::vector<notdec::bin2llvm::NativeRegisterSlotSpec>{
+      {"RDI", 64}};
+  withReturn.Returns = std::vector<notdec::bin2llvm::NativeRegisterSlotSpec>{
+      {"RAX", 64}};
+  notdec::bin2llvm::NativeCallsiteHint explicitVoid;
+  explicitVoid.Caller = "indirect_hint_caller";
+  explicitVoid.Block = "entry";
+  explicitVoid.Indirect = true;
+  explicitVoid.Occurrence = 1;
+  explicitVoid.Params = std::vector<notdec::bin2llvm::NativeRegisterSlotSpec>{
+      {"RDI", 64}, {"RSI", 64}};
+  explicitVoid.Returns =
+      std::vector<notdec::bin2llvm::NativeRegisterSlotSpec>{};
+
+  notdec::bin2llvm::NativeLocalRegisterSSAOptions localOptions;
+  localOptions.CallsiteHints = {withReturn, explicitVoid};
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module, localOptions);
+  notdec::bin2llvm::NativeRegisterDemandSummary demand =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteOptions rewriteOptions;
+  rewriteOptions.CallsiteHints = localOptions.CallsiteHints;
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module,
+                                                          rewriteOptions);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  bool ok = expect(demand.IrUnchanged,
+                   "indirect hint demand analysis modified the module");
+  ok &= expect(summary.RemainingBoundaryNodes == 0,
+               "indirect hint rewrite left boundary nodes");
+  caller = module.getFunction("indirect_hint_caller");
+  std::vector<llvm::CallBase *> calls;
+  if (caller != nullptr) {
+    for (llvm::Instruction &inst : llvm::instructions(*caller)) {
+      auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+      if (call != nullptr && call->getCalledOperand() == functionPointer) {
+        calls.push_back(call);
+      }
+    }
+  }
+  ok &= expect(calls.size() == 2,
+               "indirect hint callsites were not both rewritten");
+  if (calls.size() == 2) {
+    ok &= expect(calls[0]->getFunctionType()->getReturnType()->isIntegerTy(64),
+                 "indirect hint non-empty returns was not applied");
+    ok &= expect(calls[0]->arg_size() == 1,
+                 "indirect hint params did not override the first callsite");
+    ok &= expect(calls[1]->getFunctionType()->getReturnType()->isVoidTy(),
+                 "explicit empty indirect returns did not force void");
+    ok &= expect(calls[1]->arg_size() == 2,
+                 "indirect hint params did not override the second callsite");
+  }
+  return ok && verifyOk(
+                   module, "module failed verifier after indirect callsite hint");
+}
+
 } // namespace
 
 int main() {
@@ -3052,5 +3462,9 @@ int main() {
   ok &= testCallsiteSpOffsetPreservesNonZeroFrameStackArg();
   ok &= testOverlappingStackParamLoadsMergeToWidestSlot();
   ok &= testMutatedIncomingStackParamRewritesLoadsAndStoresToLocalAlloca();
+  ok &= testUserExternalPrototypeNoreturnAndVoid();
+  ok &= testPinnedSignaturesEndToEnd();
+  ok &= testCallsiteVarArgHintIntZeroEndToEnd();
+  ok &= testCallsiteIndirectParamsAndReturnsEndToEnd();
   return ok ? 0 : 1;
 }

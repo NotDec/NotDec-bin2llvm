@@ -1,8 +1,11 @@
 #pragma once
 
+#include "notdec-bin2llvm/abi/NativeExternalPrototype.h"
+
 #include <cstdint>
 #include <set>
 #include <string>
+#include <vector>
 
 namespace llvm {
 class Module;
@@ -31,6 +34,10 @@ struct NativeLocalRegisterSSAOptions {
   // 可选：外部函数原型 JSON（与 register-elimination 的 external_prototypes
   // 同一份文件）。原型只影响"已知外部 callee 是否可能写某个寄存器"的判断。
   std::string ExternalPrototypesJsonPath;
+  // 内联外部原型：在默认内置表与 JSON 之上合并（同名覆盖 JSON）。
+  NativeExternalPrototypeMap ExternalPrototypes;
+  // 逐调用点语义覆盖（noreturn / 间接调用输入槽 / 变参尾参个数）。
+  std::vector<NativeCallsiteHint> CallsiteHints;
   bool AttachMetadata = false;
   // 把 pre-pass 的结构效应事实写到 !notdec.register.summary（Phase 2 消费）。
   bool AttachFactsMetadata = true;

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "notdec-bin2llvm/abi/NativeExternalPrototype.h"
+
 #include "llvm/ADT/APInt.h"
 
 #include <cstdint>
@@ -40,6 +42,14 @@ struct NativeRegisterDemandOptions {
   // LiveOut，接口只多不少。
   bool Sound = false;
   bool PrintSummary = false;
+  // 外部函数原型：默认内置表 + JSON + 内联覆盖（内联优先级最高）。
+  std::string ExternalPrototypesJsonPath;
+  NativeExternalPrototypeMap ExternalPrototypes;
+  // 按函数钉死的输入/输出寄存器；空 Returns 精确表示 void。
+  std::map<std::string, NativeSignaturePin> PinnedSignatures;
+  // 强制内部函数按外部/内部调用约定解释接口。
+  std::set<std::string> ForcedExternalAbiFunctions;
+  std::set<std::string> ForcedInternalAbiFunctions;
 };
 
 struct NativeRegisterDemandRegisterFacts {
