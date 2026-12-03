@@ -2081,6 +2081,527 @@ bool testLoopPhiThroughOrExitDoesNotRecurseForever() {
          verifyOk(module, "module failed verifier after loop phi or exit root");
 }
 
+// 默认模式的中段入口掩码不能反向传播到 caller：callee 只读 RBX[8:32)
+// （bit 0 从未被读）时，即使带一个逃逸帧上的 RBX.entry 保存，也只在 callee
+// 自己记录中段被观察位，不能给 caller 的 call_in(@RBX) 注入需求，更不能
+// 经调用点把 caller 的返回槽高位拉活。
+bool testMidGapEntryDemandDoesNotPropagateToCaller() {
+  llvm::LLVMContext context;
+  llvm::Module module("demand-midgap-no-reverse", context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAbi(module);
+  llvm::Type *i8 = llvm::Type::getInt8Ty(context);
+  llvm::Type *i24 = llvm::Type::getIntNTy(context, 24);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::GlobalVariable *rbx = createRegisterGlobal(module, "RBX");
+  (void)createRegisterGlobal(module, "RSP");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "midgap_sink");
+  llvm::FunctionCallee keep = module.getOrInsertFunction(
+      "notdec.register.native_frame.keep",
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context),
+                              {llvm::PointerType::get(context, 0)}, false));
+  llvm::Function *escapeSink = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {i64}, false),
+      llvm::GlobalValue::ExternalLinkage, "midgap_escape_sink", module);
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+
+  llvm::Function *callee = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "midgap_callee", module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", callee));
+    llvm::Value *entryRBX = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, rbx, i64,
+        64, 0, nullptr, "RBX.entry");
+    llvm::AllocaInst *frame = builder.CreateAlloca(
+        llvm::ArrayType::get(i8, 64), nullptr, "notdec_stack.native");
+    builder.CreateCall(keep, {frame});
+    llvm::Value *slot =
+        builder.CreateInBoundsGEP(i8, frame, {builder.getInt64(0)},
+                                  "frame.saved_rbx");
+    builder.CreateStore(entryRBX, slot);
+    llvm::Value *frameInt = builder.CreatePtrToInt(frame, i64, "frame.int");
+    llvm::Value *escaped =
+        builder.CreateAdd(frameInt, builder.getInt64(32), "frame.int.escape");
+    builder.CreateCall(escapeSink, {escaped});
+    llvm::Value *shifted =
+        builder.CreateLShr(entryRBX, llvm::ConstantInt::get(i64, 8),
+                           "rbx.mid");
+    llvm::Value *truncated =
+        builder.CreateTrunc(shifted, i24, "rbx.mid.trunc");
+    llvm::Value *widened = builder.CreateZExt(truncated, i64, "rbx.mid.ext");
+    builder.CreateStore(widened, sink);
+    builder.CreateRetVoid();
+  }
+
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "midgap_caller", module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", caller));
+    llvm::Value *entryRBX = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, rbx, i64,
+        64, 0, nullptr, "RBX.entry");
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn, rbx, i64,
+        64, 0, entryRBX, "RBX.call_in", /*callsiteId=*/1);
+    llvm::CallInst *call = builder.CreateCall(callee);
+    notdec::bin2llvm::setNativeRegisterCallsiteId(*call, 1);
+    builder.CreateRetVoid();
+  }
+
+  // callee 的结构效应：只在中段读 RBX，低字节从未作为入口使用；RBX 是
+  // ABI Unaffected 且从未被本函数定义。
+  overrideRegisterSummaryMasks(*callee, "RBX", llvm::APInt(64, 0xffffff00ULL),
+                               llvm::APInt::getAllOnes(64),
+                               llvm::APInt(64, 0));
+  // caller 的原始入口读足够宽：如果仍反向传播，EntryDemanded 会立即变成
+  // 0xffffff00。
+  overrideRegisterSummaryMasks(*caller, "RBX",
+                               llvm::APInt::getAllOnes(64),
+                               llvm::APInt::getAllOnes(64),
+                               llvm::APInt(64, 0));
+
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  const auto *calleeFacts = functionFacts(summary, "midgap_callee");
+  const auto *callerFacts = functionFacts(summary, "midgap_caller");
+  bool ok = true;
+  ok &= expect(calleeFacts != nullptr, "midgap callee facts missing");
+  ok &= expect(callerFacts != nullptr, "midgap caller facts missing");
+  if (calleeFacts != nullptr) {
+    const auto *rbxFacts = registerFacts(*calleeFacts, "RBX");
+    ok &= expect(rbxFacts != nullptr, "midgap callee RBX facts missing");
+    ok &= expect(rbxFacts != nullptr &&
+                     maskEquals(rbxFacts->EntryDemanded, 64, 0xffffff00ULL),
+                 "callee mid-gap RBX read was not recorded locally");
+  }
+  if (callerFacts != nullptr) {
+    const auto *rbxFacts = registerFacts(*callerFacts, "RBX");
+    ok &= expect(rbxFacts != nullptr, "midgap caller RBX facts missing");
+    ok &= expect(rbxFacts != nullptr &&
+                     maskEquals(rbxFacts->EntryDemanded, 64, 0),
+                 "mid-gap start entry mask was propagated back to the caller");
+    ok &= expect(rbxFacts != nullptr &&
+                     maskEquals(rbxFacts->EntryObserved, 64, 0),
+                 "mid-gap start entry mask observed the caller call_in");
+  }
+  return ok && verifyOk(module,
+                        "module failed verifier after mid-gap reverse demand");
+}
+
+// 逃逸帧上的多跳 callee-saved 重保存：entry 存 +80/+88 → 分支 reload → PHI
+// → 重存 +96（并复用 +80）以及 32 位拆分 OR 重组重存 +104、Select 重存
+// +112。所有值都只来自同一个 preserved 寄存器入口，Phase 2 必须全部豁免，
+// 不能把重保存当成新的观察根。
+bool testMultiHopCalleeSavedResaveIsProven() {
+  llvm::LLVMContext context;
+  llvm::Module module("demand-multihop-resave", context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAbi(module);
+  llvm::Type *i1 = llvm::Type::getInt1Ty(context);
+  llvm::Type *i8 = llvm::Type::getInt8Ty(context);
+  llvm::Type *i32 = llvm::Type::getInt32Ty(context);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::GlobalVariable *rbx = createRegisterGlobal(module, "RBX");
+  llvm::GlobalVariable *rbp = createRegisterGlobal(module, "RBP");
+  (void)createRegisterGlobal(module, "RSP");
+  auto *condition = new llvm::GlobalVariable(
+      module, i1, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "multihop_condition");
+  llvm::FunctionCallee keep = module.getOrInsertFunction(
+      "notdec.register.native_frame.keep",
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context),
+                              {llvm::PointerType::get(context, 0)}, false));
+  llvm::Function *escapeSink = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {i64}, false),
+      llvm::GlobalValue::ExternalLinkage, "multihop_escape_sink", module);
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+
+  llvm::Function *function = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "multihop_resave", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::BasicBlock *left =
+      llvm::BasicBlock::Create(context, "left", function);
+  llvm::BasicBlock *right =
+      llvm::BasicBlock::Create(context, "right", function);
+  llvm::BasicBlock *merge =
+      llvm::BasicBlock::Create(context, "merge", function);
+
+  llvm::AllocaInst *frame = nullptr;
+  llvm::Value *entryRbx = nullptr;
+  llvm::Value *entryRBP = nullptr;
+  {
+    llvm::IRBuilder<> builder(entry);
+    entryRbx = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, rbx, i64,
+        64, 0, nullptr, "RBX.entry");
+    entryRBP = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, rbp, i64,
+        64, 0, nullptr, "RBP.entry");
+    frame = builder.CreateAlloca(llvm::ArrayType::get(i8, 256), nullptr,
+                                 "notdec_stack.native");
+    builder.CreateCall(keep, {frame});
+    llvm::Value *savedRbx = builder.CreateInBoundsGEP(
+        i8, frame, {builder.getInt64(80)}, "frame.saved_rbx");
+    llvm::Value *savedRBP = builder.CreateInBoundsGEP(
+        i8, frame, {builder.getInt64(88)}, "frame.saved_rbp");
+    builder.CreateStore(entryRbx, savedRbx);
+    builder.CreateStore(entryRBP, savedRBP);
+    llvm::Value *take = builder.CreateLoad(i1, condition, "entry.take");
+    builder.CreateCondBr(take, left, right);
+  }
+
+  llvm::Value *leftRbx = nullptr;
+  llvm::Value *leftRBP = nullptr;
+  {
+    llvm::IRBuilder<> builder(left);
+    llvm::Value *slot80 = builder.CreateInBoundsGEP(
+        i8, frame, {builder.getInt64(80)}, "left.slot80");
+    llvm::Value *slot88 = builder.CreateInBoundsGEP(
+        i8, frame, {builder.getInt64(88)}, "left.slot88");
+    leftRbx = builder.CreateLoad(i64, slot80, "left.rbx");
+    leftRBP = builder.CreateLoad(i64, slot88, "left.rbp");
+    builder.CreateBr(merge);
+  }
+
+  llvm::Value *rightRbx = nullptr;
+  llvm::Value *rightRBP = nullptr;
+  {
+    llvm::IRBuilder<> builder(right);
+    llvm::Value *slot80 = builder.CreateInBoundsGEP(
+        i8, frame, {builder.getInt64(80)}, "right.slot80");
+    llvm::Value *slot88 = builder.CreateInBoundsGEP(
+        i8, frame, {builder.getInt64(88)}, "right.slot88");
+    rightRbx = builder.CreateLoad(i64, slot80, "right.rbx");
+    rightRBP = builder.CreateLoad(i64, slot88, "right.rbp");
+    builder.CreateBr(merge);
+  }
+
+  {
+    llvm::IRBuilder<> builder(merge);
+    llvm::PHINode *rbxPhi = builder.CreatePHI(i64, 2, "rbx.phi");
+    rbxPhi->addIncoming(leftRbx, left);
+    rbxPhi->addIncoming(rightRbx, right);
+    llvm::PHINode *rbpPhi = builder.CreatePHI(i64, 2, "rbp.phi");
+    rbpPhi->addIncoming(leftRBP, left);
+    rbpPhi->addIncoming(rightRBP, right);
+
+    // 已释放的 +80 复用作普通局部变量；它只应在 load 之后的到达写扫描中
+    // 出现，不能污染多跳保存链的证明。
+    llvm::Value *reused = builder.CreateInBoundsGEP(
+        i8, frame, {builder.getInt64(80)}, "frame.reused");
+    builder.CreateStore(llvm::ConstantInt::get(i64, 0x1234), reused);
+
+    llvm::Value *resavedRbx = builder.CreateInBoundsGEP(
+        i8, frame, {builder.getInt64(96)}, "frame.resaved_rbx");
+    builder.CreateStore(rbxPhi, resavedRbx);
+
+    // 32 位拆分 + 常量移位 + OR 重组后再次保存。
+    llvm::Value *low = builder.CreateTrunc(rbxPhi, i32, "rbx.low");
+    llvm::Value *highShift =
+        builder.CreateLShr(rbxPhi, llvm::ConstantInt::get(i64, 32),
+                           "rbx.high.shift");
+    llvm::Value *high = builder.CreateTrunc(highShift, i32, "rbx.high");
+    llvm::Value *high64 = builder.CreateZExt(high, i64, "rbx.high.ext");
+    llvm::Value *highShifted =
+        builder.CreateShl(high64, llvm::ConstantInt::get(i64, 32),
+                          "rbx.high.back");
+    llvm::Value *low64 = builder.CreateZExt(low, i64, "rbx.low.ext");
+    llvm::Value *combined =
+        builder.CreateOr(highShifted, low64, "rbx.recombined");
+    llvm::Value *resavedSplit = builder.CreateInBoundsGEP(
+        i8, frame, {builder.getInt64(104)}, "frame.resaved_split");
+    builder.CreateStore(combined, resavedSplit);
+
+    // Select 的两条臂分别来自 PHI 和原始入口，但都指向同一个 preserved RBP。
+    llvm::Value *take = builder.CreateLoad(i1, condition, "merge.take");
+    llvm::Value *selectedRBP =
+        builder.CreateSelect(take, rbpPhi, entryRBP, "rbp.preserved.select");
+    llvm::Value *resavedSelect = builder.CreateInBoundsGEP(
+        i8, frame, {builder.getInt64(112)}, "frame.resaved_select");
+    builder.CreateStore(selectedRBP, resavedSelect);
+
+    llvm::Value *frameInt = builder.CreatePtrToInt(frame, i64, "frame.int");
+    llvm::Value *escaped =
+        builder.CreateAdd(frameInt, builder.getInt64(160), "frame.int.escape");
+    builder.CreateCall(escapeSink, {escaped});
+    builder.CreateRetVoid();
+  }
+
+  overrideRegisterSummaryMasks(*function, "RBX", llvm::APInt(64, 0),
+                               llvm::APInt::getAllOnes(64),
+                               llvm::APInt(64, 0));
+  overrideRegisterSummaryMasks(*function, "RBP", llvm::APInt(64, 0),
+                               llvm::APInt::getAllOnes(64),
+                               llvm::APInt(64, 0));
+
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  const auto *facts = functionFacts(summary, "multihop_resave");
+  bool ok = expect(facts != nullptr, "multihop resave facts missing");
+  if (facts != nullptr) {
+    for (llvm::StringRef name : {"RBX", "RBP"}) {
+      const auto *regFacts = registerFacts(*facts, name);
+      ok &= expect(regFacts != nullptr,
+                   "multihop resave register facts missing");
+      ok &= expect(regFacts != nullptr &&
+                       maskEquals(regFacts->EntryDemanded, 64, 0),
+                   "multi-hop callee-saved resave was not proven preserved");
+      ok &= expect(regFacts != nullptr &&
+                       maskEquals(regFacts->EntryObserved, 64, 0),
+                   "multi-hop callee-saved resave observed the entry value");
+    }
+  }
+  return ok && verifyOk(module,
+                        "module failed verifier after multi-hop resave");
+}
+
+// 2 跳根函数 root -> mid -> qfree/delete(void)：mid 既有早退返回常量的
+// 路径，也有退前调用已知 void 外部函数的路径。根函数任意一条低字节出口
+// 只来自 known-void clobber 就足以判定它没有返回值，必须递归走
+// AnyKnownVoidClobberPath，而不能被 mid 的早退常量路径否决。
+bool testTransitiveKnownVoidInternalHelperSkipsAbiReturnLive() {
+  llvm::LLVMContext context;
+  llvm::Module module("demand-transitive-void-helper", context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAbi(module);
+  llvm::Type *i1 = llvm::Type::getInt1Ty(context);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::PointerType *ptrType = llvm::PointerType::get(context, 0);
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  (void)createRegisterGlobal(module, "RSP");
+  auto *condition = new llvm::GlobalVariable(
+      module, i1, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "transitive_void_condition");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::FunctionCallee deleteVoid = module.getOrInsertFunction(
+      "_ZdlPv",
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {ptrType},
+                              false));
+
+  llvm::Function *mid = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "transitive_void_mid",
+      module);
+  llvm::BasicBlock *entry = llvm::BasicBlock::Create(context, "entry", mid);
+  llvm::BasicBlock *early = llvm::BasicBlock::Create(context, "early", mid);
+  llvm::BasicBlock *dealloc =
+      llvm::BasicBlock::Create(context, "dealloc", mid);
+  {
+    llvm::IRBuilder<> builder(entry);
+    llvm::Value *take = builder.CreateLoad(i1, condition, "take");
+    builder.CreateCondBr(take, dealloc, early);
+
+    llvm::IRBuilder<> earlyBuilder(early);
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        earlyBuilder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, rax,
+        i64, 64, 0, llvm::ConstantInt::get(i64, 0x1234), "RAX.exit.early");
+    earlyBuilder.CreateRetVoid();
+
+    llvm::IRBuilder<> deallocBuilder(dealloc);
+    deallocBuilder.CreateCall(deleteVoid,
+                              {llvm::ConstantPointerNull::get(ptrType)});
+    llvm::Value *post = notdec::bin2llvm::createNativeRegisterBoundary(
+        deallocBuilder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallOut,
+        rax, i64, 64, 0, llvm::ConstantInt::get(i64, 0), "RAX.call_out.delete");
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        deallocBuilder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, rax,
+        i64, 64, 0, post, "RAX.exit.delete");
+    deallocBuilder.CreateRetVoid();
+  }
+
+  llvm::Function *root = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "transitive_void_root",
+      module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", root));
+    builder.CreateCall(mid);
+    llvm::Value *post = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallOut, rax,
+        i64, 64, 0, llvm::ConstantInt::get(i64, 0), "RAX.call_out.mid");
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, rax, i64,
+        64, 0, post, "RAX.exit");
+    builder.CreateRetVoid();
+  }
+
+  // mid 既能改写 RAX（早退常量 / delete clobber），入口值也可能透传。
+  overrideRegisterSummaryMasks(*mid, "RAX", llvm::APInt(64, 0),
+                               llvm::APInt::getAllOnes(64),
+                               llvm::APInt::getAllOnes(64));
+  // root 的入口低字节不可能到达出口；高位也不满足判据 A/B。
+  overrideRegisterSummaryMasks(*root, "RAX", llvm::APInt(64, 0),
+                               llvm::APInt(64, 0xffffffff00000000ULL),
+                               llvm::APInt::getAllOnes(64));
+
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  auto liveOut = [&](llvm::StringRef name, uint64_t expected,
+                     const char *message) {
+    const auto *facts = functionFacts(summary, name);
+    if (!expect(facts != nullptr, "transitive void facts missing")) {
+      return false;
+    }
+    const auto *raxFacts = registerFacts(*facts, "RAX");
+    if (!expect(raxFacts != nullptr, "transitive void RAX facts missing")) {
+      return false;
+    }
+    return expect(maskEquals(raxFacts->LiveOut, 64, expected), message);
+  };
+
+  bool ok = true;
+  ok &= liveOut("transitive_void_root", 0,
+                "root of a transitive known-void helper got ABI return live-out");
+  ok &= liveOut("transitive_void_mid", 0,
+                "transitive known-void helper leaked ABI return live-out");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after transitive void helper");
+}
+
+// 根 bool 返回：低 8 位由本地计算定值，出口 [8:32) 来自调用后非主整型输出
+// 寄存器 RDX 的 call_out clobber。RDX 是 ABI 整型输出但不是主返回寄存器；
+// 该高位垃圾不能当成返回值观察，LiveOut[RAX] 必须收窄到低 8 位，且不能
+// 拉出子函数的 RDX 返回槽。
+bool testRootBoolReturnWithNonPrimaryCallOutUpperBitsNarrowsToI8() {
+  llvm::LLVMContext context;
+  llvm::Module module("demand-root-non-primary-callout", context);
+  module.setDataLayout("e-p:64:64");
+  attachMultiOutputTestAbi(module);
+  llvm::Type *i1 = llvm::Type::getInt1Ty(context);
+  llvm::Type *i8 = llvm::Type::getInt8Ty(context);
+  llvm::Type *i24 = llvm::Type::getIntNTy(context, 24);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  llvm::GlobalVariable *rdx = createRegisterGlobal(module, "RDX");
+  (void)createRegisterGlobal(module, "RSP");
+  auto *boolSource = new llvm::GlobalVariable(
+      module, i8, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "non_primary_bool_source");
+  auto *condition = new llvm::GlobalVariable(
+      module, i1, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "non_primary_condition");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+
+  llvm::Function *helper = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "non_primary_helper",
+      module);
+  llvm::IRBuilder<>(llvm::BasicBlock::Create(context, "entry", helper))
+      .CreateRetVoid();
+
+  llvm::Function *root = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "non_primary_callout_root", module);
+  llvm::BasicBlock *entry = llvm::BasicBlock::Create(context, "entry", root);
+  llvm::BasicBlock *callBlock =
+      llvm::BasicBlock::Create(context, "call", root);
+  llvm::BasicBlock *zeroBlock =
+      llvm::BasicBlock::Create(context, "zero", root);
+  llvm::BasicBlock *merge = llvm::BasicBlock::Create(context, "merge", root);
+
+  llvm::Value *lowSource = nullptr;
+  {
+    llvm::IRBuilder<> builder(entry);
+    llvm::Value *byte = builder.CreateLoad(i8, boolSource, "bool.low");
+    llvm::Value *wide = builder.CreateZExt(byte, i64, "bool.low.ext");
+    lowSource = builder.CreateAnd(wide, llvm::ConstantInt::get(i64, 0xff),
+                                  "bool.low.masked");
+    llvm::Value *take = builder.CreateLoad(i1, condition, "take");
+    builder.CreateCondBr(take, callBlock, zeroBlock);
+  }
+  llvm::Value *highValue = nullptr;
+  {
+    llvm::IRBuilder<> builder(callBlock);
+    llvm::CallInst *call = builder.CreateCall(helper);
+    notdec::bin2llvm::setNativeRegisterCallsiteId(*call, 1);
+    llvm::Value *post = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallOut, rdx,
+        i64, 64, 0, llvm::ConstantInt::get(i64, 0), "RDX.call_out",
+        /*callsiteId=*/1);
+    llvm::Value *shifted =
+        builder.CreateLShr(post, llvm::ConstantInt::get(i64, 8), "rdx.high");
+    highValue = builder.CreateTrunc(shifted, i24, "rdx.high.trunc");
+    builder.CreateBr(merge);
+  }
+  {
+    llvm::IRBuilder<> builder(zeroBlock);
+    builder.CreateBr(merge);
+  }
+  {
+    llvm::IRBuilder<> builder(merge);
+    llvm::PHINode *upper = builder.CreatePHI(i24, 2, "upper.phi");
+    upper->addIncoming(highValue, callBlock);
+    upper->addIncoming(llvm::ConstantInt::get(i24, 0), zeroBlock);
+    llvm::Value *upper64 = builder.CreateZExt(upper, i64, "upper.ext");
+    llvm::Value *upperShifted =
+        builder.CreateShl(upper64, llvm::ConstantInt::get(i64, 8),
+                          "upper.shifted");
+    llvm::Value *combined =
+        builder.CreateOr(lowSource, upperShifted, "bool.return");
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, rax, i64,
+        64, 0, combined, "RAX.exit");
+    builder.CreateRetVoid();
+  }
+
+  // 子函数可能改写 RDX 的高位；根函数的 RAX 低字节由本地计算定值，入口
+  // 低字节也不可能到达出口。
+  overrideRegisterSummaryMasks(*helper, "RDX", llvm::APInt(64, 0),
+                               llvm::APInt::getAllOnes(64),
+                               llvm::APInt(64, 0xffffff00ULL));
+  overrideRegisterSummaryMasks(*root, "RAX", llvm::APInt(64, 0),
+                               llvm::APInt(64, 0),
+                               llvm::APInt::getAllOnes(64));
+
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  const auto *rootFacts = functionFacts(summary, "non_primary_callout_root");
+  const auto *helperFacts = functionFacts(summary, "non_primary_helper");
+  bool ok = true;
+  ok &= expect(rootFacts != nullptr, "non-primary callout root facts missing");
+  ok &= expect(helperFacts != nullptr, "non-primary helper facts missing");
+  if (rootFacts != nullptr) {
+    const auto *raxFacts = registerFacts(*rootFacts, "RAX");
+    ok &= expect(raxFacts != nullptr, "non-primary callout RAX facts missing");
+    ok &= expect(
+        raxFacts != nullptr && maskEquals(raxFacts->LiveOut, 64, 0xff),
+        "RDX call-out upper garbage was not narrowed to an i8 RAX return");
+  }
+  if (helperFacts != nullptr) {
+    const auto *rdxFacts = registerFacts(*helperFacts, "RDX");
+    ok &= expect(rdxFacts != nullptr, "non-primary helper RDX facts missing");
+    ok &= expect(rdxFacts != nullptr &&
+                     maskEquals(rdxFacts->LiveOut, 64, 0),
+                 "narrowed bool root still pulled a RDX return live-out");
+  }
+  return ok && verifyOk(module,
+                        "module failed verifier after RDX call-out narrowing");
+}
+
 } // namespace
 
 int main() {
@@ -2109,5 +2630,9 @@ int main() {
   ok &= testRootKnownVoidClobberPathRespectsPreservingHelper();
   ok &= testPinnedSignatureInjectsExactLiveOutAndEntryDemand();
   ok &= testLoopPhiThroughOrExitDoesNotRecurseForever();
+  ok &= testMidGapEntryDemandDoesNotPropagateToCaller();
+  ok &= testMultiHopCalleeSavedResaveIsProven();
+  ok &= testTransitiveKnownVoidInternalHelperSkipsAbiReturnLive();
+  ok &= testRootBoolReturnWithNonPrimaryCallOutUpperBitsNarrowsToI8();
   return ok ? 0 : 1;
 }
