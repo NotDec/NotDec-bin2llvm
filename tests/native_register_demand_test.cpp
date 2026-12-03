@@ -2602,6 +2602,139 @@ bool testRootBoolReturnWithNonPrimaryCallOutUpperBitsNarrowsToI8() {
                         "module failed verifier after RDX call-out narrowing");
 }
 
+enum class SelfEntryBoolShape { And, Or, Add };
+
+// 判据 C 的公共夹具：根函数返回 RAX。正例复现 `setcc al; setcc dl;
+// and/or eax, edx; ret`——高位经 `and i32 %entry32, -256` + `or` 进入
+// 32 位合并，低 8 位由本地 bool 计算；负例让低 8 位也来自 RAX.entry
+// （`add i32 %entry32, %other`），必须保持完整返回活跃性。
+bool runSelfEntryBoolReturnCase(llvm::StringRef moduleName,
+                                llvm::StringRef functionName,
+                                SelfEntryBoolShape shape, bool expectNarrow,
+                                const char *liveMessage,
+                                const char *entryMessage) {
+  llvm::LLVMContext context;
+  llvm::Module module(moduleName, context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAbi(module);
+  llvm::Type *i8 = llvm::Type::getInt8Ty(context);
+  llvm::Type *i24 = llvm::Type::getIntNTy(context, 24);
+  llvm::Type *i32 = llvm::Type::getInt32Ty(context);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  (void)createRegisterGlobal(module, "RSP");
+  auto *boolSource = new llvm::GlobalVariable(
+      module, i8, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "self_entry_bool_source");
+  auto *otherSource = new llvm::GlobalVariable(
+      module, i32, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "self_entry_other_source");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *root = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, functionName, module);
+  llvm::IRBuilder<> builder(llvm::BasicBlock::Create(context, "entry", root));
+
+  llvm::Value *entry = notdec::bin2llvm::createNativeRegisterBoundary(
+      builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, rax, i64,
+      64, 0, nullptr, "RAX.entry");
+  llvm::Value *entry32 = builder.CreateTrunc(entry, i32, "RAX.entry.low32");
+  llvm::Value *combined = nullptr;
+  if (shape == SelfEntryBoolShape::Add) {
+    llvm::Value *other = builder.CreateLoad(i32, otherSource, "bool.other");
+    combined = builder.CreateAdd(entry32, other, "RAX.entry.add");
+  } else {
+    llvm::Value *boolByte = builder.CreateLoad(i8, boolSource, "bool.low");
+    llvm::Value *boolWide = builder.CreateZExt(boolByte, i32, "bool.low.ext");
+    llvm::Value *upperMasked = builder.CreateAnd(
+        entry32, llvm::ConstantInt::get(i32, 0xffffff00ULL),
+        "RAX.entry.upper");
+    llvm::Value *merged =
+        builder.CreateOr(upperMasked, boolWide, "RAX.entry.bool");
+    llvm::Value *other = builder.CreateLoad(i32, otherSource, "bool.other");
+    combined = shape == SelfEntryBoolShape::And
+                   ? builder.CreateAnd(merged, other, "bool.and")
+                   : builder.CreateOr(merged, other, "bool.or");
+  }
+  llvm::Value *low = builder.CreateTrunc(combined, i8, "RAX.exit.low.value");
+  llvm::Value *highShift = builder.CreateLShr(
+      combined, llvm::ConstantInt::get(i32, 8), "RAX.exit.high.shift");
+  llvm::Value *high = builder.CreateTrunc(highShift, i24, "RAX.exit.high");
+  notdec::bin2llvm::createNativeRegisterBoundary(
+      builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, rax, i8, 8,
+      0, low, "RAX.exit.low");
+  notdec::bin2llvm::createNativeRegisterBoundary(
+      builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, rax, i24,
+      24, 8, high, "RAX.exit.high");
+  notdec::bin2llvm::createNativeRegisterBoundary(
+      builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, rax, i32,
+      32, 32, llvm::ConstantInt::get(i32, 0), "RAX.exit.top");
+  builder.CreateRetVoid();
+
+  // 结构效应事实：入口 [8:32) 被读、低字节未被读；低字节已定值。
+  overrideRegisterSummaryMasks(*root, "RAX",
+                               llvm::APInt(64, 0xffffff00ULL),
+                               llvm::APInt(64, 0xffffff00ULL),
+                               llvm::APInt::getAllOnes(64));
+
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  const auto *facts = functionFacts(summary, functionName);
+  bool ok = expect(facts != nullptr, "self-entry bool return facts missing");
+  if (facts != nullptr) {
+    const auto *raxFacts = registerFacts(*facts, "RAX");
+    ok &= expect(raxFacts != nullptr,
+                 "self-entry bool return RAX facts missing");
+    uint64_t expectedLiveOut = expectNarrow ? 0xffULL : ~0ULL;
+    ok &= expect(
+        raxFacts != nullptr &&
+            maskEquals(raxFacts->LiveOut, 64, expectedLiveOut),
+        liveMessage);
+    if (expectNarrow) {
+      ok &= expect(raxFacts != nullptr &&
+                       maskEquals(raxFacts->EntryDemanded, 64, 0),
+                   entryMessage);
+    }
+  }
+  return ok &&
+         verifyOk(module,
+                  "module failed verifier after self-entry bool return");
+}
+
+// 正例 1：复现 FUN_28e570 的 `and eax, edx`。RAX.entry 高 24 位经
+// `and i32 %2, -256` + `or` 后进入 32 位 and，出口 [8:32) 被自身入口污染，
+// 但低 8 位是本地 bool 计算。LiveOut(RAX) 必须收窄为 0xFF。
+bool testSelfEntryBoolReturnAndShapeNarrowsToI8() {
+  return runSelfEntryBoolReturnCase(
+      "demand-self-entry-bool-and", "self_entry_bool_and",
+      SelfEntryBoolShape::And, /*expectNarrow=*/true,
+      "self-entry and bool return was not narrowed to i8",
+      "self-entry and bool return demanded an RAX entry param");
+}
+
+// 正例 2：复现 FUN_28e590 的 `or eax, edx`。高位同样只来自 RAX.entry，
+// 低 8 位本地定值，LiveOut(RAX) 必须收窄为 0xFF。
+bool testSelfEntryBoolReturnOrShapeNarrowsToI8() {
+  return runSelfEntryBoolReturnCase(
+      "demand-self-entry-bool-or", "self_entry_bool_or",
+      SelfEntryBoolShape::Or, /*expectNarrow=*/true,
+      "self-entry or bool return was not narrowed to i8",
+      "self-entry or bool return demanded an RAX entry param");
+}
+
+// 负例：低 8 位也受 RAX.entry 影响（`add i32 %RAX.entry, %other`，没有
+// -256 掩码把入口高位与低字节隔开），不能触发窄化，必须保留完整 LiveOut。
+bool testSelfEntryBoolReturnWithEntryLowByteKeepsFullLiveOut() {
+  return runSelfEntryBoolReturnCase(
+      "demand-self-entry-bool-low-entry", "self_entry_bool_low_entry",
+      SelfEntryBoolShape::Add, /*expectNarrow=*/false,
+      "low-byte entry dependency incorrectly narrowed RAX live-out", nullptr);
+}
+
 } // namespace
 
 int main() {
@@ -2634,5 +2767,8 @@ int main() {
   ok &= testMultiHopCalleeSavedResaveIsProven();
   ok &= testTransitiveKnownVoidInternalHelperSkipsAbiReturnLive();
   ok &= testRootBoolReturnWithNonPrimaryCallOutUpperBitsNarrowsToI8();
+  ok &= testSelfEntryBoolReturnAndShapeNarrowsToI8();
+  ok &= testSelfEntryBoolReturnOrShapeNarrowsToI8();
+  ok &= testSelfEntryBoolReturnWithEntryLowByteKeepsFullLiveOut();
   return ok ? 0 : 1;
 }

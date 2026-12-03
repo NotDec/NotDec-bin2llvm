@@ -1683,6 +1683,29 @@ private:
           }
         }
       }
+      // 判据 C：低 8 位出口完全本地定值、与自身入口位级无关，而出口
+      // [8:32) 确实被自身入口 [8:32) 污染。典型 `setcc al; setcc dl;
+      // and/or eax, edx; ret`：32 位合并把入口未初始化高位带进出口，但
+      // 返回值只有低 8 位。判据 A、B 都不覆盖这种情况。
+      if (!narrowHighBits && width >= 32) {
+        if (const SummaryRegisterFact *fact = factFor(&function, global)) {
+          llvm::APInt rawUse = normalize(
+              fact->RawMayUseEntryMask.getBitWidth() != 0
+                  ? fact->RawMayUseEntryMask
+                  : fact->MayUseEntryMask,
+              width);
+          llvm::APInt mayEntry = normalize(fact->MayBeEntryMask, width);
+          llvm::APInt lowByte =
+              llvm::APInt::getLowBitsSet(width, std::min(width, 8u));
+          llvm::APInt upperTo32 = rangeMask(width, 8, 24);
+          if ((mayEntry & lowByte).isZero() &&
+              (rawUse & lowByte).isZero() &&
+              !(rawUse & upperTo32).isZero() &&
+              exitUpperBitsReachSelfEntryWithoutLowByte(function, global)) {
+            narrowHighBits = true;
+          }
+        }
+      }
     }
     llvm::APInt mask(width, 0);
     if (slot.SizeBits != 0) {
@@ -2535,6 +2558,460 @@ private:
       return false;
     }
     return boundary->Global != primary;
+  }
+
+  // 判据 C 的保守方向：从出口值的指定掩码反向传播，判断这些位是否可能
+  // 到达本函数自身的 notdec.reg.entry。低 8 位出口必须返回 false，才能
+  // 证明低位返回值与入口寄存器无关。位运算按掩码精确传播；其他指令保守
+  // 地向所有整型操作数传播全掩码，宁可证明失败也不漏依赖。
+  bool valueBitsMayReachSelfEntry(llvm::Value *root,
+                                  const llvm::APInt &rootMask,
+                                  llvm::GlobalVariable *global) {
+    if (root == nullptr || global == nullptr || rootMask.isZero()) {
+      return false;
+    }
+    unsigned rootWidth = valueBitWidth(root);
+    if (rootWidth == 0) {
+      return false;
+    }
+    using WorkItem = std::pair<llvm::Value *, llvm::APInt>;
+    llvm::SmallVector<WorkItem, 32> worklist;
+    llvm::DenseMap<llvm::Value *, llvm::APInt> visited;
+    auto enqueue = [&](llvm::Value *value, const llvm::APInt &bits) {
+      if (value == nullptr || bits.getBitWidth() == 0) {
+        return;
+      }
+      unsigned width = valueBitWidth(value);
+      if (width == 0) {
+        return;
+      }
+      llvm::APInt converted = bits.zextOrTrunc(width);
+      if (!converted.isZero()) {
+        worklist.push_back({value, converted});
+      }
+    };
+    enqueue(root, rootMask);
+    unsigned budget = 256;
+    while (!worklist.empty()) {
+      if (budget == 0) {
+        // 超预算时无法证明与入口无关，保守认为可能到达。
+        return true;
+      }
+      --budget;
+      WorkItem item = worklist.pop_back_val();
+      llvm::Value *value = item.first;
+      unsigned width = valueBitWidth(value);
+      if (value == nullptr || width == 0) {
+        continue;
+      }
+      llvm::APInt mask = normalize(item.second, width);
+      if (mask.isZero()) {
+        continue;
+      }
+      auto insertion = visited.try_emplace(value, mask);
+      if (!insertion.second) {
+        llvm::APInt merged = insertion.first->second | mask;
+        if (merged == insertion.first->second) {
+          continue;
+        }
+        insertion.first->second = merged;
+        mask = merged;
+      }
+      if (auto *call = llvm::dyn_cast<llvm::CallInst>(value)) {
+        std::optional<NativeRegisterBoundaryInfo> boundary =
+            parseNativeRegisterBoundary(*call);
+        if (boundary && boundary->Kind == NativeRegisterBoundaryKind::Entry) {
+          if (boundary->Global != global || boundary->BitWidth == 0) {
+            continue;
+          }
+          return true;
+        }
+      }
+      if (llvm::isa<llvm::Constant>(value)) {
+        continue;
+      }
+      auto *inst = llvm::dyn_cast<llvm::Instruction>(value);
+      if (inst == nullptr) {
+        continue;
+      }
+      if (auto *cast = llvm::dyn_cast<llvm::TruncInst>(inst)) {
+        unsigned sourceWidth = valueBitWidth(cast->getOperand(0));
+        if (sourceWidth != 0) {
+          enqueue(cast->getOperand(0), mask.zext(sourceWidth));
+        }
+        continue;
+      }
+      if (auto *cast = llvm::dyn_cast<llvm::ZExtInst>(inst)) {
+        unsigned sourceWidth = valueBitWidth(cast->getOperand(0));
+        if (sourceWidth != 0) {
+          enqueue(cast->getOperand(0), mask.trunc(sourceWidth));
+        }
+        continue;
+      }
+      if (auto *cast = llvm::dyn_cast<llvm::SExtInst>(inst)) {
+        unsigned sourceWidth = valueBitWidth(cast->getOperand(0));
+        if (sourceWidth != 0) {
+          llvm::APInt propagated = mask.trunc(sourceWidth);
+          if (!(mask & llvm::APInt::getHighBitsSet(width, width - sourceWidth))
+                   .isZero()) {
+            propagated.setBit(sourceWidth - 1);
+          }
+          enqueue(cast->getOperand(0), propagated);
+        }
+        continue;
+      }
+      if (auto *phi = llvm::dyn_cast<llvm::PHINode>(inst)) {
+        for (llvm::Value *incoming : phi->incoming_values()) {
+          enqueue(incoming, mask);
+        }
+        continue;
+      }
+      if (auto *select = llvm::dyn_cast<llvm::SelectInst>(inst)) {
+        enqueue(select->getTrueValue(), mask);
+        enqueue(select->getFalseValue(), mask);
+        enqueue(select->getCondition(), fullMaskFor(select->getCondition()));
+        continue;
+      }
+      if (auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(inst)) {
+        switch (binary->getOpcode()) {
+        case llvm::Instruction::And:
+        case llvm::Instruction::Or:
+        case llvm::Instruction::Xor: {
+          auto *lhsConstant =
+              llvm::dyn_cast<llvm::ConstantInt>(binary->getOperand(0));
+          auto *rhsConstant =
+              llvm::dyn_cast<llvm::ConstantInt>(binary->getOperand(1));
+          llvm::ConstantInt *constant =
+              lhsConstant != nullptr ? lhsConstant : rhsConstant;
+          llvm::Value *other =
+              lhsConstant != nullptr ? binary->getOperand(1)
+                                     : binary->getOperand(0);
+          if (constant != nullptr &&
+              binary->getOpcode() != llvm::Instruction::Xor) {
+            llvm::APInt constantMask = normalize(constant->getValue(), width);
+            llvm::APInt propagated =
+                binary->getOpcode() == llvm::Instruction::And
+                    ? mask & constantMask
+                    : mask & ~constantMask;
+            enqueue(other, propagated);
+          } else if (constant != nullptr) {
+            enqueue(other, mask);
+          } else {
+            enqueue(binary->getOperand(0), mask);
+            enqueue(binary->getOperand(1), mask);
+          }
+          continue;
+        }
+        case llvm::Instruction::Shl:
+        case llvm::Instruction::LShr:
+        case llvm::Instruction::AShr: {
+          auto *shift =
+              llvm::dyn_cast<llvm::ConstantInt>(binary->getOperand(1));
+          if (shift == nullptr) {
+            break;
+          }
+          uint64_t amount = shift->getLimitedValue();
+          llvm::APInt propagated;
+          if (binary->getOpcode() == llvm::Instruction::Shl) {
+            if (amount >= width) {
+              continue;
+            }
+            propagated = mask.lshr(static_cast<unsigned>(amount));
+          } else if (binary->getOpcode() == llvm::Instruction::LShr) {
+            if (amount >= width) {
+              continue;
+            }
+            propagated = mask.shl(static_cast<unsigned>(amount));
+          } else {
+            if (amount >= width) {
+              propagated = llvm::APInt(width, 0);
+              propagated.setBit(width - 1);
+            } else {
+              propagated = mask.shl(static_cast<unsigned>(amount));
+              if (amount != 0 &&
+                  !(mask &
+                    llvm::APInt::getHighBitsSet(width,
+                                                static_cast<unsigned>(amount)))
+                       .isZero()) {
+                propagated.setBit(width - 1);
+              }
+            }
+          }
+          enqueue(binary->getOperand(0), propagated);
+          continue;
+        }
+        default:
+          break;
+        }
+      }
+      // 其他任意指令（Add/Sub/Mul/ICmp/Call 等）：保守地向所有整型操作数
+      // 传播全掩码，避免漏掉非位运算依赖。
+      for (llvm::Value *operand : inst->operand_values()) {
+        if (operand->getType()->isIntegerTy()) {
+          enqueue(operand, fullMaskFor(operand));
+        }
+      }
+    }
+    return false;
+  }
+
+  // 判据 C 的严格方向：只沿位保留/位重组的指令反向传播，确认出口某位
+  // 确实来自本函数自身 notdec.reg.entry 的 [8,32) 位段。遇到其他指令直接
+  // 跳过，避免把无关计算误报成自身入口污染；超预算返回 false。
+  bool valueBitsStrictlyReachSelfEntryUpper(llvm::Value *root,
+                                            const llvm::APInt &rootMask,
+                                            llvm::GlobalVariable *global) {
+    if (root == nullptr || global == nullptr || rootMask.isZero()) {
+      return false;
+    }
+    unsigned rootWidth = valueBitWidth(root);
+    if (rootWidth == 0) {
+      return false;
+    }
+    using WorkItem = std::pair<llvm::Value *, llvm::APInt>;
+    llvm::SmallVector<WorkItem, 32> worklist;
+    llvm::DenseMap<llvm::Value *, llvm::APInt> visited;
+    auto enqueue = [&](llvm::Value *value, const llvm::APInt &bits) {
+      if (value == nullptr || bits.getBitWidth() == 0) {
+        return;
+      }
+      unsigned width = valueBitWidth(value);
+      if (width == 0) {
+        return;
+      }
+      llvm::APInt converted = bits.zextOrTrunc(width);
+      if (!converted.isZero()) {
+        worklist.push_back({value, converted});
+      }
+    };
+    enqueue(root, rootMask);
+    unsigned budget = 256;
+    while (!worklist.empty()) {
+      if (budget == 0) {
+        return false;
+      }
+      --budget;
+      WorkItem item = worklist.pop_back_val();
+      llvm::Value *value = item.first;
+      unsigned width = valueBitWidth(value);
+      if (value == nullptr || width == 0) {
+        continue;
+      }
+      llvm::APInt mask = normalize(item.second, width);
+      if (mask.isZero()) {
+        continue;
+      }
+      auto insertion = visited.try_emplace(value, mask);
+      if (!insertion.second) {
+        llvm::APInt merged = insertion.first->second | mask;
+        if (merged == insertion.first->second) {
+          continue;
+        }
+        insertion.first->second = merged;
+        mask = merged;
+      }
+      if (auto *call = llvm::dyn_cast<llvm::CallInst>(value)) {
+        std::optional<NativeRegisterBoundaryInfo> boundary =
+            parseNativeRegisterBoundary(*call);
+        if (boundary && boundary->Kind == NativeRegisterBoundaryKind::Entry) {
+          if (boundary->Global != global || boundary->BitWidth == 0) {
+            continue;
+          }
+          auto widthIt = Widths.find(global);
+          unsigned registerWidth =
+              widthIt != Widths.end()
+                  ? widthIt->second
+                  : static_cast<unsigned>(boundary->BitOffset +
+                                          boundary->BitWidth);
+          if (registerWidth == 0) {
+            continue;
+          }
+          llvm::APInt placed =
+              mask.zextOrTrunc(boundary->BitWidth)
+                  .zextOrTrunc(registerWidth);
+          if (boundary->BitOffset < registerWidth) {
+            placed = placed.shl(static_cast<unsigned>(boundary->BitOffset));
+          } else {
+            placed = llvm::APInt(registerWidth, 0);
+          }
+          llvm::APInt upper = rangeMask(registerWidth, 8, 24);
+          if (!(placed & upper).isZero()) {
+            return true;
+          }
+          continue;
+        }
+      }
+      if (llvm::isa<llvm::Constant>(value)) {
+        continue;
+      }
+      auto *inst = llvm::dyn_cast<llvm::Instruction>(value);
+      if (inst == nullptr) {
+        continue;
+      }
+      if (auto *cast = llvm::dyn_cast<llvm::TruncInst>(inst)) {
+        unsigned sourceWidth = valueBitWidth(cast->getOperand(0));
+        if (sourceWidth != 0) {
+          enqueue(cast->getOperand(0), mask.zext(sourceWidth));
+        }
+        continue;
+      }
+      if (auto *cast = llvm::dyn_cast<llvm::ZExtInst>(inst)) {
+        unsigned sourceWidth = valueBitWidth(cast->getOperand(0));
+        if (sourceWidth != 0) {
+          enqueue(cast->getOperand(0), mask.trunc(sourceWidth));
+        }
+        continue;
+      }
+      if (auto *cast = llvm::dyn_cast<llvm::SExtInst>(inst)) {
+        unsigned sourceWidth = valueBitWidth(cast->getOperand(0));
+        if (sourceWidth != 0) {
+          llvm::APInt propagated = mask.trunc(sourceWidth);
+          if (!(mask & llvm::APInt::getHighBitsSet(width, width - sourceWidth))
+                   .isZero()) {
+            propagated.setBit(sourceWidth - 1);
+          }
+          enqueue(cast->getOperand(0), propagated);
+        }
+        continue;
+      }
+      if (auto *phi = llvm::dyn_cast<llvm::PHINode>(inst)) {
+        for (llvm::Value *incoming : phi->incoming_values()) {
+          enqueue(incoming, mask);
+        }
+        continue;
+      }
+      if (auto *select = llvm::dyn_cast<llvm::SelectInst>(inst)) {
+        enqueue(select->getTrueValue(), mask);
+        enqueue(select->getFalseValue(), mask);
+        continue;
+      }
+      if (auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(inst)) {
+        switch (binary->getOpcode()) {
+        case llvm::Instruction::And:
+        case llvm::Instruction::Or:
+        case llvm::Instruction::Xor: {
+          auto *lhsConstant =
+              llvm::dyn_cast<llvm::ConstantInt>(binary->getOperand(0));
+          auto *rhsConstant =
+              llvm::dyn_cast<llvm::ConstantInt>(binary->getOperand(1));
+          llvm::ConstantInt *constant =
+              lhsConstant != nullptr ? lhsConstant : rhsConstant;
+          llvm::Value *other =
+              lhsConstant != nullptr ? binary->getOperand(1)
+                                     : binary->getOperand(0);
+          if (constant != nullptr &&
+              binary->getOpcode() != llvm::Instruction::Xor) {
+            llvm::APInt constantMask = normalize(constant->getValue(), width);
+            llvm::APInt propagated =
+                binary->getOpcode() == llvm::Instruction::And
+                    ? mask & constantMask
+                    : mask & ~constantMask;
+            enqueue(other, propagated);
+          } else if (constant != nullptr) {
+            enqueue(other, mask);
+          } else {
+            enqueue(binary->getOperand(0), mask);
+            enqueue(binary->getOperand(1), mask);
+          }
+          continue;
+        }
+        case llvm::Instruction::Shl:
+        case llvm::Instruction::LShr:
+        case llvm::Instruction::AShr: {
+          auto *shift =
+              llvm::dyn_cast<llvm::ConstantInt>(binary->getOperand(1));
+          if (shift == nullptr) {
+            continue;
+          }
+          uint64_t amount = shift->getLimitedValue();
+          llvm::APInt propagated;
+          if (binary->getOpcode() == llvm::Instruction::Shl) {
+            if (amount >= width) {
+              continue;
+            }
+            propagated = mask.lshr(static_cast<unsigned>(amount));
+          } else if (binary->getOpcode() == llvm::Instruction::LShr) {
+            if (amount >= width) {
+              continue;
+            }
+            propagated = mask.shl(static_cast<unsigned>(amount));
+          } else {
+            if (amount >= width) {
+              propagated = llvm::APInt(width, 0);
+              propagated.setBit(width - 1);
+            } else {
+              propagated = mask.shl(static_cast<unsigned>(amount));
+              if (amount != 0 &&
+                  !(mask &
+                    llvm::APInt::getHighBitsSet(width,
+                                                static_cast<unsigned>(amount)))
+                       .isZero()) {
+                propagated.setBit(width - 1);
+              }
+            }
+          }
+          enqueue(binary->getOperand(0), propagated);
+          continue;
+        }
+        default:
+          break;
+        }
+      }
+    }
+    return false;
+  }
+
+  // 判据 C：出口低 8 位与自身入口位级无关，而出口 [8:32) 确实被自身入口
+  // 的 [8:32) 位污染。典型 `setcc al; setcc dl; and/or eax, edx; ret`：
+  // RAX[0:8] 是本地 bool 结果，RAX[8:32] 只是 32 位运算带出来的入口垃圾。
+  bool exitUpperBitsReachSelfEntryWithoutLowByte(
+      llvm::Function &function, llvm::GlobalVariable *global) {
+    auto exitsIt = ExitNodes.find(&function);
+    if (exitsIt == ExitNodes.end()) {
+      return false;
+    }
+    auto widthIt = Widths.find(global);
+    if (widthIt == Widths.end() || widthIt->second == 0) {
+      return false;
+    }
+    unsigned width = widthIt->second;
+    bool foundUpper = false;
+    for (llvm::CallInst *node : exitsIt->second) {
+      std::optional<NativeRegisterBoundaryInfo> boundary =
+          parseNativeRegisterBoundary(*node);
+      if (!boundary || boundary->Global != global ||
+          boundary->BitWidth == 0) {
+        continue;
+      }
+      llvm::APInt nodeMask =
+          rangeMask(width, boundary->BitOffset, boundary->BitWidth);
+      if (nodeMask.isZero()) {
+        continue;
+      }
+      llvm::APInt lowMask = nodeMask & rangeMask(width, 0, 8);
+      if (!lowMask.isZero()) {
+        llvm::APInt lowSliceMask =
+            lowMask.lshr(static_cast<unsigned>(boundary->BitOffset))
+                .zextOrTrunc(boundary->BitWidth);
+        if (!lowSliceMask.isZero() &&
+            valueBitsMayReachSelfEntry(boundary->Value, lowSliceMask,
+                                       global)) {
+          return false;
+        }
+      }
+      llvm::APInt upperMask = nodeMask & rangeMask(width, 8, 24);
+      if (!upperMask.isZero()) {
+        llvm::APInt upperSliceMask =
+            upperMask.lshr(static_cast<unsigned>(boundary->BitOffset))
+                .zextOrTrunc(boundary->BitWidth);
+        if (!upperSliceMask.isZero() &&
+            valueBitsStrictlyReachSelfEntryUpper(boundary->Value,
+                                                 upperSliceMask, global)) {
+          foundUpper = true;
+        }
+      }
+    }
+    return foundUpper;
   }
 
   // 判据 B 扩展：根函数出口 [8:32) 到达某次调用的非主整型输出寄存器
