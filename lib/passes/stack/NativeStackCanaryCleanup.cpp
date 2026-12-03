@@ -6,7 +6,9 @@
 #include "notdec-bin2llvm/intrinsics/NativeRegisterPartialRead.h"
 #include "notdec-bin2llvm/intrinsics/NativeRegisterPartialWrite.h"
 
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/CFG.h"
 #include "llvm/IR/Constants.h"
@@ -195,8 +197,8 @@ integerOffsetFromBase(llvm::Value *value, llvm::Value *base,
 }
 
 bool valueIsTlsBase(llvm::Value *value, const TlsCanarySpec &spec,
-                    std::set<llvm::Value *> &visiting,
-                    std::map<llvm::Value *, bool> &cache,
+                    llvm::SmallPtrSetImpl<llvm::Value *> &visiting,
+                    llvm::DenseMap<const llvm::Value *, bool> &cache,
                     std::set<llvm::Instruction *> &chain,
                     llvm::LoadInst **baseLoad) {
   value = value->stripPointerCasts();
@@ -249,12 +251,13 @@ bool valueIsTlsBase(llvm::Value *value, const TlsCanarySpec &spec,
   return finish(true);
 }
 
-std::optional<int64_t>
-integerOffsetFromTlsBase(llvm::Value *value, const TlsCanarySpec &spec,
-                         std::set<llvm::Value *> &visiting,
-                         std::map<llvm::Value *, std::optional<int64_t>> &cache,
-                         std::set<llvm::Instruction *> &chain,
-                         llvm::LoadInst **baseLoad) {
+std::optional<int64_t> integerOffsetFromTlsBase(
+    llvm::Value *value, const TlsCanarySpec &spec,
+    llvm::SmallPtrSetImpl<llvm::Value *> &visiting,
+    llvm::DenseMap<const llvm::Value *, std::optional<int64_t>> &cache,
+    llvm::SmallPtrSetImpl<llvm::Value *> &baseVisiting,
+    llvm::DenseMap<const llvm::Value *, bool> &baseCache,
+    std::set<llvm::Instruction *> &chain, llvm::LoadInst **baseLoad) {
   value = value->stripPointerCasts();
   auto cached = cache.find(value);
   if (cached != cache.end()) {
@@ -269,8 +272,6 @@ integerOffsetFromTlsBase(llvm::Value *value, const TlsCanarySpec &spec,
     return result;
   };
 
-  std::set<llvm::Value *> baseVisiting;
-  std::map<llvm::Value *, bool> baseCache;
   if (valueIsTlsBase(value, spec, baseVisiting, baseCache, chain, baseLoad)) {
     return finish(0);
   }
@@ -284,8 +285,9 @@ integerOffsetFromTlsBase(llvm::Value *value, const TlsCanarySpec &spec,
       if (visiting.count(incoming->stripPointerCasts()) != 0) {
         continue;
       }
-      std::optional<int64_t> incomingOffset = integerOffsetFromTlsBase(
-          incoming, spec, visiting, cache, chain, baseLoad);
+      std::optional<int64_t> incomingOffset =
+          integerOffsetFromTlsBase(incoming, spec, visiting, cache, baseVisiting,
+                                   baseCache, chain, baseLoad);
       if (!incomingOffset) {
         return finish(std::nullopt);
       }
@@ -308,30 +310,33 @@ integerOffsetFromTlsBase(llvm::Value *value, const TlsCanarySpec &spec,
 
   std::optional<int64_t> result;
   if (op->getOpcode() == llvm::Instruction::Add) {
-    if (auto lhs = integerOffsetFromTlsBase(op->getOperand(0), spec, visiting,
-                                           cache, chain, baseLoad)) {
+    if (auto lhs = integerOffsetFromTlsBase(
+            op->getOperand(0), spec, visiting, cache, baseVisiting, baseCache,
+            chain, baseLoad)) {
       if (auto rhs = signedConstantValue(op->getOperand(1))) {
         result = *lhs + *rhs;
       }
     }
     if (!result) {
-      if (auto rhs = integerOffsetFromTlsBase(op->getOperand(1), spec, visiting,
-                                             cache, chain, baseLoad)) {
+      if (auto rhs = integerOffsetFromTlsBase(
+              op->getOperand(1), spec, visiting, cache, baseVisiting, baseCache,
+              chain, baseLoad)) {
         if (auto lhs = signedConstantValue(op->getOperand(0))) {
           result = *lhs + *rhs;
         }
       }
     }
   } else if (op->getOpcode() == llvm::Instruction::Sub) {
-    if (auto lhs = integerOffsetFromTlsBase(op->getOperand(0), spec, visiting,
-                                           cache, chain, baseLoad)) {
+    if (auto lhs = integerOffsetFromTlsBase(
+            op->getOperand(0), spec, visiting, cache, baseVisiting, baseCache,
+            chain, baseLoad)) {
       if (auto rhs = signedConstantValue(op->getOperand(1))) {
         result = *lhs - *rhs;
       }
     }
   } else if (op->getOpcode() == llvm::Instruction::ZExt) {
     result = integerOffsetFromTlsBase(op->getOperand(0), spec, visiting, cache,
-                                      chain, baseLoad);
+                                      baseVisiting, baseCache, chain, baseLoad);
   }
 
   if (result) {
@@ -391,12 +396,15 @@ findTlsCanaryIntegerAddress(llvm::LoadInst &load,
     return std::nullopt;
   }
 
-  std::set<llvm::Value *> visiting;
-  std::map<llvm::Value *, std::optional<int64_t>> cache;
+  llvm::SmallPtrSet<llvm::Value *, 16> visiting;
+  llvm::SmallPtrSet<llvm::Value *, 16> baseVisiting;
+  llvm::DenseMap<const llvm::Value *, std::optional<int64_t>> cache;
+  llvm::DenseMap<const llvm::Value *, bool> baseCache;
   TlsCanaryAddress address;
   address.AddressChain = std::move(addressChain);
   std::optional<int64_t> offset = integerOffsetFromTlsBase(
-      integer, spec, visiting, cache, address.AddressChain, &address.BaseLoad);
+      integer, spec, visiting, cache, baseVisiting, baseCache,
+      address.AddressChain, &address.BaseLoad);
   if (offset && *offset == spec.Offset) {
     return address;
   }
@@ -612,8 +620,8 @@ std::optional<TlsCanaryAddress> findTlsCanaryAddress(llvm::LoadInst &load) {
     }
     for (llvm::BasicBlock &block : *function) {
       for (llvm::Instruction &inst : block) {
-        std::set<llvm::Value *> visiting;
-        std::map<llvm::Value *, bool> cache;
+        llvm::SmallPtrSet<llvm::Value *, 16> visiting;
+        llvm::DenseMap<const llvm::Value *, bool> cache;
         TlsCanaryAddress address;
         if (!valueIsTlsBase(&inst, spec, visiting, cache,
                             address.AddressChain, &address.BaseLoad)) {
@@ -1791,6 +1799,58 @@ nativeFrameConstantOffset(llvm::Value *value,
   return std::make_pair(alloca, offset);
 }
 
+// Integer counterpart of nativeFrameConstantOffset for addresses that were
+// converted with ptrtoint before being passed around (e.g. a spilled frame
+// address sent to an external call as i64). Only peel ZExt and constant
+// add/sub; any other arithmetic makes the exact slot unknown and the caller
+// must fall back to the conservative derivation check.
+std::optional<std::pair<llvm::AllocaInst *, int64_t>>
+nativeFrameIntegerConstantOffset(llvm::Value *value,
+                                 const llvm::DataLayout &layout) {
+  int64_t offset = 0;
+  llvm::SmallPtrSet<llvm::Value *, 8> seen;
+  while (value != nullptr && seen.insert(value).second) {
+    if (auto *ptrToInt = llvm::dyn_cast<llvm::PtrToIntOperator>(value)) {
+      std::optional<std::pair<llvm::AllocaInst *, int64_t>> frame =
+          nativeFrameConstantOffset(ptrToInt->getPointerOperand(), layout);
+      if (!frame) {
+        return std::nullopt;
+      }
+      return std::make_pair(frame->first, frame->second + offset);
+    }
+    if (auto *op = llvm::dyn_cast<llvm::Operator>(value)) {
+      switch (op->getOpcode()) {
+      case llvm::Instruction::ZExt:
+        value = op->getOperand(0);
+        continue;
+      case llvm::Instruction::Add:
+        if (auto rhs = signedConstantValue(op->getOperand(1))) {
+          offset += *rhs;
+          value = op->getOperand(0);
+          continue;
+        }
+        if (auto lhs = signedConstantValue(op->getOperand(0))) {
+          offset += *lhs;
+          value = op->getOperand(1);
+          continue;
+        }
+        return std::nullopt;
+      case llvm::Instruction::Sub:
+        if (auto rhs = signedConstantValue(op->getOperand(1))) {
+          offset -= *rhs;
+          value = op->getOperand(0);
+          continue;
+        }
+        return std::nullopt;
+      default:
+        return std::nullopt;
+      }
+    }
+    return std::nullopt;
+  }
+  return std::nullopt;
+}
+
 bool pointerDerivesFromAlloca(llvm::Value *value,
                               const llvm::AllocaInst *alloca,
                               llvm::SmallPtrSetImpl<llvm::Value *> &seen) {
@@ -1850,11 +1910,18 @@ bool orphanCanaryStoreIsSafe(llvm::StoreInst &store, llvm::AllocaInst &frame,
            addressOffset < offset + static_cast<int64_t>(size);
   };
   auto pointerEscapesSlot = [&](llvm::Value *value, llvm::Instruction &inst) {
-    std::optional<std::pair<llvm::AllocaInst *, int64_t>> slot =
-        nativeFrameConstantOffset(value, layout);
+    std::optional<std::pair<llvm::AllocaInst *, int64_t>> slot;
+    if (value->getType()->isPointerTy()) {
+      slot = nativeFrameConstantOffset(value, layout);
+    } else if (value->getType()->isIntegerTy()) {
+      slot = nativeFrameIntegerConstantOffset(value, layout);
+    }
     if (slot) {
       return slot->first == &frame && slotContainsAddress(slot->second);
     }
+    // An exact frame offset that does not overlap this slot is harmless. Only
+    // fall back to the derivation check when the offset cannot be determined,
+    // because that check also treats a non-overlapping ptrtoint as an escape.
     llvm::SmallPtrSet<llvm::Value *, 16> seen;
     return pointerDerivesFromAlloca(value, &frame, seen);
   };
@@ -1925,6 +1992,89 @@ bool orphanCanaryStoreIsSafe(llvm::StoreInst &store, llvm::AllocaInst &frame,
   return true;
 }
 
+bool isTlsCanaryBaseLoad(const llvm::LoadInst &load) {
+  for (const TlsCanarySpec &spec : TlsCanarySpecs) {
+    if (loadReadsRegister(load, spec.BaseRegister)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Collect the loads that read the TLS canary slot by walking forward from the
+// FS_OFFSET/GS_OFFSET base load(s). This keeps the orphan-store scan linear in
+// the number of stores while still visiting every TLS canary load exactly once.
+void collectTlsCanaryLoads(llvm::Function &function,
+                           llvm::SmallVectorImpl<llvm::LoadInst *> &loads) {
+  llvm::SmallVector<llvm::LoadInst *, 4> baseLoads;
+  for (llvm::BasicBlock &block : function) {
+    for (llvm::Instruction &inst : block) {
+      auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst);
+      if (load != nullptr && isTlsCanaryBaseLoad(*load)) {
+        baseLoads.push_back(load);
+      }
+    }
+  }
+  if (baseLoads.empty()) {
+    return;
+  }
+
+  constexpr size_t MaxVisitedValues = 4096;
+  llvm::SmallPtrSet<llvm::Value *, 32> visited;
+  llvm::SmallPtrSet<llvm::LoadInst *, 8> seenLoads;
+  llvm::SmallVector<llvm::Value *, 32> worklist;
+  for (llvm::LoadInst *baseLoad : baseLoads) {
+    visited.insert(baseLoad);
+    worklist.push_back(baseLoad);
+  }
+
+  while (!worklist.empty() && visited.size() <= MaxVisitedValues) {
+    llvm::Value *value = worklist.pop_back_val();
+    for (llvm::User *user : value->users()) {
+      auto *instruction = llvm::dyn_cast<llvm::Instruction>(user);
+      if (instruction == nullptr) {
+        continue;
+      }
+      if (auto *load = llvm::dyn_cast<llvm::LoadInst>(instruction)) {
+        if (seenLoads.insert(load).second) {
+          loads.push_back(load);
+        }
+        continue;
+      }
+      if (llvm::isa<llvm::StoreInst>(instruction)) {
+        continue;
+      }
+      switch (instruction->getOpcode()) {
+      case llvm::Instruction::Add:
+      case llvm::Instruction::Sub:
+      case llvm::Instruction::ZExt:
+      case llvm::Instruction::SExt:
+      case llvm::Instruction::PHI:
+      case llvm::Instruction::IntToPtr:
+      case llvm::Instruction::BitCast:
+      case llvm::Instruction::GetElementPtr:
+        break;
+      default:
+        continue;
+      }
+      if (visited.insert(instruction).second) {
+        worklist.push_back(instruction);
+      }
+    }
+  }
+}
+
+void collectTlsCanaryStoreUsers(
+    llvm::LoadInst &tlsLoad,
+    llvm::SmallVectorImpl<llvm::StoreInst *> &stores) {
+  for (llvm::User *user : tlsLoad.users()) {
+    auto *store = llvm::dyn_cast<llvm::StoreInst>(user);
+    if (store != nullptr && store->getValueOperand() == &tlsLoad) {
+      stores.push_back(store);
+    }
+  }
+}
+
 // 序言已把 TLS canary 保存进 native 帧，但函数没有可识别的尾声检查
 // （noreturn 截断、verror/abort 路径等），槽位也没有任何活跃读者。此类
 // 保存和它的 TLS load 都是孤儿，可安全删除；仍被读取或经 ptrtoint/调用
@@ -1933,15 +2083,19 @@ void eraseOrphanPrologueCanaryStores(
     llvm::Function &function, NativeStackCanaryCleanupSummary &summary) {
   (void)summary;
   const llvm::DataLayout &layout = function.getParent()->getDataLayout();
-  for (llvm::BasicBlock &block : function) {
-    for (llvm::Instruction &inst : llvm::make_early_inc_range(block)) {
-      auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst);
-      if (store == nullptr || store->isVolatile() || store->isAtomic()) {
-        continue;
-      }
-      auto *tlsLoad =
-          llvm::dyn_cast<llvm::LoadInst>(store->getValueOperand());
-      if (tlsLoad == nullptr || !findTlsCanaryAddress(*tlsLoad)) {
+  llvm::SmallVector<llvm::LoadInst *, 4> tlsLoads;
+  collectTlsCanaryLoads(function, tlsLoads);
+  for (llvm::LoadInst *tlsLoad : tlsLoads) {
+    if (tlsLoad->getParent() == nullptr) {
+      continue;
+    }
+    llvm::SmallVector<llvm::StoreInst *, 4> stores;
+    collectTlsCanaryStoreUsers(*tlsLoad, stores);
+    std::optional<bool> confirmedTlsCanary;
+    bool erasedStore = false;
+    for (llvm::StoreInst *store : stores) {
+      if (store->getParent() == nullptr || store->isVolatile() ||
+          store->isAtomic()) {
         continue;
       }
       std::optional<std::pair<llvm::AllocaInst *, int64_t>> slot =
@@ -1954,10 +2108,19 @@ void eraseOrphanPrologueCanaryStores(
       if (size != 4 && size != 8) {
         continue;
       }
+      if (!confirmedTlsCanary) {
+        confirmedTlsCanary = findTlsCanaryAddress(*tlsLoad).has_value();
+      }
+      if (!confirmedTlsCanary.value_or(false)) {
+        continue;
+      }
       if (!orphanCanaryStoreIsSafe(*store, *slot->first, slot->second, size)) {
         continue;
       }
       store->eraseFromParent();
+      erasedStore = true;
+    }
+    if (erasedStore) {
       eraseDeadLoadAndPointer(*tlsLoad);
     }
   }

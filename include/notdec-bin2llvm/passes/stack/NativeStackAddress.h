@@ -1,9 +1,9 @@
 #pragma once
 
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/StringRef.h"
 
 #include <cstdint>
-#include <map>
 #include <optional>
 
 namespace llvm {
@@ -98,8 +98,8 @@ private:
   llvm::Function &Function;
   llvm::GlobalVariable *StackPointer = nullptr;
   llvm::StringRef StackPointerName;
-  std::map<const llvm::Instruction *, StackPointerState> Before;
-  std::map<const llvm::BasicBlock *, StackPointerState> BlockOut;
+  llvm::DenseMap<const llvm::Instruction *, StackPointerState> Before;
+  llvm::DenseMap<const llvm::BasicBlock *, StackPointerState> BlockOut;
 
   void build();
   StackPointerState blockEntryState(const llvm::BasicBlock &block) const;

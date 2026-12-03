@@ -1,6 +1,7 @@
 #include "RegisterTestHarness.h"
 
 #include "notdec-bin2llvm/passes/stack/NativeStackCanaryCleanup.h"
+#include "notdec-bin2llvm/passes/stack/NativeStackAddress.h"
 
 #include "llvm/IR/ValueHandle.h"
 
@@ -2676,6 +2677,207 @@ bool testOrphanPrologueCanaryStoreIsErasedWithoutEpilogueCheck() {
          verifyOk(module, "module failed verifier after orphan canary test");
 }
 
+// FUN_32f150 形态：ptrtoint(gep %notdec_stack.native, 64) 作为 i64 实参传出，
+// 只暴露帧内 +64 的整型地址，不覆盖 +120/+136 的孤儿 canary 槽。安全判断必
+// 须使用精确帧偏移，不能退化成“只要来自该 alloca 就算逃逸”。
+bool testPtrToIntFrameOffsetDoesNotBlockOrphanCanaryCleanup() {
+  llvm::LLVMContext context;
+  llvm::Module module("summary-ssa-orphan-canary-ptrtoint", context);
+  attachTestAbi(module);
+  llvm::GlobalVariable *fsOffset = createRegisterGlobal(module, "FS_OFFSET");
+  auto *i8Type = llvm::Type::getInt8Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  auto *sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "ptrtoint_frame_sink");
+  auto *consumerType = llvm::FunctionType::get(
+      llvm::Type::getVoidTy(context), {i64Type}, false);
+  llvm::Function *consumer = llvm::Function::Create(
+      consumerType, llvm::GlobalValue::ExternalLinkage,
+      "ptrtoint_frame_consumer", module);
+  auto *voidType = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+
+  llvm::Function *function = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "ptrtoint_orphan_canary",
+      module);
+  llvm::IRBuilder<> builder(
+      llvm::BasicBlock::Create(context, "entry", function));
+  llvm::AllocaInst *frame = builder.CreateAlloca(
+      llvm::ArrayType::get(i8Type, 192), nullptr, "notdec_stack.native");
+
+  llvm::Value *tlsBase =
+      loadRegister(builder, fsOffset, "FS_OFFSET", "tls.base");
+  llvm::Value *canaryAddress = builder.CreateAdd(
+      tlsBase, llvm::ConstantInt::get(i64Type, 40), "tls.canary.addr");
+  llvm::Value *canaryPointer =
+      builder.CreateIntToPtr(canaryAddress, ptrType, "tls.canary.ptr");
+  llvm::LoadInst *canary =
+      builder.CreateLoad(i64Type, canaryPointer, "tls.canary");
+  llvm::Value *slot120 =
+      builder.CreateConstGEP1_64(i8Type, frame, 120, "slot120.ptr");
+  llvm::Value *slot136 =
+      builder.CreateConstGEP1_64(i8Type, frame, 136, "slot136.ptr");
+  llvm::StoreInst *store120 = builder.CreateStore(canary, slot120);
+  llvm::StoreInst *store136 = builder.CreateStore(canary, slot136);
+
+  // 与 canary 槽不重叠的活跃帧访问：清理后必须保留。
+  llvm::Value *liveSlot =
+      builder.CreateConstGEP1_64(i8Type, frame, 16, "live.ptr");
+  llvm::StoreInst *liveStore = builder.CreateStore(
+      llvm::ConstantInt::get(i64Type, 7), liveSlot);
+  llvm::LoadInst *liveLoad = builder.CreateLoad(i64Type, liveSlot, "live.value");
+  builder.CreateStore(liveLoad, sink);
+
+  // 帧内 +64 的整型地址作为 i64 实参传给外部调用。
+  llvm::Value *argPointer =
+      builder.CreateConstGEP1_64(i8Type, frame, 64, "arg.ptr");
+  llvm::Value *argInteger =
+      builder.CreatePtrToInt(argPointer, i64Type, "arg.int");
+  builder.CreateCall(consumerType, consumer, {argInteger});
+  builder.CreateRetVoid();
+
+  llvm::WeakTrackingVH store120Handle(store120);
+  llvm::WeakTrackingVH store136Handle(store136);
+  llvm::WeakTrackingVH liveStoreHandle(liveStore);
+  llvm::WeakTrackingVH liveLoadHandle(liveLoad);
+
+  notdec::bin2llvm::runNativeStackCanaryCleanup(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  function = module.getFunction("ptrtoint_orphan_canary");
+  bool ok = expect(function != nullptr,
+                   "ptrtoint orphan canary function is missing");
+  if (function != nullptr) {
+    ok &= expect(!hasRegisterLoad(*function, "FS_OFFSET"),
+                 "ptrtoint non-overlapping arg blocked orphan canary cleanup");
+    ok &= expect(hasCallTo(*function, "ptrtoint_frame_consumer"),
+                 "ptrtoint frame consumer call was removed");
+  }
+  ok &= expect(llvm::dyn_cast_or_null<llvm::StoreInst>(store120Handle) ==
+                   nullptr,
+               "ptrtoint non-overlapping arg kept the +120 canary store");
+  ok &= expect(llvm::dyn_cast_or_null<llvm::StoreInst>(store136Handle) ==
+                   nullptr,
+               "ptrtoint non-overlapping arg kept the +136 canary store");
+  ok &= expect(llvm::dyn_cast_or_null<llvm::StoreInst>(liveStoreHandle) !=
+                   nullptr,
+               "orphan canary cleanup removed a live frame store");
+  ok &= expect(llvm::dyn_cast_or_null<llvm::LoadInst>(liveLoadHandle) !=
+                   nullptr,
+               "orphan canary cleanup removed a live frame load");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after ptrtoint orphan canary test");
+}
+
+// NativeStackAddressAnalysis 必须用 RPO + worklist 复现旧全块迭代的结果：
+// 回边两侧一致的状态继续有效，而不一致汇合处的指令必须返回 nullopt。
+bool testStackAddressAnalysisHandlesLoopAndConflictingJoin() {
+  llvm::LLVMContext context;
+  llvm::Module module("summary-ssa-stack-address-rpo", context);
+  attachTestAbi(module);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  auto *i1Type = llvm::Type::getInt1Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *type = llvm::FunctionType::get(
+      llvm::Type::getVoidTy(context), {i1Type}, false);
+  llvm::Function *function = llvm::Function::Create(
+      type, llvm::GlobalValue::ExternalLinkage, "stack_address_rpo_loop",
+      module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::BasicBlock *header =
+      llvm::BasicBlock::Create(context, "header", function);
+  llvm::BasicBlock *body = llvm::BasicBlock::Create(context, "body", function);
+  llvm::BasicBlock *join1 =
+      llvm::BasicBlock::Create(context, "join1", function);
+  llvm::BasicBlock *left = llvm::BasicBlock::Create(context, "left", function);
+  llvm::BasicBlock *right =
+      llvm::BasicBlock::Create(context, "right", function);
+  llvm::BasicBlock *join2 =
+      llvm::BasicBlock::Create(context, "join2", function);
+
+  llvm::IRBuilder<> builder(entry);
+  llvm::LoadInst *entryLoad = builder.CreateLoad(i64Type, rsp, "entry.rsp");
+  llvm::Value *entrySp = builder.CreateAdd(
+      entryLoad, llvm::ConstantInt::get(i64Type, -32), "entry.sp");
+  builder.CreateStore(entrySp, rsp);
+  builder.CreateBr(header);
+
+  builder.SetInsertPoint(header);
+  llvm::LoadInst *headerLoad = builder.CreateLoad(i64Type, rsp, "header.rsp");
+  builder.CreateCondBr(function->getArg(0), body, join1);
+
+  builder.SetInsertPoint(body);
+  llvm::LoadInst *bodyLoad = builder.CreateLoad(i64Type, rsp, "body.rsp");
+  llvm::Value *bodyDown = builder.CreateAdd(
+      bodyLoad, llvm::ConstantInt::get(i64Type, -16), "body.down");
+  builder.CreateStore(bodyDown, rsp);
+  llvm::LoadInst *bodyRestoreLoad =
+      builder.CreateLoad(i64Type, rsp, "body.restore.rsp");
+  llvm::Value *bodyUp = builder.CreateAdd(
+      bodyRestoreLoad, llvm::ConstantInt::get(i64Type, 16), "body.up");
+  builder.CreateStore(bodyUp, rsp);
+  builder.CreateBr(header);
+
+  builder.SetInsertPoint(join1);
+  builder.CreateCondBr(function->getArg(0), left, right);
+
+  builder.SetInsertPoint(left);
+  llvm::LoadInst *leftLoad = builder.CreateLoad(i64Type, rsp, "left.rsp");
+  llvm::Value *leftSp = builder.CreateAdd(
+      leftLoad, llvm::ConstantInt::get(i64Type, -8), "left.sp");
+  builder.CreateStore(leftSp, rsp);
+  builder.CreateBr(join2);
+
+  builder.SetInsertPoint(right);
+  builder.CreateBr(join2);
+
+  builder.SetInsertPoint(join2);
+  llvm::LoadInst *joinLoad = builder.CreateLoad(i64Type, rsp, "join.rsp");
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeStackAddressAnalysis analysis(*function, rsp, "RSP");
+  auto offsetBefore = [&](const llvm::Instruction &instruction)
+      -> std::optional<int64_t> {
+    std::optional<notdec::bin2llvm::NativeStackAddress> address =
+        analysis.stackPointerBefore(instruction);
+    if (!address) {
+      return std::nullopt;
+    }
+    return address->Offset;
+  };
+  auto expectOffset = [&](const llvm::Instruction &instruction,
+                          std::optional<int64_t> expected,
+                          const char *message) {
+    return expect(offsetBefore(instruction) == expected, message);
+  };
+
+  std::optional<notdec::bin2llvm::NativeStackAddress> entryAddress =
+      analysis.stackPointerBefore(*entryLoad);
+  bool ok = expect(
+      entryAddress.has_value() &&
+          entryAddress->Kind ==
+              notdec::bin2llvm::NativeStackAddressKind::EntryStackPointer &&
+          entryAddress->Base == nullptr && entryAddress->Offset == 0,
+      "entry stack pointer state is wrong");
+  ok &= expectOffset(*headerLoad, -32,
+                     "loop header lost the consistent stack pointer state");
+  ok &= expectOffset(*bodyLoad, -32,
+                     "loop body entry stack pointer state is wrong");
+  ok &= expectOffset(*bodyRestoreLoad, -48,
+                     "loop body adjusted stack pointer state is wrong");
+  ok &= expectOffset(*leftLoad, -32,
+                     "left branch stack pointer state is wrong");
+  ok &= expect(offsetBefore(*joinLoad) == std::nullopt,
+               "conflicting predecessor stack pointers did not yield nullopt");
+  return ok && verifyOk(module,
+                        "module failed verifier after stack address RPO test");
+}
+
 } // namespace
 
 int main() {
@@ -2737,5 +2939,7 @@ int main() {
   ok &= testTwoFramePointerSettersAreNotFolded();
   ok &= testStackCanarySubWithCfOfFlagsIsFullyRemoved();
   ok &= testOrphanPrologueCanaryStoreIsErasedWithoutEpilogueCheck();
+  ok &= testPtrToIntFrameOffsetDoesNotBlockOrphanCanaryCleanup();
+  ok &= testStackAddressAnalysisHandlesLoopAndConflictingJoin();
   return ok ? 0 : 1;
 }

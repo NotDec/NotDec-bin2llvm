@@ -1,6 +1,8 @@
 #include "notdec-bin2llvm/passes/stack/NativeStackAddress.h"
 
+#include "llvm/ADT/PostOrderIterator.h"
 #include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/CFG.h"
 #include "llvm/IR/Constants.h"
@@ -234,29 +236,76 @@ void NativeStackAddressAnalysis::build() {
     return;
   }
 
-  size_t maxIterations = std::max<size_t>(1, Function.size() * 4);
-  for (size_t iteration = 0; iteration < maxIterations; ++iteration) {
-    bool changed = false;
-    for (llvm::BasicBlock &block : Function) {
-      StackPointerState state = blockEntryState(block);
-      for (llvm::Instruction &instruction : block) {
-        Before[&instruction] = state;
-        transfer(instruction, state);
-      }
-      auto found = BlockOut.find(&block);
-      if (found == BlockOut.end() || found->second != state) {
-        BlockOut[&block] = state;
-        changed = true;
-      }
+  llvm::SmallVector<llvm::BasicBlock *, 32> order;
+  order.reserve(Function.size());
+  for (llvm::BasicBlock *block :
+       llvm::ReversePostOrderTraversal<llvm::Function *>(&Function)) {
+    order.push_back(block);
+  }
+  if (order.empty()) {
+    return;
+  }
+
+  // RPO worklist: only record the states that transfer() can actually observe
+  // (stack-pointer loads), and only revisit successors whose block-out fact
+  // changed. This avoids rebuilding a red-black tree for every instruction on
+  // every iteration while preserving the converged facts.
+  llvm::SmallVector<llvm::BasicBlock *, 32> worklist;
+  llvm::SmallPtrSet<llvm::BasicBlock *, 32> queued;
+  auto enqueue = [&](llvm::BasicBlock *block) {
+    if (queued.insert(block).second) {
+      worklist.push_back(block);
     }
-    if (!changed) {
-      break;
+  };
+  enqueue(&Function.getEntryBlock());
+
+  const size_t maxVisits = std::max<size_t>(1024, Function.size() * 16);
+  size_t visits = 0;
+  for (size_t head = 0; head < worklist.size() && visits < maxVisits;
+       ++head) {
+    llvm::BasicBlock *block = worklist[head];
+    queued.erase(block);
+    ++visits;
+    StackPointerState state = blockEntryState(*block);
+    for (llvm::Instruction &instruction : *block) {
+      if (isStackPointerLoad(instruction)) {
+        Before[&instruction] = state;
+      }
+      transfer(instruction, state);
+    }
+    auto found = BlockOut.find(block);
+    if (found == BlockOut.end() || found->second != state) {
+      BlockOut[block] = state;
+      for (llvm::BasicBlock *successor : llvm::successors(block)) {
+        enqueue(successor);
+      }
     }
   }
 
-  // Refill per-instruction states after predecessor facts have converged.
+  // Refill per-instruction states once after predecessor facts converged. RPO
+  // order guarantees a dominating block's stack-pointer loads are already in
+  // Before when a later block's transfer consults them.
+  size_t instructionCount = 0;
+  for (const llvm::BasicBlock &block : Function) {
+    instructionCount += block.size();
+  }
   Before.clear();
+  Before.reserve(static_cast<unsigned>(instructionCount));
+  llvm::SmallPtrSet<llvm::BasicBlock *, 32> filled;
+  for (llvm::BasicBlock *block : order) {
+    filled.insert(block);
+    StackPointerState state = blockEntryState(*block);
+    for (llvm::Instruction &instruction : *block) {
+      Before[&instruction] = state;
+      transfer(instruction, state);
+    }
+  }
+  // RPO omits unreachable blocks; fill them too so every instruction has an
+  // explicit (unreachable) fact, matching the old full-function refill.
   for (llvm::BasicBlock &block : Function) {
+    if (filled.count(&block) != 0) {
+      continue;
+    }
     StackPointerState state = blockEntryState(block);
     for (llvm::Instruction &instruction : block) {
       Before[&instruction] = state;
