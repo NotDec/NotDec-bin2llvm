@@ -77,4 +77,18 @@
 
 ## 4. 实测与验收记录
 
-（待 `dsh` 执行、编排者审计合流后补充。）
+### 4.1 实施提交
+- **`c06d98f`**（副 worktree `dsh` 执行，审计后线性 rebase 快进合流）：
+  - `lib/passes/stack/NativeStackCanaryCleanup.cpp`：`eraseOrphanPrologueCanaryStores` 改为从 `FS_OFFSET`/`GS_OFFSET` 基底 load 顺向沿 def-use 边寻找候选 TLS canary load 与 store；`valueIsTlsBase` / `integerOffsetFromTlsBase` 改用 `SmallPtrSet`/`DenseMap` 并共享 `baseCache`；新增 `nativeFrameIntegerConstantOffset` 修复 `orphanCanaryStoreIsSafe` 对 `i64 ptrtoint` 常量偏移的误判；
+  - `include/notdec-bin2llvm/passes/stack/NativeStackAddress.h` & `lib/passes/stack/NativeStackAddress.cpp`：`Before`/`BlockOut` 改为 `llvm::DenseMap`，`build()` 改为 `ReversePostOrderTraversal` + worklist（迭代期只写 SP load 的 `Before`，收敛后预 `reserve` 单遍填完）；
+  - `tests/native_register_stack_test.cpp`：新增 `testPtrToIntFrameOffsetDoesNotBlockOrphanCanaryCleanup` 与 `testStackAddressAnalysisHandlesLoopAndConflictingJoin`。
+
+### 4.2 验收与性能对比（合流 `679209a`，LLVM 22 `llvm-as` + `opt -passes=verify` 通过）
+- **单测**：`native_register_stack_test`、`native_stack_pad_slot_test` 全部通过；
+- **`FUN_2b3900` 单函数热点实测（`NOTDEC_TIMING=1`）**：
+  - `local-register-ssa canary-cleanup`：**`44.34 s` → `0.02 s`**（**2,217× 加速**）；
+  - `FUN_2b3900` `local-register-ssa` 总耗时：**`50.56 s` → `6.38 s`**；
+- **`hexx64.so` 全模块墙钟耗时（6,187 函数，`/tmp/phase0-base-snap/001-stack-frame-rewrite-after.bc` `--start-stage local-register-ssa`）**：
+  - 纯静态模式：**`256.83 s` → `108.92 s`**（`local-register-ssa canary-cleanup` 全模块仅 `1.34 s`，比 Plan 6 前的 `113.15 s` 基线还快 4.2 s！）；
+  - `--semantic-hints` 模式：**`251.74 s` → `104.89 s`**（**2.40× 加速**）；
+- **遗留观察**：`FUN_32f150` 的 1 条 `FS_OFFSET` 在 `runNativeStackCanaryCleanup` 执行时，帧偏移 `ptrtoint` 经位拼接尚未被后置 `instcombine` 折回单一 `ptrtoint`，导致仍保守保留；留待后续在 `instcombine` 之后补跑或穿透 bit-reassembly 展开即可归零。

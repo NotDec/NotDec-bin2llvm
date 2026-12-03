@@ -65,4 +65,28 @@
 
 ## 4. 实测与验收记录
 
-（待 `dsh` 执行、编排者审计合流后补充。）
+### 4.1 实施提交
+- **`679209a`**（副 worktree `dsh` 执行，审计后线性 rebase 快进合流）：
+  - `lib/passes/vararg/NativeVarArgRewrite.cpp`：保留原有 `{gp_offset, fp_offset=48}` + XMM + AL 主路径不变，新增 `matchIntegerOnlyPrologue`（精确三元组 `gp_offset=8k`、`overflow_arg_area=EntrySP+8`、`reg_save_area=ptrtoint(frame+SaveAreaOffset)` + 连续 `>=2` GP 保存槽）、`VaListWindow::IntegerOnly` 精确字段删除与死 `overflow_arg_area` 计算链清理；
+  - `tests/native_register_vararg_test.cpp`：新增正例 `testIntegerOnlyVarArgPrologueBecomesVaStart` 与负例 `testIntegerOnlyVarArgPrologueRejectsIncompleteTriple`。
+
+### 4.2 全量里程碑验收对比（`679209a`，LLVM 22 `llvm-as` + `opt -passes=verify` 全部通过）
+
+`fortune` 双架构回归：
+- `fortune x86_64`：`0.58 s`，`reads=0`，`unknowns=0`，verify OK；
+- `fortune i386`：`0.63 s`，`reads=11`（上轮 `14`，-3），`unknowns=0`，verify OK。
+
+`hexx64.so`（6,187 函数，从 `/tmp/phase0-base-snap/001-stack-frame-rewrite-after.bc` `--start-stage local-register-ssa` 起跑）：
+
+| 模式 | 墙钟 s | 总 reads（entry/range） | unknowns / poison | 主要寄存器分布 | verify |
+|---|---:|---:|---:|---|---|
+| 初始三阶段基线（`09d1781`） | 113.15 | 306 (266/40) | 0 / 0 | FS_OFFSET=73, RAX=49, RDX=39, RSP=30, RBX=17, ... | OK |
+| 上轮纯静态（`e1f7dfa`） | 256.83 | 86 (62/24) | 0 / 0 | RSP=14, RDX=11, R8=9, RCX=9, RBX=8, RSI=8, R12=6, RAX=5, ... | OK |
+| 上轮 `--semantic-hints` v1（`e1f7dfa`） | 251.74 | 48 (32/16) | 0 / 0 | RSP=14, RAX=13, RBX=7, R12=6, RCX=2, RDX=2, RSI=1, R13=1, R15=1, FS_OFFSET=1 | OK |
+| **本轮纯静态（`679209a`，无 hints）** | **108.92** | **58 (32/26)** | **0 / 0** | **RSP=5**, RDX=10, R8=9, RCX=7, RSI=7, RDI=5, RAX=4, R10=3, R9=3, RBX=1, RBP=1, R11=1, R15=1, FS_OFFSET=1；**R12/R13/R14/ZMM/vararg 全归零**（其中 46 条为 `@interr` noreturn） | **OK** |
+| **本轮 `--semantic-hints` v2（`679209a`）** | **104.89** | **7 (5/2)** | **0 / 0** | **仅剩 RSP=4（4 个 GCC `.cold` 块）+ RDX=2（`FUN_cf5c0` 结构体 padding、`FUN_161400` 虚调用）+ FS_OFFSET=1（`FUN_32f150`）；其余全部 GPR/向量/vararg 归零！** | **OK** |
+
+真实 IR 核验确认：
+- `FUN_2b3900` 成功恢复为 `define internal i64 @FUN_2b3900(i32 %RDI.arg, ...) !notdec.vararg`，`%RSP.entry` 彻底消除；
+- `FUN_2ad560` 经 `--semantic-hints` 的 `callsites[]` 间接调用 3 参提示后，`%RSP.entry` 彻底消除；
+- `hexx64` 全部 9 个常规栈参数 / 变参函数的 `%RSP.entry` 全部归零（仅余 4 个 GCC `.cold` 拆分块）。

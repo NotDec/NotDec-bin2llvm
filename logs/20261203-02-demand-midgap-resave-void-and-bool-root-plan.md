@@ -77,4 +77,20 @@
 
 ## 4. 实测与验收记录
 
-（待 `dsh` 执行、编排者审计合流后补充。）
+### 4.1 实施提交
+- **`fc6fea3`**（主 worktree `dsh` 执行，编排者审计通过提交）：
+  - `lib/passes/register/NativeRegisterDemandAnalysis.cpp`：
+    1. `addEntryDemanded` 在 `!Options.Sound` 下仅当有效形参掩码覆盖 bit 0 才向 caller 的 `call_in` 反向传播（若 bit 0 后续变 1 则一次性补传完整 `EntryDemanded`）；`isProvenCalleeSavedFrameStore` 在 `!Options.Sound` 下放宽为低 8 位未用；
+    2. 新增 `provenPreservedCalleeSavedGlobal` 与逃逸帧惰性 `indexFrameStoresForBase` + `collectReachingFrameStores`（预算耗尽返回 `false`），支持多跳 / `PHI` / `Select` / 位拆分重组 callee-saved 重保存豁免；
+    3. `exitValueHasAnyKnownVoidClobber` L2183 改调 `exitRegisterHasAnyKnownVoidClobberPath`（`depth <= 6` + 路径 `visitedFunctions` 防环）；
+    4. 扩展 `initializeAbiReturnLive` 判据 B 识别调用后非主整型输出寄存器（如 `RDX`）高位 `[8:32)` clobber 的根 `bool` 返回并收窄为 `i8`；
+  - `tests/native_register_demand_test.cpp`：新增 4 项回归单测并全部通过。
+
+### 4.2 验收结果（合流 `679209a`，LLVM 22 verify 通过）
+- **单测**：`native_register_demand_test` 全绿（含 4 项新增单测）；
+- **`hexx64.so` 真实 IR 抽检（`/tmp/m6-hexx-hints.ll`）**：
+  - `FUN_b1d70`、`FUN_ee530`、`FUN_edd30`、`FUN_deca0` 全部还原为真实 `i8`（`bool`）返回，4 条 `entry.gap_read` 彻底归零；
+  - `FUN_2655b0`、`FUN_26de30`、`FUN_2792f0`、`FUN_27c6d0`、`FUN_27fab0`（`RBX`/`R12`）与 `FUN_296b70`（`RBX`）全部 **11 条**多跳 callee-saved 重保存读彻底归零；
+  - `FUN_2478f0`、`FUN_2857d0`、`FUN_2aa790`、`FUN_305d90` 全部 **12 条**传递性 `void` 尾调 `RAX.clobber_read` 彻底归零；
+  - `FUN_2e6190` 还原为 `i8`（`bool`）返回，`FUN_2ada30` 从 `{ i64, i32 }` 还原为真实 `i64` 返回，`%RDX.clobber_read128` 彻底归零。
+  - 全部 **28 条**目标读 **28/28 归零**！

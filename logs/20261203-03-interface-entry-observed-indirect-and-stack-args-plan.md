@@ -76,4 +76,22 @@
 
 ## 4. 实测与验收记录
 
-（待 `dsh` 执行、编排者审计合流后补充。）
+### 4.1 实施提交
+- **`ea24e23`**（主 worktree `dsh` 执行，编排者 `git diff` 审计发现 3 处边界细节并由聚焦 `dsh` 小单修正后提交）：
+  - `lib/passes/register/NativeRegisterInterfaceRewrite.cpp`：
+    - `buildEntryValue` 增加 `FactIndexByName` 回退，恢复 `EntryObserved` 对重建后函数的生效；
+    - 新增 `canLoadStackSlotFromFrameBefore`（有界 512 块反向 CFG + `uint64_t` 字节掩码，含入口块空前驱保护）并在 `buildStackArgForSlot` 中以 `CreateAlignedLoad(..., Align(1))` 回退读取多前驱/多 `store` 拼装的栈实参；
+    - 升级 `collectPreservedCalleeSavedRegisters` 与 `isPurePreservedCalleeSavedSaveValue`（按块索引 + 反向 CFG 到达写 + `ZExt`/`Trunc`/`Or(>=1 非常量)`/`Shl`/`LShr` 位重组）；
+    - `rewriteStackParamLoads` 非零相对偏移写 local alloca 时按需降对齐至 `align 1`；
+  - `lib/passes/register/FunctionBuilderSsa.cpp`：新增 `isIndirectArgumentChannel` 豁免 `!notdec.indirect_inputs` 输入通道；
+  - `lib/passes/register/RegisterSignatureSlots.cpp`：`appendInternalStackParams` 合并包含式重叠整型栈形参槽；
+  - `tests/native_register_interface_test.cpp` & `tests/native_register_localssa_test.cpp`：新增 4 项回归单测并全部通过。
+
+### 4.2 验收结果（合流 `679209a`，LLVM 22 verify 通过）
+- **单测**：`native_register_demand_test`、`native_register_interface_test`、`native_register_localssa_test` 全部通过；`fortune i386` 残余读 **`14 → 11`（-3）**；
+- **`hexx64.so` 真实 IR 抽检**：
+  - `FUN_ed520`、`FUN_e7a50`、`FUN_1fbb90` 全部 **3 条** `[32:64)` 死位 `gap_read` 彻底归零；
+  - 全部 **8 个**栈参数函数恢复完整栈形参并彻底消除 `%RSP.entry`：
+    - 标量多前驱栈参：`FUN_76560`（`+8/+16/+24`）、`FUN_132c10`（`+8`）、`FUN_1115f0`（`+8/+16`）、`FUN_1f5fa0`（`+8`）、`FUN_329c70`（`+8`）；
+    - 按值大结构体栈参：`FUN_163e40`（`i128 +8, i128 +24, i64 +40`）、`FUN_30cd00`（`i128 +8, i128 +24, i64 +40`）、`FUN_20c910`（`i128 +8, i128 +24`）；
+  - 遗留观察：`FUN_161400:%RDX.arg.gap_read` 在 `emitLocalCallEvidence` 侧本身被跳过（非 `pruneClobberDerivedCallEvidence` 删除），留待后续排查 `emitLocalCallEvidence` 即可彻底收口。
