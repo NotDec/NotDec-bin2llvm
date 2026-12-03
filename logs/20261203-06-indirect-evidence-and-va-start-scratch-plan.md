@@ -101,4 +101,14 @@
 
 ## 4. 实测与验收记录
 
-（待 `dsh` 实施并合流后补录。）
+- **实现提交**：`4a47e43`（主 worktree `dsh` 实施并经 diff 审计直接提交 `main`）。
+- **单测验收**：
+  - `native_register_localssa_test`（含新增 `testIndirectInputLowBitsSurviveCallInClobberFilter`）与 `native_register_vararg_test`（含完整 SysV `va_start` `@RCX` 中转清理正例与显式读取负例）全绿通过；其余 4 个相关单测二进制全绿通过。
+- **`fortune` 双架构回归**（LLVM 22 `llvm-as` + `opt -passes=verify` 全过）：
+  - `fortune x86_64`：`WALL=0.58s`，`reads=0`，`unknowns=0`；
+  - `fortune i386`：`WALL=0.64s`，`reads=11`，`unknowns=0`。
+- **`hexx64.so` 全量里程碑验收**（合流后 `36118d3`，6,187 函数，LLVM 22 `llvm-as` + `opt -passes=verify` 全过）：
+  - `FUN_161400` 彻底消除 `%RDX.arg.gap_read`，且 `bb_161620` 的间接调用恢复真实计算的第 3 实参 `zext i8 %RDX.range_summary_ssa81 to i64`；全量 `hexx64.so` 纯静态与 hints 下 **`sinks.indirect=0`**。
+  - `FUN_2ad560` 在**纯静态**下彻底消除 `%RSP.entry`，间接调用自动恢复精确 3 实参 `call i64 %2(i64 %unique_df00_880, i64 %RSI.arg.wide, i64 %notdec_stack.native.int)`，不再需要 `--semantic-hints` 中的 `callsites` 手工覆盖。
+  - 纯静态总计：`WALL=108.10s`，`reads=51`（较 `58` 再降 `7`），`unknown=0`, `poison=0`；
+  - `--semantic-hints` v3（已删除 `FUN_2ad560` `callsites` 与 `FUN_28e570/590/5b0/5d0` `functions` 覆盖）：`WALL=106.07s`，`reads=5`（4 条 `.cold` EH landing pad `RSP.entry` + 1 条 `FUN_cf5c0` 结构体填充 `RDX.entry.gap_read`），`unknown=0`, `poison=0`, `unobserved=0`。

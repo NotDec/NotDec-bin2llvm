@@ -84,4 +84,14 @@
 
 ## 4. 实测与验收记录
 
-（待 `dsh` 实施并合流后补录。）
+- **实现提交**：`36118d3`（副 worktree `dsh` 实施、审计后 rebase + ff-merge 入 `main`）。
+- **单测验收**：
+  - `native_register_stack_test`（含新增 `testStackCanarySavedStoreMatchesAcrossFramePointerLoads`、`testBitReassembledFrameAddressKeepsOrphanCanaryCleanup`）全绿通过；其余 5 个寄存器/栈单测二进制全绿通过。
+- **`fortune` 双架构回归**（LLVM 22 `llvm-as` + `opt -passes=verify` 全过）：
+  - `fortune x86_64`：`WALL=0.58s`，`reads=0`，`unknowns=0`；
+  - `fortune i386`：`WALL=0.64s`，`reads=11`，`unknowns=0`。
+- **`hexx64.so` 全量里程碑验收**（6,187 函数，`/tmp/phase0-base-snap/001-stack-frame-rewrite-after.bc` `--start-stage local-register-ssa`，LLVM 22 `llvm-as` + `opt -passes=verify` 全过）：
+  - `FUN_32f150` 两处 shrink-wrapped canary（`[RBP-40]` 与 `[RBP-56]`）序言保存与尾声校验均在 Phase 1 同步消除；
+  - 全量 `hexx64.so` 纯静态与 `--semantic-hints` v3 下 **`FS_OFFSET=0`**（由 `1 → 0`），无任何新残留。
+  - 纯静态总计：`WALL=108.10s`，`reads=51 (30 entry / 21 range_entry)`（较 `679209a` 的 `58` 再降 `7`），`unknown=0`, `poison=0`, `unobserved=0`；
+  - `--semantic-hints` v3 总计：`WALL=106.07s`，`reads=5 (4 entry / 1 range_entry)`（较 `679209a` 的 `7` 再降 `2`），`unknown=0`, `poison=0`, `unobserved=0`。

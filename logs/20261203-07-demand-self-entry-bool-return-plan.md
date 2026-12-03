@@ -89,4 +89,17 @@ ret             ; 返回 bool（仅 AL 有效）
 
 ## 4. 实测与验收记录
 
-（待 `dsh` 实施并合流后补录。）
+- **实现提交**：`8d65579`（主 worktree `dsh` 实施并经 diff 审计提交 `main`）。
+- **单测验收**：
+  - `native_register_demand_test`（含新增 `and eax, edx`、`or eax, edx` 两个正例及低位受入口影响负例）全绿通过；其余 5 个相关单测二进制全绿通过。
+- **`fortune` 双架构回归**（LLVM 22 `llvm-as` + `opt -passes=verify` 全过）：
+  - `fortune x86_64`：`WALL=0.58s`，`reads=0`，`unknowns=0`；
+  - `fortune i386`：`WALL=0.64s`，`reads=11`，`unknowns=0`。
+- **`hexx64.so` 全量里程碑验收**（合流后 `36118d3`，6,187 函数，LLVM 22 `llvm-as` + `opt -passes=verify` 全过）：
+  - 4 个地址被取用的谓词回调在**纯静态**下全部自动收窄为 `i8` 返回并清零 `%RAX.entry.gap_read`：
+    - `define internal i8 @FUN_28e570(i64 %RDI.arg, i64 %RSI.arg)`（微样本核查：语义为纯 `zext i1 ((%0 != 0) && (%RSI > %0)) to i8`）
+    - `define internal i8 @FUN_28e590(i64 %RDI.arg, i64 %RSI.arg)`
+    - `define internal i8 @FUN_28e5b0(i64 %RDI.arg, i64 %RSI.arg)`
+    - `define internal i8 @FUN_28e5d0(i64 %RDI.arg, i64 %RSI.arg)`
+  - 全量 `hexx64.so` 纯静态下 **`RAX=0`**、**`sinks.abi_return=0`**，`reads=51`（较 `58` 再降 `7`），`WALL=108.10s`，`unknown=0`, `poison=0`；
+  - `--semantic-hints` v3 彻底移除这 4 个手工函数签名覆盖后，`reads=5`（`4 entry / 1 range_entry`），`WALL=106.07s`，`unknown=0`, `poison=0`, `unobserved=0`。
