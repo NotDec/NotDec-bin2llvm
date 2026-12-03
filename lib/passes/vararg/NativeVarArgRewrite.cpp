@@ -17,10 +17,12 @@
 #include "llvm/Support/raw_ostream.h"
 
 #include <array>
+#include <iterator>
 #include <map>
 #include <optional>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 // 设计理念（native 侧"识别编译器生成的模式"统一遵循，见 AGENTS.md）：
@@ -874,6 +876,147 @@ void eraseDeadValueChain(llvm::Value *value) {
   }
 }
 
+// va_start 的 overflow_arg_area 只经过 caller-saved 临时寄存器中转（典型是
+// lea rcx, [rsp+N]; store @RCX; store [va_list+8]），这个临时写入不是用户实参。
+// 只对白名单里的整型临时寄存器尝试清理，绝不碰 RSP/RBP/callee-saved。
+bool isCallerSavedScratchRegisterName(llvm::StringRef name) {
+  return name == "RAX" || name == "RCX" || name == "RDX" || name == "RSI" ||
+         name == "RDI" || name == "R8" || name == "R9" || name == "R10" ||
+         name == "R11";
+}
+
+// llvm.* / notdec.* / notdec_native_* 是 lift/改写自己的辅助调用，不消费
+// native 寄存器值；其它调用（含间接调用）都会把 caller-saved 临时寄存器冲掉。
+bool isNativeHelperCall(const llvm::CallBase &call) {
+  const llvm::Function *callee = call.getCalledFunction();
+  if (callee == nullptr) {
+    return false;
+  }
+  llvm::StringRef name = callee->getName();
+  return callee->isIntrinsic() || name.starts_with("llvm.") ||
+         name.starts_with("notdec.") || name.starts_with("notdec_native_");
+}
+
+enum class ScratchScanResult {
+  Continue,
+  Safe,
+  Unsafe,
+};
+
+ScratchScanResult scanScratchRegisterUses(
+    llvm::BasicBlock &block, llvm::BasicBlock::iterator begin,
+    const llvm::StoreInst &regStore, const llvm::GlobalVariable &regGlobal) {
+  for (auto it = begin; it != block.end(); ++it) {
+    llvm::Instruction &inst = *it;
+    if (auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst)) {
+      if (load->getPointerOperand()->stripPointerCasts() == &regGlobal) {
+        return ScratchScanResult::Unsafe;
+      }
+      continue;
+    }
+    if (auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+      // 回边重新扫本块时会再次遇到最初的这条 store，它没有覆盖自己。
+      if (store == &regStore) {
+        continue;
+      }
+      if (store->getPointerOperand()->stripPointerCasts() == &regGlobal &&
+          store->getValueOperand()->getType() == regGlobal.getValueType()) {
+        return ScratchScanResult::Safe;
+      }
+      continue;
+    }
+    if (auto *call = llvm::dyn_cast<llvm::CallBase>(&inst)) {
+      std::optional<NativeRegisterPartialReadInfo> read =
+          parseNativeRegisterPartialRead(*call);
+      if (read.has_value() && read->Global == &regGlobal) {
+        return ScratchScanResult::Unsafe;
+      }
+      if (!isNativeHelperCall(*call)) {
+        return ScratchScanResult::Safe;
+      }
+      continue;
+    }
+    if (llvm::isa<llvm::ReturnInst>(inst)) {
+      // RAX 是返回值寄存器，值可能被返回给调用者，必须保守保留。
+      return regGlobal.getName() == "RAX" ? ScratchScanResult::Unsafe
+                                          : ScratchScanResult::Safe;
+    }
+  }
+  return ScratchScanResult::Continue;
+}
+
+// 从 regStore 之后做有界前向扫描：任何显式读取 @REG 都保守返回 false；
+// 全宽覆写、普通调用（caller-saved 被冲掉）或非 RAX 返回则说明这条路径
+// 不再观察旧值。块数超限同样保守返回 false。
+bool overflowScratchStoreIsDeadAfter(llvm::StoreInst &regStore,
+                                     const llvm::GlobalVariable &regGlobal) {
+  constexpr std::size_t MaxBlocks = 256;
+  llvm::BasicBlock *startBlock = regStore.getParent();
+  if (startBlock == nullptr) {
+    return false;
+  }
+  std::set<llvm::BasicBlock *> scannedFromStart;
+  std::set<llvm::BasicBlock *> visited;
+  std::vector<std::pair<llvm::BasicBlock *, bool>> worklist;
+  visited.insert(startBlock);
+  worklist.emplace_back(startBlock, false);
+  while (!worklist.empty()) {
+    auto [block, fromStart] = worklist.back();
+    worklist.pop_back();
+    if (block == nullptr) {
+      continue;
+    }
+    if (fromStart && !scannedFromStart.insert(block).second) {
+      continue;
+    }
+    auto begin =
+        fromStart ? block->begin() : std::next(regStore.getIterator());
+    ScratchScanResult result =
+        scanScratchRegisterUses(*block, begin, regStore, regGlobal);
+    if (result == ScratchScanResult::Unsafe) {
+      return false;
+    }
+    if (result == ScratchScanResult::Safe) {
+      continue;
+    }
+    for (llvm::BasicBlock *successor : llvm::successors(block)) {
+      if (visited.insert(successor).second && visited.size() > MaxBlocks) {
+        return false;
+      }
+      worklist.emplace_back(successor, true);
+    }
+  }
+  return true;
+}
+
+void eraseDeadOverflowScratchRegStores(llvm::BasicBlock *block,
+                                       llvm::Value *overflowValue) {
+  if (block == nullptr || overflowValue == nullptr) {
+    return;
+  }
+  std::vector<std::pair<llvm::StoreInst *, llvm::GlobalVariable *>> candidates;
+  for (llvm::User *user : overflowValue->users()) {
+    auto *store = llvm::dyn_cast<llvm::StoreInst>(user);
+    if (store == nullptr || store->getParent() != block ||
+        store->getValueOperand() != overflowValue || store->isVolatile() ||
+        store->isAtomic()) {
+      continue;
+    }
+    auto *global = llvm::dyn_cast<llvm::GlobalVariable>(
+        store->getPointerOperand()->stripPointerCasts());
+    if (global == nullptr || !global->hasMetadata("notdec.register") ||
+        !isCallerSavedScratchRegisterName(global->getName())) {
+      continue;
+    }
+    candidates.emplace_back(store, global);
+  }
+  for (auto &[store, global] : candidates) {
+    if (overflowScratchStoreIsDeadAfter(*store, *global)) {
+      store->eraseFromParent();
+    }
+  }
+}
+
 void applyPlan(FunctionPlan &plan, NativeVarArgRewriteSummary &summary) {
   llvm::Function &function = *plan.Function;
 
@@ -955,24 +1098,24 @@ void applyPlan(FunctionPlan &plan, NativeVarArgRewriteSummary &summary) {
     }
   }
   for (const VaListWindow &window : plan.VaListWindows) {
-    std::set<llvm::Value *> deadOverflowValues;
+    std::set<std::pair<llvm::BasicBlock *, llvm::Value *>> deadOverflowValues;
     for (llvm::Instruction *store : window.FieldStores) {
-      if (window.IntegerOnly) {
-        auto *storeInst = llvm::dyn_cast<llvm::StoreInst>(store);
-        std::optional<std::pair<llvm::AllocaInst *, uint64_t>> slot =
-            storeInst == nullptr
-                ? std::nullopt
-                : frameSlot(storeInst->getPointerOperand());
-        if (slot && slot->second == window.GpOffset + 8) {
-          deadOverflowValues.insert(storeInst->getValueOperand());
-        }
+      auto *storeInst = llvm::dyn_cast<llvm::StoreInst>(store);
+      std::optional<std::pair<llvm::AllocaInst *, uint64_t>> slot =
+          storeInst == nullptr
+              ? std::nullopt
+              : frameSlot(storeInst->getPointerOperand());
+      if (slot && slot->second == window.GpOffset + 8) {
+        deadOverflowValues.insert(
+            {storeInst->getParent(), storeInst->getValueOperand()});
       }
       if (store->getParent() != nullptr) {
         store->eraseFromParent();
         ++summary.VaListFieldStoresRemoved;
       }
     }
-    for (llvm::Value *value : deadOverflowValues) {
+    for (const auto &[block, value] : deadOverflowValues) {
+      eraseDeadOverflowScratchRegStores(block, value);
       eraseDeadValueChain(value);
     }
   }

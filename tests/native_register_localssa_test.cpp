@@ -614,6 +614,132 @@ bool testIndirectInputEvidenceSurvivesClobberPrune() {
          verifyOk(module, "module failed verifier after indirect prune test");
 }
 
+// emitLocalCallEvidence 也必须给间接调用的实参通道放行：低 32 位值由前驱块
+// 计算，其中高 24 位夹带了上一次调用的 RDX.call_out，调用前又截断成 i8 再
+// 零扩展。isCallClobberDerived 只看语法依赖会误判成“上次调用的残留”，不能
+// 因此丢掉 RDX[0:32) 的 call_in 证据。
+bool testIndirectInputLowBitsSurviveCallInClobberFilter() {
+  llvm::LLVMContext context;
+  llvm::Module module("local-ssa-indirect-input-low-bits", context);
+  attachTestAbiWithInputs(module, {"RDI", "RSI", "RDX"});
+  auto *i8Type = llvm::Type::getInt8Ty(context);
+  auto *i32Type = llvm::Type::getInt32Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rdx = createRegisterGlobal(module, "RDX");
+  auto *targetSlot = new llvm::GlobalVariable(
+      module, ptrType, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "mixed_low32_target");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *first = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "mixed_low32_first",
+      module);
+  llvm::Function *function = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "mixed_low32_user", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::BasicBlock *left =
+      llvm::BasicBlock::Create(context, "left", function);
+  llvm::BasicBlock *right =
+      llvm::BasicBlock::Create(context, "right", function);
+  llvm::BasicBlock *merge =
+      llvm::BasicBlock::Create(context, "merge", function);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Value *condition =
+      loadRegister(builder, rdi, "RDI", "mixed.condition");
+  builder.CreateCondBr(
+      builder.CreateICmpNE(condition, llvm::ConstantInt::get(i64Type, 0)),
+      left, right);
+
+  builder.SetInsertPoint(left);
+  builder.CreateCall(first);
+  // 编译器的 32 位 or edx, eax：高 24 位来自上一次调用的 RDX.call_out，低 8
+  // 位才是本地布尔值。调用前再 movzx edx, dl。
+  llvm::Value *postCall =
+      loadRegister(builder, rdx, "RDX", "rdx.after_first");
+  llvm::Value *high =
+      builder.CreateLShr(postCall, llvm::ConstantInt::get(i64Type, 8),
+                         "rdx.high");
+  llvm::Value *high24 = builder.CreateShl(
+      builder.CreateTrunc(high, i32Type, "rdx.high32"),
+      llvm::ConstantInt::get(i32Type, 8), "rdx.high24");
+  llvm::Value *localLow = builder.CreateZExt(
+      builder.CreateICmpNE(condition, llvm::ConstantInt::get(i64Type, 0),
+                           "rdx.local.flag"),
+      i32Type, "rdx.local.low");
+  llvm::Value *mixed =
+      builder.CreateOr(high24, localLow, "rdx.mixed.low32");
+  builder.CreateBr(merge);
+
+  builder.SetInsertPoint(right);
+  storeRegister(builder, rdx, llvm::ConstantInt::get(i64Type, 7), "RDX");
+  builder.CreateBr(merge);
+
+  builder.SetInsertPoint(merge);
+  llvm::PHINode *low32Phi = builder.CreatePHI(i32Type, 2, "rdx.low32.phi");
+  low32Phi->addIncoming(mixed, left);
+  low32Phi->addIncoming(llvm::ConstantInt::get(i32Type, 7), right);
+  llvm::Function *partialWrite32 =
+      notdec::bin2llvm::getOrInsertNativeRegisterPartialWrite(
+          module, rdx->getType(), i32Type, 64, 32);
+  llvm::Value *extended = builder.CreateZExt(
+      builder.CreateTrunc(low32Phi, i8Type, "rdx.byte"), i32Type, "rdx.zext");
+  builder.CreateCall(partialWrite32,
+                     {rdx, extended, llvm::ConstantInt::get(i64Type, 0)});
+  builder.CreateCall(
+      partialWrite32,
+      {rdx, llvm::ConstantInt::get(i32Type, 0),
+       llvm::ConstantInt::get(i64Type, 32)});
+  llvm::Value *target =
+      builder.CreateLoad(ptrType, targetSlot, "mixed.target.fp");
+  llvm::CallInst *indirectCall = builder.CreateCall(voidType, target);
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeCallsiteHint hint;
+  hint.Caller = "mixed_low32_user";
+  hint.Block = "merge";
+  hint.Occurrence = 0;
+  hint.Indirect = true;
+  hint.Params =
+      std::vector<notdec::bin2llvm::NativeRegisterSlotSpec>{{"RDX", 64}};
+  notdec::bin2llvm::NativeLocalRegisterSSAOptions options;
+  options.CallsiteHints.push_back(hint);
+  (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module, options);
+
+  function = module.getFunction("mixed_low32_user");
+  bool ok = expect(function != nullptr, "mixed low32 function is missing");
+  if (function == nullptr) {
+    return false;
+  }
+  bool sawMetadata = false;
+  bool sawLowCallIn = false;
+  for (llvm::Instruction &inst : llvm::instructions(*function)) {
+    auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+    if (call == nullptr) {
+      continue;
+    }
+    if (call == indirectCall) {
+      sawMetadata = call->getMetadata("notdec.indirect_inputs") != nullptr;
+    }
+    std::optional<notdec::bin2llvm::NativeRegisterBoundaryInfo> info =
+        notdec::bin2llvm::parseNativeRegisterBoundary(*call);
+    if (info &&
+        info->Kind == notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn &&
+        info->Global == rdx && info->BitOffset == 0 && info->BitWidth == 32) {
+      sawLowCallIn = true;
+    }
+  }
+  ok &= expect(sawMetadata,
+               "mixed low32 indirect call lost its input metadata");
+  ok &= expect(sawLowCallIn,
+               "RDX[0:32) call_in evidence was dropped as clobber-derived");
+  return ok && verifyOk(
+                    module,
+                    "module failed verifier after mixed low32 indirect input");
+}
+
 } // namespace
 
 int main() {
@@ -623,6 +749,7 @@ int main() {
   ok &= testLocalWriteKeepsOtherRangeCallChain();
   ok &= testLocalCallInEvidence();
   ok &= testIndirectInputEvidenceSurvivesClobberPrune();
+  ok &= testIndirectInputLowBitsSurviveCallInClobberFilter();
   ok &= testIgnoredStackPointerKeepsPlainLoad();
   ok &= testCanonicalizeRegisterPointerSelectLoad();
   return ok ? 0 : 1;

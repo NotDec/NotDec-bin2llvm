@@ -1517,7 +1517,12 @@ void FunctionBuilder::emitLocalCallEvidence(llvm::CallBase &call) {
                                         range.BitOffset, range.BitWidth));
       bool externalFixedArgumentChannel = isExternalFixedArgumentChannel(
           &call, range.Global, range.BitOffset, range.BitWidth);
+      // 间接调用的输入槽已是逐调用点确认要物化的实参，和
+      // pruneClobberDerivedCallEvidence 的 isIndirectArgumentChannel 保持一致：
+      // 即使值混有上一次调用的高位，也不能在这里丢掉整个实参通道。
+      bool indirectArgumentChannel = indirectInputs != nullptr;
       if (!internalArgumentChannel && !externalFixedArgumentChannel &&
+          !indirectArgumentChannel &&
           isCallClobberDerived(value, unit->Global)) {
         continue;
       }

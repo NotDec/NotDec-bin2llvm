@@ -1526,6 +1526,134 @@ bool testIntegerOnlyVarArgPrologueRejectsIncompleteTriple() {
   return ok;
 }
 
+struct OverflowScratchVarArgFixture {
+  llvm::Function *Function = nullptr;
+  llvm::AllocaInst *Frame = nullptr;
+  llvm::GlobalVariable *Rsp = nullptr;
+  llvm::GlobalVariable *Rcx = nullptr;
+};
+
+// 完整 SysV va_start（GP+XMM 保存区、AL 守卫）把 overflow_arg_area 先写进
+// @RCX 中转，再写 va_list+8，然后做间接调用。外部调用/间接调用会冲掉
+// caller-saved @RCX，因此这条中转 store 在 va_start 改写后应可删除。
+OverflowScratchVarArgFixture buildOverflowScratchVarArgFixture(
+    llvm::Module &module, const llvm::Twine &name, llvm::IRBuilder<> &builder,
+    bool readScratchAfterStore) {
+  llvm::LLVMContext &context = module.getContext();
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *i32Type = llvm::Type::getInt32Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  VarArgTestFixture base = buildVarArgTestFixture(module, name, builder, true);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *rcx = createRegisterGlobal(module, "RCX");
+  auto *scratchSink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "overflow_scratch_sink");
+  auto *targetSlot = new llvm::GlobalVariable(
+      module, ptrType, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "overflow_scratch_target");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+
+  llvm::Value *entrySp = loadRegister(builder, rsp, "RSP", "RSP.entry");
+  llvm::Value *overflow = builder.CreateAdd(
+      entrySp, llvm::ConstantInt::get(i64Type, 240), "overflow_arg_area");
+  storeRegister(builder, rcx, overflow, "RCX");
+  if (readScratchAfterStore) {
+    llvm::Value *scratchRead =
+        loadRegister(builder, rcx, "RCX", "rcx.explicit.read");
+    builder.CreateStore(scratchRead, scratchSink);
+  }
+  builder.CreateStore(llvm::ConstantInt::get(i32Type, 8),
+                      emitFramePointer(builder, base.Frame, 0));
+  builder.CreateStore(llvm::ConstantInt::get(i32Type, 48),
+                      emitFramePointer(builder, base.Frame, 4));
+  builder.CreateStore(overflow, emitFramePointer(builder, base.Frame, 8));
+  builder.CreateStore(
+      builder.CreatePtrToInt(emitFramePointer(builder, base.Frame, 208),
+                             i64Type),
+      emitFramePointer(builder, base.Frame, 16));
+  emitVarArgAlTestAndXmmSave(builder, module, base.Frame, base.Rax, base.Zmm0,
+                             base.Zmm1, "overflow_scratch_done");
+  llvm::Value *target =
+      builder.CreateLoad(ptrType, targetSlot, "overflow_scratch.fp");
+  builder.CreateCall(voidType, target);
+  builder.CreateRetVoid();
+  return OverflowScratchVarArgFixture{base.Function, base.Frame, rsp, rcx};
+}
+
+bool hasStoreToRegister(llvm::Function &function,
+                        const llvm::GlobalVariable *global) {
+  for (llvm::Instruction &inst : llvm::instructions(function)) {
+    auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst);
+    if (store != nullptr &&
+        store->getPointerOperand()->stripPointerCasts() == global) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool hasLoadFromRegister(llvm::Function &function,
+                         const llvm::GlobalVariable *global) {
+  for (llvm::Instruction &inst : llvm::instructions(function)) {
+    auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst);
+    if (load != nullptr &&
+        load->getPointerOperand()->stripPointerCasts() == global) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool testFullSysVOverflowScratchStoreIsRemoved() {
+  llvm::LLVMContext context;
+  llvm::Module module("vararg-rewrite-overflow-scratch", context);
+  llvm::IRBuilder<> builder(context);
+  OverflowScratchVarArgFixture fixture = buildOverflowScratchVarArgFixture(
+      module, "full_sysv_overflow_scratch", builder,
+      /*readScratchAfterStore=*/false);
+
+  notdec::bin2llvm::NativeVarArgRewriteSummary summary =
+      notdec::bin2llvm::runNativeVarArgRewrite(module);
+  return expect(summary.FunctionsDetected == 1,
+                "full SysV va_start scratch prologue was not detected") &&
+         expect(summary.FunctionsRewritten == 1,
+                "full SysV va_start scratch prologue was not rewritten") &&
+         expect(notdec::bin2llvm::isNativeVarArgFunction(*fixture.Function),
+                "full SysV va_start scratch metadata missing") &&
+         expect(countVaStartCalls(*fixture.Function) == 1,
+                "full SysV va_start scratch case did not insert va_start") &&
+         expect(summary.VaListFieldStoresRemoved == 4,
+                "full SysV va_start field stores were not all removed") &&
+         expect(!hasStoreToRegister(*fixture.Function, fixture.Rcx),
+                "dead overflow_arg_area temporary store to @RCX survived") &&
+         expect(!hasLoadFromRegister(*fixture.Function, fixture.Rsp),
+                "dead overflow_arg_area chain still reads @RSP");
+}
+
+bool testFullSysVOverflowScratchExplicitReadIsKept() {
+  llvm::LLVMContext context;
+  llvm::Module module("vararg-rewrite-overflow-scratch-read", context);
+  llvm::IRBuilder<> builder(context);
+  OverflowScratchVarArgFixture fixture = buildOverflowScratchVarArgFixture(
+      module, "full_sysv_overflow_scratch_read", builder,
+      /*readScratchAfterStore=*/true);
+
+  notdec::bin2llvm::NativeVarArgRewriteSummary summary =
+      notdec::bin2llvm::runNativeVarArgRewrite(module);
+  return expect(summary.FunctionsDetected == 1,
+                "read-overflow scratch case was not detected") &&
+         expect(summary.FunctionsRewritten == 1,
+                "read-overflow scratch case was not rewritten") &&
+         expect(summary.VaListFieldStoresRemoved == 4,
+                "read-overflow scratch case did not remove va_list fields") &&
+         expect(hasStoreToRegister(*fixture.Function, fixture.Rcx),
+                "temporary @RCX store was deleted despite an explicit read") &&
+         expect(hasLoadFromRegister(*fixture.Function, fixture.Rsp),
+                "dead overflow_arg_area chain was erased despite @RCX read");
+}
+
 bool testVarArgPrologueBecomesVaStart() {
   llvm::LLVMContext context;
   llvm::Module module("vararg-rewrite", context);
@@ -2101,6 +2229,8 @@ int main() {
   ok &= testVarArgPrologueWithSingleGpSaveIsDetected();
   ok &= testIntegerOnlyVarArgPrologueBecomesVaStart();
   ok &= testIntegerOnlyVarArgPrologueRejectsIncompleteTriple();
+  ok &= testFullSysVOverflowScratchStoreIsRemoved();
+  ok &= testFullSysVOverflowScratchExplicitReadIsKept();
   ok &= testVarArgPrologueBecomesVaStart();
   ok &= testManualVaArgDiamondBecomesVaArgInstruction();
   ok &= testInternalVarArgCallsiteNarrowsIntegerAndZeroAlFloatSlots();
