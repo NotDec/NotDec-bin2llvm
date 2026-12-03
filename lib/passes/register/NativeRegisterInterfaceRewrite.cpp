@@ -1,6 +1,7 @@
 #include "notdec-bin2llvm/passes/register/NativeRegisterInterfaceRewrite.h"
 
 #include "RegisterEliminationInternal.h"
+#include "RegisterSummaryInternal.h"
 
 #include "notdec-bin2llvm/intrinsics/NativeRegisterBoundary.h"
 #include "notdec-bin2llvm/intrinsics/NativeRegisterPartialRead.h"
@@ -148,19 +149,35 @@ bool integerFrameOffset(llvm::Value *value, const llvm::AllocaInst *alloca,
 }
 
 // 已证保留的 callee-saved 寄存器：ABI 声明为 unaffected，且 Phase 2 的
-// 被观察位事实证明该函数既不向上暴露入口值（MayUseEntry=0），也不改写它
-// （MayBeDefined=0）。只有这类寄存器的入口保存链才可以当作死保存清理。
+// 被观察位事实证明该函数不改写它（MayBeDefined=0）。默认模式只要求低 8 位
+// 没有作为入口值被使用（中段/高位读不会成为形参）；sound 模式要求整寄存器
+// MayUseEntry=0。只有这类寄存器的入口保存链才可以当作死保存清理。
 std::map<std::string, std::set<std::string>>
 collectPreservedCalleeSavedRegisters(const AbiFacts &abi,
-                                     const NativeRegisterDemandSummary &demand) {
+                                     const NativeRegisterDemandSummary &demand,
+                                     bool sound = false) {
   std::map<std::string, std::set<std::string>> preserved;
   for (const NativeRegisterDemandFunctionFacts &function : demand.Functions) {
     for (const auto &[name, registerFacts] : function.Registers) {
       if (abi.Unaffected.count(name) == 0 || name == abi.StackPointer) {
         continue;
       }
-      if (!registerFacts.MayUseEntry.isZero() ||
-          !registerFacts.MayBeDefined.isZero()) {
+      if (!registerFacts.MayBeDefined.isZero()) {
+        continue;
+      }
+      // 保守模式（默认）只要求"低 8 位没有作为入口值被使用"：中段/高位读
+      // 不会成为形参，保存链仍可证明是死保存。sound 模式保持整寄存器
+      // MayUseEntry 必须为 0。
+      const llvm::APInt &use = registerFacts.MayUseEntry;
+      bool blocksPreserved = false;
+      if (sound) {
+        blocksPreserved = !use.isZero();
+      } else if (use.getBitWidth() != 0) {
+        llvm::APInt lowByte = llvm::APInt::getLowBitsSet(
+            use.getBitWidth(), std::min<unsigned>(8, use.getBitWidth()));
+        blocksPreserved = !(use & lowByte).isZero();
+      }
+      if (blocksPreserved) {
         continue;
       }
       preserved[function.FunctionName].insert(name);
@@ -192,14 +209,134 @@ bool rangesOverlap(int64_t lhsOffset, uint64_t lhsSize, int64_t rhsOffset,
          rhsOffset < lhsOffset + static_cast<int64_t>(lhsSize);
 }
 
-// store 的值是否只是"已证保留的 callee-saved 寄存器保存链"：直接 load 该
-// 寄存器全局；或从本帧任意常量偏移读回（该区间没有直接取址逃逸，且每条
-// 重叠写的值都递归满足本条件）；或所有 incoming 都来自同一条保存链的
-// PHI/Select。循环通过 visiting 截断；共享子值在递归返回后移出 visiting，
-// 避免把 DAG 误判成环。
+using FrameStoresByBlock =
+    std::map<const llvm::BasicBlock *, std::vector<FrameStoreRange>>;
+
 bool isPurePreservedCalleeSavedSaveValue(
     llvm::Value *value, llvm::AllocaInst *frame,
-    const std::vector<FrameStoreRange> &stores,
+    const FrameStoresByBlock &stores,
+    llvm::ArrayRef<int64_t> escapedPtrOffsets,
+    const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
+    const std::set<std::string> &preserved,
+    llvm::SmallPtrSetImpl<llvm::Value *> &visiting);
+
+// 帧 load 的到达写证明：只沿 load 之前的反向 CFG 找覆盖
+// [loadOffset, loadOffset+loadSize) 的最近写。load 之后对同槽的复用写不在
+// 反向路径上，绝不能被当成 load 的写入者（hexx64 尾合块弹栈后的局部变量复用
+// 就是被旧的全函数 store 扫描误伤的）。每条到达入口的路径都必须被完整覆盖，
+// 预算 256 个块；撞预算返回 false。
+bool frameLoadReadsPureReachingStores(
+    llvm::LoadInst &load, int64_t loadOffset, uint64_t loadSize,
+    llvm::AllocaInst *frame, const FrameStoresByBlock &stores,
+    llvm::ArrayRef<int64_t> escapedPtrOffsets,
+    const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
+    const std::set<std::string> &preserved,
+    llvm::SmallPtrSetImpl<llvm::Value *> &visiting) {
+  if (loadSize == 0 || loadSize > 64 || load.getParent() == nullptr) {
+    return false;
+  }
+  const llvm::DataLayout &layout = load.getModule()->getDataLayout();
+  const uint64_t initialMask =
+      loadSize == 64 ? ~0ULL : ((1ULL << loadSize) - 1ULL);
+  bool sawStore = false;
+  bool impure = false;
+  auto scanBlock = [&](llvm::BasicBlock *block, llvm::Instruction *before,
+                       uint64_t &mask) -> bool {
+    if (block == nullptr) {
+      return false;
+    }
+    for (auto it = block->rbegin(); it != block->rend(); ++it) {
+      llvm::Instruction &inst = *it;
+      if (before != nullptr && !inst.comesBefore(before)) {
+        continue;
+      }
+      auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst);
+      if (store == nullptr) {
+        continue;
+      }
+      int64_t begin = 0;
+      if (!constantAllocaOffset(store->getPointerOperand(), frame, begin)) {
+        continue;
+      }
+      uint64_t storeSize =
+          layout.getTypeStoreSize(store->getValueOperand()->getType())
+              .getFixedValue();
+      if (storeSize == 0 ||
+          !rangesOverlap(begin, storeSize, loadOffset, loadSize)) {
+        continue;
+      }
+      sawStore = true;
+      if (!isPurePreservedCalleeSavedSaveValue(
+              store->getValueOperand(), frame, stores, escapedPtrOffsets, units,
+              preserved, visiting)) {
+        impure = true;
+        return false;
+      }
+      const int64_t overlapBegin = std::max(begin, loadOffset);
+      const int64_t overlapEnd =
+          std::min(begin + static_cast<int64_t>(storeSize),
+                   loadOffset + static_cast<int64_t>(loadSize));
+      for (int64_t byte = overlapBegin; byte < overlapEnd; ++byte) {
+        mask &= ~(1ULL << (byte - loadOffset));
+      }
+      if (mask == 0) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  uint64_t mask = initialMask;
+  if (scanBlock(load.getParent(), &load, mask)) {
+    return sawStore;
+  }
+  if (impure) {
+    return false;
+  }
+  if (predecessors(load.getParent()).empty()) {
+    return false;
+  }
+  llvm::SmallVector<std::pair<llvm::BasicBlock *, uint64_t>, 32> worklist;
+  std::set<std::pair<llvm::BasicBlock *, uint64_t>> visited;
+  for (llvm::BasicBlock *predecessor : predecessors(load.getParent())) {
+    worklist.push_back({predecessor, mask});
+  }
+  unsigned budget = 256;
+  while (!worklist.empty()) {
+    if (budget == 0) {
+      return false;
+    }
+    --budget;
+    auto [block, stateMask] = worklist.pop_back_val();
+    if (block == nullptr || !visited.insert({block, stateMask}).second) {
+      continue;
+    }
+    uint64_t currentMask = stateMask;
+    if (scanBlock(block, nullptr, currentMask)) {
+      continue;
+    }
+    if (impure) {
+      return false;
+    }
+    if (predecessors(block).empty()) {
+      return false;
+    }
+    for (llvm::BasicBlock *predecessor : predecessors(block)) {
+      worklist.push_back({predecessor, currentMask});
+    }
+  }
+  return sawStore;
+}
+
+// store 的值是否只是"已证保留的 callee-saved 寄存器保存链"：直接 load 该
+// 寄存器全局；或从本帧任意常量偏移读回（该区间没有直接取址逃逸，且 load
+// 之前的到达写全部递归满足本条件）；或所有 incoming 都来自同一条保存链的
+// PHI/Select；或位拆分重组的 ZExt/Trunc/Or/Shl(const)/LShr(const)。
+// 循环通过 visiting 截断；共享子值在递归返回后移出 visiting，避免把 DAG
+// 误判成环。
+bool isPurePreservedCalleeSavedSaveValue(
+    llvm::Value *value, llvm::AllocaInst *frame,
+    const FrameStoresByBlock &stores,
     llvm::ArrayRef<int64_t> escapedPtrOffsets,
     const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
     const std::set<std::string> &preserved,
@@ -226,22 +363,9 @@ bool isPurePreservedCalleeSavedSaveValue(
                 .getFixedValue();
         if (!storeRangeContainsEscapedPointer({loadOffset, loadSize},
                                               escapedPtrOffsets)) {
-          bool sawStore = false;
-          pure = true;
-          for (const auto &[store, range] : stores) {
-            if (!rangesOverlap(range.first, range.second, loadOffset,
-                               loadSize)) {
-              continue;
-            }
-            sawStore = true;
-            if (!isPurePreservedCalleeSavedSaveValue(
-                    store->getValueOperand(), frame, stores, escapedPtrOffsets,
-                    units, preserved, visiting)) {
-              pure = false;
-              break;
-            }
-          }
-          pure &= sawStore;
+          pure = frameLoadReadsPureReachingStores(
+              *load, loadOffset, loadSize, frame, stores, escapedPtrOffsets,
+              units, preserved, visiting);
         }
       }
     }
@@ -265,6 +389,44 @@ bool isPurePreservedCalleeSavedSaveValue(
            isPurePreservedCalleeSavedSaveValue(
                select->getFalseValue(), frame, stores, escapedPtrOffsets,
                units, preserved, visiting);
+  } else if (auto *cast = llvm::dyn_cast<llvm::CastInst>(value)) {
+    if (cast->getOpcode() == llvm::Instruction::ZExt ||
+        cast->getOpcode() == llvm::Instruction::Trunc) {
+      pure = isPurePreservedCalleeSavedSaveValue(
+          cast->getOperand(0), frame, stores, escapedPtrOffsets, units,
+          preserved, visiting);
+    }
+  } else if (auto *bin = llvm::dyn_cast<llvm::BinaryOperator>(value)) {
+    switch (bin->getOpcode()) {
+    case llvm::Instruction::Or: {
+      bool sawNonConstant = false;
+      pure = true;
+      for (llvm::Value *operand : bin->operand_values()) {
+        if (llvm::isa<llvm::Constant>(operand)) {
+          continue;
+        }
+        sawNonConstant = true;
+        if (!isPurePreservedCalleeSavedSaveValue(
+                operand, frame, stores, escapedPtrOffsets, units, preserved,
+                visiting)) {
+          pure = false;
+          break;
+        }
+      }
+      pure = pure && sawNonConstant;
+      break;
+    }
+    case llvm::Instruction::Shl:
+    case llvm::Instruction::LShr:
+      if (llvm::isa<llvm::Constant>(bin->getOperand(1))) {
+        pure = isPurePreservedCalleeSavedSaveValue(
+            bin->getOperand(0), frame, stores, escapedPtrOffsets, units,
+            preserved, visiting);
+      }
+      break;
+    default:
+      break;
+    }
   }
   visiting.erase(value);
   return pure;
@@ -471,6 +633,26 @@ uint64_t eraseDeadNativeFrameSaves(
       if (escaped && (hasUnknownLoad || hasUnknownEscape) && preserved == nullptr) {
         continue;
       }
+      // 按块预分组，避免每个帧 load 都全函数扫一遍 store（大函数上退化成
+      // O(stores * loads)）。删除 store 时同步从索引里摘掉，防止后续递归
+      // 引用已释放的指令。
+      FrameStoresByBlock storesByBlock;
+      for (const FrameStoreRange &entry : stores) {
+        storesByBlock[entry.first->getParent()].push_back(entry);
+      }
+      auto forgetStore = [&](llvm::StoreInst *store) {
+        auto blockIt = storesByBlock.find(store->getParent());
+        if (blockIt == storesByBlock.end()) {
+          return;
+        }
+        std::vector<FrameStoreRange> &blockStores = blockIt->second;
+        blockStores.erase(
+            std::remove_if(blockStores.begin(), blockStores.end(),
+                           [&](const FrameStoreRange &candidate) {
+                             return candidate.first == store;
+                           }),
+            blockStores.end());
+      };
       for (auto &[store, range] : stores) {
         bool read = false;
         for (auto &[loadOffset, loadSize] : loadRanges) {
@@ -485,6 +667,7 @@ uint64_t eraseDeadNativeFrameSaves(
         }
         llvm::Value *storedValue = store->getValueOperand();
         if (!escaped) {
+          forgetStore(store);
           store->eraseFromParent();
           llvm::RecursivelyDeleteTriviallyDeadInstructions(storedValue);
           ++erased;
@@ -501,10 +684,11 @@ uint64_t eraseDeadNativeFrameSaves(
         }
         llvm::SmallPtrSet<llvm::Value *, 8> visiting;
         if (!isPurePreservedCalleeSavedSaveValue(
-                storedValue, frame, stores, escapedPtrOffsets, units,
+                storedValue, frame, storesByBlock, escapedPtrOffsets, units,
                 *preserved, visiting)) {
           continue;
         }
+        forgetStore(store);
         store->eraseFromParent();
         llvm::RecursivelyDeleteTriviallyDeadInstructions(storedValue);
         ++erased;
@@ -1799,10 +1983,24 @@ private:
     // read-modify-write 会把 448/512 位的死读带进产物（hexx64 的 ZMM 大头）。
     unsigned fullWidth = Widths[info.Global];
     llvm::APInt observed;
+    // createReplacementFunctions() 会把函数体 splice 到新的 llvm::Function
+    // 对象，旧的 Function* 键全部失配；必须和 rewriteCallOuts 一样按函数名
+    // 回退，否则 Phase 2 算好的 EntryObserved 在重建后的函数里完全失效，
+    // 死位会被当成 gap 生成 partial_read。
+    const std::map<std::string, const NativeRegisterDemandRegisterFacts *>
+        *facts = nullptr;
     auto fnIt = FactIndex.find(&function);
     if (fnIt != FactIndex.end()) {
-      auto regIt = fnIt->second.find(unitName(info.Global));
-      if (regIt != fnIt->second.end() && regIt->second != nullptr &&
+      facts = &fnIt->second;
+    } else {
+      auto byNameIt = FactIndexByName.find(function.getName().str());
+      if (byNameIt != FactIndexByName.end()) {
+        facts = &byNameIt->second;
+      }
+    }
+    if (facts != nullptr) {
+      auto regIt = facts->find(unitName(info.Global));
+      if (regIt != facts->end() && regIt->second != nullptr &&
           regIt->second->EntryObserved.getBitWidth() == fullWidth) {
         observed = regIt->second->EntryObserved;
       }
@@ -2152,6 +2350,127 @@ private:
     return reaching.front();
   }
 
+  // 多前驱分支写 / 多条相邻 store 拼装的栈实参：沿调用点之前的反向 CFG
+  // 按字节掩码追踪 [frameOffset, frameOffset + size) 的覆盖情况。每条反向
+  // 路径上的重叠 store 清掉自己覆盖的字节；到达无前驱的入口块时仍有未覆盖
+  // 字节即失败。这样"左分支写 0x11 / 右分支写 0x22"或"两个 i64 store 拼
+  // i128"都能按实际内存内容安全回退成帧 load。
+  bool canLoadStackSlotFromFrameBefore(llvm::CallBase &call,
+                                       int64_t frameOffset, uint64_t size,
+                                       llvm::AllocaInst *&outFrame) {
+    outFrame = nullptr;
+    llvm::Function *function = call.getFunction();
+    if (function == nullptr || size == 0 || size > 64 || frameOffset < 0) {
+      return false;
+    }
+    std::optional<std::pair<llvm::AllocaInst *, int64_t>> origin =
+        nativeFrameOrigin(*function);
+    if (!origin) {
+      return false;
+    }
+    llvm::AllocaInst *frame = origin->first;
+    if (origin->second > 0) {
+      return false;
+    }
+    int64_t frameSize = -origin->second;
+    if (frameOffset > frameSize - static_cast<int64_t>(size)) {
+      return false;
+    }
+    NativeStackAddressAnalysis *analysis = stackAnalysis(*function);
+    if (analysis == nullptr || call.getParent() == nullptr) {
+      return false;
+    }
+    const llvm::DataLayout &layout = Module.getDataLayout();
+    const int64_t wantedEnd = frameOffset + static_cast<int64_t>(size);
+    bool sawStore = false;
+    auto scanBlock = [&](llvm::BasicBlock *block, llvm::Instruction *before,
+                         uint64_t &mask) -> bool {
+      if (block == nullptr) {
+        return false;
+      }
+      for (auto it = block->rbegin(); it != block->rend(); ++it) {
+        llvm::Instruction &inst = *it;
+        if (before != nullptr && !inst.comesBefore(before)) {
+          continue;
+        }
+        auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst);
+        if (store == nullptr) {
+          continue;
+        }
+        std::optional<NativeStackAddress> address =
+            analysis->addressForPointer(store->getPointerOperand());
+        if (!address || address->Kind != NativeStackAddressKind::NativeFrame ||
+            address->Base != frame) {
+          continue;
+        }
+        uint64_t storeSize =
+            layout.getTypeStoreSize(store->getValueOperand()->getType())
+                .getFixedValue();
+        if (storeSize == 0) {
+          continue;
+        }
+        int64_t begin = address->Offset;
+        int64_t end = begin + static_cast<int64_t>(storeSize);
+        if (begin >= wantedEnd || frameOffset >= end) {
+          continue;
+        }
+        sawStore = true;
+        int64_t overlapBegin = std::max(begin, frameOffset);
+        int64_t overlapEnd = std::min(end, wantedEnd);
+        for (int64_t byte = overlapBegin; byte < overlapEnd; ++byte) {
+          mask &= ~(1ULL << (byte - frameOffset));
+        }
+        if (mask == 0) {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    const uint64_t initialMask =
+        size == 64 ? ~0ULL : ((1ULL << size) - 1ULL);
+    llvm::BasicBlock *initialBlock = call.getParent();
+    uint64_t mask = initialMask;
+    if (scanBlock(initialBlock, &call, mask)) {
+      outFrame = frame;
+      return sawStore;
+    }
+    if (predecessors(initialBlock).empty()) {
+      return false;
+    }
+    llvm::SmallVector<std::pair<llvm::BasicBlock *, uint64_t>, 32> worklist;
+    std::set<std::pair<llvm::BasicBlock *, uint64_t>> visited;
+    for (llvm::BasicBlock *predecessor : predecessors(initialBlock)) {
+      worklist.push_back({predecessor, mask});
+    }
+    unsigned budget = 512;
+    while (!worklist.empty()) {
+      if (budget == 0) {
+        return false;
+      }
+      --budget;
+      auto [block, stateMask] = worklist.pop_back_val();
+      if (block == nullptr || !visited.insert({block, stateMask}).second) {
+        continue;
+      }
+      uint64_t currentMask = stateMask;
+      if (scanBlock(block, nullptr, currentMask)) {
+        continue;
+      }
+      if (predecessors(block).empty()) {
+        return false;
+      }
+      for (llvm::BasicBlock *predecessor : predecessors(block)) {
+        worklist.push_back({predecessor, currentMask});
+      }
+    }
+    if (!sawStore) {
+      return false;
+    }
+    outFrame = frame;
+    return true;
+  }
+
   bool stackValueFitsSlot(llvm::Value *value,
                           const NativeSignatureSlot &slot) {
     llvm::Type *target = slotType(slot);
@@ -2227,8 +2546,14 @@ private:
     int64_t frameOffset = 0;
     uint64_t size = 0;
     llvm::StoreInst *store = stackStoreForSlot(call, slot, frameOffset, size);
-    return store != nullptr &&
-           stackValueFitsSlot(store->getValueOperand(), slot);
+    if (store != nullptr) {
+      return stackValueFitsSlot(store->getValueOperand(), slot);
+    }
+    // 单支配 store 快速路径失败（多前驱不同值 / 多 store 拼装）时，只要
+    // 调用点之前的每条路径都完整覆盖了槽字节，就可以从帧里 load 当前值。
+    llvm::AllocaInst *frame = nullptr;
+    return size != 0 &&
+           canLoadStackSlotFromFrameBefore(call, frameOffset, size, frame);
   }
 
   llvm::Value *buildStackArgForSlot(llvm::IRBuilder<> &builder,
@@ -2237,11 +2562,30 @@ private:
     int64_t frameOffset = 0;
     uint64_t size = 0;
     llvm::StoreInst *store = stackStoreForSlot(call, slot, frameOffset, size);
-    if (store == nullptr) {
+    if (store != nullptr) {
+      return coerceStackValue(builder, store->getValueOperand(),
+                              slotType(slot), "stack.arg.cast");
+    }
+    llvm::AllocaInst *frame = nullptr;
+    if (size == 0 ||
+        !canLoadStackSlotFromFrameBefore(call, frameOffset, size, frame)) {
       return nullptr;
     }
-    return coerceStackValue(builder, store->getValueOperand(), slotType(slot),
-                            "stack.arg.cast");
+    llvm::Type *target = slotType(slot);
+    if (target == nullptr || !target->isSized() ||
+        Module.getDataLayout().getTypeStoreSize(target).getFixedValue() !=
+            size) {
+      return nullptr;
+    }
+    // 多写收敛后栈槽的内容就是调用瞬间的真实内存值：直接按槽类型从帧里
+    // load。用 align 1，避免把原 store 的对齐假设强加到合成地址上。
+    llvm::Value *pointer = builder.CreateInBoundsGEP(
+        llvm::Type::getInt8Ty(Module.getContext()), frame,
+        llvm::ConstantInt::get(llvm::Type::getInt64Ty(Module.getContext()),
+                               frameOffset),
+        "stack.arg.frame.ptr");
+    return builder.CreateAlignedLoad(target, pointer, llvm::Align(1),
+                                     "stack.arg.frame");
   }
 
   llvm::Value *buildArgForSlot(llvm::IRBuilder<> &builder,
@@ -3174,6 +3518,20 @@ private:
               slotName + ".local.ptr");
         }
         access.Inst->setOperand(access.IsStore ? 1 : 0, pointer);
+        // 合并后的宽形参 alloca 只在类型 ABI 对齐上有保证；非零相对偏移
+        // 不一定满足原访问的对齐要求，保守降到 align 1（绝不抬高）。
+        if (relative != 0) {
+          if (auto *load = llvm::dyn_cast<llvm::LoadInst>(access.Inst)) {
+            if (relative % load->getAlign().value() != 0) {
+              load->setAlignment(llvm::Align(1));
+            }
+          } else if (auto *store =
+                         llvm::dyn_cast<llvm::StoreInst>(access.Inst)) {
+            if (relative % store->getAlign().value() != 0) {
+              store->setAlignment(llvm::Align(1));
+            }
+          }
+        }
       }
     }
   }
@@ -3400,7 +3758,7 @@ private:
     }
     // 调用点栈实参已经全部读入实参列表，现在才允许清死保存。
     const std::map<std::string, std::set<std::string>> preservedCalleeSaved =
-        collectPreservedCalleeSavedRegisters(Abi, Demand);
+        collectPreservedCalleeSavedRegisters(Abi, Demand, Options.Sound);
     runInterfaceSimplification(Module);
     eraseDeadNativeFrameSaves(Module, Units, preservedCalleeSaved);
     runInterfaceSimplification(Module);

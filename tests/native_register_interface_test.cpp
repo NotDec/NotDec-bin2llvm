@@ -3560,6 +3560,437 @@ bool testExternalFixedArgumentFromPriorCallRdx() {
                    "module failed verifier after external fixed argument test");
 }
 
+// Phase 2 的 EntryObserved 必须跟着重建后的 Function 对象走：重建前缓存的
+// Function* 键已经失配，buildEntryValue 要按函数名回退。只观察低 32 位的
+// 64 位入口值不能再为死位 [32:64) 生成 gap 的 partial_read（即使它后面会被
+// InstCombine 消掉，FallbackRegisterReads 也已记录这次失败）。
+bool testEntryObservedLowBitsAfterFunctionRebuild() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-entry-observed-rebuild", context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAbiWithInputs(module, {"RCX"});
+  auto *i32Type = llvm::Type::getInt32Ty(context);
+  llvm::GlobalVariable *rcx = createRegisterGlobal(module, "RCX");
+  auto *sink = new llvm::GlobalVariable(
+      module, i32Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "entry_observed_sink");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *function = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "entry_observed_user",
+      module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Value *wide = loadRegister(builder, rcx, "RCX", "entry.wide");
+  llvm::Value *low = builder.CreateTrunc(wide, i32Type, "entry.low");
+  builder.CreateStore(low, sink);
+  builder.CreateRetVoid();
+
+  (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  notdec::bin2llvm::NativeRegisterDemandSummary demand =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+  bool observedLow32 = false;
+  for (const auto &functionFacts : demand.Functions) {
+    if (functionFacts.FunctionName != "entry_observed_user") {
+      continue;
+    }
+    auto regIt = functionFacts.Registers.find("RCX");
+    if (regIt != functionFacts.Registers.end()) {
+      observedLow32 =
+          regIt->second.EntryObserved == llvm::APInt(64, 0xFFFFFFFFULL);
+    }
+  }
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  function = module.getFunction("entry_observed_user");
+  bool ok = expect(function != nullptr,
+                   "entry-observed rebuild function is missing");
+  ok &= expect(observedLow32,
+               "Phase 2 did not narrow RCX EntryObserved to the low 32 bits");
+  ok &= expect(summary.RemainingBoundaryNodes == 0,
+               "entry-observed rebuild left boundary nodes");
+  if (function == nullptr) {
+    return false;
+  }
+  ok &= expect(countPartialReadCalls(*function, rcx, 32, 32) == 0,
+               "dead high RCX bits still produced a [32:32] gap read");
+  ok &= expect(!hasPartialReadCall(*function),
+               "entry-observed rebuild left a partial register read");
+  ok &= expect(!hasRegisterLoad(*function, "RCX"),
+               "entry-observed rebuild left a raw RCX load");
+  ok &= expect(summary.FallbackRegisterReads == 0,
+               "entry-observed rebuild generated a fallback register read");
+  return ok && verifyOk(module,
+                        "module failed verifier after entry-observed rebuild");
+}
+
+// 多前驱分支各自写不同实参值：单支配 store 快速路径必须返回 nullptr，
+// 但调用点前的每条路径都完整覆盖了槽字节，允许从帧里 load 当前值。
+// 两条相邻 i64 store 拼 i128、以及 [24,40) 内部的 i64 子字段读必须合并进
+// 外层 i128 栈形参，并由 lshr + trunc 提取。
+bool testMultiWriteAndOverlappingStackArgsRecovered() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-multi-write-stack-args", context);
+  module.setDataLayout("e-p:64:64");
+  attachX64StackTestAbi(module);
+  auto *i8Type = llvm::Type::getInt8Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *i128Type = llvm::Type::getInt128Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  (void)createRegisterGlobal(module, "RAX");
+  auto *branchSink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "multi_write_branch_sink");
+  auto *wideSinkA = new llvm::GlobalVariable(
+      module, i128Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "multi_write_wide_sink_a");
+  auto *wideSinkB = new llvm::GlobalVariable(
+      module, i128Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "multi_write_wide_sink_b");
+  auto *narrowSink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "multi_write_narrow_sink");
+  llvm::FunctionCallee keep = module.getOrInsertFunction(
+      "notdec.register.native_frame.keep",
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {ptrType}, false));
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+
+  auto addStackLoad = [&](llvm::IRBuilder<> &builder, llvm::Function *owner,
+                          uint64_t offset, llvm::Type *type,
+                          llvm::StringRef name) {
+    (void)owner;
+    llvm::Value *sp = loadRegister(builder, rsp, "RSP", "RSP.entry");
+    llvm::Value *address = builder.CreateAdd(
+        sp, llvm::ConstantInt::get(i64Type, offset), "stack.arg.address");
+    llvm::Value *pointer = builder.CreateIntToPtr(address, ptrType);
+    return builder.CreateLoad(type, pointer, name);
+  };
+
+  llvm::Function *branchCallee = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "multi_write_branch_callee",
+      module);
+  {
+    llvm::IRBuilder<> cb(
+        llvm::BasicBlock::Create(context, "entry", branchCallee));
+    llvm::Value *argument =
+        addStackLoad(cb, branchCallee, 8, i64Type, "stack.arg.branch");
+    cb.CreateStore(argument, branchSink);
+    cb.CreateRetVoid();
+  }
+
+  llvm::Function *branchCaller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "multi_write_branch_caller",
+      module);
+  llvm::BasicBlock *branchEntry =
+      llvm::BasicBlock::Create(context, "entry", branchCaller);
+  llvm::BasicBlock *branchLeft =
+      llvm::BasicBlock::Create(context, "left", branchCaller);
+  llvm::BasicBlock *branchRight =
+      llvm::BasicBlock::Create(context, "right", branchCaller);
+  llvm::BasicBlock *branchMerge =
+      llvm::BasicBlock::Create(context, "merge", branchCaller);
+  {
+    llvm::IRBuilder<> cb(branchEntry);
+    llvm::AllocaInst *frame = cb.CreateAlloca(
+        llvm::ArrayType::get(i8Type, 64), nullptr, "notdec_stack.native");
+    cb.CreateCall(keep, {frame});
+    llvm::Value *sp = loadRegister(cb, rsp, "RSP", "RSP.entry");
+    llvm::Value *adjusted = cb.CreateSub(
+        sp, llvm::ConstantInt::get(i64Type, 56), "RSP.adjust");
+    storeRegister(cb, rsp, adjusted, "RSP");
+    llvm::Value *conditionValue =
+        loadRegister(cb, rdi, "RDI", "branch.condition");
+    cb.CreateCondBr(
+        cb.CreateICmpNE(conditionValue, llvm::ConstantInt::get(i64Type, 0),
+                        "branch.take"),
+        branchLeft, branchRight);
+
+    llvm::IRBuilder<> lb(branchLeft);
+    llvm::Value *leftSlot = lb.CreateInBoundsGEP(
+        i8Type, frame, llvm::ConstantInt::get(i64Type, 8), "branch.left.slot");
+    lb.CreateStore(llvm::ConstantInt::get(i64Type, 0x1111), leftSlot);
+    lb.CreateBr(branchMerge);
+
+    llvm::IRBuilder<> rb(branchRight);
+    llvm::Value *rightSlot = rb.CreateInBoundsGEP(
+        i8Type, frame, llvm::ConstantInt::get(i64Type, 8), "branch.right.slot");
+    rb.CreateStore(llvm::ConstantInt::get(i64Type, 0x2222), rightSlot);
+    rb.CreateBr(branchMerge);
+
+    llvm::IRBuilder<> mb(branchMerge);
+    mb.CreateCall(branchCallee);
+    mb.CreateRetVoid();
+  }
+
+  llvm::Function *pairCallee = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "multi_write_pair_callee",
+      module);
+  {
+    llvm::IRBuilder<> cb(
+        llvm::BasicBlock::Create(context, "entry", pairCallee));
+    llvm::Value *wideA =
+        addStackLoad(cb, pairCallee, 8, i128Type, "stack.arg.wide.a");
+    cb.CreateStore(wideA, wideSinkA);
+    llvm::Value *wideB =
+        addStackLoad(cb, pairCallee, 24, i128Type, "stack.arg.wide.b");
+    cb.CreateStore(wideB, wideSinkB);
+    llvm::Value *narrow =
+        addStackLoad(cb, pairCallee, 32, i64Type, "stack.arg.narrow");
+    cb.CreateStore(narrow, narrowSink);
+    cb.CreateRetVoid();
+  }
+
+  llvm::Function *pairCaller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "multi_write_pair_caller",
+      module);
+  {
+    llvm::IRBuilder<> cb(
+        llvm::BasicBlock::Create(context, "entry", pairCaller));
+    llvm::AllocaInst *frame = cb.CreateAlloca(
+        llvm::ArrayType::get(i8Type, 64), nullptr, "notdec_stack.native");
+    cb.CreateCall(keep, {frame});
+    llvm::Value *sp = loadRegister(cb, rsp, "RSP", "RSP.entry");
+    llvm::Value *adjusted = cb.CreateSub(
+        sp, llvm::ConstantInt::get(i64Type, 64), "RSP.adjust");
+    storeRegister(cb, rsp, adjusted, "RSP");
+    for (unsigned index = 0; index < 5; ++index) {
+      llvm::Value *slot = cb.CreateInBoundsGEP(
+          i8Type, frame, llvm::ConstantInt::get(i64Type, index * 8),
+          "pair.slot." + llvm::Twine(index));
+      cb.CreateStore(
+          llvm::ConstantInt::get(i64Type, 0x10 + index * 0x10), slot);
+    }
+    cb.CreateCall(pairCallee);
+    cb.CreateRetVoid();
+  }
+
+  (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  bool ok = expect(summary.RemainingBoundaryNodes == 0,
+                   "multi-write stack argument test left boundary nodes");
+  ok &= expect(summary.MissingArgs == 0,
+               "multi-write stack argument test filled a missing argument");
+  branchCallee = module.getFunction("multi_write_branch_callee");
+  branchCaller = module.getFunction("multi_write_branch_caller");
+  pairCallee = module.getFunction("multi_write_pair_callee");
+  pairCaller = module.getFunction("multi_write_pair_caller");
+  ok &= expect(branchCallee != nullptr && branchCaller != nullptr &&
+                   pairCallee != nullptr && pairCaller != nullptr,
+               "multi-write stack argument functions are missing");
+  if (branchCallee != nullptr) {
+    ok &= expect(branchCallee->arg_size() == 1,
+                 "multi-predecessor stack write did not recover one argument");
+    if (branchCallee->arg_size() == 1) {
+      ok &= expect(branchCallee->getArg(0)->getType()->isIntegerTy(64),
+                   "multi-predecessor stack argument is not i64");
+    }
+  }
+  if (pairCallee != nullptr) {
+    ok &= expect(pairCallee->arg_size() == 2,
+                 "adjacent stores / overlapping subfields did not merge into "
+                 "two wide stack arguments");
+    if (pairCallee->arg_size() == 2) {
+      ok &= expect(pairCallee->getArg(0)->getType()->isIntegerTy(128) &&
+                       pairCallee->getArg(1)->getType()->isIntegerTy(128),
+                   "merged stack arguments are not i128 slots");
+      const llvm::StoreInst *wideA = findStoreToGlobal(*pairCallee, wideSinkA);
+      const llvm::StoreInst *wideB = findStoreToGlobal(*pairCallee, wideSinkB);
+      ok &= expect(wideA != nullptr &&
+                       wideA->getValueOperand() == pairCallee->getArg(0),
+                   "first wide stack read did not use the merged argument");
+      ok &= expect(wideB != nullptr &&
+                       wideB->getValueOperand() == pairCallee->getArg(1),
+                   "second wide stack read did not use the merged argument");
+      const llvm::StoreInst *narrow =
+          findStoreToGlobal(*pairCallee, narrowSink);
+      auto *trunc =
+          narrow == nullptr
+              ? nullptr
+              : llvm::dyn_cast<llvm::TruncInst>(narrow->getValueOperand());
+      auto *shift =
+          trunc == nullptr
+              ? nullptr
+              : llvm::dyn_cast<llvm::BinaryOperator>(trunc->getOperand(0));
+      ok &= expect(trunc != nullptr && shift != nullptr &&
+                       shift->getOpcode() == llvm::Instruction::LShr &&
+                       shift->getOperand(0) == pairCallee->getArg(1),
+                   "contained i64 subfield was not extracted from the wide "
+                   "stack argument");
+    }
+  }
+  ok &= expect(countLoadsOfGlobal(module, rsp) == 0,
+               "multi-write stack argument test kept a %RSP.entry load");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after multi-write stack args test");
+}
+
+// Phase 3 的 callee-saved 死保存链：load 只能看它之前的到达写，不能被
+// 尾合块（load 之后）对同槽的局部变量复用写污染；保存值可以是
+// ZExt/Trunc/Or/Shl/LShr 的位拆分重组。这里同时保留一条普通常量 store，
+// 确认清理只删已证保留的保存链。
+bool testReachingSaveSkipsLaterSlotReuseAndRebuildsBits() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-reaching-frame-save", context);
+  attachTestAbi(module);
+  auto *i8Type = llvm::Type::getInt8Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  llvm::GlobalVariable *rbx = createRegisterGlobal(module, "RBX");
+  llvm::Function *escapeSink = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {i64Type}, false),
+      llvm::GlobalValue::ExternalLinkage, "reaching_frame_escape", module);
+  llvm::FunctionCallee keep = module.getOrInsertFunction(
+      "notdec.register.native_frame.keep",
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {ptrType}, false));
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *function = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "reaching_frame_save",
+      module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::BasicBlock *tail =
+      llvm::BasicBlock::Create(context, "tail", function);
+  llvm::IRBuilder<> builder(entry);
+  llvm::AllocaInst *frame = builder.CreateAlloca(
+      llvm::ArrayType::get(i8Type, 128), nullptr, "notdec_stack.native");
+  builder.CreateCall(keep, {frame});
+  llvm::Value *lowSlot = builder.CreateInBoundsGEP(
+      i8Type, frame, llvm::ConstantInt::get(i64Type, 16), "low.slot");
+  builder.CreateStore(llvm::ConstantInt::get(i64Type, 0x1234), lowSlot);
+  llvm::Value *rbxEntry = loadRegister(builder, rbx, "RBX", "entry.rbx");
+  llvm::Value *savedSlot = builder.CreateInBoundsGEP(
+      i8Type, frame, llvm::ConstantInt::get(i64Type, 80), "saved.slot");
+  builder.CreateStore(rbxEntry, savedSlot);
+  llvm::Value *rebuiltSlot = builder.CreateInBoundsGEP(
+      i8Type, frame, llvm::ConstantInt::get(i64Type, 88), "rebuilt.slot");
+  // 第二条多跳保存链：直接把 RBX 再存到另一个安全槽，Phase 3 必须和
+  // 第一条链一起清掉。
+  builder.CreateStore(rbxEntry, rebuiltSlot);
+  builder.CreateBr(tail);
+
+  builder.SetInsertPoint(tail);
+  llvm::Value *reloaded = builder.CreateLoad(i64Type, savedSlot, "saved.reload");
+  llvm::Value *resavedSlot = builder.CreateInBoundsGEP(
+      i8Type, frame, llvm::ConstantInt::get(i64Type, 96), "resaved.slot");
+  builder.CreateStore(reloaded, resavedSlot);
+  // 弹栈之后同一槽被复用作普通局部变量：它发生在 reload 之后，不能成为
+  // reload 的到达写。
+  builder.CreateStore(llvm::ConstantInt::get(i64Type, 0x5678), savedSlot);
+  llvm::Value *lowAddress =
+      builder.CreatePtrToInt(lowSlot, i64Type, "low.address");
+  builder.CreateCall(escapeSink, {lowAddress});
+  builder.CreateRetVoid();
+
+  // 32 位位拆分重组的保存链（ZExt/Trunc/Or/Shl/LShr）：未逃逸帧上两条
+  // 保存 store 都没有读者，整条链（含入口读）必须被删干净。
+  llvm::Function *bitFunction = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "bit_rebuilt_frame_save",
+      module);
+  llvm::BasicBlock *bitEntry =
+      llvm::BasicBlock::Create(context, "entry", bitFunction);
+  llvm::IRBuilder<> bb(bitEntry);
+  llvm::AllocaInst *bitFrame = bb.CreateAlloca(
+      llvm::ArrayType::get(i8Type, 128), nullptr, "notdec_stack.native");
+  bb.CreateCall(keep, {bitFrame});
+  llvm::Value *bitSavedSlot = bb.CreateInBoundsGEP(
+      i8Type, bitFrame, llvm::ConstantInt::get(i64Type, 80), "bit.saved.slot");
+  bb.CreateStore(loadRegister(bb, rbx, "RBX", "bit.entry.rbx"),
+                 bitSavedSlot);
+  llvm::Value *bitReload =
+      bb.CreateLoad(i64Type, bitSavedSlot, "bit.saved.reload");
+  llvm::Value *bitPart1 = bb.CreateShl(
+      bitReload, llvm::ConstantInt::get(i64Type, 8), "bit.part.shl");
+  llvm::Value *bitPart2 = bb.CreateLShr(
+      bitReload, llvm::ConstantInt::get(i64Type, 48), "bit.part.lshr");
+  llvm::Value *bitRebuilt = bb.CreateOr(bitPart1, bitPart2, "bit.rebuilt");
+  llvm::Value *bitRebuiltSlot = bb.CreateInBoundsGEP(
+      i8Type, bitFrame, llvm::ConstantInt::get(i64Type, 88),
+      "bit.rebuilt.slot");
+  bb.CreateStore(bitRebuilt, bitRebuiltSlot);
+  bb.CreateRetVoid();
+
+  (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  (void)notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  function = module.getFunction("reaching_frame_save");
+  bool ok = expect(function != nullptr, "reaching frame save function is missing");
+  ok &= expect(summary.RemainingBoundaryNodes == 0,
+               "reaching frame save test left boundary nodes");
+  if (function == nullptr) {
+    return false;
+  }
+  ok &= expect(!hasRegisterLoad(*function, "RBX"),
+               "reaching save chain kept an RBX entry read");
+  ok &= expect(!hasRegisterStore(*function, "RBX"),
+               "reaching save chain kept an RBX register write");
+  bool lowStoreFound = false;
+  bool reuseStoreFound = false;
+  bool resavedStoreFound = false;
+  unsigned remainingStores = 0;
+  for (const llvm::Instruction &inst : llvm::instructions(*function)) {
+    const auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst);
+    if (store == nullptr) {
+      continue;
+    }
+    ++remainingStores;
+    const auto *value =
+        llvm::dyn_cast<llvm::ConstantInt>(store->getValueOperand());
+    if (value == nullptr) {
+      resavedStoreFound = true;
+      continue;
+    }
+    lowStoreFound |= value->getZExtValue() == 0x1234;
+    reuseStoreFound |= value->getZExtValue() == 0x5678;
+  }
+  ok &= expect(lowStoreFound,
+               "ordinary store in the escaped low frame buffer was deleted");
+  ok &= expect(reuseStoreFound,
+               "later local reuse store on the old save slot was deleted");
+  ok &= expect(!resavedStoreFound,
+               "dead multi-hop re-save survived the reaching-write cleanup");
+  ok &= expect(remainingStores == 2,
+               "dead multi-hop frame save stores were not fully erased");
+
+  bitFunction = module.getFunction("bit_rebuilt_frame_save");
+  ok &= expect(bitFunction != nullptr,
+               "bit-reassembled frame save function is missing");
+  if (bitFunction != nullptr) {
+    ok &= expect(!hasRegisterLoad(*bitFunction, "RBX"),
+                 "bit-reassembled save chain kept an RBX entry read");
+    ok &= expect(!hasRegisterStore(*bitFunction, "RBX"),
+                 "bit-reassembled save chain kept an RBX register write");
+    unsigned remainingStores = 0;
+    for (const llvm::Instruction &inst : llvm::instructions(*bitFunction)) {
+      remainingStores += llvm::isa<llvm::StoreInst>(inst) ? 1 : 0;
+    }
+    ok &= expect(remainingStores == 0,
+                 "bit-reassembled save chain left frame stores behind");
+  }
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after reaching frame save test");
+}
+
 } // namespace
 
 int main() {
@@ -3594,6 +4025,9 @@ int main() {
   ok &= testStdlibRbTreeInsertAndRebalanceIsVoid();
   ok &= testExternalFixedArgumentFromPriorCallRdx();
   ok &= testCallsiteSpOffsetPreservesNonZeroFrameStackArg();
+  ok &= testEntryObservedLowBitsAfterFunctionRebuild();
+  ok &= testMultiWriteAndOverlappingStackArgsRecovered();
+  ok &= testReachingSaveSkipsLaterSlotReuseAndRebuildsBits();
   ok &= testOverlappingStackParamLoadsMergeToWidestSlot();
   ok &= testMutatedIncomingStackParamRewritesLoadsAndStoresToLocalAlloca();
   ok &= testUserExternalPrototypeNoreturnAndVoid();

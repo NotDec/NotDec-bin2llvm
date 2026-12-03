@@ -521,6 +521,99 @@ bool testCanonicalizeRegisterPointerSelectLoad() {
                         "module failed verifier after select pointer load test");
 }
 
+// 间接调用的输入通道即使值来自上一次调用（phi 汇合后被判成 clobber
+// derived），只要调用点带 !notdec.indirect_inputs 声音槽，就不能被
+// pruneClobberDerivedCallEvidence 误删；否则 Phase 3 会丢掉真实实参。
+bool testIndirectInputEvidenceSurvivesClobberPrune() {
+  llvm::LLVMContext context;
+  llvm::Module module("local-ssa-indirect-input-prune", context);
+  attachTestAbiWithInputs(module, {"RDI", "RSI", "RDX"});
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rdx = createRegisterGlobal(module, "RDX");
+  auto *targetSlot = new llvm::GlobalVariable(
+      module, ptrType, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "indirect_input_target");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *first = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "indirect_input_first",
+      module);
+  llvm::Function *function = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "indirect_input_user",
+      module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::BasicBlock *left =
+      llvm::BasicBlock::Create(context, "left", function);
+  llvm::BasicBlock *right =
+      llvm::BasicBlock::Create(context, "right", function);
+  llvm::BasicBlock *merge =
+      llvm::BasicBlock::Create(context, "merge", function);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Value *conditionValue =
+      loadRegister(builder, rdi, "RDI", "prune.condition");
+  builder.CreateCondBr(
+      builder.CreateICmpNE(conditionValue, llvm::ConstantInt::get(i64Type, 0),
+                           "prune.take"),
+      left, right);
+
+  builder.SetInsertPoint(left);
+  builder.CreateCall(first);
+  builder.CreateBr(merge);
+
+  builder.SetInsertPoint(right);
+  storeRegister(builder, rdx, llvm::ConstantInt::get(i64Type, 7), "RDX");
+  builder.CreateBr(merge);
+
+  builder.SetInsertPoint(merge);
+  llvm::Value *target = builder.CreateLoad(ptrType, targetSlot, "target.fp");
+  llvm::CallInst *indirectCall = builder.CreateCall(voidType, target);
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeCallsiteHint hint;
+  hint.Caller = "indirect_input_user";
+  hint.Block = "merge";
+  hint.Occurrence = 0;
+  hint.Indirect = true;
+  hint.Params =
+      std::vector<notdec::bin2llvm::NativeRegisterSlotSpec>{{"RDX", 64}};
+  notdec::bin2llvm::NativeLocalRegisterSSAOptions options;
+  options.CallsiteHints.push_back(hint);
+  (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module, options);
+
+  function = module.getFunction("indirect_input_user");
+  bool ok = expect(function != nullptr, "indirect input user is missing");
+  if (function == nullptr) {
+    return false;
+  }
+  bool sawCallIn = false;
+  bool sawMetadata = false;
+  for (llvm::Instruction &inst : llvm::instructions(*function)) {
+    auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+    if (call == nullptr) {
+      continue;
+    }
+    if (call == indirectCall) {
+      sawMetadata = call->getMetadata("notdec.indirect_inputs") != nullptr;
+    }
+    std::optional<notdec::bin2llvm::NativeRegisterBoundaryInfo> info =
+        notdec::bin2llvm::parseNativeRegisterBoundary(*call);
+    if (info &&
+        info->Kind == notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn &&
+        info->Global == rdx) {
+      sawCallIn = true;
+    }
+  }
+  ok &= expect(sawMetadata,
+               "indirect call did not keep its !notdec.indirect_inputs slots");
+  ok &= expect(sawCallIn,
+               "indirect input call_in evidence was pruned as clobber-derived");
+  return ok &&
+         verifyOk(module, "module failed verifier after indirect prune test");
+}
+
 } // namespace
 
 int main() {
@@ -529,6 +622,7 @@ int main() {
   ok &= testLocalStandardBitOps();
   ok &= testLocalWriteKeepsOtherRangeCallChain();
   ok &= testLocalCallInEvidence();
+  ok &= testIndirectInputEvidenceSurvivesClobberPrune();
   ok &= testIgnoredStackPointerKeepsPlainLoad();
   ok &= testCanonicalizeRegisterPointerSelectLoad();
   return ok ? 0 : 1;

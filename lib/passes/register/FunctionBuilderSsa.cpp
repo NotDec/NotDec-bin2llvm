@@ -1116,6 +1116,48 @@ bool isLocallyDefinedValue(llvm::Value *value) {
   llvm::SmallPtrSet<llvm::Value *, 32> seen;
   return isLocallyDefinedValue(value, seen);
 }
+
+// 间接调用的输入通道：Phase 1 已把推断出的逐调用点输入槽写进
+// !notdec.indirect_inputs（格式见 RegisterExternalShapes.cpp 的
+// attachNativeIndirectInputMetadata：单个 MDString "inputs=R,RDX,,0,0,0,0,64,0;..."）。
+// 这些槽是调用点真实写过的实参，即使值来自上一次调用也必须保留。
+bool isIndirectArgumentChannel(
+    const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
+    llvm::CallBase *owner, llvm::GlobalVariable *global) {
+  if (owner == nullptr || global == nullptr ||
+      owner->getCalledFunction() != nullptr) {
+    return false;
+  }
+  llvm::MDNode *node = owner->getMetadata("notdec.indirect_inputs");
+  if (node == nullptr) {
+    return false;
+  }
+  auto unitIt = units.find(global);
+  if (unitIt == units.end() || unitIt->second.Name.empty()) {
+    return false;
+  }
+  llvm::StringRef wanted = unitIt->second.Name;
+  for (const llvm::MDOperand &operand : node->operands()) {
+    auto *text = llvm::dyn_cast_or_null<llvm::MDString>(operand.get());
+    if (text == nullptr) {
+      continue;
+    }
+    llvm::StringRef value = text->getString();
+    if (!value.consume_front("inputs=")) {
+      continue;
+    }
+    llvm::SmallVector<llvm::StringRef, 16> entries;
+    value.split(entries, ';');
+    for (llvm::StringRef entry : entries) {
+      llvm::SmallVector<llvm::StringRef, 10> fields;
+      entry.split(fields, ',');
+      if (fields.size() >= 2 && fields[0] == "R" && fields[1] == wanted) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
 } // namespace
 
 void FunctionBuilder::assignLocalCallsiteIds() {
@@ -1649,10 +1691,11 @@ void FunctionBuilder::pruneClobberDerivedCallEvidence() {
       if (!info || info->Kind != NativeRegisterBoundaryKind::CallIn) {
         continue;
       }
+      llvm::CallBase *owner = evidenceCallsiteOwner(*call);
       if (!isInternalArgumentChannel(*call) &&
-          !isExternalFixedArgumentChannel(
-              evidenceCallsiteOwner(*call), info->Global, info->BitOffset,
-              info->BitWidth) &&
+          !isExternalFixedArgumentChannel(owner, info->Global,
+                                          info->BitOffset, info->BitWidth) &&
+          !isIndirectArgumentChannel(Units, owner, info->Global) &&
           isCallClobberDerived(info->Value, info->Global)) {
         toErase.push_back(call);
       }

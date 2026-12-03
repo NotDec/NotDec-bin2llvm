@@ -510,8 +510,49 @@ void appendInternalStackParams(
       found->second = *slot;
     }
   }
+  // 同偏移合并之后，再处理"包含式重叠"：callee 对同一段栈对象既读宽
+  // i128，又读子字段 i64/i32（甚至后者的偏移比宽槽更靠后）。这些子槽完全
+  // 落在更宽整型槽的区间内，必须折叠进外层槽，由 rewriteStackParamLoads
+  // 按相对位偏移提取；否则会生成 stack+8.arg / stack+32.arg 两个重叠形参，
+  // 调用点无法同时绑定。
+  std::vector<NativeSignatureSlot> ordered;
+  ordered.reserve(stackSlots.size());
   for (const auto &[offset, slot] : stackSlots) {
     (void)offset;
+    ordered.push_back(slot);
+  }
+  std::sort(ordered.begin(), ordered.end(),
+            [](const NativeSignatureSlot &lhs,
+               const NativeSignatureSlot &rhs) {
+              if (lhs.StackOffset != rhs.StackOffset) {
+                return lhs.StackOffset < rhs.StackOffset;
+              }
+              return lhs.StackSize > rhs.StackSize;
+            });
+  std::vector<NativeSignatureSlot> retained;
+  retained.reserve(ordered.size());
+  for (const NativeSignatureSlot &slot : ordered) {
+    bool contained = false;
+    const bool integerSlot = slot.LlvmType != nullptr &&
+                             slot.LlvmType->isIntegerTy();
+    if (integerSlot) {
+      for (const NativeSignatureSlot &outer : retained) {
+        if (outer.LlvmType == nullptr || !outer.LlvmType->isIntegerTy()) {
+          continue;
+        }
+        if (outer.StackOffset <= slot.StackOffset &&
+            slot.StackOffset + slot.StackSize <=
+                outer.StackOffset + outer.StackSize) {
+          contained = true;
+          break;
+        }
+      }
+    }
+    if (!contained) {
+      retained.push_back(slot);
+    }
+  }
+  for (const NativeSignatureSlot &slot : retained) {
     shape.Params.push_back(slot);
   }
 }
