@@ -1,6 +1,7 @@
 #include "notdec-bin2llvm/passes/vararg/NativeVarArgRewrite.h"
 
 #include "notdec-bin2llvm/intrinsics/NativeRegisterPartialRead.h"
+#include "notdec-bin2llvm/passes/stack/NativeStackAddress.h"
 
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
@@ -169,6 +170,10 @@ struct VaListWindow {
   // llvm.va_start，否则中间那次重新初始化会被删掉（就是"半改写"）。
   std::vector<llvm::Instruction *> GpStores;
   std::vector<llvm::Instruction *> FieldStores;
+  // 纯整型 SysV 序言（GCC 省略 XMM 保存区与 fp_offset）走精确三元组匹配：
+  // FieldStores 就是 (gp_offset, overflow_arg_area, reg_save_area) 这 3 条
+  // store，不再按块+槽范围扫描；改写时只删这三条，避免误删 va_arg 的推进写。
+  bool IntegerOnly = false;
 };
 
 struct FunctionPlan {
@@ -180,6 +185,176 @@ struct FunctionPlan {
   std::vector<VaListWindow> VaListWindows;
   std::vector<llvm::Instruction *> AlTestInstructions;
 };
+
+// reg_save_area 的 i64 值必须是 ptrtoint(frame + SaveAreaOffset)，允许经过
+// 同块一次临时寄存器 store/load 中转（lift 里常见 store @RAX; load @RAX）。
+// 只要同块同指针出现第二个候选 store 就保守放弃，不做内存数据流推断。
+bool matchesFrameAddressInteger(llvm::Value *value, llvm::BasicBlock *block,
+                                llvm::AllocaInst *frame, uint64_t offset) {
+  value = stripValueCasts(value);
+  if (auto *load = llvm::dyn_cast<llvm::LoadInst>(value)) {
+    if (!isRegisterGlobal(load->getPointerOperand())) {
+      return false;
+    }
+    llvm::Value *pointer = load->getPointerOperand()->stripPointerCasts();
+    llvm::StoreInst *uniqueStore = nullptr;
+    for (llvm::Instruction &inst : *block) {
+      auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst);
+      if (store == nullptr ||
+          store->getPointerOperand()->stripPointerCasts() != pointer ||
+          !store->comesBefore(load)) {
+        continue;
+      }
+      if (uniqueStore != nullptr) {
+        return false;
+      }
+      uniqueStore = store;
+    }
+    if (uniqueStore == nullptr) {
+      return false;
+    }
+    value = stripValueCasts(uniqueStore->getValueOperand());
+  }
+  std::optional<std::pair<llvm::AllocaInst *, uint64_t>> slot = frameSlot(value);
+  return slot.has_value() && slot->first == frame && slot->second == offset;
+}
+
+// 纯整型 SysV va_start 序言（GCC 在 cfun->va_list_fpr_size == 0 时省略
+// XMM 保存区、AL 守卫和死的 fp_offset=48 写）的精确三元组匹配：
+//   gp_offset          = store i32 8*k    到 frame + vaOff
+//   overflow_arg_area  = store i64 EntrySP+8 到 frame + vaOff + 8
+//   reg_save_area      = store i64 ptrtoint(frame + SaveAreaOffset)
+//                                       到 frame + vaOff + 16
+// 同一基本块、同一 24 字节槽内必须恰好只有这 3 条 store，且 GP 保存槽连续覆盖
+// [k..5]。任何一项不完整都整体放弃（返回 false），绝不半匹配。
+bool matchIntegerOnlyPrologue(llvm::Function &function, FunctionPlan &plan,
+                              const std::vector<I32Store> &i32Stores,
+                              uint64_t &fixedGp,
+                              std::vector<VaListWindow> &windows) {
+  if (plan.Frame == nullptr || plan.GpSaves.size() < 2) {
+    return false;
+  }
+  const int firstIdx = plan.GpSaves.front().Index;
+  if (firstIdx < 0 || plan.GpSaves.back().Index != 5) {
+    return false;
+  }
+  for (size_t index = 0; index < plan.GpSaves.size(); ++index) {
+    if (plan.GpSaves[index].Index != firstIdx + static_cast<int>(index)) {
+      return false;
+    }
+  }
+  const uint64_t gpOffsetValue = static_cast<uint64_t>(8 * firstIdx);
+  llvm::Module *module = function.getParent();
+  if (module == nullptr) {
+    return false;
+  }
+  llvm::GlobalVariable *stackPointer =
+      findNativeStackPointerGlobal(*module, "RSP");
+  if (stackPointer == nullptr) {
+    return false;
+  }
+
+  // NativeStackAddressAnalysis 只在结构上找到候选三元组后才构建：它把
+  // add(load @RSP, 8) 以及 stack-frame-rewrite 之后的 add(RSP_after_sub,
+  // frameSize+8) 统一解析成 EntryStackPointer + 8。
+  std::optional<NativeStackAddressAnalysis> stackAddresses;
+  std::vector<VaListWindow> matched;
+  for (const I32Store &gp : i32Stores) {
+    if (gp.Value != gpOffsetValue || gp.Store->getParent() == nullptr) {
+      continue;
+    }
+    llvm::BasicBlock *block = gp.Store->getParent();
+    std::vector<llvm::StoreInst *> fieldStores;
+    for (llvm::Instruction &inst : *block) {
+      auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst);
+      if (store == nullptr) {
+        continue;
+      }
+      std::optional<std::pair<llvm::AllocaInst *, uint64_t>> slot =
+          frameSlot(store->getPointerOperand());
+      if (!slot || slot->first != plan.Frame || slot->second < gp.Offset ||
+          slot->second >= gp.Offset + VaListSize) {
+        continue;
+      }
+      fieldStores.push_back(store);
+    }
+    if (fieldStores.size() != 3) {
+      continue;
+    }
+    llvm::StoreInst *overflowStore = nullptr;
+    llvm::StoreInst *regSaveStore = nullptr;
+    bool unexpected = false;
+    for (llvm::StoreInst *store : fieldStores) {
+      std::optional<std::pair<llvm::AllocaInst *, uint64_t>> slot =
+          frameSlot(store->getPointerOperand());
+      if (!slot) {
+        unexpected = true;
+        break;
+      }
+      const uint64_t offset = slot->second;
+      if (offset == gp.Offset) {
+        if (store != gp.Store) {
+          unexpected = true;
+          break;
+        }
+        continue;
+      }
+      if (offset == gp.Offset + 8 &&
+          store->getValueOperand()->getType()->isIntegerTy(64)) {
+        overflowStore = store;
+        continue;
+      }
+      if (offset == gp.Offset + 16 &&
+          store->getValueOperand()->getType()->isIntegerTy(64)) {
+        regSaveStore = store;
+        continue;
+      }
+      unexpected = true;
+      break;
+    }
+    if (unexpected || overflowStore == nullptr || regSaveStore == nullptr) {
+      continue;
+    }
+    if (!matchesFrameAddressInteger(regSaveStore->getValueOperand(), block,
+                                    plan.Frame, plan.Info.SaveAreaOffset)) {
+      continue;
+    }
+    if (!stackAddresses.has_value()) {
+      stackAddresses.emplace(function, stackPointer, "RSP");
+    }
+    std::optional<NativeStackAddress> overflow =
+        stackAddresses->addressForIntegerValue(
+            overflowStore->getValueOperand());
+    if (!overflow ||
+        overflow->Kind != NativeStackAddressKind::EntryStackPointer ||
+        overflow->Offset != 8) {
+      continue;
+    }
+    bool duplicate = false;
+    for (const VaListWindow &existing : matched) {
+      if (existing.Block == block && existing.GpOffset == gp.Offset) {
+        duplicate = true;
+        break;
+      }
+    }
+    if (duplicate) {
+      continue;
+    }
+    VaListWindow window;
+    window.Block = block;
+    window.GpOffset = gp.Offset;
+    window.IntegerOnly = true;
+    window.GpStores.push_back(gp.Store);
+    window.FieldStores = {gp.Store, overflowStore, regSaveStore};
+    matched.push_back(std::move(window));
+  }
+  if (matched.empty()) {
+    return false;
+  }
+  fixedGp = static_cast<uint64_t>(firstIdx);
+  windows = std::move(matched);
+  return true;
+}
 
 
 // 一个 GP 变参寄存器都没保存（fixed_gp=6：6 个 GP 参数寄存器全是固定参数）时的
@@ -404,8 +579,21 @@ std::optional<FunctionPlan> analyzeFunction(llvm::Function &function) {
       }
     }
   }
+  // 主路径（fp_offset=48 + XMM 保存区 + AL 守卫）没有任何窗口时，才尝试
+  // GCC 纯整型序言：它没有 fp_offset，也没有 AL 测试，只能靠精确三元组 + 连续
+  // GP 保存槽确认。主路径命中时这里完全不介入，行为保持不变。
+  bool integerOnlyPrologue = false;
   if (!fixedGp.has_value()) {
-    return std::nullopt;
+    if (!vaListWindows.empty()) {
+      return std::nullopt;
+    }
+    uint64_t integerOnlyFixedGp = 0;
+    if (!matchIntegerOnlyPrologue(function, plan, i32Stores,
+                                  integerOnlyFixedGp, vaListWindows)) {
+      return std::nullopt;
+    }
+    fixedGp = integerOnlyFixedGp;
+    integerOnlyPrologue = true;
   }
   plan.Info.FixedGp = *fixedGp;
   // metadata / 诊断只记第一个初始化点的槽（va_list= 目前没有别的消费者）。
@@ -454,6 +642,18 @@ std::optional<FunctionPlan> analyzeFunction(llvm::Function &function) {
     std::optional<NativeRegisterPartialReadInfo> partial =
         read == nullptr ? std::nullopt
                         : parseNativeRegisterPartialRead(*read);
+    if (integerOnlyPrologue) {
+      // 纯整型序言根本没有 FP 保存区；这段偏移区间可能被 callee-saved spill
+      // 等无关 store 复用。只有真正像 XMM 保存的 store 才继续走原校验；其余
+      //（例如 R15 spill）一律忽略。发现任何 XMM 保存时仍要求 AL 测试。
+      bool looksLikeXmmSave =
+          partial.has_value() && partial->Global != nullptr &&
+          partial->ReadWidth == 128 &&
+          floatArgIndex(partial->Global->getName()) >= 0;
+      if (!looksLikeXmmSave) {
+        continue;
+      }
+    }
     if (!partial || partial->Global == nullptr || partial->ReadWidth != 128) {
       return std::nullopt;
     }
@@ -487,85 +687,89 @@ std::optional<FunctionPlan> analyzeFunction(llvm::Function &function) {
   //    用途**的传递闭包（碰到别的用途只停在那条边上，不影响这条链），链经过的块
   //    里若有一个条件分支直接跳到含 XMM 保存 store 的块，这条链才算数。一条都
   //    没有才放弃改写。
-  std::vector<llvm::Instruction *> alRoots;
-  for (llvm::Instruction &inst : llvm::instructions(function)) {
-    if (isAlTestRoot(inst)) {
-      alRoots.push_back(&inst);
+  //    纯整型序言（integerOnlyPrologue 且没有 XMM 保存）不生成 test al,al：
+  //    编译器没有要守的 XMM 保存区，AL 只是别的数据用途，整段跳过。
+  if (!integerOnlyPrologue || !plan.XmmSaves.empty()) {
+    std::vector<llvm::Instruction *> alRoots;
+    for (llvm::Instruction &inst : llvm::instructions(function)) {
+      if (isAlTestRoot(inst)) {
+        alRoots.push_back(&inst);
+      }
     }
-  }
-  if (alRoots.empty()) {
-    return std::nullopt;
-  }
-  std::set<llvm::Instruction *> alTest;
-  for (llvm::Instruction *root : alRoots) {
-    std::set<llvm::Instruction *> closure;
-    std::set<llvm::BasicBlock *> touchedBlocks;
-    llvm::SmallVector<llvm::Instruction *, 16> worklist{root};
-    while (!worklist.empty()) {
-      llvm::Instruction *current = worklist.pop_back_val();
-      if (!closure.insert(current).second) {
-        continue;
-      }
-      if (current->getParent() != nullptr) {
-        touchedBlocks.insert(current->getParent());
-      }
-      for (llvm::User *user : current->users()) {
-        auto *userInst = llvm::dyn_cast<llvm::Instruction>(user);
-        if (userInst == nullptr) {
+    if (alRoots.empty()) {
+      return std::nullopt;
+    }
+    std::set<llvm::Instruction *> alTest;
+    for (llvm::Instruction *root : alRoots) {
+      std::set<llvm::Instruction *> closure;
+      std::set<llvm::BasicBlock *> touchedBlocks;
+      llvm::SmallVector<llvm::Instruction *, 16> worklist{root};
+      while (!worklist.empty()) {
+        llvm::Instruction *current = worklist.pop_back_val();
+        if (!closure.insert(current).second) {
           continue;
         }
-        if (auto *store = llvm::dyn_cast<llvm::StoreInst>(userInst)) {
-          if (isFlagRegisterGlobal(store->getPointerOperand())) {
-            closure.insert(store);
-            if (store->getParent() != nullptr) {
-              touchedBlocks.insert(store->getParent());
+        if (current->getParent() != nullptr) {
+          touchedBlocks.insert(current->getParent());
+        }
+        for (llvm::User *user : current->users()) {
+          auto *userInst = llvm::dyn_cast<llvm::Instruction>(user);
+          if (userInst == nullptr) {
+            continue;
+          }
+          if (auto *store = llvm::dyn_cast<llvm::StoreInst>(userInst)) {
+            if (isFlagRegisterGlobal(store->getPointerOperand())) {
+              closure.insert(store);
+              if (store->getParent() != nullptr) {
+                touchedBlocks.insert(store->getParent());
+              }
             }
+            continue;
           }
-          continue;
-        }
-        if (llvm::isa<llvm::BinaryOperator>(userInst) ||
-            llvm::isa<llvm::ICmpInst>(userInst) ||
-            llvm::isa<llvm::CastInst>(userInst)) {
-          worklist.push_back(userInst);
-          continue;
-        }
-        if (auto *call = llvm::dyn_cast<llvm::CallBase>(userInst)) {
-          // 标志位计算里还会用 llvm.ctpop（PF）这类纯 intrinsic：它们也是 AL 测试
-          // 链的一部分，跟着一起当死代码清理。
-          llvm::Function *callee = call->getCalledFunction();
-          if (callee != nullptr && callee->isIntrinsic() &&
-              !call->mayHaveSideEffects()) {
+          if (llvm::isa<llvm::BinaryOperator>(userInst) ||
+              llvm::isa<llvm::ICmpInst>(userInst) ||
+              llvm::isa<llvm::CastInst>(userInst)) {
             worklist.push_back(userInst);
+            continue;
           }
+          if (auto *call = llvm::dyn_cast<llvm::CallBase>(userInst)) {
+            // 标志位计算里还会用 llvm.ctpop（PF）这类纯 intrinsic：它们也是
+            // AL 测试链的一部分，跟着一起当死代码清理。
+            llvm::Function *callee = call->getCalledFunction();
+            if (callee != nullptr && callee->isIntrinsic() &&
+                !call->mayHaveSideEffects()) {
+              worklist.push_back(userInst);
+            }
+            continue;
+          }
+          if (llvm::isa<llvm::BranchInst>(userInst) &&
+              userInst->getParent() != nullptr) {
+            touchedBlocks.insert(userInst->getParent());
+          }
+        }
+      }
+      bool guardsXmmSaves = false;
+      for (llvm::BasicBlock *block : touchedBlocks) {
+        auto *branch = llvm::dyn_cast_or_null<llvm::BranchInst>(
+            block == nullptr ? nullptr : block->getTerminator());
+        if (branch == nullptr || !branch->isConditional()) {
           continue;
         }
-        if (llvm::isa<llvm::BranchInst>(userInst) &&
-            userInst->getParent() != nullptr) {
-          touchedBlocks.insert(userInst->getParent());
+        for (llvm::BasicBlock *successor : branch->successors()) {
+          if (xmmSaveBlocks.count(successor) != 0) {
+            guardsXmmSaves = true;
+          }
         }
       }
-    }
-    bool guardsXmmSaves = false;
-    for (llvm::BasicBlock *block : touchedBlocks) {
-      auto *branch = llvm::dyn_cast_or_null<llvm::BranchInst>(
-          block == nullptr ? nullptr : block->getTerminator());
-      if (branch == nullptr || !branch->isConditional()) {
-        continue;
-      }
-      for (llvm::BasicBlock *successor : branch->successors()) {
-        if (xmmSaveBlocks.count(successor) != 0) {
-          guardsXmmSaves = true;
-        }
+      if (guardsXmmSaves) {
+        alTest.insert(closure.begin(), closure.end());
       }
     }
-    if (guardsXmmSaves) {
-      alTest.insert(closure.begin(), closure.end());
+    if (alTest.empty()) {
+      return std::nullopt;
     }
+    plan.AlTestInstructions.assign(alTest.begin(), alTest.end());
   }
-  if (alTest.empty()) {
-    return std::nullopt;
-  }
-  plan.AlTestInstructions.assign(alTest.begin(), alTest.end());
 
   // 5) 每个窗口的字段 store。窗口 = (块, va_list 槽)：编译器 LowerVASTART 的 4 个
   //    字段 store（gp_offset+0、fp_offset+4、overflow_arg_area+8、
@@ -583,6 +787,11 @@ std::optional<FunctionPlan> analyzeFunction(llvm::Function &function) {
     }
     uint64_t offset = slot->second;
     for (VaListWindow &window : plan.VaListWindows) {
+      // 纯整型窗口的 FieldStores 在精确三元组匹配时已经确定，不能再把同块
+      // 同槽的其它 store（例如 va_arg 的 gp_offset 推进写）收进来一起删。
+      if (window.IntegerOnly) {
+        continue;
+      }
       if (store->getParent() != window.Block || offset < window.GpOffset ||
           offset >= window.GpOffset + VaListSize) {
         continue;
@@ -635,6 +844,33 @@ std::optional<FunctionPlan> analyzeFunction(llvm::Function &function) {
 void eraseIfDead(llvm::Instruction *inst) {
   if (inst != nullptr && inst->getParent() != nullptr && inst->use_empty()) {
     inst->eraseFromParent();
+  }
+}
+
+// 删掉只服务 overflow_arg_area store 的死计算链（典型是
+// add(load @RSP, frameSize+8)）。只递归清理纯值指令，不碰 alloca / call /
+// store；值还有别的使用者时立即停住。
+void eraseDeadValueChain(llvm::Value *value) {
+  auto *inst = llvm::dyn_cast<llvm::Instruction>(value);
+  if (inst == nullptr || inst->getParent() == nullptr || !inst->use_empty()) {
+    return;
+  }
+  const bool removable =
+      llvm::isa<llvm::LoadInst>(inst) || llvm::isa<llvm::BinaryOperator>(inst) ||
+      llvm::isa<llvm::CastInst>(inst) || llvm::isa<llvm::GetElementPtrInst>(inst) ||
+      llvm::isa<llvm::CmpInst>(inst) || llvm::isa<llvm::SelectInst>(inst) ||
+      llvm::isa<llvm::PHINode>(inst) || llvm::isa<llvm::ExtractValueInst>(inst);
+  if (!removable || inst->mayHaveSideEffects()) {
+    return;
+  }
+  llvm::SmallVector<llvm::Value *, 4> operandList;
+  for (llvm::Value *operand : inst->operands()) {
+    operandList.push_back(operand);
+  }
+  std::set<llvm::Value *> operands(operandList.begin(), operandList.end());
+  inst->eraseFromParent();
+  for (llvm::Value *operand : operands) {
+    eraseDeadValueChain(operand);
   }
 }
 
@@ -719,11 +955,25 @@ void applyPlan(FunctionPlan &plan, NativeVarArgRewriteSummary &summary) {
     }
   }
   for (const VaListWindow &window : plan.VaListWindows) {
+    std::set<llvm::Value *> deadOverflowValues;
     for (llvm::Instruction *store : window.FieldStores) {
+      if (window.IntegerOnly) {
+        auto *storeInst = llvm::dyn_cast<llvm::StoreInst>(store);
+        std::optional<std::pair<llvm::AllocaInst *, uint64_t>> slot =
+            storeInst == nullptr
+                ? std::nullopt
+                : frameSlot(storeInst->getPointerOperand());
+        if (slot && slot->second == window.GpOffset + 8) {
+          deadOverflowValues.insert(storeInst->getValueOperand());
+        }
+      }
       if (store->getParent() != nullptr) {
         store->eraseFromParent();
         ++summary.VaListFieldStoresRemoved;
       }
+    }
+    for (llvm::Value *value : deadOverflowValues) {
+      eraseDeadValueChain(value);
     }
   }
 

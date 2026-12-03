@@ -1366,6 +1366,166 @@ bool testVarArgPrologueWithSingleGpSaveIsDetected() {
                 "single GP save case did not insert llvm.va_start");
 }
 
+struct IntegerOnlyVarArgFixture {
+  llvm::Function *Function = nullptr;
+  llvm::AllocaInst *Frame = nullptr;
+  llvm::GlobalVariable *Rsp = nullptr;
+};
+
+// GCC 纯整型 SysV va_start 序言：保存 RSI..R9 到 frame+152..184
+//（SaveAreaOffset=144），同块只写 gp_offset/overflow_arg_area/reg_save_area，
+// 不写 fp_offset、没有 XMM 保存区、也没有 test al,al。frame+200 的 RBX spill
+// 落在 FP 保存区偏移区间里，模拟 FUN_2b3900 的 callee-saved 复用。
+IntegerOnlyVarArgFixture buildIntegerOnlyVarArgFixture(
+    llvm::Module &module, const llvm::Twine &name, llvm::IRBuilder<> &builder,
+    bool emitOverflowArea, uint64_t overflowOffset, uint64_t regSaveOffset) {
+  llvm::LLVMContext &context = module.getContext();
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *i32Type = llvm::Type::getInt32Ty(context);
+  attachTestAbiWithInputs(module, {"RDI", "RSI", "RDX", "RCX", "R8", "R9"});
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *rbx = createRegisterGlobal(module, "RBX");
+  llvm::GlobalVariable *savedRegisters[] = {
+      createRegisterGlobal(module, "RSI"), createRegisterGlobal(module, "RDX"),
+      createRegisterGlobal(module, "RCX"), createRegisterGlobal(module, "R8"),
+      createRegisterGlobal(module, "R9")};
+  llvm::Function *useVaList = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context),
+                              {llvm::PointerType::get(context, 0)}, false),
+      llvm::GlobalValue::ExternalLinkage, "integer_only_use_va_list", module);
+  llvm::Function *function = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {i64Type}, false),
+      llvm::GlobalValue::InternalLinkage, name, module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  builder.SetInsertPoint(entry);
+  llvm::AllocaInst *frame = builder.CreateAlloca(
+      llvm::ArrayType::get(llvm::Type::getInt8Ty(context), 400), nullptr,
+      "frame");
+  for (unsigned index = 0; index < 5; ++index) {
+    builder.CreateStore(
+        loadRegister(builder, savedRegisters[index],
+                     savedRegisters[index]->getName().str(), "saved_gp"),
+        emitFramePointer(builder, frame, 152 + 8 * index));
+  }
+  // FP 保存区区间里的无关 store：纯整型序言没有 XMM 保存区，这个偏移区间
+  // 可能被 callee-saved spill 复用，不能被当成"非 XMM 的 FP 保存"而放弃。
+  builder.CreateStore(loadRegister(builder, rbx, "RBX", "saved_rbx"),
+                      emitFramePointer(builder, frame, 200));
+  builder.CreateStore(llvm::ConstantInt::get(i32Type, 8),
+                      emitFramePointer(builder, frame, 0));
+  if (emitOverflowArea) {
+    llvm::Value *entrySp =
+        builder.CreateLoad(i64Type, rsp, "RSP.entry");
+    llvm::Value *overflow = builder.CreateAdd(
+        entrySp, llvm::ConstantInt::get(i64Type, overflowOffset),
+        "overflow_arg_area");
+    builder.CreateStore(overflow, emitFramePointer(builder, frame, 8));
+  }
+  builder.CreateStore(
+      builder.CreatePtrToInt(emitFramePointer(builder, frame, regSaveOffset),
+                             i64Type),
+      emitFramePointer(builder, frame, 16));
+  builder.CreateCall(useVaList, {emitFramePointer(builder, frame, 0)});
+  builder.CreateRetVoid();
+  return IntegerOnlyVarArgFixture{function, frame, rsp};
+}
+
+bool testIntegerOnlyVarArgPrologueBecomesVaStart() {
+  llvm::LLVMContext context;
+  llvm::Module module("vararg-rewrite-integer-only", context);
+  llvm::IRBuilder<> builder(context);
+  IntegerOnlyVarArgFixture fixture = buildIntegerOnlyVarArgFixture(
+      module, "integer_only_vararg", builder, /*emitOverflowArea=*/true,
+      /*overflowOffset=*/8, /*regSaveOffset=*/144);
+
+  notdec::bin2llvm::NativeVarArgRewriteSummary summary =
+      notdec::bin2llvm::runNativeVarArgRewrite(module);
+  std::optional<notdec::bin2llvm::NativeVarArgInfo> info =
+      notdec::bin2llvm::nativeVarArgInfo(*fixture.Function);
+  bool overflowStoreRemains = false;
+  bool rspLoadRemains = false;
+  for (llvm::Instruction &inst : llvm::instructions(*fixture.Function)) {
+    if (auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+      auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(
+          store->getPointerOperand()->stripPointerCasts());
+      auto *index =
+          gep == nullptr ? nullptr
+                         : llvm::dyn_cast<llvm::ConstantInt>(gep->getOperand(1));
+      if (gep != nullptr &&
+          gep->getPointerOperand()->stripPointerCasts() == fixture.Frame &&
+          index != nullptr && index->getZExtValue() == 8) {
+        overflowStoreRemains = true;
+      }
+    }
+    if (auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst)) {
+      if (load->getPointerOperand()->stripPointerCasts() == fixture.Rsp) {
+        rspLoadRemains = true;
+      }
+    }
+  }
+  return expect(summary.FunctionsDetected == 1,
+                "integer-only vararg prologue was not detected") &&
+         expect(summary.FunctionsRewritten == 1,
+                "integer-only vararg prologue was not rewritten") &&
+         expect(notdec::bin2llvm::isNativeVarArgFunction(*fixture.Function),
+                "integer-only vararg metadata missing") &&
+         expect(info.has_value() && info->FixedGp == 1 &&
+                    info->SaveAreaOffset == 144,
+                "integer-only vararg layout was not recovered") &&
+         expect(summary.RegisterSavesRemoved == 5,
+                "integer-only vararg GP saves were not removed") &&
+         expect(summary.VaStartCallsInserted == 1 &&
+                    countVaStartCalls(*fixture.Function) == 1,
+                "integer-only vararg did not insert llvm.va_start") &&
+         expect(summary.VaListFieldStoresRemoved == 3,
+                "integer-only vararg field stores were not all removed") &&
+         expect(!overflowStoreRemains,
+                "integer-only overflow_arg_area store survived") &&
+         expect(!rspLoadRemains,
+                "integer-only overflow_arg_area chain still reads RSP");
+}
+
+bool testIntegerOnlyVarArgPrologueRejectsIncompleteTriple() {
+  struct RejectedCase {
+    const char *Name;
+    bool EmitOverflowArea;
+    uint64_t OverflowOffset;
+    uint64_t RegSaveOffset;
+  };
+  const RejectedCase cases[] = {
+      {"missing_overflow", false, 8, 144},
+      {"wrong_overflow", true, 16, 144},
+      {"wrong_reg_save", true, 8, 152},
+  };
+  bool ok = true;
+  for (const RejectedCase &testCase : cases) {
+    llvm::LLVMContext context;
+    llvm::Module module(
+        (std::string("vararg-rewrite-integer-only-") + testCase.Name).c_str(),
+        context);
+    llvm::IRBuilder<> builder(context);
+    IntegerOnlyVarArgFixture fixture = buildIntegerOnlyVarArgFixture(
+        module, (std::string("integer_only_") + testCase.Name).c_str(), builder,
+        testCase.EmitOverflowArea, testCase.OverflowOffset,
+        testCase.RegSaveOffset);
+    notdec::bin2llvm::NativeVarArgRewriteSummary summary =
+        notdec::bin2llvm::runNativeVarArgRewrite(module);
+    unsigned vaStarts = countVaStartCalls(*fixture.Function);
+    bool skipped = summary.FunctionsDetected == 0 &&
+                   summary.FunctionsRewritten == 0 &&
+                   summary.VaListFieldStoresRemoved == 0 &&
+                   summary.VaStartCallsInserted == 0 && vaStarts == 0 &&
+                   !notdec::bin2llvm::isNativeVarArgFunction(*fixture.Function) &&
+                   countManualVaListConstantStores(*fixture.Function, 0) == 1;
+    std::string message = std::string("integer-only vararg case '") +
+                          testCase.Name +
+                          "' was not conservatively skipped";
+    ok &= expect(skipped, message.c_str());
+  }
+  return ok;
+}
+
 bool testVarArgPrologueBecomesVaStart() {
   llvm::LLVMContext context;
   llvm::Module module("vararg-rewrite", context);
@@ -1939,6 +2099,8 @@ int main() {
   ok &= testVarArgPrologueWithNoGpSavesIsRewritten();
   ok &= testVarArgPrologueWithSpillAndAlNoiseIsDetected();
   ok &= testVarArgPrologueWithSingleGpSaveIsDetected();
+  ok &= testIntegerOnlyVarArgPrologueBecomesVaStart();
+  ok &= testIntegerOnlyVarArgPrologueRejectsIncompleteTriple();
   ok &= testVarArgPrologueBecomesVaStart();
   ok &= testManualVaArgDiamondBecomesVaArgInstruction();
   ok &= testInternalVarArgCallsiteNarrowsIntegerAndZeroAlFloatSlots();
