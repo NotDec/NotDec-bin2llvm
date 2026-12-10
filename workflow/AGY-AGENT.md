@@ -22,8 +22,8 @@ Dispatcher 启动并行 Reviewer（或其他独立规划/编排型 Agent）时�
 两段都必须完整阅读 `AGENTS.md`、`Arch2.md`、`workflow/Reviewer.md`、`workflow/DSH-AGENT.md`（文档不得只读一部分）。
 
 ```bash
-HTTP_PROXY=socks5://172.19.193.39:7891 \
-HTTPS_PROXY=socks5://172.19.193.39:7891 \
+HTTP_PROXY=http://10.12.190.56:8010 \
+HTTPS_PROXY=http://10.12.190.56:8010 \
 NO_PROXY=127.0.0.1,localhost,::1 \
 agy --model <phase-model> --dangerously-skip-permissions ...
 ```
@@ -45,8 +45,8 @@ agy --model <phase-model> --dangerously-skip-permissions ...
 ```bash
 command -v agy && agy --version
 timeout 90 env \
-  HTTP_PROXY=socks5://172.19.193.39:7891 \
-  HTTPS_PROXY=socks5://172.19.193.39:7891 \
+  HTTP_PROXY=http://10.12.190.56:8010 \
+  HTTPS_PROXY=http://10.12.190.56:8010 \
   NO_PROXY=127.0.0.1,localhost,::1 \
   agy --model gemini-4-neon-high \
       --dangerously-skip-permissions \
@@ -83,8 +83,8 @@ TASK
 )
 
 env \
-  HTTP_PROXY=socks5://172.19.193.39:7891 \
-  HTTPS_PROXY=socks5://172.19.193.39:7891 \
+  HTTP_PROXY=http://10.12.190.56:8010 \
+  HTTPS_PROXY=http://10.12.190.56:8010 \
   NO_PROXY=127.0.0.1,localhost,::1 \
   agy --model gemini-4-neon-high \
       --dangerously-skip-permissions \
@@ -196,8 +196,8 @@ tail -n 10 /tmp/agy-reviewer-<topic>.jsonl | jq -c '{event, step: .step_update.s
 
 ```bash
 env \
-  HTTP_PROXY=socks5://172.19.193.39:7891 \
-  HTTPS_PROXY=socks5://172.19.193.39:7891 \
+  HTTP_PROXY=http://10.12.190.56:8010 \
+  HTTPS_PROXY=http://10.12.190.56:8010 \
   NO_PROXY=127.0.0.1,localhost,::1 \
   agy --model gemini-4-neon-high \
       --dangerously-skip-permissions \
@@ -241,6 +241,7 @@ env \
 | `Error: -p took "--output-format" as its prompt`（退出 2） | `-p` 写在了其他 flag 前面 | 把所有 flag 放到前面，最后写 `-p "$PROMPT"` |
 | `Error: empty prompt`（退出 1） | `-p ""` 或未给 `-p` 传非空内容 | 检查变量 `$PROMPT` 是否非空 |
 | 网络连接超时 / TLS 失败 | 缺少代理环境变量 | 确认按 §2 传入 `HTTP_PROXY`、`HTTPS_PROXY`、`NO_PROXY` |
+| `FAILED_PRECONDITION (code 400): User location is not supported`（全部模型一致、0 token） | 代理出口区域不受模型 API 支持（2026-12-10 实测：旧 socks5 代理 `172.19.193.39:7891` 出口区域全灭，neon/hydrogen/carbon 无一例外；同一时刻 HTTP 代理 `10.12.190.56:8010` 出口正常） | 按 §2 改用 `http://10.12.190.56:8010`，并对 neon 与 hydrogen 各做一次 §3.1 ping 复核 |
 | 提示词中的 `/xxx` 触发异常展开 | 未禁用 print 模式斜杠展开 | 始终携带 `--disable-slash-commands` |
 | 退出 124（超时） | 外层 `timeout` 先触发 | 按 §9 查 `get-worktree.sh status` 与 `.jsonl` 末尾，勿盲目重跑 |
 | 退出 0 但 `status != "SUCCESS"` | 回合异常结束或内部超时 | 读 `result.error` / `result.finished_reason` 再决定是否 `-r` 续跑 |
