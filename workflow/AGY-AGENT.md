@@ -14,18 +14,13 @@ Dispatcher 启动并行 Reviewer（或其他独立规划/编排型 Agent）时�
 
 ## 2. 必须携带的代理、模型与权限配置
 
-本机运行 `agy` 无头模式**必须**按如下方式显式传入代理环境变量与 `--dangerously-skip-permissions`。模型按 Reviewer 两段式分阶段选用（2026-12-10 起；依据：wave3 实测六路 Reviewer 的工具步数 288–606、单路 output+thinking 79k–277k，阶段 C/D 的机械往返占步数大头，故贵档只留给根因与规划，执行审计交 hydrogen 档）：
-
-- **阶段 A/B（根因定位+规划）**：`--model gemini-4-neon-high`，只做到规划写入日志后退出，不驱动 `dsh`；
-- **阶段 C/D（驱动 `dsh` 执行+审计+合流收尾）**：新开会话用 `--model gemini-4-hydrogen-high --effort high`，从日志中的规划接续，不用 `-r` 续跑 neon 会话。
-
-两段都必须完整阅读 `AGENTS.md`、`Arch2.md`、`workflow/Reviewer.md`、`workflow/DSH-AGENT.md`（文档不得只读一部分）。
+本机运行 `agy` 无头模式**必须**按如下方式显式传入代理环境变量、默认模型（`--model gemini-4-neon-high`）与 `--dangerously-skip-permissions`：
 
 ```bash
 HTTP_PROXY=http://10.12.190.56:8010 \
 HTTPS_PROXY=http://10.12.190.56:8010 \
 NO_PROXY=127.0.0.1,localhost,::1 \
-agy --model <phase-model> --dangerously-skip-permissions ...
+agy --model gemini-4-neon-high --dangerously-skip-permissions ...
 ```
 
 含义与约束：
@@ -119,36 +114,20 @@ echo "exit=$code"
 | `--log-file <path>` | 覆盖 CLI 调试日志路径 | 排障用 |
 | `--help` | 打印完整帮助 | 不启动会话 |
 
-## 6. 任务提示词模板（Dispatcher -> Reviewer，两段式）
+## 6. 任务提示词模板（Dispatcher -> Reviewer）
 
-Dispatcher 按两段式启动 Reviewer（同一问题日志先后两个会话串行接力，规划日志是唯一交接件）：
-
-**阶段一（neon-high，只做 A/B）**：
+Dispatcher 启动 Reviewer 时，提示词按以下要点组织，确保 Reviewer 零歧义自主闭环（无需向 Dispatcher 汇报）：
 
 ```text
-角色：先完整阅读 workflow/Reviewer.md、AGENTS.md、Arch2.md 与 workflow/DSH-AGENT.md，严格按 Reviewer 规范执行。
-任务：接管问题日志 logs/YYYYMMDD-NN-<topic>-plan.md（分支建议名：fix/<topic>），仅执行阶段 A（根因定位）与阶段 B（申请独立 worktree 并把根因分析、修改规格、工单拆分写进该日志）。
-交接：阶段 B 规划写完后立即结束并退出，不要驱动 dsh、不要改代码；后续阶段 C/D 由新会话接手。最终回复只需摘要根因结论与规划所在位置。
+角色：先阅读 workflow/Reviewer.md、AGENTS.md、Arch2.md 与 workflow/DSH-AGENT.md，严格按 Reviewer 规范执行。
+任务：接管问题日志 logs/YYYYMMDD-NN-<topic>-plan.md（分支建议名：fix/<topic>）。
 边界：
   - 仅聚焦本日志登记的这一类问题，不要顺手处理其他类别问题；
-  - 不亲自改代码/测试；阶段 B 按规范用 scripts/get-worktree.sh allocate 分配独立 worktree 并在该 worktree 的日志中写入规划（worktree 保持锁定待接续）；
-  - 若判断涉及 Arch2.md 分析阶段增减，在规划中写明并同样在阶段 B 后退出（由接续会话按情况 2 收尾）。
-```
-
-**阶段二（hydrogen-high + --effort high，接续 C/D）**：在阶段一会话退出后由 Dispatcher 启动新会话（不传 `-r`）：
-
-```text
-角色：先完整阅读 workflow/Reviewer.md、AGENTS.md、Arch2.md 与 workflow/DSH-AGENT.md，严格按 Reviewer 规范执行（两段式中的阶段二）。
-任务：接管问题日志 logs/YYYYMMDD-NN-<topic>-plan.md 的阶段二：先通读该日志中阶段一写入的根因分析与规划，再从阶段 C 起续完（驱动 dsh 执行、二次审计、阶段 D 收尾）。
-worktree：阶段一已用 scripts/get-worktree.sh allocate 分配并锁定本问题独占 worktree（分支 fix/<topic>），先用 scripts/get-worktree.sh status 核对该槽位仍被本分支锁定，直接在该 worktree 内续工，禁止重新 allocate；仅当核对不到锁定槽位时才重新 allocate 同名分支。
-边界：
-  - 仅聚焦本日志登记的这一类问题，不要顺手处理其他类别问题；
-  - 不亲自改代码/测试，所有实现按 workflow/DSH-AGENT.md 委派 dsh 执行，dsh 任务期间不编辑该 worktree 任何文件；
-  - 规划若经核对不可行，先在日志末尾追加差异说明再调整工单，不要另开新计划文件；
+  - 不亲自改代码/测试，所有实现通过 scripts/get-worktree.sh allocate 分配独立 worktree 后按 workflow/DSH-AGENT.md 委派 dsh 执行；
   - 严格按 workflow/Reviewer.md 阶段 D 收尾：
     1) 纯 bug 修复：审后持 worktrees/MERGE-LOCK 执行 rebase main + main fast-forward（禁止 merge commit），完成后释放锁与 worktree；
     2) 涉及 Arch2.md 分析阶段增减：禁止合并，把细节写进 logs/ 对应日志，在 worktrees/messages.md 末尾追加一行待审批记录，保留 worktree 不释放。
-验收：通过相关单测 + 复现命令指标改善 + LLVM 22 verify 通过 + 真实 IR 语义抽检。无需向 Dispatcher 汇报。
+验收：通过相关单测 + 复现命令指标改善 + LLVM 22 verify 通过 + 真实 IR 语义抽检。
 ```
 
 ## 7. 判读结果
@@ -212,7 +191,7 @@ env \
 
 - 必须等上一次进程完全退出后再续跑，严禁对同一个 `conversation_id` 并发发送请求；
 - 续跑时需重新传入代理环境变量与 `--dangerously-skip-permissions`；
-- 本节示例的 `--model gemini-4-neon-high` 只是"续跑一个 neon 阶段一会话"的写法；两段式的阶段二接续不走 `-r`（见 §6），不要用本节模板把阶段二误续成 neon 会话。另注意：`agy` CLI 没有 fork/分支会话的功能（`agy conversations` 只有 `list`/`clean`/`compact`），同一会话只能串行 `-r` 续跑，不能从一个会话分叉出多个并行子会话。
+- 本节示例的 `--model gemini-4-neon-high` 与所续会话的原模型档位保持一致；续跑时改用其他 `--model` 能否直接切档生效尚未验证，不要假定。另注意：`agy` CLI 没有 fork/分支会话的功能（`agy conversations` 只有 `list`/`clean`/`compact`），同一会话只能串行 `-r` 续跑，不能从一个会话分叉出多个并行子会话。
 
 ## 9. 长任务运行与中断恢复
 
@@ -227,7 +206,6 @@ env \
 
 - 每次不传 `-r` 启动的 `agy -p` 都会创建全新的独立 `conversation_id`，可并发启动多个 Reviewer；
 - **并发上限建议**：Dispatcher 同时启动的 `agy` Reviewer **最多不超过 4 个**，避免同时争夺过多 CPU/内存与构建资源；
-- 两段式下，同一问题的阶段一与阶段二**串行**接力（阶段二在阶段一退出后启动），并发计数按当前在跑的 `agy` 进程数合计 ≤4；
 - **并发护栏**：
   1. 每个 Reviewer 使用独立的 `/tmp/agy-reviewer-<topic>.jsonl` 与 `.err` 文件；
   2. 每个 Reviewer 只负责一个独立的 `logs/` 问题文件，并通过 `scripts/get-worktree.sh allocate <branch>` 获取独占 worktree，绝不在主 worktree 中直接改代码；

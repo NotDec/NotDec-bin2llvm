@@ -14,11 +14,6 @@
 
 ## 2. 标准执行流程
 
-> **两段式分工（2026-12-10 起）**：同一问题日志由两个会话串行接力，规划日志是唯一交接件。
-> - **阶段一会话（`gemini-4-neon-high`）**：只执行阶段 A+B；规划写进 worktree 内的日志（含允许修改的文件白名单、工单拆分）后**立即退出**，不驱动 `dsh`；
-> - **阶段二会话（`gemini-4-hydrogen-high --effort high`，新会话不传 `-r`）**：完整阅读本文档与四份规范、通读日志中阶段一的规划后，从阶段 C 起接续；在阶段一已锁定的同一 worktree 内续工（先以 `scripts/get-worktree.sh status` 核对槽位仍为本分支锁定，禁止重新 allocate；核对不到时才重新 allocate 同名分支），规划不可行时先在日志末尾追加差异说明再调整。
-> 两段都必须完整阅读 `AGENTS.md`、`Arch2.md`、本文档与 `workflow/DSH-AGENT.md`，文档不得只读一部分。
-
 ### 阶段 A：只读调研与根因定位
 1. 阅读分派给你的 `logs/YYYYMMDD-NN-<topic>-plan.md`；
 2. 运行日志中的复现命令，结合 `--register-read-trace`、相关快照 `.bc` 与 `Arch2.md` / 源码定位根因；
@@ -35,9 +30,8 @@
    - 明确**允许修改的文件白名单**与参考行号段；
    - 写清 Soundness 护栏与待补的正/负例单元测试规格；
    - 按 `AGENTS.md` 轻量分级验收原则，拆分为 1 个或多个聚焦工单。
-3. **阶段一在此结束**：规划完整写入 `$WT` 内的日志并在该 worktree 内本地提交后退出（最终回复摘要根因结论与规划位置即可）；worktree 保持 `LOCK` 锁定，由阶段二会话接续。阶段二若核对不到本分支的锁定槽位，才重新 `allocate` 同名分支并把规划同步过去。
 
-### 阶段 C：委派 `dsh` 执行与交互迭代（阶段二会话执行；纯 Bug 修复路径；若需架构审批也可先只写完规划或视情况停在阶段 D 情况 2）
+### 阶段 C：委派 `dsh` 执行与交互迭代（纯 Bug 修复路径；若需架构审批也可先只写完规划或视情况停在阶段 D 情况 2）
 1. 严格遵循 `workflow/DSH-AGENT.md`（调用 `dsh` 时务必按 `workflow/DSH-AGENT.md` §6.2 显式使用 `env HTTPS_PROXY=http://10.12.190.56:8010 HTTP_PROXY=http://10.12.190.56:8010 NO_PROXY=127.0.0.1,localhost,::1 dsh --profile headless ...`，覆盖从 `agy` 继承的 `socks5://` 代理，并默认不加外层 `timeout`）；
 2. 在工单中明确：
    - 工作目录为 `$WT`（先 `cd "$WT"`）；
