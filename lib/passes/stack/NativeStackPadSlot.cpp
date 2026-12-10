@@ -24,6 +24,7 @@
 #include "llvm/Transforms/Utils/Local.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdlib>
 #include <functional>
 #include <limits>
@@ -151,6 +152,870 @@ struct CalleeStackInfo {
   // 所以 D 要取两者的并集。
   std::vector<std::pair<const llvm::Function *, int64_t>> TailTargets;
 };
+
+// ---------------------------------------------------------------------------
+// 模块级只读 CalleeClobberInfo 摘要（8 个 caller-saved GP 寄存器）
+//
+// 对每个有函数体的内部函数 G，按寄存器计算三组 8-bit 掩码：
+//   Preserves         —— G 既不写该寄存器，也不调用任何未保留它的非 helper
+//                        调用（外调/间接调/未保留内部调都会清零该位）；
+//   MustExternalClobber —— 从 G 的所有 ReturnInst 反向可达的每条路径都停在
+//                        会 clobber 该寄存器的调用上（标准外部调用，或已知
+//                        MustExternalClobber 的内部调用），沿途无语义写、
+//                        不到达入口（仅用于 __stack_chk_fail 校验的 canary
+//                        写被忽略）；
+//   MayExternalClobber  —— 存在至少一条这样的反向路径停在 clobber 调用上
+//                        （标准外部调用或 May/MustExternalClobber 的内部
+//                        调用）。
+// Must/May 用底向上单调不动点从全 0 开始递增，最多 16 轮；提前停只会少标，
+// 不会误标。Preserves 则用调用图反向可达精确计算：一个函数保留 R 当且仅
+// 当它本地不写 R、不做外调/间接调，且所有内部被调函数都保留 R。
+// MustOverwriteBeforeRead —— 9 个 GP 寄存器（含 RAX）的前向摘要：从入口
+// 出发每条路径都在第一次读 R 之前先全宽覆写 R（本地 store/partial_write
+// 拼齐、已知 MustOverwrite 的内部调用、或不读 R 的标准外部调用）。同样用
+// 底向上单调不动点从全 0 开始递增，嵌套内部调用只消费已经证实的位。
+// ---------------------------------------------------------------------------
+
+int gpArgIndex(llvm::StringRef name);
+
+struct CalleeClobberInfo {
+  uint8_t Preserves = 0;
+  uint8_t MustExternalClobber = 0;
+  uint8_t MayExternalClobber = 0;
+  uint16_t MustOverwriteBeforeRead = 0;
+};
+
+static constexpr std::array<const char *, 8> ClobberCandidateRegisters = {
+    "RDI", "RSI", "RDX", "RCX", "R8", "R9", "R10", "R11"};
+
+// MustOverwriteBeforeRead 的寄存器集合比上面多出返回寄存器 RAX。
+static constexpr std::array<const char *, 9> MustOverwriteCandidateRegisters = {
+    "RAX", "RDI", "RSI", "RDX", "RCX", "R8", "R9", "R10", "R11"};
+
+static int clobberRegisterIndex(llvm::StringRef name) {
+  for (size_t index = 0; index < ClobberCandidateRegisters.size(); ++index) {
+    if (name == ClobberCandidateRegisters[index]) {
+      return static_cast<int>(index);
+    }
+  }
+  return -1;
+}
+
+static uint16_t mustOverwriteRegisterBit(llvm::StringRef name) {
+  for (size_t index = 0; index < MustOverwriteCandidateRegisters.size();
+       ++index) {
+    if (name == MustOverwriteCandidateRegisters[index]) {
+      return static_cast<uint16_t>(1u << index);
+    }
+  }
+  return 0;
+}
+
+static bool isLifterHelperCall(const llvm::CallBase &call) {
+  const llvm::Function *callee = call.getCalledFunction();
+  if (callee == nullptr) {
+    return false;
+  }
+  llvm::StringRef name = callee->getName();
+  return name.starts_with("notdec.") || name.starts_with("llvm.");
+}
+
+static bool isNonStandardAbiStubName(llvm::StringRef name) {
+  return name == "__tls_get_addr" ||
+         name.starts_with("_dl_runtime_resolve") || name == "__fentry__" ||
+         name == "mcount" || name == "_mcount" ||
+         name == "__cyg_profile_func_enter" ||
+         name == "__cyg_profile_func_exit" || name == "__morestack";
+}
+
+static bool isStandardExternalClobberCall(const llvm::CallBase &call) {
+  const llvm::Function *callee = call.getCalledFunction();
+  if (callee == nullptr || !callee->isDeclaration()) {
+    return false;
+  }
+  return !isNonStandardAbiStubName(callee->getName());
+}
+
+// 外部调用是否会 clobber reg。对 RDX 额外要求已知原型且
+// MaxReturnRegisters <= 1（或 NoReturn），避免把可能返回 128 位
+// {RAX, RDX} 的未知外部函数误判为 clobber RDX。
+static bool externalCallClobbersRegister(const llvm::CallBase &call,
+                                         llvm::StringRef reg) {
+  if (!isStandardExternalClobberCall(call)) {
+    return false;
+  }
+  if (reg != "RDX") {
+    return true;
+  }
+  const llvm::Function *callee = call.getCalledFunction();
+  if (callee == nullptr) {
+    return false;
+  }
+  const NativeExternalPrototype *proto = lookupNativeExternalPrototype(
+      defaultNativeExternalPrototypes(), callee->getName());
+  return proto != nullptr &&
+         (proto->MaxReturnRegisters <= 1 || proto->NoReturn);
+}
+
+// 标准外部调用是否会在不读取 reg 的前提下把它 clobber 掉。未知原型、
+// 变参调用、非默认调用约定都按“可能读”保守处理。本文件级版本与
+// FunctionProcessor::externalCallClobbersWithoutReading 共用同一逻辑，
+// 供 computeCalleeClobberInfo 的 MustOverwrite 前向检查与
+// isRegisterDeadAfter 共用。
+static bool externalCallClobbersWithoutReadingInfo(const llvm::CallBase &call,
+                                                   llvm::StringRef reg) {
+  if (!isStandardExternalClobberCall(call)) {
+    return false;
+  }
+  if (reg == "R10" || reg == "R11") {
+    return true;
+  }
+  const llvm::Function *callee = call.getCalledFunction();
+  if (callee == nullptr) {
+    return false;
+  }
+  const NativeExternalPrototype *proto = lookupNativeExternalPrototype(
+      defaultNativeExternalPrototypes(), callee->getName());
+  if (proto == nullptr || proto->VarArg || !proto->ParamSlots.empty() ||
+      !proto->CallingConvention.empty()) {
+    return false;
+  }
+  if (reg == "RAX") {
+    return true;
+  }
+  int argIndex = gpArgIndex(reg);
+  return argIndex >= 0 &&
+         proto->FixedArgs <= static_cast<unsigned>(argIndex);
+}
+
+static bool instructionWritesRegisterInfo(const llvm::Instruction &inst,
+                                          llvm::StringRef reg) {
+  if (auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+    return isRegisterGlobal(store->getPointerOperand()) &&
+           registerNameOf(store->getPointerOperand()) == reg;
+  }
+  auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+  if (call == nullptr) {
+    return false;
+  }
+  std::optional<NativeRegisterPartialWriteInfo> partial =
+      parseNativeRegisterPartialWrite(*call);
+  return partial.has_value() && partial->Global != nullptr &&
+         registerNameOf(partial->Global) == reg;
+}
+
+static bool instructionReadsRegisterInfo(const llvm::Instruction &inst,
+                                         llvm::StringRef reg) {
+  if (auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst)) {
+    return isRegisterGlobal(load->getPointerOperand()) &&
+           registerNameOf(load->getPointerOperand()) == reg;
+  }
+  auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+  if (call == nullptr) {
+    return false;
+  }
+  std::optional<NativeRegisterPartialReadInfo> read =
+      parseNativeRegisterPartialRead(*call);
+  return read.has_value() && read->Global != nullptr &&
+         registerNameOf(read->Global) == reg;
+}
+
+// 一条 notdec.partial_write 对 [0, fullWidthBits) 的覆盖位图（文件级
+// 版本，与 FunctionProcessor::partialWriteCoverage 同逻辑）。
+static uint64_t partialWriteCoverageInfo(const llvm::Instruction &inst,
+                                         llvm::StringRef reg,
+                                         uint64_t fullWidthBits,
+                                         uint64_t coverage) {
+  auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+  if (call == nullptr) {
+    return coverage;
+  }
+  std::optional<NativeRegisterPartialWriteInfo> partial =
+      parseNativeRegisterPartialWrite(*call);
+  if (!partial || partial->Global == nullptr ||
+      registerNameOf(partial->Global) != reg ||
+      partial->FullWidth != fullWidthBits) {
+    return coverage;
+  }
+  for (uint64_t bit = partial->BitOffset;
+       bit < partial->BitOffset + partial->WriteWidth &&
+       bit < fullWidthBits && bit < 64;
+       ++bit) {
+    coverage |= uint64_t(1) << bit;
+  }
+  return coverage;
+}
+
+static llvm::Value *stripCastsForClobber(llvm::Value *value) {
+  while (value != nullptr) {
+    if (auto *cast = llvm::dyn_cast<llvm::CastInst>(value)) {
+      // IntToPtr 是地址构造本身，不能剥掉（会丢掉 load 的指针形状）。
+      if (llvm::isa<llvm::IntToPtrInst>(cast)) {
+        break;
+      }
+      value = cast->getOperand(0);
+      continue;
+    }
+    break;
+  }
+  return value;
+}
+
+static bool valueIsFsBase(llvm::Value *value, unsigned depth) {
+  if (value == nullptr || depth > 4) {
+    return false;
+  }
+  value = stripCastsForClobber(value);
+  if (auto *load = llvm::dyn_cast_or_null<llvm::LoadInst>(value)) {
+    return isRegisterGlobal(load->getPointerOperand()) &&
+           registerNameOf(load->getPointerOperand()) == "FS_OFFSET";
+  }
+  if (auto *phi = llvm::dyn_cast_or_null<llvm::PHINode>(value)) {
+    for (llvm::Value *incoming : phi->incoming_values()) {
+      if (!valueIsFsBase(incoming, depth + 1)) {
+        return false;
+      }
+    }
+    return true;
+  }
+  return false;
+}
+
+// `load i64, inttoptr (load @FS_OFFSET + 40)` 形状的当前 canary 读取。
+static bool valueIsFsCanaryLoad(llvm::Value *value, unsigned depth = 0) {
+  if (value == nullptr || depth > 4) {
+    return false;
+  }
+  value = stripCastsForClobber(value);
+  auto *load = llvm::dyn_cast_or_null<llvm::LoadInst>(value);
+  if (load == nullptr) {
+    return false;
+  }
+  auto *integer = llvm::dyn_cast<llvm::IntToPtrInst>(
+      stripCastsForClobber(load->getPointerOperand()));
+  if (integer == nullptr) {
+    return false;
+  }
+  auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(
+      stripCastsForClobber(integer->getOperand(0)));
+  if (binary == nullptr || binary->getOpcode() != llvm::Instruction::Add) {
+    return false;
+  }
+  for (unsigned index = 0; index < 2; ++index) {
+    auto *constant =
+        llvm::dyn_cast<llvm::ConstantInt>(binary->getOperand(index));
+    if (constant != nullptr &&
+        constant->getZExtValue() == 40 &&
+        valueIsFsBase(binary->getOperand(1 - index), depth + 1)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool valueDerivesFromFsCanary(llvm::Value *value, unsigned depth = 0) {
+  if (value == nullptr || depth > 4) {
+    return false;
+  }
+  value = stripCastsForClobber(value);
+  if (valueIsFsCanaryLoad(value)) {
+    return true;
+  }
+  if (auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(value)) {
+    switch (binary->getOpcode()) {
+    case llvm::Instruction::Sub:
+    case llvm::Instruction::Xor:
+    case llvm::Instruction::Add:
+      return valueDerivesFromFsCanary(binary->getOperand(0), depth + 1) ||
+             valueDerivesFromFsCanary(binary->getOperand(1), depth + 1);
+    default:
+      return false;
+    }
+  }
+  if (auto *icmp = llvm::dyn_cast<llvm::ICmpInst>(value)) {
+    return valueDerivesFromFsCanary(icmp->getOperand(0), depth + 1) ||
+           valueDerivesFromFsCanary(icmp->getOperand(1), depth + 1);
+  }
+  return false;
+}
+
+static bool blockCallsStackChkFail(llvm::BasicBlock *block, unsigned depth) {
+  if (block == nullptr || depth > 3) {
+    return false;
+  }
+  bool sawFailCall = false;
+  for (llvm::Instruction &inst : *block) {
+    auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+    if (call == nullptr || isLifterHelperCall(*call)) {
+      continue;
+    }
+    const llvm::Function *callee = call->getCalledFunction();
+    if (callee != nullptr && callee->getName() == "__stack_chk_fail") {
+      sawFailCall = true;
+      continue;
+    }
+    return false;
+  }
+  if (sawFailCall) {
+    return true;
+  }
+  if (auto *branch = llvm::dyn_cast<llvm::BranchInst>(block->getTerminator());
+      branch != nullptr && branch->isUnconditional()) {
+    return blockCallsStackChkFail(branch->getSuccessor(0), depth + 1);
+  }
+  return false;
+}
+
+static bool blockReturnsWithoutReading(llvm::BasicBlock *block,
+                                       llvm::StringRef reg, unsigned depth) {
+  if (block == nullptr || depth > 3) {
+    return false;
+  }
+  for (llvm::Instruction &inst : *block) {
+    if (instructionReadsRegisterInfo(inst, reg)) {
+      return false;
+    }
+    // 非 helper 调用本身就可能在内部读 R（外部/内部 callee 的入口寄存器
+    // 读取在本块不可见），保守拒绝整条返回路径。
+    if (auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+        call != nullptr && !isLifterHelperCall(*call)) {
+      return false;
+    }
+  }
+  if (llvm::isa<llvm::ReturnInst>(block->getTerminator())) {
+    return true;
+  }
+  if (auto *branch = llvm::dyn_cast<llvm::BranchInst>(block->getTerminator());
+      branch != nullptr && branch->isUnconditional()) {
+    return blockReturnsWithoutReading(branch->getSuccessor(0), reg,
+                                      depth + 1);
+  }
+  return false;
+}
+
+// 一条 `store @R` 是否只是栈 canary 校验写。纯局部保守匹配：
+//   - Case 1（值是 sub/xor/icmp 链写回）：其后到块尾无对 R 的语义读、
+//     无真实调用、无再次写 R；
+//   - Case 2（值是普通内存 load 的紧邻加载写）：其后同块必须有唯一一条
+//     写回 @R 的 checkStore（sub/xor 的一个操作数是 FS canary load，
+//     另一个是紧随其后的 load @R，或 early instcombine 前向替换后的
+//     %saved_canary 本身）；原始 store 到 checkStore 之间不允许其它写 R，
+//     只允许被该 bin/icmp 使用的 load @R，全程无非 helper 调用；
+//     checkStore 之后到块尾无任何读写 R 或非 helper 调用；
+//   - 块终结为条件分支，一后继通向只调 __stack_chk_fail 的 fail 块，另一
+//     后继是（经至多几跳无条件分支）直接返回且返回前不再读 R 的 epilogue；
+static bool isStackCanaryCheckWrite(llvm::StoreInst &store,
+                                    llvm::StringRef reg) {
+  if (!isRegisterGlobal(store.getPointerOperand()) ||
+      registerNameOf(store.getPointerOperand()) != reg) {
+    return false;
+  }
+  llvm::BasicBlock *block = store.getParent();
+  if (block == nullptr) {
+    return false;
+  }
+  auto *branch = llvm::dyn_cast<llvm::BranchInst>(block->getTerminator());
+  if (branch == nullptr || !branch->isConditional() ||
+      branch->getNumSuccessors() != 2) {
+    return false;
+  }
+  bool successorsMatch = false;
+  for (unsigned index = 0; index < 2; ++index) {
+    llvm::BasicBlock *successor = branch->getSuccessor(index);
+    if (blockCallsStackChkFail(successor, 0) &&
+        blockReturnsWithoutReading(branch->getSuccessor(1 - index), reg, 0)) {
+      successorsMatch = true;
+      break;
+    }
+  }
+  if (!successorsMatch) {
+    return false;
+  }
+  llvm::Value *value = stripCastsForClobber(store.getValueOperand());
+  if (llvm::isa<llvm::BinaryOperator>(value) ||
+      llvm::isa<llvm::ICmpInst>(value)) {
+    // Case 1：差值/icmp 直接写回后直到 terminator 不得再触碰 R。
+    for (const llvm::Instruction *inst = store.getNextNode();
+         inst != nullptr; inst = inst->getNextNode()) {
+      if (inst == block->getTerminator()) {
+        break;
+      }
+      if (instructionReadsRegisterInfo(*inst, reg) ||
+          instructionWritesRegisterInfo(*inst, reg)) {
+        return false;
+      }
+      if (auto *call = llvm::dyn_cast<llvm::CallBase>(inst);
+          call != nullptr && !isLifterHelperCall(*call)) {
+        return false;
+      }
+    }
+    return valueDerivesFromFsCanary(value);
+  }
+  // Case 2（紧邻加载写）：值是对普通（非寄存器）内存的 load，其后同块
+  // 唯一一条写回 @R 的 checkStore 以 FS canary 与 load @R（或前向替换后
+  // 直接以该 load 的 SSA 值）为操作数做 sub/xor，才是校验链的一环。
+  auto *load = llvm::dyn_cast<llvm::LoadInst>(value);
+  if (load == nullptr || load->isVolatile() || load->isAtomic() ||
+      isRegisterGlobal(load->getPointerOperand())) {
+    return false;
+  }
+  const llvm::StoreInst *checkStore = nullptr;
+  const llvm::BinaryOperator *checkBin = nullptr;
+  // bin 的寄存器侧操作数：同块后续 load @R，或前向替换后的 `value` 本身。
+  const llvm::LoadInst *allowedRegLoad = nullptr;
+  bool sawAllowedRegLoad = false;
+  // 第一遍：全程禁止非 helper 调用与其它写 R，定位唯一的合格 checkStore。
+  for (const llvm::Instruction *inst = store.getNextNode(); inst != nullptr;
+       inst = inst->getNextNode()) {
+    if (inst == block->getTerminator()) {
+      break;
+    }
+    if (auto *call = llvm::dyn_cast<llvm::CallBase>(inst);
+        call != nullptr && !isLifterHelperCall(*call)) {
+      return false;
+    }
+    if (!instructionWritesRegisterInfo(*inst, reg)) {
+      continue;
+    }
+    const auto *candidate = llvm::dyn_cast<llvm::StoreInst>(inst);
+    if (candidate == nullptr || checkStore != nullptr) {
+      // partial_write 写 R、或第二条写 R：不允许。
+      return false;
+    }
+    const auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(
+        stripCastsForClobber(
+            const_cast<llvm::Value *>(candidate->getValueOperand())));
+    if (binary == nullptr || binary->getParent() != block ||
+        (binary->getOpcode() != llvm::Instruction::Sub &&
+         binary->getOpcode() != llvm::Instruction::Xor)) {
+      return false;
+    }
+    const llvm::LoadInst *candidateRegLoad = nullptr;
+    bool qualifies = false;
+    for (unsigned index = 0; index < 2; ++index) {
+      llvm::Value *fsOperand = binary->getOperand(index);
+      llvm::Value *regOperand =
+          stripCastsForClobber(binary->getOperand(1 - index));
+      if (!valueIsFsCanaryLoad(fsOperand)) {
+        continue;
+      }
+      if (auto *operandLoad =
+              llvm::dyn_cast<llvm::LoadInst>(regOperand);
+          operandLoad != nullptr &&
+          isRegisterGlobal(operandLoad->getPointerOperand()) &&
+          registerNameOf(operandLoad->getPointerOperand()) == reg) {
+        candidateRegLoad = operandLoad;
+        qualifies = true;
+      } else if (regOperand == value) {
+        // early instcombine 已把 store 的值前向替换给 sub/xor。
+        qualifies = true;
+      }
+    }
+    if (!qualifies) {
+      return false;
+    }
+    checkStore = candidate;
+    checkBin = binary;
+    allowedRegLoad = candidateRegLoad;
+  }
+  if (checkStore == nullptr) {
+    return false;
+  }
+  // load @R 只允许被该 bin/icmp 使用（前向替换形态下根本没有这条 load）。
+  if (allowedRegLoad != nullptr) {
+    for (const llvm::User *user : allowedRegLoad->users()) {
+      if (user != checkBin && !llvm::isa<llvm::ICmpInst>(user)) {
+        return false;
+      }
+    }
+  }
+  // 第二遍：校验 store 与 checkStore 之间、以及 checkStore 之后到
+  // terminator 的读写纪律（非 helper 调用已在第一遍全程拒绝）。
+  bool pastCheckStore = false;
+  for (const llvm::Instruction *inst = store.getNextNode(); inst != nullptr;
+       inst = inst->getNextNode()) {
+    if (inst == block->getTerminator()) {
+      break;
+    }
+    if (inst == checkStore) {
+      pastCheckStore = true;
+      continue;
+    }
+    if (instructionWritesRegisterInfo(*inst, reg)) {
+      return false;
+    }
+    if (instructionReadsRegisterInfo(*inst, reg)) {
+      if (pastCheckStore || inst != allowedRegLoad) {
+        return false;
+      }
+      sawAllowedRegLoad = true;
+    }
+  }
+  // bin 的寄存器侧若是 load @R，它必须是本块 store 之后的同块 load；
+  // 前向替换形态没有这条 load，不要求。
+  return allowedRegLoad == nullptr || sawAllowedRegLoad;
+}
+
+static std::map<const llvm::Function *, CalleeClobberInfo>
+computeCalleeClobberInfo(llvm::Module &module) {
+  std::map<const llvm::Function *, CalleeClobberInfo> result;
+  std::vector<const llvm::Function *> defined;
+  for (llvm::Function &function : module) {
+    if (!function.isDeclaration()) {
+      defined.push_back(&function);
+      result.emplace(&function, CalleeClobberInfo());
+    }
+  }
+  if (defined.empty()) {
+    return result;
+  }
+  // 反向调用图边（callee -> 直接调用者），与具体寄存器无关。
+  std::map<const llvm::Function *, std::vector<const llvm::Function *>>
+      callersOf;
+  for (const llvm::Function *function : defined) {
+    for (const llvm::Instruction &inst : llvm::instructions(*function)) {
+      auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+      if (call == nullptr || isLifterHelperCall(*call)) {
+        continue;
+      }
+      const llvm::Function *callee = call->getCalledFunction();
+      if (callee != nullptr && result.count(callee) != 0) {
+        callersOf[callee].push_back(function);
+      }
+    }
+  }
+  // Preserves：本地种子（写 R 或外调/间接调）沿反向调用图传播。
+  for (size_t index = 0; index < ClobberCandidateRegisters.size(); ++index) {
+    llvm::StringRef reg = ClobberCandidateRegisters[index];
+    std::set<const llvm::Function *> bad;
+    std::vector<const llvm::Function *> work;
+    auto markBad = [&](const llvm::Function *function) {
+      if (bad.insert(function).second) {
+        work.push_back(function);
+      }
+    };
+    for (const llvm::Function *function : defined) {
+      bool localBad = false;
+      for (const llvm::Instruction &inst : llvm::instructions(*function)) {
+        if (instructionWritesRegisterInfo(inst, reg)) {
+          localBad = true;
+          break;
+        }
+        auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+        if (call == nullptr || isLifterHelperCall(*call)) {
+          continue;
+        }
+        const llvm::Function *callee = call->getCalledFunction();
+        if (callee == nullptr || result.count(callee) == 0) {
+          localBad = true;
+          break;
+        }
+      }
+      if (localBad) {
+        markBad(function);
+      }
+    }
+    for (size_t cursor = 0; cursor < work.size(); ++cursor) {
+      auto found = callersOf.find(work[cursor]);
+      if (found == callersOf.end()) {
+        continue;
+      }
+      for (const llvm::Function *caller : found->second) {
+        markBad(caller);
+      }
+    }
+    uint8_t bit = static_cast<uint8_t>(1u << index);
+    for (const llvm::Function *function : defined) {
+      if (bad.count(function) == 0) {
+        result[function].Preserves =
+            static_cast<uint8_t>(result[function].Preserves | bit);
+      }
+    }
+  }
+  // Must/May 反向扫描：mayMode=false 时只有 Must 内部调用算 clobber 停止；
+  // mayMode=true 时 May（以及 Must）内部调用也算。
+  // 例外（!mayMode，非 RDX）：顺序为「必达外调 -> May 内部调用 -> ret」
+  // 时，May 调用只是尾随噪声，须穿过它继续向回溯寻找前序必达外调
+  // （见下方分支注释）；裸 May 本身不置 sawClobber，不升级为 Must。
+  auto scanClobber = [&](const llvm::Function *function, llvm::StringRef reg,
+                         bool mayMode) -> bool {
+    struct WorkItem {
+      llvm::BasicBlock *Block = nullptr;
+      llvm::Instruction *Stop = nullptr;
+      bool FullBlock = false;
+    };
+    std::vector<llvm::Instruction *> returns;
+    auto *mutableFunction = const_cast<llvm::Function *>(function);
+    for (llvm::Instruction &inst : llvm::instructions(*mutableFunction)) {
+      if (llvm::isa<llvm::ReturnInst>(&inst)) {
+        returns.push_back(&inst);
+      }
+    }
+    if (returns.empty()) {
+      return false;
+    }
+    int regIndex = clobberRegisterIndex(reg);
+    uint8_t bit = static_cast<uint8_t>(1u << regIndex);
+    std::vector<WorkItem> work;
+    for (llvm::Instruction *ret : returns) {
+      work.push_back({ret->getParent(), ret, false});
+    }
+    llvm::SmallPtrSet<llvm::BasicBlock *, 32> visited;
+    constexpr size_t MaxInstructions = 32768;
+    size_t scanned = 0;
+    bool sawClobber = false;
+    bool allClobbered = true;
+    while (!work.empty()) {
+      WorkItem item = work.back();
+      work.pop_back();
+      if (item.Block == nullptr) {
+        allClobbered = false;
+        continue;
+      }
+      if (item.FullBlock && !visited.insert(item.Block).second) {
+        continue;
+      }
+      llvm::Instruction *inst =
+          item.FullBlock ? item.Block->getTerminator() : item.Stop;
+      bool stopped = false;
+      for (; inst != nullptr; inst = inst->getPrevNode()) {
+        if (++scanned > MaxInstructions) {
+          allClobbered = false;
+          stopped = true;
+          break;
+        }
+        if (instructionWritesRegisterInfo(*inst, reg)) {
+          auto *store = llvm::dyn_cast<llvm::StoreInst>(inst);
+          if (store != nullptr && isStackCanaryCheckWrite(*store, reg)) {
+            continue;
+          }
+          allClobbered = false;
+          stopped = true;
+          break;
+        }
+        auto *call = llvm::dyn_cast<llvm::CallBase>(inst);
+        if (call == nullptr || isLifterHelperCall(*call)) {
+          continue;
+        }
+        const llvm::Function *callee = call->getCalledFunction();
+        if (callee != nullptr && !callee->isDeclaration()) {
+          auto found = result.find(callee);
+          if (found != result.end()) {
+            const CalleeClobberInfo &info = found->second;
+            if ((info.Preserves & bit) != 0) {
+              continue;
+            }
+            if ((info.MustExternalClobber & bit) != 0 ||
+                (mayMode && (info.MayExternalClobber & bit) != 0)) {
+              sawClobber = true;
+              stopped = true;
+              break;
+            }
+            // !mayMode 穿透尾随 May 调用：如 fwrite -> May 内部调用 -> ret，
+            // 前序 fwrite 已是必达 clobber，停在 May 处会漏掉 Must。
+            // 不置 sawClobber，避免把裸 May 误升为 Must；穿透后若走到
+            // 入口仍无 clobber，allClobbered 照常被清零。
+            // RDX 是 ABI 返回寄存器（其余候选已不含 RAX），May 调用可能
+            // 刚写回返回值，仍停步拒绝；May==0 的纯写非 Preserve 调用
+            // 也不穿透，落下方拒绝。
+            if (!mayMode && reg != "RDX" &&
+                (info.MayExternalClobber & bit) != 0) {
+              continue;
+            }
+          }
+          allClobbered = false;
+          stopped = true;
+          break;
+        }
+        if (externalCallClobbersRegister(*call, reg)) {
+          sawClobber = true;
+          stopped = true;
+          break;
+        }
+        allClobbered = false;
+        stopped = true;
+        break;
+      }
+      if (stopped) {
+        continue;
+      }
+      if (llvm::pred_empty(item.Block)) {
+        allClobbered = false;
+        continue;
+      }
+      for (llvm::BasicBlock *predecessor : llvm::predecessors(item.Block)) {
+        work.push_back({predecessor, nullptr, true});
+      }
+    }
+    return mayMode ? sawClobber : (allClobbered && sawClobber);
+  };
+  // MustOverwriteBeforeRead 前向检查：从入口出发，每条到达的指令依次
+  // 检查全宽写/partial_write 覆盖、寄存器读、非 helper 调用与终结；
+  // 任一路径在覆写前读 R、返回、或遇上不能证明 killed 的调用都返回
+  // false。active 集合拒绝环/回边，块数/指令数双上限保证有界。
+  auto mustOverwriteBeforeRead = [&](const llvm::Function *function,
+                                     llvm::StringRef reg) -> bool {
+    if (function == nullptr || function->isDeclaration() ||
+        function->empty()) {
+      return false;
+    }
+    uint16_t bit = mustOverwriteRegisterBit(reg);
+    if (bit == 0) {
+      return false;
+    }
+    const llvm::DataLayout &layout =
+        function->getParent()->getDataLayout();
+    constexpr size_t MaxBlocks = 64;
+    constexpr size_t MaxInstructions = 4096;
+    llvm::SmallPtrSet<llvm::BasicBlock *, 16> active;
+    std::set<std::tuple<llvm::BasicBlock *, llvm::Instruction *, uint64_t>>
+        done;
+    size_t blocks = 0;
+    size_t scanned = 0;
+    std::function<bool(llvm::BasicBlock *, llvm::Instruction *, uint64_t)>
+        visit = [&](llvm::BasicBlock *block, llvm::Instruction *inst,
+                    uint64_t coverage) -> bool {
+      if (block == nullptr || active.count(block) != 0) {
+        return false;
+      }
+      auto doneKey = std::make_tuple(block, inst, coverage);
+      if (done.count(doneKey) != 0) {
+        return true;
+      }
+      if (++blocks > MaxBlocks) {
+        return false;
+      }
+      active.insert(block);
+      auto succeed = [&]() {
+        active.erase(block);
+        done.insert(doneKey);
+        return true;
+      };
+      for (; inst != nullptr; inst = inst->getNextNode()) {
+        if (++scanned > MaxInstructions) {
+          active.erase(block);
+          return false;
+        }
+        if (auto *store = llvm::dyn_cast<llvm::StoreInst>(inst);
+            store != nullptr &&
+            isRegisterGlobal(store->getPointerOperand()) &&
+            registerNameOf(store->getPointerOperand()) == reg &&
+            layout.getTypeStoreSize(
+                store->getValueOperand()->getType())
+                    .getFixedValue() >= 8) {
+          return succeed();
+        }
+        coverage = partialWriteCoverageInfo(*inst, reg, 64, coverage);
+        if (auto *store = llvm::dyn_cast<llvm::StoreInst>(inst);
+            store != nullptr &&
+            isRegisterGlobal(store->getPointerOperand()) &&
+            registerNameOf(store->getPointerOperand()) == reg) {
+          uint64_t storedBits = std::min<uint64_t>(
+              layout
+                  .getTypeStoreSize(
+                      store->getValueOperand()->getType())
+                  .getFixedValue() *
+                  8,
+              64);
+          for (uint64_t storedBit = 0; storedBit < storedBits;
+               ++storedBit) {
+            coverage |= uint64_t(1) << storedBit;
+          }
+        }
+        if (coverage == ~uint64_t(0)) {
+          return succeed();
+        }
+        if (instructionReadsRegisterInfo(*inst, reg)) {
+          active.erase(block);
+          return false;
+        }
+        if (auto *call = llvm::dyn_cast<llvm::CallBase>(inst);
+            call != nullptr && !isLifterHelperCall(*call)) {
+          const llvm::Function *callee = call->getCalledFunction();
+          bool killed = false;
+          if (callee != nullptr && !callee->isDeclaration()) {
+            auto found = result.find(callee);
+            killed = found != result.end() &&
+                     (found->second.MustOverwriteBeforeRead & bit) != 0;
+          } else if (externalCallClobbersWithoutReadingInfo(*call, reg)) {
+            killed = true;
+          }
+          if (killed) {
+            return succeed();
+          }
+          active.erase(block);
+          return false;
+        }
+        if (llvm::isa<llvm::ReturnInst>(inst) ||
+            llvm::isa<llvm::UnreachableInst>(inst)) {
+          active.erase(block);
+          return false;
+        }
+        if (inst->isTerminator()) {
+          if (inst->getNumSuccessors() == 0) {
+            active.erase(block);
+            return false;
+          }
+          for (unsigned successor = 0;
+               successor < inst->getNumSuccessors(); ++successor) {
+            llvm::BasicBlock *next = inst->getSuccessor(successor);
+            if (!visit(next, &next->front(), coverage)) {
+              active.erase(block);
+              return false;
+            }
+          }
+          return succeed();
+        }
+      }
+      active.erase(block);
+      return false;
+    };
+    return visit(const_cast<llvm::BasicBlock *>(
+                     &function->getEntryBlock()),
+                 const_cast<llvm::Instruction *>(
+                     &function->getEntryBlock().front()),
+                 0);
+  };
+  for (unsigned round = 0; round < 16; ++round) {
+    bool changed = false;
+    for (const llvm::Function *function : defined) {
+      CalleeClobberInfo &info = result[function];
+      for (size_t index = 0; index < ClobberCandidateRegisters.size();
+           ++index) {
+        uint8_t bit = static_cast<uint8_t>(1u << index);
+        llvm::StringRef reg = ClobberCandidateRegisters[index];
+        if ((info.MustExternalClobber & bit) == 0 &&
+            scanClobber(function, reg, false)) {
+          info.MustExternalClobber =
+              static_cast<uint8_t>(info.MustExternalClobber | bit);
+          changed = true;
+        }
+        if ((info.MayExternalClobber & bit) == 0 &&
+            scanClobber(function, reg, true)) {
+          info.MayExternalClobber =
+              static_cast<uint8_t>(info.MayExternalClobber | bit);
+          changed = true;
+        }
+      }
+      for (size_t index = 0; index < MustOverwriteCandidateRegisters.size();
+           ++index) {
+        uint16_t bit = static_cast<uint16_t>(1u << index);
+        llvm::StringRef reg = MustOverwriteCandidateRegisters[index];
+        if ((info.MustOverwriteBeforeRead & bit) == 0 &&
+            mustOverwriteBeforeRead(function, reg)) {
+          info.MustOverwriteBeforeRead =
+              static_cast<uint16_t>(info.MustOverwriteBeforeRead | bit);
+          changed = true;
+        }
+      }
+    }
+    if (!changed) {
+      break;
+    }
+  }
+  return result;
+}
+
 
 // value 是否被当作内存指针使用（或经过算术/phi 之后被当作指针），
 // 同时记录"从 value 到访存点累积的常量偏移"。
@@ -741,13 +1606,13 @@ public:
                     const NativeAbiSpec &abi,
                     const std::map<const llvm::Function *, CalleeStackInfo>
                         &calleeInfo,
+                    const std::map<const llvm::Function *, CalleeClobberInfo>
+                        &clobberInfo,
                     const NativeStackPadSlotOptions &options,
-                    NativeStackPadSlotSummary &summary,
-                    const llvm::SmallPtrSet<const llvm::Function *, 32>
-                        &mustCallExternal)
+                    NativeStackPadSlotSummary &summary)
       : F(function), SP(stackPointer), SPName(stackPointerName), Abi(abi),
-        CalleeInfo(calleeInfo), Options(options), Summary(summary),
-        MustCallExternal(mustCallExternal),
+        CalleeInfo(calleeInfo), ClobberInfo(clobberInfo), Options(options),
+        Summary(summary),
         Addresses(function, stackPointer, stackPointerName),
         Layout(function.getParent()->getDataLayout()) {
     if (const char *trace = getenv("NOTDEC_TRACE_PAD")) {
@@ -760,11 +1625,14 @@ public:
     collectReclaimCandidates();
     identifyCallsitePads();
     identifyProloguePad();
-    identifyFp80DoublePushPads();
-    identifyClobberedCallsitePads();
     Summary.PadPushesFound += CallsitePadPushes.size();
+    // 先定 PendingReclaims 并做成对定点，再跑 fp80/clobber 块内识别：
+    // isDeadPadReclaim 需要稳定的 PopRecord.Rewrite（经 PopRecordByLoad
+    // 复用）；后跑的识别也不会反过来干扰成对定点。
     decideReclaims();
     applyPairFixpoint();
+    identifyFp80DoublePushPads();
+    identifyClobberedCallsitePads();
     if (Options.Rewrite) {
       applyRewrites();
     }
@@ -1392,6 +2260,11 @@ private:
            high128 > static_cast<__int128>(low);
   }
 
+  static bool isLongDoubleStoreValue(const llvm::StoreInst &store) {
+    llvm::Type *type = store.getValueOperand()->getType();
+    return type->isIntegerTy(80) || type->isX86_FP80Ty();
+  }
+
   bool isStackPointerValue(const llvm::Value *value) const {
     return isRegisterGlobal(value) && registerNameOf(value) == SPName;
   }
@@ -1458,8 +2331,52 @@ private:
     return true;
   }
 
-  // 从 load @REG 反向做有界 CFG 搜索：每条路径必须停在标准外部声明调用上，
-  // 不能经过该寄存器的任何写、内部/间接调用或函数入口。
+  // push 候选比 ret 死值判定多放行 RDX（返回寄存器仍由 clobber 证据与
+  // RDX 外部原型规则把关），RAX 与 callee-saved 仍不放行。
+  bool isClobberCandidateForPush(llvm::StringRef name) const {
+    return clobberRegisterIndex(name) >= 0 &&
+           CalleeSaved.count(name.str()) == 0 && name != SPName;
+  }
+
+  bool isKnownNoReturnExternalCall(const llvm::CallBase &call) const {
+    const llvm::Function *callee = call.getCalledFunction();
+    if (callee == nullptr || !callee->isDeclaration()) {
+      return false;
+    }
+    const NativeExternalPrototype *proto = lookupNativeExternalPrototype(
+        defaultNativeExternalPrototypes(), callee->getName());
+    return proto != nullptr && proto->NoReturn;
+  }
+
+  // 确定不读栈实参的调用：内部函数 D 已知为 0，或已知原型非变参外部
+  // 函数的全部实参都落在寄存器里（FixedArgs <= 6 且无显式寄存器槽表）。
+  bool isZeroStackArgCall(const llvm::CallBase &call) const {
+    const llvm::Function *callee = call.getCalledFunction();
+    if (callee == nullptr) {
+      return false;
+    }
+    if (!callee->isDeclaration()) {
+      auto found = CalleeInfo.find(callee);
+      if (found == CalleeInfo.end()) {
+        return false;
+      }
+      const CalleeStackInfo &info = found->second;
+      return info.Known && !info.Variadic && !info.Escaped &&
+             !info.Incomplete && info.Bytes == 0;
+    }
+    const NativeExternalPrototype *proto = lookupNativeExternalPrototype(
+        defaultNativeExternalPrototypes(), callee->getName());
+    return proto != nullptr && !proto->VarArg && proto->FixedArgs <= 6 &&
+           proto->ParamSlots.empty();
+  }
+
+  // 从 load @REG 反向做有界 CFG 搜索：每条路径必须停在能 clobber 该寄存器的
+  // 调用上（标准外部声明，或摘要判定为 Must/May 的内部调用），不能经过该
+  // 寄存器的任何写（ignoredWrites 中的回收 pop 写除外）。May 摘要只在与
+  // load @REG 同块直连、且寄存器不是 RDX 时才算 clobber 停止，杜绝
+  // discriminated-union 返回寄存器误杀。路径到达函数入口时只有 R11（非形参、
+  // 非返回值、非静态链、非 callee-saved，入口必未定义）允许不再继续寻找，
+  // 但整次搜索仍须至少见过一次 clobber。
   bool hasPureExternalClobber(
       llvm::LoadInst &load, llvm::StringRef registerName,
       const llvm::SmallPtrSetImpl<llvm::StoreInst *> *ignoredWrites = nullptr) {
@@ -1475,6 +2392,9 @@ private:
     constexpr size_t MaxInstructions = 32768;
     size_t scanned = 0;
     bool sawClobber = false;
+    int regIndex = clobberRegisterIndex(registerName);
+    uint8_t regBit =
+        regIndex >= 0 ? static_cast<uint8_t>(1u << regIndex) : uint8_t(0);
     while (!work.empty()) {
       WorkItem item = work.back();
       work.pop_back();
@@ -1510,9 +2430,30 @@ private:
           continue;
         }
         const llvm::Function *callee = call->getCalledFunction();
-        bool mustCallBarrier =
-            callee != nullptr && MustCallExternal.count(callee) != 0;
-        if (!isStandardExternalClobber(*call) && !mustCallBarrier) {
+        if (callee != nullptr && !callee->isDeclaration()) {
+          auto found = ClobberInfo.find(callee);
+          if (found == ClobberInfo.end() || regBit == 0) {
+            return false;
+          }
+          const CalleeClobberInfo &info = found->second;
+          if ((info.Preserves & regBit) != 0) {
+            continue;
+          }
+          if ((info.MustExternalClobber & regBit) != 0) {
+            sawClobber = true;
+            stopped = true;
+            break;
+          }
+          if ((info.MayExternalClobber & regBit) != 0 &&
+              registerName != "RDX" &&
+              call->getParent() == load.getParent()) {
+            sawClobber = true;
+            stopped = true;
+            break;
+          }
+          return false;
+        }
+        if (!externalCallClobbersRegister(*call, registerName)) {
           return false;
         }
         sawClobber = true;
@@ -1523,7 +2464,12 @@ private:
         continue;
       }
       if (llvm::pred_empty(item.Block)) {
-        return false;
+        if (registerName != "R11") {
+          return false;
+        }
+        // R11 在入口必未定义：这条路径不再向前找，但整次搜索必须
+        // 至少在别的路径上见过一次 clobber（最终由 sawClobber 把关）。
+        continue;
       }
       for (llvm::BasicBlock *predecessor : llvm::predecessors(item.Block)) {
         work.push_back({predecessor, nullptr, true});
@@ -1535,11 +2481,15 @@ private:
   struct ForwardLayoutOptions {
     ForwardLayoutOptions()
         : InitialDelta(-8), PadLow(-8), PadHigh(0), IsFp80Pair(false),
-          TrustedReclaimLoads(nullptr), IgnoredReads(nullptr) {}
+          RequireKnownCalleeD(false), TrustedReclaimLoads(nullptr),
+          IgnoredReads(nullptr) {}
     int64_t InitialDelta;
     int64_t PadLow;
     int64_t PadHigh;
     bool IsFp80Pair;
+    // 块内已知 D 模式：要求每个可达非 noreturn 调用都是 D 精确已知的
+    // 内部函数且布局逐字节对齐（见 validateForwardLayout）。
+    bool RequireKnownCalleeD;
     // 共归纳不动点中已收集、待确认的回收 pop load：临时信任其死值，
     // 最终由不动点收缩保证（见 identifyClobberedCallsitePads）。
     const llvm::SmallPtrSetImpl<llvm::LoadInst *> *TrustedReclaimLoads;
@@ -1621,7 +2571,14 @@ private:
           }
           std::optional<int64_t> offset =
               pointerDelta(deltas, store->getPointerOperand());
-          if (offset &&
+          // fp80 槽在调用前允许同槽 -16 位置（options.PadLow）的非
+          // volatile/non-atomic i80/x86_fp80 覆写复用；与 verifyReclaim
+          // 的调用后复用（sawLongDoubleReuse）同理。
+          bool isFp80Reuse = offset && options.IsFp80Pair &&
+                             *offset == options.PadLow &&
+                             !store->isVolatile() && !store->isAtomic() &&
+                             isLongDoubleStoreValue(*store);
+          if (offset && !isFp80Reuse &&
               overlapsRange(
                   *offset,
                   storeSizeOf(store->getValueOperand()->getType()),
@@ -1649,23 +2606,46 @@ private:
               active.erase(block);
               return false;
             }
-          } else {
-            if (currentDelta > -16 || (-currentDelta) % 16 != 0) {
-              active.erase(block);
-              return false;
-            }
-            llvm::Function *callee = call->getCalledFunction();
+          } else if (currentDelta > -16 || (-currentDelta) % 16 != 0) {
+            active.erase(block);
+            return false;
+          }
+          if (isKnownNoReturnExternalCall(*call)) {
+            active.erase(block);
+            done.insert(block);
+            return true;
+          }
+          llvm::Function *callee = call->getCalledFunction();
+          if (options.RequireKnownCalleeD) {
+            // 块内已知 D 模式：每个可达非 noreturn 调用都必须是 D 精确
+            // 已知的内部函数，且栈实参字节数与当前 outgoing 区布局对齐。
+            bool calleeMatches = false;
             if (callee != nullptr && !callee->isDeclaration()) {
               auto found = CalleeInfo.find(callee);
               if (found != CalleeInfo.end()) {
                 const CalleeStackInfo &info = found->second;
-                if (info.Known && !info.Variadic && !info.Escaped &&
-                    !info.Incomplete &&
-                    info.Bytes !=
-                        static_cast<uint64_t>(-currentDelta - 8)) {
-                  active.erase(block);
-                  return false;
-                }
+                calleeMatches =
+                    info.Known && !info.Variadic && !info.Escaped &&
+                    !info.Incomplete && info.Bytes % 16 == 8 &&
+                    info.Bytes ==
+                        static_cast<uint64_t>(-currentDelta - 8);
+              }
+            }
+            if (!calleeMatches) {
+              active.erase(block);
+              return false;
+            }
+          } else if (!options.IsFp80Pair && callee != nullptr &&
+                     !callee->isDeclaration()) {
+            auto found = CalleeInfo.find(callee);
+            if (found != CalleeInfo.end()) {
+              const CalleeStackInfo &info = found->second;
+              if (info.Known && !info.Variadic && !info.Escaped &&
+                  !info.Incomplete &&
+                  info.Bytes !=
+                      static_cast<uint64_t>(-currentDelta - 8)) {
+                active.erase(block);
+                return false;
               }
             }
           }
@@ -1717,6 +2697,8 @@ private:
     llvm::Instruction *inst = call.getNextNode();
     int64_t delta = callDelta;
     unsigned branchHops = 0;
+    unsigned crossedZeroArgCalls = 0;
+    bool sawLongDoubleReuse = false;
     size_t scanned = 0;
     while (true) {
       if (inst == nullptr) {
@@ -1729,6 +2711,18 @@ private:
         }
         if (auto *otherCall = llvm::dyn_cast<llvm::CallBase>(inst)) {
           if (!isLifterHelper(*otherCall)) {
+            if (isKnownNoReturnExternalCall(*otherCall)) {
+              return true;
+            }
+            if (options.IsFp80Pair && sawLongDoubleReuse) {
+              sawLongDoubleReuse = false;
+              continue;
+            }
+            if (delta <= -16 && (-delta) % 16 == 0 &&
+                crossedZeroArgCalls < 3 && isZeroStackArgCall(*otherCall)) {
+              ++crossedZeroArgCalls;
+              continue;
+            }
             return false;
           }
           continue;
@@ -1779,6 +2773,14 @@ private:
               return true;
             }
             continue;
+          }
+          if (options.IsFp80Pair && !store->isVolatile() &&
+              !store->isAtomic() && isLongDoubleStoreValue(*store)) {
+            std::optional<int64_t> offset =
+                pointerDelta(deltas, store->getPointerOperand());
+            if (offset && *offset == options.PadLow) {
+              sawLongDoubleReuse = true;
+            }
           }
           continue;
         }
@@ -1835,8 +2837,9 @@ private:
       return false;
     }
     std::string popRegister = registerNameOf(store->getPointerOperand());
-    if (popRegister.empty() || popRegister == SPName ||
-        CalleeSaved.count(popRegister) != 0) {
+    // callee-saved pop 不在此直接拒绝：仅当 PopRecord 已定稿 Rewrite
+    // （PopRecordByLoad 复用）或本地全宽覆写能证明死值时才放行，见下。
+    if (popRegister.empty() || popRegister == SPName) {
       return false;
     }
     if (options.TrustedReclaimLoads != nullptr &&
@@ -1844,7 +2847,20 @@ private:
       verified.insert(&load);
       return true;
     }
-    if (!isRegisterDeadAfter(*store, popRegister, options.IgnoredReads)) {
+    // PopRecord 已被 applyPairFixpoint 定稿为 Rewrite（applyRewrites
+    // 会直接删除这条 load 与 RegisterStore）：回收集里复用该结论，
+    // 不再用 RequireLocalOverwriteOnly 的 isRegisterDeadAfter 反过来
+    // 拒绝 callee-saved pop（如 pop %r14/%r15 后无本地覆写直接返回）。
+    auto recordFound = PopRecordByLoad.find(&load);
+    if (recordFound != PopRecordByLoad.end() &&
+        recordFound->second->Rewrite) {
+      verified.insert(&load);
+      return true;
+    }
+    const bool requireLocalOverwriteOnly =
+        CalleeSaved.count(popRegister) != 0;
+    if (!isRegisterDeadAfter(*store, popRegister, options.IgnoredReads,
+                             requireLocalOverwriteOnly)) {
       return false;
     }
     verified.insert(&load);
@@ -1883,26 +2899,11 @@ private:
 
   // 标准外部调用是否会在不读取 registerName 的前提下把它 clobber 掉。
   // 未知原型、变参调用、非默认调用约定都按“可能读”保守处理。
+  // 逻辑本体在文件级 externalCallClobbersWithoutReadingInfo，与
+  // computeCalleeClobberInfo 的 MustOverwrite 前向检查共用。
   bool externalCallClobbersWithoutReading(const llvm::CallBase &call,
                                           llvm::StringRef registerName) const {
-    if (!isStandardExternalClobber(call)) {
-      return false;
-    }
-    if (registerName == "R10" || registerName == "R11") {
-      return true;
-    }
-    const NativeExternalPrototype *proto = lookupNativeExternalPrototype(
-        defaultNativeExternalPrototypes(), call.getCalledFunction()->getName());
-    if (proto == nullptr || proto->VarArg || !proto->ParamSlots.empty() ||
-        !proto->CallingConvention.empty()) {
-      return false;
-    }
-    if (registerName == "RAX") {
-      return true;
-    }
-    int argIndex = gpArgIndex(registerName);
-    return argIndex >= 0 &&
-           proto->FixedArgs <= static_cast<unsigned>(argIndex);
+    return externalCallClobbersWithoutReadingInfo(call, registerName);
   }
 
   static uint64_t maskForBits(uint64_t bitOffset, uint64_t width) {
@@ -1956,13 +2957,18 @@ private:
   }
 
   // pop 出来的值在后续所有前向路径上是否在第一次被读之前就被全宽覆写、
-  // 被不读它的标准外部调用 clobber，或到达 ret。按位掩码跟踪部分覆写，
-  // UnreachableInst 视为安全终结；有界 full-block visited 迭代 worklist
-  // 正确处理无读循环。ignoredReads 中的 load 视为已被消除的读而跳过。
+  // 被不读它的标准外部调用 clobber、被已知 MustOverwriteBeforeRead 的内部
+  // 调用覆写，或到达 ret。按位掩码跟踪部分覆写，UnreachableInst 视为安全
+  // 终结；有界 full-block visited 迭代 worklist 正确处理无读循环。
+  // ignoredReads 中的 load 视为已被消除的读而跳过。
+  // RequireLocalOverwriteOnly（callee-saved 目标用）：只有本地全宽覆写
+  // 才算死亡依据，非 helper 调用、ret 与 unreachable 都保守拒绝——绝不把
+  // 外部 clobber 或 ret 当成 callee-saved 死亡依据。
   bool isRegisterDeadAfter(
       llvm::StoreInst &popStore, llvm::StringRef registerName,
       const llvm::SmallPtrSetImpl<const llvm::LoadInst *> *ignoredReads =
-          nullptr) {
+          nullptr,
+      bool RequireLocalOverwriteOnly = false) {
     constexpr size_t MaxDeadBlocks = 512;
     constexpr size_t MaxDeadInsts = 65536;
     const uint64_t fullWidth =
@@ -2002,6 +3008,9 @@ private:
           return false;
         }
         if (llvm::isa<llvm::UnreachableInst>(inst)) {
+          if (RequireLocalOverwriteOnly) {
+            return false;
+          }
           terminatedPath = true;
           break;
         }
@@ -2068,6 +3077,9 @@ private:
           if (isLifterHelper(*call)) {
             continue;
           }
+          if (RequireLocalOverwriteOnly) {
+            return false;
+          }
           if (calledFn != nullptr &&
               isLeafInternalWithoutRegisterRead(*calledFn, registerName)) {
             continue;
@@ -2076,10 +3088,21 @@ private:
             terminatedPath = true;
             break;
           }
+          if (calledFn != nullptr && !calledFn->isDeclaration()) {
+            uint16_t mustBit = mustOverwriteRegisterBit(registerName);
+            auto found =
+                mustBit != 0 ? ClobberInfo.find(calledFn) : ClobberInfo.end();
+            if (found != ClobberInfo.end() &&
+                (found->second.MustOverwriteBeforeRead & mustBit) != 0) {
+              terminatedPath = true;
+              break;
+            }
+          }
           return false;
         }
         if (llvm::isa<llvm::ReturnInst>(inst)) {
-          if (!isClobberEligibleRegister(registerName)) {
+          if (RequireLocalOverwriteOnly ||
+              !isClobberEligibleRegister(registerName)) {
             return false;
           }
           terminatedPath = true;
@@ -2285,6 +3308,7 @@ private:
     llvm::LoadInst *Load = nullptr;
     std::string Register;
     ValueDeltaMap Shifted;
+    bool RequireKnownCalleeD = false;
   };
 
   struct CandPop {
@@ -2307,6 +3331,7 @@ private:
     ValueDeltaMap shifted = cand.Shifted;
     llvm::SmallPtrSet<llvm::LoadInst *, 8> verified;
     ForwardLayoutOptions options;
+    options.RequireKnownCalleeD = cand.RequireKnownCalleeD;
     options.TrustedReclaimLoads = &trustedLoads;
     options.IgnoredReads = ignoredReads;
     if (!validateForwardLayout(*cand.Store, shifted, verified, options)) {
@@ -2358,7 +3383,7 @@ private:
       return false;
     }
     std::string registerName = registerNameOf(value->getPointerOperand());
-    if (!isClobberEligibleRegister(registerName) || !value->hasOneUse() ||
+    if (registerName.empty() || registerName == SPName || !value->hasOneUse() ||
         *value->user_begin() != &store) {
       return false;
     }
@@ -2383,6 +3408,20 @@ private:
     cand.Register = registerName;
     for (const auto &entry : deltas) {
       cand.Shifted[entry.first] = entry.second - prePushDelta;
+    }
+    // 块内已知 D 调用点：全局 SP 不可知（动态 alloca/VLA）时跳过 clobber
+    // 检查，要求前向每个调用都是 D 精确已知的内部函数且布局逐字节对齐。
+    // 该模式不通过时仍可走 clobber 路径（动态 SP 下的外部调用点补位）。
+    if (!Addresses.stackPointerBefore(store)) {
+      cand.RequireKnownCalleeD = true;
+      if (validateClobberedPushCandidate(cand, trustedLoads, nullptr)) {
+        out.push_back(cand);
+        return true;
+      }
+      cand.RequireKnownCalleeD = false;
+    }
+    if (!isClobberCandidateForPush(registerName)) {
+      return false;
     }
     if (!validateClobberedPushCandidate(cand, trustedLoads, nullptr)) {
       return false;
@@ -2516,6 +3555,21 @@ private:
             bool accepted = high != nullptr && low != nullptr &&
                             high != low && !isAlreadyTaken(high) &&
                             !isAlreadyTaken(low);
+            if (accepted) {
+              // 两条 push 的值若是 volatile/atomic/SP 寄存器 load，删除
+              // store 会丢掉 volatile 读副作用或误判 SP 值，整体拒绝。
+              for (llvm::StoreInst *taken : {high, low}) {
+                if (auto *pushLoad = llvm::dyn_cast<llvm::LoadInst>(
+                        taken->getValueOperand())) {
+                  if (pushLoad->isVolatile() || pushLoad->isAtomic() ||
+                      registerNameOf(pushLoad->getPointerOperand()) ==
+                          SPName) {
+                    accepted = false;
+                    break;
+                  }
+                }
+              }
+            }
             if (accepted) {
               ValueDeltaMap shifted;
               for (const auto &entry : deltas) {
@@ -3069,8 +4123,10 @@ private:
       }
       std::vector<CandPush> nextPushes;
       for (CandPush &push : activePushes) {
-        if (!hasPureExternalClobber(*push.Load, push.Register,
-                                    &ignoredWrites) ||
+        bool pushOk = push.RequireKnownCalleeD ||
+                      hasPureExternalClobber(*push.Load, push.Register,
+                                             &ignoredWrites);
+        if (!pushOk ||
             !validateClobberedPushCandidate(push, activePopLoads,
                                             &ignoredReads)) {
           changed = true;
@@ -3194,6 +4250,11 @@ private:
       record.Register = registerNameOf(store->getPointerOperand());
       record.Offset = access->Address.Offset;
       PendingReclaims.push_back(record);
+    }
+    // PendingReclaims 后续不再增删元素（只改字段），这里建 load -> 记录的
+    // 索引给 isDeadPadReclaim 复用 PopRecord 的 Rewrite 结论。
+    for (PopRecord &record : PendingReclaims) {
+      PopRecordByLoad[record.Load] = &record;
     }
   }
 
@@ -3791,9 +4852,9 @@ private:
   llvm::StringRef SPName;
   const NativeAbiSpec &Abi;
   const std::map<const llvm::Function *, CalleeStackInfo> &CalleeInfo;
+  const std::map<const llvm::Function *, CalleeClobberInfo> &ClobberInfo;
   const NativeStackPadSlotOptions &Options;
   NativeStackPadSlotSummary &Summary;
-  const llvm::SmallPtrSet<const llvm::Function *, 32> &MustCallExternal;
   NativeStackAddressAnalysis Addresses;
   const llvm::DataLayout &Layout;
   std::set<std::string> CalleeSaved;
@@ -3822,6 +4883,9 @@ private:
   std::vector<llvm::StoreInst *> PendingProloguePushes;
   std::vector<llvm::StoreInst *> PendingClobberedPushes;
   std::vector<PopRecord> PendingReclaims;
+  // load -> PopRecord 索引（collectReclaimCandidates 末尾建立；元素只改
+  // 字段不增删，指针稳定）。供 isDeadPadReclaim 复用已定稿的 Rewrite 结论。
+  std::map<llvm::LoadInst *, PopRecord *> PopRecordByLoad;
   // fp80 双 push 的值 load（可能是两条 store 共享的同一条 CSE load）：
   // 删除 store 后应一并消失，共归纳不动点里也忽略对它的读。
   llvm::SmallPtrSet<llvm::LoadInst *, 16> Fp80ErasedPushLoads;
@@ -3929,131 +4993,8 @@ runNativeStackPadSlotPhase(llvm::Module &module,
     }
   }
 
-  // 模块级 MustCallExternal 最小不动点（最多 8 轮）：在全部返回路径上
-  // 都执行标准外部调用（或已入集的 must-call-external 内部调用）的
-  // 内部 callee。这类 callee 在 SysV 下不可能跨调用保留非返回
-  // caller-saved 寄存器，可在 hasPureExternalClobber 中作 clobber 屏障。
-  llvm::SmallPtrSet<const llvm::Function *, 32> mustCallExternal;
-  {
-    auto isStubName = [](llvm::StringRef name) {
-      return name == "__tls_get_addr" ||
-             name.starts_with("_dl_runtime_resolve") ||
-             name == "__fentry__" || name == "mcount" || name == "_mcount" ||
-             name == "__cyg_profile_func_enter" ||
-             name == "__cyg_profile_func_exit" || name == "__morestack";
-    };
-    auto isHelperCall = [](const llvm::CallBase &call) {
-      const llvm::Function *callee = call.getCalledFunction();
-      if (callee == nullptr) {
-        return false;
-      }
-      llvm::StringRef name = callee->getName();
-      return name.starts_with("notdec.") || name.starts_with("llvm.");
-    };
-    auto isStandardExternal = [&](const llvm::CallBase &call) {
-      const llvm::Function *callee = call.getCalledFunction();
-      return callee != nullptr && callee->isDeclaration() &&
-             !isStubName(callee->getName());
-    };
-    auto allReturnsHitExternal = [&](llvm::Function &candidate) {
-      if (candidate.isDeclaration() || candidate.empty() ||
-          isStubName(candidate.getName())) {
-        return false;
-      }
-      bool hasReturn = false;
-      for (llvm::Instruction &inst : llvm::instructions(candidate)) {
-        if (llvm::isa<llvm::ReturnInst>(&inst)) {
-          hasReturn = true;
-        }
-        if (auto *call = llvm::dyn_cast<llvm::CallBase>(&inst)) {
-          if (call->isInlineAsm()) {
-            return false;
-          }
-        }
-      }
-      if (!hasReturn) {
-        return false;
-      }
-      struct WorkItem {
-        llvm::BasicBlock *Block = nullptr;
-        llvm::Instruction *Stop = nullptr;
-        bool FullBlock = false;
-      };
-      std::vector<WorkItem> work;
-      llvm::SmallPtrSet<llvm::BasicBlock *, 32> visited;
-      for (llvm::Instruction &inst : llvm::instructions(candidate)) {
-        if (auto *ret = llvm::dyn_cast<llvm::ReturnInst>(&inst)) {
-          work.push_back({ret->getParent(), ret, false});
-        }
-      }
-      constexpr size_t MaxBlocks = 128;
-      constexpr size_t MaxInstructions = 32768;
-      size_t scanned = 0;
-      bool sawExternal = false;
-      while (!work.empty()) {
-        WorkItem item = work.back();
-        work.pop_back();
-        if (item.Block == nullptr) {
-          return false;
-        }
-        if (item.FullBlock) {
-          if (!visited.insert(item.Block).second) {
-            continue;
-          }
-          if (visited.size() > MaxBlocks) {
-            return false;
-          }
-        }
-        llvm::Instruction *inst =
-            item.FullBlock ? item.Block->getTerminator() : item.Stop;
-        bool stopped = false;
-        for (; inst != nullptr; inst = inst->getPrevNode()) {
-          if (++scanned > MaxInstructions) {
-            return false;
-          }
-          auto *call = llvm::dyn_cast<llvm::CallBase>(inst);
-          if (call == nullptr || isHelperCall(*call)) {
-            continue;
-          }
-          const llvm::Function *callee = call->getCalledFunction();
-          if (isStandardExternal(*call) ||
-              (callee != nullptr &&
-               mustCallExternal.count(callee) != 0)) {
-            sawExternal = true;
-            stopped = true;
-            break;
-          }
-          continue;
-        }
-        if (stopped) {
-          continue;
-        }
-        if (llvm::pred_empty(item.Block)) {
-          return false;
-        }
-        for (llvm::BasicBlock *predecessor :
-             llvm::predecessors(item.Block)) {
-          work.push_back({predecessor, nullptr, true});
-        }
-      }
-      return sawExternal;
-    };
-    for (unsigned round = 0; round < 8; ++round) {
-      bool changed = false;
-      for (llvm::Function &function : module) {
-        if (mustCallExternal.count(&function) != 0) {
-          continue;
-        }
-        if (allReturnsHitExternal(function)) {
-          mustCallExternal.insert(&function);
-          changed = true;
-        }
-      }
-      if (!changed) {
-        break;
-      }
-    }
-  }
+  const std::map<const llvm::Function *, CalleeClobberInfo> clobberInfo =
+      computeCalleeClobberInfo(module);
 
   for (llvm::Function &function : module) {
     if (function.isDeclaration()) {
@@ -4065,7 +5006,7 @@ runNativeStackPadSlotPhase(llvm::Module &module,
                       summary.ReclaimLoadsRewritten;
     FunctionProcessor processor(function, stackPointer,
                                 abi->StackPointerRegister, *abi, calleeInfo,
-                                options, summary, mustCallExternal);
+                                clobberInfo, options, summary);
     processor.setCalleeSaved(calleeSaved);
     processor.run();
     uint64_t after = summary.PadPushesRewritten + summary.ProloguePadsRewritten +
