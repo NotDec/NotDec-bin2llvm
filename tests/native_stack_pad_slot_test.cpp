@@ -4064,6 +4064,145 @@ void testHintedVarArgMissingBlockAmbiguousKept() {
                            /*secondSameCalleeCall=*/true);
 }
 
+// ---------------------------------------------------------------------------
+// fp80 双 push 回收 pop 之后的死活判定（isRegisterDeadAfter 穿透）：
+// 形态为 2×push(共享 load @R8) + store i80 + call ext_setup + pop %TEST
+// + add $8,%rsp，随后才是被测调用。pop 的死活必须穿透被测调用证明：
+// 大纯叶（>64 条指令、无非 helper 调用、不读被测寄存器）后接 strlen
+// 外部 clobber，或变参 __sprintf_chk 经调用点提示证明不读被测寄存器。
+// ---------------------------------------------------------------------------
+void checkFp80DeadAfterCallCase(llvm::StringRef label,
+                                llvm::StringRef popRegisterName,
+                                bool useLargeLeaf, unsigned varArgIntArgs,
+                                bool expectElided) {
+  llvm::LLVMContext context;
+  llvm::Module module("stack-pad-slot-fp80-dead-after", context);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *r8 = createRegisterGlobal(module, "R8");
+  llvm::GlobalVariable *popReg =
+      popRegisterName == "R8" ? r8 : createRegisterGlobal(module, "RAX");
+  attachAbi(module);
+  llvm::Function *extSetup = declareExternalVoid(module, "ext_setup");
+  llvm::Function *sprintfChk = declareExternalVoid(module, "__sprintf_chk");
+  llvm::Function *strlenFn = declareExternalVoid(module, "strlen");
+
+  llvm::Function *largeLeaf = nullptr;
+  if (useLargeLeaf) {
+    auto *leafType =
+        llvm::FunctionType::get(llvm::Type::getVoidTy(context), false);
+    largeLeaf = llvm::Function::Create(leafType,
+                                       llvm::GlobalValue::InternalLinkage,
+                                       "large_pure_leaf", module);
+    llvm::BasicBlock *leafEntry =
+        llvm::BasicBlock::Create(context, "entry", largeLeaf);
+    llvm::IRBuilder<> leafBuilder(leafEntry);
+    llvm::Value *value =
+        leafBuilder.CreateLoad(leafBuilder.getInt64Ty(), rsp);
+    for (unsigned i = 0; i < 100; ++i) {
+      value = leafBuilder.CreateAdd(value, leafBuilder.getInt64(1));
+    }
+    leafBuilder.CreateRetVoid();
+    size_t leafInstCount = 0;
+    for (const llvm::Instruction &inst : llvm::instructions(*largeLeaf)) {
+      (void)inst;
+      ++leafInstCount;
+    }
+    check(leafInstCount > 64 && leafInstCount <= 1024,
+          label.str() + ": large leaf instruction count in (64, 1024]");
+  }
+
+  auto *type = llvm::FunctionType::get(llvm::Type::getVoidTy(context), false);
+  llvm::Function *caller = llvm::Function::Create(
+      type, llvm::GlobalValue::InternalLinkage, "fp80_dead_after_caller",
+      module);
+  llvm::BasicBlock *entry = llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Type *i64 = builder.getInt64Ty();
+  auto *pointerType = llvm::PointerType::get(context, 0);
+  llvm::Value *shared = builder.CreateLoad(i64, r8);
+  llvm::Value *sp0 = builder.CreateLoad(i64, rsp);
+  llvm::Value *sp1 = builder.CreateAdd(sp0, builder.getInt64(-8));
+  builder.CreateStore(sp1, rsp);
+  builder.CreateStore(shared, builder.CreateIntToPtr(sp1, pointerType));
+  llvm::Value *sp2 = builder.CreateAdd(sp1, builder.getInt64(-8));
+  builder.CreateStore(sp2, rsp);
+  builder.CreateStore(shared, builder.CreateIntToPtr(sp2, pointerType));
+  builder.CreateStore(
+      llvm::ConstantInt::get(context, llvm::APInt(80, 0x1234)),
+      builder.CreateIntToPtr(sp2, pointerType));
+  builder.CreateCall(extSetup);
+  popRegister(builder, rsp, popReg);
+  addStackPointer(builder, rsp, 8);
+  if (useLargeLeaf) {
+    builder.CreateCall(largeLeaf);
+    builder.CreateCall(strlenFn);
+  } else {
+    builder.CreateCall(sprintfChk);
+  }
+  builder.CreateRetVoid();
+
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        label.str() + ": module verifies before the pass");
+  notdec::bin2llvm::NativeStackPadSlotOptions options;
+  options.Rewrite = true;
+  if (!useLargeLeaf) {
+    notdec::bin2llvm::NativeCallsiteHint hint;
+    hint.Caller = "fp80_dead_after_caller";
+    hint.Callee = "__sprintf_chk";
+    hint.Block = "entry";
+    hint.Occurrence = 0;
+    hint.VarArgIntArgs = varArgIntArgs;
+    options.CallsiteHints = {hint};
+  }
+  (void)notdec::bin2llvm::runNativeFramePointerFold(module);
+  auto summary = notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
+  if (getenv("PAD_TEST_DEBUG") != nullptr) {
+    notdec::bin2llvm::printNativeStackPadSlotSummary(summary, llvm::errs());
+  }
+
+  check(summary.ClobberedPadPushesRewritten == (expectElided ? 2 : 0),
+        label.str() + ": fp80 double push rewrite count");
+  check(countLoadsOf(*caller, r8) == (expectElided ? 0 : 1),
+        label.str() + ": shared fp80 push register read " +
+            (expectElided ? "removed" : "kept"));
+  check(countLongDoubleStores(*caller) == 1,
+        label.str() + ": i80 store to the long double slot is kept");
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        label.str() + ": module verifies after the pass");
+}
+
+// 正例 1：>64 条指令（100 条 add + load/ret）的纯叶内部函数位于
+// pop %r8 之后、strlen 外部 clobber 之前，不读 @R8，死活判定应穿透它。
+void testFp80DeadAfterLargeLeafElided() {
+  checkFp80DeadAfterCallCase("fp80 dead-after large leaf", "R8",
+                             /*useLargeLeaf=*/true, /*varArgIntArgs=*/0,
+                             /*expectElided=*/true);
+}
+
+// 正例 2：变参 __sprintf_chk（固定 4 GP）位于 pop %r8 之后，提示
+// vararg_int_args=0 时 4+0 <= argIndex(R8)=4，判定为不读而 clobber。
+void testFp80DeadAfterVarargHintZeroElided() {
+  checkFp80DeadAfterCallCase("fp80 dead-after vararg hint 0", "R8",
+                             /*useLargeLeaf=*/false, /*varArgIntArgs=*/0,
+                             /*expectElided=*/true);
+}
+
+// 负例 1：同正例 2，但 vararg_int_args=1 时 4+1 > argIndex(R8)=4，
+// R8 可能被读，必须保守保留 fp80 双 push。
+void testFp80DeadAfterVarargHintOneKept() {
+  checkFp80DeadAfterCallCase("fp80 dead-after vararg hint 1", "R8",
+                             /*useLargeLeaf=*/false, /*varArgIntArgs=*/1,
+                             /*expectElided=*/false);
+}
+
+// 负例 2：同正例 2，但回收目标是 pop %rax；即使 vararg_int_args=0，
+// SysV 变参调用仍读 AL，必须保守保留 fp80 双 push。
+void testFp80DeadAfterVarargHintZeroRaxKept() {
+  checkFp80DeadAfterCallCase("fp80 dead-after vararg hint 0 rax", "RAX",
+                             /*useLargeLeaf=*/false, /*varArgIntArgs=*/0,
+                             /*expectElided=*/false);
+}
+
 } // namespace
 
 int main() {
@@ -4137,6 +4276,10 @@ int main() {
   testHintedVarArgWrongStackBytesKept();
   testHintedVarArgMissingBlockFallbackElidesPad();
   testHintedVarArgMissingBlockAmbiguousKept();
+  testFp80DeadAfterLargeLeafElided();
+  testFp80DeadAfterVarargHintZeroElided();
+  testFp80DeadAfterVarargHintOneKept();
+  testFp80DeadAfterVarargHintZeroRaxKept();
   if (Failures != 0) {
     std::cerr << Failures << " failure(s)\n";
     return 1;

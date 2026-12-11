@@ -3246,7 +3246,64 @@ private:
   // computeCalleeClobberInfo 的 MustOverwrite 前向检查共用。
   bool externalCallClobbersWithoutReading(const llvm::CallBase &call,
                                           llvm::StringRef registerName) const {
-    return externalCallClobbersWithoutReadingInfo(call, registerName);
+    if (externalCallClobbersWithoutReadingInfo(call, registerName)) {
+      return true;
+    }
+    // 调用点提示补证：静态表见变参原型即保守拒绝，但用户已显式给出该
+    // 调用点的整型变参个数时，可按 SysV GP 寄存器槽证明 registerName
+    // 不在本次调用读取的实参槽内（fixedGP + varargInt <= argIndex），
+    // 故必被 clobber 而不被读。RAX 绝不放行：SysV 变参调用必读 AL
+    // 作为 XMM 实参个数。
+    if (Options.CallsiteHints.empty() ||
+        !isStandardExternalClobberCall(call) || registerName == "RAX") {
+      return false;
+    }
+    int argIndex = gpArgIndex(registerName);
+    if (argIndex < 0) {
+      return false;
+    }
+    const NativeCallsiteHint *hint =
+        findCallsiteHintForPad(call, Options.CallsiteHints);
+    if (hint == nullptr || !hint->VarArgIntArgs.has_value()) {
+      return false;
+    }
+    const llvm::Function *callee = call.getCalledFunction();
+    if (callee == nullptr) {
+      return false;
+    }
+    const NativeExternalPrototype *proto =
+        lookupPadExternalPrototype(Options, callee->getName());
+    if (proto == nullptr || !proto->VarArg || !proto->ParamSlots.empty() ||
+        (!proto->CallingConvention.empty() &&
+         proto->CallingConvention != "sysv" &&
+         proto->CallingConvention != "cdecl")) {
+      return false;
+    }
+    uint64_t fixedGP = 0;
+    if (!proto->TypedParams.empty()) {
+      if (proto->TypedParams.size() != proto->FixedArgs) {
+        return false;
+      }
+      for (const NativeExternalPrototype::ValueType type :
+           proto->TypedParams) {
+        switch (type) {
+        case NativeExternalPrototype::ValueType::Float:
+        case NativeExternalPrototype::ValueType::Double:
+          break;
+        case NativeExternalPrototype::ValueType::I32:
+        case NativeExternalPrototype::ValueType::I64:
+        case NativeExternalPrototype::ValueType::PointerSized:
+          ++fixedGP;
+          break;
+        default:
+          return false;
+        }
+      }
+    } else {
+      fixedGP = proto->FixedArgs;
+    }
+    return fixedGP + static_cast<uint64_t>(*hint->VarArgIntArgs) <=
+           static_cast<uint64_t>(argIndex);
   }
 
   static uint64_t maskForBits(uint64_t bitOffset, uint64_t width) {
@@ -3258,16 +3315,30 @@ private:
   }
 
   // 无寄存器读的纯叶内部函数：非声明、无非 helper 调用（含间接调用）、
-  // 无 InlineAsm、指令数 <= 64，且没有任何对 registerName 的读。
-  // 仅此类叶内部调用可以被 isRegisterDeadAfter 穿透继续扫描。
+  // 无 InlineAsm、指令数 <= 1024，且没有任何对 registerName 的读。
+  // 仅此类叶内部调用可以被 isRegisterDeadAfter 穿透继续扫描。判定结果
+  // 按 (callee, registerName) 缓存，避免同一叶函数被反复全量扫描。
   bool isLeafInternalWithoutRegisterRead(const llvm::Function &callee,
                                          llvm::StringRef registerName) {
+    auto cacheKey = std::make_pair(&callee, registerName.str());
+    auto cached = LeafWithoutRegReadCache.find(cacheKey);
+    if (cached != LeafWithoutRegReadCache.end()) {
+      return cached->second;
+    }
+    bool result = isLeafInternalWithoutRegisterReadUncached(callee,
+                                                            registerName);
+    LeafWithoutRegReadCache.emplace(std::move(cacheKey), result);
+    return result;
+  }
+
+  bool isLeafInternalWithoutRegisterReadUncached(
+      const llvm::Function &callee, llvm::StringRef registerName) {
     if (callee.isDeclaration() || callee.empty()) {
       return false;
     }
     size_t count = 0;
     for (const llvm::Instruction &inst : llvm::instructions(callee)) {
-      if (++count > 64) {
+      if (++count > 1024) {
         return false;
       }
       if (auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst)) {
@@ -5388,6 +5459,8 @@ private:
   std::map<SlotKey, std::vector<llvm::StoreInst *>> PushesBySlot;
   std::map<llvm::StoreInst *, PushRecord> PushRecordByStore;
   std::map<std::pair<const llvm::CallBase *, SlotKey>, SlotDefs> DefsCache;
+  std::map<std::pair<const llvm::Function *, std::string>, bool>
+      LeafWithoutRegReadCache;
   std::set<SlotKey> PrologueSaveSlots;
   // 每个已知 D 的调用点的 outgoing 参数区里所有 8 字节槽。
   // 回收 pop 只可能从它自己到达的那个调用的 outgoing 区里读；区外的栈顶
