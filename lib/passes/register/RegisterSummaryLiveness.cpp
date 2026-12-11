@@ -71,6 +71,16 @@ bool Analyzer::callMayReadRegister(const llvm::CallBase &call,
     if (callee == nullptr || callee->isDeclaration()) {
       return true;
     }
+    // 内部 vararg callee 的变参尾寄存器不在其固定 MayUseEntry 里：Phase 1
+    // 第 2 步已把这类函数改写成 va_start 形态，固定效应读不含尾寄存器
+    // （如 R8）。若按固定效应回答"不读"，registerValueDiesAfter 会误判
+    // 调用前的实参寄存器写已死，进而把普通参数 spill（如 RDX 入栈再
+    // reload 到 R8）当作栈对齐 padding 丢掉入口读。对 ABI 输入寄存器
+    // 保守回答可能被读。
+    if ((callee->isVarArg() || isNativeVarArgFunction(*callee)) &&
+        Abi.Inputs.count(name.str()) != 0) {
+      return true;
+    }
     if (CompletedFunctions.count(callee) == 0) {
       // 同 SCC 内部尚未收敛的 callee：Effects[callee] 只是 identity 下界
       // （什么都没有读写），不能拿它下结论说"这次调用不读该寄存器"。

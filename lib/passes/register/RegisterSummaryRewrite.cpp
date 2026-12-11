@@ -249,6 +249,18 @@ void Analyzer::applyFunctionEffect(const FunctionEffect &effect, State &state) {
       // unknown（memcached FUN_16bb0 调 FUN_15820 就是这种）。对外部调用，
       // applyAbiCallClobbers 已经做同样的跳过。
       if (Abi.Unaffected.count(unit.Name) != 0) {
+        // 仍跳过 MayBeDefined/MayBeEntry 更新（ABI 保证原样保留），但
+        // MayUseEntry 必须传播：callee 对入口值的向上暴露使用在调用者
+        // 处同样成立（只限调用前可能还是入口值的位），否则 Phase 1 不
+        // 在调用者记入口读、也不给上层调用点发 call_in，Phase 2 反向
+        // 传播时落成 entry.gap_read。
+        Cell pre = cellIn(state, global);
+        Cell callee = cellIn(effect, global);
+        llvm::APInt propagated = callee.MayUseEntry & pre.MayBeEntry;
+        if (!propagated.isZero()) {
+          Cell &cell = cellFor(state, global);
+          cell.MayUseEntry = pre.MayUseEntry | propagated;
+        }
         continue;
       }
       Cell pre = cellIn(state, global);

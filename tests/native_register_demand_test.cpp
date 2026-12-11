@@ -141,6 +141,43 @@ void overrideRegisterSummaryMasks(llvm::Function &function,
                        llvm::MDNode::get(context, units));
 }
 
+// 测试 ABI：R12-R15 与 RBX/RBP 同为 Unaffected，整数输入含 R8/R9。
+void attachR14TestAbi(llvm::Module &module) {
+  notdec::bin2llvm::NativeAbiSpec abi;
+  abi.PrototypeName = "__demand_r14_test";
+  abi.StackPointerRegister = "RSP";
+  abi.StackPointerSpace = "register";
+  for (const char *name : {"RDI", "RSI", "RDX", "RCX", "R8", "R9"}) {
+    notdec::bin2llvm::NativeAbiParamEntry input;
+    input.MinSize = 1;
+    input.MaxSize = 8;
+    input.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+    input.Storage.Name = name;
+    abi.Inputs.push_back(input);
+  }
+  notdec::bin2llvm::NativeAbiParamEntry output;
+  output.MinSize = 1;
+  output.MaxSize = 8;
+  output.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+  output.Storage.Name = "RAX";
+  abi.Outputs.push_back(output);
+  notdec::bin2llvm::NativeAbiEffect killed;
+  killed.Kind = notdec::bin2llvm::NativeAbiEffectKind::KilledByCall;
+  killed.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+  killed.Storage.Name = "RAX";
+  abi.Effects.push_back(killed);
+  for (const char *name : {"RBX", "RBP", "R12", "R13", "R14", "R15"}) {
+    notdec::bin2llvm::NativeAbiEffect unaffected;
+    unaffected.Kind =
+        notdec::bin2llvm::NativeAbiEffectKind::Unaffected;
+    unaffected.Storage.Kind =
+        notdec::bin2llvm::NativeAbiStorageKind::Register;
+    unaffected.Storage.Name = name;
+    abi.Effects.push_back(unaffected);
+  }
+  notdec::bin2llvm::attachNativeAbiMetadata(module, abi);
+}
+
 // 跨函数：callee 入口读 RDI（有 sink）⇒ EntryDemanded；caller 用本地常量传参
 // ⇒ caller 自己不需要 RDI 入口；caller 用 callee 的 RAX 返回值 ⇒ callee LiveOut。
 bool testCrossFunctionDemand() {
@@ -1095,6 +1132,110 @@ bool testEscapedFrameSkipsProvenCalleeSavedPrologueStore() {
   }
   return ok &&
          verifyOk(module, "module failed verifier after escaped frame prologue");
+}
+
+// 正例 3 / 负例 4 的公共构造：逃逸帧上的 R14 已证保留序言保存，入口低
+// 32 位在别处被语义使用（trunc 后存全局）。正例的保存槽全函数无 load，
+// 死保存必须跳过，EntryObserved 只含低 32 位；负例同槽有语义 load 读出
+// 64 位存入全局，不得跳过，高 32 位必须仍进入 EntryObserved。
+bool runEscapedR14LowByteCase(bool withOverlappingLoad,
+                              uint64_t expectedObserved,
+                              const char *observedMessage) {
+  llvm::LLVMContext context;
+  llvm::Module module("demand-escaped-r14-lowbyte", context);
+  module.setDataLayout("e-p:64:64");
+  attachR14TestAbi(module);
+  llvm::Type *i32 = llvm::Type::getInt32Ty(context);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::GlobalVariable *r14 = createRegisterGlobal(module, "R14");
+  (void)createRegisterGlobal(module, "RSP");
+  auto *lowSink = new llvm::GlobalVariable(
+      module, i32, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "r14_low_sink");
+  auto *loadSink = new llvm::GlobalVariable(
+      module, i64, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "r14_frame_load_sink");
+
+  llvm::FunctionCallee keep = module.getOrInsertFunction(
+      "notdec.register.native_frame.keep",
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context),
+                              {llvm::PointerType::get(context, 0)}, false));
+  llvm::FunctionCallee escapeSink = module.getOrInsertFunction(
+      "escaped_r14_sink",
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {i64}, false));
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *function = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "escaped_r14_lowbyte",
+      module);
+  llvm::IRBuilder<> builder(
+      llvm::BasicBlock::Create(context, "entry", function));
+  llvm::Value *entryR14 = notdec::bin2llvm::createNativeRegisterBoundary(
+      builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, r14, i64,
+      64, 0, nullptr, "R14.entry");
+  llvm::AllocaInst *frame =
+      builder.CreateAlloca(llvm::ArrayType::get(builder.getInt8Ty(), 32),
+                           nullptr, "notdec_stack.native");
+  builder.CreateCall(keep, {frame});
+  llvm::Value *slot =
+      builder.CreateInBoundsGEP(builder.getInt8Ty(), frame, {builder.getInt64(8)},
+                                "frame.saved_r14");
+  builder.CreateStore(entryR14, slot);
+  llvm::Value *low =
+      builder.CreateTrunc(entryR14, i32, "r14.low");
+  builder.CreateStore(low, lowSink);
+  if (withOverlappingLoad) {
+    llvm::Value *loaded =
+        builder.CreateLoad(i64, slot, "r14.from_frame");
+    builder.CreateStore(loaded, loadSink);
+  }
+  // 偏移 0 的 ptrtoint 只使整帧逃逸，不落在保存槽 [8,16) 内。
+  llvm::Value *frameInt = builder.CreatePtrToInt(frame, i64, "frame.int");
+  builder.CreateCall(escapeSink, {frameInt});
+  builder.CreateRetVoid();
+
+  overrideRegisterSummaryMasks(*function, "R14",
+                               llvm::APInt(64, 0xffffffffULL),
+                               llvm::APInt::getAllOnes(64),
+                               llvm::APInt(64, 0));
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  const auto *facts = functionFacts(summary, "escaped_r14_lowbyte");
+  bool ok = expect(facts != nullptr, "escaped R14 function facts missing");
+  if (facts != nullptr) {
+    const auto *r14Facts = registerFacts(*facts, "R14");
+    ok &= expect(r14Facts != nullptr, "escaped R14 facts missing");
+    ok &= expect(r14Facts != nullptr &&
+                     maskEquals(r14Facts->EntryObserved, 64, expectedObserved),
+                 observedMessage);
+    // 本函数是无内部调用者的 sole-root，其 R14 (Abi.Unaffected) 入口
+    // 需求按回调根护栏不得提升为 EntryDemanded（见负例 6）；本例核心
+    // 断言仍是 EntryObserved 的窄化（低 32 位 vs 全宽）。
+    ok &= expect(r14Facts != nullptr &&
+                     maskEquals(r14Facts->EntryDemanded, 64, 0),
+                 "escaped R14 sole-root entry demanded mask was promoted");
+  }
+  return ok && verifyOk(module, "module failed verifier after escaped R14 case");
+}
+
+// 正例 3：已证保留 R14 低 32 位被使用、序言保存槽无重叠 load → 死保存
+// 跳过，EntryObserved 仅低 32 位（无高 32 位 gap 拼装来源）。
+bool testEscapedR14LowByteDeadPrologueStoreSkipped() {
+  return runEscapedR14LowByteCase(
+      /*withOverlappingLoad=*/false, 0xffffffffULL,
+      "dead R14 prologue store pulled high 32 bits into EntryObserved");
+}
+
+// 负例 4（Soundness 护栏）：同一保存槽存在语义 load → 不得跳过该 store，
+// 高 32 位仍进入 EntryObserved。
+bool testEscapedR14LowBytePrologueStoreKeptWhenLoaded() {
+  return runEscapedR14LowByteCase(
+      /*withOverlappingLoad=*/true, ~0ULL,
+      "loaded R14 prologue store lost its high 32 EntryObserved bits");
 }
 
 // 根函数的出口值只来自已知 void 外部调用（_ZdlPvm）的 clobber 时，它只是
@@ -2179,9 +2320,12 @@ bool testMidGapEntryDemandDoesNotPropagateToCaller() {
   if (calleeFacts != nullptr) {
     const auto *rbxFacts = registerFacts(*calleeFacts, "RBX");
     ok &= expect(rbxFacts != nullptr, "midgap callee RBX facts missing");
+    // 调用者是无内部调用者的根函数：其 call_in 依赖自身入口，按回调
+    // 根护栏整链不可闭合，callee 的中段位也不再记入 EntryDemanded
+    // （EntryObserved 的记录不受影响）；caller 侧断言不变。
     ok &= expect(rbxFacts != nullptr &&
-                     maskEquals(rbxFacts->EntryDemanded, 64, 0xffffff00ULL),
-                 "callee mid-gap RBX read was not recorded locally");
+                     maskEquals(rbxFacts->EntryDemanded, 64, 0),
+                 "callee mid-gap RBX read was promoted toward a root caller");
   }
   if (callerFacts != nullptr) {
     const auto *rbxFacts = registerFacts(*callerFacts, "RBX");
@@ -2195,6 +2339,153 @@ bool testMidGapEntryDemandDoesNotPropagateToCaller() {
   }
   return ok && verifyOk(module,
                         "module failed verifier after mid-gap reverse demand");
+}
+
+// 负例 5（防放大护栏）：Internal 函数 F 读了 R14 入口低 32 位，其唯一
+// 调用者是未定义 R14 的 External 函数且 call_in 依赖该调用者入口 →
+// F 不得把 R14 提升进 EntryDemanded（EntryObserved 仍如实记录低 32
+// 位），防止向 External 调用者放大成多条寄存器读。
+bool testUnaffectedEntryDemandBlockedAtExternalCaller() {
+  llvm::LLVMContext context;
+  llvm::Module module("demand-unaffected-external-block", context);
+  module.setDataLayout("e-p:64:64");
+  attachR14TestAbi(module);
+  llvm::Type *i32 = llvm::Type::getInt32Ty(context);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::GlobalVariable *r14 = createRegisterGlobal(module, "R14");
+  (void)createRegisterGlobal(module, "RSP");
+  auto *sink = new llvm::GlobalVariable(
+      module, i32, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "unaffected_block_sink");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+
+  llvm::Function *callee = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "unaffected_leaf",
+      module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", callee));
+    llvm::Value *entryR14 = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, r14,
+        i64, 64, 0, nullptr, "R14.entry");
+    llvm::Value *low = builder.CreateTrunc(entryR14, i32, "r14.low");
+    builder.CreateStore(low, sink);
+    builder.CreateRetVoid();
+  }
+
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "external_caller",
+      module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", caller));
+    llvm::Value *entryR14 = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, r14,
+        i64, 64, 0, nullptr, "R14.entry");
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn, r14,
+        i64, 64, 0, entryR14, "R14.call_in", /*callsiteId=*/1);
+    llvm::CallInst *call = builder.CreateCall(callee);
+    notdec::bin2llvm::setNativeRegisterCallsiteId(*call, 1);
+    builder.CreateRetVoid();
+  }
+
+  overrideRegisterSummaryMasks(*callee, "R14",
+                               llvm::APInt(64, 0xffffffffULL),
+                               llvm::APInt::getAllOnes(64),
+                               llvm::APInt(64, 0));
+  overrideRegisterSummaryMasks(*caller, "R14",
+                               llvm::APInt::getAllOnes(64),
+                               llvm::APInt::getAllOnes(64),
+                               llvm::APInt(64, 0));
+
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  const auto *calleeFacts = functionFacts(summary, "unaffected_leaf");
+  bool ok = expect(calleeFacts != nullptr, "unaffected leaf facts missing");
+  if (calleeFacts != nullptr) {
+    const auto *r14Facts = registerFacts(*calleeFacts, "R14");
+    ok &= expect(r14Facts != nullptr, "unaffected leaf R14 facts missing");
+    ok &= expect(r14Facts != nullptr &&
+                     maskEquals(r14Facts->EntryObserved, 64, 0xffffffffULL),
+                 "unaffected leaf R14 entry was not recorded as observed");
+    ok &= expect(r14Facts != nullptr &&
+                     maskEquals(r14Facts->EntryDemanded, 64, 0),
+                 "unaffected R14 demand was promoted toward an External caller");
+  }
+  return ok && verifyOk(module,
+                        "module failed verifier after unaffected external block");
+}
+
+// 负例 6（防放大护栏·回调根）：无任何内部调用者的 Internal 回调根函数
+// 读了 R14 入口低 32 位并存入全局（有真实入口观察）→ EntryObserved
+// 非零，但不得提升进 EntryDemanded==0。外部/间接调用点不可能为它改
+// 签名传 Abi.Unaffected 的 R14，否则 qsort 比较器一类 @llvm.used 回调
+// 会被凭空加上假 R14.arg 形参。
+bool testUnaffectedEntryDemandBlockedAtCallbackRoot() {
+  llvm::LLVMContext context;
+  llvm::Module module("demand-unaffected-callback-root", context);
+  module.setDataLayout("e-p:64:64");
+  attachR14TestAbi(module);
+  llvm::Type *i32 = llvm::Type::getInt32Ty(context);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::GlobalVariable *r14 = createRegisterGlobal(module, "R14");
+  (void)createRegisterGlobal(module, "RSP");
+  auto *sink = new llvm::GlobalVariable(
+      module, i32, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "unaffected_callback_root_sink");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+
+  // Internal 回调根：本 module 中无任何函数（直接）调用它，Callers 里
+  // 不存在它的条目，只能被外部/间接调用。
+  llvm::Function *callback = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "unaffected_callback_root", module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", callback));
+    llvm::Value *entryR14 = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, r14,
+        i64, 64, 0, nullptr, "R14.entry");
+    llvm::Value *low = builder.CreateTrunc(entryR14, i32, "r14.low");
+    builder.CreateStore(low, sink);
+    builder.CreateRetVoid();
+  }
+
+  overrideRegisterSummaryMasks(*callback, "R14",
+                               llvm::APInt(64, 0xffffffffULL),
+                               llvm::APInt::getAllOnes(64),
+                               llvm::APInt(64, 0));
+
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  const auto *callbackFacts =
+      functionFacts(summary, "unaffected_callback_root");
+  bool ok =
+      expect(callbackFacts != nullptr, "unaffected callback root facts missing");
+  if (callbackFacts != nullptr) {
+    const auto *r14Facts = registerFacts(*callbackFacts, "R14");
+    ok &= expect(r14Facts != nullptr, "unaffected callback root R14 facts missing");
+    ok &= expect(r14Facts != nullptr &&
+                     maskEquals(r14Facts->EntryObserved, 64, 0xffffffffULL),
+                 "unaffected callback root R14 entry was not recorded as observed");
+    ok &= expect(r14Facts != nullptr &&
+                     maskEquals(r14Facts->EntryDemanded, 64, 0),
+                 "unaffected R14 demand was promoted on a callerless callback root");
+  }
+  return ok && verifyOk(
+                 module,
+                 "module failed verifier after unaffected callback root block");
 }
 
 // 逃逸帧上的多跳 callee-saved 重保存：entry 存 +80/+88 → 分支 reload → PHI
@@ -3692,6 +3983,10 @@ int main() {
   ok &= testRootFunctionTailCallingVoidInternalHelperSkipsAbiReturnLive();
   ok &= testFrameICmpDoesNotCauseFrameEscape();
   ok &= testEscapedFrameSkipsProvenCalleeSavedPrologueStore();
+  ok &= testEscapedR14LowByteDeadPrologueStoreSkipped();
+  ok &= testEscapedR14LowBytePrologueStoreKeptWhenLoaded();
+  ok &= testUnaffectedEntryDemandBlockedAtExternalCaller();
+  ok &= testUnaffectedEntryDemandBlockedAtCallbackRoot();
   ok &= testNonDominatingFrameStoreReachesLoadAndObservesIndirectReturn();
   ok &= testRootFunctionWithAnyKnownVoidClobberExitPathSkipsAbiReturnLive();
   ok &= testRootBoolReturnWithUnwrittenUpperRaxBitsNarrowsToI8();

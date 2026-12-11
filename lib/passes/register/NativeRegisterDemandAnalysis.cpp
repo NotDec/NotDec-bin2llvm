@@ -26,6 +26,7 @@
 
 #include <algorithm>
 #include <deque>
+#include <functional>
 #include <limits>
 #include <map>
 #include <memory>
@@ -716,13 +717,58 @@ private:
     return false;
   }
 
+  // 全函数内是否存在与 [offset, offset+size) 重叠的常量偏移 load，或同 base
+  // 派生但无法解析为常量偏移的 load。后者保守视为可能重读该槽；寄存器
+  // spill/reload 必为常量帧偏移，与 frameSlotHasPtrToIntEscape 的判据一致
+  // （Os/install FUN_b1a6 / Os/mv FUN_a11e 已核实：无来自 base 的动态
+  // 偏移 load，R14 保存槽 offset 576 无任何 load）。
+  bool frameSlotHasOverlappingLoad(llvm::Function &function,
+                                   llvm::AllocaInst *base, int64_t offset,
+                                   uint64_t size) {
+    for (llvm::Instruction &candidate : llvm::instructions(function)) {
+      auto *load = llvm::dyn_cast<llvm::LoadInst>(&candidate);
+      if (load == nullptr) {
+        continue;
+      }
+      std::optional<NativeStackAddress> address =
+          frameAddress(*load, load->getPointerOperand());
+      if (address && address->Base == base) {
+        uint64_t loadSize = Module.getDataLayout()
+                                .getTypeStoreSize(load->getType())
+                                .getFixedValue();
+        int64_t loadBegin = address->Offset;
+        int64_t loadEnd = loadBegin + static_cast<int64_t>(loadSize);
+        int64_t begin = offset;
+        int64_t end = offset + static_cast<int64_t>(size);
+        if (loadBegin < end && begin < loadEnd) {
+          return true;
+        }
+        continue;
+      }
+      const llvm::Value *derived = load->getPointerOperand();
+      while (true) {
+        derived = derived->stripPointerCasts();
+        auto *gep = llvm::dyn_cast<llvm::GEPOperator>(derived);
+        if (gep == nullptr) {
+          break;
+        }
+        derived = gep->getPointerOperand();
+      }
+      if (derived == base) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   // 多跳 / PHI / Select / 位拆分重组后的 preserved callee-saved 值溯源。
   // 返回该值最终唯一对应的、已证保留的寄存器 GlobalVariable；无法证明时
   // 返回 nullptr。visiting 按当前递归路径共享，返回前 erase，避免 DAG 上
   // 同一个值在兄弟分支出现时被误判成环。
   llvm::GlobalVariable *provenPreservedCalleeSavedGlobal(
       llvm::Value *value, llvm::Function &function, llvm::AllocaInst *frame,
-      unsigned depth, std::set<const llvm::Value *> &visiting) {
+      unsigned depth, std::set<const llvm::Value *> &visiting,
+      bool allowLowByteUsed = false) {
     if (value == nullptr || depth > 16) {
       return nullptr;
     }
@@ -746,7 +792,8 @@ private:
       }
       llvm::GlobalVariable *incomingGlobal =
           provenPreservedCalleeSavedGlobal(incoming, function, frame,
-                                           depth + 1, visiting);
+                                           depth + 1, visiting,
+                                           allowLowByteUsed);
       if (incomingGlobal == nullptr) {
         return false;
       }
@@ -780,7 +827,8 @@ private:
         return nullptr;
       }
       return provenPreservedCalleeSavedGlobal(
-          cast->getOperand(0), function, frame, depth + 1, visiting);
+          cast->getOperand(0), function, frame, depth + 1, visiting,
+          allowLowByteUsed);
     }
     if (auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(value)) {
       switch (binary->getOpcode()) {
@@ -802,7 +850,8 @@ private:
           return nullptr;
         }
         return provenPreservedCalleeSavedGlobal(
-            binary->getOperand(0), function, frame, depth + 1, visiting);
+            binary->getOperand(0), function, frame, depth + 1, visiting,
+            allowLowByteUsed);
       }
       default:
         return nullptr;
@@ -868,7 +917,10 @@ private:
         llvm::APInt::getLowBitsSet(width, std::min(width, 8u));
     bool lowByteUsed =
         Options.Sound ? !rawUse.isZero() : !(rawUse & lowByte).isZero();
-    if (lowByteUsed ||
+    // allowLowByteUsed 只由 isProvenCalleeSavedFrameStore 在已确认该帧槽
+    // 无重叠 load 时开启：低字节入口读存在于别处时，这条死序言保存仍不
+    // 是任何观察者的来源。
+    if ((lowByteUsed && !allowLowByteUsed) ||
         !normalize(fact->MayBeDefinedMask, width).isZero()) {
       return nullptr;
     }
@@ -877,10 +929,11 @@ private:
 
   // 逃逸帧上已证保留的 callee-saved 保存：值最终只来自某个 ABI Unaffected
   // 寄存器入口（允许经多跳 PHI / Select / 位拆分重组 / 同帧安全槽位的到达
-  // 写），且本函数的结构效应事实表明它从不读该入口值的低字节、也从不定义
-  // 它（只保存/恢复）。若帧内没有 ptrtoint 的常量偏移落在该 store 的字节
-  // 区间内，该保存不会成为任何观察者的值来源，跳过它以免把死保存拉进入口
-  // 活跃性。
+  // 写），且本函数的结构效应事实表明它从不定义该入口值（只保存/恢复）。
+  // 若帧内没有 ptrtoint 的常量偏移落在该 store 的字节区间内，该保存不会
+  // 成为任何观察者的值来源，跳过它以免把死保存拉进入口活跃性。入口低位
+  // 被别处使用（lowByteUsed）时，只有全函数没有任何重叠/未解析 load 时
+  // 才允许放宽跳过。
   bool isProvenCalleeSavedFrameStore(llvm::StoreInst &store) {
     llvm::Function *function = store.getFunction();
     if (function == nullptr) {
@@ -900,8 +953,20 @@ private:
       return false;
     }
     std::set<const llvm::Value *> visiting;
+    if (provenPreservedCalleeSavedGlobal(store.getValueOperand(), *function,
+                                         base, /*depth=*/0, visiting,
+                                         /*allowLowByteUsed=*/false) !=
+        nullptr) {
+      return true;
+    }
+    // 严格判据因入口低字节被使用而拒绝时，仅当该槽没有任何重叠/未解析
+    // load 时放宽：死序言保存无人重读，跳过它不会丢掉高 32 位入口观察。
+    if (frameSlotHasOverlappingLoad(*function, base, address->Offset, size)) {
+      return false;
+    }
     return provenPreservedCalleeSavedGlobal(store.getValueOperand(), *function,
-                                            base, /*depth=*/0, visiting) !=
+                                            base, /*depth=*/0, visiting,
+                                            /*allowLowByteUsed=*/true) !=
            nullptr;
   }
 
@@ -4176,6 +4241,163 @@ private:
     }
   }
 
+  // call_in 的值是否（传递地）依赖调用者自身对同一寄存器的入口值。
+  // done 记录本次查询中已完整探索且未找到入口依赖的值，避免 PHI 网上
+  // 的兄弟分支重复展开。
+  bool valueDependsOnOwnEntry(llvm::Value *value,
+                              llvm::GlobalVariable *global, unsigned depth,
+                              std::set<const llvm::Value *> &visiting,
+                              std::set<const llvm::Value *> &done) {
+    if (value == nullptr || depth > 16 || done.count(value) != 0) {
+      return false;
+    }
+    if (!visiting.insert(value).second) {
+      return false;
+    }
+    struct EraseOnReturn {
+      std::set<const llvm::Value *> &Visited;
+      const llvm::Value *Key;
+      ~EraseOnReturn() { Visited.erase(Key); }
+    } eraseOnReturn{visiting, value};
+
+    bool depends = false;
+    if (auto *call = llvm::dyn_cast<llvm::CallInst>(value)) {
+      std::optional<NativeRegisterBoundaryInfo> info =
+          parseNativeRegisterBoundary(*call);
+      if (info && info->Global == global) {
+        if (info->Kind == NativeRegisterBoundaryKind::Entry) {
+          depends = true;
+        } else if ((info->Kind == NativeRegisterBoundaryKind::CallIn ||
+                    info->Kind == NativeRegisterBoundaryKind::CallOut) &&
+                   info->Value != nullptr) {
+          // CallOut 同样追踪 pre-call 值：对 Abi.Unaffected 寄存器，中间
+          // 调用不定义该寄存器，其 call_out 值仍透传调用前的值（可能即
+          // 本函数入口值）。只认 CallIn 会把这类链误判为本地闭合。
+          depends = valueDependsOnOwnEntry(info->Value, global, depth + 1,
+                                           visiting, done);
+        }
+      }
+    } else if (auto *load = llvm::dyn_cast<llvm::LoadInst>(value)) {
+      depends = load->getPointerOperand()->stripPointerCasts() == global;
+    } else if (auto *inst = llvm::dyn_cast<llvm::Instruction>(value)) {
+      for (llvm::Value *operand : inst->operand_values()) {
+        if (!llvm::isa<llvm::Constant>(operand) &&
+            valueDependsOnOwnEntry(operand, global, depth + 1, visiting,
+                                   done)) {
+          depends = true;
+          break;
+        }
+      }
+    }
+    if (!depends) {
+      done.insert(value);
+    }
+    return depends;
+  }
+
+  // 防放大闭合护栏（仅 !Sound 时由调用方启用）：沿 Callers 做带记忆化 DFS，
+  // 判断把当前函数的 Abi.Unaffected 入口需求提升为 EntryDemanded 后，是否
+  // 会被透传到一个无法承接它的 External 调用者。若当前函数本身是
+  // External，或任一调用点的 call_in 对该寄存器依赖调用者入口（或缺少
+  // call_in 覆盖），且该依赖链能到达 External 调用者，则返回 true。链在
+  // 某个 call_in 值完全由本地 SSA 值组成的调用者处闭合时停止。
+  // 无非自递归内部调用者的 fn（根函数 / 间接调用回调，如 @llvm.used 中
+  // 的 qsort 比较器）同样返回 true：外部/间接调用点不可能为它改签名传
+  // Abi.Unaffected 寄存器。
+  bool unaffectedParamReachesUnclosableExternal(
+      llvm::Function *function, llvm::GlobalVariable *global) {
+    if (function == nullptr || global == nullptr) {
+      return false;
+    }
+    std::pair<llvm::Function *, llvm::GlobalVariable *> cacheKey{function,
+                                                                  global};
+    auto cacheIt = UnaffectedExternalCache.find(cacheKey);
+    if (cacheIt != UnaffectedExternalCache.end()) {
+      return cacheIt->second;
+    }
+    auto conventionOf = [this](llvm::Function *fn) {
+      return abiConventionFor(*fn, /*abiForAllFunctions=*/false,
+                              &Options.ForcedExternalAbiFunctions,
+                              &Options.ForcedInternalAbiFunctions);
+    };
+    bool result = conventionOf(function) == AbiConvention::External;
+    if (!result) {
+      std::map<llvm::Function *, bool> memo;
+      std::set<llvm::Function *> visiting;
+      std::function<bool(llvm::Function *)> dfs =
+          [&](llvm::Function *fn) -> bool {
+        auto memoIt = memo.find(fn);
+        if (memoIt != memo.end()) {
+          return memoIt->second;
+        }
+        if (!visiting.insert(fn).second) {
+          // 递归环回边：不单独构成 External 证据，外层调用点仍会判定。
+          return false;
+        }
+        bool reaches = false;
+        bool sawNonSelfCaller = false;
+        auto callersIt = Callers.find(fn);
+        if (callersIt != Callers.end()) {
+          for (llvm::CallBase *call : callersIt->second) {
+            llvm::Function *caller = call->getFunction();
+            if (caller == nullptr || caller == fn) {
+              continue;
+            }
+            sawNonSelfCaller = true;
+            bool hasCallIn = false;
+            bool dependsOnCallerEntry = false;
+            auto insIt = CallIns.find(call);
+            if (insIt != CallIns.end()) {
+              for (auto &[range, node] : insIt->second) {
+                if (range.Global != global) {
+                  continue;
+                }
+                hasCallIn = true;
+                std::optional<NativeRegisterBoundaryInfo> info =
+                    parseNativeRegisterBoundary(*node);
+                llvm::Value *value = info ? info->Value : nullptr;
+                std::set<const llvm::Value *> visiting;
+                std::set<const llvm::Value *> done;
+                if (value != nullptr &&
+                    valueDependsOnOwnEntry(value, global, /*depth=*/0,
+                                           visiting, done)) {
+                  dependsOnCallerEntry = true;
+                  break;
+                }
+              }
+            }
+            // 缺 call_in 覆盖，或 call_in 值依赖调用者自身入口值时继续
+            // 向上 DFS；call_in 值完全由调用者本地 SSA 值组成时在此闭合。
+            // 注意不能用 MayBeDefinedMask 判闭合：Unaffected 寄存器的该
+            // 掩码恒为 0（summary 按 ABI 保证抑制），会误拒所有链路。
+            if (!hasCallIn) {
+              dependsOnCallerEntry = true;
+            }
+            if (!dependsOnCallerEntry) {
+              continue;
+            }
+            if (conventionOf(caller) == AbiConvention::External ||
+                dfs(caller)) {
+              reaches = true;
+              break;
+            }
+          }
+        }
+        if (callersIt == Callers.end() || !sawNonSelfCaller) {
+          // 无内部直接调用者的根函数 / 间接调用回调：没有内部调用点
+          // 可以为它补传 Abi.Unaffected 实参，视为不可闭合。
+          reaches = true;
+        }
+        visiting.erase(fn);
+        memo[fn] = reaches;
+        return reaches;
+      };
+      result = dfs(function);
+    }
+    UnaffectedExternalCache[cacheKey] = result;
+    return result;
+  }
+
   void addEntryDemanded(llvm::Function *function, llvm::GlobalVariable *global,
                         const llvm::APInt &bits,
                         bool closedReturnEntry = false) {
@@ -4214,6 +4436,15 @@ private:
       if (wanted.isZero()) {
         return;
       }
+    }
+    // 防放大闭合护栏：非 Sound 模式下，Abi.Unaffected 入口需求若沿
+    // 调用链到达无法承接的 External 调用者，拒绝提升为 EntryDemanded
+    // （EntryObserved 已在上面如实记录）。留在单点内部读，绝不向多个
+    // External 调用者放大。closedReturnEntry 已逐调用点闭合验证，不受此限。
+    if (!Options.Sound && !closedReturnEntry && function != nullptr &&
+        Abi.Unaffected.count(unitNameForGlobal(global)) != 0 &&
+        unaffectedParamReachesUnclosableExternal(function, global)) {
+      return;
     }
     llvm::APInt &stored = EntryDemanded[function][global];
     if (stored.getBitWidth() != width) {
@@ -4796,6 +5027,10 @@ private:
   // addEntryDemanded 在 MayUseEntry 过滤之前请求过的位。
   std::map<llvm::Function *, std::map<llvm::GlobalVariable *, llvm::APInt>>
       EntryObserved;
+  // unaffectedParamReachesUnclosableExternal 的静态结果缓存（Callers/
+  // CallIns 在一次分析内不变）。
+  std::map<std::pair<llvm::Function *, llvm::GlobalVariable *>, bool>
+      UnaffectedExternalCache;
   std::map<llvm::Function *, std::map<llvm::GlobalVariable *, llvm::APInt>>
       BoundaryRead;
   std::map<llvm::Function *, std::map<llvm::GlobalVariable *, llvm::APInt>>

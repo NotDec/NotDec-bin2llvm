@@ -139,6 +139,41 @@ void attachExternalEvidenceAbi(llvm::Module &module) {
   notdec::bin2llvm::attachNativeAbiMetadata(module, abi);
 }
 
+// entry-gap 系列测试 ABI：RDX/R8 都是整数输入，R14 是 Unaffected。
+void attachEntryGapTestAbi(llvm::Module &module) {
+  notdec::bin2llvm::NativeAbiSpec abi;
+  abi.PrototypeName = "__summary_entry_gap_test";
+  abi.StackPointerRegister = "RSP";
+  abi.StackPointerSpace = "register";
+  for (const char *name : {"RDI", "RSI", "RDX", "R8"}) {
+    notdec::bin2llvm::NativeAbiParamEntry input;
+    input.MinSize = 1;
+    input.MaxSize = 8;
+    input.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+    input.Storage.Name = name;
+    abi.Inputs.push_back(input);
+  }
+  notdec::bin2llvm::NativeAbiParamEntry output;
+  output.MinSize = 1;
+  output.MaxSize = 8;
+  output.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+  output.Storage.Name = "RAX";
+  abi.Outputs.push_back(output);
+  notdec::bin2llvm::NativeAbiEffect killed;
+  killed.Kind = notdec::bin2llvm::NativeAbiEffectKind::KilledByCall;
+  killed.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+  killed.Storage.Name = "RAX";
+  abi.Effects.push_back(killed);
+  for (const char *name : {"RBX", "R14"}) {
+    notdec::bin2llvm::NativeAbiEffect unaffected;
+    unaffected.Kind = notdec::bin2llvm::NativeAbiEffectKind::Unaffected;
+    unaffected.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+    unaffected.Storage.Name = name;
+    abi.Effects.push_back(unaffected);
+  }
+  notdec::bin2llvm::attachNativeAbiMetadata(module, abi);
+}
+
 void attachI386StackEvidenceAbi(llvm::Module &module) {
   notdec::bin2llvm::NativeAbiSpec abi;
   abi.PrototypeName = "__summary_i386_stack_evidence_test";
@@ -1560,6 +1595,124 @@ bool testMutualRecursionStillFindsRealWrite() {
                 "mutual recursion lost the real R10 write");
 }
 
+// 正例 1：内部 vararg callee 的变参尾不在其固定 MayUseEntry 里，调用
+// 前 RDX spill→reload→R8 不能被误判为栈对齐 padding，MayUseEntry(RDX)
+// 必须保留全 64 位。
+bool testInternalVarArgSpillNotTreatedAsStackPadding() {
+  llvm::LLVMContext context;
+  llvm::Module module("summary-vararg-spill", context);
+  attachEntryGapTestAbi(module);
+  llvm::GlobalVariable *rdx = createRegisterGlobal(module, "RDX");
+  llvm::GlobalVariable *r8 = createRegisterGlobal(module, "R8");
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  auto *voidFnTy = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+  auto *varArgFnTy =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, true);
+
+  llvm::Function *callee = llvm::Function::Create(
+      varArgFnTy, llvm::GlobalValue::InternalLinkage,
+      "internal_vararg_callee", module);
+  {
+    llvm::IRBuilder<> b(llvm::BasicBlock::Create(context, "entry", callee));
+    b.CreateRetVoid();
+  }
+
+  llvm::Function *caller = llvm::Function::Create(
+      voidFnTy, llvm::GlobalValue::ExternalLinkage, "vararg_spill_caller",
+      module);
+  {
+    llvm::IRBuilder<> b(llvm::BasicBlock::Create(context, "entry", caller));
+    llvm::Value *rdxValue = loadRegister(b, rdx, "RDX", "rdx.entry");
+    llvm::Value *rspValue = loadRegister(b, rsp, "RSP", "rsp.entry");
+    llvm::Value *slotAddress = b.CreateAdd(
+        rspValue,
+        llvm::ConstantInt::get(llvm::Type::getInt64Ty(context), -8, true));
+    llvm::Value *slot = b.CreateIntToPtr(
+        slotAddress, llvm::PointerType::getUnqual(context));
+    b.CreateStore(rdxValue, slot);
+    llvm::Value *reloaded =
+        b.CreateLoad(llvm::Type::getInt64Ty(context), slot, "rdx.reload");
+    storeRegisterValue(b, r8, reloaded, "R8");
+    b.CreateCall(varArgFnTy, callee);
+    b.CreateRetVoid();
+  }
+
+  auto summary = notdec::bin2llvm::runNativeRegisterSummary(module);
+  const auto *fn = functionSummary(summary, "vararg_spill_caller");
+  const auto *rdxSummary =
+      fn == nullptr ? nullptr : registerSummary(*fn, "RDX");
+  std::string rdxMask =
+      rdxSummary == nullptr ? "" : rdxSummary->MayUseEntryMaskHex;
+  std::transform(rdxMask.begin(), rdxMask.end(), rdxMask.begin(),
+                 [](unsigned char ch) {
+                   return static_cast<char>(std::tolower(ch));
+                 });
+  return expect(rdxSummary != nullptr, "missing vararg_spill_caller/RDX summary") &&
+         expect(rdxSummary->MayUseEntry,
+                "internal vararg call made the RDX spill look like stack padding") &&
+         expect(rdxMask == "ffffffffffffffff",
+                "internal vararg spill lost the full-width RDX entry read");
+}
+
+// 正例 2：callee 对 Abi.Unaffected 的 R14 有 MayUseEntry，caller 调用
+// 前未写 R14。applyFunctionEffect 必须传播 MayUseEntry，同时保持
+// MayBeDefined=0、MayBeEntry 全 1（不破坏 callee-saved 保留性）。
+bool testUnaffectedCalleeMayUseEntryPropagatesToCaller() {
+  llvm::LLVMContext context;
+  llvm::Module module("summary-unaffected-propagate", context);
+  attachEntryGapTestAbi(module);
+  llvm::GlobalVariable *r14 = createRegisterGlobal(module, "R14");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  auto *voidFnTy = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+
+  llvm::Function *callee = llvm::Function::Create(
+      voidFnTy, llvm::GlobalValue::InternalLinkage, "unaffected_reader",
+      module);
+  {
+    llvm::IRBuilder<> b(llvm::BasicBlock::Create(context, "entry", callee));
+    llvm::Value *v = loadRegister(b, r14, "R14", "r14_in");
+    storeRegisterValue(b, rax, v, "RAX");
+    b.CreateRetVoid();
+  }
+
+  llvm::Function *caller = llvm::Function::Create(
+      voidFnTy, llvm::GlobalValue::ExternalLinkage, "unaffected_caller",
+      module);
+  {
+    llvm::IRBuilder<> b(llvm::BasicBlock::Create(context, "entry", caller));
+    b.CreateCall(callee);
+    b.CreateRetVoid();
+  }
+
+  auto summary = notdec::bin2llvm::runNativeRegisterSummary(module);
+  const auto *fn = functionSummary(summary, "unaffected_caller");
+  const auto *r14Summary =
+      fn == nullptr ? nullptr : registerSummary(*fn, "R14");
+  auto lowerMask = [](const std::string &text) {
+    std::string lowered = text;
+    std::transform(lowered.begin(), lowered.end(), lowered.begin(),
+                   [](unsigned char ch) {
+                     return static_cast<char>(std::tolower(ch));
+                   });
+    return lowered;
+  };
+  return expect(r14Summary != nullptr, "missing unaffected_caller/R14 summary") &&
+         expect(r14Summary->MayUseEntry,
+                "Unaffected callee MayUseEntry did not propagate to caller") &&
+         expect(!r14Summary->MayBeDefined,
+                "Unaffected propagation invented a caller R14 definition") &&
+         expect(r14Summary->MayBeEntry,
+                "Unaffected propagation destroyed caller R14 entry value") &&
+         expect(lowerMask(r14Summary->MayUseEntryMaskHex) ==
+                    "ffffffffffffffff",
+                "Unaffected propagation did not carry full-width MayUseEntry") &&
+         expect(lowerMask(r14Summary->MayBeEntryMaskHex) ==
+                    "ffffffffffffffff",
+                "Unaffected propagation shrank MayBeEntry mask") &&
+         expect(lowerMask(r14Summary->MayBeDefinedMaskHex).empty(),
+                "Unaffected propagation invented a MayBeDefined mask");
+}
+
 // SCC 首轮里同 SCC callee 的 Effects 只是 identity 下界，不能据此判定
 // "调用不读 RSI"。否则 fnA 里保存 RDI 的普通 spill 槽会被 registerValueDiesAfter
 // 误判成栈对齐 padding 并被 StackAdjustmentSlots 永久缓存，RDI 入口读丢失。
@@ -2012,6 +2165,8 @@ int main() {
   ok &= testSelfRecursionPreservesUntouchedRegister();
   ok &= testMutualRecursionStillFindsRealWrite();
   ok &= testMutualRecursionSpillNotTreatedAsStackPadding();
+  ok &= testInternalVarArgSpillNotTreatedAsStackPadding();
+  ok &= testUnaffectedCalleeMayUseEntryPropagatesToCaller();
   ok &= testEscapedStackSlotReturnedInRaxIsNotStackAdjustment();
   ok &= testReachableUnreachableExitKeepsEntryReadsAndNoReturn();
   return ok ? EXIT_SUCCESS : EXIT_FAILURE;
