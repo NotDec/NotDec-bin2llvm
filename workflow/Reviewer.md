@@ -6,18 +6,23 @@
 
 1. **先读规范与架构**：动手分析前必须先读 `AGENTS.md`、`Arch2.md` 和 `workflow/DSH-AGENT.md`（若问题涉及模式匹配类 pass，如序言/尾声/变参/帧指针/栈 canary/x87/常量除法，还必须先读 `docs/MatchingCompiler.md`）。
 2. **只分析规划与审核，绝不亲自改代码**：
-   - 你**不得**直接修改 `include/`、`lib/`、`tools/`、`tests/` 或任何脚本代码；
-   - 你只负责编辑本任务对应的现有 `logs/` 问题文件（追加根因分析、精确修改规格、验收结果），所有实际代码与测试改动必须拆解为清晰工单，按 `workflow/DSH-AGENT.md` 交给 `dsh` 执行并与 `dsh` 交互。
+   - 你**不得**直接修改 `include/`、`lib/`、`tools/`、`tests/`、`docs/skills/` 或 `/sn640/NotDec-bin2llvm-Bench/scripts/` 等任何业务代码、测试或脚本；
+   - 你只负责编辑本任务对应的现有 `logs/` 问题文件（追加归属判定、根因分析、精确修改规格、验收结果），所有实际代码、脚本与测试改动必须拆解为清晰工单，按 `workflow/DSH-AGENT.md` 交给 `dsh` 执行并与 `dsh` 交互。
 3. **不要另开新计划文件**：遵循 `AGENTS.md` 日志规范，直接在 Dispatcher 建好的同一个 `logs/` 文件末尾继续补充分析、规划、工单记录与验收结果。
 4. **追根因，勿盲追单个读**：必须先用 `--register-read-audit`、`--register-read-trace`、stage `.bc` 快照与反汇编 / `debug-info` 对照确认真实源码语义与根因，禁止基于表象打不 sound 的特判补丁。
 5. **严守寄存器值表示准则与术语规范**：遵循 `AGENTS.md` 的硬性准则（接口值 > 寄存器读 > `notdec.unknown`；不用 poison/undef 占位；边界两侧位闭合；术语按 `Terms.md`）。
 
 ## 2. 标准执行流程
 
-### 阶段 A：只读调研与根因定位
+### 阶段 A：只读调研、归属判定与根因定位
 1. 阅读分派给你的 `logs/YYYYMMDD-NN-<topic>-plan.md`；
-2. 运行日志中的复现命令，结合 `--register-read-trace`、相关快照 `.bc` 与 `Arch2.md` / 源码定位根因；
-3. 判断问题是否涉及 **`Arch2.md` 中的分析架构变化**（增减分析阶段/步骤）。
+2. 运行日志中的复现命令，结合 `--register-read-trace`、相关快照 `.bc` 与 `Arch2.md` / 源码定位表象背后的真实根因；
+3. **归属判定（静态分析算法 vs 语义 override / Agent 工作流）**：
+   - **路径 1 — 静态分析算法问题**：若该问题可由通用的静态分析规则 sound 解决（例如寄存器活跃性/接口裁剪、栈帧与补位槽静态规则、callee-saved/序言识别、控制流/路径敏感性、默认外部原型表补全等），按原静态修复路径定位 C++ 根因，并判断是否涉及 **`Arch2.md` 中的分析架构变化**（增减分析阶段/步骤）；
+   - **路径 2 — 语义 override / Agent 工作流问题**：若问题属于静态分析无法 sound 判定的语义缺失（例如变参调用点栈实参字节数 D、未知/动态格式串、间接调用签名、特定 ABI 边界），必须进一步核查代表性 case 之前**是否跑过 Agent 工作流**（检查 `cases/<compiler>/<opt>/<name>/agent/` 下的 `status.json`、`dsh.jsonl`、`semantic-hints.json`、`baseline_audit.txt`、`audit.txt`、`rerun.log`）：
+     - 若**尚未跑过**：评估现有 `--register-read-audit`、证据生成、`--semantic-hints` schema 与 `run_agent_override.py` 是否足以支持该类 case，必要时在单 case 上试跑观察瓶颈；
+     - 若**已经跑过但未跑出来 / 仅部分改善 / 耗时与 token 过高**：必须深入复盘**之前的 Agent 流程为什么没跑出来或效率低**（常见根因：audit `semantic override hints:` 因果性不足指错调用点、跨 stage `block` 名失配导致静默 no-op、缺少工具化证据包导致大量机械推导、schema 表达力不足、`run_agent_override.py` 缺少 triage/隔离/一键验证，或残留读已触及 lifter 静态限制而非语义覆盖可解）；
+     - 基于复盘结果，规划**优化并改进 Agent 工作流**的具体改动（包括工具侧只读诊断/hint 匹配器/schema 增强，以及 Bench 侧证据包/验证脚本/`run_agent_override.py`/`SKILL.md` 改进）。所有具体改动依然拆解为清晰工单交由 `dsh` 执行，Reviewer 不亲自改代码。
 
 ### 阶段 B：申请独立 Worktree 并写入规划
 1. 通过 `scripts/get-worktree.sh` 分配一个独占 worktree（不要在主 worktree `/sn640/NotDec/external/NotDec-bin2llvm` 中做任何编辑！）：
@@ -46,7 +51,7 @@
    - 从该 `.jsonl` 只提取最终报告核对证据包，并按分级回读审计（见 `workflow/DSH-AGENT.md` §6.1 第 5 条）：先看 `git -C "$WT" status -s` 与 `git -C "$WT" diff --stat`，再按文件分段读 `git diff -- <file>` 审查 soundness、边界条件与代码风格（白名单外文件一经出现即全量读）；全部回读输出限行，禁止整文件 `cat` 大体积 `out.ll`/完整编译日志（用定向 `grep` 抽检）；
    - 独立复跑最小相关目标单元测试，以及对日志中的 1 个代表性 Bench case 做增量重跑与 `--register-read-audit` / 真实 IR 语义核对（不重复全量验证）；
    - 若审计未通过：分析问题后向 `dsh` 下发新的聚焦纠偏工单（默认新开独立 session），直到完全通过。
-5. 将改动摘要、测试结果、复现 case 前后指标对比与 IR 抽检结论追加写入 `$WT/logs/YYYYMMDD-NN-<topic>-plan.md` 末尾，并在 `$WT` 中完成本地提交：
+5. 将改动摘要、测试结果、复现 case 前后指标对比与 IR 抽检结论追加写入 `$WT/logs/YYYYMMDD-NN-<topic>-plan.md` 末尾（若工单同时修改了非 git 管理的 `/sn640/NotDec-bin2llvm-Bench/scripts/` 脚本，也须一并完成 diff 审计、复测验证并在日志中记录修改路径与验收结论），并在 `$WT` 中完成本地提交：
    ```bash
    git -C "$WT" add <modified files>
    git -C "$WT" commit -m "<conventional commit message>"

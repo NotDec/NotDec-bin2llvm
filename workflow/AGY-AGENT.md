@@ -124,7 +124,8 @@ Dispatcher 启动 Reviewer 时，提示词按以下要点组织，确保 Reviewe
 任务：接管问题日志 logs/YYYYMMDD-NN-<topic>-plan.md（分支建议名：fix/<topic>）。
 边界：
   - 仅聚焦本日志登记的这一类问题，不要顺手处理其他类别问题；
-  - 不亲自改代码/测试，所有实现通过 scripts/get-worktree.sh allocate 分配独立 worktree 后按 workflow/DSH-AGENT.md 委派 dsh 执行；
+  - 先按 workflow/Reviewer.md 阶段 A 判定该问题属于静态分析算法修复还是语义 override / Agent 工作流改进（若涉及 Agent 工作流且之前已跑过，先复盘未收敛或低效原因再规划改进）；
+  - 不亲自改代码/测试/脚本，所有实现通过 scripts/get-worktree.sh allocate 分配独立 worktree 后按 workflow/DSH-AGENT.md 委派 dsh 执行；
   - 严格按 workflow/Reviewer.md 阶段 D 收尾：
     1) 纯 bug 修复：审后持 worktrees/MERGE-LOCK 执行 rebase main + main fast-forward（禁止 merge commit），完成后释放锁与 worktree；
     2) 涉及 Arch2.md 分析阶段增减：禁止合并，把细节写进 logs/ 对应日志，在 worktrees/messages.md 末尾追加一行待审批记录，保留 worktree 不释放。
