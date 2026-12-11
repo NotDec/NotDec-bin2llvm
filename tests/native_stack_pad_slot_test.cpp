@@ -3527,6 +3527,259 @@ void testMustClobberTrailingPureWriteLeafKept() {
         "trailing-pure-write module verifies after the pass");
 }
 
+// 正例：序言补位 push %rcx 后连续两次顺序调用，尾声 pop %rdx。
+// 到达定义反向搜索被第一次调用截断（Blocked、defs 为空），放宽路径靠
+// 入口块位置 + 已知定义全为补位本身 + 补位槽未被触碰/未逃逸放行，
+// push/pop 成对消除。
+void testProloguePadEpilogueReclaimAcrossMultipleCalls() {
+  llvm::LLVMContext context;
+  llvm::Module module("stack-pad-slot-prologue-multi-call", context);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *rbx = createRegisterGlobal(module, "RBX");
+  llvm::GlobalVariable *rcx = createRegisterGlobal(module, "RCX");
+  llvm::GlobalVariable *rdx = createRegisterGlobal(module, "RDX");
+  (void)createRegisterGlobal(module, "RDI");
+  attachAbi(module);
+
+  auto *type =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), false);
+  llvm::Function *callee = llvm::Function::Create(
+      type, llvm::GlobalValue::InternalLinkage, "callee0", module);
+  {
+    llvm::IRBuilder<> calleeBuilder(
+        llvm::BasicBlock::Create(context, "entry", callee));
+    calleeBuilder.CreateRetVoid();
+  }
+
+  llvm::Function *function = llvm::Function::Create(
+      type, llvm::GlobalValue::InternalLinkage, "prologue_multi_call",
+      module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  pushRegister(builder, rsp, rbx);
+  pushRegister(builder, rsp, rcx);
+  builder.CreateCall(callee);
+  builder.CreateCall(callee);
+  popRegister(builder, rsp, rdx);
+  popRegister(builder, rsp, rbx);
+  builder.CreateRetVoid();
+
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "prologue-multi-call module verifies before the pass");
+  notdec::bin2llvm::NativeStackPadSlotOptions options;
+  options.Rewrite = true;
+  (void)notdec::bin2llvm::runNativeFramePointerFold(module);
+  auto summary = notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
+
+  check(summary.ProloguePadsFound == 1, "multi-call prologue pad found");
+  check(summary.ProloguePadsRewritten == 1,
+        "multi-call prologue pad rewritten across sequential calls");
+  check(summary.ReclaimLoadsRewritten == 1,
+        "multi-call epilogue pop rewritten across sequential calls");
+  check(countLoadsOf(*function, rcx) == 0, "multi-call pad register read removed");
+  check(countStoresTo(*function, rdx) == 0, "multi-call pop register write removed");
+  check(countLoadsOf(*function, rbx) == 1, "callee-saved save kept");
+  check(countStoresTo(*function, rbx) == 1, "callee-saved restore kept");
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "prologue-multi-call module verifies after the pass");
+}
+
+// 负例：同上形态，但两次调用之间显式覆写补位栈槽。尾声 pop 读到的是
+// 覆写值而不是补位 push，放宽路径必须拒绝成对回收，pop 保留。
+void testProloguePadEpilogueReclaimRejectedWhenSlotOverwritten() {
+  llvm::LLVMContext context;
+  llvm::Module module("stack-pad-slot-prologue-multi-overwritten", context);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *rbx = createRegisterGlobal(module, "RBX");
+  llvm::GlobalVariable *rcx = createRegisterGlobal(module, "RCX");
+  llvm::GlobalVariable *rdx = createRegisterGlobal(module, "RDX");
+  (void)createRegisterGlobal(module, "RDI");
+  attachAbi(module);
+
+  auto *type =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), false);
+  llvm::Function *callee = llvm::Function::Create(
+      type, llvm::GlobalValue::InternalLinkage, "callee0", module);
+  {
+    llvm::IRBuilder<> calleeBuilder(
+        llvm::BasicBlock::Create(context, "entry", callee));
+    calleeBuilder.CreateRetVoid();
+  }
+
+  llvm::Function *function = llvm::Function::Create(
+      type, llvm::GlobalValue::InternalLinkage, "prologue_multi_overwritten",
+      module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Type *i64 = builder.getInt64Ty();
+  auto *pointerType = llvm::PointerType::get(context, 0);
+  pushRegister(builder, rsp, rbx);
+  pushRegister(builder, rsp, rcx);
+  builder.CreateCall(callee);
+  // 两次调用之间显式覆写补位槽（当前 SP 正指向补位槽）。
+  llvm::Value *sp = builder.CreateLoad(i64, rsp);
+  builder.CreateStore(builder.getInt64(42),
+                      builder.CreateIntToPtr(sp, pointerType));
+  builder.CreateCall(callee);
+  popRegister(builder, rsp, rdx);
+  popRegister(builder, rsp, rbx);
+  builder.CreateRetVoid();
+
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "prologue-multi-overwritten module verifies before the pass");
+  size_t rspStoresBefore = countStoresTo(*function, rsp);
+  notdec::bin2llvm::NativeStackPadSlotOptions options;
+  options.Rewrite = true;
+  (void)notdec::bin2llvm::runNativeFramePointerFold(module);
+  auto summary = notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
+
+  check(summary.ProloguePadsFound == 1,
+        "overwritten-slot prologue pad still found");
+  check(summary.ReclaimLoadsRewritten == 0,
+        "epilogue reclaim rejected when pad slot overwritten between calls");
+  check(countStoresTo(*function, rdx) == 1,
+        "pop reading overwritten slot is kept");
+  check(countStoresTo(*function, rsp) == rspStoresBefore,
+        "overwritten-slot @RSP updates are preserved");
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "prologue-multi-overwritten module verifies after the pass");
+}
+
+// fp80 双 push -> fstpt 形态的 caller（error 用例共用）：push %rdi 两次后
+// 在当前 SP 写 80 位长 double，再把 status 写 @RDI 并调用 @error。
+llvm::Function *buildFp80DoublePushBeforeError(
+    llvm::Module &module, llvm::GlobalVariable *rsp,
+    llvm::GlobalVariable *rdi, uint64_t status) {
+  llvm::LLVMContext &context = module.getContext();
+  auto *type =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), false);
+  llvm::Function *caller = llvm::Function::Create(
+      type, llvm::GlobalValue::InternalLinkage, "fp80_error_caller", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Type *i64 = builder.getInt64Ty();
+  auto *pointerType = llvm::PointerType::get(context, 0);
+  pushRegister(builder, rsp, rdi);
+  pushRegister(builder, rsp, rdi);
+  llvm::Value *sp = builder.CreateLoad(i64, rsp);
+  auto *i80 = llvm::IntegerType::get(context, 80);
+  builder.CreateStore(llvm::ConstantInt::get(i80, 1),
+                      builder.CreateIntToPtr(sp, pointerType));
+  builder.CreateStore(builder.getInt64(status), rdi);
+  builder.CreateCall(module.getFunction("error"));
+  builder.CreateRetVoid();
+  return caller;
+}
+
+// 正例：status 为非零常量时 @error 是 noreturn，长 double 双 push 的
+// 前向布局在该调用处终止，两条 push 可消除。
+void testFp80DoublePushEliminatedBeforeNonZeroError() {
+  llvm::LLVMContext context;
+  llvm::Module module("stack-pad-slot-fp80-error-nonzero", context);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  attachAbi(module);
+  (void)declareExternalVoid(module, "error");
+  llvm::Function *caller =
+      buildFp80DoublePushBeforeError(module, rsp, rdi, 1);
+
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "fp80-error-nonzero module verifies before the pass");
+  size_t rspStoresBefore = countStoresTo(*caller, rsp);
+  notdec::bin2llvm::NativeStackPadSlotOptions options;
+  options.Rewrite = true;
+  (void)notdec::bin2llvm::runNativeFramePointerFold(module);
+  auto summary = notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
+
+  check(summary.ClobberedPadPushesRewritten == 2,
+        "fp80 double push before non-zero error rewritten");
+  check(countLoadsOf(*caller, rdi) == 0,
+        "fp80 double push register reads removed before error");
+  check(countI80Stores(*caller) == 1, "fp80 i80 store kept before error");
+  check(countStoresTo(*caller, rsp) == rspStoresBefore,
+        "fp80-error @RSP updates are preserved");
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "fp80-error-nonzero module verifies after the pass");
+}
+
+// 负例：status 为零常量时 @error 会正常返回，不是 noreturn，双 push
+// 前向布局无法在调用后回收，必须保守保留。
+void testFp80DoublePushPreservedBeforeZeroError() {
+  llvm::LLVMContext context;
+  llvm::Module module("stack-pad-slot-fp80-error-zero", context);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  attachAbi(module);
+  (void)declareExternalVoid(module, "error");
+  llvm::Function *caller =
+      buildFp80DoublePushBeforeError(module, rsp, rdi, 0);
+
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "fp80-error-zero module verifies before the pass");
+  notdec::bin2llvm::NativeStackPadSlotOptions options;
+  options.Rewrite = true;
+  (void)notdec::bin2llvm::runNativeFramePointerFold(module);
+  auto summary = notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
+
+  check(summary.ClobberedPadPushesRewritten == 0,
+        "fp80 double push before zero error is kept");
+  check(countLoadsOf(*caller, rdi) == 2,
+        "fp80 double push register reads kept before zero error");
+  check(countI80Stores(*caller) == 1, "fp80 i80 store kept before zero error");
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "fp80-error-zero module verifies after the pass");
+}
+
+// 正例：call @strtof 后 push %rdx + push %r13 再调用。strtof 已知原型
+// MaxReturnRegisters == 1，RDX 是纯外部 clobber，push %rdx 可消除；
+// push %r13 是 callee-saved 真实槽，保持。
+void testClobberPadPushEliminatedAfterStrtofRdx() {
+  llvm::LLVMContext context;
+  llvm::Module module("stack-pad-slot-clobber-after-strtof", context);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *rdx = createRegisterGlobal(module, "RDX");
+  llvm::GlobalVariable *r13 = createRegisterGlobal(module, "R13");
+  attachAbi(module);
+  llvm::Function *strtofFn = declareExternalVoid(module, "strtof");
+  llvm::Function *snprintf = declareExternalVoid(module, "__snprintf_chk");
+
+  auto *type =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), false);
+  llvm::Function *caller = llvm::Function::Create(
+      type, llvm::GlobalValue::InternalLinkage, "strtof_rdx_caller", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::IRBuilder<> builder(entry);
+  builder.CreateCall(strtofFn);
+  pushRegister(builder, rsp, rdx);
+  pushRegister(builder, rsp, r13);
+  builder.CreateCall(snprintf);
+  addStackPointer(builder, rsp, 16);
+  builder.CreateRetVoid();
+
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "strtof-rdx module verifies before the pass");
+  size_t rspStoresBefore = countStoresTo(*caller, rsp);
+  notdec::bin2llvm::NativeStackPadSlotOptions options;
+  options.Rewrite = true;
+  (void)notdec::bin2llvm::runNativeFramePointerFold(module);
+  auto summary = notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
+
+  check(summary.ClobberedPadPushesRewritten == 1,
+        "push %rdx after strtof rewritten as clobbered pad");
+  check(countLoadsOf(*caller, rdx) == 0,
+        "strtof-clobbered RDX register read removed");
+  check(countLoadsOf(*caller, r13) == 1,
+        "callee-saved push %r13 kept after strtof");
+  check(countStoresTo(*caller, rsp) == rspStoresBefore,
+        "strtof-rdx @RSP updates are preserved");
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "strtof-rdx module verifies after the pass");
+}
+
 } // namespace
 
 int main() {
@@ -3587,6 +3840,11 @@ int main() {
   testFp80DoublePushSharedLoadWithLiveThirdUserKeptSafe();
   testMustClobberWithTrailingMayClobberInternalCall();
   testMustClobberTrailingPureWriteLeafKept();
+  testProloguePadEpilogueReclaimAcrossMultipleCalls();
+  testProloguePadEpilogueReclaimRejectedWhenSlotOverwritten();
+  testFp80DoublePushEliminatedBeforeNonZeroError();
+  testFp80DoublePushPreservedBeforeZeroError();
+  testClobberPadPushEliminatedAfterStrtofRdx();
   testUnsupportedAbiSkipped();
   if (Failures != 0) {
     std::cerr << Failures << " failure(s)\n";

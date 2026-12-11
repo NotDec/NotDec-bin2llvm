@@ -1642,6 +1642,7 @@ private:
   struct PushRecord {
     llvm::StoreInst *Store = nullptr;
     SlotKey Key;
+    int64_t Offset = 0;
     // 空串表示值不是 load @REG（例如 push 常量）；补位判定不看这个字段。
     std::string Register;
   };
@@ -1707,6 +1708,7 @@ private:
         PushRecord record;
         record.Store = store;
         record.Key = access->Key;
+        record.Offset = access->Address.Offset;
         auto *value = llvm::dyn_cast<llvm::LoadInst>(store->getValueOperand());
         if (value != nullptr && !value->isVolatile() && !value->isAtomic() &&
             isRegisterGlobal(value->getPointerOperand())) {
@@ -2345,7 +2347,75 @@ private:
     }
     const NativeExternalPrototype *proto = lookupNativeExternalPrototype(
         defaultNativeExternalPrototypes(), callee->getName());
-    return proto != nullptr && proto->NoReturn;
+    if (proto != nullptr && proto->NoReturn) {
+      return true;
+    }
+    // `error`/`error_at_line` 只有在 status(@RDI) 为非零常量时才 noreturn：
+    // status == 0 时会正常返回。只在同基本块内反向找最近一次 @RDI 写，
+    // 遇到非 lifter helper 调用、块首或无法解析的 @RDI 写就保守放弃。
+    if (callee->getName() != "error" &&
+        callee->getName() != "error_at_line") {
+      return false;
+    }
+    if (call.getParent() == nullptr) {
+      return false;
+    }
+    for (const llvm::Instruction *inst = call.getPrevNode(); inst != nullptr;
+         inst = inst->getPrevNode()) {
+      if (auto *callInst = llvm::dyn_cast<llvm::CallBase>(inst)) {
+        if (!isLifterHelperCall(*callInst)) {
+          return false;
+        }
+        if (auto parsed = parseNativeRegisterPartialWrite(*callInst)) {
+          if (parsed->Global != nullptr &&
+              isRegisterGlobal(parsed->Global) &&
+              registerNameOf(parsed->Global) == "RDI") {
+            if (parsed->BitOffset != 0) {
+              return false;
+            }
+            auto *constant =
+                llvm::dyn_cast<llvm::ConstantInt>(parsed->Value);
+            return constant != nullptr && !constant->isZero();
+          }
+          continue;
+        }
+        const llvm::Function *helperCallee = callInst->getCalledFunction();
+        if (helperCallee != nullptr &&
+            helperCallee->getName().starts_with(
+                "notdec.partial_write.") &&
+            !callInst->arg_empty() &&
+            isRegisterGlobal(callInst->getArgOperand(0)) &&
+            registerNameOf(callInst->getArgOperand(0)) == "RDI") {
+          // 无法解析的 @RDI partial_write：不能证明写入值。
+          return false;
+        }
+        continue;
+      }
+      if (auto *store = llvm::dyn_cast<llvm::StoreInst>(inst)) {
+        if (isRegisterGlobal(store->getPointerOperand()) &&
+            registerNameOf(store->getPointerOperand()) == "RDI") {
+          auto *constant =
+              llvm::dyn_cast<llvm::ConstantInt>(store->getValueOperand());
+          return constant != nullptr && !constant->isZero();
+        }
+        continue;
+      }
+      if (auto *rmw = llvm::dyn_cast<llvm::AtomicRMWInst>(inst)) {
+        if (isRegisterGlobal(rmw->getPointerOperand()) &&
+            registerNameOf(rmw->getPointerOperand()) == "RDI") {
+          return false;
+        }
+        continue;
+      }
+      if (auto *cmpxchg = llvm::dyn_cast<llvm::AtomicCmpXchgInst>(inst)) {
+        if (isRegisterGlobal(cmpxchg->getPointerOperand()) &&
+            registerNameOf(cmpxchg->getPointerOperand()) == "RDI") {
+          return false;
+        }
+        continue;
+      }
+    }
+    return false;
   }
 
   // 确定不读栈实参的调用：内部函数 D 已知为 0，或已知原型非变参外部
@@ -2388,8 +2458,8 @@ private:
     std::vector<WorkItem> work;
     llvm::SmallPtrSet<llvm::BasicBlock *, 32> visited;
     work.push_back({load.getParent(), load.getPrevNode(), false});
-    constexpr size_t MaxBlocks = 128;
-    constexpr size_t MaxInstructions = 32768;
+    constexpr size_t MaxBlocks = 1024;
+    constexpr size_t MaxInstructions = 131072;
     size_t scanned = 0;
     bool sawClobber = false;
     int regIndex = clobberRegisterIndex(registerName);
@@ -2969,8 +3039,8 @@ private:
       const llvm::SmallPtrSetImpl<const llvm::LoadInst *> *ignoredReads =
           nullptr,
       bool RequireLocalOverwriteOnly = false) {
-    constexpr size_t MaxDeadBlocks = 512;
-    constexpr size_t MaxDeadInsts = 65536;
+    constexpr size_t MaxDeadBlocks = 1024;
+    constexpr size_t MaxDeadInsts = 131072;
     const uint64_t fullWidth =
         storeSizeOf(popStore.getValueOperand()->getType());
     const uint64_t fullMask =
@@ -4385,10 +4455,141 @@ private:
     return false;
   }
 
+  // 序言补位槽未被触碰且未逃逸：多条顺序调用放宽路径（record.Blocked 或
+  // 到达定义不唯一为补位 push）的专用护栏。全部满足才允许把跨调用的
+  // 尾声 pop 与序言补位 push 成对消除：
+  //   1) 除补位 push 本身外，函数内没有任何 store（普通/原子）重叠
+  //      [padOff, padOff + 8)；
+  //   2) 没有非 lifter helper 调用把该槽纳入 outgoing 参数区，也没有
+  //      调用点在 SP 高于该槽（Offset > padOff，与补位槽同层或在其上）
+  //      时发生；
+  //   3) 该槽地址没有逃逸：任何分类落在槽内的值若被用作普通 load/store
+  //      指针之外的用途（如 call 实参、store 的 value（写回 @RSP 的 SP
+  //      跟踪除外）、ret 操作数、inttoptr 后非纯访存指针用途），返回 false。
+  //      常量加减、比较、phi/select/bitcast/gep 只是派生/汇合，继续在
+  //      最终落点处审查。
+  bool prologuePadSlotUntouchedAndUnescaped(int64_t padOff,
+                                            const SlotKey &padKey) {
+    NativeStackAddress pad = addressFromKey(padKey);
+    if (pad.Offset != padOff) {
+      return false;
+    }
+    std::optional<NativeStackAddress> padHigh =
+        nativeStackAddressWithOffset(pad, 8);
+    if (!padHigh) {
+      return false;
+    }
+    auto addressInPadRange = [&](const NativeStackAddress &address,
+                                 uint64_t size) {
+      return address.Kind == pad.Kind && address.Base == pad.Base &&
+             overlapsRange(address.Offset, size, padOff, padOff + 8);
+    };
+    // 1) 槽内写入：只有补位 push 自己可以写这个槽。
+    for (llvm::Instruction &inst : llvm::instructions(F)) {
+      llvm::Value *pointer = nullptr;
+      uint64_t size = 0;
+      if (auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+        if (store == ProloguePadPush) {
+          continue;
+        }
+        pointer = store->getPointerOperand();
+        size = storeSizeOf(store->getValueOperand()->getType());
+      } else if (auto *rmw =
+                     llvm::dyn_cast<llvm::AtomicRMWInst>(&inst)) {
+        pointer = rmw->getPointerOperand();
+        size = storeSizeOf(rmw->getValOperand()->getType());
+      } else if (auto *cmpxchg =
+                     llvm::dyn_cast<llvm::AtomicCmpXchgInst>(&inst)) {
+        pointer = cmpxchg->getPointerOperand();
+        size = storeSizeOf(cmpxchg->getCompareOperand()->getType());
+      } else {
+        continue;
+      }
+      if (auto address = Addresses.addressForPointer(pointer)) {
+        if (addressInPadRange(*address, size)) {
+          return false;
+        }
+      }
+    }
+    // 2) 调用点：补位槽不能落在任何调用的 outgoing 区里，调用点 SP 也
+    //    不能高于补位槽。
+    for (llvm::Instruction &inst : llvm::instructions(F)) {
+      auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+      if (call == nullptr || isLifterHelper(*call)) {
+        continue;
+      }
+      auto regionIt = OutgoingRegionKeys.find(call);
+      if (regionIt != OutgoingRegionKeys.end() &&
+          std::find(regionIt->second.begin(), regionIt->second.end(),
+                    padKey) != regionIt->second.end()) {
+        return false;
+      }
+      if (auto sp = Addresses.stackPointerBefore(*call)) {
+        if (sp->Kind == pad.Kind && sp->Base == pad.Base &&
+            sp->Offset > padOff) {
+          return false;
+        }
+      }
+    }
+    // 3) 地址逃逸：落在槽内的值只能作本槽普通 load/store 指针（或 SP
+    //    跟踪写回、常量算术、比较与汇合派生）。
+    for (llvm::Instruction &inst : llvm::instructions(F)) {
+      for (unsigned index = 0; index < inst.getNumOperands(); ++index) {
+        llvm::Value *operand = inst.getOperand(index);
+        if (!valueInRegion(operand, pad, *padHigh)) {
+          continue;
+        }
+        if (llvm::isa<llvm::LoadInst>(&inst) &&
+            index == llvm::LoadInst::getPointerOperandIndex()) {
+          continue;
+        }
+        if (auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+          if (index == llvm::StoreInst::getPointerOperandIndex()) {
+            continue;
+          }
+          if (isStackPointerValue(store->getPointerOperand())) {
+            continue;
+          }
+          return false;
+        }
+        if (llvm::isa<llvm::PHINode>(&inst) ||
+            llvm::isa<llvm::SelectInst>(&inst) ||
+            llvm::isa<llvm::BitCastInst>(&inst) ||
+            llvm::isa<llvm::AddrSpaceCastInst>(&inst) ||
+            llvm::isa<llvm::GetElementPtrInst>(&inst) ||
+            llvm::isa<llvm::ICmpInst>(&inst)) {
+          continue;
+        }
+        if (auto *binary =
+                llvm::dyn_cast<llvm::BinaryOperator>(&inst)) {
+          if ((binary->getOpcode() == llvm::Instruction::Add ||
+               binary->getOpcode() == llvm::Instruction::Sub) &&
+              llvm::isa<llvm::ConstantInt>(
+                  binary->getOperand(1 - index))) {
+            continue;
+          }
+          return false;
+        }
+        if (auto *intToPtr =
+                llvm::dyn_cast<llvm::IntToPtrInst>(&inst)) {
+          if (!intToPtrOnlyMemoryPointer(*intToPtr)) {
+            return false;
+          }
+          continue;
+        }
+        return false;
+      }
+    }
+    return true;
+  }
+
   // 序言补位槽的尾声回收：补位 push 自己那格在 return 前被 pop 回一个死
   // 寄存器时，pop 与 push 是一对纯对齐操作。只有下列条件全部满足才放行：
   //   1) 序言补位存在且未被成对定点取消；
-  //   2) pop 与该补位精确同槽，补位是唯一到达定义，且没有更早 call 截断；
+  //   2) pop 与该补位精确同槽；或补位是唯一到达定义且没有更早 call 截断；
+  //      放宽路径（被更早 call 截断/定义不唯一）须同时满足：补位 push 在
+  //      入口块、已知到达定义若非空全是补位 push 本身、且补位槽未被触碰
+  //      也未逃逸（prologuePadSlotUntouchedAndUnescaped）；
   //   3) pop 目标不是 callee-saved；
   //   4) 确实是 pop（`@RSP += 8`），不是 `mov (%rsp), %reg`；
   //   5) 尾声是 return，且写回到 return 之间没有真实调用、没有读该寄存器；
@@ -4404,9 +4605,29 @@ private:
         prologue->second.Register.empty()) {
       return false;
     }
-    if (record.Key != prologue->second.Key || record.Blocked ||
-        defs.size() != 1 || defs.count(ProloguePadPush) == 0) {
+    if (record.Key != prologue->second.Key || record.Unresolved) {
       return false;
+    }
+    const bool strictSingleDef = !record.Blocked && defs.size() == 1 &&
+                                 defs.count(ProloguePadPush) == 1;
+    if (!strictSingleDef) {
+      // 函数含多条顺序调用时，到达定义反向搜索会被更早的 call 截断
+      //（record.Blocked、defs 为空），原严格路径必然误拒绝。放宽截断，
+      // 但要求补位 push 就在入口块、已知到达定义（若非空）全是它本身，
+      // 且补位槽在整个函数里既未被其它 store 触碰、也未逃逸/未被任何
+      // 调用纳入 outgoing 区。
+      if (F.empty() || ProloguePadPush->getParent() != &F.getEntryBlock()) {
+        return false;
+      }
+      for (llvm::StoreInst *def : defs) {
+        if (def != ProloguePadPush) {
+          return false;
+        }
+      }
+      if (!prologuePadSlotUntouchedAndUnescaped(
+              prologue->second.Offset, prologue->second.Key)) {
+        return false;
+      }
     }
     if (CalleeSaved.count(record.Register) != 0) {
       return false;
@@ -4687,12 +4908,25 @@ private:
             // 只有确实出现在这个 pop 已知到达定义里的 pad 才可能被它读到。
             // 别的调用点的 pad 不会因为这个 pop 保留；Unresolved/Blocked 的
             // 路径最多让 pop 读到 don't-care 值，pop 的目标寄存器是死的。
+            // 但序言多调用放宽路径下，被更早 call 截断（Blocked）的保留
+            // pop 仍可能读到本槽的序言 pad（定义搜索在 call 处停步、根本
+            // 没走到 pad），此时必须连带取消 pad，不能只留 pop 读未定义槽。
             if (std::find(record->Defs.begin(), record->Defs.end(), store) !=
-                record->Defs.end()) {
+                    record->Defs.end()) {
               if (trace) {
                 llvm::errs() << "PADUNMARK " << F.getName()
                              << " off=" << std::get<2>(found->second.Key)
                              << " witness=kept-pop bb="
+                             << load->getParent()->getName() << "\n";
+              }
+              toUnmark.push_back(store);
+              break;
+            }
+            if (record->Blocked && record->Key == found->second.Key) {
+              if (trace) {
+                llvm::errs() << "PADUNMARK " << F.getName()
+                             << " off=" << std::get<2>(found->second.Key)
+                             << " witness=kept-blocked-pop bb="
                              << load->getParent()->getName() << "\n";
               }
               toUnmark.push_back(store);
