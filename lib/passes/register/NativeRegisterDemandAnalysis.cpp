@@ -4117,6 +4117,186 @@ private:
     return hasLowByteExit && hasRealEvidence;
   }
 
+  // 判断一个出口值最终的来源是否只是“非 ABI 返回寄存器上的外部调用
+  // clobber”或“从未写过的入口值”。调用点拦截的前提（由 processCallOut
+  // 保证）是 global 不是 ABI 返回寄存器，因此任何外部调用对该寄存器的
+  // CallOut 都只是 clobber，不承载返回值。visitedValues 用来截断循环
+  // PHI / 递归调用形成环。
+  bool exitValueIsNonAbiClobberOrEntrySource(
+      llvm::Value *value, llvm::Function &function, llvm::GlobalVariable *global,
+      std::set<const llvm::Value *> &visitedValues,
+      std::set<const llvm::Function *> &visitedFunctions) {
+    if (value == nullptr) {
+      return false;
+    }
+    if (!visitedValues.insert(value).second) {
+      // 环上回边：循环 PHI 或递归自调。外层至少要有一条非自环来源，否则
+      // 单靠回边不能证明出口值来自 clobber/入口值。
+      return true;
+    }
+    if (auto *cast = llvm::dyn_cast<llvm::CastInst>(value)) {
+      return exitValueIsNonAbiClobberOrEntrySource(
+          cast->getOperand(0), function, global, visitedValues,
+          visitedFunctions);
+    }
+    if (auto *phi = llvm::dyn_cast<llvm::PHINode>(value)) {
+      if (phi->getNumIncomingValues() == 0) {
+        return false;
+      }
+      for (unsigned index = 0; index < phi->getNumIncomingValues(); ++index) {
+        if (!exitValueIsNonAbiClobberOrEntrySource(
+                phi->getIncomingValue(index), function, global, visitedValues,
+                visitedFunctions)) {
+          return false;
+        }
+      }
+      return true;
+    }
+    if (auto *select = llvm::dyn_cast<llvm::SelectInst>(value)) {
+      return exitValueIsNonAbiClobberOrEntrySource(
+                 select->getTrueValue(), function, global, visitedValues,
+                 visitedFunctions) &&
+             exitValueIsNonAbiClobberOrEntrySource(
+                 select->getFalseValue(), function, global, visitedValues,
+                 visitedFunctions);
+    }
+    if (auto *binaryOperator = llvm::dyn_cast<llvm::BinaryOperator>(value)) {
+      // 常量右移只是换坐标看同一来源（如高 32 位切片），穿透到 LHS。
+      if (binaryOperator->getOpcode() == llvm::Instruction::LShr &&
+          llvm::isa<llvm::ConstantInt>(binaryOperator->getOperand(1))) {
+        return exitValueIsNonAbiClobberOrEntrySource(
+            binaryOperator->getOperand(0), function, global, visitedValues,
+            visitedFunctions);
+      }
+      return false;
+    }
+    auto *call = llvm::dyn_cast<llvm::CallInst>(value);
+    if (call == nullptr) {
+      // ConstantInt / Add / Load 等真实计算值：不是 clobber/入口来源。
+      return false;
+    }
+    std::optional<NativeRegisterBoundaryInfo> boundary =
+        parseNativeRegisterBoundary(*call);
+    if (!boundary) {
+      return false;
+    }
+    if (boundary->Kind == NativeRegisterBoundaryKind::Entry) {
+      return boundary->Global == global;
+    }
+    if (boundary->Kind != NativeRegisterBoundaryKind::CallOut ||
+        boundary->Global != global) {
+      return false;
+    }
+    llvm::CallBase *owner = ownerOf(*call, *boundary);
+    if (owner == nullptr || owner->getFunction() != &function) {
+      return false;
+    }
+    llvm::Function *callee2 = owner->getCalledFunction();
+    if (callee2 == nullptr) {
+      // 间接调用可能真的写返回值，保守地不认定。
+      return false;
+    }
+    if (callee2->isDeclaration()) {
+      // 前置已确认 global 非 ABI 输出寄存器，外部调用对该寄存器的
+      // CallOut 必为 clobber。
+      return true;
+    }
+    const SummaryRegisterFact *fact = factFor(callee2, global);
+    if (fact == nullptr) {
+      return false;
+    }
+    unsigned width = Widths[global];
+    if (normalize(fact->MayBeDefinedMask, width).isZero()) {
+      // callee2 不改写该寄存器，call_out 透传调用前的值。
+      return exitValueIsNonAbiClobberOrEntrySource(
+          boundary->Value, function, global, visitedValues, visitedFunctions);
+    }
+    // callee2 可能改写该寄存器：只有 callee2 自己的全部出口也只来自
+    // 非 ABI clobber/入口值时才认定。
+    return exitRegisterHasOnlyNonAbiClobberOrEntrySources(
+        *callee2, global, visitedFunctions);
+  }
+
+  // 函数内与 global 匹配的全部 exit 节点是否都只来自非 ABI clobber 或
+  // 入口值。要求至少一条 exit，且至少一条不是纯自递归的证据，避免只靠
+  // 递归回边就得到真值。
+  bool exitRegisterHasOnlyNonAbiClobberOrEntrySources(
+      llvm::Function &function, llvm::GlobalVariable *global,
+      std::set<const llvm::Function *> &visitedFunctions) {
+    bool topLevel = visitedFunctions.empty();
+    std::pair<const llvm::Function *, const llvm::GlobalVariable *> cacheKey{
+        &function, global};
+    if (topLevel) {
+      auto cacheIt = NonAbiClobberExitCache.find(cacheKey);
+      if (cacheIt != NonAbiClobberExitCache.end()) {
+        return cacheIt->second;
+      }
+    }
+    bool result = false;
+    do {
+      if (!visitedFunctions.insert(&function).second) {
+        // 自递归（例如递归函数调自身）：由非递归出口决定。
+        result = true;
+        break;
+      }
+      auto exitsIt = ExitNodes.find(&function);
+      if (exitsIt == ExitNodes.end()) {
+        break;
+      }
+      bool hasExit = false;
+      bool hasRealEvidence = false;
+      bool allSourcesAreClobberOrEntry = true;
+      for (llvm::CallInst *node : exitsIt->second) {
+        std::optional<NativeRegisterBoundaryInfo> boundary =
+            parseNativeRegisterBoundary(*node);
+        if (!boundary || boundary->Global != global ||
+            boundary->BitWidth == 0) {
+          continue;
+        }
+        hasExit = true;
+        // 直接以本函数为 callee 的尾调用只是自递归回边，不算真实证据。
+        bool selfRecursive = false;
+        llvm::Value *source = boundary->Value;
+        while (auto *cast = llvm::dyn_cast_or_null<llvm::CastInst>(source)) {
+          source = cast->getOperand(0);
+        }
+        if (auto *sourceCall = llvm::dyn_cast_or_null<llvm::CallInst>(source)) {
+          if (std::optional<NativeRegisterBoundaryInfo> sourceBoundary =
+                  parseNativeRegisterBoundary(*sourceCall)) {
+            if (sourceBoundary->Kind == NativeRegisterBoundaryKind::CallOut) {
+              llvm::CallBase *owner = ownerOf(*sourceCall, *sourceBoundary);
+              selfRecursive = owner != nullptr &&
+                              owner->getCalledFunction() == &function;
+            }
+          }
+        }
+        std::set<const llvm::Value *> visitedValues;
+        if (!exitValueIsNonAbiClobberOrEntrySource(
+                boundary->Value, function, global, visitedValues,
+                visitedFunctions)) {
+          allSourcesAreClobberOrEntry = false;
+          break;
+        }
+        if (!selfRecursive) {
+          hasRealEvidence = true;
+        }
+      }
+      result = allSourcesAreClobberOrEntry && hasExit && hasRealEvidence;
+    } while (false);
+    if (topLevel) {
+      NonAbiClobberExitCache[cacheKey] = result;
+    }
+    return result;
+  }
+
+  // 顶层无环上下文入口：空 visitedFunctions 同时启用结果缓存。
+  bool exitRegisterHasOnlyNonAbiClobberOrEntrySources(
+      llvm::Function &function, llvm::GlobalVariable *global) {
+    std::set<const llvm::Function *> visitedFunctions;
+    return exitRegisterHasOnlyNonAbiClobberOrEntrySources(function, global,
+                                                          visitedFunctions);
+  }
+
   // ReturnEntry 单边并入 EntryDemanded 前的边界闭合判据。callee 入口形参
   // 要的位必须在每个内部调用点都有 call_in 通道答得出来；边界两侧不闭合的
   // 位只能留在函数体内的寄存器读/返回槽，不能反向扩入口形参。
@@ -4555,7 +4735,24 @@ private:
       }
       llvm::APInt writeBits = wanted & defined;
       if (!writeBits.isZero()) {
-        addLiveOut(callee, info.Global, writeBits);
+        // caller-saved 非 ABI 返回寄存器不得因外部 clobber + 入口保留的
+        // 出口值撑出假返回槽：出口值全部只来自非 ABI clobber/入口值时，
+        // 不向 callee 注入 LiveOut，调用点观察位直接落边界读（与外部
+        // 调用非 ABI 输出寄存器一致）。Sound 模式与用户钉死签名不受影响；
+        // ABI 返回寄存器（RAX/RDX/XMM0/ST0 等）完全不受影响。
+        bool nonAbiFakeReturn =
+            !Options.Sound &&
+            Options.PinnedSignatures.count(callee->getName().str()) == 0 &&
+            Abi.InternalReturnRegisters.count(
+                unitNameForGlobal(info.Global)) == 0 &&
+            abiOutputMask(info.Global).isZero() &&
+            exitRegisterHasOnlyNonAbiClobberOrEntrySources(*callee,
+                                                           info.Global);
+        if (nonAbiFakeReturn) {
+          BoundaryRead[caller][info.Global] |= writeBits;
+        } else {
+          addLiveOut(callee, info.Global, writeBits);
+        }
       }
       llvm::APInt throughBits = wanted & ~defined;
       if (!throughBits.isZero()) {
@@ -5031,6 +5228,11 @@ private:
   // CallIns 在一次分析内不变）。
   std::map<std::pair<llvm::Function *, llvm::GlobalVariable *>, bool>
       UnaffectedExternalCache;
+  // exitRegisterHasOnlyNonAbiClobberOrEntrySources 的顶层结果缓存
+  // （ExitNodes/Facts 在一次分析内不变；仅顶层无环上下文的结果可入缓存）。
+  std::map<std::pair<const llvm::Function *, const llvm::GlobalVariable *>,
+           bool>
+      NonAbiClobberExitCache;
   std::map<llvm::Function *, std::map<llvm::GlobalVariable *, llvm::APInt>>
       BoundaryRead;
   std::map<llvm::Function *, std::map<llvm::GlobalVariable *, llvm::APInt>>

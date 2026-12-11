@@ -3964,6 +3964,178 @@ bool testRootReturnWithNonVoidCalleeUpperBitsKeepsFullLiveOut() {
       "non-void callee upper bits incorrectly narrowed RAX live-out");
 }
 
+// 非 ABI 返回寄存器 RSI 的假返回槽拦截：callee 的 RSI 出口值全部只来自
+// 早退路径的 Entry(@RSI) 与外部 strcmp 调用后的 CallOut(@RSI)（clobber），
+// 没有任何本地定义。caller 观测 call_out(callee, @RSI) 后，processCallOut
+// 不得把观察位注入 callee 的 LiveOut，调用点直接落 BoundaryRead。
+// locallyDefinedRsi=true 时其中一条路径的出口改为常量本地定义作正例护栏；
+// sound=true 时即使形状同负例也不得拦截（carrier-first 语义）。
+bool runNonAbiRsiFakeReturnCase(llvm::StringRef moduleName,
+                                bool locallyDefinedRsi, bool sound,
+                                bool expectIntercepted,
+                                const char *liveOutMessage) {
+  llvm::LLVMContext context;
+  llvm::Module module(moduleName, context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAbi(module);
+  llvm::Type *i1 = llvm::Type::getInt1Ty(context);
+  llvm::Type *i32 = llvm::Type::getInt32Ty(context);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::PointerType *ptrType = llvm::PointerType::get(context, 0);
+  (void)createRegisterGlobal(module, "RAX");
+  llvm::GlobalVariable *rsi = createRegisterGlobal(module, "RSI");
+  (void)createRegisterGlobal(module, "RDI");
+  (void)createRegisterGlobal(module, "RSP");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "nonabi_rsi_sink");
+  auto *condition = new llvm::GlobalVariable(
+      module, i1, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "nonabi_rsi_condition");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *strcmpDecl = llvm::Function::Create(
+      llvm::FunctionType::get(i32, {ptrType, ptrType}, false),
+      llvm::GlobalValue::ExternalLinkage, "strcmp", module);
+
+  llvm::Function *callee = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "nonabi_rsi_callee",
+      module);
+  llvm::BasicBlock *entryBlock =
+      llvm::BasicBlock::Create(context, "entry", callee);
+  llvm::BasicBlock *earlyBlock =
+      llvm::BasicBlock::Create(context, "early", callee);
+  llvm::BasicBlock *clobberBlock =
+      llvm::BasicBlock::Create(context, "clobber", callee);
+  {
+    llvm::IRBuilder<> builder(entryBlock);
+    llvm::Value *entryRsi = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, rsi, i64,
+        64, 0, nullptr, "RSI.entry");
+    llvm::Value *take = builder.CreateLoad(i1, condition, "take");
+    builder.CreateCondBr(take, clobberBlock, earlyBlock);
+
+    llvm::IRBuilder<> earlyBuilder(earlyBlock);
+    llvm::Value *earlyExitValue =
+        locallyDefinedRsi ? llvm::ConstantInt::get(i64, 7) : entryRsi;
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        earlyBuilder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, rsi,
+        i64, 64, 0, earlyExitValue, "RSI.exit.early");
+    earlyBuilder.CreateRetVoid();
+
+    llvm::IRBuilder<> clobberBuilder(clobberBlock);
+    llvm::CallInst *strcmpCall = clobberBuilder.CreateCall(
+        strcmpDecl,
+        {llvm::ConstantPointerNull::get(ptrType),
+         llvm::ConstantPointerNull::get(ptrType)});
+    notdec::bin2llvm::setNativeRegisterCallsiteId(*strcmpCall, 1);
+    llvm::Value *postStrcmp =
+        notdec::bin2llvm::createNativeRegisterBoundary(
+            clobberBuilder,
+            notdec::bin2llvm::NativeRegisterBoundaryKind::CallOut, rsi, i64,
+            64, 0, llvm::ConstantInt::get(i64, 0), "RSI.call_out.strcmp", 1);
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        clobberBuilder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, rsi,
+        i64, 64, 0, postStrcmp, "RSI.exit.clobber");
+    clobberBuilder.CreateRetVoid();
+  }
+
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "nonabi_rsi_caller",
+      module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", caller));
+    llvm::CallInst *calleeCall = builder.CreateCall(callee);
+    notdec::bin2llvm::setNativeRegisterCallsiteId(*calleeCall, 1);
+    llvm::Value *postCallee =
+        notdec::bin2llvm::createNativeRegisterBoundary(
+            builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallOut, rsi,
+            i64, 64, 0, llvm::ConstantInt::get(i64, 0), "RSI.call_out.callee",
+            1);
+    builder.CreateStore(postCallee, sink);
+    builder.CreateRetVoid();
+  }
+
+  // 外部 strcmp 的 clobber 使 callee 的 RSI 可能被定义、也可能仍是入口值。
+  overrideRegisterSummaryMasks(*callee, "RSI", llvm::APInt::getAllOnes(64),
+                               llvm::APInt::getAllOnes(64),
+                               llvm::APInt::getAllOnes(64));
+
+  notdec::bin2llvm::NativeRegisterDemandOptions options;
+  options.Sound = sound;
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module, options);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  const auto *calleeFacts = functionFacts(summary, "nonabi_rsi_callee");
+  const auto *callerFacts = functionFacts(summary, "nonabi_rsi_caller");
+  bool ok = expect(calleeFacts != nullptr && callerFacts != nullptr,
+                   "non-ABI RSI fake-return facts missing");
+  const notdec::bin2llvm::NativeRegisterDemandRegisterFacts *calleeRsi =
+      calleeFacts != nullptr ? registerFacts(*calleeFacts, "RSI") : nullptr;
+  const notdec::bin2llvm::NativeRegisterDemandRegisterFacts *callerRsi =
+      callerFacts != nullptr ? registerFacts(*callerFacts, "RSI") : nullptr;
+  ok &= expect(calleeRsi != nullptr && callerRsi != nullptr,
+               "non-ABI RSI register facts missing");
+  const auto *calleeShape = functionShape(summary, "nonabi_rsi_callee");
+  ok &= expect(calleeShape != nullptr, "non-ABI RSI callee shape missing");
+  if (expectIntercepted) {
+    ok &= expect(calleeRsi != nullptr &&
+                     maskEquals(calleeRsi->LiveOut, 64, 0),
+                 liveOutMessage);
+    ok &= expect(calleeShape != nullptr &&
+                     calleeShape->ReturnWidths.count("RSI") == 0,
+                 "fake RSI return slot survived in callee shape");
+    ok &= expect(callerRsi != nullptr && !callerRsi->BoundaryRead.isZero(),
+                 "intercepted RSI observation did not become a caller "
+                 "boundary read");
+  } else {
+    ok &= expect(calleeRsi != nullptr && !calleeRsi->LiveOut.isZero(),
+                 liveOutMessage);
+    if (locallyDefinedRsi) {
+      ok &= expect(calleeShape != nullptr &&
+                       calleeShape->ReturnWidths.count("RSI") != 0,
+                   "locally defined RSI lost its return slot");
+    }
+    if (sound) {
+      ok &= expect(callerRsi != nullptr && callerRsi->BoundaryRead.isZero(),
+                   "sound mode turned the RSI call_out observation into a "
+                   "caller boundary read");
+    }
+  }
+  return ok && verifyOk(module,
+                        "module failed verifier after non-ABI RSI test");
+}
+
+// 负例（拦截）：RSI 出口只有 Entry 与外部 strcmp 的 CallOut clobber，
+// callee 的 LiveOut(RSI) 必须为 0、返回槽不含 RSI，caller 落边界读。
+bool testNonAbiRsiClobberAndEntryExitDoesNotCreateFakeReturn() {
+  return runNonAbiRsiFakeReturnCase(
+      "demand-nonabi-rsi-fake-return", /*locallyDefinedRsi=*/false,
+      /*sound=*/false, /*expectIntercepted=*/true,
+      "non-ABI RSI clobber/entry exit was injected into callee LiveOut");
+}
+
+// 正例（护栏）：callee 在至少一条路径上本地定义 RSI 到达 exit(@RSI)，
+// 必须保留 LiveOut 与 RSI 返回槽。
+bool testNonAbiRsiLocallyDefinedExitKeepsReturnSlot() {
+  return runNonAbiRsiFakeReturnCase(
+      "demand-nonabi-rsi-local-define", /*locallyDefinedRsi=*/true,
+      /*sound=*/false, /*expectIntercepted=*/false,
+      "locally defined RSI exit lost its callee LiveOut");
+}
+
+// Sound 模式护栏：与负例同构，但 Sound=true 时不拦截，LiveOut 保留。
+bool testNonAbiRsiFakeReturnNotInterceptedInSoundMode() {
+  return runNonAbiRsiFakeReturnCase(
+      "demand-nonabi-rsi-fake-return-sound", /*locallyDefinedRsi=*/false,
+      /*sound=*/true, /*expectIntercepted=*/false,
+      "sound mode lost the RSI LiveOut for the fake-return shape");
+}
+
 } // namespace
 
 int main() {
@@ -4016,5 +4188,8 @@ int main() {
   ok &= testRootShiftingCalleeUpperEntryIntoLowByteKeepsFullLiveOut();
   ok &= testRootBoolReturnWithVoidInternalCalleeUpperClobberNarrowsToI8();
   ok &= testRootReturnWithNonVoidCalleeUpperBitsKeepsFullLiveOut();
+  ok &= testNonAbiRsiClobberAndEntryExitDoesNotCreateFakeReturn();
+  ok &= testNonAbiRsiLocallyDefinedExitKeepsReturnSlot();
+  ok &= testNonAbiRsiFakeReturnNotInterceptedInSoundMode();
   return ok ? 0 : 1;
 }

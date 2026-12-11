@@ -6825,8 +6825,177 @@ bool testStoreI80ExtractsHighSliceForPaddedStackSlot() {
   ok &= expect(countLoadsOfGlobal(module, rsp) == 0,
                "store i80 high-slice test kept a %RSP.entry load");
   return ok && verifyOk(
-                   module,
-                   "module failed verifier after store i80 high-slice test");
+                  module,
+                  "module failed verifier after store i80 high-slice test");
+}
+
+// caller-saved 非 ABI 返回寄存器假返回槽的端到端形态（FUN_2e80 类）：
+// callee 写 RAX；负例中一条路径调外部函数 clobber RSI、另一条路径保留
+// RSI 入口值，caller 调用后同时消费 RAX 与 RSI。正例中 callee 真正本地
+// 定义 RSI 到出口。
+bool runNonAbiRsiInterfaceCase(llvm::StringRef moduleName,
+                               bool locallyDefinedRsi) {
+  llvm::LLVMContext context;
+  llvm::Module module(moduleName, context);
+  attachTestAbi(module);
+  llvm::Type *i1 = llvm::Type::getInt1Ty(context);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  llvm::GlobalVariable *rsi = createRegisterGlobal(module, "RSI");
+  (void)createRegisterGlobal(module, "RDI");
+  (void)createRegisterGlobal(module, "RSP");
+  auto *sinkRax = new llvm::GlobalVariable(
+      module, i64, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "nonabi_rsi_sink_rax");
+  auto *sinkRsi = new llvm::GlobalVariable(
+      module, i64, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "nonabi_rsi_sink_rsi");
+  auto *condition = new llvm::GlobalVariable(
+      module, i1, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "nonabi_rsi_condition");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *externalClobber = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage,
+      "nonabi_rsi_external_clobber", module);
+
+  llvm::Function *callee = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "nonabi_rsi_callee",
+      module);
+  if (!locallyDefinedRsi) {
+    llvm::BasicBlock *entryBlock =
+        llvm::BasicBlock::Create(context, "entry", callee);
+    llvm::BasicBlock *earlyBlock =
+        llvm::BasicBlock::Create(context, "early", callee);
+    llvm::BasicBlock *clobberBlock =
+        llvm::BasicBlock::Create(context, "clobber", callee);
+    llvm::BasicBlock *mergeBlock =
+        llvm::BasicBlock::Create(context, "merge", callee);
+    llvm::IRBuilder<> entryBuilder(entryBlock);
+    llvm::Value *take = entryBuilder.CreateLoad(i1, condition, "take");
+    entryBuilder.CreateCondBr(take, clobberBlock, earlyBlock);
+    llvm::IRBuilder<> earlyBuilder(earlyBlock);
+    earlyBuilder.CreateBr(mergeBlock);
+    llvm::IRBuilder<> clobberBuilder(clobberBlock);
+    storeRegister(clobberBuilder, rsi, llvm::ConstantInt::get(i64, 0), "RSI");
+    clobberBuilder.CreateCall(externalClobber);
+    clobberBuilder.CreateBr(mergeBlock);
+    llvm::IRBuilder<> mergeBuilder(mergeBlock);
+    storeRegister(mergeBuilder, rax, llvm::ConstantInt::get(i64, 7), "RAX");
+    mergeBuilder.CreateRetVoid();
+  } else {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", callee));
+    storeRegister(builder, rsi, llvm::ConstantInt::get(i64, 42), "RSI");
+    storeRegister(builder, rax, llvm::ConstantInt::get(i64, 7), "RAX");
+    builder.CreateRetVoid();
+  }
+
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "nonabi_rsi_caller",
+      module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", caller));
+    builder.CreateCall(callee);
+    llvm::Value *returnedRax = loadRegister(builder, rax, "RAX", "returned.rax");
+    builder.CreateStore(returnedRax, sinkRax);
+    llvm::Value *returnedRsi = loadRegister(builder, rsi, "RSI", "returned.rsi");
+    builder.CreateStore(returnedRsi, sinkRsi);
+    builder.CreateRetVoid();
+  }
+
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  callee = module.getFunction("nonabi_rsi_callee");
+  caller = module.getFunction("nonabi_rsi_caller");
+  bool ok = expect(callee != nullptr && caller != nullptr,
+                   "non-ABI RSI interface functions are missing");
+  if (!ok) {
+    return false;
+  }
+
+  auto countRegisterReads = [](llvm::Function &function,
+                               llvm::GlobalVariable *global) {
+    unsigned count = 0;
+    for (llvm::Instruction &inst : llvm::instructions(function)) {
+      if (const auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst)) {
+        if (load->getPointerOperand()->stripPointerCasts() == global) {
+          ++count;
+        }
+        continue;
+      }
+      if (const auto *call = llvm::dyn_cast<llvm::CallBase>(&inst)) {
+        if (std::optional<notdec::bin2llvm::NativeRegisterPartialReadInfo>
+                partial =
+                    notdec::bin2llvm::parseNativeRegisterPartialRead(*call)) {
+          if (partial->Global == global) {
+            ++count;
+          }
+        }
+      }
+    }
+    return count;
+  };
+
+  const llvm::CallBase *calleeCall = findCallTo(*caller, "nonabi_rsi_callee");
+  ok &= expect(calleeCall != nullptr,
+               "caller does not call the non-ABI RSI callee");
+  ok &= expect(summary.RemainingBoundaryNodes == 0,
+               "boundary nodes survived the non-ABI RSI interface rewrite");
+  ok &= expect(!functionHasRegisterRead(*callee, rsi),
+               "callee body still contains an @RSI register read");
+  if (!locallyDefinedRsi) {
+    // 负例：callee 只能有 RAX 单返回，不能被撑成 {RAX, RSI} 结构体；
+    // caller 对已被 clobber 的 RSI 只保留 1 条诚实的边界寄存器读。
+    ok &= expect(callee->getReturnType()->isIntegerTy(64),
+                 "fake RSI return slot widened callee to a struct return");
+    ok &= expect(countRegisterReads(*caller, rsi) == 1,
+                 "caller does not have exactly one RSI clobber_read");
+  } else {
+    // 正例：callee 真正定义 RSI，返回槽必须包含 RSI，caller 通过调用
+    // 返回值接收，不落 RSI 寄存器读。
+    ok &= expect(callee->getReturnType()->isStructTy(),
+                 "locally defined RSI was not kept as a return slot");
+    if (auto *structType =
+            llvm::dyn_cast<llvm::StructType>(callee->getReturnType())) {
+      ok &= expect(structType->getNumElements() == 2,
+                   "callee return does not have both RAX and RSI slots");
+      for (unsigned index = 0; index < structType->getNumElements(); ++index) {
+        ok &= expect(structType->getElementType(index)->isIntegerTy(64),
+                     "callee return slot is not i64");
+      }
+    }
+    ok &= expect(calleeCall != nullptr &&
+                     calleeCall->getType()->isStructTy(),
+                 "caller did not receive RSI through the call return value");
+    ok &= expect(countRegisterReads(*caller, rsi) == 0,
+                 "caller still reads @RSI although callee returns it");
+  }
+  return ok && verifyOk(module,
+                        "module failed verifier after non-ABI RSI interface");
+}
+
+// 端到端负例：外部 clobber + 入口保留不得撑出 RSI 返回槽，caller 只留
+// 1 条 RSI.clobber_read，callee 体内无 @RSI 读。
+bool testNonAbiRsiFakeReturnSlotEndToEnd() {
+  return runNonAbiRsiInterfaceCase("interface-nonabi-rsi-fake-return",
+                                   /*locallyDefinedRsi=*/false);
+}
+
+// 端到端正例：callee 真正定义 RSI 到出口时仍作为返回槽，caller 通过
+// 返回值接收而非 clobber_read。
+bool testNonAbiRsiLocalDefinitionKeepsReturnSlotEndToEnd() {
+  return runNonAbiRsiInterfaceCase("interface-nonabi-rsi-local-define",
+                                   /*locallyDefinedRsi=*/true);
 }
 
 } // namespace
@@ -6897,5 +7066,7 @@ int main() {
   ok &= testDynamicSpCallsiteRecoversStackArgsWithoutFrameZeroFallback();
   ok &= testDynamicSpCallsiteDoesNotStealAcrossInterveningCall();
   ok &= testStoreI80ExtractsHighSliceForPaddedStackSlot();
+  ok &= testNonAbiRsiFakeReturnSlotEndToEnd();
+  ok &= testNonAbiRsiLocalDefinitionKeepsReturnSlotEndToEnd();
   return ok ? 0 : 1;
 }
