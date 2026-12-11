@@ -4908,9 +4908,11 @@ private:
             // 只有确实出现在这个 pop 已知到达定义里的 pad 才可能被它读到。
             // 别的调用点的 pad 不会因为这个 pop 保留；Unresolved/Blocked 的
             // 路径最多让 pop 读到 don't-care 值，pop 的目标寄存器是死的。
-            // 但序言多调用放宽路径下，被更早 call 截断（Blocked）的保留
-            // pop 仍可能读到本槽的序言 pad（定义搜索在 call 处停步、根本
-            // 没走到 pad），此时必须连带取消 pad，不能只留 pop 读未定义槽。
+            // 但序言多调用放宽路径下，被更早 call 截断（Blocked/Unresolved）
+            // 的保留 pop 在 store 为序言补位（ProloguePadPush）时仍可能读到
+            // 本槽的序言 pad（定义搜索在 call 处停步、根本没走到 pad），此时
+            // 必须连带取消 pad，不能只留 pop 读未定义槽；该护栏仅适用于
+            // ProloguePadPush，调用点补位 store 不适用。
             if (std::find(record->Defs.begin(), record->Defs.end(), store) !=
                     record->Defs.end()) {
               if (trace) {
@@ -4922,7 +4924,9 @@ private:
               toUnmark.push_back(store);
               break;
             }
-            if (record->Blocked && record->Key == found->second.Key) {
+            if (store == ProloguePadPush &&
+                (record->Blocked || record->Unresolved) &&
+                record->Key == found->second.Key) {
               if (trace) {
                 llvm::errs() << "PADUNMARK " << F.getName()
                              << " off=" << std::get<2>(found->second.Key)

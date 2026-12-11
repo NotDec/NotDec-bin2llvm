@@ -3780,6 +3780,160 @@ void testClobberPadPushEliminatedAfterStrtofRdx() {
         "strtof-rdx module verifies after the pass");
 }
 
+// 正例：分支 1 的调用点补位 push %r10 与分支 2 的延后 pop %rdx 同槽
+// (off = -24)，但后者跨 ext1/ext2 被截断为 Blocked 且不在 ext2 的
+// outgoing 区内而被保留；该保留 pop 不应误取消分支 1 的调用点补位。
+void testCallsitePadNotUnmarkedByOtherBlockedPop() {
+  llvm::LLVMContext context;
+  llvm::Module module("stack-pad-slot-callsite-other-blocked-pop", context);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *rbx = createRegisterGlobal(module, "RBX");
+  llvm::GlobalVariable *r12 = createRegisterGlobal(module, "R12");
+  llvm::GlobalVariable *r10 = createRegisterGlobal(module, "R10");
+  llvm::GlobalVariable *r14 = createRegisterGlobal(module, "R14");
+  llvm::GlobalVariable *r15 = createRegisterGlobal(module, "R15");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  llvm::GlobalVariable *rdx = createRegisterGlobal(module, "RDX");
+  (void)createRegisterGlobal(module, "RDI");
+  attachAbi(module);
+  llvm::Function *knownD8 =
+      buildCalleeWithStackBytes(module, rsp, "known_d8", 8);
+  llvm::Function *ext1 = declareExternalVoid(module, "ext1");
+  llvm::Function *ext2 = declareExternalVoid(module, "ext2");
+
+  auto *type =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), false);
+  llvm::Function *function = llvm::Function::Create(
+      type, llvm::GlobalValue::InternalLinkage, "callsite_other_blocked_pop",
+      module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::BasicBlock *branch1 =
+      llvm::BasicBlock::Create(context, "branch1", function);
+  llvm::BasicBlock *branch2 =
+      llvm::BasicBlock::Create(context, "branch2", function);
+  llvm::IRBuilder<> builder(entry);
+  // 两条分支前已有两级 callee-saved 保存，分支内首个 push 落在 off = -24。
+  pushRegister(builder, rsp, rbx);
+  pushRegister(builder, rsp, r12);
+  builder.CreateCondBr(builder.getInt1(true), branch1, branch2);
+
+  builder.SetInsertPoint(branch1);
+  // 调用点补位 push %r10 (off = -24) + 栈参数 push %r14 + call @known_d8。
+  pushRegister(builder, rsp, r10);
+  pushRegister(builder, rsp, r14);
+  builder.CreateCall(knownD8);
+  addStackPointer(builder, rsp, 16);
+  builder.CreateRetVoid();
+
+  builder.SetInsertPoint(branch2);
+  pushRegister(builder, rsp, r15);
+  pushRegister(builder, rsp, r14);
+  builder.CreateCall(ext1);
+  builder.CreateCall(ext2);
+  popRegister(builder, rsp, rax);
+  // pop %rdx 落在 off = -24，跨 ext1/ext2 被截断为 Blocked 且被保留。
+  popRegister(builder, rsp, rdx);
+  builder.CreateRetVoid();
+
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "callsite-other-blocked-pop module verifies before the pass");
+  size_t rspStoresBefore = countStoresTo(*function, rsp);
+  notdec::bin2llvm::NativeStackPadSlotOptions options;
+  options.Rewrite = true;
+  (void)notdec::bin2llvm::runNativeFramePointerFold(module);
+  auto summary = notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
+
+  check(summary.PadPushesRewritten >= 1,
+        "branch1 callsite pad push rewritten despite other branch blocked pop");
+  check(summary.PairUnmarkedPushes == 0,
+        "other branch blocked pop does not unmark callsite pad push");
+  check(countLoadsOf(*function, r10) == 0,
+        "branch1 pad push @R10 register read removed");
+  check(countStoresTo(*function, r10) == 0,
+        "branch1 no store writing @R10 remains");
+  check(countStoresTo(*function, rdx) == 1,
+        "branch2 blocked pop %rdx register write kept");
+  check(countLoadsOf(*function, r14) == 2, "stack argument pushes kept");
+  check(countStoresTo(*function, rsp) == rspStoresBefore,
+        "callsite-other-blocked-pop @RSP updates are preserved");
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "callsite-other-blocked-pop module verifies after the pass");
+}
+
+// 负例：序言补位 push %rcx (off = -24) 经两次外部调用后分两条出口。
+// 出口 1 的 pop %rdx 满足序言多调用放宽回收；出口 2 的 pop %rax 在
+// ret 前仍被读取而被保留且 Blocked，同槽保留 pop 仍可能读到序言补位，
+// 因此入口 push %rcx 必须被连带 unmark。
+void testProloguePadUnmarkedByKeptBlockedPop() {
+  llvm::LLVMContext context;
+  llvm::Module module("stack-pad-slot-prologue-kept-blocked-pop", context);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *rbp = createRegisterGlobal(module, "RBP");
+  llvm::GlobalVariable *rbx = createRegisterGlobal(module, "RBX");
+  llvm::GlobalVariable *rcx = createRegisterGlobal(module, "RCX");
+  llvm::GlobalVariable *rdx = createRegisterGlobal(module, "RDX");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  attachAbi(module);
+  llvm::Function *ext1 = declareExternalVoid(module, "ext1");
+  llvm::Function *ext2 = declareExternalVoid(module, "ext2");
+
+  auto *type =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), false);
+  llvm::Function *function = llvm::Function::Create(
+      type, llvm::GlobalValue::InternalLinkage, "prologue_kept_blocked_pop",
+      module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::BasicBlock *exit1 =
+      llvm::BasicBlock::Create(context, "exit1", function);
+  llvm::BasicBlock *exit2 =
+      llvm::BasicBlock::Create(context, "exit2", function);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Type *i64 = builder.getInt64Ty();
+  pushRegister(builder, rsp, rbp);
+  pushRegister(builder, rsp, rbx);
+  // 序言补位 push %rcx 落在 off = -24。
+  pushRegister(builder, rsp, rcx);
+  builder.CreateCall(ext1);
+  builder.CreateCall(ext2);
+  builder.CreateCondBr(builder.getInt1(true), exit1, exit2);
+
+  builder.SetInsertPoint(exit1);
+  popRegister(builder, rsp, rdx);
+  popRegister(builder, rsp, rbx);
+  popRegister(builder, rsp, rbp);
+  builder.CreateRetVoid();
+
+  builder.SetInsertPoint(exit2);
+  popRegister(builder, rsp, rax);
+  // pop 出来的 @RAX 在 ret 前还要用：该 pop 不能被重写，须保留。
+  builder.CreateStore(builder.CreateLoad(i64, rax), rdi);
+  popRegister(builder, rsp, rbx);
+  popRegister(builder, rsp, rbp);
+  builder.CreateRetVoid();
+
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "prologue-kept-blocked-pop module verifies before the pass");
+  notdec::bin2llvm::NativeStackPadSlotOptions options;
+  options.Rewrite = true;
+  (void)notdec::bin2llvm::runNativeFramePointerFold(module);
+  auto summary = notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
+
+  check(summary.ProloguePadsFound == 1, "prologue pad still found");
+  check(summary.PairUnmarkedPushes >= 1,
+        "kept blocked pop unmarks the prologue pad push");
+  check(countLoadsOf(*function, rcx) == 1,
+        "prologue pad push %rcx store kept in IR");
+  check(countStoresTo(*function, rax) == 1,
+        "kept blocked pop %rax register write stays");
+  check(countStoresTo(*function, rdx) == 0,
+        "relaxed exit1 pop %rdx register write removed");
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "prologue-kept-blocked-pop module verifies after the pass");
+}
+
 } // namespace
 
 int main() {
@@ -3845,6 +3999,8 @@ int main() {
   testFp80DoublePushEliminatedBeforeNonZeroError();
   testFp80DoublePushPreservedBeforeZeroError();
   testClobberPadPushEliminatedAfterStrtofRdx();
+  testCallsitePadNotUnmarkedByOtherBlockedPop();
+  testProloguePadUnmarkedByKeptBlockedPop();
   testUnsupportedAbiSkipped();
   if (Failures != 0) {
     std::cerr << Failures << " failure(s)\n";
