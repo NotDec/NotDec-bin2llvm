@@ -4037,6 +4037,140 @@ bool testGccPrologueZeroedOrphanCanaryCleanedDespiteDynamicLocalArray() {
                         "module failed verifier after GCC orphan canary test");
 }
 
+// leave (mov rsp,rbp; pop rbp; rsp+=8) after push rbp;mov rbp,rsp, then a
+// second prologue push rbp;mov rbp,rsp;push r14 and epilogue pop r14.
+// mode 0 = restored frame pointer, 1 = RBP hit by partial_write before
+// leave, 2 = RBP overwritten with a non-stack constant before leave.
+bool testStackAddressAnalysisLeaveRestoresSecondPrologue() {
+  llvm::LLVMContext context;
+  llvm::Module module("summary-ssa-stack-address-leave", context);
+  attachTestAbi(module);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *rbp = createRegisterGlobal(module, "RBP");
+  llvm::GlobalVariable *r14 = createRegisterGlobal(module, "R14");
+  auto *i32Type = llvm::Type::getInt32Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  auto *voidType = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+  llvm::Function *partialWrite =
+      notdec::bin2llvm::getOrInsertNativeRegisterPartialWrite(
+          module, rbp->getType(), i32Type, 64, 32);
+
+  struct LeaveFixture {
+    llvm::Function *Function = nullptr;
+    llvm::Value *PushR14Pointer = nullptr;
+    llvm::Value *PopR14Pointer = nullptr;
+    llvm::LoadInst *SecondPushRspLoad = nullptr;
+  };
+  auto build = [&](llvm::StringRef name, int mode) {
+    llvm::Function *function = llvm::Function::Create(
+        voidType, llvm::GlobalValue::ExternalLinkage, name, module);
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", function));
+    auto loadReg = [&](llvm::GlobalVariable *global, const char *valueName) {
+      return builder.CreateLoad(i64Type, global, valueName);
+    };
+    auto storeReg = [&](llvm::Value *value, llvm::GlobalVariable *global) {
+      builder.CreateStore(value, global);
+    };
+    auto addConst = [&](llvm::Value *value, int64_t offset,
+                        const char *valueName) {
+      return builder.CreateAdd(value,
+                               llvm::ConstantInt::get(i64Type, offset),
+                               valueName);
+    };
+    // First prologue: push rbp; mov rbp,rsp; sub rsp,16.
+    llvm::Value *oldRbp = loadReg(rbp, "rbp.old");
+    llvm::Value *firstPushAddr =
+        addConst(loadReg(rsp, "rsp.first.push.load"), -8, "rsp.first.push");
+    builder.CreateStore(oldRbp,
+                        builder.CreateIntToPtr(firstPushAddr, ptrType,
+                                               "rbp.first.slot.ptr"));
+    storeReg(firstPushAddr, rsp);
+    storeReg(loadReg(rsp, "rsp.first.frame.load"), rbp);
+    storeReg(addConst(loadReg(rsp, "rsp.alloc.load"), -16, "rsp.alloc"), rsp);
+    if (mode == 1) {
+      builder.CreateCall(partialWrite,
+                         {rbp, llvm::ConstantInt::get(i32Type, 0),
+                          llvm::ConstantInt::get(i64Type, 0)});
+    } else if (mode == 2) {
+      storeReg(llvm::ConstantInt::get(i64Type, 0x1234), rbp);
+    }
+    // leave: mov rsp,rbp; pop rbp; rsp += 8.
+    storeReg(loadReg(rbp, "rbp.leave.load"), rsp);
+    llvm::Value *savedRbpPtr = builder.CreateIntToPtr(
+        loadReg(rsp, "rsp.leave.load"), ptrType, "rbp.saved.ptr");
+    storeReg(builder.CreateLoad(i64Type, savedRbpPtr, "rbp.restored"), rbp);
+    storeReg(addConst(loadReg(rsp, "rsp.leave.up.load"), 8, "rsp.leave.up"),
+             rsp);
+    // Second prologue: push rbp; mov rbp,rsp; push r14.
+    llvm::Value *secondOldRbp = loadReg(rbp, "rbp.second.old");
+    llvm::Value *secondPushAddr = addConst(loadReg(rsp, "rsp.second.push.load"),
+                                           -8, "rsp.second.push");
+    builder.CreateStore(secondOldRbp,
+                        builder.CreateIntToPtr(secondPushAddr, ptrType,
+                                               "rbp.second.slot.ptr"));
+    storeReg(secondPushAddr, rsp);
+    storeReg(loadReg(rsp, "rsp.second.frame.load"), rbp);
+    llvm::Value *r14Value = loadReg(r14, "r14.entry.load");
+    llvm::LoadInst *secondPushRspLoad = loadReg(rsp, "rsp.r14.push.load");
+    llvm::Value *pushR14Addr =
+        addConst(secondPushRspLoad, -8, "rsp.r14.push");
+    llvm::Value *pushR14Pointer =
+        builder.CreateIntToPtr(pushR14Addr, ptrType, "r14.push.ptr");
+    builder.CreateStore(r14Value, pushR14Pointer);
+    storeReg(pushR14Addr, rsp);
+    // Epilogue: pop r14.
+    llvm::Value *popR14Pointer = builder.CreateIntToPtr(
+        loadReg(rsp, "rsp.r14.pop.load"), ptrType, "r14.pop.ptr");
+    storeReg(builder.CreateLoad(i64Type, popR14Pointer, "r14.restored"), r14);
+    builder.CreateRetVoid();
+
+    return LeaveFixture{function, pushR14Pointer, popR14Pointer,
+                        secondPushRspLoad};
+  };
+
+  LeaveFixture positive = build("stack_address_leave_positive", 0);
+  LeaveFixture partial = build("stack_address_leave_partial_rbp", 1);
+  LeaveFixture constant = build("stack_address_leave_constant_rbp", 2);
+
+  notdec::bin2llvm::NativeStackAddressAnalysis positiveAnalysis(
+      *positive.Function, rsp, "RSP");
+  std::optional<notdec::bin2llvm::NativeStackAddress> pushAddress =
+      positiveAnalysis.addressForPointer(positive.PushR14Pointer);
+  std::optional<notdec::bin2llvm::NativeStackAddress> popAddress =
+      positiveAnalysis.addressForPointer(positive.PopR14Pointer);
+  bool ok = expect(pushAddress.has_value() &&
+                       pushAddress->Kind ==
+                           notdec::bin2llvm::NativeStackAddressKind::
+                               EntryStackPointer &&
+                       pushAddress->Base == nullptr &&
+                       pushAddress->Offset == -16,
+                   "leave did not restore @RSP for the second prologue push r14");
+  ok &= expect(popAddress == pushAddress,
+               "second prologue push r14 and epilogue pop r14 slots differ");
+  ok &= expect(positiveAnalysis.stackPointerBefore(
+                   *positive.SecondPushRspLoad)
+                   .value_or(notdec::bin2llvm::NativeStackAddress{
+                       notdec::bin2llvm::NativeStackAddressKind::NativeFrame,
+                       nullptr, 999})
+                   .Offset == -8,
+               "stack pointer before second push r14 was not restored via RBP");
+
+  notdec::bin2llvm::NativeStackAddressAnalysis partialAnalysis(
+      *partial.Function, rsp, "RSP");
+  ok &= expect(!partialAnalysis.addressForPointer(partial.PushR14Pointer)
+                    .has_value(),
+               "partial_write to RBP left a stale frame coordinate for @RSP");
+  notdec::bin2llvm::NativeStackAddressAnalysis constantAnalysis(
+      *constant.Function, rsp, "RSP");
+  ok &= expect(!constantAnalysis.addressForPointer(constant.PushR14Pointer)
+                    .has_value(),
+               "non-stack RBP overwrite left a stale frame coordinate for @RSP");
+  return ok && verifyOk(module,
+                        "module failed verifier after stack address leave test");
+}
+
 } // namespace
 
 int main() {
@@ -4107,5 +4241,6 @@ int main() {
   ok &= testStackAddressAnalysisHandlesLoopAndConflictingJoin();
   ok &= testStackCanaryTailCallExternalClobbersFlagsAndScratchRegister();
   ok &= testGccPrologueZeroedOrphanCanaryCleanedDespiteDynamicLocalArray();
+  ok &= testStackAddressAnalysisLeaveRestoresSecondPrologue();
   return ok ? 0 : 1;
 }

@@ -85,9 +85,11 @@ private:
   struct StackPointerState {
     bool Reachable = false;
     std::optional<NativeStackAddress> Address;
+    std::optional<NativeStackAddress> FramePointerAddress;
 
     bool operator==(const StackPointerState &other) const {
-      return Reachable == other.Reachable && Address == other.Address;
+      return Reachable == other.Reachable && Address == other.Address &&
+             FramePointerAddress == other.FramePointerAddress;
     }
 
     bool operator!=(const StackPointerState &other) const {
@@ -97,6 +99,7 @@ private:
 
   llvm::Function &Function;
   llvm::GlobalVariable *StackPointer = nullptr;
+  llvm::GlobalVariable *FramePointer = nullptr;
   llvm::StringRef StackPointerName;
   llvm::DenseMap<const llvm::Instruction *, StackPointerState> Before;
   llvm::DenseMap<const llvm::BasicBlock *, StackPointerState> BlockOut;
@@ -105,8 +108,12 @@ private:
   StackPointerState blockEntryState(const llvm::BasicBlock &block) const;
   void transfer(const llvm::Instruction &instruction,
                 StackPointerState &state) const;
+  std::optional<NativeStackAddress>
+  framePointerBefore(const llvm::Instruction &instruction) const;
   bool isStackPointerLoad(const llvm::Value &value) const;
   bool isStackPointerStore(const llvm::Instruction &instruction) const;
+  bool isFramePointerLoad(const llvm::Value &value) const;
+  bool isFramePointerStore(const llvm::Instruction &instruction) const;
   bool isSummaryStackPointerValue(const llvm::Value &value) const;
 
   std::optional<NativeStackAddress> addressForInteger(llvm::Value *value) const;

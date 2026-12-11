@@ -858,6 +858,12 @@ private:
       }
     }
     if (auto *load = llvm::dyn_cast<llvm::LoadInst>(value)) {
+      // frame==nullptr is the EntryStackPointer fallback below, whose slot
+      // Base is also nullptr. Never match those two by conflation: a load
+      // through an entry-stack slot is not a proven same-frame reload here.
+      if (frame == nullptr) {
+        return nullptr;
+      }
       std::optional<NativeStackAddress> address =
           frameAddress(*load, load->getPointerOperand());
       if (!address || address->Base != frame) {
@@ -927,6 +933,56 @@ private:
     return boundary->Global;
   }
 
+  // 是否有解析到 [offset, offset+size) 的 EntryStackPointer 整数地址逃逸到
+  // 该保存槽之外。常量 Add/Sub 派生与经 inttoptr 的 load/store 指针操作数
+  // 不算逃逸（派生值若仍落在区间内会被单独检查）；其余任何使用（call 实参、
+  // ret、phi、select、store 值操作数、非 load/store 指针等）都保守判逃逸。
+  bool entryStackSlotHasEscape(llvm::Function &function,
+                               const NativeStackAddressAnalysis &analysis,
+                               int64_t offset, uint64_t size) {
+    const int64_t end = offset + static_cast<int64_t>(size);
+    for (llvm::Instruction &candidate : llvm::instructions(function)) {
+      if (!candidate.getType()->isIntegerTy()) {
+        continue;
+      }
+      std::optional<NativeStackAddress> address =
+          analysis.addressForIntegerValue(&candidate);
+      if (!address ||
+          address->Kind != NativeStackAddressKind::EntryStackPointer ||
+          address->Offset < offset || address->Offset >= end) {
+        continue;
+      }
+      for (llvm::User *user : candidate.users()) {
+        if (auto *intToPtr = llvm::dyn_cast<llvm::IntToPtrInst>(user)) {
+          for (llvm::User *pointerUser : intToPtr->users()) {
+            if (auto *load = llvm::dyn_cast<llvm::LoadInst>(pointerUser)) {
+              if (load->getPointerOperand() == intToPtr) {
+                continue;
+              }
+            } else if (auto *store =
+                           llvm::dyn_cast<llvm::StoreInst>(pointerUser)) {
+              if (store->getPointerOperand() == intToPtr) {
+                continue;
+              }
+            }
+            return true;
+          }
+          continue;
+        }
+        if (auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(user)) {
+          if ((binary->getOpcode() == llvm::Instruction::Add ||
+               binary->getOpcode() == llvm::Instruction::Sub) &&
+              (llvm::isa<llvm::ConstantInt>(binary->getOperand(0)) ||
+               llvm::isa<llvm::ConstantInt>(binary->getOperand(1)))) {
+            continue;
+          }
+        }
+        return true;
+      }
+    }
+    return false;
+  }
+
   // 逃逸帧上已证保留的 callee-saved 保存：值最终只来自某个 ABI Unaffected
   // 寄存器入口（允许经多跳 PHI / Select / 位拆分重组 / 同帧安全槽位的到达
   // 写），且本函数的结构效应事实表明它从不定义该入口值（只保存/恢复）。
@@ -942,7 +998,43 @@ private:
     std::optional<NativeStackAddress> address =
         frameAddress(store, store.getPointerOperand());
     if (!address) {
-      return false;
+      // EntryStackPointer fallback: entry-block callee-saved saves that
+      // stack-frame-rewrite never localized (e.g. leave then a second
+      // prologue push below the entry RSP). Only a slot strictly below the
+      // entry stack pointer, with no escape of that slot address, and a
+      // strictly proven preserved entry value may be skipped.
+      NativeStackAddressAnalysis *analysis = stackAnalysis(*function);
+      if (analysis == nullptr) {
+        return false;
+      }
+      std::optional<NativeStackAddress> entryAddress =
+          analysis->addressForPointer(store.getPointerOperand());
+      if (!entryAddress ||
+          entryAddress->Kind != NativeStackAddressKind::EntryStackPointer) {
+        return false;
+      }
+      uint64_t entrySize = Module.getDataLayout()
+                               .getTypeStoreSize(store.getValueOperand()->getType())
+                               .getFixedValue();
+      if (entrySize == 0 ||
+          entrySize > static_cast<uint64_t>(
+                          std::numeric_limits<int64_t>::max())) {
+        return false;
+      }
+      if (entryAddress->Offset >= 0 ||
+          entryAddress->Offset >
+              -static_cast<int64_t>(entrySize)) {
+        return false;
+      }
+      if (entryStackSlotHasEscape(*function, *analysis, entryAddress->Offset,
+                                  entrySize)) {
+        return false;
+      }
+      std::set<const llvm::Value *> entryVisiting;
+      return provenPreservedCalleeSavedGlobal(
+                 store.getValueOperand(), *function, /*frame=*/nullptr,
+                 /*depth=*/0, entryVisiting, /*allowLowByteUsed=*/false) !=
+             nullptr;
     }
     auto *base = llvm::cast<llvm::AllocaInst>(address->Base);
     uint64_t size = Module.getDataLayout()

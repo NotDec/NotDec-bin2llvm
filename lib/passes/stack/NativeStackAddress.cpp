@@ -198,6 +198,16 @@ NativeStackAddressAnalysis::NativeStackAddressAnalysis(
     llvm::StringRef stackPointerName)
     : Function(function), StackPointer(stackPointer),
       StackPointerName(stackPointerName) {
+  llvm::StringRef framePointerName;
+  if (StackPointerName == "RSP") {
+    framePointerName = "RBP";
+  } else if (StackPointerName == "ESP") {
+    framePointerName = "EBP";
+  }
+  if (!framePointerName.empty() && Function.getParent() != nullptr) {
+    FramePointer =
+        findNativeStackPointerGlobal(*Function.getParent(), framePointerName);
+  }
   build();
 }
 
@@ -209,6 +219,16 @@ NativeStackAddressAnalysis::stackPointerBefore(
     return std::nullopt;
   }
   return found->second.Address;
+}
+
+std::optional<NativeStackAddress>
+NativeStackAddressAnalysis::framePointerBefore(
+    const llvm::Instruction &instruction) const {
+  auto found = Before.find(&instruction);
+  if (found == Before.end() || !found->second.Reachable) {
+    return std::nullopt;
+  }
+  return found->second.FramePointerAddress;
 }
 
 std::optional<NativeStackAddress>
@@ -268,7 +288,8 @@ void NativeStackAddressAnalysis::build() {
     ++visits;
     StackPointerState state = blockEntryState(*block);
     for (llvm::Instruction &instruction : *block) {
-      if (isStackPointerLoad(instruction)) {
+      if (isStackPointerLoad(instruction) ||
+          isFramePointerLoad(instruction)) {
         Before[&instruction] = state;
       }
       transfer(instruction, state);
@@ -318,7 +339,7 @@ NativeStackAddressAnalysis::StackPointerState
 NativeStackAddressAnalysis::blockEntryState(
     const llvm::BasicBlock &block) const {
   if (&block == &Function.getEntryBlock()) {
-    return {true, NativeStackAddress{}};
+    return {true, NativeStackAddress{}, std::nullopt};
   }
 
   StackPointerState result;
@@ -337,18 +358,47 @@ NativeStackAddressAnalysis::blockEntryState(
     if (result.Address != found->second.Address) {
       result.Address = std::nullopt;
     }
+    if (result.FramePointerAddress != found->second.FramePointerAddress) {
+      result.FramePointerAddress = std::nullopt;
+    }
   }
   return result;
 }
 
 void NativeStackAddressAnalysis::transfer(const llvm::Instruction &instruction,
                                           StackPointerState &state) const {
-  if (!state.Reachable || !isStackPointerStore(instruction)) {
+  if (!state.Reachable) {
     return;
   }
-  const auto &store = llvm::cast<llvm::StoreInst>(instruction);
-  state.Address =
-      addressForInteger(const_cast<llvm::Value *>(store.getValueOperand()));
+  if (isStackPointerStore(instruction)) {
+    const auto &store = llvm::cast<llvm::StoreInst>(instruction);
+    state.Address =
+        addressForInteger(const_cast<llvm::Value *>(store.getValueOperand()));
+  }
+  if (isFramePointerStore(instruction)) {
+    const auto &store = llvm::cast<llvm::StoreInst>(instruction);
+    state.FramePointerAddress =
+        addressForInteger(const_cast<llvm::Value *>(store.getValueOperand()));
+  }
+  // Soundness guard: a partial_write to @RSP/@RBP redefines only the bits it
+  // writes, so neither coordinate can be shown to still denote the old stack
+  // address. Drop the affected coordinate instead of carrying a stale one.
+  if (auto *call = llvm::dyn_cast<llvm::CallBase>(&instruction)) {
+    const llvm::Function *callee = call->getCalledFunction();
+    if (callee != nullptr &&
+        callee->getName().starts_with("notdec.partial_write.")) {
+      llvm::Value *target =
+          call->arg_size() > 0
+              ? call->getArgOperand(0)->stripPointerCasts()
+              : nullptr;
+      if (StackPointer != nullptr && target == StackPointer) {
+        state.Address = std::nullopt;
+      }
+      if (FramePointer != nullptr && target == FramePointer) {
+        state.FramePointerAddress = std::nullopt;
+      }
+    }
+  }
 }
 
 bool NativeStackAddressAnalysis::isStackPointerLoad(
@@ -365,6 +415,22 @@ bool NativeStackAddressAnalysis::isStackPointerStore(
   return store != nullptr && StackPointer != nullptr &&
          store->getValueOperand()->getType() == StackPointer->getValueType() &&
          store->getPointerOperand()->stripPointerCasts() == StackPointer;
+}
+
+bool NativeStackAddressAnalysis::isFramePointerLoad(
+    const llvm::Value &value) const {
+  auto *load = llvm::dyn_cast<llvm::LoadInst>(&value);
+  return load != nullptr && FramePointer != nullptr &&
+         load->getType() == FramePointer->getValueType() &&
+         load->getPointerOperand()->stripPointerCasts() == FramePointer;
+}
+
+bool NativeStackAddressAnalysis::isFramePointerStore(
+    const llvm::Instruction &instruction) const {
+  auto *store = llvm::dyn_cast<llvm::StoreInst>(&instruction);
+  return store != nullptr && FramePointer != nullptr &&
+         store->getValueOperand()->getType() == FramePointer->getValueType() &&
+         store->getPointerOperand()->stripPointerCasts() == FramePointer;
 }
 
 bool NativeStackAddressAnalysis::isSummaryStackPointerValue(
@@ -394,6 +460,10 @@ NativeStackAddressAnalysis::addressForInteger(llvm::Value *value) const {
     if (isStackPointerLoad(*candidate)) {
       auto *load = llvm::cast<llvm::LoadInst>(candidate);
       return stackPointerBefore(*load);
+    }
+    if (isFramePointerLoad(*candidate)) {
+      auto *load = llvm::cast<llvm::LoadInst>(candidate);
+      return framePointerBefore(*load);
     }
     if (isSummaryStackPointerValue(*candidate)) {
       return NativeStackAddress{NativeStackAddressKind::RelativeStackPointer,

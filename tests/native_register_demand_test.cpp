@@ -4136,6 +4136,104 @@ bool testNonAbiRsiFakeReturnNotInterceptedInSoundMode() {
       "sound mode lost the RSI LiveOut for the fake-return shape");
 }
 
+// EntryStackPointer 负偏移保存已证保留 callee-saved R12 的正/负例公共
+// 构造：store hoist 到 %RSP.entry + offset。若 slot 严格在入口 RSP 以下、
+// 无地址逃逸且 R12 已证保留（MayBeDefined=0、MayUseEntry=0），该死保存
+// 不得进入 EntryObserved/EntryDemanded；任一条件不满足都必须仍被观察。
+bool runEntryStackR12Case(llvm::StringRef moduleName, int64_t slotOffset,
+                          bool escapeToCall, bool mayBeDefined,
+                          bool expectSkipped) {
+  llvm::LLVMContext context;
+  llvm::Module module(moduleName, context);
+  module.setDataLayout("e-p:64:64");
+  attachR14TestAbi(module);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::PointerType *ptrType = llvm::PointerType::get(context, 0);
+  llvm::GlobalVariable *r12 = createRegisterGlobal(module, "R12");
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::Function *escapeSink = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {ptrType},
+                              false),
+      llvm::GlobalValue::ExternalLinkage, "entry_stack_escape_sink", module);
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *function = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "entry_stack_r12_save",
+      module);
+  llvm::IRBuilder<> builder(
+      llvm::BasicBlock::Create(context, "entry", function));
+  llvm::Value *entryR12 = notdec::bin2llvm::createNativeRegisterBoundary(
+      builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, r12, i64,
+      64, 0, nullptr, "R12.entry");
+  llvm::Value *rspEntry = builder.CreateLoad(i64, rsp, "rsp.entry.load");
+  llvm::Value *slotAddress = builder.CreateAdd(
+      rspEntry, llvm::ConstantInt::get(i64, slotOffset), "r12.slot.addr");
+  llvm::Value *slotPointer =
+      builder.CreateIntToPtr(slotAddress, ptrType, "r12.slot.ptr");
+  builder.CreateStore(entryR12, slotPointer);
+  if (escapeToCall) {
+    builder.CreateCall(escapeSink, {slotPointer});
+  }
+  builder.CreateRetVoid();
+
+  overrideRegisterSummaryMasks(
+      *function, "R12", llvm::APInt(64, 0), llvm::APInt::getAllOnes(64),
+      mayBeDefined ? llvm::APInt::getAllOnes(64) : llvm::APInt(64, 0));
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  const auto *facts = functionFacts(summary, "entry_stack_r12_save");
+  bool ok = expect(facts != nullptr, "entry-stack R12 function facts missing");
+  const notdec::bin2llvm::NativeRegisterDemandRegisterFacts *r12Facts =
+      facts != nullptr ? registerFacts(*facts, "R12") : nullptr;
+  ok &= expect(r12Facts != nullptr, "entry-stack R12 register facts missing");
+  if (expectSkipped) {
+    ok &= expect(r12Facts != nullptr &&
+                     maskEquals(r12Facts->EntryObserved, 64, 0),
+                 "proven preserved R12 save below entry RSP was observed");
+    ok &= expect(r12Facts != nullptr &&
+                     maskEquals(r12Facts->EntryDemanded, 64, 0),
+                 "proven preserved R12 save below entry RSP was demanded");
+  } else {
+    ok &= expect(r12Facts != nullptr &&
+                     maskEquals(r12Facts->EntryObserved, 64, ~0ULL),
+                 "unproven R12 entry-stack save lost its entry observation");
+  }
+  return ok && verifyOk(module,
+                        "module failed verifier after entry-stack R12 test");
+}
+
+// 正例：EntryStackPointer -16 保存已证保留 R12，跳过该 store。
+bool testEntryStackNegativeSlotSkipsProvenR12Save() {
+  return runEntryStackR12Case("demand-entry-stack-r12-positive", -16,
+                              /*escapeToCall=*/false,
+                              /*mayBeDefined=*/false, /*expectSkipped=*/true);
+}
+
+// 负例：同一负偏移地址逃逸给外部调用，不得跳过。
+bool testEntryStackNegativeSlotEscapeKeepsR12Save() {
+  return runEntryStackR12Case("demand-entry-stack-r12-escape", -16,
+                              /*escapeToCall=*/true,
+                              /*mayBeDefined=*/false, /*expectSkipped=*/false);
+}
+
+// 负例：偏移 >= 0（入口栈实参区），不得按死保存跳过。
+bool testEntryStackNonNegativeSlotKeepsR12Save() {
+  return runEntryStackR12Case("demand-entry-stack-r12-nonnegative", 8,
+                              /*escapeToCall=*/false,
+                              /*mayBeDefined=*/false, /*expectSkipped=*/false);
+}
+
+// 负例：R12 MayBeDefined != 0（未证保留），不得跳过。
+bool testEntryStackDefinedR12SaveIsKept() {
+  return runEntryStackR12Case("demand-entry-stack-r12-defined", -16,
+                              /*escapeToCall=*/false,
+                              /*mayBeDefined=*/true, /*expectSkipped=*/false);
+}
+
 } // namespace
 
 int main() {
@@ -4191,5 +4289,9 @@ int main() {
   ok &= testNonAbiRsiClobberAndEntryExitDoesNotCreateFakeReturn();
   ok &= testNonAbiRsiLocallyDefinedExitKeepsReturnSlot();
   ok &= testNonAbiRsiFakeReturnNotInterceptedInSoundMode();
+  ok &= testEntryStackNegativeSlotSkipsProvenR12Save();
+  ok &= testEntryStackNegativeSlotEscapeKeepsR12Save();
+  ok &= testEntryStackNonNegativeSlotKeepsR12Save();
+  ok &= testEntryStackDefinedR12SaveIsKept();
   return ok ? 0 : 1;
 }
