@@ -14,12 +14,7 @@ Dispatcher 启动并行 Reviewer（或其他独立规划/编排型 Agent）时�
 
 ## 2. 必须携带的代理、模型与权限配置
 
-本机运行 `agy` 无头模式**必须**按如下方式显式传入代理环境变量与 `--dangerously-skip-permissions`。模型按 Reviewer 两段式切档选用（2026-12-10 定，**同一会话内切档**，不是新开会话）：
-
-- **阶段一（根因定位+规划）**：`--model gemini-4-neon-high` 启动会话，只做到规划写入日志后退出；
-- **阶段二（驱动 `dsh` 执行+审计+合流收尾）**：在**同一 `conversation_id`** 上用 `-r` 续跑并切档 `--model gemini-4-hydrogen-high --effort high`，从规划处继续阶段 C/D。已实测（2026-12-10 探针）：`-r` + `--model gemini-4-hydrogen-high` 时 `init.model` 为 hydrogen、同会话上下文可回忆，SUCCESS。此前"新开会话接续"的做法因冷启动重读规范/规划/diff 成本过高已被回退（`6b98c28`），禁止再用新会话接续阶段二。
-
-阶段一在同一会话内已完整阅读 `AGENTS.md`、`Arch2.md`、`workflow/Reviewer.md`、`workflow/DSH-AGENT.md`（文档不得只读一部分），阶段二在该会话上下文内继续，无需重读。
+本机运行 `agy` 无头模式**必须**按如下方式显式传入代理环境变量、默认模型（`--model gemini-4-neon-high`）与 `--dangerously-skip-permissions`：
 
 ```bash
 HTTP_PROXY=http://10.12.190.56:8010 \
@@ -119,34 +114,20 @@ echo "exit=$code"
 | `--log-file <path>` | 覆盖 CLI 调试日志路径 | 排障用 |
 | `--help` | 打印完整帮助 | 不启动会话 |
 
-## 6. 任务提示词模板（Dispatcher -> Reviewer，两段同会话切档）
+## 6. 任务提示词模板（Dispatcher -> Reviewer）
 
-Dispatcher 按两段式启动 Reviewer：同一会话先以 neon 档做阶段一（提示词 A），阶段一退出后以 `-r` 同会话切 hydrogen 档续跑阶段二（提示词 B）。会话上下文（已完整读过的规范、根因分析脉络）全程保留，不新开会话、不重读文档。
-
-**提示词 A（阶段一启动，neon-high）**：
+Dispatcher 启动 Reviewer 时，提示词按以下要点组织，确保 Reviewer 零歧义自主闭环（无需向 Dispatcher 汇报）：
 
 ```text
-角色：先完整阅读 workflow/Reviewer.md、AGENTS.md、Arch2.md 与 workflow/DSH-AGENT.md，严格按 Reviewer 规范执行。
-任务：接管问题日志 logs/YYYYMMDD-NN-<topic>-plan.md（分支建议名：fix/<topic>），仅执行阶段 A（根因定位）与阶段 B（申请独立 worktree 并把根因分析、修改规格、工单拆分写进该日志）。
-交接：阶段 B 规划写完后立即结束并退出，不要驱动 dsh、不要改代码；后续将在同一会话切档续跑阶段 C/D。最终回复只需摘要根因结论与规划所在位置。
+角色：先阅读 workflow/Reviewer.md、AGENTS.md、Arch2.md 与 workflow/DSH-AGENT.md，严格按 Reviewer 规范执行。
+任务：接管问题日志 logs/YYYYMMDD-NN-<topic>-plan.md（分支建议名：fix/<topic>）。
 边界：
   - 仅聚焦本日志登记的这一类问题，不要顺手处理其他类别问题；
-  - 不亲自改代码/测试；阶段 B 按规范用 scripts/get-worktree.sh allocate 分配独立 worktree 并在该 worktree 的日志中写入规划（worktree 保持锁定待续跑）；
-  - 若判断涉及 Arch2.md 分析阶段增减，在规划中写明并同样在阶段 B 后退出（由切档续跑按情况 2 收尾）。
-```
-
-**提示词 B（阶段二切档续跑，hydrogen-high + --effort high，同会话 `-r`）**：Dispatcher 先从阶段一输出提取会话 id（`jq -r 'select(.event=="result") | .result.conversation_id' /tmp/agy-reviewer-<topic>.jsonl`，取不到则取 `init` 事件的），再以 §8 续跑命令形切档启动（`--model gemini-4-hydrogen-high --effort high ... -r "$CONVERSATION_ID" -p "$PROMPT_B"`，输出至 `/tmp/agy-reviewer-<topic>-phase2.jsonl`）：
-
-```text
-（同一会话切档续跑，无需重读已读规范）继续本日志的阶段二：通读 logs/YYYYMMDD-NN-<topic>-plan.md 中你刚写入的根因分析与规划，从阶段 C 起续完（驱动 dsh 执行、二次审计、阶段 D 收尾）。你已分配并锁定的 worktree 是 <WT 路径、分支 fix/<topic>>，直接在其中续工，禁止重新 allocate。
-边界：
-  - 仅聚焦本日志登记的这一类问题，不要顺手处理其他类别问题；
-  - 不亲自改代码/测试，所有实现按 workflow/DSH-AGENT.md 委派 dsh 执行，dsh 任务期间不编辑该 worktree 任何文件；
-  - 规划若经核对不可行，先在日志末尾追加差异说明再调整工单，不要另开新计划文件；
+  - 不亲自改代码/测试，所有实现通过 scripts/get-worktree.sh allocate 分配独立 worktree 后按 workflow/DSH-AGENT.md 委派 dsh 执行；
   - 严格按 workflow/Reviewer.md 阶段 D 收尾：
     1) 纯 bug 修复：审后持 worktrees/MERGE-LOCK 执行 rebase main + main fast-forward（禁止 merge commit），完成后释放锁与 worktree；
     2) 涉及 Arch2.md 分析阶段增减：禁止合并，把细节写进 logs/ 对应日志，在 worktrees/messages.md 末尾追加一行待审批记录，保留 worktree 不释放。
-验收：通过相关单测 + 复现命令指标改善 + LLVM 22 verify 通过 + 真实 IR 语义抽检。无需向 Dispatcher 汇报。
+验收：通过相关单测 + 复现命令指标改善 + LLVM 22 verify 通过 + 真实 IR 语义抽检。
 ```
 
 ## 7. 判读结果
@@ -210,7 +191,7 @@ env \
 
 - 必须等上一次进程完全退出后再续跑，严禁对同一个 `conversation_id` 并发发送请求；
 - 续跑时需重新传入代理环境变量与 `--dangerously-skip-permissions`；
-- 本节示例的 `--model gemini-4-neon-high` 与所续会话的原模型档位保持一致；**续跑切档已被实测可行**（2026-12-10 探针：neon 会话 1 轮后以 `-r` + `--model gemini-4-hydrogen-high --effort high` 续跑，`init.model` 为 hydrogen 且能回忆上一轮内容，`SUCCESS`）——Reviewer 两段式即用此法在阶段 B 后切档（见 §2/§6）。另注意：`agy` CLI 没有 fork/分支会话的功能（`agy conversations` 只有 `list`/`clean`/`compact`），同一会话只能串行 `-r` 续跑，不能从一个会话分叉出多个并行子会话。
+- 本节示例的 `--model gemini-4-neon-high` 与所续会话的原模型档位保持一致；续跑时改用其他 `--model` 能否直接切档生效尚未验证，不要假定。另注意：`agy` CLI 没有 fork/分支会话的功能（`agy conversations` 只有 `list`/`clean`/`compact`），同一会话只能串行 `-r` 续跑，不能从一个会话分叉出多个并行子会话。
 
 ## 9. 长任务运行与中断恢复
 
@@ -224,7 +205,7 @@ env \
 ## 10. 并发规范
 
 - 每次不传 `-r` 启动的 `agy -p` 都会创建全新的独立 `conversation_id`，可并发启动多个 Reviewer；
-- **并发上限建议**：Dispatcher 同时启动的 `agy` Reviewer **最多不超过 4 个**，避免同时争夺过多 CPU/内存与构建资源；两段式同一会话串行接力（阶段二在阶段一退出后以 `-r` 切档续跑同一会话），并发计数按当前在跑的 `agy` 进程数合计 ≤4；
+- **并发上限建议**：Dispatcher 同时启动的 `agy` Reviewer **最多不超过 4 个**，避免同时争夺过多 CPU/内存与构建资源；
 - **并发护栏**：
   1. 每个 Reviewer 使用独立的 `/tmp/agy-reviewer-<topic>.jsonl` 与 `.err` 文件；
   2. 每个 Reviewer 只负责一个独立的 `logs/` 问题文件，并通过 `scripts/get-worktree.sh allocate <branch>` 获取独占 worktree，绝不在主 worktree 中直接改代码；
