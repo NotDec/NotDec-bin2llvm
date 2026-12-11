@@ -53,3 +53,24 @@ Dispatcher不要给Reviewer太多限制，比如当前Dispatcher的问题描述�
 先规划，先不开始做。
 
 设计点都按推荐的来吧，我倾向于朝着最终的目标一步到位。然后接下来开始实际的去实现吧，但是只需要分析问题并规划，不要实际去做，而是将规划的修复步骤分解，写个独立的规划文件到log/下，再交由dsh去执行。阅读DSH-AGENT.md了解dsh的用法。另外，当前时间比较紧迫，因此不需要跑太复杂的验证。当前DSH-AGENT.md应该改成了加上http代理，以及用新出的muse ember模型，使用前尝试设置一下reasoning level为max，并更新到DSH-AGENT.md作为默认配置。如果这个模型的使用存在问题的话就停止，我看看怎么处理。
+
+---
+
+当前那边 /sn640/NotDec-bin2llvm-Bench/README.md 最好加入一个agent阶段，或者直接融入agent阶段的交互。思想是这样的，因为总会有一些，语义是静态分析难以弄清楚的。比如变参函数的各个调用点到底传了多少参数。我们的项目也提供了一些语义override的命令行。这一部分要进一步拓展完善。比如，在docs/skills/下面写一个我们的工具的使用说明，以及具体的迭代式工作流：分析现有的问题（残留寄存器读，或者根因溯源信息），加入额外的语义override，重跑工具看效果。比如会产生哪些文件，我们的工具的输出会输出哪些有用的根因溯源信息，最好优先解决这些根因溯源信息。最终让那边/sn640/NotDec-bin2llvm-Bench/PROGRESS.md 里面每个格子列出两个部分，一部分是第一次直接跑剩下的寄存器数量（无agent），一个是结合了agent和语义override之后能跑出来的寄存器数量。
+
+当前的目标是：
+1. 阅读workflow/Dispatcher.md分类和分析coreutils上现有的问题，思考它是真实的当前代码的bug，还是静态分析就是不太好分析清楚的情况。bug的话就按照Dispatcher的流程启动修复，但是一次仅启动一个Reviewer修复问题。如果是后者（静态分析就是不太好分析清楚的情况），尝试用agent工作流的方式解决。
+1. 找到这种适合agent才能解决的情况，规划并搭建出agent交互式工作流。注意不要直接去做，而是将规划的修复步骤分解，写个独立的规划文件到log/下，再交由dsh去执行。阅读DSH-AGENT.md了解dsh的用法。如果实在没有适合agent解决的情况就算了，后面再引入agent工作流。
+1. 后续还会基于源码直接得到的LLVM IR，以及debug_info，搭建函数粒度的语义一致性判断框架。这一部分本次先不做，是后续的任务。
+
+集成的具体的agent参考workflow/DSH-AGENT.md，使用dsh headless模式，用默认的muse ember模型。
+
+---
+
+当前那边 /sn640/NotDec-bin2llvm-Bench 已经引入了agent的工作模式。但是，目前速度还是慢，消耗太多token。思考这个流程是否有什么优化的地方，比如在我们的二进制中提供更多有用的功能，防止agent在非常简单的事情上浪费太多时间，或者进一步完善语义override的接口的支持。
+
+workflow/下面的工作流程看看是否应该改进，提及Agent的工作流。如果确实是应该有静态分析算法解决的问题，则还是按照原来的流程，由Dispatcher.md启动修复。如果是agent的流程，Dispatcher可能至少需要知道有这个agent工作流？然后分类还是简单分类，他不需要深入了解具体的问题。Reviewer.md则需要先判断这个问题是该有静态分析去做，还是由语义override去做，以及之前是否有跑过agent工作流，有的话之前的流程为什么没跑出来，优化并改进agent的工作流程。同样，具体的问题还是需要交由DSH执行，reviewer不需要直接去做。
+
+当前的话:
+1. 阅读logs/20261211-09-agentic-semantic-coverage-acceleration-analysis.md，并作为Reviewer.md思考一下怎么让agent流程更高效。不需要直接去做，而是将规划的修复步骤分解，写个独立的规划文件到log/下，用 workflow/DSH-AGENT.md 交由dsh去执行。
+2. 然后改进workflow/下面的工作流程即可（这个要单独commit）
