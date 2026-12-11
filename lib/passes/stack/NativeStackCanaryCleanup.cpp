@@ -1878,6 +1878,7 @@ bool eraseStackCanaryPredecessor(llvm::BranchInst &branch,
   }
 
   std::vector<llvm::WeakTrackingVH> registerStoresToErase;
+  std::vector<llvm::WeakTrackingVH> diffStoresToZero;
   std::vector<llvm::WeakTrackingVH> flagStoresToErase;
   for (llvm::WeakTrackingVH &diffHandle : canaryDiffs) {
     auto *diff = llvm::dyn_cast_or_null<llvm::BinaryOperator>(diffHandle);
@@ -1893,9 +1894,24 @@ bool eraseStackCanaryPredecessor(llvm::BranchInst &branch,
       }
       llvm::GlobalVariable *registerGlobal =
           registerGlobalFromPointer(store->getPointerOperand());
-      if (registerGlobal == nullptr ||
-          !registerStoreIsDeadAfterCheck(*store, *registerGlobal, *success,
-                                         abi)) {
+      if (registerGlobal == nullptr) {
+        continue;
+      }
+      if (!registerStoreIsDeadAfterCheck(*store, *registerGlobal, *success,
+                                          abi)) {
+        // The register is read on the success path (e.g. an inlined tail
+        // call reads @RAX), so the store itself must stay.  Removing the
+        // fail edge makes saved == tls hold on every remaining path, hence
+        // sub/xor(saved, tls) is provably 0 there: rewrite the stored value
+        // to constant 0 (applied after the fail edge is removed below) and
+        // drop the preceding saved-value store that the zero store now
+        // immediately overwrites.  This keeps the success path exact while
+        // releasing %diff, the TLS canary load and the saved slot load.
+        if (llvm::StoreInst *previous = findPrecedingSavedRegisterStore(
+                *store, *registerGlobal, *savedLoad)) {
+          registerStoresToErase.emplace_back(previous);
+        }
+        diffStoresToZero.emplace_back(store);
         continue;
       }
       if (llvm::StoreInst *previous = findPrecedingSavedRegisterStore(
@@ -1933,6 +1949,16 @@ bool eraseStackCanaryPredecessor(llvm::BranchInst &branch,
   llvm::IRBuilder<> builder(&branch);
   builder.CreateBr(success);
   branch.eraseFromParent();
+
+  // The fail edge is gone, so every surviving path has saved == tls and a
+  // live diff store provably stores 0.  Zero those stores now (before the
+  // diff itself is deleted below) so no user still references %diff.
+  for (llvm::WeakTrackingVH &handle : diffStoresToZero) {
+    if (auto *store = llvm::dyn_cast_or_null<llvm::StoreInst>(handle)) {
+      store->setOperand(
+          0, llvm::ConstantInt::get(store->getValueOperand()->getType(), 0));
+    }
+  }
 
   llvm::RecursivelyDeleteTriviallyDeadInstructions(oldCondition);
   if (auto *flagStore =
@@ -2586,19 +2612,52 @@ llvm::StoreInst *matchGccOrphanPrologueCanaryStore(
     llvm::AllocaInst &frame, int64_t slotOffset, uint64_t size,
     llvm::StringRef stackPointerRegister,
     unsigned confirmedCanaryLoadCount) {
-  if (confirmedCanaryLoadCount != 1) {
-    return nullptr;
-  }
   llvm::Function *function = store.getFunction();
   if (function == nullptr) {
     return nullptr;
   }
-  if (store.getParent() != &function->getEntryBlock()) {
+  bool callsStackCheckFail = functionCallsStackCheckFail(*function);
+  if (callsStackCheckFail) {
     return nullptr;
   }
-  if (functionCallsStackCheckFail(*function)) {
-    return nullptr;
+  if (confirmedCanaryLoadCount != 1) {
+    // Inlined tail-call prologues can leave several confirmed TLS canary
+    // loads in one function.  Allow that only when every other confirmed
+    // load is itself an orphan candidate (its users are solely stores to a
+    // native-frame slot or a register global); a confirmed load feeding any
+    // other user (e.g. stored to a plain global) keeps the conservative
+    // bail-out.  When the function calls __stack_chk_fail the check above
+    // has already returned, so this relaxation applies exactly to the
+    // !callsStackCheckFail case.
+    const llvm::DataLayout &layout = function->getParent()->getDataLayout();
+    for (llvm::BasicBlock &block : *function) {
+      for (llvm::Instruction &inst : block) {
+        auto *otherLoad = llvm::dyn_cast<llvm::LoadInst>(&inst);
+        if (otherLoad == nullptr || otherLoad == &tlsLoad ||
+            !findTlsCanaryAddress(*otherLoad)) {
+          continue;
+        }
+        for (llvm::User *user : otherLoad->users()) {
+          auto *otherStore = llvm::dyn_cast<llvm::StoreInst>(user);
+          if (otherStore == nullptr ||
+              otherStore->getValueOperand() != otherLoad) {
+            return nullptr;
+          }
+          if (registerGlobalFromPointer(
+                  otherStore->getPointerOperand()) == nullptr &&
+              !nativeFrameConstantOffset(otherStore->getPointerOperand(),
+                                         layout)
+                   .has_value()) {
+            return nullptr;
+          }
+        }
+      }
+    }
   }
+  // The orphan pair may live in an inlined tail-call block rather than the
+  // entry block; only require the frame store and the scratch-register
+  // store to share a block (checked below), within which the scan below
+  // looks forward for the zero clear.
   unsigned userCount = 0;
   llvm::StoreInst *scratchRegStore = nullptr;
   for (llvm::User *user : tlsLoad.users()) {
@@ -2618,7 +2677,8 @@ llvm::StoreInst *matchGccOrphanPrologueCanaryStore(
   if (scratchRegStore->isVolatile() || scratchRegStore->isAtomic()) {
     return nullptr;
   }
-  if (scratchRegStore->getParent() != &function->getEntryBlock()) {
+  if (scratchRegStore->getParent() == nullptr ||
+      scratchRegStore->getParent() != store.getParent()) {
     return nullptr;
   }
   if (scratchRegStore->getValueOperand() != &tlsLoad) {
@@ -2641,11 +2701,11 @@ llvm::StoreInst *matchGccOrphanPrologueCanaryStore(
     return nullptr;
   }
 
-  llvm::BasicBlock *entryBlock = &function->getEntryBlock();
+  llvm::BasicBlock *scanBlock = scratchRegStore->getParent();
   bool foundZeroClear = false;
   unsigned scanned = 0;
   for (auto it = std::next(scratchRegStore->getIterator());
-       it != entryBlock->end() && scanned < 16; ++it) {
+       it != scanBlock->end() && scanned < 16; ++it) {
     ++scanned;
     llvm::Instruction &inst = *it;
     if (&inst == &store) {
@@ -2832,6 +2892,44 @@ void eraseOrphanPrologueCanaryStores(
         storesToErase.emplace_back(store);
         erasedStore = true;
         continue;
+      }
+      if (!functionCallsStackCheckFail(function) && tlsLoad->hasOneUse() &&
+          !orphanCanarySlotHasDirectUseOrEscape(function, *slot->first,
+                                                slot->second, size)) {
+        // Post-SSA shape: SSA already consumed the scratch-register store
+        // and the xor zero-clear, so the TLS canary load feeds only this
+        // frame store.  orphanCanaryStoreIsSafe may still bail out solely
+        // because an unknown-offset frame pointer escapes to a call; that
+        // alone must not pin the orphan.  A live load that may overlap the
+        // slot (including through a dynamic/PHI address) is a real reader
+        // and still blocks the erasure.
+        bool loadMayOverlapSlot = false;
+        for (llvm::BasicBlock &block : function) {
+          for (llvm::Instruction &inst : block) {
+            auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst);
+            if (load == nullptr || load->use_empty()) {
+              continue;
+            }
+            uint64_t loadSize = layout
+                                    .getTypeStoreSize(load->getType())
+                                    .getFixedValue();
+            llvm::SmallPtrSet<llvm::Value *, 16> seen;
+            if (pointerMayOverlapFrameSlot(load->getPointerOperand(),
+                                           *slot->first, slot->second, size,
+                                           loadSize, layout, seen)) {
+              loadMayOverlapSlot = true;
+              break;
+            }
+          }
+          if (loadMayOverlapSlot) {
+            break;
+          }
+        }
+        if (!loadMayOverlapSlot) {
+          storesToErase.emplace_back(store);
+          erasedStore = true;
+          continue;
+        }
       }
       if (llvm::StoreInst *scratchRegStore = matchGccOrphanPrologueCanaryStore(
               *store, *tlsLoad, *slot->first, slot->second, size,

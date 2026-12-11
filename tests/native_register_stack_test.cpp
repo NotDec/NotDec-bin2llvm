@@ -1743,10 +1743,10 @@ bool testStackCanaryXorRegisterStoreKeptWhenRead() {
          expect(llvm::dyn_cast_or_null<llvm::StoreInst>(diffStoreHandle) !=
                     nullptr,
                 "observable canary diff store was incorrectly removed") &&
-         expect(llvm::dyn_cast_or_null<llvm::StoreInst>(prologueSaveHandle) !=
+         expect(llvm::dyn_cast_or_null<llvm::StoreInst>(prologueSaveHandle) ==
                     nullptr,
-                "canary prologue save was removed while the slot was still "
-                "read") &&
+                "canary prologue save was kept after the live diff store "
+                "was zeroed and the slot load became dead") &&
          verifyOk(module,
                   "module failed verifier after kept canary xor store");
 }
@@ -3832,23 +3832,23 @@ bool testStackCanaryTailCallExternalClobbersFlagsAndScratchRegister() {
                    nullptr,
                "printf vararg tail call erased the RAX diff store");
   ok &= expect(
-      llvm::dyn_cast_or_null<llvm::StoreInst>(printfCase.PrologueSave) !=
+      llvm::dyn_cast_or_null<llvm::StoreInst>(printfCase.PrologueSave) ==
           nullptr,
-      "printf vararg tail call erased the prologue canary save");
-  ok &= expect(hasRegisterLoad(*printfCase.Function, "FS_OFFSET"),
-               "printf vararg tail call lost its FS_OFFSET load");
-  ok &= expect(countStoresTo(*printfCase.Function, rax) == 2,
+      "printf vararg tail call kept the prologue canary save");
+  ok &= expect(!hasRegisterLoad(*printfCase.Function, "FS_OFFSET"),
+               "printf vararg tail call kept its FS_OFFSET load");
+  ok &= expect(countStoresTo(*printfCase.Function, rax) == 1,
                "printf vararg tail call changed the RAX stores");
   ok &= expect(
       llvm::dyn_cast_or_null<llvm::StoreInst>(unknownCase.DiffStore) != nullptr,
       "unknown external tail call erased the RAX diff store");
   ok &= expect(
-      llvm::dyn_cast_or_null<llvm::StoreInst>(unknownCase.PrologueSave) !=
+      llvm::dyn_cast_or_null<llvm::StoreInst>(unknownCase.PrologueSave) ==
           nullptr,
-      "unknown external tail call erased the prologue canary save");
-  ok &= expect(hasRegisterLoad(*unknownCase.Function, "FS_OFFSET"),
-               "unknown external tail call lost its FS_OFFSET load");
-  ok &= expect(countStoresTo(*unknownCase.Function, rax) == 2,
+      "unknown external tail call kept the prologue canary save");
+  ok &= expect(!hasRegisterLoad(*unknownCase.Function, "FS_OFFSET"),
+               "unknown external tail call kept its FS_OFFSET load");
+  ok &= expect(countStoresTo(*unknownCase.Function, rax) == 1,
                "unknown external tail call changed the RAX stores");
   return ok && verifyOk(
                    module,
@@ -4595,6 +4595,224 @@ bool testFrameTailSentinelEscapeIsKept() {
                   "module failed verifier after sentinel escape test");
 }
 
+// Live canary diff: `sub %saved, %fs:0x28` is stored to @RAX and the success
+// block (an inlined tail call) reads @RAX, so the diff store is not dead.
+// Removing the fail edge proves saved == tls on the success path, hence the
+// store must be rewritten to constant 0 instead of keeping %diff (and with
+// it the FS_OFFSET and saved-slot loads) alive.
+bool testLiveCanaryDiffStoreIsZeroedOnSuccess() {
+  llvm::LLVMContext context;
+  llvm::Module module("summary-ssa-canary-live-diff-zero", context);
+  attachTestAbi(module);
+  llvm::Type *i8Type = llvm::Type::getInt8Ty(context);
+  llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::GlobalVariable *fsOffset = createRegisterGlobal(module, "FS_OFFSET");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  llvm::GlobalVariable *sf = createRegisterGlobal(module, "SF", i8Type, 0, 1);
+  llvm::GlobalVariable *pf = createRegisterGlobal(module, "PF", i8Type, 0, 1);
+  llvm::GlobalVariable *zf = createRegisterGlobal(module, "ZF", i8Type, 0, 1);
+  auto *sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "live_canary_diff_sink");
+  auto *failType = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+  llvm::Function *failFunction = llvm::Function::Create(
+      failType, llvm::GlobalValue::ExternalLinkage, "__stack_chk_fail",
+      module);
+  llvm::Function *function = llvm::Function::Create(
+      failType, llvm::GlobalValue::ExternalLinkage,
+      "live_canary_diff_epilogue", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::BasicBlock *check =
+      llvm::BasicBlock::Create(context, "check", function);
+  llvm::BasicBlock *success =
+      llvm::BasicBlock::Create(context, "success", function);
+  llvm::BasicBlock *failBlock =
+      llvm::BasicBlock::Create(context, "fail", function);
+
+  llvm::IRBuilder<> builder(entry);
+  auto *stack = builder.CreateAlloca(
+      llvm::ArrayType::get(i8Type, 64), nullptr, "notdec_stack.native");
+  llvm::Value *slot = builder.CreateInBoundsGEP(
+      i8Type, stack, llvm::ConstantInt::get(i64Type, 24), "saved_canary_ptr");
+  llvm::LoadInst *prologueBase =
+      loadRegister(builder, fsOffset, "FS_OFFSET", "fs_base_save");
+  llvm::Value *prologuePointer = builder.CreateIntToPtr(
+      builder.CreateAdd(prologueBase, llvm::ConstantInt::get(i64Type, 40),
+                        "tls_canary_save_addr"),
+      llvm::PointerType::get(context, 0), "tls_canary_save_ptr");
+  llvm::Value *prologueCanary =
+      builder.CreateLoad(i64Type, prologuePointer, "tls_canary_save");
+  builder.CreateStore(prologueCanary, slot);
+  builder.CreateBr(check);
+
+  builder.SetInsertPoint(check);
+  llvm::LoadInst *savedLoad =
+      builder.CreateLoad(i64Type, slot, "saved_canary");
+  storeRegister(builder, rax, savedLoad, "RAX");
+  llvm::LoadInst *tlsBase =
+      loadRegister(builder, fsOffset, "FS_OFFSET", "fs_base");
+  llvm::Value *tlsPointer = builder.CreateIntToPtr(
+      builder.CreateAdd(tlsBase, llvm::ConstantInt::get(i64Type, 40),
+                        "tls_canary_addr"),
+      llvm::PointerType::get(context, 0), "tls_canary_ptr");
+  llvm::LoadInst *tlsCanary =
+      builder.CreateLoad(i64Type, tlsPointer, "tls_canary");
+  llvm::Value *diff = builder.CreateSub(savedLoad, tlsCanary, "canary_diff");
+  llvm::StoreInst *diffStore = storeRegister(builder, rax, diff, "RAX");
+  llvm::Value *zero64 = llvm::ConstantInt::get(i64Type, 0);
+  llvm::Value *one64 = llvm::ConstantInt::get(i64Type, 1);
+  storeRegister(builder, sf,
+                builder.CreateSExt(builder.CreateICmpSLT(diff, zero64),
+                                   i8Type),
+                "SF", 1);
+  storeRegister(builder, pf,
+                builder.CreateZExt(builder.CreateICmpEQ(
+                                       builder.CreateAnd(diff, one64), zero64),
+                                   i8Type),
+                "PF", 1);
+  storeRegister(builder, zf,
+                builder.CreateZExt(builder.CreateICmpEQ(diff, zero64), i8Type),
+                "ZF", 1);
+  builder.CreateCondBr(builder.CreateICmpEQ(savedLoad, tlsCanary), success,
+                       failBlock);
+
+  builder.SetInsertPoint(success);
+  llvm::LoadInst *observable =
+      loadRegister(builder, rax, "RAX", "canary_diff_out");
+  builder.CreateStore(observable, sink);
+  builder.CreateRetVoid();
+
+  builder.SetInsertPoint(failBlock);
+  builder.CreateCall(failType, failFunction, {});
+  builder.CreateUnreachable();
+
+  llvm::WeakTrackingVH diffStoreHandle(diffStore);
+  auto summary = notdec::bin2llvm::runNativeStackCanaryCleanup(module);
+  auto *remainingStore =
+      llvm::dyn_cast_or_null<llvm::StoreInst>(diffStoreHandle);
+  auto *storedValue = remainingStore != nullptr
+                          ? llvm::dyn_cast<llvm::ConstantInt>(
+                                remainingStore->getValueOperand())
+                          : nullptr;
+  return expect(summary.CanaryChecksRemoved == 1,
+                "live canary diff check was not removed") &&
+         expect(!hasCallTo(*function, "__stack_chk_fail"),
+                "live canary diff kept the fail call") &&
+         expect(!hasRegisterLoad(*function, "FS_OFFSET"),
+                "live canary diff kept the FS_OFFSET load") &&
+         expect(remainingStore != nullptr && storedValue != nullptr &&
+                    storedValue->isZero(),
+                "live canary diff store was not rewritten to constant 0") &&
+         expect(countStoresTo(*function, rax) == 1,
+                "live canary diff kept the preceding saved RAX store") &&
+         verifyOk(module,
+                  "module failed verifier after live canary diff zeroing");
+}
+
+struct SingleUserOrphanFixture {
+  llvm::Function *Function = nullptr;
+  llvm::WeakTrackingVH CanaryStore;
+};
+
+// Post-SSA orphan shape: no __stack_chk_fail in the function, the TLS canary
+// load in a non-entry block feeds exactly one store to a constant
+// notdec_stack.native slot, and an unknown-offset frame pointer escapes to
+// an external call (which makes orphanCanaryStoreIsSafe bail out without
+// being a direct reader of the slot).
+SingleUserOrphanFixture createSingleUserOrphanCanaryFunction(
+    llvm::Module &module, llvm::StringRef name, bool keepReader) {
+  llvm::LLVMContext &context = module.getContext();
+  llvm::Type *i8Type = llvm::Type::getInt8Ty(context);
+  llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::Type *ptrType = llvm::PointerType::get(context, 0);
+  llvm::GlobalVariable *fsOffset = createRegisterGlobal(module, "FS_OFFSET");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "single_user_orphan_sink");
+  auto *consumerType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {ptrType}, false);
+  llvm::Function *consumer = llvm::Function::Create(
+      consumerType, llvm::GlobalValue::ExternalLinkage,
+      "single_user_orphan_consumer", module);
+  auto *functionType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {i64Type}, false);
+  llvm::Function *function = llvm::Function::Create(
+      functionType, llvm::GlobalValue::ExternalLinkage, name, module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::BasicBlock *tail =
+      llvm::BasicBlock::Create(context, "tail_prologue", function);
+  llvm::IRBuilder<> builder(entry);
+  llvm::AllocaInst *frame = builder.CreateAlloca(
+      llvm::ArrayType::get(i8Type, 192), nullptr, "notdec_stack.native");
+  builder.CreateBr(tail);
+
+  builder.SetInsertPoint(tail);
+  llvm::Value *tlsBase =
+      loadRegister(builder, fsOffset, "FS_OFFSET", "tls.base");
+  llvm::Value *canaryPointer = builder.CreateIntToPtr(
+      builder.CreateAdd(tlsBase, llvm::ConstantInt::get(i64Type, 40),
+                        "tls.canary.addr"),
+      ptrType, "tls.canary.ptr");
+  llvm::LoadInst *canary =
+      builder.CreateLoad(i64Type, canaryPointer, "tls.canary");
+  llvm::Value *slot =
+      builder.CreateConstGEP1_64(i8Type, frame, 24, "canary.slot.ptr");
+  llvm::StoreInst *canaryStore = builder.CreateStore(canary, slot);
+  if (keepReader) {
+    llvm::Value *saved =
+        builder.CreateLoad(i64Type, slot, "canary.slot.load");
+    builder.CreateStore(saved, sink);
+  }
+  llvm::Value *unknownPtr = builder.CreateGEP(i8Type, frame,
+                                              function->getArg(0), "unknown.ptr");
+  builder.CreateCall(consumerType, consumer, {unknownPtr});
+  builder.CreateRetVoid();
+
+  SingleUserOrphanFixture fixture;
+  fixture.Function = function;
+  fixture.CanaryStore = llvm::WeakTrackingVH(canaryStore);
+  return fixture;
+}
+
+bool testSingleUserNonEntryOrphanCanaryStoreIsErased() {
+  llvm::LLVMContext context;
+  llvm::Module module("summary-ssa-single-user-orphan-canary", context);
+  attachTestAbi(module);
+  SingleUserOrphanFixture fixture =
+      createSingleUserOrphanCanaryFunction(module, "single_user_orphan", false);
+
+  notdec::bin2llvm::runNativeStackCanaryCleanup(module);
+  return expect(llvm::dyn_cast_or_null<llvm::StoreInst>(fixture.CanaryStore) ==
+                    nullptr,
+                "single-user non-entry orphan canary store was kept") &&
+         expect(!hasRegisterLoad(*fixture.Function, "FS_OFFSET"),
+                "single-user orphan canary kept its FS_OFFSET load") &&
+         expect(hasCallTo(*fixture.Function, "single_user_orphan_consumer"),
+                "single-user orphan cleanup removed the escape call") &&
+         verifyOk(module,
+                  "module failed verifier after single-user orphan cleanup");
+}
+
+bool testSingleUserOrphanCanaryStoreKeptWhenSlotIsRead() {
+  llvm::LLVMContext context;
+  llvm::Module module("summary-ssa-single-user-orphan-canary-read", context);
+  attachTestAbi(module);
+  SingleUserOrphanFixture fixture =
+      createSingleUserOrphanCanaryFunction(module, "single_user_orphan_read",
+                                           true);
+
+  notdec::bin2llvm::runNativeStackCanaryCleanup(module);
+  return expect(llvm::dyn_cast_or_null<llvm::StoreInst>(fixture.CanaryStore) !=
+                    nullptr,
+                "orphan canary store with a live slot load was erased") &&
+         expect(hasRegisterLoad(*fixture.Function, "FS_OFFSET"),
+                "orphan canary store with a live slot load lost FS_OFFSET") &&
+         verifyOk(module,
+                  "module failed verifier after single-user orphan keep");
+}
+
 } // namespace
 
 int main() {
@@ -4672,5 +4890,8 @@ int main() {
   ok &= testDynamicAlignedStackSkippedOnNonNegativeAccess();
   ok &= testFrameTailSentinelIsRewrittenInCleanup();
   ok &= testFrameTailSentinelEscapeIsKept();
+  ok &= testLiveCanaryDiffStoreIsZeroedOnSuccess();
+  ok &= testSingleUserNonEntryOrphanCanaryStoreIsErased();
+  ok &= testSingleUserOrphanCanaryStoreKeptWhenSlotIsRead();
   return ok ? 0 : 1;
 }
