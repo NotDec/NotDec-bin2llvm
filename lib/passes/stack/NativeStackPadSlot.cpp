@@ -154,6 +154,185 @@ struct CalleeStackInfo {
 };
 
 // ---------------------------------------------------------------------------
+// 调用点语义提示的精确栈实参字节数 D
+//
+// 匹配语义与 NativeLocalRegisterSSA 的 findCallsiteHint 一致：
+// (caller, callee/indirect, block, occurrence)。优先用提示里钉死的
+// `stack_arg_bytes`；否则在已知 VarArg 外部原型时由
+// vararg_int_args/vararg_float_args 按 SysV x86-64 ABI 推导——前 6 个
+// GP 与前 8 个 XMM 实参走寄存器，其余落栈：
+//   stack_args = max(0, fixedGP + varargInt - 6)
+//              + max(0, fixedXMM + varargFloat - 8),  D = stack_args * 8
+// 缺省一侧的变参个数按 0 计；两侧都缺省则不推导。有类型表的原型逐项
+// 分类（非 Float/Double/I32/I64/PointerSized 直接放弃）；无类型表时按
+// 默认表惯例把固定实参记为 GP（printf 家族的固定参均为 GP）。无论哪条
+// 路径，调用方都还要做 D % 16 == 8 且 D == -currentDelta - 8 的精确
+// 布局等式校验，不匹配即保守拒绝。
+// ---------------------------------------------------------------------------
+
+bool callsiteHintIdentityMatchesForPad(const NativeCallsiteHint &hint,
+                                       const llvm::CallBase &call) {
+  const llvm::Function *function = call.getFunction();
+  if (function == nullptr || hint.Caller != function->getName()) {
+    return false;
+  }
+  if (!hint.Block.empty() &&
+      (call.getParent() == nullptr ||
+       hint.Block != call.getParent()->getName())) {
+    return false;
+  }
+  llvm::Function *callee = call.getCalledFunction();
+  if (hint.Indirect) {
+    return callee == nullptr;
+  }
+  return callee != nullptr && !hint.Callee.empty() &&
+         hint.Callee == callee->getName();
+}
+
+unsigned callsiteHintOccurrenceForPad(const NativeCallsiteHint &hint,
+                                      const llvm::CallBase &call) {
+  unsigned occurrence = 0;
+  if (call.getFunction() == nullptr) {
+    return occurrence;
+  }
+  auto matchesBefore = [&](const llvm::Instruction &inst) {
+    if (&inst == &call) {
+      return false;
+    }
+    const auto *candidate = llvm::dyn_cast<llvm::CallBase>(&inst);
+    return candidate != nullptr &&
+           callsiteHintIdentityMatchesForPad(hint, *candidate);
+  };
+  if (!hint.Block.empty()) {
+    if (call.getParent() == nullptr) {
+      return occurrence;
+    }
+    for (const llvm::Instruction &inst : *call.getParent()) {
+      if (&inst == &call) {
+        break;
+      }
+      if (matchesBefore(inst)) {
+        ++occurrence;
+      }
+    }
+    return occurrence;
+  }
+  for (const llvm::BasicBlock &block : *call.getFunction()) {
+    for (const llvm::Instruction &inst : block) {
+      if (&inst == &call) {
+        return occurrence;
+      }
+      if (matchesBefore(inst)) {
+        ++occurrence;
+      }
+    }
+  }
+  return occurrence;
+}
+
+const NativeCallsiteHint *
+findCallsiteHintForPad(const llvm::CallBase &call,
+                       llvm::ArrayRef<NativeCallsiteHint> hints) {
+  for (const NativeCallsiteHint &hint : hints) {
+    if (!callsiteHintIdentityMatchesForPad(hint, call)) {
+      continue;
+    }
+    if (callsiteHintOccurrenceForPad(hint, call) == hint.Occurrence) {
+      return &hint;
+    }
+  }
+  return nullptr;
+}
+
+const NativeExternalPrototype *
+lookupPadExternalPrototype(const NativeStackPadSlotOptions &options,
+                           llvm::StringRef name) {
+  if (const NativeExternalPrototype *proto =
+          lookupNativeExternalPrototype(options.ExternalPrototypes, name)) {
+    return proto;
+  }
+  return lookupNativeExternalPrototype(defaultNativeExternalPrototypes(),
+                                       name);
+}
+
+std::optional<uint64_t>
+hintedCallsiteStackBytes(const llvm::CallBase &call,
+                         const NativeStackPadSlotOptions &options) {
+  if (options.CallsiteHints.empty()) {
+    return std::nullopt;
+  }
+  const NativeCallsiteHint *hint =
+      findCallsiteHintForPad(call, options.CallsiteHints);
+  if (hint == nullptr) {
+    return std::nullopt;
+  }
+  if (hint->StackArgBytes) {
+    if (*hint->StackArgBytes % 8 != 0) {
+      return std::nullopt;
+    }
+    return hint->StackArgBytes;
+  }
+  if (!hint->VarArgIntArgs && !hint->VarArgFloatArgs) {
+    return std::nullopt;
+  }
+  const llvm::Function *callee = call.getCalledFunction();
+  if (callee == nullptr) {
+    return std::nullopt;
+  }
+  const NativeExternalPrototype *proto =
+      lookupPadExternalPrototype(options, callee->getName());
+  if (proto == nullptr || !proto->VarArg || !proto->ParamSlots.empty()) {
+    return std::nullopt;
+  }
+  if (!proto->CallingConvention.empty() &&
+      proto->CallingConvention != "sysv" &&
+      proto->CallingConvention != "cdecl") {
+    return std::nullopt;
+  }
+  __int128 fixedGP = 0;
+  __int128 fixedXMM = 0;
+  if (!proto->TypedParams.empty()) {
+    if (proto->TypedParams.size() != proto->FixedArgs) {
+      return std::nullopt;
+    }
+    for (const NativeExternalPrototype::ValueType type :
+         proto->TypedParams) {
+      switch (type) {
+      case NativeExternalPrototype::ValueType::Float:
+      case NativeExternalPrototype::ValueType::Double:
+        ++fixedXMM;
+        break;
+      case NativeExternalPrototype::ValueType::I32:
+      case NativeExternalPrototype::ValueType::I64:
+      case NativeExternalPrototype::ValueType::PointerSized:
+        ++fixedGP;
+        break;
+      default:
+        return std::nullopt;
+      }
+    }
+  } else {
+    fixedGP = proto->FixedArgs;
+  }
+  const __int128 varArgInt =
+      hint->VarArgIntArgs ? static_cast<__int128>(*hint->VarArgIntArgs) : 0;
+  const __int128 varArgFloat = hint->VarArgFloatArgs
+                                   ? static_cast<__int128>(*hint->VarArgFloatArgs)
+                                   : 0;
+  const __int128 gpOverflow = fixedGP + varArgInt > 6
+                                  ? fixedGP + varArgInt - 6
+                                  : 0;
+  const __int128 xmmOverflow = fixedXMM + varArgFloat > 8
+                                   ? fixedXMM + varArgFloat - 8
+                                   : 0;
+  const __int128 stackArgs = gpOverflow + xmmOverflow;
+  if (stackArgs < 0 || stackArgs > static_cast<__int128>(1) << 60) {
+    return std::nullopt;
+  }
+  return static_cast<uint64_t>(stackArgs * 8);
+}
+
+// ---------------------------------------------------------------------------
 // 模块级只读 CalleeClobberInfo 摘要（8 个 caller-saved GP 寄存器）
 //
 // 对每个有函数体的内部函数 G，按寄存器计算三组 8-bit 掩码：
@@ -2688,7 +2867,8 @@ private:
           llvm::Function *callee = call->getCalledFunction();
           if (options.RequireKnownCalleeD) {
             // 块内已知 D 模式：每个可达非 noreturn 调用都必须是 D 精确
-            // 已知的内部函数，且栈实参字节数与当前 outgoing 区布局对齐。
+            // 已知的内部函数（或带调用点提示钉死 D 的调用），且栈实参
+            // 字节数与当前 outgoing 区布局逐字节对齐。
             bool calleeMatches = false;
             if (callee != nullptr && !callee->isDeclaration()) {
               auto found = CalleeInfo.find(callee);
@@ -2699,6 +2879,17 @@ private:
                     !info.Incomplete && info.Bytes % 16 == 8 &&
                     info.Bytes ==
                         static_cast<uint64_t>(-currentDelta - 8);
+              }
+            }
+            if (!calleeMatches) {
+              // 调用点提示给出精确 D（含变参调用点）：D 必须是 8 字节
+              // 对齐补位形状且与当前 outgoing 区布局精确相等，
+              // 否则不匹配、保守拒绝，绝不误删真实栈实参。
+              if (std::optional<uint64_t> hintD =
+                      hintedCallsiteStackBytes(*call, Options)) {
+                calleeMatches =
+                    *hintD % 16 == 8 &&
+                    *hintD == static_cast<uint64_t>(-currentDelta - 8);
               }
             }
             if (!calleeMatches) {
@@ -3479,10 +3670,13 @@ private:
     for (const auto &entry : deltas) {
       cand.Shifted[entry.first] = entry.second - prePushDelta;
     }
-    // 块内已知 D 调用点：全局 SP 不可知（动态 alloca/VLA）时跳过 clobber
-    // 检查，要求前向每个调用都是 D 精确已知的内部函数且布局逐字节对齐。
-    // 该模式不通过时仍可走 clobber 路径（动态 SP 下的外部调用点补位）。
-    if (!Addresses.stackPointerBefore(store)) {
+    // 块内已知 D 调用点：要求前向每个调用都是 D 精确已知（内部函数 D，
+    // 或调用点提示钉死的变参 D）且布局逐字节对齐。全局 SP 不可知
+    // （动态 alloca/VLA）时必须走这条路；SP 已知时同样先试这条路，
+    // 以便带显式 D 的变参调用点绕过全路径 clobber 限制（多路径到达
+    // 的 push 可能同时有本地写与外部 clobber）。该模式不通过时仍可
+    // 走 clobber 路径。
+    {
       cand.RequireKnownCalleeD = true;
       if (validateClobberedPushCandidate(cand, trustedLoads, nullptr)) {
         out.push_back(cand);
@@ -4193,6 +4387,10 @@ private:
       }
       std::vector<CandPush> nextPushes;
       for (CandPush &push : activePushes) {
+        // RequireKnownCalleeD 含“调用点提示钉死 D”的变参调用点：此时
+        // 前向布局校验已逐调用点验证 D 与布局精确相等，无需再要求
+        // 全路径纯外部 clobber；复验仍会拒绝 D 不匹配或槽被非回收
+        // load 观测的候选。
         bool pushOk = push.RequireKnownCalleeD ||
                       hasPureExternalClobber(*push.Load, push.Register,
                                              &ignoredWrites);

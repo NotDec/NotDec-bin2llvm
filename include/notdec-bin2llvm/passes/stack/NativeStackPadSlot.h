@@ -1,8 +1,11 @@
 #pragma once
 
+#include "notdec-bin2llvm/abi/NativeExternalPrototype.h"
+
 #include "llvm/ADT/StringRef.h"
 
 #include <cstdint>
+#include <vector>
 
 namespace llvm {
 class Module;
@@ -64,6 +67,9 @@ struct NativeStackPadSlotOptions {
   unsigned MaxExamples = 8;
   // 没有可靠 D 的外部 callee 是否也按启发式识别调用点补位。默认关闭。
   bool UnknownExternalCallee = false;
+  // 逐调用点语义覆盖与外部原型表（供变参调用点栈实参字节数 D 推导）。
+  std::vector<NativeCallsiteHint> CallsiteHints;
+  NativeExternalPrototypeMap ExternalPrototypes;
 };
 
 struct NativeStackPadSlotSummary {

@@ -1874,6 +1874,8 @@ runNativeStackFrameRewrite(llvm::Module &module,
   padOptions.UnknownExternalCallee = options.UnknownExternalCallee;
   padOptions.PrintExamples = options.PrintPadExamples;
   padOptions.MaxExamples = options.MaxPadExamples;
+  padOptions.CallsiteHints = options.CallsiteHints;
+  padOptions.ExternalPrototypes = options.ExternalPrototypes;
   summary.PadSlots = runNativeStackPadSlotPhase(module, padOptions);
 
   // phase 2：把 SP 访存改写成 native frame。

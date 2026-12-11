@@ -2,6 +2,7 @@
 
 #include "RegisterModel.h"
 
+#include "notdec-bin2llvm/abi/NativeExternalPrototype.h"
 #include "notdec-bin2llvm/intrinsics/NativeRegisterPartialRead.h"
 #include "notdec-bin2llvm/passes/register/NativeInterfacePruning.h"
 
@@ -1076,10 +1077,181 @@ void RegisterReadProvenanceAnalysis::print(llvm::raw_ostream &os) const {
     }
     os << "\n";
   }
+
+  // 语义覆盖根因候选：仅在仍有残留读时追加。按 (function, block) 聚合
+  // *.clobber_read 残留读（没有这类读时退化到全部残留读），为每组找
+  // 同块或后继最近的可变参/未知外部调用（找不到再退到同函数首个候选），
+  // 并在存在 indirect sink 时一并列出最近的间接调用点。候选块名即提示
+  // 文件里 callsites[].block 应填的值，occurrence 为块内同身份序号，
+  // 与 findCallsiteHint 的匹配语义一致。原有 above 各行格式保持不变。
+  if (summary.Reads > 0) {
+    using HintGroupKey = std::pair<std::string, std::string>;
+    std::map<HintGroupKey, uint64_t> readGroups;
+    std::map<HintGroupKey, const llvm::BasicBlock *> readGroupBlock;
+    std::map<HintGroupKey, const llvm::Function *> readGroupFunction;
+    auto considerRead = [&](const RegisterReadProvenance &read) {
+      if (read.Function == nullptr || read.Read == nullptr) {
+        return;
+      }
+      const llvm::BasicBlock *block = read.Read->getParent();
+      HintGroupKey key{read.Function->getName().str(),
+                       block == nullptr ? std::string() : block->getName().str()};
+      ++readGroups[key];
+      readGroupBlock.emplace(key, block);
+      readGroupFunction.emplace(key, read.Function);
+    };
+    for (const RegisterReadProvenance &read : Impl_->Reads) {
+      if (read.Read != nullptr &&
+          read.Read->getName().contains("clobber_read")) {
+        considerRead(read);
+      }
+    }
+    if (readGroups.empty()) {
+      for (const RegisterReadProvenance &read : Impl_->Reads) {
+        considerRead(read);
+      }
+    }
+
+    auto isVariadicOrUnknownExternal = [](const llvm::CallBase &call) {
+      const llvm::Function *callee = call.getCalledFunction();
+      if (callee == nullptr || !callee->isDeclaration()) {
+        return false;
+      }
+      const llvm::StringRef name = callee->getName();
+      if (name.starts_with("notdec.") || name.starts_with("llvm.")) {
+        return false;
+      }
+      if (callee->isVarArg()) {
+        return true;
+      }
+      const NativeExternalPrototype *proto = lookupNativeExternalPrototype(
+          defaultNativeExternalPrototypes(), name);
+      return proto == nullptr || proto->VarArg;
+    };
+    auto isIndirectCall = [](const llvm::CallBase &call) {
+      return call.getCalledFunction() == nullptr && !call.isInlineAsm();
+    };
+    auto occurrenceInBlock = [](const llvm::CallBase &call) {
+      unsigned occurrence = 0;
+      const llvm::BasicBlock *block = call.getParent();
+      if (block == nullptr) {
+        return occurrence;
+      }
+      for (const llvm::Instruction &inst : *block) {
+        if (&inst == &call) {
+          break;
+        }
+        const auto *candidate = llvm::dyn_cast<llvm::CallBase>(&inst);
+        if (candidate == nullptr) {
+          continue;
+        }
+        const bool sameIdentity =
+            (call.getCalledFunction() == nullptr &&
+             candidate->getCalledFunction() == nullptr &&
+             !candidate->isInlineAsm()) ||
+            (call.getCalledFunction() != nullptr &&
+             candidate->getCalledFunction() == call.getCalledFunction());
+        if (sameIdentity) {
+          ++occurrence;
+        }
+      }
+      return occurrence;
+    };
+    auto findNearestCall = [&](const llvm::Function *function,
+                               const llvm::BasicBlock *startBlock,
+                               auto &&pred) {
+      if (startBlock != nullptr) {
+        std::deque<std::pair<const llvm::BasicBlock *, unsigned>> work;
+        llvm::SmallPtrSet<const llvm::BasicBlock *, 16> visited;
+        work.push_back({startBlock, 0});
+        while (!work.empty()) {
+          auto [block, distance] = work.front();
+          work.pop_front();
+          if (block == nullptr || !visited.insert(block).second) {
+            continue;
+          }
+          for (const llvm::Instruction &inst : *block) {
+            const auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+            if (call != nullptr && pred(*call)) {
+              return call;
+            }
+          }
+          if (distance < 3) {
+            for (auto it = llvm::succ_begin(block);
+                 it != llvm::succ_end(block); ++it) {
+              work.push_back({*it, distance + 1});
+            }
+          }
+        }
+      }
+      if (function != nullptr) {
+        for (const llvm::BasicBlock &block : *function) {
+          for (const llvm::Instruction &inst : block) {
+            const auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+            if (call != nullptr && pred(*call)) {
+              return call;
+            }
+          }
+        }
+      }
+      return static_cast<const llvm::CallBase *>(nullptr);
+    };
+
+    using HintKey =
+        std::tuple<std::string, std::string, std::string, unsigned, bool>;
+    std::map<HintKey, uint64_t> hintCandidates;
+    const bool hasIndirectSink =
+        summary.Sinks.find("indirect") != summary.Sinks.end() &&
+        summary.Sinks.at("indirect") > 0;
+    for (const auto &[key, count] : readGroups) {
+      const llvm::Function *function = readGroupFunction[key];
+      const llvm::BasicBlock *block = readGroupBlock[key];
+      if (const llvm::CallBase *call =
+              findNearestCall(function, block, isVariadicOrUnknownExternal)) {
+        const llvm::Function *callee = call->getCalledFunction();
+        HintKey hintKey{key.first,
+                        call->getParent() == nullptr
+                            ? std::string()
+                            : call->getParent()->getName().str(),
+                        callee == nullptr ? std::string()
+                                          : callee->getName().str(),
+                        occurrenceInBlock(*call), false};
+        hintCandidates[hintKey] += count;
+      }
+      if (hasIndirectSink) {
+        if (const llvm::CallBase *call =
+                findNearestCall(function, block, isIndirectCall)) {
+          HintKey hintKey{key.first,
+                          call->getParent() == nullptr
+                              ? std::string()
+                              : call->getParent()->getName().str(),
+                          std::string(), occurrenceInBlock(*call), true};
+          hintCandidates[hintKey] += count;
+        }
+      }
+    }
+    if (!hintCandidates.empty()) {
+      os << "  semantic override hints:\n";
+      for (const auto &[key, count] : hintCandidates) {
+        if (std::get<4>(key)) {
+          os << "    indirect_callsite caller=" << std::get<0>(key)
+             << " block=" << std::get<1>(key)
+             << " occurrence=" << std::get<3>(key) << " reads=" << count
+             << "\n";
+        } else {
+          os << "    variadic_callsite caller=" << std::get<0>(key)
+             << " block=" << std::get<1>(key)
+             << " callee=" << std::get<2>(key)
+             << " occurrence=" << std::get<3>(key) << " reads=" << count
+             << "\n";
+        }
+      }
+    }
+  }
 }
 
 bool RegisterReadProvenanceAnalysis::printTrace(llvm::StringRef functionValue,
-                                                llvm::raw_ostream &os) const {
+                                                 llvm::raw_ostream &os) const {
   const RegisterReadProvenance *match = nullptr;
   llvm::StringRef functionName = functionValue;
   llvm::StringRef valueName;

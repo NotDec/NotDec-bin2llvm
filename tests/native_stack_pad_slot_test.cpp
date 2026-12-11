@@ -17,6 +17,7 @@
 
 #include <cstdlib>
 #include <iostream>
+#include <optional>
 #include <string>
 
 namespace {
@@ -3934,6 +3935,109 @@ void testProloguePadUnmarkedByKeptBlockedPop() {
         "prologue-kept-blocked-pop module verifies after the pass");
 }
 
+// 多路径到达变参调用点补位 push 的场景：一条路径在到达 push %rcx 前
+// 本地写入 @RCX，另一条路径经过外部调用 clobber。join 块里依次是
+// `push %rcx`（对齐补位候选）+ 3 个栈实参（24B）+ `call @__snprintf_chk`
+// + `add $32, %rsp`。无调用点提示时无法 sound 断定 D，须保守保留；
+// 提示钉死 stack_arg_bytes=24（或 vararg_int_args 推导 D=24）后应消除。
+void checkHintedVarargPadCase(
+    const std::optional<notdec::bin2llvm::NativeCallsiteHint> &hint,
+    bool expectElided, const std::string &label) {
+  llvm::LLVMContext context;
+  llvm::Module module("stack-pad-slot-hinted-vararg", context);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *rcx = createRegisterGlobal(module, "RCX");
+  (void)createRegisterGlobal(module, "RDI");
+  (void)createRegisterGlobal(module, "RAX");
+  attachAbi(module);
+  llvm::Function *extSetup = declareExternalVoid(module, "ext_setup");
+  llvm::Function *snprintf = declareExternalVoid(module, "__snprintf_chk");
+
+  auto *type =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), false);
+  llvm::Function *caller = llvm::Function::Create(
+      type, llvm::GlobalValue::InternalLinkage, "hinted_vararg_caller",
+      module);
+  llvm::BasicBlock *entry = llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::BasicBlock *localWrite =
+      llvm::BasicBlock::Create(context, "local_write", caller);
+  llvm::BasicBlock *extClobber =
+      llvm::BasicBlock::Create(context, "ext_clobber", caller);
+  llvm::BasicBlock *join = llvm::BasicBlock::Create(context, "join", caller);
+
+  llvm::IRBuilder<> builder(entry);
+  builder.CreateCondBr(builder.getInt1(true), localWrite, extClobber);
+  builder.SetInsertPoint(localWrite);
+  builder.CreateStore(builder.getInt64(42), rcx);
+  builder.CreateBr(join);
+  builder.SetInsertPoint(extClobber);
+  builder.CreateCall(extSetup);
+  builder.CreateBr(join);
+  builder.SetInsertPoint(join);
+  pushRegister(builder, rsp, rcx);
+  pushConstant(builder, rsp, 0);
+  pushConstant(builder, rsp, 1);
+  pushConstant(builder, rsp, 2);
+  builder.CreateCall(snprintf);
+  addStackPointer(builder, rsp, 32);
+  builder.CreateRetVoid();
+
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        label + ": module verifies before the pass");
+  notdec::bin2llvm::NativeStackPadSlotOptions options;
+  options.Rewrite = true;
+  if (hint) {
+    options.CallsiteHints = {*hint};
+  }
+  (void)notdec::bin2llvm::runNativeFramePointerFold(module);
+  auto summary = notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
+  if (getenv("PAD_TEST_DEBUG") != nullptr) {
+    notdec::bin2llvm::printNativeStackPadSlotSummary(summary, llvm::errs());
+  }
+
+  check(summary.ClobberedPadPushesRewritten == (expectElided ? 1 : 0),
+        label + ": clobbered pad push rewrite count");
+  check(countLoadsOf(*caller, rcx) == (expectElided ? 0 : 1),
+        label + ": pad push %rcx register read " +
+            (expectElided ? "removed" : "kept"));
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        label + ": module verifies after the pass");
+}
+
+notdec::bin2llvm::NativeCallsiteHint hintedVarargHint() {
+  notdec::bin2llvm::NativeCallsiteHint hint;
+  hint.Caller = "hinted_vararg_caller";
+  hint.Callee = "__snprintf_chk";
+  hint.Block = "join";
+  hint.Occurrence = 0;
+  return hint;
+}
+
+// 正例 1：无 hint 时多路径 push %rcx 保守保留，钉死 stack_arg_bytes=24 后消除。
+void testHintedVarArgStackBytesElidesPad() {
+  checkHintedVarargPadCase(std::nullopt, false,
+                           "hinted vararg without hint");
+  auto hint = hintedVarargHint();
+  hint.StackArgBytes = 24;
+  checkHintedVarargPadCase(hint, true, "hinted vararg stack_arg_bytes=24");
+}
+
+// 正例 2：__snprintf_chk 固定 5 个 GP 实参 + vararg_int_args=4，
+// 按 SysV 推导 stack_args = 5+4-6 = 3，D=24，同样消除。
+void testHintedVarArgIntArgsElidesPad() {
+  auto hint = hintedVarargHint();
+  hint.VarArgIntArgs = 4;
+  checkHintedVarargPadCase(hint, true, "hinted vararg vararg_int_args=4");
+}
+
+// 负例：stack_arg_bytes=32 声称 32B 全是真实栈实参，与真实布局
+// （补位 8B + 实参 24B）不满足精确相等，必须保守保留 push %rcx。
+void testHintedVarArgWrongStackBytesKept() {
+  auto hint = hintedVarargHint();
+  hint.StackArgBytes = 32;
+  checkHintedVarargPadCase(hint, false, "hinted vararg stack_arg_bytes=32");
+}
+
 } // namespace
 
 int main() {
@@ -4002,6 +4106,9 @@ int main() {
   testCallsitePadNotUnmarkedByOtherBlockedPop();
   testProloguePadUnmarkedByKeptBlockedPop();
   testUnsupportedAbiSkipped();
+  testHintedVarArgStackBytesElidesPad();
+  testHintedVarArgIntArgsElidesPad();
+  testHintedVarArgWrongStackBytesKept();
   if (Failures != 0) {
     std::cerr << Failures << " failure(s)\n";
     return 1;

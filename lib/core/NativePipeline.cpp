@@ -313,6 +313,8 @@ bool runStackFrameRewriteStage(const NativeStageConfig &Stage,
   Options.RewritePadSlots = Config.RewritePads;
   Options.UnknownExternalCallee = Config.UnknownExternalCallee;
   Options.PrintPadExamples = Context.PrintSummary;
+  Options.CallsiteHints = Context.CallsiteHints;
+  Options.ExternalPrototypes = Context.ExternalPrototypes;
   NativeStackFrameRewriteSummary Summary =
       runNativeStackFrameRewrite(Context.Module, Options);
   if (Context.PrintSummary) {

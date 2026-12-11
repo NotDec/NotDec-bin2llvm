@@ -34,6 +34,9 @@ struct NativeStackFrameRewriteOptions {
   bool UnknownExternalCallee = false;
   bool PrintPadExamples = false;
   unsigned MaxPadExamples = 8;
+  // 逐调用点语义覆盖与外部原型表，透传给 pad slot 子功能。
+  std::vector<NativeCallsiteHint> CallsiteHints;
+  NativeExternalPrototypeMap ExternalPrototypes;
 };
 
 struct NativeStackFrameRewriteSummary {

@@ -353,8 +353,8 @@ bool parseCallsiteHint(const Value &V, StringRef Path, NativeCallsiteHint &Out,
   }
   if (!checkKeys(*Item,
                  {"caller", "callee", "block", "indirect", "occurrence",
-                  "vararg_int_args", "vararg_float_args", "params", "returns",
-                  "noreturn"},
+                  "vararg_int_args", "vararg_float_args", "stack_arg_bytes",
+                  "params", "returns", "noreturn"},
                  Path, Error)) {
     return false;
   }
@@ -374,6 +374,18 @@ bool parseCallsiteHint(const Value &V, StringRef Path, NativeCallsiteHint &Out,
   }
   if (Out.Callee.empty() && !Out.Indirect) {
     return fail(Error, Path, "needs callee or indirect=true");
+  }
+  if (const Value *StackArgBytes = Item->get("stack_arg_bytes")) {
+    std::optional<int64_t> Parsed = StackArgBytes->getAsInteger();
+    if (!Parsed || *Parsed < 0) {
+      return fail(Error, joinPath(Path, "stack_arg_bytes"),
+                  "expected non-negative integer");
+    }
+    if (*Parsed % 8 != 0) {
+      return fail(Error, joinPath(Path, "stack_arg_bytes"),
+                  "expected a multiple of 8");
+    }
+    Out.StackArgBytes = static_cast<uint64_t>(*Parsed);
   }
   if (Item->get("params") != nullptr) {
     std::vector<NativeRegisterSlotSpec> Slots;
@@ -1387,6 +1399,9 @@ Object callsiteHintToJson(const NativeCallsiteHint &Hint) {
   }
   if (Hint.VarArgFloatArgs) {
     Out["vararg_float_args"] = static_cast<int64_t>(*Hint.VarArgFloatArgs);
+  }
+  if (Hint.StackArgBytes) {
+    Out["stack_arg_bytes"] = static_cast<int64_t>(*Hint.StackArgBytes);
   }
   if (Hint.Params) {
     Out["params"] = registerSlotsToJson(*Hint.Params);
