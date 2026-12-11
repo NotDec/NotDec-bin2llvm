@@ -2981,6 +2981,102 @@ bool testBuiltinMathExternalPrototypes() {
                 "builtin floorf prototype should take and return float");
 }
 
+bool testBuiltinLibcPrototypeTableGaps() {
+  using ValueType = notdec::bin2llvm::NativeExternalPrototype::ValueType;
+  const notdec::bin2llvm::NativeExternalPrototypeMap &prototypes =
+      notdec::bin2llvm::defaultNativeExternalPrototypes();
+  auto lookup = [&](const char *name) {
+    return notdec::bin2llvm::lookupNativeExternalPrototype(prototypes, name);
+  };
+  const auto *errorPrototype = lookup("error");
+  const auto *errorAtLinePrototype = lookup("error_at_line");
+  const auto *warnPrototype = lookup("warn");
+  const auto *errPrototype = lookup("err");
+  const auto *gettextPrototype = lookup("gettext");
+  const auto *ngettextPrototype = lookup("ngettext");
+  const auto *fnmatchPrototype = lookup("fnmatch");
+  const auto *openatPrototype = lookup("openat");
+  const auto *fstatatPrototype = lookup("fstatat");
+  const auto *iconvOpenPrototype = lookup("iconv_open");
+  const auto *iconvPrototype = lookup("iconv");
+  const auto *iconvClosePrototype = lookup("iconv_close");
+  const auto *mbrtowcPrototype = lookup("mbrtowc");
+  const auto *wcwidthPrototype = lookup("wcwidth");
+  const auto *regfreePrototype = lookup("regfree");
+  return expect(errorPrototype != nullptr && errorPrototype->FixedArgs == 3 &&
+                    errorPrototype->VarArg && !errorPrototype->NoReturn &&
+                    errorPrototype->MaxReturnRegisters == 0,
+                "builtin error prototype should be 3-fixed-arg vararg, "
+                "not noreturn, with no return registers") &&
+         expect(errorAtLinePrototype != nullptr &&
+                    errorAtLinePrototype->FixedArgs == 5 &&
+                    errorAtLinePrototype->VarArg &&
+                    !errorAtLinePrototype->NoReturn &&
+                    errorAtLinePrototype->MaxReturnRegisters == 0,
+                "builtin error_at_line prototype should be 5-fixed-arg "
+                "vararg, not noreturn, with no return registers") &&
+         expect(warnPrototype != nullptr && warnPrototype->FixedArgs == 1 &&
+                    warnPrototype->VarArg &&
+                    warnPrototype->MaxReturnRegisters == 0,
+                "builtin warn prototype should be 1-fixed-arg vararg with "
+                "no return registers") &&
+         expect(errPrototype != nullptr && errPrototype->FixedArgs == 1 &&
+                    errPrototype->VarArg && errPrototype->NoReturn &&
+                    errPrototype->MaxReturnRegisters == 0,
+                "builtin err prototype should be 1-fixed-arg vararg "
+                "noreturn with no return registers") &&
+         expect(gettextPrototype != nullptr &&
+                    gettextPrototype->FixedArgs == 1 &&
+                    gettextPrototype->TypedReturn == ValueType::PointerSized,
+                "builtin gettext prototype should take 1 arg and return "
+                "pointer-sized") &&
+         expect(ngettextPrototype != nullptr &&
+                    ngettextPrototype->FixedArgs == 3 &&
+                    ngettextPrototype->TypedReturn == ValueType::PointerSized,
+                "builtin ngettext prototype should take 3 args and return "
+                "pointer-sized") &&
+         expect(fnmatchPrototype != nullptr &&
+                    fnmatchPrototype->FixedArgs == 3 &&
+                    fnmatchPrototype->TypedReturn == ValueType::I32,
+                "builtin fnmatch prototype should take 3 args and return i32") &&
+         expect(openatPrototype != nullptr && openatPrototype->FixedArgs == 3 &&
+                    openatPrototype->VarArg && openatPrototype->MaxArgs == 4 &&
+                    openatPrototype->TypedReturn == ValueType::I32,
+                "builtin openat prototype should be 3-fixed-arg vararg "
+                "with MaxArgs==4 and return i32") &&
+         expect(fstatatPrototype != nullptr &&
+                    fstatatPrototype->FixedArgs == 4 &&
+                    fstatatPrototype->TypedReturn == ValueType::I32,
+                "builtin fstatat prototype should take 4 args and return i32") &&
+         expect(iconvOpenPrototype != nullptr &&
+                    iconvOpenPrototype->FixedArgs == 2 &&
+                    iconvOpenPrototype->TypedReturn ==
+                        ValueType::PointerSized,
+                "builtin iconv_open prototype should take 2 args and return "
+                "pointer-sized") &&
+         expect(iconvPrototype != nullptr && iconvPrototype->FixedArgs == 5 &&
+                    iconvPrototype->TypedReturn == ValueType::PointerSized,
+                "builtin iconv prototype should take 5 args and return "
+                "pointer-sized") &&
+         expect(iconvClosePrototype != nullptr &&
+                    iconvClosePrototype->FixedArgs == 1 &&
+                    iconvClosePrototype->TypedReturn == ValueType::I32,
+                "builtin iconv_close prototype should take 1 arg and return "
+                "i32") &&
+         expect(mbrtowcPrototype != nullptr &&
+                    mbrtowcPrototype->FixedArgs == 4 &&
+                    mbrtowcPrototype->TypedReturn == ValueType::PointerSized,
+                "builtin mbrtowc prototype should take 4 args and return "
+                "pointer-sized") &&
+         expect(wcwidthPrototype != nullptr &&
+                    wcwidthPrototype->FixedArgs == 1 &&
+                    wcwidthPrototype->TypedReturn == ValueType::I32,
+                "builtin wcwidth prototype should take 1 arg and return i32") &&
+         expect(regfreePrototype != nullptr &&
+                    regfreePrototype->MaxReturnRegisters == 0,
+                "builtin regfree prototype should have no return registers");
+}
+
 bool testExternalPrototypeJsonMultiRegisterReturns() {
   llvm::LLVMContext context;
   llvm::Module module("summary-ssa-external-multi-return", context);
@@ -7586,6 +7682,7 @@ bool testX64Low32WriteKeepsZeroExtension() {
 int main() {
   bool ok = true;
   ok &= testBuiltinMathExternalPrototypes();
+  ok &= testBuiltinLibcPrototypeTableGaps();
   ok &= testX64Low32WriteKeepsZeroExtension();
   ok &= testDuplicatePredecessorEdgesKeepPhiComplete();
   ok &= testPartialReadLoopPassthroughUsesDominatorTree();
