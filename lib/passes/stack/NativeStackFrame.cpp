@@ -494,6 +494,443 @@ void attachNativeFrameKeepAlive(llvm::Function &function,
   builder.CreateCall(keep, {&storage});
 }
 
+llvm::AllocaInst *stackAllocaBase(llvm::Value *value);
+
+bool isNativeStackAllocaName(llvm::StringRef name) {
+  return name.starts_with("notdec_stack.native") ||
+         name.starts_with("notdec_stack.aligned");
+}
+
+struct AlignedStackBaseInfo {
+  uint64_t Alignment = 0;
+  int64_t PreAlignOffset = 0;
+};
+
+struct AlignedStackFrameAddressValue {
+  llvm::Instruction *Instruction = nullptr;
+  int64_t Offset = 0;
+  llvm::Value *Base = nullptr;
+};
+
+std::optional<AlignedStackBaseInfo>
+alignedStackBaseInfo(llvm::Value *base,
+                     const NativeStackAddressAnalysis &addresses) {
+  if (base == nullptr) {
+    return std::nullopt;
+  }
+  auto *binary =
+      llvm::dyn_cast<llvm::BinaryOperator>(base->stripPointerCasts());
+  if (binary == nullptr || binary->getOpcode() != llvm::Instruction::And) {
+    return std::nullopt;
+  }
+  for (unsigned maskOperand = 0; maskOperand < 2; ++maskOperand) {
+    llvm::Value *maskValue = binary->getOperand(maskOperand);
+    llvm::Value *stackOperand = binary->getOperand(1 - maskOperand);
+    auto *constant = llvm::dyn_cast<llvm::ConstantInt>(maskValue);
+    if (constant == nullptr || constant->getBitWidth() > 64) {
+      continue;
+    }
+    int64_t mask = constant->getSExtValue();
+    if (mask >= -1) {
+      continue;
+    }
+    uint64_t magnitude = 0 - static_cast<uint64_t>(mask);
+    if (!llvm::isPowerOf2_64(magnitude)) {
+      continue;
+    }
+    std::optional<NativeStackAddress> address =
+        addresses.addressForIntegerValue(stackOperand);
+    if (address && address->Kind == NativeStackAddressKind::EntryStackPointer &&
+        address->Offset <= 0) {
+      return AlignedStackBaseInfo{magnitude, address->Offset};
+    }
+  }
+  return std::nullopt;
+}
+
+bool valueFeedsAlignedStackInput(llvm::Value &value,
+                                  const NativeStackAddressAnalysis &addresses,
+                                  llvm::Value *alignedBase,
+                                  std::set<llvm::Value *> &seen) {
+  if (!seen.insert(&value).second) {
+    return false;
+  }
+  for (llvm::User *user : value.users()) {
+    auto *instruction = llvm::dyn_cast<llvm::Instruction>(user);
+    if (instruction == nullptr) {
+      continue;
+    }
+    std::optional<NativeStackAddress> address;
+    if (llvm::isa<llvm::IntToPtrInst>(instruction)) {
+      address = addresses.addressForPointer(instruction);
+    } else if (instruction->getType()->isIntegerTy()) {
+      address = addresses.addressForIntegerValue(instruction);
+    }
+    if (address && address->Kind == NativeStackAddressKind::RelativeStackPointer &&
+        address->Base == alignedBase && address->Offset >= 0) {
+      return true;
+    }
+    if (llvm::isa<llvm::BinaryOperator>(instruction) ||
+        llvm::isa<llvm::CastInst>(instruction) ||
+        llvm::isa<llvm::PHINode>(instruction) ||
+        llvm::isa<llvm::SelectInst>(instruction)) {
+      if (valueFeedsAlignedStackInput(*instruction, addresses, alignedBase,
+                                      seen)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+bool isDerivedFromNativeFrame(llvm::Value *value,
+                              llvm::AllocaInst &storage,
+                              std::set<llvm::Value *> &visiting,
+                              std::set<llvm::Value *> &assumed);
+
+// Stores to one exact slot GEP that may reach `load` without an intervening
+// store to the same slot.  A spill slot can be reused for unrelated values at
+// other program points; only the reaching stores can define this load.
+std::vector<llvm::StoreInst *>
+reachingStoresToSlotLoad(llvm::LoadInst *load, llvm::GetElementPtrInst *slot) {
+  std::set<llvm::StoreInst *> found;
+  struct WorkItem {
+    llvm::BasicBlock *Block = nullptr;
+    llvm::Instruction *From = nullptr; // nullptr: scan the whole block
+  };
+  std::vector<WorkItem> worklist;
+  std::map<llvm::BasicBlock *, int> scanned; // 1: prefix, 2: whole block
+  worklist.push_back({load->getParent(), load});
+  while (!worklist.empty()) {
+    WorkItem item = worklist.back();
+    worklist.pop_back();
+    llvm::BasicBlock *block = item.Block;
+    if (block == nullptr) {
+      continue;
+    }
+    int needed = item.From == nullptr ? 2 : 1;
+    if (scanned[block] >= needed) {
+      continue;
+    }
+    scanned[block] = needed;
+    bool killed = false;
+    // A load at the block head has no preceding instruction in this block
+    // (std::prev(begin()) would wrap to the end() sentinel), and an empty
+    // block has no last instruction either; skip the scan and fall through
+    // to predecessor traversal in both cases.
+    bool skipScan = (item.From == nullptr && block->empty()) ||
+                    (item.From != nullptr &&
+                     item.From->getIterator() == block->begin());
+    if (!skipScan) {
+      auto it = item.From == nullptr ? std::prev(block->end())
+                                     : std::prev(item.From->getIterator());
+      while (true) {
+        llvm::Instruction &inst = *it;
+        if (auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst);
+            store != nullptr &&
+            store->getPointerOperand()->stripPointerCasts() == slot) {
+          found.insert(store);
+          killed = true;
+          break;
+        }
+        if (it == block->begin()) {
+          break;
+        }
+        --it;
+      }
+    }
+    if (killed) {
+      continue;
+    }
+    for (llvm::BasicBlock *pred : llvm::predecessors(block)) {
+      worklist.push_back({pred, nullptr});
+    }
+  }
+  return {found.begin(), found.end()};
+}
+
+bool derivedFromStorageSlotLoad(llvm::LoadInst *load,
+                                llvm::AllocaInst &storage,
+                                std::set<llvm::Value *> &visiting,
+                                std::set<llvm::Value *> &assumed) {
+  llvm::Value *pointer = load->getPointerOperand()->stripPointerCasts();
+  if (stackAllocaBase(pointer) != &storage) {
+    return false;
+  }
+  auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(pointer);
+  std::vector<llvm::StoreInst *> stores;
+  if (gep != nullptr) {
+    for (llvm::User *user : gep->users()) {
+      if (auto *otherLoad = llvm::dyn_cast<llvm::LoadInst>(user)) {
+        if (otherLoad->getPointerOperand()->stripPointerCasts() != gep) {
+          return false;
+        }
+        continue;
+      }
+      if (auto *store = llvm::dyn_cast<llvm::StoreInst>(user)) {
+        if (store->getPointerOperand()->stripPointerCasts() != gep) {
+          return false;
+        }
+        continue;
+      }
+      return false;
+    }
+    stores = reachingStoresToSlotLoad(load, gep);
+  } else if (pointer == &storage) {
+    for (llvm::User *user : storage.users()) {
+      if (auto *store = llvm::dyn_cast<llvm::StoreInst>(user)) {
+        if (store->getPointerOperand()->stripPointerCasts() == pointer) {
+          stores.push_back(store);
+        }
+      }
+    }
+  } else {
+    return false;
+  }
+  if (stores.empty()) {
+    return false;
+  }
+  bool anyGround = false;
+  for (llvm::StoreInst *store : stores) {
+    assumed.erase(load);
+    bool usedCycle = false;
+    bool derived = isDerivedFromNativeFrame(store->getValueOperand(), storage,
+                                            visiting, assumed);
+    usedCycle = assumed.count(load) != 0;
+    if (usedCycle) {
+      assumed.erase(load);
+    }
+    if (!derived) {
+      return false;
+    }
+    anyGround = anyGround || !usedCycle;
+  }
+  return anyGround;
+}
+
+bool isDerivedFromNativeFrame(llvm::Value *value,
+                              llvm::AllocaInst &storage,
+                              std::set<llvm::Value *> &visiting,
+                              std::set<llvm::Value *> &assumed) {
+  if (value == nullptr) {
+    return false;
+  }
+  value = value->stripPointerCasts();
+  if (value == &storage || stackAllocaBase(value) == &storage) {
+    return true;
+  }
+  if (visiting.count(value) != 0) {
+    assumed.insert(value);
+    return true;
+  }
+  visiting.insert(value);
+  bool result = false;
+  if (auto *ptrToInt = llvm::dyn_cast<llvm::PtrToIntInst>(value)) {
+    result = isDerivedFromNativeFrame(ptrToInt->getPointerOperand(), storage,
+                                      visiting, assumed);
+  } else if (auto *load = llvm::dyn_cast<llvm::LoadInst>(value)) {
+    result = derivedFromStorageSlotLoad(load, storage, visiting, assumed);
+  } else if (auto *phi = llvm::dyn_cast<llvm::PHINode>(value)) {
+    bool any = false;
+    bool all = true;
+    bool anyGround = false;
+    for (llvm::Value *incoming : phi->incoming_values()) {
+      if (incoming == value) {
+        continue;
+      }
+      any = true;
+      assumed.erase(value);
+      bool derived =
+          isDerivedFromNativeFrame(incoming, storage, visiting, assumed);
+      bool usedCycle = assumed.count(value) != 0;
+      if (usedCycle) {
+        assumed.erase(value);
+      }
+      if (!derived) {
+        all = false;
+      } else {
+        anyGround = anyGround || !usedCycle;
+      }
+    }
+    result = any && all && anyGround;
+  } else if (auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(value)) {
+    if (binary->getOpcode() == llvm::Instruction::Add) {
+      if (llvm::isa<llvm::ConstantInt>(binary->getOperand(1)) &&
+          isDerivedFromNativeFrame(binary->getOperand(0), storage, visiting,
+                                   assumed)) {
+        result = true;
+      } else if (llvm::isa<llvm::ConstantInt>(binary->getOperand(0)) &&
+                 isDerivedFromNativeFrame(binary->getOperand(1), storage,
+                                          visiting, assumed)) {
+        result = true;
+      }
+    } else if (binary->getOpcode() == llvm::Instruction::Sub) {
+      result =
+          llvm::isa<llvm::ConstantInt>(binary->getOperand(1)) &&
+          isDerivedFromNativeFrame(binary->getOperand(0), storage, visiting,
+                                   assumed);
+    }
+  }
+  visiting.erase(value);
+  assumed.erase(value);
+  return result;
+}
+
+bool isDerivedFromNativeFrame(llvm::Value *value,
+                              llvm::AllocaInst &storage) {
+  std::set<llvm::Value *> visiting;
+  std::set<llvm::Value *> assumed;
+  return isDerivedFromNativeFrame(value, storage, visiting, assumed);
+}
+
+bool isFrameRelativeSentinel(llvm::Instruction &instruction,
+                             llvm::AllocaInst &storage) {
+  std::set<llvm::Value *> family;
+  std::vector<llvm::Value *> worklist;
+  family.insert(&instruction);
+  worklist.push_back(&instruction);
+  auto addValue = [&](llvm::Value *value) {
+    if (value != nullptr && family.insert(value).second) {
+      worklist.push_back(value);
+    }
+  };
+  while (!worklist.empty()) {
+    llvm::Value *value = worklist.back();
+    worklist.pop_back();
+    for (llvm::User *user : value->users()) {
+      auto *userInst = llvm::dyn_cast<llvm::Instruction>(user);
+      if (userInst == nullptr) {
+        continue;
+      }
+      if (llvm::isa<llvm::PHINode>(userInst)) {
+        addValue(userInst);
+        continue;
+      }
+      if (auto *select = llvm::dyn_cast<llvm::SelectInst>(userInst)) {
+        if (select->getCondition() != value) {
+          addValue(userInst);
+        }
+        continue;
+      }
+      if (auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(userInst)) {
+        if (binary->getOpcode() == llvm::Instruction::Add) {
+          llvm::Value *other = binary->getOperand(0) == value
+                                   ? binary->getOperand(1)
+                                   : binary->getOperand(0);
+          if (llvm::isa<llvm::ConstantInt>(other)) {
+            addValue(userInst);
+          }
+        } else if (binary->getOpcode() == llvm::Instruction::Sub &&
+                   binary->getOperand(0) == value &&
+                   llvm::isa<llvm::ConstantInt>(binary->getOperand(1))) {
+          addValue(userInst);
+        }
+        continue;
+      }
+      if (auto *store = llvm::dyn_cast<llvm::StoreInst>(userInst)) {
+        if (store->getValueOperand() != value) {
+          continue;
+        }
+        auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(
+            store->getPointerOperand()->stripPointerCasts());
+        if (gep == nullptr || stackAllocaBase(gep) != &storage) {
+          continue;
+        }
+        for (llvm::User *gepUser : gep->users()) {
+          if (auto *load = llvm::dyn_cast<llvm::LoadInst>(gepUser)) {
+            if (load->getPointerOperand()->stripPointerCasts() == gep) {
+              addValue(load);
+            }
+          }
+        }
+      }
+    }
+  }
+  bool foundTerminal = false;
+  for (llvm::Value *value : family) {
+    for (llvm::User *user : value->users()) {
+      auto *userInst = llvm::dyn_cast<llvm::Instruction>(user);
+      if (userInst == nullptr) {
+        return false;
+      }
+      if (llvm::isa<llvm::ICmpInst>(userInst)) {
+        auto *icmp = llvm::cast<llvm::ICmpInst>(userInst);
+        llvm::Value *other = icmp->getOperand(0) == value
+                                 ? icmp->getOperand(1)
+                                 : icmp->getOperand(0);
+        if (!isDerivedFromNativeFrame(other, storage)) {
+          return false;
+        }
+        foundTerminal = true;
+        continue;
+      }
+      if (auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(userInst)) {
+        llvm::Value *other = binary->getOperand(0) == value
+                                 ? binary->getOperand(1)
+                                 : binary->getOperand(0);
+        if (binary->getOpcode() == llvm::Instruction::Sub) {
+          if (llvm::isa<llvm::ConstantInt>(other)) {
+            if (binary->getOperand(0) != value) {
+              return false;
+            }
+            continue;
+          }
+          if (!isDerivedFromNativeFrame(other, storage)) {
+            return false;
+          }
+          foundTerminal = true;
+          continue;
+        }
+        if (binary->getOpcode() == llvm::Instruction::Add &&
+            llvm::isa<llvm::ConstantInt>(other)) {
+          continue;
+        }
+        return false;
+      }
+      if (llvm::isa<llvm::PHINode>(userInst)) {
+        continue;
+      }
+      if (auto *select = llvm::dyn_cast<llvm::SelectInst>(userInst)) {
+        if (select->getCondition() == value) {
+          return false;
+        }
+        continue;
+      }
+      if (auto *store = llvm::dyn_cast<llvm::StoreInst>(userInst)) {
+        if (store->getValueOperand() != value) {
+          return false;
+        }
+        auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(
+            store->getPointerOperand()->stripPointerCasts());
+        if (gep == nullptr || stackAllocaBase(gep) != &storage) {
+          return false;
+        }
+        for (llvm::User *gepUser : gep->users()) {
+          if (auto *load = llvm::dyn_cast<llvm::LoadInst>(gepUser)) {
+            if (load->getPointerOperand()->stripPointerCasts() == gep) {
+              continue;
+            }
+            return false;
+          }
+          if (auto *otherStore = llvm::dyn_cast<llvm::StoreInst>(gepUser)) {
+            if (otherStore->getPointerOperand()->stripPointerCasts() != gep) {
+              return false;
+            }
+            if (family.count(otherStore->getValueOperand()) == 0) {
+              return false;
+            }
+            continue;
+          }
+          return false;
+        }
+        continue;
+      }
+      return false;
+    }
+  }
+  return foundTerminal;
+}
+
 bool rewriteFunctionStackAccesses(llvm::Function &function,
                                   llvm::StringRef stackRegisterName,
                                   NativeStackFrameRewriteSummary &summary) {
@@ -583,16 +1020,189 @@ bool rewriteFunctionStackAccesses(llvm::Function &function,
     integerAddresses.push_back({&instruction, address->Offset});
     low = low ? std::min(*low, address->Offset) : address->Offset;
   }
-  if (!low || (pointerAddresses.empty() && integerAddresses.empty())) {
-    return false;
+  // Dynamic aligned-stack candidates: RelativeStackPointer values whose base
+  // is a single provable `and(entrySP + preAlign, mask)` instruction.
+  std::vector<AlignedStackFrameAddressValue> alignedPointerAddresses;
+  std::vector<AlignedStackFrameAddressValue> alignedIntegerAddresses;
+  std::optional<AlignedStackBaseInfo> alignedInfo;
+  llvm::Value *alignedBaseValue = nullptr;
+  bool alignedAbandoned = false;
+  std::optional<int64_t> alignedLow;
+  bool hasExistingAlignedAlloca = false;
+  for (llvm::Instruction &instruction : llvm::instructions(function)) {
+    auto *alloca = llvm::dyn_cast<llvm::AllocaInst>(&instruction);
+    if (alloca != nullptr && alloca->hasName() &&
+        alloca->getName().starts_with("notdec_stack.aligned")) {
+      hasExistingAlignedAlloca = true;
+    }
+  }
+  std::set<llvm::Value *> alignedBases;
+  for (llvm::BasicBlock &block : function) {
+    for (llvm::Instruction &instruction : block) {
+      auto *pointer = llvm::dyn_cast<llvm::IntToPtrInst>(&instruction);
+      if (pointer == nullptr) {
+        continue;
+      }
+      std::optional<NativeStackAddress> address =
+          addresses.addressForPointer(pointer);
+      if (!address ||
+          address->Kind != NativeStackAddressKind::RelativeStackPointer) {
+        continue;
+      }
+      std::optional<AlignedStackBaseInfo> info =
+          alignedStackBaseInfo(address->Base, addresses);
+      if (!info) {
+        continue;
+      }
+      alignedBases.insert(address->Base);
+      if (alignedBaseValue == nullptr) {
+        alignedBaseValue = address->Base;
+        alignedInfo = info;
+      }
+      if (pointer->use_empty()) {
+        continue;
+      }
+      if (address->Offset >= 0) {
+        alignedAbandoned = true;
+        continue;
+      }
+      bool localOnly = !pointer->use_empty();
+      for (llvm::User *user : pointer->users()) {
+        auto *memory = llvm::dyn_cast<llvm::Instruction>(user);
+        bool isPointerOperand =
+            (memory != nullptr && llvm::isa<llvm::LoadInst>(memory) &&
+             llvm::cast<llvm::LoadInst>(memory)->getPointerOperand() ==
+                 pointer) ||
+            (memory != nullptr && llvm::isa<llvm::StoreInst>(memory) &&
+             llvm::cast<llvm::StoreInst>(memory)->getPointerOperand() ==
+                 pointer);
+        std::optional<uint64_t> size = memory == nullptr
+                                           ? std::nullopt
+                                           : memoryAccessSize(layout, *memory);
+        uint64_t bytesBelowBase =
+            static_cast<uint64_t>(-(address->Offset + 1)) + 1;
+        if (!isPointerOperand || !size || *size == 0 ||
+            *size > bytesBelowBase) {
+          localOnly = false;
+          break;
+        }
+      }
+      if (!localOnly) {
+        alignedAbandoned = true;
+        continue;
+      }
+      alignedPointerAddresses.push_back(
+          {pointer, address->Offset, address->Base});
+      alignedLow = alignedLow ? std::min(*alignedLow, address->Offset)
+                              : address->Offset;
+    }
+  }
+  for (llvm::Instruction &instruction : llvm::instructions(function)) {
+    if (!instruction.getType()->isIntegerTy()) {
+      continue;
+    }
+    std::optional<NativeStackAddress> address =
+        addresses.addressForIntegerValue(&instruction);
+    if (!address ||
+        address->Kind != NativeStackAddressKind::RelativeStackPointer ||
+        address->Offset >= 0) {
+      continue;
+    }
+    std::optional<AlignedStackBaseInfo> info =
+        alignedStackBaseInfo(address->Base, addresses);
+    if (!info) {
+      continue;
+    }
+    alignedBases.insert(address->Base);
+    if (alignedBaseValue == nullptr) {
+      alignedBaseValue = address->Base;
+      alignedInfo = info;
+    }
+    std::set<llvm::Value *> seen;
+    if (valueFeedsStackPointerStore(instruction, *stackPointer, seen)) {
+      continue;
+    }
+    seen.clear();
+    if (valueFeedsAlignedStackInput(instruction, addresses, address->Base,
+                                    seen)) {
+      continue;
+    }
+    alignedIntegerAddresses.push_back(
+        {&instruction, address->Offset, address->Base});
+    alignedLow = alignedLow ? std::min(*alignedLow, address->Offset)
+                            : address->Offset;
+  }
+  if (alignedBases.size() != 1 || hasExistingAlignedAlloca ||
+      (alignedPointerAddresses.empty() && alignedIntegerAddresses.empty())) {
+    alignedAbandoned = true;
+  }
+  std::optional<int64_t> entryLow;
+  if (existingFrame.Storage != nullptr) {
+    entryLow = existingFrame.FrameLow;
+  }
+  if (low) {
+    entryLow = entryLow ? std::min(*entryLow, *low) : *low;
+  }
+  if (entryLow && alignedInfo && *entryLow < alignedInfo->PreAlignOffset) {
+    alignedAbandoned = true;
+  }
+  uint64_t alignedSize = 0;
+  if (alignedLow) {
+    alignedSize = static_cast<uint64_t>(-*alignedLow);
+    if (alignedSize >
+        static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
+      alignedAbandoned = true;
+    }
+  }
+  bool alignedEligible = !alignedAbandoned && alignedInfo.has_value() &&
+                         alignedLow.has_value() && alignedSize != 0;
+
+  // Frame-tail sentinel candidates (cleanup stage only): EntryStackPointer
+  // offsets at or past the entry point that only feed frame comparisons.
+  std::vector<StackFrameAddressValue> sentinelAddresses;
+  llvm::AllocaInst *preExistingStorage = existingFrame.Storage;
+  if (preExistingStorage != nullptr) {
+    for (llvm::Instruction &instruction : llvm::instructions(function)) {
+      if (!instruction.getType()->isIntegerTy() ||
+          llvm::isa<llvm::PHINode>(&instruction)) {
+        continue;
+      }
+      std::optional<NativeStackAddress> address =
+          addresses.addressForIntegerValue(&instruction);
+      if (!address ||
+          address->Kind != NativeStackAddressKind::EntryStackPointer ||
+          address->Offset < 0) {
+        continue;
+      }
+      std::set<llvm::Value *> seen;
+      if (valueFeedsStackPointerStore(instruction, *stackPointer, seen)) {
+        continue;
+      }
+      if (!isFrameRelativeSentinel(instruction, *preExistingStorage)) {
+        continue;
+      }
+      sentinelAddresses.push_back({&instruction, address->Offset});
+    }
   }
 
+  uint64_t rewrittenTotal = 0;
+  llvm::AllocaInst *createdEntryStorage = nullptr;
+  bool entryEligible = low.has_value() &&
+                       !(pointerAddresses.empty() && integerAddresses.empty());
+  if (entryEligible && storage == nullptr &&
+      static_cast<uint64_t>(-*low) >
+          static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
+    entryEligible = false;
+  }
+  if (entryEligible && storage != nullptr && *low < frameLow) {
+    // The existing alloca does not cover the full native range.  Extending it
+    // would require rewriting every old user; stay conservative instead of
+    // creating a second, non-aliasing alloca.
+    entryEligible = false;
+  }
+  if (entryEligible) {
   if (storage == nullptr) {
     uint64_t frameSize = static_cast<uint64_t>(-*low);
-    if (frameSize >
-        static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
-      return false;
-    }
     llvm::IRBuilder<> entryBuilder(&function.getEntryBlock(),
                                    function.getEntryBlock().begin());
     auto *byteType = llvm::Type::getInt8Ty(function.getContext());
@@ -600,12 +1210,8 @@ bool rewriteFunctionStackAccesses(llvm::Function &function,
     storage =
         entryBuilder.CreateAlloca(arrayType, nullptr, "notdec_stack.native");
     storage->setAlignment(llvm::Align(16));
+    createdEntryStorage = storage;
     frameLow = *low;
-  } else if (*low < frameLow) {
-    // The existing alloca does not cover the full native range.  Extending it
-    // would require rewriting every old user; stay conservative instead of
-    // creating a second, non-aliasing alloca.
-    return false;
   }
 
   // Every frame-derived value lives in one cluster directly after the alloca.
@@ -699,13 +1305,133 @@ bool rewriteFunctionStackAccesses(llvm::Function &function,
     }
   }
   if (rewritten == 0) {
-    if (storage->use_empty()) {
-      storage->eraseFromParent();
+    if (createdEntryStorage != nullptr && createdEntryStorage->use_empty()) {
+      createdEntryStorage->eraseFromParent();
     }
+  } else {
+    attachNativeFrameKeepAlive(function, *storage);
+    rewrittenTotal += rewritten;
+  }
+  } // entryEligible
+
+  if (alignedEligible) {
+    uint64_t alignment = std::clamp<uint64_t>(
+        alignedInfo->Alignment, 16,
+        static_cast<uint64_t>(llvm::Value::MaximumAlignment));
+    llvm::IRBuilder<> entryBuilder(&function.getEntryBlock(),
+                                   function.getEntryBlock().begin());
+    auto *byteType = llvm::Type::getInt8Ty(function.getContext());
+    auto *arrayType = llvm::ArrayType::get(byteType, alignedSize);
+    llvm::AllocaInst *alignedStorage = entryBuilder.CreateAlloca(
+        arrayType, nullptr, "notdec_stack.aligned");
+    alignedStorage->setAlignment(llvm::Align(alignment));
+    llvm::IRBuilder<> alignedBuilder(
+        alignedStorage->getParent(),
+        std::next(alignedStorage->getIterator()));
+    std::map<int64_t, llvm::Value *> alignedPointers;
+    std::map<std::pair<int64_t, llvm::Type *>, llvm::Value *> alignedIntegers;
+    auto alignedPointerForOffset = [&](int64_t offset) -> llvm::Value * {
+      auto found = alignedPointers.find(offset);
+      if (found != alignedPointers.end()) {
+        return found->second;
+      }
+      llvm::Value *pointer = createStackFramePointer(
+          alignedBuilder, *alignedStorage, *alignedLow, offset,
+          "notdec_stack.aligned.ptr");
+      alignedPointers[offset] = pointer;
+      return pointer;
+    };
+    auto alignedIntegerForOffset = [&](int64_t offset,
+                                       llvm::Type *integerType) -> llvm::Value * {
+      auto key = std::make_pair(offset, integerType);
+      auto found = alignedIntegers.find(key);
+      if (found != alignedIntegers.end()) {
+        return found->second;
+      }
+      llvm::Value *integer = alignedBuilder.CreatePtrToInt(
+          alignedPointerForOffset(offset), integerType,
+          "notdec_stack.aligned.int");
+      alignedIntegers[key] = integer;
+      return integer;
+    };
+    uint64_t alignedRewritten = 0;
+    for (const AlignedStackFrameAddressValue &address :
+         alignedPointerAddresses) {
+      if (address.Instruction->getParent() == nullptr) {
+        continue;
+      }
+      llvm::Value *localPointer = alignedPointerForOffset(address.Offset);
+      address.Instruction->replaceAllUsesWith(localPointer);
+      ++alignedRewritten;
+    }
+    for (const AlignedStackFrameAddressValue &address :
+         alignedIntegerAddresses) {
+      if (address.Instruction->getParent() == nullptr ||
+          address.Instruction->use_empty()) {
+        continue;
+      }
+      llvm::Value *localInteger = alignedIntegerForOffset(
+          address.Offset, address.Instruction->getType());
+      address.Instruction->replaceAllUsesWith(localInteger);
+      ++alignedRewritten;
+    }
+    for (const AlignedStackFrameAddressValue &address :
+         alignedPointerAddresses) {
+      if (address.Instruction->getParent() != nullptr &&
+          address.Instruction->use_empty()) {
+        llvm::RecursivelyDeleteTriviallyDeadInstructions(address.Instruction);
+      }
+    }
+    for (const AlignedStackFrameAddressValue &address :
+         alignedIntegerAddresses) {
+      if (address.Instruction->getParent() != nullptr &&
+          address.Instruction->use_empty()) {
+        llvm::RecursivelyDeleteTriviallyDeadInstructions(address.Instruction);
+      }
+    }
+    if (alignedRewritten == 0) {
+      if (alignedStorage->use_empty()) {
+        alignedStorage->eraseFromParent();
+      }
+    } else {
+      attachNativeFrameKeepAlive(function, *alignedStorage);
+      rewrittenTotal += alignedRewritten;
+    }
+  }
+
+  if (preExistingStorage != nullptr) {
+    for (const StackFrameAddressValue &candidate : sentinelAddresses) {
+      llvm::Instruction *instruction = candidate.Instruction;
+      if (instruction->getParent() == nullptr || instruction->use_empty()) {
+        continue;
+      }
+      uint64_t byteOffset =
+          static_cast<uint64_t>(candidate.Offset - existingFrame.FrameLow);
+      llvm::IRBuilder<> builder(instruction->getParent(),
+                                instruction->getIterator());
+      llvm::Type *indexType =
+          layout.getIndexType(preExistingStorage->getType());
+      llvm::Value *offsetValue =
+          llvm::ConstantInt::get(indexType, byteOffset);
+      auto *i8Ty = llvm::Type::getInt8Ty(function.getContext());
+      llvm::Value *sentinelPtr = builder.CreateGEP(
+          i8Ty, preExistingStorage, offsetValue,
+          "notdec_stack.native.sentinel.ptr");
+      llvm::Value *sentinelInt = builder.CreatePtrToInt(
+          sentinelPtr, instruction->getType(),
+          "notdec_stack.native.sentinel.int");
+      instruction->replaceAllUsesWith(sentinelInt);
+      ++rewrittenTotal;
+      if (instruction->getParent() != nullptr && instruction->use_empty()) {
+        llvm::RecursivelyDeleteTriviallyDeadInstructions(instruction);
+      }
+    }
+  }
+
+  if (rewrittenTotal == 0) {
     return false;
   }
-  attachNativeFrameKeepAlive(function, *storage);
-  summary.AccessesRewritten += rewritten;
+  summary.AccessesRewritten += rewrittenTotal;
   return true;
 }
 
@@ -716,7 +1442,7 @@ bool stackAllocaPointer(llvm::Value *value) {
   auto *alloca = llvm::dyn_cast<llvm::AllocaInst>(value);
   if (alloca != nullptr) {
     return alloca->hasName() &&
-           alloca->getName().starts_with("notdec_stack.native");
+           isNativeStackAllocaName(alloca->getName());
   }
   auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(value);
   return gep != nullptr && stackAllocaPointer(gep->getPointerOperand());
@@ -726,7 +1452,7 @@ llvm::AllocaInst *stackAllocaBase(llvm::Value *value) {
   value = value->stripPointerCasts();
   if (auto *alloca = llvm::dyn_cast<llvm::AllocaInst>(value)) {
     if (alloca->hasName() &&
-        alloca->getName().starts_with("notdec_stack.native")) {
+        isNativeStackAllocaName(alloca->getName())) {
       return alloca;
     }
     return nullptr;
@@ -915,7 +1641,7 @@ void cleanupStackAllocaAccesses(llvm::Function &function,
     for (llvm::Instruction &inst : llvm::instructions(function)) {
       if (auto *alloca = llvm::dyn_cast<llvm::AllocaInst>(&inst)) {
         if (alloca->hasName() &&
-            alloca->getName().starts_with("notdec_stack.native")) {
+            isNativeStackAllocaName(alloca->getName())) {
           stackAllocas.push_back(alloca);
         }
         continue;

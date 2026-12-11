@@ -421,7 +421,8 @@ bool stackAllocaPointer(llvm::Value *value, std::set<llvm::Value *> &seen) {
   auto *alloca = llvm::dyn_cast<llvm::AllocaInst>(value);
   if (alloca != nullptr) {
     return alloca->hasName() &&
-           alloca->getName().starts_with("notdec_stack.native");
+           (alloca->getName().starts_with("notdec_stack.native") ||
+            alloca->getName().starts_with("notdec_stack.aligned"));
   }
   if (auto *gep = llvm::dyn_cast<llvm::GEPOperator>(value)) {
     return stackAllocaPointer(gep->getPointerOperand(), seen);
@@ -2071,7 +2072,8 @@ nativeFrameConstantOffset(llvm::Value *value,
   }
   auto *alloca = llvm::dyn_cast<llvm::AllocaInst>(value);
   if (alloca == nullptr || !alloca->hasName() ||
-      !alloca->getName().starts_with("notdec_stack.native")) {
+      !(alloca->getName().starts_with("notdec_stack.native") ||
+        alloca->getName().starts_with("notdec_stack.aligned"))) {
     return std::nullopt;
   }
   return std::make_pair(alloca, offset);

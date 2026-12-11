@@ -4171,6 +4171,430 @@ bool testStackAddressAnalysisLeaveRestoresSecondPrologue() {
                         "module failed verifier after stack address leave test");
 }
 
+bool testDynamicAlignedStackFrameIsLocalized() {
+  llvm::LLVMContext context;
+  llvm::Module module("summary-ssa-dynamic-aligned-stack", context);
+  attachTestAbi(module);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *rbp = createRegisterGlobal(module, "RBP");
+  auto *sink = new llvm::GlobalVariable(
+      module, llvm::Type::getInt64Ty(context), false,
+      llvm::GlobalValue::ExternalLinkage, nullptr, "aligned_stack_sink");
+
+  auto *type = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+  llvm::Function *function = llvm::Function::Create(
+      type, llvm::GlobalValue::ExternalLinkage, "dynamic_aligned_stack",
+      module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+
+  llvm::LoadInst *rspEntry =
+      loadRegister(builder, rsp, "RSP", "rsp.entry");
+  llvm::Value *frameBase = builder.CreateAdd(
+      rspEntry, llvm::ConstantInt::get(i64Type, -8, true), "rbp.frame.base");
+  storeRegister(builder, rbp, frameBase, "RBP");
+  // `and rsp, -32` on the pre-aligned stack pointer (entry -16).
+  llvm::Value *preAlign = builder.CreateAdd(
+      rspEntry, llvm::ConstantInt::get(i64Type, -16, true), "rsp.prealign");
+  llvm::Value *aligned = builder.CreateAnd(
+      preAlign, llvm::ConstantInt::get(i64Type, -32, true), "rsp.aligned");
+  // `sub rsp, 64` expressed directly from the aligned base.
+  llvm::Value *localAddress = builder.CreateAdd(
+      aligned, llvm::ConstantInt::get(i64Type, -64, true),
+      "aligned.local.addr");
+  llvm::Value *localPtr =
+      builder.CreateIntToPtr(localAddress, ptrType, "aligned.local.ptr");
+  builder.CreateStore(llvm::ConstantInt::get(i64Type, 42), localPtr);
+  builder.CreateStore(builder.CreateLoad(i64Type, localPtr, "aligned.local.load"),
+                      sink);
+  llvm::Value *leaAddress = builder.CreateAdd(
+      aligned, llvm::ConstantInt::get(i64Type, -56, true), "aligned.lea.addr");
+  llvm::Value *leaPtr =
+      builder.CreateIntToPtr(leaAddress, ptrType, "aligned.lea.ptr");
+  builder.CreateStore(llvm::ConstantInt::get(i64Type, 9), leaPtr);
+  builder.CreateStore(builder.CreateLoad(i64Type, leaPtr, "aligned.lea.load"),
+                      sink);
+  // Tail: `lea -8(rbp), rsp` and a load through the restored stack pointer.
+  llvm::LoadInst *rbpLoad =
+      loadRegister(builder, rbp, "RBP", "rbp.tail.load");
+  llvm::Value *tailAddress = builder.CreateAdd(
+      rbpLoad, llvm::ConstantInt::get(i64Type, -8, true), "rsp.tail.addr");
+  llvm::Value *tailPtr =
+      builder.CreateIntToPtr(tailAddress, ptrType, "rsp.tail.ptr");
+  builder.CreateStore(
+      builder.CreateLoad(i64Type, tailPtr, "rsp.tail.load.value"), sink);
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeStackFrameCleanupOptions options;
+  options.StackPointerRegister = "RSP";
+  options.Registers = {"RBP", "RSP"};
+  auto summary =
+      notdec::bin2llvm::runNativeStackFrameCleanup(module, options);
+
+  llvm::AllocaInst *alignedAlloca = nullptr;
+  for (llvm::Instruction &inst : llvm::instructions(function)) {
+    auto *alloca = llvm::dyn_cast<llvm::AllocaInst>(&inst);
+    if (alloca != nullptr && alloca->hasName() &&
+        alloca->getName().starts_with("notdec_stack.aligned")) {
+      alignedAlloca = alloca;
+    }
+  }
+  return expect(summary.AccessesRewritten >= 1,
+                "dynamic aligned stack accesses were not rewritten") &&
+         expect(alignedAlloca != nullptr,
+                "notdec_stack.aligned alloca was not created") &&
+         expect(alignedAlloca != nullptr &&
+                    alignedAlloca->getAlign() == llvm::Align(32),
+                "notdec_stack.aligned alloca does not have align 32") &&
+         expect(!hasRegisterLoad(*function, "RSP"),
+                "dynamic aligned stack kept a RSP register read") &&
+         expect(rsp->use_empty(),
+                "dynamic aligned stack left @RSP uses after cleanup") &&
+         verifyOk(module,
+                  "module failed verifier after dynamic aligned stack test");
+}
+
+bool testAlignedStackFrameCanaryIsRemoved() {
+  llvm::LLVMContext context;
+  llvm::Module module("summary-ssa-aligned-canary", context);
+  attachTestAbi(module);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *fsOffset =
+      createRegisterGlobal(module, "FS_OFFSET");
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  auto *failType = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+  llvm::Function *failFunction = llvm::Function::Create(
+      failType, llvm::GlobalValue::ExternalLinkage, "__stack_chk_fail", module);
+
+  llvm::Function *function = llvm::Function::Create(
+      failType, llvm::GlobalValue::ExternalLinkage, "aligned_stack_canary",
+      module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::BasicBlock *success =
+      llvm::BasicBlock::Create(context, "success", function);
+  llvm::BasicBlock *failBlock =
+      llvm::BasicBlock::Create(context, "fail", function);
+  llvm::IRBuilder<> builder(entry);
+
+  llvm::LoadInst *rspEntry =
+      loadRegister(builder, rsp, "RSP", "rsp.entry");
+  llvm::Value *preAlign = builder.CreateAdd(
+      rspEntry, llvm::ConstantInt::get(i64Type, -16, true), "rsp.prealign");
+  llvm::Value *aligned = builder.CreateAnd(
+      preAlign, llvm::ConstantInt::get(i64Type, -32, true), "rsp.aligned");
+  llvm::Value *canaryAddress = builder.CreateAdd(
+      aligned, llvm::ConstantInt::get(i64Type, -8, true), "canary.addr");
+  llvm::Value *canaryPtr =
+      builder.CreateIntToPtr(canaryAddress, ptrType, "canary.ptr");
+  llvm::LoadInst *fsBase =
+      loadRegister(builder, fsOffset, "FS_OFFSET", "fs_base_save");
+  llvm::Value *fsAddress = builder.CreateAdd(
+      fsBase, llvm::ConstantInt::get(i64Type, 40), "tls_canary_save_addr");
+  llvm::Value *fsPtr =
+      builder.CreateIntToPtr(fsAddress, ptrType, "tls_canary_save_ptr");
+  llvm::LoadInst *canary =
+      builder.CreateLoad(i64Type, fsPtr, "tls_canary_save");
+  builder.CreateStore(canary, canaryPtr);
+  llvm::LoadInst *savedCanary =
+      builder.CreateLoad(i64Type, canaryPtr, "saved_canary");
+  llvm::LoadInst *fsBaseCheck =
+      loadRegister(builder, fsOffset, "FS_OFFSET", "fs_base");
+  llvm::Value *fsCheckAddress = builder.CreateAdd(
+      fsBaseCheck, llvm::ConstantInt::get(i64Type, 40), "tls_canary_addr");
+  llvm::Value *fsCheckPtr =
+      builder.CreateIntToPtr(fsCheckAddress, ptrType, "tls_canary_ptr");
+  llvm::LoadInst *tlsCanary =
+      builder.CreateLoad(i64Type, fsCheckPtr, "tls_canary");
+  llvm::Value *same = builder.CreateICmpEQ(savedCanary, tlsCanary, "canary_same");
+  builder.CreateCondBr(same, success, failBlock);
+  builder.SetInsertPoint(success);
+  builder.CreateRetVoid();
+  builder.SetInsertPoint(failBlock);
+  builder.CreateCall(failType, failFunction, {});
+  builder.CreateUnreachable();
+
+  notdec::bin2llvm::runNativeStackFrameRewrite(module);
+  bool hadAlignedAlloca = hasNamedAlloca(*function, "notdec_stack.aligned");
+  auto summary = notdec::bin2llvm::runNativeStackCanaryCleanup(module);
+  return expect(hadAlignedAlloca,
+                "aligned canary slot was not localized to notdec_stack.aligned") &&
+         expect(summary.CanaryChecksRemoved == 1,
+                "aligned stack canary check was not removed") &&
+         expect(!hasCallTo(*function, "__stack_chk_fail"),
+                "aligned stack canary fail call was kept") &&
+         expect(!hasRegisterLoad(*function, "FS_OFFSET"),
+                "aligned stack canary kept the FS_OFFSET load") &&
+         verifyOk(module,
+                  "module failed verifier after aligned canary test");
+}
+
+bool testDynamicAlignedStackSkippedWhenEntryBelowPreAlign() {
+  llvm::LLVMContext context;
+  llvm::Module module("summary-ssa-aligned-entry-below", context);
+  attachTestAbi(module);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  auto *sink = new llvm::GlobalVariable(
+      module, llvm::Type::getInt64Ty(context), false,
+      llvm::GlobalValue::ExternalLinkage, nullptr, "aligned_entry_below_sink");
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  auto *type = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+  llvm::Function *function = llvm::Function::Create(
+      type, llvm::GlobalValue::ExternalLinkage, "aligned_entry_below", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+
+  llvm::LoadInst *rspEntry =
+      loadRegister(builder, rsp, "RSP", "rsp.entry");
+  llvm::Value *preAlign = builder.CreateAdd(
+      rspEntry, llvm::ConstantInt::get(i64Type, -16, true), "rsp.prealign");
+  llvm::Value *aligned = builder.CreateAnd(
+      preAlign, llvm::ConstantInt::get(i64Type, -32, true), "rsp.aligned");
+  llvm::Value *entryAddress = builder.CreateAdd(
+      rspEntry, llvm::ConstantInt::get(i64Type, -32, true), "entry.addr");
+  llvm::Value *entryPtr =
+      builder.CreateIntToPtr(entryAddress, ptrType, "entry.ptr");
+  builder.CreateStore(llvm::ConstantInt::get(i64Type, 7), entryPtr);
+  builder.CreateStore(
+      builder.CreateLoad(i64Type, entryPtr, "entry.load"), sink);
+  llvm::Value *alignedAddress = builder.CreateAdd(
+      aligned, llvm::ConstantInt::get(i64Type, -64, true), "aligned.addr");
+  auto *alignedPtr = llvm::cast<llvm::IntToPtrInst>(
+      builder.CreateIntToPtr(alignedAddress, ptrType, "aligned.ptr"));
+  builder.CreateStore(llvm::ConstantInt::get(i64Type, 42), alignedPtr);
+  builder.CreateStore(
+      builder.CreateLoad(i64Type, alignedPtr, "aligned.load"), sink);
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::runNativeStackFrameRewrite(module);
+  return expect(hasNamedAlloca(*function, "notdec_stack.native"),
+                "entry stack accesses were not localized in aligned-negative test") &&
+         expect(!hasNamedAlloca(*function, "notdec_stack.aligned"),
+                "aligned frame was created despite entry access below preAlign") &&
+         expect(alignedPtr->getParent() != nullptr &&
+                    llvm::isa<llvm::IntToPtrInst>(alignedPtr),
+                "aligned access was rewritten despite overlapping entry frame") &&
+         verifyOk(module,
+                  "module failed verifier after aligned entry-below test");
+}
+
+bool testDynamicAlignedStackSkippedOnNonNegativeAccess() {
+  llvm::LLVMContext context;
+  llvm::Module module("summary-ssa-aligned-nonnegative", context);
+  attachTestAbi(module);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  auto *sink = new llvm::GlobalVariable(
+      module, llvm::Type::getInt64Ty(context), false,
+      llvm::GlobalValue::ExternalLinkage, nullptr,
+      "aligned_nonnegative_sink");
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  auto *type = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+  llvm::Function *function = llvm::Function::Create(
+      type, llvm::GlobalValue::ExternalLinkage, "aligned_nonnegative", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+
+  llvm::LoadInst *rspEntry =
+      loadRegister(builder, rsp, "RSP", "rsp.entry");
+  llvm::Value *preAlign = builder.CreateAdd(
+      rspEntry, llvm::ConstantInt::get(i64Type, -16, true), "rsp.prealign");
+  llvm::Value *aligned = builder.CreateAnd(
+      preAlign, llvm::ConstantInt::get(i64Type, -32, true), "rsp.aligned");
+  llvm::Value *alignedAddress = builder.CreateAdd(
+      aligned, llvm::ConstantInt::get(i64Type, -64, true), "aligned.addr");
+  auto *alignedPtr = llvm::cast<llvm::IntToPtrInst>(
+      builder.CreateIntToPtr(alignedAddress, ptrType, "aligned.ptr"));
+  builder.CreateStore(llvm::ConstantInt::get(i64Type, 42), alignedPtr);
+  builder.CreateStore(
+      builder.CreateLoad(i64Type, alignedPtr, "aligned.load"), sink);
+  llvm::Value *badAddress = builder.CreateAdd(
+      aligned, llvm::ConstantInt::get(i64Type, 8, true), "aligned.bad.addr");
+  auto *badPtr = llvm::cast<llvm::IntToPtrInst>(
+      builder.CreateIntToPtr(badAddress, ptrType, "aligned.bad.ptr"));
+  builder.CreateStore(llvm::ConstantInt::get(i64Type, 9), badPtr);
+  builder.CreateStore(builder.CreateLoad(i64Type, badPtr, "aligned.bad.load"),
+                      sink);
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::runNativeStackFrameRewrite(module);
+  return expect(!hasNamedAlloca(*function, "notdec_stack.aligned"),
+                "aligned frame was created despite nonnegative aligned access") &&
+         expect(alignedPtr->getParent() != nullptr &&
+                    llvm::isa<llvm::IntToPtrInst>(alignedPtr),
+                "aligned access was rewritten despite nonnegative access") &&
+         expect(badPtr->getParent() != nullptr &&
+                    llvm::isa<llvm::IntToPtrInst>(badPtr),
+                "nonnegative aligned access was rewritten") &&
+         verifyOk(module,
+                  "module failed verifier after aligned nonnegative test");
+}
+
+bool testFrameTailSentinelIsRewrittenInCleanup() {
+  llvm::LLVMContext context;
+  llvm::Module module("summary-ssa-frame-tail-sentinel", context);
+  attachTestAbi(module);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  auto *sink = new llvm::GlobalVariable(
+      module, llvm::Type::getInt64Ty(context), false,
+      llvm::GlobalValue::ExternalLinkage, nullptr, "sentinel_sink");
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *type = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+  llvm::Function *function = llvm::Function::Create(
+      type, llvm::GlobalValue::ExternalLinkage, "frame_tail_sentinel", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::BasicBlock *loop =
+      llvm::BasicBlock::Create(context, "loop", function);
+  llvm::BasicBlock *success =
+      llvm::BasicBlock::Create(context, "success", function);
+  llvm::IRBuilder<> builder(entry);
+
+  auto *storage = builder.CreateAlloca(
+      llvm::ArrayType::get(llvm::Type::getInt8Ty(context), 64), nullptr,
+      "notdec_stack.native");
+  storage->setAlignment(llvm::Align(16));
+  llvm::Value *sentinelSlot = builder.CreateInBoundsGEP(
+      llvm::Type::getInt8Ty(context), storage,
+      llvm::ConstantInt::get(i64Type, 8), "sentinel.slot.ptr");
+  llvm::Value *baseSlot = builder.CreateInBoundsGEP(
+      llvm::Type::getInt8Ty(context), storage,
+      llvm::ConstantInt::get(i64Type, 16), "base.slot.ptr");
+  llvm::Value *basePtr = builder.CreateInBoundsGEP(
+      llvm::Type::getInt8Ty(context), storage,
+      llvm::ConstantInt::get(i64Type, 24), "base.ptr");
+  builder.CreateStore(builder.CreatePtrToInt(basePtr, i64Type, "base.int"),
+                      baseSlot);
+  llvm::LoadInst *baseLoaded =
+      builder.CreateLoad(i64Type, baseSlot, "base.loaded");
+  llvm::LoadInst *rspEntry =
+      loadRegister(builder, rsp, "RSP", "rsp.entry");
+  llvm::Value *sentinel = builder.CreateAdd(
+      rspEntry, llvm::ConstantInt::get(i64Type, 55, true), "sentinel.addr");
+  builder.CreateStore(sentinel, sentinelSlot);
+  builder.CreateBr(loop);
+
+  builder.SetInsertPoint(loop);
+  auto *current = builder.CreatePHI(i64Type, 2, "loop.cur");
+  llvm::LoadInst *sentinelLoad =
+      builder.CreateLoad(i64Type, sentinelSlot, "sentinel.loaded");
+  llvm::Value *done = builder.CreateICmpEQ(current, sentinelLoad, "sentinel.eq");
+  llvm::Value *diff =
+      builder.CreateSub(sentinelLoad, current, "sentinel.diff");
+  builder.CreateStore(diff, sink);
+  llvm::Value *next = builder.CreateAdd(
+      current, llvm::ConstantInt::get(i64Type, 128, true), "loop.next");
+  builder.CreateCondBr(done, success, loop);
+  builder.SetInsertPoint(success);
+  builder.CreateRetVoid();
+  current->addIncoming(baseLoaded, entry);
+  current->addIncoming(next, loop);
+
+  notdec::bin2llvm::NativeStackFrameCleanupOptions options;
+  options.StackPointerRegister = "RSP";
+  options.Registers = {"RSP"};
+  auto summary =
+      notdec::bin2llvm::runNativeStackFrameCleanup(module, options);
+
+  bool sentinelRewritten = false;
+  for (llvm::Instruction &inst : llvm::instructions(function)) {
+    auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst);
+    if (store == nullptr ||
+        store->getPointerOperand()->stripPointerCasts() != sentinelSlot) {
+      continue;
+    }
+    auto *value = llvm::dyn_cast<llvm::PtrToIntInst>(store->getValueOperand());
+    auto *gep = value == nullptr
+                    ? nullptr
+                    : llvm::dyn_cast<llvm::GetElementPtrInst>(
+                          value->getPointerOperand()->stripPointerCasts());
+    sentinelRewritten = gep != nullptr && !gep->isInBounds() &&
+                        gep->hasName() &&
+                        gep->getName().contains("sentinel.ptr");
+  }
+  return expect(summary.AccessesRewritten >= 1,
+                "frame-tail sentinel was not rewritten") &&
+         expect(sentinelRewritten,
+                "frame-tail sentinel was not rewritten to a non-inbounds GEP") &&
+         expect(!hasRegisterLoad(*function, "RSP"),
+                "frame-tail sentinel kept a RSP register read") &&
+         expect(rsp->use_empty(),
+                "frame-tail sentinel left @RSP uses after cleanup") &&
+         verifyOk(module,
+                  "module failed verifier after frame-tail sentinel test");
+}
+
+bool testFrameTailSentinelEscapeIsKept() {
+  llvm::LLVMContext context;
+  llvm::Module module("summary-ssa-frame-tail-sentinel-escape", context);
+  attachTestAbi(module);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  auto *sink = new llvm::GlobalVariable(
+      module, llvm::Type::getInt64Ty(context), false,
+      llvm::GlobalValue::ExternalLinkage, nullptr, "sentinel_escape_sink");
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  auto *calleeType = llvm::FunctionType::get(
+      llvm::Type::getVoidTy(context), {i64Type}, false);
+  llvm::Function *callee = llvm::Function::Create(
+      calleeType, llvm::GlobalValue::ExternalLinkage,
+      "sentinel_escape_callee", module);
+  auto *type = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+  llvm::Function *function = llvm::Function::Create(
+      type, llvm::GlobalValue::ExternalLinkage, "frame_tail_sentinel_escape",
+      module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+
+  auto *storage = builder.CreateAlloca(
+      llvm::ArrayType::get(llvm::Type::getInt8Ty(context), 64), nullptr,
+      "notdec_stack.native");
+  storage->setAlignment(llvm::Align(16));
+  llvm::LoadInst *rspEntry =
+      loadRegister(builder, rsp, "RSP", "rsp.entry");
+  llvm::Value *dereferenced = builder.CreateAdd(
+      rspEntry, llvm::ConstantInt::get(i64Type, 8, true), "sentinel.deref.addr");
+  auto *dereferencedPtr = llvm::cast<llvm::IntToPtrInst>(
+      builder.CreateIntToPtr(dereferenced, ptrType, "sentinel.deref.ptr"));
+  builder.CreateStore(llvm::ConstantInt::get(i64Type, 3), dereferencedPtr);
+  builder.CreateStore(
+      builder.CreateLoad(i64Type, dereferencedPtr, "sentinel.deref.load"),
+      sink);
+  llvm::Value *passed = builder.CreateAdd(
+      rspEntry, llvm::ConstantInt::get(i64Type, 8, true), "sentinel.call.addr");
+  auto *call = builder.CreateCall(calleeType, callee, {passed});
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeStackFrameCleanupOptions options;
+  options.StackPointerRegister = "RSP";
+  options.Registers = {"RSP"};
+  auto summary =
+      notdec::bin2llvm::runNativeStackFrameCleanup(module, options);
+  return expect(summary.AccessesRewritten == 0,
+                "escaped frame-tail sentinel was rewritten") &&
+         expect(!functionHasInstructionNameContaining(*function, "sentinel.ptr") &&
+                    !functionHasInstructionNameContaining(*function,
+                                                          "sentinel.int"),
+                "escaped frame-tail sentinel gained a frame GEP rewrite") &&
+         expect(hasRegisterLoad(*function, "RSP"),
+                "escaped frame-tail sentinel lost its RSP read") &&
+         expect(call->getArgOperand(0) == passed,
+                "frame-tail sentinel call argument was rewritten") &&
+         expect(llvm::isa<llvm::IntToPtrInst>(dereferencedPtr) &&
+                    dereferencedPtr->getParent() != nullptr,
+                "frame-tail sentinel dereference was rewritten") &&
+         verifyOk(module,
+                  "module failed verifier after sentinel escape test");
+}
+
 } // namespace
 
 int main() {
@@ -4242,5 +4666,11 @@ int main() {
   ok &= testStackCanaryTailCallExternalClobbersFlagsAndScratchRegister();
   ok &= testGccPrologueZeroedOrphanCanaryCleanedDespiteDynamicLocalArray();
   ok &= testStackAddressAnalysisLeaveRestoresSecondPrologue();
+  ok &= testDynamicAlignedStackFrameIsLocalized();
+  ok &= testAlignedStackFrameCanaryIsRemoved();
+  ok &= testDynamicAlignedStackSkippedWhenEntryBelowPreAlign();
+  ok &= testDynamicAlignedStackSkippedOnNonNegativeAccess();
+  ok &= testFrameTailSentinelIsRewrittenInCleanup();
+  ok &= testFrameTailSentinelEscapeIsKept();
   return ok ? 0 : 1;
 }
