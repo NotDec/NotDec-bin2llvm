@@ -3005,14 +3005,14 @@ bool testBuiltinLibcPrototypeTableGaps() {
   const auto *regfreePrototype = lookup("regfree");
   return expect(errorPrototype != nullptr && errorPrototype->FixedArgs == 3 &&
                     errorPrototype->VarArg && !errorPrototype->NoReturn &&
-                    errorPrototype->MaxReturnRegisters == 0,
+                    errorPrototype->MaxReturnRegisters == 1,
                 "builtin error prototype should be 3-fixed-arg vararg, "
                 "not noreturn, with no return registers") &&
          expect(errorAtLinePrototype != nullptr &&
                     errorAtLinePrototype->FixedArgs == 5 &&
                     errorAtLinePrototype->VarArg &&
                     !errorAtLinePrototype->NoReturn &&
-                    errorAtLinePrototype->MaxReturnRegisters == 0,
+                    errorAtLinePrototype->MaxReturnRegisters == 1,
                 "builtin error_at_line prototype should be 5-fixed-arg "
                 "vararg, not noreturn, with no return registers") &&
          expect(warnPrototype != nullptr && warnPrototype->FixedArgs == 1 &&

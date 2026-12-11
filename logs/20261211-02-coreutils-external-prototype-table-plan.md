@@ -166,3 +166,39 @@ ninja -C build native_register_core_test
 
 - `lib/abi/NativeExternalPrototype.cpp`：+37 条新原型（error/error_at_line、warn/warnx/err/errx 及 v* 变体、gettext 族、fnmatch、regcomp/regexec/regfree、iconv 族、openat/fstatat/unlinkat/renameat/readlinkat、getrandom、mbrtowc、wcwidth、rewind/clearerr/flockfile/funlockfile）；删除 1 处重复 `__assert_fail`。
 - `tests/native_register_core_test.cpp`：新增 `testBuiltinLibcPrototypeTableGaps()` 并在 `main()` 注册。
+
+---
+
+## 6. 合流后回归与收敛（2026-12-11 14:4x）
+
+### 6.1 回归现象
+
+D 单（`69f3944`）合流后做独立回归检查，发现 `O2/install`、`O2/mv` 由 **0** 变为 **9** 条 `RAX.clobber_read`（`O2/cp` 17→8）。IR 形态一致：
+
+```llvm
+%31 = call i64 @dcgettext(i64 0, i64 125844, i64 5)
+call void (i64, i64, i64, ...) @error(i64 0, i64 %RSI.arg.wide113, i64 %31, i64 %30)
+%RAX.clobber_read = call i24 @notdec.partial_read.i64.i24(ptr nonnull @RAX, i64 8)
+%RAX.clobber_read138 = call i8 @notdec.partial_read.i64.i8(ptr nonnull @RAX, i64 0)
+br label %common.ret
+```
+
+### 6.2 归因
+
+不是 D 的 LiveOut 判据，而是本单新增的 `{"error", {3, true, false, 0}}` / `{"error_at_line", {5, true, false, 0}}`：`error` 被登记为 `MaxReturnRegisters=0` 后，调用点不再有 RAX 返回槽，O2 代码路径在 `error` 之后读 RAX（epilogue 返回值/`common.ret`）就落成 honest 读。这与 §5.2 中 `free` 暴露的是同一类既有 epilogue/返回建模缺口；Os 路径没有触发，O2 触发。
+
+### 6.3 收敛
+
+在 epilogue 缺口修复前，`error`/`error_at_line` 暂时保留 `MaxReturnRegisters=1`（仍保留 `FixedArgs`/`VarArg` 与 `NoReturn=false`），避免把 O2 install/mv 从 0 打回 9；等 epilogue/返回建模单完成后再改回 0。单测同步断言 1。
+
+验收：`O2/install`、`O2/mv` 恢复 0；`O3/[`/`test` 保持 D 单后的 17；`O2/cp` 不高于 8。
+
+### 6.4 收敛验证（2026-12-11）
+
+- `error`/`error_at_line` 改为 `MaxReturnRegisters=1`，`FixedArgs`/`VarArg`/`NoReturn=false` 不变；单测断言同步为 1。
+- 重链工具后增量复跑：
+  - `O2/install`、`O2/mv`：各 **0**（回归消除）；
+  - `O2/cp`：**0**（此前 17→8，现归零）；
+  - `O3/[`、`O3/test`：各 **17**（D 单的 RSI 改善保持，剩 RCX=15 + 2 条 honest 读）；
+  - 5/5 `verify_ok=true`。
+- 结论：`error` 的 void 返回语义等 epilogue/返回建模缺口修复后再改回 0；当前以 `MaxReturnRegisters=1` 保守表示，不影响参数/变参形状。
