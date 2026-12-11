@@ -79,4 +79,20 @@
 
 ---
 
-## 3. 实施与验收记录（执行后追加）
+## 3. 实施与验收记录（2026-12-11）
+
+### 工单 1（已合流 `main` `66fcdf0`）
+- 扩展 `NativeCallsiteHint::StackArgBytes`（`callsites[].stack_arg_bytes`，8 字节对齐校验），透传 `CallsiteHints` / `ExternalPrototypes` 至 `stack-frame-rewrite` / `NativeStackPadSlot`，支持基于精确 `D`（显式 `stack_arg_bytes` 或 SysV `vararg_int_args`/`vararg_float_args` 推导）sound 消除变参调用点对齐补位 `push`；
+- 增强 `--register-read-audit` 输出，在 `reads > 0` 时追加 `semantic override hints:`（`variadic_callsite` / `indirect_callsite`），保持原有前几行格式 100% 兼容；
+- 单测复核：`native_stack_pad_slot_test`、`native_pipeline_config_test`、`native_register_read_provenance_test` 全部 PASS。
+
+### 工单 2（已合流 `main` `ad2ad67`）
+- 新增 `docs/skills/notdec-semantic-override/SKILL.md`（201 行）：完整覆盖工具与产物速查、根因溯源输出解读、`--semantic-hints` 完整 schema 与 `gcc13/Os/od` 实测样例、5 步迭代 SOP 与严禁访问 `debug-info/` 的红线纪律。
+
+### 工单 3（`/sn640/NotDec-bin2llvm-Bench`，端到端实测通过）
+- 新增 `scripts/run_agent_override.py`（集成 `dsh --profile headless` + 默认 `muse-ember-1.1-free` 模型 + 独立 lifter 重跑与 LLVM 22 verify）；
+- 新增 `scripts/update_progress.py` 并更新 `README.md` 与 `PROGRESS.md`（双值格子：`无 Agent 基线读数 / 结合 Agent + 语义覆盖后读数`，保留底部 `## bench2-large` 区块）；
+- 真实 `dsh` headless 端到端实测（基于 `20261211-wave7-gcc13-all107-6fee5c4`，零访问 `debug-info/`）：
+  - `gcc13/Os/od`：`10 → ✅ 0`（`verify_ok=True`，wall 77.6s）
+  - `gcc13/O2/env`：`6 → ✅ 0`（`verify_ok=True`，wall 181.0s）
+- `PROGRESS.md` 总览更新：`no-agent` `395/428` 0-read / `268` reads → `with-agent` `397/428` 0-read / `252` reads（已验证 2 个 Agent case）。
