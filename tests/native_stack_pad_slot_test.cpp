@@ -4203,6 +4203,115 @@ void testFp80DeadAfterVarargHintZeroRaxKept() {
                              /*expectElided=*/false);
 }
 
+// 跨块 fp80 构造：块 A 双 push %rdi 后菱形分支，分支块汇合到
+// 块 C 做 store i80 + call + 双 pop（pop 结果随后全宽覆写）。
+// badBranch 时分支块在汇合前读取 [rsp] 栈槽，必须保守拒绝。
+llvm::Function *buildFp80CrossBlockCaller(llvm::Module &module,
+                                          llvm::GlobalVariable *rsp,
+                                          llvm::GlobalVariable *rdi,
+                                          llvm::GlobalVariable *rdx,
+                                          llvm::GlobalVariable *r8,
+                                          llvm::GlobalVariable *r9,
+                                          bool badBranch) {
+  llvm::LLVMContext &context = module.getContext();
+  auto *type =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context),
+                              {llvm::Type::getInt1Ty(context)}, false);
+  llvm::Function *caller = llvm::Function::Create(
+      type, llvm::GlobalValue::InternalLinkage, "fp80_cross_caller", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::BasicBlock *branch =
+      llvm::BasicBlock::Create(context, "branch", caller);
+  llvm::BasicBlock *merge =
+      llvm::BasicBlock::Create(context, "merge", caller);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::PointerType *pointerType = llvm::PointerType::get(context, 0);
+
+  llvm::IRBuilder<> builder(entry);
+  pushRegister(builder, rsp, rdi);
+  pushRegister(builder, rsp, rdi);
+  builder.CreateCondBr(caller->getArg(0), branch, merge);
+
+  builder.SetInsertPoint(branch);
+  if (badBranch) {
+    llvm::Value *sp = builder.CreateLoad(i64, rsp);
+    llvm::Value *slot =
+        builder.CreateLoad(i64, builder.CreateIntToPtr(sp, pointerType));
+    builder.CreateStore(slot, rdx);
+  } else {
+    builder.CreateStore(builder.getInt64(42), rdx);
+  }
+  builder.CreateBr(merge);
+
+  builder.SetInsertPoint(merge);
+  llvm::Value *sp = builder.CreateLoad(i64, rsp);
+  auto *i80 = llvm::IntegerType::get(context, 80);
+  builder.CreateStore(llvm::ConstantInt::get(i80, 1),
+                      builder.CreateIntToPtr(sp, pointerType));
+  builder.CreateCall(module.getFunction("__snprintf_chk"));
+  popRegister(builder, rsp, r8);
+  popRegister(builder, rsp, r9);
+  partialWriteLow32(builder, r8, 0);
+  partialWrite32At(builder, r8, 0, 32);
+  builder.CreateStore(builder.getInt64(1), r9);
+  builder.CreateRetVoid();
+  return caller;
+}
+
+void checkFp80CrossBlockCase(bool badBranch, bool expectElided,
+                             const char *label) {
+  llvm::LLVMContext context;
+  llvm::Module module(badBranch ? "stack-pad-slot-fp80-cross-bad"
+                              : "stack-pad-slot-fp80-cross",
+                      context);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rdx = createRegisterGlobal(module, "RDX");
+  llvm::GlobalVariable *r8 = createRegisterGlobal(module, "R8");
+  llvm::GlobalVariable *r9 = createRegisterGlobal(module, "R9");
+  attachAbi(module);
+  (void)declareExternalVoid(module, "__snprintf_chk");
+  llvm::Function *caller = buildFp80CrossBlockCaller(
+      module, rsp, rdi, rdx, r8, r9, badBranch);
+
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        std::string(label) + ": module verifies before the pass");
+  size_t rspStoresBefore = countStoresTo(*caller, rsp);
+
+  notdec::bin2llvm::NativeStackPadSlotOptions options;
+  options.Rewrite = true;
+  (void)notdec::bin2llvm::runNativeFramePointerFold(module);
+  auto summary = notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
+  if (getenv("PAD_TEST_DEBUG") != nullptr) {
+    notdec::bin2llvm::printNativeStackPadSlotSummary(summary, llvm::errs());
+  }
+
+  check(summary.ClobberedPadPushesRewritten == (expectElided ? 2 : 0),
+        std::string(label) + ": fp80 cross-block double push rewrite count");
+  check(countLoadsOf(*caller, rdi) == (expectElided ? 0 : 2),
+        std::string(label) + ": fp80 cross-block push register reads");
+  check(countI80Stores(*caller) == 1,
+        std::string(label) + ": i80 store to the long double slot is kept");
+  check(countStoresTo(*caller, rsp) == rspStoresBefore,
+        std::string(label) + ": @RSP updates are preserved");
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        std::string(label) + ": module verifies after the pass");
+}
+
+// 正例：双 push 后菱形分支（分支块只写 @RDX），汇合块 store i80，
+// 两条 push 被跨块识别消除。
+void testFp80DoublePushCrossBlockDiamondElided() {
+  checkFp80CrossBlockCase(/*badBranch=*/false, /*expectElided=*/true,
+                          "fp80 cross-block diamond");
+}
+
+// 负例：分支块在 store i80 前读取该栈槽，必须保守拒绝，两条 push 保留。
+void testFp80DoublePushCrossBlockSlotReadKept() {
+  checkFp80CrossBlockCase(/*badBranch=*/true, /*expectElided=*/false,
+                          "fp80 cross-block slot-read");
+}
+
 } // namespace
 
 int main() {
@@ -4280,6 +4389,8 @@ int main() {
   testFp80DeadAfterVarargHintZeroElided();
   testFp80DeadAfterVarargHintOneKept();
   testFp80DeadAfterVarargHintZeroRaxKept();
+  testFp80DoublePushCrossBlockDiamondElided();
+  testFp80DoublePushCrossBlockSlotReadKept();
   if (Failures != 0) {
     std::cerr << Failures << " failure(s)\n";
     return 1;

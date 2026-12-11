@@ -4234,6 +4234,112 @@ bool testEntryStackDefinedR12SaveIsKept() {
                               /*mayBeDefined=*/true, /*expectSkipped=*/false);
 }
 
+// 配对 PHI 守卫用例：header 块同块 i1 条件 PHI 与 i64 值 PHI 配对，
+// 一条入边来自已定义常量 9，另一条来自 @RSI 入口读；store 只在
+// %cond == false 的出边后执行。nonConstantCond 时另一条条件入边为
+// 函数 i1 形参（非常量），不得剪枝。
+bool runPhiGuardCase(const char *moduleName, const char *functionName,
+                     bool nonConstantCond, uint64_t expectedMask) {
+  llvm::LLVMContext context;
+  llvm::Module module(moduleName, context);
+  attachTestAbi(module);
+  llvm::Type *i1 = llvm::Type::getInt1Ty(context);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::GlobalVariable *rsi = createRegisterGlobal(module, "RSI");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64, false, llvm::GlobalValue::ExternalLinkage, nullptr, "sink");
+  auto *functionType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {i1}, false);
+  llvm::Function *function = llvm::Function::Create(
+      functionType, llvm::GlobalValue::ExternalLinkage, functionName, module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::BasicBlock *predDefined =
+      llvm::BasicBlock::Create(context, "pred_defined", function);
+  llvm::BasicBlock *predEntry =
+      llvm::BasicBlock::Create(context, "pred_entry", function);
+  llvm::BasicBlock *header =
+      llvm::BasicBlock::Create(context, "header", function);
+  llvm::BasicBlock *storeBlock =
+      llvm::BasicBlock::Create(context, "store_bb", function);
+  llvm::BasicBlock *skipBlock =
+      llvm::BasicBlock::Create(context, "skip_bb", function);
+
+  llvm::IRBuilder<> entryBuilder(entry);
+  entryBuilder.CreateCondBr(function->getArg(0), predEntry, predDefined);
+
+  llvm::IRBuilder<> definedBuilder(predDefined);
+  definedBuilder.CreateBr(header);
+
+  llvm::IRBuilder<> entryReadBuilder(predEntry);
+  llvm::Value *entryRsi = notdec::bin2llvm::createNativeRegisterBoundary(
+      entryReadBuilder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry,
+      rsi, i64, 64, 0, nullptr, "RSI.entry");
+  entryReadBuilder.CreateBr(header);
+
+  llvm::IRBuilder<> headerBuilder(header);
+  llvm::PHINode *condPhi =
+      headerBuilder.CreatePHI(i1, 2, "cond");
+  llvm::PHINode *valuePhi =
+      headerBuilder.CreatePHI(i64, 2, "val");
+  condPhi->addIncoming(llvm::ConstantInt::getFalse(context), predDefined);
+  condPhi->addIncoming(nonConstantCond
+                           ? static_cast<llvm::Value *>(function->getArg(0))
+                           : static_cast<llvm::Value *>(
+                                 llvm::ConstantInt::getTrue(context)),
+                       predEntry);
+  valuePhi->addIncoming(llvm::ConstantInt::get(i64, 9), predDefined);
+  valuePhi->addIncoming(entryRsi, predEntry);
+  headerBuilder.CreateCondBr(condPhi, skipBlock, storeBlock);
+
+  llvm::IRBuilder<> storeBuilder(storeBlock);
+  storeBuilder.CreateStore(valuePhi, sink);
+  storeBuilder.CreateRetVoid();
+
+  llvm::IRBuilder<> skipBuilder(skipBlock);
+  skipBuilder.CreateRetVoid();
+
+  // 手工构造 post-SSA 形态（LocalSSA 的 CFG 化简会消除配对 PHI）：直接
+  // 声明 RSI 的 Phase 1 结构效应为入口全宽向上使用、无本地定义。
+  overrideRegisterSummaryMasks(*function, "RSI",
+                               llvm::APInt::getAllOnes(64),
+                               llvm::APInt::getAllOnes(64),
+                               llvm::APInt(64, 0));
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  const auto *facts = functionFacts(summary, functionName);
+  bool ok = expect(facts != nullptr, "phi-guard function facts missing");
+  const notdec::bin2llvm::NativeRegisterDemandRegisterFacts *rsiFacts =
+      facts != nullptr ? registerFacts(*facts, "RSI") : nullptr;
+  ok &= expect(rsiFacts != nullptr, "phi-guard RSI register facts missing");
+  ok &= expect(rsiFacts != nullptr &&
+                   maskEquals(rsiFacts->EntryDemanded, 64, expectedMask),
+               "phi-guard RSI EntryDemanded mismatch");
+  ok &= expect(rsiFacts != nullptr &&
+                   maskEquals(rsiFacts->EntryObserved, 64, expectedMask),
+               "phi-guard RSI EntryObserved mismatch");
+  return ok && verifyOk(module,
+                        "module failed verifier after phi-guard test");
+}
+
+// 正例：store 只观察已定义入边（常量 9），入口 RSI 入边被守卫剪枝，
+// RSI 的 EntryDemanded/EntryObserved 均为 0。
+bool testPhiGuardStoreOnlyObservesDefinedIncoming() {
+  return runPhiGuardCase("demand-phi-guard-positive", "phi_guard_pos",
+                         /*nonConstantCond=*/false, /*expectedMask=*/0);
+}
+
+// 负例：条件入边非常量，不得剪枝，入口 RSI 必须保守保留（全宽）。
+bool testPhiGuardNonConstantConditionKeepsEntryRsi() {
+  return runPhiGuardCase("demand-phi-guard-negative", "phi_guard_neg",
+                         /*nonConstantCond=*/true,
+                         /*expectedMask=*/~0ULL);
+}
+
 } // namespace
 
 int main() {
@@ -4293,5 +4399,7 @@ int main() {
   ok &= testEntryStackNegativeSlotEscapeKeepsR12Save();
   ok &= testEntryStackNonNegativeSlotKeepsR12Save();
   ok &= testEntryStackDefinedR12SaveIsKept();
+  ok &= testPhiGuardStoreOnlyObservesDefinedIncoming();
+  ok &= testPhiGuardNonConstantConditionKeepsEntryRsi();
   return ok ? 0 : 1;
 }

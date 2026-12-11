@@ -1808,6 +1808,123 @@ private:
     }
   }
 
+  // 配对 PHI 守卫剪枝：operand 为 PHI 且 user 只在同块 i1 条件 PHI 的某条
+  // 已知真假出边支配下可达时，只观察与该出边不矛盾的入边值；不可达入边
+  // （如循环头另一入边的入口寄存器值）不得仅因 PHI 合并而被拉活。剪枝
+  // 未命中时退回 enqueue 的保守语义；剪掉至少一条入边时直接返回，即使
+  // 剩余入边为零也不得污染 phi 本身。
+  void enqueueAtUser(llvm::Instruction &user, llvm::Value *operand,
+                     const llvm::APInt &bits) {
+    if (operand != nullptr) {
+      if (auto *phi = llvm::dyn_cast<llvm::PHINode>(operand)) {
+        llvm::BasicBlock *block = phi->getParent();
+        if (block != nullptr && phi->getNumIncomingValues() >= 2 &&
+            user.getParent() != nullptr && user.getFunction() != nullptr) {
+          llvm::DominatorTree &tree = dominatorTree(*user.getFunction());
+          for (llvm::PHINode &condPhi : block->phis()) {
+            if (&condPhi == phi || !condPhi.getType()->isIntegerTy(1) ||
+                condPhi.getNumIncomingValues() !=
+                    phi->getNumIncomingValues()) {
+              continue;
+            }
+            bool indexCorresponds = true;
+            for (unsigned i = 0; i < phi->getNumIncomingValues(); ++i) {
+              if (condPhi.getIncomingBlock(i) != phi->getIncomingBlock(i)) {
+                indexCorresponds = false;
+                break;
+              }
+            }
+            if (!indexCorresponds) {
+              bool phiBlocksUnique = true;
+              for (unsigned i = 0; i < phi->getNumIncomingValues() &&
+                                    phiBlocksUnique;
+                   ++i) {
+                for (unsigned j = i + 1; j < phi->getNumIncomingValues();
+                     ++j) {
+                  if (phi->getIncomingBlock(i) ==
+                      phi->getIncomingBlock(j)) {
+                    phiBlocksUnique = false;
+                    break;
+                  }
+                }
+              }
+              if (!phiBlocksUnique) {
+                continue;
+              }
+              bool allPredsPresent = true;
+              for (unsigned i = 0; i < phi->getNumIncomingValues(); ++i) {
+                bool present = false;
+                for (unsigned j = 0; j < condPhi.getNumIncomingValues();
+                     ++j) {
+                  if (condPhi.getIncomingBlock(j) ==
+                      phi->getIncomingBlock(i)) {
+                    present = true;
+                    break;
+                  }
+                }
+                if (!present) {
+                  allPredsPresent = false;
+                  break;
+                }
+              }
+              if (!allPredsPresent) {
+                continue;
+              }
+            }
+            for (llvm::User *condUser : condPhi.users()) {
+              auto *condBr = llvm::dyn_cast<llvm::BranchInst>(condUser);
+              if (condBr == nullptr || !condBr->isConditional() ||
+                  condBr->getCondition() != &condPhi) {
+                continue;
+              }
+              if (condBr->getSuccessor(0) == condBr->getSuccessor(1)) {
+                continue;
+              }
+              llvm::BasicBlock *brBlock = condBr->getParent();
+              if (brBlock == nullptr || !tree.isReachableFromEntry(brBlock) ||
+                  user.getParent() == brBlock) {
+                continue;
+              }
+              for (unsigned succIdx = 0; succIdx < 2; ++succIdx) {
+                bool expected = succIdx == 0;
+                llvm::BasicBlock *target = condBr->getSuccessor(succIdx);
+                if (target == block ||
+                    !tree.dominates(llvm::BasicBlockEdge(brBlock, target),
+                                    user.getParent())) {
+                  continue;
+                }
+                llvm::SmallVector<llvm::Value *, 4> kept;
+                bool pruned = false;
+                for (unsigned i = 0; i < phi->getNumIncomingValues(); ++i) {
+                  llvm::Value *condVal =
+                      indexCorresponds
+                          ? condPhi.getIncomingValue(i)
+                          : condPhi.getIncomingValueForBlock(
+                                phi->getIncomingBlock(i));
+                  if (auto *constant =
+                          llvm::dyn_cast<llvm::ConstantInt>(condVal)) {
+                    if ((constant->getZExtValue() != 0) != expected) {
+                      pruned = true;
+                      continue;
+                    }
+                  }
+                  kept.push_back(phi->getIncomingValue(i));
+                }
+                if (pruned) {
+                  for (llvm::Value *incoming : kept) {
+                    enqueue(incoming, bits);
+                  }
+                  return;
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    enqueue(operand, bits);
+  }
+
   llvm::APInt demandOf(llvm::Value *value) const {
     auto it = Demand.find(value);
     return it == Demand.end() ? llvm::APInt() : it->second;
@@ -1990,19 +2107,21 @@ private:
       for (llvm::Instruction &inst : llvm::instructions(function)) {
         if (auto *ret = llvm::dyn_cast<llvm::ReturnInst>(&inst)) {
           if (ret->getReturnValue() != nullptr) {
-            enqueue(ret->getReturnValue(), fullMaskFor(ret->getReturnValue()));
+            enqueueAtUser(*ret, ret->getReturnValue(),
+                          fullMaskFor(ret->getReturnValue()));
           }
           continue;
         }
         if (auto *branch = llvm::dyn_cast<llvm::BranchInst>(&inst)) {
           if (branch->isConditional()) {
-            enqueue(branch->getCondition(), fullMaskFor(branch->getCondition()));
+            enqueueAtUser(*branch, branch->getCondition(),
+                          fullMaskFor(branch->getCondition()));
           }
           continue;
         }
         if (auto *switchInst = llvm::dyn_cast<llvm::SwitchInst>(&inst)) {
           llvm::Value *condition = switchInst->getCondition();
-          enqueue(condition, fullMaskFor(condition));
+          enqueueAtUser(*switchInst, condition, fullMaskFor(condition));
           continue;
         }
         if (auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
@@ -2022,7 +2141,8 @@ private:
             continue;
           }
           initializeAddressChain(store->getPointerOperand());
-          enqueue(store->getValueOperand(), fullMaskFor(store->getValueOperand()));
+          enqueueAtUser(*store, store->getValueOperand(),
+                        fullMaskFor(store->getValueOperand()));
           continue;
         }
         if (auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst)) {
@@ -2201,7 +2321,7 @@ private:
         }
         initializeOutgoingStackArguments(*call);
         for (llvm::Value *arg : call->args()) {
-          enqueue(arg, fullMaskFor(arg));
+          enqueueAtUser(*call, arg, fullMaskFor(arg));
         }
         // 间接调用的目标操作数同样是调用点必须观察的值：目标来自入口寄存器
         // 时，它必须进入该寄存器的入口活跃性并成为函数指针形参。

@@ -3869,10 +3869,84 @@ private:
                candidate == ProloguePadPush ||
                isPendingClobberedStore(candidate);
       };
-      auto operandEscapes = [&](llvm::Instruction &inst) -> bool {
+      // fp80 双 push 接受校验（同块与跨块路径共用）：对每个 fp80 store
+      // 构造相对 d0 的 shifted deltas 并累加 verified，任一失败整体拒绝；
+      // 全部通过才把两条 push 加入 PendingClobberedPushes 并维护擦除表。
+      auto tryAcceptFp80 =
+          [&](llvm::StoreInst *high, llvm::StoreInst *low,
+              const std::vector<std::pair<llvm::StoreInst *, ValueDeltaMap>>
+                  &fpEntries) -> bool {
+        bool accepted = high != nullptr && low != nullptr && high != low &&
+                        !isAlreadyTaken(high) && !isAlreadyTaken(low);
+        if (accepted) {
+          // 两条 push 的值若是 volatile/atomic/SP 寄存器 load，删除
+          // store 会丢掉 volatile 读副作用或误判 SP 值，整体拒绝。
+          for (llvm::StoreInst *taken : {high, low}) {
+            if (auto *pushLoad = llvm::dyn_cast<llvm::LoadInst>(
+                    taken->getValueOperand())) {
+              if (pushLoad->isVolatile() || pushLoad->isAtomic() ||
+                  registerNameOf(pushLoad->getPointerOperand()) == SPName) {
+                accepted = false;
+                break;
+              }
+            }
+          }
+        }
+        llvm::SmallPtrSet<llvm::LoadInst *, 16> verified;
+        if (accepted) {
+          for (const auto &entry : fpEntries) {
+            ValueDeltaMap shifted;
+            for (const auto &deltaEntry : entry.second) {
+              shifted[deltaEntry.first] = deltaEntry.second - d0;
+            }
+            ForwardLayoutOptions options;
+            options.InitialDelta = -16;
+            options.PadLow = -16;
+            options.PadHigh = 0;
+            options.IsFp80Pair = true;
+            if (!validateForwardLayout(*entry.first, shifted, verified,
+                                       options)) {
+              accepted = false;
+              break;
+            }
+          }
+        }
+        if (accepted &&
+            (!slotHasOnlyVerifiedReaders(*high, verified) ||
+             !slotHasOnlyVerifiedReaders(*low, verified))) {
+          accepted = false;
+        }
+        if (!accepted) {
+          return false;
+        }
+        PendingClobberedPushes.push_back(high);
+        PendingClobberedPushes.push_back(low);
+        Summary.ClobberedPadPushesFound += 2;
+        for (llvm::StoreInst *taken : {high, low}) {
+          if (auto *pushLoad = llvm::dyn_cast<llvm::LoadInst>(
+                  taken->getValueOperand())) {
+            bool onlyPushStores = true;
+            for (llvm::User *user : pushLoad->users()) {
+              if (user != high && user != low) {
+                onlyPushStores = false;
+                break;
+              }
+            }
+            if (onlyPushStores) {
+              Fp80ErasedPushLoads.insert(pushLoad);
+            }
+          }
+        }
+        if (TraceFunction == F.getName()) {
+          llvm::errs() << "FP80_PAD fn=" << F.getName() << "\n";
+        }
+        return true;
+      };
+      auto operandEscapesWith = [&](llvm::Instruction &inst,
+                                    const ValueDeltaMap &map) -> bool {
         for (unsigned index = 0; index < inst.getNumOperands(); ++index) {
           std::optional<int64_t> delta =
-              deltaOf(deltas, inst.getOperand(index));
+              deltaOf(map, inst.getOperand(index));
           if (!delta || *delta >= d0) {
             continue;
           }
@@ -3898,6 +3972,9 @@ private:
           return true;
         }
         return false;
+      };
+      auto operandEscapes = [&](llvm::Instruction &inst) -> bool {
+        return operandEscapesWith(inst, deltas);
       };
       for (llvm::Instruction &inst : block) {
         if (auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst)) {
@@ -3967,65 +4044,10 @@ private:
               (valueType->isIntegerTy(80) || valueType->isX86_FP80Ty()) &&
               ptrDelta && *ptrDelta == d0 - 16;
           if (state == Fp80State::ExpectFp && isFpStoreShape) {
-            llvm::StoreInst *high = pendingHigh;
-            llvm::StoreInst *low = pendingLow;
-            bool accepted = high != nullptr && low != nullptr &&
-                            high != low && !isAlreadyTaken(high) &&
-                            !isAlreadyTaken(low);
-            if (accepted) {
-              // 两条 push 的值若是 volatile/atomic/SP 寄存器 load，删除
-              // store 会丢掉 volatile 读副作用或误判 SP 值，整体拒绝。
-              for (llvm::StoreInst *taken : {high, low}) {
-                if (auto *pushLoad = llvm::dyn_cast<llvm::LoadInst>(
-                        taken->getValueOperand())) {
-                  if (pushLoad->isVolatile() || pushLoad->isAtomic() ||
-                      registerNameOf(pushLoad->getPointerOperand()) ==
-                          SPName) {
-                    accepted = false;
-                    break;
-                  }
-                }
-              }
-            }
-            if (accepted) {
-              ValueDeltaMap shifted;
-              for (const auto &entry : deltas) {
-                shifted[entry.first] = entry.second - d0;
-              }
-              llvm::SmallPtrSet<llvm::LoadInst *, 8> verified;
-              ForwardLayoutOptions options;
-              options.InitialDelta = -16;
-              options.PadLow = -16;
-              options.PadHigh = 0;
-              options.IsFp80Pair = true;
-              accepted =
-                  validateForwardLayout(*store, shifted, verified, options) &&
-                  slotHasOnlyVerifiedReaders(*high, verified) &&
-                  slotHasOnlyVerifiedReaders(*low, verified);
-            }
-            if (accepted) {
-              PendingClobberedPushes.push_back(high);
-              PendingClobberedPushes.push_back(low);
-              Summary.ClobberedPadPushesFound += 2;
-              for (llvm::StoreInst *taken : {high, low}) {
-                if (auto *pushLoad = llvm::dyn_cast<llvm::LoadInst>(
-                        taken->getValueOperand())) {
-                  bool onlyPushStores = true;
-                  for (llvm::User *user : pushLoad->users()) {
-                    if (user != high && user != low) {
-                      onlyPushStores = false;
-                      break;
-                    }
-                  }
-                  if (onlyPushStores) {
-                    Fp80ErasedPushLoads.insert(pushLoad);
-                  }
-                }
-              }
-              if (TraceFunction == F.getName()) {
-                llvm::errs() << "FP80_PAD fn=" << F.getName() << "\n";
-              }
-            }
+            std::vector<std::pair<llvm::StoreInst *, ValueDeltaMap>>
+                fpEntries;
+            fpEntries.emplace_back(store, deltas);
+            (void)tryAcceptFp80(pendingHigh, pendingLow, fpEntries);
             resetState();
             continue;
           }
@@ -4075,6 +4097,143 @@ private:
         }
         if (state != Fp80State::None && operandEscapes(inst)) {
           resetState();
+        }
+      }
+      // 跨块 fp80：双 push 后块尾仍 ExpectFp 时，有界前向遍历全部后继
+      // 路径；每条路径都必须以 d0-16 的 i80 store 终止（中途读槽、改
+      // SP、非 helper 调用、无后继或回边均整体拒绝）。
+      if (state == Fp80State::ExpectFp && pendingHigh != nullptr &&
+          pendingLow != nullptr && currentDelta &&
+          *currentDelta == d0 - 16) {
+        constexpr size_t MaxForwardBlocks = 8;
+        llvm::SmallPtrSet<llvm::BasicBlock *, 16> active;
+        llvm::SmallPtrSet<llvm::BasicBlock *, 16> done;
+        active.insert(&block);
+        size_t visitedBlocks = 1;
+        std::vector<std::pair<llvm::StoreInst *, ValueDeltaMap>> fpStores;
+        llvm::SmallPtrSet<llvm::StoreInst *, 8> seenFpStores;
+        std::function<bool(llvm::BasicBlock *, const ValueDeltaMap &)>
+            visitSucc = [&](llvm::BasicBlock *succ,
+                            const ValueDeltaMap &incomingDeltas) -> bool {
+          if (succ == nullptr || active.count(succ) != 0) {
+            return false;
+          }
+          if (done.count(succ) != 0 && succ->phis().empty()) {
+            return true;
+          }
+          if (++visitedBlocks > MaxForwardBlocks) {
+            return false;
+          }
+          active.insert(succ);
+          ValueDeltaMap succDeltas = incomingDeltas;
+          bool foundFpStore = false;
+          bool failed = false;
+          for (llvm::Instruction &inst : *succ) {
+            if (auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst)) {
+              if (isStackPointerValue(load->getPointerOperand()) &&
+                  load->getType()->isIntegerTy(64)) {
+                succDeltas[load] = d0 - 16;
+                continue;
+              }
+              std::optional<int64_t> offset =
+                  pointerDelta(succDeltas, load->getPointerOperand());
+              if ((offset && overlapsRange(*offset,
+                                           storeSizeOf(load->getType()),
+                                           d0 - 16, d0)) ||
+                  operandEscapesWith(inst, succDeltas)) {
+                failed = true;
+                break;
+              }
+              continue;
+            }
+            if (auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+              if (isStackPointerValue(store->getPointerOperand())) {
+                failed = true;
+                break;
+              }
+              llvm::Type *valueType = store->getValueOperand()->getType();
+              uint64_t valueSize = storeSizeOf(valueType);
+              auto *intPtr = llvm::dyn_cast<llvm::IntToPtrInst>(
+                  store->getPointerOperand());
+              std::optional<int64_t> ptrDelta;
+              if (intPtr != nullptr) {
+                ptrDelta = deltaOf(succDeltas, intPtr->getOperand(0));
+              }
+              bool isFpStoreShape =
+                  !store->isVolatile() && !store->isAtomic() &&
+                  valueSize == 10 &&
+                  (valueType->isIntegerTy(80) ||
+                   valueType->isX86_FP80Ty()) &&
+                  ptrDelta && *ptrDelta == d0 - 16;
+              if (isFpStoreShape) {
+                if (seenFpStores.insert(store).second) {
+                  fpStores.emplace_back(store, succDeltas);
+                }
+                foundFpStore = true;
+                break;
+              }
+              if ((ptrDelta && overlapsRange(*ptrDelta, valueSize,
+                                             d0 - 16, d0)) ||
+                  operandEscapesWith(inst, succDeltas)) {
+                failed = true;
+                break;
+              }
+              continue;
+            }
+            if (auto *call = llvm::dyn_cast<llvm::CallBase>(&inst)) {
+              if (!isLifterHelper(*call)) {
+                failed = true;
+                break;
+              }
+              continue;
+            }
+            if (std::optional<int64_t> next =
+                    constantAddSubDelta(succDeltas, inst)) {
+              succDeltas[&inst] = *next;
+              continue;
+            }
+            if (operandEscapesWith(inst, succDeltas)) {
+              failed = true;
+              break;
+            }
+          }
+          if (failed) {
+            active.erase(succ);
+            return false;
+          }
+          if (foundFpStore) {
+            active.erase(succ);
+            done.insert(succ);
+            return true;
+          }
+          llvm::SmallVector<llvm::BasicBlock *, 4> nextBlocks(
+              llvm::successors(succ).begin(), llvm::successors(succ).end());
+          if (nextBlocks.empty()) {
+            active.erase(succ);
+            return false;
+          }
+          for (llvm::BasicBlock *nextBlock : nextBlocks) {
+            if (!visitSucc(nextBlock, succDeltas)) {
+              active.erase(succ);
+              return false;
+            }
+          }
+          active.erase(succ);
+          done.insert(succ);
+          return true;
+        };
+        bool allPathsOk = true;
+        llvm::SmallVector<llvm::BasicBlock *, 4> starts(
+            llvm::successors(&block).begin(),
+            llvm::successors(&block).end());
+        for (llvm::BasicBlock *succ : starts) {
+          if (!visitSucc(succ, deltas)) {
+            allPathsOk = false;
+            break;
+          }
+        }
+        if (allPathsOk && !fpStores.empty()) {
+          (void)tryAcceptFp80(pendingHigh, pendingLow, fpStores);
         }
       }
     }
