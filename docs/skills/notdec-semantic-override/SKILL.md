@@ -62,19 +62,38 @@ $TOOL <out.ll> --register-read-audit --register-read-trace 'FN:%VAL'  # 单条 w
 - `unobserved <FN> [<reason>] xN e.g. UNIT[off:width]`：按 (函数, 存活原因) 聚合的未观察读，
   给一个例子值。`dead` 多为可安全忽略的死读，不要强行用 hints 去"消灭"它。
 - **`semantic override hints:`（reads>0 且找到候选时才出现，优先处理）**：
-  按 `*.clobber_read` 所在 (函数, 基本块) 聚合（没有这类读时退化到全部残留读），
-  为每组找同块或后继最近的变参/未知外部调用（找不到再退到同函数首个候选），
-  sink 含 `indirect` 时一并列出最近间接调用点。两种行格式：
+  沿寄存器读的因果图（已建好的 provenance 图）追到能真正解释该读的调用点，而不是
+  盲目取同块/同函数最近的变参调用；链路中途只到 `control`/`address`/`abi_return`/
+  `no_direct_caller`/`dead`/`cycle` 等 sink 的读不再伪造 `variadic_callsite` hint。
+  sink 含 `indirect`、或读直接流向间接调用实参时一并列出该间接调用点。两种行格式：
 
   ```text
-    variadic_callsite caller=FUN_9563 block=bb_968b callee=__snprintf_chk occurrence=0 reads=4
-    indirect_callsite caller=<FN> block=<基本块名> occurrence=0 reads=N
+    variadic_callsite caller=FUN_9563 block=bb_968b callee=__snprintf_chk occurrence=0 reads=4 func_occurrence=0 causal=store_before_call
+    indirect_callsite caller=<FN> block=<基本块名> occurrence=0 reads=N func_occurrence=<k> causal=arg_flow
   ```
 
-  `caller`/`block`/`callee`/`occurrence` 可原样抄进 hints 的 `callsites[]`
-  （`occurrence` 是块内同身份调用的 0 起序号）；`reads` 是该候选关联的读数（聚合后可能重复计同一读）。
+  - `caller`/`block`/`callee`/`occurrence` 可原样抄进 hints 的 `callsites[]`
+    （`occurrence` 是**块内**同身份调用的 0 起序号）；`reads` 是该候选关联的读数（聚合后可能重复计同一读）。
+  - `func_occurrence=<k>`：该调用在 `caller` **全函数**范围内的同身份调用 0 起序号。
+    跨 stage 时最终 IR 的 `block` 可能因基本块合并/重命名而与起点快照不一致，此时用
+    `func_occurrence` 在起点快照中定位同一调用并核对真实 `block`（见 §4 的
+    `SNAPSHOT_BLOCK_DIFF` 与 `agent/evidence.md`），多调用点时不要靠猜。
+  - `causal=arg_flow|store_before_call`：因果类型。`arg_flow` 表示读的值直接流向该
+    变参/未知外部/内部变参/间接调用的实参终端；`store_before_call` 表示读到达该调用前
+    的栈 `store`（如 `push %rdx` 补位/真实栈实参的写栈）终端，再由所在块向前找到最近的
+    对应调用。两种都只是候选身份，仍须按 §4 三处证据核对 soundness 后才能写计数。
   **优先级原则：先解 `semantic override hints:` 与 `vararg consumers:` 指向的根因调用点**，
   再看其它 sink；通常修一处根因会让 `reads` 大幅下降。
+- **未匹配 hint 告警**：重跑时若某 hint 的身份（`caller`/`block`/`callee`/`occurrence`
+  在起点快照中）没有匹配到任何调用点，工具会向 stderr 输出一行明确告警（不再静默 no-op）：
+
+  ```text
+    warning: unmatched callsite semantic hint: caller=<...> callee=<...> block=<...> occurrence=<...>
+  ```
+
+  看到该告警即表示该 hint 本轮没有生效：不要靠读数变化猜它已生效，回到 §4 Step 2 用
+  快照的 `block`/`occurrence` 与 `func_occurrence` 复核身份后重写。`scripts/verify_agent_hints.py`
+  会统计该告警行数并在输出中报告 `unmatched_hints=<N>` 及具体行内容（见 §4 Step 4）。
 
 `--register-read-trace 'FN:%VAL'`（必须与 `--register-read-audit` 同传）对指定值打印：
 `kind=entry|range_entry|post_call|placeholder`、`unobserved=`、`survival=`，
@@ -120,7 +139,7 @@ $TOOL <out.ll> --register-read-audit --register-read-trace 'FN:%VAL'  # 单条 w
 SysV x86-64 推导式：`D = 8 × (max(0, 固定GP + vararg_int_args − 6) + max(0, 固定XMM + vararg_float_args − 8))`；
 推导不出来时工具保守地不做任何删除（等于没写），所以**能数清时直接写精确的 `stack_arg_bytes`**。
 
-### 真实样例：`gcc13/Os/od` 的 `__snprintf_chk` 调用点
+### 真实样例：`gcc13/Os/od` 的 `__snprintf_chk` 调用点（教学示例 / known-answer sanity check，不计入盲测统计）
 
 audit 提示 `variadic_callsite caller=FUN_9563 block=bb_968b callee=__snprintf_chk occurrence=0 reads=4`
 （同 case 还有 `FUN_975d`/`bb_9867`，关联 `reads=6`；合计 `reads=10`、`sinks: store=10`、`units: RDX=10`）。
@@ -162,13 +181,27 @@ SNAP=/path/to/case/stages/000-instcombine-after.bc   # 按改动范围选起点�
 BIN=/path/to/stripped-binary                          # 被 lift 的 stripped 二进制
 ```
 
-- **Step 1 — 读 `audit.txt`**：先看首行 `reads`、`sinks:`、`units:`，
-  再看 `vararg consumers:` 与 **`semantic override hints:`**，锁定根因调用点（§2）。
+- **Step 1 — 读预生成证据包 / `audit.txt`**：Bench agent 流程由 `run_agent_override.py`
+  在启动 `dsh` 前自动预生成 `agent/evidence.md`，先读它（audit 摘要、trace witness、
+  快照 `block`/`func_occurrence` 核对、快照 IR 窗口、调用点前反汇编窗口、格式串候选与
+  `push_count`/`rsp_sub`/`al_xmm_count`/`candidate_D`，其中 `candidate_D` 仅为候选）。
+  证据不足时再手工查 `objdump`/快照，或手动重新生成（只读分析，不写 hints）：
+
+  ```bash
+  python3 scripts/agent_evidence.py --audit <agent/baseline_audit.txt> \
+      --baseline-ir <baseline-out.ll> --snapshot "$SNAP" --binary "$BIN" \
+      --tool "$TOOL" -o <agent/evidence.md>
+  ```
+
+  再看 `audit.txt` 首行 `reads`、`sinks:`、`units:` 以及 `vararg consumers:` 与
+  **`semantic override hints:`**，锁定根因调用点（§2，含 `func_occurrence=`/`causal=`）。
   需要时用 `--register-read-trace 'FN:%VAL'` 沿 witness 链确认 terminal sink。
 - **Step 2 — 定真实语义**：结合三处证据交叉核对——
   (a) `out.ll` 中该调用点的最终形态；
   (b) 起点快照 `000-instcombine-after.bc`（用 LLVM 22 `llvm-dis` 看 call 前的 store/push 布局，
-  并核对将要写进 hints 的 `block`/`occurrence` 在这个快照里确实如此）；
+  并核对将要写进 hints 的 `block`/`occurrence` 在这个快照里确实如此；audit 与快照块名不一致时
+  以 `func_occurrence` 定位的快照块为准，证据包中会显式标出
+  `SNAPSHOT_BLOCK_DIFF: audit=<...> snapshot=<...>`）；
   (c) **stripped 二进制**：`objdump -d "$BIN"` 找 `call <callee>@plt` 及其前置的寄存器赋值/push 顺序，
   `objdump -s -j .rodata "$BIN"` 或 `strings "$BIN"` 看格式串（栈上现拼的格式串则看写栈立即数）。
   数清每个格式转换的实参类别（GP 整型 / XMM 浮点 / 栈上第几个槽）与 `al`（XMM 变参个数），
@@ -180,6 +213,21 @@ BIN=/path/to/stripped-binary                          # 被 lift 的 stripped �
   （`caller`/`block`/`callee`/`occurrence`）原样抄 audit，在 Bench 场景下放在该 case 的 `agent/` 目录；
   先用工具校验语法，如 `python3 -m json.tool semantic-hints.json`。
 - **Step 4 — 重跑 + 验证**：
+
+  优先用一键验证器（依次完成 hints JSON 校验、从起点快照重跑、LLVM 22 verify +
+  `metrics.json` `verify.ok` 核对、新 IR audit、hinted caller 的 `store ` 计数对比），
+  并捕获未匹配告警：
+
+  ```bash
+  python3 scripts/verify_agent_hints.py --snapshot "$SNAP" \
+      --hints <agent/semantic-hints.json> --baseline-ir <baseline-out.ll> \
+      --agent-dir <agent/> --tool "$TOOL" \
+      --config configs/default-pipeline.json --start-stage stack-frame-rewrite
+  # 紧凑输出：reads=<old>-><new> verify=<OK|FAIL> unmatched_hints=<N> caller_store_deltas=<FN:old->new,...>
+  # unmatched_hints>0 或 verify=FAIL 时会打印具体告警/错误行，verify 失败时退出码非 0
+  ```
+
+  手工等价命令（验证器不可用时）：
 
   ```bash
   $TOOL "$SNAP" --start-stage stack-frame-rewrite --semantic-hints <hints.json> \
@@ -198,4 +246,6 @@ BIN=/path/to/stripped-binary                          # 被 lift 的 stripped �
 
 常见翻车：`stack_arg_bytes` 非 8 的倍数被拒；`functions[]` 只写 `name` 被拒（须含
 `pin`/`attributes`/`abi`/`signature` 之一）；根对象出现 schema 外的键被拒；hint 的
-`block`/`occurrence` 与起点快照不符导致不匹配（无反应）——回 Step 2 在起点快照里复核。
+`block`/`occurrence` 与起点快照不符导致不匹配——重跑 stderr 会出现
+`warning: unmatched callsite semantic hint`（一键验证器报告为 `unmatched_hints`），
+回 Step 2 用快照的 `block`/`occurrence`/`func_occurrence` 复核身份。

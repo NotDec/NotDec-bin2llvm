@@ -3942,7 +3942,8 @@ void testProloguePadUnmarkedByKeptBlockedPop() {
 // 提示钉死 stack_arg_bytes=24（或 vararg_int_args 推导 D=24）后应消除。
 void checkHintedVarargPadCase(
     const std::optional<notdec::bin2llvm::NativeCallsiteHint> &hint,
-    bool expectElided, const std::string &label) {
+    bool expectElided, const std::string &label,
+    bool secondSameCalleeCall = false) {
   llvm::LLVMContext context;
   llvm::Module module("stack-pad-slot-hinted-vararg", context);
   llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
@@ -3980,6 +3981,9 @@ void checkHintedVarargPadCase(
   pushConstant(builder, rsp, 2);
   builder.CreateCall(snprintf);
   addStackPointer(builder, rsp, 32);
+  if (secondSameCalleeCall) {
+    builder.CreateCall(snprintf);
+  }
   builder.CreateRetVoid();
 
   check(!llvm::verifyModule(module, &llvm::errs()),
@@ -4036,6 +4040,28 @@ void testHintedVarArgWrongStackBytesKept() {
   auto hint = hintedVarargHint();
   hint.StackArgBytes = 32;
   checkHintedVarargPadCase(hint, false, "hinted vararg stack_arg_bytes=32");
+}
+
+// 正例（stage 稳定回退）：hint.Block 在当前 IR 中不存在，但 caller 内
+// 同 callee (__snprintf_chk) 调用点唯一且 occurrence==0，回退应生效并
+// 消除补位 push。
+void testHintedVarArgMissingBlockFallbackElidesPad() {
+  auto hint = hintedVarargHint();
+  hint.Block = "missing_block";
+  hint.StackArgBytes = 24;
+  checkHintedVarargPadCase(hint, true,
+                           "hinted vararg missing block unique fallback");
+}
+
+// 负例（stage 稳定保守）：caller 内有 2 个同 callee 调用点且
+// hint.Block 不存在时绝不回退猜测，补位 push 必须保留。
+void testHintedVarArgMissingBlockAmbiguousKept() {
+  auto hint = hintedVarargHint();
+  hint.Block = "missing_block";
+  hint.StackArgBytes = 24;
+  checkHintedVarargPadCase(hint, false,
+                           "hinted vararg missing block ambiguous kept",
+                           /*secondSameCalleeCall=*/true);
 }
 
 } // namespace
@@ -4109,6 +4135,8 @@ int main() {
   testHintedVarArgStackBytesElidesPad();
   testHintedVarArgIntArgsElidesPad();
   testHintedVarArgWrongStackBytesKept();
+  testHintedVarArgMissingBlockFallbackElidesPad();
+  testHintedVarArgMissingBlockAmbiguousKept();
   if (Failures != 0) {
     std::cerr << Failures << " failure(s)\n";
     return 1;

@@ -44,6 +44,105 @@ llvm::LoadInst *createEntryRead(llvm::Module &module,
 
 } // namespace
 
+// Positive causal case: read returned from causal_mid, stored in
+// causal_main before the variadic __fprintf_chk call (never passed as a
+// direct argument), so the hint must be causal=store_before_call and
+// point at causal_main's call, with func_occurrence=0.
+bool testCausalStoreBeforeCallHint() {
+  llvm::LLVMContext context;
+  llvm::Module module("register-read-provenance-causal-test", context);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+
+  llvm::Function *mid = llvm::Function::Create(
+      llvm::FunctionType::get(i64, {}, false),
+      llvm::GlobalValue::InternalLinkage, "causal_mid", module);
+  llvm::IRBuilder<> midBuilder(
+      llvm::BasicBlock::Create(context, "entry", mid));
+  llvm::LoadInst *read =
+      createEntryRead(module, rax, midBuilder, "causal_read");
+  midBuilder.CreateRet(read);
+
+  llvm::Function *fprintfChk = llvm::Function::Create(
+      llvm::FunctionType::get(i64, {}, true),
+      llvm::GlobalValue::ExternalLinkage, "__fprintf_chk", module);
+
+  llvm::Function *caller = llvm::Function::Create(
+      llvm::FunctionType::get(i64, {}, false),
+      llvm::GlobalValue::ExternalLinkage, "causal_main", module);
+  llvm::IRBuilder<> builder(
+      llvm::BasicBlock::Create(context, "entry", caller));
+  llvm::CallInst *midCall = builder.CreateCall(mid, {}, "mid_call");
+  llvm::AllocaInst *slot = builder.CreateAlloca(i64, nullptr, "slot");
+  builder.CreateStore(midCall, slot);
+  builder.CreateCall(fprintfChk, {builder.getInt64(0)});
+  builder.CreateRet(builder.getInt64(0));
+
+  notdec::bin2llvm::RegisterReadProvenanceAnalysis analysis(module);
+  std::string text;
+  llvm::raw_string_ostream stream(text);
+  analysis.print(stream);
+  const char *needles[] = {"variadic_callsite caller=causal_main",
+                           "block=entry",
+                           "callee=__fprintf_chk",
+                           "occurrence=0",
+                           "func_occurrence=0",
+                           "causal=store_before_call"};
+  for (const char *needle : needles) {
+    if (text.find(needle) == std::string::npos) {
+      std::cerr << "causal store_before_call hint missing '" << needle
+                << "':\n"
+                << text << "\n";
+      return false;
+    }
+  }
+  return true;
+}
+
+// Negative causal case: the read only flows into a compare/branch
+// (control sink). Even though the function contains an unrelated variadic
+// call, no variadic_callsite hint may be fabricated.
+bool testControlOnlyReadNoHint() {
+  llvm::LLVMContext context;
+  llvm::Module module("register-read-provenance-control-test", context);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+
+  llvm::Function *fprintfChk = llvm::Function::Create(
+      llvm::FunctionType::get(i64, {}, true),
+      llvm::GlobalValue::ExternalLinkage, "__fprintf_chk", module);
+
+  llvm::Function *fn = llvm::Function::Create(
+      llvm::FunctionType::get(i64, {}, false),
+      llvm::GlobalValue::ExternalLinkage, "control_fn", module);
+  llvm::BasicBlock *entry = llvm::BasicBlock::Create(context, "entry", fn);
+  llvm::BasicBlock *thenBlock =
+      llvm::BasicBlock::Create(context, "then", fn);
+  llvm::BasicBlock *merge = llvm::BasicBlock::Create(context, "merge", fn);
+  llvm::IRBuilder<> builder(entry);
+  llvm::LoadInst *read = createEntryRead(module, rax, builder, "control_read");
+  llvm::Value *cond = builder.CreateICmpEQ(read, builder.getInt64(0));
+  builder.CreateCondBr(cond, thenBlock, merge);
+  builder.SetInsertPoint(thenBlock);
+  builder.CreateCall(fprintfChk, {builder.getInt64(0)});
+  builder.CreateBr(merge);
+  builder.SetInsertPoint(merge);
+  builder.CreateRet(builder.getInt64(0));
+
+  notdec::bin2llvm::RegisterReadProvenanceAnalysis analysis(module);
+  std::string text;
+  llvm::raw_string_ostream stream(text);
+  analysis.print(stream);
+  if (text.find("variadic_callsite") != std::string::npos ||
+      text.find("indirect_callsite") != std::string::npos ||
+      text.find("semantic override hints:") != std::string::npos) {
+    std::cerr << "control-only read fabricated a semantic hint:\n"
+              << text << "\n";
+    return false;
+  }
+  return true;
+}
+
 // 两条读：一条经返回链到达导出函数返回（observed），一条只到没人用的调用
 // 结果（unobserved/dead）。
 int main() {
@@ -123,6 +222,9 @@ int main() {
   }
   if (text.find("dead") == std::string::npos) {
     std::cerr << "trace did not report a dead root:\n" << text << "\n";
+    return 1;
+  }
+  if (!testCausalStoreBeforeCallHint() || !testControlOnlyReadNoHint()) {
     return 1;
   }
   std::cout << "native-register-read-provenance-test: OK\n";

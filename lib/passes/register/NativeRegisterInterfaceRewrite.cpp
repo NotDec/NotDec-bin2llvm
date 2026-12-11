@@ -862,7 +862,88 @@ const NativeCallsiteHint *findCallsiteHint(
       return &hint;
     }
   }
+  // Stage 稳定回退：hint.Block 非空但 caller 中不存在该名基本块（例如
+  // 块在早期 stage 已合并/重命名）、hint.Occurrence==0、且 caller 内同
+  // (callee/indirect) 身份调用点恰好只有一个时，安全匹配该唯一调用点。
+  // 同 callee 有 >=2 个调用点时绝不回退。
+  const llvm::Function *callerFunction = call.getFunction();
+  if (callerFunction != nullptr) {
+    auto identityIgnoringBlock = [](const NativeCallsiteHint &hint,
+                                    const llvm::CallBase &candidate) {
+      const llvm::Function *function = candidate.getFunction();
+      if (function == nullptr || hint.Caller != function->getName()) {
+        return false;
+      }
+      llvm::Function *callee = candidate.getCalledFunction();
+      if (hint.Indirect) {
+        return callee == nullptr;
+      }
+      return callee != nullptr && !hint.Callee.empty() &&
+             hint.Callee == callee->getName();
+    };
+    for (const NativeCallsiteHint &hint : hints) {
+      if (hint.Block.empty() || hint.Occurrence != 0 ||
+          !identityIgnoringBlock(hint, call)) {
+        continue;
+      }
+      bool blockExists = false;
+      for (const llvm::BasicBlock &block : *callerFunction) {
+        if (block.getName() == hint.Block) {
+          blockExists = true;
+          break;
+        }
+      }
+      if (blockExists) {
+        continue;
+      }
+      unsigned matchingCalls = 0;
+      for (const llvm::Instruction &inst : llvm::instructions(*callerFunction)) {
+        const auto *candidate = llvm::dyn_cast<llvm::CallBase>(&inst);
+        if (candidate != nullptr && identityIgnoringBlock(hint, *candidate)) {
+          ++matchingCalls;
+        }
+      }
+      if (matchingCalls == 1) {
+        return &hint;
+      }
+    }
+  }
   return nullptr;
+}
+
+// 对关心（Params/Returns/NoReturn）的 hint 在扫描完成后显式告警未匹配者，
+// 避免 stage 间块名失配静默 no-op。
+void warnUnmatchedCallsiteHints(llvm::Module &module,
+                                llvm::ArrayRef<NativeCallsiteHint> hints) {
+  if (hints.empty()) {
+    return;
+  }
+  std::vector<unsigned> matched(hints.size(), 0);
+  for (llvm::Function &function : module) {
+    if (function.isDeclaration()) {
+      continue;
+    }
+    for (llvm::Instruction &inst : llvm::instructions(function)) {
+      auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+      if (call == nullptr) {
+        continue;
+      }
+      if (const NativeCallsiteHint *hint = findCallsiteHint(*call, hints)) {
+        ++matched[static_cast<size_t>(hint - hints.data())];
+      }
+    }
+  }
+  for (size_t i = 0; i < hints.size(); ++i) {
+    const NativeCallsiteHint &hint = hints[i];
+    if (matched[i] == 0 &&
+        (hint.Params.has_value() || hint.Returns.has_value() ||
+         hint.NoReturn.has_value())) {
+      llvm::errs() << "warning: unmatched callsite semantic hint: caller="
+                   << hint.Caller << " callee=" << hint.Callee
+                   << " block=" << hint.Block
+                   << " occurrence=" << hint.Occurrence << "\n";
+    }
+  }
 }
 
 struct CallsiteVarArgHintCounts {
@@ -928,6 +1009,7 @@ public:
     indexCallsiteBindings();
     gatherDemandAndShapes();
     gatherIndirectCallsiteShapes();
+    warnUnmatchedCallsiteHints(Module, Options.CallsiteHints);
     refineInternalStackParams();
     if (Options.DryRun) {
       reportShapes();
