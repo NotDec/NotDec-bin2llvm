@@ -14,25 +14,26 @@ Dispatcher 启动并行 Reviewer（或其他独立规划/编排型 Agent）时�
 
 ## 2. 必须携带的代理、模型与权限配置
 
-本机运行 `agy` 无头模式**必须**按如下方式显式传入代理环境变量、默认模型（`--model gemini-4-neon-high`）与 `--dangerously-skip-permissions`：
+本机运行 `agy` 无头模式**必须**按如下方式显式传入代理环境变量、默认模型（`--model gemini-4-neon-medium`）与 `--dangerously-skip-permissions`：
 
 ```bash
 HTTP_PROXY=http://10.12.190.56:8010 \
 HTTPS_PROXY=http://10.12.190.56:8010 \
 NO_PROXY=127.0.0.1,localhost,::1 \
-agy --model gemini-4-neon-high --dangerously-skip-permissions ...
+agy --model gemini-4-neon-medium --dangerously-skip-permissions ...
 ```
 
 含义与约束：
 
 - `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY` 确保 `agy` 正常访问模型服务且不干扰本机回环流量；
 - `--dangerously-skip-permissions` 将会话权限设为 `always-proceed`，所有工具调用自动放行，不阻塞等待确认；
+- 默认档位取 `gemini-4-neon-medium`（档位已写在模型 id 里，例：`-low` / `-medium` / `-high` / `-xhigh`）。默认不额外传 `--effort`；确需临时调节推理强度时再加 `--effort <lvl>`，保持与模型档位一致，不要重复叠加不同档位；
 - 无沙箱拦截，提示词中的职责边界与 worktree 隔离规范就是主要护栏；若只需纯只读排查，可改用 `--mode plan` 并去掉 `--dangerously-skip-permissions`。
 
 ## 3. 环境前提与预检（Preflight）
 
 1. `command -v agy` 可找到可执行文件（当前路径 `/home/wjk/.local/bin/agy`）；找不到则停止并报告。
-2. `agy --version` 记录版本（当前验证版本：`1.5.23`）。
+2. `agy --version` 记录版本，供排障时对照（文档中不固定版本号）。
 3. 在目标仓库目录运行命令（该目录自动成为会话的 `cwd`）；若 Reviewer 需要同时读写基准目录（如 `/sn640/NotDec-bin2llvm-Bench`），通过 `--add-dir` 加入工作区。
 
 ### 3.1 预检（批量派发前必跑一次）
@@ -43,7 +44,7 @@ timeout 90 env \
   HTTP_PROXY=http://10.12.190.56:8010 \
   HTTPS_PROXY=http://10.12.190.56:8010 \
   NO_PROXY=127.0.0.1,localhost,::1 \
-  agy --model gemini-4-neon-high \
+  agy --model gemini-4-neon-medium \
       --dangerously-skip-permissions \
       --disable-slash-commands \
       --output-format json \
@@ -81,7 +82,7 @@ env \
   HTTP_PROXY=http://10.12.190.56:8010 \
   HTTPS_PROXY=http://10.12.190.56:8010 \
   NO_PROXY=127.0.0.1,localhost,::1 \
-  agy --model gemini-4-neon-high \
+  agy --model gemini-4-neon-medium \
       --dangerously-skip-permissions \
       --disable-slash-commands \
       --add-dir /sn640/NotDec-bin2llvm-Bench \
@@ -178,7 +179,7 @@ env \
   HTTP_PROXY=http://10.12.190.56:8010 \
   HTTPS_PROXY=http://10.12.190.56:8010 \
   NO_PROXY=127.0.0.1,localhost,::1 \
-  agy --model gemini-4-neon-high \
+  agy --model gemini-4-neon-medium \
       --dangerously-skip-permissions \
       --disable-slash-commands \
       --output-format stream-json \
@@ -191,7 +192,7 @@ env \
 
 - 必须等上一次进程完全退出后再续跑，严禁对同一个 `conversation_id` 并发发送请求；
 - 续跑时需重新传入代理环境变量与 `--dangerously-skip-permissions`；
-- 本节示例的 `--model gemini-4-neon-high` 与所续会话的原模型档位保持一致；续跑时改用其他 `--model` 能否直接切档生效尚未验证，不要假定。另注意：`agy` CLI 没有 fork/分支会话的功能（`agy conversations` 只有 `list`/`clean`/`compact`），同一会话只能串行 `-r` 续跑，不能从一个会话分叉出多个并行子会话。
+- 本节示例的 `--model gemini-4-neon-medium` 与所续会话的原模型档位保持一致；续跑时改用其他 `--model` 能否直接切档生效尚未验证，不要假定。另注意：`agy` CLI 没有 fork/分支会话的功能（`agy conversations` 只有 `list`/`clean`/`compact`），同一会话只能串行 `-r` 续跑，不能从一个会话分叉出多个并行子会话。
 
 ## 9. 长任务运行与中断恢复
 
