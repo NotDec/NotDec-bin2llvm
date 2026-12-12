@@ -2797,6 +2797,54 @@ bool testStdlibRbTreeInsertAndRebalanceIsVoid() {
                 "return");
 }
 
+// <stdio_ext.h> 的 __fpurge 是 1 参 void：缺失原型时未知外部函数按 0 参
+// 处理，透传的 FILE* 实参会被静默丢掉；<fcntl.h> 的 posix_fadvise 是
+// 4 参返回 int：缺失时尾调用的第 4 参（advice）会被丢成常量 0。
+// 同批补齐的 __fpending/__fbufsize 等原型须保持各自固定的参数/返回值数。
+bool testStdioExtAndPosixFadvisePrototypes() {
+  using ValueType = notdec::bin2llvm::NativeExternalPrototype::ValueType;
+  const notdec::bin2llvm::NativeExternalPrototypeMap &prototypes =
+      notdec::bin2llvm::defaultNativeExternalPrototypes();
+  struct ExpectedPrototype {
+    const char *Name;
+    unsigned FixedArgs;
+    unsigned MaxReturnRegisters;
+    std::optional<ValueType> TypedReturn;
+  };
+  const ExpectedPrototype expected[] = {
+      {"__fpurge", 1, 0, std::nullopt},
+      {"__fpending", 1, 1, ValueType::PointerSized},
+      {"__fbufsize", 1, 1, ValueType::PointerSized},
+      {"__flbf", 1, 1, ValueType::I32},
+      {"__freadable", 1, 1, ValueType::I32},
+      {"__fwritable", 1, 1, ValueType::I32},
+      {"__freading", 1, 1, ValueType::I32},
+      {"__fwriting", 1, 1, ValueType::I32},
+      {"posix_fadvise", 4, 1, ValueType::I32},
+      {"posix_fadvise64", 4, 1, ValueType::I32},
+      {"posix_fallocate", 3, 1, ValueType::I32},
+      {"posix_fallocate64", 3, 1, ValueType::I32},
+  };
+  bool ok = true;
+  for (const ExpectedPrototype &prototype : expected) {
+    auto it = prototypes.find(prototype.Name);
+    ok &= expect(it != prototypes.end(),
+                 (std::string("missing external prototype for ") +
+                  prototype.Name)
+                     .c_str());
+    ok &= expect(it != prototypes.end() &&
+                     it->second.FixedArgs == prototype.FixedArgs &&
+                     !it->second.VarArg && !it->second.NoReturn &&
+                     it->second.MaxReturnRegisters ==
+                         prototype.MaxReturnRegisters &&
+                     it->second.TypedReturn == prototype.TypedReturn,
+                 (std::string("external prototype signature mismatch for ") +
+                  prototype.Name)
+                     .c_str());
+  }
+  return ok;
+}
+
 unsigned countLoadsOfGlobal(llvm::Module &module,
                             llvm::GlobalVariable *global) {
   unsigned count = 0;
@@ -7035,6 +7083,7 @@ int main() {
   ok &= testEraseMultiHopAndColdBlockPreservedCalleeSavedSaves();
   ok &= testInternalVarArgCallSkipsNonParamCallerEntryRegisters();
   ok &= testStdlibRbTreeInsertAndRebalanceIsVoid();
+  ok &= testStdioExtAndPosixFadvisePrototypes();
   ok &= testExternalFixedArgumentFromPriorCallRdx();
   ok &= testCallsiteSpOffsetPreservesNonZeroFrameStackArg();
   ok &= testEntryObservedLowBitsAfterFunctionRebuild();
