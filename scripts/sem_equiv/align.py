@@ -1,0 +1,571 @@
+#!/usr/bin/env python3
+"""Function alignment between ground-truth bitcode and lifted IR.
+
+For one binary:
+
+* parse the standalone ``.debug`` ELF with ``pyelftools`` -- the
+  ``.symtab`` STT_FUNC symbols give address/size/name for every
+  function and the DWARF ``DW_TAG_compile_unit`` /
+  ``DW_TAG_subprogram`` DIEs give the source file (CU) per address;
+* resolve each CU to a GT ``.gt.bc`` either through a
+  ``gt_manifest.json`` (``tus`` entries map a source file to its
+  bitcode) or, in single-file mode, use the one ``--gt-bc`` for every
+  function;
+* scan ``lifted.ll`` for defines and match them 1-to-1:
+  ``@FUN_<hex>`` by address, named defines (``@main`` ...) by symbol
+  name.  A candidate counts as *matched* only when the name really is
+  a ``define`` in the GT bitcode (separating program functions from
+  linker/PLT thunks).
+
+Categories: ``matched``, ``missing_in_lifted``, ``extra_in_lifted``,
+``crt_skipped`` (plus ``non_gt_symtab_funcs``).
+
+Usage as a library is preferred (see ``native-sem-equiv-verify.py``);
+a standalone CLI writes one ``alignment.json``::
+
+    python3 -m sem_equiv.align --lifted lifted.ll --debug-elf bin.debug \
+        --gt-manifest gt_manifest.json --out alignment.json
+    python3 -m sem_equiv.align --lifted lifted.ll --debug-elf bin.debug \
+        --gt-bc prog.gt.bc --out alignment.json
+"""
+
+import argparse
+import json
+import os
+import re
+import subprocess
+
+from elftools.elf.elffile import ELFFile
+
+
+
+# Configurable tool path (the CLI sets this from its config).
+LLVM_DIS = os.environ.get(
+    "SEM_EQUIV_LLVM_DIS", "/sn640/NotDec/llvm-22.1.0.obj/bin/llvm-dis")
+
+
+def configure_tools(llvm_dis_path=None):
+    global LLVM_DIS
+    if llvm_dis_path:
+        LLVM_DIS = llvm_dis_path
+    return LLVM_DIS
+
+
+
+CRT_NAMES = {
+    "_start",
+    "deregister_tm_clones",
+    "register_tm_clones",
+    "__do_global_dtors_aux",
+    "frame_dummy",
+    "_init",
+    "_fini",
+}
+
+DEFINE_RE = re.compile(
+    r'^define\b.*?@("(?:[^"]+)"|([A-Za-z_.$][A-Za-z0-9_.$-]*))\s*\(',
+    re.M,
+)
+
+def _decode(value):
+    if isinstance(value, bytes):
+        return value.decode("utf-8", "replace")
+    return str(value) if value is not None else ""
+
+def parse_elf_debug(debug_elf_path):
+    """Parse bin.debug: sections, symtab (funcs/objects) and DWARF subs.
+
+    ``debug_elf_path`` is the .debug ELF file (a directory containing
+    ``bin.debug`` is also accepted).  Returns a plain dict (no live ELF
+    handles) so callers can reuse it without holding files open:
+      sections: [{name, addr, size, type}]
+      funcs_by_addr: addr -> [ {name, size, bind, shndx} ... ]  (defined)
+      funcs_by_name: name -> [ {addr, size, bind} ... ]
+      objects: [ {name, addr, size, bind, section} ]            (defined OBJECT)
+      dwarf_by_addr: addr -> {name, linkage_name, cu_file, cu_comp_dir,
+                              cu_file_resolved, size}
+    """
+    path = (os.path.join(debug_elf_path, "bin.debug")
+            if os.path.isdir(debug_elf_path) else debug_elf_path)
+    sections = []
+    funcs_by_addr = {}
+    funcs_by_name = {}
+    objects = []
+    dwarf_by_addr = {}
+    with open(path, "rb") as fh:
+        elf = ELFFile(fh)
+        for sec in elf.iter_sections():
+            sections.append(
+                {
+                    "name": sec.name,
+                    "addr": sec.header.sh_addr,
+                    "size": sec.header.sh_size,
+                    "type": sec.header.sh_type,
+                }
+            )
+        sec_names = {}
+        for idx, sec in enumerate(elf.iter_sections()):
+            sec_names[idx] = sec.name
+        symtab = elf.get_section_by_name(".symtab")
+        if symtab is not None:
+            for sym in symtab.iter_symbols():
+                st_type = sym["st_info"]["type"]
+                if sym["st_shndx"] == "SHN_UNDEF":
+                    continue
+                addr = sym["st_value"]
+                if addr == 0:
+                    continue
+                name = sym.name.split("@")[0]
+                if not name:
+                    continue
+                entry = {
+                    "name": name,
+                    "addr": addr,
+                    "size": sym["st_size"],
+                    "bind": sym["st_info"]["bind"],
+                    "shndx": sym["st_shndx"],
+                    "section": sec_names.get(sym["st_shndx"], ""),
+                }
+                if st_type == "STT_FUNC":
+                    funcs_by_addr.setdefault(addr, []).append(entry)
+                    funcs_by_name.setdefault(name, []).append(entry)
+                elif st_type == "STT_OBJECT":
+                    objects.append(entry)
+        # DWARF: compile units + subprograms with a low_pc.
+        try:
+            dwarf = elf.get_dwarf_info()
+            for cu in dwarf.iter_CUs():
+                top = cu.get_top_DIE()
+                cu_attr = top.attributes.get("DW_AT_name")
+                cu_file = _decode(cu_attr.value) if cu_attr else ""
+                dir_attr = top.attributes.get("DW_AT_comp_dir")
+                comp_dir = _decode(dir_attr.value) if dir_attr else ""
+                if cu_file and not os.path.isabs(cu_file) and comp_dir:
+                    resolved = os.path.normpath(os.path.join(comp_dir, cu_file))
+                else:
+                    resolved = cu_file
+                for die in cu.iter_DIEs():
+                    if die.tag != "DW_TAG_subprogram":
+                        continue
+                    if "DW_AT_low_pc" not in die.attributes:
+                        continue
+                    if "DW_AT_declaration" in die.attributes:
+                        continue
+                    low = die.attributes["DW_AT_low_pc"].value
+                    size = 0
+                    hp = die.attributes.get("DW_AT_high_pc")
+                    if hp is not None:
+                        # DW_FORM_addr gives an absolute end, DWARF5 offset
+                        # forms give a length; handle both.
+                        if hp.form in ("DW_FORM_addr",):
+                            size = hp.value - low if hp.value > low else 0
+                        else:
+                            size = hp.value if hp.value <= 0x1000000 else max(
+                                hp.value - low, 0
+                            )
+                    name_attr = die.attributes.get("DW_AT_name")
+                    link_attr = die.attributes.get("DW_AT_linkage_name")
+                    dwarf_by_addr[low] = {
+                        "name": _decode(name_attr.value) if name_attr else "",
+                        "linkage_name": _decode(link_attr.value)
+                        if link_attr
+                        else "",
+                        "cu_file": cu_file,
+                        "cu_comp_dir": comp_dir,
+                        "cu_file_resolved": resolved,
+                        "size": size,
+                    }
+        except Exception:
+            # DWARF is an enrichment (CU/tu mapping); symtab alone still
+            # yields a usable alignment with gt_bc_path = null.
+            pass
+    objects.sort(key=lambda o: o["addr"])
+    return {
+        "sections": sections,
+        "funcs_by_addr": funcs_by_addr,
+        "funcs_by_name": funcs_by_name,
+        "objects": objects,
+        "dwarf_by_addr": dwarf_by_addr,
+    }
+
+def build_tu_index(manifest, manifest_path=None):
+    """Index manifest TUs by every plausible source-path spelling.
+
+    DWARF CU names come in two spellings in this build (absolute paths
+    from depfiles, and build-relative paths such as ``src/version.c``),
+    so we key by the raw string, the build-dir-resolved absolute path
+    and the basename (basename only as a last resort).
+    """
+    build_dir = manifest.get("build_dir", "") or ""
+    if build_dir and not os.path.isabs(build_dir) and manifest_path:
+        build_dir = os.path.normpath(os.path.join(
+            os.path.dirname(os.path.abspath(manifest_path)), build_dir))
+    by_raw = {}
+    by_abs = {}
+    by_base = {}
+    for tu in manifest.get("tus", []):
+        src = tu.get("source", "")
+        bc_abs = os.path.join(build_dir, tu.get("gt_bc", ""))
+        by_raw.setdefault(src, []).append(tu)
+        if src and not os.path.isabs(src):
+            by_abs.setdefault(os.path.normpath(os.path.join(build_dir, src)), []).append(tu)
+        by_base.setdefault(os.path.basename(src), []).append(tu)
+    return {"build_dir": build_dir, "by_raw": by_raw, "by_abs": by_abs, "by_base": by_base}
+
+def resolve_cu_to_bc(cu_file, cu_resolved, tu_index):
+    """Return (gt_bc_abs, tu) for a DWARF CU file, or (None, None)."""
+    candidates = []
+    for key, table in (
+        (cu_file, tu_index["by_raw"]),
+        (cu_resolved, tu_index["by_abs"]),
+        (cu_file, tu_index["by_abs"]),
+        (cu_resolved, tu_index["by_raw"]),
+    ):
+        if key in table:
+            candidates = table[key]
+            break
+    if not candidates:
+        base = os.path.basename(cu_file or "")
+        candidates = tu_index["by_base"].get(base, [])
+        # Basename match is only trusted when unambiguous.
+        if len(candidates) != 1:
+            candidates = candidates[:1] if candidates else []
+    if not candidates:
+        return None, None
+    tu = candidates[0]
+    return os.path.join(tu_index["build_dir"], tu.get("gt_bc", "")), tu
+
+_bc_define_cache = {}
+
+def bc_defines(bc_path, llvm_dis=None):
+    """Return {func_name: define_line} for a .bc via llvm-dis (cached)."""
+    if bc_path in _bc_define_cache:
+        return _bc_define_cache[bc_path]
+    result = {}
+    if bc_path and os.path.isfile(bc_path):
+        try:
+            out = subprocess.check_output(
+                [llvm_dis or LLVM_DIS, bc_path, "-o", "-"],
+                text=True,
+                stderr=subprocess.DEVNULL,
+            )
+            for line in out.splitlines():
+                if line.startswith("define "):
+                    m = re.search(r'@("?)([A-Za-z0-9_.$-]+)\1\(', line)
+                    if m:
+                        result[m.group(2)] = line
+        except subprocess.CalledProcessError:
+            result = {}
+    _bc_define_cache[bc_path] = result
+    return result
+
+def parse_lifted_defines(text):
+    """Return [(lifted_name, line_no)] for every define in lifted.ll."""
+    out = []
+    for lineno, line in enumerate(text.splitlines(), 1):
+        if line.startswith("define "):
+            m = DEFINE_RE.match(line)
+            if m:
+                name = m.group(1) if m.group(1).startswith('"') is False else m.group(1).strip('"')
+                if m.group(2):
+                    name = m.group(2)
+                out.append((name, lineno))
+    return out
+
+def _primary_func_entry(entries, dwarf_entry=None):
+    """Pick the most authoritative symtab entry at an address."""
+    if not entries:
+        return None
+    scored = []
+    for e in entries:
+        score = 0
+        if e["bind"] == "STB_GLOBAL":
+            score += 4
+        if e["size"] > 0:
+            score += 2
+        if dwarf_entry and e["name"] == dwarf_entry.get("name"):
+            score += 8
+        if dwarf_entry and e["name"] == dwarf_entry.get("linkage_name"):
+            score += 8
+        scored.append((score, e))
+    scored.sort(key=lambda p: -p[0])
+    return scored[0][1]
+
+# ---------------------------------------------------------------------------
+# Alignment driver (manifest mode and single-bitcode mode)
+# ---------------------------------------------------------------------------
+
+
+def align_inputs(lifted_path, debug_elf_path, gt_manifest_path=None,
+                 gt_bc_path=None, llvm_dis=None, manifest=None):
+    """Align lifted defines to GT functions.
+
+    Exactly one of ``gt_manifest_path`` / ``gt_bc_path`` must select a
+    ground-truth source (``manifest`` may pass an already-parsed manifest
+    dict instead of a path, together with ``gt_manifest_path`` used only
+    to resolve a relative ``build_dir``).
+
+    Returns the alignment dict (``matched`` / ``missing_in_lifted`` /
+    ``extra_in_lifted`` / ``crt_skipped`` / counts / inputs).  Writes
+    nothing.
+    """
+    if bool(gt_manifest_path or manifest) == bool(gt_bc_path):
+        raise ValueError(
+            "exactly one of gt_manifest_path/manifest or gt_bc_path is required")
+    if manifest is None and gt_manifest_path:
+        with open(gt_manifest_path) as fh:
+            manifest = json.load(fh)
+    manifest_dir = (os.path.dirname(os.path.abspath(gt_manifest_path))
+                    if gt_manifest_path else None)
+    tu_index = None
+    single_bc = None
+    if gt_bc_path:
+        single_bc = os.path.abspath(gt_bc_path)
+    else:
+        tu_index = build_tu_index(manifest, manifest_path=gt_manifest_path)
+    elf_info = parse_elf_debug(debug_elf_path)
+    with open(lifted_path) as fh:
+        lifted_text = fh.read()
+    lifted_defines = parse_lifted_defines(lifted_text)
+
+    addr_map = {}
+    all_addrs = set(elf_info["funcs_by_addr"]) | set(elf_info["dwarf_by_addr"])
+    for addr in sorted(all_addrs):
+        dwarf_entry = elf_info["dwarf_by_addr"].get(addr)
+        primary = _primary_func_entry(elf_info["funcs_by_addr"].get(addr, []), dwarf_entry)
+        if primary is None and dwarf_entry is None:
+            continue
+        name = primary["name"] if primary else dwarf_entry["name"]
+        size = primary["size"] if primary and primary["size"] else (
+            dwarf_entry["size"] if dwarf_entry else 0
+        )
+        cu_file = dwarf_entry["cu_file"] if dwarf_entry else ""
+        cu_resolved = dwarf_entry["cu_file_resolved"] if dwarf_entry else ""
+        gt_bc = single_bc
+        if dwarf_entry and tu_index is not None:
+            gt_bc, _tu = resolve_cu_to_bc(cu_file, cu_resolved, tu_index)
+        addr_map[addr] = {
+            "addr": addr,
+            "name": name,
+            "linkage_name": dwarf_entry["linkage_name"] if dwarf_entry else "",
+            "size": size,
+            "bind": primary["bind"] if primary else "",
+            "cu_file": cu_resolved or cu_file,
+            "gt_bc_path": gt_bc,
+            "has_symtab": primary is not None,
+            "has_dwarf": dwarf_entry is not None,
+            "symtab_names": [e["name"] for e in elf_info["funcs_by_addr"].get(addr, [])],
+        }
+
+    def gt_define_for(entry):
+        if not entry or not entry.get("gt_bc_path"):
+            return None
+        defines = bc_defines(entry["gt_bc_path"], llvm_dis=llvm_dis)
+        for cand in (entry["name"], entry.get("linkage_name", "")):
+            if cand and cand in defines:
+                return cand
+        for cand in entry.get("symtab_names", []):
+            if cand in defines:
+                return cand
+        return None
+
+    matched = []
+    extra = []
+    crt_skipped = []
+    matched_addrs = set()
+    lifted_addrs = set()
+
+    for lifted_name, lineno in lifted_defines:
+        entry = None
+        addr = None
+        reason = None
+        if lifted_name.startswith("FUN_") and re.fullmatch(r"FUN_[0-9a-fA-F]+", lifted_name):
+            addr = int(lifted_name[4:], 16)
+            lifted_addrs.add(addr)
+            entry = addr_map.get(addr)
+            if entry is None:
+                reason = f"no_symtab_or_dwarf_entry_at_{lifted_name}"
+        else:
+            cands = elf_info["funcs_by_name"].get(lifted_name, [])
+            if not cands:
+                reason = f"no_symtab_function_named_{lifted_name}"
+            else:
+                chosen = None
+                for c in cands:
+                    if addr_map.get(c["addr"]) and addr_map[c["addr"]].get("gt_bc_path"):
+                        chosen = c
+                        break
+                if chosen is None:
+                    chosen = cands[0]
+                addr = chosen["addr"]
+                lifted_addrs.add(addr)
+                entry = addr_map.get(addr)
+
+        entry_name = entry["name"] if entry else ""
+        if lifted_name in CRT_NAMES or entry_name in CRT_NAMES:
+            crt_skipped.append(
+                {
+                    "lifted_name": lifted_name,
+                    "gt_name": entry_name or lifted_name,
+                    "addr": f"0x{addr:x}" if addr is not None else None,
+                    "reason": "crt_glue",
+                }
+            )
+            continue
+
+        gt_name = gt_define_for(entry) if entry else None
+        if entry is None:
+            extra.append(
+                {
+                    "lifted_name": lifted_name,
+                    "line": lineno,
+                    "addr": f"0x{addr:x}" if addr is not None else None,
+                    "reason": reason or "unresolved",
+                }
+            )
+        elif not entry.get("gt_bc_path"):
+            extra.append(
+                {
+                    "lifted_name": lifted_name,
+                    "line": lineno,
+                    "addr": f"0x{addr:x}" if addr is not None else None,
+                    "symtab_name": entry["name"],
+                    "cu_file": entry["cu_file"],
+                    "reason": "no_gt_bc_mapping",
+                }
+            )
+        elif gt_name is None:
+            extra.append(
+                {
+                    "lifted_name": lifted_name,
+                    "line": lineno,
+                    "addr": f"0x{addr:x}" if addr is not None else None,
+                    "symtab_name": entry["name"],
+                    "cu_file": entry["cu_file"],
+                    "gt_bc_path": entry["gt_bc_path"],
+                    "reason": "no_gt_define_in_bc (linker/PLT thunk or inlined-away copy)",
+                }
+            )
+        else:
+            matched_addrs.add(entry["addr"])
+            matched.append(
+                {
+                    "lifted_name": lifted_name,
+                    "gt_name": gt_name,
+                    "gt_bc_path": entry["gt_bc_path"],
+                    "addr": f"0x{entry['addr']:x}",
+                    "size": entry["size"],
+                    "cu_file": entry["cu_file"],
+                    "symtab_name": entry["name"],
+                }
+            )
+
+    crt_addrs = {a for a, e in addr_map.items() if e["name"] in CRT_NAMES}
+    seen_crt = {c["addr"] for c in crt_skipped if c.get("addr")}
+    for addr in sorted(crt_addrs):
+        e = addr_map[addr]
+        if f"0x{addr:x}" not in seen_crt:
+            crt_skipped.append(
+                {
+                    "lifted_name": None,
+                    "gt_name": e["name"],
+                    "addr": f"0x{addr:x}",
+                    "in_lifted": addr in lifted_addrs,
+                    "reason": "crt_glue",
+                }
+            )
+
+    missing = []
+    non_gt = []
+    for addr in sorted(addr_map):
+        e = addr_map[addr]
+        if addr in matched_addrs or addr in crt_addrs:
+            continue
+        gt_name = gt_define_for(e)
+        if gt_name is None:
+            non_gt.append(
+                {
+                    "gt_name_candidate": e["name"],
+                    "addr": f"0x{addr:x}",
+                    "size": e["size"],
+                    "cu_file": e["cu_file"],
+                    "gt_bc_path": e["gt_bc_path"],
+                    "reason": "no_gt_define_in_bc_or_no_bc_mapping",
+                }
+            )
+            continue
+        missing.append(
+            {
+                "gt_name": gt_name,
+                "gt_bc_path": e["gt_bc_path"],
+                "addr": f"0x{addr:x}",
+                "size": e["size"],
+                "cu_file": e["cu_file"],
+                "symtab_name": e["name"],
+            }
+        )
+
+    matched.sort(key=lambda m: int(m["addr"], 16))
+    build_dir = ""
+    if isinstance(manifest, dict):
+        build_dir = manifest.get("build_dir", "") or ""
+        if build_dir and not os.path.isabs(build_dir) and manifest_dir:
+            build_dir = os.path.normpath(os.path.join(manifest_dir, build_dir))
+    return {
+        "build_dir": build_dir,
+        "binary": manifest.get("binary", "") if isinstance(manifest, dict) else "",
+        "counts": {
+            "lifted_defines": len(lifted_defines),
+            "matched": len(matched),
+            "missing_in_lifted": len(missing),
+            "extra_in_lifted": len(extra),
+            "crt_skipped": len(crt_skipped),
+            "non_gt_symtab_funcs": len(non_gt),
+            "coverage_matched_over_matched_plus_missing": (
+                round(len(matched) / (len(matched) + len(missing)), 4)
+                if (len(matched) + len(missing))
+                else None
+            ),
+        },
+        "matched": matched,
+        "missing_in_lifted": missing,
+        "extra_in_lifted": extra,
+        "crt_skipped": crt_skipped,
+        "non_gt_symtab_funcs": non_gt,
+        "inputs": {
+            "lifted": os.path.abspath(lifted_path),
+            "debug_elf": os.path.abspath(debug_elf_path),
+            "gt_manifest": os.path.abspath(gt_manifest_path) if gt_manifest_path else None,
+            "gt_bc": os.path.abspath(gt_bc_path) if gt_bc_path else None,
+        },
+    }
+
+
+def main(argv=None):
+    """Standalone CLI: write alignment.json for one binary."""
+    ap = argparse.ArgumentParser(description="Align GT functions to lifted defines")
+    ap.add_argument("--lifted", required=True)
+    ap.add_argument("--debug-elf", required=True)
+    group = ap.add_mutually_exclusive_group(required=True)
+    group.add_argument("--gt-manifest")
+    group.add_argument("--gt-bc")
+    ap.add_argument("--out", required=True, help="output alignment.json path")
+    ap.add_argument("--llvm-dis", default=None,
+                    help="llvm-dis path (default: $LLVM_DIS or config default)")
+    args = ap.parse_args(argv)
+    result = align_inputs(
+        args.lifted, args.debug_elf,
+        gt_manifest_path=args.gt_manifest, gt_bc_path=args.gt_bc,
+        llvm_dis=args.llvm_dis)
+    with open(args.out, "w") as fh:
+        json.dump(result, fh, indent=2)
+        fh.write("\n")
+    c = result["counts"]
+    print(f"lifted={c['lifted_defines']} matched={c['matched']} "
+          f"missing={c['missing_in_lifted']} extra={c['extra_in_lifted']} "
+          f"crt_skipped={c['crt_skipped']}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

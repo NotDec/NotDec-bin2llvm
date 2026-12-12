@@ -1,0 +1,13 @@
+{
+  "llvm_bin_dir": "/sn640/NotDec/llvm-22.1.0.obj/bin",
+  "alive_tv": "/sn640/alive2/build/alive-tv",
+  "clang": "/sn640/NotDec/llvm-22.1.0.obj/bin/clang",
+  "workers": 8,
+  "smt_to_ms": 15000,
+  "wall_timeout_sec": 30,
+  "unroll": 2,
+  "cascade_tgt_asm": true,
+  "relax_caller_demanded_ret": true,
+  "align_mem_intrinsics": true,
+  "project_dead_callee_params": true
+}

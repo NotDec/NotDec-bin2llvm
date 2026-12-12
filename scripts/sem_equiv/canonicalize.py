@@ -1,0 +1,4450 @@
+#!/usr/bin/env python3
+"""One-step canonicalization of a GT/lifted function pair for Alive2.
+
+Pipeline (integrating the pilot-proven base + v2 + v2b + v2c stages,
+applied in-memory per pair):
+
+* base -- extract the GT function (``llvm-extract --keep-const-init``
+  + ``opt --strip-debug``), build the lifted single-function module
+  with a GT-signature wrapper (symbolicating bare addresses, renaming
+  ``@FUN_*`` callees, aligning callee signatures; levels A-D ladder);
+* v2 -- textual strip of metadata/strict attributes on both sides,
+  GT ``mem2reg``, ``.rodata``/``.data``/``.bss`` base+offset
+  symbolization on the lifted side, caller-demanded return-width
+  relaxation (GT projection wrapper), wrapper inlining;
+* v2b -- internal-callee dead-parameter bidirectional projection,
+  ``call void`` external-signature alignment, pointer lifting that
+  eliminates ``inttoptr`` of traced pointers, ``opt instcombine,dce``;
+* v2c -- ``llvm.memset/memcpy/memmove`` intrinsic alignment when only
+  one side uses the libc form.
+
+Every stage has a fallback ladder and every emitted module is checked
+with LLVM `opt -passes=verify`; a pair that no ladder level can verify
+is reported ``VERIFY_FAIL`` instead of being silently dropped.
+
+Tool paths are module globals set from the verifier config via
+:func:`configure_tools` (defaults: LLVM bin dir from
+``$SEM_EQUIV_LLVM_BIN_DIR`` or the container default).
+"""
+
+import collections
+import concurrent.futures
+import json
+import os
+import re
+import subprocess
+import tempfile
+import types
+
+from elftools.elf.elffile import ELFFile
+
+try:
+    from . import align as align_mod
+except Exception:  # pragma: no cover - direct-module import fallback
+    import align as align_mod  # type: ignore
+
+LLVM_BIN_DIR = os.environ.get(
+    "SEM_EQUIV_LLVM_BIN_DIR", "/sn640/NotDec/llvm-22.1.0.obj/bin")
+LLVM_EXTRACT = os.path.join(LLVM_BIN_DIR, "llvm-extract")
+LLVM_DIS = os.path.join(LLVM_BIN_DIR, "llvm-dis")
+OPT = os.path.join(LLVM_BIN_DIR, "opt")
+
+
+def configure_tools(llvm_bin_dir=None):
+    """Point LLVM_EXTRACT/LLVM_DIS/OPT (and align's llvm-dis) at a bin dir."""
+    global LLVM_BIN_DIR, LLVM_EXTRACT, LLVM_DIS, OPT
+    if llvm_bin_dir:
+        LLVM_BIN_DIR = llvm_bin_dir
+    LLVM_EXTRACT = os.path.join(LLVM_BIN_DIR, "llvm-extract")
+    LLVM_DIS = os.path.join(LLVM_BIN_DIR, "llvm-dis")
+    OPT = os.path.join(LLVM_BIN_DIR, "opt")
+    try:
+        align_mod.configure_tools(llvm_dis_path=LLVM_DIS)
+    except Exception:
+        pass
+    return LLVM_BIN_DIR
+
+
+
+# --- base stage: generic text helpers ---------------------------
+
+SSA_RE = r'%("[^"]+"|[A-Za-z0-9_.$-]+)'
+
+INT_TYPES = {"i1", "i8", "i16", "i32", "i64", "i128", "i256"}
+
+FLOAT_TYPES = {"half", "bfloat", "float", "double", "fp128", "x86_fp80", "ppc_fp128"}
+
+CC_TOKENS = {
+    "ccc", "fastcc", "coldcc", "tailcc", "swifterror", "ghccc", "x86_fastcallcc",
+    "x86_stdcallcc", "x86_thiscallcc", "x86_vectorcallcc", "wasmcc", "spir_kernel",
+    "spir_func", "intel_ocl_bicc", "x86_64_sysvcc", "x86_64_win64cc", "aarch64_vector_pcs",
+    "msp430_intrcc", "avr_intrcc", "avr_builtin", "cc64", "preserve_mostcc",
+    "preserve_allcc", "cxx_fast_tlscc", "webkit_jscc", "anyregcc", "msp430_builtin",
+}
+
+NON_TYPE_TOKENS = {
+    "internal", "private", "weak", "weak_odr", "linkonce", "linkonce_odr",
+    "available_externally", "common", "appending", "extern_weak", "external",
+    "hidden", "protected", "unnamed_addr", "local_unnamed_addr", "dso_local",
+    "dso_preemptable", "noundef", "nonnull", "noalias", "signext", "zeroext",
+    "nocapture", "readonly", "writeonly", "readnone", "argmemonly",
+    "inreg", "nest", "returned", "immarg", "swiftself", "swiftasync",
+    "swifterror", "dereferenceable", "dereferenceable_or_null", "align",
+    "allocsize", "range", "elementtype", "byval", "sret", "inalloca",
+    "preallocated", "captures", "nocallback", "nest",
+}
+
+PARAM_ATTR_PREFIXES = (
+    "noundef", "nonnull", "zeroext", "signext", "inreg", "nest", "returned",
+    "nocapture", "captures(", "readonly", "writeonly", "immarg", "swiftself",
+    "swiftasync", "swifterror", "noalias", "align", "dereferenceable(",
+    "dereferenceable_or_null(", "byval(", "sret(", "inalloca(", "preallocated(",
+    "elementtype(", "range(",
+)
+
+def split_top_level(s, sep=","):
+    parts, depth_paren, depth_brack, depth_brace, depth_angle = [], 0, 0, 0, 0
+    in_str = False
+    cur = ""
+    i = 0
+    while i < len(s):
+        ch = s[i]
+        if in_str:
+            cur += ch
+            if ch == "\\" and i + 1 < len(s):
+                cur += s[i + 1]
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+        elif ch == '"':
+            in_str = True
+            cur += ch
+        elif ch == "(":
+            depth_paren += 1
+            cur += ch
+        elif ch == ")":
+            depth_paren -= 1
+            cur += ch
+        elif ch == "[":
+            depth_brack += 1
+            cur += ch
+        elif ch == "]":
+            depth_brack -= 1
+            cur += ch
+        elif ch == "{":
+            depth_brace += 1
+            cur += ch
+        elif ch == "}":
+            depth_brace -= 1
+            cur += ch
+        elif ch == "<":
+            depth_angle += 1
+            cur += ch
+        elif ch == ">":
+            depth_angle = max(depth_angle - 1, 0)
+            cur += ch
+        elif ch == sep and depth_paren == 0 and depth_brack == 0 and depth_brace == 0 and depth_angle == 0:
+            parts.append(cur)
+            cur = ""
+        else:
+            cur += ch
+        i += 1
+    if cur.strip() or s.strip():
+        parts.append(cur)
+    return [p.strip() for p in parts if p.strip() != "" or s.strip() == ""] if s.strip() else []
+
+def split_ws_top(s):
+    """Split on spaces that are not inside (), [], {}, <> or strings."""
+    toks, cur = [], ""
+    depth = {"(": 0, "[": 0, "{": 0, "<": 0}
+    close = {")": "(", "]": "[", "}": "{", ">": "<"}
+    in_str = False
+    i = 0
+    while i < len(s):
+        ch = s[i]
+        if in_str:
+            cur += ch
+            if ch == "\\" and i + 1 < len(s):
+                cur += s[i + 1]
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+        elif ch == '"':
+            in_str = True
+            cur += ch
+        elif ch in depth:
+            depth[ch] += 1
+            cur += ch
+        elif ch in close:
+            depth[close[ch]] = max(depth[close[ch]] - 1, 0)
+            cur += ch
+        elif ch.isspace() and all(v == 0 for v in depth.values()):
+            if cur:
+                toks.append(cur)
+                cur = ""
+        else:
+            cur += ch
+        i += 1
+    if cur:
+        toks.append(cur)
+    return toks
+
+def find_matching(s, start, open_ch="(", close_ch=")"):
+    depth = 0
+    in_str = False
+    i = start
+    while i < len(s):
+        ch = s[i]
+        if in_str:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+        elif ch == '"':
+            in_str = True
+        elif ch == open_ch:
+            depth += 1
+        elif ch == close_ch:
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return -1
+
+def extract_ret_type(prefix):
+    """Last type token of a define/declare/call prefix (mods/attrs removed)."""
+    toks = split_ws_top(prefix)
+    types = []
+    for t in toks:
+        base = t.split("(", 1)[0]
+        if t in CC_TOKENS or t in NON_TYPE_TOKENS or base in NON_TYPE_TOKENS:
+            continue
+        if t.startswith("#"):
+            continue
+        types.append(t)
+    return types[-1] if types else "void"
+
+def parse_param(raw):
+    toks = split_ws_top(raw.strip())
+    if not toks:
+        return {"raw": raw, "type": "", "attrs": "", "name": ""}
+    ptype = toks[0]
+    rest = toks[1:]
+    name = ""
+    if rest and rest[-1].startswith("%"):
+        name = rest[-1]
+        rest = rest[:-1]
+    return {"raw": raw.strip(), "type": ptype, "attrs": " ".join(rest), "name": name}
+
+def parse_sig_line(line):
+    """Parse a define/declare line into ret/cc/params/vararg."""
+    m = re.search(r'@("(?:[^"]+)"|[A-Za-z0-9_.$-]+)\s*\(', line)
+    if not m:
+        return None
+    name = m.group(1).strip('"')
+    open_idx = line.index("(", m.start())
+    close_idx = find_matching(line, open_idx)
+    if close_idx < 0:
+        return None
+    prefix = line[: m.start()]
+    # Drop leading define/declare keyword tokens for ret extraction.
+    prefix = re.sub(r"^\s*(define|declare)\b", "", prefix)
+    toks = split_ws_top(prefix)
+    cc = None
+    for t in toks:
+        if t in CC_TOKENS:
+            cc = t
+            break
+    ret = extract_ret_type(prefix)
+    params_str = line[open_idx + 1 : close_idx]
+    params = []
+    vararg = False
+    if params_str.strip():
+        for part in split_top_level(params_str):
+            if part.strip() == "...":
+                vararg = True
+            else:
+                params.append(parse_param(part))
+    return {
+        "name": name,
+        "ret": ret,
+        "cc": cc,
+        "params": params,
+        "param_types": [p["type"] for p in params],
+        "vararg": vararg,
+        "raw_line": line.strip(),
+    }
+
+def is_aggregate_type(t):
+    return (
+        t.startswith("{")
+        or t.startswith("<")
+        or t.startswith("[")
+        or t.startswith("%")
+        or t in ("token", "metadata")
+    )
+
+def sig_complexity(gt_sig, lifted_sig):
+    """Return a skip reason if this GT signature cannot be auto-adapted."""
+    if gt_sig["vararg"]:
+        return "vararg_gt_signature"
+    for idx, p in enumerate(gt_sig["params"]):
+        attrs = p["attrs"]
+        for bad in ("byval", "sret", "inalloca", "preallocated"):
+            if bad in attrs:
+                return f"param{idx}_{bad}_attribute"
+        if is_aggregate_type(p["type"]):
+            return f"param{idx}_aggregate_type_{p['type']}"
+        if p["type"] in FLOAT_TYPES:
+            lifted_t = None
+            if lifted_sig and idx < len(lifted_sig["param_types"]):
+                lifted_t = lifted_sig["param_types"][idx]
+            if lifted_t != p["type"]:
+                return f"param{idx}_float_type_{p['type']}_lifted_{lifted_t}"
+    if is_aggregate_type(gt_sig["ret"]):
+        return f"return_aggregate_type_{gt_sig['ret']}"
+    if gt_sig["ret"] in FLOAT_TYPES:
+        lifted_r = lifted_sig["ret"] if lifted_sig else None
+        if lifted_r != gt_sig["ret"]:
+            return f"return_float_type_{gt_sig['ret']}_lifted_{lifted_r}"
+    if gt_sig.get("cc") == "swifterror":
+        return "swifterror_calling_convention"
+    return None
+
+def sig_is_simple_for_callee(gt_sig, lifted_sig):
+    """For a callee we may align fixed params; vararg callee is OK."""
+    for idx, p in enumerate(gt_sig["params"]):
+        for bad in ("byval", "sret", "inalloca", "preallocated"):
+            if bad in p["attrs"]:
+                return False
+        if is_aggregate_type(p["type"]):
+            return False
+        if p["type"] in FLOAT_TYPES:
+            if not lifted_sig or idx >= len(lifted_sig["param_types"]) or lifted_sig["param_types"][idx] != p["type"]:
+                return False
+    if is_aggregate_type(gt_sig["ret"]):
+        return False
+    if gt_sig["ret"] in FLOAT_TYPES:
+        if not lifted_sig or lifted_sig["ret"] != gt_sig["ret"]:
+            return False
+    return True
+
+def int_bits(t):
+    m = re.fullmatch(r"i(\d+)", t or "")
+    return int(m.group(1)) if m else None
+
+def conversion_op(src, dst, signext=False):
+    """LLVM conversion mnemonic taking src-typed value to dst type, or None."""
+    if src == dst:
+        return None
+    if dst == "ptr" and int_bits(src) is not None:
+        return "inttoptr"
+    if src == "ptr" and int_bits(dst) is not None:
+        return "ptrtoint"
+    sb, db = int_bits(src), int_bits(dst)
+    if sb is not None and db is not None:
+        if db > sb:
+            return "sext" if signext else "zext"
+        return "trunc"
+    if src == "ptr" and dst == "ptr":
+        return None
+    # float/vector-ish fallbacks (complexity checks normally exclude these)
+    if src in FLOAT_TYPES and dst in FLOAT_TYPES:
+        return "fptrunc" if (FLOAT_TYPES.index(src) if False else False) else "bitcast"
+    return "bitcast"
+
+def conv_rhs(src, dst, expr, signext=False):
+    op = conversion_op(src, dst, signext)
+    if op is None:
+        return None
+    if op in ("trunc", "zext", "sext"):
+        return f"{op} {src} {expr} to {dst}"
+    if op in ("ptrtoint", "inttoptr"):
+        return f"{op} {src} {expr} to {dst}"
+    return f"bitcast {src} {expr} to {dst}"
+
+def strip_notdec_metadata(line):
+    new = re.sub(r"!notdec\.[A-Za-z0-9_.]*\s*!\d+", "", line)
+    return new
+
+def strip_all_metadata(line):
+    # Only used on lines where we drop every metadata attachment anyway
+    # (canon modules carry no metadata section).  Removing a trailing
+    # ", !name !N" attachment (phi incoming lists, stores) would leave a
+    # dangling comma, so clean that up too.
+    new = re.sub(r"![A-Za-z_][A-Za-z0-9_.]*\s+!\d+", "", line)
+    stripped = new.rstrip()
+    if stripped.endswith(","):
+        stripped = stripped[:-1].rstrip()
+    return stripped
+
+def strip_attr_groups(line):
+    return re.sub(r"\s+#\d+\b", "", line)
+
+def clean_decl_line(line):
+    line = strip_notdec_metadata(line)
+    line = strip_all_metadata(line)
+    line = strip_attr_groups(line)
+    return line.strip()
+
+def verify_ir_text(text, tag):
+    """Run LLVM22 opt -passes=verify on in-memory IR. Return (ok, msg)."""
+    with tempfile.NamedTemporaryFile("w", suffix=".ll", delete=False) as fh:
+        fh.write(text)
+        path = fh.name
+    try:
+        proc = subprocess.run(
+            [OPT, "-passes=verify", "-disable-output", path],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        ok = proc.returncode == 0
+        msg = (proc.stderr or proc.stdout or "").strip().splitlines()
+        msg = " | ".join(msg[:3]) if msg else ""
+        return ok, msg, proc.returncode
+    except Exception as exc:  # pragma: no cover
+        return False, str(exc), -1
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+def decode_llvm_string(s):
+    """Decode the inside of an LLVM c\"...\" literal to bytes."""
+    out = bytearray()
+    i = 0
+    while i < len(s):
+        ch = s[i]
+        if ch == "\\" and i + 1 < len(s):
+            nxt = s[i + 1]
+            if nxt in "0123456789ABCDEFabcdef" and i + 2 < len(s) and all(
+                c in "0123456789ABCDEFabcdef" for c in s[i + 1 : i + 3]
+            ):
+                out.append(int(s[i + 1 : i + 3], 16))
+                i += 3
+                continue
+            if nxt == "\\":
+                out.append(0x5C)
+            elif nxt == '"':
+                out.append(0x22)
+            else:
+                out.extend(nxt.encode("utf-8", "ignore"))
+            i += 2
+            continue
+        out.extend(ch.encode("utf-8", "ignore"))
+        i += 1
+    return bytes(out)
+
+def encode_llvm_string(data):
+    out = []
+    for b in data:
+        if b == 0x22:
+            out.append("\\22")
+        elif b == 0x5C:
+            out.append("\\5C")
+        elif 0x20 <= b < 0x7F:
+            out.append(chr(b))
+        else:
+            out.append(f"\\{b:02X}")
+    return "".join(out)
+
+# ---------------------------------------------------------------------------
+# Case data (generalised: explicit file paths instead of a case directory)
+# ---------------------------------------------------------------------------
+
+
+class CaseData:
+    """Everything canonicalization needs to know about one binary.
+
+    ``manifest`` is the parsed ``gt_manifest.json`` dict (or ``None`` in
+    single-``--gt-bc`` mode, where ``single_gt_bc`` holds that file).
+    A relative manifest ``build_dir`` is resolved against the manifest
+    file's directory so the stored copy is self-contained.
+    """
+
+    def __init__(self, debug_elf_path, stripped_elf_path, lifted_path,
+                 manifest, alignment, manifest_path=None,
+                 single_gt_bc=None, opt="", prog=""):
+        self.opt = opt
+        self.prog = prog
+        self.case_dir = os.path.dirname(os.path.abspath(debug_elf_path)) if debug_elf_path else ""
+        self.debug_elf_path = debug_elf_path
+        self.stripped_elf_path = stripped_elf_path
+        self.lifted_path = lifted_path
+        self.manifest_path = manifest_path
+        self.single_gt_bc = os.path.abspath(single_gt_bc) if single_gt_bc else None
+        self.alignment = alignment
+        if isinstance(manifest, dict):
+            manifest = dict(manifest)
+            bd = manifest.get("build_dir", "") or ""
+            if bd and not os.path.isabs(bd):
+                if manifest_path:
+                    manifest["build_dir"] = os.path.normpath(
+                        os.path.join(os.path.dirname(os.path.abspath(manifest_path)), bd))
+                else:
+                    manifest["build_dir"] = os.path.abspath(bd)
+            self.manifest = manifest
+        else:
+            self.manifest = None
+        self.build_dir = self.manifest.get("build_dir", "") if self.manifest else ""
+        self.elf = align_mod.parse_elf_debug(debug_elf_path)
+        # Section contents come from the stripped ELF (bin.debug from
+        # objcopy --only-keep-debug has no section payloads).
+        self.section_data = {}  # name -> (addr, bytes)
+        for candidate in (stripped_elf_path, debug_elf_path):
+            if not candidate or not os.path.isfile(candidate):
+                continue
+            try:
+                with open(candidate, "rb") as fh:
+                    elf = ELFFile(fh)
+                    for sec in elf.iter_sections():
+                        if sec.header.sh_addr and sec.header.sh_type == "SHT_PROGBITS":
+                            try:
+                                self.section_data.setdefault(
+                                    sec.name, (sec.header.sh_addr, sec.data()))
+                            except Exception:
+                                pass
+            except Exception:
+                pass
+            if self.section_data:
+                break
+        with open(lifted_path) as fh:
+            self.lifted_text = fh.read()
+        self.lifted_lines = self.lifted_text.splitlines()
+        self.lifted_globals = {}
+        self.lifted_declares = {}
+        for line in self.lifted_lines:
+            if line.startswith("@") and " = " in line:
+                m = re.match(r'@("?)([A-Za-z0-9_.$-]+)\1\s*=', line)
+                if m:
+                    self.lifted_globals[m.group(2)] = clean_decl_line(line)
+            elif line.startswith("declare "):
+                sig = parse_sig_line(line)
+                if sig:
+                    self.lifted_declares[sig["name"]] = {"line": clean_decl_line(line), "sig": sig}
+        self.lifted_defines = self._parse_defines(self.lifted_lines)
+        self.matched_by_lifted = {m["lifted_name"]: m for m in alignment.get("matched", [])}
+        self.matched_by_gt = {m["gt_name"]: m for m in alignment.get("matched", [])}
+        self.func_name_by_addr = {}
+        for addr, entries in self.elf["funcs_by_addr"].items():
+            for e in entries:
+                if e["bind"] == "STB_GLOBAL":
+                    self.func_name_by_addr[addr] = e["name"]
+                    break
+            else:
+                self.func_name_by_addr[addr] = entries[0]["name"]
+        for addr, dw in self.elf["dwarf_by_addr"].items():
+            self.func_name_by_addr.setdefault(addr, dw["name"])
+        self.objects = [
+            o
+            for o in self.elf["objects"]
+            if o["section"] in (".data", ".bss", ".data.rel.ro", ".rodata")
+            and not o["name"].startswith("__")
+            or (
+                o["section"] in (".data", ".bss", ".data.rel.ro", ".rodata")
+                and o["name"] in ("__progname",)
+            )
+        ]
+        self.lifted_datalayout = None
+        for line in self.lifted_lines[:10]:
+            if line.startswith("target datalayout"):
+                self.lifted_datalayout = line.strip()
+                break
+
+    @staticmethod
+    def _parse_defines(lines):
+        defines = {}
+        i = 0
+        while i < len(lines):
+            line = lines[i]
+            if line.startswith("define "):
+                sig = parse_sig_line(line)
+                body = []
+                j = i + 1
+                while j < len(lines) and lines[j] != "}":
+                    body.append(lines[j])
+                    j += 1
+                if sig:
+                    defines[sig["name"]] = {"sig": sig, "header": line, "body": body}
+                i = j + 1
+            else:
+                i += 1
+        return defines
+
+class CanonContext:
+    def __init__(self, case_data, gt_name, gt_ll_text, level):
+        self.cd = case_data
+        self.gt_name = gt_name
+        self.level = level  # A B C D
+        self.counter = 0
+        self.stats = {
+            "rodata_symbolized": 0,
+            "global_symbolized": 0,
+            "func_symbolized": 0,
+            "inttoptr_symbolized": 0,
+            "plain_addr_symbolized": 0,
+            "callee_renames": 0,
+            "fun_value_renames": 0,
+            "dropped_native_frame_keep": 0,
+            "metadata_stripped": 0,
+            "synthetic_globals": [],
+            "aligned_external_callees": [],
+            "aligned_internal_callees": [],
+            "unadapted_callees": [],
+        }
+        self.needed_globals = {}  # name -> def line (insertion ordered)
+        self.needed_decls = {}  # decl_name -> decl line
+        self.plans = {}  # original callee -> plan dict
+        self.gt_globals = {}  # name -> {line, bytes}
+        self.gt_declares = {}  # name -> sig
+        self.gt_define_line = ""
+        self.gt_types = []  # %struct lines from gt.ll
+        self._parse_gt_ll(gt_ll_text)
+        # synthetic rodata registry: base_addr -> (name, length)
+        self.synthetics = {}
+        # func decl requests deferred (name -> None): filled after plans
+        self.extra_func_decls = {}
+
+    # --- gt.ll parsing ---------------------------------------------------
+    def _parse_gt_ll(self, text):
+        for line in text.splitlines():
+            if line.startswith("%") and " = type " in line:
+                self.gt_types.append(line.strip())
+            elif line.startswith("@") and " = " in line:
+                m = re.match(r'@("?)([A-Za-z0-9_.$-]+)\1\s*=\s*(.*)$', line)
+                if not m:
+                    continue
+                name = m.group(2)
+                rest = clean_decl_line(line)
+                data = None
+                cm = re.search(r'c"((?:\\.|[^"\\])*)"', line)
+                if cm:
+                    data = decode_llvm_string(cm.group(1))
+                elif "zeroinitializer" in line:
+                    zm = re.search(r"\[(\d+) x i8\] zeroinitializer", line)
+                    if zm:
+                        data = bytes(int(zm.group(1)))
+                self.gt_globals[name] = {"line": rest, "bytes": data}
+            elif line.startswith("define "):
+                sig = parse_sig_line(line)
+                if sig and sig["name"] == self.gt_name:
+                    self.gt_define_line = line.strip()
+            elif line.startswith("declare "):
+                sig = parse_sig_line(line)
+                if sig:
+                    self.gt_declares[sig["name"]] = sig
+
+    # --- name helpers -----------------------------------------------------
+    def fun_to_gt(self, lifted_name):
+        """GT/decl name for a FUN_<hex> or named lifted function."""
+        if lifted_name in self.cd.matched_by_lifted:
+            return self.cd.matched_by_lifted[lifted_name]["gt_name"]
+        m = re.fullmatch(r"FUN_([0-9a-fA-F]+)", lifted_name or "")
+        if m:
+            return self.cd.func_name_by_addr.get(int(m.group(1), 16), lifted_name)
+        return lifted_name
+
+    def decl_name_for(self, orig_name):
+        if self.level == "D":
+            return orig_name
+        return self.fun_to_gt(orig_name)
+
+    def rename_fun_tokens(self, s, count_values=True):
+        def repl(m):
+            orig = m.group(1)
+            new = self.decl_name_for(orig)
+            if new != orig and count_values:
+                self.stats["fun_value_renames"] += 1
+            # A FUN_ value may be referenced only as a function pointer
+            # (e.g. passed to the atexit thunk) without any direct call in
+            # this body; make sure a declaration exists for the new name.
+            if new != self.gt_name and new != f"{self.gt_name}_lifted":
+                self.ensure_func_decl(new)
+            return "@" + new
+
+        return re.sub(r"@((?:FUN_[0-9a-fA-F]+))(?![A-Za-z0-9_.$-])", repl, s)
+
+    def fresh(self, prefix="canon.cv"):
+        self.counter += 1
+        return f"%{prefix}{self.counter}"
+
+    # --- address resolution ----------------------------------------------
+    def register_global(self, name, def_line):
+        if name in self.needed_globals:
+            return
+        self.needed_globals[name] = def_line
+        # A copied GT definition may reference further GT globals in its
+        # initializer (e.g. @longopts referencing @.str.32); pull those in
+        # transitively or the module has undefined values.
+        if name in self.gt_globals:
+            for ref in re.findall(r"@([A-Za-z0-9_.$-]+)", def_line.split("=", 1)[-1]):
+                if ref != name and ref in self.gt_globals:
+                    self.register_global(ref, self.gt_globals[ref]["line"])
+
+    def register_for_resolved(self, res):
+        name = res["name"]
+        if res["kind"] == "func":
+            self.ensure_func_decl(name)
+            return
+        if name in self.needed_globals:
+            return
+        if res.get("def_line"):
+            self.register_global(name, res["def_line"])
+            if name.startswith("__rodata_") or name.startswith("__data_"):
+                if name not in self.stats["synthetic_globals"]:
+                    self.stats["synthetic_globals"].append(name)
+        elif name in self.gt_globals:
+            self.register_global(name, self.gt_globals[name]["line"])
+        elif name in self.cd.lifted_globals:
+            self.register_global(name, self.cd.lifted_globals[name])
+        elif res["kind"] == "synthetic_rodata":
+            self.register_global(name, res["def_line"])
+        else:
+            self.register_global(name, f"@{name} = external global i64, align 8")
+
+    def ptr_expr(self, res):
+        if res["offset"] == 0:
+            return f"@{res['name']}"
+        return f"getelementptr inbounds (i8, ptr @{res['name']}, i64 {res['offset']})"
+
+    def count_kind(self, res, plain=False):
+        if res["kind"] in ("gt_const", "synthetic_rodata"):
+            self.stats["rodata_symbolized"] += 1
+        elif res["kind"] == "global":
+            self.stats["global_symbolized"] += 1
+        elif res["kind"] == "func":
+            self.stats["func_symbolized"] += 1
+        if plain:
+            self.stats["plain_addr_symbolized"] += 1
+
+    def resolve_address(self, addr):
+        """Resolve a bare virtual address to a symbolic global reference."""
+        if addr <= 0:
+            return None
+        candidates = []  # (score, res)
+        # named objects (data-like sections)
+        for o in self.cd.objects:
+            oaddr, osize = o["addr"], o["size"]
+            if addr == oaddr:
+                score = 100 if o["section"] != ".rodata" else 70
+                candidates.append(
+                    (score, {"name": o["name"], "offset": 0, "kind": "global", "section": o["section"]})
+                )
+            elif osize > 0 and oaddr < addr < oaddr + osize:
+                score = 80 if o["section"] != ".rodata" else 40
+                candidates.append(
+                    (
+                        score,
+                        {
+                            "name": o["name"],
+                            "offset": addr - oaddr,
+                            "kind": "global",
+                            "section": o["section"],
+                        },
+                    )
+                )
+        # GT constants (.rodata strings/tables by byte content)
+        gt_hit = self._gt_const_at(addr)
+        if gt_hit:
+            name, off = gt_hit
+            score = 95 if off == 0 else 60
+            candidates.append(
+                (score, {"name": name, "offset": off, "kind": "gt_const", "section": ".rodata"})
+            )
+        # functions
+        for faddr, fname in self.cd.func_name_by_addr.items():
+            # size from symtab/dwarf if available
+            fsize = 0
+            for e in self.cd.elf["funcs_by_addr"].get(faddr, []):
+                fsize = max(fsize, e["size"])
+            if faddr in self.cd.elf["dwarf_by_addr"]:
+                fsize = max(fsize, self.cd.elf["dwarf_by_addr"][faddr]["size"])
+            if addr == faddr:
+                candidates.append(
+                    (90, {"name": fname, "offset": 0, "kind": "func", "section": ".text"})
+                )
+            elif fsize > 0 and faddr < addr < faddr + fsize:
+                candidates.append(
+                    (50, {"name": fname, "offset": addr - faddr, "kind": "func", "section": ".text"})
+                )
+        if candidates:
+            candidates.sort(key=lambda p: -p[0])
+            res = candidates[0][1]
+            # attach definition line where applicable
+            if res["kind"] == "gt_const" and res["name"] in self.gt_globals:
+                res["def_line"] = self.gt_globals[res["name"]]["line"]
+            return res
+        # synthetic fallbacks by section containment
+        for sec_name, (base, data) in self.cd.section_data.items():
+            if base <= addr < base + len(data):
+                if sec_name == ".rodata":
+                    return self._synthetic_rodata(addr, base, data)
+                if sec_name in (".data", ".bss", ".data.rel.ro"):
+                    # existing synthetic containing?
+                    for sbase, (nm, slen) in self.synthetics.items():
+                        if sbase <= addr < sbase + slen:
+                            return {
+                                "name": nm,
+                                "offset": addr - sbase,
+                                "kind": "synthetic_rodata" if sec_name == ".rodata" else "global",
+                                "section": sec_name,
+                            }
+                    nm = f"__data_{addr:x}"
+                    self.synthetics[addr] = (nm, 8)
+                    return {
+                        "name": nm,
+                        "offset": 0,
+                        "kind": "global",
+                        "section": sec_name,
+                        "def_line": f"@{nm} = external global i64, align 8",
+                    }
+                return None
+        return None
+
+    def _synthetic_rodata(self, addr, base, data):
+        for sbase, (nm, slen) in self.synthetics.items():
+            if sbase <= addr < sbase + slen:
+                return {
+                    "name": nm,
+                    "offset": addr - sbase,
+                    "kind": "synthetic_rodata",
+                    "section": ".rodata",
+                }
+        off = addr - base
+        # length: to NUL if short string-like, else up to 64 bytes
+        chunk = data[off : off + 256]
+        nul = chunk.find(b"\x00")
+        if nul >= 0 and nul <= 64 and all(9 <= b <= 126 or b in (10, 13) for b in chunk[:nul]):
+            length = nul + 1
+        else:
+            length = min(len(chunk), 64)
+        payload = data[off : off + length]
+        nm = f"__rodata_{addr:x}"
+        def_line = (
+            f"@{nm} = private unnamed_addr constant [{length} x i8] "
+            f'c"{encode_llvm_string(payload)}", align 1'
+        )
+        self.synthetics[addr] = (nm, length)
+        return {
+            "name": nm,
+            "offset": 0,
+            "kind": "synthetic_rodata",
+            "section": ".rodata",
+            "def_line": def_line,
+        }
+
+    def _gt_const_at(self, addr):
+        """(gt_global_name, offset) if addr points into a GT constant."""
+        rodata = self.cd.section_data.get(".rodata")
+        if not rodata:
+            return None
+        base, data = rodata
+        off = addr - base
+        if off < 0 or off >= len(data):
+            # GT strings may live in .data.rel.ro (struct tables) -- those
+            # are handled by named-object resolution, skip here.
+            return None
+        best_exact = None
+        best_interior = None
+        for name, g in self.gt_globals.items():
+            payload = g.get("bytes")
+            if not payload:
+                continue
+            start = 0
+            while True:
+                idx = data.find(payload, start)
+                if idx < 0:
+                    break
+                if idx == off:
+                    best_exact = name
+                    break
+                if idx < off < idx + len(payload):
+                    if best_interior is None or len(payload) > len(
+                        self.gt_globals[best_interior]["bytes"]
+                    ):
+                        best_interior = (name, off - idx)
+                    break
+                start = idx + 1
+            if best_exact:
+                break
+        if best_exact:
+            return (best_exact, 0)
+        return best_interior
+
+    # --- callee declarations ----------------------------------------------
+    def bc_for_gt_name(self, gt_name):
+        matched = self.cd.matched_by_gt.get(gt_name)
+        if matched:
+            return matched["gt_bc_path"]
+        # single-bitcode mode: every name resolves to the one .gt.bc
+        if getattr(self.cd, "single_gt_bc", None):
+            return self.cd.single_gt_bc
+        # via symtab-by-name + dwarf CU
+        for e in self.cd.elf["funcs_by_name"].get(gt_name, []):
+            dw = self.cd.elf["dwarf_by_addr"].get(e["addr"])
+            if dw:
+                tu_index = align_mod.build_tu_index(self.cd.manifest)
+                bc, _ = align_mod.resolve_cu_to_bc(
+                    dw["cu_file"], dw["cu_file_resolved"], tu_index
+                )
+                if bc:
+                    return bc
+        return None
+
+    def gt_sig_for_name(self, gt_name):
+        """Parse the GT define/declare signature for a function name."""
+        if gt_name in self.gt_declares:
+            return self.gt_declares[gt_name]
+        bc = self.bc_for_gt_name(gt_name)
+        if bc:
+            defines = align_mod.bc_defines(bc)
+            if gt_name in defines:
+                return parse_sig_line(defines[gt_name])
+        return None
+
+    def ensure_func_decl(self, decl_name):
+        if decl_name in self.needed_decls or decl_name in self.plans.values():
+            return
+        if any(p["decl_name"] == decl_name for p in self.plans.values()):
+            return
+        if decl_name in self.extra_func_decls:
+            return
+        self.extra_func_decls[decl_name] = True
+        gt_sig = self.gt_sig_for_name(decl_name)
+        if gt_sig and sig_is_simple_for_callee(gt_sig, None) or (gt_sig and not is_aggregate_type(gt_sig["ret"]) and all(not is_aggregate_type(p["type"]) for p in gt_sig["params"])):
+            self.needed_decls[decl_name] = self._decl_line(decl_name, gt_sig)
+        elif decl_name in self.cd.lifted_defines:
+            lsig = self.cd.lifted_defines[decl_name]["sig"] if decl_name in self.cd.lifted_defines else None
+            # lifted define under FUN name: find sig by gt mapping
+            self.needed_decls[decl_name] = f"declare ptr @{decl_name}()"
+        else:
+            # find lifted sig via FUN name mapping backwards
+            lsig = None
+            for ln, d in self.cd.lifted_defines.items():
+                if self.fun_to_gt(ln) == decl_name:
+                    lsig = d["sig"]
+                    break
+            if lsig is None and decl_name in self.cd.lifted_declares:
+                lsig = self.cd.lifted_declares[decl_name]["sig"]
+            if lsig is not None:
+                self.needed_decls[decl_name] = self._decl_line(decl_name, lsig)
+            elif gt_sig:
+                self.needed_decls[decl_name] = self._decl_line(decl_name, gt_sig)
+            else:
+                self.needed_decls[decl_name] = f"declare ptr @{decl_name}()"
+
+    def _decl_line(self, decl_name, sig):
+        cc = ""
+        if sig.get("cc") in ("fastcc", "tailcc", "coldcc"):
+            cc = sig["cc"] + " "
+        params = ", ".join(sig["param_types"])
+        if sig["vararg"]:
+            params = (params + ", ...") if params else "..."
+        return f"declare {cc}{sig['ret']} @{decl_name}({params})"
+
+    def build_plans(self, body_lines):
+        targets = []
+        for line in body_lines:
+            for m in re.finditer(r"\b(?:call|invoke)\b[^@%]*@([A-Za-z0-9_.$-]+)\s*\(", line):
+                if m.group(1) not in targets:
+                    targets.append(m.group(1))
+        for target in targets:
+            if target == "notdec.register.native_frame.keep":
+                continue
+            plan = self._plan_for(target, body_lines)
+            self.plans[target] = plan
+            if plan.get("decl_line") and plan["decl_name"] not in self.needed_decls:
+                self.needed_decls[plan["decl_name"]] = plan["decl_line"]
+            if plan["aligned"]:
+                key = "aligned_internal_callees" if plan["internal"] else "aligned_external_callees"
+                if plan["decl_name"] not in self.stats[key]:
+                    self.stats[key].append(plan["decl_name"])
+            elif plan["decl_name"] not in self.stats["unadapted_callees"]:
+                self.stats["unadapted_callees"].append(
+                    f"{plan['decl_name']}:{plan.get('unadapted_reason','kept_lifted_sig')}"
+                )
+
+    def _plan_for(self, target, body_lines):
+        decl_name = self.decl_name_for(target)
+        internal = target in self.cd.lifted_defines or target.startswith("FUN_") or target in self.cd.lifted_declares and target.startswith("FUN_")
+        # intrinsic / notdec userop: copy cleaned lifted declare line
+        if target.startswith("llvm.") or target.startswith("notdec."):
+            decl = self.cd.lifted_declares.get(target, {}).get("line")
+            if decl is None:
+                decl = f"declare void @{target}()"
+            sig = self.cd.lifted_declares.get(target, {}).get("sig")
+            return {
+                "decl_name": target,
+                "decl_line": decl,
+                "aligned": False,
+                "internal": False,
+                "ret": sig["ret"] if sig else "void",
+                "param_types": sig["param_types"] if sig else [],
+                "vararg": sig["vararg"] if sig else False,
+                "cc": None,
+                "unadapted_reason": "intrinsic_or_userop_kept",
+            }
+        lifted_sig = None
+        if target in self.cd.lifted_defines:
+            lifted_sig = self.cd.lifted_defines[target]["sig"]
+            internal = True
+        elif target in self.cd.lifted_declares:
+            lifted_sig = self.cd.lifted_declares[target]["sig"]
+        # decide alignment (level A only)
+        gt_sig = None
+        if self.level == "A":
+            if internal or target.startswith("FUN_"):
+                gt_sig = self.gt_sig_for_name(decl_name)
+            elif decl_name in self.gt_declares:
+                gt_sig = self.gt_declares[decl_name]
+            if gt_sig is not None and lifted_sig is not None:
+                ret_mismatch_void = (gt_sig["ret"] == "void") != (lifted_sig["ret"] == "void")
+                lifted_vararg = lifted_sig["vararg"]
+                ok = sig_is_simple_for_callee(gt_sig, lifted_sig) and not ret_mismatch_void
+                if gt_sig["vararg"] and not lifted_vararg:
+                    ok = False
+                # declared-only FUN with weird vararg in lifted (e.g. FUN_56f0
+                # is `i64 (...)`): keep lifted when GT is non-vararg and the
+                # lifted declare is pure vararg with no fixed params.
+                if lifted_vararg and not lifted_sig["param_types"] and not gt_sig["vararg"]:
+                    ok = False
+                if ok:
+                    return {
+                        "decl_name": decl_name,
+                        # Self-recursion: the GT wrapper defined in this
+                        # module provides @<gt_name>; declaring it again
+                        # would be an invalid redefinition.
+                        "decl_line": None
+                        if decl_name == self.gt_name
+                        else self._decl_line(decl_name, gt_sig),
+                        "aligned": True,
+                        "internal": internal,
+                        "ret": gt_sig["ret"],
+                        "param_types": list(gt_sig["param_types"]),
+                        "vararg": gt_sig["vararg"],
+                        "cc": gt_sig.get("cc"),
+                        "gt_sig": gt_sig,
+                        "lifted_sig": lifted_sig,
+                        "unadapted_reason": "",
+                    }
+        # kept lifted signature
+        if lifted_sig is not None:
+            if self.fun_to_gt(target) == self.gt_name:
+                # Self-call with the lifted signature goes straight to the
+                # _lifted body defined in this module.
+                return {
+                    "decl_name": f"{self.gt_name}_lifted",
+                    "decl_line": None,
+                    "aligned": False,
+                    "internal": internal,
+                    "ret": lifted_sig["ret"],
+                    "param_types": list(lifted_sig["param_types"]),
+                    "vararg": lifted_sig["vararg"],
+                    "cc": lifted_sig.get("cc"),
+                    "unadapted_reason": "self_call_to_lifted_body",
+                }
+            return {
+                "decl_name": decl_name,
+                "decl_line": self._decl_line(decl_name, lifted_sig)
+                if not (target in self.cd.lifted_declares and decl_name == target and not target.startswith("FUN_"))
+                else self.cd.lifted_declares[target]["line"],
+                "aligned": False,
+                "internal": internal,
+                "ret": lifted_sig["ret"],
+                "param_types": list(lifted_sig["param_types"]),
+                "vararg": lifted_sig["vararg"],
+                "cc": lifted_sig.get("cc"),
+                "unadapted_reason": "kept_lifted_signature" if self.level == "A" else f"level_{self.level}_kept_lifted",
+            }
+        # no lifted sig known: construct from GT or call site (rare)
+        if gt_sig is not None:
+            return {
+                "decl_name": decl_name,
+                "decl_line": self._decl_line(decl_name, gt_sig),
+                "aligned": self.level == "A",
+                "internal": internal,
+                "ret": gt_sig["ret"],
+                "param_types": list(gt_sig["param_types"]),
+                "vararg": gt_sig["vararg"],
+                "cc": gt_sig.get("cc"),
+                "unadapted_reason": "no_lifted_sig",
+            }
+        return {
+            "decl_name": decl_name,
+            "decl_line": f"declare void @{decl_name}()",
+            "aligned": False,
+            "internal": internal,
+            "ret": "void",
+            "param_types": [],
+            "vararg": False,
+            "cc": None,
+            "unadapted_reason": "unknown_callee",
+        }
+
+    # --- body transformation ----------------------------------------------
+    def symbolize_plain_enabled(self):
+        return self.level in ("A", "B")
+
+    def symbolize_inttoptr_enabled(self):
+        return self.level in ("A", "B", "C")
+
+    def generic_line(self, line, addr_int_ssas):
+        # strip metadata attachments (count them)
+        n_meta = len(re.findall(r"![A-Za-z_][A-Za-z0-9_.]*\s+!\d+", line))
+        if n_meta:
+            self.stats["metadata_stripped"] += n_meta
+            line = strip_all_metadata(line)
+        line = strip_attr_groups(line)
+
+        is_store = re.match(r"\s*store\b", line) is not None
+        is_select = re.search(r"\bselect\s+i1\b", line) is not None
+        is_phi = re.search(r"=\s*phi\b", line) is not None
+        m_bin = re.match(
+            r'\s*(%("[^"]+"|[^\s=]+))\s*=\s*(add|sub|or|xor|and|shl|lshr|ashr)\b', line
+        )
+        is_addr_binop = bool(m_bin and m_bin.group(1) in addr_int_ssas)
+
+        if self.symbolize_plain_enabled() and (is_store or is_select or is_addr_binop):
+            line = self._replace_typed_literals(line, rodata_only=is_addr_binop)
+        elif self.symbolize_plain_enabled() and m_bin:
+            # Binary-op literal that is the exact start of a known
+            # string/global/function is an address reconstruction
+            # (e.g. `or disjoint i64 %idx, 26624` forming a rodata ptr).
+            line = self._replace_typed_literals(line, exact_only=True)
+        if self.symbolize_plain_enabled() and is_phi:
+            line = self._replace_phi_literals(line)
+        if self.symbolize_inttoptr_enabled():
+            line = self._replace_inttoptr_consts(line)
+        line = self.rename_fun_tokens(line)
+        # also record plain globals referenced (@stderr etc.) as needed
+        for gm in re.finditer(r"@([A-Za-z0-9_.$-]+)", line):
+            gname = gm.group(1)
+            if re.fullmatch(r"FUN_[0-9a-fA-F]+", gname):
+                continue
+            if gname in self.gt_globals or gname in self.cd.lifted_globals:
+                # only register globals that are not functions: check decl/define
+                if gname not in self.cd.lifted_defines and gname not in self.plans and not any(
+                    p["decl_name"] == gname for p in self.plans.values()
+                ):
+                    res_kind = "global"
+                    if gname in self.gt_globals:
+                        self.register_global(gname, self.gt_globals[gname]["line"])
+                    elif gname in self.cd.lifted_globals:
+                        self.register_global(gname, self.cd.lifted_globals[gname])
+        return line
+
+    def _replace_typed_literals(self, line, rodata_only=False, exact_only=False):
+        def repl(m):
+            typ, num = m.group(1), m.group(2)
+            try:
+                addr = int(num)
+            except ValueError:
+                return m.group(0)
+            res = self.resolve_address(addr)
+            if res is None:
+                return m.group(0)
+            if exact_only and not (
+                res["offset"] == 0 and res["kind"] in ("gt_const", "global", "func")
+            ):
+                return m.group(0)
+            if rodata_only and res.get("section") not in (".rodata", ".data.rel.ro", ".data", ".bss"):
+                return m.group(0)
+            # avoid symbolizing small immediates that merely fall inside a
+            # huge object: require exact start for store/select unless the
+            # resolution is a named-object interior with small offset
+            self.register_for_resolved(res)
+            self.count_kind(res, plain=True)
+            width = typ
+            inner = self.ptr_expr(res)
+            inner_typed = inner if inner.startswith("@") else inner
+            return f"{typ} ptrtoint (ptr {inner_typed} to {width})" if False else f"{typ} ptrtoint (ptr {inner} to {width})"
+
+        # The replacement above keeps the existing "i64 " prefix from the
+        # match groups: we consumed "i64 <num>" and emit "i64 ptrtoint(...)".
+        return re.sub(r"\b(i\d+)\s+(\d{4,})\b", repl, line)
+
+    def _replace_phi_literals(self, line):
+        m = re.search(r"=\s*phi\s+(i\d+)\b", line)
+        width = m.group(1) if m else "i64"
+
+        def repl(m):
+            num = m.group(1)
+            try:
+                addr = int(num)
+            except ValueError:
+                return num
+            res = self.resolve_address(addr)
+            if res is None:
+                return num
+            self.register_for_resolved(res)
+            self.count_kind(res, plain=True)
+            return f"ptrtoint (ptr {self.ptr_expr(res)} to {width})"
+
+        return re.sub(r"\[\s*(\d{4,})\s*,", lambda m: "[" + repl(m) + ",", line)
+
+    def _replace_inttoptr_consts(self, line):
+        def repl(m):
+            addr = int(m.group(1))
+            res = self.resolve_address(addr)
+            if res is None:
+                return m.group(0)
+            self.register_for_resolved(res)
+            self.stats["inttoptr_symbolized"] += 1
+            self.count_kind(res, plain=False)
+            return self.ptr_expr(res)
+
+        return re.sub(r"inttoptr\s*\(\s*i\d+\s+(\d+)\s+to\s+ptr\s*\)", repl, line)
+
+    def compute_addr_int_ssas(self, body_lines):
+        """SSAs whose integer value derives from a ptrtoint/inttoptr chain."""
+        # def map: result -> operand SSAs (binary ops)
+        defs = {}
+        seeds = set()
+        for line in body_lines:
+            for m in re.finditer(r"inttoptr\s+i\d+\s+(%\"[^\"]+\"|%[A-Za-z0-9_.$-]+)\s+to\s+ptr", line):
+                seeds.add(m.group(1))
+            dm = re.match(r'\s*(%("[^"]+"|[^\s=]+))\s*=\s*(?:add|sub|or|xor|and|shl|lshr|ashr)\b[^\n]*', line)
+            if dm:
+                res = dm.group(1)
+                ops = re.findall(r'%("[^"]+"|[A-Za-z0-9_.$-]+)', line[line.index("=") + 1 :])
+                defs[res] = [o if o.startswith("%") else "%" + o for o in ops]
+        addr_ints = set(seeds)
+        changed = True
+        while changed:
+            changed = False
+            for res, ops in defs.items():
+                if res in addr_ints:
+                    for o in ops:
+                        if o not in addr_ints:
+                            addr_ints.add(o)
+                            changed = True
+        return addr_ints
+
+    # --- call transformation ----------------------------------------------
+    def transform_call_line(self, line, addr_int_ssas):
+        """Return list of output lines (insertions + rebuilt call)."""
+        stripped_meta = strip_all_metadata(line)
+        indent_m = re.match(r"^(\s*)", line)
+        indent = indent_m.group(1) if indent_m else "  "
+        # result / tail / call|invoke
+        m = re.match(
+            r'^(\s*)(?:(%("[^"]+"|[^\s=]+))\s*=\s*)?(tail\s+|musttail\s+|notail\s+)?(call|invoke)\b(.*)$',
+            stripped_meta,
+        )
+        if not m:
+            return [self.generic_line(line, addr_int_ssas)]
+        result_name = m.group(2)
+        kind = m.group(5)
+        rest = m.group(6)
+        # callee: direct @name( or indirect %fp(
+        cm = re.search(r'@("[^"]+"|[A-Za-z0-9_.$-]+)\s*\(', rest)
+        if not cm:
+            return [self.generic_line(line, addr_int_ssas)]
+        callee_orig = cm.group(1).strip('"')
+        if callee_orig == "notdec.register.native_frame.keep":
+            self.stats["dropped_native_frame_keep"] += 1
+            return []
+        plan = self.plans.get(callee_orig)
+        if plan is None:
+            return [self.generic_line(line, addr_int_ssas)]
+        open_idx = rest.index("(", cm.start())
+        close_idx = find_matching(rest, open_idx)
+        if close_idx < 0:
+            return [self.generic_line(line, addr_int_ssas)]
+        args_str = rest[open_idx + 1 : close_idx]
+        suffix = rest[close_idx + 1 :]
+        suffix = strip_attr_groups(strip_all_metadata(suffix)).strip()
+        prefix_before = rest[: cm.start()]
+        # original return type: remove parenthesised type list if present
+        prefix_clean = prefix_before
+        pm = prefix_clean.find("(")
+        if pm >= 0:
+            pc = find_matching(prefix_clean, pm)
+            if pc >= 0:
+                prefix_clean = prefix_clean[:pm] + prefix_clean[pc + 1 :]
+        orig_ret = extract_ret_type(prefix_clean)
+        orig_cc_m = re.search(r"\b(fastcc|tailcc|coldcc)\b", prefix_clean)
+        orig_cc = orig_cc_m.group(1) if orig_cc_m else None
+
+        insertions = []
+        arg_strs = split_top_level(args_str) if args_str.strip() else []
+        new_args = []
+        for idx, raw_arg in enumerate(arg_strs):
+            if idx < len(plan["param_types"]):
+                des_type = plan["param_types"][idx]
+                signext = False
+                if plan.get("aligned") and plan.get("gt_sig"):
+                    gp = plan["gt_sig"]["params"][idx] if idx < len(plan["gt_sig"]["params"]) else None
+                    if gp and "signext" in gp["attrs"]:
+                        signext = True
+            elif plan["vararg"]:
+                des_type = None
+                signext = False
+            else:
+                # lifted passes more args than the aligned signature:
+                # drop extras (stack/register artefacts of the lifter)
+                des_type = "DROP"
+                signext = False
+            new_arg, ins = self._transform_arg(raw_arg, des_type, insertions, signext=signext)
+            insertions.extend(ins)
+            if new_arg is not None:
+                new_args.append(new_arg)
+        # pad missing fixed args for aligned callees
+        if plan["aligned"] and len(arg_strs) < len(plan["param_types"]):
+            for ptype in plan["param_types"][len(arg_strs) :]:
+                new_args.append(f"{ptype} {'null' if ptype == 'ptr' else '0'}")
+
+        new_ret = plan["ret"]
+        cc_tok = ""
+        callee_cc = plan.get("cc") or orig_cc
+        if callee_cc in ("fastcc", "tailcc", "coldcc"):
+            cc_tok = callee_cc + " "
+        type_list = ""
+        if plan["vararg"]:
+            fixed = ", ".join(plan["param_types"])
+            type_list = f" ({fixed + ', ...' if fixed else '...'})"
+        call_core = f"{kind} {cc_tok}{new_ret}{type_list} @{plan['decl_name']}({', '.join(new_args)}){(' ' + suffix) if suffix else ''}"
+        out = list(insertions)
+        if callee_orig != plan["decl_name"]:
+            self.stats["callee_renames"] += 1
+        # result handling
+        if result_name and new_ret == orig_ret:
+            out.append(f"{indent}{result_name} = {call_core}")
+        elif result_name:
+            fresh_res = self.fresh("canon.res")
+            out.append(f"{indent}{fresh_res} = {call_core}")
+            rhs = conv_rhs(new_ret, orig_ret, fresh_res)
+            if rhs is None:
+                out.append(f"{indent}{result_name} = bitcast {new_ret} {fresh_res} to {orig_ret}")
+            else:
+                out.append(f"{indent}{result_name} = {rhs}")
+        else:
+            out.append(f"{indent}{call_core}")
+        return out
+
+    def _transform_arg(self, raw_arg, des_type, _prior_insertions, signext=False):
+        """Transform one call argument. Returns (rendered_arg|None, insertions)."""
+        insertions = []
+        if des_type == "DROP":
+            return None, insertions
+        toks = split_ws_top(raw_arg.strip())
+        if not toks:
+            return None, insertions
+        cur_type = toks[0]
+        rest_toks = toks[1:]
+        # strip leading param-attr tokens
+        while rest_toks:
+            t0 = rest_toks[0]
+            base = t0.split("(", 1)[0]
+            if t0.startswith(PARAM_ATTR_PREFIXES) or base in PARAM_ATTR_PREFIXES or t0 in (
+                "noundef", "nonnull", "zeroext", "signext", "inreg", "nest",
+                "returned", "nocapture", "readonly", "writeonly", "immarg",
+                "noalias", "dereferenceable_or_null",
+            ) or t0.startswith("captures(") or t0.startswith("align "):
+                rest_toks = rest_toks[1:]
+                continue
+            if t0 == "align" and len(rest_toks) > 1:
+                rest_toks = rest_toks[2:]
+                continue
+            break
+        value = " ".join(rest_toks).strip()
+        # --- symbolic handling ---
+        # inttoptr (i64 ADDR to ptr)
+        mm = re.fullmatch(r"inttoptr\s*\(\s*i\d+\s+(\d+)\s+to\s+ptr\s*\)", value)
+        if mm and self.symbolize_inttoptr_enabled():
+            res = self.resolve_address(int(mm.group(1)))
+            if res is not None:
+                self.register_for_resolved(res)
+                self.stats["inttoptr_symbolized"] += 1
+                self.count_kind(res, plain=False)
+                value = self.ptr_expr(res)
+                cur_type = "ptr"
+        # plain integer literal that is an address
+        if re.fullmatch(r"-?\d+", value) and self.symbolize_plain_enabled():
+            try:
+                ival = int(value)
+            except ValueError:
+                ival = -1
+            if ival > 0:
+                res = self.resolve_address(ival)
+                if res is not None:
+                    self.register_for_resolved(res)
+                    self.count_kind(res, plain=True)
+                    if des_type == "ptr" or des_type is None:
+                        value = self.ptr_expr(res)
+                        cur_type = "ptr"
+                        if des_type is None:
+                            des_type = "ptr"
+                    elif int_bits(des_type) is not None:
+                        value = f"ptrtoint (ptr {self.ptr_expr(res)} to {des_type})"
+                        cur_type = des_type
+        # rename FUN_ values inside (function pointers, ptrtoint forms)
+        value = self.rename_fun_tokens(value)
+        # ptrtoint(@FUN ...) renamed already; @global keep.
+        if des_type is None:
+            return f"{cur_type} {value}", insertions
+        # --- convert cur_type -> des_type ---
+        if cur_type == des_type:
+            return f"{des_type} {value}", insertions
+        if value == "null":
+            if des_type == "ptr":
+                return "ptr null", insertions
+            if int_bits(des_type):
+                return f"{des_type} 0", insertions
+            return f"{des_type} null", insertions
+        if value in ("undef", "poison", "zeroinitializer"):
+            return f"{des_type} {value}", insertions
+        if re.fullmatch(r"-?\d+", value):
+            if des_type == "ptr":
+                if value == "0":
+                    return "ptr null", insertions
+                fr = self.fresh()
+                insertions.append(f"  {fr} = inttoptr {cur_type} {value} to ptr")
+                return f"ptr {fr}", insertions
+            return f"{des_type} {value}", insertions
+        # const-expr shortcuts
+        pm = re.fullmatch(r"ptrtoint\s*\(\s*ptr\s+(.+?)\s+to\s+i\d+\s*\)", value)
+        if pm and des_type == "ptr" and cur_type != "ptr":
+            return f"ptr {pm.group(1)}", insertions
+        if cur_type == "ptr" and int_bits(des_type) is not None and (
+            value.startswith("@") or value.startswith("getelementptr")
+        ):
+            return f"{des_type} ptrtoint (ptr {value} to {des_type})", insertions
+        if value.startswith("%"):
+            fr = self.fresh()
+            rhs = conv_rhs(cur_type, des_type, value, signext=signext)
+            if rhs is None:
+                rhs = f"bitcast {cur_type} {value} to {des_type}"
+            insertions.append(f"  {rhs}")
+            # conv_rhs already contains op+types; need assignment prefix:
+            insertions[-1] = f"  {fr} = {insertions[-1].strip()}"
+            return f"{des_type} {fr}", insertions
+        # const-expr / global with mismatched type: emit conversion via a
+        # temporary using the const-expr as operand value.
+        fr = self.fresh()
+        rhs = conv_rhs(cur_type, des_type, value, signext=signext)
+        if rhs is None:
+            rhs = f"bitcast {cur_type} {value} to {des_type}"
+        insertions.append(f"  {fr} = {rhs}")
+        return f"{des_type} {fr}", insertions
+
+    # --- whole-function build ----------------------------------------------
+    def build(self, lifted_sig, body_lines, gt_sig):
+        self.build_plans(body_lines)
+        addr_int_ssas = self.compute_addr_int_ssas(body_lines)
+        out_body = []
+        for line in body_lines:
+            # drop native_frame.keep (also handled inside call transform)
+            if "@notdec.register.native_frame.keep" in line and re.search(r"\bcall\b", line):
+                self.stats["dropped_native_frame_keep"] += 1
+                continue
+            if re.search(r"\b(call|invoke)\b", line) and re.search(r"@[A-Za-z0-9_.$-]+\s*\(", line):
+                out_body.extend(self.transform_call_line(line, addr_int_ssas))
+            else:
+                out_body.append(self.generic_line(line, addr_int_ssas))
+        # _lifted header
+        lifted_params = []
+        for p in lifted_sig["params"]:
+            nm = p["name"] if p["name"] else self.fresh("lift_arg")
+            lifted_params.append(f"{p['type']} {nm}")
+        if lifted_sig["vararg"]:
+            lifted_params.append("...")
+        lifted_header = (
+            f"define internal {lifted_sig['ret']} @{self.gt_name}_lifted("
+            + ", ".join(lifted_params)
+            + ")"
+        )
+        # wrapper
+        wrapper_lines, wrapper_notes = self._build_wrapper(gt_sig, lifted_sig)
+        self.stats["wrapper_conversions"] = wrapper_notes
+        # module assembly
+        lines = []
+        lines.append(f"; lifted_canon for {self.gt_name} (level {self.level})")
+        lines.append('source_filename = "lifted_canon"')
+        if self.cd.lifted_datalayout:
+            lines.append(self.cd.lifted_datalayout)
+        # triple from gt lines if present (stored via gt_define parse? use known)
+        lines.append('target triple = "x86_64-unknown-linux-gnu"')
+        lines.append("")
+        for t in self.gt_types:
+            # only include types actually referenced by copied globals
+            lines.append(t)
+        if self.gt_types:
+            lines.append("")
+        for name, def_line in self.needed_globals.items():
+            if name in self.needed_decls:
+                continue
+            lines.append(def_line)
+        if self.needed_globals:
+            lines.append("")
+        for decl_name, decl_line in self.needed_decls.items():
+            lines.append(decl_line)
+        if self.needed_decls:
+            lines.append("")
+        lines.append(lifted_header + " {")
+        lines.extend(out_body)
+        lines.append("}")
+        lines.append("")
+        lines.extend(wrapper_lines)
+        return "\n".join(lines) + "\n"
+
+    def _build_wrapper(self, gt_sig, lifted_sig):
+        gt_params = gt_sig["params"]
+        lifted_params = lifted_sig["params"]
+        notes = []
+        lines = []
+        cc = ""
+        if gt_sig.get("cc") in ("fastcc", "tailcc", "coldcc"):
+            cc = gt_sig["cc"] + " "
+        param_decls = [f"{p['type']} %gt_arg{i}" for i, p in enumerate(gt_params)]
+        lines.append(f"define {cc}{gt_sig['ret']} @{self.gt_name}({', '.join(param_decls)}) {{")
+        lines.append("entry:")
+        call_args = []
+        for i, lp in enumerate(lifted_params):
+            lt = lp["type"]
+            if i < len(gt_params):
+                gt_t = gt_params[i]["type"]
+                src = f"%gt_arg{i}"
+                if gt_t == lt:
+                    call_args.append(f"{lt} {src}")
+                elif re.fullmatch(r"%[A-Za-z0-9_.$-]+", src):
+                    fr = self.fresh("canon.wrap")
+                    signext = "signext" in gt_params[i]["attrs"]
+                    rhs = conv_rhs(gt_t, lt, src, signext=signext) or f"bitcast {gt_t} {src} to {lt}"
+                    lines.append(f"  {fr} = {rhs}")
+                    call_args.append(f"{lt} {fr}")
+                    notes.append(f"arg{i}:{gt_t}->{lt}")
+                else:
+                    call_args.append(f"{lt} {src}")
+            else:
+                call_args.append(f"{lt} {'null' if lt == 'ptr' else '0'}")
+                notes.append(f"arg{i}:lifted_extra_{lt}_zero")
+        for i in range(len(lifted_params), len(gt_params)):
+            notes.append(f"arg{i}:gt_only_{gt_params[i]['type']}_dropped")
+        vararg_suffix = ""
+        if lifted_sig["vararg"]:
+            # GT vararg functions are skipped earlier, so this is a lifted
+            # vararg helper: call with explicit type list and no extras.
+            fixed = ", ".join(lifted_sig["param_types"])
+            vararg_suffix = f" ({fixed}, ...)" if fixed else " (...) "
+        call_core = f"call {lifted_sig['ret']}{vararg_suffix} @{self.gt_name}_lifted({', '.join(call_args)})"
+        gt_ret, lifted_ret = gt_sig["ret"], lifted_sig["ret"]
+        if gt_ret == "void":
+            if lifted_ret == "void":
+                lines.append(f"  {call_core}")
+            else:
+                fr = self.fresh("canon.wrap")
+                lines.append(f"  {fr} = {call_core}")
+                notes.append(f"ret:{lifted_ret}->void_discard")
+            lines.append("  ret void")
+        elif lifted_ret == "void":
+            # Lifted body defines no return value (RAX is dead on this
+            # path); the wrapper returns a zero constant of the GT type.
+            lines.append(f"  {call_core}")
+            zero = "null" if gt_ret == "ptr" else "0"
+            if gt_ret in FLOAT_TYPES:
+                zero = "0x0000000000000000" if gt_ret in ("double", "fp128", "x86_fp80", "ppc_fp128") else "0"
+            lines.append(f"  ret {gt_ret} {zero}")
+            notes.append(f"ret:void->{gt_ret}_zero")
+        elif gt_ret == lifted_ret:
+            lines.append(f"  ret {call_core}" if False else f"  %canon.wrap0 = {call_core}")
+            # simpler: assign then ret
+            lines[-1] = f"  %canon.wrap0 = {call_core}"
+            lines.append(f"  ret {gt_ret} %canon.wrap0")
+        else:
+            fr = self.fresh("canon.wrap")
+            lines.append(f"  {fr} = {call_core}")
+            rhs = conv_rhs(lifted_ret, gt_ret, fr) or f"bitcast {lifted_ret} {fr} to {gt_ret}"
+            lines.append(f"  {fr}.ret = {rhs}")
+            lines.append(f"  ret {gt_ret} {fr}.ret")
+            notes.append(f"ret:{lifted_ret}->{gt_ret}")
+        lines.append("}")
+        return lines, notes
+
+def generate_gt_ll(gt_name, gt_bc, out_path):
+    """llvm-extract + strip-debug. Returns (ok, message, cmd_str)."""
+    cmd_extract = f"{LLVM_EXTRACT} -func={gt_name} -S --keep-const-init {gt_bc}"
+    cmd_strip = f"{OPT} --strip-debug -S"
+    proc1 = subprocess.run(
+        [LLVM_EXTRACT, f"-func={gt_name}", "-S", "--keep-const-init", gt_bc],
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+    if proc1.returncode != 0:
+        return False, (proc1.stderr or "")[:500], cmd_extract
+    with tempfile.NamedTemporaryFile("w", suffix=".ll", delete=False) as fh:
+        fh.write(proc1.stdout)
+        raw_path = fh.name
+    try:
+        proc2 = subprocess.run(
+            [OPT, "--strip-debug", "-S", raw_path, "-o", out_path],
+            capture_output=True,
+            text=True,
+            timeout=300,
+        )
+        if proc2.returncode != 0:
+            return False, (proc2.stderr or "")[:500], f"{cmd_extract} | {cmd_strip}"
+        return True, "", f"{cmd_extract} | {cmd_strip} -o gt.ll"
+    finally:
+        try:
+            os.unlink(raw_path)
+        except OSError:
+            pass
+
+def pair_dir_name(gt_name, occurrence):
+    """Directory name for a pair; duplicate GT names (static copies in
+    different TUs, e.g. ``to_uchar`` in cut.c and set-fields.c) get a
+    ``__2`` suffix for the second occurrence in alignment order."""
+    return gt_name if occurrence == 0 else f"{gt_name}__{occurrence + 1}"
+
+
+# Shim so the integrated v2/v2b/v2c sections can keep their original
+# ``cp.<name>`` references.
+cp = types.SimpleNamespace(
+    CC_TOKENS=CC_TOKENS, NON_TYPE_TOKENS=NON_TYPE_TOKENS,
+    CanonContext=CanonContext, CaseData=CaseData,
+    find_matching=find_matching, split_top_level=split_top_level,
+    split_ws_top=split_ws_top,
+)
+
+
+
+# --- v2 stage: strip / mem2reg / rodata / demanded-ret ----------
+
+ATTR_WORDS = {
+    "noundef", "nonnull", "signext", "zeroext", "noalias", "nocapture",
+    "readonly", "writeonly", "readnone", "argmemonly", "inreg", "nest",
+    "returned", "immarg", "nofree", "nosync", "willreturn", "nounwind",
+    "optnone", "noinline", "norecurse", "uwtable", "mustprogress",
+    "sanitize_address", "sanitize_thread", "sanitize_memory",
+    "sanitize_hwaddress", "minsize", "optsize", "inlinehint",
+}
+
+LINKAGE_VIS_TOKENS = {
+    "internal", "private", "weak", "weak_odr", "linkonce", "linkonce_odr",
+    "available_externally", "common", "appending", "extern_weak",
+    "external", "hidden", "protected", "dso_local", "dso_preemptable",
+    "unnamed_addr", "local_unnamed_addr", "dllimport", "dllexport",
+}
+
+CC_KEEP = {"fastcc", "tailcc", "coldcc"}
+
+def quote_name(name):
+    if re.fullmatch(r"[A-Za-z0-9_.$-]+", name):
+        return "@" + name
+    return '@"' + name.replace("\\", "\\\\").replace('"', "\\22") + '"'
+
+def parse_header(line):
+    """Parse a define/declare line into (kind, name, cc, ret, params, vararg).
+
+    ``params`` is a list of (type, name_or_empty); attribute tokens are
+    discarded except ``addrspace(N)`` which is part of the type.
+    """
+    m = re.search(r'@("(?:[^"]+)"|[A-Za-z0-9_.$-]+)\s*\(', line)
+    if not m:
+        return None
+    kind = "define" if line.lstrip().startswith("define") else "declare"
+    name = m.group(1).strip('"')
+    open_idx = line.index("(", m.start())
+    close_idx = cp.find_matching(line, open_idx)
+    if close_idx < 0:
+        return None
+    prefix = re.sub(r"^\s*(define|declare)\b", "", line[: m.start()])
+    toks = cp.split_ws_top(prefix)
+    cc = None
+    type_toks = []
+    for t in toks:
+        if t in cp.CC_TOKENS:
+            if t in CC_KEEP:
+                cc = t
+            continue
+        base = t.split("(", 1)[0]
+        if t in LINKAGE_VIS_TOKENS or t in ATTR_WORDS or base in ATTR_WORDS \
+                or base in cp.NON_TYPE_TOKENS or t.startswith("#"):
+            continue
+        if base == "range":
+            continue
+        type_toks.append(t)
+    ret = " ".join(type_toks) if type_toks else "void"
+    # range(...) return attribute may be a separate first token already
+    # dropped above (base 'range'); also handle ret tokens glued with it.
+    params = []
+    vararg = False
+    params_str = line[open_idx + 1:close_idx]
+    if params_str.strip():
+        for part in cp.split_top_level(params_str):
+            if part.strip() == "...":
+                vararg = True
+                continue
+            ptoks = cp.split_ws_top(part.strip())
+            if not ptoks:
+                continue
+            ptype = ptoks[0]
+            rest = ptoks[1:]
+            if rest and rest[0].startswith("addrspace("):
+                ptype = ptype + " " + rest[0]
+                rest = rest[1:]
+            pname = ""
+            if rest and rest[-1].startswith("%"):
+                pname = rest[-1]
+                rest = rest[:-1]
+            params.append((ptype, pname))
+    return {"kind": kind, "name": name, "cc": cc, "ret": ret,
+            "params": params, "vararg": vararg}
+
+def format_header(h, ret_override=None):
+    cc = (h["cc"] + " ") if h.get("cc") else ""
+    ret = ret_override or h["ret"]
+    parts = []
+    for ptype, pname in h["params"]:
+        if h["kind"] == "define" and pname:
+            parts.append(f"{ptype} {pname}")
+        else:
+            parts.append(ptype)
+    if h["vararg"]:
+        parts.append("...")
+    head = f"{h['kind']} {cc}{ret} {quote_name(h['name'])}({', '.join(parts)})"
+    if h["kind"] == "define":
+        head += " {"
+    return head
+
+META_ATTACH_RE = re.compile(r",?\s*![A-Za-z_][A-Za-z0-9_.]*\s+!\d+")
+
+ATTR_GROUP_RE = re.compile(r"\s+#\d+\b")
+
+PAREN_ATTR_RE = re.compile(
+    r"\b(captures|dereferenceable_or_null|dereferenceable|range|memory)\([^()]*\)\s*")
+
+def collapse_spaces_outside_string(line):
+    out, in_str, pending = [], False, False
+    i = 0
+    while i < len(line):
+        ch = line[i]
+        if in_str:
+            out.append(ch)
+            if ch == "\\" and i + 1 < len(line):
+                out.append(line[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            if pending and out:
+                out.append(" ")
+            pending = False
+            in_str = True
+            out.append(ch)
+        elif ch == " ":
+            pending = True
+        else:
+            if pending and out:
+                out.append(" ")
+            pending = False
+            out.append(ch)
+        i += 1
+    return "".join(out).rstrip()
+
+def strip_call_attrs(line):
+    """Remove parameter/return/function attribute tokens from a call line.
+
+    SSA/global names and string literals are masked first: a callee may
+    literally be named e.g. ``@nonnull`` (gnulib), and naive word
+    deletion would corrupt it into ``@(``.
+    """
+    indent_m = re.match(r"^(\s*)", line)
+    indent = indent_m.group(1) if indent_m else ""
+    masked = []
+
+    def _mask(m):
+        masked.append(m.group(0))
+        return f"\x01{len(masked) - 1}\x01"
+
+    line = re.sub(r'"(?:\\.|[^"])*"|@[A-Za-z0-9_.$-]+|%("[^"]+"|[A-Za-z0-9_.$-]+)',
+                  _mask, line)
+    n = 0
+    prev = None
+    while prev != line:
+        prev = line
+        line, k = PAREN_ATTR_RE.subn("", line)
+        n += k
+    # align N param attr (masked values start with \x01)
+    line, k = re.subn(r"\balign\s+\d+\b(?=\s+(\x01|-?\d|undef|poison|null|zeroinitializer|true|false))",
+                      "", line)
+    n += k
+    for w in sorted(ATTR_WORDS):
+        line, k = re.subn(r"\b" + re.escape(w) + r"\b\s?", "", line)
+        n += k
+    line, k = ATTR_GROUP_RE.subn("", line)
+    n += k
+    line = collapse_spaces_outside_string(line)
+    for i, orig in enumerate(masked):
+        line = line.replace(f"\x01{i}\x01", orig)
+    if indent:
+        line = indent + line.lstrip()
+    return line, n
+
+def strip_text(text):
+    """Strip metadata definitions/attachments, strict attributes, volatile,
+    ``noalias.scope.decl`` calls and function headers (rebuilt clean).
+
+    Returns (new_text, stats).  This is a purely textual transform; its
+    result is always checked with ``opt -passes=verify`` by callers.
+    """
+    stats = collections.Counter()
+    out_lines = []
+    for line in text.splitlines():
+        if line.startswith("!"):
+            stats["metadata_defs_dropped"] += 1
+            continue
+        if re.match(r"attributes\s+#\d+\s*=", line):
+            stats["attr_groups_dropped"] += 1
+            continue
+        if "@llvm.experimental.noalias.scope.decl" in line or "@llvm.dbg." in line:
+            stats["intrinsic_calls_dropped"] += 1
+            continue
+        # metadata attachments anywhere on the line
+        line, k = META_ATTACH_RE.subn("", line)
+        if k:
+            stats["metadata_attachments_stripped"] += k
+        stripped = line.strip()
+        if stripped.startswith("define ") or stripped.startswith("declare "):
+            h = parse_header(line)
+            if h is None:
+                out_lines.append(line.rstrip())
+                continue
+            if h["name"].startswith("llvm.experimental.noalias.scope.decl") \
+                    or h["name"].startswith("llvm.dbg."):
+                stats["intrinsic_calls_dropped"] += 1
+                continue
+            out_lines.append(format_header(h))
+            stats["headers_rebuilt"] += 1
+            continue
+        if re.search(r"\b(call|invoke)\b", line):
+            line, k = strip_call_attrs(line)
+            stats["call_attrs_stripped"] += k
+        else:
+            line, k = ATTR_GROUP_RE.subn("", line)
+            stats["attr_groups_stripped"] += k
+        if re.search(r"\b(load|store|atomicrmw|cmpxchg)\b", line):
+            line, k = re.subn(r"\bvolatile\s+", "", line)
+            if k:
+                stats["volatile_stripped"] += k
+        # a metadata attachment may have left a trailing comma
+        s = line.rstrip()
+        if s.endswith(","):
+            s = s[:-1].rstrip()
+        out_lines.append(s)
+    return "\n".join(out_lines) + "\n", dict(stats)
+
+def opt_pass(text, passes, suffix="in"):
+    """Run LLVM22 opt ``-passes=<passes> -S`` on in-memory IR text."""
+    with tempfile.NamedTemporaryFile("w", suffix=f"_{suffix}.ll", delete=False) as fh:
+        fh.write(text)
+        path = fh.name
+    try:
+        r = subprocess.run([OPT, f"-passes={passes}", "-S", path],
+                           capture_output=True, text=True, timeout=120)
+        if r.returncode != 0:
+            return False, "", (r.stderr or "")[:400]
+        return True, r.stdout, ""
+    except Exception as exc:  # pragma: no cover
+        return False, "", repr(exc)
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+def verify_text(text):
+    if text is None:
+        return False, "empty"
+    with tempfile.NamedTemporaryFile("w", suffix="_v.ll", delete=False) as fh:
+        fh.write(text)
+        path = fh.name
+    try:
+        r = subprocess.run([OPT, "-passes=verify", "-disable-output", path],
+                           capture_output=True, text=True, timeout=120)
+        msg = ((r.stderr or "") + (r.stdout or "")).strip()
+        return r.returncode == 0, msg[:400]
+    except Exception as exc:  # pragma: no cover
+        return False, repr(exc)
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+def collect_bc_paths(manifest):
+    build_dir = manifest.get("build_dir", "")
+    paths = set()
+    for tu in manifest.get("tus", []):
+        if tu.get("gt_bc"):
+            paths.add(os.path.join(build_dir, tu["gt_bc"]))
+    for o in manifest.get("direct_objects", []):
+        if o.get("gt_bc"):
+            paths.add(os.path.join(build_dir, o["gt_bc"]))
+    for arc in manifest.get("archives", {}).values():
+        for mem in arc.get("members", []):
+            if mem.get("gt_bc"):
+                paths.add(os.path.join(build_dir, mem["gt_bc"]))
+    return sorted(p for p in paths if os.path.exists(p))
+
+def llvm_dis(path):
+    try:
+        r = subprocess.run([LLVM_DIS, path, "-o", "-"], capture_output=True,
+                           text=True, timeout=120)
+        return r.stdout if r.returncode == 0 else ""
+    except Exception:
+        return ""
+
+def split_functions(text):
+    """Yield (name_or_None, [body_lines]) for each define; lines outside
+    any define are yielded with name None (globals/declares)."""
+    cur_name, cur_body = None, []
+    outside = []
+    for line in text.splitlines():
+        if cur_name is None and line.startswith("define "):
+            m = re.search(r'@("(?:[^"]+)"|[A-Za-z0-9_.$-]+)\s*\(', line)
+            cur_name = m.group(1).strip('"') if m else "?"
+            cur_body = [line]
+            continue
+        if cur_name is not None:
+            cur_body.append(line)
+            if line == "}":
+                yield cur_name, cur_body
+                cur_name, cur_body = None, []
+            continue
+        outside.append(line)
+    if outside:
+        yield None, outside
+    if cur_name is not None:
+        yield cur_name, cur_body
+
+def ssa_width_from_def(rhs):
+    """Bit width of the SSA defined by an RHS expression, or None (ptr)."""
+    m = re.search(r"\bto\s+(i\d+)\b", rhs)
+    binm = re.match(
+        r"(add|sub|mul|and|or|xor|shl|lshr|ashr|udiv|sdiv|urem|srem|fadd|fsub|fmul|fdiv)\b"
+        r"(?:\s+(?:nuw|nsw|exact|disjoint))*\s+(i\d+|ptr|float|double|half)", rhs)
+    if binm:
+        return int_bits(binm.group(2))
+    if re.match(r"(trunc|zext|sext|freeze|fptrunc|fpext)\b", rhs) and m:
+        return int_bits(m.group(1))
+    if re.match(r"(ptrtoint)\b", rhs) and m:
+        return int_bits(m.group(1))
+    if re.match(r"(inttoptr|bitcast)\b", rhs):
+        bm = re.match(r"\w+\s+\S+\s+\S+\s+to\s+(i\d+|ptr)", rhs)
+        if bm:
+            return int_bits(bm.group(1))
+        return None
+    if rhs.startswith("phi "):
+        pm = re.match(r"phi\s+(i\d+|ptr|float|double)", rhs)
+        return int_bits(pm.group(1)) if pm else None
+    if rhs.startswith("select "):
+        sm = re.match(r"select\s+i1\s+[^,]+,\s*(i\d+|ptr)", rhs)
+        return int_bits(sm.group(1)) if sm else None
+    if rhs.startswith("icmp") or rhs.startswith("fcmp"):
+        return 1
+    if rhs.startswith("load "):
+        lm = re.match(r"load\s+(?:volatile\s+|atomic\s+)?(i\d+|ptr|float|double)", rhs)
+        return int_bits(lm.group(1)) if lm else None
+    if "call " in rhs or rhs.startswith("call") or " invoke" in rhs:
+        # ret type: token before callee / for indirect calls the type list
+        cm = re.search(r"@([A-Za-z0-9_.$-]+)\s*\(", rhs)
+        if cm:
+            prefix = rhs[:cm.start()]
+            prefix = re.sub(r"^\S+\s+(?:tail\s+|musttail\s+|notail\s+)?call\b", "", prefix)
+            toks = [t for t in cp.split_ws_top(prefix)
+                    if t not in cp.CC_TOKENS and t.split("(", 1)[0] not in cp.NON_TYPE_TOKENS
+                    and not t.startswith("#")]
+            if toks:
+                return int_bits(toks[-1])
+        return None
+    if rhs.startswith("alloca"):
+        return None
+    if rhs.startswith("getelementptr"):
+        return None
+    if rhs.startswith("extractvalue") or rhs.startswith("extractelement"):
+        return None
+    return None
+
+def demanded_bits_in_function(body_lines, tracked_results):
+    """Backward demanded-bits fixpoint for one GT function body.
+
+    ``tracked_results``: {result_ssa: width_bits} for calls to pair
+    functions.  Returns {result_ssa: demanded_mask}.
+    Propagation rules (conservative unless noted): trunc narrows the
+    mask; and-with-constant masks it; add/sub/mul/or/xor propagate it
+    unchanged (low bits of the result depend only on low bits of the
+    operands); shifts shift it; phi/select/freeze/bitcast propagate;
+    zext/sext demand the full source width; icmp demands full operand
+    width; ret/store/call-arg/switch/br terminals demand full width.
+    """
+    def_infos = {}   # result ssa -> (op, rhs, [operand ssas])
+    widths = dict(tracked_results)
+    for line in body_lines:
+        m = re.match(r'\s*(%("[^"]+"|[^\s=]+))\s*=\s*(.+)$', line)
+        if not m:
+            continue
+        result, rhs = m.group(1), m.group(3).strip()
+        op = rhs.split()[0] if rhs.split() else ""
+        if op in ("tail", "musttail", "notail"):
+            parts = rhs.split()
+            op = parts[1] if len(parts) > 1 else op
+        operands = re.findall(SSA_RE, rhs)
+        operands = ["%" + (g[0] if isinstance(g, tuple) else g) for g in operands]
+        def_infos[result] = (op, rhs, operands)
+        if result not in widths:
+            w = ssa_width_from_def(rhs)
+            if w:
+                widths[result] = w
+
+    def full_mask(ssa):
+        w = widths.get(ssa)
+        return (1 << w) - 1 if w and w <= 256 else None
+
+    def const_after_comma(rhs):
+        m = re.search(r",\s*(-?\d+)\s*(?:,|$)", rhs)
+        return int(m.group(1)) if m else None
+
+    demand = collections.defaultdict(int)
+
+    def add_demand(ssa, mask):
+        if mask and ssa in widths or (mask and ssa in tracked_results):
+            new = demand[ssa] | mask
+            if new != demand[ssa]:
+                demand[ssa] = new
+                return True
+        elif mask and ssa not in widths:
+            # unknown width: still record raw mask so tracked chains
+            # through unknown-width SSAs keep their low bits
+            new = demand[ssa] | mask
+            if new != demand[ssa]:
+                demand[ssa] = new
+                return True
+        return False
+
+    for _pass in range(40):
+        changed = False
+        for line in body_lines:
+            s = line.strip()
+            # ---- terminals: full demand ----
+            if s.startswith("ret "):
+                for ssa in re.findall(SSA_RE, s):
+                    ssa = "%" + ssa if not ssa.startswith("%") else ssa
+                    fm = full_mask(ssa)
+                    if fm and add_demand(ssa, fm):
+                        changed = True
+                continue
+            if s.startswith("store "):
+                sm = re.search(r"store\s+(?:volatile\s+)?\S+\s+(" + SSA_RE + r")\s*,", s)
+                if sm:
+                    ssa = sm.group(1)
+                    fm = full_mask(ssa)
+                    if fm and add_demand(ssa, fm):
+                        changed = True
+                continue
+            if s.startswith("switch "):
+                sm = re.search(r"switch\s+\S+\s+(" + SSA_RE + r")", s)
+                if sm:
+                    fm = full_mask(sm.group(1))
+                    if fm and add_demand(sm.group(1), fm):
+                        changed = True
+                continue
+            if re.match(r"br\s+i1\s+", s):
+                sm = re.search(r"br\s+i1\s+(" + SSA_RE + r")", s)
+                if sm:
+                    fm = full_mask(sm.group(1))
+                    if fm and add_demand(sm.group(1), fm):
+                        changed = True
+                continue
+            cm = re.search(r"\b(?:call|invoke)\b(.*)$", s)
+            if cm and "@" in cm.group(1):
+                rest = cm.group(1)
+                callee = re.search(r"@([A-Za-z0-9_.$-]+)\s*\(", rest)
+                if callee:
+                    oi = rest.index("(", callee.start())
+                    ci = cp.find_matching(rest, oi)
+                    if ci > 0:
+                        for arg in cp.split_top_level(rest[oi + 1:ci]):
+                            atoks = cp.split_ws_top(arg.strip())
+                            for t in atoks:
+                                if t.startswith("%"):
+                                    # the value token (last % token of arg)
+                                    pass
+                            val = [t for t in atoks if t.startswith("%")]
+                            if val:
+                                ssa = val[-1]
+                                # width from arg type token
+                                aw = int_bits(atoks[0]) if atoks else None
+                                if ssa not in widths and aw:
+                                    widths[ssa] = aw
+                                fm = full_mask(ssa)
+                                if fm and add_demand(ssa, fm):
+                                    changed = True
+                continue
+            # ---- result -> operand propagation ----
+            m = re.match(r'\s*%("[^"]+"|[^\s=]+)\s*=\s*(.+)$', line)
+            if not m:
+                continue
+            result = "%" + m.group(1) if not m.group(1).startswith("%") else m.group(1)
+            if result not in def_infos:
+                continue
+            op, rhs, operands = def_infos[result]
+            dres = demand.get(result, 0)
+            if not dres:
+                continue
+            if op == "trunc":
+                tm = re.search(r"\bto\s+i(\d+)\b", rhs)
+                if tm:
+                    kmask = (1 << int(tm.group(1))) - 1
+                    for o in operands:
+                        if add_demand(o, dres & kmask):
+                            changed = True
+            elif op in ("zext", "sext"):
+                for o in operands:
+                    fm = full_mask(o)
+                    if fm and add_demand(o, fm):
+                        changed = True
+            elif op in ("add", "sub", "mul", "or", "xor"):
+                for o in operands:
+                    if add_demand(o, dres):
+                        changed = True
+            elif op == "and":
+                cval = const_after_comma(rhs)
+                # constant may also be the first operand: 'and i32 255, %x'
+                first_const = re.search(r"and\s+(?:\S+\s+)*?(i\d+)\s+(-?\d+)\s*,", rhs)
+                mask = dres
+                if cval is not None:
+                    mask = dres & (cval & ((1 << 256) - 1))
+                elif first_const:
+                    mask = dres & int(first_const.group(2))
+                for o in operands:
+                    if add_demand(o, mask):
+                        changed = True
+            elif op == "shl":
+                cval = const_after_comma(rhs)
+                sh = cval if cval is not None else None
+                for o in operands[:1]:
+                    if sh is not None:
+                        if add_demand(o, dres >> sh):
+                            changed = True
+                    elif add_demand(o, dres):
+                        changed = True
+            elif op == "lshr":
+                cval = const_after_comma(rhs)
+                for o in operands[:1]:
+                    if cval is not None:
+                        if add_demand(o, dres << cval):
+                            changed = True
+                    elif add_demand(o, dres):
+                        changed = True
+            elif op == "ashr":
+                for o in operands:
+                    fm = full_mask(o)
+                    if fm and add_demand(o, fm):
+                        changed = True
+            elif op in ("select", "phi", "freeze", "bitcast"):
+                for o in operands:
+                    if add_demand(o, dres):
+                        changed = True
+            elif op in ("icmp", "fcmp"):
+                if dres:
+                    for o in operands:
+                        fm = full_mask(o)
+                        if fm and add_demand(o, fm):
+                            changed = True
+            elif op in ("udiv", "sdiv", "urem", "srem"):
+                for o in operands:
+                    fm = full_mask(o)
+                    if fm and add_demand(o, fm):
+                        changed = True
+            elif op == "call":
+                # arguments already handled as terminals; result demand
+                # does not flow into callee arguments beyond that.
+                continue
+            else:
+                for o in operands:
+                    fm = full_mask(o)
+                    if fm and add_demand(o, fm):
+                        changed = True
+        if not changed:
+            break
+    return {ssa: demand.get(ssa, 0) for ssa in tracked_results}
+
+def mask_to_width(mask, full_width):
+    if mask == 0:
+        return 0
+    if mask & (mask + 1) == 0:
+        return mask.bit_length()
+    return full_width
+
+def analyze_demanded(targets, bc_paths, exported_names=None):
+    """targets: {gt_name: gt_ret_type}; bc_paths: GT bitcode files to
+    scan for call sites; exported_names: never-relax names.
+    Returns per-name demanded info."""
+    exported = set(exported_names or ())
+    bcs = [p for p in (bc_paths or []) if p and os.path.exists(p)]
+    # per target: list of per-call demanded widths, address-taken flag
+    agg = {name: {"call_widths": [], "address_taken": False, "n_calls": 0}
+           for name in targets}
+    target_set = set(targets)
+
+    def process_text(text):
+        local = []  # (target, result_ssa_or_None, fn_body) handled inline
+        for fn_name, body in split_functions(text):
+            # --- scan for target references / direct calls ---
+            tracked = {}   # result ssa -> width (fill after scan)
+            pending = []   # (target_name, result_ssa_or_None)
+            for line in body:
+                for mref in re.finditer(r"@([A-Za-z0-9_.$-]+)", line):
+                    ref = mref.group(1)
+                    if ref not in target_set:
+                        continue
+                    # define/declare of the target itself: ignore
+                    if fn_name is None and re.match(r"\s*(define|declare)\b", line):
+                        continue
+                    if line.startswith("define ") and ref == fn_name:
+                        continue
+                    # callee occurrence?
+                    is_callee = False
+                    cm = re.search(r"\b(?:call|invoke)\b[^@]*@(" +
+                                   re.escape(ref) + r")\s*\(", line)
+                    if cm and cm.start(1) == mref.start(1):
+                        is_callee = True
+                    if is_callee:
+                        rm = re.match(r'\s*(%("[^"]+"|[^\s=]+))\s*=', line)
+                        result = rm.group(1) if rm else None
+                        pending.append((ref, result))
+                    else:
+                        # any other mention (global init, arg, store,
+                        # ptrtoint, phi, ...) is taking the address --
+                        # except a bare declare line.
+                        if re.match(r"\s*declare\b", line):
+                            continue
+                        agg[ref]["address_taken"] = True
+            if not pending:
+                continue
+            for ref, result in pending:
+                agg[ref]["n_calls"] += 1
+                if result is None:
+                    agg[ref]["call_widths"].append(0)
+                else:
+                    tracked[result] = int_bits(targets[ref]) or 64
+            if tracked:
+                masks = demanded_bits_in_function(body, tracked)
+                inv = {}
+                for ref, result in pending:
+                    if result is not None:
+                        inv.setdefault(result, ref)
+                for result, mask in masks.items():
+                    ref = inv.get(result)
+                    if ref:
+                        w = mask_to_width(mask, int_bits(targets[ref]) or 64)
+                        agg[ref]["call_widths"].append(w)
+        return None
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+        texts = list(ex.map(lambda p: llvm_dis(p), bcs)) if bcs else []
+    for text in texts:
+        if text:
+            process_text(text)
+
+    out = {}
+    for name, gt_ret in targets.items():
+        W = int_bits(gt_ret)
+        a = agg[name]
+        is_exported = name in exported
+        if name == "main" or is_exported:
+            demanded_width = W
+            reason = "exported_or_main"
+        elif a["n_calls"] == 0:
+            if a["address_taken"]:
+                demanded_width = W
+                reason = "no_direct_calls_address_taken"
+            else:
+                demanded_width = 0
+                reason = "no_direct_calls"
+        else:
+            demanded_width = max(a["call_widths"]) if a["call_widths"] else 0
+            reason = "call_sites"
+        if demanded_width is None:
+            demanded_ret = gt_ret
+        elif demanded_width == 0:
+            demanded_ret = "void"
+        elif W is not None and demanded_width >= W:
+            demanded_ret = gt_ret
+        else:
+            demanded_ret = f"i{demanded_width}"
+        out[name] = {
+            "demanded_ret": demanded_ret,
+            "demanded_width": demanded_width,
+            "n_direct_calls": a["n_calls"],
+            "call_widths": collections.Counter(a["call_widths"]).__dict__
+            if False else {str(k): v for k, v in sorted(
+                collections.Counter(a["call_widths"]).items())},
+            "address_taken": a["address_taken"],
+            "exported": is_exported,
+            "reason": reason,
+        }
+    return out
+
+def decide_unified(gt_ret, lifted_ret, demanded_width, never_relax):
+    """Return (unified_ret, relaxed_ret_or_None, over_pruned_bool)."""
+    W, L = int_bits(gt_ret), int_bits(lifted_ret)
+    if never_relax or W is None:
+        return gt_ret, None, False
+    if gt_ret == "void":
+        return "void", None, False
+    if lifted_ret == "void":
+        if demanded_width == 0:
+            return "void", f"{gt_ret}->void", False
+        return gt_ret, None, True
+    if L is not None and L < W:
+        if demanded_width == 0:
+            return "void", f"{gt_ret}->void", False
+        if demanded_width is not None and demanded_width <= L:
+            return lifted_ret, f"{gt_ret}->{lifted_ret}", False
+        return gt_ret, None, True
+    return gt_ret, None, False
+
+def apply_gt_wrapper(text, gt_name, unified_ret, gt_sig):
+    """Rename @gt_name -> @gt_name_orig everywhere and append a thin
+    projection wrapper @gt_name returning ``unified_ret``."""
+    orig = gt_name + "_orig"
+    patq = re.compile(r'@\"' + re.escape(gt_name) + r'\"')
+    pat = re.compile(r"@" + re.escape(gt_name) + r"(?![A-Za-z0-9_.$-])")
+    text = patq.sub("@" + orig, text)
+    text = pat.sub("@" + orig, text)
+    gt_ret = gt_sig["ret"]
+    cc = ""
+    if gt_sig.get("cc") in CC_KEEP:
+        cc = gt_sig["cc"] + " "
+    params = ", ".join(f"{t} %gt_arg{i}" for i, t in enumerate(gt_sig["param_types"]))
+    args = ", ".join(f"{t} %gt_arg{i}" for i, t in enumerate(gt_sig["param_types"]))
+    lines = [f"define {cc}{unified_ret} {quote_name(gt_name)}({params}) {{", "entry:"]
+    if unified_ret == "void":
+        if gt_ret == "void":
+            lines.append(f"  call {cc}void @{orig}({args})")
+        else:
+            lines.append(f"  call {cc}{gt_ret} @{orig}({args})")
+        lines.append("  ret void")
+    elif unified_ret == gt_ret:
+        lines.append(f"  %canon.wrap.ret = call {cc}{gt_ret} @{orig}({args})")
+        lines.append(f"  ret {gt_ret} %canon.wrap.ret")
+    else:
+        lines.append(f"  %canon.wrap.ret = call {cc}{gt_ret} @{orig}({args})")
+        lines.append(f"  %canon.wrap.trunc = trunc {gt_ret} %canon.wrap.ret to {unified_ret}")
+        lines.append(f"  ret {unified_ret} %canon.wrap.trunc")
+    lines.append("}")
+    return text.rstrip() + "\n\n" + "\n".join(lines) + "\n"
+
+def inline_named_callee(text, callee_name):
+    """Mark ``define @<callee_name>`` alwaysinline and inline it."""
+    pat = re.compile(r"^define [^\n]*@" + re.escape(callee_name) +
+                     r"\([^\n]*\)[^\n]*\{\s*$", re.M)
+
+    def repl(m):
+        line = m.group(0)
+        if "alwaysinline" in line:
+            return line
+        return line[:-1].rstrip() + " alwaysinline {"
+
+    marked, n = pat.subn(repl, text, count=1)
+    if n != 1:
+        return False, text, f"mark_matches={n}"
+    ok, out, err = opt_pass(marked, "always-inline", "gtinl")
+    if not ok:
+        return False, text, f"opt_always_inline_failed: {err}"
+    return True, out, ""
+
+def build_gt_v2(gt_text, gt_name, gt_sig, unified_ret, use_mem2reg):
+    """strip -> (optional GT projection wrapper) -> mem2reg -> strip ->
+    inline the renamed original into the wrapper -> strip.
+
+    Inlining the original is essential: Alive2 treats a call to a
+    sibling definition in the same module as an unknown external
+    ("function did not return" / return-domain mismatch), so the GT
+    target function must be self-contained, mirroring the lifted side.
+    """
+    text, st1 = strip_text(gt_text)
+    wrapped = unified_ret != gt_sig["ret"]
+    if wrapped:
+        text = apply_gt_wrapper(text, gt_name, unified_ret, gt_sig)
+    mem_ok, mem_err = False, ""
+    if use_mem2reg:
+        mem_ok, mem_text, mem_err = opt_pass(text, "mem2reg", "gt")
+        if mem_ok:
+            text, _st2 = strip_text(mem_text)
+    inline_ok, inline_msg = True, ""
+    if wrapped:
+        inline_ok, inlined, inline_msg = inline_named_callee(
+            text, gt_name + "_orig")
+        if inline_ok:
+            text, _st3 = strip_text(inlined)
+    return text, {"strip1": st1, "mem2reg_ok": mem_ok, "mem2reg_err": mem_err,
+                  "gt_inline_ok": inline_ok, "gt_inline_msg": inline_msg}
+
+def inline_lifted_text(canon_text, gt_name):
+    """Mark @<gt>_lifted alwaysinline and inline it into the wrapper."""
+    pat = re.compile(r"^define [^\n]*@" + re.escape(gt_name) +
+                     r"_lifted\(.*\)[^\n]*\{\s*$", re.M)
+
+    def repl(m):
+        line = m.group(0)
+        if "alwaysinline" in line:
+            return line
+        return line[:-1].rstrip() + " alwaysinline {"
+
+    marked, n = pat.subn(repl, canon_text, count=1)
+    if n != 1:
+        return False, canon_text, f"wrapper_mark_matches={n}"
+    ok, out, err = opt_pass(marked, "always-inline", "lift")
+    if not ok:
+        return False, marked, f"opt_always_inline_failed: {err}"
+    return True, out, ""
+
+def apply_lifted_ret_transform(text, gt_name, unified_ret, gt_ret):
+    """Change every ``ret gt_ret`` of the target function to unified_ret
+    (inserting a trunc for the narrower case, dropping the value for
+    void).  Lines after the target function are left untouched."""
+    lines = text.splitlines()
+    out = []
+    in_target = False
+    counter = 0
+    for line in lines:
+        if not in_target and line.startswith("define "):
+            h = parse_header(line)
+            if h and h["name"] == gt_name:
+                in_target = True
+                out.append(format_header(h, ret_override=unified_ret))
+                continue
+        if in_target and line.strip() == "}":
+            in_target = False
+            out.append(line)
+            continue
+        if in_target:
+            m = re.match(r"^(\s*)ret\s+(\S+)\s+(.+?)\s*$", line)
+            if m and m.group(2) == gt_ret:
+                indent, val = m.group(1), m.group(3)
+                if unified_ret == "void":
+                    out.append(f"{indent}ret void")
+                else:
+                    counter += 1
+                    fresh = f"%canon.relax{counter}"
+                    out.append(f"{indent}{fresh} = trunc {gt_ret} {val} to {unified_ret}")
+                    out.append(f"{indent}ret {unified_ret} {fresh}")
+                continue
+        out.append(line)
+    return "\n".join(out) + "\n"
+
+def _parse_int_operand(tok):
+    tok = tok.strip()
+    if tok.startswith("%"):
+        return ("ssa", tok)
+    try:
+        return ("const", int(tok, 0))
+    except ValueError:
+        return ("other", tok)
+
+def symbolize_rodata(text, ctx):
+    lines = text.splitlines()
+    existing_ssas = set()
+    for line in lines:
+        existing_ssas.update(re.findall(SSA_RE, line))
+    counter = [0]
+
+    def fresh(prefix):
+        while True:
+            counter[0] += 1
+            name = f"%canon.rodata.{prefix}{counter[0]}"
+            bare = name[1:]
+            if bare not in existing_ssas:
+                existing_ssas.add(bare)
+                return name
+
+    ptr_int = {}    # int ssa -> (base_token, offset_tree)
+    ptr_gep = {}    # ptr ssa -> (base_token, offset_tree)
+    bases_used = []
+    stats = collections.Counter()
+
+    def safe_resolve(addr):
+        # CanonContext.resolve_address has a latent KeyError in
+        # _gt_const_at when several GT constants match interior offsets
+        # (observed on O2/dirname); treat failures as "unresolved".
+        try:
+            return ctx.resolve_address(addr)
+        except Exception:
+            return None
+
+    def reg_res(res):
+        try:
+            ctx.register_for_resolved(res)
+        except Exception:
+            pass
+        b = "@" + res["name"]
+        if b not in bases_used:
+            bases_used.append(b)
+        stats["rodata_bases"] += 1
+
+    def ssa_tree(ssa, width):
+        return ("ssa", ssa, width or "i64")
+
+    def materialize(tree, emit):
+        """Emit offset computation, return (index_expr, 'i64')."""
+        kind = tree[0]
+        if kind == "zero":
+            return "0"
+        if kind == "const":
+            return str(tree[1])
+        if kind == "ssa":
+            _k, ssa, width = tree
+            if width == "i64":
+                return ssa
+            fr = fresh("off")
+            emit.append(f"  {fr} = zext {width} {ssa} to i64")
+            return fr
+        if kind in ("add", "sub"):
+            a = materialize(tree[1], emit)
+            b = materialize(tree[2], emit)
+            if a == "0" and kind == "add":
+                return b
+            if b == "0" and kind == "add":
+                return a
+            if b == "0" and kind == "sub":
+                return a
+            try:
+                return str(int(a) + int(b)) if kind == "add" else str(int(a) - int(b))
+            except ValueError:
+                pass
+            fr = fresh("off")
+            emit.append(f"  {fr} = {kind} i64 {a}, {b}")
+            return fr
+        return "0"
+
+    out_lines = []
+    in_func = False
+    for line in lines:
+        if line.startswith("define "):
+            in_func = True
+            out_lines.append(line)
+            continue
+        if in_func and line.strip() == "}":
+            in_func = False
+            ptr_int.clear()
+            ptr_gep.clear()
+            out_lines.append(line)
+            continue
+        if not in_func:
+            out_lines.append(line)
+            continue
+
+        # --- inttoptr sink ---
+        m_ip = re.match(
+            r'^(\s*)(%("[^"]+"|[^\s=]+))\s*=\s*inttoptr\s+(i\d+)\s+(.+?)\s+to\s+ptr\s*$',
+            line)
+        if m_ip:
+            indent, result, _ty, operand = m_ip.group(1), m_ip.group(2), m_ip.group(4), m_ip.group(5).strip()
+            info = None
+            if operand.startswith("%") and operand in ptr_int:
+                info = ptr_int[operand]
+            elif re.fullmatch(r"-?\d+", operand):
+                res = safe_resolve(int(operand))
+                if res and res.get("kind") in ("gt_const", "global", "func", "synthetic_rodata"):
+                    reg_res(res)
+                    info = ("@" + res["name"], ("const", res["offset"]))
+                    stats["inttoptr_const_symbolized"] += 1
+            else:
+                # const-expr forms: ptrtoint (ptr @g to i64) / gep const-expr
+                pm = re.fullmatch(r"ptrtoint\s*\(\s*ptr\s+(.+?)\s+to\s+i\d+\s*\)", operand)
+                gm = re.fullmatch(
+                    r"getelementptr\s*(?:inbounds\s*)?\(\s*i8\s*,\s*ptr\s+(.+?)\s*,\s*(i\d+)\s+(.+?)\s*\)",
+                    operand)
+                if pm and pm.group(1).startswith("@"):
+                    info = (pm.group(1), ("zero",))
+                elif gm:
+                    base, ity, idx = gm.group(1), gm.group(2), gm.group(3)
+                    tree = ("const", int(idx)) if re.fullmatch(r"-?\d+", idx) else ssa_tree(idx, ity)
+                    info = (base, tree)
+            if info is not None:
+                base, tree = info
+                emit = []
+                idx_expr = materialize(tree, emit)
+                out_lines.extend(emit)
+                out_lines.append(
+                    f"{indent}{result} = getelementptr i8, ptr {base}, i64 {idx_expr}")
+                stats["inttoptr_symbolized"] += 1
+                continue
+            out_lines.append(line)
+            continue
+
+        # --- generic inline inttoptr const-expr in other lines ---
+        def _ip_repl(m):
+            addr = int(m.group(1))
+            res = safe_resolve(addr)
+            if res is None or res.get("kind") not in ("gt_const", "global", "func", "synthetic_rodata"):
+                return m.group(0)
+            reg_res(res)
+            stats["inttoptr_inline_symbolized"] += 1
+            return ctx.ptr_expr(res)
+
+        line2 = re.sub(r"inttoptr\s*\(\s*i\d+\s+(\d+)\s+to\s+ptr\s*\)", _ip_repl, line)
+        if line2 != line:
+            line = line2
+
+        # --- definitions: track provenance ---
+        dm = re.match(r'^\s*(%("[^"]+"|[^\s=]+))\s*=\s*(.+)$', line)
+        if dm:
+            result = dm.group(1)
+            rhs = dm.group(3).strip()
+            # GEP defining a pointer
+            gm = re.match(
+                r"getelementptr\s*(?:inbounds\s+)?(?:nuw\s+|nusw\s+)?(i\d+)\s*,\s*ptr\s+(.+?)\s*,\s*(i\d+)\s+(.+?)\s*$",
+                rhs)
+            if gm and gm.group(1) == "i8":
+                base = gm.group(2).strip()
+                ity, idx = gm.group(3), gm.group(4).strip()
+                tree = ("const", int(idx)) if re.fullmatch(r"-?\d+", idx) else \
+                    (ssa_tree(idx, ity) if idx.startswith("%") else None)
+                if tree is not None and (base.startswith("@") or base.startswith("%")):
+                    ptr_gep[result] = (base, tree)
+            # ptrtoint
+            pm = re.match(r"ptrtoint\s+ptr\s+(.+?)\s+to\s+(i\d+)\s*$", rhs)
+            if pm:
+                po = pm.group(1).strip()
+                info = None
+                if po.startswith("@"):
+                    gname = po[1:].strip('"')
+                    if gname in ctx.gt_globals:
+                        ctx.register_global(gname, ctx.gt_globals[gname]["line"])
+                    elif gname in ctx.cd.lifted_globals:
+                        ctx.register_global(gname, ctx.cd.lifted_globals[gname])
+                    info = (po, ("zero",))
+                elif po in ptr_gep:
+                    info = ptr_gep[po]
+                elif po.startswith("%"):
+                    info = (po, ("zero",))
+                else:
+                    gem = re.fullmatch(
+                        r"getelementptr\s*(?:inbounds\s*)?\(\s*i8\s*,\s*ptr\s+(.+?)\s*,\s*(i\d+)\s+(.+?)\s*\)",
+                        po)
+                    if gem:
+                        ity, idx = gem.group(2), gem.group(3)
+                        tree = ("const", int(idx)) if re.fullmatch(r"-?\d+", idx) else ssa_tree(idx, ity)
+                        info = (gem.group(1), tree)
+                if info:
+                    ptr_int[result] = info
+            # casts propagate provenance
+            cm = re.match(r"(zext|sext|trunc)\s+(?:nneg\s+)?(i\d+)\s+(%[^\s,]+)\s+to\s+(i\d+)", rhs)
+            if cm and cm.group(3) in ptr_int:
+                ptr_int[result] = ptr_int[cm.group(3)]
+            # binary ops
+            bm = re.match(
+                r"(add|sub|or|xor)\s+(?:nuw\s+|nsw\s+|exact\s+|disjoint\s+)*?(i\d+)\s+(.+?),\s*(.+?)\s*$",
+                rhs)
+            if bm:
+                op, ty = bm.group(1), bm.group(2)
+                o1 = _parse_int_operand(bm.group(3))
+                o2 = _parse_int_operand(bm.group(4))
+                info = None
+                # rules with a provenanced SSA operand
+                for mine, other, mine_first in ((o1, o2, True), (o2, o1, False)):
+                    if mine[0] == "ssa" and mine[1] in ptr_int:
+                        base, tree = ptr_int[mine[1]]
+                        if other[0] == "const":
+                            c = other[1]
+                            if op == "add":
+                                info = (base, ("add", tree, ("const", c)))
+                            elif op == "sub" and mine_first:
+                                info = (base, ("sub", tree, ("const", c)))
+                            elif op in ("or", "xor") and c == 0:
+                                info = (base, tree)
+                        elif other[0] == "ssa":
+                            ot = ssa_tree(other[1], ty)
+                            if op == "add":
+                                info = (base, ("add", tree, ot))
+                            elif op == "sub" and mine_first:
+                                info = (base, ("sub", tree, ot))
+                            elif op in ("or", "xor"):
+                                info = (base, ("add", tree, ot))
+                        break
+                # bare address constant + index SSA
+                if info is None:
+                    for cop, iop, cop_first in ((o1, o2, True), (o2, o1, False)):
+                        if cop[0] == "const" and cop[1] > 0 and iop[0] == "ssa" \
+                                and iop[1] not in ptr_int and op in ("add", "or", "xor"):
+                            res = safe_resolve(cop[1])
+                            if res and res.get("kind") in ("gt_const", "global", "func", "synthetic_rodata"):
+                                reg_res(res)
+                                tree = ssa_tree(iop[1], ty)
+                                if res["offset"]:
+                                    tree = ("add", tree, ("const", res["offset"]))
+                                info = ("@" + res["name"], tree)
+                                stats["base_const_symbolized"] += 1
+                                break
+                if info is not None:
+                    ptr_int[result] = info
+        out_lines.append(line)
+
+    text2 = "\n".join(out_lines) + "\n"
+    # insert needed globals/declares before first define
+    defined = set(re.findall(r"^@([A-Za-z0-9_.$-]+)\s*=", text2, re.M))
+    declared = set()
+    for line in text2.splitlines():
+        if line.startswith("declare "):
+            h = parse_header(line)
+            if h:
+                declared.add(h["name"])
+    inserts = []
+    for name, def_line in ctx.needed_globals.items():
+        if name not in defined:
+            clean, _st = strip_text(def_line + "\n")
+            inserts.extend(l for l in clean.splitlines() if l.strip())
+            stats["globals_inserted"] += 1
+    for name, decl_line in ctx.needed_decls.items():
+        if name not in declared and name not in defined:
+            clean, _st = strip_text(decl_line + "\n")
+            inserts.extend(l for l in clean.splitlines() if l.strip())
+            stats["decls_inserted"] += 1
+    if inserts:
+        text2_lines = text2.splitlines()
+        for i, l in enumerate(text2_lines):
+            if l.startswith("define "):
+                text2_lines[i:i] = inserts + [""]
+                break
+        text2 = "\n".join(text2_lines) + "\n"
+    return text2, {"stats": dict(stats), "bases": sorted(set(bases_used))}
+
+def build_lifted_v2(canon_text, gt_name, gt_ret, unified_ret, use_rodata, ctx):
+    inline_ok, inlined, inline_msg = inline_lifted_text(canon_text, gt_name)
+    text = inlined
+    if unified_ret != gt_ret:
+        text = apply_lifted_ret_transform(text, gt_name, unified_ret, gt_ret)
+    text, strip_stats = strip_text(text)
+    rodata_info = {"stats": {}, "bases": []}
+    if use_rodata and ctx is not None:
+        text, rodata_info = symbolize_rodata(text, ctx)
+    return text, {"inline_ok": inline_ok, "inline_msg": inline_msg,
+                  "strip": strip_stats, "rodata": rodata_info}
+
+def target_sig_of(text, gt_name):
+    for line in text.splitlines():
+        if line.startswith("define "):
+            h = parse_header(line)
+            if h and h["name"] == gt_name:
+                return h["ret"], [t for t, _n in h["params"]]
+    return None, None
+
+
+# Shim for the ``cv2.<name>`` references in the v2b/v2c sections.
+cv2 = types.SimpleNamespace(
+    ATTR_WORDS=ATTR_WORDS, LLVM_DIS=LLVM_DIS, META_ATTACH_RE=META_ATTACH_RE,
+    OPT=OPT, format_header=format_header, opt_pass=opt_pass,
+    parse_header=parse_header, strip_text=strip_text, verify_text=verify_text,
+)
+
+
+
+# --- v2b stage: dead params / call-void / pointer lift ----------
+
+NAME_CHARS = r"A-Za-z0-9_.$-"
+
+def is_int_type(t):
+    return int_bits(t) is not None
+
+def wrap_int_text(val, gbits):
+    """Represent val as an LLVM constant of width gbits (signed display)."""
+    u = val & ((1 << gbits) - 1)
+    if u >= (1 << (gbits - 1)):
+        u -= 1 << gbits
+    return str(u)
+
+def parse_int_literal(s):
+    s = (s or "").strip()
+    try:
+        return int(s, 10)
+    except ValueError:
+        pass
+    try:
+        return int(s, 0)
+    except ValueError:
+        return None
+
+def strip_comment(line):
+    """Cut a trailing LLVM comment (';' outside a string literal)."""
+    in_str = False
+    i = 0
+    while i < len(line):
+        ch = line[i]
+        if in_str:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+        elif ch == '"':
+            in_str = True
+        elif ch == ";":
+            return line[:i]
+        i += 1
+    return line
+
+VALUE_KEYWORDS = {
+    "null", "true", "false", "zeroinitializer", "undef", "poison",
+    "ptrtoint", "inttoptr", "getelementptr", "bitcast", "addrspacecast",
+}
+
+CONST_EXPR_STARTERS = ("ptrtoint", "inttoptr", "getelementptr", "bitcast",
+                       "addrspacecast", "trunc", "zext", "sext")
+
+def parse_typed_operand(tok):
+    """Split a typed operand like ``i64 %x`` / ``ptr @g`` / ``i32 0``.
+
+    Returns (type_str, value_str) or (None, None).  Attribute words
+    between type and value (noundef etc.) are dropped, which is fine
+    because v2b always rebuilds call arguments from scratch.
+    """
+    toks = cp.split_ws_top((tok or "").strip())
+    if len(toks) < 2:
+        return None, None
+    type_toks = []
+    i = 0
+    while i < len(toks):
+        t = toks[i]
+        if i > 0:
+            base = t.split("(", 1)[0]
+            if t.startswith("%") or t.startswith("@") or t in VALUE_KEYWORDS \
+                    or t.startswith(CONST_EXPR_STARTERS) \
+                    or re.fullmatch(r"-?(0[xX][0-9a-fA-F]+|\d+)", t) \
+                    or t in ("{", "[", "<"):
+                break
+            if t in cv2.ATTR_WORDS or base in cv2.ATTR_WORDS \
+                    or base in ("captures", "dereferenceable", "range",
+                                "memory", "align"):
+                i += 1
+                continue
+        type_toks.append(t)
+        i += 1
+    if i >= len(toks) or not type_toks:
+        return None, None
+    return " ".join(type_toks), " ".join(toks[i:])
+
+def is_zero_value(val):
+    if val is None:
+        return False
+    v = val.strip()
+    if v in ("0", "null", "zeroinitializer"):
+        return True
+    n = parse_int_literal(v)
+    return n == 0
+
+def header_map(text):
+    """{name: header} for declare lines, plus set of defined names."""
+    declares = {}
+    defines = set()
+    for line in text.splitlines():
+        s = line.strip()
+        if s.startswith("declare ") or s.startswith("define "):
+            h = cv2.parse_header(line)
+            if h is None:
+                continue
+            if h["kind"] == "declare":
+                declares[h["name"]] = h
+            else:
+                defines.add(h["name"])
+    return declares, defines
+
+CALL_LINE_RE = re.compile(
+    r'^(\s*)(?:(%(?:"[^"]+"|[A-Za-z0-9_.$-]+))\s*=\s*)?'
+    r'((?:tail\s+|musttail\s+|notail\s+)?)(call|invoke)\s+(.*)$')
+
+CALLEE_RE = re.compile(r'@("(?:[^"]+)"|[A-Za-z0-9_.$-]+)\s*\(')
+
+def parse_call_site(line):
+    """Parse a call/invoke line into head/args/suffix pieces, or None."""
+    m = CALL_LINE_RE.match(line.rstrip("\n"))
+    if not m:
+        return None
+    indent, result, tail, kw, rest = m.groups()
+    cm = CALLEE_RE.search(rest)
+    if not cm:
+        return None
+    name = cm.group(1).strip('"')
+    open_idx = rest.index("(", cm.start())
+    close_idx = cp.find_matching(rest, open_idx)
+    if close_idx < 0:
+        return None
+    args_str = rest[open_idx + 1:close_idx]
+    args = [a.strip() for a in cp.split_top_level(args_str)] if args_str.strip() else []
+    return {
+        "indent": indent, "result": result, "tail": tail or "", "kw": kw,
+        "prefix": rest[:cm.start()], "callee_token": rest[cm.start():open_idx].strip(),
+        "name": name, "args": args, "suffix": rest[close_idx + 1:],
+        "raw": line.rstrip("\n"),
+    }
+
+def rebuild_call(site, args, prefix=None, result_marker=None):
+    """Rebuild a call line preserving everything except the arg list.
+
+    ``result_marker``: None keeps the original result assignment;
+    a string replaces it; "" drops it.
+    """
+    if result_marker is None:
+        res = f"{site['result']} = " if site["result"] else ""
+    elif result_marker == "":
+        res = ""
+    else:
+        res = f"{result_marker} = "
+    pre = prefix if prefix is not None else site["prefix"]
+    return (f"{site['indent']}{res}{site['tail']}{site['kw']} {pre}"
+            f"{site['callee_token']}({', '.join(args)}){site['suffix']}")
+
+def find_declare_line(lines, name):
+    for i, line in enumerate(lines):
+        s = line.strip()
+        if s.startswith("declare "):
+            h = cv2.parse_header(line)
+            if h and h["name"] == name:
+                return i
+    return -1
+
+def find_call_sites(lines):
+    """[(line_idx, site)] for every parseable direct call/invoke line."""
+    out = []
+    for i, line in enumerate(lines):
+        core = strip_comment(line) if line.lstrip().startswith("%") else line
+        site = parse_call_site(core)
+        if site:
+            out.append((i, site))
+    return out
+
+def _clean_bc_text(text):
+    out = []
+    for line in text.splitlines():
+        if line.startswith("!"):
+            continue
+        if "#dbg" in line or "@llvm.dbg." in line:
+            continue
+        line = cv2.META_ATTACH_RE.sub("", line)
+        out.append(line.rstrip())
+    return "\n".join(out) + "\n"
+
+def _analyze_bc(path):
+    """Return {func_name: (param_names, use_descriptors)} for one .gt.bc.
+
+    use_descriptors maps each param name to a list of uses, each either
+    ("other", None, None) or ("call", callee_name, arg_index).
+    The bc is disassembled, debug-stripped and run through
+    mem2reg,dce so O0 store/load chains collapse to direct SSA uses.
+    """
+    try:
+        r = subprocess.run([LLVM_DIS, path, "-o", "-"], capture_output=True,
+                           text=True, timeout=60)
+        if r.returncode != 0:
+            return {}
+        # strip_text (not just debug lines) matters: O0 clang output
+        # carries `optnone` in the attribute group, which makes
+        # mem2reg/dce skip the function entirely.  Rebuilding headers
+        # without optnone (v2's proven strip) lets the passes run.
+        # LLVM 22 `#dbg_declare` records must be dropped first: they
+        # reference metadata nodes that strip_text deletes, which
+        # would make opt fail on the whole module.
+        raw = "\n".join(l for l in r.stdout.splitlines()
+                        if not l.lstrip().startswith("#dbg"))
+        text, _strip_stats = cv2.strip_text(raw)
+    except Exception:
+        return {}
+    ok, opt_text, _err = cv2.opt_pass(text, "mem2reg,dce", suffix="dead")
+    body_text = opt_text if ok else text
+    funcs = {}
+    lines = body_text.splitlines()
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        if line.lstrip().startswith("define "):
+            h = cv2.parse_header(line)
+            body = []
+            i += 1
+            while i < len(lines) and lines[i].strip() != "}":
+                body.append(lines[i])
+                i += 1
+            if h is not None:
+                param_names = [pname for (_t, pname) in h["params"]]
+                named = {p for p in param_names if p}
+                uses = {p: [] for p in named}
+                name_re = None
+                if named:
+                    alts = "|".join(re.escape(p) for p in sorted(named, key=len, reverse=True))
+                    name_re = re.compile(r"(?:" + alts + r")(?![" + NAME_CHARS + r"])")
+                for bline in body:
+                    core = strip_comment(bline)
+                    if "@llvm.dbg." in core or "@llvm.lifetime" in core:
+                        # lifetime intrinsics only mention allocas; dbg uses
+                        # metadata operands that are not real parameter uses.
+                        if "@llvm.dbg." in core:
+                            continue
+                    site = parse_call_site(core)
+                    if site is not None and name_re is not None:
+                        # occurrences inside arg i -> ("call", callee, i);
+                        # occurrences elsewhere (callee/result) -> other.
+                        hit_args = set()
+                        for ai, atext in enumerate(site["args"]):
+                            for mm in name_re.finditer(atext):
+                                uses[mm.group(0)].append(("call", site["name"], ai))
+                                hit_args.add(mm.group(0))
+                        # any param token in the non-arg part of the line
+                        head = core[:core.index("(")] if "(" in core else core
+                        for mm in name_re.finditer(head):
+                            uses[mm.group(0)].append(("other", None, None))
+                    elif name_re is not None:
+                        for mm in name_re.finditer(core):
+                            uses[mm.group(0)].append(("other", None, None))
+                funcs[h["name"]] = (param_names, uses)
+            i += 1
+            continue
+        i += 1
+    return funcs
+
+def build_dead_map(bc_paths, workers=8):
+    """{func_name: sorted dead param indices} from GT bitcode files."""
+    bcs = [p for p in (bc_paths or []) if p and os.path.exists(p)]
+    per_func = collections.defaultdict(list)  # name -> [(param_names, uses)]
+    if bcs:
+        with concurrent.futures.ProcessPoolExecutor(max_workers=workers) as ex:
+            for res in ex.map(_analyze_bc, bcs):
+                for name, val in res.items():
+                    per_func[name].append(val)
+    # candidate dead sets per definition entry, then transitive closure
+    # over call-arg uses across the case.
+    entries = []  # (name, param_names, uses)
+    for name, defs in per_func.items():
+        for param_names, uses in defs:
+            entries.append((name, param_names, uses))
+    dead = {name: set() for name in per_func}
+
+    def param_index(param_names, pname):
+        try:
+            return param_names.index(pname)
+        except ValueError:
+            return -1
+
+    for _round in range(len(entries) + 3):
+        changed = False
+        for name, param_names, uses in entries:
+            cur = set()
+            for pname, plist in uses.items():
+                idx = param_index(param_names, pname)
+                if idx < 0:
+                    continue
+                if all(kind == "call" and ci in dead.get(callee, set())
+                       for (kind, callee, ci) in plist):
+                    cur.add(idx)
+            # intersect across duplicate definitions of the same name
+            if dead[name] != (dead[name] | cur) or (name not in dead):
+                pass
+            merged = dead[name] | cur
+            # duplicate entries: only indices dead in *every* entry stay;
+            # handled by recomputing intersection below after the loop.
+            if merged != dead[name]:
+                dead[name] = merged
+                changed = True
+        if not changed:
+            break
+    # conservative merge for duplicates: keep indices dead in all entries;
+    # iterate so callee sets used below are the intersected ones, not the
+    # optimistic union computed above.
+    final = {name: set(v) for name, v in dead.items()}
+    for _round in range(4):
+        new_final = {}
+        for name, defs in per_func.items():
+            sets = []
+            for param_names, uses in defs:
+                s = set()
+                for pname, plist in uses.items():
+                    idx = param_index(param_names, pname)
+                    if idx < 0:
+                        continue
+                    if all(kind == "call" and ci in final.get(callee, set())
+                           for (kind, callee, ci) in plist):
+                        s.add(idx)
+                sets.append(s)
+            new_final[name] = set.intersection(*sets) if sets else set()
+        if new_final == final:
+            break
+        final = new_final
+    return {name: sorted(v) for name, v in final.items()}
+
+def apply_fix2(gt_text, li_text, pair_func, dead_map):
+    """Project dead callee params out of both modules.  Returns texts+stats."""
+    stats = collections.Counter()
+    gt_declares, gt_defines = header_map(gt_text)
+    li_declares, _li_defines = header_map(li_text)
+    gt_lines = gt_text.splitlines()
+    li_lines = li_text.splitlines()
+    li_sites = find_call_sites(li_lines)
+    gt_sites = find_call_sites(gt_lines)
+    by_callee_li = collections.defaultdict(list)
+    for idx, site in li_sites:
+        by_callee_li[site["name"]].append((idx, site))
+    by_callee_gt = collections.defaultdict(list)
+    for idx, site in gt_sites:
+        by_callee_gt[site["name"]].append((idx, site))
+
+    for callee in sorted(dead_map):
+        if callee == pair_func or callee in gt_defines:
+            continue
+        dead_idx = dead_map[callee]
+        if not dead_idx:
+            continue
+        gh = gt_declares.get(callee)
+        lh = li_declares.get(callee)
+        if gh is None or lh is None or gh["vararg"]:
+            continue
+        sites = by_callee_li.get(callee, [])
+        if not sites:
+            continue
+        projected = []
+        for pos in dead_idx:
+            if pos >= len(gh["params"]):
+                continue
+            ok = True
+            for _idx, site in sites:
+                if pos >= len(site["args"]):
+                    ok = False
+                    break
+                _t, val = parse_typed_operand(site["args"][pos])
+                if not is_zero_value(val):
+                    ok = False
+                    break
+            if ok:
+                projected.append(pos)
+        if not projected:
+            continue
+        drop = set(projected)
+        # rewrite declares in both modules
+        for lines, declares in ((gt_lines, gt_declares), (li_lines, li_declares)):
+            h = declares[callee]
+            new_h = dict(h)
+            new_h["params"] = [p for j, p in enumerate(h["params"]) if j not in drop]
+            di = find_declare_line(lines, callee)
+            if di >= 0:
+                lines[di] = cv2.format_header(new_h)
+        # rewrite call sites in both modules
+        for lines, cmap in ((gt_lines, by_callee_gt), (li_lines, by_callee_li)):
+            for idx, site in cmap.get(callee, []):
+                kept = [a for j, a in enumerate(site["args"]) if j not in drop]
+                lines[idx] = rebuild_call(site, kept)
+        stats["fix2_callees"] += 1
+        stats["fix2_params_projected"] += len(projected)
+        stats[f"fix2_proj_{callee}"] = len(projected)
+    return "\n".join(gt_lines) + "\n", "\n".join(li_lines) + "\n", dict(stats)
+
+def _adapt_arg(ltype, lvalue, gtype, inserts, indent, ctr):
+    """Adapt one lifted argument to the GT type.  Returns new arg text
+    or None when unsafe.  ``ctr`` is a one-element list counter for
+    fresh SSA names; temporaries are appended to ``inserts``."""
+    if ltype == gtype:
+        return f"{gtype} {lvalue}"
+    lval = (lvalue or "").strip()
+    ln = parse_int_literal(lval) if re.fullmatch(r"-?(0[xX][0-9a-fA-F]+|\d+)", lval or "") else None
+    lbits, gbits = int_bits(ltype), int_bits(gtype)
+
+    def fresh_tmp():
+        ctr[0] += 1
+        return f"%_v2barg{ctr[0]}"
+
+    # int -> int
+    if lbits is not None and gbits is not None:
+        if ln is not None:
+            return f"{gtype} {wrap_int_text(ln, gbits)}"
+        if lbits > gbits:
+            t = fresh_tmp()
+            inserts.append(f"{indent}{t} = trunc {ltype} {lval} to {gtype}")
+            return f"{gtype} {t}"
+        t = fresh_tmp()
+        inserts.append(f"{indent}{t} = zext {ltype} {lval} to {gtype}")
+        return f"{gtype} {t}"
+    # int -> ptr
+    if gtype == "ptr" and lbits is not None:
+        if ln is not None:
+            if ln == 0:
+                return "ptr null"
+            t = fresh_tmp()
+            inserts.append(f"{indent}{t} = inttoptr i64 {wrap_int_text(ln, 64)} to ptr")
+            return f"ptr {t}"
+        cur, cur_ty = lval, ltype
+        if lbits < 64:
+            t = fresh_tmp()
+            inserts.append(f"{indent}{t} = zext {ltype} {lval} to i64")
+            cur, cur_ty = t, "i64"
+        t = fresh_tmp()
+        inserts.append(f"{indent}{t} = inttoptr {cur_ty} {cur} to ptr")
+        return f"ptr {t}"
+    # ptr -> int
+    if ltype == "ptr" and gbits is not None:
+        if lval == "null":
+            return f"{gtype} 0"
+        t = fresh_tmp()
+        inserts.append(f"{indent}{t} = ptrtoint ptr {lval} to i64")
+        cur = t
+        if gbits < 64:
+            t2 = fresh_tmp()
+            inserts.append(f"{indent}{t2} = trunc i64 {cur} to {gtype}")
+            cur = t2
+        return f"{gtype} {cur}"
+    # null -> ptr (ltype ptr handled above by equality; defensive)
+    if gtype == "ptr" and lval == "null":
+        return "ptr null"
+    return None
+
+def _zero_arg_text(gtype):
+    if gtype == "ptr":
+        return "ptr null"
+    if is_int_type(gtype):
+        return f"{gtype} 0"
+    return f"{gtype} zeroinitializer"
+
+def apply_fix1(li_text, gt_text):
+    """Align lifted ``call void @ext`` sites to GT declarations."""
+    stats = collections.Counter()
+    gt_declares, _gt_defines = header_map(gt_text)
+    li_declares, _li_defines = header_map(li_text)
+    lines = li_text.splitlines()
+    # Callee names are collected once, but call sites are re-parsed for
+    # every callee: replacements insert temporaries, so precomputed
+    # line indices would drift after the first rewritten callee.
+    callee_names = sorted({site["name"] for _i, site in find_call_sites(lines)})
+    ctr = [0]
+    for callee in callee_names:
+        by_callee = collections.defaultdict(list)
+        for idx, site in find_call_sites(lines):
+            by_callee[site["name"]].append((idx, site))
+        gh = gt_declares.get(callee)
+        lh = li_declares.get(callee)
+        if gh is None or lh is None:
+            continue
+        if lh["ret"] != "void" or gh["ret"] == "void":
+            continue
+        gt_types = [t for (t, _n) in gh["params"]]
+        # build adapted replacements for every call site first; abort
+        # the whole callee if any site is unsafe.
+        replacements = []  # (line_idx, [new lines])
+        safe = True
+        for idx, site in by_callee[callee]:
+            inserts = []
+            adapted = []
+            args = site["args"]
+            n_fixed = len(gt_types)
+            pairs = []
+            if gh["vararg"]:
+                head = args[:n_fixed]
+                tail = args[n_fixed:]
+                if len(head) < n_fixed:
+                    pairs = [(a, gt_types[k]) for k, a in enumerate(head)]
+                    pad = [_zero_arg_text(t) for t in gt_types[len(head):]]
+                else:
+                    pairs = [(a, gt_types[k]) for k, a in enumerate(head)]
+                    pad = []
+                for atext, gtype in pairs:
+                    ltype, lvalue = parse_typed_operand(atext)
+                    if ltype is None:
+                        safe = False
+                        break
+                    na = _adapt_arg(ltype, lvalue, gtype, inserts, site["indent"], ctr)
+                    if na is None:
+                        safe = False
+                        break
+                    adapted.append(na)
+                if not safe:
+                    break
+                adapted.extend(pad)
+                adapted.extend(tail)
+                stats["fix1_vararg_tail_kept"] += len(tail)
+            else:
+                for k, gtype in enumerate(gt_types):
+                    if k < len(args):
+                        ltype, lvalue = parse_typed_operand(args[k])
+                        if ltype is None:
+                            safe = False
+                            break
+                        na = _adapt_arg(ltype, lvalue, gtype, inserts, site["indent"], ctr)
+                        if na is None:
+                            safe = False
+                            break
+                        adapted.append(na)
+                    else:
+                        adapted.append(_zero_arg_text(gtype))
+                        stats["fix1_args_padded"] += 1
+                if not safe:
+                    break
+                if len(args) > n_fixed:
+                    stats["fix1_args_dropped"] += len(args) - n_fixed
+            if not safe:
+                break
+            ctr[0] += 1
+            discard = f"%_v2bign{ctr[0]}"
+            cc = (gh["cc"] + " ") if gh.get("cc") else ""
+            if gh["vararg"]:
+                fntype = f"{gh['ret']} ({', '.join(gt_types + ['...'])})"
+                new_line = (f"{site['indent']}{discard} = {site['tail']}{site['kw']} "
+                            f"{cc}{fntype} {site['callee_token']}({', '.join(adapted)})"
+                            f"{site['suffix']}")
+            else:
+                new_line = (f"{site['indent']}{discard} = {site['tail']}{site['kw']} "
+                            f"{cc}{gh['ret']} {site['callee_token']}({', '.join(adapted)})"
+                            f"{site['suffix']}")
+            stats["fix1_call_sites"] += 1
+            stats["fix1_args_adapted"] += len(adapted)
+            replacements.append((idx, inserts + [new_line]))
+        if not safe or not replacements:
+            if not safe:
+                stats["fix1_skipped_unsafe"] += 1
+            continue
+        # rewrite the lifted declaration to the GT signature
+        di = find_declare_line(lines, callee)
+        if di >= 0:
+            lines[di] = cv2.format_header(dict(gh, kind="declare"))
+        # apply replacements from bottom to top so indices stay valid
+        for idx, new_lines in sorted(replacements, key=lambda r: -r[0]):
+            lines[idx:idx + 1] = new_lines
+        stats["fix1_callees"] += 1
+        stats[f"fix1_callee_{callee}"] = len(replacements)
+    return "\n".join(lines) + "\n", dict(stats)
+
+SSA_TOKEN_RE = r'%(?:"[^"]+"|[A-Za-z0-9_.$-]+)'
+
+DEF_RE = re.compile(r'^(\s*)(' + SSA_TOKEN_RE + r')\s*=\s*(.*)$')
+
+PTRTOINT_CONST_RE = re.compile(
+    r'^ptrtoint\s*\(\s*ptr\s+(.+?)\s+to\s+i64\s*\)$')
+
+PTRTOINT_RE = re.compile(r'^ptrtoint\s+ptr\s+(.+?)\s+to\s+i64$')
+
+INTOPT_RE = re.compile(r'^inttoptr\s+i64\s+(.+?)\s+to\s+ptr$')
+
+def _operand_ptr(tok, ptr_of):
+    """Ptr token for an i64 operand known to carry a pointer, or None."""
+    t = (tok or "").strip()
+    if t in ("0", "null", "zeroinitializer"):
+        return "null"
+    if t.startswith("%"):
+        return ptr_of.get(t)
+    if t.startswith("@"):
+        return t
+    m = PTRTOINT_CONST_RE.match(t)
+    if m:
+        inner = m.group(1).strip()
+        if inner.startswith("%"):
+            return ptr_of.get(inner)
+        return inner  # @global or null
+    return None
+
+def _parse_select_i64(rhs):
+    m = re.match(r'^select\s+(?:(?:nsz|nnan|ninf|arcp|contract|afn|reassoc)\s+)*'
+                 r'i1\s+(.+?),\s*i64\s+(.+?),\s*i64\s+(.+)$', rhs)
+    return m.groups() if m else None
+
+def _parse_phi_i64(rhs):
+    m = re.match(r'^phi\s+i64\s+(.*)$', rhs)
+    if not m:
+        return None
+    pairs = re.findall(r'\[\s*([^,\]]+?)\s*,\s*([^\]]+?)\s*\]', m.group(1))
+    if not pairs:
+        return None
+    return [(v.strip(), l.strip()) for (v, l) in pairs]
+
+def _parse_addsub_i64(rhs):
+    m = re.match(r'^(add|sub)(?:\s+(?:nuw|nsw|exact|disjoint|nneg))*\s+'
+                 r'i64\s+(.+?),\s*(.+)$', rhs)
+    return m.groups() if m else None
+
+def _parse_icmp_i64(rhs):
+    m = re.match(r'^icmp\s+(eq|ne)\s+i64\s+(.+?),\s*(.+)$', rhs)
+    return m.groups() if m else None
+
+def apply_ptr_lift(li_text):
+    """Recover ptr-typed values for ptrtoint-derived i64 chains."""
+    stats = collections.Counter()
+    lines = li_text.splitlines()
+    # locate the single define body
+    def_start = def_end = -1
+    pair_func = None
+    for i, line in enumerate(lines):
+        s = line.strip()
+        if s.startswith("define "):
+            h = cv2.parse_header(line)
+            pair_func = h["name"] if h else None
+            def_start = i
+            break
+    if def_start < 0:
+        return li_text, dict(stats)
+    for j in range(def_start + 1, len(lines)):
+        if lines[j].strip() == "}":
+            def_end = j
+            break
+    if def_end < 0:
+        return li_text, dict(stats)
+    stats["inttoptr_before"] = li_text.count("inttoptr")
+
+    # collect definitions inside the body: idx -> (indent, result, rhs)
+    defs = {}
+    all_ssa = set()
+    for i in range(def_start + 1, def_end):
+        core = strip_comment(lines[i])
+        m = DEF_RE.match(core)
+        if m:
+            indent, result, rhs = m.group(1), m.group(2), m.group(3).strip()
+            defs[i] = (indent, result, rhs)
+            all_ssa.add(result)
+        for mm in re.finditer(SSA_RE, core):
+            all_ssa.add(mm.group(0))
+
+    # seed ptr_of with genuinely ptr-typed SSA values
+    ptr_of = {}
+    header = cv2.parse_header(lines[def_start])
+    if header:
+        for ptype, pname in header["params"]:
+            if ptype == "ptr" and pname:
+                ptr_of[pname] = pname
+    for idx, (_indent, result, rhs) in defs.items():
+        if rhs.startswith("alloca") or rhs.startswith("getelementptr"):
+            ptr_of[result] = result
+        elif re.match(r'^load\s+ptr\b', rhs):
+            ptr_of[result] = result
+        elif re.match(r'^(?:select|phi)\b.*\bptr\b', rhs) and "i64" not in rhs.split(",")[0]:
+            # ptr-typed select/phi: first operand type token is ptr
+            if re.match(r'^(select\s+(?:\S+\s+)*i1\s+\S+,\s*ptr|phi\s+ptr)\b', rhs):
+                ptr_of[result] = result
+        elif "call " in rhs or rhs.startswith("tail call") or rhs.startswith("call"):
+            cm = CALLEE_RE.search(rhs)
+            if cm:
+                toks = cp.split_ws_top(rhs[:cm.start()])
+                type_toks = [t for t in toks if t not in ("tail", "musttail", "notail", "call")
+                             and not t.startswith("%")]
+                if type_toks and type_toks[-1] == "ptr":
+                    ptr_of[result] = result
+
+    fresh_ctr = [0]
+
+    def fresh_name(base):
+        clean = re.sub(r"[^A-Za-z0-9_.$-]", "_", base.lstrip("%"))
+        while True:
+            fresh_ctr[0] += 1
+            # NB: names derived from purely numeric SSAs (`%1` ->
+            # `%1.v2bptr1`) are invalid LLVM (unnamed values must be
+            # bare numbers); always prefix with a letter.
+            cand = f"%v2bptr{fresh_ctr[0]}_{clean}"
+            if cand not in all_ssa:
+                all_ssa.add(cand)
+                return cand
+
+    inserts_before = collections.defaultdict(list)  # line idx -> [lines]
+
+    # Load lift: a `load i64` whose result reaches an inttoptr sink
+    # only through pointer-liftable i64 defs (select/phi/add/sub/icmp)
+    # and has no other use is really a pointer load that NotDec emitted
+    # at register width (e.g. `load i64, ptr @stdout` where GT loads a
+    # ptr).  We insert a parallel `load ptr` of the same address just
+    # before it and seed ptr_of with the fresh name, instead of
+    # rewriting the original load in place: rewriting would leave the
+    # original i64 chain type-invalid (e.g. `inttoptr i64 %ptrval`),
+    # while a parallel load keeps every original line valid and the
+    # dead i64 chain is removed by the final instcombine,dce anyway.
+    # Any other use (store/call/ret/other defs) disqualifies the
+    # candidate, so genuinely integer loads are never touched.
+
+    def _def_kind(rhs):
+        if INTOPT_RE.match(rhs):
+            return "inttoptr"
+        if _parse_select_i64(rhs):
+            return "select"
+        if _parse_phi_i64(rhs):
+            return "phi"
+        if _parse_addsub_i64(rhs):
+            return "addsub"
+        if _parse_icmp_i64(rhs):
+            return "icmp"
+        return "other"
+
+    _kinds = {}
+    _uses = collections.defaultdict(list)  # ssa -> [kind|'external']
+    _preds = collections.defaultdict(set)  # result -> operands (eligible defs)
+    for _idx, (_ind, _res, _rhs) in defs.items():
+        _k = _def_kind(_rhs)
+        _kinds[_res] = _k
+        _ops = [mm.group(0) for mm in re.finditer(SSA_RE, _rhs)]
+        for _op in _ops:
+            _uses[_op].append(_k)
+        if _k in ("select", "phi", "addsub", "icmp"):
+            _preds[_res].update(_ops)
+    for _li in range(def_start + 1, def_end):
+        if _li in defs:
+            continue
+        for mm in re.finditer(SSA_RE, strip_comment(lines[_li])):
+            _uses[mm.group(0)].append("external")
+    # SSA names that can reach an inttoptr operand via eligible defs
+    _rev = collections.defaultdict(set)  # operand -> eligible results
+    for _res, _ops in _preds.items():
+        for _op in _ops:
+            _rev[_op].add(_res)
+    _reaches = set()
+    _frontier = []
+    for _idx, (_ind, _res, _rhs) in defs.items():
+        if _kinds[_res] == "inttoptr":
+            _m = INTOPT_RE.match(_rhs)
+            if _m:
+                _frontier.append(_m.group(1).strip())
+    while _frontier:
+        _x = _frontier.pop()
+        if _x in _reaches:
+            continue
+        _reaches.add(_x)
+        _frontier.extend(_rev.get(_x, ()))
+    for _idx, (_ind, _res, _rhs) in list(defs.items()):
+        if not re.match(r'^load\s+i64\b', _rhs):
+            continue
+        _u = _uses.get(_res, [])
+        if not _u or _res not in _reaches:
+            continue
+        if any(k not in ("inttoptr", "select", "phi", "addsub", "icmp")
+               for k in _u):
+            continue
+        _new_rhs = re.sub(r'^load\s+i64\b', 'load ptr', _rhs, count=1)
+        _fresh = fresh_name(_res)
+        inserts_before[_idx].append(f"{_ind}{_fresh} = {_new_rhs}")
+        ptr_of[_res] = _fresh
+        stats["fix3_load_lifted"] += 1
+
+    icmp_rewrites = {}  # line idx -> new rhs
+    subst = {}  # inttoptr result -> ptr token
+
+    for _round in range(24):
+        changed = False
+        for idx in sorted(defs):
+            indent, result, rhs = defs[idx]
+            # ptrtoint seed
+            m = PTRTOINT_RE.match(rhs)
+            if m and result not in ptr_of:
+                inner = m.group(1).strip()
+                tok = inner if (inner.startswith("%") or inner.startswith("@")
+                                or inner == "null") else None
+                if tok:
+                    ptr_of[result] = tok
+                    stats["fix3_ptrtoint_seeds"] += 1
+                    changed = True
+                continue
+            # inttoptr elimination candidate
+            m = INTOPT_RE.match(rhs)
+            if m:
+                tok = _operand_ptr(m.group(1), ptr_of)
+                if tok and result not in subst:
+                    subst[result] = tok
+                    stats["fix3_inttoptr_eliminated"] += 1
+                    changed = True
+                continue
+            # select i64 of known pointers
+            sel = _parse_select_i64(rhs)
+            if sel and result not in ptr_of:
+                cond, a, b = sel
+                pa, pb = _operand_ptr(a, ptr_of), _operand_ptr(b, ptr_of)
+                if pa and pb:
+                    fresh = fresh_name(result)
+                    inserts_before[idx].append(
+                        f"{indent}{fresh} = select i1 {cond}, ptr {pa}, ptr {pb}")
+                    ptr_of[result] = fresh
+                    stats["fix3_select_lifted"] += 1
+                    changed = True
+                continue
+            # phi i64 of known pointers
+            ph = _parse_phi_i64(rhs)
+            if ph and result not in ptr_of:
+                toks = [_operand_ptr(v, ptr_of) for (v, _l) in ph]
+                if all(toks):
+                    fresh = fresh_name(result)
+                    incoming = ", ".join(f"[ {t}, {l} ]" for t, (_v, l) in zip(toks, ph))
+                    inserts_before[idx].append(f"{indent}{fresh} = phi ptr {incoming}")
+                    ptr_of[result] = fresh
+                    stats["fix3_phi_lifted"] += 1
+                    changed = True
+                continue
+            # add/sub pointer arithmetic
+            ad = _parse_addsub_i64(rhs)
+            if ad and result not in ptr_of:
+                op, a, b = ad
+                pa, pb = _operand_ptr(a, ptr_of), _operand_ptr(b, ptr_of)
+                if bool(pa) != bool(pb):
+                    base = pa or pb
+                    off = b if pa else a
+                    if op == "sub" and pb:
+                        pass  # int - ptr is not a pointer; skip
+                    else:
+                        fresh = fresh_name(result)
+                        new_lines = []
+                        if op == "add":
+                            index_tok = off.strip()
+                        else:
+                            cval = parse_int_literal(off.strip())
+                            if cval is not None:
+                                index_tok = str(-cval)
+                            else:
+                                neg = fresh_name(result)
+                                # binary-op second operands are untyped
+                                # in textual IR (`sub i64 0, %x`).
+                                new_lines.append(
+                                    f"{indent}{neg} = sub i64 0, {off.strip()}")
+                                index_tok = neg
+                        new_lines.append(
+                            f"{indent}{fresh} = getelementptr i8, ptr {base}, i64 {index_tok}")
+                        inserts_before[idx].extend(new_lines)
+                        ptr_of[result] = fresh
+                        stats["fix3_gep_lifted"] += 1
+                        changed = True
+                continue
+            # icmp eq/ne on known pointers
+            ic = _parse_icmp_i64(rhs)
+            if ic and idx not in icmp_rewrites:
+                pred, a, b = ic
+                pa, pb = _operand_ptr(a, ptr_of), _operand_ptr(b, ptr_of)
+                if pa and pb:
+                    # icmp's second operand is untyped in textual IR:
+                    # `icmp eq ptr %p, null`, not `..., ptr null`.
+                    icmp_rewrites[idx] = f"icmp {pred} ptr {pa}, {pb}"
+                    stats["fix3_icmp_lifted"] += 1
+                    changed = True
+        if not changed:
+            break
+
+    if not inserts_before and not icmp_rewrites and not subst:
+        return li_text, dict(stats)
+
+    new_lines = []
+    for i, line in enumerate(lines):
+        if i in inserts_before:
+            new_lines.extend(inserts_before[i])
+        if i in icmp_rewrites and i in defs:
+            indent, result, _rhs = defs[i]
+            new_lines.append(f"{indent}{result} = {icmp_rewrites[i]}")
+        else:
+            new_lines.append(line)
+    # substitute eliminated inttoptr results (everywhere except their def)
+    def_line_of = {result: idx for idx, (_i, result, _r) in defs.items()}
+    for res, tok in subst.items():
+        pat = re.compile(re.escape(res) + r"(?![" + NAME_CHARS + r"])")
+        own = def_line_of.get(res)
+        # line indices shifted by inserts; recompute own line position by
+        # scanning new_lines for the definition prefix.
+        for j, ln in enumerate(new_lines):
+            mj = DEF_RE.match(strip_comment(ln))
+            if mj and mj.group(2) == res:
+                continue
+            if pat.search(ln):
+                new_lines[j] = pat.sub(tok, ln)
+    stats["inttoptr_after_textual"] = "\n".join(new_lines).count("inttoptr")
+    return "\n".join(new_lines) + "\n", dict(stats)
+
+
+# Shim for the ``vb.<name>`` references in the v2c section.
+vb = types.SimpleNamespace(
+    CALLEE_RE=CALLEE_RE, NAME_CHARS=NAME_CHARS, SSA_RE=SSA_RE,
+    _parse_phi_i64=_parse_phi_i64, _parse_select_i64=_parse_select_i64,
+    find_call_sites=find_call_sites, header_map=header_map,
+    int_bits=int_bits, is_int_type=is_int_type,
+    parse_call_site=parse_call_site, parse_int_literal=parse_int_literal,
+    parse_typed_operand=parse_typed_operand, strip_comment=strip_comment,
+    wrap_int_text=wrap_int_text,
+)
+
+
+
+# --- v2c stage: llvm.mem* intrinsic alignment ----------------------
+
+FAMILIES = {
+    "memset": ("llvm.memset.p0.i64", "ptr, i8, i64, i1"),
+    "memcpy": ("llvm.memcpy.p0.p0.i64", "ptr, ptr, i64, i1"),
+    "memmove": ("llvm.memmove.p0.p0.i64", "ptr, ptr, i64, i1"),
+}
+
+INTR_TO_FAMILY = {v[0]: k for k, v in FAMILIES.items()}
+
+INT_LITERAL_RE = re.compile(r'^-?(0[xX][0-9a-fA-F]+|\d+)$')
+
+def word_pat(tok):
+    return re.compile(re.escape(tok) + r"(?![" + vb.NAME_CHARS + r"])")
+
+class PtrTracer:
+    """Rebuild ptr-typed tokens for i64 values that provably carry a
+    pointer, inserting reconstruction instructions before the defining
+    line of the i64 value (which dominates every use, hence the mem
+    call).  Insertions are collected as {line_idx: [text]}; the caller
+    must merge them with call-site insertions at assembly.
+    """
+
+    def __init__(self, lines):
+        self.lines = lines
+        self.defs = {}          # ssa -> (line_idx, indent, rhs)
+        self.all_ssa = set()
+        self.declares, _defines = vb.header_map("\n".join(lines) + "\n")
+        for i, line in enumerate(lines):
+            core = vb.strip_comment(line)
+            m = DEF_RE.match(core)
+            if m:
+                self.defs[m.group(2)] = (i, m.group(1), m.group(3).strip())
+                self.all_ssa.add(m.group(2))
+            for mm in re.finditer(vb.SSA_RE, core):
+                self.all_ssa.add(mm.group(0))
+        # ptr-typed SSA values that are their own ptr token
+        self.ptr_known = {}
+        define_idx, header = self._define_header()
+        if header:
+            for ptype, pname in header["params"]:
+                if ptype == "ptr" and pname:
+                    self.ptr_known[pname] = pname
+        for ssa, (_idx, _ind, rhs) in self.defs.items():
+            if rhs.startswith(("alloca", "getelementptr", "addrspacecast")):
+                self.ptr_known[ssa] = ssa
+            elif re.match(r'^load\s+ptr\b', rhs):
+                self.ptr_known[ssa] = ssa
+            elif re.match(r'^inttoptr\b', rhs):
+                self.ptr_known[ssa] = ssa
+            elif re.match(r'^select\s+(?:\S+\s+)*i1\s+\S+,\s*ptr\b', rhs):
+                self.ptr_known[ssa] = ssa
+            elif re.match(r'^phi\s+ptr\b', rhs):
+                self.ptr_known[ssa] = ssa
+            elif "call " in rhs or rhs.startswith(("tail call", "musttail call")):
+                cm = vb.CALLEE_RE.search(rhs)
+                tok = None
+                if cm:
+                    callee = cm.group(1).strip('"')
+                    h = self.declares.get(callee)
+                    if h is not None and h["ret"] == "ptr":
+                        tok = ssa
+                    else:
+                        type_toks = [t for t in cp.split_ws_top(rhs[:cm.start()])
+                                     if t not in ("tail", "musttail", "notail", "call")
+                                     and not t.startswith("%")]
+                        if type_toks and type_toks[-1] == "ptr":
+                            tok = ssa
+                if tok:
+                    self.ptr_known[tok] = tok
+        self.inserts_before = collections.defaultdict(list)
+        self.memo = {}
+        self.in_progress = set()
+        self.ctr = 0
+        self.stats = collections.Counter()
+
+    def _define_header(self):
+        for i, line in enumerate(self.lines):
+            if line.strip().startswith("define "):
+                return i, cv2.parse_header(line)
+        return -1, None
+
+    def fresh(self, base):
+        while True:
+            self.ctr += 1
+            cand = f"%_v2cptr{self.ctr}"
+            if cand not in self.all_ssa:
+                self.all_ssa.add(cand)
+                return cand
+
+    def _ptr_operand_token(self, tok):
+        """Ptr token for a ptr-typed operand token (SSA/@global/null/const-expr)."""
+        t = (tok or "").strip()
+        if t in ("null", "zeroinitializer"):
+            return "null"
+        if t.startswith("@"):
+            return t
+        if t.startswith("%"):
+            # a ptrtoint operand is ptr-typed by construction in valid IR
+            return self.ptr_known.get(t, t)
+        return None
+
+    def resolve_val(self, val):
+        """Ptr token for an i64 value token, or None when untraceable."""
+        t = (val or "").strip()
+        m = PTRTOINT_CONST_RE.match(t)
+        if m:
+            return self._ptr_operand_token(m.group(1))
+        if not t.startswith("%"):
+            return None
+        if t in self.memo:
+            return self.memo[t]
+        if t in self.in_progress:
+            return None
+        if t in self.ptr_known and t not in self.defs:
+            return self.ptr_known[t]
+        entry = self.defs.get(t)
+        if entry is None:
+            self.memo[t] = None
+            return None
+        self.in_progress.add(t)
+        try:
+            result = self._resolve_def(t, entry)
+        finally:
+            self.in_progress.discard(t)
+        self.memo[t] = result
+        return result
+
+    def _binary_i64(self, rhs, op):
+        m = re.match(r'^' + op + r'(?:\s+(?:nuw|nsw|exact|disjoint|nneg))*\s+'
+                     r'i64\s+(.+?),\s*(.+)$', rhs)
+        return m.groups() if m else None
+
+    def _resolve_def(self, ssa, entry):
+        idx, indent, rhs = entry
+        # ptrtoint seed
+        m = PTRTOINT_RE.match(rhs)
+        if m:
+            tok = self._ptr_operand_token(m.group(1))
+            if tok:
+                self.stats["ptr_direct_ptrtoint"] += 1
+            return tok
+        # add / sub pointer arithmetic
+        for op in ("add", "sub"):
+            ab = self._binary_i64(rhs, op)
+            if not ab:
+                continue
+            a, b = ab[0].strip(), ab[1].strip()
+            pa, pb = self.resolve_val(a), self.resolve_val(b)
+            if op == "add":
+                if bool(pa) == bool(pb):
+                    return None
+                base, off = (pa, b) if pa else (pb, a)
+                index_tok = off
+            else:
+                if pb or not pa:
+                    return None
+                base = pa
+                cval = vb.parse_int_literal(b)
+                if cval is not None:
+                    index_tok = str(-cval)
+                else:
+                    neg = self.fresh(ssa)
+                    self.inserts_before[idx].append(
+                        f"{indent}{neg} = sub i64 0, {b}")
+                    index_tok = neg
+            fresh = self.fresh(ssa)
+            self.inserts_before[idx].append(
+                f"{indent}{fresh} = getelementptr i8, ptr {base}, i64 {index_tok}")
+            self.stats["ptr_direct_gep"] += 1
+            return fresh
+        # select i64 of known pointers
+        sel = vb._parse_select_i64(rhs)
+        if sel:
+            cond, a, b = sel
+            pa, pb = self.resolve_val(a.strip()), self.resolve_val(b.strip())
+            if pa and pb:
+                fresh = self.fresh(ssa)
+                self.inserts_before[idx].append(
+                    f"{indent}{fresh} = select i1 {cond}, ptr {pa}, ptr {pb}")
+                self.stats["ptr_direct_select"] += 1
+                return fresh
+            return None
+        # phi i64 of known pointers
+        ph = vb._parse_phi_i64(rhs)
+        if ph:
+            toks = [self.resolve_val(v) for (v, _l) in ph]
+            if all(toks):
+                fresh = self.fresh(ssa)
+                incoming = ", ".join(f"[ {tk}, {l} ]" for tk, (_v, l) in zip(toks, ph))
+                self.inserts_before[idx].append(
+                    f"{indent}{fresh} = phi ptr {incoming}")
+                self.stats["ptr_direct_phi"] += 1
+                return fresh
+            return None
+        # load i64 of a known pointer address -> parallel load ptr
+        if re.match(r'^load\s+i64\b', rhs):
+            new_rhs = re.sub(r'^load\s+i64\b', 'load ptr', rhs, count=1)
+            addr = self._load_address(new_rhs)
+            if addr is not None:
+                fresh = self.fresh(ssa)
+                self.inserts_before[idx].append(f"{indent}{fresh} = {new_rhs}")
+                self.stats["ptr_direct_load"] += 1
+                return fresh
+            return None
+        return None
+
+    def _load_address(self, rhs):
+        """Address token of a `load ptr, ptr ADDR...` rhs, or None."""
+        m = re.match(r'^load\s+ptr\s*,\s*ptr\s+(.+?)(?:\s*,\s*|\s*$)', rhs)
+        if not m:
+            return None
+        addr = m.group(1).strip()
+        if addr.startswith("%"):
+            return addr if addr in self.ptr_known else None
+        if addr.startswith("@") or addr == "null":
+            return addr
+        return None
+
+def _adapt_int_arg(arg_type, arg_val, target_bits, inserts, indent, ctr, all_ssa):
+    """Adapt an integer argument to ``target_bits``.  Returns arg text
+    ``iN <tok>``; temporaries go to ``inserts`` (before the call)."""
+    val = (arg_val or "").strip()
+    if INT_LITERAL_RE.match(val):
+        n = vb.parse_int_literal(val)
+        return f"i{target_bits} {vb.wrap_int_text(n, target_bits)}"
+    bits = vb.int_bits(arg_type)
+    if bits == target_bits:
+        return f"i{target_bits} {val}"
+    if bits is not None and bits > target_bits:
+        op = "trunc"
+    elif bits is not None and bits < target_bits:
+        op = "zext"
+    else:
+        op = "trunc"
+    while True:
+        ctr[0] += 1
+        tmp = f"%_v2cval{ctr[0]}"
+        if tmp not in all_ssa:
+            all_ssa.add(tmp)
+            break
+    inserts.append(f"{indent}{tmp} = {op} {arg_type} {val} to i{target_bits}")
+    return f"i{target_bits} {tmp}"
+
+def convert_side(text, families):
+    """Rewrite libc calls of ``families`` to llvm.mem* intrinsics.
+
+    Returns (new_text, stats_dict).  ``families`` is a set of libc names
+    ('memset'/'memcpy'/'memmove') to convert on this side.
+    """
+    stats = collections.Counter()
+    lines = text.splitlines()
+    tracer = PtrTracer(lines)
+    ctr = [0]
+    inserts_before_call = collections.defaultdict(list)
+    inserts_after_call = collections.defaultdict(list)
+    replacements = {}   # line idx -> new line text
+    subst = {}          # old result ssa -> replacement ptr token
+    subst_def_lines = set()
+
+    def fresh_tmp(prefix):
+        while True:
+            ctr[0] += 1
+            cand = f"%_v2c{prefix}{ctr[0]}"
+            if cand not in tracer.all_ssa:
+                tracer.all_ssa.add(cand)
+                return cand
+
+    def ptr_token_for(arg_text, line_idx, indent):
+        atype, aval = vb.parse_typed_operand(arg_text)
+        if atype is None:
+            return None
+        aval = (aval or "").strip()
+        if atype == "ptr":
+            return aval
+        if aval in ("null", "zeroinitializer"):
+            return "null"
+        m = PTRTOINT_CONST_RE.match(aval)
+        if m:
+            tok = tracer._ptr_operand_token(m.group(1))
+            if tok:
+                stats["ptr_direct_constexpr"] += 1
+                return tok
+        if INT_LITERAL_RE.match(aval):
+            n = vb.parse_int_literal(aval)
+            if n == 0:
+                return "null"
+            tmp = fresh_tmp("ptr")
+            inserts_before_call[line_idx].append(
+                f"{indent}{tmp} = inttoptr i64 {vb.wrap_int_text(n, 64)} to ptr")
+            stats["ptr_inttoptr_fallback"] += 1
+            return tmp
+        tok = tracer.resolve_val(aval)
+        if tok:
+            return tok
+        tmp = fresh_tmp("ptr")
+        inserts_before_call[line_idx].append(
+            f"{indent}{tmp} = inttoptr {atype} {aval} to ptr")
+        stats["ptr_inttoptr_fallback"] += 1
+        tracer.all_ssa.add(tmp)
+        return tmp
+
+    for idx, line in enumerate(lines):
+        core = vb.strip_comment(line)
+        site = vb.parse_call_site(core)
+        if site is None or site["name"] not in families:
+            continue
+        fam = site["name"]
+        intr_name, _decl_params = FAMILIES[fam]
+        if site["kw"] != "call":
+            stats[f"skipped_invoke_{fam}"] += 1
+            continue
+        if len(site["args"]) != 3:
+            stats[f"skipped_arity_{fam}"] += 1
+            continue
+        indent = site["indent"]
+        dst = ptr_token_for(site["args"][0], idx, indent)
+        if dst is None:
+            stats[f"skipped_badarg_{fam}"] += 1
+            continue
+        new_args = []
+        if fam == "memset":
+            vtype, vval = vb.parse_typed_operand(site["args"][1])
+            if vtype is None:
+                stats[f"skipped_badarg_{fam}"] += 1
+                continue
+            val_text = _adapt_int_arg(vtype, vval, 8,
+                                      inserts_before_call[idx], indent, ctr,
+                                      tracer.all_ssa)
+            new_args = [f"ptr {dst}", val_text]
+        else:
+            src = ptr_token_for(site["args"][1], idx, indent)
+            if src is None:
+                stats[f"skipped_badarg_{fam}"] += 1
+                continue
+            new_args = [f"ptr {dst}", f"ptr {src}"]
+        ltype, lval = vb.parse_typed_operand(site["args"][2])
+        if ltype is None:
+            stats[f"skipped_badarg_{fam}"] += 1
+            continue
+        len_text = _adapt_int_arg(ltype, lval, 64,
+                                  inserts_before_call[idx], indent, ctr,
+                                  tracer.all_ssa)
+        new_args.append(len_text)
+        new_args.append("i1 false")
+        new_line = (f"{indent}call void @{intr_name}"
+                    f"({', '.join(new_args)}){site['suffix']}")
+        replacements[idx] = new_line
+        stats[f"sites_{fam}"] += 1
+        # return-value handling
+        if site["result"]:
+            res = site["result"]
+            pat = word_pat(res)
+            used = any(pat.search(vb.strip_comment(l2))
+                       for j, l2 in enumerate(lines) if j != idx)
+            if not used:
+                stats["ret_dropped_unused"] += 1
+            else:
+                ret_toks = cp.split_ws_top(site["prefix"])
+                ret = ret_toks[-1] if ret_toks else "void"
+                if ret == "ptr":
+                    subst[res] = dst
+                    subst_def_lines.add(idx)
+                    stats["ret_substituted_dst"] += 1
+                    # dst temp (if any) is defined before the call, so
+                    # substituting it for res at later uses is valid.
+                elif vb.is_int_type(ret):
+                    if ret == "i64":
+                        inserts_after_call[idx].append(
+                            f"{indent}{res} = ptrtoint ptr {dst} to i64")
+                    else:
+                        tmp = fresh_tmp("ret")
+                        inserts_after_call[idx].append(
+                            f"{indent}{tmp} = ptrtoint ptr {dst} to i64")
+                        inserts_after_call[idx].append(
+                            f"{indent}{res} = trunc i64 {tmp} to {ret}")
+                    stats["ret_redefined_ptrtoint"] += 1
+                else:
+                    stats["ret_unhandled"] += 1
+                    replacements.pop(idx, None)
+                    stats[f"sites_{fam}"] -= 1
+
+    if not replacements:
+        return text, dict(stats)
+
+    # assemble: tracer inserts (before def line) + call inserts + line
+    out = []
+    for i, line in enumerate(lines):
+        out.extend(tracer.inserts_before.get(i, []))
+        out.extend(inserts_before_call.get(i, []))
+        new_line = replacements.get(i, line)
+        if subst and i not in subst_def_lines:
+            for old, tok in subst.items():
+                new_line = word_pat(old).sub(tok, new_line)
+        out.append(new_line)
+        out.extend(inserts_after_call.get(i, []))
+    new_text = "\n".join(out) + "\n"
+
+    # declare surgery
+    for fam in families:
+        if stats.get(f"sites_{fam}", 0) == 0:
+            continue
+        intr_name, decl_params = FAMILIES[fam]
+        # remove the libc declare when nothing references it any more
+        # (the declare line itself must not count as a reference)
+        dlines = new_text.splitlines()
+        decl_idx = -1
+        for i, l in enumerate(dlines):
+            if l.strip().startswith("declare "):
+                h = cv2.parse_header(l)
+                if h and h["name"] == fam:
+                    decl_idx = i
+                    break
+        rest = "\n".join(l for j, l in enumerate(dlines) if j != decl_idx)
+        if decl_idx >= 0 and not re.search(
+                r"(?<![\w.])@" + re.escape(fam) + r"\s*\(", rest):
+            del dlines[decl_idx]
+            new_text = "\n".join(dlines) + "\n"
+            stats[f"declare_removed_{fam}"] += 1
+        if not re.search(r"@" + re.escape(intr_name) + r"\s*\(", new_text):
+            pass  # call lines reference it; declare handled below
+        if f"declare void @{intr_name}(" not in new_text:
+            decl = f"declare void @{intr_name}({decl_params})"
+            dlines = new_text.splitlines()
+            ins = next((i for i, l in enumerate(dlines)
+                        if l.strip().startswith("define ")), len(dlines))
+            dlines.insert(ins, decl)
+            new_text = "\n".join(dlines) + "\n"
+            stats[f"declare_added_{intr_name}"] += 1
+    for k, v in tracer.stats.items():
+        stats[k] += v
+    return new_text, dict(stats)
+
+def called_families(text):
+    """({libc families called}, {intrinsic families called}) for a text."""
+    libc, intr = set(), set()
+    for _idx, site in vb.find_call_sites(text.splitlines()):
+        if site["name"] in FAMILIES:
+            libc.add(site["name"])
+        elif site["name"] in INTR_TO_FAMILY:
+            intr.add(INTR_TO_FAMILY[site["name"]])
+    return libc, intr
+
+# ---------------------------------------------------------------------------
+# One-step driver: base canonicalization -> v2 -> v2b -> v2c
+# ---------------------------------------------------------------------------
+
+
+def collect_dead_scan_bc_paths(manifest):
+    """Bitcode files for the dead-parameter scan (direct objects plus
+    archive members -- the pilot v2b ``collect_case_bcs`` semantics)."""
+    if not isinstance(manifest, dict):
+        return []
+    build_dir = manifest.get("build_dir") or ""
+    paths = []
+    seen = set()
+
+    def add(rel):
+        if not rel:
+            return
+        p = rel if os.path.isabs(rel) else os.path.join(build_dir, rel)
+        if p not in seen and os.path.exists(p):
+            seen.add(p)
+            paths.append(p)
+
+    for ent in manifest.get("direct_objects", []) or []:
+        add(ent.get("gt_bc"))
+    for arch in (manifest.get("archives") or {}).values():
+        for ent in arch.get("members", []) or []:
+            add(ent.get("gt_bc"))
+    return paths
+
+
+def exported_dynsyms(elf_paths):
+    """Defined FUNC names in the ``.dynsym`` of any given ELF file(s)
+    (usually empty for executables; ``main`` is excluded by callers)."""
+    names = set()
+    if isinstance(elf_paths, (str, os.PathLike)):
+        elf_paths = [elf_paths]
+    for path in elf_paths or []:
+        if not path:
+            continue
+        try:
+            with open(path, "rb") as fh:
+                elf = ELFFile(fh)
+                dyn = elf.get_section_by_name(".dynsym")
+                if dyn:
+                    for s in dyn.iter_symbols():
+                        if s["st_shndx"] != "SHN_UNDEF" and s["st_info"]["type"] == "STT_FUNC":
+                            names.add(s.name.split("@")[0])
+        except Exception:
+            pass
+    return names
+
+
+def _write_text(path, text):
+    with open(path, "w") as fh:
+        fh.write(text)
+
+
+def canonicalize_one_pair(case_data, matched, pair_dir, demanded_info=None,
+                          dead_map=None, *, relax_ret=True,
+                          align_mem_intrinsics=True,
+                          project_dead_callee_params=True,
+                          occurrence=0):
+    """Canonicalize one matched pair in-memory through all four stages.
+
+    Writes ``gt.ll``, ``lifted_canon.ll``, ``gt_v2.ll``/``lifted_v2.ll``,
+    ``gt_v2b.ll``/``lifted_v2b.ll``, ``gt_canonical.ll``/
+    ``lifted_canonical.ll`` (the v2c output) and ``pair_meta.json`` into
+    ``pair_dir`` and returns the meta dict.  ``status`` is ``READY``,
+    ``SKIP_COMPLEX_ABI`` or ``VERIFY_FAIL`` (the last still writes the
+    best-effort texts so failures stay inspectable).
+    """
+    gt_name = matched["gt_name"]
+    pd_name = pair_dir_name(gt_name, occurrence)
+    os.makedirs(pair_dir, exist_ok=True)
+    meta = {
+        "gt_name": gt_name,
+        "pair_dir_name": pd_name,
+        "lifted_name": matched.get("lifted_name"),
+        "addr": matched.get("addr"),
+        "size": matched.get("size"),
+        "cu_file": matched.get("cu_file"),
+        "gt_bc_path": matched.get("gt_bc_path"),
+        "status": "SKIP_COMPLEX_ABI",
+        "skip_reason": None,
+        "gt_sig": None,
+        "lifted_sig": None,
+        "demanded_ret": demanded_info.get("demanded_ret") if demanded_info else None,
+        "demanded_width": demanded_info.get("demanded_width") if demanded_info else None,
+        "relaxed_ret": None,
+        "over_pruned_ret": False,
+        "unified_ret": None,
+        "canon_level": None,
+        "v2_level": None,
+        "v2b_level": None,
+        "v2c_level": None,
+        "verify": {"gt": False, "lifted": False},
+        "stats": {},
+    }
+
+    def _fail(reason):
+        meta["skip_reason"] = reason
+        _write_text(os.path.join(pair_dir, "pair_meta.json"),
+                    json.dumps(meta, indent=2) + "\n")
+        return meta
+
+    # --- base stage: GT extraction + lifted canonicalization -----------
+    gt_path = os.path.join(pair_dir, "gt.ll")
+    ok, msg, cmd = generate_gt_ll(gt_name, matched["gt_bc_path"], gt_path)
+    meta["gt_extract_cmd"] = cmd
+    if not ok:
+        return _fail(f"gt_extract_failed: {msg}")
+    with open(gt_path) as fh:
+        gt_text = fh.read()
+    gt_ok, gt_msg, _ = verify_ir_text(gt_text, "gt")
+    meta["verify"]["gt_extract"] = gt_ok
+    if not gt_ok:
+        return _fail(f"gt_verify_failed: {gt_msg}")
+    gt_sig = None
+    for line in gt_text.splitlines():
+        if line.startswith("define "):
+            s = parse_sig_line(line)
+            if s and s["name"] == gt_name:
+                gt_sig = s
+                break
+    lifted_info = case_data.lifted_defines.get(matched["lifted_name"])
+    if gt_sig is None or lifted_info is None:
+        return _fail("signature_parse_failed")
+    lifted_sig = lifted_info["sig"]
+    meta["gt_sig"] = {"ret": gt_sig["ret"], "param_types": gt_sig["param_types"],
+                      "vararg": gt_sig["vararg"], "cc": gt_sig.get("cc")}
+    meta["lifted_sig"] = {"ret": lifted_sig["ret"],
+                          "param_types": lifted_sig["param_types"],
+                          "vararg": lifted_sig["vararg"], "cc": lifted_sig.get("cc")}
+    complex_reason = sig_complexity(gt_sig, lifted_sig)
+    if complex_reason:
+        return _fail(complex_reason)
+
+    chosen_base = None
+    for level in ("A", "B", "C", "D"):
+        ctx = CanonContext(case_data, gt_name, gt_text, level)
+        try:
+            canon_text = ctx.build(lifted_sig, lifted_info["body"], gt_sig)
+        except Exception as exc:  # noqa: BLE001 - ladder must degrade, not crash
+            continue
+        ok_c, _msg_c, _ = verify_ir_text(canon_text, f"canon{level}")
+        if ok_c:
+            chosen_base = (level, ctx, canon_text)
+            break
+    if chosen_base is None:
+        return _fail("verify_failed_all_levels(base)")
+    base_level, base_ctx, canon_text = chosen_base
+    meta["canon_level"] = base_level
+    meta["stats"]["base"] = base_ctx.stats
+    _write_text(os.path.join(pair_dir, "lifted_canon.ll"), canon_text)
+
+    # --- v2 stage: strip/mem2reg/rodata/relaxed-ret + wrapper inline ---
+    never_relax = (not relax_ret) or gt_name == "main" or bool(
+        demanded_info and demanded_info.get("exported"))
+    demanded_width = demanded_info.get("demanded_width") if demanded_info else None
+    unified, relaxed, over = decide_unified(
+        gt_sig["ret"], lifted_sig["ret"], demanded_width, never_relax)
+    meta["unified_ret"] = unified
+    meta["relaxed_ret"] = relaxed
+    meta["over_pruned_ret"] = over
+    chosen_v2 = None
+    gt_v2 = lifted_v2 = ""
+    gt_info = lift_info = {}
+    for lname, use_mem, use_ro, use_uni in (
+            ("L1", True, True, True), ("L2", True, False, True),
+            ("L3", False, False, True), ("L4", False, False, False)):
+        u = unified if use_uni else gt_sig["ret"]
+        gt_v2, gt_info = build_gt_v2(gt_text, gt_name, gt_sig, u, use_mem)
+        ctx = None
+        if use_ro:
+            try:
+                ctx = CanonContext(case_data, gt_name, gt_text, "A")
+            except Exception:  # noqa: BLE001
+                ctx = None
+        lifted_v2, lift_info = build_lifted_v2(
+            canon_text, gt_name, gt_sig["ret"], u, use_ro, ctx)
+        g_ok, _g = verify_text(gt_v2)
+        l_ok, _l = verify_text(lifted_v2)
+        g_ret, g_params = target_sig_of(gt_v2, gt_name)
+        l_ret, l_params = target_sig_of(lifted_v2, gt_name)
+        if g_ok and l_ok and g_ret is not None and g_ret == l_ret and g_params == l_params:
+            chosen_v2 = (lname, u, gt_v2, lifted_v2)
+            break
+    meta["stats"]["v2"] = {
+        "gt_strip": gt_info.get("strip1", {}),
+        "lifted_strip": lift_info.get("strip", {}),
+        "rodata": lift_info.get("rodata", {}).get("stats", {}),
+        "rodata_bases": lift_info.get("rodata", {}).get("bases", []),
+        "mem2reg_ok": bool(gt_info.get("mem2reg_ok")),
+        "gt_inline_ok": bool(gt_info.get("gt_inline_ok", True)),
+        "inline_ok": bool(lift_info.get("inline_ok")),
+    }
+    if chosen_v2 is None:
+        meta["status"] = "VERIFY_FAIL"
+        meta["v2_level"] = "L4_FAIL"
+        meta["skip_reason"] = "v2_verify_failed_all_levels"
+        _write_text(os.path.join(pair_dir, "gt_v2.ll"), gt_v2)
+        _write_text(os.path.join(pair_dir, "lifted_v2.ll"), lifted_v2)
+        _write_text(os.path.join(pair_dir, "gt_canonical.ll"), gt_v2)
+        _write_text(os.path.join(pair_dir, "lifted_canonical.ll"), lifted_v2)
+        return _fail(meta["skip_reason"])
+    meta["v2_level"], _u, gt0, li0 = chosen_v2
+    if meta["v2_level"] == "L4" and _u != unified:
+        meta["relaxed_ret"] = None
+        meta["over_pruned_ret"] = False
+    _write_text(os.path.join(pair_dir, "gt_v2.ll"), gt0)
+    _write_text(os.path.join(pair_dir, "lifted_v2.ll"), li0)
+
+    # --- v2b stage: dead-param projection, call-void align, ptr lift ---
+    if project_dead_callee_params:
+        gt2, li2, s2 = apply_fix2(gt0, li0, gt_name, dead_map or {})
+    else:
+        gt2, li2, s2 = gt0, li0, {}
+    li3, s1 = apply_fix1(li2, gt2)
+    li4, s3 = apply_ptr_lift(li3)
+    agg_b = {"fix2": s2, "fix1": s1, "fix3": s3}
+    ok_opt, li4o, opt_err = opt_pass(li4, "instcombine,dce", suffix="lift")
+    agg_b["fix3"]["opt_instcombine_ok"] = 1 if ok_opt else 0
+    if not ok_opt:
+        agg_b["fix3"]["opt_error"] = (opt_err or "")[:200]
+    candidates_b = [
+        ("L3_full_opt", gt2, li4o if ok_opt else li4),
+        ("L2_full_noopt", gt2, li4),
+        ("L1_fix1_fix2", gt2, li3),
+        ("L0_v2_copy", gt0, li0),
+    ]
+    gt_verify_b = {}
+    for tag, gtext in (("gt2", gt2), ("gt0", gt0)):
+        gt_verify_b[tag] = verify_text(gtext)[0]
+    chosen_b = None
+    for level, gtext, ltext in candidates_b:
+        gtag = "gt0" if level == "L0_v2_copy" else "gt2"
+        if not gt_verify_b[gtag]:
+            continue
+        if verify_text(ltext)[0]:
+            chosen_b = (level, gtext, ltext)
+            break
+    meta["stats"]["v2b"] = agg_b
+    if chosen_b is None:
+        meta["status"] = "VERIFY_FAIL"
+        meta["v2b_level"] = "VERIFY_FAIL"
+        meta["skip_reason"] = "v2b_verify_failed_all_levels"
+        _write_text(os.path.join(pair_dir, "gt_v2b.ll"), gt0)
+        _write_text(os.path.join(pair_dir, "lifted_v2b.ll"), li0)
+        _write_text(os.path.join(pair_dir, "gt_canonical.ll"), gt0)
+        _write_text(os.path.join(pair_dir, "lifted_canonical.ll"), li0)
+        return _fail(meta["skip_reason"])
+    meta["v2b_level"], gt1, li1 = chosen_b
+    _write_text(os.path.join(pair_dir, "gt_v2b.ll"), gt1)
+    _write_text(os.path.join(pair_dir, "lifted_v2b.ll"), li1)
+
+    # --- v2c stage: llvm.mem* intrinsic alignment ----------------------
+    if not align_mem_intrinsics:
+        meta["v2c_level"] = "skipped"
+        meta["stats"]["v2c"] = {}
+        gt_final, li_final = gt1, li1
+    else:
+        gt_libc, gt_intr = called_families(gt1)
+        li_libc, li_intr = called_families(li1)
+        li_families = li_libc & gt_intr
+        gt_families = gt_libc & li_intr
+        gt2c, s_gt = convert_side(gt1, gt_families) if gt_families else (gt1, {})
+        li2c, s_li = convert_side(li1, li_families) if li_families else (li1, {})
+        stats_c = {"gt": s_gt, "lifted": s_li,
+                   "li_families": sorted(li_families),
+                   "gt_families": sorted(gt_families)}
+        stats_c["sites_converted"] = (
+            sum(v for k, v in s_gt.items() if k.startswith("sites_"))
+            + sum(v for k, v in s_li.items() if k.startswith("sites_")))
+        meta["stats"]["v2c"] = stats_c
+        gt_opt, li_opt = gt2c, li2c
+        if gt_families:
+            ok_o, txt_o, _e = opt_pass(gt2c, "instcombine,dce", suffix="gtc")
+            if ok_o:
+                gt_opt = txt_o
+        if li_families:
+            ok_o, txt_o, _e = opt_pass(li2c, "instcombine,dce", suffix="lic")
+            if ok_o:
+                li_opt = txt_o
+        gt_verify_c = {"gt2": verify_text(gt_opt)[0], "gt0": verify_text(gt1)[0]}
+        chosen_c = None
+        for level, gtext, ltext in (
+                ("L2_full_opt", gt_opt, li_opt),
+                ("L1_full_noopt", gt2c, li2c),
+                ("L0_v2b_copy", gt1, li1)):
+            gtag = "gt0" if level == "L0_v2b_copy" else "gt2"
+            if not gt_verify_c[gtag]:
+                continue
+            if verify_text(ltext)[0]:
+                chosen_c = (level, gtext, ltext)
+                break
+        if chosen_c is None:
+            meta["status"] = "VERIFY_FAIL"
+            meta["v2c_level"] = "VERIFY_FAIL"
+            meta["skip_reason"] = "v2c_verify_failed_all_levels"
+            _write_text(os.path.join(pair_dir, "gt_canonical.ll"), gt1)
+            _write_text(os.path.join(pair_dir, "lifted_canonical.ll"), li1)
+            return _fail(meta["skip_reason"])
+        meta["v2c_level"], gt_final, li_final = chosen_c
+
+    _write_text(os.path.join(pair_dir, "gt_canonical.ll"), gt_final)
+    _write_text(os.path.join(pair_dir, "lifted_canonical.ll"), li_final)
+    g_ok, _ = verify_text(gt_final)
+    l_ok, _ = verify_text(li_final)
+    meta["verify"] = {"gt": bool(g_ok), "lifted": bool(l_ok)}
+    if g_ok and l_ok:
+        meta["status"] = "READY"
+        meta["skip_reason"] = None
+    else:
+        meta["status"] = "VERIFY_FAIL"
+        meta["skip_reason"] = "final_verify_failed"
+    _write_text(os.path.join(pair_dir, "pair_meta.json"),
+                json.dumps(meta, indent=2) + "\n")
+    return meta
+
+
+def canonicalize_case(case_data, alignment, pairs_root, demanded_map=None,
+                      dead_map=None, *, relax_ret=True,
+                      align_mem_intrinsics=True,
+                      project_dead_callee_params=True):
+    """Canonicalize every ``matched`` entry (alignment order)."""
+    metas = []
+    seen_gt = {}
+    for matched in alignment.get("matched", []):
+        occurrence = seen_gt.get(matched["gt_name"], 0)
+        seen_gt[matched["gt_name"]] = occurrence + 1
+        pair_dir = os.path.join(pairs_root, pair_dir_name(matched["gt_name"], occurrence))
+        dinfo = (demanded_map or {}).get(matched["gt_name"])
+        meta = canonicalize_one_pair(
+            case_data, matched, pair_dir, demanded_info=dinfo,
+            dead_map=dead_map or {}, relax_ret=relax_ret,
+            align_mem_intrinsics=align_mem_intrinsics,
+            project_dead_callee_params=project_dead_callee_params,
+            occurrence=occurrence)
+        meta["pair_dir"] = pair_dir
+        metas.append(meta)
+    return metas
