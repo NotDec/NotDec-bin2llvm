@@ -1808,121 +1808,614 @@ private:
     }
   }
 
-  // 配对 PHI 守卫剪枝：operand 为 PHI 且 user 只在同块 i1 条件 PHI 的某条
-  // 已知真假出边支配下可达时，只观察与该出边不矛盾的入边值；不可达入边
-  // （如循环头另一入边的入口寄存器值）不得仅因 PHI 合并而被拉活。剪枝
-  // 未命中时退回 enqueue 的保守语义；剪掉至少一条入边时直接返回，即使
-  // 剩余入边为零也不得污染 phi 本身。
-  void enqueueAtUser(llvm::Instruction &user, llvm::Value *operand,
-                     const llvm::APInt &bits) {
-    if (operand != nullptr) {
-      if (auto *phi = llvm::dyn_cast<llvm::PHINode>(operand)) {
-        llvm::BasicBlock *block = phi->getParent();
-        if (block != nullptr && phi->getNumIncomingValues() >= 2 &&
-            user.getParent() != nullptr && user.getFunction() != nullptr) {
-          llvm::DominatorTree &tree = dominatorTree(*user.getFunction());
-          for (llvm::PHINode &condPhi : block->phis()) {
-            if (&condPhi == phi || !condPhi.getType()->isIntegerTy(1) ||
-                condPhi.getNumIncomingValues() !=
-                    phi->getNumIncomingValues()) {
-              continue;
+  // 配对 PHI 守卫：守卫表达式被拆成互不重叠的位段，每段来自 phiBlock 内的
+  // 一个 PHI；沿某条已证明的出边，位拼装值必须与 (Const, IsEq) 相容。
+  struct BitPiece {
+    llvm::Value *Val = nullptr;
+    unsigned BitOffset = 0;
+    unsigned BitWidth = 0;
+  };
+
+  struct PhiGuardPredicate {
+    llvm::SmallVector<BitPiece, 4> Pieces;
+    unsigned Width = 0;
+    llvm::APInt Const;
+    bool IsEq = true;
+  };
+
+  // 把 zext / 无截断 shl(常量移位) / or / 零常量拼装出的整数表达式拆成
+  // 叶子位段。要求位段非空、不超过 4 段、两两不交，且每段都落在
+  // [baseOffset, baseOffset+totalWidth) 的相对区间内（递归中以绝对偏移计）。
+  bool decomposeBitAssembly(llvm::Value *v, unsigned baseOffset,
+                            unsigned totalWidth,
+                            llvm::SmallVectorImpl<BitPiece> &pieces) {
+    pieces.clear();
+    if (v == nullptr || totalWidth == 0) {
+      return false;
+    }
+    std::function<bool(llvm::Value *, unsigned, unsigned)> rec =
+        [&](llvm::Value *value, unsigned offset, unsigned depth) -> bool {
+      if (value == nullptr || depth > 16 || pieces.size() > 4) {
+        return false;
+      }
+      if (auto *constant = llvm::dyn_cast<llvm::ConstantInt>(value)) {
+        if (constant->isZero()) {
+          return true;
+        }
+        unsigned width = valueBitWidth(value);
+        if (width == 0 || offset + width > totalWidth) {
+          return false;
+        }
+        pieces.push_back(BitPiece{value, offset, width});
+        return true;
+      }
+      if (auto *zext = llvm::dyn_cast<llvm::ZExtInst>(value)) {
+        return rec(zext->getOperand(0), offset, depth + 1);
+      }
+      if (auto *inst = llvm::dyn_cast<llvm::Instruction>(value)) {
+        if (inst->getOpcode() == llvm::Instruction::Shl) {
+          auto *shiftConst =
+              llvm::dyn_cast<llvm::ConstantInt>(inst->getOperand(1));
+          if (shiftConst == nullptr) {
+            return false;
+          }
+          uint64_t amount64 = shiftConst->getLimitedValue();
+          if (amount64 > totalWidth) {
+            return false;
+          }
+          unsigned shift = static_cast<unsigned>(amount64);
+          llvm::Value *lhs = inst->getOperand(0);
+          unsigned effectiveWidth = valueBitWidth(lhs);
+          if (auto *lhsZExt = llvm::dyn_cast<llvm::ZExtInst>(lhs)) {
+            effectiveWidth = valueBitWidth(lhsZExt->getOperand(0));
+          }
+          if (effectiveWidth == 0 ||
+              offset + shift + effectiveWidth > totalWidth) {
+            return false;
+          }
+          // 无截断：有效位必须落在 shl 结果宽度内（lhs 为 zext 时按其
+          // 源操作数宽度计），且落在 [0, totalWidth) 内。非 zext 的 lhs
+          // 结果宽度等于 lhs 宽度，故只接受 shift==0 的平凡情形。
+          if (shift + effectiveWidth > valueBitWidth(value)) {
+            return false;
+          }
+          return rec(lhs, offset + shift, depth + 1);
+        }
+        if (inst->getOpcode() == llvm::Instruction::Or) {
+          return rec(inst->getOperand(0), offset, depth + 1) &&
+                 rec(inst->getOperand(1), offset, depth + 1);
+        }
+      }
+      unsigned width = valueBitWidth(value);
+      if (width == 0 || offset + width > totalWidth) {
+        return false;
+      }
+      pieces.push_back(BitPiece{value, offset, width});
+      return true;
+    };
+    if (!rec(v, baseOffset, 0) || pieces.empty() || pieces.size() > 4) {
+      pieces.clear();
+      return false;
+    }
+    llvm::SmallVector<BitPiece, 4> sorted(pieces.begin(), pieces.end());
+    std::sort(sorted.begin(), sorted.end(),
+              [](const BitPiece &a, const BitPiece &b) {
+                return a.BitOffset < b.BitOffset;
+              });
+    for (unsigned i = 1; i < sorted.size(); ++i) {
+      if (sorted[i].BitOffset <
+          sorted[i - 1].BitOffset + sorted[i - 1].BitWidth) {
+        pieces.clear();
+        return false;
+      }
+    }
+    return true;
+  }
+
+  // 从条件分支的一条出边提取守卫谓词：直接 i1 PHI 条件，或
+  // icmp eq/ne <由 phiBlock 内 PHI 位拼装的 expr>, C。
+  bool extractPhiGuard(llvm::BranchInst *condBr, unsigned succIdx,
+                       llvm::BasicBlock *phiBlock, PhiGuardPredicate &out) {
+    if (condBr == nullptr || !condBr->isConditional() || succIdx > 1 ||
+        condBr->getSuccessor(0) == condBr->getSuccessor(1)) {
+      return false;
+    }
+    bool expected = succIdx == 0;
+    llvm::Value *condition = condBr->getCondition();
+    if (auto *condPhi = llvm::dyn_cast<llvm::PHINode>(condition)) {
+      if (condPhi->getParent() != phiBlock ||
+          !condPhi->getType()->isIntegerTy(1)) {
+        return false;
+      }
+      out.Pieces.clear();
+      out.Pieces.push_back(BitPiece{condPhi, 0, 1});
+      out.Width = 1;
+      out.Const = llvm::APInt(1, expected ? 1 : 0);
+      out.IsEq = true;
+      return true;
+    }
+    auto *cmp = llvm::dyn_cast<llvm::ICmpInst>(condition);
+    if (cmp == nullptr ||
+        (cmp->getPredicate() != llvm::ICmpInst::ICMP_EQ &&
+         cmp->getPredicate() != llvm::ICmpInst::ICMP_NE)) {
+      return false;
+    }
+    llvm::ConstantInt *constant = nullptr;
+    llvm::Value *expr = nullptr;
+    if (auto *c0 = llvm::dyn_cast<llvm::ConstantInt>(cmp->getOperand(0))) {
+      constant = c0;
+      expr = cmp->getOperand(1);
+    } else if (auto *c1 =
+                   llvm::dyn_cast<llvm::ConstantInt>(cmp->getOperand(1))) {
+      constant = c1;
+      expr = cmp->getOperand(0);
+    } else {
+      return false;
+    }
+    if (!expr->getType()->isIntegerTy()) {
+      return false;
+    }
+    unsigned width = expr->getType()->getIntegerBitWidth();
+    if (width == 0) {
+      return false;
+    }
+    llvm::SmallVector<BitPiece, 4> pieces;
+    if (!decomposeBitAssembly(expr, 0, width, pieces)) {
+      return false;
+    }
+    for (const BitPiece &piece : pieces) {
+      auto *piecePhi = llvm::dyn_cast<llvm::PHINode>(piece.Val);
+      if (piecePhi == nullptr || piecePhi->getParent() != phiBlock) {
+        return false;
+      }
+    }
+    out.Pieces = pieces;
+    out.Width = width;
+    out.Const = constant->getValue().zextOrTrunc(width);
+    out.IsEq =
+        (cmp->getPredicate() == llvm::ICmpInst::ICMP_EQ) == expected;
+    return true;
+  }
+
+  // piece PHI 与目标 PHI 的入边块是否可逐边对应：下标一致，或目标 PHI
+  // 入边块唯一且全部出现在 piece PHI 中。
+  bool guardPieceMatchesPhi(llvm::PHINode *piecePhi, llvm::PHINode *phi) {
+    if (piecePhi == nullptr || phi == nullptr) {
+      return false;
+    }
+    if (piecePhi == phi) {
+      return true;
+    }
+    if (piecePhi->getParent() != phi->getParent()) {
+      return false;
+    }
+    unsigned num = phi->getNumIncomingValues();
+    if (piecePhi->getNumIncomingValues() == num) {
+      bool same = true;
+      for (unsigned i = 0; i < num; ++i) {
+        if (piecePhi->getIncomingBlock(i) != phi->getIncomingBlock(i)) {
+          same = false;
+          break;
+        }
+      }
+      if (same) {
+        return true;
+      }
+    }
+    for (unsigned i = 0; i < num; ++i) {
+      for (unsigned j = i + 1; j < num; ++j) {
+        if (phi->getIncomingBlock(i) == phi->getIncomingBlock(j)) {
+          return false;
+        }
+      }
+    }
+    for (unsigned i = 0; i < num; ++i) {
+      bool present = false;
+      for (unsigned j = 0; j < piecePhi->getNumIncomingValues(); ++j) {
+        if (piecePhi->getIncomingBlock(j) == phi->getIncomingBlock(i)) {
+          present = true;
+          break;
+        }
+      }
+      if (!present) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  llvm::Value *guardPieceIncomingValue(llvm::PHINode *piecePhi,
+                                       llvm::PHINode *phi, unsigned index) {
+    if (piecePhi == phi) {
+      return phi->getIncomingValue(index);
+    }
+    if (piecePhi->getNumIncomingValues() == phi->getNumIncomingValues()) {
+      bool same = true;
+      for (unsigned i = 0; i < phi->getNumIncomingValues(); ++i) {
+        if (piecePhi->getIncomingBlock(i) != phi->getIncomingBlock(i)) {
+          same = false;
+          break;
+        }
+      }
+      if (same) {
+        return piecePhi->getIncomingValue(index);
+      }
+    }
+    return piecePhi->getIncomingValueForBlock(phi->getIncomingBlock(index));
+  }
+
+  // 在 predBB -> phiBlock 边上证明 v 恒等于某个常量：predBB 终结符的
+  // icmp eq/ne 蕴含 v == K，或 switch 的唯一 case K 命中 phiBlock。
+  std::optional<llvm::APInt> provenConstantOnPhiEdge(llvm::Value *v,
+                                                     llvm::BasicBlock *predBB,
+                                                     llvm::BasicBlock *phiBlock) {
+    if (v == nullptr || predBB == nullptr ||
+        predBB->getTerminator() == nullptr) {
+      return std::nullopt;
+    }
+    unsigned width = valueBitWidth(v);
+    if (width == 0) {
+      return std::nullopt;
+    }
+    llvm::Instruction *term = predBB->getTerminator();
+    if (auto *branch = llvm::dyn_cast<llvm::BranchInst>(term)) {
+      if (!branch->isConditional() ||
+          branch->getSuccessor(0) == branch->getSuccessor(1)) {
+        return std::nullopt;
+      }
+      unsigned succIdx = 0;
+      if (branch->getSuccessor(0) == phiBlock) {
+        succIdx = 0;
+      } else if (branch->getSuccessor(1) == phiBlock) {
+        succIdx = 1;
+      } else {
+        return std::nullopt;
+      }
+      auto *cmp = llvm::dyn_cast<llvm::ICmpInst>(branch->getCondition());
+      if (cmp == nullptr ||
+          (cmp->getPredicate() != llvm::ICmpInst::ICMP_EQ &&
+           cmp->getPredicate() != llvm::ICmpInst::ICMP_NE)) {
+        return std::nullopt;
+      }
+      llvm::ConstantInt *constant = nullptr;
+      llvm::Value *expr = nullptr;
+      if (auto *c0 = llvm::dyn_cast<llvm::ConstantInt>(cmp->getOperand(0))) {
+        constant = c0;
+        expr = cmp->getOperand(1);
+      } else if (auto *c1 =
+                     llvm::dyn_cast<llvm::ConstantInt>(cmp->getOperand(1))) {
+        constant = c1;
+        expr = cmp->getOperand(0);
+      } else {
+        return std::nullopt;
+      }
+      if (expr != v) {
+        return std::nullopt;
+      }
+      bool isEq = (cmp->getPredicate() == llvm::ICmpInst::ICMP_EQ) ==
+                  (succIdx == 0);
+      if (!isEq) {
+        return std::nullopt;
+      }
+      return constant->getValue().zextOrTrunc(width);
+    }
+    if (auto *switchInst = llvm::dyn_cast<llvm::SwitchInst>(term)) {
+      if (switchInst->getCondition() != v ||
+          phiBlock == switchInst->getDefaultDest()) {
+        return std::nullopt;
+      }
+      std::optional<llvm::APInt> found;
+      unsigned hits = 0;
+      for (auto caseHandle : switchInst->cases()) {
+        if (caseHandle.getCaseSuccessor() == phiBlock) {
+          ++hits;
+          found = caseHandle.getCaseValue()->getValue();
+        }
+      }
+      if (hits != 1 || !found.has_value()) {
+        return std::nullopt;
+      }
+      return found->zextOrTrunc(width);
+    }
+    return std::nullopt;
+  }
+
+  // 用 guard 剪枝 phi 的入边：与 guard 矛盾的入边被剪掉；同步自环边（phi
+  // 与每个 guard piece 都自环）暂不取舍，仅当至少剪掉一条非自环边时才
+  // 生效，此时只对 kept 入边 enqueue 并直接返回，绝不污染 phi 本身。
+  bool tryPrunePhiWithGuard(llvm::PHINode *phi, const llvm::APInt &bits,
+                            const PhiGuardPredicate &guard) {
+    llvm::BasicBlock *phiBlock = phi->getParent();
+    llvm::SmallVector<llvm::Value *, 4> kept;
+    bool pruned = false;
+    for (unsigned i = 0; i < phi->getNumIncomingValues(); ++i) {
+      llvm::BasicBlock *predBB = phi->getIncomingBlock(i);
+      llvm::Value *incoming = phi->getIncomingValue(i);
+      bool syncSelfLoop = incoming == phi;
+      if (syncSelfLoop) {
+        for (const BitPiece &piece : guard.Pieces) {
+          auto *piecePhi = llvm::cast<llvm::PHINode>(piece.Val);
+          if (guardPieceIncomingValue(piecePhi, phi, i) != piecePhi) {
+            syncSelfLoop = false;
+            break;
+          }
+        }
+      }
+      if (syncSelfLoop) {
+        continue;
+      }
+      bool contradicts = false;
+      // 方式 A：逐 piece 求值（常量入边，或前驱终结符蕴含的常量）。
+      {
+        bool allKnown = !guard.Pieces.empty();
+        llvm::APInt assembled(guard.Width, 0);
+        for (const BitPiece &piece : guard.Pieces) {
+          auto *piecePhi = llvm::cast<llvm::PHINode>(piece.Val);
+          llvm::Value *pieceIncoming =
+              guardPieceIncomingValue(piecePhi, phi, i);
+          std::optional<llvm::APInt> known;
+          if (auto *constant =
+                  llvm::dyn_cast<llvm::ConstantInt>(pieceIncoming)) {
+            known = constant->getValue().zextOrTrunc(piece.BitWidth);
+          } else if (std::optional<llvm::APInt> proven =
+                         provenConstantOnPhiEdge(pieceIncoming, predBB,
+                                                 phiBlock)) {
+            known = proven->zextOrTrunc(piece.BitWidth);
+          }
+          if (!known.has_value()) {
+            allKnown = false;
+            break;
+          }
+          assembled |=
+              known->zextOrTrunc(guard.Width).shl(piece.BitOffset);
+        }
+        if (allKnown &&
+            ((guard.IsEq && assembled != guard.Const) ||
+             (!guard.IsEq && assembled == guard.Const))) {
+          contradicts = true;
+        }
+      }
+      // 方式 B：前驱终结符的整式位拼装与本边 piece 入边完全一致时比较。
+      if (!contradicts && predBB != nullptr &&
+          predBB->getTerminator() != nullptr) {
+        if (auto *branch = llvm::dyn_cast<llvm::BranchInst>(
+                predBB->getTerminator())) {
+          if (branch->isConditional() &&
+              branch->getSuccessor(0) != branch->getSuccessor(1)) {
+            unsigned succIdx = 0;
+            bool onEdge = false;
+            if (branch->getSuccessor(0) == phiBlock) {
+              succIdx = 0;
+              onEdge = true;
+            } else if (branch->getSuccessor(1) == phiBlock) {
+              succIdx = 1;
+              onEdge = true;
             }
-            bool indexCorresponds = true;
-            for (unsigned i = 0; i < phi->getNumIncomingValues(); ++i) {
-              if (condPhi.getIncomingBlock(i) != phi->getIncomingBlock(i)) {
-                indexCorresponds = false;
-                break;
+            auto *cmp =
+                onEdge ? llvm::dyn_cast<llvm::ICmpInst>(branch->getCondition())
+                       : nullptr;
+            if (cmp != nullptr &&
+                (cmp->getPredicate() == llvm::ICmpInst::ICMP_EQ ||
+                 cmp->getPredicate() == llvm::ICmpInst::ICMP_NE)) {
+              llvm::ConstantInt *constant = nullptr;
+              llvm::Value *predExpr = nullptr;
+              if (auto *c0 =
+                      llvm::dyn_cast<llvm::ConstantInt>(cmp->getOperand(0))) {
+                constant = c0;
+                predExpr = cmp->getOperand(1);
+              } else if (auto *c1 = llvm::dyn_cast<llvm::ConstantInt>(
+                             cmp->getOperand(1))) {
+                constant = c1;
+                predExpr = cmp->getOperand(0);
               }
-            }
-            if (!indexCorresponds) {
-              bool phiBlocksUnique = true;
-              for (unsigned i = 0; i < phi->getNumIncomingValues() &&
-                                    phiBlocksUnique;
-                   ++i) {
-                for (unsigned j = i + 1; j < phi->getNumIncomingValues();
-                     ++j) {
-                  if (phi->getIncomingBlock(i) ==
-                      phi->getIncomingBlock(j)) {
-                    phiBlocksUnique = false;
-                    break;
-                  }
-                }
-              }
-              if (!phiBlocksUnique) {
-                continue;
-              }
-              bool allPredsPresent = true;
-              for (unsigned i = 0; i < phi->getNumIncomingValues(); ++i) {
-                bool present = false;
-                for (unsigned j = 0; j < condPhi.getNumIncomingValues();
-                     ++j) {
-                  if (condPhi.getIncomingBlock(j) ==
-                      phi->getIncomingBlock(i)) {
-                    present = true;
-                    break;
-                  }
-                }
-                if (!present) {
-                  allPredsPresent = false;
-                  break;
-                }
-              }
-              if (!allPredsPresent) {
-                continue;
-              }
-            }
-            for (llvm::User *condUser : condPhi.users()) {
-              auto *condBr = llvm::dyn_cast<llvm::BranchInst>(condUser);
-              if (condBr == nullptr || !condBr->isConditional() ||
-                  condBr->getCondition() != &condPhi) {
-                continue;
-              }
-              if (condBr->getSuccessor(0) == condBr->getSuccessor(1)) {
-                continue;
-              }
-              llvm::BasicBlock *brBlock = condBr->getParent();
-              if (brBlock == nullptr || !tree.isReachableFromEntry(brBlock) ||
-                  user.getParent() == brBlock) {
-                continue;
-              }
-              for (unsigned succIdx = 0; succIdx < 2; ++succIdx) {
-                bool expected = succIdx == 0;
-                llvm::BasicBlock *target = condBr->getSuccessor(succIdx);
-                if (target == block ||
-                    !tree.dominates(llvm::BasicBlockEdge(brBlock, target),
-                                    user.getParent())) {
-                  continue;
-                }
-                llvm::SmallVector<llvm::Value *, 4> kept;
-                bool pruned = false;
-                for (unsigned i = 0; i < phi->getNumIncomingValues(); ++i) {
-                  llvm::Value *condVal =
-                      indexCorresponds
-                          ? condPhi.getIncomingValue(i)
-                          : condPhi.getIncomingValueForBlock(
-                                phi->getIncomingBlock(i));
-                  if (auto *constant =
-                          llvm::dyn_cast<llvm::ConstantInt>(condVal)) {
-                    if ((constant->getZExtValue() != 0) != expected) {
-                      pruned = true;
+              if (constant != nullptr && predExpr != nullptr &&
+                  valueBitWidth(predExpr) == guard.Width) {
+                llvm::SmallVector<BitPiece, 4> predPieces;
+                if (decomposeBitAssembly(predExpr, 0, guard.Width,
+                                         predPieces)) {
+                  llvm::SmallVector<BitPiece, 4> edgePieces;
+                  bool possible = true;
+                  for (const BitPiece &piece : guard.Pieces) {
+                    auto *piecePhi = llvm::cast<llvm::PHINode>(piece.Val);
+                    llvm::Value *pieceIncoming =
+                        guardPieceIncomingValue(piecePhi, phi, i);
+                    if (auto *constantIncoming = llvm::dyn_cast<
+                            llvm::ConstantInt>(pieceIncoming)) {
+                      if (!constantIncoming->isZero()) {
+                        possible = false;
+                        break;
+                      }
                       continue;
                     }
+                    edgePieces.push_back(BitPiece{pieceIncoming,
+                                                  piece.BitOffset,
+                                                  piece.BitWidth});
                   }
-                  kept.push_back(phi->getIncomingValue(i));
-                }
-                if (pruned) {
-                  for (llvm::Value *incoming : kept) {
-                    enqueue(incoming, bits);
+                  if (possible &&
+                      edgePieces.size() == predPieces.size()) {
+                    auto lessPiece = [](const BitPiece &a,
+                                        const BitPiece &b) {
+                      if (a.BitOffset != b.BitOffset) {
+                        return a.BitOffset < b.BitOffset;
+                      }
+                      if (a.BitWidth != b.BitWidth) {
+                        return a.BitWidth < b.BitWidth;
+                      }
+                      return reinterpret_cast<uintptr_t>(a.Val) <
+                             reinterpret_cast<uintptr_t>(b.Val);
+                    };
+                    std::sort(edgePieces.begin(), edgePieces.end(), lessPiece);
+                    std::sort(predPieces.begin(), predPieces.end(), lessPiece);
+                    bool matches = true;
+                    for (unsigned k = 0; k < edgePieces.size(); ++k) {
+                      if (edgePieces[k].Val != predPieces[k].Val ||
+                          edgePieces[k].BitOffset !=
+                              predPieces[k].BitOffset ||
+                          edgePieces[k].BitWidth != predPieces[k].BitWidth) {
+                        matches = false;
+                        break;
+                      }
+                    }
+                    if (matches) {
+                      bool predIsEq =
+                          (cmp->getPredicate() ==
+                           llvm::ICmpInst::ICMP_EQ) ==
+                          (succIdx == 0);
+                      llvm::APInt pC =
+                          constant->getValue().zextOrTrunc(guard.Width);
+                      if ((predIsEq && guard.IsEq && pC != guard.Const) ||
+                          (predIsEq && !guard.IsEq && pC == guard.Const) ||
+                          (!predIsEq && guard.IsEq && pC == guard.Const)) {
+                        contradicts = true;
+                      }
+                    }
                   }
-                  return;
                 }
               }
             }
           }
         }
       }
+      if (contradicts) {
+        pruned = true;
+        continue;
+      }
+      kept.push_back(incoming);
+    }
+    if (pruned) {
+      for (llvm::Value *incoming : kept) {
+        enqueue(incoming, bits);
+      }
+      return true;
+    }
+    return false;
+  }
+
+  // 配对 PHI 守卫剪枝统一入口：phiEdgeSuccBB 非空表示 operand 来自某个
+  // PHI 入边，useBB 是该入边的 predBB，phiEdgeSuccBB 是 PHI 块；为空表示
+  // operand 被 useBB 内的普通指令使用。未命中时退回 enqueue 保守语义。
+  void enqueueAtUseSite(llvm::BasicBlock *useBB,
+                        llvm::BasicBlock *phiEdgeSuccBB, llvm::Value *operand,
+                        const llvm::APInt &bits) {
+    auto *phi =
+        operand != nullptr ? llvm::dyn_cast<llvm::PHINode>(operand) : nullptr;
+    if (phi == nullptr || phi->getNumIncomingValues() < 2 ||
+        useBB == nullptr) {
+      enqueue(operand, bits);
+      return;
+    }
+    llvm::BasicBlock *phiBlock = phi->getParent();
+    llvm::Function *function =
+        phiBlock != nullptr ? phiBlock->getParent() : nullptr;
+    if (phiBlock == nullptr || function == nullptr ||
+        useBB->getParent() != function) {
+      enqueue(operand, bits);
+      return;
+    }
+    unsigned width = valueBitWidth(phi);
+    if (width == 0) {
+      enqueue(operand, bits);
+      return;
+    }
+    llvm::APInt trimmed = bits.zextOrTrunc(width);
+    auto demandIt = Demand.find(phi);
+    if (demandIt != Demand.end() && (demandIt->second & trimmed) == trimmed) {
+      enqueue(operand, bits);
+      return;
+    }
+    llvm::DominatorTree &tree = dominatorTree(*function);
+    if (!tree.isReachableFromEntry(phiBlock) ||
+        !tree.isReachableFromEntry(useBB) ||
+        !tree.dominates(phiBlock, useBB)) {
+      enqueue(operand, bits);
+      return;
+    }
+    auto tryGuard = [&](llvm::BranchInst *condBr, unsigned succIdx) -> bool {
+      PhiGuardPredicate guard;
+      if (!extractPhiGuard(condBr, succIdx, phiBlock, guard)) {
+        return false;
+      }
+      for (const BitPiece &piece : guard.Pieces) {
+        auto *piecePhi = llvm::dyn_cast<llvm::PHINode>(piece.Val);
+        if (piecePhi == nullptr || !guardPieceMatchesPhi(piecePhi, phi)) {
+          return false;
+        }
+      }
+      return tryPrunePhiWithGuard(phi, bits, guard);
+    };
+    // PHI 入边：先看 predBB 自身终结符是否直接以 phiEdgeSuccBB 为出边。
+    if (phiEdgeSuccBB != nullptr && phiEdgeSuccBB != phiBlock &&
+        useBB->getTerminator() != nullptr) {
+      if (auto *condBr =
+              llvm::dyn_cast<llvm::BranchInst>(useBB->getTerminator())) {
+        if (condBr->isConditional() &&
+            condBr->getSuccessor(0) != condBr->getSuccessor(1)) {
+          for (unsigned succIdx = 0; succIdx < 2; ++succIdx) {
+            if (condBr->getSuccessor(succIdx) == phiEdgeSuccBB &&
+                tryGuard(condBr, succIdx)) {
+              return;
+            }
+          }
+        }
+      }
+    }
+    // 沿支配树从 useBB 向上遍历到 phiBlock，寻找支配 useBB 的守卫出边。
+    const llvm::DomTreeNode *node = tree.getNode(useBB);
+    for (unsigned depth = 0; depth < 32 && node != nullptr; ++depth) {
+      if (node->getBlock() == phiBlock) {
+        break;
+      }
+      const llvm::DomTreeNode *idomNode = node->getIDom();
+      if (idomNode == nullptr) {
+        break;
+      }
+      llvm::BasicBlock *brBlock = idomNode->getBlock();
+      llvm::BasicBlock *target = node->getBlock();
+      if (target != phiBlock && brBlock != nullptr &&
+          brBlock->getTerminator() != nullptr) {
+        if (auto *condBr =
+                llvm::dyn_cast<llvm::BranchInst>(brBlock->getTerminator())) {
+          if (condBr->isConditional() &&
+              condBr->getSuccessor(0) != condBr->getSuccessor(1)) {
+            unsigned succIdx = 0;
+            bool onEdge = false;
+            if (condBr->getSuccessor(0) == target) {
+              succIdx = 0;
+              onEdge = true;
+            } else if (condBr->getSuccessor(1) == target) {
+              succIdx = 1;
+              onEdge = true;
+            }
+            if (onEdge &&
+                tree.dominates(llvm::BasicBlockEdge(brBlock, target),
+                                useBB) &&
+                tryGuard(condBr, succIdx)) {
+              return;
+            }
+          }
+        }
+      }
+      node = idomNode;
     }
     enqueue(operand, bits);
+  }
+
+  void enqueueAtUser(llvm::Instruction &user, llvm::Value *operand,
+                     const llvm::APInt &bits) {
+    if (user.getParent() != nullptr) {
+      enqueueAtUseSite(user.getParent(), nullptr, operand, bits);
+      return;
+    }
+    enqueue(operand, bits);
+  }
+
+  void enqueueAtPhiEdge(llvm::PHINode *phi, unsigned incomingIndex,
+                        const llvm::APInt &bits) {
+    if (phi == nullptr || incomingIndex >= phi->getNumIncomingValues()) {
+      return;
+    }
+    enqueueAtUseSite(phi->getIncomingBlock(incomingIndex), phi->getParent(),
+                     phi->getIncomingValue(incomingIndex), bits);
   }
 
   llvm::APInt demandOf(llvm::Value *value) const {
@@ -5050,7 +5543,7 @@ private:
   void transferInstruction(llvm::Instruction &inst, const llvm::APInt &bits) {
     auto enqueueOperand = [&](unsigned index, const llvm::APInt &operandBits) {
       if (index < inst.getNumOperands()) {
-        enqueue(inst.getOperand(index), operandBits);
+        enqueueAtUser(inst, inst.getOperand(index), operandBits);
       }
     };
     switch (inst.getOpcode()) {
@@ -5073,11 +5566,13 @@ private:
       enqueueOperand(0, sourceBits);
       return;
     }
-    case llvm::Instruction::PHI:
-      for (llvm::Value *incoming : inst.operand_values()) {
-        enqueue(incoming, bits);
+    case llvm::Instruction::PHI: {
+      auto *phiNode = llvm::cast<llvm::PHINode>(&inst);
+      for (unsigned i = 0; i < phiNode->getNumIncomingValues(); ++i) {
+        enqueueAtPhiEdge(phiNode, i, bits);
       }
       return;
+    }
     case llvm::Instruction::Select:
       // 条件本身被观察（决定选哪个值），按 1 位、再走 icmp 的传播。
       enqueueOperand(0, llvm::APInt::getAllOnes(1));
@@ -5217,7 +5712,7 @@ private:
     default:
       // 没有逐位映射的指令：操作数按满宽保守地进入被观察位。
       for (llvm::Value *operand : inst.operand_values()) {
-        enqueue(operand, fullMaskFor(operand));
+        enqueueAtUser(inst, operand, fullMaskFor(operand));
       }
       return;
     }

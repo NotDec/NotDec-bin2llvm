@@ -4340,6 +4340,346 @@ bool testPhiGuardNonConstantConditionKeepsEntryRsi() {
                          /*expectedMask=*/~0ULL);
 }
 
+// truncate 形态配对 PHI 守卫用例：
+// mode 0 = 正例（icmp eq i8 %flagPhi, 0 + 同步自环循环头 PHI，下游汇合
+//   PHI 一条入边直接守卫、一条入边被守卫出边支配）；
+// mode 1 = 负例（valuePhi 自环但 flagPhi 在回边被改写为 1，非同步自环）；
+// mode 2 = 负例（入口前驱终结符为 switch，0/1 两个 case 同指 header，
+//   不得把 flag 入边误推导为单个常量）；
+// mode 3 = 负例（下游守卫方向相反，入口边 flag==0 正是允许到达者）。
+bool runTruncatePhiGuardCase(const char *moduleName, const char *functionName,
+                             int mode, uint64_t expectedMask) {
+  llvm::LLVMContext context;
+  llvm::Module module(moduleName, context);
+  attachTestAbi(module);
+  llvm::Type *i1 = llvm::Type::getInt1Ty(context);
+  llvm::Type *i8 = llvm::Type::getInt8Ty(context);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::GlobalVariable *rsi = createRegisterGlobal(module, "RSI");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64, false, llvm::GlobalValue::ExternalLinkage, nullptr, "sink");
+  auto *functionType = llvm::FunctionType::get(
+      llvm::Type::getVoidTy(context), {i1, i8}, false);
+  llvm::Function *function = llvm::Function::Create(
+      functionType, llvm::GlobalValue::ExternalLinkage, functionName, module);
+  llvm::Value *dispatchArg = function->getArg(0);
+  llvm::Value *flagInput = function->getArg(1);
+
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::BasicBlock *predDefined =
+      llvm::BasicBlock::Create(context, "pred_defined", function);
+  llvm::BasicBlock *predEntry =
+      llvm::BasicBlock::Create(context, "pred_entry", function);
+  llvm::BasicBlock *header =
+      llvm::BasicBlock::Create(context, "header", function);
+  llvm::BasicBlock *loopBB =
+      llvm::BasicBlock::Create(context, "loop_body", function);
+  llvm::BasicBlock *backBB =
+      llvm::BasicBlock::Create(context, "back_edge", function);
+  llvm::BasicBlock *dispatchBB =
+      llvm::BasicBlock::Create(context, "dispatch", function);
+  llvm::BasicBlock *check1BB =
+      llvm::BasicBlock::Create(context, "check_direct", function);
+  llvm::BasicBlock *check2BB =
+      llvm::BasicBlock::Create(context, "check_dominating", function);
+  llvm::BasicBlock *pred2BB =
+      llvm::BasicBlock::Create(context, "pred_merge2", function);
+  llvm::BasicBlock *mergeBB =
+      llvm::BasicBlock::Create(context, "merge", function);
+  llvm::BasicBlock *exitBB =
+      llvm::BasicBlock::Create(context, "exit_bb", function);
+
+  llvm::IRBuilder<> entryBuilder(entry);
+  if (mode == 2) {
+    entryBuilder.CreateBr(predEntry);
+  } else {
+    entryBuilder.CreateCondBr(dispatchArg, predEntry, predDefined);
+  }
+
+  llvm::IRBuilder<> definedBuilder(predDefined);
+  definedBuilder.CreateBr(header);
+
+  llvm::IRBuilder<> entryReadBuilder(predEntry);
+  llvm::Value *entryRsi = notdec::bin2llvm::createNativeRegisterBoundary(
+      entryReadBuilder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry,
+      rsi, i64, 64, 0, nullptr, "RSI.entry");
+  if (mode == 2) {
+    llvm::SwitchInst *switchInst =
+        entryReadBuilder.CreateSwitch(flagInput, predDefined);
+    switchInst->addCase(
+        llvm::cast<llvm::ConstantInt>(llvm::ConstantInt::get(i8, 0)), header);
+    switchInst->addCase(
+        llvm::cast<llvm::ConstantInt>(llvm::ConstantInt::get(i8, 1)), header);
+  } else {
+    entryReadBuilder.CreateBr(header);
+  }
+
+  llvm::IRBuilder<> headerBuilder(header);
+  // mode 2 的 switch 有两个 case 同指 header，前驱迭代会给出两条边，
+  // PHI 必须各有两条 predEntry 入边，与单个 case 的情形区分开。
+  unsigned headerIncomingCount = mode == 2 ? 4 : 3;
+  llvm::PHINode *flagPhi =
+      headerBuilder.CreatePHI(i8, headerIncomingCount, "flag");
+  llvm::PHINode *valuePhi =
+      headerBuilder.CreatePHI(i64, headerIncomingCount, "value");
+  llvm::Value *flagEntryIncoming =
+      mode == 2 ? flagInput
+                : static_cast<llvm::Value *>(
+                      llvm::ConstantInt::get(i8, 0));
+  flagPhi->addIncoming(flagEntryIncoming, predEntry);
+  if (mode == 2) {
+    flagPhi->addIncoming(flagEntryIncoming, predEntry);
+  }
+  flagPhi->addIncoming(llvm::ConstantInt::get(i8, 1), predDefined);
+  flagPhi->addIncoming(mode == 1
+                           ? static_cast<llvm::Value *>(
+                                 llvm::ConstantInt::get(i8, 1))
+                           : static_cast<llvm::Value *>(flagPhi),
+                       backBB);
+  valuePhi->addIncoming(entryRsi, predEntry);
+  if (mode == 2) {
+    valuePhi->addIncoming(entryRsi, predEntry);
+  }
+  valuePhi->addIncoming(llvm::ConstantInt::get(i64, 9), predDefined);
+  valuePhi->addIncoming(valuePhi, backBB);
+  headerBuilder.CreateBr(loopBB);
+
+  llvm::IRBuilder<> loopBuilder(loopBB);
+  loopBuilder.CreateCondBr(dispatchArg, backBB, dispatchBB);
+
+  llvm::IRBuilder<> backBuilder(backBB);
+  backBuilder.CreateBr(header);
+
+  llvm::IRBuilder<> dispatchBuilder(dispatchBB);
+  dispatchBuilder.CreateCondBr(dispatchArg, check2BB, check1BB);
+
+  auto addCheck = [&](llvm::BasicBlock *block, llvm::BasicBlock *through) {
+    llvm::IRBuilder<> builder(block);
+    llvm::Value *cmp = builder.CreateICmpEQ(
+        flagPhi, llvm::ConstantInt::get(i8, 0), "flag_is_zero");
+    if (mode == 3) {
+      builder.CreateCondBr(cmp, through, exitBB);
+    } else {
+      builder.CreateCondBr(cmp, exitBB, through);
+    }
+  };
+  addCheck(check1BB, mergeBB);
+  addCheck(check2BB, pred2BB);
+
+  llvm::IRBuilder<> pred2Builder(pred2BB);
+  pred2Builder.CreateBr(mergeBB);
+
+  llvm::IRBuilder<> exitBuilder(exitBB);
+  exitBuilder.CreateRetVoid();
+
+  llvm::IRBuilder<> mergeBuilder(mergeBB);
+  llvm::PHINode *downPhi = mergeBuilder.CreatePHI(i64, 2, "down");
+  downPhi->addIncoming(valuePhi, check1BB);
+  downPhi->addIncoming(valuePhi, pred2BB);
+  mergeBuilder.CreateStore(downPhi, sink);
+  mergeBuilder.CreateRetVoid();
+
+  overrideRegisterSummaryMasks(*function, "RSI",
+                               llvm::APInt::getAllOnes(64),
+                               llvm::APInt::getAllOnes(64),
+                               llvm::APInt(64, 0));
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  const auto *facts = functionFacts(summary, functionName);
+  bool ok = expect(facts != nullptr, "truncate phi-guard facts missing");
+  const notdec::bin2llvm::NativeRegisterDemandRegisterFacts *rsiFacts =
+      facts != nullptr ? registerFacts(*facts, "RSI") : nullptr;
+  ok &= expect(rsiFacts != nullptr, "truncate phi-guard RSI facts missing");
+  ok &= expect(rsiFacts != nullptr &&
+                   maskEquals(rsiFacts->EntryDemanded, 64, expectedMask),
+               "truncate phi-guard RSI EntryDemanded mismatch");
+  ok &= expect(rsiFacts != nullptr &&
+                   maskEquals(rsiFacts->EntryObserved, 64, expectedMask),
+               "truncate phi-guard RSI EntryObserved mismatch");
+  return ok && verifyOk(module,
+                        "module failed verifier after truncate phi-guard test");
+}
+
+// 正例 1（truncate 模式）：同步自环 + 下游直接/支配守卫，入口边被剪掉。
+bool testPhiGuardIcmpSyncLoopPrunesEntryRsi() {
+  return runTruncatePhiGuardCase("demand-phi-guard-truncate-pos",
+                                 "phi_guard_truncate_pos", 0, 0);
+}
+
+// 负例 1：非同步自环（flagPhi 回边被改写为 1），必须保守保留入口。
+bool testPhiGuardNonSyncSelfLoopKeepsEntryRsi() {
+  return runTruncatePhiGuardCase("demand-phi-guard-truncate-nonsync",
+                                 "phi_guard_truncate_nonsync", 1, ~0ULL);
+}
+
+// 负例 2：switch 两个 case 同指 header，不得误推导常量，保守保留入口。
+bool testPhiGuardSwitchTwoCasesKeepsEntryRsi() {
+  return runTruncatePhiGuardCase("demand-phi-guard-truncate-switch",
+                                 "phi_guard_truncate_switch", 2, ~0ULL);
+}
+
+// 负例 3：守卫方向相反（flag==0 的入口边允许到达使用点），保守保留入口。
+bool testPhiGuardOppositeDirectionKeepsEntryRsi() {
+  return runTruncatePhiGuardCase("demand-phi-guard-truncate-opposite",
+                                 "phi_guard_truncate_opposite", 3, ~0ULL);
+}
+
+// 正例 2（pr 模式）：i8/i24 子区间 PHI 经 zext/shl/or 位拼装，icmp eq
+// i32 <assembled>, 10 的 false 出边支配使用点；入口携带边分别由常量、
+// 前驱 i8 icmp eq 终结符、前驱整式 i32 icmp eq 终结符证明与守卫矛盾。
+bool testPhiGuardBitAssemblyPrPrunesEntryRsi() {
+  llvm::LLVMContext context;
+  llvm::Module module("demand-phi-guard-pr-pos", context);
+  attachTestAbi(module);
+  llvm::Type *i1 = llvm::Type::getInt1Ty(context);
+  llvm::Type *i8 = llvm::Type::getInt8Ty(context);
+  llvm::Type *i24 = llvm::Type::getIntNTy(context, 24);
+  llvm::Type *i32 = llvm::Type::getInt32Ty(context);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::GlobalVariable *rsi = createRegisterGlobal(module, "RSI");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64, false, llvm::GlobalValue::ExternalLinkage, nullptr, "sink");
+  auto *functionType = llvm::FunctionType::get(
+      llvm::Type::getVoidTy(context), {i1, i8, i8, i24}, false);
+  llvm::Function *function = llvm::Function::Create(
+      functionType, llvm::GlobalValue::ExternalLinkage,
+      "phi_guard_pr_pos", module);
+  llvm::Value *dispatchArg = function->getArg(0);
+  llvm::Value *v8 = function->getArg(1);
+  llvm::Value *vLo = function->getArg(2);
+  llvm::Value *vHi = function->getArg(3);
+
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::BasicBlock *dispA =
+      llvm::BasicBlock::Create(context, "disp_a", function);
+  llvm::BasicBlock *dispB =
+      llvm::BasicBlock::Create(context, "disp_b", function);
+  llvm::BasicBlock *pConst =
+      llvm::BasicBlock::Create(context, "pred_const", function);
+  llvm::BasicBlock *pEq8 =
+      llvm::BasicBlock::Create(context, "pred_eq8", function);
+  llvm::BasicBlock *pEq32 =
+      llvm::BasicBlock::Create(context, "pred_eq32", function);
+  llvm::BasicBlock *pDefined =
+      llvm::BasicBlock::Create(context, "pred_defined", function);
+  llvm::BasicBlock *joinBB =
+      llvm::BasicBlock::Create(context, "join", function);
+  llvm::BasicBlock *guardBB =
+      llvm::BasicBlock::Create(context, "guard_bb", function);
+  llvm::BasicBlock *useBB =
+      llvm::BasicBlock::Create(context, "use_bb", function);
+  llvm::BasicBlock *exitBB =
+      llvm::BasicBlock::Create(context, "exit_bb", function);
+  llvm::BasicBlock *doneBB =
+      llvm::BasicBlock::Create(context, "done_bb", function);
+
+  auto makeAssembly = [](llvm::IRBuilder<> &builder, llvm::Value *lo,
+                         llvm::Value *hi) {
+    llvm::Value *hiExt = builder.CreateZExt(hi, builder.getInt32Ty(), "hi_ext");
+    llvm::Value *hiShift = builder.CreateShl(
+        hiExt, llvm::ConstantInt::get(builder.getInt32Ty(), 8), "hi_shift");
+    llvm::Value *loExt = builder.CreateZExt(lo, builder.getInt32Ty(), "lo_ext");
+    return builder.CreateOr(hiShift, loExt, "assembled");
+  };
+
+  llvm::IRBuilder<> entryBuilder(entry);
+  llvm::Value *entryRsi = notdec::bin2llvm::createNativeRegisterBoundary(
+      entryBuilder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, rsi,
+      i64, 64, 0, nullptr, "RSI.entry");
+  llvm::Value *entryPart =
+      entryBuilder.CreateTrunc(entryRsi, i32, "entry_part");
+  entryBuilder.CreateCondBr(dispatchArg, pConst, dispA);
+
+  llvm::IRBuilder<> dispABuilder(dispA);
+  dispABuilder.CreateCondBr(dispatchArg, pEq8, dispB);
+
+  llvm::IRBuilder<> dispBBuilder(dispB);
+  dispBBuilder.CreateCondBr(dispatchArg, pEq32, pDefined);
+
+  llvm::IRBuilder<> constBuilder(pConst);
+  constBuilder.CreateBr(joinBB);
+
+  llvm::IRBuilder<> eq8Builder(pEq8);
+  llvm::Value *cmpEq8 = eq8Builder.CreateICmpEQ(
+      v8, llvm::ConstantInt::get(i8, 10), "pred_eq8_cmp");
+  eq8Builder.CreateCondBr(cmpEq8, joinBB, exitBB);
+
+  llvm::IRBuilder<> eq32Builder(pEq32);
+  llvm::Value *predAssembled = makeAssembly(eq32Builder, vLo, vHi);
+  llvm::Value *cmpEq32 = eq32Builder.CreateICmpEQ(
+      predAssembled, llvm::ConstantInt::get(i32, 10), "pred_eq32_cmp");
+  eq32Builder.CreateCondBr(cmpEq32, joinBB, exitBB);
+
+  llvm::IRBuilder<> definedBuilder(pDefined);
+  definedBuilder.CreateBr(joinBB);
+
+  llvm::IRBuilder<> joinBuilder(joinBB);
+  llvm::PHINode *loPhi = joinBuilder.CreatePHI(i8, 4, "lo");
+  llvm::PHINode *hiPhi = joinBuilder.CreatePHI(i24, 4, "hi");
+  llvm::PHINode *valPhi = joinBuilder.CreatePHI(i32, 4, "val");
+  loPhi->addIncoming(llvm::ConstantInt::get(i8, 10), pConst);
+  loPhi->addIncoming(v8, pEq8);
+  loPhi->addIncoming(vLo, pEq32);
+  loPhi->addIncoming(llvm::ConstantInt::get(i8, 7), pDefined);
+  hiPhi->addIncoming(llvm::ConstantInt::get(i24, 0), pConst);
+  hiPhi->addIncoming(llvm::ConstantInt::get(i24, 0), pEq8);
+  hiPhi->addIncoming(vHi, pEq32);
+  hiPhi->addIncoming(llvm::ConstantInt::get(i24, 0), pDefined);
+  valPhi->addIncoming(entryPart, pConst);
+  valPhi->addIncoming(entryPart, pEq8);
+  valPhi->addIncoming(entryPart, pEq32);
+  valPhi->addIncoming(llvm::ConstantInt::get(i32, 42), pDefined);
+  joinBuilder.CreateBr(guardBB);
+
+  llvm::IRBuilder<> guardBuilder(guardBB);
+  llvm::Value *assembled = makeAssembly(guardBuilder, loPhi, hiPhi);
+  llvm::Value *cmpUse = guardBuilder.CreateICmpEQ(
+      assembled, llvm::ConstantInt::get(i32, 10), "guard_cmp");
+  guardBuilder.CreateCondBr(cmpUse, exitBB, useBB);
+
+  llvm::IRBuilder<> useBuilder(useBB);
+  llvm::Value *ext = useBuilder.CreateZExt(valPhi, i64, "ext");
+  llvm::Value *cmpDirect = useBuilder.CreateICmpEQ(
+      valPhi, llvm::ConstantInt::get(i32, 123), "val_cmp");
+  useBuilder.CreateStore(ext, sink);
+  useBuilder.CreateCondBr(cmpDirect, exitBB, doneBB);
+
+  llvm::IRBuilder<> exitBuilder(exitBB);
+  exitBuilder.CreateRetVoid();
+
+  llvm::IRBuilder<> doneBuilder(doneBB);
+  doneBuilder.CreateRetVoid();
+
+  overrideRegisterSummaryMasks(*function, "RSI",
+                               llvm::APInt::getAllOnes(64),
+                               llvm::APInt::getAllOnes(64),
+                               llvm::APInt(64, 0));
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  const auto *facts = functionFacts(summary, "phi_guard_pr_pos");
+  bool ok = expect(facts != nullptr, "pr phi-guard function facts missing");
+  const notdec::bin2llvm::NativeRegisterDemandRegisterFacts *rsiFacts =
+      facts != nullptr ? registerFacts(*facts, "RSI") : nullptr;
+  ok &= expect(rsiFacts != nullptr, "pr phi-guard RSI facts missing");
+  ok &= expect(rsiFacts != nullptr &&
+                   maskEquals(rsiFacts->EntryDemanded, 64, 0),
+               "pr phi-guard RSI EntryDemanded mismatch");
+  ok &= expect(rsiFacts != nullptr &&
+                   maskEquals(rsiFacts->EntryObserved, 64, 0),
+               "pr phi-guard RSI EntryObserved mismatch");
+  return ok && verifyOk(module, "module failed verifier after pr phi-guard test");
+}
+
 } // namespace
 
 int main() {
@@ -4401,5 +4741,10 @@ int main() {
   ok &= testEntryStackDefinedR12SaveIsKept();
   ok &= testPhiGuardStoreOnlyObservesDefinedIncoming();
   ok &= testPhiGuardNonConstantConditionKeepsEntryRsi();
+  ok &= testPhiGuardIcmpSyncLoopPrunesEntryRsi();
+  ok &= testPhiGuardBitAssemblyPrPrunesEntryRsi();
+  ok &= testPhiGuardNonSyncSelfLoopKeepsEntryRsi();
+  ok &= testPhiGuardSwitchTwoCasesKeepsEntryRsi();
+  ok &= testPhiGuardOppositeDirectionKeepsEntryRsi();
   return ok ? 0 : 1;
 }
