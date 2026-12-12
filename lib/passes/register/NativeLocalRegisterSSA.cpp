@@ -9,13 +9,17 @@
 #include "notdec-bin2llvm/passes/vararg/NativeVarArgRewrite.h"
 
 #include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/Analysis/CGSCCPassManager.h"
 #include "llvm/Analysis/LoopAnalysisManager.h"
 #include "llvm/IR/Constants.h"
+#include "llvm/IR/ConstantRange.h"
+#include "llvm/IR/CFG.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/GlobalVariable.h"
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/Instructions.h"
+#include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Metadata.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/PassManager.h"
@@ -33,8 +37,10 @@
 #include "llvm/Transforms/Utils/Local.h"
 
 #include <map>
+#include <optional>
 #include <set>
 #include <string>
+#include <vector>
 
 namespace notdec::bin2llvm {
 
@@ -403,6 +409,759 @@ void captureCallsiteStackPointerOffsets(llvm::Module &module,
   }
 }
 
+// ---- 相关分支边线程化（correlated branch edge threading）----
+// 针对 notdec.reg.entry.* 派生 PHI 入边的不可行路径：若 PredBB -> MergeBB
+// 这条边上运行时必然走向守卫分支的 TakenBB，且该 entry 派生值只流向
+// UntakenBB（在克隆路径上变死），则克隆直链 B_0..B_k 为 C_0..C_k、把
+// C_k 直接接到 TakenBB，并让 PredBB 改走克隆链，从而让后续 BDCE 删掉
+// 无人使用的 entry 值。所有护栏见 logs/20261211-14 §4.1；证明路径只允许
+// 有界回溯（深度 <= 2、前驱 1..8、无环），不满足即放弃，保守 sound。
+
+struct CorrelatedCmp {
+  llvm::Value *Subject = nullptr;
+  llvm::ICmpInst::Predicate Pred = llvm::ICmpInst::ICMP_EQ;
+  llvm::ConstantInt *Constant = nullptr;
+  bool Valid = false;
+};
+
+llvm::ICmpInst::Predicate correlatedSwapCmpPred(
+    llvm::ICmpInst::Predicate pred) {
+  switch (pred) {
+  case llvm::ICmpInst::ICMP_EQ: return llvm::ICmpInst::ICMP_EQ;
+  case llvm::ICmpInst::ICMP_NE: return llvm::ICmpInst::ICMP_NE;
+  case llvm::ICmpInst::ICMP_UGT: return llvm::ICmpInst::ICMP_ULT;
+  case llvm::ICmpInst::ICMP_UGE: return llvm::ICmpInst::ICMP_ULE;
+  case llvm::ICmpInst::ICMP_ULT: return llvm::ICmpInst::ICMP_UGT;
+  case llvm::ICmpInst::ICMP_ULE: return llvm::ICmpInst::ICMP_UGE;
+  case llvm::ICmpInst::ICMP_SGT: return llvm::ICmpInst::ICMP_SLT;
+  case llvm::ICmpInst::ICMP_SGE: return llvm::ICmpInst::ICMP_SLE;
+  case llvm::ICmpInst::ICMP_SLT: return llvm::ICmpInst::ICMP_SGT;
+  case llvm::ICmpInst::ICMP_SLE: return llvm::ICmpInst::ICMP_SGE;
+  default: return pred;
+  }
+}
+
+// 把条件规整成 Subject <Pred> Constant（常量可交换到右侧）；
+// 直接 i1 条件等价于 Subject == true。规整不出则 Valid=false。
+CorrelatedCmp correlatedNormalizeCondition(llvm::Value *condition) {
+  CorrelatedCmp result;
+  if (condition == nullptr) {
+    return result;
+  }
+  if (auto *icmp = llvm::dyn_cast<llvm::ICmpInst>(condition)) {
+    llvm::Value *lhs = icmp->getOperand(0);
+    llvm::Value *rhs = icmp->getOperand(1);
+    auto *lhsConst = llvm::dyn_cast<llvm::ConstantInt>(lhs);
+    auto *rhsConst = llvm::dyn_cast<llvm::ConstantInt>(rhs);
+    if (rhsConst != nullptr) {
+      result.Subject = lhs;
+      result.Pred = icmp->getPredicate();
+      result.Constant = rhsConst;
+      result.Valid = true;
+    } else if (lhsConst != nullptr) {
+      result.Subject = rhs;
+      result.Pred = correlatedSwapCmpPred(icmp->getPredicate());
+      result.Constant = lhsConst;
+      result.Valid = true;
+    }
+    return result;
+  }
+  if (condition->getType()->isIntegerTy(1)) {
+    result.Subject = condition;
+    result.Pred = llvm::ICmpInst::ICMP_EQ;
+    result.Constant = llvm::ConstantInt::getTrue(condition->getContext());
+    result.Valid = true;
+  }
+  return result;
+}
+
+// 已知 Subject 落在 KnownRegion 内时，目标谓词是否恒真/恒假。
+std::optional<bool> correlatedImplication(
+    const llvm::ConstantRange &knownRegion,
+    llvm::ICmpInst::Predicate targetPred, const llvm::APInt &targetConst) {
+  if (knownRegion.getBitWidth() != targetConst.getBitWidth()) {
+    return std::nullopt;
+  }
+  if (knownRegion.isEmptySet()) {
+    return true; // 该路径不可行，任意结论都 sound；取真避免无谓放弃。
+  }
+  llvm::ConstantRange targetRegion =
+      llvm::ConstantRange::makeExactICmpRegion(targetPred, targetConst);
+  if (targetRegion.contains(knownRegion)) {
+    return true;
+  }
+  if (knownRegion.intersectWith(targetRegion).isEmptySet()) {
+    return false;
+  }
+  return std::nullopt;
+}
+
+bool correlatedEvalCmpOnConstant(llvm::ICmpInst::Predicate pred,
+                                 const llvm::APInt &constant,
+                                 const llvm::APInt &subjectValue) {
+  llvm::ConstantRange region =
+      llvm::ConstantRange::makeExactICmpRegion(pred, constant);
+  return region.contains(subjectValue);
+}
+
+bool correlatedIsEntryBoundaryValue(llvm::Value *value) {
+  auto *call = llvm::dyn_cast_or_null<llvm::CallBase>(value);
+  if (call == nullptr) {
+    return false;
+  }
+  std::optional<NativeRegisterBoundaryInfo> info =
+      parseNativeRegisterBoundary(*call);
+  return info.has_value() &&
+         info->Kind == NativeRegisterBoundaryKind::Entry;
+}
+
+// entry 派生判定：穿透 Cast / 含常量操作数的 BinaryOperator /
+// ExtractValue / ExtractElement / Select，深度上限 8。
+bool correlatedIsEntryDerived(llvm::Value *value, unsigned depth) {
+  if (value == nullptr || depth == 0) {
+    return false;
+  }
+  if (correlatedIsEntryBoundaryValue(value)) {
+    return true;
+  }
+  if (auto *cast = llvm::dyn_cast<llvm::CastInst>(value)) {
+    return correlatedIsEntryDerived(cast->getOperand(0), depth - 1);
+  }
+  if (auto *bin = llvm::dyn_cast<llvm::BinaryOperator>(value)) {
+    bool hasConstantOperand =
+        llvm::isa<llvm::Constant>(bin->getOperand(0)) ||
+        llvm::isa<llvm::Constant>(bin->getOperand(1));
+    if (!hasConstantOperand) {
+      return false;
+    }
+    return correlatedIsEntryDerived(bin->getOperand(0), depth - 1) ||
+           correlatedIsEntryDerived(bin->getOperand(1), depth - 1);
+  }
+  if (auto *extract = llvm::dyn_cast<llvm::ExtractValueInst>(value)) {
+    return correlatedIsEntryDerived(extract->getAggregateOperand(),
+                                      depth - 1);
+  }
+  if (auto *extract = llvm::dyn_cast<llvm::ExtractElementInst>(value)) {
+    return correlatedIsEntryDerived(extract->getVectorOperand(), depth - 1);
+  }
+  if (auto *select = llvm::dyn_cast<llvm::SelectInst>(value)) {
+    return correlatedIsEntryDerived(select->getTrueValue(), depth - 1) ||
+           correlatedIsEntryDerived(select->getFalseValue(), depth - 1);
+  }
+  return false;
+}
+
+std::vector<llvm::BasicBlock *> correlatedDistinctPreds(
+    llvm::BasicBlock *block) {
+  std::vector<llvm::BasicBlock *> result;
+  llvm::SmallPtrSet<llvm::BasicBlock *, 16> seen;
+  for (llvm::BasicBlock *pred : llvm::predecessors(block)) {
+    if (pred != nullptr && seen.insert(pred).second) {
+      result.push_back(pred);
+    }
+  }
+  return result;
+}
+
+unsigned correlatedEdgeCount(llvm::BasicBlock *from, llvm::BasicBlock *to) {
+  llvm::Instruction *term = from->getTerminator();
+  if (term == nullptr) {
+    return 0;
+  }
+  unsigned count = 0;
+  for (unsigned i = 0, e = term->getNumSuccessors(); i != e; ++i) {
+    if (term->getSuccessor(i) == to) {
+      ++count;
+    }
+  }
+  return count;
+}
+
+bool correlatedBlockHasMayWrite(llvm::BasicBlock *block) {
+  for (llvm::Instruction &inst : *block) {
+    if (inst.mayWriteToMemory()) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool correlatedHasMayWriteAfter(llvm::Instruction *inst) {
+  for (llvm::Instruction *next = inst->getNextNode(); next != nullptr;
+       next = next->getNextNode()) {
+    if (next->mayWriteToMemory()) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool correlatedIsEntryBlock(llvm::BasicBlock *block) {
+  return block == &block->getParent()->getEntryBlock();
+}
+
+// 情况 A 的有界回溯：证明在 BB 末尾（TargetSucc 边尚未走）对同一
+// 栈槽 Load(PtrK, TyK) 的目标谓词恒真/恒假。Visited 按值传递做路径级环检。
+std::optional<bool> correlatedProveLoadAtBlockEnd(
+    llvm::BasicBlock *block, llvm::Value *ptrK, llvm::Type *tyK,
+    llvm::ICmpInst::Predicate targetPred, const llvm::APInt &targetConst,
+    llvm::BasicBlock *targetSucc, unsigned depth,
+    llvm::SmallPtrSet<llvm::BasicBlock *, 16> visited) {
+  if (depth > 2 || !visited.insert(block).second) {
+    return std::nullopt;
+  }
+  // 终结指令模式：BB 的条件分支走 TargetSucc 时条件真值已知，
+  // 且条件是对同一 PtrK/TyK 的 load 比较、load 之后无内存写。
+  if (auto *br = llvm::dyn_cast<llvm::BranchInst>(block->getTerminator());
+      br != nullptr && br->isConditional() &&
+      br->getSuccessor(0) != br->getSuccessor(1) &&
+      (br->getSuccessor(0) == targetSucc ||
+       br->getSuccessor(1) == targetSucc)) {
+    bool edgeIsTrue = br->getSuccessor(0) == targetSucc;
+    CorrelatedCmp known = correlatedNormalizeCondition(br->getCondition());
+    if (known.Valid) {
+      if (auto *load = llvm::dyn_cast<llvm::LoadInst>(known.Subject);
+          load != nullptr && !load->isVolatile() && !load->isAtomic() &&
+          load->getParent() == block &&
+          load->getPointerOperand()->stripPointerCasts() == ptrK &&
+          load->getType() == tyK && !correlatedHasMayWriteAfter(load)) {
+        llvm::ConstantRange trueRegion =
+            llvm::ConstantRange::makeExactICmpRegion(
+                known.Pred, known.Constant->getValue());
+        llvm::ConstantRange knownRegion =
+            edgeIsTrue ? trueRegion : trueRegion.inverse();
+        if (std::optional<bool> implied = correlatedImplication(
+                knownRegion, targetPred, targetConst);
+            implied.has_value()) {
+          return implied;
+        }
+      }
+    }
+  }
+  // 全前驱回溯：本块无内存写且非入口时，栈槽值在 Pred 末尾与本块末尾相同。
+  if (correlatedIsEntryBlock(block) || correlatedBlockHasMayWrite(block)) {
+    return std::nullopt;
+  }
+  std::vector<llvm::BasicBlock *> preds = correlatedDistinctPreds(block);
+  if (preds.empty() || preds.size() > 8) {
+    return std::nullopt;
+  }
+  std::optional<bool> result;
+  for (llvm::BasicBlock *pred : preds) {
+    std::optional<bool> predResult = correlatedProveLoadAtBlockEnd(
+        pred, ptrK, tyK, targetPred, targetConst, block, depth + 1, visited);
+    if (!predResult.has_value()) {
+      return std::nullopt;
+    }
+    if (!result.has_value()) {
+      result = predResult;
+    } else if (*result != *predResult) {
+      return std::nullopt;
+    }
+  }
+  return result;
+}
+
+// 情况 B 的有界回溯：证明 SubjectAtEnd 在 BB 末尾满足目标谓词。
+// SubjectAtEnd 随回溯穿透 BB 的 PHI；常量直接求值。
+std::optional<bool> correlatedProveSSAAtBlockEnd(
+    llvm::BasicBlock *block, llvm::Value *subjectAtEnd,
+    llvm::ICmpInst::Predicate targetPred, const llvm::APInt &targetConst,
+    llvm::BasicBlock *targetSucc, unsigned depth,
+    llvm::SmallPtrSet<llvm::BasicBlock *, 16> visited) {
+  if (depth > 2 || !visited.insert(block).second) {
+    return std::nullopt;
+  }
+  if (auto *constant = llvm::dyn_cast<llvm::ConstantInt>(subjectAtEnd)) {
+    return correlatedEvalCmpOnConstant(targetPred, targetConst,
+                                       constant->getValue());
+  }
+  if (auto *br = llvm::dyn_cast<llvm::BranchInst>(block->getTerminator());
+      br != nullptr && br->isConditional() &&
+      br->getSuccessor(0) != br->getSuccessor(1) &&
+      (br->getSuccessor(0) == targetSucc ||
+       br->getSuccessor(1) == targetSucc)) {
+    bool edgeIsTrue = br->getSuccessor(0) == targetSucc;
+    CorrelatedCmp known = correlatedNormalizeCondition(br->getCondition());
+    if (known.Valid && known.Subject == subjectAtEnd) {
+      llvm::ConstantRange trueRegion =
+          llvm::ConstantRange::makeExactICmpRegion(
+              known.Pred, known.Constant->getValue());
+      llvm::ConstantRange knownRegion =
+          edgeIsTrue ? trueRegion : trueRegion.inverse();
+      if (std::optional<bool> implied = correlatedImplication(
+              knownRegion, targetPred, targetConst);
+          implied.has_value()) {
+        return implied;
+      }
+    }
+  }
+  if (correlatedIsEntryBlock(block)) {
+    return std::nullopt;
+  }
+  // 非 PHI 指令在本块内定义时无法穿透到前驱末尾（其值在本块入口时尚不存在）。
+  if (auto *inst = llvm::dyn_cast<llvm::Instruction>(subjectAtEnd);
+      inst != nullptr && inst->getParent() == block &&
+      !llvm::isa<llvm::PHINode>(inst)) {
+    return std::nullopt;
+  }
+  std::vector<llvm::BasicBlock *> preds = correlatedDistinctPreds(block);
+  if (preds.empty() || preds.size() > 8) {
+    return std::nullopt;
+  }
+  std::optional<bool> result;
+  for (llvm::BasicBlock *pred : preds) {
+    llvm::Value *subjectAtPred = subjectAtEnd;
+    if (auto *phi = llvm::dyn_cast<llvm::PHINode>(subjectAtEnd);
+        phi != nullptr && phi->getParent() == block) {
+      subjectAtPred = phi->getIncomingValueForBlock(pred);
+      if (subjectAtPred == nullptr) {
+        return std::nullopt;
+      }
+    }
+    std::optional<bool> predResult = correlatedProveSSAAtBlockEnd(
+        pred, subjectAtPred, targetPred, targetConst, block, depth + 1,
+        visited);
+    if (!predResult.has_value()) {
+      return std::nullopt;
+    }
+    if (!result.has_value()) {
+      result = predResult;
+    } else if (*result != *predResult) {
+      return std::nullopt;
+    }
+  }
+  return result;
+}
+
+// 证明守卫条件沿 PredBB -> B_0..B_k 恒定，返回必然走向的后继块。
+std::optional<llvm::BasicBlock *> correlatedProvenTakenBlock(
+    const std::vector<llvm::BasicBlock *> &chain, llvm::BasicBlock *predBB,
+    llvm::BasicBlock *trueBB, llvm::BasicBlock *falseBB,
+    const llvm::SmallPtrSet<llvm::BasicBlock *, 8> &chainSet) {
+  llvm::BasicBlock *guardBB = chain.back();
+  auto *br = llvm::dyn_cast<llvm::BranchInst>(guardBB->getTerminator());
+  if (br == nullptr || !br->isConditional()) {
+    return std::nullopt;
+  }
+  CorrelatedCmp guard = correlatedNormalizeCondition(br->getCondition());
+  if (!guard.Valid) {
+    return std::nullopt;
+  }
+  auto finish = [&](bool predicateHolds) -> llvm::BasicBlock * {
+    return predicateHolds ? trueBB : falseBB;
+  };
+  if (auto *constant = llvm::dyn_cast<llvm::ConstantInt>(guard.Subject)) {
+    return finish(correlatedEvalCmpOnConstant(
+        guard.Pred, guard.Constant->getValue(), constant->getValue()));
+  }
+  // 情况 A：Subject 是链内 LoadInst，指针定义在链外。
+  if (auto *load = llvm::dyn_cast<llvm::LoadInst>(guard.Subject);
+      load != nullptr && chainSet.count(load->getParent()) != 0) {
+    llvm::Value *ptrK = load->getPointerOperand()->stripPointerCasts();
+    if (auto *ptrInst = llvm::dyn_cast<llvm::Instruction>(ptrK);
+        ptrInst != nullptr && chainSet.count(ptrInst->getParent()) != 0) {
+      return std::nullopt;
+    }
+    unsigned loadBlockIndex = 0;
+    while (loadBlockIndex < chain.size() &&
+           chain[loadBlockIndex] != load->getParent()) {
+      ++loadBlockIndex;
+    }
+    if (loadBlockIndex >= chain.size()) {
+      return std::nullopt;
+    }
+    for (unsigned i = 0; i < loadBlockIndex; ++i) {
+      if (correlatedBlockHasMayWrite(chain[i])) {
+        return std::nullopt;
+      }
+    }
+    for (llvm::Instruction &inst : *chain[loadBlockIndex]) {
+      if (&inst == load) {
+        break;
+      }
+      if (inst.mayWriteToMemory()) {
+        return std::nullopt;
+      }
+    }
+    std::optional<bool> proven = correlatedProveLoadAtBlockEnd(
+        predBB, ptrK, load->getType(), guard.Pred,
+        guard.Constant->getValue(), chain[0], /*depth=*/0,
+        llvm::SmallPtrSet<llvm::BasicBlock *, 16>());
+    if (!proven.has_value()) {
+      return std::nullopt;
+    }
+    return finish(*proven);
+  }
+  // 情况 B：SSA 值沿链反向穿透 PHI 还原到 PredBB 末尾。
+  llvm::Value *value = guard.Subject;
+  for (unsigned iter = 0; iter <= chain.size(); ++iter) {
+    if (auto *constant = llvm::dyn_cast<llvm::ConstantInt>(value)) {
+      return finish(correlatedEvalCmpOnConstant(
+          guard.Pred, guard.Constant->getValue(), constant->getValue()));
+    }
+    auto *phi = llvm::dyn_cast<llvm::PHINode>(value);
+    if (phi == nullptr) {
+      break;
+    }
+    unsigned phiBlockIndex = chain.size();
+    for (unsigned i = 0; i < chain.size(); ++i) {
+      if (chain[i] == phi->getParent()) {
+        phiBlockIndex = i;
+        break;
+      }
+    }
+    if (phiBlockIndex >= chain.size()) {
+      break;
+    }
+    llvm::BasicBlock *prev =
+        phiBlockIndex == 0 ? predBB : chain[phiBlockIndex - 1];
+    value = phi->getIncomingValueForBlock(prev);
+    if (value == nullptr) {
+      return std::nullopt;
+    }
+  }
+  if (auto *inst = llvm::dyn_cast<llvm::Instruction>(value);
+      inst != nullptr && chainSet.count(inst->getParent()) != 0) {
+    return std::nullopt; // 仍定义在链内，放弃。
+  }
+  std::optional<bool> proven = correlatedProveSSAAtBlockEnd(
+      predBB, value, guard.Pred, guard.Constant->getValue(), chain[0],
+      /*depth=*/0, llvm::SmallPtrSet<llvm::BasicBlock *, 16>());
+  if (!proven.has_value()) {
+    return std::nullopt;
+  }
+  return finish(*proven);
+}
+
+// 收益护栏：至少一条 entry 派生 PHI 沿链传递后在链内非 PHI 指令与
+// TakenBB 的 PHI 中均未被使用（只流向 UntakenBB，克隆路径上变死）。
+bool correlatedHasBeneficialEntryPhi(
+    const std::vector<llvm::PHINode *> &entryPhis,
+    const std::vector<llvm::BasicBlock *> &chain, llvm::BasicBlock *takenBB,
+    const llvm::SmallPtrSet<llvm::BasicBlock *, 8> &chainSet) {
+  for (llvm::PHINode *mergePhi : entryPhis) {
+    std::vector<llvm::Value *> carried{mergePhi};
+    llvm::Value *current = mergePhi;
+    for (unsigned i = 0; i + 1 < chain.size(); ++i) {
+      llvm::Value *next = nullptr;
+      for (llvm::PHINode &phi : chain[i + 1]->phis()) {
+        if (phi.getIncomingValueForBlock(chain[i]) == current) {
+          next = &phi;
+          break;
+        }
+      }
+      if (next == nullptr) {
+        break;
+      }
+      carried.push_back(next);
+      current = next;
+    }
+    bool deadOnTaken = true;
+    for (llvm::Value *carriedValue : carried) {
+      for (const llvm::Use &use : carriedValue->uses()) {
+        auto *user = llvm::dyn_cast<llvm::Instruction>(use.getUser());
+        if (user == nullptr) {
+          deadOnTaken = false;
+          break;
+        }
+        if (llvm::isa<llvm::PHINode>(user)) {
+          continue;
+        }
+        if (chainSet.count(user->getParent()) != 0) {
+          deadOnTaken = false;
+          break;
+        }
+      }
+      if (!deadOnTaken) {
+        break;
+      }
+    }
+    if (!deadOnTaken) {
+      continue;
+    }
+    if (carried.size() == chain.size()) {
+      llvm::Value *finalValue = carried.back();
+      for (llvm::PHINode &phi : takenBB->phis()) {
+        int index = phi.getBasicBlockIndex(chain.back());
+        if (index >= 0 && phi.getIncomingValue(index) == finalValue) {
+          deadOnTaken = false;
+          break;
+        }
+      }
+    }
+    if (deadOnTaken) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// 克隆链并折叠 PHI：C_k 直接跳 TakenBB；TakenBB 的 PHI 补 C_k 入边；
+// PredBB 指向 B_0 的边改指 C_0 后摘掉 B_0 的该条前驱（保留单入边 PHI）。
+bool correlatedApplyThreading(
+    const std::vector<llvm::BasicBlock *> &chain, llvm::BasicBlock *predBB,
+    llvm::BasicBlock *takenBB) {
+  llvm::BasicBlock *guardBB = chain.back();
+  for (llvm::PHINode &phi : takenBB->phis()) {
+    if (phi.getBasicBlockIndex(guardBB) < 0) {
+      return false;
+    }
+  }
+  llvm::Function *function = predBB->getParent();
+  llvm::LLVMContext &context = function->getContext();
+  std::vector<llvm::BasicBlock *> clones;
+  for (llvm::BasicBlock *block : chain) {
+    std::string cloneName =
+        block->hasName() ? (block->getName() + ".thread").str() : "thread";
+    clones.push_back(llvm::BasicBlock::Create(context, cloneName, function));
+  }
+  std::map<llvm::Value *, llvm::Value *> valueMap;
+  for (unsigned i = 0; i < chain.size(); ++i) {
+    valueMap[chain[i]] = clones[i];
+  }
+  auto mapValue = [&](llvm::Value *value) -> llvm::Value * {
+    auto it = valueMap.find(value);
+    return it != valueMap.end() ? it->second : value;
+  };
+  for (unsigned i = 0; i < chain.size(); ++i) {
+    llvm::BasicBlock *block = chain[i];
+    llvm::BasicBlock *cloneBlock = clones[i];
+    llvm::BasicBlock *prevOriginal =
+        i == 0 ? predBB : chain[i - 1];
+    // 同块 PHI 必须并行折叠：先收集本块全部 PHI 的新映射，再统一写入
+    // valueMap，避免回边循环头中同块 PHI 互相串值。i == 0 时入边来自链外
+    // predBB，直接使用原值；i > 0 时入边来自链内前块，须经 mapValue。
+    std::vector<std::pair<llvm::Value *, llvm::Value *>> phiUpdates;
+    for (llvm::PHINode &phi : block->phis()) {
+      llvm::Value *incoming = phi.getIncomingValueForBlock(prevOriginal);
+      llvm::Value *newValue = incoming;
+      if (i > 0) {
+        newValue = mapValue(incoming);
+      }
+      phiUpdates.emplace_back(&phi, newValue);
+    }
+    for (auto &phiUpdate : phiUpdates) {
+      valueMap[phiUpdate.first] = phiUpdate.second;
+    }
+    for (llvm::Instruction &inst : *block) {
+      if (llvm::isa<llvm::PHINode>(inst) || inst.isTerminator()) {
+        continue;
+      }
+      llvm::Instruction *clone = inst.clone();
+      clone->insertInto(cloneBlock, cloneBlock->end());
+      for (unsigned operand = 0, e = clone->getNumOperands(); operand != e;
+           ++operand) {
+        clone->setOperand(operand, mapValue(clone->getOperand(operand)));
+      }
+      valueMap[&inst] = clone;
+    }
+    if (i + 1 < chain.size()) {
+      llvm::BranchInst::Create(clones[i + 1], cloneBlock);
+    } else {
+      llvm::BranchInst::Create(takenBB, cloneBlock);
+    }
+  }
+  for (llvm::PHINode &phi : takenBB->phis()) {
+    int index = phi.getBasicBlockIndex(guardBB);
+    phi.addIncoming(mapValue(phi.getIncomingValue(index)), clones.back());
+  }
+  llvm::Instruction *predTerm = predBB->getTerminator();
+  for (unsigned i = 0, e = predTerm->getNumSuccessors(); i != e; ++i) {
+    if (predTerm->getSuccessor(i) == chain[0]) {
+      predTerm->setSuccessor(i, clones[0]);
+    }
+  }
+  chain[0]->removePredecessor(predBB, /*KeepOneInputPHIs=*/true);
+  return true;
+}
+
+bool threadCorrelatedEntryPhiEdges(llvm::Function &function) {
+  bool changed = false;
+  for (unsigned attempt = 0; attempt < 32; ++attempt) {
+    bool progressed = false;
+    std::vector<llvm::BasicBlock *> blocks;
+    for (llvm::BasicBlock &block : function) {
+      blocks.push_back(&block);
+    }
+    for (llvm::BasicBlock *mergeBB : blocks) {
+      if (correlatedIsEntryBlock(mergeBB)) {
+        continue;
+      }
+      std::vector<llvm::BasicBlock *> preds =
+          correlatedDistinctPreds(mergeBB);
+      if (preds.size() < 2) {
+        continue;
+      }
+      for (llvm::BasicBlock *predBB : preds) {
+        if (correlatedEdgeCount(predBB, mergeBB) != 1) {
+          continue;
+        }
+        std::vector<llvm::PHINode *> entryPhis;
+        for (llvm::PHINode &phi : mergeBB->phis()) {
+          int index = phi.getBasicBlockIndex(predBB);
+          if (index >= 0 &&
+              correlatedIsEntryDerived(phi.getIncomingValue(index),
+                                       /*depth=*/8)) {
+            entryPhis.push_back(&phi);
+          }
+        }
+        if (entryPhis.empty()) {
+          continue;
+        }
+        // 直链收集：B_0 -> ... -> B_k（k <= 3，互异），B_k 以条件分支结尾。
+        std::vector<llvm::BasicBlock *> chain;
+        llvm::SmallPtrSet<llvm::BasicBlock *, 8> chainSet;
+        llvm::BasicBlock *cursor = mergeBB;
+        llvm::BasicBlock *trueBB = nullptr;
+        llvm::BasicBlock *falseBB = nullptr;
+        bool chainOk = true;
+        while (true) {
+          if (!chainSet.insert(cursor).second || cursor == predBB ||
+              cursor->hasAddressTaken()) {
+            chainOk = false;
+            break;
+          }
+          chain.push_back(cursor);
+          auto *br =
+              llvm::dyn_cast<llvm::BranchInst>(cursor->getTerminator());
+          if (br == nullptr) {
+            chainOk = false;
+            break;
+          }
+          if (br->isUnconditional()) {
+            if (chain.size() >= 4) {
+              chainOk = false;
+              break;
+            }
+            cursor = br->getSuccessor(0);
+            continue;
+          }
+          trueBB = br->getSuccessor(0);
+          falseBB = br->getSuccessor(1);
+          if (trueBB == falseBB) {
+            chainOk = false;
+          }
+          break;
+        }
+        if (!chainOk || trueBB == nullptr || falseBB == nullptr ||
+            chainSet.count(predBB) != 0 || chainSet.count(trueBB) != 0 ||
+            chainSet.count(falseBB) != 0) {
+          continue;
+        }
+        // 副作用与克隆规模护栏；同时收集 SSA 逃逸检查所需的链集合。
+        bool guardsOk = true;
+        unsigned nonPhiCount = 0;
+        for (llvm::BasicBlock *block : chain) {
+          for (llvm::Instruction &inst : *block) {
+            if (llvm::isa<llvm::AllocaInst>(inst)) {
+              guardsOk = false;
+              break;
+            }
+            if (auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst);
+                load != nullptr && (load->isVolatile() || load->isAtomic())) {
+              guardsOk = false;
+              break;
+            }
+            if (auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst);
+                store != nullptr &&
+                (store->isVolatile() || store->isAtomic())) {
+              guardsOk = false;
+              break;
+            }
+            if (llvm::isa<llvm::AtomicRMWInst>(inst) ||
+                llvm::isa<llvm::AtomicCmpXchgInst>(inst)) {
+              guardsOk = false;
+              break;
+            }
+            if (auto *call = llvm::dyn_cast<llvm::CallBase>(&inst)) {
+              auto *intrinsic = llvm::dyn_cast<llvm::IntrinsicInst>(call);
+              if (intrinsic == nullptr ||
+                  !intrinsic->doesNotAccessMemory()) {
+                guardsOk = false;
+                break;
+              }
+            }
+            if (!llvm::isa<llvm::PHINode>(inst)) {
+              ++nonPhiCount;
+            }
+          }
+          if (!guardsOk || nonPhiCount > 32) {
+            guardsOk = false;
+            break;
+          }
+        }
+        if (!guardsOk) {
+          continue;
+        }
+        // SSA 逃逸护栏：链内值的所有 use 必须在链内，或是 TrueBB/FalseBB
+        // 中来自 B_k 的 PHI 入边。
+        for (llvm::BasicBlock *block : chain) {
+          if (!guardsOk) {
+            break;
+          }
+          for (llvm::Instruction &inst : *block) {
+            for (const llvm::Use &use : inst.uses()) {
+              auto *userInst =
+                  llvm::dyn_cast<llvm::Instruction>(use.getUser());
+              if (userInst == nullptr) {
+                guardsOk = false;
+                break;
+              }
+              if (chainSet.count(userInst->getParent()) != 0) {
+                continue;
+              }
+              auto *phi = llvm::dyn_cast<llvm::PHINode>(userInst);
+              if (phi != nullptr &&
+                  (phi->getParent() == trueBB ||
+                   phi->getParent() == falseBB)) {
+                unsigned operandNo = use.getOperandNo();
+                // LLVM 22 PHINode 操作数布局：值在前 operandNo 即入边下标，
+                // 基本块保存在 extra values 中（见 PHINode::block_begin）。
+                if (operandNo < phi->getNumOperands() &&
+                    phi->getIncomingBlock(operandNo) == chain.back()) {
+                  continue;
+                }
+              }
+              guardsOk = false;
+              break;
+            }
+            if (!guardsOk) {
+              break;
+            }
+          }
+        }
+        if (!guardsOk) {
+          continue;
+        }
+        std::optional<llvm::BasicBlock *> takenBB =
+            correlatedProvenTakenBlock(chain, predBB, trueBB, falseBB,
+                                       chainSet);
+        if (!takenBB.has_value()) {
+          continue;
+        }
+        if (!correlatedHasBeneficialEntryPhi(entryPhis, chain, *takenBB,
+                                             chainSet)) {
+          continue;
+        }
+        if (!correlatedApplyThreading(chain, predBB, *takenBB)) {
+          continue;
+        }
+        changed = true;
+        progressed = true;
+        break;
+      }
+      if (progressed) {
+        break;
+      }
+    }
+    if (!progressed) {
+      break;
+    }
+  }
+  return changed;
+}
+
 void runLocalSimplification(llvm::Module &module) {
   llvm::LoopAnalysisManager loopAnalysis;
   llvm::FunctionAnalysisManager functionAnalysis;
@@ -424,6 +1183,16 @@ void runLocalSimplification(llvm::Module &module) {
   functionPasses.addPass(llvm::SimplifyCFGPass());
   for (llvm::Function &function : module) {
     if (!function.isDeclaration()) {
+      functionPasses.run(function, functionAnalysis);
+    }
+  }
+  // 相关分支边线程化：先在既有化简结果上找不可行 entry PHI 边；
+  // 某函数被线程化后，失效其缓存分析并补跑一遍化简清理死 entry 值。
+  for (llvm::Function &function : module) {
+    if (!function.isDeclaration() &&
+        threadCorrelatedEntryPhiEdges(function)) {
+      functionAnalysis.invalidate(function,
+                                  llvm::PreservedAnalyses::none());
       functionPasses.run(function, functionAnalysis);
     }
   }

@@ -1720,6 +1720,332 @@ bool testConditionalNoReturnErrorHelperCallOnOneBranchKeepsCode() {
                    "module failed verifier after error helper branch test");
 }
 
+// 相关分支边线程化（threadCorrelatedEntryPhiEdges）正/负例共用骨架：
+// bb_p1/bb_p2 均在无写前提下检查条件后进入 bb_pred，bb_pred 无条件进入
+// bb_merge（合并 R14 入口值与 bb_def 写入的定义值），bb_merge -> bb_guard
+// 再次以同一条件分支：为真去 bb_skip（不用 R14），为假去 bb_use
+// （把 R14 存入 sink；bb_use 还有来自 bb_else 的定义值入边，保证 R14
+// 在 bb_use 处以 PHI 形式被使用，与真实 quote_name_buf 的形态一致）。
+// Load 模式的条件走栈槽 load，Ssa 模式直接用 R8 入口值；
+// LoadStoreBlocked 在 bb_pred 插入可能写内存的 store；
+// LoadInconsistentPred 让 bb_p2 在条件为假时进入 bb_pred（与 bb_p1 相反）；
+// CrossBlockLoadWithStoreBlocked 让 bb_p1 复用更早支配块 bb_load 的 load，
+// 且 bb_load 与 bb_p1 之间经 bb_mid_store 对未知指针（sink）store。
+enum class CorrelatedEntryCaseKind {
+  Load,
+  Ssa,
+  LoadStoreBlocked,
+  LoadInconsistentPred,
+  CrossBlockLoadWithStoreBlocked,
+};
+
+struct CorrelatedEntryCase {
+  llvm::Function *Function = nullptr;
+  llvm::GlobalVariable *R14 = nullptr;
+  llvm::GlobalVariable *Sink = nullptr;
+};
+
+CorrelatedEntryCase buildCorrelatedEntryCase(
+    llvm::Module &module, CorrelatedEntryCaseKind kind,
+    const char *functionName) {
+  llvm::LLVMContext &context = module.getContext();
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::GlobalVariable *r14 = createRegisterGlobal(module, "R14");
+  llvm::GlobalVariable *r8 = createRegisterGlobal(module, "R8");
+  auto *condition = new llvm::GlobalVariable(
+      module, llvm::Type::getInt1Ty(context), false,
+      llvm::GlobalValue::ExternalLinkage, nullptr, "correlated_cond");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "correlated_sink");
+
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *function = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, functionName, module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::BasicBlock *p1 = llvm::BasicBlock::Create(context, "bb_p1", function);
+  llvm::BasicBlock *p2 = llvm::BasicBlock::Create(context, "bb_p2", function);
+  llvm::BasicBlock *pred =
+      llvm::BasicBlock::Create(context, "bb_pred", function);
+  llvm::BasicBlock *def =
+      llvm::BasicBlock::Create(context, "bb_def", function);
+  llvm::BasicBlock *elseBlock =
+      llvm::BasicBlock::Create(context, "bb_else", function);
+  llvm::BasicBlock *merge =
+      llvm::BasicBlock::Create(context, "bb_merge", function);
+  llvm::BasicBlock *guard =
+      llvm::BasicBlock::Create(context, "bb_guard", function);
+  llvm::BasicBlock *use =
+      llvm::BasicBlock::Create(context, "bb_use", function);
+  llvm::BasicBlock *skip =
+      llvm::BasicBlock::Create(context, "bb_skip", function);
+  llvm::BasicBlock *done =
+      llvm::BasicBlock::Create(context, "bb_done", function);
+
+  llvm::BasicBlock *loadBlock = nullptr;
+  llvm::BasicBlock *midBlock = nullptr;
+  if (kind == CorrelatedEntryCaseKind::CrossBlockLoadWithStoreBlocked) {
+    loadBlock = llvm::BasicBlock::Create(context, "bb_load", function);
+    midBlock = llvm::BasicBlock::Create(context, "bb_mid_store", function);
+  }
+
+  llvm::IRBuilder<> builder(entry);
+  llvm::Value *slot = nullptr;
+  if (kind != CorrelatedEntryCaseKind::Ssa) {
+    slot = builder.CreateAlloca(i64Type, nullptr, "slot");
+  }
+  (void)loadRegister(builder, r14, "R14", "r14_entry");
+  llvm::Value *r8Value = loadRegister(builder, r8, "R8", "r8_entry");
+  if (slot != nullptr) {
+    builder.CreateStore(r8Value, slot);
+  }
+  llvm::Value *crossLoad = nullptr;
+  if (kind == CorrelatedEntryCaseKind::CrossBlockLoadWithStoreBlocked) {
+    // load 位于更早支配块 bb_load；随后经 bb_mid_store 对未知指针 store
+    // 再到达 bb_p1，故 bb_p1 的条件不等于对栈槽的当场 load。
+    builder.CreateBr(loadBlock);
+    builder.SetInsertPoint(loadBlock);
+    crossLoad = builder.CreateLoad(i64Type, slot, "slot_load_cross");
+    llvm::Value *entryCond =
+        builder.CreateLoad(llvm::Type::getInt1Ty(context), condition, "cond");
+    builder.CreateCondBr(entryCond, midBlock, def);
+    builder.SetInsertPoint(midBlock);
+    builder.CreateStore(llvm::ConstantInt::get(i64Type, 1), sink);
+    builder.CreateBr(p1);
+  } else {
+    llvm::Value *entryCond =
+        builder.CreateLoad(llvm::Type::getInt1Ty(context), condition, "cond");
+    builder.CreateCondBr(entryCond, p1, def);
+  }
+
+  // 在当前插入点用同一条件（栈槽 load 或 R8 SSA 值）生成 eq 0 比较。
+  auto makeCondition = [&]() -> llvm::Value * {
+    llvm::Value *subject = r8Value;
+    if (slot != nullptr) {
+      subject = builder.CreateLoad(i64Type, slot, "slot_load");
+    }
+    return builder.CreateICmpEQ(
+        subject, llvm::ConstantInt::get(i64Type, 0), "cond_eq0");
+  };
+
+  builder.SetInsertPoint(p1);
+  if (kind == CorrelatedEntryCaseKind::LoadInconsistentPred) {
+    builder.CreateCondBr(makeCondition(), pred, p2);
+  } else if (kind ==
+             CorrelatedEntryCaseKind::CrossBlockLoadWithStoreBlocked) {
+    // bb_p1 条件复用 bb_load 的 load（load->getParent() != bb_p1）；
+    // bb_mid_store 的 store 可能改写栈槽，不得按当场 load 证明。
+    llvm::Value *crossCond = builder.CreateICmpEQ(
+        crossLoad, llvm::ConstantInt::get(i64Type, 0), "cond_eq0_cross");
+    builder.CreateCondBr(crossCond, pred, elseBlock);
+  } else {
+    builder.CreateCondBr(makeCondition(), pred, elseBlock);
+  }
+
+  builder.SetInsertPoint(def);
+  storeRegister(builder, r14, llvm::ConstantInt::get(i64Type, 9), "R14");
+  builder.CreateBr(kind == CorrelatedEntryCaseKind::LoadInconsistentPred
+                       ? merge
+                       : p2);
+
+  builder.SetInsertPoint(p2);
+  if (kind == CorrelatedEntryCaseKind::LoadInconsistentPred) {
+    // 该前驱在条件为假时进入 bb_pred，与 bb_p1 的条件方向相反：
+    // 两条前驱对同一栈槽的结论不一致，线程化必须放弃。
+    builder.CreateCondBr(makeCondition(), elseBlock, pred);
+  } else {
+    builder.CreateCondBr(makeCondition(), pred, elseBlock);
+  }
+
+  builder.SetInsertPoint(elseBlock);
+  storeRegister(builder, r14, llvm::ConstantInt::get(i64Type, 9), "R14");
+  builder.CreateBr(use);
+
+  builder.SetInsertPoint(pred);
+  if (kind == CorrelatedEntryCaseKind::LoadStoreBlocked) {
+    builder.CreateStore(llvm::ConstantInt::get(i64Type, 1), sink);
+    builder.CreateBr(merge);
+  } else if (kind == CorrelatedEntryCaseKind::LoadInconsistentPred) {
+    // bb_pred 以无关条件结尾（保留为独立汇合块，其两条前驱结论相反），
+    // 证明必须在 bb_pred 处做全前驱回溯并因此失败。
+    llvm::Value *predCond = builder.CreateLoad(
+        llvm::Type::getInt1Ty(context), condition, "pred_cond");
+    builder.CreateCondBr(predCond, merge, elseBlock);
+  } else {
+    builder.CreateBr(merge);
+  }
+
+  builder.SetInsertPoint(merge);
+  builder.CreateBr(guard);
+
+  builder.SetInsertPoint(guard);
+  builder.CreateCondBr(makeCondition(), skip, use);
+
+  builder.SetInsertPoint(use);
+  llvm::Value *usedR14 = loadRegister(builder, r14, "R14", "r14_use");
+  builder.CreateStore(usedR14, sink);
+  builder.CreateBr(done);
+
+  builder.SetInsertPoint(skip);
+  builder.CreateBr(done);
+
+  builder.SetInsertPoint(done);
+  // 出口前先定义 R14：否则出口锚点会经汇合 PHI 真实使用入口值，
+  // entry 在语义上仍然活跃（与本测试的意图相反）。
+  storeRegister(builder, r14, llvm::ConstantInt::get(i64Type, 0), "R14");
+  builder.CreateRetVoid();
+
+  return CorrelatedEntryCase{function, r14, sink};
+}
+
+bool correlatedCaseHasSinkStore(llvm::Function &function,
+                                llvm::GlobalVariable *sink) {
+  for (const llvm::BasicBlock &block : function) {
+    for (const llvm::Instruction &inst : block) {
+      if (const auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+        if (store->getPointerOperand() == sink) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+// 正例 1：栈槽两级前驱相关分支（同 quote_name_buf 形态）必须消除
+// notdec.reg.entry.*(@R14)。
+bool testCorrelatedEntryPhiThreadingLoad() {
+  llvm::LLVMContext context;
+  llvm::Module module("local-ssa-correlated-load", context);
+  attachTestAbi(module);
+  CorrelatedEntryCase testCase = buildCorrelatedEntryCase(
+      module, CorrelatedEntryCaseKind::Load, "correlated_load_user");
+
+  (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  llvm::Function *function = module.getFunction("correlated_load_user");
+  bool ok = expect(function != nullptr, "correlated load user missing");
+  if (function == nullptr) {
+    return false;
+  }
+  ok &= expect(!hasBoundaryForUnit(
+                   *function, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry,
+                   testCase.R14),
+               "correlated load case kept notdec.reg.entry(@R14)");
+  ok &= expect(correlatedCaseHasSinkStore(*function, testCase.Sink),
+               "correlated load case lost the R14 sink store");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after correlated load test");
+}
+
+// 正例 2：SSA 值（R8 入口值）直接作为两级前驱与守卫的同一条件时，
+// 同样必须消除 notdec.reg.entry.*(@R14)。
+bool testCorrelatedEntryPhiThreadingSsa() {
+  llvm::LLVMContext context;
+  llvm::Module module("local-ssa-correlated-ssa", context);
+  attachTestAbi(module);
+  CorrelatedEntryCase testCase = buildCorrelatedEntryCase(
+      module, CorrelatedEntryCaseKind::Ssa, "correlated_ssa_user");
+
+  (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  llvm::Function *function = module.getFunction("correlated_ssa_user");
+  bool ok = expect(function != nullptr, "correlated SSA user missing");
+  if (function == nullptr) {
+    return false;
+  }
+  ok &= expect(!hasBoundaryForUnit(
+                   *function, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry,
+                   testCase.R14),
+               "correlated SSA case kept notdec.reg.entry(@R14)");
+  ok &= expect(correlatedCaseHasSinkStore(*function, testCase.Sink),
+               "correlated SSA case lost the R14 sink store");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after correlated SSA test");
+}
+
+// 负例 1：中间存在可能写内存的 store 时不得线程化，entry 必须保留。
+bool testCorrelatedEntryPhiThreadingStoreBlocked() {
+  llvm::LLVMContext context;
+  llvm::Module module("local-ssa-correlated-store-blocked", context);
+  attachTestAbi(module);
+  CorrelatedEntryCase testCase = buildCorrelatedEntryCase(
+      module, CorrelatedEntryCaseKind::LoadStoreBlocked,
+      "correlated_store_blocked_user");
+
+  (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  llvm::Function *function =
+      module.getFunction("correlated_store_blocked_user");
+  bool ok = expect(function != nullptr, "store-blocked user missing");
+  if (function == nullptr) {
+    return false;
+  }
+  ok &= expect(hasBoundaryForUnit(
+                   *function, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry,
+                   testCase.R14),
+               "store-blocked case lost notdec.reg.entry(@R14)");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after store-blocked test");
+}
+
+// 负例 2：一条前驱的条件方向相反（结论不一致）时不得线程化，entry 必须保留。
+bool testCorrelatedEntryPhiThreadingInconsistentPred() {
+  llvm::LLVMContext context;
+  llvm::Module module("local-ssa-correlated-inconsistent-pred", context);
+  attachTestAbi(module);
+  CorrelatedEntryCase testCase = buildCorrelatedEntryCase(
+      module, CorrelatedEntryCaseKind::LoadInconsistentPred,
+      "correlated_inconsistent_user");
+
+  (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  llvm::Function *function =
+      module.getFunction("correlated_inconsistent_user");
+  bool ok = expect(function != nullptr, "inconsistent-pred user missing");
+  if (function == nullptr) {
+    return false;
+  }
+  ok &= expect(hasBoundaryForUnit(
+                   *function, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry,
+                   testCase.R14),
+               "inconsistent-predecessor case lost notdec.reg.entry(@R14)");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after inconsistent-pred test");
+}
+
+// 负例 3：条件 load 位于更早支配块 bb_load，中间 bb_mid_store 对未知指针
+// store 后再到达 bb_p1（load->getParent() != bb_p1）时不得线程化，
+// notdec.reg.entry.*(@R14) 必须保留；只看 load 本块的写后检查会漏掉中间块。
+bool testCorrelatedEntryPhiThreadingCrossBlockLoadWithStoreBlocked() {
+  llvm::LLVMContext context;
+  llvm::Module module("local-ssa-correlated-cross-load-store-blocked",
+                      context);
+  attachTestAbi(module);
+  CorrelatedEntryCase testCase = buildCorrelatedEntryCase(
+      module, CorrelatedEntryCaseKind::CrossBlockLoadWithStoreBlocked,
+      "correlated_cross_load_store_blocked_user");
+
+  (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  llvm::Function *function =
+      module.getFunction("correlated_cross_load_store_blocked_user");
+  bool ok = expect(function != nullptr, "cross-load-store-blocked user missing");
+  if (function == nullptr) {
+    return false;
+  }
+  ok &= expect(hasBoundaryForUnit(
+                   *function, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry,
+                   testCase.R14),
+               "cross-block-load-store-blocked case lost "
+               "notdec.reg.entry(@R14)");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after cross-block-load-store-"
+                   "blocked test");
+}
+
 } // namespace
 
 int main() {
@@ -1745,5 +2071,10 @@ int main() {
   ok &= testConditionalNoReturnErrorAcrossCmovDiamondTruncates();
   ok &= testConditionalNoReturnErrorMixedPredecessorStatusKeepsCode();
   ok &= testConditionalNoReturnErrorHelperCallOnOneBranchKeepsCode();
+  ok &= testCorrelatedEntryPhiThreadingLoad();
+  ok &= testCorrelatedEntryPhiThreadingSsa();
+  ok &= testCorrelatedEntryPhiThreadingStoreBlocked();
+  ok &= testCorrelatedEntryPhiThreadingInconsistentPred();
+  ok &= testCorrelatedEntryPhiThreadingCrossBlockLoadWithStoreBlocked();
   return ok ? 0 : 1;
 }
