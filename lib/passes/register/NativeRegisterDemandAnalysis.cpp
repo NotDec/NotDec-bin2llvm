@@ -980,9 +980,53 @@ private:
     return address;
   }
 
+  // anchor == nullptr 时保持全函数流不敏感语义：任意落在
+  // [offset, offset+size) 内的 ptrtoint 都算逃逸。anchor != nullptr 时只
+  // 当某个 ptrtoint 的实际使用点与 anchor 可能同路径共现（同块，或 CFG
+  // 上任一方向可达）时才算对 anchor 的逃逸；全部实际使用点与 anchor
+  // 严格互不可达（互斥分支）时，该 ptrtoint 不构成对 anchor 的逃逸。
   bool frameSlotHasPtrToIntEscape(llvm::Function &function,
                                  llvm::AllocaInst *base, int64_t offset,
-                                 uint64_t size) {
+                                 uint64_t size,
+                                 const llvm::Instruction *anchor = nullptr) {
+    llvm::BasicBlock *anchorBlock = nullptr;
+    llvm::SmallPtrSet<llvm::BasicBlock *, 32> reachableFromAnchor;
+    llvm::SmallPtrSet<llvm::BasicBlock *, 32> canReachAnchor;
+    if (anchor != nullptr) {
+      anchorBlock =
+          const_cast<llvm::BasicBlock *>(anchor->getParent());
+      if (anchorBlock != nullptr) {
+        auto collectReachable =
+            [&](bool forward,
+                llvm::SmallPtrSet<llvm::BasicBlock *, 32> &reachable) {
+              llvm::SmallVector<llvm::BasicBlock *, 32> worklist;
+              reachable.insert(anchorBlock);
+              worklist.push_back(anchorBlock);
+              while (!worklist.empty()) {
+                llvm::BasicBlock *block = worklist.pop_back_val();
+                if (forward) {
+                  for (auto it = llvm::succ_begin(block);
+                       it != llvm::succ_end(block); ++it) {
+                    llvm::BasicBlock *succ = *it;
+                    if (reachable.insert(succ).second) {
+                      worklist.push_back(succ);
+                    }
+                  }
+                } else {
+                  for (auto it = llvm::pred_begin(block);
+                       it != llvm::pred_end(block); ++it) {
+                    llvm::BasicBlock *pred = *it;
+                    if (reachable.insert(pred).second) {
+                      worklist.push_back(pred);
+                    }
+                  }
+                }
+              }
+            };
+        collectReachable(/*forward=*/true, reachableFromAnchor);
+        collectReachable(/*forward=*/false, canReachAnchor);
+      }
+    }
     for (llvm::Instruction &candidate : llvm::instructions(function)) {
       auto *ptrToInt = llvm::dyn_cast<llvm::PtrToIntInst>(&candidate);
       if (ptrToInt == nullptr) {
@@ -993,9 +1037,73 @@ private:
       if (!castAddress || castAddress->Base != base) {
         continue;
       }
-      if (castAddress->Offset >= offset &&
-          castAddress->Offset < offset + static_cast<int64_t>(size)) {
+      if (castAddress->Offset < offset ||
+          castAddress->Offset >= offset + static_cast<int64_t>(size)) {
+        continue;
+      }
+      if (anchor == nullptr || anchorBlock == nullptr) {
         return true;
+      }
+      // 穿透纯无副作用地址计算，收集实际使用指令。
+      constexpr unsigned kMaxDepth = 32;
+      constexpr unsigned kMaxNodes = 256;
+      struct WorkItem {
+        llvm::Value *Value;
+        unsigned Depth;
+      };
+      llvm::SmallPtrSet<llvm::Value *, 32> visited;
+      llvm::SmallVector<WorkItem, 16> worklist;
+      llvm::SmallVector<llvm::Instruction *, 8> actualUses;
+      visited.insert(ptrToInt);
+      worklist.push_back({ptrToInt, 0});
+      unsigned nodeCount = 0;
+      while (!worklist.empty()) {
+        WorkItem item = worklist.pop_back_val();
+        for (llvm::User *user : item.Value->users()) {
+          if (++nodeCount > kMaxNodes) {
+            return true;
+          }
+          auto *inst = llvm::dyn_cast<llvm::Instruction>(user);
+          if (inst == nullptr) {
+            return true;
+          }
+          if (!visited.insert(inst).second) {
+            continue;
+          }
+          bool penetrable = false;
+          if (llvm::isa<llvm::CastInst>(inst) ||
+              llvm::isa<llvm::GetElementPtrInst>(inst)) {
+            penetrable = true;
+          } else if (auto *binOp =
+                         llvm::dyn_cast<llvm::BinaryOperator>(inst)) {
+            unsigned opcode = binOp->getOpcode();
+            if (opcode == llvm::Instruction::Add ||
+                opcode == llvm::Instruction::Sub ||
+                opcode == llvm::Instruction::Or ||
+                opcode == llvm::Instruction::And) {
+              llvm::Value *other = binOp->getOperand(0) == item.Value
+                                       ? binOp->getOperand(1)
+                                       : binOp->getOperand(0);
+              penetrable = llvm::isa<llvm::Constant>(other);
+            }
+          }
+          if (penetrable) {
+            if (item.Depth >= kMaxDepth) {
+              return true;
+            }
+            worklist.push_back({inst, item.Depth + 1});
+          } else {
+            actualUses.push_back(inst);
+          }
+        }
+      }
+      for (llvm::Instruction *useInst : actualUses) {
+        llvm::BasicBlock *useBlock = useInst->getParent();
+        if (useBlock == nullptr || useBlock == anchorBlock ||
+            reachableFromAnchor.count(useBlock) != 0 ||
+            canReachAnchor.count(useBlock) != 0) {
+          return true;
+        }
       }
     }
     return false;
@@ -1157,7 +1265,8 @@ private:
                           .getTypeStoreSize(load->getType())
                           .getFixedValue();
       if (size == 0 ||
-          frameSlotHasPtrToIntEscape(function, frame, address->Offset, size)) {
+          frameSlotHasPtrToIntEscape(function, frame, address->Offset, size,
+                                     load)) {
         return nullptr;
       }
       llvm::SmallVector<llvm::StoreInst *, 8> reachingStores;
@@ -1325,7 +1434,8 @@ private:
                         .getTypeStoreSize(store.getValueOperand()->getType())
                         .getFixedValue();
     if (size == 0 ||
-        frameSlotHasPtrToIntEscape(*function, base, address->Offset, size)) {
+        frameSlotHasPtrToIntEscape(*function, base, address->Offset, size,
+                                   &store)) {
       return false;
     }
     std::set<const llvm::Value *> visiting;

@@ -4813,6 +4813,736 @@ bool testSingleUserOrphanCanaryStoreKeptWhenSlotIsRead() {
                   "module failed verifier after single-user orphan keep");
 }
 
+struct StackClashConstFixture {
+  llvm::Function *Function = nullptr;
+  llvm::GlobalVariable *Rsp = nullptr;
+};
+
+StackClashConstFixture createStackClashConstAllocaFunction(
+    llvm::Module &module, llvm::StringRef functionName,
+    bool withEpilogueRestore, bool sharedProbeAddrAdd = false) {
+  llvm::LLVMContext &context = module.getContext();
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *rbp = createRegisterGlobal(module, "RBP");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  llvm::GlobalVariable *zf = createRegisterGlobal(
+      module, "ZF", llvm::Type::getInt8Ty(context), 0, 1);
+  llvm::GlobalVariable *sf = nullptr;
+  llvm::GlobalVariable *pf = nullptr;
+  if (sharedProbeAddrAdd) {
+    sf = createRegisterGlobal(module, "SF", llvm::Type::getInt8Ty(context),
+                              0, 1);
+    pf = createRegisterGlobal(module, "PF", llvm::Type::getInt8Ty(context),
+                              0, 1);
+  }
+  auto *sink = new llvm::GlobalVariable(
+      module, llvm::Type::getInt64Ty(context), false,
+      llvm::GlobalValue::ExternalLinkage, nullptr, "stack_clash_const_sink");
+  auto *i64 = llvm::Type::getInt64Ty(context);
+  auto *ptr = llvm::PointerType::get(context, 0);
+  auto *type = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+  llvm::Function *function = llvm::Function::Create(
+      type, llvm::GlobalValue::ExternalLinkage, functionName, module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::BasicBlock *alloc =
+      llvm::BasicBlock::Create(context, "alloc", function);
+  llvm::BasicBlock *exit =
+      llvm::BasicBlock::Create(context, "exit", function);
+  llvm::IRBuilder<> builder(entry);
+  llvm::LoadInst *rspEntry = loadRegister(builder, rsp, "RSP", "rsp.entry");
+  llvm::Value *frameBase = builder.CreateAdd(
+      rspEntry, llvm::ConstantInt::get(i64, -8, true), "rbp.frame");
+  storeRegister(builder, rbp, frameBase, "RBP");
+  builder.CreateBr(alloc);
+  builder.SetInsertPoint(alloc);
+  llvm::LoadInst *rspBefore =
+      loadRegister(builder, rsp, "RSP", "rsp.before");
+  llvm::Value *newRsp = builder.CreateAdd(
+      rspBefore, llvm::ConstantInt::get(i64, -32, true), "rsp.new");
+  storeRegister(builder, rsp, newRsp, "RSP");
+  llvm::Value *rspUnchanged =
+      builder.CreateICmpEQ(newRsp, rspBefore, "rsp.unchanged");
+  storeRegister(builder, zf,
+                builder.CreateZExt(rspUnchanged,
+                                   llvm::Type::getInt8Ty(context), "zf.rsp"),
+                "ZF");
+  llvm::LoadInst *rspAfter = loadRegister(builder, rsp, "RSP", "rsp.after");
+  llvm::Value *probeAddress = builder.CreateAdd(
+      rspAfter, llvm::ConstantInt::get(i64, 24, true), "probe.addr");
+  if (!sharedProbeAddrAdd) {
+    llvm::Value *probePtr =
+        builder.CreateIntToPtr(probeAddress, ptr, "probe.ptr");
+    llvm::Value *probeValue =
+        builder.CreateLoad(i64, probePtr, "probe.value");
+    llvm::Value *probeOr = builder.CreateOr(
+        probeValue, llvm::ConstantInt::get(i64, 0), "probe.or");
+    builder.CreateStore(probeOr, probePtr);
+    llvm::Value *probeZero =
+        builder.CreateICmpEQ(probeValue, llvm::ConstantInt::get(i64, 0),
+                             "probe.zero");
+    storeRegister(builder, zf,
+                  builder.CreateZExt(probeZero,
+                                     llvm::Type::getInt8Ty(context),
+                                     "zf.probe"),
+                  "ZF");
+  } else {
+    // Real O3/cp form: `orq $0, 24(%rsp)` expanded into three
+    // inttoptr/load probes (SF/ZF/PF) sharing the single
+    // `add %RSP, 24` AddrAdd.
+    llvm::GlobalVariable *flagGlobals[3] = {sf, zf, pf};
+    const char *flagNames[3] = {"SF", "ZF", "PF"};
+    for (int index = 0; index < 3; ++index) {
+      llvm::Value *probePtr =
+          builder.CreateIntToPtr(probeAddress, ptr, "probe.ptr");
+      llvm::Value *probeValue =
+          builder.CreateLoad(i64, probePtr, "probe.value");
+      llvm::Value *probeOr = builder.CreateOr(
+          probeValue, llvm::ConstantInt::get(i64, 0), "probe.or");
+      builder.CreateStore(probeOr, probePtr);
+      llvm::Value *probeZero =
+          builder.CreateICmpEQ(probeValue, llvm::ConstantInt::get(i64, 0),
+                               "probe.zero");
+      storeRegister(builder, flagGlobals[index],
+                    builder.CreateZExt(probeZero,
+                                       llvm::Type::getInt8Ty(context),
+                                       "flag.probe"),
+                    flagNames[index]);
+    }
+  }
+  llvm::Value *plus = builder.CreateAdd(
+      rspAfter, llvm::ConstantInt::get(i64, 15, true), "rsp.plus");
+  storeRegister(builder, rax, plus, "RAX");
+  llvm::Value *aligned = builder.CreateAnd(
+      plus, llvm::ConstantInt::get(i64, -16, true), "rsp.aligned");
+  storeRegister(builder, rax, aligned, "RAX");
+  llvm::Value *bufferPtr =
+      builder.CreateIntToPtr(aligned, ptr, "buffer.ptr");
+  builder.CreateStore(llvm::ConstantInt::get(i64, 42), bufferPtr);
+  builder.CreateStore(builder.CreateLoad(i64, bufferPtr, "buffer.load"),
+                      sink);
+  builder.CreateBr(exit);
+  builder.SetInsertPoint(exit);
+  if (withEpilogueRestore) {
+    llvm::LoadInst *rbpLoad = loadRegister(builder, rbp, "RBP", "rbp.tail");
+    storeRegister(builder, rsp, rbpLoad, "RSP");
+  }
+  builder.CreateRetVoid();
+  return {function, rsp};
+}
+
+bool testStackClashConstantAllocaIsRewritten() {
+  llvm::LLVMContext context;
+  llvm::Module module("stack-clash-const-alloca", context);
+  attachTestAbi(module);
+  StackClashConstFixture fixture =
+      createStackClashConstAllocaFunction(module, "stack_clash_const", true);
+  auto *function = fixture.Function;
+  auto summary = notdec::bin2llvm::runNativeStackFrameRewrite(module);
+  llvm::AllocaInst *dynAlloca = nullptr;
+  bool candidateStoreKept = false;
+  bool probeLoadKept = false;
+  for (llvm::Instruction &instruction : llvm::instructions(function)) {
+    auto *alloca = llvm::dyn_cast<llvm::AllocaInst>(&instruction);
+    if (alloca != nullptr && alloca->hasName() &&
+        alloca->getName().starts_with("notdec_stack.dyn_alloca")) {
+      dynAlloca = alloca;
+    }
+    auto *store = llvm::dyn_cast<llvm::StoreInst>(&instruction);
+    if (store != nullptr &&
+        store->getPointerOperand()->stripPointerCasts() == fixture.Rsp) {
+      auto *add = llvm::dyn_cast<llvm::BinaryOperator>(
+          store->getValueOperand());
+      auto *constant = add == nullptr
+                           ? nullptr
+                           : llvm::dyn_cast<llvm::ConstantInt>(
+                                 add->getOperand(1));
+      candidateStoreKept |=
+          add != nullptr && add->getOpcode() == llvm::Instruction::Add &&
+          constant != nullptr && constant->getSExtValue() == -32;
+    }
+    auto *load = llvm::dyn_cast<llvm::LoadInst>(&instruction);
+    auto *loadPtr =
+        load == nullptr
+            ? nullptr
+            : llvm::dyn_cast<llvm::IntToPtrInst>(
+                  load->getPointerOperand()->stripPointerCasts());
+    auto *loadAdd = loadPtr == nullptr
+                        ? nullptr
+                        : llvm::dyn_cast<llvm::BinaryOperator>(
+                              loadPtr->getOperand(0));
+    auto *loadConst =
+        loadAdd == nullptr
+            ? nullptr
+            : llvm::dyn_cast<llvm::ConstantInt>(loadAdd->getOperand(1));
+    probeLoadKept |= load != nullptr && loadPtr != nullptr &&
+                     loadAdd != nullptr &&
+                     loadAdd->getOpcode() == llvm::Instruction::Add &&
+                     loadConst != nullptr &&
+                     loadConst->getSExtValue() == 24;
+  }
+  auto *arrayType =
+      dynAlloca == nullptr
+          ? nullptr
+          : llvm::dyn_cast<llvm::ArrayType>(dynAlloca->getAllocatedType());
+  return expect(summary.FunctionsRewritten >= 1,
+                "constant stack-clash function was not rewritten") &&
+         expect(dynAlloca != nullptr,
+                "constant stack-clash dyn alloca was not created") &&
+         expect(arrayType != nullptr && arrayType->getNumElements() == 32 &&
+                    arrayType->getElementType()->isIntegerTy(8),
+                "constant stack-clash dyn alloca is not [32 x i8]") &&
+         expect(dynAlloca != nullptr &&
+                    dynAlloca->getAlign() == llvm::Align(16),
+                "constant stack-clash dyn alloca does not have align 16") &&
+         expect(!candidateStoreKept,
+                "constant stack-clash rsp store was kept") &&
+         expect(!probeLoadKept, "constant stack-clash probe load was kept") &&
+         verifyOk(module,
+                  "module failed verifier after constant stack-clash test");
+}
+
+bool testStackClashConstantSharedProbeAddrAddIsRewritten() {
+  // Real O3/cp `bb_10028` form: three inttoptr/load probes (SF/ZF/PF)
+  // share the single `add %RSP, 24` AddrAdd. Mode-1 validation must accept
+  // AddrAdd users that are any candidate probe's Ptr, and cleanup must
+  // delete the shared AddrAdd only after the last probe Ptr is gone.
+  llvm::LLVMContext context;
+  llvm::Module module("stack-clash-const-shared-probe-addr", context);
+  attachTestAbi(module);
+  StackClashConstFixture fixture = createStackClashConstAllocaFunction(
+      module, "stack_clash_const_shared_probe", true,
+      /*sharedProbeAddrAdd=*/true);
+  auto *function = fixture.Function;
+  auto summary = notdec::bin2llvm::runNativeStackFrameRewrite(module);
+  llvm::AllocaInst *dynAlloca = nullptr;
+  bool candidateStoreKept = false;
+  bool probeLoadKept = false;
+  for (llvm::Instruction &instruction : llvm::instructions(function)) {
+    auto *alloca = llvm::dyn_cast<llvm::AllocaInst>(&instruction);
+    if (alloca != nullptr && alloca->hasName() &&
+        alloca->getName().starts_with("notdec_stack.dyn_alloca")) {
+      dynAlloca = alloca;
+    }
+    auto *store = llvm::dyn_cast<llvm::StoreInst>(&instruction);
+    if (store != nullptr &&
+        store->getPointerOperand()->stripPointerCasts() == fixture.Rsp) {
+      auto *add = llvm::dyn_cast<llvm::BinaryOperator>(
+          store->getValueOperand());
+      auto *constant = add == nullptr
+                           ? nullptr
+                           : llvm::dyn_cast<llvm::ConstantInt>(
+                                 add->getOperand(1));
+      candidateStoreKept |=
+          add != nullptr && add->getOpcode() == llvm::Instruction::Add &&
+          constant != nullptr && constant->getSExtValue() == -32;
+    }
+    auto *load = llvm::dyn_cast<llvm::LoadInst>(&instruction);
+    auto *loadPtr =
+        load == nullptr
+            ? nullptr
+            : llvm::dyn_cast<llvm::IntToPtrInst>(
+                  load->getPointerOperand()->stripPointerCasts());
+    auto *loadAdd = loadPtr == nullptr
+                        ? nullptr
+                        : llvm::dyn_cast<llvm::BinaryOperator>(
+                              loadPtr->getOperand(0));
+    auto *loadConst =
+        loadAdd == nullptr
+            ? nullptr
+            : llvm::dyn_cast<llvm::ConstantInt>(loadAdd->getOperand(1));
+    probeLoadKept |= load != nullptr && loadPtr != nullptr &&
+                     loadAdd != nullptr &&
+                     loadAdd->getOpcode() == llvm::Instruction::Add &&
+                     loadConst != nullptr &&
+                     loadConst->getSExtValue() == 24;
+  }
+  auto *arrayType =
+      dynAlloca == nullptr
+          ? nullptr
+          : llvm::dyn_cast<llvm::ArrayType>(dynAlloca->getAllocatedType());
+  return expect(summary.FunctionsRewritten >= 1,
+                "shared-AddrAdd stack-clash function was not rewritten") &&
+         expect(dynAlloca != nullptr,
+                 "shared-AddrAdd dyn alloca was not created") &&
+         expect(arrayType != nullptr && arrayType->getNumElements() == 32 &&
+                    arrayType->getElementType()->isIntegerTy(8),
+                "shared-AddrAdd dyn alloca is not [32 x i8]") &&
+         expect(dynAlloca != nullptr &&
+                    dynAlloca->getAlign() == llvm::Align(16),
+                "shared-AddrAdd dyn alloca does not have align 16") &&
+         expect(!candidateStoreKept,
+                "shared-AddrAdd rsp store was kept") &&
+         expect(!probeLoadKept, "shared-AddrAdd probe load was kept") &&
+         verifyOk(module,
+                  "module failed verifier after shared-AddrAdd test");
+}
+
+struct StackClashProbeLoopParts {
+   llvm::Function *Function = nullptr;
+   llvm::Value *Rounded = nullptr;
+   llvm::BasicBlock *Header = nullptr;
+  llvm::BasicBlock *Loop = nullptr;
+  llvm::BasicBlock *Tail = nullptr;
+  llvm::BasicBlock *TailProbe = nullptr;
+  llvm::BasicBlock *Done = nullptr;
+  llvm::GlobalVariable *RemReg = nullptr;
+};
+
+StackClashProbeLoopParts createStackClashProbeLoopFunction(
+    llvm::Module &module, llvm::StringRef functionName,
+    bool externalCallInLoop, bool distinctHeaderRspLoads = false,
+    bool narrowTailRemCmp = false,
+    bool foldedFramePointerEpilogue = false,
+    bool tailPartialWriteRem = false) {
+  llvm::LLVMContext &context = module.getContext();
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *rbp = createRegisterGlobal(module, "RBP");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  llvm::GlobalVariable *rdx = createRegisterGlobal(module, "RDX");
+  llvm::GlobalVariable *zf = createRegisterGlobal(
+      module, "ZF", llvm::Type::getInt8Ty(context), 0, 1);
+  auto *i64 = llvm::Type::getInt64Ty(context);
+  auto *i16 = llvm::Type::getInt16Ty(context);
+  auto *ptr = llvm::PointerType::get(context, 0);
+  // Real-O3 partial_write form: remainder lives in @RDX
+  // (`and $0xfff, %edx`), so the loop target lives in @RAX instead.
+  // Otherwise the remainder lives in @RAX and the target in @RDX.
+  llvm::GlobalVariable *targetRegGlobal = tailPartialWriteRem ? rax : rdx;
+  llvm::GlobalVariable *remRegGlobal = tailPartialWriteRem ? rdx : rax;
+  llvm::Function *partialWrite = nullptr;
+  if (tailPartialWriteRem) {
+    partialWrite =
+        notdec::bin2llvm::getOrInsertNativeRegisterPartialWrite(
+            module, ptr, llvm::Type::getInt32Ty(context), 64, 32);
+  }
+  llvm::Function *partialRead =
+      notdec::bin2llvm::getOrInsertNativeRegisterPartialRead(module, ptr, i16,
+                                                              64, 16);
+  llvm::Function *externalSideEffect = nullptr;
+  if (externalCallInLoop) {
+    auto *externalType =
+        llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+    externalSideEffect = llvm::Function::Create(
+        externalType, llvm::GlobalValue::ExternalLinkage,
+        "stack_clash_external_side_effect", module);
+  }
+  auto *type = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+  llvm::Function *function = llvm::Function::Create(
+      type, llvm::GlobalValue::ExternalLinkage, functionName, module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::BasicBlock *header =
+      llvm::BasicBlock::Create(context, "header", function);
+  llvm::BasicBlock *loop =
+      llvm::BasicBlock::Create(context, "loop", function);
+  llvm::BasicBlock *tail =
+      llvm::BasicBlock::Create(context, "tail", function);
+  llvm::BasicBlock *tailProbe =
+      llvm::BasicBlock::Create(context, "tail_probe", function);
+  llvm::BasicBlock *done =
+      llvm::BasicBlock::Create(context, "done", function);
+  llvm::BasicBlock *exit =
+      llvm::BasicBlock::Create(context, "exit", function);
+  llvm::IRBuilder<> builder(entry);
+  llvm::LoadInst *rspEntry = loadRegister(builder, rsp, "RSP", "rsp.entry");
+  llvm::Value *frameBase = builder.CreateAdd(
+      rspEntry, llvm::ConstantInt::get(i64, -8, true), "rbp.frame");
+  storeRegister(builder, rbp, frameBase, "RBP");
+  builder.CreateBr(header);
+  builder.SetInsertPoint(header);
+  llvm::LoadInst *raw = loadRegister(builder, rax, "RAX", "raw.size");
+  llvm::Value *pages = builder.CreateAnd(
+      raw, llvm::ConstantInt::get(i64, -4096, true), "pages");
+  llvm::LoadInst *rsp0 = loadRegister(builder, rsp, "RSP", "rsp0");
+  llvm::Value *target =
+      builder.CreateSub(rsp0, pages, "target");
+  storeRegister(builder, targetRegGlobal, target,
+                tailPartialWriteRem ? "RAX" : "RDX");
+  llvm::Value *rounded = builder.CreateAnd(
+      raw, llvm::ConstantInt::get(i64, -16, true), "rounded");
+  storeRegister(builder, remRegGlobal, rounded,
+                tailPartialWriteRem ? "RDX" : "RAX");
+  llvm::LoadInst *rspForCmp = rsp0;
+  if (distinctHeaderRspLoads) {
+    // Real O3 IR: header compare uses a second, independent load @RSP
+    // (%rsp1), distinct from the load used by `sub %rsp0, %pages`, with no
+    // store @RSP in between.
+    rspForCmp = loadRegister(builder, rsp, "RSP", "rsp0.for.cmp");
+  }
+  llvm::Value *atTarget =
+      builder.CreateICmpEQ(rspForCmp, target, "rsp0.eq.target");
+  builder.CreateCondBr(atTarget, tail, loop);
+  builder.SetInsertPoint(loop);
+  llvm::LoadInst *rspLoop = loadRegister(builder, rsp, "RSP", "rsp.loop");
+  llvm::Value *loopNewRsp = builder.CreateAdd(
+      rspLoop, llvm::ConstantInt::get(i64, -4096, true), "rsp.loop.new");
+  storeRegister(builder, rsp, loopNewRsp, "RSP");
+  llvm::Value *loopUnchanged =
+      builder.CreateICmpEQ(loopNewRsp, rspLoop, "rsp.loop.unchanged");
+  storeRegister(builder, zf,
+                builder.CreateZExt(loopUnchanged,
+                                   llvm::Type::getInt8Ty(context), "zf.loop"),
+                "ZF");
+  if (externalSideEffect != nullptr) {
+    builder.CreateCall(externalSideEffect->getFunctionType(),
+                       externalSideEffect, {});
+  }
+  llvm::LoadInst *rspProbe =
+      loadRegister(builder, rsp, "RSP", "rsp.loop.probe");
+  llvm::Value *probeAddress = builder.CreateAdd(
+      rspProbe, llvm::ConstantInt::get(i64, 4088, true), "loop.probe.addr");
+  llvm::Value *probePtr =
+      builder.CreateIntToPtr(probeAddress, ptr, "loop.probe.ptr");
+  llvm::Value *probeValue =
+      builder.CreateLoad(i64, probePtr, "loop.probe.value");
+  llvm::Value *probeOr = builder.CreateOr(
+      probeValue, llvm::ConstantInt::get(i64, 0), "loop.probe.or");
+  builder.CreateStore(probeOr, probePtr);
+  llvm::LoadInst *rspCmp = loadRegister(builder, rsp, "RSP", "rsp.cmp");
+  llvm::LoadInst *targetCmp =
+      loadRegister(builder, targetRegGlobal,
+                   tailPartialWriteRem ? "RAX" : "RDX", "target.cmp");
+  llvm::Value *reachedTarget =
+      builder.CreateICmpEQ(rspCmp, targetCmp, "rsp.eq.target");
+  builder.CreateCondBr(reachedTarget, tail, loop);
+  builder.SetInsertPoint(tail);
+  if (tailPartialWriteRem) {
+    // `and $0xfff, %edx` lifted to
+    // `call void @notdec.partial_write.i64.i32(@RDX, ...)` in TailBB;
+    // @RDX is the remainder register (allowedReg for the TailBB check).
+    auto *i32 = llvm::Type::getInt32Ty(context);
+    llvm::LoadInst *rdxBefore =
+        loadRegister(builder, rdx, "RDX", "rem.rdx.before");
+    llvm::Value *rdxMasked = builder.CreateAnd(
+        builder.CreateTrunc(rdxBefore, i32, "rem.rdx.low32"),
+        llvm::ConstantInt::get(i32, 4095), "rem.rdx.masked");
+    builder.CreateCall(
+        partialWrite,
+        {rdx, rdxMasked, llvm::ConstantInt::get(i64, 0)});
+  }
+  llvm::Value *remRaw = builder.CreateCall(
+      partialRead,
+      {remRegGlobal, llvm::ConstantInt::get(i64, 0)}, "rem.raw");
+  llvm::Value *rem16 = builder.CreateAnd(
+      remRaw, llvm::ConstantInt::get(i16, 4095), "rem.low16");
+  llvm::Value *rem = builder.CreateZExt(rem16, i64, "rem");
+  llvm::LoadInst *rspTail = loadRegister(builder, rsp, "RSP", "rsp.tail");
+  llvm::Value *tailNewRsp =
+      builder.CreateSub(rspTail, rem, "rsp.tail.new");
+  storeRegister(builder, rsp, tailNewRsp, "RSP");
+  llvm::Value *remZero = nullptr;
+  if (narrowTailRemCmp) {
+    // InstCombine-narrowed form: icmp eq i16 %rem16, 0.
+    remZero = builder.CreateICmpEQ(
+        rem16, llvm::ConstantInt::get(i16, 0), "rem.zero.narrow");
+  } else {
+    remZero = builder.CreateICmpEQ(rem, llvm::ConstantInt::get(i64, 0),
+                                   "rem.zero");
+  }
+  builder.CreateCondBr(remZero, done, tailProbe);
+  builder.SetInsertPoint(tailProbe);
+  llvm::LoadInst *rspTailProbe =
+      loadRegister(builder, rsp, "RSP", "rsp.tail.probe");
+  llvm::Value *tailProbeAddress = builder.CreateAdd(
+      rspTailProbe, llvm::ConstantInt::get(i64, 4088, true),
+      "tail.probe.addr");
+  llvm::Value *tailProbePtr =
+      builder.CreateIntToPtr(tailProbeAddress, ptr, "tail.probe.ptr");
+  llvm::Value *tailProbeValue =
+      builder.CreateLoad(i64, tailProbePtr, "tail.probe.value");
+  llvm::Value *tailProbeOr = builder.CreateOr(
+      tailProbeValue, llvm::ConstantInt::get(i64, 0), "tail.probe.or");
+  builder.CreateStore(tailProbeOr, tailProbePtr);
+  builder.CreateBr(done);
+  builder.SetInsertPoint(done);
+  llvm::LoadInst *rspDone = loadRegister(builder, rsp, "RSP", "rsp.done");
+  llvm::Value *plus = builder.CreateAdd(
+      rspDone, llvm::ConstantInt::get(i64, 15, true), "done.plus");
+  storeRegister(builder, rax, plus, "RAX");
+  llvm::Value *buffer = builder.CreateAnd(
+      plus, llvm::ConstantInt::get(i64, -16, true), "done.buffer");
+  storeRegister(builder, rax, buffer, "RAX");
+  llvm::Value *bufferPtr =
+      builder.CreateIntToPtr(buffer, ptr, "done.buffer.ptr");
+  builder.CreateStore(llvm::ConstantInt::get(i64, 7), bufferPtr);
+  builder.CreateBr(exit);
+  builder.SetInsertPoint(exit);
+  if (foldedFramePointerEpilogue) {
+    // Post-phase-0 form of `add (load @RBP), -40`: replaceFramePointerLoads
+    // folds the load to the entry setter value (frameBase), leaving
+    // `store @RSP, add(setterValue, -40)` in the epilogue.
+    llvm::Value *epilogueRsp = builder.CreateAdd(
+        frameBase, llvm::ConstantInt::get(i64, -40, true),
+        "rsp.epilogue.folded");
+    storeRegister(builder, rsp, epilogueRsp, "RSP");
+  } else {
+    llvm::LoadInst *rbpLoad = loadRegister(builder, rbp, "RBP", "rbp.tail");
+    storeRegister(builder, rsp, rbpLoad, "RSP");
+  }
+  builder.CreateRetVoid();
+  return {function, rounded, header, loop, tail, tailProbe, done,
+          remRegGlobal};
+}
+
+bool testStackClashProbeLoopAllocaIsRewritten() {
+  llvm::LLVMContext context;
+  llvm::Module module("stack-clash-probe-loop-alloca", context);
+  attachTestAbi(module);
+  StackClashProbeLoopParts parts =
+      createStackClashProbeLoopFunction(module, "stack_clash_probe_loop",
+                                        false);
+  auto *function = parts.Function;
+  notdec::bin2llvm::runNativeStackFrameRewrite(module);
+  llvm::AllocaInst *dynAlloca = nullptr;
+  bool deadBlockKept = false;
+  bool remStoreKept = false;
+  for (llvm::Instruction &instruction : llvm::instructions(function)) {
+    auto *alloca = llvm::dyn_cast<llvm::AllocaInst>(&instruction);
+    if (alloca != nullptr && alloca->hasName() &&
+        alloca->getName().starts_with("notdec_stack.dyn_alloca")) {
+      dynAlloca = alloca;
+    }
+  }
+  for (llvm::BasicBlock &block : *function) {
+    deadBlockKept |= block.getName() == "loop" || block.getName() == "tail" ||
+                     block.getName() == "tail_probe";
+    if (&block != parts.Header) {
+      continue;
+    }
+    for (llvm::Instruction &instruction : block) {
+      auto *store = llvm::dyn_cast<llvm::StoreInst>(&instruction);
+      auto *andOp = store == nullptr
+                        ? nullptr
+                        : llvm::dyn_cast<llvm::BinaryOperator>(
+                              store->getValueOperand());
+      if (store == nullptr ||
+          store->getPointerOperand()->stripPointerCasts() != parts.RemReg ||
+          andOp == nullptr ||
+          andOp->getOpcode() != llvm::Instruction::And) {
+        continue;
+      }
+      for (int index = 0; index < 2; ++index) {
+        auto *constant =
+            llvm::dyn_cast<llvm::ConstantInt>(andOp->getOperand(index));
+        remStoreKept |= andOp->getOperand(1 - index) == parts.Rounded &&
+                        constant != nullptr &&
+                        constant->getSExtValue() == 4095;
+      }
+    }
+  }
+  auto *headerBranch =
+      llvm::dyn_cast<llvm::BranchInst>(parts.Header->getTerminator());
+  bool headerBranchesToDone =
+      headerBranch != nullptr && headerBranch->isUnconditional() &&
+      headerBranch->getSuccessor(0) == parts.Done;
+  return expect(dynAlloca != nullptr,
+                "probe-loop dyn alloca was not created") &&
+         expect(dynAlloca != nullptr &&
+                    dynAlloca->getAllocatedType()->isIntegerTy(8) &&
+                    dynAlloca->getArraySize() == parts.Rounded,
+                "probe-loop dyn alloca does not use rounded size") &&
+         expect(dynAlloca != nullptr &&
+                    dynAlloca->getAlign() == llvm::Align(16),
+                "probe-loop dyn alloca does not have align 16") &&
+         expect(!deadBlockKept, "probe-loop dead blocks were kept") &&
+         expect(headerBranchesToDone,
+                "probe-loop header does not branch directly to done") &&
+         expect(remStoreKept,
+                "probe-loop rounded remainder store was not inserted") &&
+         verifyOk(module,
+                  "module failed verifier after probe-loop stack-clash test");
+}
+
+bool testStackClashProbeLoopRealO3FormsAreRewritten() {
+  // Real O3/cp FUN_ed10 shapes, all three at once: (1) header compare uses
+  // a second independent load @RSP distinct from the `sub` load, with no
+  // store @RSP between them; (2) tail compare is InstCombine-narrowed to
+  // `icmp eq i16 %rem16, 0`; (3) epilogue is the phase-0-folded
+  // `store @RSP, add(setterValue, -40)`. If any matcher fix regresses, the
+  // probe-loop rewrite bails out and this test fails.
+  llvm::LLVMContext context;
+  llvm::Module module("stack-clash-probe-loop-real-o3", context);
+  attachTestAbi(module);
+  StackClashProbeLoopParts parts = createStackClashProbeLoopFunction(
+      module, "stack_clash_probe_loop_real_o3", false,
+      /*distinctHeaderRspLoads=*/true, /*narrowTailRemCmp=*/true,
+      /*foldedFramePointerEpilogue=*/true);
+  auto *function = parts.Function;
+  notdec::bin2llvm::runNativeStackFrameRewrite(module);
+  llvm::AllocaInst *dynAlloca = nullptr;
+  bool deadBlockKept = false;
+  bool remStoreKept = false;
+  for (llvm::Instruction &instruction : llvm::instructions(function)) {
+    auto *alloca = llvm::dyn_cast<llvm::AllocaInst>(&instruction);
+    if (alloca != nullptr && alloca->hasName() &&
+        alloca->getName().starts_with("notdec_stack.dyn_alloca")) {
+      dynAlloca = alloca;
+    }
+  }
+  for (llvm::BasicBlock &block : *function) {
+    deadBlockKept |= block.getName() == "loop" || block.getName() == "tail" ||
+                     block.getName() == "tail_probe";
+    if (&block != parts.Header) {
+      continue;
+    }
+    for (llvm::Instruction &instruction : block) {
+      auto *store = llvm::dyn_cast<llvm::StoreInst>(&instruction);
+      auto *andOp = store == nullptr
+                        ? nullptr
+                        : llvm::dyn_cast<llvm::BinaryOperator>(
+                              store->getValueOperand());
+      if (store == nullptr ||
+          store->getPointerOperand()->stripPointerCasts() != parts.RemReg ||
+          andOp == nullptr ||
+          andOp->getOpcode() != llvm::Instruction::And) {
+        continue;
+      }
+      for (int index = 0; index < 2; ++index) {
+        auto *constant =
+            llvm::dyn_cast<llvm::ConstantInt>(andOp->getOperand(index));
+        remStoreKept |= andOp->getOperand(1 - index) == parts.Rounded &&
+                        constant != nullptr &&
+                        constant->getSExtValue() == 4095;
+      }
+    }
+  }
+  auto *headerBranch =
+      llvm::dyn_cast<llvm::BranchInst>(parts.Header->getTerminator());
+  bool headerBranchesToDone =
+      headerBranch != nullptr && headerBranch->isUnconditional() &&
+      headerBranch->getSuccessor(0) == parts.Done;
+  return expect(dynAlloca != nullptr,
+                "real-O3 probe-loop dyn alloca was not created") &&
+         expect(dynAlloca != nullptr &&
+                    dynAlloca->getAllocatedType()->isIntegerTy(8) &&
+                    dynAlloca->getArraySize() == parts.Rounded,
+                "real-O3 probe-loop dyn alloca does not use rounded size") &&
+         expect(dynAlloca != nullptr &&
+                    dynAlloca->getAlign() == llvm::Align(16),
+                "real-O3 probe-loop dyn alloca does not have align 16") &&
+         expect(!deadBlockKept, "real-O3 probe-loop dead blocks were kept") &&
+         expect(headerBranchesToDone,
+                "real-O3 probe-loop header does not branch directly to done") &&
+         expect(remStoreKept,
+                "real-O3 probe-loop rounded remainder store was not inserted") &&
+         verifyOk(module,
+                  "module failed verifier after real-O3 probe-loop test");
+}
+
+bool testStackClashProbeLoopTailPartialWriteIsRewritten() {
+  // Real O3/cp `bb_11677` form: TailBB contains
+  // `call void @notdec.partial_write.i64.i32(@RDX, ...)` (from
+  // `and $0xfff, %edx`), where @RDX is the remainder register. The
+  // TailBB side-effect check must allow a partial_write to the allowed
+  // remainder register instead of rejecting it as an impure call.
+  llvm::LLVMContext context;
+  llvm::Module module("stack-clash-probe-loop-tail-partial-write", context);
+  attachTestAbi(module);
+  StackClashProbeLoopParts parts = createStackClashProbeLoopFunction(
+      module, "stack_clash_probe_loop_tail_partial_write", false,
+      /*distinctHeaderRspLoads=*/false, /*narrowTailRemCmp=*/false,
+      /*foldedFramePointerEpilogue=*/false,
+      /*tailPartialWriteRem=*/true);
+  auto *function = parts.Function;
+  notdec::bin2llvm::runNativeStackFrameRewrite(module);
+  llvm::AllocaInst *dynAlloca = nullptr;
+  bool deadBlockKept = false;
+  bool remStoreKept = false;
+  for (llvm::Instruction &instruction : llvm::instructions(function)) {
+    auto *alloca = llvm::dyn_cast<llvm::AllocaInst>(&instruction);
+    if (alloca != nullptr && alloca->hasName() &&
+        alloca->getName().starts_with("notdec_stack.dyn_alloca")) {
+      dynAlloca = alloca;
+    }
+  }
+  for (llvm::BasicBlock &block : *function) {
+    deadBlockKept |= block.getName() == "loop" || block.getName() == "tail" ||
+                     block.getName() == "tail_probe";
+    if (&block != parts.Header) {
+      continue;
+    }
+    for (llvm::Instruction &instruction : block) {
+      auto *store = llvm::dyn_cast<llvm::StoreInst>(&instruction);
+      auto *andOp = store == nullptr
+                        ? nullptr
+                        : llvm::dyn_cast<llvm::BinaryOperator>(
+                              store->getValueOperand());
+      if (store == nullptr ||
+          store->getPointerOperand()->stripPointerCasts() != parts.RemReg ||
+          andOp == nullptr ||
+          andOp->getOpcode() != llvm::Instruction::And) {
+        continue;
+      }
+      for (int index = 0; index < 2; ++index) {
+        auto *constant =
+            llvm::dyn_cast<llvm::ConstantInt>(andOp->getOperand(index));
+        remStoreKept |= andOp->getOperand(1 - index) == parts.Rounded &&
+                        constant != nullptr &&
+                        constant->getSExtValue() == 4095;
+      }
+    }
+  }
+  auto *headerBranch =
+      llvm::dyn_cast<llvm::BranchInst>(parts.Header->getTerminator());
+  bool headerBranchesToDone =
+      headerBranch != nullptr && headerBranch->isUnconditional() &&
+      headerBranch->getSuccessor(0) == parts.Done;
+  return expect(dynAlloca != nullptr,
+                "tail-partial-write probe-loop dyn alloca was not created") &&
+         expect(dynAlloca != nullptr &&
+                    dynAlloca->getAllocatedType()->isIntegerTy(8) &&
+                    dynAlloca->getArraySize() == parts.Rounded,
+                "tail-partial-write dyn alloca does not use rounded size") &&
+         expect(dynAlloca != nullptr &&
+                    dynAlloca->getAlign() == llvm::Align(16),
+                "tail-partial-write dyn alloca does not have align 16") &&
+         expect(!deadBlockKept,
+                "tail-partial-write probe-loop dead blocks were kept") &&
+         expect(headerBranchesToDone,
+                "tail-partial-write header does not branch directly to done") &&
+         expect(remStoreKept,
+                "tail-partial-write rounded remainder store was not inserted") &&
+         verifyOk(module,
+                  "module failed verifier after tail-partial-write test");
+}
+
+bool testStackClashDynamicAllocaGuardsSkip() {
+  bool ok = true;
+  {
+    llvm::LLVMContext context;
+    llvm::Module module("stack-clash-const-no-epilogue", context);
+    attachTestAbi(module);
+    StackClashConstFixture fixture = createStackClashConstAllocaFunction(
+        module, "stack_clash_const_no_epilogue", false);
+    notdec::bin2llvm::runNativeStackFrameRewrite(module);
+    ok &= expect(!hasNamedAlloca(*fixture.Function,
+                                 "notdec_stack.dyn_alloca"),
+                 "constant stack-clash without epilogue was rewritten") &&
+          verifyOk(module,
+                   "module failed verifier after no-epilogue guard test");
+  }
+  {
+    llvm::LLVMContext context;
+    llvm::Module module("stack-clash-loop-external-call", context);
+    attachTestAbi(module);
+    StackClashProbeLoopParts parts = createStackClashProbeLoopFunction(
+        module, "stack_clash_loop_external", true);
+    notdec::bin2llvm::runNativeStackFrameRewrite(module);
+    bool loopKept = false;
+    for (llvm::BasicBlock &block : *parts.Function) {
+      loopKept |= block.getName() == "loop";
+    }
+    ok &= expect(!hasNamedAlloca(*parts.Function,
+                                 "notdec_stack.dyn_alloca"),
+                 "probe loop with external call was rewritten") &&
+          expect(loopKept, "probe loop with external call was removed") &&
+          verifyOk(module,
+                   "module failed verifier after external-call guard test");
+  }
+  return ok;
+}
+
 } // namespace
 
 int main() {
@@ -4893,5 +5623,11 @@ int main() {
   ok &= testLiveCanaryDiffStoreIsZeroedOnSuccess();
   ok &= testSingleUserNonEntryOrphanCanaryStoreIsErased();
   ok &= testSingleUserOrphanCanaryStoreKeptWhenSlotIsRead();
+  ok &= testStackClashConstantAllocaIsRewritten();
+  ok &= testStackClashConstantSharedProbeAddrAddIsRewritten();
+  ok &= testStackClashProbeLoopAllocaIsRewritten();
+  ok &= testStackClashProbeLoopRealO3FormsAreRewritten();
+  ok &= testStackClashProbeLoopTailPartialWriteIsRewritten();
+  ok &= testStackClashDynamicAllocaGuardsSkip();
   return ok ? 0 : 1;
 }

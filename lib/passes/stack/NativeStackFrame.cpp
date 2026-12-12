@@ -931,6 +931,1343 @@ bool isFrameRelativeSentinel(llvm::Instruction &instruction,
   return foundTerminal;
 }
 
+// ===== GCC -fstack-clash-protection 动态 alloca 改写 =====
+//
+// 识别两种编译器生成的栈探测模式并改写为 LLVM alloca，使后续栈帧改写
+// 不再把探测用的 @RSP 读写当成入口栈指针残留：
+//   模式 1：单块常量局部 alloca（sub rsp, C 后 probe 读 + 对齐计算）；
+//   模式 2：4KB stack-probe 循环动态 alloca（Header/Loop/Tail/Done 四块）。
+// 函数级护栏保证 @RBP 是帧基址（entry 设帧基址且有尾声恢复 @RSP），
+// 任一模式匹配不上就原样保留，保守跳过。
+static bool isFlagRegisterGlobal(llvm::GlobalVariable *global) {
+  if (global == nullptr) {
+    return false;
+  }
+  std::string name = registerName(*global);
+  return name == "CF" || name == "OF" || name == "SF" || name == "ZF" ||
+         name == "PF" || name == "AF" || name == "DF";
+}
+
+static bool dynStackConstInt64(llvm::Value *value, int64_t &out) {
+  auto *constant = llvm::dyn_cast_or_null<llvm::ConstantInt>(value);
+  if (constant == nullptr || constant->getBitWidth() > 64) {
+    return false;
+  }
+  out = constant->getSExtValue();
+  return true;
+}
+
+static bool dynStackIsPow2(uint64_t value) {
+  return value != 0 && (value & (value - 1)) == 0;
+}
+
+static llvm::GlobalVariable *dynStackGlobalFromPointer(llvm::Value *pointer) {
+  if (pointer == nullptr) {
+    return nullptr;
+  }
+  return llvm::dyn_cast<llvm::GlobalVariable>(pointer->stripPointerCasts());
+}
+
+static bool dynStackIsLoadFrom(llvm::Value *value,
+                               llvm::GlobalVariable *global) {
+  auto *load = llvm::dyn_cast_or_null<llvm::LoadInst>(value);
+  return load != nullptr && dynStackGlobalFromPointer(
+                                 load->getPointerOperand()) == global;
+}
+
+static bool dynStackStoreTo(llvm::StoreInst *store,
+                            llvm::GlobalVariable *global) {
+  return store != nullptr &&
+         dynStackGlobalFromPointer(store->getPointerOperand()) == global;
+}
+
+static bool dynStackAddLoadConst(llvm::Value *value,
+                                 llvm::GlobalVariable *global,
+                                 int64_t &constantOut,
+  llvm::LoadInst **loadOut = nullptr) {
+  auto *add = llvm::dyn_cast_or_null<llvm::BinaryOperator>(value);
+  if (add == nullptr || add->getOpcode() != llvm::Instruction::Add) {
+    return false;
+  }
+  for (int index = 0; index < 2; ++index) {
+    llvm::Value *loaded = add->getOperand(index);
+    llvm::Value *constant = add->getOperand(1 - index);
+    int64_t parsed = 0;
+    if (dynStackIsLoadFrom(loaded, global) &&
+        dynStackConstInt64(constant, parsed)) {
+      constantOut = parsed;
+      if (loadOut != nullptr) {
+        *loadOut = llvm::cast<llvm::LoadInst>(loaded);
+      }
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool dynStackIsPureIntrinsicCall(llvm::CallBase *call) {
+  llvm::Function *callee = call == nullptr ? nullptr : call->getCalledFunction();
+  if (callee == nullptr) {
+    return false;
+  }
+  llvm::StringRef name = callee->getName();
+  return name.starts_with("llvm.ctpop") ||
+         name.starts_with("llvm.ctlz") || name.starts_with("llvm.cttz") ||
+         name.starts_with("llvm.sadd.with.overflow") ||
+         name.starts_with("llvm.uadd.with.overflow") ||
+         name.starts_with("llvm.ssub.with.overflow") ||
+         name.starts_with("llvm.usub.with.overflow") ||
+         name.starts_with("notdec.partial_read") ||
+         name.starts_with("notdec.unknown.");
+}
+
+static bool dynStackIsProbeWritebackStore(llvm::StoreInst *store) {
+  if (store == nullptr) {
+    return false;
+  }
+  auto *pointer = llvm::dyn_cast<llvm::IntToPtrInst>(
+      store->getPointerOperand()->stripPointerCasts());
+  if (pointer == nullptr) {
+    return false;
+  }
+  llvm::Value *value = store->getValueOperand();
+  auto *load = llvm::dyn_cast<llvm::LoadInst>(value);
+  if (load != nullptr && load->getPointerOperand() == pointer) {
+    return true;
+  }
+  auto *orOp = llvm::dyn_cast<llvm::BinaryOperator>(value);
+  if (orOp == nullptr || orOp->getOpcode() != llvm::Instruction::Or) {
+    return false;
+  }
+  for (int index = 0; index < 2; ++index) {
+    int64_t parsed = 0;
+    auto *candidate = llvm::dyn_cast<llvm::LoadInst>(orOp->getOperand(index));
+    if (candidate != nullptr &&
+        candidate->getPointerOperand() == pointer &&
+        dynStackConstInt64(orOp->getOperand(1 - index), parsed) &&
+        parsed == 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+struct DynStackFlagsContext {
+  llvm::Value *ProbeLoad = nullptr;
+  llvm::Value *ProbeOr = nullptr;
+  llvm::Value *ProbePtr = nullptr;
+  llvm::SmallPtrSet<llvm::Value *, 16> Visiting;
+};
+
+static bool dynStackValueOnlyFlagsOrDead(llvm::Value *value,
+                                         DynStackFlagsContext &context);
+
+static bool dynStackUserOnlyFlagsOrDead(llvm::Value *root, llvm::User *user,
+                                        DynStackFlagsContext &context) {
+  auto *instruction = llvm::dyn_cast_or_null<llvm::Instruction>(user);
+  if (instruction == nullptr) {
+    return false;
+  }
+  if (auto *store = llvm::dyn_cast<llvm::StoreInst>(instruction)) {
+    if (store->getValueOperand() != root) {
+      return false;
+    }
+    if (isFlagRegisterGlobal(
+            dynStackGlobalFromPointer(store->getPointerOperand()))) {
+      return true;
+    }
+    return (root == context.ProbeLoad || root == context.ProbeOr) &&
+           store->getPointerOperand() == context.ProbePtr;
+  }
+  if (llvm::isa<llvm::BinaryOperator>(instruction) ||
+      llvm::isa<llvm::ICmpInst>(instruction) ||
+      llvm::isa<llvm::CastInst>(instruction) ||
+      llvm::isa<llvm::SelectInst>(instruction) ||
+      llvm::isa<llvm::ExtractValueInst>(instruction)) {
+    return dynStackValueOnlyFlagsOrDead(instruction, context);
+  }
+  if (auto *call = llvm::dyn_cast<llvm::CallBase>(instruction)) {
+    return dynStackIsPureIntrinsicCall(call) &&
+           dynStackValueOnlyFlagsOrDead(instruction, context);
+  }
+  return false;
+}
+
+static bool dynStackValueOnlyFlagsOrDead(llvm::Value *value,
+                                         DynStackFlagsContext &context) {
+  if (value == nullptr) {
+    return false;
+  }
+  if (!context.Visiting.insert(value).second) {
+    return false;
+  }
+  bool ok = true;
+  for (llvm::User *user : value->users()) {
+    if (!dynStackUserOnlyFlagsOrDead(value, user, context)) {
+      ok = false;
+      break;
+    }
+  }
+  context.Visiting.erase(value);
+  return ok;
+}
+
+static bool dynStackIsBefore(llvm::Instruction *first,
+                             llvm::Instruction *second) {
+  if (first == nullptr || second == nullptr ||
+      first->getParent() != second->getParent()) {
+    return false;
+  }
+  for (llvm::Instruction &instruction : *first->getParent()) {
+    if (&instruction == first) {
+      return true;
+    }
+    if (&instruction == second) {
+      return false;
+    }
+  }
+  return false;
+}
+
+struct DynStackAlignedInfo {
+  llvm::BinaryOperator *Aligned = nullptr;
+  llvm::BinaryOperator *Plus = nullptr;
+  llvm::LoadInst *RspLoad = nullptr;
+  llvm::LoadInst *IntermediateLoad = nullptr;
+  llvm::StoreInst *IntermediateStore = nullptr;
+  llvm::StoreInst *AlignedStore = nullptr;
+  llvm::GlobalVariable *IntermediateReg = nullptr;
+  uint64_t Alignment = 0;
+};
+
+static bool dynStackParseAligned(llvm::Value *candidate,
+                                 llvm::GlobalVariable *stackPointer,
+                                 DynStackAlignedInfo &info) {
+  auto *aligned = llvm::dyn_cast_or_null<llvm::BinaryOperator>(candidate);
+  if (aligned == nullptr || aligned->getOpcode() != llvm::Instruction::And) {
+    return false;
+  }
+  llvm::Value *maskValue = nullptr;
+  llvm::Value *plusCandidate = nullptr;
+  int64_t mask = 0;
+  for (int index = 0; index < 2; ++index) {
+    int64_t parsed = 0;
+    if (dynStackConstInt64(aligned->getOperand(index), parsed) &&
+        parsed < 0 &&
+        parsed != std::numeric_limits<int64_t>::min()) {
+      mask = parsed;
+      maskValue = aligned->getOperand(index);
+      plusCandidate = aligned->getOperand(1 - index);
+      break;
+    }
+  }
+  if (maskValue == nullptr) {
+    return false;
+  }
+  uint64_t alignment = static_cast<uint64_t>(-mask);
+  if (!dynStackIsPow2(alignment) || alignment < 8) {
+    return false;
+  }
+  llvm::LoadInst *rspLoad = nullptr;
+  auto *plus = llvm::dyn_cast_or_null<llvm::BinaryOperator>(plusCandidate);
+  int64_t plusConstant = 0;
+  if (plus != nullptr && dynStackAddLoadConst(plus, stackPointer, plusConstant,
+                                              &rspLoad) &&
+      plusConstant == static_cast<int64_t>(alignment - 1)) {
+    info.Plus = plus;
+    info.RspLoad = rspLoad;
+  } else if (auto *load =
+                 llvm::dyn_cast_or_null<llvm::LoadInst>(plusCandidate)) {
+    llvm::GlobalVariable *reg =
+        dynStackGlobalFromPointer(load->getPointerOperand());
+    if (reg == nullptr || reg == stackPointer || isFlagRegisterGlobal(reg)) {
+      return false;
+    }
+    llvm::BinaryOperator *foundPlus = nullptr;
+    llvm::LoadInst *foundRspLoad = nullptr;
+    for (llvm::Instruction &instruction : *load->getParent()) {
+      if (&instruction == load) {
+        break;
+      }
+      auto *store = llvm::dyn_cast<llvm::StoreInst>(&instruction);
+      if (!dynStackStoreTo(store, reg)) {
+        continue;
+      }
+      auto *candidatePlus =
+          llvm::dyn_cast<llvm::BinaryOperator>(store->getValueOperand());
+      llvm::LoadInst *candidateLoad = nullptr;
+      int64_t candidateConstant = 0;
+      if (candidatePlus != nullptr &&
+          dynStackAddLoadConst(candidatePlus, stackPointer, candidateConstant,
+                               &candidateLoad) &&
+          candidateConstant == static_cast<int64_t>(alignment - 1)) {
+        foundPlus = candidatePlus;
+        foundRspLoad = candidateLoad;
+      }
+    }
+    if (foundPlus == nullptr) {
+      return false;
+    }
+    info.Plus = foundPlus;
+    info.RspLoad = foundRspLoad;
+    info.IntermediateLoad = load;
+    info.IntermediateReg = reg;
+  } else {
+    return false;
+  }
+  info.Aligned = aligned;
+  info.Alignment = alignment;
+  return true;
+}
+
+static bool dynStackResolveIntermediate(llvm::BasicBlock *block,
+                                        DynStackAlignedInfo &info,
+                                        llvm::GlobalVariable *stackPointer) {
+  llvm::SmallVector<llvm::StoreInst *, 4> plusStores;
+  for (llvm::Instruction &instruction : *block) {
+    if (&instruction == info.Aligned) {
+      break;
+    }
+    auto *store = llvm::dyn_cast<llvm::StoreInst>(&instruction);
+    if (store != nullptr && store->getValueOperand() == info.Plus) {
+      auto *reg = dynStackGlobalFromPointer(store->getPointerOperand());
+      if (reg == nullptr || reg == stackPointer ||
+          isFlagRegisterGlobal(reg)) {
+        return false;
+      }
+      if (info.IntermediateLoad != nullptr && reg != info.IntermediateReg) {
+        continue;
+      }
+      plusStores.push_back(store);
+      info.IntermediateReg = reg;
+    }
+  }
+  if (plusStores.empty()) {
+    return info.IntermediateLoad == nullptr;
+  }
+  if (plusStores.size() != 1) {
+    return false;
+  }
+  llvm::StoreInst *alignedStore = nullptr;
+  bool seenAligned = false;
+  for (llvm::Instruction &instruction : *block) {
+    if (&instruction == info.Aligned) {
+      seenAligned = true;
+      continue;
+    }
+    if (!seenAligned) {
+      continue;
+    }
+    auto *store = llvm::dyn_cast<llvm::StoreInst>(&instruction);
+    if (!dynStackStoreTo(store, info.IntermediateReg) ||
+        store->getValueOperand() != info.Aligned) {
+      continue;
+    }
+    alignedStore = store;
+    break;
+  }
+  if (alignedStore == nullptr) {
+    return false;
+  }
+  info.IntermediateStore = plusStores.front();
+  info.AlignedStore = alignedStore;
+  bool between = false;
+  for (llvm::Instruction &instruction : *block) {
+    if (&instruction == info.IntermediateStore) {
+      between = true;
+      continue;
+    }
+    if (&instruction == alignedStore) {
+      break;
+    }
+    if (!between) {
+      continue;
+    }
+    auto *load = llvm::dyn_cast<llvm::LoadInst>(&instruction);
+    if (load != nullptr && load != info.IntermediateLoad &&
+        dynStackGlobalFromPointer(load->getPointerOperand()) ==
+            info.IntermediateReg) {
+      return false;
+    }
+  }
+  return true;
+}
+
+struct DynStackProbeInfo {
+  llvm::LoadInst *BaseLoad = nullptr;
+  llvm::BinaryOperator *AddrAdd = nullptr;
+  llvm::IntToPtrInst *Ptr = nullptr;
+  llvm::LoadInst *Load = nullptr;
+  llvm::BinaryOperator *Or = nullptr;
+  llvm::StoreInst *Writeback = nullptr;
+};
+
+static void dynStackFindProbes(llvm::BasicBlock *block,
+                               llvm::GlobalVariable *stackPointer,
+                               int64_t size,
+                               llvm::SmallVector<DynStackProbeInfo, 4> &out) {
+  for (llvm::Instruction &instruction : *block) {
+    auto *load = llvm::dyn_cast<llvm::LoadInst>(&instruction);
+    if (load == nullptr || !load->getType()->isIntegerTy(64)) {
+      continue;
+    }
+    auto *pointer = llvm::dyn_cast<llvm::IntToPtrInst>(
+        load->getPointerOperand()->stripPointerCasts());
+    if (pointer == nullptr) {
+      continue;
+    }
+    auto *addrAdd =
+        llvm::dyn_cast<llvm::BinaryOperator>(pointer->getOperand(0));
+    if (addrAdd == nullptr ||
+        addrAdd->getOpcode() != llvm::Instruction::Add) {
+      continue;
+    }
+    llvm::LoadInst *baseLoad = nullptr;
+    int64_t offset = 0;
+    bool matched = false;
+    for (int index = 0; index < 2; ++index) {
+      int64_t parsed = 0;
+      if (dynStackIsLoadFrom(addrAdd->getOperand(index), stackPointer) &&
+          dynStackConstInt64(addrAdd->getOperand(1 - index), parsed) &&
+          parsed == size - 8) {
+        baseLoad = llvm::cast<llvm::LoadInst>(addrAdd->getOperand(index));
+        offset = parsed;
+        matched = offset == size - 8;
+        break;
+      }
+    }
+    if (!matched) {
+      continue;
+    }
+    DynStackProbeInfo probe;
+    probe.BaseLoad = baseLoad;
+    probe.AddrAdd = addrAdd;
+    probe.Ptr = pointer;
+    probe.Load = load;
+    for (llvm::User *user : load->users()) {
+      auto *store = llvm::dyn_cast<llvm::StoreInst>(user);
+      if (store != nullptr && store->getValueOperand() == load &&
+          store->getPointerOperand() == pointer) {
+        probe.Writeback = store;
+        continue;
+      }
+      auto *orOp = llvm::dyn_cast<llvm::BinaryOperator>(user);
+      int64_t parsed = 0;
+      if (orOp != nullptr && orOp->getOpcode() == llvm::Instruction::Or &&
+          ((orOp->getOperand(0) == load &&
+            dynStackConstInt64(orOp->getOperand(1), parsed) &&
+            parsed == 0) ||
+           (orOp->getOperand(1) == load &&
+            dynStackConstInt64(orOp->getOperand(0), parsed) &&
+            parsed == 0))) {
+        probe.Or = orOp;
+        for (llvm::User *orUser : orOp->users()) {
+          auto *writeback = llvm::dyn_cast<llvm::StoreInst>(orUser);
+          if (writeback != nullptr &&
+              writeback->getValueOperand() == orOp &&
+              writeback->getPointerOperand() == pointer) {
+            probe.Writeback = writeback;
+          }
+        }
+      }
+    }
+    out.push_back(probe);
+  }
+}
+
+static bool dynStackValidateProbe(
+    const DynStackProbeInfo &probe,
+    llvm::ArrayRef<llvm::Value *> allowedPtrs) {
+  // Real O3 IR may share one AddrAdd (`add %RSP, 24`) across several
+  // inttoptr/load probes (e.g. `orq $0, 24(%rsp)` expanded for SF/ZF/PF).
+  // Accept any user that is one of the candidate probes' Ptrs; the caller
+  // guarantees every such probe is rewritten together (or the whole
+  // rewrite is skipped via hasUnvalidatedProbe).
+  for (llvm::User *user : probe.AddrAdd->users()) {
+    bool allowed = false;
+    for (llvm::Value *allowedPtr : allowedPtrs) {
+      allowed |= user == allowedPtr;
+    }
+    if (!allowed) {
+      return false;
+    }
+  }
+  for (llvm::User *user : probe.Ptr->users()) {
+    if (user != probe.Load && user != probe.Writeback) {
+      return false;
+    }
+  }
+  DynStackFlagsContext context;
+  context.ProbeLoad = probe.Load;
+  context.ProbeOr = probe.Or;
+  context.ProbePtr = probe.Ptr;
+  return dynStackValueOnlyFlagsOrDead(probe.Load, context);
+}
+
+static bool dynStackRewriteMode1Block(llvm::BasicBlock *block,
+                                      llvm::GlobalVariable *stackPointer) {
+  llvm::SmallVector<llvm::Instruction *, 32> instructions;
+  for (llvm::Instruction &instruction : *block) {
+    instructions.push_back(&instruction);
+  }
+  for (llvm::Instruction *candidateRaw : instructions) {
+    auto *candidateStore = llvm::dyn_cast<llvm::StoreInst>(candidateRaw);
+    if (!dynStackStoreTo(candidateStore, stackPointer)) {
+      continue;
+    }
+    llvm::LoadInst *beforeLoad = nullptr;
+    int64_t negativeSize = 0;
+    if (!dynStackAddLoadConst(candidateStore->getValueOperand(), stackPointer,
+                              negativeSize, &beforeLoad) ||
+        beforeLoad->getParent() != block ||
+        !dynStackIsBefore(beforeLoad, candidateStore)) {
+      continue;
+    }
+    int64_t size = -negativeSize;
+    if (size < 16 || size > 4096 || size % 16 != 0) {
+      continue;
+    }
+    bool hasLaterRspStore = false;
+    for (llvm::Instruction *instruction : instructions) {
+      if (instruction == candidateStore ||
+          !dynStackIsBefore(candidateStore, instruction)) {
+        continue;
+      }
+      if (dynStackStoreTo(llvm::dyn_cast<llvm::StoreInst>(instruction),
+                          stackPointer)) {
+        hasLaterRspStore = true;
+        break;
+      }
+    }
+    if (hasLaterRspStore) {
+      continue;
+    }
+    llvm::Value *newRsp = candidateStore->getValueOperand();
+    for (llvm::Instruction *alignedRaw : instructions) {
+      if (!dynStackIsBefore(candidateStore, alignedRaw)) {
+        continue;
+      }
+      DynStackAlignedInfo info;
+      if (!dynStackParseAligned(alignedRaw, stackPointer, info) ||
+          info.Alignment > static_cast<uint64_t>(size) ||
+          info.RspLoad->getParent() != block ||
+          !dynStackIsBefore(candidateStore, info.RspLoad) ||
+          !dynStackIsBefore(info.RspLoad, info.Plus) ||
+          !dynStackResolveIntermediate(block, info, stackPointer)) {
+        continue;
+      }
+      llvm::SmallVector<DynStackProbeInfo, 4> allProbes;
+      dynStackFindProbes(block, stackPointer, size, allProbes);
+      llvm::SmallVector<DynStackProbeInfo, 4> probes;
+      llvm::SmallVector<llvm::Value *, 4> allowedProbePtrs;
+      for (const DynStackProbeInfo &probe : allProbes) {
+        if (probe.BaseLoad->getParent() == block &&
+            dynStackIsBefore(candidateStore, probe.BaseLoad)) {
+          allowedProbePtrs.push_back(probe.Ptr);
+        }
+      }
+      for (const DynStackProbeInfo &probe : allProbes) {
+        if (probe.BaseLoad->getParent() == block &&
+            dynStackIsBefore(candidateStore, probe.BaseLoad) &&
+            dynStackValidateProbe(probe, allowedProbePtrs)) {
+          probes.push_back(probe);
+        }
+      }
+      bool hasUnvalidatedProbe = false;
+      for (const DynStackProbeInfo &probe : allProbes) {
+        if (probe.BaseLoad->getParent() == block &&
+            dynStackIsBefore(candidateStore, probe.BaseLoad)) {
+          bool kept = false;
+          for (const DynStackProbeInfo &keptProbe : probes) {
+            kept |= keptProbe.Load == probe.Load;
+          }
+          hasUnvalidatedProbe |= !kept;
+        }
+      }
+      if (hasUnvalidatedProbe) {
+        continue;
+      }
+      bool ok = true;
+      {
+        DynStackFlagsContext context;
+        for (llvm::User *user : newRsp->users()) {
+          if (user == candidateStore) {
+            continue;
+          }
+          if (!dynStackUserOnlyFlagsOrDead(newRsp, user, context)) {
+            ok = false;
+            break;
+          }
+        }
+      }
+      if (!ok) {
+        continue;
+      }
+      {
+        DynStackFlagsContext context;
+        for (llvm::User *user : info.Plus->users()) {
+          if (user == info.Aligned || user == info.IntermediateStore) {
+            continue;
+          }
+          if (!dynStackUserOnlyFlagsOrDead(info.Plus, user, context)) {
+            ok = false;
+            break;
+          }
+        }
+      }
+      if (!ok) {
+        continue;
+      }
+      for (llvm::Instruction *instruction : instructions) {
+        if (!dynStackIsBefore(candidateStore, instruction)) {
+          continue;
+        }
+        auto *rspLoad = llvm::dyn_cast<llvm::LoadInst>(instruction);
+        if (rspLoad == nullptr ||
+            dynStackGlobalFromPointer(rspLoad->getPointerOperand()) !=
+                stackPointer) {
+          continue;
+        }
+        DynStackFlagsContext context;
+        for (llvm::User *user : rspLoad->users()) {
+          if (rspLoad == info.RspLoad && user == info.Plus) {
+            continue;
+          }
+          bool isProbeAddr = false;
+          for (const DynStackProbeInfo &probe : probes) {
+            isProbeAddr |= user == probe.AddrAdd;
+          }
+          if (isProbeAddr) {
+            continue;
+          }
+          if (!dynStackUserOnlyFlagsOrDead(rspLoad, user, context)) {
+            ok = false;
+            break;
+          }
+        }
+        if (!ok) {
+          break;
+        }
+      }
+      if (!ok) {
+        continue;
+      }
+      llvm::IRBuilder<> builder(block, info.Aligned->getIterator());
+      auto *dynAlloca = builder.CreateAlloca(
+          llvm::ArrayType::get(llvm::Type::getInt8Ty(block->getContext()),
+                               static_cast<uint64_t>(size)),
+          nullptr, "notdec_stack.dyn_alloca");
+      dynAlloca->setAlignment(llvm::Align(info.Alignment));
+      llvm::Value *dynInt = builder.CreatePtrToInt(
+          dynAlloca, llvm::Type::getInt64Ty(block->getContext()),
+          "notdec_stack.dyn_alloca.int");
+      info.Aligned->replaceAllUsesWith(dynInt);
+      if (info.IntermediateStore != nullptr) {
+        info.IntermediateStore->eraseFromParent();
+      }
+      for (const DynStackProbeInfo &probe : probes) {
+        if (probe.Writeback != nullptr) {
+          probe.Writeback->eraseFromParent();
+        }
+        probe.Load->replaceAllUsesWith(
+            llvm::ConstantInt::get(llvm::Type::getInt64Ty(block->getContext()),
+                                   0));
+      }
+      candidateStore->eraseFromParent();
+      llvm::RecursivelyDeleteTriviallyDeadInstructions(info.Aligned);
+      // Probe Load uses were already replaced with 0 above (and Writebacks
+      // erased), so delete in Load -> Ptr -> AddrAdd order. A shared
+      // AddrAdd is erased only once its last probe Ptr is gone
+      // (use_empty), so later probes never dereference a freed AddrAdd.
+      for (const DynStackProbeInfo &probe : probes) {
+        if (probe.Load->getParent() != nullptr) {
+          probe.Load->eraseFromParent();
+        }
+        if (probe.Ptr->getParent() != nullptr && probe.Ptr->use_empty()) {
+          probe.Ptr->eraseFromParent();
+        }
+        if (probe.AddrAdd->getParent() != nullptr &&
+            probe.AddrAdd->use_empty()) {
+          probe.AddrAdd->eraseFromParent();
+        }
+      }
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool dynStackBlockSetEquals(llvm::BasicBlock *block,
+                                   llvm::SmallPtrSetImpl<llvm::BasicBlock *> &set,
+                                   bool predecessors) {
+  llvm::SmallPtrSet<llvm::BasicBlock *, 8> actual;
+  if (predecessors) {
+    for (llvm::BasicBlock *pred : llvm::predecessors(block)) {
+      actual.insert(pred);
+    }
+  } else {
+    for (llvm::BasicBlock *succ : llvm::successors(block)) {
+      actual.insert(succ);
+    }
+  }
+  return actual == set;
+}
+
+static bool dynStackCondBrEqualTo(llvm::BranchInst *branch,
+                                  llvm::BasicBlock *equalTarget,
+                                  llvm::BasicBlock *otherTarget,
+                                  llvm::ICmpInst **cmpOut = nullptr) {
+  if (branch == nullptr || !branch->isConditional()) {
+    return false;
+  }
+  auto *cmp = llvm::dyn_cast<llvm::ICmpInst>(branch->getCondition());
+  if (cmp == nullptr) {
+    return false;
+  }
+  if (cmpOut != nullptr) {
+    *cmpOut = cmp;
+  }
+  if (cmp->getPredicate() == llvm::ICmpInst::ICMP_EQ) {
+    return branch->getSuccessor(0) == equalTarget &&
+           branch->getSuccessor(1) == otherTarget;
+  }
+  if (cmp->getPredicate() == llvm::ICmpInst::ICMP_NE) {
+    return branch->getSuccessor(0) == otherTarget &&
+           branch->getSuccessor(1) == equalTarget;
+  }
+  return false;
+}
+
+static bool dynStackBlockSideEffectsOk(
+    llvm::BasicBlock *block, llvm::GlobalVariable *stackPointer,
+    llvm::GlobalVariable *allowedReg, bool allowStackPointerStores,
+    bool allowAllowedRegStores) {
+  for (llvm::Instruction &instruction : *block) {
+    if (auto *store = llvm::dyn_cast<llvm::StoreInst>(&instruction)) {
+      llvm::GlobalVariable *global =
+          dynStackGlobalFromPointer(store->getPointerOperand());
+      if (global == stackPointer) {
+        if (!allowStackPointerStores) {
+          return false;
+        }
+        continue;
+      }
+      if (global != nullptr && isFlagRegisterGlobal(global)) {
+        continue;
+      }
+      if (allowedReg != nullptr && global == allowedReg) {
+        if (!allowAllowedRegStores) {
+          return false;
+        }
+        continue;
+      }
+      if (dynStackIsProbeWritebackStore(store)) {
+        continue;
+      }
+      return false;
+    }
+    if (auto *call = llvm::dyn_cast<llvm::CallBase>(&instruction)) {
+      // `and $0xfff, %edx` lifted to a partial_write of a flag register or
+      // of the block's allowed remainder register is an allowed side
+      // effect, mirroring the StoreInst handling above.
+      llvm::Function *callee = call->getCalledFunction();
+      if (callee != nullptr &&
+          callee->getName().starts_with("notdec.partial_write") &&
+          call->arg_size() >= 1) {
+        llvm::GlobalVariable *global =
+            dynStackGlobalFromPointer(call->getArgOperand(0));
+        if ((global != nullptr && isFlagRegisterGlobal(global)) ||
+            (allowAllowedRegStores && allowedReg != nullptr &&
+             global == allowedReg)) {
+          continue;
+        }
+      }
+      if (!dynStackIsPureIntrinsicCall(call)) {
+        return false;
+      }
+      continue;
+    }
+    if (llvm::isa<llvm::AtomicRMWInst>(instruction) ||
+        llvm::isa<llvm::AtomicCmpXchgInst>(instruction) ||
+        llvm::isa<llvm::VAArgInst>(instruction)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+static bool dynStackRewriteProbeLoopOnce(llvm::Function *function,
+                                         llvm::GlobalVariable *stackPointer) {
+  llvm::SmallVector<llvm::BasicBlock *, 16> blocks;
+  for (llvm::BasicBlock &block : *function) {
+    blocks.push_back(&block);
+  }
+  for (llvm::BasicBlock *loopBB : blocks) {
+    llvm::SmallPtrSet<llvm::BasicBlock *, 8> loopPreds;
+    llvm::BasicBlock *headerBB = nullptr;
+    for (llvm::BasicBlock *pred : llvm::predecessors(loopBB)) {
+      loopPreds.insert(pred);
+      if (pred != loopBB) {
+        headerBB = pred;
+      }
+    }
+    if (headerBB == nullptr || loopPreds.size() != 2 ||
+        !loopPreds.count(loopBB)) {
+      continue;
+    }
+    auto *loopBranch =
+        llvm::dyn_cast_or_null<llvm::BranchInst>(loopBB->getTerminator());
+    if (!loopBranch || !loopBranch->isConditional()) {
+      continue;
+    }
+    llvm::BasicBlock *tailBB = nullptr;
+    for (unsigned index = 0; index < loopBranch->getNumSuccessors(); ++index) {
+      if (loopBranch->getSuccessor(index) != loopBB) {
+        tailBB = loopBranch->getSuccessor(index);
+      }
+    }
+    if (tailBB == nullptr ||
+        !dynStackCondBrEqualTo(loopBranch, tailBB, loopBB)) {
+      continue;
+    }
+    {
+      llvm::SmallPtrSet<llvm::BasicBlock *, 8> expectedSuccs;
+      expectedSuccs.insert(tailBB);
+      expectedSuccs.insert(loopBB);
+      if (!dynStackBlockSetEquals(loopBB, expectedSuccs, false)) {
+        continue;
+      }
+    }
+    llvm::ICmpInst *loopCmp =
+        llvm::dyn_cast<llvm::ICmpInst>(loopBranch->getCondition());
+    if (loopCmp == nullptr) {
+      continue;
+    }
+    llvm::GlobalVariable *targetReg = nullptr;
+    bool loopCmpOk = false;
+    for (int index = 0; index < 2; ++index) {
+      llvm::Value *left = loopCmp->getOperand(index);
+      llvm::Value *right = loopCmp->getOperand(1 - index);
+      auto *rightLoad = llvm::dyn_cast<llvm::LoadInst>(right);
+      auto *global = rightLoad == nullptr
+                         ? nullptr
+                         : dynStackGlobalFromPointer(
+                               rightLoad->getPointerOperand());
+      if (dynStackIsLoadFrom(left, stackPointer) &&
+          rightLoad != nullptr && rightLoad->getParent() == loopBB &&
+          global != nullptr && global != stackPointer) {
+        targetReg = global;
+        loopCmpOk = true;
+        break;
+      }
+    }
+    if (!loopCmpOk) {
+      continue;
+    }
+    unsigned rspStoreCount = 0;
+    bool rspStorePatternOk = true;
+    for (llvm::Instruction &instruction : *loopBB) {
+      auto *store = llvm::dyn_cast<llvm::StoreInst>(&instruction);
+      if (!dynStackStoreTo(store, stackPointer)) {
+        continue;
+      }
+      ++rspStoreCount;
+      int64_t parsed = 0;
+      rspStorePatternOk &= dynStackAddLoadConst(store->getValueOperand(),
+                                                stackPointer, parsed) &&
+                           parsed == -4096;
+    }
+    if (rspStoreCount != 1 || !rspStorePatternOk ||
+        !dynStackBlockSideEffectsOk(loopBB, stackPointer, nullptr, true,
+                                    false)) {
+      continue;
+    }
+    auto *headerBranch =
+        llvm::dyn_cast_or_null<llvm::BranchInst>(headerBB->getTerminator());
+    llvm::ICmpInst *headerCmp = nullptr;
+    if (!dynStackCondBrEqualTo(headerBranch, tailBB, loopBB, &headerCmp)) {
+      continue;
+    }
+    llvm::LoadInst *rsp0 = nullptr;
+    llvm::BinaryOperator *target = nullptr;
+    llvm::Value *raw = nullptr;
+    for (int index = 0; index < 2; ++index) {
+      auto *candidateLoad =
+          llvm::dyn_cast<llvm::LoadInst>(headerCmp->getOperand(index));
+      auto *candidateTarget = llvm::dyn_cast<llvm::BinaryOperator>(
+          headerCmp->getOperand(1 - index));
+      if (candidateLoad == nullptr || candidateTarget == nullptr ||
+          candidateTarget->getOpcode() != llvm::Instruction::Sub ||
+          candidateTarget->getParent() != headerBB ||
+          !dynStackIsLoadFrom(candidateLoad, stackPointer) ||
+          candidateLoad->getParent() != headerBB) {
+        continue;
+      }
+      // Real O3 IR may use two distinct loads of @RSP in headerBB: one for
+      // `sub %rsp0, %pages` and another for `icmp eq %rsp1, %target`. Accept
+      // distinct loads in either order as long as no store to @RSP lies
+      // between them.
+      auto *targetLoad = llvm::dyn_cast<llvm::LoadInst>(
+          candidateTarget->getOperand(0));
+      if (targetLoad == nullptr || targetLoad->getParent() != headerBB ||
+          !dynStackIsLoadFrom(targetLoad, stackPointer)) {
+        continue;
+      }
+      if (targetLoad != candidateLoad) {
+        bool seenFirstLoad = false;
+        bool rspStoreBetweenLoads = false;
+        for (llvm::Instruction &instruction : *headerBB) {
+          if (&instruction == candidateLoad ||
+              &instruction == targetLoad) {
+            if (seenFirstLoad) {
+              break;
+            }
+            seenFirstLoad = true;
+            continue;
+          }
+          if (seenFirstLoad &&
+              dynStackStoreTo(
+                  llvm::dyn_cast<llvm::StoreInst>(&instruction),
+                  stackPointer)) {
+            rspStoreBetweenLoads = true;
+            break;
+          }
+        }
+        if (!seenFirstLoad || rspStoreBetweenLoads) {
+          continue;
+        }
+      }
+      auto *candidatePages = llvm::dyn_cast<llvm::BinaryOperator>(
+          candidateTarget->getOperand(1));
+      if (candidatePages == nullptr ||
+          candidatePages->getOpcode() != llvm::Instruction::And ||
+          candidatePages->getParent() != headerBB) {
+        continue;
+      }
+      for (int pagesIndex = 0; pagesIndex < 2; ++pagesIndex) {
+        int64_t parsed = 0;
+        if (dynStackConstInt64(candidatePages->getOperand(pagesIndex),
+                               parsed) &&
+            parsed == -4096) {
+          rsp0 = candidateLoad;
+          target = candidateTarget;
+          raw = candidatePages->getOperand(1 - pagesIndex);
+          break;
+        }
+      }
+      if (rsp0 != nullptr) {
+        break;
+      }
+    }
+    if (rsp0 == nullptr) {
+      continue;
+    }
+    llvm::BinaryOperator *rounded = nullptr;
+    llvm::GlobalVariable *remReg = nullptr;
+    unsigned roundedStoreCount = 0;
+    bool targetStoreOk = false;
+    for (llvm::Instruction &instruction : *headerBB) {
+      auto *store = llvm::dyn_cast<llvm::StoreInst>(&instruction);
+      if (store == nullptr) {
+        continue;
+      }
+      if (dynStackStoreTo(store, targetReg) &&
+          store->getValueOperand() == target) {
+        targetStoreOk = true;
+      }
+      auto *candidateRounded =
+          llvm::dyn_cast<llvm::BinaryOperator>(store->getValueOperand());
+      if (candidateRounded == nullptr ||
+          candidateRounded->getOpcode() != llvm::Instruction::And ||
+          candidateRounded->getParent() != headerBB) {
+        continue;
+      }
+      for (int index = 0; index < 2; ++index) {
+        int64_t parsed = 0;
+        if (candidateRounded->getOperand(index) == raw &&
+            dynStackConstInt64(candidateRounded->getOperand(1 - index),
+                               parsed) &&
+            parsed == -16) {
+          auto *global =
+              dynStackGlobalFromPointer(store->getPointerOperand());
+          if (global != nullptr && global != stackPointer) {
+            rounded = candidateRounded;
+            remReg = global;
+            ++roundedStoreCount;
+          }
+          break;
+        }
+      }
+    }
+    if (!targetStoreOk || roundedStoreCount != 1) {
+      continue;
+    }
+    {
+      llvm::SmallPtrSet<llvm::BasicBlock *, 8> expectedPreds;
+      expectedPreds.insert(headerBB);
+      expectedPreds.insert(loopBB);
+      if (!dynStackBlockSetEquals(tailBB, expectedPreds, true)) {
+        continue;
+      }
+    }
+    llvm::Value *rem = nullptr;
+    bool tailRspStoreOk = false;
+    for (llvm::Instruction &instruction : *tailBB) {
+      auto *store = llvm::dyn_cast<llvm::StoreInst>(&instruction);
+      if (!dynStackStoreTo(store, stackPointer)) {
+        continue;
+      }
+      auto *sub = llvm::dyn_cast<llvm::BinaryOperator>(
+          store->getValueOperand());
+      if (sub == nullptr || sub->getOpcode() != llvm::Instruction::Sub ||
+          sub->getParent() != tailBB ||
+          !dynStackIsLoadFrom(sub->getOperand(0), stackPointer)) {
+        continue;
+      }
+      rem = sub->getOperand(1);
+      tailRspStoreOk = true;
+    }
+    if (!tailRspStoreOk || rem == nullptr ||
+        !dynStackBlockSideEffectsOk(tailBB, stackPointer, remReg, true,
+                                    true)) {
+      continue;
+    }
+    llvm::BinaryOperator *remAnd =
+        llvm::dyn_cast<llvm::BinaryOperator>(rem);
+    bool remOk = false;
+    if (remAnd != nullptr &&
+        remAnd->getOpcode() == llvm::Instruction::And &&
+        remAnd->getParent() == tailBB) {
+      for (int index = 0; index < 2; ++index) {
+        int64_t parsed = 0;
+        if (dynStackIsLoadFrom(remAnd->getOperand(index), remReg) &&
+            dynStackConstInt64(remAnd->getOperand(1 - index), parsed) &&
+            parsed == 4095 && remAnd->getType()->isIntegerTy(64)) {
+          remOk = true;
+          break;
+        }
+      }
+    }
+    if (!remOk) {
+      auto *zext = llvm::dyn_cast<llvm::CastInst>(rem);
+      auto *and16 = zext == nullptr
+                        ? nullptr
+                        : llvm::dyn_cast<llvm::BinaryOperator>(
+                              zext->getOperand(0));
+      if (zext != nullptr && zext->getOpcode() == llvm::Instruction::ZExt &&
+          zext->getParent() == tailBB && and16 != nullptr &&
+          and16->getOpcode() == llvm::Instruction::And &&
+          and16->getType()->isIntegerTy(16)) {
+        for (int index = 0; index < 2; ++index) {
+          int64_t parsed = 0;
+          auto *call = llvm::dyn_cast<llvm::CallBase>(
+              and16->getOperand(index));
+          llvm::Function *callee =
+              call == nullptr ? nullptr : call->getCalledFunction();
+          if (call != nullptr && callee != nullptr &&
+              callee->getName().starts_with("notdec.partial_read") &&
+              call->arg_size() == 2 &&
+              dynStackGlobalFromPointer(call->getArgOperand(0)) == remReg &&
+              dynStackConstInt64(call->getArgOperand(1), parsed) &&
+              parsed == 0 &&
+              dynStackConstInt64(and16->getOperand(1 - index), parsed) &&
+              parsed == 4095) {
+            remOk = true;
+            break;
+          }
+        }
+      }
+    }
+    if (!remOk) {
+      continue;
+    }
+    // InstCombine may narrow `icmp eq (zext i16 %rem16 to i64), 0` to
+    // `icmp eq i16 %rem16, 0`; remember the narrowed operand when present.
+    // dynStackConstInt64 accepts ConstantInt of any width up to 64, so the
+    // i16 constant 0 needs no special handling.
+    auto *remZext = llvm::dyn_cast<llvm::CastInst>(rem);
+    llvm::Value *remNarrow = nullptr;
+    if (remZext != nullptr &&
+        remZext->getOpcode() == llvm::Instruction::ZExt) {
+      remNarrow = remZext->getOperand(0);
+    }
+    auto *tailBranch =
+        llvm::dyn_cast_or_null<llvm::BranchInst>(tailBB->getTerminator());
+    llvm::BasicBlock *doneBB = nullptr;
+    llvm::BasicBlock *tailProbeBB = nullptr;
+    if (tailBranch != nullptr && tailBranch->isUnconditional()) {
+      doneBB = tailBranch->getSuccessor(0);
+    } else {
+      llvm::ICmpInst *tailCmp = nullptr;
+      for (unsigned index = 0;
+           index < (tailBranch == nullptr ? 0
+                                           : tailBranch->getNumSuccessors());
+           ++index) {
+        llvm::BasicBlock *candidateDone = tailBranch->getSuccessor(index);
+        llvm::BasicBlock *candidateProbe =
+            tailBranch->getSuccessor(1 - index);
+        if (dynStackCondBrEqualTo(tailBranch, candidateDone, candidateProbe,
+                                  &tailCmp)) {
+          int64_t parsed = 0;
+          bool operandsOk =
+              (tailCmp->getOperand(0) == rem &&
+               dynStackConstInt64(tailCmp->getOperand(1), parsed) &&
+               parsed == 0) ||
+              (tailCmp->getOperand(1) == rem &&
+               dynStackConstInt64(tailCmp->getOperand(0), parsed) &&
+               parsed == 0) ||
+              (remNarrow != nullptr &&
+               tailCmp->getOperand(0) == remNarrow &&
+               dynStackConstInt64(tailCmp->getOperand(1), parsed) &&
+               parsed == 0) ||
+              (remNarrow != nullptr &&
+               tailCmp->getOperand(1) == remNarrow &&
+               dynStackConstInt64(tailCmp->getOperand(0), parsed) &&
+               parsed == 0);
+          if (operandsOk) {
+            doneBB = candidateDone;
+            tailProbeBB = candidateProbe;
+          }
+          break;
+        }
+      }
+    }
+    if (doneBB == nullptr) {
+      continue;
+    }
+    if (tailProbeBB != nullptr) {
+      llvm::SmallPtrSet<llvm::BasicBlock *, 8> expectedPreds;
+      expectedPreds.insert(tailBB);
+      llvm::SmallPtrSet<llvm::BasicBlock *, 8> expectedSuccs;
+      expectedSuccs.insert(doneBB);
+      if (!dynStackBlockSetEquals(tailProbeBB, expectedPreds, true) ||
+          !dynStackBlockSetEquals(tailProbeBB, expectedSuccs, false) ||
+          !dynStackBlockSideEffectsOk(tailProbeBB, stackPointer, nullptr,
+                                      false, false)) {
+        continue;
+      }
+    }
+    {
+      llvm::SmallPtrSet<llvm::BasicBlock *, 8> expectedPreds;
+      expectedPreds.insert(tailBB);
+      if (tailProbeBB != nullptr) {
+        expectedPreds.insert(tailProbeBB);
+      }
+      if (!dynStackBlockSetEquals(doneBB, expectedPreds, true)) {
+        continue;
+      }
+    }
+    bool doneHasPhi = false;
+    for (llvm::Instruction &instruction : *doneBB) {
+      doneHasPhi |= llvm::isa<llvm::PHINode>(instruction);
+    }
+    if (doneHasPhi) {
+      continue;
+    }
+    llvm::LoadInst *firstRspLoad = nullptr;
+    for (llvm::Instruction &instruction : *doneBB) {
+      auto *load = llvm::dyn_cast<llvm::LoadInst>(&instruction);
+      if (load != nullptr && dynStackIsLoadFrom(load, stackPointer)) {
+        firstRspLoad = load;
+        break;
+      }
+    }
+    DynStackAlignedInfo bufInfo;
+    bool bufOk = false;
+    if (firstRspLoad != nullptr) {
+      for (llvm::Instruction &instruction : *doneBB) {
+        DynStackAlignedInfo candidate;
+        if (!dynStackParseAligned(&instruction, stackPointer, candidate) ||
+            candidate.RspLoad != firstRspLoad ||
+            !dynStackResolveIntermediate(doneBB, candidate, stackPointer)) {
+          continue;
+        }
+        bufInfo = candidate;
+        bufOk = true;
+        break;
+      }
+    }
+    if (!bufOk) {
+      continue;
+    }
+    llvm::SmallPtrSet<llvm::BasicBlock *, 8> deadBlocks;
+    deadBlocks.insert(loopBB);
+    deadBlocks.insert(tailBB);
+    if (tailProbeBB != nullptr) {
+      deadBlocks.insert(tailProbeBB);
+    }
+    bool deadValueEscapes = false;
+    for (llvm::BasicBlock *dead : deadBlocks) {
+      for (llvm::Instruction &instruction : *dead) {
+        for (llvm::User *user : instruction.users()) {
+          auto *userInst = llvm::dyn_cast<llvm::Instruction>(user);
+          if (userInst == nullptr ||
+              !deadBlocks.count(userInst->getParent())) {
+            deadValueEscapes = true;
+            break;
+          }
+        }
+        if (deadValueEscapes) {
+          break;
+        }
+      }
+      if (deadValueEscapes) {
+        break;
+      }
+    }
+    if (deadValueEscapes) {
+      continue;
+    }
+    llvm::IRBuilder<> headerBuilder(headerBB,
+                                    headerBranch->getIterator());
+    auto *dynAlloca = headerBuilder.CreateAlloca(
+        llvm::Type::getInt8Ty(function->getContext()), rounded,
+        "notdec_stack.dyn_alloca");
+    dynAlloca->setAlignment(llvm::Align(bufInfo.Alignment));
+    llvm::Value *dynInt = headerBuilder.CreatePtrToInt(
+        dynAlloca, llvm::Type::getInt64Ty(function->getContext()),
+        "notdec_stack.dyn_alloca.int");
+    llvm::Value *remStoreValue = headerBuilder.CreateAnd(
+        rounded,
+        llvm::ConstantInt::get(
+            llvm::Type::getInt64Ty(function->getContext()), 4095));
+    llvm::Type *remType = remReg->getValueType();
+    if (!remType->isIntegerTy(64)) {
+      if (remType->isIntegerTy() &&
+          remType->getIntegerBitWidth() < 64) {
+        remStoreValue = headerBuilder.CreateTrunc(
+            remStoreValue, remType, "notdec_stack.dyn_alloca.rem");
+      } else if (remType->isIntegerTy()) {
+        remStoreValue = headerBuilder.CreateZExt(
+            remStoreValue, remType, "notdec_stack.dyn_alloca.rem");
+      } else {
+        continue;
+      }
+    }
+    headerBuilder.CreateStore(remStoreValue, remReg);
+    headerBranch->eraseFromParent();
+    headerBuilder.SetInsertPoint(headerBB);
+    headerBuilder.CreateBr(doneBB);
+    bufInfo.Aligned->replaceAllUsesWith(dynInt);
+    if (bufInfo.IntermediateStore != nullptr) {
+      bufInfo.IntermediateStore->eraseFromParent();
+    }
+    llvm::RecursivelyDeleteTriviallyDeadInstructions(bufInfo.Aligned);
+    llvm::SmallVector<llvm::BasicBlock *, 4> deadOrder;
+    if (tailProbeBB != nullptr) {
+      deadOrder.push_back(tailProbeBB);
+    }
+    deadOrder.push_back(tailBB);
+    deadOrder.push_back(loopBB);
+    for (llvm::BasicBlock *dead : deadOrder) {
+      llvm::SmallVector<llvm::Instruction *, 16> deadInstructions;
+      for (llvm::Instruction &instruction : *dead) {
+        deadInstructions.push_back(&instruction);
+      }
+      for (auto iterator = deadInstructions.rbegin();
+           iterator != deadInstructions.rend(); ++iterator) {
+        (*iterator)->eraseFromParent();
+      }
+      dead->eraseFromParent();
+    }
+    return true;
+  }
+  return false;
+}
+
+static bool rewriteDynamicStackAllocas(
+    llvm::Function &function, llvm::GlobalVariable *stackPointer,
+    llvm::StringRef stackRegisterName) {
+  if (stackRegisterName != "RSP" || stackPointer == nullptr ||
+      function.getParent() == nullptr) {
+    return false;
+  }
+  llvm::Module *module = function.getParent();
+  llvm::GlobalVariable *framePointer = findFramePointerGlobal(*module, "RBP");
+  if (framePointer == nullptr) {
+    return false;
+  }
+  llvm::BasicBlock &entry = function.getEntryBlock();
+  llvm::Value *setterValue = nullptr;
+  bool entryOk = false;
+  for (llvm::Instruction &instruction : entry) {
+    auto *store = llvm::dyn_cast<llvm::StoreInst>(&instruction);
+    if (!dynStackStoreTo(store, framePointer)) {
+      continue;
+    }
+    llvm::Value *value = store->getValueOperand();
+    int64_t parsed = 0;
+    if (dynStackIsLoadFrom(value, stackPointer) ||
+        dynStackAddLoadConst(value, stackPointer, parsed)) {
+      setterValue = value;
+      entryOk = true;
+      break;
+    }
+  }
+  if (!entryOk) {
+    return false;
+  }
+  // Phase 0 (replaceFramePointerLoads) folds an epilogue
+  // `add (load @RBP), -40` into `add setterValue, -40`; accept that folded
+  // form as the tail restore too.
+  auto isAddSetterValueConst = [](llvm::Value *candidate,
+                                  llvm::Value *setter,
+                                  int64_t &constantOut) {
+    auto *add = llvm::dyn_cast_or_null<llvm::BinaryOperator>(candidate);
+    if (add == nullptr || add->getOpcode() != llvm::Instruction::Add) {
+      return false;
+    }
+    for (int index = 0; index < 2; ++index) {
+      int64_t parsed = 0;
+      if (add->getOperand(index) == setter &&
+          dynStackConstInt64(add->getOperand(1 - index), parsed)) {
+        constantOut = parsed;
+        return true;
+      }
+    }
+    return false;
+  };
+  bool tailOk = false;
+  for (llvm::BasicBlock &block : function) {
+    for (llvm::Instruction &instruction : block) {
+      auto *store = llvm::dyn_cast<llvm::StoreInst>(&instruction);
+      if (!dynStackStoreTo(store, stackPointer)) {
+        continue;
+      }
+      llvm::Value *value = store->getValueOperand();
+      int64_t parsed = 0;
+      if (dynStackIsLoadFrom(value, framePointer) ||
+          dynStackAddLoadConst(value, framePointer, parsed) ||
+          (&block != &entry && value == setterValue) ||
+          (&block != &entry &&
+           isAddSetterValueConst(value, setterValue, parsed))) {
+        tailOk = true;
+        break;
+      }
+    }
+    if (tailOk) {
+      break;
+    }
+  }
+  if (!tailOk) {
+    return false;
+  }
+  bool changed = false;
+  for (unsigned iteration = 0;
+       iteration < 16 && dynStackRewriteProbeLoopOnce(&function, stackPointer);
+       ++iteration) {
+    changed = true;
+  }
+  llvm::SmallVector<llvm::BasicBlock *, 16> blocks;
+  for (llvm::BasicBlock &block : function) {
+    blocks.push_back(&block);
+  }
+  for (llvm::BasicBlock *block : blocks) {
+    changed |= dynStackRewriteMode1Block(block, stackPointer);
+  }
+  return changed;
+}
+
 bool rewriteFunctionStackAccesses(llvm::Function &function,
                                   llvm::StringRef stackRegisterName,
                                   NativeStackFrameRewriteSummary &summary) {
@@ -950,6 +2287,8 @@ bool rewriteFunctionStackAccesses(llvm::Function &function,
   if (stackPointer == nullptr) {
     return false;
   }
+  bool changed =
+      rewriteDynamicStackAllocas(function, stackPointer, stackRegisterName);
   NativeStackAddressAnalysis addresses(function, stackPointer,
                                        stackRegisterName);
   const llvm::DataLayout &layout = module->getDataLayout();
@@ -1429,6 +2768,10 @@ bool rewriteFunctionStackAccesses(llvm::Function &function,
   }
 
   if (rewrittenTotal == 0) {
+    if (changed) {
+      summary.AccessesRewritten += 1;
+      return true;
+    }
     return false;
   }
   summary.AccessesRewritten += rewrittenTotal;

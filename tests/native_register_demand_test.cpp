@@ -4910,6 +4910,151 @@ bool testEscapedFrameArithmeticDerivedEscapeDegradesOrigin() {
   return ok;
 }
 
+// ptrtoint 锚点共现判据的公共构造：entry 块有指向
+// notdec_stack.native + 8 的 ptrtoint（经 entry 内常量 add 派生），实际
+// 外部逃逸调用只在 escapeBB；R14 保存只在 saveBB（store entryR14 到
+// 同一偏移 8 并 load 恢复到 R14.exit）。
+// layout 0（正例）：entry 按条件分流到两块，两块直接返回、互不可达；
+// layout 1（负例 1）：saveBB 无条件跳 escapeBB，store 可达逃逸调用；
+// layout 2（负例 2）：escapeBB 无条件跳 saveBB，逃逸调用可达 store。
+bool runPtrToIntBranchR14Case(const char *moduleName,
+                              const char *functionName, int layout,
+                              uint64_t expectedObserved,
+                              const char *observedMessage) {
+  llvm::LLVMContext context;
+  llvm::Module module(moduleName, context);
+  module.setDataLayout("e-p:64:64");
+  attachR14TestAbi(module);
+  llvm::Type *i1 = llvm::Type::getInt1Ty(context);
+  llvm::Type *i8 = llvm::Type::getInt8Ty(context);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::GlobalVariable *r14 = createRegisterGlobal(module, "R14");
+  (void)createRegisterGlobal(module, "RSP");
+
+  llvm::FunctionCallee keep = module.getOrInsertFunction(
+      "notdec.register.native_frame.keep",
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context),
+                              {llvm::PointerType::get(context, 0)}, false));
+  llvm::FunctionCallee escapeSink = module.getOrInsertFunction(
+      "ptrtoint_branch_escape_sink",
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {i64}, false));
+  auto *functionType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {i1}, false);
+  llvm::Function *function = llvm::Function::Create(
+      functionType, llvm::GlobalValue::InternalLinkage, functionName, module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::BasicBlock *escapeBB =
+      llvm::BasicBlock::Create(context, "branch_escape", function);
+  llvm::BasicBlock *saveBB =
+      llvm::BasicBlock::Create(context, "branch_save", function);
+
+  llvm::Value *entryR14 = nullptr;
+  llvm::Value *slot = nullptr;
+  llvm::Value *escapedAddr = nullptr;
+  {
+    llvm::IRBuilder<> builder(entry);
+    entryR14 = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, r14,
+        i64, 64, 0, nullptr, "R14.entry");
+    llvm::AllocaInst *frame =
+        builder.CreateAlloca(llvm::ArrayType::get(i8, 32), nullptr,
+                             "notdec_stack.native");
+    builder.CreateCall(keep, {frame});
+    slot = builder.CreateInBoundsGEP(i8, frame, {builder.getInt64(8)},
+                                     "frame.saved_r14");
+    llvm::Value *frameInt =
+        builder.CreatePtrToInt(slot, i64, "frame.int.slot");
+    // 常量 add 在 entry 内：须穿透它才能找到分支内的实际调用。
+    escapedAddr =
+        builder.CreateAdd(frameInt, builder.getInt64(8), "frame.int.escape");
+    if (layout == 0) {
+      builder.CreateCondBr(function->getArg(0), escapeBB, saveBB);
+    } else if (layout == 1) {
+      builder.CreateBr(saveBB);
+    } else {
+      builder.CreateBr(escapeBB);
+    }
+  }
+
+  {
+    llvm::IRBuilder<> builder(escapeBB);
+    builder.CreateCall(escapeSink, {escapedAddr});
+    if (layout == 2) {
+      builder.CreateBr(saveBB);
+    } else {
+      builder.CreateRetVoid();
+    }
+  }
+
+  {
+    llvm::IRBuilder<> builder(saveBB);
+    builder.CreateStore(entryR14, slot);
+    llvm::Value *restored =
+        builder.CreateLoad(i64, slot, "r14.restored");
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, r14,
+        i64, 64, 0, restored, "R14.exit");
+    if (layout == 1) {
+      builder.CreateBr(escapeBB);
+    } else {
+      builder.CreateRetVoid();
+    }
+  }
+
+  overrideRegisterSummaryMasks(*function, "R14", llvm::APInt(64, 0),
+                               llvm::APInt::getAllOnes(64),
+                               llvm::APInt(64, 0));
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  const auto *facts = functionFacts(summary, functionName);
+  bool ok = expect(facts != nullptr, "ptrtoint branch R14 function facts missing");
+  const notdec::bin2llvm::NativeRegisterDemandRegisterFacts *r14Facts =
+      facts != nullptr ? registerFacts(*facts, "R14") : nullptr;
+  ok &= expect(r14Facts != nullptr, "ptrtoint branch R14 register facts missing");
+  ok &= expect(r14Facts != nullptr &&
+                   maskEquals(r14Facts->EntryObserved, 64, expectedObserved),
+               observedMessage);
+  if (expectedObserved == 0) {
+    ok &= expect(r14Facts != nullptr &&
+                     maskEquals(r14Facts->EntryDemanded, 64, 0),
+                 "mutually exclusive ptrtoint escape demanded the R14 entry");
+  }
+  return ok && verifyOk(module,
+                        "module failed verifier after ptrtoint branch R14 test");
+}
+
+// 正例：ptrtoint 的外部逃逸只在与 R14 保存互斥的分支，保存可证保留
+// 并跳过，R14 不进入 EntryObserved / EntryDemanded。
+bool testPtrToIntMutuallyExclusiveBranchDoesNotEscapeR14Save() {
+  return runPtrToIntBranchR14Case(
+      "demand-ptrtoint-branch-mutex", "ptrtoint_branch_mutex_r14",
+      /*layout=*/0, /*expectedObserved=*/0,
+      "mutually exclusive ptrtoint escape observed the preserved R14 save");
+}
+
+// 负例 1：逃逸调用从 R14 保存 store 可达，不得跳过，R14 进入
+// EntryObserved。
+bool testPtrToIntEscapeReachableAfterR14SaveKeepsEntryObserved() {
+  return runPtrToIntBranchR14Case(
+      "demand-ptrtoint-branch-after-save", "ptrtoint_branch_after_r14",
+      /*layout=*/1, /*expectedObserved=*/~0ULL,
+      "ptrtoint escape after the R14 save lost its EntryObserved bits");
+}
+
+// 负例 2：R14 保存 store 从逃逸调用可达，不得跳过，R14 进入
+// EntryObserved。
+bool testPtrToIntEscapeReachingR14SaveKeepsEntryObserved() {
+  return runPtrToIntBranchR14Case(
+      "demand-ptrtoint-branch-before-save", "ptrtoint_branch_before_r14",
+      /*layout=*/2, /*expectedObserved=*/~0ULL,
+      "ptrtoint escape reaching the R14 save lost its EntryObserved bits");
+}
+
 } // namespace
 
 int main() {
@@ -4983,5 +5128,8 @@ int main() {
   ok &= testEscapedFrameSafeLowBeforeSameBlockVarArgCallKeepsDemand();
   ok &= testEscapedFrameDynamicOffsetEscapeDisablesSafeLowBound();
   ok &= testEscapedFrameArithmeticDerivedEscapeDegradesOrigin();
+  ok &= testPtrToIntMutuallyExclusiveBranchDoesNotEscapeR14Save();
+  ok &= testPtrToIntEscapeReachableAfterR14SaveKeepsEntryObserved();
+  ok &= testPtrToIntEscapeReachingR14SaveKeepsEntryObserved();
   return ok ? 0 : 1;
 }
