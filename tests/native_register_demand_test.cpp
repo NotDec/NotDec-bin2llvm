@@ -4967,7 +4967,7 @@ bool runPtrToIntBranchR14Case(const char *moduleName,
         builder.CreatePtrToInt(slot, i64, "frame.int.slot");
     // 常量 add 在 entry 内：须穿透它才能找到分支内的实际调用。
     escapedAddr =
-        builder.CreateAdd(frameInt, builder.getInt64(8), "frame.int.escape");
+        builder.CreateAdd(frameInt, builder.getInt64(4), "frame.int.escape");
     if (layout == 0) {
       builder.CreateCondBr(function->getArg(0), escapeBB, saveBB);
     } else if (layout == 1) {
