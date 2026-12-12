@@ -72,7 +72,117 @@ def _decode(value):
         return value.decode("utf-8", "replace")
     return str(value) if value is not None else ""
 
-def parse_elf_debug(debug_elf_path):
+def _elf_cstr(data, off):
+    if off < 0 or off >= len(data):
+        return ""
+    end = data.find(b"\x00", off)
+    if end < 0:
+        end = len(data)
+    return data[off:end].decode("utf-8", "replace")
+
+def parse_plt_got_funcs(elf_path):
+    """Map ``.plt.got`` stub address -> external symbol name.
+
+    Each stub is ``ff 25 <disp32>`` (``jmp *disp(%rip)``); the GOT slot
+    address is ``entry_addr + 6 + disp32``.  Looking that slot up in
+    ``.rela.dyn``/``.rela.plt`` and then in ``.dynsym`` yields the
+    external name (e.g. ``0x2448 -> malloc`` in the O0 ``wc`` binary,
+    whose stub lives in ``.plt.got`` rather than ``.plt``).
+    Only ELF64 little-endian inputs are supported (the lab binaries
+    are x86-64); anything else yields an empty map.
+    """
+    result = {}
+    if not elf_path or not os.path.isfile(elf_path):
+        return result
+    try:
+        with open(elf_path, "rb") as fh:
+            elf = ELFFile(fh)
+            if getattr(elf, "little_endian", True) is False:
+                return result
+            pltgot = elf.get_section_by_name(".plt.got")
+            dynsym = elf.get_section_by_name(".dynsym")
+            if pltgot is None or dynsym is None:
+                return result
+            plt_base = pltgot.header.sh_addr
+            plt_data = pltgot.data()
+            try:
+                strsec = elf.get_section(dynsym.header.sh_link)
+                strdata = strsec.data() if strsec is not None else b""
+            except Exception:
+                return result
+            dyn_entsize = dynsym.header.sh_entsize or 24
+            dyn_data = dynsym.data()
+            dyn_count = len(dyn_data) // dyn_entsize if dyn_entsize else 0
+            dyn_names = []
+            for i in range(dyn_count):
+                off = i * dyn_entsize
+                st_name = int.from_bytes(dyn_data[off:off + 4], "little")
+                dyn_names.append(_elf_cstr(strdata, st_name).split("@")[0])
+            rel_by_offset = {}
+            for sec_name in (".rela.dyn", ".rela.plt"):
+                sec = elf.get_section_by_name(sec_name)
+                if sec is None:
+                    continue
+                try:
+                    rdata = sec.data()
+                except Exception:
+                    continue
+                rentsize = sec.header.sh_entsize or 24
+                if not rentsize:
+                    continue
+                for i in range(len(rdata) // rentsize):
+                    off = i * rentsize
+                    if off + 16 > len(rdata):
+                        break
+                    r_offset = int.from_bytes(rdata[off:off + 8], "little")
+                    r_info = int.from_bytes(rdata[off + 8:off + 16], "little")
+                    sym_idx = r_info >> 32
+                    if sym_idx < len(dyn_names) and dyn_names[sym_idx]:
+                        rel_by_offset.setdefault(r_offset, dyn_names[sym_idx])
+            for off in range(0, len(plt_data) - 5):
+                if plt_data[off] == 0xFF and plt_data[off + 1] == 0x25:
+                    disp = int.from_bytes(
+                        plt_data[off + 2:off + 6], "little", signed=True)
+                    entry_addr = plt_base + off
+                    got_addr = entry_addr + 6 + disp
+                    name = rel_by_offset.get(got_addr)
+                    if name:
+                        result[entry_addr] = name
+    except Exception:
+        return {}
+    return result
+
+def _plt_got_candidate_paths(debug_path, stripped_explicit=None):
+    """ELF files to try for ``.plt.got`` payloads, best first.
+
+    An explicit stripped ELF wins.  Otherwise fall back to the bench
+    layout (``debug-info/.../<prog>.debug`` next to
+    ``binaries/.../<prog>``), the debug sibling without the ``.debug``
+    suffix, and finally the debug ELF itself (works when the caller
+    passes a non-keep-debug binary whose payloads are intact).
+    """
+    cands = []
+
+    def _add(p):
+        if p and p not in cands:
+            cands.append(p)
+
+    _add(stripped_explicit)
+    if debug_path:
+        p = os.path.abspath(debug_path)
+        parts = p.split(os.sep)
+        base = parts[-1][:-len(".debug")] if parts[-1].endswith(".debug") else parts[-1]
+        if "debug-info" in parts:
+            parts2 = list(parts)
+            parts2[parts2.index("debug-info")] = "binaries"
+            parts2[-1] = base
+            _add(os.sep.join(parts2))
+        if parts[-1].endswith(".debug"):
+            _add(os.path.join(os.path.dirname(p), base))
+        _add(p)
+    return [c for c in cands if os.path.isfile(c)]
+
+def parse_elf_debug(debug_elf_path, stripped_elf_path=None):
     """Parse bin.debug: sections, symtab (funcs/objects) and DWARF subs.
 
     ``debug_elf_path`` is the .debug ELF file (a directory containing
@@ -84,6 +194,9 @@ def parse_elf_debug(debug_elf_path):
       objects: [ {name, addr, size, bind, section} ]            (defined OBJECT)
       dwarf_by_addr: addr -> {name, linkage_name, cu_file, cu_comp_dir,
                               cu_file_resolved, size}
+      plt_got_funcs: addr -> external name for ``.plt.got`` stubs
+                     (parsed from ``stripped_elf_path`` when given,
+                     else from a heuristic sibling, else the debug ELF)
     """
     path = (os.path.join(debug_elf_path, "bin.debug")
             if os.path.isdir(debug_elf_path) else debug_elf_path)
@@ -179,6 +292,11 @@ def parse_elf_debug(debug_elf_path):
             # DWARF is an enrichment (CU/tu mapping); symtab alone still
             # yields a usable alignment with gt_bc_path = null.
             pass
+    plt_got_funcs = {}
+    for cand in _plt_got_candidate_paths(path, stripped_elf_path):
+        plt_got_funcs = parse_plt_got_funcs(cand)
+        if plt_got_funcs:
+            break
     objects.sort(key=lambda o: o["addr"])
     return {
         "sections": sections,
@@ -186,6 +304,7 @@ def parse_elf_debug(debug_elf_path):
         "funcs_by_name": funcs_by_name,
         "objects": objects,
         "dwarf_by_addr": dwarf_by_addr,
+        "plt_got_funcs": plt_got_funcs,
     }
 
 def build_tu_index(manifest, manifest_path=None):
@@ -297,7 +416,8 @@ def _primary_func_entry(entries, dwarf_entry=None):
 
 
 def align_inputs(lifted_path, debug_elf_path, gt_manifest_path=None,
-                 gt_bc_path=None, llvm_dis=None, manifest=None):
+                 gt_bc_path=None, llvm_dis=None, manifest=None,
+                 stripped_elf_path=None):
     """Align lifted defines to GT functions.
 
     Exactly one of ``gt_manifest_path`` / ``gt_bc_path`` must select a
@@ -323,7 +443,8 @@ def align_inputs(lifted_path, debug_elf_path, gt_manifest_path=None,
         single_bc = os.path.abspath(gt_bc_path)
     else:
         tu_index = build_tu_index(manifest, manifest_path=gt_manifest_path)
-    elf_info = parse_elf_debug(debug_elf_path)
+    elf_info = parse_elf_debug(debug_elf_path,
+                               stripped_elf_path=stripped_elf_path)
     with open(lifted_path) as fh:
         lifted_text = fh.read()
     lifted_defines = parse_lifted_defines(lifted_text)
@@ -355,6 +476,28 @@ def align_inputs(lifted_path, debug_elf_path, gt_manifest_path=None,
             "has_symtab": primary is not None,
             "has_dwarf": dwarf_entry is not None,
             "symtab_names": [e["name"] for e in elf_info["funcs_by_addr"].get(addr, [])],
+        }
+    # ``.plt.got`` stubs (e.g. malloc/free reached through the GOT) have
+    # no symtab/DWARF entry in the keep-debug ELF; register them by
+    # their external name so ``FUN_<plt_got_addr>`` callees resolve.
+    # They are external thunks, never GT defines, so they are excluded
+    # from the missing/non-GT accounting below.
+    plt_got_funcs = elf_info.get("plt_got_funcs", {}) or {}
+    for addr in sorted(plt_got_funcs):
+        if addr in addr_map:
+            continue
+        addr_map[addr] = {
+            "addr": addr,
+            "name": plt_got_funcs[addr],
+            "linkage_name": "",
+            "size": 0,
+            "bind": "STB_GLOBAL",
+            "cu_file": "",
+            "gt_bc_path": None,
+            "has_symtab": False,
+            "has_dwarf": False,
+            "symtab_names": [],
+            "plt_got": True,
         }
 
     def gt_define_for(entry):
@@ -479,6 +622,8 @@ def align_inputs(lifted_path, debug_elf_path, gt_manifest_path=None,
     non_gt = []
     for addr in sorted(addr_map):
         e = addr_map[addr]
+        if e.get("plt_got"):
+            continue
         if addr in matched_addrs or addr in crt_addrs:
             continue
         gt_name = gt_define_for(e)
@@ -532,9 +677,12 @@ def align_inputs(lifted_path, debug_elf_path, gt_manifest_path=None,
         "extra_in_lifted": extra,
         "crt_skipped": crt_skipped,
         "non_gt_symtab_funcs": non_gt,
+        "plt_got_funcs": {f"0x{a:x}": n for a, n in sorted(plt_got_funcs.items())},
         "inputs": {
             "lifted": os.path.abspath(lifted_path),
             "debug_elf": os.path.abspath(debug_elf_path),
+            "stripped_elf": (os.path.abspath(stripped_elf_path)
+                             if stripped_elf_path else None),
             "gt_manifest": os.path.abspath(gt_manifest_path) if gt_manifest_path else None,
             "gt_bc": os.path.abspath(gt_bc_path) if gt_bc_path else None,
         },
@@ -546,6 +694,9 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description="Align GT functions to lifted defines")
     ap.add_argument("--lifted", required=True)
     ap.add_argument("--debug-elf", required=True)
+    ap.add_argument("--stripped-elf", default=None,
+                    help="stripped ELF carrying .plt.got/.dynsym payloads "
+                         "(default: heuristic sibling of --debug-elf)")
     group = ap.add_mutually_exclusive_group(required=True)
     group.add_argument("--gt-manifest")
     group.add_argument("--gt-bc")
@@ -556,7 +707,7 @@ def main(argv=None):
     result = align_inputs(
         args.lifted, args.debug_elf,
         gt_manifest_path=args.gt_manifest, gt_bc_path=args.gt_bc,
-        llvm_dis=args.llvm_dis)
+        llvm_dis=args.llvm_dis, stripped_elf_path=args.stripped_elf)
     with open(args.out, "w") as fh:
         json.dump(result, fh, indent=2)
         fh.write("\n")

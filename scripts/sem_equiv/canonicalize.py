@@ -414,6 +414,53 @@ def verify_ir_text(text, tag):
         except OSError:
             pass
 
+def _literal_for_type(t):
+    """A constant literal of type ``t`` (for dropped void-call results)."""
+    if t == "ptr":
+        return "null"
+    if int_bits(t) is not None:
+        return "0"
+    if t in ("float", "double"):
+        return "0.0"
+    return "zeroinitializer"
+
+def _noreturn_attr_groups(text):
+    """Attribute-group numbers whose definition contains ``noreturn``."""
+    groups = set()
+    for m in re.finditer(r"attributes\s+#(\d+)\s*=\s*\{([^}]*)\}", text or ""):
+        if re.search(r"\bnoreturn\b", m.group(2)):
+            groups.add(m.group(1))
+    return groups
+
+_BC_NORETURN_CACHE = {}
+
+def _bc_noreturn_defines(bc_path):
+    """Function names defined ``noreturn`` in a GT bitcode file.
+
+    Parses the disassembled define lines plus their attribute groups
+    (cached per bitcode path).
+    """
+    if not bc_path:
+        return set()
+    if bc_path in _BC_NORETURN_CACHE:
+        return _BC_NORETURN_CACHE[bc_path]
+    result = set()
+    try:
+        out = subprocess.check_output(
+            [LLVM_DIS, bc_path, "-o", "-"], text=True, timeout=300)
+    except Exception:
+        _BC_NORETURN_CACHE[bc_path] = result
+        return result
+    groups = _noreturn_attr_groups(out)
+    if groups:
+        for line in out.splitlines():
+            if line.startswith("define "):
+                sig = parse_sig_line(line)
+                if sig and (set(re.findall(r"#(\d+)\b", line)) & groups):
+                    result.add(sig["name"])
+    _BC_NORETURN_CACHE[bc_path] = result
+    return result
+
 def decode_llvm_string(s):
     """Decode the inside of an LLVM c\"...\" literal to bytes."""
     out = bytearray()
@@ -492,7 +539,8 @@ class CaseData:
         else:
             self.manifest = None
         self.build_dir = self.manifest.get("build_dir", "") if self.manifest else ""
-        self.elf = align_mod.parse_elf_debug(debug_elf_path)
+        self.elf = align_mod.parse_elf_debug(
+            debug_elf_path, stripped_elf_path=stripped_elf_path)
         # Section contents come from the stripped ELF (bin.debug from
         # objcopy --only-keep-debug has no section payloads).
         self.section_data = {}  # name -> (addr, bytes)
@@ -540,6 +588,12 @@ class CaseData:
                 self.func_name_by_addr[addr] = entries[0]["name"]
         for addr, dw in self.elf["dwarf_by_addr"].items():
             self.func_name_by_addr.setdefault(addr, dw["name"])
+        # ``.plt.got`` stubs have no symtab/DWARF entry; their external
+        # name (from the stripped ELF's relocations) is authoritative
+        # for renaming ``@FUN_<plt_got_addr>`` callees (e.g. malloc).
+        self.plt_got_funcs = dict(self.elf.get("plt_got_funcs", {}) or {})
+        for addr, name in self.plt_got_funcs.items():
+            self.func_name_by_addr[addr] = name
         self.objects = [
             o
             for o in self.elf["objects"]
@@ -596,6 +650,7 @@ class CanonContext:
             "aligned_external_callees": [],
             "aligned_internal_callees": [],
             "unadapted_callees": [],
+            "dropped_void_call_results": 0,
         }
         self.needed_globals = {}  # name -> def line (insertion ordered)
         self.needed_decls = {}  # decl_name -> decl line
@@ -604,7 +659,11 @@ class CanonContext:
         self.gt_declares = {}  # name -> sig
         self.gt_define_line = ""
         self.gt_types = []  # %struct lines from gt.ll
+        self.gt_ll_text = gt_ll_text
+        self.dropped_call_results = {}  # SSA token -> original ret type
+        self._bc_nr_checked = set()
         self._parse_gt_ll(gt_ll_text)
+        self._gt_noreturn = self._detect_gt_noreturn(gt_ll_text)
         # synthetic rodata registry: base_addr -> (name, length)
         self.synthetics = {}
         # func decl requests deferred (name -> None): filled after plans
@@ -638,6 +697,84 @@ class CanonContext:
                 sig = parse_sig_line(line)
                 if sig:
                     self.gt_declares[sig["name"]] = sig
+
+    @staticmethod
+    def _detect_gt_noreturn(text):
+        """Callees that are ``noreturn`` in the extracted GT module.
+
+        Three sources: an attribute group containing ``noreturn``
+        referenced by a declare/define/call line, a literal
+        ``noreturn`` function attribute on such a line, and a GT call
+        immediately followed by ``unreachable``.
+        """
+        names = set()
+        groups = _noreturn_attr_groups(text)
+        lines = text.splitlines()
+        for i, line in enumerate(lines):
+            s = line.strip()
+            is_decl = s.startswith(("declare ", "define "))
+            is_call = re.search(r"\b(call|invoke)\b", s) is not None
+            if not (is_decl or is_call):
+                continue
+            m = re.search(r'@("(?:[^"]+)"|[A-Za-z0-9_.$-]+)\s*\(', line)
+            if not m:
+                continue
+            callee = m.group(1).strip('"')
+            if groups and (set(re.findall(r"#(\d+)\b", line)) & groups):
+                names.add(callee)
+                continue
+            if re.search(r"\)\s+[^\n]*\bnoreturn\b", line):
+                names.add(callee)
+                continue
+            if is_call:
+                for nxt in lines[i + 1:]:
+                    ns = nxt.strip()
+                    if not ns:
+                        continue
+                    if ns.startswith("unreachable"):
+                        names.add(callee)
+                    break
+        return names
+
+    def is_noreturn_name(self, name):
+        """True when GT marks ``name`` noreturn (declare, call site or
+        the definition in its own ``.gt.bc``)."""
+        if not name:
+            return False
+        if name in self._gt_noreturn:
+            return True
+        if name not in self._bc_nr_checked:
+            self._bc_nr_checked.add(name)
+            try:
+                bc = self.bc_for_gt_name(name)
+            except Exception:
+                bc = None
+            if bc and name in _bc_noreturn_defines(bc):
+                self._gt_noreturn.add(name)
+                return True
+        return False
+
+    def noreturn_callees_in_pair(self):
+        """Sorted GT-noreturn callee names called by this GT function."""
+        candidates = set(self._gt_noreturn)
+        in_gt = False
+        for line in self.gt_ll_text.splitlines():
+            if line.startswith("define "):
+                sig = parse_sig_line(line)
+                in_gt = bool(sig and sig["name"] == self.gt_name)
+                continue
+            if in_gt and line.strip() == "}":
+                break
+            if in_gt and re.search(r"\b(call|invoke)\b", line):
+                for m in re.finditer(r'@("(?:[^"]+)"|[A-Za-z0-9_.$-]+)\s*\(', line):
+                    candidates.add(m.group(1).strip('"'))
+        return sorted(n for n in candidates if self.is_noreturn_name(n))
+
+    def _replace_dropped_results(self, line):
+        for tok, typ in self.dropped_call_results.items():
+            lit = _literal_for_type(typ)
+            line = re.sub(re.escape(tok) + r"(?![A-Za-z0-9_.$-])", lit, line)
+        return line
 
     # --- name helpers -----------------------------------------------------
     def fun_to_gt(self, lifted_name):
@@ -917,7 +1054,8 @@ class CanonContext:
         self.extra_func_decls[decl_name] = True
         gt_sig = self.gt_sig_for_name(decl_name)
         if gt_sig and sig_is_simple_for_callee(gt_sig, None) or (gt_sig and not is_aggregate_type(gt_sig["ret"]) and all(not is_aggregate_type(p["type"]) for p in gt_sig["params"])):
-            self.needed_decls[decl_name] = self._decl_line(decl_name, gt_sig)
+            self.needed_decls[decl_name] = self._decl_line(
+                decl_name, gt_sig, noreturn=self.is_noreturn_name(decl_name))
         elif decl_name in self.cd.lifted_defines:
             lsig = self.cd.lifted_defines[decl_name]["sig"] if decl_name in self.cd.lifted_defines else None
             # lifted define under FUN name: find sig by gt mapping
@@ -932,20 +1070,25 @@ class CanonContext:
             if lsig is None and decl_name in self.cd.lifted_declares:
                 lsig = self.cd.lifted_declares[decl_name]["sig"]
             if lsig is not None:
-                self.needed_decls[decl_name] = self._decl_line(decl_name, lsig)
+                self.needed_decls[decl_name] = self._decl_line(
+                    decl_name, lsig,
+                    noreturn=self.is_noreturn_name(decl_name))
             elif gt_sig:
-                self.needed_decls[decl_name] = self._decl_line(decl_name, gt_sig)
+                self.needed_decls[decl_name] = self._decl_line(
+                    decl_name, gt_sig,
+                    noreturn=self.is_noreturn_name(decl_name))
             else:
                 self.needed_decls[decl_name] = f"declare ptr @{decl_name}()"
 
-    def _decl_line(self, decl_name, sig):
+    def _decl_line(self, decl_name, sig, noreturn=False):
         cc = ""
         if sig.get("cc") in ("fastcc", "tailcc", "coldcc"):
             cc = sig["cc"] + " "
         params = ", ".join(sig["param_types"])
         if sig["vararg"]:
             params = (params + ", ...") if params else "..."
-        return f"declare {cc}{sig['ret']} @{decl_name}({params})"
+        suffix = " noreturn" if noreturn else ""
+        return f"declare {cc}{sig['ret']} @{decl_name}({params}){suffix}"
 
     def build_plans(self, body_lines):
         targets = []
@@ -987,6 +1130,7 @@ class CanonContext:
                 "param_types": sig["param_types"] if sig else [],
                 "vararg": sig["vararg"] if sig else False,
                 "cc": None,
+                "noreturn": False,
                 "unadapted_reason": "intrinsic_or_userop_kept",
             }
         lifted_sig = None
@@ -1003,17 +1147,43 @@ class CanonContext:
             elif decl_name in self.gt_declares:
                 gt_sig = self.gt_declares[decl_name]
             if gt_sig is not None and lifted_sig is not None:
-                ret_mismatch_void = (gt_sig["ret"] == "void") != (lifted_sig["ret"] == "void")
-                lifted_vararg = lifted_sig["vararg"]
-                ok = sig_is_simple_for_callee(gt_sig, lifted_sig) and not ret_mismatch_void
-                if gt_sig["vararg"] and not lifted_vararg:
+                # Align to the GT signature whenever it is simple, even
+                # when the lifted side is a pure ``(...)`` vararg stub
+                # (``i64 @FUN_7010(...)`` for GT ``void @xalloc_die()``,
+                # ``i64 @FUN_2428(...)`` for GT ``ptr @malloc(i64)``)
+                # or when only the return void-ness differs (the lifted
+                # result is then dropped in ``transform_call_line``).
+                # ``sig_is_simple_for_callee`` already rejects aggregate
+                # params/returns and float mismatches.  The one unsafe
+                # shape kept out is a fixed (non-vararg) lifted
+                # declaration aligned to a vararg GT signature: its
+                # calls can never supply the GT vararg tail.
+                ok = sig_is_simple_for_callee(gt_sig, lifted_sig)
+                if gt_sig["vararg"] and not lifted_sig["vararg"] and lifted_sig["param_types"]:
                     ok = False
-                # declared-only FUN with weird vararg in lifted (e.g. FUN_56f0
-                # is `i64 (...)`): keep lifted when GT is non-vararg and the
-                # lifted declare is pure vararg with no fixed params.
-                if lifted_vararg and not lifted_sig["param_types"] and not gt_sig["vararg"]:
-                    ok = False
+                if ok and gt_sig["ret"] == "void" and lifted_sig["ret"] != "void" \
+                        and not self.is_noreturn_name(decl_name):
+                    # Dropping the lifted result is only sound when it
+                    # is dead (``@error`` in ``xalloc_die``) or the
+                    # callee never returns (handled above).  A live
+                    # result of a returning void callee keeps the
+                    # lifted signature.
+                    res_re = re.compile(
+                        r"^\s*(%\"[^\"]+\"|%[^\s=]+)\s*=\s*(?:tail\s+|musttail\s+|notail\s+)?(?:call|invoke)\b[^@%]*@"
+                        + re.escape(target) + r"(?![A-Za-z0-9_.$-])\s*\(")
+                    dropped = []
+                    for bl in body_lines:
+                        rm = res_re.search(bl)
+                        if rm:
+                            dropped.append(rm.group(1))
+                    for tok in dropped:
+                        pat = re.compile(re.escape(tok) + r"(?![A-Za-z0-9_.$-])")
+                        uses = sum(len(pat.findall(bl)) for bl in body_lines)
+                        if uses > 1:  # definition plus a real use
+                            ok = False
+                            break
                 if ok:
+                    nr = self.is_noreturn_name(decl_name)
                     return {
                         "decl_name": decl_name,
                         # Self-recursion: the GT wrapper defined in this
@@ -1021,13 +1191,14 @@ class CanonContext:
                         # would be an invalid redefinition.
                         "decl_line": None
                         if decl_name == self.gt_name
-                        else self._decl_line(decl_name, gt_sig),
+                        else self._decl_line(decl_name, gt_sig, noreturn=nr),
                         "aligned": True,
                         "internal": internal,
                         "ret": gt_sig["ret"],
                         "param_types": list(gt_sig["param_types"]),
                         "vararg": gt_sig["vararg"],
                         "cc": gt_sig.get("cc"),
+                        "noreturn": nr,
                         "gt_sig": gt_sig,
                         "lifted_sig": lifted_sig,
                         "unadapted_reason": "",
@@ -1046,32 +1217,42 @@ class CanonContext:
                     "param_types": list(lifted_sig["param_types"]),
                     "vararg": lifted_sig["vararg"],
                     "cc": lifted_sig.get("cc"),
+                    "noreturn": False,
                     "unadapted_reason": "self_call_to_lifted_body",
                 }
+            nr = self.is_noreturn_name(decl_name)
+            if target in self.cd.lifted_declares and decl_name == target and not target.startswith("FUN_"):
+                kept_decl = self.cd.lifted_declares[target]["line"]
+            else:
+                kept_decl = self._decl_line(decl_name, lifted_sig, noreturn=nr)
+            if nr and "noreturn" not in kept_decl:
+                kept_decl = kept_decl.rstrip() + " noreturn"
             return {
                 "decl_name": decl_name,
-                "decl_line": self._decl_line(decl_name, lifted_sig)
-                if not (target in self.cd.lifted_declares and decl_name == target and not target.startswith("FUN_"))
-                else self.cd.lifted_declares[target]["line"],
+                "decl_line": kept_decl,
                 "aligned": False,
                 "internal": internal,
                 "ret": lifted_sig["ret"],
                 "param_types": list(lifted_sig["param_types"]),
                 "vararg": lifted_sig["vararg"],
                 "cc": lifted_sig.get("cc"),
+                "noreturn": nr,
                 "unadapted_reason": "kept_lifted_signature" if self.level == "A" else f"level_{self.level}_kept_lifted",
             }
         # no lifted sig known: construct from GT or call site (rare)
         if gt_sig is not None:
             return {
                 "decl_name": decl_name,
-                "decl_line": self._decl_line(decl_name, gt_sig),
+                "decl_line": self._decl_line(
+                    decl_name, gt_sig,
+                    noreturn=self.is_noreturn_name(decl_name)),
                 "aligned": self.level == "A",
                 "internal": internal,
                 "ret": gt_sig["ret"],
                 "param_types": list(gt_sig["param_types"]),
                 "vararg": gt_sig["vararg"],
                 "cc": gt_sig.get("cc"),
+                "noreturn": self.is_noreturn_name(decl_name),
                 "unadapted_reason": "no_lifted_sig",
             }
         return {
@@ -1083,6 +1264,7 @@ class CanonContext:
             "param_types": [],
             "vararg": False,
             "cc": None,
+            "noreturn": self.is_noreturn_name(decl_name),
             "unadapted_reason": "unknown_callee",
         }
 
@@ -1313,7 +1495,17 @@ class CanonContext:
         if callee_orig != plan["decl_name"]:
             self.stats["callee_renames"] += 1
         # result handling
-        if result_name and new_ret == orig_ret:
+        if new_ret == "void":
+            # GT-aligned void callee: the lifted result (if any) is a
+            # dead register artefact (e.g. the i64 result of calling
+            # ``i64 (...) @xalloc_die``).  Drop the assignment and let
+            # ``build`` replace later uses of the SSA with a zero/null
+            # literal; for a noreturn callee those uses are on the
+            # unreachable continuation anyway.
+            out.append(f"{indent}{call_core}")
+            if result_name:
+                self.dropped_call_results[result_name] = orig_ret
+        elif result_name and new_ret == orig_ret:
             out.append(f"{indent}{result_name} = {call_core}")
         elif result_name:
             fresh_res = self.fresh("canon.res")
@@ -1324,7 +1516,13 @@ class CanonContext:
             else:
                 out.append(f"{indent}{result_name} = {rhs}")
         else:
-            out.append(f"{indent}{call_core}")
+            if new_ret == "void":
+                out.append(f"{indent}{call_core}")
+            else:
+                # A bare non-void call would consume an implicit
+                # unnamed slot and break later %0-style numbering.
+                fresh_res = self.fresh("canon.res")
+                out.append(f"{indent}{fresh_res} = {call_core}")
         return out
 
     def _transform_arg(self, raw_arg, des_type, _prior_insertions, signext=False):
@@ -1436,9 +1634,14 @@ class CanonContext:
     # --- whole-function build ----------------------------------------------
     def build(self, lifted_sig, body_lines, gt_sig):
         self.build_plans(body_lines)
+        self.dropped_call_results = {}
         addr_int_ssas = self.compute_addr_int_ssas(body_lines)
         out_body = []
         for line in body_lines:
+            # SSA values dropped by void-alignment of an earlier call
+            # (see transform_call_line) become zero/null literals here.
+            if self.dropped_call_results:
+                line = self._replace_dropped_results(line)
             # drop native_frame.keep (also handled inside call transform)
             if "@notdec.register.native_frame.keep" in line and re.search(r"\bcall\b", line):
                 self.stats["dropped_native_frame_keep"] += 1
@@ -1447,6 +1650,12 @@ class CanonContext:
                 out_body.extend(self.transform_call_line(line, addr_int_ssas))
             else:
                 out_body.append(self.generic_line(line, addr_int_ssas))
+        # Dropped-result uses may textually precede the call (phi in a
+        # successor block printed before the call block); replace in
+        # the finished body as a post-pass as well.
+        if self.dropped_call_results:
+            out_body = [self._replace_dropped_results(l) for l in out_body]
+        self.stats["dropped_void_call_results"] = len(self.dropped_call_results)
         # _lifted header
         lifted_params = []
         for p in lifted_sig["params"]:
@@ -3213,7 +3422,14 @@ def _zero_arg_text(gtype):
     return f"{gtype} zeroinitializer"
 
 def apply_fix1(li_text, gt_text):
-    """Align lifted ``call void @ext`` sites to GT declarations."""
+    """Align lifted callee sites to GT declarations.
+
+    Handles both return-void directions (lifted ``void`` vs GT value
+    via a discard SSA, and lifted value vs GT ``void`` by dropping the
+    result assignment and zero-replacing its uses) and, for vararg
+    callees, adapts lifted tail arguments to the GT call-site tail
+    types when they are unanimous per ordinal position.
+    """
     stats = collections.Counter()
     gt_declares, _gt_defines = header_map(gt_text)
     li_declares, _li_defines = header_map(li_text)
@@ -3231,12 +3447,44 @@ def apply_fix1(li_text, gt_text):
         lh = li_declares.get(callee)
         if gh is None or lh is None:
             continue
-        if lh["ret"] != "void" or gh["ret"] == "void":
+        # GT vararg tail types by ordinal position (unanimous only).
+        gt_tail_types = {}
+        if gh["vararg"]:
+            tail_seen = {}
+            gt_lines_cached = gt_text.splitlines()
+            for _gi, gsite in find_call_sites(gt_lines_cached):
+                if gsite["name"] != callee:
+                    continue
+                for oi, atext in enumerate(gsite["args"][len(gh["params"]):]):
+                    tt, _tv = parse_typed_operand(atext)
+                    if tt:
+                        tail_seen.setdefault(oi, set()).add(tt)
+            gt_tail_types = {oi: next(iter(s)) for oi, s in tail_seen.items()
+                             if len(s) == 1}
+        ret_void_flip = (gh["ret"] == "void") != (lh["ret"] == "void")
+        tail_mismatch = False
+        if gh["vararg"]:
+            nf0 = len(gh["params"])
+            for _idx, site in by_callee[callee]:
+                for oi, atext in enumerate(site["args"][nf0:]):
+                    tt = gt_tail_types.get(oi)
+                    lt, _lv = parse_typed_operand(atext)
+                    if tt and lt and lt != tt:
+                        tail_mismatch = True
+        if not ret_void_flip and not tail_mismatch:
+            continue
+        if gh["ret"] != lh["ret"] and not ret_void_flip:
+            continue
+        if is_aggregate_type(gh["ret"]) or any(
+                is_aggregate_type(t) for (t, _n) in gh["params"]):
+            continue
+        if gh["vararg"] and not lh["vararg"] and lh["params"] and not ret_void_flip:
             continue
         gt_types = [t for (t, _n) in gh["params"]]
         # build adapted replacements for every call site first; abort
         # the whole callee if any site is unsafe.
         replacements = []  # (line_idx, [new lines])
+        dropped_results = []  # (SSA token, lifted ret type)
         safe = True
         for idx, site in by_callee[callee]:
             inserts = []
@@ -3266,7 +3514,25 @@ def apply_fix1(li_text, gt_text):
                 if not safe:
                     break
                 adapted.extend(pad)
-                adapted.extend(tail)
+                for oi, atext in enumerate(tail):
+                    tt = gt_tail_types.get(oi)
+                    if tt:
+                        lt, lv = parse_typed_operand(atext)
+                        if lt is None:
+                            safe = False
+                            break
+                        if lt != tt:
+                            na = _adapt_arg(lt, lv, tt, inserts,
+                                            site["indent"], ctr)
+                            if na is None:
+                                safe = False
+                                break
+                            adapted.append(na)
+                            stats["fix1_vararg_tail_adapted"] += 1
+                            continue
+                    adapted.append(atext)
+                if not safe:
+                    break
                 stats["fix1_vararg_tail_kept"] += len(tail)
             else:
                 for k, gtype in enumerate(gt_types):
@@ -3292,7 +3558,19 @@ def apply_fix1(li_text, gt_text):
             ctr[0] += 1
             discard = f"%_v2bign{ctr[0]}"
             cc = (gh["cc"] + " ") if gh.get("cc") else ""
-            if gh["vararg"]:
+            if gh["ret"] == "void":
+                # Bare void call; the lifted result (if any) is dropped
+                # and its later uses are zero-replaced below.
+                if gh["vararg"]:
+                    fntype = f"{gh['ret']} ({', '.join(gt_types + ['...'])})"
+                else:
+                    fntype = gh["ret"]
+                new_line = (f"{site['indent']}{site['tail']}{site['kw']} "
+                            f"{cc}{fntype} {site['callee_token']}({', '.join(adapted)})"
+                            f"{site['suffix']}")
+                if site["result"]:
+                    dropped_results.append((site["result"], lh["ret"]))
+            elif gh["vararg"]:
                 fntype = f"{gh['ret']} ({', '.join(gt_types + ['...'])})"
                 new_line = (f"{site['indent']}{discard} = {site['tail']}{site['kw']} "
                             f"{cc}{fntype} {site['callee_token']}({', '.join(adapted)})"
@@ -3315,6 +3593,11 @@ def apply_fix1(li_text, gt_text):
         # apply replacements from bottom to top so indices stay valid
         for idx, new_lines in sorted(replacements, key=lambda r: -r[0]):
             lines[idx:idx + 1] = new_lines
+        for tok, typ in dropped_results:
+            lit = _literal_for_type(typ)
+            pat = re.compile(re.escape(tok) + r"(?![A-Za-z0-9_.$-])")
+            lines = [pat.sub(lit, l) for l in lines]
+            stats["fix1_void_results_dropped"] += 1
         stats["fix1_callees"] += 1
         stats[f"fix1_callee_{callee}"] = len(replacements)
     return "\n".join(lines) + "\n", dict(stats)
@@ -4164,6 +4447,446 @@ def _write_text(path, text):
         fh.write(text)
 
 
+def _type_byte_size(t):
+    """Byte size of a simple LLVM type, or None when unknown."""
+    t = (t or "").strip()
+    m = re.fullmatch(r"i(\d+)", t)
+    if m:
+        return (int(m.group(1)) + 7) // 8
+    simple = {"half": 2, "bfloat": 2, "float": 4, "double": 8, "ptr": 8,
+              "fp128": 16, "x86_fp80": 16, "ppc_fp128": 16}
+    if t in simple:
+        return simple[t]
+    m = re.fullmatch(r"\[(\d+) x i8\]", t)
+    if m:
+        return int(m.group(1))
+    m = re.fullmatch(r"<(\d+) x (.+)>", t)
+    if m:
+        esz = _type_byte_size(m.group(2).strip())
+        return int(m.group(1)) * esz if esz is not None else None
+    return None
+
+_SSA_TOK = r'%("[^"]+"|[A-Za-z0-9_.$-]+)'
+
+def _tok_present(line, tok):
+    return re.search(re.escape(tok) + r"(?![A-Za-z0-9_.$-])", line) is not None
+
+def split_nonescaping_stack_slots(text, gt_name, gt_text=None):
+    """Split strictly non-escaping spill slots out of a flat stack frame.
+
+    For each ``%notdec_stack*`` ``alloca [N x i8]`` in ``@<gt_name>``
+    that also escapes (its base is passed to a call), a constant-offset
+    GEP slot ``[off, off+sz)`` is split into its own ``alloca`` when
+    *every* use of the GEP is a simple ``load``/``store`` pointer
+    operand of one consistent type/size,
+    * the function contains no dynamic-offset (or chained) GEP from
+      that frame, and
+    * the slot interval overlaps no known-size escape interval
+      (``memcpy``/``memset``/``memmove`` with a constant length).
+    Slots in a non-escaping frame are also split when they carry a
+    ``ptrtoint``/``inttoptr`` provenance roundtrip (``xrealloc``'s
+    result slot), where promotion plus ``instcombine`` folds the
+    roundtrip back to the original pointer.  The rewritten module is
+    run through ``opt -passes=mem2reg,instcombine`` (promoting the
+    split slots) and verified; any failure falls back to the
+    When the top of a frame was entirely split spill slots, the
+    remaining ``alloca`` is shrunk to the largest remaining extent
+    (known escape intervals plus remaining accesses) and lifetime
+    markers on it are dropped when the GT side has none, aligning
+    the local-object size/liveness Alive2 compares against GT.
+    Any failure falls back to the
+    original text.
+    """
+    stats = {"slots_split": 0, "allocas_seen": 0}
+    if not text:
+        return text, stats
+    lines = text.splitlines()
+    spans = []
+    i = 0
+    while i < len(lines):
+        if lines[i].lstrip().startswith("define "):
+            h = parse_header(lines[i])
+            j = i + 1
+            while j < len(lines) and lines[j].strip() != "}":
+                j += 1
+            if h and h["name"] == gt_name and j < len(lines):
+                spans.append((i, j))
+            i = j + 1
+            continue
+        i += 1
+    if not spans:
+        return text, stats
+    existing = set()
+    for m in re.finditer(_SSA_TOK, text):
+        existing.add(m.group(0))
+    alloca_re = re.compile(
+        r'^(\s*)(?P<tok>' + _SSA_TOK + r')\s*=\s*alloca\s+(?:inalloca\s+)?\[(?P<sz>\d+) x i8\]')
+    gep_re = re.compile(
+        r'^\s*(?P<res>' + _SSA_TOK + r')\s*=\s*getelementptr\s+'
+        r'(?:inbounds\s+)?(?:nuw\s+|nusw\s+)?i8\s*,\s*ptr\s+'
+        r'(?P<base>' + _SSA_TOK + r')\s*,\s*(?:i\d+)\s+(?P<idx>\S+)\s*$')
+    pt_re = re.compile(
+        r'^\s*(?P<res>' + _SSA_TOK + r')\s*=\s*ptrtoint\s+ptr\s+'
+        r'(?P<src>' + _SSA_TOK + r')\s+to\s+i\d+\s*$')
+    total_planned = 0
+    # Process spans bottom-up so earlier indices stay valid.
+    for span_start, span_end in sorted(spans, reverse=True):
+        body = lines[span_start:span_end + 1]
+        allocas = {}  # tok -> {idx, size, indent}
+        for rel, line in enumerate(body):
+            m = alloca_re.match(line)
+            if m and "notdec_stack" in m.group("tok"):
+                allocas[m.group("tok")] = {
+                    "idx": rel, "size": int(m.group("sz")),
+                    "indent": m.group(1) or "  "}
+        if not allocas:
+            continue
+        stats["allocas_seen"] += len(allocas)
+        geps = {}  # tok -> {base, offset(int|None), idx}
+        dynamic_roots = set()
+
+        def _root_of(tok, _geps=geps, _allocas=allocas, _dyn=dynamic_roots):
+            seen = set()
+            cur = tok
+            off = 0
+            while cur in _geps and cur not in seen:
+                seen.add(cur)
+                g = _geps[cur]
+                if g["offset"] is None:
+                    return None, None
+                off += g["offset"]
+                cur = g["base"]
+            if cur in _allocas:
+                return cur, off
+            return None, None
+
+        for rel, line in enumerate(body):
+            m = gep_re.match(line)
+            if not m:
+                continue
+            tok, base, idxs = m.group("res"), m.group("base"), m.group("idx")
+            if re.fullmatch(r"-?\d+", idxs):
+                geps[tok] = {"base": base, "offset": int(idxs), "idx": rel}
+            else:
+                geps[tok] = {"base": base, "offset": None, "idx": rel}
+        for tok, g in geps.items():
+            if g["offset"] is None or g["base"] in geps:
+                root, _off = _root_of(tok)
+                # _root_of follows the chain from tok; a dynamic or
+                # chained GEP taints its root frame entirely.
+                r2, _o2 = _root_of(g["base"]) if g["base"] in geps else (g["base"], 0)
+                for rr in (root, r2):
+                    if rr in allocas:
+                        dynamic_roots.add(rr)
+        ptrtoint_map = {}
+        for line in body:
+            m = pt_re.match(line)
+            if m:
+                ptrtoint_map[m.group("res")] = m.group("src")
+
+        def _resolve(tok, _depth=[0]):
+            if tok in allocas:
+                return (tok, 0)
+            if tok in geps and geps[tok]["offset"] is not None:
+                root, off = _root_of(tok)
+                return (root, off) if root else None
+            if tok in ptrtoint_map and _depth[0] < 8:
+                _depth[0] += 1
+                r = _resolve(ptrtoint_map[tok])
+                _depth[0] -= 1
+                return r
+            return None
+
+        # Known-size escape intervals and escape existence per frame.
+        escape_intervals = {root: [] for root in allocas}
+        base_escape_roots = set()
+        for line in body:
+            site = parse_call_site(line)
+            if site is None:
+                continue
+            callee = site["name"]
+            if callee.startswith("llvm.lifetime"):
+                continue
+            resolved = []
+            for atext in site["args"]:
+                _t, v = parse_typed_operand(atext)
+                r = _resolve(v) if v and v.startswith("%") else None
+                if r is None:
+                    # Post-opt arg texts carry attrs (align/dereferenceable)
+                    # that parse_typed_operand leaves in the value; fall
+                    # back to the last SSA token in the argument text.
+                    for mm in reversed(list(re.finditer(_SSA_TOK, atext))):
+                        r = _resolve(mm.group(0))
+                        if r:
+                            break
+                resolved.append(r)
+            is_memop = callee.startswith(("llvm.memcpy", "llvm.memmove")) \
+                or callee in ("memcpy", "memmove")
+            is_memset = callee.startswith("llvm.memset") or callee == "memset"
+            if (is_memop or is_memset) and len(site["args"]) >= 3:
+                _st, sv = parse_typed_operand(site["args"][2])
+                sz_int = int(sv) if sv and re.fullmatch(r"-?\d+", sv or "") else None
+                for ai in ([0, 1] if is_memop else [0]):
+                    r = resolved[ai] if ai < len(resolved) else None
+                    if r and r[0] in allocas:
+                        base_escape_roots.add(r[0])
+                        if sz_int is not None and sz_int >= 0:
+                            escape_intervals[r[0]].append((r[1], r[1] + sz_int))
+                continue
+            for r in resolved:
+                if r and r[0] in allocas:
+                    base_escape_roots.add(r[0])
+        # Base-as-value escapes via store/ret (non-pointer-operand uses).
+        for line in body:
+            if re.search(r"\b(store|ret)\b", line):
+                for root in allocas:
+                    if _tok_present(line, root) and not re.search(
+                            r",\s*ptr\s+" + re.escape(root)
+                            + r"(?![A-Za-z0-9_.$-])", line):
+                        base_escape_roots.add(root)
+        # Per-GEP access classification.
+        gep_info = {}  # tok -> {root, offset, accesses, bad}
+        inttoptr_operands = set()
+        for line in body:
+            for mm in re.finditer(r"inttoptr\s+i\d+\s+(" + _SSA_TOK + r")\s+to\s+ptr", line):
+                inttoptr_operands.add(mm.group(1))
+        for tok, g in geps.items():
+            if g["offset"] is None:
+                continue
+            res = _resolve(tok)
+            if not res or res[0] not in allocas:
+                continue
+            accesses = []
+            bad = False
+            for rel, line in enumerate(body):
+                if rel == g["idx"] or not _tok_present(line, tok):
+                    continue
+                lm = re.search(r"=\s*load\s+(?:volatile\s+)?(.+?),\s*ptr\s+"
+                               + re.escape(tok) + r"(?![A-Za-z0-9_.$-])", line)
+                sm = None
+                if not lm:
+                    sm = re.search(r"^\s*store\s+(?:volatile\s+)?(.+?),\s*ptr\s+"
+                                   + re.escape(tok) + r"(?![A-Za-z0-9_.$-])", line)
+                m = lm or sm
+                if not m:
+                    bad = True
+                    break
+                if lm:
+                    ty = m.group(1).strip()
+                    dm = re.match(r"^\s*(" + _SSA_TOK + r")\s*=", line)
+                    operand = dm.group(1) if dm else None
+                    kind = "load"
+                else:
+                    toks = split_ws_top(m.group(1).strip())
+                    ty = toks[0] if toks else ""
+                    operand = toks[-1] if toks and toks[-1].startswith("%") else None
+                    kind = "store"
+                sz = _type_byte_size(ty)
+                if sz is None:
+                    bad = True
+                    break
+                accesses.append((rel, ty, sz, kind, operand))
+            gep_info[tok] = {"root": res[0], "offset": g["offset"],
+                             "accesses": accesses, "bad": bad,
+                             "def_idx": g["idx"]}
+        # Candidate groups by (root, offset).
+        groups = {}
+        for tok, info in gep_info.items():
+            key = (info["root"], info["offset"])
+            grp = groups.setdefault(key, {"root": info["root"],
+                                          "offset": info["offset"],
+                                          "load_types": set(), "store_types": set(),
+                                          "sizes": set(), "roundtrip": False,
+                                          "geps": set(), "accesses": [],
+                                          "bad": False})
+            grp["geps"].add(tok)
+            if info["bad"] or not info["accesses"]:
+                grp["bad"] = True
+            for rel, ty, sz, kind, operand in info["accesses"]:
+                if kind == "load":
+                    grp["load_types"].add(ty)
+                    if operand in inttoptr_operands:
+                        grp["roundtrip"] = True
+                else:
+                    grp["store_types"].add(ty)
+                    # A store of a ptrtoint alone does not qualify a
+                    # non-escaping slot for splitting: promotion only
+                    # restores provenance when the load feeds an
+                    # inttoptr that instcombine can fold (xrealloc).
+                    # Splitting other spill slots merely churns pairs
+                    # that were TIMEOUT into NEQ (rpl_mbrtowc).
+                grp["sizes"].add(sz)
+                grp["accesses"].append((rel, tok, ty, sz))
+        qualified = []
+        for grp in groups.values():
+            root, off = grp["root"], grp["offset"]
+            if grp["bad"] or len(grp["sizes"]) != 1:
+                continue
+            if root in dynamic_roots:
+                continue
+            if root not in base_escape_roots and not grp["roundtrip"]:
+                continue
+            sz = next(iter(grp["sizes"]))
+            if off < 0 or off + sz > allocas[root]["size"]:
+                continue
+            if any(off < e1 and s1 < off + sz
+                   for (e0, e1) in escape_intervals.get(root, [])
+                   for s1 in [e0]):
+                continue
+            grp["size"] = sz
+            # Mixed load/store types of equal size (i64 store of a
+            # ptrtoint, ptr load after ptr-lifting): prefer the load
+            # type for the slot alloca; the slot is a distinct object
+            # either way, so an escaping base cannot clobber it.
+            if len(grp["load_types"]) == 1:
+                grp["type"] = next(iter(grp["load_types"]))
+            elif len(grp["store_types"]) == 1:
+                grp["type"] = next(iter(grp["store_types"]))
+            elif grp["load_types"]:
+                grp["type"] = sorted(grp["load_types"])[0]
+            else:
+                grp["type"] = sorted(grp["store_types"])[0]
+            qualified.append(grp)
+        # Overlapping candidate intervals disqualify each other.
+        keep = []
+        for a in qualified:
+            overlap = any(
+                b is not a and b["root"] == a["root"]
+                and a["offset"] < b["offset"] + b["size"]
+                and b["offset"] < a["offset"] + a["size"]
+                for b in qualified)
+            if not overlap:
+                keep.append(a)
+        if not keep:
+            continue
+        replacements = {}
+        deletions = set()
+        insertions = {}
+        # Per-root shrink/lifetime alignment (see docstring).
+        split_roots = {g["root"] for g in keep}
+        kept_geps = set()
+        for g in keep:
+            kept_geps |= g["geps"]
+        shrink = {}
+        for root in split_roots:
+            if root in dynamic_roots or not escape_intervals.get(root):
+                continue
+            ends = [e1 for (_e0, e1) in escape_intervals[root]]
+            blocked = False
+            for _rel, line in enumerate(body):
+                for pat in (r"=\s*load\s+(?:volatile\s+)?(.+?),\s*ptr\s+",
+                            r"^\s*store\s+(?:volatile\s+)?(.+?),\s*ptr\s+"):
+                    mm = re.search(pat + re.escape(root)
+                                   + r"(?![A-Za-z0-9_.$-])", line)
+                    if mm:
+                        ty = mm.group(1).strip()
+                        if "=" in line.split("load", 1)[0] and "load" in line:
+                            pass
+                        else:
+                            ttoks = split_ws_top(ty)
+                            ty = ttoks[0] if ttoks else ty
+                        szb = _type_byte_size(ty)
+                        if szb is None:
+                            blocked = True
+                        else:
+                            ends.append(szb)
+                        break
+            for tok2, info2 in gep_info.items():
+                if info2["root"] != root or tok2 in kept_geps:
+                    continue
+                if info2["bad"]:
+                    blocked = True
+                    break
+                for (_r, _t, asz, _k, _o) in info2["accesses"]:
+                    ends.append(info2["offset"] + asz)
+            if blocked or not ends:
+                continue
+            m_new = max(ends)
+            if m_new < allocas[root]["size"] and any(
+                    g["offset"] >= m_new for g in keep if g["root"] == root):
+                shrink[root] = m_new
+        if shrink:
+            for root, m_new in shrink.items():
+                aidx = allocas[root]["idx"]
+                replacements[aidx] = re.sub(
+                    r"\[\d+ x i8\]", f"[{m_new} x i8]", body[aidx], count=1)
+            stats["allocas_shrunk"] = stats.get("allocas_shrunk", 0) + len(shrink)
+        drop_lifetime = gt_text is not None and "@llvm.lifetime" not in gt_text
+        for grp in sorted(keep, key=lambda g: (g["root"], g["offset"])):
+            root = grp["root"]
+            slot = f"{root}.slot{grp['offset']}"
+            n = 0
+            while slot in existing:
+                n += 1
+                slot = f"{root}.slot{grp['offset']}.x{n}"
+            existing.add(slot)
+            align = 8 if grp["size"] >= 8 else max(grp["size"], 1)
+            ainfo = allocas[root]
+            insertions.setdefault(ainfo["idx"], []).append(
+                f"{ainfo['indent']}{slot} = alloca {grp['type']}, align {align}")
+            for rel, tok, _ty, _sz in grp["accesses"]:
+                new_line = re.sub(
+                    r"(ptr\s+)" + re.escape(tok) + r"(?![A-Za-z0-9_.$-])",
+                    r"\g<1>" + slot, replacements.get(rel, body[rel]))
+                replacements[rel] = new_line
+            for tok in grp["geps"]:
+                deletions.add(gep_info[tok]["def_idx"])
+            total_planned += 1
+        if drop_lifetime:
+            for rel, line in enumerate(body):
+                if "@llvm.lifetime.start" in line or "@llvm.lifetime.end" in line:
+                    if any(_tok_present(line, r) for r in split_roots):
+                        deletions.add(rel)
+                        replacements.pop(rel, None)
+        new_body = []
+        for rel, line in enumerate(body):
+            if rel in deletions:
+                continue
+            new_body.append(replacements.get(rel, line))
+            new_body.extend(insertions.get(rel, []))
+        lines[span_start:span_end + 1] = new_body
+    if not total_planned:
+        return text, stats
+    stats["slots_planned"] = total_planned
+    rewritten = "\n".join(lines) + "\n"
+    ok, mem_text, _err = opt_pass(rewritten, "mem2reg,instcombine", suffix="split")
+    if ok and verify_text(mem_text)[0]:
+        stats["slots_split"] = total_planned
+        return mem_text, stats
+    return text, stats
+
+def sync_noreturn_declares(gt_text, li_text, names, gt_name):
+    """Append ``noreturn`` to declarations of ``names`` on both sides.
+
+    Only names declared (not defined) in *both* modules are synced, so
+    the two sides always carry identical callee attributes.
+    """
+    stats = {"noreturn_synced": 0, "names": []}
+    wanted = {n for n in (names or []) if n and n != gt_name}
+    if not wanted:
+        return gt_text, li_text, stats
+
+    def _process(txt):
+        out_lines = txt.splitlines()
+        changed = []
+        for i, line in enumerate(out_lines):
+            if not line.lstrip().startswith("declare "):
+                continue
+            h = parse_header(line)
+            if h and h["name"] in wanted and "noreturn" not in line:
+                out_lines[i] = line.rstrip() + " noreturn"
+                changed.append(h["name"])
+        return "\n".join(out_lines) + "\n", changed
+
+    gt2, gc = _process(gt_text)
+    li2, lc = _process(li_text)
+    synced = sorted(wanted & set(gc) & set(lc))
+    if not synced:
+        return gt_text, li_text, stats
+    stats["noreturn_synced"] = len(synced)
+    stats["names"] = synced
+    return gt2, li2, stats
+
 def canonicalize_one_pair(case_data, matched, pair_dir, demanded_info=None,
                           dead_map=None, *, relax_ret=True,
                           align_mem_intrinsics=True,
@@ -4202,6 +4925,7 @@ def canonicalize_one_pair(case_data, matched, pair_dir, demanded_info=None,
         "v2_level": None,
         "v2b_level": None,
         "v2c_level": None,
+        "v2d_level": None,
         "verify": {"gt": False, "lifted": False},
         "stats": {},
     }
@@ -4410,6 +5134,38 @@ def canonicalize_one_pair(case_data, matched, pair_dir, demanded_info=None,
             _write_text(os.path.join(pair_dir, "lifted_canonical.ll"), li1)
             return _fail(meta["skip_reason"])
         meta["v2c_level"], gt_final, li_final = chosen_c
+
+    # --- v2d stage: non-escaping stack-slot split + noreturn sync --
+    v2d_stats = {}
+    li_split, split_stats = split_nonescaping_stack_slots(
+        li_final, gt_name, gt_final)
+    v2d_stats["stack_split"] = split_stats
+    stack_applied = False
+    if split_stats.get("slots_split") and verify_text(li_split)[0]:
+        li_final = li_split
+        stack_applied = True
+    try:
+        nr_names = [n for n in base_ctx.noreturn_callees_in_pair()
+                    if n != gt_name]
+    except Exception:
+        nr_names = []
+    gt_nr, li_nr, nr_stats = sync_noreturn_declares(
+        gt_final, li_final, nr_names, gt_name)
+    v2d_stats["noreturn"] = nr_stats
+    nr_applied = False
+    if nr_stats.get("noreturn_synced") and verify_text(gt_nr)[0] \
+            and verify_text(li_nr)[0]:
+        gt_final, li_final = gt_nr, li_nr
+        nr_applied = True
+    meta["stats"]["v2d"] = v2d_stats
+    if stack_applied and nr_applied:
+        meta["v2d_level"] = "stack_split+noreturn"
+    elif stack_applied:
+        meta["v2d_level"] = "stack_split"
+    elif nr_applied:
+        meta["v2d_level"] = "noreturn"
+    else:
+        meta["v2d_level"] = "none"
 
     _write_text(os.path.join(pair_dir, "gt_canonical.ll"), gt_final)
     _write_text(os.path.join(pair_dir, "lifted_canonical.ll"), li_final)
