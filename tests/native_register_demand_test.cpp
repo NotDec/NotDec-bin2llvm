@@ -4680,6 +4680,236 @@ bool testPhiGuardBitAssemblyPrPrunesEntryRsi() {
   return ok && verifyOk(module, "module failed verifier after pr phi-guard test");
 }
 
+enum class FramePartialCase {
+  NonEscaping,
+  EscapedSafeLow,
+  EscapedAtBound,
+  EscapedNoLoad,
+  EscapedSameBlockVarArg,
+  DynamicEscape,
+  DynamicLoad,
+  ReversedSubEscape,
+  ConstantMulEscape,
+};
+
+// 帧槽按位投影公共构造：入口寄存器 trunc i32 后 spill 到帧槽，reload 后
+// trunc i16 存入 sink。投影正确时入口只被需求低 16 位；保守路径保留
+// spill 的全部 32 位（低 32 位入口掩码）。
+bool runFramePartialDemandCase(FramePartialCase mode,
+                               const char *moduleName,
+                               const char *functionName, const char *regName,
+                               int64_t spillOffset, int64_t escapeOffset,
+                               uint64_t expectedMask,
+                               const char *expectedMessage) {
+  llvm::LLVMContext context;
+  llvm::Module module(moduleName, context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAbi(module);
+  llvm::Type *i16 = llvm::Type::getInt16Ty(context);
+  llvm::Type *i32 = llvm::Type::getInt32Ty(context);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::GlobalVariable *reg = createRegisterGlobal(module, regName);
+  (void)createRegisterGlobal(module, "RSP");
+  auto *sink16 = new llvm::GlobalVariable(
+      module, i16, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "frame_partial_sink16");
+  auto *sink32 = new llvm::GlobalVariable(
+      module, i32, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "frame_partial_sink32");
+
+  llvm::FunctionCallee keep = module.getOrInsertFunction(
+      "notdec.register.native_frame.keep",
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context),
+                              {llvm::PointerType::get(context, 0)}, false));
+  llvm::Function *escapeSink = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {i64}, false),
+      llvm::GlobalValue::ExternalLinkage, "frame_escape_sink", module);
+  (void)escapeSink;
+  llvm::Function *knownCall = llvm::Function::Create(
+      llvm::FunctionType::get(i64, {}, false),
+      llvm::GlobalValue::ExternalLinkage, "__errno_location", module);
+  (void)knownCall;
+  llvm::Function *varargSink = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {i64}, true),
+      llvm::GlobalValue::ExternalLinkage, "frame_vararg_sink", module);
+  (void)varargSink;
+
+  bool needsDynArg =
+      mode == FramePartialCase::DynamicEscape ||
+      mode == FramePartialCase::DynamicLoad;
+  bool hasLoad = mode != FramePartialCase::EscapedNoLoad;
+  bool varargAfterStore = mode == FramePartialCase::EscapedNoLoad ||
+                          mode == FramePartialCase::EscapedSameBlockVarArg;
+  llvm::Type *functionReturn = llvm::Type::getVoidTy(context);
+  llvm::FunctionType *functionType =
+      needsDynArg
+          ? llvm::FunctionType::get(functionReturn, {i64}, false)
+          : llvm::FunctionType::get(functionReturn, {}, false);
+  llvm::Function *function = llvm::Function::Create(
+      functionType, llvm::GlobalValue::InternalLinkage, functionName, module);
+  llvm::Value *dynArg = needsDynArg ? function->getArg(0) : nullptr;
+  llvm::IRBuilder<> builder(
+      llvm::BasicBlock::Create(context, "entry", function));
+  std::string entryName = std::string(regName) + ".entry";
+  llvm::Value *entryReg = notdec::bin2llvm::createNativeRegisterBoundary(
+      builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, reg, i64,
+      64, 0, nullptr, entryName);
+  llvm::AllocaInst *frame =
+      builder.CreateAlloca(llvm::ArrayType::get(builder.getInt8Ty(), 256),
+                           nullptr, "notdec_stack.native");
+  builder.CreateCall(keep, {frame});
+  if (escapeOffset >= 0) {
+    llvm::Value *escapeSlot = builder.CreateInBoundsGEP(
+        builder.getInt8Ty(), frame, {builder.getInt64(escapeOffset)},
+        "frame.escape_slot");
+    llvm::Value *escapeInt =
+        builder.CreatePtrToInt(escapeSlot, i64, "frame.escape_int");
+    if (mode == FramePartialCase::ReversedSubEscape) {
+      llvm::Value *reversedSub = builder.CreateSub(
+          builder.getInt64(224), escapeInt, "frame.escape_int.reversed_sub");
+      builder.CreateCall(escapeSink, {reversedSub});
+    } else if (mode == FramePartialCase::ConstantMulEscape) {
+      llvm::Value *constantMul = builder.CreateMul(
+          escapeInt, builder.getInt64(2), "frame.escape_int.constant_mul");
+      builder.CreateCall(escapeSink, {constantMul});
+    } else {
+      builder.CreateCall(escapeSink, {escapeInt});
+    }
+  }
+  if (mode == FramePartialCase::DynamicEscape) {
+    llvm::Value *frameInt = builder.CreatePtrToInt(frame, i64, "frame.int");
+    llvm::Value *dynEscape =
+        builder.CreateAdd(frameInt, dynArg, "frame.int.dyn");
+    builder.CreateCall(escapeSink, {dynEscape});
+  }
+  llvm::Value *spillVal = builder.CreateTrunc(entryReg, i32, "spill");
+  llvm::Value *spillSlot = builder.CreateInBoundsGEP(
+      builder.getInt8Ty(), frame, {builder.getInt64(spillOffset)},
+      "frame.spill_slot");
+  builder.CreateStore(spillVal, spillSlot);
+  if (varargAfterStore) {
+    builder.CreateCall(varargSink,
+                       {llvm::ConstantInt::get(i64, 0)});
+  } else {
+    builder.CreateCall(knownCall);
+  }
+  if (hasLoad) {
+    llvm::Value *reloaded =
+        builder.CreateLoad(i32, spillSlot, "frame.reload");
+    llvm::Value *low16 = builder.CreateTrunc(reloaded, i16, "frame.low16");
+    builder.CreateStore(low16, sink16);
+  }
+  if (mode == FramePartialCase::DynamicLoad) {
+    llvm::Value *dynSlot = builder.CreateInBoundsGEP(
+        builder.getInt8Ty(), frame, {dynArg}, "frame.dyn_slot");
+    llvm::Value *dynLoaded = builder.CreateLoad(i32, dynSlot, "frame.dyn_load");
+    builder.CreateStore(dynLoaded, sink32);
+  }
+  builder.CreateRetVoid();
+
+  overrideRegisterSummaryMasks(*function, regName,
+                               llvm::APInt::getAllOnes(64),
+                               llvm::APInt(64, 0), llvm::APInt(64, 0));
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  const auto *facts = functionFacts(summary, functionName);
+  bool ok = expect(facts != nullptr, "frame partial demand facts missing");
+  ok &= expect(summary.IrUnchanged, "frame partial demand modified the module");
+  if (facts != nullptr) {
+    const auto *regFacts = registerFacts(*facts, regName);
+    ok &= expect(regFacts != nullptr, "frame partial demand reg facts missing");
+    ok &= expect(regFacts != nullptr &&
+                     maskEquals(regFacts->EntryDemanded, 64, expectedMask),
+                 expectedMessage);
+    ok &= expect(regFacts != nullptr &&
+                     maskEquals(regFacts->EntryObserved, 64, expectedMask),
+                 expectedMessage);
+  }
+  return ok && verifyOk(module,
+                        "module failed verifier after frame partial demand");
+}
+
+// 正例 1：未逃逸帧 32-bit spill + trunc i16 reload，高 16 位不被需求。
+bool testNonEscapingFrameLoadProjectsPartialDemandBits() {
+  return runFramePartialDemandCase(FramePartialCase::NonEscaping,
+                                   "demand-frame-partial-none", "frame_partial_none",
+                                   "RCX", /*spillOffset=*/16,
+                                   /*escapeOffset=*/-1, 0xffffULL,
+                                   "non-escaping frame load kept high 16 bits");
+}
+
+// 正例 2：逃逸帧低区 spill 跨已知非变参外部调用后 trunc i16 reload，
+// 高 16 位不被需求。
+bool testEscapedFrameSafeLowLocalSpillProjectsPartialDemandBits() {
+  return runFramePartialDemandCase(
+      FramePartialCase::EscapedSafeLow, "demand-frame-partial-safe-low",
+      "frame_partial_safe_low", "RDX", /*spillOffset=*/76,
+      /*escapeOffset=*/112, 0xffffULL,
+      "safe-low escaped frame spill kept high 16 bits");
+}
+
+// 负例 1：逃逸偏移及以上的槽位保守保留高 16 位需求。
+bool testEscapedFrameAtOrAboveEscapeBoundKeepsFullDemand() {
+  return runFramePartialDemandCase(
+      FramePartialCase::EscapedAtBound, "demand-frame-partial-at-bound",
+      "frame_partial_at_bound", "RDX", /*spillOffset=*/112,
+      /*escapeOffset=*/112, 0xffffffffULL,
+      "at-bound escaped frame spill lost its high 16 bits");
+}
+
+// 负例 2：无 load 的低区传出栈实参槽保守保留需求。
+bool testEscapedFrameSafeLowWithoutLoadKeepsOutgoingStackArgDemand() {
+  return runFramePartialDemandCase(
+      FramePartialCase::EscapedNoLoad, "demand-frame-partial-no-load",
+      "frame_partial_no_load", "RDX", /*spillOffset=*/0,
+      /*escapeOffset=*/112, 0xffffffffULL,
+      "load-less safe-low outgoing store lost its demand");
+}
+
+// 负例 3：同块紧邻变参外部调用的低区 store 即使别处有 load 也保守保留。
+bool testEscapedFrameSafeLowBeforeSameBlockVarArgCallKeepsDemand() {
+  return runFramePartialDemandCase(
+      FramePartialCase::EscapedSameBlockVarArg,
+      "demand-frame-partial-vararg", "frame_partial_vararg", "RDX",
+      /*spillOffset=*/16, /*escapeOffset=*/112, 0xffffffffULL,
+      "safe-low store before same-block vararg call lost its demand");
+}
+
+// 负例 4：动态偏移逃逸或动态偏移 load 禁用安全低区。
+bool testEscapedFrameDynamicOffsetEscapeDisablesSafeLowBound() {
+  bool ok = runFramePartialDemandCase(
+      FramePartialCase::DynamicEscape, "demand-frame-partial-dyn-escape",
+      "frame_partial_dyn_escape", "RDX", /*spillOffset=*/76,
+      /*escapeOffset=*/-1, 0xffffffffULL,
+      "dynamic-offset escape kept a safe-low bound");
+  ok &= runFramePartialDemandCase(
+      FramePartialCase::DynamicLoad, "demand-frame-partial-dyn-load",
+      "frame_partial_dyn_load", "RDX", /*spillOffset=*/76,
+      /*escapeOffset=*/112, 0xffffffffULL,
+      "dynamic-offset load kept a safe-low bound");
+  return ok;
+}
+
+// 负例 5：逃逸值经反向 Sub（C - escapeInt）或常量 Mul 派生后 origin 必须
+// 降级为未知并按未知偏移逃逸，安全低区禁用、低区 spill 保守保留全宽需求。
+bool testEscapedFrameArithmeticDerivedEscapeDegradesOrigin() {
+  bool ok = runFramePartialDemandCase(
+      FramePartialCase::ReversedSubEscape,
+      "demand-frame-partial-reversed-sub", "frame_partial_reversed_sub",
+      "RDX", /*spillOffset=*/76, /*escapeOffset=*/112, 0xffffffffULL,
+      "reversed-sub escape kept a safe-low bound");
+  ok &= runFramePartialDemandCase(
+      FramePartialCase::ConstantMulEscape,
+      "demand-frame-partial-constant-mul", "frame_partial_constant_mul",
+      "RDX", /*spillOffset=*/76, /*escapeOffset=*/112, 0xffffffffULL,
+      "constant-mul escape kept a safe-low bound");
+  return ok;
+}
+
 } // namespace
 
 int main() {
@@ -4746,5 +4976,12 @@ int main() {
   ok &= testPhiGuardNonSyncSelfLoopKeepsEntryRsi();
   ok &= testPhiGuardSwitchTwoCasesKeepsEntryRsi();
   ok &= testPhiGuardOppositeDirectionKeepsEntryRsi();
+  ok &= testNonEscapingFrameLoadProjectsPartialDemandBits();
+  ok &= testEscapedFrameSafeLowLocalSpillProjectsPartialDemandBits();
+  ok &= testEscapedFrameAtOrAboveEscapeBoundKeepsFullDemand();
+  ok &= testEscapedFrameSafeLowWithoutLoadKeepsOutgoingStackArgDemand();
+  ok &= testEscapedFrameSafeLowBeforeSameBlockVarArgCallKeepsDemand();
+  ok &= testEscapedFrameDynamicOffsetEscapeDisablesSafeLowBound();
+  ok &= testEscapedFrameArithmeticDerivedEscapeDegradesOrigin();
   return ok ? 0 : 1;
 }

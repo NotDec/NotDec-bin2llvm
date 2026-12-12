@@ -207,6 +207,290 @@ bool nativeFrameEscapes(llvm::AllocaInst &frame) {
   return false;
 }
 
+// 逃逸帧安全低区：沿与 nativeFrameEscapes 一致的派生链追踪每个值相对
+// frame 的唯一常量字节偏移。逃逸点全部有精确常量偏移、且最小逃逸偏移
+// 大于 0 时，低于该下界的槽位不可能被逃逸对象正向访问，可按局部槽处理。
+struct FrameEscapeInfo {
+  bool Escapes = false;
+  bool HasSafeLowBound = false;
+  int64_t SafeLowBound = 0;
+};
+
+FrameEscapeInfo computeFrameEscapeInfo(llvm::AllocaInst &frame,
+                                       const llvm::DataLayout &DL) {
+  FrameEscapeInfo info;
+  bool hasEscape = false;
+  bool unboundedEscape = false;
+  std::optional<int64_t> minEscapedOffset;
+
+  auto recordEscape = [&](std::optional<int64_t> escapedOffset) {
+    hasEscape = true;
+    if (!escapedOffset) {
+      unboundedEscape = true;
+      return;
+    }
+    if (!minEscapedOffset || *escapedOffset < *minEscapedOffset) {
+      minEscapedOffset = escapedOffset;
+    }
+  };
+
+  // exact: 指针语义的精确偏移（GEP/Add/Sub/trunc 指针宽等保持）；
+  // origin: 位操作派生值的来源帧偏移（trunc/lshr/ZExt/Or 等只降级
+  // exact，来源不变）。逃逸点优先用 exact，无 exact 时用 origin；
+  // 多路径冲突或非常量混合使两者分别降级，动态 GEP 使 origin 也未知。
+  std::map<llvm::Value *, std::optional<int64_t>> offsetByValue;
+  std::map<llvm::Value *, std::optional<int64_t>> originByValue;
+  llvm::SmallVector<llvm::Value *, 16> worklist;
+  offsetByValue[&frame] = 0;
+  originByValue[&frame] = 0;
+  worklist.push_back(&frame);
+
+  auto enqueueDerived = [&](llvm::Value *derived,
+                            std::optional<int64_t> newExact,
+                            std::optional<int64_t> newOrigin) {
+    auto exactIt = offsetByValue.find(derived);
+    auto originIt = originByValue.find(derived);
+    if (exactIt == offsetByValue.end()) {
+      offsetByValue.emplace(derived, newExact);
+      originByValue.emplace(derived, newOrigin);
+      worklist.push_back(derived);
+      return;
+    }
+    bool degraded = false;
+    if (exactIt->second != newExact && exactIt->second.has_value()) {
+      exactIt->second = std::nullopt;
+      degraded = true;
+    }
+    if (originIt->second != newOrigin && originIt->second.has_value()) {
+      originIt->second = std::nullopt;
+      degraded = true;
+    }
+    if (degraded) {
+      worklist.push_back(derived);
+    }
+  };
+
+  auto addOffset = [](std::optional<int64_t> base,
+                      int64_t delta) -> std::optional<int64_t> {
+    if (!base) {
+      return std::nullopt;
+    }
+    if ((delta > 0 &&
+         *base > std::numeric_limits<int64_t>::max() - delta) ||
+        (delta < 0 &&
+         *base < std::numeric_limits<int64_t>::min() - delta)) {
+      return std::nullopt;
+    }
+    return *base + delta;
+  };
+
+  auto constOffsetOf = [](llvm::Value *operand, int64_t &result) -> bool {
+    auto *constant = llvm::dyn_cast_or_null<llvm::ConstantInt>(operand);
+    if (constant == nullptr || constant->getBitWidth() > 64) {
+      return false;
+    }
+    result = constant->getSExtValue();
+    return true;
+  };
+
+  while (!worklist.empty()) {
+    llvm::Value *value = worklist.pop_back_val();
+    auto offsetIt = offsetByValue.find(value);
+    std::optional<int64_t> exactOffset =
+        offsetIt == offsetByValue.end() ? std::nullopt : offsetIt->second;
+    auto originIt = originByValue.find(value);
+    std::optional<int64_t> originOffset =
+        originIt == originByValue.end() ? std::nullopt : originIt->second;
+    std::optional<int64_t> escapeOffset =
+        exactOffset ? exactOffset : originOffset;
+    for (llvm::User *user : value->users()) {
+      if (auto *cast = llvm::dyn_cast<llvm::BitCastInst>(user)) {
+        if (cast->getOperand(0) != value) {
+          recordEscape(std::nullopt);
+        } else {
+          enqueueDerived(cast, exactOffset, originOffset);
+        }
+        continue;
+      }
+      if (auto *cast = llvm::dyn_cast<llvm::AddrSpaceCastInst>(user)) {
+        if (cast->getOperand(0) != value) {
+          recordEscape(std::nullopt);
+        } else {
+          enqueueDerived(cast, exactOffset, originOffset);
+        }
+        continue;
+      }
+      if (auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(user)) {
+        if (gep->getPointerOperand() != value) {
+          recordEscape(std::nullopt);
+          continue;
+        }
+        std::optional<int64_t> newOffset;
+        if (exactOffset) {
+          llvm::APInt apOff(DL.getIndexSizeInBits(
+                                gep->getPointerAddressSpace()),
+                            0);
+          if (gep->accumulateConstantOffset(DL, apOff) &&
+              apOff.getBitWidth() <= 64) {
+            newOffset = addOffset(exactOffset, apOff.getSExtValue());
+          }
+        }
+        enqueueDerived(gep, newOffset, newOffset);
+        continue;
+      }
+      if (llvm::isa<llvm::ICmpInst>(user)) {
+        continue;
+      }
+      if (auto *cast = llvm::dyn_cast<llvm::PtrToIntInst>(user)) {
+        if (cast->getOperand(0) != value) {
+          recordEscape(std::nullopt);
+        } else {
+          enqueueDerived(cast, exactOffset, originOffset);
+        }
+        continue;
+      }
+      if (auto *cast = llvm::dyn_cast<llvm::IntToPtrInst>(user)) {
+        if (cast->getOperand(0) != value) {
+          recordEscape(std::nullopt);
+        } else {
+          enqueueDerived(cast, exactOffset, originOffset);
+        }
+        continue;
+      }
+      if (auto *cast = llvm::dyn_cast<llvm::ZExtInst>(user)) {
+        if (cast->getOperand(0) != value) {
+          recordEscape(std::nullopt);
+        } else {
+          enqueueDerived(cast, exactOffset, originOffset);
+        }
+        continue;
+      }
+      if (auto *cast = llvm::dyn_cast<llvm::TruncInst>(user)) {
+        if (cast->getOperand(0) != value) {
+          recordEscape(std::nullopt);
+          continue;
+        }
+        unsigned destBits = 0;
+        if (auto *destInt =
+                llvm::dyn_cast<llvm::IntegerType>(cast->getType())) {
+          destBits = destInt->getBitWidth();
+        }
+        unsigned pointerBits = DL.getIndexSizeInBits(0);
+        enqueueDerived(cast,
+                       destBits == pointerBits ? exactOffset : std::nullopt,
+                       originOffset);
+        continue;
+      }
+      if (auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(user)) {
+        bool valueIsOp0 = binary->getOperand(0) == value;
+        bool valueIsOp1 = binary->getOperand(1) == value;
+        llvm::Value *other = nullptr;
+        if (valueIsOp0 && !valueIsOp1) {
+          other = binary->getOperand(1);
+        } else if (valueIsOp1 && !valueIsOp0) {
+          other = binary->getOperand(0);
+        }
+        int64_t constVal = 0;
+        if (!constOffsetOf(other, constVal)) {
+          // 同源分段的 Or 重组只保留来源，不记未知逃逸；其余非常量
+          // 混合视为未知偏移逃逸。
+          auto otherOriginIt =
+              other != nullptr ? originByValue.find(other)
+                               : originByValue.end();
+          if (binary->getOpcode() == llvm::Instruction::Or &&
+               otherOriginIt != originByValue.end() &&
+               otherOriginIt->second.has_value() &&
+               originOffset.has_value() &&
+               *otherOriginIt->second == *originOffset) {
+            enqueueDerived(binary, std::nullopt, originOffset);
+          } else {
+            recordEscape(std::nullopt);
+          }
+          continue;
+        }
+        if (binary->getOpcode() == llvm::Instruction::Add) {
+          std::optional<int64_t> newExact = addOffset(exactOffset, constVal);
+          enqueueDerived(binary, newExact, newExact);
+        } else if (binary->getOpcode() == llvm::Instruction::Sub) {
+          if (valueIsOp0 &&
+              constVal != std::numeric_limits<int64_t>::min()) {
+            std::optional<int64_t> newExact =
+                addOffset(exactOffset, -constVal);
+            enqueueDerived(binary, newExact, newExact);
+          } else {
+            enqueueDerived(binary, std::nullopt, std::nullopt);
+          }
+        } else if (binary->getOpcode() == llvm::Instruction::Or) {
+          enqueueDerived(binary, std::nullopt, originOffset);
+        } else if (binary->getOpcode() == llvm::Instruction::LShr ||
+                   binary->getOpcode() == llvm::Instruction::Shl ||
+                   binary->getOpcode() == llvm::Instruction::And) {
+          // 常量移位/掩码等位切片操作本身是逃逸点，按来源偏移记录，并把
+          // 来源继续传给分段派生值。
+          recordEscape(escapeOffset);
+          enqueueDerived(binary, std::nullopt, originOffset);
+        } else {
+          // 其余算术/位运算（如 Mul/UDiv/SDiv/Xor）：结果与来源帧无
+          // 可靠偏移关系，按未知偏移逃逸且不传播 originOffset。
+          recordEscape(std::nullopt);
+          enqueueDerived(binary, std::nullopt, std::nullopt);
+        }
+        continue;
+      }
+      if (auto *load = llvm::dyn_cast<llvm::LoadInst>(user)) {
+        if (load->getPointerOperand() != value) {
+          recordEscape(std::nullopt);
+        } else if (!exactOffset) {
+          unboundedEscape = true;
+        }
+        continue;
+      }
+      if (auto *store = llvm::dyn_cast<llvm::StoreInst>(user)) {
+        if (store->getPointerOperand() == value &&
+            store->getValueOperand() != value) {
+          if (!exactOffset) {
+            unboundedEscape = true;
+          }
+        } else {
+          recordEscape(escapeOffset);
+        }
+        continue;
+      }
+      if (auto *call = llvm::dyn_cast<llvm::CallBase>(user)) {
+        llvm::Function *callee = call->getCalledFunction();
+        if (callee != nullptr &&
+            ((callee->getName() == "notdec.register.native_frame.keep" &&
+              llvm::is_contained(call->args(), value)) ||
+             isNativeCallsiteSpName(callee->getName()))) {
+          continue;
+        }
+        if (call->getCalledOperand() == value) {
+          recordEscape(std::nullopt);
+        } else {
+          recordEscape(escapeOffset);
+        }
+        continue;
+      }
+      if (llvm::isa<llvm::PHINode>(user) ||
+          llvm::isa<llvm::SelectInst>(user) ||
+          llvm::isa<llvm::FreezeInst>(user) ||
+          llvm::isa<llvm::ReturnInst>(user)) {
+        recordEscape(escapeOffset);
+      } else {
+        recordEscape(std::nullopt);
+      }
+    }
+  }
+
+  info.Escapes = hasEscape;
+  if (hasEscape && !unboundedEscape && minEscapedOffset &&
+      *minEscapedOffset > 0) {
+    info.HasSafeLowBound = true;
+    info.SafeLowBound = *minEscapedOffset;
+  }
+  return info;
+}
+
 bool nativeFrameObjectEscapes(llvm::Function &function) {
   for (llvm::Instruction &instruction : llvm::instructions(function)) {
     auto *alloca = llvm::dyn_cast<llvm::AllocaInst>(&instruction);
@@ -1057,9 +1341,61 @@ private:
       return false;
     }
     return provenPreservedCalleeSavedGlobal(store.getValueOperand(), *function,
-                                            base, /*depth=*/0, visiting,
-                                            /*allowLowByteUsed=*/true) !=
+                                             base, /*depth=*/0, visiting,
+                                             /*allowLowByteUsed=*/true) !=
            nullptr;
+  }
+
+  // 逃逸帧安全低区局部 store：严格低于所有逃逸偏移、函数内有重叠 load，
+  // 且同块其后没有可能读取未建模栈实参的调用时，才跳过全位宽初始观察。
+  bool isSafeLowLocalFrameStore(llvm::StoreInst &store) {
+    llvm::Function *function = store.getFunction();
+    if (function == nullptr) {
+      return false;
+    }
+    std::optional<NativeStackAddress> address =
+        frameAddress(store, store.getPointerOperand());
+    if (!address) {
+      return false;
+    }
+    auto *base = llvm::cast<llvm::AllocaInst>(address->Base);
+    auto boundIt = SafeLowFrameBounds.find(base);
+    if (boundIt == SafeLowFrameBounds.end()) {
+      return false;
+    }
+    uint64_t size = Module.getDataLayout()
+                        .getTypeStoreSize(store.getValueOperand()->getType())
+                        .getFixedValue();
+    if (size == 0 || address->Offset < 0 ||
+        address->Offset > boundIt->second ||
+        size > static_cast<uint64_t>(boundIt->second - address->Offset)) {
+      return false;
+    }
+    if (!frameSlotHasOverlappingLoad(*function, base, address->Offset,
+                                     size)) {
+      return false;
+    }
+    for (llvm::Instruction *cursor = store.getNextNode(); cursor != nullptr;
+         cursor = cursor->getNextNode()) {
+      auto *call = llvm::dyn_cast<llvm::CallBase>(cursor);
+      if (call == nullptr || !isAnalyzableCall(*call)) {
+        continue;
+      }
+      llvm::Function *callee = call->getCalledFunction();
+      if (callee == nullptr || callee->isVarArg()) {
+        return false;
+      }
+      if (callee->isDeclaration()) {
+        const NativeExternalPrototype *prototype =
+            Prototypes != nullptr ? lookupNativeExternalPrototype(
+                                        *Prototypes, callee->getName())
+                                  : nullptr;
+        if (prototype == nullptr || prototype->VarArg) {
+          return false;
+        }
+      }
+    }
+    return true;
   }
 
   // 逃逸帧不在 indexFrameAccesses 的常规索引里（那里的 FrameStores 只服务
@@ -1131,7 +1467,22 @@ private:
           frames.push_back(alloca);
         }
       }
-      if (frames.empty() || nativeFrameObjectEscapes(function)) {
+      if (frames.empty()) {
+        continue;
+      }
+      if (nativeFrameObjectEscapes(function)) {
+        // 函数级逃逸时逐帧计算安全低区：只有带 SafeLowBound 的逃逸帧
+        // 进入 FrameBases 并建 store 索引；未逃逸单帧保守保持原函数级
+        // 语义（不进 NonEscapingFrames）。
+        for (llvm::AllocaInst *frame : frames) {
+          FrameEscapeInfo escapeInfo =
+              computeFrameEscapeInfo(*frame, Module.getDataLayout());
+          if (escapeInfo.Escapes && escapeInfo.HasSafeLowBound) {
+            SafeLowFrameBounds[frame] = escapeInfo.SafeLowBound;
+            FrameBases[&function].push_back(frame);
+            indexFrameStoresForBase(frame);
+          }
+        }
         continue;
       }
       for (llvm::AllocaInst *frame : frames) {
@@ -1309,18 +1660,90 @@ private:
   // 被观察的帧 load 把使用闭包反向传播到同帧重叠 store 的 value。未逃逸帧的
   // store 不再直接作为初始观察值，避免 callee-saved 序言保存把入口寄存器拉进
   // 形参。
+  // 小端下把 load 被观察位按重叠字节区间投影到 store value 的位坐标；
+  // 条件不满足时返回 nullopt，调用方保守退回全宽。
+  std::optional<llvm::APInt> projectFrameLoadDemandBits(
+      llvm::LoadInst &load, const llvm::APInt &loadBits,
+      llvm::StoreInst &store, llvm::AllocaInst *base, int64_t loadOffset,
+      uint64_t loadSize) {
+    const llvm::DataLayout &layout = Module.getDataLayout();
+    if (!layout.isLittleEndian()) {
+      return std::nullopt;
+    }
+    llvm::Type *loadType = load.getType();
+    llvm::Value *storeVal = store.getValueOperand();
+    if (llvm::dyn_cast<llvm::IntegerType>(loadType) == nullptr ||
+        llvm::dyn_cast<llvm::IntegerType>(storeVal->getType()) == nullptr) {
+      return std::nullopt;
+    }
+    unsigned storeWidth = valueBitWidth(storeVal);
+    if (storeWidth == 0 ||
+        loadSize > std::numeric_limits<uint64_t>::max() / 8 ||
+        loadBits.getBitWidth() != loadSize * 8) {
+      return std::nullopt;
+    }
+    uint64_t storeSize =
+        layout.getTypeStoreSize(storeVal->getType()).getFixedValue();
+    if (storeSize == 0 ||
+        storeSize > std::numeric_limits<uint64_t>::max() / 8 ||
+        storeWidth != storeSize * 8) {
+      return std::nullopt;
+    }
+    std::optional<NativeStackAddress> storeAddress =
+        frameAddress(store, store.getPointerOperand());
+    if (!storeAddress || storeAddress->Base != base) {
+      return std::nullopt;
+    }
+    __int128 loadBegin = loadOffset;
+    __int128 loadEnd = loadBegin + static_cast<__int128>(loadSize);
+    __int128 storeBegin = storeAddress->Offset;
+    __int128 storeEnd = storeBegin + static_cast<__int128>(storeSize);
+    __int128 overlapBegin = loadBegin > storeBegin ? loadBegin : storeBegin;
+    __int128 overlapEnd = loadEnd < storeEnd ? loadEnd : storeEnd;
+    if (overlapEnd <= overlapBegin) {
+      return llvm::APInt(storeWidth, 0);
+    }
+    uint64_t relBeginBytes = static_cast<uint64_t>(overlapBegin - loadBegin);
+    uint64_t relEndBytes = static_cast<uint64_t>(overlapEnd - loadBegin);
+    uint64_t storeShiftBytes =
+        static_cast<uint64_t>(overlapBegin - storeBegin);
+    if (relEndBytes > std::numeric_limits<unsigned>::max() / 8 ||
+        storeShiftBytes > std::numeric_limits<unsigned>::max() / 8) {
+      return std::nullopt;
+    }
+    unsigned sliceWidth =
+        static_cast<unsigned>((relEndBytes - relBeginBytes) * 8);
+    unsigned storeShift = static_cast<unsigned>(storeShiftBytes * 8);
+    if (sliceWidth == 0 || storeShift >= storeWidth) {
+      return llvm::APInt(storeWidth, 0);
+    }
+    llvm::APInt slice = loadBits
+                            .lshr(static_cast<unsigned>(relBeginBytes * 8))
+                            .zextOrTrunc(sliceWidth);
+    return slice.zextOrTrunc(storeWidth).shl(storeShift);
+  }
+
   bool observeFrameLoad(llvm::LoadInst &load, const llvm::APInt &bits) {
     if (bits.getBitWidth() == 0 || bits.isZero()) {
       return false;
     }
     std::optional<NativeStackAddress> address =
-        nonEscapingFrameAddress(load, load.getPointerOperand());
+        frameAddress(load, load.getPointerOperand());
     if (!address) {
       return false;
     }
     auto *base = llvm::cast<llvm::AllocaInst>(address->Base);
     uint64_t size =
         Module.getDataLayout().getTypeStoreSize(load.getType()).getFixedValue();
+    bool eligible = NonEscapingFrames.count(base) != 0;
+    if (!eligible) {
+      auto boundIt = SafeLowFrameBounds.find(base);
+      if (boundIt == SafeLowFrameBounds.end() || address->Offset < 0 ||
+          address->Offset > boundIt->second ||
+          size > static_cast<uint64_t>(boundIt->second - address->Offset)) {
+        return false;
+      }
+    }
     if (size == 0) {
       return true;
     }
@@ -1328,8 +1751,14 @@ private:
     collectReachingFrameStores(load, base, address->Offset, size,
                                reachingStores);
     for (llvm::StoreInst *store : reachingStores) {
-      enqueue(store->getValueOperand(),
-              fullMaskFor(store->getValueOperand()));
+      std::optional<llvm::APInt> projected = projectFrameLoadDemandBits(
+          load, bits, *store, base, address->Offset, size);
+      if (!projected) {
+        enqueue(store->getValueOperand(),
+                fullMaskFor(store->getValueOperand()));
+      } else if (!projected->isZero()) {
+        enqueue(store->getValueOperand(), *projected);
+      }
     }
     return true;
   }
@@ -2631,6 +3060,9 @@ private:
           // 帧因其他局部缓冲区逃逸时，顶部已证保留的 callee-saved 序言保存
           // 仍不是观察点：它的值不会被任何 load/ptrtoint 使用观察到。
           if (isProvenCalleeSavedFrameStore(*store)) {
+            continue;
+          }
+          if (isSafeLowLocalFrameStore(*store)) {
             continue;
           }
           initializeAddressChain(store->getPointerOperand());
@@ -5895,6 +6327,7 @@ private:
            std::unique_ptr<NativeStackAddressAnalysis>>
       StackAnalyses;
   std::set<llvm::AllocaInst *> NonEscapingFrames;
+  std::map<llvm::AllocaInst *, int64_t> SafeLowFrameBounds;
   std::map<llvm::AllocaInst *, std::vector<FrameStore>> FrameStores;
   std::map<llvm::AllocaInst *,
            std::map<llvm::BasicBlock *, std::vector<FrameStore>>>
