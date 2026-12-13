@@ -885,50 +885,93 @@ NativeLinkedImage NativeLinkedImage::build(const LIEF::ELF::Binary &binary) {
     }
 
     if (image.Arch_ == LIEF::ELF::ARCH::X86_64 &&
-        !globDatFunctions.empty()) {
+        (!globDatFunctions.empty() || !jumpSlots.empty())) {
       const NativeLinkedSection *pltGot = image.findSection(".plt.got");
       if (pltGot != nullptr) {
-        if (pltGot->Size % 16 != 0) {
+        if (pltGot->Size % 8 != 0) {
           image.Notes_.push_back(
               "could not match .plt.got stubs: unexpected section size");
         } else {
-          for (size_t index = 0; index < pltGot->Size / 16; ++index) {
-            uint64_t stubAddress = pltGot->Address + index * 16;
-            std::vector<uint8_t> stubBytes;
-            if (!image.readBytes(stubAddress, 10, stubBytes) ||
-                stubBytes.size() != 10) {
-              continue;
+          // .plt.got stubs come in two x86-64 forms:
+          //  - 16-byte CET: endbr64; jmp *disp(%rip)
+          //    (f3 0f 1e fa ff 25 <disp32>), got = stub + 10 + disp;
+          //  - 8-byte non-CET: jmp *disp(%rip)
+          //    (ff 25 <disp32> 66 90), got = stub + 6 + disp.
+          // Scan at 8-byte granularity so mixed sections and odd counts
+          // of 8-byte stubs (e.g. a 24-byte .plt.got) are handled; a
+          // recognized CET stub advances by its full 16-byte stride.
+          // .plt.got slots are normally GLOB_DAT, but also accept a
+          // JUMP_SLOT slot address as a fallback.
+          std::vector<const NativeRelocatedSlot *> pltGotRelocations =
+              globDatFunctions;
+          for (const NativeRelocatedSlot *slot : jumpSlots) {
+            bool alreadyPresent = std::any_of(
+                pltGotRelocations.begin(), pltGotRelocations.end(),
+                [slot](const NativeRelocatedSlot *candidate) {
+                  return candidate->SlotAddress == slot->SlotAddress;
+                });
+            if (!alreadyPresent) {
+              pltGotRelocations.push_back(slot);
             }
-            // endbr64; jmp *disp(%rip)
-            if (stubBytes[0] != 0xf3 || stubBytes[1] != 0x0f ||
-                stubBytes[2] != 0x1e || stubBytes[3] != 0xfa ||
-                stubBytes[4] != 0xff || stubBytes[5] != 0x25) {
-              continue;
-            }
+          }
+          auto displacementAt = [](const std::vector<uint8_t> &bytes,
+                                   size_t dispOffset) {
             uint32_t rawDisplacement = 0;
             for (size_t byteIndex = 0; byteIndex < 4; ++byteIndex) {
               rawDisplacement |=
-                  static_cast<uint32_t>(stubBytes[6 + byteIndex])
+                  static_cast<uint32_t>(bytes[dispOffset + byteIndex])
                   << (byteIndex * 8);
             }
-            int32_t displacement = static_cast<int32_t>(rawDisplacement);
-            uint64_t gotAddress =
-                stubAddress + 10 + static_cast<int64_t>(displacement);
-            auto relocationIt = std::find_if(
-                globDatFunctions.begin(), globDatFunctions.end(),
-                [gotAddress](const NativeRelocatedSlot *slot) {
-                  return slot->SlotAddress == gotAddress;
-                });
-            if (relocationIt == globDatFunctions.end()) {
-              continue;
+            return static_cast<int32_t>(rawDisplacement);
+          };
+          for (uint64_t offset = 0; offset < pltGot->Size;) {
+            uint64_t stubAddress = pltGot->Address + offset;
+            uint64_t remaining = pltGot->Size - offset;
+            uint64_t stride = 8;
+            bool recognized = false;
+            int64_t instructionLength = 0;
+            int32_t displacement = 0;
+            std::vector<uint8_t> stubBytes;
+            if (remaining >= 10 &&
+                image.readBytes(stubAddress, 10, stubBytes) &&
+                stubBytes.size() == 10 && stubBytes[0] == 0xf3 &&
+                stubBytes[1] == 0x0f && stubBytes[2] == 0x1e &&
+                stubBytes[3] == 0xfa && stubBytes[4] == 0xff &&
+                stubBytes[5] == 0x25) {
+              // endbr64; jmp *disp(%rip)
+              recognized = true;
+              instructionLength = 10;
+              stride = 16;
+              displacement = displacementAt(stubBytes, 6);
+            } else if (remaining >= 6 &&
+                       image.readBytes(stubAddress, 6, stubBytes) &&
+                       stubBytes.size() == 6 && stubBytes[0] == 0xff &&
+                       stubBytes[1] == 0x25) {
+              // jmp *disp(%rip) (non-CET, padded to 8 bytes)
+              recognized = true;
+              instructionLength = 6;
+              stride = 8;
+              displacement = displacementAt(stubBytes, 2);
             }
-            NativeLinkedPltEntry entry;
-            entry.StubAddress = stubAddress;
-            entry.GotAddress = gotAddress;
-            entry.SymbolName = (*relocationIt)->SymbolName;
-            entry.TargetEntityId =
-                findEntityIdByName(entry.SymbolName, false);
-            image.PltEntries_.push_back(std::move(entry));
+            if (recognized) {
+              uint64_t gotAddress = stubAddress + instructionLength +
+                                    static_cast<int64_t>(displacement);
+              auto relocationIt = std::find_if(
+                  pltGotRelocations.begin(), pltGotRelocations.end(),
+                  [gotAddress](const NativeRelocatedSlot *slot) {
+                    return slot->SlotAddress == gotAddress;
+                  });
+              if (relocationIt != pltGotRelocations.end()) {
+                NativeLinkedPltEntry entry;
+                entry.StubAddress = stubAddress;
+                entry.GotAddress = gotAddress;
+                entry.SymbolName = (*relocationIt)->SymbolName;
+                entry.TargetEntityId =
+                    findEntityIdByName(entry.SymbolName, false);
+                image.PltEntries_.push_back(std::move(entry));
+              }
+            }
+            offset += std::min(stride, remaining);
           }
         }
       }
