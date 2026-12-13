@@ -651,6 +651,8 @@ class CanonContext:
             "aligned_internal_callees": [],
             "unadapted_callees": [],
             "dropped_void_call_results": 0,
+            "vararg_tail_adapted": 0,
+            "agg_slot0_aligned": 0,
         }
         self.needed_globals = {}  # name -> def line (insertion ordered)
         self.needed_decls = {}  # decl_name -> decl line
@@ -661,6 +663,12 @@ class CanonContext:
         self.gt_types = []  # %struct lines from gt.ll
         self.gt_ll_text = gt_ll_text
         self.dropped_call_results = {}  # SSA token -> original ret type
+        # aggregate call result SSA -> (scalar SSA, GT ret type, slot0 type)
+        # for calls aligned from a multi-register aggregate return to a
+        # scalar/ptr GT return (only slot 0 / RAX is ever extracted).
+        self.agg_slot0_results = {}
+        self._current_body_lines = []
+        self._gt_tail_cache = {}
         self._bc_nr_checked = set()
         self._parse_gt_ll(gt_ll_text)
         self._gt_noreturn = self._detect_gt_noreturn(gt_ll_text)
@@ -909,6 +917,33 @@ class CanonContext:
                 candidates.append(
                     (50, {"name": fname, "offset": addr - faddr, "kind": "func", "section": ".text"})
                 )
+        # Interval fallback for named globals whose ELF size is 0/unknown:
+        # attribute an interior address to the nearest preceding object in
+        # the same section (bounded by the next object / section end).
+        # Score stays below exact-size interior matches (80/40), GT-constant
+        # interior matches (60) and function interior matches (50), so this
+        # only wins when nothing else resolved the address.
+        for sec_name, (sbase, sdata) in self.cd.section_data.items():
+            if not (sbase <= addr < sbase + len(sdata)):
+                continue
+            same_sec = sorted(
+                (o for o in self.cd.objects if o["section"] == sec_name),
+                key=lambda o: o["addr"])
+            pred = None
+            nxt = None
+            for o in same_sec:
+                if o["addr"] <= addr:
+                    pred = o
+                elif nxt is None:
+                    nxt = o
+                    break
+            if pred is not None and not pred["size"]:
+                end = nxt["addr"] if nxt else sbase + len(sdata)
+                if addr < end:
+                    candidates.append(
+                        (30, {"name": pred["name"], "offset": addr - pred["addr"],
+                              "kind": "global", "section": sec_name}))
+            break
         if candidates:
             candidates.sort(key=lambda p: -p[0])
             res = candidates[0][1]
@@ -1044,6 +1079,50 @@ class CanonContext:
                 return parse_sig_line(defines[gt_name])
         return None
 
+    def _gt_call_tail_types(self, gt_callee_name, n_fixed):
+        """GT vararg tail types per ordinal tail position for a callee.
+
+        Scans the GT pair-function body in ``gt_ll_text`` for call sites
+        to ``gt_callee_name`` and records, for each tail position beyond
+        the ``n_fixed`` fixed parameters, the argument type used there.
+        Only unanimous positions (every GT call site agrees) are kept;
+        a conflicting position yields no entry, so lifted tail arguments
+        there keep their original type.
+        """
+        key = (gt_callee_name, n_fixed)
+        if key in self._gt_tail_cache:
+            return self._gt_tail_cache[key]
+        seen = {}
+        conflict = set()
+        in_gt = False
+        for line in self.gt_ll_text.splitlines():
+            if line.startswith("define "):
+                sig = parse_sig_line(line)
+                in_gt = bool(sig and sig["name"] == self.gt_name)
+                continue
+            if not in_gt:
+                continue
+            if line.strip() == "}":
+                break
+            if not re.search(r"\b(call|invoke)\b", line):
+                continue
+            try:
+                site = parse_call_site(strip_comment(line))
+            except Exception:
+                site = None
+            if site is None or site["name"] != gt_callee_name:
+                continue
+            for oi, atext in enumerate(site["args"][n_fixed:]):
+                tt, _tv = parse_typed_operand(atext)
+                if not tt:
+                    continue
+                if oi in seen and seen[oi] != tt:
+                    conflict.add(oi)
+                seen[oi] = tt
+        result = {oi: t for oi, t in seen.items() if oi not in conflict}
+        self._gt_tail_cache[key] = result
+        return result
+
     def ensure_func_decl(self, decl_name):
         if decl_name in self.needed_decls or decl_name in self.plans.values():
             return
@@ -1141,11 +1220,30 @@ class CanonContext:
             lifted_sig = self.cd.lifted_declares[target]["sig"]
         # decide alignment (level A only)
         gt_sig = None
+        eff_decl_name = decl_name
         if self.level == "A":
             if internal or target.startswith("FUN_"):
                 gt_sig = self.gt_sig_for_name(decl_name)
             elif decl_name in self.gt_declares:
                 gt_sig = self.gt_declares[decl_name]
+            else:
+                # gnulib ``rpl_`` alias: at O2 the compiler may inline
+                # the replacement wrapper (e.g. ``rpl_fcntl``) into the
+                # caller, leaving a direct libc call (``@fcntl``) where
+                # GT calls ``@rpl_fcntl`` (and vice versa).  Alive2
+                # treats differently-named externals as different
+                # functions, so align through the alias when GT
+                # declares exactly that name.  Only used when the
+                # alignment below succeeds; otherwise the kept-lifted
+                # path still uses the original name.
+                alias = None
+                if ("rpl_" + decl_name) in self.gt_declares:
+                    alias = "rpl_" + decl_name
+                elif decl_name.startswith("rpl_") and decl_name[4:] in self.gt_declares:
+                    alias = decl_name[4:]
+                if alias is not None:
+                    eff_decl_name = alias
+                    gt_sig = self.gt_declares[alias]
             if gt_sig is not None and lifted_sig is not None:
                 # Align to the GT signature whenever it is simple, even
                 # when the lifted side is a pure ``(...)`` vararg stub
@@ -1183,15 +1281,15 @@ class CanonContext:
                             ok = False
                             break
                 if ok:
-                    nr = self.is_noreturn_name(decl_name)
+                    nr = self.is_noreturn_name(eff_decl_name)
                     return {
-                        "decl_name": decl_name,
+                        "decl_name": eff_decl_name,
                         # Self-recursion: the GT wrapper defined in this
                         # module provides @<gt_name>; declaring it again
                         # would be an invalid redefinition.
                         "decl_line": None
-                        if decl_name == self.gt_name
-                        else self._decl_line(decl_name, gt_sig, noreturn=nr),
+                        if eff_decl_name == self.gt_name
+                        else self._decl_line(eff_decl_name, gt_sig, noreturn=nr),
                         "aligned": True,
                         "internal": internal,
                         "ret": gt_sig["ret"],
@@ -1201,6 +1299,11 @@ class CanonContext:
                         "noreturn": nr,
                         "gt_sig": gt_sig,
                         "lifted_sig": lifted_sig,
+                        "gt_tail_types": (
+                            self._gt_call_tail_types(
+                                eff_decl_name, len(gt_sig["param_types"]))
+                            if gt_sig["vararg"] else {}
+                        ),
                         "unadapted_reason": "",
                     }
         # kept lifted signature
@@ -1282,6 +1385,12 @@ class CanonContext:
             self.stats["metadata_stripped"] += n_meta
             line = strip_all_metadata(line)
         line = strip_attr_groups(line)
+
+        # slot-0 extract of an aggregate call result aligned to a
+        # scalar GT return (see transform_call_line)
+        rewritten = self._rewrite_agg_extract(line)
+        if rewritten != line:
+            return rewritten
 
         is_store = re.match(r"\s*store\b", line) is not None
         is_select = re.search(r"\bselect\s+i1\b", line) is not None
@@ -1407,6 +1516,70 @@ class CanonContext:
                             changed = True
         return addr_ints
 
+    # --- aggregate-return slot-0 alignment ------------------------------
+    def _agg_slot0_type(self, agg_type):
+        """First component type of a ``{...}`` aggregate type, or None."""
+        t = (agg_type or "").strip()
+        if t.startswith("{") and t.endswith("}"):
+            parts = split_top_level(t[1:-1])
+            if parts:
+                return parts[0].strip()
+        return None
+
+    def _agg_slot0_uses_ok(self, result_name, orig_ret):
+        """Slot-0 type if every non-definition use of ``result_name``
+        in the current body is ``extractvalue ..., 0``; otherwise None.
+        Zero extract uses (a dead aggregate result) also returns the
+        slot type: the aligned scalar call then simply goes unused.
+        """
+        slot0 = self._agg_slot0_type(orig_ret)
+        if slot0 is None:
+            return None
+        body = getattr(self, "_current_body_lines", []) or []
+        tok_re = re.compile(re.escape(result_name) + r"(?![A-Za-z0-9_.$-])")
+        def_re = re.compile(
+            r"^\s*" + re.escape(result_name) + r"(?![A-Za-z0-9_.$-])\s*=")
+        ext_re = re.compile(
+            r"extractvalue\s+\{[^}]*\}\s+" + re.escape(result_name)
+            + r"(?![A-Za-z0-9_.$-])\s*,\s*(\d+)")
+        for line in body:
+            if not tok_re.search(line):
+                continue
+            if def_re.match(line):
+                if len(tok_re.findall(line)) > 1:
+                    return None  # also used as an operand on its def line
+                continue
+            em = ext_re.search(line)
+            if em and em.group(1) == "0" and len(tok_re.findall(line)) == 1:
+                continue
+            return None
+        return slot0
+
+    def _rewrite_agg_extract(self, line):
+        """Rewrite ``%x = extractvalue {..} %agg, 0`` for an aligned
+        aggregate result into a conversion of the scalar call result."""
+        if not self.agg_slot0_results:
+            return line
+        m = re.match(
+            r'^(\s*)(' + SSA_RE + r')\s*=\s*extractvalue\s+\{[^}]*\}\s+'
+            r'(' + SSA_RE + r')\s*,\s*0\s*$', line.rstrip())
+        if not m:
+            return line
+        # group 2/4 are the outer SSA captures (3/5 are SSA_RE inners)
+        indent, res_tok, agg_tok = m.group(1), m.group(2), m.group(4)
+        entry = self.agg_slot0_results.get(agg_tok)
+        if entry is None:
+            return line
+        fresh_res, new_ret, slot0 = entry
+        if new_ret == slot0:
+            rhs = f"bitcast {new_ret} {fresh_res} to {slot0}"
+        else:
+            rhs = conv_rhs(new_ret, slot0, fresh_res)
+            if rhs is None:
+                return line
+        self.stats["agg_slot0_aligned"] += 1
+        return f"{indent}{res_tok} = {rhs}"
+
     # --- call transformation ----------------------------------------------
     def transform_call_line(self, line, addr_int_ssas):
         """Return list of output lines (insertions + rebuilt call)."""
@@ -1465,8 +1638,20 @@ class CanonContext:
                     if gp and "signext" in gp["attrs"]:
                         signext = True
             elif plan["vararg"]:
-                des_type = None
+                # Extra vararg argument: adapt to the GT call-site type
+                # at this tail ordinal when GT uses it unanimously
+                # (e.g. lifted ``i64 3`` vs GT ``i32 3`` for
+                # ``@rpl_fcntl(i32, i32, ...)``); otherwise keep the
+                # lifted type.  ``_transform_arg`` emits the
+                # trunc/zext/inttoptr conversion (or a wrapped
+                # constant) as needed.
+                tail_types = plan.get("gt_tail_types") or {}
+                des_type = tail_types.get(idx - len(plan["param_types"]))
                 signext = False
+                if des_type is not None:
+                    first_tok = split_ws_top(raw_arg.strip())
+                    if first_tok and first_tok[0] != des_type:
+                        self.stats["vararg_tail_adapted"] += 1
             else:
                 # lifted passes more args than the aligned signature:
                 # drop extras (stack/register artefacts of the lifter)
@@ -1508,13 +1693,31 @@ class CanonContext:
         elif result_name and new_ret == orig_ret:
             out.append(f"{indent}{result_name} = {call_core}")
         elif result_name:
+            # Multi-register aggregate return aligned to a scalar/ptr
+            # GT return: the old ``bitcast <scalar> to {..}`` is invalid
+            # IR (this is what sent quotearg_colon from level A to B).
+            # When every use extracts slot 0 only, keep the scalar
+            # result in a fresh SSA and rewrite those extracts in
+            # ``generic_line``/the ``build`` post-pass.
+            slot0 = None
+            if is_aggregate_type(orig_ret):
+                cand = self._agg_slot0_uses_ok(result_name, orig_ret)
+                if cand is not None and (
+                    cand == new_ret
+                    or ((new_ret == "ptr" or int_bits(new_ret) is not None)
+                        and (cand == "ptr" or int_bits(cand) is not None))
+                ):
+                    slot0 = cand
             fresh_res = self.fresh("canon.res")
             out.append(f"{indent}{fresh_res} = {call_core}")
-            rhs = conv_rhs(new_ret, orig_ret, fresh_res)
-            if rhs is None:
-                out.append(f"{indent}{result_name} = bitcast {new_ret} {fresh_res} to {orig_ret}")
+            if slot0 is not None:
+                self.agg_slot0_results[result_name] = (fresh_res, new_ret, slot0)
             else:
-                out.append(f"{indent}{result_name} = {rhs}")
+                rhs = conv_rhs(new_ret, orig_ret, fresh_res)
+                if rhs is None:
+                    out.append(f"{indent}{result_name} = bitcast {new_ret} {fresh_res} to {orig_ret}")
+                else:
+                    out.append(f"{indent}{result_name} = {rhs}")
         else:
             if new_ret == "void":
                 out.append(f"{indent}{call_core}")
@@ -1635,6 +1838,8 @@ class CanonContext:
     def build(self, lifted_sig, body_lines, gt_sig):
         self.build_plans(body_lines)
         self.dropped_call_results = {}
+        self.agg_slot0_results = {}
+        self._current_body_lines = body_lines
         addr_int_ssas = self.compute_addr_int_ssas(body_lines)
         out_body = []
         for line in body_lines:
@@ -1655,6 +1860,9 @@ class CanonContext:
         # the finished body as a post-pass as well.
         if self.dropped_call_results:
             out_body = [self._replace_dropped_results(l) for l in out_body]
+        # Same for slot-0 extracts printed before their call line.
+        if self.agg_slot0_results:
+            out_body = [self._rewrite_agg_extract(l) for l in out_body]
         self.stats["dropped_void_call_results"] = len(self.dropped_call_results)
         # _lifted header
         lifted_params = []
@@ -3557,6 +3765,15 @@ def apply_fix1(li_text, gt_text):
                 break
             ctr[0] += 1
             discard = f"%_v2bign{ctr[0]}"
+            # Preserve the original result SSA when the lifted call
+            # has one: this stage is reached either with equal return
+            # types (vararg-tail-only adaptation, e.g. ``dup_safer``)
+            # or with a void->value flip where the lifted call has no
+            # result and the discard SSA is required.  Replacing a
+            # live result with the discard name left its uses
+            # undefined, failed verification, and silently fell back
+            # to the pre-fix1 text (L0_v2_copy).
+            res_tok = site["result"] if site["result"] else discard
             cc = (gh["cc"] + " ") if gh.get("cc") else ""
             if gh["ret"] == "void":
                 # Bare void call; the lifted result (if any) is dropped
@@ -3572,11 +3789,11 @@ def apply_fix1(li_text, gt_text):
                     dropped_results.append((site["result"], lh["ret"]))
             elif gh["vararg"]:
                 fntype = f"{gh['ret']} ({', '.join(gt_types + ['...'])})"
-                new_line = (f"{site['indent']}{discard} = {site['tail']}{site['kw']} "
+                new_line = (f"{site['indent']}{res_tok} = {site['tail']}{site['kw']} "
                             f"{cc}{fntype} {site['callee_token']}({', '.join(adapted)})"
                             f"{site['suffix']}")
             else:
-                new_line = (f"{site['indent']}{discard} = {site['tail']}{site['kw']} "
+                new_line = (f"{site['indent']}{res_tok} = {site['tail']}{site['kw']} "
                             f"{cc}{gh['ret']} {site['callee_token']}({', '.join(adapted)})"
                             f"{site['suffix']}")
             stats["fix1_call_sites"] += 1
