@@ -366,6 +366,107 @@ def conv_rhs(src, dst, expr, signext=False):
         return f"{op} {src} {expr} to {dst}"
     return f"bitcast {src} {expr} to {dst}"
 
+# --- SysV AMD64 argument-register mapping for the GT wrapper -----------
+# When the lifter drops leading dead GT parameters, the surviving lifted
+# parameters keep their SysV register names (%RSI.arg, %RDX.arg, ...), so
+# binding wrapper arguments by position (0, 1, ...) feeds the wrong GT
+# argument (e.g. get_permissions: name/desc passed as mode/ctx).  Map by
+# register slot instead: integer/pointer GT params take RDI, RSI, RDX,
+# RCX, R8, R9 in order, float GT params take XMM0..XMM7, further params
+# take stack slots in GT order.
+SYSV_INT_REG_NAMES = ("RDI", "RSI", "RDX", "RCX", "R8", "R9")
+SYSV_FLOAT_REG_NAMES = tuple(f"XMM{i}" for i in range(8))
+_SYSV_REG_NAME_RE = re.compile(r"^(RDI|RSI|RDX|RCX|R8|R9|XMM[0-7])(?:\.|$)")
+_SYSV_STACK_PLUS_RE = re.compile(r"^stack\+(\d+)(?:\.|$)")
+_SYSV_STACK_IDX_RE = re.compile(r"^stack_(\d+)(?:\.|$)")
+
+def _sysv_param_class(ptype):
+    """``int`` / ``float`` SysV argument class of a type, or None."""
+    if ptype in FLOAT_TYPES:
+        return "float"
+    if ptype == "ptr" or int_bits(ptype) is not None:
+        return "int"
+    return None
+
+def _sysv_slot_from_param_name(name):
+    """Decode the SysV slot encoded in a lifted parameter name.
+
+    Returns a register name (``RDI``..``R9``, ``XMM0``..``XMM7``), a
+    ``("stack", k)`` tuple (``stack+8`` is the first stack argument,
+    i.e. ``stack_0``), or None when the name carries no slot.
+    """
+    if not name:
+        return None
+    bare = name[1:] if name.startswith("%") else name
+    if len(bare) >= 2 and bare[0] == '"' and bare[-1] == '"':
+        bare = bare[1:-1]
+    m = _SYSV_STACK_PLUS_RE.match(bare)
+    if m:
+        off = int(m.group(1))
+        if off >= 8 and off % 8 == 0:
+            return ("stack", off // 8 - 1)
+        return None
+    m = _SYSV_STACK_IDX_RE.match(bare)
+    if m:
+        return ("stack", int(m.group(1)))
+    m = _SYSV_REG_NAME_RE.match(bare.upper())
+    if m:
+        return m.group(1)
+    return None
+
+def _sysv_gt_slot_map(gt_params):
+    """Map SysV slot -> GT parameter index, or None if unclassifiable."""
+    slot_to_gt = {}
+    stack_gts = []
+    n_int = n_float = 0
+    for idx, p in enumerate(gt_params):
+        cls = _sysv_param_class(p["type"])
+        if cls is None:
+            return None
+        if cls == "int":
+            if n_int < len(SYSV_INT_REG_NAMES):
+                slot_to_gt[SYSV_INT_REG_NAMES[n_int]] = idx
+            else:
+                stack_gts.append(idx)
+            n_int += 1
+        else:
+            if n_float < len(SYSV_FLOAT_REG_NAMES):
+                slot_to_gt[SYSV_FLOAT_REG_NAMES[n_float]] = idx
+            else:
+                stack_gts.append(idx)
+            n_float += 1
+    for k, idx in enumerate(stack_gts):
+        slot_to_gt[("stack", k)] = idx
+    return slot_to_gt
+
+def _sysv_wrapper_arg_map(gt_params, lifted_params):
+    """Per-lifted-parameter GT index by SysV register name, or None.
+
+    All-or-nothing: every lifted parameter must decode to a distinct
+    GT slot of the same argument class.  Any doubt (unrecognized name,
+    duplicate slot, missing GT slot, class mismatch) returns None and
+    the caller falls back to the original positional binding.
+    """
+    if not lifted_params:
+        return None
+    slot_to_gt = _sysv_gt_slot_map(gt_params)
+    if slot_to_gt is None:
+        return None
+    result = []
+    seen = set()
+    for lp in lifted_params:
+        slot = _sysv_slot_from_param_name(lp["name"])
+        if slot is None or slot not in slot_to_gt:
+            return None
+        gt_idx = slot_to_gt[slot]
+        if gt_idx in seen:
+            return None
+        if _sysv_param_class(lp["type"]) != _sysv_param_class(gt_params[gt_idx]["type"]):
+            return None
+        seen.add(gt_idx)
+        result.append(gt_idx)
+    return result
+
 def strip_notdec_metadata(line):
     new = re.sub(r"!notdec\.[A-Za-z0-9_.]*\s*!\d+", "", line)
     return new
@@ -1921,17 +2022,24 @@ class CanonContext:
         param_decls = [f"{p['type']} %gt_arg{i}" for i, p in enumerate(gt_params)]
         lines.append(f"define {cc}{gt_sig['ret']} @{self.gt_name}({', '.join(param_decls)}) {{")
         lines.append("entry:")
+        # Bind by SysV register slot when every lifted parameter name
+        # decodes to one (dead leading GT params are then skipped, e.g.
+        # %RDX.arg -> %gt_arg2); otherwise keep positional binding.
+        reg_map = _sysv_wrapper_arg_map(gt_params, lifted_params)
         call_args = []
         for i, lp in enumerate(lifted_params):
             lt = lp["type"]
-            if i < len(gt_params):
-                gt_t = gt_params[i]["type"]
-                src = f"%gt_arg{i}"
+            gt_idx = reg_map[i] if reg_map is not None else i
+            if gt_idx < len(gt_params):
+                gt_t = gt_params[gt_idx]["type"]
+                src = f"%gt_arg{gt_idx}"
+                if reg_map is not None and gt_idx != i:
+                    notes.append(f"arg{i}<-gt_arg{gt_idx}")
                 if gt_t == lt:
                     call_args.append(f"{lt} {src}")
                 elif re.fullmatch(r"%[A-Za-z0-9_.$-]+", src):
                     fr = self.fresh("canon.wrap")
-                    signext = "signext" in gt_params[i]["attrs"]
+                    signext = "signext" in gt_params[gt_idx]["attrs"]
                     rhs = conv_rhs(gt_t, lt, src, signext=signext) or f"bitcast {gt_t} {src} to {lt}"
                     lines.append(f"  {fr} = {rhs}")
                     call_args.append(f"{lt} {fr}")
@@ -1941,7 +2049,11 @@ class CanonContext:
             else:
                 call_args.append(f"{lt} {'null' if lt == 'ptr' else '0'}")
                 notes.append(f"arg{i}:lifted_extra_{lt}_zero")
-        for i in range(len(lifted_params), len(gt_params)):
+        if reg_map is not None:
+            dropped_gt = [i for i in range(len(gt_params)) if i not in set(reg_map)]
+        else:
+            dropped_gt = list(range(len(lifted_params), len(gt_params)))
+        for i in dropped_gt:
             notes.append(f"arg{i}:gt_only_{gt_params[i]['type']}_dropped")
         vararg_suffix = ""
         if lifted_sig["vararg"]:
