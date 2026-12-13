@@ -770,6 +770,7 @@ class CanonContext:
             "aligned_internal_callees": [],
             "unadapted_callees": [],
             "dropped_void_call_results": 0,
+            "sysv_callee_binding": 0,
             "vararg_tail_adapted": 0,
             "agg_slot0_aligned": 0,
             "indirect_calls_aligned": 0,
@@ -2064,8 +2065,47 @@ class CanonContext:
 
         insertions = []
         arg_strs = split_top_level(args_str) if args_str.strip() else []
+        # SysV-slot binding for an aligned internal callee whose
+        # lifted signature keeps only a subset of the GT parameters
+        # (leading dead GT params dropped by the lifter, e.g.
+        # ``FUN_10740(i32 %RDX.arg, i64 %RCX.arg)`` for GT
+        # ``get_permissions(ptr, i32, i32, ptr)``): place each lifted
+        # argument at its true GT index (RDX -> 2, RCX -> 3) and pad
+        # the skipped positions with 0/null.  Padding a skipped
+        # position only becomes an EQ proof when ``apply_fix2`` drops
+        # that position as GT-verified dead (``dead_map``); a skipped
+        # non-dead parameter still mismatches GT's live argument and
+        # verifies NEQ, so no EQ is ever fabricated here.  The mapping
+        # is all-or-nothing (``_sysv_wrapper_arg_map``): any lifted
+        # parameter without a decodable, distinct, class-matching
+        # SysV slot falls back to the positional binding below.
+        sysv_map = None
+        if (plan.get("aligned") and plan.get("internal")
+                and plan.get("gt_sig") and plan.get("lifted_sig")
+                and not plan["vararg"] and not plan["lifted_sig"]["vararg"]
+                and len(plan["lifted_sig"]["params"]) < len(plan["gt_sig"]["params"])
+                and len(arg_strs) == len(plan["lifted_sig"]["params"])
+                and not any(a.strip() == "..." for a in arg_strs)):
+            sysv_map = _sysv_wrapper_arg_map(
+                plan["gt_sig"]["params"], plan["lifted_sig"]["params"])
         new_args = []
-        for idx, raw_arg in enumerate(arg_strs):
+        if sysv_map is not None:
+            new_args = [f"{ptype} {'null' if ptype == 'ptr' else '0'}"
+                        for ptype in plan["param_types"]]
+            for lifted_idx, raw_arg in enumerate(arg_strs):
+                gt_idx = sysv_map[lifted_idx]
+                des_type = plan["param_types"][gt_idx]
+                gp = (plan["gt_sig"]["params"][gt_idx]
+                      if gt_idx < len(plan["gt_sig"]["params"]) else None)
+                signext = bool(gp and "signext" in gp["attrs"])
+                new_arg, ins = self._transform_arg(
+                    raw_arg, des_type, insertions, signext=signext)
+                insertions.extend(ins)
+                if new_arg is not None:
+                    new_args[gt_idx] = new_arg
+            self.stats["sysv_callee_binding"] = (
+                self.stats.get("sysv_callee_binding", 0) + 1)
+        for idx, raw_arg in enumerate([] if sysv_map is not None else arg_strs):
             if idx < len(plan["param_types"]):
                 des_type = plan["param_types"][idx]
                 signext = False
@@ -2097,8 +2137,10 @@ class CanonContext:
             insertions.extend(ins)
             if new_arg is not None:
                 new_args.append(new_arg)
-        # pad missing fixed args for aligned callees
-        if plan["aligned"] and len(arg_strs) < len(plan["param_types"]):
+        # pad missing fixed args for aligned callees (the SysV path
+        # above already filled every GT position)
+        if (sysv_map is None and plan["aligned"]
+                and len(arg_strs) < len(plan["param_types"])):
             for ptype in plan["param_types"][len(arg_strs) :]:
                 new_args.append(f"{ptype} {'null' if ptype == 'ptr' else '0'}")
 
@@ -2936,7 +2978,93 @@ def ssa_width_from_def(rhs):
         return None
     return None
 
-def demanded_bits_in_function(body_lines, tracked_results):
+def _trace_single_store_allocas(body_lines):
+    """Trace single-store non-escaping local ``alloca`` slots.
+
+    Returns ``(load_src, qualified_slots)`` where ``load_src`` maps
+    each load-result SSA of a qualified slot to the SSA stored into
+    that slot, and ``qualified_slots`` is the set of qualifying slot
+    SSA tokens.  A slot qualifies only when it has exactly one store
+    in the body and every other mention is its ``alloca`` definition
+    or a ``load`` from it (debug/lifetime mentions are ignored); any
+    escape -- passed to a call, stored to memory, GEP'd, cast,
+    ``ptrtoint``'d, used by a phi/select/other instruction, or more
+    than one store -- disqualifies the slot, and the caller keeps
+    the conservative full-width demand for its stored value.
+    """
+    slots = []
+    for line in body_lines:
+        m = re.match(r'\s*(%("[^"]+"|[^\s=]+))\s*=\s*(.+)$', strip_comment(line))
+        if m and m.group(3).strip().startswith("alloca"):
+            if m.group(1) not in slots:
+                slots.append(m.group(1))
+    load_src = {}
+    qualified = set()
+    for slot in slots:
+        slot_pat = re.compile(re.escape(slot) + r"(?![A-Za-z0-9_.$-])")
+        stores = []
+        loads = []
+        ok = True
+        for raw_line in body_lines:
+            line = strip_comment(raw_line)
+            if not slot_pat.search(line):
+                continue
+            s = line.strip()
+            if (s.startswith("#dbg") or "@llvm.dbg." in line
+                    or "@llvm.lifetime." in line):
+                continue
+            dm = re.match(r'\s*(%("[^"]+"|[^\s=]+))\s*=\s*(.+)$', line)
+            # the alloca definition itself (single mention)
+            if (dm and dm.group(1) == slot
+                    and len(slot_pat.findall(line)) == 1
+                    and dm.group(3).strip().startswith("alloca")):
+                continue
+            # the single store: `store <ty> <val>, ptr %slot[, ...]`
+            if s.startswith("store ") and len(slot_pat.findall(line)) == 1:
+                segs = split_top_level(s[len("store"):].strip())
+                value_tok = None
+                ptr_tok = None
+                if len(segs) >= 2:
+                    val_toks = split_ws_top(segs[0].strip())
+                    if val_toks:
+                        value_tok = val_toks[-1].rstrip(",")
+                    ptr_toks = split_ws_top(segs[1].strip())
+                    ptr_ssa = [t for t in ptr_toks if t.startswith("%")]
+                    if ptr_ssa:
+                        ptr_tok = ptr_ssa[0].rstrip(",")
+                if ptr_tok == slot and value_tok is not None:
+                    stores.append(value_tok)
+                    continue
+                ok = False
+                break
+            # a load from the slot: `%v = load <ty>, ptr %slot[, ...]`
+            if (dm and len(slot_pat.findall(line)) == 1
+                    and dm.group(3).strip().startswith("load")):
+                rhs = dm.group(3).strip()
+                segs = split_top_level(rhs[len("load"):].strip())
+                ptr_tok = None
+                if len(segs) >= 2:
+                    ptr_ssa = [t for t in split_ws_top(segs[1].strip())
+                               if t.startswith("%")]
+                    if ptr_ssa:
+                        ptr_tok = ptr_ssa[0].rstrip(",")
+                if ptr_tok == slot:
+                    loads.append(dm.group(1))
+                    continue
+                ok = False
+                break
+            ok = False
+            break
+        if ok and len(stores) == 1:
+            qualified.add(slot)
+            if stores[0].startswith("%"):
+                for loaded in loads:
+                    load_src[loaded] = stores[0]
+    return load_src, qualified
+
+
+def demanded_bits_in_function(body_lines, tracked_results,
+                              callee_param_widths=None):
     """Backward demanded-bits fixpoint for one GT function body.
 
     ``tracked_results``: {result_ssa: width_bits} for calls to pair
@@ -2947,6 +3075,14 @@ def demanded_bits_in_function(body_lines, tracked_results):
     operands); shifts shift it; phi/select/freeze/bitcast propagate;
     zext/sext demand the full source width; icmp demands full operand
     width; ret/store/call-arg/switch/br terminals demand full width.
+
+    ``callee_param_widths`` (optional ``{callee: {arg_idx: width}}``)
+    narrows a direct-call argument terminal to the callee parameter's
+    proven demanded width instead of the full argument width; a
+    missing callee/index keeps the full demand.  Single-store
+    non-escaping local ``alloca`` slots (``_trace_single_store_allocas``,
+    the O0 spill shape) propagate a load's demand to the stored SSA
+    instead of the store terminal demanding the full width.
     """
     def_infos = {}   # result ssa -> (op, rhs, [operand ssas])
     widths = dict(tracked_results)
@@ -2966,6 +3102,8 @@ def demanded_bits_in_function(body_lines, tracked_results):
             w = ssa_width_from_def(rhs)
             if w:
                 widths[result] = w
+
+    alloca_load_src, alloca_qualified = _trace_single_store_allocas(body_lines)
 
     def full_mask(ssa):
         w = widths.get(ssa)
@@ -3005,6 +3143,21 @@ def demanded_bits_in_function(body_lines, tracked_results):
                         changed = True
                 continue
             if s.startswith("store "):
+                # A store into a qualified single-store non-escaping
+                # alloca slot does not by itself demand the stored
+                # value: the slot's load(s) propagate their (possibly
+                # narrowed) demand to it below.  Any other store --
+                # escaping slot or plain memory -- stays a full-width
+                # terminal.
+                _segs = split_top_level(s[len("store"):].strip())
+                _ptr_tok = None
+                if len(_segs) >= 2:
+                    _ptr_ssa = [t for t in split_ws_top(_segs[1].strip())
+                                if t.startswith("%")]
+                    if _ptr_ssa:
+                        _ptr_tok = _ptr_ssa[0].rstrip(",")
+                if _ptr_tok is not None and _ptr_tok in alloca_qualified:
+                    continue
                 sm = re.search(r"store\s+(?:volatile\s+)?\S+\s+(" + SSA_RE + r")\s*,", s)
                 if sm:
                     ssa = sm.group(1)
@@ -3034,7 +3187,7 @@ def demanded_bits_in_function(body_lines, tracked_results):
                     oi = rest.index("(", callee.start())
                     ci = cp.find_matching(rest, oi)
                     if ci > 0:
-                        for arg in cp.split_top_level(rest[oi + 1:ci]):
+                        for ai, arg in enumerate(cp.split_top_level(rest[oi + 1:ci])):
                             atoks = cp.split_ws_top(arg.strip())
                             for t in atoks:
                                 if t.startswith("%"):
@@ -3047,6 +3200,20 @@ def demanded_bits_in_function(body_lines, tracked_results):
                                 aw = int_bits(atoks[0]) if atoks else None
                                 if ssa not in widths and aw:
                                     widths[ssa] = aw
+                                cw = None
+                                if callee_param_widths:
+                                    _cmap = callee_param_widths.get(callee.group(1))
+                                    if _cmap is not None:
+                                        cw = _cmap.get(ai)
+                                if cw is not None:
+                                    # GT-proven callee param width: the
+                                    # argument's bits at/above cw are
+                                    # unobservable through this call.
+                                    eff = min(cw, aw) if aw else cw
+                                    cmask = (1 << eff) - 1 if eff and eff > 0 else 0
+                                    if cmask and add_demand(ssa, cmask):
+                                        changed = True
+                                    continue
                                 fm = full_mask(ssa)
                                 if fm and add_demand(ssa, fm):
                                     changed = True
@@ -3131,6 +3298,16 @@ def demanded_bits_in_function(body_lines, tracked_results):
                 # arguments already handled as terminals; result demand
                 # does not flow into callee arguments beyond that.
                 continue
+            elif op == "load" and result in alloca_load_src:
+                # Qualified single-store non-escaping alloca: the
+                # loaded value is the stored SSA, so the load's
+                # demand (already narrowed by its consumers, e.g. a
+                # following trunc) flows to the stored value.  A
+                # full-width consumer demands the full mask here, so
+                # the stored value keeps its full width.
+                src_ssa = alloca_load_src.get(result)
+                if src_ssa and add_demand(src_ssa, dres):
+                    changed = True
             else:
                 for o in operands:
                     fm = full_mask(o)
@@ -3150,7 +3327,18 @@ def mask_to_width(mask, full_width):
 def analyze_demanded(targets, bc_paths, exported_names=None):
     """targets: {gt_name: gt_ret_type}; bc_paths: GT bitcode files to
     scan for call sites; exported_names: never-relax names.
-    Returns per-name demanded info."""
+    Returns per-name demanded info.
+
+    Every GT body in ``bc_paths`` counts as a potential caller --
+    including bodies whose functions turn out not to be linked into
+    this binary.  That over-approximation is deliberate: it is the
+    soundness oracle for return relaxation (e.g. ``nstrftime`` in
+    ``stat`` keeps demanded width 32 from ``debug_strfdatetime``
+    even though that function is not in the binary, and must not be
+    relaxed to ``void``).  Narrowing the scan to a guessed caller
+    set proved unsound in practice (name mismatches silently drop
+    real demand), so no caller-name filtering is done here.
+    """
     exported = set(exported_names or ())
     bcs = [p for p in (bc_paths or []) if p and os.path.exists(p)]
     # per target: list of per-call demanded widths, address-taken flag
@@ -3258,16 +3446,27 @@ def analyze_demanded(targets, bc_paths, exported_names=None):
     return out
 
 def decide_unified(gt_ret, lifted_ret, demanded_width, never_relax):
-    """Return (unified_ret, relaxed_ret_or_None, over_pruned_bool)."""
+    """Return (unified_ret, relaxed_ret_or_None, over_pruned_bool).
+
+    The ``-> void`` relaxation (a lifted ``void`` return unified to
+    ``void``) is allowed for *any* non-void GT return -- integer,
+    ``ptr`` (``cache_stat_init``: GT ``ptr`` vs lifted ``void``) or
+    otherwise -- exactly when no GT caller demands any return bits
+    (``demanded_width == 0``) and the name is not never-relax
+    (``main`` / exported / feature disabled).  Narrower-integer
+    unification below remains integer-only.
+    """
     W, L = int_bits(gt_ret), int_bits(lifted_ret)
-    if never_relax or W is None:
-        return gt_ret, None, False
     if gt_ret == "void":
         return "void", None, False
+    if never_relax:
+        return gt_ret, None, False
     if lifted_ret == "void":
         if demanded_width == 0:
             return "void", f"{gt_ret}->void", False
         return gt_ret, None, True
+    if W is None:
+        return gt_ret, None, False
     if L is not None and L < W:
         if demanded_width == 0:
             return "void", f"{gt_ret}->void", False
@@ -4216,9 +4415,162 @@ def build_dead_map(bc_paths, workers=8):
         final = new_final
     return {name: sorted(v) for name, v in final.items()}
 
-def apply_fix2(gt_text, li_text, pair_func, dead_map):
-    """Project dead callee params out of both modules.  Returns texts+stats."""
+def _merge_demanded_param_width_entries(per_file_results):
+    """Merge per-bitcode param-width summaries into one map.
+
+    ``per_file_results`` is a list of ``{func: {"param_types": [...],
+    "widths": {idx: width}}}`` dicts.  An index is kept only when
+    every definition of the name agrees on that parameter's type,
+    has that parameter, and proves a demanded width below the type
+    width; the merged width is the maximum over definitions, so a
+    single definition demanding more bits vetoes the narrowing.
+    """
+    by_name = collections.defaultdict(list)
+    for funcs in per_file_results or []:
+        for name, info in (funcs or {}).items():
+            by_name[name].append(info)
+    out = {}
+    for name, defs in by_name.items():
+        idxs = set()
+        for d in defs:
+            idxs.update((d.get("widths") or {}).keys())
+        entry = {}
+        for idx in sorted(idxs):
+            types = []
+            widths = []
+            ok = True
+            for d in defs:
+                pts = d.get("param_types") or []
+                if idx >= len(pts):
+                    ok = False
+                    break
+                types.append(pts[idx])
+                w = (d.get("widths") or {}).get(idx)
+                if w is None:
+                    ok = False
+                    break
+                widths.append(w)
+            if not ok or len(set(types)) != 1:
+                continue
+            W = int_bits(types[0])
+            if W is None:
+                continue
+            w = max(widths) if widths else W
+            if w < W:
+                entry[idx] = w
+        if entry:
+            out[name] = entry
+    return out
+
+def _analyze_bc_param_widths(arg):
+    """Per-bitcode ``{func: {"param_types", "widths"}}`` summary.
+
+    ``arg`` is ``(path, callee_param_widths_snapshot)``.  The file is
+    disassembled, debug-stripped and run through ``mem2reg,dce`` (the
+    same normalization as ``_analyze_bc``, so O0 alloca spill chains
+    collapse to direct SSA uses -- with the alloca tracing in
+    ``demanded_bits_in_function`` as a second line of defence).  Each
+    named integer parameter is tracked through
+    ``demanded_bits_in_function``; its demanded width is the highest
+    demanded bit (``mask.bit_length()``), capped at the type width.
+    When the ``mem2reg`` run fails or a parameter has no name, the
+    width is the full type width (no narrowing is ever claimed).
+    """
+    path, callee_widths = arg
+    try:
+        r = subprocess.run([LLVM_DIS, path, "-o", "-"], capture_output=True,
+                           text=True, timeout=60)
+        if r.returncode != 0:
+            return {}
+        raw = "\n".join(l for l in r.stdout.splitlines()
+                        if not l.lstrip().startswith("#dbg"))
+        text, _strip_stats = cv2.strip_text(raw)
+    except Exception:
+        return {}
+    ok, opt_text, _err = cv2.opt_pass(text, "mem2reg,dce", suffix="pwidth")
+    body_text = opt_text if ok else text
+    funcs = {}
+    lines = body_text.splitlines()
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        if line.lstrip().startswith("define "):
+            h = cv2.parse_header(line)
+            body = [line]
+            i += 1
+            while i < len(lines) and lines[i].strip() != "}":
+                body.append(lines[i])
+                i += 1
+            if h is not None:
+                param_types = [t for (t, _n) in h["params"]]
+                widths = {}
+                for idx, (ptype, pname) in enumerate(h["params"]):
+                    W = int_bits(ptype)
+                    if W is None:
+                        continue
+                    if not ok or not pname:
+                        widths[idx] = W
+                        continue
+                    masks = demanded_bits_in_function(
+                        body, {pname: W}, callee_param_widths=callee_widths)
+                    mask = masks.get(pname, 0) or 0
+                    widths[idx] = min(mask.bit_length(), W)
+                funcs[h["name"]] = {
+                    "param_types": param_types,
+                    "widths": widths,
+                    "vararg": bool(h["vararg"]),
+                }
+            i += 1
+            continue
+        i += 1
+    return funcs
+
+def build_demanded_param_widths(bc_paths, workers=8):
+    """``{func_name: {param_idx: demanded_bits}}`` from GT bitcode.
+
+    Only indices proven narrower than their type in *every* GT
+    definition of the name are returned (see
+    ``_merge_demanded_param_width_entries``); a name with no
+    definition in ``bc_paths`` (a pure external declaration) never
+    appears.  ``demanded_bits_in_function`` treats a call argument
+    as demanding the callee parameter's proven width when known
+    (full width otherwise), so re-scanning with the previous round's
+    map as the snapshot propagates narrowings transitively (e.g.
+    ``strmode`` passing its mode to ``ftypelet``, which masks it).
+    Each round's map is a sound over-approximation given the
+    previous round's, whether or not the fixpoint has converged.
+    """
+    bcs = [p for p in (bc_paths or []) if p and os.path.exists(p)]
+    if not bcs:
+        return {}
+    snapshot = {}
+    for _round in range(4):
+        args = [(p, snapshot) for p in bcs]
+        try:
+            with concurrent.futures.ProcessPoolExecutor(
+                    max_workers=workers) as ex:
+                per_file = list(ex.map(_analyze_bc_param_widths, args))
+        except Exception:
+            per_file = [_analyze_bc_param_widths(a) for a in args]
+        merged = _merge_demanded_param_width_entries(per_file)
+        if merged == snapshot:
+            break
+        snapshot = merged
+    return snapshot
+
+def apply_fix2(gt_text, li_text, pair_func, dead_map, demanded_param_widths=None):
+    """Project dead callee params out of both modules.  Returns texts+stats.
+
+    When ``demanded_param_widths`` is given, GT-verified
+    narrowed-parameter width projection (``apply_fix2_width``) runs
+    first; it preserves parameter positions, so the dead-parameter
+    indices below still refer to the same slots.
+    """
     stats = collections.Counter()
+    if demanded_param_widths:
+        gt_text, li_text, wstats = apply_fix2_width(
+            gt_text, li_text, pair_func, demanded_param_widths)
+        stats.update(wstats)
     gt_declares, gt_defines = header_map(gt_text)
     li_declares, _li_defines = header_map(li_text)
     gt_lines = gt_text.splitlines()
@@ -4279,6 +4631,205 @@ def apply_fix2(gt_text, li_text, pair_func, dead_map):
         stats["fix2_callees"] += 1
         stats["fix2_params_projected"] += len(projected)
         stats[f"fix2_proj_{callee}"] = len(projected)
+    return "\n".join(gt_lines) + "\n", "\n".join(li_lines) + "\n", dict(stats)
+
+def _collect_def_rhs(text):
+    """``{ssa_token: rhs}`` for every simple SSA definition in text."""
+    out = {}
+    for line in text.splitlines():
+        core = strip_all_metadata(strip_comment(line))
+        m = re.match(r'\s*(%("[^"]+"|[^\s=]+))\s*=\s*(.+)$', core)
+        if m:
+            out[m.group(1)] = m.group(3).strip()
+    return out
+
+def _literal_fits_width(val, width, limit_bits):
+    n = parse_int_literal(val) if re.fullmatch(
+        r"-?(0[xX][0-9a-fA-F]+|\d+)", val or "") else None
+    if n is None:
+        return False
+    return (n & ((1 << width) - 1)) & ~((1 << limit_bits) - 1) == 0
+
+def _arg_is_narrowed_or_masked(val, typ, d, def_rhs):
+    """True when a lifted ``iW`` argument is provably the low ``d``
+    bits of its source: a fitting constant, a ``zext`` from ``<= d``
+    bits (or ``sext`` from exactly ``d`` bits, whose low ``d`` bits
+    are the source), or an ``and`` with a constant fitting in ``d``
+    bits.  Anything else (a plain full-width value, an unknown SSA,
+    a complex expression) is not narrowed evidence.
+    """
+    W = int_bits(typ)
+    if W is None:
+        return False
+    val = (val or "").strip()
+    if re.fullmatch(r"-?(0[xX][0-9a-fA-F]+|\d+)", val):
+        return _literal_fits_width(val, W, d)
+    # inline const-expr forms: zext/sext (iN %x to iW) / and (iW %x, C)
+    m = re.fullmatch(r"(zext|sext)\s*\(\s*i(\d+)\s+.+?\s+to\s+i\d+\s*\)", val)
+    if m:
+        srcw = int(m.group(2))
+        return srcw <= d if m.group(1) == "zext" else srcw == d
+    m = re.fullmatch(r"and\s*\(\s*i\d+\s+.+?,\s*(-?(?:0[xX][0-9a-fA-F]+|\d+))\s*\)", val)
+    if m:
+        return _literal_fits_width(m.group(1), W, d)
+    if not val.startswith("%"):
+        return False
+    rhs = def_rhs.get(val)
+    if rhs is None:
+        return False
+    m = re.match(r"(zext|sext)(?:\s+nneg)?\s+i(\d+)\s+\S+\s+to\s+i(\d+)\s*$", rhs)
+    if m and int(m.group(3)) == W:
+        srcw = int(m.group(2))
+        return srcw <= d if m.group(1) == "zext" else srcw == d
+    m = re.match(r"and\s+(?:nuw\s+|nsw\s+)*i(\d+)\s+(.+?),\s*(.+?)\s*$", rhs)
+    if m and int(m.group(1)) == W:
+        for operand in (m.group(2).strip(), m.group(3).strip()):
+            if re.fullmatch(r"-?(0[xX][0-9a-fA-F]+|\d+)", operand) and \
+                    _literal_fits_width(operand, W, d):
+                return True
+    return False
+
+def _trunc_insertable_value(val):
+    """Values a ``trunc`` insertion can take directly as its operand:
+    an SSA token, an integer literal, or undef/poison/zeroinitializer.
+    Complex constant expressions are rejected (the callee is then
+    left unprojected rather than risking invalid IR).
+    """
+    val = (val or "").strip()
+    if val.startswith("%"):
+        return True
+    if re.fullmatch(r"-?(0[xX][0-9a-fA-F]+|\d+)", val):
+        return True
+    return val in ("undef", "poison", "zeroinitializer")
+
+def apply_fix2_width(gt_text, li_text, pair_func, demanded_param_widths):
+    """Project GT-verified narrowed callee parameters ``iW -> i{d}``.
+
+    For a callee ``@foo`` that is only *declared* (not defined) in
+    both pair modules, is non-vararg, and whose GT definitions all
+    prove (``demanded_param_widths``, see
+    ``build_demanded_param_widths``) that integer parameter ``j``
+    (``iW``) demands only ``d < W`` bits with ``d`` in
+    ``{1, 8, 16, 32}``, and where every lifted (tgt) call-site
+    argument for ``j`` is provably narrowed/masked to ``<= d`` bits
+    (``_arg_is_narrowed_or_masked``): rewrite the declaration to
+    ``i{d}`` in both modules and truncate the argument at every
+    call site in both modules.  Soundness rests on the GT proof --
+    the real callee cannot observe bits at/above ``d`` -- plus the
+    tgt-side narrowing evidence that the lifted argument's low
+    ``d`` bits are the value it intended to pass.  Any doubt (a
+    fitting failure on either side, a non-insertable argument, a
+    defined-in-gt callee, an external callee with no GT definition)
+    leaves that parameter untouched.
+    """
+    stats = collections.Counter()
+    if not demanded_param_widths:
+        return gt_text, li_text, dict(stats)
+    gt_declares, gt_defines = header_map(gt_text)
+    li_declares, _li_defines = header_map(li_text)
+    gt_lines = gt_text.splitlines()
+    li_lines = li_text.splitlines()
+    li_def_rhs = _collect_def_rhs(li_text)
+
+    for callee in sorted(demanded_param_widths):
+        if callee == pair_func or callee in gt_defines:
+            continue
+        widths_map = demanded_param_widths.get(callee) or {}
+        if not widths_map:
+            continue
+        gh = gt_declares.get(callee)
+        lh = li_declares.get(callee)
+        if gh is None or lh is None or gh["vararg"] or lh["vararg"]:
+            continue
+        if len(gh["params"]) != len(lh["params"]):
+            continue
+        gt_sites = [(i, s) for i, s in find_call_sites(gt_lines)
+                    if s["name"] == callee]
+        li_sites = [(i, s) for i, s in find_call_sites(li_lines)
+                    if s["name"] == callee]
+        if not li_sites:
+            continue
+        projected = []  # (idx, type, new_type)
+        for j in sorted(widths_map):
+            d = widths_map[j]
+            if d not in (1, 8, 16, 32) or j >= len(gh["params"]):
+                continue
+            gt_type = gh["params"][j][0]
+            W = int_bits(gt_type)
+            if W is None or lh["params"][j][0] != gt_type or d >= W:
+                continue
+            ok = True
+            for _idx, site in li_sites:
+                if j >= len(site["args"]):
+                    ok = False
+                    break
+                t, val = parse_typed_operand(site["args"][j])
+                if t != gt_type or not _trunc_insertable_value(val) or not \
+                        _arg_is_narrowed_or_masked(val, t, d, li_def_rhs):
+                    ok = False
+                    break
+            if not ok:
+                continue
+            for _idx, site in gt_sites:
+                if j >= len(site["args"]):
+                    ok = False
+                    break
+                t, val = parse_typed_operand(site["args"][j])
+                if t != gt_type or not _trunc_insertable_value(val):
+                    ok = False
+                    break
+            if ok:
+                projected.append((j, gt_type, f"i{d}"))
+        if not projected:
+            continue
+        # rewrite call sites (bottom-up per module so indices hold)
+        for lines, sites in ((gt_lines, gt_sites), (li_lines, li_sites)):
+            existing = set(re.findall(r'%("[^"]+"|[A-Za-z0-9_.$-]+)',
+                                      "\n".join(lines)))
+            ctr = [0]
+
+            def _fresh(existing=existing, ctr=ctr):
+                while True:
+                    ctr[0] += 1
+                    name = f"_v2btrunc{ctr[0]}"
+                    if name not in existing:
+                        existing.add(name)
+                        return "%" + name
+
+            for idx, site in sorted(sites, key=lambda x: -x[0]):
+                inserts = []
+                new_args = list(site["args"])
+                for (j, _gt_type, new_type) in projected:
+                    t, val = parse_typed_operand(site["args"][j])
+                    val = (val or "").strip()
+                    if val.startswith("%"):
+                        fr = _fresh()
+                        inserts.append(
+                            f"{site['indent']}{fr} = trunc {t} {val} to {new_type}")
+                        new_args[j] = f"{new_type} {fr}"
+                    elif re.fullmatch(r"-?(0[xX][0-9a-fA-F]+|\d+)", val):
+                        n = parse_int_literal(val)
+                        new_args[j] = f"{new_type} {wrap_int_text(n, int(new_type[1:]))}"
+                    else:  # undef / poison / zeroinitializer (validated)
+                        new_args[j] = f"{new_type} {val}"
+                lines[idx:idx + 1] = inserts + [rebuild_call(site, new_args)]
+        # rewrite declarations in both modules (re-find: lines moved)
+        proj_by_idx = {j: nt for (j, _t, nt) in projected}
+        for lines in (gt_lines, li_lines):
+            di = find_declare_line(lines, callee)
+            if di < 0:
+                continue
+            h = cv2.parse_header(lines[di])
+            if h is None:
+                continue
+            new_h = dict(h)
+            new_h["params"] = [
+                (proj_by_idx.get(j, ptype), pname)
+                for j, (ptype, pname) in enumerate(h["params"])]
+            lines[di] = cv2.format_header(new_h)
+        stats["fix2w_callees"] += 1
+        stats["fix2w_params_projected"] += len(projected)
+        stats[f"fix2w_proj_{callee}"] = len(projected)
     return "\n".join(gt_lines) + "\n", "\n".join(li_lines) + "\n", dict(stats)
 
 def _adapt_arg(ltype, lvalue, gtype, inserts, indent, ctr):
@@ -5884,7 +6435,8 @@ def sync_noreturn_declares(gt_text, li_text, names, gt_name):
     return gt2, li2, stats
 
 def canonicalize_one_pair(case_data, matched, pair_dir, demanded_info=None,
-                          dead_map=None, *, relax_ret=True,
+                          dead_map=None, demanded_param_widths=None, *,
+                          relax_ret=True,
                           align_mem_intrinsics=True,
                           project_dead_callee_params=True,
                           occurrence=0):
@@ -6041,7 +6593,8 @@ def canonicalize_one_pair(case_data, matched, pair_dir, demanded_info=None,
 
     # --- v2b stage: dead-param projection, call-void align, ptr lift ---
     if project_dead_callee_params:
-        gt2, li2, s2 = apply_fix2(gt0, li0, gt_name, dead_map or {})
+        gt2, li2, s2 = apply_fix2(gt0, li0, gt_name, dead_map or {},
+                                  demanded_param_widths=demanded_param_widths)
     else:
         gt2, li2, s2 = gt0, li0, {}
     li3, s1 = apply_fix1(li2, gt2)
@@ -6180,7 +6733,8 @@ def canonicalize_one_pair(case_data, matched, pair_dir, demanded_info=None,
 
 
 def canonicalize_case(case_data, alignment, pairs_root, demanded_map=None,
-                      dead_map=None, *, relax_ret=True,
+                      dead_map=None, demanded_param_widths=None, *,
+                      relax_ret=True,
                       align_mem_intrinsics=True,
                       project_dead_callee_params=True):
     """Canonicalize every ``matched`` entry (alignment order)."""
@@ -6193,7 +6747,9 @@ def canonicalize_case(case_data, alignment, pairs_root, demanded_map=None,
         dinfo = (demanded_map or {}).get(matched["gt_name"])
         meta = canonicalize_one_pair(
             case_data, matched, pair_dir, demanded_info=dinfo,
-            dead_map=dead_map or {}, relax_ret=relax_ret,
+            dead_map=dead_map or {},
+            demanded_param_widths=demanded_param_widths,
+            relax_ret=relax_ret,
             align_mem_intrinsics=align_mem_intrinsics,
             project_dead_callee_params=project_dead_callee_params,
             occurrence=occurrence)

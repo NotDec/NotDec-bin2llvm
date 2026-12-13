@@ -10,13 +10,25 @@ calls stay untouched -- and synthetic .rodata tables referenced via
 ``add %idx, BASE`` are materialized over their full span (bounded by
 the next .rodata object / section end), including embedded NUL and
 negative-offset entries.
+
+Also covered: SysV-slot internal-callee argument binding (skipped
+GT slots are padded, but only GT-verified dead params are ever
+projected out), GT-verified narrowed-parameter width projection
+(only with a GT demanded-width proof *and* tgt-side narrowing
+evidence), ``ptr -> void`` return relaxation only at demanded
+width 0, and O0 single-store non-escaping ``alloca`` tracing in
+demanded-bits analysis (escaping/multi-store/full-use slots keep
+the full width).
 """
 
 from __future__ import annotations
 
+import os
 import re
 import struct
+import subprocess
 import sys
+import tempfile
 import types
 from pathlib import Path
 
@@ -437,6 +449,339 @@ entry:
     assert "load i32, ptr %p" in out
 
 
+# --- SysV-slot internal callee binding (transform_call_line) ----------
+
+def _sysv_plan(lifted_line):
+    gt_sig = canonicalize.parse_sig_line(
+        "declare i32 @get_permissions(ptr %0, i32 %1, i32 %2, ptr %3)")
+    lifted_sig = canonicalize.parse_sig_line(lifted_line)
+    return {
+        "decl_name": "get_permissions", "decl_line": None, "aligned": True,
+        "internal": True, "ret": "i32",
+        "param_types": list(gt_sig["param_types"]), "vararg": False,
+        "cc": None, "noreturn": False, "gt_sig": gt_sig,
+        "lifted_sig": lifted_sig, "gt_tail_types": {},
+    }
+
+
+def test_sysv_internal_callee_binding_and_fix2_projection() -> None:
+    # Lifted FUN_10740 keeps only the RDX/RCX slots (GT indices 2/3);
+    # binding must place its arguments there and pad the skipped
+    # leading GT params (0/1) with null/0, after which apply_fix2
+    # projects 0/1 out because dead_map verifies them dead in GT.
+    gt = """
+declare i32 @get_permissions(ptr, i32, i32, ptr)
+define i32 @f(ptr %0, i32 %1, ptr %2, i32 %3, i32 %4) {
+  ret i32 0
+}
+"""
+    ctx = make_ctx(gt)
+    ctx.plans["FUN_10740"] = _sysv_plan(
+        "define i32 @FUN_10740(i32 %RDX.arg, i64 %RCX.arg) {")
+    line = "  %r = call i32 @FUN_10740(i32 %mode, i64 %ctxraw)"
+    text = joined(ctx.transform_call_line(line, set()))
+    assert "inttoptr i64 %ctxraw to ptr" in text
+    assert re.search(
+        r"call i32 @get_permissions\(ptr null, i32 0, i32 %mode, "
+        r"ptr %canon\.cv\d+\)", text)
+    assert ctx.stats.get("sysv_callee_binding") == 1
+
+    li_text = ("declare i32 @get_permissions(ptr, i32, i32, ptr)\n"
+               "define i32 @f() {\n" + text + "  ret i32 %r\n}\n")
+    gt_text = ("declare i32 @get_permissions(ptr, i32, i32, ptr)\n"
+               "define i32 @f() {\n"
+               "  %gr = call i32 @get_permissions(ptr %src, i32 %desc, "
+               "i32 %mode, ptr %ctx)\n  ret i32 %gr\n}\n")
+    # Positive: GT-verified dead params 0/1 are projected everywhere.
+    g2, l2, s2 = canonicalize.apply_fix2(
+        gt_text, li_text, "f", {"get_permissions": [0, 1]})
+    assert "declare i32 @get_permissions(i32, ptr)" in g2
+    assert "declare i32 @get_permissions(i32, ptr)" in l2
+    assert s2.get("fix2_proj_get_permissions") == 2
+    assert re.search(r"call i32 @get_permissions\(i32 %mode, ptr %canon\.cv\d+\)", l2)
+    # Negative soundness: with no dead proof (empty dead_map) the
+    # padded skipped positions are NOT projected away -- fabricating
+    # EQ for non-dead params must never happen.
+    g3, l3, s3 = canonicalize.apply_fix2(gt_text, li_text, "f", {})
+    assert "declare i32 @get_permissions(ptr, i32, i32, ptr)" in g3
+    assert "declare i32 @get_permissions(ptr, i32, i32, ptr)" in l3
+    assert not s3.get("fix2_params_projected")
+
+
+def test_sysv_binding_fallback_without_register_names() -> None:
+    # Lifted params without SysV register names keep the positional
+    # binding (no slot is guessed).
+    gt = """
+declare i32 @get_permissions(ptr, i32, i32, ptr)
+define i32 @f(ptr %0, i32 %1, ptr %2, i32 %3, i32 %4) {
+  ret i32 0
+}
+"""
+    ctx = make_ctx(gt)
+    ctx.plans["FUN_10740"] = _sysv_plan(
+        "define i32 @FUN_10740(i32 %a, i64 %b) {")
+    line = "  %r = call i32 @FUN_10740(i32 %mode, i64 %ctxraw)"
+    text = joined(ctx.transform_call_line(line, set()))
+    assert ctx.stats.get("sysv_callee_binding", 0) == 0
+    # positional: live args land in slots 0/1, trailing slots padded
+    assert re.search(r"@get_permissions\(ptr %canon\.cv\d+, i32 %canon\.cv\d+, "
+                     r"i32 0, ptr null\)", text)
+
+
+# --- ptr -> void return relaxation ---------------------------------------
+
+def test_decide_unified_ptr_to_void() -> None:
+    # Positive: ptr GT return, lifted void, nothing demanded.
+    assert canonicalize.decide_unified("ptr", "void", 0, False) == (
+        "void", "ptr->void", False)
+    assert canonicalize.decide_unified("i64", "void", 0, False) == (
+        "void", "i64->void", False)
+    # Negative: any demanded bits (or never-relax) keeps the GT type.
+    assert canonicalize.decide_unified("ptr", "void", 32, False)[0] == "ptr"
+    assert canonicalize.decide_unified("ptr", "void", 0, True)[0] == "ptr"
+    # nstrftime shape: demanded 32 bits, lifted void -> must not relax.
+    assert canonicalize.decide_unified("i64", "void", 32, False)[0] == "i64"
+    assert canonicalize.decide_unified("i64", "void", 32, False)[2] is True
+
+
+def test_apply_gt_wrapper_ptr_to_void() -> None:
+    text = "define ptr @cache_stat_init(ptr %0) {\n  ret ptr %0\n}\n"
+    sig = {"ret": "ptr", "param_types": ["ptr"], "cc": None, "vararg": False}
+    out = canonicalize.apply_gt_wrapper(text, "cache_stat_init", "void", sig)
+    assert "define ptr @cache_stat_init_orig(ptr %0)" in out
+    assert "define void @cache_stat_init(ptr %gt_arg0)" in out
+    assert "call ptr @cache_stat_init_orig(ptr %gt_arg0)" in out
+    assert "ret void" in out
+    if os.path.exists(canonicalize.OPT):
+        assert canonicalize.verify_text(out)[0]
+
+
+# --- O0 alloca tracing + transitive callee widths -------------------------
+
+_ALLOCA_BODY = [
+    "define i32 @caller(ptr %p) {",
+    "entry:",
+    "  %slot = alloca i64, align 8",
+    "  call void @llvm.lifetime.start.p0.i64(i64 8, ptr %slot)",
+    "  %call = call i64 @target(ptr %p)",
+    "  store i64 %call, ptr %slot, align 8",
+    "  %v = load i64, ptr %slot, align 8",
+    "  %t = trunc i64 %v to i32",
+    "  ret i32 %t",
+    "}",
+]
+
+
+def test_demanded_alloca_trunc_trace() -> None:
+    masks = canonicalize.demanded_bits_in_function(
+        list(_ALLOCA_BODY), {"%call": 64})
+    assert canonicalize.mask_to_width(masks["%call"], 64) == 32
+
+
+def test_demanded_alloca_escape_multiple_store_and_full_use() -> None:
+    # Escaping slot (address passed to a call): full width kept.
+    body = list(_ALLOCA_BODY)
+    body.insert(5, "  call void @use(ptr %slot)")
+    masks = canonicalize.demanded_bits_in_function(body, {"%call": 64})
+    assert canonicalize.mask_to_width(masks["%call"], 64) == 64
+    # Multiple stores to the slot: full width kept.
+    body = list(_ALLOCA_BODY)
+    body.insert(6, "  store i64 %call, ptr %slot, align 8")
+    masks = canonicalize.demanded_bits_in_function(body, {"%call": 64})
+    assert canonicalize.mask_to_width(masks["%call"], 64) == 64
+    # A full-width consumer of the load (ret i64): full width kept.
+    body = [
+        "define i64 @caller(ptr %p) {",
+        "  %slot = alloca i64, align 8",
+        "  %call = call i64 @target(ptr %p)",
+        "  store i64 %call, ptr %slot, align 8",
+        "  %v = load i64, ptr %slot, align 8",
+        "  ret i64 %v",
+        "}",
+    ]
+    masks = canonicalize.demanded_bits_in_function(body, {"%call": 64})
+    assert canonicalize.mask_to_width(masks["%call"], 64) == 64
+
+
+def test_demanded_transitive_callee_param_width() -> None:
+    body = [
+        "define void @strmode_like(i32 %m, ptr %p) {",
+        "  %r = call i8 @ftypelet(i32 %m)",
+        "  %a = and i32 %m, 256",
+        "  %c = icmp ne i32 %a, 0",
+        "  br i1 %c, label %x, label %y",
+        "x:",
+        "  ret void",
+        "y:",
+        "  ret void",
+        "}",
+    ]
+    # Without the callee proof the call argument demands full width.
+    masks = canonicalize.demanded_bits_in_function(body, {"%m": 32})
+    assert masks["%m"].bit_length() == 32
+    # ftypelet proven to demand only 16 bits: param narrows to 16.
+    masks = canonicalize.demanded_bits_in_function(
+        body, {"%m": 32}, callee_param_widths={"ftypelet": {0: 16}})
+    assert masks["%m"].bit_length() == 16
+
+
+def test_analyze_demanded_alloca_end_to_end() -> None:
+    # End-to-end through a real .bc when llvm-as is available: an
+    # O0 alloca-spilled trunc caller demands 32 (the alloca tracing
+    # in demanded_bits_in_function), and adding a full-width caller
+    # keeps the aggregate demanded width at 64.
+    llvm_as = os.path.join(canonicalize.LLVM_BIN_DIR, "llvm-as")
+    if not os.path.exists(llvm_as):
+        return
+    trunc_only = """
+declare i64 @targetfn(ptr)
+define i32 @caller_trunc(ptr %p) {
+  %slot = alloca i64, align 8
+  %call = call i64 @targetfn(ptr %p)
+  store i64 %call, ptr %slot, align 8
+  %v = load i64, ptr %slot, align 8
+  %t = trunc i64 %v to i32
+  ret i32 %t
+}
+"""
+    with_full = trunc_only + """
+define i64 @caller_full(ptr %p) {
+  %call = call i64 @targetfn(ptr %p)
+  ret i64 %call
+}
+"""
+    with tempfile.TemporaryDirectory() as td:
+        paths = {}
+        for tag, text in (("trunc", trunc_only), ("full", with_full)):
+            ll_path = os.path.join(td, tag + ".ll")
+            bc_path = os.path.join(td, tag + ".bc")
+            with open(ll_path, "w") as fh:
+                fh.write(text)
+            r = subprocess.run([llvm_as, ll_path, "-o", bc_path],
+                               capture_output=True, text=True)
+            assert r.returncode == 0, r.stderr
+            paths[tag] = bc_path
+        info = canonicalize.analyze_demanded(
+            {"targetfn": "i64"}, [paths["trunc"]])
+        assert info["targetfn"]["demanded_width"] == 32
+        assert info["targetfn"]["n_direct_calls"] == 1
+        info = canonicalize.analyze_demanded(
+            {"targetfn": "i64"}, [paths["full"]])
+        assert info["targetfn"]["demanded_width"] == 64
+        assert info["targetfn"]["n_direct_calls"] == 2
+
+
+# --- GT-verified narrowed-param width projection --------------------------
+
+_WIDTH_GT = """
+declare void @foo(i32, ptr)
+define void @bar(i32 %m, ptr %p) {
+  call void @foo(i32 %m, ptr %p)
+  ret void
+}
+"""
+
+_WIDTH_LI_ZEXT = """
+declare void @foo(i32, ptr)
+define void @bar(i16 %m, ptr %p) {
+  %z = zext i16 %m to i32
+  call void @foo(i32 %z, ptr %p)
+  ret void
+}
+"""
+
+
+def test_fix2_width_projection_zext_and_mask() -> None:
+    g2, l2, s = canonicalize.apply_fix2_width(
+        _WIDTH_GT, _WIDTH_LI_ZEXT, "bar", {"foo": {0: 16}})
+    assert "declare void @foo(i16, ptr)" in g2
+    assert "declare void @foo(i16, ptr)" in l2
+    assert s.get("fix2w_proj_foo") == 1
+    assert re.search(r"%_v2btrunc\d+ = trunc i32 %m to i16", g2)
+    assert re.search(r"%_v2btrunc\d+ = trunc i32 %z to i16", l2)
+    assert "call void @foo(i16 %_v2btrunc" in g2
+    assert "call void @foo(i16 %_v2btrunc" in l2
+    if os.path.exists(canonicalize.OPT):
+        assert canonicalize.verify_text(g2)[0]
+        assert canonicalize.verify_text(l2)[0]
+
+    # `and`-masked lifted argument is likewise narrowed evidence,
+    # and apply_fix2 (with the widths map) performs the projection.
+    li_and = """
+declare void @foo(i32, ptr)
+define void @bar(i32 %m, ptr %p) {
+  %z = and i32 %m, 65535
+  call void @foo(i32 %z, ptr %p)
+  ret void
+}
+"""
+    g3, l3, s3 = canonicalize.apply_fix2(
+        _WIDTH_GT, li_and, "bar", {}, demanded_param_widths={"foo": {0: 16}})
+    assert "declare void @foo(i16, ptr)" in g3
+    assert "declare void @foo(i16, ptr)" in l3
+    assert s3.get("fix2w_proj_foo") == 1
+    # Without the map, apply_fix2 alone must not project widths.
+    _g4, _l4, s4 = canonicalize.apply_fix2(_WIDTH_GT, li_and, "bar", {})
+    assert not s4.get("fix2w_params_projected")
+
+
+def test_fix2_width_negative_cases() -> None:
+    # Demanded width == type width: no projection.
+    g, l, s = canonicalize.apply_fix2_width(
+        _WIDTH_GT, _WIDTH_LI_ZEXT, "bar", {"foo": {0: 32}})
+    assert g == _WIDTH_GT and l == _WIDTH_LI_ZEXT and not s
+    # Lifted argument not narrowed/masked: no projection.
+    li_plain = """
+declare void @foo(i32, ptr)
+define void @bar(i32 %m, ptr %p) {
+  call void @foo(i32 %m, ptr %p)
+  ret void
+}
+"""
+    g, l, s = canonicalize.apply_fix2_width(
+        _WIDTH_GT, li_plain, "bar", {"foo": {0: 16}})
+    assert g == _WIDTH_GT and l == li_plain and not s
+    # Mask wider than the proven width (65536 needs 17 bits): no.
+    li_wide = li_plain.replace(
+        "  call void @foo(i32 %m, ptr %p)",
+        "  %z = and i32 %m, 65536\n  call void @foo(i32 %z, ptr %p)")
+    g, l, s = canonicalize.apply_fix2_width(
+        _WIDTH_GT, li_wide, "bar", {"foo": {0: 16}})
+    assert g == _WIDTH_GT and l == li_wide and not s
+    # Callee defined (not merely declared) in the GT module: no.
+    gt_def = _WIDTH_GT.replace(
+        "declare void @foo(i32, ptr)",
+        "define void @foo(i32 %x, ptr %p) {\n  ret void\n}")
+    g, l, s = canonicalize.apply_fix2_width(
+        gt_def, _WIDTH_LI_ZEXT, "bar", {"foo": {0: 16}})
+    assert g == gt_def and l == _WIDTH_LI_ZEXT and not s
+    # Callee absent from the widths map (pure external): no.
+    g, l, s = canonicalize.apply_fix2_width(
+        _WIDTH_GT, _WIDTH_LI_ZEXT, "bar", {"other": {0: 16}})
+    assert g == _WIDTH_GT and l == _WIDTH_LI_ZEXT and not s
+
+
+def test_merge_demanded_param_width_entries() -> None:
+    # A definition demanding full width vetoes the narrowing.
+    merged = canonicalize._merge_demanded_param_width_entries([
+        {"foo": {"param_types": ["i32", "ptr"], "widths": {0: 16}}},
+        {"foo": {"param_types": ["i32", "ptr"], "widths": {0: 32}}},
+    ])
+    assert merged == {}
+    # Otherwise the maximum over definitions wins.
+    merged = canonicalize._merge_demanded_param_width_entries([
+        {"foo": {"param_types": ["i32", "ptr"], "widths": {0: 16}}},
+        {"foo": {"param_types": ["i32", "ptr"], "widths": {0: 12}}},
+    ])
+    assert merged == {"foo": {0: 16}}
+    # Type disagreement across definitions vetoes the index.
+    merged = canonicalize._merge_demanded_param_width_entries([
+        {"foo": {"param_types": ["i32"], "widths": {0: 16}}},
+        {"foo": {"param_types": ["i64"], "widths": {0: 16}}},
+    ])
+    assert merged == {}
+
+
 if __name__ == "__main__":
     test_indirect_i64_args_to_ptr_return_unchanged()
     test_indirect_i64_to_i32_arg_and_i32_return_to_i64()
@@ -454,4 +799,15 @@ if __name__ == "__main__":
     test_symbolize_rodata_folds_indexed_jump_table_load()
     test_symbolize_rodata_fold_keeps_gep_with_other_uses()
     test_symbolize_rodata_small_table_not_folded()
+    test_sysv_internal_callee_binding_and_fix2_projection()
+    test_sysv_binding_fallback_without_register_names()
+    test_decide_unified_ptr_to_void()
+    test_apply_gt_wrapper_ptr_to_void()
+    test_demanded_alloca_trunc_trace()
+    test_demanded_alloca_escape_multiple_store_and_full_use()
+    test_demanded_transitive_callee_param_width()
+    test_analyze_demanded_alloca_end_to_end()
+    test_fix2_width_projection_zext_and_mask()
+    test_fix2_width_negative_cases()
+    test_merge_demanded_param_width_entries()
     print("sem_equiv_canonicalize_test: all tests passed")

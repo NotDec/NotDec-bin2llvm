@@ -259,6 +259,7 @@ def main(argv=None):
                   f"over {len(demanded_bcs)} bitcode files", flush=True)
 
         dead_map = {}
+        demanded_param_widths = {}
         if cfg["project_dead_callee_params"]:
             if args.gt_manifest:
                 dead_bcs = canonicalize.collect_dead_scan_bc_paths(
@@ -271,6 +272,23 @@ def main(argv=None):
             print(f"dead-param scan: {len(dead_bcs)} bitcode files, "
                   f"{len(dead_map)} functions, {n_dead} with dead params",
                   flush=True)
+            # GT-verified narrowed callee parameters (v2b width
+            # projection alongside dead-param projection).  Unlike
+            # the dead scan this needs every TU bitcode, not just
+            # direct objects/archives (e.g. ``get_type_indicator``
+            # lives in a TU file).
+            if args.gt_manifest:
+                width_bcs = canonicalize.collect_bc_paths(
+                    case_data.manifest)
+            else:
+                width_bcs = [os.path.abspath(args.gt_bc)]
+            demanded_param_widths = \
+                canonicalize.build_demanded_param_widths(
+                    width_bcs, workers=cfg["workers"])
+            n_narrowed = sum(len(v) for v in demanded_param_widths.values())
+            print(f"demanded-param-width scan: {len(width_bcs)} bitcode "
+                  f"files, {len(demanded_param_widths)} functions, "
+                  f"{n_narrowed} narrowed params", flush=True)
 
         # 3. Canonicalize ------------------------------------------------
         if pairs_root.exists():
@@ -278,6 +296,7 @@ def main(argv=None):
         pair_metas = canonicalize.canonicalize_case(
             case_data, alignment, str(pairs_root),
             demanded_map=demanded_map, dead_map=dead_map,
+            demanded_param_widths=demanded_param_widths,
             relax_ret=bool(cfg["relax_caller_demanded_ret"]),
             align_mem_intrinsics=bool(cfg["align_mem_intrinsics"]),
             project_dead_callee_params=bool(
