@@ -20,6 +20,13 @@ if (BUILD_TESTING)
       python3
       "${PROJECT_SOURCE_DIR}/tests/native_register_residue_audit_test.py"
   )
+
+  add_test(
+    NAME notdec.sem_equiv_canonicalize.unit
+    COMMAND
+      python3
+      "${PROJECT_SOURCE_DIR}/tests/sem_equiv_canonicalize_test.py"
+  )
 endif ()
 
 list(APPEND CMAKE_MODULE_PATH "${PROJECT_SOURCE_DIR}/cmake")

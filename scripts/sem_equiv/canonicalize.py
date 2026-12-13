@@ -366,6 +366,24 @@ def conv_rhs(src, dst, expr, signext=False):
         return f"{op} {src} {expr} to {dst}"
     return f"bitcast {src} {expr} to {dst}"
 
+def _indirect_types_compatible(lifted_t, gt_t):
+    """SysV-ABI compatibility of a lifted type with a GT indirect-call
+    type: identical, ``ptr`` <-> integer, or integer <-> integer of any
+    width.  Floats must match exactly; aggregates never match here
+    (the caller rejects them even when identical, so a bitcast
+    fallback can never be emitted for an indirect call)."""
+    if not lifted_t or not gt_t:
+        return False
+    if lifted_t == gt_t:
+        return not is_aggregate_type(gt_t)
+    if is_aggregate_type(lifted_t) or is_aggregate_type(gt_t):
+        return False
+    if lifted_t in FLOAT_TYPES or gt_t in FLOAT_TYPES:
+        return False
+    def _int_or_ptr(t):
+        return t == "ptr" or int_bits(t) is not None
+    return _int_or_ptr(lifted_t) and _int_or_ptr(gt_t)
+
 # --- SysV AMD64 argument-register mapping for the GT wrapper -----------
 # When the lifter drops leading dead GT parameters, the surviving lifted
 # parameters keep their SysV register names (%RSI.arg, %RDX.arg, ...), so
@@ -754,6 +772,8 @@ class CanonContext:
             "dropped_void_call_results": 0,
             "vararg_tail_adapted": 0,
             "agg_slot0_aligned": 0,
+            "indirect_calls_aligned": 0,
+            "indirect_calls_unadapted": 0,
         }
         self.needed_globals = {}  # name -> def line (insertion ordered)
         self.needed_decls = {}  # decl_name -> decl line
@@ -770,6 +790,7 @@ class CanonContext:
         self.agg_slot0_results = {}
         self._current_body_lines = []
         self._gt_tail_cache = {}
+        self._gt_indirect_sigs_cache = None
         self._bc_nr_checked = set()
         self._parse_gt_ll(gt_ll_text)
         self._gt_noreturn = self._detect_gt_noreturn(gt_ll_text)
@@ -968,8 +989,15 @@ class CanonContext:
         if plain:
             self.stats["plain_addr_symbolized"] += 1
 
-    def resolve_address(self, addr):
-        """Resolve a bare virtual address to a symbolic global reference."""
+    def resolve_address(self, addr, indexed=False):
+        """Resolve a bare virtual address to a symbolic global reference.
+
+        ``indexed`` marks an address used as the base of an indexed
+        access (``add %idx, BASE`` jump-table / table loads): a
+        synthetic ``.rodata`` global for such a base must span the
+        whole table (bounded by the next ``.rodata`` object / section
+        end), not stop at the first embedded NUL byte.
+        """
         if addr <= 0:
             return None
         candidates = []  # (score, res)
@@ -1056,7 +1084,7 @@ class CanonContext:
         for sec_name, (base, data) in self.cd.section_data.items():
             if base <= addr < base + len(data):
                 if sec_name == ".rodata":
-                    return self._synthetic_rodata(addr, base, data)
+                    return self._synthetic_rodata(addr, base, data, indexed=indexed)
                 if sec_name in (".data", ".bss", ".data.rel.ro"):
                     # existing synthetic containing?
                     for sbase, (nm, slen) in self.synthetics.items():
@@ -1079,23 +1107,82 @@ class CanonContext:
                 return None
         return None
 
-    def _synthetic_rodata(self, addr, base, data):
+    # Upper bound for a synthetic .rodata global materialized from the
+    # stripped binary's section bytes.  Indexed tables (jump tables
+    # reached via ``add %idx, BASE``) routinely span hundreds of bytes
+    # with embedded NUL / 0xFF bytes (e.g. negative i32 offsets), far
+    # beyond the old fixed 64-byte cap, which made indexed loads read
+    # out of bounds of the synthetic global.  The bound is the next
+    # known .rodata object (or the section end), capped at 4096
+    # bytes; every byte still comes verbatim from the binary section,
+    # so the larger global stays sound.
+    _SYNTHETIC_RODATA_MAX = 4096
+
+    def _synthetic_rodata_bound(self, addr, base, data):
+        """Max bytes a synthetic global at ``addr`` may span: up to
+        the next known ``.rodata`` object starting after ``addr`` (or
+        the section end), capped at ``_SYNTHETIC_RODATA_MAX``."""
+        end = base + len(data)
+        for o in sorted(self.cd.objects, key=lambda o: o["addr"]):
+            if o["section"] == ".rodata" and o["addr"] > addr:
+                end = min(end, o["addr"])
+                break
+        return max(1, min(end - addr, self._SYNTHETIC_RODATA_MAX))
+
+    def _synthetic_rodata(self, addr, base, data, indexed=False):
+        bound = self._synthetic_rodata_bound(addr, base, data)
         for sbase, (nm, slen) in self.synthetics.items():
             if sbase <= addr < sbase + slen:
+                if indexed:
+                    # An earlier exact-address reference may have
+                    # created a short (string-sized) synthetic; an
+                    # indexed access through the same base needs the
+                    # full table span.  Extend the registered global
+                    # in place (module assembly has not happened yet).
+                    soff = sbase - base
+                    desired = self._synthetic_rodata_bound(sbase, base, data)
+                    if desired > slen:
+                        payload = data[soff : soff + desired]
+                        def_line = (
+                            f"@{nm} = private unnamed_addr constant "
+                            f'[{desired} x i8] c"{encode_llvm_string(payload)}", align 1'
+                        )
+                        self.synthetics[sbase] = (nm, desired)
+                        if nm in self.needed_globals:
+                            self.needed_globals[nm] = def_line
+                        return {
+                            "name": nm,
+                            "offset": addr - sbase,
+                            "kind": "synthetic_rodata",
+                            "section": ".rodata",
+                            "def_line": def_line,
+                        }
+                soff = sbase - base
                 return {
                     "name": nm,
                     "offset": addr - sbase,
                     "kind": "synthetic_rodata",
                     "section": ".rodata",
+                    "def_line": self.needed_globals.get(nm) or (
+                        f"@{nm} = private unnamed_addr constant [{slen} x i8] "
+                        f'c"{encode_llvm_string(data[soff : soff + slen])}", align 1'
+                    ),
                 }
         off = addr - base
-        # length: to NUL if short string-like, else up to 64 bytes
-        chunk = data[off : off + 256]
-        nul = chunk.find(b"\x00")
-        if nul >= 0 and nul <= 64 and all(9 <= b <= 126 or b in (10, 13) for b in chunk[:nul]):
-            length = nul + 1
+        if indexed:
+            # Jump-table / indexed-table base: never stop at an
+            # embedded NUL; span to the bound above.
+            length = bound
         else:
-            length = min(len(chunk), 64)
+            # length: to NUL if short string-like, else the full bound
+            # (binary blobs / tables referenced exactly are likewise
+            # not truncated at the old 64-byte cap).
+            chunk = data[off : off + min(bound, 256)]
+            nul = chunk.find(b"\x00")
+            if nul >= 0 and nul <= 64 and all(9 <= b <= 126 or b in (10, 13) for b in chunk[:nul]):
+                length = nul + 1
+            else:
+                length = bound
         payload = data[off : off + length]
         nm = f"__rodata_{addr:x}"
         def_line = (
@@ -1223,6 +1310,253 @@ class CanonContext:
         result = {oi: t for oi, t in seen.items() if oi not in conflict}
         self._gt_tail_cache[key] = result
         return result
+
+    # --- GT indirect-call signatures -------------------------------------
+    @staticmethod
+    def _parse_indirect_call_head(stripped_meta):
+        """Parse an indirect ``call``/``invoke`` line, or return None.
+
+        ``stripped_meta`` must already have ``!metadata`` attachments
+        removed.  Returns result/tail/kind/callee token, the call
+        prefix (return type + cc + optional explicit function-type
+        list), the argument string and the cleaned suffix.
+        """
+        m = re.match(
+            r'^(\s*)(?:(%("[^"]+"|[^\s=]+))\s*=\s*)?'
+            r'(tail\s+|musttail\s+|notail\s+)?(call|invoke)\b(.*)$',
+            stripped_meta,
+        )
+        if not m:
+            return None
+        result_name = m.group(2)
+        tail = m.group(4) or ""
+        kind = m.group(5)
+        rest = m.group(6)
+        cm = re.search(r'(%("[^"]+"|[A-Za-z0-9_.$-]+))\s*\(', rest)
+        if not cm:
+            return None
+        callee_token = cm.group(1)
+        prefix_before = rest[: cm.start()]
+        open_idx = rest.index("(", cm.start())
+        close_idx = find_matching(rest, open_idx)
+        if close_idx < 0:
+            return None
+        args_str = rest[open_idx + 1 : close_idx]
+        suffix = strip_attr_groups(strip_all_metadata(rest[close_idx + 1 :])).strip()
+        # Optional explicit function-type list between the return type
+        # and the callee, e.g. ``call i32 (ptr, ptr) %fp(...)``.  Only a
+        # parenthesised group that is the last thing in the prefix (and
+        # whose entries start with a type token) counts as a type list;
+        # a parenthesised return attribute such as
+        # ``dereferenceable(8)`` is followed by the return type token.
+        type_list_types = None
+        type_list_vararg = False
+        prefix_clean = prefix_before
+        pm = prefix_before.find("(")
+        if pm >= 0:
+            pc = find_matching(prefix_before, pm)
+            if pc >= 0 and not prefix_before[pc + 1 :].strip():
+                inside = prefix_before[pm + 1 : pc]
+                parts = split_top_level(inside) if inside.strip() else []
+                parsed_types = []
+                is_type_list = True
+                for part in parts:
+                    if part.strip() == "...":
+                        type_list_vararg = True
+                    else:
+                        toks = split_ws_top(part.strip())
+                        if not toks:
+                            is_type_list = False
+                            break
+                        parsed_types.append(toks[0])
+                if is_type_list:
+                    type_list_types = parsed_types
+                    prefix_clean = prefix_before[:pm] + prefix_before[pc + 1 :]
+        orig_ret = extract_ret_type(prefix_clean)
+        cc_m = re.search(r"\b(fastcc|tailcc|coldcc)\b", prefix_clean)
+        orig_cc = cc_m.group(1) if cc_m else None
+        return {
+            "result_name": result_name,
+            "tail": tail,
+            "kind": kind,
+            "callee_token": callee_token,
+            "prefix_before": prefix_before,
+            "args_str": args_str,
+            "suffix": suffix,
+            "orig_ret": orig_ret,
+            "orig_cc": orig_cc,
+            "type_list_types": type_list_types,
+            "type_list_vararg": type_list_vararg,
+        }
+
+    @staticmethod
+    def _arg_type_and_signext(raw_arg):
+        toks = split_ws_top((raw_arg or "").strip())
+        if not toks:
+            return "", False
+        return toks[0], ("signext" in toks)
+
+    def _gt_indirect_signatures(self):
+        """Distinct indirect-call signatures used by the GT function.
+
+        Scans only the GT pair-function body of ``gt_ll_text`` for
+        ``call``/``invoke`` sites whose callee is an SSA value
+        (``%fp(...)``).  Each entry is
+        ``{ret, param_types, vararg, cc, arg_signext, noreturn}``;
+        ``noreturn`` is set when the GT call is immediately followed
+        by ``unreachable``.
+        """
+        if self._gt_indirect_sigs_cache is not None:
+            return self._gt_indirect_sigs_cache
+        sigs = []
+        seen = set()
+        in_gt = False
+        lines = self.gt_ll_text.splitlines()
+        for idx, raw_line in enumerate(lines):
+            if raw_line.startswith("define "):
+                sig = parse_sig_line(raw_line)
+                in_gt = bool(sig and sig["name"] == self.gt_name)
+                continue
+            if not in_gt:
+                continue
+            if raw_line.strip() == "}":
+                break
+            if not re.search(r"\b(call|invoke)\b", raw_line):
+                continue
+            parsed = self._parse_indirect_call_head(
+                strip_all_metadata(raw_line))
+            if parsed is None:
+                continue
+            arg_strs = (split_top_level(parsed["args_str"])
+                        if parsed["args_str"].strip() else [])
+            arg_types = []
+            arg_signext = []
+            for atext in arg_strs:
+                if atext.strip() == "...":
+                    continue
+                atype, asign = self._arg_type_and_signext(atext)
+                arg_types.append(atype)
+                arg_signext.append(asign)
+            if parsed["type_list_types"] is not None:
+                param_types = list(parsed["type_list_types"])
+                vararg = bool(parsed["type_list_vararg"])
+            elif "..." in [a.strip() for a in arg_strs]:
+                param_types = arg_types
+                vararg = True
+            else:
+                param_types = arg_types
+                vararg = False
+            # signext flags are only meaningful for the fixed prefix.
+            arg_signext = (arg_signext + [False] * len(param_types))[: len(param_types)]
+            noreturn = False
+            for nxt in lines[idx + 1 :]:
+                ns = nxt.strip()
+                if not ns:
+                    continue
+                noreturn = ns.startswith("unreachable")
+                break
+            entry = {
+                "ret": parsed["orig_ret"],
+                "param_types": param_types,
+                "vararg": vararg,
+                "cc": parsed["orig_cc"],
+                "arg_signext": arg_signext,
+                "noreturn": noreturn,
+            }
+            key = (entry["ret"], tuple(entry["param_types"]), entry["vararg"],
+                   entry["cc"], tuple(entry["arg_signext"]))
+            if key not in seen:
+                seen.add(key)
+                sigs.append(entry)
+        self._gt_indirect_sigs_cache = sigs
+        return sigs
+
+    def _match_gt_indirect_sig(self, orig_ret, lifted_arg_types, lifted_cc):
+        """The unique GT indirect signature a lifted call may align to.
+
+        Conservative (soundness invariants): a candidate must have
+        exactly the lifted arity (for a vararg GT signature the lifted
+        call must supply exactly the fixed prefix -- arguments are
+        never fabricated or dropped), a non-conflicting calling
+        convention, and SysV-ABI-compatible parameter and return
+        types.  The match is used only when exactly one distinct GT
+        signature qualifies; ambiguous or mismatched calls are left
+        untouched by the caller.
+        """
+        candidates = []
+        for sig in self._gt_indirect_signatures():
+            if len(lifted_arg_types) != len(sig["param_types"]):
+                continue
+            if sig["cc"] and lifted_cc and sig["cc"] != lifted_cc:
+                continue
+            cc_out = lifted_cc or sig["cc"]
+            if cc_out not in (None, "ccc", "fastcc", "tailcc", "coldcc"):
+                continue
+            if is_aggregate_type(sig["ret"]) or is_aggregate_type(orig_ret):
+                continue
+            if any(is_aggregate_type(t)
+                   for t in list(sig["param_types"]) + list(lifted_arg_types)):
+                continue
+            if not all(_indirect_types_compatible(lt, gt)
+                       for lt, gt in zip(lifted_arg_types, sig["param_types"])):
+                continue
+            # Return: ABI-compatible, or a GT ``void`` return whose
+            # lifted register result may be dropped under the guard in
+            # ``_indirect_void_drop_ok``.  A GT non-void return with a
+            # lifted ``void`` call can never match (no fabrication).
+            if sig["ret"] == "void" and orig_ret != "void":
+                pass  # handled by the void-drop guard before rewriting
+            elif not _indirect_types_compatible(orig_ret, sig["ret"]):
+                continue
+            candidates.append(sig)
+        if len(candidates) != 1:
+            return None
+        return candidates[0]
+
+    def _indirect_void_drop_ok(self, result_name, gt_indirect_sig):
+        """Whether dropping a lifted indirect-call result is sound when
+        the matched GT signature returns ``void``.
+
+        Mirrors the direct-call void-alignment guard: the lifted
+        result must be dead, or only returned from the lifted body
+        whose GT counterpart returns ``void`` (the wrapper discards
+        the lifted return value), or the GT callee is ``noreturn``
+        (continuation uses are unreachable).  Any other live use
+        leaves the call untouched.
+        """
+        if not result_name:
+            return True
+        if gt_indirect_sig.get("noreturn"):
+            return True
+        body = getattr(self, "_current_body_lines", []) or []
+        tok_re = re.compile(re.escape(result_name) + r"(?![A-Za-z0-9_.$-])")
+        def_re = re.compile(
+            r"^\s*" + re.escape(result_name) + r"(?![A-Za-z0-9_.$-])\s*=")
+        uses = []
+        for line in body:
+            if not tok_re.search(line):
+                continue
+            if def_re.match(line):
+                if len(tok_re.findall(line)) > 1:
+                    return False
+                continue
+            uses.append(line)
+        if not uses:
+            return True
+        gt_func_ret = None
+        if self.gt_define_line:
+            fsig = parse_sig_line(self.gt_define_line)
+            if fsig:
+                gt_func_ret = fsig["ret"]
+        if gt_func_ret != "void":
+            return False
+        ret_re = re.compile(
+            r"^\s*ret\b[^%\n]*" + re.escape(result_name)
+            + r"(?![A-Za-z0-9_.$-])\s*(?:;.*)?$")
+        for line in uses:
+            if len(tok_re.findall(line)) != 1 or not ret_re.match(line):
+                return False
+        return True
 
     def ensure_func_decl(self, decl_name):
         if decl_name in self.needed_decls or decl_name in self.plans.values():
@@ -1502,7 +1836,8 @@ class CanonContext:
         is_addr_binop = bool(m_bin and m_bin.group(1) in addr_int_ssas)
 
         if self.symbolize_plain_enabled() and (is_store or is_select or is_addr_binop):
-            line = self._replace_typed_literals(line, rodata_only=is_addr_binop)
+            line = self._replace_typed_literals(
+                line, rodata_only=is_addr_binop, indexed=is_addr_binop)
         elif self.symbolize_plain_enabled() and m_bin:
             # Binary-op literal that is the exact start of a known
             # string/global/function is an address reconstruction
@@ -1530,14 +1865,14 @@ class CanonContext:
                         self.register_global(gname, self.cd.lifted_globals[gname])
         return line
 
-    def _replace_typed_literals(self, line, rodata_only=False, exact_only=False):
+    def _replace_typed_literals(self, line, rodata_only=False, exact_only=False, indexed=False):
         def repl(m):
             typ, num = m.group(1), m.group(2)
             try:
                 addr = int(num)
             except ValueError:
                 return m.group(0)
-            res = self.resolve_address(addr)
+            res = self.resolve_address(addr, indexed=indexed)
             if res is None:
                 return m.group(0)
             if exact_only and not (
@@ -1829,6 +2164,100 @@ class CanonContext:
                 out.append(f"{indent}{fresh_res} = {call_core}")
         return out
 
+    def transform_indirect_call_line(self, line, addr_int_ssas):
+        """Canonicalize an indirect call ``call <ret> %fp(<args>)``.
+
+        The lifted callee signature is unknown (the lifter emits
+        register-width ``i64`` arguments / an ``i64`` result), so the
+        call is rewritten to the unique GT indirect-call signature of
+        the pair function (see ``_match_gt_indirect_sig``): arguments
+        are adapted with ``_transform_arg`` (``inttoptr`` for
+        ``i64 -> ptr``, ``trunc``/``zext``/``sext`` for width changes)
+        and the result is adapted back to the lifted return type
+        exactly as for direct calls.  When no unique sound match
+        exists -- arity mismatch, ambiguity, incompatible types, or a
+        live result that a GT ``void`` return would have to fabricate
+        -- the line is left untouched via ``generic_line``.  Only
+        level A aligns indirect calls; levels B-D keep the generic
+        fallback so the A->B->C->D verify ladder still degrades to
+        the pre-existing behaviour on any level-A failure.
+        """
+        if self.level != "A":
+            return [self.generic_line(line, addr_int_ssas)]
+        stripped_meta = strip_all_metadata(line)
+        indent_m = re.match(r"^(\s*)", line)
+        indent = indent_m.group(1) if indent_m else "  "
+        parsed = self._parse_indirect_call_head(stripped_meta)
+        if parsed is None:
+            return [self.generic_line(line, addr_int_ssas)]
+        result_name = parsed["result_name"]
+        orig_ret = parsed["orig_ret"]
+        arg_strs = (split_top_level(parsed["args_str"])
+                    if parsed["args_str"].strip() else [])
+        if any(a.strip() == "..." for a in arg_strs):
+            self.stats["indirect_calls_unadapted"] += 1
+            return [self.generic_line(line, addr_int_ssas)]
+        lifted_arg_types = [self._arg_type_and_signext(a)[0] for a in arg_strs]
+        sig = self._match_gt_indirect_sig(
+            orig_ret, lifted_arg_types, parsed["orig_cc"])
+        if sig is None:
+            self.stats["indirect_calls_unadapted"] += 1
+            return [self.generic_line(line, addr_int_ssas)]
+        new_ret = sig["ret"]
+        if new_ret == "void" and result_name and not self._indirect_void_drop_ok(
+                result_name, sig):
+            self.stats["indirect_calls_unadapted"] += 1
+            return [self.generic_line(line, addr_int_ssas)]
+        insertions = []
+        new_args = []
+        for idx, raw_arg in enumerate(arg_strs):
+            des_type = sig["param_types"][idx]
+            signext = (idx < len(sig.get("arg_signext") or ())
+                       and bool(sig["arg_signext"][idx]))
+            new_arg, ins = self._transform_arg(
+                raw_arg, des_type, insertions, signext=signext)
+            insertions.extend(ins)
+            if new_arg is None:
+                # _transform_arg only drops for the DROP sentinel,
+                # which is never passed here; stay untouched anyway.
+                self.stats["indirect_calls_unadapted"] += 1
+                return [self.generic_line(line, addr_int_ssas)]
+            new_args.append(new_arg)
+        cc_tok = ""
+        callee_cc = parsed["orig_cc"] or sig.get("cc")
+        if callee_cc in ("fastcc", "tailcc", "coldcc"):
+            cc_tok = callee_cc + " "
+        type_list = ""
+        if sig["vararg"]:
+            fixed = ", ".join(sig["param_types"])
+            type_list = f" ({fixed + ', ...' if fixed else '...'})"
+        suffix = parsed["suffix"]
+        call_core = (
+            f"{parsed['tail']}{parsed['kind']} {cc_tok}{new_ret}{type_list} "
+            f"{parsed['callee_token']}({', '.join(new_args)})"
+            f"{(' ' + suffix) if suffix else ''}")
+        self.stats["indirect_calls_aligned"] += 1
+        out = list(insertions)
+        if new_ret == "void":
+            out.append(f"{indent}{call_core}")
+            if result_name:
+                self.dropped_call_results[result_name] = orig_ret
+        elif result_name and new_ret == orig_ret:
+            out.append(f"{indent}{result_name} = {call_core}")
+        elif result_name:
+            fresh_res = self.fresh("canon.res")
+            out.append(f"{indent}{fresh_res} = {call_core}")
+            rhs = conv_rhs(new_ret, orig_ret, fresh_res)
+            if rhs is None:
+                rhs = f"bitcast {new_ret} {fresh_res} to {orig_ret}"
+            out.append(f"{indent}{result_name} = {rhs}")
+        else:
+            # A bare non-void call would consume an implicit unnamed
+            # slot and break later %0-style numbering.
+            fresh_res = self.fresh("canon.res")
+            out.append(f"{indent}{fresh_res} = {call_core}")
+        return out
+
     def _transform_arg(self, raw_arg, des_type, _prior_insertions, signext=False):
         """Transform one call argument. Returns (rendered_arg|None, insertions)."""
         insertions = []
@@ -1954,6 +2383,8 @@ class CanonContext:
                 continue
             if re.search(r"\b(call|invoke)\b", line) and re.search(r"@[A-Za-z0-9_.$-]+\s*\(", line):
                 out_body.extend(self.transform_call_line(line, addr_int_ssas))
+            elif re.search(r"\b(call|invoke)\b", line) and self.level == "A":
+                out_body.extend(self.transform_indirect_call_line(line, addr_int_ssas))
             else:
                 out_body.append(self.generic_line(line, addr_int_ssas))
         # Dropped-result uses may textually precede the call (phi in a
@@ -3002,15 +3433,25 @@ def symbolize_rodata(text, ctx):
 
     ptr_int = {}    # int ssa -> (base_token, offset_tree)
     ptr_gep = {}    # ptr ssa -> (base_token, offset_tree)
+    gep_defs = {}   # gep-introduced ptr ssa -> (base_token, offset_tree)
+    shl_defs = {}   # shl result ssa -> (operand ssa, type, shift amount)
     bases_used = []
     stats = collections.Counter()
 
-    def safe_resolve(addr):
+    def safe_resolve(addr, indexed=False):
         # CanonContext.resolve_address has a latent KeyError in
         # _gt_const_at when several GT constants match interior offsets
         # (observed on O2/dirname); treat failures as "unresolved".
+        # ``indexed`` marks a bare table base in ``add %idx, BASE``
+        # (jump-table loads): synthetic .rodata globals for such bases
+        # must span the whole table, not stop at the first NUL byte.
         try:
-            return ctx.resolve_address(addr)
+            return ctx.resolve_address(addr, indexed=indexed)
+        except TypeError:
+            try:
+                return ctx.resolve_address(addr)
+            except Exception:
+                return None
         except Exception:
             return None
 
@@ -3059,6 +3500,125 @@ def symbolize_rodata(text, ctx):
             return fr
         return "0"
 
+    def _synthetic_payload(base_token):
+        """Section bytes behind a synthetic ``@__rodata_<addr>`` base."""
+        if not base_token.startswith("@__rodata_"):
+            return None
+        name = base_token[1:].strip('"')
+        ro = ctx.cd.section_data.get(".rodata") if ctx is not None else None
+        if not ro:
+            return None
+        sec_base, data = ro
+        for sbase, (nm, slen) in (getattr(ctx, "synthetics", {}) or {}).items():
+            if nm == name:
+                off = sbase - sec_base
+                if 0 <= off and off + slen <= len(data):
+                    return data[off : off + slen]
+                return None
+        try:
+            addr = int(name[len("__rodata_") :], 16)
+        except ValueError:
+            return None
+        off = addr - sec_base
+        if not (0 <= off < len(data)):
+            return None
+        try:
+            length = ctx._synthetic_rodata_bound(addr, sec_base, data)
+        except Exception:
+            return None
+        return data[off : off + length]
+
+    def _fold_index_tree(tree):
+        """Derive (elem_ssa, elem_type, scale, const_off) from an
+        offset tree whose value is ``elem * scale + const_off`` where
+        ``elem`` is a ``shl`` operand (or the SSA itself, scale 1)."""
+        off = 0
+        cur = tree
+        while True:
+            if cur[0] == "ssa":
+                _k, ssa, width = cur
+                if ssa in shl_defs:
+                    elem, etype, shift = shl_defs[ssa]
+                    return (elem, etype, 1 << shift, off)
+                return (ssa, width or "i64", 1, off)
+            if cur[0] == "add":
+                a, b = cur[1], cur[2]
+                if b[0] == "const":
+                    off += b[1]
+                    cur = a
+                    continue
+                if a[0] == "const":
+                    off += a[1]
+                    cur = b
+                    continue
+                return None
+            return None
+
+    def _try_fold_indexed_load(line):
+        """Fold ``load <iN>, ptr %p`` from a large synthetic table into
+        a select chain over the table entries, or return None.
+
+        Alive2 approximates away constant initializers larger than
+        ~128-256 bytes, so an indexed jump-table load from a
+        correctly-sized synthetic global still fails to prove.  The
+        table bytes are known verbatim from the binary section, so
+        the loaded value is a pure function of the element index:
+        replace the load with per-entry ``icmp eq``/``select`` steps
+        (the final select is the load result; an out-of-range index
+        yields poison, which is unreachable on guarded paths (strictly
+        sounder than entry 0 -- Alive2 cannot refine poison to a
+        concrete GT value, so an unguarded index fails rather than
+        fabricating a proof).  Only plain integer loads with
+        alignment <= 1 from synthetic bases larger than 128 bytes
+        are folded.
+        """
+        m = re.match(
+            r'^(\s*)(' + SSA_RE + r')\s*=\s*load\s+(i\d+)\s*,\s*ptr\s+'
+            r'(' + SSA_RE + r')\s*(?:,\s*align\s+(\d+))?\s*$', line)
+        if not m:
+            return None
+        # SSA_RE carries an inner capture, hence groups 2/3 and 5/6.
+        indent, result, ptype, ptr_tok, align_s = (
+            m.group(1), m.group(2), m.group(4), m.group(5), m.group(7))
+        bits = int(ptype[1:])
+        if bits not in (8, 16, 32, 64):
+            return None
+        if align_s and int(align_s) > 1:
+            return None
+        info = gep_defs.get(ptr_tok) or ptr_gep.get(ptr_tok)
+        if info is None:
+            return None
+        base_token, tree = info
+        payload = _synthetic_payload(base_token)
+        if payload is None or len(payload) <= 128:
+            return None
+        esz = bits // 8
+        folded = _fold_index_tree(tree)
+        if folded is None:
+            return None
+        elem, etype, scale, const_off = folded
+        if const_off < 0 or const_off >= len(payload):
+            return None
+        if scale not in (1, esz):
+            return None
+        count = (len(payload) - const_off) // esz
+        if count < 2 or count > 512:
+            return None
+        vals = [int.from_bytes(payload[const_off + j * esz : const_off + (j + 1) * esz],
+                                "little")
+                for j in range(count)]
+        emit = []
+        prev = f"{ptype} poison"
+        for k in reversed(range(count)):
+            cond_val = k if scale == esz else k * esz
+            cmp_ssa = fresh("foldcmp")
+            emit.append(f"{indent}{cmp_ssa} = icmp eq {etype} {elem}, {cond_val}")
+            target = result if k == 0 else fresh("fold")
+            emit.append(f"{indent}{target} = select i1 {cmp_ssa}, {ptype} {vals[k]}, {prev}")
+            prev = f"{ptype} {target}"
+        stats["rodata_load_folded"] += 1
+        return emit
+
     out_lines = []
     in_func = False
     for line in lines:
@@ -3070,6 +3630,8 @@ def symbolize_rodata(text, ctx):
             in_func = False
             ptr_int.clear()
             ptr_gep.clear()
+            gep_defs.clear()
+            shl_defs.clear()
             out_lines.append(line)
             continue
         if not in_func:
@@ -3110,6 +3672,7 @@ def symbolize_rodata(text, ctx):
                 out_lines.extend(emit)
                 out_lines.append(
                     f"{indent}{result} = getelementptr i8, ptr {base}, i64 {idx_expr}")
+                gep_defs[result] = (base, tree)
                 stats["inttoptr_symbolized"] += 1
                 continue
             out_lines.append(line)
@@ -3128,6 +3691,12 @@ def symbolize_rodata(text, ctx):
         line2 = re.sub(r"inttoptr\s*\(\s*i\d+\s+(\d+)\s+to\s+ptr\s*\)", _ip_repl, line)
         if line2 != line:
             line = line2
+
+        # --- indexed synthetic-table load folding ---
+        folded_load = _try_fold_indexed_load(line)
+        if folded_load is not None:
+            out_lines.extend(folded_load)
+            continue
 
         # --- definitions: track provenance ---
         dm = re.match(r'^\s*(%("[^"]+"|[^\s=]+))\s*=\s*(.+)$', line)
@@ -3175,6 +3744,12 @@ def symbolize_rodata(text, ctx):
             cm = re.match(r"(zext|sext|trunc)\s+(?:nneg\s+)?(i\d+)\s+(%[^\s,]+)\s+to\s+(i\d+)", rhs)
             if cm and cm.group(3) in ptr_int:
                 ptr_int[result] = ptr_int[cm.group(3)]
+            # shl by a constant (table index scaling for load folding)
+            shm = re.match(
+                r"shl\s+(?:nuw\s+|nsw\s+|exact\s+)*?(i\d+)\s+(%[^\s,]+),\s*(\d+)\s*$",
+                rhs)
+            if shm:
+                shl_defs[result] = (shm.group(2), shm.group(1), int(shm.group(3)))
             # binary ops
             bm = re.match(
                 r"(add|sub|or|xor)\s+(?:nuw\s+|nsw\s+|exact\s+|disjoint\s+)*?(i\d+)\s+(.+?),\s*(.+?)\s*$",
@@ -3210,7 +3785,7 @@ def symbolize_rodata(text, ctx):
                     for cop, iop, cop_first in ((o1, o2, True), (o2, o1, False)):
                         if cop[0] == "const" and cop[1] > 0 and iop[0] == "ssa" \
                                 and iop[1] not in ptr_int and op in ("add", "or", "xor"):
-                            res = safe_resolve(cop[1])
+                            res = safe_resolve(cop[1], indexed=True)
                             if res and res.get("kind") in ("gt_const", "global", "func", "synthetic_rodata"):
                                 reg_res(res)
                                 tree = ssa_tree(iop[1], ty)
@@ -3224,6 +3799,33 @@ def symbolize_rodata(text, ctx):
         out_lines.append(line)
 
     text2 = "\n".join(out_lines) + "\n"
+    if stats.get("rodata_load_folded"):
+        # Folded loads no longer reference their synthetic table;
+        # drop now-unreferenced synthetic definitions (a large
+        # constant initializer would otherwise still be approximated
+        # away by Alive2 even when unused, and is dead weight).
+        _lines = text2.splitlines()
+        # Drop GEP definitions of synthetic bases whose only use was
+        # the folded load (now-dead address arithmetic).
+        _tok_counts = collections.Counter(
+            m.group(0) for m in re.finditer(r'%("[^"]+"|[A-Za-z0-9_.$-]+)', text2))
+        _kept_gep = []
+        for _l in _lines:
+            _dm = re.match(r'^\s*(%("[^"]+"|[^\s=]+))\s*=\s*getelementptr\b.*@__(?:rodata|data)_[0-9a-fA-F]+', _l)
+            if _dm and _tok_counts.get(_dm.group(1), 0) <= 1:
+                continue
+            _kept_gep.append(_l)
+        _lines = _kept_gep
+        text2 = "\n".join(_lines) + "\n"
+        _kept = []
+        for _li, _l in enumerate(_lines):
+            _m = re.match(r'^@(__rodata_[0-9a-fA-F]+|__data_[0-9a-fA-F]+)\s*=', _l)
+            if _m:
+                _pat = re.compile(r"@" + re.escape(_m.group(1)) + r"(?![A-Za-z0-9_.$-])")
+                if not any(_pat.search(_o) for _j, _o in enumerate(_lines) if _j != _li):
+                    continue
+            _kept.append(_l)
+        text2 = "\n".join(_kept) + "\n"
     # insert needed globals/declares before first define
     defined = set(re.findall(r"^@([A-Za-z0-9_.$-]+)\s*=", text2, re.M))
     declared = set()
@@ -3234,6 +3836,9 @@ def symbolize_rodata(text, ctx):
                 declared.add(h["name"])
     inserts = []
     for name, def_line in ctx.needed_globals.items():
+        if name not in defined and (name.startswith("__rodata_") or name.startswith("__data_")) \
+                and not re.search(r"@" + re.escape(name) + r"(?![A-Za-z0-9_.$-])", text2):
+            continue
         if name not in defined:
             clean, _st = strip_text(def_line + "\n")
             inserts.extend(l for l in clean.splitlines() if l.strip())
@@ -4120,6 +4725,63 @@ def apply_ptr_lift(li_text):
             continue
         _reaches.add(_x)
         _frontier.extend(_rev.get(_x, ()))
+    # Store lift for lifted load slots: a parallel ``load ptr`` from a
+    # slot that was stored as ``i64 ptrtoint(ptr %src)`` still reads
+    # bare integer bits back, so Alive2 loses the pointer provenance
+    # (block identity) of the stored value -- fatal when the loaded
+    # pointer is an indirect-call callee/argument (dirfirst_check).
+    # When every store to the slot stores a direct ``ptrtoint`` of a
+    # pointer and the slot pointer never escapes (only load/store
+    # uses), rewrite those stores to ``store ptr %src`` so the lifted
+    # load recovers the stored pointer with its provenance intact.
+    _ptrtoint_src = {}
+    for _i2, _res2, _r2 in defs.values():
+        _pm2 = PTRTOINT_RE.match(_r2.strip())
+        if _pm2:
+            _inner2 = _pm2.group(1).strip()
+            if re.fullmatch(r'(%("[^"]+"|[A-Za-z0-9_.$-]+)|@("[^"]+"|[A-Za-z0-9_.$-]+))',
+                            _inner2):
+                _ptrtoint_src[_res2] = _inner2
+    _store_rewrites = {}  # line idx -> rewritten store line
+    _slot_qualified = {}
+
+    def _qualify_slot_store_lift(slot_tok):
+        if slot_tok in _slot_qualified:
+            return _slot_qualified[slot_tok]
+        _slot_qualified[slot_tok] = False
+        slot_pat = re.compile(re.escape(slot_tok) + r"(?![A-Za-z0-9_.$-])")
+        rewrites = []
+        ok = True
+        for _li in range(def_start + 1, def_end):
+            _line = strip_comment(lines[_li])
+            if not slot_pat.search(_line):
+                continue
+            _dm = DEF_RE.match(_line)
+            if _dm and _dm.group(2) == slot_tok and len(slot_pat.findall(_line)) == 1:
+                continue
+            _sm = re.match(
+                r'^(\s*)store\s+i64\s+(%[^\s,]+)\s*,\s*ptr\s+'
+                + re.escape(slot_tok) + r"(?![A-Za-z0-9_.$-])(.*)$", _line)
+            if _sm and _sm.group(2) in _ptrtoint_src:
+                rewrites.append(
+                    (_li, f"{_sm.group(1)}store ptr {_ptrtoint_src[_sm.group(2)]}, "
+                          f"ptr {slot_tok}{_sm.group(3)}"))
+                continue
+            _lm = re.match(
+                r'^\s*(?:%[^\s=]+\s*=\s*)?load\s+(?:i64|ptr)\s*,\s*ptr\s+'
+                + re.escape(slot_tok) + r"(?![A-Za-z0-9_.$-])", _line)
+            if _lm:
+                continue
+            ok = False
+            break
+        if ok and rewrites:
+            _slot_qualified[slot_tok] = True
+            for _li, _new in rewrites:
+                _store_rewrites[_li] = _new
+            stats["fix3_store_lifted"] += len(rewrites)
+            return True
+        return False
+
     for _idx, (_ind, _res, _rhs) in list(defs.items()):
         if not re.match(r'^load\s+i64\b', _rhs):
             continue
@@ -4134,6 +4796,9 @@ def apply_ptr_lift(li_text):
         inserts_before[_idx].append(f"{_ind}{_fresh} = {_new_rhs}")
         ptr_of[_res] = _fresh
         stats["fix3_load_lifted"] += 1
+        _lm2 = re.match(r'^load\s+i64\s*,\s*ptr\s+(%[^\s,]+)', _rhs.strip())
+        if _lm2:
+            _qualify_slot_store_lift(_lm2.group(1))
 
     icmp_rewrites = {}  # line idx -> new rhs
     subst = {}  # inttoptr result -> ptr token
@@ -4234,7 +4899,7 @@ def apply_ptr_lift(li_text):
         if not changed:
             break
 
-    if not inserts_before and not icmp_rewrites and not subst:
+    if not inserts_before and not icmp_rewrites and not subst and not _store_rewrites:
         return li_text, dict(stats)
 
     new_lines = []
@@ -4244,6 +4909,8 @@ def apply_ptr_lift(li_text):
         if i in icmp_rewrites and i in defs:
             indent, result, _rhs = defs[i]
             new_lines.append(f"{indent}{result} = {icmp_rewrites[i]}")
+        elif i in _store_rewrites:
+            new_lines.append(_store_rewrites[i])
         else:
             new_lines.append(line)
     # substitute eliminated inttoptr results (everywhere except their def)
