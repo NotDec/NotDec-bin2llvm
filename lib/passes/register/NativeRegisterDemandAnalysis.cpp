@@ -1938,11 +1938,16 @@ private:
       SignatureShape shape;
       if (!callee->isDeclaration()) {
         appendInternalStackParams(shape, *callee, Units, Abi);
-      } else if (Prototypes != nullptr) {
-        if (lookupNativeExternalPrototype(*Prototypes, callee->getName()) !=
-            nullptr) {
-          shape = shapeForKnownExternal(*callee, Units, Abi, *Prototypes);
-        }
+      } else {
+        // 声明型 callee（例如 lift 时被跳过的 FUN_de40）：没有函数体可供
+        // appendInternalStackParams 收集栈形参，唯一的槽位证据是已知外部
+        // 原型或 Phase 1 交接的 !notdec.external_inputs。必须与
+        // externalShapeForCall 走同一条路径——只查已知原型会漏掉推断形状
+        // 里的 IntegerStack 槽（如 fixed=7 的第 7 参 S 槽，size=8），调用点
+        // 的窄写 store（store i32 4B 同起点写入 8B 槽）便永远不会被
+        // initializeOutgoingStackArguments 入队观察，入口值（如 %R9 的低
+        // 32 位）随之被丢弃。
+        shape = externalShapeForCall(*callee);
       }
       std::vector<NativeSignatureSlot> stackSlots;
       for (const NativeSignatureSlot &slot : shape.Params) {
@@ -2297,6 +2302,11 @@ private:
       }
       for (llvm::AllocaInst *base : framesIt->second) {
         llvm::SmallVector<llvm::StoreInst *, 8> reachingStores;
+        // collectReachingFrameStores 按路径反向收集到达写：只有整槽
+        // 完全覆盖的 store 才杀死该路径，写到槽起点、窄于槽宽的 store
+        // （如 4B `store i32` 写入 8B SysV 栈槽）同样是到达写，必须把
+        // 它的 value 按自身全宽入队观察——这正是窄写传出栈实参仅限
+        // 传出槽位、不放宽普通帧 load 精确宽度的路径。
         collectReachingFrameStores(call, base, *frameOffset, size,
                                    reachingStores);
         for (llvm::StoreInst *store : reachingStores) {

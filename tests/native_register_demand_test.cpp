@@ -5246,6 +5246,111 @@ bool testNativeFrameKeepDoesNotDemandEntryValue() {
                         "module failed verifier after native frame keep");
 }
 
+// 传出栈实参窄写（xdectoumax 形状）：声明型 callee 的第 7 参是 8B 整数栈
+// 槽（!notdec.external_inputs 的 S 槽，StackOffset=8/StackSize=8），caller
+// 只以 4B `store i32 %R9.entry_part` 同起点（frame+0）写入。Phase 2 必须把
+// 该窄写的 value 入队观察，使 R9 的低 32 位进入 EntryDemanded；若窄写之后
+// 还有覆盖整槽的 store，则旧窄写被杀死，不得再拉入 R9 需求。
+bool runOutgoingNarrowStackStoreCase(bool coverAfter,
+                                     const char *moduleName,
+                                     const char *callerName,
+                                     uint64_t expectedR9Demand) {
+  llvm::LLVMContext context;
+  llvm::Module module(moduleName, context);
+  module.setDataLayout("e-p:64:64");
+  attachX64StackTestAbi(module);
+  llvm::Type *i32 = llvm::Type::getInt32Ty(context);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  for (const char *name : {"RDI", "RSI", "RDX", "RCX", "R8", "R9", "RAX"}) {
+    (void)createRegisterGlobal(module, name);
+  }
+  (void)createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *r9Global = module.getGlobalVariable("R9");
+
+  // 声明型 callee：槽位证据只有 Phase 1 交接的推断外部形状（含 S 栈槽）。
+  llvm::Function *callee = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false),
+      llvm::GlobalValue::ExternalLinkage, "narrow_stack_callee", module);
+  llvm::NamedMDNode *externalInputs =
+      module.getOrInsertNamedMetadata("notdec.external_inputs");
+  llvm::Metadata *fields[] = {
+      llvm::MDString::get(context, "callee=narrow_stack_callee"),
+      llvm::MDString::get(context, "fixed=7"),
+      llvm::MDString::get(context, "vararg=0"),
+      llvm::MDString::get(context, "maxargs=0"),
+      llvm::MDString::get(context, "inputs=R,RDI,,0,0,0,0,64,0;"
+                                   "R,RSI,,0,0,0,0,64,0;"
+                                   "R,RDX,,0,0,0,0,64,0;"
+                                   "R,RCX,,0,0,0,0,64,0;"
+                                   "R,R8,,0,0,0,0,64,0;"
+                                   "R,R9,,0,0,0,0,64,0;"
+                                   "S,,stack,8,8,8,0,64,0"),
+  };
+  externalInputs->addOperand(llvm::MDNode::get(context, fields));
+
+  llvm::FunctionCallee keep = module.getOrInsertFunction(
+      "notdec.register.native_frame.keep",
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context),
+                              {llvm::PointerType::get(context, 0)}, false));
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, callerName, module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Value *entryR9 = notdec::bin2llvm::createNativeRegisterBoundary(
+      builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, r9Global,
+      i64, 64, 0, nullptr, "R9.entry");
+  llvm::Value *entryPart = builder.CreateTrunc(entryR9, i32, "R9.entry_part");
+  llvm::AllocaInst *frame =
+      builder.CreateAlloca(llvm::ArrayType::get(builder.getInt8Ty(), 32),
+                           nullptr, "notdec_stack.native");
+  builder.CreateCall(keep, {frame});
+  llvm::Value *slot0 = builder.CreateInBoundsGEP(
+      builder.getInt8Ty(), frame, {builder.getInt64(0)}, "frame.slot0");
+  builder.CreateStore(entryPart, slot0);
+  if (coverAfter) {
+    builder.CreateStore(
+        llvm::ConstantInt::get(i64, 0x1122334455667788ULL), slot0);
+  }
+  builder.CreateCall(callee);
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  const auto *facts = functionFacts(summary, callerName);
+  bool ok = expect(facts != nullptr, "narrow stack caller facts missing");
+  const auto *r9Facts =
+      facts != nullptr ? registerFacts(*facts, "R9") : nullptr;
+  ok &= expect(r9Facts != nullptr, "narrow stack caller R9 facts missing");
+  ok &= expect(r9Facts != nullptr &&
+                   maskEquals(r9Facts->EntryDemanded, 64, expectedR9Demand),
+               coverAfter
+                   ? "covered narrow stack store still demanded the R9 entry"
+                   : "same-offset narrow stack store was not observed");
+  return ok && verifyOk(module,
+                         "module failed verifier after narrow stack demand");
+}
+
+// 正例：4B store i32 同起点写入 8B 声明 callee 栈槽，R9 低 32 位被观察。
+bool testOutgoingNarrowStackStoreDemandsEntry() {
+  return runOutgoingNarrowStackStoreCase(
+      /*coverAfter=*/false, "demand-outgoing-narrow-stack",
+      "narrow_stack_caller", 0xffffffffULL);
+}
+
+// 负例：窄写之后同槽有整宽覆盖 store，旧窄写不得再拉入 R9 需求。
+bool testOutgoingNarrowStackStoreCoveredAfterDoesNotDemandEntry() {
+  return runOutgoingNarrowStackStoreCase(
+      /*coverAfter=*/true, "demand-outgoing-narrow-stack-covered",
+      "narrow_stack_covered_caller", 0);
+}
+
 } // namespace
 
 int main() {
@@ -5325,5 +5430,7 @@ int main() {
   ok &= testFshlIntrinsicDemandsEntryOperands();
   ok &= testCtlzIntrinsicDemandsEntryOperand();
   ok &= testNativeFrameKeepDoesNotDemandEntryValue();
+  ok &= testOutgoingNarrowStackStoreDemandsEntry();
+  ok &= testOutgoingNarrowStackStoreCoveredAfterDoesNotDemandEntry();
   return ok ? 0 : 1;
 }

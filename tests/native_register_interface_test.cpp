@@ -7107,6 +7107,181 @@ bool testNonAbiRsiLocalDefinitionKeepsReturnSlotEndToEnd() {
                                    /*locallyDefinedRsi=*/true);
 }
 
+// 传出栈实参窄写（xdectoumax 形状）：callee 以 i64 读 [RSP_entry+8] 的第
+// 7 参栈槽，caller 把入口 R9 的低 32 位以 `store i32` 同起点写入该 8B 槽。
+// mode 0 正例：caller 必须恢复 %R9.arg（i32），调用点实参必须是对它的
+// zext（i32 -> i64），不得回退 i64 0。mode 1 负例：窄写之后同槽写入整宽
+// 常量，实参必须用后写的常量、不误用旧窄写值。mode 2 负例：窄写偏移不
+// 是槽起点（写高 4 字节），不得把该值冒充整槽实参。
+bool runNarrowOutgoingStackArgCase(llvm::StringRef moduleName,
+                                   llvm::StringRef callerName,
+                                   llvm::StringRef calleeName, int mode) {
+  llvm::LLVMContext context;
+  llvm::Module module(moduleName.str(), context);
+  module.setDataLayout("e-p:64:64");
+  attachX64StackTestAbi(module);
+  auto *i8Type = llvm::Type::getInt8Ty(context);
+  auto *i32Type = llvm::Type::getInt32Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  (void)createRegisterGlobal(module, "RAX");
+  llvm::GlobalVariable *r9 = createRegisterGlobal(module, "R9");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      moduleName.str() + "_sink");
+  llvm::FunctionCallee keep = module.getOrInsertFunction(
+      "notdec.register.native_frame.keep",
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {ptrType},
+                              false));
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  const uint64_t wanted = 0x1122334455667788ULL;
+  const int64_t storeOffset = mode == 2 ? 4 : 0;
+
+  llvm::Function *callee = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, calleeName, module);
+  llvm::BasicBlock *calleeEntry =
+      llvm::BasicBlock::Create(context, "entry", callee);
+  llvm::IRBuilder<> calleeBuilder(calleeEntry);
+  llvm::Value *calleeRsp =
+      loadRegister(calleeBuilder, rsp, "RSP", "RSP.entry");
+  llvm::Value *calleeAddress = calleeBuilder.CreateAdd(
+      calleeRsp, llvm::ConstantInt::get(i64Type, 8), "stack.arg.address");
+  llvm::Value *calleePointer =
+      calleeBuilder.CreateIntToPtr(calleeAddress, ptrType);
+  llvm::Value *calleeArg =
+      calleeBuilder.CreateLoad(i64Type, calleePointer, "stack.arg.load");
+  calleeBuilder.CreateStore(calleeArg, sink);
+  calleeBuilder.CreateRetVoid();
+
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, callerName, module);
+  llvm::BasicBlock *callerEntry =
+      llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::IRBuilder<> callerBuilder(callerEntry);
+  llvm::Value *entryR9 =
+      loadRegister(callerBuilder, r9, "R9", "R9.entry");
+  llvm::Value *entryPart =
+      callerBuilder.CreateTrunc(entryR9, i32Type, "R9.entry_part");
+  llvm::AllocaInst *frame = callerBuilder.CreateAlloca(
+      llvm::ArrayType::get(i8Type, 32), nullptr, "notdec_stack.native");
+  callerBuilder.CreateCall(keep, {frame});
+  llvm::Value *slot = callerBuilder.CreateInBoundsGEP(
+      i8Type, frame, llvm::ConstantInt::get(i64Type, storeOffset),
+      "outgoing.slot");
+  callerBuilder.CreateStore(entryPart, slot);
+  if (mode == 1) {
+    llvm::Value *slot0 = callerBuilder.CreateInBoundsGEP(
+        i8Type, frame, llvm::ConstantInt::get(i64Type, 0), "outgoing.cover");
+    callerBuilder.CreateStore(
+        llvm::ConstantInt::get(i64Type, wanted), slot0);
+  }
+  callerBuilder.CreateCall(callee);
+  callerBuilder.CreateRetVoid();
+
+  (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  callee = module.getFunction(calleeName);
+  caller = module.getFunction(callerName);
+  bool ok = expect(callee != nullptr && caller != nullptr,
+                   "narrow outgoing stack functions are missing");
+  if (!ok) {
+    return false;
+  }
+  const llvm::CallBase *call = findCallTo(*caller, calleeName);
+  ok &= expect(call != nullptr, "narrow outgoing stack call disappeared");
+
+  llvm::Argument *r9Arg = nullptr;
+  for (llvm::Argument &arg : caller->args()) {
+    if (arg.getName() == "R9.arg") {
+      r9Arg = &arg;
+    }
+  }
+
+  if (mode == 0) {
+    ok &= expect(summary.RemainingBoundaryNodes == 0,
+                 "narrow outgoing stack test left boundary nodes");
+    ok &= expect(callee->arg_size() == 1 &&
+                     callee->getArg(0)->getType()->isIntegerTy(64) &&
+                     callee->getArg(0)->getName() == "stack+8.arg",
+                 "narrow outgoing stack callee did not keep its i64 slot");
+    ok &= expect(r9Arg != nullptr && r9Arg->getType()->isIntegerTy(32),
+                 "caller did not restore the i32 %R9.arg parameter");
+    const auto *zext =
+        call != nullptr && call->arg_size() == 1
+            ? llvm::dyn_cast<llvm::ZExtInst>(call->getArgOperand(0))
+            : nullptr;
+    ok &= expect(zext != nullptr && zext->getOperand(0) == r9Arg &&
+                     zext->getType()->isIntegerTy(64),
+                 "narrow stack argument was not passed as zext of %R9.arg");
+    const llvm::StoreInst *sinkStore = findStoreToGlobal(*callee, sink);
+    ok &= expect(sinkStore != nullptr && callee->arg_size() == 1 &&
+                     sinkStore->getValueOperand() == callee->getArg(0),
+                 "callee did not read the incoming narrow-passed argument");
+  } else if (mode == 1) {
+    ok &= expect(callee->arg_size() == 1,
+                 "covered narrow stack test lost the callee slot");
+    const auto *argument =
+        call == nullptr || call->arg_size() != 1
+            ? nullptr
+            : llvm::dyn_cast<llvm::ConstantInt>(call->getArgOperand(0));
+    ok &= expect(argument != nullptr && argument->getZExtValue() == wanted,
+                 "later full-width store did not win over the narrow store");
+  } else {
+    // 偏移不匹配：任何实参都不得是 caller 形参的 zext（旧窄写值），
+    // 也不得是 caller 的 %R9.arg 本身。
+    bool misused = false;
+    if (call != nullptr) {
+      for (const llvm::Use &use : call->args()) {
+        llvm::Value *arg = use.get();
+        if (arg == r9Arg) {
+          misused = true;
+        }
+        if (const auto *zext = llvm::dyn_cast<llvm::ZExtInst>(arg)) {
+          if (llvm::isa<llvm::Argument>(zext->getOperand(0))) {
+            misused = true;
+          }
+        }
+      }
+    }
+    ok &= expect(!misused,
+                 "offset-mismatched narrow store was used as the stack arg");
+  }
+  return ok && verifyOk(
+                    module,
+                    "module failed verifier after narrow outgoing stack arg");
+}
+
+// 正例：4B store i32 同起点写入 8B 栈槽，%R9.arg 经 zext 传入 callee。
+bool testNarrowOutgoingStackArgZextPassesR9() {
+  return runNarrowOutgoingStackArgCase("interface-narrow-stack-arg",
+                                       "narrow_stack_caller",
+                                       "narrow_stack_callee", 0);
+}
+
+// 负例：窄写之后整宽覆盖 store 必须赢，实参是后写的常量。
+bool testNarrowOutgoingStackArgCoveredByLaterStore() {
+  return runNarrowOutgoingStackArgCase(
+      "interface-narrow-stack-covered", "narrow_covered_caller",
+      "narrow_covered_callee", 1);
+}
+
+// 负例：窄写在槽中高偏移时不得冒充整槽实参。
+bool testNarrowOutgoingStackArgOffsetMismatchNotUsed() {
+  return runNarrowOutgoingStackArgCase(
+      "interface-narrow-stack-offset", "narrow_offset_caller",
+      "narrow_offset_callee", 2);
+}
+
 } // namespace
 
 int main() {
@@ -7179,5 +7354,8 @@ int main() {
   ok &= testStoreI80ExtractsHighSliceForPaddedStackSlot();
   ok &= testNonAbiRsiFakeReturnSlotEndToEnd();
   ok &= testNonAbiRsiLocalDefinitionKeepsReturnSlotEndToEnd();
+  ok &= testNarrowOutgoingStackArgZextPassesR9();
+  ok &= testNarrowOutgoingStackArgCoveredByLaterStore();
+  ok &= testNarrowOutgoingStackArgOffsetMismatchNotUsed();
   return ok ? 0 : 1;
 }

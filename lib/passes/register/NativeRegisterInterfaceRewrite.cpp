@@ -2479,7 +2479,12 @@ private:
     // 尾），此时按相对字节偏移 frameOffset-begin 切片提取。起始于
     // frameOffset 之后的写绝不能冒充整槽值。写高半部的窄 store 在这套
     // 规则下仍被拒，绝不把低位误当目标槽值。多条到达写必须同起点且每
-    // 条都完全覆盖整槽；其余一律冲突退回整槽 load。
+    // 条都完全覆盖整槽；其余一律冲突退回整槽 load。唯一的窄写例外：
+    // 多条到达写同值（emit 的 conflict 已保证）、同起点 == frameOffset、
+    // 且都是 1/2/4 字节整数窄写（x86-64 SysV 调用者把 int/short/char
+    // 实参以窄 store 写进 8B 标量栈槽）——任一条到达路径上都没有覆盖
+    // 整槽的写（否则它会先被 reverse scan 杀死、窄写不会出现在 reaching
+    // 里），此时与单条窄写一样按 zext 交给上层 coerce。
     uint64_t relativeBytes = 0;
     if (reaching.size() == 1) {
       const int64_t begin = reaching.front().second.first;
@@ -2506,14 +2511,34 @@ private:
       }
     } else {
       const int64_t begin = reaching.front().second.first;
+      bool coversSlot = true;
+      bool sameOffsetNarrow = begin == frameOffset;
       for (const auto &entry : reaching) {
-        if (entry.second.first != begin ||
-            !(entry.second.first <= frameOffset &&
+        if (entry.second.first != begin) {
+          coversSlot = false;
+          sameOffsetNarrow = false;
+        }
+        if (!(entry.second.first <= frameOffset &&
               entry.second.second >= wantedEnd)) {
-          conflict = true;
+          coversSlot = false;
+        }
+        if (!(entry.second.first == frameOffset &&
+              entry.second.second > entry.second.first &&
+              entry.second.second < wantedEnd)) {
+          sameOffsetNarrow = false;
         }
       }
-      if (conflict) {
+      // 窄写例外还要求值是 1/2/4 字节整数（emit 的 conflict 已保证多条
+      // 到达写 value 操作数相同；同操作数必同宽度，只需查第一条）。
+      llvm::Type *valueType =
+          reaching.front().first->getValueOperand()->getType();
+      const uint64_t frontStoreSize = static_cast<uint64_t>(
+          reaching.front().second.second - reaching.front().second.first);
+      const bool narrowInteger =
+          valueType != nullptr && valueType->isIntegerTy() &&
+          (frontStoreSize == 1 || frontStoreSize == 2 ||
+           frontStoreSize == 4);
+      if (!coversSlot && !(sameOffsetNarrow && narrowInteger)) {
         return nullptr;
       }
       relativeBytes = static_cast<uint64_t>(frameOffset - begin);
@@ -2836,11 +2861,31 @@ private:
       }
     }
     if (reaching.size() > 1) {
+      bool coversSlot = true;
+      bool sameOffsetNarrow = true;
       for (const auto &entry : reaching) {
         if (!(entry.second.first <= delta &&
               entry.second.second >= wantedEnd)) {
-          return nullptr;
+          coversSlot = false;
         }
+        // 同起点窄写例外（与静态 findStackStoreBefore 一致）：上
+        // 面的 begin != delta 检查已保证同起点，这里要求每条都窄于
+        // 整槽且非空；同值（conflict）与 1/2/4 字节整数由下面查。
+        if (!(entry.second.second > entry.second.first &&
+              entry.second.second < wantedEnd)) {
+          sameOffsetNarrow = false;
+        }
+      }
+      llvm::Type *valueType =
+          reaching.front().first->getValueOperand()->getType();
+      const uint64_t frontStoreSize = static_cast<uint64_t>(
+          reaching.front().second.second - reaching.front().second.first);
+      const bool narrowInteger =
+          valueType != nullptr && valueType->isIntegerTy() &&
+          (frontStoreSize == 1 || frontStoreSize == 2 ||
+           frontStoreSize == 4);
+      if (!coversSlot && !(sameOffsetNarrow && narrowInteger)) {
+        return nullptr;
       }
     }
     llvm::Value *value = reaching.front().first->getValueOperand();
