@@ -3352,6 +3352,28 @@ private:
           continue;
         }
         if (!isAnalyzableCall(*call)) {
+          // 有副作用的 void LLVM mem intrinsic（memcpy/memset/memmove 家族）：
+          // 执行本身可观察，dst/src/len（memset 的 value/len）必须作为初始
+          // 观察值入队，指针参数再经地址链拉入整数派生。其余非可分析调用
+          // （辅助标记、结果无人观察的纯值 intrinsic）不在此处入队：纯值
+          // intrinsic 的操作数由 processValue 在结果被观察时反向传播。
+          llvm::Function *callee = call->getCalledFunction();
+          bool isMemIntrinsic =
+              callee != nullptr && callee->isIntrinsic() &&
+              (callee->getName().starts_with("llvm.memcpy") ||
+               callee->getName().starts_with("llvm.memset") ||
+               callee->getName().starts_with("llvm.memmove"));
+          if (isMemIntrinsic) {
+            for (llvm::Value *arg : call->args()) {
+              if (llvm::isa<llvm::MetadataAsValue>(arg)) {
+                continue;
+              }
+              enqueueAtUser(*call, arg, fullMaskFor(arg));
+              if (arg->getType()->isPointerTy()) {
+                initializeAddressChain(arg);
+              }
+            }
+          }
           continue;
         }
         initializeOutgoingStackArguments(*call);
@@ -6067,6 +6089,26 @@ private:
         return true;
       }
       if (!isAnalyzableCall(*call)) {
+        // notdec.register.* / notdec.unknown.* 等辅助标记（边界与 partial
+        // 已在上方处理）：其参数不是寄存器需求，绝不入队。产生值的 LLVM
+        // intrinsic（llvm.fshl/llvm.ctlz/llvm.bswap 等纯值计算）与产生值
+        // 的 x87 intrinsic 虽不是 ABI 调用点，结果被观察时其操作数同样被
+        // 观察，必须按满宽传播被观察位，否则入口值会被误判零需求并使整
+        // 函数折叠（如 raw_hasher 的 llvm.fshl.i64）。
+        llvm::Function *callee = call->getCalledFunction();
+        bool producesValue = !call->getType()->isVoidTy();
+        bool isValueIntrinsic =
+            callee != nullptr &&
+            (callee->isIntrinsic() ||
+             isNativeX87IntrinsicName(callee->getName()));
+        if (producesValue && isValueIntrinsic) {
+          for (llvm::Value *arg : call->args()) {
+            if (llvm::isa<llvm::MetadataAsValue>(arg)) {
+              continue;
+            }
+            enqueueAtUser(*call, arg, fullMaskFor(arg));
+          }
+        }
         return true;
       }
       for (llvm::Value *arg : call->args()) {

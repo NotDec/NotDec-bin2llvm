@@ -5055,6 +5055,197 @@ bool testPtrToIntEscapeReachingR14SaveKeepsEntryObserved() {
       "ptrtoint escape reaching the R14 save lost its EntryObserved bits");
 }
 
+// 正例 1（raw_hasher 复现）：llvm.fshl 是产生值的 LLVM intrinsic，不是 ABI
+// 调用点，但其操作数仍必须传播被观察位。%RDI.entry 经 fshl + urem 喂给
+// exit(@RAX) ⇒ @RDI 全 64 位进入 EntryDemanded；修复前 processValue 对
+// !isAnalyzableCall 直接返回会误判 @RDI 零需求、整函数折叠成 ret 0。
+bool testFshlIntrinsicDemandsEntryOperands() {
+  llvm::LLVMContext context;
+  llvm::Module module("demand-fshl-intrinsic", context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAbiWithInputs(module, {"RDI", "RSI"});
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rsi = createRegisterGlobal(module, "RSI");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  (void)createRegisterGlobal(module, "RSP");
+
+  llvm::Function *fshl = llvm::Intrinsic::getOrInsertDeclaration(
+      &module, llvm::Intrinsic::fshl, {i64});
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *function = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "raw_hasher_like",
+      module);
+  llvm::IRBuilder<> builder(
+      llvm::BasicBlock::Create(context, "entry", function));
+  llvm::Value *entryRdi = notdec::bin2llvm::createNativeRegisterBoundary(
+      builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, rdi, i64,
+      64, 0, nullptr, "RDI.entry");
+  llvm::Value *entryRsi = notdec::bin2llvm::createNativeRegisterBoundary(
+      builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, rsi, i64,
+      64, 0, nullptr, "RSI.entry");
+  llvm::Value *shifted = builder.CreateCall(
+      fshl,
+      {entryRdi, entryRdi, llvm::ConstantInt::get(i64, 61)},
+      "fshl");
+  llvm::Value *quotient = builder.CreateURem(shifted, entryRsi, "urem");
+  notdec::bin2llvm::createNativeRegisterBoundary(
+      builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, rax, i64,
+      64, 0, quotient, "RAX.exit");
+  builder.CreateRetVoid();
+
+  overrideRegisterSummaryMasks(*function, "RDI",
+                               llvm::APInt::getAllOnes(64),
+                               llvm::APInt(64, 0), llvm::APInt(64, 0));
+  overrideRegisterSummaryMasks(*function, "RSI",
+                               llvm::APInt::getAllOnes(64),
+                               llvm::APInt(64, 0), llvm::APInt(64, 0));
+  overrideRegisterSummaryMasks(*function, "RAX", llvm::APInt(64, 0),
+                               llvm::APInt(64, 0),
+                               llvm::APInt::getAllOnes(64));
+
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  bool ok = true;
+  const auto *facts = functionFacts(summary, "raw_hasher_like");
+  ok &= expect(facts != nullptr, "fshl function facts missing");
+  const auto *rdiFacts =
+      facts != nullptr ? registerFacts(*facts, "RDI") : nullptr;
+  const auto *rsiFacts =
+      facts != nullptr ? registerFacts(*facts, "RSI") : nullptr;
+  ok &= expect(rdiFacts != nullptr, "fshl RDI facts missing");
+  ok &= expect(rdiFacts != nullptr &&
+                   maskEquals(rdiFacts->EntryDemanded, 64, ~0ULL),
+               "llvm.fshl operands did not demand all 64 entry bits");
+  ok &= expect(rsiFacts != nullptr, "fshl RSI facts missing");
+  ok &= expect(rsiFacts != nullptr &&
+                   maskEquals(rsiFacts->EntryDemanded, 64, ~0ULL),
+               "urem operand did not demand all 64 entry bits");
+  return ok && verifyOk(module, "module failed verifier after fshl demand");
+}
+
+// 正例 2（count_leading_zeros_ll 复现）：%RDI.entry 经 llvm.ctlz.i64
+// 喂给 exit(@RAX) ⇒ @RDI 进入 EntryDemanded。
+bool testCtlzIntrinsicDemandsEntryOperand() {
+  llvm::LLVMContext context;
+  llvm::Module module("demand-ctlz-intrinsic", context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAbi(module);
+  llvm::Type *i1 = llvm::Type::getInt1Ty(context);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  (void)createRegisterGlobal(module, "RSP");
+
+  llvm::Function *ctlz = llvm::Intrinsic::getOrInsertDeclaration(
+      &module, llvm::Intrinsic::ctlz, {i64});
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *function = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "ctlz_like", module);
+  llvm::IRBuilder<> builder(
+      llvm::BasicBlock::Create(context, "entry", function));
+  llvm::Value *entryRdi = notdec::bin2llvm::createNativeRegisterBoundary(
+      builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, rdi, i64,
+      64, 0, nullptr, "RDI.entry");
+  llvm::Value *counted = builder.CreateCall(
+      ctlz, {entryRdi, llvm::ConstantInt::get(i1, true)}, "ctlz");
+  notdec::bin2llvm::createNativeRegisterBoundary(
+      builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, rax, i64,
+      64, 0, counted, "RAX.exit");
+  builder.CreateRetVoid();
+
+  overrideRegisterSummaryMasks(*function, "RDI",
+                               llvm::APInt::getAllOnes(64),
+                               llvm::APInt(64, 0), llvm::APInt(64, 0));
+  overrideRegisterSummaryMasks(*function, "RAX", llvm::APInt(64, 0),
+                               llvm::APInt(64, 0),
+                               llvm::APInt::getAllOnes(64));
+
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  bool ok = true;
+  const auto *facts = functionFacts(summary, "ctlz_like");
+  ok &= expect(facts != nullptr, "ctlz function facts missing");
+  const auto *rdiFacts =
+      facts != nullptr ? registerFacts(*facts, "RDI") : nullptr;
+  ok &= expect(rdiFacts != nullptr, "ctlz RDI facts missing");
+  ok &= expect(rdiFacts != nullptr &&
+                   maskEquals(rdiFacts->EntryDemanded, 64, ~0ULL),
+               "llvm.ctlz operand did not demand all 64 entry bits");
+  return ok && verifyOk(module, "module failed verifier after ctlz demand");
+}
+
+// 负例：notdec.register.native_frame.keep(ptr %frame) 是辅助标记而非真实
+// 调用，其参数不得拉入需求：入口值只存进未被 load 的帧槽时不被观察，
+// @RDI 不得进入 EntryObserved / EntryDemanded。
+bool testNativeFrameKeepDoesNotDemandEntryValue() {
+  llvm::LLVMContext context;
+  llvm::Module module("demand-native-frame-keep", context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAbi(module);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  (void)createRegisterGlobal(module, "RSP");
+
+  llvm::FunctionCallee keep = module.getOrInsertFunction(
+      "notdec.register.native_frame.keep",
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context),
+                              {llvm::PointerType::get(context, 0)}, false));
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *function = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "frame_keep_only",
+      module);
+  llvm::IRBuilder<> builder(
+      llvm::BasicBlock::Create(context, "entry", function));
+  llvm::Value *entryRdi = notdec::bin2llvm::createNativeRegisterBoundary(
+      builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, rdi, i64,
+      64, 0, nullptr, "RDI.entry");
+  llvm::AllocaInst *frame =
+      builder.CreateAlloca(llvm::ArrayType::get(builder.getInt8Ty(), 32),
+                           nullptr, "notdec_stack.native");
+  builder.CreateCall(keep, {frame});
+  llvm::Value *slot =
+      builder.CreateInBoundsGEP(builder.getInt8Ty(), frame,
+                                {builder.getInt64(8)}, "frame.slot");
+  builder.CreateStore(entryRdi, slot);
+  builder.CreateRetVoid();
+
+  overrideRegisterSummaryMasks(*function, "RDI",
+                               llvm::APInt::getAllOnes(64),
+                               llvm::APInt(64, 0), llvm::APInt(64, 0));
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  bool ok = true;
+  const auto *facts = functionFacts(summary, "frame_keep_only");
+  ok &= expect(facts != nullptr, "frame keep function facts missing");
+  const auto *rdiFacts =
+      facts != nullptr ? registerFacts(*facts, "RDI") : nullptr;
+  ok &= expect(rdiFacts != nullptr, "frame keep RDI facts missing");
+  ok &= expect(rdiFacts != nullptr &&
+                   maskEquals(rdiFacts->EntryDemanded, 64, 0),
+               "native_frame.keep pulled a false RDI entry demand");
+  ok &= expect(rdiFacts != nullptr &&
+                   maskEquals(rdiFacts->EntryObserved, 64, 0),
+               "native_frame.keep pulled a false RDI entry observation");
+  return ok && verifyOk(module,
+                        "module failed verifier after native frame keep");
+}
+
 } // namespace
 
 int main() {
@@ -5131,5 +5322,8 @@ int main() {
   ok &= testPtrToIntMutuallyExclusiveBranchDoesNotEscapeR14Save();
   ok &= testPtrToIntEscapeReachableAfterR14SaveKeepsEntryObserved();
   ok &= testPtrToIntEscapeReachingR14SaveKeepsEntryObserved();
+  ok &= testFshlIntrinsicDemandsEntryOperands();
+  ok &= testCtlzIntrinsicDemandsEntryOperand();
+  ok &= testNativeFrameKeepDoesNotDemandEntryValue();
   return ok ? 0 : 1;
 }
