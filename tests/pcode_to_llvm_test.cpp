@@ -4452,6 +4452,160 @@ bool testX87MalformedFcmovIsConservativelySkipped() {
                 "module failed verifier after malformed x87 fcmovcc skip");
 }
 
+// x86 bsr 形状的指令内 p-code 循环：count 初值 2，循环头算 RCX >> count，
+// 非零跳 done，否则 count = count - 1 后回边回循环头，done 处 RAX = count。
+// 线性 SSA 缓存看不到回边（循环头先于回边体生成），会把头部的右移量烤成
+// 初值常量 2、把出口烤成 1，整个循环退化成空死循环（O0/cat FUN_3fe0
+// 原地：右移 63、store 62）。物化 + mem2reg 后循环头应有自引用 phi，
+// 右移量必须是该 phi，且 phi 的一条入边是初值常量。
+bool testIntraInstructionLoopUniqueBackEdge() {
+  llvm::LLVMContext context;
+  notdec::bin2llvm::PcodeProgram program;
+  addX64Registers(program);
+  program.Registers.push_back({"register", 0x30, 8, "RCX"});
+  program.Registers.push_back({"register", 0x38, 8, "RAX"});
+
+  auto makeOp = [](notdec::bin2llvm::PcodeOpcode opcode, const char *name,
+                   std::optional<notdec::bin2llvm::VarnodeView> output,
+                   std::vector<notdec::bin2llvm::VarnodeView> inputs) {
+    notdec::bin2llvm::PcodeOpView view;
+    view.Address = 0x1000;
+    view.InstructionSize = 3;
+    view.Opcode = opcode;
+    view.OpcodeName = name;
+    view.Output = std::move(output);
+    view.Inputs = std::move(inputs);
+    return view;
+  };
+
+  const auto count = uniqueVarnode(0x300, 8);
+  const auto shifted = uniqueVarnode(0x308, 8);
+  const auto condA = uniqueVarnode(0x310, 1);
+  const auto condB = uniqueVarnode(0x318, 1);
+  const auto rcx = registerVarnode(0x30, 8, "RCX");
+  const auto rax = registerVarnode(0x38, 8, "RAX");
+  using notdec::bin2llvm::PcodeOpcode;
+
+  // 0: count = 2
+  program.Ops.push_back(
+      makeOp(PcodeOpcode::Copy, "COPY", count, {constVarnode(2, 8)}));
+  // 1: shifted = RCX >> count
+  program.Ops.push_back(
+      makeOp(PcodeOpcode::IntRight, "INT_RIGHT", shifted, {rcx, count}));
+  // 2: condA = shifted != 0
+  program.Ops.push_back(makeOp(PcodeOpcode::IntNotEqual, "INT_NOT_EQUAL",
+                               condA, {shifted, constVarnode(0, 8)}));
+  // 3: CBRANCH +6 -> op 9 (done) if condA
+  program.Ops.push_back(makeOp(PcodeOpcode::CBranch, "CBRANCH", std::nullopt,
+                               {constVarnode(6, 1), condA}));
+  // 4: <start> shifted = RCX >> count
+  program.Ops.push_back(
+      makeOp(PcodeOpcode::IntRight, "INT_RIGHT", shifted, {rcx, count}));
+  // 5: condB = shifted != 0
+  program.Ops.push_back(makeOp(PcodeOpcode::IntNotEqual, "INT_NOT_EQUAL",
+                               condB, {shifted, constVarnode(0, 8)}));
+  // 6: CBRANCH +3 -> op 9 (done) if condB
+  program.Ops.push_back(makeOp(PcodeOpcode::CBranch, "CBRANCH", std::nullopt,
+                               {constVarnode(3, 1), condB}));
+  // 7: count = count - 1
+  program.Ops.push_back(makeOp(PcodeOpcode::IntSub, "INT_SUB", count,
+                               {count, constVarnode(1, 8)}));
+  // 8: BRANCH -4 -> op 4 (<start>)
+  program.Ops.push_back(makeOp(PcodeOpcode::Branch, "BRANCH", std::nullopt,
+                               {constVarnode(0xfc, 1)}));
+  // 9: <done> RAX = count
+  program.Ops.push_back(makeOp(PcodeOpcode::Copy, "COPY", rax, {count}));
+  program.Ops.push_back(returnOp(0x1003));
+
+  notdec::bin2llvm::PcodeLoweringConfig config;
+  config.EntryFunctionName = "intra_loop_unique_back_edge";
+  config.EntryAddress = 0x1000;
+  config.BlockRanges.emplace(0x1000, 0x1004);
+  config.BlockSuccessors.emplace(0x1000, std::vector<uint64_t>{});
+
+  std::string errorMessage;
+  std::unique_ptr<llvm::Module> module =
+      notdec::bin2llvm::buildPcodeModule(context, program, config,
+                                         errorMessage);
+  llvm::Function *function =
+      module ? module->getFunction(config.EntryFunctionName) : nullptr;
+
+  // 第一遍：找自引用 phi（一条入边是 count-1，另一条是初值常量 2）。
+  llvm::PHINode *loopPhi = nullptr;
+  llvm::BinaryOperator *decrement = nullptr;
+  bool phiHasInitialTwo = false;
+  if (function != nullptr) {
+    for (llvm::BasicBlock &block : *function) {
+      for (llvm::Instruction &inst : block) {
+        auto *phi = llvm::dyn_cast<llvm::PHINode>(&inst);
+        if (phi == nullptr || loopPhi != nullptr) {
+          continue;
+        }
+        for (llvm::Value *incoming : phi->incoming_values()) {
+          if (auto *sub = llvm::dyn_cast<llvm::BinaryOperator>(incoming);
+              sub != nullptr && sub->getOpcode() == llvm::Instruction::Sub &&
+              sub->getOperand(0) == phi) {
+            loopPhi = phi;
+            decrement = sub;
+          }
+          if (auto *constant = llvm::dyn_cast<llvm::ConstantInt>(incoming);
+              constant != nullptr && constant->getZExtValue() == 2) {
+            phiHasInitialTwo = true;
+          }
+        }
+      }
+    }
+  }
+
+  // 第二遍：循环头的右移量必须是该 phi，而不是被烤死的常量 2。
+  llvm::BinaryOperator *headShift = nullptr;
+  bool headShiftByConstant = false;
+  if (function != nullptr && loopPhi != nullptr) {
+    for (llvm::BasicBlock &block : *function) {
+      for (llvm::Instruction &inst : block) {
+        auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(&inst);
+        if (binary == nullptr ||
+            binary->getOpcode() != llvm::Instruction::LShr) {
+          continue;
+        }
+        if (binary->getOperand(1) == loopPhi) {
+          headShift = binary;
+        }
+        if (auto *constant =
+                llvm::dyn_cast<llvm::ConstantInt>(binary->getOperand(1));
+            constant != nullptr && constant->getZExtValue() == 2 &&
+            binary->getParent() == loopPhi->getParent()) {
+          headShiftByConstant = true;
+        }
+      }
+    }
+  }
+
+  bool bodyBlockHasWork = decrement != nullptr && loopPhi != nullptr &&
+                          decrement->getParent() != loopPhi->getParent();
+  if (function == nullptr || loopPhi == nullptr || decrement == nullptr ||
+      headShift == nullptr) {
+    if (module != nullptr) {
+      module->print(llvm::errs(), nullptr);
+    }
+  }
+  return expect(module != nullptr, errorMessage) &&
+         expect(function != nullptr,
+                "intra-instruction loop function is missing") &&
+         expect(loopPhi != nullptr,
+                "unique loop counter was not lifted to a self-referential phi") &&
+         expect(phiHasInitialTwo,
+                "loop phi lost the initial count=2 incoming value") &&
+         expect(bodyBlockHasWork,
+                "loop body block lost the count=count-1 decrement") &&
+         expect(headShift != nullptr,
+                "loop head shift does not use the loop counter phi") &&
+         expect(!headShiftByConstant,
+                "loop head shift was folded to the initial constant count") &&
+         expect(!llvm::verifyModule(*module, &llvm::errs()),
+                "module failed verifier after intra-instruction loop lowering");
+}
+
 } // namespace
 
 int main() {
@@ -4531,5 +4685,6 @@ int main() {
   ok &= testUnknownUserOpGetsNamedPlaceholder();
   ok &= testInvalidInstructionUserOpLowersToTrap();
   ok &= testUnknownUserOpWithoutNamesUsesIndex();
+  ok &= testIntraInstructionLoopUniqueBackEdge();
   return ok ? EXIT_SUCCESS : EXIT_FAILURE;
 }

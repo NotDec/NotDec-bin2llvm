@@ -459,6 +459,24 @@ public:
 
   llvm::Value *read(const VarnodeView &varnode);
 
+  // 指令内 p-code 循环（如 x86 bsr/bsf 的 <start> 回边）里跨内部基本块读写
+  // 的 unique 槽位物化为函数入口 alloca，lowering 结束后由 PromoteMemToReg
+  // 提成 phi。线性 SSA 缓存看不到回边定义（循环头先于回边体生成），会把
+  // 循环头读到的计数器烤成初始常量。见 prepareMaterializedUniques。
+  struct MaterializedUniqueSlot {
+    uint64_t Offset = 0;
+    uint32_t Size = 0;
+    llvm::AllocaInst *Alloca = nullptr;
+  };
+
+  void prepareMaterializedUniques(const PcodeProgram &program);
+  const MaterializedUniqueSlot *
+  findMaterializedUniqueSlot(const VarnodeView &varnode) const;
+  llvm::Value *readMaterializedUnique(const VarnodeView &varnode,
+                                      const MaterializedUniqueSlot &slot);
+  void writeMaterializedUnique(const VarnodeView &varnode, llvm::Value *value,
+                               const MaterializedUniqueSlot &slot);
+
   // 换块时丢弃寄存器读缓存和"按位区间的寄存器值"表：两者都只有块内作用域
   // （寄存器写 / 调用 / 换块都会让它们失效）。
   void syncRegisterCacheBlock();
@@ -596,6 +614,9 @@ private:
     llvm::Value *Value = nullptr;
   };
   std::vector<UniqueCachedRange> UniqueRanges;
+  // prepareMaterializedUniques 选出的指令内循环 unique 区间（已合并重叠
+  // 区间），Offset 为区间起始 unique offset，Size 为区间字节宽。
+  std::vector<MaterializedUniqueSlot> MaterializedUniqueSlots;
   std::map<std::pair<std::string, llvm::BasicBlock *>, llvm::Value *>
       NonDominatingReadValues;
   // 同一段 p-code 里同一寄存器位段只发射一次读。SLEIGH 的比较类指令经常把同一个

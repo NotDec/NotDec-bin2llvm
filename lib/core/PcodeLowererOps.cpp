@@ -156,6 +156,80 @@ llvm::Value *PcodeLowerer::lookupCachedValue(const VarnodeView &varnode) {
   return whole;
 }
 
+// 只认被物化区间完整包含的访问：子切片读/写在槽内抽取或 RMW；跨出槽的
+// 访问是另一个（更宽的）临时量，仍走原来的 SSA 缓存路径。
+const PcodeLowerer::MaterializedUniqueSlot *
+PcodeLowerer::findMaterializedUniqueSlot(const VarnodeView &varnode) const {
+  if (varnode.Space != "unique" || varnode.Size == 0) {
+    return nullptr;
+  }
+  for (const MaterializedUniqueSlot &slot : MaterializedUniqueSlots) {
+    if (varnode.Offset < slot.Offset) {
+      continue;
+    }
+    uint64_t rel = varnode.Offset - slot.Offset;
+    if (rel <= slot.Size && varnode.Size <= slot.Size - rel) {
+      return &slot;
+    }
+  }
+  return nullptr;
+}
+
+llvm::Value *
+PcodeLowerer::readMaterializedUnique(const VarnodeView &varnode,
+                                     const MaterializedUniqueSlot &slot) {
+  auto *load = Builder.CreateLoad(intType(slot.Size), slot.Alloca,
+                                  valueName(varnode) + "_in");
+  load->setAlignment(llvm::Align(1));
+  uint64_t byteShift = varnode.Offset - slot.Offset;
+  if (CurrentProgram != nullptr && CurrentProgram->IsBigEndian) {
+    byteShift = slot.Size - byteShift - varnode.Size;
+  }
+  llvm::Value *value = load;
+  unsigned bitShift = static_cast<unsigned>(byteShift * 8);
+  if (bitShift != 0) {
+    value = Builder.CreateLShr(
+        value, llvm::ConstantInt::get(value->getType(), bitShift));
+  }
+  if (value->getType() != intType(varnode.Size)) {
+    value = Builder.CreateTrunc(value, intType(varnode.Size));
+  }
+  return value;
+}
+
+void PcodeLowerer::writeMaterializedUnique(
+    const VarnodeView &varnode, llvm::Value *value,
+    const MaterializedUniqueSlot &slot) {
+  if (varnode.Offset == slot.Offset && varnode.Size == slot.Size) {
+    Builder.CreateStore(value, slot.Alloca)->setAlignment(llvm::Align(1));
+    return;
+  }
+  uint64_t byteShift = varnode.Offset - slot.Offset;
+  if (CurrentProgram != nullptr && CurrentProgram->IsBigEndian) {
+    byteShift = slot.Size - byteShift - varnode.Size;
+  }
+  unsigned bitShift = static_cast<unsigned>(byteShift * 8);
+  llvm::Type *slotType = intType(slot.Size);
+  auto *whole = Builder.CreateLoad(slotType, slot.Alloca,
+                                   valueName(varnode) + ".rmw");
+  whole->setAlignment(llvm::Align(1));
+  llvm::Value *inserted = Builder.CreateZExt(value, slotType);
+  if (bitShift != 0) {
+    inserted = Builder.CreateShl(
+        inserted, llvm::ConstantInt::get(slotType, bitShift));
+  }
+  llvm::APInt mask = llvm::APInt::getLowBitsSet(
+      slotType->getIntegerBitWidth(), bitWidth(varnode.Size));
+  if (bitShift != 0) {
+    mask <<= bitShift;
+  }
+  llvm::Value *merged = Builder.CreateOr(
+      Builder.CreateAnd(whole,
+                        llvm::ConstantInt::get(slotType, ~mask)),
+      inserted);
+  Builder.CreateStore(merged, slot.Alloca)->setAlignment(llvm::Align(1));
+}
+
 llvm::Value *PcodeLowerer::read(const VarnodeView &varnode) {
     llvm::Type *type = intType(varnode.Size);
     if (varnode.Space == "const") {
@@ -182,6 +256,11 @@ llvm::Value *PcodeLowerer::read(const VarnodeView &varnode) {
       }
       return llvm::ConstantInt::get(
           type, llvm::APInt(bitWidth(varnode.Size), varnode.Offset));
+    }
+
+    if (const MaterializedUniqueSlot *slot =
+            findMaterializedUniqueSlot(varnode)) {
+      return readMaterializedUnique(varnode, *slot);
     }
 
     if (llvm::Value *cached = lookupCachedValue(varnode)) {
@@ -349,6 +428,12 @@ void PcodeLowerer::write(const VarnodeView &varnode, llvm::Value *value) {
           intType(pointerByteSize()), varnode.Offset);
       Builder.CreateStore(resized, memoryPointer(address))
           ->setAlignment(llvm::Align(1));
+      return;
+    }
+
+    if (const MaterializedUniqueSlot *slot =
+            findMaterializedUniqueSlot(varnode)) {
+      writeMaterializedUnique(varnode, resized, *slot);
       return;
     }
 

@@ -665,6 +665,192 @@ bool PcodeLowerer::nativeConditionalTrueTarget(size_t blockIndex, uint64_t targe
                                     errorMessage);
   }
 
+// 选出需要物化为 alloca 的 unique 区间：同一 native 块内部、由指令内
+// CBRANCH/BRANCH 边构成的循环（bsr/bsf 的 <start> 回边）里被读写过的
+// unique。块按 op 顺序线性 lowering，循环头先于回边体生成，头部的读若走
+// SSA 缓存只能看到回边之前的初始定义（bsr 的 count 恒为 63），回边定义
+// 又喂不回去（phi 来不及生成），整条指令变成死循环 + 常量结果。把这些
+// 槽位改走入口 alloca 的 load/store，lowering 结束后 PromoteMemToReg
+// 会把回边值正确提成循环头 phi。单块/无环内部块（CMOV 等菱形）保持原有
+// SSA 缓存快速路径不变。
+void PcodeLowerer::prepareMaterializedUniques(const PcodeProgram &program) {
+  MaterializedUniqueSlots.clear();
+  if (!usesNativeCfg() || BlockStarts.size() < 2) {
+    return;
+  }
+
+  const size_t segCount = BlockStarts.size();
+  std::map<uint64_t, size_t> firstOpForAddress;
+  for (size_t index = 0; index < program.Ops.size(); ++index) {
+    firstOpForAddress.try_emplace(program.Ops[index].Address, index);
+  }
+  auto inX87Group = [&](size_t opIndex) {
+    auto it = X87Groups.upper_bound(opIndex);
+    if (it == X87Groups.begin()) {
+      return false;
+    }
+    --it;
+    return opIndex < it->second.End;
+  };
+  auto segmentForOp = [&](size_t opIndex) -> std::optional<size_t> {
+    auto it = std::upper_bound(BlockStarts.begin(), BlockStarts.end(), opIndex);
+    if (it == BlockStarts.begin()) {
+      return std::nullopt;
+    }
+    --it;
+    size_t seg = static_cast<size_t>(it - BlockStarts.begin());
+    if (opIndex < BlockEnds[seg]) {
+      return seg;
+    }
+    return std::nullopt;
+  };
+
+  // 段间边只保留同一 native 父块内部的边（指令内分支/直通），native 级
+  // 跳转不进图，避免把机器循环里的普通临时量全部误物化。
+  std::vector<std::vector<size_t>> successors(segCount);
+  for (size_t seg = 0; seg < segCount; ++seg) {
+    size_t end = BlockEnds[seg];
+    auto addEdge = [&](size_t target) {
+      if (parentBlockAddressForIndex(target) ==
+              parentBlockAddressForIndex(seg) &&
+          std::find(successors[seg].begin(), successors[seg].end(), target) ==
+              successors[seg].end()) {
+        successors[seg].push_back(target);
+      }
+    };
+    auto fallthrough = [&]() {
+      if (end < program.Ops.size()) {
+        if (auto target = segmentForOp(end)) {
+          addEdge(*target);
+        }
+      }
+    };
+    bool terminated = false;
+    if (end > BlockStarts[seg]) {
+      size_t lastIndex = end - 1;
+      const PcodeOpView &last = program.Ops[lastIndex];
+      if (isTerminator(last.Opcode) && !inX87Group(lastIndex)) {
+        terminated = true;
+        if (last.Opcode == PcodeOpcode::Branch ||
+            last.Opcode == PcodeOpcode::CBranch) {
+          std::optional<size_t> targetSeg;
+          if (auto target = directTarget(last, 0)) {
+            auto it = firstOpForAddress.find(*target);
+            if (it != firstOpForAddress.end()) {
+              targetSeg = segmentForOp(it->second);
+            }
+          } else if (auto targetIndex = relativeTargetIndex(
+                         lastIndex, last, 0, program.Ops.size())) {
+            targetSeg = segmentForOp(*targetIndex);
+          }
+          if (targetSeg) {
+            addEdge(*targetSeg);
+          }
+        }
+        if (last.Opcode == PcodeOpcode::CBranch) {
+          fallthrough();
+        }
+      }
+    }
+    if (!terminated) {
+      fallthrough();
+    }
+  }
+
+  // 找出父块内图中的环上段（段能经内部边回到自身）。
+  std::map<uint64_t, std::vector<size_t>> byParent;
+  for (size_t seg = 0; seg < segCount; ++seg) {
+    byParent[parentBlockAddressForIndex(seg)].push_back(seg);
+  }
+  std::vector<char> cyclic(segCount, 0);
+  for (auto &[parent, segs] : byParent) {
+    (void)parent;
+    for (size_t seg : segs) {
+      std::set<size_t> seen;
+      std::vector<size_t> stack(successors[seg].begin(), successors[seg].end());
+      while (!stack.empty()) {
+        size_t node = stack.back();
+        stack.pop_back();
+        if (node == seg) {
+          cyclic[seg] = 1;
+          break;
+        }
+        if (!seen.insert(node).second) {
+          continue;
+        }
+        for (size_t next : successors[node]) {
+          stack.push_back(next);
+        }
+      }
+    }
+  }
+
+  struct Interval {
+    uint64_t Begin = 0;
+    uint64_t End = 0;
+  };
+  std::vector<Interval> intervals;
+  auto addInterval = [&](const VarnodeView &varnode) {
+    if (varnode.Space == "unique" && varnode.Size > 0) {
+      uint64_t end = varnode.Offset + varnode.Size;
+      if (end < varnode.Offset) {
+        end = static_cast<uint64_t>(-1);
+      }
+      intervals.push_back({varnode.Offset, end});
+    }
+  };
+  for (size_t seg = 0; seg < segCount; ++seg) {
+    if (!cyclic[seg]) {
+      continue;
+    }
+    for (size_t index = BlockStarts[seg]; index < BlockEnds[seg]; ++index) {
+      if (SuppressedPcodeOpIndices.count(index) != 0 || inX87Group(index)) {
+        continue;
+      }
+      const PcodeOpView &op = program.Ops[index];
+      if (op.Output) {
+        addInterval(*op.Output);
+      }
+      for (const VarnodeView &input : op.Inputs) {
+        addInterval(input);
+      }
+    }
+  }
+  if (intervals.empty()) {
+    return;
+  }
+
+  // 合并重叠区间：同一 unique 临时量可能整值写、子切片读，物化后必须共用
+  // 同一个 alloca（子切片访问走 load/移位或 RMW）。不相交的区间各成一格。
+  std::sort(intervals.begin(), intervals.end(),
+            [](const Interval &lhs, const Interval &rhs) {
+              return lhs.Begin < rhs.Begin ||
+                     (lhs.Begin == rhs.Begin && lhs.End < rhs.End);
+            });
+  std::vector<Interval> merged;
+  for (const Interval &interval : intervals) {
+    if (!merged.empty() && interval.Begin < merged.back().End) {
+      merged.back().End = std::max(merged.back().End, interval.End);
+    } else {
+      merged.push_back(interval);
+    }
+  }
+
+  llvm::BasicBlock &entryBlock = Function.getEntryBlock();
+  llvm::IRBuilder<> allocBuilder(&entryBlock, entryBlock.getFirstInsertionPt());
+  for (const Interval &interval : merged) {
+    uint32_t size = static_cast<uint32_t>(interval.End - interval.Begin);
+    VarnodeView slotVarnode;
+    slotVarnode.Space = "unique";
+    slotVarnode.Offset = interval.Begin;
+    slotVarnode.Size = size;
+    llvm::AllocaInst *alloca = allocBuilder.CreateAlloca(
+        intType(size), nullptr, "notdec." + valueName(slotVarnode));
+    MaterializedUniqueSlots.push_back(
+        {interval.Begin, size, alloca});
+  }
+}
+
 llvm::BasicBlock *
   PcodeLowerer::tailJumpBlockForKnownFunction(uint64_t address,
                                 const std::string &calleeName) {

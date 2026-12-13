@@ -4,6 +4,7 @@
 #include "notdec-bin2llvm/intrinsics/NativeRegisterPartialWrite.h"
 
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/Transforms/Utils/PromoteMemToReg.h"
 
 namespace notdec::bin2llvm {
 
@@ -36,6 +37,7 @@ bool PcodeLowerer::lower(const PcodeProgram &program, std::string &errorMessage)
     if (!buildBasicBlocks(program, errorMessage)) {
       return false;
     }
+    prepareMaterializedUniques(program);
     llvm::BasicBlock *entryBlock = entryBlockForProgram(errorMessage);
     if (entryBlock == nullptr) {
       return false;
@@ -169,7 +171,22 @@ bool PcodeLowerer::lower(const PcodeProgram &program, std::string &errorMessage)
       Registers->clearCachedRanges();
     }
     narrowMaskedRegisterReads();
-    expandZeroExtensionRegisterWrites();    llvm::EliminateUnreachableBlocks(Function);
+    expandZeroExtensionRegisterWrites();
+    llvm::EliminateUnreachableBlocks(Function);
+    // 指令内循环物化的 unique alloca 在此提成 phi（mem2reg）：回边写入的
+    // 值经循环头 phi 正确回流，而不是线性 lowering 时烤死的初始常量。
+    if (!MaterializedUniqueSlots.empty()) {
+      llvm::SmallVector<llvm::AllocaInst *, 4> allocas;
+      for (const MaterializedUniqueSlot &slot : MaterializedUniqueSlots) {
+        if (slot.Alloca != nullptr && llvm::isAllocaPromotable(slot.Alloca)) {
+          allocas.push_back(slot.Alloca);
+        }
+      }
+      if (!allocas.empty()) {
+        llvm::DominatorTree domTree(Function);
+        llvm::PromoteMemToReg(allocas, domTree);
+      }
+    }
     return true;
   }
 
