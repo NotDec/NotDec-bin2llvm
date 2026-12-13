@@ -2845,6 +2845,67 @@ bool testStdioExtAndPosixFadvisePrototypes() {
   return ok;
 }
 
+// POSIX/glibc batch2（logs/20261213-05）：copy_file_range 是 6 参而
+// aligned_alloc 是 2 参，缺失原型时未知外部函数按 0 参处理会静默丢掉
+// 全部实参（O2/cat 的 rpl_copy_file_range/xalignalloc 即如此）；*_unlocked
+// 系列与 mkstemp/linkat/tolower 等同理。签名按系统头文件核对，逐项钉死
+// FixedArgs 与 TypedReturn，clearerr_unlocked 为 void 不留返回槽。
+bool testPosixBatch2ExternalPrototypes() {
+  using ValueType = notdec::bin2llvm::NativeExternalPrototype::ValueType;
+  const notdec::bin2llvm::NativeExternalPrototypeMap &prototypes =
+      notdec::bin2llvm::defaultNativeExternalPrototypes();
+  struct ExpectedPrototype {
+    const char *Name;
+    unsigned FixedArgs;
+    unsigned MaxReturnRegisters;
+    std::optional<ValueType> TypedReturn;
+  };
+  const ExpectedPrototype expected[] = {
+      {"aligned_alloc", 2, 1, ValueType::PointerSized},
+      {"bcmp", 3, 1, ValueType::I32},
+      {"clearerr_unlocked", 1, 0, std::nullopt},
+      {"copy_file_range", 6, 1, ValueType::PointerSized},
+      {"fchdir", 1, 1, ValueType::I32},
+      {"fdopendir", 1, 1, ValueType::PointerSized},
+      {"feof", 1, 1, ValueType::I32},
+      {"feof_unlocked", 1, 1, ValueType::I32},
+      {"ferror", 1, 1, ValueType::I32},
+      {"ferror_unlocked", 1, 1, ValueType::I32},
+      {"fflush_unlocked", 1, 1, ValueType::I32},
+      {"fread_unlocked", 4, 1, ValueType::PointerSized},
+      {"fwrite_unlocked", 4, 1, ValueType::PointerSized},
+      {"getc_unlocked", 1, 1, ValueType::I32},
+      {"linkat", 5, 1, ValueType::I32},
+      {"mkfifo", 2, 1, ValueType::I32},
+      {"mknod", 3, 1, ValueType::I32},
+      {"mkostemp", 2, 1, ValueType::I32},
+      {"mkstemp", 1, 1, ValueType::I32},
+      {"putchar_unlocked", 1, 1, ValueType::I32},
+      {"reallocarray", 3, 1, ValueType::PointerSized},
+      {"symlinkat", 3, 1, ValueType::I32},
+      {"tolower", 1, 1, ValueType::I32},
+      {"toupper", 1, 1, ValueType::I32},
+  };
+  bool ok = true;
+  for (const ExpectedPrototype &prototype : expected) {
+    auto it = prototypes.find(prototype.Name);
+    ok &= expect(it != prototypes.end(),
+                 (std::string("missing external prototype for ") +
+                  prototype.Name)
+                     .c_str());
+    ok &= expect(it != prototypes.end() &&
+                     it->second.FixedArgs == prototype.FixedArgs &&
+                     !it->second.VarArg && !it->second.NoReturn &&
+                     it->second.MaxReturnRegisters ==
+                         prototype.MaxReturnRegisters &&
+                     it->second.TypedReturn == prototype.TypedReturn,
+                 (std::string("external prototype signature mismatch for ") +
+                  prototype.Name)
+                     .c_str());
+  }
+  return ok;
+}
+
 unsigned countLoadsOfGlobal(llvm::Module &module,
                             llvm::GlobalVariable *global) {
   unsigned count = 0;
@@ -7084,6 +7145,7 @@ int main() {
   ok &= testInternalVarArgCallSkipsNonParamCallerEntryRegisters();
   ok &= testStdlibRbTreeInsertAndRebalanceIsVoid();
   ok &= testStdioExtAndPosixFadvisePrototypes();
+  ok &= testPosixBatch2ExternalPrototypes();
   ok &= testExternalFixedArgumentFromPriorCallRdx();
   ok &= testCallsiteSpOffsetPreservesNonZeroFrameStackArg();
   ok &= testEntryObservedLowBitsAfterFunctionRebuild();

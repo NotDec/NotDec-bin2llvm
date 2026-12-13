@@ -1075,6 +1075,38 @@ const NativeExternalPrototypeMap &defaultNativeExternalPrototypes() {
       {"clearerr", {1, false, false, 0}},
       {"flockfile", {1, false, false, 0}},
       {"funlockfile", {1, false, false, 0}},
+      // POSIX/glibc batch2 (logs/20261213-05)：标准原型缺失时未知外部
+      // 函数按 0 参处理，会静默丢掉全部实参（如 copy_file_range 的 6 参、
+      // aligned_alloc 的 2 参）；签名按系统头文件核对，TypedReturn 只钉
+      // 返回寄存器数/类型，参数类型仍按 ABI 证据槽推断（与 fgets/fread
+      // 等既有无 TypedParams 条目一致）。
+      {"aligned_alloc", {2, false, false, 1, {}, ValueType::PointerSized}},
+      {"bcmp", {3, false, false, 1, {}, ValueType::I32}},
+      {"clearerr_unlocked", {1, false, false, 0}},
+      {"copy_file_range",
+       {6, false, false, 1, {}, ValueType::PointerSized}},
+      {"fchdir", {1, false, false, 1, {}, ValueType::I32}},
+      {"fdopendir", {1, false, false, 1, {}, ValueType::PointerSized}},
+      {"feof", {1, false, false, 1, {}, ValueType::I32}},
+      {"feof_unlocked", {1, false, false, 1, {}, ValueType::I32}},
+      {"ferror", {1, false, false, 1, {}, ValueType::I32}},
+      {"ferror_unlocked", {1, false, false, 1, {}, ValueType::I32}},
+      {"fflush_unlocked", {1, false, false, 1, {}, ValueType::I32}},
+      {"fread_unlocked",
+       {4, false, false, 1, {}, ValueType::PointerSized}},
+      {"fwrite_unlocked",
+       {4, false, false, 1, {}, ValueType::PointerSized}},
+      {"getc_unlocked", {1, false, false, 1, {}, ValueType::I32}},
+      {"linkat", {5, false, false, 1, {}, ValueType::I32}},
+      {"mkfifo", {2, false, false, 1, {}, ValueType::I32}},
+      {"mknod", {3, false, false, 1, {}, ValueType::I32}},
+      {"mkostemp", {2, false, false, 1, {}, ValueType::I32}},
+      {"mkstemp", {1, false, false, 1, {}, ValueType::I32}},
+      {"putchar_unlocked", {1, false, false, 1, {}, ValueType::I32}},
+      {"reallocarray", {3, false, false, 1, {}, ValueType::PointerSized}},
+      {"symlinkat", {3, false, false, 1, {}, ValueType::I32}},
+      {"tolower", {1, false, false, 1, {}, ValueType::I32}},
+      {"toupper", {1, false, false, 1, {}, ValueType::I32}},
     };
   return prototypes;
 }
