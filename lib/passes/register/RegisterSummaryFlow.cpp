@@ -567,14 +567,23 @@ void Analyzer::transferInstruction(llvm::Instruction &inst, State &state) {
             markNarrowEntryValueRead(store->getValueOperand());
           }
           state.StackSlots[*slot] = origin->Base;
+          // 只有 ABI Unaffected 的 callee-saved 保存槽才是入口值透传
+          // （ForwardedEntry）。caller-saved 入口值（如 -O0 的
+          // mov %r9d,slot，经帧槽转发到 (%rsp)）写槽是一次本地定义：
+          // 标 ForwardedEntry 会让传出栈实参证据被误判为未写透传而丢失
+          // 第 7 个栈实参；StackSlots 仍留 Base，load 侧的 ExplicitCopy
+          // 链（mov %esi,slot; mov slot,%edx）不受影响。
           state.StackSlotOrigins[*slot] =
-              NativeRegisterCallsiteValueOrigin::ForwardedEntry;
+              canTrackSavedEntryRegister(origin->Base)
+                  ? NativeRegisterCallsiteValueOrigin::ForwardedEntry
+                  : NativeRegisterCallsiteValueOrigin::LocalDefinition;
         } else {
           markNarrowEntryValueRead(store->getValueOperand());
           state.StackSlots.erase(*slot);
           state.StackSlotOrigins[*slot] =
-              origin ? NativeRegisterCallsiteValueOrigin::ForwardedEntry
-                     : NativeRegisterCallsiteValueOrigin::LocalDefinition;
+              (origin && canTrackSavedEntryRegister(origin->Base))
+                  ? NativeRegisterCallsiteValueOrigin::ForwardedEntry
+                  : NativeRegisterCallsiteValueOrigin::LocalDefinition;
         }
         state.StackSlotStores[*slot] = storeInfo;
       } else {

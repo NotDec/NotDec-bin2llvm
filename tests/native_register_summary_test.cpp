@@ -87,6 +87,45 @@ void attachTestAbi(llvm::Module &module) {
   notdec::bin2llvm::attachNativeAbiMetadata(module, abi);
 }
 
+// x86-64 传出栈实参测试 ABI：RSP 为栈指针，StackShift=8（callee 侧栈槽
+// stack+8 对应 caller 侧 RSP+0）；R9 是普通输入（caller-saved，不在
+// Unaffected 中），RBX 为 Unaffected。
+void attachX64OutgoingStackTestAbi(llvm::Module &module) {
+  notdec::bin2llvm::NativeAbiSpec abi;
+  abi.PrototypeName = "__summary_x64_outgoing_stack_test";
+  abi.StackPointerRegister = "RSP";
+  abi.StackPointerSpace = "register";
+  abi.StackShift = 8;
+
+  notdec::bin2llvm::NativeAbiParamEntry input;
+  input.MinSize = 1;
+  input.MaxSize = 8;
+  input.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+  input.Storage.Name = "R9";
+  abi.Inputs.push_back(input);
+
+  notdec::bin2llvm::NativeAbiParamEntry output;
+  output.MinSize = 1;
+  output.MaxSize = 8;
+  output.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+  output.Storage.Name = "RAX";
+  abi.Outputs.push_back(output);
+
+  notdec::bin2llvm::NativeAbiEffect killed;
+  killed.Kind = notdec::bin2llvm::NativeAbiEffectKind::KilledByCall;
+  killed.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+  killed.Storage.Name = "RAX";
+  abi.Effects.push_back(killed);
+
+  notdec::bin2llvm::NativeAbiEffect unaffected;
+  unaffected.Kind = notdec::bin2llvm::NativeAbiEffectKind::Unaffected;
+  unaffected.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+  unaffected.Storage.Name = "RBX";
+  abi.Effects.push_back(unaffected);
+
+  notdec::bin2llvm::attachNativeAbiMetadata(module, abi);
+}
+
 void attachTestFloatOnlyAbi(llvm::Module &module) {
   notdec::bin2llvm::NativeAbiSpec abi;
   abi.PrototypeName = "__summary_float_only_test";
@@ -2518,6 +2557,81 @@ bool testO0FullWidthEntryReloadIntoSameRegisterIsLocalDefinition() {
                 "O0 full RSI reload into same register was not local");
 }
 
+// -O0 形态回归（O0/b2sum::xdectoumax -> @FUN_de40）：mov %r9d,-0x34(%rbp);
+// mov -0x34(%rbp),%eax; mov %eax,(%rsp); call @unknown_ext。caller-saved
+// 入口 R9 的窄值经本地帧槽转发到传出栈槽 (%rsp)（callee 侧 stack+8，
+// 第 7 个栈实参）是一次本地定义，证据须是 LocalDefinition；若帧槽/传出
+// 槽被标 ForwardedEntry，栈实参会被当成未写透传而丢失。帧槽仍须保留
+// StackSlots[R9]，load 侧才能追到入口值（MayUseEntry 只覆盖低 32 位）。
+bool testO0CallerSavedEntryForwardedToOutgoingStackIsLocalDefinition() {
+  llvm::LLVMContext context;
+  llvm::Module module("summary-o0-caller-saved-outgoing-stack", context);
+  attachX64OutgoingStackTestAbi(module);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *r9 = createRegisterGlobal(module, "R9");
+  (void)createRegisterGlobal(module, "RAX");
+  auto *i32 = llvm::Type::getInt32Ty(context);
+  auto *i64 = llvm::Type::getInt64Ty(context);
+
+  auto *callType = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+  llvm::Function *external = llvm::Function::Create(
+      callType, llvm::GlobalValue::ExternalLinkage, "unknown_ext", module);
+  llvm::Function *function = llvm::Function::Create(
+      callType, llvm::GlobalValue::ExternalLinkage,
+      "o0_r9_forwarded_stack_caller", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Function *partialRead =
+      notdec::bin2llvm::getOrInsertNativeRegisterPartialRead(module, i64, i32,
+                                                              64, 32);
+  llvm::LoadInst *rspEntry = loadRegister(builder, rsp, "RSP", "rsp.entry");
+  // mov %r9d,-0x34(%rbp)
+  llvm::Value *slotAddress = builder.CreateAdd(
+      rspEntry, llvm::ConstantInt::get(i64, -52, true));
+  llvm::Value *slot =
+      builder.CreateIntToPtr(slotAddress, llvm::PointerType::get(context, 0));
+  llvm::Value *r9d = builder.CreateCall(
+      partialRead, {r9, llvm::ConstantInt::get(i64, 0)}, "r9d.entry");
+  builder.CreateStore(r9d, slot);
+  // mov -0x34(%rbp),%eax
+  llvm::Value *eax = builder.CreateLoad(i32, slot, "eax");
+  // mov %eax,(%rsp)：传出栈槽，callee 侧 stack+8（第 7 参）。
+  llvm::Value *outgoing =
+      builder.CreateIntToPtr(rspEntry, llvm::PointerType::get(context, 0));
+  builder.CreateStore(eax, outgoing);
+  builder.CreateCall(callType, external);
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeRegisterSummaryOptions options;
+  options.AttachMetadata = false;
+  options.UnknownExternalInputPolicy =
+      notdec::bin2llvm::NativeRegisterUnknownExternalInputPolicy::NoInputs;
+  options.CollectExternalCallsiteEvidence = true;
+  options.ExternalEvidenceSlots = {stackInputSlot(8)};
+  auto summary = notdec::bin2llvm::runNativeRegisterSummary(module, options);
+  const auto *callsite = unknownExternalCallsite(summary, "unknown_ext");
+  using Origin = notdec::bin2llvm::NativeRegisterCallsiteValueOrigin;
+  const auto *fn = functionSummary(summary, "o0_r9_forwarded_stack_caller");
+  const auto *r9Summary = fn == nullptr ? nullptr : registerSummary(*fn, "R9");
+  std::string r9Mask =
+      r9Summary == nullptr ? "" : r9Summary->MayUseEntryMaskHex;
+  std::transform(r9Mask.begin(), r9Mask.end(), r9Mask.begin(),
+                 [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+  return expect(callsite != nullptr,
+                "O0 outgoing stack missing unknown_ext evidence") &&
+         expect(callsite->Slots.size() == 1,
+                "O0 outgoing stack evidence slot count mismatch") &&
+         expect(callsite->Slots[0].StackOffset == 8,
+                "O0 outgoing stack evidence was not the stack+8 slot") &&
+         expect(callsite->Slots[0].Origin == Origin::LocalDefinition,
+                "O0 caller-saved R9 forwarded to outgoing stack was not local") &&
+         expect(r9Summary != nullptr && r9Summary->MayUseEntry,
+                "O0 outgoing stack lost entry R9 read") &&
+         expect(r9Mask == "ffffffff",
+                "O0 outgoing stack widened R9 entry read past low 32 bits");
+}
+
 int main() {
   bool ok = true;
   ok &= testKilledReadDoesNotBecomeInput();
@@ -2563,5 +2677,6 @@ int main() {
   ok &= testKnownVarArgEvidenceHasFloatAndIntegerTails();
   ok &= testO0NarrowEntryReloadIntoSameRegisterIsLocalDefinition();
   ok &= testO0FullWidthEntryReloadIntoSameRegisterIsLocalDefinition();
+  ok &= testO0CallerSavedEntryForwardedToOutgoingStackIsLocalDefinition();
   return ok ? EXIT_SUCCESS : EXIT_FAILURE;
 }
