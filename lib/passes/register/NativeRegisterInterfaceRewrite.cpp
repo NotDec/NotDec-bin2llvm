@@ -3890,6 +3890,9 @@ private:
           Sources;
     };
     std::map<llvm::GlobalVariable *, TailGroup> groups;
+    // 已经绑定到固定形参的调用点值。尾部 GP 槽如果携带同一个 SSA 值，说明
+    // 它只是固定参数计算结果的临时落点，不是新的 `...` 实参。
+    std::set<llvm::Value *> fixedArgumentValues;
     llvm::Function *caller =
         callIns.empty() ? nullptr : callIns.front()->getFunction();
     const SignatureShape *callerShape = nullptr;
@@ -3909,7 +3912,11 @@ private:
     for (llvm::CallInst *node : callIns) {
       std::optional<NativeRegisterBoundaryInfo> info =
           parseNativeRegisterBoundary(*node);
-      if (!info || registerConsumedByFixedSlot(info->Global, shape)) {
+      if (!info) {
+        continue;
+      }
+      if (registerConsumedByFixedSlot(info->Global, shape)) {
+        fixedArgumentValues.insert(info->Value);
         continue;
       }
       // 外部变参尾巴只能来自本调用点真正写过的值。未触碰的 entry(@REG)
@@ -3960,6 +3967,28 @@ private:
       }
       return lhs.Index < rhs.Index;
     });
+    // O2 chcon::diropen: `or $0x90900,%edx; mov %edx,%esi; call open_safer`
+    // 把算好的 flags 留在 RDX，RDX 的 call_in 与固定参 RSI 的 call_in 是
+    // 同一个 SSA 值。这个尾部 GP 槽只是已消费的临时/中转寄存器，不能当成
+    // 第 3 个变参。只裁尾部连续的这类槽：后面若还有独立计算的新变参槽
+    // （例如 RDX 已消费但 RCX 是新值），整段保留。
+    size_t gpTailCount = 0;
+    while (gpTailCount < tails.size() && !tails[gpTailCount].Float) {
+      ++gpTailCount;
+    }
+    while (gpTailCount > 0) {
+      const TailGroup &tail = tails[gpTailCount - 1];
+      const bool onlyFixedArgumentValues =
+          !tail.Sources.empty() &&
+          llvm::all_of(tail.Sources, [&](const auto &source) {
+            return fixedArgumentValues.count(source.first) != 0;
+          });
+      if (!onlyFixedArgumentValues) {
+        break;
+      }
+      tails.erase(tails.begin() + static_cast<std::ptrdiff_t>(gpTailCount - 1));
+      --gpTailCount;
+    }
     std::optional<CallsiteVarArgHintCounts> varArgCounts;
     if (call != nullptr) {
       varArgCounts = readCallsiteVarArgHint(*call);

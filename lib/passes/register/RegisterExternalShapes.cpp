@@ -970,6 +970,7 @@ NativeExternalCallsiteShapeMap inferExternalCallShapes(
     // would mismatch on the store type and the covered upper half would look
     // like a hole that truncates the tail.
     std::vector<NativeRegisterCallInputSlot> tailInputs;
+    std::vector<bool> tailConsumed;
     unsigned consumedSlots = 0;
     for (unsigned cursor = 0; cursor < integerSlots.size();) {
       const NativeRegisterCallsiteSlotEvidence &evidence = integerSlots[cursor];
@@ -990,8 +991,18 @@ NativeExternalCallsiteShapeMap inferExternalCallShapes(
         }
       }
       tailInputs.push_back(std::move(input));
+      tailConsumed.push_back(evidence.ConsumedLocal);
       consumedSlots += covered;
       cursor += covered;
+    }
+    // 与 localDefinitionPrefix 的尾部裁剪保持一致：`or $0x90900, %edx;
+    // mov %edx, %esi; jmp open_safer` 里 RDX 的本地写只是把算好的 flags
+    // 转交给固定参 RSI 后留在原寄存器的临时值（ConsumedLocal），不是
+    // 第 3 个变参。只裁掉尾部连续的已消费槽；中间/尾部还有未消费的真实
+    // 变参槽时保持原样（那个槽仍然要给调用留值）。
+    while (!tailInputs.empty() && tailConsumed.back()) {
+      tailInputs.pop_back();
+      tailConsumed.pop_back();
     }
     unsigned rawPrefix = tailInputs.size();
     unsigned allowed = integerSlots.size();

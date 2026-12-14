@@ -57,6 +57,25 @@ bool functionHasRegisterRead(const llvm::Function &function,
   return false;
 }
 
+unsigned countCallInsForRegister(llvm::Function &function,
+                                 llvm::GlobalVariable *global) {
+  unsigned count = 0;
+  for (llvm::Instruction &inst : llvm::instructions(function)) {
+    auto *call = llvm::dyn_cast<llvm::CallInst>(&inst);
+    if (call == nullptr) {
+      continue;
+    }
+    std::optional<notdec::bin2llvm::NativeRegisterBoundaryInfo> info =
+        notdec::bin2llvm::parseNativeRegisterBoundary(*call);
+    if (info &&
+        info->Kind == notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn &&
+        info->Global == global) {
+      ++count;
+    }
+  }
+  return count;
+}
+
 bool valueDerivedFromCall(const llvm::Value *value,
                           const llvm::CallBase *call) {
   llvm::SmallVector<const llvm::Value *, 16> worklist{value};
@@ -1231,6 +1250,174 @@ bool testInternalVarArgPassesFloatWhenAlNonZero() {
   return ok && verifyOk(
                    module,
                    "module failed verifier after internal vararg AL=1 test");
+}
+
+// O2 chcon::diropen 形态：内部变参 callee 固定 2 参（RDI/RSI），flags 在
+// RDX 里算完后 `mov %edx,%esi`（lifter 直接复用 SSA 值）搬进固定参 RSI。
+// Phase 1 仍会为 RDX 发 call_in（本地定义、pending 检查看不到 reload），接口
+// 重建必须识别出 RDX 的槽与固定参 RSI 是同一个 SSA 值，裁掉这个尾部已消费
+// 的中转寄存器，只传 2 个固定参数。
+bool testInternalVarArgDropsConsumedGpTail() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-internal-vararg-consumed-tail", context);
+  InternalVarArgInterfaceFixture fixture =
+      buildInternalVarArgInterfaceFixture(module, "diropen_open_safer");
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::Function *caller = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false),
+      llvm::GlobalValue::ExternalLinkage, "caller_diropen_consumed", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::IRBuilder<> builder(entry);
+  storeRegister(builder, fixture.Rdi, llvm::ConstantInt::get(i64Type, 4096),
+                "RDI");
+  llvm::Value *rdxEntry = loadRegister(builder, fixture.Rdx, "RDX", "edx.entry");
+  llvm::Value *flags = builder.CreateOr(
+      rdxEntry, llvm::ConstantInt::get(i64Type, 0x90900), "flags");
+  storeRegister(builder, fixture.Rdx, flags, "RDX");
+  storeRegister(builder, fixture.Rsi, flags, "RSI");
+  storeRegister(builder, fixture.Rax, llvm::ConstantInt::get(i64Type, 0),
+                "RAX");
+  builder.CreateCall(fixture.Callee,
+                     {llvm::ConstantInt::get(i64Type, 0),
+                      llvm::ConstantInt::get(i64Type, 0)});
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  caller = module.getFunction("caller_diropen_consumed");
+  unsigned rdxCallIns =
+      caller == nullptr ? 0 : countCallInsForRegister(*caller, fixture.Rdx);
+  notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  caller = module.getFunction("caller_diropen_consumed");
+  llvm::Function *callee = module.getFunction("diropen_open_safer");
+  llvm::CallBase *call =
+      caller != nullptr ? findCallTo(*caller, "diropen_open_safer") : nullptr;
+  bool ok =
+      expect(rdxCallIns == 1,
+             "diropen fixture did not emit the RDX call_in tail to trim");
+  ok &= expect(caller != nullptr && callee != nullptr && call != nullptr,
+               "diropen internal vararg callsite disappeared");
+  ok &= expect(callee != nullptr &&
+                   callee->getFunctionType()->getNumParams() == 2,
+               "diropen internal vararg did not keep two fixed parameters");
+  ok &= expect(call != nullptr && call->arg_size() == 2,
+               "diropen consumed RDX tail was passed as a third vararg");
+  ok &= expect(call == nullptr || !hasRegisterLoad(*caller, "RDX"),
+               "diropen consumed RDX tail left a register read");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after internal vararg consumed tail test");
+}
+
+// 反例：已消费的 RDX 后面还有 RCX 的新值。尾部裁剪只能作用于连续尾部，
+// RCX 是真实变参，RDX 也保持原样，调用点应为 2 固定 + 2 变参。
+bool testInternalVarArgKeepsConsumedTailBeforeNewTail() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-internal-vararg-consumed-before-new", context);
+  InternalVarArgInterfaceFixture fixture =
+      buildInternalVarArgInterfaceFixture(module, "diropen_open_safer");
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::Function *caller = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false),
+      llvm::GlobalValue::ExternalLinkage, "caller_diropen_new_tail", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::IRBuilder<> builder(entry);
+  storeRegister(builder, fixture.Rdi, llvm::ConstantInt::get(i64Type, 4096),
+                "RDI");
+  llvm::Value *rdxEntry = loadRegister(builder, fixture.Rdx, "RDX", "edx.entry");
+  llvm::Value *flags = builder.CreateOr(
+      rdxEntry, llvm::ConstantInt::get(i64Type, 0x90900), "flags");
+  storeRegister(builder, fixture.Rdx, flags, "RDX");
+  storeRegister(builder, fixture.Rsi, flags, "RSI");
+  llvm::GlobalVariable *rcx = module.getGlobalVariable("RCX", true);
+  storeRegister(builder, rcx, llvm::ConstantInt::get(i64Type, 7), "RCX");
+  storeRegister(builder, fixture.Rax, llvm::ConstantInt::get(i64Type, 0),
+                "RAX");
+  builder.CreateCall(fixture.Callee,
+                     {llvm::ConstantInt::get(i64Type, 0),
+                      llvm::ConstantInt::get(i64Type, 0)});
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  caller = module.getFunction("caller_diropen_new_tail");
+  unsigned rdxCallIns =
+      caller == nullptr ? 0 : countCallInsForRegister(*caller, fixture.Rdx);
+  unsigned rcxCallIns =
+      caller == nullptr || rcx == nullptr
+          ? 0
+          : countCallInsForRegister(*caller, rcx);
+  notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+
+  caller = module.getFunction("caller_diropen_new_tail");
+  llvm::Function *callee = module.getFunction("diropen_open_safer");
+  llvm::CallBase *call =
+      caller != nullptr ? findCallTo(*caller, "diropen_open_safer") : nullptr;
+  bool ok = expect(rdxCallIns == 1 && rcxCallIns == 1,
+                   "diropen new-tail fixture did not emit both GP call_ins");
+  ok &= expect(caller != nullptr && callee != nullptr && call != nullptr,
+               "diropen internal vararg callsite disappeared");
+  ok &= expect(callee != nullptr &&
+                   callee->getFunctionType()->getNumParams() == 2,
+               "diropen internal vararg did not keep two fixed parameters");
+  ok &= expect(call != nullptr && call->arg_size() == 4,
+               "diropen trailing-trim rule dropped a real RCX vararg");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after internal vararg new tail test");
+}
+
+// 反例：RDX 是独立计算的值（与固定参 RSI 的 SSA 值不同），也没有被别处消费，
+// 必须保留为第 3 个变参。
+bool testInternalVarArgKeepsIndependentComputedTail() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-internal-vararg-independent-tail", context);
+  InternalVarArgInterfaceFixture fixture =
+      buildInternalVarArgInterfaceFixture(module, "diropen_open_safer");
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::Function *caller = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false),
+      llvm::GlobalValue::ExternalLinkage, "caller_diropen_independent_tail",
+      module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::IRBuilder<> builder(entry);
+  storeRegister(builder, fixture.Rdi, llvm::ConstantInt::get(i64Type, 4096),
+                "RDI");
+  llvm::Value *rsiEntry = loadRegister(builder, fixture.Rsi, "RSI", "esi.entry");
+  llvm::Value *flags = builder.CreateOr(
+      rsiEntry, llvm::ConstantInt::get(i64Type, 0x90900), "flags");
+  storeRegister(builder, fixture.Rdx, flags, "RDX");
+  storeRegister(builder, fixture.Rax, llvm::ConstantInt::get(i64Type, 0),
+                "RAX");
+  builder.CreateCall(fixture.Callee,
+                     {llvm::ConstantInt::get(i64Type, 0),
+                      llvm::ConstantInt::get(i64Type, 0)});
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  caller = module.getFunction("caller_diropen_independent_tail");
+  unsigned rdxCallIns =
+      caller == nullptr ? 0 : countCallInsForRegister(*caller, fixture.Rdx);
+  notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+
+  caller = module.getFunction("caller_diropen_independent_tail");
+  llvm::Function *callee = module.getFunction("diropen_open_safer");
+  llvm::CallBase *call =
+      caller != nullptr ? findCallTo(*caller, "diropen_open_safer") : nullptr;
+  bool ok = expect(rdxCallIns == 1,
+                   "diropen independent-tail fixture did not emit RDX call_in");
+  ok &= expect(caller != nullptr && callee != nullptr && call != nullptr,
+               "diropen internal vararg callsite disappeared");
+  ok &= expect(call != nullptr && call->arg_size() == 3,
+               "independent RDX vararg was dropped by the trailing-trim rule");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after internal vararg independent tail test");
 }
 
 
@@ -7308,6 +7495,9 @@ int main() {
   ok &= testKnownVarArgOpenDoesNotPassUntouchedEntry();
   ok &= testInternalVarArgRespectsAlZeroAndSkipsUntouchedZmm();
   ok &= testInternalVarArgPassesFloatWhenAlNonZero();
+  ok &= testInternalVarArgDropsConsumedGpTail();
+  ok &= testInternalVarArgKeepsConsumedTailBeforeNewTail();
+  ok &= testInternalVarArgKeepsIndependentComputedTail();
   ok &= testDuplicateCallsiteIdInSiblingBlocks();
   ok &= testPassthroughToInferredUnknownExternalKeepsEntryParam();
   ok &= testVarArgPassthroughToInferredUnknownExternal();

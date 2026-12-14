@@ -1,12 +1,15 @@
 #include "notdec-bin2llvm/abi/NativeAbi.h"
+#include "notdec-bin2llvm/intrinsics/NativeRegisterBoundary.h"
 #include "notdec-bin2llvm/intrinsics/NativeRegisterPartialRead.h"
 #include "notdec-bin2llvm/intrinsics/NativeRegisterPartialWrite.h"
+#include "notdec-bin2llvm/passes/register/NativeLocalRegisterSSA.h"
 #include "notdec-bin2llvm/passes/register/NativeRegisterSummary.h"
 
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/GlobalVariable.h"
 #include "llvm/IR/IRBuilder.h"
+#include "llvm/IR/InstIterator.h"
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/Metadata.h"
 #include "llvm/IR/Module.h"
@@ -173,6 +176,39 @@ void attachExternalEvidenceAbi(llvm::Module &module) {
   killed.Storage.Name = "RAX";
   abi.Effects.push_back(killed);
   killed.Storage.Name = "RDX";
+  abi.Effects.push_back(killed);
+
+  notdec::bin2llvm::attachNativeAbiMetadata(module, abi);
+}
+
+// 已消费尾参测试 ABI：RDI/RSI 是固定参，RDX/RCX 是变参候选寄存器。
+void attachConsumedTailAbi(llvm::Module &module) {
+  notdec::bin2llvm::NativeAbiSpec abi;
+  abi.PrototypeName = "__summary_consumed_tail_test";
+  for (const char *name : {"RDI", "RSI", "RDX", "RCX"}) {
+    notdec::bin2llvm::NativeAbiParamEntry input;
+    input.MinSize = 1;
+    input.MaxSize = 8;
+    input.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+    input.Storage.Name = name;
+    abi.Inputs.push_back(input);
+  }
+
+  notdec::bin2llvm::NativeAbiParamEntry output;
+  output.MinSize = 1;
+  output.MaxSize = 8;
+  output.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+  output.Storage.Name = "RAX";
+  abi.Outputs.push_back(output);
+
+  notdec::bin2llvm::NativeAbiEffect killed;
+  killed.Kind = notdec::bin2llvm::NativeAbiEffectKind::KilledByCall;
+  killed.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+  killed.Storage.Name = "RAX";
+  abi.Effects.push_back(killed);
+  killed.Storage.Name = "RDX";
+  abi.Effects.push_back(killed);
+  killed.Storage.Name = "RCX";
   abi.Effects.push_back(killed);
 
   notdec::bin2llvm::attachNativeAbiMetadata(module, abi);
@@ -2381,6 +2417,210 @@ bool testKnownVarArgTailForwardedEntryNeedsCallerInput() {
                 "untouched RDX slot must not look like vararg evidence");
 }
 
+notdec::bin2llvm::NativeExternalCallShape knownVarArgConsumedTailShape() {
+  notdec::bin2llvm::NativeExternalCallShape shape;
+  shape.Inputs.push_back(registerInputSlot("RDI"));
+  shape.Inputs.push_back(registerInputSlot("RSI"));
+  shape.VarArgInputs.push_back(registerInputSlot("RDX"));
+  shape.VarArgInputs.push_back(registerInputSlot("RCX"));
+  shape.FixedArgs = 2;
+  shape.VarArg = true;
+  return shape;
+}
+
+// 采一次已知变参调用点证据（只读），用来断言槽的本地定义/已消费分类。
+notdec::bin2llvm::NativeRegisterSummary collectKnownVarArgTailEvidence(
+    llvm::Module &module, const std::string &calleeName,
+    const notdec::bin2llvm::NativeExternalCallShape &callsiteShape) {
+  notdec::bin2llvm::NativeRegisterSummaryOptions options;
+  options.AttachMetadata = false;
+  options.ExternalCallShapes.emplace(calleeName, callsiteShape);
+  options.UnknownExternalInputPolicy =
+      notdec::bin2llvm::NativeRegisterUnknownExternalInputPolicy::NoInputs;
+  options.CollectExternalCallsiteEvidence = true;
+  return notdec::bin2llvm::runNativeRegisterSummary(module, options);
+}
+
+unsigned countCallInsForRegister(llvm::Function &function,
+                                 llvm::GlobalVariable *global) {
+  unsigned count = 0;
+  for (llvm::Instruction &inst : llvm::instructions(function)) {
+    auto *call = llvm::dyn_cast<llvm::CallInst>(&inst);
+    if (call == nullptr) {
+      continue;
+    }
+    std::optional<notdec::bin2llvm::NativeRegisterBoundaryInfo> info =
+        notdec::bin2llvm::parseNativeRegisterBoundary(*call);
+    if (info &&
+        info->Kind == notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn &&
+        info->Global == global) {
+      ++count;
+    }
+  }
+  return count;
+}
+
+// 正例（O2 chcon::diropen 的已知外部变参形态）：flags 在 RDX 里算完后
+// `mov %edx,%esi` 搬进固定参 RSI；RDX 的本地写已被这次读取消费，属于
+// 临时/中转寄存器。已知变参尾参推断必须裁掉尾部这个 ConsumedLocal 槽，
+// 只保留 2 个固定参数，Phase 1 不得再为 RDX 发 call_in。
+bool testKnownVarArgTailDropsTrailingConsumedLocal() {
+  llvm::LLVMContext context;
+  llvm::Module module("summary-vararg-consumed-tail", context);
+  attachConsumedTailAbi(module);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rsi = createRegisterGlobal(module, "RSI");
+  llvm::GlobalVariable *rdx = createRegisterGlobal(module, "RDX");
+  (void)createRegisterGlobal(module, "RCX");
+  auto *i64 = llvm::Type::getInt64Ty(context);
+
+  auto *callType = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+  llvm::Function *external = llvm::Function::Create(
+      callType, llvm::GlobalValue::ExternalLinkage, "__isoc99_sscanf", module);
+  llvm::Function *function = llvm::Function::Create(
+      callType, llvm::GlobalValue::ExternalLinkage, "diropen_like", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  storeRegister(builder, rdi, 0x1000, "RDI");
+  llvm::Value *rdxEntry = loadRegister(builder, rdx, "RDX", "rdx.entry");
+  llvm::Value *flags = builder.CreateOr(
+      rdxEntry, llvm::ConstantInt::get(i64, 0x90900), "flags");
+  storeRegisterValue(builder, rdx, flags, "RDX");
+  llvm::Value *copied = loadRegister(builder, rdx, "RDX", "flags.copy");
+  storeRegisterValue(builder, rsi, copied, "RSI");
+  llvm::CallInst *call = builder.CreateCall(callType, external);
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeRegisterSummary summary =
+      collectKnownVarArgTailEvidence(module, "__isoc99_sscanf",
+                                     knownVarArgConsumedTailShape());
+  const auto *evidence = knownVarArgCallsiteEvidence(summary, call);
+  using Origin = notdec::bin2llvm::NativeRegisterCallsiteValueOrigin;
+  bool ok = expect(evidence != nullptr && evidence->Slots.size() == 2,
+                   "consumed-tail vararg evidence missing") &&
+            expect(evidence->Slots[0].UnitName == "RDX" &&
+                       evidence->Slots[0].Origin == Origin::LocalDefinition &&
+                       evidence->Slots[0].ConsumedLocal,
+                   "consumed-tail RDX slot lost ConsumedLocal evidence");
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  function = module.getFunction("diropen_like");
+  ok &= expect(function != nullptr, "consumed-tail caller disappeared");
+  if (function == nullptr) {
+    return false;
+  }
+  ok &= expect(countCallInsForRegister(*function, rdx) == 0,
+               "known vararg kept the trailing consumed RDX tail");
+  ok &= expect(countCallInsForRegister(*function, rsi) == 1,
+               "known vararg dropped the fixed RSI argument");
+  return ok;
+}
+
+// 反例：已消费的 RDX 后面还有 RCX 的新值——RCX 是真实变参，不能因为尾部
+// 规则把整段砍掉；RDX 也保持原样（只裁尾部连续段）。
+bool testKnownVarArgTailKeepsConsumedLocalBeforeNewTail() {
+  llvm::LLVMContext context;
+  llvm::Module module("summary-vararg-consumed-before-new", context);
+  attachConsumedTailAbi(module);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rsi = createRegisterGlobal(module, "RSI");
+  llvm::GlobalVariable *rdx = createRegisterGlobal(module, "RDX");
+  llvm::GlobalVariable *rcx = createRegisterGlobal(module, "RCX");
+  auto *i64 = llvm::Type::getInt64Ty(context);
+
+  auto *callType = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+  llvm::Function *external = llvm::Function::Create(
+      callType, llvm::GlobalValue::ExternalLinkage, "__isoc99_sscanf", module);
+  llvm::Function *function = llvm::Function::Create(
+      callType, llvm::GlobalValue::ExternalLinkage, "diropen_like", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  storeRegister(builder, rdi, 0x1000, "RDI");
+  llvm::Value *rdxEntry = loadRegister(builder, rdx, "RDX", "rdx.entry");
+  llvm::Value *flags = builder.CreateOr(
+      rdxEntry, llvm::ConstantInt::get(i64, 0x90900), "flags");
+  storeRegisterValue(builder, rdx, flags, "RDX");
+  llvm::Value *copied = loadRegister(builder, rdx, "RDX", "flags.copy");
+  storeRegisterValue(builder, rsi, copied, "RSI");
+  storeRegister(builder, rcx, 7, "RCX");
+  llvm::CallInst *call = builder.CreateCall(callType, external);
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeRegisterSummary summary =
+      collectKnownVarArgTailEvidence(module, "__isoc99_sscanf",
+                                     knownVarArgConsumedTailShape());
+  const auto *evidence = knownVarArgCallsiteEvidence(summary, call);
+  using Origin = notdec::bin2llvm::NativeRegisterCallsiteValueOrigin;
+  bool ok =
+      expect(evidence != nullptr && evidence->Slots.size() == 2,
+             "consumed-before-new vararg evidence missing") &&
+      expect(evidence->Slots[0].ConsumedLocal &&
+                 evidence->Slots[1].Origin == Origin::LocalDefinition &&
+                 !evidence->Slots[1].ConsumedLocal,
+             "consumed-before-new slots lost their origin/consumption");
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  function = module.getFunction("diropen_like");
+  ok &= expect(function != nullptr, "consumed-before-new caller disappeared");
+  if (function == nullptr) {
+    return false;
+  }
+  ok &= expect(countCallInsForRegister(*function, rdx) == 1,
+               "trailing-trim rule dropped the consumed RDX slot early");
+  ok &= expect(countCallInsForRegister(*function, rcx) == 1,
+               "trailing-trim rule dropped a real RCX vararg");
+  return ok;
+}
+
+// 反例：RDX 是独立计算、没有搬进固定参的新值（未被消费），必须保留为第 3 参。
+bool testKnownVarArgTailKeepsIndependentComputedValue() {
+  llvm::LLVMContext context;
+  llvm::Module module("summary-vararg-independent-tail", context);
+  attachConsumedTailAbi(module);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  (void)createRegisterGlobal(module, "RSI");
+  llvm::GlobalVariable *rdx = createRegisterGlobal(module, "RDX");
+  (void)createRegisterGlobal(module, "RCX");
+  auto *i64 = llvm::Type::getInt64Ty(context);
+
+  auto *callType = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+  llvm::Function *external = llvm::Function::Create(
+      callType, llvm::GlobalValue::ExternalLinkage, "__isoc99_sscanf", module);
+  llvm::Function *function = llvm::Function::Create(
+      callType, llvm::GlobalValue::ExternalLinkage, "diropen_like", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  storeRegister(builder, rdi, 0x1000, "RDI");
+  llvm::Value *rdxEntry = loadRegister(builder, rdx, "RDX", "rdx.entry");
+  llvm::Value *flags = builder.CreateOr(
+      rdxEntry, llvm::ConstantInt::get(i64, 0x90900), "flags");
+  storeRegisterValue(builder, rdx, flags, "RDX");
+  llvm::CallInst *call = builder.CreateCall(callType, external);
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeRegisterSummary summary =
+      collectKnownVarArgTailEvidence(module, "__isoc99_sscanf",
+                                     knownVarArgConsumedTailShape());
+  const auto *evidence = knownVarArgCallsiteEvidence(summary, call);
+  using Origin = notdec::bin2llvm::NativeRegisterCallsiteValueOrigin;
+  bool ok = expect(evidence != nullptr && evidence->Slots.size() == 2,
+                   "independent-tail vararg evidence missing") &&
+            expect(evidence->Slots[0].UnitName == "RDX" &&
+                       evidence->Slots[0].Origin == Origin::LocalDefinition &&
+                       !evidence->Slots[0].ConsumedLocal,
+                   "independent RDX tail was misclassified as consumed");
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  function = module.getFunction("diropen_like");
+  ok &= expect(function != nullptr, "independent-tail caller disappeared");
+  if (function == nullptr) {
+    return false;
+  }
+  ok &= expect(countCallInsForRegister(*function, rdx) == 1,
+               "independent RDX vararg was dropped");
+  return ok;
+}
+
 // %al != 0 的调用点同时带浮点与整型变参：证据层须同时给出浮点槽与整型槽
 // 的 LocalDefinition（infer 侧据此在收浮点尾巴后继续收集整型尾参）。
 bool testKnownVarArgEvidenceHasFloatAndIntegerTails() {
@@ -2674,6 +2914,9 @@ int main() {
   ok &= testKnownVarArgTailAcceptsExplicitRegisterCopy();
   ok &= testKnownVarArgTailNarrowEntryCopyThroughFrameSlot();
   ok &= testKnownVarArgTailForwardedEntryNeedsCallerInput();
+  ok &= testKnownVarArgTailDropsTrailingConsumedLocal();
+  ok &= testKnownVarArgTailKeepsConsumedLocalBeforeNewTail();
+  ok &= testKnownVarArgTailKeepsIndependentComputedValue();
   ok &= testKnownVarArgEvidenceHasFloatAndIntegerTails();
   ok &= testO0NarrowEntryReloadIntoSameRegisterIsLocalDefinition();
   ok &= testO0FullWidthEntryReloadIntoSameRegisterIsLocalDefinition();
