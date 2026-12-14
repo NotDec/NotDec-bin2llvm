@@ -2806,6 +2806,33 @@ llvm::AllocaInst *stackAllocaBase(llvm::Value *value) {
   return nullptr;
 }
 
+// 把栈帧访问指针折成相对 alloca 的常量字节偏移。只有整条 GEP 链都是常量
+// 偏移时才成功；解析不出来时调用方必须保守处理（见下面 store/load 重叠）。
+bool stackAllocaConstantOffset(llvm::Value *pointer,
+                               const llvm::AllocaInst *base,
+                               int64_t &offset) {
+  const llvm::DataLayout &layout = base->getModule()->getDataLayout();
+  int64_t accumulated = 0;
+  llvm::Value *current = pointer->stripPointerCasts();
+  for (unsigned depth = 0; depth < 16; ++depth) {
+    if (current == base) {
+      offset = accumulated;
+      return true;
+    }
+    auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(current);
+    if (gep == nullptr) {
+      return false;
+    }
+    llvm::APInt byteOffset(layout.getIndexTypeSizeInBits(gep->getType()), 0);
+    if (!gep->accumulateConstantOffset(layout, byteOffset)) {
+      return false;
+    }
+    accumulated += byteOffset.getSExtValue();
+    current = gep->getPointerOperand()->stripPointerCasts();
+  }
+  return false;
+}
+
 bool constantCarriesFunctionAddress(llvm::Constant *constant) {
   if (constant == nullptr) {
     return false;
@@ -2853,6 +2880,11 @@ bool valueIsRegisterSpill(llvm::Value *value, unsigned depth = 0) {
       return false;
     }
     llvm::StringRef name = callee->getName();
+    // 未建模 Sleigh userop 的占位调用是真正的运算结果（例如 packsswb），
+    // 不是寄存器保存链；把它当 spill 会让逃逸帧里的内容 store 被误删。
+    if (name.starts_with("notdec.register.userop.")) {
+      return false;
+    }
     return name.starts_with("notdec.register.") ||
            name.starts_with("notdec.reg.") ||
            name.starts_with("notdec.partial_read.") ||
@@ -2962,9 +2994,43 @@ collectEscapedStackAllocas(llvm::Function &function) {
 
 bool stackAllocaStoreIsLoaded(llvm::StoreInst &store,
                               const std::vector<llvm::LoadInst *> &loads) {
-  llvm::Value *storePointer = store.getPointerOperand()->stripPointerCasts();
+  llvm::AllocaInst *storeBase = stackAllocaBase(store.getPointerOperand());
+  if (storeBase == nullptr) {
+    // 认不出基底时不能证明 store 是死的；保留它。
+    return true;
+  }
+  const llvm::DataLayout &layout = storeBase->getModule()->getDataLayout();
+  int64_t storeOffset = 0;
+  if (!stackAllocaConstantOffset(store.getPointerOperand(), storeBase,
+                                 storeOffset)) {
+    return true;
+  }
+  llvm::TypeSize storeTypeSize =
+      layout.getTypeStoreSize(store.getValueOperand()->getType());
+  if (storeTypeSize.isScalable()) {
+    return true;
+  }
+  uint64_t storeSize = storeTypeSize.getFixedValue();
   for (llvm::LoadInst *load : loads) {
-    if (load->getPointerOperand()->stripPointerCasts() == storePointer) {
+    if (stackAllocaBase(load->getPointerOperand()) != storeBase) {
+      continue;
+    }
+    int64_t loadOffset = 0;
+    if (!stackAllocaConstantOffset(load->getPointerOperand(), storeBase,
+                                   loadOffset)) {
+      // 同一对象上有无法折算的 load：不能证明这条 store 没被读。
+      return true;
+    }
+    llvm::TypeSize loadTypeSize = layout.getTypeStoreSize(load->getType());
+    if (loadTypeSize.isScalable()) {
+      return true;
+    }
+    uint64_t loadSize = loadTypeSize.getFixedValue();
+    // 字节区间重叠即算被读。`packsswb` 的 16 字节向量 store 会被
+    // `testb $1,-0xd(%rsp)` 这类 1 字节窄 load 读取，指针 SSA 值不同但
+    // 对象/偏移区间重叠；只比较指针身份会误删 store，留下 undef load。
+    if (storeOffset < loadOffset + static_cast<int64_t>(loadSize) &&
+        loadOffset < storeOffset + static_cast<int64_t>(storeSize)) {
       return true;
     }
   }

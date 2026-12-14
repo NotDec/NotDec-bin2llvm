@@ -1,4 +1,5 @@
 #include "notdec-bin2llvm/passes/stack/NativeSpillReloadForward.h"
+#include "notdec-bin2llvm/passes/stack/NativeStackFrame.h"
 
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/Function.h"
@@ -10,6 +11,7 @@
 #include "llvm/IR/Verifier.h"
 
 #include <iostream>
+#include <vector>
 
 namespace {
 
@@ -484,6 +486,105 @@ bool testCrossBlockKeepsSaveWithOverlappingLoad() {
   return ok;
 }
 
+// 未建模 Sleigh userop（这里用真实的 packsswb 名字）的结果写进 native frame
+// 后，后续用不同 offset 的窄 load 读同一片字节。cleanup 不能因为 store 指针
+// 与 load 指针不是同一个 SSA 值就认定"槽没有被读"而删掉这条 16 字节 store。
+// 真实 case：O2/dir::strmode 的 `packsswb %xmm2,%xmm4; movdqa %xmm4,-0x18(%rsp)`
+// 被删后，后续 `testb $1,-0xd(%rsp)` 读到 undef，select 折成 'r' 而不是 '-'。
+bool testCleanupKeepsUseropVectorStoreReadByNarrowLoads() {
+  llvm::LLVMContext context;
+  llvm::Module module("stack-cleanup-userop-vector-store", context);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *r9 = createRegisterGlobal(module, "R9");
+  (void)rsp;
+  llvm::GlobalVariable *sink = new llvm::GlobalVariable(
+      module, llvm::Type::getInt8Ty(context), false,
+      llvm::GlobalValue::ExternalLinkage, nullptr, "sink");
+
+  llvm::FunctionCallee keep = module.getOrInsertFunction(
+      "notdec.register.native_frame.keep",
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context),
+                              {llvm::PointerType::get(context, 0)}, false));
+  llvm::FunctionCallee packsswb = module.getOrInsertFunction(
+      "notdec.register.userop.packsswb.i128.i128.i128",
+      llvm::FunctionType::get(llvm::Type::getInt128Ty(context),
+                              {llvm::Type::getInt128Ty(context),
+                               llvm::Type::getInt128Ty(context)},
+                              false));
+
+  auto *type =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), false);
+  llvm::Function *function = llvm::Function::Create(
+      type, llvm::GlobalValue::InternalLinkage, "strmode_like", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  llvm::AllocaInst *frame =
+      builder.CreateAlloca(llvm::ArrayType::get(builder.getInt8Ty(), 64),
+                           nullptr, "notdec_stack.native");
+  builder.CreateCall(keep, {frame});
+
+  llvm::Constant *zero128 =
+      llvm::ConstantInt::get(llvm::Type::getInt128Ty(context), 0);
+  llvm::Value *packsswbArgs[] = {zero128, zero128};
+  llvm::CallInst *packed =
+      builder.CreateCall(packsswb, packsswbArgs, "packed");
+  llvm::StoreInst *vectorStore = builder.CreateStore(packed, frame);
+  // 逃逸帧里另一条没有本地读的 userop 结果 store：它是帧内容（callee 可能
+  // 读取），不是寄存器保存链，cleanup 也必须保留。
+  llvm::Value *secondSlot = builder.CreateInBoundsGEP(
+      builder.getInt8Ty(), frame, builder.getInt64(16), "second.slot");
+  llvm::CallInst *packed2 =
+      builder.CreateCall(packsswb, packsswbArgs, "packed2");
+  llvm::StoreInst *unreadVectorStore =
+      builder.CreateStore(packed2, secondSlot);
+  // 普通寄存器 spill store：逃逸帧里仍然走"是否有重叠 load"的活性判据。
+  // 它在 +40..+47，随后 +41 的 1 字节 load 只覆盖其中一个字节；旧实现只比
+  // 指针身份同样会误删。
+  llvm::Value *spillSlot = builder.CreateInBoundsGEP(
+      builder.getInt8Ty(), frame, builder.getInt64(40), "spill.slot");
+  llvm::Value *spillValue = builder.CreateLoad(builder.getInt64Ty(), r9);
+  llvm::StoreInst *spillStore = builder.CreateStore(spillValue, spillSlot);
+  llvm::Value *spillByteSlot = builder.CreateInBoundsGEP(
+      builder.getInt8Ty(), frame, builder.getInt64(41), "spill.byte.slot");
+  llvm::LoadInst *spillByte =
+      builder.CreateLoad(builder.getInt8Ty(), spillByteSlot, "spill.byte");
+  builder.CreateStore(spillByte, sink);
+
+  // 与 strmode 相同：从同一 alloca 的 +1..+11 逐字节读取。
+  std::vector<llvm::LoadInst *> loads;
+  for (int64_t offset : {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11}) {
+    llvm::Value *slot = builder.CreateInBoundsGEP(
+        builder.getInt8Ty(), frame, builder.getInt64(offset), "slot");
+    loads.push_back(builder.CreateLoad(builder.getInt8Ty(), slot, "byte"));
+    builder.CreateStore(loads.back(), sink);
+  }
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeStackFrameCleanupOptions options;
+  options.StackPointerRegister = "RSP";
+  options.Registers = {"RSP"};
+  auto summary =
+      notdec::bin2llvm::runNativeStackFrameCleanup(module, options);
+
+  bool ok = summary.StackAllocaStoresRemoved == 0;
+  ok &= vectorStore->getParent() != nullptr;
+  ok &= unreadVectorStore->getParent() != nullptr;
+  ok &= spillStore->getParent() != nullptr;
+  ok &= spillByte->getParent() != nullptr;
+  ok &= packed->getParent() != nullptr;
+  ok &= packed2->getParent() != nullptr;
+  for (llvm::LoadInst *load : loads) {
+    ok &= load->getParent() != nullptr;
+  }
+  ok &= !llvm::verifyFunction(*function, &llvm::errs());
+  if (!ok) {
+    std::cerr << "cleanup deleted a partially read vector store\n";
+    module.print(llvm::errs(), nullptr);
+  }
+  return ok;
+}
+
 bool testCrossBlockDoesNotForwardNonRegisterConstantOrOverlappingStore() {
   bool ok = testCrossBlockSkipsNonRegisterConstantStore();
   ok &= testCrossBlockSkipsOverlappingStore();
@@ -500,5 +601,6 @@ int main() {
   ok &= testSkipsEscapedFrame();
   ok &= testPtrToIntEscapedFrameDoesNotForwardAcrossCall();
   ok &= testCrossBlockDoesNotForwardNonRegisterConstantOrOverlappingStore();
+  ok &= testCleanupKeepsUseropVectorStoreReadByNarrowLoads();
   return ok ? 0 : 1;
 }
