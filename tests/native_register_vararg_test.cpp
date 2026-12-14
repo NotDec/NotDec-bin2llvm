@@ -1,5 +1,7 @@
 #include "RegisterTestHarness.h"
 #include "notdec-bin2llvm/passes/register/NativeInterfacePruning.h"
+#include "notdec-bin2llvm/passes/register/NativeLocalRegisterSSA.h"
+#include "notdec-bin2llvm/passes/register/NativeRegisterInterfaceRewrite.h"
 
 namespace {
 
@@ -536,75 +538,295 @@ bool testKnownVarArgDoesNotReuseStaleCallerSavedTail() {
 }
 
 bool testKnownVarArgUsesSseCountForFloatTail() {
+  // %al 只数向量寄存器个数：纯浮点尾巴（ZMM0 写 + RAX=1、无 RCX/R8 写）
+  // 应得 3 固定 + 1 浮点 = 4 参；同一调用点还显式写了 RCX/R8 时，整型
+  // 尾巴必须同时计数（T2 起不再因 %al != 0 跳过整型变参），得 6 参。
+  auto runCase = [](bool writeIntegerTail, unsigned expectedArity,
+                    const char *label) {
+    llvm::LLVMContext context;
+    llvm::Module module("summary-ssa-known-vararg-float-tail", context);
+    attachTestIntegerAndFloatVarArgAbi(module);
+    llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+    llvm::GlobalVariable *rsi = createRegisterGlobal(module, "RSI");
+    llvm::GlobalVariable *rdx = createRegisterGlobal(module, "RDX");
+    llvm::GlobalVariable *rcx = createRegisterGlobal(module, "RCX");
+    llvm::GlobalVariable *r8 = createRegisterGlobal(module, "R8");
+    llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+    llvm::Type *zmmType = llvm::IntegerType::get(context, 512);
+    llvm::GlobalVariable *zmm0 =
+        createRegisterGlobal(module, "ZMM0", zmmType, 4608, 64);
+
+    auto *calleeType =
+        llvm::FunctionType::get(llvm::Type::getInt64Ty(context), {});
+    llvm::Function *callee = llvm::Function::Create(
+        calleeType, llvm::GlobalValue::ExternalLinkage, "__fprintf_chk",
+        module);
+    auto *type = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+    llvm::Function *function =
+        llvm::Function::Create(type, llvm::GlobalValue::ExternalLinkage,
+                               "vararg_float_tail_caller", module);
+    llvm::BasicBlock *entry =
+        llvm::BasicBlock::Create(context, "entry", function);
+    llvm::IRBuilder<> builder(entry);
+    storeRegister(builder, rdi, llvm::ConstantInt::get(rdi->getValueType(), 1),
+                  "RDI");
+    storeRegister(builder, rsi, llvm::ConstantInt::get(rsi->getValueType(), 2),
+                  "RSI");
+    storeRegister(builder, rdx, llvm::ConstantInt::get(rdx->getValueType(), 3),
+                  "RDX");
+    if (writeIntegerTail) {
+      storeRegister(builder, rcx,
+                    llvm::ConstantInt::get(rcx->getValueType(), 0), "RCX");
+      storeRegister(builder, r8,
+                    llvm::ConstantInt::get(r8->getValueType(), 0), "R8");
+    }
+    storeRegister(builder, rax, llvm::ConstantInt::get(rax->getValueType(), 1),
+                  "RAX");
+    llvm::StoreInst *zmmStore = storeRegister(
+        builder, zmm0,
+        llvm::ConstantInt::get(zmmType,
+                               llvm::APInt(512, 0x3ff0000000000000ULL)),
+        "ZMM0");
+    // 真实 lifted IR 会给 SSE 浮点写打 notdec.register.float_write 标记；
+    // 只有带这个标记的 XMM 槽才算浮点参数证据（movq/punpcklqdq 整数打包不算）。
+    zmmStore->setMetadata(
+        "notdec.register.float_write",
+        llvm::MDNode::get(context, llvm::MDString::get(context, "1")));
+    builder.CreateCall(calleeType, callee);
+    builder.CreateRetVoid();
+
+    notdec::bin2llvm::runNativeRegisterElimination(module);
+    llvm::Function *rewrittenCaller =
+        module.getFunction("vararg_float_tail_caller");
+    llvm::CallInst *rewrittenCall = nullptr;
+    if (rewrittenCaller != nullptr) {
+      for (llvm::Instruction &inst : llvm::instructions(rewrittenCaller)) {
+        auto *candidate = llvm::dyn_cast<llvm::CallInst>(&inst);
+        if (candidate != nullptr && candidate->getCalledFunction() != nullptr &&
+            candidate->getCalledFunction()->getName() == "__fprintf_chk") {
+          rewrittenCall = candidate;
+        }
+      }
+    }
+
+    bool ok = expect(rewrittenCall != nullptr,
+                     "known vararg float call missing") &&
+              expect(rewrittenCall != nullptr &&
+                         rewrittenCall->arg_size() == expectedArity,
+                     label) &&
+              expect(rewrittenCall != nullptr &&
+                         rewrittenCall->arg_size() >= 4 &&
+                         rewrittenCall->getArgOperand(3)->getType()->isDoubleTy(),
+                     "known vararg float tail was not rewritten to double");
+    if (writeIntegerTail && rewrittenCall != nullptr &&
+        rewrittenCall->arg_size() == 6) {
+      // 混合尾巴的整型参（RCX/R8 的显式 0 写）排在浮点参之后，仍是 i64 0。
+      for (unsigned index = 4; index < 6; ++index) {
+        auto *constant =
+            llvm::dyn_cast<llvm::ConstantInt>(rewrittenCall->getArgOperand(index));
+        ok &= expect(constant != nullptr && constant->isZero(),
+                     "known vararg integer tail after float was not kept");
+      }
+    }
+    return ok &&
+           verifyOk(module,
+                    "module failed verifier after known vararg float rewrite");
+  };
+
+  return runCase(false, 4,
+                 "pure float vararg tail used wrong arity (expected 4)") &&
+         runCase(true, 6,
+                 "mixed float+integer vararg tail used wrong arity "
+                 "(expected 6)");
+}
+
+// O2/expr::gmp_die (FUN_2360) 真实形态端到端：mov %rdi,%rcx 后
+// call __fprintf_chk(...) 再 abort。局部 SSA 已生成
+// call_in(@RCX, %RDI.entry)，接口重写必须把 %RDI.entry 提升为形参并把
+// 它作为第 4 个变参传给 __fprintf_chk，不得只传 3 个固定参数。
+bool testKnownVarArgCrossRegisterEntryCopyReachesTailE2E() {
   llvm::LLVMContext context;
-  llvm::Module module("summary-ssa-known-vararg-float-tail", context);
-  attachTestIntegerAndFloatVarArgAbi(module);
+  llvm::Module module("vararg-gmp-die-e2e", context);
+  attachTestAbiWithInputs(module, {"RDI", "RSI", "RDX", "RCX", "R8", "R9"});
   llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
   llvm::GlobalVariable *rsi = createRegisterGlobal(module, "RSI");
   llvm::GlobalVariable *rdx = createRegisterGlobal(module, "RDX");
   llvm::GlobalVariable *rcx = createRegisterGlobal(module, "RCX");
-  llvm::GlobalVariable *r8 = createRegisterGlobal(module, "R8");
   llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
-  llvm::Type *zmmType = llvm::IntegerType::get(context, 512);
-  llvm::GlobalVariable *zmm0 =
-      createRegisterGlobal(module, "ZMM0", zmmType, 4608, 64);
+  auto *i64 = llvm::Type::getInt64Ty(context);
 
-  auto *calleeType =
-      llvm::FunctionType::get(llvm::Type::getInt64Ty(context), {});
-  llvm::Function *callee = llvm::Function::Create(
+  auto *calleeType = llvm::FunctionType::get(i64, {});
+  llvm::Function *fprintfChk = llvm::Function::Create(
       calleeType, llvm::GlobalValue::ExternalLinkage, "__fprintf_chk", module);
+  llvm::Function *abortFn = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}),
+      llvm::GlobalValue::ExternalLinkage, "abort", module);
   auto *type = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
-  llvm::Function *function =
-      llvm::Function::Create(type, llvm::GlobalValue::ExternalLinkage,
-                             "vararg_float_tail_caller", module);
+  llvm::Function *function = llvm::Function::Create(
+      type, llvm::GlobalValue::ExternalLinkage, "gmp_die_like", module);
   llvm::BasicBlock *entry =
       llvm::BasicBlock::Create(context, "entry", function);
   llvm::IRBuilder<> builder(entry);
-  storeRegister(builder, rdi, llvm::ConstantInt::get(rdi->getValueType(), 1),
-                "RDI");
-  storeRegister(builder, rsi, llvm::ConstantInt::get(rsi->getValueType(), 2),
-                "RSI");
-  storeRegister(builder, rdx, llvm::ConstantInt::get(rdx->getValueType(), 3),
-                "RDX");
-  storeRegister(builder, rcx, llvm::ConstantInt::get(rcx->getValueType(), 0),
-                "RCX");
-  storeRegister(builder, r8, llvm::ConstantInt::get(r8->getValueType(), 0),
-                "R8");
-  storeRegister(builder, rax, llvm::ConstantInt::get(rax->getValueType(), 1),
-                "RAX");
-  llvm::StoreInst *zmmStore = storeRegister(
-      builder, zmm0,
-      llvm::ConstantInt::get(zmmType, llvm::APInt(512, 0x3ff0000000000000ULL)),
-      "ZMM0");
-  // 真实 lifted IR 会给 SSE 浮点写打 notdec.register.float_write 标记；
-  // 只有带这个标记的 XMM 槽才算浮点参数证据（movq/punpcklqdq 整数打包不算）。
-  zmmStore->setMetadata(
-      "notdec.register.float_write",
-      llvm::MDNode::get(context, llvm::MDString::get(context, "1")));
-  builder.CreateCall(calleeType, callee);
-  builder.CreateRetVoid();
+  llvm::LoadInst *entryRdi = loadRegister(builder, rdi, "RDI", "rdi.entry");
+  storeRegister(builder, rcx, entryRdi, "RCX");
+  storeRegister(builder, rdi, llvm::ConstantInt::get(i64, 7), "RDI");
+  storeRegister(builder, rdx, llvm::ConstantInt::get(i64, 97970), "RDX");
+  storeRegister(builder, rsi, llvm::ConstantInt::get(i64, 1), "RSI");
+  storeRegister(builder, rax, llvm::ConstantInt::get(i64, 0), "RAX");
+  builder.CreateCall(calleeType, fprintfChk);
+  builder.CreateCall(abortFn->getFunctionType(), abortFn);
+  builder.CreateUnreachable();
 
-  notdec::bin2llvm::runNativeRegisterElimination(module);
-  llvm::Function *rewrittenCaller =
-      module.getFunction("vararg_float_tail_caller");
-  llvm::CallInst *rewrittenCall = nullptr;
-  if (rewrittenCaller != nullptr) {
-    for (llvm::Instruction &inst : llvm::instructions(rewrittenCaller)) {
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_VARARG_E2E") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  llvm::Function *rewritten = module.getFunction("gmp_die_like");
+  llvm::CallInst *call = nullptr;
+  llvm::Argument *rdiParam = nullptr;
+  if (rewritten != nullptr) {
+    for (llvm::Argument &arg : rewritten->args()) {
+      if (arg.getName().contains("RDI")) {
+        rdiParam = &arg;
+      }
+    }
+    for (llvm::Instruction &inst : llvm::instructions(rewritten)) {
       auto *candidate = llvm::dyn_cast<llvm::CallInst>(&inst);
       if (candidate != nullptr && candidate->getCalledFunction() != nullptr &&
           candidate->getCalledFunction()->getName() == "__fprintf_chk") {
-        rewrittenCall = candidate;
+        call = candidate;
       }
     }
   }
+  return expect(rewritten != nullptr && rdiParam != nullptr,
+                "gmp_die_like lost its RDI entry parameter") &&
+         expect(call != nullptr && call->arg_size() == 4,
+                "gmp_die_like __fprintf_chk call dropped the RCX vararg") &&
+         expect(call != nullptr && call->arg_size() == 4 &&
+                    call->getArgOperand(3) == rdiParam,
+                "gmp_die_like RCX vararg is not the RDI entry parameter") &&
+         verifyOk(module, "module failed verifier after gmp_die_like rewrite");
+}
 
-  return expect(rewrittenCall != nullptr, "known vararg float call missing") &&
-         expect(rewrittenCall->arg_size() == 4,
-                "known vararg float call used wrong arity") &&
-         expect(rewrittenCall->getArgOperand(3)->getType()->isDoubleTy(),
-                "known vararg float tail was not rewritten to double") &&
+// O0/b2sum::rpl_fcntl_DUPFD (FUN_ee60) 真实形态端到端：
+// mov %esi,-8(%rbp); mov -8(%rbp),%edx; xor %esi,%esi; call fcntl。
+// 局部 SSA 已生成 call_in(@RDX, 0, %RSI.entry_part)（低 32 位）与
+// 高 32 位 0，接口重写必须保留 %RSI.arg 形参并给 fcntl 第 3 参传
+// zext(%RSI.arg)，不得折成 i64 0。
+bool testKnownVarArgNarrowFrameCopyReachesFcntlE2E() {
+  llvm::LLVMContext context;
+  llvm::Module module("vararg-fcntl-dupfd-e2e", context);
+  attachTestAbiWithInputs(module, {"RDI", "RSI", "RDX", "RCX", "R8", "R9"});
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rsi = createRegisterGlobal(module, "RSI");
+  llvm::GlobalVariable *rdx = createRegisterGlobal(module, "RDX");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  auto *i32 = llvm::Type::getInt32Ty(context);
+  auto *i64 = llvm::Type::getInt64Ty(context);
+
+  auto *calleeType = llvm::FunctionType::get(i64, {});
+  llvm::Function *fcntl = llvm::Function::Create(
+      calleeType, llvm::GlobalValue::ExternalLinkage, "fcntl", module);
+  auto *type = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+  llvm::Function *function = llvm::Function::Create(
+      type, llvm::GlobalValue::ExternalLinkage, "rpl_fcntl_dupfd_like",
+      module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Function *partialRead =
+      notdec::bin2llvm::getOrInsertNativeRegisterPartialRead(module, i64, i32,
+                                                              64, 32);
+  llvm::Function *partialWrite =
+      notdec::bin2llvm::getOrInsertNativeRegisterPartialWrite(module, i64, i32,
+                                                               64, 32);
+  // 与真实 FUN_ee60 相同的 notdec_stack.native 帧槽布局（offset 12 存 EDI、
+  // offset 8 存 ESI），保证 spill/reload 转发走的是真实形态。
+  llvm::AllocaInst *stack = builder.CreateAlloca(
+      llvm::ArrayType::get(llvm::Type::getInt8Ty(context), 24), nullptr,
+      "notdec_stack.native");
+  llvm::FunctionCallee keep = module.getOrInsertFunction(
+      "notdec.register.native_frame.keep",
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context),
+                              {llvm::PointerType::get(context, 0)}, false));
+  builder.CreateCall(keep, {stack});
+  llvm::Value *slotRdi = builder.CreateInBoundsGEP(
+      llvm::Type::getInt8Ty(context), stack,
+      llvm::ConstantInt::get(i64, 12), "slot.rdi");
+  llvm::Value *slotRsi = builder.CreateInBoundsGEP(
+      llvm::Type::getInt8Ty(context), stack,
+      llvm::ConstantInt::get(i64, 8), "slot.rsi");
+  llvm::Value *edi = builder.CreateCall(
+      partialRead, {rdi, llvm::ConstantInt::get(i64, 0)}, "edi.entry");
+  builder.CreateStore(edi, slotRdi);
+  llvm::Value *esi = builder.CreateCall(
+      partialRead, {rsi, llvm::ConstantInt::get(i64, 0)}, "esi.entry");
+  builder.CreateStore(esi, slotRsi);
+  llvm::Value *loadedRdi = builder.CreateLoad(i32, slotRdi, "slot.rdi.load");
+  builder.CreateCall(partialWrite,
+                     {rdi, loadedRdi, llvm::ConstantInt::get(i64, 0)});
+  builder.CreateCall(partialWrite,
+                     {rdi, llvm::ConstantInt::get(i32, 0),
+                      llvm::ConstantInt::get(i64, 32)});
+  llvm::Value *loadedRsi = builder.CreateLoad(i32, slotRsi, "slot.rsi.load");
+  builder.CreateCall(partialWrite,
+                     {rdx, loadedRsi, llvm::ConstantInt::get(i64, 0)});
+  builder.CreateCall(partialWrite,
+                     {rdx, llvm::ConstantInt::get(i32, 0),
+                      llvm::ConstantInt::get(i64, 32)});
+  builder.CreateCall(partialWrite,
+                     {rsi, llvm::ConstantInt::get(i32, 0),
+                      llvm::ConstantInt::get(i64, 0)});
+  storeRegister(builder, rax, llvm::ConstantInt::get(i64, 0), "RAX");
+  builder.CreateCall(calleeType, fcntl);
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_VARARG_E2E") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  llvm::Function *rewritten = module.getFunction("rpl_fcntl_dupfd_like");
+  llvm::CallInst *call = nullptr;
+  llvm::Argument *rsiParam = nullptr;
+  bool hasRdiParam = false;
+  if (rewritten != nullptr) {
+    for (llvm::Argument &arg : rewritten->args()) {
+      if (arg.getName().contains("RSI")) {
+        rsiParam = &arg;
+      }
+      if (arg.getName().contains("RDI")) {
+        hasRdiParam = true;
+      }
+    }
+    for (llvm::Instruction &inst : llvm::instructions(rewritten)) {
+      auto *candidate = llvm::dyn_cast<llvm::CallInst>(&inst);
+      if (candidate != nullptr && candidate->getCalledFunction() != nullptr &&
+          candidate->getCalledFunction()->getName() == "fcntl") {
+        call = candidate;
+      }
+    }
+  }
+  llvm::Value *thirdArg =
+      call != nullptr && call->arg_size() == 3 ? call->getArgOperand(2)
+                                               : nullptr;
+  llvm::Value *thirdSource = thirdArg;
+  if (auto *zext = llvm::dyn_cast_or_null<llvm::ZExtInst>(thirdArg)) {
+    thirdSource = zext->getOperand(0);
+  }
+  return expect(rewritten != nullptr && hasRdiParam && rsiParam != nullptr,
+                "rpl_fcntl_dupfd_like lost its RSI entry parameter") &&
+         expect(call != nullptr && call->arg_size() == 3,
+                "rpl_fcntl_dupfd_like fcntl call dropped the vararg") &&
+         expect(thirdArg != nullptr && !llvm::isa<llvm::Constant>(thirdArg),
+                "rpl_fcntl_dupfd_like fcntl third arg folded to a constant") &&
+         expect(rsiParam != nullptr && thirdSource == rsiParam,
+                "rpl_fcntl_dupfd_like fcntl third arg is not zext(%RSI.arg)") &&
          verifyOk(module,
-                  "module failed verifier after known vararg float rewrite");
+                  "module failed verifier after rpl_fcntl_dupfd_like rewrite");
 }
 
 bool testKnownVarArgZeroTailKeepsConstantZero() {
@@ -4079,6 +4301,8 @@ int main() {
   ok &= testKnownVarArgCallsitesKeepIndependentArities();
   ok &= testKnownVarArgDoesNotReuseStaleCallerSavedTail();
   ok &= testKnownVarArgUsesSseCountForFloatTail();
+  ok &= testKnownVarArgCrossRegisterEntryCopyReachesTailE2E();
+  ok &= testKnownVarArgNarrowFrameCopyReachesFcntlE2E();
   ok &= testKnownVarArgZeroTailKeepsConstantZero();
   ok &= testKnownVarArgUnknownPhiTailUsesBareRead();
   ok &= testUnprovenVarArgSlotUsesBareRead();
