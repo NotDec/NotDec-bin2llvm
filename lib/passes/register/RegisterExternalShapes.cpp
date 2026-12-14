@@ -916,12 +916,35 @@ NativeExternalCallsiteShapeMap inferExternalCallShapes(
         renumberedSlotsByKind(callsite, true);
     std::optional<unsigned> sseVarArgs =
         constantLowByteBeforeCall(callsite, units, "RAX");
+    // 已知变参尾参的接受规则与 localDefinitionPrefix 的 inputPrefix 一致：
+    // 本地显式写（LocalDefinition）、显式寄存器拷贝（ExplicitCopy，
+    // 如 mov %rdi,%rcx）、或"函数自己读过的入口值原位透传"
+    // （ForwardedEntry + CallerInput）都说明该槽是为本次调用准备的。
+    // 未触碰且非 CallerInput 的寄存器不能凭 ForwardedEntry 混进尾巴，
+    // 否则会凭空造入口读、放大成 gap_read。
+    auto acceptsVarArgTail =
+        [](const NativeRegisterCallsiteSlotEvidence &slot) {
+          if (slot.Origin ==
+              NativeRegisterCallsiteValueOrigin::LocalDefinition) {
+            return true;
+          }
+          if (slot.Kind == NativeRegisterCallInputSlotKind::Stack ||
+              slot.Origin == NativeRegisterCallsiteValueOrigin::CallClobber ||
+              slot.Origin == NativeRegisterCallsiteValueOrigin::Unknown) {
+            return false;
+          }
+          if (slot.ExplicitCopy) {
+            return true;
+          }
+          return slot.Origin ==
+                     NativeRegisterCallsiteValueOrigin::ForwardedEntry &&
+                 slot.CallerInput;
+        };
     if (sseVarArgs && *sseVarArgs != 0) {
       unsigned wanted = std::min<unsigned>(*sseVarArgs, floatSlots.size());
       unsigned added = 0;
       for (const NativeRegisterCallsiteSlotEvidence &slot : floatSlots) {
-        if (added >= wanted ||
-            slot.Origin != NativeRegisterCallsiteValueOrigin::LocalDefinition) {
+        if (added >= wanted || !acceptsVarArgTail(slot)) {
           break;
         }
         shape.Inputs.push_back(callInputSlot(slot));
@@ -937,8 +960,8 @@ NativeExternalCallsiteShapeMap inferExternalCallShapes(
             warnings, callsite, floatSlots, added,
             "float_vararg_evidence_stopped_at_call_clobber");
       }
-      callsiteShapes.emplace(callsite.Call, std::move(shape));
-      continue;
+      // 同一调用点可以同时带浮点与整型变参（%al 只数向量寄存器个数）：
+      // 收完浮点尾巴后不要 continue，继续往下收集整型尾参。
     }
 
     // Walk the evidence in source order.  A store wider than the evidence
@@ -950,8 +973,7 @@ NativeExternalCallsiteShapeMap inferExternalCallShapes(
     unsigned consumedSlots = 0;
     for (unsigned cursor = 0; cursor < integerSlots.size();) {
       const NativeRegisterCallsiteSlotEvidence &evidence = integerSlots[cursor];
-      if (evidence.Origin !=
-          NativeRegisterCallsiteValueOrigin::LocalDefinition) {
+      if (!acceptsVarArgTail(evidence)) {
         break;
       }
       NativeRegisterCallInputSlot input = callInputSlot(evidence);

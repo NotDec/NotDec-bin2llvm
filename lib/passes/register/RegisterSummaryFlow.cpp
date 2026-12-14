@@ -311,6 +311,86 @@ void Analyzer::pruneBlockLocalValueFacts(llvm::BasicBlock &block, State &state) 
   }
 
 void Analyzer::transferInstruction(llvm::Instruction &inst, State &state) {
+    // 入口值的窄拷贝证据：直接值、以及 zext/trunc 后的值（mov %esi,%edx
+    // 在 lift 里是 partial_read -> 帧槽 -> load -> partial_write，中间可能
+    // 多一层 zext）都应能追到入口寄存器。entryValueOrigin 只跟直接值和
+    // add/sub，这里按位宽裁剪 origin 的 mask 后复用它。
+    auto narrowEntryCopyOrigin =
+        [this, &state](llvm::Value *value) -> std::optional<ValueOrigin> {
+      llvm::Value *inner = value->stripPointerCasts();
+      if (auto *cast = llvm::dyn_cast<llvm::CastInst>(inner)) {
+        if (cast->getOpcode() == llvm::Instruction::ZExt ||
+            cast->getOpcode() == llvm::Instruction::Trunc) {
+          std::optional<ValueOrigin> origin =
+              entryValueOrigin(cast->getOperand(0), state);
+          if (!origin || origin->Offset != 0) {
+            return std::nullopt;
+          }
+          unsigned baseWidth = registerBitWidth(origin->Base);
+          unsigned resultBits =
+              static_cast<unsigned>(cast->getType()->getScalarSizeInBits());
+          if (origin->Mask.getBitWidth() == baseWidth && baseWidth != 0) {
+            origin->Mask &= llvm::APInt::getLowBitsSet(
+                baseWidth, std::min(resultBits, baseWidth));
+          }
+          return origin;
+        }
+      }
+      return entryValueOrigin(value, state);
+    };
+    auto markNarrowEntryValueRead = [this, &state,
+                                     &narrowEntryCopyOrigin](llvm::Value *value) {
+      std::optional<ValueOrigin> origin = narrowEntryCopyOrigin(value);
+      if (!origin || origin->Offset != 0) {
+        return;
+      }
+      llvm::APInt mask = origin->Mask.getBitWidth() == 0
+                             ? fullRegisterMask(origin->Base)
+                             : origin->Mask;
+      cellFor(state, origin->Base).MayUseEntry |= mask;
+    };
+    // partialReadFeedsOnlyDeadFrameSlots 按"指针 SSA 值"判断帧槽是否被
+    // load：每条访问各自建 GEP 时，存入槽的指针值没有 load 用户，会把
+    // "mov %esi,slot; mov slot,%edx"这类窄拷贝误判成死喂。这里按固定
+    // 栈槽键补查：同函数里有 load 命中同一槽，就不是死喂。
+    auto partialReadFeedsLoadedFrameSlot =
+        [this](llvm::CallBase &read) {
+          llvm::Function *function = read.getFunction();
+          if (function == nullptr) {
+            return false;
+          }
+          for (llvm::User *user : read.users()) {
+            llvm::Value *value = user;
+            while (auto *cast = llvm::dyn_cast<llvm::CastInst>(value)) {
+              if (!cast->hasOneUse()) {
+                break;
+              }
+              value = *cast->user_begin();
+            }
+            auto *store = llvm::dyn_cast<llvm::StoreInst>(value);
+            if (store == nullptr) {
+              continue;
+            }
+            std::optional<StackSlotKey> slot =
+                fixedStackSlot(store->getPointerOperand(), *store);
+            if (!slot) {
+              continue;
+            }
+            for (llvm::BasicBlock &block : *function)
+            for (llvm::Instruction &candidate : block) {
+              auto *load = llvm::dyn_cast<llvm::LoadInst>(&candidate);
+              if (load == nullptr) {
+                continue;
+              }
+              std::optional<StackSlotKey> loadSlot =
+                  fixedStackSlot(load->getPointerOperand(), *load);
+              if (loadSlot && *loadSlot == *slot) {
+                return true;
+              }
+            }
+          }
+          return false;
+        };
     if (auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst)) {
       RegisterAccess access = registerLoad(*load, Units);
       if (access.Unit != nullptr) {
@@ -350,8 +430,25 @@ void Analyzer::transferInstruction(llvm::Instruction &inst, State &state) {
         auto saved = state.StackSlots.find(*slot);
         if (saved != state.StackSlots.end() &&
             stackAdjustmentSlots(*load->getFunction()).count(*slot) == 0) {
-          state.ValueOrigins[load] =
-              ValueOrigin{saved->second, 0, fullRegisterMask(saved->second)};
+          // 槽里存的可能只是窄值（mov %esi,slot 只存低 32 位）：origin 的
+          // mask 按实际 load 位宽与已存字节数裁剪，避免窄值沿整寄存器
+          // 扩散成全宽入口读。
+          unsigned width = registerBitWidth(saved->second);
+          unsigned bits = width;
+          if (auto *intType =
+                  llvm::dyn_cast<llvm::IntegerType>(load->getType())) {
+            bits = std::min(bits,
+                            static_cast<unsigned>(intType->getBitWidth()));
+          }
+          auto storeIt = state.StackSlotStores.find(*slot);
+          if (storeIt != state.StackSlotStores.end() &&
+              storeIt->second.SizeBytes != 0) {
+            bits = std::min(bits, storeIt->second.SizeBytes * 8);
+          }
+          state.ValueOrigins[load] = ValueOrigin{
+              saved->second, 0,
+              bits == width ? fullRegisterMask(saved->second)
+                            : registerRangeMask(saved->second, 0, bits)};
         } else {
           state.ValueOrigins.erase(load);
         }
@@ -390,7 +487,7 @@ void Analyzer::transferInstruction(llvm::Instruction &inst, State &state) {
                                 RegisterOriginKind::Entry);
           state.EntryCopies.erase(access.Unit->Global);
         } else {
-          markEntryValueRead(store->getValueOperand(), state);
+          markNarrowEntryValueRead(store->getValueOperand());
           writeRegister(state, access.Unit->Global,
                         fullRegisterMask(access.Unit->Global));
           RegisterOriginKind storedKind =
@@ -400,8 +497,11 @@ void Analyzer::transferInstruction(llvm::Instruction &inst, State &state) {
           setFullRegisterOrigin(state, access.Unit->Global, storedKind);
           // 整寄存器拷贝入口值（源寄存器 != 目标寄存器）：值仍是透传的，
           // 但目标寄存器被显式写过，调用点推断两边都要用这条事实。
-          if (origin && origin->Offset == 0 &&
-              origin->Base != access.Unit->Global) {
+          std::optional<ValueOrigin> copyOrigin =
+              origin ? origin
+                     : narrowEntryCopyOrigin(store->getValueOperand());
+          if (copyOrigin && copyOrigin->Offset == 0 &&
+              copyOrigin->Base != access.Unit->Global) {
             state.EntryCopies.insert(access.Unit->Global);
           } else {
             state.EntryCopies.erase(access.Unit->Global);
@@ -441,12 +541,23 @@ void Analyzer::transferInstruction(llvm::Instruction &inst, State &state) {
           state.StackSlots.erase(*slot);
           state.StackSlotOrigins.erase(*slot);
         } else if (origin && origin->Offset == 0 &&
-                   canTrackSavedEntryRegister(origin->Base)) {
+                   origin->Base != stackPointerGlobal()) {
+          // 调用方保存寄存器的窄入口值经帧槽转发（mov %esi,slot）同样要
+          // 在 StackSlots 里留 Base，load 侧才能恢复 ValueOrigin；出口处
+          // "保存值恢复"只对 ABI Unaffected 寄存器生效
+          // （exitStateWithSavedRegisters 按此过滤），不会把这类槽误当
+          // 保存/恢复对。
+          if (!canTrackSavedEntryRegister(origin->Base)) {
+            // 调用方保存寄存器的保存不是 ABI 保存/恢复对：把值存进槽就是
+            // 一次真实入口读，load 后被消费时要算 MayUseEntry（与旧的
+            // else 分支行为一致）。
+            markNarrowEntryValueRead(store->getValueOperand());
+          }
           state.StackSlots[*slot] = origin->Base;
           state.StackSlotOrigins[*slot] =
               NativeRegisterCallsiteValueOrigin::ForwardedEntry;
         } else {
-          markEntryValueRead(store->getValueOperand(), state);
+          markNarrowEntryValueRead(store->getValueOperand());
           state.StackSlots.erase(*slot);
           state.StackSlotOrigins[*slot] =
               origin ? NativeRegisterCallsiteValueOrigin::ForwardedEntry
@@ -467,8 +578,11 @@ void Analyzer::transferInstruction(llvm::Instruction &inst, State &state) {
           parseNativeRegisterPartialRead(*call);
       if (partialRead) {
         auto unitIt = Units.find(partialRead->Global);
+        bool feedsDeadFrameSlot =
+            partialReadFeedsOnlyDeadFrameSlots(*call) &&
+            !partialReadFeedsLoadedFrameSlot(*call);
         if (unitIt != Units.end() && !isIgnored(unitIt->second, Options) &&
-            !partialReadFeedsOnlyDeadFrameSlots(*call)) {
+            !feedsDeadFrameSlot) {
           Cell before = cellIn(state, partialRead->Global);
           bool pureEntryValue =
               before.MayBeEntry.getBitWidth() != 0 &&
@@ -501,13 +615,25 @@ void Analyzer::transferInstruction(llvm::Instruction &inst, State &state) {
         if (unitIt != Units.end() && !isIgnored(unitIt->second, Options)) {
           // 部分写之后寄存器不再是"另一个入口值的整寄存器拷贝"。
           state.EntryCopies.erase(partial->Global);
-          markEntryValueRead(partial->Value, state);
+          markNarrowEntryValueRead(partial->Value);
           RegisterOriginKind partialKind =
               registerOriginKindForStoredValue(partial->Value, state,
                                                partial->Global);
           bool floatWrite = hasFloatWriteMetadata(*call);
           llvm::APInt writeMask = registerRangeMask(
               partial->Global, partial->BitOffset, partial->WriteWidth);
+          // 窄入口拷贝（mov %esi,%edx 一段）：写值追到入口寄存器且覆盖
+          // 本次写入位时，目标寄存器同样留显式拷贝证据，供调用点尾参
+          // 推断接纳；写的是计算值则不留。
+          if (std::optional<ValueOrigin> copyOrigin =
+                  narrowEntryCopyOrigin(partial->Value)) {
+            if (copyOrigin->Offset == 0 &&
+                copyOrigin->Base != partial->Global &&
+                copyOrigin->Mask.getBitWidth() != 0 &&
+                (copyOrigin->Mask & writeMask) == writeMask) {
+              state.EntryCopies.insert(partial->Global);
+            }
+          }
           if (isX64Low32GprWrite(*partial, unitIt->second)) {
             // 写 EAX 会清零 RAX 高 32 位，整寄存器都变成非入口定义。
             writeRegister(state, partial->Global,

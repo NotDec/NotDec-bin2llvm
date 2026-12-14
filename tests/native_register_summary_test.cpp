@@ -2130,6 +2130,282 @@ bool testReachableUnreachableExitKeepsEntryReadsAndNoReturn() {
                 "reachable unreachable exit lost entry RSI");
 }
 
+const notdec::bin2llvm::NativeRegisterExternalCallsite *
+knownVarArgCallsiteEvidence(
+    const notdec::bin2llvm::NativeRegisterSummary &summary,
+    const llvm::CallBase *call) {
+  for (const auto &candidate : summary.ExternalCallsites) {
+    if (candidate.Call == call &&
+        candidate.Kind == notdec::bin2llvm::NativeRegisterExternalCallsiteKind::
+                              KnownVarArg) {
+      return &candidate;
+    }
+  }
+  return nullptr;
+}
+
+// mov %rdi,%rcx 一类显式整寄存器拷贝：RCX 槽证据须同时是 LocalDefinition
+// 与 ExplicitCopy，inferExternalCallShapes 的已知变参尾参规则才接纳。
+bool testKnownVarArgTailAcceptsExplicitRegisterCopy() {
+  llvm::LLVMContext context;
+  llvm::Module module("summary-vararg-explicit-copy", context);
+  attachExternalEvidenceAbi(module);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rcx = createRegisterGlobal(module, "RCX");
+
+  auto *callType = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+  llvm::Function *external = llvm::Function::Create(
+      callType, llvm::GlobalValue::ExternalLinkage, "fprintf_chk_like", module);
+  llvm::Function *function = llvm::Function::Create(
+      callType, llvm::GlobalValue::ExternalLinkage, "gmp_die_like", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  llvm::LoadInst *entryRdi = loadRegister(builder, rdi, "RDI", "rdi.entry");
+  storeRegisterValue(builder, rcx, entryRdi, "RCX");
+  llvm::CallInst *call = builder.CreateCall(callType, external);
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeExternalCallShape shape;
+  shape.Inputs.push_back(registerInputSlot("RDI"));
+  shape.Inputs.push_back(registerInputSlot("RSI"));
+  shape.Inputs.push_back(registerInputSlot("RDX"));
+  shape.VarArgInputs.push_back(registerInputSlot("RCX"));
+  shape.FixedArgs = 3;
+  shape.VarArg = true;
+
+  notdec::bin2llvm::NativeRegisterSummaryOptions options;
+  options.AttachMetadata = false;
+  options.ExternalCallShapes.emplace("fprintf_chk_like", std::move(shape));
+  options.UnknownExternalInputPolicy =
+      notdec::bin2llvm::NativeRegisterUnknownExternalInputPolicy::NoInputs;
+  options.CollectExternalCallsiteEvidence = true;
+  auto summary = notdec::bin2llvm::runNativeRegisterSummary(module, options);
+  const auto *evidence = knownVarArgCallsiteEvidence(summary, call);
+  using Origin = notdec::bin2llvm::NativeRegisterCallsiteValueOrigin;
+  const auto *fn = functionSummary(summary, "gmp_die_like");
+  const auto *rdiSummary =
+      fn == nullptr ? nullptr : registerSummary(*fn, "RDI");
+  const auto *rcxSummary =
+      fn == nullptr ? nullptr : registerSummary(*fn, "RCX");
+  return expect(evidence != nullptr && evidence->Slots.size() == 1,
+                "explicit copy vararg evidence missing") &&
+         expect(evidence->Slots[0].Origin == Origin::LocalDefinition,
+                "explicit copy RCX slot was not a local definition") &&
+         expect(evidence->Slots[0].ExplicitCopy,
+                "explicit copy RCX slot lost ExplicitCopy evidence") &&
+         expect(evidence->Slots[0].ForwardedEntryLike,
+                "explicit copy RCX slot was not forwarded-entry-like") &&
+         expect(rdiSummary != nullptr && rdiSummary->MayUseEntry,
+                "explicit copy did not record entry RDI read") &&
+         expect(rcxSummary != nullptr && !rcxSummary->MayUseEntry,
+                "explicit copy target RCX was marked as entry read");
+}
+
+// O0 rpl_fcntl_DUPFD 形状：mov %esi,-8(%rbp); mov -8(%rbp),%edx;
+// xor %esi,%esi; call fcntl。窄入口值经帧槽转发到 RDX 后，RDX 槽须带
+// 显式拷贝证据，RSI 入口读只应覆盖低 32 位（不得沿整寄存器扩散）。
+bool testKnownVarArgTailNarrowEntryCopyThroughFrameSlot() {
+  llvm::LLVMContext context;
+  llvm::Module module("summary-vararg-narrow-frame-copy", context);
+  attachTestAbi(module);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *rsi = createRegisterGlobal(module, "RSI");
+  llvm::GlobalVariable *rdx = createRegisterGlobal(module, "RDX");
+  auto *i32 = llvm::Type::getInt32Ty(context);
+  auto *i64 = llvm::Type::getInt64Ty(context);
+
+  auto *callType = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+  llvm::Function *external = llvm::Function::Create(
+      callType, llvm::GlobalValue::ExternalLinkage, "fcntl_like", module);
+  llvm::Function *function = llvm::Function::Create(
+      callType, llvm::GlobalValue::ExternalLinkage, "rpl_fcntl_dupfd_like",
+      module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Function *partialRead =
+      notdec::bin2llvm::getOrInsertNativeRegisterPartialRead(module, i64, i32,
+                                                             64, 32);
+  llvm::Function *partialWrite =
+      notdec::bin2llvm::getOrInsertNativeRegisterPartialWrite(module, i64, i32,
+                                                              64, 32);
+  llvm::LoadInst *rspEntry = loadRegister(builder, rsp, "RSP", "rsp.entry");
+  llvm::Value *slotAddress = builder.CreateAdd(
+      rspEntry, llvm::ConstantInt::get(i64, -8, true));
+  llvm::Value *slot =
+      builder.CreateIntToPtr(slotAddress, llvm::PointerType::get(context, 0));
+  llvm::Value *esi = builder.CreateCall(
+      partialRead,
+      {rsi, llvm::ConstantInt::get(i64, 0)}, "esi.entry");
+  builder.CreateStore(esi, slot);
+  llvm::Value *loaded = builder.CreateLoad(i32, slot, "slot.load");
+  builder.CreateCall(
+      partialWrite,
+      {rdx, loaded, llvm::ConstantInt::get(i64, 0)});
+  builder.CreateCall(
+      partialWrite,
+      {rsi, llvm::ConstantInt::get(i32, 0), llvm::ConstantInt::get(i64, 0)});
+  llvm::CallInst *call = builder.CreateCall(callType, external);
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeExternalCallShape shape;
+  shape.Inputs.push_back(registerInputSlot("RDI"));
+  shape.Inputs.push_back(registerInputSlot("RSI"));
+  shape.VarArgInputs.push_back(registerInputSlot("RDX"));
+  shape.FixedArgs = 2;
+  shape.VarArg = true;
+
+  notdec::bin2llvm::NativeRegisterSummaryOptions options;
+  options.AttachMetadata = false;
+  options.ExternalCallShapes.emplace("fcntl_like", std::move(shape));
+  options.UnknownExternalInputPolicy =
+      notdec::bin2llvm::NativeRegisterUnknownExternalInputPolicy::NoInputs;
+  options.CollectExternalCallsiteEvidence = true;
+  auto summary = notdec::bin2llvm::runNativeRegisterSummary(module, options);
+  const auto *evidence = knownVarArgCallsiteEvidence(summary, call);
+  using Origin = notdec::bin2llvm::NativeRegisterCallsiteValueOrigin;
+  const auto *fn = functionSummary(summary, "rpl_fcntl_dupfd_like");
+  const auto *rsiSummary =
+      fn == nullptr ? nullptr : registerSummary(*fn, "RSI");
+  const auto *rdxSummary =
+      fn == nullptr ? nullptr : registerSummary(*fn, "RDX");
+  std::string rsiMask =
+      rsiSummary == nullptr ? "" : rsiSummary->MayUseEntryMaskHex;
+  std::transform(rsiMask.begin(), rsiMask.end(), rsiMask.begin(),
+                 [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+  return expect(evidence != nullptr && evidence->Slots.size() == 1,
+                "narrow frame copy vararg evidence missing") &&
+         expect(evidence->Slots[0].Origin == Origin::LocalDefinition,
+                "narrow frame copy RDX slot was not a local definition") &&
+         expect(evidence->Slots[0].ExplicitCopy,
+                "narrow frame copy RDX slot lost explicit-copy evidence") &&
+         expect(rsiSummary != nullptr && rsiSummary->MayUseEntry,
+                "narrow frame copy lost entry RSI read") &&
+         expect(rsiMask == "ffffffff",
+                "narrow frame copy widened RSI entry read past low 32 bits") &&
+         expect(rdxSummary != nullptr && !rdxSummary->MayUseEntry,
+                "narrow frame copy target RDX was marked as entry read");
+}
+
+// 未写入的入口透传槽只有在本函数确实读过该入口值（CallerInput）时才是
+// 变参证据；从未读过的透传槽不得被捕获（否则凭空造入口读/gap_read）。
+bool testKnownVarArgTailForwardedEntryNeedsCallerInput() {
+  llvm::LLVMContext context;
+  llvm::Module module("summary-vararg-forwarded-entry", context);
+  attachExternalEvidenceAbi(module);
+  llvm::GlobalVariable *rsi = createRegisterGlobal(module, "RSI");
+  (void)createRegisterGlobal(module, "RDX");
+  auto *sink = new llvm::GlobalVariable(
+      module, llvm::Type::getInt64Ty(context), false,
+      llvm::GlobalValue::ExternalLinkage, nullptr, "sink");
+
+  auto *callType = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+  llvm::Function *external = llvm::Function::Create(
+      callType, llvm::GlobalValue::ExternalLinkage, "printf_like", module);
+  llvm::Function *function = llvm::Function::Create(
+      callType, llvm::GlobalValue::ExternalLinkage, "forwarded_tail_caller",
+      module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  llvm::LoadInst *entryRsi = loadRegister(builder, rsi, "RSI", "rsi.entry");
+  builder.CreateStore(entryRsi, sink);
+  llvm::CallInst *call = builder.CreateCall(callType, external);
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeExternalCallShape shape;
+  shape.Inputs.push_back(registerInputSlot("RDI"));
+  shape.VarArgInputs.push_back(registerInputSlot("RSI"));
+  shape.VarArgInputs.push_back(registerInputSlot("RDX"));
+  shape.FixedArgs = 1;
+  shape.VarArg = true;
+
+  notdec::bin2llvm::NativeRegisterSummaryOptions options;
+  options.AttachMetadata = false;
+  options.ExternalCallShapes.emplace("printf_like", std::move(shape));
+  options.UnknownExternalInputPolicy =
+      notdec::bin2llvm::NativeRegisterUnknownExternalInputPolicy::NoInputs;
+  options.CollectExternalCallsiteEvidence = true;
+  auto summary = notdec::bin2llvm::runNativeRegisterSummary(module, options);
+  const auto *evidence = knownVarArgCallsiteEvidence(summary, call);
+  using Origin = notdec::bin2llvm::NativeRegisterCallsiteValueOrigin;
+  return expect(evidence != nullptr && evidence->Slots.size() == 2,
+                "forwarded entry vararg evidence missing") &&
+         expect(evidence->Slots[0].Origin == Origin::ForwardedEntry &&
+                    evidence->Slots[0].CallerInput &&
+                    !evidence->Slots[0].ExplicitCopy,
+                "read forwarded RSI slot lost CallerInput evidence") &&
+         expect(evidence->Slots[1].Origin == Origin::ForwardedEntry &&
+                    !evidence->Slots[1].CallerInput &&
+                    !evidence->Slots[1].ExplicitCopy,
+                "untouched RDX slot must not look like vararg evidence");
+}
+
+// %al != 0 的调用点同时带浮点与整型变参：证据层须同时给出浮点槽与整型槽
+// 的 LocalDefinition（infer 侧据此在收浮点尾巴后继续收集整型尾参）。
+bool testKnownVarArgEvidenceHasFloatAndIntegerTails() {
+  llvm::LLVMContext context;
+  llvm::Module module("summary-vararg-float-int-evidence", context);
+  attachExternalEvidenceAbi(module);
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  llvm::GlobalVariable *rsi = createRegisterGlobal(module, "RSI");
+  auto *zmmType = llvm::IntegerType::get(context, 512);
+  llvm::GlobalVariable *zmm0 =
+      createRegisterGlobal(module, "ZMM0", zmmType, 4608, 64);
+
+  auto *callType = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+  llvm::Function *external = llvm::Function::Create(
+      callType, llvm::GlobalValue::ExternalLinkage, "mixed_vararg_like",
+      module);
+  llvm::Function *function = llvm::Function::Create(
+      callType, llvm::GlobalValue::ExternalLinkage, "mixed_tail_caller",
+      module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  storeRegister(builder, rax, 1, "RAX");
+  storeRegister(builder, rsi, 7, "RSI");
+  llvm::StoreInst *zmmStore = storeRegisterValue(
+      builder, zmm0,
+      llvm::ConstantInt::get(zmmType,
+                             llvm::APInt(512, 0x3ff0000000000000ULL)),
+      "ZMM0");
+  zmmStore->setMetadata(
+      "notdec.register.float_write",
+      llvm::MDNode::get(context, llvm::MDString::get(context, "1")));
+  llvm::CallInst *call = builder.CreateCall(callType, external);
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeRegisterCallInputSlot floatSlot =
+      registerInputSlot("ZMM0", 0, 512);
+  floatSlot.Float = true;
+  notdec::bin2llvm::NativeExternalCallShape shape;
+  shape.Inputs.push_back(registerInputSlot("RDI"));
+  shape.VarArgInputs.push_back(registerInputSlot("RSI"));
+  shape.VarArgInputs.push_back(std::move(floatSlot));
+  shape.FixedArgs = 1;
+  shape.VarArg = true;
+
+  notdec::bin2llvm::NativeRegisterSummaryOptions options;
+  options.AttachMetadata = false;
+  options.ExternalCallShapes.emplace("mixed_vararg_like", std::move(shape));
+  options.UnknownExternalInputPolicy =
+      notdec::bin2llvm::NativeRegisterUnknownExternalInputPolicy::NoInputs;
+  options.CollectExternalCallsiteEvidence = true;
+  auto summary = notdec::bin2llvm::runNativeRegisterSummary(module, options);
+  const auto *evidence = knownVarArgCallsiteEvidence(summary, call);
+  using Origin = notdec::bin2llvm::NativeRegisterCallsiteValueOrigin;
+  return expect(evidence != nullptr && evidence->Slots.size() == 2,
+                "mixed vararg evidence missing") &&
+         expect(evidence->Slots[0].Origin == Origin::LocalDefinition &&
+                    !evidence->Slots[0].Float,
+                "mixed vararg integer tail evidence was not local") &&
+         expect(evidence->Slots[1].Origin == Origin::LocalDefinition &&
+                    evidence->Slots[1].Float,
+                "mixed vararg float tail evidence was not local float");
+}
+
 int main() {
   bool ok = true;
   ok &= testKilledReadDoesNotBecomeInput();
@@ -2169,5 +2445,9 @@ int main() {
   ok &= testUnaffectedCalleeMayUseEntryPropagatesToCaller();
   ok &= testEscapedStackSlotReturnedInRaxIsNotStackAdjustment();
   ok &= testReachableUnreachableExitKeepsEntryReadsAndNoReturn();
+  ok &= testKnownVarArgTailAcceptsExplicitRegisterCopy();
+  ok &= testKnownVarArgTailNarrowEntryCopyThroughFrameSlot();
+  ok &= testKnownVarArgTailForwardedEntryNeedsCallerInput();
+  ok &= testKnownVarArgEvidenceHasFloatAndIntegerTails();
   return ok ? EXIT_SUCCESS : EXIT_FAILURE;
 }
