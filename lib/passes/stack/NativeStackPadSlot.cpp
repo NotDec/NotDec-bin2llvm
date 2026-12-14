@@ -1585,9 +1585,14 @@ llvm::Value *stripValueCasts(llvm::Value *value) {
 bool isPreFrameVarArg(llvm::Function &function,
                       NativeStackAddressAnalysis &addresses) {
   bool hasAlTest = false;
+  bool hasVaStart = false;
   std::map<int64_t, std::set<int>> saveGroups;
   for (llvm::Instruction &inst : llvm::instructions(function)) {
     if (auto *call = llvm::dyn_cast<llvm::CallBase>(&inst)) {
+      const llvm::Function *called = call->getCalledFunction();
+      if (called != nullptr && called->getName() == "llvm.va_start") {
+        hasVaStart = true;
+      }
       std::optional<NativeRegisterPartialReadInfo> read =
           parseNativeRegisterPartialRead(*call);
       if (read && read->Global != nullptr &&
@@ -1634,6 +1639,77 @@ bool isPreFrameVarArg(llvm::Function &function,
     }
   }
 
+  // XMM 变参序言保存区：0 个 GP 寄存器 spill、只在 AL 非零时保存
+  // xmm0.. 的 Clang 22 形态（如 hostid 的 FUN_2890：6 个固定 GP 实参 +
+  // 1 个固定栈实参，GP 保存区为空）没有 GP 保存组，va_list 常量对也可能
+  // 不以 i32 常量 store 出现。用 (AL 测试 + 至少 4 个 XMM 寄存器按
+  // 16 字节步长存进同一段栈保存区) 识别这类 XMM-only 变参序言。
+  auto xmmIndexOf = [](llvm::StringRef name) -> int {
+    llvm::StringRef prefix;
+    if (name.starts_with("ZMM")) {
+      prefix = "ZMM";
+    } else if (name.starts_with("XMM")) {
+      prefix = "XMM";
+    } else {
+      return -1;
+    }
+    llvm::StringRef suffix = name.drop_front(prefix.size());
+    if (suffix.empty() ||
+        suffix.find_first_not_of("0123456789") != llvm::StringRef::npos) {
+      return -1;
+    }
+    unsigned index = 0;
+    if (suffix.getAsInteger(10, index) || index > 15) {
+      return -1;
+    }
+    return static_cast<int>(index);
+  };
+  std::map<int64_t, std::set<int>> xmmSaveGroups;
+  for (llvm::Instruction &inst : llvm::instructions(function)) {
+    auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst);
+    if (store == nullptr) {
+      continue;
+    }
+    llvm::Value *value = stripValueCasts(store->getValueOperand());
+    int index = -1;
+    if (auto *load = llvm::dyn_cast<llvm::LoadInst>(value)) {
+      if (!isRegisterGlobal(load->getPointerOperand())) {
+        continue;
+      }
+      index = xmmIndexOf(registerNameOf(load->getPointerOperand()));
+    } else if (auto *call = llvm::dyn_cast<llvm::CallBase>(value)) {
+      std::optional<NativeRegisterPartialReadInfo> read =
+          parseNativeRegisterPartialRead(*call);
+      if (!read || read->Global == nullptr) {
+        continue;
+      }
+      index = xmmIndexOf(registerNameOf(read->Global));
+    } else {
+      continue;
+    }
+    if (index < 0) {
+      continue;
+    }
+    std::optional<NativeStackAddress> address =
+        addresses.addressForPointer(store->getPointerOperand());
+    if (!address || address->Kind != NativeStackAddressKind::EntryStackPointer) {
+      continue;
+    }
+    int64_t base = address->Offset - 16 * index;
+    if (base >= 0) {
+      continue;
+    }
+    xmmSaveGroups[base].insert(index);
+  }
+  bool hasXmmSaveArea = false;
+  for (const auto &[base, indices] : xmmSaveGroups) {
+    (void)base;
+    if (indices.size() >= 4) {
+      hasXmmSaveArea = true;
+      break;
+    }
+  }
+
   // va_list 初始化：同一段槽上相邻的 i32 常量
   //   gp_offset = 8k (0..48), fp_offset = 48 + 16m (>=48)
   // 这是编译器 LowerVASTART 的固定形状，比 AL 测试更精确。
@@ -1669,7 +1745,9 @@ bool isPreFrameVarArg(llvm::Function &function,
       break;
     }
   }
-  return hasVaListPair && (hasSaveArea || hasAlTest);
+  return hasVaStart ||
+         (hasVaListPair && (hasSaveArea || hasAlTest)) ||
+         (hasAlTest && hasXmmSaveArea);
 }
 
 // D = callee 实际会读的栈字节数（从 entry_sp + StackShift 起算）。
@@ -2261,6 +2339,116 @@ private:
     return result;
   }
 
+  // load @REG 是否在所有到达路径上都先被本函数定义（store/partial_write
+  // 或真实 call）才被读：存在一条回到入口的路径即返回 false（那条路径上
+  // 读到的是入口未定义值）；搜索超限或成环无法证明时返回 true（保守）。
+  bool registerLoadHasReachingDefinition(llvm::LoadInst &load,
+                                         llvm::StringRef reg) {
+    struct WorkItem {
+      llvm::BasicBlock *Block = nullptr;
+      llvm::Instruction *Stop = nullptr;
+    };
+    std::vector<WorkItem> work{{load.getParent(), &load}};
+    llvm::SmallPtrSet<llvm::BasicBlock *, 32> visited;
+    constexpr size_t MaxBlocks = 64;
+    constexpr size_t MaxInstructions = 16384;
+    size_t scanned = 0;
+    bool unresolved = false;
+    while (!work.empty()) {
+      WorkItem item = work.back();
+      work.pop_back();
+      if (item.Block == nullptr ||
+          !visited.insert(item.Block).second) {
+        unresolved = true;
+        continue;
+      }
+      if (visited.size() > MaxBlocks) {
+        return true;
+      }
+      bool stopped = false;
+      llvm::Instruction *inst =
+          item.Stop ? item.Stop->getPrevNode() : item.Block->getTerminator();
+      for (; inst != nullptr; inst = inst->getPrevNode()) {
+        if (++scanned > MaxInstructions) {
+          return true;
+        }
+        if (instructionWritesRegister(*inst, reg)) {
+          stopped = true;
+          break;
+        }
+        if (auto *call = llvm::dyn_cast<llvm::CallBase>(inst);
+            call != nullptr && !isLifterHelper(*call)) {
+          // 真实 call 可能写该寄存器（返回值/clobber）：读到的是调用定义的值。
+          stopped = true;
+          break;
+        }
+      }
+      if (stopped) {
+        continue;
+      }
+      if (llvm::pred_empty(item.Block)) {
+        return false;
+      }
+      for (llvm::BasicBlock *predecessor : llvm::predecessors(item.Block)) {
+        work.push_back({predecessor, nullptr});
+      }
+    }
+    (void)unresolved;
+    return true;
+  }
+
+  // 补位候选 store 里装的是不是本函数内刚计算/刚从 call 返回的 live 值。
+  // 真正的对齐填充装的是 don't-care 值：入口未定义寄存器读或常量。把这类
+  // live 值写进补位槽的形态只能是真实传出栈实参（D 被低估时）。
+  bool padStoreCarriesLiveValue(llvm::StoreInst *store) {
+    llvm::Value *value = stripValueCasts(store->getValueOperand());
+    if (value == nullptr || llvm::isa<llvm::Constant>(value)) {
+      return false;
+    }
+    if (auto *load = llvm::dyn_cast<llvm::LoadInst>(value)) {
+      if (load->isVolatile() || load->isAtomic()) {
+        return true;
+      }
+      if (isRegisterGlobal(load->getPointerOperand())) {
+        return registerLoadHasReachingDefinition(
+            *load, registerNameOf(load->getPointerOperand()));
+      }
+      // 从内存 load 回来的值是局部计算结果，不是 don't-care 填充。
+      return true;
+    }
+    // SSA 计算值、call 返回值、phi、形参等明确的函数内数据流值。
+    return true;
+  }
+
+  // pad 槽正上方（pad+8）是否紧贴着一条到达本 call 的 push（序言
+  // callee-saved 保存槽除外）：传出实参 push 从最低槽起逐槽填满，pad
+  // 正上方还有真实 push 说明真实 outgoing 区越出了按 D_est 算出的
+  // [sp, sp+D_est)，pad 候选其实夹在两个传出实参之间。
+  bool hasPushAbovePadInOutgoingRun(llvm::CallBase &call,
+                                    const NativeStackAddress &pad) {
+    std::optional<NativeStackAddress> above =
+        nativeStackAddressWithOffset(pad, 8);
+    if (!above) {
+      return false;
+    }
+    SlotKey aboveKey = slotKey(*above);
+    if (PrologueSaveSlots.count(aboveKey) != 0) {
+      return false;
+    }
+    SlotDefs defs = defsAt(&call, aboveKey);
+    if (defs.Unresolved || defs.Stores.empty()) {
+      return false;
+    }
+    for (llvm::StoreInst *store : defs.Stores) {
+      auto record = PushRecordByStore.find(store);
+      if (record == PushRecordByStore.end() ||
+          record->second.Key != aboveKey) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   // -------------------------------------------------------------------------
   // 调用点补位 push
   // -------------------------------------------------------------------------
@@ -2395,6 +2583,35 @@ private:
           llvm::errs() << "PADTRACE " << F.getName() << " call="
                        << callee->getName() << " D=" << info.Bytes
                        << " pad_off=" << pad->Offset << " defs-non-push\n";
+        }
+        continue;
+      }
+      // 健全性护栏：D_est 只是 callee 静态读集的下界。内部变参 callee 在
+      // NativeVarArgRewrite 运行前还没有 isVarArg() 标记，其 overflow 栈
+      // 实参落在 D_est 之外；若按 D_est 把 pad 槽钉在真实实参之间再删掉
+      // 对应 push，会误删真实传出实参（如 hostid 调用 FUN_2890 时中间那条
+      // 装着 FUN_2a50 返回值 `load @RAX` 的 push %r10）。真正的对齐填充
+      // 位于全部传出实参之上的最高槽、且装的是 don't-care 值。两种形态
+      // 任一命中都整体放弃该调用点的补位识别。
+      const bool padSandwiched = hasPushAbovePadInOutgoingRun(*call, *pad);
+      bool padCarriesLiveValue = false;
+      if (!padSandwiched) {
+        for (llvm::StoreInst *store : defs.Stores) {
+          if (padStoreCarriesLiveValue(store)) {
+            padCarriesLiveValue = true;
+            break;
+          }
+        }
+      }
+      if (padSandwiched || padCarriesLiveValue) {
+        ++Summary.PadDefsNonPush;
+        if (trace) {
+          llvm::errs() << "PADTRACE " << F.getName() << " call="
+                       << callee->getName() << " D=" << info.Bytes
+                       << " pad_off=" << pad->Offset << " "
+                       << (padSandwiched ? "pad-between-stack-args"
+                                         : "pad-carries-live-value")
+                       << "\n";
         }
         continue;
       }
@@ -3761,6 +3978,43 @@ private:
     return slotHasOnlyVerifiedReaders(*cand.Store, verifiedForSlot);
   }
 
+  // RequireKnownCalleeD 模式接受候选前的健全性确认：布局与 D 逐字节
+  // 对齐只在 D 精确时才足以证明 pad 槽无人读。调用点提示钉死的 D 是
+  // 精确知识，直接放行；其余情形 D 只是 callee 静态读集下界（内部
+  // 变参在 NativeVarArgRewrite 前尚未标记、overflow 实参落在下界之外），
+  // 与 identifyCallsitePads 共用同一组护栏：候选不能夹在传出实参之间，
+  // 也不能装着刚由 call 返回/局部计算得来的 live 值。
+  bool knownDHitAllowsPadStore(llvm::StoreInst &store) {
+    llvm::CallBase *forwardCall = nullptr;
+    for (llvm::Instruction *inst = store.getNextNode(); inst != nullptr;
+         inst = inst->getNextNode()) {
+      if (auto *call = llvm::dyn_cast<llvm::CallBase>(inst);
+          call != nullptr && !isLifterHelper(*call)) {
+        forwardCall = call;
+        break;
+      }
+      if (inst->isTerminator()) {
+        break;
+      }
+    }
+    if (forwardCall != nullptr &&
+        hintedCallsiteStackBytes(*forwardCall, Options).has_value()) {
+      return true;
+    }
+    if (padStoreCarriesLiveValue(&store)) {
+      return false;
+    }
+    if (forwardCall != nullptr) {
+      auto record = PushRecordByStore.find(&store);
+      if (record != PushRecordByStore.end() &&
+          hasPushAbovePadInOutgoingRun(
+              *forwardCall, addressFromKey(record->second.Key))) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   // 补位 push 形态收集（不要求 hasPureExternalClobber，先做前向布局校验）。
   bool collectClobberedPushCandidate(
       llvm::StoreInst &store, const ValueDeltaMap &deltas,
@@ -3831,7 +4085,8 @@ private:
     // 走 clobber 路径。
     {
       cand.RequireKnownCalleeD = true;
-      if (validateClobberedPushCandidate(cand, trustedLoads, nullptr)) {
+      if (validateClobberedPushCandidate(cand, trustedLoads, nullptr) &&
+          knownDHitAllowsPadStore(store)) {
         out.push_back(cand);
         return true;
       }

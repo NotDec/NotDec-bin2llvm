@@ -2,6 +2,7 @@
 #include "notdec-bin2llvm/passes/stack/NativeStackPadSlot.h"
 
 #include "notdec-bin2llvm/abi/NativeAbi.h"
+#include "notdec-bin2llvm/intrinsics/NativeRegisterPartialRead.h"
 #include "notdec-bin2llvm/intrinsics/NativeRegisterPartialWrite.h"
 
 #include "llvm/IR/Constants.h"
@@ -4312,6 +4313,269 @@ void testFp80DoublePushCrossBlockSlotReadKept() {
                           "fp80 cross-block slot-read");
 }
 
+// ---------------------------------------------------------------------------
+// hostid FUN_2890 反例护栏：内部变参 callee 在 stack-frame-rewrite 阶段
+// 尚未标 isVarArg()，其静态读集只看到 1 个固定栈实参（D_est=8），按 D_est
+// 钉出的 pad 槽落在真实传出栈实参中间，再把对应 push 当补位删掉就会删掉
+// 真实实参（并连带把刚返回值的 producer 裁成 void）。两种护栏形态：
+//   ① pad 槽夹在两个传出实参 push 之间（正上方紧贴一条到达 call 的 push）；
+//   ② pad 槽里装着刚从 call 返回（load @RAX）/局部计算得来的 live 值。
+// 任一命中都必须整体保留，合法 pad（入口未定义寄存器读、位于最高槽）仍删。
+// ---------------------------------------------------------------------------
+
+void pushValue(llvm::IRBuilder<> &builder, llvm::GlobalVariable *rsp,
+               llvm::Value *value) {
+  llvm::Type *i64 = builder.getInt64Ty();
+  llvm::Value *sp = builder.CreateLoad(i64, rsp);
+  llvm::Value *next = builder.CreateAdd(sp, builder.getInt64(-8));
+  builder.CreateStore(next, rsp);
+  builder.CreateStore(
+      value,
+      builder.CreateIntToPtr(next, llvm::PointerType::get(
+                                       builder.getContext(), 0)));
+}
+
+llvm::Function *buildVoidProducer(llvm::Module &module,
+                                  llvm::StringRef name) {
+  auto *type =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(module.getContext()),
+                              false);
+  llvm::Function *producer = llvm::Function::Create(
+      type, llvm::GlobalValue::InternalLinkage, name, module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(module.getContext(), "entry", producer);
+  llvm::IRBuilder<> builder(entry);
+  builder.CreateRetVoid();
+  return producer;
+}
+
+// 反例 1（双护栏同时命中）：照 hostid main 的真实形态
+//   call @producer -> %val = load @RAX -> store %val,@R10
+//   -> push $0 -> push %val -> push @producer -> call @callee(D_est=8)
+// 中间那条 push %val 夹在 push $0 与 push @fn 之间、装着刚返回的 live 值，
+// 绝不能当对齐填充删掉；%val 的 load @RAX 必须留在 IR 里。
+void testCallsitePadBetweenVarargArgsKept() {
+  llvm::LLVMContext context;
+  llvm::Module module("stack-pad-slot-between-args", context);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  llvm::GlobalVariable *r10 = createRegisterGlobal(module, "R10");
+  (void)createRegisterGlobal(module, "RDI");
+  attachAbi(module);
+  buildCallee(module, rsp);
+  llvm::Function *producer = buildVoidProducer(module, "producer");
+
+  auto *type =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), false);
+  llvm::Function *caller = llvm::Function::Create(
+      type, llvm::GlobalValue::InternalLinkage, "hostid_like_main", module);
+  llvm::BasicBlock *entry = llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Type *i64 = builder.getInt64Ty();
+  builder.CreateCall(producer);
+  llvm::Value *value = builder.CreateLoad(i64, rax);
+  builder.CreateStore(value, r10);
+  pushValue(builder, rsp, builder.getInt64(0));
+  pushValue(builder, rsp, value);
+  pushValue(builder, rsp, builder.CreatePtrToInt(producer, i64));
+  builder.CreateCall(module.getFunction("callee"));
+  addStackPointer(builder, rsp, 24);
+  builder.CreateRetVoid();
+
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "between-args module verifies before the pass");
+  size_t rspStoresBefore = countStoresTo(*caller, rsp);
+
+  notdec::bin2llvm::NativeStackPadSlotOptions options;
+  options.Rewrite = true;
+  (void)notdec::bin2llvm::runNativeFramePointerFold(module);
+  auto summary = notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
+
+  check(summary.PadPushesRewritten == 0,
+        "sandwiched live-value push %val must not be rewritten as pad");
+  check(summary.ClobberedPadPushesRewritten == 0,
+        "sandwiched live-value push %val not rewritten via clobbered path");
+  check(summary.PadPushesFound == 0, "no callsite pad push is marked");
+  check(summary.PadDefsNonPush == 1, "guard rejects the pad candidate");
+  check(countLoadsOf(*caller, rax) == 1,
+        "producer return value load @RAX kept");
+  check(countStoresTo(*caller, rsp) == rspStoresBefore,
+        "all SP updates kept");
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "between-args module verifies after the pass");
+}
+
+// 反例 2（仅 live 值护栏命中）：push %val 位于最高槽（上方没有 push），但
+// %val 是刚从 @producer 返回的 load @RAX。按 D_est 它会被误认成补位，
+// 必须因 live 值整体拒绝。
+void testCallsitePadLiveReturnValueKept() {
+  llvm::LLVMContext context;
+  llvm::Module module("stack-pad-slot-live-value", context);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  (void)createRegisterGlobal(module, "RDI");
+  attachAbi(module);
+  buildCallee(module, rsp);
+  llvm::Function *producer = buildVoidProducer(module, "producer");
+
+  auto *type =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), false);
+  llvm::Function *caller = llvm::Function::Create(
+      type, llvm::GlobalValue::InternalLinkage, "live_value_caller", module);
+  llvm::BasicBlock *entry = llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Type *i64 = builder.getInt64Ty();
+  builder.CreateCall(producer);
+  llvm::Value *value = builder.CreateLoad(i64, rax);
+  pushValue(builder, rsp, value);
+  pushConstant(builder, rsp, 0);
+  builder.CreateCall(module.getFunction("callee"));
+  addStackPointer(builder, rsp, 16);
+  builder.CreateRetVoid();
+
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "live-value module verifies before the pass");
+
+  notdec::bin2llvm::NativeStackPadSlotOptions options;
+  options.Rewrite = true;
+  (void)notdec::bin2llvm::runNativeFramePointerFold(module);
+  auto summary = notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
+
+  check(summary.PadPushesRewritten == 0,
+        "topmost push carrying call return value must not be rewritten");
+  check(summary.ClobberedPadPushesRewritten == 0,
+        "live return-value push not rewritten via clobbered path");
+  check(summary.PadDefsNonPush == 1, "live-value guard rejects the candidate");
+  check(countLoadsOf(*caller, rax) == 1,
+        "producer return value load @RAX kept");
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "live-value module verifies after the pass");
+}
+
+// 反例 3（仅夹层护栏命中）：候选槽装的是入口未定义 load @R10（如合法补位
+// 的值形态），但它夹在 push $0 与 push $1 两个传出实参 push 之间，正上方
+// 紧贴着一条 push，说明它不是最高槽的对齐填充，必须保留。
+void testCallsitePadSandwichedEntryValueKept() {
+  llvm::LLVMContext context;
+  llvm::Module module("stack-pad-slot-sandwiched-entry", context);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *r10 = createRegisterGlobal(module, "R10");
+  (void)createRegisterGlobal(module, "RDI");
+  attachAbi(module);
+  buildCallee(module, rsp);
+
+  auto *type =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), false);
+  llvm::Function *caller = llvm::Function::Create(
+      type, llvm::GlobalValue::InternalLinkage, "sandwiched_caller", module);
+  llvm::BasicBlock *entry = llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::IRBuilder<> builder(entry);
+  pushConstant(builder, rsp, 0);
+  pushRegister(builder, rsp, r10);
+  pushConstant(builder, rsp, 1);
+  builder.CreateCall(module.getFunction("callee"));
+  addStackPointer(builder, rsp, 24);
+  builder.CreateRetVoid();
+
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "sandwiched-entry module verifies before the pass");
+
+  notdec::bin2llvm::NativeStackPadSlotOptions options;
+  options.Rewrite = true;
+  (void)notdec::bin2llvm::runNativeFramePointerFold(module);
+  auto summary = notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
+
+  check(summary.PadPushesRewritten == 0,
+        "sandwiched entry-value push must not be rewritten as pad");
+  check(summary.ClobberedPadPushesRewritten == 0,
+        "sandwiched entry-value push not rewritten via clobbered path");
+  check(summary.PadDefsNonPush == 1, "sandwich guard rejects the candidate");
+  check(countLoadsOf(*caller, r10) == 1,
+        "sandwiched push register read kept");
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "sandwiched-entry module verifies after the pass");
+}
+
+// 反例 4（callee 侧护栏）：callee 只有 XMM 变参序言保存区（AL 测试 +
+// xmm0..3 按 16B 步长保存、0 个 GP spill，FUN_2890 形态），静态读集
+// 只看得到 [rsp+8] 一个栈实参 → D_est=8。必须在 D 计算阶段就把该
+// callee 标成变参并整体跳过（SkippedVariadicCallee），合法形态的调用
+// 点补位 push 随之保留。
+void testVarargPrologueCalleePadSkipped() {
+  llvm::LLVMContext context;
+  llvm::Module module("stack-pad-slot-xmm-vararg-callee", context);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  llvm::GlobalVariable *r10 = createRegisterGlobal(module, "R10");
+  llvm::GlobalVariable *r11 = createRegisterGlobal(module, "R11");
+  llvm::GlobalVariable *zmm0 = createRegisterGlobal(module, "ZMM0");
+  llvm::GlobalVariable *zmm1 = createRegisterGlobal(module, "ZMM1");
+  llvm::GlobalVariable *zmm2 = createRegisterGlobal(module, "ZMM2");
+  llvm::GlobalVariable *zmm3 = createRegisterGlobal(module, "ZMM3");
+  (void)createRegisterGlobal(module, "RDI");
+  attachAbi(module);
+
+  auto *type =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), false);
+  llvm::Function *callee = llvm::Function::Create(
+      type, llvm::GlobalValue::InternalLinkage, "xmm_vararg_callee", module);
+  llvm::BasicBlock *entry = llvm::BasicBlock::Create(context, "entry", callee);
+  llvm::BasicBlock *saveXmm =
+      llvm::BasicBlock::Create(context, "save_xmm", callee);
+  llvm::BasicBlock *merge = llvm::BasicBlock::Create(context, "merge", callee);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Type *i64 = builder.getInt64Ty();
+  auto *pointerType = llvm::PointerType::get(context, 0);
+  llvm::Function *alRead =
+      notdec::bin2llvm::getOrInsertNativeRegisterPartialRead(
+          module, pointerType, llvm::Type::getInt8Ty(context), 64, 8);
+  llvm::Value *al = builder.CreateCall(alRead, {rax, builder.getInt64(0)});
+  llvm::Value *noXmm =
+      builder.CreateICmpEQ(al, builder.getInt8(0));
+  builder.CreateCondBr(noXmm, merge, saveXmm);
+
+  builder.SetInsertPoint(saveXmm);
+  llvm::Value *sp = builder.CreateLoad(i64, rsp);
+  int xmmIndex = 0;
+  for (auto *zmm : {zmm0, zmm1, zmm2, zmm3}) {
+    int index = xmmIndex++;
+    llvm::Value *value = builder.CreateLoad(i64, zmm);
+    // 保存区按寄存器序号升序排列：xmm0 在最低地址（-56），逐个 +16。
+    llvm::Value *slot = builder.CreateAdd(
+        sp, builder.getInt64(-56 + 16 * static_cast<int64_t>(index)));
+    builder.CreateStore(value,
+                        builder.CreateIntToPtr(slot, pointerType));
+  }
+  builder.CreateBr(merge);
+
+  builder.SetInsertPoint(merge);
+  llvm::Value *mergeSp = builder.CreateLoad(i64, rsp);
+  llvm::Value *argSlot = builder.CreateAdd(mergeSp, builder.getInt64(8));
+  builder.CreateLoad(i64, builder.CreateIntToPtr(argSlot, pointerType));
+  builder.CreateRetVoid();
+
+  // 合法补位形态的调用点（buildCaller）：push %r10（补位候选）+ push $0。
+  llvm::Function *caller =
+      buildCaller(module, rsp, r10, r11, "xmm_vararg_callee");
+
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "xmm-vararg module verifies before the pass");
+
+  notdec::bin2llvm::NativeStackPadSlotOptions options;
+  options.Rewrite = true;
+  (void)notdec::bin2llvm::runNativeFramePointerFold(module);
+  auto summary = notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
+
+  check(summary.SkippedVariadicCallee >= 1,
+        "XMM-only vararg prologue callee detected as variadic");
+  check(summary.PadPushesRewritten == 0,
+        "pad push to suspected-internal-vararg callee kept");
+  check(countLoadsOf(*caller, r10) == 1,
+        "pad push register read kept for vararg-prologue callee");
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "xmm-vararg module verifies after the pass");
+}
+
 } // namespace
 
 int main() {
@@ -4391,6 +4655,10 @@ int main() {
   testFp80DeadAfterVarargHintZeroRaxKept();
   testFp80DoublePushCrossBlockDiamondElided();
   testFp80DoublePushCrossBlockSlotReadKept();
+  testCallsitePadBetweenVarargArgsKept();
+  testCallsitePadLiveReturnValueKept();
+  testCallsitePadSandwichedEntryValueKept();
+  testVarargPrologueCalleePadSkipped();
   if (Failures != 0) {
     std::cerr << Failures << " failure(s)\n";
     return 1;
