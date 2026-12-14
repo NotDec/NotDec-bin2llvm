@@ -4686,6 +4686,7 @@ enum class FramePartialCase {
   EscapedAtBound,
   EscapedNoLoad,
   EscapedSameBlockVarArg,
+  EscapedSameBlockInternalVarArg,
   DynamicEscape,
   DynamicLoad,
   ReversedSubEscape,
@@ -4733,13 +4734,29 @@ bool runFramePartialDemandCase(FramePartialCase mode,
       llvm::FunctionType::get(llvm::Type::getVoidTy(context), {i64}, true),
       llvm::GlobalValue::ExternalLinkage, "frame_vararg_sink", module);
   (void)varargSink;
+  // 内部变参 callee 的 Demand 输入形态：带 !notdec.vararg 元数据、但函数
+  // 类型尚未重建为变参（与 Phase 1 输出一致）。
+  llvm::Function *internalVarArgCallee = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {i64}, false),
+      llvm::GlobalValue::InternalLinkage, "frame_internal_vararg_callee",
+      module);
+  internalVarArgCallee->setMetadata(
+      "notdec.vararg",
+      llvm::MDNode::get(context,
+                        {llvm::MDString::get(context, "fixed_gp=6")}));
+  {
+    llvm::IRBuilder<> calleeBuilder(
+        llvm::BasicBlock::Create(context, "entry", internalVarArgCallee));
+    calleeBuilder.CreateRetVoid();
+  }
 
   bool needsDynArg =
       mode == FramePartialCase::DynamicEscape ||
       mode == FramePartialCase::DynamicLoad;
   bool hasLoad = mode != FramePartialCase::EscapedNoLoad;
   bool varargAfterStore = mode == FramePartialCase::EscapedNoLoad ||
-                          mode == FramePartialCase::EscapedSameBlockVarArg;
+                          mode == FramePartialCase::EscapedSameBlockVarArg ||
+                          mode == FramePartialCase::EscapedSameBlockInternalVarArg;
   llvm::Type *functionReturn = llvm::Type::getVoidTy(context);
   llvm::FunctionType *functionType =
       needsDynArg
@@ -4788,8 +4805,11 @@ bool runFramePartialDemandCase(FramePartialCase mode,
       "frame.spill_slot");
   builder.CreateStore(spillVal, spillSlot);
   if (varargAfterStore) {
-    builder.CreateCall(varargSink,
-                       {llvm::ConstantInt::get(i64, 0)});
+    builder.CreateCall(
+        mode == FramePartialCase::EscapedSameBlockInternalVarArg
+            ? internalVarArgCallee
+            : varargSink,
+        {llvm::ConstantInt::get(i64, 0)});
   } else {
     builder.CreateCall(knownCall);
   }
@@ -4877,6 +4897,91 @@ bool testEscapedFrameSafeLowBeforeSameBlockVarArgCallKeepsDemand() {
       "demand-frame-partial-vararg", "frame_partial_vararg", "RDX",
       /*spillOffset=*/16, /*escapeOffset=*/112, 0xffffffffULL,
       "safe-low store before same-block vararg call lost its demand");
+}
+
+// 负例 3b：同块紧邻内部变参调用（仅 !notdec.vararg 元数据、类型未重建）
+// 时安全低区同样不得把 store 当死 store 跳过；否则溢出实参的生产者
+// （如 proper_name_lite 的 RAX 返回）会被误裁为 void。
+bool testEscapedFrameSafeLowBeforeInternalVarArgCallKeepsDemand() {
+  return runFramePartialDemandCase(
+      FramePartialCase::EscapedSameBlockInternalVarArg,
+      "demand-frame-partial-internal-vararg", "frame_partial_internal_vararg",
+      "RDX", /*spillOffset=*/16, /*escapeOffset=*/112, 0xffffffffULL,
+      "safe-low store before same-block internal vararg call lost its "
+      "demand");
+}
+
+// 正例：未逃逸帧上写到内部变参溢出传出槽（overflow_arg_area）的 store
+// 没有任何 frame load；必须经调用点溢出槽探测进入使用闭包，生产该值的
+// 入口值（proper_name_lite 返回经 caller 搬运的形态）保留全宽需求。
+bool testInternalVarArgOverflowStackStoreDemandsProducer() {
+  llvm::LLVMContext context;
+  llvm::Module module("demand-internal-vararg-overflow-stack", context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAbi(module);
+  llvm::Type *i32 = llvm::Type::getInt32Ty(context);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::GlobalVariable *rdx = createRegisterGlobal(module, "RDX");
+  (void)createRegisterGlobal(module, "RSP");
+  llvm::FunctionCallee keep = module.getOrInsertFunction(
+      "notdec.register.native_frame.keep",
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context),
+                              {llvm::PointerType::get(context, 0)}, false));
+  llvm::Function *callee = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {i64}, false),
+      llvm::GlobalValue::InternalLinkage, "overflow_stack_callee", module);
+  callee->setMetadata(
+      "notdec.vararg",
+      llvm::MDNode::get(context,
+                        {llvm::MDString::get(context, "fixed_gp=6")}));
+  {
+    llvm::IRBuilder<> calleeBuilder(
+        llvm::BasicBlock::Create(context, "entry", callee));
+    calleeBuilder.CreateRetVoid();
+  }
+  llvm::Function *caller = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false),
+      llvm::GlobalValue::InternalLinkage, "overflow_stack_caller", module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", caller));
+    llvm::Value *entryRdx = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, rdx,
+        i64, 64, 0, nullptr, "RDX.entry");
+    llvm::AllocaInst *frame =
+        builder.CreateAlloca(llvm::ArrayType::get(builder.getInt8Ty(), 256),
+                             nullptr, "notdec_stack.native");
+    builder.CreateCall(keep, {frame});
+    // 第一个溢出传出槽：测试 ABI 无固定栈形参且 StackShift=0，槽在 frame+0。
+    llvm::Value *producer = builder.CreateTrunc(entryRdx, i32, "producer");
+    llvm::Value *overflowSlot = builder.CreateInBoundsGEP(
+        builder.getInt8Ty(), frame, {builder.getInt64(0)}, "frame.overflow_slot");
+    builder.CreateStore(producer, overflowSlot);
+    builder.CreateCall(callee, {llvm::ConstantInt::get(i64, 0)});
+    builder.CreateRetVoid();
+  }
+  overrideRegisterSummaryMasks(*caller, "RDX", llvm::APInt::getAllOnes(64),
+                               llvm::APInt(64, 0), llvm::APInt(64, 0));
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+  const auto *facts = functionFacts(summary, "overflow_stack_caller");
+  bool ok = expect(facts != nullptr, "overflow stack caller facts missing");
+  if (facts != nullptr) {
+    const auto *rdxFacts = registerFacts(*facts, "RDX");
+    ok &= expect(rdxFacts != nullptr && maskEquals(rdxFacts->EntryDemanded, 64,
+                                                  0xffffffffULL),
+                 "internal vararg overflow stack store did not demand its "
+                 "producer");
+    ok &= expect(rdxFacts != nullptr && maskEquals(rdxFacts->EntryObserved, 64,
+                                                  0xffffffffULL),
+                 "internal vararg overflow stack store was not observed");
+  }
+  return ok && verifyOk(module,
+                        "module failed verifier after internal vararg "
+                        "overflow stack store");
 }
 
 // 负例 4：动态偏移逃逸或动态偏移 load 禁用安全低区。
@@ -5422,6 +5527,8 @@ int main() {
   ok &= testEscapedFrameAtOrAboveEscapeBoundKeepsFullDemand();
   ok &= testEscapedFrameSafeLowWithoutLoadKeepsOutgoingStackArgDemand();
   ok &= testEscapedFrameSafeLowBeforeSameBlockVarArgCallKeepsDemand();
+  ok &= testEscapedFrameSafeLowBeforeInternalVarArgCallKeepsDemand();
+  ok &= testInternalVarArgOverflowStackStoreDemandsProducer();
   ok &= testEscapedFrameDynamicOffsetEscapeDisablesSafeLowBound();
   ok &= testEscapedFrameArithmeticDerivedEscapeDegradesOrigin();
   ok &= testPtrToIntMutuallyExclusiveBranchDoesNotEscapeR14Save();

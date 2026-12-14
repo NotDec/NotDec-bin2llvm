@@ -508,6 +508,50 @@ std::vector<I32Store> collectConstantI32Stores(llvm::Function &function) {
   return stores;
 }
 
+// Clang 22 -O2 的 SysV va_start 会把 gp_offset/fp_offset 两个 i32 字段合并成
+// 一条 8 字节常量 store（movabs $0x3000000010, %rax; mov %rax, (%rsp) 形态，
+// 即后端对相邻字段 store 的合并）：低 32 位是 gp_offset=8k，高 32 位是
+// fp_offset=48。只认这种精确打包形态，与分离的 i32 对等价；其余 i64 常量
+// store 不猜。
+struct PackedGpFpStore {
+  llvm::AllocaInst *Frame = nullptr;
+  uint64_t Offset = 0;
+  uint64_t GpValue = 0;
+  llvm::Instruction *Store = nullptr;
+};
+
+std::vector<PackedGpFpStore>
+collectPackedGpFpStores(llvm::Function &function) {
+  std::vector<PackedGpFpStore> stores;
+  for (llvm::Instruction &inst : llvm::instructions(function)) {
+    auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst);
+    if (store == nullptr || store->isVolatile() || store->isAtomic() ||
+        !store->getValueOperand()->getType()->isIntegerTy(64)) {
+      continue;
+    }
+    auto *constant =
+        llvm::dyn_cast<llvm::ConstantInt>(store->getValueOperand());
+    if (constant == nullptr) {
+      continue;
+    }
+    const uint64_t raw = constant->getZExtValue();
+    const uint64_t gpValue = raw & 0xffffffffULL;
+    const uint64_t fpValue = raw >> 32;
+    if (fpValue != FpOffsetBase || gpValue % 8 != 0 ||
+        gpValue > GpSaveAreaSize) {
+      continue;
+    }
+    std::optional<std::pair<llvm::AllocaInst *, uint64_t>> slot =
+        frameSlot(store->getPointerOperand());
+    if (!slot) {
+      continue;
+    }
+    stores.push_back(
+        PackedGpFpStore{slot->first, slot->second, gpValue, store});
+  }
+  return stores;
+}
+
 bool isPeeledGpSaveLoadType(llvm::Type *type) {
   if (type->isPointerTy()) {
     return true;
@@ -678,6 +722,7 @@ std::optional<bool> tryMatchPeeledGpVaArgs(FunctionPlan &plan) {
 std::optional<FunctionPlan>
 validateSaveAreaCandidate(llvm::Function &function,
                           const std::vector<I32Store> &allI32Stores,
+                          const std::vector<PackedGpFpStore> &packedStores,
                           llvm::AllocaInst *frame, uint64_t saveAreaOffset,
                           const std::vector<SaveStore> &gpSaves) {
   FunctionPlan plan;
@@ -754,6 +799,51 @@ validateSaveAreaCandidate(llvm::Function &function,
       if (!knownStore) {
         window->GpStores.push_back(gp.Store);
       }
+    }
+  }
+  // 打包 i64 形态（Clang 22 movabs 合并 store）：一条 store 同时给出
+  // gp_offset 与 fp_offset=48，窗口语义与上面的 i32 对完全一致。同槽同块
+  // 混用两种形态说明不是编译器生成的单一 va_start 序列，保守放弃整个候选；
+  // fixed_gp 与已有窗口冲突时同样放弃（与 i32 对的冲突判据一致）。
+  for (const PackedGpFpStore &packed : packedStores) {
+    if (packed.Frame != plan.Frame || packed.Store->getParent() == nullptr) {
+      continue;
+    }
+    const uint64_t candidate = packed.GpValue / 8;
+    if (fixedGp.has_value() && *fixedGp != candidate) {
+      return std::nullopt;
+    }
+    fixedGp = candidate;
+    VaListWindow *window = nullptr;
+    for (VaListWindow &existing : vaListWindows) {
+      if (existing.Block == packed.Store->getParent() &&
+          existing.GpOffset == packed.Offset) {
+        window = &existing;
+        break;
+      }
+    }
+    if (window == nullptr) {
+      vaListWindows.push_back(
+          VaListWindow{packed.Store->getParent(), packed.Offset, {}, {}});
+      window = &vaListWindows.back();
+    } else {
+      for (llvm::Instruction *existingStore : window->GpStores) {
+        auto *existingI32 = llvm::dyn_cast<llvm::StoreInst>(existingStore);
+        if (existingI32 != nullptr &&
+            existingI32->getValueOperand()->getType()->isIntegerTy(32)) {
+          return std::nullopt;
+        }
+      }
+    }
+    bool knownStore = false;
+    for (llvm::Instruction *existingStore : window->GpStores) {
+      if (existingStore == packed.Store) {
+        knownStore = true;
+        break;
+      }
+    }
+    if (!knownStore) {
+      window->GpStores.push_back(packed.Store);
     }
   }
   // 主路径（fp_offset=48 + XMM 保存区 + AL 守卫）没有任何窗口时，才尝试
@@ -1060,6 +1150,8 @@ bool isBetterVarArgPlan(const FunctionPlan &candidate, const FunctionPlan &best)
 
 std::optional<FunctionPlan> analyzeFunction(llvm::Function &function) {
   const std::vector<I32Store> i32Stores = collectConstantI32Stores(function);
+  const std::vector<PackedGpFpStore> packedStores =
+      collectPackedGpFpStores(function);
 
   std::map<std::pair<llvm::AllocaInst *, uint64_t>, SaveAreaGroup> candidates;
   for (SaveAreaGroup &group : collectGpSaveGroups(function)) {
@@ -1082,7 +1174,8 @@ std::optional<FunctionPlan> analyzeFunction(llvm::Function &function) {
   std::optional<FunctionPlan> best;
   for (auto &[key, group] : candidates) {
     std::optional<FunctionPlan> plan = validateSaveAreaCandidate(
-        function, i32Stores, group.Frame, group.Base, group.Saves);
+        function, i32Stores, packedStores, group.Frame, group.Base,
+        group.Saves);
     if (!plan.has_value()) {
       continue;
     }

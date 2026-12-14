@@ -1492,7 +1492,12 @@ private:
         continue;
       }
       llvm::Function *callee = call->getCalledFunction();
-      if (callee == nullptr || callee->isVarArg()) {
+      // 内部变参 callee 在接口重建前只能靠 !notdec.vararg 元数据识别：
+      // 只查类型 isVarArg 会漏掉已识别但尚未重类型化的内部变参，于是它
+      // 溢出栈槽（overflow_arg_area）上的 store 被当成安全低区死 store，
+      // 生产该值的调用（如 proper_name_lite 的返回）被误裁为 void。
+      if (callee == nullptr || callee->isVarArg() ||
+          isNativeVarArgFunction(*callee)) {
         return false;
       }
       if (callee->isDeclaration()) {
@@ -2236,6 +2241,97 @@ private:
     }
   }
 
+  // 内部变参 callee 的第一个溢出栈槽紧跟最后一个固定栈槽（SysV 按 8 字节
+  // 对齐）；没有固定栈槽时从 Abi.StackShift 起。溢出槽不在固定栈形参枚举
+  // 里，appendInternalStackParams 只收集 callee 直接读的入口栈槽。
+  uint64_t firstVarArgOverflowStackOffset(llvm::CallBase &call) {
+    uint64_t end = Abi.StackShift;
+    for (const NativeSignatureSlot &slot : outgoingStackSlots(call)) {
+      const uint64_t slotEnd = slot.StackOffset + slot.StackSize;
+      if (slotEnd > end) {
+        end = slotEnd;
+      }
+    }
+    return (end + 7) / 8 * 8;
+  }
+
+  bool isInternalVarArgCallee(llvm::Function *callee) {
+    return callee != nullptr && !callee->isDeclaration() &&
+           (callee->isVarArg() || isNativeVarArgFunction(*callee));
+  }
+
+  // 以 8 字节为步长逐槽探测内部变参调用点的溢出传出区：调用点真正写过
+  // 的槽才把到达 store 的 value 入队，第一跳空槽即停（传出区连续），
+  // 最多探测 64 个槽。已证保留的 callee-saved 序言保存不算溢出实参。
+  void initializeInternalVarArgOverflowArguments(llvm::CallBase &call) {
+    if (!isInternalVarArgCallee(call.getCalledFunction())) {
+      return;
+    }
+    llvm::Function *function = call.getFunction();
+    if (function == nullptr || !isAnalyzableCall(call)) {
+      return;
+    }
+    constexpr unsigned MaxOverflowProbes = 64;
+    constexpr uint64_t OverflowSlotSize = 8;
+    const uint64_t firstOffset = firstVarArgOverflowStackOffset(call);
+    if (auto ownerIt = CallsiteSpByOwner.find(&call);
+        ownerIt != CallsiteSpByOwner.end()) {
+      std::optional<std::pair<llvm::Value *, uint64_t>> spInfo =
+          parseNativeCallsiteSp(*ownerIt->second);
+      if (!spInfo || spInfo->first == nullptr) {
+        return;
+      }
+      for (unsigned probe = 0; probe < MaxOverflowProbes; ++probe) {
+        const uint64_t stackOffset = firstOffset + probe * OverflowSlotSize;
+        const int64_t delta = static_cast<int64_t>(stackOffset) -
+                              static_cast<int64_t>(Abi.StackShift);
+        llvm::SmallVector<llvm::StoreInst *, 8> reachingStores;
+        collectDynamicStackStoresBefore(call, spInfo->first, delta,
+                                        OverflowSlotSize, reachingStores);
+        if (reachingStores.empty()) {
+          break;
+        }
+        for (llvm::StoreInst *store : reachingStores) {
+          enqueue(store->getValueOperand(),
+                  fullMaskFor(store->getValueOperand()));
+        }
+      }
+      return;
+    }
+    auto framesIt = FrameBases.find(function);
+    if (framesIt == FrameBases.end()) {
+      return;
+    }
+    for (unsigned probe = 0; probe < MaxOverflowProbes; ++probe) {
+      NativeSignatureSlot overflowSlot;
+      overflowSlot.Kind = NativeSignatureSlotKind::IntegerStack;
+      overflowSlot.StackOffset = firstOffset + probe * OverflowSlotSize;
+      overflowSlot.StackSize = static_cast<uint32_t>(OverflowSlotSize);
+      std::optional<int64_t> frameOffset =
+          callerFrameOffsetForStackSlot(call, overflowSlot);
+      if (!frameOffset) {
+        break;
+      }
+      bool found = false;
+      for (llvm::AllocaInst *base : framesIt->second) {
+        llvm::SmallVector<llvm::StoreInst *, 8> reachingStores;
+        collectReachingFrameStores(call, base, *frameOffset, OverflowSlotSize,
+                                   reachingStores);
+        for (llvm::StoreInst *store : reachingStores) {
+          if (isProvenCalleeSavedFrameStore(*store)) {
+            continue;
+          }
+          enqueue(store->getValueOperand(),
+                  fullMaskFor(store->getValueOperand()));
+          found = true;
+        }
+      }
+      if (!found) {
+        break;
+      }
+    }
+  }
+
   // 调用点的传出栈实参槽是 store 的另一类观察者：槽位在 callee 入口坐标
   // [StackOffset, StackOffset+Size) 上。按调用点的当前 SP 映射回 caller 的
   // native frame，再把最近到达 store 的 value 纳入使用闭包。
@@ -2277,6 +2373,7 @@ private:
                   fullMaskFor(store->getValueOperand()));
         }
       }
+      initializeInternalVarArgOverflowArguments(call);
       return;
     }
     auto framesIt = FrameBases.find(function);
@@ -2315,6 +2412,7 @@ private:
         }
       }
     }
+    initializeInternalVarArgOverflowArguments(call);
   }
 
   void countInstructions(uint64_t &instructions, uint64_t &metadata) {

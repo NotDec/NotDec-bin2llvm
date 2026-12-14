@@ -1239,6 +1239,172 @@ bool testVarArgPrologueWithNoGpSavesIsRewritten() {
                 "hand-written va_list fields survived the rewrite");
 }
 
+// Clang 22 -O2 把 gp_offset/fp_offset 合并成一条 i64 常量 store
+// （movabs $0x3000000010 形态）：低 32 位 gp_offset，高 32 位 fp_offset=48。
+llvm::Value *emitPackedVaListInit(llvm::IRBuilder<> &builder,
+                                  llvm::AllocaInst *frame,
+                                  uint64_t vaListOffset,
+                                  uint64_t gpOffsetValue,
+                                  uint64_t saveAreaOffset,
+                                  uint64_t fpOffsetValue = 48) {
+  llvm::LLVMContext &context = builder.getContext();
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::Value *vaList = emitFramePointer(builder, frame, vaListOffset);
+  builder.CreateStore(
+      builder.CreatePtrToInt(
+          emitFramePointer(builder, frame, saveAreaOffset), i64Type),
+      emitFramePointer(builder, frame, vaListOffset + 16));
+  builder.CreateStore(
+      builder.CreatePtrToInt(
+          emitFramePointer(builder, frame, saveAreaOffset + 176), i64Type),
+      emitFramePointer(builder, frame, vaListOffset + 8));
+  builder.CreateStore(
+      llvm::ConstantInt::get(i64Type,
+                             (fpOffsetValue << 32) | gpOffsetValue),
+      vaList);
+  return vaList;
+}
+
+// 类型 A（O2/chcon rpl_fcntl 形态）：2 个固定 GP 参数，保存 RDX..R9 到
+// base+16..，test %al 后保存 ZMM0/ZMM1，join 块里用打包 i64 store 初始化
+// va_list（gp_offset=16, fp_offset=48）。
+bool testVarArgProloguePackedGpFpWithGpAndXmmSavesIsRewritten() {
+  llvm::LLVMContext context;
+  llvm::Module module("vararg-rewrite-packed-gp-xmm", context);
+  llvm::IRBuilder<> builder(context);
+  VarArgTestFixture fixture =
+      buildVarArgTestFixture(module, "vararg_packed_gp_xmm", builder);
+  llvm::GlobalVariable *rdx = createRegisterGlobal(module, "RDX");
+  llvm::GlobalVariable *rcx = createRegisterGlobal(module, "RCX");
+  builder.CreateStore(loadRegister(builder, rdx, "RDX", "saved_rdx"),
+                      emitFramePointer(builder, fixture.Frame, 224));
+  builder.CreateStore(loadRegister(builder, rcx, "RCX", "saved_rcx"),
+                      emitFramePointer(builder, fixture.Frame, 232));
+  emitVarArgAlTestAndXmmSave(builder, module, fixture.Frame, fixture.Rax,
+                             fixture.Zmm0, fixture.Zmm1, "done");
+  llvm::Value *vaList =
+      emitPackedVaListInit(builder, fixture.Frame, 0, 16, 208);
+  builder.CreateCall(fixture.UseVaList, {vaList});
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeVarArgRewriteSummary summary =
+      notdec::bin2llvm::runNativeVarArgRewrite(module);
+  std::optional<notdec::bin2llvm::NativeVarArgInfo> info =
+      notdec::bin2llvm::nativeVarArgInfo(*fixture.Function);
+  return expect(summary.FunctionsDetected == 1,
+                "packed gp/fp prologue with GP+XMM saves was not detected") &&
+         expect(summary.FunctionsRewritten == 1,
+                "packed gp/fp prologue with GP+XMM saves was not rewritten") &&
+         expect(info.has_value() && info->FixedGp == 2 &&
+                    info->SaveAreaOffset == 208,
+                "packed gp/fp case recovered a wrong fixed_gp/save_area") &&
+         expect(summary.VaStartCallsInserted == 1 &&
+                    countVaStartCalls(*fixture.Function) == 1,
+                "packed gp/fp case did not insert one llvm.va_start") &&
+         expect(summary.RegisterSavesRemoved == 6,
+                "packed gp/fp case did not remove GP+XMM saves") &&
+         expect(summary.VaListFieldStoresRemoved == 3,
+                "packed gp/fp case did not remove the packed field stores") &&
+         expect(countManualVaListConstantStores(*fixture.Function, 0) == 0,
+                "packed va_list fields survived the rewrite");
+}
+
+// 类型 B（O2/hostid parse_gnu_standard_options_only 形态）：6 个固定 GP
+// 参数、无 GP 保存，仅 AL 守卫的 XMM 保存区，打包 i64 = gp_offset=48。
+bool testVarArgProloguePackedGpFpWithNoGpSavesIsRewritten() {
+  llvm::LLVMContext context;
+  llvm::Module module("vararg-rewrite-packed-no-gp", context);
+  llvm::IRBuilder<> builder(context);
+  VarArgTestFixture fixture = buildVarArgTestFixture(
+      module, "vararg_packed_no_gp", builder, /*withGpSaves=*/false);
+  emitVarArgAlTestAndXmmSave(builder, module, fixture.Frame, fixture.Rax,
+                             fixture.Zmm0, fixture.Zmm1, "done");
+  llvm::Value *vaList =
+      emitPackedVaListInit(builder, fixture.Frame, 0, 48, 208);
+  builder.CreateCall(fixture.UseVaList, {vaList});
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeVarArgRewriteSummary summary =
+      notdec::bin2llvm::runNativeVarArgRewrite(module);
+  std::optional<notdec::bin2llvm::NativeVarArgInfo> info =
+      notdec::bin2llvm::nativeVarArgInfo(*fixture.Function);
+  return expect(summary.FunctionsDetected == 1,
+                "packed gp/fp prologue with no GP saves was not detected") &&
+         expect(summary.FunctionsRewritten == 1,
+                "packed gp/fp prologue with no GP saves was not rewritten") &&
+         expect(info.has_value() && info->FixedGp == 6 &&
+                    info->SaveAreaOffset == 208,
+                "packed no-GP case did not recover fixed_gp=6") &&
+         expect(summary.VaStartCallsInserted == 1 &&
+                    countVaStartCalls(*fixture.Function) == 1,
+                "packed no-GP case did not insert one llvm.va_start") &&
+         expect(summary.RegisterSavesRemoved == 2,
+                "packed no-GP case did not remove the XMM saves") &&
+         expect(countManualVaListConstantStores(*fixture.Function, 0) == 0,
+                "packed no-GP va_list fields survived the rewrite");
+}
+
+// 反例：打包 i64 高 32 位不是 fp_offset=48 时不是 SysV va_start 形态，
+// 必须整体放弃（不能只看低 32 位的 gp_offset）。
+bool testVarArgProloguePackedGpFpWithWrongFpOffsetIsRejected() {
+  llvm::LLVMContext context;
+  llvm::Module module("vararg-rewrite-packed-bad-fp", context);
+  llvm::IRBuilder<> builder(context);
+  VarArgTestFixture fixture =
+      buildVarArgTestFixture(module, "vararg_packed_bad_fp", builder);
+  emitVarArgAlTestAndXmmSave(builder, module, fixture.Frame, fixture.Rax,
+                             fixture.Zmm0, fixture.Zmm1, "done");
+  llvm::Value *vaList = emitPackedVaListInit(
+      builder, fixture.Frame, 0, 16, 208, /*fpOffsetValue=*/40);
+  builder.CreateCall(fixture.UseVaList, {vaList});
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeVarArgRewriteSummary summary =
+      notdec::bin2llvm::runNativeVarArgRewrite(module);
+  return expect(summary.FunctionsDetected == 0,
+                "packed store with wrong fp_offset was detected") &&
+         expect(summary.FunctionsRewritten == 0,
+                "packed store with wrong fp_offset was rewritten") &&
+         expect(countVaStartCalls(*fixture.Function) == 0,
+                "packed store with wrong fp_offset inserted llvm.va_start") &&
+         expect(!notdec::bin2llvm::isNativeVarArgFunction(*fixture.Function),
+                "packed store with wrong fp_offset attached metadata") &&
+         expect(countManualVaListConstantStores(*fixture.Function, 0) == 1,
+                "packed store with wrong fp_offset was partially rewritten");
+}
+
+// 反例：同一 va_list 槽同块混用打包 i64 与分离 i32 对两种 gp_offset 写法，
+// 不是单一 va_start 序列，必须整体放弃。
+bool testVarArgPrologueMixedPackedAndI32InitIsRejected() {
+  llvm::LLVMContext context;
+  llvm::Module module("vararg-rewrite-packed-mixed", context);
+  llvm::IRBuilder<> builder(context);
+  VarArgTestFixture fixture =
+      buildVarArgTestFixture(module, "vararg_packed_mixed", builder);
+  emitVarArgAlTestAndXmmSave(builder, module, fixture.Frame, fixture.Rax,
+                             fixture.Zmm0, fixture.Zmm1, "done");
+  llvm::Value *vaList =
+      emitPackedVaListInit(builder, fixture.Frame, 0, 16, 208);
+  auto *i32Type = llvm::Type::getInt32Ty(context);
+  builder.CreateStore(llvm::ConstantInt::get(i32Type, 16),
+                      emitFramePointer(builder, fixture.Frame, 0));
+  builder.CreateStore(llvm::ConstantInt::get(i32Type, 48),
+                      emitFramePointer(builder, fixture.Frame, 4));
+  builder.CreateCall(fixture.UseVaList, {vaList});
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeVarArgRewriteSummary summary =
+      notdec::bin2llvm::runNativeVarArgRewrite(module);
+  return expect(summary.FunctionsDetected == 0,
+                "mixed packed/i32 va_list init was detected") &&
+         expect(summary.FunctionsRewritten == 0,
+                "mixed packed/i32 va_list init was rewritten") &&
+         expect(countVaStartCalls(*fixture.Function) == 0,
+                "mixed packed/i32 va_list init inserted llvm.va_start") &&
+         expect(!notdec::bin2llvm::isNativeVarArgFunction(*fixture.Function),
+                "mixed packed/i32 va_list init attached metadata");
+}
+
 bool testVarArgPrologueWithSpillAndAlNoiseIsDetected() {
   llvm::LLVMContext context;
   llvm::Module module("vararg-rewrite-spill", context);
@@ -3930,6 +4096,10 @@ int main() {
   ok &= testVarArgPrologueWithPeeledGpVaArgsRewritesToVaArg();
   ok &= testVarArgPrologueWithUnmatchedSaveAreaLoadIsRejected();
   ok &= testVarArgPrologueWithNoGpSavesIsRewritten();
+  ok &= testVarArgProloguePackedGpFpWithGpAndXmmSavesIsRewritten();
+  ok &= testVarArgProloguePackedGpFpWithNoGpSavesIsRewritten();
+  ok &= testVarArgProloguePackedGpFpWithWrongFpOffsetIsRejected();
+  ok &= testVarArgPrologueMixedPackedAndI32InitIsRejected();
   ok &= testVarArgPrologueWithSpillAndAlNoiseIsDetected();
   ok &= testVarArgPrologueWithSingleGpSaveIsDetected();
   ok &= testIntegerOnlyVarArgPrologueBecomesVaStart();
