@@ -5,7 +5,9 @@ namespace notdec::bin2llvm {
 namespace {
 
 // Source label for functions created by splitting a GTIRB function at an
-// independent .eh_frame FDE boundary.  It is deliberately distinct from
+// independent .eh_frame FDE boundary, or confirmed as independent when
+// ddisasm already emitted the target as its own function (see
+// splitGtirbFunctionsAtEhFrameFdes).  It is deliberately distinct from
 // "gtirb-ddisasm": FlowFactNormalizer treats a gtirb-ddisasm function whose
 // entry carries only an eh-frame seed and only flow xrefs from one owner as a
 // ddisasm-split cold fragment and folds it back into that owner.  A function
@@ -109,6 +111,26 @@ bool recomputeRangeFromBlocks(NativeFunction &function) {
 // peeling would remove the entry block.  Returns the number of new functions
 // created.  Entries and intervals are processed in address order so the
 // result is deterministic.
+//
+// Real ddisasm output often does not merge the two functions at all: for
+// Os/cat it emits separate GTIRB functions at 0x499f (blocks only inside
+// [0x499f, 0x49ab)) and at 0x491e (blocks only inside [0x491e, 0x495f)), and
+// for O2/dir separate functions at 0xf780 and 0xf600.  The merged-function
+// peel above then never fires (the target start is not a block of the
+// wrapper, and it already is an independent NativeFunction), and
+// FlowFactNormalizer later folds the target gtirb-ddisasm function back into
+// the wrapper on the strength of the single gtirb flow xref.  To cover that
+// layout the second phase below confirms an already-independent target as a
+// tail-split function (blocks untouched) when it would otherwise be folded:
+// its entry is a distinct FDE start disjoint from the single flow owner's
+// own FDE, no call xref reaches it, and every gtirb flow xref to it starts
+// at a block-start of that owner whose block has no local successors (the
+// shape importCfgEdges leaves for an unconditional jmp to a non-local
+// target; a conditional branch to a cold fragment keeps its local
+// fallthrough successor and is not confirmed, so cold folding is kept).
+// Neither phase moves a block across functions except the merged peel, so
+// total block count is conserved; both phases process entries in address
+// order.  Returns merged creations plus independent confirmations.
 uint64_t splitGtirbFunctionsAtEhFrameFdes(NativeProgramState &state) {
   const std::vector<EhFrameFdeInterval> intervals =
       collectEhFrameFdeIntervals(state);
@@ -244,6 +266,138 @@ uint64_t splitGtirbFunctionsAtEhFrameFdes(NativeProgramState &state) {
       }
     }
   }
+
+  // Confirm already-independent GTIRB targets (see header comment).  This
+  // phase needs the flow xrefs importCfgEdges creates, so in the GTIRB
+  // import it runs on the second call after CFG edges are attached; before
+  // that there are no such xrefs and it is a no-op.
+  std::map<uint64_t, EhFrameFdeInterval> intervalByStart;
+  for (const EhFrameFdeInterval &interval : intervals) {
+    intervalByStart.emplace(interval.Start, interval);
+  }
+  std::vector<uint64_t> confirmEntries;
+  confirmEntries.reserve(state.functions().size());
+  for (const auto &[entry, function] : state.functions()) {
+    (void)function;
+    confirmEntries.push_back(entry);
+  }
+  for (uint64_t entry : confirmEntries) {
+    const NativeFunction *current = state.functionAt(entry);
+    if (current == nullptr || current->Source != "gtirb-ddisasm" ||
+        current->Blocks.empty() || isNativeRuntimeFunction(state, *current)) {
+      continue;
+    }
+    auto targetIntervalIterator = intervalByStart.find(entry);
+    if (targetIntervalIterator == intervalByStart.end()) {
+      continue;
+    }
+    const EhFrameFdeInterval targetInterval = targetIntervalIterator->second;
+    const NativeFunction originalTarget = *current;
+
+    bool hasEntryBlock = false;
+    for (const NativeBasicBlock &block : originalTarget.Blocks) {
+      hasEntryBlock |= block.Start == originalTarget.Entry;
+    }
+    if (!hasEntryBlock) {
+      continue;
+    }
+
+    // Mirror the foldable shape: no call xref may reach the target, and all
+    // flow xrefs must come from one owner, from that owner's block starts
+    // with no local successors.  Data/string xrefs do not block folding in
+    // the normalizer, so they do not block confirmation either.
+    std::set<uint64_t> ownerEntries;
+    bool hasFlowXref = false;
+    bool foldableShape = true;
+    for (const NativeXref *xref : state.xrefsTo(entry)) {
+      if (xref->Kind == NativeXrefKind::Call) {
+        foldableShape = false;
+        break;
+      }
+      if (xref->Kind != NativeXrefKind::Flow) {
+        continue;
+      }
+      hasFlowXref = true;
+      const NativeFunction *owner = state.functionContaining(xref->From);
+      if (owner == nullptr || owner->Entry == entry) {
+        foldableShape = false;
+        break;
+      }
+      ownerEntries.insert(owner->Entry);
+      bool sourceBlockIsTailBlock = false;
+      for (const NativeBasicBlock &block : owner->Blocks) {
+        sourceBlockIsTailBlock |=
+            block.Start == xref->From && block.Successors.empty();
+      }
+      if (!sourceBlockIsTailBlock) {
+        foldableShape = false;
+        break;
+      }
+    }
+    if (!foldableShape || !hasFlowXref || ownerEntries.size() != 1) {
+      continue;
+    }
+
+    const uint64_t ownerEntry = *ownerEntries.begin();
+    const NativeFunction *ownerCurrent = state.functionAt(ownerEntry);
+    if (ownerCurrent == nullptr ||
+        ownerCurrent->Source != "gtirb-ddisasm" ||
+        ownerCurrent->Blocks.empty()) {
+      continue;
+    }
+    const NativeFunction originalOwner = *ownerCurrent;
+
+    // Both entries must lie in their own distinct, disjoint FDE intervals.
+    const EhFrameFdeInterval *ownerInterval = nullptr;
+    for (const EhFrameFdeInterval &interval : intervals) {
+      if (ownerEntry >= interval.Start && ownerEntry < interval.End) {
+        ownerInterval = &interval;
+        break;
+      }
+    }
+    if (ownerInterval == nullptr ||
+        ownerInterval->Start == targetInterval.Start ||
+        (ownerInterval->Start < targetInterval.End &&
+         targetInterval.Start < ownerInterval->End) ||
+        (ownerEntry >= targetInterval.Start &&
+         ownerEntry < targetInterval.End) ||
+        (entry >= ownerInterval->Start && entry < ownerInterval->End)) {
+      continue;
+    }
+
+    // Neither function may already own blocks starting inside the other's
+    // FDE interval; that is the merged layout handled by the peel above.
+    bool ownerContainsTargetBlock = false;
+    for (const NativeBasicBlock &block : originalOwner.Blocks) {
+      ownerContainsTargetBlock |=
+          block.Start >= targetInterval.Start &&
+          block.Start < targetInterval.End;
+    }
+    bool targetContainsOwnerBlock = false;
+    for (const NativeBasicBlock &block : originalTarget.Blocks) {
+      targetContainsOwnerBlock |=
+          block.Start >= ownerInterval->Start &&
+          block.Start < ownerInterval->End;
+    }
+    if (ownerContainsTargetBlock || targetContainsOwnerBlock) {
+      continue;
+    }
+
+    NativeFunction confirmed = originalTarget;
+    confirmed.Source = kEhFrameTailSplitSource;
+    state.removeFunction(entry);
+    if (!state.addFunction(confirmed)) {
+      state.addFunction(originalTarget);
+      continue;
+    }
+    // Size the seed by the FDE interval so this does not fight the recorded
+    // eh-frame range (the GTIRB function range can extend past it with
+    // trailing padding blocks, as O2/dir 0xf600 does up to 0xf780).
+    state.addFunctionSeed(entry, targetInterval.End - targetInterval.Start,
+                          confirmed.Name, kEhFrameTailSplitSource,
+                          NativeFunctionConfidence::High);
+    ++created;
+  }
   return created;
 }
 
@@ -306,6 +460,12 @@ public:
       for (gtirb::Module &module : (*loaded)->modules()) {
         importCfgEdges(state, module, edgeCount);
       }
+      // Second split pass, now that importCfgEdges has created the flow
+      // xrefs: confirms targets ddisasm already emitted as independent
+      // functions (Os/cat 0x491e, O2/dir 0xf600) so the flow normalizer does
+      // not fold them back into their tail-jumping wrappers.  This creates
+      // no new functions, so only splitCount (not functionCount) grows.
+      splitCount += splitGtirbFunctionsAtEhFrameFdes(state);
       uint64_t fallbackCount = importSeedRanges(state, Options.RuntimeFilter);
       state.setControlFlowAuthority(NativeControlFlowAuthority::Gtirb);
       state.addNote("gtirb frontend imported from " + std::string(source) +

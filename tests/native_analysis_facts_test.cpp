@@ -1302,6 +1302,217 @@ bool testEhFrameTailSplitSkipsFdeStartInsideBlock(const char *argv0) {
   return ok;
 }
 
+// Real ddisasm layout for O2/dir (0xf780 -> jmp 0xf600) and Os/cat
+// (0x499f -> jmp 0x491e): ddisasm emits the wrapper and the tail-jump target
+// as separate GTIRB functions, each owning only blocks inside its own FDE
+// (plus trailing padding blocks past the FDE end).  After importCfgEdges the
+// state is: two gtirb-ddisasm functions, eh-frame seed ranges exactly the
+// FDE intervals, and a single gtirb-ddisasm-flow xref from the wrapper's
+// entry block (which has no local successors) to the target entry.  The
+// merged-function peel cannot fire here (target start is not a block of the
+// wrapper and already is a function), so the split must confirm the target
+// as a tail-split function without moving any block, and it must then
+// survive FlowFactNormalizer instead of being folded back into the wrapper.
+bool testEhFrameTailSplitConfirmsIndependentGtirbFdeFunction(const char *argv0) {
+  auto binary = parseSelfBinary(argv0);
+  if (!binary) {
+    return false;
+  }
+
+  notdec::bin2llvm::NativeProgramState state(*binary);
+  std::optional<uint64_t> base = firstExecutableAddress(state);
+  if (!base) {
+    std::cerr << "test binary has no executable range\n";
+    return false;
+  }
+
+  // Offsets relative to the executable LOAD segment start (which also
+  // contains .init/.plt before .text): keep the 0xf600->0xf780 spacing but
+  // land in .text, so the runtime-glue guard does not classify the target
+  // as a runtime function.
+  const uint64_t target = *base + 0x2000;
+  const uint64_t targetFdeEnd = target + 0x173;
+  const uint64_t owner = target + 0x180;
+  const uint64_t ownerFdeEnd = owner + 0x08;
+
+  // EhFrameAnalyzer (priority 50) runs before the GTIRB import (55).
+  addEhFrameFdeSeed(state, target, targetFdeEnd);
+  addEhFrameFdeSeed(state, owner, ownerFdeEnd);
+
+  std::vector<notdec::bin2llvm::NativeBasicBlock> targetBlocks;
+  targetBlocks.push_back({target, target + 0x18, {target + 0x18}});
+  targetBlocks.push_back({target + 0x18, targetFdeEnd, {}});
+  // Trailing padding block past the FDE end, up to the next FDE start,
+  // exactly as ddisasm assigns 0xf773..0xf780 to the 0xf600 function.
+  targetBlocks.push_back({targetFdeEnd, owner, {}});
+  if (!addGtirbMergedFunction(state, target, std::move(targetBlocks))) {
+    std::cerr << "failed to add independent gtirb target function\n";
+    return false;
+  }
+
+  std::vector<notdec::bin2llvm::NativeBasicBlock> ownerBlocks;
+  // Unconditional jmp to the non-local target: importCfgEdges leaves no
+  // local successor on this block and records a flow xref instead.
+  ownerBlocks.push_back({owner, ownerFdeEnd, {}});
+  ownerBlocks.push_back({ownerFdeEnd, owner + 0x10, {}});
+  if (!addGtirbMergedFunction(state, owner, std::move(ownerBlocks))) {
+    std::cerr << "failed to add gtirb wrapper function\n";
+    return false;
+  }
+
+  notdec::bin2llvm::NativeXref xref;
+  xref.From = owner;
+  xref.To = target;
+  xref.Kind = notdec::bin2llvm::NativeXrefKind::Flow;
+  xref.Source = "gtirb-ddisasm-flow";
+  state.addXref(std::move(xref));
+
+  notdec::bin2llvm::NativeAnalysisManager manager;
+  manager.addAnalyzer(notdec::bin2llvm::createEhFrameFdeTailSplitAnalyzer());
+  manager.run(state);
+
+  const notdec::bin2llvm::NativeFunction *split = state.functionAt(target);
+  const notdec::bin2llvm::NativeFunction *wrapper = state.functionAt(owner);
+  bool splitOk = split != nullptr && split->Entry == target &&
+                 split->RangeStart == target && split->RangeEnd == owner &&
+                 split->Blocks.size() == 3 &&
+                 split->Blocks[0].Start == target &&
+                 split->Blocks[1].Start == target + 0x18 &&
+                 split->Blocks[2].Start == targetFdeEnd &&
+                 split->Blocks[2].End == owner &&
+                 split->Source == "gtirb-ehframe-tail-split";
+  bool wrapperOk = wrapper != nullptr &&
+                   wrapper->Source == "gtirb-ddisasm" &&
+                   wrapper->Blocks.size() == 2 &&
+                   wrapper->Blocks[0].Start == owner &&
+                   wrapper->Blocks[1].Start == ownerFdeEnd;
+
+  auto splitSeed = state.functionSeeds().find(target);
+  bool seedOk = splitSeed != state.functionSeeds().end() &&
+                splitSeed->second.RangeStart == target &&
+                splitSeed->second.RangeEnd == targetFdeEnd &&
+                splitSeed->second.RangeSource == "eh-frame" &&
+                std::find(splitSeed->second.Sources.begin(),
+                          splitSeed->second.Sources.end(),
+                          "eh-frame") != splitSeed->second.Sources.end() &&
+                std::find(splitSeed->second.Sources.begin(),
+                          splitSeed->second.Sources.end(),
+                          "gtirb-ehframe-tail-split") !=
+                    splitSeed->second.Sources.end();
+
+  size_t totalBlocks = 0;
+  for (const auto &[candidateEntry, function] : state.functions()) {
+    (void)function;
+    totalBlocks += function.Blocks.size();
+  }
+
+  bool ok = true;
+  ok &= expectTrue(state.functions().size() == 2,
+                   "independent FDE functions were not both kept");
+  ok &= expectTrue(splitOk,
+                   "independent tail-jump target was not confirmed as split");
+  ok &= expectTrue(wrapperOk, "tail-jumping wrapper function changed");
+  ok &= expectTrue(seedOk, "confirmed target seed lost its eh-frame range");
+  ok &= expectTrue(totalBlocks == 5,
+                   "confirmation did not preserve all blocks");
+
+  // The confirmed target must survive FlowFactNormalizer: with source
+  // gtirb-ddisasm it would be folded back into the wrapper.
+  auto tailJump = makeInstruction(
+      owner, 0x05,
+      notdec::bin2llvm::NativeInstructionFlowKind::UnconditionalBranch);
+  tailJump.DirectFlowTargets.push_back(target);
+  state.addInstruction(std::move(tailJump));
+
+  notdec::bin2llvm::NativeAnalysisManager normalizer;
+  normalizer.addAnalyzer(notdec::bin2llvm::createFlowFactNormalizer());
+  normalizer.run(state);
+
+  ok &= expectTrue(state.functionAt(target) != nullptr,
+                   "confirmed target was folded back by the flow normalizer");
+  const notdec::bin2llvm::NativeFunction *targetAfter =
+      state.functionAt(target);
+  const notdec::bin2llvm::NativeFunction *wrapperAfter =
+      state.functionAt(owner);
+  ok &= expectTrue(targetAfter != nullptr && targetAfter->Blocks.size() == 3,
+                   "confirmed target changed after flow normalization");
+  ok &= expectTrue(wrapperAfter != nullptr && wrapperAfter->Blocks.size() == 2,
+                   "wrapper changed after flow normalization");
+  return ok;
+}
+
+// Guard counterpart: a separate-FDE GTIRB target reached by a conditional
+// branch (its source block keeps the local fallthrough successor) is a cold
+// fragment, not a tail-jump target.  It must not be confirmed as a split,
+// and FlowFactNormalizer must still fold it into its owner.
+bool testEhFrameTailSplitDoesNotConfirmConditionalColdTarget(const char *argv0) {
+  auto binary = parseSelfBinary(argv0);
+  if (!binary) {
+    return false;
+  }
+
+  notdec::bin2llvm::NativeProgramState state(*binary);
+  std::optional<uint64_t> base = firstExecutableAddress(state);
+  if (!base) {
+    std::cerr << "test binary has no executable range\n";
+    return false;
+  }
+
+  const uint64_t target = *base + 0x2000;
+  const uint64_t targetFdeEnd = target + 0x50;
+  const uint64_t owner = target + 0x180;
+  const uint64_t ownerFdeEnd = owner + 0x08;
+
+  addEhFrameFdeSeed(state, target, targetFdeEnd);
+  addEhFrameFdeSeed(state, owner, ownerFdeEnd);
+
+  std::vector<notdec::bin2llvm::NativeBasicBlock> targetBlocks;
+  targetBlocks.push_back({target, targetFdeEnd, {}});
+  if (!addGtirbMergedFunction(state, target, std::move(targetBlocks))) {
+    std::cerr << "failed to add gtirb cold target function\n";
+    return false;
+  }
+
+  std::vector<notdec::bin2llvm::NativeBasicBlock> ownerBlocks;
+  // Conditional branch block: local fallthrough successor present, cold
+  // target recorded only as a flow xref (importCfgEdges shape).
+  ownerBlocks.push_back({owner, owner + 0x04, {owner + 0x04}});
+  ownerBlocks.push_back({owner + 0x04, ownerFdeEnd, {}});
+  if (!addGtirbMergedFunction(state, owner, std::move(ownerBlocks))) {
+    std::cerr << "failed to add gtirb cold owner function\n";
+    return false;
+  }
+
+  notdec::bin2llvm::NativeXref xref;
+  xref.From = owner;
+  xref.To = target;
+  xref.Kind = notdec::bin2llvm::NativeXrefKind::Flow;
+  xref.Source = "gtirb-ddisasm-flow";
+  state.addXref(std::move(xref));
+
+  notdec::bin2llvm::NativeAnalysisManager manager;
+  manager.addAnalyzer(notdec::bin2llvm::createEhFrameFdeTailSplitAnalyzer());
+  manager.run(state);
+
+  bool ok = true;
+  const notdec::bin2llvm::NativeFunction *cold = state.functionAt(target);
+  ok &= expectTrue(cold != nullptr && cold->Source == "gtirb-ddisasm",
+                   "conditional cold target was confirmed as a tail split");
+  ok &= expectTrue(state.functions().size() == 2,
+                   "conditional cold split changed function count");
+
+  notdec::bin2llvm::NativeAnalysisManager normalizer;
+  normalizer.addAnalyzer(notdec::bin2llvm::createFlowFactNormalizer());
+  normalizer.run(state);
+
+  const notdec::bin2llvm::NativeFunction *folded = state.functionAt(owner);
+  ok &= expectTrue(state.functionAt(target) == nullptr,
+                   "conditional cold target was not folded by the normalizer");
+  ok &= expectTrue(folded != nullptr && folded->Blocks.size() == 3,
+                   "conditional cold blocks were not folded into the owner");
+  return ok;
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -1328,5 +1539,7 @@ int main(int argc, char **argv) {
   ok &= testEhFrameTailSplitSplitsMergedGtirbFunction(argv[0]);
   ok &= testEhFrameTailSplitKeepsSingleFdeFunctionWhole(argv[0]);
   ok &= testEhFrameTailSplitSkipsFdeStartInsideBlock(argv[0]);
+  ok &= testEhFrameTailSplitConfirmsIndependentGtirbFdeFunction(argv[0]);
+  ok &= testEhFrameTailSplitDoesNotConfirmConditionalColdTarget(argv[0]);
   return ok ? EXIT_SUCCESS : EXIT_FAILURE;
 }
