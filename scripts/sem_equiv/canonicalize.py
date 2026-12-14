@@ -625,6 +625,205 @@ def encode_llvm_string(data):
     return "".join(out)
 
 # ---------------------------------------------------------------------------
+# RELRO GOT external-function-pointer slots
+# ---------------------------------------------------------------------------
+
+R_X86_64_GLOB_DAT = 6
+
+
+def parse_relro_got_function_slots(elf_path):
+    """Map read-only RELRO ``.got`` slots to external function names.
+
+    A slot is returned only when *all* of the following hold, which is
+    what makes folding a load from it to ``@sym`` sound:
+
+    * a ``PT_GNU_RELRO`` segment covers the slot's virtual address
+      (after relocation the loader maps it read-only; the program
+      itself can never overwrite it);
+    * the slot lies in the ``.got`` section (not the lazy ``.got.plt``);
+    * exactly one ``R_X86_64_GLOB_DAT`` relocation targets it;
+    * the relocation's dynamic symbol is an *undefined* ``STT_FUNC``.
+
+    Data-object slots (``stdout``/``stderr``/``optind``/``optarg`` are
+    ``STT_OBJECT``) and any non-RELRO/writable slot are deliberately
+    excluded.  Only ELF64 little-endian inputs are considered.
+    """
+    result = {}
+    if not elf_path or not os.path.isfile(elf_path):
+        return result
+    try:
+        with open(elf_path, "rb") as fh:
+            elf = ELFFile(fh)
+            if getattr(elf, "little_endian", True) is False:
+                return result
+            if getattr(elf, "elfclass", 64) != 64:
+                return result
+            relro = [
+                (int(seg["p_vaddr"]), int(seg["p_vaddr"]) + int(seg["p_memsz"]))
+                for seg in elf.iter_segments()
+                if seg["p_type"] == "PT_GNU_RELRO"
+            ]
+            got = elf.get_section_by_name(".got")
+            dynsym = elf.get_section_by_name(".dynsym")
+            if not relro or got is None or dynsym is None:
+                return result
+            got_lo = int(got.header.sh_addr)
+            got_hi = got_lo + int(got.header.sh_size)
+            if got_hi <= got_lo:
+                return result
+
+            def _in_relro(addr):
+                return any(lo <= addr < hi for lo, hi in relro)
+
+            hits = collections.defaultdict(set)
+            for sec_name in (".rela.dyn", ".rela.plt"):
+                sec = elf.get_section_by_name(sec_name)
+                if sec is None or sec.header.sh_type not in ("SHT_RELA", "SHT_REL"):
+                    continue
+                try:
+                    rels = list(sec.iter_relocations())
+                except Exception:
+                    continue
+                for rel in rels:
+                    if int(rel["r_info_type"]) != R_X86_64_GLOB_DAT:
+                        continue
+                    addr = int(rel["r_offset"])
+                    if not (got_lo <= addr < got_hi) or not _in_relro(addr):
+                        continue
+                    try:
+                        sym = dynsym.get_symbol(int(rel["r_info_sym"]))
+                    except Exception:
+                        continue
+                    if sym is None:
+                        continue
+                    if sym["st_info"]["type"] != "STT_FUNC":
+                        continue
+                    # An external import only: a defined STT_FUNC here
+                    # would be a local symbol, not a GOT-resolved import.
+                    if sym["st_shndx"] != "SHN_UNDEF":
+                        continue
+                    name = (sym.name or "").split("@")[0]
+                    if name:
+                        hits[addr].add(name)
+            for addr, names in hits.items():
+                if len(names) == 1:
+                    result[addr] = next(iter(names))
+    except Exception:
+        return {}
+    return result
+
+
+def _module_function_decl(gt_text, name):
+    """Clean ``declare`` line for ``@name`` from the GT module, or None.
+
+    Serving as the soundness gate for RELRO folding: the symbol must be
+    a function declared/defined in the source module (never a data
+    object), and the same declaration is reused for the lifted module.
+    """
+    if not name or not gt_text:
+        return None
+    for line in gt_text.splitlines():
+        s = line.strip()
+        if not s.startswith(("declare ", "define ")):
+            continue
+        sig = parse_sig_line(line)
+        if not sig or sig["name"] != name:
+            continue
+        h = cv2.parse_header(line)
+        if h is None:
+            continue
+        new_h = dict(h)
+        new_h["kind"] = "declare"
+        return cv2.format_header(new_h)
+    return None
+
+
+RELRO_GOT_LOAD_RE = re.compile(
+    r'^(\s*)(%(?:"[^"]+"|[A-Za-z0-9_.$-]+))\s*=\s*load\s+(i64|ptr)\s*,\s*ptr\s+'
+    r'inttoptr\s*\(\s*i64\s+(\d+)\s+to\s+ptr\s*\)\s*(?:,[^;]*)?$')
+
+
+def fold_relro_got_function_loads(li_text, gt_text, slots):
+    """Fold RELRO GOT function-pointer loads into ``@sym`` references.
+
+    ``slots`` maps a GOT slot virtual address (from
+    :func:`parse_relro_got_function_slots`) to an external function
+    name.  A load ``%v = load i64, ptr inttoptr (i64 A to ptr)`` for a
+    known slot ``A`` becomes ``%v = ptrtoint ptr @sym to i64`` (or a
+    ``ptr``-typed no-op GEP for the already pointer-lifted ``load ptr``
+    form).  The declaration is added from the GT module when missing.
+
+    No other load is touched: an unknown address, a writable/non-RELRO
+    slot (absent from ``slots``), or a symbol without a function
+    declaration in the GT module leaves the load unchanged.
+    """
+    stats = collections.Counter()
+    if not slots or not li_text:
+        return li_text, dict(stats)
+    out = []
+    used = []  # (addr, name, decl_line)
+    for line in li_text.splitlines():
+        m = RELRO_GOT_LOAD_RE.match(line)
+        if not m:
+            out.append(line)
+            continue
+        indent, res, load_ty, addr_text = m.groups()
+        addr = int(addr_text)
+        name = slots.get(addr)
+        decl = _module_function_decl(gt_text, name) if name else None
+        if not decl:
+            out.append(line)
+            continue
+        quoted = quote_name(name)
+        if load_ty == "i64":
+            out.append(f"{indent}{res} = ptrtoint ptr {quoted} to i64")
+        else:
+            out.append(f"{indent}{res} = getelementptr i8, ptr {quoted}, i64 0")
+        used.append((addr, name, decl))
+        stats["relro_got_fnptr_folded"] += 1
+    text = "\n".join(out)
+    if not used:
+        return text, dict(stats)
+
+    # Add the GT-compatible declaration unless the lifted module
+    # already mentions the symbol at all (a differently-typed
+    # declaration is legal in LLVM for opaque function pointers).
+    existing = set()
+    for line in text.splitlines():
+        s = line.strip()
+        if s.startswith(("declare ", "define ")):
+            sig = parse_sig_line(line)
+            if sig:
+                existing.add(sig["name"])
+        elif s.startswith("@"):
+            mm = re.match(r'@("?)([A-Za-z0-9_.$-]+)\1\s*=', s)
+            if mm:
+                existing.add(mm.group(2))
+    add = []
+    for _addr, name, decl in used:
+        if name in existing:
+            continue
+        existing.add(name)
+        add.append(decl)
+    if add:
+        lines = text.splitlines()
+        insert_at = None
+        for i, line in enumerate(lines):
+            if line.startswith("declare "):
+                insert_at = i + 1
+        if insert_at is None:
+            for i, line in enumerate(lines):
+                if line.startswith("define "):
+                    insert_at = i
+                    break
+        if insert_at is None:
+            insert_at = len(lines)
+        lines[insert_at:insert_at] = add + [""]
+        text = "\n".join(lines)
+        stats["relro_got_fnptr_decls_added"] += len(add)
+    return text, dict(stats)
+
+# ---------------------------------------------------------------------------
 # Case data (generalised: explicit file paths instead of a case directory)
 # ---------------------------------------------------------------------------
 
@@ -665,6 +864,17 @@ class CaseData:
         self.build_dir = self.manifest.get("build_dir", "") if self.manifest else ""
         self.elf = align_mod.parse_elf_debug(
             debug_elf_path, stripped_elf_path=stripped_elf_path)
+        # Read-only RELRO ``.got`` slots holding external function
+        # pointers (R_X86_64_GLOB_DAT + STT_FUNC): folded in the lifted
+        # module so GT's ``ptr @sym`` and the lifted GOT load agree.
+        self.relro_got_function_slots = {}
+        for candidate in (stripped_elf_path, debug_elf_path):
+            if not candidate or not os.path.isfile(candidate):
+                continue
+            self.relro_got_function_slots = \
+                parse_relro_got_function_slots(candidate)
+            if self.relro_got_function_slots:
+                break
         # Section contents come from the stripped ELF (bin.debug from
         # objcopy --only-keep-debug has no section payloads).
         self.section_data = {}  # name -> (addr, bytes)
@@ -4657,11 +4867,16 @@ def _literal_fits_width(val, width, limit_bits):
 
 def _arg_is_narrowed_or_masked(val, typ, d, def_rhs):
     """True when a lifted ``iW`` argument is provably the low ``d``
-    bits of its source: a fitting constant, a ``zext`` from ``<= d``
-    bits (or ``sext`` from exactly ``d`` bits, whose low ``d`` bits
-    are the source), or an ``and`` with a constant fitting in ``d``
+    bits of its source: a fitting constant, a ``zext``/``sext`` (whose
+    low ``min(srcw, d)`` bits are the source's, so every demanded bit
+    is preserved), or an ``and`` with a constant fitting in ``d``
     bits.  Anything else (a plain full-width value, an unknown SSA,
     a complex expression) is not narrowed evidence.
+
+    The ``zext``/``sext`` source width is not required to equal ``d``:
+    a ``zext i8 -> i32`` argument truncated to ``i2`` still carries
+    the same two demanded bits, which is exactly what the small
+    ``d == 2`` projection on ``mbsnwidth`` needs.
     """
     W = int_bits(typ)
     if W is None:
@@ -4672,8 +4887,7 @@ def _arg_is_narrowed_or_masked(val, typ, d, def_rhs):
     # inline const-expr forms: zext/sext (iN %x to iW) / and (iW %x, C)
     m = re.fullmatch(r"(zext|sext)\s*\(\s*i(\d+)\s+.+?\s+to\s+i\d+\s*\)", val)
     if m:
-        srcw = int(m.group(2))
-        return srcw <= d if m.group(1) == "zext" else srcw == d
+        return True
     m = re.fullmatch(r"and\s*\(\s*i\d+\s+.+?,\s*(-?(?:0[xX][0-9a-fA-F]+|\d+))\s*\)", val)
     if m:
         return _literal_fits_width(m.group(1), W, d)
@@ -4684,8 +4898,7 @@ def _arg_is_narrowed_or_masked(val, typ, d, def_rhs):
         return False
     m = re.match(r"(zext|sext)(?:\s+nneg)?\s+i(\d+)\s+\S+\s+to\s+i(\d+)\s*$", rhs)
     if m and int(m.group(3)) == W:
-        srcw = int(m.group(2))
-        return srcw <= d if m.group(1) == "zext" else srcw == d
+        return True
     m = re.match(r"and\s+(?:nuw\s+|nsw\s+)*i(\d+)\s+(.+?),\s*(.+?)\s*$", rhs)
     if m and int(m.group(1)) == W:
         for operand in (m.group(2).strip(), m.group(3).strip()):
@@ -4714,18 +4927,20 @@ def apply_fix2_width(gt_text, li_text, pair_func, demanded_param_widths):
     both pair modules, is non-vararg, and whose GT definitions all
     prove (``demanded_param_widths``, see
     ``build_demanded_param_widths``) that integer parameter ``j``
-    (``iW``) demands only ``d < W`` bits with ``d`` in
-    ``{1, 8, 16, 32}``, and where every lifted (tgt) call-site
-    argument for ``j`` is provably narrowed/masked to ``<= d`` bits
+    (``iW``) demands only ``d < W`` bits (any ``1 <= d < W``, e.g.
+    the ``d == 2`` flags of ``mbsnwidth``), and where every lifted
+    (tgt) call-site argument for ``j`` is provably narrowed/masked
     (``_arg_is_narrowed_or_masked``): rewrite the declaration to
     ``i{d}`` in both modules and truncate the argument at every
     call site in both modules.  Soundness rests on the GT proof --
     the real callee cannot observe bits at/above ``d`` -- plus the
-    tgt-side narrowing evidence that the lifted argument's low
-    ``d`` bits are the value it intended to pass.  Any doubt (a
-    fitting failure on either side, a non-insertable argument, a
-    defined-in-gt callee, an external callee with no GT definition)
-    leaves that parameter untouched.
+    tgt-side narrowing evidence that the lifted argument carries the
+    same low ``d`` bits.  Any doubt (a fitting failure on either
+    side, a non-insertable argument, a defined-in-gt callee, an
+    external callee with no GT definition) leaves that parameter
+    untouched.  The ``i{d}`` truncation is deliberately exact: using
+    a wider ``i8``/``i16`` would keep differing high bits and Alive2
+    could not equate the (opaque) external call arguments.
     """
     stats = collections.Counter()
     if not demanded_param_widths:
@@ -4757,7 +4972,7 @@ def apply_fix2_width(gt_text, li_text, pair_func, demanded_param_widths):
         projected = []  # (idx, type, new_type)
         for j in sorted(widths_map):
             d = widths_map[j]
-            if d not in (1, 8, 16, 32) or j >= len(gh["params"]):
+            if not isinstance(d, int) or d < 1 or j >= len(gh["params"]):
                 continue
             gt_type = gh["params"][j][0]
             W = int_bits(gt_type)
@@ -7007,6 +7222,18 @@ def canonicalize_one_pair(case_data, matched, pair_dir, demanded_info=None,
     base_level, base_ctx, canon_text = chosen_base
     meta["canon_level"] = base_level
     meta["stats"]["base"] = base_ctx.stats
+    # Fold RELRO GOT external-function-pointer loads (e.g. the O0
+    # strcmp/rev_strcmp wrappers passing ``&strcmp`` to ``cmp_name``)
+    # into direct ``@sym`` references, matching GT's function pointer.
+    folded_text, fold_stats = fold_relro_got_function_loads(
+        canon_text, gt_text,
+        getattr(case_data, "relro_got_function_slots", {}) or {})
+    if fold_stats.get("relro_got_fnptr_folded"):
+        if verify_ir_text(folded_text, "canon_relro")[0]:
+            canon_text = folded_text
+        else:
+            fold_stats["relro_got_fnptr_reverted"] = 1
+    meta["stats"]["relro_got_fnptr"] = fold_stats
     _write_text(os.path.join(pair_dir, "lifted_canon.ll"), canon_text)
 
     # --- v2 stage: strip/mem2reg/rodata/relaxed-ret + wrapper inline ---

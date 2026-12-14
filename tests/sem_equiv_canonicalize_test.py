@@ -549,6 +549,17 @@ def test_decide_unified_ptr_to_void() -> None:
     assert canonicalize.decide_unified("i64", "void", 32, False)[2] is True
 
 
+def test_decide_unified_never_zeroes_demanded_void_return() -> None:
+    # ``print_type_indicator``-shaped: GT returns i1 (``bool``) but the
+    # lifted body drops the return value (``void``) while callers still
+    # observe one bit.  Relaxing to ``void``/0 here would fabricate an
+    # EQ; the GT type must be kept and the over-pruning flagged.
+    unified, relaxed, over = canonicalize.decide_unified("i1", "void", 1, False)
+    assert unified == "i1"
+    assert relaxed is None
+    assert over is True
+
+
 def test_apply_gt_wrapper_ptr_to_void() -> None:
     text = "define ptr @cache_stat_init(ptr %0) {\n  ret ptr %0\n}\n"
     sig = {"ret": "ptr", "param_types": ["ptr"], "cc": None, "vararg": False}
@@ -766,6 +777,55 @@ define void @bar(i32 %m, ptr %p) {
     assert g == _WIDTH_GT and l == _WIDTH_LI_ZEXT and not s
 
 
+def test_fix2_width_small_demanded_width_projection() -> None:
+    # ``gnu_mbswidth`` shape: GT ``mbsnwidth(ptr, i64, i32)`` only
+    # observes the low 2 flag bits (``flags & 3``), while the lifted
+    # caller passes a value extended from 8 bits.  Both calls must be
+    # narrowed to i2 so Alive2 can equate the opaque-callee arguments.
+    gt = """
+declare i32 @mbsnwidth(ptr, i64, i32)
+define i32 @gnu(ptr %s, i32 %flags) {
+  %r = call i32 @mbsnwidth(ptr %s, i64 0, i32 %flags)
+  ret i32 %r
+}
+"""
+    li = """
+declare i32 @mbsnwidth(ptr, i64, i32)
+define i32 @gnu(ptr %s, i8 %narrow) {
+  %z = zext i8 %narrow to i32
+  %r = call i32 @mbsnwidth(ptr %s, i64 0, i32 %z)
+  ret i32 %r
+}
+"""
+    g2, l2, s = canonicalize.apply_fix2_width(
+        gt, li, "gnu", {"mbsnwidth": {2: 2}})
+    assert s.get("fix2w_proj_mbsnwidth") == 1
+    assert "declare i32 @mbsnwidth(ptr, i64, i2)" in g2
+    assert "declare i32 @mbsnwidth(ptr, i64, i2)" in l2
+    assert re.search(r"%_v2btrunc\d+ = trunc i32 %flags to i2", g2), g2
+    assert re.search(r"%_v2btrunc\d+ = trunc i32 %z to i2", l2), l2
+    if os.path.exists(canonicalize.OPT):
+        assert canonicalize.verify_text(g2)[0], g2
+        assert canonicalize.verify_text(l2)[0], l2
+
+    # No tgt-side narrowing evidence: a plain full-width argument is
+    # never truncated to the small demanded width.
+    li_plain = """
+declare i32 @mbsnwidth(ptr, i64, i32)
+define i32 @gnu(ptr %s, i32 %flags) {
+  %r = call i32 @mbsnwidth(ptr %s, i64 0, i32 %flags)
+  ret i32 %r
+}
+"""
+    g, l, s = canonicalize.apply_fix2_width(
+        gt, li_plain, "gnu", {"mbsnwidth": {2: 2}})
+    assert g == gt and l == li_plain and not s
+    # Demanded width == declared width: nothing to project.
+    g, l, s = canonicalize.apply_fix2_width(
+        gt, li, "gnu", {"mbsnwidth": {2: 32}})
+    assert g == gt and l == li and not s
+
+
 def test_merge_demanded_param_width_entries() -> None:
     # A definition demanding full width vetoes the narrowing.
     merged = canonicalize._merge_demanded_param_width_entries([
@@ -785,6 +845,109 @@ def test_merge_demanded_param_width_entries() -> None:
         {"foo": {"param_types": ["i64"], "widths": {0: 16}}},
     ])
     assert merged == {}
+
+
+# --- RELRO GOT external-function-pointer folding --------------------------
+
+_RELRO_GT = """
+declare i32 @strcmp(ptr, ptr)
+declare i32 @cmp_name(ptr, ptr, ptr)
+define i32 @strcmp_name(ptr %a, ptr %b) {
+  %r = call i32 @cmp_name(ptr %a, ptr %b, ptr @strcmp)
+  ret i32 %r
+}
+"""
+
+_RELRO_LI = """
+declare i32 @cmp_name(ptr, ptr, ptr)
+define i32 @strcmp_name(ptr %a, ptr %b) {
+  %p = load i64, ptr inttoptr (i64 163744 to ptr), align 1
+  %q = inttoptr i64 %p to ptr
+  %r = call i32 @cmp_name(ptr %a, ptr %b, ptr %q)
+  ret i32 %r
+}
+"""
+
+
+def test_relro_got_function_load_fold_positive_and_negative() -> None:
+    out, stats = canonicalize.fold_relro_got_function_loads(
+        _RELRO_LI, _RELRO_GT, {163744: "strcmp"})
+    assert stats.get("relro_got_fnptr_folded") == 1
+    assert stats.get("relro_got_fnptr_decls_added") == 1
+    assert "%p = ptrtoint ptr @strcmp to i64" in out
+    assert "declare i32 @strcmp(ptr, ptr)" in out
+    if os.path.exists(canonicalize.OPT):
+        assert canonicalize.verify_text(out)[0], out
+
+    # A writable/non-RELRO slot simply is not in the map.
+    out2, stats2 = canonicalize.fold_relro_got_function_loads(
+        _RELRO_LI, _RELRO_GT, {163752: "strcmp"})
+    assert "%p = load i64, ptr inttoptr (i64 163744 to ptr)" in out2
+    assert "ptrtoint ptr @strcmp" not in out2
+    assert not stats2.get("relro_got_fnptr_folded")
+
+    # A GOT data object has no function declaration in the GT module:
+    # folding it would invent a function symbol, so nothing changes.
+    gt_data = "@stdout = external global i64\n" + _RELRO_GT.replace(
+        "declare i32 @strcmp(ptr, ptr)\n", "")
+    out3, stats3 = canonicalize.fold_relro_got_function_loads(
+        _RELRO_LI, gt_data, {163744: "strcmp"})
+    assert "%p = load i64, ptr inttoptr (i64 163744 to ptr)" in out3
+    assert "ptrtoint ptr @strcmp" not in out3
+    assert not stats3.get("relro_got_fnptr_folded")
+
+    # A pointer-typed lifted load (already ptr-lifted) is folded too.
+    li_ptr = _RELRO_LI.replace(
+        "  %p = load i64, ptr inttoptr (i64 163744 to ptr), align 1\n"
+        "  %q = inttoptr i64 %p to ptr\n",
+        "  %q = load ptr, ptr inttoptr (i64 163744 to ptr), align 1\n")
+    out4, stats4 = canonicalize.fold_relro_got_function_loads(
+        li_ptr, _RELRO_GT, {163744: "strcmp"})
+    assert stats4.get("relro_got_fnptr_folded") == 1
+    assert "getelementptr i8, ptr @strcmp, i64 0" in out4
+    if os.path.exists(canonicalize.OPT):
+        assert canonicalize.verify_text(out4)[0], out4
+
+
+def test_parse_relro_got_function_slots_real_elf() -> None:
+    """R_X86_64_GLOB_DAT gating: RELRO+STT_FUNC in, STT_OBJECT/!RELRO out."""
+    clang = os.path.join(canonicalize.LLVM_BIN_DIR, "clang")
+    if not os.path.exists(clang):
+        return
+    src_lib = "int ext_fn(int x) { return x + 1; }\nint ext_obj = 7;\n"
+    src_main = (
+        "#include <stdio.h>\n"
+        "extern int ext_fn(int);\n"
+        "extern int ext_obj;\n"
+        "int main(void) { return ext_fn(1) + ext_obj; }\n")
+    with tempfile.TemporaryDirectory() as td:
+        lib_c = os.path.join(td, "libext.c")
+        main_c = os.path.join(td, "main.c")
+        lib_so = os.path.join(td, "libext.so")
+        exe = os.path.join(td, "use_relro")
+        exe_no = os.path.join(td, "use_norelro")
+        with open(lib_c, "w") as fh:
+            fh.write(src_lib)
+        with open(main_c, "w") as fh:
+            fh.write(src_main)
+        r = subprocess.run(
+            [clang, "-O0", "-fPIC", "-shared", lib_c, "-o", lib_so],
+            capture_output=True, text=True)
+        assert r.returncode == 0, r.stderr
+        common = [clang, "-O0", "-fno-plt", main_c, "-L", td, "-lext",
+                  f"-Wl,-rpath,{td}"]
+        r = subprocess.run(common + ["-o", exe], capture_output=True, text=True)
+        assert r.returncode == 0, r.stderr
+        r = subprocess.run(common + ["-Wl,-z,norelro", "-o", exe_no],
+                           capture_output=True, text=True)
+        assert r.returncode == 0, r.stderr
+
+        slots = canonicalize.parse_relro_got_function_slots(exe)
+        assert "ext_fn" in slots.values(), slots
+        # STT_OBJECT (a data global) is never a foldable slot.
+        assert "ext_obj" not in slots.values(), slots
+        # Without PT_GNU_RELRO the same GLOB_DAT slots are writable.
+        assert canonicalize.parse_relro_got_function_slots(exe_no) == {}
 
 
 # --- bounded same-module GT callee inlining (v2e) -------------------------
@@ -1029,6 +1192,7 @@ if __name__ == "__main__":
     test_sysv_internal_callee_binding_and_fix2_projection()
     test_sysv_binding_fallback_without_register_names()
     test_decide_unified_ptr_to_void()
+    test_decide_unified_never_zeroes_demanded_void_return()
     test_apply_gt_wrapper_ptr_to_void()
     test_demanded_alloca_trunc_trace()
     test_demanded_alloca_escape_multiple_store_and_full_use()
@@ -1036,7 +1200,10 @@ if __name__ == "__main__":
     test_analyze_demanded_alloca_end_to_end()
     test_fix2_width_projection_zext_and_mask()
     test_fix2_width_negative_cases()
+    test_fix2_width_small_demanded_width_projection()
     test_merge_demanded_param_width_entries()
+    test_relro_got_function_load_fold_positive_and_negative()
+    test_parse_relro_got_function_slots_real_elf()
     test_gt_tail_inline_positive_tail_and_plain_call()
     test_gt_tail_inline_negative_tgt_still_calls()
     test_gt_tail_inline_negative_no_definition_and_conflicts()
