@@ -16,7 +16,12 @@ applied in-memory per pair):
   ``call void`` external-signature alignment, pointer lifting that
   eliminates ``inttoptr`` of traced pointers, ``opt instcombine,dce``;
 * v2c -- ``llvm.memset/memcpy/memmove`` intrinsic alignment when only
-  one side uses the libc form.
+  one side uses the libc form;
+* v2d -- non-escaping stack-slot splitting and ``noreturn`` declaration
+  synchronisation;
+* v2e -- bounded same-module GT callee inlining: when tgt no longer
+  calls a GT-only direct callee, inline GT's own unique, non-recursive,
+  non-vararg, in-budget definition (depth 1) into the GT (src) module.
 
 Every stage has a fallback ladder and every emitted module is checked
 with LLVM `opt -passes=verify`; a pair that no ladder level can verify
@@ -6434,11 +6439,481 @@ def sync_noreturn_declares(gt_text, li_text, names, gt_name):
     stats["names"] = synced
     return gt2, li2, stats
 
+
+# --- v2e stage: bounded same-module GT callee inlining -------------------
+#
+# Cluster 2 (Option B): in a stripped binary a single-predecessor
+# tail-jump target may be merged into its caller, so the lifted (tgt)
+# body already contains the callee's code while the GT (src) body still
+# tail-calls an opaque declaration ``@callee``.  Alive2 then reports a
+# false NEQ ("function did not return" on the source side).  This stage
+# inlines GT's own definition of such a callee into the GT (src) module
+# -- depth 1 only, never fabricated semantics -- when every guard below
+# holds; any doubt skips the candidate and keeps the original GT text.
+
+GT_TAIL_INLINE_MAX_INSTRS = 200
+
+_GT_CALLEE_TEXT_CACHE = {}
+
+
+def _gt_inline_instr_count(body_lines):
+    """Instruction count of a define body (header/``}`` excluded)."""
+    n = 0
+    for line in body_lines:
+        s = line.strip()
+        if not s or s == "}" or s.startswith(";"):
+            continue
+        if s.startswith("#dbg"):
+            continue
+        if s.startswith("define "):
+            continue
+        # Basic-block label at column 0 (``entry:``, ``6:  ; preds ...``).
+        if line and line[0] not in " \t" and re.match(
+                r'^(?:"[^"]+"|[A-Za-z0-9_.$-]+):\s*(;.*)?$', s):
+            continue
+        n += 1
+    return n
+
+
+def _gt_inline_calls_in_function(text, func_name):
+    """Direct callee names called from ``define @func_name`` in text."""
+    out = []
+    for name, body in split_functions(text):
+        if name != func_name:
+            continue
+        for line in body:
+            site = parse_call_site(line)
+            if site:
+                out.append(site["name"])
+        break
+    return out
+
+
+def build_gt_definition_index(bc_paths, workers=8):
+    """{func_name: sorted [bc_path, ...]} for defines in ``bc_paths``.
+
+    Each bitcode is disassembled once (in parallel threads; llvm-dis is
+    a subprocess) and only its ``define`` lines are parsed, so building
+    the index for a whole case is far cheaper than a full analysis scan.
+    """
+    bcs = [p for p in (bc_paths or []) if p and os.path.exists(p)]
+    index = collections.defaultdict(list)
+    if not bcs:
+        return {}
+
+    def _names_for(bc):
+        try:
+            defines = align_mod.bc_defines(bc, llvm_dis=LLVM_DIS) or {}
+            return bc, list(defines.keys())
+        except Exception:
+            return bc, []
+
+    if workers and int(workers) > 1 and len(bcs) > 1:
+        with concurrent.futures.ThreadPoolExecutor(
+                max_workers=int(workers)) as ex:
+            results = list(ex.map(_names_for, bcs))
+    else:
+        results = [_names_for(bc) for bc in bcs]
+    for bc, names in results:
+        for name in names:
+            index[name].append(bc)
+    return {k: sorted(v) for k, v in index.items()}
+
+
+def _gt_inline_extract_text(callee, bc_path):
+    """Stripped extracted GT text for one callee definition (cached)."""
+    key = (bc_path, callee)
+    if key in _GT_CALLEE_TEXT_CACHE:
+        return _GT_CALLEE_TEXT_CACHE[key]
+    text = ""
+    if bc_path and os.path.exists(bc_path) and os.path.exists(LLVM_EXTRACT):
+        fd, out_path = tempfile.mkstemp(suffix="_gtcallee.ll")
+        os.close(fd)
+        try:
+            ok, _msg, _cmd = generate_gt_ll(callee, bc_path, out_path)
+            if ok:
+                with open(out_path) as fh:
+                    text = fh.read()
+        except Exception:
+            text = ""
+        finally:
+            try:
+                os.unlink(out_path)
+            except OSError:
+                pass
+    _GT_CALLEE_TEXT_CACHE[key] = text
+    return text
+
+
+def _gt_inline_clean_text(text):
+    """Drop ``#dbg_*`` records, then apply the v2 strip normalization."""
+    if not text:
+        return ""
+    raw = "\n".join(
+        l for l in text.splitlines() if not l.lstrip().startswith("#dbg"))
+    cleaned, _stats = strip_text(raw + "\n")
+    return cleaned
+
+
+def _gt_inline_normalized(text):
+    cleaned = _gt_inline_clean_text(text or "")
+    return "\n".join(l.rstrip() for l in cleaned.splitlines()).strip()
+
+
+def _gt_inline_resolve_texts(callee, gt_defs, gt_def_index, bc_paths,
+                             bc_for_name):
+    """Candidate extracted texts for ``callee`` plus a skip reason."""
+    if gt_defs is not None and callee in gt_defs:
+        value = gt_defs[callee]
+        texts = [value] if isinstance(value, str) else list(value or [])
+        texts = [t for t in texts if t]
+        return texts, (None if texts else "extract_failed")
+    if gt_def_index is not None:
+        bcs = [bc for bc in (gt_def_index.get(callee) or []) if bc]
+        if not bcs:
+            return [], "no_gt_definition"
+        texts = [_gt_inline_extract_text(callee, bc) for bc in bcs]
+        texts = [t for t in texts if t]
+        return texts, (None if texts else "extract_failed")
+    if bc_paths:
+        bcs = []
+        for bc in bc_paths:
+            if not bc or not os.path.exists(bc):
+                continue
+            try:
+                defines = align_mod.bc_defines(bc, llvm_dis=LLVM_DIS) or {}
+            except Exception:
+                defines = {}
+            if callee in defines:
+                bcs.append(bc)
+        if bcs:
+            texts = [_gt_inline_extract_text(callee, bc) for bc in bcs]
+            texts = [t for t in texts if t]
+            return texts, (None if texts else "extract_failed")
+        # Fall through to the DWARF/matched resolver: its bitcode is
+        # authoritative for this callee even if the caller supplied an
+        # incomplete bc_paths list.
+    if bc_for_name is not None:
+        try:
+            bc = bc_for_name(callee)
+        except Exception:
+            bc = None
+        if bc:
+            text = _gt_inline_extract_text(callee, bc)
+            return ([text] if text else []), (None if text else "extract_failed")
+    return [], "no_gt_definition"
+
+
+def _gt_inline_rename_tokens(text, global_renames, type_renames):
+    """Rewrite renamed ``@global`` / ``%type`` tokens in one pass."""
+    if not global_renames and not type_renames:
+        return text
+    pat = re.compile(r'@(?:"([^"]+)"|([A-Za-z0-9_.$-]+))'
+                     r'|%("[^"]+"|[A-Za-z0-9_.$-]+)')
+
+    def _repl(m):
+        tok = m.group(0)
+        if tok.startswith("@"):
+            name = m.group(1) if m.group(1) is not None else m.group(2)
+            if name in global_renames:
+                return "@" + global_renames[name]
+            return tok
+        name = tok[1:].strip('"')
+        if name in type_renames:
+            return "%" + type_renames[name]
+        return tok
+
+    return pat.sub(_repl, text)
+
+
+def _gt_inline_sig_compatible(h1, h2):
+    if h1["ret"] != h2["ret"]:
+        return False
+    if [t for (t, _n) in h1["params"]] != [t for (t, _n) in h2["params"]]:
+        return False
+    if bool(h1["vararg"]) != bool(h2["vararg"]):
+        return False
+    c1, c2 = h1.get("cc"), h2.get("cc")
+    if c1 and c2 and c1 != c2:
+        return False
+    return True
+
+
+def _gt_inline_merge(gt_text, callee, callee_text):
+    """Merge one extracted callee definition into the GT module text.
+
+    Returns ``(ok, merged_text, reason, info)``.  Types, globals and
+    inner declarations from the extracted module are inserted only when
+    they do not conflict with the GT module: identical items are
+    reused, TU-local (private/internal/unnamed) globals and named
+    types with differing definitions are renamed to a fresh
+    ``.gtinl`` copy (references rewritten), and any other conflict
+    (external global, inner declaration signature, ...) fails the
+    candidate so the caller keeps the original GT text.
+    """
+    cleaned = _gt_inline_clean_text(callee_text)
+    defines = {}
+    outside = []
+    for name, body in split_functions(cleaned):
+        if name is None:
+            outside.extend(body)
+        elif name in defines:
+            return False, gt_text, "duplicate_extracted_define", {}
+        else:
+            defines[name] = body
+    if set(defines.keys()) != {callee}:
+        return False, gt_text, "extracted_defines_mismatch", {}
+    body = defines[callee]
+    if len(body) < 2 or body[-1].strip() != "}":
+        return False, gt_text, "extracted_body_malformed", {}
+    sig = parse_header(body[0])
+    if sig is None or sig["kind"] != "define":
+        return False, gt_text, "extracted_header_unparseable", {}
+    instrs = _gt_inline_instr_count(body[1:-1])
+
+    gt_types, gt_globals = {}, {}
+    gt_define_headers = {}
+    for line in gt_text.splitlines():
+        if line.startswith("%") and " = type " in line:
+            m = re.match(r'%("?)([A-Za-z0-9_.$-]+)\1\s*=', line)
+            if m:
+                gt_types[m.group(2)] = line.rstrip()
+        elif line.startswith("@") and " = " in line:
+            m = re.match(r'@("?)([A-Za-z0-9_.$-]+)\1\s*=', line)
+            if m:
+                gt_globals[m.group(2)] = line.rstrip()
+        elif line.startswith("define "):
+            h = parse_header(line)
+            if h:
+                gt_define_headers[h["name"]] = h
+    gt_declares, gt_defines = header_map(gt_text)
+    if callee in gt_defines:
+        return False, gt_text, "already_defined_in_gt", {"instrs": instrs}
+    decl = gt_declares.get(callee)
+    if decl is not None and not _gt_inline_sig_compatible(decl, sig):
+        return False, gt_text, "callee_sig_mismatch", {"instrs": instrs}
+
+    used_names = set(gt_types) | set(gt_globals) | set(gt_declares) | set(gt_defines)
+
+    def _fresh(base):
+        cand = base + ".gtinl"
+        i = 1
+        while cand in used_names:
+            cand = f"{base}.gtinl{i}"
+            i += 1
+        used_names.add(cand)
+        return cand
+
+    def _collapse(line):
+        return collapse_spaces_outside_string(line.strip())
+
+    type_inserts, seen_types = [], set()
+    global_inserts, seen_globals = [], set()
+    declare_inserts, inserted_declares = [], {}
+    global_renames, type_renames = {}, {}
+    for line in outside:
+        s = line.strip()
+        if not s:
+            continue
+        if s.startswith("%") and " = type " in s:
+            m = re.match(r'%("?)([A-Za-z0-9_.$-]+)\1\s*=', s)
+            if not m:
+                continue
+            name = m.group(2)
+            if name in seen_types:
+                continue
+            seen_types.add(name)
+            if name in gt_types:
+                if _collapse(gt_types[name]) == _collapse(s):
+                    continue
+                # Named types are TU-local tags: a differing structure
+                # under the same tag is a distinct type, copied renamed.
+                type_renames[name] = _fresh(name)
+            else:
+                used_names.add(name)
+            type_inserts.append(line.rstrip())
+        elif s.startswith("@") and " = " in s and not s.startswith("declare "):
+            m = re.match(r'@("?)([A-Za-z0-9_.$-]+)\1\s*=', s)
+            if not m:
+                continue
+            name = m.group(2)
+            if name in seen_globals:
+                continue
+            seen_globals.add(name)
+            if name in gt_globals:
+                if _collapse(gt_globals[name]) == _collapse(s):
+                    continue
+                # Only TU-local globals may be copied renamed: private /
+                # internal linkage, or an unnamed (``@.str.*`` style)
+                # name whose numbering is per-module.  A differing
+                # external definition is one linked symbol with two
+                # contents -- ambiguous, so skip the candidate.
+                padded = " " + s.split("=", 1)[0] + " "
+                if (" private " in padded or " internal " in padded
+                        or name.startswith(".")):
+                    global_renames[name] = _fresh(name)
+                else:
+                    return False, gt_text, "conflicting_global", {"instrs": instrs}
+            else:
+                used_names.add(name)
+            global_inserts.append(line.rstrip())
+        elif s.startswith("declare "):
+            h = parse_header(s)
+            if h is None:
+                continue
+            iname = h["name"]
+            if iname == callee:
+                continue
+            existing = gt_declares.get(iname) or gt_define_headers.get(iname) \
+                or inserted_declares.get(iname)
+            if existing is not None:
+                if not _gt_inline_sig_compatible(existing, h):
+                    return False, gt_text, "conflicting_declare", {"instrs": instrs}
+                continue
+            used_names.add(iname)
+            inserted_declares[iname] = h
+            declare_inserts.append(line.rstrip())
+
+    inserts = type_inserts + global_inserts + declare_inserts
+    if global_renames or type_renames:
+        inserts = [_gt_inline_rename_tokens(l, global_renames, type_renames)
+                   for l in inserts]
+        body = [_gt_inline_rename_tokens(l, global_renames, type_renames)
+                for l in body]
+
+    out_lines = []
+    for line in gt_text.splitlines():
+        if line.lstrip().startswith("declare "):
+            h = parse_header(line)
+            if h and h["name"] == callee:
+                continue
+        out_lines.append(line)
+    if inserts:
+        for i, line in enumerate(out_lines):
+            if line.startswith("define "):
+                out_lines[i:i] = inserts + [""]
+                break
+        else:
+            out_lines.extend(inserts)
+    out_lines.append("")
+    out_lines.extend(body)
+    merged = "\n".join(out_lines).rstrip() + "\n"
+    info = {"instrs": instrs, "globals_added": len(global_inserts),
+            "declares_added": len(declare_inserts),
+            "globals_renamed": len(global_renames),
+            "types_renamed": len(type_renames)}
+    return True, merged, "", info
+
+
+def apply_gt_tail_inline(gt_text, li_text, pair_func, bc_paths=None,
+                         gt_def_index=None, gt_defs=None, bc_for_name=None,
+                         max_instrs=GT_TAIL_INLINE_MAX_INSTRS):
+    """Inline bounded same-module GT callees into the GT (src) module.
+
+    A candidate is a direct callee of the GT pair function that the
+    lifted (tgt) module does not call anywhere.  It is inlined (depth
+    1, via ``alwaysinline``) only when GT bitcode provides exactly one
+    definition of it (``gt_defs`` / ``gt_def_index`` / ``bc_paths`` /
+    ``bc_for_name`` resolution, see ``_gt_inline_resolve_texts``), the
+    definition is non-vararg, non-recursive (it calls neither itself
+    nor the pair function), has at most ``max_instrs`` instructions,
+    and its signature matches the GT declaration.  Every skipped
+    candidate, failed merge/inline, or failed ``opt -passes=verify``
+    leaves the GT text unchanged for that candidate.  Returns
+    ``(gt_text, li_text, stats)``; the lifted text is never modified.
+    """
+    stats = collections.Counter()
+    if not pair_func or not gt_text or not li_text:
+        return gt_text, li_text, dict(stats)
+    gt_calls = _gt_inline_calls_in_function(gt_text, pair_func)
+    candidates = []
+    for name in gt_calls:
+        if name not in candidates:
+            candidates.append(name)
+    stats["gt_tail_inline_candidates"] = len(candidates)
+    if not candidates:
+        return gt_text, li_text, dict(stats)
+    li_call_names = {site["name"]
+                     for _idx, site in find_call_sites(li_text.splitlines())}
+    cur_gt = gt_text
+    for callee in candidates:
+        def _skip(reason):
+            stats["gt_tail_inline_skipped"] += 1
+            stats[f"gt_tail_inline_skipped_{reason}"] += 1
+
+        if callee == pair_func:
+            _skip("self_call")
+            continue
+        if callee.startswith("llvm."):
+            _skip("intrinsic")
+            continue
+        if callee in li_call_names:
+            _skip("tgt_still_calls")
+            continue
+        texts, reason = _gt_inline_resolve_texts(
+            callee, gt_defs, gt_def_index, bc_paths, bc_for_name)
+        if reason is not None or not texts:
+            _skip(reason or "no_gt_definition")
+            continue
+        if len({_gt_inline_normalized(t) for t in texts}) > 1:
+            _skip("multiple_conflicting_definitions")
+            continue
+        cleaned = _gt_inline_clean_text(texts[0])
+        callee_defines = {}
+        for dname, dbody in split_functions(cleaned):
+            if dname is not None:
+                callee_defines[dname] = dbody
+        if set(callee_defines.keys()) != {callee}:
+            _skip("extracted_defines_mismatch")
+            continue
+        cbody = callee_defines[callee]
+        csig = parse_header(cbody[0]) if cbody else None
+        if csig is None:
+            _skip("extracted_header_unparseable")
+            continue
+        if csig["vararg"]:
+            _skip("vararg_callee")
+            continue
+        instrs = _gt_inline_instr_count(cbody[1:-1] if len(cbody) >= 2 else [])
+        stats[f"gt_tail_inline_instrs_{callee}"] = instrs
+        if instrs > max_instrs:
+            _skip("over_budget")
+            continue
+        body_calls = _gt_inline_calls_in_function(cleaned, callee)
+        if callee in body_calls or pair_func in body_calls:
+            _skip("recursive_callee")
+            continue
+        ok, merged, mreason, _info = _gt_inline_merge(cur_gt, callee, texts[0])
+        if not ok:
+            _skip(mreason or "merge_failed")
+            continue
+        if not verify_text(merged)[0]:
+            _skip("merged_verify_failed")
+            continue
+        ok_inl, inlined, _msg = inline_named_callee(merged, callee)
+        if not ok_inl:
+            _skip("inline_failed")
+            continue
+        inlined_clean, _st = strip_text(inlined)
+        if not verify_text(inlined_clean)[0]:
+            _skip("inlined_verify_failed")
+            continue
+        if callee in _gt_inline_calls_in_function(inlined_clean, pair_func):
+            _skip("inline_incomplete")
+            continue
+        cur_gt = inlined_clean
+        stats["gt_tail_inline_inlined"] += 1
+        stats[f"gt_tail_inline_callee_{callee}"] = 1
+    return cur_gt, li_text, dict(stats)
+
 def canonicalize_one_pair(case_data, matched, pair_dir, demanded_info=None,
                           dead_map=None, demanded_param_widths=None, *,
                           relax_ret=True,
                           align_mem_intrinsics=True,
                           project_dead_callee_params=True,
+                          gt_bc_paths=None,
+                          gt_def_index=None,
+                          gt_defs=None,
                           occurrence=0):
     """Canonicalize one matched pair in-memory through all four stages.
 
@@ -6716,6 +7191,30 @@ def canonicalize_one_pair(case_data, matched, pair_dir, demanded_info=None,
     else:
         meta["v2d_level"] = "none"
 
+    # --- v2e stage: bounded same-module GT callee inlining --------------
+    # When the lifted body already merged a tail-call target (so tgt no
+    # longer calls @callee) but the GT body still calls its opaque
+    # declaration, inline GT's own bounded definition into the GT (src)
+    # module at depth 1.  apply_gt_tail_inline verifies every candidate
+    # and falls back per candidate; the result is re-verified here
+    # before it may replace gt_final.
+    gt_tail_stats = {}
+    gt_tail_applied = False
+    try:
+        gt_e, _li_e, gt_tail_stats = apply_gt_tail_inline(
+            gt_final, li_final, gt_name,
+            bc_paths=gt_bc_paths, gt_def_index=gt_def_index,
+            gt_defs=gt_defs, bc_for_name=base_ctx.bc_for_gt_name)
+    except Exception as exc:  # noqa: BLE001 - stage must degrade, not crash
+        gt_tail_stats = {"gt_tail_inline_error": repr(exc)[:200]}
+        gt_e = gt_final
+    if gt_tail_stats.get("gt_tail_inline_inlined") \
+            and verify_text(gt_e)[0] and verify_text(li_final)[0]:
+        gt_final = gt_e
+        gt_tail_applied = True
+    meta["stats"]["v2e"] = gt_tail_stats
+    meta["v2e_level"] = "gt_tail_inline" if gt_tail_applied else "none"
+
     _write_text(os.path.join(pair_dir, "gt_canonical.ll"), gt_final)
     _write_text(os.path.join(pair_dir, "lifted_canonical.ll"), li_final)
     g_ok, _ = verify_text(gt_final)
@@ -6736,8 +7235,15 @@ def canonicalize_case(case_data, alignment, pairs_root, demanded_map=None,
                       dead_map=None, demanded_param_widths=None, *,
                       relax_ret=True,
                       align_mem_intrinsics=True,
-                      project_dead_callee_params=True):
+                      project_dead_callee_params=True,
+                      gt_bc_paths=None,
+                      gt_def_index=None,
+                      gt_defs=None):
     """Canonicalize every ``matched`` entry (alignment order)."""
+    # Build the GT definition index once per case when bitcode paths
+    # were threaded through and the caller did not supply an index.
+    if gt_def_index is None and gt_defs is None and gt_bc_paths:
+        gt_def_index = build_gt_definition_index(gt_bc_paths, workers=8)
     metas = []
     seen_gt = {}
     for matched in alignment.get("matched", []):
@@ -6752,6 +7258,9 @@ def canonicalize_case(case_data, alignment, pairs_root, demanded_map=None,
             relax_ret=relax_ret,
             align_mem_intrinsics=align_mem_intrinsics,
             project_dead_callee_params=project_dead_callee_params,
+            gt_bc_paths=gt_bc_paths,
+            gt_def_index=gt_def_index,
+            gt_defs=gt_defs,
             occurrence=occurrence)
         meta["pair_dir"] = pair_dir
         metas.append(meta)

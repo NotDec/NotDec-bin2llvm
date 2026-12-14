@@ -16,9 +16,14 @@ GT slots are padded, but only GT-verified dead params are ever
 projected out), GT-verified narrowed-parameter width projection
 (only with a GT demanded-width proof *and* tgt-side narrowing
 evidence), ``ptr -> void`` return relaxation only at demanded
-width 0, and O0 single-store non-escaping ``alloca`` tracing in
+width 0, O0 single-store non-escaping ``alloca`` tracing in
 demanded-bits analysis (escaping/multi-store/full-use slots keep
-the full width).
+the full width), and bounded same-module GT callee inlining
+(``apply_gt_tail_inline``: GT's own unique, non-recursive,
+non-vararg, in-budget definition is inlined into the GT src module
+only when tgt no longer calls the callee; every guard failure --
+tgt still calls, no/conflicting definition, vararg, recursion,
+over-budget, signature mismatch -- leaves GT untouched).
 """
 
 from __future__ import annotations
@@ -782,6 +787,228 @@ def test_merge_demanded_param_width_entries() -> None:
     assert merged == {}
 
 
+# --- bounded same-module GT callee inlining (v2e) -------------------------
+
+_GT_TAIL_GT = """
+declare i32 @helper(i32)
+declare i32 @inner(i32)
+define i32 @wrapper(i32 %x) {
+  %r = tail call i32 @helper(i32 %x)
+  ret i32 %r
+}
+"""
+
+_GT_TAIL_LI_INLINED = """
+declare i32 @inner(i32)
+define i32 @wrapper(i32 %x) {
+  %r = call i32 @inner(i32 %x)
+  ret i32 %r
+}
+"""
+
+_GT_TAIL_HELPER = r"""
+@helper_table = private unnamed_addr constant [1 x i8] c"\01", align 1
+declare i32 @inner(i32)
+define i32 @helper(i32 %x) {
+  %p = load i8, ptr @helper_table, align 1
+  %y = zext i8 %p to i32
+  %r = call i32 @inner(i32 %x)
+  %s = add i32 %r, %y
+  ret i32 %s
+}
+"""
+
+
+def _gt_tail_opt_ok() -> bool:
+    return os.path.exists(canonicalize.OPT)
+
+
+def test_gt_tail_inline_positive_tail_and_plain_call() -> None:
+    if not _gt_tail_opt_ok():
+        return
+    out, li_out, stats = canonicalize.apply_gt_tail_inline(
+        _GT_TAIL_GT, _GT_TAIL_LI_INLINED, "wrapper",
+        gt_defs={"helper": _GT_TAIL_HELPER})
+    assert stats.get("gt_tail_inline_inlined") == 1, stats
+    assert stats.get("gt_tail_inline_callee_helper") == 1
+    assert li_out == _GT_TAIL_LI_INLINED
+    # The wrapper no longer calls @helper; the inlined body calls
+    # @inner, @helper_table is merged, and the module verifies.
+    assert canonicalize._gt_inline_calls_in_function(out, "wrapper") == ["inner"]
+    assert "@helper_table = private" in out
+    assert "declare i32 @inner(i32)" in out
+    assert canonicalize.verify_text(out)[0], out
+
+    # A plain (non-tail) direct call inlines the same way.
+    gt_plain = _GT_TAIL_GT.replace("tail call", "call")
+    out2, _li2, stats2 = canonicalize.apply_gt_tail_inline(
+        gt_plain, _GT_TAIL_LI_INLINED, "wrapper",
+        gt_defs={"helper": _GT_TAIL_HELPER})
+    assert stats2.get("gt_tail_inline_inlined") == 1, stats2
+    assert canonicalize._gt_inline_calls_in_function(out2, "wrapper") == ["inner"]
+    assert canonicalize.verify_text(out2)[0], out2
+
+
+def test_gt_tail_inline_negative_tgt_still_calls() -> None:
+    # tgt also calls @helper: no inlining, GT text untouched.
+    li_calls = """
+declare i32 @helper(i32)
+define i32 @wrapper(i32 %x) {
+  %r = call i32 @helper(i32 %x)
+  ret i32 %r
+}
+"""
+    out, li_out, stats = canonicalize.apply_gt_tail_inline(
+        _GT_TAIL_GT, li_calls, "wrapper",
+        gt_defs={"helper": _GT_TAIL_HELPER})
+    assert out == _GT_TAIL_GT
+    assert li_out == li_calls
+    assert not stats.get("gt_tail_inline_inlined")
+    assert stats.get("gt_tail_inline_skipped_tgt_still_calls") == 1
+
+
+def test_gt_tail_inline_negative_no_definition_and_conflicts() -> None:
+    # External declaration only: no GT definition anywhere.
+    out, _li, stats = canonicalize.apply_gt_tail_inline(
+        _GT_TAIL_GT, _GT_TAIL_LI_INLINED, "wrapper", gt_defs={})
+    assert out == _GT_TAIL_GT
+    assert stats.get("gt_tail_inline_skipped_no_gt_definition") == 1
+    out, _li, stats = canonicalize.apply_gt_tail_inline(
+        _GT_TAIL_GT, _GT_TAIL_LI_INLINED, "wrapper",
+        bc_paths=[], gt_def_index={})
+    assert out == _GT_TAIL_GT
+    assert stats.get("gt_tail_inline_skipped_no_gt_definition") == 1
+
+    # Two conflicting definitions of the same callee: skip.
+    other = _GT_TAIL_HELPER.replace("%s = add i32 %r, %y",
+                                    "%s = sub i32 %r, %y")
+    assert other != _GT_TAIL_HELPER
+    out, _li, stats = canonicalize.apply_gt_tail_inline(
+        _GT_TAIL_GT, _GT_TAIL_LI_INLINED, "wrapper",
+        gt_defs={"helper": [_GT_TAIL_HELPER, other]})
+    assert out == _GT_TAIL_GT
+    assert stats.get("gt_tail_inline_skipped_multiple_conflicting_definitions") == 1
+
+
+def test_gt_tail_inline_negative_vararg_recursive_budget_sig() -> None:
+    # Vararg callee definition.
+    gt_var = _GT_TAIL_GT.replace("declare i32 @helper(i32)",
+                                 "declare i32 @helper(i32, ...)")
+    helper_var = """
+define i32 @helper(i32 %x, ...) {
+  ret i32 %x
+}
+"""
+    out, _li, stats = canonicalize.apply_gt_tail_inline(
+        gt_var, _GT_TAIL_LI_INLINED, "wrapper",
+        gt_defs={"helper": helper_var})
+    assert out == gt_var
+    assert stats.get("gt_tail_inline_skipped_vararg_callee") == 1
+
+    # Directly recursive callee.
+    helper_rec = """
+define i32 @helper(i32 %x) {
+  %r = call i32 @helper(i32 %x)
+  ret i32 %r
+}
+"""
+    out, _li, stats = canonicalize.apply_gt_tail_inline(
+        _GT_TAIL_GT, _GT_TAIL_LI_INLINED, "wrapper",
+        gt_defs={"helper": helper_rec})
+    assert out == _GT_TAIL_GT
+    assert stats.get("gt_tail_inline_skipped_recursive_callee") == 1
+
+    # Over the default 200-instruction budget (201 adds).
+    big_body = "\n".join(f"  %v{i} = add i32 %x, {i}" for i in range(201))
+    helper_big = ("define i32 @helper(i32 %x) {\n" + big_body
+                  + "\n  ret i32 %v200\n}\n")
+    out, _li, stats = canonicalize.apply_gt_tail_inline(
+        _GT_TAIL_GT, _GT_TAIL_LI_INLINED, "wrapper",
+        gt_defs={"helper": helper_big})
+    assert out == _GT_TAIL_GT
+    assert stats.get("gt_tail_inline_skipped_over_budget") == 1
+    # 201 adds + the ret instruction.
+    assert stats.get("gt_tail_inline_instrs_helper") == 202
+    # Same guard via an explicit smaller budget on the small helper.
+    out, _li, stats = canonicalize.apply_gt_tail_inline(
+        _GT_TAIL_GT, _GT_TAIL_LI_INLINED, "wrapper",
+        gt_defs={"helper": _GT_TAIL_HELPER}, max_instrs=2)
+    assert out == _GT_TAIL_GT
+    assert stats.get("gt_tail_inline_skipped_over_budget") == 1
+
+    # Signature mismatch between the GT declaration and the definition.
+    gt_i64 = _GT_TAIL_GT.replace("declare i32 @helper(i32)",
+                                 "declare i32 @helper(i64)")
+    out, _li, stats = canonicalize.apply_gt_tail_inline(
+        gt_i64, _GT_TAIL_LI_INLINED, "wrapper",
+        gt_defs={"helper": _GT_TAIL_HELPER})
+    assert out == gt_i64
+    assert stats.get("gt_tail_inline_skipped_callee_sig_mismatch") == 1
+
+
+def test_gt_tail_inline_global_rename_on_conflict() -> None:
+    if not _gt_tail_opt_ok():
+        return
+    # GT already defines @.str.1 with different contents (per-module
+    # numbering); the callee's TU-local copy must be renamed, not
+    # merged onto or replacing the GT global.
+    gt_text = r"""
+@.str.1 = private unnamed_addr constant [2 x i8] c"g\00", align 1
+declare i32 @helper(i32)
+define i32 @wrapper(i32 %x) {
+  %r = tail call i32 @helper(i32 %x)
+  ret i32 %r
+}
+"""
+    helper_text = r"""
+@.str.1 = private unnamed_addr constant [2 x i8] c"h\00", align 1
+define i32 @helper(i32 %x) {
+  %p = load i8, ptr @.str.1, align 1
+  %y = zext i8 %p to i32
+  %s = add i32 %x, %y
+  ret i32 %s
+}
+"""
+    out, _li, stats = canonicalize.apply_gt_tail_inline(
+        gt_text, _GT_TAIL_LI_INLINED, "wrapper",
+        gt_defs={"helper": helper_text})
+    assert stats.get("gt_tail_inline_inlined") == 1, stats
+    assert '@.str.1 = private unnamed_addr constant [2 x i8] c"g\\00"' in out
+    assert '@.str.1.gtinl = private unnamed_addr constant [2 x i8] c"h\\00"' in out
+    assert "ptr @.str.1.gtinl" in out
+    assert canonicalize._gt_inline_calls_in_function(out, "wrapper") == []
+    assert canonicalize.verify_text(out)[0], out
+
+
+def test_gt_tail_inline_from_bc_paths() -> None:
+    # End-to-end through a real .bc: definition index + llvm-extract.
+    llvm_as = os.path.join(canonicalize.LLVM_BIN_DIR, "llvm-as")
+    if not (os.path.exists(llvm_as) and _gt_tail_opt_ok()
+            and os.path.exists(canonicalize.LLVM_EXTRACT)):
+        return
+    with tempfile.TemporaryDirectory() as td:
+        ll_path = os.path.join(td, "helper.ll")
+        bc_path = os.path.join(td, "helper.bc")
+        with open(ll_path, "w") as fh:
+            fh.write(_GT_TAIL_HELPER)
+        r = subprocess.run([llvm_as, ll_path, "-o", bc_path],
+                           capture_output=True, text=True)
+        assert r.returncode == 0, r.stderr
+        index = canonicalize.build_gt_definition_index([bc_path], workers=1)
+        assert index.get("helper") == [bc_path]
+        out, _li, stats = canonicalize.apply_gt_tail_inline(
+            _GT_TAIL_GT, _GT_TAIL_LI_INLINED, "wrapper",
+            bc_paths=[bc_path], gt_def_index=index)
+        assert stats.get("gt_tail_inline_inlined") == 1, stats
+        assert canonicalize._gt_inline_calls_in_function(out, "wrapper") == ["inner"]
+        assert canonicalize.verify_text(out)[0], out
+        # Without a prebuilt index, bc_paths are scanned directly.
+        out2, _li2, stats2 = canonicalize.apply_gt_tail_inline(
+            _GT_TAIL_GT, _GT_TAIL_LI_INLINED, "wrapper", bc_paths=[bc_path])
+        assert stats2.get("gt_tail_inline_inlined") == 1, stats2
+        assert canonicalize.verify_text(out2)[0], out2
+
+
 if __name__ == "__main__":
     test_indirect_i64_args_to_ptr_return_unchanged()
     test_indirect_i64_to_i32_arg_and_i32_return_to_i64()
@@ -810,4 +1037,10 @@ if __name__ == "__main__":
     test_fix2_width_projection_zext_and_mask()
     test_fix2_width_negative_cases()
     test_merge_demanded_param_width_entries()
+    test_gt_tail_inline_positive_tail_and_plain_call()
+    test_gt_tail_inline_negative_tgt_still_calls()
+    test_gt_tail_inline_negative_no_definition_and_conflicts()
+    test_gt_tail_inline_negative_vararg_recursive_budget_sig()
+    test_gt_tail_inline_global_rename_on_conflict()
+    test_gt_tail_inline_from_bc_paths()
     print("sem_equiv_canonicalize_test: all tests passed")

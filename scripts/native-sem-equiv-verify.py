@@ -293,6 +293,18 @@ def main(argv=None):
         # 3. Canonicalize ------------------------------------------------
         if pairs_root.exists():
             shutil.rmtree(pairs_root)
+        # Bounded same-module GT callee inlining (v2e): thread every GT
+        # bitcode of this binary plus a once-built definition index so
+        # canonicalize can resolve a GT-only callee to its unique GT
+        # definition (or prove there is none / several conflicting).
+        if args.gt_manifest:
+            gt_inline_bcs = canonicalize.collect_bc_paths(case_data.manifest)
+        else:
+            gt_inline_bcs = [os.path.abspath(args.gt_bc)]
+        gt_def_index = canonicalize.build_gt_definition_index(
+            gt_inline_bcs, workers=cfg["workers"])
+        print(f"gt-tail-inline definition index: {len(gt_inline_bcs)} "
+              f"bitcode files, {len(gt_def_index)} functions", flush=True)
         pair_metas = canonicalize.canonicalize_case(
             case_data, alignment, str(pairs_root),
             demanded_map=demanded_map, dead_map=dead_map,
@@ -300,7 +312,8 @@ def main(argv=None):
             relax_ret=bool(cfg["relax_caller_demanded_ret"]),
             align_mem_intrinsics=bool(cfg["align_mem_intrinsics"]),
             project_dead_callee_params=bool(
-                cfg["project_dead_callee_params"]))
+                cfg["project_dead_callee_params"]),
+            gt_bc_paths=gt_inline_bcs, gt_def_index=gt_def_index)
         n_ready = sum(1 for m in pair_metas if m["status"] == "READY")
         n_skip = sum(1 for m in pair_metas
                      if m["status"] == "SKIP_COMPLEX_ABI")
