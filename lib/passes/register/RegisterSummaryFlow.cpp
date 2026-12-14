@@ -475,9 +475,14 @@ void Analyzer::transferInstruction(llvm::Instruction &inst, State &state) {
         std::optional<ValueOrigin> origin =
             entryValueOrigin(store->getValueOperand(), state);
         if (origin && origin->Base == access.Unit->Global &&
-            origin->Offset == 0) {
+            origin->Offset == 0 &&
+            canTrackSavedEntryRegister(origin->Base)) {
           // 入口值写回：只恢复该值实际覆盖的位（整寄存器值全宽，窄值只
-          // 恢复窄位）。
+          // 恢复窄位）。这条"保存/恢复"语义只对 ABI Unaffected
+          // （callee-saved）寄存器成立：caller-saved 寄存器经局部帧槽
+          // 重载回自身（-O0 的 mov %edi,-4(%rbp); mov -4(%rbp),%edi）
+          // 是一次真实写，必须走下面的 else 分支记成 LocalDefinition，
+          // 否则未知外部调用会失去参数证据而被推断为 0 参。
           llvm::APInt restoreMask =
               origin->Mask.getBitWidth() == 0
                   ? fullRegisterMask(access.Unit->Global)
@@ -494,6 +499,14 @@ void Analyzer::transferInstruction(llvm::Instruction &inst, State &state) {
               registerOriginKindForStoredValue(store->getValueOperand(),
                                                state,
                                                access.Unit->Global);
+          // registerOriginKindForStoredValue 对"入口值写回同一寄存器"
+          // 返回 Entry；caller-saved 寄存器没有 ABI 保存/恢复语义，
+          // 经帧槽重载回自身应降级为 Local（跨寄存器拷贝本就由该
+          // 函数返回 Local，不受影响，ExplicitCopy 另行记录）。
+          if (storedKind == RegisterOriginKind::Entry &&
+              !canTrackSavedEntryRegister(access.Unit->Global)) {
+            storedKind = RegisterOriginKind::Local;
+          }
           setFullRegisterOrigin(state, access.Unit->Global, storedKind);
           // 整寄存器拷贝入口值（源寄存器 != 目标寄存器）：值仍是透传的，
           // 但目标寄存器被显式写过，调用点推断两边都要用这条事实。
@@ -619,6 +632,15 @@ void Analyzer::transferInstruction(llvm::Instruction &inst, State &state) {
           RegisterOriginKind partialKind =
               registerOriginKindForStoredValue(partial->Value, state,
                                                partial->Global);
+          // 同整寄存器 store：caller-saved 寄存器经帧槽以窄写回自身
+          // （mov %edi,slot; mov slot,%edi）时写到的位是 Local 定义，
+          // 不能保留 Entry，否则调用点会判成 ForwardedEntry 并丢弃
+          // 参数证据。跨寄存器窄拷贝返回 Local 且在下方另记
+          // ExplicitCopy，不受此降级影响。
+          if (partialKind == RegisterOriginKind::Entry &&
+              !canTrackSavedEntryRegister(partial->Global)) {
+            partialKind = RegisterOriginKind::Local;
+          }
           bool floatWrite = hasFloatWriteMetadata(*call);
           llvm::APInt writeMask = registerRangeMask(
               partial->Global, partial->BitOffset, partial->WriteWidth);

@@ -2406,6 +2406,118 @@ bool testKnownVarArgEvidenceHasFloatAndIntegerTails() {
                 "mixed vararg float tail evidence was not local float");
 }
 
+// -O0 形态回归（chmodat/chownat 等 EQ->NEQ）：mov %edi,-4(%rbp);
+// mov -4(%rbp),%edi; call @unknown_ext。窄入口值经帧槽重载回同一
+// caller-saved 寄存器是一次真实写，调用点证据须是 LocalDefinition，
+// 不能被当成 Entry 写回恢复（ForwardedEntry），否则未知外部调用丢参数。
+bool testO0NarrowEntryReloadIntoSameRegisterIsLocalDefinition() {
+  llvm::LLVMContext context;
+  llvm::Module module("summary-o0-narrow-reload-same-register", context);
+  attachTestAbi(module);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  auto *i32 = llvm::Type::getInt32Ty(context);
+  auto *i64 = llvm::Type::getInt64Ty(context);
+
+  auto *callType = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+  llvm::Function *external = llvm::Function::Create(
+      callType, llvm::GlobalValue::ExternalLinkage, "unknown_ext", module);
+  llvm::Function *function = llvm::Function::Create(
+      callType, llvm::GlobalValue::ExternalLinkage,
+      "o0_narrow_reload_rdi_caller", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Function *partialRead =
+      notdec::bin2llvm::getOrInsertNativeRegisterPartialRead(module, i64, i32,
+                                                             64, 32);
+  llvm::Function *partialWrite =
+      notdec::bin2llvm::getOrInsertNativeRegisterPartialWrite(module, i64, i32,
+                                                              64, 32);
+  llvm::LoadInst *rspEntry = loadRegister(builder, rsp, "RSP", "rsp.entry");
+  llvm::Value *slotAddress = builder.CreateAdd(
+      rspEntry, llvm::ConstantInt::get(i64, -4, true));
+  llvm::Value *slot =
+      builder.CreateIntToPtr(slotAddress, llvm::PointerType::get(context, 0));
+  llvm::Value *edi = builder.CreateCall(
+      partialRead,
+      {rdi, llvm::ConstantInt::get(i64, 0)}, "edi.entry");
+  builder.CreateStore(edi, slot);
+  llvm::Value *loaded = builder.CreateLoad(i32, slot, "slot.load");
+  builder.CreateCall(
+      partialWrite,
+      {rdi, loaded, llvm::ConstantInt::get(i64, 0)});
+  builder.CreateCall(callType, external);
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeRegisterSummaryOptions options;
+  options.AttachMetadata = false;
+  options.UnknownExternalInputPolicy =
+      notdec::bin2llvm::NativeRegisterUnknownExternalInputPolicy::NoInputs;
+  options.CollectExternalCallsiteEvidence = true;
+  options.ExternalEvidenceSlots = {registerInputSlot("RDI")};
+  auto summary = notdec::bin2llvm::runNativeRegisterSummary(module, options);
+  const auto *callsite = unknownExternalCallsite(summary, "unknown_ext");
+  using Origin = notdec::bin2llvm::NativeRegisterCallsiteValueOrigin;
+  return expect(callsite != nullptr,
+                "O0 narrow reload missing unknown_ext evidence") &&
+         expect(callsite->Slots.size() == 1,
+                "O0 narrow reload evidence slot count mismatch") &&
+         expect(callsite->Slots[0].Origin == Origin::LocalDefinition,
+                "O0 narrow RDI reload into same register was not local");
+}
+
+// -O0 64 位形态：mov %rsi,-16(%rbp); mov -16(%rbp),%rsi;
+// call @unknown_ext。整宽入口值经帧槽重载回同一 caller-saved 寄存器
+// 同样是真实写，证据须是 LocalDefinition，不得走 Entry 恢复分支。
+bool testO0FullWidthEntryReloadIntoSameRegisterIsLocalDefinition() {
+  llvm::LLVMContext context;
+  llvm::Module module("summary-o0-full-reload-same-register", context);
+  attachTestAbi(module);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *rsi = createRegisterGlobal(module, "RSI");
+
+  auto *callType = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+  llvm::Function *external = llvm::Function::Create(
+      callType, llvm::GlobalValue::ExternalLinkage, "unknown_ext", module);
+  llvm::Function *function = llvm::Function::Create(
+      callType, llvm::GlobalValue::ExternalLinkage,
+      "o0_full_reload_rsi_caller", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  llvm::LoadInst *rspEntry = loadRegister(builder, rsp, "RSP", "rsp.entry");
+  llvm::LoadInst *rsiEntry =
+      loadRegister(builder, rsi, "RSI", "rsi.entry");
+  llvm::Value *slotAddress = builder.CreateAdd(
+      rspEntry,
+      llvm::ConstantInt::get(rsp->getValueType(), -16, true));
+  llvm::Value *slot =
+      builder.CreateIntToPtr(slotAddress, llvm::PointerType::get(context, 0));
+  builder.CreateStore(rsiEntry, slot);
+  llvm::LoadInst *loaded =
+      builder.CreateLoad(rsi->getValueType(), slot, "slot.load");
+  storeRegisterValue(builder, rsi, loaded, "RSI");
+  builder.CreateCall(callType, external);
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeRegisterSummaryOptions options;
+  options.AttachMetadata = false;
+  options.UnknownExternalInputPolicy =
+      notdec::bin2llvm::NativeRegisterUnknownExternalInputPolicy::NoInputs;
+  options.CollectExternalCallsiteEvidence = true;
+  options.ExternalEvidenceSlots = {registerInputSlot("RSI")};
+  auto summary = notdec::bin2llvm::runNativeRegisterSummary(module, options);
+  const auto *callsite = unknownExternalCallsite(summary, "unknown_ext");
+  using Origin = notdec::bin2llvm::NativeRegisterCallsiteValueOrigin;
+  return expect(callsite != nullptr,
+                "O0 full reload missing unknown_ext evidence") &&
+         expect(callsite->Slots.size() == 1,
+                "O0 full reload evidence slot count mismatch") &&
+         expect(callsite->Slots[0].Origin == Origin::LocalDefinition,
+                "O0 full RSI reload into same register was not local");
+}
+
 int main() {
   bool ok = true;
   ok &= testKilledReadDoesNotBecomeInput();
@@ -2449,5 +2561,7 @@ int main() {
   ok &= testKnownVarArgTailNarrowEntryCopyThroughFrameSlot();
   ok &= testKnownVarArgTailForwardedEntryNeedsCallerInput();
   ok &= testKnownVarArgEvidenceHasFloatAndIntegerTails();
+  ok &= testO0NarrowEntryReloadIntoSameRegisterIsLocalDefinition();
+  ok &= testO0FullWidthEntryReloadIntoSameRegisterIsLocalDefinition();
   return ok ? EXIT_SUCCESS : EXIT_FAILURE;
 }
