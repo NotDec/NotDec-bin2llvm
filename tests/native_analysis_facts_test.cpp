@@ -59,6 +59,45 @@ firstExecutableAddress(const notdec::bin2llvm::NativeProgramState &state) {
   return std::nullopt;
 }
 
+// firstExecutableAddress is the start of the executable LOAD segment, which
+// also contains .init/.plt/.plt.sec before .text.  A fixed offset from it
+// can therefore land in .plt/runtime glue in larger
+// binaries -- notably GTIRB-enabled builds with a bigger PLT -- and the
+// runtime-guarded tail-split/normalizer logic then (correctly) refuses to
+// treat the synthetic target as a real function.  Derive test addresses
+// from the linked image's .text section instead, scanning forward until
+// both the target at the candidate and the owner at candidate +
+// ownerOffset are executable and not runtime glue.  The whole
+// [candidate, candidate + span) window must fit inside .text.
+std::optional<uint64_t>
+firstNonRuntimeTextAddress(const notdec::bin2llvm::NativeProgramState &state,
+                           uint64_t span, uint64_t ownerOffset) {
+  if (span == 0 || ownerOffset >= span) {
+    return std::nullopt;
+  }
+  const notdec::bin2llvm::NativeLinkedSection *text =
+      state.linkedImage().findSection(".text");
+  if (text == nullptr || text->Address == 0 || text->Size < span) {
+    return std::nullopt;
+  }
+  const uint64_t lastOffset = text->Size - span;
+  for (uint64_t offset = 0; offset <= lastOffset;) {
+    const uint64_t candidate = text->Address + offset;
+    if (state.isExecutableAddress(candidate) &&
+        state.isExecutableAddress(candidate + ownerOffset) &&
+        !notdec::bin2llvm::isNativeRuntimeAddress(state, candidate) &&
+        !notdec::bin2llvm::isNativeRuntimeAddress(state,
+                                                  candidate + ownerOffset)) {
+      return candidate;
+    }
+    if (lastOffset - offset < 0x10) {
+      break;
+    }
+    offset += 0x10;
+  }
+  return std::nullopt;
+}
+
 notdec::bin2llvm::NativeInstruction
 makeInstruction(uint64_t address, uint64_t size,
                 notdec::bin2llvm::NativeInstructionFlowKind flowKind) {
@@ -1320,17 +1359,21 @@ bool testEhFrameTailSplitConfirmsIndependentGtirbFdeFunction(const char *argv0) 
   }
 
   notdec::bin2llvm::NativeProgramState state(*binary);
-  std::optional<uint64_t> base = firstExecutableAddress(state);
-  if (!base) {
-    std::cerr << "test binary has no executable range\n";
+  // The window spans target .. owner + 0x10 (0x180 owner offset plus its
+  // trailing padding block), and must sit inside .text rather than at a
+  // fixed offset from the executable LOAD start, which may still be
+  // .plt/runtime glue in GTIRB-enabled builds.
+  std::optional<uint64_t> textBase =
+      firstNonRuntimeTextAddress(state, 0x190, 0x180);
+  if (!textBase) {
+    std::cerr << "test binary has no non-runtime .text range\n";
     return false;
   }
 
-  // Offsets relative to the executable LOAD segment start (which also
-  // contains .init/.plt before .text): keep the 0xf600->0xf780 spacing but
-  // land in .text, so the runtime-glue guard does not classify the target
-  // as a runtime function.
-  const uint64_t target = *base + 0x2000;
+  // Keep the 0xf600->0xf780 spacing, anchored at the .text-derived
+  // address above so the runtime-glue guard does not classify the target
+  // as a runtime function in either GTIRB-on or GTIRB-off builds.
+  const uint64_t target = *textBase;
   const uint64_t targetFdeEnd = target + 0x173;
   const uint64_t owner = target + 0x180;
   const uint64_t ownerFdeEnd = owner + 0x08;
@@ -1452,13 +1495,16 @@ bool testEhFrameTailSplitDoesNotConfirmConditionalColdTarget(const char *argv0) 
   }
 
   notdec::bin2llvm::NativeProgramState state(*binary);
-  std::optional<uint64_t> base = firstExecutableAddress(state);
-  if (!base) {
-    std::cerr << "test binary has no executable range\n";
+  // Same .text anchoring as the confirmation test above: the window
+  // spans target .. owner + 0x08 and must not land in .plt/runtime glue.
+  std::optional<uint64_t> textBase =
+      firstNonRuntimeTextAddress(state, 0x188, 0x180);
+  if (!textBase) {
+    std::cerr << "test binary has no non-runtime .text range\n";
     return false;
   }
 
-  const uint64_t target = *base + 0x2000;
+  const uint64_t target = *textBase;
   const uint64_t targetFdeEnd = target + 0x50;
   const uint64_t owner = target + 0x180;
   const uint64_t ownerFdeEnd = owner + 0x08;
