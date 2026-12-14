@@ -6,10 +6,18 @@
 #include <algorithm>
 #include <cstdlib>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
 #include <vector>
+
+namespace notdec::bin2llvm {
+// Defined in lib/discovery/NativeGtirbFacts.cpp.  Declared here instead of in
+// NativeAnalysis.h because this ticket is restricted to discovery .cpp files
+// and this test; the factory follows the existing create*Analyzer pattern.
+std::unique_ptr<NativeAnalyzer> createEhFrameFdeTailSplitAnalyzer();
+} // namespace notdec::bin2llvm
 
 namespace {
 
@@ -1058,6 +1066,242 @@ bool testFlowNormalizerKeepsTrapTerminal(const char *argv0) {
                     "trap block incorrectly gained a successor");
 }
 
+// Mirrors EhFrameReader::parseFde: an eh-frame seed whose recorded range is
+// the FDE interval [start, end).
+void addEhFrameFdeSeed(notdec::bin2llvm::NativeProgramState &state,
+                       uint64_t start, uint64_t end) {
+  state.addFunctionSeed(start, 0, "", "eh-frame",
+                        notdec::bin2llvm::NativeFunctionConfidence::High);
+  state.addFunctionRange(start, start, end, "eh-frame");
+}
+
+bool addGtirbMergedFunction(notdec::bin2llvm::NativeProgramState &state,
+                            uint64_t entry,
+                            std::vector<notdec::bin2llvm::NativeBasicBlock>
+                                blocks) {
+  uint64_t rangeStart = std::numeric_limits<uint64_t>::max();
+  uint64_t rangeEnd = 0;
+  for (const notdec::bin2llvm::NativeBasicBlock &block : blocks) {
+    rangeStart = std::min(rangeStart, block.Start);
+    rangeEnd = std::max(rangeEnd, block.End);
+  }
+  state.addFunctionSeed(entry, rangeEnd - rangeStart, "merged",
+                        "gtirb-ddisasm",
+                        notdec::bin2llvm::NativeFunctionConfidence::High);
+  notdec::bin2llvm::NativeFunction function;
+  function.Entry = entry;
+  function.RangeStart = rangeStart;
+  function.RangeEnd = rangeEnd;
+  function.Name = "merged";
+  function.Blocks = std::move(blocks);
+  function.Source = "gtirb-ddisasm";
+  return state.addFunction(std::move(function));
+}
+
+bool testEhFrameTailSplitSplitsMergedGtirbFunction(const char *argv0) {
+  auto binary = parseSelfBinary(argv0);
+  if (!binary) {
+    return false;
+  }
+
+  notdec::bin2llvm::NativeProgramState state(*binary);
+  std::optional<uint64_t> base = firstExecutableAddress(state);
+  if (!base) {
+    std::cerr << "test binary has no executable range\n";
+    return false;
+  }
+
+  // Mirror O2/dir filemodestring: GTIRB merged the FDE [0xf600, 0xf773)
+  // into the tail-jumping owner at 0xf780 (FDE [0xf780, 0xf788)), whose
+  // block at 0xf600 is reached by `jmp`.  Offsets are relative to the test
+  // binary's executable range instead of absolute addresses.
+  const uint64_t target = *base + 0x600;
+  const uint64_t targetFdeEnd = *base + 0x773;
+  const uint64_t entry = *base + 0x780;
+  const uint64_t entryFdeEnd = entry + 0x08;
+
+  addEhFrameFdeSeed(state, target, targetFdeEnd);
+  addEhFrameFdeSeed(state, entry, entryFdeEnd);
+
+  // Blocks deliberately unordered; the split pieces must be address-sorted.
+  std::vector<notdec::bin2llvm::NativeBasicBlock> blocks;
+  blocks.push_back({target + 0xf0, targetFdeEnd, {}});
+  blocks.push_back({entry, entry + 0x04, {target}});
+  blocks.push_back({target, target + 0xf0, {target + 0xf0}});
+  blocks.push_back({entry + 0x04, entryFdeEnd, {}});
+  if (!addGtirbMergedFunction(state, entry, std::move(blocks))) {
+    std::cerr << "failed to add merged gtirb function\n";
+    return false;
+  }
+
+  notdec::bin2llvm::NativeAnalysisManager manager;
+  manager.addAnalyzer(notdec::bin2llvm::createEhFrameFdeTailSplitAnalyzer());
+  manager.run(state);
+
+  const notdec::bin2llvm::NativeFunction *owner = state.functionAt(entry);
+  const notdec::bin2llvm::NativeFunction *split = state.functionAt(target);
+
+  bool ownerOk = owner != nullptr && owner->Blocks.size() == 2 &&
+                 owner->RangeStart == entry &&
+                 owner->RangeEnd == entryFdeEnd &&
+                 owner->Blocks[0].Start == entry &&
+                 owner->Blocks[1].Start == entry + 0x04;
+  // The tail-jump successor into the split-off FDE is no longer local.
+  bool ownerSuccessorPruned =
+      ownerOk &&
+      std::find(owner->Blocks[0].Successors.begin(),
+                owner->Blocks[0].Successors.end(),
+                target) == owner->Blocks[0].Successors.end();
+
+  bool splitOk = split != nullptr && split->Entry == target &&
+                 split->RangeStart == target &&
+                 split->RangeEnd == targetFdeEnd &&
+                 split->Blocks.size() == 2 &&
+                 split->Blocks[0].Start == target &&
+                 split->Blocks[1].Start == target + 0xf0 &&
+                 split->Blocks[0].Successors.size() == 1 &&
+                 split->Blocks[0].Successors.front() == target + 0xf0 &&
+                 split->Source == "gtirb-ehframe-tail-split";
+
+  auto splitSeed = state.functionSeeds().find(target);
+  bool seedOk = splitSeed != state.functionSeeds().end() &&
+                std::find(splitSeed->second.Sources.begin(),
+                          splitSeed->second.Sources.end(),
+                          "gtirb-ehframe-tail-split") !=
+                    splitSeed->second.Sources.end();
+
+  size_t totalBlocks = 0;
+  for (const auto &[candidateEntry, function] : state.functions()) {
+    (void)candidateEntry;
+    totalBlocks += function.Blocks.size();
+  }
+
+  bool ok = true;
+  ok &= expectTrue(ownerOk, "merged owner was not reduced to its own FDE");
+  ok &= expectTrue(ownerSuccessorPruned,
+                   "owner kept a successor into the split-off FDE");
+  ok &= expectTrue(splitOk, "split-off FDE was not created as a function");
+  ok &= expectTrue(seedOk, "split-off entry lacks the tail-split seed source");
+  ok &= expectTrue(totalBlocks == 4, "split did not preserve all blocks");
+
+  // The split must survive FlowFactNormalizer: a tail jmp is recorded as a
+  // gtirb flow xref (as importCfgEdges emits for cross-function branches),
+  // which the normalizer would otherwise fold back for a plain
+  // gtirb-ddisasm cold fragment.
+  notdec::bin2llvm::NativeXref xref;
+  xref.From = entry;
+  xref.To = target;
+  xref.Kind = notdec::bin2llvm::NativeXrefKind::Flow;
+  xref.Source = "gtirb-ddisasm-flow";
+  state.addXref(std::move(xref));
+  auto tailJump = makeInstruction(
+      entry, 0x04,
+      notdec::bin2llvm::NativeInstructionFlowKind::UnconditionalBranch);
+  tailJump.DirectFlowTargets.push_back(target);
+  state.addInstruction(std::move(tailJump));
+
+  notdec::bin2llvm::NativeAnalysisManager normalizer;
+  normalizer.addAnalyzer(notdec::bin2llvm::createFlowFactNormalizer());
+  normalizer.run(state);
+
+  ok &= expectTrue(state.functionAt(target) != nullptr,
+                   "split-off FDE was folded back by the flow normalizer");
+  const notdec::bin2llvm::NativeFunction *ownerAfter = state.functionAt(entry);
+  ok &= expectTrue(ownerAfter != nullptr && ownerAfter->Blocks.size() == 2,
+                   "owner changed after flow normalization");
+  return ok;
+}
+
+bool testEhFrameTailSplitKeepsSingleFdeFunctionWhole(const char *argv0) {
+  auto binary = parseSelfBinary(argv0);
+  if (!binary) {
+    return false;
+  }
+
+  notdec::bin2llvm::NativeProgramState state(*binary);
+  std::optional<uint64_t> base = firstExecutableAddress(state);
+  if (!base) {
+    std::cerr << "test binary has no executable range\n";
+    return false;
+  }
+
+  const uint64_t entry = *base + 0x200;
+  addEhFrameFdeSeed(state, entry, entry + 0x20);
+
+  std::vector<notdec::bin2llvm::NativeBasicBlock> blocks;
+  blocks.push_back({entry, entry + 0x08, {entry + 0x08}});
+  blocks.push_back({entry + 0x08, entry + 0x10, {}});
+  blocks.push_back({entry + 0x10, entry + 0x20, {}});
+  if (!addGtirbMergedFunction(state, entry, std::move(blocks))) {
+    std::cerr << "failed to add single-FDE gtirb function\n";
+    return false;
+  }
+
+  notdec::bin2llvm::NativeAnalysisManager manager;
+  manager.addAnalyzer(notdec::bin2llvm::createEhFrameFdeTailSplitAnalyzer());
+  manager.run(state);
+
+  const notdec::bin2llvm::NativeFunction *function = state.functionAt(entry);
+  bool ok = true;
+  ok &= expectTrue(state.functions().size() == 1,
+                   "single-FDE function was split apart");
+  ok &= expectTrue(function != nullptr && function->Blocks.size() == 3 &&
+                       function->RangeStart == entry &&
+                       function->RangeEnd == entry + 0x20,
+                   "single-FDE function blocks changed");
+  return ok;
+}
+
+bool testEhFrameTailSplitSkipsFdeStartInsideBlock(const char *argv0) {
+  auto binary = parseSelfBinary(argv0);
+  if (!binary) {
+    return false;
+  }
+
+  notdec::bin2llvm::NativeProgramState state(*binary);
+  std::optional<uint64_t> base = firstExecutableAddress(state);
+  if (!base) {
+    std::cerr << "test binary has no executable range\n";
+    return false;
+  }
+
+  const uint64_t entry = *base + 0x780;
+  const uint64_t wideBlock = *base + 0x600;
+  const uint64_t fdeStart = *base + 0x650;
+  const uint64_t fdeEnd = *base + 0x700;
+  addEhFrameFdeSeed(state, entry, entry + 0x08);
+  addEhFrameFdeSeed(state, fdeStart, fdeEnd);
+
+  // fdeStart falls strictly inside the wide block, so it is not a block
+  // boundary and must not split the block or the function.
+  std::vector<notdec::bin2llvm::NativeBasicBlock> blocks;
+  blocks.push_back({entry, entry + 0x08, {wideBlock}});
+  blocks.push_back({wideBlock, fdeEnd, {}});
+  if (!addGtirbMergedFunction(state, entry, std::move(blocks))) {
+    std::cerr << "failed to add gtirb function with spanning block\n";
+    return false;
+  }
+
+  notdec::bin2llvm::NativeAnalysisManager manager;
+  manager.addAnalyzer(notdec::bin2llvm::createEhFrameFdeTailSplitAnalyzer());
+  manager.run(state);
+
+  const notdec::bin2llvm::NativeFunction *function = state.functionAt(entry);
+  bool ok = true;
+  ok &= expectTrue(state.functions().size() == 1,
+                   "function with mid-block FDE start was split");
+  ok &= expectTrue(state.functionAt(fdeStart) == nullptr,
+                   "mid-block FDE start became a function");
+  ok &= expectTrue(function != nullptr && function->Blocks.size() == 2 &&
+                       function->Blocks[0].Start == entry &&
+                       function->Blocks[0].Successors.size() == 1 &&
+                       function->Blocks[0].Successors.front() == wideBlock &&
+                       function->Blocks[1].Start == wideBlock &&
+                       function->Blocks[1].End == fdeEnd,
+                   "spanning-block function changed");
+  return ok;
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -1081,5 +1325,8 @@ int main(int argc, char **argv) {
   ok &= testFlowNormalizerSplitsFallthroughInsideBlock(argv[0]);
   ok &= testFlowNormalizerImportsDecodedColdDirectTarget(argv[0]);
   ok &= testFlowNormalizerKeepsTrapTerminal(argv[0]);
+  ok &= testEhFrameTailSplitSplitsMergedGtirbFunction(argv[0]);
+  ok &= testEhFrameTailSplitKeepsSingleFdeFunctionWhole(argv[0]);
+  ok &= testEhFrameTailSplitSkipsFdeStartInsideBlock(argv[0]);
   return ok ? EXIT_SUCCESS : EXIT_FAILURE;
 }

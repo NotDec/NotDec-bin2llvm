@@ -2,6 +2,266 @@
 
 namespace notdec::bin2llvm {
 
+namespace {
+
+// Source label for functions created by splitting a GTIRB function at an
+// independent .eh_frame FDE boundary.  It is deliberately distinct from
+// "gtirb-ddisasm": FlowFactNormalizer treats a gtirb-ddisasm function whose
+// entry carries only an eh-frame seed and only flow xrefs from one owner as a
+// ddisasm-split cold fragment and folds it back into that owner.  A function
+// created here is instead confirmed by a distinct FDE boundary (the
+// cross-FDE tail-jump target case), so the normalizer must not fold it back.
+constexpr const char *kEhFrameTailSplitSource = "gtirb-ehframe-tail-split";
+
+struct EhFrameFdeInterval {
+  uint64_t Start = 0;
+  uint64_t End = 0;
+};
+
+// NativeEhFrameFdeInfo carries only PcBegin/FdeAddress (no range end), so the
+// recorded FDE interval is the seed range EhFrameAnalyzer stored via
+// addFunctionRange(pcBegin, pcBegin, pcEnd, "eh-frame") in
+// EhFrameReader::parseFde.  Require "eh-frame" among the seed sources (set
+// only by parseFde for that PcBegin) and a well-formed half-open range that
+// starts exactly at the seed address; anything else is not a definite FDE
+// interval and is never used for splitting.
+std::vector<EhFrameFdeInterval>
+collectEhFrameFdeIntervals(const NativeProgramState &state) {
+  std::vector<EhFrameFdeInterval> intervals;
+  for (const auto &[address, seed] : state.functionSeeds()) {
+    if (!hasSource(seed, "eh-frame")) {
+      continue;
+    }
+    if (seed.RangeStart != address || seed.RangeEnd <= seed.RangeStart) {
+      continue;
+    }
+    intervals.push_back({seed.RangeStart, seed.RangeEnd});
+  }
+  std::sort(intervals.begin(), intervals.end(),
+            [](const EhFrameFdeInterval &lhs,
+               const EhFrameFdeInterval &rhs) {
+              if (lhs.Start != rhs.Start) {
+                return lhs.Start < rhs.Start;
+              }
+              return lhs.End < rhs.End;
+            });
+  intervals.erase(std::unique(intervals.begin(), intervals.end(),
+                              [](const EhFrameFdeInterval &lhs,
+                                 const EhFrameFdeInterval &rhs) {
+                                return lhs.Start == rhs.Start &&
+                                       lhs.End == rhs.End;
+                              }),
+                  intervals.end());
+  return intervals;
+}
+
+void sortAndPruneBlocks(std::vector<NativeBasicBlock> &blocks) {
+  std::sort(blocks.begin(), blocks.end(),
+            [](const NativeBasicBlock &lhs, const NativeBasicBlock &rhs) {
+              return lhs.Start < rhs.Start;
+            });
+  std::set<uint64_t> blockStarts;
+  for (const NativeBasicBlock &block : blocks) {
+    blockStarts.insert(block.Start);
+  }
+  for (NativeBasicBlock &block : blocks) {
+    block.Successors.erase(
+        std::remove_if(block.Successors.begin(), block.Successors.end(),
+                       [&](uint64_t successor) {
+                         return blockStarts.count(successor) == 0;
+                       }),
+        block.Successors.end());
+    std::sort(block.Successors.begin(), block.Successors.end());
+    block.Successors.erase(
+        std::unique(block.Successors.begin(), block.Successors.end()),
+        block.Successors.end());
+  }
+}
+
+bool recomputeRangeFromBlocks(NativeFunction &function) {
+  if (function.Blocks.empty()) {
+    return false;
+  }
+  uint64_t rangeStart = std::numeric_limits<uint64_t>::max();
+  uint64_t rangeEnd = 0;
+  for (const NativeBasicBlock &block : function.Blocks) {
+    if (block.Start >= block.End) {
+      return false;
+    }
+    rangeStart = std::min(rangeStart, block.Start);
+    rangeEnd = std::max(rangeEnd, block.End);
+  }
+  function.RangeStart = rangeStart;
+  function.RangeEnd = rangeEnd;
+  return rangeStart < rangeEnd;
+}
+
+// Split blocks that belong to a distinct .eh_frame FDE out of GTIRB functions
+// that ddisasm merged with the FDE's owner (cross-FDE tail-jump targets such
+// as Os/cat quotearg_style and O2/dir filemodestring).  A block group is
+// peeled only when the FDE interval [fdeStart, fdeEnd) satisfies all of:
+// fdeStart != entry, entry is outside the interval, fdeStart is itself a
+// block start of the merged function, and fdeStart is not already an
+// independent NativeFunction.  Blocks starting inside the interval move as a
+// whole; blocks starting before it (even if they span fdeStart) stay, which
+// is why a non-block-start fdeStart never splits.  The merged function keeps
+// its entry block and is left untouched when no candidate qualifies or when
+// peeling would remove the entry block.  Returns the number of new functions
+// created.  Entries and intervals are processed in address order so the
+// result is deterministic.
+uint64_t splitGtirbFunctionsAtEhFrameFdes(NativeProgramState &state) {
+  const std::vector<EhFrameFdeInterval> intervals =
+      collectEhFrameFdeIntervals(state);
+  if (intervals.empty()) {
+    return 0;
+  }
+
+  std::vector<uint64_t> entries;
+  entries.reserve(state.functions().size());
+  for (const auto &[entry, function] : state.functions()) {
+    (void)function;
+    entries.push_back(entry);
+  }
+
+  uint64_t created = 0;
+  for (uint64_t entry : entries) {
+    const NativeFunction *current = state.functionAt(entry);
+    if (current == nullptr || current->Source != "gtirb-ddisasm" ||
+        current->Blocks.empty()) {
+      continue;
+    }
+    const NativeFunction original = *current;
+
+    std::set<uint64_t> blockStarts;
+    for (const NativeBasicBlock &block : original.Blocks) {
+      blockStarts.insert(block.Start);
+    }
+    if (blockStarts.count(original.Entry) == 0) {
+      continue;
+    }
+
+    std::vector<EhFrameFdeInterval> candidates;
+    for (const EhFrameFdeInterval &interval : intervals) {
+      if (interval.Start == original.Entry) {
+        continue;
+      }
+      if (original.Entry >= interval.Start &&
+          original.Entry < interval.End) {
+        continue;
+      }
+      if (blockStarts.count(interval.Start) == 0) {
+        continue;
+      }
+      if (state.functionAt(interval.Start) != nullptr) {
+        continue;
+      }
+      candidates.push_back(interval);
+    }
+    if (candidates.empty()) {
+      continue;
+    }
+
+    // Assign every block to the first candidate interval containing its
+    // start (intervals sorted by start, deterministic under overlap);
+    // blocks in no candidate interval stay with the original function.
+    std::vector<std::vector<NativeBasicBlock>> peeledBlocks(candidates.size());
+    std::vector<NativeBasicBlock> remainingBlocks;
+    for (const NativeBasicBlock &block : original.Blocks) {
+      size_t owner = candidates.size();
+      for (size_t index = 0; index < candidates.size(); ++index) {
+        if (block.Start >= candidates[index].Start &&
+            block.Start < candidates[index].End) {
+          owner = index;
+          break;
+        }
+      }
+      if (owner < candidates.size()) {
+        peeledBlocks[owner].push_back(block);
+      } else {
+        remainingBlocks.push_back(block);
+      }
+    }
+
+    bool hasEntryBlock = false;
+    for (const NativeBasicBlock &block : remainingBlocks) {
+      hasEntryBlock |= block.Start == original.Entry;
+    }
+    if (remainingBlocks.empty() || !hasEntryBlock) {
+      continue;
+    }
+
+    sortAndPruneBlocks(remainingBlocks);
+    NativeFunction remainder = original;
+    remainder.Blocks = remainingBlocks;
+    if (!recomputeRangeFromBlocks(remainder)) {
+      continue;
+    }
+
+    std::vector<NativeFunction> peeled;
+    bool valid = true;
+    for (size_t index = 0; index < candidates.size(); ++index) {
+      if (peeledBlocks[index].empty()) {
+        continue;
+      }
+      std::vector<NativeBasicBlock> blocks = peeledBlocks[index];
+      sortAndPruneBlocks(blocks);
+      NativeFunction piece;
+      piece.Entry = candidates[index].Start;
+      piece.Blocks = std::move(blocks);
+      piece.Source = kEhFrameTailSplitSource;
+      auto seedIterator = state.functionSeeds().find(piece.Entry);
+      if (seedIterator != state.functionSeeds().end()) {
+        piece.Name = seedIterator->second.PrimaryName;
+        piece.IsExternallyVisible = seedIterator->second.IsExternallyVisible;
+      }
+      if (!recomputeRangeFromBlocks(piece) ||
+          !state.isExecutableAddress(piece.Entry)) {
+        valid = false;
+        break;
+      }
+      peeled.push_back(std::move(piece));
+    }
+    if (!valid || peeled.empty()) {
+      continue;
+    }
+
+    state.removeFunction(original.Entry);
+    if (!state.addFunction(remainder)) {
+      // Remainder was pre-validated from the original blocks; restore the
+      // original rather than lose code if adding it somehow still fails.
+      state.addFunction(original);
+      continue;
+    }
+    for (NativeFunction &piece : peeled) {
+      state.addFunctionSeed(piece.Entry, piece.RangeEnd - piece.RangeStart,
+                            piece.Name, kEhFrameTailSplitSource,
+                            NativeFunctionConfidence::High);
+      if (state.addFunction(piece)) {
+        ++created;
+      } else {
+        state.addNote("eh-frame tail split could not add function at " +
+                      hexAddress(piece.Entry));
+      }
+    }
+  }
+  return created;
+}
+
+class EhFrameFdeTailSplitAnalyzer final : public NativeAnalyzer {
+public:
+  std::string name() const override { return "EhFrameFdeTailSplitAnalyzer"; }
+  // Runs immediately after GtirbFunctionFactsAnalyzer (55) and before Sleigh
+  // seed decode (60), so split-off entries are decoded as their own functions
+  // and CFG successors are attached per split function.
+  int priority() const override { return 56; }
+
+  void run(NativeProgramState &state, NativeAnalysisManager &) override {
+    (void)splitGtirbFunctionsAtEhFrameFdes(state);
+  }
+};
+
+} // namespace
+
 class GtirbFunctionFactsAnalyzer final : public NativeAnalyzer {
 public:
   explicit GtirbFunctionFactsAnalyzer(NativeGtirbDecodeOptions options)
@@ -33,9 +293,17 @@ public:
       uint64_t functionCount = 0;
       uint64_t blockCount = 0;
       uint64_t edgeCount = 0;
+      // Import every module's functions first, then split cross-FDE tail
+      // targets out before cfg edges are attached, so successors and flow
+      // xrefs are computed against the split functions (a tail jmp into a
+      // split-off FDE becomes a flow xref, not a local successor).
       for (gtirb::Module &module : (*loaded)->modules()) {
         importFunctions(state, context, module, Options.RuntimeFilter,
                         functionCount, blockCount);
+      }
+      uint64_t splitCount = splitGtirbFunctionsAtEhFrameFdes(state);
+      functionCount += splitCount;
+      for (gtirb::Module &module : (*loaded)->modules()) {
         importCfgEdges(state, module, edgeCount);
       }
       uint64_t fallbackCount = importSeedRanges(state, Options.RuntimeFilter);
@@ -45,7 +313,8 @@ public:
                     std::to_string(blockCount) + " blocks, " +
                     std::to_string(edgeCount) + " cfg edges, " +
                     std::to_string(fallbackCount) +
-                    " seed-range fallbacks");
+                    " seed-range fallbacks, " + std::to_string(splitCount) +
+                    " eh-frame tail splits");
       return true;
     };
 
@@ -437,6 +706,10 @@ private:
 std::unique_ptr<NativeAnalyzer> createGtirbFunctionFactsAnalyzer(
     NativeGtirbDecodeOptions options) {
   return std::make_unique<GtirbFunctionFactsAnalyzer>(std::move(options));
+}
+
+std::unique_ptr<NativeAnalyzer> createEhFrameFdeTailSplitAnalyzer() {
+  return std::make_unique<EhFrameFdeTailSplitAnalyzer>();
 }
 
 } // namespace notdec::bin2llvm
