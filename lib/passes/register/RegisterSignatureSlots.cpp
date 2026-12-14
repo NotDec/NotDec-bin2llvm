@@ -1167,10 +1167,13 @@ bool isNativeLocalDefinitionValueImpl(llvm::Value *value,
     if (!info) {
       return true;
     }
-    // 跨寄存器搬运上一次调用返回值（call_out(@RAX) → call_in(@R9)）是调用者
-    // 显式写入 slotGlobal 的新值；只有同寄存器 CallOut 才是未改动的 stale
-    // clobber。Entry/Exit 等边界仍按透传处理。
-    return info->Kind == NativeRegisterBoundaryKind::CallOut &&
+    // 跨寄存器搬运（call_out(@RAX) → call_in(@R9)，或入口值
+    // entry(@R9) → call_in(@RCX)）是调用者/本函数显式写入 slotGlobal 的新
+    // 值；只有同寄存器边界才是未改动的透传（同寄存器 CallOut 是 stale
+    // clobber，同寄存器 Entry 是未触碰的入口寄存器），绝不能算本地定义。
+    // Phase 2 的变参尾巴初始观察与 Phase 3 的尾巴过滤共用这一判据。
+    return (info->Kind == NativeRegisterBoundaryKind::CallOut ||
+            info->Kind == NativeRegisterBoundaryKind::Entry) &&
            slotGlobal != nullptr && info->Global != slotGlobal;
   }
   if (auto *cast = llvm::dyn_cast<llvm::CastInst>(value)) {

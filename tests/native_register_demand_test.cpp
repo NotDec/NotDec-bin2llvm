@@ -3027,9 +3027,11 @@ bool testSelfEntryBoolReturnWithEntryLowByteKeepsFullLiveOut() {
 }
 
 // 外部 vararg 调用点：!notdec.external_inputs 声明 fixed=3 (RDI/RSI/RDX)、
-// vararg=1。第 6 个 ABI 输入槽 R9 上的未触碰入口值（%R10.entry）不是实参
-// 证据，不能拉起 R10 的入口形参；第 4 槽 RCX 上的本地计算仍必须观察。
-bool testExternalVarArgUntouchedTailDoesNotDemandEntry() {
+// vararg=1。第 6 个 ABI 输入槽 R9 上的同寄存器未触碰入口值（%R9.entry）是
+// 未改动的透传、不是实参证据，不能拉起 R9 的入口形参（跨寄存器 Entry 拷贝
+// 则相反，见 testCrossFunctionExternalVarArgEntryCopyDemandsCallerParam）；
+// 第 4 槽 RCX 上的本地计算仍必须观察。
+bool testExternalVarArgSameRegisterEntryTailDoesNotDemandEntry() {
   llvm::LLVMContext context;
   llvm::Module module("demand-external-vararg-tail", context);
   attachTestAbiWithInputs(module, {"RDI", "RSI", "RDX", "RCX", "R8", "R9"});
@@ -3039,7 +3041,6 @@ bool testExternalVarArgUntouchedTailDoesNotDemandEntry() {
   llvm::GlobalVariable *rcx = createRegisterGlobal(module, "RCX");
   llvm::GlobalVariable *r8 = createRegisterGlobal(module, "R8");
   llvm::GlobalVariable *r9 = createRegisterGlobal(module, "R9");
-  llvm::GlobalVariable *r10 = createRegisterGlobal(module, "R10");
   // metadata 形状按 unit 名解析，引用到的 ABI 寄存器必须存在。
   createRegisterGlobal(module, "RDI");
   createRegisterGlobal(module, "RSI");
@@ -3067,9 +3068,10 @@ bool testExternalVarArgUntouchedTailDoesNotDemandEntry() {
       module);
   llvm::BasicBlock *entry = llvm::BasicBlock::Create(context, "entry", caller);
   llvm::IRBuilder<> builder(entry);
-  llvm::Value *r10Entry = notdec::bin2llvm::createNativeRegisterBoundary(
-      builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, r10,
-      i64Type, 64, 0, nullptr, "R10.entry");
+  // 同寄存器 entry：R9 槽里就是 R9 自己的入口值，本函数从未改写它。
+  llvm::Value *r9Entry = notdec::bin2llvm::createNativeRegisterBoundary(
+      builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, r9,
+      i64Type, 64, 0, nullptr, "R9.entry");
   llvm::Value *r8Entry = notdec::bin2llvm::createNativeRegisterBoundary(
       builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, r8, i64Type,
       64, 0, nullptr, "R8.entry");
@@ -3080,7 +3082,7 @@ bool testExternalVarArgUntouchedTailDoesNotDemandEntry() {
   notdec::bin2llvm::setNativeRegisterCallsiteId(*call, callsiteId);
   notdec::bin2llvm::createNativeRegisterBoundary(
       builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn, r9, i64Type,
-      64, 0, r10Entry, "R9.call_in", callsiteId);
+      64, 0, r9Entry, "R9.call_in", callsiteId);
   notdec::bin2llvm::createNativeRegisterBoundary(
       builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn, rcx,
       i64Type, 64, 0, localArg, "RCX.call_in", callsiteId);
@@ -3095,9 +3097,10 @@ bool testExternalVarArgUntouchedTailDoesNotDemandEntry() {
   const auto *facts = functionFacts(summary, "external_vararg_caller");
   bool ok = expect(facts != nullptr, "external vararg caller facts missing");
   if (facts != nullptr) {
-    const auto *r10Facts = registerFacts(*facts, "R10");
-    ok &= expect(r10Facts != nullptr && r10Facts->EntryDemanded.isZero(),
-                 "untouched external vararg tail demanded an R10 entry param");
+    const auto *r9Facts = registerFacts(*facts, "R9");
+    ok &= expect(r9Facts == nullptr || r9Facts->EntryDemanded.isZero(),
+                 "same-register untouched external vararg tail demanded an "
+                 "R9 entry param");
     const auto *r8Facts = registerFacts(*facts, "R8");
     ok &= expect(r8Facts != nullptr && !r8Facts->EntryDemanded.isZero(),
                  "local definition in the external vararg tail was not "
@@ -3105,6 +3108,114 @@ bool testExternalVarArgUntouchedTailDoesNotDemandEntry() {
   }
   return ok && verifyOk(module,
                         "module failed verifier after external vararg tail");
+}
+
+// 跨函数外部变参尾巴：caller（入口 %R8）调用 callee（%RDI、%R9），callee 把
+// 入口 %R9 搬进 %RCX 作为已知外部变参 @error(i64,i64,i64,...) 的第 4 个
+// 变参。Phase 2 的变参尾巴初始观察必须接受跨寄存器 Entry 拷贝
+// entry(@R9) → call_in(@RCX)，把 R9 提升为 callee 形参，再沿调用点的
+// call_in(@R9, entry(@R8)) 反传成 caller 的 R8 形参。否则 callee 只能在
+// Phase 3 事后追加 R9 形参，caller 没有对应形参只能传 0。
+bool testCrossFunctionExternalVarArgEntryCopyDemandsCallerParam() {
+  llvm::LLVMContext context;
+  llvm::Module module("demand-cross-function-vararg-entry-copy", context);
+  attachTestAbiWithInputs(module, {"RDI", "RSI", "RDX", "RCX", "R8", "R9"});
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  // @error 的已知原型 fixed=3（RDI/RSI/RDX）：三个 unit 必须存在。
+  llvm::GlobalVariable *rsi = createRegisterGlobal(module, "RSI");
+  llvm::GlobalVariable *rdx = createRegisterGlobal(module, "RDX");
+  llvm::GlobalVariable *rcx = createRegisterGlobal(module, "RCX");
+  llvm::GlobalVariable *r8 = createRegisterGlobal(module, "R8");
+  llvm::GlobalVariable *r9 = createRegisterGlobal(module, "R9");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "cross_function_vararg_sink");
+
+  llvm::Function *error = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, true),
+      llvm::GlobalValue::ExternalLinkage, "error", module);
+
+  llvm::Function *callee = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "cross_function_vararg_callee",
+      module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", callee));
+    llvm::Value *fmt = loadRegister(builder, rdi, "RDI", "fmt");
+    builder.CreateStore(fmt, sink);
+    // error 的第 2/3 个固定参数是本地常量（真实代码里会显式写入），
+    // 只有 RDI 走入口形参，R9 走第 4 个变参槽。
+    storeRegister(builder, rsi, llvm::ConstantInt::get(i64Type, 1), "RSI");
+    storeRegister(builder, rdx, llvm::ConstantInt::get(i64Type, 0), "RDX");
+    // callee 显式把入口 %R9 搬进 %RCX 作为 @error 的第 4 个变参。
+    storeRegister(builder, rcx,
+                  loadRegister(builder, r9, "R9", "r9.entry"), "RCX");
+    builder.CreateCall(error->getFunctionType(), error);
+    builder.CreateRetVoid();
+  }
+
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "cross_function_vararg_caller",
+      module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", caller));
+    // caller 把自己的入口 %R8 搬进 %R9 传给 callee 的第 2 个形参。
+    storeRegister(builder, r9,
+                  loadRegister(builder, r8, "R8", "r8.entry"), "R9");
+    builder.CreateCall(callee);
+    builder.CreateRetVoid();
+  }
+
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+
+  const auto *calleeFacts =
+      functionFacts(summary, "cross_function_vararg_callee");
+  const auto *callerFacts =
+      functionFacts(summary, "cross_function_vararg_caller");
+  bool ok = expect(calleeFacts != nullptr && callerFacts != nullptr,
+                   "cross-function vararg demand facts missing");
+  if (calleeFacts != nullptr) {
+    const auto *r9Facts = registerFacts(*calleeFacts, "R9");
+    ok &= expect(r9Facts != nullptr && !r9Facts->EntryDemanded.isZero(),
+                 "cross-register Entry vararg tail did not demand the callee "
+                 "R9 entry parameter");
+  }
+  if (callerFacts != nullptr) {
+    const auto *r8Facts = registerFacts(*callerFacts, "R8");
+    ok &= expect(r8Facts != nullptr && !r8Facts->EntryDemanded.isZero(),
+                 "callee R9 demand was not propagated back to the caller R8 "
+                 "entry parameter");
+  }
+  // Phase 2 的签名形状必须已经含 callee 的 R9 槽（而不是等 Phase 3 追加）。
+  const auto *calleeShape = functionShape(summary, "cross_function_vararg_callee");
+  const auto *callerShape = functionShape(summary, "cross_function_vararg_caller");
+  ok &= expect(calleeShape != nullptr && calleeShape->Params == 2 &&
+                   calleeShape->ParamWidths.count("R9") != 0,
+               "callee phase 2 shape is missing the R9 register parameter");
+  ok &= expect(callerShape != nullptr && callerShape->ParamWidths.count("R8") != 0,
+               "caller phase 2 shape is missing the R8 register parameter");
+  // 调用点的入口通道必须由 call_in(@R9, entry(@R8)) 完整承载，不能留到
+  // Phase 3 补寄存器读。
+  llvm::Function *callerFn = module.getFunction("cross_function_vararg_caller");
+  llvm::GlobalVariable *r9Global = module.getGlobalVariable("R9");
+  ok &= expect(callerFn != nullptr && r9Global != nullptr &&
+                   callInCoverage(*callerFn, r9Global).isAllOnes(),
+               "cross-function callee callsite is missing an R9 entry "
+               "channel");
+  ok &= expect(summary.MissingEntryChannelBits == 0,
+               "cross-function vararg demand left missing entry channel bits");
+  return ok &&
+         verifyOk(module,
+                  "module failed verifier after cross-function vararg demand");
 }
 
 // 非 vararg caller 连续两次调用内部 vararg callee（fixed_gp=1）。第二次
@@ -5495,7 +5606,8 @@ int main() {
   ok &= testSelfEntryBoolReturnAndShapeNarrowsToI8();
   ok &= testSelfEntryBoolReturnOrShapeNarrowsToI8();
   ok &= testSelfEntryBoolReturnWithEntryLowByteKeepsFullLiveOut();
-  ok &= testExternalVarArgUntouchedTailDoesNotDemandEntry();
+  ok &= testExternalVarArgSameRegisterEntryTailDoesNotDemandEntry();
+  ok &= testCrossFunctionExternalVarArgEntryCopyDemandsCallerParam();
   ok &= testInternalVarArgSkipsCallOutTailWhenCallerDoesNotUseReg();
   ok &= testInternalVarArgCrossRegisterCallOutMoveIsObserved();
   ok &= testX87St0CallOutObservedByStore();

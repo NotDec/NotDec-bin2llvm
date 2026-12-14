@@ -1,9 +1,29 @@
 #include "RegisterTestHarness.h"
 #include "notdec-bin2llvm/passes/register/NativeInterfacePruning.h"
 #include "notdec-bin2llvm/passes/register/NativeLocalRegisterSSA.h"
+#include "notdec-bin2llvm/passes/register/NativeRegisterDemandAnalysis.h"
 #include "notdec-bin2llvm/passes/register/NativeRegisterInterfaceRewrite.h"
 
 namespace {
+
+const notdec::bin2llvm::NativeRegisterDemandFunctionFacts *
+functionFacts(const notdec::bin2llvm::NativeRegisterDemandSummary &summary,
+              llvm::StringRef name) {
+  for (const auto &function : summary.Functions) {
+    if (function.FunctionName == name) {
+      return &function;
+    }
+  }
+  return nullptr;
+}
+
+const notdec::bin2llvm::NativeRegisterDemandRegisterFacts *
+registerFacts(
+    const notdec::bin2llvm::NativeRegisterDemandFunctionFacts &function,
+    llvm::StringRef name) {
+  auto it = function.Registers.find(name.str());
+  return it == function.Registers.end() ? nullptr : &it->second;
+}
 
 bool testI386NativeFrameOutgoingVarArgPrefixIsBound() {
   llvm::LLVMContext context;
@@ -708,6 +728,138 @@ bool testKnownVarArgCrossRegisterEntryCopyReachesTailE2E() {
                     call->getArgOperand(3) == rdiParam,
                 "gmp_die_like RCX vararg is not the RDI entry parameter") &&
          verifyOk(module, "module failed verifier after gmp_die_like rewrite");
+}
+
+// 跨函数端到端：caller（入口 %R8）→ callee（%RDI、%R9）→ @error 变参。
+// callee 把入口 %R9 搬进 %RCX 作为 error 的第 4 个变参。Phase 2 必须在
+// Phase 3 之前就把 R9 提升为 callee 形参，并沿 call_in(@R9, entry @R8)
+// 反传成 caller 的 R8 形参；Phase 3 的调用点必须按 ABI 顺序把 caller 的
+// R8 实参传给 callee 的 R9（不是补常量 0，也不能落到 stack+8 之后）。
+bool testCrossFunctionVarArgEntryCopyForwardsCallerRegisterE2E() {
+  llvm::LLVMContext context;
+  llvm::Module module("vararg-cross-function-entry-copy-e2e", context);
+  attachTestAbiWithInputs(module, {"RDI", "RSI", "RDX", "RCX", "R8", "R9"});
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rsi = createRegisterGlobal(module, "RSI");
+  llvm::GlobalVariable *rdx = createRegisterGlobal(module, "RDX");
+  llvm::GlobalVariable *rcx = createRegisterGlobal(module, "RCX");
+  llvm::GlobalVariable *r8 = createRegisterGlobal(module, "R8");
+  llvm::GlobalVariable *r9 = createRegisterGlobal(module, "R9");
+  auto *i64 = llvm::Type::getInt64Ty(context);
+  auto *sink = new llvm::GlobalVariable(
+      module, i64, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "cross_function_vararg_e2e_sink");
+
+  llvm::Function *error = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, true),
+      llvm::GlobalValue::ExternalLinkage, "error", module);
+  auto *calleeType = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+
+  llvm::Function *callee = llvm::Function::Create(
+      calleeType, llvm::GlobalValue::InternalLinkage,
+      "cross_function_vararg_callee", module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", callee));
+    builder.CreateStore(loadRegister(builder, rdi, "RDI", "fmt"), sink);
+    storeRegister(builder, rsi, llvm::ConstantInt::get(i64, 1), "RSI");
+    storeRegister(builder, rdx, llvm::ConstantInt::get(i64, 0), "RDX");
+    // callee 显式把入口 %R9 搬进 %RCX 作为 @error 的第 4 个变参。
+    storeRegister(builder, rcx,
+                  loadRegister(builder, r9, "R9", "r9.entry"), "RCX");
+    builder.CreateCall(error->getFunctionType(), error);
+    builder.CreateRetVoid();
+  }
+
+  llvm::Function *caller = llvm::Function::Create(
+      calleeType, llvm::GlobalValue::InternalLinkage,
+      "cross_function_vararg_caller", module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", caller));
+    // caller 把自己的入口 %R8 搬进 %R9 传给 callee 的第 2 个形参。
+    storeRegister(builder, r9,
+                  loadRegister(builder, r8, "R8", "r8.entry"), "R9");
+    builder.CreateCall(callee);
+    builder.CreateRetVoid();
+  }
+
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  // Phase 2 单独取一次事实：形参必须在 Phase 3 之前就已确定。
+  notdec::bin2llvm::NativeRegisterDemandSummary demand =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+  bool phase2Ok = true;
+  const auto *calleeDemand =
+      functionFacts(demand, "cross_function_vararg_callee");
+  const auto *callerDemand =
+      functionFacts(demand, "cross_function_vararg_caller");
+  phase2Ok &=
+      expect(calleeDemand != nullptr &&
+                 registerFacts(*calleeDemand, "R9") != nullptr &&
+                 !registerFacts(*calleeDemand, "R9")->EntryDemanded.isZero(),
+             "phase 2 did not demand the callee R9 entry parameter");
+  phase2Ok &=
+      expect(callerDemand != nullptr &&
+                 registerFacts(*callerDemand, "R8") != nullptr &&
+                 !registerFacts(*callerDemand, "R8")->EntryDemanded.isZero(),
+             "phase 2 did not propagate the callee R9 demand to caller R8");
+  if (!phase2Ok) {
+    if (::getenv("NOTDEC_DEBUG_VARARG_E2E") != nullptr) {
+      module.print(llvm::errs(), nullptr);
+    }
+    return false;
+  }
+
+  notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_VARARG_E2E") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  llvm::Function *rewrittenCallee =
+      module.getFunction("cross_function_vararg_callee");
+  llvm::Function *rewrittenCaller =
+      module.getFunction("cross_function_vararg_caller");
+  llvm::Argument *calleeR9Param = nullptr;
+  unsigned calleeR9Index = 0;
+  llvm::Argument *callerR8Param = nullptr;
+  llvm::CallInst *calleeCall = nullptr;
+  if (rewrittenCallee != nullptr) {
+    unsigned index = 0;
+    for (llvm::Argument &arg : rewrittenCallee->args()) {
+      if (arg.getName().contains("R9")) {
+        calleeR9Param = &arg;
+        calleeR9Index = index;
+      }
+      ++index;
+    }
+  }
+  if (rewrittenCaller != nullptr) {
+    for (llvm::Argument &arg : rewrittenCaller->args()) {
+      if (arg.getName().contains("R8")) {
+        callerR8Param = &arg;
+      }
+    }
+    for (llvm::Instruction &inst : llvm::instructions(rewrittenCaller)) {
+      auto *candidate = llvm::dyn_cast<llvm::CallInst>(&inst);
+      if (candidate != nullptr && candidate->getCalledFunction() != nullptr &&
+          candidate->getCalledFunction()->getName() ==
+              "cross_function_vararg_callee") {
+        calleeCall = candidate;
+      }
+    }
+  }
+  return expect(rewrittenCallee != nullptr && calleeR9Param != nullptr,
+                "callee lost its R9 entry parameter") &&
+         expect(rewrittenCaller != nullptr && callerR8Param != nullptr,
+                "caller lost its R8 entry parameter") &&
+         expect(calleeCall != nullptr && calleeCall->arg_size() == 2,
+                "caller passed the wrong number of arguments to callee") &&
+         expect(calleeCall != nullptr && calleeCall->arg_size() > calleeR9Index &&
+                    calleeCall->getArgOperand(calleeR9Index) == callerR8Param,
+                "caller did not forward its R8 parameter as the callee R9 "
+                "argument") &&
+         verifyOk(module,
+                  "module failed verifier after cross-function vararg rewrite");
 }
 
 // O0/b2sum::rpl_fcntl_DUPFD (FUN_ee60) 真实形态端到端：
@@ -4302,6 +4454,7 @@ int main() {
   ok &= testKnownVarArgDoesNotReuseStaleCallerSavedTail();
   ok &= testKnownVarArgUsesSseCountForFloatTail();
   ok &= testKnownVarArgCrossRegisterEntryCopyReachesTailE2E();
+  ok &= testCrossFunctionVarArgEntryCopyForwardsCallerRegisterE2E();
   ok &= testKnownVarArgNarrowFrameCopyReachesFcntlE2E();
   ok &= testKnownVarArgZeroTailKeepsConstantZero();
   ok &= testKnownVarArgUnknownPhiTailUsesBareRead();
