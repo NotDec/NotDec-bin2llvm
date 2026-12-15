@@ -31,6 +31,7 @@ add_library(notdec-bin2llvm-core STATIC
   passes/register/NativeRegisterInterfaceRewrite.cpp
   passes/register/NativeRegisterElimination.cpp
   passes/register/NativeRegisterFinalCleanup.cpp
+  passes/register/NativeRegisterPhiCoalescing.cpp
   passes/register/NativeRegisterPostRewritePeephole.cpp
   passes/register/NativeRegisterPreSummaryPeephole.cpp
   passes/register/NativeRegisterSummary.cpp

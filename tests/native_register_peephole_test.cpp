@@ -1,6 +1,18 @@
 #include "RegisterTestHarness.h"
+#include "llvm/IR/InstrTypes.h"
 
 namespace {
+
+llvm::MDNode *summaryPhiMetadataWithOffset(llvm::LLVMContext &context,
+                                           const std::string &name,
+                                           uint64_t bitOffset) {
+  llvm::Metadata *fields[] = {
+      llvm::MDString::get(context, "name=" + name),
+      llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(
+          llvm::Type::getInt64Ty(context), bitOffset)),
+  };
+  return llvm::MDNode::get(context, fields);
+}
 
 bool testDeadFlagStoreBeforeCallIsRemoved() {
   llvm::LLVMContext context;
@@ -479,20 +491,20 @@ bool testBranchPartialReadUsesNarrowRangePhi() {
   builder.CreateCall(
       partialWrite,
       {rax, llvm::ConstantInt::get(llvm::Type::getInt32Ty(context), 7),
-       llvm::ConstantInt::get(llvm::Type::getInt64Ty(context), 0)});
+       llvm::ConstantInt::get(llvm::Type::getInt64Ty(context), 32)});
   builder.CreateBr(merge);
 
   builder.SetInsertPoint(right);
   builder.CreateCall(
       partialWrite,
       {rax, llvm::ConstantInt::get(llvm::Type::getInt32Ty(context), 11),
-       llvm::ConstantInt::get(llvm::Type::getInt64Ty(context), 0)});
+       llvm::ConstantInt::get(llvm::Type::getInt64Ty(context), 32)});
   builder.CreateBr(merge);
 
   builder.SetInsertPoint(merge);
   llvm::Value *after = builder.CreateCall(
       partialRead,
-      {rax, llvm::ConstantInt::get(llvm::Type::getInt64Ty(context), 0)},
+      {rax, llvm::ConstantInt::get(llvm::Type::getInt64Ty(context), 32)},
       "after_partial");
   builder.CreateStore(after, sink);
   builder.CreateRetVoid();
@@ -517,9 +529,9 @@ bool testBranchPartialReadUsesNarrowRangePhi() {
 
   return expect(summary.LoadsReplaced >= 1,
                 "branch partial read was not replaced") &&
-         // 原读（offset 0）必须被折进 range phi；没被写过的位保留成入口寄存器读。
+         // 原读（offset 32）必须被折进 range phi；没被写过的低 32 位保留入口值。
          expect(rewritten == nullptr ||
-                    countPartialReadCalls(*rewritten, rax, 0, 32) == 0,
+                    countPartialReadCalls(*rewritten, rax, 32, 32) == 0,
                 "branch partial read helper call remained") &&
          expect(summary.PhisCreated >= 1,
                 "branch partial read did not create a range phi") &&
@@ -567,14 +579,14 @@ bool testBranchFullLoadAfterPartialWriteUsesNarrowRangePhi() {
   builder.CreateCall(
       partialWrite,
       {rax, llvm::ConstantInt::get(llvm::Type::getInt32Ty(context), 7),
-       llvm::ConstantInt::get(llvm::Type::getInt64Ty(context), 0)});
+       llvm::ConstantInt::get(llvm::Type::getInt64Ty(context), 32)});
   builder.CreateBr(merge);
 
   builder.SetInsertPoint(right);
   builder.CreateCall(
       partialWrite,
       {rax, llvm::ConstantInt::get(llvm::Type::getInt32Ty(context), 11),
-       llvm::ConstantInt::get(llvm::Type::getInt64Ty(context), 0)});
+       llvm::ConstantInt::get(llvm::Type::getInt64Ty(context), 32)});
   builder.CreateBr(merge);
 
   builder.SetInsertPoint(merge);
@@ -643,7 +655,7 @@ bool testLoopPartialWriteUsesNarrowRangePhi() {
   builder.CreateCall(
       partialWrite,
       {rax, llvm::ConstantInt::get(llvm::Type::getInt32Ty(context), 0),
-       llvm::ConstantInt::get(llvm::Type::getInt64Ty(context), 0)});
+       llvm::ConstantInt::get(llvm::Type::getInt64Ty(context), 32)});
   builder.CreateBr(header);
 
   builder.SetInsertPoint(header);
@@ -654,20 +666,20 @@ bool testLoopPartialWriteUsesNarrowRangePhi() {
   builder.SetInsertPoint(body);
   llvm::Value *current = builder.CreateCall(
       partialRead,
-      {rax, llvm::ConstantInt::get(llvm::Type::getInt64Ty(context), 0)},
+      {rax, llvm::ConstantInt::get(llvm::Type::getInt64Ty(context), 32)},
       "current");
   llvm::Value *next = builder.CreateAdd(
       current, llvm::ConstantInt::get(llvm::Type::getInt32Ty(context), 1),
       "next");
   builder.CreateCall(
       partialWrite,
-      {rax, next, llvm::ConstantInt::get(llvm::Type::getInt64Ty(context), 0)});
+      {rax, next, llvm::ConstantInt::get(llvm::Type::getInt64Ty(context), 32)});
   builder.CreateBr(header);
 
   builder.SetInsertPoint(exit);
   llvm::Value *after = builder.CreateCall(
       partialRead,
-      {rax, llvm::ConstantInt::get(llvm::Type::getInt64Ty(context), 0)},
+      {rax, llvm::ConstantInt::get(llvm::Type::getInt64Ty(context), 32)},
       "after");
   builder.CreateStore(after, sink);
   builder.CreateRetVoid();
@@ -694,8 +706,8 @@ bool testLoopPartialWriteUsesNarrowRangePhi() {
 
   return expect(summary.LoadsReplaced >= 2,
                 "loop partial reads were not replaced") &&
-         // 原读（offset 0）必须被折进 range phi；没被写过的位保留成入口寄存器读。
-         expect(countPartialReadCalls(*function, rax, 0, 32) == 0,
+         // 原读（offset 32）必须被折进 range phi；没被写过的低 32 位保留入口值。
+         expect(countPartialReadCalls(*function, rax, 32, 32) == 0,
                 "loop partial read helper call remained") &&
          expect(!hasPartialWriteCall(*function),
                 "loop partial write helper call remained") &&
@@ -2093,6 +2105,596 @@ bool testIntToPtrFromIntegerOrZeroPhiNotRecovered() {
                   "module failed verifier after unrelated inttoptr skip");
 }
 
+// 正例 1：菱形合流点的 i8+i8+i16+i32 四片 PHI 合并为单个 i64 PHI，
+// 随后 recoverPtrToIntChains 能把合流后的 inttoptr 恢复成指针 PHI。
+bool testPhiCoalescingDiamondFourSlices() {
+  llvm::LLVMContext context;
+  llvm::Module module("post-rewrite-phi-coalesce-diamond", context);
+  module.setDataLayout("e-p:64:64:64");
+  auto *voidType = llvm::Type::getVoidTy(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  auto *i1Type = llvm::Type::getInt1Ty(context);
+  auto *i8Type = llvm::Type::getInt8Ty(context);
+  auto *i16Type = llvm::Type::getInt16Ty(context);
+  auto *i32Type = llvm::Type::getInt32Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "phi_coalesce_sink");
+  auto *functionType = llvm::FunctionType::get(
+      voidType, {ptrType, ptrType, i1Type}, false);
+  llvm::Function *function = llvm::Function::Create(
+      functionType, llvm::GlobalValue::ExternalLinkage,
+      "phi_coalesce_diamond", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::BasicBlock *left =
+      llvm::BasicBlock::Create(context, "left", function);
+  llvm::BasicBlock *right =
+      llvm::BasicBlock::Create(context, "right", function);
+  llvm::BasicBlock *merge =
+      llvm::BasicBlock::Create(context, "merge", function);
+  llvm::BasicBlock *exit =
+      llvm::BasicBlock::Create(context, "exit", function);
+
+  llvm::IRBuilder<> entryBuilder(entry);
+  llvm::Value *srcA =
+      entryBuilder.CreatePtrToInt(function->getArg(0), i64Type, "src.a");
+  llvm::Value *srcB =
+      entryBuilder.CreatePtrToInt(function->getArg(1), i64Type, "src.b");
+  entryBuilder.CreateCondBr(function->getArg(2), left, right);
+
+  struct SplitValues {
+    llvm::Value *lo = nullptr;
+    llvm::Value *byte1 = nullptr;
+    llvm::Value *half = nullptr;
+    llvm::Value *high = nullptr;
+  };
+  auto emitSplits = [&](llvm::BasicBlock *block, llvm::Value *source,
+                        const char *prefix) {
+    llvm::IRBuilder<> builder(block);
+    SplitValues values;
+    values.lo = builder.CreateTrunc(source, i8Type, (std::string(prefix) + ".lo").c_str());
+    llvm::Value *shr1 = builder.CreateLShr(
+        source, llvm::ConstantInt::get(i64Type, 8),
+        (std::string(prefix) + ".s1").c_str());
+    values.byte1 =
+        builder.CreateTrunc(shr1, i8Type, (std::string(prefix) + ".b1").c_str());
+    llvm::Value *shr2 = builder.CreateLShr(
+        source, llvm::ConstantInt::get(i64Type, 16),
+        (std::string(prefix) + ".s2").c_str());
+    values.half = builder.CreateTrunc(shr2, i16Type,
+                                      (std::string(prefix) + ".w16").c_str());
+    llvm::Value *shr3 = builder.CreateLShr(
+        source, llvm::ConstantInt::get(i64Type, 32),
+        (std::string(prefix) + ".s3").c_str());
+    values.high = builder.CreateTrunc(shr3, i32Type,
+                                      (std::string(prefix) + ".w32").c_str());
+    builder.CreateBr(merge);
+    return values;
+  };
+  SplitValues leftValues = emitSplits(left, srcA, "left");
+  SplitValues rightValues = emitSplits(right, srcB, "right");
+
+  llvm::IRBuilder<> mergeBuilder(merge);
+  llvm::PHINode *p0 = mergeBuilder.CreatePHI(i8Type, 2, "RAX.range_summary_ssa");
+  llvm::PHINode *p1 = mergeBuilder.CreatePHI(i8Type, 2, "RAX.range_summary_ssa.1");
+  llvm::PHINode *p2 =
+      mergeBuilder.CreatePHI(i16Type, 2, "RAX.range_summary_ssa.2");
+  llvm::PHINode *p3 =
+      mergeBuilder.CreatePHI(i32Type, 2, "RAX.range_summary_ssa.3");
+  p0->addIncoming(leftValues.lo, left);
+  p0->addIncoming(rightValues.lo, right);
+  p0->setMetadata("notdec.register.summary_ssa.phi",
+                  summaryPhiMetadataWithOffset(context, "RAX", 0));
+  p1->addIncoming(leftValues.byte1, left);
+  p1->addIncoming(rightValues.byte1, right);
+  p1->setMetadata("notdec.register.summary_ssa.phi",
+                  summaryPhiMetadataWithOffset(context, "RAX", 8));
+  p2->addIncoming(leftValues.half, left);
+  p2->addIncoming(rightValues.half, right);
+  p2->setMetadata("notdec.register.summary_ssa.phi",
+                  summaryPhiMetadataWithOffset(context, "RAX", 16));
+  p3->addIncoming(leftValues.high, left);
+  p3->addIncoming(rightValues.high, right);
+  p3->setMetadata("notdec.register.summary_ssa.phi",
+                  summaryPhiMetadataWithOffset(context, "RAX", 32));
+
+  llvm::Value *z0 = mergeBuilder.CreateZExt(p0, i64Type, "concat.z0");
+  llvm::Value *z1 = mergeBuilder.CreateZExt(p1, i64Type, "concat.z1");
+  llvm::Value *sh1 = mergeBuilder.CreateShl(
+      z1, llvm::ConstantInt::get(i64Type, 8), "concat.sh1");
+  auto *or01 = llvm::cast<llvm::PossiblyDisjointInst>(
+      mergeBuilder.CreateOr(z0, sh1, "concat.or01"));
+  or01->setIsDisjoint(true);
+  llvm::Value *z2 = mergeBuilder.CreateZExt(p2, i64Type, "concat.z2");
+  llvm::Value *sh2 = mergeBuilder.CreateShl(
+      z2, llvm::ConstantInt::get(i64Type, 16), "concat.sh2");
+  auto *or012 = llvm::cast<llvm::PossiblyDisjointInst>(
+      mergeBuilder.CreateOr(or01, sh2, "concat.or012"));
+  or012->setIsDisjoint(true);
+  llvm::Value *z3 = mergeBuilder.CreateZExt(p3, i64Type, "concat.z3");
+  llvm::Value *sh3 = mergeBuilder.CreateShl(
+      z3, llvm::ConstantInt::get(i64Type, 32), "concat.sh3");
+  auto *root = llvm::cast<llvm::PossiblyDisjointInst>(
+      mergeBuilder.CreateOr(or012, sh3, "concat.root"));
+  root->setIsDisjoint(true);
+  llvm::Value *pointer =
+      mergeBuilder.CreateIntToPtr(root, ptrType, "merged.ptr");
+  llvm::Value *loaded =
+      mergeBuilder.CreateLoad(i64Type, pointer, "merged.load");
+  mergeBuilder.CreateStore(loaded, sink);
+  mergeBuilder.CreateStore(root, sink);
+  mergeBuilder.CreateBr(exit);
+
+  llvm::IRBuilder<> exitBuilder(exit);
+  exitBuilder.CreateRetVoid();
+
+  auto summary = notdec::bin2llvm::runNativeRegisterPostRewritePeephole(module);
+
+  llvm::PHINode *widePhi = nullptr;
+  unsigned summaryPhiCount = 0;
+  unsigned intToPtrCount = 0;
+  unsigned shlCount = 0;
+  unsigned orCount = 0;
+  for (llvm::Instruction &inst : llvm::instructions(function)) {
+    if (auto *phi = llvm::dyn_cast<llvm::PHINode>(&inst)) {
+      if (phi->getMetadata("notdec.register.summary_ssa.phi") != nullptr) {
+        ++summaryPhiCount;
+        if (phi->getType() == i64Type) {
+          widePhi = phi;
+        }
+      }
+    }
+    intToPtrCount += llvm::isa<llvm::IntToPtrInst>(&inst) ? 1 : 0;
+    shlCount += llvm::isa<llvm::ShlOperator>(&inst) ? 1 : 0;
+    orCount += llvm::isa<llvm::BinaryOperator>(&inst) &&
+                       inst.getOpcode() == llvm::Instruction::Or
+                   ? 1
+                   : 0;
+  }
+  llvm::MDNode *wideMetadata =
+      widePhi == nullptr
+          ? nullptr
+          : widePhi->getMetadata("notdec.register.summary_ssa.phi");
+  llvm::ConstantInt *wideOffset =
+      wideMetadata != nullptr && wideMetadata->getNumOperands() >= 2
+          ? llvm::mdconst::dyn_extract<llvm::ConstantInt>(
+                wideMetadata->getOperand(1))
+          : nullptr;
+  return expect(summary.PhiGroupsCoalesced == 1,
+                "diamond four-slice group was not coalesced") &&
+         expect(summary.PointerChainsRecovered == 1,
+                "ptrtoint chain did not continue after coalescing") &&
+         expect(summaryPhiCount == 1,
+                "old slice PHIs were not fully replaced") &&
+         expect(widePhi != nullptr && widePhi->getParent() == merge &&
+                    widePhi->getNumIncomingValues() == 2,
+                "coalesced i64 PHI is missing or malformed") &&
+         expect(wideOffset != nullptr && wideOffset->getZExtValue() == 0,
+                "coalesced PHI metadata does not record bit offset 0") &&
+         expect(intToPtrCount == 0,
+                "inttoptr was not recovered to a pointer PHI") &&
+         expect(shlCount == 0 && orCount == 0,
+                "dead concat instructions remained after coalescing") &&
+         verifyOk(module,
+                  "module failed verifier after diamond phi coalescing");
+}
+
+// 正例 2：双块循环 SCC (i8+i56) 的两组切片 PHI 同时合并为 i64 PHI，
+// 循环内不再残留 i56 与移位/按位或拼接。
+bool testPhiCoalescingLoopSccI8I56() {
+  llvm::LLVMContext context;
+  llvm::Module module("post-rewrite-phi-coalesce-loop-scc", context);
+  auto *voidType = llvm::Type::getVoidTy(context);
+  auto *i1Type = llvm::Type::getInt1Ty(context);
+  auto *i8Type = llvm::Type::getInt8Ty(context);
+  auto *i56Type = llvm::IntegerType::get(context, 56);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *functionType =
+      llvm::FunctionType::get(voidType, {i1Type, i64Type}, false);
+  llvm::Function *function = llvm::Function::Create(
+      functionType, llvm::GlobalValue::ExternalLinkage,
+      "phi_coalesce_loop_scc", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::BasicBlock *loopA =
+      llvm::BasicBlock::Create(context, "loop_a", function);
+  llvm::BasicBlock *loopB =
+      llvm::BasicBlock::Create(context, "loop_b", function);
+  llvm::BasicBlock *exit =
+      llvm::BasicBlock::Create(context, "exit", function);
+
+  llvm::IRBuilder<> entryBuilder(entry);
+  llvm::Value *initial = function->getArg(1);
+  llvm::Value *initialLo =
+      entryBuilder.CreateTrunc(initial, i8Type, "init.lo");
+  llvm::Value *initialShr = entryBuilder.CreateLShr(
+      initial, llvm::ConstantInt::get(i64Type, 8), "init.shr");
+  llvm::Value *initialHi =
+      entryBuilder.CreateTrunc(initialShr, i56Type, "init.hi");
+  entryBuilder.CreateBr(loopA);
+
+  llvm::IRBuilder<> loopABuilder(loopA);
+  llvm::PHINode *a0 = loopABuilder.CreatePHI(i8Type, 2, "RBX.range_summary_ssa");
+  llvm::PHINode *a1 =
+      loopABuilder.CreatePHI(i56Type, 2, "RBX.range_summary_ssa.1");
+  a0->setMetadata("notdec.register.summary_ssa.phi",
+                  summaryPhiMetadataWithOffset(context, "RBX", 0));
+  a1->setMetadata("notdec.register.summary_ssa.phi",
+                  summaryPhiMetadataWithOffset(context, "RBX", 8));
+  llvm::Value *az0 = loopABuilder.CreateZExt(a0, i64Type, "concat.z0");
+  llvm::Value *az1 = loopABuilder.CreateZExt(a1, i64Type, "concat.z1");
+  llvm::Value *ash1 = loopABuilder.CreateShl(
+      az1, llvm::ConstantInt::get(i64Type, 8), "concat.sh");
+  auto *wideA = llvm::cast<llvm::PossiblyDisjointInst>(
+      loopABuilder.CreateOr(az0, ash1, "concat.wide"));
+  wideA->setIsDisjoint(true);
+  llvm::Value *next =
+      loopABuilder.CreateAdd(wideA, llvm::ConstantInt::get(i64Type, 4),
+                             "loop.next");
+  llvm::Value *nextLo =
+      loopABuilder.CreateTrunc(next, i8Type, "next.lo");
+  llvm::Value *nextShr = loopABuilder.CreateLShr(
+      next, llvm::ConstantInt::get(i64Type, 8), "next.shr");
+  llvm::Value *nextHi =
+      loopABuilder.CreateTrunc(nextShr, i56Type, "next.hi");
+  loopABuilder.CreateCondBr(function->getArg(0), loopB, exit);
+
+  llvm::IRBuilder<> loopBBuilder(loopB);
+  llvm::PHINode *b0 = loopBBuilder.CreatePHI(i8Type, 1, "RBX.range_summary_ssa");
+  llvm::PHINode *b1 =
+      loopBBuilder.CreatePHI(i56Type, 1, "RBX.range_summary_ssa.1");
+  b0->setMetadata("notdec.register.summary_ssa.phi",
+                  summaryPhiMetadataWithOffset(context, "RBX", 0));
+  b1->setMetadata("notdec.register.summary_ssa.phi",
+                  summaryPhiMetadataWithOffset(context, "RBX", 8));
+  b0->addIncoming(nextLo, loopA);
+  b1->addIncoming(nextHi, loopA);
+  loopBBuilder.CreateBr(loopA);
+  a0->addIncoming(initialLo, entry);
+  a0->addIncoming(b0, loopB);
+  a1->addIncoming(initialHi, entry);
+  a1->addIncoming(b1, loopB);
+
+  llvm::IRBuilder<> exitBuilder(exit);
+  exitBuilder.CreateRetVoid();
+
+  auto summary = notdec::bin2llvm::runNativeRegisterPostRewritePeephole(module);
+
+  unsigned summaryPhiCount = 0;
+  unsigned i64PhiCount = 0;
+  unsigned i56ValueCount = 0;
+  unsigned shlCount = 0;
+  unsigned orCount = 0;
+  for (llvm::Instruction &inst : llvm::instructions(function)) {
+    if (auto *phi = llvm::dyn_cast<llvm::PHINode>(&inst)) {
+      if (phi->getMetadata("notdec.register.summary_ssa.phi") != nullptr) {
+        ++summaryPhiCount;
+        if (phi->getType() == i64Type) {
+          ++i64PhiCount;
+        }
+      }
+    }
+    auto isI56 = [&](llvm::Type *type) {
+      auto *intType = llvm::dyn_cast<llvm::IntegerType>(type);
+      return intType != nullptr && intType->getBitWidth() == 56;
+    };
+    if (isI56(inst.getType())) {
+      ++i56ValueCount;
+    }
+    for (llvm::Value *operand : inst.operands()) {
+      if (isI56(operand->getType())) {
+        ++i56ValueCount;
+      }
+    }
+    shlCount += llvm::isa<llvm::ShlOperator>(&inst) ? 1 : 0;
+    orCount += llvm::isa<llvm::BinaryOperator>(&inst) &&
+                       inst.getOpcode() == llvm::Instruction::Or
+                   ? 1
+                   : 0;
+  }
+  return expect(summary.PhiGroupsCoalesced == 2,
+                "loop SCC slice groups were not both coalesced") &&
+         expect(summaryPhiCount == 2 && i64PhiCount == 2,
+                "loop SCC did not produce two i64 coalesced PHIs") &&
+         expect(i56ValueCount == 0,
+                "i56 split values survived loop SCC coalescing") &&
+         expect(shlCount == 0 && orCount == 0,
+                "loop concat shl/or survived SCC coalescing") &&
+         verifyOk(module, "module failed verifier after loop SCC coalescing");
+}
+
+// 正例 3：一条边来自完整 i64，另一条边只改低 8 位保留高 56 位；
+// 混合边必须在对应前驱内 zext+shl+or 拼装，合流后整宽消费。
+bool testPhiCoalescingMixedEdge() {
+  llvm::LLVMContext context;
+  llvm::Module module("post-rewrite-phi-coalesce-mixed", context);
+  auto *voidType = llvm::Type::getVoidTy(context);
+  auto *i1Type = llvm::Type::getInt1Ty(context);
+  auto *i8Type = llvm::Type::getInt8Ty(context);
+  auto *i56Type = llvm::IntegerType::get(context, 56);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "phi_coalesce_mixed_sink");
+  auto *functionType =
+      llvm::FunctionType::get(voidType, {i1Type, i64Type, i64Type}, false);
+  llvm::Function *function = llvm::Function::Create(
+      functionType, llvm::GlobalValue::ExternalLinkage,
+      "phi_coalesce_mixed", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::BasicBlock *full =
+      llvm::BasicBlock::Create(context, "full", function);
+  llvm::BasicBlock *partial =
+      llvm::BasicBlock::Create(context, "partial", function);
+  llvm::BasicBlock *merge =
+      llvm::BasicBlock::Create(context, "merge", function);
+
+  llvm::IRBuilder<> entryBuilder(entry);
+  entryBuilder.CreateCondBr(function->getArg(0), full, partial);
+
+  llvm::IRBuilder<> fullBuilder(full);
+  llvm::Value *fullLo =
+      fullBuilder.CreateTrunc(function->getArg(1), i8Type, "full.lo");
+  llvm::Value *fullShr = fullBuilder.CreateLShr(
+      function->getArg(1), llvm::ConstantInt::get(i64Type, 8), "full.shr");
+  llvm::Value *fullHi =
+      fullBuilder.CreateTrunc(fullShr, i56Type, "full.hi");
+  fullBuilder.CreateBr(merge);
+
+  llvm::IRBuilder<> partialBuilder(partial);
+  llvm::Value *partialLo =
+      partialBuilder.CreateTrunc(function->getArg(2), i8Type, "partial.lo");
+  llvm::Value *partialShr = partialBuilder.CreateLShr(
+      function->getArg(1), llvm::ConstantInt::get(i64Type, 8), "partial.shr");
+  llvm::Value *partialHi =
+      partialBuilder.CreateTrunc(partialShr, i56Type, "partial.hi");
+  partialBuilder.CreateBr(merge);
+
+  llvm::IRBuilder<> mergeBuilder(merge);
+  llvm::PHINode *loPhi =
+      mergeBuilder.CreatePHI(i8Type, 2, "R14.range_summary_ssa");
+  llvm::PHINode *hiPhi =
+      mergeBuilder.CreatePHI(i56Type, 2, "R14.range_summary_ssa.1");
+  loPhi->addIncoming(fullLo, full);
+  loPhi->addIncoming(partialLo, partial);
+  loPhi->setMetadata("notdec.register.summary_ssa.phi",
+                     summaryPhiMetadataWithOffset(context, "R14", 0));
+  hiPhi->addIncoming(fullHi, full);
+  hiPhi->addIncoming(partialHi, partial);
+  hiPhi->setMetadata("notdec.register.summary_ssa.phi",
+                     summaryPhiMetadataWithOffset(context, "R14", 8));
+  llvm::Value *z0 = mergeBuilder.CreateZExt(loPhi, i64Type, "concat.z0");
+  llvm::Value *z1 = mergeBuilder.CreateZExt(hiPhi, i64Type, "concat.z1");
+  llvm::Value *sh1 = mergeBuilder.CreateShl(
+      z1, llvm::ConstantInt::get(i64Type, 8), "concat.sh");
+  auto *root = llvm::cast<llvm::PossiblyDisjointInst>(
+      mergeBuilder.CreateOr(z0, sh1, "concat.root"));
+  root->setIsDisjoint(true);
+  mergeBuilder.CreateStore(root, sink);
+  mergeBuilder.CreateRetVoid();
+
+  auto summary = notdec::bin2llvm::runNativeRegisterPostRewritePeephole(module);
+
+  llvm::PHINode *widePhi = nullptr;
+  unsigned summaryPhiCount = 0;
+  for (llvm::Instruction &inst : llvm::instructions(function)) {
+    if (auto *phi = llvm::dyn_cast<llvm::PHINode>(&inst)) {
+      if (phi->getMetadata("notdec.register.summary_ssa.phi") != nullptr) {
+        ++summaryPhiCount;
+        if (phi->getType() == i64Type) {
+          widePhi = phi;
+        }
+      }
+    }
+  }
+  llvm::Value *fullIncoming =
+      widePhi == nullptr ? nullptr
+                         : widePhi->getIncomingValueForBlock(full);
+  llvm::Value *partialIncoming =
+      widePhi == nullptr ? nullptr
+                         : widePhi->getIncomingValueForBlock(partial);
+  auto *partialOr = llvm::dyn_cast_or_null<llvm::BinaryOperator>(partialIncoming);
+  auto *partialZext =
+      partialOr == nullptr
+          ? nullptr
+          : llvm::dyn_cast<llvm::ZExtInst>(partialOr->getOperand(0));
+  auto *partialShl =
+      partialOr == nullptr
+          ? nullptr
+          : llvm::dyn_cast<llvm::ShlOperator>(partialOr->getOperand(1));
+  auto *shiftedZext =
+      partialShl == nullptr
+          ? nullptr
+          : llvm::dyn_cast<llvm::ZExtInst>(partialShl->getOperand(0));
+  auto *shiftAmount =
+      partialShl == nullptr
+          ? nullptr
+          : llvm::dyn_cast<llvm::ConstantInt>(partialShl->getOperand(1));
+  return expect(summary.PhiGroupsCoalesced == 1,
+                "mixed-edge slice group was not coalesced") &&
+         expect(summaryPhiCount == 1 &&
+                    widePhi != nullptr && widePhi->getParent() == merge,
+                "mixed-edge merge did not leave a single i64 PHI") &&
+         expect(fullIncoming == function->getArg(1),
+                "full i64 predecessor incoming was not forwarded directly") &&
+         expect(partialOr != nullptr && partialOr->getParent() == partial &&
+                    partialOr->getOpcode() == llvm::Instruction::Or,
+                "mixed-edge value was not assembled in its predecessor") &&
+         expect(partialZext != nullptr &&
+                    partialZext->getOperand(0) == partialLo,
+                "mixed-edge low slice did not use the updated low byte") &&
+         expect(shiftedZext != nullptr &&
+                    shiftedZext->getOperand(0) == partialHi,
+                "mixed-edge high slice did not preserve the high 56 bits") &&
+         expect(shiftAmount != nullptr &&
+                    shiftAmount->getZExtValue() == 8,
+                "mixed-edge high slice shift is not 8") &&
+         verifyOk(module, "module failed verifier after mixed-edge coalescing");
+}
+
+// 负例 1：无整宽拼接消费、无同源整宽入边的独立窄切片不合并。
+bool testPhiCoalescingSkipsIndependentNarrowSlices() {
+  llvm::LLVMContext context;
+  llvm::Module module("post-rewrite-phi-coalesce-independent", context);
+  auto *voidType = llvm::Type::getVoidTy(context);
+  auto *i1Type = llvm::Type::getInt1Ty(context);
+  auto *i8Type = llvm::Type::getInt8Ty(context);
+  auto *sink0 = new llvm::GlobalVariable(
+      module, i8Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "independent_sink0");
+  auto *sink1 = new llvm::GlobalVariable(
+      module, i8Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "independent_sink1");
+  auto *functionType =
+      llvm::FunctionType::get(voidType, {i1Type, i8Type, i8Type}, false);
+  llvm::Function *function = llvm::Function::Create(
+      functionType, llvm::GlobalValue::ExternalLinkage,
+      "phi_coalesce_independent", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::BasicBlock *left =
+      llvm::BasicBlock::Create(context, "left", function);
+  llvm::BasicBlock *right =
+      llvm::BasicBlock::Create(context, "right", function);
+  llvm::BasicBlock *merge =
+      llvm::BasicBlock::Create(context, "merge", function);
+
+  llvm::IRBuilder<> entryBuilder(entry);
+  entryBuilder.CreateCondBr(function->getArg(0), left, right);
+
+  llvm::IRBuilder<> leftBuilder(left);
+  llvm::Value *left0 = leftBuilder.CreateAdd(
+      function->getArg(1), llvm::ConstantInt::get(i8Type, 1), "left.0");
+  llvm::Value *left1 = leftBuilder.CreateAdd(
+      function->getArg(2), llvm::ConstantInt::get(i8Type, 2), "left.1");
+  leftBuilder.CreateBr(merge);
+
+  llvm::IRBuilder<> rightBuilder(right);
+  llvm::Value *right0 = rightBuilder.CreateSub(
+      function->getArg(1), llvm::ConstantInt::get(i8Type, 1), "right.0");
+  llvm::Value *right1 = rightBuilder.CreateSub(
+      function->getArg(2), llvm::ConstantInt::get(i8Type, 2), "right.1");
+  rightBuilder.CreateBr(merge);
+
+  llvm::IRBuilder<> mergeBuilder(merge);
+  llvm::PHINode *p0 =
+      mergeBuilder.CreatePHI(i8Type, 2, "R9.range_summary_ssa");
+  llvm::PHINode *p1 =
+      mergeBuilder.CreatePHI(i8Type, 2, "R9.range_summary_ssa.1");
+  p0->addIncoming(left0, left);
+  p0->addIncoming(right0, right);
+  p0->setMetadata("notdec.register.summary_ssa.phi",
+                  summaryPhiMetadataWithOffset(context, "R9", 0));
+  p1->addIncoming(left1, left);
+  p1->addIncoming(right1, right);
+  p1->setMetadata("notdec.register.summary_ssa.phi",
+                  summaryPhiMetadataWithOffset(context, "R9", 8));
+  mergeBuilder.CreateStore(p0, sink0);
+  mergeBuilder.CreateStore(p1, sink1);
+  mergeBuilder.CreateRetVoid();
+
+  auto summary = notdec::bin2llvm::runNativeRegisterPostRewritePeephole(module);
+
+  unsigned summaryPhiCount = 0;
+  unsigned coalescedCount = 0;
+  for (llvm::Instruction &inst : llvm::instructions(function)) {
+    if (auto *phi = llvm::dyn_cast<llvm::PHINode>(&inst)) {
+      if (phi->getMetadata("notdec.register.summary_ssa.phi") != nullptr) {
+        ++summaryPhiCount;
+        if (phi->getName().contains("coalesced_ssa")) {
+          ++coalescedCount;
+        }
+      }
+    }
+  }
+  return expect(summary.PhiGroupsCoalesced == 0,
+                "independent narrow slices must not be coalesced") &&
+         expect(summaryPhiCount == 2 && coalescedCount == 0,
+                "independent narrow slice PHIs were modified") &&
+         verifyOk(module,
+                  "module failed verifier after independent narrow skip");
+}
+
+// 负例 2：总宽 128 位（>64）的切片组即使有同源整宽入边也不合并。
+bool testPhiCoalescingSkipsOver64BitSlices() {
+  llvm::LLVMContext context;
+  llvm::Module module("post-rewrite-phi-coalesce-over64", context);
+  auto *voidType = llvm::Type::getVoidTy(context);
+  auto *i1Type = llvm::Type::getInt1Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *i128Type = llvm::IntegerType::get(context, 128);
+  auto *sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "over64_sink");
+  auto *functionType =
+      llvm::FunctionType::get(voidType, {i1Type, i128Type}, false);
+  llvm::Function *function = llvm::Function::Create(
+      functionType, llvm::GlobalValue::ExternalLinkage,
+      "phi_coalesce_over64", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::BasicBlock *left =
+      llvm::BasicBlock::Create(context, "left", function);
+  llvm::BasicBlock *right =
+      llvm::BasicBlock::Create(context, "right", function);
+  llvm::BasicBlock *merge =
+      llvm::BasicBlock::Create(context, "merge", function);
+
+  llvm::IRBuilder<> entryBuilder(entry);
+  entryBuilder.CreateCondBr(function->getArg(0), left, right);
+
+  auto emitSlices = [&](llvm::BasicBlock *block, const char *prefix) {
+    llvm::IRBuilder<> builder(block);
+    llvm::Value *lo = builder.CreateTrunc(
+        function->getArg(1), i64Type, (std::string(prefix) + ".lo").c_str());
+    llvm::Value *shr = builder.CreateLShr(
+        function->getArg(1), llvm::ConstantInt::get(i128Type, 64),
+        (std::string(prefix) + ".shr").c_str());
+    llvm::Value *hi = builder.CreateTrunc(
+        shr, i64Type, (std::string(prefix) + ".hi").c_str());
+    builder.CreateBr(merge);
+    return std::pair<llvm::Value *, llvm::Value *>(lo, hi);
+  };
+  auto leftSlices = emitSlices(left, "left");
+  auto rightSlices = emitSlices(right, "right");
+
+  llvm::IRBuilder<> mergeBuilder(merge);
+  llvm::PHINode *p0 =
+      mergeBuilder.CreatePHI(i64Type, 2, "RAX.range_summary_ssa");
+  llvm::PHINode *p1 =
+      mergeBuilder.CreatePHI(i64Type, 2, "RAX.range_summary_ssa.1");
+  p0->addIncoming(leftSlices.first, left);
+  p0->addIncoming(rightSlices.first, right);
+  p0->setMetadata("notdec.register.summary_ssa.phi",
+                  summaryPhiMetadataWithOffset(context, "RAX", 0));
+  p1->addIncoming(leftSlices.second, left);
+  p1->addIncoming(rightSlices.second, right);
+  p1->setMetadata("notdec.register.summary_ssa.phi",
+                  summaryPhiMetadataWithOffset(context, "RAX", 64));
+  mergeBuilder.CreateStore(p0, sink);
+  mergeBuilder.CreateStore(p1, sink);
+  mergeBuilder.CreateRetVoid();
+
+  auto summary = notdec::bin2llvm::runNativeRegisterPostRewritePeephole(module);
+
+  unsigned summaryPhiCount = 0;
+  for (llvm::Instruction &inst : llvm::instructions(function)) {
+    if (auto *phi = llvm::dyn_cast<llvm::PHINode>(&inst)) {
+      if (phi->getMetadata("notdec.register.summary_ssa.phi") != nullptr) {
+        ++summaryPhiCount;
+      }
+    }
+  }
+  return expect(summary.PhiGroupsCoalesced == 0,
+                "over-64-bit slice group must not be coalesced") &&
+         expect(summaryPhiCount == 2,
+                "over-64-bit slice PHIs were modified") &&
+         verifyOk(module, "module failed verifier after over-64-bit skip");
+}
+
 int main() {
   bool ok = true;
   ok &= testDeadFlagStoreBeforeCallIsRemoved();
@@ -2140,5 +2742,10 @@ int main() {
   ok &= testPtrToIntLoopPhiRecovered();
   ok &= testPtrToIntPtrToIntSumNotRecovered();
   ok &= testIntToPtrFromIntegerOrZeroPhiNotRecovered();
+  ok &= testPhiCoalescingDiamondFourSlices();
+  ok &= testPhiCoalescingLoopSccI8I56();
+  ok &= testPhiCoalescingMixedEdge();
+  ok &= testPhiCoalescingSkipsIndependentNarrowSlices();
+  ok &= testPhiCoalescingSkipsOver64BitSlices();
   return ok ? 0 : 1;
 }

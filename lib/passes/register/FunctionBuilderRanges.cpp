@@ -1,4 +1,5 @@
 #include "RegisterEliminationInternal.h"
+#include "RegisterSummaryInternal.h"
 
 namespace notdec::bin2llvm {
 
@@ -189,8 +190,17 @@ void FunctionBuilder::planRegisterRanges() {
       }
       if (std::optional<NativeRegisterPartialWriteInfo> partial =
               parseNativeRegisterPartialWrite(*call)) {
-        addRangeBoundary(partial->Global, partial->BitOffset,
-                         partial->WriteWidth);
+        auto unitIt = Units.find(partial->Global);
+        if (unitIt != Units.end() &&
+            isX64Low32GprWrite(*partial, unitIt->second)) {
+          // x86-64 writing E* clears the upper 32 bits: it is a full-width
+          // write and must not introduce a fake bit-32 range boundary.
+          addRangeBoundary(partial->Global, 0,
+                           registerBitWidth(unitIt->second));
+        } else {
+          addRangeBoundary(partial->Global, partial->BitOffset,
+                           partial->WriteWidth);
+        }
       }
     }
 

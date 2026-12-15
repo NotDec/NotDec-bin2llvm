@@ -2046,6 +2046,127 @@ bool testCorrelatedEntryPhiThreadingCrossBlockLoadWithStoreBlocked() {
                    "blocked test");
 }
 
+// 正例：x86-64 低 32 位写（notdec.partial_write.i64.i32(@R14, ..., 0)）
+// 语义上是清零高 32 位的整寄存器写，不得给 @R14 引入 bit 32 假边界；
+// 循环合流点必须是单个 i64 PHI，而不是 i32+i32 两片 PHI。
+bool testLow32PartialWriteDoesNotSplitLoopPhi() {
+  llvm::LLVMContext context;
+  llvm::Module module("local-ssa-low32-partial-write-no-split", context);
+  attachTestAbi(module);
+  auto *voidType = llvm::Type::getVoidTy(context);
+  auto *i1Type = llvm::Type::getInt1Ty(context);
+  auto *i32Type = llvm::Type::getInt32Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::GlobalVariable *r14 = createRegisterGlobal(module, "R14");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "low32_no_split_sink");
+  auto *partialWrite32 =
+      notdec::bin2llvm::getOrInsertNativeRegisterPartialWrite(
+          module, r14->getType(), i32Type, 64, 32);
+
+  auto *functionType =
+      llvm::FunctionType::get(voidType,
+                              {i1Type, i1Type, i64Type, i64Type}, false);
+  llvm::Function *function = llvm::Function::Create(
+      functionType, llvm::GlobalValue::InternalLinkage,
+      "low32_partial_write_no_split", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::BasicBlock *loop =
+      llvm::BasicBlock::Create(context, "loop", function);
+  llvm::BasicBlock *body =
+      llvm::BasicBlock::Create(context, "body", function);
+  llvm::BasicBlock *exit =
+      llvm::BasicBlock::Create(context, "exit", function);
+  llvm::BasicBlock *partial =
+      llvm::BasicBlock::Create(context, "partial", function);
+
+  llvm::IRBuilder<> entryBuilder(entry);
+  storeRegister(entryBuilder, r14, function->getArg(2), "R14");
+  entryBuilder.CreateCondBr(function->getArg(0), loop, partial);
+
+  llvm::IRBuilder<> loopBuilder(loop);
+  llvm::Value *current =
+      loadRegister(loopBuilder, r14, "R14", "r14.current");
+  llvm::Value *next = loopBuilder.CreateAdd(
+      current, llvm::ConstantInt::get(i64Type, 8), "r14.next");
+  storeRegister(loopBuilder, r14, next, "R14");
+  loopBuilder.CreateCondBr(function->getArg(1), body, exit);
+
+  llvm::IRBuilder<> bodyBuilder(body);
+  storeRegister(bodyBuilder, r14, function->getArg(3), "R14");
+  bodyBuilder.CreateBr(loop);
+
+  llvm::IRBuilder<> exitBuilder(exit);
+  llvm::Value *finalValue =
+      loadRegister(exitBuilder, r14, "R14", "r14.final");
+  exitBuilder.CreateStore(finalValue, sink);
+  exitBuilder.CreateRetVoid();
+
+  llvm::IRBuilder<> partialBuilder(partial);
+  partialBuilder.CreateCall(
+      partialWrite32,
+      {r14, llvm::ConstantInt::get(i32Type, 7),
+       llvm::ConstantInt::get(i64Type, 0)});
+  partialBuilder.CreateRetVoid();
+
+  (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+
+  llvm::Function *rewritten =
+      module.getFunction("low32_partial_write_no_split");
+  bool ok = expect(rewritten != nullptr,
+                   "low32 partial write function missing");
+  if (rewritten == nullptr) {
+    return false;
+  }
+  unsigned r14PhiCount = 0;
+  unsigned r14I32PhiCount = 0;
+  llvm::PHINode *r14Phi = nullptr;
+  bool metadataHasOffset = false;
+  for (llvm::Instruction &inst : llvm::instructions(*rewritten)) {
+    auto *phi = llvm::dyn_cast<llvm::PHINode>(&inst);
+    if (phi == nullptr) {
+      continue;
+    }
+    llvm::MDNode *metadata =
+        phi->getMetadata("notdec.register.summary_ssa.phi");
+    if (metadata == nullptr || metadata->getNumOperands() == 0) {
+      continue;
+    }
+    auto *name = llvm::dyn_cast_or_null<llvm::MDString>(
+        metadata->getOperand(0).get());
+    if (name == nullptr || name->getString() != "name=R14") {
+      continue;
+    }
+    ++r14PhiCount;
+    if (phi->getType()->isIntegerTy(32)) {
+      ++r14I32PhiCount;
+    }
+    if (phi->getType()->isIntegerTy(64)) {
+      r14Phi = phi;
+      llvm::ConstantInt *offset =
+          metadata->getNumOperands() >= 2
+              ? llvm::mdconst::dyn_extract<llvm::ConstantInt>(
+                    metadata->getOperand(1))
+              : nullptr;
+      if (offset != nullptr && offset->getZExtValue() == 0) {
+        metadataHasOffset = true;
+      }
+    }
+  }
+  ok &= expect(r14PhiCount == 1 && r14I32PhiCount == 0,
+               "low32 partial write still split @R14 into i32 slice PHIs");
+  ok &= expect(r14Phi != nullptr && r14Phi->getParent() == loop &&
+                   r14Phi->getNumIncomingValues() == 2,
+               "loop merge did not produce a single i64 @R14 PHI");
+  ok &= expect(metadataHasOffset,
+               "summary PHI metadata did not record i64 BitOffset 0");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after low32 partial write test");
+}
+
 } // namespace
 
 int main() {
@@ -2076,5 +2197,6 @@ int main() {
   ok &= testCorrelatedEntryPhiThreadingStoreBlocked();
   ok &= testCorrelatedEntryPhiThreadingInconsistentPred();
   ok &= testCorrelatedEntryPhiThreadingCrossBlockLoadWithStoreBlocked();
+  ok &= testLow32PartialWriteDoesNotSplitLoopPhi();
   return ok ? 0 : 1;
 }

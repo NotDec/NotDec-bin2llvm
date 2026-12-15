@@ -771,7 +771,13 @@ llvm::PHINode *FunctionBuilder::ensureRangePhi(llvm::BasicBlock &block,
     llvm::IRBuilder<> builder(&block, block.getFirstNonPHIIt());
     llvm::PHINode *phi = builder.CreatePHI(rangeType(range), 0,
                                            unit->Name + ".range_summary_ssa");
-    phi->setMetadata("notdec.register.summary_ssa.phi", registerNode(*unit));
+    llvm::Metadata *phiFields[] = {
+        llvm::MDString::get(Function.getContext(), "name=" + unit->Name),
+        llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(
+            llvm::Type::getInt64Ty(Function.getContext()), range.BitOffset)),
+    };
+    phi->setMetadata("notdec.register.summary_ssa.phi",
+                     llvm::MDNode::get(Function.getContext(), phiFields));
     PendingRangePhi.emplace(key, phi);
     EntryRangeValue[key] = phi;
     ++Summary.PhisCreated;

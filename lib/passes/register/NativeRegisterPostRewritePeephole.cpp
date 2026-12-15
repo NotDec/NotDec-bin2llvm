@@ -1645,6 +1645,12 @@ runNativeRegisterPostRewritePeephole(llvm::Module &module) {
     if (function.isDeclaration()) {
       continue;
     }
+    coalesceRegisterSlicePhis(function, summary);
+  }
+  for (llvm::Function &function : module) {
+    if (function.isDeclaration()) {
+      continue;
+    }
     recoverPtrToIntChains(function, summary);
   }
   return summary;
@@ -1658,7 +1664,8 @@ void printNativeRegisterPostRewritePeepholeSummary(
      << " constant_divisions_recognized=" << summary.ConstantDivisionsRecognized
      << " signed_constant_divisions_recognized="
      << summary.SignedConstantDivisionsRecognized
-     << " pointer_chains_recovered=" << summary.PointerChainsRecovered << '\n';
+     << " pointer_chains_recovered=" << summary.PointerChainsRecovered
+     << " phi_groups_coalesced=" << summary.PhiGroupsCoalesced << '\n';
 }
 
 } // namespace notdec::bin2llvm

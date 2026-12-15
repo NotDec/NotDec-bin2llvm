@@ -3,6 +3,7 @@
 #include <cstdint>
 
 namespace llvm {
+class Function;
 class Module;
 class raw_ostream;
 } // namespace llvm
@@ -20,7 +21,14 @@ struct NativeRegisterPostRewritePeepholeSummary {
   uint64_t ConstantDivisionsRecognized = 0;
   uint64_t SignedConstantDivisionsRecognized = 0;
   uint64_t PointerChainsRecovered = 0;
+  uint64_t PhiGroupsCoalesced = 0;
 };
+
+// Coalesces contiguous scalar `*.range_summary_ssa` slice PHIs into a single
+// whole-range PHI.  Shared by the post-rewrite peephole pipeline; exposed here
+// because NativeRegisterPhiCoalescing.cpp is a separate translation unit.
+void coalesceRegisterSlicePhis(llvm::Function &function,
+                               NativeRegisterPostRewritePeepholeSummary &summary);
 
 NativeRegisterPostRewritePeepholeSummary
 runNativeRegisterPostRewritePeephole(llvm::Module &module);
