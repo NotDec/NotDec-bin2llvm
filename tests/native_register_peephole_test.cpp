@@ -1780,6 +1780,319 @@ bool testNarrowWriteWideCopySplitsIntoHalves() {
          verifyOk(module, "module failed verifier after narrow copy test");
 }
 
+bool testPtrToIntChainRecoveredToGep() {
+  llvm::LLVMContext context;
+  llvm::Module module("post-rewrite-ptr-chain-gep", context);
+  module.setDataLayout("e-p:64:64:64");
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  auto *i8Type = llvm::Type::getInt8Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *functionType = llvm::FunctionType::get(
+      llvm::Type::getVoidTy(context), {ptrType, i64Type}, false);
+  llvm::Function *function = llvm::Function::Create(
+      functionType, llvm::GlobalValue::ExternalLinkage, "ptr_chain_gep",
+      module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Value *base = function->getArg(0);
+  llvm::Value *dynamicOffset = function->getArg(1);
+  llvm::Value *baseInt = builder.CreatePtrToInt(base, i64Type, "base.int");
+  llvm::Value *plusConst = builder.CreateAdd(
+      baseInt, llvm::ConstantInt::get(i64Type, 8), "plus.const");
+  llvm::Value *plusDynamic =
+      builder.CreateAdd(plusConst, dynamicOffset, "plus.dynamic");
+  llvm::Value *minusConst = builder.CreateSub(
+      plusDynamic, llvm::ConstantInt::get(i64Type, 4), "minus.const");
+  llvm::Value *recovered = builder.CreateIntToPtr(minusConst, ptrType);
+  builder.CreateStore(llvm::ConstantInt::get(i8Type, 1), recovered);
+  builder.CreateRetVoid();
+
+  auto summary = notdec::bin2llvm::runNativeRegisterPostRewritePeephole(module);
+
+  unsigned gepCount = 0;
+  bool allI8GepWithoutInbounds = true;
+  bool hasIntToPtr = false;
+  bool hasPtrToInt = false;
+  bool hasIntegerAddOrSub = false;
+  for (llvm::Instruction &inst : llvm::instructions(function)) {
+    if (auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(&inst)) {
+      ++gepCount;
+      allI8GepWithoutInbounds &=
+          gep->getSourceElementType() == i8Type && !gep->isInBounds();
+    }
+    hasIntToPtr |= llvm::isa<llvm::IntToPtrInst>(&inst);
+    hasPtrToInt |= llvm::isa<llvm::PtrToIntInst>(&inst);
+    if (auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(&inst)) {
+      hasIntegerAddOrSub |=
+          binary->getOpcode() == llvm::Instruction::Add ||
+          binary->getOpcode() == llvm::Instruction::Sub;
+    }
+  }
+  return expect(summary.PointerChainsRecovered == 1,
+                "ptrtoint add/sub chain was not counted as recovered") &&
+         expect(!hasIntToPtr, "recovered chain kept the inttoptr") &&
+         expect(!hasPtrToInt, "dead integer chain kept the ptrtoint") &&
+         expect(!hasIntegerAddOrSub,
+                "dead integer add/sub chain was not cleaned up") &&
+         expect(gepCount == 3, "ptrtoint add/sub chain did not yield 3 GEPs") &&
+         expect(allI8GepWithoutInbounds,
+                "recovered pointer GEP must be i8 and non-inbounds") &&
+         verifyOk(module, "module failed verifier after ptrtoint chain GEP");
+}
+
+bool testPtrToIntSelectWithNullRecovered() {
+  llvm::LLVMContext context;
+  llvm::Module module("post-rewrite-ptr-chain-select-null", context);
+  module.setDataLayout("e-p:64:64:64");
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  auto *i8Type = llvm::Type::getInt8Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *functionType = llvm::FunctionType::get(
+      llvm::Type::getVoidTy(context),
+      {ptrType, llvm::Type::getInt1Ty(context)}, false);
+  llvm::Function *function = llvm::Function::Create(
+      functionType, llvm::GlobalValue::ExternalLinkage,
+      "ptr_chain_select_null", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Value *base = function->getArg(0);
+  llvm::Value *condition = function->getArg(1);
+  llvm::Value *baseInt = builder.CreatePtrToInt(base, i64Type, "base.int");
+  llvm::Value *selected = builder.CreateSelect(
+      condition, baseInt, llvm::ConstantInt::get(i64Type, 0), "selected");
+  llvm::Value *recovered = builder.CreateIntToPtr(selected, ptrType);
+  builder.CreateStore(llvm::ConstantInt::get(i8Type, 0), recovered);
+  builder.CreateRetVoid();
+
+  auto summary = notdec::bin2llvm::runNativeRegisterPostRewritePeephole(module);
+
+  llvm::SelectInst *ptrSelect = nullptr;
+  bool hasIntToPtr = false;
+  bool hasPtrToInt = false;
+  for (llvm::Instruction &inst : llvm::instructions(function)) {
+    if (auto *select = llvm::dyn_cast<llvm::SelectInst>(&inst)) {
+      if (select->getType()->isPointerTy()) {
+        ptrSelect = select;
+      }
+    }
+    hasIntToPtr |= llvm::isa<llvm::IntToPtrInst>(&inst);
+    hasPtrToInt |= llvm::isa<llvm::PtrToIntInst>(&inst);
+  }
+  return expect(summary.PointerChainsRecovered == 1,
+                "ptrtoint select chain was not counted as recovered") &&
+         expect(!hasIntToPtr, "select chain kept the inttoptr") &&
+         expect(!hasPtrToInt, "dead select chain kept the ptrtoint") &&
+         expect(ptrSelect != nullptr,
+                "select chain did not produce a ptr-typed select") &&
+         expect(ptrSelect != nullptr && ptrSelect->getTrueValue() == base,
+                "ptr select true operand is not the original base ptr") &&
+         expect(ptrSelect != nullptr &&
+                    llvm::isa<llvm::ConstantPointerNull>(
+                        ptrSelect->getFalseValue()),
+                "ptr select false operand is not ptr null") &&
+         verifyOk(module, "module failed verifier after ptrtoint select chain");
+}
+
+bool testPtrToIntLoopPhiRecovered() {
+  llvm::LLVMContext context;
+  llvm::Module module("post-rewrite-ptr-chain-loop-phi", context);
+  module.setDataLayout("e-p:64:64:64");
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  auto *i8Type = llvm::Type::getInt8Ty(context);
+  auto *i32Type = llvm::Type::getInt32Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *functionType = llvm::FunctionType::get(
+      llvm::Type::getVoidTy(context), {ptrType}, false);
+  llvm::Function *function = llvm::Function::Create(
+      functionType, llvm::GlobalValue::ExternalLinkage, "ptr_chain_loop",
+      module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::BasicBlock *loop =
+      llvm::BasicBlock::Create(context, "loop", function);
+  llvm::BasicBlock *exit =
+      llvm::BasicBlock::Create(context, "exit", function);
+
+  llvm::IRBuilder<> entryBuilder(entry);
+  llvm::Value *baseInt =
+      entryBuilder.CreatePtrToInt(function->getArg(0), i64Type, "base.int");
+  entryBuilder.CreateBr(loop);
+
+  llvm::IRBuilder<> loopBuilder(loop);
+  llvm::PHINode *pointerInt = loopBuilder.CreatePHI(i64Type, 2, "p");
+  llvm::PHINode *counter = loopBuilder.CreatePHI(i32Type, 2, "counter");
+  llvm::Value *next =
+      loopBuilder.CreateAdd(pointerInt, llvm::ConstantInt::get(i64Type, 8),
+                            "next");
+  llvm::Value *incremented =
+      loopBuilder.CreateAdd(counter, llvm::ConstantInt::get(i32Type, 1), "inc");
+  llvm::Value *recovered = loopBuilder.CreateIntToPtr(pointerInt, ptrType);
+  loopBuilder.CreateStore(llvm::ConstantInt::get(i8Type, 1), recovered);
+  llvm::Value *condition = loopBuilder.CreateICmpULT(
+      incremented, llvm::ConstantInt::get(i32Type, 4), "cond");
+  loopBuilder.CreateCondBr(condition, loop, exit);
+  pointerInt->addIncoming(baseInt, entry);
+  pointerInt->addIncoming(next, loop);
+  counter->addIncoming(llvm::ConstantInt::get(i32Type, 0), entry);
+  counter->addIncoming(incremented, loop);
+
+  llvm::IRBuilder<> exitBuilder(exit);
+  exitBuilder.CreateRetVoid();
+
+  auto summary = notdec::bin2llvm::runNativeRegisterPostRewritePeephole(module);
+
+  llvm::PHINode *ptrPhi = nullptr;
+  llvm::GetElementPtrInst *stepGep = nullptr;
+  bool hasIntToPtr = false;
+  bool hasI64Phi = false;
+  for (llvm::Instruction &inst : llvm::instructions(function)) {
+    if (auto *phi = llvm::dyn_cast<llvm::PHINode>(&inst)) {
+      if (phi->getType()->isPointerTy()) {
+        ptrPhi = phi;
+      }
+      if (phi->getType()->isIntegerTy(64)) {
+        hasI64Phi = true;
+      }
+    }
+    if (auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(&inst)) {
+      stepGep = gep;
+    }
+    hasIntToPtr |= llvm::isa<llvm::IntToPtrInst>(&inst);
+  }
+  llvm::ConstantInt *stepIndex =
+      stepGep == nullptr
+          ? nullptr
+          : llvm::dyn_cast<llvm::ConstantInt>(stepGep->getOperand(1));
+  return expect(summary.PointerChainsRecovered == 1,
+                "loop pointer phi was not counted as recovered") &&
+         expect(!hasIntToPtr, "loop chain kept the inttoptr") &&
+         expect(!hasI64Phi, "dead i64 loop phi chain was not cleaned up") &&
+         expect(ptrPhi != nullptr && ptrPhi->getParent() == loop &&
+                    ptrPhi->getNumIncomingValues() == 2,
+                "loop chain did not produce a ptr loop phi") &&
+         expect(stepGep != nullptr,
+                "loop chain did not produce a pointer step GEP") &&
+         expect(stepGep != nullptr && stepGep->getSourceElementType() == i8Type &&
+                    !stepGep->isInBounds(),
+                "loop step GEP must be i8 and non-inbounds") &&
+         expect(stepGep != nullptr && stepGep->getPointerOperand() == ptrPhi,
+                "loop step GEP base is not the recovered ptr phi") &&
+         expect(stepIndex != nullptr && stepIndex->getSExtValue() == 8,
+                "loop step GEP index is not 8") &&
+         verifyOk(module, "module failed verifier after ptrtoint loop phi");
+}
+
+bool testPtrToIntPtrToIntSumNotRecovered() {
+  llvm::LLVMContext context;
+  llvm::Module module("post-rewrite-ptr-chain-two-ptrs", context);
+  module.setDataLayout("e-p:64:64:64");
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  auto *i8Type = llvm::Type::getInt8Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *functionType = llvm::FunctionType::get(
+      llvm::Type::getVoidTy(context), {ptrType, ptrType}, false);
+  llvm::Function *function = llvm::Function::Create(
+      functionType, llvm::GlobalValue::ExternalLinkage,
+      "ptr_chain_two_sources", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Value *lhsInt = builder.CreatePtrToInt(function->getArg(0), i64Type);
+  llvm::Value *rhsInt = builder.CreatePtrToInt(function->getArg(1), i64Type);
+  llvm::Value *sum = builder.CreateAdd(lhsInt, rhsInt, "sum");
+  llvm::Value *recovered = builder.CreateIntToPtr(sum, ptrType);
+  builder.CreateStore(llvm::ConstantInt::get(i8Type, 1), recovered);
+  builder.CreateRetVoid();
+
+  auto summary = notdec::bin2llvm::runNativeRegisterPostRewritePeephole(module);
+
+  unsigned intToPtrCount = 0;
+  unsigned ptrToIntCount = 0;
+  unsigned gepCount = 0;
+  for (llvm::Instruction &inst : llvm::instructions(function)) {
+    intToPtrCount += llvm::isa<llvm::IntToPtrInst>(&inst) ? 1 : 0;
+    ptrToIntCount += llvm::isa<llvm::PtrToIntInst>(&inst) ? 1 : 0;
+    gepCount += llvm::isa<llvm::GetElementPtrInst>(&inst) ? 1 : 0;
+  }
+  return expect(summary.PointerChainsRecovered == 0,
+                "sum of two ptrtoint values must not be recovered") &&
+         expect(intToPtrCount == 1,
+                "sum-of-ptrs inttoptr must be left untouched") &&
+         expect(ptrToIntCount == 2,
+                "sum-of-ptrs ptrtoint seeds must be left untouched") &&
+         expect(gepCount == 0,
+                "sum of two ptrtoint values must not create a GEP") &&
+         verifyOk(module, "module failed verifier after sum-of-ptrs skip");
+}
+
+bool testIntToPtrFromIntegerOrZeroPhiNotRecovered() {
+  llvm::LLVMContext context;
+  llvm::Module module("post-rewrite-ptr-chain-no-source", context);
+  module.setDataLayout("e-p:64:64:64");
+  auto *voidType = llvm::Type::getVoidTy(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  auto *i8Type = llvm::Type::getInt8Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+
+  auto *intArgType =
+      llvm::FunctionType::get(voidType, {ptrType, i64Type}, false);
+  llvm::Function *intArgFunction = llvm::Function::Create(
+      intArgType, llvm::GlobalValue::ExternalLinkage, "ptr_chain_int_arg",
+      module);
+  llvm::BasicBlock *intEntry =
+      llvm::BasicBlock::Create(context, "entry", intArgFunction);
+  llvm::IRBuilder<> intBuilder(intEntry);
+  llvm::Value *intPtr =
+      intBuilder.CreateIntToPtr(intArgFunction->getArg(1), ptrType);
+  intBuilder.CreateStore(llvm::ConstantInt::get(i8Type, 1), intPtr);
+  intBuilder.CreateRetVoid();
+
+  auto *zeroPhiType =
+      llvm::FunctionType::get(voidType, {ptrType, llvm::Type::getInt1Ty(context)},
+                              false);
+  llvm::Function *zeroPhiFunction = llvm::Function::Create(
+      zeroPhiType, llvm::GlobalValue::ExternalLinkage, "ptr_chain_zero_phi",
+      module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", zeroPhiFunction);
+  llvm::BasicBlock *loop =
+      llvm::BasicBlock::Create(context, "loop", zeroPhiFunction);
+  llvm::BasicBlock *exit =
+      llvm::BasicBlock::Create(context, "exit", zeroPhiFunction);
+  llvm::IRBuilder<> entryBuilder(entry);
+  entryBuilder.CreateBr(loop);
+  llvm::IRBuilder<> loopBuilder(loop);
+  llvm::PHINode *zeroPhi = loopBuilder.CreatePHI(i64Type, 2, "zero");
+  llvm::Value *zeroPtr = loopBuilder.CreateIntToPtr(zeroPhi, ptrType);
+  loopBuilder.CreateStore(llvm::ConstantInt::get(i8Type, 1), zeroPtr);
+  loopBuilder.CreateCondBr(zeroPhiFunction->getArg(1), loop, exit);
+  zeroPhi->addIncoming(llvm::ConstantInt::get(i64Type, 0), entry);
+  zeroPhi->addIncoming(zeroPhi, loop);
+  llvm::IRBuilder<> exitBuilder(exit);
+  exitBuilder.CreateRetVoid();
+
+  auto summary = notdec::bin2llvm::runNativeRegisterPostRewritePeephole(module);
+
+  unsigned intToPtrCount = 0;
+  unsigned gepCount = 0;
+  for (llvm::Function &function : module) {
+    for (llvm::Instruction &inst : llvm::instructions(function)) {
+      intToPtrCount += llvm::isa<llvm::IntToPtrInst>(&inst) ? 1 : 0;
+      gepCount += llvm::isa<llvm::GetElementPtrInst>(&inst) ? 1 : 0;
+    }
+  }
+  return expect(summary.PointerChainsRecovered == 0,
+                "integer arg / zero phi inttoptr must not be recovered") &&
+         expect(intToPtrCount == 2,
+                "unrelated inttoptr instructions were modified") &&
+         expect(gepCount == 0,
+                "integer arg / zero phi must not create GEPs") &&
+         verifyOk(module,
+                  "module failed verifier after unrelated inttoptr skip");
+}
+
 int main() {
   bool ok = true;
   ok &= testDeadFlagStoreBeforeCallIsRemoved();
@@ -1822,5 +2135,10 @@ int main() {
   ok &= testSetccAndSplitsWideBitwiseByLowPrefixWrite();
   ok &= testConstantPartialReadForwardFoldsAndZero();
   ok &= testNarrowWriteWideCopySplitsIntoHalves();
+  ok &= testPtrToIntChainRecoveredToGep();
+  ok &= testPtrToIntSelectWithNullRecovered();
+  ok &= testPtrToIntLoopPhiRecovered();
+  ok &= testPtrToIntPtrToIntSumNotRecovered();
+  ok &= testIntToPtrFromIntegerOrZeroPhiNotRecovered();
   return ok ? 0 : 1;
 }

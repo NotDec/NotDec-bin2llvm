@@ -6,10 +6,12 @@
 
 #include "PeepholeUtils.h"
 
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/CFG.h"
 #include "llvm/IR/Constants.h"
+#include "llvm/IR/DataLayout.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/GlobalVariable.h"
 #include "llvm/IR/IRBuilder.h"
@@ -17,9 +19,14 @@
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Metadata.h"
 #include "llvm/IR/Module.h"
+#include "llvm/IR/ValueHandle.h"
 #include "llvm/Support/raw_ostream.h"
+#include "llvm/Transforms/Utils/Local.h"
 
+#include <algorithm>
+#include <functional>
 #include <optional>
+#include <utility>
 
 namespace notdec::bin2llvm {
 namespace {
@@ -1038,6 +1045,498 @@ bool rewriteConstantDivision(llvm::Instruction &root,
   return true;
 }
 
+bool isDefaultAddressSpacePointerType(llvm::Type *type) {
+  auto *pointerType = llvm::dyn_cast<llvm::PointerType>(type);
+  return pointerType != nullptr && pointerType->getAddressSpace() == 0;
+}
+
+bool isIntegerZeroConstant(llvm::Value *value) {
+  auto *constant = llvm::dyn_cast<llvm::ConstantInt>(value);
+  return constant != nullptr && constant->isZero();
+}
+
+// Stage-1 validation for one candidate integer value.  `recoverable` is the
+// current optimistic greatest fixed point of values that can be rebuilt as
+// `ptr`; every rule only returns true when the construction is provably a
+// pointer with a provenance-preserving prefix.
+bool isRecoverablePtrChainValue(
+    llvm::Instruction *inst,
+    const llvm::SmallPtrSetImpl<llvm::Value *> &recoverable) {
+  if (llvm::isa<llvm::PtrToIntInst>(inst)) {
+    return true;
+  }
+  if (auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(inst)) {
+    if (binary->getOpcode() == llvm::Instruction::Add) {
+      bool lhsRecoverable = recoverable.contains(binary->getOperand(0));
+      bool rhsRecoverable = recoverable.contains(binary->getOperand(1));
+      return lhsRecoverable != rhsRecoverable;
+    }
+    if (binary->getOpcode() == llvm::Instruction::Sub) {
+      return recoverable.contains(binary->getOperand(0)) &&
+             !recoverable.contains(binary->getOperand(1));
+    }
+    return false;
+  }
+  if (auto *select = llvm::dyn_cast<llvm::SelectInst>(inst)) {
+    llvm::Value *trueValue = select->getTrueValue();
+    llvm::Value *falseValue = select->getFalseValue();
+    bool trueRecoverable = recoverable.contains(trueValue);
+    bool falseRecoverable = recoverable.contains(falseValue);
+    if (trueRecoverable && falseRecoverable) {
+      return true;
+    }
+    if (trueRecoverable && isIntegerZeroConstant(falseValue)) {
+      return true;
+    }
+    if (falseRecoverable && isIntegerZeroConstant(trueValue)) {
+      return true;
+    }
+    return false;
+  }
+  if (auto *phi = llvm::dyn_cast<llvm::PHINode>(inst)) {
+    for (llvm::Value *incoming : phi->incoming_values()) {
+      if (!recoverable.contains(incoming) &&
+          !isIntegerZeroConstant(incoming)) {
+        return false;
+      }
+    }
+    return true;
+  }
+  return false;
+}
+
+void collectPtrChainDependencies(
+    llvm::Instruction *inst,
+    const llvm::SmallPtrSetImpl<llvm::Value *> &recoverable,
+    llvm::SmallVectorImpl<llvm::Value *> &dependencies) {
+  if (llvm::isa<llvm::PtrToIntInst>(inst)) {
+    return;
+  }
+  if (auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(inst)) {
+    if (binary->getOpcode() == llvm::Instruction::Add) {
+      if (recoverable.contains(binary->getOperand(0))) {
+        dependencies.push_back(binary->getOperand(0));
+      } else if (recoverable.contains(binary->getOperand(1))) {
+        dependencies.push_back(binary->getOperand(1));
+      }
+    } else if (binary->getOpcode() == llvm::Instruction::Sub) {
+      if (recoverable.contains(binary->getOperand(0))) {
+        dependencies.push_back(binary->getOperand(0));
+      }
+    }
+    return;
+  }
+  if (auto *select = llvm::dyn_cast<llvm::SelectInst>(inst)) {
+    if (recoverable.contains(select->getTrueValue())) {
+      dependencies.push_back(select->getTrueValue());
+    }
+    if (recoverable.contains(select->getFalseValue())) {
+      dependencies.push_back(select->getFalseValue());
+    }
+    return;
+  }
+  if (auto *phi = llvm::dyn_cast<llvm::PHINode>(inst)) {
+    for (llvm::Value *incoming : phi->incoming_values()) {
+      if (recoverable.contains(incoming)) {
+        dependencies.push_back(incoming);
+      }
+    }
+  }
+}
+
+// On-demand materializer for stage 2: only walks backwards from the target
+// `inttoptr` operands, so no instruction is ever inserted for values that are
+// not actually consumed by a recovered pointer.
+class PtrChainMaterializer {
+public:
+  PtrChainMaterializer(
+      const llvm::SmallPtrSetImpl<llvm::Value *> &recoverable,
+      llvm::Type *i8Type, llvm::PointerType *ptrType)
+      : Recoverable(recoverable), I8Type(i8Type), PtrType(ptrType) {}
+
+  llvm::Value *materialize(llvm::Value *value) {
+    auto cached = Cache.find(value);
+    if (cached != Cache.end()) {
+      return cached->second;
+    }
+    if (auto *constant = llvm::dyn_cast<llvm::ConstantInt>(value)) {
+      if (!constant->isZero()) {
+        return nullptr;
+      }
+      llvm::Value *nullPointer = llvm::ConstantPointerNull::get(PtrType);
+      Cache[value] = nullPointer;
+      return nullPointer;
+    }
+    auto *inst = llvm::dyn_cast<llvm::Instruction>(value);
+    if (inst == nullptr) {
+      return nullptr;
+    }
+    if (auto *ptrToInt = llvm::dyn_cast<llvm::PtrToIntInst>(inst)) {
+      llvm::Value *source = ptrToInt->getPointerOperand();
+      Cache[value] = source;
+      return source;
+    }
+    if (auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(inst)) {
+      if (binary->getOpcode() == llvm::Instruction::Add) {
+        llvm::Value *lhs = binary->getOperand(0);
+        llvm::Value *rhs = binary->getOperand(1);
+        bool lhsRecoverable = Recoverable.contains(lhs);
+        bool rhsRecoverable = Recoverable.contains(rhs);
+        if (lhsRecoverable == rhsRecoverable) {
+          return nullptr;
+        }
+        llvm::Value *baseInt = lhsRecoverable ? lhs : rhs;
+        llvm::Value *offset = lhsRecoverable ? rhs : lhs;
+        llvm::Value *basePtr = materialize(baseInt);
+        if (basePtr == nullptr) {
+          return nullptr;
+        }
+        llvm::IRBuilder<> builder(binary);
+        llvm::Value *gep = builder.CreateGEP(I8Type, basePtr, {offset});
+        Cache[value] = gep;
+        Created.emplace_back(gep);
+        return gep;
+      }
+      if (binary->getOpcode() == llvm::Instruction::Sub) {
+        llvm::Value *baseInt = binary->getOperand(0);
+        llvm::Value *offset = binary->getOperand(1);
+        if (!Recoverable.contains(baseInt) ||
+            Recoverable.contains(offset)) {
+          return nullptr;
+        }
+        llvm::Value *basePtr = materialize(baseInt);
+        if (basePtr == nullptr) {
+          return nullptr;
+        }
+        llvm::IRBuilder<> builder(binary);
+        llvm::Value *negatedOffset = nullptr;
+        if (auto *constant = llvm::dyn_cast<llvm::ConstantInt>(offset)) {
+          negatedOffset = llvm::ConstantInt::get(
+              constant->getType(), -constant->getValue());
+        } else {
+          negatedOffset = builder.CreateSub(
+              llvm::ConstantInt::get(binary->getType(), 0), offset);
+          Created.emplace_back(negatedOffset);
+        }
+        llvm::Value *gep =
+            builder.CreateGEP(I8Type, basePtr, {negatedOffset});
+        Cache[value] = gep;
+        Created.emplace_back(gep);
+        return gep;
+      }
+      return nullptr;
+    }
+    if (auto *select = llvm::dyn_cast<llvm::SelectInst>(inst)) {
+      llvm::Value *truePtr = materialize(select->getTrueValue());
+      if (truePtr == nullptr) {
+        return nullptr;
+      }
+      llvm::Value *falsePtr = materialize(select->getFalseValue());
+      if (falsePtr == nullptr) {
+        return nullptr;
+      }
+      llvm::IRBuilder<> builder(select);
+      llvm::Value *newSelect =
+          builder.CreateSelect(select->getCondition(), truePtr, falsePtr);
+      Cache[value] = newSelect;
+      Created.emplace_back(newSelect);
+      return newSelect;
+    }
+    if (auto *phi = llvm::dyn_cast<llvm::PHINode>(inst)) {
+      llvm::BasicBlock *block = phi->getParent();
+      llvm::PHINode *newPhi = llvm::PHINode::Create(
+          PtrType, phi->getNumIncomingValues(), "", block->begin());
+      // Publish the pointer PHI before filling incomings so loop backedges
+      // resolve to it instead of recursing forever.
+      Cache[value] = newPhi;
+      Created.emplace_back(newPhi);
+      for (unsigned i = 0, e = phi->getNumIncomingValues(); i != e; ++i) {
+        llvm::Value *incomingPtr = materialize(phi->getIncomingValue(i));
+        if (incomingPtr == nullptr) {
+          return nullptr;
+        }
+        newPhi->addIncoming(incomingPtr, phi->getIncomingBlock(i));
+      }
+      return newPhi;
+    }
+    return nullptr;
+  }
+
+  llvm::SmallVector<llvm::WeakTrackingVH, 16> Created;
+
+private:
+  const llvm::SmallPtrSetImpl<llvm::Value *> &Recoverable;
+  llvm::Type *I8Type;
+  llvm::PointerType *PtrType;
+  llvm::DenseMap<llvm::Value *, llvm::Value *> Cache;
+};
+
+void recoverPtrToIntChains(llvm::Function &function,
+                           NativeRegisterPostRewritePeepholeSummary &summary) {
+  unsigned ptrBits = function.getDataLayout().getPointerSizeInBits(0);
+  if (ptrBits == 0) {
+    return;
+  }
+  llvm::LLVMContext &context = function.getContext();
+  llvm::IntegerType *widthType = llvm::IntegerType::get(context, ptrBits);
+  llvm::PointerType *ptrType = llvm::PointerType::get(context, 0);
+  llvm::Type *i8Type = llvm::Type::getInt8Ty(context);
+
+  // Stage 1: optimistic greatest-fixed-point analysis.  Seed every
+  // structurally eligible iW instruction, then prune invalid nodes and drop
+  // values that cannot be traced forward from a real addrspace-0 ptrtoint.
+  llvm::SmallPtrSet<llvm::Value *, 32> recoverable;
+  for (llvm::Instruction &inst : llvm::instructions(function)) {
+    if (inst.getType() != widthType) {
+      continue;
+    }
+    if (auto *ptrToInt = llvm::dyn_cast<llvm::PtrToIntInst>(&inst)) {
+      if (isDefaultAddressSpacePointerType(
+              ptrToInt->getPointerOperand()->getType())) {
+        recoverable.insert(ptrToInt);
+      }
+      continue;
+    }
+    if (llvm::isa<llvm::BinaryOperator>(&inst)) {
+      if (inst.getOpcode() == llvm::Instruction::Add ||
+          inst.getOpcode() == llvm::Instruction::Sub) {
+        recoverable.insert(&inst);
+      }
+      continue;
+    }
+    if (llvm::isa<llvm::SelectInst>(&inst) ||
+        llvm::isa<llvm::PHINode>(&inst)) {
+      recoverable.insert(&inst);
+    }
+  }
+
+  while (true) {
+    bool changed = true;
+    while (changed) {
+      changed = false;
+      llvm::SmallVector<llvm::Instruction *, 16> invalid;
+      for (llvm::Value *value : recoverable) {
+        auto *inst = llvm::cast<llvm::Instruction>(value);
+        if (!isRecoverablePtrChainValue(inst, recoverable)) {
+          invalid.push_back(inst);
+        }
+      }
+      for (llvm::Instruction *inst : invalid) {
+        recoverable.erase(inst);
+        changed = true;
+      }
+    }
+
+    llvm::SmallVector<llvm::Value *, 32> worklist;
+    llvm::SmallPtrSet<llvm::Value *, 32> reachable;
+    for (llvm::Value *value : recoverable) {
+      if (llvm::isa<llvm::PtrToIntInst>(
+              llvm::cast<llvm::Instruction>(value)) &&
+          reachable.insert(value).second) {
+        worklist.push_back(value);
+      }
+    }
+    llvm::DenseMap<llvm::Value *, llvm::SmallVector<llvm::Value *, 4>>
+        forwardEdges;
+    for (llvm::Value *value : recoverable) {
+      auto *inst = llvm::cast<llvm::Instruction>(value);
+      if (llvm::isa<llvm::PtrToIntInst>(inst)) {
+        continue;
+      }
+      llvm::SmallVector<llvm::Value *, 4> dependencies;
+      collectPtrChainDependencies(inst, recoverable, dependencies);
+      for (llvm::Value *dependency : dependencies) {
+        forwardEdges[dependency].push_back(value);
+      }
+    }
+    while (!worklist.empty()) {
+      llvm::Value *value = worklist.pop_back_val();
+      auto edges = forwardEdges.find(value);
+      if (edges == forwardEdges.end()) {
+        continue;
+      }
+      for (llvm::Value *next : edges->second) {
+        if (reachable.insert(next).second) {
+          worklist.push_back(next);
+        }
+      }
+    }
+    llvm::SmallVector<llvm::Value *, 16> unreachable;
+    for (llvm::Value *value : recoverable) {
+      if (!reachable.contains(value)) {
+        unreachable.push_back(value);
+      }
+    }
+    if (unreachable.empty()) {
+      break;
+    }
+    for (llvm::Value *value : unreachable) {
+      recoverable.erase(value);
+    }
+  }
+
+  llvm::SmallVector<llvm::IntToPtrInst *, 8> targets;
+  for (llvm::Instruction &inst : llvm::instructions(function)) {
+    auto *intToPtr = llvm::dyn_cast<llvm::IntToPtrInst>(&inst);
+    if (intToPtr == nullptr ||
+        !isDefaultAddressSpacePointerType(intToPtr->getType())) {
+      continue;
+    }
+    if (recoverable.contains(intToPtr->getOperand(0))) {
+      targets.push_back(intToPtr);
+    }
+  }
+  if (targets.empty()) {
+    return;
+  }
+
+  llvm::SmallVector<llvm::WeakTrackingVH, 32> chainHandles;
+  for (llvm::Value *value : recoverable) {
+    if (auto *inst = llvm::dyn_cast<llvm::Instruction>(value)) {
+      chainHandles.emplace_back(inst);
+    }
+  }
+
+  // Stage 2: materialize only on demand from the target inttoptrs.
+  llvm::SmallVector<llvm::IntToPtrInst *, 8> liveTargets;
+  for (llvm::IntToPtrInst *target : targets) {
+    if (target->use_empty()) {
+      target->eraseFromParent();
+      ++summary.PointerChainsRecovered;
+      continue;
+    }
+    liveTargets.push_back(target);
+  }
+
+  PtrChainMaterializer materializer(recoverable, i8Type, ptrType);
+  llvm::DenseMap<llvm::IntToPtrInst *, llvm::Value *> rawReplacements;
+  for (llvm::IntToPtrInst *target : liveTargets) {
+    llvm::Value *replacement = materializer.materialize(target->getOperand(0));
+    if (replacement != nullptr) {
+      rawReplacements[target] = replacement;
+    }
+  }
+
+  // A ptrtoint of an inttoptr can make one target's materialized pointer
+  // reference another target.  Resolve those edges before erasing anything so
+  // no replacement value is left dangling.
+  llvm::DenseMap<llvm::IntToPtrInst *, unsigned> visitState;
+  llvm::SmallPtrSet<llvm::IntToPtrInst *, 8> cycleNodes;
+  llvm::SmallVector<llvm::IntToPtrInst *, 16> dfsStack;
+  std::function<void(llvm::IntToPtrInst *)> findCycles =
+      [&](llvm::IntToPtrInst *target) {
+        unsigned &state = visitState[target];
+        if (state == 2) {
+          return;
+        }
+        if (state == 1) {
+          auto it = std::find(dfsStack.begin(), dfsStack.end(), target);
+          for (; it != dfsStack.end(); ++it) {
+            cycleNodes.insert(*it);
+          }
+          return;
+        }
+        state = 1;
+        dfsStack.push_back(target);
+        auto entry = rawReplacements.find(target);
+        if (entry != rawReplacements.end()) {
+          if (auto *next =
+                  llvm::dyn_cast<llvm::IntToPtrInst>(entry->second)) {
+            if (rawReplacements.contains(next)) {
+              findCycles(next);
+            }
+          }
+        }
+        dfsStack.pop_back();
+        state = 2;
+      };
+  for (auto &entry : rawReplacements) {
+    findCycles(entry.first);
+  }
+
+  llvm::SmallVector<std::pair<llvm::IntToPtrInst *, llvm::Value *>, 8>
+      replacements;
+  for (auto &entry : rawReplacements) {
+    llvm::IntToPtrInst *target = entry.first;
+    if (cycleNodes.contains(target)) {
+      continue;
+    }
+    llvm::Value *replacement = entry.second;
+    while (auto *next = llvm::dyn_cast<llvm::IntToPtrInst>(replacement)) {
+      if (!rawReplacements.contains(next) || cycleNodes.contains(next)) {
+        break;
+      }
+      replacement = rawReplacements.lookup(next);
+    }
+    if (replacement == target) {
+      continue;
+    }
+    replacements.emplace_back(target, replacement);
+  }
+  for (auto &entry : replacements) {
+    entry.first->replaceAllUsesWith(entry.second);
+    entry.first->eraseFromParent();
+    ++summary.PointerChainsRecovered;
+  }
+
+  // Delete original integer chain instructions that only fed the removed
+  // inttoptrs.  Values still used outside the chain (ordinary integer
+  // consumers) stay alive.
+  llvm::SmallPtrSet<llvm::Instruction *, 32> chainSet;
+  for (llvm::WeakTrackingVH &handle : chainHandles) {
+    if (auto *inst = llvm::dyn_cast_or_null<llvm::Instruction>(handle)) {
+      chainSet.insert(inst);
+    }
+  }
+  llvm::SmallPtrSet<llvm::Instruction *, 32> liveSet;
+  llvm::SmallVector<llvm::Instruction *, 32> worklist;
+  for (llvm::Instruction *inst : chainSet) {
+    bool externallyUsed = false;
+    for (llvm::User *user : inst->users()) {
+      auto *userInst = llvm::dyn_cast<llvm::Instruction>(user);
+      if (userInst == nullptr || !chainSet.contains(userInst)) {
+        externallyUsed = true;
+        break;
+      }
+    }
+    if (externallyUsed && liveSet.insert(inst).second) {
+      worklist.push_back(inst);
+    }
+  }
+  while (!worklist.empty()) {
+    llvm::Instruction *inst = worklist.pop_back_val();
+    for (llvm::Value *operand : inst->operands()) {
+      auto *operandInst = llvm::dyn_cast<llvm::Instruction>(operand);
+      if (operandInst != nullptr && chainSet.contains(operandInst) &&
+          liveSet.insert(operandInst).second) {
+        worklist.push_back(operandInst);
+      }
+    }
+  }
+  llvm::SmallVector<llvm::Instruction *, 32> deadChain;
+  for (llvm::Instruction *inst : chainSet) {
+    if (!liveSet.contains(inst)) {
+      deadChain.push_back(inst);
+    }
+  }
+  for (llvm::Instruction *inst : deadChain) {
+    inst->replaceAllUsesWith(llvm::PoisonValue::get(inst->getType()));
+  }
+  for (llvm::Instruction *inst : deadChain) {
+    if (inst->getParent() != nullptr && inst->use_empty()) {
+      llvm::RecursivelyDeleteTriviallyDeadInstructions(inst);
+    }
+  }
+
+  for (llvm::WeakTrackingVH &handle : materializer.Created) {
+    auto *inst = llvm::dyn_cast_or_null<llvm::Instruction>(handle);
+    if (inst != nullptr && inst->getParent() != nullptr &&
+        inst->use_empty()) {
+      llvm::RecursivelyDeleteTriviallyDeadInstructions(inst);
+    }
+  }
+}
+
 } // namespace
 
 NativeRegisterPostRewritePeepholeSummary
@@ -1142,6 +1641,12 @@ runNativeRegisterPostRewritePeephole(llvm::Module &module) {
     }
     ++summary.ValueRangeExtractsSimplified;
   }
+  for (llvm::Function &function : module) {
+    if (function.isDeclaration()) {
+      continue;
+    }
+    recoverPtrToIntChains(function, summary);
+  }
   return summary;
 }
 
@@ -1152,7 +1657,8 @@ void printNativeRegisterPostRewritePeepholeSummary(
      << summary.ValueRangeExtractsSimplified
      << " constant_divisions_recognized=" << summary.ConstantDivisionsRecognized
      << " signed_constant_divisions_recognized="
-     << summary.SignedConstantDivisionsRecognized << '\n';
+     << summary.SignedConstantDivisionsRecognized
+     << " pointer_chains_recovered=" << summary.PointerChainsRecovered << '\n';
 }
 
 } // namespace notdec::bin2llvm
