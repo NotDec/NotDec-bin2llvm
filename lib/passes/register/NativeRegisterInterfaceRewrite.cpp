@@ -1172,91 +1172,6 @@ private:
     return nullptr;
   }
 
-  // 追 value 到唯一的 reg.entry 边界来源全局：cast/freeze、phi/select
-  // （各路须同源）、常量操作数的位型运算 (and/or/xor/shift) 都透传来源；
-  // 追不到或多源返回 nullptr。
-  llvm::GlobalVariable *entrySourceGlobal(
-      llvm::Value *value, std::set<llvm::Value *> &seen) const {
-    if (value == nullptr || !seen.insert(value).second) {
-      return nullptr;
-    }
-    if (auto *call = llvm::dyn_cast<llvm::CallBase>(value)) {
-      std::optional<NativeRegisterBoundaryInfo> info =
-          parseNativeRegisterBoundary(*call);
-      if (info && info->Kind == NativeRegisterBoundaryKind::Entry) {
-        return info->Global;
-      }
-      return nullptr;
-    }
-    if (auto *cast = llvm::dyn_cast<llvm::CastInst>(value)) {
-      return entrySourceGlobal(cast->getOperand(0), seen);
-    }
-    if (auto *freeze = llvm::dyn_cast<llvm::FreezeInst>(value)) {
-      return entrySourceGlobal(freeze->getOperand(0), seen);
-    }
-    if (auto *phi = llvm::dyn_cast<llvm::PHINode>(value)) {
-      llvm::GlobalVariable *found = nullptr;
-      for (llvm::Value *incoming : phi->incoming_values()) {
-        llvm::GlobalVariable *global = entrySourceGlobal(incoming, seen);
-        if (global == nullptr || (found != nullptr && found != global)) {
-          return nullptr;
-        }
-        found = global;
-      }
-      return found;
-    }
-    if (auto *select = llvm::dyn_cast<llvm::SelectInst>(value)) {
-      llvm::GlobalVariable *trueGlobal =
-          entrySourceGlobal(select->getTrueValue(), seen);
-      llvm::GlobalVariable *falseGlobal =
-          entrySourceGlobal(select->getFalseValue(), seen);
-      return trueGlobal != nullptr && trueGlobal == falseGlobal ? trueGlobal
-                                                                : nullptr;
-    }
-    if (auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(value)) {
-      switch (binary->getOpcode()) {
-      case llvm::Instruction::And:
-      case llvm::Instruction::Or:
-      case llvm::Instruction::Xor:
-      case llvm::Instruction::Shl:
-      case llvm::Instruction::LShr:
-      case llvm::Instruction::AShr:
-        break;
-      default:
-        return nullptr;
-      }
-      const bool firstIsConstant =
-          llvm::isa<llvm::Constant>(binary->getOperand(0));
-      const bool secondIsConstant =
-          llvm::isa<llvm::Constant>(binary->getOperand(1));
-      if (firstIsConstant == secondIsConstant) {
-        return nullptr;
-      }
-      return entrySourceGlobal(binary->getOperand(firstIsConstant ? 1 : 0),
-                               seen);
-    }
-    return nullptr;
-  }
-
-  // 变参尾巴/固定前缀证据的本地定义判据。isNativeLocalDefinitionValue 把
-  // reg.entry 边界值一律判成非本地定义（同寄存器原位透传不是实参证据），
-  // 但 mov %rdi,%rcx、mov %esi,%edx 这类跨寄存器入口拷贝是调用者显式写进
-  // 尾槽的新值（窄拷贝经帧槽转发后是 trunc(%RSI.entry)），与跨寄存器
-  // CallOut 同理必须算本地定义，否则 Phase 3 会把这类变参尾巴丢掉
-  // （expr::gmp_die 的 RCX、b2sum::rpl_fcntl_DUPFD 的 RDX）。
-  bool valueIsLocalDefinitionForCallSlot(
-      llvm::Value *value, llvm::GlobalVariable *slotGlobal) const {
-    if (isNativeLocalDefinitionValue(value, slotGlobal)) {
-      return true;
-    }
-    if (slotGlobal == nullptr) {
-      return false;
-    }
-    std::set<llvm::Value *> seen;
-    llvm::GlobalVariable *source = entrySourceGlobal(value, seen);
-    return source != nullptr && source != slotGlobal;
-  }
-
   // 调用点证据分类：值是不是"本函数内定义"的（见
   // isNativeLocalDefinitionValue，Phase 2/3 共用同一判据）。
   const NativeRegisterDemandCallsiteFacts *
@@ -1328,8 +1243,8 @@ private:
            callInsBefore(const_cast<llvm::CallBase *>(call))) {
         std::optional<NativeRegisterBoundaryInfo> info =
             parseNativeRegisterBoundary(*node);
-        if (!info || !valueIsLocalDefinitionForCallSlot(info->Value,
-                                                       info->Global)) {
+        if (!info || !isNativeLocalDefinitionValue(info->Value,
+                                                  info->Global)) {
           continue;
         }
         seen.insert(info->Global);
@@ -1803,93 +1718,6 @@ private:
     }
   }
 
-  // 跨寄存器入口拷贝 (mov %rdi,%rcx) 被写进外部变参尾槽时，源寄存器的
-  // 入口值经 call_in 喂给尾巴；Phase 2 的观察判据把 reg.entry 值一律当
-  // 非本地定义，会漏掉这条边，EntryDemanded 缺源寄存器位、建不出形参。
-  // 这里按 Phase 3 实际要发的尾巴证据补回源寄存器形参槽（宽度取实际搬运
-  // 的位段），让入口值走接口值而不是退化成寄存器读。只补整数寄存器源；
-  // 函数自己是变参函数时入口寄存器已由其固定/变参通道承载，不在此补。
-  void augmentShapesForCrossRegisterEntryVarArgTails() {
-    for (auto &[function, shape] : Shapes) {
-      if (function == nullptr || shape.VarArg) {
-        continue;
-      }
-      std::map<llvm::GlobalVariable *, unsigned> sourceWidths;
-      for (llvm::BasicBlock &block : *function) {
-        for (llvm::Instruction &inst : block) {
-          auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
-          if (call == nullptr || !isAnalyzableCall(*call)) {
-            continue;
-          }
-          llvm::Function *callee = call->getCalledFunction();
-          if (callee == nullptr || !callee->isDeclaration()) {
-            continue;
-          }
-          auto shapeIt = ExternalShapes.find(callee);
-          if (shapeIt == ExternalShapes.end() || !shapeIt->second.VarArg) {
-            continue;
-          }
-          for (llvm::CallInst *node : callInsBefore(call)) {
-            std::optional<NativeRegisterBoundaryInfo> info =
-                parseNativeRegisterBoundary(*node);
-            if (!info || info->Global == nullptr ||
-                registerConsumedByFixedSlot(info->Global, shapeIt->second)) {
-              continue;
-            }
-            bool isFloat = false;
-            if (abiInputIndex(info->Global, isFloat) == ~0u ||
-                !valueIsLocalDefinitionForCallSlot(info->Value,
-                                                   info->Global)) {
-              continue;
-            }
-            std::set<llvm::Value *> seen;
-            llvm::GlobalVariable *source =
-                entrySourceGlobal(info->Value, seen);
-            if (source == nullptr || source == info->Global ||
-                !source->getValueType()->isIntegerTy()) {
-              continue;
-            }
-            unsigned &width = sourceWidths[source];
-            width = std::max(width, static_cast<unsigned>(info->BitWidth));
-          }
-        }
-      }
-      for (const auto &[source, width] : sourceWidths) {
-        const RegisterUnit *unit = nullptr;
-        for (const auto &[global, candidate] : Units) {
-          if (global == source) {
-            unit = &candidate;
-          }
-        }
-        if (unit == nullptr) {
-          continue;
-        }
-        bool alreadyParam = false;
-        for (const NativeSignatureSlot &slot : shape.Params) {
-          if (slot.Unit != nullptr && slot.Unit->Global == source) {
-            alreadyParam = true;
-            break;
-          }
-        }
-        if (alreadyParam) {
-          continue;
-        }
-        const unsigned registerBits = static_cast<unsigned>(
-            source->getValueType()->getScalarSizeInBits());
-        std::optional<NativeSignatureSlot> slot;
-        if (width >= registerBits) {
-          slot = integerSignatureSlot(*unit);
-        } else {
-          slot = integerSlotForSingleLiveRange(
-              *unit, llvm::APInt::getLowBitsSet(registerBits, width));
-        }
-        if (slot) {
-          shape.Params.push_back(*slot);
-        }
-      }
-    }
-  }
-
   void gatherDemandAndShapes() {
     NativeRegisterDemandOptions demandOptions;
     demandOptions.Sound = Options.Sound;
@@ -1930,7 +1758,6 @@ private:
     InferredExternalDeclShapes = readNativeExternalInputMetadata(Module);
     IndirectCallInputs = readNativeIndirectInputMetadata(Module);
     gatherExternalShapes();
-    augmentShapesForCrossRegisterEntryVarArgTails();
   }
 
   void reportShapes() {
@@ -3923,14 +3750,14 @@ private:
       // （FUN_4750: open(path, 0) 透传的 RDX）不是实参证据，绝不能当成
       // 第 3 个变参；内部 vararg 的透传参数仍要保留（wrapper 语义）。
       if (externalCallee &&
-          !valueIsLocalDefinitionForCallSlot(info->Value, info->Global)) {
+          !isNativeLocalDefinitionValue(info->Value, info->Global)) {
         continue;
       }
       // 内部变参也一样：未触碰的入口值只有在调用者自己就是变参函数（要把
       // 自己的 ... 尾巴转下去）或该寄存器本来就是调用者形参时才透传。
       // 否则会给仅有 1 个形参的非变参调用者凭空补出 RSI/RDX 入口读。
       if (!externalCallee &&
-          !valueIsLocalDefinitionForCallSlot(info->Value, info->Global) &&
+          !isNativeLocalDefinitionValue(info->Value, info->Global) &&
           !callerVarArg &&
           (callerShape == nullptr ||
            !registerConsumedByFixedSlot(info->Global, *callerShape))) {

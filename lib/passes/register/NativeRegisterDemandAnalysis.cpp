@@ -88,6 +88,25 @@ llvm::APInt normalize(const llvm::APInt &mask, unsigned width) {
   return mask.zextOrTrunc(width);
 }
 
+// 从 bit 0 开始的标量整数 ABI 槽自然宽度包络（与
+// RegisterSignatureSlots.cpp 的 naturalAbiWidth 保持一致）：位级被观察
+// 集合可能是稀疏/中段子集，但接口形参通道从 bit 0 起算，槽宽必须覆盖最高
+// 被观察位并圆整到 ABI 自然宽度。
+unsigned naturalAbiEnvelopeWidth(unsigned activeBits, unsigned registerBits) {
+  if (registerBits == 0 || activeBits == 0) {
+    return 0;
+  }
+  if (registerBits < 8) {
+    return registerBits;
+  }
+  for (unsigned width : {8u, 16u, 32u, 64u}) {
+    if (width >= activeBits && width <= registerBits) {
+      return width;
+    }
+  }
+  return registerBits;
+}
+
 // 未逃逸 native frame 的识别。Phase 2 的未逃逸帧槽 store 不是观察点，只有
 // 同帧存在被观察的 load、或该槽是某个可分析调用点的传出栈实参时，store 的
 // value 才进入使用闭包。所以逃逸判定必须沿整数派生的地址链完整走到叶子：
@@ -3117,11 +3136,11 @@ private:
     }
     SignatureShape shape;
     if (callee->isDeclaration()) {
-      if (Prototypes != nullptr &&
-          lookupNativeExternalPrototype(*Prototypes, callee->getName()) !=
-              nullptr) {
-        shape = shapeForKnownExternal(*callee, Units, Abi, *Prototypes);
-      }
+      // 外部声明的固定形参集合与 Phase 3 同源：已知原型取原型 shape，
+      // 未知外部取 Phase 1 交接的 !notdec.external_inputs（可能推成变参）。
+      // 只看 Prototypes 会把推断变参调用点的固定参数误算进尾巴序号，
+      // 导致逐调用点 vararg hint 过滤错位。
+      shape = externalShapeForCall(*callee);
     } else if (Facts.count(callee) != 0) {
       shape = shapeForInternalFunction(*callee, Units, Facts, Abi,
                                        AbiConvention::Internal,
@@ -3434,6 +3453,8 @@ private:
               if (shape.Params.empty() && !shape.VarArg) {
                 // 缺失 metadata（例如裸手写单测）：保留原有保守观察。
                 enqueue(boundary->Value, fullMaskFor(boundary->Value));
+                demandCrossRegisterEntryVarArgTail(&function, boundary->Value,
+                                                   boundary->Global);
                 continue;
               }
               if (shapeConsumesGlobal(shape, boundary->Global)) {
@@ -3452,6 +3473,8 @@ private:
                 continue;
               }
               enqueue(boundary->Value, fullMaskFor(boundary->Value));
+              demandCrossRegisterEntryVarArgTail(&function, boundary->Value,
+                                                 boundary->Global);
             } else {
               // 内部 callee 但缺结构效应事实：保持原有保守观察。
               enqueue(boundary->Value, fullMaskFor(boundary->Value));
@@ -5957,7 +5980,8 @@ private:
 
   void addEntryDemanded(llvm::Function *function, llvm::GlobalVariable *global,
                         const llvm::APInt &bits,
-                        bool closedReturnEntry = false) {
+                        bool closedReturnEntry = false,
+                        bool explicitInterfaceUse = false) {
     unsigned width = Widths.at(global);
     llvm::APInt wanted = normalize(bits, width);
     if (wanted.isZero()) {
@@ -5974,6 +5998,10 @@ private:
     //   调用点都有 call_in 覆盖"逐位闭合后传入，closedReturnEntry=true。
     //   这些位可以超出 MayUseEntryMask 的位级范围（低位被读、高位透传），
     //   但必须已经通过边界两侧闭合验证。
+    // - 跨寄存器 Entry 变参尾参：值图显式把另一寄存器的入口值搬进外部 vararg
+    //   尾槽时，传进来的位本身就是接口依赖；explicitInterfaceUse=true 不再用
+    //   MayUseEntryMask 裁剪（Phase 1 结构效应可能只记录中段/漏掉转发边），
+    //   但仍按自然 ABI 宽度从 bit 0 包络后再写 EntryDemanded。
     {
       llvm::APInt &observed = EntryObserved[function][global];
       if (observed.getBitWidth() != width) {
@@ -5982,7 +6010,7 @@ private:
       observed |= wanted;
     }
     const SummaryRegisterFact *fact = factFor(function, global);
-    if (fact != nullptr && !closedReturnEntry) {
+    if (fact != nullptr && !closedReturnEntry && !explicitInterfaceUse) {
       // 普通入口读只放行原始结构效应里确实被读过的位。局部 SSA 会给返回槽
       // 的"未写路径"造入口节点（%R.entry），这些位 MayUseEntryMask=0；
       // 若拿 live & canBeEntry 兜底，就会把没有 call_in 通道的返回透传位
@@ -6079,6 +6107,199 @@ private:
         }
       }
     }
+  }
+
+  // 把 value 的被观察位沿 cast/freeze/phi/select/常量位运算（与 Phase 3
+  // appendVarArgTails 接受的跨寄存器 Entry 尾巴同源）传到唯一的 Entry 边界，
+  // 合并成源寄存器的位坐标掩码。任一分支追不到 Entry 或来源寄存器不一致时
+  // 返回 false；位运算把被观察位掩成 0 时仍返回 true（sourceBits 为空）。
+  bool traceCrossRegisterEntryTailValue(
+      llvm::Value *value, const llvm::APInt &demandedBits,
+      llvm::GlobalVariable *slotGlobal, llvm::GlobalVariable *&source,
+      llvm::APInt &sourceBits, std::set<llvm::Value *> &active) {
+    if (value == nullptr || !active.insert(value).second) {
+      return false;
+    }
+    struct EraseOnExit {
+      std::set<llvm::Value *> &Active;
+      llvm::Value *Key;
+      ~EraseOnExit() { Active.erase(Key); }
+    } eraseOnExit{active, value};
+
+    unsigned width = valueBitWidth(value);
+    if (width == 0) {
+      return false;
+    }
+    llvm::APInt bits = normalize(demandedBits, width);
+    if (auto *call = llvm::dyn_cast<llvm::CallBase>(value)) {
+      std::optional<NativeRegisterBoundaryInfo> info =
+          parseNativeRegisterBoundary(*call);
+      if (!info || info->Kind != NativeRegisterBoundaryKind::Entry ||
+          info->Global == nullptr || info->Global == slotGlobal) {
+        return false;
+      }
+      if (source != nullptr && source != info->Global) {
+        return false;
+      }
+      auto widthIt = Widths.find(info->Global);
+      if (widthIt == Widths.end() || widthIt->second == 0) {
+        return false;
+      }
+      source = info->Global;
+      unsigned regWidth = widthIt->second;
+      llvm::APInt placed = bits.zextOrTrunc(regWidth);
+      if (info->BitOffset != 0) {
+        placed = placed.shl(info->BitOffset);
+      }
+      sourceBits |= placed.zextOrTrunc(regWidth);
+      return true;
+    }
+    if (auto *cast = llvm::dyn_cast<llvm::CastInst>(value)) {
+      llvm::Value *operand = cast->getOperand(0);
+      llvm::APInt operandBits = bits;
+      switch (cast->getOpcode()) {
+      case llvm::Instruction::Trunc:
+      case llvm::Instruction::BitCast:
+      case llvm::Instruction::ZExt:
+        break;
+      case llvm::Instruction::SExt: {
+        unsigned srcWidth = valueBitWidth(operand);
+        if (srcWidth == 0) {
+          return false;
+        }
+        operandBits = bits.zextOrTrunc(srcWidth);
+        llvm::APInt high =
+            bits & ~llvm::APInt::getLowBitsSet(bits.getBitWidth(), srcWidth);
+        if (!high.isZero()) {
+          operandBits |= llvm::APInt::getSignMask(srcWidth);
+        }
+        break;
+      }
+      default:
+        return false;
+      }
+      return traceCrossRegisterEntryTailValue(operand, operandBits, slotGlobal,
+                                              source, sourceBits, active);
+    }
+    if (auto *freeze = llvm::dyn_cast<llvm::FreezeInst>(value)) {
+      return traceCrossRegisterEntryTailValue(freeze->getOperand(0), bits,
+                                              slotGlobal, source, sourceBits,
+                                              active);
+    }
+    if (auto *phi = llvm::dyn_cast<llvm::PHINode>(value)) {
+      for (llvm::Value *incoming : phi->incoming_values()) {
+        if (!traceCrossRegisterEntryTailValue(incoming, bits, slotGlobal,
+                                              source, sourceBits, active)) {
+          return false;
+        }
+      }
+      return true;
+    }
+    if (auto *select = llvm::dyn_cast<llvm::SelectInst>(value)) {
+      return traceCrossRegisterEntryTailValue(
+                 select->getTrueValue(), bits, slotGlobal, source, sourceBits,
+                 active) &&
+             traceCrossRegisterEntryTailValue(
+                 select->getFalseValue(), bits, slotGlobal, source, sourceBits,
+                 active);
+    }
+    if (auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(value)) {
+      llvm::Value *constantOperand = nullptr;
+      if (llvm::isa<llvm::Constant>(binary->getOperand(0))) {
+        constantOperand = binary->getOperand(0);
+      } else if (llvm::isa<llvm::Constant>(binary->getOperand(1))) {
+        constantOperand = binary->getOperand(1);
+      }
+      if (constantOperand == nullptr) {
+        return false;
+      }
+      llvm::Value *other =
+          constantOperand == binary->getOperand(0) ? binary->getOperand(1)
+                                                   : binary->getOperand(0);
+      if (llvm::isa<llvm::Constant>(other)) {
+        return false;
+      }
+      llvm::APInt operandBits = bits;
+      switch (binary->getOpcode()) {
+      case llvm::Instruction::And:
+        if (auto *constant =
+                llvm::dyn_cast<llvm::ConstantInt>(constantOperand)) {
+          operandBits = bits & normalize(constant->getValue(), width);
+        }
+        break;
+      case llvm::Instruction::Or:
+      case llvm::Instruction::Xor:
+        break;
+      case llvm::Instruction::LShr:
+        if (auto *shift =
+                llvm::dyn_cast<llvm::ConstantInt>(constantOperand)) {
+          unsigned amount = static_cast<unsigned>(shift->getLimitedValue());
+          unsigned srcWidth = valueBitWidth(other);
+          if (srcWidth == 0 || amount >= srcWidth) {
+            return false;
+          }
+          operandBits = bits.shl(amount).zextOrTrunc(srcWidth);
+        }
+        break;
+      case llvm::Instruction::Shl:
+        if (auto *shift =
+                llvm::dyn_cast<llvm::ConstantInt>(constantOperand)) {
+          unsigned amount = static_cast<unsigned>(shift->getLimitedValue());
+          if (amount >= bits.getBitWidth()) {
+            return false;
+          }
+          operandBits = bits.lshr(amount);
+        }
+        break;
+      case llvm::Instruction::AShr:
+        operandBits = fullMaskFor(other);
+        break;
+      default:
+        return false;
+      }
+      return traceCrossRegisterEntryTailValue(other, operandBits, slotGlobal,
+                                              source, sourceBits, active);
+    }
+    return false;
+  }
+
+  // 外部 vararg 尾巴里的跨寄存器 Entry 值：把值图上的源寄存器依赖按自然
+  // ABI 宽度（从 bit 0 包络）显式并入 EntryDemanded，并借现有双向不动点
+  // 反传给所有 caller。这样入口形参槽与调用点 call_in 需求都由 Phase 2
+  // 统一闭合，不再需要 Phase 3 事后修改 shape.Params。
+  void demandCrossRegisterEntryVarArgTail(llvm::Function *function,
+                                          llvm::Value *value,
+                                          llvm::GlobalVariable *slotGlobal) {
+    if (function == nullptr || value == nullptr || slotGlobal == nullptr) {
+      return;
+    }
+    llvm::GlobalVariable *source = nullptr;
+    llvm::APInt sourceBits;
+    std::set<llvm::Value *> active;
+    if (!traceCrossRegisterEntryTailValue(value, fullMaskFor(value),
+                                          slotGlobal, source, sourceBits,
+                                          active)) {
+      return;
+    }
+    if (source == nullptr || source == slotGlobal) {
+      return;
+    }
+    auto widthIt = Widths.find(source);
+    if (widthIt == Widths.end() || widthIt->second == 0) {
+      return;
+    }
+    unsigned regWidth = widthIt->second;
+    unsigned activeBits = normalize(sourceBits, regWidth).getActiveBits();
+    unsigned envelopeWidth =
+        naturalAbiEnvelopeWidth(activeBits, regWidth);
+    if (envelopeWidth == 0) {
+      return;
+    }
+    llvm::APInt envelope =
+        llvm::APInt::getLowBitsSet(regWidth, envelopeWidth);
+    addEntryDemanded(function, source, envelope,
+                     /*closedReturnEntry=*/false,
+                     /*explicitInterfaceUse=*/true);
   }
 
   void processCallOut(llvm::CallInst *node,
@@ -6796,6 +7017,10 @@ synthesizeDemandFacts(
         // 从 bit 0 起闭合成形），而不是旧路径缺少原始字段。
         rawUseEntry = llvm::APInt(width, 0);
       }
+      // 显式跨寄存器 Entry 变参尾参 / 闭合 ReturnEntry 以 bit 0 起点包络后
+      // 可能覆盖 Phase 1 结构效应未记到的位；这些位已经由 Phase 2 的显式
+      // 接口使用闭合，起点判据必须接受它们，不能再按原始中段读裁掉形参。
+      rawUseEntry |= entry;
       reg.RawMayUseEntryMask = rawUseEntry;
       reg.MayUseEntryMask = entry;
       reg.MayUseEntry = !entry.isZero();

@@ -25,6 +25,39 @@ registerFacts(
   return it == function.Registers.end() ? nullptr : &it->second;
 }
 
+const notdec::bin2llvm::NativeRegisterDemandShapeFacts *
+functionShape(const notdec::bin2llvm::NativeRegisterDemandSummary &summary,
+              llvm::StringRef name) {
+  for (const auto &shape : summary.Shapes) {
+    if (shape.FunctionName == name ||
+        shape.FunctionName == ("ext:" + name).str()) {
+      return &shape;
+    }
+  }
+  return nullptr;
+}
+
+bool valueDependsOnArgument(llvm::Value *value, llvm::Argument *argument) {
+  std::set<llvm::Value *> seen;
+  std::vector<llvm::Value *> worklist{value};
+  while (!worklist.empty()) {
+    llvm::Value *current = worklist.back();
+    worklist.pop_back();
+    if (current == nullptr || !seen.insert(current).second) {
+      continue;
+    }
+    if (current == argument) {
+      return true;
+    }
+    if (auto *inst = llvm::dyn_cast<llvm::Instruction>(current)) {
+      for (llvm::Value *operand : inst->operands()) {
+        worklist.push_back(operand);
+      }
+    }
+  }
+  return false;
+}
+
 bool testI386NativeFrameOutgoingVarArgPrefixIsBound() {
   llvm::LLVMContext context;
   llvm::Module module("summary-ssa-i386-native-frame-vararg-prefix", context);
@@ -698,6 +731,25 @@ bool testKnownVarArgCrossRegisterEntryCopyReachesTailE2E() {
   builder.CreateUnreachable();
 
   notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  // 形参必须由 Phase 2 在 Phase 3 之前就已确定，不依赖 Phase 3 事后改 shape。
+  notdec::bin2llvm::NativeRegisterDemandSummary demand =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+  const auto *functionDemand = functionFacts(demand, "gmp_die_like");
+  const auto *rdiDemand =
+      functionDemand != nullptr ? registerFacts(*functionDemand, "RDI")
+                                : nullptr;
+  const auto *shape = functionShape(demand, "gmp_die_like");
+  bool phase2Ok =
+      expect(rdiDemand != nullptr && !rdiDemand->EntryDemanded.isZero(),
+             "phase 2 did not demand gmp_die_like RDI entry parameter") &&
+      expect(shape != nullptr && shape->ParamWidths.count("RDI") != 0,
+             "phase 2 shape is missing gmp_die_like RDI parameter");
+  if (!phase2Ok) {
+    if (::getenv("NOTDEC_DEBUG_VARARG_E2E") != nullptr) {
+      module.print(llvm::errs(), nullptr);
+    }
+    return false;
+  }
   notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
   if (::getenv("NOTDEC_DEBUG_VARARG_E2E") != nullptr) {
     module.print(llvm::errs(), nullptr);
@@ -803,6 +855,18 @@ bool testCrossFunctionVarArgEntryCopyForwardsCallerRegisterE2E() {
                  registerFacts(*callerDemand, "R8") != nullptr &&
                  !registerFacts(*callerDemand, "R8")->EntryDemanded.isZero(),
              "phase 2 did not propagate the callee R9 demand to caller R8");
+  const auto *calleeShape =
+      functionShape(demand, "cross_function_vararg_callee");
+  const auto *callerShape =
+      functionShape(demand, "cross_function_vararg_caller");
+  phase2Ok &=
+      expect(calleeShape != nullptr &&
+                 calleeShape->ParamWidths.count("R9") != 0,
+             "phase 2 shape is missing the callee R9 parameter");
+  phase2Ok &=
+      expect(callerShape != nullptr &&
+                 callerShape->ParamWidths.count("R8") != 0,
+             "phase 2 shape is missing the caller R8 parameter");
   if (!phase2Ok) {
     if (::getenv("NOTDEC_DEBUG_VARARG_E2E") != nullptr) {
       module.print(llvm::errs(), nullptr);
@@ -860,6 +924,230 @@ bool testCrossFunctionVarArgEntryCopyForwardsCallerRegisterE2E() {
                 "argument") &&
          verifyOk(module,
                   "module failed verifier after cross-function vararg rewrite");
+}
+
+// 多层 caller 双向传播：grandcaller（入口 %RDI）→ caller（%RDI、%R8）→
+// callee（%RDI、%R9）→ @error 变参。grandcaller 把入口 %RDI 搬进 %R8，
+// caller 再把入口 %R8 搬进 %R9，callee 把入口 %R9 搬进 %RCX 作为 error 的
+// 第 4 个变参。Phase 2 必须把 callee R9 的需求沿两层调用点一路反传成
+// caller 的 R8 与 grandcaller 的 RDI，不依赖 Phase 3 事后追加形参。
+bool testMultiLevelCrossFunctionVarArgEntryCopyForwardsCallerRegisterE2E() {
+  llvm::LLVMContext context;
+  llvm::Module module("vararg-multi-level-cross-function-entry-copy-e2e",
+                      context);
+  attachTestAbiWithInputs(module, {"RDI", "RSI", "RDX", "RCX", "R8", "R9"});
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rsi = createRegisterGlobal(module, "RSI");
+  llvm::GlobalVariable *rdx = createRegisterGlobal(module, "RDX");
+  llvm::GlobalVariable *rcx = createRegisterGlobal(module, "RCX");
+  llvm::GlobalVariable *r8 = createRegisterGlobal(module, "R8");
+  llvm::GlobalVariable *r9 = createRegisterGlobal(module, "R9");
+  auto *i64 = llvm::Type::getInt64Ty(context);
+  auto *sink = new llvm::GlobalVariable(
+      module, i64, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "multi_level_vararg_e2e_sink");
+
+  llvm::Function *error = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, true),
+      llvm::GlobalValue::ExternalLinkage, "error", module);
+  auto *calleeType = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+
+  llvm::Function *callee = llvm::Function::Create(
+      calleeType, llvm::GlobalValue::InternalLinkage,
+      "multi_level_vararg_callee", module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", callee));
+    builder.CreateStore(loadRegister(builder, rdi, "RDI", "fmt"), sink);
+    storeRegister(builder, rsi, llvm::ConstantInt::get(i64, 1), "RSI");
+    storeRegister(builder, rdx, llvm::ConstantInt::get(i64, 0), "RDX");
+    storeRegister(builder, rcx,
+                  loadRegister(builder, r9, "R9", "r9.entry"), "RCX");
+    builder.CreateCall(error->getFunctionType(), error);
+    builder.CreateRetVoid();
+  }
+
+  llvm::Function *caller = llvm::Function::Create(
+      calleeType, llvm::GlobalValue::InternalLinkage,
+      "multi_level_vararg_caller", module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", caller));
+    storeRegister(builder, r9,
+                  loadRegister(builder, r8, "R8", "r8.entry"), "R9");
+    builder.CreateCall(callee);
+    builder.CreateRetVoid();
+  }
+
+  llvm::Function *grandcaller = llvm::Function::Create(
+      calleeType, llvm::GlobalValue::InternalLinkage,
+      "multi_level_vararg_grandcaller", module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", grandcaller));
+    storeRegister(builder, r8,
+                  loadRegister(builder, rdi, "RDI", "rdi.entry"), "R8");
+    builder.CreateCall(caller);
+    builder.CreateRetVoid();
+  }
+
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  notdec::bin2llvm::NativeRegisterDemandSummary demand =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+  bool phase2Ok = true;
+  const auto *calleeDemand =
+      functionFacts(demand, "multi_level_vararg_callee");
+  const auto *callerDemand =
+      functionFacts(demand, "multi_level_vararg_caller");
+  const auto *grandcallerDemand =
+      functionFacts(demand, "multi_level_vararg_grandcaller");
+  phase2Ok &=
+      expect(calleeDemand != nullptr &&
+                 registerFacts(*calleeDemand, "R9") != nullptr &&
+                 !registerFacts(*calleeDemand, "R9")->EntryDemanded.isZero(),
+             "phase 2 did not demand the multi-level callee R9 entry "
+             "parameter");
+  phase2Ok &=
+      expect(callerDemand != nullptr &&
+                 registerFacts(*callerDemand, "R8") != nullptr &&
+                 !registerFacts(*callerDemand, "R8")->EntryDemanded.isZero(),
+             "phase 2 did not propagate the callee R9 demand to the middle "
+             "caller R8");
+  phase2Ok &=
+      expect(grandcallerDemand != nullptr &&
+                 registerFacts(*grandcallerDemand, "RDI") != nullptr &&
+                 !registerFacts(*grandcallerDemand, "RDI")
+                      ->EntryDemanded.isZero(),
+             "phase 2 did not propagate the demand to the grandcaller RDI");
+  const auto *calleeShape =
+      functionShape(demand, "multi_level_vararg_callee");
+  const auto *callerShape =
+      functionShape(demand, "multi_level_vararg_caller");
+  const auto *grandcallerShape =
+      functionShape(demand, "multi_level_vararg_grandcaller");
+  phase2Ok &= expect(calleeShape != nullptr &&
+                         calleeShape->ParamWidths.count("R9") != 0,
+                     "phase 2 shape is missing the multi-level callee R9 "
+                     "parameter");
+  phase2Ok &= expect(callerShape != nullptr &&
+                         callerShape->ParamWidths.count("R8") != 0,
+                     "phase 2 shape is missing the multi-level caller R8 "
+                     "parameter");
+  phase2Ok &= expect(grandcallerShape != nullptr &&
+                         grandcallerShape->ParamWidths.count("RDI") != 0,
+                     "phase 2 shape is missing the multi-level grandcaller RDI "
+                     "parameter");
+  phase2Ok &= expect(demand.MissingEntryChannelBits == 0,
+                     "multi-level vararg demand left missing entry channel "
+                     "bits");
+  if (!phase2Ok) {
+    if (::getenv("NOTDEC_DEBUG_VARARG_E2E") != nullptr) {
+      module.print(llvm::errs(), nullptr);
+    }
+    return false;
+  }
+
+  notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_VARARG_E2E") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  llvm::Function *rewrittenCallee =
+      module.getFunction("multi_level_vararg_callee");
+  llvm::Function *rewrittenCaller =
+      module.getFunction("multi_level_vararg_caller");
+  llvm::Function *rewrittenGrandcaller =
+      module.getFunction("multi_level_vararg_grandcaller");
+  llvm::Argument *calleeR9Param = nullptr;
+  unsigned calleeR9Index = 0;
+  if (rewrittenCallee != nullptr) {
+    unsigned index = 0;
+    for (llvm::Argument &arg : rewrittenCallee->args()) {
+      if (arg.getName().contains("R9")) {
+        calleeR9Param = &arg;
+        calleeR9Index = index;
+      }
+      ++index;
+    }
+  }
+  llvm::Argument *callerR8Param = nullptr;
+  unsigned callerR8Index = 0;
+  llvm::CallInst *callerCalleeCall = nullptr;
+  llvm::CallInst *calleeErrorCall = nullptr;
+  if (rewrittenCaller != nullptr) {
+    unsigned index = 0;
+    for (llvm::Argument &arg : rewrittenCaller->args()) {
+      if (arg.getName().contains("R8")) {
+        callerR8Param = &arg;
+        callerR8Index = index;
+      }
+      ++index;
+    }
+    for (llvm::Instruction &inst : llvm::instructions(*rewrittenCaller)) {
+      auto *candidate = llvm::dyn_cast<llvm::CallInst>(&inst);
+      if (candidate == nullptr || candidate->getCalledFunction() == nullptr) {
+        continue;
+      }
+      if (candidate->getCalledFunction()->getName() ==
+          "multi_level_vararg_callee") {
+        callerCalleeCall = candidate;
+      }
+    }
+  }
+  if (rewrittenCallee != nullptr) {
+    for (llvm::Instruction &inst : llvm::instructions(*rewrittenCallee)) {
+      auto *candidate = llvm::dyn_cast<llvm::CallInst>(&inst);
+      if (candidate != nullptr && candidate->getCalledFunction() != nullptr &&
+          candidate->getCalledFunction()->getName() == "error") {
+        calleeErrorCall = candidate;
+      }
+    }
+  }
+  llvm::Argument *grandcallerRdiParam = nullptr;
+  llvm::CallInst *grandcallerCallerCall = nullptr;
+  if (rewrittenGrandcaller != nullptr) {
+    for (llvm::Argument &arg : rewrittenGrandcaller->args()) {
+      if (arg.getName().contains("RDI")) {
+        grandcallerRdiParam = &arg;
+      }
+    }
+    for (llvm::Instruction &inst : llvm::instructions(*rewrittenGrandcaller)) {
+      auto *candidate = llvm::dyn_cast<llvm::CallInst>(&inst);
+      if (candidate != nullptr && candidate->getCalledFunction() != nullptr &&
+          candidate->getCalledFunction()->getName() ==
+              "multi_level_vararg_caller") {
+        grandcallerCallerCall = candidate;
+      }
+    }
+  }
+  return expect(rewrittenCallee != nullptr && calleeR9Param != nullptr,
+                "multi-level callee lost its R9 entry parameter") &&
+         expect(rewrittenCaller != nullptr && callerR8Param != nullptr,
+                "multi-level caller lost its R8 entry parameter") &&
+         expect(rewrittenGrandcaller != nullptr &&
+                    grandcallerRdiParam != nullptr,
+                "multi-level grandcaller lost its RDI entry parameter") &&
+         expect(calleeErrorCall != nullptr &&
+                    calleeErrorCall->arg_size() == 4 &&
+                    calleeErrorCall->getArgOperand(3) == calleeR9Param,
+                "multi-level callee did not pass its R9 parameter to the "
+                "error vararg") &&
+         expect(callerCalleeCall != nullptr &&
+                    callerCalleeCall->arg_size() == 2 &&
+                    callerCalleeCall->arg_size() > calleeR9Index &&
+                    callerCalleeCall->getArgOperand(calleeR9Index) ==
+                        callerR8Param,
+                "multi-level caller did not forward its R8 parameter as the "
+                "callee R9 argument") &&
+         expect(grandcallerCallerCall != nullptr &&
+                    grandcallerCallerCall->arg_size() == 2 &&
+                    grandcallerCallerCall->arg_size() > callerR8Index &&
+                    grandcallerCallerCall->getArgOperand(callerR8Index) ==
+                        grandcallerRdiParam,
+                "multi-level grandcaller did not forward its RDI parameter as "
+                "the caller R8 argument") &&
+         verifyOk(module,
+                  "module failed verifier after multi-level vararg rewrite");
 }
 
 // O0/b2sum::rpl_fcntl_DUPFD (FUN_ee60) 真实形态端到端：
@@ -979,6 +1267,110 @@ bool testKnownVarArgNarrowFrameCopyReachesFcntlE2E() {
                 "rpl_fcntl_dupfd_like fcntl third arg is not zext(%RSI.arg)") &&
          verifyOk(module,
                   "module failed verifier after rpl_fcntl_dupfd_like rewrite");
+}
+
+// 中段入口位经跨寄存器拷贝进外部 vararg 尾槽：低 8 位本地写入后完整读取
+// %RDI（其余位仍为入口值）并搬进 %RCX 作为 __fprintf_chk 的第 4 个变参。
+// Phase 1 结构效应 MayUseEntry 只覆盖 bits 8..63（raw 不含 bit 0），Phase 2
+// 仍必须把源入口按自然 ABI 宽度从 bit 0 包络成 RDI 形参并反传，不得退化成
+// 寄存器读或依赖 Phase 3 补形参。
+bool testKnownVarArgMidRegisterEntryCopyReachesTailE2E() {
+  llvm::LLVMContext context;
+  llvm::Module module("vararg-mid-register-entry-copy-e2e", context);
+  attachTestAbiWithInputs(module, {"RDI", "RSI", "RDX", "RCX", "R8", "R9"});
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rsi = createRegisterGlobal(module, "RSI");
+  llvm::GlobalVariable *rdx = createRegisterGlobal(module, "RDX");
+  llvm::GlobalVariable *rcx = createRegisterGlobal(module, "RCX");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  auto *i8 = llvm::Type::getInt8Ty(context);
+  auto *i64 = llvm::Type::getInt64Ty(context);
+
+  auto *calleeType = llvm::FunctionType::get(i64, {});
+  llvm::Function *fprintfChk = llvm::Function::Create(
+      calleeType, llvm::GlobalValue::ExternalLinkage, "__fprintf_chk", module);
+  auto *type = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+  llvm::Function *function = llvm::Function::Create(
+      type, llvm::GlobalValue::ExternalLinkage, "mid_register_vararg_caller",
+      module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Function *partialWrite =
+      notdec::bin2llvm::getOrInsertNativeRegisterPartialWrite(module, i64, i8,
+                                                              64, 8);
+  builder.CreateCall(partialWrite,
+                     {rdi, llvm::ConstantInt::get(i8, 0),
+                      llvm::ConstantInt::get(i64, 0)});
+  llvm::LoadInst *rdiValue = loadRegister(builder, rdi, "RDI", "rdi.mid");
+  storeRegister(builder, rcx, rdiValue, "RCX");
+  storeRegister(builder, rdi, llvm::ConstantInt::get(i64, 7), "RDI");
+  storeRegister(builder, rdx, llvm::ConstantInt::get(i64, 97970), "RDX");
+  storeRegister(builder, rsi, llvm::ConstantInt::get(i64, 1), "RSI");
+  storeRegister(builder, rax, llvm::ConstantInt::get(i64, 0), "RAX");
+  builder.CreateCall(calleeType, fprintfChk);
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  notdec::bin2llvm::NativeRegisterDemandSummary demand =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+  const auto *functionDemand =
+      functionFacts(demand, "mid_register_vararg_caller");
+  const auto *rdiDemand = functionDemand != nullptr
+                              ? registerFacts(*functionDemand, "RDI")
+                              : nullptr;
+  const auto *shape = functionShape(demand, "mid_register_vararg_caller");
+  bool phase2Ok =
+      expect(rdiDemand != nullptr && !rdiDemand->EntryDemanded.isZero(),
+             "phase 2 did not demand the mid-register source RDI entry") &&
+      expect(shape != nullptr && shape->ParamWidths.count("RDI") != 0,
+             "phase 2 shape is missing the mid-register source RDI "
+             "parameter") &&
+      expect(demand.MissingEntryChannelBits == 0,
+             "mid-register vararg demand left missing entry channel bits");
+  if (!phase2Ok) {
+    if (::getenv("NOTDEC_DEBUG_VARARG_E2E") != nullptr) {
+      module.print(llvm::errs(), nullptr);
+    }
+    return false;
+  }
+
+  notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_VARARG_E2E") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  llvm::Function *rewritten = module.getFunction("mid_register_vararg_caller");
+  llvm::CallInst *call = nullptr;
+  llvm::Argument *rdiParam = nullptr;
+  if (rewritten != nullptr) {
+    for (llvm::Argument &arg : rewritten->args()) {
+      if (arg.getName().contains("RDI")) {
+        rdiParam = &arg;
+      }
+    }
+    for (llvm::Instruction &inst : llvm::instructions(*rewritten)) {
+      auto *candidate = llvm::dyn_cast<llvm::CallInst>(&inst);
+      if (candidate != nullptr && candidate->getCalledFunction() != nullptr &&
+          candidate->getCalledFunction()->getName() == "__fprintf_chk") {
+        call = candidate;
+      }
+    }
+  }
+  llvm::Value *tailArg =
+      call != nullptr && call->arg_size() == 4 ? call->getArgOperand(3)
+                                               : nullptr;
+  return expect(rewritten != nullptr && rdiParam != nullptr,
+                "mid_register_vararg_caller lost its RDI entry parameter") &&
+         expect(call != nullptr && call->arg_size() == 4,
+                "mid_register_vararg_caller __fprintf_chk call dropped the RCX "
+                "vararg") &&
+         expect(tailArg != nullptr &&
+                    valueDependsOnArgument(tailArg, rdiParam),
+                "mid_register_vararg_caller RCX vararg is not derived from the "
+                "RDI entry parameter") &&
+         verifyOk(module,
+                  "module failed verifier after mid-register vararg rewrite");
 }
 
 bool testKnownVarArgZeroTailKeepsConstantZero() {
@@ -4455,7 +4847,9 @@ int main() {
   ok &= testKnownVarArgUsesSseCountForFloatTail();
   ok &= testKnownVarArgCrossRegisterEntryCopyReachesTailE2E();
   ok &= testCrossFunctionVarArgEntryCopyForwardsCallerRegisterE2E();
+  ok &= testMultiLevelCrossFunctionVarArgEntryCopyForwardsCallerRegisterE2E();
   ok &= testKnownVarArgNarrowFrameCopyReachesFcntlE2E();
+  ok &= testKnownVarArgMidRegisterEntryCopyReachesTailE2E();
   ok &= testKnownVarArgZeroTailKeepsConstantZero();
   ok &= testKnownVarArgUnknownPhiTailUsesBareRead();
   ok &= testUnprovenVarArgSlotUsesBareRead();
