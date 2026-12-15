@@ -11,12 +11,14 @@
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/CFG.h"
 #include "llvm/IR/Constants.h"
+#include "llvm/IR/ConstantRange.h"
 #include "llvm/IR/DataLayout.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/GlobalVariable.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/Instructions.h"
+#include "llvm/IR/Intrinsics.h"
 #include "llvm/IR/Metadata.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/ValueHandle.h"
@@ -1537,6 +1539,813 @@ void recoverPtrToIntChains(llvm::Function &function,
   }
 }
 
+//----------------------------------------------------------------------------
+// Signed comparison flag folding: `SF ^ OF` -> `icmp slt/sge`.
+//----------------------------------------------------------------------------
+
+llvm::Value *stripLogicalNegation(llvm::Value *value, bool &negated) {
+  negated = false;
+  while (value != nullptr) {
+    if (auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(value)) {
+      if (binary->getOpcode() == llvm::Instruction::Xor &&
+          binary->getType()->isIntegerTy(1)) {
+        auto *lhsConst =
+            llvm::dyn_cast<llvm::ConstantInt>(binary->getOperand(0));
+        auto *rhsConst =
+            llvm::dyn_cast<llvm::ConstantInt>(binary->getOperand(1));
+        if (lhsConst != nullptr && lhsConst->isOne() &&
+            !llvm::isa<llvm::Constant>(binary->getOperand(1))) {
+          negated = !negated;
+          value = binary->getOperand(1);
+          continue;
+        }
+        if (rhsConst != nullptr && rhsConst->isOne() &&
+            !llvm::isa<llvm::Constant>(binary->getOperand(0))) {
+          negated = !negated;
+          value = binary->getOperand(0);
+          continue;
+        }
+      }
+    }
+    if (auto *cmp = llvm::dyn_cast<llvm::ICmpInst>(value)) {
+      if (cmp->getType()->isIntegerTy(1) &&
+          (cmp->getPredicate() == llvm::CmpInst::ICMP_EQ ||
+           cmp->getPredicate() == llvm::CmpInst::ICMP_NE)) {
+        const llvm::ConstantInt *constOp = nullptr;
+        llvm::Value *other = nullptr;
+        if (auto *rhs =
+                llvm::dyn_cast<llvm::ConstantInt>(cmp->getOperand(1))) {
+          if (!llvm::isa<llvm::Constant>(cmp->getOperand(0))) {
+            constOp = rhs;
+            other = cmp->getOperand(0);
+          }
+        } else if (auto *lhs =
+                       llvm::dyn_cast<llvm::ConstantInt>(cmp->getOperand(0))) {
+          if (!llvm::isa<llvm::Constant>(cmp->getOperand(1))) {
+            constOp = lhs;
+            other = cmp->getOperand(1);
+          }
+        }
+        if (constOp != nullptr && constOp->getType()->isIntegerTy(1)) {
+          bool isEq = cmp->getPredicate() == llvm::CmpInst::ICMP_EQ;
+          bool constTrue = constOp->isOne();
+          bool flips = (isEq && !constTrue) || (!isEq && constTrue);
+          negated = negated != flips;
+          value = other;
+          continue;
+        }
+      }
+    }
+    break;
+  }
+  return value;
+}
+
+bool isRemovablePureInstruction(llvm::Instruction *inst) {
+  if (inst == nullptr || inst->getParent() == nullptr || !inst->use_empty()) {
+    return false;
+  }
+  if (auto *call = llvm::dyn_cast<llvm::CallInst>(inst)) {
+    llvm::Function *callee = call->getCalledFunction();
+    if (callee != nullptr && callee->isIntrinsic() &&
+        (callee->getIntrinsicID() == llvm::Intrinsic::ssub_with_overflow ||
+         (callee->doesNotThrow() && callee->doesNotAccessMemory()))) {
+      return true;
+    }
+  }
+  return llvm::isInstructionTriviallyDead(inst);
+}
+
+void deleteDeadInstructionChain(llvm::Value *value) {
+  auto *inst = llvm::dyn_cast<llvm::Instruction>(value);
+  if (!isRemovablePureInstruction(inst)) {
+    return;
+  }
+  llvm::SmallVector<llvm::WeakTrackingVH, 8> worklist;
+  worklist.emplace_back(inst);
+  while (!worklist.empty()) {
+    auto *current =
+        llvm::dyn_cast_or_null<llvm::Instruction>(worklist.pop_back_val());
+    if (!isRemovablePureInstruction(current)) {
+      continue;
+    }
+    llvm::SmallVector<llvm::WeakTrackingVH, 4> operands;
+    for (llvm::Value *operand : current->operands()) {
+      operands.emplace_back(operand);
+    }
+    current->eraseFromParent();
+    for (llvm::WeakTrackingVH &operandHandle : operands) {
+      auto *operandInst =
+          llvm::dyn_cast_or_null<llvm::Instruction>(operandHandle);
+      if (operandInst != nullptr &&
+          isRemovablePureInstruction(operandInst)) {
+        worklist.emplace_back(operandInst);
+      }
+    }
+  }
+}
+
+struct SignedCompareOperands {
+  llvm::Value *Lhs = nullptr;
+  llvm::Value *Rhs = nullptr;
+  llvm::ConstantInt *RhsConstant = nullptr;
+  bool RhsIsConstant = false;
+};
+
+bool matchDifferenceValue(llvm::Value *value,
+                          SignedCompareOperands &result) {
+  auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(value);
+  if (binary == nullptr || !binary->getType()->isIntegerTy()) {
+    return false;
+  }
+  unsigned width = binary->getType()->getIntegerBitWidth();
+  if (width < 2) {
+    return false;
+  }
+  if (binary->getOpcode() == llvm::Instruction::Sub) {
+    llvm::Value *lhs = binary->getOperand(0);
+    llvm::Value *rhs = binary->getOperand(1);
+    if (auto *constant = llvm::dyn_cast<llvm::ConstantInt>(rhs)) {
+      if (constant->getValue().isZero()) {
+        return false;
+      }
+      result.Lhs = lhs;
+      result.Rhs = rhs;
+      result.RhsConstant = constant;
+      result.RhsIsConstant = true;
+      return true;
+    }
+    result.Lhs = lhs;
+    result.Rhs = rhs;
+    result.RhsConstant = nullptr;
+    result.RhsIsConstant = false;
+    return true;
+  }
+  if (binary->getOpcode() == llvm::Instruction::Add) {
+    llvm::Value *lhs = binary->getOperand(0);
+    llvm::Value *rhs = binary->getOperand(1);
+    llvm::ConstantInt *constant = llvm::dyn_cast<llvm::ConstantInt>(rhs);
+    llvm::Value *other = lhs;
+    if (constant == nullptr) {
+      constant = llvm::dyn_cast<llvm::ConstantInt>(lhs);
+      other = rhs;
+    }
+    if (constant == nullptr || constant->getValue().isZero()) {
+      return false;
+    }
+    llvm::APInt effective = -constant->getValue();
+    llvm::ConstantInt *effectiveConst =
+        llvm::ConstantInt::get(binary->getContext(), effective);
+    result.Lhs = other;
+    result.Rhs = effectiveConst;
+    result.RhsConstant = effectiveConst;
+    result.RhsIsConstant = true;
+    return true;
+  }
+  return false;
+}
+
+bool matchSignedDifferenceFlag(llvm::Value *value,
+                               SignedCompareOperands &operands,
+                               bool &negated) {
+  bool wrapperNegated = false;
+  llvm::Value *inner = stripLogicalNegation(value, wrapperNegated);
+  auto *cmp = llvm::dyn_cast<llvm::ICmpInst>(inner);
+  if (cmp == nullptr || !cmp->getType()->isIntegerTy(1)) {
+    return false;
+  }
+  llvm::Value *diff = nullptr;
+  const llvm::ConstantInt *constant = nullptr;
+  llvm::CmpInst::Predicate pred = cmp->getPredicate();
+  if (auto *rhs = llvm::dyn_cast<llvm::ConstantInt>(cmp->getOperand(1))) {
+    diff = cmp->getOperand(0);
+    constant = rhs;
+    if (llvm::isa<llvm::Constant>(diff)) {
+      return false;
+    }
+  } else if (auto *lhs =
+                 llvm::dyn_cast<llvm::ConstantInt>(cmp->getOperand(0))) {
+    diff = cmp->getOperand(1);
+    constant = lhs;
+    pred = llvm::ICmpInst::getSwappedPredicate(pred);
+    if (llvm::isa<llvm::Constant>(diff)) {
+      return false;
+    }
+  } else {
+    return false;
+  }
+  auto *diffType = llvm::dyn_cast<llvm::IntegerType>(diff->getType());
+  if (diffType == nullptr || diffType->getBitWidth() < 2 ||
+      constant->getValue().getBitWidth() != diffType->getBitWidth()) {
+    return false;
+  }
+  unsigned width = diffType->getBitWidth();
+  llvm::ConstantRange sfRange(llvm::APInt::getSignedMinValue(width),
+                              llvm::APInt::getZero(width));
+  llvm::ConstantRange actual =
+      llvm::ConstantRange::makeExactICmpRegion(pred, constant->getValue());
+  bool baseNegated = false;
+  if (actual == sfRange) {
+    baseNegated = false;
+  } else if (actual == sfRange.inverse()) {
+    baseNegated = true;
+  } else {
+    return false;
+  }
+  if (!matchDifferenceValue(diff, operands)) {
+    return false;
+  }
+  negated = wrapperNegated != baseNegated;
+  return true;
+}
+
+bool matchOverflowFlag(llvm::Value *value,
+                       const SignedCompareOperands &operands,
+                       bool &negated) {
+  bool wrapperNegated = false;
+  llvm::Value *inner = stripLogicalNegation(value, wrapperNegated);
+  auto *lhsType =
+      llvm::dyn_cast_or_null<llvm::IntegerType>(operands.Lhs->getType());
+  if (lhsType == nullptr || lhsType->getBitWidth() < 2) {
+    return false;
+  }
+  unsigned width = lhsType->getBitWidth();
+
+  if (auto *extract = llvm::dyn_cast<llvm::ExtractValueInst>(inner)) {
+    if (extract->getNumIndices() != 1 || extract->getIndices()[0] != 1) {
+      return false;
+    }
+    auto *call =
+        llvm::dyn_cast<llvm::CallInst>(extract->getAggregateOperand());
+    if (call == nullptr) {
+      return false;
+    }
+    llvm::Function *callee = call->getCalledFunction();
+    if (callee == nullptr || !callee->isIntrinsic() ||
+        callee->getIntrinsicID() != llvm::Intrinsic::ssub_with_overflow ||
+        call->arg_size() != 2) {
+      return false;
+    }
+    auto *structType = llvm::dyn_cast<llvm::StructType>(call->getType());
+    if (structType == nullptr || structType->getNumElements() != 2 ||
+        !structType->getElementType(0)->isIntegerTy(width) ||
+        !structType->getElementType(1)->isIntegerTy(1)) {
+      return false;
+    }
+    llvm::Value *callLhs = call->getArgOperand(0);
+    llvm::Value *callRhs = call->getArgOperand(1);
+    if (callLhs != operands.Lhs) {
+      return false;
+    }
+    if (operands.RhsIsConstant) {
+      auto *constantRhs = llvm::dyn_cast<llvm::ConstantInt>(callRhs);
+      if (constantRhs == nullptr || operands.RhsConstant == nullptr ||
+          constantRhs->getValue() != operands.RhsConstant->getValue()) {
+        return false;
+      }
+    } else if (callRhs != operands.Rhs) {
+      return false;
+    }
+    negated = wrapperNegated;
+    return true;
+  }
+
+  if (!operands.RhsIsConstant || operands.RhsConstant == nullptr ||
+      llvm::isa<llvm::Constant>(operands.Lhs)) {
+    return false;
+  }
+  auto *cmp = llvm::dyn_cast<llvm::ICmpInst>(inner);
+  if (cmp == nullptr || !cmp->getType()->isIntegerTy(1)) {
+    return false;
+  }
+  const llvm::ConstantInt *constant = nullptr;
+  llvm::CmpInst::Predicate pred = cmp->getPredicate();
+  if (cmp->getOperand(0) == operands.Lhs &&
+      llvm::isa<llvm::ConstantInt>(cmp->getOperand(1))) {
+    constant = llvm::cast<llvm::ConstantInt>(cmp->getOperand(1));
+  } else if (cmp->getOperand(1) == operands.Lhs &&
+             llvm::isa<llvm::ConstantInt>(cmp->getOperand(0))) {
+    constant = llvm::cast<llvm::ConstantInt>(cmp->getOperand(0));
+    pred = llvm::ICmpInst::getSwappedPredicate(pred);
+  } else {
+    return false;
+  }
+  if (constant->getValue().getBitWidth() != width) {
+    return false;
+  }
+  llvm::APInt smin = llvm::APInt::getSignedMinValue(width);
+  llvm::APInt smax = llvm::APInt::getSignedMaxValue(width);
+  llvm::APInt c = operands.RhsConstant->getValue();
+  llvm::ConstantRange expected =
+      c.isStrictlyPositive()
+          ? llvm::ConstantRange(smin, smin + c)
+          : llvm::ConstantRange(smax + c + llvm::APInt(width, 1), smin);
+  llvm::ConstantRange actual =
+      llvm::ConstantRange::makeExactICmpRegion(pred, constant->getValue());
+  bool baseNegated = false;
+  if (actual == expected) {
+    baseNegated = false;
+  } else if (actual == expected.inverse()) {
+    baseNegated = true;
+  } else {
+    return false;
+  }
+  negated = wrapperNegated != baseNegated;
+  return true;
+}
+
+bool matchesDifferenceOperand(llvm::Value *diff, llvm::Value *lhs,
+                              llvm::Value *rhs) {
+  auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(diff);
+  if (binary == nullptr || !binary->getType()->isIntegerTy()) {
+    return false;
+  }
+  if (binary->getOpcode() == llvm::Instruction::Sub) {
+    llvm::Value *x = binary->getOperand(0);
+    llvm::Value *y = binary->getOperand(1);
+    return (x == lhs && y == rhs) || (x == rhs && y == lhs);
+  }
+  if (binary->getOpcode() == llvm::Instruction::Add) {
+    llvm::Value *op0 = binary->getOperand(0);
+    llvm::Value *op1 = binary->getOperand(1);
+    llvm::ConstantInt *constant = llvm::dyn_cast<llvm::ConstantInt>(op1);
+    llvm::Value *other = op0;
+    if (constant == nullptr) {
+      constant = llvm::dyn_cast<llvm::ConstantInt>(op0);
+      other = op1;
+    }
+    if (constant == nullptr || constant->getValue().isZero()) {
+      return false;
+    }
+    llvm::APInt effective = -constant->getValue();
+    auto *lhsConst = llvm::dyn_cast<llvm::ConstantInt>(lhs);
+    auto *rhsConst = llvm::dyn_cast<llvm::ConstantInt>(rhs);
+    if (other == lhs && rhsConst != nullptr &&
+        rhsConst->getValue() == effective) {
+      return true;
+    }
+    if (other == rhs && lhsConst != nullptr &&
+        lhsConst->getValue() == effective) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool matchesEqualityPredicate(llvm::Value *candidate, llvm::Value *lhs,
+                              llvm::Value *rhs, bool expectEqual) {
+  auto *cmp = llvm::dyn_cast<llvm::ICmpInst>(candidate);
+  if (cmp == nullptr || !cmp->getType()->isIntegerTy(1)) {
+    return false;
+  }
+  llvm::CmpInst::Predicate wanted =
+      expectEqual ? llvm::CmpInst::ICMP_EQ : llvm::CmpInst::ICMP_NE;
+  if (cmp->getPredicate() != wanted) {
+    return false;
+  }
+  llvm::Value *op0 = cmp->getOperand(0);
+  llvm::Value *op1 = cmp->getOperand(1);
+  if ((op0 == lhs && op1 == rhs) || (op0 == rhs && op1 == lhs)) {
+    return true;
+  }
+  llvm::Value *diff = nullptr;
+  llvm::ConstantInt *zero = nullptr;
+  if (llvm::isa<llvm::ConstantInt>(op1) &&
+      !llvm::isa<llvm::Constant>(op0)) {
+    diff = op0;
+    zero = llvm::cast<llvm::ConstantInt>(op1);
+  } else if (llvm::isa<llvm::ConstantInt>(op0) &&
+             !llvm::isa<llvm::Constant>(op1)) {
+    diff = op1;
+    zero = llvm::cast<llvm::ConstantInt>(op0);
+  }
+  if (diff == nullptr || !zero->getValue().isZero()) {
+    return false;
+  }
+  auto *lhsType = llvm::dyn_cast<llvm::IntegerType>(lhs->getType());
+  if (lhsType == nullptr ||
+      zero->getValue().getBitWidth() != lhsType->getBitWidth()) {
+    return false;
+  }
+  return matchesDifferenceOperand(diff, lhs, rhs);
+}
+
+void foldSignedComparisonFlags(
+    llvm::Function &function,
+    NativeRegisterPostRewritePeepholeSummary &summary) {
+  llvm::SmallVector<llvm::WeakTrackingVH, 32> roots;
+  for (llvm::Instruction &inst : llvm::instructions(function)) {
+    if (!inst.getType()->isIntegerTy(1)) {
+      continue;
+    }
+    if (auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(&inst)) {
+      if (binary->getOpcode() == llvm::Instruction::Xor) {
+        roots.emplace_back(&inst);
+      }
+      continue;
+    }
+    if (auto *cmp = llvm::dyn_cast<llvm::ICmpInst>(&inst)) {
+      if (cmp->getPredicate() == llvm::CmpInst::ICMP_EQ ||
+          cmp->getPredicate() == llvm::CmpInst::ICMP_NE) {
+        roots.emplace_back(&inst);
+      }
+    }
+  }
+  for (llvm::WeakTrackingVH &handle : roots) {
+    auto *root = llvm::dyn_cast_or_null<llvm::Instruction>(handle);
+    if (root == nullptr || root->getParent() == nullptr) {
+      continue;
+    }
+    bool rootNegated = false;
+    llvm::Value *combined = stripLogicalNegation(root, rootNegated);
+    bool isCombination = false;
+    bool isEqualityCombination = false;
+    llvm::Value *left = nullptr;
+    llvm::Value *right = nullptr;
+    if (auto *xorOp = llvm::dyn_cast<llvm::BinaryOperator>(combined)) {
+      if (xorOp->getOpcode() == llvm::Instruction::Xor &&
+          xorOp->getType()->isIntegerTy(1)) {
+        left = xorOp->getOperand(0);
+        right = xorOp->getOperand(1);
+        if (llvm::isa<llvm::Constant>(left) ||
+            llvm::isa<llvm::Constant>(right)) {
+          continue;
+        }
+        isCombination = true;
+      }
+    } else if (auto *eqCmp = llvm::dyn_cast<llvm::ICmpInst>(combined)) {
+      if (eqCmp->getType()->isIntegerTy(1) &&
+          (eqCmp->getPredicate() == llvm::CmpInst::ICMP_EQ ||
+           eqCmp->getPredicate() == llvm::CmpInst::ICMP_NE)) {
+        left = eqCmp->getOperand(0);
+        right = eqCmp->getOperand(1);
+        if (llvm::isa<llvm::Constant>(left) ||
+            llvm::isa<llvm::Constant>(right)) {
+          continue;
+        }
+        isCombination = true;
+        isEqualityCombination =
+            eqCmp->getPredicate() == llvm::CmpInst::ICMP_EQ;
+      }
+    }
+    if (!isCombination) {
+      continue;
+    }
+    SignedCompareOperands operandsA;
+    bool sfNegA = false;
+    bool ofNegA = false;
+    bool matchA = matchSignedDifferenceFlag(left, operandsA, sfNegA) &&
+                  matchOverflowFlag(right, operandsA, ofNegA);
+    SignedCompareOperands operandsB;
+    bool sfNegB = false;
+    bool ofNegB = false;
+    bool matchB = matchSignedDifferenceFlag(right, operandsB, sfNegB) &&
+                  matchOverflowFlag(left, operandsB, ofNegB);
+    if (matchA == matchB) {
+      continue;
+    }
+    SignedCompareOperands operands = matchA ? operandsA : operandsB;
+    bool sfNegated = matchA ? sfNegA : sfNegB;
+    bool ofNegated = matchA ? ofNegA : ofNegB;
+    bool wantSlt = isEqualityCombination ? (sfNegated != ofNegated)
+                                         : (sfNegated == ofNegated);
+    if (rootNegated) {
+      wantSlt = !wantSlt;
+    }
+    llvm::IRBuilder<> builder(root);
+    builder.SetCurrentDebugLocation(root->getDebugLoc());
+    llvm::Value *replacement = builder.CreateICmp(
+        wantSlt ? llvm::CmpInst::ICMP_SLT : llvm::CmpInst::ICMP_SGE,
+        operands.Lhs, operands.Rhs);
+    llvm::SmallVector<llvm::WeakTrackingVH, 4> oldOperands;
+    for (llvm::Value *operand : root->operands()) {
+      oldOperands.emplace_back(operand);
+    }
+    root->replaceAllUsesWith(replacement);
+    root->eraseFromParent();
+    ++summary.SignedComparisonFlagsFolded;
+    for (llvm::WeakTrackingVH &oldOperand : oldOperands) {
+      deleteDeadInstructionChain(oldOperand);
+    }
+  }
+
+  // Fold `or i1 (icmp eq a, b), (icmp slt a, b)` into `icmp sle a, b`
+  // (including `icmp eq (sub a, b), 0` / `icmp eq (add a, -C), 0`) and the
+  // symmetric `and i1 (icmp ne a, b), (icmp sge a, b)` into `icmp sgt a, b`.
+  llvm::SmallVector<llvm::WeakTrackingVH, 32> logicalRoots;
+  for (llvm::Instruction &inst : llvm::instructions(function)) {
+    if (!inst.getType()->isIntegerTy(1)) {
+      continue;
+    }
+    auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(&inst);
+    if (binary != nullptr &&
+        (binary->getOpcode() == llvm::Instruction::Or ||
+         binary->getOpcode() == llvm::Instruction::And)) {
+      logicalRoots.emplace_back(&inst);
+    }
+  }
+  for (llvm::WeakTrackingVH &handle : logicalRoots) {
+    auto *root = llvm::dyn_cast_or_null<llvm::BinaryOperator>(handle);
+    if (root == nullptr || root->getParent() == nullptr) {
+      continue;
+    }
+    bool isOr = root->getOpcode() == llvm::Instruction::Or;
+    llvm::Value *op0 = root->getOperand(0);
+    llvm::Value *op1 = root->getOperand(1);
+    llvm::Value *lhs = nullptr;
+    llvm::Value *rhs = nullptr;
+    auto tryMatch = [&](llvm::Value *signedCmpValue,
+                        llvm::Value *logicalValue) {
+      auto *signedCmp = llvm::dyn_cast<llvm::ICmpInst>(signedCmpValue);
+      if (signedCmp == nullptr || !signedCmp->getType()->isIntegerTy(1)) {
+        return false;
+      }
+      llvm::CmpInst::Predicate wantedSigned =
+          isOr ? llvm::CmpInst::ICMP_SLT : llvm::CmpInst::ICMP_SGE;
+      if (signedCmp->getPredicate() != wantedSigned) {
+        return false;
+      }
+      llvm::Value *a = signedCmp->getOperand(0);
+      llvm::Value *b = signedCmp->getOperand(1);
+      if (!a->getType()->isIntegerTy() || a->getType() != b->getType()) {
+        return false;
+      }
+      if (!matchesEqualityPredicate(logicalValue, a, b, isOr)) {
+        return false;
+      }
+      lhs = a;
+      rhs = b;
+      return true;
+    };
+    if (!tryMatch(op0, op1) && !tryMatch(op1, op0)) {
+      continue;
+    }
+    llvm::IRBuilder<> builder(root);
+    builder.SetCurrentDebugLocation(root->getDebugLoc());
+    llvm::Value *replacement = builder.CreateICmp(
+        isOr ? llvm::CmpInst::ICMP_SLE : llvm::CmpInst::ICMP_SGT, lhs, rhs);
+    llvm::SmallVector<llvm::WeakTrackingVH, 4> oldOperands;
+    for (llvm::Value *operand : root->operands()) {
+      oldOperands.emplace_back(operand);
+    }
+    root->replaceAllUsesWith(replacement);
+    root->eraseFromParent();
+    ++summary.SignedComparisonFlagsFolded;
+    for (llvm::WeakTrackingVH &oldOperand : oldOperands) {
+      deleteDeadInstructionChain(oldOperand);
+    }
+  }
+}
+
+//----------------------------------------------------------------------------
+// Split constant ptrtoint OR reassembly.
+//----------------------------------------------------------------------------
+
+bool getValueOpcode(llvm::Value *value, unsigned &opcode) {
+  if (value == nullptr) {
+    return false;
+  }
+  if (auto *inst = llvm::dyn_cast<llvm::Instruction>(value)) {
+    opcode = inst->getOpcode();
+    return true;
+  }
+  if (auto *expr = llvm::dyn_cast<llvm::ConstantExpr>(value)) {
+    opcode = expr->getOpcode();
+    return true;
+  }
+  return false;
+}
+
+llvm::Value *getValueOperand(llvm::Value *value, unsigned index) {
+  if (auto *inst = llvm::dyn_cast_or_null<llvm::Instruction>(value)) {
+    if (index < inst->getNumOperands()) {
+      return inst->getOperand(index);
+    }
+    return nullptr;
+  }
+  if (auto *expr = llvm::dyn_cast_or_null<llvm::ConstantExpr>(value)) {
+    if (index < expr->getNumOperands()) {
+      return expr->getOperand(index);
+    }
+    return nullptr;
+  }
+  return nullptr;
+}
+
+using MaskedConstantPtr = std::pair<llvm::Constant *, llvm::APInt>;
+
+std::optional<MaskedConstantPtr>
+matchMaskedConstantPtrToInt(llvm::Value *value, unsigned width,
+                            unsigned depth) {
+  if (value == nullptr || depth == 0) {
+    return std::nullopt;
+  }
+  auto *valueType = llvm::dyn_cast<llvm::IntegerType>(value->getType());
+  if (valueType == nullptr || valueType->getBitWidth() != width) {
+    return std::nullopt;
+  }
+  unsigned opcode = 0;
+  if (!getValueOpcode(value, opcode)) {
+    return std::nullopt;
+  }
+  switch (opcode) {
+  case llvm::Instruction::PtrToInt: {
+    llvm::Value *pointer = getValueOperand(value, 0);
+    auto *constantPtr = llvm::dyn_cast_or_null<llvm::Constant>(pointer);
+    if (constantPtr == nullptr || !constantPtr->getType()->isPointerTy()) {
+      return std::nullopt;
+    }
+    return MaskedConstantPtr{constantPtr, llvm::APInt::getAllOnes(width)};
+  }
+  case llvm::Instruction::ZExt: {
+    llvm::Value *source = getValueOperand(value, 0);
+    auto *sourceType =
+        llvm::dyn_cast_or_null<llvm::IntegerType>(
+            source != nullptr ? source->getType() : nullptr);
+    if (source == nullptr || sourceType == nullptr) {
+      return std::nullopt;
+    }
+    unsigned sourceWidth = sourceType->getBitWidth();
+    if (sourceWidth == 0 || sourceWidth >= width) {
+      return std::nullopt;
+    }
+    unsigned sourceOpcode = 0;
+    if (getValueOpcode(source, sourceOpcode) &&
+        sourceOpcode == llvm::Instruction::Trunc) {
+      llvm::Value *wide = getValueOperand(source, 0);
+      auto *wideType =
+          llvm::dyn_cast_or_null<llvm::IntegerType>(
+              wide != nullptr ? wide->getType() : nullptr);
+      if (wide == nullptr || wideType == nullptr ||
+          wideType->getBitWidth() != width) {
+        return std::nullopt;
+      }
+      unsigned wideOpcode = 0;
+      if (getValueOpcode(wide, wideOpcode) &&
+          wideOpcode == llvm::Instruction::LShr) {
+        auto *shift =
+            llvm::dyn_cast_or_null<llvm::ConstantInt>(
+                getValueOperand(wide, 1));
+        if (shift == nullptr || !shift->getValue().isZero()) {
+          return std::nullopt;
+        }
+        wide = getValueOperand(wide, 0);
+      }
+      auto matched = matchMaskedConstantPtrToInt(wide, width, depth - 1);
+      if (!matched) {
+        return std::nullopt;
+      }
+      return MaskedConstantPtr{
+          matched->first,
+          matched->second & llvm::APInt::getLowBitsSet(width, sourceWidth)};
+    }
+    auto matched =
+        matchMaskedConstantPtrToInt(source, sourceWidth, depth - 1);
+    if (!matched) {
+      return std::nullopt;
+    }
+    return MaskedConstantPtr{matched->first, matched->second.zext(width)};
+  }
+  case llvm::Instruction::And: {
+    llvm::Value *op0 = getValueOperand(value, 0);
+    llvm::Value *op1 = getValueOperand(value, 1);
+    auto *constant = llvm::dyn_cast_or_null<llvm::ConstantInt>(op1);
+    llvm::Value *source = op0;
+    if (constant == nullptr) {
+      constant = llvm::dyn_cast_or_null<llvm::ConstantInt>(op0);
+      source = op1;
+    }
+    if (constant == nullptr || source == nullptr ||
+        constant->getValue().getBitWidth() != width) {
+      return std::nullopt;
+    }
+    auto matched = matchMaskedConstantPtrToInt(source, width, depth - 1);
+    if (!matched) {
+      return std::nullopt;
+    }
+    return MaskedConstantPtr{matched->first,
+                             matched->second & constant->getValue()};
+  }
+  case llvm::Instruction::Shl: {
+    llvm::Value *shifted = getValueOperand(value, 0);
+    auto *shift = llvm::dyn_cast_or_null<llvm::ConstantInt>(
+        getValueOperand(value, 1));
+    if (shifted == nullptr || shift == nullptr ||
+        shift->getValue().isZero() || shift->getValue().uge(width)) {
+      return std::nullopt;
+    }
+    uint64_t shiftAmount = shift->getValue().getLimitedValue(width);
+    unsigned zextOpcode = 0;
+    if (!getValueOpcode(shifted, zextOpcode) ||
+        zextOpcode != llvm::Instruction::ZExt) {
+      return std::nullopt;
+    }
+    llvm::Value *truncated = getValueOperand(shifted, 0);
+    auto *truncatedType =
+        llvm::dyn_cast_or_null<llvm::IntegerType>(
+            truncated != nullptr ? truncated->getType() : nullptr);
+    if (truncated == nullptr || truncatedType == nullptr) {
+      return std::nullopt;
+    }
+    unsigned sliceWidth = truncatedType->getBitWidth();
+    if (sliceWidth == 0 || sliceWidth >= width ||
+        shiftAmount + sliceWidth > width) {
+      return std::nullopt;
+    }
+    unsigned truncOpcode = 0;
+    if (!getValueOpcode(truncated, truncOpcode) ||
+        truncOpcode != llvm::Instruction::Trunc) {
+      return std::nullopt;
+    }
+    llvm::Value *shiftedSource = getValueOperand(truncated, 0);
+    auto *shiftedSourceType =
+        llvm::dyn_cast_or_null<llvm::IntegerType>(
+            shiftedSource != nullptr ? shiftedSource->getType() : nullptr);
+    if (shiftedSource == nullptr || shiftedSourceType == nullptr ||
+        shiftedSourceType->getBitWidth() != width) {
+      return std::nullopt;
+    }
+    unsigned lshrOpcode = 0;
+    if (!getValueOpcode(shiftedSource, lshrOpcode) ||
+        lshrOpcode != llvm::Instruction::LShr) {
+      return std::nullopt;
+    }
+    auto *lshrShift = llvm::dyn_cast_or_null<llvm::ConstantInt>(
+        getValueOperand(shiftedSource, 1));
+    if (lshrShift == nullptr ||
+        lshrShift->getValue() != shift->getValue()) {
+      return std::nullopt;
+    }
+    llvm::Value *source = getValueOperand(shiftedSource, 0);
+    auto matched = matchMaskedConstantPtrToInt(source, width, depth - 1);
+    if (!matched) {
+      return std::nullopt;
+    }
+    llvm::APInt sliceMask =
+        llvm::APInt::getLowBitsSet(width, sliceWidth)
+            .shl(static_cast<unsigned>(shiftAmount));
+    return MaskedConstantPtr{matched->first,
+                             matched->second & sliceMask};
+  }
+  case llvm::Instruction::Or: {
+    llvm::Value *op0 = getValueOperand(value, 0);
+    llvm::Value *op1 = getValueOperand(value, 1);
+    auto lhs = matchMaskedConstantPtrToInt(op0, width, depth - 1);
+    if (!lhs) {
+      return std::nullopt;
+    }
+    auto rhs = matchMaskedConstantPtrToInt(op1, width, depth - 1);
+    if (!rhs || lhs->first != rhs->first) {
+      return std::nullopt;
+    }
+    return MaskedConstantPtr{lhs->first, lhs->second | rhs->second};
+  }
+  default:
+    return std::nullopt;
+  }
+}
+
+void foldSplitPtrToIntOrs(llvm::Function &function,
+                          NativeRegisterPostRewritePeepholeSummary &summary) {
+  llvm::SmallVector<llvm::WeakTrackingVH, 32> orRoots;
+  for (llvm::Instruction &inst : llvm::instructions(function)) {
+    if (!inst.getType()->isIntegerTy()) {
+      continue;
+    }
+    auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(&inst);
+    if (binary != nullptr && binary->getOpcode() == llvm::Instruction::Or) {
+      orRoots.emplace_back(&inst);
+    }
+  }
+  for (llvm::WeakTrackingVH &handle : orRoots) {
+    auto *orInst = llvm::dyn_cast_or_null<llvm::BinaryOperator>(handle);
+    if (orInst == nullptr || orInst->getParent() == nullptr) {
+      continue;
+    }
+    unsigned width = orInst->getType()->getIntegerBitWidth();
+    auto matched = matchMaskedConstantPtrToInt(orInst, width, 32);
+    if (!matched || !matched->second.isAllOnes()) {
+      continue;
+    }
+    llvm::Constant *ptr = matched->first;
+    if (ptr == nullptr || !ptr->getType()->isPointerTy()) {
+      continue;
+    }
+    llvm::Constant *replacement =
+        llvm::ConstantExpr::getPtrToInt(ptr, orInst->getType());
+    llvm::SmallVector<llvm::WeakTrackingVH, 4> oldOperands;
+    for (llvm::Value *operand : orInst->operands()) {
+      oldOperands.emplace_back(operand);
+    }
+    orInst->replaceAllUsesWith(replacement);
+    orInst->eraseFromParent();
+    ++summary.SplitPtrToIntFolded;
+    for (llvm::WeakTrackingVH &oldOperand : oldOperands) {
+      deleteDeadInstructionChain(oldOperand);
+    }
+  }
+}
+
 } // namespace
 
 NativeRegisterPostRewritePeepholeSummary
@@ -1651,6 +2460,13 @@ runNativeRegisterPostRewritePeephole(llvm::Module &module) {
     if (function.isDeclaration()) {
       continue;
     }
+    foldSignedComparisonFlags(function, summary);
+    foldSplitPtrToIntOrs(function, summary);
+  }
+  for (llvm::Function &function : module) {
+    if (function.isDeclaration()) {
+      continue;
+    }
     recoverPtrToIntChains(function, summary);
   }
   return summary;
@@ -1665,7 +2481,10 @@ void printNativeRegisterPostRewritePeepholeSummary(
      << " signed_constant_divisions_recognized="
      << summary.SignedConstantDivisionsRecognized
      << " pointer_chains_recovered=" << summary.PointerChainsRecovered
-     << " phi_groups_coalesced=" << summary.PhiGroupsCoalesced << '\n';
+     << " phi_groups_coalesced=" << summary.PhiGroupsCoalesced
+     << " signed_comparison_flags_folded="
+     << summary.SignedComparisonFlagsFolded
+     << " split_ptrtoint_folded=" << summary.SplitPtrToIntFolded << '\n';
 }
 
 } // namespace notdec::bin2llvm

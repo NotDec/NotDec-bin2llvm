@@ -1,5 +1,6 @@
 #include "RegisterTestHarness.h"
 #include "llvm/IR/InstrTypes.h"
+#include "llvm/IR/NoFolder.h"
 
 namespace {
 
@@ -12,6 +13,14 @@ llvm::MDNode *summaryPhiMetadataWithOffset(llvm::LLVMContext &context,
           llvm::Type::getInt64Ty(context), bitOffset)),
   };
   return llvm::MDNode::get(context, fields);
+}
+
+bool isPtrToIntConstantOf(llvm::Value *value, llvm::Constant *pointer,
+                          llvm::Type *intType) {
+  auto *expr = llvm::dyn_cast_or_null<llvm::ConstantExpr>(value);
+  return expr != nullptr &&
+         expr->getOpcode() == llvm::Instruction::PtrToInt &&
+         expr->getType() == intType && expr->getOperand(0) == pointer;
 }
 
 bool testDeadFlagStoreBeforeCallIsRemoved() {
@@ -2695,6 +2704,527 @@ bool testPhiCoalescingSkipsOver64BitSlices() {
          verifyOk(module, "module failed verifier after over-64-bit skip");
 }
 
+// 正例 1：常量 offset `SF ^ OF`（echo 形态：`add %x, -2` + `sgt -2147483647`）
+// 折叠为 `icmp sge i32 %x, 2`，并清理死 `add` 与旧比较。
+bool testSignedComparisonFlagsFoldsConstantEchoShape() {
+  llvm::LLVMContext context;
+  llvm::Module module("post-rewrite-signed-cmp-const", context);
+  module.setDataLayout("e-p:64:64:64");
+  auto *i1Type = llvm::Type::getInt1Ty(context);
+  auto *i32Type = llvm::Type::getInt32Ty(context);
+  auto *functionType = llvm::FunctionType::get(i1Type, {i32Type}, false);
+  llvm::Function *function = llvm::Function::Create(
+      functionType, llvm::GlobalValue::ExternalLinkage,
+      "signed_cmp_const_echo", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Value *x = function->getArg(0);
+  llvm::Value *diff = builder.CreateAdd(
+      x, llvm::ConstantInt::getSigned(i32Type, -2), "diff");
+  llvm::Value *sf = builder.CreateICmpSLT(
+      diff, llvm::ConstantInt::get(i32Type, 0), "sf");
+  llvm::Value *of = builder.CreateICmpSGT(
+      x, llvm::ConstantInt::getSigned(i32Type, -2147483647), "of");
+  llvm::Value *root = builder.CreateXor(sf, of, "flags");
+  builder.CreateRet(root);
+
+  auto summary = notdec::bin2llvm::runNativeRegisterPostRewritePeephole(module);
+
+  llvm::ICmpInst *folded = nullptr;
+  unsigned instructionCount = 0;
+  unsigned xorCount = 0;
+  unsigned addCount = 0;
+  for (llvm::Instruction &inst : llvm::instructions(function)) {
+    ++instructionCount;
+    if (auto *cmp = llvm::dyn_cast<llvm::ICmpInst>(&inst)) {
+      folded = cmp;
+    }
+    if (auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(&inst)) {
+      if (binary->getOpcode() == llvm::Instruction::Xor) {
+        ++xorCount;
+      }
+      if (binary->getOpcode() == llvm::Instruction::Add) {
+        ++addCount;
+      }
+    }
+  }
+  return expect(summary.SignedComparisonFlagsFolded == 1,
+                "constant SF^OF was not counted as folded") &&
+         expect(instructionCount == 2 && xorCount == 0 && addCount == 0,
+                "dead add/old comparisons survived after SF^OF fold") &&
+         expect(folded != nullptr &&
+                    folded->getPredicate() == llvm::CmpInst::ICMP_SGE,
+                "constant SF^OF did not fold to icmp sge") &&
+         expect(folded != nullptr && folded->getOperand(0) == x &&
+                    folded->getOperand(1) ==
+                        llvm::ConstantInt::get(i32Type, 2),
+                "folded constant compare operands are wrong") &&
+         expect(function->getEntryBlock().getTerminator()->getOperand(0) ==
+                    folded,
+                "folded comparison is not the returned value") &&
+         verifyOk(module, "module failed verifier after constant SF^OF fold");
+}
+
+// 正例 2：`C = 1` 特例 `eq SMIN` + `or ZF`（echo `bb_2517` 形态），
+// 先折 `SF ^ OF`，再折 `or (icmp eq diff, 0), (icmp slt x, 1)` 为
+// `icmp sle i32 %x, 1`。
+bool testSignedComparisonFlagsFoldsOrZeroTestEchoBb2517() {
+  llvm::LLVMContext context;
+  llvm::Module module("post-rewrite-signed-cmp-or", context);
+  module.setDataLayout("e-p:64:64:64");
+  auto *i1Type = llvm::Type::getInt1Ty(context);
+  auto *i32Type = llvm::Type::getInt32Ty(context);
+  auto *functionType = llvm::FunctionType::get(i1Type, {i32Type}, false);
+  llvm::Function *function = llvm::Function::Create(
+      functionType, llvm::GlobalValue::ExternalLinkage,
+      "signed_cmp_echo_bb2517", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Value *x = function->getArg(0);
+  llvm::Value *diff = builder.CreateAdd(
+      x, llvm::ConstantInt::getSigned(i32Type, -1), "diff");
+  llvm::Value *eqDiffZero = builder.CreateICmpEQ(
+      diff, llvm::ConstantInt::get(i32Type, 0), "eq.diff.zero");
+  llvm::Value *sf = builder.CreateICmpSLT(
+      diff, llvm::ConstantInt::get(i32Type, 0), "sf");
+  llvm::Value *of = builder.CreateICmpEQ(
+      x, llvm::ConstantInt::getSigned(i32Type, -2147483648), "of");
+  llvm::Value *root = builder.CreateXor(sf, of, "flags");
+  root = builder.CreateOr(eqDiffZero, root, "zf.or.flags");
+  builder.CreateRet(root);
+
+  auto summary = notdec::bin2llvm::runNativeRegisterPostRewritePeephole(module);
+
+  llvm::ICmpInst *folded = nullptr;
+  unsigned instructionCount = 0;
+  for (llvm::Instruction &inst : llvm::instructions(function)) {
+    ++instructionCount;
+    if (auto *cmp = llvm::dyn_cast<llvm::ICmpInst>(&inst)) {
+      folded = cmp;
+    }
+  }
+  return expect(summary.SignedComparisonFlagsFolded == 2,
+                "SF^OF plus or-ZF should count as two folds") &&
+         expect(instructionCount == 2,
+                "dead add/or/xor/old comparisons were not cleaned up") &&
+         expect(folded != nullptr &&
+                    folded->getPredicate() == llvm::CmpInst::ICMP_SLE &&
+                    folded->getOperand(0) == x &&
+                    folded->getOperand(1) ==
+                        llvm::ConstantInt::get(i32Type, 1),
+                "or (eq diff, 0) with slt did not fold to icmp sle x, 1") &&
+         verifyOk(module, "module failed verifier after or-ZF fold");
+}
+
+// 正例 3：非常量 `sub` + `llvm.ssub.with.overflow`（wc 形态），覆盖
+// `SF ^ OF` -> slt、`(!SF) ^ OF` -> sge、以及 icmp eq/ne i1 与
+// `xor i1 ..., true` 取反，并验证死的 ssub.with.overflow 调用被清理。
+bool testSignedComparisonFlagsFoldsNonConstantSub() {
+  llvm::LLVMContext context;
+  llvm::Module module("post-rewrite-signed-cmp-nonconst", context);
+  module.setDataLayout("e-p:64:64:64");
+  auto *i1Type = llvm::Type::getInt1Ty(context);
+  auto *i32Type = llvm::Type::getInt32Ty(context);
+  llvm::Function *intrinsic = llvm::Intrinsic::getOrInsertDeclaration(
+      &module, llvm::Intrinsic::ssub_with_overflow, {i32Type});
+  auto *functionType =
+      llvm::FunctionType::get(i1Type, {i32Type, i32Type}, false);
+
+  auto *xorFunction = llvm::Function::Create(
+      functionType, llvm::GlobalValue::ExternalLinkage,
+      "signed_cmp_nonconst_xor", module);
+  llvm::BasicBlock *xorEntry =
+      llvm::BasicBlock::Create(context, "entry", xorFunction);
+  {
+    llvm::IRBuilder<> builder(xorEntry);
+    llvm::Value *a = xorFunction->getArg(0);
+    llvm::Value *b = xorFunction->getArg(1);
+    llvm::Value *overflow =
+        builder.CreateCall(intrinsic, {a, b}, "ssub.ovf");
+    llvm::Value *of =
+        builder.CreateExtractValue(overflow, 1, "of");
+    llvm::Value *diff = builder.CreateSub(a, b, "diff");
+    llvm::Value *sf = builder.CreateICmpSLT(
+        diff, llvm::ConstantInt::get(i32Type, 0), "sf");
+    builder.CreateRet(builder.CreateXor(sf, of, "flags"));
+  }
+
+  auto *notSfFunction = llvm::Function::Create(
+      functionType, llvm::GlobalValue::ExternalLinkage,
+      "signed_cmp_nonconst_not_sf", module);
+  llvm::BasicBlock *notSfEntry =
+      llvm::BasicBlock::Create(context, "entry", notSfFunction);
+  {
+    llvm::IRBuilder<> builder(notSfEntry);
+    llvm::Value *a = notSfFunction->getArg(0);
+    llvm::Value *b = notSfFunction->getArg(1);
+    llvm::Value *overflow =
+        builder.CreateCall(intrinsic, {a, b}, "ssub.ovf");
+    llvm::Value *of =
+        builder.CreateExtractValue(overflow, 1, "of");
+    llvm::Value *diff = builder.CreateSub(a, b, "diff");
+    llvm::Value *notSf = builder.CreateICmpSGT(
+        diff, llvm::ConstantInt::getSigned(i32Type, -1), "not.sf");
+    builder.CreateRet(builder.CreateXor(notSf, of, "flags"));
+  }
+
+  auto *eqNotOfFunction = llvm::Function::Create(
+      functionType, llvm::GlobalValue::ExternalLinkage,
+      "signed_cmp_nonconst_eq_not_of", module);
+  llvm::BasicBlock *eqNotOfEntry =
+      llvm::BasicBlock::Create(context, "entry", eqNotOfFunction);
+  {
+    llvm::IRBuilder<> builder(eqNotOfEntry);
+    llvm::Value *a = eqNotOfFunction->getArg(0);
+    llvm::Value *b = eqNotOfFunction->getArg(1);
+    llvm::Value *overflow =
+        builder.CreateCall(intrinsic, {a, b}, "ssub.ovf");
+    llvm::Value *of =
+        builder.CreateExtractValue(overflow, 1, "of");
+    llvm::Value *notOf = builder.CreateXor(
+        of, llvm::ConstantInt::getTrue(context), "not.of");
+    llvm::Value *diff = builder.CreateSub(a, b, "diff");
+    llvm::Value *sf = builder.CreateICmpSLT(
+        diff, llvm::ConstantInt::get(i32Type, 0), "sf");
+    builder.CreateRet(builder.CreateICmpEQ(sf, notOf, "eq.flags"));
+  }
+
+  auto summary = notdec::bin2llvm::runNativeRegisterPostRewritePeephole(module);
+
+  auto checkFolded = [&](llvm::Function *function,
+                         llvm::CmpInst::Predicate expectedPredicate,
+                         const char *name) {
+    llvm::ICmpInst *folded = nullptr;
+    unsigned instructionCount = 0;
+    unsigned callCount = 0;
+    unsigned xorCount = 0;
+    for (llvm::Instruction &inst : llvm::instructions(*function)) {
+      ++instructionCount;
+      if (auto *cmp = llvm::dyn_cast<llvm::ICmpInst>(&inst)) {
+        folded = cmp;
+      }
+      callCount += llvm::isa<llvm::CallInst>(&inst) ? 1 : 0;
+      if (auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(&inst)) {
+        xorCount +=
+            binary->getOpcode() == llvm::Instruction::Xor ? 1 : 0;
+      }
+    }
+    return expect(instructionCount == 2 && callCount == 0 && xorCount == 0,
+                  "dead ssub.with.overflow/sub chain was not cleaned up") &&
+           expect(folded != nullptr &&
+                      folded->getPredicate() == expectedPredicate &&
+                      folded->getOperand(0) == function->getArg(0) &&
+                      folded->getOperand(1) == function->getArg(1),
+                  name);
+  };
+  return expect(summary.SignedComparisonFlagsFolded == 3,
+                "non-constant SF^OF folds were not all counted") &&
+         checkFolded(xorFunction, llvm::CmpInst::ICMP_SLT,
+                     "SF^OF over non-constant sub did not fold to slt") &&
+         checkFolded(notSfFunction, llvm::CmpInst::ICMP_SGE,
+                     "(!SF)^OF over non-constant sub did not fold to sge") &&
+         checkFolded(eqNotOfFunction, llvm::CmpInst::ICMP_SLT,
+                     "icmp eq SF, !OF did not fold to slt") &&
+         verifyOk(module, "module failed verifier after non-constant fold");
+}
+
+// 正例 4：i8 高偏移常量 `C = 125`（wc `bb_6eee` 形态）：
+// `add i8 %x, -125` + `sgt i8 %x, -4` 折叠为 `icmp sge i8 %x, 125`。
+bool testSignedComparisonFlagsFoldsNegativeI8Constant() {
+  llvm::LLVMContext context;
+  llvm::Module module("post-rewrite-signed-cmp-i8", context);
+  module.setDataLayout("e-p:64:64:64");
+  auto *i1Type = llvm::Type::getInt1Ty(context);
+  auto *i8Type = llvm::Type::getInt8Ty(context);
+  auto *functionType = llvm::FunctionType::get(i1Type, {i8Type}, false);
+  llvm::Function *function = llvm::Function::Create(
+      functionType, llvm::GlobalValue::ExternalLinkage,
+      "signed_cmp_i8_125", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Value *x = function->getArg(0);
+  llvm::Value *diff = builder.CreateAdd(
+      x, llvm::ConstantInt::getSigned(i8Type, -125), "diff");
+  llvm::Value *sf = builder.CreateICmpSLT(
+      diff, llvm::ConstantInt::get(i8Type, 0), "sf");
+  llvm::Value *of = builder.CreateICmpSGT(
+      x, llvm::ConstantInt::getSigned(i8Type, -4), "of");
+  llvm::Value *root = builder.CreateXor(sf, of, "flags");
+  builder.CreateRet(root);
+
+  auto summary = notdec::bin2llvm::runNativeRegisterPostRewritePeephole(module);
+
+  llvm::ICmpInst *folded = nullptr;
+  unsigned instructionCount = 0;
+  for (llvm::Instruction &inst : llvm::instructions(function)) {
+    ++instructionCount;
+    if (auto *cmp = llvm::dyn_cast<llvm::ICmpInst>(&inst)) {
+      folded = cmp;
+    }
+  }
+  return expect(summary.SignedComparisonFlagsFolded == 1,
+                "i8 constant SF^OF was not counted as folded") &&
+         expect(instructionCount == 2,
+                "dead i8 add/old comparisons were not cleaned up") &&
+         expect(folded != nullptr &&
+                    folded->getPredicate() == llvm::CmpInst::ICMP_SGE &&
+                    folded->getOperand(0) == x &&
+                    folded->getOperand(1) ==
+                        llvm::ConstantInt::get(i8Type, 125),
+                "i8 C=125 SF^OF did not fold to icmp sge x, 125") &&
+         verifyOk(module, "module failed verifier after i8 constant fold");
+}
+
+// 负例 1：错误偏移常量（边界差 1）不得折叠。
+bool testSignedComparisonFlagsSkipsWrongOffsetConstant() {
+  llvm::LLVMContext context;
+  llvm::Module module("post-rewrite-signed-cmp-negative", context);
+  module.setDataLayout("e-p:64:64:64");
+  auto *i1Type = llvm::Type::getInt1Ty(context);
+  auto *i32Type = llvm::Type::getInt32Ty(context);
+  auto *functionType = llvm::FunctionType::get(i1Type, {i32Type}, false);
+  llvm::Function *function = llvm::Function::Create(
+      functionType, llvm::GlobalValue::ExternalLinkage,
+      "signed_cmp_wrong_offset", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Value *x = function->getArg(0);
+  llvm::Value *diff = builder.CreateAdd(
+      x, llvm::ConstantInt::getSigned(i32Type, -2), "diff");
+  llvm::Value *sf = builder.CreateICmpSLT(
+      diff, llvm::ConstantInt::get(i32Type, 0), "sf");
+  llvm::Value *of = builder.CreateICmpSGT(
+      x, llvm::ConstantInt::getSigned(i32Type, -2147483646), "of");
+  llvm::Value *root = builder.CreateXor(sf, of, "flags");
+  builder.CreateRet(root);
+
+  auto summary = notdec::bin2llvm::runNativeRegisterPostRewritePeephole(module);
+
+  unsigned instructionCount = 0;
+  unsigned xorCount = 0;
+  unsigned addCount = 0;
+  for (llvm::Instruction &inst : llvm::instructions(function)) {
+    ++instructionCount;
+    if (auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(&inst)) {
+      if (binary->getOpcode() == llvm::Instruction::Xor) {
+        ++xorCount;
+      }
+      if (binary->getOpcode() == llvm::Instruction::Add) {
+        ++addCount;
+      }
+    }
+  }
+  return expect(summary.SignedComparisonFlagsFolded == 0,
+                "wrong offset constant SF^OF must not fold") &&
+         expect(instructionCount == 5 && xorCount == 1 && addCount == 1,
+                "wrong offset constant IR was modified") &&
+         expect(function->getEntryBlock().getTerminator()->getOperand(0) ==
+                    root,
+                "wrong offset constant xor was replaced") &&
+         verifyOk(module, "module failed verifier after negative SF^OF test");
+}
+
+// 正例 5：常量 ptrtoint 低 8 位 zext + 高 56 位 `and -256` 拆拼
+// （echo/sort 形态）折叠回 `ptrtoint (ptr @G to i64)`。
+bool testSplitPtrToIntFoldsLow8High56() {
+  llvm::LLVMContext context;
+  llvm::Module module("post-rewrite-ptr-split-low8", context);
+  module.setDataLayout("e-p:64:64:64");
+  auto *i8Type = llvm::Type::getInt8Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *global = new llvm::GlobalVariable(
+      module, i8Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "ptr_split_global");
+  auto *functionType = llvm::FunctionType::get(i64Type, {}, false);
+  llvm::Function *function = llvm::Function::Create(
+      functionType, llvm::GlobalValue::ExternalLinkage, "ptr_split_low8",
+      module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<llvm::NoFolder> builder(entry);
+  llvm::Value *lo = builder.CreateZExt(
+      llvm::ConstantExpr::getPtrToInt(global, i8Type), i64Type, "lo");
+  llvm::Value *hi = builder.CreateAnd(
+      llvm::ConstantExpr::getPtrToInt(global, i64Type),
+      llvm::ConstantInt::getSigned(i64Type, -256), "hi");
+  llvm::Value *full = builder.CreateOr(hi, lo, "full", true);
+  builder.CreateRet(full);
+
+  auto summary = notdec::bin2llvm::runNativeRegisterPostRewritePeephole(module);
+
+  unsigned instructionCount = 0;
+  for (llvm::Instruction &inst : llvm::instructions(function)) {
+    ++instructionCount;
+  }
+  return expect(summary.SplitPtrToIntFolded == 1,
+                "low8/high56 ptrtoint split was not counted as folded") &&
+         expect(instructionCount == 1,
+                "dead and/zext/or chain survived after ptrtoint fold") &&
+         expect(isPtrToIntConstantOf(
+                    function->getEntryBlock().getTerminator()->getOperand(0),
+                    global, i64Type),
+                "low8/high56 split did not fold to ptrtoint @G to i64") &&
+         verifyOk(module, "module failed verifier after low8 ptrtoint fold");
+}
+
+// 正例 6：低 32 位 + 高 32 位 `and -4294967296`，以及 3 片
+// `i8 + i24 + i32`（含 lshr/trunc/zext/shl）拆拼均折叠为 ptrtoint。
+bool testSplitPtrToIntFoldsHalvesAndThreeSlices() {
+  llvm::LLVMContext context;
+  llvm::Module module("post-rewrite-ptr-split-halves", context);
+  module.setDataLayout("e-p:64:64:64");
+  auto *i8Type = llvm::Type::getInt8Ty(context);
+  auto *i24Type = llvm::IntegerType::get(context, 24);
+  auto *i32Type = llvm::Type::getInt32Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *global = new llvm::GlobalVariable(
+      module, i8Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "ptr_split_global");
+  auto *functionType = llvm::FunctionType::get(i64Type, {}, false);
+
+  auto *halvesFunction = llvm::Function::Create(
+      functionType, llvm::GlobalValue::ExternalLinkage, "ptr_split_halves",
+      module);
+  llvm::BasicBlock *halvesEntry =
+      llvm::BasicBlock::Create(context, "entry", halvesFunction);
+  {
+    llvm::IRBuilder<llvm::NoFolder> builder(halvesEntry);
+    llvm::Value *lo = builder.CreateZExt(
+        llvm::ConstantExpr::getPtrToInt(global, i32Type), i64Type, "lo");
+    llvm::Value *hi = builder.CreateAnd(
+        llvm::ConstantExpr::getPtrToInt(global, i64Type),
+        llvm::ConstantInt::getSigned(i64Type, -4294967296LL), "hi");
+    builder.CreateRet(builder.CreateOr(hi, lo, "full", true));
+  }
+
+  auto *threeSliceFunction = llvm::Function::Create(
+      functionType, llvm::GlobalValue::ExternalLinkage, "ptr_split_three",
+      module);
+  llvm::BasicBlock *threeSliceEntry =
+      llvm::BasicBlock::Create(context, "entry", threeSliceFunction);
+  {
+    llvm::IRBuilder<llvm::NoFolder> builder(threeSliceEntry);
+    llvm::Value *ptrToInt64 =
+        llvm::ConstantExpr::getPtrToInt(global, i64Type);
+    llvm::Value *lo = builder.CreateZExt(
+        llvm::ConstantExpr::getPtrToInt(global, i8Type), i64Type, "lo");
+    llvm::Value *midShifted = builder.CreateLShr(
+        ptrToInt64, llvm::ConstantInt::get(i64Type, 8), "mid.shr");
+    llvm::Value *midTrunc =
+        builder.CreateTrunc(midShifted, i24Type, "mid.trunc");
+    llvm::Value *midZext = builder.CreateZExt(midTrunc, i64Type, "mid.zext");
+    llvm::Value *midShl =
+        builder.CreateShl(midZext, llvm::ConstantInt::get(i64Type, 8),
+                          "mid.shl");
+    llvm::Value *lowOr = builder.CreateOr(lo, midShl, "low.or", true);
+    llvm::Value *hiShifted = builder.CreateLShr(
+        ptrToInt64, llvm::ConstantInt::get(i64Type, 32), "hi.shr");
+    llvm::Value *hiTrunc =
+        builder.CreateTrunc(hiShifted, i32Type, "hi.trunc");
+    llvm::Value *hiZext = builder.CreateZExt(hiTrunc, i64Type, "hi.zext");
+    llvm::Value *hiShl =
+        builder.CreateShl(hiZext, llvm::ConstantInt::get(i64Type, 32),
+                          "hi.shl");
+    builder.CreateRet(builder.CreateOr(lowOr, hiShl, "full", true));
+  }
+
+  auto summary = notdec::bin2llvm::runNativeRegisterPostRewritePeephole(module);
+
+  auto checkFolded = [&](llvm::Function *function, const char *message) {
+    unsigned instructionCount = 0;
+    for (llvm::Instruction &inst : llvm::instructions(*function)) {
+      ++instructionCount;
+    }
+    return expect(instructionCount == 1,
+                  "dead split ptrtoint instructions were not cleaned up") &&
+           expect(isPtrToIntConstantOf(
+                      function->getEntryBlock().getTerminator()->getOperand(0),
+                      global, i64Type),
+                  message);
+  };
+  return expect(summary.SplitPtrToIntFolded == 2,
+                "half and three-slice ptrtoint splits were not both counted") &&
+         checkFolded(halvesFunction,
+                     "low32/high32 ptrtoint split did not fold to ptrtoint") &&
+         checkFolded(threeSliceFunction,
+                     "i8+i24+i32 ptrtoint split did not fold to ptrtoint") &&
+         verifyOk(module, "module failed verifier after split ptrtoint folds");
+}
+
+// 负例 2：不同全局符号混合，或掩码未全覆盖（`and -512` + `zext i8`
+// 缺 bit 8）均不得折叠。
+bool testSplitPtrToIntSkipsMixedGlobalsAndIncompleteMask() {
+  llvm::LLVMContext context;
+  llvm::Module module("post-rewrite-ptr-split-negative", context);
+  module.setDataLayout("e-p:64:64:64");
+  auto *i8Type = llvm::Type::getInt8Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *global1 = new llvm::GlobalVariable(
+      module, i8Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "ptr_split_g1");
+  auto *global2 = new llvm::GlobalVariable(
+      module, i8Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "ptr_split_g2");
+  auto *functionType = llvm::FunctionType::get(i64Type, {}, false);
+
+  auto *mixedFunction = llvm::Function::Create(
+      functionType, llvm::GlobalValue::ExternalLinkage, "ptr_split_mixed",
+      module);
+  llvm::BasicBlock *mixedEntry =
+      llvm::BasicBlock::Create(context, "entry", mixedFunction);
+  {
+    llvm::IRBuilder<llvm::NoFolder> builder(mixedEntry);
+    llvm::Value *hi = builder.CreateAnd(
+        llvm::ConstantExpr::getPtrToInt(global1, i64Type),
+        llvm::ConstantInt::getSigned(i64Type, -256), "hi");
+    llvm::Value *lo = builder.CreateZExt(
+        llvm::ConstantExpr::getPtrToInt(global2, i8Type), i64Type, "lo");
+    builder.CreateRet(builder.CreateOr(hi, lo, "full", true));
+  }
+
+  auto *incompleteFunction = llvm::Function::Create(
+      functionType, llvm::GlobalValue::ExternalLinkage,
+      "ptr_split_incomplete", module);
+  llvm::BasicBlock *incompleteEntry =
+      llvm::BasicBlock::Create(context, "entry", incompleteFunction);
+  {
+    llvm::IRBuilder<llvm::NoFolder> builder(incompleteEntry);
+    llvm::Value *hi = builder.CreateAnd(
+        llvm::ConstantExpr::getPtrToInt(global1, i64Type),
+        llvm::ConstantInt::getSigned(i64Type, -512), "hi");
+    llvm::Value *lo = builder.CreateZExt(
+        llvm::ConstantExpr::getPtrToInt(global1, i8Type), i64Type, "lo");
+    builder.CreateRet(builder.CreateOr(hi, lo, "full", true));
+  }
+
+  auto summary = notdec::bin2llvm::runNativeRegisterPostRewritePeephole(module);
+
+  auto checkUnfolded = [&](llvm::Function *function) {
+    unsigned instructionCount = 0;
+    unsigned orCount = 0;
+    for (llvm::Instruction &inst : llvm::instructions(*function)) {
+      ++instructionCount;
+      auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(&inst);
+      if (binary != nullptr &&
+          binary->getOpcode() == llvm::Instruction::Or) {
+        ++orCount;
+      }
+    }
+    return instructionCount == 4 && orCount == 1;
+  };
+  return expect(summary.SplitPtrToIntFolded == 0,
+                "mixed/incomplete ptrtoint splits must not fold") &&
+         expect(checkUnfolded(mixedFunction) &&
+                    checkUnfolded(incompleteFunction),
+                "mixed/incomplete ptrtoint ORs were modified") &&
+         verifyOk(module,
+                  "module failed verifier after negative ptrtoint split test");
+}
+
 int main() {
   bool ok = true;
   ok &= testDeadFlagStoreBeforeCallIsRemoved();
@@ -2747,5 +3277,13 @@ int main() {
   ok &= testPhiCoalescingMixedEdge();
   ok &= testPhiCoalescingSkipsIndependentNarrowSlices();
   ok &= testPhiCoalescingSkipsOver64BitSlices();
+  ok &= testSignedComparisonFlagsFoldsConstantEchoShape();
+  ok &= testSignedComparisonFlagsFoldsOrZeroTestEchoBb2517();
+  ok &= testSignedComparisonFlagsFoldsNonConstantSub();
+  ok &= testSignedComparisonFlagsFoldsNegativeI8Constant();
+  ok &= testSignedComparisonFlagsSkipsWrongOffsetConstant();
+  ok &= testSplitPtrToIntFoldsLow8High56();
+  ok &= testSplitPtrToIntFoldsHalvesAndThreeSlices();
+  ok &= testSplitPtrToIntSkipsMixedGlobalsAndIncompleteMask();
   return ok ? 0 : 1;
 }
