@@ -746,6 +746,13 @@ RELRO_GOT_LOAD_RE = re.compile(
 def fold_relro_got_function_loads(li_text, gt_text, slots):
     """Fold RELRO GOT function-pointer loads into ``@sym`` references.
 
+    .. note::
+        C++ ``NativeFunctionPointerPromotion`` now folds RELRO GOT
+        external-function loads natively (``P0-T2``); this helper is
+        kept for backwards compatibility with older lifted ``.ll``
+        artifacts that still contain the raw ``load i64, ptr inttoptr
+        (i64 slot to ptr)`` form.
+
     ``slots`` maps a GOT slot virtual address (from
     :func:`parse_relro_got_function_slots`) to an external function
     name.  A load ``%v = load i64, ptr inttoptr (i64 A to ptr)`` for a
@@ -1775,40 +1782,57 @@ class CanonContext:
         return True
 
     def ensure_func_decl(self, decl_name):
-        if decl_name in self.needed_decls or decl_name in self.plans.values():
+        if not decl_name:
+            return
+        if decl_name in (self.gt_name, f"{self.gt_name}_lifted"):
+            return
+        if decl_name in self.needed_decls:
             return
         if any(p["decl_name"] == decl_name for p in self.plans.values()):
+            return
+        # Never emit a function declaration for a symbol that is already
+        # defined/registered as a global variable in this output module.
+        if decl_name in self.needed_globals:
+            return
+        if decl_name in self.gt_globals or decl_name in getattr(
+                self.cd, "lifted_globals", {}):
             return
         if decl_name in self.extra_func_decls:
             return
         self.extra_func_decls[decl_name] = True
         gt_sig = self.gt_sig_for_name(decl_name)
-        if gt_sig and sig_is_simple_for_callee(gt_sig, None) or (gt_sig and not is_aggregate_type(gt_sig["ret"]) and all(not is_aggregate_type(p["type"]) for p in gt_sig["params"])):
+        # Prefer the GT module's declaration signature: the two sides
+        # must agree on the symbol's type (e.g. GT's ``i32 @strcmp(ptr,
+        # ptr)`` vs the lifted stub's ``i64 @strcmp(i64, i64)``).
+        if gt_sig and not is_aggregate_type(gt_sig["ret"]) and all(
+                not is_aggregate_type(p["type"]) for p in gt_sig["params"]):
             self.needed_decls[decl_name] = self._decl_line(
                 decl_name, gt_sig, noreturn=self.is_noreturn_name(decl_name))
-        elif decl_name in self.cd.lifted_defines:
-            lsig = self.cd.lifted_defines[decl_name]["sig"] if decl_name in self.cd.lifted_defines else None
-            # lifted define under FUN name: find sig by gt mapping
-            self.needed_decls[decl_name] = f"declare ptr @{decl_name}()"
+            return
+        # Otherwise take the lifted-side signature (a lifted define, the
+        # backward FUN->GT mapping, or a lifted declaration).
+        lsig = None
+        if decl_name in self.cd.lifted_defines:
+            lsig = self.cd.lifted_defines[decl_name]["sig"]
         else:
-            # find lifted sig via FUN name mapping backwards
-            lsig = None
             for ln, d in self.cd.lifted_defines.items():
                 if self.fun_to_gt(ln) == decl_name:
                     lsig = d["sig"]
                     break
-            if lsig is None and decl_name in self.cd.lifted_declares:
-                lsig = self.cd.lifted_declares[decl_name]["sig"]
-            if lsig is not None:
-                self.needed_decls[decl_name] = self._decl_line(
-                    decl_name, lsig,
-                    noreturn=self.is_noreturn_name(decl_name))
-            elif gt_sig:
-                self.needed_decls[decl_name] = self._decl_line(
-                    decl_name, gt_sig,
-                    noreturn=self.is_noreturn_name(decl_name))
-            else:
-                self.needed_decls[decl_name] = f"declare ptr @{decl_name}()"
+        if lsig is None and decl_name in self.cd.lifted_declares:
+            lsig = self.cd.lifted_declares[decl_name]["sig"]
+        if lsig is None:
+            lsig = self._external_func_sig(decl_name)
+        if lsig is not None:
+            self.needed_decls[decl_name] = self._decl_line(
+                decl_name, lsig,
+                noreturn=self.is_noreturn_name(decl_name))
+        elif gt_sig:
+            self.needed_decls[decl_name] = self._decl_line(
+                decl_name, gt_sig,
+                noreturn=self.is_noreturn_name(decl_name))
+        else:
+            self.needed_decls[decl_name] = f"declare void {quote_name(decl_name)}()"
 
     def _decl_line(self, decl_name, sig, noreturn=False):
         cc = ""
@@ -1818,7 +1842,97 @@ class CanonContext:
         if sig["vararg"]:
             params = (params + ", ...") if params else "..."
         suffix = " noreturn" if noreturn else ""
-        return f"declare {cc}{sig['ret']} @{decl_name}({params}){suffix}"
+        return f"declare {cc}{sig['ret']} {quote_name(decl_name)}({params}){suffix}"
+
+    def _external_func_tables(self):
+        """Optional ``case_data`` external-function tables, if any."""
+        tables = []
+        for attr in ("external_functions", "external_funcs",
+                     "external_function_sigs", "external_fn_sigs",
+                     "external_decls"):
+            tbl = getattr(self.cd, attr, None)
+            if isinstance(tbl, dict) and tbl:
+                tables.append(tbl)
+            elif isinstance(tbl, (set, list, tuple)) and tbl:
+                tables.append({name: None for name in tbl})
+        return tables
+
+    def _external_func_sig(self, name):
+        for tbl in self._external_func_tables():
+            if name not in tbl:
+                continue
+            entry = tbl[name]
+            if isinstance(entry, dict):
+                sig = entry.get("sig")
+                if isinstance(sig, dict):
+                    return sig
+                if "ret" in entry and "param_types" in entry:
+                    return entry
+                line = entry.get("line")
+                if isinstance(line, str):
+                    return parse_sig_line(line)
+            elif isinstance(entry, str):
+                return parse_sig_line(entry)
+            return None
+        return None
+
+    _BODY_SYMBOL_RE = re.compile(
+        r'@"((?:\\.|[^"\\])*)"|@([A-Za-z0-9_.$-]+)')
+
+    @staticmethod
+    def _mask_ir_strings(line):
+        # Blank ordinary LLVM string literals (c"...", !"...", "...")
+        # while preserving quoted global identifiers (@"..."), so an
+        # '@' inside a string is never mistaken for a symbol reference.
+        return re.sub(r'(?<!@)"(?:\\.|[^"\\])*"', '""', line)
+
+    def _ensure_body_func_decls(self, body_lines):
+        """Declare external functions referenced outside callee position.
+
+        A lifted body may directly reference an external function symbol
+        in an argument/constant expression (e.g. C++ P0-T2 emitting
+        ``i64 ptrtoint (ptr @strcmp to i64)``) without any direct call;
+        such symbols never go through ``build_plans`` or
+        ``rename_fun_tokens``.  Scan the rewritten body and declare every
+        referenced symbol known to be a function declaration in the
+        lifted or GT module.
+        """
+        for line in body_lines:
+            if "@" not in line:
+                continue
+            scan = self._mask_ir_strings(strip_comment(line))
+            for m in self._BODY_SYMBOL_RE.finditer(scan):
+                if m.group(1) is not None:
+                    name = decode_llvm_string(m.group(1)).decode(
+                        "utf-8", "replace")
+                else:
+                    name = m.group(2)
+                if not name:
+                    continue
+                # LLVM intrinsics / notdec userops are handled as callees
+                # via build_plans, never declared from a stray scan.
+                if name.startswith(("llvm.", "notdec.")):
+                    continue
+                # Current function (wrapper + _lifted define) and symbols
+                # already declared/defined or registered as globals must
+                # not receive a conflicting duplicate declaration.
+                if name in (self.gt_name, f"{self.gt_name}_lifted"):
+                    continue
+                if self.fun_to_gt(name) == self.gt_name:
+                    continue
+                if name in self.needed_decls or name in self.needed_globals:
+                    continue
+                if name in self.gt_globals or name in getattr(
+                        self.cd, "lifted_globals", {}):
+                    continue
+                known_func = (
+                    name in self.cd.lifted_declares
+                    or name in self.gt_declares
+                    or any(name in tbl for tbl in self._external_func_tables())
+                )
+                if not known_func:
+                    continue
+                self.ensure_func_decl(name)
 
     def build_plans(self, body_lines):
         targets = []
@@ -2653,6 +2767,9 @@ class CanonContext:
         if self.agg_slot0_results:
             out_body = [self._rewrite_agg_extract(l) for l in out_body]
         self.stats["dropped_void_call_results"] = len(self.dropped_call_results)
+        # Emit declarations for external functions referenced directly in
+        # non-callee positions (e.g. function pointers passed as call args).
+        self._ensure_body_func_decls(out_body)
         # _lifted header
         lifted_params = []
         for p in lifted_sig["params"]:
@@ -7225,6 +7342,9 @@ def canonicalize_one_pair(case_data, matched, pair_dir, demanded_info=None,
     # Fold RELRO GOT external-function-pointer loads (e.g. the O0
     # strcmp/rev_strcmp wrappers passing ``&strcmp`` to ``cmp_name``)
     # into direct ``@sym`` references, matching GT's function pointer.
+    # C++ NativeFunctionPointerPromotion now folds these natively; this
+    # pass is retained only for backwards compatibility with old lifted
+    # .ll artifacts.
     folded_text, fold_stats = fold_relro_got_function_loads(
         canon_text, gt_text,
         getattr(case_data, "relro_got_function_slots", {}) or {})

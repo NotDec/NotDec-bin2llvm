@@ -909,6 +909,148 @@ def test_relro_got_function_load_fold_positive_and_negative() -> None:
         assert canonicalize.verify_text(out4)[0], out4
 
 
+# --- non-callee external function symbol declarations --------------------
+
+_STRCMP_NAME_GT = """
+declare i32 @strcmp(ptr, ptr)
+declare i32 @cmp_name(ptr, ptr, ptr)
+define i32 @strcmp_name(ptr %a, ptr %b) {
+  %r = call i32 @cmp_name(ptr %a, ptr %b, ptr @strcmp)
+  ret i32 %r
+}
+"""
+
+_STRCMP_NAME_LIFTED_SIG = {
+    "ret": "i64", "cc": None, "vararg": False,
+    "params": [{"type": "i64", "name": "%RDI.arg", "attrs": ""},
+               {"type": "i64", "name": "%RSI.arg", "attrs": ""}],
+    "param_types": ["i64", "i64"],
+}
+
+_STRCMP_NAME_GT_SIG = {
+    "ret": "i32", "cc": None, "vararg": False,
+    "params": [{"type": "ptr", "name": "%a", "attrs": ""},
+               {"type": "ptr", "name": "%b", "attrs": ""}],
+    "param_types": ["ptr", "ptr"],
+}
+
+
+def test_non_callee_external_fnptr_ref_emits_gt_decl() -> None:
+    body = [
+        "entry:",
+        "  %notdec_stack.native = alloca [24 x i8], align 16",
+        "  call void @notdec.register.native_frame.keep(ptr nonnull %notdec_stack.native)",
+        "  %0 = call i64 @FUN_c080(i64 %RDI.arg, i64 %RSI.arg, "
+        "i64 ptrtoint (ptr @strcmp to i64))",
+        "  ret i64 %0",
+    ]
+    fun_sig = canonicalize.parse_sig_line(
+        "declare i64 @FUN_c080(i64, i64, i64)")
+    strcmp_lifted_sig = canonicalize.parse_sig_line(
+        "declare i64 @strcmp(i64, i64)")
+    for with_lifted_strcmp in (True, False):
+        ctx = make_ctx(_STRCMP_NAME_GT, gt_name="strcmp_name", level="A")
+        ctx.cd.lifted_declares = {
+            "FUN_c080": {"line": "declare i64 @FUN_c080(i64, i64, i64)",
+                         "sig": fun_sig},
+        }
+        if with_lifted_strcmp:
+            ctx.cd.lifted_declares["strcmp"] = {
+                "line": "declare i64 @strcmp(i64, i64)",
+                "sig": strcmp_lifted_sig,
+            }
+        text = ctx.build(
+            _STRCMP_NAME_LIFTED_SIG, body, _STRCMP_NAME_GT_SIG)
+        assert ("call i64 @FUN_c080(i64 %RDI.arg, i64 %RSI.arg, "
+                "i64 ptrtoint (ptr @strcmp to i64))") in text
+        assert "load i64, ptr inttoptr" not in text
+        # GT's declaration signature wins over the lifted i64 stub.
+        assert "declare i32 @strcmp(ptr, ptr)" in text
+        assert "declare i64 @strcmp(i64, i64)" not in text
+        if os.path.exists(canonicalize.OPT):
+            assert canonicalize.verify_text(text)[0], (with_lifted_strcmp, text)
+
+
+def test_non_callee_fnptr_ref_skips_defined_or_global() -> None:
+    gt = """
+@g = global i32 0
+declare i32 @strcmp(ptr, ptr)
+declare i32 @cmp_name(ptr, ptr, ptr)
+define i32 @strcmp_name(ptr %a, ptr %b) {
+  %r = call i32 @cmp_name(ptr %a, ptr %b, ptr @strcmp)
+  ret i32 %r
+}
+"""
+    fun_sig = canonicalize.parse_sig_line(
+        "declare i64 @FUN_c080(i64, i64, i64)")
+    g_fn_sig = canonicalize.parse_sig_line("declare i64 @g(i64)")
+
+    # @g is defined as a global in GT (and even listed as a function in
+    # the lifted declarations): the global definition must win, with no
+    # conflicting duplicate declare.
+    ctx = make_ctx(gt, gt_name="strcmp_name", level="A")
+    ctx.cd.lifted_declares = {
+        "FUN_c080": {"line": "declare i64 @FUN_c080(i64, i64, i64)",
+                     "sig": fun_sig},
+        "g": {"line": "declare i64 @g(i64)", "sig": g_fn_sig},
+    }
+    body = [
+        "entry:",
+        "  store i32 1, ptr @g, align 4",
+        "  %0 = call i64 @FUN_c080(i64 %RDI.arg, i64 %RSI.arg, "
+        "i64 ptrtoint (ptr @g to i64))",
+        "  ret i64 %0",
+    ]
+    text = ctx.build(_STRCMP_NAME_LIFTED_SIG, body, _STRCMP_NAME_GT_SIG)
+    assert "@g = global i32 0" in text
+    assert "declare i64 @g(i64)" not in text
+    if os.path.exists(canonicalize.OPT):
+        assert canonicalize.verify_text(text)[0], text
+
+    # @h is already registered in needed_globals (pre-registered global).
+    ctx2 = make_ctx(gt, gt_name="strcmp_name", level="A")
+    ctx2.cd.lifted_declares = {
+        "FUN_c080": {"line": "declare i64 @FUN_c080(i64, i64, i64)",
+                     "sig": fun_sig},
+        "h": {"line": "declare i64 @h(i64)", "sig": g_fn_sig},
+    }
+    ctx2.register_global("h", "@h = external global i32")
+    body_h = [
+        "entry:",
+        "  store i32 2, ptr @h, align 4",
+        "  %0 = call i64 @FUN_c080(i64 %RDI.arg, i64 %RSI.arg, "
+        "i64 ptrtoint (ptr @h to i64))",
+        "  ret i64 %0",
+    ]
+    text2 = ctx2.build(
+        _STRCMP_NAME_LIFTED_SIG, body_h, _STRCMP_NAME_GT_SIG)
+    assert "@h = external global i32" in text2
+    assert "declare i64 @h(i64)" not in text2
+    if os.path.exists(canonicalize.OPT):
+        assert canonicalize.verify_text(text2)[0], text2
+
+    # Self-reference to the function defined by this module.
+    ctx3 = make_ctx(gt, gt_name="strcmp_name", level="A")
+    ctx3.cd.lifted_declares = {
+        "FUN_c080": {"line": "declare i64 @FUN_c080(i64, i64, i64)",
+                     "sig": fun_sig},
+        "strcmp_name": {"line": "declare i32 @strcmp_name(ptr, ptr)",
+                        "sig": _STRCMP_NAME_GT_SIG},
+    }
+    body_self = [
+        "entry:",
+        "  %self = ptrtoint ptr @strcmp_name to i64",
+        "  %0 = call i64 @FUN_c080(i64 %RDI.arg, i64 %RSI.arg, i64 %self)",
+        "  ret i64 %0",
+    ]
+    text3 = ctx3.build(
+        _STRCMP_NAME_LIFTED_SIG, body_self, _STRCMP_NAME_GT_SIG)
+    assert "declare i32 @strcmp_name(ptr, ptr)" not in text3
+    assert "define i32 @strcmp_name(ptr %gt_arg0, ptr %gt_arg1)" in text3
+    if os.path.exists(canonicalize.OPT):
+        assert canonicalize.verify_text(text3)[0], text3
+
+
 def test_parse_relro_got_function_slots_real_elf() -> None:
     """R_X86_64_GLOB_DAT gating: RELRO+STT_FUNC in, STT_OBJECT/!RELRO out."""
     clang = os.path.join(canonicalize.LLVM_BIN_DIR, "clang")
@@ -1203,6 +1345,8 @@ if __name__ == "__main__":
     test_fix2_width_small_demanded_width_projection()
     test_merge_demanded_param_width_entries()
     test_relro_got_function_load_fold_positive_and_negative()
+    test_non_callee_external_fnptr_ref_emits_gt_decl()
+    test_non_callee_fnptr_ref_skips_defined_or_global()
     test_parse_relro_got_function_slots_real_elf()
     test_gt_tail_inline_positive_tail_and_plain_call()
     test_gt_tail_inline_negative_tgt_still_calls()
