@@ -4,6 +4,7 @@
 #include <LIEF/ELF/Parser.hpp>
 
 #include <algorithm>
+#include <cstdint>
 #include <cstdlib>
 #include <iostream>
 #include <limits>
@@ -46,6 +47,23 @@ std::unique_ptr<LIEF::ELF::Binary> parseSelfBinary(const char *argv0) {
     std::cerr << "failed to parse test binary: " << error.what() << '\n';
     return nullptr;
   }
+}
+
+std::vector<uint8_t> makeMinimalElf64(uint16_t machine) {
+  std::vector<uint8_t> bytes(64, 0);
+  bytes[0] = 0x7f;
+  bytes[1] = 'E';
+  bytes[2] = 'L';
+  bytes[3] = 'F';
+  bytes[4] = 2; // ELFCLASS64
+  bytes[5] = 1; // ELFDATA2LSB
+  bytes[6] = 1; // EV_CURRENT
+  bytes[16] = 2; // ET_EXEC
+  bytes[18] = static_cast<uint8_t>(machine & 0xff);
+  bytes[19] = static_cast<uint8_t>((machine >> 8) & 0xff);
+  bytes[20] = 1; // EV_CURRENT
+  bytes[52] = 64; // e_ehsize
+  return bytes;
 }
 
 std::optional<uint64_t>
@@ -141,6 +159,52 @@ bool testUnresolvedFlowKindStrings() {
   ok &= expectEqual(toString(NativeUnresolvedFlowKind::IndirectTailBranch),
                     "indirect tail branch",
                     "indirect tail branch unresolved kind");
+  return ok;
+}
+
+bool testElfArchitectureSpecFields(const char *argv0) {
+  bool ok = true;
+  auto binary = parseSelfBinary(argv0);
+  if (!binary) {
+    return false;
+  }
+  std::optional<notdec::bin2llvm::NativeElfArchitectureSpec> selfSpec =
+      notdec::bin2llvm::nativeElfArchitectureSpec(*binary);
+  ok &= expectTrue(selfSpec.has_value(), "self binary architecture spec missing");
+  if (selfSpec) {
+    ok &= expectEqual(selfSpec->ProcessorDir, "x86", "x86-64 processor dir");
+    ok &= expectEqual(selfSpec->SlaFileName, "x86-64.sla", "x86-64 sla");
+    ok &= expectEqual(selfSpec->PspecFileName, "x86-64.pspec",
+                      "x86-64 pspec");
+    ok &= expectEqual(selfSpec->CspecFileName, "x86-64-gcc.cspec",
+                      "x86-64 cspec");
+  }
+
+  std::unique_ptr<LIEF::ELF::Binary> aarch64Binary;
+  try {
+    aarch64Binary =
+        LIEF::ELF::Parser::parse(makeMinimalElf64(183 /* EM_AARCH64 */));
+  } catch (const std::exception &error) {
+    std::cerr << "failed to parse minimal AArch64 ELF: " << error.what()
+              << '\n';
+    return false;
+  }
+  if (!aarch64Binary) {
+    std::cerr << "failed to parse minimal AArch64 ELF\n";
+    return false;
+  }
+  std::optional<notdec::bin2llvm::NativeElfArchitectureSpec> armSpec =
+      notdec::bin2llvm::nativeElfArchitectureSpec(*aarch64Binary);
+  ok &= expectTrue(armSpec.has_value(), "AArch64 architecture spec missing");
+  if (armSpec) {
+    ok &= expectEqual(armSpec->ProcessorDir, "AARCH64",
+                      "AArch64 processor dir");
+    ok &= expectEqual(armSpec->SlaFileName, "AARCH64.sla", "AArch64 sla");
+    ok &= expectEqual(armSpec->PspecFileName, "AARCH64.pspec",
+                      "AArch64 pspec");
+    ok &= expectEqual(armSpec->CspecFileName, "AARCH64.cspec",
+                      "AArch64 cspec");
+  }
   return ok;
 }
 
@@ -1568,6 +1632,7 @@ int main(int argc, char **argv) {
   bool ok = true;
   ok &= testInstructionFlowKindStrings();
   ok &= testUnresolvedFlowKindStrings();
+  ok &= testElfArchitectureSpecFields(argv[0]);
   ok &= testRuntimeFilterPredicates(argv[0]);
   ok &= testFlowNormalizerFoldsEhFrameOnlyBranchTarget(argv[0]);
   ok &= testFlowNormalizerFoldsEhFrameTailBackIntoOwner(argv[0]);

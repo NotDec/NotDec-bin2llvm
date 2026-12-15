@@ -374,7 +374,7 @@ std::vector<std::string> framePointerRegisterNames(const NativeAbiSpec &abi) {
     if (effect.Kind == NativeAbiEffectKind::Unaffected &&
         effect.Storage.Kind == NativeAbiStorageKind::Register &&
         (effect.Storage.Name == "RBP" || effect.Storage.Name == "EBP" ||
-         effect.Storage.Name == "BP")) {
+         effect.Storage.Name == "BP" || effect.Storage.Name == "x29")) {
       names.push_back(effect.Storage.Name);
     }
   }
@@ -382,7 +382,7 @@ std::vector<std::string> framePointerRegisterNames(const NativeAbiSpec &abi) {
 }
 
 bool isFramePointerRegisterName(llvm::StringRef name) {
-  return name == "RBP" || name == "EBP" || name == "BP";
+  return name == "RBP" || name == "EBP" || name == "BP" || name == "x29";
 }
 
 bool valueFeedsStackPointerStore(llvm::Value &value,
@@ -947,7 +947,10 @@ static bool isFlagRegisterGlobal(llvm::GlobalVariable *global) {
   }
   std::string name = registerName(*global);
   return name == "CF" || name == "OF" || name == "SF" || name == "ZF" ||
-         name == "PF" || name == "AF" || name == "DF";
+         name == "PF" || name == "AF" || name == "DF" || name == "NG" ||
+         name == "ZR" || name == "CY" || name == "OV" ||
+         name == "shift_carry" || name == "tmpCY" || name == "tmpOV" ||
+         name == "tmpNG" || name == "tmpZR";
 }
 
 static bool dynStackConstInt64(llvm::Value *value, int64_t &out) {

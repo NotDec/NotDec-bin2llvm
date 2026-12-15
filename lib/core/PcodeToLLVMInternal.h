@@ -244,6 +244,9 @@ public:
 
   void prepareX86CallReturnStackSuppression(const PcodeProgram &program);
 
+  void suppressAArch64LinkRegisterEffects(size_t start, size_t end,
+                                          bool hasCall, bool hasReturn);
+
   void prepareX86PcThunkSuppression(const PcodeProgram &program);
 
   static const PcodeOpView *findProducer(const PcodeProgram &program,

@@ -4,6 +4,13 @@
 
 namespace notdec::bin2llvm {
 
+// Defined in lib/abi/NativeExternalPrototype.cpp.  Maps built-in prototype
+// register names written for x86-64 (RAX/RDX) onto the active ABI's integer
+// output registers (AAPCS64 x0/x1).
+std::string mapLegacyX86ReturnRegisterForAbi(
+    llvm::StringRef registerName,
+    const std::vector<std::string> &integerOutputRegisters);
+
 std::string typeSuffix(llvm::Type &type) {
   if (auto *integerType = llvm::dyn_cast<llvm::IntegerType>(&type)) {
     return "i" + std::to_string(integerType->getBitWidth());
@@ -968,8 +975,10 @@ bool isLikelyNonReturnIntegerAbiOutput(const AbiFacts &abi,
   // On x86-64 SysV, RDX is listed as call-clobbered and sometimes appears in
   // ABI output metadata, but ordinary libc calls rarely return a second integer
   // value there.  Without a stronger prototype, keep it as clobber evidence.
+  // AAPCS64 has the same secondary integer output register (x1).
   return abi.IntegerOutputsInOrder.size() > 1 &&
-         abi.IntegerOutputsInOrder.front().UnitName != name && name == "RDX";
+         abi.IntegerOutputsInOrder.front().UnitName != name &&
+         (name == "RDX" || name == "x1");
 }
 
 std::optional<NativeSignatureSlot>
@@ -1069,9 +1078,17 @@ SignatureShape shapeForKnownExternal(
         shape.Params.push_back(*slot);
       }
     }
+    std::vector<std::string> integerOutputRegisters;
+    integerOutputRegisters.reserve(abi.IntegerOutputsInOrder.size());
+    for (const AbiFacts::RegisterSlot &output : abi.IntegerOutputsInOrder) {
+      integerOutputRegisters.push_back(output.UnitName);
+    }
     for (const NativeRegisterSlotSpec &spec : known->ReturnSlots) {
+      NativeRegisterSlotSpec resolved = spec;
+      resolved.Register = mapLegacyX86ReturnRegisterForAbi(
+          spec.Register, integerOutputRegisters);
       std::optional<NativeSignatureSlot> slot =
-          explicitRegisterSlot(spec, units, *module);
+          explicitRegisterSlot(resolved, units, *module);
       if (!slot) {
         // 寄存器名在本模块里不存在：退化成"未知外部"，不要用一个残缺的形状
         // 把调用点改坏。诊断信息见 unresolved_external_return_register。

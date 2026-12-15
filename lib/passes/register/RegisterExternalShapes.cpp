@@ -838,6 +838,17 @@ NativeExternalCallsiteShapeMap inferExternalCallShapes(
     std::vector<NativeRegisterCallsiteSlotEvidence> FloatSlots;
   };
   std::map<std::string, std::vector<UnknownExternalSite>> unknownSitesByCallee;
+  // SysV x86-64 passes the SSE register count for varargs in AL.  AAPCS64 has
+  // no such convention, so only consult @RAX when the module uses the SysV ABI.
+  std::optional<AbiFacts> abiFacts;
+  for (const NativeRegisterExternalCallsite &callsite :
+       baseSummary.ExternalCallsites) {
+    if (callsite.Call != nullptr &&
+        callsite.Call->getModule() != nullptr) {
+      abiFacts = collectAbiFacts(*callsite.Call->getModule(), units);
+      break;
+    }
+  }
   for (const NativeRegisterExternalCallsite &callsite :
        baseSummary.ExternalCallsites) {
     if (callsite.Kind == NativeRegisterExternalCallsiteKind::InternalVarArg) {
@@ -915,7 +926,9 @@ NativeExternalCallsiteShapeMap inferExternalCallShapes(
     std::vector<NativeRegisterCallsiteSlotEvidence> floatSlots =
         renumberedSlotsByKind(callsite, true);
     std::optional<unsigned> sseVarArgs =
-        constantLowByteBeforeCall(callsite, units, "RAX");
+        abiFacts && isLikelyX86_64SysVAbi(*abiFacts)
+            ? constantLowByteBeforeCall(callsite, units, "RAX")
+            : std::nullopt;
     // 已知变参尾参的接受规则与 localDefinitionPrefix 的 inputPrefix 一致：
     // 本地显式写（LocalDefinition）、显式寄存器拷贝（ExplicitCopy，
     // 如 mov %rdi,%rcx）、或"函数自己读过的入口值原位透传"

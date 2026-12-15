@@ -45,7 +45,8 @@ std::string relocationPurposeName(const LIEF::ELF::Relocation &relocation) {
 }
 
 bool supportsRelocationPltAnalysis(LIEF::ELF::ARCH arch) {
-  return arch == LIEF::ELF::ARCH::X86_64 || arch == LIEF::ELF::ARCH::I386;
+  return arch == LIEF::ELF::ARCH::X86_64 || arch == LIEF::ELF::ARCH::I386 ||
+         arch == LIEF::ELF::ARCH::AARCH64;
 }
 
 bool isRelativeRelocation(LIEF::ELF::ARCH arch,
@@ -56,6 +57,9 @@ bool isRelativeRelocation(LIEF::ELF::ARCH arch,
   }
   if (arch == LIEF::ELF::ARCH::I386) {
     return type == LIEF::ELF::Relocation::TYPE::X86_RELATIVE;
+  }
+  if (arch == LIEF::ELF::ARCH::AARCH64) {
+    return type == LIEF::ELF::Relocation::TYPE::AARCH64_RELATIVE;
   }
   return false;
 }
@@ -68,6 +72,9 @@ bool isGlobDatRelocation(LIEF::ELF::ARCH arch,
   if (arch == LIEF::ELF::ARCH::I386) {
     return type == LIEF::ELF::Relocation::TYPE::X86_GLOB_DAT;
   }
+  if (arch == LIEF::ELF::ARCH::AARCH64) {
+    return type == LIEF::ELF::Relocation::TYPE::AARCH64_GLOB_DAT;
+  }
   return false;
 }
 
@@ -78,6 +85,9 @@ bool isJumpSlotRelocation(LIEF::ELF::ARCH arch,
   }
   if (arch == LIEF::ELF::ARCH::I386) {
     return type == LIEF::ELF::Relocation::TYPE::X86_JUMP_SLOT;
+  }
+  if (arch == LIEF::ELF::ARCH::AARCH64) {
+    return type == LIEF::ELF::Relocation::TYPE::AARCH64_JUMP_SLOT;
   }
   return false;
 }
@@ -90,6 +100,9 @@ bool isAbsoluteExternalFunctionPointerRelocation(
   if (arch == LIEF::ELF::ARCH::I386) {
     return type == LIEF::ELF::Relocation::TYPE::X86_32;
   }
+  if (arch == LIEF::ELF::ARCH::AARCH64) {
+    return type == LIEF::ELF::Relocation::TYPE::AARCH64_ABS64;
+  }
   return false;
 }
 
@@ -100,6 +113,9 @@ bool isIRelativeRelocation(LIEF::ELF::ARCH arch,
   }
   if (arch == LIEF::ELF::ARCH::I386) {
     return type == LIEF::ELF::Relocation::TYPE::X86_IRELATIVE;
+  }
+  if (arch == LIEF::ELF::ARCH::AARCH64) {
+    return type == LIEF::ELF::Relocation::TYPE::AARCH64_IRELATIVE;
   }
   return false;
 }

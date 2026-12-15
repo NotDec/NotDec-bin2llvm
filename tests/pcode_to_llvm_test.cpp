@@ -5541,6 +5541,77 @@ bool testBitScanBsr16PreservesUpperBits() {
          checkBitScanBsr16Case("bsr16_nonzero", 0x10, oldHigh | 4, 0);
 }
 
+
+bool testAArch64LinkRegisterCallReturnSuppression() {
+  llvm::LLVMContext context;
+  notdec::bin2llvm::PcodeProgram program;
+  program.Registers.push_back({"register", 0x0, 8, "pc"});
+  program.Registers.push_back({"register", 0x8, 8, "sp"});
+  program.Registers.push_back({"register", 0x40f0, 8, "x30"});
+
+  auto op = [&](uint64_t address, uint64_t instructionSize,
+                notdec::bin2llvm::PcodeOpcode opcode,
+                std::optional<notdec::bin2llvm::VarnodeView> output,
+                std::vector<notdec::bin2llvm::VarnodeView> inputs) {
+    notdec::bin2llvm::PcodeOpView view;
+    view.Address = address;
+    view.InstructionSize = instructionSize;
+    view.Opcode = opcode;
+    view.OpcodeName = notdec::bin2llvm::pcodeOpcodeName(opcode);
+    view.Output = std::move(output);
+    view.Inputs = std::move(inputs);
+    return view;
+  };
+
+  // bl 0x2000: Sleigh expands it as "x30 = inst_start + 4; call 0x2000".
+  program.Ops.push_back(op(
+      0x1000, 4, notdec::bin2llvm::PcodeOpcode::Copy,
+      registerVarnode(0x40f0, 8, "x30"), {constVarnode(0x1004, 8)}));
+  program.Ops.push_back(op(0x1000, 4, notdec::bin2llvm::PcodeOpcode::Call,
+                           std::nullopt, {ramVarnode(0x2000, 8)}));
+  // ret: "pc = x30; return [pc]".
+  program.Ops.push_back(op(
+      0x1004, 4, notdec::bin2llvm::PcodeOpcode::Copy,
+      registerVarnode(0x0, 8, "pc"), {registerVarnode(0x40f0, 8, "x30")}));
+  program.Ops.push_back(op(0x1004, 4, notdec::bin2llvm::PcodeOpcode::Return,
+                           std::nullopt,
+                           {registerVarnode(0x0, 8, "pc")}));
+
+  notdec::bin2llvm::PcodeLoweringConfig config;
+  config.EntryFunctionName = "aarch64_link_register_suppression";
+  config.AddressResolver.addInternalFunction(0x2000, "callee");
+
+  std::string errorMessage;
+  std::unique_ptr<llvm::Module> module =
+      notdec::bin2llvm::buildPcodeModule(context, program, config,
+                                         errorMessage);
+  llvm::Function *function =
+      module ? module->getFunction(config.EntryFunctionName) : nullptr;
+  llvm::Function *callee = module ? module->getFunction("callee") : nullptr;
+
+  bool hasCall = false;
+  if (function != nullptr) {
+    for (llvm::BasicBlock &block : *function) {
+      for (llvm::Instruction &instruction : block.instructionsWithoutDebug()) {
+        auto *call = llvm::dyn_cast<llvm::CallBase>(&instruction);
+        hasCall |= call != nullptr && call->getCalledFunction() == callee;
+      }
+    }
+  }
+
+  return expect(module != nullptr, errorMessage) &&
+         expect(function != nullptr, "AArch64 function is missing") &&
+         expect(hasCall, "AArch64 bl did not lower to callee call") &&
+         expect(module->getDataLayout().getPointerSize() == 8,
+                "AArch64 sp/pc did not infer 64-bit pointers") &&
+         expect(!functionUsesGlobal(function, "x30"),
+                "AArch64 bl/ret kept synthetic x30 link-register write") &&
+         expect(!functionUsesGlobal(function, "pc"),
+                "AArch64 ret kept synthetic pc write") &&
+         expect(!llvm::verifyModule(*module, &llvm::errs()),
+                "module failed verifier after AArch64 link-register test");
+}
+
 } // namespace
 
 int main() {
@@ -5578,6 +5649,7 @@ int main() {
   ok &= testX64CallSuppressesReturnAddressStackEffect();
   ok &= testX64ReturnSuppressesReturnAddressStackEffect();
   ok &= testNonX64DoesNotSuppressCallStackEffect();
+  ok &= testAArch64LinkRegisterCallReturnSuppression();
   ok &= testX86PcThunkCallFoldsToConstantBase();
   ok &= testFunctionAddressConstantBecomesFunctionReference();
   ok &= testPieRawImmediateConstantStaysScalar();

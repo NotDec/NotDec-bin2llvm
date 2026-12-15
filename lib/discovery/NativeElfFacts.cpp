@@ -28,8 +28,8 @@ public:
   void run(NativeProgramState &state, NativeAnalysisManager &) override {
     LIEF::ELF::ARCH arch = state.binary().header().machine_type();
     if (!supportsRelocationPltAnalysis(arch)) {
-      state.addNote("relocation/PLT analysis currently supports x86-64 and "
-                    "i386 ELF only; got " +
+      state.addNote("relocation/PLT analysis currently supports x86-64, "
+                    "i386, and aarch64 ELF only; got " +
                     nativeElfArchitectureName(state.binary()));
       return;
     }

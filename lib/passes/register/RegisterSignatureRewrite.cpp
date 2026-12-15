@@ -1738,7 +1738,7 @@ std::string warningReasonForHelper(const llvm::CallInst &helper,
                                    const llvm::Function *callee) {
   if (kind == "return") {
     if (callee != nullptr && callee->isDeclaration()) {
-      if (regName == "RDX") {
+      if (regName == "RDX" || regName == "x1") {
         return "non_primary_external_return_register";
       }
       return "missing_external_return_prototype";

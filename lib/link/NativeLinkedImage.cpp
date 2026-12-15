@@ -137,12 +137,43 @@ const NativeLinkArchTraits &i386Traits() {
   return traits;
 }
 
+const NativeLinkArchTraits &aarch64Traits() {
+  static const NativeLinkArchTraits traits{
+      LIEF::ELF::ARCH::AARCH64,
+      {
+          {relocValue(LIEF::ELF::Relocation::TYPE::AARCH64_RELATIVE),
+           NativeRelocationKind::Relative, 0},
+          {relocValue(LIEF::ELF::Relocation::TYPE::AARCH64_GLOB_DAT),
+           NativeRelocationKind::GlobDat, 0},
+          {relocValue(LIEF::ELF::Relocation::TYPE::AARCH64_JUMP_SLOT),
+           NativeRelocationKind::JumpSlot, 0},
+          {relocValue(LIEF::ELF::Relocation::TYPE::AARCH64_ABS64),
+           NativeRelocationKind::Absolute, 8},
+          {relocValue(LIEF::ELF::Relocation::TYPE::AARCH64_COPY),
+           NativeRelocationKind::Copy, 0},
+          {relocValue(LIEF::ELF::Relocation::TYPE::AARCH64_IRELATIVE),
+           NativeRelocationKind::IRelative, 0},
+          {relocValue(LIEF::ELF::Relocation::TYPE::AARCH64_TLS_TPREL64),
+           NativeRelocationKind::TlsTpOff, 8},
+          {relocValue(LIEF::ELF::Relocation::TYPE::AARCH64_TLS_DTPMOD64),
+           NativeRelocationKind::TlsDtpMod, 8},
+          {relocValue(LIEF::ELF::Relocation::TYPE::AARCH64_TLS_DTPREL64),
+           NativeRelocationKind::TlsDtpOff, 8},
+          {relocValue(LIEF::ELF::Relocation::TYPE::AARCH64_TLSDESC),
+           NativeRelocationKind::TlsDtpMod, 0},
+      }};
+  return traits;
+}
+
 const NativeLinkArchTraits *traitsForArch(LIEF::ELF::ARCH arch) {
   if (arch == LIEF::ELF::ARCH::X86_64) {
     return &x86_64Traits();
   }
   if (arch == LIEF::ELF::ARCH::I386) {
     return &i386Traits();
+  }
+  if (arch == LIEF::ELF::ARCH::AARCH64) {
+    return &aarch64Traits();
   }
   return nullptr;
 }
@@ -430,8 +461,8 @@ NativeLinkedImage NativeLinkedImage::build(const LIEF::ELF::Binary &binary) {
   const NativeLinkArchTraits *traits = traitsForArch(image.Arch_);
   if (traits == nullptr) {
     image.Notes_.push_back(
-        "native linked image currently classifies relocations for x86-64 "
-        "and i386 only");
+        "native linked image currently classifies relocations for x86-64, "
+        "i386, and aarch64 only");
   }
 
   // PT_LOAD segments, sorted, with .bss (memsz beyond filesz) zero filled.
@@ -852,34 +883,138 @@ NativeLinkedImage NativeLinkedImage::build(const LIEF::ELF::Binary &binary) {
     if (!jumpSlots.empty()) {
       const NativeLinkedSection *pltSec = image.findSection(".plt.sec");
       const NativeLinkedSection *plt = image.findSection(".plt");
-      uint64_t stubStart = 0;
-      bool usesLegacyPlt = false;
-      bool matched = false;
-      if (pltSec != nullptr && pltSec->Size / 16 >= jumpSlots.size()) {
-        stubStart = pltSec->Address;
-        matched = true;
-      } else if (plt != nullptr && plt->Size >= 32 &&
-                 (plt->Size / 16) - 1 >= jumpSlots.size()) {
-        stubStart = plt->Address + 16;
-        usesLegacyPlt = true;
-        matched = true;
-      }
-      if (!matched) {
-        image.Notes_.push_back(
-            "could not match PLT stubs to jump-slot relocations");
-      } else {
-        for (size_t index = 0; index < jumpSlots.size(); ++index) {
-          NativeLinkedPltEntry entry;
-          entry.StubAddress = stubStart + index * 16;
-          entry.GotAddress = jumpSlots[index]->SlotAddress;
-          entry.SymbolName = jumpSlots[index]->SymbolName;
-          entry.TargetEntityId =
-              findEntityIdByName(entry.SymbolName, false);
-          image.PltEntries_.push_back(std::move(entry));
+      if (image.Arch_ == LIEF::ELF::ARCH::AARCH64) {
+        auto readWord = [&image](uint64_t address, uint32_t &value) {
+          std::vector<uint8_t> bytes;
+          if (!image.readBytes(address, 4, bytes) || bytes.size() != 4) {
+            return false;
+          }
+          value = static_cast<uint32_t>(bytes[0]) |
+                  (static_cast<uint32_t>(bytes[1]) << 8) |
+                  (static_cast<uint32_t>(bytes[2]) << 16) |
+                  (static_cast<uint32_t>(bytes[3]) << 24);
+          return true;
+        };
+        auto findSlot = [&](uint64_t gotAddress) -> const NativeRelocatedSlot * {
+          auto match = [gotAddress](const NativeRelocatedSlot *slot) {
+            return slot->SlotAddress == gotAddress;
+          };
+          if (auto it = std::find_if(jumpSlots.begin(), jumpSlots.end(), match);
+              it != jumpSlots.end()) {
+            return *it;
+          }
+          if (auto it =
+                  std::find_if(globDatFunctions.begin(),
+                               globDatFunctions.end(), match);
+              it != globDatFunctions.end()) {
+            return *it;
+          }
+          return nullptr;
+        };
+        std::set<uint64_t> matchedGots;
+        auto scanPltSection = [&](const NativeLinkedSection *section) {
+          if (section == nullptr || section->Size < 8) {
+            return;
+          }
+          for (uint64_t offset = 0; offset + 4 <= section->Size;
+               offset += 4) {
+            uint64_t insnAddress = section->Address + offset;
+            uint32_t adrp = 0;
+            if (!readWord(insnAddress, adrp) ||
+                (adrp & 0x9f00001f) != 0x90000010) {
+              continue;
+            }
+            uint32_t ldr = 0;
+            if (!readWord(insnAddress + 4, ldr) ||
+                (ldr & 0xffc003ff) != 0xf9400211) {
+              continue;
+            }
+            uint32_t immlo = (adrp >> 29) & 0x3;
+            uint32_t immhi = (adrp >> 5) & 0x7ffff;
+            int64_t pageOffset = static_cast<int64_t>((immhi << 2) | immlo);
+            if ((pageOffset & (int64_t{1} << 20)) != 0) {
+              pageOffset -= int64_t{1} << 21;
+            }
+            uint64_t pageAddress =
+                (insnAddress & ~uint64_t{0xfff}) +
+                (static_cast<uint64_t>(pageOffset) << 12);
+            uint32_t uimm12 = (ldr >> 10) & 0xfff;
+            uint64_t gotAddress = pageAddress + uint64_t{uimm12} * 8;
+            const NativeRelocatedSlot *slot = findSlot(gotAddress);
+            if (slot == nullptr || !matchedGots.insert(gotAddress).second) {
+              continue;
+            }
+            uint64_t stubAddress = insnAddress;
+            if (offset >= 4) {
+              uint32_t previous = 0;
+              if (readWord(insnAddress - 4, previous) &&
+                  previous == 0xd503245f) {
+                stubAddress = insnAddress - 4;
+              }
+            }
+            NativeLinkedPltEntry entry;
+            entry.StubAddress = stubAddress;
+            entry.GotAddress = gotAddress;
+            entry.SymbolName = slot->SymbolName;
+            entry.TargetEntityId =
+                findEntityIdByName(entry.SymbolName, false);
+            image.PltEntries_.push_back(std::move(entry));
+          }
+        };
+        scanPltSection(pltSec);
+        scanPltSection(plt);
+        if (image.PltEntries_.empty()) {
+          // Standard AArch64 .plt layout: a 32-byte PLT0 header followed by
+          // 16-byte entries (adrp; ldr; add; br, optionally prefixed by bti).
+          bool matched = false;
+          if (plt != nullptr && plt->Size >= 32 &&
+              (plt->Size - 32) / 16 >= jumpSlots.size()) {
+            for (size_t index = 0; index < jumpSlots.size(); ++index) {
+              NativeLinkedPltEntry entry;
+              entry.StubAddress = plt->Address + 32 + index * 16;
+              entry.GotAddress = jumpSlots[index]->SlotAddress;
+              entry.SymbolName = jumpSlots[index]->SymbolName;
+              entry.TargetEntityId =
+                  findEntityIdByName(entry.SymbolName, false);
+              image.PltEntries_.push_back(std::move(entry));
+            }
+            matched = true;
+          }
+          if (!matched) {
+            image.Notes_.push_back(
+                "could not match PLT stubs to jump-slot relocations");
+          }
         }
-        if (usesLegacyPlt) {
+      } else {
+        uint64_t stubStart = 0;
+        bool usesLegacyPlt = false;
+        bool matched = false;
+        if (pltSec != nullptr && pltSec->Size / 16 >= jumpSlots.size()) {
+          stubStart = pltSec->Address;
+          matched = true;
+        } else if (plt != nullptr && plt->Size >= 32 &&
+                   (plt->Size / 16) - 1 >= jumpSlots.size()) {
+          stubStart = plt->Address + 16;
+          usesLegacyPlt = true;
+          matched = true;
+        }
+        if (!matched) {
           image.Notes_.push_back(
-              "PLT external mapping uses legacy .plt entries");
+              "could not match PLT stubs to jump-slot relocations");
+        } else {
+          for (size_t index = 0; index < jumpSlots.size(); ++index) {
+            NativeLinkedPltEntry entry;
+            entry.StubAddress = stubStart + index * 16;
+            entry.GotAddress = jumpSlots[index]->SlotAddress;
+            entry.SymbolName = jumpSlots[index]->SymbolName;
+            entry.TargetEntityId =
+                findEntityIdByName(entry.SymbolName, false);
+            image.PltEntries_.push_back(std::move(entry));
+          }
+          if (usesLegacyPlt) {
+            image.Notes_.push_back(
+                "PLT external mapping uses legacy .plt entries");
+          }
         }
       }
     }

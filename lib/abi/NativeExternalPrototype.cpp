@@ -403,7 +403,9 @@ const NativeExternalPrototypeMap &defaultNativeExternalPrototypes() {
       {"_ZSt18_Rb_tree_decrementPKSt18_Rb_tree_node_base",
        {1, false, false, 1, {ValueType::PointerSized}, ValueType::PointerSized}},
       // libgcc 128 位整除/取模：SysV x86_64 下 4 个 i64 实参，128 位结果
-      // 由 {RAX, RDX} 两个寄存器返回。
+      // 由 {RAX, RDX} 两个寄存器返回。这些名称是 x86-64 的写法；
+      // 其它 ABI（如 AAPCS64）下由 mapLegacyX86ReturnRegisterForAbi 按
+      // 位置映射到该 ABI 的整数输出寄存器（x0/x1）。
       {"__divti3",
        {4,
         false,
@@ -1116,6 +1118,23 @@ lookupNativeExternalPrototype(const NativeExternalPrototypeMap &prototypes,
                               llvm::StringRef name) {
   auto it = prototypes.find(name);
   return it == prototypes.end() ? nullptr : &it->second;
+}
+
+std::string mapLegacyX86ReturnRegisterForAbi(
+    llvm::StringRef registerName,
+    const std::vector<std::string> &integerOutputRegisters) {
+  std::optional<unsigned> index;
+  if (registerName == "RAX" || registerName == "EAX" ||
+      registerName == "AX" || registerName == "AL") {
+    index = 0;
+  } else if (registerName == "RDX" || registerName == "EDX" ||
+             registerName == "DX" || registerName == "DL") {
+    index = 1;
+  }
+  if (!index || *index >= integerOutputRegisters.size()) {
+    return registerName.str();
+  }
+  return integerOutputRegisters[*index];
 }
 
 std::optional<NativeExternalPrototypeMap>

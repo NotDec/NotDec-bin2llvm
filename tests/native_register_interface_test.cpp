@@ -1,5 +1,7 @@
 #include "RegisterTestHarness.h"
 
+#include "../lib/passes/register/RegisterModel.h"
+
 #include "notdec-bin2llvm/passes/register/NativeLocalRegisterSSA.h"
 #include "notdec-bin2llvm/intrinsics/NativeRegisterBoundary.h"
 #include "notdec-bin2llvm/intrinsics/NativeRegisterPartialRead.h"
@@ -7469,6 +7471,193 @@ bool testNarrowOutgoingStackArgOffsetMismatchNotUsed() {
       "narrow_offset_callee", 2);
 }
 
+
+void attachAArch64TestAbi(llvm::Module &module) {
+  notdec::bin2llvm::NativeAbiSpec abi;
+  abi.PrototypeName = "__cdecl";
+  abi.StackPointerRegister = "sp";
+  abi.StackPointerSpace = "register";
+
+  auto addFloat = [&](const std::string &name) {
+    notdec::bin2llvm::NativeAbiParamEntry entry;
+    entry.MinSize = 1;
+    entry.MaxSize = 16;
+    entry.MetaType = "float";
+    entry.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+    entry.Storage.Name = name;
+    abi.Inputs.push_back(entry);
+  };
+  auto addIntegerInput = [&](const std::string &name) {
+    notdec::bin2llvm::NativeAbiParamEntry entry;
+    entry.MinSize = 1;
+    entry.MaxSize = 8;
+    entry.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+    entry.Storage.Name = name;
+    abi.Inputs.push_back(entry);
+  };
+  for (unsigned index = 0; index < 8; ++index) {
+    addFloat("q" + std::to_string(index));
+  }
+  for (unsigned index = 0; index < 8; ++index) {
+    addIntegerInput("x" + std::to_string(index));
+  }
+
+  auto addOutput = [&](const std::string &name, bool isFloat) {
+    notdec::bin2llvm::NativeAbiParamEntry entry;
+    entry.MinSize = 1;
+    entry.MaxSize = isFloat ? 16 : 8;
+    if (isFloat) {
+      entry.MetaType = "float";
+    }
+    entry.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+    entry.Storage.Name = name;
+    abi.Outputs.push_back(entry);
+  };
+  for (unsigned index = 0; index < 4; ++index) {
+    addOutput("q" + std::to_string(index), true);
+  }
+  addOutput("x0", false);
+  addOutput("x1", false);
+
+  for (const char *name : {"x29", "x30", "sp"}) {
+    notdec::bin2llvm::NativeAbiEffect unaffected;
+    unaffected.Kind = notdec::bin2llvm::NativeAbiEffectKind::Unaffected;
+    unaffected.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+    unaffected.Storage.Name = name;
+    abi.Effects.push_back(unaffected);
+  }
+  for (const char *name : {"x0", "x1", "x8"}) {
+    notdec::bin2llvm::NativeAbiEffect killed;
+    killed.Kind = notdec::bin2llvm::NativeAbiEffectKind::KilledByCall;
+    killed.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+    killed.Storage.Name = name;
+    abi.Effects.push_back(killed);
+  }
+  notdec::bin2llvm::attachNativeAbiMetadata(module, abi);
+}
+
+// AArch64 ABI storage names refer to narrower views of the widest lifted
+// register global: q/d/s/h/b/v<n> -> z<n> (or q<n>), w<n> -> x<n>.
+bool testAArch64StorageUnitNameMapping() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-aarch64-storage-unit-name", context);
+  createRegisterGlobal(module, "z0", llvm::IntegerType::get(context, 256),
+                       0x5000, 32);
+  createRegisterGlobal(module, "z8", llvm::IntegerType::get(context, 256),
+                       0x5100, 32);
+  createRegisterGlobal(module, "q2", llvm::IntegerType::get(context, 128),
+                       0x5040, 16);
+  createRegisterGlobal(module, "x0", llvm::Type::getInt64Ty(context), 0x4000,
+                       8);
+  auto units = notdec::bin2llvm::collectRegisterUnits(module);
+  auto check = [&](const char *abiName, const char *expected) {
+    notdec::bin2llvm::NativeAbiStorage storage;
+    storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+    storage.Name = abiName;
+    std::string message =
+        std::string("storageUnitName(") + abiName + ") mismatch";
+    return expect(notdec::bin2llvm::storageUnitName(storage, units) == expected,
+                  message.c_str());
+  };
+  bool ok = true;
+  ok &= check("q0", "z0");
+  ok &= check("d8", "z8");
+  ok &= check("v0", "z0");
+  ok &= check("s2", "q2");
+  ok &= check("w0", "x0");
+  ok &= check("d3", "d3");
+  ok &= expect(notdec::bin2llvm::isSegmentBaseUnit("tpidr_el0"),
+               "tpidr_el0 is not a segment base unit");
+  ok &= expect(notdec::bin2llvm::isSegmentBaseUnit("tpidrro_el0"),
+               "tpidrro_el0 is not a segment base unit");
+  return ok;
+}
+
+// Built-in __udivti3 returns two i64 registers.  Under the AArch64 ABI they
+// are x0/x1 rather than RAX/RDX; the built-in prototype must be mapped
+// positionally onto the module ABI's integer output registers.
+bool testAArch64Udivti3ReturnsX0X1Pair() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-aarch64-udivti3-pair", context);
+  module.setDataLayout("e-p:64:64");
+  attachAArch64TestAbi(module);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::GlobalVariable *x0 = createRegisterGlobal(module, "x0");
+  llvm::GlobalVariable *x1 = createRegisterGlobal(module, "x1");
+  llvm::GlobalVariable *x2 = createRegisterGlobal(module, "x2");
+  llvm::GlobalVariable *x3 = createRegisterGlobal(module, "x3");
+  auto *hiSink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "aarch64_udiv_hi_sink");
+  auto *loSink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "aarch64_udiv_lo_sink");
+
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *external = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "__udivti3", module);
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "call_udivti3", module);
+  llvm::BasicBlock *entry = llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::IRBuilder<> builder(entry);
+  storeRegister(builder, x0, llvm::ConstantInt::get(i64Type, 100), "x0");
+  storeRegister(builder, x1, llvm::ConstantInt::get(i64Type, 0), "x1");
+  storeRegister(builder, x2, llvm::ConstantInt::get(i64Type, 1), "x2");
+  storeRegister(builder, x3, llvm::ConstantInt::get(i64Type, 0), "x3");
+  builder.CreateCall(external);
+  builder.CreateStore(loadRegister(builder, x0, "x0", "udiv.lo"), loSink);
+  builder.CreateStore(loadRegister(builder, x1, "x1", "udiv.hi"), hiSink);
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  bool ok = summary.RemainingBoundaryNodes == 0;
+  external = module.getFunction("__udivti3");
+  caller = module.getFunction("call_udivti3");
+  ok &= expect(external != nullptr, "__udivti3 declaration is missing");
+  ok &= expect(caller != nullptr, "caller of __udivti3 is missing");
+  if (external != nullptr) {
+    llvm::FunctionType *type = external->getFunctionType();
+    ok &= expect(type->getNumParams() == 4,
+                 "__udivti3 did not get four 64-bit arguments");
+    for (unsigned index = 0; index < type->getNumParams(); ++index) {
+      ok &= expect(type->getParamType(index)->isIntegerTy(64),
+                   "__udivti3 argument is not i64");
+    }
+    ok &= expect(external->getReturnType()->isStructTy(),
+                 "__udivti3 return is not an x0/x1 pair");
+    if (auto *structType =
+            llvm::dyn_cast<llvm::StructType>(external->getReturnType())) {
+      ok &= expect(structType->getNumElements() == 2,
+                   "__udivti3 return does not have two registers");
+      for (unsigned index = 0; index < structType->getNumElements(); ++index) {
+        ok &= expect(structType->getElementType(index)->isIntegerTy(64),
+                     "__udivti3 return element is not i64");
+      }
+    }
+  }
+  if (caller != nullptr) {
+    ok &= expect(!hasRegisterLoad(*caller, "x0") &&
+                     !hasRegisterLoad(*caller, "x1"),
+                 "__udivti3 left an x0/x1 clobber read");
+    llvm::CallBase *call = findCallTo(*caller, "__udivti3");
+    ok &= expect(call != nullptr, "call_udivti3 does not call __udivti3");
+    if (call != nullptr && external != nullptr) {
+      ok &= expect(call->getType() == external->getReturnType(),
+                   "__udivti3 call site type does not match declaration");
+    }
+  }
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after AArch64 __udivti3 pair test");
+}
+
 } // namespace
 
 int main() {
@@ -7547,5 +7736,7 @@ int main() {
   ok &= testNarrowOutgoingStackArgZextPassesR9();
   ok &= testNarrowOutgoingStackArgCoveredByLaterStore();
   ok &= testNarrowOutgoingStackArgOffsetMismatchNotUsed();
+  ok &= testAArch64StorageUnitNameMapping();
+  ok &= testAArch64Udivti3ReturnsX0X1Pair();
   return ok ? 0 : 1;
 }

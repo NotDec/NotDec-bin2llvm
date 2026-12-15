@@ -1706,7 +1706,10 @@ runNativeLocalRegisterSSA(llvm::Module &module,
       continue;
     }
     SignatureRewriteState::InternalVarArgCallsiteInfo info;
-    info.SseVarArgCount = constantLowByteBeforeCall(callsite, units, "RAX");
+    info.SseVarArgCount =
+        isLikelyX86_64SysVAbi(abi)
+            ? constantLowByteBeforeCall(callsite, units, "RAX")
+            : std::nullopt;
     info.Evidence = callsite;
     signatureState.InternalVarArgCallsites.emplace(callsite.Call,
                                                    std::move(info));

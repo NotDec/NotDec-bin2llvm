@@ -203,7 +203,8 @@ bool functionHasOpaqueFrameAliasSource(const llvm::Function &function) {
     }
     llvm::StringRef registerName =
         llvm::StringRef(registerGlobalNameOf(load->getPointerOperand()));
-    if (registerName != "RSP" && registerName != "RBP") {
+    if (registerName != "RSP" && registerName != "RBP" &&
+        registerName != "sp" && registerName != "x29") {
       continue;
     }
     llvm::SmallPtrSet<const llvm::Value *, 16> seen;

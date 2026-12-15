@@ -204,6 +204,8 @@ NativeStackAddressAnalysis::NativeStackAddressAnalysis(
     framePointerName = "RBP";
   } else if (StackPointerName == "ESP") {
     framePointerName = "EBP";
+  } else if (StackPointerName == "sp") {
+    framePointerName = "x29";
   }
   if (!framePointerName.empty() && Function.getParent() != nullptr) {
     FramePointer =

@@ -709,6 +709,295 @@ bool expectPltGotElf(const char *tag,
   return ok;
 }
 
+struct SyntheticAArch64PltOptions {
+  bool EncodeStubs = true;
+  bool BtiPrefix = false;
+};
+
+struct SyntheticAArch64PltElf {
+  std::vector<uint8_t> Bytes;
+  std::vector<std::string> SymbolNames;
+  std::vector<uint64_t> StubAddresses;
+  std::vector<uint64_t> GotAddresses;
+  uint64_t RelativeSlot = 0;
+  uint64_t PltAddress = 0;
+  uint64_t PltSize = 0;
+};
+
+SyntheticAArch64PltElf
+buildSyntheticAArch64PltElf(const std::vector<std::string> &symbols,
+                            SyntheticAArch64PltOptions options = {}) {
+  SyntheticAArch64PltElf result;
+  result.SymbolNames = symbols;
+  const uint64_t pltSize = 32 + symbols.size() * 16;
+
+  std::vector<uint8_t> dynstr = {0};
+  std::vector<uint32_t> nameOffsets;
+  for (const std::string &name : symbols) {
+    nameOffsets.push_back(static_cast<uint32_t>(dynstr.size()));
+    dynstr.insert(dynstr.end(), name.begin(), name.end());
+    dynstr.push_back(0);
+  }
+
+  std::vector<uint8_t> shstr = {0};
+  auto addShName = [&shstr](const char *name) {
+    uint32_t offset = static_cast<uint32_t>(shstr.size());
+    shstr.insert(shstr.end(), name, name + std::strlen(name) + 1);
+    return offset;
+  };
+  const uint32_t shNameDynsym = addShName(".dynsym");
+  const uint32_t shNameDynstr = addShName(".dynstr");
+  const uint32_t shNameRelaDyn = addShName(".rela.dyn");
+  const uint32_t shNamePlt = addShName(".plt");
+  const uint32_t shNameGotPlt = addShName(".got.plt");
+  const uint32_t shNameDynamic = addShName(".dynamic");
+  const uint32_t shNameShstrtab = addShName(".shstrtab");
+
+  const uint16_t programHeaderCount = 2;
+  const size_t relaCount = symbols.size() + 1;
+  uint64_t cursor = 64 + programHeaderCount * 56;
+  auto nextOffset = [&cursor](uint64_t size, uint64_t alignment) {
+    cursor = alignUp8(cursor, alignment);
+    uint64_t offset = cursor;
+    cursor += size;
+    return offset;
+  };
+  const uint64_t dynstrOff = nextOffset(dynstr.size(), 1);
+  const uint64_t dynsymOff = nextOffset((symbols.size() + 1) * 24, 8);
+  const uint64_t relaOff = nextOffset(relaCount * 24, 8);
+  const uint64_t pltOff = nextOffset(pltSize, 8);
+  const uint64_t gotOff = nextOffset(relaCount * 8, 8);
+  const uint64_t dynamicOff = nextOffset(8 * 16, 8);
+  const uint64_t shstrOff = nextOffset(shstr.size(), 1);
+  const uint64_t shoff = alignUp8(cursor, 8);
+  const uint64_t totalSize = shoff + 8 * 64;
+
+  result.PltAddress = pltOff;
+  result.PltSize = pltSize;
+  for (size_t i = 0; i < symbols.size(); ++i) {
+    result.StubAddresses.push_back(pltOff + 32 + i * 16);
+    result.GotAddresses.push_back(gotOff + i * 8);
+  }
+  result.RelativeSlot = gotOff + symbols.size() * 8;
+
+  std::vector<uint8_t> &bytes = result.Bytes;
+  bytes.assign(static_cast<size_t>(totalSize), 0);
+  auto copyAt = [&bytes](uint64_t offset, const std::vector<uint8_t> &data) {
+    std::memcpy(bytes.data() + static_cast<size_t>(offset), data.data(),
+                data.size());
+  };
+  copyAt(dynstrOff, dynstr);
+  copyAt(shstrOff, shstr);
+
+  if (options.EncodeStubs) {
+    for (size_t i = 0; i < symbols.size(); ++i) {
+      const uint64_t stub = result.StubAddresses[i];
+      const uint64_t insnAddress = stub + (options.BtiPrefix ? 4 : 0);
+      if (options.BtiPrefix) {
+        putU32(bytes, stub, 0xd503245fu); // bti c
+      }
+      const uint64_t gotAddress = result.GotAddresses[i];
+      const uint64_t insnPage = insnAddress & ~uint64_t{0xfff};
+      const uint64_t gotPage = gotAddress & ~uint64_t{0xfff};
+      const int64_t pageDelta =
+          (static_cast<int64_t>(gotPage) - static_cast<int64_t>(insnPage)) >> 12;
+      const uint32_t immlo = static_cast<uint32_t>(pageDelta) & 0x3;
+      const uint32_t immhi =
+          (static_cast<uint32_t>(pageDelta) >> 2) & 0x7ffff;
+      putU32(bytes, insnAddress, 0x90000010u | (immlo << 29) | (immhi << 5));
+      const uint32_t uimm12 =
+          static_cast<uint32_t>((gotAddress - gotPage) / 8);
+      putU32(bytes, insnAddress + 4, 0xf9400211u | (uimm12 << 10));
+      putU32(bytes, stub + 12, 0xd61f0220u); // br x17
+    }
+  }
+
+  // .dynsym: entry 0 is null; entries 1..n are undefined GLOBAL FUNC.
+  for (size_t i = 0; i < symbols.size(); ++i) {
+    const size_t base = static_cast<size_t>(dynsymOff + (i + 1) * 24);
+    putU32(bytes, base, nameOffsets[i]);
+    bytes[base + 4] = 0x12; // STB_GLOBAL(1) << 4 | STT_FUNC(2)
+  }
+
+  // .rela.dyn: JUMP_SLOT relocations for each stub and one RELATIVE.
+  for (size_t i = 0; i < symbols.size(); ++i) {
+    const size_t base = static_cast<size_t>(relaOff + i * 24);
+    putU64(bytes, base, result.GotAddresses[i]);
+    putU64(bytes, base + 8, ((static_cast<uint64_t>(i + 1) << 32) | 0x402));
+    putU64(bytes, base + 16, 0);
+  }
+  {
+    const size_t base =
+        static_cast<size_t>(relaOff + symbols.size() * 24);
+    putU64(bytes, base, result.RelativeSlot);
+    putU64(bytes, base + 8, 0x403);
+    putU64(bytes, base + 16, 0);
+  }
+
+  const std::pair<int64_t, uint64_t> dynamicEntries[] = {
+      {5, dynstrOff},
+      {6, dynsymOff},
+      {10, dynstr.size()},
+      {11, 24},
+      {7, relaOff},
+      {8, static_cast<uint64_t>(relaCount * 24)},
+      {9, 24},
+      {0, 0},
+  };
+  for (size_t i = 0; i < sizeof(dynamicEntries) / sizeof(dynamicEntries[0]);
+       ++i) {
+    const size_t base = static_cast<size_t>(dynamicOff + i * 16);
+    putU64(bytes, base, static_cast<uint64_t>(dynamicEntries[i].first));
+    putU64(bytes, base + 8, dynamicEntries[i].second);
+  }
+
+  bytes[0] = 0x7f;
+  bytes[1] = 'E';
+  bytes[2] = 'L';
+  bytes[3] = 'F';
+  bytes[4] = 2;
+  bytes[5] = 1;
+  bytes[6] = 1;
+  putU16(bytes, 16, 3);   // ET_DYN
+  putU16(bytes, 18, 183); // EM_AARCH64
+  putU32(bytes, 20, 1);
+  putU64(bytes, 24, 0);
+  putU64(bytes, 32, 64);
+  putU64(bytes, 40, shoff);
+  putU32(bytes, 48, 0);
+  putU16(bytes, 52, 64);
+  putU16(bytes, 54, 56);
+  putU16(bytes, 56, programHeaderCount);
+  putU16(bytes, 58, 64);
+  putU16(bytes, 60, 8);
+  putU16(bytes, 62, 7);
+
+  putU32(bytes, 64, 1); // PT_LOAD
+  putU32(bytes, 68, 7); // PF_R | PF_W | PF_X
+  putU64(bytes, 72, 0);
+  putU64(bytes, 80, 0);
+  putU64(bytes, 88, 0);
+  putU64(bytes, 96, totalSize);
+  putU64(bytes, 104, totalSize);
+  putU64(bytes, 112, 0x1000);
+  putU32(bytes, 120, 2); // PT_DYNAMIC
+  putU32(bytes, 124, 6);
+  putU64(bytes, 128, dynamicOff);
+  putU64(bytes, 136, dynamicOff);
+  putU64(bytes, 144, dynamicOff);
+  putU64(bytes, 152, 8 * 16);
+  putU64(bytes, 160, 8 * 16);
+  putU64(bytes, 168, 8);
+
+  auto putShdr = [&bytes, shoff](size_t index, uint32_t name, uint32_t type,
+                                 uint64_t flags, uint64_t addr, uint64_t size,
+                                 uint32_t link, uint32_t info, uint64_t align,
+                                 uint64_t entsize) {
+    const size_t base = static_cast<size_t>(shoff + index * 64);
+    putU32(bytes, base, name);
+    putU32(bytes, base + 4, type);
+    putU64(bytes, base + 8, flags);
+    putU64(bytes, base + 16, addr);
+    putU64(bytes, base + 24, addr);
+    putU64(bytes, base + 32, size);
+    putU32(bytes, base + 40, link);
+    putU32(bytes, base + 44, info);
+    putU64(bytes, base + 48, align);
+    putU64(bytes, base + 56, entsize);
+  };
+  putShdr(1, shNameDynsym, 11, 0x2, dynsymOff, (symbols.size() + 1) * 24, 2, 1,
+          8, 24);
+  putShdr(2, shNameDynstr, 3, 0x2, dynstrOff, dynstr.size(), 0, 0, 1, 0);
+  putShdr(3, shNameRelaDyn, 4, 0x2, relaOff, relaCount * 24, 1, 0, 8, 24);
+  putShdr(4, shNamePlt, 1, 0x2 | 0x4, pltOff, pltSize, 0, 0, 4, 0);
+  putShdr(5, shNameGotPlt, 1, 0x2 | 0x1, gotOff, relaCount * 8, 0, 0, 8, 0);
+  putShdr(6, shNameDynamic, 6, 0x2 | 0x1, dynamicOff, 8 * 16, 2, 0, 8, 16);
+  putShdr(7, shNameShstrtab, 3, 0, 0, shstr.size(), 0, 0, 1, 0);
+  putU64(bytes, static_cast<size_t>(shoff + 7 * 64 + 24), shstrOff);
+  return result;
+}
+
+bool testAArch64PltStubForms() {
+  const std::vector<std::string> symbols = {"puts", "malloc"};
+  auto runCase = [&](const char *tag, SyntheticAArch64PltOptions options) {
+    SyntheticAArch64PltElf elf = buildSyntheticAArch64PltElf(symbols, options);
+    std::string fileName = std::string("notdec-native-linker-test-") + tag +
+                           "-aarch64.elf";
+    std::error_code ec;
+    std::filesystem::path path =
+        std::filesystem::temp_directory_path(ec) / fileName;
+    if (ec) {
+      std::cerr << "cannot locate temp directory for " << tag << '\n';
+      return false;
+    }
+    {
+      std::ofstream out(path, std::ios::binary | std::ios::trunc);
+      if (!out) {
+        std::cerr << "cannot write synthetic AArch64 ELF for " << tag << '\n';
+        return false;
+      }
+      out.write(reinterpret_cast<const char *>(elf.Bytes.data()),
+                static_cast<std::streamsize>(elf.Bytes.size()));
+      if (!out) {
+        std::cerr << "failed writing synthetic AArch64 ELF for " << tag
+                  << '\n';
+        return false;
+      }
+    }
+    auto binary = parseFixture(path.string());
+    std::filesystem::remove(path, ec);
+    if (!binary) {
+      return false;
+    }
+    NativeLinkedImage image = NativeLinkedImage::build(*binary);
+    bool ok = true;
+    auto labelled = [tag](const char *what) {
+      return std::string(tag) + ": " + what;
+    };
+    ok &= expectTrue(image.arch() == LIEF::ELF::ARCH::AARCH64,
+                     labelled("image arch is not AArch64").c_str());
+    ok &= expectTrue(image.pointerSize() == 8,
+                     labelled("AArch64 pointer size is not 8").c_str());
+    const NativeRelocatedSlot *relative =
+        image.relocationAt(elf.RelativeSlot);
+    ok &= expectTrue(relative != nullptr &&
+                         relative->Kind == NativeRelocationKind::Relative,
+                     labelled("AArch64 RELATIVE was not classified").c_str());
+    for (const uint64_t got : elf.GotAddresses) {
+      const NativeRelocatedSlot *slot = image.relocationAt(got);
+      ok &= expectTrue(slot != nullptr &&
+                           slot->Kind == NativeRelocationKind::JumpSlot,
+                       labelled("AArch64 JUMP_SLOT was not classified").c_str());
+    }
+    ok &= expectTrue(image.pltEntries().size() == symbols.size(),
+                     labelled("unexpected AArch64 PLT entry count").c_str());
+    for (size_t i = 0; i < symbols.size(); ++i) {
+      const NativeLinkedPltEntry *byStub =
+          image.pltEntryAtStub(elf.StubAddresses[i]);
+      ok &= expectTrue(byStub != nullptr,
+                       labelled("no AArch64 PLT entry at stub").c_str());
+      if (byStub != nullptr) {
+        ok &= expectTrue(byStub->SymbolName == symbols[i],
+                         labelled("AArch64 PLT symbol mismatch").c_str());
+        ok &= expectTrue(byStub->GotAddress == elf.GotAddresses[i],
+                         labelled("AArch64 PLT GOT mismatch").c_str());
+      }
+      const NativeLinkedPltEntry *byGot =
+          image.pltEntryAtGot(elf.GotAddresses[i]);
+      ok &= expectTrue(byGot != nullptr &&
+                           byGot->SymbolName == symbols[i],
+                       labelled("no AArch64 PLT entry at GOT").c_str());
+    }
+    return ok;
+  };
+
+  bool ok = true;
+  ok &= runCase("decoded-plain", {true, false});
+  ok &= runCase("decoded-bti", {true, true});
+  ok &= runCase("fallback-layout", {false, false});
+  return ok;
+}
+
 bool testLinkedImagePltGotStubForms() {
   bool ok = true;
   // Odd count of 8-byte non-CET stubs: 24-byte .plt.got (the O2/dir
@@ -1527,6 +1816,7 @@ int main(int argc, char **argv) {
   ok &= testLinkedImageX86_64(argv[0]);
   ok &= testLinkedImageI386(argv[0]);
   ok &= testLinkedImagePltGotStubForms();
+  ok &= testAArch64PltStubForms();
   ok &= testRelroExternalGOTLoadFolds();
   ok &= testMutableGOTSlotDoesNotFold();
   ok &= testRelroSlotGuardsDoNotFold();

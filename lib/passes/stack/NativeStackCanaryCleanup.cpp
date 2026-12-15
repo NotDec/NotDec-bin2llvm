@@ -458,7 +458,7 @@ std::optional<int64_t> offsetFromFramePointer(llvm::Value *value,
   auto *load = llvm::dyn_cast<llvm::LoadInst>(value);
   if (load != nullptr &&
       (loadReadsRegister(*load, "RBP") || loadReadsRegister(*load, "EBP") ||
-       loadReadsRegister(*load, "BP"))) {
+       loadReadsRegister(*load, "BP") || loadReadsRegister(*load, "x29"))) {
     return 0;
   }
 
@@ -505,6 +505,7 @@ bool isFramePointerRegister(const llvm::GlobalVariable &global,
   }
   llvm::StringRef name = registerName(global);
   return name == "RBP" || name == "EBP" || name == "BP" ||
+         name == "x29" ||
          (!stackPointerRegister.empty() && name == stackPointerRegister);
 }
 

@@ -739,8 +739,9 @@ void forwardConstantRegisterStores(
               global->getMetadata("notdec.register") == nullptr) {
             continue;
           }
-          // RSP 归栈帧分析，不参与这里的前递。
-          if (global->getName() == "RSP" || store->isVolatile() ||
+          // RSP/sp 归栈帧分析，不参与这里的前递。
+          if (global->getName() == "RSP" ||
+              global->getName() == "sp" || store->isVolatile() ||
               store->isAtomic()) {
             constants.erase(global);
             continue;
@@ -912,6 +913,30 @@ peepholeRegisterGlobal(llvm::Value *pointer) {
 // 只拆通用整数寄存器的段：标志位、段基址、x87 窗口和向量窗口各有自己的
 // 部分写模型（isAbiBoundaryZeroRegister / x87 窗口 / float lane），不能按
 // GPR 的"低位前缀写"规则拆。
+bool isAArch64VectorOrPredicateRegisterName(llvm::StringRef name) {
+  if (name.size() < 2 || name.size() > 3) {
+    return false;
+  }
+  char prefix = name[0];
+  bool isVector = prefix == 'z' || prefix == 'q' || prefix == 'd' ||
+                  prefix == 's' || prefix == 'h' || prefix == 'b' ||
+                  prefix == 'v';
+  bool isPredicate = prefix == 'p';
+  if (!isVector && !isPredicate) {
+    return false;
+  }
+  llvm::StringRef digits = name.drop_front(1);
+  if (digits.size() > 1 && digits[0] == '0') {
+    return false;
+  }
+  for (char ch : digits) {
+    if (ch < '0' || ch > '9') {
+      return false;
+    }
+  }
+  return true;
+}
+
 bool isSplittableRegisterGlobal(llvm::GlobalVariable *global) {
   if (global == nullptr || global->getMetadata("notdec.register") == nullptr) {
     return false;
@@ -922,11 +947,17 @@ bool isSplittableRegisterGlobal(llvm::GlobalVariable *global) {
   llvm::StringRef name = global->getName();
   static const char *const Excluded[] = {"AF",  "CF", "DF", "OF",
                                          "PF",  "SF", "ZF", "FS_OFFSET",
-                                         "GS_OFFSET"};
+                                         "GS_OFFSET", "NG", "ZR", "CY",
+                                         "OV", "shift_carry", "tmpCY",
+                                         "tmpOV", "tmpNG", "tmpZR",
+                                         "tpidr_el0", "tpidrro_el0"};
   for (const char *excluded : Excluded) {
     if (name == excluded) {
       return false;
     }
+  }
+  if (isAArch64VectorOrPredicateRegisterName(name)) {
+    return false;
   }
   return !name.starts_with("ST") && !name.starts_with("XMM") &&
          !name.starts_with("YMM") && !name.starts_with("ZMM") &&

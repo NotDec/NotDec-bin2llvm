@@ -111,6 +111,45 @@ std::string storageUnitName(const NativeAbiStorage &storage,
                             const RegisterUnitMap &units) {
   // ABI records may mention partial names such as XMM0_Qa while lifting keeps
   // only the largest overlapping register global such as ZMM0.
+  llvm::StringRef storageName(storage.Name);
+  auto hasUnitNamed = [&units](const std::string &candidate) {
+    for (const auto &[global, unit] : units) {
+      (void)global;
+      if (unit.Name == candidate) {
+        return true;
+      }
+    }
+    return false;
+  };
+  // AArch64 ABI names may refer to a narrower view of a lifted SVE/NEON
+  // register global: q/d/s/h/b/v<n> -> z<n> (when present) or q<n>, and
+  // w<n> -> x<n> (when present).
+  if (storageName.size() >= 2 && storageName.size() <= 3) {
+    char prefix = storageName[0];
+    llvm::StringRef digits = storageName.drop_front(1);
+    bool allDigits = !digits.empty() && digits.size() <= 2;
+    for (char ch : digits) {
+      allDigits &= ch >= '0' && ch <= '9';
+    }
+    if (allDigits) {
+      if (prefix == 'q' || prefix == 'd' || prefix == 's' || prefix == 'h' ||
+          prefix == 'b' || prefix == 'v') {
+        std::string zName = ("z" + digits).str();
+        if (hasUnitNamed(zName)) {
+          return zName;
+        }
+        std::string qName = ("q" + digits).str();
+        if (hasUnitNamed(qName)) {
+          return qName;
+        }
+      } else if (prefix == 'w') {
+        std::string xName = ("x" + digits).str();
+        if (hasUnitNamed(xName)) {
+          return xName;
+        }
+      }
+    }
+  }
   for (const auto &[global, unit] : units) {
     (void)global;
     if (unit.Name == storage.Name) {
@@ -150,7 +189,8 @@ std::string storageUnitName(const NativeAbiStorage &storage,
 }
 
 bool isSegmentBaseUnit(llvm::StringRef name) {
-  return name == "FS_OFFSET" || name == "GS_OFFSET";
+  return name == "FS_OFFSET" || name == "GS_OFFSET" ||
+         name == "tpidr_el0" || name == "tpidrro_el0";
 }
 
 bool isX87WindowShiftLoad(llvm::LoadInst &load,

@@ -285,6 +285,13 @@ std::optional<NativeAbiParamEntry> paramEntryFromElement(
   if (elem.Name != "pentry") {
     return std::nullopt;
   }
+  // Ghidra's AARCH64 cspec marks the indirect result register (x8) with
+  // storage="hiddenret".  It is not an ordinary input slot and must not
+  // consume the first integer argument slot.
+  const std::string storageKind = attr(elem, "storage");
+  if (storageKind == "hiddenret") {
+    return std::nullopt;
+  }
   for (const XmlElement &child : elem.Children) {
     std::optional<NativeAbiStorage> storage = storageFromElement(child);
     if (!storage) {
@@ -296,6 +303,9 @@ std::optional<NativeAbiParamEntry> paramEntryFromElement(
     entry.MaxSize = parseIntegerOr<uint32_t>(attr(elem, "maxsize"), 0);
     entry.Align = parseIntegerOr<uint32_t>(attr(elem, "align"), 0);
     entry.MetaType = attr(elem, "metatype");
+    if (entry.MetaType.empty() && storageKind == "float") {
+      entry.MetaType = "float";
+    }
     entry.Storage = std::move(*storage);
     return entry;
   }

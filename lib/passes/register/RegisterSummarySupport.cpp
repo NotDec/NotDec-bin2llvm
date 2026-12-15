@@ -952,10 +952,28 @@ void writeRegister(State &state, llvm::GlobalVariable *global,
 }
 
 bool isX64GprName(llvm::StringRef name) {
-  return name == "RAX" || name == "RBX" || name == "RCX" || name == "RDX" ||
-         name == "RSI" || name == "RDI" || name == "RBP" || name == "RSP" ||
-         name == "R8" || name == "R9" || name == "R10" || name == "R11" ||
-         name == "R12" || name == "R13" || name == "R14" || name == "R15";
+  if (name == "RAX" || name == "RBX" || name == "RCX" || name == "RDX" ||
+      name == "RSI" || name == "RDI" || name == "RBP" || name == "RSP" ||
+      name == "R8" || name == "R9" || name == "R10" || name == "R11" ||
+      name == "R12" || name == "R13" || name == "R14" || name == "R15") {
+    return true;
+  }
+  // AArch64 x0..x30: writing the 32-bit wN view zero-extends into xN.
+  if (name.size() >= 2 && name[0] == 'x') {
+    llvm::StringRef digits = name.drop_front(1);
+    if (digits.size() > 2 || (digits.size() > 1 && digits[0] == '0')) {
+      return false;
+    }
+    unsigned index = 0;
+    for (char ch : digits) {
+      if (ch < '0' || ch > '9') {
+        return false;
+      }
+      index = index * 10 + static_cast<unsigned>(ch - '0');
+    }
+    return index <= 30;
+  }
+  return false;
 }
 
 bool isX64Low32GprWrite(const NativeRegisterPartialWriteInfo &partial,

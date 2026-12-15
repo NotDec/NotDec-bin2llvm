@@ -29,6 +29,7 @@ std::string toString(NativeFunctionConfidence confidence);
 // files to agree with the ELF machine type.  Keep the filenames together so
 // SLEIGH decode and ABI metadata cannot silently choose different arches.
 struct NativeElfArchitectureSpec {
+  std::string ProcessorDir;
   std::string SlaFileName;
   std::string PspecFileName;
   std::string CspecFileName;

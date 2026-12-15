@@ -237,19 +237,22 @@ llvm::StringRef conditionalNoReturnSymbolName(llvm::StringRef name) {
   return name;
 }
 
-bool abiPassesFirstIntegerInRdi(const llvm::Module &module) {
+std::string abiFirstIntegerInputRegister(const llvm::Module &module) {
   std::optional<NativeAbiSpec> abi = readNativeAbiMetadata(module);
   if (!abi) {
-    return false;
+    return "";
   }
   for (const NativeAbiParamEntry &entry : abi->Inputs) {
     if (entry.Storage.Kind != NativeAbiStorageKind::Register ||
         entry.Storage.Name.empty() || entry.MetaType == "float") {
       continue;
     }
-    return entry.Storage.Name == "RDI";
+    if (entry.Storage.Name == "RDI" || entry.Storage.Name == "x0") {
+      return entry.Storage.Name;
+    }
+    return "";
   }
-  return false;
+  return "";
 }
 
 // glibc/gnulib 的 error(int status, ...) / error_at_line(int status, ...)：
@@ -279,7 +282,8 @@ enum class FirstIntArgNonZeroState {
 };
 
 FirstIntArgNonZeroState
-scanBlockForNonZeroFirstIntArg(const llvm::Instruction *startInst) {
+scanBlockForNonZeroFirstIntArg(const llvm::Instruction *startInst,
+                               llvm::StringRef registerName) {
   for (const llvm::Instruction *cursor = startInst; cursor != nullptr;
        cursor = cursor->getPrevNode()) {
     if (const auto *other = llvm::dyn_cast<llvm::CallBase>(cursor)) {
@@ -289,7 +293,7 @@ scanBlockForNonZeroFirstIntArg(const llvm::Instruction *startInst) {
       std::optional<NativeRegisterPartialWriteInfo> partial =
           parseNativeRegisterPartialWrite(*other);
       if (!partial || partial->Global == nullptr ||
-          partial->Global->getName() != "RDI") {
+          llvm::StringRef(partial->Global->getName()) != registerName) {
         continue;
       }
       if (partial->BitOffset >= 32) {
@@ -314,7 +318,8 @@ scanBlockForNonZeroFirstIntArg(const llvm::Instruction *startInst) {
     }
     const auto *global = llvm::dyn_cast<llvm::GlobalVariable>(
         store->getPointerOperand()->stripPointerCasts());
-    if (global == nullptr || global->getName() != "RDI") {
+    if (global == nullptr ||
+        llvm::StringRef(global->getName()) != registerName) {
       continue;
     }
     const auto *constant =
@@ -338,11 +343,15 @@ scanBlockForNonZeroFirstIntArg(const llvm::Instruction *startInst) {
 // 自身并判为 NotProven，避免把循环回边误当成安全路径。
 bool hasProvablyNonZeroFirstIntArg(const llvm::CallInst &call) {
   const llvm::Module *module = call.getModule();
-  if (module == nullptr || !abiPassesFirstIntegerInRdi(*module)) {
+  if (module == nullptr) {
+    return false;
+  }
+  std::string firstRegister = abiFirstIntegerInputRegister(*module);
+  if (firstRegister.empty()) {
     return false;
   }
   FirstIntArgNonZeroState local =
-      scanBlockForNonZeroFirstIntArg(call.getPrevNode());
+      scanBlockForNonZeroFirstIntArg(call.getPrevNode(), firstRegister);
   if (local == FirstIntArgNonZeroState::ProvenNonZero) {
     return true;
   }
@@ -369,7 +378,8 @@ bool hasProvablyNonZeroFirstIntArg(const llvm::CallInst &call) {
     if (visitedFullBlocks.size() > MaxVisitedBlocks) {
       return false;
     }
-    switch (scanBlockForNonZeroFirstIntArg(block->getTerminator())) {
+    switch (scanBlockForNonZeroFirstIntArg(block->getTerminator(),
+                                           firstRegister)) {
     case FirstIntArgNonZeroState::ProvenNonZero:
       sawProven = true;
       continue;
@@ -842,10 +852,28 @@ bool isX87StackRegisterName(llvm::StringRef name) {
 }
 
 bool isValueCarryingRegisterName(llvm::StringRef name) {
-  return name == "RAX" || name == "RBX" || name == "RCX" || name == "RDX" ||
-         name == "RSI" || name == "RDI" || name == "RBP" || name == "RSP" ||
-         name == "R8" || name == "R9" || name == "R10" || name == "R11" ||
-         name == "R12" || name == "R13" || name == "R14" || name == "R15";
+  if (name == "RAX" || name == "RBX" || name == "RCX" || name == "RDX" ||
+      name == "RSI" || name == "RDI" || name == "RBP" || name == "RSP" ||
+      name == "R8" || name == "R9" || name == "R10" || name == "R11" ||
+      name == "R12" || name == "R13" || name == "R14" || name == "R15" ||
+      name == "sp") {
+    return true;
+  }
+  if (name.size() >= 2 && name[0] == 'x') {
+    llvm::StringRef digits = name.drop_front(1);
+    if (digits.size() > 2 || (digits.size() > 1 && digits[0] == '0')) {
+      return false;
+    }
+    unsigned index = 0;
+    for (char ch : digits) {
+      if (ch < '0' || ch > '9') {
+        return false;
+      }
+      index = index * 10 + static_cast<unsigned>(ch - '0');
+    }
+    return index <= 30;
+  }
+  return false;
 }
 
 void pushUnique(std::vector<std::string> &items, const std::string &item) {

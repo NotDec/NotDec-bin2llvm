@@ -96,11 +96,14 @@ std::optional<NativeElfArchitectureSpec>
 nativeElfArchitectureSpec(const LIEF::ELF::Binary &binary) {
   switch (binary.header().machine_type()) {
   case LIEF::ELF::ARCH::X86_64:
-    return NativeElfArchitectureSpec{"x86-64.sla", "x86-64.pspec",
+    return NativeElfArchitectureSpec{"x86", "x86-64.sla", "x86-64.pspec",
                                      "x86-64-gcc.cspec"};
   case LIEF::ELF::ARCH::I386:
-    return NativeElfArchitectureSpec{"x86.sla", "x86.pspec",
+    return NativeElfArchitectureSpec{"x86", "x86.sla", "x86.pspec",
                                      "x86gcc.cspec"};
+  case LIEF::ELF::ARCH::AARCH64:
+    return NativeElfArchitectureSpec{"AARCH64", "AARCH64.sla",
+                                     "AARCH64.pspec", "AARCH64.cspec"};
   default:
     return std::nullopt;
   }
@@ -120,7 +123,8 @@ std::string nativeElfArchitectureName(const LIEF::ELF::Binary &binary) {
 
 std::string unsupportedNativeElfArchitectureMessage(
     const LIEF::ELF::Binary &binary, const std::string &component) {
-  return component + " currently supports x86-64 and i386 ELF only; got " +
+  return component +
+         " currently supports x86-64, i386, and aarch64 ELF only; got " +
          nativeElfArchitectureName(binary);
 }
 

@@ -26,17 +26,24 @@ inferPointerByteSizeFromRegisters(const std::vector<RegisterInfo> &registers) {
   bool hasRip = false;
   bool hasEsp = false;
   bool hasEip = false;
+  bool hasSp = false;
+  bool hasPc = false;
   for (const RegisterInfo &reg : registers) {
     hasRsp |= reg.Name == "RSP" && reg.Size == 8;
     hasRip |= reg.Name == "RIP" && reg.Size == 8;
     hasEsp |= reg.Name == "ESP" && reg.Size == 4;
     hasEip |= reg.Name == "EIP" && reg.Size == 4;
+    hasSp |= reg.Name == "sp" && reg.Size == 8;
+    hasPc |= reg.Name == "pc" && reg.Size == 8;
   }
   if (hasRsp && hasRip) {
     return 8;
   }
   if (hasEsp && hasEip) {
     return 4;
+  }
+  if (hasSp && hasPc) {
+    return 8;
   }
   return std::nullopt;
 }

@@ -192,7 +192,7 @@ bool PcodeLowerer::lower(const PcodeProgram &program, std::string &errorMessage)
 
 namespace {
 
-bool isX64GprUnitName(llvm::StringRef name) {
+bool is64BitZeroExtendingGprUnitName(llvm::StringRef name) {
   static const char *const Names[] = {"RAX", "RBX", "RCX", "RDX", "RSI",
                                       "RDI", "RBP", "RSP", "R8",  "R9",
                                       "R10", "R11", "R12", "R13", "R14",
@@ -201,6 +201,22 @@ bool isX64GprUnitName(llvm::StringRef name) {
     if (name == candidate) {
       return true;
     }
+  }
+  // AArch64 x0..x30 are 64-bit GPRs; writes to the 32-bit wN view zero-extend
+  // into xN just like x86-64 E* writes zero-extend into R*.
+  if (name.size() >= 2 && name[0] == 'x') {
+    llvm::StringRef digits = name.drop_front(1);
+    if (digits.size() > 2 || (digits.size() > 1 && digits[0] == '0')) {
+      return false;
+    }
+    unsigned index = 0;
+    for (char ch : digits) {
+      if (ch < '0' || ch > '9') {
+        return false;
+      }
+      index = index * 10 + static_cast<unsigned>(ch - '0');
+    }
+    return index <= 30;
   }
   return false;
 }
@@ -266,7 +282,8 @@ void PcodeLowerer::expandZeroExtensionRegisterWrites() {
         }
         llvm::GlobalVariable *global =
             registerGlobalForPointer(store->getPointerOperand());
-        if (global == nullptr || !isX64GprUnitName(global->getName())) {
+        if (global == nullptr ||
+            !is64BitZeroExtendingGprUnitName(global->getName())) {
           continue;
         }
         auto *globalType =
@@ -721,6 +738,41 @@ void PcodeLowerer::prepareX86CallReturnStackSuppression(const PcodeProgram &prog
     SuppressedPcodeOpIndices.clear();
     std::optional<X86CallStackSpec> spec = x86CallStackSpec(program);
     if (!spec) {
+      bool hasSp = false;
+      bool hasPc = false;
+      bool hasX30 = false;
+      bool hasX86 = false;
+      for (const RegisterInfo &reg : program.Registers) {
+        hasSp |= reg.Name == "sp" && reg.Size == 8;
+        hasPc |= reg.Name == "pc" && reg.Size == 8;
+        hasX30 |= reg.Name == "x30" && reg.Size == 8;
+        hasX86 |= (reg.Name == "RSP" && reg.Size == 8) ||
+                  (reg.Name == "RIP" && reg.Size == 8) ||
+                  (reg.Name == "ESP" && reg.Size == 4) ||
+                  (reg.Name == "EIP" && reg.Size == 4);
+      }
+      if (program.IsBigEndian || !hasSp || !hasPc || !hasX30 || hasX86) {
+        return;
+      }
+      for (size_t start = 0; start < program.Ops.size();) {
+        size_t end = start + 1;
+        while (end < program.Ops.size() &&
+               program.Ops[end].Address == program.Ops[start].Address) {
+          ++end;
+        }
+        bool hasCall = false;
+        bool hasReturn = false;
+        for (size_t index = start; index < end; ++index) {
+          PcodeOpcode opcode = program.Ops[index].Opcode;
+          hasCall |= opcode == PcodeOpcode::Call ||
+                     opcode == PcodeOpcode::CallInd;
+          hasReturn |= opcode == PcodeOpcode::Return;
+        }
+        if (hasCall || hasReturn) {
+          suppressAArch64LinkRegisterEffects(start, end, hasCall, hasReturn);
+        }
+        start = end;
+      }
       return;
     }
 
@@ -750,6 +802,62 @@ void PcodeLowerer::prepareX86CallReturnStackSuppression(const PcodeProgram &prog
       }
 
       start = end;
+    }
+  }
+
+void PcodeLowerer::suppressAArch64LinkRegisterEffects(size_t start, size_t end,
+                                                      bool hasCall,
+                                                      bool hasReturn) {
+    if (hasCall) {
+      for (size_t index = start; index < end; ++index) {
+        const PcodeOpView &op = (*CurrentProgramOps)[index];
+        if (op.Opcode != PcodeOpcode::Copy || !op.Output ||
+            op.Inputs.size() != 1 || op.InstructionSize == 0 ||
+            !isRegisterNamed(*op.Output, "x30", 8)) {
+          continue;
+        }
+        // Sleigh expands BL/BLR as "x30 = inst_start + 4; call ...".  The
+        // return-address write is the AArch64 equivalent of x86's implicit
+        // return-address push and would otherwise leave a dead @x30 write
+        // after every call.
+        if (isConstValue(op.Inputs[0], op.Address + op.InstructionSize, 8)) {
+          SuppressedPcodeOpIndices.insert(index);
+        }
+      }
+    }
+    if (hasReturn) {
+      size_t returnIndex = end;
+      for (size_t index = start; index < end; ++index) {
+        if ((*CurrentProgramOps)[index].Opcode == PcodeOpcode::Return) {
+          returnIndex = index;
+          break;
+        }
+      }
+      if (returnIndex == end) {
+        return;
+      }
+      const PcodeOpView &returnOp = (*CurrentProgramOps)[returnIndex];
+      std::optional<VarnodeView> returnTarget;
+      if (returnOp.Inputs.size() == 1) {
+        returnTarget = returnOp.Inputs[0];
+      }
+      for (size_t index = start; index < returnIndex; ++index) {
+        const PcodeOpView &op = (*CurrentProgramOps)[index];
+        if (op.Opcode != PcodeOpcode::Copy || !op.Output ||
+            op.Inputs.size() != 1 || !op.Inputs[0].IsRegister) {
+          continue;
+        }
+        // Sleigh expands RET as "pc = x30; return [pc]" (or "pc = Rn;
+        // return [pc]").  Return itself only emits a function return; the
+        // synthetic pc assignment must not turn x30 into a fake entry
+        // parameter or leave a dead @pc write.
+        bool writesPc = isRegisterNamed(*op.Output, "pc", 8);
+        bool writesReturnTarget =
+            returnTarget && sameVarnode(*op.Output, *returnTarget);
+        if (writesPc || writesReturnTarget) {
+          SuppressedPcodeOpIndices.insert(index);
+        }
+      }
     }
   }
 

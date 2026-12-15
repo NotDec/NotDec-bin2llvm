@@ -790,8 +790,9 @@ bool isStackLikePointer(const llvm::Value *ptr, unsigned depth = 0) {
     if (auto *gv = llvm::dyn_cast<llvm::GlobalVariable>(
             load->getPointerOperand()->stripPointerCasts())) {
       llvm::StringRef name = gv->getName();
-      return name == "RSP" || name == "ESP" || name == "SP" || name == "RBP" ||
-             name == "EBP";
+      return name == "RSP" || name == "ESP" || name == "SP" ||
+             name == "RBP" || name == "EBP" || name == "sp" ||
+             name == "x29";
     }
   }
   return false;

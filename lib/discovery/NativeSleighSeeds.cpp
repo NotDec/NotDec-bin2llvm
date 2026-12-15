@@ -243,7 +243,7 @@ private:
 
     std::filesystem::path specRoot =
         std::filesystem::path(NOTDEC_BIN2LLVM_DEFAULT_GHIDRA_SOURCE_DIR) /
-        "Ghidra/Processors/x86/data/languages";
+        "Ghidra/Processors" / archSpec->ProcessorDir / "data/languages";
     std::filesystem::path slaPath = specRoot / archSpec->SlaFileName;
     std::filesystem::path pspecPath = specRoot / archSpec->PspecFileName;
     if (!std::filesystem::exists(slaPath)) {

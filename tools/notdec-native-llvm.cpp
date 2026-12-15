@@ -387,9 +387,10 @@ std::optional<CliOptions> parseArgs(int argc, char **argv) {
   return options;
 }
 
-std::filesystem::path defaultX86SpecRoot() {
+std::filesystem::path
+defaultSpecRoot(const notdec::bin2llvm::NativeElfArchitectureSpec &archSpec) {
   return std::filesystem::path(NOTDEC_BIN2LLVM_DEFAULT_GHIDRA_SOURCE_DIR) /
-         "Ghidra/Processors/x86/data/languages";
+         "Ghidra/Processors" / archSpec.ProcessorDir / "data/languages";
 }
 
 std::filesystem::path resolveCspecPath(
@@ -398,7 +399,7 @@ std::filesystem::path resolveCspecPath(
   if (options.RootSlaDir) {
     return std::filesystem::path(*options.RootSlaDir) / archSpec.CspecFileName;
   }
-  return defaultX86SpecRoot() / archSpec.CspecFileName;
+  return defaultSpecRoot(archSpec) / archSpec.CspecFileName;
 }
 
 bool resolveSpecOptions(const LIEF::ELF::Binary &binary,
@@ -411,7 +412,7 @@ bool resolveSpecOptions(const LIEF::ELF::Binary &binary,
               << '\n';
     return false;
   }
-  std::filesystem::path specRoot = defaultX86SpecRoot();
+  std::filesystem::path specRoot = defaultSpecRoot(*archSpec);
   std::filesystem::path pspecPath = specRoot / archSpec->PspecFileName;
   if (!options.SlaFileName.empty()) {
     if (!options.PspecFileName && std::filesystem::exists(pspecPath)) {
@@ -906,7 +907,7 @@ bool ensureDefaultAbiMetadata(
   }
   return attachDefaultAbiMetadata(
       module, specOptions,
-      notdec::bin2llvm::NativeElfArchitectureSpec{"x86-64.sla",
+      notdec::bin2llvm::NativeElfArchitectureSpec{"x86", "x86-64.sla",
                                                   "x86-64.pspec",
                                                   "x86-64-gcc.cspec"});
 }

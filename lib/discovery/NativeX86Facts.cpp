@@ -8,7 +8,8 @@ public:
   int priority() const override { return 70; }
 
   void run(NativeProgramState &state, NativeAnalysisManager &) override {
-    if (state.pointerSize() != 4) {
+    if (state.pointerSize() != 4 ||
+        state.binary().header().machine_type() != LIEF::ELF::ARCH::I386) {
       return;
     }
     std::set<uint64_t> callTargets;
@@ -73,6 +74,10 @@ public:
   int priority() const override { return 70; }
 
   void run(NativeProgramState &state, NativeAnalysisManager &) override {
+    LIEF::ELF::ARCH arch = state.binary().header().machine_type();
+    if (arch != LIEF::ELF::ARCH::X86_64 && arch != LIEF::ELF::ARCH::I386) {
+      return;
+    }
     std::vector<NativeUnresolvedFlow> unresolvedFlows = state.unresolvedFlows();
     for (const NativeUnresolvedFlow &flow : unresolvedFlows) {
       if (flow.Kind != NativeUnresolvedFlowKind::IndirectBranch) {
