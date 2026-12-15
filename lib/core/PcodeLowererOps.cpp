@@ -87,6 +87,7 @@ void PcodeLowerer::syncRegisterCacheBlock() {
 
 void PcodeLowerer::clearCachedValues() {
   Values.clear();
+  ValuesByBlock.clear();
   UniqueRanges.clear();
 }
 
@@ -97,9 +98,21 @@ void PcodeLowerer::replaceCachedValue(llvm::Value *oldValue,
       pair.second = newValue;
     }
   }
+  for (auto &byBlock : ValuesByBlock) {
+    for (auto &pair : byBlock.second) {
+      if (pair.second == oldValue) {
+        pair.second = newValue;
+      }
+    }
+  }
   for (auto &entry : UniqueRanges) {
     if (entry.Value == oldValue) {
       entry.Value = newValue;
+    }
+  }
+  for (auto &pair : NonDominatingReadValues) {
+    if (pair.second == oldValue) {
+      pair.second = newValue;
     }
   }
 }
@@ -122,12 +135,23 @@ void PcodeLowerer::cacheValue(const VarnodeView &varnode,
         continue;
       }
       VarnodeView stale{"unique", it->Offset, it->Size};
-      Values.erase(varnodeKey(stale));
+      std::string staleKey = varnodeKey(stale);
+      Values.erase(staleKey);
+      if (llvm::BasicBlock *block = Builder.GetInsertBlock()) {
+        auto blockMap = ValuesByBlock.find(staleKey);
+        if (blockMap != ValuesByBlock.end()) {
+          blockMap->second.erase(block);
+        }
+      }
       it = UniqueRanges.erase(it);
     }
     UniqueRanges.push_back({varnode.Offset, varnode.Size, value});
   }
-  Values[varnodeKey(varnode)] = value;
+  const std::string key = varnodeKey(varnode);
+  Values[key] = value;
+  if (llvm::BasicBlock *block = Builder.GetInsertBlock()) {
+    ValuesByBlock[key][block] = value;
+  }
 }
 
 llvm::Value *PcodeLowerer::lookupCachedValue(const VarnodeView &varnode) {
@@ -470,13 +494,121 @@ void PcodeLowerer::write(const VarnodeView &varnode, llvm::Value *value) {
 
 llvm::Value *PcodeLowerer::visibleCachedValue(const VarnodeView &varnode,
                                   llvm::Value *value) {
+    const std::string key = varnodeKey(varnode);
+    llvm::BasicBlock *block = Builder.GetInsertBlock();
+    auto byBlockIt = ValuesByBlock.find(key);
+    if (byBlockIt != ValuesByBlock.end()) {
+      if (block != nullptr) {
+        if (auto defIt = byBlockIt->second.find(block);
+            defIt != byBlockIt->second.end()) {
+          return resize(defIt->second, varnode.Size);
+        }
+      }
+      if (byBlockIt->second.size() > 1 && block != nullptr) {
+        llvm::Type *type = intType(varnode.Size);
+        if (llvm::pred_empty(block)) {
+          return unknownValueAt(Builder, Module, type,
+                                valueName(varnode) + ".missing");
+        }
+        auto cacheKey = std::make_pair(key, block);
+        auto cached = NonDominatingReadValues.find(cacheKey);
+        if (cached != NonDominatingReadValues.end()) {
+          return cached->second;
+        }
+        llvm::DominatorTree domTree(Function);
+        std::map<llvm::BasicBlock *, llvm::Value *> fallbackMemo;
+        std::set<llvm::BasicBlock *> fallbackDone;
+        std::set<llvm::BasicBlock *> resolving;
+        auto resolveByPredecessors =
+            [&](auto &&self, llvm::BasicBlock *pred) -> llvm::Value * {
+          auto defIt = byBlockIt->second.find(pred);
+          if (defIt != byBlockIt->second.end()) {
+            return defIt->second;
+          }
+          if (auto done = fallbackDone.find(pred);
+              done != fallbackDone.end()) {
+            return fallbackMemo[pred];
+          }
+          if (llvm::pred_empty(pred) || !resolving.insert(pred).second) {
+            return nullptr;
+          }
+          llvm::Value *common = nullptr;
+          bool conflict = false;
+          for (llvm::BasicBlock *parent : llvm::predecessors(pred)) {
+            llvm::Value *value = self(self, parent);
+            if (value == nullptr) {
+              conflict = true;
+              break;
+            }
+            if (common == nullptr) {
+              common = value;
+            } else if (common != value) {
+              conflict = true;
+              break;
+            }
+          }
+          resolving.erase(pred);
+          fallbackDone.insert(pred);
+          fallbackMemo[pred] = conflict ? nullptr : common;
+          return fallbackMemo[pred];
+        };
+        std::vector<std::pair<llvm::BasicBlock *, llvm::Value *>> incoming;
+        incoming.reserve(llvm::pred_size(block));
+        llvm::Value *common = nullptr;
+        bool allSame = true;
+        for (llvm::BasicBlock *pred : llvm::predecessors(block)) {
+          llvm::Value *predValue = nullptr;
+          if (auto defIt = byBlockIt->second.find(pred);
+              defIt != byBlockIt->second.end()) {
+            predValue = defIt->second;
+          } else if (llvm::DomTreeNode *node = domTree.getNode(pred);
+                     node != nullptr) {
+            for (node = node->getIDom(); node != nullptr;
+                 node = node->getIDom()) {
+              auto defIt = byBlockIt->second.find(node->getBlock());
+              if (defIt != byBlockIt->second.end()) {
+                predValue = defIt->second;
+                break;
+              }
+            }
+          } else {
+            predValue = resolveByPredecessors(resolveByPredecessors, pred);
+          }
+          if (predValue != nullptr) {
+            predValue = resize(predValue, varnode.Size);
+          }
+          if (predValue == nullptr) {
+            predValue = unknownValueAtEnd(
+                *pred, type, valueName(varnode) + ".missing");
+          }
+          if (incoming.empty()) {
+            common = predValue;
+          } else if (predValue != common) {
+            allSame = false;
+          }
+          incoming.emplace_back(pred, predValue);
+        }
+        if (allSame && common != nullptr) {
+          NonDominatingReadValues.emplace(cacheKey, common);
+          return common;
+        }
+        llvm::IRBuilder<> phiBuilder(block, block->getFirstNonPHIIt());
+        llvm::PHINode *phi =
+            phiBuilder.CreatePHI(type, incoming.size(),
+                                 valueName(varnode) + ".join");
+        for (const auto &entry : incoming) {
+          phi->addIncoming(entry.second, entry.first);
+        }
+        NonDominatingReadValues.emplace(cacheKey, phi);
+        return phi;
+      }
+    }
     llvm::Value *resized = resize(value, varnode.Size);
     auto *instruction = llvm::dyn_cast<llvm::Instruction>(resized);
     if (instruction == nullptr || instruction->getFunction() != &Function) {
       return resized;
     }
 
-    llvm::BasicBlock *block = Builder.GetInsertBlock();
     if (block == nullptr) {
       return resized;
     }
@@ -490,8 +622,8 @@ llvm::Value *PcodeLowerer::visibleCachedValue(const VarnodeView &varnode,
                             valueName(varnode) + ".missing");
     }
 
-    auto key = std::make_pair(varnodeKey(varnode), block);
-    auto cached = NonDominatingReadValues.find(key);
+    auto singleKey = std::make_pair(key, block);
+    auto cached = NonDominatingReadValues.find(singleKey);
     if (cached != NonDominatingReadValues.end()) {
       return cached->second;
     }
@@ -513,7 +645,7 @@ llvm::Value *PcodeLowerer::visibleCachedValue(const VarnodeView &varnode,
       }
       phi->addIncoming(incoming, pred);
     }
-    NonDominatingReadValues.emplace(key, phi);
+    NonDominatingReadValues.emplace(singleKey, phi);
     return phi;
   }
 

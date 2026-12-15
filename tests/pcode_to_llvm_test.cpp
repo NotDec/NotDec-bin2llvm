@@ -4648,6 +4648,145 @@ bool testUniqueUncoveredReadFallsBackToUnknown() {
                 "module failed verifier after unique uncovered fallback");
 }
 
+bool checkAArch64CselUniqueJoin(bool constantSecondBranch) {
+  llvm::LLVMContext context;
+  notdec::bin2llvm::PcodeProgram program;
+  program.Registers.push_back({"register", 0x0, 8, "x0"});
+  program.Registers.push_back({"register", 0x8, 8, "x1"});
+  program.Registers.push_back({"register", 0x10, 8, "x2"});
+  program.Registers.push_back({"register", 0x18, 8, "x3"});
+  using notdec::bin2llvm::PcodeOpcode;
+
+  auto makeOp = [](PcodeOpcode opcode, const char *name,
+                   std::optional<notdec::bin2llvm::VarnodeView> output,
+                   std::vector<notdec::bin2llvm::VarnodeView> inputs) {
+    notdec::bin2llvm::PcodeOpView view;
+    view.Address = 0x1000;
+    view.InstructionSize = 4;
+    view.Opcode = opcode;
+    view.OpcodeName = name;
+    view.Output = std::move(output);
+    view.Inputs = std::move(inputs);
+    return view;
+  };
+
+  const auto tmp = uniqueVarnode(0x100, 8);
+  const auto cond = registerVarnode(0x18, 8, "x3");
+  const auto x0 = registerVarnode(0x0, 8, "x0");
+  const auto x1 = registerVarnode(0x8, 8, "x1");
+  const auto x2 = registerVarnode(0x10, 8, "x2");
+
+  // Block A: tmp = x1; CBRANCH +3 -> op4 (Block C), false -> op2 (Block B).
+  program.Ops.push_back(
+      makeOp(PcodeOpcode::Copy, "COPY", tmp, {x1}));
+  program.Ops.push_back(
+      makeOp(PcodeOpcode::CBranch, "CBRANCH", std::nullopt,
+             {constVarnode(3, 1), cond}));
+  // Block B: tmp = x2 (or constant 0); BRANCH +1 -> op4 (Block C).
+  if (constantSecondBranch) {
+    program.Ops.push_back(
+        makeOp(PcodeOpcode::Copy, "COPY", tmp, {constVarnode(0, 8)}));
+  } else {
+    program.Ops.push_back(
+        makeOp(PcodeOpcode::Copy, "COPY", tmp, {x2}));
+  }
+  program.Ops.push_back(makeOp(PcodeOpcode::Branch, "BRANCH", std::nullopt,
+                               {constVarnode(1, 1)}));
+  // Block C: x0 = tmp; return.
+  program.Ops.push_back(makeOp(PcodeOpcode::Copy, "COPY", x0, {tmp}));
+  program.Ops.push_back(makeOp(PcodeOpcode::Return, "RETURN", std::nullopt,
+                               {constVarnode(0, 8)}));
+
+  notdec::bin2llvm::PcodeLoweringConfig config;
+  config.EntryFunctionName =
+      constantSecondBranch ? "aarch64_csel_const_join"
+                           : "aarch64_csel_reg_join";
+  config.EntryAddress = 0x1000;
+  config.BlockRanges.emplace(0x1000, 0x1001);
+  config.BlockSuccessors.emplace(0x1000, std::vector<uint64_t>{});
+
+  std::string errorMessage;
+  std::unique_ptr<llvm::Module> module =
+      notdec::bin2llvm::buildPcodeModule(context, program, config,
+                                         errorMessage);
+  llvm::Function *function =
+      module ? module->getFunction(config.EntryFunctionName) : nullptr;
+  if (!expect(module != nullptr, errorMessage) ||
+      !expect(function != nullptr, "AArch64 csel join function is missing")) {
+    return false;
+  }
+
+  llvm::GlobalVariable *x1Global = module->getGlobalVariable("x1");
+  llvm::GlobalVariable *x2Global = module->getGlobalVariable("x2");
+  llvm::GlobalVariable *x0Global = module->getGlobalVariable("x0");
+  llvm::PHINode *joinPhi = nullptr;
+  bool phiHasX1 = false;
+  bool phiHasX2 = false;
+  bool phiHasZero = false;
+  bool storeUsesPhi = false;
+  for (llvm::BasicBlock &block : *function) {
+    for (llvm::Instruction &instruction : block.instructionsWithoutDebug()) {
+      if (auto *phi = llvm::dyn_cast<llvm::PHINode>(&instruction)) {
+        if (phi->getNumIncomingValues() == 2) {
+          joinPhi = phi;
+        }
+        continue;
+      }
+      auto *store = llvm::dyn_cast<llvm::StoreInst>(&instruction);
+      if (store != nullptr && x0Global != nullptr &&
+          store->getPointerOperand()->stripPointerCasts() == x0Global &&
+          llvm::isa<llvm::PHINode>(store->getValueOperand())) {
+        storeUsesPhi = true;
+      }
+    }
+  }
+  if (joinPhi != nullptr) {
+    for (llvm::Value *incoming : joinPhi->incoming_values()) {
+      if (auto *constant = llvm::dyn_cast<llvm::ConstantInt>(incoming)) {
+        phiHasZero |= constant->isZero();
+        continue;
+      }
+      auto *load = llvm::dyn_cast_or_null<llvm::LoadInst>(incoming);
+      if (load == nullptr) {
+        continue;
+      }
+      llvm::Value *pointer = load->getPointerOperand()->stripPointerCasts();
+      phiHasX1 |= pointer == x1Global;
+      phiHasX2 |= pointer == x2Global;
+    }
+  }
+
+  bool ok =
+      expect(joinPhi != nullptr,
+             "AArch64 csel unique definitions did not join with a PHI") &&
+      expect(!functionCallsUnknown(function),
+             "AArch64 csel unique join fell back to notdec.unknown") &&
+      expect(storeUsesPhi,
+             "AArch64 csel join value was not stored to x0");
+  if (constantSecondBranch) {
+    ok &= expect(phiHasX1,
+                 "constant csel branch lost the x1 incoming value") &&
+          expect(phiHasZero,
+                 "constant csel branch lost the i64 0 incoming value") &&
+          expect(!phiHasX2,
+                 "constant csel branch unexpectedly used x2");
+  } else {
+    ok &= expect(phiHasX1 && phiHasX2,
+                 "register csel branch did not merge x1 and x2");
+  }
+  ok &= expect(!llvm::verifyModule(*module, &llvm::errs()),
+               "module failed verifier after AArch64 csel unique join");
+  return ok;
+}
+
+bool testAArch64CselUniqueJoinProducesPhi() {
+  return checkAArch64CselUniqueJoin(false);
+}
+
+bool testAArch64CselConstantBranchUniqueJoinProducesPhi() {
+  return checkAArch64CselUniqueJoin(true);
+}
+
 bool testX87FcmovDeepSlotLowersToPeekSelectWithoutSplit() {
   llvm::LLVMContext context;
   notdec::bin2llvm::PcodeProgram program;
@@ -5682,6 +5821,8 @@ int main() {
   ok &= testUniqueSubSliceReadExtractsLowAndHighSlices();
   ok &= testUniqueOverlappingWriteInvalidatesStaleEntry();
   ok &= testUniqueUncoveredReadFallsBackToUnknown();
+  ok &= testAArch64CselUniqueJoinProducesPhi();
+  ok &= testAArch64CselConstantBranchUniqueJoinProducesPhi();
   ok &= testX87FcmovDeepSlotLowersToPeekSelectWithoutSplit();
   ok &= testX87FcmovWindowSlotAndSelfNoop();
   ok &= testX87MalformedFcmovIsConservativelySkipped();

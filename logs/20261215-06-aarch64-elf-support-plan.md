@@ -119,3 +119,61 @@
 - 9 组核心单测全部 PASS（含新增 AArch64 cspec/linker/interface/pcode/analysis_facts 单测）。
 - `x86_64 fortune` 回归：0 reads / 0 unknown / LLVM 22 verify OK。
 - ARM64 O1 `echo`（不带 `-p`/`-s` 自动定位 spec）：lift exit 0，LLVM 22 `llvm-as` + `opt -passes=verify` OK，47 个 PLT 桩全部正确识别跳过，`--register-read-audit`: `reads=2 (sp=1, x7=1)`，`unknowns=14`（全为 `unique_*.missing`）。
+
+---
+
+## 阶段 4：ARM64 coreutils O1 全量 106 样本基线扫描与问题分诊
+
+### 基线结果（`20261215-aarch64-all106-019301c`，commit `019301c`）
+- **106 / 106 OK**，`failed=0`，`timeout=0`，**LLVM 22 `verify_ok=106/106`（100%）**，`poison=0`，`post_call=0`，`placeholders=0`，总耗时 46.1 s（8 并发）。
+- `unknown=5,463`（100% 为 `no_reason`、`%unique_*.missing`）。
+- `audit_reads=4,395`（`entry=1,347`，`range_entry=3,048`，`unobserved=116`）；Top terminal sinks: `store=4,177`、`control=581`、`intrinsic=452`、`external=10`、`address=5`、`abi_return=4`。
+- 全部 106 个二进制均残留 `@__stack_chk_guard` / `@__stack_chk_fail` 栈保护样板代码。
+
+### 根因分诊
+
+#### 一、本轮简单修复（不涉及 `Arch2.md` 分析阶段增减，直接修复并合流 `main`）
+1. **Fix 1（高优先级语义 Bug + 消除 ~5,463 条 unknown）：`PcodeLowerer` 块级 `unique` 临时量追踪**
+   - **根因**：`lib/core/PcodeLowererOps.cpp`（107–137、471–518 行）中 `Values` 仅按 `varnodeKey` 存单一最新 `llvm::Value*`。AArch64 的 `csel`/`csinc`/`csinv`/`csneg`/`cset` 等指令在 Sleigh p-code 中含指令内条件跳转（`tmp = Rn; if (cond) goto <skip>; tmp = Rm; <skip>: Rd = tmp`），分支体内的 `tmp = Rm` 覆盖了前驱块里的 `tmp = Rn`，导致汇合块读 `tmp` 时在前驱边产出 `%unique_*.missing = call @notdec.unknown()`（且当 `Rm` 为常量 `0` 如 `xzr` 时，475 行直接短路返回 `0` 而静默丢弃 `Rn` 分支！）。
+   - **修复**：在 `PcodeLowerer` 中维护 `ValuesByBlock[key][BasicBlock*]`（与 `Values` 同步清空/更新），当 `unique` varnode 在多块有定义（`ValuesByBlock[key].size() > 1`）或最新定义不支配当前块时，在汇合块建 PHI，并对每个前驱沿 `DominatorTree` 向上查找最近的块内定义（支持 `Instruction` 与 `ConstantInt`），仅在无支配定义时退回 `unknownValueAtEnd`。
+2. **Fix 2（106/106 样本清理）：`NativeStackCanaryCleanup` 支持 AArch64 `@__stack_chk_guard`**
+   - **根因**：`lib/passes/stack/NativeStackCanaryCleanup.cpp`（51–54、672–719、2760–2780 行）仅识别 x86 TLS 段基址 canary（`FS_OFFSET+40` / `GS_OFFSET+20`），未识别 AArch64 glibc 的全局符号 `load i64, ptr @__stack_chk_guard`。
+   - **修复**：在 `findTlsCanaryAddress` 与 `collectTlsCanaryLoads` 中识别直接加载 `@__stack_chk_guard` 全局变量的 `LoadInst`（确保 `BaseLoad == nullptr` 时所有调用方安全处理），其余 `__stack_chk_fail` 比较与分支清理逻辑直接复用。
+
+#### 二、复杂 / 架构相关问题（探索归档到独立分支，目标结束后统一讨论）
+1. **AArch64 AAPCS64 变参序言恢复（占 4,395 残留读中 ~3,500+，如 `version_etc`、`dbg_printf`、`dd`/`date`/`touch`/`printf`/`seq`/`stty`）**：
+   - AAPCS64 `va_list` 为 32 字节结构体（`__stack`, `__gr_top`, `__vr_top`, `__gr_offs`, `__vr_offs`），序言连续保存 `xK..x7` + `q0..q7` 并常按值拷贝传递 `va_list`；现有 `NativeVarArgRewrite.cpp`（3,700 行）深度绑定 x86-64 SysV 24 字节 `va_list` 与 `AL` 浮点计数协议，需独立设计与实现。
+2. **AArch64 `fpcr`/`fpsr` 浮点控制/状态寄存器（48 读，11 样本，集中在 libgcc binary128 软浮点辅助函数 `__addtf3`/`__multf3` 等）**：
+   - 类似 x86 `MXCSR`，属于硬件浮点控制/状态寄存器，需讨论是否纳入系统/控制寄存器模型（而非函数参数）。
+3. **逃逸帧内 callee-saved 寄存器保存（`x27`/`x28` 18 读、`z8`/`z9` 41 读）与少数 `unobserved`（116 读，仅 2–4 个大函数）**：
+   - 需在 AAPCS64 变参恢复后重新评估残余占比。
+
+---
+
+## 阶段 5：T3 简单修复验收与全量 106 样本复测结果
+
+### T3 实施与二次审计
+- 改动文件（严格在白名单内，+391 / -8）：
+  - `lib/core/PcodeToLLVMInternal.h`、`lib/core/PcodeLowererOps.cpp`（块级 `ValuesByBlock` 追踪与多块定义 PHI 合并，支持常量分支与 lowering 期间非完整 CFG 前驱回退）
+  - `lib/passes/stack/NativeStackCanaryCleanup.cpp`（识别 AArch64 `@__stack_chk_guard` 全局 canary 加载）
+  - `tests/pcode_to_llvm_test.cpp`（新增 2 个 AArch64 `csel` 寄存器/常量分支单测）、`tests/native_register_stack_test.cpp`（新增 AArch64 `@__stack_chk_guard` + `@__stack_chk_fail` 清理单测）
+- 回归验证：`pcode_to_llvm_test` PASS、新增 AArch64 canary 单测 PASS、`x86_64 fortune` 回归 0 reads / 0 unknown / verify OK。
+- 真实 IR 抽检（ARM64 `echo` `FUN_2350`）：原 `%unique_1df00_8.missing = call i64 @notdec.unknown.i64()` 消失，化简为精确的 `select i1 %2, i64 %x1.arg, i64 %x0.arg`。
+
+### 全量 106 个 ARM64 coreutils O1 样本修复前后对比
+
+| 指标 | 初版支持 (`20261215-aarch64-all106-019301c`) | T3 修复后 (`20261215-aarch64-all106-t3`) |
+|---|---:|---:|
+| Cases OK | 106 / 106 | **106 / 106** |
+| Failed / Timeout | 0 / 0 | **0 / 0** |
+| LLVM 22 `verify_ok` | 106 / 106 (100%) | **106 / 106 (100%)** |
+| `notdec.unknown` 总数 | 5,463 | **0**（-100%） |
+| `poison` 指令数 | 0 | **0** |
+| `post_call` / `placeholders` 读 | 0 / 0 | **0 / 0** |
+| `audit_reads` | 4,395 | 4,836（修复 `csel` unknown 后恢复的真实数据流暴露） |
+| 含 `call @__stack_chk_fail` 样本数 | 106 / 106 | **82 / 106**（`echo` 等 24 个样本完全清零） |
+| 8 并发总墙钟 | 46.1 s | **31.2 s** |
+
+### 合流与复杂问题归档
+- 以上均为不增减 `Arch2.md` 分析阶段的通用实现与 bug 修复，已线性快进合流到 `main`。
+- 剩余复杂问题（AAPCS64 32 字节 `va_list` 变参序言恢复、`fpcr`/`fpsr` 浮点控制寄存器建模、多出口/复杂形式 AArch64 canary 检查、逃逸帧 callee-saved 保存）已归档到独立探索分支 `explore/aarch64-complex-issues` 待后续统一讨论。

@@ -1800,6 +1800,92 @@ bool testI386GsStackCanaryCheckIsRemoved() {
                   "module failed verifier after i386 GS canary removal");
 }
 
+bool testAArch64GlobalStackCanaryCheckIsRemoved() {
+  llvm::LLVMContext context;
+  llvm::Module module("summary-ssa-aarch64-global-stack-canary-remove",
+                      context);
+  attachTestAbi(module);
+  llvm::Type *i8Type = llvm::Type::getInt8Ty(context);
+  llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+  auto *guard = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "__stack_chk_guard");
+  auto *failType = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+  llvm::Function *failFunction = llvm::Function::Create(
+      failType, llvm::GlobalValue::ExternalLinkage, "__stack_chk_fail",
+      module);
+  llvm::Function *function = llvm::Function::Create(
+      failType, llvm::GlobalValue::ExternalLinkage,
+      "aarch64_global_stack_canary_epilogue", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::BasicBlock *success =
+      llvm::BasicBlock::Create(context, "success", function);
+  llvm::BasicBlock *failBlock =
+      llvm::BasicBlock::Create(context, "fail", function);
+
+  llvm::IRBuilder<> builder(entry);
+  auto *stack = builder.CreateAlloca(
+      llvm::ArrayType::get(i8Type, 64), nullptr, "notdec_stack.native");
+  llvm::Value *slot = builder.CreateInBoundsGEP(
+      i8Type, stack, llvm::ConstantInt::get(i64Type, 24),
+      "saved_canary_ptr");
+  llvm::LoadInst *prologueGuard =
+      builder.CreateLoad(i64Type, guard, "prologue_guard");
+  prologueGuard->setAlignment(llvm::Align(1));
+  llvm::StoreInst *prologueSave =
+      builder.CreateStore(prologueGuard, slot);
+  prologueSave->setAlignment(llvm::Align(1));
+  llvm::LoadInst *savedLoad =
+      builder.CreateLoad(i64Type, slot, "saved_canary");
+  savedLoad->setAlignment(llvm::Align(1));
+  llvm::LoadInst *checkGuard =
+      builder.CreateLoad(i64Type, guard, "check_guard");
+  checkGuard->setAlignment(llvm::Align(1));
+  llvm::Value *equal = builder.CreateICmpEQ(savedLoad, checkGuard,
+                                            "canary_equal");
+  builder.CreateCondBr(equal, success, failBlock);
+
+  builder.SetInsertPoint(success);
+  builder.CreateRetVoid();
+  builder.SetInsertPoint(failBlock);
+  builder.CreateCall(failFunction->getFunctionType(), failFunction, {});
+  builder.CreateUnreachable();
+
+  auto summary = notdec::bin2llvm::runNativeStackCanaryCleanup(module);
+  unsigned guardLoads = 0;
+  unsigned savedSlotAccesses = 0;
+  for (llvm::Instruction &inst : llvm::instructions(function)) {
+    if (auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst)) {
+      if (load->getPointerOperand()->stripPointerCasts() == guard) {
+        ++guardLoads;
+      }
+      if (load->getPointerOperand()->stripPointerCasts() == slot) {
+        ++savedSlotAccesses;
+      }
+    }
+    if (auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+      if (store->getPointerOperand()->stripPointerCasts() == slot) {
+        ++savedSlotAccesses;
+      }
+    }
+  }
+  return expect(summary.CanaryChecksRemoved == 1,
+                "AArch64 global canary check was not counted as removed") &&
+         expect(summary.FailBlocksRemoved == 1,
+                "AArch64 global canary fail block was not removed") &&
+         expect(!hasCallTo(*function, "__stack_chk_fail"),
+                "AArch64 global canary fail call was kept") &&
+         expect(guardLoads == 0,
+                "AArch64 __stack_chk_guard load was kept") &&
+         expect(savedSlotAccesses == 0,
+                "AArch64 saved canary slot access was kept") &&
+         expect(function->size() == 2,
+                "AArch64 global canary fail block survived") &&
+         verifyOk(module,
+                  "module failed verifier after AArch64 global canary removal");
+}
+
 bool testDeadStackCanaryFailThunkIsRemoved() {
   llvm::LLVMContext context;
   llvm::Module module("summary-ssa-stack-canary-fail-thunk-remove", context);
@@ -5914,6 +6000,7 @@ int main() {
   ok &= testStackCanaryXorRegisterStoreIsRemoved();
   ok &= testStackCanaryXorRegisterStoreKeptWhenRead();
   ok &= testI386GsStackCanaryCheckIsRemoved();
+  ok &= testAArch64GlobalStackCanaryCheckIsRemoved();
   ok &= testDeadStackCanaryFailThunkIsRemoved();
   ok &= testStackCanaryPrologueSaveIsRemoved();
   ok &= testStackCanaryZextConditionIsRemoved();

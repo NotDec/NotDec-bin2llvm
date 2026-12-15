@@ -669,7 +669,19 @@ llvm::LoadInst *savedCanaryLoadFromCompareOperand(llvm::Value *value) {
   return mask->getValue() == low32Mask ? load : nullptr;
 }
 
+bool isGlobalStackCanaryLoad(const llvm::LoadInst &load) {
+  if (load.isVolatile() || load.isAtomic()) {
+    return false;
+  }
+  auto *global = llvm::dyn_cast_or_null<llvm::GlobalVariable>(
+      load.getPointerOperand()->stripPointerCasts());
+  return global != nullptr && global->getName() == "__stack_chk_guard";
+}
+
 std::optional<TlsCanaryAddress> findTlsCanaryAddress(llvm::LoadInst &load) {
+  if (isGlobalStackCanaryLoad(load)) {
+    return TlsCanaryAddress{};
+  }
   if (load.isVolatile() || load.isAtomic()) {
     return std::nullopt;
   }
@@ -2772,10 +2784,17 @@ bool isTlsCanaryBaseLoad(const llvm::LoadInst &load) {
 void collectTlsCanaryLoads(llvm::Function &function,
                            llvm::SmallVectorImpl<llvm::LoadInst *> &loads) {
   llvm::SmallVector<llvm::LoadInst *, 4> baseLoads;
+  llvm::SmallPtrSet<llvm::LoadInst *, 8> seenLoads;
   for (llvm::BasicBlock &block : function) {
     for (llvm::Instruction &inst : block) {
       auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst);
-      if (load != nullptr && isTlsCanaryBaseLoad(*load)) {
+      if (load == nullptr) {
+        continue;
+      }
+      if (isGlobalStackCanaryLoad(*load) && seenLoads.insert(load).second) {
+        loads.push_back(load);
+      }
+      if (isTlsCanaryBaseLoad(*load)) {
         baseLoads.push_back(load);
       }
     }
@@ -2786,7 +2805,6 @@ void collectTlsCanaryLoads(llvm::Function &function,
 
   constexpr size_t MaxVisitedValues = 4096;
   llvm::SmallPtrSet<llvm::Value *, 32> visited;
-  llvm::SmallPtrSet<llvm::LoadInst *, 8> seenLoads;
   llvm::SmallVector<llvm::Value *, 32> worklist;
   for (llvm::LoadInst *baseLoad : baseLoads) {
     visited.insert(baseLoad);

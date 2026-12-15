@@ -632,6 +632,11 @@ private:
   llvm::IRBuilder<> &Builder;
   const PcodeLoweringConfig &Config;
   std::unordered_map<std::string, llvm::Value *> Values;
+  // 同一函数里指令内多基本块（如 AArch64 csel）对同一 unique 临时量在
+  // 不同块各有定义；按块记录定义，供 visibleCachedValue 在汇合块查最近
+  // 支配前驱的定义并构造 join PHI。
+  std::map<std::string, std::map<llvm::BasicBlock *, llvm::Value *>>
+      ValuesByBlock;
   // unique-space ranges cached in Values, so a later read of a sub-slice of a
   // cached unique temporary can be extracted from the whole value, and a
   // write overlapping a cached range invalidates the stale entry.
