@@ -1,9 +1,11 @@
 #include "notdec-bin2llvm/discovery/NativeAnalysis.h"
+#include "notdec-bin2llvm/core/PcodeToLLVM.h"
 #include "notdec-bin2llvm/elf/NativeRelocationMetadata.h"
 #include "notdec-bin2llvm/link/NativeAddressResolver.h"
 #include "notdec-bin2llvm/link/NativeLinkedImage.h"
 #include "notdec-bin2llvm/passes/function-pointer/NativeFunctionPointerPromotion.h"
 
+#include "llvm/ADT/APInt.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/Function.h"
@@ -39,6 +41,21 @@ bool expectTrue(bool condition, const char *label) {
   }
   std::cerr << label << '\n';
   return false;
+}
+
+bool constantIntMatchesLittleEndianBytes(const llvm::Value *value,
+                                         const std::vector<uint8_t> &bytes) {
+  const auto *constant = llvm::dyn_cast_or_null<llvm::ConstantInt>(value);
+  if (constant == nullptr ||
+      constant->getType()->getIntegerBitWidth() != bytes.size() * 8) {
+    return false;
+  }
+  llvm::APInt expected(static_cast<unsigned>(bytes.size() * 8), 0);
+  for (size_t index = 0; index < bytes.size(); ++index) {
+    expected |= llvm::APInt(expected.getBitWidth(), bytes[index])
+                << static_cast<unsigned>(index * 8);
+  }
+  return constant->getValue() == expected;
 }
 
 bool testResolverPieRules() {
@@ -1098,6 +1115,405 @@ bool testRelroGotExternalFunctionMetadataExport() {
   return ok;
 }
 
+bool testResolverReadOnlyConstantBytes() {
+  bool ok = true;
+  std::vector<uint8_t> bytes(0x20, 0);
+  putU32(bytes, 0x00, 0x12345678u);
+  putU64(bytes, 0x08, 0x1122334455667788ULL);
+  putU64(bytes, 0x10, 0x0123456789abcdefULL);
+  putU64(bytes, 0x18, 0xfedcba9876543210ULL);
+
+  NativeAddressResolver resolver;
+  resolver.addReadOnlyMemorySegment(0x4000, bytes);
+  ok &= expectTrue(!resolver.empty(),
+                   "resolver with read-only segment reports empty");
+
+  auto one = resolver.readReadOnlyConstantBytes(0x4000, 1);
+  ok &= expectTrue(one.has_value() && one->size() == 1 && (*one)[0] == 0x78,
+                   "1-byte read-only constant bytes mismatch");
+  auto two = resolver.readReadOnlyConstantBytes(0x4000, 2);
+  ok &= expectTrue(two.has_value() && two->size() == 2 && (*two)[0] == 0x78 &&
+                       (*two)[1] == 0x56,
+                   "2-byte read-only constant bytes mismatch");
+  auto four = resolver.readReadOnlyConstantBytes(0x4000, 4);
+  ok &= expectTrue(four.has_value() && four->size() == 4 &&
+                       (*four)[0] == 0x78 && (*four)[1] == 0x56 &&
+                       (*four)[2] == 0x34 && (*four)[3] == 0x12,
+                   "4-byte read-only constant bytes mismatch");
+  auto eight = resolver.readReadOnlyConstantBytes(0x4008, 8);
+  ok &= expectTrue(
+      eight.has_value() && eight->size() == 8 && (*eight)[0] == 0x88 &&
+          (*eight)[1] == 0x77 && (*eight)[5] == 0x33 && (*eight)[7] == 0x11,
+      "8-byte read-only constant bytes mismatch");
+  auto sixteen = resolver.readReadOnlyConstantBytes(0x4010, 16);
+  ok &= expectTrue(sixteen.has_value() && sixteen->size() == 16 &&
+                       (*sixteen)[0] == 0xef && (*sixteen)[7] == 0x01 &&
+                       (*sixteen)[8] == 0x10 && (*sixteen)[15] == 0xfe,
+                   "16-byte read-only constant bytes mismatch");
+
+  ok &= expectTrue(!resolver.readReadOnlyConstantBytes(0x4000, 3).has_value(),
+                   "unsupported 3-byte read-only load was folded");
+  ok &= expectTrue(
+      !resolver.readReadOnlyConstantBytes(0x4000, 32).has_value(),
+      "unsupported 32-byte read-only load was folded");
+  ok &= expectTrue(!resolver.readReadOnlyConstantBytes(0x7000, 8).has_value(),
+                   "unregistered writable address was folded");
+
+  // Adjacent segments are still separate containment units: crossing a
+  // segment boundary must not be folded.
+  resolver.addReadOnlyMemorySegment(0x4020, std::vector<uint8_t>(0x20, 0xaa));
+  ok &= expectTrue(!resolver.readReadOnlyConstantBytes(0x401c, 8).has_value(),
+                   "read crossing a read-only segment boundary was folded");
+  ok &= expectTrue(!resolver.readReadOnlyConstantBytes(0x403c, 8).has_value(),
+                   "out-of-bounds read-only read was folded");
+  ok &= expectTrue(!resolver.readReadOnlyConstantBytes(0x3ffc, 8).has_value(),
+                   "read starting before a read-only segment was folded");
+  ok &= expectTrue(resolver.readReadOnlyConstantBytes(0x4020, 4).has_value(),
+                   "second read-only segment start was not folded");
+
+  NativeAddressResolver relocated;
+  relocated.addReadOnlyMemorySegment(0x5000, std::vector<uint8_t>(0x20, 0x5a));
+  relocated.addRelocatedSlotRange(0x5008, 8);
+  ok &= expectTrue(!relocated.readReadOnlyConstantBytes(0x5008, 8).has_value(),
+                   "read at a relocated slot was folded");
+  ok &= expectTrue(!relocated.readReadOnlyConstantBytes(0x5000, 16).has_value(),
+                   "read spanning a relocated slot was folded");
+  ok &= expectTrue(relocated.readReadOnlyConstantBytes(0x5000, 8).has_value(),
+                   "read before a relocated slot was not folded");
+  ok &= expectTrue(relocated.readReadOnlyConstantBytes(0x5010, 8).has_value(),
+                   "read after a relocated slot was not folded");
+
+  NativeAddressResolver slots;
+  slots.setPointerByteSize(8);
+  slots.addReadOnlyMemorySegment(0x6000, std::vector<uint8_t>(0x40, 0x33));
+  slots.addGotExternalDataSlot(0x6008, "ext_data");
+  slots.addIndirectExternalFunctionSlot(0x6010, "ext_fn", true);
+  slots.addRelocatedInternalFunctionSlot(0x6018, "app_fn", true);
+  slots.addCopyExternalDataSlot(0x6020, "stdout");
+  ok &= expectTrue(!slots.readReadOnlyConstantBytes(0x6008, 8).has_value(),
+                   "GOT external data slot was folded");
+  ok &= expectTrue(!slots.readReadOnlyConstantBytes(0x6010, 8).has_value(),
+                   "GOT external function slot was folded");
+  ok &= expectTrue(!slots.readReadOnlyConstantBytes(0x6018, 8).has_value(),
+                   "RELRO relocated internal slot was folded");
+  ok &= expectTrue(!slots.readReadOnlyConstantBytes(0x6020, 8).has_value(),
+                   "copy external data slot was folded");
+  ok &= expectTrue(slots.readReadOnlyConstantBytes(0x6000, 8).has_value(),
+                   "non-slot read-only prefix was not folded");
+  return ok;
+}
+
+bool testReadOnlyResolutionFromSyntheticImage() {
+  bool ok = true;
+  SyntheticPltGotElf readonlyElf = buildSyntheticPltGotElf({{"strcmp", true}});
+  auto readonlyBinary = parseSyntheticElf("readonly-pt-load", readonlyElf);
+  ok &= expectTrue(readonlyBinary != nullptr,
+                   "failed to parse read-only synthetic ELF");
+  if (readonlyBinary) {
+    NativeProgramState state(*readonlyBinary);
+    NativeAddressResolver resolver = buildNativeAddressResolver(state, false);
+    auto magic = resolver.readReadOnlyConstantBytes(0, 4);
+    ok &= expectTrue(magic.has_value() && magic->size() == 4 &&
+                         (*magic)[0] == 0x7f && (*magic)[1] == 'E' &&
+                         (*magic)[2] == 'L' && (*magic)[3] == 'F',
+                     "read-only PT_LOAD bytes were not registered");
+    ok &= expectTrue(readonlyElf.GotAddresses.size() == 1,
+                     "synthetic read-only ELF missing GOT slot");
+    if (!readonlyElf.GotAddresses.empty()) {
+      ok &= expectTrue(
+          !resolver.readReadOnlyConstantBytes(readonlyElf.GotAddresses[0], 8)
+               .has_value(),
+          "relocated GOT slot inside read-only PT_LOAD was folded");
+    }
+  }
+
+  SyntheticPltGotOptions writableOptions;
+  writableOptions.WritableLoad = true;
+  SyntheticPltGotElf writableElf =
+      buildSyntheticPltGotElf({{"strcmp", true}}, writableOptions);
+  auto writableBinary = parseSyntheticElf("writable-pt-load", writableElf);
+  ok &= expectTrue(writableBinary != nullptr,
+                   "failed to parse writable synthetic ELF");
+  if (writableBinary) {
+    NativeProgramState state(*writableBinary);
+    NativeAddressResolver resolver = buildNativeAddressResolver(state, false);
+    ok &= expectTrue(!resolver.readReadOnlyConstantBytes(0, 4).has_value(),
+                     "writable PT_LOAD was registered as read-only constants");
+  }
+  return ok;
+}
+
+bool testReadOnlyStaticLoadsFoldInPcodeLowering() {
+  llvm::LLVMContext context;
+  PcodeProgram program;
+  program.Registers.push_back({"register", 0x20, 8, "RSP"});
+  program.Registers.push_back({"register", 0x288, 8, "RIP"});
+
+  std::vector<uint8_t> bytes(0x20, 0);
+  putU32(bytes, 0x00, 0x12345678u);
+  putU64(bytes, 0x08, 0x1122334455667788ULL);
+  putU64(bytes, 0x10, 0x0123456789abcdefULL);
+  putU64(bytes, 0x18, 0xfedcba9876543210ULL);
+
+  PcodeLoweringConfig config;
+  config.EntryFunctionName = "readonly_static_loads";
+  config.EntryAddress = 0x1000;
+  config.MemoryModel = PcodeMemoryModel::IntToPtr;
+  config.AddressResolver.setPointerByteSize(8);
+  config.AddressResolver.addReadOnlyMemorySegment(0x4000, bytes);
+
+  auto ram = [](uint64_t offset, uint32_t size) {
+    VarnodeView varnode;
+    varnode.Space = "ram";
+    varnode.Offset = offset;
+    varnode.Size = size;
+    return varnode;
+  };
+  auto unique = [](uint64_t offset, uint32_t size) {
+    VarnodeView varnode;
+    varnode.Space = "unique";
+    varnode.Offset = offset;
+    varnode.Size = size;
+    return varnode;
+  };
+  auto constant = [](uint64_t value, uint32_t size) {
+    VarnodeView varnode;
+    varnode.Space = "const";
+    varnode.Offset = value;
+    varnode.Size = size;
+    return varnode;
+  };
+  auto makeOp = [](PcodeOpcode opcode, const char *name,
+                   std::optional<VarnodeView> output,
+                   std::vector<VarnodeView> inputs) {
+    PcodeOpView op;
+    op.Address = 0x1000;
+    op.InstructionSize = 0x10;
+    op.Opcode = opcode;
+    op.OpcodeName = name;
+    op.Output = std::move(output);
+    op.Inputs = std::move(inputs);
+    return op;
+  };
+
+  // read(ram) direct static load of 4 bytes.
+  program.Ops.push_back(
+      makeOp(PcodeOpcode::Copy, "COPY", unique(0x700, 4), {ram(0x4000, 4)}));
+  program.Ops.push_back(
+      makeOp(PcodeOpcode::Copy, "COPY", ram(0x6000, 4), {unique(0x700, 4)}));
+  // lowerLoad static ConstantInt address loads of 8 and 16 bytes.
+  program.Ops.push_back(makeOp(PcodeOpcode::Load, "LOAD", unique(0x708, 8),
+                               {constant(0, 8), constant(0x4008, 8)}));
+  program.Ops.push_back(
+      makeOp(PcodeOpcode::Copy, "COPY", ram(0x6008, 8), {unique(0x708, 8)}));
+  program.Ops.push_back(makeOp(PcodeOpcode::Load, "LOAD", unique(0x718, 16),
+                               {constant(0, 8), constant(0x4010, 8)}));
+  program.Ops.push_back(
+      makeOp(PcodeOpcode::Copy, "COPY", ram(0x6010, 16), {unique(0x718, 16)}));
+
+  std::string errorMessage;
+  std::unique_ptr<llvm::Module> module =
+      buildPcodeModule(context, program, config, errorMessage);
+  llvm::Function *function =
+      module ? module->getFunction(config.EntryFunctionName) : nullptr;
+  bool ok = expectTrue(module != nullptr, errorMessage.c_str());
+  ok &= expectTrue(function != nullptr,
+                   "read-only constant lowering function missing");
+  if (!ok || function == nullptr) {
+    return false;
+  }
+
+  unsigned loadInstructions = 0;
+  for (llvm::Instruction &inst : llvm::instructions(*function)) {
+    if (llvm::isa<llvm::LoadInst>(&inst)) {
+      ++loadInstructions;
+    }
+  }
+  auto storedValue = [function](uint64_t address) -> llvm::Value * {
+    for (llvm::Instruction &inst : llvm::instructions(*function)) {
+      auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst);
+      if (store == nullptr) {
+        continue;
+      }
+      auto *target =
+          llvm::dyn_cast<llvm::ConstantExpr>(store->getPointerOperand());
+      if (target == nullptr ||
+          target->getOpcode() != llvm::Instruction::IntToPtr) {
+        continue;
+      }
+      auto *constant =
+          llvm::dyn_cast<llvm::ConstantInt>(target->getOperand(0));
+      if (constant != nullptr && constant->getZExtValue() == address) {
+        return store->getValueOperand();
+      }
+    }
+    return nullptr;
+  };
+
+  std::vector<uint8_t> expected4(bytes.begin(), bytes.begin() + 4);
+  std::vector<uint8_t> expected8(bytes.begin() + 8, bytes.begin() + 16);
+  std::vector<uint8_t> expected16(bytes.begin() + 16, bytes.begin() + 32);
+  ok &= expectTrue(loadInstructions == 0,
+                   "read-only static constants emitted raw load instructions");
+  ok &= expectTrue(
+      constantIntMatchesLittleEndianBytes(storedValue(0x6000), expected4),
+      "4-byte read-only load did not fold to little-endian ConstantInt");
+  ok &= expectTrue(
+      constantIntMatchesLittleEndianBytes(storedValue(0x6008), expected8),
+      "8-byte read-only load did not fold to little-endian ConstantInt");
+  ok &= expectTrue(
+      constantIntMatchesLittleEndianBytes(storedValue(0x6010), expected16),
+      "16-byte read-only load did not fold to little-endian ConstantInt");
+  if (!ok) {
+    module->print(llvm::errs(), nullptr);
+  }
+  ok &= expectTrue(!llvm::verifyModule(*module, &llvm::errs()),
+                   "module failed verifier after read-only folding test");
+  return ok;
+}
+
+bool testReadOnlyStaticLoadsDoNotFoldUnsafeAddresses() {
+  bool ok = true;
+  auto checkUnfolded = [&ok](const NativeAddressResolver &resolver,
+                             uint64_t va, uint32_t size, const char *label) {
+    llvm::LLVMContext context;
+    PcodeProgram program;
+    program.Registers.push_back({"register", 0x20, 8, "RSP"});
+    program.Registers.push_back({"register", 0x288, 8, "RIP"});
+    auto ram = [](uint64_t offset, uint32_t size) {
+      VarnodeView varnode;
+      varnode.Space = "ram";
+      varnode.Offset = offset;
+      varnode.Size = size;
+      return varnode;
+    };
+    auto unique = [](uint64_t offset, uint32_t size) {
+      VarnodeView varnode;
+      varnode.Space = "unique";
+      varnode.Offset = offset;
+      varnode.Size = size;
+      return varnode;
+    };
+    auto constant = [](uint64_t value, uint32_t size) {
+      VarnodeView varnode;
+      varnode.Space = "const";
+      varnode.Offset = value;
+      varnode.Size = size;
+      return varnode;
+    };
+    auto makeOp = [](PcodeOpcode opcode, const char *name,
+                     std::optional<VarnodeView> output,
+                     std::vector<VarnodeView> inputs) {
+      PcodeOpView op;
+      op.Address = 0x1000;
+      op.InstructionSize = 0x10;
+      op.Opcode = opcode;
+      op.OpcodeName = name;
+      op.Output = std::move(output);
+      op.Inputs = std::move(inputs);
+      return op;
+    };
+
+    // Direct ram read path.
+    program.Ops.push_back(makeOp(PcodeOpcode::Copy, "COPY", ram(0x6000, size),
+                                 {ram(va, size)}));
+    // lowerLoad static ConstantInt address path.
+    program.Ops.push_back(makeOp(PcodeOpcode::Load, "LOAD",
+                                 unique(0x700, size),
+                                 {constant(0, 8), constant(va, 8)}));
+    program.Ops.push_back(makeOp(PcodeOpcode::Copy, "COPY", ram(0x6010, size),
+                                 {unique(0x700, size)}));
+
+    PcodeLoweringConfig config;
+    config.EntryFunctionName = "readonly_unsafe_reads";
+    config.EntryAddress = 0x1000;
+    config.MemoryModel = PcodeMemoryModel::IntToPtr;
+    config.AddressResolver = resolver;
+    std::string errorMessage;
+    std::unique_ptr<llvm::Module> module =
+        buildPcodeModule(context, program, config, errorMessage);
+    llvm::Function *function =
+        module ? module->getFunction(config.EntryFunctionName) : nullptr;
+    bool localOk = expectTrue(module != nullptr, errorMessage.c_str()) &&
+                   expectTrue(function != nullptr,
+                              "unsafe read lowering function missing");
+    if (!localOk || function == nullptr) {
+      return false;
+    }
+
+    unsigned loadInstructions = 0;
+    llvm::Value *directStoreValue = nullptr;
+    llvm::Value *loadStoreValue = nullptr;
+    for (llvm::Instruction &inst : llvm::instructions(*function)) {
+      if (llvm::isa<llvm::LoadInst>(&inst)) {
+        ++loadInstructions;
+      }
+      auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst);
+      if (store == nullptr) {
+        continue;
+      }
+      auto *target =
+          llvm::dyn_cast<llvm::ConstantExpr>(store->getPointerOperand());
+      if (target == nullptr ||
+          target->getOpcode() != llvm::Instruction::IntToPtr) {
+        continue;
+      }
+      auto *address =
+          llvm::dyn_cast<llvm::ConstantInt>(target->getOperand(0));
+      if (address == nullptr) {
+        continue;
+      }
+      if (address->getZExtValue() == 0x6000) {
+        directStoreValue = store->getValueOperand();
+      } else if (address->getZExtValue() == 0x6010) {
+        loadStoreValue = store->getValueOperand();
+      }
+    }
+    localOk &= expectTrue(
+        loadInstructions >= 2,
+        (std::string(label) + ": expected raw load instructions").c_str());
+    localOk &= expectTrue(
+        directStoreValue != nullptr &&
+            llvm::isa<llvm::LoadInst>(directStoreValue),
+        (std::string(label) + ": ram read was folded").c_str());
+    localOk &= expectTrue(
+        loadStoreValue != nullptr &&
+            llvm::isa<llvm::LoadInst>(loadStoreValue),
+        (std::string(label) + ": LOAD static read was folded").c_str());
+    return localOk;
+  };
+
+  NativeAddressResolver readonlyResolver;
+  readonlyResolver.setPointerByteSize(8);
+  readonlyResolver.addReadOnlyMemorySegment(0x4000,
+                                            std::vector<uint8_t>(0x20, 0x5a));
+  // Negative 1: an unregistered writable-segment address never folds.
+  ok &= checkUnfolded(readonlyResolver, 0x7000, 8,
+                      "unregistered writable segment");
+
+  // Negative 2: a relocated slot inside a read-only segment never folds.
+  NativeAddressResolver relocationResolver;
+  relocationResolver.setPointerByteSize(8);
+  relocationResolver.addReadOnlyMemorySegment(0x5000,
+                                              std::vector<uint8_t>(0x20, 0xa5));
+  relocationResolver.addRelocatedSlotRange(0x5008, 8);
+  relocationResolver.addIndirectExternalFunctionSlot(0x5008, "strcmp", true);
+  ok &= checkUnfolded(relocationResolver, 0x5008, 8, "RELRO GOT slot");
+  ok &= checkUnfolded(relocationResolver, 0x5000, 16,
+                      "read spanning relocation slot");
+
+  // Negative 3: cross-segment and out-of-bounds accesses never fold.
+  NativeAddressResolver boundaryResolver;
+  boundaryResolver.setPointerByteSize(8);
+  boundaryResolver.addReadOnlyMemorySegment(0x4000,
+                                            std::vector<uint8_t>(0x20, 0x11));
+  boundaryResolver.addReadOnlyMemorySegment(0x4020,
+                                            std::vector<uint8_t>(0x20, 0x22));
+  ok &= checkUnfolded(boundaryResolver, 0x401c, 8, "cross-segment read");
+  ok &= checkUnfolded(boundaryResolver, 0x403c, 8, "out-of-bounds read");
+  return ok;
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -1115,5 +1531,9 @@ int main(int argc, char **argv) {
   ok &= testMutableGOTSlotDoesNotFold();
   ok &= testRelroSlotGuardsDoNotFold();
   ok &= testRelroGotExternalFunctionMetadataExport();
+  ok &= testResolverReadOnlyConstantBytes();
+  ok &= testReadOnlyResolutionFromSyntheticImage();
+  ok &= testReadOnlyStaticLoadsFoldInPcodeLowering();
+  ok &= testReadOnlyStaticLoadsDoNotFoldUnsafeAddresses();
   return ok ? EXIT_SUCCESS : EXIT_FAILURE;
 }

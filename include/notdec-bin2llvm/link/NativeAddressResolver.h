@@ -2,8 +2,10 @@
 
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <set>
 #include <string>
+#include <vector>
 
 namespace notdec::bin2llvm {
 
@@ -99,6 +101,13 @@ public:
                                         bool isRelroImmutable);
   void addCopyExternalDataSlot(uint64_t slotVA, std::string llvmName);
   void addGotExternalDataSlot(uint64_t slotVA, std::string llvmName);
+  // Read-only PT_LOAD bytes (e.g. .rodata) that may be folded at read sites.
+  // Bytes are only foldable when the full access fits in one segment and does
+  // not overlap any relocation/slot range below.
+  void addReadOnlyMemorySegment(uint64_t startVA, std::vector<uint8_t> bytes);
+  // Mark [startVA, startVA + size) as a relocated/volatile slot that must never
+  // be folded into its file-initialized bytes.
+  void addRelocatedSlotRange(uint64_t startVA, uint64_t size);
   void addTextRelocationAddress(uint64_t va);
   void markRuntimeGlueAddress(uint64_t va);
 
@@ -111,6 +120,11 @@ public:
                                    ConstantAddressOrigin origin) const;
   ResolvedMemorySlot resolveStaticMemory(uint64_t slotVA, uint32_t size,
                                          bool isWrite) const;
+  // Return the exact little-endian memory bytes for a static scalar access
+  // (size in {1, 2, 4, 8, 16}) fully contained in a registered read-only
+  // segment and not overlapping any known relocated/external/GOT/PLT slot.
+  std::optional<std::vector<uint8_t>>
+  readReadOnlyConstantBytes(uint64_t va, uint32_t size) const;
 
   bool isRuntimeGlueAddress(uint64_t va) const;
   bool isPcThunk(uint64_t va) const;
@@ -158,6 +172,9 @@ private:
   std::map<uint64_t, std::string> GotExternalDataSlots_;
   std::set<uint64_t> TextRelocationAddresses_;
   std::set<uint64_t> RuntimeGlueAddresses_;
+  std::map<uint64_t, std::vector<uint8_t>> ReadOnlyMemorySegments_;
+  // Sorted, merged half-open excluded address ranges: start -> end.
+  std::map<uint64_t, uint64_t> RelocatedSlotRanges_;
 };
 
 } // namespace notdec::bin2llvm

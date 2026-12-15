@@ -494,6 +494,34 @@ buildNativeAddressResolver(const NativeProgramState &state,
   resolver.setHasTextRelocations(image.hasTextRelocations());
   resolver.setPointerByteSize(image.pointerSize());
 
+  // Immutable PT_LOAD bytes (notably .rodata) are foldable constants, except
+  // for relocated slots whose file bytes are only link-time placeholders
+  // (e.g. .got / .data.rel.ro slots). Register those exclusions separately
+  // from the byte ranges so a partial overwrite or span read stays sound.
+  for (const NativeLinkedMemoryRange &segment : image.memoryRanges()) {
+    if (segment.Writable || segment.Size == 0) {
+      continue;
+    }
+    resolver.addReadOnlyMemorySegment(segment.Start, segment.Bytes);
+  }
+  for (const NativeRelocatedSlot &slot : image.relocations()) {
+    resolver.addRelocatedSlotRange(
+        slot.SlotAddress,
+        std::max<uint64_t>(image.pointerSize(), slot.Width));
+  }
+  for (const auto &[slotAddress, computedValue] : image.relocatedPointers()) {
+    (void)computedValue;
+    resolver.addRelocatedSlotRange(slotAddress, image.pointerSize());
+  }
+  for (const NativeLinkedPltEntry &entry : image.pltEntries()) {
+    if (entry.GotAddress != 0) {
+      resolver.addRelocatedSlotRange(entry.GotAddress, image.pointerSize());
+    }
+  }
+  if (std::optional<uint64_t> plt0GotSlot = image.plt0GotSlot()) {
+    resolver.addRelocatedSlotRange(*plt0GotSlot, image.pointerSize());
+  }
+
   std::set<std::string> usedNames;
   auto uniqueName = [&usedNames](const std::string &baseName) {
     return uniqueNativeLlvmName(baseName, usedNames);

@@ -2,6 +2,24 @@
 
 namespace notdec::bin2llvm {
 
+namespace {
+
+llvm::ConstantInt *constantIntFromBytes(llvm::Type *type,
+                                        const std::vector<uint8_t> &bytes,
+                                        bool bigEndian) {
+  const unsigned bitWidth = static_cast<unsigned>(bytes.size()) * 8;
+  llvm::APInt value(bitWidth, 0);
+  for (size_t index = 0; index < bytes.size(); ++index) {
+    const unsigned shift = static_cast<unsigned>(
+        (bigEndian ? bytes.size() - 1 - index : index) * 8);
+    value |= llvm::APInt(bitWidth, static_cast<uint64_t>(bytes[index]))
+             << shift;
+  }
+  return llvm::cast<llvm::ConstantInt>(llvm::ConstantInt::get(type, value));
+}
+
+} // namespace
+
 llvm::Type *PcodeLowerer::intType(uint32_t byteSize) {
     return llvm::IntegerType::get(Context, bitWidth(byteSize));
   }
@@ -285,6 +303,13 @@ llvm::Value *PcodeLowerer::read(const VarnodeView &varnode) {
                 externalDataGlobal(slot.Name, type)) {
           return Builder.CreatePtrToInt(global, type);
         }
+      }
+      if (auto bytes =
+              Config.AddressResolver.readReadOnlyConstantBytes(
+                  varnode.Offset, varnode.Size)) {
+        return constantIntFromBytes(
+            type, *bytes, CurrentProgram != nullptr &&
+                              CurrentProgram->IsBigEndian);
       }
       auto *address =
           llvm::ConstantInt::get(intType(pointerByteSize()), varnode.Offset);
@@ -1085,8 +1110,41 @@ bool PcodeLowerer::lowerLoad(const PcodeOpView &op, std::string &errorMessage) {
     }
 
     llvm::Value *address = resize(read(op.Inputs[1]), pointerByteSize());
+    llvm::Type *loadType = intType(op.Output->Size);
+    if (auto *addressConstant = llvm::dyn_cast<llvm::ConstantInt>(address);
+        addressConstant != nullptr && addressConstant->getBitWidth() <= 64) {
+      const uint64_t va = addressConstant->getZExtValue();
+      ResolvedMemorySlot slot = Config.AddressResolver.resolveStaticMemory(
+          va, op.Output->Size, /*isWrite=*/false);
+      if (slot.SlotKind == ResolvedMemorySlot::Kind::CopyExternalData) {
+        if (llvm::GlobalVariable *global =
+                externalDataGlobal(slot.Name, loadType)) {
+          auto *load = Builder.CreateLoad(loadType, global,
+                                          valueName(*op.Output) + "_in");
+          load->setAlignment(llvm::Align(1));
+          write(*op.Output, load);
+          return true;
+        }
+      } else if (slot.SlotKind ==
+                     ResolvedMemorySlot::Kind::GotExternalData &&
+                 op.Output->Size == pointerByteSize()) {
+        if (llvm::GlobalVariable *global =
+                externalDataGlobal(slot.Name, loadType)) {
+          write(*op.Output, Builder.CreatePtrToInt(global, loadType));
+          return true;
+        }
+      }
+      if (auto bytes = Config.AddressResolver.readReadOnlyConstantBytes(
+              va, op.Output->Size)) {
+        write(*op.Output,
+              constantIntFromBytes(
+                  loadType, *bytes,
+                  CurrentProgram != nullptr && CurrentProgram->IsBigEndian));
+        return true;
+      }
+    }
     auto *load =
-        Builder.CreateLoad(intType(op.Output->Size), memoryPointer(address),
+        Builder.CreateLoad(loadType, memoryPointer(address),
                            valueName(*op.Output));
     load->setAlignment(llvm::Align(1));
     write(*op.Output, load);
