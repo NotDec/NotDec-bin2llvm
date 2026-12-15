@@ -5220,6 +5220,423 @@ private:
     return false;
   }
 
+  bool valueResolvesToExactPad(llvm::Value *value,
+                               const NativeStackAddress &pad) {
+    if (value == nullptr) {
+      return false;
+    }
+    std::optional<NativeStackAddress> address;
+    if (value->getType()->isPointerTy()) {
+      address = Addresses.addressForPointer(value);
+    }
+    if (!address) {
+      address = Addresses.addressForIntegerValue(value);
+    }
+    return address && *address == pad;
+  }
+
+  static uint8_t padByteMask(const NativeStackAddress &address, uint64_t size,
+                             int64_t padOff) {
+    if (size == 0) {
+      return 0;
+    }
+    __int128 low = static_cast<__int128>(address.Offset);
+    __int128 high = low + static_cast<__int128>(size);
+    __int128 padLow = static_cast<__int128>(padOff);
+    __int128 padHigh = padLow + 8;
+    if (low >= padHigh || high <= padLow) {
+      return 0;
+    }
+    __int128 from = low > padLow ? low : padLow;
+    __int128 to = high < padHigh ? high : padHigh;
+    uint8_t mask = 0;
+    for (__int128 byte = from; byte < to; ++byte) {
+      int bit = static_cast<int>(byte - padLow);
+      if (bit >= 0 && bit < 8) {
+        mask |= static_cast<uint8_t>(1u << bit);
+      }
+    }
+    return mask;
+  }
+
+  // 逆向检查调用点的 register 参数（pre-register-SSA 的提升 IR 用
+  // `store i64 %sp, ptr @RCX; call @callee()` 传参）。只有所有到达路径
+  // 上最近一次写该寄存器都是写入 pad 起始地址的 8 字节 store 才返回 true；
+  // 遇到真实 call（caller-saved 参数寄存器被破坏）、partial_write、环或
+  // 到达入口仍未写时保守返回 false。
+  bool registerHoldsPadPointerAtCall(const llvm::CallBase &call,
+                                     llvm::StringRef reg,
+                                     const NativeStackAddress &pad) {
+    struct WorkItem {
+      llvm::BasicBlock *Block = nullptr;
+      llvm::Instruction *Stop = nullptr;
+    };
+    std::vector<WorkItem> work;
+    work.push_back(
+        {const_cast<llvm::BasicBlock *>(call.getParent()),
+         static_cast<llvm::Instruction *>(
+             const_cast<llvm::CallBase *>(&call))});
+    std::set<std::pair<llvm::BasicBlock *, llvm::Instruction *>> visited;
+    constexpr size_t MaxBlocks = 64;
+    constexpr size_t MaxInstructions = 16384;
+    size_t blocksVisited = 0;
+    size_t scanned = 0;
+    while (!work.empty()) {
+      WorkItem item = work.back();
+      work.pop_back();
+      if (item.Block == nullptr) {
+        return false;
+      }
+      if (!visited.insert({item.Block, item.Stop}).second) {
+        continue;
+      }
+      if (++blocksVisited > MaxBlocks) {
+        return false;
+      }
+      bool satisfied = false;
+      llvm::Instruction *inst =
+          item.Stop ? item.Stop->getPrevNode() : item.Block->getTerminator();
+      for (; inst != nullptr; inst = inst->getPrevNode()) {
+        if (++scanned > MaxInstructions) {
+          return false;
+        }
+        if (auto *store = llvm::dyn_cast<llvm::StoreInst>(inst)) {
+          if (isRegisterGlobal(store->getPointerOperand()) &&
+              registerNameOf(store->getPointerOperand()) == reg) {
+            if (storeSizeOf(store->getValueOperand()->getType()) == 8 &&
+                valueResolvesToExactPad(store->getValueOperand(), pad)) {
+              satisfied = true;
+              break;
+            }
+            return false;
+          }
+          continue;
+        }
+        if (auto *callInst = llvm::dyn_cast<llvm::CallBase>(inst)) {
+          if (isLifterHelper(*callInst)) {
+            if (isPartialWriteToRegister(*callInst, reg)) {
+              return false;
+            }
+            continue;
+          }
+          return false;
+        }
+        if (auto *rmw = llvm::dyn_cast<llvm::AtomicRMWInst>(inst)) {
+          if (isRegisterGlobal(rmw->getPointerOperand()) &&
+              registerNameOf(rmw->getPointerOperand()) == reg) {
+            return false;
+          }
+          continue;
+        }
+        if (auto *cmpxchg = llvm::dyn_cast<llvm::AtomicCmpXchgInst>(inst)) {
+          if (isRegisterGlobal(cmpxchg->getPointerOperand()) &&
+              registerNameOf(cmpxchg->getPointerOperand()) == reg) {
+            return false;
+          }
+          continue;
+        }
+      }
+      if (satisfied) {
+        continue;
+      }
+      if (llvm::pred_empty(item.Block)) {
+        return false;
+      }
+      for (llvm::BasicBlock *predecessor : llvm::predecessors(item.Block)) {
+        work.push_back({predecessor, nullptr});
+      }
+    }
+    return true;
+  }
+
+  bool callPassesPadPointer(const llvm::CallBase &call,
+                            const NativeStackAddress &pad,
+                            const bool (&argRegHasPadStore)[6]) {
+    for (const llvm::Use &argument : call.args()) {
+      if (valueResolvesToExactPad(const_cast<llvm::Value *>(argument.get()),
+                                  pad)) {
+        return true;
+      }
+    }
+    static const llvm::StringRef argRegs[] = {"RDI", "RSI", "RDX",
+                                              "RCX", "R8",  "R9"};
+    for (int index = 0; index < 6; ++index) {
+      if (!argRegHasPadStore[index]) {
+        continue;
+      }
+      if (registerHoldsPadPointerAtCall(call, argRegs[index], pad)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // 条件 5：pad 槽的每个直接 load 所读字节，在所有到达路径上都必须先被
+  // 局部 store 或把 &slot 作为参数传出的 call 初始化。用 8 字节 must-init
+  // 位图做前向定点：入口为 0，merge 取交集（AND），真正可能读到入口 RAX
+  // 的路径会被拒绝。局部窄写只覆盖实际写入的字节，避免高半部仍读到入口值。
+  bool padSlotLoadsAlwaysInitialized(const NativeStackAddress &pad,
+                                     const SlotKey &padKey) {
+    (void)padKey;
+    if (F.empty()) {
+      return true;
+    }
+    bool argRegHasPadStore[6] = {false, false, false,
+                                 false, false, false};
+    for (llvm::Instruction &inst : llvm::instructions(F)) {
+      auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst);
+      if (store == nullptr ||
+          storeSizeOf(store->getValueOperand()->getType()) != 8 ||
+          !isRegisterGlobal(store->getPointerOperand())) {
+        continue;
+      }
+      int index = gpArgIndex(registerNameOf(store->getPointerOperand()));
+      if (index < 0) {
+        continue;
+      }
+      if (valueResolvesToExactPad(store->getValueOperand(), pad)) {
+        argRegHasPadStore[index] = true;
+      }
+    }
+    llvm::SmallPtrSet<llvm::BasicBlock *, 32> reachable;
+    std::vector<llvm::BasicBlock *> order;
+    std::vector<llvm::BasicBlock *> work{&F.getEntryBlock()};
+    while (!work.empty()) {
+      llvm::BasicBlock *block = work.back();
+      work.pop_back();
+      if (block == nullptr || !reachable.insert(block).second) {
+        continue;
+      }
+      order.push_back(block);
+      for (llvm::BasicBlock *successor : llvm::successors(block)) {
+        work.push_back(successor);
+      }
+    }
+    auto sameBase = [&](const NativeStackAddress &address) {
+      return address.Kind == pad.Kind && address.Base == pad.Base;
+    };
+    std::map<llvm::BasicBlock *, uint8_t> gen;
+    std::map<llvm::BasicBlock *, uint8_t> required;
+    for (llvm::BasicBlock *block : order) {
+      uint8_t current = 0;
+      uint8_t need = 0;
+      for (llvm::Instruction &inst : *block) {
+        if (auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+          if (store == ProloguePadPush) {
+            continue;
+          }
+          auto address =
+              Addresses.addressForPointer(store->getPointerOperand());
+          if (address && sameBase(*address)) {
+            current |= padByteMask(
+                *address,
+                storeSizeOf(store->getValueOperand()->getType()),
+                pad.Offset);
+          }
+          continue;
+        }
+        if (auto *rmw = llvm::dyn_cast<llvm::AtomicRMWInst>(&inst)) {
+          auto address = Addresses.addressForPointer(rmw->getPointerOperand());
+          if (address && sameBase(*address)) {
+            uint8_t mask = padByteMask(
+                *address, storeSizeOf(rmw->getValOperand()->getType()),
+                pad.Offset);
+            need |= static_cast<uint8_t>(mask &
+                                         static_cast<uint8_t>(~current));
+            current |= mask;
+          }
+          continue;
+        }
+        if (auto *cmpxchg = llvm::dyn_cast<llvm::AtomicCmpXchgInst>(&inst)) {
+          auto address =
+              Addresses.addressForPointer(cmpxchg->getPointerOperand());
+          if (address && sameBase(*address)) {
+            uint8_t mask = padByteMask(
+                *address,
+                storeSizeOf(cmpxchg->getCompareOperand()->getType()),
+                pad.Offset);
+            need |= static_cast<uint8_t>(mask &
+                                         static_cast<uint8_t>(~current));
+            current |= mask;
+          }
+          continue;
+        }
+        if (auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst)) {
+          auto address =
+              Addresses.addressForPointer(load->getPointerOperand());
+          if (address && sameBase(*address)) {
+            uint8_t mask =
+                padByteMask(*address, storeSizeOf(load->getType()), pad.Offset);
+            need |= static_cast<uint8_t>(mask &
+                                         static_cast<uint8_t>(~current));
+          }
+          continue;
+        }
+        if (auto *call = llvm::dyn_cast<llvm::CallBase>(&inst)) {
+          if (!isLifterHelper(*call) &&
+              callPassesPadPointer(*call, pad, argRegHasPadStore)) {
+            current = 0xFF;
+          }
+          continue;
+        }
+      }
+      gen[block] = current;
+      required[block] = need;
+    }
+    std::map<llvm::BasicBlock *, uint8_t> in;
+    for (llvm::BasicBlock *block : order) {
+      in[block] = block == &F.getEntryBlock() ? 0 : 0xFF;
+    }
+    const size_t maxIterations = order.size() * 9 + 8;
+    for (size_t iteration = 0; iteration <= maxIterations; ++iteration) {
+      bool changed = false;
+      for (llvm::BasicBlock *block : order) {
+        if (block == &F.getEntryBlock()) {
+          continue;
+        }
+        uint8_t merged = 0xFF;
+        bool sawPredecessor = false;
+        for (llvm::BasicBlock *predecessor : llvm::predecessors(block)) {
+          if (reachable.count(predecessor) == 0) {
+            continue;
+          }
+          sawPredecessor = true;
+          merged &= static_cast<uint8_t>(in[predecessor] | gen[predecessor]);
+        }
+        if (!sawPredecessor) {
+          merged = 0;
+        }
+        if (in[block] != merged) {
+          in[block] = merged;
+          changed = true;
+        }
+      }
+      if (!changed) {
+        for (llvm::BasicBlock *block : order) {
+          if ((required[block] &
+               static_cast<uint8_t>(~in[block])) != 0) {
+            return false;
+          }
+        }
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // 序言 `push %rax` 的冗余入口 store：仅 x86-64 SysV（入口统一检查）非
+  // 变参函数中，紧接 callee-saved push 序列、无真实 call/分支、写入未修改
+  // 入口 RAX，且槽在所有直接 load 前必被初始化时，才允许删除该 store，
+  // 保留 RSP -= 8 的栈槽分配。
+  bool computePrologueRaxEntryPadDroppable(llvm::StoreInst *store) {
+    if (F.getParent() == nullptr || Layout.getPointerSize() != 8 ||
+        Abi.StackPointerRegister != "RSP" || Abi.StackShift != 8) {
+      return false;
+    }
+    for (const NativeAbiParamEntry &input : Abi.Inputs) {
+      if (input.Storage.Kind == NativeAbiStorageKind::Register &&
+          input.Storage.Name == "RAX") {
+        return false;
+      }
+    }
+    auto record = PushRecordByStore.find(store);
+    if (record == PushRecordByStore.end() ||
+        record->second.Register != "RAX") {
+      return false;
+    }
+    if (F.empty() || !llvm::pred_empty(&F.getEntryBlock()) ||
+        store->getParent() != &F.getEntryBlock()) {
+      return false;
+    }
+    llvm::BasicBlock &entry = F.getEntryBlock();
+    auto *valueLoad = llvm::dyn_cast<llvm::LoadInst>(store->getValueOperand());
+    if (valueLoad == nullptr || valueLoad->isVolatile() ||
+        valueLoad->isAtomic() || valueLoad->getParent() != &entry ||
+        !valueLoad->comesBefore(store) ||
+        !isRegisterGlobal(valueLoad->getPointerOperand()) ||
+        registerNameOf(valueLoad->getPointerOperand()) != "RAX") {
+      return false;
+    }
+    bool sawCalleeSavedPush = false;
+    for (llvm::Instruction &inst : entry) {
+      if (&inst == store) {
+        break;
+      }
+      if (inst.isTerminator()) {
+        return false;
+      }
+      if (auto *call = llvm::dyn_cast<llvm::CallBase>(&inst)) {
+        if (!isLifterHelper(*call) ||
+            instructionWritesRegister(inst, "RAX")) {
+          return false;
+        }
+        continue;
+      }
+      if (auto *storeInst = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+        if (isRegisterGlobal(storeInst->getPointerOperand()) &&
+            registerNameOf(storeInst->getPointerOperand()) == SPName) {
+          auto before = Addresses.stackPointerBefore(*storeInst);
+          auto after =
+              Addresses.addressForIntegerValue(storeInst->getValueOperand());
+          if (!before || !after || before->Kind != after->Kind ||
+              before->Base != after->Base ||
+              after->Offset - before->Offset != -8) {
+            return false;
+          }
+          continue;
+        }
+        auto push = PushRecordByStore.find(storeInst);
+        if (push != PushRecordByStore.end() &&
+            !push->second.Register.empty() &&
+            CalleeSaved.count(push->second.Register) != 0) {
+          sawCalleeSavedPush = true;
+          continue;
+        }
+        return false;
+      }
+      if (instructionWritesRegister(inst, "RAX")) {
+        return false;
+      }
+      if (auto *rmw = llvm::dyn_cast<llvm::AtomicRMWInst>(&inst)) {
+        if (isRegisterGlobal(rmw->getPointerOperand()) &&
+            registerNameOf(rmw->getPointerOperand()) == "RAX") {
+          return false;
+        }
+      }
+      if (auto *cmpxchg = llvm::dyn_cast<llvm::AtomicCmpXchgInst>(&inst)) {
+        if (isRegisterGlobal(cmpxchg->getPointerOperand()) &&
+            registerNameOf(cmpxchg->getPointerOperand()) == "RAX") {
+          return false;
+        }
+      }
+    }
+    if (!sawCalleeSavedPush) {
+      return false;
+    }
+    if (F.isVarArg() || F.hasMetadata("notdec.vararg") ||
+        isPreFrameVarArg(F, Addresses)) {
+      return false;
+    }
+    NativeStackAddress pad = addressFromKey(record->second.Key);
+    return padSlotLoadsAlwaysInitialized(pad, record->second.Key);
+  }
+
+  bool canDropPrologueRaxEntryPadStore(llvm::StoreInst *store) {
+    if (store == nullptr || store != ProloguePadPush) {
+      return false;
+    }
+    if (PrologueRaxPadDropCache) {
+      return *PrologueRaxPadDropCache;
+    }
+    bool droppable = computePrologueRaxEntryPadDroppable(store);
+    PrologueRaxPadDropCache = droppable;
+    if (TraceFunction == F.getName()) {
+      llvm::errs() << "PROLOGUE_RAX_PAD " << F.getName()
+                   << " droppable=" << (droppable ? 1 : 0) << "\n";
+    }
+    return droppable;
+  }
+
   // 序言补位槽未被触碰且未逃逸：多条顺序调用放宽路径（record.Blocked 或
   // 到达定义不唯一为补位 push）的专用护栏。全部满足才允许把跨调用的
   // 尾声 pop 与序言补位 push 成对消除：
@@ -5667,6 +6084,13 @@ private:
           if (rewrittenLoads.count(load) != 0) {
             continue;
           }
+          if (store == ProloguePadPush &&
+              canDropPrologueRaxEntryPadStore(store)) {
+            // RAX 入口补位槽的所有直接 load 都在局部 store / 传出 call
+            // 之后，push 携带的入口 RAX 从未被观察：即使这个 load 不是
+            // 可回收 pop（例如 mov (%rsp),%r13），也不能撤销序言 push。
+            continue;
+          }
           auto pop = byLoad.find(load);
           if (pop != byLoad.end()) {
             PopRecord *record = pop->second;
@@ -5884,6 +6308,7 @@ private:
   llvm::SmallPtrSet<llvm::StoreInst *, 32> PadPushSet;
   llvm::SmallPtrSet<llvm::StoreInst *, 32> CallsitePadPushes;
   llvm::StoreInst *ProloguePadPush = nullptr;
+  std::optional<bool> PrologueRaxPadDropCache;
   std::vector<llvm::StoreInst *> PendingCallsitePushes;
   std::vector<llvm::StoreInst *> PendingProloguePushes;
   std::vector<llvm::StoreInst *> PendingClobberedPushes;

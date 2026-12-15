@@ -235,6 +235,37 @@ void popRegister(llvm::IRBuilder<> &builder, llvm::GlobalVariable *rsp,
   builder.CreateStore(popped, reg);
 }
 
+// Os/b2sum::FUN_795c 的 callee-saved push 序列：
+// push %rbp; push %r15; push %r14; push %r13; push %r12; push %rbx
+void pushFUN795cCalleeSavedPrologue(llvm::IRBuilder<> &builder,
+                                    llvm::GlobalVariable *rsp,
+                                    llvm::GlobalVariable *rbp,
+                                    llvm::GlobalVariable *r15,
+                                    llvm::GlobalVariable *r14,
+                                    llvm::GlobalVariable *r13,
+                                    llvm::GlobalVariable *r12,
+                                    llvm::GlobalVariable *rbx) {
+  pushRegister(builder, rsp, rbp);
+  pushRegister(builder, rsp, r15);
+  pushRegister(builder, rsp, r14);
+  pushRegister(builder, rsp, r13);
+  pushRegister(builder, rsp, r12);
+  pushRegister(builder, rsp, rbx);
+}
+
+llvm::Function *createEmptyVoidCallee(llvm::Module &module,
+                                      llvm::StringRef name) {
+  llvm::FunctionType *type =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(module.getContext()),
+                              false);
+  llvm::Function *callee = llvm::Function::Create(
+      type, llvm::GlobalValue::InternalLinkage, name, module);
+  llvm::IRBuilder<> builder(
+      llvm::BasicBlock::Create(module.getContext(), "entry", callee));
+  builder.CreateRetVoid();
+  return callee;
+}
+
 // Lifter 的窄寄存器写：`notdec.partial_write.i64.i32(@REG, value, 0)`。
 void partialWriteLow32(llvm::IRBuilder<> &builder, llvm::GlobalVariable *reg,
                        uint32_t value) {
@@ -4576,6 +4607,406 @@ void testVarargPrologueCalleePadSkipped() {
         "xmm-vararg module verifies after the pass");
 }
 
+// 正例（Os/b2sum::FUN_795c 形态）：入口 6 个 callee-saved push 之后
+// `push %rax` 分配 8 字节局部槽，随后 `mov %rsp,%rcx; call @callee` 把槽
+// 地址作为输出参数传给 callee，分支后的 `mov (%rsp),%r13` 读取已初始化
+// 的槽。push %rax 的入口 RAX store 必须删除，RSP -= 8 分配保持不变。
+void testPrologueRaxPadEscapedToCall() {
+  llvm::LLVMContext context;
+  llvm::Module module("stack-pad-slot-prologue-rax-escaped", context);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *rbp = createRegisterGlobal(module, "RBP");
+  llvm::GlobalVariable *r15 = createRegisterGlobal(module, "R15");
+  llvm::GlobalVariable *r14 = createRegisterGlobal(module, "R14");
+  llvm::GlobalVariable *r13 = createRegisterGlobal(module, "R13");
+  llvm::GlobalVariable *r12 = createRegisterGlobal(module, "R12");
+  llvm::GlobalVariable *rbx = createRegisterGlobal(module, "RBX");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  llvm::GlobalVariable *rcx = createRegisterGlobal(module, "RCX");
+  (void)createRegisterGlobal(module, "RDI");
+  attachAbi(module);
+  llvm::Function *callee = createEmptyVoidCallee(module, "callee0");
+
+  llvm::FunctionType *type =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), false);
+  llvm::Function *function = llvm::Function::Create(
+      type, llvm::GlobalValue::InternalLinkage, "prologue_rax_escaped",
+      module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::BasicBlock *loadBlock =
+      llvm::BasicBlock::Create(context, "bb_load", function);
+  llvm::BasicBlock *exitBlock =
+      llvm::BasicBlock::Create(context, "bb_exit", function);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Type *i64 = builder.getInt64Ty();
+  auto *pointerType = llvm::PointerType::get(context, 0);
+  pushFUN795cCalleeSavedPrologue(builder, rsp, rbp, r15, r14, r13, r12,
+                                 rbx);
+  pushRegister(builder, rsp, rax);
+  // mov %rsp, %rcx
+  llvm::Value *sp = builder.CreateLoad(i64, rsp);
+  builder.CreateStore(sp, rcx);
+  builder.CreateCall(callee);
+  builder.CreateCondBr(builder.getInt1(true), loadBlock, exitBlock);
+
+  builder.SetInsertPoint(loadBlock);
+  // mov (%rsp), %r13：读取被 callee 初始化后的局部槽。
+  llvm::Value *spAfterCall = builder.CreateLoad(i64, rsp);
+  llvm::Value *loaded = builder.CreateLoad(
+      i64, builder.CreateIntToPtr(spAfterCall, pointerType));
+  builder.CreateStore(loaded, r13);
+  builder.CreateBr(exitBlock);
+
+  builder.SetInsertPoint(exitBlock);
+  builder.CreateRetVoid();
+
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "prologue-rax-escaped module verifies before the pass");
+  size_t rspStoresBefore = countStoresTo(*function, rsp);
+  notdec::bin2llvm::NativeStackPadSlotOptions options;
+  options.Rewrite = true;
+  (void)notdec::bin2llvm::runNativeFramePointerFold(module);
+  auto summary = notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
+
+  check(summary.ProloguePadsFound == 1,
+        "escaped prologue %rax pad found");
+  check(summary.ProloguePadsRewritten == 1,
+        "escaped prologue %rax pad store rewritten");
+  check(summary.PairUnmarkedPushes == 0,
+        "post-call slot load does not unmark the entry %rax pad");
+  check(countLoadsOf(*function, rax) == 0,
+        "entry RAX register read removed from prologue push");
+  check(countStoresTo(*function, rcx) == 1,
+        "call argument setup through @RCX kept");
+  check(countStoresTo(*function, r13) == 1,
+        "post-call slot load into @R13 kept");
+  check(countStoresTo(*function, rsp) == rspStoresBefore,
+        "stack frame height and @RSP updates preserved");
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "prologue-rax-escaped module verifies after the pass");
+}
+
+// 反例 1a：变参序言前的 `push %rax`（AL 测试 + XMM-only 保存区），即使
+// 槽地址传给 call 且 call 之后再读，也不能删除入口 RAX store。
+void testPrologueRaxPadVarargPrologueKept() {
+  llvm::LLVMContext context;
+  llvm::Module module("stack-pad-slot-prologue-rax-vararg", context);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *rbp = createRegisterGlobal(module, "RBP");
+  llvm::GlobalVariable *r15 = createRegisterGlobal(module, "R15");
+  llvm::GlobalVariable *r14 = createRegisterGlobal(module, "R14");
+  llvm::GlobalVariable *r13 = createRegisterGlobal(module, "R13");
+  llvm::GlobalVariable *r12 = createRegisterGlobal(module, "R12");
+  llvm::GlobalVariable *rbx = createRegisterGlobal(module, "RBX");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  llvm::GlobalVariable *rcx = createRegisterGlobal(module, "RCX");
+  llvm::GlobalVariable *xmm0 = createRegisterGlobal(module, "XMM0");
+  llvm::GlobalVariable *xmm1 = createRegisterGlobal(module, "XMM1");
+  llvm::GlobalVariable *xmm2 = createRegisterGlobal(module, "XMM2");
+  llvm::GlobalVariable *xmm3 = createRegisterGlobal(module, "XMM3");
+  attachAbi(module);
+  llvm::Function *callee = createEmptyVoidCallee(module, "callee0");
+
+  llvm::FunctionType *type =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), false);
+  llvm::Function *function = llvm::Function::Create(
+      type, llvm::GlobalValue::InternalLinkage, "prologue_rax_vararg",
+      module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Type *i64 = builder.getInt64Ty();
+  auto *pointerType = llvm::PointerType::get(context, 0);
+  pushFUN795cCalleeSavedPrologue(builder, rsp, rbp, r15, r14, r13, r12,
+                                 rbx);
+  pushRegister(builder, rsp, rax);
+  // test %al, %al：变参序言读取 AL 作为 XMM 参数计数。
+  llvm::Function *alRead =
+      notdec::bin2llvm::getOrInsertNativeRegisterPartialRead(
+          module, pointerType, builder.getInt8Ty(), 64, 8);
+  llvm::Value *al = builder.CreateCall(alRead, {rax, builder.getInt64(0)});
+  (void)al;
+  // XMM-only 保存区：xmm0..3 按 16B 步长写入同一段 EntrySP 保存区。
+  llvm::Value *saveSp = builder.CreateLoad(i64, rsp);
+  llvm::GlobalVariable *xmms[] = {xmm0, xmm1, xmm2, xmm3};
+  for (int index = 0; index < 4; ++index) {
+    llvm::Value *slot = builder.CreateAdd(
+        saveSp, builder.getInt64(-64 + 16 * static_cast<int64_t>(index)));
+    llvm::Value *xmmValue = builder.CreateLoad(i64, xmms[index]);
+    builder.CreateStore(
+        xmmValue, builder.CreateIntToPtr(slot, pointerType));
+  }
+  llvm::Value *sp = builder.CreateLoad(i64, rsp);
+  builder.CreateStore(sp, rcx);
+  builder.CreateCall(callee);
+  llvm::Value *spAfterCall = builder.CreateLoad(i64, rsp);
+  llvm::Value *loaded = builder.CreateLoad(
+      i64, builder.CreateIntToPtr(spAfterCall, pointerType));
+  builder.CreateStore(loaded, r13);
+  builder.CreateRetVoid();
+
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "prologue-rax-vararg module verifies before the pass");
+  size_t rspStoresBefore = countStoresTo(*function, rsp);
+  notdec::bin2llvm::NativeStackPadSlotOptions options;
+  options.Rewrite = true;
+  (void)notdec::bin2llvm::runNativeFramePointerFold(module);
+  auto summary = notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
+
+  check(summary.ProloguePadsFound == 1,
+        "vararg-prologue %rax pad still found");
+  check(summary.ProloguePadsRewritten == 0,
+        "vararg-prologue %rax pad push kept");
+  check(summary.PairUnmarkedPushes >= 1,
+        "vararg-prologue guard keeps the %rax push store");
+  check(countLoadsOf(*function, rax) == 1,
+        "vararg-prologue entry RAX register read kept");
+  check(countStoresTo(*function, rsp) == rspStoresBefore,
+        "vararg-prologue @RSP updates preserved");
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "prologue-rax-vararg module verifies after the pass");
+}
+
+// 反例 1b：显式 !notdec.vararg 标记的函数，入口 %rax 补位 store 绝不移除。
+void testPrologueRaxPadVarargMetadataKept() {
+  llvm::LLVMContext context;
+  llvm::Module module("stack-pad-slot-prologue-rax-vararg-md", context);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *rbp = createRegisterGlobal(module, "RBP");
+  llvm::GlobalVariable *r15 = createRegisterGlobal(module, "R15");
+  llvm::GlobalVariable *r14 = createRegisterGlobal(module, "R14");
+  llvm::GlobalVariable *r13 = createRegisterGlobal(module, "R13");
+  llvm::GlobalVariable *r12 = createRegisterGlobal(module, "R12");
+  llvm::GlobalVariable *rbx = createRegisterGlobal(module, "RBX");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  llvm::GlobalVariable *rcx = createRegisterGlobal(module, "RCX");
+  attachAbi(module);
+  llvm::Function *callee = createEmptyVoidCallee(module, "callee0");
+
+  llvm::FunctionType *type =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), false);
+  llvm::Function *function = llvm::Function::Create(
+      type, llvm::GlobalValue::InternalLinkage, "prologue_rax_vararg_md",
+      module);
+  function->setMetadata(
+      "notdec.vararg",
+      llvm::MDNode::get(context,
+                        {llvm::MDString::get(context, "1")}));
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Type *i64 = builder.getInt64Ty();
+  auto *pointerType = llvm::PointerType::get(context, 0);
+  pushFUN795cCalleeSavedPrologue(builder, rsp, rbp, r15, r14, r13, r12,
+                                 rbx);
+  pushRegister(builder, rsp, rax);
+  llvm::Value *sp = builder.CreateLoad(i64, rsp);
+  builder.CreateStore(sp, rcx);
+  builder.CreateCall(callee);
+  llvm::Value *spAfterCall = builder.CreateLoad(i64, rsp);
+  llvm::Value *loaded = builder.CreateLoad(
+      i64, builder.CreateIntToPtr(spAfterCall, pointerType));
+  builder.CreateStore(loaded, r13);
+  builder.CreateRetVoid();
+
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "prologue-rax-vararg-md module verifies before the pass");
+  notdec::bin2llvm::NativeStackPadSlotOptions options;
+  options.Rewrite = true;
+  (void)notdec::bin2llvm::runNativeFramePointerFold(module);
+  auto summary = notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
+
+  check(summary.ProloguePadsFound == 1,
+        "metadata-marked vararg prologue %rax pad still found");
+  check(summary.ProloguePadsRewritten == 0,
+        "metadata-marked vararg %rax push kept");
+  check(summary.PairUnmarkedPushes >= 1,
+        "metadata-marked vararg guard keeps the push store");
+  check(countLoadsOf(*function, rax) == 1,
+        "metadata-marked vararg entry RAX register read kept");
+}
+
+// 反例 2a：ABI 整型入参寄存器 `push %rdi`（而非 RAX）绝不能被新规则删除。
+void testPrologueRaxPadAbiArgumentRegisterKept() {
+  llvm::LLVMContext context;
+  llvm::Module module("stack-pad-slot-prologue-rdi-escaped", context);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *rbp = createRegisterGlobal(module, "RBP");
+  llvm::GlobalVariable *r15 = createRegisterGlobal(module, "R15");
+  llvm::GlobalVariable *r14 = createRegisterGlobal(module, "R14");
+  llvm::GlobalVariable *r13 = createRegisterGlobal(module, "R13");
+  llvm::GlobalVariable *r12 = createRegisterGlobal(module, "R12");
+  llvm::GlobalVariable *rbx = createRegisterGlobal(module, "RBX");
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rcx = createRegisterGlobal(module, "RCX");
+  attachAbi(module);
+  llvm::Function *callee = createEmptyVoidCallee(module, "callee0");
+
+  llvm::FunctionType *type =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), false);
+  llvm::Function *function = llvm::Function::Create(
+      type, llvm::GlobalValue::InternalLinkage, "prologue_rdi_escaped",
+      module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Type *i64 = builder.getInt64Ty();
+  auto *pointerType = llvm::PointerType::get(context, 0);
+  pushFUN795cCalleeSavedPrologue(builder, rsp, rbp, r15, r14, r13, r12,
+                                 rbx);
+  pushRegister(builder, rsp, rdi);
+  llvm::Value *sp = builder.CreateLoad(i64, rsp);
+  builder.CreateStore(sp, rcx);
+  builder.CreateCall(callee);
+  llvm::Value *spAfterCall = builder.CreateLoad(i64, rsp);
+  llvm::Value *loaded = builder.CreateLoad(
+      i64, builder.CreateIntToPtr(spAfterCall, pointerType));
+  builder.CreateStore(loaded, r13);
+  builder.CreateRetVoid();
+
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "prologue-rdi-escaped module verifies before the pass");
+  size_t rspStoresBefore = countStoresTo(*function, rsp);
+  notdec::bin2llvm::NativeStackPadSlotOptions options;
+  options.Rewrite = true;
+  (void)notdec::bin2llvm::runNativeFramePointerFold(module);
+  auto summary = notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
+
+  check(summary.ProloguePadsFound == 1,
+        "prologue %rdi pad still found");
+  check(summary.ProloguePadsRewritten == 0,
+        "ABI argument register %rdi prologue push kept");
+  check(summary.PairUnmarkedPushes >= 1,
+        "ABI argument register guard keeps the %rdi push store");
+  check(countLoadsOf(*function, rdi) == 1,
+        "prologue %rdi register read kept");
+  check(countStoresTo(*function, rsp) == rspStoresBefore,
+        "prologue %rdi @RSP updates preserved");
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "prologue-rdi-escaped module verifies after the pass");
+}
+
+// 反例 2b：入口 RAX 被局部计算（partial_write 低 32 位）改写后再
+// `push %rax`，store 的不是未修改入口 RAX，绝不能被新规则删除。
+void testPrologueRaxPadLocallyModifiedRaxKept() {
+  llvm::LLVMContext context;
+  llvm::Module module("stack-pad-slot-prologue-rax-modified", context);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *rbp = createRegisterGlobal(module, "RBP");
+  llvm::GlobalVariable *r15 = createRegisterGlobal(module, "R15");
+  llvm::GlobalVariable *r14 = createRegisterGlobal(module, "R14");
+  llvm::GlobalVariable *r13 = createRegisterGlobal(module, "R13");
+  llvm::GlobalVariable *r12 = createRegisterGlobal(module, "R12");
+  llvm::GlobalVariable *rbx = createRegisterGlobal(module, "RBX");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  llvm::GlobalVariable *rcx = createRegisterGlobal(module, "RCX");
+  attachAbi(module);
+  llvm::Function *callee = createEmptyVoidCallee(module, "callee0");
+
+  llvm::FunctionType *type =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), false);
+  llvm::Function *function = llvm::Function::Create(
+      type, llvm::GlobalValue::InternalLinkage, "prologue_rax_modified",
+      module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Type *i64 = builder.getInt64Ty();
+  auto *pointerType = llvm::PointerType::get(context, 0);
+  pushFUN795cCalleeSavedPrologue(builder, rsp, rbp, r15, r14, r13, r12,
+                                 rbx);
+  // 局部计算改写 RAX 低 32 位，之后 push %rax 存入的是新值。
+  partialWriteLow32(builder, rax, 42);
+  pushRegister(builder, rsp, rax);
+  llvm::Value *sp = builder.CreateLoad(i64, rsp);
+  builder.CreateStore(sp, rcx);
+  builder.CreateCall(callee);
+  llvm::Value *spAfterCall = builder.CreateLoad(i64, rsp);
+  llvm::Value *loaded = builder.CreateLoad(
+      i64, builder.CreateIntToPtr(spAfterCall, pointerType));
+  builder.CreateStore(loaded, r13);
+  builder.CreateRetVoid();
+
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "prologue-rax-modified module verifies before the pass");
+  notdec::bin2llvm::NativeStackPadSlotOptions options;
+  options.Rewrite = true;
+  (void)notdec::bin2llvm::runNativeFramePointerFold(module);
+  auto summary = notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
+
+  check(summary.ProloguePadsFound == 1,
+        "locally-modified prologue %rax pad still found");
+  check(summary.ProloguePadsRewritten == 0,
+        "locally-modified RAX push store kept");
+  check(summary.PairUnmarkedPushes >= 1,
+        "modified-RAX guard keeps the prologue push store");
+  check(countLoadsOf(*function, rax) == 1,
+        "locally-modified prologue RAX register read kept");
+}
+
+// 反例 3：槽在可能初始化它的 call / 局部 store 之前就被直接 load 读取，
+// 读取的是入口 RAX 值，绝不能被当成未初始化局部槽删除 push store。
+void testPrologueRaxPadReadBeforeInitializationKept() {
+  llvm::LLVMContext context;
+  llvm::Module module("stack-pad-slot-prologue-rax-read-before-init",
+                      context);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *rbp = createRegisterGlobal(module, "RBP");
+  llvm::GlobalVariable *r15 = createRegisterGlobal(module, "R15");
+  llvm::GlobalVariable *r14 = createRegisterGlobal(module, "R14");
+  llvm::GlobalVariable *r13 = createRegisterGlobal(module, "R13");
+  llvm::GlobalVariable *r12 = createRegisterGlobal(module, "R12");
+  llvm::GlobalVariable *rbx = createRegisterGlobal(module, "RBX");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  llvm::GlobalVariable *rcx = createRegisterGlobal(module, "RCX");
+  attachAbi(module);
+  llvm::Function *callee = createEmptyVoidCallee(module, "callee0");
+
+  llvm::FunctionType *type =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), false);
+  llvm::Function *function = llvm::Function::Create(
+      type, llvm::GlobalValue::InternalLinkage, "prologue_rax_read_before_init",
+      module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Type *i64 = builder.getInt64Ty();
+  auto *pointerType = llvm::PointerType::get(context, 0);
+  pushFUN795cCalleeSavedPrologue(builder, rsp, rbp, r15, r14, r13, r12,
+                                 rbx);
+  pushRegister(builder, rsp, rax);
+  // mov (%rsp), %r13：在 call / 局部 store 初始化槽之前直接读取。
+  llvm::Value *spBeforeCall = builder.CreateLoad(i64, rsp);
+  llvm::Value *earlyLoaded = builder.CreateLoad(
+      i64, builder.CreateIntToPtr(spBeforeCall, pointerType));
+  builder.CreateStore(earlyLoaded, r13);
+  builder.CreateStore(spBeforeCall, rcx);
+  builder.CreateCall(callee);
+  builder.CreateRetVoid();
+
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "prologue-rax-read-before-init module verifies before the pass");
+  size_t rspStoresBefore = countStoresTo(*function, rsp);
+  notdec::bin2llvm::NativeStackPadSlotOptions options;
+  options.Rewrite = true;
+  (void)notdec::bin2llvm::runNativeFramePointerFold(module);
+  auto summary = notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
+
+  check(summary.ProloguePadsFound == 1,
+        "read-before-init %rax pad still found");
+  check(summary.ProloguePadsRewritten == 0,
+        "read-before-init %rax push store kept");
+  check(summary.PairUnmarkedPushes >= 1,
+        "read-before-init guard keeps the prologue push store");
+  check(countLoadsOf(*function, rax) == 1,
+        "read-before-init entry RAX register read kept");
+  check(countStoresTo(*function, rsp) == rspStoresBefore,
+        "read-before-init @RSP updates preserved");
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "prologue-rax-read-before-init module verifies after the pass");
+}
+
 } // namespace
 
 int main() {
@@ -4659,6 +5090,12 @@ int main() {
   testCallsitePadLiveReturnValueKept();
   testCallsitePadSandwichedEntryValueKept();
   testVarargPrologueCalleePadSkipped();
+  testPrologueRaxPadEscapedToCall();
+  testPrologueRaxPadVarargPrologueKept();
+  testPrologueRaxPadVarargMetadataKept();
+  testPrologueRaxPadAbiArgumentRegisterKept();
+  testPrologueRaxPadLocallyModifiedRaxKept();
+  testPrologueRaxPadReadBeforeInitializationKept();
   if (Failures != 0) {
     std::cerr << Failures << " failure(s)\n";
     return 1;
