@@ -41,12 +41,10 @@
 在连续委派多个工单之前，先做一次只读预检，避免环境/凭据问题浪费规划与等待时间：
 
     command -v dsh && dsh --version
-    timeout 60 env \
-      HTTPS_PROXY=http://10.12.190.56:8010 \
-      HTTP_PROXY=http://10.12.190.56:8010 \
-      NO_PROXY=127.0.0.1,localhost,::1 \
+    timeout 60 env -u HTTP_PROXY -u HTTPS_PROXY -u http_proxy -u https_proxy -u ALL_PROXY -u all_proxy \
       dsh --profile headless \
       --permission-mode danger-full-access \
+      --approval-policy never \
       --json "只回答 OK，不要调用任何工具，不要修改任何文件。" \
       > /tmp/dsh-ping.jsonl 2> /tmp/dsh-ping.err
     echo "exit=$?"
@@ -131,10 +129,7 @@
 ### 6.2 本机已验证稳定调用模板
 
 ```bash
-env \
-  HTTPS_PROXY=http://10.12.190.56:8010 \
-  HTTP_PROXY=http://10.12.190.56:8010 \
-  NO_PROXY=127.0.0.1,localhost,::1 \
+env -u HTTP_PROXY -u HTTPS_PROXY -u http_proxy -u https_proxy -u ALL_PROXY -u all_proxy \
   dsh --profile headless \
   --permission-mode danger-full-access \
   --approval-policy never \
@@ -144,8 +139,8 @@ TASK
 ```
 
 - **默认不加外层 `timeout`**，让工单自然运行到 `completed`（避免在最后编译/验收阶段被误杀）；
-- **必须显式设置上述代理环境变量**：`HTTPS_PROXY=http://10.12.190.56:8010`、`HTTP_PROXY=http://10.12.190.56:8010`、`NO_PROXY=127.0.0.1,localhost,::1` 一方面覆盖从 `agy` 父进程继承的 `socks5://` 代理（`dsh` 不支持 SOCKS 代理），另一方面满足 `opencodefree / muse-ember-1.1-free` 所需的 HTTP 代理路由；
-- **模型与推理等级配置集中管理**：本机 `~/.dsh/profiles/headless/cordis.patch.yml` 已默认配置为 `opencodefree / muse-ember-1.1-free`，并将默认推理等级设为 `reasoningEffort: max`（在 `agent-default-model` 中配置，使用 `~/.dsh/.env` 中的 `OPENCODEFREE_API_KEY`）。调用方无需传 `--patch`（切勿传不兼容的 web profile patch，否则报 `NO_ADAPTER`）；可用 `dsh --profile headless --dump-config` 复核 `model: muse-ember-1.1-free` 与 `reasoningEffort: max` 已生效。
+- **不再设置代理环境变量**：直接用 `env -u HTTP_PROXY -u HTTPS_PROXY -u http_proxy -u https_proxy -u ALL_PROXY -u all_proxy` 清除从 `agy` 父进程继承的代理（特别是 `dsh` 不支持的 `socks5://` 代理），直连调用；
+- **模型与推理等级配置集中管理**：本机 `~/.dsh/profiles/headless/cordis.patch.yml` 已默认配置为 `opencode-go / deepseek-v4.1-flash`，并将默认推理等级设为 `reasoningEffort: max`（在 `agent-default-model` 中配置，使用 `~/.dsh/.env` 中的 `OPENCODE_GO_API_KEY`）。调用方无需传 `--patch`（切勿传不兼容的 web profile patch，否则报 `NO_ADAPTER`）；可用 `dsh --profile headless --dump-config` 复核 `provider: opencode-go`、`model: deepseek-v4.1-flash` 与 `reasoningEffort: max` 已生效。
 
 ## 7. 判读结果
 
@@ -245,7 +240,7 @@ TASK
 |---|---|---|
 | `command not found: dsh` | PATH 问题 | 停止，报告，不要自行安装 |
 | `dsh: <code>: <message>`，退出 1 | 凭据/配置/参数错误 | 按 code 修环境；不是任务失败 |
-| `dsh: HTTP_PROXY names a SOCKS proxy, which is not supported` | 从 `agy` 等父进程继承了 `socks5://` 代理环境变量 | 按 §6.2 显式覆盖为 `HTTP_PROXY`/`HTTPS_PROXY=http://10.12.190.56:8010`（走 HTTP 代理） |
+| `dsh: HTTP_PROXY names a SOCKS proxy, which is not supported` | 从 `agy` 等父进程继承了 `socks5://` 代理环境变量 | 按 §6.2 用 `env -u HTTP_PROXY -u HTTPS_PROXY -u http_proxy -u https_proxy -u ALL_PROXY -u all_proxy` 清除代理环境变量直连 |
 | `dsh: NO_ADAPTER: no adapter registered for provider "commandcode"` | `--patch` 指向的 patch（如 web profile）将默认 provider 设为了 headless 未注册的适配器 | 改为配置 `~/.dsh/profiles/headless/cordis.patch.yml` 使用 `opencode-go` 等 headless 已注册 provider，或配置 `DEEPSEEK_API_KEY` 去掉不兼容的 `--patch` |
 | 输出空行，退出 1 | 没有产生任何 assistant 消息 | 检查任务是否为空、模型是否可用 |
 | 退出 0 但 `final.reason.kind != completed` | 轮次没正常闭合 | 按失败报告，不要重试 |
