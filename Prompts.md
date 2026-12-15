@@ -74,3 +74,66 @@ workflow/下面的工作流程看看是否应该改进，提及Agent的工作流
 当前的话:
 1. 阅读logs/20261211-09-agentic-semantic-coverage-acceleration-analysis.md，并作为Reviewer.md思考一下怎么让agent流程更高效。不需要直接去做，而是将规划的修复步骤分解，写个独立的规划文件到log/下，用 workflow/DSH-AGENT.md 交由dsh去执行。
 2. 然后改进workflow/下面的工作流程即可（这个要单独commit）
+
+---
+
+阅读workflow/Dispatcher.md，分析当前/sn640/NotDec-bin2llvm-Bench/PROGRESS.md 那边 coreutils上剩下的寄存器问题(即使Agent模式下也无法消除的寄存器)是怎么回事，并作为一个Dispatcher，划分任务，并分派启动Reviewer去修复吧。
+
+---
+
+思考，有没有基于源码级IR对比IR是否等价的方式（对比阶段可以使用debug info，虽然反编译阶段不能有debug info）。比如，对于现有的/sn640/NotDec-bin2llvm-Bench/PROGRESS.md，里面coreutils上各个case（可以使用/sn640/coreutils的源码重新编译），考虑使用clang重新编译，并保留这次编译过程中，靠后的带debug info的LLVM IR（在进入后端codegen前的IR），这个IR应该是最贴近二进制的吧，而且通过控制flag，保证在这个IR后不会出现函数内联导致函数对应不上的问题。但是如果内联是在这个IR前做的就可以。这样就把这个IR作为ground truth，需要的话可以再加上二进制中的debug info。我记得有一个方式可以通过objcopy + strip还是什么其他类似工具的方式，把debug info单独存到独立的elf文件中，这样同时保留二进制的debug info作为独立文件且使得输入到我们IR lifting的二进制是没有debug info的。然后，思考基于IR怎么对比我们从二进制中lift出来的IR，在各个函数的粒度上，是否语义完全等价，比如先对比CFG，然后再对比每个基本块？让那边NotDec-bin2llvm-Bench的运行流程的末尾加上一个语义比较，最终使得PROGRESS.md同时报告一个函数语义不一致的数量，且对应的运行测试可以给出具体的函数和相关的信息。
+
+先认真思考和讨论，不要直接开始做。
+---
+
+引入了alive验证IR的正确性之后，当前依然存在一些语义不一致的问题，下面是之前的进展：
+
+  已完成 coreutils (Clang 22, 107 binaries × O0/O2/O3/Os = 428 cases) 语义等价性（Alive2）简单问题的系统性分诊、Reviewer+dsh
+  修复、独立审计合入与全量受影响用例复跑刷新，并将需要修改架构/分析阶段的复杂问题隔离至独立分支待后续讨论。
+  ──────
+  1. 整体进展（Baseline → Wave 4）
+
+  所有 428/428 用例 verify_ok、VERIFY_FAIL = 0、abi_undefined_calls = 0、poison = 0；NotDec-bin2llvm-Bench/PROGRESS.md 中 ##
+  coreutils (gcc13) 与 ## bench2-large 保持字节级不变，runs/latest 仍指向 20261212-wave8-gcc13-all107-183e827，runs/latest-clang22
+  已更新至 20261213-wave4-clang22-all107-sem-equiv。
+
+   阶段            │ Run ID                                  │              EQ │                NEQ │       TIMEOUT │        ERROR
+  ─────────────────┼─────────────────────────────────────────┼─────────────────┼────────────────────┼───────────────┼──────────────
+   Baseline        │ 20261212-clang22-all107-sem-equiv       │          10,033 │              1,453 │        14,391 │          160
+   Wave 1          │ 20261213-clang22-all107-sem-equiv       │          10,935 │                797 │        14,145 │          160
+   Wave 2          │ 20261213-wave2-clang22-all107-sem-equiv │          11,016 │                723 │        14,138 │          160
+   Wave 3          │ 20261213-wave3-clang22-all107-sem-equiv │          11,140 │                631 │        14,110 │          160
+   Wave 4 (Latest) │ 20261213-wave4-clang22-all107-sem-equiv │ 11,248 (+1,215) │ 567 (-886, -61.0%) │ 14,066 (-325) │          160
+  ──────
+  2. 已合入 main 的简单问题修复（线性 fast-forward，当前 HEAD = c7003a7）
+
+  • NotDec C++ 核心修复：
+      • 21aa3f6 / 3a02a21：补全 36 个缺失的 glibc/POSIX 外部原型（__fpurge, __fpending, posix_fadvise, copy_file_range,
+      aligned_alloc, unlocked stdio 等）
+      • 74d3997：修复 LLVM/x87/mem intrinsics 操作数 demanded-bits 传播（清零 raw_hasher 57→0）
+      • 0ea1bdc：将指令内循环携带的 unique slot 物化为可提升 alloca（清零 count_leading_zeros_ll / count_leading_zeros_l）
+      • eaf6cb7：支持 8 字节非 CET .plt.got stub（清零 xcharalloc/xmalloc/xmemdup/ximemdup/dev_ino_free）
+      • dcdff74：为声明类 callee 枚举推断栈槽并允许窄栈参数写（清零 O0 xdectoumax/xdectoimax）
+  • 验证器 scripts/sem_equiv/ 健全规范化修复：
+      • 0a5dc73 / 5920797 / 316c0ee：.plt.got 解析、vararg/noreturn 对齐、SysV 寄存器槽位绑定 wrapper 参数（清零 rpl_fts_set
+      28→0、get_permissions 12→0）
+      • 17a073d：间接调用签名对齐（xstrtod 10→0、mpz_clear 6→0、O0 dirfirst_check 3→0、O0 call_addfn 1→0）、大 .rodata
+      跳转表大小修正与安全 poison 越界折叠（c_ispunct 5→0）、spill-slot 指针存储提升；新增 15
+      个单测（NotDec/external/NotDec-bin2llvm/tests/sem_equiv_canonicalize_test.py）
+      • c7003a7：内部 callee 调用点按 SysV 寄存器槽位绑定（qcopy_acl 12→0）、GT 验证的内部 callee 缩窄参数位宽投影（O0
+      filemodestring 4→0）、死 ptr->void 返回值放宽（cache_stat_init 2→0）与 O0 非逃逸 alloca 追踪；新增 11 个正/反例健全性单测
+
+  ──────
+  3. 已隔离至独立分支的复杂/架构级问题（未合入 main，保留待讨论）
+
+  • 分支：arch-vararg-and-tailcall-semantics（位于 worktrees/NotDec-bin2llvm3，已登记于
+  NotDec/external/NotDec-bin2llvm/worktrees/messages.md）
+  • 设计文档：NotDec/external/NotDec-bin2llvm/worktrees/NotDec-bin2llvm3/logs/20261213-09-arch-vararg-and-tailcall-semantics.md
+  • 涵盖剩余 NEQ 中的两大核心架构簇（合计 ~320+ 例，占剩余 567 例的 56%+）：
+      1. Cluster 1（~280+ NEQs）：Vararg 调用点参数恢复 & InterfacePruning vararg 消费者返回值保护（dup_safer, rpl_fcntl_DUPFD,
+      opendirat, proper_name_lite, xdectoumax/xdectoimax, xstrtol_fatal, od print_*, diropen, gmp_die/gmp_default_*, fd_reopen,
+      save_cwd, verror, parse_user_spec, file_type）。
+      2. Cluster 2（~40+ NEQs）：Tail-Jump 内联分歧（Os quotearg_style 19、O2/O3/Os filemodestring 12、Os x2realloc/xinmalloc
+      等，GT 保持 tail call 而二进制恢复阶段将尾跳转目标内联进调用者）。
+
+阅读worktrees/NotDec-bin2llvm3/logs/20261213-09-arch-vararg-and-tailcall-semantics.md。从头思考这个worktree的思路和做法是否正确
