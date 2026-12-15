@@ -68,6 +68,10 @@ struct NativeStackFrameCleanupSummary {
   uint64_t StackAllocaLoadsRemoved = 0;
   uint64_t StackAllocaStoresRemoved = 0;
   uint64_t StackAllocasRemoved = 0;
+  // 严格不逃逸的扁平 native frame 中拆出的独立标量/指针槽数量，以及其中
+  // 通过 PromoteMemToReg 成功提升为 SSA 值/PHI 的数量。
+  uint64_t SplitNonEscapingSlots = 0;
+  uint64_t PromotedSplitSlots = 0;
   // Native frames whose address escapes (a pointer into the frame is passed to
   // a call, converted to an integer, stored, ...).  Stores into those frames
   // are never treated as dead.
