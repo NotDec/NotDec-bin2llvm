@@ -4965,6 +4965,582 @@ bool testIntraInstructionLoopUniqueBackEdge() {
                 "module failed verifier after intra-instruction loop lowering");
 }
 
+void stampBitScanOp(notdec::bin2llvm::PcodeOpView &op, uint64_t address,
+                    uint64_t instructionSize, const char *mnemonic,
+                    const char *body) {
+  op.Address = address;
+  op.InstructionSize = instructionSize;
+  op.Mnemonic = mnemonic;
+  op.Body = body;
+}
+
+void appendMoveImmediate(notdec::bin2llvm::PcodeProgram &program,
+                         uint64_t address, uint64_t instructionSize,
+                         const notdec::bin2llvm::VarnodeView &destination,
+                         uint64_t value) {
+  notdec::bin2llvm::PcodeOpView op;
+  stampBitScanOp(op, address, instructionSize, "MOV", "imm, REG");
+  op.Opcode = notdec::bin2llvm::PcodeOpcode::Copy;
+  op.OpcodeName = "COPY";
+  op.Output = destination;
+  op.Inputs.push_back(constVarnode(value, destination.Size));
+  program.Ops.push_back(std::move(op));
+}
+
+void appendMov32ZeroExtend(notdec::bin2llvm::PcodeProgram &program,
+                           uint64_t address, uint64_t instructionSize,
+                           const notdec::bin2llvm::VarnodeView &destination32,
+                           const notdec::bin2llvm::VarnodeView &destination64,
+                           uint64_t value) {
+  notdec::bin2llvm::PcodeOpView copy;
+  stampBitScanOp(copy, address, instructionSize, "MOV", "imm32, REG32");
+  copy.Opcode = notdec::bin2llvm::PcodeOpcode::Copy;
+  copy.OpcodeName = "COPY";
+  copy.Output = destination32;
+  copy.Inputs.push_back(constVarnode(value, 4));
+  program.Ops.push_back(std::move(copy));
+
+  notdec::bin2llvm::PcodeOpView extend;
+  stampBitScanOp(extend, address, instructionSize, "MOV", "imm32, REG32");
+  extend.Opcode = notdec::bin2llvm::PcodeOpcode::IntZExt;
+  extend.OpcodeName = "INT_ZEXT";
+  extend.Output = destination64;
+  extend.Inputs.push_back(destination32);
+  program.Ops.push_back(std::move(extend));
+}
+
+// 生成与 Ghidra Sleigh x86 BSR/BSF 一致的指令内 p-code 形态：
+// bitIndex 初值/自增循环、ZF = (src == 0)、CBRANCH 到 <done>、<done> 写回
+// destination；32 位 x64 目的再附带 check_Reg32_dest 的 zero-extend 写回。
+void appendBitScanGroup(
+    notdec::bin2llvm::PcodeProgram &program, uint64_t address,
+    uint64_t instructionSize, const char *mnemonic, bool isBsf,
+    uint32_t widthBytes, const notdec::bin2llvm::VarnodeView &source,
+    const notdec::bin2llvm::VarnodeView &destination,
+    const notdec::bin2llvm::VarnodeView &zeroFlag,
+    const std::vector<notdec::bin2llvm::PcodeOpView> &sourceOps = {},
+    const std::optional<notdec::bin2llvm::VarnodeView> &x64FullDestination =
+        std::nullopt) {
+  using notdec::bin2llvm::PcodeOpcode;
+  for (notdec::bin2llvm::PcodeOpView op : sourceOps) {
+    stampBitScanOp(op, address, instructionSize, mnemonic, "operand");
+    program.Ops.push_back(std::move(op));
+  }
+
+  const notdec::bin2llvm::VarnodeView bitIndex =
+      uniqueVarnode(0x500, widthBytes);
+  const notdec::bin2llvm::VarnodeView shifted =
+      uniqueVarnode(0x508, widthBytes);
+  const notdec::bin2llvm::VarnodeView masked =
+      uniqueVarnode(0x510, widthBytes);
+  const notdec::bin2llvm::VarnodeView cond = uniqueVarnode(0x518, 1);
+  std::vector<notdec::bin2llvm::PcodeOpView> ops;
+  auto addOp = [&](PcodeOpcode opcode, const char *name,
+                   std::optional<notdec::bin2llvm::VarnodeView> output,
+                   std::vector<notdec::bin2llvm::VarnodeView> inputs) {
+    notdec::bin2llvm::PcodeOpView op;
+    op.Opcode = opcode;
+    op.OpcodeName = name;
+    op.Output = std::move(output);
+    op.Inputs = std::move(inputs);
+    ops.push_back(std::move(op));
+  };
+
+  const uint64_t initialIndex = isBsf ? 0 : (widthBytes * 8 - 1);
+  addOp(PcodeOpcode::Copy, "COPY", bitIndex,
+        {constVarnode(initialIndex, widthBytes)});
+  addOp(PcodeOpcode::IntEqual, "INT_EQUAL", zeroFlag,
+        {source, constVarnode(0, widthBytes)});
+  addOp(PcodeOpcode::CBranch, "CBRANCH", std::nullopt,
+        {constVarnode(0, 1), zeroFlag});
+  const size_t startLocal = ops.size();
+  addOp(PcodeOpcode::IntRight, "INT_RIGHT", shifted, {source, bitIndex});
+  if (isBsf) {
+    addOp(PcodeOpcode::IntAnd, "INT_AND", masked,
+          {shifted, constVarnode(1, widthBytes)});
+    addOp(PcodeOpcode::IntNotEqual, "INT_NOTEQUAL", cond,
+          {masked, constVarnode(0, widthBytes)});
+  } else {
+    addOp(PcodeOpcode::IntNotEqual, "INT_NOTEQUAL", cond,
+          {shifted, constVarnode(0, widthBytes)});
+  }
+  const size_t secondBranch = ops.size();
+  addOp(PcodeOpcode::CBranch, "CBRANCH", std::nullopt,
+        {constVarnode(0, 1), cond});
+  addOp(isBsf ? PcodeOpcode::IntAdd : PcodeOpcode::IntSub,
+        isBsf ? "INT_ADD" : "INT_SUB", bitIndex,
+        {bitIndex, constVarnode(1, widthBytes)});
+  const size_t backBranch = ops.size();
+  addOp(PcodeOpcode::Branch, "BRANCH", std::nullopt, {constVarnode(0, 1)});
+  const size_t doneLocal = ops.size();
+  addOp(PcodeOpcode::Copy, "COPY", destination, {bitIndex});
+  if (x64FullDestination) {
+    addOp(PcodeOpcode::IntZExt, "INT_ZEXT", *x64FullDestination,
+          {destination});
+  }
+  auto patchTarget = [&](size_t branchIndex, size_t targetIndex) {
+    int64_t delta = static_cast<int64_t>(targetIndex) -
+                    static_cast<int64_t>(branchIndex);
+    ops[branchIndex].Inputs[0] = constVarnode(
+        static_cast<uint64_t>(delta) & 0xff, 1);
+  };
+  patchTarget(2, doneLocal);
+  patchTarget(secondBranch, doneLocal);
+  patchTarget(backBranch, startLocal);
+
+  for (notdec::bin2llvm::PcodeOpView &op : ops) {
+    stampBitScanOp(op, address, instructionSize, mnemonic, "src, dst");
+    program.Ops.push_back(std::move(op));
+  }
+}
+
+bool checkBitScanBsr64Structure() {
+  using notdec::bin2llvm::PcodeOpcode;
+  llvm::LLVMContext context;
+  notdec::bin2llvm::PcodeProgram program;
+  addX64Registers(program);
+  program.Registers.push_back({"register", 0x0, 8, "RAX"});
+  program.Registers.push_back({"register", 0x0, 4, "EAX"});
+  program.Registers.push_back({"register", 0x30, 8, "RSI"});
+  program.Registers.push_back({"register", 0x30, 4, "ESI"});
+  program.Registers.push_back({"register", 0x206, 1, "ZF"});
+
+  const auto rax = registerVarnode(0x0, 8, "RAX");
+  const auto eax = registerVarnode(0x0, 4, "EAX");
+  const auto rsi = registerVarnode(0x30, 8, "RSI");
+  const auto zf = registerVarnode(0x206, 1, "ZF");
+  // mov $0x7f, %eax，保留 RSI 从全局读取以检查非恒定的 icmp/select 形态。
+  appendMov32ZeroExtend(program, 0x1000, 5, eax, rax, 0x7f);
+  appendBitScanGroup(program, 0x1008, 4, "BSR", false, 8, rsi, rax, zf);
+  program.Ops.push_back(returnOp(0x1010));
+
+  notdec::bin2llvm::PcodeLoweringConfig config;
+  config.EntryFunctionName = "bsr64_structure";
+  config.EntryAddress = 0x1000;
+  config.BlockRanges.emplace(0x1000, 0x1020);
+  config.BlockSuccessors.emplace(0x1000, std::vector<uint64_t>{});
+
+  std::string errorMessage;
+  std::unique_ptr<llvm::Module> module =
+      notdec::bin2llvm::buildPcodeModule(context, program, config,
+                                         errorMessage);
+  llvm::Function *function =
+      module ? module->getFunction(config.EntryFunctionName) : nullptr;
+  if (!expect(module != nullptr, errorMessage) ||
+      !expect(function != nullptr, "64-bit bsr function is missing")) {
+    return false;
+  }
+
+  llvm::CallInst *ctlzCall = nullptr;
+  llvm::ICmpInst *zeroCompare = nullptr;
+  llvm::BinaryOperator *bitIndexSub = nullptr;
+  llvm::SelectInst *select = nullptr;
+  llvm::ZExtInst *zfExt = nullptr;
+  llvm::Instruction *raxStoreValue = nullptr;
+  bool raxStored = false;
+  llvm::GlobalVariable *raxGlobal = module->getGlobalVariable("RAX");
+  llvm::GlobalVariable *zfGlobal = module->getGlobalVariable("ZF");
+  for (llvm::Instruction &inst : llvm::instructions(function)) {
+    if (auto *call = llvm::dyn_cast<llvm::CallInst>(&inst)) {
+      if (call->getIntrinsicID() == llvm::Intrinsic::ctlz) {
+        ctlzCall = call;
+      }
+    }
+    if (auto *cmp = llvm::dyn_cast<llvm::ICmpInst>(&inst)) {
+      if (cmp->getPredicate() == llvm::CmpInst::ICMP_EQ) {
+        zeroCompare = cmp;
+      }
+    }
+    if (auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(&inst)) {
+      if (binary->getOpcode() == llvm::Instruction::Sub) {
+        bitIndexSub = binary;
+      }
+    }
+    if (auto *sel = llvm::dyn_cast<llvm::SelectInst>(&inst)) {
+      select = sel;
+    }
+    if (auto *ext = llvm::dyn_cast<llvm::ZExtInst>(&inst)) {
+      if (auto *sourceCmp = llvm::dyn_cast<llvm::ICmpInst>(
+              ext->getOperand(0))) {
+        if (sourceCmp == zeroCompare) {
+          zfExt = ext;
+        }
+      }
+    }
+    if (auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+      auto *global = llvm::dyn_cast<llvm::GlobalVariable>(
+          store->getPointerOperand()->stripPointerCasts());
+      if (global == raxGlobal) {
+        raxStored = true;
+        raxStoreValue = llvm::dyn_cast<llvm::Instruction>(
+            store->getValueOperand());
+      }
+    }
+  }
+
+  bool ctlzZeroPoison = false;
+  bool ctlzTypeOk = false;
+  if (ctlzCall != nullptr) {
+    ctlzTypeOk = ctlzCall->getType()->isIntegerTy(64);
+    auto *poisonFlag =
+        llvm::dyn_cast<llvm::ConstantInt>(ctlzCall->getArgOperand(1));
+    ctlzZeroPoison = poisonFlag != nullptr && poisonFlag->isOne();
+  }
+  bool compareZero = false;
+  if (zeroCompare != nullptr && zeroCompare->getNumOperands() == 2) {
+    auto *rhs = llvm::dyn_cast<llvm::ConstantInt>(
+        zeroCompare->getOperand(1));
+    compareZero = rhs != nullptr && rhs->isZero() &&
+                  zeroCompare->getOperand(0)->getType()->isIntegerTy(64);
+  }
+  bool subFromMax = false;
+  if (bitIndexSub != nullptr && ctlzCall != nullptr) {
+    auto *maxIndex = llvm::dyn_cast<llvm::ConstantInt>(
+        bitIndexSub->getOperand(0));
+    subFromMax = maxIndex != nullptr && maxIndex->getZExtValue() == 63 &&
+                 bitIndexSub->getOperand(1) == ctlzCall;
+  }
+  bool selectShape = false;
+  if (select != nullptr && zeroCompare != nullptr &&
+      bitIndexSub != nullptr) {
+    auto *oldValue =
+        llvm::dyn_cast<llvm::ConstantInt>(select->getTrueValue());
+    selectShape = select->getCondition() == zeroCompare &&
+                  select->getFalseValue() == bitIndexSub &&
+                  oldValue != nullptr && oldValue->getZExtValue() == 0x7f;
+  }
+
+  return expect(ctlzCall != nullptr,
+                "64-bit bsr did not emit llvm.ctlz") &&
+         expect(ctlzTypeOk && ctlzZeroPoison,
+                "64-bit bsr ctlz is not i64 with is_zero_poison=true") &&
+         expect(zeroCompare != nullptr && compareZero,
+                "64-bit bsr did not emit icmp eq src, 0") &&
+         expect(subFromMax,
+                "64-bit bsr did not compute 63 - ctlz(src)") &&
+         expect(selectShape,
+                "64-bit bsr did not select old RAX (0x7f) when src == 0") &&
+         expect(raxStored && raxStoreValue == select,
+                "64-bit bsr did not write selected value to RAX") &&
+         expect(zfExt != nullptr && functionUsesGlobal(function, "ZF"),
+                "64-bit bsr did not store zext(icmp eq src, 0) to ZF") &&
+         expect(zfGlobal != nullptr,
+                "64-bit bsr ZF global is missing") &&
+         expect(!llvm::verifyModule(*module, &llvm::errs()),
+                "module failed verifier after 64-bit bsr structure");
+}
+
+bool checkBitScanConstantCase(const char *functionName, bool isBsf,
+                              bool width32, uint64_t oldFull, uint64_t srcValue,
+                              uint64_t expectedDst, uint64_t expectedZf) {
+  llvm::LLVMContext context;
+  notdec::bin2llvm::PcodeProgram program;
+  addX64Registers(program);
+  program.Registers.push_back({"register", 0x0, 8, "RAX"});
+  program.Registers.push_back({"register", 0x0, 4, "EAX"});
+  program.Registers.push_back({"register", 0x30, 8, "RSI"});
+  program.Registers.push_back({"register", 0x30, 4, "ESI"});
+  program.Registers.push_back({"register", 0x206, 1, "ZF"});
+
+  const auto rax = registerVarnode(0x0, 8, "RAX");
+  const auto eax = registerVarnode(0x0, 4, "EAX");
+  const auto rsi = registerVarnode(0x30, 8, "RSI");
+  const auto esi = registerVarnode(0x30, 4, "ESI");
+  const auto zf = registerVarnode(0x206, 1, "ZF");
+
+  if (width32 || oldFull <= 0xffffffffULL) {
+    appendMov32ZeroExtend(program, 0x1000, 5, eax, rax, oldFull);
+  } else {
+    appendMoveImmediate(program, 0x1000, 10, rax, oldFull);
+  }
+  if (width32) {
+    appendMov32ZeroExtend(program, 0x1008, 5, esi, rsi, srcValue);
+  } else {
+    appendMoveImmediate(program, 0x1008, 10, rsi, srcValue);
+  }
+  if (width32) {
+    appendBitScanGroup(program, 0x1010, 4, isBsf ? "BSF" : "BSR", isBsf, 4,
+                       esi, eax, zf, {}, rax);
+  } else {
+    appendBitScanGroup(program, 0x1010, 4, isBsf ? "BSF" : "BSR", isBsf, 8,
+                       rsi, rax, zf);
+  }
+  program.Ops.push_back(returnOp(0x1018));
+
+  notdec::bin2llvm::PcodeLoweringConfig config;
+  config.EntryFunctionName = functionName;
+  config.EntryAddress = 0x1000;
+  config.BlockRanges.emplace(0x1000, 0x1020);
+  config.BlockSuccessors.emplace(0x1000, std::vector<uint64_t>{});
+
+  std::string errorMessage;
+  std::unique_ptr<llvm::Module> module =
+      notdec::bin2llvm::buildPcodeModule(context, program, config,
+                                         errorMessage);
+  llvm::Function *function =
+      module ? module->getFunction(config.EntryFunctionName) : nullptr;
+  if (!expect(module != nullptr, errorMessage) ||
+      !expect(function != nullptr, "bit scan constant function is missing")) {
+    return false;
+  }
+  if (!expect(!llvm::verifyModule(*module, &llvm::errs()),
+              "module failed verifier before bit scan constant folding")) {
+    return false;
+  }
+
+  llvm::CallInst *bitScanCall = nullptr;
+  llvm::SelectInst *select = nullptr;
+  for (llvm::Instruction &inst : llvm::instructions(function)) {
+    if (auto *call = llvm::dyn_cast<llvm::CallInst>(&inst)) {
+      if (call->getIntrinsicID() ==
+          (isBsf ? llvm::Intrinsic::cttz : llvm::Intrinsic::ctlz)) {
+        bitScanCall = call;
+      }
+    }
+    if (auto *sel = llvm::dyn_cast<llvm::SelectInst>(&inst)) {
+      select = sel;
+    }
+  }
+  bool callShape = false;
+  if (bitScanCall != nullptr) {
+    auto *zeroUndef =
+        llvm::dyn_cast<llvm::ConstantInt>(bitScanCall->getArgOperand(1));
+    callShape = bitScanCall->getType()->isIntegerTy(width32 ? 32 : 64) &&
+                zeroUndef != nullptr && zeroUndef->isOne();
+  }
+  if (!expect(bitScanCall != nullptr &&
+                  expect(callShape,
+                         "bit scan intrinsic has wrong width or is_zero_poison"),
+              "bit scan intrinsic call is missing") ||
+      !expect(select != nullptr, "bit scan select is missing")) {
+    module->print(llvm::errs(), nullptr);
+    return false;
+  }
+
+  llvm::Constant *folded = foldFunctionOutput(*function, select);
+  auto *foldedInt = llvm::dyn_cast_or_null<llvm::ConstantInt>(folded);
+  bool foldedOk = foldedInt != nullptr &&
+                  foldedInt->getType()->isIntegerTy(64) &&
+                  foldedInt->getZExtValue() == expectedDst;
+
+  llvm::GlobalVariable *raxGlobal = module->getGlobalVariable("RAX");
+  llvm::GlobalVariable *zfGlobal = module->getGlobalVariable("ZF");
+  llvm::Constant *lastRaxValue = nullptr;
+  llvm::Constant *zfValue = nullptr;
+  bool sawRaxStore = false;
+  bool sawZfStore = false;
+  for (llvm::Instruction &inst : llvm::instructions(function)) {
+    auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst);
+    if (store == nullptr) {
+      continue;
+    }
+    auto *global = llvm::dyn_cast<llvm::GlobalVariable>(
+        store->getPointerOperand()->stripPointerCasts());
+    if (global == raxGlobal) {
+      sawRaxStore = true;
+      lastRaxValue =
+          llvm::dyn_cast<llvm::Constant>(store->getValueOperand());
+    }
+    if (global == zfGlobal) {
+      sawZfStore = true;
+      zfValue = llvm::dyn_cast<llvm::Constant>(store->getValueOperand());
+    }
+  }
+  auto *lastRaxInt = llvm::dyn_cast_or_null<llvm::ConstantInt>(lastRaxValue);
+  auto *zfInt = llvm::dyn_cast_or_null<llvm::ConstantInt>(zfValue);
+
+  if (foldedInt == nullptr || (sawRaxStore && lastRaxInt == nullptr) ||
+      zfInt == nullptr) {
+    function->print(llvm::errs());
+  }
+  return expect(foldedOk,
+                "bit scan select did not constant fold to expected index") &&
+         expect(sawRaxStore && lastRaxInt != nullptr &&
+                    lastRaxInt->getZExtValue() == expectedDst,
+                "bit scan final RAX store did not match expected value") &&
+         expect(sawZfStore && zfInt != nullptr &&
+                    zfInt->getZExtValue() == expectedZf,
+                "bit scan ZF store did not match expected value") &&
+         expect(!llvm::verifyModule(*module, &llvm::errs()),
+                "module failed verifier after bit scan constant folding");
+}
+
+bool testBitScanBsr64ZeroPreservesDestination() {
+  return checkBitScanBsr64Structure() &&
+         checkBitScanConstantCase("bsr64_zero", false, false, 0x7f, 0, 0x7f,
+                                  1) &&
+         checkBitScanConstantCase("bsr64_nonzero", false, false, 0x7f, 0x10,
+                                  4, 0);
+}
+
+bool testBitScanBsf64ZeroPreservesDestination() {
+  return checkBitScanConstantCase("bsf64_zero", true, false, 0x7f, 0, 0x7f,
+                                  1) &&
+         checkBitScanConstantCase("bsf64_nonzero", true, false, 0x7f, 0x18,
+                                  3, 0);
+}
+
+bool testBitScanBsr32X64PreservesHighBitsOnZero() {
+  const uint64_t oldFull = 0x1122334455667788ULL;
+  return checkBitScanConstantCase("bsr32_zero", false, true, oldFull, 0,
+                                  oldFull, 1) &&
+         checkBitScanConstantCase("bsr32_nonzero", false, true, oldFull, 0x10,
+                                  4, 0);
+}
+
+bool testBitScanBsr64MemorySource() {
+  llvm::LLVMContext context;
+  notdec::bin2llvm::PcodeProgram program;
+  addX64Registers(program);
+  program.Registers.push_back({"register", 0x0, 8, "RAX"});
+  program.Registers.push_back({"register", 0x0, 4, "EAX"});
+  program.Registers.push_back({"register", 0x30, 8, "RSI"});
+  program.Registers.push_back({"register", 0x206, 1, "ZF"});
+
+  const auto rax = registerVarnode(0x0, 8, "RAX");
+  const auto eax = registerVarnode(0x0, 4, "EAX");
+  const auto rsi = registerVarnode(0x30, 8, "RSI");
+  const auto zf = registerVarnode(0x206, 1, "ZF");
+  appendMov32ZeroExtend(program, 0x1000, 5, eax, rax, 0x7f);
+
+  notdec::bin2llvm::PcodeOpView address;
+  address.Opcode = notdec::bin2llvm::PcodeOpcode::IntAdd;
+  address.OpcodeName = "INT_ADD";
+  address.Output = uniqueVarnode(0x400, 8);
+  address.Inputs.push_back(rsi);
+  address.Inputs.push_back(constVarnode(8, 8));
+  notdec::bin2llvm::PcodeOpView load;
+  load.Opcode = notdec::bin2llvm::PcodeOpcode::Load;
+  load.OpcodeName = "LOAD";
+  load.Output = uniqueVarnode(0x408, 8);
+  load.Inputs.push_back(constVarnode(0, 8));
+  load.Inputs.push_back(uniqueVarnode(0x400, 8));
+  appendBitScanGroup(program, 0x1010, 4, "BSR", false, 8,
+                     uniqueVarnode(0x408, 8), rax, zf, {address, load});
+  program.Ops.push_back(returnOp(0x1018));
+
+  notdec::bin2llvm::PcodeLoweringConfig config;
+  config.EntryFunctionName = "bsr64_memory_source";
+  config.EntryAddress = 0x1000;
+  config.BlockRanges.emplace(0x1000, 0x1020);
+  config.BlockSuccessors.emplace(0x1000, std::vector<uint64_t>{});
+
+  std::string errorMessage;
+  std::unique_ptr<llvm::Module> module =
+      notdec::bin2llvm::buildPcodeModule(context, program, config,
+                                         errorMessage);
+  llvm::Function *function =
+      module ? module->getFunction(config.EntryFunctionName) : nullptr;
+  if (!expect(module != nullptr, errorMessage) ||
+      !expect(function != nullptr, "bsr memory source function is missing")) {
+    return false;
+  }
+  bool hasCtlz = false;
+  bool hasSelect = false;
+  for (llvm::Instruction &inst : llvm::instructions(function)) {
+    if (auto *call = llvm::dyn_cast<llvm::CallInst>(&inst)) {
+      hasCtlz |= call->getIntrinsicID() == llvm::Intrinsic::ctlz;
+    }
+    hasSelect |= llvm::isa<llvm::SelectInst>(&inst);
+  }
+  return expect(hasCtlz,
+                "bsr memory source did not emit llvm.ctlz") &&
+         expect(hasSelect,
+                "bsr memory source did not emit the zero-input select") &&
+         expect(functionUsesGlobal(function, "notdec_ram"),
+                "bsr memory source did not load from notdec_ram") &&
+         expect(!llvm::verifyModule(*module, &llvm::errs()),
+                "module failed verifier after bsr memory source lowering");
+}
+
+bool checkBitScanBsr16Case(const char *functionName, uint64_t srcValue,
+                           uint64_t expectedDst, uint64_t expectedZf) {
+  llvm::LLVMContext context;
+  notdec::bin2llvm::PcodeProgram program;
+  addX64Registers(program);
+  program.Registers.push_back({"register", 0x0, 8, "RAX"});
+  program.Registers.push_back({"register", 0x0, 2, "AX"});
+  program.Registers.push_back({"register", 0x30, 8, "RSI"});
+  program.Registers.push_back({"register", 0x30, 2, "SI"});
+  program.Registers.push_back({"register", 0x206, 1, "ZF"});
+
+  const auto rax = registerVarnode(0x0, 8, "RAX");
+  const auto ax = registerVarnode(0x0, 2, "AX");
+  const auto si = registerVarnode(0x30, 2, "SI");
+  const auto zf = registerVarnode(0x206, 1, "ZF");
+  const uint64_t oldFull = 0x1122334455667788ULL;
+  appendMoveImmediate(program, 0x1000, 10, rax, oldFull);
+  appendMoveImmediate(program, 0x1008, 5, si, srcValue);
+  appendBitScanGroup(program, 0x1010, 4, "BSR", false, 2, si, ax, zf);
+  program.Ops.push_back(returnOp(0x1018));
+
+  notdec::bin2llvm::PcodeLoweringConfig config;
+  config.EntryFunctionName = functionName;
+  config.EntryAddress = 0x1000;
+  config.BlockRanges.emplace(0x1000, 0x1020);
+  config.BlockSuccessors.emplace(0x1000, std::vector<uint64_t>{});
+
+  std::string errorMessage;
+  std::unique_ptr<llvm::Module> module =
+      notdec::bin2llvm::buildPcodeModule(context, program, config,
+                                         errorMessage);
+  llvm::Function *function =
+      module ? module->getFunction(config.EntryFunctionName) : nullptr;
+  if (!expect(module != nullptr, errorMessage) ||
+      !expect(function != nullptr, "bsr16 function is missing")) {
+    return false;
+  }
+  llvm::SelectInst *select = nullptr;
+  for (llvm::Instruction &inst : llvm::instructions(function)) {
+    if (auto *sel = llvm::dyn_cast<llvm::SelectInst>(&inst)) {
+      select = sel;
+    }
+  }
+  if (!expect(select != nullptr, "bsr16 select is missing")) {
+    return false;
+  }
+  llvm::Constant *folded = foldFunctionOutput(*function, select);
+  auto *foldedInt = llvm::dyn_cast_or_null<llvm::ConstantInt>(folded);
+  llvm::GlobalVariable *raxGlobal = module->getGlobalVariable("RAX");
+  llvm::GlobalVariable *zfGlobal = module->getGlobalVariable("ZF");
+  llvm::ConstantInt *lastRax = nullptr;
+  llvm::ConstantInt *zfValue = nullptr;
+  for (llvm::Instruction &inst : llvm::instructions(function)) {
+    auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst);
+    if (store == nullptr) {
+      continue;
+    }
+    auto *global = llvm::dyn_cast<llvm::GlobalVariable>(
+        store->getPointerOperand()->stripPointerCasts());
+    if (global == raxGlobal) {
+      lastRax =
+          llvm::dyn_cast<llvm::ConstantInt>(store->getValueOperand());
+    }
+    if (global == zfGlobal) {
+      zfValue =
+          llvm::dyn_cast<llvm::ConstantInt>(store->getValueOperand());
+    }
+  }
+  return expect(foldedInt != nullptr &&
+                    foldedInt->getZExtValue() == expectedDst,
+                "bsr16 select did not fold to expected value") &&
+         expect(lastRax != nullptr &&
+                    lastRax->getZExtValue() == expectedDst,
+                "bsr16 RAX store lost high bits or low-bit result") &&
+         expect(zfValue != nullptr &&
+                    zfValue->getZExtValue() == expectedZf,
+                "bsr16 ZF store did not match expected value") &&
+         expect(!llvm::verifyModule(*module, &llvm::errs()),
+                "module failed verifier after bsr16 lowering");
+}
+
+bool testBitScanBsr16PreservesUpperBits() {
+  const uint64_t oldHigh = 0x1122334455660000ULL;
+  return checkBitScanBsr16Case("bsr16_zero", 0,
+                               0x1122334455667788ULL, 1) &&
+         checkBitScanBsr16Case("bsr16_nonzero", 0x10, oldHigh | 4, 0);
+}
+
 } // namespace
 
 int main() {
@@ -5050,5 +5626,10 @@ int main() {
   ok &= testPacksswb64BitLowersToVectorSemantics();
   ok &= testPackssMalformedShapeFallsBackToUnknownUserOp();
   ok &= testIntraInstructionLoopUniqueBackEdge();
+  ok &= testBitScanBsr64ZeroPreservesDestination();
+  ok &= testBitScanBsf64ZeroPreservesDestination();
+  ok &= testBitScanBsr32X64PreservesHighBitsOnZero();
+  ok &= testBitScanBsr64MemorySource();
+  ok &= testBitScanBsr16PreservesUpperBits();
   return ok ? EXIT_SUCCESS : EXIT_FAILURE;
 }

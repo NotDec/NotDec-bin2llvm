@@ -477,6 +477,30 @@ public:
   void writeMaterializedUnique(const VarnodeView &varnode, llvm::Value *value,
                                const MaterializedUniqueSlot &slot);
 
+  // x86 BSR/BSF 指令组：Sleigh 把零输入处理成写 bitIndex 初值并把 bitIndex
+  // 无条件写回目的寄存器（src == 0 时变成 63/31/15 或 0），与实机硬件在
+  // src == 0 时保留目的寄存器原值不一致。prepareBitScanGroups 按指令助记符
+  // 和指令内 p-code 形态识别整组，lowerBitScan 直接把整条指令 lower 成
+  // ctlz/cttz + select + ZF = (src == 0)。
+  struct BitScanGroupSpec {
+    size_t Start = 0;
+    size_t End = 0;
+    size_t FirstTerminator = 0;
+    size_t DoneIndex = 0;
+    bool IsBsf = false;
+    VarnodeView Source;
+    VarnodeView Destination;
+    // 目的寄存器所在的最大覆盖寄存器（x86-64 下 32/16 位写对应 RAX/RSI 等
+    // 64 位寄存器），读写都用它，保证 src == 0 时高 32 位不被清零。
+    VarnodeView DestinationReg;
+    VarnodeView ZeroFlag;
+    std::vector<size_t> SourceOps;
+  };
+
+  void prepareBitScanGroups(const PcodeProgram &program);
+  const BitScanGroupSpec *bitScanGroupForOp(size_t opIndex) const;
+  bool lowerBitScan(const BitScanGroupSpec &spec, std::string &errorMessage);
+
   // 换块时丢弃寄存器读缓存和"按位区间的寄存器值"表：两者都只有块内作用域
   // （寄存器写 / 调用 / 换块都会让它们失效）。
   void syncRegisterCacheBlock();
@@ -650,6 +674,7 @@ private:
       ExternalDataGlobals;
   std::map<size_t, std::pair<VarnodeView, uint64_t>> ThunkBaseWrites;
   std::map<size_t, X87WindowSpec> X87Groups;
+  std::map<size_t, BitScanGroupSpec> BitScanGroups;
   VarnodeView StVarnodes[2];
   std::vector<uint64_t> EmptyNativeBlockAddresses;
   std::vector<llvm::BasicBlock *> ExternalTargetBlocks;

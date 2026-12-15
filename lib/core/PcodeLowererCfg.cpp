@@ -665,6 +665,354 @@ bool PcodeLowerer::nativeConditionalTrueTarget(size_t blockIndex, uint64_t targe
                                     errorMessage);
   }
 
+namespace {
+
+bool isBitScanMnemonic(llvm::StringRef mnemonic, bool &isBsf) {
+  if (mnemonic.equals_insensitive("BSR")) {
+    isBsf = false;
+    return true;
+  }
+  if (mnemonic.equals_insensitive("BSF")) {
+    isBsf = true;
+    return true;
+  }
+  return false;
+}
+
+bool isZfRegisterVarnode(const VarnodeView &varnode) {
+  if (!varnode.IsRegister) {
+    return false;
+  }
+  if (varnode.RegisterName && *varnode.RegisterName == "ZF") {
+    return true;
+  }
+  return varnode.Space == "register" && varnode.Offset == 0x206 &&
+         varnode.Size == 1;
+}
+
+bool isConstZeroVarnode(const VarnodeView &varnode) {
+  return varnode.Space == "const" && varnode.Offset == 0;
+}
+
+const PcodeOpView *findUniqueProducer(const PcodeProgram &program, size_t start,
+                                      size_t end, const VarnodeView &target) {
+  for (size_t index = start; index < end; ++index) {
+    const PcodeOpView &op = program.Ops[index];
+    if (op.Output && op.Output->Space == "unique" &&
+        PcodeLowerer::sameVarnode(*op.Output, target)) {
+      return &op;
+    }
+  }
+  return nullptr;
+}
+
+} // namespace
+
+// 识别同一机器指令（相同 op.Address）的 BSR/BSF p-code 组，记录源/目的
+// 寄存器、位宽和指令内的 done 块；其余非终结符 p-code 全部压掉，由首个
+// 指令内 CBRANCH 处的 lowerBitScan 一次性生成语义。
+void PcodeLowerer::prepareBitScanGroups(const PcodeProgram &program) {
+  BitScanGroups.clear();
+  if (program.Ops.empty()) {
+    return;
+  }
+
+  std::map<uint64_t, size_t> firstOpForAddress;
+  for (size_t index = 0; index < program.Ops.size(); ++index) {
+    firstOpForAddress.try_emplace(program.Ops[index].Address, index);
+  }
+
+  for (size_t start = 0; start < program.Ops.size();) {
+    size_t end = start + 1;
+    while (end < program.Ops.size() &&
+           program.Ops[end].Address == program.Ops[start].Address) {
+      ++end;
+    }
+    bool isBsf = false;
+    llvm::StringRef mnemonic;
+    for (size_t index = start; index < end; ++index) {
+      if (!program.Ops[index].Mnemonic.empty()) {
+        mnemonic = program.Ops[index].Mnemonic;
+        break;
+      }
+    }
+    if (!isBitScanMnemonic(mnemonic, isBsf)) {
+      start = end;
+      continue;
+    }
+
+    std::optional<size_t> firstTerminator;
+    for (size_t index = start; index < end; ++index) {
+      if (isTerminator(program.Ops[index].Opcode)) {
+        firstTerminator = index;
+        break;
+      }
+    }
+    if (!firstTerminator) {
+      start = end;
+      continue;
+    }
+
+    std::optional<size_t> doneIndex;
+    const PcodeOpView &firstTerm = program.Ops[*firstTerminator];
+    if (auto target = directTarget(firstTerm, 0)) {
+      auto targetIt = firstOpForAddress.find(*target);
+      if (targetIt != firstOpForAddress.end()) {
+        doneIndex = targetIt->second;
+      }
+    } else if (auto targetIndex =
+                   relativeTargetIndex(*firstTerminator, firstTerm, 0,
+                                       program.Ops.size())) {
+      doneIndex = *targetIndex;
+    }
+    if (!doneIndex || *doneIndex <= start || *doneIndex >= end ||
+        BlockForStart.find(*doneIndex) == BlockForStart.end()) {
+      start = end;
+      continue;
+    }
+
+    // ZF 是 1 字节寄存器，p-code 的 ZF = (src == 0) 直接以 ZF 为输出；
+    // 也容忍经一层 temp COPY 再写回 ZF 的形态。
+    const PcodeOpView *equality = nullptr;
+    VarnodeView zeroFlag;
+    for (size_t index = start; index < end && equality == nullptr; ++index) {
+      const PcodeOpView &op = program.Ops[index];
+      if (!op.Output || !isZfRegisterVarnode(*op.Output)) {
+        continue;
+      }
+      if (op.Opcode == PcodeOpcode::IntEqual) {
+        equality = &op;
+        zeroFlag = *op.Output;
+        break;
+      }
+      if (op.Opcode == PcodeOpcode::Copy && op.Inputs.size() == 1) {
+        VarnodeView current = op.Inputs[0];
+        for (int depth = 0; depth < 4 && current.Space == "unique";
+             ++depth) {
+          const PcodeOpView *producer =
+              findUniqueProducer(program, start, end, current);
+          if (producer == nullptr) {
+            break;
+          }
+          if (producer->Opcode == PcodeOpcode::IntEqual) {
+            equality = producer;
+            zeroFlag = *op.Output;
+            break;
+          }
+          if (producer->Opcode == PcodeOpcode::Copy &&
+              producer->Inputs.size() == 1) {
+            current = producer->Inputs[0];
+            continue;
+          }
+          break;
+        }
+      }
+    }
+    if (equality == nullptr || equality->Inputs.size() != 2) {
+      start = end;
+      continue;
+    }
+
+    VarnodeView source;
+    bool foundSource = false;
+    if (isConstZeroVarnode(equality->Inputs[1]) &&
+        !isConstZeroVarnode(equality->Inputs[0])) {
+      source = equality->Inputs[0];
+      foundSource = true;
+    } else if (isConstZeroVarnode(equality->Inputs[0]) &&
+               !isConstZeroVarnode(equality->Inputs[1])) {
+      source = equality->Inputs[1];
+      foundSource = true;
+    }
+    if (!foundSource ||
+        (source.Size != 2 && source.Size != 4 && source.Size != 8)) {
+      start = end;
+      continue;
+    }
+
+    // 目的寄存器：done 块里的 RegW = COPY bitIndex（W 与源位宽一致）。
+    const PcodeOpView *destinationOp = nullptr;
+    for (int pass = 0; pass < 2 && destinationOp == nullptr; ++pass) {
+      size_t begin = pass == 0 ? *doneIndex : start;
+      for (size_t index = begin; index < end; ++index) {
+        const PcodeOpView &op = program.Ops[index];
+        if (op.Opcode != PcodeOpcode::Copy || !op.Output ||
+            op.Inputs.size() != 1 || !op.Output->IsRegister ||
+            isZfRegisterVarnode(*op.Output) ||
+            op.Output->Size != source.Size) {
+          continue;
+        }
+        destinationOp = &op;
+        break;
+      }
+    }
+    if (destinationOp == nullptr) {
+      start = end;
+      continue;
+    }
+
+    BitScanGroupSpec spec;
+    spec.Start = start;
+    spec.End = end;
+    spec.FirstTerminator = *firstTerminator;
+    spec.DoneIndex = *doneIndex;
+    spec.IsBsf = isBsf;
+    spec.Source = source;
+    spec.Destination = *destinationOp->Output;
+    spec.DestinationReg = spec.Destination;
+    spec.ZeroFlag = zeroFlag;
+
+    // x86-64 的 32/16 位目的寄存器写落在 64 位寄存器低位；读写都用覆盖它的
+    // 最大寄存器，才能做到 src == 0 保留高 32/48 位、非零时按 32 位写零扩展。
+    if (spec.Destination.IsRegister) {
+      uint32_t bestSize = spec.Destination.Size;
+      for (const RegisterInfo &reg : program.Registers) {
+        if (reg.Space != spec.Destination.Space ||
+            reg.Offset != spec.Destination.Offset ||
+            reg.Size <= bestSize ||
+            reg.Offset + reg.Size <
+                spec.Destination.Offset + spec.Destination.Size) {
+          continue;
+        }
+        VarnodeView candidate;
+        candidate.Space = reg.Space;
+        candidate.Offset = reg.Offset;
+        candidate.Size = reg.Size;
+        candidate.IsRegister = true;
+        candidate.RegisterName = reg.Name;
+        spec.DestinationReg = std::move(candidate);
+        bestSize = reg.Size;
+      }
+    }
+
+    // 收集计算源操作数所需的指令内 producer（内存操作数的地址计算与 LOAD）。
+    std::set<size_t> neededSourceOps;
+    std::vector<VarnodeView> worklist;
+    worklist.push_back(spec.Source);
+    while (!worklist.empty()) {
+      VarnodeView current = worklist.back();
+      worklist.pop_back();
+      if (current.Space != "unique") {
+        continue;
+      }
+      for (size_t index = start; index < end; ++index) {
+        const PcodeOpView &op = program.Ops[index];
+        if (!op.Output || op.Output->Space != "unique" ||
+            !sameVarnode(*op.Output, current)) {
+          continue;
+        }
+        if (neededSourceOps.insert(index).second) {
+          for (const VarnodeView &input : op.Inputs) {
+            worklist.push_back(input);
+          }
+        }
+        break;
+      }
+    }
+    spec.SourceOps.assign(neededSourceOps.begin(), neededSourceOps.end());
+    bool sourceOpsOk = true;
+    for (size_t index : spec.SourceOps) {
+      const PcodeOpView &op = program.Ops[index];
+      if (isTerminator(op.Opcode) ||
+          (op.Output && op.Output->IsRegister)) {
+        sourceOpsOk = false;
+        break;
+      }
+    }
+    if (!sourceOpsOk) {
+      start = end;
+      continue;
+    }
+
+    for (size_t index = start; index < end; ++index) {
+      if (!isTerminator(program.Ops[index].Opcode)) {
+        SuppressedPcodeOpIndices.insert(index);
+      }
+    }
+    BitScanGroups.emplace(start, std::move(spec));
+    start = end;
+  }
+}
+
+const PcodeLowerer::BitScanGroupSpec *
+PcodeLowerer::bitScanGroupForOp(size_t opIndex) const {
+  auto it = BitScanGroups.upper_bound(opIndex);
+  if (it == BitScanGroups.begin()) {
+    return nullptr;
+  }
+  --it;
+  if (opIndex < it->second.End) {
+    return &it->second;
+  }
+  return nullptr;
+}
+
+bool PcodeLowerer::lowerBitScan(const BitScanGroupSpec &spec,
+                                std::string &errorMessage) {
+  if (CurrentProgram == nullptr) {
+    errorMessage = "bit scan lowering has no current program";
+    return false;
+  }
+  const PcodeProgram &program = *CurrentProgram;
+  for (size_t index : spec.SourceOps) {
+    if (!lowerOp(program.Ops[index], errorMessage)) {
+      return false;
+    }
+  }
+
+  uint32_t sourceBytes = spec.Source.Size;
+  llvm::Type *sourceType = intType(sourceBytes);
+  llvm::Value *source = resize(read(spec.Source), sourceBytes);
+  llvm::Value *isZero = Builder.CreateICmpEQ(
+      source, llvm::ConstantInt::get(sourceType, 0),
+      "notdec.bitscan.iszero");
+
+  llvm::Intrinsic::ID intrinsicId =
+      spec.IsBsf ? llvm::Intrinsic::cttz : llvm::Intrinsic::ctlz;
+  llvm::Function *intrinsic = llvm::Intrinsic::getOrInsertDeclaration(
+      &Module, intrinsicId, {sourceType});
+  llvm::Value *index =
+      Builder.CreateCall(intrinsic,
+                         {source, llvm::ConstantInt::getTrue(Context)},
+                         spec.IsBsf ? "notdec.bsf.index"
+                                    : "notdec.bsr.index");
+  if (!spec.IsBsf) {
+    index = Builder.CreateSub(
+        llvm::ConstantInt::get(sourceType, bitWidth(sourceBytes) - 1), index,
+        "notdec.bsr.bit");
+  }
+
+  llvm::Value *oldDestination = read(spec.DestinationReg);
+  llvm::Value *newDestination = resize(index, spec.DestinationReg.Size);
+  if (spec.DestinationReg.Size > spec.Destination.Size &&
+      !(spec.Destination.Size == 4 && spec.DestinationReg.Size == 8)) {
+    // x86-64 的 16 位写保留目的寄存器高 48 位；只有 32 位写按 x86-64
+    // 规则清零高 32 位（上面 resize 的 zext 已经完成）。
+    unsigned fullBits = bitWidth(spec.DestinationReg.Size);
+    unsigned lowBits = bitWidth(spec.Destination.Size);
+    llvm::APInt keepMask =
+        llvm::APInt::getHighBitsSet(fullBits, fullBits - lowBits);
+    llvm::Value *kept = Builder.CreateAnd(
+        oldDestination,
+        llvm::ConstantInt::get(intType(spec.DestinationReg.Size), keepMask));
+    newDestination = Builder.CreateOr(kept, newDestination);
+  }
+  llvm::Value *selected = Builder.CreateSelect(
+      isZero, oldDestination, newDestination, "notdec.bitscan.dst");
+  write(spec.DestinationReg, selected);
+
+  llvm::Value *zeroFlagValue = resize(isZero, spec.ZeroFlag.Size);
+  write(spec.ZeroFlag, zeroFlagValue);
+
+  auto doneIt = BlockForStart.find(spec.DoneIndex);
+  if (doneIt == BlockForStart.end()) {
+    errorMessage = "bit scan done block is missing";
+    return false;
+  }
+  Builder.CreateBr(doneIt->second);
+  return true;
+}
+
 // 选出需要物化为 alloca 的 unique 区间：同一 native 块内部、由指令内
 // CBRANCH/BRANCH 边构成的循环（bsr/bsf 的 <start> 回边）里被读写过的
 // unique。块按 op 顺序线性 lowering，循环头先于回边体生成，头部的读若走
@@ -675,6 +1023,7 @@ bool PcodeLowerer::nativeConditionalTrueTarget(size_t blockIndex, uint64_t targe
 // SSA 缓存快速路径不变。
 void PcodeLowerer::prepareMaterializedUniques(const PcodeProgram &program) {
   MaterializedUniqueSlots.clear();
+  prepareBitScanGroups(program);
   if (!usesNativeCfg() || BlockStarts.size() < 2) {
     return;
   }
@@ -804,7 +1153,8 @@ void PcodeLowerer::prepareMaterializedUniques(const PcodeProgram &program) {
       continue;
     }
     for (size_t index = BlockStarts[seg]; index < BlockEnds[seg]; ++index) {
-      if (SuppressedPcodeOpIndices.count(index) != 0 || inX87Group(index)) {
+      if (SuppressedPcodeOpIndices.count(index) != 0 || inX87Group(index) ||
+          bitScanGroupForOp(index) != nullptr) {
         continue;
       }
       const PcodeOpView &op = program.Ops[index];
@@ -940,6 +1290,20 @@ llvm::Value *PcodeLowerer::asCondition(llvm::Value *value) {
 bool PcodeLowerer::lowerTerminator(size_t blockIndex, size_t opIndex, const PcodeOpView &op,
                        llvm::BasicBlock *fallthrough,
                        std::string &errorMessage) {
+    if (const BitScanGroupSpec *spec = bitScanGroupForOp(opIndex)) {
+      if (opIndex == spec->FirstTerminator) {
+        return lowerBitScan(*spec, errorMessage);
+      }
+      auto doneIt = BlockForStart.find(spec->DoneIndex);
+      if (doneIt == BlockForStart.end()) {
+        errorMessage = "bit scan done block is missing";
+        return false;
+      }
+      // 其余指令内循环块已经被入口块直接跳到 done 旁路，保持不可达但
+      // 有合法终结符即可，随后 EliminateUnreachableBlocks 会删掉它们。
+      Builder.CreateBr(doneIt->second);
+      return true;
+    }
     switch (op.Opcode) {
     case PcodeOpcode::Branch: {
       if (!requireInputCount(op, 1, errorMessage)) {
