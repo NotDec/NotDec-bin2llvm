@@ -69,4 +69,10 @@
 ---
 
 ## Execution Log
-(Updated by Reviewer after each DSH ticket audit & linear fast-forward merge.)
+- [x] **P0-T1 (`fix-sse-packss-userops`, `30784bf`)**: Merged (linear fast-forward). Implemented signed-saturating packed vector lowering for x86 SSE/MMX `packssdw` (userop 131) & `packsswb` (userop 130) in `lib/core/PcodeLowererOps.cpp` (+88 lines) with 5 new unit tests in `tests/pcode_to_llvm_test.cpp` (+364 lines). Verified `pcode_to_llvm_test` (81/81 pass, exit 0).
+- [x] **P0-T3 (`fix-os-prologue-push-rax-padslot`, `f27a0e5`)**: Merged (linear fast-forward). Added sound x86-64 `-Os` prologue `push %rax` dead entry-store removal with an 8-byte must-initialized forward bitmask fixpoint and full vararg/ABI/local-def guards in `lib/passes/stack/NativeStackPadSlot.cpp` (+425 lines) + 6 new unit tests in `tests/native_stack_pad_slot_test.cpp` (+437 lines). Verified `native_stack_pad_slot_test` (pass, exit 0).
+- [x] **P0-T2 (`fix-relro-got-ext-fnptr-in-cpp`, `934a2a5`)**: Audited initial DSH output, caught a `thread_local` global-state shortcut, dispatched focused follow-up `P0-T2b` to replace it with explicit `isRelroImmutable` plumbing from `buildNativeAddressResolver` → `NativeAddressResolver::addIndirectExternalFunctionSlot` → `!notdec.relocation.function_pointer` → `NativeFunctionPointerPromotion` (folding pointer-width loads from immutable RELRO GOT slots to `ptrtoint @target` / `@target`, with mismatched-callee guard). Merged (linear fast-forward) with 4 new positive/negative unit tests in `tests/native_linker_test.cpp`. Verified `native_linker_test` (pass, exit 0).
+
+### Next Steps
+- Build `notdec-native-llvm` once on `main` (`934a2a5`) and run milestone verification on representative binaries (`O2/chmod::strmode`, `O0/dir::strcmp_name`, `Os/b2sum::xdectoumax`) + affected Wave 6 coreutils slice.
+- Next P0/P1 batch: `BSR` zero-input preservation (`randperm_bound`, 3x), audit & retire Phase 3 `augmentShapesForCrossRegisterEntryVarArgTails` after confirming Phase 2 covers all cases, and triage Cluster 4 non-provenance failures (`get_stat_atime_ns`, `base2msbf_encode`, `direct_mode`, `out_string`, `out_uint`).
