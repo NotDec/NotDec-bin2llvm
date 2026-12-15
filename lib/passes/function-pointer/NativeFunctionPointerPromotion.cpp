@@ -12,6 +12,7 @@
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/Instructions.h"
+#include "llvm/IR/Metadata.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/Operator.h"
 
@@ -49,6 +50,52 @@ functionFromPointerToIntConstant(llvm::Value *value) {
     return std::nullopt;
   }
   return function;
+}
+
+std::optional<uint64_t> metadataOperandUint64(const llvm::MDOperand &operand) {
+  auto *constant =
+      llvm::dyn_cast_or_null<llvm::ConstantAsMetadata>(operand.get());
+  if (constant == nullptr) {
+    return std::nullopt;
+  }
+  auto *integer =
+      llvm::dyn_cast_or_null<llvm::ConstantInt>(constant->getValue());
+  if (integer == nullptr || integer->getBitWidth() > 64) {
+    return std::nullopt;
+  }
+  return integer->getZExtValue();
+}
+
+// The metadata reader exposes only resolved Function pointers, but a RELRO
+// GOT slot can name an external function that has no declaration in the
+// module yet (for example a single-function lift snippet).  Keep the metadata
+// target names available so such a declaration can be materialized lazily
+// when a foldable load actually references it.
+std::map<uint64_t, std::string> metadataFunctionNames(llvm::Module &module) {
+  std::map<uint64_t, std::string> names;
+  llvm::NamedMDNode *named =
+      module.getNamedMetadata("notdec.relocation.function_pointer");
+  if (named == nullptr) {
+    return names;
+  }
+  for (const llvm::MDNode *node : named->operands()) {
+    if (node == nullptr ||
+        (node->getNumOperands() != 3 && node->getNumOperands() != 4)) {
+      continue;
+    }
+    auto address = metadataOperandUint64(node->getOperand(0));
+    auto width = metadataOperandUint64(node->getOperand(1));
+    auto *name = llvm::dyn_cast<llvm::MDString>(node->getOperand(2).get());
+    if (!address || !width || name == nullptr) {
+      continue;
+    }
+    if (node->getNumOperands() == 4 &&
+        !metadataOperandUint64(node->getOperand(3))) {
+      continue;
+    }
+    names[*address] = name->getString().str();
+  }
+  return names;
 }
 
 // A constant anchor inside an integer address chain: the only constant leaf
@@ -169,6 +216,7 @@ AddressChain analyzePointerChain(llvm::Value *pointer,
 
 struct SlotState {
   llvm::Function *Target = nullptr;
+  std::string TargetName;
   std::set<llvm::Function *> Targets;
   bool UnknownWrite = false;
   bool Escaped = false;
@@ -182,11 +230,16 @@ class PromotionAnalysis {
 public:
   explicit PromotionAnalysis(llvm::Module &module)
       : Layout(module.getDataLayout()) {
+    std::map<uint64_t, std::string> names = metadataFunctionNames(module);
     for (const NativeFunctionPointerSlotInfo &slot :
          readNativeFunctionPointerMetadata(module)) {
       SlotState state;
       state.Target = slot.Target;
       state.IsRelroImmutable = slot.IsRelroImmutable;
+      auto nameIt = names.find(slot.Address);
+      if (nameIt != names.end()) {
+        state.TargetName = nameIt->second;
+      }
       if (slot.Target != nullptr) {
         state.Targets.insert(slot.Target);
       }
@@ -201,6 +254,11 @@ public:
   bool empty() const { return Slots.empty(); }
 
   const SlotState *stateFor(uint64_t address) const {
+    auto it = Slots.find(address);
+    return it == Slots.end() ? nullptr : &it->second;
+  }
+
+  SlotState *mutableStateFor(uint64_t address) {
     auto it = Slots.find(address);
     return it == Slots.end() ? nullptr : &it->second;
   }
@@ -342,6 +400,66 @@ void promoteCall(llvm::CallInst &oldCall, llvm::Function &target) {
   oldCall.eraseFromParent();
 }
 
+// A load that directly feeds an indirect call is still a sound constant to
+// fold, but replacing it turns the call into a direct call to @target.  If
+// @target is an external declaration whose signature differs from the call's
+// own function type, skip the load fold to preserve the existing indirect
+// external call typing invariants.
+bool loadFeedsMismatchedExternalCallee(llvm::LoadInst &load,
+                                       llvm::Function &target) {
+  if (!target.isDeclaration()) {
+    return false;
+  }
+  llvm::SmallVector<llvm::Value *, 8> worklist;
+  std::set<llvm::Value *> visited;
+  worklist.push_back(&load);
+  while (!worklist.empty()) {
+    llvm::Value *value = worklist.pop_back_val();
+    if (!visited.insert(value).second) {
+      continue;
+    }
+    for (llvm::Use &use : value->uses()) {
+      llvm::User *user = use.getUser();
+      if (auto *call = llvm::dyn_cast<llvm::CallBase>(user)) {
+        if (call->getCalledOperand() == value &&
+            call->getFunctionType() != target.getFunctionType()) {
+          return true;
+        }
+        continue;
+      }
+      if (auto *cast = llvm::dyn_cast<llvm::CastInst>(user)) {
+        switch (cast->getOpcode()) {
+        case llvm::Instruction::IntToPtr:
+        case llvm::Instruction::BitCast:
+        case llvm::Instruction::PtrToInt:
+        case llvm::Instruction::Trunc:
+        case llvm::Instruction::ZExt:
+        case llvm::Instruction::SExt:
+          worklist.push_back(cast);
+          break;
+        default:
+          break;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+llvm::Function *getOrInsertDeclaration(llvm::Module &module,
+                                       const std::string &name) {
+  if (name.empty()) {
+    return nullptr;
+  }
+  if (llvm::Function *existing = module.getFunction(name)) {
+    return existing;
+  }
+  auto *functionType = llvm::FunctionType::get(
+      llvm::Type::getVoidTy(module.getContext()), false);
+  llvm::FunctionCallee callee = module.getOrInsertFunction(name, functionType);
+  return llvm::dyn_cast_or_null<llvm::Function>(callee.getCallee());
+}
+
 } // namespace
 
 NativeFunctionPointerPromotionSummary runNativeFunctionPointerPromotion(
@@ -394,6 +512,83 @@ NativeFunctionPointerPromotionSummary runNativeFunctionPointerPromotion(
     }
     promoteCall(*call, *target);
     ++summary.IndirectCallsPromoted;
+  }
+
+  // A RELRO-frozen slot with a single known target always holds that target's
+  // address at runtime.  Fold ordinary pointer-width loads from the exact
+  // constant slot address into the symbol value, including external function
+  // declarations (for example strcmp@GOT in a read-only .got).
+  const llvm::DataLayout &layout = module.getDataLayout();
+  const unsigned pointerBits = layout.getPointerSizeInBits(0);
+  for (llvm::Function &function : module) {
+    if (function.isDeclaration()) {
+      continue;
+    }
+    std::vector<llvm::LoadInst *> loads;
+    for (llvm::Instruction &instruction : llvm::instructions(function)) {
+      if (auto *load = llvm::dyn_cast<llvm::LoadInst>(&instruction)) {
+        loads.push_back(load);
+      }
+    }
+    for (llvm::LoadInst *load : loads) {
+      if (load->isVolatile() || load->isAtomic()) {
+        continue;
+      }
+      if (load->getPointerAddressSpace() != 0) {
+        continue;
+      }
+      llvm::Type *loadedType = load->getType();
+      const bool isPointerLoad = loadedType->isPointerTy();
+      if (isPointerLoad) {
+        if (loadedType->getPointerAddressSpace() != 0) {
+          continue;
+        }
+      } else if (!loadedType->isIntegerTy() ||
+                 loadedType->getIntegerBitWidth() != pointerBits) {
+        continue;
+      }
+      AddressChain chain = analyzePointerChain(load->getPointerOperand(),
+                                               layout, 0);
+      if (!chain.Valid || chain.Dynamic) {
+        continue;
+      }
+      SlotState *state = analysis.mutableStateFor(chain.Base);
+      if (state == nullptr || !state->IsRelroImmutable ||
+          state->UnknownWrite) {
+        continue;
+      }
+      if (state->Targets.size() > 1) {
+        continue;
+      }
+      if (state->Target == nullptr && !state->TargetName.empty()) {
+        llvm::Function *materialized =
+            getOrInsertDeclaration(module, state->TargetName);
+        if (materialized == nullptr) {
+          continue;
+        }
+        state->Target = materialized;
+        state->Targets.insert(materialized);
+      }
+      if (state->Targets.size() != 1) {
+        continue;
+      }
+      llvm::Function *target = *state->Targets.begin();
+      if (loadFeedsMismatchedExternalCallee(*load, *target)) {
+        continue;
+      }
+      llvm::Constant *replacement = nullptr;
+      if (isPointerLoad) {
+        if (loadedType != target->getType()) {
+          continue;
+        }
+        replacement = target;
+      } else {
+        replacement = llvm::ConstantExpr::getPtrToInt(target, loadedType);
+      }
+      load->replaceAllUsesWith(replacement);
+      load->eraseFromParent();
+      ++summary.RelroLoadsFolded;
+    }
   }
 
   for (const NativeFunctionPointerSlotInfo &slot :

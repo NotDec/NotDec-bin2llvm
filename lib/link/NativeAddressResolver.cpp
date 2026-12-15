@@ -24,8 +24,13 @@ void NativeAddressResolver::addPcThunk(uint64_t entry, std::string regName) {
 }
 
 void NativeAddressResolver::addIndirectExternalFunctionSlot(
-    uint64_t slotVA, std::string llvmName) {
+    uint64_t slotVA, std::string llvmName, bool isRelroImmutable) {
   IndirectExternalFunctionSlots_[slotVA] = std::move(llvmName);
+  if (!isRelroImmutable) {
+    return;
+  }
+  RelocatedInternalFunctionSlots_[slotVA] =
+      RelocatedSlotEntry{IndirectExternalFunctionSlots_[slotVA], true};
 }
 
 void NativeAddressResolver::addRelocatedInternalFunctionSlot(
@@ -240,7 +245,10 @@ ResolvedMemorySlot NativeAddressResolver::resolveStaticMemory(
   if (externalFn != IndirectExternalFunctionSlots_.end()) {
     result.SlotKind = ResolvedMemorySlot::Kind::GotExternalFunction;
     result.Name = externalFn->second;
-    result.IsRelroImmutable = false;
+    auto relocated = RelocatedInternalFunctionSlots_.find(slotVA);
+    result.IsRelroImmutable =
+        relocated != RelocatedInternalFunctionSlots_.end() &&
+        relocated->second.IsRelroImmutable;
     return result;
   }
 

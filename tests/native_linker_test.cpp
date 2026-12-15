@@ -1,5 +1,19 @@
+#include "notdec-bin2llvm/discovery/NativeAnalysis.h"
+#include "notdec-bin2llvm/elf/NativeRelocationMetadata.h"
 #include "notdec-bin2llvm/link/NativeAddressResolver.h"
 #include "notdec-bin2llvm/link/NativeLinkedImage.h"
+#include "notdec-bin2llvm/passes/function-pointer/NativeFunctionPointerPromotion.h"
+
+#include "llvm/IR/Constants.h"
+#include "llvm/IR/DerivedTypes.h"
+#include "llvm/IR/Function.h"
+#include "llvm/IR/IRBuilder.h"
+#include "llvm/IR/InstIterator.h"
+#include "llvm/IR/Instructions.h"
+#include "llvm/IR/LLVMContext.h"
+#include "llvm/IR/Module.h"
+#include "llvm/IR/Verifier.h"
+#include "llvm/Support/raw_ostream.h"
 
 #include <LIEF/ELF/Binary.hpp>
 #include <LIEF/ELF/Parser.hpp>
@@ -133,6 +147,7 @@ bool testResolverIndirectAndStaticMemory() {
 
   NativeAddressResolver resolver;
   resolver.addIndirectExternalFunctionSlot(0x500000, "ext_fn");
+  resolver.addIndirectExternalFunctionSlot(0x505000, "relro_ext_fn", true);
   resolver.addRelocatedInternalFunctionSlot(0x501000, "app_fn", true);
   resolver.addRelocatedInternalFunctionSlot(0x502000, "app_fn", false);
   resolver.addCopyExternalDataSlot(0x503000, "stdout");
@@ -182,8 +197,26 @@ bool testResolverIndirectAndStaticMemory() {
       resolver.resolveStaticMemory(0x500000, 8, false);
   ok &= expectTrue(gotFn.SlotKind ==
                        ResolvedMemorySlot::Kind::GotExternalFunction &&
-                   gotFn.Name == "ext_fn",
+                   gotFn.Name == "ext_fn" && !gotFn.IsRelroImmutable,
                    "static GOT external function not resolved");
+
+  ResolvedMemorySlot relroGotFn =
+      resolver.resolveStaticMemory(0x505000, 8, false);
+  ok &= expectTrue(
+      relroGotFn.SlotKind == ResolvedMemorySlot::Kind::GotExternalFunction &&
+          relroGotFn.Name == "relro_ext_fn" && relroGotFn.IsRelroImmutable,
+      "static RELRO GOT external function not resolved as immutable");
+  auto relroExternalIt =
+      resolver.relocatedInternalFunctionSlots().find(0x505000);
+  ok &= expectTrue(
+      relroExternalIt != resolver.relocatedInternalFunctionSlots().end() &&
+          relroExternalIt->second.Name == "relro_ext_fn" &&
+          relroExternalIt->second.IsRelroImmutable,
+      "explicit RELRO external slot not mirrored into relocated slots");
+  ok &= expectTrue(
+      resolver.relocatedInternalFunctionSlots().find(0x500000) ==
+          resolver.relocatedInternalFunctionSlots().end(),
+      "mutable external slot unexpectedly mirrored into relocated slots");
 
   ResolvedMemorySlot relroSlot =
       resolver.resolveStaticMemory(0x501000, 8, false);
@@ -346,6 +379,14 @@ struct SyntheticPltGotStubSpec {
   bool Cet;
 };
 
+struct SyntheticPltGotOptions {
+  // Make the covering PT_LOAD writable (as in a real data segment) so RELRO
+  // coverage can be toggled independently.
+  bool WritableLoad = false;
+  // Add a PT_GNU_RELRO segment covering the .got GLOB_DAT slots.
+  bool RelroGot = false;
+};
+
 struct SyntheticPltGotElf {
   std::vector<uint8_t> Bytes;
   uint64_t PltGotSize = 0;
@@ -376,7 +417,8 @@ uint64_t alignUp8(uint64_t value, uint64_t alignment) {
 }
 
 SyntheticPltGotElf
-buildSyntheticPltGotElf(const std::vector<SyntheticPltGotStubSpec> &stubs) {
+buildSyntheticPltGotElf(const std::vector<SyntheticPltGotStubSpec> &stubs,
+                        SyntheticPltGotOptions options = {}) {
   SyntheticPltGotElf result;
   for (const SyntheticPltGotStubSpec &stub : stubs) {
     result.PltGotSize += stub.Cet ? 16 : 8;
@@ -407,7 +449,8 @@ buildSyntheticPltGotElf(const std::vector<SyntheticPltGotStubSpec> &stubs) {
   const uint32_t shNameShstrtab = addShName(".shstrtab");
 
   // Section layout (VA == file offset for every section).
-  uint64_t cursor = 64 + 2 * 56; // ELF header + 2 program headers
+  const uint16_t programHeaderCount = options.RelroGot ? 3 : 2;
+  uint64_t cursor = 64 + programHeaderCount * 56;
   auto nextOffset = [&cursor](uint64_t size, uint64_t alignment) {
     cursor = alignUp8(cursor, alignment);
     uint64_t offset = cursor;
@@ -510,14 +553,15 @@ buildSyntheticPltGotElf(const std::vector<SyntheticPltGotStubSpec> &stubs) {
   putU32(bytes, 48, 0); // e_flags
   putU16(bytes, 52, 64); // e_ehsize
   putU16(bytes, 54, 56); // e_phentsize
-  putU16(bytes, 56, 2); // e_phnum
+  putU16(bytes, 56, programHeaderCount); // e_phnum
   putU16(bytes, 58, 64); // e_shentsize
   putU16(bytes, 60, 8); // e_shnum
   putU16(bytes, 62, 7); // e_shstrndx
 
-  // Program headers: one PT_LOAD (R+X) over the whole file and PT_DYNAMIC.
+  // Program headers: one PT_LOAD (R+X, optionally R+W+X) over the whole file
+  // and PT_DYNAMIC, plus an optional PT_GNU_RELRO over .got.
   putU32(bytes, 64, 1); // PT_LOAD
-  putU32(bytes, 68, 5); // PF_R | PF_X
+  putU32(bytes, 68, options.WritableLoad ? 7 : 5); // PF_R | PF_W? | PF_X
   putU64(bytes, 72, 0); // p_offset
   putU64(bytes, 80, 0); // p_vaddr
   putU64(bytes, 88, 0); // p_paddr
@@ -532,6 +576,17 @@ buildSyntheticPltGotElf(const std::vector<SyntheticPltGotStubSpec> &stubs) {
   putU64(bytes, 152, 8 * 16); // p_filesz
   putU64(bytes, 160, 8 * 16); // p_memsz
   putU64(bytes, 168, 8); // p_align
+  if (options.RelroGot) {
+    const uint64_t relroBase = 64 + 2 * 56;
+    putU32(bytes, relroBase, 0x6474e552); // PT_GNU_RELRO
+    putU32(bytes, relroBase + 4, 4); // PF_R
+    putU64(bytes, relroBase + 8, gotOff); // p_offset
+    putU64(bytes, relroBase + 16, gotOff); // p_vaddr
+    putU64(bytes, relroBase + 24, gotOff); // p_paddr
+    putU64(bytes, relroBase + 32, stubs.size() * 8); // p_filesz
+    putU64(bytes, relroBase + 40, stubs.size() * 8); // p_memsz
+    putU64(bytes, relroBase + 48, 8); // p_align
+  }
 
   // Section headers.
   auto putShdr = [&bytes, shoff](size_t index, uint32_t name, uint32_t type,
@@ -653,6 +708,396 @@ bool testLinkedImagePltGotStubForms() {
   return ok;
 }
 
+std::unique_ptr<LIEF::ELF::Binary>
+parseSyntheticElf(const char *tag, const SyntheticPltGotElf &elf) {
+  std::string fileName =
+      std::string("notdec-native-linker-test-") + tag + ".elf";
+  std::error_code ec;
+  std::filesystem::path path =
+      std::filesystem::temp_directory_path(ec) / fileName;
+  if (ec) {
+    std::cerr << "cannot locate temp directory for " << tag << '\n';
+    return nullptr;
+  }
+  {
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    if (!out) {
+      std::cerr << "cannot write synthetic ELF for " << tag << '\n';
+      return nullptr;
+    }
+    out.write(reinterpret_cast<const char *>(elf.Bytes.data()),
+              static_cast<std::streamsize>(elf.Bytes.size()));
+    if (!out) {
+      std::cerr << "failed writing synthetic ELF for " << tag << '\n';
+      return nullptr;
+    }
+  }
+  auto binary = parseFixture(path.string());
+  std::filesystem::remove(path, ec);
+  return binary;
+}
+
+bool testRelroExternalGOTLoadFolds() {
+  llvm::LLVMContext context;
+  llvm::Module module("relro-got-ext-fnptr", context);
+  module.setDataLayout("e-p:64:64");
+  auto *voidType = llvm::Type::getVoidTy(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  llvm::Function *strcmpDecl = llvm::Function::Create(
+      llvm::FunctionType::get(voidType, false),
+      llvm::GlobalValue::ExternalLinkage, "strcmp", module);
+  llvm::Function *useU64 = llvm::Function::Create(
+      llvm::FunctionType::get(voidType, {i64Type}, false),
+      llvm::GlobalValue::ExternalLinkage, "use_u64", module);
+  llvm::Function *usePtr = llvm::Function::Create(
+      llvm::FunctionType::get(voidType, {ptrType}, false),
+      llvm::GlobalValue::ExternalLinkage, "use_ptr", module);
+  llvm::Function *caller = llvm::Function::Create(
+      llvm::FunctionType::get(voidType, false),
+      llvm::GlobalValue::ExternalLinkage, "caller", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Constant *slotAddress = llvm::ConstantExpr::getIntToPtr(
+      llvm::ConstantInt::get(i64Type, 0x27fa0), ptrType);
+  llvm::LoadInst *intLoad = builder.CreateLoad(i64Type, slotAddress);
+  intLoad->setAlignment(llvm::Align(1));
+  builder.CreateCall(useU64, {intLoad});
+  llvm::LoadInst *ptrLoad = builder.CreateLoad(ptrType, slotAddress);
+  ptrLoad->setAlignment(llvm::Align(1));
+  builder.CreateCall(usePtr, {ptrLoad});
+  builder.CreateRetVoid();
+
+  std::vector<notdec::bin2llvm::NativeFunctionPointerSlot> slots = {
+      {0x27fa0, 8, "strcmp", true}};
+  notdec::bin2llvm::attachNativeFunctionPointerMetadata(module, slots);
+  auto summary = notdec::bin2llvm::runNativeFunctionPointerPromotion(module);
+
+  bool sawFoldedU64 = false;
+  bool sawFoldedPtr = false;
+  unsigned remainingLoads = 0;
+  for (llvm::Instruction &inst : llvm::instructions(*caller)) {
+    if (llvm::isa<llvm::LoadInst>(&inst)) {
+      ++remainingLoads;
+    }
+    auto *call = llvm::dyn_cast<llvm::CallInst>(&inst);
+    if (call == nullptr || call->arg_size() != 1) {
+      continue;
+    }
+    if (call->getCalledFunction() == useU64) {
+      auto *expression =
+          llvm::dyn_cast<llvm::ConstantExpr>(call->getArgOperand(0));
+      sawFoldedU64 = expression != nullptr &&
+                     expression->getOpcode() == llvm::Instruction::PtrToInt &&
+                     expression->getOperand(0) == strcmpDecl &&
+                     expression->getType() == i64Type;
+    } else if (call->getCalledFunction() == usePtr) {
+      sawFoldedPtr = call->getArgOperand(0) == strcmpDecl;
+    }
+  }
+
+  return expectTrue(summary.RelroLoadsFolded == 2,
+                    "RELRO external GOT loads did not fold") &&
+         expectTrue(summary.SlotsWithKnownSingleTarget == 1,
+                    "RELRO external slot was not recognized") &&
+         expectTrue(remainingLoads == 0,
+                    "RELRO external GOT load remained in IR") &&
+         expectTrue(sawFoldedU64,
+                    "i64 RELRO load did not fold to ptrtoint @strcmp") &&
+         expectTrue(sawFoldedPtr,
+                    "ptr RELRO load did not fold to @strcmp") &&
+         expectTrue(!llvm::verifyModule(module, &llvm::errs()),
+                    "module failed verifier after RELRO GOT load fold");
+}
+
+bool testMutableGOTSlotDoesNotFold() {
+  llvm::LLVMContext context;
+  llvm::Module module("mutable-got-ext-fnptr", context);
+  module.setDataLayout("e-p:64:64");
+  auto *voidType = llvm::Type::getVoidTy(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  llvm::Function::Create(llvm::FunctionType::get(voidType, false),
+                         llvm::GlobalValue::ExternalLinkage, "strcmp", module);
+  llvm::Function *useU64 = llvm::Function::Create(
+      llvm::FunctionType::get(voidType, {i64Type}, false),
+      llvm::GlobalValue::ExternalLinkage, "use_u64", module);
+  llvm::Function *caller = llvm::Function::Create(
+      llvm::FunctionType::get(voidType, false),
+      llvm::GlobalValue::ExternalLinkage, "caller", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Constant *slotAddress = llvm::ConstantExpr::getIntToPtr(
+      llvm::ConstantInt::get(i64Type, 0x27fa8), ptrType);
+  llvm::LoadInst *load = builder.CreateLoad(i64Type, slotAddress);
+  load->setAlignment(llvm::Align(1));
+  builder.CreateCall(useU64, {load});
+  builder.CreateRetVoid();
+
+  std::vector<notdec::bin2llvm::NativeFunctionPointerSlot> slots = {
+      {0x27fa8, 8, "strcmp", false}};
+  notdec::bin2llvm::attachNativeFunctionPointerMetadata(module, slots);
+  auto summary = notdec::bin2llvm::runNativeFunctionPointerPromotion(module);
+
+  bool sawUnfoldedLoad = false;
+  for (llvm::Instruction &inst : llvm::instructions(*caller)) {
+    if (auto *call = llvm::dyn_cast<llvm::CallInst>(&inst)) {
+      if (call->getCalledFunction() == useU64 &&
+          llvm::isa<llvm::LoadInst>(call->getArgOperand(0))) {
+        sawUnfoldedLoad = true;
+      }
+    }
+  }
+  return expectTrue(summary.RelroLoadsFolded == 0,
+                    "mutable GOT slot load was folded") &&
+         expectTrue(sawUnfoldedLoad,
+                    "mutable GOT slot load was replaced in IR") &&
+         expectTrue(!llvm::verifyModule(module, &llvm::errs()),
+                    "module failed verifier after mutable GOT test");
+}
+
+bool testRelroSlotGuardsDoNotFold() {
+  llvm::LLVMContext context;
+  llvm::Module module("relro-got-guards", context);
+  module.setDataLayout("e-p:64:64");
+  auto *voidType = llvm::Type::getVoidTy(context);
+  auto *i32Type = llvm::Type::getInt32Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  llvm::Function::Create(llvm::FunctionType::get(voidType, false),
+                         llvm::GlobalValue::ExternalLinkage, "strcmp", module);
+  llvm::Function *useU64 = llvm::Function::Create(
+      llvm::FunctionType::get(voidType, {i64Type}, false),
+      llvm::GlobalValue::ExternalLinkage, "use_u64", module);
+  llvm::Function *useI32 = llvm::Function::Create(
+      llvm::FunctionType::get(voidType, {i32Type}, false),
+      llvm::GlobalValue::ExternalLinkage, "use_i32", module);
+  auto slotPointer = [&](uint64_t address) {
+    return llvm::ConstantExpr::getIntToPtr(
+        llvm::ConstantInt::get(i64Type, address), ptrType);
+  };
+
+  {
+    llvm::Function *f = llvm::Function::Create(
+        llvm::FunctionType::get(voidType, false),
+        llvm::GlobalValue::ExternalLinkage, "unknown_write", module);
+    llvm::BasicBlock *entry = llvm::BasicBlock::Create(context, "entry", f);
+    llvm::IRBuilder<> builder(entry);
+    llvm::LoadInst *load =
+        builder.CreateLoad(i64Type, slotPointer(0x27fb0));
+    builder.CreateCall(useU64, {load});
+    builder.CreateStore(llvm::ConstantInt::get(i64Type, 0),
+                        slotPointer(0x27fb0));
+    builder.CreateRetVoid();
+  }
+  {
+    llvm::Function *f = llvm::Function::Create(
+        llvm::FunctionType::get(voidType, false),
+        llvm::GlobalValue::ExternalLinkage, "narrow_load", module);
+    llvm::BasicBlock *entry = llvm::BasicBlock::Create(context, "entry", f);
+    llvm::IRBuilder<> builder(entry);
+    llvm::LoadInst *load =
+        builder.CreateLoad(i32Type, slotPointer(0x27fb8));
+    builder.CreateCall(useI32, {load});
+    builder.CreateRetVoid();
+  }
+  {
+    llvm::Function *f = llvm::Function::Create(
+        llvm::FunctionType::get(voidType, false),
+        llvm::GlobalValue::ExternalLinkage, "volatile_load", module);
+    llvm::BasicBlock *entry = llvm::BasicBlock::Create(context, "entry", f);
+    llvm::IRBuilder<> builder(entry);
+    llvm::LoadInst *load =
+        builder.CreateLoad(i64Type, slotPointer(0x27fc0));
+    load->setVolatile(true);
+    builder.CreateCall(useU64, {load});
+    builder.CreateRetVoid();
+  }
+  {
+    llvm::Function *f = llvm::Function::Create(
+        llvm::FunctionType::get(voidType, {i64Type}, false),
+        llvm::GlobalValue::ExternalLinkage, "dynamic_load", module);
+    llvm::BasicBlock *entry = llvm::BasicBlock::Create(context, "entry", f);
+    llvm::IRBuilder<> builder(entry);
+    llvm::Value *address = builder.CreateAdd(
+        llvm::ConstantInt::get(i64Type, 0x27fc8), f->getArg(0));
+    llvm::Value *pointer = builder.CreateIntToPtr(address, ptrType);
+    llvm::LoadInst *load = builder.CreateLoad(i64Type, pointer);
+    builder.CreateCall(useU64, {load});
+    builder.CreateRetVoid();
+  }
+  {
+    llvm::Function *f = llvm::Function::Create(
+        llvm::FunctionType::get(voidType, false),
+        llvm::GlobalValue::ExternalLinkage, "mismatched_callee", module);
+    llvm::BasicBlock *entry = llvm::BasicBlock::Create(context, "entry", f);
+    llvm::IRBuilder<> builder(entry);
+    llvm::LoadInst *load =
+        builder.CreateLoad(i64Type, slotPointer(0x27fd0));
+    llvm::Value *callee = builder.CreateIntToPtr(load, ptrType);
+    auto *callType = llvm::FunctionType::get(
+        i32Type, {i64Type, i64Type}, false);
+    builder.CreateCall(callType, callee,
+                       {llvm::ConstantInt::get(i64Type, 0),
+                        llvm::ConstantInt::get(i64Type, 0)});
+    builder.CreateRetVoid();
+  }
+
+  std::vector<notdec::bin2llvm::NativeFunctionPointerSlot> slots = {
+      {0x27fb0, 8, "strcmp", true},
+      {0x27fb8, 8, "strcmp", true},
+      {0x27fc0, 8, "strcmp", true},
+      {0x27fc8, 8, "strcmp", true},
+      {0x27fd0, 8, "strcmp", true}};
+  notdec::bin2llvm::attachNativeFunctionPointerMetadata(module, slots);
+  auto summary = notdec::bin2llvm::runNativeFunctionPointerPromotion(module);
+
+  unsigned remainingLoads = 0;
+  for (llvm::Function &function : module) {
+    if (function.isDeclaration()) {
+      continue;
+    }
+    for (llvm::Instruction &inst : llvm::instructions(function)) {
+      if (llvm::isa<llvm::LoadInst>(&inst)) {
+        ++remainingLoads;
+      }
+    }
+  }
+  return expectTrue(summary.RelroLoadsFolded == 0,
+                    "guarded RELRO load was folded") &&
+         expectTrue(summary.SlotsWithUnknownWrites == 1,
+                    "unknown write to RELRO slot was not detected") &&
+         expectTrue(summary.IndirectCallsPromoted == 0,
+                    "mismatched external callee call was promoted") &&
+         expectTrue(remainingLoads == 5,
+                    "guarded RELRO load was removed from IR") &&
+         expectTrue(!llvm::verifyModule(module, &llvm::errs()),
+                    "module failed verifier after RELRO guard tests");
+}
+
+bool testRelroGotExternalFunctionMetadataExport() {
+  bool ok = true;
+  SyntheticPltGotOptions relroOptions;
+  relroOptions.WritableLoad = true;
+  relroOptions.RelroGot = true;
+  SyntheticPltGotElf relroElf =
+      buildSyntheticPltGotElf({{"strcmp", true}}, relroOptions);
+  ok &= expectTrue(relroElf.GotAddresses.size() == 1,
+                   "RELRO synthetic ELF missing GOT slot");
+  if (!ok) {
+    return false;
+  }
+  const uint64_t gotAddress = relroElf.GotAddresses[0];
+  auto relroBinary = parseSyntheticElf("relro-got-metadata", relroElf);
+  ok &= expectTrue(relroBinary != nullptr,
+                   "failed to parse RELRO synthetic ELF");
+  if (!relroBinary) {
+    return false;
+  }
+  {
+    NativeProgramState state(*relroBinary);
+    const NativeLinkedImage &image = state.linkedImage();
+    const NativeRelocatedSlot *slot = image.relocationAt(gotAddress);
+    ok &= expectTrue(slot != nullptr &&
+                         slot->Kind == NativeRelocationKind::GlobDat &&
+                         slot->Status == "external" &&
+                         slot->SymbolName == "strcmp" &&
+                         slot->SymbolIsFunction && slot->IsRelroImmutable,
+                     "RELRO GLOB_DAT external function slot not classified");
+    ok &= expectTrue(image.isRelroAddress(gotAddress),
+                     "synthetic PT_GNU_RELRO does not cover .got slot");
+    NativeAddressResolver resolver = buildNativeAddressResolver(state, false);
+    auto relocated = resolver.relocatedInternalFunctionSlots().find(gotAddress);
+    ok &= expectTrue(
+        relocated != resolver.relocatedInternalFunctionSlots().end() &&
+            relocated->second.Name == "strcmp" &&
+            relocated->second.IsRelroImmutable,
+        "RELRO external GLOB_DAT slot missing from metadata source");
+
+    llvm::LLVMContext context;
+    llvm::Module module("relro-got-metadata-export", context);
+    module.setDataLayout("e-p:64:64");
+    auto *voidType = llvm::Type::getVoidTy(context);
+    auto *i64Type = llvm::Type::getInt64Ty(context);
+    auto *ptrType = llvm::PointerType::get(context, 0);
+    llvm::Function *strcmpDecl = llvm::Function::Create(
+        llvm::FunctionType::get(voidType, false),
+        llvm::GlobalValue::ExternalLinkage, "strcmp", module);
+    llvm::Function *useU64 = llvm::Function::Create(
+        llvm::FunctionType::get(voidType, {i64Type}, false),
+        llvm::GlobalValue::ExternalLinkage, "use_u64", module);
+    llvm::Function *caller = llvm::Function::Create(
+        llvm::FunctionType::get(voidType, false),
+        llvm::GlobalValue::ExternalLinkage, "caller", module);
+    llvm::BasicBlock *entry =
+        llvm::BasicBlock::Create(context, "entry", caller);
+    llvm::IRBuilder<> builder(entry);
+    llvm::Constant *slotAddress = llvm::ConstantExpr::getIntToPtr(
+        llvm::ConstantInt::get(i64Type, gotAddress), ptrType);
+    llvm::LoadInst *load = builder.CreateLoad(i64Type, slotAddress);
+    load->setAlignment(llvm::Align(1));
+    builder.CreateCall(useU64, {load});
+    builder.CreateRetVoid();
+
+    std::vector<notdec::bin2llvm::NativeFunctionPointerSlot> slots;
+    for (const auto &[entryAddress, info] :
+         resolver.relocatedInternalFunctionSlots()) {
+      slots.push_back({entryAddress, state.pointerSize(), info.Name,
+                       info.IsRelroImmutable});
+    }
+    notdec::bin2llvm::attachNativeFunctionPointerMetadata(module, slots);
+    auto parsed = notdec::bin2llvm::readNativeFunctionPointerMetadata(module);
+    bool metadataMatches = parsed.size() == 1;
+    for (const auto &slotInfo : parsed) {
+      metadataMatches &= slotInfo.Address == gotAddress &&
+                         slotInfo.Width == 8 &&
+                         slotInfo.Target == strcmpDecl &&
+                         slotInfo.IsRelroImmutable;
+    }
+    ok &= expectTrue(metadataMatches,
+                     "RELRO GLOB_DAT slot not in function_pointer metadata");
+    bool nodesAreFourOperand = true;
+    if (llvm::NamedMDNode *named =
+            module.getNamedMetadata("notdec.relocation.function_pointer")) {
+      nodesAreFourOperand = named->getNumOperands() == 1;
+      for (llvm::MDNode *node : named->operands()) {
+        nodesAreFourOperand &= node != nullptr && node->getNumOperands() == 4;
+      }
+    }
+    ok &= expectTrue(nodesAreFourOperand,
+                     "RELRO external slot metadata is not 4-operand");
+    auto summary = notdec::bin2llvm::runNativeFunctionPointerPromotion(module);
+    ok &= expectTrue(summary.RelroLoadsFolded == 1,
+                     "exported RELRO external slot load did not fold");
+    ok &= expectTrue(!llvm::verifyModule(module, &llvm::errs()),
+                     "module failed verifier after metadata export test");
+  }
+
+  SyntheticPltGotOptions mutableOptions;
+  mutableOptions.WritableLoad = true;
+  SyntheticPltGotElf mutableElf =
+      buildSyntheticPltGotElf({{"strcmp", true}}, mutableOptions);
+  const uint64_t mutableGotAddress = mutableElf.GotAddresses[0];
+  auto mutableBinary = parseSyntheticElf("mutable-got-metadata", mutableElf);
+  ok &= expectTrue(mutableBinary != nullptr,
+                   "failed to parse mutable synthetic ELF");
+  if (mutableBinary) {
+    NativeProgramState state(*mutableBinary);
+    const NativeRelocatedSlot *slot =
+        state.linkedImage().relocationAt(mutableGotAddress);
+    ok &= expectTrue(slot != nullptr && !slot->IsRelroImmutable,
+                     "mutable GOT slot unexpectedly marked RELRO immutable");
+    NativeAddressResolver resolver = buildNativeAddressResolver(state, false);
+    ok &= expectTrue(
+        resolver.relocatedInternalFunctionSlots().find(mutableGotAddress) ==
+            resolver.relocatedInternalFunctionSlots().end(),
+        "mutable GOT slot was recorded as relocated function-pointer slot");
+  }
+  return ok;
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -666,5 +1111,9 @@ int main(int argc, char **argv) {
   ok &= testLinkedImageX86_64(argv[0]);
   ok &= testLinkedImageI386(argv[0]);
   ok &= testLinkedImagePltGotStubForms();
+  ok &= testRelroExternalGOTLoadFolds();
+  ok &= testMutableGOTSlotDoesNotFold();
+  ok &= testRelroSlotGuardsDoNotFold();
+  ok &= testRelroGotExternalFunctionMetadataExport();
   return ok ? EXIT_SUCCESS : EXIT_FAILURE;
 }

@@ -548,13 +548,20 @@ buildNativeAddressResolver(const NativeProgramState &state,
     std::string name = externalNameFor(entry.SymbolName);
     resolver.addExternalPltStub(entry.StubAddress, name);
     if (entry.GotAddress != 0) {
-      resolver.addIndirectExternalFunctionSlot(entry.GotAddress, name);
+      const NativeRelocatedSlot *gotReloc =
+          image.relocationAt(entry.GotAddress);
+      resolver.addIndirectExternalFunctionSlot(
+          entry.GotAddress, name,
+          gotReloc != nullptr && gotReloc->IsRelroImmutable);
     }
   }
 
   if (image.plt0GotSlot()) {
+    const uint64_t gotSlot = *image.plt0GotSlot();
+    const NativeRelocatedSlot *gotReloc = image.relocationAt(gotSlot);
     resolver.addIndirectExternalFunctionSlot(
-        *image.plt0GotSlot(), externalNameFor("notdec_plt0_resolver"));
+        gotSlot, externalNameFor("notdec_plt0_resolver"),
+        gotReloc != nullptr && gotReloc->IsRelroImmutable);
   }
 
   for (const NativeRelocatedSlot &slot : image.relocations()) {
@@ -566,13 +573,15 @@ buildNativeAddressResolver(const NativeProgramState &state,
                                         externalNameFor(slot.SymbolName));
       } else {
         resolver.addIndirectExternalFunctionSlot(
-            slotAddress, externalNameFor(slot.SymbolName));
+            slotAddress, externalNameFor(slot.SymbolName),
+            slot.IsRelroImmutable);
       }
     } else if (slot.Kind == NativeRelocationKind::Absolute &&
                slot.Status == "external" && slot.SymbolIsFunction &&
                !slot.SymbolName.empty()) {
       resolver.addIndirectExternalFunctionSlot(
-          slotAddress, externalNameFor(slot.SymbolName));
+          slotAddress, externalNameFor(slot.SymbolName),
+          slot.IsRelroImmutable);
     } else if (slot.Kind == NativeRelocationKind::Copy &&
                !slot.SymbolName.empty()) {
       resolver.addCopyExternalDataSlot(slotAddress,

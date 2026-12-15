@@ -87,10 +87,13 @@ public:
                            bool isRuntimeGlue = false);
   void addExternalPltStub(uint64_t stubVA, std::string llvmName);
   void addPcThunk(uint64_t entry, std::string regName);
-  void addIndirectExternalFunctionSlot(uint64_t slotVA, std::string llvmName);
+  void addIndirectExternalFunctionSlot(uint64_t slotVA, std::string llvmName,
+                                       bool isRelroImmutable = false);
   // Alias reflecting the GOT nature of an indirect external-function slot.
-  void addGotExternalFunctionSlot(uint64_t slotVA, std::string llvmName) {
-    addIndirectExternalFunctionSlot(slotVA, std::move(llvmName));
+  void addGotExternalFunctionSlot(uint64_t slotVA, std::string llvmName,
+                                  bool isRelroImmutable = false) {
+    addIndirectExternalFunctionSlot(slotVA, std::move(llvmName),
+                                    isRelroImmutable);
   }
   void addRelocatedInternalFunctionSlot(uint64_t slotVA, std::string llvmName,
                                         bool isRelroImmutable);

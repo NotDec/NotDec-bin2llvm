@@ -17,6 +17,7 @@ struct NativeFunctionPointerPromotionOptions {
 struct NativeFunctionPointerPromotionSummary {
   uint64_t IndirectCallsSeen = 0;
   uint64_t IndirectCallsPromoted = 0;
+  uint64_t RelroLoadsFolded = 0;
   uint64_t SlotsWithKnownSingleTarget = 0;
   uint64_t SlotsWithUnknownWrites = 0;
   uint64_t SlotsWithEscapedAddress = 0;
@@ -24,8 +25,10 @@ struct NativeFunctionPointerPromotionSummary {
 };
 
 // Promote indirect calls fed by a relocation function-pointer slot to direct
-// calls.  Slot facts come from !notdec.relocation.function_pointer metadata
-// (see NativeRelocationMetadata.h); the lifted IR itself is not rewritten.
+// calls, and fold pointer-width loads from RELRO-immutable slots with a single
+// known target into ptrtoint(@target) / @target constants.  Slot facts come
+// from !notdec.relocation.function_pointer metadata (see
+// NativeRelocationMetadata.h).
 //
 // The matcher is deliberately small and only handles the common shape
 //
