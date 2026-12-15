@@ -2,8 +2,11 @@
 #include "notdec-bin2llvm/elf/NativeRelocationMetadata.h"
 #include "notdec-bin2llvm/core/PcodeToLLVM.h"
 
+#include "llvm/ADT/APInt.h"
+#include "llvm/Analysis/ConstantFolding.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/Constants.h"
+#include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/IRBuilder.h"
@@ -651,6 +654,362 @@ bool testUnknownUserOpWithoutNamesUsesIndex() {
                 "unnamed userop did not fall back to the index-based name") &&
          expect(!llvm::verifyModule(*module, &llvm::errs()),
                 "module failed verifier after unnamed userop test");
+}
+
+llvm::APInt packedExpectedBits(unsigned bitWidth, uint64_t low,
+                               uint64_t high = 0) {
+  llvm::APInt value(bitWidth, low);
+  if (bitWidth > 64) {
+    value |= llvm::APInt(bitWidth, high).shl(64);
+  }
+  return value;
+}
+
+void appendPackedConstant(notdec::bin2llvm::PcodeProgram &program,
+                          const notdec::bin2llvm::VarnodeView &output,
+                          uint32_t widthBytes, uint64_t low, uint64_t high) {
+  auto appendCopy = [&](const notdec::bin2llvm::VarnodeView &dest,
+                        uint64_t value) {
+    notdec::bin2llvm::PcodeOpView copy;
+    copy.Address = 0x1000;
+    copy.InstructionSize = 4;
+    copy.Opcode = notdec::bin2llvm::PcodeOpcode::Copy;
+    copy.OpcodeName = "COPY";
+    copy.Output = dest;
+    copy.Inputs.push_back(constVarnode(value, 8));
+    program.Ops.push_back(copy);
+  };
+
+  if (widthBytes == 8) {
+    appendCopy(output, low);
+    return;
+  }
+  // 128-bit constant: PIECE(high64, low64), matching little-endian lane order.
+  const notdec::bin2llvm::VarnodeView highVarnode =
+      uniqueVarnode(output.Offset + 0x10, 8);
+  const notdec::bin2llvm::VarnodeView lowVarnode =
+      uniqueVarnode(output.Offset + 0x18, 8);
+  appendCopy(highVarnode, high);
+  appendCopy(lowVarnode, low);
+
+  notdec::bin2llvm::PcodeOpView piece;
+  piece.Address = 0x1000;
+  piece.InstructionSize = 4;
+  piece.Opcode = notdec::bin2llvm::PcodeOpcode::Piece;
+  piece.OpcodeName = "PIECE";
+  piece.Output = output;
+  piece.Inputs.push_back(highVarnode);
+  piece.Inputs.push_back(lowVarnode);
+  program.Ops.push_back(piece);
+}
+
+llvm::Constant *foldFunctionOutput(llvm::Function &function,
+                                   llvm::Instruction *outputInstruction) {
+  const llvm::DataLayout &layout = function.getParent()->getDataLayout();
+  std::vector<llvm::Instruction *> candidates;
+  for (llvm::Instruction &instruction : llvm::instructions(function)) {
+    if (!instruction.getType()->isVoidTy() && !instruction.isTerminator()) {
+      candidates.push_back(&instruction);
+    }
+  }
+  llvm::Constant *foldedOutput = nullptr;
+  for (llvm::Instruction *instruction : candidates) {
+    llvm::Constant *folded =
+        llvm::ConstantFoldInstruction(instruction, layout);
+    if (folded == nullptr) {
+      continue;
+    }
+    if (instruction == outputInstruction) {
+      foldedOutput = folded;
+    }
+    instruction->replaceAllUsesWith(folded);
+    instruction->eraseFromParent();
+  }
+  return foldedOutput;
+}
+
+struct PackedSaturateCase {
+  const char *functionName;
+  uint64_t userOpIndex;
+  const char *userOpName;
+  uint32_t widthBytes;
+  unsigned srcLaneBytes;
+  uint64_t dstLow;
+  uint64_t dstHigh;
+  uint64_t srcLow;
+  uint64_t srcHigh;
+  uint64_t expectedLow;
+  uint64_t expectedHigh;
+};
+
+bool runPackedSaturateCase(const PackedSaturateCase &testCase) {
+  llvm::LLVMContext context;
+  notdec::bin2llvm::PcodeProgram program;
+  addX64Registers(program);
+  program.UserOpNames.resize(216);
+  program.UserOpNames[testCase.userOpIndex] = testCase.userOpName;
+
+  const notdec::bin2llvm::VarnodeView dst =
+      uniqueVarnode(0x100, testCase.widthBytes);
+  const notdec::bin2llvm::VarnodeView src =
+      uniqueVarnode(0x140, testCase.widthBytes);
+  const notdec::bin2llvm::VarnodeView out =
+      uniqueVarnode(0x180, testCase.widthBytes);
+  appendPackedConstant(program, dst, testCase.widthBytes, testCase.dstLow,
+                       testCase.dstHigh);
+  appendPackedConstant(program, src, testCase.widthBytes, testCase.srcLow,
+                       testCase.srcHigh);
+
+  notdec::bin2llvm::PcodeOpView callOther;
+  callOther.Address = 0x2000;
+  callOther.InstructionSize = 4;
+  callOther.Opcode = notdec::bin2llvm::PcodeOpcode::CallOther;
+  callOther.OpcodeName = "CALLOTHER";
+  callOther.Output = out;
+  callOther.Inputs.push_back(constVarnode(testCase.userOpIndex, 4));
+  callOther.Inputs.push_back(dst);
+  callOther.Inputs.push_back(src);
+  program.Ops.push_back(callOther);
+  program.Ops.push_back(returnOp(0x2004));
+
+  notdec::bin2llvm::PcodeLoweringConfig config;
+  config.EntryFunctionName = testCase.functionName;
+  std::string errorMessage;
+  std::unique_ptr<llvm::Module> module =
+      notdec::bin2llvm::buildPcodeModule(context, program, config, errorMessage);
+  if (!expect(module != nullptr, errorMessage)) {
+    return false;
+  }
+  llvm::Function *function = module->getFunction(config.EntryFunctionName);
+  if (!expect(function != nullptr, "packss function is missing")) {
+    return false;
+  }
+  const bool verified = !llvm::verifyModule(*module, &llvm::errs());
+
+  const unsigned laneCount = testCase.widthBytes / testCase.srcLaneBytes;
+  const unsigned srcLaneBits = testCase.srcLaneBytes * 8;
+  const unsigned dstLaneBits = srcLaneBits / 2;
+  auto *srcLaneType = llvm::IntegerType::get(context, srcLaneBits);
+  auto *dstLaneType = llvm::IntegerType::get(context, dstLaneBits);
+  auto *srcVectorType = llvm::FixedVectorType::get(srcLaneType, laneCount);
+  auto *dstVectorType = llvm::FixedVectorType::get(dstLaneType, laneCount);
+  auto *packedVectorType =
+      llvm::FixedVectorType::get(dstLaneType, laneCount * 2);
+  auto *resultType =
+      llvm::IntegerType::get(context, testCase.widthBytes * 8);
+
+  bool hasPackssPlaceholder = false;
+  for (llvm::Function &candidate : *module) {
+    hasPackssPlaceholder |=
+        candidate.getName().contains("notdec.register.userop.packss");
+  }
+
+  auto hasSplatBound = [](llvm::Value *operand, int64_t expected) {
+    auto *constant = llvm::dyn_cast<llvm::Constant>(operand);
+    if (constant == nullptr) {
+      return false;
+    }
+    llvm::Constant *element = constant->getSplatValue();
+    auto *integer = llvm::dyn_cast_or_null<llvm::ConstantInt>(element);
+    return integer != nullptr && integer->getSExtValue() == expected;
+  };
+
+  unsigned smaxCount = 0;
+  unsigned sminCount = 0;
+  unsigned truncCount = 0;
+  unsigned shuffleCount = 0;
+  unsigned resultBitCastCount = 0;
+  bool boundsOk = true;
+  bool shuffleMaskOk = false;
+  llvm::Instruction *resultBitCast = nullptr;
+  const int64_t minValue = -(int64_t(1) << (dstLaneBits - 1));
+  const int64_t maxValue = (int64_t(1) << (dstLaneBits - 1)) - 1;
+
+  for (llvm::BasicBlock &block : *function) {
+    for (llvm::Instruction &instruction : block.instructionsWithoutDebug()) {
+      if (auto *call = llvm::dyn_cast<llvm::CallBase>(&instruction)) {
+        llvm::Intrinsic::ID intrinsicId = call->getIntrinsicID();
+        if ((intrinsicId == llvm::Intrinsic::smax ||
+             intrinsicId == llvm::Intrinsic::smin) &&
+            call->getType() == srcVectorType && call->arg_size() == 2 &&
+            call->getArgOperand(0)->getType() == srcVectorType) {
+          boundsOk &= hasSplatBound(
+              call->getArgOperand(1),
+              intrinsicId == llvm::Intrinsic::smax ? minValue : maxValue);
+          if (intrinsicId == llvm::Intrinsic::smax) {
+            ++smaxCount;
+          } else {
+            ++sminCount;
+          }
+        }
+      }
+      if (auto *trunc = llvm::dyn_cast<llvm::TruncInst>(&instruction)) {
+        if (trunc->getOperand(0)->getType() == srcVectorType &&
+            trunc->getType() == dstVectorType) {
+          ++truncCount;
+        }
+      }
+      if (auto *shuffle =
+              llvm::dyn_cast<llvm::ShuffleVectorInst>(&instruction)) {
+        if (shuffle->getType() == packedVectorType &&
+            shuffle->getOperand(0)->getType() == dstVectorType &&
+            shuffle->getOperand(1)->getType() == dstVectorType) {
+          ++shuffleCount;
+          llvm::ArrayRef<int> mask = shuffle->getShuffleMask();
+          bool matches = mask.size() == laneCount * 2;
+          if (matches) {
+            for (unsigned lane = 0; lane < laneCount; ++lane) {
+              matches &= mask[lane] == static_cast<int>(lane);
+              matches &= mask[laneCount + lane] ==
+                         static_cast<int>(laneCount + lane);
+            }
+          }
+          shuffleMaskOk |= matches;
+        }
+      }
+      if (auto *bitCast = llvm::dyn_cast<llvm::BitCastInst>(&instruction)) {
+        if (bitCast->getOperand(0)->getType() == packedVectorType &&
+            bitCast->getType() == resultType) {
+          ++resultBitCastCount;
+          resultBitCast = &instruction;
+        }
+      }
+    }
+  }
+
+  llvm::Constant *folded =
+      resultBitCast != nullptr
+          ? foldFunctionOutput(*function, resultBitCast)
+          : nullptr;
+  bool foldedMatches = false;
+  if (auto *foldedInt = llvm::dyn_cast_or_null<llvm::ConstantInt>(folded)) {
+    llvm::APInt expected = packedExpectedBits(
+        testCase.widthBytes * 8, testCase.expectedLow, testCase.expectedHigh);
+    foldedMatches = foldedInt->getValue() == expected;
+  }
+
+  return expect(verified, "module failed verifier after packss lowering") &&
+         expect(!hasPackssPlaceholder,
+                "packss still emitted a notdec.register.userop.packss* placeholder") &&
+         expect(smaxCount == 2 && sminCount == 2,
+                "packss did not clamp both input vectors with llvm.smax/llvm.smin") &&
+         expect(boundsOk, "packss saturated to the wrong lane range") &&
+         expect(truncCount == 2,
+                "packss did not truncate both clamped vectors to the narrow lane type") &&
+         expect(shuffleCount == 1 && shuffleMaskOk,
+                "packss did not concatenate dst/src lanes in order with shufflevector") &&
+         expect(resultBitCastCount == 1,
+                "packss did not bitcast the packed vector back to the original width") &&
+         expect(foldedMatches,
+                "packss constant-folded result does not match the expected saturated bit pattern");
+}
+
+// packssdw(128-bit): i32 lanes +0x10000/-40000 saturate to 32767/-32768 while
+// in-range lanes are preserved; concatenation order is dst lanes then src lanes.
+bool testPackssdw128BitLowersToVectorSemantics() {
+  return runPackedSaturateCase(
+      {"packssdw_128bit", 131, "packssdw", 16, 4,
+       0xffff63c000010000ULL, 0xffffffff00000001ULL,
+       0xffffcfc700001234ULL, 0x00007fffffff8000ULL,
+       0xffff000180007fffULL, 0x7fff8000cfc71234ULL});
+}
+
+bool testPackssdw64BitLowersToVectorSemantics() {
+  return runPackedSaturateCase(
+      {"packssdw_64bit", 131, "packssdw", 8, 4,
+       0xffff63c000010000ULL, 0,
+       0xffffcfc700001234ULL, 0,
+       0xcfc7123480007fffULL, 0});
+}
+
+// packsswb(128-bit): i16 lanes 200/-200 saturate to 127/-128; also covers
+// both bounds and in-range preservation across all 8 dst + 8 src lanes.
+bool testPacksswb128BitLowersToVectorSemantics() {
+  return runPackedSaturateCase(
+      {"packsswb_128bit", 130, "packsswb", 16, 2,
+       0xffff002aff3800c8ULL, 0xff80007f80007fffULL,
+       0xfffe0000fc1803e8ULL, 0xff81007eff7f0080ULL,
+       0x807f807fff2a807fULL, 0x817e807ffe00807fULL});
+}
+
+bool testPacksswb64BitLowersToVectorSemantics() {
+  return runPackedSaturateCase(
+      {"packsswb_64bit", 130, "packsswb", 8, 2,
+       0xff80007fff3800c8ULL, 0,
+       0xfc1803e8ffff002aULL, 0,
+       0x807fff2a807f807fULL, 0});
+}
+
+bool testPackssMalformedShapeFallsBackToUnknownUserOp() {
+  struct Case {
+    const char *functionName;
+    bool includeSource;
+    uint32_t sourceSize;
+    const char *expectedPlaceholder;
+  };
+  const Case cases[] = {
+      {"packssdw_width_mismatch", true, 4,
+       "notdec.register.userop.packssdw.i64.i64.i32"},
+      {"packssdw_missing_source", false, 0,
+       "notdec.register.userop.packssdw.i64.i64"},
+  };
+  for (const Case &testCase : cases) {
+    llvm::LLVMContext context;
+    notdec::bin2llvm::PcodeProgram program;
+    addX64Registers(program);
+    program.UserOpNames.resize(216);
+    program.UserOpNames[131] = "packssdw";
+
+    notdec::bin2llvm::PcodeOpView callOther;
+    callOther.Address = 0x2000;
+    callOther.InstructionSize = 4;
+    callOther.Opcode = notdec::bin2llvm::PcodeOpcode::CallOther;
+    callOther.OpcodeName = "CALLOTHER";
+    callOther.Output = uniqueVarnode(0x100, 8);
+    callOther.Inputs.push_back(constVarnode(131, 4));
+    callOther.Inputs.push_back(constVarnode(0x1234, 8));
+    if (testCase.includeSource) {
+      callOther.Inputs.push_back(
+          constVarnode(0x56, testCase.sourceSize));
+    }
+    program.Ops.push_back(callOther);
+    program.Ops.push_back(returnOp(0x2004));
+
+    notdec::bin2llvm::PcodeLoweringConfig config;
+    config.EntryFunctionName = testCase.functionName;
+    std::string errorMessage;
+    std::unique_ptr<llvm::Module> module =
+        notdec::bin2llvm::buildPcodeModule(context, program, config,
+                                           errorMessage);
+    if (!expect(module != nullptr, errorMessage)) {
+      return false;
+    }
+    bool hasVectorLowering = false;
+    for (llvm::Function &candidate : *module) {
+      for (llvm::BasicBlock &block : candidate) {
+        for (llvm::Instruction &instruction : block.instructionsWithoutDebug()) {
+          if (auto *call = llvm::dyn_cast<llvm::CallBase>(&instruction)) {
+            llvm::Intrinsic::ID id = call->getIntrinsicID();
+            hasVectorLowering |=
+                id == llvm::Intrinsic::smax || id == llvm::Intrinsic::smin;
+          }
+          hasVectorLowering |=
+              llvm::isa<llvm::ShuffleVectorInst>(&instruction);
+        }
+      }
+    }
+    bool ok = expect(
+                  module->getFunction(testCase.expectedPlaceholder) != nullptr,
+                  "malformed packss did not fall back to the unknown userop placeholder") &&
+              expect(!hasVectorLowering,
+                     "malformed packss still emitted vector lowering") &&
+              expect(!llvm::verifyModule(*module, &llvm::errs()),
+                     "module failed verifier after malformed packss fallback");
+    if (!ok) {
+      return false;
+    }
+  }
+  return true;
 }
 
 bool testUnreachablePcodeBlocksAreRemoved() {
@@ -4685,6 +5044,11 @@ int main() {
   ok &= testUnknownUserOpGetsNamedPlaceholder();
   ok &= testInvalidInstructionUserOpLowersToTrap();
   ok &= testUnknownUserOpWithoutNamesUsesIndex();
+  ok &= testPackssdw128BitLowersToVectorSemantics();
+  ok &= testPackssdw64BitLowersToVectorSemantics();
+  ok &= testPacksswb128BitLowersToVectorSemantics();
+  ok &= testPacksswb64BitLowersToVectorSemantics();
+  ok &= testPackssMalformedShapeFallsBackToUnknownUserOp();
   ok &= testIntraInstructionLoopUniqueBackEdge();
   return ok ? EXIT_SUCCESS : EXIT_FAILURE;
 }

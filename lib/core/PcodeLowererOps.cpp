@@ -1249,6 +1249,70 @@ bool PcodeLowerer::lowerX86Movmskpd(const PcodeOpView &op, std::string &errorMes
     return true;
   }
 
+namespace {
+
+// packssdw / packsswb 共享的 signed saturating narrowing pack：
+// 先把 dst/src 的 <N x i(8*srcLaneBytes)> lane 饱和截断到宽度减半的目标 lane
+// （llvm.smax 抬下界、llvm.smin 压上界），再把 dst 与 src 的截断向量按小端
+// lane 顺序拼成 <2N x i(4*srcLaneBytes)>，最后 bitcast 回原整数宽度。
+llvm::Value *lowerX86PackedSignedSaturate(llvm::IRBuilder<> &Builder,
+                                          const PcodeOpView &op,
+                                          llvm::Value *dst, llvm::Value *src,
+                                          unsigned srcLaneBytes) {
+    llvm::LLVMContext &context = Builder.getContext();
+    const unsigned widthBytes = op.Output->Size;
+    const unsigned laneCount = widthBytes / srcLaneBytes;
+    const unsigned srcLaneBits = srcLaneBytes * 8;
+    const unsigned dstLaneBits = srcLaneBits / 2;
+
+    auto *srcLaneType = llvm::IntegerType::get(context, srcLaneBits);
+    auto *dstLaneType = llvm::IntegerType::get(context, dstLaneBits);
+    auto *srcVectorType = llvm::FixedVectorType::get(srcLaneType, laneCount);
+    auto *dstVectorType = llvm::FixedVectorType::get(dstLaneType, laneCount);
+
+    llvm::Value *dstVector = Builder.CreateBitCast(dst, srcVectorType);
+    llvm::Value *srcVector = Builder.CreateBitCast(src, srcVectorType);
+
+    const int64_t minValue = -(int64_t(1) << (dstLaneBits - 1));
+    const int64_t maxValue = (int64_t(1) << (dstLaneBits - 1)) - 1;
+    auto *minSplat = llvm::ConstantVector::getSplat(
+        srcVectorType->getElementCount(),
+        llvm::ConstantInt::getSigned(srcLaneType, minValue));
+    auto *maxSplat = llvm::ConstantVector::getSplat(
+        srcVectorType->getElementCount(),
+        llvm::ConstantInt::getSigned(srcLaneType, maxValue));
+
+    auto clampLanes = [&](llvm::Value *vector) {
+      llvm::Value *raised = Builder.CreateIntrinsic(
+          llvm::Intrinsic::smax,
+          llvm::ArrayRef<llvm::Type *>{srcVectorType},
+          llvm::ArrayRef<llvm::Value *>{vector, minSplat});
+      llvm::Value *lowered = Builder.CreateIntrinsic(
+          llvm::Intrinsic::smin,
+          llvm::ArrayRef<llvm::Type *>{srcVectorType},
+          llvm::ArrayRef<llvm::Value *>{raised, maxSplat});
+      return Builder.CreateTrunc(lowered, dstVectorType);
+    };
+
+    llvm::Value *dstClamped = clampLanes(dstVector);
+    llvm::Value *srcClamped = clampLanes(srcVector);
+
+    std::vector<int> mask;
+    mask.reserve(laneCount * 2);
+    for (unsigned lane = 0; lane < laneCount; ++lane) {
+      mask.push_back(static_cast<int>(lane));
+    }
+    for (unsigned lane = 0; lane < laneCount; ++lane) {
+      mask.push_back(static_cast<int>(laneCount + lane));
+    }
+    llvm::Value *packed =
+        Builder.CreateShuffleVector(dstClamped, srcClamped, mask);
+    return Builder.CreateBitCast(packed,
+                                 llvm::IntegerType::get(context, widthBytes * 8));
+  }
+
+} // namespace
+
 std::string PcodeLowerer::userOpName(uint64_t index) const {
     if (CurrentProgram == nullptr ||
         index >= CurrentProgram->UserOpNames.size()) {
@@ -1359,6 +1423,30 @@ bool PcodeLowerer::lowerCallOther(const PcodeOpView &op, std::string &errorMessa
     // bit of each packed double lane into the low bits of the integer result.
     if (op.Output && !op.Inputs.empty() && isUserOp(op, "MOVMSKPD", 128)) {
       return lowerX86Movmskpd(op, errorMessage);
+    }
+
+    // x86 SSE/MMX packssdw/packsswb: signed saturating narrowing pack, native
+    // vector lowering instead of an opaque userop placeholder call.  Shape
+    // mismatches (operand count / lane width) conservatively fall back to the
+    // unknown-userop placeholder.
+    if (op.Output && !op.Inputs.empty()) {
+      const bool isPackssdw = isUserOp(op, "packssdw", 131);
+      const bool isPacksswb = isUserOp(op, "packsswb", 130);
+      if (isPackssdw || isPacksswb) {
+        const unsigned srcLaneBytes = isPackssdw ? 4 : 2;
+        const uint32_t widthBytes = op.Output->Size;
+        if (op.Inputs.size() == 3 && widthBytes > 0 &&
+            widthBytes % srcLaneBytes == 0 &&
+            op.Inputs[1].Size == widthBytes &&
+            op.Inputs[2].Size == widthBytes) {
+          llvm::Value *dst = read(op.Inputs[1]);
+          llvm::Value *src = read(op.Inputs[2]);
+          write(*op.Output, lowerX86PackedSignedSaturate(
+                                Builder, op, dst, src, srcLaneBytes));
+          return true;
+        }
+        return lowerUnknownUserOp(op, errorMessage);
+      }
     }
 
     // 其余 userop 还没建模：专用命名占位 + warning。
