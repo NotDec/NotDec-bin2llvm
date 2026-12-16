@@ -12,6 +12,10 @@
 #include <string>
 #include <vector>
 
+namespace LIEF::PE {
+class Binary;
+} // namespace LIEF::PE
+
 namespace notdec::bin2llvm {
 
 struct NativeLinkedMemoryRange {
@@ -63,6 +67,8 @@ enum class NativeEntityKind {
 };
 
 enum class NativeEntityRole { Application, RuntimeGlue, LinkTrampoline };
+
+enum class NativeBinaryFormat { Elf, Pe };
 
 struct NativeLinkedEntity {
   uint64_t Id = 0;
@@ -134,7 +140,9 @@ public:
   NativeLinkedImage() = default;
 
   static NativeLinkedImage build(const LIEF::ELF::Binary &binary);
+  static NativeLinkedImage build(const LIEF::PE::Binary &binary);
 
+  NativeBinaryFormat format() const { return Format_; }
   NativeBinaryKind binaryKind() const { return BinaryKind_; }
   bool hasTextRelocations() const { return HasTextRelocations_; }
   bool isBindNow() const { return BindNow_; }
@@ -192,6 +200,7 @@ public:
   bool isRuntimeGlueAddress(uint64_t va) const;
 
 private:
+  NativeBinaryFormat Format_ = NativeBinaryFormat::Elf;
   NativeBinaryKind BinaryKind_ = NativeBinaryKind::Executable;
   bool HasTextRelocations_ = false;
   bool BindNow_ = false;

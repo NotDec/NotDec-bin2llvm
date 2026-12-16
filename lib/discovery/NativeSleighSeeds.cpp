@@ -232,12 +232,18 @@ private:
   }
 
   bool resolveSpecOptions(NativeProgramState &state) {
-    const LIEF::ELF::Binary &binary = state.binary();
     std::optional<NativeElfArchitectureSpec> archSpec =
-        nativeElfArchitectureSpec(binary);
+        state.architectureSpec();
     if (!archSpec) {
-      state.addNote(unsupportedNativeElfArchitectureMessage(
-          binary, "SLEIGH instruction decode"));
+      if (state.isElf()) {
+        state.addNote(unsupportedNativeElfArchitectureMessage(
+            *state.elfBinary(), "SLEIGH instruction decode"));
+      } else if (state.isPe()) {
+        state.addNote(unsupportedNativePeArchitectureMessage(
+            *state.peBinary(), "SLEIGH instruction decode"));
+      } else {
+        state.addNote("SLEIGH instruction decode: unsupported binary format");
+      }
       return false;
     }
 

@@ -10,6 +10,8 @@
 #include <LIEF/ELF/Section.hpp>
 #include <LIEF/ELF/Segment.hpp>
 #include <LIEF/ELF/Symbol.hpp>
+#include <LIEF/PE/Binary.hpp>
+#include <LIEF/PE/Header.hpp>
 
 #if NOTDEC_BIN2LLVM_ENABLE_GTIRB
 #include <gtirb_pprinter/PrettyPrinter.hpp>
@@ -128,12 +130,37 @@ std::string unsupportedNativeElfArchitectureMessage(
          nativeElfArchitectureName(binary);
 }
 
-NativeProgramState::NativeProgramState(const LIEF::ELF::Binary &binary)
-    : Binary(binary), PointerSize(binary.ptr_size()),
-      LinkedImage(NativeLinkedImage::build(binary)) {
-  for (const NativeLinkedMemoryRange &segment :
-       LinkedImage.memoryRanges()) {
+std::optional<NativeElfArchitectureSpec>
+nativePeArchitectureSpec(const LIEF::PE::Binary &binary) {
+  switch (binary.header().machine()) {
+  case LIEF::PE::Header::MACHINE_TYPES::AMD64:
+    return NativeElfArchitectureSpec{"x86", "x86-64.sla", "x86-64.pspec",
+                                     "x86-64-win.cspec"};
+  default:
+    return std::nullopt;
+  }
+}
 
+bool isSupportedNativePeArchitecture(const LIEF::PE::Binary &binary) {
+  return nativePeArchitectureSpec(binary).has_value();
+}
+
+std::string nativePeArchitectureName(const LIEF::PE::Binary &binary) {
+  const char *name = LIEF::PE::to_string(binary.header().machine());
+  if (name != nullptr) {
+    return name;
+  }
+  return "unknown";
+}
+
+std::string unsupportedNativePeArchitectureMessage(
+    const LIEF::PE::Binary &binary, const std::string &component) {
+  return component + " currently supports AMD64 PE only; got " +
+         nativePeArchitectureName(binary);
+}
+
+void NativeProgramState::initializeFromLinkedImage() {
+  for (const NativeLinkedMemoryRange &segment : LinkedImage.memoryRanges()) {
     NativeMemoryRange range;
     range.Start = segment.Start;
     range.Size = segment.Size;
@@ -161,6 +188,29 @@ NativeProgramState::NativeProgramState(const LIEF::ELF::Binary &binary)
     info.Executable = section.Executable;
     Sections.push_back(std::move(info));
   }
+}
+
+NativeProgramState::NativeProgramState(const LIEF::ELF::Binary &binary)
+    : ElfBinary(&binary), PointerSize(binary.ptr_size()),
+      LinkedImage(NativeLinkedImage::build(binary)) {
+  initializeFromLinkedImage();
+}
+
+NativeProgramState::NativeProgramState(const LIEF::PE::Binary &binary)
+    : PeBinary(&binary), PointerSize(8),
+      LinkedImage(NativeLinkedImage::build(binary)) {
+  initializeFromLinkedImage();
+}
+
+std::optional<NativeElfArchitectureSpec>
+NativeProgramState::architectureSpec() const {
+  if (ElfBinary != nullptr) {
+    return nativeElfArchitectureSpec(*ElfBinary);
+  }
+  if (PeBinary != nullptr) {
+    return nativePeArchitectureSpec(*PeBinary);
+  }
+  return std::nullopt;
 }
 
 bool NativeProgramState::isExecutableAddress(uint64_t address) const {

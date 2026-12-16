@@ -4,11 +4,20 @@
 #include <LIEF/ELF/Section.hpp>
 #include <LIEF/ELF/Segment.hpp>
 #include <LIEF/ELF/Symbol.hpp>
+#include <LIEF/PE/Binary.hpp>
+#include <LIEF/PE/Export.hpp>
+#include <LIEF/PE/ExportEntry.hpp>
+#include <LIEF/PE/Header.hpp>
+#include <LIEF/PE/Import.hpp>
+#include <LIEF/PE/ImportEntry.hpp>
+#include <LIEF/PE/OptionalHeader.hpp>
+#include <LIEF/PE/Section.hpp>
 
 #include <algorithm>
 #include <array>
 #include <set>
 #include <sstream>
+#include <stdexcept>
 #include <utility>
 
 namespace notdec::bin2llvm {
@@ -1181,6 +1190,171 @@ NativeLinkedImage NativeLinkedImage::build(const LIEF::ELF::Binary &binary) {
             image.RuntimeGlueAddresses_.end() &&
         entity.Kind != NativeEntityKind::PltStub) {
       entity.Role = NativeEntityRole::RuntimeGlue;
+    }
+  }
+
+  return image;
+}
+
+NativeLinkedImage NativeLinkedImage::build(const LIEF::PE::Binary &binary) {
+  NativeLinkedImage image;
+  image.Format_ = NativeBinaryFormat::Pe;
+  if (binary.header().machine() != LIEF::PE::Header::MACHINE_TYPES::AMD64) {
+    throw std::runtime_error(
+        "NativeLinkedImage::build(PE) supports AMD64 PE32+ only");
+  }
+  image.PointerSize_ = 8;
+  image.Arch_ = LIEF::ELF::ARCH::X86_64;
+  if (binary.header().has_characteristic(
+          LIEF::PE::Header::CHARACTERISTICS::DLL)) {
+    image.BinaryKind_ = NativeBinaryKind::SharedLibrary;
+  } else {
+    image.BinaryKind_ = NativeBinaryKind::Executable;
+  }
+
+  const uint64_t imageBase = binary.optional_header().imagebase();
+
+  for (const LIEF::PE::Section &section : binary.sections()) {
+    const uint64_t address = imageBase + section.virtual_address();
+    auto content = section.content();
+    const uint64_t size =
+        std::max<uint64_t>(section.virtual_size(), content.size());
+
+    NativeLinkedMemoryRange range;
+    range.Start = address;
+    range.Size = size;
+    range.Readable = section.has_characteristic(
+        LIEF::PE::Section::CHARACTERISTICS::MEM_READ);
+    range.Writable = section.has_characteristic(
+        LIEF::PE::Section::CHARACTERISTICS::MEM_WRITE);
+    range.Executable = section.has_characteristic(
+        LIEF::PE::Section::CHARACTERISTICS::MEM_EXECUTE);
+    range.Bytes.assign(content.begin(), content.end());
+    range.Bytes.resize(static_cast<size_t>(size), 0);
+    image.MemoryRanges_.push_back(std::move(range));
+
+    NativeLinkedSection info;
+    info.Name = section.name();
+    info.Address = address;
+    info.Size = size;
+    info.Executable = image.MemoryRanges_.back().Executable;
+    info.Writable = image.MemoryRanges_.back().Writable;
+    info.Alloc = true;
+    image.Sections_.push_back(std::move(info));
+  }
+  std::sort(image.MemoryRanges_.begin(), image.MemoryRanges_.end(),
+            [](const NativeLinkedMemoryRange &lhs,
+               const NativeLinkedMemoryRange &rhs) {
+              return lhs.Start < rhs.Start;
+            });
+
+  // IAT slots: LIEF 0.16.6 ImportEntry::iat_address() returns an RVA (the
+  // import address table RVA plus the entry index), so add the image base.
+  std::map<std::string, uint64_t> externalEntityIds;
+  auto externalEntityIdFor = [&](const std::string &name) -> uint64_t {
+    auto found = externalEntityIds.find(name);
+    if (found != externalEntityIds.end()) {
+      return found->second;
+    }
+    NativeLinkedEntity entity;
+    entity.Id = image.Entities_.size();
+    entity.Kind = NativeEntityKind::ExternalFunction;
+    entity.Role = NativeEntityRole::Application;
+    entity.Name = name;
+    entity.IsDynamic = true;
+    image.Entities_.push_back(std::move(entity));
+    externalEntityIds.emplace(name, image.Entities_.size() - 1);
+    return image.Entities_.size() - 1;
+  };
+
+  for (const LIEF::PE::Import &import : binary.imports()) {
+    const std::string &dllName = import.name();
+    for (const LIEF::PE::ImportEntry &entry : import.entries()) {
+      std::string symbolName = entry.name();
+      if (symbolName.empty() && entry.is_ordinal()) {
+        symbolName = "ord_" + dllName + "_" +
+                     std::to_string(entry.ordinal());
+      }
+      if (symbolName.empty()) {
+        continue;
+      }
+      const uint64_t iatRva = entry.iat_address();
+      if (iatRva == 0) {
+        continue;
+      }
+      const uint64_t slotAddress = imageBase + iatRva;
+      const uint64_t entityId = externalEntityIdFor(symbolName);
+
+      NativeRelocatedSlot slot;
+      slot.SlotAddress = slotAddress;
+      slot.Width = 8;
+      slot.RawTypeName = "PE_IAT";
+      slot.TableKind = "iat";
+      slot.Kind = NativeRelocationKind::GlobDat;
+      slot.Status = "external";
+      slot.TargetEntityId = entityId;
+      slot.SymbolName = symbolName;
+      slot.SymbolIsFunction = true;
+      slot.IsRelroImmutable = true;
+      image.RelocationIndexByAddress_[slotAddress] = image.Relocations_.size();
+      image.Relocations_.push_back(std::move(slot));
+    }
+  }
+
+  if (const LIEF::PE::Export *exports = binary.get_export()) {
+    std::map<uint64_t, uint64_t> entityIdByAddress;
+    for (const LIEF::PE::ExportEntry &entry : exports->entries()) {
+      if (entry.is_forwarded()) {
+        continue;
+      }
+      const uint32_t rva = entry.address();
+      if (rva == 0) {
+        continue;
+      }
+      const uint64_t address = imageBase + rva;
+      if (!image.isExecutableAddress(address)) {
+        continue;
+      }
+      std::string name = entry.name();
+      if (name.empty()) {
+        name = "export_" + std::to_string(entry.ordinal());
+      }
+      auto existing = entityIdByAddress.find(address);
+      if (existing != entityIdByAddress.end()) {
+        NativeLinkedEntity &entity = image.Entities_[existing->second];
+        if (entity.Name != name &&
+            std::find(entity.Aliases.begin(), entity.Aliases.end(), name) ==
+                entity.Aliases.end()) {
+          entity.Aliases.push_back(name);
+        }
+        entity.IsExported = true;
+        continue;
+      }
+      NativeLinkedEntity entity;
+      entity.Id = image.Entities_.size();
+      entity.Kind = NativeEntityKind::InternalFunction;
+      entity.Role = NativeEntityRole::Application;
+      entity.Address = address;
+      entity.Name = name;
+      entity.IsExported = true;
+      entity.IsDynamic = true;
+      entityIdByAddress.emplace(address, entity.Id);
+      image.Entities_.push_back(std::move(entity));
+    }
+  }
+
+  const uint32_t entryRva = binary.optional_header().addressof_entrypoint();
+  if (entryRva != 0) {
+    image.StartupHooks_.EntryPoint = imageBase + entryRva;
+  }
+  if (image.StartupHooks_.EntryPoint != 0) {
+    image.RuntimeGlueAddresses_.insert(image.StartupHooks_.EntryPoint);
+    for (NativeLinkedEntity &entity : image.Entities_) {
+      if (entity.Address &&
+          *entity.Address == image.StartupHooks_.EntryPoint &&
+          entity.Kind != NativeEntityKind::PltStub) {
+        entity.Role = NativeEntityRole::RuntimeGlue;
+      }
     }
   }
 

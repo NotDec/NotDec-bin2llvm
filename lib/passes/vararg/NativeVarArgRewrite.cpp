@@ -1,5 +1,6 @@
 #include "notdec-bin2llvm/passes/vararg/NativeVarArgRewrite.h"
 
+#include "notdec-bin2llvm/abi/NativeAbi.h"
 #include "notdec-bin2llvm/intrinsics/NativeRegisterPartialRead.h"
 #include "notdec-bin2llvm/passes/stack/NativeStackAddress.h"
 
@@ -1559,6 +1560,10 @@ NativeVarArgRewriteSummary
 runNativeVarArgRewrite(llvm::Module &module,
                        const NativeVarArgRewriteOptions &options) {
   NativeVarArgRewriteSummary summary;
+  std::optional<NativeAbiSpec> abi = readNativeAbiMetadata(module);
+  if (!abi || !isX86_64SysVAbi(*abi)) {
+    return summary;
+  }
   for (llvm::Function &function : module) {
     if (function.isDeclaration() ||
         function.getName().starts_with("notdec.") ||

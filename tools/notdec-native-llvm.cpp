@@ -40,6 +40,8 @@
 
 #include <LIEF/ELF/Binary.hpp>
 #include <LIEF/ELF/Parser.hpp>
+#include <LIEF/PE/Binary.hpp>
+#include <LIEF/PE/Parser.hpp>
 
 #include <algorithm>
 #include <cstdint>
@@ -125,7 +127,20 @@ bool isSharedLibrary(const LIEF::ELF::Binary &binary) {
 llvm::GlobalValue::LinkageTypes
 nativeFunctionLinkage(const notdec::bin2llvm::NativeProgramState &state,
                       const notdec::bin2llvm::NativeFunction &function) {
-  if (isSharedLibrary(state.binary())) {
+  const notdec::bin2llvm::NativeLinkedImage &image = state.linkedImage();
+  if (image.format() == notdec::bin2llvm::NativeBinaryFormat::Pe) {
+    if (image.binaryKind() == notdec::bin2llvm::NativeBinaryKind::SharedLibrary) {
+      return function.IsExternallyVisible ? llvm::GlobalValue::ExternalLinkage
+                                          : llvm::GlobalValue::InternalLinkage;
+    }
+    const uint64_t entryPoint = image.startupHooks().EntryPoint;
+    if (function.Name == "main" || function.IsExternallyVisible ||
+        (entryPoint != 0 && function.Entry == entryPoint)) {
+      return llvm::GlobalValue::ExternalLinkage;
+    }
+    return llvm::GlobalValue::InternalLinkage;
+  }
+  if (state.isElf() && isSharedLibrary(*state.elfBinary())) {
     return function.IsExternallyVisible ? llvm::GlobalValue::ExternalLinkage
                                         : llvm::GlobalValue::InternalLinkage;
   }
@@ -193,6 +208,30 @@ bool hasExtension(const std::string &path, llvm::StringRef extension) {
 
 bool isIRInputPath(const std::string &path) {
   return hasExtension(path, ".ll") || hasExtension(path, ".bc");
+}
+
+enum class NativeBinaryInputFormat {
+  Elf,
+  Pe,
+};
+
+std::optional<NativeBinaryInputFormat>
+detectNativeBinaryInputFormat(const std::string &path) {
+  std::ifstream input(path, std::ios::binary);
+  if (!input) {
+    return std::nullopt;
+  }
+  unsigned char magic[4] = {};
+  input.read(reinterpret_cast<char *>(magic), sizeof(magic));
+  const std::streamsize size = input.gcount();
+  if (size >= 4 && magic[0] == 0x7f && magic[1] == 'E' &&
+      magic[2] == 'L' && magic[3] == 'F') {
+    return NativeBinaryInputFormat::Elf;
+  }
+  if (size >= 2 && magic[0] == 'M' && magic[1] == 'Z') {
+    return NativeBinaryInputFormat::Pe;
+  }
+  return std::nullopt;
 }
 
 std::optional<CliOptions> parseArgs(int argc, char **argv) {
@@ -402,18 +441,11 @@ std::filesystem::path resolveCspecPath(
   return defaultSpecRoot(archSpec) / archSpec.CspecFileName;
 }
 
-bool resolveSpecOptions(const LIEF::ELF::Binary &binary,
-                        notdec::bin2llvm::SleighSpecOptions &options) {
-  std::optional<notdec::bin2llvm::NativeElfArchitectureSpec> archSpec =
-      notdec::bin2llvm::nativeElfArchitectureSpec(binary);
-  if (!archSpec) {
-    std::cerr << notdec::bin2llvm::unsupportedNativeElfArchitectureMessage(
-                     binary, "native LLVM lowering")
-              << '\n';
-    return false;
-  }
-  std::filesystem::path specRoot = defaultSpecRoot(*archSpec);
-  std::filesystem::path pspecPath = specRoot / archSpec->PspecFileName;
+bool resolveSpecOptions(
+    const notdec::bin2llvm::NativeElfArchitectureSpec &archSpec,
+    notdec::bin2llvm::SleighSpecOptions &options) {
+  std::filesystem::path specRoot = defaultSpecRoot(archSpec);
+  std::filesystem::path pspecPath = specRoot / archSpec.PspecFileName;
   if (!options.SlaFileName.empty()) {
     if (!options.PspecFileName && std::filesystem::exists(pspecPath)) {
       options.PspecFileName = pspecPath.string();
@@ -421,7 +453,7 @@ bool resolveSpecOptions(const LIEF::ELF::Binary &binary,
     return true;
   }
 
-  std::filesystem::path slaPath = specRoot / archSpec->SlaFileName;
+  std::filesystem::path slaPath = specRoot / archSpec.SlaFileName;
   if (!std::filesystem::exists(slaPath)) {
     std::cerr << "could not find auto-selected sla file: "
               << slaPath.string() << '\n';
@@ -488,8 +520,9 @@ std::string jsonEscape(const std::string &text) {
   return escaped;
 }
 
+template <typename BinaryT>
 notdec::bin2llvm::NativeProgramState
-runNativeDiscovery(const LIEF::ELF::Binary &binary,
+runNativeDiscovery(const BinaryT &binary,
                    const CliOptions &options) {
   notdec::bin2llvm::NativeSleighDecodeOptions decodeOptions =
       options.DecodeOptions;
@@ -1653,21 +1686,44 @@ int main(int argc, char **argv) {
       return wrote;
     }
 
-    std::unique_ptr<LIEF::ELF::Binary> binary =
-        LIEF::ELF::Parser::parse(options->ElfPath);
-    if (!binary) {
-      std::cerr << "failed to parse ELF: " << options->ElfPath << '\n';
-      return 1;
-    }
-    if (!resolveSpecOptions(*binary, options->SpecOptions)) {
-      return 1;
-    }
-    std::optional<notdec::bin2llvm::NativeElfArchitectureSpec> archSpec =
-        notdec::bin2llvm::nativeElfArchitectureSpec(*binary);
-    if (!archSpec) {
-      std::cerr << notdec::bin2llvm::unsupportedNativeElfArchitectureMessage(
-                       *binary, "native LLVM lowering")
+    std::optional<NativeBinaryInputFormat> inputFormat =
+        detectNativeBinaryInputFormat(options->ElfPath);
+    if (!inputFormat) {
+      std::cerr << "failed to detect binary format: " << options->ElfPath
                 << '\n';
+      return 1;
+    }
+    std::unique_ptr<LIEF::ELF::Binary> binary;
+    std::unique_ptr<LIEF::PE::Binary> peBinary;
+    std::optional<notdec::bin2llvm::NativeElfArchitectureSpec> archSpec;
+    if (*inputFormat == NativeBinaryInputFormat::Pe) {
+      peBinary = LIEF::PE::Parser::parse(options->ElfPath);
+      if (!peBinary) {
+        std::cerr << "failed to parse PE: " << options->ElfPath << '\n';
+        return 1;
+      }
+      archSpec = notdec::bin2llvm::nativePeArchitectureSpec(*peBinary);
+      if (!archSpec) {
+        std::cerr << notdec::bin2llvm::unsupportedNativePeArchitectureMessage(
+                         *peBinary, "native LLVM lowering")
+                  << '\n';
+        return 1;
+      }
+    } else {
+      binary = LIEF::ELF::Parser::parse(options->ElfPath);
+      if (!binary) {
+        std::cerr << "failed to parse ELF: " << options->ElfPath << '\n';
+        return 1;
+      }
+      archSpec = notdec::bin2llvm::nativeElfArchitectureSpec(*binary);
+      if (!archSpec) {
+        std::cerr << notdec::bin2llvm::unsupportedNativeElfArchitectureMessage(
+                         *binary, "native LLVM lowering")
+                  << '\n';
+        return 1;
+      }
+    }
+    if (!resolveSpecOptions(*archSpec, options->SpecOptions)) {
       return 1;
     }
     std::unique_ptr<notdec::bin2llvm::NativeProgramState> selectedState;
@@ -1677,9 +1733,15 @@ int main(int argc, char **argv) {
         options->DecodeOptions.InitialFunctionEntries.push_back(
             *options->FunctionEntry);
       }
-      selectedState =
-          std::make_unique<notdec::bin2llvm::NativeProgramState>(
-              runNativeDiscovery(*binary, *options));
+      if (*inputFormat == NativeBinaryInputFormat::Pe) {
+        selectedState =
+            std::make_unique<notdec::bin2llvm::NativeProgramState>(
+                runNativeDiscovery(*peBinary, *options));
+      } else {
+        selectedState =
+            std::make_unique<notdec::bin2llvm::NativeProgramState>(
+                runNativeDiscovery(*binary, *options));
+      }
     }
     if (selectedState && !options->SummaryJsonPath.empty() &&
         !writeSummaryJson(*selectedState, options->SummaryJsonPath)) {
@@ -1713,6 +1775,10 @@ int main(int argc, char **argv) {
     std::optional<notdec::bin2llvm::LiefElfLoadImage> loadImage;
     if (selectedState) {
       loadImage.emplace(selectedState->linkedImage(), std::cerr);
+    } else if (*inputFormat == NativeBinaryInputFormat::Pe) {
+      notdec::bin2llvm::NativeLinkedImage linkedImage =
+          notdec::bin2llvm::NativeLinkedImage::build(*peBinary);
+      loadImage.emplace(linkedImage, std::cerr);
     } else {
       loadImage.emplace(*binary, std::cerr);
     }
@@ -1788,6 +1854,9 @@ int main(int argc, char **argv) {
 
     if (selectedState) {
       attachMemoryMapMetadata(*module, *selectedState);
+    } else if (*inputFormat == NativeBinaryInputFormat::Pe) {
+      notdec::bin2llvm::NativeProgramState memoryState(*peBinary);
+      attachMemoryMapMetadata(*module, memoryState);
     } else {
       notdec::bin2llvm::NativeProgramState memoryState(*binary);
       attachMemoryMapMetadata(*module, memoryState);

@@ -71,4 +71,9 @@ void attachNativeAbiMetadata(llvm::Module &module, const NativeAbiSpec &abi);
 
 std::optional<NativeAbiSpec> readNativeAbiMetadata(const llvm::Module &module);
 
+// Lightweight ABI-family predicates used to keep x86-64 SysV-only compiler
+// pattern passes away from Win64 (MSVC) modules.
+bool isX86_64SysVAbi(const NativeAbiSpec &abi);
+bool isX86_64Win64Abi(const NativeAbiSpec &abi);
+
 } // namespace notdec::bin2llvm

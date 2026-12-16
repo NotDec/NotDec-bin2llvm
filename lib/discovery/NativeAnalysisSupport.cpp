@@ -123,7 +123,7 @@ bool isIRelativeRelocation(LIEF::ELF::ARCH arch,
 std::optional<int64_t>
 relocationAddendForPointerValue(const NativeProgramState &state,
                                 const LIEF::ELF::Relocation &relocation) {
-  if (state.binary().header().machine_type() != LIEF::ELF::ARCH::I386) {
+  if (!state.isElf() || state.arch() != LIEF::ELF::ARCH::I386) {
     return relocation.addend();
   }
 
@@ -328,7 +328,7 @@ bool hasBytesAt(const NativeProgramState &state, uint64_t address,
 
 bool isX86GlibcStartPattern(const NativeProgramState &state,
                             uint64_t address) {
-  if (state.binary().header().machine_type() != LIEF::ELF::ARCH::X86_64) {
+  if (!state.isElf() || state.arch() != LIEF::ELF::ARCH::X86_64) {
     return false;
   }
 

@@ -9,7 +9,13 @@
 
 namespace notdec::bin2llvm {
 
-enum class NativeBinaryKind { Executable, PieOrShared, Relocatable };
+enum class NativeBinaryKind {
+  Executable,
+  PieOrShared,
+  Relocatable,
+  // PE DLLs share the shared-object resolver policy.
+  SharedLibrary = PieOrShared
+};
 
 enum class ConstantAddressOrigin {
   PcRelativeLea,

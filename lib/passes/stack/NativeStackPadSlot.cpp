@@ -6337,7 +6337,7 @@ runNativeStackPadSlotPhase(llvm::Module &module,
   // 32 位 i386（ESP/StackShift=4）等不能用 `D % 16 == 8` 和 8 字节槽模型。
   // 注意不能拿 ABI 的 `extrapop` 当判据：hexx64 的默认 cspec 标成 __stdcall、
   // extrapop=8，但实际是 x86-64 调用者清栈。用指针宽度 + RSP/StackShift 判。
-  const bool isX86_64 = abi->StackPointerRegister == "RSP" &&
+  const bool isX86_64 = isX86_64SysVAbi(*abi) &&
                         abi->StackShift == 8 &&
                         module.getDataLayout().getPointerSize() == 8;
   if (!isX86_64) {

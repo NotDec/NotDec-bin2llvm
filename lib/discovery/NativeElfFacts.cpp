@@ -1,5 +1,8 @@
 #include "NativeAnalysisInternal.h"
 
+#include <LIEF/PE/Binary.hpp>
+#include <LIEF/PE/OptionalHeader.hpp>
+
 namespace notdec::bin2llvm {
 
 class ElfLoadAnalyzer final : public NativeAnalyzer {
@@ -26,12 +29,14 @@ public:
   int priority() const override { return 20; }
 
   void run(NativeProgramState &state, NativeAnalysisManager &) override {
-    LIEF::ELF::ARCH arch = state.binary().header().machine_type();
-    if (!supportsRelocationPltAnalysis(arch)) {
-      state.addNote("relocation/PLT analysis currently supports x86-64, "
-                    "i386, and aarch64 ELF only; got " +
-                    nativeElfArchitectureName(state.binary()));
-      return;
+    if (state.isElf()) {
+      LIEF::ELF::ARCH arch = state.arch();
+      if (!supportsRelocationPltAnalysis(arch)) {
+        state.addNote("relocation/PLT analysis currently supports x86-64, "
+                      "i386, and aarch64 ELF only; got " +
+                      nativeElfArchitectureName(*state.elfBinary()));
+        return;
+      }
     }
 
     const NativeLinkedImage &image = state.linkedImage();
@@ -136,17 +141,78 @@ public:
   int priority() const override { return 40; }
 
   void run(NativeProgramState &state, NativeAnalysisManager &) override {
+    if (!state.isElf()) {
+      if (state.isPe()) {
+        addPeSeeds(state);
+      }
+      return;
+    }
     std::set<std::pair<uint64_t, std::string>> seenSymbols;
-    for (const LIEF::ELF::Symbol &symbol : state.binary().symbols()) {
+    for (const LIEF::ELF::Symbol &symbol : state.elfBinary()->symbols()) {
       addSymbolSeed(state, symbol, "elf-symbol", Options, seenSymbols);
     }
 
-    for (const LIEF::ELF::Symbol &symbol : state.binary().dynamic_symbols()) {
+    for (const LIEF::ELF::Symbol &symbol :
+         state.elfBinary()->dynamic_symbols()) {
       addSymbolSeed(state, symbol, "elf-dynamic-symbol", Options, seenSymbols);
     }
   }
 
 private:
+  void addPeSeeds(NativeProgramState &state) {
+    for (const NativeLinkedEntity &entity : state.linkedImage().entities()) {
+      if (entity.Kind != NativeEntityKind::InternalFunction ||
+          !entity.Address || *entity.Address == 0 ||
+          !state.isExecutableAddress(*entity.Address)) {
+        continue;
+      }
+      if (Options.SkipRuntimeFunctions &&
+          (isNativeRuntimeFunctionName(entity.Name) ||
+           isNativeRuntimeAddress(state, *entity.Address))) {
+        continue;
+      }
+      state.addFunctionSeed(*entity.Address, entity.Size, entity.Name,
+                            "pe-export", NativeFunctionConfidence::High);
+      if (entity.IsExported) {
+        state.markFunctionSeedExternallyVisible(*entity.Address);
+      }
+    }
+
+    const LIEF::PE::Binary *peBinary = state.peBinary();
+    const NativeLinkedSection *pdata =
+        state.linkedImage().findSection(".pdata");
+    if (peBinary == nullptr || pdata == nullptr || pdata->Size < 12) {
+      return;
+    }
+    std::vector<uint8_t> bytes;
+    if (!readBytes(state, pdata->Address, pdata->Size, bytes) ||
+        bytes.size() < 12) {
+      return;
+    }
+    const uint64_t imageBase = peBinary->optional_header().imagebase();
+    auto readU32 = [&bytes](size_t offset) -> uint32_t {
+      return static_cast<uint32_t>(bytes[offset]) |
+             (static_cast<uint32_t>(bytes[offset + 1]) << 8) |
+             (static_cast<uint32_t>(bytes[offset + 2]) << 16) |
+             (static_cast<uint32_t>(bytes[offset + 3]) << 24);
+    };
+    for (size_t offset = 0; offset + 12 <= bytes.size(); offset += 12) {
+      const uint32_t beginRva = readU32(offset);
+      const uint32_t endRva = readU32(offset + 4);
+      if (beginRva == 0 || endRva <= beginRva) {
+        continue;
+      }
+      const uint64_t begin = imageBase + beginRva;
+      const uint64_t end = imageBase + endRva;
+      if (!state.isExecutableAddress(begin) ||
+          !executableRangeContains(state, begin, end)) {
+        continue;
+      }
+      state.addFunctionSeed(begin, end - begin, "", "pe-pdata",
+                            NativeFunctionConfidence::High);
+    }
+  }
+
   static void
   addSymbolSeed(NativeProgramState &state, const LIEF::ELF::Symbol &symbol,
                 const std::string &source,

@@ -15,6 +15,10 @@ namespace LIEF::ELF {
 class Binary;
 } // namespace LIEF::ELF
 
+namespace LIEF::PE {
+class Binary;
+} // namespace LIEF::PE
+
 namespace notdec::bin2llvm {
 
 enum class NativeFunctionConfidence {
@@ -41,6 +45,13 @@ bool isSupportedNativeElfArchitecture(const LIEF::ELF::Binary &binary);
 std::string nativeElfArchitectureName(const LIEF::ELF::Binary &binary);
 std::string unsupportedNativeElfArchitectureMessage(
     const LIEF::ELF::Binary &binary, const std::string &component);
+
+std::optional<NativeElfArchitectureSpec>
+nativePeArchitectureSpec(const LIEF::PE::Binary &binary);
+bool isSupportedNativePeArchitecture(const LIEF::PE::Binary &binary);
+std::string nativePeArchitectureName(const LIEF::PE::Binary &binary);
+std::string unsupportedNativePeArchitectureMessage(
+    const LIEF::PE::Binary &binary, const std::string &component);
 
 struct NativeMemoryRange {
   uint64_t Start = 0;
@@ -291,8 +302,14 @@ struct NativeInstruction {
 class NativeProgramState {
 public:
   explicit NativeProgramState(const LIEF::ELF::Binary &binary);
+  explicit NativeProgramState(const LIEF::PE::Binary &binary);
 
-  const LIEF::ELF::Binary &binary() const { return Binary; }
+  bool isElf() const { return ElfBinary != nullptr; }
+  bool isPe() const { return PeBinary != nullptr; }
+  const LIEF::ELF::Binary *elfBinary() const { return ElfBinary; }
+  const LIEF::PE::Binary *peBinary() const { return PeBinary; }
+  LIEF::ELF::ARCH arch() const { return LinkedImage.arch(); }
+  std::optional<NativeElfArchitectureSpec> architectureSpec() const;
   const NativeLinkedImage &linkedImage() const { return LinkedImage; }
 
   uint8_t pointerSize() const { return PointerSize; }
@@ -375,7 +392,10 @@ public:
   void addNote(std::string note);
 
 private:
-  const LIEF::ELF::Binary &Binary;
+  void initializeFromLinkedImage();
+
+  const LIEF::ELF::Binary *ElfBinary = nullptr;
+  const LIEF::PE::Binary *PeBinary = nullptr;
   uint8_t PointerSize = 8;
   NativeLinkedImage LinkedImage;
   std::vector<NativeMemoryRange> MemoryRanges;

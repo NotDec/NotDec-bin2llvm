@@ -646,4 +646,30 @@ std::optional<NativeAbiSpec> readNativeAbiMetadata(const llvm::Module &module) {
   return abi;
 }
 
+bool isX86_64SysVAbi(const NativeAbiSpec &abi) {
+  if (abi.StackPointerRegister != "RSP") {
+    return false;
+  }
+  for (const NativeAbiParamEntry &entry : abi.Inputs) {
+    if (entry.Storage.Kind == NativeAbiStorageKind::Register &&
+        entry.MetaType != "float") {
+      return entry.Storage.Name == "RDI";
+    }
+  }
+  return false;
+}
+
+bool isX86_64Win64Abi(const NativeAbiSpec &abi) {
+  if (abi.StackPointerRegister != "RSP") {
+    return false;
+  }
+  for (const NativeAbiParamEntry &entry : abi.Inputs) {
+    if (entry.Storage.Kind == NativeAbiStorageKind::Register &&
+        entry.MetaType != "float") {
+      return entry.Storage.Name == "RCX";
+    }
+  }
+  return false;
+}
+
 } // namespace notdec::bin2llvm
