@@ -2,10 +2,12 @@
 
 #include "notdec-bin2llvm/abi/NativeAbi.h"
 #include "notdec-bin2llvm/intrinsics/NativeRegisterPartialRead.h"
+#include "notdec-bin2llvm/intrinsics/NativeRegisterPartialWrite.h"
 #include "notdec-bin2llvm/passes/stack/NativeStackAddress.h"
 
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
+#include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/CFG.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DataLayout.h"
@@ -2304,7 +2306,124 @@ struct AArch64VaListWindow {
   // GCC -O1 单 GP va_arg 折叠形态：va_list 初始化后直接读取保存区槽位的
   // 标量整数 load，重写时替换成 llvm.va_arg。
   llvm::LoadInst *FoldedSingleGpVaArgLoad = nullptr;
+  // 折叠地址计算（__gr_top - 8）额外写入的临时寄存器 store；已证明在同一
+  // 基本块内被后续完整覆盖（完整 store 或覆盖满宽的 partial_write 组合）
+  // 后才进入这里，重写时先删除这些 store 再清掉地址计算链。
+  std::vector<llvm::StoreInst *> DeadFoldedAddressRegisterStores;
 };
+
+// 调用点是否把寄存器 global 写死后再也不读。`regStore` 把折叠地址写入
+// `!notdec.register` 的寄存器 global @REG；若同一基本块内，在该 store
+// 之后、任何读取 @REG 或普通 call / 终结符之前，@REG 的全部位被完整覆盖
+// （整宽 store，或覆盖满宽的 partial_write 组合），则该 store 已死。
+bool isDeadFoldedAddressRegisterStore(llvm::StoreInst *regStore,
+                                      llvm::Instruction *binary) {
+  if (regStore == nullptr || binary == nullptr ||
+      regStore->isVolatile() || regStore->isAtomic() ||
+      regStore->getValueOperand() != binary) {
+    return false;
+  }
+  llvm::BasicBlock *block = binary->getParent();
+  if (block == nullptr || regStore->getParent() != block) {
+    return false;
+  }
+  auto *global = llvm::dyn_cast<llvm::GlobalVariable>(
+      regStore->getPointerOperand()->stripPointerCasts());
+  if (global == nullptr || !global->hasMetadata("notdec.register")) {
+    return false;
+  }
+  auto *integerType =
+      llvm::dyn_cast<llvm::IntegerType>(global->getValueType());
+  if (integerType == nullptr) {
+    return false;
+  }
+  const uint32_t fullWidth = integerType->getBitWidth();
+  if (fullWidth == 0 || fullWidth > 64) {
+    return false;
+  }
+  auto *storedType =
+      llvm::dyn_cast<llvm::IntegerType>(regStore->getValueOperand()->getType());
+  if (storedType == nullptr || storedType->getBitWidth() != fullWidth) {
+    return false;
+  }
+  const uint64_t fullMask =
+      fullWidth == 64 ? ~uint64_t{0} : ((uint64_t{1} << fullWidth) - 1);
+  uint64_t coveredMask = 0;
+  auto accessPointerIsRegister = [&](llvm::Value *pointer) {
+    if (pointer == nullptr || !pointer->getType()->isPointerTy()) {
+      return false;
+    }
+    return llvm::getUnderlyingObject(pointer->stripPointerCasts()) == global;
+  };
+  auto usesGlobalPointer = [&](llvm::Instruction &instruction) {
+    for (llvm::Value *operand : instruction.operands()) {
+      if (accessPointerIsRegister(operand)) {
+        return true;
+      }
+    }
+    return false;
+  };
+  auto next = std::next(regStore->getIterator());
+  for (; next != block->end(); ++next) {
+    llvm::Instruction &instruction = *next;
+    if (instruction.isTerminator()) {
+      return false;
+    }
+    if (auto *store = llvm::dyn_cast<llvm::StoreInst>(&instruction)) {
+      if (accessPointerIsRegister(store->getPointerOperand())) {
+        if (store->isVolatile() || store->isAtomic()) {
+          return false;
+        }
+        auto *valueType =
+            llvm::dyn_cast<llvm::IntegerType>(store->getValueOperand()->getType());
+        return valueType != nullptr &&
+               valueType->getBitWidth() == fullWidth;
+      }
+      if (usesGlobalPointer(instruction)) {
+        return false;
+      }
+      continue;
+    }
+    if (auto *load = llvm::dyn_cast<llvm::LoadInst>(&instruction)) {
+      if (accessPointerIsRegister(load->getPointerOperand())) {
+        return false;
+      }
+      if (usesGlobalPointer(instruction)) {
+        return false;
+      }
+      continue;
+    }
+    if (auto *call = llvm::dyn_cast<llvm::CallBase>(&instruction)) {
+      std::optional<NativeRegisterPartialWriteInfo> partial =
+          parseNativeRegisterPartialWrite(*call);
+      if (!partial) {
+        return false;
+      }
+      if (partial->Global != global) {
+        if (usesGlobalPointer(instruction)) {
+          return false;
+        }
+        continue;
+      }
+      if (partial->FullWidth != fullWidth || partial->WriteWidth == 0 ||
+          partial->BitOffset >= fullWidth ||
+          partial->BitOffset + partial->WriteWidth > fullWidth) {
+        return false;
+      }
+      for (uint64_t bit = 0; bit < partial->WriteWidth; ++bit) {
+        coveredMask |= uint64_t{1} << (partial->BitOffset + bit);
+      }
+      if ((coveredMask & fullMask) == fullMask) {
+        return true;
+      }
+      continue;
+    }
+    if (usesGlobalPointer(instruction)) {
+      return false;
+    }
+  }
+  return false;
+}
 
 struct AArch64FunctionPlan {
   llvm::Function *Function = nullptr;
@@ -2878,12 +2997,13 @@ analyzeAArch64Function(llvm::Function &function) {
     return std::nullopt;
   };
   auto matchFoldedGrTopMinus8Pointer =
-      [&](llvm::Value *pointer, uint64_t vaListOffset,
+      [&](llvm::Value *pointer, AArch64VaListWindow &window,
           llvm::LoadInst *&grTopLoadOut) -> bool {
     grTopLoadOut = nullptr;
     if (pointer == nullptr) {
       return false;
     }
+    const uint64_t vaListOffset = window.VaListOffset;
     pointer = pointer->stripPointerCasts();
     auto isGrTopLoad = [&](llvm::Value *value) -> llvm::LoadInst * {
       auto *load = llvm::dyn_cast_or_null<llvm::LoadInst>(value);
@@ -2898,7 +3018,9 @@ analyzeAArch64Function(llvm::Function &function) {
       }
       return load;
     };
-    auto matchMinusEightValue = [&](llvm::Value *value) -> llvm::LoadInst * {
+    auto matchMinusEightValue =
+        [&](llvm::Value *value, llvm::Instruction *expectedUser,
+            std::vector<llvm::StoreInst *> &deadStores) -> llvm::LoadInst * {
       auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(value);
       if (binary == nullptr || !binary->getType()->isIntegerTy(64)) {
         return nullptr;
@@ -2926,7 +3048,26 @@ analyzeAArch64Function(llvm::Function &function) {
       }
       llvm::LoadInst *load = isGrTopLoad(base);
       if (load == nullptr || !load->hasOneUse() ||
-          load->user_back() != binary || !binary->hasOneUse()) {
+          load->user_back() != binary) {
+        return nullptr;
+      }
+      bool sawExpectedUser = false;
+      for (llvm::User *user : binary->users()) {
+        if (user == expectedUser) {
+          if (sawExpectedUser) {
+            return nullptr;
+          }
+          sawExpectedUser = true;
+          continue;
+        }
+        auto *regStore = llvm::dyn_cast<llvm::StoreInst>(user);
+        if (regStore == nullptr ||
+            !isDeadFoldedAddressRegisterStore(regStore, binary)) {
+          return nullptr;
+        }
+        deadStores.push_back(regStore);
+      }
+      if (!sawExpectedUser) {
         return nullptr;
       }
       return load;
@@ -2935,9 +3076,19 @@ analyzeAArch64Function(llvm::Function &function) {
       if (!intToPtr->hasOneUse()) {
         return false;
       }
-      llvm::LoadInst *load = matchMinusEightValue(intToPtr->getOperand(0));
+      std::vector<llvm::StoreInst *> deadStores;
+      llvm::LoadInst *load = matchMinusEightValue(
+          intToPtr->getOperand(0), intToPtr, deadStores);
       if (load == nullptr) {
         return false;
+      }
+      for (llvm::StoreInst *regStore : deadStores) {
+        if (std::find(window.DeadFoldedAddressRegisterStores.begin(),
+                      window.DeadFoldedAddressRegisterStores.end(),
+                      regStore) ==
+            window.DeadFoldedAddressRegisterStores.end()) {
+          window.DeadFoldedAddressRegisterStores.push_back(regStore);
+        }
       }
       grTopLoadOut = load;
       return true;
@@ -3080,7 +3231,7 @@ analyzeAArch64Function(llvm::Function &function) {
               address->Offset == static_cast<int64_t>(gpStart)) {
             addressMatches = true;
           } else if (matchFoldedGrTopMinus8Pointer(
-                         load->getPointerOperand(), window.VaListOffset,
+                         load->getPointerOperand(), window,
                          grTopLoad)) {
             addressMatches = true;
           }
@@ -3387,6 +3538,13 @@ void applyAArch64Plan(AArch64FunctionPlan &plan,
       foldedLoad->replaceAllUsesWith(vaArg);
       foldedLoad->eraseFromParent();
       window.FoldedSingleGpVaArgLoad = nullptr;
+      for (llvm::StoreInst *regStore :
+           window.DeadFoldedAddressRegisterStores) {
+        if (regStore != nullptr && regStore->getParent() != nullptr) {
+          regStore->eraseFromParent();
+        }
+      }
+      window.DeadFoldedAddressRegisterStores.clear();
       eraseDeadValueChain(foldedAddress);
     }
 

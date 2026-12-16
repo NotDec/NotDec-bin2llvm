@@ -61,3 +61,7 @@
 - **二次审计与独立复验**：
   - `git diff` 审计通过（无越界文件，支配关系与健全性护栏完备）；
   - `./build/bin/native_register_vararg_test`：70/70 PASS（exit 0）。
+
+### 补充修正 P3b（2026-12-16）：放行折叠地址计算后的死寄存器 store
+- **实测发现**：在真实 `O1/df::open_safer` `001-stack-frame-rewrite-after.ll` 中，`%unique_6780_8 = add %gr_top, -8` 除喂给 `inttoptr` 外，还写了一次死寄存器 `store i64 %unique_6780_8, ptr @x2`（紧随 `load i32` 后即被 `partial_write(@x2, 0, 32)` + `partial_write(@x2, 32, 32)` 完全覆盖），触发了 `!binary->hasOneUse()` 误拒。
+- **改动**：`lib/passes/vararg/NativeVarArgRewrite.cpp`（+163/-5）新增 `isDeadFoldedAddressRegisterStore` 严格证明同块满宽覆盖前无任何读/调用/终结符，并在 `applyAArch64Plan` 中先删该死 store 再清地址链；`tests/native_register_vararg_test.cpp`（+97/-8）新增正/反例单测（72/72 PASS）。
