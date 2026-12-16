@@ -3054,6 +3054,1180 @@ void eraseOrphanPrologueCanaryStores(
   }
 }
 
+// ---------------------------------------------------------------------------
+// Win64 MSVC /GS stack cookie cleanup.
+//
+// MSVC protects functions by storing `cookie ^ frame_value` in a frame slot
+// and checking `__security_check_cookie(cookie)` before returning.  The
+// helper compares the value against the same image cookie, checks the upper
+// 16 bits, and tail-calls `__report_gsfailure` (which fast-fails via
+// `int 0x29`) on mismatch.  Once we prove that a call site recomputes the
+// original cookie from the same cookie address and the same frame value, the
+// check and its dead prologue/epilogue arithmetic can be removed safely.
+// ---------------------------------------------------------------------------
+
+struct MsvcCookieAddress {
+  bool IsConstant = false;
+  uint64_t Constant = 0;
+  llvm::GlobalVariable *Global = nullptr;
+
+  bool operator==(const MsvcCookieAddress &other) const {
+    if (IsConstant != other.IsConstant) {
+      return false;
+    }
+    return IsConstant ? Constant == other.Constant : Global == other.Global;
+  }
+};
+
+struct MsvcReportGsFailureInfo {
+  llvm::Function *Body = nullptr;
+  llvm::SmallVector<llvm::Function *, 4> Chain;
+};
+
+struct MsvcCookieCheckInfo {
+  MsvcCookieAddress CookieAddr;
+  llvm::Function *ReportFn = nullptr;
+  llvm::Function *CheckFn = nullptr;
+  llvm::Function *CheckThunk = nullptr;
+  llvm::SmallVector<llvm::Function *, 4> ReportHelperChain;
+};
+
+using MsvcReportCache =
+    llvm::DenseMap<llvm::Function *, std::optional<MsvcReportGsFailureInfo>>;
+
+bool isKnownRegisterGlobalName(llvm::StringRef name) {
+  return name == "RAX" || name == "EAX" || name == "RBX" ||
+         name == "EBX" || name == "RCX" || name == "ECX" ||
+         name == "RDX" || name == "EDX" || name == "RSI" ||
+         name == "ESI" || name == "RDI" || name == "EDI" ||
+         name == "RBP" || name == "EBP" || name == "RSP" ||
+         name == "ESP" || name == "R8" || name == "R9" ||
+         name == "R10" || name == "R11" || name == "R12" ||
+         name == "R13" || name == "R14" || name == "R15" ||
+         name == "CF" || name == "OF" || name == "SF" ||
+         name == "ZF" || name == "PF" || name == "AF";
+}
+
+std::string msvcRegisterNameFromPointer(llvm::Value *pointer) {
+  if (pointer == nullptr) {
+    return {};
+  }
+  auto *global =
+      llvm::dyn_cast<llvm::GlobalVariable>(pointer->stripPointerCasts());
+  if (global == nullptr) {
+    return {};
+  }
+  if (global->getMetadata("notdec.register") != nullptr) {
+    return registerName(*global);
+  }
+  if (isKnownRegisterGlobalName(global->getName())) {
+    return global->getName().str();
+  }
+  return {};
+}
+
+llvm::GlobalVariable *msvcRegisterGlobalFromPointer(llvm::Value *pointer) {
+  if (pointer == nullptr) {
+    return nullptr;
+  }
+  auto *global =
+      llvm::dyn_cast<llvm::GlobalVariable>(pointer->stripPointerCasts());
+  if (global == nullptr) {
+    return nullptr;
+  }
+  if (global->getMetadata("notdec.register") != nullptr ||
+      isKnownRegisterGlobalName(global->getName())) {
+    return global;
+  }
+  return nullptr;
+}
+
+std::optional<MsvcCookieAddress>
+msvcCookieAddressFromPointer(llvm::Value *pointer) {
+  if (pointer == nullptr) {
+    return std::nullopt;
+  }
+  llvm::Value *stripped = pointer->stripPointerCasts();
+  auto extractConstant = [](llvm::Value *value) -> std::optional<uint64_t> {
+    auto *constant = llvm::dyn_cast<llvm::ConstantInt>(value);
+    if (constant == nullptr || !constant->getType()->isIntegerTy(64)) {
+      return std::nullopt;
+    }
+    return constant->getZExtValue();
+  };
+  if (auto *global = llvm::dyn_cast<llvm::GlobalVariable>(stripped)) {
+    // Register globals are architectural registers, never the image cookie.
+    if (global->getMetadata("notdec.register") != nullptr ||
+        isKnownRegisterGlobalName(global->getName())) {
+      return std::nullopt;
+    }
+    MsvcCookieAddress address;
+    address.Global = global;
+    return address;
+  }
+  if (auto *intToPtr = llvm::dyn_cast<llvm::IntToPtrInst>(stripped)) {
+    if (auto constant = extractConstant(intToPtr->getOperand(0))) {
+      MsvcCookieAddress address;
+      address.IsConstant = true;
+      address.Constant = *constant;
+      return address;
+    }
+  }
+  if (auto *expression = llvm::dyn_cast<llvm::ConstantExpr>(stripped)) {
+    if (expression->getOpcode() == llvm::Instruction::IntToPtr) {
+      if (auto constant = extractConstant(expression->getOperand(0))) {
+        MsvcCookieAddress address;
+        address.IsConstant = true;
+        address.Constant = *constant;
+        return address;
+      }
+    }
+  }
+  return std::nullopt;
+}
+
+bool msvcCookieLoadMatchesAddress(llvm::LoadInst *load,
+                                  const MsvcCookieAddress &address) {
+  if (load == nullptr ||
+      load->getType() != llvm::Type::getInt64Ty(load->getContext()) ||
+      load->isVolatile() || load->isAtomic()) {
+    return false;
+  }
+  std::optional<MsvcCookieAddress> loadAddress =
+      msvcCookieAddressFromPointer(load->getPointerOperand());
+  return loadAddress && *loadAddress == address;
+}
+
+bool isMsvcFastFailUseropCall(const llvm::CallBase &call) {
+  llvm::Function *callee = call.getCalledFunction();
+  if (callee == nullptr ||
+      callee->getName() != "notdec.register.userop.swi.i64.i8" ||
+      call.arg_size() != 1) {
+    return false;
+  }
+  auto *argument = llvm::dyn_cast<llvm::ConstantInt>(call.getArgOperand(0));
+  return argument != nullptr && argument->getZExtValue() == 41;
+}
+
+bool isMsvcIsProcessorFeaturePresent23Call(llvm::CallBase &call) {
+  llvm::Function *callee = call.getCalledFunction();
+  if (callee == nullptr || callee->getName() != "IsProcessorFeaturePresent") {
+    return false;
+  }
+  if (call.arg_size() > 0) {
+    auto *argument = llvm::dyn_cast<llvm::ConstantInt>(call.getArgOperand(0));
+    return argument != nullptr && argument->getZExtValue() == 23;
+  }
+  llvm::BasicBlock *block = call.getParent();
+  if (block == nullptr) {
+    return false;
+  }
+  for (auto it = call.getIterator(); it != block->begin();) {
+    --it;
+    llvm::Instruction &instruction = *it;
+    if (auto *store = llvm::dyn_cast<llvm::StoreInst>(&instruction)) {
+      std::string name = msvcRegisterNameFromPointer(store->getPointerOperand());
+      if (name == "RCX" || name == "ECX") {
+        auto *value =
+            llvm::dyn_cast<llvm::ConstantInt>(store->getValueOperand());
+        return value != nullptr && value->getZExtValue() == 23;
+      }
+      continue;
+    }
+    if (auto *otherCall = llvm::dyn_cast<llvm::CallBase>(&instruction)) {
+      if (std::optional<NativeRegisterPartialWriteInfo> write =
+              parseNativeRegisterPartialWrite(*otherCall)) {
+        std::string name = registerName(*write->Global);
+        if (name == "RCX" || name == "ECX") {
+          auto *value = llvm::dyn_cast<llvm::ConstantInt>(write->Value);
+          return value != nullptr && value->getZExtValue() == 23;
+        }
+      }
+      if (!isIgnorableHelperCall(*otherCall)) {
+        return false;
+      }
+    }
+  }
+  return false;
+}
+
+bool hasMsvcReportGsFailureBody(llvm::Function &function) {
+  bool hasProcessorFeature = false;
+  bool hasFastFail = false;
+  for (llvm::Instruction &instruction : llvm::instructions(function)) {
+    auto *call = llvm::dyn_cast<llvm::CallBase>(&instruction);
+    if (call == nullptr) {
+      continue;
+    }
+    if (isMsvcIsProcessorFeaturePresent23Call(*call)) {
+      hasProcessorFeature = true;
+    }
+    if (isMsvcFastFailUseropCall(*call)) {
+      hasFastFail = true;
+    }
+  }
+  return hasProcessorFeature && hasFastFail;
+}
+
+std::optional<MsvcReportGsFailureInfo> resolveMsvcReportGsFailure(
+    llvm::Function &function, MsvcReportCache &cache,
+    llvm::SmallPtrSetImpl<llvm::Function *> &visiting, unsigned depth) {
+  if (function.isDeclaration() || function.empty()) {
+    return std::nullopt;
+  }
+  auto cached = cache.find(&function);
+  if (cached != cache.end()) {
+    return cached->second;
+  }
+  if (depth > 8 || !visiting.insert(&function).second) {
+    return std::nullopt;
+  }
+
+  std::optional<MsvcReportGsFailureInfo> result;
+  if (hasMsvcReportGsFailureBody(function)) {
+    MsvcReportGsFailureInfo info;
+    info.Body = &function;
+    info.Chain.push_back(&function);
+    result = std::move(info);
+  } else {
+    for (llvm::Instruction &instruction : llvm::instructions(function)) {
+      auto *call = llvm::dyn_cast<llvm::CallBase>(&instruction);
+      if (call == nullptr ||
+          call->getIntrinsicID() != llvm::Intrinsic::not_intrinsic) {
+        continue;
+      }
+      llvm::Function *callee = call->getCalledFunction();
+      if (callee == nullptr || callee == &function) {
+        continue;
+      }
+      llvm::StringRef name = callee->getName();
+      if (name.starts_with("notdec.") || name.starts_with("llvm.")) {
+        continue;
+      }
+      std::optional<MsvcReportGsFailureInfo> nested =
+          resolveMsvcReportGsFailure(*callee, cache, visiting, depth + 1);
+      if (!nested || nested->Chain.size() >= 8) {
+        continue;
+      }
+      MsvcReportGsFailureInfo info;
+      info.Body = nested->Body;
+      info.Chain.push_back(&function);
+      info.Chain.append(nested->Chain.begin(), nested->Chain.end());
+      result = std::move(info);
+      break;
+    }
+  }
+
+  visiting.erase(&function);
+  cache[&function] = result;
+  return result;
+}
+
+bool isMsvcReportGsFailure(const llvm::Function &function) {
+  MsvcReportCache cache;
+  llvm::SmallPtrSet<llvm::Function *, 8> visiting;
+  return resolveMsvcReportGsFailure(const_cast<llvm::Function &>(function),
+                                    cache, visiting, 0)
+      .has_value();
+}
+
+bool isAllowedCheckBodyIntrinsic(const llvm::CallBase &call) {
+  llvm::Intrinsic::ID id = call.getIntrinsicID();
+  if (id == llvm::Intrinsic::not_intrinsic) {
+    return false;
+  }
+  switch (id) {
+  case llvm::Intrinsic::fshl:
+  case llvm::Intrinsic::fshr:
+  case llvm::Intrinsic::ctpop:
+  case llvm::Intrinsic::ssub_with_overflow:
+  case llvm::Intrinsic::usub_with_overflow:
+  case llvm::Intrinsic::sadd_with_overflow:
+  case llvm::Intrinsic::uadd_with_overflow:
+  case llvm::Intrinsic::bitreverse:
+  case llvm::Intrinsic::bswap:
+  case llvm::Intrinsic::ctlz:
+  case llvm::Intrinsic::cttz:
+    return true;
+  default:
+    return call.doesNotAccessMemory() || call.onlyReadsMemory();
+  }
+}
+
+bool isMsvcHigh16ZeroCheck(const llvm::Instruction &instruction) {
+  llvm::Type *i64Ty = llvm::Type::getInt64Ty(instruction.getContext());
+  if (auto *call = llvm::dyn_cast<llvm::CallBase>(&instruction)) {
+    if (call->getIntrinsicID() != llvm::Intrinsic::fshl ||
+        call->getType() != i64Ty || call->arg_size() != 3) {
+      return false;
+    }
+    auto *shift = llvm::dyn_cast<llvm::ConstantInt>(call->getArgOperand(2));
+    llvm::Value *lhs = call->getArgOperand(0);
+    llvm::Value *rhs = call->getArgOperand(1);
+    if (shift == nullptr || shift->getZExtValue() != 16 || lhs != rhs) {
+      return false;
+    }
+    auto *load = llvm::dyn_cast<llvm::LoadInst>(lhs);
+    return load != nullptr && load->getType() == i64Ty &&
+           msvcRegisterNameFromPointer(load->getPointerOperand()) == "RCX";
+  }
+  if (auto *compare = llvm::dyn_cast<llvm::ICmpInst>(&instruction)) {
+    if (compare->getPredicate() != llvm::ICmpInst::ICMP_ULT ||
+        compare->getOperand(0)->getType() != i64Ty) {
+      return false;
+    }
+    auto *limit =
+        llvm::dyn_cast<llvm::ConstantInt>(compare->getOperand(1));
+    auto *load = llvm::dyn_cast<llvm::LoadInst>(compare->getOperand(0));
+    return limit != nullptr &&
+           limit->getZExtValue() == (uint64_t{1} << 48) &&
+           load != nullptr && load->getType() == i64Ty &&
+           msvcRegisterNameFromPointer(load->getPointerOperand()) == "RCX";
+  }
+  return false;
+}
+
+std::optional<MsvcCookieCheckInfo>
+matchMsvcCookieCheckBody(llvm::Function &function, MsvcReportCache &cache) {
+  if (function.isDeclaration() || function.empty()) {
+    return std::nullopt;
+  }
+  llvm::LLVMContext &context = function.getContext();
+  llvm::Type *i64Ty = llvm::Type::getInt64Ty(context);
+  llvm::BasicBlock &entry = function.getEntryBlock();
+
+  std::optional<MsvcCookieAddress> cookieAddress;
+  llvm::LoadInst *cookieLoad = nullptr;
+  for (llvm::Instruction &instruction : entry) {
+    auto *load = llvm::dyn_cast<llvm::LoadInst>(&instruction);
+    if (load == nullptr || load->getType() != i64Ty || load->isVolatile() ||
+        load->isAtomic()) {
+      continue;
+    }
+    std::optional<MsvcCookieAddress> candidate =
+        msvcCookieAddressFromPointer(load->getPointerOperand());
+    if (!candidate) {
+      continue;
+    }
+    if (!cookieAddress) {
+      cookieAddress = candidate;
+      cookieLoad = load;
+    } else if (!(*cookieAddress == *candidate)) {
+      return std::nullopt;
+    }
+  }
+  if (!cookieAddress || cookieLoad == nullptr) {
+    return std::nullopt;
+  }
+
+  llvm::LoadInst *rcxLoad = nullptr;
+  for (llvm::Instruction &instruction : entry) {
+    auto *load = llvm::dyn_cast<llvm::LoadInst>(&instruction);
+    if (load == nullptr || load->getType() != i64Ty || load->isVolatile() ||
+        load->isAtomic()) {
+      continue;
+    }
+    if (msvcRegisterNameFromPointer(load->getPointerOperand()) == "RCX") {
+      rcxLoad = load;
+      break;
+    }
+  }
+  if (rcxLoad == nullptr) {
+    return std::nullopt;
+  }
+
+  bool hasEqualCompare = false;
+  bool hasHigh16Check = false;
+  for (llvm::Instruction &instruction : llvm::instructions(function)) {
+    if (llvm::isa<llvm::InvokeInst>(&instruction)) {
+      return std::nullopt;
+    }
+    if (auto *compare = llvm::dyn_cast<llvm::ICmpInst>(&instruction)) {
+      if (compare->getPredicate() == llvm::ICmpInst::ICMP_EQ) {
+        llvm::Value *lhs = compare->getOperand(0);
+        llvm::Value *rhs = compare->getOperand(1);
+        if ((lhs == cookieLoad && rhs == rcxLoad) ||
+            (lhs == rcxLoad && rhs == cookieLoad)) {
+          hasEqualCompare = true;
+        }
+      }
+    }
+    if (isMsvcHigh16ZeroCheck(instruction)) {
+      hasHigh16Check = true;
+    }
+  }
+  if (!hasEqualCompare || !hasHigh16Check) {
+    return std::nullopt;
+  }
+
+  bool sawReportCall = false;
+  llvm::Function *reportCallee = nullptr;
+  std::optional<MsvcReportGsFailureInfo> reportInfo;
+  for (llvm::Instruction &instruction : llvm::instructions(function)) {
+    if (auto *store = llvm::dyn_cast<llvm::StoreInst>(&instruction)) {
+      if (store->isVolatile() || store->isAtomic()) {
+        return std::nullopt;
+      }
+      std::string name =
+          msvcRegisterNameFromPointer(store->getPointerOperand());
+      if (name != "RCX" && !isFlagRegisterName(name)) {
+        return std::nullopt;
+      }
+      continue;
+    }
+    if (auto *call = llvm::dyn_cast<llvm::CallBase>(&instruction)) {
+      if (call->getIntrinsicID() != llvm::Intrinsic::not_intrinsic) {
+        if (!isAllowedCheckBodyIntrinsic(*call)) {
+          return std::nullopt;
+        }
+        continue;
+      }
+      llvm::Function *callee = call->getCalledFunction();
+      std::string calleeName =
+          callee != nullptr ? callee->getName().str() : std::string();
+      if (llvm::StringRef(calleeName).starts_with("llvm.")) {
+        if (!call->doesNotAccessMemory() && !call->onlyReadsMemory()) {
+          return std::nullopt;
+        }
+        continue;
+      }
+      if (std::optional<NativeRegisterPartialWriteInfo> write =
+              parseNativeRegisterPartialWrite(*call)) {
+        std::string name = registerName(*write->Global);
+        if (name != "RCX" && !isFlagRegisterName(name)) {
+          return std::nullopt;
+        }
+        continue;
+      }
+      if (llvm::StringRef(calleeName).starts_with("notdec.partial_read.") ||
+          calleeName == "notdec.register.native_frame.keep") {
+        continue;
+      }
+      if (sawReportCall || callee == nullptr || callee->isDeclaration()) {
+        return std::nullopt;
+      }
+      if (!isMsvcReportGsFailure(*callee)) {
+        return std::nullopt;
+      }
+      llvm::SmallPtrSet<llvm::Function *, 8> visiting;
+      std::optional<MsvcReportGsFailureInfo> resolved =
+          resolveMsvcReportGsFailure(*callee, cache, visiting, 0);
+      if (!resolved) {
+        return std::nullopt;
+      }
+      sawReportCall = true;
+      reportCallee = callee;
+      reportInfo = std::move(resolved);
+      continue;
+    }
+    if (instruction.mayWriteToMemory()) {
+      return std::nullopt;
+    }
+  }
+  if (!sawReportCall || reportCallee == nullptr || !reportInfo) {
+    return std::nullopt;
+  }
+
+  MsvcCookieCheckInfo info;
+  info.CookieAddr = *cookieAddress;
+  info.ReportFn = reportCallee;
+  info.CheckFn = &function;
+  info.ReportHelperChain.append(reportInfo->Chain.begin(),
+                                reportInfo->Chain.end());
+  return info;
+}
+
+llvm::Function *matchMsvcThinThunkTarget(llvm::Function &function) {
+  if (function.isDeclaration() || function.empty() ||
+      !function.hasInternalLinkage() || function.arg_size() != 0 ||
+      function.size() != 1) {
+    return nullptr;
+  }
+  llvm::BasicBlock &block = function.getEntryBlock();
+  llvm::CallBase *call = nullptr;
+  llvm::ReturnInst *ret = nullptr;
+  for (llvm::Instruction &instruction : block) {
+    if (auto *candidate = llvm::dyn_cast<llvm::CallBase>(&instruction)) {
+      if (call != nullptr) {
+        return nullptr;
+      }
+      call = candidate;
+    } else if (auto *returnInst =
+                   llvm::dyn_cast<llvm::ReturnInst>(&instruction)) {
+      if (ret != nullptr) {
+        return nullptr;
+      }
+      ret = returnInst;
+    } else {
+      return nullptr;
+    }
+  }
+  if (call == nullptr || ret == nullptr ||
+      call->getIntrinsicID() != llvm::Intrinsic::not_intrinsic ||
+      call->arg_size() != 0 || !call->getType()->isVoidTy()) {
+    return nullptr;
+  }
+  llvm::Function *target = call->getCalledFunction();
+  if (target == nullptr || target == &function ||
+      target->isDeclaration()) {
+    return nullptr;
+  }
+  return target;
+}
+
+std::optional<MsvcCookieCheckInfo>
+matchMsvcSecurityCheckCookieImpl(llvm::Function &function,
+                                 MsvcReportCache &cache) {
+  if (auto info = matchMsvcCookieCheckBody(function, cache)) {
+    info->CheckFn = &function;
+    info->CheckThunk = nullptr;
+    return info;
+  }
+  if (llvm::Function *target = matchMsvcThinThunkTarget(function)) {
+    if (auto info = matchMsvcCookieCheckBody(*target, cache)) {
+      info->CheckFn = target;
+      info->CheckThunk = &function;
+      return info;
+    }
+  }
+  return std::nullopt;
+}
+
+std::optional<MsvcCookieCheckInfo>
+matchMsvcSecurityCheckCookie(const llvm::Function &function) {
+  MsvcReportCache cache;
+  return matchMsvcSecurityCheckCookieImpl(
+      const_cast<llvm::Function &>(function), cache);
+}
+
+bool isWin64LocalSlotPointer(llvm::Value *pointer,
+                             llvm::StringRef stackPointerRegister) {
+  if (pointer == nullptr) {
+    return false;
+  }
+  llvm::Value *value = pointer->stripPointerCasts();
+  while (auto *gep = llvm::dyn_cast<llvm::GEPOperator>(value)) {
+    value = gep->getPointerOperand()->stripPointerCasts();
+  }
+  if (llvm::isa<llvm::AllocaInst>(value)) {
+    return true;
+  }
+  if (stackAllocaPointer(pointer)) {
+    return true;
+  }
+  return !stackPointerRegister.empty() &&
+         framePointerRegisterOffset(pointer, stackPointerRegister).has_value();
+}
+
+llvm::LoadInst *isWin64LocalSlotLoadOperand(
+    llvm::Value *value, llvm::StringRef stackPointerRegister) {
+  auto *load = llvm::dyn_cast<llvm::LoadInst>(value);
+  if (load == nullptr ||
+      load->getType() != llvm::Type::getInt64Ty(load->getContext()) ||
+      load->isVolatile() || load->isAtomic()) {
+    return nullptr;
+  }
+  if (!isWin64LocalSlotPointer(load->getPointerOperand(),
+                               stackPointerRegister)) {
+    return nullptr;
+  }
+  return load;
+}
+
+bool saltValuesEquivalent(llvm::Value *lhs, llvm::Value *rhs,
+                          llvm::StoreInst &slotStore,
+                          llvm::LoadInst &slotLoad) {
+  if (lhs == nullptr || rhs == nullptr) {
+    return false;
+  }
+  if (lhs == rhs) {
+    return true;
+  }
+  std::set<std::pair<llvm::Value *, llvm::Value *>> seen;
+  if (sameAddressExpression(lhs, rhs, seen)) {
+    return true;
+  }
+  auto *lhsLoad = llvm::dyn_cast<llvm::LoadInst>(lhs);
+  auto *rhsLoad = llvm::dyn_cast<llvm::LoadInst>(rhs);
+  if (lhsLoad == nullptr || rhsLoad == nullptr || lhsLoad->isVolatile() ||
+      lhsLoad->isAtomic() || rhsLoad->isVolatile() || rhsLoad->isAtomic()) {
+    return false;
+  }
+  auto *lhsGlobal = llvm::dyn_cast<llvm::GlobalVariable>(
+      lhsLoad->getPointerOperand()->stripPointerCasts());
+  auto *rhsGlobal = llvm::dyn_cast<llvm::GlobalVariable>(
+      rhsLoad->getPointerOperand()->stripPointerCasts());
+  if (lhsGlobal == nullptr || lhsGlobal != rhsGlobal ||
+      lhsGlobal->getMetadata("notdec.register") == nullptr) {
+    return false;
+  }
+  return registerUnmodifiedBetween(slotStore, slotLoad, *lhsGlobal);
+}
+
+bool addressExpressionOnlyUsedBySlot(
+    llvm::Value *value, const llvm::Instruction *allowedStore,
+    const llvm::Instruction *allowedLoad,
+    llvm::SmallPtrSetImpl<llvm::Value *> &visited, bool mayStopAtBase) {
+  if (value == nullptr) {
+    return false;
+  }
+  if (!visited.insert(value).second) {
+    return true;
+  }
+  if (llvm::isa<llvm::AllocaInst>(value) ||
+      llvm::isa<llvm::GlobalVariable>(value) ||
+      llvm::isa<llvm::Constant>(value)) {
+    if (mayStopAtBase) {
+      return true;
+    }
+  } else if (auto *load = llvm::dyn_cast<llvm::LoadInst>(value)) {
+    if (mayStopAtBase) {
+      return !msvcRegisterNameFromPointer(load->getPointerOperand()).empty();
+    }
+    return false;
+  } else if (llvm::isa<llvm::Argument>(value)) {
+    return false;
+  }
+
+  for (llvm::User *user : value->users()) {
+    if (user == allowedStore || user == allowedLoad) {
+      continue;
+    }
+    auto *instruction = llvm::dyn_cast<llvm::Instruction>(user);
+    if (instruction == nullptr) {
+      return false;
+    }
+    bool addressOperation =
+        llvm::isa<llvm::GetElementPtrInst>(instruction) ||
+        llvm::isa<llvm::BitCastInst>(instruction) ||
+        llvm::isa<llvm::IntToPtrInst>(instruction) ||
+        llvm::isa<llvm::PtrToIntInst>(instruction) ||
+        (llvm::isa<llvm::BinaryOperator>(instruction) &&
+         (instruction->getOpcode() == llvm::Instruction::Add ||
+          instruction->getOpcode() == llvm::Instruction::Sub));
+    if (!addressOperation) {
+      return false;
+    }
+    if (!addressExpressionOnlyUsedBySlot(instruction, allowedStore,
+                                         allowedLoad, visited, true)) {
+      return false;
+    }
+  }
+
+  if (auto *gep = llvm::dyn_cast<llvm::GEPOperator>(value)) {
+    return addressExpressionOnlyUsedBySlot(gep->getPointerOperand(),
+                                           allowedStore, allowedLoad, visited,
+                                           true);
+  }
+  if (auto *op = llvm::dyn_cast<llvm::Operator>(value)) {
+    for (unsigned index = 0; index < op->getNumOperands(); ++index) {
+      if (!addressExpressionOnlyUsedBySlot(op->getOperand(index), allowedStore,
+                                           allowedLoad, visited, true)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+bool registerStoreDeadAfterRemoval(llvm::StoreInst &store,
+                                   llvm::GlobalVariable &regGlobal,
+                                   const NativeAbiSpec *abi) {
+  llvm::BasicBlock *storeBlock = store.getParent();
+  if (storeBlock == nullptr) {
+    return false;
+  }
+  auto scanRange = [&](llvm::BasicBlock &block,
+                       llvm::BasicBlock::iterator begin) -> int {
+    for (auto it = begin; it != block.end(); ++it) {
+      llvm::Instruction &instruction = *it;
+      if (instructionReadsRegisterGlobal(instruction, regGlobal)) {
+        return -1;
+      }
+      if (auto *call = llvm::dyn_cast<llvm::CallBase>(&instruction)) {
+        if (!isIgnorableHelperCall(*call)) {
+          if (externalCallKillsRegisterWithoutReading(*call, regGlobal, abi)) {
+            return 1;
+          }
+          return -1;
+        }
+      }
+      if (auto *laterStore = llvm::dyn_cast<llvm::StoreInst>(&instruction)) {
+        if (storeOverwritesRegisterGlobal(*laterStore, regGlobal)) {
+          return 1;
+        }
+      }
+    }
+    return 0;
+  };
+
+  int sameBlock = scanRange(*storeBlock, std::next(store.getIterator()));
+  if (sameBlock != 0) {
+    return sameBlock > 0;
+  }
+
+  constexpr std::size_t MaxBlocks = 32;
+  std::vector<llvm::BasicBlock *> worklist;
+  for (llvm::BasicBlock *successor : llvm::successors(storeBlock)) {
+    worklist.push_back(successor);
+  }
+  std::set<llvm::BasicBlock *> visited;
+  while (!worklist.empty()) {
+    llvm::BasicBlock *block = worklist.back();
+    worklist.pop_back();
+    if (block == nullptr || !visited.insert(block).second) {
+      continue;
+    }
+    if (visited.size() > MaxBlocks) {
+      return false;
+    }
+    int result = scanRange(*block, block->begin());
+    if (result < 0) {
+      return false;
+    }
+    if (result > 0) {
+      continue;
+    }
+    llvm::Instruction *terminator = block->getTerminator();
+    if (terminator == nullptr ||
+        llvm::isa<llvm::ReturnInst>(terminator) ||
+        llvm::isa<llvm::UnreachableInst>(terminator)) {
+      continue;
+    }
+    for (llvm::BasicBlock *successor : llvm::successors(block)) {
+      worklist.push_back(successor);
+    }
+  }
+  return true;
+}
+
+struct MsvcWin64CallSiteMatch {
+  llvm::StoreInst *RcxStore = nullptr;
+  llvm::StoreInst *PrecedingRcxStore = nullptr;
+  llvm::LoadInst *Loaded = nullptr;
+  llvm::Value *CheckValue = nullptr;
+  llvm::StoreInst *SlotStore = nullptr;
+  llvm::LoadInst *CookieLoad = nullptr;
+  llvm::SmallVector<llvm::WeakTrackingVH, 8> FlagStores;
+};
+
+bool matchWin64GsCookieCallSite(llvm::CallInst &call,
+                                const MsvcCookieCheckInfo &info,
+                                llvm::StringRef stackPointerRegister,
+                                MsvcWin64CallSiteMatch &match) {
+  llvm::BasicBlock *block = call.getParent();
+  llvm::Function *function = call.getFunction();
+  if (block == nullptr || function == nullptr ||
+      !call.getType()->isVoidTy()) {
+    return false;
+  }
+  llvm::Type *i64Ty = llvm::Type::getInt64Ty(function->getContext());
+
+  llvm::StoreInst *rcxStore = nullptr;
+  for (auto it = call.getIterator(); it != block->begin();) {
+    --it;
+    llvm::Instruction &instruction = *it;
+    if (llvm::isa<llvm::InvokeInst>(&instruction)) {
+      return false;
+    }
+    if (auto *store = llvm::dyn_cast<llvm::StoreInst>(&instruction)) {
+      if (msvcRegisterNameFromPointer(store->getPointerOperand()) == "RCX") {
+        if (store->getValueOperand()->getType() != i64Ty ||
+            store->isVolatile() || store->isAtomic()) {
+          return false;
+        }
+        rcxStore = store;
+        break;
+      }
+      continue;
+    }
+    if (auto *otherCall = llvm::dyn_cast<llvm::CallBase>(&instruction)) {
+      if (std::optional<NativeRegisterPartialWriteInfo> write =
+              parseNativeRegisterPartialWrite(*otherCall)) {
+        if (registerName(*write->Global) == "RCX") {
+          return false;
+        }
+      }
+      if (!isIgnorableHelperCall(*otherCall)) {
+        return false;
+      }
+    }
+  }
+  if (rcxStore == nullptr) {
+    return false;
+  }
+  llvm::GlobalVariable *rcxGlobal =
+      msvcRegisterGlobalFromPointer(rcxStore->getPointerOperand());
+  if (rcxGlobal == nullptr) {
+    return false;
+  }
+  for (auto it = std::next(rcxStore->getIterator()); it != call.getIterator();
+       ++it) {
+    if (instructionReadsRegisterGlobal(*it, *rcxGlobal)) {
+      return false;
+    }
+  }
+
+  llvm::Value *checkValue = rcxStore->getValueOperand();
+  llvm::LoadInst *loaded = nullptr;
+  llvm::Value *epilogueSalt = nullptr;
+  bool epilogueXor = false;
+  if (auto *load = llvm::dyn_cast<llvm::LoadInst>(checkValue)) {
+    if (isWin64LocalSlotLoadOperand(load, stackPointerRegister) == nullptr) {
+      return false;
+    }
+    loaded = load;
+  } else if (auto *xorOp = llvm::dyn_cast<llvm::BinaryOperator>(checkValue)) {
+    if (xorOp->getOpcode() != llvm::Instruction::Xor ||
+        xorOp->getType() != i64Ty) {
+      return false;
+    }
+    llvm::LoadInst *lhs = isWin64LocalSlotLoadOperand(
+        xorOp->getOperand(0), stackPointerRegister);
+    llvm::LoadInst *rhs = isWin64LocalSlotLoadOperand(
+        xorOp->getOperand(1), stackPointerRegister);
+    if ((lhs == nullptr) == (rhs == nullptr)) {
+      return false;
+    }
+    loaded = lhs != nullptr ? lhs : rhs;
+    epilogueSalt = lhs != nullptr ? xorOp->getOperand(1)
+                                  : xorOp->getOperand(0);
+    epilogueXor = true;
+  } else {
+    return false;
+  }
+  if (loaded == nullptr || loaded->getFunction() != function) {
+    return false;
+  }
+
+  llvm::DominatorTree dominators(*function);
+  llvm::Value *savedPtr = loaded->getPointerOperand();
+  std::optional<std::pair<llvm::GlobalVariable *, int64_t>> savedFrame;
+  if (!stackPointerRegister.empty()) {
+    savedFrame =
+        framePointerRegisterOffset(savedPtr, stackPointerRegister);
+  }
+  auto sameSlotAddress = [&](llvm::Value *candidatePtr) {
+    if (samePointerValue(candidatePtr, savedPtr)) {
+      return true;
+    }
+    if (savedFrame && !stackPointerRegister.empty()) {
+      std::optional<std::pair<llvm::GlobalVariable *, int64_t>> candidate =
+          framePointerRegisterOffset(candidatePtr, stackPointerRegister);
+      return candidate && *candidate == *savedFrame;
+    }
+    return false;
+  };
+
+  llvm::SmallVector<llvm::StoreInst *, 2> slotStores;
+  llvm::SmallVector<llvm::LoadInst *, 2> slotLoads;
+  for (llvm::Instruction &instruction : llvm::instructions(*function)) {
+    if (auto *store = llvm::dyn_cast<llvm::StoreInst>(&instruction)) {
+      if (sameSlotAddress(store->getPointerOperand())) {
+        slotStores.push_back(store);
+      }
+    } else if (auto *load = llvm::dyn_cast<llvm::LoadInst>(&instruction)) {
+      if (sameSlotAddress(load->getPointerOperand())) {
+        slotLoads.push_back(load);
+      }
+    }
+  }
+  if (slotStores.size() != 1 || slotLoads.size() != 1 ||
+      slotLoads[0] != loaded) {
+    return false;
+  }
+  llvm::StoreInst *slotStore = slotStores[0];
+  if (slotStore->isVolatile() || slotStore->isAtomic() ||
+      slotStore->getValueOperand()->getType() != i64Ty ||
+      !dominators.dominates(slotStore, loaded)) {
+    return false;
+  }
+  if (savedFrame &&
+      !registerUnmodifiedBetween(*slotStore, *loaded,
+                                 *savedFrame->first)) {
+    return false;
+  }
+
+  llvm::SmallPtrSet<llvm::Value *, 16> visited;
+  if (!addressExpressionOnlyUsedBySlot(savedPtr, slotStore, loaded, visited,
+                                       false)) {
+    return false;
+  }
+  visited.clear();
+  if (!addressExpressionOnlyUsedBySlot(slotStore->getPointerOperand(),
+                                       slotStore, loaded, visited, false)) {
+    return false;
+  }
+
+  llvm::Value *slotValue = slotStore->getValueOperand();
+  llvm::LoadInst *cookieLoad = nullptr;
+  llvm::Value *slotSalt = nullptr;
+  bool slotXor = false;
+  auto qualifiesCookieLoad = [&](llvm::LoadInst *load) {
+    return load != nullptr && load->getFunction() == function &&
+           msvcCookieLoadMatchesAddress(load, info.CookieAddr);
+  };
+  if (auto *load = llvm::dyn_cast<llvm::LoadInst>(slotValue)) {
+    if (!qualifiesCookieLoad(load)) {
+      return false;
+    }
+    cookieLoad = load;
+  } else if (auto *xorOp = llvm::dyn_cast<llvm::BinaryOperator>(slotValue)) {
+    if (xorOp->getOpcode() != llvm::Instruction::Xor ||
+        xorOp->getType() != i64Ty) {
+      return false;
+    }
+    auto *lhs = llvm::dyn_cast<llvm::LoadInst>(xorOp->getOperand(0));
+    auto *rhs = llvm::dyn_cast<llvm::LoadInst>(xorOp->getOperand(1));
+    bool lhsCookie = qualifiesCookieLoad(lhs);
+    bool rhsCookie = qualifiesCookieLoad(rhs);
+    if (lhsCookie == rhsCookie) {
+      return false;
+    }
+    cookieLoad = lhsCookie ? lhs : rhs;
+    slotSalt = lhsCookie ? xorOp->getOperand(1) : xorOp->getOperand(0);
+    slotXor = true;
+  } else {
+    return false;
+  }
+  if (cookieLoad == nullptr ||
+      !dominators.dominates(cookieLoad, slotStore)) {
+    return false;
+  }
+  if (epilogueXor != slotXor) {
+    return false;
+  }
+  if (epilogueXor &&
+      !saltValuesEquivalent(epilogueSalt, slotSalt, *slotStore, *loaded)) {
+    return false;
+  }
+
+  llvm::StoreInst *precedingStore =
+      findPrecedingSavedRegisterStore(*rcxStore, *rcxGlobal, *loaded);
+  llvm::Instruction *regionStart =
+      precedingStore != nullptr
+          ? static_cast<llvm::Instruction *>(precedingStore)
+          : static_cast<llvm::Instruction *>(rcxStore);
+  llvm::SmallVector<llvm::WeakTrackingVH, 8> flagStores;
+  for (auto it = std::next(regionStart->getIterator());
+       it != call.getIterator(); ++it) {
+    auto *store = llvm::dyn_cast<llvm::StoreInst>(&*it);
+    if (store == nullptr) {
+      continue;
+    }
+    std::string name = msvcRegisterNameFromPointer(store->getPointerOperand());
+    if (isFlagRegisterName(name)) {
+      flagStores.emplace_back(store);
+    }
+  }
+
+  match.RcxStore = rcxStore;
+  match.PrecedingRcxStore = precedingStore;
+  match.Loaded = loaded;
+  match.CheckValue = checkValue;
+  match.SlotStore = slotStore;
+  match.CookieLoad = cookieLoad;
+  match.FlagStores = std::move(flagStores);
+  return true;
+}
+
+bool cleanupWin64GsCallSite(llvm::CallInst &call,
+                            const MsvcCookieCheckInfo &info,
+                            const NativeAbiSpec &abi,
+                            NativeStackCanaryCleanupSummary &summary) {
+  MsvcWin64CallSiteMatch match;
+  if (!matchWin64GsCookieCallSite(call, info, abi.StackPointerRegister,
+                                  match)) {
+    return false;
+  }
+
+  llvm::GlobalVariable *rcxGlobal =
+      msvcRegisterGlobalFromPointer(match.RcxStore->getPointerOperand());
+  if (rcxGlobal == nullptr) {
+    return false;
+  }
+
+  llvm::WeakTrackingVH rcxStoreHandle(match.RcxStore);
+  llvm::WeakTrackingVH precedingStoreHandle(match.PrecedingRcxStore);
+  llvm::WeakTrackingVH loadedHandle(match.Loaded);
+  llvm::WeakTrackingVH checkValueHandle(match.CheckValue);
+  llvm::WeakTrackingVH slotStoreHandle(match.SlotStore);
+  llvm::SmallVector<
+      std::pair<llvm::WeakTrackingVH, llvm::GlobalVariable *>, 8>
+      flagStores;
+  for (llvm::WeakTrackingVH &handle : match.FlagStores) {
+    if (auto *store = llvm::dyn_cast_or_null<llvm::StoreInst>(handle)) {
+      if (llvm::GlobalVariable *global =
+              msvcRegisterGlobalFromPointer(store->getPointerOperand())) {
+        flagStores.emplace_back(handle, global);
+      }
+    }
+  }
+
+  call.eraseFromParent();
+  ++summary.CanaryChecksRemoved;
+
+  if (auto *store =
+          llvm::dyn_cast_or_null<llvm::StoreInst>(rcxStoreHandle)) {
+    if (store->getParent() != nullptr &&
+        registerStoreDeadAfterRemoval(*store, *rcxGlobal, &abi)) {
+      store->eraseFromParent();
+    }
+  }
+  if (auto *store =
+          llvm::dyn_cast_or_null<llvm::StoreInst>(precedingStoreHandle)) {
+    if (store->getParent() != nullptr &&
+        registerStoreDeadAfterRemoval(*store, *rcxGlobal, &abi)) {
+      store->eraseFromParent();
+    }
+  }
+  for (auto &entry : flagStores) {
+    auto *store = llvm::dyn_cast_or_null<llvm::StoreInst>(entry.first);
+    if (store == nullptr || store->getParent() == nullptr) {
+      continue;
+    }
+    if (registerStoreDeadAfterRemoval(*store, *entry.second, &abi)) {
+      eraseDeadFlagStoreAndValue(*store);
+    }
+  }
+
+  if (llvm::Value *value = checkValueHandle) {
+    llvm::RecursivelyDeleteTriviallyDeadInstructions(value);
+  }
+  if (auto *load = llvm::dyn_cast_or_null<llvm::LoadInst>(loadedHandle)) {
+    if (load->use_empty()) {
+      eraseDeadLoadAndPointer(*load);
+    }
+  }
+
+  if (!loadedHandle) {
+    if (auto *slotStore =
+            llvm::dyn_cast_or_null<llvm::StoreInst>(slotStoreHandle)) {
+      if (slotStore->getParent() != nullptr && !slotStore->isVolatile() &&
+          !slotStore->isAtomic()) {
+        llvm::WeakTrackingVH slotValueHandle(slotStore->getValueOperand());
+        llvm::WeakTrackingVH slotPointerHandle(slotStore->getPointerOperand());
+        slotStore->eraseFromParent();
+        if (llvm::Value *value = slotValueHandle) {
+          llvm::RecursivelyDeleteTriviallyDeadInstructions(value);
+        }
+        if (llvm::Value *pointer = slotPointerHandle) {
+          llvm::RecursivelyDeleteTriviallyDeadInstructions(pointer);
+        }
+      }
+    }
+  }
+  return true;
+}
+
+void cleanupWin64GsStackCookies(llvm::Module &module, const NativeAbiSpec &abi,
+                                NativeStackCanaryCleanupSummary &summary) {
+  llvm::SmallDenseMap<llvm::Function *, MsvcCookieCheckInfo, 8> checkFunctions;
+  llvm::SmallPtrSet<llvm::Function *, 16> helperFunctions;
+  llvm::SmallVector<llvm::Function *, 8> checkThunks;
+  llvm::SmallVector<llvm::Function *, 8> checkBodies;
+  llvm::SmallVector<llvm::Function *, 8> reportWrappers;
+  llvm::SmallVector<llvm::Function *, 8> reportBodies;
+  llvm::SmallPtrSet<llvm::Function *, 16> seenCheckThunks;
+  llvm::SmallPtrSet<llvm::Function *, 16> seenCheckBodies;
+  llvm::SmallPtrSet<llvm::Function *, 16> seenReportWrappers;
+  llvm::SmallPtrSet<llvm::Function *, 16> seenReportBodies;
+
+  for (llvm::Function &function : module) {
+    if (function.isDeclaration()) {
+      continue;
+    }
+    std::optional<MsvcCookieCheckInfo> info =
+        matchMsvcSecurityCheckCookie(function);
+    if (!info) {
+      continue;
+    }
+    checkFunctions[&function] = *info;
+    helperFunctions.insert(&function);
+    if (info->CheckFn != nullptr) {
+      helperFunctions.insert(info->CheckFn);
+    }
+    if (info->CheckThunk != nullptr) {
+      helperFunctions.insert(info->CheckThunk);
+      if (seenCheckThunks.insert(info->CheckThunk).second) {
+        checkThunks.push_back(info->CheckThunk);
+      }
+    }
+    if (info->CheckFn != nullptr &&
+        seenCheckBodies.insert(info->CheckFn).second) {
+      checkBodies.push_back(info->CheckFn);
+    }
+    for (size_t index = 0; index < info->ReportHelperChain.size(); ++index) {
+      llvm::Function *helper = info->ReportHelperChain[index];
+      if (helper == nullptr) {
+        continue;
+      }
+      helperFunctions.insert(helper);
+      if (index + 1 == info->ReportHelperChain.size()) {
+        if (seenReportBodies.insert(helper).second) {
+          reportBodies.push_back(helper);
+        }
+      } else {
+        if (seenReportWrappers.insert(helper).second) {
+          reportWrappers.push_back(helper);
+        }
+      }
+    }
+  }
+  if (checkFunctions.empty()) {
+    return;
+  }
+
+  for (llvm::Function &function : module) {
+    if (function.isDeclaration() || helperFunctions.contains(&function)) {
+      continue;
+    }
+    llvm::SmallVector<llvm::CallInst *, 8> callSites;
+    for (llvm::Instruction &instruction : llvm::instructions(function)) {
+      auto *call = llvm::dyn_cast<llvm::CallInst>(&instruction);
+      if (call == nullptr) {
+        continue;
+      }
+      llvm::Function *callee = call->getCalledFunction();
+      if (callee != nullptr && checkFunctions.contains(callee)) {
+        callSites.push_back(call);
+      }
+    }
+    for (llvm::CallInst *call : callSites) {
+      if (call == nullptr || call->getParent() == nullptr) {
+        continue;
+      }
+      auto found = checkFunctions.find(call->getCalledFunction());
+      if (found == checkFunctions.end()) {
+        continue;
+      }
+      cleanupWin64GsCallSite(*call, found->second, abi, summary);
+    }
+  }
+
+  auto eraseIfDeadInternalHelper = [&](llvm::Function *function) {
+    if (function == nullptr || function->getParent() == nullptr ||
+        function->isDeclaration() || !function->hasInternalLinkage() ||
+        !function->use_empty()) {
+      return;
+    }
+    ++summary.FailFunctionsRemoved;
+    function->eraseFromParent();
+  };
+  for (llvm::Function *function : checkThunks) {
+    eraseIfDeadInternalHelper(function);
+  }
+  for (llvm::Function *function : checkBodies) {
+    eraseIfDeadInternalHelper(function);
+  }
+  for (llvm::Function *function : reportWrappers) {
+    eraseIfDeadInternalHelper(function);
+  }
+  for (llvm::Function *function : reportBodies) {
+    eraseIfDeadInternalHelper(function);
+  }
+}
+
 } // namespace
 
 NativeStackCanaryCleanupSummary
@@ -3077,6 +4251,9 @@ runNativeStackCanaryCleanup(llvm::Module &module,
     eraseOrphanPrologueCanaryStores(function, stackPointerRegister, summary);
   }
   eraseDeadFailOnlyFunctions(failOnlyFunctions, summary);
+  if (abi && isX86_64Win64Abi(*abi)) {
+    cleanupWin64GsStackCookies(module, *abi, summary);
+  }
   if (options.PrintSummary) {
     printNativeStackCanaryCleanupSummary(summary, llvm::errs());
   }

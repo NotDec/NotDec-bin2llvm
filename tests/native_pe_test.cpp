@@ -7,6 +7,7 @@
 #include "notdec-bin2llvm/passes/register/NativeLocalRegisterSSA.h"
 #include "notdec-bin2llvm/passes/register/NativeRegisterInterfaceRewrite.h"
 #include "notdec-bin2llvm/passes/stack/NativeStackFrame.h"
+#include "notdec-bin2llvm/passes/stack/NativeStackCanaryCleanup.h"
 
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/Function.h"
@@ -14,6 +15,7 @@
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/Instructions.h"
+#include "llvm/IR/Intrinsics.h"
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/Metadata.h"
 #include "llvm/IR/Module.h"
@@ -828,6 +830,300 @@ bool testWin64ChkstkProbeGuard(const std::string &winCspecPath) {
   return true;
 }
 
+bool testWin64MsvcGsCookieCleanupRemovesCheckAndHelpers(
+    const std::string &winCspecPath) {
+  std::string error;
+  std::optional<NativeAbiSpec> abi =
+      parseGhidraCspecDefaultAbi(winCspecPath, error);
+  if (!check(abi.has_value() && isX86_64Win64Abi(*abi),
+             "Win64 GS cookie test parses Win64 ABI")) {
+    return false;
+  }
+  llvm::LLVMContext context;
+  llvm::Module module("win64-gs-cookie-cleanup", context);
+  module.setDataLayout("e-p:64:64");
+  attachNativeAbiMetadata(module, *abi);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::Type *i16 = llvm::Type::getInt16Ty(context);
+  llvm::Type *i8 = llvm::Type::getInt8Ty(context);
+  llvm::Type *ptrTy = llvm::PointerType::get(context, 0);
+  llvm::Type *voidTy = llvm::Type::getVoidTy(context);
+  constexpr uint64_t kCookieAddress = 0x140004000ull;
+  llvm::Value *cookiePtr = llvm::ConstantExpr::getIntToPtr(
+      llvm::ConstantInt::get(i64, kCookieAddress), ptrTy);
+
+  llvm::GlobalVariable *rcx = createTestRegisterGlobal(module, "RCX");
+  llvm::GlobalVariable *cf = createTestRegisterGlobal(module, "CF");
+  llvm::Function *processorFeature = llvm::Function::Create(
+      llvm::FunctionType::get(voidTy, {}, false),
+      llvm::GlobalValue::ExternalLinkage, "IsProcessorFeaturePresent",
+      module);
+  llvm::Function *userop = llvm::Function::Create(
+      llvm::FunctionType::get(i64, {i8}, false),
+      llvm::GlobalValue::ExternalLinkage,
+      "notdec.register.userop.swi.i64.i8", module);
+
+  llvm::Function *reportFn = llvm::Function::Create(
+      llvm::FunctionType::get(voidTy, {}, false),
+      llvm::GlobalValue::InternalLinkage, "report_gsfailure", module);
+  {
+    llvm::BasicBlock *entry =
+        llvm::BasicBlock::Create(context, "entry", reportFn);
+    llvm::IRBuilder<> builder(entry);
+    builder.CreateStore(llvm::ConstantInt::get(i64, 23), rcx);
+    builder.CreateCall(processorFeature);
+    builder.CreateCall(userop, {llvm::ConstantInt::get(i8, 41)});
+    builder.CreateRetVoid();
+  }
+
+  llvm::Function *checkFn = llvm::Function::Create(
+      llvm::FunctionType::get(voidTy, {}, false),
+      llvm::GlobalValue::InternalLinkage, "security_check_cookie", module);
+  {
+    llvm::BasicBlock *entry =
+        llvm::BasicBlock::Create(context, "entry", checkFn);
+    llvm::BasicBlock *high =
+        llvm::BasicBlock::Create(context, "high", checkFn);
+    llvm::BasicBlock *fail =
+        llvm::BasicBlock::Create(context, "fail", checkFn);
+    llvm::BasicBlock *done =
+        llvm::BasicBlock::Create(context, "done", checkFn);
+    llvm::IRBuilder<> builder(entry);
+    llvm::LoadInst *cookieLoad =
+        builder.CreateLoad(i64, cookiePtr, "cookie");
+    llvm::LoadInst *rcxLoad = builder.CreateLoad(i64, rcx, "rcx");
+    llvm::Value *equal =
+        builder.CreateICmpEQ(cookieLoad, rcxLoad, "cookie.eq");
+    builder.CreateStore(llvm::ConstantInt::get(i64, 0), rcx);
+    builder.CreateStore(llvm::ConstantInt::get(i8, 0), cf);
+    builder.CreateCondBr(equal, high, fail);
+
+    builder.SetInsertPoint(high);
+    llvm::Value *rcxAgain = builder.CreateLoad(i64, rcx, "rcx.again");
+    llvm::Function *fshl = llvm::Intrinsic::getOrInsertDeclaration(
+        &module, llvm::Intrinsic::fshl, llvm::ArrayRef<llvm::Type *>{i64});
+    llvm::Value *rotated = builder.CreateCall(
+        fshl, {rcxAgain, rcxAgain, llvm::ConstantInt::get(i64, 16)}, "rot");
+    llvm::Value *upper =
+        builder.CreateTrunc(rotated, i16, "cookie.upper");
+    llvm::Value *upperZero =
+        builder.CreateICmpEQ(upper, llvm::ConstantInt::get(i16, 0),
+                             "cookie.upper.zero");
+    builder.CreateCondBr(upperZero, done, fail);
+
+    builder.SetInsertPoint(fail);
+    builder.CreateCall(reportFn);
+    builder.CreateBr(done);
+
+    builder.SetInsertPoint(done);
+    builder.CreateRetVoid();
+  }
+
+  llvm::Function *protectedFn = llvm::Function::Create(
+      llvm::FunctionType::get(voidTy, {}, false),
+      llvm::GlobalValue::InternalLinkage, "protected_fn", module);
+  {
+    llvm::BasicBlock *entry =
+        llvm::BasicBlock::Create(context, "entry", protectedFn);
+    llvm::IRBuilder<> builder(entry);
+    llvm::AllocaInst *slot =
+        builder.CreateAlloca(i64, nullptr, "cookie.slot");
+    llvm::Value *salt = llvm::ConstantInt::get(i64, 0x1234);
+    llvm::LoadInst *cookieLoad =
+        builder.CreateLoad(i64, cookiePtr, "cookie.prologue");
+    llvm::Value *encoded =
+        builder.CreateXor(cookieLoad, salt, "cookie.encoded");
+    builder.CreateStore(encoded, slot);
+    llvm::LoadInst *loaded =
+        builder.CreateLoad(i64, slot, "cookie.saved");
+    llvm::Value *decoded =
+        builder.CreateXor(loaded, salt, "cookie.decoded");
+    builder.CreateStore(decoded, rcx);
+    builder.CreateCall(checkFn);
+    builder.CreateRetVoid();
+  }
+
+  NativeStackCanaryCleanupSummary summary =
+      runNativeStackCanaryCleanup(module);
+  check(module.getFunction("report_gsfailure") == nullptr,
+        "Win64 GS cookie cleanup removes dead report_gsfailure helper");
+  check(module.getFunction("security_check_cookie") == nullptr,
+        "Win64 GS cookie cleanup removes dead security_check_cookie helper");
+  check(module.getFunction("protected_fn") == protectedFn,
+        "Win64 GS cookie cleanup keeps protected_fn");
+  int callCount = 0;
+  int xorCount = 0;
+  int storeCount = 0;
+  for (llvm::Instruction &instruction : llvm::instructions(*protectedFn)) {
+    if (llvm::isa<llvm::CallBase>(&instruction)) {
+      ++callCount;
+    }
+    if (auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(&instruction)) {
+      if (binary->getOpcode() == llvm::Instruction::Xor) {
+        ++xorCount;
+      }
+    }
+    if (llvm::isa<llvm::StoreInst>(&instruction)) {
+      ++storeCount;
+    }
+  }
+  check(callCount == 0, "Win64 GS cookie cleanup removes check call");
+  check(xorCount == 0 && storeCount == 0,
+        "Win64 GS cookie cleanup removes prologue/epilogue cookie XOR and stores");
+  check(summary.CanaryChecksRemoved == 1 &&
+            summary.FailFunctionsRemoved == 2,
+        "Win64 GS cookie cleanup summary counts removed check and helpers");
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "Win64 GS cookie cleanup module verifies");
+  return true;
+}
+
+bool testWin64MsvcGsCookieCleanupSkipsNonMatchingHelper(
+    const std::string &winCspecPath) {
+  std::string error;
+  std::optional<NativeAbiSpec> abi =
+      parseGhidraCspecDefaultAbi(winCspecPath, error);
+  if (!check(abi.has_value() && isX86_64Win64Abi(*abi),
+             "Win64 GS cookie negative test parses Win64 ABI")) {
+    return false;
+  }
+
+  auto runNegativeCase = [&](bool writeExternalMemory, bool callReport,
+                             const std::string &label) -> bool {
+    llvm::LLVMContext context;
+    llvm::Module module("win64-gs-cookie-negative", context);
+    module.setDataLayout("e-p:64:64");
+    attachNativeAbiMetadata(module, *abi);
+    llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+    llvm::Type *i16 = llvm::Type::getInt16Ty(context);
+    llvm::Type *i8 = llvm::Type::getInt8Ty(context);
+    llvm::Type *ptrTy = llvm::PointerType::get(context, 0);
+    llvm::Type *voidTy = llvm::Type::getVoidTy(context);
+    constexpr uint64_t kCookieAddress = 0x140004000ull;
+    llvm::Value *cookiePtr = llvm::ConstantExpr::getIntToPtr(
+        llvm::ConstantInt::get(i64, kCookieAddress), ptrTy);
+
+    llvm::GlobalVariable *rcx = createTestRegisterGlobal(module, "RCX");
+    auto *externalSink = new llvm::GlobalVariable(
+        module, i64, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+        "external_sink");
+    llvm::Function *processorFeature = llvm::Function::Create(
+        llvm::FunctionType::get(voidTy, {}, false),
+        llvm::GlobalValue::ExternalLinkage, "IsProcessorFeaturePresent",
+        module);
+    llvm::Function *userop = llvm::Function::Create(
+        llvm::FunctionType::get(i64, {i8}, false),
+        llvm::GlobalValue::ExternalLinkage,
+        "notdec.register.userop.swi.i64.i8", module);
+    llvm::Function *reportFn = llvm::Function::Create(
+        llvm::FunctionType::get(voidTy, {}, false),
+        llvm::GlobalValue::InternalLinkage, "report_gsfailure", module);
+    {
+      llvm::BasicBlock *entry =
+          llvm::BasicBlock::Create(context, "entry", reportFn);
+      llvm::IRBuilder<> builder(entry);
+      builder.CreateStore(llvm::ConstantInt::get(i64, 23), rcx);
+      builder.CreateCall(processorFeature);
+      builder.CreateCall(userop, {llvm::ConstantInt::get(i8, 41)});
+      builder.CreateRetVoid();
+    }
+
+    llvm::Function *checkFn = llvm::Function::Create(
+        llvm::FunctionType::get(voidTy, {}, false),
+        llvm::GlobalValue::InternalLinkage, "security_check_cookie", module);
+    {
+      llvm::BasicBlock *entry =
+          llvm::BasicBlock::Create(context, "entry", checkFn);
+      llvm::BasicBlock *high =
+          llvm::BasicBlock::Create(context, "high", checkFn);
+      llvm::BasicBlock *fail =
+          llvm::BasicBlock::Create(context, "fail", checkFn);
+      llvm::BasicBlock *done =
+          llvm::BasicBlock::Create(context, "done", checkFn);
+      llvm::IRBuilder<> builder(entry);
+      llvm::LoadInst *cookieLoad =
+          builder.CreateLoad(i64, cookiePtr, "cookie");
+      llvm::LoadInst *rcxLoad = builder.CreateLoad(i64, rcx, "rcx");
+      llvm::Value *equal =
+          builder.CreateICmpEQ(cookieLoad, rcxLoad, "cookie.eq");
+      builder.CreateCondBr(equal, high, fail);
+
+      builder.SetInsertPoint(high);
+      llvm::Value *rcxAgain = builder.CreateLoad(i64, rcx, "rcx.again");
+      llvm::Function *fshl = llvm::Intrinsic::getOrInsertDeclaration(
+          &module, llvm::Intrinsic::fshl,
+          llvm::ArrayRef<llvm::Type *>{i64});
+      llvm::Value *rotated = builder.CreateCall(
+          fshl, {rcxAgain, rcxAgain, llvm::ConstantInt::get(i64, 16)},
+          "rot");
+      llvm::Value *upper = builder.CreateTrunc(rotated, i16, "cookie.upper");
+      llvm::Value *upperZero =
+          builder.CreateICmpEQ(upper, llvm::ConstantInt::get(i16, 0),
+                               "cookie.upper.zero");
+      builder.CreateCondBr(upperZero, done, fail);
+
+      builder.SetInsertPoint(fail);
+      if (writeExternalMemory) {
+        builder.CreateStore(llvm::ConstantInt::get(i64, 0), externalSink);
+      }
+      if (callReport) {
+        builder.CreateCall(reportFn);
+      }
+      builder.CreateBr(done);
+
+      builder.SetInsertPoint(done);
+      builder.CreateRetVoid();
+    }
+
+    llvm::Function *protectedFn = llvm::Function::Create(
+        llvm::FunctionType::get(voidTy, {}, false),
+        llvm::GlobalValue::InternalLinkage, "protected_fn", module);
+    {
+      llvm::BasicBlock *entry =
+          llvm::BasicBlock::Create(context, "entry", protectedFn);
+      llvm::IRBuilder<> builder(entry);
+      llvm::AllocaInst *slot =
+          builder.CreateAlloca(i64, nullptr, "cookie.slot");
+      llvm::Value *salt = llvm::ConstantInt::get(i64, 0x1234);
+      llvm::LoadInst *cookieLoad =
+          builder.CreateLoad(i64, cookiePtr, "cookie.prologue");
+      llvm::Value *encoded =
+          builder.CreateXor(cookieLoad, salt, "cookie.encoded");
+      builder.CreateStore(encoded, slot);
+      llvm::LoadInst *loaded =
+          builder.CreateLoad(i64, slot, "cookie.saved");
+      llvm::Value *decoded =
+          builder.CreateXor(loaded, salt, "cookie.decoded");
+      builder.CreateStore(decoded, rcx);
+      builder.CreateCall(checkFn);
+      builder.CreateRetVoid();
+    }
+
+    NativeStackCanaryCleanupSummary summary =
+        runNativeStackCanaryCleanup(module);
+    bool ok = true;
+    ok &= check(module.getFunction("security_check_cookie") == checkFn,
+                label + " keeps non-matching check helper");
+    ok &= check(module.getFunction("report_gsfailure") == reportFn,
+                label + " keeps report_gsfailure helper");
+    ok &= check(hasCallToFunction(*protectedFn, checkFn),
+                label + " keeps check call in protected_fn");
+    ok &= check(summary.CanaryChecksRemoved == 0 &&
+                    summary.FailFunctionsRemoved == 0,
+                label + " reports no cleanup");
+    ok &= check(!llvm::verifyModule(module, &llvm::errs()),
+                label + " module verifies");
+    return ok;
+  };
+
+  bool ok = true;
+  ok &= runNegativeCase(/*writeExternalMemory=*/true, /*callReport=*/true,
+                        "Win64 GS cookie external-memory write");
+  ok &= runNegativeCase(/*writeExternalMemory=*/false, /*callReport=*/false,
+                        "Win64 GS cookie missing report_gsfailure call");
+  return ok;
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -853,6 +1149,8 @@ int main(int argc, char **argv) {
   testWin64VarArgShadowGuard(winCspec);
   testWin64ChkstkProbeFold(winCspec);
   testWin64ChkstkProbeGuard(winCspec);
+  testWin64MsvcGsCookieCleanupRemovesCheckAndHelpers(winCspec);
+  testWin64MsvcGsCookieCleanupSkipsNonMatchingHelper(winCspec);
   std::cout << "checks: " << PassedChecks << " passed, " << FailedChecks
             << " failed\n";
   return FailedChecks == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
