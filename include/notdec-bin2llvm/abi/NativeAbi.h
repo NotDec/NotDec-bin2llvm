@@ -75,5 +75,6 @@ std::optional<NativeAbiSpec> readNativeAbiMetadata(const llvm::Module &module);
 // pattern passes away from Win64 (MSVC) modules.
 bool isX86_64SysVAbi(const NativeAbiSpec &abi);
 bool isX86_64Win64Abi(const NativeAbiSpec &abi);
+bool isAArch64Abi(const NativeAbiSpec &abi);
 
 } // namespace notdec::bin2llvm

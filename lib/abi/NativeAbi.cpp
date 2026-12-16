@@ -672,4 +672,23 @@ bool isX86_64Win64Abi(const NativeAbiSpec &abi) {
   return false;
 }
 
+bool isAArch64Abi(const NativeAbiSpec &abi) {
+  if (abi.StackPointerRegister != "sp") {
+    return false;
+  }
+  unsigned integerInputMask = 0;
+  for (const NativeAbiParamEntry &entry : abi.Inputs) {
+    if (entry.Storage.Kind != NativeAbiStorageKind::Register ||
+        entry.MetaType == "float") {
+      continue;
+    }
+    llvm::StringRef name = entry.Storage.Name;
+    if (name.size() == 2 && name[0] == 'x' && name[1] >= '0' &&
+        name[1] <= '7') {
+      integerInputMask |= 1u << (name[1] - '0');
+    }
+  }
+  return integerInputMask == 0xffu;
+}
+
 } // namespace notdec::bin2llvm

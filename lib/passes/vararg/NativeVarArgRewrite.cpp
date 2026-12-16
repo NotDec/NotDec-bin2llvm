@@ -8,6 +8,7 @@
 #include "llvm/ADT/StringRef.h"
 #include "llvm/IR/CFG.h"
 #include "llvm/IR/Constants.h"
+#include "llvm/IR/DataLayout.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/IRBuilder.h"
@@ -1224,6 +1225,12 @@ void eraseDeadValueChain(llvm::Value *value) {
 // lea rcx, [rsp+N]; store @RCX; store [va_list+8]），这个临时写入不是用户实参。
 // 只对白名单里的整型临时寄存器尝试清理，绝不碰 RSP/RBP/callee-saved。
 bool isCallerSavedScratchRegisterName(llvm::StringRef name) {
+  if (name.size() >= 2 && name[0] == 'x') {
+    unsigned number = 0;
+    if (!name.drop_front(1).getAsInteger(10, number) && number <= 18) {
+      return true;
+    }
+  }
   return name == "RAX" || name == "RCX" || name == "RDX" || name == "RSI" ||
          name == "RDI" || name == "R8" || name == "R9" || name == "R10" ||
          name == "R11";
@@ -2214,6 +2221,687 @@ void attachWin64VarArgMetadata(llvm::Function &function,
   function.setMetadata(VarArgMetadataName, llvm::MDNode::get(context, fields));
 }
 
+// AArch64 AAPCS64 变参序言：GCC/Clang 在入口把变参寄存器后缀保存到
+// notdec_stack.native 的连续区域，再用 5 个字段 store 初始化 32B
+// struct __va_list（__stack/__gr_top/__vr_top/__gr_offs/__vr_offs）。
+constexpr std::array<llvm::StringRef, 8> AArch64GpArgOrder = {
+    "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7"};
+constexpr std::array<llvm::StringRef, 8> AArch64FloatArgOrder = {
+    "z0", "z1", "z2", "z3", "z4", "z5", "z6", "z7"};
+constexpr uint64_t AArch64VaListSize = 32;
+constexpr std::array<uint64_t, 5> AArch64VaListFieldOffsets = {
+    0, 8, 16, 24, 28};
+
+int aarch64GpArgIndex(llvm::StringRef name) {
+  for (size_t index = 0; index < AArch64GpArgOrder.size(); ++index) {
+    if (AArch64GpArgOrder[index] == name) {
+      return static_cast<int>(index);
+    }
+  }
+  return -1;
+}
+
+int aarch64FloatArgIndex(llvm::StringRef name) {
+  for (size_t index = 0; index < AArch64FloatArgOrder.size(); ++index) {
+    if (AArch64FloatArgOrder[index] == name) {
+      return static_cast<int>(index);
+    }
+  }
+  return -1;
+}
+
+int aarch64FieldIndex(uint64_t relativeOffset) {
+  for (size_t index = 0; index < AArch64VaListFieldOffsets.size(); ++index) {
+    if (AArch64VaListFieldOffsets[index] == relativeOffset) {
+      return static_cast<int>(index);
+    }
+  }
+  return -1;
+}
+
+struct AArch64RegisterRead {
+  llvm::StringRef Name;
+  unsigned Width = 0;
+  uint64_t BitOffset = 0;
+};
+
+std::optional<AArch64RegisterRead> aarch64RegisterRead(llvm::Value *value) {
+  value = stripValueCasts(value);
+  if (auto *load = llvm::dyn_cast<llvm::LoadInst>(value)) {
+    auto *global = llvm::dyn_cast<llvm::GlobalVariable>(
+        load->getPointerOperand()->stripPointerCasts());
+    auto *integer = llvm::dyn_cast<llvm::IntegerType>(load->getType());
+    if (global != nullptr && global->hasMetadata("notdec.register") &&
+        integer != nullptr) {
+      return AArch64RegisterRead{global->getName(), integer->getBitWidth(), 0};
+    }
+  }
+  if (auto *call = llvm::dyn_cast<llvm::CallBase>(value)) {
+    std::optional<NativeRegisterPartialReadInfo> partial =
+        parseNativeRegisterPartialRead(*call);
+    if (partial && partial->Global != nullptr) {
+      return AArch64RegisterRead{partial->Global->getName(),
+                                 partial->ReadWidth, partial->BitOffset};
+    }
+  }
+  return std::nullopt;
+}
+
+struct AArch64SaveStore {
+  int Index = -1;
+  uint64_t Offset = 0;
+  llvm::StoreInst *Store = nullptr;
+  llvm::Instruction *Source = nullptr;
+  llvm::Value *SourceValue = nullptr;
+};
+
+struct AArch64VaListWindow {
+  llvm::BasicBlock *Block = nullptr;
+  uint64_t VaListOffset = 0;
+  std::array<llvm::StoreInst *, 5> Fields{};
+  std::vector<llvm::StoreInst *> OrderedFieldStores;
+};
+
+struct AArch64FunctionPlan {
+  llvm::Function *Function = nullptr;
+  llvm::AllocaInst *Frame = nullptr;
+  uint64_t FrameSize = 0;
+  NativeVarArgInfo Info;
+  std::vector<AArch64SaveStore> GpSaves;
+  std::vector<AArch64SaveStore> FloatSaves;
+  std::vector<AArch64VaListWindow> VaListWindows;
+};
+
+struct AArch64EntrySaves {
+  std::map<int, AArch64SaveStore> GpByIndex;
+  std::map<int, AArch64SaveStore> FloatByIndex;
+  std::set<uint64_t> GpOffsets;
+  std::set<uint64_t> FloatOffsets;
+};
+
+std::optional<std::pair<llvm::AllocaInst *, uint64_t>>
+findAArch64Frame(llvm::Function &function) {
+  llvm::AllocaInst *frame = nullptr;
+  uint64_t frameSize = 0;
+  for (llvm::Instruction &inst : function.getEntryBlock()) {
+    auto *alloca = llvm::dyn_cast<llvm::AllocaInst>(&inst);
+    if (alloca == nullptr || !alloca->hasName() ||
+        alloca->getName() != "notdec_stack.native") {
+      continue;
+    }
+    auto *array = llvm::dyn_cast<llvm::ArrayType>(alloca->getAllocatedType());
+    if (array == nullptr) {
+      continue;
+    }
+    auto *element = llvm::dyn_cast<llvm::IntegerType>(array->getElementType());
+    if (element == nullptr || element->getBitWidth() != 8) {
+      continue;
+    }
+    if (frame != nullptr) {
+      return std::nullopt;
+    }
+    frame = alloca;
+    frameSize = array->getNumElements();
+  }
+  if (frame == nullptr) {
+    return std::nullopt;
+  }
+  return std::make_pair(frame, frameSize);
+}
+
+std::optional<AArch64EntrySaves> collectAArch64EntrySaves(
+    llvm::Function &function, llvm::AllocaInst *frame, uint64_t frameSize) {
+  AArch64EntrySaves saves;
+  llvm::BasicBlock &entry = function.getEntryBlock();
+  for (llvm::Instruction &inst : entry) {
+    if (auto *call = llvm::dyn_cast<llvm::CallBase>(&inst)) {
+      if (!isNativeHelperCall(*call)) {
+        break;
+      }
+    }
+    auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst);
+    if (store == nullptr || store->isVolatile() || store->isAtomic()) {
+      continue;
+    }
+    std::optional<std::pair<llvm::AllocaInst *, uint64_t>> slot =
+        frameSlot(store->getPointerOperand());
+    if (!slot || slot->first != frame) {
+      continue;
+    }
+    llvm::Value *value = store->getValueOperand();
+    std::optional<AArch64RegisterRead> read = aarch64RegisterRead(value);
+    if (!read) {
+      continue;
+    }
+    const uint64_t offset = slot->second;
+    if (value->getType()->isIntegerTy(64) && read->Width == 64) {
+      int index = aarch64GpArgIndex(read->Name);
+      if (index >= 0) {
+        if (offset > frameSize || frameSize - offset < 8 ||
+            saves.GpByIndex.count(index) != 0 ||
+            saves.GpOffsets.count(offset) != 0) {
+          return std::nullopt;
+        }
+        AArch64SaveStore save;
+        save.Index = index;
+        save.Offset = offset;
+        save.Store = store;
+        save.SourceValue = value;
+        save.Source =
+            llvm::dyn_cast<llvm::Instruction>(stripValueCasts(value));
+        saves.GpByIndex.emplace(index, save);
+        saves.GpOffsets.insert(offset);
+        continue;
+      }
+    }
+    if (value->getType()->isIntegerTy(128) && read->Width == 128 &&
+        read->BitOffset == 0) {
+      int index = aarch64FloatArgIndex(read->Name);
+      if (index >= 0) {
+        if (offset > frameSize || frameSize - offset < 16 ||
+            saves.FloatByIndex.count(index) != 0 ||
+            saves.FloatOffsets.count(offset) != 0) {
+          return std::nullopt;
+        }
+        AArch64SaveStore save;
+        save.Index = index;
+        save.Offset = offset;
+        save.Store = store;
+        save.SourceValue = value;
+        save.Source =
+            llvm::dyn_cast<llvm::Instruction>(stripValueCasts(value));
+        saves.FloatByIndex.emplace(index, save);
+        saves.FloatOffsets.insert(offset);
+      }
+    }
+  }
+  return saves;
+}
+
+std::optional<std::vector<AArch64VaListWindow>> parseAArch64VaListBlock(
+    llvm::BasicBlock &block, llvm::AllocaInst *frame, uint64_t vaListOffset) {
+  std::vector<AArch64VaListWindow> windows;
+  AArch64VaListWindow current;
+  current.Block = &block;
+  current.VaListOffset = vaListOffset;
+  for (llvm::Instruction &inst : block) {
+    auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst);
+    if (store == nullptr) {
+      continue;
+    }
+    std::optional<std::pair<llvm::AllocaInst *, uint64_t>> slot =
+        frameSlot(store->getPointerOperand());
+    if (!slot || slot->first != frame || slot->second < vaListOffset ||
+        slot->second >= vaListOffset + AArch64VaListSize) {
+      continue;
+    }
+    if (store->isVolatile() || store->isAtomic()) {
+      return std::nullopt;
+    }
+    int fieldIndex = aarch64FieldIndex(slot->second - vaListOffset);
+    if (fieldIndex < 0 || current.Fields[fieldIndex] != nullptr) {
+      return std::nullopt;
+    }
+    current.Fields[fieldIndex] = store;
+    current.OrderedFieldStores.push_back(store);
+    bool complete = true;
+    for (llvm::StoreInst *field : current.Fields) {
+      if (field == nullptr) {
+        complete = false;
+        break;
+      }
+    }
+    if (complete) {
+      windows.push_back(std::move(current));
+      current = AArch64VaListWindow{};
+      current.Block = &block;
+      current.VaListOffset = vaListOffset;
+    }
+  }
+  for (llvm::StoreInst *field : current.Fields) {
+    if (field != nullptr) {
+      return std::nullopt;
+    }
+  }
+  if (windows.empty()) {
+    return std::nullopt;
+  }
+  return windows;
+}
+
+uint64_t aarch64AccessByteSize(llvm::Type *type,
+                               const llvm::DataLayout &layout) {
+  if (type == nullptr || !type->isSized()) {
+    return 1;
+  }
+  llvm::TypeSize size = layout.getTypeStoreSize(type);
+  if (size.isScalable()) {
+    return 1;
+  }
+  uint64_t bytes = size.getFixedValue();
+  return bytes == 0 ? 1 : bytes;
+}
+
+std::optional<AArch64FunctionPlan>
+analyzeAArch64Function(llvm::Function &function) {
+  llvm::Module *module = function.getParent();
+  if (module == nullptr || function.isDeclaration() || function.empty()) {
+    return std::nullopt;
+  }
+  std::optional<std::pair<llvm::AllocaInst *, uint64_t>> frameInfo =
+      findAArch64Frame(function);
+  if (!frameInfo) {
+    return std::nullopt;
+  }
+  llvm::AllocaInst *frame = frameInfo->first;
+  const uint64_t frameSize = frameInfo->second;
+  llvm::GlobalVariable *sp = findNativeStackPointerGlobal(*module, "sp");
+  if (sp == nullptr) {
+    return std::nullopt;
+  }
+  NativeStackAddressAnalysis stackAddresses(function, sp, "sp");
+
+  // 候选 va_list 窗口：同一块内 +24/+28 两个 i32 常量字段都满足 AAPCS64
+  // 偏移范围，再在整块内严格按 5 字段分组（允许同块多次初始化）。
+  std::map<llvm::BasicBlock *, std::map<uint64_t, std::vector<llvm::StoreInst *>>>
+      blockI32Stores;
+  for (llvm::BasicBlock &block : function) {
+    for (llvm::Instruction &inst : block) {
+      auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst);
+      if (store == nullptr || store->isVolatile() || store->isAtomic() ||
+          !store->getValueOperand()->getType()->isIntegerTy(32) ||
+          llvm::dyn_cast<llvm::ConstantInt>(store->getValueOperand()) ==
+              nullptr) {
+        continue;
+      }
+      std::optional<std::pair<llvm::AllocaInst *, uint64_t>> slot =
+          frameSlot(store->getPointerOperand());
+      if (!slot || slot->first != frame || slot->second >= frameSize) {
+        continue;
+      }
+      blockI32Stores[&block][slot->second].push_back(store);
+    }
+  }
+  std::vector<std::pair<llvm::BasicBlock *, uint64_t>> candidateKeys;
+  std::set<std::pair<llvm::BasicBlock *, uint64_t>> seenKeys;
+  for (llvm::BasicBlock &block : function) {
+    auto blockIt = blockI32Stores.find(&block);
+    if (blockIt == blockI32Stores.end()) {
+      continue;
+    }
+    auto &byOffset = blockIt->second;
+    for (auto &[offset, stores] : byOffset) {
+      if (offset < 24) {
+        continue;
+      }
+      uint64_t vaListOffset = offset - 24;
+      if (vaListOffset > frameSize ||
+          frameSize - vaListOffset < AArch64VaListSize) {
+        continue;
+      }
+      auto vrIt = byOffset.find(vaListOffset + 28);
+      if (vrIt == byOffset.end()) {
+        continue;
+      }
+      bool hasGr = false;
+      for (llvm::StoreInst *store : stores) {
+        int64_t value =
+            llvm::cast<llvm::ConstantInt>(store->getValueOperand())
+                ->getSExtValue();
+        if (value <= 0 && value >= -64 && value % 8 == 0) {
+          hasGr = true;
+          break;
+        }
+      }
+      if (!hasGr) {
+        continue;
+      }
+      bool hasVr = false;
+      for (llvm::StoreInst *store : vrIt->second) {
+        int64_t value =
+            llvm::cast<llvm::ConstantInt>(store->getValueOperand())
+                ->getSExtValue();
+        if (value <= 0 && value >= -128 && value % 16 == 0) {
+          hasVr = true;
+          break;
+        }
+      }
+      if (!hasVr) {
+        continue;
+      }
+      if (seenKeys.insert({&block, vaListOffset}).second) {
+        candidateKeys.emplace_back(&block, vaListOffset);
+      }
+    }
+  }
+  if (candidateKeys.empty()) {
+    return std::nullopt;
+  }
+
+  std::vector<AArch64VaListWindow> windows;
+  for (auto &[block, vaListOffset] : candidateKeys) {
+    std::optional<std::vector<AArch64VaListWindow>> parsed =
+        parseAArch64VaListBlock(*block, frame, vaListOffset);
+    if (!parsed) {
+      return std::nullopt;
+    }
+    for (AArch64VaListWindow &window : *parsed) {
+      windows.push_back(std::move(window));
+    }
+  }
+
+  std::optional<uint64_t> fixedGpValue;
+  std::optional<uint64_t> fixedFpValue;
+  for (const AArch64VaListWindow &window : windows) {
+    for (size_t index = 0; index < 3; ++index) {
+      if (window.Fields[index] == nullptr ||
+          !window.Fields[index]->getValueOperand()->getType()->isIntegerTy(
+              64)) {
+        return std::nullopt;
+      }
+    }
+    auto *grConst =
+        llvm::dyn_cast<llvm::ConstantInt>(window.Fields[3]->getValueOperand());
+    auto *vrConst =
+        llvm::dyn_cast<llvm::ConstantInt>(window.Fields[4]->getValueOperand());
+    if (grConst == nullptr || vrConst == nullptr ||
+        !window.Fields[3]->getValueOperand()->getType()->isIntegerTy(32) ||
+        !window.Fields[4]->getValueOperand()->getType()->isIntegerTy(32)) {
+      return std::nullopt;
+    }
+    int64_t grOffs = grConst->getSExtValue();
+    int64_t vrOffs = vrConst->getSExtValue();
+    if (grOffs > 0 || grOffs < -64 || grOffs % 8 != 0 || vrOffs > 0 ||
+        vrOffs < -128 || vrOffs % 16 != 0) {
+      return std::nullopt;
+    }
+    uint64_t fixedGp = static_cast<uint64_t>(8 + grOffs / 8);
+    uint64_t fixedFp = static_cast<uint64_t>(8 + vrOffs / 16);
+    if (fixedGp > 8 || fixedFp > 8 || (fixedGp == 8 && fixedFp == 8)) {
+      return std::nullopt;
+    }
+    if (!fixedGpValue.has_value()) {
+      fixedGpValue = fixedGp;
+      fixedFpValue = fixedFp;
+    } else if (*fixedGpValue != fixedGp || *fixedFpValue != fixedFp) {
+      return std::nullopt;
+    }
+  }
+  const uint64_t fixedGp = *fixedGpValue;
+  const uint64_t fixedFp = *fixedFpValue;
+
+  std::optional<AArch64EntrySaves> entrySaves =
+      collectAArch64EntrySaves(function, frame, frameSize);
+  if (!entrySaves) {
+    return std::nullopt;
+  }
+
+  AArch64FunctionPlan plan;
+  plan.Function = &function;
+  plan.Frame = frame;
+  plan.FrameSize = frameSize;
+  plan.VaListWindows = std::move(windows);
+  plan.Info.FixedGp = fixedGp;
+  plan.Info.FixedFp = fixedFp;
+
+  const bool hasGpSaveArea = fixedGp < 8;
+  const bool hasFloatSaveArea = fixedFp < 8;
+  uint64_t gpTop = 0;
+  uint64_t vrTop = 0;
+  uint64_t gpStart = 0;
+  uint64_t vrStart = 0;
+  if (hasGpSaveArea) {
+    auto gp7 = entrySaves->GpByIndex.find(7);
+    if (gp7 == entrySaves->GpByIndex.end()) {
+      return std::nullopt;
+    }
+    gpTop = gp7->second.Offset + 8;
+    if (gpTop > frameSize) {
+      return std::nullopt;
+    }
+    for (uint64_t index = fixedGp; index < 8; ++index) {
+      auto found = entrySaves->GpByIndex.find(static_cast<int>(index));
+      if (found == entrySaves->GpByIndex.end()) {
+        return std::nullopt;
+      }
+      uint64_t expectedOffset = gpTop - (8 - index) * 8;
+      if (found->second.Offset != expectedOffset) {
+        return std::nullopt;
+      }
+      plan.GpSaves.push_back(found->second);
+    }
+    gpStart = gpTop - (8 - fixedGp) * 8;
+  }
+  if (hasFloatSaveArea) {
+    auto fp7 = entrySaves->FloatByIndex.find(7);
+    if (fp7 == entrySaves->FloatByIndex.end()) {
+      return std::nullopt;
+    }
+    vrTop = fp7->second.Offset + 16;
+    if (vrTop > frameSize) {
+      return std::nullopt;
+    }
+    for (uint64_t index = fixedFp; index < 8; ++index) {
+      auto found = entrySaves->FloatByIndex.find(static_cast<int>(index));
+      if (found == entrySaves->FloatByIndex.end()) {
+        return std::nullopt;
+      }
+      uint64_t expectedOffset = vrTop - (8 - index) * 16;
+      if (found->second.Offset != expectedOffset) {
+        return std::nullopt;
+      }
+      plan.FloatSaves.push_back(found->second);
+    }
+    vrStart = vrTop - (8 - fixedFp) * 16;
+  }
+
+  for (const AArch64VaListWindow &window : plan.VaListWindows) {
+    std::optional<NativeStackAddress> stackAddress =
+        stackAddresses.addressForIntegerValue(
+            window.Fields[0]->getValueOperand());
+    if (!stackAddress) {
+      return std::nullopt;
+    }
+    bool stackOk =
+        (stackAddress->Kind == NativeStackAddressKind::EntryStackPointer &&
+         stackAddress->Offset >= 0) ||
+        (stackAddress->Kind == NativeStackAddressKind::NativeFrame &&
+         stackAddress->Base == frame &&
+         stackAddress->Offset == static_cast<int64_t>(frameSize));
+    if (!stackOk) {
+      return std::nullopt;
+    }
+    if (hasGpSaveArea) {
+      std::optional<NativeStackAddress> gpAddress =
+          stackAddresses.addressForIntegerValue(
+              window.Fields[1]->getValueOperand());
+      if (!gpAddress) {
+        return std::nullopt;
+      }
+      bool gpOk =
+          (gpAddress->Kind == NativeStackAddressKind::NativeFrame &&
+           gpAddress->Base == frame &&
+           gpAddress->Offset == static_cast<int64_t>(gpTop)) ||
+          (gpTop == frameSize &&
+           gpAddress->Kind == NativeStackAddressKind::EntryStackPointer &&
+           gpAddress->Offset == 0);
+      if (!gpOk) {
+        return std::nullopt;
+      }
+    }
+    if (hasFloatSaveArea) {
+      std::optional<NativeStackAddress> vrAddress =
+          stackAddresses.addressForIntegerValue(
+              window.Fields[2]->getValueOperand());
+      if (!vrAddress) {
+        return std::nullopt;
+      }
+      bool vrOk =
+          (vrAddress->Kind == NativeStackAddressKind::NativeFrame &&
+           vrAddress->Base == frame &&
+           vrAddress->Offset == static_cast<int64_t>(vrTop)) ||
+          (vrTop == frameSize &&
+           vrAddress->Kind == NativeStackAddressKind::EntryStackPointer &&
+           vrAddress->Offset == 0);
+      if (!vrOk) {
+        return std::nullopt;
+      }
+    }
+  }
+
+  if (hasGpSaveArea && hasFloatSaveArea && gpStart < vrTop &&
+      vrStart < gpTop) {
+    return std::nullopt;
+  }
+  for (const AArch64VaListWindow &window : plan.VaListWindows) {
+    uint64_t windowStart = window.VaListOffset;
+    uint64_t windowEnd = windowStart + AArch64VaListSize;
+    if (hasGpSaveArea && gpStart < windowEnd && windowStart < gpTop) {
+      return std::nullopt;
+    }
+    if (hasFloatSaveArea && vrStart < windowEnd && windowStart < vrTop) {
+      return std::nullopt;
+    }
+  }
+
+  // Soundness 护栏：保存区偏移上的直接静态 load 可能是手写读保存区，
+  // 保守跳过整个函数；va_list 自身访问不在保存区内（上面已检查不重叠）。
+  const llvm::DataLayout &layout = module->getDataLayout();
+  for (llvm::Instruction &inst : llvm::instructions(function)) {
+    auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst);
+    if (load == nullptr) {
+      continue;
+    }
+    std::optional<std::pair<llvm::AllocaInst *, uint64_t>> slot =
+        frameSlot(load->getPointerOperand());
+    if (!slot || slot->first != frame || slot->second >= frameSize) {
+      continue;
+    }
+    uint64_t loadStart = slot->second;
+    uint64_t loadEnd =
+        loadStart + aarch64AccessByteSize(load->getType(), layout);
+    bool overlaps =
+        (hasGpSaveArea && loadStart < gpTop && gpStart < loadEnd) ||
+        (hasFloatSaveArea && loadStart < vrTop && vrStart < loadEnd);
+    if (overlaps) {
+      return std::nullopt;
+    }
+  }
+
+  plan.Info.SaveAreaOffset =
+      !plan.GpSaves.empty()
+          ? plan.GpSaves.front().Offset
+          : (!plan.FloatSaves.empty() ? plan.FloatSaves.front().Offset : 0);
+  plan.Info.VaListOffset = plan.VaListWindows.front().VaListOffset;
+  std::string saved;
+  for (const AArch64SaveStore &save : plan.GpSaves) {
+    if (!saved.empty()) {
+      saved += ",";
+    }
+    saved += AArch64GpArgOrder[static_cast<size_t>(save.Index)].str();
+  }
+  for (const AArch64SaveStore &save : plan.FloatSaves) {
+    if (!saved.empty()) {
+      saved += ",";
+    }
+    saved += AArch64FloatArgOrder[static_cast<size_t>(save.Index)].str();
+  }
+  plan.Info.SavedRegisters = std::move(saved);
+  return plan;
+}
+
+void attachAArch64VarArgMetadata(llvm::Function &function,
+                                 const NativeVarArgInfo &info) {
+  llvm::LLVMContext &context = function.getContext();
+  std::vector<llvm::Metadata *> fields{
+      llvm::MDString::get(context,
+                          "fixed_gp=" + std::to_string(info.FixedGp)),
+      llvm::MDString::get(context,
+                          "fixed_fp=" + std::to_string(info.FixedFp)),
+      llvm::MDString::get(
+          context, "save_area=" + std::to_string(info.SaveAreaOffset)),
+      llvm::MDString::get(context,
+                          "va_list=" + std::to_string(info.VaListOffset)),
+      llvm::MDString::get(context, "saved=" + info.SavedRegisters),
+      llvm::MDString::get(context, "source=aarch64_aapcs64_pattern"),
+  };
+  function.setMetadata(VarArgMetadataName, llvm::MDNode::get(context, fields));
+}
+
+void applyAArch64Plan(AArch64FunctionPlan &plan,
+                      NativeVarArgRewriteSummary &summary) {
+  llvm::Function &function = *plan.Function;
+  llvm::Module *module = function.getParent();
+  llvm::LLVMContext &context = function.getContext();
+
+  // 1) 删除 GP/VR 保存 store 与只喂给它们的寄存器读链。
+  auto eraseSave = [&](const AArch64SaveStore &save) {
+    if (save.Store == nullptr || save.Store->getParent() == nullptr) {
+      return;
+    }
+    llvm::Value *pointer = save.Store->getPointerOperand();
+    llvm::Value *sourceValue = save.SourceValue;
+    llvm::Instruction *sourceInst = save.Source;
+    save.Store->eraseFromParent();
+    ++summary.RegisterSavesRemoved;
+    if (sourceValue != nullptr &&
+        !llvm::isa<llvm::CallBase>(sourceValue)) {
+      eraseDeadValueChain(sourceValue);
+    } else if (sourceInst != nullptr) {
+      eraseIfDead(sourceInst);
+    }
+    eraseDeadValueChain(pointer);
+  };
+  for (const AArch64SaveStore &save : plan.GpSaves) {
+    eraseSave(save);
+  }
+  for (const AArch64SaveStore &save : plan.FloatSaves) {
+    eraseSave(save);
+  }
+
+  // 2) 每个 va_list 初始化窗口：插 llvm.va_start，删 5 条字段 store，
+  //    并清掉 +0/+8/+16 对应的死中转寄存器 store 和死值链。
+  llvm::Function *vaStart = llvm::Intrinsic::getOrInsertDeclaration(
+      module, llvm::Intrinsic::vastart,
+      {llvm::PointerType::get(context, 0)});
+  for (AArch64VaListWindow &window : plan.VaListWindows) {
+    if (window.OrderedFieldStores.empty() || window.Fields[0] == nullptr) {
+      continue;
+    }
+    llvm::Value *vaListPointer =
+        window.Fields[0]->getPointerOperand();
+    llvm::IRBuilder<> builder(window.OrderedFieldStores.front());
+    builder.CreateCall(vaStart, {vaListPointer});
+    ++summary.VaStartCallsInserted;
+
+    std::set<llvm::Value *> seenDeadValues;
+    std::vector<std::pair<llvm::BasicBlock *, llvm::Value *>> deadValues;
+    for (size_t index = 0; index < 3; ++index) {
+      llvm::StoreInst *field = window.Fields[index];
+      llvm::Value *value = field->getValueOperand();
+      if (llvm::isa<llvm::Constant>(value) ||
+          !seenDeadValues.insert(value).second) {
+        continue;
+      }
+      deadValues.emplace_back(field->getParent(), value);
+    }
+    for (llvm::StoreInst *field : window.OrderedFieldStores) {
+      if (field != nullptr && field->getParent() != nullptr) {
+        field->eraseFromParent();
+        ++summary.VaListFieldStoresRemoved;
+      }
+    }
+    for (auto &[block, value] : deadValues) {
+      eraseDeadOverflowScratchRegStores(block, value);
+      eraseDeadValueChain(value);
+    }
+  }
+
+  attachAArch64VarArgMetadata(function, plan.Info);
+  ++summary.FunctionsRewritten;
+  summary.RewrittenFunctions.push_back(function.getName().str());
+}
+
 } // namespace
 
 bool isNativeVarArgFunction(const llvm::Function &function) {
@@ -2252,11 +2940,12 @@ runNativeVarArgRewrite(llvm::Module &module,
                        const NativeVarArgRewriteOptions &options) {
   NativeVarArgRewriteSummary summary;
   std::optional<NativeAbiSpec> abi = readNativeAbiMetadata(module);
-  if (!abi ||
-      (!isX86_64SysVAbi(*abi) && !isX86_64Win64Abi(*abi))) {
+  if (!abi || (!isX86_64SysVAbi(*abi) && !isX86_64Win64Abi(*abi) &&
+               !isAArch64Abi(*abi))) {
     return summary;
   }
   const bool isWin64 = isX86_64Win64Abi(*abi);
+  const bool isAArch64 = isAArch64Abi(*abi);
   for (llvm::Function &function : module) {
     if (function.isDeclaration() ||
         function.getName().starts_with("notdec.") ||
@@ -2278,6 +2967,23 @@ runNativeVarArgRewrite(llvm::Module &module,
         continue;
       }
       applyWin64Plan(*plan, summary);
+      continue;
+    }
+    if (isAArch64) {
+      std::optional<AArch64FunctionPlan> plan =
+          analyzeAArch64Function(function);
+      if (!plan.has_value()) {
+        continue;
+      }
+      ++summary.FunctionsDetected;
+      summary.DetectedFunctions.push_back(function.getName().str());
+      if (!options.RewriteVarArgs) {
+        if (options.AttachMetadata) {
+          attachAArch64VarArgMetadata(function, plan->Info);
+        }
+        continue;
+      }
+      applyAArch64Plan(*plan, summary);
       continue;
     }
     std::optional<FunctionPlan> plan = analyzeFunction(function);

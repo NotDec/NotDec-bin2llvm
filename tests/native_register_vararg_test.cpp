@@ -5290,6 +5290,538 @@ bool testWin64OrdinaryArg4AddressIsNotVarArg() {
                   "module failed verifier after Win64 arg4 address test");
 }
 
+void attachAArch64TestAbi(llvm::Module &module) {
+  notdec::bin2llvm::NativeAbiSpec abi;
+  abi.PrototypeName = "__aarch64_vararg_test";
+  abi.StackPointerRegister = "sp";
+  abi.StackPointerSpace = "register";
+  for (llvm::StringRef name : {"q0", "q1", "q2", "q3",
+                               "q4", "q5", "q6", "q7"}) {
+    notdec::bin2llvm::NativeAbiParamEntry input;
+    input.MinSize = 1;
+    input.MaxSize = 16;
+    input.MetaType = "float";
+    input.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+    input.Storage.Name = name.str();
+    abi.Inputs.push_back(input);
+  }
+  for (llvm::StringRef name : {"x0", "x1", "x2", "x3",
+                               "x4", "x5", "x6", "x7"}) {
+    notdec::bin2llvm::NativeAbiParamEntry input;
+    input.MinSize = 1;
+    input.MaxSize = 8;
+    input.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+    input.Storage.Name = name.str();
+    abi.Inputs.push_back(input);
+  }
+  notdec::bin2llvm::NativeAbiParamEntry output;
+  output.MinSize = 1;
+  output.MaxSize = 8;
+  output.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+  output.Storage.Name = "x0";
+  abi.Outputs.push_back(output);
+  notdec::bin2llvm::NativeAbiEffect killed;
+  killed.Kind = notdec::bin2llvm::NativeAbiEffectKind::KilledByCall;
+  killed.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+  killed.Storage.Name = "x0";
+  abi.Effects.push_back(killed);
+  notdec::bin2llvm::attachNativeAbiMetadata(module, abi);
+}
+
+struct AArch64TestRegisters {
+  llvm::GlobalVariable *Sp = nullptr;
+  std::vector<llvm::GlobalVariable *> X;
+  std::vector<llvm::GlobalVariable *> Z;
+};
+
+AArch64TestRegisters createAArch64TestRegisters(llvm::Module &module) {
+  AArch64TestRegisters regs;
+  regs.Sp = createRegisterGlobal(module, "sp");
+  auto *i256Type = llvm::IntegerType::get(module.getContext(), 256);
+  for (unsigned index = 0; index < 8; ++index) {
+    regs.X.push_back(createRegisterGlobal(
+        module, "x" + std::to_string(index)));
+    regs.Z.push_back(createRegisterGlobal(
+        module, "z" + std::to_string(index), i256Type, 0, 32));
+  }
+  return regs;
+}
+
+void emitAArch64Saves(llvm::IRBuilder<> &builder, llvm::Module &module,
+                      llvm::AllocaInst *frame,
+                      const AArch64TestRegisters &regs, uint64_t fixedGp,
+                      uint64_t fixedFp, uint64_t gpTop, uint64_t vrTop,
+                      int skipGpIndex = -1) {
+  llvm::LLVMContext &context = module.getContext();
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *i128Type = llvm::Type::getInt128Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  for (uint64_t index = fixedGp; index < 8; ++index) {
+    if (static_cast<int>(index) == skipGpIndex) {
+      continue;
+    }
+    std::string name = "x" + std::to_string(index);
+    llvm::Value *value =
+        loadRegister(builder, regs.X[index], name, "saved." + name);
+    builder.CreateStore(
+        value, emitFramePointer(builder, frame,
+                                gpTop - (8 - index) * 8));
+  }
+  llvm::Function *partialRead =
+      notdec::bin2llvm::getOrInsertNativeRegisterPartialRead(
+          module, ptrType, i128Type, 256, 128);
+  for (uint64_t index = fixedFp; index < 8; ++index) {
+    std::string name = "q" + std::to_string(index);
+    llvm::Value *value = builder.CreateCall(
+        partialRead,
+        {regs.Z[index], llvm::ConstantInt::get(i64Type, 0)}, name);
+    builder.CreateStore(
+        value, emitFramePointer(builder, frame,
+                                vrTop - (8 - index) * 16));
+  }
+}
+
+bool framePointerOffsetForTest(llvm::Value *pointer, llvm::AllocaInst *frame,
+                               uint64_t &offset) {
+  pointer = pointer->stripPointerCasts();
+  if (pointer == frame) {
+    offset = 0;
+    return true;
+  }
+  auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(pointer);
+  if (gep == nullptr || gep->getNumOperands() != 2 ||
+      gep->getPointerOperand()->stripPointerCasts() != frame) {
+    return false;
+  }
+  auto *index = llvm::dyn_cast<llvm::ConstantInt>(gep->getOperand(1));
+  if (index == nullptr) {
+    return false;
+  }
+  offset = index->getZExtValue();
+  return true;
+}
+
+bool frameStoreInRange(llvm::Function &function, llvm::AllocaInst *frame,
+                       uint64_t begin, uint64_t end) {
+  for (llvm::Instruction &inst : llvm::instructions(function)) {
+    auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst);
+    if (store == nullptr) {
+      continue;
+    }
+    uint64_t offset = 0;
+    if (framePointerOffsetForTest(store->getPointerOperand(), frame,
+                                  offset) &&
+        offset >= begin && offset < end) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool hasPartialReadFromRegister(llvm::Function &function,
+                                llvm::GlobalVariable *global) {
+  for (llvm::Instruction &inst : llvm::instructions(function)) {
+    auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+    if (call == nullptr) {
+      continue;
+    }
+    std::optional<notdec::bin2llvm::NativeRegisterPartialReadInfo> partial =
+        notdec::bin2llvm::parseNativeRegisterPartialRead(*call);
+    if (partial && partial->Global == global) {
+      return true;
+    }
+  }
+  return false;
+}
+
+unsigned countLoadsFromRegister(llvm::Function &function,
+                                const llvm::GlobalVariable *global) {
+  unsigned count = 0;
+  for (llvm::Instruction &inst : llvm::instructions(function)) {
+    auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst);
+    if (load != nullptr &&
+        load->getPointerOperand()->stripPointerCasts() == global) {
+      ++count;
+    }
+  }
+  return count;
+}
+
+llvm::CallInst *findAArch64VaStartCall(llvm::Function &function) {
+  for (llvm::Instruction &inst : llvm::instructions(function)) {
+    auto *call = llvm::dyn_cast<llvm::CallInst>(&inst);
+    if (call != nullptr && call->getCalledFunction() != nullptr &&
+        call->getCalledFunction()->getName().starts_with("llvm.va_start")) {
+      return call;
+    }
+  }
+  return nullptr;
+}
+
+// AArch64 echo FUN_5558（version_etc）形态：fixed_gp=4, fixed_fp=0，
+// GP 保存 x4..x7 在 frame+224..255，VR 保存 q0..q7 在 frame+96..223，
+// va_list 在 frame+40，__stack/__gr_top 为入口 %sp（EntryStackPointer+0），
+// __vr_top 为 ptrtoint(frame+224)，随后按值拷贝 va_list。
+bool testAArch64VersionEtcVarArgPrologueIsRewritten() {
+  llvm::LLVMContext context;
+  llvm::Module module("aarch64-vararg-version-etc", context);
+  module.setDataLayout("e-p:64:64");
+  attachAArch64TestAbi(module);
+  auto *i8Type = llvm::Type::getInt8Ty(context);
+  auto *i32Type = llvm::Type::getInt32Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *i128Type = llvm::Type::getInt128Ty(context);
+  auto *voidType = llvm::Type::getVoidTy(context);
+  AArch64TestRegisters regs = createAArch64TestRegisters(module);
+  auto *stackGuard = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "__stack_chk_guard");
+  llvm::Function *function = llvm::Function::Create(
+      llvm::FunctionType::get(voidType, {}, true),
+      llvm::GlobalValue::InternalLinkage, "aarch64_version_etc", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  llvm::AllocaInst *frame = builder.CreateAlloca(
+      llvm::ArrayType::get(i8Type, 256), nullptr, "notdec_stack.native");
+  frame->setAlignment(llvm::Align(16));
+  llvm::Value *spEntry = loadRegister(builder, regs.Sp, "sp", "sp.entry");
+  emitAArch64Saves(builder, module, frame, regs, 4, 0, 256, 224);
+  llvm::Value *guard = builder.CreateLoad(i64Type, stackGuard, "guard");
+  builder.CreateStore(guard, emitFramePointer(builder, frame, 72));
+  builder.CreateStore(spEntry, regs.X[4]);
+  llvm::Value *va0 = emitFramePointer(builder, frame, 40);
+  llvm::Value *va8 = emitFramePointer(builder, frame, 48);
+  llvm::Value *va16 = emitFramePointer(builder, frame, 56);
+  builder.CreateStore(spEntry, va0);
+  builder.CreateStore(spEntry, va8);
+  llvm::Value *vrTopInt = builder.CreatePtrToInt(
+      emitFramePointer(builder, frame, 224), i64Type, "vr.top");
+  builder.CreateStore(vrTopInt, regs.X[4]);
+  builder.CreateStore(vrTopInt, va16);
+  builder.CreateStore(llvm::ConstantInt::get(i32Type, -32),
+                      emitFramePointer(builder, frame, 64));
+  builder.CreateStore(llvm::ConstantInt::get(i32Type, -128),
+                      emitFramePointer(builder, frame, 68));
+  llvm::Value *copy0 = builder.CreateLoad(i128Type, va0, "copy0");
+  llvm::Value *copy1 = builder.CreateLoad(i128Type, va16, "copy1");
+  builder.CreateStore(copy0, emitFramePointer(builder, frame, 0));
+  builder.CreateStore(copy1, emitFramePointer(builder, frame, 16));
+  builder.CreateRetVoid();
+
+  std::optional<notdec::bin2llvm::NativeAbiSpec> abi =
+      notdec::bin2llvm::readNativeAbiMetadata(module);
+  if (!expect(abi.has_value() &&
+                  notdec::bin2llvm::isAArch64Abi(*abi),
+              "AArch64 ABI metadata was not recognized")) {
+    return false;
+  }
+  notdec::bin2llvm::NativeVarArgRewriteSummary summary =
+      notdec::bin2llvm::runNativeVarArgRewrite(module);
+  std::optional<notdec::bin2llvm::NativeVarArgInfo> info =
+      notdec::bin2llvm::nativeVarArgInfo(*function);
+  llvm::CallInst *vaStart = findAArch64VaStartCall(*function);
+  uint64_t vaStartOffset = 0;
+  bool vaStartAtVaList =
+      vaStart != nullptr && vaStart->arg_size() == 1 &&
+      framePointerOffsetForTest(vaStart->getArgOperand(0), frame,
+                                vaStartOffset) &&
+      vaStartOffset == 40;
+  bool suffixRegsRemoved = true;
+  for (unsigned index = 4; index < 8; ++index) {
+    suffixRegsRemoved &=
+        !hasLoadFromRegister(*function, regs.X[index]);
+  }
+  bool floatRegsRemoved = true;
+  for (unsigned index = 0; index < 8; ++index) {
+    floatRegsRemoved &=
+        !hasPartialReadFromRegister(*function, regs.Z[index]);
+  }
+  return expect(summary.FunctionsDetected == 1,
+                "AArch64 version_etc prologue was not detected") &&
+         expect(summary.FunctionsRewritten == 1,
+                "AArch64 version_etc prologue was not rewritten") &&
+         expect(summary.RegisterSavesRemoved == 12,
+                "AArch64 version_etc save removal count wrong") &&
+         expect(summary.VaListFieldStoresRemoved == 5,
+                "AArch64 version_etc field store removal count wrong") &&
+         expect(summary.VaStartCallsInserted == 1 &&
+                    countVaStartCalls(*function) == 1,
+                "AArch64 version_etc va_start count wrong") &&
+         expect(info.has_value() && info->FixedGp == 4 &&
+                    info->FixedFp == 0 && info->SaveAreaOffset == 224 &&
+                    info->VaListOffset == 40,
+                "AArch64 version_etc recovered wrong info") &&
+         expect(info.has_value() &&
+                    info->SavedRegisters ==
+                        "x4,x5,x6,x7,z0,z1,z2,z3,z4,z5,z6,z7",
+                "AArch64 version_etc recovered wrong saved registers") &&
+         expect(hasVarArgMetadataField(*function,
+                                       "source=aarch64_aapcs64_pattern") &&
+                    hasVarArgMetadataField(*function, "fixed_gp=4") &&
+                    hasVarArgMetadataField(*function, "fixed_fp=0"),
+                "AArch64 version_etc vararg metadata missing") &&
+         expect(vaStartAtVaList,
+                "AArch64 version_etc va_start did not target va_list") &&
+         expect(suffixRegsRemoved && floatRegsRemoved,
+                "AArch64 version_etc save register reads survived") &&
+         expect(!hasLoadFromRegister(*function, regs.Sp),
+                "AArch64 version_etc left an sp register read") &&
+         expect(!hasStoreToRegister(*function, regs.X[4]),
+                "AArch64 version_etc left dead scratch register store") &&
+         expect(!frameStoreInRange(*function, frame, 40, 72),
+                "AArch64 version_etc va_list field stores survived") &&
+         expect(!frameStoreInRange(*function, frame, 96, 256),
+                "AArch64 version_etc save stores survived") &&
+         verifyOk(module,
+                  "module failed verifier after AArch64 version_etc rewrite");
+}
+
+bool checkAArch64DbgPrintfVariant(bool grTopViaPtrToInt) {
+  llvm::LLVMContext context;
+  llvm::Module module(
+      grTopViaPtrToInt ? "aarch64-vararg-dbg-printf-ptroint"
+                       : "aarch64-vararg-dbg-printf-add",
+      context);
+  module.setDataLayout("e-p:64:64");
+  attachAArch64TestAbi(module);
+  auto *i8Type = llvm::Type::getInt8Ty(context);
+  auto *i32Type = llvm::Type::getInt32Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *i128Type = llvm::Type::getInt128Ty(context);
+  auto *voidType = llvm::Type::getVoidTy(context);
+  AArch64TestRegisters regs = createAArch64TestRegisters(module);
+  auto *stackGuard = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "__stack_chk_guard");
+  llvm::Function *sink = llvm::Function::Create(
+      llvm::FunctionType::get(voidType, {i64Type, i64Type, i64Type, i64Type},
+                              false),
+      llvm::GlobalValue::ExternalLinkage, "fwrite", module);
+  llvm::Function *function = llvm::Function::Create(
+      llvm::FunctionType::get(voidType, {i64Type}, true),
+      llvm::GlobalValue::InternalLinkage, "aarch64_dbg_printf", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  llvm::AllocaInst *frame = builder.CreateAlloca(
+      llvm::ArrayType::get(i8Type, 304), nullptr, "notdec_stack.native");
+  frame->setAlignment(llvm::Align(16));
+  llvm::Value *spEntry = loadRegister(builder, regs.Sp, "sp", "sp.entry");
+  llvm::Value *frameSp = builder.CreateSub(
+      spEntry, llvm::ConstantInt::get(i64Type, 304), "sp.frame");
+  builder.CreateStore(frameSp, regs.Sp);
+  emitAArch64Saves(builder, module, frame, regs, 1, 0, 304, 240);
+  llvm::Value *guard = builder.CreateLoad(i64Type, stackGuard, "guard");
+  builder.CreateStore(guard, emitFramePointer(builder, frame, 72));
+  builder.CreateCall(sink, {llvm::ConstantInt::get(i64Type, 1),
+                            llvm::ConstantInt::get(i64Type, 2),
+                            llvm::ConstantInt::get(i64Type, 3),
+                            llvm::ConstantInt::get(i64Type, 4)});
+  llvm::Value *spCurr =
+      loadRegister(builder, regs.Sp, "sp", "sp.curr");
+  llvm::Value *stackAddr = builder.CreateAdd(
+      spCurr, llvm::ConstantInt::get(i64Type, 304), "stack.addr");
+  builder.CreateStore(stackAddr, regs.X[0]);
+  builder.CreateStore(stackAddr, emitFramePointer(builder, frame, 40));
+  llvm::Value *grTopValue = stackAddr;
+  if (grTopViaPtrToInt) {
+    grTopValue = builder.CreatePtrToInt(
+        emitFramePointer(builder, frame, 304), i64Type, "gr.top");
+  }
+  builder.CreateStore(grTopValue, emitFramePointer(builder, frame, 48));
+  llvm::Value *vrTopInt = builder.CreatePtrToInt(
+      emitFramePointer(builder, frame, 240), i64Type, "vr.top");
+  builder.CreateStore(vrTopInt, regs.X[0]);
+  builder.CreateStore(vrTopInt, emitFramePointer(builder, frame, 56));
+  builder.CreateStore(
+      llvm::ConstantInt::get(i64Type, 4294967240ULL), regs.X[0]);
+  builder.CreateStore(llvm::ConstantInt::get(i32Type, -56),
+                      emitFramePointer(builder, frame, 64));
+  builder.CreateStore(
+      llvm::ConstantInt::get(i64Type, 4294967168ULL), regs.X[0]);
+  builder.CreateStore(llvm::ConstantInt::get(i32Type, -128),
+                      emitFramePointer(builder, frame, 68));
+  llvm::Value *copy0 =
+      builder.CreateLoad(i128Type, emitFramePointer(builder, frame, 40),
+                         "copy0");
+  llvm::Value *copy1 =
+      builder.CreateLoad(i128Type, emitFramePointer(builder, frame, 56),
+                         "copy1");
+  builder.CreateStore(copy0, emitFramePointer(builder, frame, 0));
+  builder.CreateStore(copy1, emitFramePointer(builder, frame, 16));
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeVarArgRewriteSummary summary =
+      notdec::bin2llvm::runNativeVarArgRewrite(module);
+  std::optional<notdec::bin2llvm::NativeVarArgInfo> info =
+      notdec::bin2llvm::nativeVarArgInfo(*function);
+  bool suffixRegsRemoved = true;
+  for (unsigned index = 1; index < 8; ++index) {
+    suffixRegsRemoved &=
+        !hasLoadFromRegister(*function, regs.X[index]);
+  }
+  bool floatRegsRemoved = true;
+  for (unsigned index = 0; index < 8; ++index) {
+    floatRegsRemoved &=
+        !hasPartialReadFromRegister(*function, regs.Z[index]);
+  }
+  llvm::CallInst *vaStart = findAArch64VaStartCall(*function);
+  uint64_t vaStartOffset = 0;
+  bool vaStartAtVaList =
+      vaStart != nullptr && vaStart->arg_size() == 1 &&
+      framePointerOffsetForTest(vaStart->getArgOperand(0), frame,
+                                vaStartOffset) &&
+      vaStartOffset == 40;
+  return expect(summary.FunctionsDetected == 1,
+                "AArch64 dbg_printf prologue was not detected") &&
+         expect(summary.FunctionsRewritten == 1,
+                "AArch64 dbg_printf prologue was not rewritten") &&
+         expect(summary.RegisterSavesRemoved == 15,
+                "AArch64 dbg_printf save removal count wrong") &&
+         expect(summary.VaListFieldStoresRemoved == 5,
+                "AArch64 dbg_printf field store removal count wrong") &&
+         expect(summary.VaStartCallsInserted == 1 &&
+                    countVaStartCalls(*function) == 1,
+                "AArch64 dbg_printf va_start count wrong") &&
+         expect(info.has_value() && info->FixedGp == 1 &&
+                    info->FixedFp == 0 && info->SaveAreaOffset == 248 &&
+                    info->VaListOffset == 40,
+                "AArch64 dbg_printf recovered wrong info") &&
+         expect(info.has_value() &&
+                    info->SavedRegisters ==
+                        "x1,x2,x3,x4,x5,x6,x7,z0,z1,z2,z3,z4,z5,z6,z7",
+                "AArch64 dbg_printf recovered wrong saved registers") &&
+         expect(hasVarArgMetadataField(*function,
+                                       "source=aarch64_aapcs64_pattern") &&
+                    hasVarArgMetadataField(*function, "fixed_gp=1") &&
+                    hasVarArgMetadataField(*function, "fixed_fp=0"),
+                "AArch64 dbg_printf vararg metadata missing") &&
+         expect(vaStartAtVaList,
+                "AArch64 dbg_printf va_start did not target va_list") &&
+         expect(suffixRegsRemoved && floatRegsRemoved,
+                "AArch64 dbg_printf save register reads survived") &&
+         expect(countLoadsFromRegister(*function, regs.Sp) == 1,
+                "AArch64 dbg_printf va_list sp read was not cleaned") &&
+         expect(!frameStoreInRange(*function, frame, 40, 72),
+                "AArch64 dbg_printf va_list field stores survived") &&
+         expect(!frameStoreInRange(*function, frame, 112, 240) &&
+                    !frameStoreInRange(*function, frame, 248, 304),
+                "AArch64 dbg_printf save stores survived") &&
+         verifyOk(module,
+                  "module failed verifier after AArch64 dbg_printf rewrite");
+}
+
+bool testAArch64DbgPrintfVarArgPrologueIsRewritten() {
+  return checkAArch64DbgPrintfVariant(false) &&
+         checkAArch64DbgPrintfVariant(true);
+}
+
+bool testAArch64VarArgRejectsIncompleteSaveArea() {
+  llvm::LLVMContext context;
+  llvm::Module module("aarch64-vararg-negative-missing-x7", context);
+  module.setDataLayout("e-p:64:64");
+  attachAArch64TestAbi(module);
+  auto *i8Type = llvm::Type::getInt8Ty(context);
+  auto *i32Type = llvm::Type::getInt32Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *voidType = llvm::Type::getVoidTy(context);
+  AArch64TestRegisters regs = createAArch64TestRegisters(module);
+  llvm::Function *function = llvm::Function::Create(
+      llvm::FunctionType::get(voidType, {}, true),
+      llvm::GlobalValue::InternalLinkage, "aarch64_vararg_missing_x7",
+      module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  llvm::AllocaInst *frame = builder.CreateAlloca(
+      llvm::ArrayType::get(i8Type, 256), nullptr, "notdec_stack.native");
+  frame->setAlignment(llvm::Align(16));
+  llvm::Value *spEntry = loadRegister(builder, regs.Sp, "sp", "sp.entry");
+  emitAArch64Saves(builder, module, frame, regs, 4, 0, 256, 224,
+                   /*skipGpIndex=*/7);
+  builder.CreateStore(spEntry, emitFramePointer(builder, frame, 40));
+  builder.CreateStore(spEntry, emitFramePointer(builder, frame, 48));
+  llvm::Value *vrTopInt = builder.CreatePtrToInt(
+      emitFramePointer(builder, frame, 224), i64Type, "vr.top");
+  builder.CreateStore(vrTopInt, emitFramePointer(builder, frame, 56));
+  builder.CreateStore(llvm::ConstantInt::get(i32Type, -32),
+                      emitFramePointer(builder, frame, 64));
+  builder.CreateStore(llvm::ConstantInt::get(i32Type, -128),
+                      emitFramePointer(builder, frame, 68));
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeVarArgRewriteSummary summary =
+      notdec::bin2llvm::runNativeVarArgRewrite(module);
+  return expect(summary.FunctionsDetected == 0,
+                "incomplete AArch64 save area was detected as vararg") &&
+         expect(summary.FunctionsRewritten == 0,
+                "incomplete AArch64 save area was rewritten") &&
+         expect(!notdec::bin2llvm::isNativeVarArgFunction(*function),
+                "incomplete AArch64 save area got vararg metadata") &&
+         expect(countVaStartCalls(*function) == 0,
+                "incomplete AArch64 save area inserted va_start") &&
+         expect(hasLoadFromRegister(*function, regs.Sp) &&
+                    hasLoadFromRegister(*function, regs.X[4]),
+                "incomplete AArch64 save area unexpectedly changed") &&
+         expect(frameStoreInRange(*function, frame, 40, 72),
+                "incomplete AArch64 save area removed field stores") &&
+         verifyOk(module,
+                  "module failed verifier after incomplete save area test");
+}
+
+bool testAArch64VarArgRejectsGrOffsMismatch() {
+  llvm::LLVMContext context;
+  llvm::Module module("aarch64-vararg-negative-gr-offs-mismatch", context);
+  module.setDataLayout("e-p:64:64");
+  attachAArch64TestAbi(module);
+  auto *i8Type = llvm::Type::getInt8Ty(context);
+  auto *i32Type = llvm::Type::getInt32Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *voidType = llvm::Type::getVoidTy(context);
+  AArch64TestRegisters regs = createAArch64TestRegisters(module);
+  llvm::Function *function = llvm::Function::Create(
+      llvm::FunctionType::get(voidType, {}, true),
+      llvm::GlobalValue::InternalLinkage, "aarch64_vararg_gr_offs_mismatch",
+      module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  llvm::AllocaInst *frame = builder.CreateAlloca(
+      llvm::ArrayType::get(i8Type, 256), nullptr, "notdec_stack.native");
+  frame->setAlignment(llvm::Align(16));
+  llvm::Value *spEntry = loadRegister(builder, regs.Sp, "sp", "sp.entry");
+  emitAArch64Saves(builder, module, frame, regs, 4, 0, 256, 224);
+  builder.CreateStore(spEntry, emitFramePointer(builder, frame, 40));
+  builder.CreateStore(spEntry, emitFramePointer(builder, frame, 48));
+  llvm::Value *vrTopInt = builder.CreatePtrToInt(
+      emitFramePointer(builder, frame, 224), i64Type, "vr.top");
+  builder.CreateStore(vrTopInt, emitFramePointer(builder, frame, 56));
+  builder.CreateStore(llvm::ConstantInt::get(i32Type, -40),
+                      emitFramePointer(builder, frame, 64));
+  builder.CreateStore(llvm::ConstantInt::get(i32Type, -128),
+                      emitFramePointer(builder, frame, 68));
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeVarArgRewriteSummary summary =
+      notdec::bin2llvm::runNativeVarArgRewrite(module);
+  return expect(summary.FunctionsDetected == 0,
+                "AArch64 gr_offs mismatch was detected as vararg") &&
+         expect(summary.FunctionsRewritten == 0,
+                "AArch64 gr_offs mismatch was rewritten") &&
+         expect(!notdec::bin2llvm::isNativeVarArgFunction(*function),
+                "AArch64 gr_offs mismatch got vararg metadata") &&
+         expect(countVaStartCalls(*function) == 0,
+                "AArch64 gr_offs mismatch inserted va_start") &&
+         expect(hasLoadFromRegister(*function, regs.Sp) &&
+                    hasLoadFromRegister(*function, regs.X[7]),
+                "AArch64 gr_offs mismatch unexpectedly changed") &&
+         expect(frameStoreInRange(*function, frame, 40, 72),
+                "AArch64 gr_offs mismatch removed field stores") &&
+         verifyOk(module,
+                  "module failed verifier after gr_offs mismatch test");
+}
+
 } // namespace
 
 int main() {
@@ -5353,5 +5885,9 @@ int main() {
   ok &= testWin64FprintfVaStartIsRewritten();
   ok &= testWin64OrdinaryShadowReadbackIsNotVarArg();
   ok &= testWin64OrdinaryArg4AddressIsNotVarArg();
+  ok &= testAArch64VersionEtcVarArgPrologueIsRewritten();
+  ok &= testAArch64DbgPrintfVarArgPrologueIsRewritten();
+  ok &= testAArch64VarArgRejectsIncompleteSaveArea();
+  ok &= testAArch64VarArgRejectsGrOffsMismatch();
   return ok ? 0 : 1;
 }
