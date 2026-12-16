@@ -989,6 +989,9 @@ public:
                     const NativeRegisterInterfaceRewriteOptions &options)
       : Module(module), Options(options), Units(collectRegisterUnits(module)),
         Abi(collectAbiFacts(module, Units)) {
+    if (std::optional<NativeAbiSpec> abi = readNativeAbiMetadata(Module)) {
+      Win64Abi = isX86_64Win64Abi(*abi);
+    }
     for (auto &[global, unit] : Units) {
       auto *type = llvm::dyn_cast<llvm::IntegerType>(global->getValueType());
       Widths.emplace(global, type == nullptr ? 0u : type->getBitWidth());
@@ -3839,6 +3842,11 @@ private:
     unsigned integerTailCount = 0;
     unsigned floatTailCount = 0;
     for (const TailGroup &tail : tails) {
+      // Win64 变参浮点实参同时占用同位置的 GP 槽，va_list 只读取 GP home
+      // area；这里只保留 GP tail，避免同一浮点实参被传两遍。
+      if (tail.Float && Win64Abi) {
+        continue;
+      }
       // 用户逐调用点声明的变参个数：只保留前 N 个整数/浮点尾巴。
       if (!tail.Float) {
         if (varArgCounts && varArgCounts->Int >= 0 &&
@@ -5001,6 +5009,7 @@ private:
 
   llvm::Module &Module;
   NativeRegisterInterfaceRewriteOptions Options;
+  bool Win64Abi = false;
   std::map<llvm::GlobalVariable *, RegisterUnit> Units;
   AbiFacts Abi;
   std::map<llvm::GlobalVariable *, unsigned> Widths;

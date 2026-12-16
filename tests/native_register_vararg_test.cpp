@@ -4833,6 +4833,463 @@ bool testRegisterPromotedVaArgLoopWithSplitGpAndSplitOvfPhisFoldsToVaArg() {
                   "module failed verifier after split gp/ovf va_arg fold");
 }
 
+void attachWin64TestAbi(llvm::Module &module) {
+  notdec::bin2llvm::NativeAbiSpec abi;
+  abi.PrototypeName = "__win64_vararg_test";
+  abi.StackPointerRegister = "RSP";
+  abi.StackPointerSpace = "register";
+  abi.StackShift = 8;
+  for (llvm::StringRef name : {"RCX", "RDX", "R8", "R9"}) {
+    notdec::bin2llvm::NativeAbiParamEntry input;
+    input.MinSize = 1;
+    input.MaxSize = 8;
+    input.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+    input.Storage.Name = name.str();
+    abi.Inputs.push_back(input);
+  }
+  notdec::bin2llvm::NativeAbiParamEntry output;
+  output.MinSize = 1;
+  output.MaxSize = 8;
+  output.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+  output.Storage.Name = "RAX";
+  abi.Outputs.push_back(output);
+  notdec::bin2llvm::NativeAbiEffect killed;
+  killed.Kind = notdec::bin2llvm::NativeAbiEffectKind::KilledByCall;
+  killed.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+  killed.Storage.Name = "RAX";
+  abi.Effects.push_back(killed);
+  notdec::bin2llvm::attachNativeAbiMetadata(module, abi);
+}
+
+llvm::AllocaInst *findNamedAlloca(llvm::Function &function,
+                                  llvm::StringRef name) {
+  for (llvm::Instruction &inst : llvm::instructions(function)) {
+    auto *alloca = llvm::dyn_cast<llvm::AllocaInst>(&inst);
+    if (alloca != nullptr && alloca->hasName() &&
+        alloca->getName() == name) {
+      return alloca;
+    }
+  }
+  return nullptr;
+}
+
+bool hasNativeFrameKeepUser(llvm::AllocaInst *alloca) {
+  if (alloca == nullptr) {
+    return false;
+  }
+  for (llvm::User *user : alloca->users()) {
+    auto *call = llvm::dyn_cast<llvm::CallBase>(user);
+    if (call != nullptr && call->getCalledFunction() != nullptr &&
+        call->getCalledFunction()->getName() ==
+            "notdec.register.native_frame.keep") {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool hasVarArgMetadataField(llvm::Function &function,
+                            llvm::StringRef expected) {
+  llvm::MDNode *node = function.getMetadata("notdec.vararg");
+  if (node == nullptr) {
+    return false;
+  }
+  for (const llvm::MDOperand &operand : node->operands()) {
+    auto *text = llvm::dyn_cast_or_null<llvm::MDString>(operand.get());
+    if (text != nullptr && text->getString() == expected) {
+      return true;
+    }
+  }
+  return false;
+}
+
+llvm::CallInst *findCallTo(llvm::Function &function, llvm::StringRef name) {
+  for (llvm::Instruction &inst : llvm::instructions(function)) {
+    auto *call = llvm::dyn_cast<llvm::CallInst>(&inst);
+    if (call != nullptr && call->getCalledFunction() != nullptr &&
+        call->getCalledFunction()->getName() == name) {
+      return call;
+    }
+  }
+  return nullptr;
+}
+
+// Win64 O2 printf 形态：入口保存 RCX..R9 到 shadow space，va_start 地址
+// RSP_entry+16 由当前 RSP 等价算出并传给 __stdio_common_vfprintf。
+bool testWin64O2RegisterVaStartIsRewritten() {
+  llvm::LLVMContext context;
+  llvm::Module module("win64-vararg-o2-register", context);
+  module.setDataLayout("e-p:64:64");
+  attachWin64TestAbi(module);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  auto *voidType = llvm::Type::getVoidTy(context);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *rcx = createRegisterGlobal(module, "RCX");
+  llvm::GlobalVariable *rdx = createRegisterGlobal(module, "RDX");
+  llvm::GlobalVariable *r8 = createRegisterGlobal(module, "R8");
+  llvm::GlobalVariable *r9 = createRegisterGlobal(module, "R9");
+  llvm::Function *consumer = llvm::Function::Create(
+      llvm::FunctionType::get(
+          voidType, {i64Type, i64Type, i64Type, i64Type, i64Type}, false),
+      llvm::GlobalValue::ExternalLinkage, "__stdio_common_vfprintf", module);
+  llvm::Function *function = llvm::Function::Create(
+      llvm::FunctionType::get(voidType, {i64Type}, true),
+      llvm::GlobalValue::InternalLinkage, "win64_o2_printf", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Value *rspEntry = loadRegister(builder, rsp, "RSP", "RSP.entry");
+  struct ArgSave {
+    llvm::GlobalVariable *Register;
+    int64_t Offset;
+  };
+  for (const ArgSave &save : {ArgSave{rcx, 8}, ArgSave{rdx, 16},
+                              ArgSave{r8, 24}, ArgSave{r9, 32}}) {
+    llvm::Value *addr = builder.CreateAdd(
+        rspEntry, llvm::ConstantInt::get(i64Type, save.Offset),
+        "shadow.addr");
+    llvm::Value *ptr = builder.CreateIntToPtr(addr, ptrType, "shadow.ptr");
+    llvm::Value *value =
+        loadRegister(builder, save.Register, save.Register->getName().str(),
+                     "saved");
+    builder.CreateStore(value, ptr);
+  }
+  llvm::Value *fixedFormat =
+      loadRegister(builder, rcx, "RCX", "fixed.format");
+  llvm::Value *vaAddr = builder.CreateAdd(
+      rspEntry, llvm::ConstantInt::get(i64Type, 16), "va.start.addr");
+  builder.CreateCall(
+      consumer,
+      {fixedFormat, llvm::ConstantInt::get(i64Type, 0),
+       llvm::ConstantInt::get(i64Type, 0),
+       llvm::ConstantInt::get(i64Type, 0), vaAddr});
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeVarArgRewriteSummary summary =
+      notdec::bin2llvm::runNativeVarArgRewrite(module);
+  std::optional<notdec::bin2llvm::NativeVarArgInfo> info =
+      notdec::bin2llvm::nativeVarArgInfo(*function);
+  llvm::AllocaInst *shadow8 = findNamedAlloca(*function, "notdec_stack.shadow.8");
+  llvm::AllocaInst *vaList = findNamedAlloca(*function, "notdec.va_list");
+  llvm::CallInst *consumerCall = findCallTo(*function, "__stdio_common_vfprintf");
+  bool vaArgIsPtrToInt = false;
+  if (consumerCall != nullptr && consumerCall->arg_size() == 5) {
+    vaArgIsPtrToInt =
+        llvm::isa<llvm::PtrToIntInst>(consumerCall->getArgOperand(4));
+  }
+  return expect(summary.FunctionsDetected == 1,
+                "Win64 O2 register va_start was not detected") &&
+         expect(summary.FunctionsRewritten == 1,
+                "Win64 O2 register va_start was not rewritten") &&
+         expect(info.has_value() && info->FixedGp == 1 &&
+                    info->FixedFp == 0 && info->SavedRegisters == "RDX,R8,R9",
+                "Win64 O2 register va_start recovered wrong info") &&
+         expect(hasVarArgMetadataField(*function,
+                                       "source=x86_64_win64_pattern"),
+                "Win64 O2 register va_start metadata source missing") &&
+         expect(summary.VaStartCallsInserted == 1 &&
+                    countVaStartCalls(*function) == 1,
+                "Win64 O2 register va_start did not insert llvm.va_start") &&
+         expect(shadow8 != nullptr && hasNativeFrameKeepUser(shadow8),
+                "Win64 O2 fixed shadow slot was not localized") &&
+         expect(vaList != nullptr, "Win64 va_list alloca missing") &&
+         expect(vaArgIsPtrToInt,
+                "Win64 O2 va_start call argument was not replaced") &&
+         expect(!hasLoadFromRegister(*function, rsp),
+                "Win64 O2 rewrite left an RSP register read") &&
+         expect(!hasLoadFromRegister(*function, rdx) &&
+                    !hasLoadFromRegister(*function, r8) &&
+                    !hasLoadFromRegister(*function, r9),
+                "Win64 O2 suffix register reads survived") &&
+         verifyOk(module, "module failed verifier after Win64 O2 rewrite");
+}
+
+// Win64 Od printf 形态：va_start 地址先落局部帧槽再作为 arglist 传出，
+// 固定参数 RCX 的 shadow 槽既被写也被读回。
+bool testWin64OdStackVaStartIsRewritten() {
+  llvm::LLVMContext context;
+  llvm::Module module("win64-vararg-od-stack", context);
+  module.setDataLayout("e-p:64:64");
+  attachWin64TestAbi(module);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  auto *voidType = llvm::Type::getVoidTy(context);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *rcx = createRegisterGlobal(module, "RCX");
+  llvm::GlobalVariable *rdx = createRegisterGlobal(module, "RDX");
+  llvm::GlobalVariable *r8 = createRegisterGlobal(module, "R8");
+  llvm::GlobalVariable *r9 = createRegisterGlobal(module, "R9");
+  llvm::Function *consumer = llvm::Function::Create(
+      llvm::FunctionType::get(
+          voidType, {i64Type, i64Type, i64Type, i64Type, i64Type}, false),
+      llvm::GlobalValue::ExternalLinkage, "__stdio_common_vfprintf", module);
+  llvm::Function *function = llvm::Function::Create(
+      llvm::FunctionType::get(voidType, {i64Type}, true),
+      llvm::GlobalValue::InternalLinkage, "win64_od_printf", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  llvm::AllocaInst *apSlot = builder.CreateAlloca(i64Type, nullptr, "ap_slot");
+  apSlot->setAlignment(llvm::Align(8));
+  llvm::Value *rspEntry = loadRegister(builder, rsp, "RSP", "RSP.entry");
+  struct ArgSave {
+    llvm::GlobalVariable *Register;
+    int64_t Offset;
+  };
+  for (const ArgSave &save : {ArgSave{rcx, 8}, ArgSave{rdx, 16},
+                              ArgSave{r8, 24}, ArgSave{r9, 32}}) {
+    llvm::Value *addr = builder.CreateAdd(
+        rspEntry, llvm::ConstantInt::get(i64Type, save.Offset),
+        "shadow.addr");
+    llvm::Value *ptr = builder.CreateIntToPtr(addr, ptrType, "shadow.ptr");
+    llvm::Value *value =
+        loadRegister(builder, save.Register, save.Register->getName().str(),
+                     "saved");
+    builder.CreateStore(value, ptr);
+  }
+  llvm::Value *vaAddr = builder.CreateAdd(
+      rspEntry, llvm::ConstantInt::get(i64Type, 16), "va.start.addr");
+  builder.CreateStore(vaAddr, apSlot);
+  llvm::Value *vaValue = builder.CreateLoad(i64Type, apSlot, "va.start.value");
+  llvm::Value *fixedAddr = builder.CreateAdd(
+      rspEntry, llvm::ConstantInt::get(i64Type, 8), "fixed.addr");
+  llvm::Value *fixedPtr =
+      builder.CreateIntToPtr(fixedAddr, ptrType, "fixed.ptr");
+  llvm::Value *format = builder.CreateLoad(i64Type, fixedPtr, "fixed.format");
+  builder.CreateCall(
+      consumer,
+      {format, llvm::ConstantInt::get(i64Type, 0),
+       llvm::ConstantInt::get(i64Type, 0),
+       llvm::ConstantInt::get(i64Type, 0), vaValue});
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeVarArgRewriteSummary summary =
+      notdec::bin2llvm::runNativeVarArgRewrite(module);
+  std::optional<notdec::bin2llvm::NativeVarArgInfo> info =
+      notdec::bin2llvm::nativeVarArgInfo(*function);
+  llvm::AllocaInst *shadow8 = findNamedAlloca(*function, "notdec_stack.shadow.8");
+  llvm::StoreInst *apStore = nullptr;
+  bool shadowLoad = false;
+  for (llvm::Instruction &inst : llvm::instructions(*function)) {
+    if (auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+      if (store->getPointerOperand() == apSlot) {
+        apStore = store;
+      }
+    }
+    if (auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst)) {
+      if (shadow8 != nullptr &&
+          load->getPointerOperand()->stripPointerCasts() == shadow8) {
+        shadowLoad = true;
+      }
+    }
+  }
+  bool apStoresVaListInt =
+      apStore != nullptr && llvm::isa<llvm::PtrToIntInst>(apStore->getValueOperand());
+  return expect(summary.FunctionsDetected == 1,
+                "Win64 Od stack va_start was not detected") &&
+         expect(summary.FunctionsRewritten == 1,
+                "Win64 Od stack va_start was not rewritten") &&
+         expect(info.has_value() && info->FixedGp == 1 &&
+                    info->SavedRegisters == "RDX,R8,R9",
+                "Win64 Od stack va_start recovered wrong info") &&
+         expect(countVaStartCalls(*function) == 1,
+                "Win64 Od stack va_start did not insert llvm.va_start") &&
+         expect(shadow8 != nullptr && hasNativeFrameKeepUser(shadow8) &&
+                    shadowLoad,
+                "Win64 Od fixed shadow slot load/store was not localized") &&
+         expect(apStoresVaListInt,
+                "Win64 Od va_start address store was not replaced") &&
+         expect(!hasLoadFromRegister(*function, rsp) &&
+                    !hasLoadFromRegister(*function, rdx) &&
+                    !hasLoadFromRegister(*function, r8) &&
+                    !hasLoadFromRegister(*function, r9),
+                "Win64 Od rewrite left a register read") &&
+         verifyOk(module, "module failed verifier after Win64 Od rewrite");
+}
+
+// Win64 fprintf 形态：2 个固定参数，保存 RDX/R8/R9，va_start=RSP_entry+24。
+bool testWin64FprintfVaStartIsRewritten() {
+  llvm::LLVMContext context;
+  llvm::Module module("win64-vararg-fprintf", context);
+  module.setDataLayout("e-p:64:64");
+  attachWin64TestAbi(module);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  auto *voidType = llvm::Type::getVoidTy(context);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *rcx = createRegisterGlobal(module, "RCX");
+  llvm::GlobalVariable *rdx = createRegisterGlobal(module, "RDX");
+  llvm::GlobalVariable *r8 = createRegisterGlobal(module, "R8");
+  llvm::GlobalVariable *r9 = createRegisterGlobal(module, "R9");
+  llvm::Function *consumer = llvm::Function::Create(
+      llvm::FunctionType::get(
+          voidType, {i64Type, i64Type, i64Type, i64Type, i64Type}, false),
+      llvm::GlobalValue::ExternalLinkage, "__stdio_common_vfprintf", module);
+  llvm::Function *function = llvm::Function::Create(
+      llvm::FunctionType::get(voidType, {i64Type, i64Type}, true),
+      llvm::GlobalValue::InternalLinkage, "win64_fprintf", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Value *rspEntry = loadRegister(builder, rsp, "RSP", "RSP.entry");
+  llvm::Value *stream = loadRegister(builder, rcx, "RCX", "fixed.stream");
+  llvm::Value *formatValue = loadRegister(builder, rdx, "RDX", "fixed.format");
+  llvm::Value *formatAddr = builder.CreateAdd(
+      rspEntry, llvm::ConstantInt::get(i64Type, 16), "format.addr");
+  builder.CreateStore(
+      formatValue, builder.CreateIntToPtr(formatAddr, ptrType, "format.ptr"));
+  struct ArgSave {
+    llvm::GlobalVariable *Register;
+    int64_t Offset;
+  };
+  for (const ArgSave &save : {ArgSave{r8, 24}, ArgSave{r9, 32}}) {
+    llvm::Value *addr = builder.CreateAdd(
+        rspEntry, llvm::ConstantInt::get(i64Type, save.Offset),
+        "shadow.addr");
+    llvm::Value *ptr = builder.CreateIntToPtr(addr, ptrType, "shadow.ptr");
+    llvm::Value *value =
+        loadRegister(builder, save.Register, save.Register->getName().str(),
+                     "saved");
+    builder.CreateStore(value, ptr);
+  }
+  llvm::Value *vaAddr = builder.CreateAdd(
+      rspEntry, llvm::ConstantInt::get(i64Type, 24), "va.start.addr");
+  builder.CreateCall(
+      consumer,
+      {stream, formatValue, llvm::ConstantInt::get(i64Type, 0),
+       llvm::ConstantInt::get(i64Type, 0), vaAddr});
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeVarArgRewriteSummary summary =
+      notdec::bin2llvm::runNativeVarArgRewrite(module);
+  std::optional<notdec::bin2llvm::NativeVarArgInfo> info =
+      notdec::bin2llvm::nativeVarArgInfo(*function);
+  llvm::AllocaInst *shadow8 = findNamedAlloca(*function, "notdec_stack.shadow.8");
+  llvm::AllocaInst *shadow16 =
+      findNamedAlloca(*function, "notdec_stack.shadow.16");
+  llvm::CallInst *consumerCall = findCallTo(*function, "__stdio_common_vfprintf");
+  bool vaArgIsPtrToInt =
+      consumerCall != nullptr && consumerCall->arg_size() == 5 &&
+      llvm::isa<llvm::PtrToIntInst>(consumerCall->getArgOperand(4));
+  return expect(summary.FunctionsDetected == 1,
+                "Win64 fprintf va_start was not detected") &&
+         expect(summary.FunctionsRewritten == 1,
+                "Win64 fprintf va_start was not rewritten") &&
+         expect(info.has_value() && info->FixedGp == 2 &&
+                    info->SavedRegisters == "R8,R9",
+                "Win64 fprintf va_start recovered wrong info") &&
+         expect(countVaStartCalls(*function) == 1,
+                "Win64 fprintf va_start did not insert llvm.va_start") &&
+         expect(shadow16 != nullptr && hasNativeFrameKeepUser(shadow16) &&
+                    shadow8 == nullptr,
+                "Win64 fprintf fixed shadow slot localization wrong") &&
+         expect(vaArgIsPtrToInt,
+                "Win64 fprintf va_start argument was not replaced") &&
+         expect(!hasLoadFromRegister(*function, rsp) &&
+                    !hasLoadFromRegister(*function, r8) &&
+                    !hasLoadFromRegister(*function, r9),
+                "Win64 fprintf rewrite left a register read") &&
+         verifyOk(module, "module failed verifier after Win64 fprintf rewrite");
+}
+
+// 负例：普通 Win64 函数保存 RCX/RDX 并直接从 shadow space 读回。
+bool testWin64OrdinaryShadowReadbackIsNotVarArg() {
+  llvm::LLVMContext context;
+  llvm::Module module("win64-vararg-negative-shadow-readback", context);
+  module.setDataLayout("e-p:64:64");
+  attachWin64TestAbi(module);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  auto *voidType = llvm::Type::getVoidTy(context);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *rcx = createRegisterGlobal(module, "RCX");
+  llvm::GlobalVariable *rdx = createRegisterGlobal(module, "RDX");
+  llvm::Function *sink = llvm::Function::Create(
+      llvm::FunctionType::get(voidType, {i64Type, i64Type}, false),
+      llvm::GlobalValue::ExternalLinkage, "ordinary_shadow_sink", module);
+  llvm::Function *function = llvm::Function::Create(
+      llvm::FunctionType::get(voidType, {}, false),
+      llvm::GlobalValue::InternalLinkage, "win64_shadow_readback", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Value *rspEntry = loadRegister(builder, rsp, "RSP", "RSP.entry");
+  llvm::Value *addr8 = builder.CreateAdd(
+      rspEntry, llvm::ConstantInt::get(i64Type, 8), "addr8");
+  llvm::Value *addr16 = builder.CreateAdd(
+      rspEntry, llvm::ConstantInt::get(i64Type, 16), "addr16");
+  builder.CreateStore(loadRegister(builder, rcx, "RCX", "saved.rcx"),
+                      builder.CreateIntToPtr(addr8, ptrType));
+  builder.CreateStore(loadRegister(builder, rdx, "RDX", "saved.rdx"),
+                      builder.CreateIntToPtr(addr16, ptrType));
+  llvm::Value *loadedRcx = builder.CreateLoad(
+      i64Type, builder.CreateIntToPtr(addr8, ptrType), "read.rcx");
+  llvm::Value *loadedRdx = builder.CreateLoad(
+      i64Type, builder.CreateIntToPtr(addr16, ptrType), "read.rdx");
+  builder.CreateCall(sink, {loadedRcx, loadedRdx});
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeVarArgRewriteSummary summary =
+      notdec::bin2llvm::runNativeVarArgRewrite(module);
+  return expect(summary.FunctionsDetected == 0,
+                "ordinary Win64 shadow readback was detected as vararg") &&
+         expect(summary.FunctionsRewritten == 0,
+                "ordinary Win64 shadow readback was rewritten") &&
+         expect(!notdec::bin2llvm::isNativeVarArgFunction(*function),
+                "ordinary Win64 shadow readback got vararg metadata") &&
+         expect(countVaStartCalls(*function) == 0,
+                "ordinary Win64 shadow readback inserted va_start") &&
+         expect(hasLoadFromRegister(*function, rsp),
+                "ordinary Win64 shadow readback unexpectedly changed") &&
+         verifyOk(module,
+                  "module failed verifier after Win64 shadow readback test");
+}
+
+// 负例：普通 4 参函数保存 R9 到 [RSP+32] 并把 &[RSP+32] 传给非 v*printf。
+bool testWin64OrdinaryArg4AddressIsNotVarArg() {
+  llvm::LLVMContext context;
+  llvm::Module module("win64-vararg-negative-arg4", context);
+  module.setDataLayout("e-p:64:64");
+  attachWin64TestAbi(module);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  auto *voidType = llvm::Type::getVoidTy(context);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *r9 = createRegisterGlobal(module, "R9");
+  llvm::Function *sink = llvm::Function::Create(
+      llvm::FunctionType::get(voidType, {i64Type}, false),
+      llvm::GlobalValue::ExternalLinkage, "ordinary_arg4_sink", module);
+  llvm::Function *function = llvm::Function::Create(
+      llvm::FunctionType::get(voidType, {}, false),
+      llvm::GlobalValue::InternalLinkage, "win64_arg4_address", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Value *rspEntry = loadRegister(builder, rsp, "RSP", "RSP.entry");
+  llvm::Value *arg4Addr = builder.CreateAdd(
+      rspEntry, llvm::ConstantInt::get(i64Type, 32), "arg4.addr");
+  builder.CreateStore(loadRegister(builder, r9, "R9", "saved.r9"),
+                      builder.CreateIntToPtr(arg4Addr, ptrType));
+  builder.CreateCall(sink, {arg4Addr});
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeVarArgRewriteSummary summary =
+      notdec::bin2llvm::runNativeVarArgRewrite(module);
+  return expect(summary.FunctionsDetected == 0,
+                "ordinary Win64 arg4 address was detected as vararg") &&
+         expect(summary.FunctionsRewritten == 0,
+                "ordinary Win64 arg4 address was rewritten") &&
+         expect(!notdec::bin2llvm::isNativeVarArgFunction(*function),
+                "ordinary Win64 arg4 address got vararg metadata") &&
+         expect(countVaStartCalls(*function) == 0,
+                "ordinary Win64 arg4 address inserted va_start") &&
+         expect(hasLoadFromRegister(*function, rsp),
+                "ordinary Win64 arg4 address test unexpectedly changed") &&
+         verifyOk(module,
+                  "module failed verifier after Win64 arg4 address test");
+}
+
 } // namespace
 
 int main() {
@@ -4891,5 +5348,10 @@ int main() {
   ok &= testInternalVarArgCallsiteNarrowsIntegerAndZeroAlFloatSlots();
   ok &= testInternalVarArgCallsiteKeepsFloatSlotWhenAlNonZero();
   ok &= testInterfacePruningDropsUnusedInternalVarArgTail();
+  ok &= testWin64O2RegisterVaStartIsRewritten();
+  ok &= testWin64OdStackVaStartIsRewritten();
+  ok &= testWin64FprintfVaStartIsRewritten();
+  ok &= testWin64OrdinaryShadowReadbackIsNotVarArg();
+  ok &= testWin64OrdinaryArg4AddressIsNotVarArg();
   return ok ? 0 : 1;
 }

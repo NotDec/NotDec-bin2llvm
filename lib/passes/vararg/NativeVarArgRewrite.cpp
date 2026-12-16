@@ -1523,6 +1523,697 @@ void applyPlan(FunctionPlan &plan, NativeVarArgRewriteSummary &summary) {
   summary.RewrittenFunctions.push_back(function.getName().str());
 }
 
+// Win64 变参序言：MSVC UCRT 的 printf/fprintf 包装会把参数寄存器
+// RCX/RDX/R8/R9 保存到 caller 分配的 32B shadow space（入口 RSP+8..+32），
+// 然后把入口 RSP+8*(k+1) 作为 va_start 地址交给 __stdio_common_vfprintf 等
+// 消费者（Od 先落局部栈槽，O2 直接进寄存器/调用）。“k” 是固定 GP 参数个数。
+constexpr std::array<llvm::StringRef, 4> Win64GpArgOrder = {
+    "RCX", "RDX", "R8", "R9"};
+
+struct Win64SaveStore {
+  int Index = -1;
+  uint64_t Offset = 0;
+  llvm::StoreInst *Store = nullptr;
+  llvm::Instruction *Source = nullptr;
+};
+
+struct Win64VaStartCandidate {
+  llvm::Instruction *Value = nullptr;
+  uint64_t Offset = 0;
+};
+
+struct Win64FunctionPlan {
+  llvm::Function *Function = nullptr;
+  uint64_t FixedGp = 0;
+  uint64_t FirstVarArgOffset = 0;
+  NativeVarArgInfo Info;
+  std::vector<Win64SaveStore> VarArgSaves;
+  std::vector<Win64VaStartCandidate> Candidates;
+  std::map<uint64_t, std::vector<llvm::Instruction *>> FixedSlotAccesses;
+};
+
+uint64_t win64AccessByteSize(llvm::Type *type) {
+  if (type == nullptr) {
+    return 0;
+  }
+  if (auto *integer = llvm::dyn_cast<llvm::IntegerType>(type)) {
+    return (integer->getBitWidth() + 7) / 8;
+  }
+  if (type->isPointerTy()) {
+    return 8;
+  }
+  return 0;
+}
+
+std::optional<int64_t> win64EntryStackOffset(
+    const NativeStackAddressAnalysis &stackAddresses, llvm::Value *value) {
+  if (value == nullptr) {
+    return std::nullopt;
+  }
+  std::optional<NativeStackAddress> address;
+  if (value->getType()->isPointerTy()) {
+    address = stackAddresses.addressForPointer(value);
+  } else if (value->getType()->isIntegerTy(64)) {
+    address = stackAddresses.addressForIntegerValue(value);
+  } else {
+    return std::nullopt;
+  }
+  if (!address ||
+      address->Kind != NativeStackAddressKind::EntryStackPointer) {
+    return std::nullopt;
+  }
+  return address->Offset;
+}
+
+struct Win64RegisterRead {
+  llvm::StringRef Name;
+  unsigned Width = 0;
+};
+
+std::optional<Win64RegisterRead> win64RegisterRead(llvm::Value *value) {
+  value = stripValueCasts(value);
+  if (auto *load = llvm::dyn_cast<llvm::LoadInst>(value)) {
+    auto *global = llvm::dyn_cast<llvm::GlobalVariable>(
+        load->getPointerOperand()->stripPointerCasts());
+    auto *integer = llvm::dyn_cast<llvm::IntegerType>(load->getType());
+    if (global != nullptr && global->hasMetadata("notdec.register") &&
+        integer != nullptr) {
+      return Win64RegisterRead{global->getName(), integer->getBitWidth()};
+    }
+  }
+  if (auto *call = llvm::dyn_cast<llvm::CallBase>(value)) {
+    std::optional<NativeRegisterPartialReadInfo> partial =
+        parseNativeRegisterPartialRead(*call);
+    if (partial && partial->Global != nullptr) {
+      return Win64RegisterRead{partial->Global->getName(),
+                               partial->ReadWidth};
+    }
+  }
+  return std::nullopt;
+}
+
+// va_start 地址的“值用途”：写入局部栈槽、非 RSP 寄存器，或作为实参传给
+// 真实调用。只喂给 inttoptr+load/store 的地址计算不算候选。
+bool win64ValueEscapesAsVaStart(llvm::Value *value,
+                                llvm::GlobalVariable *rspGlobal,
+                                std::set<llvm::Value *> &seen) {
+  if (value == nullptr || !seen.insert(value).second) {
+    return false;
+  }
+  for (llvm::User *user : value->users()) {
+    if (auto *cast = llvm::dyn_cast<llvm::CastInst>(user)) {
+      if (win64ValueEscapesAsVaStart(cast, rspGlobal, seen)) {
+        return true;
+      }
+      continue;
+    }
+    if (auto *freeze = llvm::dyn_cast<llvm::FreezeInst>(user)) {
+      if (win64ValueEscapesAsVaStart(freeze, rspGlobal, seen)) {
+        return true;
+      }
+      continue;
+    }
+    if (auto *store = llvm::dyn_cast<llvm::StoreInst>(user)) {
+      if (store->getValueOperand() != value) {
+        continue;
+      }
+      auto *global = llvm::dyn_cast<llvm::GlobalVariable>(
+          store->getPointerOperand()->stripPointerCasts());
+      if (global != nullptr && global == rspGlobal) {
+        continue;
+      }
+      return true;
+    }
+    if (llvm::isa<llvm::LoadInst>(user)) {
+      continue;
+    }
+    if (auto *call = llvm::dyn_cast<llvm::CallBase>(user)) {
+      if (isNativeHelperCall(*call)) {
+        continue;
+      }
+      return true;
+    }
+  }
+  return false;
+}
+
+bool win64HasRemainingAddressUse(
+    llvm::Value *root,
+    const std::set<llvm::StoreInst *> &deletedStores) {
+  std::set<llvm::Value *> seen;
+  std::vector<llvm::Value *> worklist{root};
+  while (!worklist.empty()) {
+    llvm::Value *current = worklist.back();
+    worklist.pop_back();
+    if (current == nullptr || !seen.insert(current).second) {
+      continue;
+    }
+    for (llvm::User *user : current->users()) {
+      if (auto *load = llvm::dyn_cast<llvm::LoadInst>(user)) {
+        if (load->getPointerOperand() == current) {
+          return true;
+        }
+        continue;
+      }
+      if (auto *store = llvm::dyn_cast<llvm::StoreInst>(user)) {
+        if (store->getPointerOperand() != current) {
+          continue;
+        }
+        if (deletedStores.count(store) == 0) {
+          return true;
+        }
+        continue;
+      }
+      if (auto *cast = llvm::dyn_cast<llvm::CastInst>(user)) {
+        worklist.push_back(cast);
+        continue;
+      }
+      if (auto *freeze = llvm::dyn_cast<llvm::FreezeInst>(user)) {
+        worklist.push_back(freeze);
+        continue;
+      }
+      if (auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(user)) {
+        worklist.push_back(gep);
+        continue;
+      }
+    }
+  }
+  return false;
+}
+
+bool isKnownWin64VaListConsumerName(llvm::StringRef name) {
+  for (llvm::StringRef needle : {"vprintf", "vfprintf", "vsprintf",
+                                 "vsnprintf", "__stdio_common_v"}) {
+    if (name.contains(needle)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool hasDirectWin64VaListConsumerCall(llvm::Function &function) {
+  for (llvm::Instruction &instruction : llvm::instructions(function)) {
+    auto *call = llvm::dyn_cast<llvm::CallBase>(&instruction);
+    if (call == nullptr) {
+      continue;
+    }
+    const llvm::Function *callee = call->getCalledFunction();
+    if (callee == nullptr || callee->isIntrinsic()) {
+      continue;
+    }
+    llvm::StringRef name = callee->getName();
+    if (name.starts_with("notdec.") || name.starts_with("llvm.")) {
+      continue;
+    }
+    if (isKnownWin64VaListConsumerName(name)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool win64FixedSlotAddressEscapes(
+    llvm::Value *value, uint64_t slot,
+    const NativeStackAddressAnalysis &stackAddresses,
+    std::set<llvm::Value *> &seen) {
+  if (value == nullptr || !seen.insert(value).second) {
+    return false;
+  }
+  for (llvm::User *user : value->users()) {
+    if (auto *load = llvm::dyn_cast<llvm::LoadInst>(user)) {
+      if (load->getPointerOperand() != value) {
+        return true;
+      }
+      std::optional<int64_t> offset =
+          win64EntryStackOffset(stackAddresses, load->getPointerOperand());
+      uint64_t size = win64AccessByteSize(load->getType());
+      if (!offset || *offset < 8 ||
+          static_cast<uint64_t>(*offset) != slot || size == 0 || size > 8) {
+        return true;
+      }
+      continue;
+    }
+    if (auto *store = llvm::dyn_cast<llvm::StoreInst>(user)) {
+      if (store->getPointerOperand() != value) {
+        return true;
+      }
+      std::optional<int64_t> offset =
+          win64EntryStackOffset(stackAddresses, store->getPointerOperand());
+      uint64_t size = win64AccessByteSize(store->getValueOperand()->getType());
+      if (!offset || *offset < 8 ||
+          static_cast<uint64_t>(*offset) != slot || size == 0 || size > 8) {
+        return true;
+      }
+      continue;
+    }
+    if (auto *cast = llvm::dyn_cast<llvm::CastInst>(user)) {
+      if (win64FixedSlotAddressEscapes(cast, slot, stackAddresses, seen)) {
+        return true;
+      }
+      continue;
+    }
+    if (auto *freeze = llvm::dyn_cast<llvm::FreezeInst>(user)) {
+      if (win64FixedSlotAddressEscapes(freeze, slot, stackAddresses, seen)) {
+        return true;
+      }
+      continue;
+    }
+    if (auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(user)) {
+      if ((binary->getOpcode() == llvm::Instruction::Add ||
+           binary->getOpcode() == llvm::Instruction::Sub) &&
+          (llvm::isa<llvm::ConstantInt>(binary->getOperand(0)) ||
+           llvm::isa<llvm::ConstantInt>(binary->getOperand(1)))) {
+        continue;
+      }
+      return true;
+    }
+    return true;
+  }
+  return false;
+}
+
+std::optional<Win64FunctionPlan>
+analyzeWin64Function(llvm::Function &function) {
+  llvm::Module *module = function.getParent();
+  if (module == nullptr || function.isDeclaration() || function.empty()) {
+    return std::nullopt;
+  }
+  llvm::GlobalVariable *rsp = findNativeStackPointerGlobal(*module, "RSP");
+  if (rsp == nullptr) {
+    return std::nullopt;
+  }
+  NativeStackAddressAnalysis stackAddresses(function, rsp, "RSP");
+
+  Win64FunctionPlan plan;
+  plan.Function = &function;
+
+  // 1) 收集入口块（首个真实 call 之前）的参数寄存器保存。
+  std::map<uint64_t, Win64SaveStore> savesByOffset;
+  std::set<uint64_t> invalidSaveOffsets;
+  llvm::BasicBlock &entry = function.getEntryBlock();
+  for (llvm::Instruction &instruction : entry) {
+    if (auto *call = llvm::dyn_cast<llvm::CallBase>(&instruction)) {
+      const llvm::Function *callee = call->getCalledFunction();
+      bool helper =
+          callee != nullptr &&
+          (callee->isIntrinsic() || callee->getName().starts_with("llvm.") ||
+           callee->getName().starts_with("notdec.") ||
+           callee->getName().starts_with("notdec_native_"));
+      if (!helper) {
+        break;
+      }
+    }
+    auto *store = llvm::dyn_cast<llvm::StoreInst>(&instruction);
+    if (store == nullptr) {
+      continue;
+    }
+    std::optional<int64_t> offset =
+        win64EntryStackOffset(stackAddresses, store->getPointerOperand());
+    if (!offset || *offset < 8 || *offset > 32 ||
+        (*offset - 8) % 8 != 0) {
+      continue;
+    }
+    uint64_t slot = static_cast<uint64_t>(*offset);
+    uint64_t index = (slot - 8) / 8;
+    std::optional<Win64RegisterRead> read =
+        win64RegisterRead(store->getValueOperand());
+    bool matches =
+        store->getValueOperand()->getType()->isIntegerTy(64) && read &&
+        read->Width == 64 && read->Name == Win64GpArgOrder[index];
+    if (!matches || savesByOffset.count(slot) != 0) {
+      invalidSaveOffsets.insert(slot);
+      continue;
+    }
+    Win64SaveStore save;
+    save.Index = static_cast<int>(index);
+    save.Offset = slot;
+    save.Store = store;
+    save.Source = llvm::dyn_cast<llvm::Instruction>(store->getValueOperand());
+    savesByOffset.emplace(slot, save);
+  }
+
+  // 2) 收集 va_start 地址计算候选（同一 firstVarArgOffset 的等价指令允许并存）。
+  std::vector<Win64VaStartCandidate> rawCandidates;
+  std::set<llvm::Instruction *> rawCandidateSet;
+  for (llvm::Instruction &instruction : llvm::instructions(function)) {
+    if (llvm::isa<llvm::PHINode>(&instruction) ||
+        instruction.use_empty()) {
+      continue;
+    }
+    llvm::Type *type = instruction.getType();
+    if (!type->isIntegerTy(64) && !type->isPointerTy()) {
+      continue;
+    }
+    std::optional<int64_t> offset =
+        win64EntryStackOffset(stackAddresses, &instruction);
+    if (!offset || *offset < 8 || *offset > 32 ||
+        (*offset - 8) % 8 != 0) {
+      continue;
+    }
+    std::set<llvm::Value *> seen;
+    if (!win64ValueEscapesAsVaStart(&instruction, rsp, seen)) {
+      continue;
+    }
+    rawCandidates.push_back(
+        Win64VaStartCandidate{&instruction, static_cast<uint64_t>(*offset)});
+    rawCandidateSet.insert(&instruction);
+  }
+
+  // 纯 cast 链上的内层地址值由外层候选统一替换，避免同一计算插两次 va_start。
+  std::vector<Win64VaStartCandidate> candidates;
+  for (const Win64VaStartCandidate &candidate : rawCandidates) {
+    bool passthroughOnly = true;
+    bool sawUser = false;
+    for (llvm::User *user : candidate.Value->users()) {
+      auto *userInstruction = llvm::dyn_cast<llvm::Instruction>(user);
+      bool passthrough =
+          userInstruction != nullptr && rawCandidateSet.count(userInstruction) != 0 &&
+          (llvm::isa<llvm::CastInst>(userInstruction) ||
+           llvm::isa<llvm::FreezeInst>(userInstruction));
+      if (!passthrough) {
+        passthroughOnly = false;
+        break;
+      }
+      sawUser = true;
+    }
+    if (passthroughOnly && sawUser) {
+      continue;
+    }
+    candidates.push_back(candidate);
+  }
+  if (candidates.empty()) {
+    return std::nullopt;
+  }
+
+  // 1) 必须是唯一的 firstVarArgOffset。
+  std::set<uint64_t> candidateOffsets;
+  for (const Win64VaStartCandidate &candidate : candidates) {
+    candidateOffsets.insert(candidate.Offset);
+  }
+  if (candidateOffsets.size() != 1) {
+    return std::nullopt;
+  }
+  const uint64_t firstVarArgOffset = *candidateOffsets.begin();
+  const uint64_t fixedGp = firstVarArgOffset / 8 - 1;
+  plan.FirstVarArgOffset = firstVarArgOffset;
+  plan.FixedGp = fixedGp;
+  plan.Candidates = std::move(candidates);
+
+  // 2) 入口块连续保存完整的变参后缀 R_k..R_3。
+  std::string saved;
+  for (uint64_t index = fixedGp; index < Win64GpArgOrder.size(); ++index) {
+    uint64_t slot = 8 * (index + 1);
+    auto found = savesByOffset.find(slot);
+    if (found == savesByOffset.end() ||
+        invalidSaveOffsets.count(slot) != 0) {
+      return std::nullopt;
+    }
+    plan.VarArgSaves.push_back(found->second);
+    if (!saved.empty()) {
+      saved += ",";
+    }
+    saved += Win64GpArgOrder[index].str();
+  }
+  plan.Info.FixedGp = fixedGp;
+  plan.Info.FixedFp = 0;
+  plan.Info.SaveAreaOffset = 0;
+  plan.Info.VaListOffset = 0;
+  plan.Info.SavedRegisters = saved;
+
+  // 3) 变参后缀槽内不能存在直接 load（否则更像普通参数 home 读回）。
+  for (llvm::Instruction &instruction : llvm::instructions(function)) {
+    auto *load = llvm::dyn_cast<llvm::LoadInst>(&instruction);
+    if (load == nullptr) {
+      continue;
+    }
+    std::optional<int64_t> offset =
+        win64EntryStackOffset(stackAddresses, load->getPointerOperand());
+    if (!offset || *offset < 0) {
+      continue;
+    }
+    uint64_t size = win64AccessByteSize(load->getType());
+    if (size == 0) {
+      size = 1;
+    }
+    uint64_t low = static_cast<uint64_t>(*offset);
+    uint64_t high = low + size;
+    if (high > firstVarArgOffset && low < 40) {
+      return std::nullopt;
+    }
+  }
+
+  // 4) k==3 只保存了 R9，必须看到已知 va_list 消费者调用，避免把普通
+  //    4 参函数取 &arg4 误判成变参。
+  if (fixedGp == 3 && !hasDirectWin64VaListConsumerCall(function)) {
+    return std::nullopt;
+  }
+
+  // 候选 V 在删掉变参后缀保存后不应再承担其它内存地址用途。
+  std::set<llvm::StoreInst *> deletedStores;
+  for (const Win64SaveStore &save : plan.VarArgSaves) {
+    deletedStores.insert(save.Store);
+  }
+  for (const Win64VaStartCandidate &candidate : plan.Candidates) {
+    if (win64HasRemainingAddressUse(candidate.Value, deletedStores)) {
+      return std::nullopt;
+    }
+  }
+
+  // 5) 固定参数 0..k-1 的 shadow 槽：只有直接 load/store 才本地化。
+  std::map<uint64_t, std::vector<llvm::Instruction *>> slotAccesses;
+  std::set<uint64_t> escapedSlots;
+  auto fixedSlotForOffset = [&](int64_t offset) -> std::optional<uint64_t> {
+    if (offset < 8 || static_cast<uint64_t>(offset) >= firstVarArgOffset) {
+      return std::nullopt;
+    }
+    uint64_t value = static_cast<uint64_t>(offset);
+    if ((value - 8) % 8 != 0) {
+      return std::nullopt;
+    }
+    return value;
+  };
+  for (llvm::Instruction &instruction : llvm::instructions(function)) {
+    if (auto *load = llvm::dyn_cast<llvm::LoadInst>(&instruction)) {
+      std::optional<int64_t> offset =
+          win64EntryStackOffset(stackAddresses, load->getPointerOperand());
+      if (!offset) {
+        continue;
+      }
+      std::optional<uint64_t> slot = fixedSlotForOffset(*offset);
+      if (!slot) {
+        continue;
+      }
+      uint64_t size = win64AccessByteSize(load->getType());
+      if (static_cast<uint64_t>(*offset) != *slot || size == 0 ||
+          size > 8) {
+        escapedSlots.insert(*slot);
+        continue;
+      }
+      slotAccesses[*slot].push_back(&instruction);
+      continue;
+    }
+    if (auto *store = llvm::dyn_cast<llvm::StoreInst>(&instruction)) {
+      std::optional<int64_t> offset =
+          win64EntryStackOffset(stackAddresses, store->getPointerOperand());
+      if (!offset) {
+        continue;
+      }
+      std::optional<uint64_t> slot = fixedSlotForOffset(*offset);
+      if (!slot) {
+        continue;
+      }
+      uint64_t size = win64AccessByteSize(store->getValueOperand()->getType());
+      if (static_cast<uint64_t>(*offset) != *slot || size == 0 ||
+          size > 8) {
+        escapedSlots.insert(*slot);
+        continue;
+      }
+      slotAccesses[*slot].push_back(&instruction);
+    }
+  }
+  for (llvm::Instruction &instruction : llvm::instructions(function)) {
+    llvm::Type *type = instruction.getType();
+    if (!type->isIntegerTy(64) && !type->isPointerTy()) {
+      continue;
+    }
+    std::optional<int64_t> offset =
+        win64EntryStackOffset(stackAddresses, &instruction);
+    if (!offset) {
+      continue;
+    }
+    std::optional<uint64_t> slot = fixedSlotForOffset(*offset);
+    if (!slot) {
+      continue;
+    }
+    std::set<llvm::Value *> seen;
+    if (win64FixedSlotAddressEscapes(&instruction, *slot, stackAddresses,
+                                     seen)) {
+      escapedSlots.insert(*slot);
+    }
+  }
+  for (auto &[slot, accesses] : slotAccesses) {
+    if (escapedSlots.count(slot) != 0 || accesses.empty()) {
+      continue;
+    }
+    plan.FixedSlotAccesses.emplace(slot, std::move(accesses));
+  }
+  return plan;
+}
+
+llvm::Function *getOrCreateNativeFrameKeepFunction(llvm::Module &module) {
+  constexpr llvm::StringLiteral keepName = "notdec.register.native_frame.keep";
+  llvm::LLVMContext &context = module.getContext();
+  auto *pointerType = llvm::PointerType::get(context, 0);
+  auto *keepType = llvm::FunctionType::get(llvm::Type::getVoidTy(context),
+                                           {pointerType}, false);
+  llvm::Function *keep = module.getFunction(keepName);
+  if (keep != nullptr) {
+    return keep->getFunctionType() == keepType ? keep : nullptr;
+  }
+  return llvm::Function::Create(keepType, llvm::GlobalValue::ExternalLinkage,
+                                keepName, module);
+}
+
+void applyWin64Plan(Win64FunctionPlan &plan,
+                    NativeVarArgRewriteSummary &summary) {
+  llvm::Function &function = *plan.Function;
+  llvm::Module *module = function.getParent();
+  llvm::LLVMContext &context = function.getContext();
+  llvm::Type *i8Type = llvm::Type::getInt8Ty(context);
+  llvm::Type *ptrType = llvm::PointerType::get(context, 0);
+  llvm::BasicBlock &entry = function.getEntryBlock();
+
+  // 1) 删除变参后缀的保存 store、死寄存器读和死地址链。
+  for (const Win64SaveStore &save : plan.VarArgSaves) {
+    if (save.Store == nullptr || save.Store->getParent() == nullptr) {
+      continue;
+    }
+    llvm::Value *pointer = save.Store->getPointerOperand();
+    save.Store->eraseFromParent();
+    ++summary.RegisterSavesRemoved;
+    if (save.Source != nullptr) {
+      eraseIfDead(save.Source);
+    }
+    eraseDeadValueChain(pointer);
+  }
+
+  // 2) 固定参数的 shadow 槽本地化到 notdec_stack.shadow.<off>。
+  for (auto &[offset, accesses] : plan.FixedSlotAccesses) {
+    std::string name = "notdec_stack.shadow." + std::to_string(offset);
+    llvm::AllocaInst *shadow = nullptr;
+    for (llvm::BasicBlock &block : function) {
+      for (llvm::Instruction &instruction : block) {
+        auto *alloca = llvm::dyn_cast<llvm::AllocaInst>(&instruction);
+        if (alloca != nullptr && alloca->hasName() &&
+            alloca->getName() == name) {
+          shadow = alloca;
+          break;
+        }
+      }
+      if (shadow != nullptr) {
+        break;
+      }
+    }
+    if (shadow == nullptr) {
+      llvm::IRBuilder<> entryBuilder(&entry, entry.begin());
+      shadow = entryBuilder.CreateAlloca(llvm::ArrayType::get(i8Type, 8),
+                                         nullptr, name);
+      shadow->setAlignment(llvm::Align(8));
+      if (llvm::Function *keep =
+              getOrCreateNativeFrameKeepFunction(*module)) {
+        llvm::IRBuilder<> keepBuilder(shadow->getParent(),
+                                      std::next(shadow->getIterator()));
+        keepBuilder.CreateCall(keep, {shadow});
+      }
+    }
+    for (llvm::Instruction *access : accesses) {
+      if (access == nullptr || access->getParent() == nullptr) {
+        continue;
+      }
+      llvm::Value *oldPointer = nullptr;
+      if (auto *load = llvm::dyn_cast<llvm::LoadInst>(access)) {
+        oldPointer = load->getPointerOperand();
+        load->setOperand(0, shadow);
+      } else if (auto *store = llvm::dyn_cast<llvm::StoreInst>(access)) {
+        oldPointer = store->getPointerOperand();
+        store->setOperand(1, shadow);
+      }
+      if (oldPointer != nullptr) {
+        eraseDeadValueChain(oldPointer);
+      }
+    }
+  }
+
+  // 3) va_list alloca 与 llvm.va_start：每个地址计算点一个（同一 va_list）。
+  llvm::IRBuilder<> allocaBuilder(&entry, entry.begin());
+  llvm::AllocaInst *vaList = allocaBuilder.CreateAlloca(
+      ptrType, nullptr, "notdec.va_list");
+  vaList->setAlignment(llvm::Align(8));
+  llvm::Function *vaStart = llvm::Intrinsic::getOrInsertDeclaration(
+      module, llvm::Intrinsic::vastart,
+      {llvm::PointerType::get(context, 0)});
+  for (const Win64VaStartCandidate &candidate : plan.Candidates) {
+    llvm::Instruction *value = candidate.Value;
+    if (value == nullptr || value->getParent() == nullptr) {
+      continue;
+    }
+    if (!value->getType()->isIntegerTy(64) && !value->getType()->isPointerTy()) {
+      continue;
+    }
+    llvm::IRBuilder<> builder(value);
+    builder.CreateCall(vaStart, {vaList});
+    ++summary.VaStartCallsInserted;
+    llvm::LoadInst *loaded =
+        builder.CreateLoad(ptrType, vaList, "notdec.va_list.val");
+    loaded->setAlignment(llvm::Align(8));
+    llvm::Value *replacement = loaded;
+    if (value->getType()->isIntegerTy()) {
+      replacement = builder.CreatePtrToInt(loaded, value->getType(),
+                                           "notdec.va_list.int");
+    }
+    value->replaceAllUsesWith(replacement);
+    eraseDeadValueChain(value);
+  }
+
+  // 4) metadata：签名推断只认这个标记。
+  {
+    std::vector<llvm::Metadata *> fields{
+        llvm::MDString::get(
+            context, "fixed_gp=" + std::to_string(plan.Info.FixedGp)),
+        llvm::MDString::get(
+            context, "fixed_fp=" + std::to_string(plan.Info.FixedFp)),
+        llvm::MDString::get(
+            context,
+            "save_area=" + std::to_string(plan.Info.SaveAreaOffset)),
+        llvm::MDString::get(
+            context, "va_list=" + std::to_string(plan.Info.VaListOffset)),
+        llvm::MDString::get(context, "saved=" + plan.Info.SavedRegisters),
+        llvm::MDString::get(context, "source=x86_64_win64_pattern"),
+    };
+    function.setMetadata(VarArgMetadataName, llvm::MDNode::get(context, fields));
+  }
+  ++summary.FunctionsRewritten;
+  summary.RewrittenFunctions.push_back(function.getName().str());
+}
+
+void attachWin64VarArgMetadata(llvm::Function &function,
+                               const NativeVarArgInfo &info) {
+  llvm::LLVMContext &context = function.getContext();
+  std::vector<llvm::Metadata *> fields{
+      llvm::MDString::get(context,
+                          "fixed_gp=" + std::to_string(info.FixedGp)),
+      llvm::MDString::get(context,
+                          "fixed_fp=" + std::to_string(info.FixedFp)),
+      llvm::MDString::get(
+          context, "save_area=" + std::to_string(info.SaveAreaOffset)),
+      llvm::MDString::get(context,
+                          "va_list=" + std::to_string(info.VaListOffset)),
+      llvm::MDString::get(context, "saved=" + info.SavedRegisters),
+      llvm::MDString::get(context, "source=x86_64_win64_pattern"),
+  };
+  function.setMetadata(VarArgMetadataName, llvm::MDNode::get(context, fields));
+}
+
 } // namespace
 
 bool isNativeVarArgFunction(const llvm::Function &function) {
@@ -1561,9 +2252,11 @@ runNativeVarArgRewrite(llvm::Module &module,
                        const NativeVarArgRewriteOptions &options) {
   NativeVarArgRewriteSummary summary;
   std::optional<NativeAbiSpec> abi = readNativeAbiMetadata(module);
-  if (!abi || !isX86_64SysVAbi(*abi)) {
+  if (!abi ||
+      (!isX86_64SysVAbi(*abi) && !isX86_64Win64Abi(*abi))) {
     return summary;
   }
+  const bool isWin64 = isX86_64Win64Abi(*abi);
   for (llvm::Function &function : module) {
     if (function.isDeclaration() ||
         function.getName().starts_with("notdec.") ||
@@ -1571,6 +2264,22 @@ runNativeVarArgRewrite(llvm::Module &module,
       continue;
     }
     ++summary.FunctionsSeen;
+    if (isWin64) {
+      std::optional<Win64FunctionPlan> plan = analyzeWin64Function(function);
+      if (!plan.has_value()) {
+        continue;
+      }
+      ++summary.FunctionsDetected;
+      summary.DetectedFunctions.push_back(function.getName().str());
+      if (!options.RewriteVarArgs) {
+        if (options.AttachMetadata) {
+          attachWin64VarArgMetadata(function, plan->Info);
+        }
+        continue;
+      }
+      applyWin64Plan(*plan, summary);
+      continue;
+    }
     std::optional<FunctionPlan> plan = analyzeFunction(function);
     if (!plan.has_value()) {
       continue;
@@ -3924,6 +4633,12 @@ uint64_t foldUnrolledOverflowVaArgChains(llvm::Function &function) {
 
 uint64_t foldManualVaArgSequences(llvm::Module &module) {
   uint64_t folded = 0;
+  // 24B va_list 菱形折叠只适用于 SysV；Win64 的 va_list 是 8B 指针。
+  // 手写单测可能不带模块 ABI metadata，缺失时保持旧行为。
+  if (std::optional<NativeAbiSpec> abi = readNativeAbiMetadata(module);
+      abi && !isX86_64SysVAbi(*abi)) {
+    return 0;
+  }
   for (llvm::Function &function : module) {
     if (function.isDeclaration()) {
       continue;

@@ -653,6 +653,9 @@ public:
       : Module(module), Options(options), Units(collectRegisterUnits(module)),
         Abi(collectAbiFacts(module, Units)),
         Facts(readRegisterSummaryFacts(module)) {
+    if (std::optional<NativeAbiSpec> abi = readNativeAbiMetadata(Module)) {
+      Win64Abi = isX86_64Win64Abi(*abi);
+    }
     Ignored = options.IgnoredRegisters;
     if (!Abi.StackPointer.empty()) {
       Ignored.insert(Abi.StackPointer);
@@ -2275,6 +2278,10 @@ private:
   // 里，appendInternalStackParams 只收集 callee 直接读的入口栈槽。
   uint64_t firstVarArgOverflowStackOffset(llvm::CallBase &call) {
     uint64_t end = Abi.StackShift;
+    // Win64 变参的第一个栈溢出槽在 32B shadow space 之后（入口 RSP+40）。
+    if (Win64Abi) {
+      end = std::max<uint64_t>(end, Abi.StackShift + 32);
+    }
     for (const NativeSignatureSlot &slot : outgoingStackSlots(call)) {
       const uint64_t slotEnd = slot.StackOffset + slot.StackSize;
       if (slotEnd > end) {
@@ -3415,6 +3422,10 @@ private:
               if (!varArgTailIndex(boundary->Global, isFloat, {})) {
                 continue;
               }
+              // Win64 变参浮点实参同步在 GP 槽传递，va_list 只读 GP home area。
+              if (isFloat && Win64Abi) {
+                continue;
+              }
               // 与 Phase 3 appendVarArgTails 对齐：非本地定义值只有调用者
               // 自己就是 vararg 或该寄存器是调用者固定形参时才转下去。此时
               // caller 的 EntryDemanded 还没算出来，先延迟；等 bit 0 真正
@@ -3480,6 +3491,10 @@ private:
               if (!varArgTailIndex(boundary->Global, isFloat, {}) ||
                   !isNativeLocalDefinitionValue(boundary->Value,
                                                boundary->Global)) {
+                continue;
+              }
+              // Win64 变参浮点实参同步在 GP 槽传递，跳过 Float 尾巴。
+              if (isFloat && Win64Abi) {
                 continue;
               }
               enqueue(boundary->Value, fullMaskFor(boundary->Value));
@@ -6801,6 +6816,7 @@ private:
 
   llvm::Module &Module;
   NativeRegisterDemandOptions Options;
+  bool Win64Abi = false;
   llvm::GlobalVariable *StackPointer = nullptr;
   NativeExternalPrototypeMap OwnedPrototypes;
   const NativeExternalPrototypeMap *Prototypes = nullptr;
