@@ -5474,6 +5474,306 @@ llvm::CallInst *findAArch64VaStartCall(llvm::Function &function) {
   return nullptr;
 }
 
+unsigned countFrameLoadsInRange(llvm::Function &function,
+                                llvm::AllocaInst *frame, uint64_t begin,
+                                uint64_t end) {
+  unsigned count = 0;
+  for (llvm::Instruction &inst : llvm::instructions(function)) {
+    auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst);
+    if (load == nullptr) {
+      continue;
+    }
+    uint64_t offset = 0;
+    if (framePointerOffsetForTest(load->getPointerOperand(), frame, offset) &&
+        offset >= begin && offset < end) {
+      ++count;
+    }
+  }
+  return count;
+}
+
+bool hasFrameAddressAt(llvm::Function &function, llvm::AllocaInst *frame,
+                       uint64_t target) {
+  for (llvm::Instruction &inst : llvm::instructions(function)) {
+    uint64_t offset = 0;
+    if (framePointerOffsetForTest(&inst, frame, offset) && offset == target) {
+      return true;
+    }
+  }
+  return false;
+}
+
+struct AArch64FoldedVarArgFixture {
+  llvm::Function *Function = nullptr;
+  llvm::AllocaInst *Frame = nullptr;
+  llvm::LoadInst *FoldedLoad = nullptr;
+  AArch64TestRegisters Regs;
+};
+
+// 构造 GCC -O1 open_safer / openat_safer 形态：入口只保存 x2 到 frame+72，
+// 条件块初始化 frame+8 的 32 字节 va_list 且 __gr_offs=0/__vr_offs=0，
+// 随后直接读取 frame+72（或经 load(__gr_top)-8 的未折叠地址链）取 i32。
+AArch64FoldedVarArgFixture buildAArch64FoldedVarArgFixture(
+    llvm::Module &module, llvm::StringRef functionName,
+    bool unfoldedViaGrTop, bool emitFoldedLoad, bool emitExtraStateLoad,
+    bool emitVaListEscapeCall) {
+  llvm::LLVMContext &context = module.getContext();
+  auto *i8Type = llvm::Type::getInt8Ty(context);
+  auto *i32Type = llvm::Type::getInt32Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  auto *voidType = llvm::Type::getVoidTy(context);
+  AArch64FoldedVarArgFixture fixture;
+  fixture.Regs = createAArch64TestRegisters(module);
+  llvm::Function *sink = nullptr;
+  if (emitVaListEscapeCall) {
+    sink = llvm::Function::Create(
+        llvm::FunctionType::get(voidType, {ptrType}, false),
+        llvm::GlobalValue::ExternalLinkage, "observe_va_list", module);
+  }
+  fixture.Function = llvm::Function::Create(
+      llvm::FunctionType::get(voidType, {}, true),
+      llvm::GlobalValue::InternalLinkage, functionName, module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", fixture.Function);
+  llvm::IRBuilder<> builder(entry);
+  fixture.Frame = builder.CreateAlloca(
+      llvm::ArrayType::get(i8Type, 80), nullptr, "notdec_stack.native");
+  fixture.Frame->setAlignment(llvm::Align(16));
+  llvm::Value *spEntry =
+      loadRegister(builder, fixture.Regs.Sp, "sp", "sp.entry");
+  llvm::Value *savedX2 =
+      loadRegister(builder, fixture.Regs.X[2], "x2", "saved.x2");
+  builder.CreateStore(savedX2,
+                      emitFramePointer(builder, fixture.Frame, 72));
+  llvm::BasicBlock *initBlock =
+      llvm::BasicBlock::Create(context, "va.init", fixture.Function);
+  builder.CreateBr(initBlock);
+  llvm::IRBuilder<> initBuilder(initBlock);
+  initBuilder.CreateStore(spEntry,
+                          emitFramePointer(initBuilder, fixture.Frame, 8));
+  initBuilder.CreateStore(spEntry,
+                          emitFramePointer(initBuilder, fixture.Frame, 16));
+  llvm::Value *vrTopInt = initBuilder.CreatePtrToInt(
+      emitFramePointer(initBuilder, fixture.Frame, 64), i64Type, "vr.top");
+  initBuilder.CreateStore(vrTopInt,
+                          emitFramePointer(initBuilder, fixture.Frame, 24));
+  initBuilder.CreateStore(llvm::ConstantInt::get(i32Type, 0),
+                          emitFramePointer(initBuilder, fixture.Frame, 32));
+  initBuilder.CreateStore(llvm::ConstantInt::get(i32Type, 0),
+                          emitFramePointer(initBuilder, fixture.Frame, 36));
+  if (emitFoldedLoad) {
+    if (unfoldedViaGrTop) {
+      llvm::Value *grTop = initBuilder.CreateLoad(
+          i64Type, emitFramePointer(initBuilder, fixture.Frame, 16),
+          "gr.top.load");
+      llvm::Value *minusEight = initBuilder.CreateSub(
+          grTop, llvm::ConstantInt::get(i64Type, 8), "gr.top.minus8");
+      llvm::Value *foldedAddress = initBuilder.CreateIntToPtr(
+          minusEight, ptrType, "gr.top.addr");
+      fixture.FoldedLoad = initBuilder.CreateLoad(
+          i32Type, foldedAddress, "folded.va.arg");
+    } else {
+      fixture.FoldedLoad = initBuilder.CreateLoad(
+          i32Type, emitFramePointer(initBuilder, fixture.Frame, 72),
+          "folded.va.arg");
+    }
+    initBuilder.CreateStore(
+        fixture.FoldedLoad,
+        emitFramePointer(initBuilder, fixture.Frame, 0));
+  }
+  if (emitExtraStateLoad) {
+    llvm::LoadInst *extra = initBuilder.CreateLoad(
+        i32Type, emitFramePointer(initBuilder, fixture.Frame, 32),
+        "extra.gr.offs");
+    initBuilder.CreateStore(
+        extra, emitFramePointer(initBuilder, fixture.Frame, 44));
+  }
+  if (sink != nullptr) {
+    initBuilder.CreateCall(
+        sink, {emitFramePointer(initBuilder, fixture.Frame, 8)});
+  }
+  initBuilder.CreateRetVoid();
+  return fixture;
+}
+
+bool checkAArch64FoldedSingleGpVaArgRewritten(bool unfoldedViaGrTop,
+                                               const char *caseName) {
+  llvm::LLVMContext context;
+  llvm::Module module(
+      unfoldedViaGrTop ? "aarch64-vararg-folded-single-gp-unfolded"
+                       : "aarch64-vararg-folded-single-gp",
+      context);
+  module.setDataLayout("e-p:64:64");
+  attachAArch64TestAbi(module);
+  AArch64FoldedVarArgFixture fixture = buildAArch64FoldedVarArgFixture(
+      module, "aarch64_folded_single_gp_va_arg", unfoldedViaGrTop,
+      /*emitFoldedLoad=*/true, /*emitExtraStateLoad=*/false,
+      /*emitVaListEscapeCall=*/false);
+  llvm::Function &function = *fixture.Function;
+  llvm::AllocaInst *frame = fixture.Frame;
+  AArch64TestRegisters &regs = fixture.Regs;
+
+  notdec::bin2llvm::NativeVarArgRewriteSummary summary =
+      notdec::bin2llvm::runNativeVarArgRewrite(module);
+  std::optional<notdec::bin2llvm::NativeVarArgInfo> info =
+      notdec::bin2llvm::nativeVarArgInfo(function);
+  llvm::CallInst *vaStart = findAArch64VaStartCall(function);
+  uint64_t vaStartOffset = 0;
+  bool vaStartAtVaList =
+      vaStart != nullptr && vaStart->arg_size() == 1 &&
+      framePointerOffsetForTest(vaStart->getArgOperand(0), frame,
+                                vaStartOffset) &&
+      vaStartOffset == 8;
+  llvm::VAArgInst *vaArg = nullptr;
+  unsigned vaArgCount = 0;
+  bool vaArgStoresFoldedResult = false;
+  for (llvm::Instruction &inst : llvm::instructions(function)) {
+    auto *candidate = llvm::dyn_cast<llvm::VAArgInst>(&inst);
+    if (candidate != nullptr) {
+      vaArg = candidate;
+      ++vaArgCount;
+    }
+    auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst);
+    if (store == nullptr) {
+      continue;
+    }
+    auto *storedVaArg =
+        llvm::dyn_cast<llvm::VAArgInst>(store->getValueOperand());
+    if (storedVaArg == nullptr) {
+      continue;
+    }
+    uint64_t storeOffset = 0;
+    if (framePointerOffsetForTest(store->getPointerOperand(), frame,
+                                  storeOffset) &&
+        storeOffset == 0 && storedVaArg->getType()->isIntegerTy(32)) {
+      vaArgStoresFoldedResult = true;
+    }
+  }
+  if (vaArg != nullptr) {
+    // Keep the single-va_arg contract explicit for the rewrites below.
+    vaArgStoresFoldedResult =
+        vaArgStoresFoldedResult && vaArgCount == 1;
+  }
+  uint64_t vaArgOffset = 0;
+  bool vaArgAtVaList =
+      vaArg != nullptr && vaArgCount == 1 &&
+      vaArg->getType()->isIntegerTy(32) &&
+      framePointerOffsetForTest(vaArg->getPointerOperand(), frame,
+                                vaArgOffset) &&
+      vaArgOffset == 8;
+  std::string messagePrefix = std::string(caseName) + ": ";
+  auto check = [&](bool condition, const char *suffix) {
+    std::string message = messagePrefix + suffix;
+    return expect(condition, message.c_str());
+  };
+  return check(summary.FunctionsDetected == 1,
+               "AArch64 folded single-GP va_arg were not detected") &&
+         check(summary.FunctionsRewritten == 1,
+               "AArch64 folded single-GP va_arg were not rewritten") &&
+         check(summary.RegisterSavesRemoved == 1,
+               "AArch64 folded single-GP save removal count wrong") &&
+         check(summary.VaListFieldStoresRemoved == 5,
+               "AArch64 folded single-GP field store removal count wrong") &&
+         check(summary.VaStartCallsInserted == 1 &&
+                   countVaStartCalls(function) == 1,
+               "AArch64 folded single-GP va_start count wrong") &&
+         check(info.has_value() && info->FixedGp == 2 &&
+                   info->FixedFp == 8 && info->SaveAreaOffset == 72 &&
+                   info->VaListOffset == 8,
+               "AArch64 folded single-GP recovered wrong info") &&
+         check(info.has_value() && info->SavedRegisters == "x2",
+               "AArch64 folded single-GP recovered wrong saved registers") &&
+         check(hasVarArgMetadataField(function,
+                                      "source=aarch64_aapcs64_pattern") &&
+                   hasVarArgMetadataField(function, "fixed_gp=2") &&
+                   hasVarArgMetadataField(function, "fixed_fp=8") &&
+                   hasVarArgMetadataField(function, "saved=x2"),
+               "AArch64 folded single-GP vararg metadata missing") &&
+         check(vaStartAtVaList && vaArgAtVaList && vaArgStoresFoldedResult,
+               "AArch64 folded single-GP did not become va_start + va_arg") &&
+         check(!hasLoadFromRegister(function, regs.X[2]) &&
+                   !hasLoadFromRegister(function, regs.Sp),
+               "AArch64 folded single-GP save register reads survived") &&
+         check(!frameStoreInRange(function, frame, 8, 40) &&
+                   !frameStoreInRange(function, frame, 72, 80),
+               "AArch64 folded single-GP stores survived") &&
+         check(countFrameLoadsInRange(function, frame, 72, 73) == 0 &&
+                   !hasFrameAddressAt(function, frame, 72),
+               "AArch64 folded single-GP save-area address chain survived") &&
+         check(!unfoldedViaGrTop ||
+                   (countFrameLoadsInRange(function, frame, 16, 17) == 0),
+               "AArch64 folded single-GP __gr_top load survived") &&
+         verifyOk(module,
+                  "module failed verifier after folded single-GP rewrite");
+}
+
+bool testAArch64FoldedSingleGpVaArgIsRewritten() {
+  return checkAArch64FoldedSingleGpVaArgRewritten(/*unfoldedViaGrTop=*/false,
+                                                  "direct-folded");
+}
+
+bool testAArch64FoldedSingleGpVaArgViaGrTopLoadIsRewritten() {
+  return checkAArch64FoldedSingleGpVaArgRewritten(/*unfoldedViaGrTop=*/true,
+                                                  "gr-top-minus8-folded");
+}
+
+bool checkAArch64FoldedSingleGpVaArgRejected(bool emitFoldedLoad,
+                                             bool emitExtraStateLoad,
+                                             bool emitVaListEscapeCall,
+                                             const char *caseName) {
+  llvm::LLVMContext context;
+  llvm::Module module("aarch64-vararg-folded-negative", context);
+  module.setDataLayout("e-p:64:64");
+  attachAArch64TestAbi(module);
+  AArch64FoldedVarArgFixture fixture = buildAArch64FoldedVarArgFixture(
+      module, "aarch64_folded_single_gp_negative", /*unfoldedViaGrTop=*/false,
+      emitFoldedLoad, emitExtraStateLoad, emitVaListEscapeCall);
+  llvm::Function &function = *fixture.Function;
+  llvm::AllocaInst *frame = fixture.Frame;
+  AArch64TestRegisters &regs = fixture.Regs;
+
+  notdec::bin2llvm::NativeVarArgRewriteSummary summary =
+      notdec::bin2llvm::runNativeVarArgRewrite(module);
+  bool hasVaArg = false;
+  for (llvm::Instruction &inst : llvm::instructions(function)) {
+    hasVaArg |= llvm::isa<llvm::VAArgInst>(&inst);
+  }
+  std::string messagePrefix = std::string(caseName) + ": ";
+  auto check = [&](bool condition, const char *suffix) {
+    std::string message = messagePrefix + suffix;
+    return expect(condition, message.c_str());
+  };
+  return check(summary.FunctionsDetected == 0,
+               "folded single-GP negative was detected as vararg") &&
+         check(summary.FunctionsRewritten == 0,
+               "folded single-GP negative was rewritten") &&
+         check(!notdec::bin2llvm::isNativeVarArgFunction(function),
+               "folded single-GP negative got vararg metadata") &&
+         check(countVaStartCalls(function) == 0 && !hasVaArg,
+               "folded single-GP negative inserted vararg instructions") &&
+         check(hasLoadFromRegister(function, regs.Sp) &&
+                   hasLoadFromRegister(function, regs.X[2]),
+               "folded single-GP negative unexpectedly changed reads") &&
+         check(frameStoreInRange(function, frame, 8, 40) &&
+                   frameStoreInRange(function, frame, 72, 80),
+               "folded single-GP negative removed stores") &&
+         verifyOk(module,
+                  "module failed verifier after folded single-GP negative");
+}
+
+bool testAArch64FoldedZeroOffsWithoutMatchingLoadIsSkipped() {
+  return checkAArch64FoldedSingleGpVaArgRejected(
+             /*emitFoldedLoad=*/false, /*emitExtraStateLoad=*/false,
+             /*emitVaListEscapeCall=*/false, "missing-load") &&
+         checkAArch64FoldedSingleGpVaArgRejected(
+             /*emitFoldedLoad=*/true, /*emitExtraStateLoad=*/true,
+             /*emitVaListEscapeCall=*/false, "extra-va-list-read") &&
+         checkAArch64FoldedSingleGpVaArgRejected(
+             /*emitFoldedLoad=*/true, /*emitExtraStateLoad=*/false,
+             /*emitVaListEscapeCall=*/true, "va-list-escape");
+}
+
 // AArch64 echo FUN_5558（version_etc）形态：fixed_gp=4, fixed_fp=0，
 // GP 保存 x4..x7 在 frame+224..255，VR 保存 q0..q7 在 frame+96..223，
 // va_list 在 frame+40，__stack/__gr_top 为入口 %sp（EntryStackPointer+0），
@@ -6073,5 +6373,8 @@ int main() {
   ok &= testAArch64VarArgRejectsGrOffsMismatch();
   ok &= testAArch64ShrunkStdargSaveAreaIsRewritten();
   ok &= testAArch64ShrunkSaveAreaRejectsNonContiguousRegs();
+  ok &= testAArch64FoldedSingleGpVaArgIsRewritten();
+  ok &= testAArch64FoldedSingleGpVaArgViaGrTopLoadIsRewritten();
+  ok &= testAArch64FoldedZeroOffsWithoutMatchingLoadIsSkipped();
   return ok ? 0 : 1;
 }

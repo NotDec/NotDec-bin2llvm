@@ -2300,6 +2300,10 @@ struct AArch64VaListWindow {
   uint64_t VaListOffset = 0;
   std::array<llvm::StoreInst *, 5> Fields{};
   std::vector<llvm::StoreInst *> OrderedFieldStores;
+  llvm::Instruction *Anchor = nullptr;
+  // GCC -O1 单 GP va_arg 折叠形态：va_list 初始化后直接读取保存区槽位的
+  // 标量整数 load，重写时替换成 llvm.va_arg。
+  llvm::LoadInst *FoldedSingleGpVaArgLoad = nullptr;
 };
 
 struct AArch64FunctionPlan {
@@ -2452,6 +2456,7 @@ std::optional<std::vector<AArch64VaListWindow>> parseAArch64VaListBlock(
       }
     }
     if (complete) {
+      current.Anchor = current.OrderedFieldStores.back();
       windows.push_back(std::move(current));
       current = AArch64VaListWindow{};
       current.Block = &block;
@@ -2672,9 +2677,6 @@ analyzeAArch64Function(llvm::Function &function) {
     // 入口保存集合与 __gr_top/__vr_top 的精确匹配推导。
     uint64_t savedGpCount = static_cast<uint64_t>(-grOffs / 8);
     uint64_t savedFpCount = static_cast<uint64_t>(-vrOffs / 16);
-    if (savedGpCount == 0 && savedFpCount == 0) {
-      return std::nullopt;
-    }
     if (!savedGpCountValue.has_value()) {
       savedGpCountValue = savedGpCount;
       savedFpCountValue = savedFpCount;
@@ -2683,8 +2685,18 @@ analyzeAArch64Function(llvm::Function &function) {
       return std::nullopt;
     }
   }
-  const uint64_t savedGpCount = *savedGpCountValue;
-  const uint64_t savedFpCount = *savedFpCountValue;
+  if (!savedGpCountValue.has_value()) {
+    return std::nullopt;
+  }
+  // GCC -O1 对只消费单个整型变参的条件块会把 va_start(-offs) +
+  // va_arg(+offs) 折成 __gr_offs == 0 && __vr_offs == 0；此时实际保存区
+  // 只包含 1 个 GP 寄存器，固定参数下标仍由入口保存集合与 __gr_top 精确匹配。
+  const bool foldedSingleGpVaArgMode =
+      *savedGpCountValue == 0 && *savedFpCountValue == 0;
+  const uint64_t savedGpCount =
+      foldedSingleGpVaArgMode ? 1 : *savedGpCountValue;
+  const uint64_t savedFpCount =
+      foldedSingleGpVaArgMode ? 0 : *savedFpCountValue;
 
   std::optional<AArch64EntrySaves> entrySaves =
       collectAArch64EntrySaves(function, frame, frameSize);
@@ -2833,26 +2845,448 @@ analyzeAArch64Function(llvm::Function &function) {
     }
   }
 
+  const llvm::DataLayout &layout = module->getDataLayout();
+  auto resolvedFrameOffset =
+      [&](llvm::Value *value) -> std::optional<uint64_t> {
+    if (value == nullptr) {
+      return std::nullopt;
+    }
+    if (value->getType()->isPointerTy()) {
+      std::optional<std::pair<llvm::AllocaInst *, uint64_t>> slot =
+          frameSlot(value);
+      if (slot && slot->first == frame && slot->second < frameSize) {
+        return slot->second;
+      }
+      std::optional<NativeStackAddress> address =
+          stackAddresses.addressForPointer(value);
+      if (address && address->Kind == NativeStackAddressKind::NativeFrame &&
+          address->Base == frame && address->Offset >= 0 &&
+          static_cast<uint64_t>(address->Offset) < frameSize) {
+        return static_cast<uint64_t>(address->Offset);
+      }
+      return std::nullopt;
+    }
+    if (llvm::isa<llvm::IntegerType>(value->getType())) {
+      std::optional<NativeStackAddress> address =
+          stackAddresses.addressForIntegerValue(value);
+      if (address && address->Kind == NativeStackAddressKind::NativeFrame &&
+          address->Base == frame && address->Offset >= 0 &&
+          static_cast<uint64_t>(address->Offset) < frameSize) {
+        return static_cast<uint64_t>(address->Offset);
+      }
+    }
+    return std::nullopt;
+  };
+  auto matchFoldedGrTopMinus8Pointer =
+      [&](llvm::Value *pointer, uint64_t vaListOffset,
+          llvm::LoadInst *&grTopLoadOut) -> bool {
+    grTopLoadOut = nullptr;
+    if (pointer == nullptr) {
+      return false;
+    }
+    pointer = pointer->stripPointerCasts();
+    auto isGrTopLoad = [&](llvm::Value *value) -> llvm::LoadInst * {
+      auto *load = llvm::dyn_cast_or_null<llvm::LoadInst>(value);
+      if (load == nullptr || load->isVolatile() || load->isAtomic() ||
+          !load->getType()->isIntegerTy(64)) {
+        return nullptr;
+      }
+      std::optional<uint64_t> offset =
+          resolvedFrameOffset(load->getPointerOperand());
+      if (!offset || *offset != vaListOffset + 8) {
+        return nullptr;
+      }
+      return load;
+    };
+    auto matchMinusEightValue = [&](llvm::Value *value) -> llvm::LoadInst * {
+      auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(value);
+      if (binary == nullptr || !binary->getType()->isIntegerTy(64)) {
+        return nullptr;
+      }
+      llvm::Value *base = nullptr;
+      if (binary->getOpcode() == llvm::Instruction::Sub) {
+        auto *constant =
+            llvm::dyn_cast<llvm::ConstantInt>(binary->getOperand(1));
+        if (constant == nullptr || constant->getSExtValue() != 8) {
+          return nullptr;
+        }
+        base = binary->getOperand(0);
+      } else if (binary->getOpcode() == llvm::Instruction::Add) {
+        auto *lhs = llvm::dyn_cast<llvm::ConstantInt>(binary->getOperand(0));
+        auto *rhs = llvm::dyn_cast<llvm::ConstantInt>(binary->getOperand(1));
+        if (rhs != nullptr && rhs->getSExtValue() == -8) {
+          base = binary->getOperand(0);
+        } else if (lhs != nullptr && lhs->getSExtValue() == -8) {
+          base = binary->getOperand(1);
+        } else {
+          return nullptr;
+        }
+      } else {
+        return nullptr;
+      }
+      llvm::LoadInst *load = isGrTopLoad(base);
+      if (load == nullptr || !load->hasOneUse() ||
+          load->user_back() != binary || !binary->hasOneUse()) {
+        return nullptr;
+      }
+      return load;
+    };
+    if (auto *intToPtr = llvm::dyn_cast<llvm::IntToPtrInst>(pointer)) {
+      if (!intToPtr->hasOneUse()) {
+        return false;
+      }
+      llvm::LoadInst *load = matchMinusEightValue(intToPtr->getOperand(0));
+      if (load == nullptr) {
+        return false;
+      }
+      grTopLoadOut = load;
+      return true;
+    }
+    if (auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(pointer)) {
+      llvm::APInt byteOffset(
+          layout.getIndexSizeInBits(gep->getPointerAddressSpace()), 0);
+      if (!gep->accumulateConstantOffset(layout, byteOffset) ||
+          byteOffset.getSExtValue() != -8) {
+        return false;
+      }
+      llvm::Value *base = gep->getPointerOperand()->stripPointerCasts();
+      auto *intToPtr = llvm::dyn_cast<llvm::IntToPtrInst>(base);
+      if (intToPtr == nullptr) {
+        return false;
+      }
+      llvm::LoadInst *load = isGrTopLoad(intToPtr->getOperand(0));
+      if (load == nullptr || !load->hasOneUse() ||
+          load->user_back() != intToPtr || !intToPtr->hasOneUse() ||
+          !gep->hasOneUse()) {
+        return false;
+      }
+      grTopLoadOut = load;
+      return true;
+    }
+    return false;
+  };
+  auto isFoldedGrTopMinus8PointerForAnyWindow =
+      [&](llvm::Value *pointer) -> bool {
+    if (pointer == nullptr) {
+      return false;
+    }
+    pointer = pointer->stripPointerCasts();
+    llvm::Value *integer = nullptr;
+    if (auto *intToPtr = llvm::dyn_cast<llvm::IntToPtrInst>(pointer)) {
+      integer = intToPtr->getOperand(0);
+    } else if (auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(pointer)) {
+      llvm::APInt byteOffset(
+          layout.getIndexSizeInBits(gep->getPointerAddressSpace()), 0);
+      if (!gep->accumulateConstantOffset(layout, byteOffset) ||
+          byteOffset.getSExtValue() != -8) {
+        return false;
+      }
+      llvm::Value *base = gep->getPointerOperand()->stripPointerCasts();
+      auto *intToPtr = llvm::dyn_cast<llvm::IntToPtrInst>(base);
+      if (intToPtr == nullptr) {
+        return false;
+      }
+      integer = intToPtr->getOperand(0);
+    } else {
+      return false;
+    }
+    auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(integer);
+    if (binary == nullptr || !binary->getType()->isIntegerTy(64)) {
+      return false;
+    }
+    llvm::Value *base = nullptr;
+    if (binary->getOpcode() == llvm::Instruction::Sub) {
+      auto *constant =
+          llvm::dyn_cast<llvm::ConstantInt>(binary->getOperand(1));
+      if (constant == nullptr || constant->getSExtValue() != 8) {
+        return false;
+      }
+      base = binary->getOperand(0);
+    } else if (binary->getOpcode() == llvm::Instruction::Add) {
+      auto *lhs = llvm::dyn_cast<llvm::ConstantInt>(binary->getOperand(0));
+      auto *rhs = llvm::dyn_cast<llvm::ConstantInt>(binary->getOperand(1));
+      if (rhs != nullptr && rhs->getSExtValue() == -8) {
+        base = binary->getOperand(0);
+      } else if (lhs != nullptr && lhs->getSExtValue() == -8) {
+        base = binary->getOperand(1);
+      } else {
+        return false;
+      }
+    } else {
+      return false;
+    }
+    auto *load = llvm::dyn_cast<llvm::LoadInst>(base);
+    if (load == nullptr || load->isVolatile() || load->isAtomic() ||
+        !load->getType()->isIntegerTy(64)) {
+      return false;
+    }
+    std::optional<uint64_t> offset =
+        resolvedFrameOffset(load->getPointerOperand());
+    if (!offset) {
+      return false;
+    }
+    for (const AArch64VaListWindow &window : plan.VaListWindows) {
+      if (*offset == window.VaListOffset + 8) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  std::set<llvm::LoadInst *> foldedSingleGpVaArgLoads;
+  if (foldedSingleGpVaArgMode) {
+    if (!hasGpSaveArea || gpTop - gpStart != 8) {
+      return std::nullopt;
+    }
+    std::set<llvm::LoadInst *> allowedGrTopLoads;
+    std::set<llvm::LoadInst *> claimedFoldedLoads;
+    for (AArch64VaListWindow &window : plan.VaListWindows) {
+      if (window.Block == nullptr || window.Anchor == nullptr ||
+          window.Anchor->getParent() != window.Block) {
+        return std::nullopt;
+      }
+      llvm::LoadInst *matchedLoad = nullptr;
+      llvm::LoadInst *matchedGrTopLoad = nullptr;
+      auto it = window.Anchor->getIterator();
+      for (++it; it != window.Block->end(); ++it) {
+        auto *load = llvm::dyn_cast<llvm::LoadInst>(&*it);
+        if (load == nullptr || load->isVolatile() || load->isAtomic()) {
+          continue;
+        }
+        auto *integerType = llvm::dyn_cast<llvm::IntegerType>(load->getType());
+        if (integerType == nullptr) {
+          continue;
+        }
+        unsigned width = integerType->getBitWidth();
+        if (width != 8 && width != 16 && width != 32 && width != 64) {
+          continue;
+        }
+        uint64_t accessSize = aarch64AccessByteSize(load->getType(), layout);
+        if (accessSize == 0 || gpStart + accessSize > gpTop) {
+          continue;
+        }
+        bool addressMatches = false;
+        llvm::LoadInst *grTopLoad = nullptr;
+        std::optional<std::pair<llvm::AllocaInst *, uint64_t>> slot =
+            frameSlot(load->getPointerOperand());
+        if (slot && slot->first == frame && slot->second == gpStart) {
+          addressMatches = true;
+        } else {
+          std::optional<NativeStackAddress> address =
+              stackAddresses.addressForPointer(load->getPointerOperand());
+          if (address &&
+              address->Kind == NativeStackAddressKind::NativeFrame &&
+              address->Base == frame &&
+              address->Offset == static_cast<int64_t>(gpStart)) {
+            addressMatches = true;
+          } else if (matchFoldedGrTopMinus8Pointer(
+                         load->getPointerOperand(), window.VaListOffset,
+                         grTopLoad)) {
+            addressMatches = true;
+          }
+        }
+        if (!addressMatches) {
+          continue;
+        }
+        if (matchedLoad != nullptr) {
+          return std::nullopt;
+        }
+        matchedLoad = load;
+        matchedGrTopLoad = grTopLoad;
+      }
+      if (matchedLoad == nullptr ||
+          !claimedFoldedLoads.insert(matchedLoad).second) {
+        return std::nullopt;
+      }
+      window.FoldedSingleGpVaArgLoad = matchedLoad;
+      foldedSingleGpVaArgLoads.insert(matchedLoad);
+      if (matchedGrTopLoad != nullptr) {
+        allowedGrTopLoads.insert(matchedGrTopLoad);
+      }
+    }
+
+    std::set<llvm::StoreInst *> allowedFieldStores;
+    for (const AArch64VaListWindow &window : plan.VaListWindows) {
+      for (llvm::StoreInst *field : window.OrderedFieldStores) {
+        if (field != nullptr) {
+          allowedFieldStores.insert(field);
+        }
+      }
+    }
+    auto overlapsVaListRegion = [&](uint64_t offset, uint64_t size) {
+      for (const AArch64VaListWindow &window : plan.VaListWindows) {
+        uint64_t start = window.VaListOffset;
+        uint64_t end = start + AArch64VaListSize;
+        if (offset < end && start < offset + size) {
+          return true;
+        }
+      }
+      return false;
+    };
+    auto isInVaListRegion = [&](uint64_t offset) {
+      for (const AArch64VaListWindow &window : plan.VaListWindows) {
+        uint64_t start = window.VaListOffset;
+        uint64_t end = start + AArch64VaListSize;
+        if (offset >= start && offset < end) {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    for (llvm::Instruction &instruction : llvm::instructions(function)) {
+      if (auto *load = llvm::dyn_cast<llvm::LoadInst>(&instruction)) {
+        std::optional<uint64_t> offset =
+            resolvedFrameOffset(load->getPointerOperand());
+        if (!offset) {
+          continue;
+        }
+        uint64_t size = aarch64AccessByteSize(load->getType(), layout);
+        if (overlapsVaListRegion(*offset, size) &&
+            allowedGrTopLoads.count(load) == 0) {
+          return std::nullopt;
+        }
+      } else if (auto *store =
+                     llvm::dyn_cast<llvm::StoreInst>(&instruction)) {
+        std::optional<uint64_t> offset =
+            resolvedFrameOffset(store->getPointerOperand());
+        if (!offset) {
+          continue;
+        }
+        uint64_t size = aarch64AccessByteSize(
+            store->getValueOperand()->getType(), layout);
+        if (overlapsVaListRegion(*offset, size)) {
+          if (allowedFieldStores.count(store) == 0) {
+            return std::nullopt;
+          }
+        } else {
+          std::optional<uint64_t> valueOffset =
+              resolvedFrameOffset(store->getValueOperand());
+          if (valueOffset && isInVaListRegion(*valueOffset)) {
+            return std::nullopt;
+          }
+        }
+      } else if (auto *vaArg = llvm::dyn_cast<llvm::VAArgInst>(&instruction)) {
+        std::optional<uint64_t> offset =
+            resolvedFrameOffset(vaArg->getPointerOperand());
+        if (offset && isInVaListRegion(*offset)) {
+          return std::nullopt;
+        }
+      } else if (auto *call = llvm::dyn_cast<llvm::CallBase>(&instruction)) {
+        for (llvm::Value *argument : call->args()) {
+          std::optional<uint64_t> offset = resolvedFrameOffset(argument);
+          if (offset && isInVaListRegion(*offset)) {
+            return std::nullopt;
+          }
+        }
+      } else if (auto *ret = llvm::dyn_cast<llvm::ReturnInst>(&instruction)) {
+        if (llvm::Value *value = ret->getReturnValue()) {
+          std::optional<uint64_t> offset = resolvedFrameOffset(value);
+          if (offset && isInVaListRegion(*offset)) {
+            return std::nullopt;
+          }
+        }
+      }
+    }
+
+    // 除匹配的单 GP fold load 及其 __gr_top 地址计算外，va_list 区域不允许
+    // 任何其他读取、写入或地址逃逸（例如后续 va_arg / 传给 vprintf）。
+    std::set<llvm::Value *> taintedAddresses;
+    std::vector<llvm::Value *> taintWorklist;
+    for (llvm::Instruction &instruction : llvm::instructions(function)) {
+      if (&instruction == frame) {
+        continue;
+      }
+      std::optional<uint64_t> offset = resolvedFrameOffset(&instruction);
+      if (offset && isInVaListRegion(*offset) &&
+          taintedAddresses.insert(&instruction).second) {
+        taintWorklist.push_back(&instruction);
+      }
+    }
+    while (!taintWorklist.empty()) {
+      llvm::Value *value = taintWorklist.back();
+      taintWorklist.pop_back();
+      for (llvm::User *user : value->users()) {
+        auto *instruction = llvm::dyn_cast<llvm::Instruction>(user);
+        if (instruction == nullptr) {
+          return std::nullopt;
+        }
+        if (auto *store = llvm::dyn_cast<llvm::StoreInst>(instruction)) {
+          if (value == store->getPointerOperand()) {
+            if (allowedFieldStores.count(store) == 0) {
+              return std::nullopt;
+            }
+            continue;
+          }
+          if (allowedFieldStores.count(store) != 0 &&
+              resolvedFrameOffset(store->getPointerOperand()).has_value()) {
+            continue;
+          }
+          return std::nullopt;
+        }
+        if (auto *load = llvm::dyn_cast<llvm::LoadInst>(instruction)) {
+          if (value == load->getPointerOperand() &&
+              allowedGrTopLoads.count(load) != 0) {
+            continue;
+          }
+          return std::nullopt;
+        }
+        if (llvm::isa<llvm::GetElementPtrInst>(instruction) ||
+            llvm::isa<llvm::CastInst>(instruction) ||
+            llvm::isa<llvm::BinaryOperator>(instruction) ||
+            llvm::isa<llvm::PHINode>(instruction) ||
+            llvm::isa<llvm::SelectInst>(instruction) ||
+            llvm::isa<llvm::FreezeInst>(instruction)) {
+          if (taintedAddresses.insert(instruction).second) {
+            taintWorklist.push_back(instruction);
+          }
+          continue;
+        }
+        return std::nullopt;
+      }
+    }
+  }
+
   // Soundness 护栏：保存区偏移上的直接静态 load 可能是手写读保存区，
   // 保守跳过整个函数；va_list 自身访问不在保存区内（上面已检查不重叠）。
-  const llvm::DataLayout &layout = module->getDataLayout();
+  // GCC -O1 单 GP 折叠形态只放行前面已登记的 FoldedSingleGpVaArgLoad。
   for (llvm::Instruction &inst : llvm::instructions(function)) {
     auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst);
     if (load == nullptr) {
       continue;
     }
+    std::optional<uint64_t> loadStart;
     std::optional<std::pair<llvm::AllocaInst *, uint64_t>> slot =
         frameSlot(load->getPointerOperand());
-    if (!slot || slot->first != frame || slot->second >= frameSize) {
+    if (slot && slot->first == frame && slot->second < frameSize) {
+      loadStart = slot->second;
+    } else {
+      std::optional<NativeStackAddress> address =
+          stackAddresses.addressForPointer(load->getPointerOperand());
+      if (address && address->Kind == NativeStackAddressKind::NativeFrame &&
+          address->Base == frame && address->Offset >= 0 &&
+          static_cast<uint64_t>(address->Offset) < frameSize) {
+        loadStart = static_cast<uint64_t>(address->Offset);
+      }
+    }
+    if (foldedSingleGpVaArgMode &&
+        foldedSingleGpVaArgLoads.count(load) == 0 &&
+        isFoldedGrTopMinus8PointerForAnyWindow(load->getPointerOperand())) {
+      return std::nullopt;
+    }
+    if (!loadStart.has_value()) {
       continue;
     }
-    uint64_t loadStart = slot->second;
     uint64_t loadEnd =
-        loadStart + aarch64AccessByteSize(load->getType(), layout);
+        *loadStart + aarch64AccessByteSize(load->getType(), layout);
     bool overlaps =
-        (hasGpSaveArea && loadStart < gpTop && gpStart < loadEnd) ||
-        (hasFloatSaveArea && loadStart < vrTop && vrStart < loadEnd);
+        (hasGpSaveArea && *loadStart < gpTop && gpStart < loadEnd) ||
+        (hasFloatSaveArea && *loadStart < vrTop && vrStart < loadEnd);
     if (overlaps) {
+      if (foldedSingleGpVaArgMode &&
+          foldedSingleGpVaArgLoads.count(load) != 0) {
+        continue;
+      }
       return std::nullopt;
     }
   }
@@ -2942,6 +3376,19 @@ void applyAArch64Plan(AArch64FunctionPlan &plan,
     llvm::IRBuilder<> builder(window.OrderedFieldStores.front());
     builder.CreateCall(vaStart, {vaListPointer});
     ++summary.VaStartCallsInserted;
+
+    if (window.FoldedSingleGpVaArgLoad != nullptr &&
+        window.FoldedSingleGpVaArgLoad->getParent() != nullptr) {
+      llvm::LoadInst *foldedLoad = window.FoldedSingleGpVaArgLoad;
+      llvm::Value *foldedAddress = foldedLoad->getPointerOperand();
+      llvm::IRBuilder<> argBuilder(foldedLoad);
+      llvm::Value *vaArg =
+          argBuilder.CreateVAArg(vaListPointer, foldedLoad->getType());
+      foldedLoad->replaceAllUsesWith(vaArg);
+      foldedLoad->eraseFromParent();
+      window.FoldedSingleGpVaArgLoad = nullptr;
+      eraseDeadValueChain(foldedAddress);
+    }
 
     std::set<llvm::Value *> seenDeadValues;
     std::vector<std::pair<llvm::BasicBlock *, llvm::Value *>> deadValues;
