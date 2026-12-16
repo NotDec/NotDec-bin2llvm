@@ -1,6 +1,7 @@
 #include "notdec-bin2llvm/abi/NativeAbi.h"
 #include "notdec-bin2llvm/discovery/NativeAnalysis.h"
 #include "notdec-bin2llvm/intrinsics/NativeRegisterPartialRead.h"
+#include "notdec-bin2llvm/intrinsics/NativeRegisterPartialWrite.h"
 #include "notdec-bin2llvm/link/NativeAddressResolver.h"
 #include "notdec-bin2llvm/link/NativeLinkedImage.h"
 #include "notdec-bin2llvm/passes/register/NativeLocalRegisterSSA.h"
@@ -505,6 +506,328 @@ bool testWin64VarArgShadowGuard(const std::string &winCspecPath) {
   return true;
 }
 
+llvm::Function *createTestWin64ChkstkHelper(
+    llvm::Module &module, llvm::GlobalVariable *rsp,
+    llvm::GlobalVariable *rax, llvm::GlobalVariable *r10,
+    llvm::GlobalVariable *r11, llvm::GlobalVariable *gsOffset,
+    llvm::GlobalVariable *cf, llvm::GlobalVariable *of,
+    llvm::GlobalVariable *sf, llvm::GlobalVariable *zf,
+    llvm::GlobalVariable *pf, llvm::GlobalVariable *rcx,
+    bool writeRcx) {
+  llvm::LLVMContext &context = module.getContext();
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::Type *i8 = llvm::Type::getInt8Ty(context);
+  llvm::Type *ptrTy = llvm::PointerType::get(context, 0);
+  llvm::Function *helper = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false),
+      llvm::GlobalValue::InternalLinkage, "__chkstk_helper", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", helper);
+  llvm::BasicBlock *probeLoop =
+      llvm::BasicBlock::Create(context, "probe.loop", helper);
+  llvm::BasicBlock *exit =
+      llvm::BasicBlock::Create(context, "exit", helper);
+
+  llvm::IRBuilder<> builder(entry);
+  llvm::Value *rspValue = builder.CreateLoad(i64, rsp, "rsp");
+  llvm::Value *rspInner = builder.CreateAdd(
+      rspValue, llvm::ConstantInt::get(i64, -16), "rsp.inner");
+  builder.CreateStore(rspInner, rsp);
+  builder.CreateStore(llvm::ConstantInt::get(i8, 0), cf);
+  builder.CreateStore(llvm::ConstantInt::get(i8, 0), of);
+
+  llvm::Value *r10Value = builder.CreateLoad(i64, r10, "r10");
+  llvm::Value *r11Value = builder.CreateLoad(i64, r11, "r11");
+  llvm::Value *slot0Ptr = builder.CreateIntToPtr(rspValue, ptrTy, "slot0.ptr");
+  builder.CreateStore(r10Value, slot0Ptr);
+  llvm::Value *slot1Addr = builder.CreateAdd(
+      rspValue, llvm::ConstantInt::get(i64, 8), "slot1.addr");
+  llvm::Value *slot1Ptr = builder.CreateIntToPtr(slot1Addr, ptrTy, "slot1.ptr");
+  builder.CreateStore(r11Value, slot1Ptr);
+  builder.CreateStore(llvm::ConstantInt::get(i64, 0), r11);
+  builder.CreateStore(llvm::ConstantInt::get(i8, 0), sf);
+  builder.CreateStore(llvm::ConstantInt::get(i8, 1), zf);
+  builder.CreateStore(llvm::ConstantInt::get(i8, 1), pf);
+  if (writeRcx) {
+    builder.CreateStore(llvm::ConstantInt::get(i64, 0), rcx);
+  }
+
+  llvm::Value *raxValue = builder.CreateLoad(i64, rax, "rax");
+  llvm::Value *gsValue = builder.CreateLoad(i64, gsOffset, "gs.offset");
+  llvm::Value *stackLimitAddr = builder.CreateAdd(
+      gsValue, llvm::ConstantInt::get(i64, 16), "stack.limit.addr");
+  llvm::Value *stackLimitPtr =
+      builder.CreateIntToPtr(stackLimitAddr, ptrTy, "stack.limit.ptr");
+  llvm::Value *stackLimit =
+      builder.CreateLoad(i64, stackLimitPtr, "stack.limit");
+  llvm::Value *probeTarget =
+      builder.CreateSub(stackLimit, raxValue, "probe.target");
+  builder.CreateBr(probeLoop);
+
+  builder.SetInsertPoint(probeLoop);
+  llvm::Value *probeValue = builder.CreateLoad(i64, r11, "probe.value");
+  llvm::Value *probeNext = builder.CreateAdd(
+      probeValue, llvm::ConstantInt::get(i64, -4096), "probe.next");
+  builder.CreateStore(probeNext, r11);
+  llvm::Value *probePtr =
+      builder.CreateIntToPtr(probeNext, ptrTy, "probe.ptr");
+  builder.CreateStore(llvm::ConstantInt::get(i8, 0), probePtr);
+  llvm::Value *probeKeepGoing =
+      builder.CreateICmpUGT(probeNext, probeTarget, "probe.cmp");
+  builder.CreateCondBr(probeKeepGoing, probeLoop, exit);
+
+  builder.SetInsertPoint(exit);
+  llvm::Value *exitRsp = builder.CreateLoad(i64, rsp, "rsp.exit");
+  llvm::Value *restoredRsp = builder.CreateAdd(
+      exitRsp, llvm::ConstantInt::get(i64, 16), "rsp.restore");
+  builder.CreateStore(restoredRsp, rsp);
+  builder.CreateStore(llvm::ConstantInt::get(i8, 0), cf);
+  builder.CreateStore(llvm::ConstantInt::get(i8, 0), of);
+  builder.CreateStore(llvm::ConstantInt::get(i8, 0), sf);
+  builder.CreateStore(llvm::ConstantInt::get(i8, 1), zf);
+  builder.CreateStore(llvm::ConstantInt::get(i8, 1), pf);
+  builder.CreateRetVoid();
+  return helper;
+}
+
+llvm::AllocaInst *findUnderlyingTestAlloca(llvm::Value *value) {
+  while (value != nullptr) {
+    if (auto *alloca = llvm::dyn_cast<llvm::AllocaInst>(value)) {
+      return alloca;
+    }
+    if (auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(value)) {
+      value = gep->getPointerOperand();
+      continue;
+    }
+    if (auto *cast = llvm::dyn_cast<llvm::CastInst>(value)) {
+      value = cast->getOperand(0);
+      continue;
+    }
+    break;
+  }
+  return nullptr;
+}
+
+bool hasLoadFromRegister(llvm::Function &function,
+                         llvm::GlobalVariable *registerGlobal) {
+  for (llvm::Instruction &instruction : llvm::instructions(function)) {
+    auto *load = llvm::dyn_cast<llvm::LoadInst>(&instruction);
+    if (load != nullptr &&
+        load->getPointerOperand()->stripPointerCasts() == registerGlobal) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool hasCallToFunction(llvm::Function &function,
+                       llvm::Function *callee) {
+  for (llvm::Instruction &instruction : llvm::instructions(function)) {
+    auto *call = llvm::dyn_cast<llvm::CallInst>(&instruction);
+    if (call != nullptr && call->getCalledFunction() == callee) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool testWin64ChkstkProbeFold(const std::string &winCspecPath) {
+  std::string error;
+  std::optional<NativeAbiSpec> abi =
+      parseGhidraCspecDefaultAbi(winCspecPath, error);
+  if (!check(abi.has_value() && isX86_64Win64Abi(*abi),
+             "Win64 chkstk test parses Win64 ABI")) {
+    return false;
+  }
+  llvm::LLVMContext context;
+  llvm::Module module("win64-chkstk-probe", context);
+  module.setDataLayout("e-p:64:64");
+  attachNativeAbiMetadata(module, *abi);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::Type *i32 = llvm::Type::getInt32Ty(context);
+  llvm::Type *ptrTy = llvm::PointerType::get(context, 0);
+  llvm::Type *voidTy = llvm::Type::getVoidTy(context);
+  llvm::GlobalVariable *rsp = createTestRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *rax = createTestRegisterGlobal(module, "RAX");
+  llvm::GlobalVariable *r10 = createTestRegisterGlobal(module, "R10");
+  llvm::GlobalVariable *r11 = createTestRegisterGlobal(module, "R11");
+  llvm::GlobalVariable *rcx = createTestRegisterGlobal(module, "RCX");
+  llvm::GlobalVariable *gsOffset =
+      createTestRegisterGlobal(module, "GS_OFFSET");
+  llvm::GlobalVariable *cf = createTestRegisterGlobal(module, "CF");
+  llvm::GlobalVariable *of = createTestRegisterGlobal(module, "OF");
+  llvm::GlobalVariable *sf = createTestRegisterGlobal(module, "SF");
+  llvm::GlobalVariable *zf = createTestRegisterGlobal(module, "ZF");
+  llvm::GlobalVariable *pf = createTestRegisterGlobal(module, "PF");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64, false, llvm::GlobalValue::InternalLinkage,
+      llvm::ConstantInt::get(i64, 0), "chkstk.sink");
+  llvm::Function *helper = createTestWin64ChkstkHelper(
+      module, rsp, rax, r10, r11, gsOffset, cf, of, sf, zf, pf, rcx,
+      /*writeRcx=*/false);
+
+  llvm::Function *function = llvm::Function::Create(
+      llvm::FunctionType::get(voidTy, {}, false),
+      llvm::GlobalValue::InternalLinkage, "large_frame_fn", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  builder.CreateStore(llvm::ConstantInt::get(i64, 16528), rax);
+  llvm::CallInst *helperCall = builder.CreateCall(helper);
+  llvm::Value *rspValue = builder.CreateLoad(i64, rsp, "rsp");
+  llvm::Value *raxValue = builder.CreateLoad(i64, rax, "rax");
+  llvm::Value *newRsp =
+      builder.CreateSub(rspValue, raxValue, "rsp.alloc");
+  builder.CreateStore(newRsp, rsp);
+  llvm::Value *rspAfter = builder.CreateLoad(i64, rsp, "rsp.after");
+  llvm::Value *payloadAddr = builder.CreateAdd(
+      rspAfter, llvm::ConstantInt::get(i64, 16512), "payload.addr");
+  llvm::Value *payloadPtr =
+      builder.CreateIntToPtr(payloadAddr, ptrTy, "payload.ptr");
+  llvm::StoreInst *payloadStore = builder.CreateStore(
+      llvm::ConstantInt::get(i64, 123456), payloadPtr);
+  llvm::LoadInst *payloadLoad = builder.CreateLoad(i64, payloadPtr, "payload");
+  builder.CreateStore(payloadLoad, sink);
+  builder.CreateRetVoid();
+
+  llvm::Function *partialWrite = getOrInsertNativeRegisterPartialWrite(
+      module, ptrTy, i32, 64, 32);
+  llvm::Function *function32 = llvm::Function::Create(
+      llvm::FunctionType::get(voidTy, {}, false),
+      llvm::GlobalValue::InternalLinkage, "large_frame_fn_32bit", module);
+  llvm::BasicBlock *entry32 =
+      llvm::BasicBlock::Create(context, "entry", function32);
+  llvm::IRBuilder<> builder32(entry32);
+  builder32.CreateCall(partialWrite,
+                       {rax, llvm::ConstantInt::get(i32, 16384),
+                        llvm::ConstantInt::get(i64, 0)});
+  builder32.CreateCall(partialWrite,
+                       {rax, llvm::ConstantInt::get(i32, 0),
+                        llvm::ConstantInt::get(i64, 32)});
+  builder32.CreateCall(helper);
+  llvm::Value *rspValue32 = builder32.CreateLoad(i64, rsp, "rsp");
+  llvm::Value *raxValue32 = builder32.CreateLoad(i64, rax, "rax");
+  llvm::Value *newRsp32 =
+      builder32.CreateSub(rspValue32, raxValue32, "rsp.alloc");
+  builder32.CreateStore(newRsp32, rsp);
+  llvm::Value *rspAfter32 =
+      builder32.CreateLoad(i64, rsp, "rsp.after");
+  llvm::Value *payloadAddr32 = builder32.CreateAdd(
+      rspAfter32, llvm::ConstantInt::get(i64, 16368), "payload.addr");
+  llvm::Value *payloadPtr32 =
+      builder32.CreateIntToPtr(payloadAddr32, ptrTy, "payload.ptr");
+  llvm::LoadInst *payload32 =
+      builder32.CreateLoad(i64, payloadPtr32, "payload");
+  builder32.CreateStore(payload32, sink);
+  builder32.CreateRetVoid();
+
+  notdec::bin2llvm::runNativeStackFrameRewrite(module);
+
+  check(module.getFunction("__chkstk_helper") == nullptr,
+        "Win64 chkstk folds calls and removes dead internal helper");
+  check(helperCall->getParent() == nullptr,
+        "Win64 chkstk call @__chkstk_helper is erased");
+  check(!hasLoadFromRegister(*function, rax),
+        "Win64 chkstk replaces post-call RAX load with constant");
+  check(!hasLoadFromRegister(*function32, rax),
+        "Win64 chkstk replaces 32-bit partial_write RAX load");
+  llvm::AllocaInst *nativeFrame =
+      findAllocaByName(*function, "notdec_stack.native");
+  llvm::AllocaInst *nativeFrame32 =
+      findAllocaByName(*function32, "notdec_stack.native");
+  check(nativeFrame != nullptr,
+        "Win64 chkstk folding creates notdec_stack.native frame");
+  check(nativeFrame32 != nullptr,
+        "Win64 chkstk 32-bit fold creates notdec_stack.native frame");
+  llvm::AllocaInst *payloadAlloca = findUnderlyingTestAlloca(
+      payloadStore->getParent() != nullptr
+          ? payloadStore->getPointerOperand()
+          : nullptr);
+  check(payloadStore->getParent() != nullptr && payloadAlloca != nullptr &&
+            payloadAlloca->hasName() &&
+            payloadAlloca->getName().starts_with("notdec_stack.native"),
+        "Win64 chkstk [rsp+16512] access lands in native frame alloca");
+  llvm::AllocaInst *payloadAlloca32 = findUnderlyingTestAlloca(
+      payload32->getParent() != nullptr ? payload32->getPointerOperand()
+                                        : nullptr);
+  check(payload32->getParent() != nullptr && payloadAlloca32 != nullptr &&
+            payloadAlloca32->hasName() &&
+            payloadAlloca32->getName().starts_with("notdec_stack.native"),
+        "Win64 chkstk 32-bit [rsp+16368] access lands in native frame alloca");
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "Win64 chkstk folded module verifies");
+  return true;
+}
+
+bool testWin64ChkstkProbeGuard(const std::string &winCspecPath) {
+  std::string error;
+  std::optional<NativeAbiSpec> abi =
+      parseGhidraCspecDefaultAbi(winCspecPath, error);
+  if (!check(abi.has_value() && isX86_64Win64Abi(*abi),
+             "Win64 chkstk guard test parses Win64 ABI")) {
+    return false;
+  }
+  llvm::LLVMContext context;
+  llvm::Module module("win64-chkstk-guard", context);
+  module.setDataLayout("e-p:64:64");
+  attachNativeAbiMetadata(module, *abi);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::Type *ptrTy = llvm::PointerType::get(context, 0);
+  llvm::Type *voidTy = llvm::Type::getVoidTy(context);
+  llvm::GlobalVariable *rsp = createTestRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *rax = createTestRegisterGlobal(module, "RAX");
+  llvm::GlobalVariable *r10 = createTestRegisterGlobal(module, "R10");
+  llvm::GlobalVariable *r11 = createTestRegisterGlobal(module, "R11");
+  llvm::GlobalVariable *rcx = createTestRegisterGlobal(module, "RCX");
+  llvm::GlobalVariable *gsOffset =
+      createTestRegisterGlobal(module, "GS_OFFSET");
+  llvm::GlobalVariable *cf = createTestRegisterGlobal(module, "CF");
+  llvm::GlobalVariable *of = createTestRegisterGlobal(module, "OF");
+  llvm::GlobalVariable *sf = createTestRegisterGlobal(module, "SF");
+  llvm::GlobalVariable *zf = createTestRegisterGlobal(module, "ZF");
+  llvm::GlobalVariable *pf = createTestRegisterGlobal(module, "PF");
+  llvm::Function *helper = createTestWin64ChkstkHelper(
+      module, rsp, rax, r10, r11, gsOffset, cf, of, sf, zf, pf, rcx,
+      /*writeRcx=*/true);
+
+  llvm::Function *function = llvm::Function::Create(
+      llvm::FunctionType::get(voidTy, {}, false),
+      llvm::GlobalValue::InternalLinkage, "large_frame_guard_fn", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  builder.CreateStore(llvm::ConstantInt::get(i64, 16528), rax);
+  builder.CreateCall(helper);
+  llvm::Value *rspValue = builder.CreateLoad(i64, rsp, "rsp");
+  llvm::LoadInst *raxLoad = builder.CreateLoad(i64, rax, "rax");
+  llvm::BinaryOperator *frameSub = llvm::cast<llvm::BinaryOperator>(
+      builder.CreateSub(rspValue, raxLoad, "rsp.alloc"));
+  builder.CreateStore(frameSub, rsp);
+  llvm::Value *rspAfter = builder.CreateLoad(i64, rsp, "rsp.after");
+  llvm::Value *payloadAddr = builder.CreateAdd(
+      rspAfter, llvm::ConstantInt::get(i64, 16512), "payload.addr");
+  llvm::Value *payloadPtr =
+      builder.CreateIntToPtr(payloadAddr, ptrTy, "payload.ptr");
+  builder.CreateStore(llvm::ConstantInt::get(i64, 123456), payloadPtr);
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::runNativeStackFrameRewrite(module);
+
+  check(module.getFunction("__chkstk_helper") == helper,
+        "Win64 chkstk guard keeps helper that writes RCX");
+  check(hasCallToFunction(*function, helper),
+        "Win64 chkstk guard keeps call when helper writes RCX");
+  check(raxLoad->getParent() != nullptr &&
+            hasLoadFromRegister(*function, rax),
+        "Win64 chkstk guard preserves post-call RAX load");
+  check(frameSub->getParent() != nullptr &&
+            frameSub->getOpcode() == llvm::Instruction::Sub,
+        "Win64 chkstk guard does not fold sub rsp, rax");
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "Win64 chkstk guard module verifies");
+  return true;
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -528,6 +851,8 @@ int main(int argc, char **argv) {
   testHelloPeImage(hello);
   testWin64ShadowSpaceLocalization(winCspec);
   testWin64VarArgShadowGuard(winCspec);
+  testWin64ChkstkProbeFold(winCspec);
+  testWin64ChkstkProbeGuard(winCspec);
   std::cout << "checks: " << PassedChecks << " passed, " << FailedChecks
             << " failed\n";
   return FailedChecks == 0 ? EXIT_SUCCESS : EXIT_FAILURE;

@@ -4097,6 +4097,606 @@ void cleanupRegisterBookkeeping(llvm::Function &function,
   }
 }
 
+// ===== Win64 MSVC __chkstk 栈探测识别与折叠 =====
+//
+// MSVC amd64/chkstk.asm 在栈帧大于 4KB 时由序言调用：调用前把帧大小放进
+// RAX，helper 以 4KB 步长循环探测栈页，内部只写 RSP/R10/R11/flags，返回后
+// RAX 与 RSP 保持调用前状态。这里先做模块级 helper 识别和调用点折叠，把
+// `sub rsp, C` 变成常量 `add rsp, -C`，后续栈帧重写才能把大栈帧访问收进
+// notdec_stack.native。识别不到或护栏不满足时保守跳过。
+
+bool isWin64ChkstkRegisterGlobal(const llvm::GlobalVariable *global) {
+  return global != nullptr && global->hasMetadata("notdec.register");
+}
+
+bool isAllowedWin64ChkstkRegisterWrite(const llvm::GlobalVariable *global) {
+  if (global == nullptr) {
+    return false;
+  }
+  std::string name = registerName(*global);
+  return name == "RSP" || name == "R10" || name == "R11" ||
+         name == "CF" || name == "OF" || name == "SF" ||
+         name == "ZF" || name == "PF" || name == "AF";
+}
+
+bool isWin64ChkstkAllowedFlagRegister(const llvm::GlobalVariable *global) {
+  if (global == nullptr) {
+    return false;
+  }
+  std::string name = registerName(*global);
+  return name == "CF" || name == "OF" || name == "SF" ||
+         name == "ZF" || name == "PF" || name == "AF";
+}
+
+const llvm::GlobalVariable *
+findModuleRegisterGlobal(const llvm::Module &module, llvm::StringRef name) {
+  const llvm::GlobalVariable *result = nullptr;
+  for (const llvm::GlobalVariable &global : module.globals()) {
+    if (registerName(global) != name) {
+      continue;
+    }
+    if (result != nullptr) {
+      return nullptr;
+    }
+    result = &global;
+  }
+  return result;
+}
+
+bool basicBlockIsInCycle(const llvm::BasicBlock &block) {
+  const llvm::Instruction *term = block.getTerminator();
+  if (term == nullptr) {
+    return false;
+  }
+  llvm::SmallVector<const llvm::BasicBlock *, 16> worklist;
+  llvm::SmallPtrSet<const llvm::BasicBlock *, 16> visited;
+  auto pushSuccessor = [&](const llvm::BasicBlock *succ) -> bool {
+    if (succ == &block) {
+      return true;
+    }
+    if (visited.insert(succ).second) {
+      worklist.push_back(succ);
+    }
+    return false;
+  };
+  for (unsigned index = 0; index < term->getNumSuccessors(); ++index) {
+    if (pushSuccessor(term->getSuccessor(index))) {
+      return true;
+    }
+  }
+  while (!worklist.empty()) {
+    const llvm::Instruction *curTerm = worklist.pop_back_val()->getTerminator();
+    if (curTerm == nullptr) {
+      continue;
+    }
+    for (unsigned index = 0; index < curTerm->getNumSuccessors(); ++index) {
+      if (pushSuccessor(curTerm->getSuccessor(index))) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+bool isWin64ChkstkAllowedCall(const llvm::CallBase &call) {
+  llvm::Function *callee = call.getCalledFunction();
+  if (callee == nullptr) {
+    return false;
+  }
+  llvm::StringRef name = callee->getName();
+  return name.starts_with("llvm.") || name.starts_with("notdec.partial_");
+}
+
+bool hasWin64ChkstkStackLimitRead(const llvm::Function &function) {
+  for (const llvm::BasicBlock &block : function) {
+    for (const llvm::Instruction &instruction : block) {
+      const auto *load = llvm::dyn_cast<llvm::LoadInst>(&instruction);
+      if (load == nullptr || !loadReadsRegister(*load, "GS_OFFSET")) {
+        continue;
+      }
+      for (const llvm::User *user : load->users()) {
+        const auto *add = llvm::dyn_cast<llvm::BinaryOperator>(user);
+        if (add == nullptr || add->getOpcode() != llvm::Instruction::Add ||
+            !add->getType()->isIntegerTy(64)) {
+          continue;
+        }
+        bool addsSixteen = false;
+        for (int index = 0; index < 2; ++index) {
+          if (add->getOperand(index) != load) {
+            continue;
+          }
+          const auto *constant =
+              llvm::dyn_cast<llvm::ConstantInt>(add->getOperand(1 - index));
+          addsSixteen = constant != nullptr &&
+                        constant->getBitWidth() <= 64 &&
+                        constant->getSExtValue() == 16;
+        }
+        if (!addsSixteen) {
+          continue;
+        }
+        for (const llvm::User *addUser : add->users()) {
+          const auto *pointer = llvm::dyn_cast<llvm::IntToPtrInst>(addUser);
+          if (pointer == nullptr) {
+            continue;
+          }
+          for (const llvm::User *pointerUser : pointer->users()) {
+            if (llvm::isa<llvm::LoadInst>(pointerUser)) {
+              return true;
+            }
+          }
+        }
+      }
+    }
+  }
+  return false;
+}
+
+bool win64ChkstkReadsRax(const llvm::Function &function,
+                         const llvm::GlobalVariable *rax) {
+  for (const llvm::BasicBlock &block : function) {
+    for (const llvm::Instruction &instruction : block) {
+      if (auto *load = llvm::dyn_cast<llvm::LoadInst>(&instruction)) {
+        if (load->getPointerOperand()->stripPointerCasts() == rax ||
+            loadReadsRegister(*load, "RAX")) {
+          return true;
+        }
+        continue;
+      }
+      auto *call = llvm::dyn_cast<llvm::CallBase>(&instruction);
+      if (call == nullptr || call->arg_size() == 0) {
+        continue;
+      }
+      llvm::Function *callee = call->getCalledFunction();
+      if (callee == nullptr ||
+          !callee->getName().starts_with("notdec.partial_read")) {
+        continue;
+      }
+      auto *global = llvm::dyn_cast<llvm::GlobalVariable>(
+          call->getArgOperand(0)->stripPointerCasts());
+      if (global != nullptr && registerName(*global) == "RAX") {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+bool isWin64ChkstkProbeInstruction(const llvm::Instruction &instruction) {
+  auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(&instruction);
+  if (binary == nullptr || !binary->getType()->isIntegerTy(64)) {
+    return false;
+  }
+  if (binary->getOpcode() == llvm::Instruction::Add) {
+    for (int index = 0; index < 2; ++index) {
+      auto *constant =
+          llvm::dyn_cast<llvm::ConstantInt>(binary->getOperand(index));
+      if (constant != nullptr && constant->getBitWidth() <= 64 &&
+          constant->getSExtValue() == -4096) {
+        return true;
+      }
+    }
+    return false;
+  }
+  if (binary->getOpcode() == llvm::Instruction::Sub) {
+    auto *constant =
+        llvm::dyn_cast<llvm::ConstantInt>(binary->getOperand(1));
+    return constant != nullptr && constant->getBitWidth() <= 64 &&
+           constant->getSExtValue() == 4096;
+  }
+  return false;
+}
+
+bool win64ChkstkWritesOnlyAllowedRegisters(const llvm::Function &function) {
+  for (const llvm::BasicBlock &block : function) {
+    for (const llvm::Instruction &instruction : block) {
+      if (auto *store = llvm::dyn_cast<llvm::StoreInst>(&instruction)) {
+        auto *global = llvm::dyn_cast<llvm::GlobalVariable>(
+            store->getPointerOperand()->stripPointerCasts());
+        if (!isWin64ChkstkRegisterGlobal(global)) {
+          continue;
+        }
+        if (!isAllowedWin64ChkstkRegisterWrite(global)) {
+          return false;
+        }
+        continue;
+      }
+      if (auto *call = llvm::dyn_cast<llvm::CallBase>(&instruction)) {
+        if (std::optional<NativeRegisterPartialWriteInfo> partial =
+                parseNativeRegisterPartialWrite(*call)) {
+          if (isWin64ChkstkRegisterGlobal(partial->Global) &&
+              !isAllowedWin64ChkstkRegisterWrite(partial->Global)) {
+            return false;
+          }
+        }
+      }
+    }
+  }
+  return true;
+}
+
+bool parseWin64ChkstkRspAdjust(const llvm::StoreInst &store,
+                               const llvm::GlobalVariable *rsp,
+                               int64_t &delta) {
+  auto *global = llvm::dyn_cast<llvm::GlobalVariable>(
+      store.getPointerOperand()->stripPointerCasts());
+  if (global == nullptr || global != rsp) {
+    return false;
+  }
+  auto *binary =
+      llvm::dyn_cast<llvm::BinaryOperator>(store.getValueOperand());
+  if (binary == nullptr || !binary->getType()->isIntegerTy(64)) {
+    return false;
+  }
+  if (binary->getOpcode() == llvm::Instruction::Add) {
+    for (int index = 0; index < 2; ++index) {
+      auto *load = llvm::dyn_cast<llvm::LoadInst>(binary->getOperand(index));
+      auto *constant =
+          llvm::dyn_cast<llvm::ConstantInt>(binary->getOperand(1 - index));
+      if (load == nullptr || constant == nullptr ||
+          constant->getBitWidth() > 64) {
+        continue;
+      }
+      auto *loadGlobal = llvm::dyn_cast<llvm::GlobalVariable>(
+          load->getPointerOperand()->stripPointerCasts());
+      if (loadGlobal != rsp) {
+        continue;
+      }
+      delta = constant->getSExtValue();
+      return true;
+    }
+    return false;
+  }
+  if (binary->getOpcode() == llvm::Instruction::Sub) {
+    auto *load = llvm::dyn_cast<llvm::LoadInst>(binary->getOperand(0));
+    auto *constant =
+        llvm::dyn_cast<llvm::ConstantInt>(binary->getOperand(1));
+    if (load == nullptr || constant == nullptr ||
+        constant->getBitWidth() > 64) {
+      return false;
+    }
+    auto *loadGlobal = llvm::dyn_cast<llvm::GlobalVariable>(
+        load->getPointerOperand()->stripPointerCasts());
+    if (loadGlobal != rsp) {
+      return false;
+    }
+    int64_t value = constant->getSExtValue();
+    if (value == std::numeric_limits<int64_t>::min()) {
+      return false;
+    }
+    delta = -value;
+    return true;
+  }
+  return false;
+}
+
+bool isWin64ChkstkHelper(const llvm::Function &function) {
+  if (function.isDeclaration() || !function.arg_empty() ||
+      !function.getReturnType()->isVoidTy()) {
+    return false;
+  }
+  const llvm::Module *module = function.getParent();
+  if (module == nullptr) {
+    return false;
+  }
+  const llvm::GlobalVariable *rsp =
+      findModuleRegisterGlobal(*module, "RSP");
+  const llvm::GlobalVariable *rax =
+      findModuleRegisterGlobal(*module, "RAX");
+  if (rsp == nullptr || rax == nullptr) {
+    return false;
+  }
+
+  // 1) 除 llvm.* / notdec.partial_* 外无任何调用。
+  for (const llvm::BasicBlock &block : function) {
+    for (const llvm::Instruction &instruction : block) {
+      if (auto *call = llvm::dyn_cast<llvm::CallBase>(&instruction)) {
+        if (!isWin64ChkstkAllowedCall(*call)) {
+          return false;
+        }
+      }
+    }
+  }
+  // 2) 读取 GS_OFFSET + 16 (TEB.StackLimit)。
+  if (!hasWin64ChkstkStackLimitRead(function)) {
+    return false;
+  }
+  // 3) 读取 RAX。
+  if (!win64ChkstkReadsRax(function, rax)) {
+    return false;
+  }
+  // 4) 循环块内存在 4KB 步长探测。
+  bool hasProbeLoop = false;
+  for (const llvm::BasicBlock &block : function) {
+    if (!basicBlockIsInCycle(block)) {
+      continue;
+    }
+    for (const llvm::Instruction &instruction : block) {
+      if (isWin64ChkstkProbeInstruction(instruction)) {
+        hasProbeLoop = true;
+        break;
+      }
+    }
+    if (hasProbeLoop) {
+      break;
+    }
+  }
+  if (!hasProbeLoop) {
+    return false;
+  }
+  // 5) 写寄存器全局仅限 {RSP, R10, R11, flags}。
+  if (!win64ChkstkWritesOnlyAllowedRegisters(function)) {
+    return false;
+  }
+  // 6) 入口 RSP - 16，返回前 RSP + 16。
+  bool entryAllocates = false;
+  const llvm::BasicBlock &entry = function.getEntryBlock();
+  for (const llvm::Instruction &instruction : entry) {
+    auto *store = llvm::dyn_cast<llvm::StoreInst>(&instruction);
+    int64_t delta = 0;
+    if (store != nullptr && parseWin64ChkstkRspAdjust(*store, rsp, delta) &&
+        delta == -16) {
+      entryAllocates = true;
+      break;
+    }
+  }
+  if (!entryAllocates) {
+    return false;
+  }
+  bool returnRestores = false;
+  for (const llvm::BasicBlock &block : function) {
+    bool sawReturn = false;
+    for (const llvm::Instruction &instruction : block) {
+      auto *store = llvm::dyn_cast<llvm::StoreInst>(&instruction);
+      int64_t delta = 0;
+      if (store != nullptr && parseWin64ChkstkRspAdjust(*store, rsp, delta) &&
+          delta == 16) {
+        sawReturn = true;
+      } else if (sawReturn && llvm::isa<llvm::ReturnInst>(instruction)) {
+        returnRestores = true;
+        break;
+      }
+    }
+    if (returnRestores) {
+      break;
+    }
+  }
+  return returnRestores;
+}
+
+bool isWin64ChkstkRaxWrite(const llvm::Instruction &instruction,
+                           const llvm::GlobalVariable *rax) {
+  if (auto *store = llvm::dyn_cast<llvm::StoreInst>(&instruction)) {
+    return rax != nullptr &&
+           store->getPointerOperand()->stripPointerCasts() == rax;
+  }
+  if (auto *call = llvm::dyn_cast<llvm::CallBase>(&instruction)) {
+    if (std::optional<NativeRegisterPartialWriteInfo> partial =
+            parseNativeRegisterPartialWrite(*call)) {
+      return rax != nullptr && partial->Global == rax;
+    }
+  }
+  return false;
+}
+
+std::optional<uint64_t> findWin64ChkstkRaxConstantBefore(
+    const llvm::CallInst &call, const llvm::GlobalVariable *rax,
+    const llvm::GlobalVariable *rsp) {
+  uint64_t knownMask = 0;
+  uint64_t knownValue = 0;
+  auto recordBits = [&](uint64_t offset, uint32_t width, bool isConstant,
+                        uint64_t constantValue) -> bool {
+    if (offset >= 64 || width == 0 || width > 64 || offset + width > 64) {
+      return false;
+    }
+    uint64_t widthMask =
+        width == 64 ? ~uint64_t(0) : ((uint64_t(1) << width) - 1);
+    uint64_t rangeMask = widthMask << offset;
+    uint64_t newBits = rangeMask & ~knownMask;
+    if (newBits == 0) {
+      return true;
+    }
+    if (!isConstant) {
+      return false;
+    }
+    uint64_t bits = width == 64
+                        ? constantValue
+                        : ((constantValue & widthMask) << offset);
+    knownValue = (knownValue & ~newBits) | (bits & newBits);
+    knownMask |= rangeMask;
+    return true;
+  };
+
+  for (const llvm::Instruction *cursor = call.getPrevNode();
+       cursor != nullptr; cursor = cursor->getPrevNode()) {
+    if (isWin64ChkstkRaxWrite(*cursor, rax)) {
+      if (auto *store = llvm::dyn_cast<llvm::StoreInst>(cursor)) {
+        auto *constant =
+            llvm::dyn_cast<llvm::ConstantInt>(store->getValueOperand());
+        bool constantOk =
+            constant != nullptr && constant->getBitWidth() == 64;
+        if (!recordBits(0, 64, constantOk,
+                        constantOk ? constant->getZExtValue() : 0)) {
+          return std::nullopt;
+        }
+      } else if (auto *raxCall = llvm::dyn_cast<llvm::CallBase>(cursor)) {
+        std::optional<NativeRegisterPartialWriteInfo> partial =
+            parseNativeRegisterPartialWrite(*raxCall);
+        if (!partial || partial->FullWidth != 64 ||
+            partial->WriteWidth == 0 || partial->WriteWidth > 64) {
+          return std::nullopt;
+        }
+        auto *constant =
+            llvm::dyn_cast<llvm::ConstantInt>(partial->Value);
+        bool constantOk =
+            constant != nullptr &&
+            constant->getBitWidth() == partial->WriteWidth;
+        if (!recordBits(partial->BitOffset, partial->WriteWidth, constantOk,
+                        constantOk ? constant->getZExtValue() : 0)) {
+          return std::nullopt;
+        }
+      }
+      if (knownMask == ~uint64_t(0)) {
+        return knownValue;
+      }
+      continue;
+    }
+
+    if (auto *store = llvm::dyn_cast<llvm::StoreInst>(cursor)) {
+      auto *global = llvm::dyn_cast<llvm::GlobalVariable>(
+          store->getPointerOperand()->stripPointerCasts());
+      if (global != nullptr && global == rsp) {
+        continue;
+      }
+      if (isWin64ChkstkRegisterGlobal(global) &&
+          isWin64ChkstkAllowedFlagRegister(global)) {
+        continue;
+      }
+      return std::nullopt;
+    }
+    if (llvm::isa<llvm::CallBase>(cursor)) {
+      return std::nullopt;
+    }
+    if (llvm::isa<llvm::LoadInst>(cursor) ||
+        llvm::isa<llvm::BinaryOperator>(cursor) ||
+        llvm::isa<llvm::ICmpInst>(cursor) ||
+        llvm::isa<llvm::CastInst>(cursor) ||
+        llvm::isa<llvm::SelectInst>(cursor) ||
+        llvm::isa<llvm::ExtractValueInst>(cursor) ||
+        llvm::isa<llvm::GetElementPtrInst>(cursor) ||
+        llvm::isa<llvm::PHINode>(cursor) ||
+        llvm::isa<llvm::FreezeInst>(cursor)) {
+      continue;
+    }
+    return std::nullopt;
+  }
+  return std::nullopt;
+}
+
+void foldWin64ChkstkCalls(llvm::Module &module) {
+  llvm::SmallVector<llvm::Function *, 8> helpers;
+  llvm::SmallPtrSet<llvm::Function *, 8> helperSet;
+  for (llvm::Function &function : module) {
+    if (!isWin64ChkstkHelper(function)) {
+      continue;
+    }
+    helpers.push_back(&function);
+    helperSet.insert(&function);
+  }
+  if (helpers.empty()) {
+    return;
+  }
+
+  llvm::GlobalVariable *rax = findFramePointerGlobal(module, "RAX");
+  llvm::GlobalVariable *rsp = findFramePointerGlobal(module, "RSP");
+  if (rax == nullptr || rsp == nullptr) {
+    return;
+  }
+
+  llvm::SmallVector<llvm::CallInst *, 16> callsites;
+  for (llvm::Function &function : module) {
+    if (function.isDeclaration()) {
+      continue;
+    }
+    for (llvm::BasicBlock &block : function) {
+      for (llvm::Instruction &instruction : block) {
+        auto *call = llvm::dyn_cast<llvm::CallInst>(&instruction);
+        if (call == nullptr) {
+          continue;
+        }
+        llvm::Function *callee = call->getCalledFunction();
+        if (callee != nullptr && helperSet.count(callee) != 0) {
+          callsites.push_back(call);
+        }
+      }
+    }
+  }
+
+  llvm::Type *i64 = llvm::Type::getInt64Ty(module.getContext());
+  for (llvm::CallInst *call : callsites) {
+    if (call->getParent() == nullptr || !call->arg_empty() ||
+        !call->getType()->isVoidTy()) {
+      continue;
+    }
+    std::optional<uint64_t> constant =
+        findWin64ChkstkRaxConstantBefore(*call, rax, rsp);
+    if (!constant) {
+      continue;
+    }
+    uint64_t frameSize = *constant;
+    llvm::Constant *frameConstant =
+        llvm::ConstantInt::get(i64, frameSize);
+
+    llvm::SmallVector<llvm::LoadInst *, 4> loads;
+    for (llvm::Instruction *cursor = call->getNextNode(); cursor != nullptr;
+         cursor = cursor->getNextNode()) {
+      if (isWin64ChkstkRaxWrite(*cursor, rax)) {
+        break;
+      }
+      if (auto *load = llvm::dyn_cast<llvm::LoadInst>(cursor)) {
+        if (load->getType()->isIntegerTy(64) &&
+            load->getPointerOperand()->stripPointerCasts() == rax) {
+          loads.push_back(load);
+        }
+        continue;
+      }
+      if (auto *otherCall = llvm::dyn_cast<llvm::CallBase>(cursor)) {
+        llvm::Function *callee = otherCall->getCalledFunction();
+        if (callee == nullptr) {
+          break;
+        }
+        llvm::StringRef name = callee->getName();
+        if (!name.starts_with("llvm.") &&
+            !name.starts_with("notdec.partial_")) {
+          break;
+        }
+      }
+    }
+
+    for (llvm::LoadInst *load : loads) {
+      if (load->getParent() == nullptr) {
+        continue;
+      }
+      llvm::SmallVector<llvm::BinaryOperator *, 4> frameSubs;
+      for (llvm::User *user : load->users()) {
+        auto *sub = llvm::dyn_cast<llvm::BinaryOperator>(user);
+        if (sub != nullptr && sub->getOpcode() == llvm::Instruction::Sub &&
+            sub->getType()->isIntegerTy(64) && sub->getOperand(1) == load) {
+          frameSubs.push_back(sub);
+        }
+      }
+      for (llvm::BinaryOperator *sub : frameSubs) {
+        if (sub->getParent() == nullptr) {
+          continue;
+        }
+        llvm::Constant *negFrameSize =
+            llvm::ConstantInt::get(i64, static_cast<uint64_t>(0) - frameSize);
+        llvm::IRBuilder<> addBuilder(sub);
+        llvm::BinaryOperator *add =
+            llvm::cast<llvm::BinaryOperator>(addBuilder.CreateAdd(
+                sub->getOperand(0), negFrameSize, ""));
+        add->takeName(sub);
+        add->setDebugLoc(sub->getDebugLoc());
+        sub->replaceAllUsesWith(add);
+        sub->eraseFromParent();
+      }
+      load->replaceAllUsesWith(frameConstant);
+      if (load->use_empty()) {
+        load->eraseFromParent();
+      }
+    }
+    call->eraseFromParent();
+  }
+
+  for (llvm::Function *helper : helpers) {
+    if (helper->getParent() == nullptr) {
+      continue;
+    }
+    if (helper->hasInternalLinkage() && helper->use_empty()) {
+      helper->eraseFromParent();
+    }
+  }
+}
+
 } // namespace
 
 NativeFramePointerFoldSummary
@@ -4142,6 +4742,10 @@ runNativeStackFrameRewrite(llvm::Module &module,
 
   summary.StackPointerRegister = abi->StackPointerRegister;
   summary.IgnoredRegisters.insert(abi->StackPointerRegister);
+
+  if (isX86_64Win64Abi(*abi)) {
+    foldWin64ChkstkCalls(module);
+  }
 
   // phase 0：帧指针 load 折叠（总是执行）。做完之后 callee 的 RBP+16
   // 栈参数读对 NativeStackAddressAnalysis 来说就是 RSP+16。
