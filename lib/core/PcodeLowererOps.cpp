@@ -782,14 +782,35 @@ bool PcodeLowerer::lowerBinary(const PcodeOpView &op, std::string &errorMessage)
       result = Builder.CreateXor(lhs, rhs);
       break;
     case PcodeOpcode::IntLeft:
-      result = Builder.CreateShl(lhs, rhs);
-      break;
     case PcodeOpcode::IntRight:
-      result = Builder.CreateLShr(lhs, rhs);
+    case PcodeOpcode::IntSRight: {
+      unsigned bitWidth = lhs->getType()->getIntegerBitWidth();
+      if (auto *rhsConst = llvm::dyn_cast<llvm::ConstantInt>(rhs);
+          rhsConst != nullptr && rhsConst->getValue().uge(bitWidth)) {
+        // Sleigh semantics for an oversized shift amount (rhs >= bitWidth):
+        // INT_LEFT / INT_RIGHT produce zero, INT_SRIGHT fills with the sign
+        // bit. Emitting the oversized shl/lshr/ashr would be LLVM poison and
+        // let InstCombine silently delete dependent stores.
+        if (op.Opcode == PcodeOpcode::IntSRight) {
+          result = bitWidth > 1
+                       ? Builder.CreateAShr(
+                             lhs, llvm::ConstantInt::get(lhs->getType(),
+                                                         bitWidth - 1))
+                       : lhs;
+        } else {
+          result = llvm::ConstantInt::get(lhs->getType(), 0);
+        }
+        break;
+      }
+      if (op.Opcode == PcodeOpcode::IntLeft) {
+        result = Builder.CreateShl(lhs, rhs);
+      } else if (op.Opcode == PcodeOpcode::IntRight) {
+        result = Builder.CreateLShr(lhs, rhs);
+      } else {
+        result = Builder.CreateAShr(lhs, rhs);
+      }
       break;
-    case PcodeOpcode::IntSRight:
-      result = Builder.CreateAShr(lhs, rhs);
-      break;
+    }
     default:
       return false;
     }

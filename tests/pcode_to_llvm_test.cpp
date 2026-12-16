@@ -5751,6 +5751,135 @@ bool testAArch64LinkRegisterCallReturnSuppression() {
                 "module failed verifier after AArch64 link-register test");
 }
 
+// P-Code 移位量 >= 位宽时，Sleigh 语义要求 INT_LEFT/INT_RIGHT 结果为 0，
+// INT_SRIGHT 结果为符号位扩展。不能 lower 为超宽 shl/lshr/ashr（LLVM
+// poison），否则依赖该值的 store 会被 InstCombine 静默删除。
+bool checkOvershiftPcodeCase(notdec::bin2llvm::PcodeOpcode opcode,
+                             const char *opcodeName,
+                             const char *functionName) {
+  llvm::LLVMContext context;
+  notdec::bin2llvm::PcodeProgram program;
+  addX64Registers(program);
+  program.Registers.push_back({"register", 0x0, 8, "RAX"});
+  program.Registers.push_back({"register", 0x30, 8, "RSI"});
+
+  notdec::bin2llvm::PcodeOpView shift;
+  shift.Address = 0x1000;
+  shift.InstructionSize = 4;
+  shift.Opcode = opcode;
+  shift.OpcodeName = opcodeName;
+  shift.Output = registerVarnode(0x0, 8, "RAX");
+  shift.Inputs.push_back(registerVarnode(0x30, 8, "RSI"));
+  shift.Inputs.push_back(constVarnode(64, 8));
+  program.Ops.push_back(shift);
+  program.Ops.push_back(returnOp(0x1004));
+
+  notdec::bin2llvm::PcodeLoweringConfig config;
+  config.EntryFunctionName = functionName;
+
+  std::string errorMessage;
+  std::unique_ptr<llvm::Module> module =
+      notdec::bin2llvm::buildPcodeModule(context, program, config, errorMessage);
+  llvm::Function *function =
+      module ? module->getFunction(config.EntryFunctionName) : nullptr;
+  if (!expect(module != nullptr, errorMessage) ||
+      !expect(function != nullptr, "overshift function is missing")) {
+    return false;
+  }
+
+  llvm::GlobalVariable *raxGlobal = module->getGlobalVariable("RAX");
+  llvm::GlobalVariable *rsiGlobal = module->getGlobalVariable("RSI");
+  llvm::LoadInst *rsiLoad = nullptr;
+  llvm::ConstantInt *storedConstant = nullptr;
+  llvm::BinaryOperator *storedAshr = nullptr;
+  bool sawRaxStore = false;
+  bool hasPoisonShift = false;
+  unsigned shiftCount = 0;
+  for (llvm::Instruction &inst : llvm::instructions(function)) {
+    if (auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst)) {
+      auto *global = llvm::dyn_cast<llvm::GlobalVariable>(
+          load->getPointerOperand()->stripPointerCasts());
+      if (global == rsiGlobal) {
+        rsiLoad = load;
+      }
+    }
+    if (auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+      auto *global = llvm::dyn_cast<llvm::GlobalVariable>(
+          store->getPointerOperand()->stripPointerCasts());
+      if (global == raxGlobal) {
+        sawRaxStore = true;
+        if (auto *constant =
+                llvm::dyn_cast<llvm::ConstantInt>(store->getValueOperand())) {
+          storedConstant = constant;
+        }
+        if (auto *binary =
+                llvm::dyn_cast<llvm::BinaryOperator>(store->getValueOperand())) {
+          storedAshr = binary;
+        }
+      }
+    }
+    auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(&inst);
+    if (binary == nullptr) {
+      continue;
+    }
+    llvm::Instruction::BinaryOps binaryOp = binary->getOpcode();
+    if (binaryOp != llvm::Instruction::Shl &&
+        binaryOp != llvm::Instruction::LShr &&
+        binaryOp != llvm::Instruction::AShr) {
+      continue;
+    }
+    ++shiftCount;
+    if (auto *amount =
+            llvm::dyn_cast<llvm::ConstantInt>(binary->getOperand(1))) {
+      unsigned bitWidth = binary->getType()->getIntegerBitWidth();
+      if (amount->getValue().uge(bitWidth)) {
+        hasPoisonShift = true;
+      }
+    }
+  }
+
+  const bool isSignedRight = opcode == notdec::bin2llvm::PcodeOpcode::IntSRight;
+  bool semanticsOk = false;
+  if (isSignedRight) {
+    auto *amount = storedAshr != nullptr
+                       ? llvm::dyn_cast<llvm::ConstantInt>(
+                             storedAshr->getOperand(1))
+                       : nullptr;
+    semanticsOk =
+        storedAshr != nullptr &&
+        storedAshr->getOpcode() == llvm::Instruction::AShr &&
+        storedAshr->getType()->isIntegerTy(64) && amount != nullptr &&
+        amount->getValue() == 63 && rsiLoad != nullptr &&
+        storedAshr->getOperand(0) == rsiLoad && shiftCount == 1;
+  } else {
+    semanticsOk = storedConstant != nullptr &&
+                  storedConstant->getValue().isZero() && shiftCount == 0;
+  }
+
+  if (!sawRaxStore || !semanticsOk || hasPoisonShift) {
+    module->print(llvm::errs(), nullptr);
+  }
+  return expect(sawRaxStore, "overshift result store to RAX is missing") &&
+         expect(!hasPoisonShift,
+                "overshift lowered to a poison LLVM shift instruction") &&
+         expect(semanticsOk,
+                isSignedRight
+                    ? "oversize INT_SRIGHT did not lower to ashr(lhs, 63)"
+                    : "oversize INT_LEFT/INT_RIGHT did not lower to zero") &&
+         expect(!llvm::verifyModule(*module, &llvm::errs()),
+                "module failed verifier after overshift lowering");
+}
+
+bool testPcodeOvershiftSemantics() {
+  using notdec::bin2llvm::PcodeOpcode;
+  return checkOvershiftPcodeCase(PcodeOpcode::IntLeft, "INT_LEFT",
+                                 "int_left_overshift") &&
+         checkOvershiftPcodeCase(PcodeOpcode::IntRight, "INT_RIGHT",
+                                 "int_right_overshift") &&
+         checkOvershiftPcodeCase(PcodeOpcode::IntSRight, "INT_SRIGHT",
+                                 "int_sright_overshift");
+}
+
 } // namespace
 
 int main() {
@@ -5844,5 +5973,6 @@ int main() {
   ok &= testBitScanBsr32X64PreservesHighBitsOnZero();
   ok &= testBitScanBsr64MemorySource();
   ok &= testBitScanBsr16PreservesUpperBits();
+  ok &= testPcodeOvershiftSemantics();
   return ok ? EXIT_SUCCESS : EXIT_FAILURE;
 }
