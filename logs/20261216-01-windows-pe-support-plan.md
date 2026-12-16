@@ -84,3 +84,29 @@
 
 ### W2 验收（Bench MSVC Runner）
 - 新增 `/sn640/NotDec-bin2llvm-Bench/scripts/run_msvc_bench.py`（1200 行），复用 `summarize_run.py`，支持 `--opts Od,O1,O2`、`--subset-file`、`--cases`、`--all`、`--snapshot-stages`、`--start-stage`，不更新 `runs/latest`；`py_compile` 与 `--help` 均通过。
+
+### 全量基线（`20261216-baseline-msvc2022-x64-all55-a9ee831`）与 Wave 1（`20261216-wave1-msvc2022-x64-all55-520afae`）对比
+
+已合流 `main` 的 commits：
+- `a9ee831`: `feat(pe): add Windows x86_64 PE frontend support and Win64 ABI guards`
+- `185be6a`: `feat(win64): add Win32/UCRT external prototypes and shared positional slot mapping`（W4，新增 42 个 Win32/UCRT 原型 + Win64 混合 int/float 位置共享槽映射）
+- `520afae`: `feat(win64): localize non-vararg Win64 shadow space into per-slot stack allocas`（W3，Win64 非变参 32B shadow space 按 8B 桶本地化 + `va_start` 护栏 + summary/demand 帧槽支持）
+
+| 指标（55 cases × Od,O1,O2 = 165 PEs） | 基线 (`a9ee831`) | Wave 1 (`520afae`) | 变化 |
+|---|---:|---:|---:|
+| OK / Verify OK | 165 / 165 | 165 / 165 | 100% 保持 |
+| Unknown / Poison | 0 / 0 | 0 / 0 | 保持为 0 |
+| `0-read` case 数 | 0 / 165 | **11 / 165** | +11 |
+| 总残留读 (`audit_reads`) | 2781 | **1605** | **-1176 (-42.3%)** |
+| `RBX` 残留读 | 322 | **0** | -322 (-100%) |
+| `RSI` 残留读 | 95 | **0** | -95 (-100%) |
+| `RBP` 残留读 | 80 | **1** | -79 (-98.8%) |
+| `RDI` 残留读 | 48 | **1** | -47 (-97.9%) |
+| `RSP` 残留读 | 826 | **201** | -625 (-75.7%) |
+| Linux ELF `fortune` 回归 | `reads=0`, verify OK | `reads=0`, verify OK | 零回归 |
+
+### 遗留复杂问题（已留存独立分支 `explore/win64-complex-issues` 待统一讨论）
+剩余 1605 条残留读中约 **97.7%** 来自以下 3 类涉及编译器模式匹配/架构权衡的问题，已登记在分支 `explore/win64-complex-issues` 的 `logs/20261216-02-win64-complex-issues-exploration.md`：
+1. **Win64 变参 `va_start` 序言识别**（`R9=621, R8=507, RDX=245, RSP≈195`，占剩余读 ~97.7%）：MSVC UCRT 将 `printf`/`fprintf` 等内联包装编入每个 `.exe`，无条件向 `[RSP+8..32]` 写 `RCX..R9` 并以 `&[RSP+16]` 为 `va_list` 调用 `__stdio_common_vfprintf`。
+2. **MSVC 大栈帧 `__chkstk` 探测后的 `XMM6..15` 保存恢复**（`ZMM6..11` 共 10 条，3 个 case：`fp-convert`/`almabench`）。
+3. **MSVC `/GS` stack cookie（`__security_cookie` / `__security_check_cookie` / `GS_OFFSET`）**（`GS_OFFSET=6`，6 个 case：`fp-convert`/`huffbench`）。
