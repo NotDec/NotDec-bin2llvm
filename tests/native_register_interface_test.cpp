@@ -5085,6 +5085,42 @@ bool hasRegisterReadInstruction(const llvm::Function &function,
   return false;
 }
 
+bool hasRegisterReadInstructionNamed(const llvm::Function &function,
+                                     llvm::StringRef name) {
+  for (const llvm::Instruction &inst : llvm::instructions(function)) {
+    if (const auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst)) {
+      if (const auto *global = llvm::dyn_cast<llvm::GlobalVariable>(
+              load->getPointerOperand()->stripPointerCasts())) {
+        if (global->getName() == name) {
+          return true;
+        }
+      }
+    }
+    if (const auto *call = llvm::dyn_cast<llvm::CallBase>(&inst)) {
+      if (std::optional<notdec::bin2llvm::NativeRegisterPartialReadInfo> partial =
+              notdec::bin2llvm::parseNativeRegisterPartialRead(*call)) {
+        if (partial->Global->getName() == name) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+const notdec::bin2llvm::NativeRegisterDemandRegisterFacts *
+demandRegisterFacts(const notdec::bin2llvm::NativeRegisterDemandSummary &summary,
+                    llvm::StringRef functionName, llvm::StringRef registerName) {
+  for (const auto &function : summary.Functions) {
+    if (function.FunctionName != functionName) {
+      continue;
+    }
+    auto it = function.Registers.find(registerName.str());
+    return it == function.Registers.end() ? nullptr : &it->second;
+  }
+  return nullptr;
+}
+
 // XMM0_Qa 的 ABI 槽宽是 64 位（maxsize=8），但 callee 只观察 ZMM0[0:32)，
 // 形参必须是 float；否则调用点要为 [32:64) 补 ZMM0.arg.gap_read。
 bool testFloat32ZmmParamStaysFloatWithoutGapRead() {
@@ -8152,6 +8188,434 @@ bool testAArch64Low128VectorParamStaysI128() {
                   "module failed verifier after AArch64 low128 vector test");
 }
 
+void attachAArch64CalleeSavedTestAbi(llvm::Module &module,
+                                     const char *prototypeName) {
+  notdec::bin2llvm::NativeAbiSpec abi;
+  abi.PrototypeName = prototypeName;
+  abi.StackPointerRegister = "sp";
+  abi.StackPointerSpace = "register";
+  auto addInput = [&](const char *name, bool isFloat) {
+    notdec::bin2llvm::NativeAbiParamEntry entry;
+    entry.MinSize = 1;
+    entry.MaxSize = isFloat ? 16 : 8;
+    if (isFloat) {
+      entry.MetaType = "float";
+    }
+    entry.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+    entry.Storage.Name = name;
+    abi.Inputs.push_back(entry);
+  };
+  for (unsigned index = 0; index < 8; ++index) {
+    addInput(("q" + std::to_string(index)).c_str(), true);
+    addInput(("x" + std::to_string(index)).c_str(), false);
+  }
+  auto addOutput = [&](const char *name, bool isFloat) {
+    notdec::bin2llvm::NativeAbiParamEntry entry;
+    entry.MinSize = 1;
+    entry.MaxSize = isFloat ? 16 : 8;
+    if (isFloat) {
+      entry.MetaType = "float";
+    }
+    entry.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+    entry.Storage.Name = name;
+    abi.Outputs.push_back(entry);
+  };
+  for (unsigned index = 0; index < 4; ++index) {
+    addOutput(("q" + std::to_string(index)).c_str(), true);
+  }
+  addOutput("x0", false);
+  addOutput("x1", false);
+
+  for (const char *name : {"d8", "x29", "x30", "sp"}) {
+    notdec::bin2llvm::NativeAbiEffect unaffected;
+    unaffected.Kind = notdec::bin2llvm::NativeAbiEffectKind::Unaffected;
+    unaffected.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+    unaffected.Storage.Name = name;
+    abi.Effects.push_back(unaffected);
+  }
+  for (const char *name : {"x0", "x1", "x8"}) {
+    notdec::bin2llvm::NativeAbiEffect killed;
+    killed.Kind = notdec::bin2llvm::NativeAbiEffectKind::KilledByCall;
+    killed.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+    killed.Storage.Name = name;
+    abi.Effects.push_back(killed);
+  }
+  notdec::bin2llvm::attachNativeAbiMetadata(module, abi);
+}
+
+void attachWin64CalleeSavedTestAbi(llvm::Module &module,
+                                   const char *prototypeName) {
+  notdec::bin2llvm::NativeAbiSpec abi;
+  abi.PrototypeName = prototypeName;
+  abi.StackPointerRegister = "RSP";
+  abi.StackPointerSpace = "register";
+  auto addInput = [&](const char *name, bool isFloat) {
+    notdec::bin2llvm::NativeAbiParamEntry entry;
+    entry.MinSize = isFloat ? 4 : 1;
+    entry.MaxSize = 8;
+    if (isFloat) {
+      entry.MetaType = "float";
+    }
+    entry.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+    entry.Storage.Name = name;
+    abi.Inputs.push_back(entry);
+  };
+  for (unsigned index = 0; index < 4; ++index) {
+    addInput(("XMM" + std::to_string(index) + "_Qa").c_str(), true);
+  }
+  for (const char *name : {"RCX", "RDX", "R8", "R9"}) {
+    addInput(name, false);
+  }
+  auto addOutput = [&](const char *name, bool isFloat) {
+    notdec::bin2llvm::NativeAbiParamEntry entry;
+    entry.MinSize = isFloat ? 4 : 1;
+    entry.MaxSize = 8;
+    if (isFloat) {
+      entry.MetaType = "float";
+    }
+    entry.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+    entry.Storage.Name = name;
+    abi.Outputs.push_back(entry);
+  };
+  addOutput("XMM0_Qa", true);
+  addOutput("RAX", false);
+  for (unsigned index = 0; index < 6; ++index) {
+    std::string name = "XMM" + std::to_string(index + 6);
+    notdec::bin2llvm::NativeAbiEffect unaffected;
+    unaffected.Kind = notdec::bin2llvm::NativeAbiEffectKind::Unaffected;
+    unaffected.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+    unaffected.Storage.Name = name;
+    abi.Effects.push_back(unaffected);
+  }
+  notdec::bin2llvm::attachNativeAbiMetadata(module, abi);
+}
+
+enum class SubRegCalleeSavedCase {
+  DeadSave,
+  ObservedSideEffect,
+  LowClobber,
+};
+
+bool runAArch64D8EscapedFrameDeadSaveCase(SubRegCalleeSavedCase mode) {
+  bool observed = mode == SubRegCalleeSavedCase::ObservedSideEffect;
+  bool lowClobber = mode == SubRegCalleeSavedCase::LowClobber;
+  llvm::LLVMContext context;
+  llvm::Module module(
+      lowClobber ? "interface-aarch64-d8-clobber"
+                 : (observed ? "interface-aarch64-d8-observed"
+                             : "interface-aarch64-d8-dead-save"),
+      context);
+  module.setDataLayout("e-p:64:64");
+  attachAArch64CalleeSavedTestAbi(module, "__aarch64_d8_test");
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *i192Type = llvm::IntegerType::get(context, 192);
+  auto *zType = llvm::IntegerType::get(context, 256);
+  auto *i8Type = llvm::Type::getInt8Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  llvm::GlobalVariable *z8 =
+      createRegisterGlobal(module, "z8", zType, 0x5100, 32);
+  auto *d8Sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "aarch64_d8_observer");
+  (void)createRegisterGlobal(module, "sp", i64Type, 0, 8);
+  llvm::FunctionCallee keep = module.getOrInsertFunction(
+      "notdec.register.native_frame.keep",
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {ptrType},
+                              false));
+  llvm::Function *escapeSink = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {i64Type},
+                              false),
+      llvm::GlobalValue::ExternalLinkage, "aarch64_d8_escape_sink", module);
+
+  llvm::Function *function = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false),
+      llvm::GlobalValue::InternalLinkage,
+      lowClobber ? "aarch64_d8_clobber_callee"
+                 : (observed ? "aarch64_d8_observed_callee"
+                             : "aarch64_d8_dead_save_callee"),
+      module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  llvm::AllocaInst *frame = builder.CreateAlloca(
+      llvm::ArrayType::get(i8Type, 64), nullptr, "notdec_stack.native");
+  builder.CreateCall(keep, {frame});
+  llvm::Value *slot = builder.CreateInBoundsGEP(
+      i8Type, frame, llvm::ConstantInt::get(i64Type, 16), "saved.d8.slot");
+  llvm::Function *partialRead = notdec::bin2llvm::getOrInsertNativeRegisterPartialRead(
+      module, ptrType, i64Type, 256, 64);
+  llvm::Value *d8 = builder.CreateCall(
+      partialRead,
+      {z8, llvm::ConstantInt::get(i64Type, 0)}, "d8.value");
+  builder.CreateStore(d8, slot);
+  if (observed) {
+    builder.CreateStore(d8, d8Sink);
+  }
+
+  llvm::Function *partialWriteHigh =
+      notdec::bin2llvm::getOrInsertNativeRegisterPartialWrite(
+          module, ptrType, i192Type, 256, 192);
+  builder.CreateCall(partialWriteHigh,
+                     {z8, llvm::ConstantInt::get(i192Type, 0),
+                      llvm::ConstantInt::get(i64Type, 64)});
+
+  llvm::Function *partialWriteLow =
+      notdec::bin2llvm::getOrInsertNativeRegisterPartialWrite(
+          module, ptrType, i64Type, 256, 64);
+  if (lowClobber) {
+    builder.CreateCall(partialWriteLow,
+                       {z8, llvm::ConstantInt::get(i64Type, 0),
+                        llvm::ConstantInt::get(i64Type, 0)});
+  } else {
+    llvm::Value *restored = builder.CreateLoad(i64Type, slot, "d8.restored");
+    builder.CreateCall(partialWriteLow,
+                       {z8, restored, llvm::ConstantInt::get(i64Type, 0)});
+  }
+
+  llvm::Value *base = builder.CreatePtrToInt(frame, i64Type, "frame.base");
+  builder.CreateCall(escapeSink, {base});
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeRegisterSummaryOptions summaryOptions;
+  summaryOptions.AttachMetadata = false;
+  notdec::bin2llvm::NativeRegisterSummary registerFacts =
+      notdec::bin2llvm::runNativeRegisterSummary(module, summaryOptions);
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  notdec::bin2llvm::NativeRegisterDemandSummary demand =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  bool ok = summary.RemainingBoundaryNodes == 0;
+  function = module.getFunction(
+      lowClobber ? "aarch64_d8_clobber_callee"
+                 : (observed ? "aarch64_d8_observed_callee"
+                             : "aarch64_d8_dead_save_callee"));
+  const auto *z8Facts = demandRegisterFacts(
+      demand, function != nullptr ? function->getName() : "", "z8");
+  llvm::APInt low64 = llvm::APInt::getLowBitsSet(256, 64);
+  bool lowObserved =
+      z8Facts != nullptr && z8Facts->EntryObserved.getBitWidth() == 256 &&
+      !(z8Facts->EntryObserved & low64).isZero();
+  bool lowDemanded =
+      z8Facts != nullptr && z8Facts->EntryDemanded.getBitWidth() == 256 &&
+      !(z8Facts->EntryDemanded & low64).isZero();
+  const auto *summaryFn = function != nullptr
+                              ? functionSummary(registerFacts,
+                                                function->getName())
+                              : nullptr;
+  const auto *summaryReg =
+      summaryFn != nullptr ? registerSummary(*summaryFn, "z8") : nullptr;
+  z8 = module.getGlobalVariable("z8");
+  ok &= expect(function != nullptr, "AArch64 d8 callee is missing");
+  if (function == nullptr) {
+    return false;
+  }
+  if (mode == SubRegCalleeSavedCase::DeadSave) {
+    ok &= expect(function->arg_size() == 0,
+                 "dead d8 save created a z8 parameter");
+    ok &= expect(!hasRegisterReadInstructionNamed(*function, "z8"),
+                 "dead d8 save left a z8 register read");
+    ok &= expect(summaryReg != nullptr && !summaryReg->MayUseEntry,
+                 "dead d8 save entered summary MayUseEntry");
+    ok &= expect(z8Facts != nullptr &&
+                     (z8Facts->MayUseEntry.getBitWidth() == 0 ||
+                      z8Facts->MayUseEntry.isZero()) &&
+                     !lowDemanded,
+                 "dead d8 save polluted z8 demands");
+  } else if (mode == SubRegCalleeSavedCase::ObservedSideEffect) {
+    ok &= expect(z8 != nullptr &&
+                     (hasRegisterReadInstruction(*function, z8) ||
+                      function->arg_size() != 0),
+                 "observed d8 use lost its z8 read/parameter");
+    ok &= expect(summaryReg != nullptr && summaryReg->MayUseEntry,
+                 "observed d8 use missing from summary MayUseEntry");
+    ok &= expect(lowObserved, "observed d8 use is missing from z8 entry facts");
+  } else {
+    ok &= expect(lowObserved,
+                 "clobbered d8 low bits were treated as a dead save");
+  }
+  return ok &&
+         verifyOk(module, "module failed verifier after AArch64 d8 test");
+}
+
+bool runWin64Xmm6EscapedFrameDeadSaveCase(SubRegCalleeSavedCase mode) {
+  bool observed = mode == SubRegCalleeSavedCase::ObservedSideEffect;
+  bool lowClobber = mode == SubRegCalleeSavedCase::LowClobber;
+  llvm::LLVMContext context;
+  llvm::Module module(
+      lowClobber ? "interface-win64-xmm6-clobber"
+                 : (observed ? "interface-win64-xmm6-observed"
+                             : "interface-win64-xmm6-dead-save"),
+      context);
+  module.setDataLayout("e-p:64:64");
+  attachWin64CalleeSavedTestAbi(module, "__win64_xmm6_test");
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *i128Type = llvm::Type::getInt128Ty(context);
+  auto *i384Type = llvm::IntegerType::get(context, 384);
+  auto *zmmType = llvm::IntegerType::get(context, 512);
+  auto *i8Type = llvm::Type::getInt8Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  llvm::GlobalVariable *zmm6 =
+      createRegisterGlobal(module, "ZMM6", zmmType, 4608 + 64 * 6, 64);
+  auto *xmm6Sink = new llvm::GlobalVariable(
+      module, i128Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "win64_xmm6_observer");
+  (void)createRegisterGlobal(module, "RSP", i64Type, 0, 8);
+  llvm::FunctionCallee keep = module.getOrInsertFunction(
+      "notdec.register.native_frame.keep",
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {ptrType},
+                              false));
+  llvm::Function *escapeSink = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {i64Type},
+                              false),
+      llvm::GlobalValue::ExternalLinkage, "win64_xmm6_escape_sink", module);
+
+  llvm::Function *function = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false),
+      llvm::GlobalValue::InternalLinkage,
+      lowClobber ? "win64_xmm6_clobber_callee"
+                 : (observed ? "win64_xmm6_observed_callee"
+                             : "win64_xmm6_dead_save_callee"),
+      module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  llvm::AllocaInst *frame = builder.CreateAlloca(
+      llvm::ArrayType::get(i8Type, 96), nullptr, "notdec_stack.native");
+  builder.CreateCall(keep, {frame});
+  llvm::Value *slot = builder.CreateInBoundsGEP(
+      i8Type, frame, llvm::ConstantInt::get(i64Type, 32), "saved.xmm6.slot");
+  llvm::Function *partialRead =
+      notdec::bin2llvm::getOrInsertNativeRegisterPartialRead(
+          module, ptrType, i128Type, 512, 128);
+  llvm::Value *xmm6 = builder.CreateCall(
+      partialRead,
+      {zmm6, llvm::ConstantInt::get(i64Type, 0)}, "xmm6.value");
+  builder.CreateStore(xmm6, slot);
+  if (observed) {
+    builder.CreateStore(xmm6, xmm6Sink);
+  }
+
+  llvm::Function *partialWriteHigh =
+      notdec::bin2llvm::getOrInsertNativeRegisterPartialWrite(
+          module, ptrType, i384Type, 512, 384);
+  builder.CreateCall(partialWriteHigh,
+                     {zmm6, llvm::ConstantInt::get(i384Type, 0),
+                      llvm::ConstantInt::get(i64Type, 128)});
+
+  llvm::Function *partialWriteLow =
+      notdec::bin2llvm::getOrInsertNativeRegisterPartialWrite(
+          module, ptrType, i128Type, 512, 128);
+  if (lowClobber) {
+    builder.CreateCall(partialWriteLow,
+                       {zmm6, llvm::ConstantInt::get(i128Type, 0),
+                        llvm::ConstantInt::get(i64Type, 0)});
+  } else {
+    llvm::Value *restored =
+        builder.CreateLoad(i128Type, slot, "xmm6.restored");
+    builder.CreateCall(partialWriteLow,
+                       {zmm6, restored, llvm::ConstantInt::get(i64Type, 0)});
+  }
+
+  llvm::Value *base = builder.CreatePtrToInt(frame, i64Type, "frame.base");
+  builder.CreateCall(escapeSink, {base});
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeRegisterSummaryOptions summaryOptions;
+  summaryOptions.AttachMetadata = false;
+  notdec::bin2llvm::NativeRegisterSummary registerFacts =
+      notdec::bin2llvm::runNativeRegisterSummary(module, summaryOptions);
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  notdec::bin2llvm::NativeRegisterDemandSummary demand =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  bool ok = summary.RemainingBoundaryNodes == 0;
+  function = module.getFunction(
+      lowClobber ? "win64_xmm6_clobber_callee"
+                 : (observed ? "win64_xmm6_observed_callee"
+                             : "win64_xmm6_dead_save_callee"));
+  const auto *zmm6Facts = demandRegisterFacts(
+      demand, function != nullptr ? function->getName() : "", "ZMM6");
+  llvm::APInt low128 = llvm::APInt::getLowBitsSet(512, 128);
+  bool lowObserved =
+      zmm6Facts != nullptr && zmm6Facts->EntryObserved.getBitWidth() == 512 &&
+      !(zmm6Facts->EntryObserved & low128).isZero();
+  bool lowDemanded =
+      zmm6Facts != nullptr && zmm6Facts->EntryDemanded.getBitWidth() == 512 &&
+      !(zmm6Facts->EntryDemanded & low128).isZero();
+  const auto *summaryFn = function != nullptr
+                              ? functionSummary(registerFacts,
+                                                function->getName())
+                              : nullptr;
+  const auto *summaryReg =
+      summaryFn != nullptr ? registerSummary(*summaryFn, "ZMM6") : nullptr;
+  zmm6 = module.getGlobalVariable("ZMM6");
+  ok &= expect(function != nullptr, "Win64 XMM6 callee is missing");
+  if (function == nullptr) {
+    return false;
+  }
+  if (mode == SubRegCalleeSavedCase::DeadSave) {
+    ok &= expect(function->arg_size() == 0,
+                 "dead XMM6 save created a ZMM6 parameter");
+    ok &= expect(!hasRegisterReadInstructionNamed(*function, "ZMM6"),
+                 "dead XMM6 save left a ZMM6 register read");
+    ok &= expect(summaryReg != nullptr && !summaryReg->MayUseEntry,
+                 "dead XMM6 save entered summary MayUseEntry");
+    ok &= expect(zmm6Facts != nullptr &&
+                     (zmm6Facts->MayUseEntry.getBitWidth() == 0 ||
+                      zmm6Facts->MayUseEntry.isZero()) &&
+                     !lowDemanded,
+                 "dead XMM6 save polluted ZMM6 demands");
+  } else if (mode == SubRegCalleeSavedCase::ObservedSideEffect) {
+    ok &= expect(zmm6 != nullptr &&
+                     (hasRegisterReadInstruction(*function, zmm6) ||
+                      function->arg_size() != 0),
+                 "observed XMM6 use lost its ZMM6 read/parameter");
+    ok &= expect(summaryReg != nullptr && summaryReg->MayUseEntry,
+                 "observed XMM6 use missing from summary MayUseEntry");
+    ok &= expect(lowObserved,
+                 "observed XMM6 use is missing from ZMM6 entry facts");
+  } else {
+    ok &= expect(lowObserved,
+                 "clobbered XMM6 low bits were treated as a dead save");
+  }
+  return ok &&
+         verifyOk(module, "module failed verifier after Win64 XMM6 test");
+}
+
+// 正例 1：AArch64 逃逸帧保存/恢复 d8（z8 低 64 位），高 192 位被 clobber，
+// 死保存不得成为 z8 形参或残留 z8 读；负例：d8 值被真实观察，或低 64 位被
+// 改写且未恢复时，不得误判为死保存。
+bool testAArch64D8EscapedFrameCalleeSaved() {
+  return runAArch64D8EscapedFrameDeadSaveCase(
+             SubRegCalleeSavedCase::DeadSave) &&
+         runAArch64D8EscapedFrameDeadSaveCase(
+             SubRegCalleeSavedCase::ObservedSideEffect) &&
+         runAArch64D8EscapedFrameDeadSaveCase(
+             SubRegCalleeSavedCase::LowClobber);
+}
+
+// 正例 2：Win64 逃逸帧保存/恢复 XMM6（ZMM6 低 128 位），高 384 位被 clobber，
+// 死保存不得残留 ZMM6 读；负例：XMM6 值被真实观察，或低 128 位被改写且未
+// 恢复时，不得误判为死保存。
+bool testWin64Xmm6EscapedFrameCalleeSaved() {
+  return runWin64Xmm6EscapedFrameDeadSaveCase(
+             SubRegCalleeSavedCase::DeadSave) &&
+         runWin64Xmm6EscapedFrameDeadSaveCase(
+             SubRegCalleeSavedCase::ObservedSideEffect) &&
+         runWin64Xmm6EscapedFrameDeadSaveCase(
+             SubRegCalleeSavedCase::LowClobber);
+}
+
 } // namespace
 
 int main() {
@@ -8236,5 +8700,7 @@ int main() {
   ok &= testAArch64StorageUnitNameMapping();
   ok &= testAArch64Udivti3ReturnsX0X1Pair();
   ok &= testAArch64Low128VectorParamStaysI128();
+  ok &= testAArch64D8EscapedFrameCalleeSaved();
+  ok &= testWin64Xmm6EscapedFrameCalleeSaved();
   return ok ? 0 : 1;
 }

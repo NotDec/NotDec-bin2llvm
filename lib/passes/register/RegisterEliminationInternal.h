@@ -127,6 +127,7 @@ struct AbiFacts {
   std::set<std::string> InternalParamRegisters;
   std::set<std::string> InternalReturnRegisters;
   std::set<std::string> Unaffected;
+  std::map<std::string, llvm::APInt> UnaffectedMasks;
   std::set<std::string> KilledByCall;
   std::string StackPointer;
   uint64_t StackShift = 0;

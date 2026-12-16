@@ -153,17 +153,31 @@ bool integerFrameOffset(llvm::Value *value, const llvm::AllocaInst *alloca,
 // 被观察位事实证明该函数不改写它（MayBeDefined=0）。默认模式只要求低 8 位
 // 没有作为入口值被使用（中段/高位读不会成为形参）；sound 模式要求整寄存器
 // MayUseEntry=0。只有这类寄存器的入口保存链才可以当作死保存清理。
-std::map<std::string, std::set<std::string>>
+std::map<std::string, std::map<std::string, llvm::APInt>>
 collectPreservedCalleeSavedRegisters(const AbiFacts &abi,
                                      const NativeRegisterDemandSummary &demand,
                                      bool sound = false) {
-  std::map<std::string, std::set<std::string>> preserved;
+  std::map<std::string, std::map<std::string, llvm::APInt>> preserved;
   for (const NativeRegisterDemandFunctionFacts &function : demand.Functions) {
     for (const auto &[name, registerFacts] : function.Registers) {
       if (abi.Unaffected.count(name) == 0 || name == abi.StackPointer) {
         continue;
       }
-      if (!registerFacts.MayBeDefined.isZero()) {
+      unsigned width = registerFacts.MayBeDefined.getBitWidth();
+      if (width == 0) {
+        width = registerFacts.MayUseEntry.getBitWidth();
+      }
+      if (width == 0) {
+        continue;
+      }
+      llvm::APInt unaffectedMask = llvm::APInt::getAllOnes(width);
+      auto maskIt = abi.UnaffectedMasks.find(name);
+      if (maskIt != abi.UnaffectedMasks.end() &&
+          maskIt->second.getBitWidth() != 0) {
+        unaffectedMask = maskIt->second.zextOrTrunc(width);
+      }
+      if (!(registerFacts.MayBeDefined.zextOrTrunc(width) & unaffectedMask)
+               .isZero()) {
         continue;
       }
       // 保守模式（默认）只要求"低 8 位没有作为入口值被使用"：中段/高位读
@@ -172,16 +186,18 @@ collectPreservedCalleeSavedRegisters(const AbiFacts &abi,
       const llvm::APInt &use = registerFacts.MayUseEntry;
       bool blocksPreserved = false;
       if (sound) {
-        blocksPreserved = !use.isZero();
+        blocksPreserved =
+            use.getBitWidth() != 0 &&
+            !(use.zextOrTrunc(width) & unaffectedMask).isZero();
       } else if (use.getBitWidth() != 0) {
-        llvm::APInt lowByte = llvm::APInt::getLowBitsSet(
-            use.getBitWidth(), std::min<unsigned>(8, use.getBitWidth()));
-        blocksPreserved = !(use & lowByte).isZero();
+        llvm::APInt lowByte =
+            llvm::APInt::getLowBitsSet(width, std::min<unsigned>(8, width));
+        blocksPreserved = !(use.zextOrTrunc(width) & lowByte).isZero();
       }
       if (blocksPreserved) {
         continue;
       }
-      preserved[function.FunctionName].insert(name);
+      preserved[function.FunctionName][name] = unaffectedMask;
     }
   }
   return preserved;
@@ -218,7 +234,7 @@ bool isPurePreservedCalleeSavedSaveValue(
     const FrameStoresByBlock &stores,
     llvm::ArrayRef<int64_t> escapedPtrOffsets,
     const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
-    const std::set<std::string> &preserved,
+    const std::map<std::string, llvm::APInt> &preserved,
     llvm::SmallPtrSetImpl<llvm::Value *> &visiting);
 
 // 帧 load 的到达写证明：只沿 load 之前的反向 CFG 找覆盖
@@ -231,7 +247,7 @@ bool frameLoadReadsPureReachingStores(
     llvm::AllocaInst *frame, const FrameStoresByBlock &stores,
     llvm::ArrayRef<int64_t> escapedPtrOffsets,
     const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
-    const std::set<std::string> &preserved,
+    const std::map<std::string, llvm::APInt> &preserved,
     llvm::SmallPtrSetImpl<llvm::Value *> &visiting) {
   if (loadSize == 0 || loadSize > 64 || load.getParent() == nullptr) {
     return false;
@@ -340,7 +356,7 @@ bool isPurePreservedCalleeSavedSaveValue(
     const FrameStoresByBlock &stores,
     llvm::ArrayRef<int64_t> escapedPtrOffsets,
     const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
-    const std::set<std::string> &preserved,
+    const std::map<std::string, llvm::APInt> &preserved,
     llvm::SmallPtrSetImpl<llvm::Value *> &visiting) {
   if (value == nullptr || !visiting.insert(value).second) {
     return false;
@@ -352,8 +368,12 @@ bool isPurePreservedCalleeSavedSaveValue(
     } else if (auto *global = llvm::dyn_cast<llvm::GlobalVariable>(
                    load->getPointerOperand()->stripPointerCasts())) {
       auto unitIt = units.find(global);
-      pure = unitIt != units.end() &&
-             preserved.count(unitIt->second.Name) != 0;
+      auto preservedIt = unitIt != units.end()
+                             ? preserved.find(unitIt->second.Name)
+                             : preserved.end();
+      pure = unitIt != units.end() && preservedIt != preserved.end() &&
+             preservedIt->second.getBitWidth() != 0 &&
+             preservedIt->second.isAllOnes();
     } else {
       int64_t loadOffset = 0;
       if (constantAllocaOffset(load->getPointerOperand(), frame, loadOffset)) {
@@ -368,6 +388,22 @@ bool isPurePreservedCalleeSavedSaveValue(
               *load, loadOffset, loadSize, frame, stores, escapedPtrOffsets,
               units, preserved, visiting);
         }
+      }
+    }
+  } else if (auto *call = llvm::dyn_cast<llvm::CallBase>(value)) {
+    if (std::optional<NativeRegisterPartialReadInfo> partial =
+            parseNativeRegisterPartialRead(*call)) {
+      auto unitIt = units.find(partial->Global);
+      auto preservedIt = unitIt != units.end()
+                             ? preserved.find(unitIt->second.Name)
+                             : preserved.end();
+      if (preservedIt != preserved.end() && partial->BitOffset == 0) {
+        llvm::APInt readMask = registerRangeMask(
+            partial->Global, partial->BitOffset, partial->ReadWidth);
+        const llvm::APInt &preservedMask = preservedIt->second;
+        pure = readMask.getBitWidth() != 0 && !readMask.isZero() &&
+               preservedMask.getBitWidth() == readMask.getBitWidth() &&
+               (preservedMask & readMask) == readMask;
       }
     }
   } else if (auto *phi = llvm::dyn_cast<llvm::PHINode>(value)) {
@@ -438,7 +474,8 @@ bool isPurePreservedCalleeSavedSaveValue(
 uint64_t eraseDeadNativeFrameSaves(
     llvm::Module &module,
     const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
-    const std::map<std::string, std::set<std::string>> &preservedCalleeSaved) {
+    const std::map<std::string, std::map<std::string, llvm::APInt>>
+        &preservedCalleeSaved) {
   uint64_t erased = 0;
   bool changed = true;
   while (changed) {
@@ -447,7 +484,7 @@ uint64_t eraseDeadNativeFrameSaves(
     if (function.isDeclaration()) {
       continue;
     }
-    const std::set<std::string> *preserved = nullptr;
+    const std::map<std::string, llvm::APInt> *preserved = nullptr;
     auto preservedIt = preservedCalleeSaved.find(function.getName().str());
     if (preservedIt != preservedCalleeSaved.end()) {
       preserved = &preservedIt->second;
@@ -4954,7 +4991,8 @@ private:
       function.addFnAttr(llvm::Attribute::WillReturn);
     }
     // 调用点栈实参已经全部读入实参列表，现在才允许清死保存。
-    const std::map<std::string, std::set<std::string>> preservedCalleeSaved =
+    const std::map<std::string, std::map<std::string, llvm::APInt>>
+        preservedCalleeSaved =
         collectPreservedCalleeSavedRegisters(Abi, Demand, Options.Sound);
     // 动态 SP 锚点已完成使命：擦除全部 notdec.register.callsite_sp.* 调用
     // 与无使用者声明，确保零残留 helper、不引入额外 %RSP 读。

@@ -694,6 +694,62 @@ storageUnitMask(const NativeAbiStorage &storage, uint64_t sizeBytes,
   return std::nullopt;
 }
 
+// ABI 寄存器名所指向的视图宽度：AArch64 的 d8/q8 是提升后 z8 的窄视图，
+// Win64 的 XMM6 是 ZMM6 的低 128 位视图。标量名（x19/RBX 等）不是窄视图，
+// 返回整个 lifted 寄存器单元的宽度。
+static unsigned abiStorageViewWidth(const NativeAbiStorage &storage,
+                                    const RegisterUnit &unit) {
+  llvm::StringRef name(storage.Name);
+  if (name.starts_with("XMM")) {
+    return 128;
+  }
+  if (name.starts_with("YMM")) {
+    return 256;
+  }
+  if (name.starts_with("ZMM")) {
+    return 512;
+  }
+  if (name.size() >= 2 && name.size() <= 3) {
+    char prefix = name[0];
+    llvm::StringRef digits = name.drop_front(1);
+    bool valid = !digits.empty() && digits.size() <= 2 &&
+                 !(digits.size() > 1 && digits[0] == '0');
+    unsigned index = 0;
+    if (valid) {
+      for (char ch : digits) {
+        if (ch < '0' || ch > '9') {
+          valid = false;
+          break;
+        }
+        index = index * 10 + static_cast<unsigned>(ch - '0');
+      }
+      if (index > 31) {
+        valid = false;
+      }
+    }
+    if (valid) {
+      switch (prefix) {
+      case 'q':
+      case 'v':
+        return 128;
+      case 'd':
+        return 64;
+      case 's':
+        return 32;
+      case 'h':
+        return 16;
+      case 'b':
+        return 8;
+      case 'z':
+        return 256;
+      default:
+        break;
+      }
+    }
+  }
+  return registerBitWidth(unit);
+}
+
 SummaryAbiFacts
 collectSummaryAbiFacts(const llvm::Module &module,
                 const std::map<llvm::GlobalVariable *, RegisterUnit> &units) {
@@ -734,7 +790,28 @@ collectSummaryAbiFacts(const llvm::Module &module,
       continue;
     }
     if (effect.Kind == NativeAbiEffectKind::Unaffected) {
-      facts.Unaffected.insert(storageUnitName(effect.Storage, units));
+      std::string name = storageUnitName(effect.Storage, units);
+      facts.Unaffected.insert(name);
+      for (const auto &[global, unit] : units) {
+        (void)global;
+        if (unit.Name != name) {
+          continue;
+        }
+        unsigned viewWidth = abiStorageViewWidth(effect.Storage, unit);
+        uint64_t sizeBytes = (static_cast<uint64_t>(viewWidth) + 7) / 8;
+        std::optional<std::pair<std::string, llvm::APInt>> slot =
+            storageUnitMask(effect.Storage, sizeBytes, units);
+        if (!slot || slot->second.getBitWidth() == 0) {
+          llvm::APInt full = fullMask(unit);
+          if (full.getBitWidth() != 0) {
+            slot = std::make_pair(name, full);
+          }
+        }
+        if (slot) {
+          mergeNamedMask(facts.UnaffectedMasks, slot->first, slot->second);
+        }
+        break;
+      }
     } else if (effect.Kind == NativeAbiEffectKind::KilledByCall) {
       if (auto slot = storageUnitMask(effect.Storage, 0, units)) {
         facts.KilledByCall.insert(slot->first);

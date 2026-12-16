@@ -606,13 +606,42 @@ void Analyzer::transferInstruction(llvm::Instruction &inst, State &state) {
         if (unitIt != Units.end() && !isIgnored(unitIt->second, Options) &&
             !feedsDeadFrameSlot) {
           Cell before = cellIn(state, partialRead->Global);
+          llvm::APInt readMask =
+              registerRangeMask(partialRead->Global, partialRead->BitOffset,
+                                partialRead->ReadWidth);
+          llvm::APInt unaffectedMask = fullMask(unitIt->second);
+          auto unaffectedIt = Abi.UnaffectedMasks.find(unitIt->second.Name);
+          if (unaffectedIt != Abi.UnaffectedMasks.end() &&
+              unaffectedIt->second.getBitWidth() != 0 &&
+              readMask.getBitWidth() != 0) {
+            unaffectedMask =
+                unaffectedIt->second.zextOrTrunc(readMask.getBitWidth());
+          }
+          bool unaffectedSubrange =
+              canTrackSavedEntryRegister(partialRead->Global) &&
+              partialRead->BitOffset == 0 && readMask.getBitWidth() != 0 &&
+              !readMask.isZero() &&
+              unaffectedMask.getBitWidth() == readMask.getBitWidth() &&
+              (unaffectedMask & readMask) == readMask;
+          if (unaffectedSubrange) {
+            bool pureEntryBits =
+                before.MayBeEntry.getBitWidth() == readMask.getBitWidth() &&
+                before.MayBeDefined.getBitWidth() == readMask.getBitWidth() &&
+                (before.MayBeEntry & readMask) == readMask &&
+                (before.MayBeDefined & readMask).isZero();
+            if (pureEntryBits) {
+              if (isNonNullComparisonConsumer(*call)) {
+                state.ConsumedLocals.insert(partialRead->Global);
+              }
+              state.ValueOrigins[&inst] =
+                  ValueOrigin{partialRead->Global, 0, readMask};
+              return;
+            }
+          }
           bool pureEntryValue =
               before.MayBeEntry.getBitWidth() != 0 &&
               before.MayBeEntry.isAllOnes() &&
               before.MayBeDefined.isZero();
-          llvm::APInt readMask =
-              registerRangeMask(partialRead->Global, partialRead->BitOffset,
-                                partialRead->ReadWidth);
           // 无论是否纯入口值，都按读到的位记录入口读（被覆盖的位不会
           // 置位）；纯入口时才把值标记成入口派生，供后续 store 转发。
           readRegister(state, partialRead->Global, readMask);
@@ -637,6 +666,39 @@ void Analyzer::transferInstruction(llvm::Instruction &inst, State &state) {
         if (unitIt != Units.end() && !isIgnored(unitIt->second, Options)) {
           // 部分写之后寄存器不再是"另一个入口值的整寄存器拷贝"。
           state.EntryCopies.erase(partial->Global);
+          llvm::APInt writeMask = registerRangeMask(
+              partial->Global, partial->BitOffset, partial->WriteWidth);
+          if (std::optional<ValueOrigin> origin =
+                  entryValueOrigin(partial->Value, state);
+              origin && origin->Base == partial->Global && origin->Offset == 0 &&
+              partial->BitOffset == 0 &&
+              canTrackSavedEntryRegister(origin->Base)) {
+            llvm::APInt unaffectedMask = fullMask(unitIt->second);
+            auto unaffectedIt =
+                Abi.UnaffectedMasks.find(unitIt->second.Name);
+            if (unaffectedIt != Abi.UnaffectedMasks.end() &&
+                unaffectedIt->second.getBitWidth() != 0 &&
+                writeMask.getBitWidth() != 0) {
+              unaffectedMask =
+                  unaffectedIt->second.zextOrTrunc(writeMask.getBitWidth());
+            }
+            llvm::APInt originMask =
+                origin->Mask.getBitWidth() == 0
+                    ? fullRegisterMask(partial->Global)
+                    : origin->Mask.zextOrTrunc(
+                          registerBitWidth(partial->Global));
+            if (writeMask.getBitWidth() != 0 && !writeMask.isZero() &&
+                unaffectedMask.getBitWidth() == writeMask.getBitWidth() &&
+                (unaffectedMask & writeMask) == writeMask &&
+                originMask.getBitWidth() == writeMask.getBitWidth() &&
+                (originMask & writeMask) == writeMask) {
+              restoreRegister(state, partial->Global, writeMask);
+              setRegisterOrigin(state, partial->Global, writeMask,
+                                RegisterOriginKind::Entry);
+              state.ValueOrigins.erase(&inst);
+              return;
+            }
+          }
           markNarrowEntryValueRead(partial->Value);
           RegisterOriginKind partialKind =
               registerOriginKindForStoredValue(partial->Value, state,
@@ -651,8 +713,6 @@ void Analyzer::transferInstruction(llvm::Instruction &inst, State &state) {
             partialKind = RegisterOriginKind::Local;
           }
           bool floatWrite = hasFloatWriteMetadata(*call);
-          llvm::APInt writeMask = registerRangeMask(
-              partial->Global, partial->BitOffset, partial->WriteWidth);
           // 窄入口拷贝（mov %esi,%edx 一段）：写值追到入口寄存器且覆盖
           // 本次写入位时，目标寄存器同样留显式拷贝证据，供调用点尾参
           // 推断接纳；写的是计算值则不留。

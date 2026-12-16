@@ -191,6 +191,7 @@ struct SummaryAbiFacts {
   std::vector<std::string> OutputOrder;
   std::vector<std::string> IntegerOutputOrder;
   std::set<std::string> Unaffected;
+  std::map<std::string, llvm::APInt> UnaffectedMasks;
   std::set<std::string> KilledByCall;
   std::map<std::string, llvm::APInt> KilledByCallMasks;
   std::string StackPointer;

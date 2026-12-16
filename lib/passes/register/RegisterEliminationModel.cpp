@@ -916,6 +916,67 @@ AbiFacts::StackSlot abiStackSlot(const NativeAbiParamEntry &entry,
   return slot;
 }
 
+static unsigned abiStorageViewWidth(const NativeAbiStorage &storage,
+                                    const RegisterUnit &unit) {
+  llvm::StringRef name(storage.Name);
+  if (name.starts_with("XMM")) {
+    return 128;
+  }
+  if (name.starts_with("YMM")) {
+    return 256;
+  }
+  if (name.starts_with("ZMM")) {
+    return 512;
+  }
+  if (name.size() >= 2 && name.size() <= 3) {
+    char prefix = name[0];
+    llvm::StringRef digits = name.drop_front(1);
+    bool valid = !digits.empty() && digits.size() <= 2 &&
+                 !(digits.size() > 1 && digits[0] == '0');
+    unsigned index = 0;
+    if (valid) {
+      for (char ch : digits) {
+        if (ch < '0' || ch > '9') {
+          valid = false;
+          break;
+        }
+        index = index * 10 + static_cast<unsigned>(ch - '0');
+      }
+      if (index > 31) {
+        valid = false;
+      }
+    }
+    if (valid) {
+      switch (prefix) {
+      case 'q':
+      case 'v':
+        return 128;
+      case 'd':
+        return 64;
+      case 's':
+        return 32;
+      case 'h':
+        return 16;
+      case 'b':
+        return 8;
+      case 'z':
+        return 256;
+      default:
+        break;
+      }
+    }
+  }
+  llvm::Type *type = unit.Global != nullptr ? unit.Global->getValueType()
+                                            : nullptr;
+  if (auto *integer = llvm::dyn_cast_or_null<llvm::IntegerType>(type)) {
+    return integer->getBitWidth();
+  }
+  if (type != nullptr && type->isSized()) {
+    return type->getScalarSizeInBits();
+  }
+  return static_cast<unsigned>(unit.Size * 8);
+}
+
 AbiFacts
 collectAbiFacts(const llvm::Module &module,
                 const std::map<llvm::GlobalVariable *, RegisterUnit> &units) {
@@ -969,6 +1030,31 @@ collectAbiFacts(const llvm::Module &module,
       facts.Unaffected.insert(name);
       facts.InternalParamRegisters.insert(name);
       facts.InternalReturnRegisters.insert(name);
+      if (const RegisterUnit *unit = unitByName(units, name)) {
+        llvm::Type *type =
+            unit->Global != nullptr ? unit->Global->getValueType() : nullptr;
+        unsigned fullWidth = 0;
+        if (auto *integer = llvm::dyn_cast_or_null<llvm::IntegerType>(type)) {
+          fullWidth = integer->getBitWidth();
+        } else if (type != nullptr && type->isSized()) {
+          fullWidth = type->getScalarSizeInBits();
+        } else {
+          fullWidth = static_cast<unsigned>(unit->Size * 8);
+        }
+        if (fullWidth != 0) {
+          unsigned viewBits = abiStorageViewWidth(effect.Storage, *unit);
+          if (viewBits == 0 || viewBits > fullWidth) {
+            viewBits = fullWidth;
+          }
+          llvm::APInt mask = llvm::APInt::getLowBitsSet(fullWidth, viewBits);
+          auto storedIt = facts.UnaffectedMasks.find(name);
+          if (storedIt == facts.UnaffectedMasks.end()) {
+            facts.UnaffectedMasks.emplace(name, mask);
+          } else {
+            storedIt->second |= mask.zextOrTrunc(storedIt->second.getBitWidth());
+          }
+        }
+      }
     } else if (effect.Kind == NativeAbiEffectKind::KilledByCall) {
       facts.KilledByCall.insert(storageUnitName(effect.Storage, units));
     }

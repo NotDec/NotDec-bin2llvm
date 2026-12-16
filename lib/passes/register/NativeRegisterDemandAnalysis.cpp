@@ -1313,11 +1313,13 @@ private:
     std::optional<NativeRegisterBoundaryInfo> boundary =
         parseNativeRegisterBoundary(*call);
     if (!boundary || boundary->Kind != NativeRegisterBoundaryKind::Entry ||
-        boundary->Global == nullptr || boundary->BitOffset != 0) {
+        boundary->Global == nullptr || boundary->BitOffset != 0 ||
+        boundary->BitWidth == 0) {
       return nullptr;
     }
     auto widthIt = Widths.find(boundary->Global);
-    if (widthIt == Widths.end() || boundary->BitWidth != widthIt->second) {
+    if (widthIt == Widths.end() || widthIt->second == 0 ||
+        boundary->BitWidth > widthIt->second) {
       return nullptr;
     }
     auto unitIt = Units.find(boundary->Global);
@@ -1325,11 +1327,22 @@ private:
         Abi.Unaffected.count(unitIt->second.Name) == 0) {
       return nullptr;
     }
+    unsigned width = widthIt->second;
+    llvm::APInt boundaryMask =
+        llvm::APInt::getLowBitsSet(width, boundary->BitWidth);
+    llvm::APInt unaffectedMask = llvm::APInt::getAllOnes(width);
+    auto unaffectedIt = Abi.UnaffectedMasks.find(unitIt->second.Name);
+    if (unaffectedIt != Abi.UnaffectedMasks.end() &&
+        unaffectedIt->second.getBitWidth() != 0) {
+      unaffectedMask = normalize(unaffectedIt->second, width);
+    }
+    if ((unaffectedMask & boundaryMask) != boundaryMask) {
+      return nullptr;
+    }
     const SummaryRegisterFact *fact = factFor(&function, boundary->Global);
     if (fact == nullptr) {
       return nullptr;
     }
-    unsigned width = widthIt->second;
     llvm::APInt rawUse = normalize(
         fact->RawMayUseEntryMask.getBitWidth() != 0
             ? fact->RawMayUseEntryMask
@@ -1343,7 +1356,7 @@ private:
     // 无重叠 load 时开启：低字节入口读存在于别处时，这条死序言保存仍不
     // 是任何观察者的来源。
     if ((lowByteUsed && !allowLowByteUsed) ||
-        !normalize(fact->MayBeDefinedMask, width).isZero()) {
+        !(normalize(fact->MayBeDefinedMask, width) & boundaryMask).isZero()) {
       return nullptr;
     }
     return boundary->Global;
