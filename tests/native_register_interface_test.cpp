@@ -8900,6 +8900,210 @@ bool testCyclicCalleeSavedSaveClosureInterface() {
              "cyclic_mixed_constant_callee");
 }
 
+// 正例：i256 @notdec.reg.entry.i256(@z8, 0) 经
+// trunc+and(0xffffffff) 与 lshr 32+trunc+shl 32 拼装成 i64 存入逃逸帧槽；
+// 负例：把 lshr 32 换成 lshr 64 后实际观察位达到 96 位，超过 d8 低 64 位
+// UnaffectedMask，必须保守拒绝死保存识别并保留 z8 读。
+bool runAArch64D8BitAssembledInterfaceCase(bool readHighSlice,
+                                           const char *moduleName,
+                                           const char *functionName) {
+  llvm::LLVMContext context;
+  llvm::Module module(moduleName, context);
+  module.setDataLayout("e-p:64:64");
+  attachAArch64CalleeSavedTestAbi(module, "__aarch64_d8_interface_test");
+  auto *i64 = llvm::Type::getInt64Ty(context);
+  auto *zType = llvm::IntegerType::get(context, 256);
+  auto *i8 = llvm::Type::getInt8Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  llvm::GlobalVariable *z8 =
+      createRegisterGlobal(module, "z8", zType, 0x5100, 32);
+  (void)createRegisterGlobal(module, "sp", i64, 0, 8);
+  llvm::FunctionCallee keep = module.getOrInsertFunction(
+      "notdec.register.native_frame.keep",
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {ptrType},
+                              false));
+  llvm::Function *escapeSink = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {i64}, false),
+      llvm::GlobalValue::ExternalLinkage, "aarch64_d8_interface_escape_sink",
+      module);
+  llvm::Function *function = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false),
+      llvm::GlobalValue::InternalLinkage, functionName, module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Value *entryZ8 = notdec::bin2llvm::createNativeRegisterBoundary(
+      builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, z8, zType,
+      256, 0, nullptr, "z8.entry");
+  llvm::Value *part = builder.CreateLShr(
+      entryZ8, llvm::ConstantInt::get(zType, readHighSlice ? 64 : 32),
+      "z8.entry.part.shr");
+  llvm::Value *low = builder.CreateTrunc(entryZ8, i64, "z8.entry.trunc");
+  llvm::Value *wide = builder.CreateAnd(
+      low, llvm::ConstantInt::get(i64, 4294967295ULL), "z8.wide");
+  llvm::Value *partLow = builder.CreateTrunc(part, i64, "z8.part.trunc");
+  llvm::Value *shifted = builder.CreateShl(
+      partLow, llvm::ConstantInt::get(i64, 32), "z8.part.shl");
+  llvm::Value *assembled =
+      builder.CreateOr(wide, shifted, "z8.part.assembled");
+  llvm::AllocaInst *frame =
+      builder.CreateAlloca(llvm::ArrayType::get(i8, 64), nullptr,
+                           "notdec_stack.native");
+  builder.CreateCall(keep, {frame});
+  llvm::Value *slot = builder.CreateInBoundsGEP(
+      i8, frame, llvm::ConstantInt::get(i64, 16), "saved.d8.slot");
+  builder.CreateStore(assembled, slot);
+  llvm::Value *base = builder.CreatePtrToInt(frame, i64, "frame.base");
+  builder.CreateCall(escapeSink, {base});
+  builder.CreateRetVoid();
+
+  llvm::APInt full = llvm::APInt::getAllOnes(256);
+  llvm::APInt zero(256, 0);
+  llvm::APInt high192 = llvm::APInt::getHighBitsSet(256, 192);
+  overrideInterfaceSummaryMasks(*function, "z8", zero, full, high192);
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  function = module.getFunction(functionName);
+  bool ok = expect(function != nullptr,
+                   "AArch64 d8 bit-assembled interface function is missing");
+  ok &= expect(summary.RemainingBoundaryNodes == 0,
+               "AArch64 d8 bit-assembled interface left boundary nodes");
+  if (function == nullptr) {
+    return false;
+  }
+  ok &= expect(function->arg_size() == 0,
+               "bit-assembled d8 save created an unexpected z8 parameter");
+  if (!readHighSlice) {
+    ok &= expect(summary.FallbackRegisterReads == 0,
+                 "dead bit-assembled d8 save created fallback register reads");
+    ok &= expect(!hasRegisterReadInstructionNamed(*function, "z8"),
+                 "dead bit-assembled d8 save kept a z8 register read");
+  } else {
+    ok &= expect(summary.FallbackRegisterReads > 0,
+                 "lshr 64 d8 bit-assembled save was not conservatively rejected");
+  }
+  return ok &&
+         verifyOk(module,
+                  "module failed verifier after AArch64 d8 bit interface");
+}
+
+// 接口重写的 And 分支：已证保留 z8 低 64 位的 partial_read 经常量掩码 and
+// 后存入逃逸帧，再经同帧 load 存到另一槽；外层保存值本身是帧 load（栈清理
+// 不会当 register spill 自动删），只能靠 eraseDeadNativeFrameSaves 的递归
+// 纯保留证明删掉，从而真正覆盖 And 递归分支。
+bool runAArch64D8AndMaskedFrameResaveInterfaceCase() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-aarch64-d8-and-masked-resave", context);
+  module.setDataLayout("e-p:64:64");
+  attachAArch64CalleeSavedTestAbi(module, "__aarch64_d8_interface_test");
+  auto *i64 = llvm::Type::getInt64Ty(context);
+  auto *zType = llvm::IntegerType::get(context, 256);
+  auto *i8 = llvm::Type::getInt8Ty(context);
+  auto *i1 = llvm::Type::getInt1Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  llvm::GlobalVariable *z8 =
+      createRegisterGlobal(module, "z8", zType, 0x5100, 32);
+  (void)createRegisterGlobal(module, "sp", i64, 0, 8);
+  auto *takeLeft = new llvm::GlobalVariable(
+      module, i1, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "aarch64_d8_and_masked_take_left");
+  llvm::FunctionCallee keep = module.getOrInsertFunction(
+      "notdec.register.native_frame.keep",
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {ptrType},
+                              false));
+  llvm::Function *escapeSink = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {i64}, false),
+      llvm::GlobalValue::ExternalLinkage, "aarch64_d8_interface_escape_sink",
+      module);
+  llvm::Function *function = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false),
+      llvm::GlobalValue::InternalLinkage, "aarch64_d8_and_masked_save", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::BasicBlock *left =
+      llvm::BasicBlock::Create(context, "left", function);
+  llvm::BasicBlock *right =
+      llvm::BasicBlock::Create(context, "right", function);
+  llvm::BasicBlock *merge =
+      llvm::BasicBlock::Create(context, "merge", function);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Function *partialRead =
+      notdec::bin2llvm::getOrInsertNativeRegisterPartialRead(
+          module, ptrType, i64, 256, 64);
+  llvm::Value *d8 = builder.CreateCall(
+      partialRead, {z8, llvm::ConstantInt::get(i64, 0)}, "d8.partial");
+  llvm::Value *maskedLeft = builder.CreateAnd(
+      d8, llvm::ConstantInt::get(i64, 4294967295ULL), "d8.masked.left");
+  llvm::Value *maskedRight = builder.CreateAnd(
+      d8, llvm::ConstantInt::get(i64, 2147483647ULL), "d8.masked.right");
+  llvm::AllocaInst *frame =
+      builder.CreateAlloca(llvm::ArrayType::get(i8, 64), nullptr,
+                           "notdec_stack.native");
+  builder.CreateCall(keep, {frame});
+  llvm::Value *slot = builder.CreateInBoundsGEP(
+      i8, frame, llvm::ConstantInt::get(i64, 16), "saved.d8.slot");
+  llvm::Value *condition =
+      builder.CreateLoad(i1, takeLeft, "take.left");
+  builder.CreateCondBr(condition, left, right);
+
+  builder.SetInsertPoint(left);
+  builder.CreateStore(maskedLeft, slot);
+  builder.CreateBr(merge);
+
+  builder.SetInsertPoint(right);
+  builder.CreateStore(maskedRight, slot);
+  builder.CreateBr(merge);
+
+  builder.SetInsertPoint(merge);
+  llvm::Value *reloaded = builder.CreateLoad(i64, slot, "d8.reloaded");
+  llvm::Value *savedSlot = builder.CreateInBoundsGEP(
+      i8, frame, llvm::ConstantInt::get(i64, 24), "saved.d8.outer.slot");
+  builder.CreateStore(reloaded, savedSlot);
+  llvm::Value *base = builder.CreatePtrToInt(frame, i64, "frame.base");
+  builder.CreateCall(escapeSink, {base});
+  builder.CreateRetVoid();
+
+  llvm::APInt full = llvm::APInt::getAllOnes(256);
+  llvm::APInt zero(256, 0);
+  llvm::APInt high192 = llvm::APInt::getHighBitsSet(256, 192);
+  overrideInterfaceSummaryMasks(*function, "z8", zero, full, high192);
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  function = module.getFunction("aarch64_d8_and_masked_save");
+  bool ok = expect(function != nullptr,
+                   "AArch64 d8 and-masked save function is missing");
+  ok &= expect(summary.RemainingBoundaryNodes == 0,
+               "AArch64 d8 and-masked save left boundary nodes");
+  if (function == nullptr) {
+    return false;
+  }
+  ok &= expect(findStoreAtFrameOffset(*function, 24) == nullptr,
+               "and-masked frame resave was not erased");
+  ok &= expect(!hasRegisterReadInstructionNamed(*function, "z8"),
+               "and-masked preserved d8 save kept a z8 register read");
+  return ok &&
+         verifyOk(module,
+                  "module failed verifier after and-masked d8 save test");
+}
+
+bool testAArch64D8BitAssembledEscapedFrameSave() {
+  return runAArch64D8BitAssembledInterfaceCase(
+             /*readHighSlice=*/false, "interface-aarch64-d8-bit-dead",
+             "aarch64_d8_bit_assembled_dead") &&
+         runAArch64D8BitAssembledInterfaceCase(
+             /*readHighSlice=*/true, "interface-aarch64-d8-bit-high64",
+             "aarch64_d8_bit_assembled_high64") &&
+         runAArch64D8AndMaskedFrameResaveInterfaceCase();
+}
+
 } // namespace
 
 int main() {
@@ -8985,6 +9189,7 @@ int main() {
   ok &= testAArch64Udivti3ReturnsX0X1Pair();
   ok &= testAArch64Low128VectorParamStaysI128();
   ok &= testAArch64D8EscapedFrameCalleeSaved();
+  ok &= testAArch64D8BitAssembledEscapedFrameSave();
   ok &= testWin64Xmm6EscapedFrameCalleeSaved();
   ok &= testCyclicCalleeSavedSaveClosureInterface();
   return ok ? 0 : 1;

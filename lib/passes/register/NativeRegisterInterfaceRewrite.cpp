@@ -461,6 +461,22 @@ bool isPurePreservedCalleeSavedSaveValue(
       pure = pure && sawNonConstant;
       break;
     }
+    case llvm::Instruction::And: {
+      llvm::Value *operand = nullptr;
+      auto *lhs = llvm::dyn_cast<llvm::ConstantInt>(bin->getOperand(0));
+      auto *rhs = llvm::dyn_cast<llvm::ConstantInt>(bin->getOperand(1));
+      if (lhs != nullptr && rhs == nullptr) {
+        operand = bin->getOperand(1);
+      } else if (rhs != nullptr && lhs == nullptr) {
+        operand = bin->getOperand(0);
+      }
+      if (operand != nullptr) {
+        pure = isPurePreservedCalleeSavedSaveValue(
+            operand, frame, stores, escapedPtrOffsets, units, preserved,
+            visiting, sawBase);
+      }
+      break;
+    }
     case llvm::Instruction::Shl:
     case llvm::Instruction::LShr:
       if (llvm::isa<llvm::Constant>(bin->getOperand(1))) {

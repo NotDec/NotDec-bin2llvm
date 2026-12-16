@@ -84,3 +84,7 @@
 - **二次审计与独立复验**：
   - `git diff` 审计通过（无越界文件，全部位宽与健全性护栏完备）；
   - `./build/bin/native_register_summary_test`（47/47）、`./build/bin/native_register_demand_test`（82/82）、`./build/bin/native_register_interface_test`（82/82）全部 PASS（exit 0）。
+
+### 补充修正 P1b（2026-12-16）：追踪整宽入口经 `trunc/and/lshr+shl+or` 拼装后的实际观察位宽
+- **实测发现**：在真实 `O1/du::hash_insert_if_absent` `002-local-register-ssa-after.ll` 中，入口边界为 `notdec.reg.entry.i256(@z8, 0)`（256 位），经 `trunc` + `and 0xffffffff` 与 `lshr 32` + `trunc` + `shl 32` + `or` 拼装成 `i64` 存入逃逸帧槽；原逻辑未处理 `Instruction::And` 且直接拿 `boundary->BitWidth=256` 对比 `d8` 的 64 位 `UnaffectedMask` 导致拒绝。
+- **改动**：`lib/passes/register/NativeRegisterDemandAnalysis.cpp`（+101/-17）在 `provenPreservedCalleeSavedGlobalImpl` 追踪 `maxObservedBits` 并支持 `And` 常量掩码，叶节点按 `effectiveBits = min(boundary->BitWidth, maxObservedBits)` 校验 `UnaffectedMask` 与 `MayBeDefinedMask`；`lib/passes/register/NativeRegisterInterfaceRewrite.cpp`（+16）在 `isPurePreservedCalleeSavedSaveValue` 补充 `And` 常量掩码分支；两个单测文件新增正/反例（全 PASS）。

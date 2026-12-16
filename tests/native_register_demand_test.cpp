@@ -5874,6 +5874,111 @@ bool testAArch64D8SubRegDemandMasks() {
                                 "aarch64_d8_demand_wide");
 }
 
+bool runAArch64D8BitAssembledSaveDemandCase(
+    bool readHighSlice, const char *moduleName, const char *functionName) {
+  llvm::LLVMContext context;
+  llvm::Module module(moduleName, context);
+  module.setDataLayout("e-p:64:64");
+  attachAArch64SubRegDemandAbi(module, "__aarch64_d8_demand_test");
+  auto *i64 = llvm::Type::getInt64Ty(context);
+  auto *zType = llvm::IntegerType::get(context, 256);
+  auto *i8 = llvm::Type::getInt8Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  llvm::GlobalVariable *z8 =
+      createRegisterGlobal(module, "z8", zType, 0x5100, 32);
+  (void)createRegisterGlobal(module, "sp", i64, 0, 8);
+  llvm::FunctionCallee keep = module.getOrInsertFunction(
+      "notdec.register.native_frame.keep",
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {ptrType},
+                              false));
+  llvm::Function *escapeSink = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {i64}, false),
+      llvm::GlobalValue::ExternalLinkage, "aarch64_d8_bit_assembled_sink",
+      module);
+  llvm::Function *function = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false),
+      llvm::GlobalValue::InternalLinkage, functionName, module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Value *entryZ8 = notdec::bin2llvm::createNativeRegisterBoundary(
+      builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, z8, zType,
+      256, 0, nullptr, "z8.entry");
+  llvm::Value *part = builder.CreateLShr(
+      entryZ8, llvm::ConstantInt::get(zType, readHighSlice ? 64 : 32),
+      "z8.entry.part.shr");
+  llvm::Value *low = builder.CreateTrunc(entryZ8, i64, "z8.entry.trunc");
+  llvm::Value *wide = builder.CreateAnd(
+      low, llvm::ConstantInt::get(i64, 4294967295ULL), "z8.wide");
+  llvm::Value *partLow = builder.CreateTrunc(part, i64, "z8.part.trunc");
+  llvm::Value *shifted =
+      builder.CreateShl(partLow, llvm::ConstantInt::get(i64, 32),
+                        "z8.part.shl");
+  llvm::Value *assembled =
+      builder.CreateOr(wide, shifted, "z8.part.assembled");
+  llvm::AllocaInst *frame =
+      builder.CreateAlloca(llvm::ArrayType::get(i8, 64), nullptr,
+                           "notdec_stack.native");
+  builder.CreateCall(keep, {frame});
+  llvm::Value *slot = builder.CreateInBoundsGEP(
+      i8, frame, llvm::ConstantInt::get(i64, 16), "saved.d8.slot");
+  builder.CreateStore(assembled, slot);
+  llvm::Value *base = builder.CreatePtrToInt(frame, i64, "frame.base");
+  builder.CreateCall(escapeSink, {base});
+  builder.CreateRetVoid();
+
+  llvm::APInt full = llvm::APInt::getAllOnes(256);
+  llvm::APInt zero(256, 0);
+  llvm::APInt high192 = llvm::APInt::getHighBitsSet(256, 192);
+  llvm::APInt low64 = llvm::APInt::getLowBitsSet(256, 64);
+  overrideRegisterSummaryMasks(*function, "z8",
+                               readHighSlice ? low64 : zero, full, high192);
+
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  const auto *facts = functionFacts(summary, functionName);
+  bool ok = expect(facts != nullptr,
+                   "AArch64 d8 bit-assembled demand facts missing");
+  const auto *z8Facts =
+      facts != nullptr ? registerFacts(*facts, "z8") : nullptr;
+  ok &= expect(z8Facts != nullptr,
+               "AArch64 d8 bit-assembled z8 facts missing");
+  if (z8Facts != nullptr) {
+    if (!readHighSlice) {
+      ok &= expect(z8Facts->EntryObserved.getBitWidth() == 256 &&
+                       z8Facts->EntryObserved.isZero() &&
+                       z8Facts->EntryDemanded.isZero(),
+                   "bit-assembled d8 dead save polluted z8 observations");
+    } else {
+      llvm::APInt expectedObserved =
+          llvm::APInt::getLowBitsSet(256, 32) |
+          llvm::APInt::getLowBitsSet(256, 32).shl(64);
+      ok &= expect(z8Facts->EntryObserved.getBitWidth() == 256 &&
+                       z8Facts->EntryObserved == expectedObserved,
+                   "lshr 64 d8 bit-assembled save observed the wrong bits");
+      ok &= expect(
+          !(z8Facts->EntryObserved &
+            ~llvm::APInt::getLowBitsSet(256, 64)).isZero(),
+          "lshr 64 d8 bit-assembled save was not conservatively rejected");
+    }
+  }
+  return ok &&
+         verifyOk(module, "module failed verifier after AArch64 d8 bit test");
+}
+
+bool testAArch64D8BitAssembledSaveDemandMasks() {
+  return runAArch64D8BitAssembledSaveDemandCase(
+             /*readHighSlice=*/false, "demand-aarch64-d8-bit-assembled-dead",
+             "aarch64_d8_bit_assembled_dead") &&
+         runAArch64D8BitAssembledSaveDemandCase(
+             /*readHighSlice=*/true, "demand-aarch64-d8-bit-assembled-high64",
+             "aarch64_d8_bit_assembled_high64");
+}
+
 bool testWin64Xmm6SubRegDemandMasks() {
   return runWin64Xmm6DemandCase(SubRegDemandCase::DeadSave,
                                 "demand-win64-xmm6-dead",
@@ -6187,6 +6292,7 @@ int main() {
   ok &= testOutgoingNarrowStackStoreDemandsEntry();
   ok &= testOutgoingNarrowStackStoreCoveredAfterDoesNotDemandEntry();
   ok &= testAArch64D8SubRegDemandMasks();
+  ok &= testAArch64D8BitAssembledSaveDemandMasks();
   ok &= testWin64Xmm6SubRegDemandMasks();
   ok &= testCyclicCalleeSavedSaveClosureDemand();
   return ok ? 0 : 1;

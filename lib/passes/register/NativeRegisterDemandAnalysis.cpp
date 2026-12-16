@@ -1185,7 +1185,8 @@ private:
   bool provenPreservedCalleeSavedGlobalImpl(
       llvm::Value *value, llvm::Function &function, llvm::AllocaInst *frame,
       unsigned depth, std::set<const llvm::Value *> &visiting,
-      bool allowLowByteUsed, llvm::GlobalVariable *&resolvedGlobal) {
+      bool allowLowByteUsed, llvm::GlobalVariable *&resolvedGlobal,
+      unsigned maxObservedBits) {
     if (value == nullptr || depth > 32) {
       return false;
     }
@@ -1202,23 +1203,33 @@ private:
       ~EraseOnReturn() { Visited.erase(Key); }
     } eraseOnReturn{visiting, value};
 
-    auto sameGlobal = [&](llvm::Value *incoming) -> bool {
+    auto capObservedBits = [](unsigned current, unsigned limit) -> unsigned {
+      if (limit == 0) {
+        return current;
+      }
+      if (current == 0) {
+        return limit;
+      }
+      return std::min(current, limit);
+    };
+    auto sameGlobal = [&](llvm::Value *incoming,
+                          unsigned observedBits) -> bool {
       return provenPreservedCalleeSavedGlobalImpl(
           incoming, function, frame, depth + 1, visiting, allowLowByteUsed,
-          resolvedGlobal);
+          resolvedGlobal, observedBits);
     };
 
     if (auto *phi = llvm::dyn_cast<llvm::PHINode>(value)) {
       for (llvm::Value *incoming : phi->incoming_values()) {
-        if (!sameGlobal(incoming)) {
+        if (!sameGlobal(incoming, maxObservedBits)) {
           return false;
         }
       }
       return true;
     }
     if (auto *select = llvm::dyn_cast<llvm::SelectInst>(value)) {
-      if (!sameGlobal(select->getTrueValue()) ||
-          !sameGlobal(select->getFalseValue())) {
+      if (!sameGlobal(select->getTrueValue(), maxObservedBits) ||
+          !sameGlobal(select->getFalseValue(), maxObservedBits)) {
         return false;
       }
       return true;
@@ -1228,7 +1239,22 @@ private:
           !llvm::isa<llvm::TruncInst>(cast)) {
         return false;
       }
-      return sameGlobal(cast->getOperand(0));
+      unsigned nextObservedBits = maxObservedBits;
+      if (llvm::isa<llvm::TruncInst>(cast)) {
+        unsigned castWidth =
+            cast->getType()->isIntegerTy()
+                ? cast->getType()->getIntegerBitWidth()
+                : 0;
+        nextObservedBits = capObservedBits(maxObservedBits, castWidth);
+      } else {
+        llvm::Type *operandType = cast->getOperand(0)->getType();
+        unsigned operandWidth =
+            operandType != nullptr && operandType->isIntegerTy()
+                ? operandType->getIntegerBitWidth()
+                : 0;
+        nextObservedBits = capObservedBits(maxObservedBits, operandWidth);
+      }
+      return sameGlobal(cast->getOperand(0), nextObservedBits);
     }
     if (auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(value)) {
       switch (binary->getOpcode()) {
@@ -1239,18 +1265,67 @@ private:
             continue;
           }
           sawNonConstant = true;
-          if (!sameGlobal(operand)) {
+          if (!sameGlobal(operand, maxObservedBits)) {
             return false;
           }
         }
         return sawNonConstant;
       }
-      case llvm::Instruction::Shl:
-      case llvm::Instruction::LShr: {
-        if (!llvm::isa<llvm::ConstantInt>(binary->getOperand(1))) {
+      case llvm::Instruction::And: {
+        llvm::ConstantInt *maskConst = nullptr;
+        llvm::Value *operand = nullptr;
+        auto *lhs =
+            llvm::dyn_cast<llvm::ConstantInt>(binary->getOperand(0));
+        auto *rhs =
+            llvm::dyn_cast<llvm::ConstantInt>(binary->getOperand(1));
+        if (lhs != nullptr && rhs == nullptr) {
+          maskConst = lhs;
+          operand = binary->getOperand(1);
+        } else if (rhs != nullptr && lhs == nullptr) {
+          maskConst = rhs;
+          operand = binary->getOperand(0);
+        }
+        if (maskConst == nullptr || operand == nullptr) {
           return false;
         }
-        return sameGlobal(binary->getOperand(0));
+        unsigned activeBits = maskConst->getValue().getActiveBits();
+        unsigned nextObservedBits =
+            capObservedBits(maxObservedBits, activeBits);
+        return sameGlobal(operand, nextObservedBits);
+      }
+      case llvm::Instruction::Shl: {
+        auto *shiftConst =
+            llvm::dyn_cast<llvm::ConstantInt>(binary->getOperand(1));
+        if (shiftConst == nullptr) {
+          return false;
+        }
+        uint64_t shift = shiftConst->getValue().getLimitedValue();
+        unsigned nextObservedBits = maxObservedBits;
+        if (maxObservedBits != 0) {
+          if (maxObservedBits <= shift) {
+            return false;
+          }
+          nextObservedBits =
+              maxObservedBits - static_cast<unsigned>(shift);
+        }
+        return sameGlobal(binary->getOperand(0), nextObservedBits);
+      }
+      case llvm::Instruction::LShr: {
+        auto *shiftConst =
+            llvm::dyn_cast<llvm::ConstantInt>(binary->getOperand(1));
+        if (shiftConst == nullptr) {
+          return false;
+        }
+        uint64_t shift = shiftConst->getValue().getLimitedValue();
+        unsigned nextObservedBits = 0;
+        if (maxObservedBits != 0) {
+          uint64_t widened = static_cast<uint64_t>(maxObservedBits) + shift;
+          nextObservedBits =
+              widened > std::numeric_limits<unsigned>::max()
+                  ? std::numeric_limits<unsigned>::max()
+                  : static_cast<unsigned>(widened);
+        }
+        return sameGlobal(binary->getOperand(0), nextObservedBits);
       }
       default:
         return false;
@@ -1283,7 +1358,7 @@ private:
         return false;
       }
       for (llvm::StoreInst *store : reachingStores) {
-        if (!sameGlobal(store->getValueOperand())) {
+        if (!sameGlobal(store->getValueOperand(), maxObservedBits)) {
           return false;
         }
       }
@@ -1311,15 +1386,19 @@ private:
       return false;
     }
     unsigned width = widthIt->second;
-    llvm::APInt boundaryMask =
-        llvm::APInt::getLowBitsSet(width, boundary->BitWidth);
+    unsigned effectiveBits = boundary->BitWidth;
+    if (maxObservedBits > 0 && maxObservedBits < effectiveBits) {
+      effectiveBits = maxObservedBits;
+    }
+    llvm::APInt effectiveMask =
+        llvm::APInt::getLowBitsSet(width, effectiveBits);
     llvm::APInt unaffectedMask = llvm::APInt::getAllOnes(width);
     auto unaffectedIt = Abi.UnaffectedMasks.find(unitIt->second.Name);
     if (unaffectedIt != Abi.UnaffectedMasks.end() &&
         unaffectedIt->second.getBitWidth() != 0) {
       unaffectedMask = normalize(unaffectedIt->second, width);
     }
-    if ((unaffectedMask & boundaryMask) != boundaryMask) {
+    if ((unaffectedMask & effectiveMask) != effectiveMask) {
       return false;
     }
     const SummaryRegisterFact *fact = factFor(&function, boundary->Global);
@@ -1339,7 +1418,7 @@ private:
     // 无重叠 load 时开启：低字节入口读存在于别处时，这条死序言保存仍不
     // 是任何观察者的来源。
     if ((lowByteUsed && !allowLowByteUsed) ||
-        !(normalize(fact->MayBeDefinedMask, width) & boundaryMask).isZero()) {
+        !(normalize(fact->MayBeDefinedMask, width) & effectiveMask).isZero()) {
       return false;
     }
     if (resolvedGlobal != nullptr && resolvedGlobal != boundary->Global) {
@@ -1355,10 +1434,15 @@ private:
       llvm::Value *value, llvm::Function &function, llvm::AllocaInst *frame,
       unsigned depth, std::set<const llvm::Value *> &visiting,
       bool allowLowByteUsed = false) {
+    unsigned maxObservedBits =
+        value != nullptr && value->getType() != nullptr &&
+                value->getType()->isIntegerTy()
+            ? value->getType()->getIntegerBitWidth()
+            : 0;
     llvm::GlobalVariable *resolved = nullptr;
     if (!provenPreservedCalleeSavedGlobalImpl(
             value, function, frame, depth, visiting, allowLowByteUsed,
-            resolved) ||
+            resolved, maxObservedBits) ||
         resolved == nullptr) {
       return nullptr;
     }
