@@ -5886,6 +5886,222 @@ bool testWin64Xmm6SubRegDemandMasks() {
                                 "win64_xmm6_demand_clobber");
 }
 
+void attachAArch64CyclicCalleeSavedDemandAbi(llvm::Module &module,
+                                             const char *prototypeName) {
+  notdec::bin2llvm::NativeAbiSpec abi;
+  abi.PrototypeName = prototypeName;
+  abi.StackPointerRegister = "sp";
+  abi.StackPointerSpace = "register";
+  for (unsigned index = 0; index < 8; ++index) {
+    notdec::bin2llvm::NativeAbiParamEntry input;
+    input.MinSize = 1;
+    input.MaxSize = 8;
+    input.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+    input.Storage.Name = "x" + std::to_string(index);
+    abi.Inputs.push_back(input);
+  }
+  for (const char *name : {"x0", "x1"}) {
+    notdec::bin2llvm::NativeAbiParamEntry output;
+    output.MinSize = 1;
+    output.MaxSize = 8;
+    output.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+    output.Storage.Name = name;
+    abi.Outputs.push_back(output);
+  }
+  for (const char *name : {"x23", "x24"}) {
+    notdec::bin2llvm::NativeAbiEffect unaffected;
+    unaffected.Kind = notdec::bin2llvm::NativeAbiEffectKind::Unaffected;
+    unaffected.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+    unaffected.Storage.Name = name;
+    abi.Effects.push_back(unaffected);
+  }
+  for (const char *name : {"x0", "x1", "x8"}) {
+    notdec::bin2llvm::NativeAbiEffect killed;
+    killed.Kind = notdec::bin2llvm::NativeAbiEffectKind::KilledByCall;
+    killed.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+    killed.Storage.Name = name;
+    abi.Effects.push_back(killed);
+  }
+  notdec::bin2llvm::attachNativeAbiMetadata(module, abi);
+}
+
+enum class CyclicCalleeSavedDemandCase {
+  LoopResave,
+  PureCycleNoBase,
+  MixedConstant,
+  MixedRegister,
+};
+
+// 逃逸栈帧上的循环 callee-saved 保存/恢复链：
+// - LoopResave 正例：store x23.entry -> frame+160，循环 phi 合并 x23.entry
+//   与 reload 并写回 frame+160；协同归纳闭合后两条保存都被判为已证保留，
+//   x23 不得进入 EntryObserved/EntryDemanded。
+// - PureCycleNoBase 负例：环路无任何 entry(@x23) 值基例（select 的条件才
+//   来自 x23.entry），纯环不得被当成已证保留，x23 必须被观察。
+// - MixedConstant 负例：环路 PHI 混入常量 0，必须拒绝，x23 被观察。
+// - MixedRegister 负例：环路 PHI 混入 x24.entry，必须拒绝，x23/x24 被观察。
+bool runCyclicCalleeSavedDemandCase(CyclicCalleeSavedDemandCase mode,
+                                    const char *moduleName,
+                                    const char *functionName) {
+  llvm::LLVMContext context;
+  llvm::Module module(moduleName, context);
+  module.setDataLayout("e-p:64:64");
+  attachAArch64CyclicCalleeSavedDemandAbi(module,
+                                          "__aarch64_cyclic_demand_test");
+  auto *i1 = llvm::Type::getInt1Ty(context);
+  auto *i8 = llvm::Type::getInt8Ty(context);
+  auto *i64 = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  llvm::GlobalVariable *x23 = createRegisterGlobal(module, "x23");
+  llvm::GlobalVariable *x24 = createRegisterGlobal(module, "x24");
+  (void)createRegisterGlobal(module, "sp");
+  auto *escapeSink = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {i64}, false),
+      llvm::GlobalValue::ExternalLinkage, "cyclic_demand_escape_sink", module);
+  llvm::FunctionCallee keep = module.getOrInsertFunction(
+      "notdec.register.native_frame.keep",
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {ptrType},
+                              false));
+  llvm::Function *function = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false),
+      llvm::GlobalValue::InternalLinkage, functionName, module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::BasicBlock *loop =
+      llvm::BasicBlock::Create(context, "loop", function);
+
+  if (mode == CyclicCalleeSavedDemandCase::PureCycleNoBase) {
+    llvm::IRBuilder<> entryBuilder(entry);
+    entryBuilder.CreateRetVoid();
+    // 不可达自环块：储存槽上的值图只剩 load/phi/select 环，没有任何
+    // entry 寄存器基例；只有 select 的条件来自 x23.entry。
+    llvm::IRBuilder<> loopBuilder(loop);
+    llvm::PHINode *phi = loopBuilder.CreatePHI(i64, 1, "x23.phi");
+    llvm::Value *condition = notdec::bin2llvm::createNativeRegisterBoundary(
+        loopBuilder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, x23,
+        i1, 1, 0, nullptr, "x23.cond");
+    llvm::AllocaInst *frame = loopBuilder.CreateAlloca(
+        llvm::ArrayType::get(i8, 256), nullptr, "notdec_stack.native");
+    loopBuilder.CreateCall(keep, {frame});
+    llvm::Value *slot = loopBuilder.CreateInBoundsGEP(
+        i8, frame, {loopBuilder.getInt64(160)}, "x23.slot");
+    llvm::Value *reload =
+        loopBuilder.CreateLoad(i64, slot, "x23.reload");
+    phi->addIncoming(reload, loop);
+    llvm::Value *selected =
+        loopBuilder.CreateSelect(condition, phi, reload, "x23.selected");
+    loopBuilder.CreateStore(selected, slot);
+    llvm::Value *base =
+        loopBuilder.CreatePtrToInt(frame, i64, "frame.base");
+    llvm::Value *escaped = loopBuilder.CreateAdd(
+        base, loopBuilder.getInt64(160), "frame.escape");
+    loopBuilder.CreateCall(escapeSink, {escaped});
+    loopBuilder.CreateBr(loop);
+  } else {
+    llvm::Value *entryX23 = nullptr;
+    llvm::AllocaInst *frame = nullptr;
+    llvm::Value *slot = nullptr;
+    {
+      llvm::IRBuilder<> builder(entry);
+      entryX23 = notdec::bin2llvm::createNativeRegisterBoundary(
+          builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, x23,
+          i64, 64, 0, nullptr, "x23.entry");
+      frame = builder.CreateAlloca(llvm::ArrayType::get(i8, 256), nullptr,
+                                   "notdec_stack.native");
+      builder.CreateCall(keep, {frame});
+      slot = builder.CreateInBoundsGEP(i8, frame, {builder.getInt64(160)},
+                                       "x23.slot");
+      builder.CreateStore(entryX23, slot);
+      llvm::Value *base =
+          builder.CreatePtrToInt(frame, i64, "frame.base");
+      llvm::Value *escaped =
+          builder.CreateAdd(base, builder.getInt64(160), "frame.escape");
+      builder.CreateCall(escapeSink, {escaped});
+      builder.CreateBr(loop);
+    }
+    llvm::IRBuilder<> builder(loop);
+    llvm::PHINode *phi = builder.CreatePHI(i64, 2, "x23.phi");
+    if (mode == CyclicCalleeSavedDemandCase::MixedRegister) {
+      llvm::Value *entryX24 = notdec::bin2llvm::createNativeRegisterBoundary(
+          builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, x24,
+          i64, 64, 0, nullptr, "x24.entry");
+      phi->addIncoming(entryX23, entry);
+      phi->addIncoming(entryX24, loop);
+    } else {
+      builder.CreateStore(phi, slot);
+      llvm::Value *reload = builder.CreateLoad(i64, slot, "x23.reload");
+      if (mode == CyclicCalleeSavedDemandCase::MixedConstant) {
+        phi->addIncoming(entryX23, entry);
+        phi->addIncoming(llvm::ConstantInt::get(i64, 0), loop);
+      } else {
+        phi->addIncoming(entryX23, entry);
+        phi->addIncoming(reload, loop);
+      }
+    }
+    if (mode == CyclicCalleeSavedDemandCase::MixedRegister) {
+      builder.CreateStore(phi, slot);
+      (void)builder.CreateLoad(i64, slot, "x23.reload");
+    }
+    builder.CreateBr(loop);
+  }
+
+  overrideRegisterSummaryMasks(*function, "x23", llvm::APInt(64, 0),
+                               llvm::APInt::getAllOnes(64), llvm::APInt(64, 0));
+  overrideRegisterSummaryMasks(*function, "x24", llvm::APInt(64, 0),
+                               llvm::APInt::getAllOnes(64), llvm::APInt(64, 0));
+
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  const auto *facts = functionFacts(summary, functionName);
+  bool ok = expect(facts != nullptr,
+                   "cyclic callee-saved demand function facts missing");
+  const auto *x23Facts =
+      facts != nullptr ? registerFacts(*facts, "x23") : nullptr;
+  ok &= expect(x23Facts != nullptr,
+               "cyclic callee-saved x23 demand facts missing");
+  if (x23Facts != nullptr) {
+    if (mode == CyclicCalleeSavedDemandCase::LoopResave) {
+      ok &= expect(x23Facts->EntryObserved.getBitWidth() == 64 &&
+                       x23Facts->EntryObserved.isZero() &&
+                       x23Facts->EntryDemanded.isZero(),
+                   "cyclic callee-saved save/restore loop was not proven "
+                   "preserved");
+    } else {
+      ok &= expect(!x23Facts->EntryObserved.isZero(),
+                   "cyclic callee-saved negative case was mistakenly "
+                   "accepted as preserved");
+    }
+  }
+  if (mode == CyclicCalleeSavedDemandCase::MixedRegister && facts != nullptr) {
+    const auto *x24Facts = registerFacts(*facts, "x24");
+    ok &= expect(x24Facts != nullptr,
+                 "cyclic callee-saved x24 demand facts missing");
+    ok &= expect(x24Facts != nullptr && !x24Facts->EntryObserved.isZero(),
+                 "mixed-register cyclic save was mistakenly accepted");
+  }
+  return ok &&
+         verifyOk(module, "module failed verifier after cyclic demand test");
+}
+
+bool testCyclicCalleeSavedSaveClosureDemand() {
+  return runCyclicCalleeSavedDemandCase(
+             CyclicCalleeSavedDemandCase::LoopResave,
+             "demand-cyclic-loop-resave", "cyclic_loop_resave") &&
+         runCyclicCalleeSavedDemandCase(
+             CyclicCalleeSavedDemandCase::PureCycleNoBase,
+             "demand-cyclic-pure-cycle", "cyclic_pure_cycle") &&
+         runCyclicCalleeSavedDemandCase(
+             CyclicCalleeSavedDemandCase::MixedConstant,
+             "demand-cyclic-mixed-constant", "cyclic_mixed_constant") &&
+         runCyclicCalleeSavedDemandCase(
+             CyclicCalleeSavedDemandCase::MixedRegister,
+             "demand-cyclic-mixed-register", "cyclic_mixed_register");
+}
+
 } // namespace
 
 int main() {
@@ -5972,5 +6188,6 @@ int main() {
   ok &= testOutgoingNarrowStackStoreCoveredAfterDoesNotDemandEntry();
   ok &= testAArch64D8SubRegDemandMasks();
   ok &= testWin64Xmm6SubRegDemandMasks();
+  ok &= testCyclicCalleeSavedSaveClosureDemand();
   return ok ? 0 : 1;
 }

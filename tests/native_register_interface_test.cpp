@@ -8616,6 +8616,290 @@ bool testWin64Xmm6EscapedFrameCalleeSaved() {
              SubRegCalleeSavedCase::LowClobber);
 }
 
+void attachAArch64CyclicCalleeSavedInterfaceAbi(
+    llvm::Module &module, const char *prototypeName) {
+  notdec::bin2llvm::NativeAbiSpec abi;
+  abi.PrototypeName = prototypeName;
+  abi.StackPointerRegister = "sp";
+  abi.StackPointerSpace = "register";
+  for (unsigned index = 0; index < 8; ++index) {
+    notdec::bin2llvm::NativeAbiParamEntry input;
+    input.MinSize = 1;
+    input.MaxSize = 8;
+    input.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+    input.Storage.Name = "x" + std::to_string(index);
+    abi.Inputs.push_back(input);
+  }
+  for (const char *name : {"x0", "x1"}) {
+    notdec::bin2llvm::NativeAbiParamEntry output;
+    output.MinSize = 1;
+    output.MaxSize = 8;
+    output.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+    output.Storage.Name = name;
+    abi.Outputs.push_back(output);
+  }
+  for (const char *name : {"x23", "x24"}) {
+    notdec::bin2llvm::NativeAbiEffect unaffected;
+    unaffected.Kind = notdec::bin2llvm::NativeAbiEffectKind::Unaffected;
+    unaffected.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+    unaffected.Storage.Name = name;
+    abi.Effects.push_back(unaffected);
+  }
+  for (const char *name : {"x0", "x1", "x8"}) {
+    notdec::bin2llvm::NativeAbiEffect killed;
+    killed.Kind = notdec::bin2llvm::NativeAbiEffectKind::KilledByCall;
+    killed.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+    killed.Storage.Name = name;
+    abi.Effects.push_back(killed);
+  }
+  notdec::bin2llvm::attachNativeAbiMetadata(module, abi);
+}
+
+const llvm::StoreInst *
+findStoreAtFrameOffset(const llvm::Function &function, uint64_t wanted) {
+  for (const llvm::Instruction &inst : llvm::instructions(function)) {
+    const auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst);
+    if (store == nullptr) {
+      continue;
+    }
+    const auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(
+        store->getPointerOperand());
+    if (gep == nullptr || gep->getNumOperands() < 2) {
+      continue;
+    }
+    const auto *base = llvm::dyn_cast<llvm::AllocaInst>(
+        gep->getPointerOperand());
+    if (base == nullptr || !base->hasName() ||
+        !base->getName().starts_with("notdec_stack.native")) {
+      continue;
+    }
+    const auto *index =
+        llvm::dyn_cast<llvm::ConstantInt>(gep->getOperand(1));
+    if (index != nullptr && index->getZExtValue() == wanted) {
+      return store;
+    }
+  }
+  return nullptr;
+}
+
+void overrideInterfaceSummaryMasks(llvm::Function &function,
+                                   llvm::StringRef unitName,
+                                   const llvm::APInt &mayUseEntryMask,
+                                   const llvm::APInt &mayBeEntryMask,
+                                   const llvm::APInt &mayBeDefinedMask) {
+  llvm::LLVMContext &context = function.getContext();
+  std::vector<llvm::Metadata *> units;
+  if (llvm::MDNode *summary =
+          function.getMetadata("notdec.register.summary")) {
+    for (const llvm::MDOperand &operand : summary->operands()) {
+      auto *node = llvm::dyn_cast_or_null<llvm::MDNode>(operand.get());
+      if (node == nullptr) {
+        continue;
+      }
+      llvm::StringRef name;
+      for (const llvm::MDOperand &field : node->operands()) {
+        auto *text = llvm::dyn_cast_or_null<llvm::MDString>(field.get());
+        if (text != nullptr && text->getString().starts_with("name=")) {
+          name = text->getString().drop_front(5);
+          break;
+        }
+      }
+      if (name != unitName) {
+        units.push_back(node);
+      }
+    }
+  }
+  auto booleanField = [](llvm::StringRef name, const llvm::APInt &mask) {
+    return (name + (mask.isZero() ? "=false" : "=true")).str();
+  };
+  llvm::Metadata *fields[] = {
+      llvm::MDString::get(context, "name=" + unitName.str()),
+      llvm::MDString::get(context,
+                          booleanField("may_use_entry", mayUseEntryMask)),
+      llvm::MDString::get(
+          context, "may_use_entry_mask=" + maskHex(mayUseEntryMask)),
+      llvm::MDString::get(context,
+                          booleanField("may_be_entry", mayBeEntryMask)),
+      llvm::MDString::get(
+          context, "may_be_entry_mask=" + maskHex(mayBeEntryMask)),
+      llvm::MDString::get(context,
+                          booleanField("may_be_defined", mayBeDefinedMask)),
+      llvm::MDString::get(
+          context, "may_be_defined_mask=" + maskHex(mayBeDefinedMask)),
+      llvm::MDString::get(context, "live_out=false"),
+  };
+  units.push_back(llvm::MDNode::get(context, fields));
+  function.setMetadata("notdec.register.summary",
+                       llvm::MDNode::get(context, units));
+}
+
+enum class CyclicCalleeSavedInterfaceCase {
+  LoopResaveCleanup,
+  FrameLoadCycleCleanup,
+  MixedConstantRetained,
+};
+
+// 逃逸帧循环 callee-saved 保存/恢复链：
+// - LoopResaveCleanup 正例：entry 保存 x23 到 frame+160，循环 phi 把
+//   x23.entry 与 reload 合并后写回 frame+160；eraseDeadNativeFrameSaves
+//   必须清理整条死保存链，最终无 @x23 寄存器读且 verifier 通过。
+// - FrameLoadCycleCleanup 正例：循环 load frame+160 经 phi 写回 frame+160，
+//   另有一条未被 load 的 frame+168 保存值直接来自 reload；该保存值的
+//   frameLoad 到达写证明必须沿 load/phi/store 环回到自身并接受，成功删除
+//   frame+168 的死保存。
+// - MixedConstantRetained 负例：环路 PHI 混入常量 0（经整型 select 混入，
+//   条件来自非寄存器全局，确保后续栈清理不会把它当成纯寄存器 spill 删掉），
+//   必须保守保留 frame+160 的循环保存，不能误删。
+bool runCyclicCalleeSavedInterfaceCase(CyclicCalleeSavedInterfaceCase mode,
+                                       const char *moduleName,
+                                       const char *functionName) {
+  llvm::LLVMContext context;
+  llvm::Module module(moduleName, context);
+  module.setDataLayout("e-p:64:64");
+  attachAArch64CyclicCalleeSavedInterfaceAbi(
+      module, "__aarch64_cyclic_interface_test");
+  auto *i8 = llvm::Type::getInt8Ty(context);
+  auto *i1 = llvm::Type::getInt1Ty(context);
+  auto *i64 = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  llvm::GlobalVariable *x23 = createRegisterGlobal(module, "x23");
+  (void)createRegisterGlobal(module, "x24");
+  (void)createRegisterGlobal(module, "sp");
+  auto *escapeSink = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {i64}, false),
+      llvm::GlobalValue::ExternalLinkage, "cyclic_interface_escape_sink",
+      module);
+  llvm::FunctionCallee keep = module.getOrInsertFunction(
+      "notdec.register.native_frame.keep",
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {ptrType},
+                              false));
+  llvm::Function *function = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false),
+      llvm::GlobalValue::InternalLinkage, functionName, module);
+  auto *loopCondition = new llvm::GlobalVariable(
+      module, i1, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "cyclic_interface_loop_condition");
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::BasicBlock *loop =
+      llvm::BasicBlock::Create(context, "loop", function);
+  llvm::BasicBlock *exit =
+      llvm::BasicBlock::Create(context, "exit", function);
+
+  llvm::Value *entryX23 = nullptr;
+  llvm::Value *slot = nullptr;
+  llvm::AllocaInst *frame = nullptr;
+  {
+    llvm::IRBuilder<> builder(entry);
+    llvm::Function *partialReadX23 =
+        notdec::bin2llvm::getOrInsertNativeRegisterPartialRead(
+            module, ptrType, i64, 64, 64);
+    entryX23 = builder.CreateCall(
+        partialReadX23, {x23, builder.getInt64(0)}, "x23.entry");
+    frame = builder.CreateAlloca(
+        llvm::ArrayType::get(i8, 256), nullptr, "notdec_stack.native");
+    builder.CreateCall(keep, {frame});
+    slot = builder.CreateInBoundsGEP(i8, frame, {builder.getInt64(160)},
+                                     "x23.slot");
+    builder.CreateStore(entryX23, slot);
+    builder.CreateBr(loop);
+  }
+  {
+    llvm::IRBuilder<> builder(loop);
+    llvm::PHINode *phi = builder.CreatePHI(i64, 2, "x23.phi");
+    if (mode == CyclicCalleeSavedInterfaceCase::MixedConstantRetained) {
+      llvm::Value *mixedCondition =
+          builder.CreateLoad(i1, loopCondition, "mixed.cond");
+      llvm::Value *mixedValue = builder.CreateSelect(
+          mixedCondition, llvm::ConstantInt::get(i64, 0), entryX23,
+          "x23.mixed");
+      builder.CreateStore(phi, slot);
+      (void)builder.CreateLoad(i64, slot, "x23.reload");
+      phi->addIncoming(entryX23, entry);
+      phi->addIncoming(mixedValue, loop);
+    } else if (mode ==
+               CyclicCalleeSavedInterfaceCase::FrameLoadCycleCleanup) {
+      llvm::Value *reload = builder.CreateLoad(i64, slot, "x23.reload");
+      builder.CreateStore(phi, slot);
+      llvm::Value *slotB = builder.CreateInBoundsGEP(
+          i8, frame, {builder.getInt64(168)}, "x23.extra.slot");
+      builder.CreateStore(reload, slotB);
+      phi->addIncoming(entryX23, entry);
+      phi->addIncoming(reload, loop);
+    } else {
+      builder.CreateStore(phi, slot);
+      llvm::Value *reload = builder.CreateLoad(i64, slot, "x23.reload");
+      phi->addIncoming(entryX23, entry);
+      phi->addIncoming(reload, loop);
+    }
+    llvm::Value *take =
+        builder.CreateLoad(i1, loopCondition, "loop.take");
+    builder.CreateCondBr(take, exit, loop);
+  }
+  {
+    llvm::IRBuilder<> builder(exit);
+    llvm::Value *base = builder.CreatePtrToInt(frame, i64, "frame.base");
+    llvm::Value *escaped =
+        builder.CreateAdd(base, builder.getInt64(16), "frame.escape");
+    builder.CreateCall(escapeSink, {escaped});
+    builder.CreateRetVoid();
+  }
+
+  notdec::bin2llvm::NativeRegisterSummaryOptions summaryOptions;
+  summaryOptions.AttachMetadata = true;
+  (void)notdec::bin2llvm::runNativeRegisterSummary(module, summaryOptions);
+  // 手工构造未做局部 SSA 的逃逸帧循环形态：固定 Phase 1 的 preserved
+  // 事实（MayUseEntry=0、MayBeDefined=0）后直接验证 eraseDead 的协同归纳。
+  overrideInterfaceSummaryMasks(*function, "x23", llvm::APInt(64, 0),
+                                llvm::APInt::getAllOnes(64),
+                                llvm::APInt(64, 0));
+  overrideInterfaceSummaryMasks(*function, "x24", llvm::APInt(64, 0),
+                                llvm::APInt::getAllOnes(64),
+                                llvm::APInt(64, 0));
+  notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  function = module.getFunction(functionName);
+  bool ok = expect(function != nullptr,
+                   "cyclic callee-saved interface function is missing");
+  if (function == nullptr) {
+    return false;
+  }
+  if (mode == CyclicCalleeSavedInterfaceCase::LoopResaveCleanup) {
+    ok &= expect(!hasRegisterReadInstruction(*function, x23),
+                 "cyclic callee-saved loop resave kept an x23 register read");
+    ok &= expect(!hasRegisterStore(*function, "x23"),
+                 "cyclic callee-saved loop resave kept an x23 register write");
+    ok &= expect(findStoreAtFrameOffset(*function, 160) == nullptr,
+                 "cyclic callee-saved loop resave kept a dead frame save");
+  } else if (mode ==
+             CyclicCalleeSavedInterfaceCase::FrameLoadCycleCleanup) {
+    ok &= expect(findStoreAtFrameOffset(*function, 168) == nullptr,
+                 "cyclic frame-load save chain was not deleted");
+  } else {
+    ok &= expect(findStoreAtFrameOffset(*function, 160) != nullptr,
+                 "constant-mixed cyclic save was deleted conservatively");
+  }
+  return ok &&
+         verifyOk(module, "module failed verifier after cyclic interface test");
+}
+
+bool testCyclicCalleeSavedSaveClosureInterface() {
+  return runCyclicCalleeSavedInterfaceCase(
+             CyclicCalleeSavedInterfaceCase::LoopResaveCleanup,
+             "interface-cyclic-loop-resave", "cyclic_loop_resave_callee") &&
+         runCyclicCalleeSavedInterfaceCase(
+             CyclicCalleeSavedInterfaceCase::FrameLoadCycleCleanup,
+             "interface-cyclic-frame-load-cycle",
+             "cyclic_frame_load_cycle_callee") &&
+         runCyclicCalleeSavedInterfaceCase(
+             CyclicCalleeSavedInterfaceCase::MixedConstantRetained,
+             "interface-cyclic-mixed-constant",
+             "cyclic_mixed_constant_callee");
+}
+
 } // namespace
 
 int main() {
@@ -8702,5 +8986,6 @@ int main() {
   ok &= testAArch64Low128VectorParamStaysI128();
   ok &= testAArch64D8EscapedFrameCalleeSaved();
   ok &= testWin64Xmm6EscapedFrameCalleeSaved();
+  ok &= testCyclicCalleeSavedSaveClosureInterface();
   return ok ? 0 : 1;
 }

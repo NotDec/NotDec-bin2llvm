@@ -235,7 +235,7 @@ bool isPurePreservedCalleeSavedSaveValue(
     llvm::ArrayRef<int64_t> escapedPtrOffsets,
     const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
     const std::map<std::string, llvm::APInt> &preserved,
-    llvm::SmallPtrSetImpl<llvm::Value *> &visiting);
+    llvm::SmallPtrSetImpl<llvm::Value *> &visiting, bool &sawBase);
 
 // 帧 load 的到达写证明：只沿 load 之前的反向 CFG 找覆盖
 // [loadOffset, loadOffset+loadSize) 的最近写。load 之后对同槽的复用写不在
@@ -248,7 +248,7 @@ bool frameLoadReadsPureReachingStores(
     llvm::ArrayRef<int64_t> escapedPtrOffsets,
     const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
     const std::map<std::string, llvm::APInt> &preserved,
-    llvm::SmallPtrSetImpl<llvm::Value *> &visiting) {
+    llvm::SmallPtrSetImpl<llvm::Value *> &visiting, bool &sawBase) {
   if (loadSize == 0 || loadSize > 64 || load.getParent() == nullptr) {
     return false;
   }
@@ -285,7 +285,7 @@ bool frameLoadReadsPureReachingStores(
       sawStore = true;
       if (!isPurePreservedCalleeSavedSaveValue(
               store->getValueOperand(), frame, stores, escapedPtrOffsets, units,
-              preserved, visiting)) {
+              preserved, visiting, sawBase)) {
         impure = true;
         return false;
       }
@@ -349,17 +349,22 @@ bool frameLoadReadsPureReachingStores(
 // 寄存器全局；或从本帧任意常量偏移读回（该区间没有直接取址逃逸，且 load
 // 之前的到达写全部递归满足本条件）；或所有 incoming 都来自同一条保存链的
 // PHI/Select；或位拆分重组的 ZExt/Trunc/Or/Shl(const)/LShr(const)。
-// 循环通过 visiting 截断；共享子值在递归返回后移出 visiting，避免把 DAG
-// 误判成环。
+// 循环通过 visiting 截断（DFS 栈回边直接返回 true，由其余叶节点决定）；
+// sawBase 记录是否真的碰到已证保留的寄存器读叶节点，顶层要求它非零以
+// 拒绝纯环无基例。共享子值在递归返回后移出 visiting，避免把 DAG 误判成环。
 bool isPurePreservedCalleeSavedSaveValue(
     llvm::Value *value, llvm::AllocaInst *frame,
     const FrameStoresByBlock &stores,
     llvm::ArrayRef<int64_t> escapedPtrOffsets,
     const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
     const std::map<std::string, llvm::APInt> &preserved,
-    llvm::SmallPtrSetImpl<llvm::Value *> &visiting) {
-  if (value == nullptr || !visiting.insert(value).second) {
+    llvm::SmallPtrSetImpl<llvm::Value *> &visiting, bool &sawBase) {
+  if (value == nullptr) {
     return false;
+  }
+  if (!visiting.insert(value).second) {
+    // 命中当前 DFS 栈回边：环上的值由其余非回边叶节点决定，不置 sawBase。
+    return true;
   }
   bool pure = false;
   if (auto *load = llvm::dyn_cast<llvm::LoadInst>(value)) {
@@ -374,6 +379,9 @@ bool isPurePreservedCalleeSavedSaveValue(
       pure = unitIt != units.end() && preservedIt != preserved.end() &&
              preservedIt->second.getBitWidth() != 0 &&
              preservedIt->second.isAllOnes();
+      if (pure) {
+        sawBase = true;
+      }
     } else {
       int64_t loadOffset = 0;
       if (constantAllocaOffset(load->getPointerOperand(), frame, loadOffset)) {
@@ -386,7 +394,7 @@ bool isPurePreservedCalleeSavedSaveValue(
                                               escapedPtrOffsets)) {
           pure = frameLoadReadsPureReachingStores(
               *load, loadOffset, loadSize, frame, stores, escapedPtrOffsets,
-              units, preserved, visiting);
+              units, preserved, visiting, sawBase);
         }
       }
     }
@@ -404,17 +412,17 @@ bool isPurePreservedCalleeSavedSaveValue(
         pure = readMask.getBitWidth() != 0 && !readMask.isZero() &&
                preservedMask.getBitWidth() == readMask.getBitWidth() &&
                (preservedMask & readMask) == readMask;
+        if (pure) {
+          sawBase = true;
+        }
       }
     }
   } else if (auto *phi = llvm::dyn_cast<llvm::PHINode>(value)) {
     pure = true;
     for (llvm::Value *incoming : phi->incoming_values()) {
-      if (incoming == phi) {
-        continue;
-      }
       if (!isPurePreservedCalleeSavedSaveValue(
               incoming, frame, stores, escapedPtrOffsets, units, preserved,
-              visiting)) {
+              visiting, sawBase)) {
         pure = false;
         break;
       }
@@ -422,16 +430,16 @@ bool isPurePreservedCalleeSavedSaveValue(
   } else if (auto *select = llvm::dyn_cast<llvm::SelectInst>(value)) {
     pure = isPurePreservedCalleeSavedSaveValue(
                select->getTrueValue(), frame, stores, escapedPtrOffsets, units,
-               preserved, visiting) &&
+               preserved, visiting, sawBase) &&
            isPurePreservedCalleeSavedSaveValue(
                select->getFalseValue(), frame, stores, escapedPtrOffsets,
-               units, preserved, visiting);
+               units, preserved, visiting, sawBase);
   } else if (auto *cast = llvm::dyn_cast<llvm::CastInst>(value)) {
     if (cast->getOpcode() == llvm::Instruction::ZExt ||
         cast->getOpcode() == llvm::Instruction::Trunc) {
       pure = isPurePreservedCalleeSavedSaveValue(
           cast->getOperand(0), frame, stores, escapedPtrOffsets, units,
-          preserved, visiting);
+          preserved, visiting, sawBase);
     }
   } else if (auto *bin = llvm::dyn_cast<llvm::BinaryOperator>(value)) {
     switch (bin->getOpcode()) {
@@ -445,7 +453,7 @@ bool isPurePreservedCalleeSavedSaveValue(
         sawNonConstant = true;
         if (!isPurePreservedCalleeSavedSaveValue(
                 operand, frame, stores, escapedPtrOffsets, units, preserved,
-                visiting)) {
+                visiting, sawBase)) {
           pure = false;
           break;
         }
@@ -458,7 +466,7 @@ bool isPurePreservedCalleeSavedSaveValue(
       if (llvm::isa<llvm::Constant>(bin->getOperand(1))) {
         pure = isPurePreservedCalleeSavedSaveValue(
             bin->getOperand(0), frame, stores, escapedPtrOffsets, units,
-            preserved, visiting);
+            preserved, visiting, sawBase);
       }
       break;
     default:
@@ -750,9 +758,11 @@ uint64_t eraseDeadNativeFrameSaves(
           continue;
         }
         llvm::SmallPtrSet<llvm::Value *, 8> visiting;
+        bool sawBase = false;
         if (!isPurePreservedCalleeSavedSaveValue(
                 storedValue, frame, storesByBlock, escapedPtrOffsets, units,
-                *preserved, visiting)) {
+                *preserved, visiting, sawBase) ||
+            !sawBase) {
           continue;
         }
         forgetStore(store);

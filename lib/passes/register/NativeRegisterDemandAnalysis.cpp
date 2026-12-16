@@ -1176,22 +1176,25 @@ private:
     return false;
   }
 
-  // 多跳 / PHI / Select / 位拆分重组后的 preserved callee-saved 值溯源。
-  // 返回该值最终唯一对应的、已证保留的寄存器 GlobalVariable；无法证明时
-  // 返回 nullptr。visiting 按当前递归路径共享，返回前 erase，避免 DAG 上
-  // 同一个值在兄弟分支出现时被误判成环。
-  llvm::GlobalVariable *provenPreservedCalleeSavedGlobal(
+  // 多跳 / PHI / Select / 位拆分重组后的 preserved callee-saved 值溯源协同
+  // 归纳实现：resolvedGlobal 是整条子图共同解析出的唯一寄存器 GlobalVariable。
+  // 遇到 DFS 栈上的回边直接返回 true（不贡献基例），由其余非回边叶节点决定
+  // resolvedGlobal，因此纯环无基例会在顶层因 resolvedGlobal == nullptr 被拒绝。
+  // visiting 按当前递归路径共享，返回前 erase，避免 DAG 上同一个值在兄弟分支
+  // 出现时被误判成环。
+  bool provenPreservedCalleeSavedGlobalImpl(
       llvm::Value *value, llvm::Function &function, llvm::AllocaInst *frame,
       unsigned depth, std::set<const llvm::Value *> &visiting,
-      bool allowLowByteUsed = false) {
-    if (value == nullptr || depth > 16) {
-      return nullptr;
+      bool allowLowByteUsed, llvm::GlobalVariable *&resolvedGlobal) {
+    if (value == nullptr || depth > 32) {
+      return false;
     }
     if (llvm::isa<llvm::Constant>(value)) {
-      return nullptr;
+      return false;
     }
     if (!visiting.insert(value).second) {
-      return nullptr;
+      // 命中当前 DFS 栈回边：环上的值由其余非回边叶节点决定。
+      return true;
     }
     struct EraseOnReturn {
       std::set<const llvm::Value *> &Visited;
@@ -1199,77 +1202,58 @@ private:
       ~EraseOnReturn() { Visited.erase(Key); }
     } eraseOnReturn{visiting, value};
 
-    auto sameGlobal = [&](llvm::Value *incoming,
-                          llvm::GlobalVariable *&found) -> bool {
-      if (incoming == value) {
-        // PHI / select 自环：由其它非自环来源决定。
-        return true;
-      }
-      llvm::GlobalVariable *incomingGlobal =
-          provenPreservedCalleeSavedGlobal(incoming, function, frame,
-                                           depth + 1, visiting,
-                                           allowLowByteUsed);
-      if (incomingGlobal == nullptr) {
-        return false;
-      }
-      if (found != nullptr && found != incomingGlobal) {
-        return false;
-      }
-      found = incomingGlobal;
-      return true;
+    auto sameGlobal = [&](llvm::Value *incoming) -> bool {
+      return provenPreservedCalleeSavedGlobalImpl(
+          incoming, function, frame, depth + 1, visiting, allowLowByteUsed,
+          resolvedGlobal);
     };
 
     if (auto *phi = llvm::dyn_cast<llvm::PHINode>(value)) {
-      llvm::GlobalVariable *found = nullptr;
       for (llvm::Value *incoming : phi->incoming_values()) {
-        if (!sameGlobal(incoming, found)) {
-          return nullptr;
+        if (!sameGlobal(incoming)) {
+          return false;
         }
       }
-      return found;
+      return true;
     }
     if (auto *select = llvm::dyn_cast<llvm::SelectInst>(value)) {
-      llvm::GlobalVariable *found = nullptr;
-      if (!sameGlobal(select->getTrueValue(), found) ||
-          !sameGlobal(select->getFalseValue(), found)) {
-        return nullptr;
+      if (!sameGlobal(select->getTrueValue()) ||
+          !sameGlobal(select->getFalseValue())) {
+        return false;
       }
-      return found;
+      return true;
     }
     if (auto *cast = llvm::dyn_cast<llvm::CastInst>(value)) {
       if (!llvm::isa<llvm::ZExtInst>(cast) &&
           !llvm::isa<llvm::TruncInst>(cast)) {
-        return nullptr;
+        return false;
       }
-      return provenPreservedCalleeSavedGlobal(
-          cast->getOperand(0), function, frame, depth + 1, visiting,
-          allowLowByteUsed);
+      return sameGlobal(cast->getOperand(0));
     }
     if (auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(value)) {
       switch (binary->getOpcode()) {
       case llvm::Instruction::Or: {
-        llvm::GlobalVariable *found = nullptr;
+        bool sawNonConstant = false;
         for (llvm::Value *operand : binary->operand_values()) {
           if (llvm::isa<llvm::ConstantInt>(operand)) {
             continue;
           }
-          if (!sameGlobal(operand, found)) {
-            return nullptr;
+          sawNonConstant = true;
+          if (!sameGlobal(operand)) {
+            return false;
           }
         }
-        return found;
+        return sawNonConstant;
       }
       case llvm::Instruction::Shl:
       case llvm::Instruction::LShr: {
         if (!llvm::isa<llvm::ConstantInt>(binary->getOperand(1))) {
-          return nullptr;
+          return false;
         }
-        return provenPreservedCalleeSavedGlobal(
-            binary->getOperand(0), function, frame, depth + 1, visiting,
-            allowLowByteUsed);
+        return sameGlobal(binary->getOperand(0));
       }
       default:
-        return nullptr;
+        return false;
       }
     }
     if (auto *load = llvm::dyn_cast<llvm::LoadInst>(value)) {
@@ -1277,12 +1261,12 @@ private:
       // Base is also nullptr. Never match those two by conflation: a load
       // through an entry-stack slot is not a proven same-frame reload here.
       if (frame == nullptr) {
-        return nullptr;
+        return false;
       }
       std::optional<NativeStackAddress> address =
           frameAddress(*load, load->getPointerOperand());
       if (!address || address->Base != frame) {
-        return nullptr;
+        return false;
       }
       uint64_t size = Module.getDataLayout()
                           .getTypeStoreSize(load->getType())
@@ -1290,42 +1274,41 @@ private:
       if (size == 0 ||
           frameSlotHasPtrToIntEscape(function, frame, address->Offset, size,
                                      load)) {
-        return nullptr;
+        return false;
       }
       llvm::SmallVector<llvm::StoreInst *, 8> reachingStores;
       bool complete = collectReachingFrameStores(*load, frame, address->Offset,
                                                  size, reachingStores);
       if (!complete || reachingStores.empty()) {
-        return nullptr;
+        return false;
       }
-      llvm::GlobalVariable *found = nullptr;
       for (llvm::StoreInst *store : reachingStores) {
-        if (!sameGlobal(store->getValueOperand(), found)) {
-          return nullptr;
+        if (!sameGlobal(store->getValueOperand())) {
+          return false;
         }
       }
-      return found;
+      return true;
     }
     auto *call = llvm::dyn_cast<llvm::CallInst>(value);
     if (call == nullptr) {
-      return nullptr;
+      return false;
     }
     std::optional<NativeRegisterBoundaryInfo> boundary =
         parseNativeRegisterBoundary(*call);
     if (!boundary || boundary->Kind != NativeRegisterBoundaryKind::Entry ||
         boundary->Global == nullptr || boundary->BitOffset != 0 ||
         boundary->BitWidth == 0) {
-      return nullptr;
+      return false;
     }
     auto widthIt = Widths.find(boundary->Global);
     if (widthIt == Widths.end() || widthIt->second == 0 ||
         boundary->BitWidth > widthIt->second) {
-      return nullptr;
+      return false;
     }
     auto unitIt = Units.find(boundary->Global);
     if (unitIt == Units.end() ||
         Abi.Unaffected.count(unitIt->second.Name) == 0) {
-      return nullptr;
+      return false;
     }
     unsigned width = widthIt->second;
     llvm::APInt boundaryMask =
@@ -1337,11 +1320,11 @@ private:
       unaffectedMask = normalize(unaffectedIt->second, width);
     }
     if ((unaffectedMask & boundaryMask) != boundaryMask) {
-      return nullptr;
+      return false;
     }
     const SummaryRegisterFact *fact = factFor(&function, boundary->Global);
     if (fact == nullptr) {
-      return nullptr;
+      return false;
     }
     llvm::APInt rawUse = normalize(
         fact->RawMayUseEntryMask.getBitWidth() != 0
@@ -1357,9 +1340,29 @@ private:
     // 是任何观察者的来源。
     if ((lowByteUsed && !allowLowByteUsed) ||
         !(normalize(fact->MayBeDefinedMask, width) & boundaryMask).isZero()) {
+      return false;
+    }
+    if (resolvedGlobal != nullptr && resolvedGlobal != boundary->Global) {
+      return false;
+    }
+    resolvedGlobal = boundary->Global;
+    return true;
+  }
+
+  // 返回该值最终唯一对应的、已证保留的寄存器 GlobalVariable；无法证明、
+  // 纯环无基例或混入多个不同寄存器时返回 nullptr。
+  llvm::GlobalVariable *provenPreservedCalleeSavedGlobal(
+      llvm::Value *value, llvm::Function &function, llvm::AllocaInst *frame,
+      unsigned depth, std::set<const llvm::Value *> &visiting,
+      bool allowLowByteUsed = false) {
+    llvm::GlobalVariable *resolved = nullptr;
+    if (!provenPreservedCalleeSavedGlobalImpl(
+            value, function, frame, depth, visiting, allowLowByteUsed,
+            resolved) ||
+        resolved == nullptr) {
       return nullptr;
     }
-    return boundary->Global;
+    return resolved;
   }
 
   // 是否有解析到 [offset, offset+size) 的 EntryStackPointer 整数地址逃逸到
