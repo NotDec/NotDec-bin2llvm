@@ -5381,6 +5381,22 @@ void emitAArch64Saves(llvm::IRBuilder<> &builder, llvm::Module &module,
   }
 }
 
+void emitAArch64ShrunkGpSaves(llvm::IRBuilder<> &builder,
+                              llvm::AllocaInst *frame,
+                              const AArch64TestRegisters &regs,
+                              uint64_t fixedGp, uint64_t savedGpCount,
+                              uint64_t gpTop) {
+  uint64_t start = gpTop - savedGpCount * 8;
+  for (uint64_t slot = 0; slot < savedGpCount; ++slot) {
+    uint64_t index = fixedGp + slot;
+    std::string name = "x" + std::to_string(index);
+    llvm::Value *value =
+        loadRegister(builder, regs.X[index], name, "saved." + name);
+    builder.CreateStore(value,
+                        emitFramePointer(builder, frame, start + slot * 8));
+  }
+}
+
 bool framePointerOffsetForTest(llvm::Value *pointer, llvm::AllocaInst *frame,
                                uint64_t &offset) {
   pointer = pointer->stripPointerCasts();
@@ -5822,6 +5838,172 @@ bool testAArch64VarArgRejectsGrOffsMismatch() {
                   "module failed verifier after gr_offs mismatch test");
 }
 
+// AArch64 GCC tree-stdarg 收缩保存区（FUN_b050 rpl_fcntl 形态）：
+// __gr_offs=-32 只保存 x2..x5 至 frame+96..127（gpTop=frameSize=128），
+// 不保存任何 VR，__vr_offs=0，__gr_top/__stack 为入口 %sp，
+// __vr_top 为保存区底端 frame+96。重写后 fixed_gp=2、saved=x2..x5。
+bool testAArch64ShrunkStdargSaveAreaIsRewritten() {
+  llvm::LLVMContext context;
+  llvm::Module module("aarch64-vararg-shrunk-save-area", context);
+  module.setDataLayout("e-p:64:64");
+  attachAArch64TestAbi(module);
+  auto *i8Type = llvm::Type::getInt8Ty(context);
+  auto *i32Type = llvm::Type::getInt32Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *voidType = llvm::Type::getVoidTy(context);
+  AArch64TestRegisters regs = createAArch64TestRegisters(module);
+  llvm::Function *function = llvm::Function::Create(
+      llvm::FunctionType::get(voidType, {}, true),
+      llvm::GlobalValue::InternalLinkage, "aarch64_shrunk_stdarg_save_area",
+      module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  llvm::AllocaInst *frame = builder.CreateAlloca(
+      llvm::ArrayType::get(i8Type, 128), nullptr, "notdec_stack.native");
+  frame->setAlignment(llvm::Align(16));
+  llvm::Value *spEntry = loadRegister(builder, regs.Sp, "sp", "sp.entry");
+  emitAArch64ShrunkGpSaves(builder, frame, regs, /*fixedGp=*/2,
+                           /*savedGpCount=*/4, /*gpTop=*/128);
+  llvm::Value *va0 = emitFramePointer(builder, frame, 8);
+  llvm::Value *va8 = emitFramePointer(builder, frame, 16);
+  llvm::Value *va16 = emitFramePointer(builder, frame, 24);
+  llvm::Value *va24 = emitFramePointer(builder, frame, 32);
+  llvm::Value *va28 = emitFramePointer(builder, frame, 36);
+  builder.CreateStore(spEntry, va0);
+  builder.CreateStore(spEntry, va8);
+  llvm::Value *vrTopInt = builder.CreatePtrToInt(
+      emitFramePointer(builder, frame, 96), i64Type, "vr.top");
+  builder.CreateStore(vrTopInt, va16);
+  builder.CreateStore(llvm::ConstantInt::get(i32Type, -32), va24);
+  builder.CreateStore(llvm::ConstantInt::get(i32Type, 0), va28);
+  // 重写后函数体后续读取 va_list 字段仍是合法 IR。
+  builder.CreateLoad(i64Type, va0, "later.stack");
+  builder.CreateLoad(i64Type, va8, "later.gr_top");
+  builder.CreateLoad(i32Type, va24, "later.gr_offs");
+  builder.CreateLoad(i32Type, va28, "later.vr_offs");
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeVarArgRewriteSummary summary =
+      notdec::bin2llvm::runNativeVarArgRewrite(module);
+  std::optional<notdec::bin2llvm::NativeVarArgInfo> info =
+      notdec::bin2llvm::nativeVarArgInfo(*function);
+  llvm::CallInst *vaStart = findAArch64VaStartCall(*function);
+  uint64_t vaStartOffset = 0;
+  bool vaStartAtVaList =
+      vaStart != nullptr && vaStart->arg_size() == 1 &&
+      framePointerOffsetForTest(vaStart->getArgOperand(0), frame,
+                                vaStartOffset) &&
+      vaStartOffset == 8;
+  bool suffixRegsRemoved = true;
+  for (unsigned index = 2; index <= 5; ++index) {
+    suffixRegsRemoved &= !hasLoadFromRegister(*function, regs.X[index]);
+  }
+  return expect(summary.FunctionsDetected == 1,
+                "AArch64 shrunk save area was not detected") &&
+         expect(summary.FunctionsRewritten == 1,
+                "AArch64 shrunk save area was not rewritten") &&
+         expect(summary.RegisterSavesRemoved == 4,
+                "AArch64 shrunk save area removal count wrong") &&
+         expect(summary.VaListFieldStoresRemoved == 5,
+                "AArch64 shrunk save area field store removal count wrong") &&
+         expect(summary.VaStartCallsInserted == 1 &&
+                    countVaStartCalls(*function) == 1,
+                "AArch64 shrunk save area va_start count wrong") &&
+         expect(info.has_value() && info->FixedGp == 2 &&
+                    info->FixedFp == 8 && info->SaveAreaOffset == 96 &&
+                    info->VaListOffset == 8,
+                "AArch64 shrunk save area recovered wrong info") &&
+         expect(info.has_value() && info->SavedRegisters == "x2,x3,x4,x5",
+                "AArch64 shrunk save area recovered wrong saved registers") &&
+         expect(hasVarArgMetadataField(*function,
+                                       "source=aarch64_aapcs64_pattern") &&
+                    hasVarArgMetadataField(*function, "fixed_gp=2") &&
+                    hasVarArgMetadataField(*function, "saved=x2,x3,x4,x5"),
+                "AArch64 shrunk save area vararg metadata missing") &&
+         expect(vaStartAtVaList,
+                "AArch64 shrunk save area va_start did not target va_list") &&
+         expect(suffixRegsRemoved,
+                "AArch64 shrunk save area save register reads survived") &&
+         expect(!hasLoadFromRegister(*function, regs.Sp),
+                "AArch64 shrunk save area left an sp register read") &&
+         expect(!frameStoreInRange(*function, frame, 8, 40),
+                "AArch64 shrunk save area va_list field stores survived") &&
+         expect(!frameStoreInRange(*function, frame, 96, 128),
+                "AArch64 shrunk save area save stores survived") &&
+         verifyOk(module,
+                  "module failed verifier after AArch64 shrunk save area rewrite");
+}
+
+// tree-stdarg 收缩保存区必须按寄存器严格连续：保存 x2,x3,x5,x6 缺 x4，
+// 即使偏移与 __gr_top 匹配也必须保守跳过。
+bool testAArch64ShrunkSaveAreaRejectsNonContiguousRegs() {
+  llvm::LLVMContext context;
+  llvm::Module module("aarch64-vararg-shrunk-noncontiguous", context);
+  module.setDataLayout("e-p:64:64");
+  attachAArch64TestAbi(module);
+  auto *i8Type = llvm::Type::getInt8Ty(context);
+  auto *i32Type = llvm::Type::getInt32Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *voidType = llvm::Type::getVoidTy(context);
+  AArch64TestRegisters regs = createAArch64TestRegisters(module);
+  llvm::Function *function = llvm::Function::Create(
+      llvm::FunctionType::get(voidType, {}, true),
+      llvm::GlobalValue::InternalLinkage, "aarch64_shrunk_noncontiguous",
+      module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  llvm::AllocaInst *frame = builder.CreateAlloca(
+      llvm::ArrayType::get(i8Type, 128), nullptr, "notdec_stack.native");
+  frame->setAlignment(llvm::Align(16));
+  llvm::Value *spEntry = loadRegister(builder, regs.Sp, "sp", "sp.entry");
+  const unsigned savedIndices[4] = {2, 3, 5, 6};
+  for (unsigned slot = 0; slot < 4; ++slot) {
+    unsigned index = savedIndices[slot];
+    std::string name = "x" + std::to_string(index);
+    llvm::Value *value =
+        loadRegister(builder, regs.X[index], name, "saved." + name);
+    builder.CreateStore(value,
+                        emitFramePointer(builder, frame, 96 + slot * 8));
+  }
+  llvm::Value *va0 = emitFramePointer(builder, frame, 8);
+  llvm::Value *va8 = emitFramePointer(builder, frame, 16);
+  llvm::Value *va16 = emitFramePointer(builder, frame, 24);
+  llvm::Value *va24 = emitFramePointer(builder, frame, 32);
+  llvm::Value *va28 = emitFramePointer(builder, frame, 36);
+  builder.CreateStore(spEntry, va0);
+  builder.CreateStore(spEntry, va8);
+  llvm::Value *vrTopInt = builder.CreatePtrToInt(
+      emitFramePointer(builder, frame, 96), i64Type, "vr.top");
+  builder.CreateStore(vrTopInt, va16);
+  builder.CreateStore(llvm::ConstantInt::get(i32Type, -32), va24);
+  builder.CreateStore(llvm::ConstantInt::get(i32Type, 0), va28);
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeVarArgRewriteSummary summary =
+      notdec::bin2llvm::runNativeVarArgRewrite(module);
+  return expect(summary.FunctionsDetected == 0,
+                "non-contiguous AArch64 save area was detected as vararg") &&
+         expect(summary.FunctionsRewritten == 0,
+                "non-contiguous AArch64 save area was rewritten") &&
+         expect(!notdec::bin2llvm::isNativeVarArgFunction(*function),
+                "non-contiguous AArch64 save area got vararg metadata") &&
+         expect(countVaStartCalls(*function) == 0,
+                "non-contiguous AArch64 save area inserted va_start") &&
+         expect(hasLoadFromRegister(*function, regs.Sp) &&
+                    hasLoadFromRegister(*function, regs.X[2]) &&
+                    hasLoadFromRegister(*function, regs.X[3]) &&
+                    hasLoadFromRegister(*function, regs.X[5]) &&
+                    hasLoadFromRegister(*function, regs.X[6]),
+                "non-contiguous AArch64 save area unexpectedly changed") &&
+         expect(frameStoreInRange(*function, frame, 8, 40) &&
+                    frameStoreInRange(*function, frame, 96, 128),
+                "non-contiguous AArch64 save area removed stores") &&
+         verifyOk(module,
+                  "module failed verifier after non-contiguous save area test");
+}
+
 } // namespace
 
 int main() {
@@ -5889,5 +6071,7 @@ int main() {
   ok &= testAArch64DbgPrintfVarArgPrologueIsRewritten();
   ok &= testAArch64VarArgRejectsIncompleteSaveArea();
   ok &= testAArch64VarArgRejectsGrOffsMismatch();
+  ok &= testAArch64ShrunkStdargSaveAreaIsRewritten();
+  ok &= testAArch64ShrunkSaveAreaRejectsNonContiguousRegs();
   return ok ? 0 : 1;
 }

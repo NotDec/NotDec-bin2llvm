@@ -2469,6 +2469,58 @@ std::optional<std::vector<AArch64VaListWindow>> parseAArch64VaListBlock(
   return windows;
 }
 
+struct AArch64SaveSegmentCandidate {
+  uint64_t FixedIndex = 0;
+  uint64_t Start = 0;
+  uint64_t Top = 0;
+  std::vector<AArch64SaveStore> Saves;
+};
+
+// tree-stdarg 收缩保存区后，保存区只包含实际会被读取的连续变参寄存器段；
+// 这里枚举入口块中所有严格连续、地址递增的候选段，由调用方再与 __gr_top /
+// __vr_top 精确匹配并拒绝歧义。
+std::vector<AArch64SaveSegmentCandidate> findAArch64SaveSegmentCandidates(
+    const std::map<int, AArch64SaveStore> &savesByIndex,
+    uint64_t savedCount, uint64_t slotSize, uint64_t frameSize) {
+  std::vector<AArch64SaveSegmentCandidate> candidates;
+  if (savedCount == 0 || savedCount > 8 || savedCount * slotSize > frameSize) {
+    return candidates;
+  }
+  for (uint64_t startIndex = 0; startIndex + savedCount <= 8; ++startIndex) {
+    std::vector<AArch64SaveStore> saves;
+    uint64_t baseOffset = 0;
+    bool contiguous = true;
+    for (uint64_t index = 0; index < savedCount; ++index) {
+      auto found = savesByIndex.find(static_cast<int>(startIndex + index));
+      if (found == savesByIndex.end()) {
+        contiguous = false;
+        break;
+      }
+      if (index == 0) {
+        baseOffset = found->second.Offset;
+      } else if (found->second.Offset != baseOffset + index * slotSize) {
+        contiguous = false;
+        break;
+      }
+      saves.push_back(found->second);
+    }
+    if (!contiguous) {
+      continue;
+    }
+    if (baseOffset > frameSize ||
+        savedCount * slotSize > frameSize - baseOffset) {
+      continue;
+    }
+    AArch64SaveSegmentCandidate candidate;
+    candidate.FixedIndex = startIndex;
+    candidate.Start = baseOffset;
+    candidate.Top = baseOffset + savedCount * slotSize;
+    candidate.Saves = std::move(saves);
+    candidates.push_back(std::move(candidate));
+  }
+  return candidates;
+}
+
 uint64_t aarch64AccessByteSize(llvm::Type *type,
                                const llvm::DataLayout &layout) {
   if (type == nullptr || !type->isSized()) {
@@ -2590,8 +2642,8 @@ analyzeAArch64Function(llvm::Function &function) {
     }
   }
 
-  std::optional<uint64_t> fixedGpValue;
-  std::optional<uint64_t> fixedFpValue;
+  std::optional<uint64_t> savedGpCountValue;
+  std::optional<uint64_t> savedFpCountValue;
   for (const AArch64VaListWindow &window : windows) {
     for (size_t index = 0; index < 3; ++index) {
       if (window.Fields[index] == nullptr ||
@@ -2615,20 +2667,24 @@ analyzeAArch64Function(llvm::Function &function) {
         vrOffs < -128 || vrOffs % 16 != 0) {
       return std::nullopt;
     }
-    uint64_t fixedGp = static_cast<uint64_t>(8 + grOffs / 8);
-    uint64_t fixedFp = static_cast<uint64_t>(8 + vrOffs / 16);
-    if (fixedGp > 8 || fixedFp > 8 || (fixedGp == 8 && fixedFp == 8)) {
+    // __gr_offs / __vr_offs 只给出保存的寄存器数量；tree-stdarg 收缩后
+    // 保存区可以是不以 x7/z7 结尾的连续变参前缀段，固定参数下标需从
+    // 入口保存集合与 __gr_top/__vr_top 的精确匹配推导。
+    uint64_t savedGpCount = static_cast<uint64_t>(-grOffs / 8);
+    uint64_t savedFpCount = static_cast<uint64_t>(-vrOffs / 16);
+    if (savedGpCount == 0 && savedFpCount == 0) {
       return std::nullopt;
     }
-    if (!fixedGpValue.has_value()) {
-      fixedGpValue = fixedGp;
-      fixedFpValue = fixedFp;
-    } else if (*fixedGpValue != fixedGp || *fixedFpValue != fixedFp) {
+    if (!savedGpCountValue.has_value()) {
+      savedGpCountValue = savedGpCount;
+      savedFpCountValue = savedFpCount;
+    } else if (*savedGpCountValue != savedGpCount ||
+               *savedFpCountValue != savedFpCount) {
       return std::nullopt;
     }
   }
-  const uint64_t fixedGp = *fixedGpValue;
-  const uint64_t fixedFp = *fixedFpValue;
+  const uint64_t savedGpCount = *savedGpCountValue;
+  const uint64_t savedFpCount = *savedFpCountValue;
 
   std::optional<AArch64EntrySaves> entrySaves =
       collectAArch64EntrySaves(function, frame, frameSize);
@@ -2641,59 +2697,108 @@ analyzeAArch64Function(llvm::Function &function) {
   plan.Frame = frame;
   plan.FrameSize = frameSize;
   plan.VaListWindows = std::move(windows);
-  plan.Info.FixedGp = fixedGp;
-  plan.Info.FixedFp = fixedFp;
 
-  const bool hasGpSaveArea = fixedGp < 8;
-  const bool hasFloatSaveArea = fixedFp < 8;
+  std::vector<std::optional<NativeStackAddress>> windowGpTopAddresses;
+  std::vector<std::optional<NativeStackAddress>> windowVrTopAddresses;
+  for (const AArch64VaListWindow &window : plan.VaListWindows) {
+    windowGpTopAddresses.push_back(
+        stackAddresses.addressForIntegerValue(
+            window.Fields[1]->getValueOperand()));
+    windowVrTopAddresses.push_back(
+        stackAddresses.addressForIntegerValue(
+            window.Fields[2]->getValueOperand()));
+  }
+  auto topMatchesAllWindows =
+      [&](uint64_t top,
+          const std::vector<std::optional<NativeStackAddress>> &addresses) {
+        for (const std::optional<NativeStackAddress> &address : addresses) {
+          if (!address) {
+            return false;
+          }
+          bool ok =
+              (address->Kind == NativeStackAddressKind::NativeFrame &&
+               address->Base == frame &&
+               address->Offset == static_cast<int64_t>(top)) ||
+              (top == frameSize &&
+               address->Kind == NativeStackAddressKind::EntryStackPointer &&
+               address->Offset == 0);
+          if (!ok) {
+            return false;
+          }
+        }
+        return true;
+      };
+
+  const bool hasGpSaveArea = savedGpCount > 0;
+  const bool hasFloatSaveArea = savedFpCount > 0;
+  uint64_t fixedGp = 8;
+  uint64_t fixedFp = 8;
   uint64_t gpTop = 0;
   uint64_t vrTop = 0;
   uint64_t gpStart = 0;
   uint64_t vrStart = 0;
   if (hasGpSaveArea) {
-    auto gp7 = entrySaves->GpByIndex.find(7);
-    if (gp7 == entrySaves->GpByIndex.end()) {
-      return std::nullopt;
-    }
-    gpTop = gp7->second.Offset + 8;
-    if (gpTop > frameSize) {
-      return std::nullopt;
-    }
-    for (uint64_t index = fixedGp; index < 8; ++index) {
-      auto found = entrySaves->GpByIndex.find(static_cast<int>(index));
-      if (found == entrySaves->GpByIndex.end()) {
+    std::vector<AArch64SaveSegmentCandidate> candidates =
+        findAArch64SaveSegmentCandidates(entrySaves->GpByIndex, savedGpCount,
+                                         8, frameSize);
+    std::optional<AArch64SaveSegmentCandidate> matched;
+    for (AArch64SaveSegmentCandidate &candidate : candidates) {
+      if (!topMatchesAllWindows(candidate.Top, windowGpTopAddresses)) {
+        continue;
+      }
+      if (matched.has_value()) {
         return std::nullopt;
       }
-      uint64_t expectedOffset = gpTop - (8 - index) * 8;
-      if (found->second.Offset != expectedOffset) {
-        return std::nullopt;
-      }
-      plan.GpSaves.push_back(found->second);
+      matched = std::move(candidate);
     }
-    gpStart = gpTop - (8 - fixedGp) * 8;
+    if (!matched) {
+      return std::nullopt;
+    }
+    fixedGp = matched->FixedIndex;
+    gpStart = matched->Start;
+    gpTop = matched->Top;
+    plan.GpSaves = std::move(matched->Saves);
   }
   if (hasFloatSaveArea) {
-    auto fp7 = entrySaves->FloatByIndex.find(7);
-    if (fp7 == entrySaves->FloatByIndex.end()) {
-      return std::nullopt;
-    }
-    vrTop = fp7->second.Offset + 16;
-    if (vrTop > frameSize) {
-      return std::nullopt;
-    }
-    for (uint64_t index = fixedFp; index < 8; ++index) {
-      auto found = entrySaves->FloatByIndex.find(static_cast<int>(index));
-      if (found == entrySaves->FloatByIndex.end()) {
+    std::vector<AArch64SaveSegmentCandidate> candidates =
+        findAArch64SaveSegmentCandidates(entrySaves->FloatByIndex,
+                                         savedFpCount, 16, frameSize);
+    std::optional<AArch64SaveSegmentCandidate> matched;
+    for (AArch64SaveSegmentCandidate &candidate : candidates) {
+      if (!topMatchesAllWindows(candidate.Top, windowVrTopAddresses)) {
+        continue;
+      }
+      if (matched.has_value()) {
         return std::nullopt;
       }
-      uint64_t expectedOffset = vrTop - (8 - index) * 16;
-      if (found->second.Offset != expectedOffset) {
+      matched = std::move(candidate);
+    }
+    if (!matched) {
+      return std::nullopt;
+    }
+    fixedFp = matched->FixedIndex;
+    vrStart = matched->Start;
+    vrTop = matched->Top;
+    plan.FloatSaves = std::move(matched->Saves);
+  } else {
+    // tree-stdarg 静态证明不读取浮点变参时 __vr_offs=0 且不保存任何 VR，
+    // __vr_top 不会被解引用，只需是同帧或栈地址。
+    for (const std::optional<NativeStackAddress> &address :
+         windowVrTopAddresses) {
+      if (!address) {
         return std::nullopt;
       }
-      plan.FloatSaves.push_back(found->second);
+      bool vrOk =
+          (address->Kind == NativeStackAddressKind::NativeFrame &&
+           address->Base == frame) ||
+          address->Kind == NativeStackAddressKind::EntryStackPointer;
+      if (!vrOk) {
+        return std::nullopt;
+      }
     }
-    vrStart = vrTop - (8 - fixedFp) * 16;
   }
+  plan.Info.FixedGp = fixedGp;
+  plan.Info.FixedFp = fixedFp;
 
   for (const AArch64VaListWindow &window : plan.VaListWindows) {
     std::optional<NativeStackAddress> stackAddress =
@@ -2710,42 +2815,6 @@ analyzeAArch64Function(llvm::Function &function) {
          stackAddress->Offset == static_cast<int64_t>(frameSize));
     if (!stackOk) {
       return std::nullopt;
-    }
-    if (hasGpSaveArea) {
-      std::optional<NativeStackAddress> gpAddress =
-          stackAddresses.addressForIntegerValue(
-              window.Fields[1]->getValueOperand());
-      if (!gpAddress) {
-        return std::nullopt;
-      }
-      bool gpOk =
-          (gpAddress->Kind == NativeStackAddressKind::NativeFrame &&
-           gpAddress->Base == frame &&
-           gpAddress->Offset == static_cast<int64_t>(gpTop)) ||
-          (gpTop == frameSize &&
-           gpAddress->Kind == NativeStackAddressKind::EntryStackPointer &&
-           gpAddress->Offset == 0);
-      if (!gpOk) {
-        return std::nullopt;
-      }
-    }
-    if (hasFloatSaveArea) {
-      std::optional<NativeStackAddress> vrAddress =
-          stackAddresses.addressForIntegerValue(
-              window.Fields[2]->getValueOperand());
-      if (!vrAddress) {
-        return std::nullopt;
-      }
-      bool vrOk =
-          (vrAddress->Kind == NativeStackAddressKind::NativeFrame &&
-           vrAddress->Base == frame &&
-           vrAddress->Offset == static_cast<int64_t>(vrTop)) ||
-          (vrTop == frameSize &&
-           vrAddress->Kind == NativeStackAddressKind::EntryStackPointer &&
-           vrAddress->Offset == 0);
-      if (!vrOk) {
-        return std::nullopt;
-      }
     }
   }
 
