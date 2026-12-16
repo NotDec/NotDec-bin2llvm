@@ -761,6 +761,99 @@ bool testWin64ChkstkProbeFold(const std::string &winCspecPath) {
   return true;
 }
 
+bool testWin64ChkstkOneHopThunkFold(const std::string &winCspecPath) {
+  std::string error;
+  std::optional<NativeAbiSpec> abi =
+      parseGhidraCspecDefaultAbi(winCspecPath, error);
+  if (!check(abi.has_value() && isX86_64Win64Abi(*abi),
+             "Win64 chkstk thunk test parses Win64 ABI")) {
+    return false;
+  }
+  llvm::LLVMContext context;
+  llvm::Module module("win64-chkstk-thunk", context);
+  module.setDataLayout("e-p:64:64");
+  attachNativeAbiMetadata(module, *abi);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::Type *ptrTy = llvm::PointerType::get(context, 0);
+  llvm::Type *voidTy = llvm::Type::getVoidTy(context);
+  llvm::GlobalVariable *rsp = createTestRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *rax = createTestRegisterGlobal(module, "RAX");
+  llvm::GlobalVariable *r10 = createTestRegisterGlobal(module, "R10");
+  llvm::GlobalVariable *r11 = createTestRegisterGlobal(module, "R11");
+  llvm::GlobalVariable *rcx = createTestRegisterGlobal(module, "RCX");
+  llvm::GlobalVariable *gsOffset =
+      createTestRegisterGlobal(module, "GS_OFFSET");
+  llvm::GlobalVariable *cf = createTestRegisterGlobal(module, "CF");
+  llvm::GlobalVariable *of = createTestRegisterGlobal(module, "OF");
+  llvm::GlobalVariable *sf = createTestRegisterGlobal(module, "SF");
+  llvm::GlobalVariable *zf = createTestRegisterGlobal(module, "ZF");
+  llvm::GlobalVariable *pf = createTestRegisterGlobal(module, "PF");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64, false, llvm::GlobalValue::InternalLinkage,
+      llvm::ConstantInt::get(i64, 0), "chkstk.thunk.sink");
+  llvm::Function *helper = createTestWin64ChkstkHelper(
+      module, rsp, rax, r10, r11, gsOffset, cf, of, sf, zf, pf, rcx,
+      /*writeRcx=*/false);
+  llvm::Function *thunk = llvm::Function::Create(
+      llvm::FunctionType::get(voidTy, {}, false),
+      llvm::GlobalValue::InternalLinkage, "__chkstk_thunk", module);
+  {
+    llvm::BasicBlock *entry =
+        llvm::BasicBlock::Create(context, "entry", thunk);
+    llvm::IRBuilder<> builder(entry);
+    builder.CreateCall(helper);
+    builder.CreateRetVoid();
+  }
+
+  llvm::Function *function = llvm::Function::Create(
+      llvm::FunctionType::get(voidTy, {}, false),
+      llvm::GlobalValue::InternalLinkage, "thunked_large_frame_fn", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  builder.CreateStore(llvm::ConstantInt::get(i64, 16528), rax);
+  builder.CreateCall(thunk);
+  llvm::Value *rspValue = builder.CreateLoad(i64, rsp, "rsp");
+  llvm::Value *raxValue = builder.CreateLoad(i64, rax, "rax");
+  llvm::Value *newRsp =
+      builder.CreateSub(rspValue, raxValue, "rsp.alloc");
+  builder.CreateStore(newRsp, rsp);
+  llvm::Value *rspAfter = builder.CreateLoad(i64, rsp, "rsp.after");
+  llvm::Value *payloadAddr = builder.CreateAdd(
+      rspAfter, llvm::ConstantInt::get(i64, 16512), "payload.addr");
+  llvm::Value *payloadPtr =
+      builder.CreateIntToPtr(payloadAddr, ptrTy, "payload.ptr");
+  llvm::StoreInst *payloadStore = builder.CreateStore(
+      llvm::ConstantInt::get(i64, 654321), payloadPtr);
+  llvm::LoadInst *payloadLoad =
+      builder.CreateLoad(i64, payloadPtr, "payload");
+  builder.CreateStore(payloadLoad, sink);
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::runNativeStackFrameRewrite(module);
+
+  check(module.getFunction("__chkstk_thunk") == nullptr,
+        "Win64 chkstk folds calls through one-hop internal thunk and "
+        "removes dead thunk");
+  check(module.getFunction("__chkstk_helper") == nullptr,
+        "Win64 chkstk removes dead helper after thunk removal");
+  check(!hasLoadFromRegister(*function, rax),
+        "Win64 chkstk thunk fold replaces post-call RAX load with constant");
+  check(findAllocaByName(*function, "notdec_stack.native") != nullptr,
+        "Win64 chkstk thunk fold creates notdec_stack.native frame");
+  llvm::AllocaInst *payloadAlloca = findUnderlyingTestAlloca(
+      payloadStore->getParent() != nullptr
+          ? payloadStore->getPointerOperand()
+          : nullptr);
+  check(payloadStore->getParent() != nullptr && payloadAlloca != nullptr &&
+            payloadAlloca->hasName() &&
+            payloadAlloca->getName().starts_with("notdec_stack.native"),
+        "Win64 chkstk thunk [rsp+16512] access lands in native frame alloca");
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "Win64 chkstk thunk folded module verifies");
+  return true;
+}
+
 bool testWin64ChkstkProbeGuard(const std::string &winCspecPath) {
   std::string error;
   std::optional<NativeAbiSpec> abi =
@@ -1148,6 +1241,7 @@ int main(int argc, char **argv) {
   testWin64ShadowSpaceLocalization(winCspec);
   testWin64VarArgShadowGuard(winCspec);
   testWin64ChkstkProbeFold(winCspec);
+  testWin64ChkstkOneHopThunkFold(winCspec);
   testWin64ChkstkProbeGuard(winCspec);
   testWin64MsvcGsCookieCleanupRemovesCheckAndHelpers(winCspec);
   testWin64MsvcGsCookieCleanupSkipsNonMatchingHelper(winCspec);

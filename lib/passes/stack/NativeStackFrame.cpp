@@ -4572,6 +4572,36 @@ std::optional<uint64_t> findWin64ChkstkRaxConstantBefore(
   return std::nullopt;
 }
 
+bool isWin64ChkstkSingleCallThunk(
+    const llvm::Function &function,
+    const llvm::SmallPtrSetImpl<llvm::Function *> &helpers) {
+  if (function.isDeclaration() || !function.hasInternalLinkage() ||
+      !function.arg_empty() || !function.getReturnType()->isVoidTy()) {
+    return false;
+  }
+  if (function.size() != 1) {
+    return false;
+  }
+  const llvm::BasicBlock &entry = function.getEntryBlock();
+  if (entry.size() != 2) {
+    return false;
+  }
+  const llvm::Instruction *first = &entry.front();
+  const auto *call = llvm::dyn_cast<llvm::CallInst>(first);
+  if (call == nullptr || !call->arg_empty() ||
+      !call->getType()->isVoidTy()) {
+    return false;
+  }
+  llvm::Function *callee = call->getCalledFunction();
+  if (callee == nullptr || helpers.count(callee) == 0) {
+    return false;
+  }
+  const auto *ret =
+      llvm::dyn_cast<llvm::ReturnInst>(first->getNextNode());
+  return ret != nullptr && ret->getNumOperands() == 0 &&
+         ret->getNextNode() == nullptr;
+}
+
 void foldWin64ChkstkCalls(llvm::Module &module) {
   llvm::SmallVector<llvm::Function *, 8> helpers;
   llvm::SmallPtrSet<llvm::Function *, 8> helperSet;
@@ -4592,6 +4622,16 @@ void foldWin64ChkstkCalls(llvm::Module &module) {
     return;
   }
 
+  llvm::SmallVector<llvm::Function *, 8> thunks;
+  llvm::SmallPtrSet<llvm::Function *, 8> thunkSet;
+  for (llvm::Function &function : module) {
+    if (!isWin64ChkstkSingleCallThunk(function, helperSet)) {
+      continue;
+    }
+    thunks.push_back(&function);
+    thunkSet.insert(&function);
+  }
+
   llvm::SmallVector<llvm::CallInst *, 16> callsites;
   for (llvm::Function &function : module) {
     if (function.isDeclaration()) {
@@ -4604,7 +4644,8 @@ void foldWin64ChkstkCalls(llvm::Module &module) {
           continue;
         }
         llvm::Function *callee = call->getCalledFunction();
-        if (callee != nullptr && helperSet.count(callee) != 0) {
+        if (callee != nullptr &&
+            (helperSet.count(callee) != 0 || thunkSet.count(callee) != 0)) {
           callsites.push_back(call);
         }
       }
@@ -4687,6 +4728,14 @@ void foldWin64ChkstkCalls(llvm::Module &module) {
     call->eraseFromParent();
   }
 
+  for (llvm::Function *thunk : thunks) {
+    if (thunk->getParent() == nullptr) {
+      continue;
+    }
+    if (thunk->hasInternalLinkage() && thunk->use_empty()) {
+      thunk->eraseFromParent();
+    }
+  }
   for (llvm::Function *helper : helpers) {
     if (helper->getParent() == nullptr) {
       continue;
