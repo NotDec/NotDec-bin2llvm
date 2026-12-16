@@ -514,7 +514,8 @@ bool nativeFrameObjectEscapes(llvm::Function &function) {
   for (llvm::Instruction &instruction : llvm::instructions(function)) {
     auto *alloca = llvm::dyn_cast<llvm::AllocaInst>(&instruction);
     if (alloca == nullptr || !alloca->hasName() ||
-        !alloca->getName().starts_with("notdec_stack.native")) {
+        !(alloca->getName().starts_with("notdec_stack.native") ||
+          alloca->getName().starts_with("notdec_stack.shadow"))) {
       continue;
     }
     if (nativeFrameEscapes(*alloca)) {
@@ -1597,7 +1598,8 @@ private:
         InstructionOrder[&instruction] = order++;
         auto *alloca = llvm::dyn_cast<llvm::AllocaInst>(&instruction);
         if (alloca != nullptr && alloca->hasName() &&
-            alloca->getName().starts_with("notdec_stack.native")) {
+            (alloca->getName().starts_with("notdec_stack.native") ||
+             alloca->getName().starts_with("notdec_stack.shadow"))) {
           frames.push_back(alloca);
         }
       }
@@ -1605,23 +1607,31 @@ private:
         continue;
       }
       if (nativeFrameObjectEscapes(function)) {
-        // 函数级逃逸时逐帧计算安全低区：只有带 SafeLowBound 的逃逸帧
-        // 进入 FrameBases 并建 store 索引；未逃逸单帧保守保持原函数级
-        // 语义（不进 NonEscapingFrames）。
+        // 同一函数里可能同时有逃逸帧（如 Win64 shadow 参数/保存区）和
+        // 未逃逸帧（独立的 callee-saved shadow 桶）；逐帧分类，未逃逸帧
+        // 仍按本地帧槽处理，不能因同函数另一帧逃逸而整体放弃。
+        bool hasNonEscapingFrame = false;
         for (llvm::AllocaInst *frame : frames) {
           FrameEscapeInfo escapeInfo =
               computeFrameEscapeInfo(*frame, Module.getDataLayout());
-          if (escapeInfo.Escapes && escapeInfo.HasSafeLowBound) {
+          if (!escapeInfo.Escapes) {
+            NonEscapingFrames.insert(frame);
+            FrameBases[&function].push_back(frame);
+            hasNonEscapingFrame = true;
+          } else if (escapeInfo.HasSafeLowBound) {
             SafeLowFrameBounds[frame] = escapeInfo.SafeLowBound;
             FrameBases[&function].push_back(frame);
             indexFrameStoresForBase(frame);
           }
         }
-        continue;
-      }
-      for (llvm::AllocaInst *frame : frames) {
-        NonEscapingFrames.insert(frame);
-        FrameBases[&function].push_back(frame);
+        if (!hasNonEscapingFrame) {
+          continue;
+        }
+      } else {
+        for (llvm::AllocaInst *frame : frames) {
+          NonEscapingFrames.insert(frame);
+          FrameBases[&function].push_back(frame);
+        }
       }
       NativeStackAddressAnalysis *analysis = stackAnalysis(function);
       if (analysis == nullptr) {

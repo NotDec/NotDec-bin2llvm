@@ -84,7 +84,8 @@ std::optional<int64_t> subtractionOffset(int64_t offset) {
 bool isNativeStackAlloca(const llvm::AllocaInst &alloca) {
   return alloca.hasName() &&
          (alloca.getName().starts_with("notdec_stack.native") ||
-          alloca.getName().starts_with("notdec_stack.aligned"));
+          alloca.getName().starts_with("notdec_stack.aligned") ||
+          alloca.getName().starts_with("notdec_stack.shadow"));
 }
 
 std::optional<NativeStackAddress>

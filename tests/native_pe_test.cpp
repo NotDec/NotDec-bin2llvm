@@ -1,9 +1,20 @@
 #include "notdec-bin2llvm/abi/NativeAbi.h"
 #include "notdec-bin2llvm/discovery/NativeAnalysis.h"
+#include "notdec-bin2llvm/intrinsics/NativeRegisterPartialRead.h"
 #include "notdec-bin2llvm/link/NativeAddressResolver.h"
 #include "notdec-bin2llvm/link/NativeLinkedImage.h"
+#include "notdec-bin2llvm/passes/register/NativeLocalRegisterSSA.h"
+#include "notdec-bin2llvm/passes/register/NativeRegisterInterfaceRewrite.h"
+#include "notdec-bin2llvm/passes/stack/NativeStackFrame.h"
 
+#include "llvm/IR/Constants.h"
+#include "llvm/IR/Function.h"
+#include "llvm/IR/GlobalVariable.h"
+#include "llvm/IR/IRBuilder.h"
+#include "llvm/IR/InstIterator.h"
+#include "llvm/IR/Instructions.h"
 #include "llvm/IR/LLVMContext.h"
+#include "llvm/IR/Metadata.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/Verifier.h"
 
@@ -20,6 +31,7 @@
 #include <iostream>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -232,6 +244,267 @@ bool testHelloPeImage(const std::string &helloPath) {
   return true;
 }
 
+llvm::GlobalVariable *createTestRegisterGlobal(llvm::Module &module,
+                                               const std::string &name) {
+  llvm::LLVMContext &context = module.getContext();
+  auto *global = new llvm::GlobalVariable(
+      module, llvm::Type::getInt64Ty(context), false,
+      llvm::GlobalValue::ExternalLinkage, nullptr, name);
+  llvm::Metadata *fields[] = {
+      llvm::MDString::get(context, "space=register"),
+      llvm::MDString::get(context, "offset=0"),
+      llvm::MDString::get(context, "size=8"),
+      llvm::MDString::get(context, "name=" + name),
+  };
+  global->setMetadata("notdec.register", llvm::MDNode::get(context, fields));
+  return global;
+}
+
+llvm::AllocaInst *findAllocaByName(llvm::Function &function,
+                                   llvm::StringRef name) {
+  for (llvm::Instruction &instruction : llvm::instructions(function)) {
+    auto *alloca = llvm::dyn_cast<llvm::AllocaInst>(&instruction);
+    if (alloca != nullptr && alloca->hasName() &&
+        alloca->getName() == name) {
+      return alloca;
+    }
+  }
+  return nullptr;
+}
+
+bool hasShadowAlloca(llvm::Function &function) {
+  for (llvm::Instruction &instruction : llvm::instructions(function)) {
+    auto *alloca = llvm::dyn_cast<llvm::AllocaInst>(&instruction);
+    if (alloca != nullptr && alloca->hasName() &&
+        alloca->getName().starts_with("notdec_stack.shadow")) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool hasRegisterRead(llvm::Function &function,
+                     llvm::GlobalVariable *registerGlobal) {
+  for (llvm::Instruction &instruction : llvm::instructions(function)) {
+    if (auto *load = llvm::dyn_cast<llvm::LoadInst>(&instruction)) {
+      if (load->getPointerOperand()->stripPointerCasts() == registerGlobal) {
+        return true;
+      }
+    }
+    auto *call = llvm::dyn_cast<llvm::CallBase>(&instruction);
+    if (call == nullptr || call->arg_size() == 0) {
+      continue;
+    }
+    llvm::Function *callee = call->getCalledFunction();
+    if (callee != nullptr &&
+        callee->getName().starts_with("notdec.partial_read.") &&
+        call->getArgOperand(0)->stripPointerCasts() == registerGlobal) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool testWin64ShadowSpaceLocalization(const std::string &winCspecPath) {
+  std::string error;
+  std::optional<NativeAbiSpec> abi =
+      parseGhidraCspecDefaultAbi(winCspecPath, error);
+  if (!check(abi.has_value() && isX86_64Win64Abi(*abi),
+             "Win64 shadow test parses Win64 ABI")) {
+    return false;
+  }
+  llvm::LLVMContext context;
+  llvm::Module module("win64-shadow-space", context);
+  module.setDataLayout("e-p:64:64");
+  attachNativeAbiMetadata(module, *abi);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::Type *ptrTy = llvm::PointerType::get(context, 0);
+  llvm::Type *voidTy = llvm::Type::getVoidTy(context);
+  llvm::GlobalVariable *rsp = createTestRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *rbx = createTestRegisterGlobal(module, "RBX");
+  llvm::GlobalVariable *rcx = createTestRegisterGlobal(module, "RCX");
+  llvm::GlobalVariable *rax = createTestRegisterGlobal(module, "RAX");
+  llvm::Function *externalSink = llvm::Function::Create(
+      llvm::FunctionType::get(voidTy, {}, false),
+      llvm::GlobalValue::ExternalLinkage, "ShadowExternalSink", module);
+  llvm::Function *function = llvm::Function::Create(
+      llvm::FunctionType::get(voidTy, {}, false),
+      llvm::GlobalValue::InternalLinkage, "shadow_frame_test", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::BasicBlock *exit =
+      llvm::BasicBlock::Create(context, "exit", function);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Value *rspValue = builder.CreateLoad(i64, rsp, "rsp");
+  llvm::Value *addr8 =
+      builder.CreateAdd(rspValue, llvm::ConstantInt::get(i64, 8), "addr8");
+  llvm::Value *ptr8 = builder.CreateIntToPtr(addr8, ptrTy, "ptr8");
+  builder.CreateStore(llvm::ConstantInt::get(i64, 0), ptr8);
+  // Escape [RSP+8] through the Win64 first-argument register slot, like a
+  // lifted call to GetSystemTimeAsFileTime.
+  builder.CreateStore(addr8, rcx);
+  builder.CreateCall(externalSink);
+  llvm::Value *loaded8 = builder.CreateLoad(i64, ptr8, "loaded8");
+  builder.CreateStore(loaded8, rax);
+  // Save RBX into [RSP+24]; this slot must stay isolated from the escaping
+  // [RSP+8] bucket.
+  llvm::Value *rbxValue = builder.CreateLoad(i64, rbx, "rbx");
+  llvm::Value *addr24 =
+      builder.CreateAdd(rspValue, llvm::ConstantInt::get(i64, 24), "addr24");
+  llvm::Value *ptr24 = builder.CreateIntToPtr(addr24, ptrTy, "ptr24");
+  builder.CreateStore(rbxValue, ptr24);
+  builder.CreateBr(exit);
+  builder.SetInsertPoint(exit);
+  llvm::Value *rspExit = builder.CreateLoad(i64, rsp, "rsp.exit");
+  llvm::Value *addr24Exit = builder.CreateAdd(
+      rspExit, llvm::ConstantInt::get(i64, 24), "addr24.exit");
+  llvm::Value *ptr24Exit =
+      builder.CreateIntToPtr(addr24Exit, ptrTy, "ptr24.exit");
+  llvm::Value *saved = builder.CreateLoad(i64, ptr24Exit, "saved");
+  builder.CreateStore(saved, rbx);
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::runNativeStackFrameRewrite(module);
+  llvm::AllocaInst *shadow8 =
+      findAllocaByName(*function, "notdec_stack.shadow.8");
+  llvm::AllocaInst *shadow24 =
+      findAllocaByName(*function, "notdec_stack.shadow.24");
+  check(shadow8 != nullptr, "Win64 [RSP+8] gets shadow.8 alloca");
+  check(shadow24 != nullptr, "Win64 [RSP+24] gets shadow.24 alloca");
+  check(shadow8 != nullptr && shadow24 != nullptr && shadow8 != shadow24,
+        "Win64 shadow buckets are independent allocas");
+  check(findAllocaByName(*function, "notdec_stack.shadow") == nullptr,
+        "Win64 non-crossing accesses do not use whole shadow fallback");
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "Win64 shadow localization preserves verifier");
+
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  llvm::Function *rewritten = module.getFunction("shadow_frame_test");
+  check(rewritten != nullptr, "Win64 shadow test function survives pipeline");
+  std::set<std::string> shadowAllocaNames;
+  bool duplicateShadowAlloca = false;
+  if (rewritten != nullptr) {
+    for (llvm::Instruction &instruction : llvm::instructions(*rewritten)) {
+      auto *alloca = llvm::dyn_cast<llvm::AllocaInst>(&instruction);
+      if (alloca == nullptr || !alloca->hasName() ||
+          !alloca->getName().starts_with("notdec_stack.shadow")) {
+        continue;
+      }
+      duplicateShadowAlloca |=
+          !shadowAllocaNames.insert(alloca->getName().str()).second;
+    }
+  }
+  check(rewritten != nullptr && !duplicateShadowAlloca,
+        "Win64 late cleanup reuses existing shadow allocas");
+  check(rewritten != nullptr && !hasRegisterRead(*rewritten, rbx),
+        "Win64 RBX shadow save/restore leaves no RBX register read");
+  check(rewritten != nullptr && !hasRegisterRead(*rewritten, rsp),
+        "Win64 localized shadow accesses leave no RSP register read");
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "Win64 shadow pipeline output verifies");
+  return true;
+}
+
+bool testWin64VarArgShadowGuard(const std::string &winCspecPath) {
+  std::string error;
+  std::optional<NativeAbiSpec> abi =
+      parseGhidraCspecDefaultAbi(winCspecPath, error);
+  if (!check(abi.has_value() && isX86_64Win64Abi(*abi),
+             "Win64 va_start guard test parses Win64 ABI")) {
+    return false;
+  }
+  llvm::LLVMContext context;
+  llvm::Module module("win64-va-start-shadow-guard", context);
+  module.setDataLayout("e-p:64:64");
+  attachNativeAbiMetadata(module, *abi);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::Type *ptrTy = llvm::PointerType::get(context, 0);
+  llvm::Type *voidTy = llvm::Type::getVoidTy(context);
+  llvm::GlobalVariable *rsp = createTestRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *rcx = createTestRegisterGlobal(module, "RCX");
+  llvm::GlobalVariable *rdx = createTestRegisterGlobal(module, "RDX");
+  llvm::GlobalVariable *r8 = createTestRegisterGlobal(module, "R8");
+  llvm::GlobalVariable *r9 = createTestRegisterGlobal(module, "R9");
+  llvm::Function *vfprintf = llvm::Function::Create(
+      llvm::FunctionType::get(voidTy, {i64}, false),
+      llvm::GlobalValue::ExternalLinkage, "__stdio_common_vfprintf", module);
+  llvm::Function *function = llvm::Function::Create(
+      llvm::FunctionType::get(voidTy, {}, false),
+      llvm::GlobalValue::InternalLinkage, "shadow_va_start_test", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Value *rspValue = builder.CreateLoad(i64, rsp, "rsp");
+  struct ArgSave {
+    llvm::GlobalVariable *Register;
+    int64_t Offset;
+  };
+  for (const ArgSave &save : {ArgSave{rcx, 8}, ArgSave{rdx, 16},
+                              ArgSave{r8, 24}, ArgSave{r9, 32}}) {
+    llvm::Value *addr = builder.CreateAdd(
+        rspValue, llvm::ConstantInt::get(i64, save.Offset),
+        "va.save.addr");
+    llvm::Value *ptr = builder.CreateIntToPtr(addr, ptrTy, "va.save.ptr");
+    llvm::Value *value =
+        builder.CreateLoad(i64, save.Register, "va.register");
+    builder.CreateStore(value, ptr);
+  }
+  llvm::Value *argAddr = builder.CreateAdd(
+      rspValue, llvm::ConstantInt::get(i64, 16), "va.arg.addr");
+  builder.CreateCall(vfprintf, {argAddr});
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::runNativeStackFrameRewrite(module);
+  check(!hasShadowAlloca(*function),
+        "Win64 va_start guard skips shadow space localization");
+  llvm::LoadInst *rspLoad = nullptr;
+  int storeCount = 0;
+  bool contiguousAdds = true;
+  std::set<int64_t> offsets;
+  for (llvm::Instruction &instruction : llvm::instructions(function)) {
+    if (auto *load = llvm::dyn_cast<llvm::LoadInst>(&instruction)) {
+      if (load->getPointerOperand()->stripPointerCasts() == rsp) {
+        rspLoad = load;
+      }
+    }
+    if (auto *store = llvm::dyn_cast<llvm::StoreInst>(&instruction)) {
+      llvm::Value *pointer = store->getPointerOperand();
+      auto *intToPtr = llvm::dyn_cast<llvm::IntToPtrInst>(pointer);
+      if (intToPtr == nullptr) {
+        continue;
+      }
+      auto *add = llvm::dyn_cast<llvm::BinaryOperator>(
+          intToPtr->getOperand(0));
+      if (add == nullptr || add->getOpcode() != llvm::Instruction::Add ||
+          add->getOperand(0) != rspValue) {
+        contiguousAdds = false;
+        continue;
+      }
+      auto *constant =
+          llvm::dyn_cast<llvm::ConstantInt>(add->getOperand(1));
+      if (constant == nullptr) {
+        contiguousAdds = false;
+        continue;
+      }
+      offsets.insert(constant->getSExtValue());
+      ++storeCount;
+    }
+  }
+  check(rspLoad != nullptr,
+        "Win64 va_start guard keeps original RSP-derived addresses");
+  check(contiguousAdds && storeCount == 4 &&
+            offsets == std::set<int64_t>({8, 16, 24, 32}),
+        "Win64 va_start keeps contiguous [RSP+8..32] save slots");
+  auto *argAdd = llvm::dyn_cast<llvm::BinaryOperator>(argAddr);
+  check(argAdd != nullptr && argAdd->getOperand(0) == rspValue &&
+            !argAdd->use_empty(),
+        "Win64 va_start keeps [RSP+16] argument address unlocalized");
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "Win64 va_start guard module verifies");
+  return true;
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -253,6 +526,8 @@ int main(int argc, char **argv) {
 
   testWin64Cspec(winCspec, sysvCspec.string());
   testHelloPeImage(hello);
+  testWin64ShadowSpaceLocalization(winCspec);
+  testWin64VarArgShadowGuard(winCspec);
   std::cout << "checks: " << PassedChecks << " passed, " << FailedChecks
             << " failed\n";
   return FailedChecks == 0 ? EXIT_SUCCESS : EXIT_FAILURE;

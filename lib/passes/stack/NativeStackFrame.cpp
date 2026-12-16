@@ -3,6 +3,8 @@
 #include "core/NotDecMetadata.h"
 
 #include "notdec-bin2llvm/abi/NativeAbi.h"
+#include "notdec-bin2llvm/intrinsics/NativeRegisterBoundary.h"
+#include "notdec-bin2llvm/intrinsics/NativeRegisterPartialRead.h"
 #include "notdec-bin2llvm/intrinsics/NativeRegisterPartialWrite.h"
 #include "notdec-bin2llvm/passes/stack/NativeStackAddress.h"
 
@@ -500,7 +502,8 @@ llvm::AllocaInst *stackAllocaBase(llvm::Value *value);
 
 bool isNativeStackAllocaName(llvm::StringRef name) {
   return name.starts_with("notdec_stack.native") ||
-         name.starts_with("notdec_stack.aligned");
+         name.starts_with("notdec_stack.aligned") ||
+         name.starts_with("notdec_stack.shadow");
 }
 
 struct AlignedStackBaseInfo {
@@ -2273,6 +2276,220 @@ static bool rewriteDynamicStackAllocas(
   return changed;
 }
 
+// Win64 shadow space: [RSP_entry + 8, RSP_entry + 40) is the 32-byte home
+// area of the first four integer parameters.  MSVC also uses it for
+// callee-saved register spills and locals, so fold its provably local
+// accesses into non-aliasing allocas (one per 8-byte bucket when possible).
+// A real va_start prologue writes >=2 incoming argument registers into
+// distinct 8-byte slots and keeps escaping integer addresses into the same
+// area; keep that layout contiguous for the vararg recovery pass.
+struct ShadowSpaceAllocas {
+  llvm::AllocaInst *Whole = nullptr;
+  std::map<int64_t, llvm::AllocaInst *> Buckets;
+  bool Ambiguous = false;
+};
+
+std::optional<uint64_t> byteArrayAllocaSize(llvm::AllocaInst &alloca) {
+  auto *arrayType = llvm::dyn_cast<llvm::ArrayType>(alloca.getAllocatedType());
+  auto *count =
+      llvm::dyn_cast_or_null<llvm::ConstantInt>(alloca.getArraySize());
+  if (arrayType == nullptr || count == nullptr ||
+      !arrayType->getElementType()->isIntegerTy(8)) {
+    return std::nullopt;
+  }
+  const llvm::APInt &countValue = count->getValue();
+  if (countValue.getActiveBits() > 64) {
+    return std::nullopt;
+  }
+  uint64_t elementCount = arrayType->getNumElements();
+  uint64_t allocaCount = countValue.getZExtValue();
+  if (elementCount == 0 || allocaCount == 0 ||
+      elementCount > std::numeric_limits<uint64_t>::max() / allocaCount) {
+    return std::nullopt;
+  }
+  return elementCount * allocaCount;
+}
+
+std::optional<int64_t> shadowBucketBase(llvm::StringRef name) {
+  if (name == "notdec_stack.shadow") {
+    return 8;
+  }
+  const llvm::StringRef prefix("notdec_stack.shadow.");
+  if (!name.starts_with(prefix)) {
+    return std::nullopt;
+  }
+  llvm::StringRef suffix = name.drop_front(prefix.size());
+  int64_t base = 0;
+  if (suffix.getAsInteger(10, base)) {
+    return std::nullopt;
+  }
+  if (base != 8 && base != 16 && base != 24 && base != 32) {
+    return std::nullopt;
+  }
+  return base;
+}
+
+ShadowSpaceAllocas findShadowSpaceAllocas(llvm::Function &function) {
+  ShadowSpaceAllocas result;
+  for (llvm::BasicBlock &block : function) {
+    for (llvm::Instruction &instruction : block) {
+      auto *alloca = llvm::dyn_cast<llvm::AllocaInst>(&instruction);
+      if (alloca == nullptr || !alloca->hasName() ||
+          !alloca->getName().starts_with("notdec_stack.shadow")) {
+        continue;
+      }
+      if (alloca->getName() == "notdec_stack.shadow") {
+        if (result.Whole != nullptr) {
+          result.Ambiguous = true;
+          return result;
+        }
+        result.Whole = alloca;
+        continue;
+      }
+      std::optional<int64_t> base = shadowBucketBase(alloca->getName());
+      if (!base) {
+        result.Ambiguous = true;
+        return result;
+      }
+      if (!result.Buckets.emplace(*base, alloca).second) {
+        result.Ambiguous = true;
+        return result;
+      }
+    }
+  }
+  if (result.Whole != nullptr && !result.Buckets.empty()) {
+    result.Ambiguous = true;
+  }
+  return result;
+}
+
+bool isWin64ArgumentRegisterGlobal(const llvm::GlobalVariable &global) {
+  if (global.getMetadata("notdec.register") == nullptr) {
+    return false;
+  }
+  std::string name = registerName(global);
+  return name == "RCX" || name == "RDX" || name == "R8" || name == "R9";
+}
+
+bool valueDerivedFromWin64ArgumentRegister(
+    llvm::Value *value, llvm::SmallPtrSetImpl<llvm::Value *> &seen,
+    unsigned depth = 0) {
+  if (value == nullptr || depth > 8) {
+    return false;
+  }
+  value = value->stripPointerCasts();
+  if (!seen.insert(value).second) {
+    return false;
+  }
+  if (auto *argument = llvm::dyn_cast<llvm::Argument>(value)) {
+    llvm::StringRef name = argument->getName();
+    for (llvm::StringRef registerName :
+         {"RCX", "RDX", "R8", "R9"}) {
+      if (name == registerName ||
+          (name.size() > registerName.size() &&
+           name.starts_with(registerName) &&
+           (name[registerName.size()] == '.' ||
+            name[registerName.size()] == '_'))) {
+        return true;
+      }
+    }
+    return false;
+  }
+  if (auto *load = llvm::dyn_cast<llvm::LoadInst>(value)) {
+    auto *global = llvm::dyn_cast<llvm::GlobalVariable>(
+        load->getPointerOperand()->stripPointerCasts());
+    return global != nullptr && isWin64ArgumentRegisterGlobal(*global);
+  }
+  if (auto *call = llvm::dyn_cast<llvm::CallBase>(value)) {
+    if (std::optional<NativeRegisterPartialReadInfo> partial =
+            parseNativeRegisterPartialRead(*call)) {
+      if (partial->Global != nullptr &&
+          isWin64ArgumentRegisterGlobal(*partial->Global)) {
+        return true;
+      }
+    }
+    if (std::optional<NativeRegisterBoundaryInfo> boundary =
+            parseNativeRegisterBoundary(*call)) {
+      if (boundary->Kind == NativeRegisterBoundaryKind::Entry &&
+          boundary->Global != nullptr &&
+          isWin64ArgumentRegisterGlobal(*boundary->Global)) {
+        return true;
+      }
+    }
+    return false;
+  }
+  if (auto *cast = llvm::dyn_cast<llvm::CastInst>(value)) {
+    return valueDerivedFromWin64ArgumentRegister(cast->getOperand(0), seen,
+                                                 depth + 1);
+  }
+  if (auto *freeze = llvm::dyn_cast<llvm::FreezeInst>(value)) {
+    return valueDerivedFromWin64ArgumentRegister(freeze->getOperand(0), seen,
+                                                 depth + 1);
+  }
+  if (auto *phi = llvm::dyn_cast<llvm::PHINode>(value)) {
+    for (llvm::Value *incoming : phi->incoming_values()) {
+      if (valueDerivedFromWin64ArgumentRegister(incoming, seen, depth + 1)) {
+        return true;
+      }
+    }
+    return false;
+  }
+  if (auto *select = llvm::dyn_cast<llvm::SelectInst>(value)) {
+    return valueDerivedFromWin64ArgumentRegister(select->getTrueValue(), seen,
+                                                 depth + 1) ||
+           valueDerivedFromWin64ArgumentRegister(select->getFalseValue(), seen,
+                                                 depth + 1);
+  }
+  return false;
+}
+
+bool integerAddressEscapes(llvm::Value *value) {
+  for (llvm::User *user : value->users()) {
+    if (auto *intToPtr = llvm::dyn_cast<llvm::IntToPtrInst>(user)) {
+      for (llvm::User *pointerUser : intToPtr->users()) {
+        if (auto *load = llvm::dyn_cast<llvm::LoadInst>(pointerUser)) {
+          if (load->getPointerOperand() == intToPtr) {
+            continue;
+          }
+        } else if (auto *store =
+                       llvm::dyn_cast<llvm::StoreInst>(pointerUser)) {
+          if (store->getPointerOperand() == intToPtr) {
+            continue;
+          }
+        }
+        return true;
+      }
+      continue;
+    }
+    if (auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(user)) {
+      if ((binary->getOpcode() == llvm::Instruction::Add ||
+           binary->getOpcode() == llvm::Instruction::Sub) &&
+          (llvm::isa<llvm::ConstantInt>(binary->getOperand(0)) ||
+           llvm::isa<llvm::ConstantInt>(binary->getOperand(1)))) {
+        continue;
+      }
+    }
+    return true;
+  }
+  return false;
+}
+
+bool intervalOverlapsWin64Shadow(int64_t offset, uint64_t size) {
+  if (size == 0 || offset >= 40) {
+    return false;
+  }
+  if (offset >= 8) {
+    return true;
+  }
+  return size > (static_cast<uint64_t>(8) -
+                 static_cast<uint64_t>(offset));
+}
+
+bool intervalContainedInWin64Shadow(int64_t offset, uint64_t size) {
+  return offset >= 8 && offset < 40 && size != 0 &&
+         size <= static_cast<uint64_t>(40 - offset);
+}
+
 bool rewriteFunctionStackAccesses(llvm::Function &function,
                                   llvm::StringRef stackRegisterName,
                                   NativeStackFrameRewriteSummary &summary) {
@@ -2363,6 +2580,183 @@ bool rewriteFunctionStackAccesses(llvm::Function &function,
     }
     integerAddresses.push_back({&instruction, address->Offset});
     low = low ? std::min(*low, address->Offset) : address->Offset;
+  }
+  bool enableWin64ShadowSpace = false;
+  if (std::optional<NativeAbiSpec> abi = readNativeAbiMetadata(*module)) {
+    enableWin64ShadowSpace = isX86_64Win64Abi(*abi);
+  }
+  bool win64ShadowSkip = !enableWin64ShadowSpace;
+  bool win64ShadowCrossBucket = false;
+  std::set<int64_t> win64ShadowBuckets;
+  std::vector<StackFrameAddressValue> shadowPointerAddresses;
+  std::vector<StackFrameAddressValue> shadowIntegerAddresses;
+  std::vector<std::pair<int64_t, uint64_t>> shadowAccessRanges;
+  if (enableWin64ShadowSpace) {
+    // Soundness guard: recognize a Win64 va_start prologue before folding any
+    // of the 32-byte shadow space.  Real va_start saves at least two incoming
+    // argument registers into distinct 8-byte slots and exposes an integer
+    // address into that contiguous save area.
+    std::set<int64_t> argumentRegisterStoreSlots;
+    for (llvm::Instruction &instruction : llvm::instructions(function)) {
+      auto *store = llvm::dyn_cast<llvm::StoreInst>(&instruction);
+      if (store == nullptr) {
+        continue;
+      }
+      std::optional<NativeStackAddress> address =
+          addresses.addressForPointer(store->getPointerOperand());
+      if (!address ||
+          address->Kind != NativeStackAddressKind::EntryStackPointer) {
+        continue;
+      }
+      std::optional<uint64_t> size = memoryAccessSize(layout, *store);
+      if (!size || *size == 0 ||
+          !intervalOverlapsWin64Shadow(address->Offset, *size)) {
+        continue;
+      }
+      llvm::SmallPtrSet<llvm::Value *, 8> seen;
+      if (!valueDerivedFromWin64ArgumentRegister(
+              store->getValueOperand(), seen)) {
+        continue;
+      }
+      for (int64_t slot : {8, 16, 24, 32}) {
+        if (address->Offset <= slot &&
+            *size >= static_cast<uint64_t>(slot + 8 - address->Offset)) {
+          argumentRegisterStoreSlots.insert(slot);
+        }
+      }
+    }
+
+    bool unsupported = false;
+    for (llvm::BasicBlock &block : function) {
+      for (llvm::Instruction &instruction : block) {
+        auto *pointer = llvm::dyn_cast<llvm::IntToPtrInst>(&instruction);
+        if (pointer == nullptr || pointer->use_empty()) {
+          continue;
+        }
+        std::optional<NativeStackAddress> address =
+            addresses.addressForPointer(pointer);
+        if (!address ||
+            address->Kind != NativeStackAddressKind::EntryStackPointer) {
+          continue;
+        }
+        int64_t offset = address->Offset;
+        bool direct = true;
+        std::vector<uint64_t> sizes;
+        for (llvm::User *user : pointer->users()) {
+          auto *memory = llvm::dyn_cast<llvm::Instruction>(user);
+          bool isPointerOperand =
+              (memory != nullptr && llvm::isa<llvm::LoadInst>(memory) &&
+               llvm::cast<llvm::LoadInst>(memory)->getPointerOperand() ==
+                   pointer) ||
+              (memory != nullptr && llvm::isa<llvm::StoreInst>(memory) &&
+               llvm::cast<llvm::StoreInst>(memory)->getPointerOperand() ==
+                   pointer);
+          std::optional<uint64_t> size =
+              memory == nullptr ? std::nullopt
+                                : memoryAccessSize(layout, *memory);
+          if (!isPointerOperand || !size || *size == 0) {
+            direct = false;
+            break;
+          }
+          sizes.push_back(*size);
+        }
+        bool overlapsShadow = false;
+        bool containsAll = true;
+        for (uint64_t size : sizes) {
+          if (!intervalOverlapsWin64Shadow(offset, size)) {
+            continue;
+          }
+          overlapsShadow = true;
+          if (!intervalContainedInWin64Shadow(offset, size)) {
+            containsAll = false;
+            break;
+          }
+        }
+        if (!overlapsShadow) {
+          continue;
+        }
+        if (!direct || !containsAll) {
+          unsupported = true;
+          continue;
+        }
+        bool alreadyAdded = false;
+        for (const StackFrameAddressValue &candidate :
+             shadowPointerAddresses) {
+          if (candidate.Instruction == pointer) {
+            alreadyAdded = true;
+            break;
+          }
+        }
+        if (!alreadyAdded) {
+          shadowPointerAddresses.push_back({pointer, offset});
+        }
+        for (uint64_t size : sizes) {
+          if (intervalOverlapsWin64Shadow(offset, size)) {
+            shadowAccessRanges.push_back({offset, size});
+          }
+        }
+      }
+    }
+
+    bool hasEscapingShadowIntegerAddress = false;
+    for (llvm::Instruction &instruction : llvm::instructions(function)) {
+      if (!instruction.getType()->isIntegerTy()) {
+        continue;
+      }
+      std::optional<NativeStackAddress> address =
+          addresses.addressForIntegerValue(&instruction);
+      if (!address ||
+          address->Kind != NativeStackAddressKind::EntryStackPointer ||
+          address->Offset < 8 || address->Offset >= 40) {
+        continue;
+      }
+      std::set<llvm::Value *> seen;
+      if (valueFeedsStackPointerStore(instruction, *stackPointer, seen)) {
+        continue;
+      }
+      seen.clear();
+      bool escapes = integerAddressEscapes(&instruction);
+      if (valueFeedsEntryStackInput(instruction, addresses, seen) &&
+          !escapes) {
+        continue;
+      }
+      if (escapes) {
+        hasEscapingShadowIntegerAddress = true;
+      }
+      shadowIntegerAddresses.push_back({&instruction, address->Offset});
+    }
+
+    bool suspectedVaStart =
+        argumentRegisterStoreSlots.size() >= 2 &&
+        hasEscapingShadowIntegerAddress;
+    if (suspectedVaStart || unsupported) {
+      win64ShadowSkip = true;
+      shadowPointerAddresses.clear();
+      shadowIntegerAddresses.clear();
+      shadowAccessRanges.clear();
+    } else if (shadowPointerAddresses.empty() &&
+               shadowIntegerAddresses.empty()) {
+      win64ShadowSkip = true;
+    } else {
+      for (const auto &[offset, size] : shadowAccessRanges) {
+        int64_t bucketIndex = (offset - 8) / 8;
+        int64_t bucketBase = 8 + bucketIndex * 8;
+        if (size > static_cast<uint64_t>(bucketBase + 8 - offset)) {
+          win64ShadowCrossBucket = true;
+          break;
+        }
+        win64ShadowBuckets.insert(bucketBase);
+      }
+      if (!win64ShadowCrossBucket) {
+        for (const StackFrameAddressValue &address : shadowIntegerAddresses) {
+          if (address.Offset % 8 != 0) {
+            win64ShadowCrossBucket = true;
+            break;
+          }
+          win64ShadowBuckets.insert(8 + ((address.Offset - 8) / 8) * 8);
+        }
+      }
+    }
   }
   // Dynamic aligned-stack candidates: RelativeStackPointer values whose base
   // is a single provable `and(entrySP + preAlign, mask)` instruction.
@@ -2740,6 +3134,199 @@ bool rewriteFunctionStackAccesses(llvm::Function &function,
     } else {
       attachNativeFrameKeepAlive(function, *alignedStorage);
       rewrittenTotal += alignedRewritten;
+    }
+  }
+
+  if (enableWin64ShadowSpace && !win64ShadowSkip &&
+      (!shadowPointerAddresses.empty() || !shadowIntegerAddresses.empty())) {
+    ShadowSpaceAllocas existingShadow = findShadowSpaceAllocas(function);
+    bool shadowLayoutOk = !existingShadow.Ambiguous;
+    if (shadowLayoutOk && existingShadow.Whole != nullptr &&
+        !existingShadow.Buckets.empty()) {
+      shadowLayoutOk = false;
+    }
+    if (shadowLayoutOk && existingShadow.Whole != nullptr) {
+      std::optional<uint64_t> size =
+          byteArrayAllocaSize(*existingShadow.Whole);
+      if (!size || *size != 32) {
+        shadowLayoutOk = false;
+      }
+    }
+    if (shadowLayoutOk && !existingShadow.Buckets.empty() &&
+        win64ShadowCrossBucket) {
+      // Existing split shadow allocas cannot be coalesced into one [32 x i8]
+      // object without rewriting old accesses; stay conservative instead of
+      // creating a second non-aliasing object for the same bytes.
+      shadowLayoutOk = false;
+    }
+    if (shadowLayoutOk) {
+      for (const auto &[base, alloca] : existingShadow.Buckets) {
+        (void)base;
+        std::optional<uint64_t> size = byteArrayAllocaSize(*alloca);
+        if (!size || *size != 8) {
+          shadowLayoutOk = false;
+          break;
+        }
+      }
+    }
+    if (shadowLayoutOk) {
+      bool wholeMode =
+          existingShadow.Whole != nullptr || win64ShadowCrossBucket;
+      llvm::Type *byteType = llvm::Type::getInt8Ty(function.getContext());
+      std::vector<llvm::AllocaInst *> newlyCreatedShadowAllocas;
+      auto createShadowAlloca = [&](llvm::StringRef name,
+                                    uint64_t size) -> llvm::AllocaInst * {
+        llvm::IRBuilder<> entryBuilder(&function.getEntryBlock(),
+                                       function.getEntryBlock().begin());
+        auto *alloca = entryBuilder.CreateAlloca(
+            llvm::ArrayType::get(byteType, size), nullptr, name);
+        alloca->setAlignment(llvm::Align(8));
+        newlyCreatedShadowAllocas.push_back(alloca);
+        return alloca;
+      };
+      std::map<llvm::AllocaInst *, std::pair<int64_t, uint64_t>> chunkRanges;
+      if (wholeMode) {
+        llvm::AllocaInst *alloca = existingShadow.Whole;
+        if (alloca == nullptr) {
+          alloca = createShadowAlloca("notdec_stack.shadow", 32);
+        }
+        chunkRanges[alloca] = {8, 32};
+      } else {
+        for (int64_t base : win64ShadowBuckets) {
+          llvm::AllocaInst *alloca = nullptr;
+          auto existingIt = existingShadow.Buckets.find(base);
+          if (existingIt != existingShadow.Buckets.end()) {
+            alloca = existingIt->second;
+          } else {
+            alloca = createShadowAlloca(
+                "notdec_stack.shadow." + std::to_string(base), 8);
+          }
+          chunkRanges[alloca] = {base, 8};
+        }
+      }
+      if (chunkRanges.empty()) {
+        shadowLayoutOk = false;
+      } else {
+        llvm::Instruction *insertBefore = nullptr;
+        for (llvm::Instruction &instruction : function.getEntryBlock()) {
+          if (llvm::isa<llvm::AllocaInst>(&instruction) ||
+              llvm::isa<llvm::PHINode>(&instruction)) {
+            continue;
+          }
+          insertBefore = &instruction;
+          break;
+        }
+        llvm::BasicBlock &entry = function.getEntryBlock();
+        llvm::IRBuilder<> shadowBuilder(
+            &entry, insertBefore != nullptr
+                        ? insertBefore->getIterator()
+                        : entry.getTerminator()->getIterator());
+        auto chunkForOffset = [&](int64_t offset)
+            -> std::pair<llvm::AllocaInst *, int64_t> {
+          for (const auto &[alloca, range] : chunkRanges) {
+            int64_t begin = range.first;
+            uint64_t size = range.second;
+            if (offset >= begin &&
+                offset < begin + static_cast<int64_t>(size)) {
+              return {alloca, begin};
+            }
+          }
+          return {nullptr, 0};
+        };
+        std::map<int64_t, llvm::Value *> shadowPointers;
+        std::map<std::pair<int64_t, llvm::Type *>, llvm::Value *>
+            shadowIntegers;
+        auto shadowPointerForOffset = [&](int64_t offset) -> llvm::Value * {
+          auto found = shadowPointers.find(offset);
+          if (found != shadowPointers.end()) {
+            return found->second;
+          }
+          auto [alloca, base] = chunkForOffset(offset);
+          if (alloca == nullptr) {
+            return nullptr;
+          }
+          llvm::Value *pointer = createStackFramePointer(
+              shadowBuilder, *alloca, base, offset,
+              "notdec_stack.shadow.ptr");
+          shadowPointers[offset] = pointer;
+          return pointer;
+        };
+        auto shadowIntegerForOffset = [&](int64_t offset,
+                                          llvm::Type *integerType)
+            -> llvm::Value * {
+          auto key = std::make_pair(offset, integerType);
+          auto found = shadowIntegers.find(key);
+          if (found != shadowIntegers.end()) {
+            return found->second;
+          }
+          llvm::Value *pointer = shadowPointerForOffset(offset);
+          if (pointer == nullptr) {
+            return nullptr;
+          }
+          llvm::Value *integer = shadowBuilder.CreatePtrToInt(
+              pointer, integerType, "notdec_stack.shadow.int");
+          shadowIntegers[key] = integer;
+          return integer;
+        };
+        uint64_t shadowRewritten = 0;
+        for (const StackFrameAddressValue &address :
+             shadowPointerAddresses) {
+          if (address.Instruction->getParent() == nullptr) {
+            continue;
+          }
+          llvm::Value *localPointer =
+              shadowPointerForOffset(address.Offset);
+          if (localPointer == nullptr) {
+            continue;
+          }
+          address.Instruction->replaceAllUsesWith(localPointer);
+          ++shadowRewritten;
+        }
+        for (const StackFrameAddressValue &address :
+             shadowIntegerAddresses) {
+          if (address.Instruction->getParent() == nullptr ||
+              address.Instruction->use_empty()) {
+            continue;
+          }
+          llvm::Value *localInteger = shadowIntegerForOffset(
+              address.Offset, address.Instruction->getType());
+          if (localInteger == nullptr) {
+            continue;
+          }
+          address.Instruction->replaceAllUsesWith(localInteger);
+          ++shadowRewritten;
+        }
+        for (const StackFrameAddressValue &address :
+             shadowPointerAddresses) {
+          if (address.Instruction->getParent() != nullptr &&
+              address.Instruction->use_empty()) {
+            llvm::RecursivelyDeleteTriviallyDeadInstructions(
+                address.Instruction);
+          }
+        }
+        for (const StackFrameAddressValue &address :
+             shadowIntegerAddresses) {
+          if (address.Instruction->getParent() != nullptr &&
+              address.Instruction->use_empty()) {
+            llvm::RecursivelyDeleteTriviallyDeadInstructions(
+                address.Instruction);
+          }
+        }
+        for (llvm::AllocaInst *created : newlyCreatedShadowAllocas) {
+          if (created->getParent() != nullptr && created->use_empty()) {
+            created->eraseFromParent();
+          }
+        }
+        if (shadowRewritten != 0) {
+          for (const auto &[alloca, range] : chunkRanges) {
+            (void)range;
+            if (alloca->getParent() != nullptr) {
+              attachNativeFrameKeepAlive(function, *alloca);
+            }
+          }
+          rewrittenTotal += shadowRewritten;
+        }
+      }
     }
   }
 

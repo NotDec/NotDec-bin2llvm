@@ -6,7 +6,8 @@ bool isNativeFrameSlotPointer(llvm::Value *value) {
   value = value->stripPointerCasts();
   if (auto *alloca = llvm::dyn_cast<llvm::AllocaInst>(value)) {
     return alloca->hasName() &&
-           alloca->getName().starts_with("notdec_stack.native");
+           (alloca->getName().starts_with("notdec_stack.native") ||
+            alloca->getName().starts_with("notdec_stack.shadow"));
   }
   if (auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(value)) {
     return isNativeFrameSlotPointer(gep->getPointerOperand());
@@ -60,19 +61,30 @@ bool partialReadFeedsOnlyDeadFrameSlots(llvm::CallBase &call) {
 
 std::optional<std::pair<llvm::AllocaInst *, int64_t>>
 nativeFrameOrigin(llvm::Function &function) {
-  llvm::AllocaInst *alloca = nullptr;
+  llvm::AllocaInst *native = nullptr;
+  std::vector<llvm::AllocaInst *> shadowAllocas;
   for (llvm::BasicBlock &block : function) {
     for (llvm::Instruction &inst : block) {
       auto *candidate = llvm::dyn_cast<llvm::AllocaInst>(&inst);
-      if (candidate == nullptr || !candidate->hasName() ||
-          !candidate->getName().starts_with("notdec_stack.native")) {
+      if (candidate == nullptr || !candidate->hasName()) {
         continue;
       }
-      if (alloca != nullptr) {
-        return std::nullopt;
+      if (candidate->getName().starts_with("notdec_stack.native")) {
+        if (native != nullptr) {
+          return std::nullopt;
+        }
+        native = candidate;
+      } else if (candidate->getName().starts_with("notdec_stack.shadow")) {
+        shadowAllocas.push_back(candidate);
       }
-      alloca = candidate;
     }
+  }
+  llvm::AllocaInst *alloca = native;
+  if (alloca == nullptr) {
+    if (shadowAllocas.size() != 1) {
+      return std::nullopt;
+    }
+    alloca = shadowAllocas.front();
   }
   if (alloca == nullptr) {
     return std::nullopt;
@@ -85,6 +97,28 @@ nativeFrameOrigin(llvm::Function &function) {
   if (frameSize > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
     return std::nullopt;
   }
+  if (native == nullptr) {
+    llvm::StringRef name = alloca->getName();
+    if (name == "notdec_stack.shadow") {
+      if (frameSize != 32) {
+        return std::nullopt;
+      }
+      return std::make_pair(alloca, static_cast<int64_t>(8));
+    }
+    if (!name.starts_with("notdec_stack.shadow.")) {
+      return std::nullopt;
+    }
+    llvm::StringRef suffix =
+        name.drop_front(llvm::StringRef("notdec_stack.shadow.").size());
+    int64_t base = 0;
+    if (frameSize != 8 || suffix.getAsInteger(10, base)) {
+      return std::nullopt;
+    }
+    if (base != 8 && base != 16 && base != 24 && base != 32) {
+      return std::nullopt;
+    }
+    return std::make_pair(alloca, base);
+  }
   return std::make_pair(alloca, -static_cast<int64_t>(frameSize));
 }
 
@@ -93,14 +127,54 @@ entrySlotToNativeFrameKey(llvm::Function &function,
                           const StackSlotKey &entryKey) {
   std::optional<std::pair<llvm::AllocaInst *, int64_t>> frame =
       nativeFrameOrigin(function);
-  if (!frame || entryKey.Offset < frame->second) {
-    return std::nullopt;
+  if (frame && frame->second <= 0) {
+    if (entryKey.Offset < frame->second) {
+      return std::nullopt;
+    }
+    int64_t allocaOffset = entryKey.Offset - frame->second;
+    if (allocaOffset < 0) {
+      return std::nullopt;
+    }
+    return StackSlotKey{frame->first, allocaOffset};
   }
-  int64_t allocaOffset = entryKey.Offset - frame->second;
-  if (allocaOffset < 0) {
-    return std::nullopt;
+  // Functions can have multiple independent 8-byte shadow buckets.  Map an
+  // entry-stack offset into whichever bucket (or the whole fallback) covers it.
+  for (llvm::BasicBlock &block : function) {
+    for (llvm::Instruction &inst : block) {
+      auto *alloca = llvm::dyn_cast<llvm::AllocaInst>(&inst);
+      if (alloca == nullptr || !alloca->hasName() ||
+          !alloca->getName().starts_with("notdec_stack.shadow")) {
+        continue;
+      }
+      auto *array = llvm::dyn_cast<llvm::ArrayType>(alloca->getAllocatedType());
+      if (array == nullptr || !array->getElementType()->isIntegerTy(8)) {
+        continue;
+      }
+      uint64_t size = array->getNumElements();
+      int64_t base = 0;
+      if (alloca->getName() == "notdec_stack.shadow") {
+        if (size != 32) {
+          continue;
+        }
+        base = 8;
+      } else {
+        llvm::StringRef suffix = alloca->getName().drop_front(
+            llvm::StringRef("notdec_stack.shadow.").size());
+        if (size != 8 || suffix.getAsInteger(10, base)) {
+          continue;
+        }
+        if (base != 8 && base != 16 && base != 24 && base != 32) {
+          continue;
+        }
+      }
+      if (entryKey.Offset < base ||
+          entryKey.Offset >= base + static_cast<int64_t>(size)) {
+        continue;
+      }
+      return StackSlotKey{alloca, entryKey.Offset - base};
+    }
   }
-  return StackSlotKey{frame->first, allocaOffset};
+  return std::nullopt;
 }
 
 Cell defaultCell(llvm::GlobalVariable *global) {
