@@ -1886,6 +1886,187 @@ bool testAArch64GlobalStackCanaryCheckIsRemoved() {
                   "module failed verifier after AArch64 global canary removal");
 }
 
+bool testAArch64DualZeroFlagCanaryVariantIsRemoved() {
+  llvm::LLVMContext context;
+  llvm::Module module("summary-ssa-aarch64-dual-zero-flag-canary", context);
+  attachTestAbi(module);
+  llvm::Type *i8Type = llvm::Type::getInt8Ty(context);
+  llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+  auto *guard = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "__stack_chk_guard");
+  llvm::GlobalVariable *tmpZR =
+      createRegisterGlobal(module, "tmpZR", i8Type, 0, 1);
+  llvm::GlobalVariable *zr = createRegisterGlobal(module, "ZR", i8Type, 0, 1);
+  llvm::GlobalVariable *x30 = createRegisterGlobal(module, "x30");
+  llvm::GlobalVariable *x21 = createRegisterGlobal(module, "x21");
+  llvm::GlobalVariable *x22 = createRegisterGlobal(module, "x22");
+  auto *failType = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+  llvm::Function *failFunction = llvm::Function::Create(
+      failType, llvm::GlobalValue::ExternalLinkage, "__stack_chk_fail",
+      module);
+  llvm::Function *function = llvm::Function::Create(
+      failType, llvm::GlobalValue::ExternalLinkage,
+      "aarch64_dual_zero_flag_canary_epilogue", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::BasicBlock *success =
+      llvm::BasicBlock::Create(context, "success", function);
+  llvm::BasicBlock *failBlock =
+      llvm::BasicBlock::Create(context, "fail", function);
+
+  llvm::IRBuilder<> builder(entry);
+  auto *stack = builder.CreateAlloca(
+      llvm::ArrayType::get(i8Type, 96), nullptr, "notdec_stack.native");
+  llvm::Value *slot = builder.CreateInBoundsGEP(
+      i8Type, stack, llvm::ConstantInt::get(i64Type, 24),
+      "saved_canary_ptr");
+  llvm::Value *savedX21Ptr = builder.CreateInBoundsGEP(
+      i8Type, stack, llvm::ConstantInt::get(i64Type, 64), "saved_x21_ptr");
+  llvm::Value *savedX22Ptr = builder.CreateInBoundsGEP(
+      i8Type, stack, llvm::ConstantInt::get(i64Type, 72), "saved_x22_ptr");
+  llvm::LoadInst *prologueGuard =
+      builder.CreateLoad(i64Type, guard, "prologue_guard");
+  prologueGuard->setAlignment(llvm::Align(1));
+  llvm::StoreInst *prologueSave = builder.CreateStore(prologueGuard, slot);
+  prologueSave->setAlignment(llvm::Align(1));
+  llvm::LoadInst *savedLoad =
+      builder.CreateLoad(i64Type, slot, "saved_canary");
+  savedLoad->setAlignment(llvm::Align(1));
+  llvm::LoadInst *checkGuard =
+      builder.CreateLoad(i64Type, guard, "check_guard");
+  checkGuard->setAlignment(llvm::Align(1));
+  llvm::Value *equal =
+      builder.CreateICmpEQ(savedLoad, checkGuard, "canary_equal");
+  llvm::Value *wide = builder.CreateZExt(equal, i8Type, "canary_equal_i8");
+  storeRegister(builder, tmpZR, wide, "tmpZR", 1);
+  storeRegister(builder, zr, wide, "ZR", 1);
+  builder.CreateCondBr(equal, success, failBlock);
+
+  builder.SetInsertPoint(success);
+  builder.CreateRetVoid();
+
+  builder.SetInsertPoint(failBlock);
+  llvm::LoadInst *x21Value = loadRegister(builder, x21, "x21", "x21_fail");
+  llvm::LoadInst *x22Value = loadRegister(builder, x22, "x22", "x22_fail");
+  builder.CreateStore(x21Value, savedX21Ptr);
+  builder.CreateStore(x22Value, savedX22Ptr);
+  storeRegister(builder, x30, llvm::ConstantInt::get(i64Type, 28192), "x30");
+  builder.CreateCall(failFunction->getFunctionType(), failFunction, {});
+  builder.CreateUnreachable();
+
+  auto summary = notdec::bin2llvm::runNativeStackCanaryCleanup(module);
+  bool guardLoadKept = false;
+  for (llvm::Instruction &inst : llvm::instructions(function)) {
+    if (auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst)) {
+      guardLoadKept |= load->getPointerOperand()->stripPointerCasts() == guard;
+    }
+  }
+  return expect(summary.CanaryChecksRemoved == 1,
+                "AArch64 dual-zero-flag canary check was not removed") &&
+         expect(summary.FailBlocksRemoved == 1,
+                "AArch64 dual-zero-flag canary fail block was not removed") &&
+         expect(!hasCallTo(*function, "__stack_chk_fail"),
+                "AArch64 dual-zero-flag canary fail call was kept") &&
+         expect(countStoresTo(*function, tmpZR) == 0,
+                "AArch64 tmpZR canary flag store was kept") &&
+         expect(countStoresTo(*function, zr) == 0,
+                "AArch64 ZR canary flag store was kept") &&
+         expect(countStoresTo(*function, x30) == 0,
+                "AArch64 fail-block x30 setup store was kept") &&
+         expect(!guardLoadKept,
+                "AArch64 __stack_chk_guard load was kept") &&
+         expect(!hasRegisterLoad(*function, "x21") &&
+                    !hasRegisterLoad(*function, "x22"),
+                "AArch64 fail-block callee-saved register loads were kept") &&
+         expect(function->size() == 2,
+                "AArch64 dual-zero-flag fail block survived") &&
+         verifyOk(module,
+                  "module failed verifier after AArch64 dual-zero-flag "
+                  "canary removal");
+}
+
+bool testAArch64CanaryFailBlockExternalGlobalStoreIsKept() {
+  llvm::LLVMContext context;
+  llvm::Module module("summary-ssa-aarch64-canary-fail-global-store", context);
+  attachTestAbi(module);
+  llvm::Type *i8Type = llvm::Type::getInt8Ty(context);
+  llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+  auto *guard = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "__stack_chk_guard");
+  auto *externalFlag = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "external_flag");
+  llvm::GlobalVariable *tmpZR =
+      createRegisterGlobal(module, "tmpZR", i8Type, 0, 1);
+  llvm::GlobalVariable *zr = createRegisterGlobal(module, "ZR", i8Type, 0, 1);
+  auto *failType = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+  llvm::Function *failFunction = llvm::Function::Create(
+      failType, llvm::GlobalValue::ExternalLinkage, "__stack_chk_fail",
+      module);
+  llvm::Function *function = llvm::Function::Create(
+      failType, llvm::GlobalValue::ExternalLinkage,
+      "aarch64_canary_fail_external_global_store", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::BasicBlock *success =
+      llvm::BasicBlock::Create(context, "success", function);
+  llvm::BasicBlock *failBlock =
+      llvm::BasicBlock::Create(context, "fail", function);
+
+  llvm::IRBuilder<> builder(entry);
+  auto *stack = builder.CreateAlloca(
+      llvm::ArrayType::get(i8Type, 64), nullptr, "notdec_stack.native");
+  llvm::Value *slot = builder.CreateInBoundsGEP(
+      i8Type, stack, llvm::ConstantInt::get(i64Type, 24),
+      "saved_canary_ptr");
+  llvm::LoadInst *prologueGuard =
+      builder.CreateLoad(i64Type, guard, "prologue_guard");
+  prologueGuard->setAlignment(llvm::Align(1));
+  llvm::StoreInst *prologueSave = builder.CreateStore(prologueGuard, slot);
+  prologueSave->setAlignment(llvm::Align(1));
+  llvm::LoadInst *savedLoad =
+      builder.CreateLoad(i64Type, slot, "saved_canary");
+  savedLoad->setAlignment(llvm::Align(1));
+  llvm::LoadInst *checkGuard =
+      builder.CreateLoad(i64Type, guard, "check_guard");
+  checkGuard->setAlignment(llvm::Align(1));
+  llvm::Value *equal =
+      builder.CreateICmpEQ(savedLoad, checkGuard, "canary_equal");
+  llvm::Value *wide = builder.CreateZExt(equal, i8Type, "canary_equal_i8");
+  storeRegister(builder, tmpZR, wide, "tmpZR", 1);
+  storeRegister(builder, zr, wide, "ZR", 1);
+  builder.CreateCondBr(equal, success, failBlock);
+
+  builder.SetInsertPoint(success);
+  builder.CreateRetVoid();
+
+  builder.SetInsertPoint(failBlock);
+  builder.CreateStore(llvm::ConstantInt::get(i64Type, 1), externalFlag);
+  builder.CreateCall(failFunction->getFunctionType(), failFunction, {});
+  builder.CreateUnreachable();
+
+  auto summary = notdec::bin2llvm::runNativeStackCanaryCleanup(module);
+  return expect(summary.CanaryChecksRemoved == 0,
+                "AArch64 canary fail block with external global store was "
+                "incorrectly removed") &&
+         expect(summary.FailBlocksRemoved == 0,
+                "AArch64 canary fail block with external global store was "
+                "counted as removed") &&
+         expect(hasCallTo(*function, "__stack_chk_fail"),
+                "AArch64 canary fail call with external global store was "
+                "removed") &&
+         expect(countStoresTo(*function, externalFlag) == 1,
+                "AArch64 canary fail block external global store was removed") &&
+         expect(countStoresTo(*function, tmpZR) == 1 &&
+                    countStoresTo(*function, zr) == 1,
+                "AArch64 canary flag stores were removed despite fail side "
+                "effect") &&
+         verifyOk(module,
+                  "module failed verifier after AArch64 fail side-effect test");
+}
+
 bool testDeadStackCanaryFailThunkIsRemoved() {
   llvm::LLVMContext context;
   llvm::Module module("summary-ssa-stack-canary-fail-thunk-remove", context);
@@ -2328,10 +2509,12 @@ bool testPlannerSplitsRegisterForLiveMask() {
   llvm::Function *partialWrite =
       notdec::bin2llvm::getOrInsertNativeRegisterPartialWrite(
           module, rax->getType(), llvm::Type::getInt32Ty(context), 64, 32);
+  // Write the high 32 bits (offset 32) so the planner introduces a bit-32
+  // boundary; an x86-64 low-32-bit write is treated as a full-width write.
   builder.CreateCall(
       partialWrite,
       {rax, llvm::ConstantInt::get(llvm::Type::getInt32Ty(context), 7),
-       llvm::ConstantInt::get(llvm::Type::getInt64Ty(context), 0)});
+       llvm::ConstantInt::get(llvm::Type::getInt64Ty(context), 32)});
   builder.CreateRetVoid();
 
   llvm::Function *caller =
@@ -6001,6 +6184,8 @@ int main() {
   ok &= testStackCanaryXorRegisterStoreKeptWhenRead();
   ok &= testI386GsStackCanaryCheckIsRemoved();
   ok &= testAArch64GlobalStackCanaryCheckIsRemoved();
+  ok &= testAArch64DualZeroFlagCanaryVariantIsRemoved();
+  ok &= testAArch64CanaryFailBlockExternalGlobalStoreIsKept();
   ok &= testDeadStackCanaryFailThunkIsRemoved();
   ok &= testStackCanaryPrologueSaveIsRemoved();
   ok &= testStackCanaryZextConditionIsRemoved();

@@ -283,6 +283,8 @@ const NativeExternalPrototypeMap &defaultNativeExternalPrototypes() {
         ValueType::PointerSized}},
       {"__assert_fail", {4, false, true}},
       {"__ctype_b_loc", {0, false, false, 1, {}, ValueType::PointerSized}},
+      {"__ctype_get_mb_cur_max",
+       {0, false, false, 1, {}, ValueType::PointerSized}},
       {"__ctype_tolower_loc",
        {0, false, false, 1, {}, ValueType::PointerSized}},
       {"__ctype_toupper_loc",

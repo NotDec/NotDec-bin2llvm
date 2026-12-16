@@ -61,7 +61,7 @@ struct TlsCanaryAddress {
 struct CanaryConditionMatch {
   bool TrueMeansEqual = false;
   llvm::ICmpInst *EqualCmp = nullptr;
-  llvm::StoreInst *FlagStore = nullptr;
+  llvm::SmallVector<llvm::StoreInst *, 2> FlagStores;
 };
 
 bool accessMatchesRegister(const llvm::MDNode *access,
@@ -118,6 +118,30 @@ bool storeWritesRegister(const llvm::StoreInst &store,
   return global != nullptr &&
          global->getMetadata("notdec.register") != nullptr &&
          registerName(*global) == wantedRegister;
+}
+
+bool isZeroFlagRegisterName(llvm::StringRef name) {
+  return name == "ZF" || name == "ZR" || name == "tmpZR";
+}
+
+bool storeWritesZeroFlag(const llvm::StoreInst &store) {
+  if (store.isVolatile() || store.isAtomic()) {
+    return false;
+  }
+  if (auto *global = llvm::dyn_cast<llvm::GlobalVariable>(
+          store.getPointerOperand()->stripPointerCasts());
+      global != nullptr && global->getMetadata("notdec.register") != nullptr &&
+      isZeroFlagRegisterName(registerName(*global))) {
+    return true;
+  }
+  return storeWritesRegister(store, "ZF") ||
+         storeWritesRegister(store, "ZR") ||
+         storeWritesRegister(store, "tmpZR");
+}
+
+bool loadReadsZeroFlag(const llvm::LoadInst &load) {
+  return loadReadsRegister(load, "ZF") || loadReadsRegister(load, "ZR") ||
+         loadReadsRegister(load, "tmpZR");
 }
 
 bool phiNamesRegister(const llvm::PHINode &phi, llvm::StringRef registerName) {
@@ -797,7 +821,7 @@ zfConditionTrueMeansCanaryEqual(llvm::Value *condition,
   auto *zero = llvm::dyn_cast_or_null<llvm::ConstantInt>(maybeZero);
   auto *flagLoad = llvm::dyn_cast_or_null<llvm::LoadInst>(maybeFlag);
   if (zero == nullptr || !zero->isZero() || flagLoad == nullptr ||
-      !loadReadsRegister(*flagLoad, "ZF")) {
+      !loadReadsZeroFlag(*flagLoad)) {
     return std::nullopt;
   }
 
@@ -808,7 +832,7 @@ zfConditionTrueMeansCanaryEqual(llvm::Value *condition,
   for (auto it = flagLoad->getIterator(); it != block->begin();) {
     --it;
     auto *store = llvm::dyn_cast<llvm::StoreInst>(&*it);
-    if (store == nullptr || !storeWritesRegister(*store, "ZF")) {
+    if (store == nullptr || !storeWritesZeroFlag(*store)) {
       continue;
     }
     auto *zext = llvm::dyn_cast<llvm::ZExtInst>(store->getValueOperand());
@@ -829,49 +853,55 @@ zfConditionTrueMeansCanaryEqual(llvm::Value *condition,
   return std::nullopt;
 }
 
-llvm::StoreInst *flagStoreForCompare(llvm::ICmpInst &equalCmp) {
+// Collect every zero-flag projection of `equalCmp`: direct stores of the icmp
+// result or stores of a zext result, all targeting non-volatile/atomic stores
+// to ZF/ZR/tmpZR.  Any other user (other than `allowedOtherUser`) makes the
+// condition chain non-private.
+bool collectPrivateZeroFlagStores(
+    llvm::ICmpInst &equalCmp,
+    llvm::SmallVectorImpl<llvm::StoreInst *> &flagStores,
+    llvm::User *allowedOtherUser = nullptr) {
   for (llvm::User *user : equalCmp.users()) {
-    auto *zext = llvm::dyn_cast<llvm::ZExtInst>(user);
-    if (zext == nullptr) {
+    if (user == allowedOtherUser) {
       continue;
+    }
+    if (auto *store = llvm::dyn_cast<llvm::StoreInst>(user)) {
+      if (store->getValueOperand() != &equalCmp ||
+          !storeWritesZeroFlag(*store)) {
+        return false;
+      }
+      flagStores.push_back(store);
+      continue;
+    }
+    auto *zext = llvm::dyn_cast<llvm::ZExtInst>(user);
+    if (zext == nullptr || zext->getOperand(0) != &equalCmp ||
+        zext->use_empty()) {
+      return false;
     }
     for (llvm::User *zextUser : zext->users()) {
       auto *store = llvm::dyn_cast<llvm::StoreInst>(zextUser);
-      if (store != nullptr && store->getValueOperand() == zext) {
-        return store;
+      if (store == nullptr || store->getValueOperand() != zext ||
+          !storeWritesZeroFlag(*store)) {
+        return false;
       }
+      flagStores.push_back(store);
     }
   }
-  return nullptr;
+  return !flagStores.empty();
 }
 
-bool conditionUseChainIsPrivate(llvm::BranchInst &branch,
-                                llvm::ICmpInst &equalCmp) {
+bool conditionUseChainIsPrivate(
+    llvm::BranchInst &branch, llvm::ICmpInst &equalCmp,
+    llvm::SmallVectorImpl<llvm::StoreInst *> &flagStores) {
   llvm::Value *condition = branch.getCondition();
   if (condition == &equalCmp) {
     if (hasOnlyUser(equalCmp, branch)) {
       return true;
     }
-    // lifter 常把比较结果同时 zext 存进 @ZF：分支直接吃 icmp，@ZF 只是
-    // 副作用投影。允许"分支 + 私有 ZF store"两种用户，清理时把 flag store
-    // 一起删。
-    llvm::StoreInst *flagStore = flagStoreForCompare(equalCmp);
-    if (flagStore == nullptr) {
-      return false;
-    }
-    auto *zext = llvm::dyn_cast<llvm::ZExtInst>(flagStore->getValueOperand());
-    if (zext == nullptr || zext->getOperand(0) != &equalCmp ||
-        !hasOnlyUser(*zext, *flagStore)) {
-      return false;
-    }
-    unsigned users = 0;
-    for (llvm::User *user : equalCmp.users()) {
-      if (user != &branch && user != zext) {
-        return false;
-      }
-      ++users;
-    }
-    return users == 2;
+    // lifter 常把比较结果同时 zext 存进 @ZF/@ZR/@tmpZR：分支直接吃 icmp，
+    // 标志寄存器 store 只是副作用投影。允许"分支 + 私有零标志 store"用户，
+    // 清理时把这些 flag store 一起删。
+    return collectPrivateZeroFlagStores(equalCmp, flagStores, &branch);
   }
 
   auto *outer = llvm::dyn_cast<llvm::ICmpInst>(condition);
@@ -888,7 +918,9 @@ bool conditionUseChainIsPrivate(llvm::BranchInst &branch,
 
 bool zfConditionUseChainIsPrivate(llvm::BranchInst &branch,
                                   llvm::ICmpInst &equalCmp,
-                                  llvm::StoreInst &flagStore) {
+                                  llvm::StoreInst &flagStore,
+                                  llvm::SmallVectorImpl<llvm::StoreInst *>
+                                      &flagStores) {
   auto *outer = llvm::dyn_cast<llvm::ICmpInst>(branch.getCondition());
   if (outer == nullptr || !hasOnlyUser(*outer, branch)) {
     return false;
@@ -900,26 +932,27 @@ bool zfConditionUseChainIsPrivate(llvm::BranchInst &branch,
   if (flagLoad == nullptr || !hasOnlyUser(*flagLoad, *outer)) {
     return false;
   }
-  auto *zext = llvm::dyn_cast<llvm::ZExtInst>(flagStore.getValueOperand());
-  if (zext != nullptr) {
-    return zext->getOperand(0) == &equalCmp && hasOnlyUser(*zext, flagStore) &&
-           hasOnlyUser(equalCmp, *zext);
+  if (!collectPrivateZeroFlagStores(equalCmp, flagStores)) {
+    return false;
   }
-  return flagStore.getValueOperand() == &equalCmp &&
-         hasOnlyUser(equalCmp, flagStore);
+  return std::find(flagStores.begin(), flagStores.end(), &flagStore) !=
+         flagStores.end();
 }
 
 std::optional<CanaryConditionMatch>
 matchCanaryCondition(llvm::BranchInst &branch) {
   CanaryConditionMatch zfMatch;
+  llvm::StoreInst *representativeFlagStore = nullptr;
   // Lifted x64 checks often materialize the canary comparison into ZF and then
   // branch on ZF == 0.  Match that first so the outer flag compare is not
   // mistaken for the canary equality itself.
   if (std::optional<bool> trueMeansEqual = zfConditionTrueMeansCanaryEqual(
-          branch.getCondition(), &zfMatch.EqualCmp, &zfMatch.FlagStore)) {
-    if (zfMatch.EqualCmp != nullptr && zfMatch.FlagStore != nullptr &&
+          branch.getCondition(), &zfMatch.EqualCmp,
+          &representativeFlagStore)) {
+    if (zfMatch.EqualCmp != nullptr && representativeFlagStore != nullptr &&
         zfConditionUseChainIsPrivate(branch, *zfMatch.EqualCmp,
-                                     *zfMatch.FlagStore)) {
+                                     *representativeFlagStore,
+                                     zfMatch.FlagStores)) {
       zfMatch.TrueMeansEqual = *trueMeansEqual;
       return zfMatch;
     }
@@ -929,11 +962,9 @@ matchCanaryCondition(llvm::BranchInst &branch) {
   if (std::optional<bool> trueMeansEqual = conditionTrueMeansCanaryEqual(
           branch.getCondition(), &match.EqualCmp)) {
     if (match.EqualCmp != nullptr &&
-        conditionUseChainIsPrivate(branch, *match.EqualCmp)) {
+        conditionUseChainIsPrivate(branch, *match.EqualCmp,
+                                   match.FlagStores)) {
       match.TrueMeansEqual = *trueMeansEqual;
-      if (match.FlagStore == nullptr) {
-        match.FlagStore = flagStoreForCompare(*match.EqualCmp);
-      }
       return match;
     }
   }
@@ -966,7 +997,7 @@ bool valueDependsOnLocalAlloca(llvm::Value *value, llvm::BasicBlock &block,
   }
 
   auto *inst = llvm::dyn_cast<llvm::Instruction>(value);
-  if (inst == nullptr || inst->getParent() != &block) {
+  if (inst == nullptr || inst->getFunction() != block.getParent()) {
     return false;
   }
   if (llvm::isa<llvm::AllocaInst>(inst)) {
@@ -985,6 +1016,41 @@ bool pointerDependsOnLocalAlloca(llvm::Value *pointer,
                                  llvm::BasicBlock &block) {
   std::set<llvm::Value *> seen;
   return valueDependsOnLocalAlloca(pointer, block, seen);
+}
+
+bool pointerDependsOnNonRegisterGlobal(llvm::Value *pointer) {
+  llvm::SmallPtrSet<llvm::Value *, 8> seen;
+  llvm::SmallVector<llvm::Value *, 8> worklist;
+  worklist.push_back(pointer);
+  while (!worklist.empty()) {
+    llvm::Value *current = worklist.pop_back_val();
+    if (current == nullptr || !seen.insert(current).second) {
+      continue;
+    }
+    if (auto *global = llvm::dyn_cast<llvm::GlobalVariable>(current)) {
+      if (global->getMetadata("notdec.register") == nullptr) {
+        return true;
+      }
+      continue;
+    }
+    if (auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(current)) {
+      worklist.push_back(gep->getPointerOperand());
+      continue;
+    }
+    if (auto *cast = llvm::dyn_cast<llvm::CastInst>(current)) {
+      worklist.push_back(cast->getOperand(0));
+      continue;
+    }
+    if (auto *constantExpr = llvm::dyn_cast<llvm::ConstantExpr>(current)) {
+      if (constantExpr->getOpcode() == llvm::Instruction::GetElementPtr ||
+          constantExpr->isCast()) {
+        for (llvm::Use &operand : constantExpr->operands()) {
+          worklist.push_back(operand.get());
+        }
+      }
+    }
+  }
+  return false;
 }
 
 bool pureInstructionOnlyFeedsBlock(llvm::Instruction &inst,
@@ -1018,6 +1084,19 @@ bool storeIsFailCallSetup(llvm::StoreInst &store, llvm::BasicBlock &block) {
   if (storeWritesRegister(store, "ST0") ||
       storeWritesRegister(store, "ST1")) {
     return true;
+  }
+  // The fail block is followed by a noreturn __stack_chk_fail call, so writing
+  // a lifted register global before it has no observable memory side effect.
+  if (auto *registerGlobal = llvm::dyn_cast<llvm::GlobalVariable>(
+          store.getPointerOperand()->stripPointerCasts());
+      registerGlobal != nullptr &&
+      registerGlobal->getMetadata("notdec.register") != nullptr) {
+    return true;
+  }
+  // Never allow a store through a pointer that reaches a non-register global:
+  // that would be an externally observable side effect on the fail path.
+  if (pointerDependsOnNonRegisterGlobal(store.getPointerOperand())) {
+    return false;
   }
   if (llvm::isa<llvm::ConstantInt>(store.getValueOperand())) {
     return pointerIsFailCallSetupValue(store.getPointerOperand(), block);
@@ -1828,7 +1907,10 @@ bool eraseStackCanaryPredecessor(llvm::BranchInst &branch,
   llvm::WeakTrackingVH savedLoadHandle(savedLoad);
   llvm::WeakTrackingVH savedCanaryStoreHandle(
       findSavedCanaryStore(*savedLoad, stackPointerRegister));
-  llvm::WeakTrackingVH conditionFlagStoreHandle(condition->FlagStore);
+  llvm::SmallVector<llvm::WeakTrackingVH, 2> conditionFlagStoreHandles;
+  for (llvm::StoreInst *flagStore : condition->FlagStores) {
+    conditionFlagStoreHandles.emplace_back(flagStore);
+  }
 
   // `sub reg, fs:0x28` is lifted into several independent TLS canary loads:
   // the scalar sub feeds SF/PF, an `icmp ult` feeds CF and a
@@ -1974,9 +2056,11 @@ bool eraseStackCanaryPredecessor(llvm::BranchInst &branch,
   }
 
   llvm::RecursivelyDeleteTriviallyDeadInstructions(oldCondition);
-  if (auto *flagStore =
-          llvm::dyn_cast_or_null<llvm::StoreInst>(conditionFlagStoreHandle)) {
-    eraseDeadFlagStoreAndValue(*flagStore);
+  for (llvm::WeakTrackingVH &handle : conditionFlagStoreHandles) {
+    if (auto *flagStore =
+            llvm::dyn_cast_or_null<llvm::StoreInst>(handle)) {
+      eraseDeadFlagStoreAndValue(*flagStore);
+    }
   }
   for (llvm::WeakTrackingVH &handle : registerStoresToErase) {
     if (auto *store = llvm::dyn_cast_or_null<llvm::StoreInst>(handle)) {
