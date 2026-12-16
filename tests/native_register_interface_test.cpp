@@ -8012,6 +8012,146 @@ bool testAArch64Udivti3ReturnsX0X1Pair() {
                    "module failed verifier after AArch64 __udivti3 pair test");
 }
 
+// AArch64 long double（q0/q1）只使用 z0/z1 的低 128 位时，形参必须是 i128，
+// 不能按整个 256 位提升寄存器全局膨胀成 i256，否则调用点只写低 128 位
+// 时会被迫补出 z0[128:128] 的 gap_read。
+bool testAArch64Low128VectorParamStaysI128() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-aarch64-low128-vector-param", context);
+  module.setDataLayout("e-p:64:64");
+  attachAArch64TestAbi(module);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *i128Type = llvm::Type::getInt128Ty(context);
+  auto *zType = llvm::IntegerType::get(context, 256);
+  llvm::GlobalVariable *z0 =
+      createRegisterGlobal(module, "z0", zType, 0x5000, 32);
+  llvm::GlobalVariable *z1 =
+      createRegisterGlobal(module, "z1", zType, 0x5020, 32);
+  auto *sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "aarch64_low128_vector_param_sink");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+
+  auto *i16Type = llvm::Type::getInt16Ty(context);
+  llvm::Function *partialRead64 =
+      notdec::bin2llvm::getOrInsertNativeRegisterPartialRead(
+          module, z0->getType(), i64Type, 256, 64);
+  llvm::Function *partialRead16 =
+      notdec::bin2llvm::getOrInsertNativeRegisterPartialRead(
+          module, z0->getType(), i16Type, 256, 16);
+  llvm::Function *partialWrite =
+      notdec::bin2llvm::getOrInsertNativeRegisterPartialWrite(
+          module, z0->getType(), i128Type, 256, 128);
+
+  llvm::Function *callee = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "aarch64_low128_vector_param_callee", module);
+  llvm::IRBuilder<> calleeBuilder(
+      llvm::BasicBlock::Create(context, "entry", callee));
+  // long double 的高有效位在低 128 位中段有空洞：只读低 64 位和
+  // [112:128) 的指数/符号位，使入口被观察位成为稀疏掩码。这种掩码若
+  // 不以 128 位为自然宽度收口，就会退回整寄存器 i256 形参。
+  llvm::Value *z0Low = calleeBuilder.CreateCall(
+      partialRead64,
+      {z0, llvm::ConstantInt::get(i64Type, 0)}, "z0.low64");
+  llvm::Value *z0High = calleeBuilder.CreateCall(
+      partialRead16,
+      {z0, llvm::ConstantInt::get(i64Type, 112)}, "z0.high16");
+  llvm::Value *z1Low = calleeBuilder.CreateCall(
+      partialRead64,
+      {z1, llvm::ConstantInt::get(i64Type, 0)}, "z1.low64");
+  llvm::Value *z1High = calleeBuilder.CreateCall(
+      partialRead16,
+      {z1, llvm::ConstantInt::get(i64Type, 112)}, "z1.high16");
+  llvm::Value *z0Part = calleeBuilder.CreateAdd(
+      z0Low, calleeBuilder.CreateZExt(z0High, i64Type, "z0.high16.wide"),
+      "z0.part");
+  llvm::Value *z1Part = calleeBuilder.CreateAdd(
+      z1Low, calleeBuilder.CreateZExt(z1High, i64Type, "z1.high16.wide"),
+      "z1.part");
+  llvm::Value *sum = calleeBuilder.CreateAdd(z0Part, z1Part, "z0z1.sum");
+  calleeBuilder.CreateStore(sum, sink);
+  calleeBuilder.CreateRetVoid();
+
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "aarch64_low128_vector_param_caller", module);
+  llvm::IRBuilder<> callerBuilder(
+      llvm::BasicBlock::Create(context, "entry", caller));
+  callerBuilder.CreateCall(
+      partialWrite,
+      {z0, llvm::ConstantInt::get(i128Type, 11),
+       llvm::ConstantInt::get(i64Type, 0)});
+  callerBuilder.CreateCall(
+      partialWrite,
+      {z1, llvm::ConstantInt::get(i128Type, 22),
+       llvm::ConstantInt::get(i64Type, 0)});
+  callerBuilder.CreateCall(callee);
+  callerBuilder.CreateRetVoid();
+
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  bool ok = summary.RemainingBoundaryNodes == 0;
+  callee = module.getFunction("aarch64_low128_vector_param_callee");
+  caller = module.getFunction("aarch64_low128_vector_param_caller");
+  z0 = module.getGlobalVariable("z0");
+  z1 = module.getGlobalVariable("z1");
+  ok &= expect(callee != nullptr && caller != nullptr,
+               "AArch64 low128 vector callee/caller is missing");
+  if (callee == nullptr || caller == nullptr) {
+    return false;
+  }
+  ok &= expect(callee->arg_size() == 2,
+               "AArch64 low128 vector entry did not become two parameters");
+  for (unsigned index = 0; index < callee->arg_size(); ++index) {
+    llvm::Type *type = callee->getArg(index)->getType();
+    ok &= expect(type->isIntegerTy(128),
+                 "AArch64 low128 vector parameter is not i128");
+  }
+  llvm::CallBase *call =
+      findCallTo(*caller, "aarch64_low128_vector_param_callee");
+  ok &= expect(call != nullptr,
+               "AArch64 low128 vector caller did not keep the callee call");
+  if (call != nullptr) {
+    ok &= expect(call->arg_size() == 2,
+                 "AArch64 low128 vector callsite did not pass two arguments");
+    for (unsigned index = 0; index < call->arg_size(); ++index) {
+      ok &= expect(call->getArgOperand(index)->getType()->isIntegerTy(128),
+                   "AArch64 low128 vector callsite argument is not i128");
+    }
+    for (const llvm::Instruction &inst : llvm::instructions(*caller)) {
+      const auto *candidate = llvm::dyn_cast<llvm::CallBase>(&inst);
+      if (candidate == nullptr) {
+        continue;
+      }
+      if (std::optional<notdec::bin2llvm::NativeRegisterPartialReadInfo>
+              partial =
+                  notdec::bin2llvm::parseNativeRegisterPartialRead(*candidate)) {
+        ok &= expect(partial->Global != z0 && partial->Global != z1,
+                     "AArch64 low128 vector callsite emitted a gap_read");
+      }
+      ok &= expect(!candidate->getName().contains("z0.arg.gap_read") &&
+                       !candidate->getName().contains("z1.arg.gap_read"),
+                   "AArch64 low128 vector callsite emitted a named gap_read");
+    }
+  }
+  ok &= expect(!hasRegisterReadInstruction(*callee, z0) &&
+                   !hasRegisterReadInstruction(*callee, z1),
+               "AArch64 low128 vector callee kept a register read");
+  ok &= expect(!hasRegisterReadInstruction(*caller, z0) &&
+                   !hasRegisterReadInstruction(*caller, z1),
+               "AArch64 low128 vector caller kept a register read");
+  return ok &&
+         verifyOk(module,
+                  "module failed verifier after AArch64 low128 vector test");
+}
+
 } // namespace
 
 int main() {
@@ -8095,5 +8235,6 @@ int main() {
   ok &= testSysVMixedTypedParamSlots();
   ok &= testAArch64StorageUnitNameMapping();
   ok &= testAArch64Udivti3ReturnsX0X1Pair();
+  ok &= testAArch64Low128VectorParamStaysI128();
   return ok ? 0 : 1;
 }

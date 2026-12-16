@@ -4,6 +4,52 @@
 
 namespace notdec::bin2llvm {
 
+namespace {
+
+struct AArch64VectorRegisterName {
+  char Prefix;
+  llvm::StringRef Digits;
+};
+
+// AArch64 向量寄存器视图：单字母前缀 z/q/d/s/h/b/v 后跟 1-2 位数字且
+// 编号在 0..31。拒绝前导零与非数字后缀，绝不误伤 sp/x0/w0 等寄存器名。
+std::optional<AArch64VectorRegisterName>
+parseAArch64VectorRegisterName(llvm::StringRef name) {
+  if (name.size() < 2 || name.size() > 3) {
+    return std::nullopt;
+  }
+  switch (name[0]) {
+  case 'z':
+  case 'q':
+  case 'd':
+  case 's':
+  case 'h':
+  case 'b':
+  case 'v':
+    break;
+  default:
+    return std::nullopt;
+  }
+  llvm::StringRef digits = name.drop_front(1);
+  if (digits.empty() || digits.size() > 2 ||
+      (digits.size() > 1 && digits[0] == '0')) {
+    return std::nullopt;
+  }
+  unsigned index = 0;
+  for (char ch : digits) {
+    if (ch < '0' || ch > '9') {
+      return std::nullopt;
+    }
+    index = index * 10 + static_cast<unsigned>(ch - '0');
+  }
+  if (index > 31) {
+    return std::nullopt;
+  }
+  return AArch64VectorRegisterName{name[0], digits};
+}
+
+} // namespace
+
 // Defined in lib/abi/NativeExternalPrototype.cpp.  Maps built-in prototype
 // register names written for x86-64 (RAX/RDX) onto the active ABI's integer
 // output registers (AAPCS64 x0/x1).
@@ -32,7 +78,8 @@ unitByName(const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
 
 bool isVectorRegisterName(llvm::StringRef name) {
   return name.starts_with("XMM") || name.starts_with("YMM") ||
-         name.starts_with("ZMM");
+         name.starts_with("ZMM") ||
+         parseAArch64VectorRegisterName(name).has_value();
 }
 
 const RegisterUnit *resolveRegisterUnitByName(
@@ -59,6 +106,14 @@ const RegisterUnit *resolveRegisterUnitByName(
       return unit;
     }
   }
+  // AArch64 ABI 里的 q/d/s/h/b/v<n> 是提升后最宽 z<n> 寄存器 global 的窄视图。
+  if (auto vector = parseAArch64VectorRegisterName(name);
+      vector && vector->Prefix != 'z') {
+    std::string candidate = ("z" + vector->Digits).str();
+    if (const RegisterUnit *unit = unitByName(units, candidate)) {
+      return unit;
+    }
+  }
   return nullptr;
 }
 
@@ -71,6 +126,23 @@ unsigned defaultSlotWidth(llvm::StringRef name, const RegisterUnit &unit) {
   }
   if (name.starts_with("ZMM")) {
     return 512;
+  }
+  if (auto vector = parseAArch64VectorRegisterName(name)) {
+    switch (vector->Prefix) {
+    case 'q':
+    case 'v':
+      return 128;
+    case 'd':
+      return 64;
+    case 's':
+      return 32;
+    case 'h':
+      return 16;
+    case 'b':
+      return 8;
+    case 'z':
+      return 256;
+    }
   }
   return static_cast<unsigned>(unit.Size * 8);
 }
@@ -88,7 +160,7 @@ static unsigned naturalAbiWidth(unsigned high, unsigned registerBits) {
   if (registerBits < 8) {
     return registerBits;
   }
-  for (unsigned width : {8u, 16u, 32u, 64u}) {
+  for (unsigned width : {8u, 16u, 32u, 64u, 128u}) {
     if (width >= high && width <= registerBits) {
       return width;
     }
@@ -107,6 +179,20 @@ static llvm::APInt naturalAbiEnvelope(const llvm::APInt &mask,
     return trimmed;
   }
   return llvm::APInt::getLowBitsSet(registerBits, width);
+}
+
+// 是否允许把稀疏/中段掩码按自然 ABI 宽度从 bit 0 包络。宽于 64 位的槽只
+// 在最高被观察位不超过 128 位时应用（128 位是表内最大自然宽度；更宽的
+// 向量位段保持原有整寄存器范围行为，避免把 256 位位段扩成 i512）。
+static bool shouldApplyNaturalAbiEnvelope(const llvm::APInt &mask,
+                                          unsigned registerBits) {
+  if (registerBits <= 64) {
+    return true;
+  }
+  if (registerBits == 0 || mask.getBitWidth() == 0 || mask.isZero()) {
+    return false;
+  }
+  return mask.zextOrTrunc(registerBits).getActiveBits() <= 128;
 }
 
 // 用户显式声明的返回槽（`returns: [{"register": ..., "width": ...}]`）。
@@ -725,10 +811,13 @@ SignatureShape shapeForInternalFunction(
       } else if (paramMask.countr_zero() != 0) {
         return;
       }
-      // 从 bit 0 起的标量整数槽收口到自然 ABI 宽度包络。ABI 通道从 bit 0
+      // 从 bit 0 起的接口槽收口到自然 ABI 宽度包络。ABI 通道从 bit 0
       // 起算，稀疏位（0x09）或只有高位被观察（0x600）时都不能退回整寄存器
-      // i64；否则会超过 Phase 1 已发出的 call_in 范围，调用点只能补 gap read。
-      if (hasRawParamMask && registerBits <= 64 && floatSlot == nullptr) {
+      // 宽度；128 位向量槽（AArch64 q0/q1 低 128 位、x86 XMM）同样按 128
+      // 位收口，否则稀疏掩码会让 integerSlotForSingleLiveRange 失败并退回
+      // 整寄存器 i256/ZMM，调用点只能补 gap read。
+      if (hasRawParamMask &&
+          shouldApplyNaturalAbiEnvelope(paramMask, registerBits)) {
         paramMask = naturalAbiEnvelope(paramMask, registerBits);
       }
     }
@@ -841,7 +930,7 @@ SignatureShape shapeForInternalFunction(
       }
       if (!allowMidRegisterParams && hasDemandReturnFacts &&
           returnMask.getBitWidth() != 0 && !returnMask.isZero() &&
-          returnRegisterBits <= 64 && floatOutputSlot == nullptr) {
+          shouldApplyNaturalAbiEnvelope(returnMask, returnRegisterBits)) {
         returnMask = naturalAbiEnvelope(returnMask, returnRegisterBits);
       }
       if (const AbiFacts::RegisterSlot *slot = floatOutputSlot) {
