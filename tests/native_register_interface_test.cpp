@@ -3095,6 +3095,105 @@ bool testPosixBatch2ExternalPrototypes() {
   return ok;
 }
 
+// MSVC UCRT / Win32 (Kernel32) 常见导入函数原型。UCRT 的 __stdio_common_*
+// 是含 va_list 形参的普通非变参函数；void 原型必须保持零返回槽，terminate
+// 必须是 noreturn。逐项钉死 FixedArgs / VarArg / NoReturn / 返回属性。
+bool testMsvcUcrtAndWin32Prototypes() {
+  using ValueType = notdec::bin2llvm::NativeExternalPrototype::ValueType;
+  const notdec::bin2llvm::NativeExternalPrototypeMap &prototypes =
+      notdec::bin2llvm::defaultNativeExternalPrototypes();
+  struct ExpectedPrototype {
+    const char *Name;
+    unsigned FixedArgs;
+    unsigned MaxReturnRegisters;
+    std::optional<ValueType> TypedReturn;
+    bool NoReturn;
+  };
+  const ExpectedPrototype expected[] = {
+      // UCRT stdio / startup / runtime.
+      {"__stdio_common_vfprintf", 5, 1, ValueType::I32, false},
+      {"__stdio_common_vsprintf", 6, 1, ValueType::I32, false},
+      {"__stdio_common_vsnprintf_s", 7, 1, ValueType::I32, false},
+      {"__acrt_iob_func", 1, 1, ValueType::PointerSized, false},
+      {"_initterm", 2, 0, std::nullopt, false},
+      {"_initterm_e", 2, 1, ValueType::I32, false},
+      {"_set_new_mode", 1, 1, ValueType::I32, false},
+      {"_configthreadlocale", 1, 1, ValueType::I32, false},
+      {"__setusermatherr", 1, 0, std::nullopt, false},
+      {"_set_app_type", 1, 0, std::nullopt, false},
+      {"_set_fmode", 1, 1, ValueType::I32, false},
+      {"__p___argc", 0, 1, ValueType::PointerSized, false},
+      {"__p___argv", 0, 1, ValueType::PointerSized, false},
+      {"__p__commode", 0, 1, ValueType::PointerSized, false},
+      {"_get_initial_narrow_environment", 0, 1, ValueType::PointerSized,
+       false},
+      {"_initialize_narrow_environment", 0, 1, ValueType::I32, false},
+      {"_configure_narrow_argv", 1, 1, ValueType::I32, false},
+      {"_cexit", 0, 0, std::nullopt, false},
+      {"_c_exit", 0, 0, std::nullopt, false},
+      {"_initialize_onexit_table", 1, 1, ValueType::I32, false},
+      {"_register_onexit_function", 2, 1, ValueType::I32, false},
+      {"_crt_atexit", 1, 1, ValueType::I32, false},
+      {"_register_thread_local_exe_atexit_callback", 1, 0, std::nullopt,
+       false},
+      {"_seh_filter_exe", 2, 1, ValueType::I32, false},
+      {"__current_exception", 0, 1, ValueType::PointerSized, false},
+      {"__current_exception_context", 0, 1, ValueType::PointerSized, false},
+      {"terminate", 0, 0, std::nullopt, true},
+      {"__std_type_info_destroy_list", 1, 0, std::nullopt, false},
+      // Win32 Kernel32.
+      {"GetSystemTimeAsFileTime", 1, 0, std::nullopt, false},
+      {"QueryPerformanceCounter", 1, 1, ValueType::I32, false},
+      {"GetCurrentProcessId", 0, 1, ValueType::I32, false},
+      {"GetCurrentThreadId", 0, 1, ValueType::I32, false},
+      {"IsDebuggerPresent", 0, 1, ValueType::I32, false},
+      {"IsProcessorFeaturePresent", 1, 1, ValueType::I32, false},
+      {"GetModuleHandleW", 1, 1, ValueType::PointerSized, false},
+      {"GetStartupInfoW", 1, 0, std::nullopt, false},
+      {"InitializeSListHead", 1, 0, std::nullopt, false},
+      {"RtlCaptureContext", 1, 0, std::nullopt, false},
+      {"RtlLookupFunctionEntry", 3, 1, ValueType::PointerSized, false},
+      {"RtlVirtualUnwind", 8, 1, ValueType::PointerSized, false},
+      {"UnhandledExceptionFilter", 1, 1, ValueType::I32, false},
+      {"SetUnhandledExceptionFilter", 1, 1, ValueType::PointerSized, false},
+  };
+  bool ok = true;
+  for (const ExpectedPrototype &prototype : expected) {
+    auto it = prototypes.find(prototype.Name);
+    const bool found = it != prototypes.end();
+    ok &= expect(found,
+                 (std::string("missing external prototype for ") +
+                  prototype.Name)
+                     .c_str());
+    if (!found) {
+      continue;
+    }
+    const notdec::bin2llvm::NativeExternalPrototype &actual = it->second;
+    ok &= expect(actual.FixedArgs == prototype.FixedArgs &&
+                     actual.TypedParams.size() == prototype.FixedArgs &&
+                     !actual.VarArg &&
+                     actual.NoReturn == prototype.NoReturn &&
+                     actual.MaxReturnRegisters ==
+                         prototype.MaxReturnRegisters &&
+                     actual.TypedReturn == prototype.TypedReturn,
+                 (std::string("external prototype signature mismatch for ") +
+                  prototype.Name)
+                     .c_str());
+  }
+  auto vfprintfIt = prototypes.find("__stdio_common_vfprintf");
+  ok &= expect(
+      vfprintfIt != prototypes.end() &&
+          vfprintfIt->second.TypedParams ==
+              std::vector<ValueType>{ValueType::I64,
+                                     ValueType::PointerSized,
+                                     ValueType::PointerSized,
+                                     ValueType::PointerSized,
+                                     ValueType::PointerSized},
+      "__stdio_common_vfprintf typed parameters do not match the UCRT "
+      "signature");
+  return ok;
+}
+
 unsigned countLoadsOfGlobal(llvm::Module &module,
                             llvm::GlobalVariable *global) {
   unsigned count = 0;
@@ -7471,6 +7570,261 @@ bool testNarrowOutgoingStackArgOffsetMismatchNotUsed() {
       "narrow_offset_callee", 2);
 }
 
+void attachMixedArgumentTestAbi(llvm::Module &module, bool win64) {
+  notdec::bin2llvm::NativeAbiSpec abi;
+  abi.PrototypeName = win64 ? "__win64_mixed_test" : "__sysv_mixed_test";
+  abi.StackPointerRegister = "RSP";
+  abi.StackPointerSpace = "register";
+  abi.StackShift = 8;
+
+  auto addRegisterInput = [&](const std::string &name, bool isFloat) {
+    notdec::bin2llvm::NativeAbiParamEntry input;
+    input.MinSize = isFloat ? 4 : 1;
+    input.MaxSize = 8;
+    if (isFloat) {
+      input.MetaType = "float";
+    }
+    input.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+    input.Storage.Name = name;
+    abi.Inputs.push_back(input);
+  };
+  for (unsigned index = 0; index < 4; ++index) {
+    addRegisterInput("XMM" + std::to_string(index) + "_Qa", true);
+  }
+  if (win64) {
+    for (const char *name : {"RCX", "RDX", "R8", "R9"}) {
+      addRegisterInput(name, false);
+    }
+  } else {
+    for (const char *name : {"RDI", "RSI", "RDX", "RCX", "R8", "R9"}) {
+      addRegisterInput(name, false);
+    }
+  }
+  addStackInput(abi, "stack", win64 ? 40 : 8, 8, 500);
+
+  auto addOutput = [&](const std::string &name, bool isFloat) {
+    notdec::bin2llvm::NativeAbiParamEntry output;
+    output.MinSize = isFloat ? 4 : 1;
+    output.MaxSize = 8;
+    if (isFloat) {
+      output.MetaType = "float";
+    }
+    output.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+    output.Storage.Name = name;
+    abi.Outputs.push_back(output);
+  };
+  addOutput("XMM0_Qa", true);
+  addOutput("RAX", false);
+
+  auto addKilled = [&](const std::string &name) {
+    notdec::bin2llvm::NativeAbiEffect effect;
+    effect.Kind = notdec::bin2llvm::NativeAbiEffectKind::KilledByCall;
+    effect.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+    effect.Storage.Name = name;
+    abi.Effects.push_back(effect);
+  };
+  addKilled("RAX");
+  for (unsigned index = 0; index < 4; ++index) {
+    addKilled("XMM" + std::to_string(index));
+  }
+  notdec::bin2llvm::attachNativeAbiMetadata(module, abi);
+}
+
+llvm::Value *stripScalarCastsForTest(llvm::Value *value) {
+  while (value != nullptr) {
+    if (auto *cast = llvm::dyn_cast<llvm::CastInst>(value)) {
+      value = cast->getOperand(0);
+      continue;
+    }
+    auto *expr = llvm::dyn_cast<llvm::ConstantExpr>(value);
+    if (expr != nullptr && llvm::Instruction::isCast(expr->getOpcode())) {
+      value = expr->getOperand(0);
+      continue;
+    }
+    break;
+  }
+  return value;
+}
+
+// Win64 的 int/float 参数共享位置槽：第 N 个整数或浮点参数占第 N 个
+// 位置（RCX/XMM0, RDX/XMM1, R8/XMM2, R9/XMM3），第 5 个起统一进栈
+// (stack+40+...)。SysV 继续用独立的整数/浮点索引。
+bool runMixedArgumentPrototypeCase(const char *moduleName, bool win64) {
+  llvm::LLVMContext context;
+  llvm::Module module(moduleName, context);
+  module.setDataLayout("e-p:64:64");
+  attachMixedArgumentTestAbi(module, win64);
+
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *i8Type = llvm::Type::getInt8Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  auto *zmmType = llvm::IntegerType::get(context, 512);
+  for (unsigned index = 0; index < 4; ++index) {
+    createRegisterGlobal(module, "ZMM" + std::to_string(index), zmmType,
+                         4608 + 64 * index, 64);
+  }
+  const std::vector<std::string> integerNames =
+      win64 ? std::vector<std::string>{"RCX", "RDX", "R8", "R9"}
+            : std::vector<std::string>{"RDI", "RSI", "RDX", "RCX", "R8",
+                                       "R9"};
+  for (const std::string &name : integerNames) {
+    (void)createRegisterGlobal(module, name);
+  }
+  (void)createRegisterGlobal(module, "RAX");
+  (void)createRegisterGlobal(module, "RSP");
+
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  const char *externalName = "mixed_typed_external";
+  llvm::Function *external = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, externalName, module);
+
+  using ValueType = notdec::bin2llvm::NativeExternalPrototype::ValueType;
+  notdec::bin2llvm::NativeExternalPrototype prototype;
+  prototype.FixedArgs = 5;
+  prototype.TypedParams = {ValueType::I32, ValueType::Double,
+                           ValueType::PointerSized, ValueType::Double,
+                           ValueType::I32};
+  prototype.TypedReturn = ValueType::I32;
+  prototype.MaxReturnRegisters = 1;
+  notdec::bin2llvm::NativeExternalPrototypeMap prototypes;
+  prototypes[externalName] = prototype;
+
+  llvm::FunctionCallee keep = module.getOrInsertFunction(
+      "notdec.register.native_frame.keep",
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {ptrType},
+                              false));
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "mixed_typed_caller",
+      module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::IRBuilder<> builder(entry);
+  llvm::AllocaInst *frame = builder.CreateAlloca(
+      llvm::ArrayType::get(i8Type, 64), nullptr, "notdec_stack.native");
+  builder.CreateCall(keep, {frame});
+
+  auto global = [&](llvm::StringRef name) {
+    return module.getGlobalVariable(name);
+  };
+  llvm::Function *partialWrite64 =
+      notdec::bin2llvm::getOrInsertNativeRegisterPartialWrite(
+          module, zmmType, i64Type, 512, 64);
+  auto writeDoubleBits = [&](const char *zmmName, uint64_t bits) {
+    builder.CreateCall(partialWrite64,
+                       {global(zmmName), llvm::ConstantInt::get(i64Type, bits),
+                        llvm::ConstantInt::get(i64Type, 0)});
+  };
+  constexpr uint64_t double25Bits = 0x4004000000000000ULL;
+  constexpr uint64_t double45Bits = 0x4012000000000000ULL;
+  if (win64) {
+    storeRegister(builder, global("RCX"), llvm::ConstantInt::get(i64Type, 11),
+                  "RCX");
+    writeDoubleBits("ZMM1", double25Bits);
+    storeRegister(builder, global("R8"), llvm::ConstantInt::get(i64Type, 33),
+                  "R8");
+    writeDoubleBits("ZMM3", double45Bits);
+    llvm::Value *stackSlot = builder.CreateInBoundsGEP(
+        i8Type, frame, llvm::ConstantInt::get(i64Type, 32),
+        "outgoing.stack.arg");
+    builder.CreateStore(llvm::ConstantInt::get(i64Type, 55), stackSlot);
+  } else {
+    storeRegister(builder, global("RDI"), llvm::ConstantInt::get(i64Type, 101),
+                  "RDI");
+    writeDoubleBits("ZMM0", double25Bits);
+    storeRegister(builder, global("RSI"), llvm::ConstantInt::get(i64Type, 202),
+                  "RSI");
+    writeDoubleBits("ZMM1", double45Bits);
+    storeRegister(builder, global("RDX"), llvm::ConstantInt::get(i64Type, 303),
+                  "RDX");
+  }
+  builder.CreateCall(external);
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeLocalRegisterSSAOptions localOptions;
+  localOptions.ExternalPrototypes = prototypes;
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module, localOptions);
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteOptions rewriteOptions;
+  rewriteOptions.ExternalPrototypes = prototypes;
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module,
+                                                          rewriteOptions);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  bool ok = expect(summary.RemainingBoundaryNodes == 0,
+                   "mixed argument rewrite left boundary nodes");
+  external = module.getFunction(externalName);
+  caller = module.getFunction("mixed_typed_caller");
+  ok &= expect(external != nullptr && caller != nullptr,
+               "mixed argument external/caller is missing");
+  if (external == nullptr || caller == nullptr) {
+    return false;
+  }
+  llvm::FunctionType *externalType = external->getFunctionType();
+  ok &= expect(externalType->getNumParams() == 5 &&
+                   externalType->getReturnType()->isIntegerTy(32),
+               "mixed argument external type has the wrong signature");
+  if (externalType->getNumParams() == 5) {
+    ok &= expect(externalType->getParamType(0)->isIntegerTy(32) &&
+                     externalType->getParamType(1)->isDoubleTy() &&
+                     externalType->getParamType(2)->isIntegerTy(64) &&
+                     externalType->getParamType(3)->isDoubleTy() &&
+                     externalType->getParamType(4)->isIntegerTy(32),
+                 "mixed argument external parameter types are wrong");
+  }
+
+  llvm::CallBase *call = findCallTo(*caller, externalName);
+  ok &= expect(call != nullptr, "mixed argument external call disappeared");
+  if (call == nullptr) {
+    return false;
+  }
+  ok &= expect(call->arg_size() == 5,
+               "mixed argument call does not have five arguments");
+  if (call->arg_size() == 5) {
+    auto checkIntArg = [&](unsigned index, uint64_t expected) {
+      llvm::Value *inner =
+          stripScalarCastsForTest(call->getArgOperand(index));
+      auto *constant = llvm::dyn_cast_or_null<llvm::ConstantInt>(inner);
+      ok &= expect(constant != nullptr &&
+                       constant->getZExtValue() == expected,
+                   "mixed argument integer call operand has the wrong value");
+    };
+    auto checkDoubleArg = [&](unsigned index, double expected) {
+      llvm::Value *inner =
+          stripScalarCastsForTest(call->getArgOperand(index));
+      auto *constant = llvm::dyn_cast_or_null<llvm::ConstantFP>(inner);
+      ok &= expect(constant != nullptr &&
+                       constant->getValueAPF().convertToDouble() == expected,
+                   "mixed argument double call operand has the wrong value");
+    };
+    if (win64) {
+      checkIntArg(0, 11);
+      checkDoubleArg(1, 2.5);
+      checkIntArg(2, 33);
+      checkDoubleArg(3, 4.5);
+      checkIntArg(4, 55);
+    } else {
+      checkIntArg(0, 101);
+      checkDoubleArg(1, 2.5);
+      checkIntArg(2, 202);
+      checkDoubleArg(3, 4.5);
+      checkIntArg(4, 303);
+    }
+  }
+  return ok && verifyOk(module,
+                        "module failed verifier after mixed argument test");
+}
+
+bool testWin64MixedTypedParamSlots() {
+  return runMixedArgumentPrototypeCase("interface-win64-mixed-args", true);
+}
+
+bool testSysVMixedTypedParamSlots() {
+  return runMixedArgumentPrototypeCase("interface-sysv-mixed-args", false);
+}
+
 
 void attachAArch64TestAbi(llvm::Module &module) {
   notdec::bin2llvm::NativeAbiSpec abi;
@@ -7700,6 +8054,7 @@ int main() {
   ok &= testStdlibRbTreeInsertAndRebalanceIsVoid();
   ok &= testStdioExtAndPosixFadvisePrototypes();
   ok &= testPosixBatch2ExternalPrototypes();
+  ok &= testMsvcUcrtAndWin32Prototypes();
   ok &= testExternalFixedArgumentFromPriorCallRdx();
   ok &= testCallsiteSpOffsetPreservesNonZeroFrameStackArg();
   ok &= testEntryObservedLowBitsAfterFunctionRebuild();
@@ -7736,6 +8091,8 @@ int main() {
   ok &= testNarrowOutgoingStackArgZextPassesR9();
   ok &= testNarrowOutgoingStackArgCoveredByLaterStore();
   ok &= testNarrowOutgoingStackArgOffsetMismatchNotUsed();
+  ok &= testWin64MixedTypedParamSlots();
+  ok &= testSysVMixedTypedParamSlots();
   ok &= testAArch64StorageUnitNameMapping();
   ok &= testAArch64Udivti3ReturnsX0X1Pair();
   return ok ? 0 : 1;

@@ -887,6 +887,40 @@ typedParamSlot(NativeExternalPrototype::ValueType type, unsigned &integerIndex,
         abi.StackInputsInOrder.front(), stackIndex++, llvmType,
         NativeSignatureSlotKind::FloatStack);
   }
+  // Win64 passes integer and floating-point arguments by position across two
+  // independent register files: the Nth integer/float argument shares the Nth
+  // slot (RCX/XMM0, RDX/XMM1, R8/XMM2, R9/XMM3), and the 5th and later
+  // arguments go to the stack regardless of class.  SysV/i386/AArch64 keep
+  // separate integer/float index counters.
+  const bool isWin64Abi =
+      abi.StackPointer == "RSP" && !abi.IntegerInputsInOrder.empty() &&
+      (abi.IntegerInputsInOrder.front().UnitName == "RCX" ||
+       abi.IntegerInputsInOrder.front().AbiName == "RCX");
+  if (isWin64Abi) {
+    const unsigned position = std::max(integerIndex, floatIndex);
+    if (position < 4) {
+      if (isFloatKnownValue(type)) {
+        if (position < abi.FloatInputsInOrder.size()) {
+          integerIndex = floatIndex = position + 1;
+          return signatureSlotFromAbi(
+              abi.FloatInputsInOrder[position], units, llvmType,
+              NativeSignatureSlotKind::FloatRegister);
+        }
+      } else if (position < abi.IntegerInputsInOrder.size()) {
+        integerIndex = floatIndex = position + 1;
+        return signatureSlotFromAbi(
+            abi.IntegerInputsInOrder[position], units, llvmType,
+            NativeSignatureSlotKind::IntegerRegister);
+      }
+    }
+    if (!abi.StackInputsInOrder.empty()) {
+      integerIndex = floatIndex = position + 1;
+      return signatureStackSlotFromAbi(
+          abi.StackInputsInOrder.front(), stackIndex++, llvmType,
+          NativeSignatureSlotKind::IntegerStack);
+    }
+    return std::nullopt;
+  }
   if (isFloatKnownValue(type)) {
     if (floatIndex < abi.FloatInputsInOrder.size()) {
       return signatureSlotFromAbi(abi.FloatInputsInOrder[floatIndex++], units,
