@@ -9,7 +9,7 @@
 > 2. 找到这种适合agent才能解决的情况，规划并搭建出agent交互式工作流。注意不要直接去做，而是将规划的修复步骤分解，写个独立的规划文件到log/下，再交由dsh去执行。阅读DSH-AGENT.md了解dsh的用法。如果实在没有适合agent解决的情况就算了，后面再引入agent工作流。
 > 3. 后续还会基于源码直接得到的LLVM IR，以及debug_info，搭建函数粒度的语义一致性判断框架。这一部分本次先不做，是后续的任务。
 >
-> 集成的具体的agent参考workflow/DSH-AGENT.md，使用dsh headless模式，用默认的muse ember模型。
+> 集成的具体的agent参考workflow/DSH-AGENT.md，使用dsh headless模式，用默认的 opencode-go / deepseek-v4.1-flash 模型。
 
 ---
 
@@ -26,7 +26,7 @@
 
 ## 2. 总体架构与分步工单规划
 
-全部实现拆分为 **3 个正交聚焦工单**，均交由 `dsh --profile headless`（默认 `muse-ember-1.1-free` 模型）执行，主会话负责规划、审计与验收：
+全部实现拆分为 **3 个正交聚焦工单**，均交由 `dsh --profile headless`（默认 `opencode-go / deepseek-v4.1-flash` 模型）执行，主会话负责规划、审计与验收：
 
 ### 工单 1（`NotDec-bin2llvm` 独立 worktree）：完善 `--semantic-hints` 变参栈实参覆盖与 `--register-read-audit` 根因溯源输出
 
@@ -63,7 +63,7 @@
 
 - **目标**：
   1. 新增 `scripts/run_agent_override.py`：
-     - 针对指定 `--run-id` 下残留读 > 0 的 case（支持 `--cases` / `--opts` / `--all-nonzero` / `--jobs` / `--max-cases`），为每个 case 在 `runs/<run_id>/cases/<compiler>/<opt>/<name>/agent/` 下调用 `dsh --profile headless --permission-mode danger-full-access --approval-policy never --json`（显式携带 `workflow/DSH-AGENT.md` §6.2 的 HTTP 代理环境变量，使用默认 `muse-ember-1.1-free` 模型）；
+     - 针对指定 `--run-id` 下残留读 > 0 的 case（支持 `--cases` / `--opts` / `--all-nonzero` / `--jobs` / `--max-cases`），为每个 case 在 `runs/<run_id>/cases/<compiler>/<opt>/<name>/agent/` 下调用 `dsh --profile headless --permission-mode danger-full-access --approval-policy never --json`（显式携带 `workflow/DSH-AGENT.md` §6.2 的 HTTP 代理环境变量，使用默认 `opencode-go / deepseek-v4.1-flash` 模型）；
      - 提示词指向 `/sn640/NotDec/external/NotDec-bin2llvm/docs/skills/notdec-semantic-override/SKILL.md`，提供该 case 的 `audit.txt`、`out.ll`、`stages/000-instcombine-after.bc` 与 stripped 二进制路径（**严禁提供或访问 `debug-info/`**）；
      - Agent 产出 `agent/semantic-hints.json` 后，由 `run_agent_override.py` **独立重跑** `notdec-native-llvm --start-stage stack-frame-rewrite --semantic-hints agent/semantic-hints.json` + LLVM 22 `llvm-as` + `opt -passes=verify` + `--register-read-audit`，将可复现结果写入 `agent/out.ll`、`agent/metrics.json`、`agent/audit.txt`、`agent/status.json`（并保存 `agent/dsh.jsonl` / `agent/dsh.err`）；
   2. 新增 `scripts/update_progress.py`：
@@ -90,7 +90,7 @@
 - 新增 `docs/skills/notdec-semantic-override/SKILL.md`（201 行）：完整覆盖工具与产物速查、根因溯源输出解读、`--semantic-hints` 完整 schema 与 `gcc13/Os/od` 实测样例、5 步迭代 SOP 与严禁访问 `debug-info/` 的红线纪律。
 
 ### 工单 3（`/sn640/NotDec-bin2llvm-Bench`，端到端实测通过）
-- 新增 `scripts/run_agent_override.py`（集成 `dsh --profile headless` + 默认 `muse-ember-1.1-free` 模型 + 独立 lifter 重跑与 LLVM 22 verify）；
+- 新增 `scripts/run_agent_override.py`（集成 `dsh --profile headless` + 默认 `opencode-go / deepseek-v4.1-flash` 模型 + 独立 lifter 重跑与 LLVM 22 verify）；
 - 新增 `scripts/update_progress.py` 并更新 `README.md` 与 `PROGRESS.md`（双值格子：`无 Agent 基线读数 / 结合 Agent + 语义覆盖后读数`，保留底部 `## bench2-large` 区块）；
 - 真实 `dsh` headless 端到端实测（基于 `20261211-wave7-gcc13-all107-6fee5c4`，零访问 `debug-info/`）：
   - `gcc13/Os/od`：`10 → ✅ 0`（`verify_ok=True`，wall 77.6s）

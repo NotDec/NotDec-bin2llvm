@@ -3,7 +3,7 @@
 ## 原始 prompt
 
 ```text
-设计点都按推荐的来吧，我倾向于朝着最终的目标一步到位。然后接下来开始实际的去实现吧，但是只需要分析问题并规划，不要实际去做，而是将规划的修复步骤分解，写个独立的规划文件到log/下，再交由dsh去执行。阅读DSH-AGENT.md了解dsh的用法。另外，当前时间比较紧迫，因此不需要跑太复杂的验证。当前DSH-AGENT.md应该改成了加上http代理，以及用新出的muse ember模型，使用前尝试设置一下reasoning level为max，并更新到DSH-AGENT.md作为默认配置。如果这个模型的使用存在问题的话就停止，我看看怎么处理。
+设计点都按推荐的来吧，我倾向于朝着最终的目标一步到位。然后接下来开始实际的去实现吧，但是只需要分析问题并规划，不要实际去做，而是将规划的修复步骤分解，写个独立的规划文件到log/下，再交由dsh去执行。阅读DSH-AGENT.md了解dsh的用法。另外，当前时间比较紧迫，因此不需要跑太复杂的验证。当前DSH-AGENT.md统一使用opencode-go的deepseek-v4.1-flash模型（OpenCode Go提供的DeepSeek V4.1 Flash），并作为默认配置。如果这个模型的使用存在问题的话就停止，我看看怎么处理。
 ```
 
 关联架构规划：`logs/20261209-12-native-loader-linker-framework-plan.md`  
@@ -121,7 +121,7 @@
 
 - **环境预检（2026-12-10）**：
   - `dsh` 版本：`0.2.3-alpha.4`；
-  - `~/.dsh/profiles/headless/cordis.patch.yml` 已配置 `opencodefree / muse-ember-1.1-free` 与 `reasoningEffort: max`（已通过 `dsh --profile headless --dump-config` 复核）；
+  - `~/.dsh/profiles/headless/cordis.patch.yml` 已配置 `opencode-go / deepseek-v4.1-flash` 与 `reasoningEffort: max`（已通过 `dsh --profile headless --dump-config` 复核）；
   - HTTP 代理预检（`http://10.12.190.56:8010`）：`exit=0`，`final.reason.kind == "completed"`，耗时 ~6s；
   - `workflow/DSH-AGENT.md` §6.2 已同步更新 `reasoningEffort: max` 为默认配置说明。
 

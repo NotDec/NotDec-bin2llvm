@@ -1,7 +1,7 @@
 # AArch64 GCC `-O1` 单次 `va_arg` 折叠形态变参识别与重写计划
 
 ## 用户原始 Prompt
-> 对，这些都按照推荐的方式来吧，开始推进吧，另外，之前的agentic的交互式流程里面，有没有用muse模型？那一块涉及的地方也应该改成deepseek
+> 对，这些都按照推荐的方式来吧，开始推进吧，另外，之前的 agentic 交互式流程里面，模型配置也统一改成 opencode-go 的 deepseek（deepseek-v4.1-flash）
 
 ## 1. 归属判定与根因分析
 

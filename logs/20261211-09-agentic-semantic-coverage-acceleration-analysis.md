@@ -325,7 +325,7 @@ agent 的报告其实写得很清楚（没有硬凑）：
 ### P3：可观测性与模型
 
 - **可观测性**：`agent/metrics.json` 是 lifter 指标，不是 agent 指标；现在只有 `wall_sec`。本次分析不得不去挖 `~/.dsh/sessions`。建议 `agent/run.json` 记录每步耗时、tool、usage、hint 迭代、no-op 次数。
-- **模型**：headless profile 默认 `opencodefree / muse-ember-1.1-free`，`reasoningEffort: max`（`~/.dsh/profiles/headless/cordis.patch.yml`）。输出 token 是主成本，`max` 很可能是浪费；建议在四个已知 case 上 A/B `medium`/`low`，确认 soundness 不降再切。
+- **模型**：headless profile 默认 `opencode-go / deepseek-v4.1-flash`，`reasoningEffort: max`（`~/.dsh/profiles/headless/cordis.patch.yml`）。输出 token 是主成本，`max` 很可能是浪费；建议在四个已知 case 上 A/B `medium`/`low`，确认 soundness 不降再切。
 - **并发**：本批 `--jobs 8`，8 并发可行；是否能把 `--jobs` 提到 12–16 取决于 provider 限流，需要实测每步延迟是否随并发上升。
 
 ---

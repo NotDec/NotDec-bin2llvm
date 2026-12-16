@@ -1,7 +1,7 @@
 # 子寄存器 Callee-Saved 向量 ABI 保留与死保存识别计划（AArch64 `d8..d15` / Win64 `XMM6..XMM15`）
 
 ## 用户原始 Prompt
-> 对，这些都按照推荐的方式来吧，开始推进吧，另外，之前的agentic的交互式流程里面，有没有用muse模型？那一块涉及的地方也应该改成deepseek
+> 对，这些都按照推荐的方式来吧，开始推进吧，另外，之前的 agentic 交互式流程里面，模型配置也统一改成 opencode-go 的 deepseek（deepseek-v4.1-flash）
 
 ## 1. 归属判定与根因分析
 

@@ -52,7 +52,7 @@ Dispatcher不要给Reviewer太多限制，比如当前Dispatcher的问题描述�
 
 先规划，先不开始做。
 
-设计点都按推荐的来吧，我倾向于朝着最终的目标一步到位。然后接下来开始实际的去实现吧，但是只需要分析问题并规划，不要实际去做，而是将规划的修复步骤分解，写个独立的规划文件到log/下，再交由dsh去执行。阅读DSH-AGENT.md了解dsh的用法。另外，当前时间比较紧迫，因此不需要跑太复杂的验证。当前DSH-AGENT.md应该改成了加上http代理，以及用新出的muse ember模型，使用前尝试设置一下reasoning level为max，并更新到DSH-AGENT.md作为默认配置。如果这个模型的使用存在问题的话就停止，我看看怎么处理。
+设计点都按推荐的来吧，我倾向于朝着最终的目标一步到位。然后接下来开始实际的去实现吧，但是只需要分析问题并规划，不要实际去做，而是将规划的修复步骤分解，写个独立的规划文件到log/下，再交由dsh去执行。阅读DSH-AGENT.md了解dsh的用法。另外，当前时间比较紧迫，因此不需要跑太复杂的验证。当前DSH-AGENT.md统一使用opencode-go的deepseek-v4.1-flash模型（OpenCode Go提供的DeepSeek V4.1 Flash），并作为默认配置。如果这个模型的使用存在问题的话就停止，我看看怎么处理。
 
 ---
 
@@ -63,7 +63,7 @@ Dispatcher不要给Reviewer太多限制，比如当前Dispatcher的问题描述�
 1. 找到这种适合agent才能解决的情况，规划并搭建出agent交互式工作流。注意不要直接去做，而是将规划的修复步骤分解，写个独立的规划文件到log/下，再交由dsh去执行。阅读DSH-AGENT.md了解dsh的用法。如果实在没有适合agent解决的情况就算了，后面再引入agent工作流。
 1. 后续还会基于源码直接得到的LLVM IR，以及debug_info，搭建函数粒度的语义一致性判断框架。这一部分本次先不做，是后续的任务。
 
-集成的具体的agent参考workflow/DSH-AGENT.md，使用dsh headless模式，用默认的muse ember模型。
+集成的具体的agent参考workflow/DSH-AGENT.md，使用dsh headless模式，用默认的 opencode-go / deepseek-v4.1-flash 模型。
 
 ---
 

@@ -2,7 +2,7 @@
 
 ## User Prompt & Context
 > 阅读 `worktrees/messages.md`，基于当前的问题重新思考一下解决方法和策略，思考当前的日志和实现的做法对不对。
-> 首先，修改 `workflow/DSH-AGENT.md`，不再加代理，不再使用 `opencodefree / muse-ember-1.1-free`。改成用 `opencode` 的 `deepseek flash`。然后只需要规划，具体的执行交给 `dsh`。参考 `workflow/Reviewer.md`，按照推荐的方式开始做吧。
+> 首先，修改 `workflow/DSH-AGENT.md`，不再加代理，不再使用旧的免费模型，改成用 `opencode-go` 的 `deepseek-v4.1-flash`。然后只需要规划，具体的执行交给 `dsh`。参考 `workflow/Reviewer.md`，按照推荐的方式开始做吧。
 
 ## Strategy Reset & Audit Findings
 1. **Cleaned up stale isolated branches**:
