@@ -1391,16 +1391,17 @@ bool blockWritesRegisterGlobal(const llvm::BasicBlock &block,
   return false;
 }
 
-// The saved canary slot may be addressed through two independent `load @RBP`
-// instructions. Pairing them is only sound when the frame register is not
-// rewritten on any path between the prologue store and the epilogue load.
-// Callee-saved RBP/EBP/BP survive ordinary calls, so calls are not blockers.
-bool registerUnmodifiedBetween(llvm::StoreInst &store,
-                               llvm::LoadInst &savedLoad,
+// A register value may be addressed through two independent loads. Pairing
+// them is only sound when the register is not rewritten on any path between
+// the two accesses. Callee-saved registers survive ordinary calls, so calls
+// are not blockers by themselves.
+bool registerUnmodifiedBetween(llvm::Instruction &begin,
+                               llvm::Instruction &end,
                                const llvm::GlobalVariable &regGlobal) {
-  llvm::BasicBlock *storeBlock = store.getParent();
-  llvm::BasicBlock *loadBlock = savedLoad.getParent();
-  if (storeBlock == nullptr || loadBlock == nullptr) {
+  llvm::BasicBlock *beginBlock = begin.getParent();
+  llvm::BasicBlock *endBlock = end.getParent();
+  if (beginBlock == nullptr || endBlock == nullptr ||
+      begin.getFunction() != end.getFunction()) {
     return false;
   }
 
@@ -1414,22 +1415,30 @@ bool registerUnmodifiedBetween(llvm::StoreInst &store,
     return false;
   };
 
-  if (storeBlock == loadBlock) {
-    return !rangeWritesRegister(std::next(store.getIterator()),
-                                savedLoad.getIterator());
+  if (beginBlock == endBlock) {
+    if (!begin.comesBefore(&end)) {
+      return false;
+    }
+    return !rangeWritesRegister(std::next(begin.getIterator()),
+                                end.getIterator());
   }
 
-  if (rangeWritesRegister(loadBlock->begin(), savedLoad.getIterator())) {
+  llvm::DominatorTree dominators(*begin.getFunction());
+  if (!dominators.dominates(&begin, &end)) {
     return false;
   }
-  if (rangeWritesRegister(std::next(store.getIterator()), storeBlock->end())) {
+
+  if (rangeWritesRegister(endBlock->begin(), end.getIterator())) {
+    return false;
+  }
+  if (rangeWritesRegister(std::next(begin.getIterator()), beginBlock->end())) {
     return false;
   }
 
   constexpr std::size_t MaxBlocks = 512;
   std::vector<llvm::BasicBlock *> worklist;
   std::set<llvm::BasicBlock *> visited;
-  for (llvm::BasicBlock *predecessor : llvm::predecessors(loadBlock)) {
+  for (llvm::BasicBlock *predecessor : llvm::predecessors(endBlock)) {
     worklist.push_back(predecessor);
   }
   while (!worklist.empty()) {
@@ -1441,16 +1450,16 @@ bool registerUnmodifiedBetween(llvm::StoreInst &store,
     if (visited.size() > MaxBlocks) {
       return false;
     }
-    // Everything before the store executes before the region of interest, so
-    // the reverse scan stops at the store block.
-    if (block == storeBlock) {
+    // Everything before begin executes before the region of interest, so the
+    // reverse scan stops at begin's block.
+    if (block == beginBlock) {
       continue;
     }
     if (llvm::pred_empty(block)) {
       return false;
     }
-    // A revisited load block only happens through a back edge; its whole body
-    // then lies between the store and the saved load on that path.
+    // A revisited block only happens through a back edge; its whole body then
+    // lies between begin and end on that path.
     if (blockWritesRegisterGlobal(*block, regGlobal)) {
       return false;
     }
@@ -3634,9 +3643,40 @@ llvm::LoadInst *isWin64LocalSlotLoadOperand(
   return load;
 }
 
+bool isWin64StableSaltRegister(const llvm::GlobalVariable &regGlobal,
+                               const NativeAbiSpec *abi) {
+  std::string nameStorage = registerName(regGlobal);
+  llvm::StringRef name(nameStorage);
+  if (name.empty()) {
+    return false;
+  }
+  if (abi != nullptr && !abi->Effects.empty()) {
+    if (!abi->StackPointerRegister.empty() &&
+        name == abi->StackPointerRegister) {
+      return true;
+    }
+    bool unaffected = false;
+    for (const NativeAbiEffect &effect : abi->Effects) {
+      if (effect.Storage.Kind != NativeAbiStorageKind::Register ||
+          effect.Storage.Name != name) {
+        continue;
+      }
+      if (effect.Kind == NativeAbiEffectKind::KilledByCall) {
+        return false;
+      }
+      if (effect.Kind == NativeAbiEffectKind::Unaffected) {
+        unaffected = true;
+      }
+    }
+    return unaffected;
+  }
+  return name == "RSP" || name == "RBP" || name == "RBX" ||
+         name == "RDI" || name == "RSI" || name == "R12" ||
+         name == "R13" || name == "R14" || name == "R15";
+}
+
 bool saltValuesEquivalent(llvm::Value *lhs, llvm::Value *rhs,
-                          llvm::StoreInst &slotStore,
-                          llvm::LoadInst &slotLoad) {
+                          const NativeAbiSpec *abi) {
   if (lhs == nullptr || rhs == nullptr) {
     return false;
   }
@@ -3661,7 +3701,14 @@ bool saltValuesEquivalent(llvm::Value *lhs, llvm::Value *rhs,
       lhsGlobal->getMetadata("notdec.register") == nullptr) {
     return false;
   }
-  return registerUnmodifiedBetween(slotStore, slotLoad, *lhsGlobal);
+  // Calls clobber volatile registers, so only registers the Win64 ABI marks
+  // unaffected (callee-saved GPRs) or the stack pointer can be compared across
+  // an arbitrary region.  Volatile registers such as RAX/RCX/RDX/R8-R11 must
+  // not reach registerUnmodifiedBetween, which ignores call clobbers.
+  if (!isWin64StableSaltRegister(*lhsGlobal, abi)) {
+    return false;
+  }
+  return registerUnmodifiedBetween(*lhsLoad, *rhsLoad, *lhsGlobal);
 }
 
 bool addressExpressionOnlyUsedBySlot(
@@ -3730,11 +3777,11 @@ bool addressExpressionOnlyUsedBySlot(
   return true;
 }
 
-bool registerStoreDeadAfterRemoval(llvm::StoreInst &store,
-                                   llvm::GlobalVariable &regGlobal,
-                                   const NativeAbiSpec *abi) {
-  llvm::BasicBlock *storeBlock = store.getParent();
-  if (storeBlock == nullptr) {
+bool registerDeadAfterInstruction(llvm::Instruction &anchor,
+                                  llvm::GlobalVariable &regGlobal,
+                                  const NativeAbiSpec *abi) {
+  llvm::BasicBlock *anchorBlock = anchor.getParent();
+  if (anchorBlock == nullptr) {
     return false;
   }
   auto scanRange = [&](llvm::BasicBlock &block,
@@ -3761,14 +3808,14 @@ bool registerStoreDeadAfterRemoval(llvm::StoreInst &store,
     return 0;
   };
 
-  int sameBlock = scanRange(*storeBlock, std::next(store.getIterator()));
+  int sameBlock = scanRange(*anchorBlock, std::next(anchor.getIterator()));
   if (sameBlock != 0) {
     return sameBlock > 0;
   }
 
   constexpr std::size_t MaxBlocks = 32;
   std::vector<llvm::BasicBlock *> worklist;
-  for (llvm::BasicBlock *successor : llvm::successors(storeBlock)) {
+  for (llvm::BasicBlock *successor : llvm::successors(anchorBlock)) {
     worklist.push_back(successor);
   }
   std::set<llvm::BasicBlock *> visited;
@@ -3801,6 +3848,12 @@ bool registerStoreDeadAfterRemoval(llvm::StoreInst &store,
   return true;
 }
 
+bool registerStoreDeadAfterRemoval(llvm::StoreInst &store,
+                                   llvm::GlobalVariable &regGlobal,
+                                   const NativeAbiSpec *abi) {
+  return registerDeadAfterInstruction(store, regGlobal, abi);
+}
+
 struct MsvcWin64CallSiteMatch {
   llvm::StoreInst *RcxStore = nullptr;
   llvm::StoreInst *PrecedingRcxStore = nullptr;
@@ -3813,7 +3866,7 @@ struct MsvcWin64CallSiteMatch {
 
 bool matchWin64GsCookieCallSite(llvm::CallInst &call,
                                 const MsvcCookieCheckInfo &info,
-                                llvm::StringRef stackPointerRegister,
+                                const NativeAbiSpec &abi,
                                 MsvcWin64CallSiteMatch &match) {
   llvm::BasicBlock *block = call.getParent();
   llvm::Function *function = call.getFunction();
@@ -3821,6 +3874,7 @@ bool matchWin64GsCookieCallSite(llvm::CallInst &call,
       !call.getType()->isVoidTy()) {
     return false;
   }
+  llvm::StringRef stackPointerRegister = abi.StackPointerRegister;
   llvm::Type *i64Ty = llvm::Type::getInt64Ty(function->getContext());
 
   llvm::StoreInst *rcxStore = nullptr;
@@ -3998,7 +4052,7 @@ bool matchWin64GsCookieCallSite(llvm::CallInst &call,
     return false;
   }
   if (epilogueXor &&
-      !saltValuesEquivalent(epilogueSalt, slotSalt, *slotStore, *loaded)) {
+      !saltValuesEquivalent(slotSalt, epilogueSalt, &abi)) {
     return false;
   }
 
@@ -4036,14 +4090,19 @@ bool cleanupWin64GsCallSite(llvm::CallInst &call,
                             const NativeAbiSpec &abi,
                             NativeStackCanaryCleanupSummary &summary) {
   MsvcWin64CallSiteMatch match;
-  if (!matchWin64GsCookieCallSite(call, info, abi.StackPointerRegister,
-                                  match)) {
+  if (!matchWin64GsCookieCallSite(call, info, abi, match)) {
     return false;
   }
 
   llvm::GlobalVariable *rcxGlobal =
       msvcRegisterGlobalFromPointer(match.RcxStore->getPointerOperand());
   if (rcxGlobal == nullptr) {
+    return false;
+  }
+  // Removing the check call also removes its RCX read.  Only proceed when RCX
+  // is guaranteed dead after the call; otherwise later code may still observe
+  // the value the call was meant to consume.
+  if (!registerDeadAfterInstruction(call, *rcxGlobal, &abi)) {
     return false;
   }
 

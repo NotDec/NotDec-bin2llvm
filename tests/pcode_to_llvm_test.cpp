@@ -5880,6 +5880,145 @@ bool testPcodeOvershiftSemantics() {
                                  "int_sright_overshift");
 }
 
+bool checkWideConstantOvershiftPcodeCase(
+    notdec::bin2llvm::PcodeOpcode opcode, const char *opcodeName,
+    const std::string &functionName, uint64_t constantValue) {
+  llvm::LLVMContext context;
+  notdec::bin2llvm::PcodeProgram program;
+  addX64Registers(program);
+  program.Registers.push_back({"register", 0x0, 1, "AL"});
+  program.Registers.push_back({"register", 0x30, 1, "SIL"});
+
+  notdec::bin2llvm::PcodeOpView shift;
+  shift.Address = 0x1000;
+  shift.InstructionSize = 4;
+  shift.Opcode = opcode;
+  shift.OpcodeName = opcodeName;
+  shift.Output = registerVarnode(0x0, 1, "AL");
+  shift.Inputs.push_back(registerVarnode(0x30, 1, "SIL"));
+  shift.Inputs.push_back(constVarnode(constantValue, 4));
+  program.Ops.push_back(shift);
+  program.Ops.push_back(returnOp(0x1004));
+
+  notdec::bin2llvm::PcodeLoweringConfig config;
+  config.EntryFunctionName = functionName;
+
+  std::string errorMessage;
+  std::unique_ptr<llvm::Module> module =
+      notdec::bin2llvm::buildPcodeModule(context, program, config,
+                                         errorMessage);
+  llvm::Function *function =
+      module ? module->getFunction(config.EntryFunctionName) : nullptr;
+  if (!expect(module != nullptr, errorMessage) ||
+      !expect(function != nullptr,
+              functionName + ": wide overshift function is missing")) {
+    return false;
+  }
+
+  llvm::GlobalVariable *alGlobal = module->getGlobalVariable("AL");
+  llvm::GlobalVariable *silGlobal = module->getGlobalVariable("SIL");
+  llvm::LoadInst *silLoad = nullptr;
+  llvm::ConstantInt *storedConstant = nullptr;
+  llvm::BinaryOperator *storedShift = nullptr;
+  bool sawAlStore = false;
+  bool hasPoisonShift = false;
+  unsigned shiftCount = 0;
+  for (llvm::Instruction &inst : llvm::instructions(function)) {
+    if (auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst)) {
+      auto *global = llvm::dyn_cast<llvm::GlobalVariable>(
+          load->getPointerOperand()->stripPointerCasts());
+      if (global == silGlobal) {
+        silLoad = load;
+      }
+    }
+    if (auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+      auto *global = llvm::dyn_cast<llvm::GlobalVariable>(
+          store->getPointerOperand()->stripPointerCasts());
+      if (global == alGlobal) {
+        sawAlStore = true;
+        if (auto *constant =
+                llvm::dyn_cast<llvm::ConstantInt>(store->getValueOperand())) {
+          storedConstant = constant;
+        }
+        if (auto *binary =
+                llvm::dyn_cast<llvm::BinaryOperator>(store->getValueOperand())) {
+          storedShift = binary;
+        }
+      }
+    }
+    auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(&inst);
+    if (binary == nullptr) {
+      continue;
+    }
+    llvm::Instruction::BinaryOps binaryOp = binary->getOpcode();
+    if (binaryOp != llvm::Instruction::Shl &&
+        binaryOp != llvm::Instruction::LShr &&
+        binaryOp != llvm::Instruction::AShr) {
+      continue;
+    }
+    ++shiftCount;
+    if (auto *amount =
+            llvm::dyn_cast<llvm::ConstantInt>(binary->getOperand(1))) {
+      unsigned bitWidth = binary->getType()->getIntegerBitWidth();
+      if (amount->getValue().uge(bitWidth)) {
+        hasPoisonShift = true;
+      }
+    }
+  }
+
+  const bool isSignedRight =
+      opcode == notdec::bin2llvm::PcodeOpcode::IntSRight;
+  bool semanticsOk = false;
+  if (isSignedRight) {
+    auto *amount = storedShift != nullptr
+                       ? llvm::dyn_cast<llvm::ConstantInt>(
+                             storedShift->getOperand(1))
+                       : nullptr;
+    semanticsOk =
+        storedShift != nullptr &&
+        storedShift->getOpcode() == llvm::Instruction::AShr &&
+        storedShift->getType()->isIntegerTy(8) && amount != nullptr &&
+        amount->getValue() == 7 && silLoad != nullptr &&
+        storedShift->getOperand(0) == silLoad && shiftCount == 1;
+  } else {
+    semanticsOk = storedConstant != nullptr &&
+                  storedConstant->getType()->isIntegerTy(8) &&
+                  storedConstant->getValue().isZero() && shiftCount == 0;
+  }
+
+  if (!sawAlStore || !semanticsOk || hasPoisonShift) {
+    module->print(llvm::errs(), nullptr);
+  }
+  return expect(sawAlStore, functionName + ": AL result store is missing") &&
+         expect(!hasPoisonShift,
+                functionName + ": wide overshift lowered to a poison shift") &&
+         expect(semanticsOk,
+                functionName +
+                    (isSignedRight
+                         ? ": wide INT_SRIGHT did not fold to ashr(lhs, 7)"
+                         : ": wide INT_LEFT/INT_RIGHT did not fold to zero")) &&
+         expect(!llvm::verifyModule(*module, &llvm::errs()),
+                functionName + ": module failed verifier after wide overshift");
+}
+
+bool testPcodeWideConstantOvershiftSemantics() {
+  using notdec::bin2llvm::PcodeOpcode;
+  bool ok = true;
+  for (uint64_t amount : {uint64_t{256}, uint64_t{257}}) {
+    std::string suffix = std::to_string(amount);
+    ok &= checkWideConstantOvershiftPcodeCase(
+        PcodeOpcode::IntLeft, "INT_LEFT",
+        "int_left_wide_overshift_" + suffix, amount);
+    ok &= checkWideConstantOvershiftPcodeCase(
+        PcodeOpcode::IntRight, "INT_RIGHT",
+        "int_right_wide_overshift_" + suffix, amount);
+    ok &= checkWideConstantOvershiftPcodeCase(
+        PcodeOpcode::IntSRight, "INT_SRIGHT",
+        "int_sright_wide_overshift_" + suffix, amount);
+  }
+  return ok;
+}
+
 } // namespace
 
 int main() {
@@ -5974,5 +6113,6 @@ int main() {
   ok &= testBitScanBsr64MemorySource();
   ok &= testBitScanBsr16PreservesUpperBits();
   ok &= testPcodeOvershiftSemantics();
+  ok &= testPcodeWideConstantOvershiftSemantics();
   return ok ? EXIT_SUCCESS : EXIT_FAILURE;
 }

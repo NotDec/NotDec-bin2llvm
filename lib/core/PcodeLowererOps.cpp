@@ -747,7 +747,13 @@ bool PcodeLowerer::lowerBinary(const PcodeOpView &op, std::string &errorMessage)
     }
 
     llvm::Value *lhs = resize(read(op.Inputs[0]), op.Output->Size);
-    llvm::Value *rhs = resize(read(op.Inputs[1]), op.Output->Size);
+    llvm::Value *rhsRaw = read(op.Inputs[1]);
+    llvm::Value *rhs = nullptr;
+    if (op.Opcode != PcodeOpcode::IntLeft &&
+        op.Opcode != PcodeOpcode::IntRight &&
+        op.Opcode != PcodeOpcode::IntSRight) {
+      rhs = resize(rhsRaw, op.Output->Size);
+    }
     llvm::Value *result = nullptr;
 
     switch (op.Opcode) {
@@ -785,7 +791,7 @@ bool PcodeLowerer::lowerBinary(const PcodeOpView &op, std::string &errorMessage)
     case PcodeOpcode::IntRight:
     case PcodeOpcode::IntSRight: {
       unsigned bitWidth = lhs->getType()->getIntegerBitWidth();
-      if (auto *rhsConst = llvm::dyn_cast<llvm::ConstantInt>(rhs);
+      if (auto *rhsConst = llvm::dyn_cast<llvm::ConstantInt>(rhsRaw);
           rhsConst != nullptr && rhsConst->getValue().uge(bitWidth)) {
         // Sleigh semantics for an oversized shift amount (rhs >= bitWidth):
         // INT_LEFT / INT_RIGHT produce zero, INT_SRIGHT fills with the sign
@@ -802,6 +808,7 @@ bool PcodeLowerer::lowerBinary(const PcodeOpView &op, std::string &errorMessage)
         }
         break;
       }
+      rhs = resize(rhsRaw, op.Output->Size);
       if (op.Opcode == PcodeOpcode::IntLeft) {
         result = Builder.CreateShl(lhs, rhs);
       } else if (op.Opcode == PcodeOpcode::IntRight) {

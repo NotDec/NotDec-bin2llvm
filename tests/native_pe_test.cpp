@@ -761,6 +761,64 @@ bool testWin64ChkstkProbeFold(const std::string &winCspecPath) {
   return true;
 }
 
+bool testWin64ChkstkConstantSubFold(const std::string &winCspecPath) {
+  std::string error;
+  std::optional<NativeAbiSpec> abi =
+      parseGhidraCspecDefaultAbi(winCspecPath, error);
+  if (!check(abi.has_value() && isX86_64Win64Abi(*abi),
+             "Win64 chkstk constant-sub test parses Win64 ABI")) {
+    return false;
+  }
+  llvm::LLVMContext context;
+  llvm::Module module("win64-chkstk-constant-sub", context);
+  module.setDataLayout("e-p:64:64");
+  attachNativeAbiMetadata(module, *abi);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::Type *voidTy = llvm::Type::getVoidTy(context);
+  llvm::GlobalVariable *rsp = createTestRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *rax = createTestRegisterGlobal(module, "RAX");
+  llvm::GlobalVariable *r10 = createTestRegisterGlobal(module, "R10");
+  llvm::GlobalVariable *r11 = createTestRegisterGlobal(module, "R11");
+  llvm::GlobalVariable *rcx = createTestRegisterGlobal(module, "RCX");
+  llvm::GlobalVariable *gsOffset =
+      createTestRegisterGlobal(module, "GS_OFFSET");
+  llvm::GlobalVariable *cf = createTestRegisterGlobal(module, "CF");
+  llvm::GlobalVariable *of = createTestRegisterGlobal(module, "OF");
+  llvm::GlobalVariable *sf = createTestRegisterGlobal(module, "SF");
+  llvm::GlobalVariable *zf = createTestRegisterGlobal(module, "ZF");
+  llvm::GlobalVariable *pf = createTestRegisterGlobal(module, "PF");
+  llvm::Function *helper = createTestWin64ChkstkHelper(
+      module, rsp, rax, r10, r11, gsOffset, cf, of, sf, zf, pf, rcx,
+      /*writeRcx=*/false);
+
+  llvm::Function *function = llvm::Function::Create(
+      llvm::FunctionType::get(voidTy, {}, false),
+      llvm::GlobalValue::InternalLinkage, "constant_sub_frame_fn", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  builder.CreateStore(llvm::ConstantInt::get(i64, 16528), rax);
+  builder.CreateCall(helper);
+  llvm::LoadInst *raxLoad = builder.CreateLoad(i64, rax, "rax");
+  builder.CreateSub(llvm::ConstantInt::get(i64, 0), raxLoad, "frame.zero.sub");
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::runNativeStackFrameRewrite(module);
+
+  check(module.getFunction("__chkstk_helper") == nullptr,
+        "Win64 chkstk constant-sub fold removes dead helper");
+  bool hasSub = false;
+  for (llvm::Instruction &instruction : llvm::instructions(*function)) {
+    if (auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(&instruction)) {
+      hasSub |= binary->getOpcode() == llvm::Instruction::Sub;
+    }
+  }
+  check(!hasSub, "Win64 chkstk constant-sub fold erases folded sub");
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "Win64 chkstk constant-sub folded module verifies");
+  return true;
+}
+
 bool testWin64ChkstkOneHopThunkFold(const std::string &winCspecPath) {
   std::string error;
   std::optional<NativeAbiSpec> abi =
@@ -1217,6 +1275,186 @@ bool testWin64MsvcGsCookieCleanupSkipsNonMatchingHelper(
   return ok;
 }
 
+bool testWin64MsvcGsCookieCleanupGuardsSaltAndRcxLiveness(
+    const std::string &winCspecPath) {
+  std::string error;
+  std::optional<NativeAbiSpec> abi =
+      parseGhidraCspecDefaultAbi(winCspecPath, error);
+  if (!check(abi.has_value() && isX86_64Win64Abi(*abi),
+             "Win64 GS cookie guard test parses Win64 ABI")) {
+    return false;
+  }
+
+  enum class GuardKind {
+    VolatileSaltAcrossCall,
+    RspModifiedAfterSlotLoad,
+    RcxLiveAfterCheckCall,
+  };
+  auto runCase = [&](GuardKind kind, const std::string &label) -> bool {
+    llvm::LLVMContext context;
+    llvm::Module module("win64-gs-cookie-guard", context);
+    module.setDataLayout("e-p:64:64");
+    attachNativeAbiMetadata(module, *abi);
+    llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+    llvm::Type *i16 = llvm::Type::getInt16Ty(context);
+    llvm::Type *i8 = llvm::Type::getInt8Ty(context);
+    llvm::Type *ptrTy = llvm::PointerType::get(context, 0);
+    llvm::Type *voidTy = llvm::Type::getVoidTy(context);
+    constexpr uint64_t kCookieAddress = 0x140004000ull;
+    llvm::Value *cookiePtr = llvm::ConstantExpr::getIntToPtr(
+        llvm::ConstantInt::get(i64, kCookieAddress), ptrTy);
+
+    llvm::GlobalVariable *rsp = createTestRegisterGlobal(module, "RSP");
+    llvm::GlobalVariable *rax = createTestRegisterGlobal(module, "RAX");
+    llvm::GlobalVariable *rcx = createTestRegisterGlobal(module, "RCX");
+    llvm::GlobalVariable *cf = createTestRegisterGlobal(module, "CF");
+    llvm::Function *processorFeature = llvm::Function::Create(
+        llvm::FunctionType::get(voidTy, {}, false),
+        llvm::GlobalValue::ExternalLinkage, "IsProcessorFeaturePresent",
+        module);
+    llvm::Function *userop = llvm::Function::Create(
+        llvm::FunctionType::get(i64, {i8}, false),
+        llvm::GlobalValue::ExternalLinkage,
+        "notdec.register.userop.swi.i64.i8", module);
+    llvm::Function *reportFn = llvm::Function::Create(
+        llvm::FunctionType::get(voidTy, {}, false),
+        llvm::GlobalValue::InternalLinkage, "report_gsfailure", module);
+    {
+      llvm::BasicBlock *entry =
+          llvm::BasicBlock::Create(context, "entry", reportFn);
+      llvm::IRBuilder<> builder(entry);
+      builder.CreateStore(llvm::ConstantInt::get(i64, 23), rcx);
+      builder.CreateCall(processorFeature);
+      builder.CreateCall(userop, {llvm::ConstantInt::get(i8, 41)});
+      builder.CreateRetVoid();
+    }
+
+    llvm::Function *checkFn = llvm::Function::Create(
+        llvm::FunctionType::get(voidTy, {}, false),
+        llvm::GlobalValue::InternalLinkage, "security_check_cookie", module);
+    {
+      llvm::BasicBlock *entry =
+          llvm::BasicBlock::Create(context, "entry", checkFn);
+      llvm::BasicBlock *high =
+          llvm::BasicBlock::Create(context, "high", checkFn);
+      llvm::BasicBlock *fail =
+          llvm::BasicBlock::Create(context, "fail", checkFn);
+      llvm::BasicBlock *done =
+          llvm::BasicBlock::Create(context, "done", checkFn);
+      llvm::IRBuilder<> builder(entry);
+      llvm::LoadInst *cookieLoad = builder.CreateLoad(i64, cookiePtr, "cookie");
+      llvm::LoadInst *rcxLoad = builder.CreateLoad(i64, rcx, "rcx");
+      llvm::Value *equal =
+          builder.CreateICmpEQ(cookieLoad, rcxLoad, "cookie.eq");
+      builder.CreateStore(llvm::ConstantInt::get(i64, 0), rcx);
+      builder.CreateStore(llvm::ConstantInt::get(i8, 0), cf);
+      builder.CreateCondBr(equal, high, fail);
+
+      builder.SetInsertPoint(high);
+      llvm::Value *rcxAgain = builder.CreateLoad(i64, rcx, "rcx.again");
+      llvm::Function *fshl = llvm::Intrinsic::getOrInsertDeclaration(
+          &module, llvm::Intrinsic::fshl, llvm::ArrayRef<llvm::Type *>{i64});
+      llvm::Value *rotated = builder.CreateCall(
+          fshl, {rcxAgain, rcxAgain, llvm::ConstantInt::get(i64, 16)}, "rot");
+      llvm::Value *upper = builder.CreateTrunc(rotated, i16, "cookie.upper");
+      llvm::Value *upperZero =
+          builder.CreateICmpEQ(upper, llvm::ConstantInt::get(i16, 0),
+                               "cookie.upper.zero");
+      builder.CreateCondBr(upperZero, done, fail);
+
+      builder.SetInsertPoint(fail);
+      builder.CreateCall(reportFn);
+      builder.CreateBr(done);
+
+      builder.SetInsertPoint(done);
+      builder.CreateRetVoid();
+    }
+
+    llvm::Function *protectedFn = llvm::Function::Create(
+        llvm::FunctionType::get(voidTy, {}, false),
+        llvm::GlobalValue::InternalLinkage, "protected_fn", module);
+    {
+      llvm::BasicBlock *entry =
+          llvm::BasicBlock::Create(context, "entry", protectedFn);
+      llvm::IRBuilder<> builder(entry);
+      llvm::AllocaInst *slot =
+          builder.CreateAlloca(i64, nullptr, "cookie.slot");
+      llvm::Value *cookieLoad =
+          builder.CreateLoad(i64, cookiePtr, "cookie.prologue");
+      llvm::Value *slotSalt = nullptr;
+      llvm::Value *epilogueSalt = nullptr;
+      llvm::LoadInst *loaded = nullptr;
+      if (kind == GuardKind::VolatileSaltAcrossCall) {
+        llvm::Function *foo = llvm::Function::Create(
+            llvm::FunctionType::get(voidTy, {}, false),
+            llvm::GlobalValue::ExternalLinkage, "foo", module);
+        slotSalt = builder.CreateLoad(i64, rax, "salt.prologue");
+        llvm::Value *encoded =
+            builder.CreateXor(cookieLoad, slotSalt, "cookie.encoded");
+        builder.CreateStore(encoded, slot);
+        builder.CreateCall(foo);
+        loaded = builder.CreateLoad(i64, slot, "cookie.saved");
+        epilogueSalt = builder.CreateLoad(i64, rax, "salt.epilogue");
+      } else if (kind == GuardKind::RspModifiedAfterSlotLoad) {
+        slotSalt = builder.CreateLoad(i64, rsp, "salt.prologue");
+        llvm::Value *encoded =
+            builder.CreateXor(cookieLoad, slotSalt, "cookie.encoded");
+        builder.CreateStore(encoded, slot);
+        loaded = builder.CreateLoad(i64, slot, "cookie.saved");
+        llvm::Value *bumpedRsp = builder.CreateAdd(
+            slotSalt, llvm::ConstantInt::get(i64, 64), "rsp.bump");
+        builder.CreateStore(bumpedRsp, rsp);
+        epilogueSalt = builder.CreateLoad(i64, rsp, "salt.epilogue");
+      } else {
+        slotSalt = llvm::ConstantInt::get(i64, 0x1234);
+        llvm::Value *encoded =
+            builder.CreateXor(cookieLoad, slotSalt, "cookie.encoded");
+        builder.CreateStore(encoded, slot);
+        loaded = builder.CreateLoad(i64, slot, "cookie.saved");
+        epilogueSalt = slotSalt;
+      }
+      llvm::Value *decoded =
+          builder.CreateXor(loaded, epilogueSalt, "cookie.decoded");
+      builder.CreateStore(decoded, rcx);
+      builder.CreateCall(checkFn);
+      if (kind == GuardKind::RcxLiveAfterCheckCall) {
+        llvm::LoadInst *rcxAfter =
+            builder.CreateLoad(i64, rcx, "rcx.after");
+        auto *sink = new llvm::GlobalVariable(
+            module, i64, false, llvm::GlobalValue::InternalLinkage,
+            llvm::ConstantInt::get(i64, 0), "rcx.sink");
+        builder.CreateStore(rcxAfter, sink);
+      }
+      builder.CreateRetVoid();
+    }
+
+    NativeStackCanaryCleanupSummary summary =
+        runNativeStackCanaryCleanup(module);
+    bool ok = true;
+    ok &= check(module.getFunction("security_check_cookie") == checkFn,
+                label + " keeps check helper");
+    ok &= check(module.getFunction("report_gsfailure") == reportFn,
+                label + " keeps report_gsfailure helper");
+    ok &= check(hasCallToFunction(*protectedFn, checkFn),
+                label + " keeps security_check_cookie call");
+    ok &= check(summary.CanaryChecksRemoved == 0 &&
+                    summary.FailFunctionsRemoved == 0,
+                label + " reports no cleanup");
+    ok &= check(!llvm::verifyModule(module, &llvm::errs()),
+                label + " module verifies");
+    return ok;
+  };
+
+  bool ok = true;
+  ok &= runCase(GuardKind::VolatileSaltAcrossCall,
+                "Win64 GS cookie volatile salt across call");
+  ok &= runCase(GuardKind::RspModifiedAfterSlotLoad,
+                "Win64 GS cookie RSP modified before epilogue salt load");
+  ok &= runCase(GuardKind::RcxLiveAfterCheckCall,
+                "Win64 GS cookie RCX live after check call");
+  return ok;
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -1241,10 +1479,12 @@ int main(int argc, char **argv) {
   testWin64ShadowSpaceLocalization(winCspec);
   testWin64VarArgShadowGuard(winCspec);
   testWin64ChkstkProbeFold(winCspec);
+  testWin64ChkstkConstantSubFold(winCspec);
   testWin64ChkstkOneHopThunkFold(winCspec);
   testWin64ChkstkProbeGuard(winCspec);
   testWin64MsvcGsCookieCleanupRemovesCheckAndHelpers(winCspec);
   testWin64MsvcGsCookieCleanupSkipsNonMatchingHelper(winCspec);
+  testWin64MsvcGsCookieCleanupGuardsSaltAndRcxLiveness(winCspec);
   std::cout << "checks: " << PassedChecks << " passed, " << FailedChecks
             << " failed\n";
   return FailedChecks == 0 ? EXIT_SUCCESS : EXIT_FAILURE;

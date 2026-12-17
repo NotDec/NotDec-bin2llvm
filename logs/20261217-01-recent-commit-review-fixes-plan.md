@@ -77,3 +77,53 @@
   - `./build/bin/native_register_interface_test`：exit 0（含 `testAArch64D8TruncLoadAndPartialReadMaskDeadSaves`、`testAArch64D8HighSliceAndLoopLshrSavesKept`）
   - `./build/bin/native_pe_test`：exit 0（`107 passed, 0 failed`）
 - 审计结论：回边宽度校验（`stackedBits == 0 || (maxObservedBits != 0 && maxObservedBits <= stackedBits)`）、`And` 零掩码拒绝、512 步预算、Phase 2/3 对称性及 `entrySlotToNativeFrameKey` 上界修复均符合预期，线性快进合入 `main`。
+
+---
+
+## 工单 2：Win64 / Pcode Soundness 修复（`fix/win64-pcode-review-soundness`）
+
+### 根因与精确修改规格
+
+1. **`lib/passes/stack/NativeStackFrame.cpp`（约 L4695–L4728）**
+   - 根因：`foldWin64ChkstkCalls` 对 `addBuilder.CreateAdd(sub->getOperand(0), negFrameSize, "")` 的返回值直接执行 `llvm::cast<llvm::BinaryOperator>`。当 `sub->getOperand(0)` 为常量时，`IRBuilder` 的 `ConstantFolder` 会折叠返回 `llvm::ConstantInt*`，导致 Debug assert 崩溃 / Release 类型混淆 UB。
+   - 修改：用 `llvm::Value *add = addBuilder.CreateAdd(...)` 接收，仅在 `if (auto *addInst = llvm::dyn_cast<llvm::Instruction>(add))` 时调用 `takeName(sub)` 与 `setDebugLoc(sub->getDebugLoc())`。
+
+2. **`lib/passes/stack/NativeStackCanaryCleanup.cpp`（约 L1395–L1445, L3635–L3666, L3930–L4085）**
+   - 根因 A：`saltValuesEquivalent` 依赖 `registerUnmodifiedBetween`（该函数显式忽略所有 `CallBase`，仅适用于 callee-saved/栈指针），但 `saltValuesEquivalent` 允许任意带 `notdec.register` 的寄存器（含 volatile 寄存器如 `RAX/RCX/...`），且检查区间为 `[slotStore, slotLoad]` 而非 `[lhsLoad, rhsLoad]`，漏检了 `[lhsLoad, slotStore]` 与 `[slotLoad, rhsLoad]` 之间对 salt 寄存器的修改（例如尾声先 `load` 槽再 `add rsp, 0x40` 再 `xor rcx, rsp`）。
+   - 修改 A：在 `saltValuesEquivalent` 中（1）仅允许 Win64 callee-saved 或栈指针寄存器（可通过 `abi` 的 `Unaffected` / `StackPointer` 判定，或检查 Win64 callee-saved 集合 `{RSP, RBP, RBX, RDI, RSI, R12, R13, R14, R15}`）；（2）将 `registerUnmodifiedBetween` 的检查区间修正为 `registerUnmodifiedBetween(*lhsLoad, *rhsLoad, *lhsGlobal)`。
+   - 根因 B：`cleanupWin64GsCallSite` 在第 4067 行无条件删除 `call __security_check_cookie` 后，才在 4073 行检查 `rcxStore` 是否死。因为 `__security_check_cookie` 会执行 `rol rcx, 16`，若 `call` 之后存在读取 `RCX` 的路径，删掉 `call` 而保留 `rcxStore` 会导致后续代码读到未旋转的值。
+   - 修改 B：在删除 `call` 之前（最好直接在 `matchWin64GsCookieCallSite` 或 `cleanupWin64GsCallSite` 入口）验证 `call` 之后 `RCX` 必然死亡（复用 `registerStoreDeadAfterRemoval` 的底层逻辑，从 `call` 之后开始扫描）；若 `RCX` 在 `call` 之后仍活跃，保守跳过该调用点（不删 `call`）。
+
+3. **`lib/core/PcodeLowererOps.cpp`（约 L745–L815）**
+   - 根因：`lowerBinary` 在 `switch` 前统一执行 `rhs = resize(read(op.Inputs[1]), op.Output->Size)`。在 Sleigh 语义中移位量 `Inputs[1]` 允许宽于 `Output`（如 `i8` 左/右移 `i32 256`），先截断会把 `256` 截成 `i8 0`，逃过 `rhsConst->getValue().uge(bitWidth)` 检查，产出 `lshr %lhs, 0` 而非按 Sleigh 语义折为 `0`。
+   - 修改：对 `PcodeOpCode::IntLeft`、`PcodeOpCode::IntRight`、`PcodeOpCode::IntSRight`，先取未截断的 `llvm::Value *rhsRaw = read(op.Inputs[1])`；若 `rhsRaw` 是 `ConstantInt`，直接用 `rhsRaw->getValue().uge(bitWidth)` 判定 overshift 并折叠；仅在未 overshift（或非常量）时再 `resize(rhsRaw, op.Output->Size)` 发射移位指令。
+
+### 允许修改的文件白名单
+- `lib/passes/stack/NativeStackFrame.cpp`
+- `lib/passes/stack/NativeStackCanaryCleanup.cpp`
+- `lib/core/PcodeLowererOps.cpp`
+- `tests/native_pe_test.cpp`
+- `tests/pcode_to_llvm_test.cpp`
+
+### 单元测试规格
+- `tests/pcode_to_llvm_test.cpp`：
+  - 宽移位量常量 overshift：`i8` 配合 `const:4 = 256`（以及 `257`）执行 `INT_LEFT` / `INT_RIGHT` / `INT_SRIGHT`，验证不会因截断漏判，分别折为 `0`、`0`、`ashr i8 %lhs, 7`。
+- `tests/native_pe_test.cpp`：
+  - `foldWin64ChkstkCalls` 常量 `sub i64 0, %rax_load` 不崩溃且正确折叠。
+  - Win64 `/GS` 负例 1：序言与尾声用 volatile 寄存器（如 `RAX`）做 salt 且中间存在 `call @foo()`，必须拒绝清理。
+  - Win64 `/GS` 负例 2：尾声在 `slotLoad` 与 `epilogueSaltLoad(RSP)` 之间修改了 `RSP`，必须拒绝清理。
+  - Win64 `/GS` 负例 3：`call @__security_check_cookie` 之后有 `load @RCX` 消费旋转后的 `RCX`，必须拒绝删掉该 `call`。
+
+### 轻量验收命令
+- `ninja -C build pcode_to_llvm_test native_pe_test native_register_stack_test`
+- `./build/bin/pcode_to_llvm_test`
+- `./build/bin/native_pe_test`
+- `./build/bin/native_register_stack_test`
+
+### 工单 2 验收与合流结论（已通过）
+- 实际修改文件：`lib/passes/stack/NativeStackFrame.cpp`、`lib/passes/stack/NativeStackCanaryCleanup.cpp`、`lib/core/PcodeLowererOps.cpp`、`tests/native_pe_test.cpp`、`tests/pcode_to_llvm_test.cpp`（无越界文件）。
+- 独立复跑结果：
+  - `./build/bin/pcode_to_llvm_test`：exit 0（含 `testPcodeWideConstantOvershiftSemantics`）
+  - `./build/bin/native_pe_test`：exit 0（`127 passed, 0 failed`，含 `testWin64ChkstkConstantSubFold` 与 `testWin64MsvcGsCookieCleanupGuardsSaltAndRcxLiveness`）
+  - `./build/bin/native_register_stack_test`：exit 0
+- 审计结论：`foldWin64ChkstkCalls` 安全接收 `llvm::Value *`、`isWin64StableSaltRegister` + `registerUnmodifiedBetween(*lhsLoad, *rhsLoad, ...)` + 支配/同块序校验、`registerDeadAfterInstruction(call, *rcxGlobal, &abi)` 前置守卫、以及 `lowerBinary` 移位前按原始 `rhsRaw` 判 overshift 均严密无误，线性快进合入 `main`。

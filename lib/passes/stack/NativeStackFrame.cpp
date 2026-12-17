@@ -4712,11 +4712,12 @@ void foldWin64ChkstkCalls(llvm::Module &module) {
         llvm::Constant *negFrameSize =
             llvm::ConstantInt::get(i64, static_cast<uint64_t>(0) - frameSize);
         llvm::IRBuilder<> addBuilder(sub);
-        llvm::BinaryOperator *add =
-            llvm::cast<llvm::BinaryOperator>(addBuilder.CreateAdd(
-                sub->getOperand(0), negFrameSize, ""));
-        add->takeName(sub);
-        add->setDebugLoc(sub->getDebugLoc());
+        llvm::Value *add = addBuilder.CreateAdd(
+            sub->getOperand(0), negFrameSize, "");
+        if (auto *addInst = llvm::dyn_cast<llvm::Instruction>(add)) {
+          addInst->takeName(sub);
+          addInst->setDebugLoc(sub->getDebugLoc());
+        }
         sub->replaceAllUsesWith(add);
         sub->eraseFromParent();
       }
