@@ -235,7 +235,8 @@ bool isPurePreservedCalleeSavedSaveValue(
     llvm::ArrayRef<int64_t> escapedPtrOffsets,
     const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
     const std::map<std::string, llvm::APInt> &preserved,
-    llvm::SmallPtrSetImpl<llvm::Value *> &visiting, bool &sawBase);
+    unsigned maxObservedBits, unsigned depth, unsigned &visitedSteps,
+    llvm::DenseMap<const llvm::Value *, unsigned> &visiting, bool &sawBase);
 
 // 帧 load 的到达写证明：只沿 load 之前的反向 CFG 找覆盖
 // [loadOffset, loadOffset+loadSize) 的最近写。load 之后对同槽的复用写不在
@@ -248,8 +249,10 @@ bool frameLoadReadsPureReachingStores(
     llvm::ArrayRef<int64_t> escapedPtrOffsets,
     const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
     const std::map<std::string, llvm::APInt> &preserved,
-    llvm::SmallPtrSetImpl<llvm::Value *> &visiting, bool &sawBase) {
-  if (loadSize == 0 || loadSize > 64 || load.getParent() == nullptr) {
+    unsigned maxObservedBits, unsigned depth, unsigned &visitedSteps,
+    llvm::DenseMap<const llvm::Value *, unsigned> &visiting, bool &sawBase) {
+  if (loadSize == 0 || loadSize > 64 || load.getParent() == nullptr ||
+      depth > 32) {
     return false;
   }
   const llvm::DataLayout &layout = load.getModule()->getDataLayout();
@@ -285,7 +288,8 @@ bool frameLoadReadsPureReachingStores(
       sawStore = true;
       if (!isPurePreservedCalleeSavedSaveValue(
               store->getValueOperand(), frame, stores, escapedPtrOffsets, units,
-              preserved, visiting, sawBase)) {
+              preserved, maxObservedBits, depth + 1, visitedSteps, visiting,
+              sawBase)) {
         impure = true;
         return false;
       }
@@ -358,14 +362,45 @@ bool isPurePreservedCalleeSavedSaveValue(
     llvm::ArrayRef<int64_t> escapedPtrOffsets,
     const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
     const std::map<std::string, llvm::APInt> &preserved,
-    llvm::SmallPtrSetImpl<llvm::Value *> &visiting, bool &sawBase) {
-  if (value == nullptr) {
+    unsigned maxObservedBits, unsigned depth, unsigned &visitedSteps,
+    llvm::DenseMap<const llvm::Value *, unsigned> &visiting, bool &sawBase) {
+  if (value == nullptr || depth > 32) {
     return false;
   }
-  if (!visiting.insert(value).second) {
-    // 命中当前 DFS 栈回边：环上的值由其余非回边叶节点决定，不置 sawBase。
-    return true;
+  auto visitingIt = visiting.find(value);
+  if (visitingIt != visiting.end()) {
+    // 命中当前 DFS 栈回边：宽度不能比入栈假设更宽时才闭合，且不置 sawBase。
+    unsigned stackedBits = visitingIt->second;
+    if (stackedBits == 0 ||
+        (maxObservedBits != 0 && maxObservedBits <= stackedBits)) {
+      return true;
+    }
+    return false;
   }
+  if (visitedSteps >= 512) {
+    return false;
+  }
+  ++visitedSteps;
+  visiting[value] = maxObservedBits;
+  struct EraseOnReturn {
+    llvm::DenseMap<const llvm::Value *, unsigned> &Visited;
+    const llvm::Value *Key;
+    ~EraseOnReturn() { Visited.erase(Key); }
+  } eraseOnReturn{visiting, value};
+  auto capObservedBits = [](unsigned current, unsigned limit) -> unsigned {
+    if (limit == 0) {
+      return current;
+    }
+    if (current == 0) {
+      return limit;
+    }
+    return std::min(current, limit);
+  };
+  auto recurse = [&](llvm::Value *incoming, unsigned observedBits) -> bool {
+    return isPurePreservedCalleeSavedSaveValue(
+        incoming, frame, stores, escapedPtrOffsets, units, preserved,
+        observedBits, depth + 1, visitedSteps, visiting, sawBase);
+  };
   bool pure = false;
   if (auto *load = llvm::dyn_cast<llvm::LoadInst>(value)) {
     if (load->isVolatile() || load->isAtomic()) {
@@ -376,9 +411,20 @@ bool isPurePreservedCalleeSavedSaveValue(
       auto preservedIt = unitIt != units.end()
                              ? preserved.find(unitIt->second.Name)
                              : preserved.end();
-      pure = unitIt != units.end() && preservedIt != preserved.end() &&
-             preservedIt->second.getBitWidth() != 0 &&
-             preservedIt->second.isAllOnes();
+      if (unitIt != units.end() && preservedIt != preserved.end()) {
+        const llvm::APInt &preservedMask = preservedIt->second;
+        unsigned fullWidth = preservedMask.getBitWidth();
+        if (fullWidth != 0) {
+          unsigned effectiveBits =
+              (maxObservedBits > 0 && maxObservedBits < fullWidth)
+                  ? maxObservedBits
+                  : fullWidth;
+          llvm::APInt effectiveMask =
+              llvm::APInt::getLowBitsSet(fullWidth, effectiveBits);
+          pure = !effectiveMask.isZero() &&
+                 (preservedMask & effectiveMask) == effectiveMask;
+        }
+      }
       if (pure) {
         sawBase = true;
       }
@@ -394,7 +440,8 @@ bool isPurePreservedCalleeSavedSaveValue(
                                               escapedPtrOffsets)) {
           pure = frameLoadReadsPureReachingStores(
               *load, loadOffset, loadSize, frame, stores, escapedPtrOffsets,
-              units, preserved, visiting, sawBase);
+              units, preserved, maxObservedBits, depth + 1, visitedSteps,
+              visiting, sawBase);
         }
       }
     }
@@ -405,13 +452,18 @@ bool isPurePreservedCalleeSavedSaveValue(
       auto preservedIt = unitIt != units.end()
                              ? preserved.find(unitIt->second.Name)
                              : preserved.end();
-      if (preservedIt != preserved.end() && partial->BitOffset == 0) {
-        llvm::APInt readMask = registerRangeMask(
-            partial->Global, partial->BitOffset, partial->ReadWidth);
+      if (preservedIt != preserved.end() && partial->BitOffset == 0 &&
+          partial->ReadWidth != 0) {
+        unsigned effectiveBits =
+            (maxObservedBits > 0 && maxObservedBits < partial->ReadWidth)
+                ? maxObservedBits
+                : partial->ReadWidth;
+        llvm::APInt effectiveMask =
+            registerRangeMask(partial->Global, 0, effectiveBits);
         const llvm::APInt &preservedMask = preservedIt->second;
-        pure = readMask.getBitWidth() != 0 && !readMask.isZero() &&
-               preservedMask.getBitWidth() == readMask.getBitWidth() &&
-               (preservedMask & readMask) == readMask;
+        pure = effectiveMask.getBitWidth() != 0 && !effectiveMask.isZero() &&
+               preservedMask.getBitWidth() == effectiveMask.getBitWidth() &&
+               (preservedMask & effectiveMask) == effectiveMask;
         if (pure) {
           sawBase = true;
         }
@@ -420,26 +472,33 @@ bool isPurePreservedCalleeSavedSaveValue(
   } else if (auto *phi = llvm::dyn_cast<llvm::PHINode>(value)) {
     pure = true;
     for (llvm::Value *incoming : phi->incoming_values()) {
-      if (!isPurePreservedCalleeSavedSaveValue(
-              incoming, frame, stores, escapedPtrOffsets, units, preserved,
-              visiting, sawBase)) {
+      if (!recurse(incoming, maxObservedBits)) {
         pure = false;
         break;
       }
     }
   } else if (auto *select = llvm::dyn_cast<llvm::SelectInst>(value)) {
-    pure = isPurePreservedCalleeSavedSaveValue(
-               select->getTrueValue(), frame, stores, escapedPtrOffsets, units,
-               preserved, visiting, sawBase) &&
-           isPurePreservedCalleeSavedSaveValue(
-               select->getFalseValue(), frame, stores, escapedPtrOffsets,
-               units, preserved, visiting, sawBase);
+    pure = recurse(select->getTrueValue(), maxObservedBits) &&
+           recurse(select->getFalseValue(), maxObservedBits);
   } else if (auto *cast = llvm::dyn_cast<llvm::CastInst>(value)) {
     if (cast->getOpcode() == llvm::Instruction::ZExt ||
         cast->getOpcode() == llvm::Instruction::Trunc) {
-      pure = isPurePreservedCalleeSavedSaveValue(
-          cast->getOperand(0), frame, stores, escapedPtrOffsets, units,
-          preserved, visiting, sawBase);
+      unsigned nextObservedBits = maxObservedBits;
+      if (cast->getOpcode() == llvm::Instruction::Trunc) {
+        unsigned castWidth =
+            cast->getType()->isIntegerTy()
+                ? cast->getType()->getIntegerBitWidth()
+                : 0;
+        nextObservedBits = capObservedBits(maxObservedBits, castWidth);
+      } else {
+        llvm::Type *operandType = cast->getOperand(0)->getType();
+        unsigned operandWidth =
+            operandType != nullptr && operandType->isIntegerTy()
+                ? operandType->getIntegerBitWidth()
+                : 0;
+        nextObservedBits = capObservedBits(maxObservedBits, operandWidth);
+      }
+      pure = recurse(cast->getOperand(0), nextObservedBits);
     }
   } else if (auto *bin = llvm::dyn_cast<llvm::BinaryOperator>(value)) {
     switch (bin->getOpcode()) {
@@ -451,9 +510,7 @@ bool isPurePreservedCalleeSavedSaveValue(
           continue;
         }
         sawNonConstant = true;
-        if (!isPurePreservedCalleeSavedSaveValue(
-                operand, frame, stores, escapedPtrOffsets, units, preserved,
-                visiting, sawBase)) {
+        if (!recurse(operand, maxObservedBits)) {
           pure = false;
           break;
         }
@@ -462,34 +519,68 @@ bool isPurePreservedCalleeSavedSaveValue(
       break;
     }
     case llvm::Instruction::And: {
+      llvm::ConstantInt *maskConst = nullptr;
       llvm::Value *operand = nullptr;
       auto *lhs = llvm::dyn_cast<llvm::ConstantInt>(bin->getOperand(0));
       auto *rhs = llvm::dyn_cast<llvm::ConstantInt>(bin->getOperand(1));
       if (lhs != nullptr && rhs == nullptr) {
+        maskConst = lhs;
         operand = bin->getOperand(1);
       } else if (rhs != nullptr && lhs == nullptr) {
+        maskConst = rhs;
         operand = bin->getOperand(0);
       }
-      if (operand != nullptr) {
-        pure = isPurePreservedCalleeSavedSaveValue(
-            operand, frame, stores, escapedPtrOffsets, units, preserved,
-            visiting, sawBase);
+      if (maskConst != nullptr && operand != nullptr) {
+        unsigned activeBits = maskConst->getValue().getActiveBits();
+        if (activeBits == 0) {
+          pure = false;
+        } else {
+          unsigned nextObservedBits =
+              capObservedBits(maxObservedBits, activeBits);
+          pure = recurse(operand, nextObservedBits);
+        }
       }
       break;
     }
-    case llvm::Instruction::Shl:
-    case llvm::Instruction::LShr:
-      if (llvm::isa<llvm::Constant>(bin->getOperand(1))) {
-        pure = isPurePreservedCalleeSavedSaveValue(
-            bin->getOperand(0), frame, stores, escapedPtrOffsets, units,
-            preserved, visiting, sawBase);
+    case llvm::Instruction::Shl: {
+      auto *shiftConst =
+          llvm::dyn_cast<llvm::ConstantInt>(bin->getOperand(1));
+      if (shiftConst != nullptr) {
+        uint64_t shift = shiftConst->getValue().getLimitedValue();
+        unsigned nextObservedBits = maxObservedBits;
+        if (maxObservedBits != 0) {
+          if (maxObservedBits <= shift) {
+            pure = false;
+            break;
+          }
+          nextObservedBits = maxObservedBits - static_cast<unsigned>(shift);
+        }
+        pure = recurse(bin->getOperand(0), nextObservedBits);
       }
       break;
+    }
+    case llvm::Instruction::LShr: {
+      auto *shiftConst =
+          llvm::dyn_cast<llvm::ConstantInt>(bin->getOperand(1));
+      if (shiftConst != nullptr) {
+        uint64_t shift = shiftConst->getValue().getLimitedValue();
+        unsigned nextObservedBits = 0;
+        if (maxObservedBits != 0) {
+          uint64_t widened =
+              static_cast<uint64_t>(maxObservedBits) + shift;
+          nextObservedBits =
+              widened > std::numeric_limits<unsigned>::max()
+                  ? std::numeric_limits<unsigned>::max()
+                  : static_cast<unsigned>(widened);
+        }
+        pure = recurse(bin->getOperand(0), nextObservedBits);
+      }
+      break;
+    }
     default:
       break;
     }
   }
-  visiting.erase(value);
   return pure;
 }
 
@@ -773,11 +864,18 @@ uint64_t eraseDeadNativeFrameSaves(
             storeRangeContainsEscapedPointer(range, escapedPtrOffsets)) {
           continue;
         }
-        llvm::SmallPtrSet<llvm::Value *, 8> visiting;
+        llvm::DenseMap<const llvm::Value *, unsigned> visiting;
+        unsigned visitedSteps = 0;
+        unsigned maxObservedBits =
+            storedValue != nullptr && storedValue->getType() != nullptr &&
+                    storedValue->getType()->isIntegerTy()
+                ? storedValue->getType()->getIntegerBitWidth()
+                : 0;
         bool sawBase = false;
         if (!isPurePreservedCalleeSavedSaveValue(
                 storedValue, frame, storesByBlock, escapedPtrOffsets, units,
-                *preserved, visiting, sawBase) ||
+                *preserved, maxObservedBits, /*depth=*/0, visitedSteps,
+                visiting, sawBase) ||
             !sawBase) {
           continue;
         }

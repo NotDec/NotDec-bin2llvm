@@ -6207,6 +6207,276 @@ bool testCyclicCalleeSavedSaveClosureDemand() {
              "demand-cyclic-mixed-register", "cyclic_mixed_register");
 }
 
+// 负例：入口低 64 位经 shl 64 放进高 64 位后进入循环 PHI，循环体上的
+// lshr 64 再把它移回低 64 位并 trunc 存逃逸帧槽。回边在当前观察宽度
+// (192) 宽于入栈假设 (128) 时必须拒绝闭合，不得把保存误证为 preserved
+// callee-saved；z8 仍需保留入口需求。
+bool testAArch64D8LoopLshrRejectsPreservedDemand() {
+  llvm::LLVMContext context;
+  llvm::Module module("demand-aarch64-d8-loop-lshr-reject", context);
+  module.setDataLayout("e-p:64:64");
+  attachAArch64SubRegDemandAbi(module, "__aarch64_d8_demand_test");
+  auto *i1 = llvm::Type::getInt1Ty(context);
+  auto *i64 = llvm::Type::getInt64Ty(context);
+  auto *zType = llvm::IntegerType::get(context, 256);
+  auto *i8 = llvm::Type::getInt8Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  llvm::GlobalVariable *z8 =
+      createRegisterGlobal(module, "z8", zType, 0x5100, 32);
+  (void)createRegisterGlobal(module, "sp", i64, 0, 8);
+  auto *loopCondition = new llvm::GlobalVariable(
+      module, i1, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "d8_loop_lshr_condition");
+  llvm::FunctionCallee keep = module.getOrInsertFunction(
+      "notdec.register.native_frame.keep",
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {ptrType},
+                              false));
+  llvm::Function *escapeSink = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {i64}, false),
+      llvm::GlobalValue::ExternalLinkage, "d8_loop_lshr_escape_sink", module);
+  llvm::Function *function = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false),
+      llvm::GlobalValue::InternalLinkage, "aarch64_d8_loop_lshr_reject",
+      module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::BasicBlock *loop =
+      llvm::BasicBlock::Create(context, "loop", function);
+  llvm::BasicBlock *exit =
+      llvm::BasicBlock::Create(context, "exit", function);
+  llvm::IRBuilder<> entryBuilder(entry);
+  llvm::Value *entryZ8 = notdec::bin2llvm::createNativeRegisterBoundary(
+      entryBuilder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, z8,
+      zType, 256, 0, nullptr, "z8.entry");
+  llvm::Value *low64 =
+      entryBuilder.CreateTrunc(entryZ8, i64, "z8.entry.low64");
+  llvm::Value *wideLow =
+      entryBuilder.CreateZExt(low64, zType, "z8.entry.low64.wide");
+  llvm::Value *shiftedEntry = entryBuilder.CreateShl(
+      wideLow, llvm::ConstantInt::get(zType, 64), "z8.entry.low64.shl");
+  llvm::AllocaInst *frame =
+      entryBuilder.CreateAlloca(llvm::ArrayType::get(i8, 64), nullptr,
+                                "notdec_stack.native");
+  entryBuilder.CreateCall(keep, {frame});
+  llvm::Value *slot = entryBuilder.CreateInBoundsGEP(
+      i8, frame, llvm::ConstantInt::get(i64, 16), "saved.d8.slot");
+  llvm::Value *base =
+      entryBuilder.CreatePtrToInt(frame, i64, "frame.base");
+  entryBuilder.CreateCall(escapeSink, {base});
+  entryBuilder.CreateBr(loop);
+
+  llvm::IRBuilder<> loopBuilder(loop);
+  llvm::PHINode *phi =
+      loopBuilder.CreatePHI(zType, 2, "z8.loop.phi");
+  llvm::Value *shifted = loopBuilder.CreateLShr(
+      phi, llvm::ConstantInt::get(zType, 64), "z8.loop.phi.shr");
+  llvm::Value *stored =
+      loopBuilder.CreateTrunc(shifted, i64, "z8.loop.shifted.low");
+  loopBuilder.CreateStore(stored, slot);
+  phi->addIncoming(shiftedEntry, entry);
+  phi->addIncoming(shifted, loop);
+  llvm::Value *take =
+      loopBuilder.CreateLoad(i1, loopCondition, "loop.take");
+  loopBuilder.CreateCondBr(take, exit, loop);
+  llvm::IRBuilder<> exitBuilder(exit);
+  exitBuilder.CreateRetVoid();
+
+  llvm::APInt full = llvm::APInt::getAllOnes(256);
+  llvm::APInt zero(256, 0);
+  llvm::APInt high192 = llvm::APInt::getHighBitsSet(256, 192);
+  overrideRegisterSummaryMasks(*function, "z8", zero, full, high192);
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+  const auto *facts =
+      functionFacts(summary, "aarch64_d8_loop_lshr_reject");
+  const auto *z8Facts =
+      facts != nullptr ? registerFacts(*facts, "z8") : nullptr;
+  bool ok = expect(facts != nullptr,
+                   "d8 loop lshr function facts missing");
+  ok &= expect(z8Facts != nullptr, "d8 loop lshr z8 facts missing");
+  ok &= expect(z8Facts != nullptr && !z8Facts->EntryObserved.isZero(),
+               "cyclic lshr 64 d8 save was mistakenly accepted as preserved");
+  return ok &&
+         verifyOk(module, "module failed verifier after loop lshr test");
+}
+
+// 负例：and (entry @z8), 0 的常量掩码为 0，必须直接拒绝该环/叶证明，
+// 不能把 0 当作“无观察位上限”从而接受保存为 preserved callee-saved。
+// 用 or 与 entry 值合并只是为了让“保存被保留”体现在 z8 的入口观察位上。
+bool testAArch64D8ZeroAndRejectsPreservedDemand() {
+  llvm::LLVMContext context;
+  llvm::Module module("demand-aarch64-d8-zero-and-reject", context);
+  module.setDataLayout("e-p:64:64");
+  attachAArch64SubRegDemandAbi(module, "__aarch64_d8_demand_test");
+  auto *i64 = llvm::Type::getInt64Ty(context);
+  auto *zType = llvm::IntegerType::get(context, 256);
+  auto *i8 = llvm::Type::getInt8Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  llvm::GlobalVariable *z8 =
+      createRegisterGlobal(module, "z8", zType, 0x5100, 32);
+  (void)createRegisterGlobal(module, "sp", i64, 0, 8);
+  llvm::FunctionCallee keep = module.getOrInsertFunction(
+      "notdec.register.native_frame.keep",
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {ptrType},
+                              false));
+  llvm::Function *escapeSink = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {i64}, false),
+      llvm::GlobalValue::ExternalLinkage, "d8_zero_and_escape_sink", module);
+  llvm::Function *function = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false),
+      llvm::GlobalValue::InternalLinkage, "aarch64_d8_zero_and_reject",
+      module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Value *entryZ8 = notdec::bin2llvm::createNativeRegisterBoundary(
+      builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, z8, i64,
+      64, 0, nullptr, "z8.entry");
+  llvm::Value *zeroed = builder.CreateAnd(
+      entryZ8, llvm::ConstantInt::get(i64, 0), "z8.entry.zeroed");
+  llvm::Value *observed = builder.CreateOr(zeroed, entryZ8, "z8.entry.or");
+  llvm::AllocaInst *frame =
+      builder.CreateAlloca(llvm::ArrayType::get(i8, 64), nullptr,
+                           "notdec_stack.native");
+  builder.CreateCall(keep, {frame});
+  llvm::Value *slot = builder.CreateInBoundsGEP(
+      i8, frame, llvm::ConstantInt::get(i64, 16), "saved.d8.slot");
+  builder.CreateStore(observed, slot);
+  llvm::Value *base = builder.CreatePtrToInt(frame, i64, "frame.base");
+  builder.CreateCall(escapeSink, {base});
+  builder.CreateRetVoid();
+
+  llvm::APInt full = llvm::APInt::getAllOnes(256);
+  llvm::APInt zero(256, 0);
+  llvm::APInt high192 = llvm::APInt::getHighBitsSet(256, 192);
+  overrideRegisterSummaryMasks(*function, "z8", zero, full, high192);
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+  const auto *facts =
+      functionFacts(summary, "aarch64_d8_zero_and_reject");
+  const auto *z8Facts =
+      facts != nullptr ? registerFacts(*facts, "z8") : nullptr;
+  bool ok = expect(facts != nullptr,
+                   "d8 zero-and function facts missing");
+  ok &= expect(z8Facts != nullptr, "d8 zero-and z8 facts missing");
+  ok &= expect(z8Facts != nullptr && !z8Facts->EntryObserved.isZero(),
+               "and-zero d8 save was mistakenly accepted as preserved");
+  return ok &&
+         verifyOk(module, "module failed verifier after zero-and test");
+}
+
+void attachWin64ShadowDemandAbi(llvm::Module &module,
+                                const char *prototypeName) {
+  notdec::bin2llvm::NativeAbiSpec abi;
+  abi.PrototypeName = prototypeName;
+  abi.StackPointerRegister = "RSP";
+  abi.StackPointerSpace = "register";
+  abi.StackShift = 8;
+  for (const char *name : {"RCX", "RDX", "R8", "R9"}) {
+    notdec::bin2llvm::NativeAbiParamEntry input;
+    input.MinSize = 1;
+    input.MaxSize = 8;
+    input.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+    input.Storage.Name = name;
+    abi.Inputs.push_back(input);
+  }
+  notdec::bin2llvm::NativeAbiParamEntry output;
+  output.MinSize = 1;
+  output.MaxSize = 8;
+  output.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+  output.Storage.Name = "RAX";
+  abi.Outputs.push_back(output);
+  for (const char *name : {"RBX"}) {
+    notdec::bin2llvm::NativeAbiEffect unaffected;
+    unaffected.Kind = notdec::bin2llvm::NativeAbiEffectKind::Unaffected;
+    unaffected.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+    unaffected.Storage.Name = name;
+    abi.Effects.push_back(unaffected);
+  }
+  notdec::bin2llvm::attachNativeAbiMetadata(module, abi);
+}
+
+// 正例：函数同时有 notdec_stack.native 与影子桶 notdec_stack.shadow.8。
+// Win64 的 entry_sp+8 槽位恰好是 shadow.8 的 alloca offset 0；调用点栈实参
+// 应通过 entrySlotToNativeFrameKey 映射到 shadow.8，而不是落到 native 的
+// 越界偏移 (frameSize + 8) 后误判为 Unknown。
+bool testWin64ShadowEntrySlotMapsToShadowAlloca() {
+  llvm::LLVMContext context;
+  llvm::Module module("demand-win64-shadow-entry-slot", context);
+  module.setDataLayout("e-p:64:64");
+  attachWin64ShadowDemandAbi(module, "__win64_shadow_demand_test");
+  auto *i64 = llvm::Type::getInt64Ty(context);
+  auto *i8 = llvm::Type::getInt8Ty(context);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  (void)rsp;
+  llvm::GlobalVariable *rbx = createRegisterGlobal(module, "RBX");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *external = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage,
+      "win64_shadow_unknown_target", module);
+  llvm::Function *function = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "win64_shadow_entry_slot_caller", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  (void)builder.CreateAlloca(
+      llvm::ArrayType::get(i8, 32), nullptr, "notdec_stack.native");
+  llvm::AllocaInst *shadow8 = builder.CreateAlloca(
+      llvm::ArrayType::get(i8, 8), nullptr, "notdec_stack.shadow.8");
+  llvm::LoadInst *entryRbx = builder.CreateLoad(i64, rbx, "rbx.entry");
+  entryRbx->setMetadata("notdec.register.access",
+                        registerAccessMetadata(context, "RBX"));
+  llvm::Value *slot = builder.CreateInBoundsGEP(
+      i8, shadow8, llvm::ConstantInt::get(i64, 0), "shadow8.slot");
+  builder.CreateStore(entryRbx, slot);
+  llvm::CallInst *call = builder.CreateCall(voidType, external);
+  call->setTailCallKind(llvm::CallInst::TCK_Tail);
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeRegisterSummaryOptions options;
+  options.AttachMetadata = false;
+  options.UnknownExternalInputPolicy =
+      notdec::bin2llvm::NativeRegisterUnknownExternalInputPolicy::NoInputs;
+  options.CollectExternalCallsiteEvidence = true;
+  notdec::bin2llvm::NativeRegisterCallInputSlot stackSlot;
+  stackSlot.Kind = notdec::bin2llvm::NativeRegisterCallInputSlotKind::Stack;
+  stackSlot.StackSpace = "stack";
+  stackSlot.StackOffset = 8;
+  stackSlot.StackSize = 8;
+  stackSlot.StackAlign = 8;
+  stackSlot.SizeBits = 64;
+  options.ExternalEvidenceSlots = {stackSlot};
+  notdec::bin2llvm::NativeRegisterSummary summary =
+      notdec::bin2llvm::runNativeRegisterSummary(module, options);
+  const notdec::bin2llvm::NativeRegisterExternalCallsite *callsite = nullptr;
+  for (const auto &candidate : summary.ExternalCallsites) {
+    if (candidate.CalleeName == "win64_shadow_unknown_target") {
+      callsite = &candidate;
+      break;
+    }
+  }
+  bool ok = expect(callsite != nullptr,
+                   "Win64 shadow callsite evidence missing");
+  ok &= expect(callsite != nullptr && callsite->Slots.size() == 1,
+               "Win64 shadow callsite slot evidence missing");
+  ok &= expect(
+      callsite != nullptr && callsite->Slots.size() == 1 &&
+          callsite->Slots[0].Origin ==
+              notdec::bin2llvm::NativeRegisterCallsiteValueOrigin::
+                  ForwardedEntry,
+      "Win64 entry_sp+8 slot did not map to notdec_stack.shadow.8");
+  return ok &&
+         verifyOk(module, "module failed verifier after Win64 shadow test");
+}
+
 } // namespace
 
 int main() {
@@ -6295,5 +6565,8 @@ int main() {
   ok &= testAArch64D8BitAssembledSaveDemandMasks();
   ok &= testWin64Xmm6SubRegDemandMasks();
   ok &= testCyclicCalleeSavedSaveClosureDemand();
+  ok &= testAArch64D8LoopLshrRejectsPreservedDemand();
+  ok &= testAArch64D8ZeroAndRejectsPreservedDemand();
+  ok &= testWin64ShadowEntrySlotMapsToShadowAlloca();
   return ok ? 0 : 1;
 }

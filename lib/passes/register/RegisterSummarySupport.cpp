@@ -128,14 +128,18 @@ entrySlotToNativeFrameKey(llvm::Function &function,
   std::optional<std::pair<llvm::AllocaInst *, int64_t>> frame =
       nativeFrameOrigin(function);
   if (frame && frame->second <= 0) {
+    if (entryKey.Offset >= frame->second && entryKey.Offset < 0) {
+      int64_t allocaOffset = entryKey.Offset - frame->second;
+      if (allocaOffset < 0) {
+        return std::nullopt;
+      }
+      return StackSlotKey{frame->first, allocaOffset};
+    }
     if (entryKey.Offset < frame->second) {
       return std::nullopt;
     }
-    int64_t allocaOffset = entryKey.Offset - frame->second;
-    if (allocaOffset < 0) {
-      return std::nullopt;
-    }
-    return StackSlotKey{frame->first, allocaOffset};
+    // Non-negative entry offsets are above the native frame and may belong to
+    // one of the localized shadow buckets; fall through to the scan below.
   }
   // Functions can have multiple independent 8-byte shadow buckets.  Map an
   // entry-stack offset into whichever bucket (or the whole fallback) covers it.
@@ -157,7 +161,8 @@ entrySlotToNativeFrameKey(llvm::Function &function,
           continue;
         }
         base = 8;
-      } else {
+      } else if (alloca->getName().starts_with(
+                     "notdec_stack.shadow.")) {
         llvm::StringRef suffix = alloca->getName().drop_front(
             llvm::StringRef("notdec_stack.shadow.").size());
         if (size != 8 || suffix.getAsInteger(10, base)) {

@@ -1184,21 +1184,34 @@ private:
   // 出现时被误判成环。
   bool provenPreservedCalleeSavedGlobalImpl(
       llvm::Value *value, llvm::Function &function, llvm::AllocaInst *frame,
-      unsigned depth, std::set<const llvm::Value *> &visiting,
-      bool allowLowByteUsed, llvm::GlobalVariable *&resolvedGlobal,
-      unsigned maxObservedBits) {
+      unsigned depth,
+      llvm::DenseMap<const llvm::Value *, unsigned> &visiting,
+      unsigned &visitedSteps, bool allowLowByteUsed,
+      llvm::GlobalVariable *&resolvedGlobal, unsigned maxObservedBits) {
     if (value == nullptr || depth > 32) {
       return false;
     }
     if (llvm::isa<llvm::Constant>(value)) {
       return false;
     }
-    if (!visiting.insert(value).second) {
-      // 命中当前 DFS 栈回边：环上的值由其余非回边叶节点决定。
-      return true;
+    auto visitingIt = visiting.find(value);
+    if (visitingIt != visiting.end()) {
+      // 命中当前 DFS 栈回边：只有当前观察宽度不宽于入栈假设时才闭合，
+      // 否则该环会在更大观察宽度下重复展开，保守拒绝。
+      unsigned stackedBits = visitingIt->second;
+      if (stackedBits == 0 ||
+          (maxObservedBits != 0 && maxObservedBits <= stackedBits)) {
+        return true;
+      }
+      return false;
     }
+    if (visitedSteps >= 512) {
+      return false;
+    }
+    ++visitedSteps;
+    visiting[value] = maxObservedBits;
     struct EraseOnReturn {
-      std::set<const llvm::Value *> &Visited;
+      llvm::DenseMap<const llvm::Value *, unsigned> &Visited;
       const llvm::Value *Key;
       ~EraseOnReturn() { Visited.erase(Key); }
     } eraseOnReturn{visiting, value};
@@ -1215,8 +1228,8 @@ private:
     auto sameGlobal = [&](llvm::Value *incoming,
                           unsigned observedBits) -> bool {
       return provenPreservedCalleeSavedGlobalImpl(
-          incoming, function, frame, depth + 1, visiting, allowLowByteUsed,
-          resolvedGlobal, observedBits);
+          incoming, function, frame, depth + 1, visiting, visitedSteps,
+          allowLowByteUsed, resolvedGlobal, observedBits);
     };
 
     if (auto *phi = llvm::dyn_cast<llvm::PHINode>(value)) {
@@ -1289,6 +1302,9 @@ private:
           return false;
         }
         unsigned activeBits = maskConst->getValue().getActiveBits();
+        if (activeBits == 0) {
+          return false;
+        }
         unsigned nextObservedBits =
             capObservedBits(maxObservedBits, activeBits);
         return sameGlobal(operand, nextObservedBits);
@@ -1432,8 +1448,9 @@ private:
   // 纯环无基例或混入多个不同寄存器时返回 nullptr。
   llvm::GlobalVariable *provenPreservedCalleeSavedGlobal(
       llvm::Value *value, llvm::Function &function, llvm::AllocaInst *frame,
-      unsigned depth, std::set<const llvm::Value *> &visiting,
-      bool allowLowByteUsed = false) {
+      unsigned depth,
+      llvm::DenseMap<const llvm::Value *, unsigned> &visiting,
+      unsigned &visitedSteps, bool allowLowByteUsed = false) {
     unsigned maxObservedBits =
         value != nullptr && value->getType() != nullptr &&
                 value->getType()->isIntegerTy()
@@ -1441,8 +1458,8 @@ private:
             : 0;
     llvm::GlobalVariable *resolved = nullptr;
     if (!provenPreservedCalleeSavedGlobalImpl(
-            value, function, frame, depth, visiting, allowLowByteUsed,
-            resolved, maxObservedBits) ||
+            value, function, frame, depth, visiting, visitedSteps,
+            allowLowByteUsed, resolved, maxObservedBits) ||
         resolved == nullptr) {
       return nullptr;
     }
@@ -1546,10 +1563,12 @@ private:
                                   entrySize)) {
         return false;
       }
-      std::set<const llvm::Value *> entryVisiting;
+      llvm::DenseMap<const llvm::Value *, unsigned> entryVisiting;
+      unsigned entryVisitedSteps = 0;
       return provenPreservedCalleeSavedGlobal(
                  store.getValueOperand(), *function, /*frame=*/nullptr,
-                 /*depth=*/0, entryVisiting, /*allowLowByteUsed=*/false) !=
+                 /*depth=*/0, entryVisiting, entryVisitedSteps,
+                 /*allowLowByteUsed=*/false) !=
              nullptr;
     }
     auto *base = llvm::cast<llvm::AllocaInst>(address->Base);
@@ -1561,9 +1580,11 @@ private:
                                    &store)) {
       return false;
     }
-    std::set<const llvm::Value *> visiting;
+    llvm::DenseMap<const llvm::Value *, unsigned> visiting;
+    unsigned visitedSteps = 0;
     if (provenPreservedCalleeSavedGlobal(store.getValueOperand(), *function,
                                          base, /*depth=*/0, visiting,
+                                         visitedSteps,
                                          /*allowLowByteUsed=*/false) !=
         nullptr) {
       return true;
@@ -1573,8 +1594,11 @@ private:
     if (frameSlotHasOverlappingLoad(*function, base, address->Offset, size)) {
       return false;
     }
+    visiting.clear();
+    visitedSteps = 0;
     return provenPreservedCalleeSavedGlobal(store.getValueOperand(), *function,
                                              base, /*depth=*/0, visiting,
+                                             visitedSteps,
                                              /*allowLowByteUsed=*/true) !=
            nullptr;
   }

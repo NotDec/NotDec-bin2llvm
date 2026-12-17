@@ -9104,6 +9104,279 @@ bool testAArch64D8BitAssembledEscapedFrameSave() {
          runAArch64D8AndMaskedFrameResaveInterfaceCase();
 }
 
+enum class AArch64D8LoadInterfaceCase {
+  DeadTruncLow,
+  KeptTruncHighSlice,
+  KeptLoopPhiLshr,
+};
+
+// 接口重写对直接 load @z8 的宽度感知死保存判据：
+// - DeadTruncLow 正例：trunc i256(load i256 @z8) to i64 只观察 d8 低 64 位，
+//   在 d8 低 64 位 preserved 时死保存必须被清除且无 @z8 读残留。
+// - KeptTruncHighSlice 负例：trunc i256(lshr 64 (load i256 @z8)) to i64
+//   实际观察 z8[127:64]，仅低 64 位 preserved 时必须保留帧保存。
+// - KeptLoopPhiLshr 负例：循环 PHI 上 lshr 64 再 trunc i64 存帧槽；
+//   回边宽度从 128 增长到 192，必须按回边宽度校验拒绝而不是误删。
+bool runAArch64D8LoadInterfaceCase(AArch64D8LoadInterfaceCase mode,
+                                   const char *moduleName,
+                                   const char *functionName) {
+  llvm::LLVMContext context;
+  llvm::Module module(moduleName, context);
+  module.setDataLayout("e-p:64:64");
+  attachAArch64CalleeSavedTestAbi(module, "__aarch64_d8_interface_test");
+  auto *i1 = llvm::Type::getInt1Ty(context);
+  auto *i64 = llvm::Type::getInt64Ty(context);
+  auto *zType = llvm::IntegerType::get(context, 256);
+  auto *i8 = llvm::Type::getInt8Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  llvm::GlobalVariable *z8 =
+      createRegisterGlobal(module, "z8", zType, 0x5100, 32);
+  (void)createRegisterGlobal(module, "sp", i64, 0, 8);
+  auto *branchCondition = new llvm::GlobalVariable(
+      module, i1, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "d8_interface_branch_condition");
+  auto *loopCondition = new llvm::GlobalVariable(
+      module, i1, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "d8_interface_loop_condition");
+  llvm::FunctionCallee keep = module.getOrInsertFunction(
+      "notdec.register.native_frame.keep",
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {ptrType},
+                              false));
+  llvm::Function *escapeSink = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {i64}, false),
+      llvm::GlobalValue::ExternalLinkage, "d8_interface_escape_sink", module);
+  llvm::Function *function = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false),
+      llvm::GlobalValue::InternalLinkage, functionName, module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  llvm::AllocaInst *frame =
+      builder.CreateAlloca(llvm::ArrayType::get(i8, 64), nullptr,
+                           "notdec_stack.native");
+  builder.CreateCall(keep, {frame});
+  llvm::Value *slot = builder.CreateInBoundsGEP(
+      i8, frame, llvm::ConstantInt::get(i64, 16), "saved.d8.slot");
+  llvm::Value *base = builder.CreatePtrToInt(frame, i64, "frame.base");
+  if (mode == AArch64D8LoadInterfaceCase::DeadTruncLow) {
+    llvm::Value *entryZ8 =
+        builder.CreateLoad(zType, z8, "z8.entry.load");
+    llvm::Value *stored =
+        builder.CreateTrunc(entryZ8, i64, "z8.entry.low");
+    builder.CreateStore(stored, slot);
+    builder.CreateCall(escapeSink, {base});
+    builder.CreateRetVoid();
+  } else if (mode == AArch64D8LoadInterfaceCase::KeptTruncHighSlice) {
+    llvm::BasicBlock *left =
+        llvm::BasicBlock::Create(context, "left", function);
+    llvm::BasicBlock *right =
+        llvm::BasicBlock::Create(context, "right", function);
+    llvm::BasicBlock *merge =
+        llvm::BasicBlock::Create(context, "merge", function);
+    llvm::Value *entryZ8 =
+        builder.CreateLoad(zType, z8, "z8.entry.load");
+    llvm::Value *lowVal =
+        builder.CreateTrunc(entryZ8, i64, "z8.entry.low");
+    llvm::Value *shifted = builder.CreateLShr(
+        entryZ8, llvm::ConstantInt::get(zType, 64), "z8.entry.high.shr");
+    llvm::Value *highVal =
+        builder.CreateTrunc(shifted, i64, "z8.entry.high");
+    llvm::Value *take =
+        builder.CreateLoad(i1, branchCondition, "branch.take");
+    builder.CreateCondBr(take, left, right);
+
+    llvm::IRBuilder<> leftBuilder(left);
+    leftBuilder.CreateStore(highVal, slot);
+    leftBuilder.CreateBr(merge);
+
+    llvm::IRBuilder<> rightBuilder(right);
+    rightBuilder.CreateStore(lowVal, slot);
+    rightBuilder.CreateBr(merge);
+
+    llvm::IRBuilder<> mergeBuilder(merge);
+    llvm::Value *reloaded =
+        mergeBuilder.CreateLoad(i64, slot, "d8.reloaded");
+    llvm::Value *outerSlot = mergeBuilder.CreateInBoundsGEP(
+        i8, frame, llvm::ConstantInt::get(i64, 24),
+        "saved.d8.outer.slot");
+    mergeBuilder.CreateStore(reloaded, outerSlot);
+    mergeBuilder.CreateCall(escapeSink, {base});
+    mergeBuilder.CreateRetVoid();
+  } else {
+    llvm::BasicBlock *loop =
+        llvm::BasicBlock::Create(context, "loop", function);
+    llvm::BasicBlock *right =
+        llvm::BasicBlock::Create(context, "right", function);
+    llvm::BasicBlock *merge =
+        llvm::BasicBlock::Create(context, "merge", function);
+    llvm::Value *entryZ8 =
+        builder.CreateLoad(zType, z8, "z8.entry.load");
+    llvm::Value *low64 =
+        builder.CreateTrunc(entryZ8, i64, "z8.entry.low");
+    llvm::Value *wideLow =
+        builder.CreateZExt(low64, zType, "z8.entry.low.wide");
+    llvm::Value *branchTake =
+        builder.CreateLoad(i1, branchCondition, "branch.take");
+    builder.CreateCondBr(branchTake, loop, right);
+
+    llvm::IRBuilder<> rightBuilder(right);
+    rightBuilder.CreateStore(low64, slot);
+    rightBuilder.CreateBr(merge);
+
+    llvm::IRBuilder<> loopBuilder(loop);
+    llvm::PHINode *phi =
+        loopBuilder.CreatePHI(zType, 2, "z8.loop.phi");
+    llvm::Value *shifted = loopBuilder.CreateLShr(
+        phi, llvm::ConstantInt::get(zType, 64), "z8.loop.phi.shr");
+    llvm::Value *stored =
+        loopBuilder.CreateTrunc(shifted, i64, "z8.loop.shifted.low");
+    loopBuilder.CreateStore(stored, slot);
+    phi->addIncoming(wideLow, entry);
+    phi->addIncoming(shifted, loop);
+    llvm::Value *take =
+        loopBuilder.CreateLoad(i1, loopCondition, "loop.take");
+    loopBuilder.CreateCondBr(take, merge, loop);
+
+    llvm::IRBuilder<> mergeBuilder(merge);
+    llvm::Value *reloaded =
+        mergeBuilder.CreateLoad(i64, slot, "d8.reloaded");
+    llvm::Value *outerSlot = mergeBuilder.CreateInBoundsGEP(
+        i8, frame, llvm::ConstantInt::get(i64, 24),
+        "saved.d8.outer.slot");
+    mergeBuilder.CreateStore(reloaded, outerSlot);
+    mergeBuilder.CreateCall(escapeSink, {base});
+    mergeBuilder.CreateRetVoid();
+  }
+
+  llvm::APInt full = llvm::APInt::getAllOnes(256);
+  llvm::APInt zero(256, 0);
+  llvm::APInt high192 = llvm::APInt::getHighBitsSet(256, 192);
+  overrideInterfaceSummaryMasks(*function, "z8", zero, full, high192);
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  function = module.getFunction(functionName);
+  bool ok = expect(function != nullptr,
+                   "AArch64 d8 load interface function is missing");
+  ok &= expect(summary.RemainingBoundaryNodes == 0,
+               "AArch64 d8 load interface left boundary nodes");
+  if (function == nullptr) {
+    return false;
+  }
+  if (mode == AArch64D8LoadInterfaceCase::DeadTruncLow) {
+    ok &= expect(findStoreAtFrameOffset(*function, 16) == nullptr,
+                 "trunc low d8 dead save was not erased");
+    ok &= expect(!hasRegisterReadInstructionNamed(*function, "z8"),
+                 "trunc low d8 dead save kept a z8 register read");
+  } else {
+    ok &= expect(findStoreAtFrameOffset(*function, 24) != nullptr,
+                 "high-slice or cyclic lshr d8 save was mistakenly erased");
+    ok &= expect(hasRegisterReadInstructionNamed(*function, "z8"),
+                 "high-slice or cyclic lshr d8 save lost its z8 read");
+  }
+  return ok &&
+         verifyOk(module,
+                  "module failed verifier after AArch64 d8 load test");
+}
+
+// 正例：and(partial_read @z8, 0, 128), 0xffffffffffffffff 只观察低 64 位，
+// 在 d8 低 64 位 preserved 时应清除逃逸帧上的死保存且无 @z8 读残留。
+bool runAArch64D8PartialReadAndMaskInterfaceCase() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-aarch64-d8-partial-read-mask", context);
+  module.setDataLayout("e-p:64:64");
+  attachAArch64CalleeSavedTestAbi(module, "__aarch64_d8_interface_test");
+  auto *i64 = llvm::Type::getInt64Ty(context);
+  auto *i128 = llvm::Type::getInt128Ty(context);
+  auto *zType = llvm::IntegerType::get(context, 256);
+  auto *i8 = llvm::Type::getInt8Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  llvm::GlobalVariable *z8 =
+      createRegisterGlobal(module, "z8", zType, 0x5100, 32);
+  (void)createRegisterGlobal(module, "sp", i64, 0, 8);
+  llvm::FunctionCallee keep = module.getOrInsertFunction(
+      "notdec.register.native_frame.keep",
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {ptrType},
+                              false));
+  llvm::Function *escapeSink = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {i64}, false),
+      llvm::GlobalValue::ExternalLinkage, "d8_partial_mask_escape_sink",
+      module);
+  llvm::Function *function = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false),
+      llvm::GlobalValue::InternalLinkage,
+      "aarch64_d8_partial_read_mask_save", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Function *partialRead =
+      notdec::bin2llvm::getOrInsertNativeRegisterPartialRead(
+          module, ptrType, i128, 256, 128);
+  llvm::Value *raw = builder.CreateCall(
+      partialRead, {z8, llvm::ConstantInt::get(i64, 0)}, "z8.partial128");
+  llvm::APInt low64Mask(128, 0xffffffffffffffffULL);
+  llvm::Value *masked = builder.CreateAnd(
+      raw, llvm::ConstantInt::get(i128, low64Mask), "z8.masked64");
+  llvm::AllocaInst *frame =
+      builder.CreateAlloca(llvm::ArrayType::get(i8, 64), nullptr,
+                           "notdec_stack.native");
+  builder.CreateCall(keep, {frame});
+  llvm::Value *slot = builder.CreateInBoundsGEP(
+      i8, frame, llvm::ConstantInt::get(i64, 16), "saved.d8.slot");
+  builder.CreateStore(masked, slot);
+  llvm::Value *base = builder.CreatePtrToInt(frame, i64, "frame.base");
+  builder.CreateCall(escapeSink, {base});
+  builder.CreateRetVoid();
+
+  llvm::APInt full = llvm::APInt::getAllOnes(256);
+  llvm::APInt zero(256, 0);
+  llvm::APInt high192 = llvm::APInt::getHighBitsSet(256, 192);
+  overrideInterfaceSummaryMasks(*function, "z8", zero, full, high192);
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  function = module.getFunction("aarch64_d8_partial_read_mask_save");
+  bool ok = expect(function != nullptr,
+                   "AArch64 d8 partial-read mask function is missing");
+  ok &= expect(summary.RemainingBoundaryNodes == 0,
+               "AArch64 d8 partial-read mask left boundary nodes");
+  if (function == nullptr) {
+    return false;
+  }
+  ok &= expect(findStoreAtFrameOffset(*function, 16) == nullptr,
+               "and-masked partial_read d8 dead save was not erased");
+  ok &= expect(!hasRegisterReadInstructionNamed(*function, "z8"),
+               "and-masked partial_read d8 dead save kept a z8 register read");
+  return ok &&
+         verifyOk(module,
+                  "module failed verifier after d8 partial-read mask test");
+}
+
+bool testAArch64D8TruncLoadAndPartialReadMaskDeadSaves() {
+  return runAArch64D8LoadInterfaceCase(
+             AArch64D8LoadInterfaceCase::DeadTruncLow,
+             "interface-aarch64-d8-trunc-low",
+             "aarch64_d8_trunc_low_dead") &&
+         runAArch64D8PartialReadAndMaskInterfaceCase();
+}
+
+bool testAArch64D8HighSliceAndLoopLshrSavesKept() {
+  return runAArch64D8LoadInterfaceCase(
+             AArch64D8LoadInterfaceCase::KeptTruncHighSlice,
+             "interface-aarch64-d8-high-slice",
+             "aarch64_d8_high_slice_kept") &&
+         runAArch64D8LoadInterfaceCase(
+             AArch64D8LoadInterfaceCase::KeptLoopPhiLshr,
+             "interface-aarch64-d8-loop-lshr",
+             "aarch64_d8_loop_lshr_kept");
+}
+
 } // namespace
 
 int main() {
@@ -9192,5 +9465,7 @@ int main() {
   ok &= testAArch64D8BitAssembledEscapedFrameSave();
   ok &= testWin64Xmm6EscapedFrameCalleeSaved();
   ok &= testCyclicCalleeSavedSaveClosureInterface();
+  ok &= testAArch64D8TruncLoadAndPartialReadMaskDeadSaves();
+  ok &= testAArch64D8HighSliceAndLoopLshrSavesKept();
   return ok ? 0 : 1;
 }
