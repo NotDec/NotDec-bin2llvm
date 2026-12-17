@@ -21,6 +21,7 @@ add_library(notdec-bin2llvm-core STATIC
   intrinsics/NativeRegisterValueRange.cpp
   intrinsics/NativeX87Intrinsic.cpp
   passes/function-pointer/NativeFunctionPointerPromotion.cpp
+  passes/register/CalleeSavedSaveAnalysis.cpp
   passes/register/FunctionBuilderCore.cpp
   passes/register/FunctionBuilderRanges.cpp
   passes/register/FunctionBuilderSignature.cpp

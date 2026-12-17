@@ -1,5 +1,6 @@
 #include "notdec-bin2llvm/passes/register/NativeRegisterDemandAnalysis.h"
 
+#include "CalleeSavedSaveAnalysis.h"
 #include "RegisterEliminationInternal.h"
 
 #include "notdec-bin2llvm/intrinsics/NativeRegisterBoundary.h"
@@ -1176,294 +1177,102 @@ private:
     return false;
   }
 
-  // 多跳 / PHI / Select / 位拆分重组后的 preserved callee-saved 值溯源协同
-  // 归纳实现：resolvedGlobal 是整条子图共同解析出的唯一寄存器 GlobalVariable。
-  // 遇到 DFS 栈上的回边直接返回 true（不贡献基例），由其余非回边叶节点决定
-  // resolvedGlobal，因此纯环无基例会在顶层因 resolvedGlobal == nullptr 被拒绝。
-  // visiting 按当前递归路径共享，返回前 erase，避免 DAG 上同一个值在兄弟分支
-  // 出现时被误判成环。
-  bool provenPreservedCalleeSavedGlobalImpl(
+  // 返回该值最终唯一对应的、已证保留的寄存器 GlobalVariable；无法证明、
+  // 纯环无基例或混入多个不同寄存器时返回 nullptr。共享单调反向 Worklist
+  // 求解器消除了 Phase 2/3 两份递归 DFS 的语义漂移与菱形 DAG 指数复杂度。
+  llvm::GlobalVariable *provenPreservedCalleeSavedGlobal(
       llvm::Value *value, llvm::Function &function, llvm::AllocaInst *frame,
-      unsigned depth,
-      llvm::DenseMap<const llvm::Value *, unsigned> &visiting,
-      unsigned &visitedSteps, bool allowLowByteUsed,
-      llvm::GlobalVariable *&resolvedGlobal, unsigned maxObservedBits) {
-    if (value == nullptr || depth > 32) {
-      return false;
-    }
-    if (llvm::isa<llvm::Constant>(value)) {
-      return false;
-    }
-    auto visitingIt = visiting.find(value);
-    if (visitingIt != visiting.end()) {
-      // 命中当前 DFS 栈回边：只有当前观察宽度不宽于入栈假设时才闭合，
-      // 否则该环会在更大观察宽度下重复展开，保守拒绝。
-      unsigned stackedBits = visitingIt->second;
-      if (stackedBits == 0 ||
-          (maxObservedBits != 0 && maxObservedBits <= stackedBits)) {
-        return true;
+      bool allowLowByteUsed = false) {
+    auto matchLeaf = [&](llvm::Value *candidate,
+                         unsigned maxObservedBits) -> CalleeSavedLeafMatch {
+      auto *call = llvm::dyn_cast<llvm::CallInst>(candidate);
+      if (call == nullptr) {
+        return {};
       }
-      return false;
-    }
-    if (visitedSteps >= 512) {
-      return false;
-    }
-    ++visitedSteps;
-    visiting[value] = maxObservedBits;
-    struct EraseOnReturn {
-      llvm::DenseMap<const llvm::Value *, unsigned> &Visited;
-      const llvm::Value *Key;
-      ~EraseOnReturn() { Visited.erase(Key); }
-    } eraseOnReturn{visiting, value};
-
-    auto capObservedBits = [](unsigned current, unsigned limit) -> unsigned {
-      if (limit == 0) {
-        return current;
+      std::optional<NativeRegisterBoundaryInfo> boundary =
+          parseNativeRegisterBoundary(*call);
+      if (!boundary ||
+          boundary->Kind != NativeRegisterBoundaryKind::Entry) {
+        return {};
       }
-      if (current == 0) {
-        return limit;
+      if (boundary->Global == nullptr || boundary->BitOffset != 0 ||
+          boundary->BitWidth == 0) {
+        return {CalleeSavedLeafMatchKind::InvalidLeaf, nullptr};
       }
-      return std::min(current, limit);
+      auto widthIt = Widths.find(boundary->Global);
+      if (widthIt == Widths.end() || widthIt->second == 0 ||
+          boundary->BitWidth > widthIt->second) {
+        return {CalleeSavedLeafMatchKind::InvalidLeaf, nullptr};
+      }
+      auto unitIt = Units.find(boundary->Global);
+      if (unitIt == Units.end() ||
+          Abi.Unaffected.count(unitIt->second.Name) == 0) {
+        return {CalleeSavedLeafMatchKind::InvalidLeaf, nullptr};
+      }
+      unsigned width = widthIt->second;
+      unsigned effectiveBits = boundary->BitWidth;
+      if (maxObservedBits > 0 && maxObservedBits < effectiveBits) {
+        effectiveBits = maxObservedBits;
+      }
+      llvm::APInt effectiveMask =
+          llvm::APInt::getLowBitsSet(width, effectiveBits);
+      llvm::APInt unaffectedMask = llvm::APInt::getAllOnes(width);
+      auto unaffectedIt = Abi.UnaffectedMasks.find(unitIt->second.Name);
+      if (unaffectedIt != Abi.UnaffectedMasks.end() &&
+          unaffectedIt->second.getBitWidth() != 0) {
+        unaffectedMask = normalize(unaffectedIt->second, width);
+      }
+      if ((unaffectedMask & effectiveMask) != effectiveMask) {
+        return {CalleeSavedLeafMatchKind::InvalidLeaf, nullptr};
+      }
+      const SummaryRegisterFact *fact = factFor(&function, boundary->Global);
+      if (fact == nullptr) {
+        return {CalleeSavedLeafMatchKind::InvalidLeaf, nullptr};
+      }
+      llvm::APInt rawUse = normalize(
+          fact->RawMayUseEntryMask.getBitWidth() != 0
+              ? fact->RawMayUseEntryMask
+              : fact->MayUseEntryMask,
+          width);
+      llvm::APInt lowByte =
+          llvm::APInt::getLowBitsSet(width, std::min(width, 8u));
+      bool lowByteUsed =
+          Options.Sound ? !rawUse.isZero() : !(rawUse & lowByte).isZero();
+      // allowLowByteUsed 只由 isProvenCalleeSavedFrameStore 在已确认该帧槽
+      // 无重叠 load 时开启：低字节入口读存在于别处时，这条死序言保存仍不
+      // 是任何观察者的来源。
+      if ((lowByteUsed && !allowLowByteUsed) ||
+          !(normalize(fact->MayBeDefinedMask, width) & effectiveMask).isZero()) {
+        return {CalleeSavedLeafMatchKind::InvalidLeaf, nullptr};
+      }
+      return {CalleeSavedLeafMatchKind::ValidLeaf, boundary->Global};
     };
-    auto sameGlobal = [&](llvm::Value *incoming,
-                          unsigned observedBits) -> bool {
-      return provenPreservedCalleeSavedGlobalImpl(
-          incoming, function, frame, depth + 1, visiting, visitedSteps,
-          allowLowByteUsed, resolvedGlobal, observedBits);
-    };
-
-    if (auto *phi = llvm::dyn_cast<llvm::PHINode>(value)) {
-      for (llvm::Value *incoming : phi->incoming_values()) {
-        if (!sameGlobal(incoming, maxObservedBits)) {
-          return false;
-        }
-      }
-      return true;
-    }
-    if (auto *select = llvm::dyn_cast<llvm::SelectInst>(value)) {
-      if (!sameGlobal(select->getTrueValue(), maxObservedBits) ||
-          !sameGlobal(select->getFalseValue(), maxObservedBits)) {
-        return false;
-      }
-      return true;
-    }
-    if (auto *cast = llvm::dyn_cast<llvm::CastInst>(value)) {
-      if (!llvm::isa<llvm::ZExtInst>(cast) &&
-          !llvm::isa<llvm::TruncInst>(cast)) {
-        return false;
-      }
-      unsigned nextObservedBits = maxObservedBits;
-      if (llvm::isa<llvm::TruncInst>(cast)) {
-        unsigned castWidth =
-            cast->getType()->isIntegerTy()
-                ? cast->getType()->getIntegerBitWidth()
-                : 0;
-        nextObservedBits = capObservedBits(maxObservedBits, castWidth);
-      } else {
-        llvm::Type *operandType = cast->getOperand(0)->getType();
-        unsigned operandWidth =
-            operandType != nullptr && operandType->isIntegerTy()
-                ? operandType->getIntegerBitWidth()
-                : 0;
-        nextObservedBits = capObservedBits(maxObservedBits, operandWidth);
-      }
-      return sameGlobal(cast->getOperand(0), nextObservedBits);
-    }
-    if (auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(value)) {
-      switch (binary->getOpcode()) {
-      case llvm::Instruction::Or: {
-        bool sawNonConstant = false;
-        for (llvm::Value *operand : binary->operand_values()) {
-          if (llvm::isa<llvm::ConstantInt>(operand)) {
-            continue;
-          }
-          sawNonConstant = true;
-          if (!sameGlobal(operand, maxObservedBits)) {
-            return false;
-          }
-        }
-        return sawNonConstant;
-      }
-      case llvm::Instruction::And: {
-        llvm::ConstantInt *maskConst = nullptr;
-        llvm::Value *operand = nullptr;
-        auto *lhs =
-            llvm::dyn_cast<llvm::ConstantInt>(binary->getOperand(0));
-        auto *rhs =
-            llvm::dyn_cast<llvm::ConstantInt>(binary->getOperand(1));
-        if (lhs != nullptr && rhs == nullptr) {
-          maskConst = lhs;
-          operand = binary->getOperand(1);
-        } else if (rhs != nullptr && lhs == nullptr) {
-          maskConst = rhs;
-          operand = binary->getOperand(0);
-        }
-        if (maskConst == nullptr || operand == nullptr) {
-          return false;
-        }
-        unsigned activeBits = maskConst->getValue().getActiveBits();
-        if (activeBits == 0) {
-          return false;
-        }
-        unsigned nextObservedBits =
-            capObservedBits(maxObservedBits, activeBits);
-        return sameGlobal(operand, nextObservedBits);
-      }
-      case llvm::Instruction::Shl: {
-        auto *shiftConst =
-            llvm::dyn_cast<llvm::ConstantInt>(binary->getOperand(1));
-        if (shiftConst == nullptr) {
-          return false;
-        }
-        uint64_t shift = shiftConst->getValue().getLimitedValue();
-        unsigned nextObservedBits = maxObservedBits;
-        if (maxObservedBits != 0) {
-          if (maxObservedBits <= shift) {
-            return false;
-          }
-          nextObservedBits =
-              maxObservedBits - static_cast<unsigned>(shift);
-        }
-        return sameGlobal(binary->getOperand(0), nextObservedBits);
-      }
-      case llvm::Instruction::LShr: {
-        auto *shiftConst =
-            llvm::dyn_cast<llvm::ConstantInt>(binary->getOperand(1));
-        if (shiftConst == nullptr) {
-          return false;
-        }
-        uint64_t shift = shiftConst->getValue().getLimitedValue();
-        unsigned nextObservedBits = 0;
-        if (maxObservedBits != 0) {
-          uint64_t widened = static_cast<uint64_t>(maxObservedBits) + shift;
-          nextObservedBits =
-              widened > std::numeric_limits<unsigned>::max()
-                  ? std::numeric_limits<unsigned>::max()
-                  : static_cast<unsigned>(widened);
-        }
-        return sameGlobal(binary->getOperand(0), nextObservedBits);
-      }
-      default:
-        return false;
-      }
-    }
-    if (auto *load = llvm::dyn_cast<llvm::LoadInst>(value)) {
-      // frame==nullptr is the EntryStackPointer fallback below, whose slot
-      // Base is also nullptr. Never match those two by conflation: a load
-      // through an entry-stack slot is not a proven same-frame reload here.
+    auto collectFrameReachingStoresForValue =
+        [&](llvm::LoadInst &load,
+            llvm::SmallVectorImpl<llvm::StoreInst *> &out) -> bool {
+      // frame==nullptr 是 EntryStackPointer fallback，其槽 Base 也是
+      // nullptr；不要混同，经入口栈槽的 load 不是已证同帧重读。
       if (frame == nullptr) {
         return false;
       }
       std::optional<NativeStackAddress> address =
-          frameAddress(*load, load->getPointerOperand());
+          frameAddress(load, load.getPointerOperand());
       if (!address || address->Base != frame) {
         return false;
       }
       uint64_t size = Module.getDataLayout()
-                          .getTypeStoreSize(load->getType())
+                          .getTypeStoreSize(load.getType())
                           .getFixedValue();
       if (size == 0 ||
           frameSlotHasPtrToIntEscape(function, frame, address->Offset, size,
-                                     load)) {
+                                     &load)) {
         return false;
       }
-      llvm::SmallVector<llvm::StoreInst *, 8> reachingStores;
-      bool complete = collectReachingFrameStores(*load, frame, address->Offset,
-                                                 size, reachingStores);
-      if (!complete || reachingStores.empty()) {
-        return false;
-      }
-      for (llvm::StoreInst *store : reachingStores) {
-        if (!sameGlobal(store->getValueOperand(), maxObservedBits)) {
-          return false;
-        }
-      }
-      return true;
-    }
-    auto *call = llvm::dyn_cast<llvm::CallInst>(value);
-    if (call == nullptr) {
-      return false;
-    }
-    std::optional<NativeRegisterBoundaryInfo> boundary =
-        parseNativeRegisterBoundary(*call);
-    if (!boundary || boundary->Kind != NativeRegisterBoundaryKind::Entry ||
-        boundary->Global == nullptr || boundary->BitOffset != 0 ||
-        boundary->BitWidth == 0) {
-      return false;
-    }
-    auto widthIt = Widths.find(boundary->Global);
-    if (widthIt == Widths.end() || widthIt->second == 0 ||
-        boundary->BitWidth > widthIt->second) {
-      return false;
-    }
-    auto unitIt = Units.find(boundary->Global);
-    if (unitIt == Units.end() ||
-        Abi.Unaffected.count(unitIt->second.Name) == 0) {
-      return false;
-    }
-    unsigned width = widthIt->second;
-    unsigned effectiveBits = boundary->BitWidth;
-    if (maxObservedBits > 0 && maxObservedBits < effectiveBits) {
-      effectiveBits = maxObservedBits;
-    }
-    llvm::APInt effectiveMask =
-        llvm::APInt::getLowBitsSet(width, effectiveBits);
-    llvm::APInt unaffectedMask = llvm::APInt::getAllOnes(width);
-    auto unaffectedIt = Abi.UnaffectedMasks.find(unitIt->second.Name);
-    if (unaffectedIt != Abi.UnaffectedMasks.end() &&
-        unaffectedIt->second.getBitWidth() != 0) {
-      unaffectedMask = normalize(unaffectedIt->second, width);
-    }
-    if ((unaffectedMask & effectiveMask) != effectiveMask) {
-      return false;
-    }
-    const SummaryRegisterFact *fact = factFor(&function, boundary->Global);
-    if (fact == nullptr) {
-      return false;
-    }
-    llvm::APInt rawUse = normalize(
-        fact->RawMayUseEntryMask.getBitWidth() != 0
-            ? fact->RawMayUseEntryMask
-            : fact->MayUseEntryMask,
-        width);
-    llvm::APInt lowByte =
-        llvm::APInt::getLowBitsSet(width, std::min(width, 8u));
-    bool lowByteUsed =
-        Options.Sound ? !rawUse.isZero() : !(rawUse & lowByte).isZero();
-    // allowLowByteUsed 只由 isProvenCalleeSavedFrameStore 在已确认该帧槽
-    // 无重叠 load 时开启：低字节入口读存在于别处时，这条死序言保存仍不
-    // 是任何观察者的来源。
-    if ((lowByteUsed && !allowLowByteUsed) ||
-        !(normalize(fact->MayBeDefinedMask, width) & effectiveMask).isZero()) {
-      return false;
-    }
-    if (resolvedGlobal != nullptr && resolvedGlobal != boundary->Global) {
-      return false;
-    }
-    resolvedGlobal = boundary->Global;
-    return true;
-  }
-
-  // 返回该值最终唯一对应的、已证保留的寄存器 GlobalVariable；无法证明、
-  // 纯环无基例或混入多个不同寄存器时返回 nullptr。
-  llvm::GlobalVariable *provenPreservedCalleeSavedGlobal(
-      llvm::Value *value, llvm::Function &function, llvm::AllocaInst *frame,
-      unsigned depth,
-      llvm::DenseMap<const llvm::Value *, unsigned> &visiting,
-      unsigned &visitedSteps, bool allowLowByteUsed = false) {
-    unsigned maxObservedBits =
-        value != nullptr && value->getType() != nullptr &&
-                value->getType()->isIntegerTy()
-            ? value->getType()->getIntegerBitWidth()
-            : 0;
-    llvm::GlobalVariable *resolved = nullptr;
-    if (!provenPreservedCalleeSavedGlobalImpl(
-            value, function, frame, depth, visiting, visitedSteps,
-            allowLowByteUsed, resolved, maxObservedBits) ||
-        resolved == nullptr) {
-      return nullptr;
-    }
-    return resolved;
+      return collectReachingFrameStores(load, frame, address->Offset, size,
+                                        out);
+    };
+    return provePreservedCalleeSavedSaveGlobal(
+        value, matchLeaf, collectFrameReachingStoresForValue);
   }
 
   // 是否有解析到 [offset, offset+size) 的 EntryStackPointer 整数地址逃逸到
@@ -1563,11 +1372,8 @@ private:
                                   entrySize)) {
         return false;
       }
-      llvm::DenseMap<const llvm::Value *, unsigned> entryVisiting;
-      unsigned entryVisitedSteps = 0;
       return provenPreservedCalleeSavedGlobal(
                  store.getValueOperand(), *function, /*frame=*/nullptr,
-                 /*depth=*/0, entryVisiting, entryVisitedSteps,
                  /*allowLowByteUsed=*/false) !=
              nullptr;
     }
@@ -1580,11 +1386,8 @@ private:
                                    &store)) {
       return false;
     }
-    llvm::DenseMap<const llvm::Value *, unsigned> visiting;
-    unsigned visitedSteps = 0;
     if (provenPreservedCalleeSavedGlobal(store.getValueOperand(), *function,
-                                         base, /*depth=*/0, visiting,
-                                         visitedSteps,
+                                         base,
                                          /*allowLowByteUsed=*/false) !=
         nullptr) {
       return true;
@@ -1594,11 +1397,8 @@ private:
     if (frameSlotHasOverlappingLoad(*function, base, address->Offset, size)) {
       return false;
     }
-    visiting.clear();
-    visitedSteps = 0;
     return provenPreservedCalleeSavedGlobal(store.getValueOperand(), *function,
-                                             base, /*depth=*/0, visiting,
-                                             visitedSteps,
+                                             base,
                                              /*allowLowByteUsed=*/true) !=
            nullptr;
   }

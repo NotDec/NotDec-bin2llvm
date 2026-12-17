@@ -1,5 +1,6 @@
 #include "notdec-bin2llvm/passes/register/NativeRegisterInterfaceRewrite.h"
 
+#include "CalleeSavedSaveAnalysis.h"
 #include "RegisterEliminationInternal.h"
 #include "RegisterSummaryInternal.h"
 
@@ -229,37 +230,24 @@ bool rangesOverlap(int64_t lhsOffset, uint64_t lhsSize, int64_t rhsOffset,
 using FrameStoresByBlock =
     std::map<const llvm::BasicBlock *, std::vector<FrameStoreRange>>;
 
-bool isPurePreservedCalleeSavedSaveValue(
-    llvm::Value *value, llvm::AllocaInst *frame,
-    const FrameStoresByBlock &stores,
-    llvm::ArrayRef<int64_t> escapedPtrOffsets,
-    const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
-    const std::map<std::string, llvm::APInt> &preserved,
-    unsigned maxObservedBits, unsigned depth, unsigned &visitedSteps,
-    llvm::DenseMap<const llvm::Value *, unsigned> &visiting, bool &sawBase);
-
-// 帧 load 的到达写证明：只沿 load 之前的反向 CFG 找覆盖
+// 帧 load 的到达写收集：只沿 load 之前的反向 CFG 找覆盖
 // [loadOffset, loadOffset+loadSize) 的最近写。load 之后对同槽的复用写不在
 // 反向路径上，绝不能被当成 load 的写入者（hexx64 尾合块弹栈后的局部变量复用
 // 就是被旧的全函数 store 扫描误伤的）。每条到达入口的路径都必须被完整覆盖，
-// 预算 256 个块；撞预算返回 false。
-bool frameLoadReadsPureReachingStores(
+// 预算 256 个块；撞预算返回 false。outReachingStores 仅收集到达写，可能含
+// 重复 StoreInst*，由调用方的幂等工作表求解器处理。
+bool collectFrameLoadReachingStores(
     llvm::LoadInst &load, int64_t loadOffset, uint64_t loadSize,
     llvm::AllocaInst *frame, const FrameStoresByBlock &stores,
-    llvm::ArrayRef<int64_t> escapedPtrOffsets,
-    const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
-    const std::map<std::string, llvm::APInt> &preserved,
-    unsigned maxObservedBits, unsigned depth, unsigned &visitedSteps,
-    llvm::DenseMap<const llvm::Value *, unsigned> &visiting, bool &sawBase) {
-  if (loadSize == 0 || loadSize > 64 || load.getParent() == nullptr ||
-      depth > 32) {
+    llvm::SmallVectorImpl<llvm::StoreInst *> &outReachingStores) {
+  (void)stores;
+  if (loadSize == 0 || loadSize > 64 || load.getParent() == nullptr) {
     return false;
   }
   const llvm::DataLayout &layout = load.getModule()->getDataLayout();
   const uint64_t initialMask =
       loadSize == 64 ? ~0ULL : ((1ULL << loadSize) - 1ULL);
   bool sawStore = false;
-  bool impure = false;
   auto scanBlock = [&](llvm::BasicBlock *block, llvm::Instruction *before,
                        uint64_t &mask) -> bool {
     if (block == nullptr) {
@@ -286,13 +274,7 @@ bool frameLoadReadsPureReachingStores(
         continue;
       }
       sawStore = true;
-      if (!isPurePreservedCalleeSavedSaveValue(
-              store->getValueOperand(), frame, stores, escapedPtrOffsets, units,
-              preserved, maxObservedBits, depth + 1, visitedSteps, visiting,
-              sawBase)) {
-        impure = true;
-        return false;
-      }
+      outReachingStores.push_back(store);
       const int64_t overlapBegin = std::max(begin, loadOffset);
       const int64_t overlapEnd =
           std::min(begin + static_cast<int64_t>(storeSize),
@@ -310,9 +292,6 @@ bool frameLoadReadsPureReachingStores(
   uint64_t mask = initialMask;
   if (scanBlock(load.getParent(), &load, mask)) {
     return sawStore;
-  }
-  if (impure) {
-    return false;
   }
   if (predecessors(load.getParent()).empty()) {
     return false;
@@ -336,9 +315,6 @@ bool frameLoadReadsPureReachingStores(
     if (scanBlock(block, nullptr, currentMask)) {
       continue;
     }
-    if (impure) {
-      return false;
-    }
     if (predecessors(block).empty()) {
       return false;
     }
@@ -347,241 +323,6 @@ bool frameLoadReadsPureReachingStores(
     }
   }
   return sawStore;
-}
-
-// store 的值是否只是"已证保留的 callee-saved 寄存器保存链"：直接 load 该
-// 寄存器全局；或从本帧任意常量偏移读回（该区间没有直接取址逃逸，且 load
-// 之前的到达写全部递归满足本条件）；或所有 incoming 都来自同一条保存链的
-// PHI/Select；或位拆分重组的 ZExt/Trunc/Or/Shl(const)/LShr(const)。
-// 循环通过 visiting 截断（DFS 栈回边直接返回 true，由其余叶节点决定）；
-// sawBase 记录是否真的碰到已证保留的寄存器读叶节点，顶层要求它非零以
-// 拒绝纯环无基例。共享子值在递归返回后移出 visiting，避免把 DAG 误判成环。
-bool isPurePreservedCalleeSavedSaveValue(
-    llvm::Value *value, llvm::AllocaInst *frame,
-    const FrameStoresByBlock &stores,
-    llvm::ArrayRef<int64_t> escapedPtrOffsets,
-    const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
-    const std::map<std::string, llvm::APInt> &preserved,
-    unsigned maxObservedBits, unsigned depth, unsigned &visitedSteps,
-    llvm::DenseMap<const llvm::Value *, unsigned> &visiting, bool &sawBase) {
-  if (value == nullptr || depth > 32) {
-    return false;
-  }
-  auto visitingIt = visiting.find(value);
-  if (visitingIt != visiting.end()) {
-    // 命中当前 DFS 栈回边：宽度不能比入栈假设更宽时才闭合，且不置 sawBase。
-    unsigned stackedBits = visitingIt->second;
-    if (stackedBits == 0 ||
-        (maxObservedBits != 0 && maxObservedBits <= stackedBits)) {
-      return true;
-    }
-    return false;
-  }
-  if (visitedSteps >= 512) {
-    return false;
-  }
-  ++visitedSteps;
-  visiting[value] = maxObservedBits;
-  struct EraseOnReturn {
-    llvm::DenseMap<const llvm::Value *, unsigned> &Visited;
-    const llvm::Value *Key;
-    ~EraseOnReturn() { Visited.erase(Key); }
-  } eraseOnReturn{visiting, value};
-  auto capObservedBits = [](unsigned current, unsigned limit) -> unsigned {
-    if (limit == 0) {
-      return current;
-    }
-    if (current == 0) {
-      return limit;
-    }
-    return std::min(current, limit);
-  };
-  auto recurse = [&](llvm::Value *incoming, unsigned observedBits) -> bool {
-    return isPurePreservedCalleeSavedSaveValue(
-        incoming, frame, stores, escapedPtrOffsets, units, preserved,
-        observedBits, depth + 1, visitedSteps, visiting, sawBase);
-  };
-  bool pure = false;
-  if (auto *load = llvm::dyn_cast<llvm::LoadInst>(value)) {
-    if (load->isVolatile() || load->isAtomic()) {
-      pure = false;
-    } else if (auto *global = llvm::dyn_cast<llvm::GlobalVariable>(
-                   load->getPointerOperand()->stripPointerCasts())) {
-      auto unitIt = units.find(global);
-      auto preservedIt = unitIt != units.end()
-                             ? preserved.find(unitIt->second.Name)
-                             : preserved.end();
-      if (unitIt != units.end() && preservedIt != preserved.end()) {
-        const llvm::APInt &preservedMask = preservedIt->second;
-        unsigned fullWidth = preservedMask.getBitWidth();
-        if (fullWidth != 0) {
-          unsigned effectiveBits =
-              (maxObservedBits > 0 && maxObservedBits < fullWidth)
-                  ? maxObservedBits
-                  : fullWidth;
-          llvm::APInt effectiveMask =
-              llvm::APInt::getLowBitsSet(fullWidth, effectiveBits);
-          pure = !effectiveMask.isZero() &&
-                 (preservedMask & effectiveMask) == effectiveMask;
-        }
-      }
-      if (pure) {
-        sawBase = true;
-      }
-    } else {
-      int64_t loadOffset = 0;
-      if (constantAllocaOffset(load->getPointerOperand(), frame, loadOffset)) {
-        uint64_t loadSize =
-            load->getModule()
-                ->getDataLayout()
-                .getTypeStoreSize(load->getType())
-                .getFixedValue();
-        if (!storeRangeContainsEscapedPointer({loadOffset, loadSize},
-                                              escapedPtrOffsets)) {
-          pure = frameLoadReadsPureReachingStores(
-              *load, loadOffset, loadSize, frame, stores, escapedPtrOffsets,
-              units, preserved, maxObservedBits, depth + 1, visitedSteps,
-              visiting, sawBase);
-        }
-      }
-    }
-  } else if (auto *call = llvm::dyn_cast<llvm::CallBase>(value)) {
-    if (std::optional<NativeRegisterPartialReadInfo> partial =
-            parseNativeRegisterPartialRead(*call)) {
-      auto unitIt = units.find(partial->Global);
-      auto preservedIt = unitIt != units.end()
-                             ? preserved.find(unitIt->second.Name)
-                             : preserved.end();
-      if (preservedIt != preserved.end() && partial->BitOffset == 0 &&
-          partial->ReadWidth != 0) {
-        unsigned effectiveBits =
-            (maxObservedBits > 0 && maxObservedBits < partial->ReadWidth)
-                ? maxObservedBits
-                : partial->ReadWidth;
-        llvm::APInt effectiveMask =
-            registerRangeMask(partial->Global, 0, effectiveBits);
-        const llvm::APInt &preservedMask = preservedIt->second;
-        pure = effectiveMask.getBitWidth() != 0 && !effectiveMask.isZero() &&
-               preservedMask.getBitWidth() == effectiveMask.getBitWidth() &&
-               (preservedMask & effectiveMask) == effectiveMask;
-        if (pure) {
-          sawBase = true;
-        }
-      }
-    }
-  } else if (auto *phi = llvm::dyn_cast<llvm::PHINode>(value)) {
-    pure = true;
-    for (llvm::Value *incoming : phi->incoming_values()) {
-      if (!recurse(incoming, maxObservedBits)) {
-        pure = false;
-        break;
-      }
-    }
-  } else if (auto *select = llvm::dyn_cast<llvm::SelectInst>(value)) {
-    pure = recurse(select->getTrueValue(), maxObservedBits) &&
-           recurse(select->getFalseValue(), maxObservedBits);
-  } else if (auto *cast = llvm::dyn_cast<llvm::CastInst>(value)) {
-    if (cast->getOpcode() == llvm::Instruction::ZExt ||
-        cast->getOpcode() == llvm::Instruction::Trunc) {
-      unsigned nextObservedBits = maxObservedBits;
-      if (cast->getOpcode() == llvm::Instruction::Trunc) {
-        unsigned castWidth =
-            cast->getType()->isIntegerTy()
-                ? cast->getType()->getIntegerBitWidth()
-                : 0;
-        nextObservedBits = capObservedBits(maxObservedBits, castWidth);
-      } else {
-        llvm::Type *operandType = cast->getOperand(0)->getType();
-        unsigned operandWidth =
-            operandType != nullptr && operandType->isIntegerTy()
-                ? operandType->getIntegerBitWidth()
-                : 0;
-        nextObservedBits = capObservedBits(maxObservedBits, operandWidth);
-      }
-      pure = recurse(cast->getOperand(0), nextObservedBits);
-    }
-  } else if (auto *bin = llvm::dyn_cast<llvm::BinaryOperator>(value)) {
-    switch (bin->getOpcode()) {
-    case llvm::Instruction::Or: {
-      bool sawNonConstant = false;
-      pure = true;
-      for (llvm::Value *operand : bin->operand_values()) {
-        if (llvm::isa<llvm::Constant>(operand)) {
-          continue;
-        }
-        sawNonConstant = true;
-        if (!recurse(operand, maxObservedBits)) {
-          pure = false;
-          break;
-        }
-      }
-      pure = pure && sawNonConstant;
-      break;
-    }
-    case llvm::Instruction::And: {
-      llvm::ConstantInt *maskConst = nullptr;
-      llvm::Value *operand = nullptr;
-      auto *lhs = llvm::dyn_cast<llvm::ConstantInt>(bin->getOperand(0));
-      auto *rhs = llvm::dyn_cast<llvm::ConstantInt>(bin->getOperand(1));
-      if (lhs != nullptr && rhs == nullptr) {
-        maskConst = lhs;
-        operand = bin->getOperand(1);
-      } else if (rhs != nullptr && lhs == nullptr) {
-        maskConst = rhs;
-        operand = bin->getOperand(0);
-      }
-      if (maskConst != nullptr && operand != nullptr) {
-        unsigned activeBits = maskConst->getValue().getActiveBits();
-        if (activeBits == 0) {
-          pure = false;
-        } else {
-          unsigned nextObservedBits =
-              capObservedBits(maxObservedBits, activeBits);
-          pure = recurse(operand, nextObservedBits);
-        }
-      }
-      break;
-    }
-    case llvm::Instruction::Shl: {
-      auto *shiftConst =
-          llvm::dyn_cast<llvm::ConstantInt>(bin->getOperand(1));
-      if (shiftConst != nullptr) {
-        uint64_t shift = shiftConst->getValue().getLimitedValue();
-        unsigned nextObservedBits = maxObservedBits;
-        if (maxObservedBits != 0) {
-          if (maxObservedBits <= shift) {
-            pure = false;
-            break;
-          }
-          nextObservedBits = maxObservedBits - static_cast<unsigned>(shift);
-        }
-        pure = recurse(bin->getOperand(0), nextObservedBits);
-      }
-      break;
-    }
-    case llvm::Instruction::LShr: {
-      auto *shiftConst =
-          llvm::dyn_cast<llvm::ConstantInt>(bin->getOperand(1));
-      if (shiftConst != nullptr) {
-        uint64_t shift = shiftConst->getValue().getLimitedValue();
-        unsigned nextObservedBits = 0;
-        if (maxObservedBits != 0) {
-          uint64_t widened =
-              static_cast<uint64_t>(maxObservedBits) + shift;
-          nextObservedBits =
-              widened > std::numeric_limits<unsigned>::max()
-                  ? std::numeric_limits<unsigned>::max()
-                  : static_cast<unsigned>(widened);
-        }
-        pure = recurse(bin->getOperand(0), nextObservedBits);
-      }
-      break;
-    }
-    default:
-      break;
-    }
-  }
-  return pure;
 }
 
 // native frame 的死保存消除：入口寄存器只被保存进帧槽、而该槽从来没有被读过
@@ -864,19 +605,103 @@ uint64_t eraseDeadNativeFrameSaves(
             storeRangeContainsEscapedPointer(range, escapedPtrOffsets)) {
           continue;
         }
-        llvm::DenseMap<const llvm::Value *, unsigned> visiting;
-        unsigned visitedSteps = 0;
-        unsigned maxObservedBits =
-            storedValue != nullptr && storedValue->getType() != nullptr &&
-                    storedValue->getType()->isIntegerTy()
-                ? storedValue->getType()->getIntegerBitWidth()
-                : 0;
-        bool sawBase = false;
-        if (!isPurePreservedCalleeSavedSaveValue(
-                storedValue, frame, storesByBlock, escapedPtrOffsets, units,
-                *preserved, maxObservedBits, /*depth=*/0, visitedSteps,
-                visiting, sawBase) ||
-            !sawBase) {
+        auto matchLeaf = [&](llvm::Value *candidate,
+                             unsigned maxObservedBits) -> CalleeSavedLeafMatch {
+          if (auto *load = llvm::dyn_cast<llvm::LoadInst>(candidate)) {
+            if (load->isVolatile() || load->isAtomic()) {
+              return {CalleeSavedLeafMatchKind::InvalidLeaf, nullptr};
+            }
+            auto *global = llvm::dyn_cast<llvm::GlobalVariable>(
+                load->getPointerOperand()->stripPointerCasts());
+            if (global == nullptr) {
+              return {};
+            }
+            auto unitIt = units.find(global);
+            if (unitIt == units.end()) {
+              return {};
+            }
+            auto preservedIt = preserved->find(unitIt->second.Name);
+            if (preservedIt == preserved->end()) {
+              return {CalleeSavedLeafMatchKind::InvalidLeaf, nullptr};
+            }
+            const llvm::APInt &preservedMask = preservedIt->second;
+            unsigned fullWidth = preservedMask.getBitWidth();
+            if (fullWidth == 0) {
+              return {CalleeSavedLeafMatchKind::InvalidLeaf, nullptr};
+            }
+            unsigned effectiveBits =
+                (maxObservedBits > 0 && maxObservedBits < fullWidth)
+                    ? maxObservedBits
+                    : fullWidth;
+            llvm::APInt effectiveMask =
+                llvm::APInt::getLowBitsSet(fullWidth, effectiveBits);
+            if (effectiveMask.isZero() ||
+                (preservedMask & effectiveMask) != effectiveMask) {
+              return {CalleeSavedLeafMatchKind::InvalidLeaf, nullptr};
+            }
+            return {CalleeSavedLeafMatchKind::ValidLeaf, global};
+          }
+          if (auto *call = llvm::dyn_cast<llvm::CallBase>(candidate)) {
+            std::optional<NativeRegisterPartialReadInfo> partial =
+                parseNativeRegisterPartialRead(*call);
+            if (!partial) {
+              return {};
+            }
+            if (partial->Global == nullptr || partial->BitOffset != 0 ||
+                partial->ReadWidth == 0) {
+              return {CalleeSavedLeafMatchKind::InvalidLeaf, nullptr};
+            }
+            auto unitIt = units.find(partial->Global);
+            if (unitIt == units.end()) {
+              return {CalleeSavedLeafMatchKind::InvalidLeaf, nullptr};
+            }
+            auto preservedIt = preserved->find(unitIt->second.Name);
+            if (preservedIt == preserved->end()) {
+              return {CalleeSavedLeafMatchKind::InvalidLeaf, nullptr};
+            }
+            unsigned effectiveBits =
+                (maxObservedBits > 0 &&
+                 maxObservedBits < partial->ReadWidth)
+                    ? maxObservedBits
+                    : partial->ReadWidth;
+            llvm::APInt effectiveMask =
+                registerRangeMask(partial->Global, 0, effectiveBits);
+            const llvm::APInt &preservedMask = preservedIt->second;
+            bool pure =
+                effectiveMask.getBitWidth() != 0 &&
+                !effectiveMask.isZero() &&
+                preservedMask.getBitWidth() ==
+                    effectiveMask.getBitWidth() &&
+                (preservedMask & effectiveMask) == effectiveMask;
+            if (!pure) {
+              return {CalleeSavedLeafMatchKind::InvalidLeaf, nullptr};
+            }
+            return {CalleeSavedLeafMatchKind::ValidLeaf, partial->Global};
+          }
+          return {};
+        };
+        auto collectFrameReachingStoresForLoad =
+            [&](llvm::LoadInst &load,
+                llvm::SmallVectorImpl<llvm::StoreInst *> &out) -> bool {
+          int64_t loadOffset = 0;
+          if (!constantAllocaOffset(load.getPointerOperand(), frame,
+                                    loadOffset)) {
+            return false;
+          }
+          uint64_t loadSize =
+              module.getDataLayout()
+                  .getTypeStoreSize(load.getType())
+                  .getFixedValue();
+          if (storeRangeContainsEscapedPointer({loadOffset, loadSize},
+                                               escapedPtrOffsets)) {
+            return false;
+          }
+          return collectFrameLoadReachingStores(
+              load, loadOffset, loadSize, frame, storesByBlock, out);
+        };
+        if (provePreservedCalleeSavedSaveGlobal(
+                storedValue, matchLeaf,
+                collectFrameReachingStoresForLoad) == nullptr) {
           continue;
         }
         forgetStore(store);

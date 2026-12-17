@@ -7,6 +7,7 @@
 
 #include "llvm/ADT/Twine.h"
 
+#include <chrono>
 #include <map>
 #include <string>
 
@@ -6207,10 +6208,10 @@ bool testCyclicCalleeSavedSaveClosureDemand() {
              "demand-cyclic-mixed-register", "cyclic_mixed_register");
 }
 
-// 负例：入口低 64 位经 shl 64 放进高 64 位后进入循环 PHI，循环体上的
-// lshr 64 再把它移回低 64 位并 trunc 存逃逸帧槽。回边在当前观察宽度
-// (192) 宽于入栈假设 (128) 时必须拒绝闭合，不得把保存误证为 preserved
-// callee-saved；z8 仍需保留入口需求。
+// 负例：入口 i256 @z8 直接进入循环 PHI，循环体上的 lshr 64 + trunc 存
+// 逃逸帧槽。单调反向 Worklist 推进观察宽度到固定点后会要求观察
+// z8[127:64]，超出 d8 低 64 位 UnaffectedMask，必须按位掩码校验拒绝，
+// 不得把保存误证为 preserved callee-saved；z8 仍需保留入口需求。
 bool testAArch64D8LoopLshrRejectsPreservedDemand() {
   llvm::LLVMContext context;
   llvm::Module module("demand-aarch64-d8-loop-lshr-reject", context);
@@ -6248,12 +6249,6 @@ bool testAArch64D8LoopLshrRejectsPreservedDemand() {
   llvm::Value *entryZ8 = notdec::bin2llvm::createNativeRegisterBoundary(
       entryBuilder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, z8,
       zType, 256, 0, nullptr, "z8.entry");
-  llvm::Value *low64 =
-      entryBuilder.CreateTrunc(entryZ8, i64, "z8.entry.low64");
-  llvm::Value *wideLow =
-      entryBuilder.CreateZExt(low64, zType, "z8.entry.low64.wide");
-  llvm::Value *shiftedEntry = entryBuilder.CreateShl(
-      wideLow, llvm::ConstantInt::get(zType, 64), "z8.entry.low64.shl");
   llvm::AllocaInst *frame =
       entryBuilder.CreateAlloca(llvm::ArrayType::get(i8, 64), nullptr,
                                 "notdec_stack.native");
@@ -6273,7 +6268,7 @@ bool testAArch64D8LoopLshrRejectsPreservedDemand() {
   llvm::Value *stored =
       loopBuilder.CreateTrunc(shifted, i64, "z8.loop.shifted.low");
   loopBuilder.CreateStore(stored, slot);
-  phi->addIncoming(shiftedEntry, entry);
+  phi->addIncoming(entryZ8, entry);
   phi->addIncoming(shifted, loop);
   llvm::Value *take =
       loopBuilder.CreateLoad(i1, loopCondition, "loop.take");
@@ -6477,6 +6472,212 @@ bool testWin64ShadowEntrySlotMapsToShadowAlloca() {
          verifyOk(module, "module failed verifier after Win64 shadow test");
 }
 
+// 40 层（每层两个 select）共享子值的菱形 DAG：旧 DFS 因 depth>32 /
+// visitedSteps>=512 拒绝，且无缓存时会随共享节点指数爆炸。单调反向
+// Worklist 应在毫秒级完成，并证明整条菱形链只来自唯一 preserved x23。
+llvm::Value *buildDeepSelectDiamondDag(
+    llvm::IRBuilder<> &builder, llvm::Value *baseA, llvm::Value *baseB,
+    const std::vector<llvm::GlobalVariable *> &conditions,
+    unsigned layers) {
+  llvm::Value *currentA = baseA;
+  llvm::Value *currentB = baseB;
+  for (unsigned layer = 0; layer < layers; ++layer) {
+    llvm::GlobalVariable *condGlobalA = conditions[2 * layer];
+    llvm::GlobalVariable *condGlobalB = conditions[2 * layer + 1];
+    llvm::Value *condA = builder.CreateLoad(
+        condGlobalA->getValueType(), condGlobalA, "diamond.cond.a");
+    llvm::Value *condB = builder.CreateLoad(
+        condGlobalB->getValueType(), condGlobalB, "diamond.cond.b");
+    llvm::Value *nextA =
+        builder.CreateSelect(condA, currentA, currentB, "diamond.a");
+    llvm::Value *nextB =
+        builder.CreateSelect(condB, currentB, currentA, "diamond.b");
+    currentA = nextA;
+    currentB = nextB;
+  }
+  return currentA;
+}
+
+bool testDeepDiamondCalleeSavedSaveDemand() {
+  llvm::LLVMContext context;
+  llvm::Module module("demand-deep-diamond-callee-saved", context);
+  module.setDataLayout("e-p:64:64");
+  attachAArch64CyclicCalleeSavedDemandAbi(module,
+                                          "__aarch64_deep_diamond_demand_test");
+  auto *i1 = llvm::Type::getInt1Ty(context);
+  auto *i8 = llvm::Type::getInt8Ty(context);
+  auto *i32 = llvm::Type::getInt32Ty(context);
+  auto *i64 = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  llvm::GlobalVariable *x23 = createRegisterGlobal(module, "x23");
+  (void)createRegisterGlobal(module, "x24");
+  (void)createRegisterGlobal(module, "sp");
+  auto *escapeSink = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {i64}, false),
+      llvm::GlobalValue::ExternalLinkage,
+      "deep_diamond_demand_escape_sink", module);
+  llvm::FunctionCallee keep = module.getOrInsertFunction(
+      "notdec.register.native_frame.keep",
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {ptrType},
+                              false));
+  llvm::Function *function = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false),
+      llvm::GlobalValue::InternalLinkage, "deep_diamond_callee_saved_save",
+      module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Value *entryX23 = notdec::bin2llvm::createNativeRegisterBoundary(
+      builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, x23, i64,
+      64, 0, nullptr, "x23.entry");
+  llvm::Value *low32 = builder.CreateTrunc(entryX23, i32, "x23.low32");
+  llvm::Value *lowWide = builder.CreateZExt(low32, i64, "x23.low64");
+  std::vector<llvm::GlobalVariable *> conditions;
+  for (unsigned index = 0; index < 80; ++index) {
+    conditions.push_back(new llvm::GlobalVariable(
+        module, i1, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+        "deep_diamond_demand_cond_" + std::to_string(index)));
+  }
+  llvm::Value *diamond =
+      buildDeepSelectDiamondDag(builder, entryX23, lowWide, conditions, 40);
+  llvm::AllocaInst *frame = builder.CreateAlloca(
+      llvm::ArrayType::get(i8, 256), nullptr, "notdec_stack.native");
+  builder.CreateCall(keep, {frame});
+  llvm::Value *slot = builder.CreateInBoundsGEP(
+      i8, frame, {builder.getInt64(160)}, "x23.slot");
+  builder.CreateStore(diamond, slot);
+  llvm::Value *base = builder.CreatePtrToInt(frame, i64, "frame.base");
+  llvm::Value *escaped =
+      builder.CreateAdd(base, builder.getInt64(16), "frame.escape");
+  builder.CreateCall(escapeSink, {escaped});
+  builder.CreateRetVoid();
+
+  overrideRegisterSummaryMasks(*function, "x23", llvm::APInt(64, 0),
+                               llvm::APInt::getAllOnes(64), llvm::APInt(64, 0));
+  overrideRegisterSummaryMasks(*function, "x24", llvm::APInt(64, 0),
+                               llvm::APInt::getAllOnes(64), llvm::APInt(64, 0));
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+  const auto start = std::chrono::steady_clock::now();
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+  const auto elapsedMs =
+      std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::steady_clock::now() - start)
+          .count();
+
+  const auto *facts = functionFacts(summary, "deep_diamond_callee_saved_save");
+  bool ok = expect(facts != nullptr,
+                   "deep diamond callee-saved function facts missing");
+  const auto *x23Facts = facts != nullptr ? registerFacts(*facts, "x23")
+                                          : nullptr;
+  ok &= expect(x23Facts != nullptr,
+               "deep diamond callee-saved x23 facts missing");
+  if (x23Facts != nullptr) {
+    ok &= expect(x23Facts->EntryObserved.getBitWidth() == 64 &&
+                     x23Facts->EntryObserved.isZero() &&
+                     x23Facts->EntryDemanded.isZero(),
+                 "deep diamond callee-saved save was not proven preserved");
+  }
+  ok &= expect(elapsedMs < 1000,
+               "deep diamond callee-saved proof took too long (expected ms)");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after deep diamond demand test");
+}
+
+// 负例：主链有真实基例 entry(@x23)，但 select 的另一分支旁挂一个只由
+// load/store 自环组成、没有任何基例支撑的纯环。良基性 BFS 必须发现该纯环
+// 节点无法从基例到达并拒绝整条证明，x23 仍需进入入口观察位。
+bool testUnfoundedPureCycleCalleeSavedSaveDemand() {
+  llvm::LLVMContext context;
+  llvm::Module module("demand-unfounded-pure-cycle", context);
+  module.setDataLayout("e-p:64:64");
+  attachAArch64CyclicCalleeSavedDemandAbi(
+      module, "__aarch64_unfounded_cycle_demand_test");
+  auto *i1 = llvm::Type::getInt1Ty(context);
+  auto *i8 = llvm::Type::getInt8Ty(context);
+  auto *i64 = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  llvm::GlobalVariable *x23 = createRegisterGlobal(module, "x23");
+  (void)createRegisterGlobal(module, "x24");
+  (void)createRegisterGlobal(module, "sp");
+  auto *condition = new llvm::GlobalVariable(
+      module, i1, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "unfounded_cycle_condition");
+  auto *escapeSink = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {i64}, false),
+      llvm::GlobalValue::ExternalLinkage,
+      "unfounded_cycle_demand_escape_sink", module);
+  llvm::FunctionCallee keep = module.getOrInsertFunction(
+      "notdec.register.native_frame.keep",
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {ptrType},
+                              false));
+  llvm::Function *function = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false),
+      llvm::GlobalValue::InternalLinkage, "unfounded_cycle_callee_saved_save",
+      module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::BasicBlock *loop =
+      llvm::BasicBlock::Create(context, "loop", function);
+  {
+    llvm::IRBuilder<> entryBuilder(entry);
+    entryBuilder.CreateRetVoid();
+  }
+  {
+    // 与旧 PureCycleNoBase 相同，自环块不可达但指令仍会被 Phase 2 扫描；
+    // 这里把它整体放在自环块内以满足支配关系。
+    llvm::IRBuilder<> builder(loop);
+    llvm::Value *entryX23 = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, x23, i64,
+        64, 0, nullptr, "x23.entry");
+    llvm::AllocaInst *frame = builder.CreateAlloca(
+        llvm::ArrayType::get(i8, 256), nullptr, "notdec_stack.native");
+    builder.CreateCall(keep, {frame});
+    llvm::Value *slotA = builder.CreateInBoundsGEP(
+        i8, frame, {builder.getInt64(160)}, "x23.slot");
+    llvm::Value *slotB = builder.CreateInBoundsGEP(
+        i8, frame, {builder.getInt64(168)}, "cycle.slot");
+    llvm::Value *reloadB = builder.CreateLoad(i64, slotB, "cycle.reload");
+    llvm::Value *cond =
+        builder.CreateLoad(i1, condition, "cycle.cond");
+    llvm::Value *selected = builder.CreateSelect(
+        cond, entryX23, reloadB, "mixed.cycle.select");
+    builder.CreateStore(selected, slotA);
+    builder.CreateStore(reloadB, slotB);
+    llvm::Value *base = builder.CreatePtrToInt(frame, i64, "frame.base");
+    llvm::Value *escaped =
+        builder.CreateAdd(base, builder.getInt64(16), "frame.escape");
+    builder.CreateCall(escapeSink, {escaped});
+    builder.CreateBr(loop);
+  }
+
+  overrideRegisterSummaryMasks(*function, "x23", llvm::APInt(64, 0),
+                               llvm::APInt::getAllOnes(64), llvm::APInt(64, 0));
+  overrideRegisterSummaryMasks(*function, "x24", llvm::APInt(64, 0),
+                               llvm::APInt::getAllOnes(64), llvm::APInt(64, 0));
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  const auto *facts = functionFacts(summary, "unfounded_cycle_callee_saved_save");
+  bool ok = expect(facts != nullptr,
+                   "unfounded cycle callee-saved facts missing");
+  const auto *x23Facts = facts != nullptr ? registerFacts(*facts, "x23")
+                                          : nullptr;
+  ok &= expect(x23Facts != nullptr,
+               "unfounded cycle callee-saved x23 facts missing");
+  ok &= expect(x23Facts != nullptr && !x23Facts->EntryObserved.isZero(),
+               "unfounded side pure cycle was mistakenly accepted as preserved");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after unfounded cycle demand test");
+}
+
 } // namespace
 
 int main() {
@@ -6568,5 +6769,7 @@ int main() {
   ok &= testAArch64D8LoopLshrRejectsPreservedDemand();
   ok &= testAArch64D8ZeroAndRejectsPreservedDemand();
   ok &= testWin64ShadowEntrySlotMapsToShadowAlloca();
+  ok &= testDeepDiamondCalleeSavedSaveDemand();
+  ok &= testUnfoundedPureCycleCalleeSavedSaveDemand();
   return ok ? 0 : 1;
 }

@@ -9115,8 +9115,9 @@ enum class AArch64D8LoadInterfaceCase {
 //   在 d8 低 64 位 preserved 时死保存必须被清除且无 @z8 读残留。
 // - KeptTruncHighSlice 负例：trunc i256(lshr 64 (load i256 @z8)) to i64
 //   实际观察 z8[127:64]，仅低 64 位 preserved 时必须保留帧保存。
-// - KeptLoopPhiLshr 负例：循环 PHI 上 lshr 64 再 trunc i64 存帧槽；
-//   回边宽度从 128 增长到 192，必须按回边宽度校验拒绝而不是误删。
+// - KeptLoopPhiLshr 负例：入口 i256 @z8 直接进入循环 PHI，PHI 上 lshr 64
+//   再 trunc i64 存帧槽；单调 Worklist 推进到固定点后要求观察 z8[127:64]，
+//   超出仅低 64 位 preserved 的范围，必须拒绝而不是误删。
 bool runAArch64D8LoadInterfaceCase(AArch64D8LoadInterfaceCase mode,
                                    const char *moduleName,
                                    const char *functionName) {
@@ -9213,8 +9214,6 @@ bool runAArch64D8LoadInterfaceCase(AArch64D8LoadInterfaceCase mode,
         builder.CreateLoad(zType, z8, "z8.entry.load");
     llvm::Value *low64 =
         builder.CreateTrunc(entryZ8, i64, "z8.entry.low");
-    llvm::Value *wideLow =
-        builder.CreateZExt(low64, zType, "z8.entry.low.wide");
     llvm::Value *branchTake =
         builder.CreateLoad(i1, branchCondition, "branch.take");
     builder.CreateCondBr(branchTake, loop, right);
@@ -9231,7 +9230,7 @@ bool runAArch64D8LoadInterfaceCase(AArch64D8LoadInterfaceCase mode,
     llvm::Value *stored =
         loopBuilder.CreateTrunc(shifted, i64, "z8.loop.shifted.low");
     loopBuilder.CreateStore(stored, slot);
-    phi->addIncoming(wideLow, entry);
+    phi->addIncoming(entryZ8, entry);
     phi->addIncoming(shifted, loop);
     llvm::Value *take =
         loopBuilder.CreateLoad(i1, loopCondition, "loop.take");
@@ -9377,6 +9376,195 @@ bool testAArch64D8HighSliceAndLoopLshrSavesKept() {
              "aarch64_d8_loop_lshr_kept");
 }
 
+// 40 层（每层两个 select）共享子值的菱形 DAG，所有叶节点都是同一个
+// preserved 寄存器 @x23 的 load。旧 Phase 3 递归 DFS 会因 depth>32 拒删，
+// 无 depth 上限时随共享节点指数爆炸；共享单调 Worklist 应验证并清除该死
+// 保存链、不残留 x23 读，且通过 verifier。
+llvm::Value *buildDeepSelectDiamondDagForInterface(
+    llvm::IRBuilder<> &builder, llvm::Value *baseA, llvm::Value *baseB,
+    const std::vector<llvm::GlobalVariable *> &conditions,
+    unsigned layers) {
+  llvm::Value *currentA = baseA;
+  llvm::Value *currentB = baseB;
+  for (unsigned layer = 0; layer < layers; ++layer) {
+    llvm::GlobalVariable *condGlobalA = conditions[2 * layer];
+    llvm::GlobalVariable *condGlobalB = conditions[2 * layer + 1];
+    llvm::Value *condA = builder.CreateLoad(
+        condGlobalA->getValueType(), condGlobalA, "interface.diamond.cond.a");
+    llvm::Value *condB = builder.CreateLoad(
+        condGlobalB->getValueType(), condGlobalB, "interface.diamond.cond.b");
+    llvm::Value *nextA =
+        builder.CreateSelect(condA, currentA, currentB, "interface.diamond.a");
+    llvm::Value *nextB =
+        builder.CreateSelect(condB, currentB, currentA, "interface.diamond.b");
+    currentA = nextA;
+    currentB = nextB;
+  }
+  return currentA;
+}
+
+bool testDeepDiamondCalleeSavedSaveInterface() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-deep-diamond-callee-saved", context);
+  module.setDataLayout("e-p:64:64");
+  attachAArch64CyclicCalleeSavedInterfaceAbi(
+      module, "__aarch64_deep_diamond_interface_test");
+  auto *i1 = llvm::Type::getInt1Ty(context);
+  auto *i8 = llvm::Type::getInt8Ty(context);
+  auto *i32 = llvm::Type::getInt32Ty(context);
+  auto *i64 = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  llvm::GlobalVariable *x23 = createRegisterGlobal(module, "x23");
+  (void)createRegisterGlobal(module, "x24");
+  (void)createRegisterGlobal(module, "sp");
+  llvm::Function *escapeSink = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {i64}, false),
+      llvm::GlobalValue::ExternalLinkage,
+      "deep_diamond_interface_escape_sink", module);
+  llvm::FunctionCallee keep = module.getOrInsertFunction(
+      "notdec.register.native_frame.keep",
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {ptrType},
+                              false));
+  llvm::Function *function = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false),
+      llvm::GlobalValue::InternalLinkage,
+      "deep_diamond_interface_callee", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  llvm::AllocaInst *frame = builder.CreateAlloca(
+      llvm::ArrayType::get(i8, 256), nullptr, "notdec_stack.native");
+  builder.CreateCall(keep, {frame});
+  llvm::Value *slot = builder.CreateInBoundsGEP(
+      i8, frame, {builder.getInt64(160)}, "x23.slot");
+  llvm::Value *entryX23 =
+      builder.CreateLoad(i64, x23, "x23.entry.load");
+  llvm::Value *low32 = builder.CreateTrunc(entryX23, i32, "x23.low32");
+  llvm::Value *lowWide = builder.CreateZExt(low32, i64, "x23.low64");
+  std::vector<llvm::GlobalVariable *> conditions;
+  for (unsigned index = 0; index < 80; ++index) {
+    conditions.push_back(new llvm::GlobalVariable(
+        module, i1, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+        "deep_diamond_interface_cond_" + std::to_string(index)));
+  }
+  llvm::Value *diamond = buildDeepSelectDiamondDagForInterface(
+      builder, entryX23, lowWide, conditions, 40);
+  builder.CreateStore(diamond, slot);
+  llvm::Value *base = builder.CreatePtrToInt(frame, i64, "frame.base");
+  llvm::Value *escaped =
+      builder.CreateAdd(base, builder.getInt64(16), "frame.escape");
+  builder.CreateCall(escapeSink, {escaped});
+  builder.CreateRetVoid();
+
+  overrideInterfaceSummaryMasks(*function, "x23", llvm::APInt(64, 0),
+                                llvm::APInt::getAllOnes(64),
+                                llvm::APInt(64, 0));
+  overrideInterfaceSummaryMasks(*function, "x24", llvm::APInt(64, 0),
+                                llvm::APInt::getAllOnes(64),
+                                llvm::APInt(64, 0));
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  function = module.getFunction("deep_diamond_interface_callee");
+  bool ok = expect(function != nullptr,
+                   "deep diamond interface callee is missing");
+  ok &= expect(summary.RemainingBoundaryNodes == 0,
+               "deep diamond interface left boundary nodes");
+  if (function != nullptr) {
+    ok &= expect(findStoreAtFrameOffset(*function, 160) == nullptr,
+                 "deep diamond preserved callee-saved dead save was not erased");
+    ok &= expect(!hasRegisterReadInstructionNamed(*function, "x23"),
+                 "deep diamond dead save kept an x23 register read");
+  }
+  return ok &&
+         verifyOk(module,
+                  "module failed verifier after deep diamond interface test");
+}
+
+// 负例：select 两个分支分别 load 两个不同但都 preserved 的寄存器 @x23/@x24。
+// Phase 3 必须像 Phase 2 一样校验整条子图解析到唯一 GlobalVariable，拒绝
+// 误删该帧保存；两个寄存器读与帧槽 store 都应保留。
+bool testMixedPreservedRegistersCalleeSavedSaveKept() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-mixed-preserved-callee-saved", context);
+  module.setDataLayout("e-p:64:64");
+  attachAArch64CyclicCalleeSavedInterfaceAbi(
+      module, "__aarch64_mixed_preserved_interface_test");
+  auto *i1 = llvm::Type::getInt1Ty(context);
+  auto *i8 = llvm::Type::getInt8Ty(context);
+  auto *i64 = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  llvm::GlobalVariable *x23 = createRegisterGlobal(module, "x23");
+  llvm::GlobalVariable *x24 = createRegisterGlobal(module, "x24");
+  (void)createRegisterGlobal(module, "sp");
+  auto *condition = new llvm::GlobalVariable(
+      module, i1, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "mixed_preserved_interface_cond");
+  llvm::Function *escapeSink = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {i64}, false),
+      llvm::GlobalValue::ExternalLinkage,
+      "mixed_preserved_interface_escape_sink", module);
+  llvm::FunctionCallee keep = module.getOrInsertFunction(
+      "notdec.register.native_frame.keep",
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {ptrType},
+                              false));
+  llvm::Function *function = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false),
+      llvm::GlobalValue::InternalLinkage,
+      "mixed_preserved_interface_callee", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  llvm::AllocaInst *frame = builder.CreateAlloca(
+      llvm::ArrayType::get(i8, 256), nullptr, "notdec_stack.native");
+  builder.CreateCall(keep, {frame});
+  llvm::Value *slot = builder.CreateInBoundsGEP(
+      i8, frame, {builder.getInt64(160)}, "x23.slot");
+  llvm::Value *entryX23 = builder.CreateLoad(i64, x23, "x23.entry.load");
+  llvm::Value *entryX24 = builder.CreateLoad(i64, x24, "x24.entry.load");
+  llvm::Value *cond =
+      builder.CreateLoad(i1, condition, "mixed.preserved.cond");
+  llvm::Value *selected = builder.CreateSelect(
+      cond, entryX23, entryX24, "mixed.preserved.select");
+  builder.CreateStore(selected, slot);
+  llvm::Value *base = builder.CreatePtrToInt(frame, i64, "frame.base");
+  llvm::Value *escaped =
+      builder.CreateAdd(base, builder.getInt64(16), "frame.escape");
+  builder.CreateCall(escapeSink, {escaped});
+  builder.CreateRetVoid();
+
+  overrideInterfaceSummaryMasks(*function, "x23", llvm::APInt(64, 0),
+                                llvm::APInt::getAllOnes(64),
+                                llvm::APInt(64, 0));
+  overrideInterfaceSummaryMasks(*function, "x24", llvm::APInt(64, 0),
+                                llvm::APInt::getAllOnes(64),
+                                llvm::APInt(64, 0));
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  function = module.getFunction("mixed_preserved_interface_callee");
+  bool ok = expect(function != nullptr,
+                   "mixed preserved interface callee is missing");
+  ok &= expect(summary.RemainingBoundaryNodes == 0,
+               "mixed preserved interface left boundary nodes");
+  if (function != nullptr) {
+    ok &= expect(findStoreAtFrameOffset(*function, 160) != nullptr,
+                 "mixed preserved registers were mistakenly erased");
+    ok &= expect(hasRegisterReadInstructionNamed(*function, "x23") &&
+                     hasRegisterReadInstructionNamed(*function, "x24"),
+                 "mixed preserved registers lost their register reads");
+  }
+  return ok &&
+         verifyOk(module,
+                  "module failed verifier after mixed preserved interface test");
+}
+
 } // namespace
 
 int main() {
@@ -9467,5 +9655,7 @@ int main() {
   ok &= testCyclicCalleeSavedSaveClosureInterface();
   ok &= testAArch64D8TruncLoadAndPartialReadMaskDeadSaves();
   ok &= testAArch64D8HighSliceAndLoopLshrSavesKept();
+  ok &= testDeepDiamondCalleeSavedSaveInterface();
+  ok &= testMixedPreservedRegistersCalleeSavedSaveKept();
   return ok ? 0 : 1;
 }
