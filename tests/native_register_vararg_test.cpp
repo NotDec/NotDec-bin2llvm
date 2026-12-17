@@ -5514,6 +5514,7 @@ enum class AArch64FoldedX2StoreMode {
   None,
   CoveredByPartialWrites,
   UncoveredReadAfter,
+  OffsetGepAliasOverwrite,
 };
 
 // 构造 GCC -O1 open_safer / openat_safer 形态：入口只保存 x2 到 frame+72，
@@ -5523,7 +5524,8 @@ AArch64FoldedVarArgFixture buildAArch64FoldedVarArgFixture(
     llvm::Module &module, llvm::StringRef functionName,
     bool unfoldedViaGrTop, bool emitFoldedLoad, bool emitExtraStateLoad,
     bool emitVaListEscapeCall,
-    AArch64FoldedX2StoreMode x2StoreMode = AArch64FoldedX2StoreMode::None) {
+    AArch64FoldedX2StoreMode x2StoreMode = AArch64FoldedX2StoreMode::None,
+    bool grTopLoadBeforeFields1 = false) {
   llvm::LLVMContext &context = module.getContext();
   auto *i8Type = llvm::Type::getInt8Ty(context);
   auto *i32Type = llvm::Type::getInt32Ty(context);
@@ -5559,6 +5561,12 @@ AArch64FoldedVarArgFixture buildAArch64FoldedVarArgFixture(
   llvm::IRBuilder<> initBuilder(initBlock);
   initBuilder.CreateStore(spEntry,
                           emitFramePointer(initBuilder, fixture.Frame, 8));
+  llvm::Value *earlyGrTop = nullptr;
+  if (grTopLoadBeforeFields1 && unfoldedViaGrTop) {
+    earlyGrTop = initBuilder.CreateLoad(
+        i64Type, emitFramePointer(initBuilder, fixture.Frame, 16),
+        "gr.top.early");
+  }
   initBuilder.CreateStore(spEntry,
                           emitFramePointer(initBuilder, fixture.Frame, 16));
   llvm::Value *vrTopInt = initBuilder.CreatePtrToInt(
@@ -5571,13 +5579,25 @@ AArch64FoldedVarArgFixture buildAArch64FoldedVarArgFixture(
                           emitFramePointer(initBuilder, fixture.Frame, 36));
   if (emitFoldedLoad) {
     if (unfoldedViaGrTop) {
-      llvm::Value *grTop = initBuilder.CreateLoad(
-          i64Type, emitFramePointer(initBuilder, fixture.Frame, 16),
-          "gr.top.load");
+      llvm::Value *grTop = earlyGrTop;
+      if (grTop == nullptr) {
+        grTop = initBuilder.CreateLoad(
+            i64Type, emitFramePointer(initBuilder, fixture.Frame, 16),
+            "gr.top.load");
+      }
       llvm::Value *minusEight = initBuilder.CreateSub(
           grTop, llvm::ConstantInt::get(i64Type, 8), "gr.top.minus8");
+      llvm::Value *x2Alias = nullptr;
+      if (x2StoreMode == AArch64FoldedX2StoreMode::OffsetGepAliasOverwrite) {
+        x2Alias = initBuilder.CreateGEP(
+            llvm::Type::getInt8Ty(context), fixture.Regs.X[2],
+            llvm::ConstantInt::get(i64Type, 8), "x2.alias");
+      }
       if (x2StoreMode != AArch64FoldedX2StoreMode::None) {
         storeRegister(initBuilder, fixture.Regs.X[2], minusEight, "x2");
+      }
+      if (x2Alias != nullptr) {
+        initBuilder.CreateStore(llvm::ConstantInt::get(i64Type, 0), x2Alias);
       }
       llvm::Value *foldedAddress = initBuilder.CreateIntToPtr(
           minusEight, ptrType, "gr.top.addr");
@@ -5790,14 +5810,17 @@ bool checkAArch64FoldedSingleGpVaArgRejected(bool emitFoldedLoad,
                                              AArch64FoldedX2StoreMode
                                                  x2StoreMode =
                                                      AArch64FoldedX2StoreMode::
-                                                         None) {
+                                                          None,
+                                             bool grTopLoadBeforeFields1 =
+                                                 false) {
   llvm::LLVMContext context;
   llvm::Module module("aarch64-vararg-folded-negative", context);
   module.setDataLayout("e-p:64:64");
   attachAArch64TestAbi(module);
   AArch64FoldedVarArgFixture fixture = buildAArch64FoldedVarArgFixture(
       module, "aarch64_folded_single_gp_negative", unfoldedViaGrTop,
-      emitFoldedLoad, emitExtraStateLoad, emitVaListEscapeCall, x2StoreMode);
+      emitFoldedLoad, emitExtraStateLoad, emitVaListEscapeCall, x2StoreMode,
+      grTopLoadBeforeFields1);
   llvm::Function &function = *fixture.Function;
   llvm::AllocaInst *frame = fixture.Frame;
   AArch64TestRegisters &regs = fixture.Regs;
@@ -5837,6 +5860,10 @@ bool checkAArch64FoldedSingleGpVaArgRejected(bool emitFoldedLoad,
                    (hasStoreToRegister(function, regs.X[2]) &&
                     hasX2ReadAfterStore),
                "folded single-GP negative lost uncovered x2 store/read") &&
+         check(x2StoreMode !=
+                       AArch64FoldedX2StoreMode::OffsetGepAliasOverwrite ||
+                   hasStoreToRegister(function, regs.X[2]),
+               "folded single-GP negative lost offset-GEP alias store") &&
          verifyOk(module,
                   "module failed verifier after folded single-GP negative");
 }
@@ -5876,6 +5903,9 @@ bool testAArch64VersionEtcVarArgPrologueIsRewritten() {
   auto *i128Type = llvm::Type::getInt128Ty(context);
   auto *voidType = llvm::Type::getVoidTy(context);
   AArch64TestRegisters regs = createAArch64TestRegisters(module);
+  // x0..x7（及 x8）在返回/普通调用前必须保守保留；用 x9 作为纯死中转
+  // 临时寄存器，继续验证死 scratch store 清理。
+  llvm::GlobalVariable *scratchX9 = createRegisterGlobal(module, "x9");
   auto *stackGuard = new llvm::GlobalVariable(
       module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
       "__stack_chk_guard");
@@ -5892,7 +5922,7 @@ bool testAArch64VersionEtcVarArgPrologueIsRewritten() {
   emitAArch64Saves(builder, module, frame, regs, 4, 0, 256, 224);
   llvm::Value *guard = builder.CreateLoad(i64Type, stackGuard, "guard");
   builder.CreateStore(guard, emitFramePointer(builder, frame, 72));
-  builder.CreateStore(spEntry, regs.X[4]);
+  builder.CreateStore(spEntry, scratchX9);
   llvm::Value *va0 = emitFramePointer(builder, frame, 40);
   llvm::Value *va8 = emitFramePointer(builder, frame, 48);
   llvm::Value *va16 = emitFramePointer(builder, frame, 56);
@@ -5900,7 +5930,7 @@ bool testAArch64VersionEtcVarArgPrologueIsRewritten() {
   builder.CreateStore(spEntry, va8);
   llvm::Value *vrTopInt = builder.CreatePtrToInt(
       emitFramePointer(builder, frame, 224), i64Type, "vr.top");
-  builder.CreateStore(vrTopInt, regs.X[4]);
+  builder.CreateStore(vrTopInt, scratchX9);
   builder.CreateStore(vrTopInt, va16);
   builder.CreateStore(llvm::ConstantInt::get(i32Type, -32),
                       emitFramePointer(builder, frame, 64));
@@ -5970,7 +6000,7 @@ bool testAArch64VersionEtcVarArgPrologueIsRewritten() {
                 "AArch64 version_etc save register reads survived") &&
          expect(!hasLoadFromRegister(*function, regs.Sp),
                 "AArch64 version_etc left an sp register read") &&
-         expect(!hasStoreToRegister(*function, regs.X[4]),
+         expect(!hasStoreToRegister(*function, scratchX9),
                 "AArch64 version_etc left dead scratch register store") &&
          expect(!frameStoreInRange(*function, frame, 40, 72),
                 "AArch64 version_etc va_list field stores survived") &&
@@ -6391,6 +6421,374 @@ bool testAArch64ShrunkSaveAreaRejectsNonContiguousRegs() {
                   "module failed verifier after non-contiguous save area test");
 }
 
+void emitAArch64VaListFields(llvm::IRBuilder<> &builder,
+                             llvm::Module &module, llvm::AllocaInst *frame,
+                             uint64_t vaListOffset, llvm::Value *spEntry,
+                             llvm::Value *grTop, llvm::Value *vrTop,
+                             int64_t grOffs, int64_t vrOffs) {
+  llvm::LLVMContext &context = module.getContext();
+  auto *i32Type = llvm::Type::getInt32Ty(context);
+  builder.CreateStore(spEntry,
+                      emitFramePointer(builder, frame, vaListOffset));
+  builder.CreateStore(grTop,
+                      emitFramePointer(builder, frame, vaListOffset + 8));
+  builder.CreateStore(vrTop,
+                      emitFramePointer(builder, frame, vaListOffset + 16));
+  builder.CreateStore(llvm::ConstantInt::get(i32Type, grOffs),
+                      emitFramePointer(builder, frame, vaListOffset + 24));
+  builder.CreateStore(llvm::ConstantInt::get(i32Type, vrOffs),
+                      emitFramePointer(builder, frame, vaListOffset + 28));
+}
+
+// 正例：5 个 va_list 字段 store 乱序，先写 +24/+28，再定义 Fields[0] 的
+// GEP 并写 +0；llvm.va_start 仍须支配后续使用并通过 verifier。
+bool testAArch64VaListFieldsOutOfOrderIsRewritten() {
+  llvm::LLVMContext context;
+  llvm::Module module("aarch64-vararg-fields-out-of-order", context);
+  module.setDataLayout("e-p:64:64");
+  attachAArch64TestAbi(module);
+  auto *i8Type = llvm::Type::getInt8Ty(context);
+  auto *i32Type = llvm::Type::getInt32Ty(context);
+  auto *voidType = llvm::Type::getVoidTy(context);
+  AArch64TestRegisters regs = createAArch64TestRegisters(module);
+  llvm::Function *function = llvm::Function::Create(
+      llvm::FunctionType::get(voidType, {}, true),
+      llvm::GlobalValue::InternalLinkage, "aarch64_fields_out_of_order",
+      module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  llvm::AllocaInst *frame = builder.CreateAlloca(
+      llvm::ArrayType::get(i8Type, 128), nullptr, "notdec_stack.native");
+  frame->setAlignment(llvm::Align(16));
+  llvm::Value *spEntry = loadRegister(builder, regs.Sp, "sp", "sp.entry");
+  emitAArch64Saves(builder, module, frame, regs, /*fixedGp=*/4,
+                   /*fixedFp=*/8, /*gpTop=*/128, /*vrTop=*/128);
+  builder.CreateStore(llvm::ConstantInt::get(i32Type, -32),
+                      emitFramePointer(builder, frame, 32));
+  builder.CreateStore(llvm::ConstantInt::get(i32Type, 0),
+                      emitFramePointer(builder, frame, 36));
+  llvm::Value *va0 = emitFramePointer(builder, frame, 8);
+  llvm::Value *va8 = emitFramePointer(builder, frame, 16);
+  llvm::Value *va16 = emitFramePointer(builder, frame, 24);
+  builder.CreateStore(spEntry, va0);
+  builder.CreateStore(spEntry, va8);
+  builder.CreateStore(spEntry, va16);
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeVarArgRewriteSummary summary =
+      notdec::bin2llvm::runNativeVarArgRewrite(module);
+  std::optional<notdec::bin2llvm::NativeVarArgInfo> info =
+      notdec::bin2llvm::nativeVarArgInfo(*function);
+  llvm::CallInst *vaStart = findAArch64VaStartCall(*function);
+  uint64_t vaStartOffset = 0;
+  return expect(summary.FunctionsDetected == 1,
+                "out-of-order va_list fields were not detected") &&
+         expect(summary.FunctionsRewritten == 1,
+                "out-of-order va_list fields were not rewritten") &&
+         expect(summary.VaListFieldStoresRemoved == 5 &&
+                    summary.VaStartCallsInserted == 1,
+                "out-of-order va_list rewrite counts wrong") &&
+         expect(info.has_value() && info->FixedGp == 4 &&
+                    info->FixedFp == 8 && info->VaListOffset == 8,
+                "out-of-order va_list recovered wrong info") &&
+         expect(vaStart != nullptr && vaStart->arg_size() == 1 &&
+                    framePointerOffsetForTest(
+                        vaStart->getArgOperand(0), frame, vaStartOffset) &&
+                    vaStartOffset == 8,
+                "out-of-order va_list va_start did not target va_list") &&
+         expect(!frameStoreInRange(*function, frame, 8, 40),
+                "out-of-order va_list field stores survived") &&
+         verifyOk(module,
+                  "module failed verifier after out-of-order va_list rewrite");
+}
+
+// 正例：合法 va_list 之外另有相邻两个 store i32 0 局部清零；候选误解析
+// 失败必须跳过该候选而不是拒绝整个函数。
+bool testAArch64UnrelatedAdjacentI32ZeroStoresAreIgnored() {
+  llvm::LLVMContext context;
+  llvm::Module module("aarch64-vararg-unrelated-i32-zero", context);
+  module.setDataLayout("e-p:64:64");
+  attachAArch64TestAbi(module);
+  auto *i8Type = llvm::Type::getInt8Ty(context);
+  auto *i32Type = llvm::Type::getInt32Ty(context);
+  auto *voidType = llvm::Type::getVoidTy(context);
+  AArch64TestRegisters regs = createAArch64TestRegisters(module);
+  llvm::Function *function = llvm::Function::Create(
+      llvm::FunctionType::get(voidType, {}, true),
+      llvm::GlobalValue::InternalLinkage, "aarch64_unrelated_i32_zero",
+      module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  llvm::AllocaInst *frame = builder.CreateAlloca(
+      llvm::ArrayType::get(i8Type, 128), nullptr, "notdec_stack.native");
+  frame->setAlignment(llvm::Align(16));
+  llvm::Value *spEntry = loadRegister(builder, regs.Sp, "sp", "sp.entry");
+  emitAArch64Saves(builder, module, frame, regs, /*fixedGp=*/4,
+                   /*fixedFp=*/8, /*gpTop=*/128, /*vrTop=*/128);
+  emitAArch64VaListFields(builder, module, frame, /*vaListOffset=*/8, spEntry,
+                          spEntry, spEntry, /*grOffs=*/-32, /*vrOffs=*/0);
+  builder.CreateStore(llvm::ConstantInt::get(i32Type, 0),
+                      emitFramePointer(builder, frame, 72));
+  builder.CreateStore(llvm::ConstantInt::get(i32Type, 0),
+                      emitFramePointer(builder, frame, 76));
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeVarArgRewriteSummary summary =
+      notdec::bin2llvm::runNativeVarArgRewrite(module);
+  llvm::CallInst *vaStart = findAArch64VaStartCall(*function);
+  uint64_t vaStartOffset = 0;
+  return expect(summary.FunctionsDetected == 1,
+                "unrelated i32 zero stores rejected valid va_list") &&
+         expect(summary.FunctionsRewritten == 1,
+                "unrelated i32 zero stores prevented rewrite") &&
+         expect(summary.VaListFieldStoresRemoved == 5 &&
+                    summary.VaStartCallsInserted == 1,
+                "unrelated i32 zero stores rewrite counts wrong") &&
+         expect(vaStart != nullptr &&
+                    framePointerOffsetForTest(
+                        vaStart->getArgOperand(0), frame, vaStartOffset) &&
+                    vaStartOffset == 8,
+                "unrelated i32 zero stores va_start target wrong") &&
+         expect(frameStoreInRange(*function, frame, 72, 80),
+                "unrelated i32 zero stores were unexpectedly removed") &&
+         expect(!frameStoreInRange(*function, frame, 8, 40),
+                "valid va_list field stores survived") &&
+         verifyOk(module,
+                  "module failed verifier after unrelated zero store test");
+}
+
+// 正例：8 个固定 GP 参 + 0 浮点变参的纯栈变参函数没有 x7 GP 入口保存，
+// __gr_offs == 0 && __vr_offs == 0 必须走普通纯栈路径而非 folded 模式。
+bool testAArch64FixedGpPureStackVarArgIsRewritten() {
+  llvm::LLVMContext context;
+  llvm::Module module("aarch64-vararg-fixed-gp-pure-stack", context);
+  module.setDataLayout("e-p:64:64");
+  attachAArch64TestAbi(module);
+  auto *i8Type = llvm::Type::getInt8Ty(context);
+  auto *voidType = llvm::Type::getVoidTy(context);
+  AArch64TestRegisters regs = createAArch64TestRegisters(module);
+  llvm::Function *function = llvm::Function::Create(
+      llvm::FunctionType::get(voidType, {}, true),
+      llvm::GlobalValue::InternalLinkage, "aarch64_fixed_gp_pure_stack",
+      module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  llvm::AllocaInst *frame = builder.CreateAlloca(
+      llvm::ArrayType::get(i8Type, 64), nullptr, "notdec_stack.native");
+  frame->setAlignment(llvm::Align(16));
+  llvm::Value *spEntry = loadRegister(builder, regs.Sp, "sp", "sp.entry");
+  emitAArch64VaListFields(builder, module, frame, /*vaListOffset=*/8, spEntry,
+                          spEntry, spEntry, /*grOffs=*/0, /*vrOffs=*/0);
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeVarArgRewriteSummary summary =
+      notdec::bin2llvm::runNativeVarArgRewrite(module);
+  std::optional<notdec::bin2llvm::NativeVarArgInfo> info =
+      notdec::bin2llvm::nativeVarArgInfo(*function);
+  llvm::CallInst *vaStart = findAArch64VaStartCall(*function);
+  uint64_t vaStartOffset = 0;
+  return expect(summary.FunctionsDetected == 1,
+                "fixed-GP pure-stack vararg was not detected") &&
+         expect(summary.FunctionsRewritten == 1,
+                "fixed-GP pure-stack vararg was not rewritten") &&
+         expect(info.has_value() && info->FixedGp == 8 &&
+                    info->FixedFp == 8 && info->VaListOffset == 8 &&
+                    info->SavedRegisters.empty(),
+                "fixed-GP pure-stack vararg recovered wrong info") &&
+         expect(vaStart != nullptr &&
+                    framePointerOffsetForTest(
+                        vaStart->getArgOperand(0), frame, vaStartOffset) &&
+                    vaStartOffset == 8,
+                "fixed-GP pure-stack va_start target wrong") &&
+         expect(!frameStoreInRange(*function, frame, 8, 40),
+                "fixed-GP pure-stack va_list field stores survived") &&
+         verifyOk(module,
+                  "module failed verifier after pure-stack vararg rewrite");
+}
+
+bool checkAArch64ScratchX0StoreKept(bool callAfterStore,
+                                    const char *caseName) {
+  llvm::LLVMContext context;
+  llvm::Module module(
+      callAfterStore ? "aarch64-vararg-scratch-x0-call"
+                     : "aarch64-vararg-scratch-x0-ret",
+      context);
+  module.setDataLayout("e-p:64:64");
+  attachAArch64TestAbi(module);
+  auto *i8Type = llvm::Type::getInt8Ty(context);
+  auto *voidType = llvm::Type::getVoidTy(context);
+  AArch64TestRegisters regs = createAArch64TestRegisters(module);
+  llvm::Function *callee = nullptr;
+  if (callAfterStore) {
+    callee = llvm::Function::Create(
+        llvm::FunctionType::get(voidType, {}, false),
+        llvm::GlobalValue::ExternalLinkage, "scratch_sink", module);
+  }
+  llvm::Function *function = llvm::Function::Create(
+      llvm::FunctionType::get(voidType, {}, true),
+      llvm::GlobalValue::InternalLinkage,
+      callAfterStore ? "aarch64_scratch_x0_call"
+                     : "aarch64_scratch_x0_ret",
+      module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  llvm::AllocaInst *frame = builder.CreateAlloca(
+      llvm::ArrayType::get(i8Type, 128), nullptr, "notdec_stack.native");
+  frame->setAlignment(llvm::Align(16));
+  llvm::Value *spEntry = loadRegister(builder, regs.Sp, "sp", "sp.entry");
+  emitAArch64Saves(builder, module, frame, regs, /*fixedGp=*/4,
+                   /*fixedFp=*/8, /*gpTop=*/128, /*vrTop=*/128);
+  emitAArch64VaListFields(builder, module, frame, /*vaListOffset=*/8, spEntry,
+                          spEntry, spEntry, /*grOffs=*/-32, /*vrOffs=*/0);
+  storeRegister(builder, regs.X[0], spEntry, "x0");
+  if (callAfterStore) {
+    builder.CreateCall(callee, {});
+  }
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeVarArgRewriteSummary summary =
+      notdec::bin2llvm::runNativeVarArgRewrite(module);
+  std::string messagePrefix = std::string(caseName) + ": ";
+  auto check = [&](bool condition, const char *suffix) {
+    std::string message = messagePrefix + suffix;
+    return expect(condition, message.c_str());
+  };
+  return check(summary.FunctionsDetected == 1,
+               "scratch x0 vararg was not detected") &&
+         check(summary.FunctionsRewritten == 1,
+               "scratch x0 vararg was not rewritten") &&
+         check(summary.RegisterSavesRemoved == 4 &&
+                   summary.VaListFieldStoresRemoved == 5,
+               "scratch x0 rewrite counts wrong") &&
+         check(hasStoreToRegister(*function, regs.X[0]),
+               "live scratch x0 store was incorrectly removed") &&
+         check(verifyOk(module,
+                        "module failed verifier after scratch x0 test"),
+               "module verification failed");
+}
+
+bool testAArch64ScratchX0StoreBeforeReturnIsKept() {
+  return checkAArch64ScratchX0StoreKept(/*callAfterStore=*/false,
+                                        "x0-store-before-ret");
+}
+
+bool testAArch64ScratchX0StoreBeforeCallIsKept() {
+  return checkAArch64ScratchX0StoreKept(/*callAfterStore=*/true,
+                                        "x0-store-before-call");
+}
+
+// 负例：入口块先改写 @x7 再存栈，该 store 不是入口参数保存，必须保守拒绝。
+bool testAArch64OverwrittenX7EntrySaveIsRejected() {
+  llvm::LLVMContext context;
+  llvm::Module module("aarch64-vararg-overwritten-x7", context);
+  module.setDataLayout("e-p:64:64");
+  attachAArch64TestAbi(module);
+  auto *i8Type = llvm::Type::getInt8Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *voidType = llvm::Type::getVoidTy(context);
+  AArch64TestRegisters regs = createAArch64TestRegisters(module);
+  llvm::Function *function = llvm::Function::Create(
+      llvm::FunctionType::get(voidType, {}, true),
+      llvm::GlobalValue::InternalLinkage, "aarch64_overwritten_x7",
+      module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  llvm::AllocaInst *frame = builder.CreateAlloca(
+      llvm::ArrayType::get(i8Type, 128), nullptr, "notdec_stack.native");
+  frame->setAlignment(llvm::Align(16));
+  llvm::Value *spEntry = loadRegister(builder, regs.Sp, "sp", "sp.entry");
+  storeRegister(builder, regs.X[7], llvm::ConstantInt::get(i64Type, 1), "x7");
+  llvm::Value *overwrittenX7 =
+      loadRegister(builder, regs.X[7], "x7", "saved.x7");
+  builder.CreateStore(overwrittenX7,
+                      emitFramePointer(builder, frame, 120));
+  emitAArch64VaListFields(builder, module, frame, /*vaListOffset=*/8, spEntry,
+                          spEntry, spEntry, /*grOffs=*/-8, /*vrOffs=*/0);
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeVarArgRewriteSummary summary =
+      notdec::bin2llvm::runNativeVarArgRewrite(module);
+  return expect(summary.FunctionsDetected == 0,
+                "overwritten x7 entry save was detected as vararg") &&
+         expect(summary.FunctionsRewritten == 0,
+                "overwritten x7 entry save was rewritten") &&
+         expect(!notdec::bin2llvm::isNativeVarArgFunction(*function) &&
+                    countVaStartCalls(*function) == 0,
+                "overwritten x7 entry save got vararg rewrite") &&
+         expect(hasStoreToRegister(*function, regs.X[7]) &&
+                    hasLoadFromRegister(*function, regs.X[7]) &&
+                    frameStoreInRange(*function, frame, 120, 128),
+                "overwritten x7 entry save stores reads or frame writes lost") &&
+         verifyOk(module,
+                  "module failed verifier after overwritten x7 test");
+}
+
+// 负例：序言保存区在保存后被其他 store 覆写，必须保守拒绝改写。
+bool testAArch64SaveAreaOverwrittenAfterPrologueIsRejected() {
+  llvm::LLVMContext context;
+  llvm::Module module("aarch64-vararg-save-area-overwritten", context);
+  module.setDataLayout("e-p:64:64");
+  attachAArch64TestAbi(module);
+  auto *i8Type = llvm::Type::getInt8Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *voidType = llvm::Type::getVoidTy(context);
+  AArch64TestRegisters regs = createAArch64TestRegisters(module);
+  llvm::Function *function = llvm::Function::Create(
+      llvm::FunctionType::get(voidType, {}, true),
+      llvm::GlobalValue::InternalLinkage, "aarch64_save_area_overwritten",
+      module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  llvm::AllocaInst *frame = builder.CreateAlloca(
+      llvm::ArrayType::get(i8Type, 128), nullptr, "notdec_stack.native");
+  frame->setAlignment(llvm::Align(16));
+  llvm::Value *spEntry = loadRegister(builder, regs.Sp, "sp", "sp.entry");
+  emitAArch64Saves(builder, module, frame, regs, /*fixedGp=*/4,
+                   /*fixedFp=*/8, /*gpTop=*/128, /*vrTop=*/128);
+  emitAArch64VaListFields(builder, module, frame, /*vaListOffset=*/8, spEntry,
+                          spEntry, spEntry, /*grOffs=*/-32, /*vrOffs=*/0);
+  builder.CreateStore(llvm::ConstantInt::get(i64Type, 0),
+                      emitFramePointer(builder, frame, 104));
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeVarArgRewriteSummary summary =
+      notdec::bin2llvm::runNativeVarArgRewrite(module);
+  return expect(summary.FunctionsDetected == 0,
+                "overwritten save area was detected as vararg") &&
+         expect(summary.FunctionsRewritten == 0,
+                "overwritten save area was rewritten") &&
+         expect(!notdec::bin2llvm::isNativeVarArgFunction(*function) &&
+                    countVaStartCalls(*function) == 0,
+                "overwritten save area got vararg rewrite") &&
+         expect(frameStoreInRange(*function, frame, 96, 128) &&
+                    frameStoreInRange(*function, frame, 8, 40),
+                "overwritten save area stores were unexpectedly removed") &&
+         verifyOk(module,
+                  "module failed verifier after overwritten save area test");
+}
+
+bool testAArch64FoldedGrTopLoadBeforeFields1IsSkipped() {
+  return checkAArch64FoldedSingleGpVaArgRejected(
+      /*emitFoldedLoad=*/true, /*emitExtraStateLoad=*/false,
+      /*emitVaListEscapeCall=*/false, "gr-top-load-before-fields1",
+      /*unfoldedViaGrTop=*/true, AArch64FoldedX2StoreMode::None,
+      /*grTopLoadBeforeFields1=*/true);
+}
+
+bool testAArch64FoldedAddressStoreAliasedByGepIsSkipped() {
+  return checkAArch64FoldedSingleGpVaArgRejected(
+      /*emitFoldedLoad=*/true, /*emitExtraStateLoad=*/false,
+      /*emitVaListEscapeCall=*/false, "gr-top-minus8-offset-gep-alias",
+      /*unfoldedViaGrTop=*/true,
+      AArch64FoldedX2StoreMode::OffsetGepAliasOverwrite);
+}
+
 } // namespace
 
 int main() {
@@ -6465,5 +6863,14 @@ int main() {
   ok &= testAArch64FoldedSingleGpViaGrTopWithDeadX2StoreIsRewritten();
   ok &= testAArch64FoldedSingleGpViaGrTopWithUncoveredX2StoreIsSkipped();
   ok &= testAArch64FoldedZeroOffsWithoutMatchingLoadIsSkipped();
+  ok &= testAArch64VaListFieldsOutOfOrderIsRewritten();
+  ok &= testAArch64UnrelatedAdjacentI32ZeroStoresAreIgnored();
+  ok &= testAArch64FixedGpPureStackVarArgIsRewritten();
+  ok &= testAArch64ScratchX0StoreBeforeReturnIsKept();
+  ok &= testAArch64ScratchX0StoreBeforeCallIsKept();
+  ok &= testAArch64OverwrittenX7EntrySaveIsRejected();
+  ok &= testAArch64SaveAreaOverwrittenAfterPrologueIsRejected();
+  ok &= testAArch64FoldedGrTopLoadBeforeFields1IsSkipped();
+  ok &= testAArch64FoldedAddressStoreAliasedByGepIsSkipped();
   return ok ? 0 : 1;
 }

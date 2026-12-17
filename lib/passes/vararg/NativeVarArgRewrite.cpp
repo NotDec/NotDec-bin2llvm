@@ -1238,6 +1238,14 @@ bool isCallerSavedScratchRegisterName(llvm::StringRef name) {
          name == "R11";
 }
 
+bool isAArch64RegisterInRange(llvm::StringRef name, unsigned maxIndex) {
+  if (name.size() != 2 || name[0] != 'x' || name[1] < '0' ||
+      name[1] > '9') {
+    return false;
+  }
+  return static_cast<unsigned>(name[1] - '0') <= maxIndex;
+}
+
 // llvm.* / notdec.* / notdec_native_* 是 lift/改写自己的辅助调用，不消费
 // native 寄存器值；其它调用（含间接调用）都会把 caller-saved 临时寄存器冲掉。
 bool isNativeHelperCall(const llvm::CallBase &call) {
@@ -1285,14 +1293,23 @@ ScratchScanResult scanScratchRegisterUses(
         return ScratchScanResult::Unsafe;
       }
       if (!isNativeHelperCall(*call)) {
+        // AArch64 的 x0..x8 可能是调用实参或间接返回地址；若在调用前没有
+        // 被完整覆写，旧值仍可能被消费，必须保守保留。x86_64 保持原行为。
+        if (isAArch64RegisterInRange(regGlobal.getName(), 8)) {
+          return ScratchScanResult::Unsafe;
+        }
         return ScratchScanResult::Safe;
       }
       continue;
     }
     if (llvm::isa<llvm::ReturnInst>(inst)) {
-      // RAX 是返回值寄存器，值可能被返回给调用者，必须保守保留。
-      return regGlobal.getName() == "RAX" ? ScratchScanResult::Unsafe
-                                          : ScratchScanResult::Safe;
+      // RAX 与 AArch64 x0..x7 是返回值/参数寄存器，值可能被返回给调用者，
+      // 必须保守保留。
+      if (regGlobal.getName() == "RAX" ||
+          isAArch64RegisterInRange(regGlobal.getName(), 7)) {
+        return ScratchScanResult::Unsafe;
+      }
+      return ScratchScanResult::Safe;
     }
   }
   return ScratchScanResult::Continue;
@@ -2265,6 +2282,7 @@ struct AArch64RegisterRead {
   llvm::StringRef Name;
   unsigned Width = 0;
   uint64_t BitOffset = 0;
+  llvm::GlobalVariable *Global = nullptr;
 };
 
 std::optional<AArch64RegisterRead> aarch64RegisterRead(llvm::Value *value) {
@@ -2275,7 +2293,8 @@ std::optional<AArch64RegisterRead> aarch64RegisterRead(llvm::Value *value) {
     auto *integer = llvm::dyn_cast<llvm::IntegerType>(load->getType());
     if (global != nullptr && global->hasMetadata("notdec.register") &&
         integer != nullptr) {
-      return AArch64RegisterRead{global->getName(), integer->getBitWidth(), 0};
+      return AArch64RegisterRead{global->getName(), integer->getBitWidth(), 0,
+                                 global};
     }
   }
   if (auto *call = llvm::dyn_cast<llvm::CallBase>(value)) {
@@ -2283,7 +2302,8 @@ std::optional<AArch64RegisterRead> aarch64RegisterRead(llvm::Value *value) {
         parseNativeRegisterPartialRead(*call);
     if (partial && partial->Global != nullptr) {
       return AArch64RegisterRead{partial->Global->getName(),
-                                 partial->ReadWidth, partial->BitOffset};
+                                 partial->ReadWidth, partial->BitOffset,
+                                 partial->Global};
     }
   }
   return std::nullopt;
@@ -2371,6 +2391,11 @@ bool isDeadFoldedAddressRegisterStore(llvm::StoreInst *regStore,
     }
     if (auto *store = llvm::dyn_cast<llvm::StoreInst>(&instruction)) {
       if (accessPointerIsRegister(store->getPointerOperand())) {
+        // 只有直接写 global 自身（0 偏移）且覆盖满宽才算完整覆写；
+        // 经非零偏移 GEP 别名到 global 的写保守放弃。
+        if (store->getPointerOperand()->stripPointerCasts() != global) {
+          return false;
+        }
         if (store->isVolatile() || store->isAtomic()) {
           return false;
         }
@@ -2475,11 +2500,35 @@ findAArch64Frame(llvm::Function &function) {
 std::optional<AArch64EntrySaves> collectAArch64EntrySaves(
     llvm::Function &function, llvm::AllocaInst *frame, uint64_t frameSize) {
   AArch64EntrySaves saves;
+  std::set<llvm::GlobalVariable *> writtenGlobals;
+  auto registerGlobalForPointer =
+      [](llvm::Value *pointer) -> llvm::GlobalVariable * {
+    if (pointer == nullptr || !pointer->getType()->isPointerTy()) {
+      return nullptr;
+    }
+    auto *global = llvm::dyn_cast<llvm::GlobalVariable>(
+        llvm::getUnderlyingObject(pointer->stripPointerCasts()));
+    if (global == nullptr || !global->hasMetadata("notdec.register")) {
+      return nullptr;
+    }
+    return global;
+  };
   llvm::BasicBlock &entry = function.getEntryBlock();
   for (llvm::Instruction &inst : entry) {
     if (auto *call = llvm::dyn_cast<llvm::CallBase>(&inst)) {
       if (!isNativeHelperCall(*call)) {
         break;
+      }
+      std::optional<NativeRegisterPartialWriteInfo> partial =
+          parseNativeRegisterPartialWrite(*call);
+      if (partial && partial->Global != nullptr) {
+        writtenGlobals.insert(partial->Global);
+      }
+    }
+    if (auto *registerStore = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+      if (llvm::GlobalVariable *global = registerGlobalForPointer(
+              registerStore->getPointerOperand())) {
+        writtenGlobals.insert(global);
       }
     }
     auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst);
@@ -2496,8 +2545,13 @@ std::optional<AArch64EntrySaves> collectAArch64EntrySaves(
     if (!read) {
       continue;
     }
+    if (read->Global != nullptr &&
+        writtenGlobals.count(read->Global) != 0) {
+      continue;
+    }
     const uint64_t offset = slot->second;
-    if (value->getType()->isIntegerTy(64) && read->Width == 64) {
+    if (value->getType()->isIntegerTy(64) && read->Width == 64 &&
+        read->BitOffset == 0) {
       int index = aarch64GpArgIndex(read->Name);
       if (index >= 0) {
         if (offset > frameSize || frameSize - offset < 8 ||
@@ -2759,7 +2813,9 @@ analyzeAArch64Function(llvm::Function &function) {
     std::optional<std::vector<AArch64VaListWindow>> parsed =
         parseAArch64VaListBlock(*block, frame, vaListOffset);
     if (!parsed) {
-      return std::nullopt;
+      // 相邻的常量 i32 store 可能只是无关的局部栈清零；该候选不是
+      // va_list 初始化时跳过它，而不是放弃整个函数。
+      continue;
     }
     for (AArch64VaListWindow &window : *parsed) {
       windows.push_back(std::move(window));
@@ -2807,15 +2863,6 @@ analyzeAArch64Function(llvm::Function &function) {
   if (!savedGpCountValue.has_value()) {
     return std::nullopt;
   }
-  // GCC -O1 对只消费单个整型变参的条件块会把 va_start(-offs) +
-  // va_arg(+offs) 折成 __gr_offs == 0 && __vr_offs == 0；此时实际保存区
-  // 只包含 1 个 GP 寄存器，固定参数下标仍由入口保存集合与 __gr_top 精确匹配。
-  const bool foldedSingleGpVaArgMode =
-      *savedGpCountValue == 0 && *savedFpCountValue == 0;
-  const uint64_t savedGpCount =
-      foldedSingleGpVaArgMode ? 1 : *savedGpCountValue;
-  const uint64_t savedFpCount =
-      foldedSingleGpVaArgMode ? 0 : *savedFpCountValue;
 
   std::optional<AArch64EntrySaves> entrySaves =
       collectAArch64EntrySaves(function, frame, frameSize);
@@ -2823,15 +2870,9 @@ analyzeAArch64Function(llvm::Function &function) {
     return std::nullopt;
   }
 
-  AArch64FunctionPlan plan;
-  plan.Function = &function;
-  plan.Frame = frame;
-  plan.FrameSize = frameSize;
-  plan.VaListWindows = std::move(windows);
-
   std::vector<std::optional<NativeStackAddress>> windowGpTopAddresses;
   std::vector<std::optional<NativeStackAddress>> windowVrTopAddresses;
-  for (const AArch64VaListWindow &window : plan.VaListWindows) {
+  for (const AArch64VaListWindow &window : windows) {
     windowGpTopAddresses.push_back(
         stackAddresses.addressForIntegerValue(
             window.Fields[1]->getValueOperand()));
@@ -2859,6 +2900,43 @@ analyzeAArch64Function(llvm::Function &function) {
         }
         return true;
       };
+
+  // GCC -O1 对只消费单个整型变参的条件块会把 va_start(-offs) +
+  // va_arg(+offs) 折成 __gr_offs == 0 && __vr_offs == 0；只有入口确实
+  // 存在一个能匹配 __gr_top 的单槽 GP 保存（如 x2/x7）时才进入折叠模式。
+  // 8 个固定 GP 参 + 0 浮点变参的纯栈函数没有任何入口保存，必须保持
+  // savedGpCount = 0 走普通纯栈路径。
+  bool foldedSingleGpVaArgMode = false;
+  if (*savedGpCountValue == 0 && *savedFpCountValue == 0) {
+    if (entrySaves->GpByIndex.size() == 1 &&
+        entrySaves->FloatByIndex.empty()) {
+      std::vector<AArch64SaveSegmentCandidate> singleSlotCandidates =
+          findAArch64SaveSegmentCandidates(entrySaves->GpByIndex, 1, 8,
+                                           frameSize);
+      for (const AArch64SaveSegmentCandidate &candidate :
+           singleSlotCandidates) {
+        if (topMatchesAllWindows(candidate.Top, windowGpTopAddresses)) {
+          foldedSingleGpVaArgMode = true;
+          break;
+        }
+      }
+    }
+    if (!foldedSingleGpVaArgMode &&
+        (!entrySaves->GpByIndex.empty() ||
+         !entrySaves->FloatByIndex.empty())) {
+      return std::nullopt;
+    }
+  }
+  const uint64_t savedGpCount =
+      foldedSingleGpVaArgMode ? 1 : *savedGpCountValue;
+  const uint64_t savedFpCount =
+      foldedSingleGpVaArgMode ? 0 : *savedFpCountValue;
+
+  AArch64FunctionPlan plan;
+  plan.Function = &function;
+  plan.Frame = frame;
+  plan.FrameSize = frameSize;
+  plan.VaListWindows = std::move(windows);
 
   const bool hasGpSaveArea = savedGpCount > 0;
   const bool hasFloatSaveArea = savedFpCount > 0;
@@ -3016,6 +3094,11 @@ analyzeAArch64Function(llvm::Function &function) {
       if (!offset || *offset != vaListOffset + 8) {
         return nullptr;
       }
+      if (load->getParent() != window.Block ||
+          window.Fields[1] == nullptr ||
+          !window.Fields[1]->comesBefore(load)) {
+        return nullptr;
+      }
       return load;
     };
     auto matchMinusEightValue =
@@ -3122,6 +3205,24 @@ analyzeAArch64Function(llvm::Function &function) {
       return false;
     }
     pointer = pointer->stripPointerCasts();
+    auto matchesGrTopLoadForAnyWindow = [&](llvm::Value *value) -> bool {
+      auto *load = llvm::dyn_cast<llvm::LoadInst>(value);
+      if (load == nullptr || load->isVolatile() || load->isAtomic() ||
+          !load->getType()->isIntegerTy(64)) {
+        return false;
+      }
+      std::optional<uint64_t> offset =
+          resolvedFrameOffset(load->getPointerOperand());
+      if (!offset) {
+        return false;
+      }
+      for (const AArch64VaListWindow &window : plan.VaListWindows) {
+        if (*offset == window.VaListOffset + 8) {
+          return true;
+        }
+      }
+      return false;
+    };
     llvm::Value *integer = nullptr;
     if (auto *intToPtr = llvm::dyn_cast<llvm::IntToPtrInst>(pointer)) {
       integer = intToPtr->getOperand(0);
@@ -3137,7 +3238,7 @@ analyzeAArch64Function(llvm::Function &function) {
       if (intToPtr == nullptr) {
         return false;
       }
-      integer = intToPtr->getOperand(0);
+      return matchesGrTopLoadForAnyWindow(intToPtr->getOperand(0));
     } else {
       return false;
     }
@@ -3166,22 +3267,7 @@ analyzeAArch64Function(llvm::Function &function) {
     } else {
       return false;
     }
-    auto *load = llvm::dyn_cast<llvm::LoadInst>(base);
-    if (load == nullptr || load->isVolatile() || load->isAtomic() ||
-        !load->getType()->isIntegerTy(64)) {
-      return false;
-    }
-    std::optional<uint64_t> offset =
-        resolvedFrameOffset(load->getPointerOperand());
-    if (!offset) {
-      return false;
-    }
-    for (const AArch64VaListWindow &window : plan.VaListWindows) {
-      if (*offset == window.VaListOffset + 8) {
-        return true;
-      }
-    }
-    return false;
+    return matchesGrTopLoadForAnyWindow(base);
   };
 
   std::set<llvm::LoadInst *> foldedSingleGpVaArgLoads;
@@ -3401,43 +3487,84 @@ analyzeAArch64Function(llvm::Function &function) {
   // Soundness 护栏：保存区偏移上的直接静态 load 可能是手写读保存区，
   // 保守跳过整个函数；va_list 自身访问不在保存区内（上面已检查不重叠）。
   // GCC -O1 单 GP 折叠形态只放行前面已登记的 FoldedSingleGpVaArgLoad。
+  std::set<llvm::StoreInst *> entrySaveStoreSet;
+  for (const AArch64SaveStore &save : plan.GpSaves) {
+    if (save.Store != nullptr) {
+      entrySaveStoreSet.insert(save.Store);
+    }
+  }
+  for (const AArch64SaveStore &save : plan.FloatSaves) {
+    if (save.Store != nullptr) {
+      entrySaveStoreSet.insert(save.Store);
+    }
+  }
   for (llvm::Instruction &inst : llvm::instructions(function)) {
     auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst);
-    if (load == nullptr) {
+    if (load != nullptr) {
+      std::optional<uint64_t> loadStart;
+      std::optional<std::pair<llvm::AllocaInst *, uint64_t>> slot =
+          frameSlot(load->getPointerOperand());
+      if (slot && slot->first == frame && slot->second < frameSize) {
+        loadStart = slot->second;
+      } else {
+        std::optional<NativeStackAddress> address =
+            stackAddresses.addressForPointer(load->getPointerOperand());
+        if (address && address->Kind == NativeStackAddressKind::NativeFrame &&
+            address->Base == frame && address->Offset >= 0 &&
+            static_cast<uint64_t>(address->Offset) < frameSize) {
+          loadStart = static_cast<uint64_t>(address->Offset);
+        }
+      }
+      if (foldedSingleGpVaArgMode &&
+          foldedSingleGpVaArgLoads.count(load) == 0 &&
+          isFoldedGrTopMinus8PointerForAnyWindow(load->getPointerOperand())) {
+        return std::nullopt;
+      }
+      if (!loadStart.has_value()) {
+        continue;
+      }
+      uint64_t loadEnd =
+          *loadStart + aarch64AccessByteSize(load->getType(), layout);
+      bool overlaps =
+          (hasGpSaveArea && *loadStart < gpTop && gpStart < loadEnd) ||
+          (hasFloatSaveArea && *loadStart < vrTop && vrStart < loadEnd);
+      if (overlaps) {
+        if (foldedSingleGpVaArgMode &&
+            foldedSingleGpVaArgLoads.count(load) != 0) {
+          continue;
+        }
+        return std::nullopt;
+      }
       continue;
     }
-    std::optional<uint64_t> loadStart;
+    auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst);
+    if (store == nullptr || entrySaveStoreSet.count(store) != 0) {
+      continue;
+    }
+    std::optional<uint64_t> storeStart;
     std::optional<std::pair<llvm::AllocaInst *, uint64_t>> slot =
-        frameSlot(load->getPointerOperand());
+        frameSlot(store->getPointerOperand());
     if (slot && slot->first == frame && slot->second < frameSize) {
-      loadStart = slot->second;
+      storeStart = slot->second;
     } else {
       std::optional<NativeStackAddress> address =
-          stackAddresses.addressForPointer(load->getPointerOperand());
+          stackAddresses.addressForPointer(store->getPointerOperand());
       if (address && address->Kind == NativeStackAddressKind::NativeFrame &&
           address->Base == frame && address->Offset >= 0 &&
           static_cast<uint64_t>(address->Offset) < frameSize) {
-        loadStart = static_cast<uint64_t>(address->Offset);
+        storeStart = static_cast<uint64_t>(address->Offset);
       }
     }
-    if (foldedSingleGpVaArgMode &&
-        foldedSingleGpVaArgLoads.count(load) == 0 &&
-        isFoldedGrTopMinus8PointerForAnyWindow(load->getPointerOperand())) {
-      return std::nullopt;
-    }
-    if (!loadStart.has_value()) {
+    if (!storeStart.has_value()) {
       continue;
     }
-    uint64_t loadEnd =
-        *loadStart + aarch64AccessByteSize(load->getType(), layout);
+    uint64_t storeEnd =
+        *storeStart +
+        aarch64AccessByteSize(store->getValueOperand()->getType(), layout);
     bool overlaps =
-        (hasGpSaveArea && *loadStart < gpTop && gpStart < loadEnd) ||
-        (hasFloatSaveArea && *loadStart < vrTop && vrStart < loadEnd);
+        (hasGpSaveArea && *storeStart < gpTop && gpStart < storeEnd) ||
+        (hasFloatSaveArea && *storeStart < vrTop && vrStart < storeEnd);
     if (overlaps) {
-      if (foldedSingleGpVaArgMode &&
-          foldedSingleGpVaArgLoads.count(load) != 0) {
-        continue;
-      }
       return std::nullopt;
     }
   }
@@ -3522,9 +3649,15 @@ void applyAArch64Plan(AArch64FunctionPlan &plan,
     if (window.OrderedFieldStores.empty() || window.Fields[0] == nullptr) {
       continue;
     }
-    llvm::Value *vaListPointer =
-        window.Fields[0]->getPointerOperand();
     llvm::IRBuilder<> builder(window.OrderedFieldStores.front());
+    llvm::Value *vaListPointer =
+        window.VaListOffset == 0
+            ? static_cast<llvm::Value *>(plan.Frame)
+            : builder.CreateInBoundsGEP(
+                  llvm::Type::getInt8Ty(context), plan.Frame,
+                  llvm::ConstantInt::get(llvm::Type::getInt64Ty(context),
+                                         window.VaListOffset),
+                  "va_list.ptr");
     builder.CreateCall(vaStart, {vaListPointer});
     ++summary.VaStartCallsInserted;
 

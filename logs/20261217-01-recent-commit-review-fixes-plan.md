@@ -127,3 +127,55 @@
   - `./build/bin/native_pe_test`：exit 0（`127 passed, 0 failed`，含 `testWin64ChkstkConstantSubFold` 与 `testWin64MsvcGsCookieCleanupGuardsSaltAndRcxLiveness`）
   - `./build/bin/native_register_stack_test`：exit 0
 - 审计结论：`foldWin64ChkstkCalls` 安全接收 `llvm::Value *`、`isWin64StableSaltRegister` + `registerUnmodifiedBetween(*lhsLoad, *rhsLoad, ...)` + 支配/同块序校验、`registerDeadAfterInstruction(call, *rcxGlobal, &abi)` 前置守卫、以及 `lowerBinary` 移位前按原始 `rhsRaw` 判 overshift 均严密无误，线性快进合入 `main`。
+
+---
+
+## 工单 3：AArch64 vararg Soundness 与边界修复（`fix/aarch64-vararg-review-soundness`）
+
+### 根因与精确修改规格
+
+1. **`lib/passes/vararg/NativeVarArgRewrite.cpp` — `applyAArch64Plan`（约 L3518–L3550）**
+   - 根因：`llvm.va_start` 插在 `window.OrderedFieldStores.front()`，但参数 `vaListPointer` 取自 `window.Fields[0]->getPointerOperand()`。当 5 个字段 store 乱序（如先写 `+24/+28` 再计算 `Fields[0]` 的 GEP）时，`va_start` 会插在 GEP 定义之前，触发 LLVM Verifier 支配错误。
+   - 修改：在 `builder`（位于 `window.OrderedFieldStores.front()`）处直接从入口块 `plan.Frame` 构造 `vaListPointer`（`window.VaListOffset == 0` 用 `plan.Frame`，否则 `CreateInBoundsGEP(i8, plan.Frame, i64(window.VaListOffset))`），供 `va_start` 与 `CreateVAArg` 共用。
+
+2. **`lib/passes/vararg/NativeVarArgRewrite.cpp` — `scanScratchRegisterUses`（约 L1259–L1299）**
+   - 根因：AArch64 的 `x0..x18` 加入 `isCallerSavedScratchRegisterName` 后，遇 `ReturnInst` 只保护 `"RAX"`（漏保护 `x0..x7`），遇普通 `CallBase` 直接返回 `Safe`（漏保护未经覆写即流向调用实参的 `x0..x8`）。
+   - 修改：`ReturnInst` 分支补充保护 AArch64 返回寄存器 `x0..x7`（返回 `Unsafe`）；`!isNativeHelperCall(*call)` 分支对 AArch64 实参/间接返回寄存器 `x0..x8` 返回 `Unsafe`（若调用前有覆写，前面 `StoreInst` 分支已提前返回 `Safe`）。
+
+3. **`lib/passes/vararg/NativeVarArgRewrite.cpp` — 入口保存前覆写与保存区非序言 store 护栏（约 L2475–L2545, L3400–L3445）**
+   - 根因：`collectAArch64EntrySaves` 未跟踪入口块中已写入的 `@x0..@x7`/`@z0..@z7`，可能把修改后的寄存器 spill 误当入口变参保存；保存区护栏仅检查重叠 `LoadInst` 未检查重叠非序言 `StoreInst`，若保存区在序言后被覆写，改写为 `va_start`/`va_arg` 会静默改变语义。
+   - 修改：在 `collectAArch64EntrySaves` 中记录已写寄存器集合（`StoreInst` 与 `partial_write`），已写过的寄存器不再计为入口保存，同时在 GP `partial_read` 分支补齐 `read->BitOffset == 0`；在保存区护栏（L3404–L3443）同步拒绝任何与 `[gpStart, gpTop)` 或 `[vrStart, vrTop)` 重叠的非序言 `StoreInst`（排除 `entrySaveStoreSet` 自身）。
+
+4. **`lib/passes/vararg/NativeVarArgRewrite.cpp` — `isDeadFoldedAddressRegisterStore`（约 L2350–L2385）**
+   - 根因：后续覆写检查用 `accessPointerIsRegister`（基于 `getUnderlyingObject` 会剥掉 GEP），非零偏移 GEP store 可能被误判为完整覆写。
+   - 修改：仅当 `otherStore->getPointerOperand()->stripPointerCasts() == global` 且写宽覆盖满宽时判定完整覆写；若经非零偏移 GEP 别名到 `global` 则保守返回 `false`。
+
+5. **`lib/passes/vararg/NativeVarArgRewrite.cpp` — `matchFoldedGrTopMinus8Pointer` 与 `isFoldedGrTopMinus8PointerForAnyWindow`（约 L3005–L3170）**
+   - 根因：`isGrTopLoad` 未检查 `grTopLoad->getParent() == window.Block` 及 `window.Fields[1]->comesBefore(grTopLoad)`；`isFoldedGrTopMinus8PointerForAnyWindow` 的 GEP `-8` 分支将 `intToPtr->getOperand(0)` 赋给 `integer` 后又落入 `sub 8` 检查，实际匹配了 `gr_top - 16`。
+   - 修改：在 `isGrTopLoad` 中补齐同块与顺序检查；抽出共享 helper 或直接修复 GEP `-8` 分支，使其在匹配 `gep(inttoptr(grTopLoad), -8)` 时直接返回 `true`。
+
+6. **`lib/passes/vararg/NativeVarArgRewrite.cpp` — 候选筛选与纯栈变参误判（约 L2700–L2825）**
+   - 根因：任意相邻两个 `store i32 0` 栈写进入 `candidateKeys` 后在 `parseAArch64VaListBlock` 返回 `std::nullopt` 会直接 `return std::nullopt` 放弃整个函数；`*savedGpCountValue == 0 && *savedFpCountValue == 0` 无条件设 `savedGpCount = 1` 进入 folded 模式，误伤“8 个固定 GP 参 + 0 浮点变参”的合法纯栈变参函数。
+   - 修改：`parseAArch64VaListBlock` 返回 `std::nullopt` 时跳过该无关候选（`continue`）而非放弃整个函数；`*savedGpCountValue == 0 && *savedFpCountValue == 0` 时仅当入口确实存在 `x7` 单槽 GP 入口保存（且不存在纯栈普通模式所需条件）时才启用 `foldedSingleGpVaArgMode`，否则保持 `savedGpCount = 0` 走普通纯栈变参模式。
+
+### 允许修改的文件白名单
+- `lib/passes/vararg/NativeVarArgRewrite.cpp`
+- `tests/native_register_vararg_test.cpp`
+
+### 单元测试规格（`tests/native_register_vararg_test.cpp`）
+1. 正例：AArch64 `va_list` 5 个字段 store 乱序（先写 `+24/+28` 再计算 `Fields[0]` GEP 并写 `+0`），验证 `llvm.va_start` 插入后通过 LLVM verifier（支配关系合法）。
+2. 正例：AArch64 函数除合法 `va_list` 外另有相邻两个 `store i32 0` 局部清零，验证不被误拒且正确改写。
+3. 正例：AArch64 8 个固定 GP 参 + 0 浮点变参（`__gr_offs = 0`, `__vr_offs = 0` 且无 `x7` 变参保存），验证按普通纯栈变参改写而非误入 folded 模式失败。
+4. 负例 1：AArch64 中转寄存器 `@x0` 写入后未经覆写直接流向 `ret` 或普通 `call`，验证不误删 `@x0` 的 store。
+5. 负例 2：AArch64 入口块先改写 `@x7` 再存栈，或序言保存区在保存后被其他 `store` 覆写，验证保守拒绝改写。
+6. 负例 3：AArch64 folded `va_arg` 中 `grTopLoad` 位于 `window.Fields[1]` 之前（或非零偏移 GEP 写别名到地址寄存器），验证保守拒绝。
+
+### 轻量验收命令
+- `ninja -C build native_register_vararg_test`
+- `./build/bin/native_register_vararg_test`
+
+### 工单 3 验收与合流结论（已通过）
+- 实际修改文件：`lib/passes/vararg/NativeVarArgRewrite.cpp`、`tests/native_register_vararg_test.cpp`（无越界文件）。
+- 独立复跑结果：
+  - `./build/bin/native_register_vararg_test`：exit 0（全部 79 个顶层用例通过，含 9 个新增正/负例：`testAArch64VaListFieldsOutOfOrderIsRewritten`、`testAArch64UnrelatedAdjacentI32ZeroStoresAreIgnored`、`testAArch64FixedGpPureStackVarArgIsRewritten`、`testAArch64ScratchX0StoreBeforeReturnIsKept`、`testAArch64ScratchX0StoreBeforeCallIsKept`、`testAArch64OverwrittenX7EntrySaveIsRejected`、`testAArch64SaveAreaOverwrittenAfterPrologueIsRejected`、`testAArch64FoldedGrTopLoadBeforeFields1IsSkipped`、`testAArch64FoldedAddressStoreAliasedByGepIsSkipped`）。
+- 审计结论：6 处 AArch64 vararg soundness 与边界修复全部符合规格，无越界改动，线性快进合入 `main`。
