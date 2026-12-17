@@ -51,7 +51,8 @@
    - 从该 `.jsonl` 只提取最终报告核对证据包，并按分级回读审计（见 `workflow/DSH-AGENT.md` §6.1 第 5 条）：先看 `git -C "$WT" status -s` 与 `git -C "$WT" diff --stat`，再按文件分段读 `git diff -- <file>` 审查 soundness、边界条件与代码风格（白名单外文件一经出现即全量读）；全部回读输出限行，禁止整文件 `cat` 大体积 `out.ll`/完整编译日志（用定向 `grep` 抽检）；
    - 独立复跑最小相关目标单元测试，以及对日志中的 1 个代表性 Bench case 做增量重跑与 `--register-read-audit` / 真实 IR 语义核对（不重复全量验证）；
    - 若审计未通过：分析问题后向 `dsh` 下发新的聚焦纠偏工单（默认新开独立 session），直到完全通过。
-5. 将改动摘要、测试结果、复现 case 前后指标对比与 IR 抽检结论追加写入 `$WT/logs/YYYYMMDD-NN-<topic>-plan.md` 末尾（若工单同时修改了非 git 管理的 `/sn640/NotDec-bin2llvm-Bench/scripts/` 脚本，也须一并完成 diff 审计、复测验证并在日志中记录修改路径与验收结论），并在 `$WT` 中完成本地提交：
+5. **提交前独立复审（新开只读 `dsh` session）**：在执行本地提交之前，在 `$WT` 下新开一个独立的**只读** `dsh` session（不复用旧 `--session-id`，明确禁止修改任何文件，输出至独立的 `/tmp/dsh-<branch>-review.jsonl`），让它结合 `git diff` 与相关上下文独立思考当前实现的技术路径与思路是否正确、是否存在 soundness 漏洞、边界遗漏或配套路径不一致。Reviewer 审阅其反馈：认可的问题下发聚焦工单给 `dsh` 修完并复测，确认无误后再提交。
+6. 将改动摘要、测试结果、复现 case 前后指标对比与 IR 抽检结论追加写入 `$WT/logs/YYYYMMDD-NN-<topic>-plan.md` 末尾（若工单同时修改了非 git 管理的 `/sn640/NotDec-bin2llvm-Bench/scripts/` 脚本，也须一并完成 diff 审计、复测验证并在日志中记录修改路径与验收结论），并在 `$WT` 中完成本地提交：
    ```bash
    git -C "$WT" add <modified files>
    git -C "$WT" commit -m "<conventional commit message>"
