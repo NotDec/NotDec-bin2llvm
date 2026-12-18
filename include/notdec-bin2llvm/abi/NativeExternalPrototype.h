@@ -49,6 +49,7 @@ struct NativeCallsiteHint {
 // the active ABI when SummarySSA rewrites call signatures.
 struct NativeExternalPrototype {
   enum class ValueType {
+    I8,
     I32,
     I64,
     // Width comes from the LLVM module DataLayout.  This covers pointer

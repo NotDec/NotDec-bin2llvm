@@ -28,6 +28,7 @@
 #include <LIEF/PE/Parser.hpp>
 #include <LIEF/PE/Section.hpp>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
@@ -1455,6 +1456,153 @@ bool testWin64MsvcGsCookieCleanupGuardsSaltAndRcxLiveness(
   return ok;
 }
 
+bool testWin64MemsetSecondArgumentIsI8(const std::string &winCspecPath) {
+  std::string error;
+  std::optional<NativeAbiSpec> abi =
+      parseGhidraCspecDefaultAbi(winCspecPath, error);
+  if (!check(abi.has_value() && isX86_64Win64Abi(*abi),
+             "Win64 memset i8 test parses Win64 ABI")) {
+    return false;
+  }
+  llvm::LLVMContext context;
+  llvm::Module module("win64-memset-i8", context);
+  module.setDataLayout("e-p:64:64");
+  attachNativeAbiMetadata(module, *abi);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::Type *i32 = llvm::Type::getInt32Ty(context);
+  llvm::Type *i8 = llvm::Type::getInt8Ty(context);
+  llvm::Type *voidTy = llvm::Type::getVoidTy(context);
+  llvm::GlobalVariable *rcx = createTestRegisterGlobal(module, "RCX");
+  llvm::GlobalVariable *rdx = createTestRegisterGlobal(module, "RDX");
+  llvm::GlobalVariable *r8 = createTestRegisterGlobal(module, "R8");
+  llvm::Function *atoiFn = llvm::Function::Create(
+      llvm::FunctionType::get(i32, {}, false),
+      llvm::GlobalValue::ExternalLinkage, "atoi", module);
+  llvm::Function *memsetFn = llvm::Function::Create(
+      llvm::FunctionType::get(voidTy, {}, false),
+      llvm::GlobalValue::ExternalLinkage, "memset", module);
+  llvm::Function *caller = llvm::Function::Create(
+      llvm::FunctionType::get(voidTy, {}, false),
+      llvm::GlobalValue::InternalLinkage, "memset_i8_caller", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::IRBuilder<> builder(entry);
+  builder.CreateCall(atoiFn);
+  builder.CreateStore(llvm::ConstantInt::get(i64, 0x1000), rcx);
+  llvm::Function *partialWrite8 =
+      getOrInsertNativeRegisterPartialWrite(module, rdx->getType(), i8, 64, 8);
+  builder.CreateCall(partialWrite8,
+                     {rdx, llvm::ConstantInt::get(i8, 1),
+                      llvm::ConstantInt::get(i64, 0)});
+  builder.CreateStore(llvm::ConstantInt::get(i64, 16), r8);
+  builder.CreateCall(memsetFn);
+  builder.CreateRetVoid();
+
+  runNativeLocalRegisterSSA(module);
+  runNativeRegisterInterfaceRewrite(module);
+
+  memsetFn = module.getFunction("memset");
+  caller = module.getFunction("memset_i8_caller");
+  atoiFn = module.getFunction("atoi");
+  bool ok = check(memsetFn != nullptr && caller != nullptr,
+                  "Win64 memset i8 test keeps memset and caller");
+  ok &= check(atoiFn != nullptr,
+              "Win64 memset i8 test keeps atoi clobber call");
+  ok &= check(memsetFn != nullptr &&
+                  memsetFn->getFunctionType()->getNumParams() == 3 &&
+                  memsetFn->getFunctionType()->getParamType(0)->isIntegerTy(64) &&
+                  memsetFn->getFunctionType()->getParamType(1)->isIntegerTy(8) &&
+                  memsetFn->getFunctionType()->getParamType(2)->isIntegerTy(64),
+              "memset declaration is typed as (i64, i8, i64)");
+  const llvm::CallBase *memsetCall = nullptr;
+  if (caller != nullptr) {
+    for (const llvm::Instruction &inst : llvm::instructions(*caller)) {
+      if (const auto *call = llvm::dyn_cast<llvm::CallBase>(&inst)) {
+        if (call->getCalledFunction() == memsetFn) {
+          memsetCall = call;
+        }
+      }
+    }
+  }
+  ok &= check(memsetCall != nullptr && memsetCall->arg_size() == 3 &&
+                  memsetCall->getFunctionType()->getParamType(1)->isIntegerTy(8),
+              "memset callsite signature has i8 second parameter");
+  ok &= check(caller != nullptr && !hasRegisterRead(*caller, rdx),
+              "memset callsite leaves no RDX register read");
+  ok &= check(caller != nullptr &&
+                  !llvm::verifyFunction(*caller, &llvm::errs()),
+              "memset i8 rewritten function verifies");
+  return ok;
+}
+
+bool testExternalPrototypeI8AndPosixTypes() {
+  using ValueType = NativeExternalPrototype::ValueType;
+  const NativeExternalPrototypeMap &prototypes =
+      defaultNativeExternalPrototypes();
+  auto hasParams = [](const NativeExternalPrototype &prototype,
+                      std::initializer_list<ValueType> expected) {
+    return prototype.TypedParams.size() == expected.size() &&
+           std::equal(prototype.TypedParams.begin(),
+                      prototype.TypedParams.end(), expected.begin(),
+                      expected.end());
+  };
+  bool ok = true;
+  ok &= check(hasParams(prototypes.at("memset"),
+                        {ValueType::PointerSized, ValueType::I8,
+                         ValueType::PointerSized}) &&
+                  prototypes.at("memset").TypedReturn ==
+                      ValueType::PointerSized,
+              "memset second parameter is I8");
+  ok &= check(hasParams(prototypes.at("memchr"),
+                        {ValueType::PointerSized, ValueType::I8,
+                         ValueType::PointerSized}) &&
+                  prototypes.at("memchr").TypedReturn ==
+                      ValueType::PointerSized,
+              "memchr second parameter is I8");
+  struct PosixExpected {
+    const char *Name;
+    std::initializer_list<ValueType> Params;
+  };
+  const PosixExpected posix[] = {
+      {"close", {ValueType::I32}},
+      {"dup", {ValueType::I32}},
+      {"dup2", {ValueType::I32, ValueType::I32}},
+      {"dup3", {ValueType::I32, ValueType::I32, ValueType::I32}},
+      {"fcntl", {ValueType::I32, ValueType::I32}},
+      {"fcntl64", {ValueType::I32, ValueType::I32}},
+      {"mkostemp", {ValueType::PointerSized, ValueType::I32}},
+      {"mkostemp64", {ValueType::PointerSized, ValueType::I32}},
+      {"open", {ValueType::PointerSized, ValueType::I32}},
+      {"open64", {ValueType::PointerSized, ValueType::I32}},
+      {"openat",
+       {ValueType::I32, ValueType::PointerSized, ValueType::I32}},
+  };
+  for (const PosixExpected &expected : posix) {
+    const NativeExternalPrototype &prototype = prototypes.at(expected.Name);
+    ok &= check(hasParams(prototype, expected.Params) &&
+                    prototype.TypedReturn == ValueType::I32,
+                std::string(expected.Name) +
+                    " has exact typed params and I32 return");
+  }
+
+  llvm::Expected<llvm::json::Value> parsed = llvm::json::parse(
+      R"({"custom_i8": {"fixed_args": 1, "params": ["i8"], "return": "i8"}})");
+  ok &= check(static_cast<bool>(parsed), "i8 prototype JSON parses");
+  NativeExternalPrototypeMap custom;
+  std::string error;
+  const llvm::json::Object *object =
+      parsed ? parsed->getAsObject() : nullptr;
+  ok &= check(object != nullptr &&
+                  parseNativeExternalPrototypesObject(*object, custom, error),
+              "i8 typed prototype JSON object parses");
+  auto it = custom.find("custom_i8");
+  ok &= check(it != custom.end() &&
+                  hasParams(it->second, {ValueType::I8}) &&
+                  it->second.TypedReturn == ValueType::I8,
+              "i8 typed prototype preserves I8 param and return");
+  return ok;
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -1485,6 +1633,8 @@ int main(int argc, char **argv) {
   testWin64MsvcGsCookieCleanupRemovesCheckAndHelpers(winCspec);
   testWin64MsvcGsCookieCleanupSkipsNonMatchingHelper(winCspec);
   testWin64MsvcGsCookieCleanupGuardsSaltAndRcxLiveness(winCspec);
+  testWin64MemsetSecondArgumentIsI8(winCspec);
+  testExternalPrototypeI8AndPosixTypes();
   std::cout << "checks: " << PassedChecks << " passed, " << FailedChecks
             << " failed\n";
   return FailedChecks == 0 ? EXIT_SUCCESS : EXIT_FAILURE;

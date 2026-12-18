@@ -164,7 +164,7 @@ struct CalleeStackInfo {
 //   stack_args = max(0, fixedGP + varargInt - 6)
 //              + max(0, fixedXMM + varargFloat - 8),  D = stack_args * 8
 // 缺省一侧的变参个数按 0 计；两侧都缺省则不推导。有类型表的原型逐项
-// 分类（非 Float/Double/I32/I64/PointerSized 直接放弃）；无类型表时按
+// 分类（非 Float/Double/I32/I64/PointerSized/I8 直接放弃）；无类型表时按
 // 默认表惯例把固定实参记为 GP（printf 家族的固定参均为 GP）。无论哪条
 // 路径，调用方都还要做 D % 16 == 8 且 D == -currentDelta - 8 的精确
 // 布局等式校验，不匹配即保守拒绝。
@@ -387,6 +387,7 @@ hintedCallsiteStackBytes(const llvm::CallBase &call,
       case NativeExternalPrototype::ValueType::I32:
       case NativeExternalPrototype::ValueType::I64:
       case NativeExternalPrototype::ValueType::PointerSized:
+      case NativeExternalPrototype::ValueType::I8:
         ++fixedGP;
         break;
       default:
@@ -3510,6 +3511,7 @@ private:
         case NativeExternalPrototype::ValueType::I32:
         case NativeExternalPrototype::ValueType::I64:
         case NativeExternalPrototype::ValueType::PointerSized:
+        case NativeExternalPrototype::ValueType::I8:
           ++fixedGP;
           break;
         default:

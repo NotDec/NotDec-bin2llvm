@@ -1336,6 +1336,17 @@ private:
       }
       SignatureShape shape =
           shapeForKnownExternal(function, Units, Abi, Prototypes);
+      // 接口重建按 llvmType 精确收窄整数输入槽的观察位宽（例如 I8 只观察
+      // 低 8 位），局部 SSA/原型推断阶段仍需保留字宽 ABI 槽给 planned ranges
+      // 和 vararg 去重使用。
+      for (NativeSignatureSlot &slot : shape.Params) {
+        if (slot.Kind == NativeSignatureSlotKind::IntegerRegister &&
+            slot.Unit != nullptr && slot.LlvmType != nullptr &&
+            slot.LlvmType->isIntegerTy()) {
+          slot.SizeBits = std::min<uint64_t>(
+              slot.SizeBits, slot.LlvmType->getIntegerBitWidth());
+        }
+      }
       if (shape.Params.empty() && shape.Returns.empty()) {
         continue;
       }
@@ -4196,15 +4207,15 @@ private:
     llvm::CallInst *newCall = builder.CreateCall(newCallee, args);
     newCall->setCallingConv(call.getCallingConv());
     if (!call.getType()->isVoidTy()) {
-      if (newCall->getType()->isVoidTy()) {
-        // 旧调用有返回值、新调用没有：返回值无使用者时可以安全改写成 void；
-        // 仍被使用时无法替换，保留旧调用。
-        if (!call.use_empty()) {
-          newCall->eraseFromParent();
-          return;
-        }
+      if (call.use_empty()) {
+        // 返回值无使用者：新调用无论返回 void 还是不同类型都可安全替换。
       } else if (newCall->getType() == call.getType()) {
         call.replaceAllUsesWith(newCall);
+      } else if (call.getType()->isIntegerTy() &&
+                 newCall->getType()->isIntegerTy()) {
+        llvm::Value *adapted =
+            builder.CreateZExtOrTrunc(newCall, call.getType());
+        call.replaceAllUsesWith(adapted);
       } else {
         newCall->eraseFromParent();
         return;

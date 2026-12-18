@@ -1300,6 +1300,8 @@ Object selectorArrayToJson(
 
 StringRef prototypeValueTypeName(NativeExternalPrototype::ValueType Type) {
   switch (Type) {
+  case NativeExternalPrototype::ValueType::I8:
+    return "i8";
   case NativeExternalPrototype::ValueType::I32:
     return "i32";
   case NativeExternalPrototype::ValueType::I64:
