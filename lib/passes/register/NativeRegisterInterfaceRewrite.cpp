@@ -23,6 +23,7 @@
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Metadata.h"
 #include "llvm/IR/Module.h"
+#include "llvm/IR/ValueHandle.h"
 #include "llvm/Passes/PassBuilder.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Transforms/InstCombine/InstCombine.h"
@@ -227,6 +228,28 @@ bool rangesOverlap(int64_t lhsOffset, uint64_t lhsSize, int64_t rhsOffset,
          rhsOffset < lhsOffset + static_cast<int64_t>(lhsSize);
 }
 
+bool isClosedCycleValueTransferInstruction(const llvm::Instruction *inst) {
+  if (inst == nullptr) {
+    return false;
+  }
+  if (llvm::isa<llvm::PHINode>(inst) || llvm::isa<llvm::SelectInst>(inst) ||
+      llvm::isa<llvm::TruncInst>(inst) || llvm::isa<llvm::ZExtInst>(inst)) {
+    return true;
+  }
+  if (const auto *bin = llvm::dyn_cast<llvm::BinaryOperator>(inst)) {
+    switch (bin->getOpcode()) {
+    case llvm::Instruction::Or:
+    case llvm::Instruction::And:
+    case llvm::Instruction::Shl:
+    case llvm::Instruction::LShr:
+      return true;
+    default:
+      return false;
+    }
+  }
+  return false;
+}
+
 using FrameStoresByBlock =
     std::map<const llvm::BasicBlock *, std::vector<FrameStoreRange>>;
 
@@ -363,7 +386,8 @@ uint64_t eraseDeadNativeFrameSaves(
     }
     for (llvm::AllocaInst *frame : frames) {
       // 收集该帧的所有指针使用；只有常量偏移的 load/store/GEP 才可分析。
-      std::vector<std::pair<int64_t, uint64_t>> loadRanges;
+      std::vector<std::pair<llvm::LoadInst *, std::pair<int64_t, uint64_t>>>
+          frameLoads;
       std::vector<std::pair<llvm::StoreInst *, std::pair<int64_t, uint64_t>>>
           stores;
       // 被 ptrtoint 直接取址的常量偏移：即使整数只用于比较，也保守保护
@@ -486,9 +510,10 @@ uint64_t eraseDeadNativeFrameSaves(
               hasUnknownLoad = true;
               continue;
             }
-            loadRanges.emplace_back(
-                offset, module.getDataLayout().getTypeStoreSize(
-                            load->getType()).getFixedValue());
+            frameLoads.push_back(
+                {load, {offset, module.getDataLayout()
+                                   .getTypeStoreSize(load->getType())
+                                   .getFixedValue()}});
             continue;
           }
           if (auto *store = llvm::dyn_cast<llvm::StoreInst>(user)) {
@@ -576,11 +601,106 @@ uint64_t eraseDeadNativeFrameSaves(
                            }),
             blockStores.end());
       };
+      auto matchLeaf = [&](llvm::Value *candidate,
+                           unsigned maxObservedBits) -> CalleeSavedLeafMatch {
+        if (auto *load = llvm::dyn_cast<llvm::LoadInst>(candidate)) {
+          if (load->isVolatile() || load->isAtomic()) {
+            return {CalleeSavedLeafMatchKind::InvalidLeaf, nullptr};
+          }
+          auto *global = llvm::dyn_cast<llvm::GlobalVariable>(
+              load->getPointerOperand()->stripPointerCasts());
+          if (global == nullptr) {
+            return {};
+          }
+          auto unitIt = units.find(global);
+          if (unitIt == units.end()) {
+            return {};
+          }
+          auto preservedIt = preserved->find(unitIt->second.Name);
+          if (preservedIt == preserved->end()) {
+            return {CalleeSavedLeafMatchKind::InvalidLeaf, nullptr};
+          }
+          const llvm::APInt &preservedMask = preservedIt->second;
+          unsigned fullWidth = preservedMask.getBitWidth();
+          if (fullWidth == 0) {
+            return {CalleeSavedLeafMatchKind::InvalidLeaf, nullptr};
+          }
+          unsigned effectiveBits =
+              (maxObservedBits > 0 && maxObservedBits < fullWidth)
+                  ? maxObservedBits
+                  : fullWidth;
+          llvm::APInt effectiveMask =
+              llvm::APInt::getLowBitsSet(fullWidth, effectiveBits);
+          if (effectiveMask.isZero() ||
+              (preservedMask & effectiveMask) != effectiveMask) {
+            return {CalleeSavedLeafMatchKind::InvalidLeaf, nullptr};
+          }
+          return {CalleeSavedLeafMatchKind::ValidLeaf, global};
+        }
+        if (auto *call = llvm::dyn_cast<llvm::CallBase>(candidate)) {
+          std::optional<NativeRegisterPartialReadInfo> partial =
+              parseNativeRegisterPartialRead(*call);
+          if (!partial) {
+            return {};
+          }
+          if (partial->Global == nullptr || partial->BitOffset != 0 ||
+              partial->ReadWidth == 0) {
+            return {CalleeSavedLeafMatchKind::InvalidLeaf, nullptr};
+          }
+          auto unitIt = units.find(partial->Global);
+          if (unitIt == units.end()) {
+            return {CalleeSavedLeafMatchKind::InvalidLeaf, nullptr};
+          }
+          auto preservedIt = preserved->find(unitIt->second.Name);
+          if (preservedIt == preserved->end()) {
+            return {CalleeSavedLeafMatchKind::InvalidLeaf, nullptr};
+          }
+          unsigned effectiveBits =
+              (maxObservedBits > 0 &&
+               maxObservedBits < partial->ReadWidth)
+                  ? maxObservedBits
+                  : partial->ReadWidth;
+          llvm::APInt effectiveMask =
+              registerRangeMask(partial->Global, 0, effectiveBits);
+          const llvm::APInt &preservedMask = preservedIt->second;
+          bool pure = effectiveMask.getBitWidth() != 0 &&
+                      !effectiveMask.isZero() &&
+                      preservedMask.getBitWidth() ==
+                          effectiveMask.getBitWidth() &&
+                      (preservedMask & effectiveMask) == effectiveMask;
+          if (!pure) {
+            return {CalleeSavedLeafMatchKind::InvalidLeaf, nullptr};
+          }
+          return {CalleeSavedLeafMatchKind::ValidLeaf, partial->Global};
+        }
+        return {};
+      };
+      auto collectFrameReachingStoresForLoad =
+          [&](llvm::LoadInst &load,
+              llvm::SmallVectorImpl<llvm::StoreInst *> &out) -> bool {
+        int64_t loadOffset = 0;
+        if (!constantAllocaOffset(load.getPointerOperand(), frame,
+                                  loadOffset)) {
+          return false;
+        }
+        uint64_t loadSize =
+            module.getDataLayout()
+                .getTypeStoreSize(load.getType())
+                .getFixedValue();
+        if (storeRangeContainsEscapedPointer({loadOffset, loadSize},
+                                             escapedPtrOffsets)) {
+          return false;
+        }
+        return collectFrameLoadReachingStores(
+            load, loadOffset, loadSize, frame, storesByBlock, out);
+      };
+      bool erasedPlainStore = false;
       for (auto &[store, range] : stores) {
         bool read = false;
-        for (auto &[loadOffset, loadSize] : loadRanges) {
-          if (range.first < loadOffset + static_cast<int64_t>(loadSize) &&
-              loadOffset < range.first + static_cast<int64_t>(range.second)) {
+        for (auto &[load, loadRange] : frameLoads) {
+          (void)load;
+          if (rangesOverlap(range.first, range.second, loadRange.first,
+                            loadRange.second)) {
             read = true;
             break;
           }
@@ -595,6 +715,7 @@ uint64_t eraseDeadNativeFrameSaves(
           llvm::RecursivelyDeleteTriviallyDeadInstructions(storedValue);
           ++erased;
           changed = true;
+          erasedPlainStore = true;
           continue;
         }
         // 逃逸帧不能按"本帧没读过"删普通 store：逃逸 callee 可能读该槽。
@@ -605,100 +726,6 @@ uint64_t eraseDeadNativeFrameSaves(
             storeRangeContainsEscapedPointer(range, escapedPtrOffsets)) {
           continue;
         }
-        auto matchLeaf = [&](llvm::Value *candidate,
-                             unsigned maxObservedBits) -> CalleeSavedLeafMatch {
-          if (auto *load = llvm::dyn_cast<llvm::LoadInst>(candidate)) {
-            if (load->isVolatile() || load->isAtomic()) {
-              return {CalleeSavedLeafMatchKind::InvalidLeaf, nullptr};
-            }
-            auto *global = llvm::dyn_cast<llvm::GlobalVariable>(
-                load->getPointerOperand()->stripPointerCasts());
-            if (global == nullptr) {
-              return {};
-            }
-            auto unitIt = units.find(global);
-            if (unitIt == units.end()) {
-              return {};
-            }
-            auto preservedIt = preserved->find(unitIt->second.Name);
-            if (preservedIt == preserved->end()) {
-              return {CalleeSavedLeafMatchKind::InvalidLeaf, nullptr};
-            }
-            const llvm::APInt &preservedMask = preservedIt->second;
-            unsigned fullWidth = preservedMask.getBitWidth();
-            if (fullWidth == 0) {
-              return {CalleeSavedLeafMatchKind::InvalidLeaf, nullptr};
-            }
-            unsigned effectiveBits =
-                (maxObservedBits > 0 && maxObservedBits < fullWidth)
-                    ? maxObservedBits
-                    : fullWidth;
-            llvm::APInt effectiveMask =
-                llvm::APInt::getLowBitsSet(fullWidth, effectiveBits);
-            if (effectiveMask.isZero() ||
-                (preservedMask & effectiveMask) != effectiveMask) {
-              return {CalleeSavedLeafMatchKind::InvalidLeaf, nullptr};
-            }
-            return {CalleeSavedLeafMatchKind::ValidLeaf, global};
-          }
-          if (auto *call = llvm::dyn_cast<llvm::CallBase>(candidate)) {
-            std::optional<NativeRegisterPartialReadInfo> partial =
-                parseNativeRegisterPartialRead(*call);
-            if (!partial) {
-              return {};
-            }
-            if (partial->Global == nullptr || partial->BitOffset != 0 ||
-                partial->ReadWidth == 0) {
-              return {CalleeSavedLeafMatchKind::InvalidLeaf, nullptr};
-            }
-            auto unitIt = units.find(partial->Global);
-            if (unitIt == units.end()) {
-              return {CalleeSavedLeafMatchKind::InvalidLeaf, nullptr};
-            }
-            auto preservedIt = preserved->find(unitIt->second.Name);
-            if (preservedIt == preserved->end()) {
-              return {CalleeSavedLeafMatchKind::InvalidLeaf, nullptr};
-            }
-            unsigned effectiveBits =
-                (maxObservedBits > 0 &&
-                 maxObservedBits < partial->ReadWidth)
-                    ? maxObservedBits
-                    : partial->ReadWidth;
-            llvm::APInt effectiveMask =
-                registerRangeMask(partial->Global, 0, effectiveBits);
-            const llvm::APInt &preservedMask = preservedIt->second;
-            bool pure =
-                effectiveMask.getBitWidth() != 0 &&
-                !effectiveMask.isZero() &&
-                preservedMask.getBitWidth() ==
-                    effectiveMask.getBitWidth() &&
-                (preservedMask & effectiveMask) == effectiveMask;
-            if (!pure) {
-              return {CalleeSavedLeafMatchKind::InvalidLeaf, nullptr};
-            }
-            return {CalleeSavedLeafMatchKind::ValidLeaf, partial->Global};
-          }
-          return {};
-        };
-        auto collectFrameReachingStoresForLoad =
-            [&](llvm::LoadInst &load,
-                llvm::SmallVectorImpl<llvm::StoreInst *> &out) -> bool {
-          int64_t loadOffset = 0;
-          if (!constantAllocaOffset(load.getPointerOperand(), frame,
-                                    loadOffset)) {
-            return false;
-          }
-          uint64_t loadSize =
-              module.getDataLayout()
-                  .getTypeStoreSize(load.getType())
-                  .getFixedValue();
-          if (storeRangeContainsEscapedPointer({loadOffset, loadSize},
-                                               escapedPtrOffsets)) {
-            return false;
-          }
-          return collectFrameLoadReachingStores(
-              load, loadOffset, loadSize, frame, storesByBlock, out);
-        };
         if (provePreservedCalleeSavedSaveGlobal(
                 storedValue, matchLeaf,
                 collectFrameReachingStoresForLoad) == nullptr) {
@@ -709,7 +736,196 @@ uint64_t eraseDeadNativeFrameSaves(
         llvm::RecursivelyDeleteTriviallyDeadInstructions(storedValue);
         ++erased;
         changed = true;
+        erasedPlainStore = true;
       }
+      if (erasedPlainStore) {
+        // 上面的普通清理可能连带删除了 frameLoads 里的 load（经
+        // RecursivelyDeleteTriviallyDeadInstructions）。指针已失效，交给外层
+        // 不动点下一轮重新收集，绝不在这里继续访问旧集合。
+        break;
+      }
+      if (preserved == nullptr) {
+        continue;
+      }
+      if (hasUnknownLoad || hasUnknownEscape) {
+        continue;
+      }
+      // 封闭死 preserved 保存/恢复环清理（单调缩小不动点）：
+      // 环内每条 store 与 load 互为使用者，逐条 "有重叠 load 就保留" 会
+      // 全部互锁。先把候选 store 放进集合 S，任何与 S 中 store 重叠的 load
+      // 只要正向闭包不完全封闭在“纯值传输指令 + S 中 store 的值操作数”，
+      // 就把对应 store 从 S 中单调踢出，直到收敛。
+      std::set<llvm::StoreInst *> candidateStores;
+      for (const FrameStoreRange &entry : stores) {
+        llvm::StoreInst *store = entry.first;
+        const std::pair<int64_t, uint64_t> &range = entry.second;
+        if (store->isVolatile() || store->isAtomic()) {
+          continue;
+        }
+        if (storeRangeContainsEscapedPointer(range, escapedPtrOffsets)) {
+          continue;
+        }
+        if (provePreservedCalleeSavedSaveGlobal(
+                store->getValueOperand(), matchLeaf,
+                collectFrameReachingStoresForLoad) == nullptr) {
+          continue;
+        }
+        candidateStores.insert(store);
+      }
+      auto loadClosedInStoreSet =
+          [&](llvm::LoadInst *load,
+              const std::set<llvm::StoreInst *> &storeSet) -> bool {
+        if (load == nullptr || load->getParent() == nullptr) {
+          return false;
+        }
+        // volatile/atomic load 本身有可观察副作用，即使结果只进死环也不能
+        // 当作纯值传输擦除，按外部观测者保守踢出对应 store。
+        if (load->isVolatile() || load->isAtomic()) {
+          return false;
+        }
+        llvm::SmallPtrSet<llvm::Instruction *, 32> visited;
+        llvm::SmallVector<llvm::Instruction *, 32> worklist;
+        visited.insert(load);
+        worklist.push_back(load);
+        while (!worklist.empty()) {
+          llvm::Instruction *current = worklist.pop_back_val();
+          for (llvm::User *user : current->users()) {
+            if (auto *store = llvm::dyn_cast<llvm::StoreInst>(user)) {
+              if (store->getValueOperand() == current &&
+                  store->getPointerOperand() != current &&
+                  storeSet.count(store) != 0) {
+                continue;
+              }
+              return false;
+            }
+            auto *inst = llvm::dyn_cast<llvm::Instruction>(user);
+            if (inst == nullptr ||
+                !isClosedCycleValueTransferInstruction(inst)) {
+              return false;
+            }
+            if (visited.insert(inst).second) {
+              worklist.push_back(inst);
+            }
+          }
+        }
+        return true;
+      };
+      bool candidateChanged = true;
+      while (candidateChanged) {
+        candidateChanged = false;
+        for (const FrameStoreRange &entry : stores) {
+          llvm::StoreInst *store = entry.first;
+          if (candidateStores.count(store) == 0) {
+            continue;
+          }
+          const std::pair<int64_t, uint64_t> &range = entry.second;
+          bool overlapsNonCandidateStore = false;
+          for (const FrameStoreRange &otherEntry : stores) {
+            if (candidateStores.count(otherEntry.first) != 0) {
+              continue;
+            }
+            if (rangesOverlap(range.first, range.second,
+                              otherEntry.second.first,
+                              otherEntry.second.second)) {
+              overlapsNonCandidateStore = true;
+              break;
+            }
+          }
+          if (overlapsNonCandidateStore) {
+            candidateStores.erase(store);
+            candidateChanged = true;
+            continue;
+          }
+          for (auto &[load, loadRange] : frameLoads) {
+            if (load->getParent() == nullptr || load->use_empty()) {
+              continue;
+            }
+            if (!rangesOverlap(range.first, range.second, loadRange.first,
+                               loadRange.second)) {
+              continue;
+            }
+            if (!loadClosedInStoreSet(load, candidateStores)) {
+              candidateStores.erase(store);
+              candidateChanged = true;
+              break;
+            }
+          }
+        }
+      }
+      if (candidateStores.empty()) {
+        continue;
+      }
+      // 收敛后 S 内的 store 与重叠 load 的正向纯值闭包完全封闭。先收集待
+      // 擦除的 load 和纯值传输指令，再先删 store、后 RAUW(poison) 删除闭包。
+      std::vector<llvm::Instruction *> cycleInsts;
+      llvm::SmallPtrSet<llvm::Instruction *, 32> cycleInstSet;
+      llvm::SmallVector<llvm::Instruction *, 32> closureWorklist;
+      for (auto &[load, loadRange] : frameLoads) {
+        if (load->getParent() == nullptr || load->use_empty()) {
+          continue;
+        }
+        bool overlapsCandidateStore = false;
+        for (const FrameStoreRange &entry : stores) {
+          if (candidateStores.count(entry.first) == 0) {
+            continue;
+          }
+          if (rangesOverlap(entry.second.first, entry.second.second,
+                            loadRange.first, loadRange.second)) {
+            overlapsCandidateStore = true;
+            break;
+          }
+        }
+        if (!overlapsCandidateStore) {
+          continue;
+        }
+        if (cycleInstSet.insert(load).second) {
+          cycleInsts.push_back(load);
+          closureWorklist.push_back(load);
+        }
+      }
+      while (!closureWorklist.empty()) {
+        llvm::Instruction *current = closureWorklist.pop_back_val();
+        for (llvm::User *user : current->users()) {
+          auto *inst = llvm::dyn_cast<llvm::Instruction>(user);
+          if (inst == nullptr ||
+              !isClosedCycleValueTransferInstruction(inst)) {
+            continue;
+          }
+          if (cycleInstSet.insert(inst).second) {
+            cycleInsts.push_back(inst);
+            closureWorklist.push_back(inst);
+          }
+        }
+      }
+      llvm::SmallVector<llvm::WeakTrackingVH, 8> storedValues;
+      for (const FrameStoreRange &entry : stores) {
+        llvm::StoreInst *store = entry.first;
+        if (candidateStores.count(store) == 0) {
+          continue;
+        }
+        storedValues.emplace_back(store->getValueOperand());
+        forgetStore(store);
+        store->eraseFromParent();
+      }
+      for (llvm::Instruction *inst : cycleInsts) {
+        if (inst->getParent() == nullptr) {
+          continue;
+        }
+        inst->replaceAllUsesWith(llvm::PoisonValue::get(inst->getType()));
+        inst->eraseFromParent();
+      }
+      for (llvm::WeakTrackingVH &storedValue : storedValues) {
+        llvm::Value *value = storedValue;
+        if (value == nullptr) {
+          continue;
+        }
+        llvm::RecursivelyDeleteTriviallyDeadInstructions(value);
+      }
+      erased += candidateStores.size();
+      changed = true;
+      // 本轮已删除 S 中的指令与闭环 load/纯值传输指令，frameLoads/stores
+      // 中的裸指针已失效；交给外层 while (changed) 重新收集。
+      break;
     }
   }
   }

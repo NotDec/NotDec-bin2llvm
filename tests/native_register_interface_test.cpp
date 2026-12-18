@@ -9592,6 +9592,62 @@ const llvm::LoadInst *findLoadAtFrameOffset(const llvm::Function &function,
   return nullptr;
 }
 
+unsigned countStoresAtFrameOffset(const llvm::Function &function,
+                                  uint64_t wanted) {
+  unsigned count = 0;
+  for (const llvm::Instruction &inst : llvm::instructions(function)) {
+    const auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst);
+    if (store == nullptr) {
+      continue;
+    }
+    const auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(
+        store->getPointerOperand());
+    if (gep == nullptr || gep->getNumOperands() < 2) {
+      continue;
+    }
+    const auto *base = llvm::dyn_cast<llvm::AllocaInst>(
+        gep->getPointerOperand());
+    if (base == nullptr || !base->hasName() ||
+        !base->getName().starts_with("notdec_stack.native")) {
+      continue;
+    }
+    const auto *index =
+        llvm::dyn_cast<llvm::ConstantInt>(gep->getOperand(1));
+    if (index != nullptr && index->getZExtValue() == wanted) {
+      ++count;
+    }
+  }
+  return count;
+}
+
+unsigned countLoadsAtFrameOffset(const llvm::Function &function,
+                                 uint64_t wanted) {
+  unsigned count = 0;
+  for (const llvm::Instruction &inst : llvm::instructions(function)) {
+    const auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst);
+    if (load == nullptr) {
+      continue;
+    }
+    const auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(
+        load->getPointerOperand());
+    if (gep == nullptr || gep->getNumOperands() < 2) {
+      continue;
+    }
+    const auto *base = llvm::dyn_cast<llvm::AllocaInst>(
+        gep->getPointerOperand());
+    if (base == nullptr || !base->hasName() ||
+        !base->getName().starts_with("notdec_stack.native")) {
+      continue;
+    }
+    const auto *index =
+        llvm::dyn_cast<llvm::ConstantInt>(gep->getOperand(1));
+    if (index != nullptr && index->getZExtValue() == wanted) {
+      ++count;
+    }
+  }
+  return count;
+}
+
 // 晚期 canary/栈帧清理顺序回归：
 // 正例：逃逸帧把 preserved d8（z8 低 64 位）保存到偏移 64；canary 检查块
 // 用恢复 load 喂 PHI，fail 冷块再把 PHI 写回偏移 64 并调用 __stack_chk_fail。
@@ -9781,6 +9837,340 @@ bool testAArch64D8CanaryCleanupKeepsObservedSave() {
       "aarch64_d8_canary_observed_save_callee");
 }
 
+// 逃逸帧 preserved callee-saved 封闭死保存/恢复环：
+// - 正例：入口保存 x23 到 frame+160，循环两块共三条 store 反复把
+//   load/phi/or 结果写回 frame+160，全部 load 的正向闭包完全封闭在纯值传输
+//   指令与这三条 store 内；eraseDeadNativeFrameSaves 必须原子清除整条死环，
+//   最终无 frame+160 store/load、无死 phi 且无 @x23 寄存器读。
+// - 负例：相同环路中一条 load 的值被传入外部调用（被观察），单调缩小
+//   不动点必须保守踢出对应 store，不能误删帧保存与 @x23 读。
+bool runAArch64ClosedPreservedSaveRestoreCycleCase(
+    bool observedOnReturn, const char *moduleName, const char *functionName) {
+  llvm::LLVMContext context;
+  llvm::Module module(moduleName, context);
+  module.setDataLayout("e-p:64:64");
+  attachAArch64CyclicCalleeSavedInterfaceAbi(
+      module, "__aarch64_closed_cycle_test");
+  auto *i1 = llvm::Type::getInt1Ty(context);
+  auto *i8 = llvm::Type::getInt8Ty(context);
+  auto *i64 = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  llvm::GlobalVariable *x23 = createRegisterGlobal(module, "x23");
+  (void)createRegisterGlobal(module, "x24");
+  (void)createRegisterGlobal(module, "sp");
+  llvm::Function *escapeSink = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {i64}, false),
+      llvm::GlobalValue::ExternalLinkage,
+      std::string(moduleName) + ".escape_sink", module);
+  // 负例在 store 与后续 load 之间插入未知副作用调用，阻止
+  // InstCombine 做 store-to-load forwarding / 死 store 折叠，确保 3 条
+  // store、2 条 load 与 phi 原样留给 eraseDeadNativeFrameSaves 验证。
+  llvm::Function *barrier = nullptr;
+  if (observedOnReturn) {
+    barrier = llvm::Function::Create(
+        llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false),
+        llvm::GlobalValue::ExternalLinkage,
+        std::string(moduleName) + ".barrier", module);
+  }
+  llvm::FunctionCallee keep = module.getOrInsertFunction(
+      "notdec.register.native_frame.keep",
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {ptrType},
+                              false));
+  auto *loopCondition = new llvm::GlobalVariable(
+      module, i1, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      std::string(moduleName) + ".loop_condition");
+  llvm::Function *function = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false),
+      llvm::GlobalValue::InternalLinkage, functionName, module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::BasicBlock *loop =
+      llvm::BasicBlock::Create(context, "loop", function);
+  llvm::BasicBlock *latch =
+      llvm::BasicBlock::Create(context, "latch", function);
+  llvm::BasicBlock *exit =
+      llvm::BasicBlock::Create(context, "exit", function);
+
+  llvm::Value *entryX23 = nullptr;
+  llvm::Value *slot = nullptr;
+  llvm::AllocaInst *frame = nullptr;
+  llvm::Value *loopReload = nullptr;
+  llvm::PHINode *phi = nullptr;
+  {
+    llvm::IRBuilder<> builder(entry);
+    llvm::Function *partialReadX23 =
+        notdec::bin2llvm::getOrInsertNativeRegisterPartialRead(
+            module, ptrType, i64, 64, 64);
+    entryX23 = builder.CreateCall(
+        partialReadX23, {x23, builder.getInt64(0)}, "x23.entry");
+    frame = builder.CreateAlloca(
+        llvm::ArrayType::get(i8, 256), nullptr, "notdec_stack.native");
+    builder.CreateCall(keep, {frame});
+    slot = builder.CreateInBoundsGEP(i8, frame, {builder.getInt64(160)},
+                                     "x23.slot");
+    builder.CreateStore(entryX23, slot);
+    if (barrier != nullptr) {
+      builder.CreateCall(barrier);
+    }
+    builder.CreateBr(loop);
+  }
+  {
+    llvm::IRBuilder<> builder(loop);
+    phi = builder.CreatePHI(i64, 2, "x23.phi");
+    loopReload = builder.CreateLoad(i64, slot, "x23.reload1");
+    builder.CreateStore(phi, slot);
+    if (barrier != nullptr) {
+      builder.CreateCall(barrier);
+    }
+    llvm::Value *take =
+        builder.CreateLoad(i1, loopCondition, "loop.take");
+    builder.CreateCondBr(take, latch, exit);
+  }
+  {
+    llvm::IRBuilder<> builder(latch);
+    llvm::Value *latchReload =
+        builder.CreateLoad(i64, slot, "x23.reload2");
+    llvm::Value *combined = builder.CreateOr(
+        loopReload, latchReload, "x23.combined");
+    builder.CreateStore(combined, slot);
+    if (barrier != nullptr) {
+      builder.CreateCall(barrier);
+    }
+    phi->addIncoming(entryX23, entry);
+    phi->addIncoming(latchReload, latch);
+    builder.CreateBr(loop);
+  }
+  {
+    llvm::IRBuilder<> builder(exit);
+    llvm::Value *base = builder.CreatePtrToInt(frame, i64, "frame.base");
+    llvm::Value *escaped =
+        builder.CreateAdd(base, builder.getInt64(16), "frame.escape");
+    builder.CreateCall(escapeSink, {escaped});
+    if (observedOnReturn) {
+      builder.CreateCall(escapeSink, {loopReload});
+    }
+    builder.CreateRetVoid();
+  }
+
+  notdec::bin2llvm::NativeRegisterSummaryOptions summaryOptions;
+  summaryOptions.AttachMetadata = true;
+  (void)notdec::bin2llvm::runNativeRegisterSummary(module, summaryOptions);
+  overrideInterfaceSummaryMasks(*function, "x23", llvm::APInt(64, 0),
+                                llvm::APInt::getAllOnes(64),
+                                llvm::APInt(64, 0));
+  overrideInterfaceSummaryMasks(*function, "x24", llvm::APInt(64, 0),
+                                llvm::APInt::getAllOnes(64),
+                                llvm::APInt(64, 0));
+  notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  function = module.getFunction(functionName);
+  bool ok = expect(function != nullptr,
+                   "closed preserved save/restore cycle function is missing");
+  if (function == nullptr) {
+    return false;
+  }
+  if (!observedOnReturn) {
+    ok &= expect(countStoresAtFrameOffset(*function, 160) == 0,
+                 "closed preserved save/restore cycle kept a frame store");
+    ok &= expect(countLoadsAtFrameOffset(*function, 160) == 0,
+                 "closed preserved save/restore cycle kept a frame load");
+    bool hasPhi = false;
+    for (const llvm::BasicBlock &block : *function) {
+      for (const llvm::Instruction &inst : block) {
+        if (llvm::isa<llvm::PHINode>(inst)) {
+          hasPhi = true;
+        }
+      }
+    }
+    ok &= expect(!hasPhi,
+                 "closed preserved save/restore cycle kept a dead phi");
+    ok &= expect(!hasRegisterReadInstructionNamed(*function, "x23"),
+                 "closed preserved save/restore cycle kept an x23 read");
+  } else {
+    ok &= expect(countStoresAtFrameOffset(*function, 160) == 3,
+                 "observed save/restore cycle did not keep all 3 frame stores");
+    ok &= expect(countLoadsAtFrameOffset(*function, 160) == 2,
+                 "observed save/restore cycle did not keep both frame loads");
+    unsigned phiCount = 0;
+    for (const llvm::BasicBlock &block : *function) {
+      for (const llvm::Instruction &inst : block) {
+        if (llvm::isa<llvm::PHINode>(inst)) {
+          ++phiCount;
+        }
+      }
+    }
+    ok &= expect(phiCount == 1,
+                 "observed save/restore cycle did not keep its phi");
+    const std::string escapeSinkName =
+        std::string(moduleName) + ".escape_sink";
+    unsigned escapeSinkCalls = 0;
+    bool hasPoisonArgument = false;
+    for (const llvm::BasicBlock &block : *function) {
+      for (const llvm::Instruction &inst : block) {
+        const auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+        if (call == nullptr || call->getCalledFunction() == nullptr ||
+            call->getCalledFunction()->getName() != escapeSinkName) {
+          continue;
+        }
+        ++escapeSinkCalls;
+        for (const llvm::Use &arg : call->args()) {
+          if (arg != nullptr && llvm::isa<llvm::PoisonValue>(arg.get())) {
+            hasPoisonArgument = true;
+          }
+        }
+      }
+    }
+    ok &= expect(escapeSinkCalls == 2,
+                 "observed save/restore cycle lost an external call");
+    ok &= expect(!hasPoisonArgument,
+                 "observed save/restore cycle passed a poison argument to an "
+                 "external call");
+    ok &= expect(hasRegisterReadInstructionNamed(*function, "x23"),
+                 "observed save/restore cycle lost its x23 register read");
+  }
+  return ok &&
+         verifyOk(module,
+                  "module failed verifier after closed cycle interface test");
+}
+
+bool testAArch64ClosedPreservedSaveRestoreCycleErased() {
+  return runAArch64ClosedPreservedSaveRestoreCycleCase(
+      /*observedOnReturn=*/false,
+      "interface-aarch64-closed-preserved-cycle",
+      "aarch64_closed_preserved_cycle_callee");
+}
+
+bool testAArch64ObservedSaveRestoreCycleKept() {
+  return runAArch64ClosedPreservedSaveRestoreCycleCase(
+      /*observedOnReturn=*/true,
+      "interface-aarch64-observed-preserved-cycle",
+      "aarch64_observed_preserved_cycle_callee");
+}
+
+// 负例：逃逸帧上 [160, 168) 槽位被 ptrtoint 取址（escapedPtrOffsets=160），
+// 因此 [160, 168) 的 store 不在封闭环候选集合 S 中；但 [164, 168) 的
+// preserved 保存 store 及重叠 load 闭环本身完全满足封闭条件。单调缩小
+// 不动点必须因与非 S store 字节重叠而保守踢出 [164, 168) 的 store，不得
+// 误删该保存链，且 verifier 通过。
+bool testAArch64OverlappingEscapedStorePreventsCycleErase() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-aarch64-overlapping-escaped-store", context);
+  module.setDataLayout("e-p:64:64");
+  attachAArch64CyclicCalleeSavedInterfaceAbi(
+      module, "__aarch64_overlapping_escaped_store_test");
+  auto *i1 = llvm::Type::getInt1Ty(context);
+  auto *i8 = llvm::Type::getInt8Ty(context);
+  auto *i32 = llvm::Type::getInt32Ty(context);
+  auto *i64 = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  llvm::GlobalVariable *x23 = createRegisterGlobal(module, "x23");
+  (void)createRegisterGlobal(module, "x24");
+  (void)createRegisterGlobal(module, "sp");
+  llvm::Function *escapeSink = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {i64}, false),
+      llvm::GlobalValue::ExternalLinkage,
+      "aarch64_overlapping_escaped_store.escape_sink", module);
+  llvm::FunctionCallee keep = module.getOrInsertFunction(
+      "notdec.register.native_frame.keep",
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {ptrType},
+                              false));
+  auto *loopCondition = new llvm::GlobalVariable(
+      module, i1, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "aarch64_overlapping_escaped_store.loop_condition");
+  llvm::Function *function = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false),
+      llvm::GlobalValue::InternalLinkage,
+      "aarch64_overlapping_escaped_store_callee", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::BasicBlock *loop =
+      llvm::BasicBlock::Create(context, "loop", function);
+  llvm::BasicBlock *exit =
+      llvm::BasicBlock::Create(context, "exit", function);
+
+  llvm::Value *low32 = nullptr;
+  llvm::Value *slot160 = nullptr;
+  llvm::Value *slot164 = nullptr;
+  llvm::AllocaInst *frame = nullptr;
+  llvm::PHINode *phi = nullptr;
+  llvm::Value *loopReload = nullptr;
+  {
+    llvm::IRBuilder<> builder(entry);
+    llvm::Function *partialReadX23 =
+        notdec::bin2llvm::getOrInsertNativeRegisterPartialRead(
+            module, ptrType, i64, 64, 64);
+    llvm::Value *entryX23 = builder.CreateCall(
+        partialReadX23, {x23, builder.getInt64(0)}, "x23.entry");
+    frame = builder.CreateAlloca(
+        llvm::ArrayType::get(i8, 256), nullptr, "notdec_stack.native");
+    builder.CreateCall(keep, {frame});
+    slot160 = builder.CreateInBoundsGEP(i8, frame, {builder.getInt64(160)},
+                                        "x23.wide.slot");
+    slot164 = builder.CreateInBoundsGEP(i8, frame, {builder.getInt64(164)},
+                                        "x23.low.slot");
+    // [160, 168) 整槽保存，稍后其地址经 ptrtoint 传给外部调用，因此不在 S。
+    builder.CreateStore(entryX23, slot160);
+    // [164, 168) 保存 preserved x23 低 32 位，若无重叠护栏会被误判为死环。
+    low32 = builder.CreateTrunc(entryX23, i32, "x23.low32");
+    builder.CreateStore(low32, slot164);
+    builder.CreateBr(loop);
+  }
+  {
+    llvm::IRBuilder<> builder(loop);
+    phi = builder.CreatePHI(i32, 2, "x23.reload.phi");
+    loopReload = builder.CreateLoad(i32, slot164, "x23.reload32");
+    builder.CreateStore(phi, slot164);
+    llvm::Value *take =
+        builder.CreateLoad(i1, loopCondition, "loop.take");
+    builder.CreateCondBr(take, loop, exit);
+    phi->addIncoming(low32, entry);
+    phi->addIncoming(loopReload, loop);
+  }
+  {
+    llvm::IRBuilder<> builder(exit);
+    llvm::Value *escaped = builder.CreatePtrToInt(slot160, i64, "slot160.ptr");
+    builder.CreateCall(escapeSink, {escaped});
+    builder.CreateRetVoid();
+  }
+
+  notdec::bin2llvm::NativeRegisterSummaryOptions summaryOptions;
+  summaryOptions.AttachMetadata = true;
+  (void)notdec::bin2llvm::runNativeRegisterSummary(module, summaryOptions);
+  overrideInterfaceSummaryMasks(*function, "x23", llvm::APInt(64, 0),
+                                llvm::APInt::getAllOnes(64),
+                                llvm::APInt(64, 0));
+  overrideInterfaceSummaryMasks(*function, "x24", llvm::APInt(64, 0),
+                                llvm::APInt::getAllOnes(64),
+                                llvm::APInt(64, 0));
+  notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  function = module.getFunction("aarch64_overlapping_escaped_store_callee");
+  bool ok = expect(function != nullptr,
+                   "overlapping escaped store function is missing");
+  if (function == nullptr) {
+    return false;
+  }
+  ok &= expect(countStoresAtFrameOffset(*function, 164) == 2,
+               "overlapping escaped store dropped a [164, 168) preserved "
+               "store");
+  ok &= expect(countLoadsAtFrameOffset(*function, 164) == 1,
+               "overlapping escaped store dropped its [164, 168) load");
+  ok &= expect(countStoresAtFrameOffset(*function, 160) == 1,
+               "overlapping escaped store dropped its [160, 168) store");
+  ok &= expect(hasRegisterReadInstructionNamed(*function, "x23"),
+               "overlapping escaped store lost its x23 register read");
+  return ok &&
+         verifyOk(module,
+                  "module failed verifier after overlapping escaped store "
+                  "interface test");
+}
+
 } // namespace
 
 int main() {
@@ -9875,5 +10265,8 @@ int main() {
   ok &= testMixedPreservedRegistersCalleeSavedSaveKept();
   ok &= testAArch64D8CanaryCleanupDeletesDeadSaveAfterSimplification();
   ok &= testAArch64D8CanaryCleanupKeepsObservedSave();
+  ok &= testAArch64ClosedPreservedSaveRestoreCycleErased();
+  ok &= testAArch64ObservedSaveRestoreCycleKept();
+  ok &= testAArch64OverlappingEscapedStorePreventsCycleErase();
   return ok ? 0 : 1;
 }
