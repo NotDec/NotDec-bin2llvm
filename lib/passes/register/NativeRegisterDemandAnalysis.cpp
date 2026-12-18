@@ -3177,6 +3177,37 @@ private:
     return false;
   }
 
+  // 已知外部声明的固定参数槽可能比 call_in 位段窄（例如 memset 第 2 个
+  // 参数是 I8 槽 [0:8)，但 Phase 1 发出的是 [0:64) 的 call_in）。只观察
+  // 槽位与 call_in 位段交集对应的位，避免把槽位之外的高位拉进使用闭包和
+  // 入口活跃性。
+  llvm::APInt
+  externalFixedSlotObservedMask(const NativeRegisterBoundaryInfo &boundary,
+                                const SignatureShape &shape) const {
+    if (boundary.BitWidth == 0) {
+      return llvm::APInt(1, 0);
+    }
+    llvm::APInt observed(boundary.BitWidth, 0);
+    const uint64_t callBegin = boundary.BitOffset;
+    const uint64_t callEnd = callBegin + boundary.BitWidth;
+    for (const NativeSignatureSlot &slot : shape.Params) {
+      if (slot.Unit == nullptr || slot.Unit->Global != boundary.Global ||
+          slot.SizeBits == 0) {
+        continue;
+      }
+      const uint64_t slotBegin = slot.OffsetBits;
+      const uint64_t slotEnd = slotBegin + slot.SizeBits;
+      const uint64_t low = std::max(slotBegin, callBegin);
+      const uint64_t high = std::min(slotEnd, callEnd);
+      if (low >= high) {
+        continue;
+      }
+      observed |= rangeMask(boundary.BitWidth, low - callBegin,
+                            static_cast<unsigned>(high - low));
+    }
+    return observed;
+  }
+
   bool indirectInputsConsumeGlobal(
       const std::vector<NativeRegisterCallInputSlot> &inputs,
       llvm::GlobalVariable *global) const {
@@ -3403,7 +3434,11 @@ private:
                 continue;
               }
               if (shapeConsumesGlobal(shape, boundary->Global)) {
-                enqueue(boundary->Value, fullMaskFor(boundary->Value));
+                llvm::APInt observed =
+                    externalFixedSlotObservedMask(*boundary, shape);
+                if (!observed.isZero()) {
+                  enqueue(boundary->Value, observed);
+                }
                 continue;
               }
               if (!shape.VarArg) {

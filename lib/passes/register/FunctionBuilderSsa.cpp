@@ -1320,6 +1320,22 @@ void FunctionBuilder::emitLocalCallEvidence(llvm::CallBase &call) {
       }
       std::vector<RegisterRangeKey> ranges =
           plannedRangesCovering(unit.Global, offset, width);
+      if (ranges.empty()) {
+        // PlannedRanges 可能比请求的槽位更粗（例如 32 位零扩展写合并成
+        // [0:64)，或 32 位写切出 [0:32)+[32:64) 而没有 bit 8 边界）。
+        // 精确拼接失败时回退收集所有与槽位重叠的分段，由下游
+        // assembleRange 从宽分段中切出所需的低位宽。
+        auto plannedIt = PlannedRanges.find(unit.Global);
+        if (plannedIt != PlannedRanges.end()) {
+          const uint64_t end = offset + width;
+          for (const RegisterRangeKey &range : plannedIt->second) {
+            if (range.BitOffset < end &&
+                offset < range.BitOffset + range.BitWidth) {
+              ranges.push_back(range);
+            }
+          }
+        }
+      }
       if (ranges.empty() && offset == 0 && width == registerBitWidth(unit)) {
         ranges = plannedRangesCovering(unit.Global, 0, registerBitWidth(unit));
       }

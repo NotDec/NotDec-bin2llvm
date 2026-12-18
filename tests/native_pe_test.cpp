@@ -1535,6 +1535,88 @@ bool testWin64MemsetSecondArgumentIsI8(const std::string &winCspecPath) {
   return ok;
 }
 
+bool testWin64MemsetI8WithWide32BitZeroWrite(
+    const std::string &winCspecPath) {
+  std::string error;
+  std::optional<NativeAbiSpec> abi =
+      parseGhidraCspecDefaultAbi(winCspecPath, error);
+  if (!check(abi.has_value() && isX86_64Win64Abi(*abi),
+             "Win64 wide memset i8 test parses Win64 ABI")) {
+    return false;
+  }
+  llvm::LLVMContext context;
+  llvm::Module module("win64-memset-i8-wide-zero", context);
+  module.setDataLayout("e-p:64:64");
+  attachNativeAbiMetadata(module, *abi);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::Type *i32 = llvm::Type::getInt32Ty(context);
+  llvm::Type *voidTy = llvm::Type::getVoidTy(context);
+  llvm::GlobalVariable *rcx = createTestRegisterGlobal(module, "RCX");
+  llvm::GlobalVariable *rdx = createTestRegisterGlobal(module, "RDX");
+  llvm::GlobalVariable *r8 = createTestRegisterGlobal(module, "R8");
+  llvm::Function *memsetFn = llvm::Function::Create(
+      llvm::FunctionType::get(voidTy, {}, false),
+      llvm::GlobalValue::ExternalLinkage, "memset", module);
+  llvm::Function *caller = llvm::Function::Create(
+      llvm::FunctionType::get(voidTy, {}, false),
+      llvm::GlobalValue::InternalLinkage, "memset_i8_wide_zero_caller",
+      module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::IRBuilder<> builder(entry);
+  builder.CreateStore(llvm::ConstantInt::get(i64, 0x1000), rcx);
+  // 32 位写零（模拟 xor edx, edx）：不产生 bit 8 边界，PlannedRanges[RDX]
+  // 只剩宽粒度分段，覆盖 [0:8) 的 i8 外部参数槽无法精确拼接。
+  llvm::Function *partialWrite32 =
+      getOrInsertNativeRegisterPartialWrite(module, rdx->getType(), i32, 64,
+                                            32);
+  builder.CreateCall(partialWrite32,
+                     {rdx, llvm::ConstantInt::get(i32, 0),
+                      llvm::ConstantInt::get(i64, 0)});
+  builder.CreateStore(llvm::ConstantInt::get(i64, 16), r8);
+  builder.CreateCall(memsetFn);
+  builder.CreateRetVoid();
+
+  runNativeLocalRegisterSSA(module);
+  runNativeRegisterInterfaceRewrite(module);
+
+  memsetFn = module.getFunction("memset");
+  caller = module.getFunction("memset_i8_wide_zero_caller");
+  bool ok = check(memsetFn != nullptr && caller != nullptr,
+                  "Win64 wide memset i8 test keeps memset and caller");
+  ok &= check(memsetFn != nullptr &&
+                  memsetFn->getFunctionType()->getNumParams() == 3 &&
+                  memsetFn->getFunctionType()->getParamType(1)->isIntegerTy(8),
+              "wide memset declaration keeps i8 second parameter");
+  const llvm::CallBase *memsetCall = nullptr;
+  if (caller != nullptr) {
+    for (const llvm::Instruction &inst : llvm::instructions(*caller)) {
+      if (const auto *call = llvm::dyn_cast<llvm::CallBase>(&inst)) {
+        if (call->getCalledFunction() == memsetFn) {
+          memsetCall = call;
+        }
+      }
+    }
+  }
+  const llvm::ConstantInt *valueArg = nullptr;
+  if (memsetCall != nullptr && memsetCall->arg_size() == 3) {
+    valueArg =
+        llvm::dyn_cast<llvm::ConstantInt>(memsetCall->getArgOperand(1));
+  }
+  ok &= check(memsetCall != nullptr && memsetCall->arg_size() == 3 &&
+                  memsetCall->getFunctionType()->getParamType(1)->isIntegerTy(
+                      8) &&
+                  valueArg != nullptr && valueArg->getBitWidth() == 8 &&
+                  valueArg->isZero(),
+              "wide memset callsite passes exact i8 0 second argument");
+  ok &= check(caller != nullptr && !hasRegisterRead(*caller, rdx),
+              "wide memset callsite leaves no RDX register read");
+  ok &= check(caller != nullptr &&
+                  !llvm::verifyFunction(*caller, &llvm::errs()),
+              "wide memset i8 rewritten function verifies");
+  return ok;
+}
+
 bool testExternalPrototypeI8AndPosixTypes() {
   using ValueType = NativeExternalPrototype::ValueType;
   const NativeExternalPrototypeMap &prototypes =
@@ -1634,6 +1716,7 @@ int main(int argc, char **argv) {
   testWin64MsvcGsCookieCleanupSkipsNonMatchingHelper(winCspec);
   testWin64MsvcGsCookieCleanupGuardsSaltAndRcxLiveness(winCspec);
   testWin64MemsetSecondArgumentIsI8(winCspec);
+  testWin64MemsetI8WithWide32BitZeroWrite(winCspec);
   testExternalPrototypeI8AndPosixTypes();
   std::cout << "checks: " << PassedChecks << " passed, " << FailedChecks
             << " failed\n";
