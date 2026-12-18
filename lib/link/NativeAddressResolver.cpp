@@ -56,14 +56,44 @@ void NativeAddressResolver::addGotExternalDataSlot(uint64_t slotVA,
 }
 
 void NativeAddressResolver::addReadOnlyMemorySegment(
-    uint64_t startVA, std::vector<uint8_t> bytes) {
+    uint64_t startVA, std::vector<uint8_t> bytes, bool executable) {
   if (bytes.empty()) {
     return;
   }
   if (bytes.size() - 1 > std::numeric_limits<uint64_t>::max() - startVA) {
     return;
   }
-  ReadOnlyMemorySegments_[startVA] = std::move(bytes);
+  ReadOnlyMemorySegments_[startVA] =
+      ReadOnlyMemorySegment{std::move(bytes), executable};
+}
+
+void NativeAddressResolver::addImmutableDataRange(uint64_t startVA,
+                                                  uint64_t size) {
+  if (size == 0) {
+    return;
+  }
+  uint64_t endVA = startVA + size;
+  if (endVA < startVA) {
+    endVA = std::numeric_limits<uint64_t>::max();
+  }
+  auto it = ImmutableDataRanges_.lower_bound(startVA);
+  if (it != ImmutableDataRanges_.begin()) {
+    auto previous = std::prev(it);
+    if (previous->second >= startVA) {
+      startVA = previous->first;
+      if (previous->second > endVA) {
+        endVA = previous->second;
+      }
+      it = ImmutableDataRanges_.erase(previous);
+    }
+  }
+  while (it != ImmutableDataRanges_.end() && it->first <= endVA) {
+    if (it->second > endVA) {
+      endVA = it->second;
+    }
+    it = ImmutableDataRanges_.erase(it);
+  }
+  ImmutableDataRanges_.emplace(startVA, endVA);
 }
 
 void NativeAddressResolver::addRelocatedSlotRange(uint64_t startVA,
@@ -109,7 +139,8 @@ bool NativeAddressResolver::empty() const {
          RelocatedInternalFunctionSlots_.empty() &&
          CopyExternalDataSlots_.empty() && GotExternalDataSlots_.empty() &&
          TextRelocationAddresses_.empty() && RuntimeGlueAddresses_.empty() &&
-         ReadOnlyMemorySegments_.empty() && RelocatedSlotRanges_.empty();
+         ReadOnlyMemorySegments_.empty() && ImmutableDataRanges_.empty() &&
+         RelocatedSlotRanges_.empty();
 }
 
 bool NativeAddressResolver::isRuntimeGlueAddress(uint64_t va) const {
@@ -329,7 +360,7 @@ NativeAddressResolver::readReadOnlyConstantBytes(uint64_t va,
   }
   --segment;
   const uint64_t offset = va - segment->first;
-  const std::vector<uint8_t> &bytes = segment->second;
+  const std::vector<uint8_t> &bytes = segment->second.Bytes;
   if (offset > bytes.size() || size > bytes.size() - offset) {
     return std::nullopt;
   }
@@ -372,6 +403,142 @@ NativeAddressResolver::readReadOnlyConstantBytes(uint64_t va,
   return std::vector<uint8_t>(bytes.begin() + static_cast<std::size_t>(offset),
                               bytes.begin() +
                                   static_cast<std::size_t>(offset + size));
+}
+
+bool NativeAddressResolver::overlapsRelocatedSlot(uint64_t va,
+                                                  uint64_t size) const {
+  if (size == 0) {
+    size = 1;
+  }
+  uint64_t endVA = va + size;
+  if (endVA < va) {
+    endVA = std::numeric_limits<uint64_t>::max();
+  }
+
+  auto it = RelocatedSlotRanges_.upper_bound(va);
+  if (it != RelocatedSlotRanges_.begin()) {
+    auto previous = std::prev(it);
+    if (previous->second > va) {
+      return true;
+    }
+  }
+  if (it != RelocatedSlotRanges_.end() && it->first < endVA) {
+    return true;
+  }
+
+  auto overlapsSlotMap = [this, va, endVA](const auto &slots) {
+    const uint64_t slotSize = PointerByteSize_;
+    auto slot = slots.upper_bound(va);
+    if (slot != slots.begin()) {
+      auto previous = std::prev(slot);
+      if (va - previous->first < slotSize) {
+        return true;
+      }
+    }
+    if (slot == slots.end() || slot->first >= endVA) {
+      return false;
+    }
+    return slotSize > 0;
+  };
+  return overlapsSlotMap(CopyExternalDataSlots_) ||
+         overlapsSlotMap(GotExternalDataSlots_) ||
+         overlapsSlotMap(IndirectExternalFunctionSlots_) ||
+         overlapsSlotMap(RelocatedInternalFunctionSlots_);
+}
+
+bool NativeAddressResolver::isImmutableDataAddress(uint64_t va) const {
+  // Only explicitly registered immutable data ranges are materializable.
+  // ReadOnlyMemorySegments_ may also contain ELF headers, .dynstr, .eh_frame,
+  // etc. and must never be used as an implicit fallback.
+  if (ImmutableDataRanges_.empty()) {
+    return false;
+  }
+  auto range = ImmutableDataRanges_.upper_bound(va);
+  if (range == ImmutableDataRanges_.begin()) {
+    return false;
+  }
+  --range;
+  if (va >= range->second) {
+    return false;
+  }
+
+  auto segment = ReadOnlyMemorySegments_.upper_bound(va);
+  if (segment == ReadOnlyMemorySegments_.begin()) {
+    return false;
+  }
+  --segment;
+  const uint64_t offset = va - segment->first;
+  if (offset >= segment->second.Bytes.size()) {
+    return false;
+  }
+  if (overlapsRelocatedSlot(va, 1)) {
+    return false;
+  }
+  if (resolveDirectCall(va).TargetKind != ResolvedCallTarget::Kind::None ||
+      isPcThunk(va) || isRuntimeGlueAddress(va) ||
+      ExternalPltStubs_.find(va) != ExternalPltStubs_.end()) {
+    return false;
+  }
+  return true;
+}
+
+std::optional<std::vector<uint8_t>>
+NativeAddressResolver::readImmutableDataPrefix(uint64_t va,
+                                               uint64_t maxSize) const {
+  if (maxSize == 0 || !isImmutableDataAddress(va)) {
+    return std::nullopt;
+  }
+
+  auto range = ImmutableDataRanges_.upper_bound(va);
+  if (range == ImmutableDataRanges_.begin()) {
+    return std::nullopt;
+  }
+  --range;
+  if (va >= range->second) {
+    return std::nullopt;
+  }
+  uint64_t limit = range->second;
+
+  auto segment = ReadOnlyMemorySegments_.upper_bound(va);
+  if (segment == ReadOnlyMemorySegments_.begin()) {
+    return std::nullopt;
+  }
+  --segment;
+  const uint64_t offset = va - segment->first;
+  const std::vector<uint8_t> &bytes = segment->second.Bytes;
+  if (offset >= bytes.size()) {
+    return std::nullopt;
+  }
+  uint64_t segmentEnd = segment->first + bytes.size();
+  if (segmentEnd < segment->first) {
+    segmentEnd = std::numeric_limits<uint64_t>::max();
+  }
+  if (segmentEnd < limit) {
+    limit = segmentEnd;
+  }
+
+  auto relocated = RelocatedSlotRanges_.upper_bound(va);
+  if (relocated != RelocatedSlotRanges_.end() &&
+      relocated->first < limit) {
+    limit = relocated->first;
+  }
+  if (limit <= va) {
+    return std::nullopt;
+  }
+
+  uint64_t length = limit - va;
+  if (length > maxSize) {
+    length = maxSize;
+  }
+  if (length > bytes.size() - offset) {
+    length = bytes.size() - offset;
+  }
+  if (length == 0) {
+    return std::nullopt;
+  }
+  return std::vector<uint8_t>(
+      bytes.begin() + static_cast<std::size_t>(offset),
+      bytes.begin() + static_cast<std::size_t>(offset + length));
 }
 
 } // namespace notdec::bin2llvm

@@ -109,8 +109,16 @@ public:
   void addGotExternalDataSlot(uint64_t slotVA, std::string llvmName);
   // Read-only PT_LOAD bytes (e.g. .rodata) that may be folded at read sites.
   // Bytes are only foldable when the full access fits in one segment and does
-  // not overlap any relocation/slot range below.
-  void addReadOnlyMemorySegment(uint64_t startVA, std::vector<uint8_t> bytes);
+  // not overlap any relocation/slot range below.  `executable` marks code
+  // segments (.text/.plt); rodata materialization must distinguish those from
+  // immutable data segments.
+  void addReadOnlyMemorySegment(uint64_t startVA, std::vector<uint8_t> bytes,
+                                bool executable = false);
+  // Mark an explicit immutable read-only data range (e.g. a non-writable,
+  // non-executable .rodata section). Only addresses inside registered ranges
+  // are materializable immutable data; ReadOnlyMemorySegments_ only supplies
+  // backing bytes (it may also include ELF headers, .dynstr, .eh_frame, etc.).
+  void addImmutableDataRange(uint64_t startVA, uint64_t size);
   // Mark [startVA, startVA + size) as a relocated/volatile slot that must never
   // be folded into its file-initialized bytes.
   void addRelocatedSlotRange(uint64_t startVA, uint64_t size);
@@ -131,6 +139,20 @@ public:
   // segment and not overlapping any known relocated/external/GOT/PLT slot.
   std::optional<std::vector<uint8_t>>
   readReadOnlyConstantBytes(uint64_t va, uint32_t size) const;
+  // True when va lies in materializable immutable read-only data: inside an
+  // explicit immutable data range (registered via addImmutableDataRange),
+  // backed by registered segment bytes, not inside a relocated slot, and not
+  // a function/PLT/thunk/runtime-glue address. Returns false when no immutable
+  // data range is registered.
+  bool isImmutableDataAddress(uint64_t va) const;
+  // True when [va, va + size) overlaps any relocated/external/GOT/PLT slot.
+  bool overlapsRelocatedSlot(uint64_t va, uint64_t size) const;
+  // Read up to maxSize contiguous immutable data bytes starting at va.  The
+  // read is clamped at the explicit immutable range end, the backing segment
+  // end, and the next relocated slot boundary.  Returns nullopt when va is not
+  // materializable immutable data or no bytes are available.
+  std::optional<std::vector<uint8_t>>
+  readImmutableDataPrefix(uint64_t va, uint64_t maxSize) const;
 
   bool isRuntimeGlueAddress(uint64_t va) const;
   bool isPcThunk(uint64_t va) const;
@@ -178,7 +200,13 @@ private:
   std::map<uint64_t, std::string> GotExternalDataSlots_;
   std::set<uint64_t> TextRelocationAddresses_;
   std::set<uint64_t> RuntimeGlueAddresses_;
-  std::map<uint64_t, std::vector<uint8_t>> ReadOnlyMemorySegments_;
+  struct ReadOnlyMemorySegment {
+    std::vector<uint8_t> Bytes;
+    bool Executable = false;
+  };
+  std::map<uint64_t, ReadOnlyMemorySegment> ReadOnlyMemorySegments_;
+  // Sorted, merged half-open immutable data ranges: start -> end.
+  std::map<uint64_t, uint64_t> ImmutableDataRanges_;
   // Sorted, merged half-open excluded address ranges: start -> end.
   std::map<uint64_t, uint64_t> RelocatedSlotRanges_;
 };

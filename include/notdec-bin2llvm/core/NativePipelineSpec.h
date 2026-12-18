@@ -186,6 +186,14 @@ struct NativeFinalCleanupOptions {
   bool PreserveAddressTaken = true;
 };
 
+// Late immutable .rodata materialization (after register interface rewrite /
+// interface pruning, before final cleanup).
+struct NativeRodataMaterializeConfig {
+  bool Enable = true;
+  bool MaterializeStrings = true;
+  bool MaterializeDirectData = true;
+};
+
 enum class NativeStageKind {
   InstCombine,
   StackFrameRewrite,
@@ -198,6 +206,7 @@ enum class NativeStageKind {
   FunctionPointerPromotion,
   PostRewritePeephole,
   IROverride,
+  RodataMaterialize,
   FinalCleanup,
   EraseDeadHelpers,
 };
@@ -216,6 +225,7 @@ struct NativeStageConfig {
   NativeRegisterEliminationConfig RegisterElimination;
   NativeInterfacePruningConfig InterfacePruning;
   NativeIROverrideOptions IROverride;
+  NativeRodataMaterializeConfig RodataMaterialize;
   NativeFinalCleanupOptions FinalCleanup;
 };
 

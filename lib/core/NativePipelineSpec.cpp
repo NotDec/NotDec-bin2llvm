@@ -701,6 +701,22 @@ bool parseInterfacePruningOptions(const Object &Options, StringRef Path,
                       Path, Error);
 }
 
+bool parseRodataMaterializeOptions(const Object &Options, StringRef Path,
+                                    NativeStageConfig &Stage,
+                                    std::string &Error) {
+  if (!checkKeys(Options,
+                 {"enable", "materialize_strings", "materialize_direct_data"},
+                 Path, Error)) {
+    return false;
+  }
+  NativeRodataMaterializeConfig &Rodata = Stage.RodataMaterialize;
+  return readBool(Options, "enable", Rodata.Enable, Path, Error) &&
+         readBool(Options, "materialize_strings", Rodata.MaterializeStrings,
+                  Path, Error) &&
+         readBool(Options, "materialize_direct_data",
+                  Rodata.MaterializeDirectData, Path, Error);
+}
+
 bool parseNoOptions(const Object &Options, StringRef Path,
                     NativeStageConfig &Stage, std::string &Error) {
   (void)Stage;
@@ -839,6 +855,9 @@ const NativeStageDescriptor StageDescriptors[] = {
      /*Repeatable=*/false, /*Filterable=*/false, &parseNoOptions},
     {"ir-override", NativeStageKind::IROverride, /*Repeatable=*/true,
      /*Filterable=*/false, &parseIROverrideOptions},
+    {"rodata-materialize", NativeStageKind::RodataMaterialize,
+     /*Repeatable=*/false, /*Filterable=*/false,
+     &parseRodataMaterializeOptions},
     {"final-cleanup", NativeStageKind::FinalCleanup, /*Repeatable=*/false,
      /*Filterable=*/false, &parseFinalCleanupOptions},
     {"erase-dead-helpers", NativeStageKind::EraseDeadHelpers,
@@ -894,6 +913,7 @@ NativeConfig defaultNativeConfig(NativePipelineInput Input) {
     append("function-pointer-promotion");
   }
   append("post-rewrite-peephole");
+  append("rodata-materialize");
   append("final-cleanup");
   // final-cleanup 会把 notdec.reg.insert/extract 展开成 zext/shl/and/or，再
   // 化简 + BDCE 收掉死位生产链。
@@ -1518,6 +1538,13 @@ Object nativeStageOptionsToJson(const NativeStageConfig &Stage) {
     Options["strip_debug"] = Override.StripDebug;
     Options["attributes_from"] =
         Override.AttributesFromOverride ? "override" : "target";
+    break;
+  }
+  case NativeStageKind::RodataMaterialize: {
+    const NativeRodataMaterializeConfig &Rodata = Stage.RodataMaterialize;
+    Options["enable"] = Rodata.Enable;
+    Options["materialize_strings"] = Rodata.MaterializeStrings;
+    Options["materialize_direct_data"] = Rodata.MaterializeDirectData;
     break;
   }
   case NativeStageKind::FinalCleanup: {

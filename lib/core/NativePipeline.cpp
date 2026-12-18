@@ -11,6 +11,7 @@
 #include "notdec-bin2llvm/passes/register/NativeRegisterFinalCleanup.h"
 #include "notdec-bin2llvm/passes/register/NativeInterfacePruning.h"
 #include "notdec-bin2llvm/passes/register/NativeRegisterPostRewritePeephole.h"
+#include "notdec-bin2llvm/passes/rodata/NativeRodataMaterialize.h"
 #include "notdec-bin2llvm/passes/stack/NativeStackFrame.h"
 
 #include "llvm/ADT/ArrayRef.h"
@@ -500,6 +501,28 @@ bool runIROverrideStage(const NativeStageConfig &Stage,
                                Context.FunctionIdentities, Error);
 }
 
+bool runRodataMaterializeStage(const NativeStageConfig &Stage,
+                               NativePipelineContext &Context, StringRef Path,
+                               std::string &Error) {
+  (void)Path;
+  (void)Error;
+  const NativeRodataMaterializeConfig &Config = Stage.RodataMaterialize;
+  if (!Config.Enable || Context.AddressResolver == nullptr) {
+    return true;
+  }
+  NativeRodataMaterializeOptions Options;
+  Options.Resolver = Context.AddressResolver;
+  Options.SkipFunctions = &Context.PinnedFunctions;
+  Options.MaterializeStrings = Config.MaterializeStrings;
+  Options.MaterializeDirectData = Config.MaterializeDirectData;
+  NativeRodataMaterializeSummary Summary =
+      runNativeRodataMaterialize(Context.Module, Options);
+  if (Context.PrintSummary) {
+    printNativeRodataMaterializeSummary(Summary, llvm::errs());
+  }
+  return true;
+}
+
 bool hasExternallyVisibleFunctionDefinition(const llvm::Module &Module) {
   for (const llvm::Function &Function : Module) {
     if (!Function.isDeclaration() && !Function.hasLocalLinkage()) {
@@ -730,6 +753,8 @@ bool runNativeStage(const NativeStageConfig &Stage,
     return runPostRewritePeepholeStage(Stage, Context, Path, Error);
   case NativeStageKind::IROverride:
     return runIROverrideStage(Stage, Context, Path, Error);
+  case NativeStageKind::RodataMaterialize:
+    return runRodataMaterializeStage(Stage, Context, Path, Error);
   case NativeStageKind::FinalCleanup:
     return runFinalCleanupStage(Stage, Context, Path, Error);
   case NativeStageKind::EraseDeadHelpers:

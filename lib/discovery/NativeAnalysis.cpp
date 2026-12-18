@@ -556,7 +556,27 @@ buildNativeAddressResolver(const NativeProgramState &state,
     if (segment.Writable || segment.Size == 0) {
       continue;
     }
-    resolver.addReadOnlyMemorySegment(segment.Start, segment.Bytes);
+    resolver.addReadOnlyMemorySegment(segment.Start, segment.Bytes,
+                                      segment.Executable);
+  }
+  // Materializable rodata is restricted to exact non-writable, non-executable
+  // data sections (e.g. .rodata / .rdata) when section facts are available.
+  // This keeps ELF headers, .dynstr and .eh_frame out of string recovery, and
+  // still works when .rodata sits inside an RX PT_LOAD (e.g. i386 PIE).
+  auto isImmutableDataSectionName = [](const std::string &name) {
+    auto hasPrefix = [&name](const char *prefix) {
+      const size_t length = std::char_traits<char>::length(prefix);
+      return name.size() >= length && name.compare(0, length, prefix) == 0;
+    };
+    return hasPrefix(".rodata") || hasPrefix(".srodata") ||
+           hasPrefix(".rdata");
+  };
+  for (const NativeLinkedSection &section : image.sections()) {
+    if (!section.Alloc || section.Writable || section.Executable ||
+        section.Size == 0 || !isImmutableDataSectionName(section.Name)) {
+      continue;
+    }
+    resolver.addImmutableDataRange(section.Address, section.Size);
   }
   for (const NativeRelocatedSlot &slot : image.relocations()) {
     resolver.addRelocatedSlotRange(

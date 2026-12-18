@@ -14,6 +14,7 @@ class Module;
 namespace notdec::bin2llvm {
 
 class NativeProgramState;
+class NativeAddressResolver;
 
 // 一次 pipeline 运行的上下文。Module 是唯一被修改的对象；State 和
 // FunctionIdentities 只在 binary 输入时提供，用于把 symbol/address 选择器
@@ -22,6 +23,9 @@ struct NativePipelineContext {
   llvm::Module &Module;
   const NativeConfig &Config;
   const NativeProgramState *State = nullptr;
+  // Binary-input address facts used by passes that materialize read-only
+  // data/strings (null for IR input snapshots without binary facts).
+  const NativeAddressResolver *AddressResolver = nullptr;
   std::vector<NativeFunctionIdentity> FunctionIdentities;
   // pin 的函数 + 地址被取/需要保活的函数。final-cleanup 前用 llvm.used 保活。
   std::set<std::string> PreservedFunctions;

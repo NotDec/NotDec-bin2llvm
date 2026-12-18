@@ -1912,6 +1912,8 @@ int main(int argc, char **argv) {
     attachPreservedFunctionsMetadata(*module, preservedFunctions);
     notdec::bin2llvm::NativePipelineContext pipeline{*module, config};
     pipeline.State = selectedState.get();
+    pipeline.AddressResolver =
+        addressResolver ? &*addressResolver : nullptr;
     pipeline.FunctionIdentities = std::move(functionIdentities);
     pipeline.PreservedFunctions = std::move(preservedFunctions);
     pipeline.OutputPath = options->OutputPath;
