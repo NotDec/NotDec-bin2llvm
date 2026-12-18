@@ -328,10 +328,6 @@ std::optional<NativeSignatureSlot> signatureSlotFromAbi(
   }
   if (kind == NativeSignatureSlotKind::FloatRegister) {
     slot.SizeBits = slot.LlvmType->getScalarSizeInBits();
-  } else if (kind == NativeSignatureSlotKind::IntegerRegister &&
-             slot.LlvmType->isIntegerTy()) {
-    slot.SizeBits = std::min<uint64_t>(abiSlot.SizeBits,
-                                       slot.LlvmType->getIntegerBitWidth());
   }
   return slot;
 }
@@ -339,17 +335,15 @@ std::optional<NativeSignatureSlot> signatureSlotFromAbi(
 // 局部 SSA 的 planned range 与外部 vararg 输入去重按 ABI 寄存器槽宽建立参数
 // 槽；32 位及以上的整数参数保留整寄存器槽宽，最终接口重建阶段再按 llvmType
 // 收窄观察位宽（见 gatherExternalShapes）。亚字宽类型（I8）立即收窄。
-static void preserveAbiWidthForWordIntegerParam(NativeSignatureSlot &slot) {
+static void narrowSubWordIntegerParamSlot(NativeSignatureSlot &slot) {
   if (slot.Kind != NativeSignatureSlotKind::IntegerRegister ||
       slot.Unit == nullptr || slot.LlvmType == nullptr ||
       !slot.LlvmType->isIntegerTy() ||
-      slot.LlvmType->getIntegerBitWidth() < 32) {
+      slot.LlvmType->getIntegerBitWidth() >= 32) {
     return;
   }
-  if (auto *registerType =
-          llvm::dyn_cast<llvm::IntegerType>(slot.Unit->Global->getValueType())) {
-    slot.SizeBits = registerType->getBitWidth();
-  }
+  slot.SizeBits = std::min<uint64_t>(slot.SizeBits,
+                                     slot.LlvmType->getIntegerBitWidth());
 }
 
 uint64_t stackSlotStep(uint32_t sizeBytes, uint32_t alignBytes) {
@@ -1211,7 +1205,7 @@ SignatureShape shapeForKnownExternal(
         if (!slot) {
           return SignatureShape{};
         }
-        preserveAbiWidthForWordIntegerParam(*slot);
+        narrowSubWordIntegerParamSlot(*slot);
         shape.Params.push_back(*slot);
       }
     } else {
@@ -1265,7 +1259,7 @@ SignatureShape shapeForKnownExternal(
         if (!slot) {
           return shape;
         }
-        preserveAbiWidthForWordIntegerParam(*slot);
+        narrowSubWordIntegerParamSlot(*slot);
         shape.Params.push_back(*slot);
       }
     } else {

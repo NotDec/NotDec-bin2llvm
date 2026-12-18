@@ -10171,6 +10171,73 @@ bool testAArch64OverlappingEscapedStorePreventsCycleErase() {
                   "interface test");
 }
 
+// x86-64：已知外部函数 @close 的 TypedReturn=I32，ABI 返回槽仍为 64 位宽。
+// 调用点观察完整 64 位 RAX 时应由返回槽零扩展覆盖，不能插入高 32 位
+// clobber_read。
+bool testI32ExternalReturnDoesNotEmitHigh32ClobberRead() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-i32-return-no-high32-clobber", context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAbi(module);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *close = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "close", module);
+  llvm::Function *caller = llvm::Function::Create(
+      llvm::FunctionType::get(i64Type, {}, false),
+      llvm::GlobalValue::InternalLinkage, "call_close_return_rax64", module);
+  llvm::BasicBlock *entry = llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::IRBuilder<> builder(entry);
+  storeRegister(builder, rdi, llvm::ConstantInt::get(i64Type, 3), "RDI");
+  builder.CreateCall(close);
+  builder.CreateRet(loadRegister(builder, rax, "RAX", "close.ret64"));
+
+  (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  bool ok = summary.RemainingBoundaryNodes == 0;
+  close = module.getFunction("close");
+  caller = module.getFunction("call_close_return_rax64");
+  ok &= expect(close != nullptr && caller != nullptr,
+               "close declaration/caller is missing");
+  if (close == nullptr || caller == nullptr) {
+    return false;
+  }
+  ok &= expect(close->getFunctionType()->getNumParams() == 1 &&
+                   close->getFunctionType()->getParamType(0)->isIntegerTy(32) &&
+                   close->getReturnType()->isIntegerTy(32),
+               "close was not typed as i32(i32)");
+  llvm::CallBase *call = findCallTo(*caller, "close");
+  ok &= expect(call != nullptr, "close call disappeared");
+  if (call != nullptr) {
+    ok &= expect(call->getType()->isIntegerTy(32),
+                 "close call site did not receive the i32 return value");
+  }
+  ok &= expect(countLoadsOfGlobal(module, rax) == 0,
+               "i32 external return emitted a high-32 RAX clobber_read");
+  auto *ret = llvm::dyn_cast<llvm::ReturnInst>(caller->back().getTerminator());
+  ok &= expect(ret != nullptr && ret->getReturnValue() != nullptr &&
+                   ret->getReturnValue()->getType()->isIntegerTy(64),
+               "caller did not return a 64-bit RAX value");
+  if (ret != nullptr && ret->getReturnValue() != nullptr && call != nullptr) {
+    ok &= expect(valueDerivedFromCall(ret->getReturnValue(), call),
+                 "caller ret value is not derived from the close call");
+  }
+  ok &= expect(!llvm::verifyFunction(*caller, &llvm::errs()),
+               "caller failed verifier after i32 external return test");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after i32 external return test");
+}
+
 } // namespace
 
 int main() {
@@ -10268,5 +10335,6 @@ int main() {
   ok &= testAArch64ClosedPreservedSaveRestoreCycleErased();
   ok &= testAArch64ObservedSaveRestoreCycleKept();
   ok &= testAArch64OverlappingEscapedStorePreventsCycleErase();
+  ok &= testI32ExternalReturnDoesNotEmitHigh32ClobberRead();
   return ok ? 0 : 1;
 }
