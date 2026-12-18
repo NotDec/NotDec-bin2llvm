@@ -1141,16 +1141,37 @@ integerReturnSlotForUnit(const RegisterUnit &unit, const AbiFacts &abi) {
 std::optional<NativeSignatureSlot>
 floatReturnSlotForUnit(const RegisterUnit &unit,
                        const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
-                       const AbiFacts &abi) {
+                       const AbiFacts &abi,
+                       const llvm::APInt *observedMask) {
   // 浮点 ABI 输出（XMM0/ST0）的返回槽：按输出槽的位宽生成
-  // double/x86_fp80，而不是整型 i64/i80。
+  // double/x86_fp80，而不是整型 i64/i80。AArch64 的 q0/z0 是 128 位输出
+  // 通道：按调用点实际观察位精确选择 float/double/i128，避免截断合法的
+  // 128 位返回值。
   for (const AbiFacts::RegisterSlot &slot : abi.FloatOutputsInOrder) {
     if (slot.UnitName != unit.Name) {
       continue;
     }
     llvm::Type *type = floatTypeForSlot(unit.Global->getContext(), slot);
     if (type == nullptr) {
-      return std::nullopt;
+      if (slot.SizeBits == 128) {
+        if (observedMask != nullptr && !observedMask->isZero()) {
+          unsigned activeBits = observedMask->getActiveBits();
+          if (activeBits <= 32) {
+            type = llvm::Type::getFloatTy(unit.Global->getContext());
+          } else if (activeBits <= 64) {
+            type = llvm::Type::getDoubleTy(unit.Global->getContext());
+          } else if (activeBits <= 128) {
+            type = llvm::IntegerType::get(unit.Global->getContext(), 128);
+          } else {
+            return std::nullopt;
+          }
+        } else {
+          // 兼容旧路径：没有观察掩码时保守回退到 SysV XMM0_Qa 对齐的 double。
+          type = llvm::Type::getDoubleTy(unit.Global->getContext());
+        }
+      } else {
+        return std::nullopt;
+      }
     }
     return signatureSlotFromAbi(slot, units, type,
                                 NativeSignatureSlotKind::FloatRegister);

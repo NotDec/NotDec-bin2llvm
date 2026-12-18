@@ -1438,6 +1438,33 @@ private:
     return observed;
   }
 
+  std::map<std::string, llvm::APInt>
+  observedExternalReturnMasks(
+      llvm::ArrayRef<const llvm::CallBase *> calls) const {
+    std::map<std::string, llvm::APInt> masks;
+    for (const llvm::CallBase *call : calls) {
+      const NativeRegisterDemandCallsiteFacts *facts = demandFactsForCall(call);
+      if (facts == nullptr) {
+        continue;
+      }
+      for (const auto &[name, bits] : facts->ExternalReturn) {
+        if (bits.isZero()) {
+          continue;
+        }
+        auto it = masks.find(name);
+        if (it == masks.end()) {
+          masks.emplace(name, bits);
+          continue;
+        }
+        unsigned width =
+            std::max(it->second.getBitWidth(), bits.getBitWidth());
+        it->second =
+            it->second.zextOrTrunc(width) | bits.zextOrTrunc(width);
+      }
+    }
+    return masks;
+  }
+
   bool buildShapeFromMetadata(const NativeExternalCallShape &meta,
                               SignatureShape &shape) const {
     shape.VarArg = meta.VarArg;
@@ -1544,11 +1571,17 @@ private:
     if (observed.empty()) {
       return;
     }
+    std::map<std::string, llvm::APInt> observedMasks =
+        observedExternalReturnMasks(calls);
     // 只看 Demand 真正观察到的 call_out；整型主输出与浮点输出互斥，绝不
     // 生成 { i64, double }。未观察的 XMM0/RAX 不会进入这里。
     addConservativeUnknownReturnSlots(
         shape, /*oldReturnType=*/nullptr, Units, Abi,
-        [&](llvm::StringRef name) { return observed.count(name.str()) != 0; });
+        [&](llvm::StringRef name) { return observed.count(name.str()) != 0; },
+        [&](llvm::StringRef name) -> llvm::APInt {
+          auto it = observedMasks.find(name.str());
+          return it == observedMasks.end() ? llvm::APInt() : it->second;
+        });
   }
 
   void inferUnknownExternalShapes() {
@@ -1653,9 +1686,14 @@ private:
         auto it = facts->ExternalReturn.find(name.str());
         return it != facts->ExternalReturn.end() && !it->second.isZero();
       };
+      auto observedMaskForRegister = [&](llvm::StringRef name) -> llvm::APInt {
+        auto it = facts->ExternalReturn.find(name.str());
+        return it == facts->ExternalReturn.end() ? llvm::APInt() : it->second;
+      };
       if (!observedExternalReturns({call}).empty()) {
         addConservativeUnknownReturnSlots(shape, call->getType(), Units, Abi,
-                                          hasLiveReadEvidence);
+                                          hasLiveReadEvidence,
+                                          observedMaskForRegister);
       }
     }
 

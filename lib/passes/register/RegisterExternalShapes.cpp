@@ -1448,13 +1448,23 @@ void addConservativeUnknownReturnSlots(
     SignatureShape &shape, llvm::Type *oldReturnType,
     const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
     const AbiFacts &abi,
-    const std::function<bool(llvm::StringRef)> &hasLiveReadEvidence) {
+    const std::function<bool(llvm::StringRef)> &hasLiveReadEvidence,
+    const std::function<llvm::APInt(llvm::StringRef)>
+        &observedMaskForRegister) {
   auto addReturnSlot = [&](const RegisterUnit &unit, bool floatSlot) {
     if (signatureHasReturnForRegister(shape, unit)) {
       return;
     }
+    llvm::APInt observedMask;
+    const llvm::APInt *observedMaskPtr = nullptr;
+    if (floatSlot && observedMaskForRegister) {
+      observedMask = observedMaskForRegister(unit.Name);
+      if (observedMask.getBitWidth() != 0 && !observedMask.isZero()) {
+        observedMaskPtr = &observedMask;
+      }
+    }
     std::optional<NativeSignatureSlot> slot =
-        floatSlot ? floatReturnSlotForUnit(unit, units, abi)
+        floatSlot ? floatReturnSlotForUnit(unit, units, abi, observedMaskPtr)
                   : integerReturnSlotForUnit(unit, abi);
     if (slot) {
       shape.Returns.push_back(*slot);

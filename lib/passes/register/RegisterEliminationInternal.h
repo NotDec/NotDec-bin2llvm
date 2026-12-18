@@ -49,6 +49,7 @@
 #include "llvm/Transforms/Utils/Local.h"
 
 #include <algorithm>
+#include <functional>
 #include <limits>
 #include <map>
 #include <memory>
@@ -644,7 +645,8 @@ integerReturnSlotForUnit(const RegisterUnit &unit, const AbiFacts &abi);
 std::optional<NativeSignatureSlot>
 floatReturnSlotForUnit(const RegisterUnit &unit,
                        const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
-                       const AbiFacts &abi);
+                       const AbiFacts &abi,
+                       const llvm::APInt *observedMask = nullptr);
 
 SignatureShape shapeForKnownExternal(
     llvm::Function &function,
@@ -808,7 +810,9 @@ void addConservativeUnknownReturnSlots(
     SignatureShape &shape, llvm::Type *oldReturnType,
     const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
     const AbiFacts &abi,
-    const std::function<bool(llvm::StringRef)> &hasLiveReadEvidence);
+    const std::function<bool(llvm::StringRef)> &hasLiveReadEvidence,
+    const std::function<llvm::APInt(llvm::StringRef)>
+        &observedMaskForRegister = {});
 
 void addIndirectCallsiteShapes(
     SignatureRewriteState &state,

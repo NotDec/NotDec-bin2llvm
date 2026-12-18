@@ -4,6 +4,7 @@
 
 #include "notdec-bin2llvm/passes/register/NativeLocalRegisterSSA.h"
 #include "notdec-bin2llvm/passes/register/NativeRegisterDemandAnalysis.h"
+#include "notdec-bin2llvm/passes/register/NativeRegisterInterfaceRewrite.h"
 
 #include "llvm/ADT/Twine.h"
 
@@ -6678,6 +6679,180 @@ bool testUnfoundedPureCycleCalleeSavedSaveDemand() {
                    "module failed verifier after unfounded cycle demand test");
 }
 
+// AArch64 的 q0/z0 是 128 位浮点输出槽（metaType=float, maxsize=16）。
+// 未知外部/间接调用的返回槽按调用点实际观察位选择类型：
+//   - z0[0:64)  -> double
+//   - z0[0:128) -> i128（高 64 位完整保留）
+//   - x0        -> i64（整型主输出与浮点输出互斥，不得误选 z0）
+// 三种情况都不得留下对应输出寄存器的残留读。
+enum class AArch64IndirectReturnMode {
+  Double64,
+  I128,
+  IntegerX0,
+};
+
+bool runAArch64IndirectReturnSlotCase(AArch64IndirectReturnMode mode,
+                                      const char *moduleName,
+                                      const char *callerName) {
+  llvm::LLVMContext context;
+  llvm::Module module(moduleName, context);
+  module.setDataLayout("e-p:64:64");
+  attachAArch64SubRegDemandAbi(module, "__aarch64_float_return_slot_test");
+  auto *i64 = llvm::Type::getInt64Ty(context);
+  auto *i128 = llvm::IntegerType::get(context, 128);
+  auto *doubleType = llvm::Type::getDoubleTy(context);
+  auto *zType = llvm::IntegerType::get(context, 256);
+  llvm::GlobalVariable *z0 =
+      createRegisterGlobal(module, "z0", zType, 0x5000, 32);
+  llvm::GlobalVariable *x0 =
+      createRegisterGlobal(module, "x0", i64, 0x4000, 8);
+  llvm::Type *sinkType = mode == AArch64IndirectReturnMode::Double64
+                             ? llvm::Type::getInt1Ty(context)
+                             : (mode == AArch64IndirectReturnMode::I128 ? i128
+                                                                        : i64);
+  auto *sink = new llvm::GlobalVariable(
+      module, sinkType, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "aarch64_indirect_return_sink");
+
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *external = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "external_indirect_callee",
+      module);
+  auto *fnptr = new llvm::GlobalVariable(
+      module, llvm::PointerType::get(context, 0), false,
+      llvm::GlobalValue::InternalLinkage, external, "indirect_target");
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, callerName, module);
+  llvm::BasicBlock *entry = llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Value *target = builder.CreateLoad(fnptr->getValueType(), fnptr,
+                                           "indirect.target");
+  builder.CreateCall(voidType, target);
+  if (mode == AArch64IndirectReturnMode::Double64) {
+    // 只观察 z0[0:64)：作为 double 参与 fcmp，丢弃高 192 位。
+    llvm::Value *z0Value = loadRegister(builder, z0, "z0", "z0.returned", 32);
+    llvm::Value *lowBits = builder.CreateTrunc(z0Value, i64, "z0.low64");
+    llvm::Value *asDouble =
+        builder.CreateBitCast(lowBits, doubleType, "z0.double");
+    llvm::Value *compared =
+        builder.CreateFCmpOEQ(asDouble, asDouble, "z0.compare");
+    builder.CreateStore(compared, sink);
+  } else if (mode == AArch64IndirectReturnMode::I128) {
+    // 观察 z0[0:128)：整段 128 位返回给 i128 sink，高 64 位不得丢失。
+    llvm::Value *z0Value = loadRegister(builder, z0, "z0", "z0.returned", 32);
+    llvm::Value *low128 = builder.CreateTrunc(z0Value, i128, "z0.low128");
+    builder.CreateStore(low128, sink);
+  } else {
+    llvm::Value *returned = loadRegister(builder, x0, "x0", "x0.returned");
+    builder.CreateStore(returned, sink);
+  }
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  bool ok = expect(summary.RemainingBoundaryNodes == 0,
+                   "AArch64 indirect return slot left boundary nodes");
+  caller = module.getFunction(callerName);
+  z0 = module.getGlobalVariable("z0");
+  x0 = module.getGlobalVariable("x0");
+  sink = module.getGlobalVariable("aarch64_indirect_return_sink");
+  ok &= expect(caller != nullptr, "AArch64 indirect return caller is missing");
+  if (caller == nullptr) {
+    return false;
+  }
+  auto forbidResidualRegisterRead = [&](llvm::GlobalVariable *reg,
+                                        const char *regName) {
+    if (reg == nullptr) {
+      return;
+    }
+    for (const llvm::Instruction &inst : llvm::instructions(*caller)) {
+      for (const llvm::Use &use : inst.operands()) {
+        std::string message =
+            std::string("AArch64 indirect return kept a direct @") +
+            regName + " reference";
+        ok &= expect(use.get() != reg, message.c_str());
+      }
+      if (const auto *call = llvm::dyn_cast<llvm::CallBase>(&inst)) {
+        if (std::optional<notdec::bin2llvm::NativeRegisterPartialReadInfo>
+                partial =
+                    notdec::bin2llvm::parseNativeRegisterPartialRead(*call)) {
+          std::string message =
+              std::string("AArch64 indirect return kept an @") + regName +
+              " partial read";
+          ok &= expect(partial->Global != reg, message.c_str());
+        }
+      }
+    }
+  };
+  forbidResidualRegisterRead(z0, "z0");
+  if (mode == AArch64IndirectReturnMode::IntegerX0) {
+    forbidResidualRegisterRead(x0, "x0");
+  }
+
+  llvm::CallBase *typedCall = nullptr;
+  for (const llvm::Instruction &inst : llvm::instructions(*caller)) {
+    if (const auto *call = llvm::dyn_cast<llvm::CallBase>(&inst)) {
+      if (call->getCalledFunction() == nullptr &&
+          !notdec::bin2llvm::parseNativeRegisterBoundary(*call).has_value()) {
+        typedCall = const_cast<llvm::CallBase *>(call);
+      }
+    }
+  }
+  ok &= expect(typedCall != nullptr, "indirect call disappeared");
+  if (typedCall != nullptr) {
+    if (mode == AArch64IndirectReturnMode::Double64) {
+      ok &= expect(typedCall->getType()->isDoubleTy(),
+                   "AArch64 q0/z0 indirect call did not return double");
+    } else if (mode == AArch64IndirectReturnMode::I128) {
+      ok &= expect(typedCall->getType()->isIntegerTy(128),
+                   "AArch64 z0[0:128) indirect call did not return i128");
+      bool storedFullI128 = false;
+      for (const llvm::Instruction &inst : llvm::instructions(*caller)) {
+        const auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst);
+        if (store == nullptr ||
+            store->getPointerOperand()->stripPointerCasts() != sink) {
+          continue;
+        }
+        if (store->getValueOperand()->getType() == i128 &&
+            store->getValueOperand() == typedCall) {
+          storedFullI128 = true;
+        }
+      }
+      ok &= expect(
+          storedFullI128,
+          "AArch64 z0[0:128) return did not preserve full i128 value");
+    } else {
+      ok &= expect(typedCall->getType()->isIntegerTy(64),
+                   "AArch64 x0 indirect call did not return i64");
+      ok &= expect(!typedCall->getType()->isDoubleTy(),
+                   "AArch64 integer-only indirect call mistakenly chose z0");
+    }
+  }
+  return ok &&
+         verifyOk(module, "module failed verifier after AArch64 return slot test");
+}
+
+bool testAArch64IndirectCallReturnSlots() {
+  bool ok = runAArch64IndirectReturnSlotCase(
+      AArch64IndirectReturnMode::Double64,
+      "demand-aarch64-indirect-float-return",
+      "aarch64_indirect_float_return_caller");
+  ok &= runAArch64IndirectReturnSlotCase(
+      AArch64IndirectReturnMode::I128, "demand-aarch64-indirect-i128-return",
+      "aarch64_indirect_i128_return_caller");
+  ok &= runAArch64IndirectReturnSlotCase(
+      AArch64IndirectReturnMode::IntegerX0,
+      "demand-aarch64-indirect-int-return",
+      "aarch64_indirect_int_return_caller");
+  return ok;
+}
+
 } // namespace
 
 int main() {
@@ -6771,5 +6946,6 @@ int main() {
   ok &= testWin64ShadowEntrySlotMapsToShadowAlloca();
   ok &= testDeepDiamondCalleeSavedSaveDemand();
   ok &= testUnfoundedPureCycleCalleeSavedSaveDemand();
+  ok &= testAArch64IndirectCallReturnSlots();
   return ok ? 0 : 1;
 }
