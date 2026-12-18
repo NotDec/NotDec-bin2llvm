@@ -9565,6 +9565,222 @@ bool testMixedPreservedRegistersCalleeSavedSaveKept() {
                   "module failed verifier after mixed preserved interface test");
 }
 
+const llvm::LoadInst *findLoadAtFrameOffset(const llvm::Function &function,
+                                            uint64_t wanted) {
+  for (const llvm::Instruction &inst : llvm::instructions(function)) {
+    const auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst);
+    if (load == nullptr) {
+      continue;
+    }
+    const auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(
+        load->getPointerOperand());
+    if (gep == nullptr || gep->getNumOperands() < 2) {
+      continue;
+    }
+    const auto *base = llvm::dyn_cast<llvm::AllocaInst>(
+        gep->getPointerOperand());
+    if (base == nullptr || !base->hasName() ||
+        !base->getName().starts_with("notdec_stack.native")) {
+      continue;
+    }
+    const auto *index =
+        llvm::dyn_cast<llvm::ConstantInt>(gep->getOperand(1));
+    if (index != nullptr && index->getZExtValue() == wanted) {
+      return load;
+    }
+  }
+  return nullptr;
+}
+
+// 晚期 canary/栈帧清理顺序回归：
+// 正例：逃逸帧把 preserved d8（z8 低 64 位）保存到偏移 64；canary 检查块
+// 用恢复 load 喂 PHI，fail 冷块再把 PHI 写回偏移 64 并调用 __stack_chk_fail。
+// 清理折叠 fail 分支后必须先做一轮化简删除残留在可达块里的死 PHI/恢复 load，
+// 再清死保存，最终不可达 fail 块、恢复 load、偏移 64 死保存与 @z8 读都应消失。
+// 负例：相同结构，但正常可达返回路径真实 load 偏移 64 并传给外部调用，保存
+// store 与 @z8 读不得被误删。
+bool runAArch64D8CanaryCleanupOrderCase(bool observedOnReturn,
+                                        const char *moduleName,
+                                        const char *functionName) {
+  llvm::LLVMContext context;
+  llvm::Module module(moduleName, context);
+  module.setDataLayout("e-p:64:64");
+  attachAArch64CalleeSavedTestAbi(module, "__aarch64_d8_canary_test");
+  auto *i1Type = llvm::Type::getInt1Ty(context);
+  auto *i8Type = llvm::Type::getInt8Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *zType = llvm::IntegerType::get(context, 256);
+  auto *voidType = llvm::Type::getVoidTy(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  llvm::GlobalVariable *z8 =
+      createRegisterGlobal(module, "z8", zType, 0x5100, 32);
+  (void)createRegisterGlobal(module, "sp", i64Type, 0, 8);
+  auto *guard = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "__stack_chk_guard");
+  auto *branchCondition = new llvm::GlobalVariable(
+      module, i1Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      std::string(moduleName) + ".take_left");
+  auto *voidFunctionType = llvm::FunctionType::get(voidType, {}, false);
+  llvm::Function *failFunction = llvm::Function::Create(
+      voidFunctionType, llvm::GlobalValue::ExternalLinkage,
+      "__stack_chk_fail", module);
+  llvm::FunctionCallee keep = module.getOrInsertFunction(
+      "notdec.register.native_frame.keep",
+      llvm::FunctionType::get(voidType, {ptrType}, false));
+  llvm::Function *escapeSink = llvm::Function::Create(
+      llvm::FunctionType::get(voidType, {i64Type}, false),
+      llvm::GlobalValue::ExternalLinkage,
+      std::string(moduleName) + ".escape_sink", module);
+  llvm::Function *function = llvm::Function::Create(
+      voidFunctionType, llvm::GlobalValue::InternalLinkage, functionName,
+      module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::BasicBlock *left =
+      llvm::BasicBlock::Create(context, "left", function);
+  llvm::BasicBlock *right =
+      llvm::BasicBlock::Create(context, "right", function);
+  llvm::BasicBlock *check =
+      llvm::BasicBlock::Create(context, "check", function);
+  llvm::BasicBlock *fail =
+      llvm::BasicBlock::Create(context, "fail", function);
+  llvm::BasicBlock *ok =
+      llvm::BasicBlock::Create(context, "ok", function);
+
+  llvm::IRBuilder<> entryBuilder(entry);
+  llvm::AllocaInst *frame = entryBuilder.CreateAlloca(
+      llvm::ArrayType::get(i8Type, 80), nullptr, "notdec_stack.native");
+  entryBuilder.CreateCall(keep, {frame});
+  llvm::Value *saveSlot = entryBuilder.CreateInBoundsGEP(
+      i8Type, frame, llvm::ConstantInt::get(i64Type, 64),
+      "saved.z8.slot");
+  llvm::Value *canarySlot = entryBuilder.CreateInBoundsGEP(
+      i8Type, frame, llvm::ConstantInt::get(i64Type, 8),
+      "saved.canary.slot");
+  llvm::Function *partialRead =
+      notdec::bin2llvm::getOrInsertNativeRegisterPartialRead(
+          module, ptrType, i64Type, 256, 64);
+  llvm::Value *d8 = entryBuilder.CreateCall(
+      partialRead, {z8, llvm::ConstantInt::get(i64Type, 0)}, "z8.d8");
+  entryBuilder.CreateStore(d8, saveSlot);
+  llvm::LoadInst *prologueGuard =
+      entryBuilder.CreateLoad(i64Type, guard, "prologue.guard");
+  prologueGuard->setAlignment(llvm::Align(1));
+  llvm::StoreInst *canaryStore =
+      entryBuilder.CreateStore(prologueGuard, canarySlot);
+  canaryStore->setAlignment(llvm::Align(1));
+  llvm::Value *frameBase =
+      entryBuilder.CreatePtrToInt(frame, i64Type, "frame.base");
+  entryBuilder.CreateCall(escapeSink, {frameBase});
+  llvm::Value *takeLeft =
+      entryBuilder.CreateLoad(i1Type, branchCondition, "take.left");
+  entryBuilder.CreateCondBr(takeLeft, left, right);
+
+  llvm::IRBuilder<> leftBuilder(left);
+  llvm::LoadInst *restored =
+      leftBuilder.CreateLoad(i64Type, saveSlot, "z8.restored");
+  restored->setAlignment(llvm::Align(1));
+  leftBuilder.CreateCall(escapeSink,
+                         {llvm::ConstantInt::get(i64Type, 0)});
+  leftBuilder.CreateBr(check);
+
+  llvm::IRBuilder<> rightBuilder(right);
+  rightBuilder.CreateCall(escapeSink,
+                          {llvm::ConstantInt::get(i64Type, 1)});
+  rightBuilder.CreateBr(check);
+
+  llvm::IRBuilder<> checkBuilder(check);
+  llvm::PHINode *restoredPhi =
+      checkBuilder.CreatePHI(i64Type, 2, "restored.phi");
+  restoredPhi->addIncoming(restored, left);
+  restoredPhi->addIncoming(llvm::ConstantInt::get(i64Type, 0), right);
+  llvm::LoadInst *savedCanary =
+      checkBuilder.CreateLoad(i64Type, canarySlot, "saved.canary");
+  savedCanary->setAlignment(llvm::Align(1));
+  llvm::LoadInst *checkGuard =
+      checkBuilder.CreateLoad(i64Type, guard, "check.guard");
+  checkGuard->setAlignment(llvm::Align(1));
+  llvm::Value *canaryEqual =
+      checkBuilder.CreateICmpEQ(savedCanary, checkGuard, "canary.equal");
+  checkBuilder.CreateCondBr(canaryEqual, ok, fail);
+
+  llvm::IRBuilder<> failBuilder(fail);
+  failBuilder.CreateStore(restoredPhi, saveSlot);
+  failBuilder.CreateCall(failFunction->getFunctionType(), failFunction, {});
+  failBuilder.CreateUnreachable();
+
+  llvm::IRBuilder<> okBuilder(ok);
+  if (observedOnReturn) {
+    llvm::LoadInst *observed =
+        okBuilder.CreateLoad(i64Type, saveSlot, "z8.observed");
+    observed->setAlignment(llvm::Align(1));
+    okBuilder.CreateCall(escapeSink, {observed});
+  }
+  okBuilder.CreateRetVoid();
+
+  llvm::APInt full = llvm::APInt::getAllOnes(256);
+  llvm::APInt zero(256, 0);
+  llvm::APInt high192 = llvm::APInt::getHighBitsSet(256, 192);
+  overrideInterfaceSummaryMasks(*function, "z8", zero, full, high192);
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  function = module.getFunction(functionName);
+  bool okResult = expect(function != nullptr,
+                         "AArch64 d8 canary order function is missing");
+  okResult &= expect(summary.RemainingBoundaryNodes == 0,
+                     "AArch64 d8 canary order left boundary nodes");
+  if (function == nullptr) {
+    return false;
+  }
+  okResult &= expect(!hasCallTo(*function, "__stack_chk_fail"),
+                     "canary cleanup kept __stack_chk_fail call");
+  bool hasUnreachableBlock = false;
+  for (const llvm::BasicBlock &block : *function) {
+    if (llvm::isa<llvm::UnreachableInst>(block.getTerminator())) {
+      hasUnreachableBlock = true;
+    }
+  }
+  okResult &= expect(!hasUnreachableBlock,
+                     "canary cleanup kept unreachable fail block");
+  if (!observedOnReturn) {
+    okResult &= expect(findStoreAtFrameOffset(*function, 64) == nullptr,
+                       "canary-dead z8 frame save was not erased");
+    okResult &= expect(findLoadAtFrameOffset(*function, 64) == nullptr,
+                       "canary-dead z8 restore load was not erased");
+    okResult &= expect(!hasRegisterReadInstructionNamed(*function, "z8"),
+                       "canary-dead z8 save kept a z8 register read");
+  } else {
+    okResult &= expect(findStoreAtFrameOffset(*function, 64) != nullptr,
+                       "observed z8 frame save was mistakenly erased");
+    okResult &= expect(findLoadAtFrameOffset(*function, 64) != nullptr,
+                       "observed z8 frame load was removed");
+    okResult &= expect(hasRegisterReadInstructionNamed(*function, "z8"),
+                       "observed z8 frame save lost its z8 register read");
+  }
+  return okResult &&
+         verifyOk(module,
+                  "module failed verifier after canary cleanup order test");
+}
+
+bool testAArch64D8CanaryCleanupDeletesDeadSaveAfterSimplification() {
+  return runAArch64D8CanaryCleanupOrderCase(
+      /*observedOnReturn=*/false,
+      "interface-aarch64-d8-canary-dead-save",
+      "aarch64_d8_canary_dead_save_callee");
+}
+
+bool testAArch64D8CanaryCleanupKeepsObservedSave() {
+  return runAArch64D8CanaryCleanupOrderCase(
+      /*observedOnReturn=*/true,
+      "interface-aarch64-d8-canary-observed-save",
+      "aarch64_d8_canary_observed_save_callee");
+}
+
 } // namespace
 
 int main() {
@@ -9657,5 +9873,7 @@ int main() {
   ok &= testAArch64D8HighSliceAndLoopLshrSavesKept();
   ok &= testDeepDiamondCalleeSavedSaveInterface();
   ok &= testMixedPreservedRegistersCalleeSavedSaveKept();
+  ok &= testAArch64D8CanaryCleanupDeletesDeadSaveAfterSimplification();
+  ok &= testAArch64D8CanaryCleanupKeepsObservedSave();
   return ok ? 0 : 1;
 }

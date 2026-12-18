@@ -4981,8 +4981,29 @@ private:
     NativeStackFrameCleanupOptions cleanupOptions;
     cleanupOptions.StackPointerRegister = Abi.StackPointer;
     cleanupOptions.Registers = Options.IgnoredRegisters;
-    (void)runNativeStackFrameCleanup(Module, cleanupOptions);
-    (void)runNativeStackCanaryCleanup(Module);
+    const NativeStackFrameCleanupSummary frameCleanup =
+        runNativeStackFrameCleanup(Module, cleanupOptions);
+    const NativeStackCanaryCleanupSummary canaryCleanup =
+        runNativeStackCanaryCleanup(Module);
+    const bool postCleanupChanged =
+        frameCleanup.AccessesRewritten != 0 ||
+        frameCleanup.FramePointerLoadsReplaced != 0 ||
+        frameCleanup.RegisterLoadsRemoved != 0 ||
+        frameCleanup.RegisterStoresRemoved != 0 ||
+        frameCleanup.StackAllocaLoadsRemoved != 0 ||
+        frameCleanup.StackAllocaStoresRemoved != 0 ||
+        frameCleanup.StackAllocasRemoved != 0 ||
+        frameCleanup.SplitNonEscapingSlots != 0 ||
+        frameCleanup.PromotedSplitSlots != 0 ||
+        canaryCleanup.CanaryChecksRemoved != 0 ||
+        canaryCleanup.FailBlocksRemoved != 0 ||
+        canaryCleanup.FailFunctionsRemoved != 0;
+    // canary 清理折叠 fail 分支后，不可达冷块虽被删除，但冷块链条留在
+    // 可达块中的死 PHI 与死恢复 load 仍吊着 preserved callee-saved 保存槽；
+    // 必须先化简让这些恢复 load 真正消失，再清死保存。
+    if (postCleanupChanged) {
+      runInterfaceSimplification(Module);
+    }
     eraseDeadNativeFrameSaves(Module, Units, preservedCalleeSaved);
     runInterfaceSimplification(Module);
     // !notdec.callsite 只是局部 SSA 到接口重建之间的临时绑定，不进入最终 IR。
