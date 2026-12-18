@@ -601,6 +601,7 @@ void Analyzer::transferInstruction(llvm::Instruction &inst, State &state) {
       if (partialRead) {
         auto unitIt = Units.find(partialRead->Global);
         bool feedsDeadFrameSlot =
+            canTrackSavedEntryRegister(partialRead->Global) &&
             partialReadFeedsOnlyDeadFrameSlots(*call) &&
             !partialReadFeedsLoadedFrameSlot(*call);
         if (unitIt != Units.end() && !isIgnored(unitIt->second, Options) &&

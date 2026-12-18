@@ -10496,6 +10496,206 @@ bool testAArch64ClosedCycleKeptWithUnknownEscape() {
       "aarch64_closed_cycle_unknown_escape_callee");
 }
 
+// AArch64 传出栈实参测试 ABI：sp 为栈指针，StackShift=0（caller 帧槽
+// stack+8 直接对应 notdec_stack.native+8）；x0..x7 为整数输入，x5 是
+// caller-saved（不在 Unaffected 中）；x29/x30/sp 为 Unaffected。
+void attachAArch64OutgoingStackTestAbi(llvm::Module &module) {
+  notdec::bin2llvm::NativeAbiSpec abi;
+  abi.PrototypeName = "__aarch64_outgoing_stack_test";
+  abi.StackPointerRegister = "sp";
+  abi.StackPointerSpace = "register";
+  abi.StackShift = 0;
+
+  for (unsigned index = 0; index < 8; ++index) {
+    notdec::bin2llvm::NativeAbiParamEntry input;
+    input.MinSize = 1;
+    input.MaxSize = 8;
+    input.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+    input.Storage.Name = "x" + std::to_string(index);
+    abi.Inputs.push_back(input);
+  }
+  notdec::bin2llvm::NativeAbiParamEntry stackInput;
+  stackInput.MinSize = 1;
+  stackInput.MaxSize = 64;
+  stackInput.Align = 8;
+  stackInput.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Stack;
+  stackInput.Storage.Space = "stack";
+  stackInput.Storage.Offset = 8;
+  abi.Inputs.push_back(stackInput);
+
+  for (unsigned index = 0; index < 4; ++index) {
+    notdec::bin2llvm::NativeAbiParamEntry output;
+    output.MinSize = 1;
+    output.MaxSize = 16;
+    output.MetaType = "float";
+    output.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+    output.Storage.Name = "q" + std::to_string(index);
+    abi.Outputs.push_back(output);
+  }
+  for (const char *name : {"x0", "x1"}) {
+    notdec::bin2llvm::NativeAbiParamEntry output;
+    output.MinSize = 1;
+    output.MaxSize = 8;
+    output.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+    output.Storage.Name = name;
+    abi.Outputs.push_back(output);
+  }
+  for (const char *name : {"x29", "x30", "sp"}) {
+    notdec::bin2llvm::NativeAbiEffect unaffected;
+    unaffected.Kind = notdec::bin2llvm::NativeAbiEffectKind::Unaffected;
+    unaffected.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+    unaffected.Storage.Name = name;
+    abi.Effects.push_back(unaffected);
+  }
+  for (const char *name : {"x0", "x1", "x8"}) {
+    notdec::bin2llvm::NativeAbiEffect killed;
+    killed.Kind = notdec::bin2llvm::NativeAbiEffectKind::KilledByCall;
+    killed.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+    killed.Storage.Name = name;
+    abi.Effects.push_back(killed);
+  }
+  notdec::bin2llvm::attachNativeAbiMetadata(module, abi);
+}
+
+// AArch64 caller-saved 窄入口读存进传出栈实参槽：
+// wrapper 以 partial_read(@x5, 0, 32) 读 w5 并直接 store 到
+// notdec_stack.native+8（wrapper 内没有 load 该槽），随后调用读该栈槽的
+// 内部 callee；caller 写 x5 后调 wrapper。该槽不是“无人读的死保存槽”，
+// 必须记 MayUseEntry 并把 wrapper 恢复成 i32 x5.arg 形参、无 @x5 残留读。
+bool testAArch64CallerSavedPartialReadToOutgoingStackArgBecomesParam() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-aarch64-x5-outgoing-stack-arg", context);
+  module.setDataLayout("e-p:64:64");
+  attachAArch64OutgoingStackTestAbi(module);
+  auto *i8Type = llvm::Type::getInt8Ty(context);
+  auto *i32Type = llvm::Type::getInt32Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  llvm::GlobalVariable *x5 = createRegisterGlobal(module, "x5");
+  llvm::GlobalVariable *sp = createRegisterGlobal(module, "sp");
+  (void)createRegisterGlobal(module, "x0");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "aarch64_x5_stack_sink");
+  llvm::FunctionCallee keep = module.getOrInsertFunction(
+      "notdec.register.native_frame.keep",
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {ptrType},
+                              false));
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+
+  llvm::Function *callee = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "aarch64_x5_stack_callee", module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", callee));
+    llvm::Value *calleeSp = loadRegister(builder, sp, "sp", "sp.entry");
+    llvm::Value *address = builder.CreateAdd(
+        calleeSp, llvm::ConstantInt::get(i64Type, 8), "stack.arg.address");
+    llvm::Value *pointer = builder.CreateIntToPtr(address, ptrType);
+    llvm::Value *argument =
+        builder.CreateLoad(i64Type, pointer, "stack.arg.load");
+    builder.CreateStore(argument, sink);
+    builder.CreateRetVoid();
+  }
+
+  llvm::Function *wrapper = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "aarch64_x5_stack_wrapper", module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", wrapper));
+    llvm::AllocaInst *frame = builder.CreateAlloca(
+        llvm::ArrayType::get(i8Type, 32), nullptr, "notdec_stack.native");
+    builder.CreateCall(keep, {frame});
+    llvm::Function *partialRead =
+        notdec::bin2llvm::getOrInsertNativeRegisterPartialRead(
+            module, x5->getType(), i32Type, 64, 32);
+    llvm::Value *w5 = builder.CreateCall(
+        partialRead, {x5, llvm::ConstantInt::get(i64Type, 0)}, "w5");
+    llvm::Value *slot = builder.CreateInBoundsGEP(
+        i8Type, frame, llvm::ConstantInt::get(i64Type, 8), "outgoing.slot");
+    builder.CreateStore(w5, slot);
+    builder.CreateCall(callee);
+    builder.CreateRetVoid();
+  }
+
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "aarch64_x5_stack_caller", module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", caller));
+    storeRegister(builder, x5,
+                  llvm::ConstantInt::get(i64Type, 0x12345678), "x5");
+    builder.CreateCall(wrapper);
+    builder.CreateRetVoid();
+  }
+
+  (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  callee = module.getFunction("aarch64_x5_stack_callee");
+  wrapper = module.getFunction("aarch64_x5_stack_wrapper");
+  caller = module.getFunction("aarch64_x5_stack_caller");
+  bool ok = expect(callee != nullptr && wrapper != nullptr && caller != nullptr,
+                   "AArch64 caller-saved stack arg functions are missing");
+  if (!ok) {
+    return false;
+  }
+  ok &= expect(summary.RemainingBoundaryNodes == 0,
+               "AArch64 caller-saved stack arg test left boundary nodes");
+
+  ok &= expect(callee->arg_size() == 1,
+               "AArch64 stack callee did not recover one stack parameter");
+  if (callee->arg_size() == 1) {
+    llvm::Argument *argument = callee->getArg(0);
+    ok &= expect(argument->getType()->isIntegerTy(64) &&
+                     argument->getName() == "stack+8.arg",
+                 "AArch64 stack callee parameter is not i64 stack+8.arg");
+    const llvm::StoreInst *sinkStore = findStoreToGlobal(*callee, sink);
+    ok &= expect(sinkStore != nullptr &&
+                     sinkStore->getValueOperand() == argument,
+                 "AArch64 stack callee did not read its stack parameter");
+  }
+
+  ok &= expect(wrapper->arg_size() == 1,
+               "AArch64 wrapper did not recover the x5 parameter");
+  if (wrapper->arg_size() == 1) {
+    llvm::Argument *argument = wrapper->getArg(0);
+    ok &= expect(argument->getType()->isIntegerTy(32) &&
+                     argument->getName() == "x5.arg",
+                 "AArch64 wrapper parameter is not i32 x5.arg");
+  }
+  ok &= expect(!functionHasRegisterRead(*wrapper, x5) &&
+                   !hasRegisterLoad(*wrapper, "x5") &&
+                   countPartialReadCalls(*wrapper, x5, 0, 32) == 0,
+               "AArch64 wrapper kept an @x5 register read");
+  const llvm::CallBase *wrapperToCallee =
+      findCallTo(*wrapper, "aarch64_x5_stack_callee");
+  ok &= expect(wrapperToCallee != nullptr &&
+                   wrapperToCallee->arg_size() == 1 &&
+                   wrapperToCallee->getArgOperand(0)->getType()->isIntegerTy(
+                       64),
+               "AArch64 wrapper did not pass an i64 outgoing stack argument");
+  const llvm::CallBase *callerToWrapper =
+      findCallTo(*caller, "aarch64_x5_stack_wrapper");
+  ok &= expect(callerToWrapper != nullptr &&
+                   callerToWrapper->arg_size() == 1 &&
+                   callerToWrapper->getArgOperand(0)->getType()->isIntegerTy(
+                       32),
+               "AArch64 caller did not pass an i32 argument to wrapper");
+  return ok &&
+         verifyOk(module,
+                  "module failed verifier after AArch64 caller-saved stack "
+                  "arg test");
+}
+
 } // namespace
 
 int main() {
@@ -10595,6 +10795,7 @@ int main() {
   ok &= testAArch64OverlappingEscapedStorePreventsCycleErase();
   ok &= testAArch64ClosedCycleErasedWithLocalFramePtrStoredInLowSlot();
   ok &= testAArch64ClosedCycleKeptWithUnknownEscape();
+  ok &= testAArch64CallerSavedPartialReadToOutgoingStackArgBecomesParam();
   ok &= testI32ExternalReturnDoesNotEmitHigh32ClobberRead();
   return ok ? 0 : 1;
 }
