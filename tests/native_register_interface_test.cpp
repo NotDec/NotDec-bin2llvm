@@ -10238,6 +10238,264 @@ bool testI32ExternalReturnDoesNotEmitHigh32ClobberRead() {
                    "module failed verifier after i32 external return test");
 }
 
+// 封闭死保存/恢复环入口护栏的正/负例：
+// - 正例：低偏移把 ptrtoint(frame+28) 存入 frame+0，触发 hasUnknownLoad=true
+//   但 hasUnknownEscape=false；高位 frame+160 的 preserved x23 封闭死环仍须
+//   被清除，同时低偏移局部指针存栈必须保留。
+// - 负例：把非常量偏移的帧派生地址传给外部调用，触发 hasUnknownEscape=true；
+//   封闭死环清理必须整体保守跳过，保留高位 x23 保存环。
+bool runAArch64ClosedCycleFrameEscapeCase(bool localPtrStoreInLowSlot,
+                                          const char *moduleName,
+                                          const char *functionName) {
+  llvm::LLVMContext context;
+  llvm::Module module(moduleName, context);
+  module.setDataLayout("e-p:64:64");
+  attachAArch64CyclicCalleeSavedInterfaceAbi(
+      module, "__aarch64_closed_cycle_escape_test");
+  auto *i1 = llvm::Type::getInt1Ty(context);
+  auto *i8 = llvm::Type::getInt8Ty(context);
+  auto *i64 = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  llvm::GlobalVariable *x23 = createRegisterGlobal(module, "x23");
+  (void)createRegisterGlobal(module, "x24");
+  (void)createRegisterGlobal(module, "sp");
+  llvm::Function *escapeSink = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {i64}, false),
+      llvm::GlobalValue::ExternalLinkage,
+      std::string(moduleName) + ".escape_sink", module);
+  // 负例在 store 与后续 load 之间插入未知副作用调用，阻止后续化简做
+  // store-to-load forwarding / 死 store 折叠，确保高位保存/恢复环原样留给
+  // eraseDeadNativeFrameSaves 验证。
+  llvm::Function *barrier = nullptr;
+  if (!localPtrStoreInLowSlot) {
+    barrier = llvm::Function::Create(
+        llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false),
+        llvm::GlobalValue::ExternalLinkage,
+        std::string(moduleName) + ".barrier", module);
+  }
+  llvm::FunctionCallee keep = module.getOrInsertFunction(
+      "notdec.register.native_frame.keep",
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {ptrType},
+                              false));
+  auto *loopCondition = new llvm::GlobalVariable(
+      module, i1, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      std::string(moduleName) + ".loop_condition");
+  llvm::GlobalVariable *dynamicOffset = nullptr;
+  if (!localPtrStoreInLowSlot) {
+    dynamicOffset = new llvm::GlobalVariable(
+        module, i64, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+        std::string(moduleName) + ".dynamic_offset");
+  }
+  llvm::Function *function = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false),
+      llvm::GlobalValue::InternalLinkage, functionName, module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::BasicBlock *loop =
+      llvm::BasicBlock::Create(context, "loop", function);
+  llvm::BasicBlock *latch =
+      llvm::BasicBlock::Create(context, "latch", function);
+  llvm::BasicBlock *exit =
+      llvm::BasicBlock::Create(context, "exit", function);
+
+  llvm::Value *entryX23 = nullptr;
+  llvm::Value *slot = nullptr;
+  llvm::AllocaInst *frame = nullptr;
+  llvm::Value *loopReload = nullptr;
+  llvm::PHINode *phi = nullptr;
+  {
+    llvm::IRBuilder<> builder(entry);
+    llvm::Function *partialReadX23 =
+        notdec::bin2llvm::getOrInsertNativeRegisterPartialRead(
+            module, ptrType, i64, 64, 64);
+    entryX23 = builder.CreateCall(
+        partialReadX23, {x23, builder.getInt64(0)}, "x23.entry");
+    frame = builder.CreateAlloca(
+        llvm::ArrayType::get(i8, 256), nullptr, "notdec_stack.native");
+    builder.CreateCall(keep, {frame});
+    slot = builder.CreateInBoundsGEP(i8, frame, {builder.getInt64(160)},
+                                     "x23.slot");
+    builder.CreateStore(entryX23, slot);
+    if (localPtrStoreInLowSlot) {
+      llvm::Value *localFramePtr = builder.CreateInBoundsGEP(
+          i8, frame, {builder.getInt64(28)}, "frame.local.ptr");
+      llvm::Value *localFrameInt =
+          builder.CreatePtrToInt(localFramePtr, i64, "frame.local.ptr.int");
+      llvm::Value *lowSlot = builder.CreateInBoundsGEP(
+          i8, frame, {builder.getInt64(0)}, "frame.local.slot");
+      builder.CreateStore(localFrameInt, lowSlot);
+    }
+    if (barrier != nullptr) {
+      builder.CreateCall(barrier);
+    }
+    builder.CreateBr(loop);
+  }
+  {
+    llvm::IRBuilder<> builder(loop);
+    phi = builder.CreatePHI(i64, 2, "x23.phi");
+    loopReload = builder.CreateLoad(i64, slot, "x23.reload1");
+    builder.CreateStore(phi, slot);
+    if (barrier != nullptr) {
+      builder.CreateCall(barrier);
+    }
+    llvm::Value *take =
+        builder.CreateLoad(i1, loopCondition, "loop.take");
+    builder.CreateCondBr(take, latch, exit);
+  }
+  {
+    llvm::IRBuilder<> builder(latch);
+    llvm::Value *latchReload =
+        builder.CreateLoad(i64, slot, "x23.reload2");
+    llvm::Value *combined = builder.CreateOr(
+        loopReload, latchReload, "x23.combined");
+    builder.CreateStore(combined, slot);
+    if (barrier != nullptr) {
+      builder.CreateCall(barrier);
+    }
+    phi->addIncoming(entryX23, entry);
+    phi->addIncoming(latchReload, latch);
+    builder.CreateBr(loop);
+  }
+  {
+    llvm::IRBuilder<> builder(exit);
+    llvm::Value *base = builder.CreatePtrToInt(frame, i64, "frame.base");
+    llvm::Value *escaped = nullptr;
+    if (localPtrStoreInLowSlot) {
+      escaped = builder.CreateAdd(base, builder.getInt64(16), "frame.escape");
+    } else {
+      llvm::Value *offset =
+          builder.CreateLoad(i64, dynamicOffset, "frame.escape.offset");
+      escaped = builder.CreateAdd(base, offset, "frame.escape");
+    }
+    builder.CreateCall(escapeSink, {escaped});
+    builder.CreateRetVoid();
+  }
+
+  notdec::bin2llvm::NativeRegisterSummaryOptions summaryOptions;
+  summaryOptions.AttachMetadata = true;
+  (void)notdec::bin2llvm::runNativeRegisterSummary(module, summaryOptions);
+  overrideInterfaceSummaryMasks(*function, "x23", llvm::APInt(64, 0),
+                                llvm::APInt::getAllOnes(64),
+                                llvm::APInt(64, 0));
+  overrideInterfaceSummaryMasks(*function, "x24", llvm::APInt(64, 0),
+                                llvm::APInt::getAllOnes(64),
+                                llvm::APInt(64, 0));
+  notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  function = module.getFunction(functionName);
+  bool ok = expect(function != nullptr,
+                   "closed cycle frame escape function is missing");
+  if (function == nullptr) {
+    return false;
+  }
+  if (localPtrStoreInLowSlot) {
+    ok &= expect(countStoresAtFrameOffset(*function, 160) == 0,
+                 "local-ptr low-slot store kept the high dead frame cycle");
+    ok &= expect(countLoadsAtFrameOffset(*function, 160) == 0,
+                 "local-ptr low-slot store kept the high dead frame loads");
+    bool hasPhi = false;
+    for (const llvm::BasicBlock &block : *function) {
+      for (const llvm::Instruction &inst : block) {
+        if (llvm::isa<llvm::PHINode>(inst)) {
+          hasPhi = true;
+        }
+      }
+    }
+    ok &= expect(!hasPhi,
+                 "local-ptr low-slot store kept the high dead phi");
+    ok &= expect(!hasRegisterReadInstructionNamed(*function, "x23"),
+                 "local-ptr low-slot store kept the dead x23 register read");
+    const llvm::AllocaInst *frameAlloca = nullptr;
+    for (const llvm::Instruction &inst : llvm::instructions(*function)) {
+      const auto *alloca = llvm::dyn_cast<llvm::AllocaInst>(&inst);
+      if (alloca != nullptr && alloca->hasName() &&
+          alloca->getName().starts_with("notdec_stack.native")) {
+        frameAlloca = alloca;
+        break;
+      }
+    }
+    const llvm::StoreInst *lowStore = nullptr;
+    for (const llvm::Instruction &inst : llvm::instructions(*function)) {
+      const auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst);
+      if (store == nullptr) {
+        continue;
+      }
+      const auto *ptrToInt =
+          llvm::dyn_cast<llvm::PtrToIntInst>(store->getValueOperand());
+      if (ptrToInt == nullptr) {
+        continue;
+      }
+      const auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(
+          ptrToInt->getPointerOperand());
+      if (gep == nullptr || gep->getNumOperands() < 2 ||
+          gep->getPointerOperand() != frameAlloca) {
+        continue;
+      }
+      const auto *index =
+          llvm::dyn_cast<llvm::ConstantInt>(gep->getOperand(1));
+      if (index == nullptr || index->getZExtValue() != 28) {
+        continue;
+      }
+      const llvm::Value *dst = store->getPointerOperand();
+      if (dst == frameAlloca) {
+        lowStore = store;
+        break;
+      }
+      const auto *slotGep =
+          llvm::dyn_cast<llvm::GetElementPtrInst>(dst);
+      if (slotGep != nullptr && slotGep->getPointerOperand() == frameAlloca &&
+          slotGep->getNumOperands() >= 2) {
+        const auto *slotIndex =
+            llvm::dyn_cast<llvm::ConstantInt>(slotGep->getOperand(1));
+        if (slotIndex != nullptr && slotIndex->getZExtValue() == 0) {
+          lowStore = store;
+          break;
+        }
+      }
+    }
+    ok &= expect(lowStore != nullptr,
+                 "local-ptr low-slot store was mistakenly erased");
+  } else {
+    ok &= expect(countStoresAtFrameOffset(*function, 160) == 3,
+                 "unknown escape did not keep all 3 high frame stores");
+    ok &= expect(countLoadsAtFrameOffset(*function, 160) == 2,
+                 "unknown escape did not keep both high frame loads");
+    unsigned phiCount = 0;
+    for (const llvm::BasicBlock &block : *function) {
+      for (const llvm::Instruction &inst : block) {
+        if (llvm::isa<llvm::PHINode>(inst)) {
+          ++phiCount;
+        }
+      }
+    }
+    ok &= expect(phiCount == 1,
+                 "unknown escape did not keep the high frame phi");
+    ok &= expect(hasRegisterReadInstructionNamed(*function, "x23"),
+                 "unknown escape lost the x23 register read");
+  }
+  return ok &&
+         verifyOk(module,
+                  "module failed verifier after closed cycle frame escape "
+                  "test");
+}
+
+bool testAArch64ClosedCycleErasedWithLocalFramePtrStoredInLowSlot() {
+  return runAArch64ClosedCycleFrameEscapeCase(
+      /*localPtrStoreInLowSlot=*/true,
+      "interface-aarch64-closed-cycle-local-ptr-low-slot",
+      "aarch64_closed_cycle_local_ptr_low_slot_callee");
+}
+
+bool testAArch64ClosedCycleKeptWithUnknownEscape() {
+  return runAArch64ClosedCycleFrameEscapeCase(
+      /*localPtrStoreInLowSlot=*/false,
+      "interface-aarch64-closed-cycle-unknown-escape",
+      "aarch64_closed_cycle_unknown_escape_callee");
+}
+
 } // namespace
 
 int main() {
@@ -10335,6 +10593,8 @@ int main() {
   ok &= testAArch64ClosedPreservedSaveRestoreCycleErased();
   ok &= testAArch64ObservedSaveRestoreCycleKept();
   ok &= testAArch64OverlappingEscapedStorePreventsCycleErase();
+  ok &= testAArch64ClosedCycleErasedWithLocalFramePtrStoredInLowSlot();
+  ok &= testAArch64ClosedCycleKeptWithUnknownEscape();
   ok &= testI32ExternalReturnDoesNotEmitHigh32ClobberRead();
   return ok ? 0 : 1;
 }

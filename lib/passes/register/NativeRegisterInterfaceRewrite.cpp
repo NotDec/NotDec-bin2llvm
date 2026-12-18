@@ -525,6 +525,8 @@ uint64_t eraseDeadNativeFrameSaves(
               if (constantAllocaOffset(value, frame, offset) ||
                   integerFrameOffset(value, frame, offset)) {
                 escapedPtrOffsets.push_back(offset);
+              } else {
+                hasUnknownEscape = true;
               }
               escaped = true;
               hasUnknownLoad = true;
@@ -747,7 +749,13 @@ uint64_t eraseDeadNativeFrameSaves(
       if (preserved == nullptr) {
         continue;
       }
-      if (hasUnknownLoad || hasUnknownEscape) {
+      // 低偏移局部缓冲区指针存栈只会触发 hasUnknownLoad，不代表高位已证
+      // preserved callee-saved 保存槽被取址或发生未知逃逸；它与单条死保存
+      // 清理一致，仍受三重护栏保护：候选 store 不得包含 escapedPtrOffsets、
+      // 与同帧任意非 S store 字节重叠即踢出、load 正向闭包必须完全封闭在
+      // 纯值传输指令与 S 中 store 内。存在未知逃逸（hasUnknownEscape）时仍
+      // 整体保守跳过。
+      if (hasUnknownEscape) {
         continue;
       }
       // 封闭死 preserved 保存/恢复环清理（单调缩小不动点）：
