@@ -7,12 +7,14 @@
 #include "PeepholeUtils.h"
 
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/APInt.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/CFG.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/ConstantRange.h"
 #include "llvm/IR/DataLayout.h"
+#include "llvm/IR/Dominators.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/GlobalVariable.h"
 #include "llvm/IR/IRBuilder.h"
@@ -27,7 +29,9 @@
 
 #include <algorithm>
 #include <functional>
+#include <map>
 #include <optional>
+#include <set>
 #include <utility>
 
 namespace notdec::bin2llvm {
@@ -2346,6 +2350,894 @@ void foldSplitPtrToIntOrs(llvm::Function &function,
   }
 }
 
+struct ExtractBitSliceInfo {
+  llvm::Value *Source = nullptr;
+  unsigned SourceWidth = 0;
+  uint64_t BitOffset = 0;
+  unsigned Width = 0;
+};
+
+std::optional<ExtractBitSliceInfo>
+parseExtractBitSlice(llvm::Value *value) {
+  if (value == nullptr) {
+    return std::nullopt;
+  }
+  if (auto *call = llvm::dyn_cast<llvm::CallBase>(value)) {
+    std::optional<NativeRegisterValueExtractInfo> extract =
+        parseNativeRegisterValueExtract(*call);
+    if (!extract) {
+      return std::nullopt;
+    }
+    auto *sourceType =
+        llvm::dyn_cast<llvm::IntegerType>(extract->FullValue->getType());
+    auto *resultType = llvm::dyn_cast<llvm::IntegerType>(value->getType());
+    if (sourceType == nullptr || resultType == nullptr ||
+        extract->ReadWidth != resultType->getBitWidth() ||
+        extract->ReadWidth == 0 ||
+        extract->BitOffset + extract->ReadWidth > extract->FullWidth ||
+        extract->FullWidth != sourceType->getBitWidth()) {
+      return std::nullopt;
+    }
+    return ExtractBitSliceInfo{extract->FullValue, extract->FullWidth,
+                               extract->BitOffset, extract->ReadWidth};
+  }
+  auto *trunc = llvm::dyn_cast<llvm::TruncInst>(value);
+  if (trunc == nullptr) {
+    return std::nullopt;
+  }
+  auto *resultType = llvm::dyn_cast<llvm::IntegerType>(trunc->getType());
+  if (resultType == nullptr || resultType->getBitWidth() == 0) {
+    return std::nullopt;
+  }
+  unsigned width = resultType->getBitWidth();
+  llvm::Value *inner = trunc->getOperand(0);
+  auto *innerType = llvm::dyn_cast<llvm::IntegerType>(inner->getType());
+  if (innerType == nullptr || innerType->getBitWidth() <= width) {
+    return std::nullopt;
+  }
+  unsigned innerWidth = innerType->getBitWidth();
+  uint64_t offset = 0;
+  if (auto *shift = llvm::dyn_cast<llvm::BinaryOperator>(inner)) {
+    if (shift->getOpcode() == llvm::Instruction::LShr) {
+      auto *amount = llvm::dyn_cast<llvm::ConstantInt>(shift->getOperand(1));
+      if (amount == nullptr || !amount->getValue().ult(innerWidth)) {
+        return std::nullopt;
+      }
+      offset = amount->getValue().getZExtValue();
+      if (offset + width > innerWidth) {
+        return std::nullopt;
+      }
+      llvm::Value *source = shift->getOperand(0);
+      auto *sourceType =
+          llvm::dyn_cast<llvm::IntegerType>(source->getType());
+      if (sourceType == nullptr ||
+          sourceType->getBitWidth() != innerWidth) {
+        return std::nullopt;
+      }
+      return ExtractBitSliceInfo{source, innerWidth, offset, width};
+    }
+  }
+  return ExtractBitSliceInfo{inner, innerWidth, 0, width};
+}
+
+bool valueDominatesInstruction(llvm::Value *value, llvm::Instruction *use,
+                               llvm::DominatorTree &domTree) {
+  auto *inst = llvm::dyn_cast<llvm::Instruction>(value);
+  if (inst == nullptr) {
+    return true;
+  }
+  if (inst->getParent() == nullptr || use == nullptr ||
+      use->getParent() == nullptr || inst->getFunction() != use->getFunction()) {
+    return false;
+  }
+  if (inst->getParent() == use->getParent()) {
+    return inst->comesBefore(use);
+  }
+  return domTree.dominates(inst->getParent(), use->getParent());
+}
+
+struct SelectOperandInfo {
+  bool IsConstant = false;
+  llvm::ConstantInt *Constant = nullptr;
+  llvm::Value *Source = nullptr;
+  unsigned SourceWidth = 0;
+  uint64_t BitOffset = 0;
+  unsigned Width = 0;
+};
+
+std::optional<SelectOperandInfo>
+parseSelectOperand(llvm::Value *value, unsigned width) {
+  if (value == nullptr) {
+    return std::nullopt;
+  }
+  if (auto *constant = llvm::dyn_cast<llvm::ConstantInt>(value)) {
+    if (constant->getBitWidth() != width) {
+      return std::nullopt;
+    }
+    return SelectOperandInfo{true, constant, nullptr, 0, 0, width};
+  }
+  std::optional<ExtractBitSliceInfo> slice = parseExtractBitSlice(value);
+  if (!slice || slice->Width != width) {
+    return std::nullopt;
+  }
+  return SelectOperandInfo{false, nullptr, slice->Source,
+                           slice->SourceWidth, slice->BitOffset, width};
+}
+
+struct SelectSliceInfo {
+  llvm::SelectInst *Select = nullptr;
+  uint64_t BitOffset = 0;
+  unsigned BitWidth = 0;
+};
+
+std::optional<SelectSliceInfo>
+analyzeSelectSlice(llvm::SelectInst *select) {
+  if (select == nullptr) {
+    return std::nullopt;
+  }
+  auto *intType = llvm::dyn_cast<llvm::IntegerType>(select->getType());
+  if (intType == nullptr || intType->getBitWidth() == 0 ||
+      intType->getBitWidth() > 64) {
+    return std::nullopt;
+  }
+  unsigned width = intType->getBitWidth();
+  std::optional<SelectOperandInfo> trueInfo =
+      parseSelectOperand(select->getTrueValue(), width);
+  std::optional<SelectOperandInfo> falseInfo =
+      parseSelectOperand(select->getFalseValue(), width);
+  if (!trueInfo || !falseInfo) {
+    return std::nullopt;
+  }
+  bool hasOffset = false;
+  uint64_t offset = 0;
+  for (const SelectOperandInfo *info : {&*trueInfo, &*falseInfo}) {
+    if (info->IsConstant) {
+      continue;
+    }
+    if (hasOffset && offset != info->BitOffset) {
+      return std::nullopt;
+    }
+    hasOffset = true;
+    offset = info->BitOffset;
+  }
+  if (!hasOffset) {
+    return std::nullopt;
+  }
+  return SelectSliceInfo{select, offset, width};
+}
+
+struct SelectBranchPlan {
+  enum class Kind { Invalid, Constants, Extracts };
+  Kind Mode = Kind::Invalid;
+  llvm::APInt Constant;
+  llvm::Value *Source = nullptr;
+  unsigned SourceWidth = 0;
+};
+
+SelectBranchPlan planSelectBranch(
+    llvm::ArrayRef<SelectSliceInfo> chain, bool useTrueBranch,
+    uint64_t baseOffset, unsigned totalWidth) {
+  SelectBranchPlan plan;
+  plan.Constant = llvm::APInt(totalWidth, 0);
+  bool allConstants = true;
+  bool allExtracts = true;
+  llvm::Value *source = nullptr;
+  unsigned sourceWidth = 0;
+  for (const SelectSliceInfo &slice : chain) {
+    llvm::Value *operand =
+        useTrueBranch ? slice.Select->getTrueValue()
+                      : slice.Select->getFalseValue();
+    std::optional<SelectOperandInfo> info =
+        parseSelectOperand(operand, slice.BitWidth);
+    if (!info) {
+      return plan;
+    }
+    if (info->IsConstant) {
+      allExtracts = false;
+      uint64_t relativeOffset = slice.BitOffset - baseOffset;
+      if (relativeOffset + slice.BitWidth > totalWidth) {
+        return plan;
+      }
+      llvm::APInt part =
+          info->Constant->getValue().zextOrTrunc(totalWidth);
+      plan.Constant |= part.shl(static_cast<unsigned>(relativeOffset));
+      continue;
+    }
+    allConstants = false;
+    if (info->BitOffset != slice.BitOffset) {
+      return plan;
+    }
+    if (source == nullptr) {
+      source = info->Source;
+      sourceWidth = info->SourceWidth;
+    } else if (source != info->Source ||
+               sourceWidth != info->SourceWidth) {
+      return plan;
+    }
+    if (baseOffset + totalWidth > sourceWidth) {
+      return plan;
+    }
+  }
+  if (allConstants) {
+    plan.Mode = SelectBranchPlan::Kind::Constants;
+    return plan;
+  }
+  if (allExtracts && source != nullptr) {
+    plan.Mode = SelectBranchPlan::Kind::Extracts;
+    plan.Source = source;
+    plan.SourceWidth = sourceWidth;
+    return plan;
+  }
+  return plan;
+}
+
+llvm::Value *
+materializeSelectBranch(const SelectBranchPlan &plan, unsigned totalWidth,
+                        uint64_t baseOffset, llvm::Type *wideType,
+                        llvm::IRBuilder<> &builder) {
+  if (plan.Mode == SelectBranchPlan::Kind::Constants) {
+    return llvm::ConstantInt::get(wideType, plan.Constant);
+  }
+  if (plan.Mode != SelectBranchPlan::Kind::Extracts ||
+      plan.Source == nullptr) {
+    return nullptr;
+  }
+  llvm::Value *wide = plan.Source;
+  if (baseOffset > 0) {
+    wide = builder.CreateLShr(
+        wide, llvm::ConstantInt::get(wide->getType(), baseOffset),
+        "coalesced_select.shr");
+  }
+  if (wide->getType() != wideType) {
+    wide = builder.CreateTrunc(wide, wideType, "coalesced_select.trunc");
+  }
+  return wide;
+}
+
+void coalesceBitSliceSelects(llvm::Function &function,
+                             NativeRegisterPostRewritePeepholeSummary &summary) {
+  std::vector<SelectSliceInfo> candidates;
+  for (llvm::Instruction &inst : llvm::instructions(function)) {
+    auto *select = llvm::dyn_cast<llvm::SelectInst>(&inst);
+    if (select == nullptr) {
+      continue;
+    }
+    std::optional<SelectSliceInfo> info = analyzeSelectSlice(select);
+    if (info) {
+      candidates.push_back(*info);
+    }
+  }
+  if (candidates.size() < 2) {
+    return;
+  }
+  std::vector<std::vector<SelectSliceInfo>> buckets;
+  for (const SelectSliceInfo &candidate : candidates) {
+    bool placed = false;
+    for (auto &bucket : buckets) {
+      if (bucket.front().Select->getParent() ==
+              candidate.Select->getParent() &&
+          bucket.front().Select->getCondition() ==
+              candidate.Select->getCondition()) {
+        bucket.push_back(candidate);
+        placed = true;
+        break;
+      }
+    }
+    if (!placed) {
+      buckets.push_back({candidate});
+    }
+  }
+  llvm::DominatorTree domTree(function);
+  llvm::SmallVector<llvm::WeakTrackingVH, 32> deadOperands;
+  for (auto &bucket : buckets) {
+    std::stable_sort(bucket.begin(), bucket.end(),
+                     [](const SelectSliceInfo &lhs,
+                        const SelectSliceInfo &rhs) {
+                       if (lhs.BitOffset != rhs.BitOffset) {
+                         return lhs.BitOffset < rhs.BitOffset;
+                       }
+                       return lhs.BitWidth < rhs.BitWidth;
+                     });
+    std::vector<bool> used(bucket.size(), false);
+    for (size_t start = 0; start < bucket.size(); ++start) {
+      if (used[start]) {
+        continue;
+      }
+      std::vector<size_t> chain{start};
+      uint64_t currentEnd =
+          bucket[start].BitOffset + bucket[start].BitWidth;
+      unsigned totalWidth = bucket[start].BitWidth;
+      bool extended = true;
+      while (extended && totalWidth < 64) {
+        extended = false;
+        for (size_t candidate = 0; candidate < bucket.size(); ++candidate) {
+          if (used[candidate] ||
+              std::find(chain.begin(), chain.end(), candidate) !=
+                  chain.end()) {
+            continue;
+          }
+          if (bucket[candidate].BitOffset != currentEnd ||
+              currentEnd + bucket[candidate].BitWidth > 64) {
+            continue;
+          }
+          chain.push_back(candidate);
+          currentEnd += bucket[candidate].BitWidth;
+          totalWidth += bucket[candidate].BitWidth;
+          extended = true;
+          break;
+        }
+      }
+      if (chain.size() < 2 || totalWidth > 64) {
+        continue;
+      }
+      std::vector<SelectSliceInfo> chainSlices;
+      chainSlices.reserve(chain.size());
+      for (size_t index : chain) {
+        chainSlices.push_back(bucket[index]);
+      }
+      uint64_t baseOffset = chainSlices.front().BitOffset;
+      llvm::SelectInst *earliest = nullptr;
+      bool samePlace = true;
+      for (const SelectSliceInfo &slice : chainSlices) {
+        if (slice.Select->getParent() !=
+                chainSlices.front().Select->getParent() ||
+            slice.Select->getCondition() !=
+                chainSlices.front().Select->getCondition()) {
+          samePlace = false;
+          break;
+        }
+        if (earliest == nullptr ||
+            slice.Select->comesBefore(earliest)) {
+          earliest = slice.Select;
+        }
+      }
+      if (!samePlace || earliest == nullptr) {
+        continue;
+      }
+      llvm::Value *condition = earliest->getCondition();
+      if (!valueDominatesInstruction(condition, earliest, domTree)) {
+        continue;
+      }
+      SelectBranchPlan truePlan = planSelectBranch(
+          chainSlices, /*useTrueBranch=*/true, baseOffset, totalWidth);
+      SelectBranchPlan falsePlan = planSelectBranch(
+          chainSlices, /*useTrueBranch=*/false, baseOffset, totalWidth);
+      if (truePlan.Mode == SelectBranchPlan::Kind::Invalid ||
+          falsePlan.Mode == SelectBranchPlan::Kind::Invalid) {
+        continue;
+      }
+      bool sourcesDominate = true;
+      for (const SelectBranchPlan *plan : {&truePlan, &falsePlan}) {
+        if (plan->Mode == SelectBranchPlan::Kind::Extracts &&
+            !valueDominatesInstruction(plan->Source, earliest, domTree)) {
+          sourcesDominate = false;
+          break;
+        }
+      }
+      if (!sourcesDominate) {
+        continue;
+      }
+      llvm::Type *wideType =
+          llvm::IntegerType::get(function.getContext(), totalWidth);
+      llvm::IRBuilder<> builder(earliest);
+      llvm::Value *trueWide = materializeSelectBranch(
+          truePlan, totalWidth, baseOffset, wideType, builder);
+      llvm::Value *falseWide = materializeSelectBranch(
+          falsePlan, totalWidth, baseOffset, wideType, builder);
+      if (trueWide == nullptr || falseWide == nullptr) {
+        continue;
+      }
+      llvm::Value *wideSelect = builder.CreateSelect(
+          condition, trueWide, falseWide, "coalesced_select");
+      for (size_t index : chain) {
+        SelectSliceInfo &slice = bucket[index];
+        llvm::SelectInst *oldSelect = slice.Select;
+        for (llvm::Value *operand : oldSelect->operands()) {
+          deadOperands.emplace_back(operand);
+        }
+        llvm::IRBuilder<> sliceBuilder(oldSelect);
+        llvm::Value *extracted = wideSelect;
+        uint64_t relativeOffset = slice.BitOffset - baseOffset;
+        if (relativeOffset > 0) {
+          extracted = sliceBuilder.CreateLShr(
+              extracted,
+              llvm::ConstantInt::get(wideType, relativeOffset),
+              "coalesced_select.shr");
+        }
+        if (extracted->getType() != oldSelect->getType()) {
+          extracted = sliceBuilder.CreateTrunc(
+              extracted, oldSelect->getType(), "coalesced_select.slice");
+        }
+        oldSelect->replaceAllUsesWith(extracted);
+        oldSelect->eraseFromParent();
+        used[index] = true;
+      }
+      ++summary.BitSliceSelectsCoalesced;
+    }
+  }
+  for (llvm::WeakTrackingVH &operand : deadOperands) {
+    deleteDeadInstructionChain(operand);
+  }
+}
+
+struct BitProvenanceBit {
+  bool IsConstant = false;
+  bool ConstantBit = false;
+  llvm::Value *Source = nullptr;
+  unsigned SourceBit = 0;
+};
+
+struct BitProvenanceMap {
+  unsigned Width = 0;
+  std::vector<BitProvenanceBit> Bits;
+};
+
+class BitProvenanceAnalyzer {
+public:
+  explicit BitProvenanceAnalyzer(llvm::Function &function)
+      : Function(function) {}
+
+  void clearCache() {
+    Cache.clear();
+    InProgress.clear();
+  }
+
+  std::optional<BitProvenanceMap> analyze(llvm::Value *value) {
+    if (value == nullptr || !value->getType()->isIntegerTy()) {
+      return std::nullopt;
+    }
+    auto cached = Cache.find(value);
+    if (cached != Cache.end()) {
+      return cached->second;
+    }
+    if (!InProgress.insert(value).second) {
+      return opaqueMap(value);
+    }
+    std::optional<BitProvenanceMap> result = analyzeImpl(value);
+    InProgress.erase(value);
+    Cache.emplace(value, result);
+    return result;
+  }
+
+private:
+  static BitProvenanceMap makeConstantMap(unsigned width,
+                                          const llvm::APInt &value) {
+    BitProvenanceMap map;
+    map.Width = width;
+    map.Bits.resize(width);
+    for (unsigned bit = 0; bit < width; ++bit) {
+      map.Bits[bit].IsConstant = true;
+      map.Bits[bit].ConstantBit = value[bit];
+    }
+    return map;
+  }
+
+  static BitProvenanceBit constantBit(bool bit) {
+    BitProvenanceBit result;
+    result.IsConstant = true;
+    result.ConstantBit = bit;
+    return result;
+  }
+
+  static BitProvenanceMap opaqueMap(llvm::Value *value) {
+    auto *intType =
+        llvm::dyn_cast<llvm::IntegerType>(value->getType());
+    BitProvenanceMap map;
+    map.Width = intType == nullptr ? 0 : intType->getBitWidth();
+    map.Bits.resize(map.Width);
+    for (unsigned bit = 0; bit < map.Width; ++bit) {
+      map.Bits[bit].IsConstant = false;
+      map.Bits[bit].Source = value;
+      map.Bits[bit].SourceBit = bit;
+    }
+    return map;
+  }
+
+  std::optional<BitProvenanceMap> analyzeImpl(llvm::Value *value) {
+    auto *intType = llvm::dyn_cast<llvm::IntegerType>(value->getType());
+    if (intType == nullptr) {
+      return std::nullopt;
+    }
+    unsigned width = intType->getBitWidth();
+    if (width == 0 || width > 256) {
+      return opaqueMap(value);
+    }
+    if (auto *constant = llvm::dyn_cast<llvm::ConstantInt>(value)) {
+      return makeConstantMap(width, constant->getValue());
+    }
+    if (llvm::isa<llvm::UndefValue>(value) ||
+        llvm::isa<llvm::PoisonValue>(value)) {
+      return std::nullopt;
+    }
+    if (auto *trunc = llvm::dyn_cast<llvm::TruncInst>(value)) {
+      std::optional<BitProvenanceMap> operand =
+          analyze(trunc->getOperand(0));
+      if (!operand) {
+        return std::nullopt;
+      }
+      if (operand->Width < width) {
+        return opaqueMap(value);
+      }
+      BitProvenanceMap map;
+      map.Width = width;
+      map.Bits.assign(operand->Bits.begin(),
+                      operand->Bits.begin() + width);
+      return map;
+    }
+    if (auto *zext = llvm::dyn_cast<llvm::ZExtInst>(value)) {
+      std::optional<BitProvenanceMap> operand =
+          analyze(zext->getOperand(0));
+      if (!operand) {
+        return std::nullopt;
+      }
+      if (operand->Width > width) {
+        return opaqueMap(value);
+      }
+      BitProvenanceMap map;
+      map.Width = width;
+      map.Bits.resize(width);
+      for (unsigned bit = 0; bit < width; ++bit) {
+        map.Bits[bit] = bit < operand->Width
+                            ? operand->Bits[bit]
+                            : constantBit(false);
+      }
+      return map;
+    }
+    if (auto *sext = llvm::dyn_cast<llvm::SExtInst>(value)) {
+      std::optional<BitProvenanceMap> operand =
+          analyze(sext->getOperand(0));
+      if (!operand) {
+        return std::nullopt;
+      }
+      if (operand->Width == 0 || operand->Width > width) {
+        return opaqueMap(value);
+      }
+      BitProvenanceMap map;
+      map.Width = width;
+      map.Bits.resize(width);
+      for (unsigned bit = 0; bit < width; ++bit) {
+        map.Bits[bit] = bit < operand->Width
+                            ? operand->Bits[bit]
+                            : operand->Bits[operand->Width - 1];
+      }
+      return map;
+    }
+    if (auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(value)) {
+      unsigned opcode = binary->getOpcode();
+      if (opcode == llvm::Instruction::LShr ||
+          opcode == llvm::Instruction::AShr ||
+          opcode == llvm::Instruction::Shl) {
+        auto *amount =
+            llvm::dyn_cast<llvm::ConstantInt>(binary->getOperand(1));
+        if (amount == nullptr || !amount->getValue().ult(width)) {
+          return opaqueMap(value);
+        }
+        unsigned shift = amount->getValue().getZExtValue();
+        std::optional<BitProvenanceMap> operand =
+            analyze(binary->getOperand(0));
+        if (!operand) {
+          return std::nullopt;
+        }
+        if (operand->Width != width) {
+          return opaqueMap(value);
+        }
+        BitProvenanceMap map;
+        map.Width = width;
+        map.Bits.resize(width);
+        for (unsigned bit = 0; bit < width; ++bit) {
+          if (opcode == llvm::Instruction::LShr) {
+            map.Bits[bit] =
+                bit + shift < width
+                    ? operand->Bits[bit + shift]
+                    : constantBit(false);
+          } else if (opcode == llvm::Instruction::AShr) {
+            unsigned sourceBit =
+                std::min<unsigned>(bit + shift, width - 1);
+            map.Bits[bit] = operand->Bits[sourceBit];
+          } else {
+            map.Bits[bit] =
+                bit >= shift ? operand->Bits[bit - shift]
+                             : constantBit(false);
+          }
+        }
+        return map;
+      }
+      if (opcode == llvm::Instruction::And) {
+        llvm::ConstantInt *mask = nullptr;
+        llvm::Value *operandValue = nullptr;
+        if (auto *constant = llvm::dyn_cast<llvm::ConstantInt>(
+                binary->getOperand(1))) {
+          mask = constant;
+          operandValue = binary->getOperand(0);
+        } else if (auto *constant = llvm::dyn_cast<llvm::ConstantInt>(
+                       binary->getOperand(0))) {
+          mask = constant;
+          operandValue = binary->getOperand(1);
+        }
+        if (mask == nullptr || mask->getBitWidth() != width) {
+          return opaqueMap(value);
+        }
+        std::optional<BitProvenanceMap> operand = analyze(operandValue);
+        if (!operand) {
+          return std::nullopt;
+        }
+        if (operand->Width != width) {
+          return opaqueMap(value);
+        }
+        BitProvenanceMap map;
+        map.Width = width;
+        map.Bits.resize(width);
+        for (unsigned bit = 0; bit < width; ++bit) {
+          map.Bits[bit] = mask->getValue()[bit]
+                              ? operand->Bits[bit]
+                              : constantBit(false);
+        }
+        return map;
+      }
+      if (opcode == llvm::Instruction::Or) {
+        std::optional<BitProvenanceMap> lhs =
+            analyze(binary->getOperand(0));
+        if (!lhs) {
+          return std::nullopt;
+        }
+        std::optional<BitProvenanceMap> rhs =
+            analyze(binary->getOperand(1));
+        if (!rhs) {
+          return std::nullopt;
+        }
+        if (lhs->Width != width || rhs->Width != width) {
+          return opaqueMap(value);
+        }
+        BitProvenanceMap map;
+        map.Width = width;
+        map.Bits.resize(width);
+        for (unsigned bit = 0; bit < width; ++bit) {
+          const BitProvenanceBit &a = lhs->Bits[bit];
+          const BitProvenanceBit &b = rhs->Bits[bit];
+          if (a.IsConstant && b.IsConstant) {
+            map.Bits[bit] =
+                constantBit(a.ConstantBit || b.ConstantBit);
+          } else if (a.IsConstant) {
+            if (a.ConstantBit) {
+              return opaqueMap(value);
+            }
+            map.Bits[bit] = b;
+          } else if (b.IsConstant) {
+            if (b.ConstantBit) {
+              return opaqueMap(value);
+            }
+            map.Bits[bit] = a;
+          } else if (a.Source == b.Source &&
+                     a.SourceBit == b.SourceBit) {
+            map.Bits[bit] = a;
+          } else {
+            return opaqueMap(value);
+          }
+        }
+        return map;
+      }
+    }
+    return opaqueMap(value);
+  }
+
+  llvm::Function &Function;
+  std::map<llvm::Value *, std::optional<BitProvenanceMap>> Cache;
+  std::set<llvm::Value *> InProgress;
+};
+
+llvm::Value *
+materializeCanonicalBitMap(llvm::Instruction *root,
+                           const BitProvenanceMap &map) {
+  unsigned width = map.Width;
+  if (width == 0 || width != root->getType()->getIntegerBitWidth()) {
+    return nullptr;
+  }
+  bool allConstants = true;
+  for (const BitProvenanceBit &bit : map.Bits) {
+    if (!bit.IsConstant) {
+      allConstants = false;
+      break;
+    }
+  }
+  if (allConstants) {
+    llvm::APInt value(width, 0);
+    for (unsigned bit = 0; bit < width; ++bit) {
+      if (map.Bits[bit].ConstantBit) {
+        value.setBit(bit);
+      }
+    }
+    return llvm::ConstantInt::get(root->getType(), value);
+  }
+  llvm::Value *source = nullptr;
+  for (const BitProvenanceBit &bit : map.Bits) {
+    if (bit.IsConstant) {
+      continue;
+    }
+    if (source == nullptr) {
+      source = bit.Source;
+    } else if (source != bit.Source) {
+      return nullptr;
+    }
+  }
+  if (source == nullptr || source == root ||
+      !source->getType()->isIntegerTy()) {
+    return nullptr;
+  }
+  auto *sourceType =
+      llvm::cast<llvm::IntegerType>(source->getType());
+  unsigned sourceWidth = sourceType->getBitWidth();
+  if (sourceWidth == 0) {
+    return nullptr;
+  }
+  for (const BitProvenanceBit &bit : map.Bits) {
+    if (!bit.IsConstant && bit.SourceBit >= sourceWidth) {
+      return nullptr;
+    }
+  }
+  bool pureSlice = true;
+  unsigned sliceStart = 0;
+  for (unsigned bit = 0; bit < width; ++bit) {
+    const BitProvenanceBit &entry = map.Bits[bit];
+    if (entry.IsConstant || entry.Source != source) {
+      pureSlice = false;
+      break;
+    }
+    if (bit == 0) {
+      sliceStart = entry.SourceBit;
+    } else if (entry.SourceBit !=
+               static_cast<uint64_t>(sliceStart) + bit) {
+      pureSlice = false;
+      break;
+    }
+  }
+  if (pureSlice) {
+    if (sliceStart == 0 && width == sourceWidth) {
+      return source;
+    }
+    if (sliceStart == 0 && width < sourceWidth) {
+      llvm::IRBuilder<> builder(root);
+      return builder.CreateTrunc(source, root->getType());
+    }
+    if (static_cast<uint64_t>(sliceStart) + width <= sourceWidth && width < sourceWidth) {
+      llvm::IRBuilder<> builder(root);
+      llvm::Value *shifted = builder.CreateLShr(
+          source, llvm::ConstantInt::get(sourceType, sliceStart));
+      return builder.CreateTrunc(shifted, root->getType());
+    }
+  }
+  if (width >= sourceWidth) {
+    int firstSourceZeroBit = -1;
+    for (unsigned bit = 0; bit < width; ++bit) {
+      const BitProvenanceBit &entry = map.Bits[bit];
+      if (!entry.IsConstant && entry.Source == source &&
+          entry.SourceBit == 0) {
+        if (firstSourceZeroBit != -1) {
+          return nullptr;
+        }
+        firstSourceZeroBit = static_cast<int>(bit);
+      }
+    }
+    if (firstSourceZeroBit >= 0) {
+      unsigned offset = static_cast<unsigned>(firstSourceZeroBit);
+      if (offset + sourceWidth > width) {
+        return nullptr;
+      }
+      for (unsigned bit = 0; bit < offset; ++bit) {
+        const BitProvenanceBit &entry = map.Bits[bit];
+        if (!entry.IsConstant || entry.ConstantBit) {
+          return nullptr;
+        }
+      }
+      for (unsigned bit = 0; bit < sourceWidth; ++bit) {
+        const BitProvenanceBit &entry = map.Bits[offset + bit];
+        if (entry.IsConstant || entry.Source != source ||
+            entry.SourceBit != bit) {
+          return nullptr;
+        }
+      }
+      bool zeroFill = true;
+      bool signFill = true;
+      for (unsigned bit = offset + sourceWidth; bit < width; ++bit) {
+        const BitProvenanceBit &entry = map.Bits[bit];
+        if (entry.IsConstant) {
+          if (entry.ConstantBit) {
+            zeroFill = false;
+            signFill = false;
+            break;
+          }
+          signFill = false;
+        } else {
+          if (entry.Source != source ||
+              entry.SourceBit != sourceWidth - 1) {
+            zeroFill = false;
+            signFill = false;
+            break;
+          }
+          zeroFill = false;
+        }
+      }
+      if (!zeroFill && !signFill) {
+        return nullptr;
+      }
+      llvm::IRBuilder<> builder(root);
+      llvm::Value *base = source;
+      if (width != sourceWidth) {
+        base = zeroFill
+                   ? builder.CreateZExt(source, root->getType())
+                   : builder.CreateSExt(source, root->getType());
+      } else if (offset != 0) {
+        return nullptr;
+      }
+      if (offset > 0) {
+        base = builder.CreateShl(
+            base, llvm::ConstantInt::get(root->getType(), offset));
+      }
+      return base;
+    }
+  }
+  return nullptr;
+}
+
+void foldBitSliceAssemblies(llvm::Function &function,
+                            NativeRegisterPostRewritePeepholeSummary &summary) {
+  for (int round = 0; round < 3; ++round) {
+    llvm::SmallVector<llvm::WeakTrackingVH, 64> roots;
+    for (llvm::Instruction &inst : llvm::instructions(function)) {
+      if (!inst.getType()->isIntegerTy()) {
+        continue;
+      }
+      auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(&inst);
+      if (binary == nullptr ||
+          binary->getOpcode() != llvm::Instruction::Or) {
+        continue;
+      }
+      unsigned width = inst.getType()->getIntegerBitWidth();
+      if (width < 8 || width > 256) {
+        continue;
+      }
+      roots.emplace_back(&inst);
+    }
+    if (roots.empty()) {
+      break;
+    }
+    bool changed = false;
+    BitProvenanceAnalyzer analyzer(function);
+    for (llvm::WeakTrackingVH &handle : roots) {
+      auto *root = llvm::dyn_cast_or_null<llvm::BinaryOperator>(handle);
+      if (root == nullptr || root->getParent() == nullptr) {
+        continue;
+      }
+      std::optional<BitProvenanceMap> map = analyzer.analyze(root);
+      if (!map) {
+        continue;
+      }
+      llvm::Value *replacement =
+          materializeCanonicalBitMap(root, *map);
+      if (replacement == nullptr || replacement == root) {
+        continue;
+      }
+      llvm::SmallVector<llvm::WeakTrackingVH, 4> oldOperands;
+      for (llvm::Value *operand : root->operands()) {
+        oldOperands.emplace_back(operand);
+      }
+      root->replaceAllUsesWith(replacement);
+      root->eraseFromParent();
+      ++summary.BitSliceAssembliesFolded;
+      changed = true;
+      for (llvm::WeakTrackingVH &oldOperand : oldOperands) {
+        deleteDeadInstructionChain(oldOperand);
+      }
+      // Cached maps may key values erased by the dead-chain cleanup; clear
+      // before the next fold so a recycled instruction address cannot hit a
+      // stale entry.
+      analyzer.clearCache();
+    }
+    if (!changed) {
+      break;
+    }
+  }
+}
+
 } // namespace
 
 NativeRegisterPostRewritePeepholeSummary
@@ -2469,6 +3361,13 @@ runNativeRegisterPostRewritePeephole(llvm::Module &module) {
     }
     recoverPtrToIntChains(function, summary);
   }
+  for (llvm::Function &function : module) {
+    if (function.isDeclaration()) {
+      continue;
+    }
+    coalesceBitSliceSelects(function, summary);
+    foldBitSliceAssemblies(function, summary);
+  }
   return summary;
 }
 
@@ -2484,7 +3383,11 @@ void printNativeRegisterPostRewritePeepholeSummary(
      << " phi_groups_coalesced=" << summary.PhiGroupsCoalesced
      << " signed_comparison_flags_folded="
      << summary.SignedComparisonFlagsFolded
-     << " split_ptrtoint_folded=" << summary.SplitPtrToIntFolded << '\n';
+     << " split_ptrtoint_folded=" << summary.SplitPtrToIntFolded
+     << " bit_slice_selects_coalesced="
+     << summary.BitSliceSelectsCoalesced
+     << " bit_slice_assemblies_folded="
+     << summary.BitSliceAssembliesFolded << '\n';
 }
 
 } // namespace notdec::bin2llvm

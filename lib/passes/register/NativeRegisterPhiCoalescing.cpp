@@ -16,8 +16,10 @@
 #include "llvm/IR/Type.h"
 
 #include <algorithm>
+#include <functional>
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -156,6 +158,72 @@ matchSliceSource(Value *value, const SliceInfo &slice, uint64_t relativeOffset,
     return std::nullopt;
   }
   return MatchedSource{source, trunc, shift};
+}
+
+std::optional<uint64_t> inferExtractSliceOffset(Value *value, unsigned width) {
+  if (value == nullptr || width == 0) {
+    return std::nullopt;
+  }
+  auto *trunc = dyn_cast<TruncInst>(value);
+  if (trunc == nullptr) {
+    return std::nullopt;
+  }
+  auto *resultType = dyn_cast<IntegerType>(trunc->getType());
+  if (resultType == nullptr || resultType->getBitWidth() != width) {
+    return std::nullopt;
+  }
+  Value *inner = trunc->getOperand(0);
+  auto *innerType = dyn_cast<IntegerType>(inner->getType());
+  if (innerType == nullptr || innerType->getBitWidth() <= width) {
+    return std::nullopt;
+  }
+  unsigned innerWidth = innerType->getBitWidth();
+  if (auto *shift = dyn_cast<BinaryOperator>(inner)) {
+    if (shift->getOpcode() == Instruction::LShr) {
+      auto *amount = dyn_cast<ConstantInt>(shift->getOperand(1));
+      if (amount == nullptr || !amount->getValue().ult(innerWidth)) {
+        return std::nullopt;
+      }
+      uint64_t offset = amount->getValue().getZExtValue();
+      if (offset + width > innerWidth) {
+        return std::nullopt;
+      }
+      Value *source = shift->getOperand(0);
+      auto *sourceType = dyn_cast<IntegerType>(source->getType());
+      if (sourceType == nullptr ||
+          sourceType->getBitWidth() != innerWidth) {
+        return std::nullopt;
+      }
+      return offset;
+    }
+  }
+  return 0;
+}
+
+bool sameIncomingPreds(PHINode *lhs, PHINode *rhs) {
+  if (lhs == nullptr || rhs == nullptr ||
+      lhs->getNumIncomingValues() != rhs->getNumIncomingValues()) {
+    return false;
+  }
+  std::map<BasicBlock *, unsigned> lhsCounts;
+  std::map<BasicBlock *, unsigned> rhsCounts;
+  for (unsigned index = 0; index < lhs->getNumIncomingValues(); ++index) {
+    ++lhsCounts[lhs->getIncomingBlock(index)];
+    ++rhsCounts[rhs->getIncomingBlock(index)];
+  }
+  return lhsCounts == rhsCounts;
+}
+
+std::string deriveSliceBaseName(PHINode *phi) {
+  std::string name = phi->getName().str();
+  size_t marker = name.find(".off");
+  if (marker != std::string::npos && marker > 0) {
+    return name.substr(0, marker);
+  }
+  if (!name.empty()) {
+    return name + ".slice";
+  }
+  return "range_slice";
 }
 
 void recordSplitCandidates(Value *value, Group &group) {
@@ -420,26 +488,33 @@ void coalesceRegisterSlicePhis(
     NativeRegisterPostRewritePeepholeSummary &summary) {
   std::map<std::pair<BasicBlock *, std::string>, std::vector<SliceInfo>>
       buckets;
+  std::vector<PHINode *> unannotatedPhis;
+  std::map<PHINode *, uint64_t> knownOffsets;
   for (Instruction &inst : instructions(function)) {
     auto *phi = dyn_cast<PHINode>(&inst);
     if (phi == nullptr) {
-      continue;
-    }
-    std::string name;
-    uint64_t offset = 0;
-    if (!parsePhiMetadata(*phi, name, offset)) {
       continue;
     }
     auto *intType = dyn_cast<IntegerType>(phi->getType());
     if (intType == nullptr || intType->getBitWidth() == 0) {
       continue;
     }
-    buckets[std::make_pair(phi->getParent(), std::move(name))].push_back(
-        SliceInfo{phi, offset, intType->getBitWidth()});
+    std::string name;
+    uint64_t offset = 0;
+    if (parsePhiMetadata(*phi, name, offset)) {
+      knownOffsets[phi] = offset;
+      buckets[std::make_pair(phi->getParent(), std::move(name))].push_back(
+          SliceInfo{phi, offset, intType->getBitWidth()});
+      continue;
+    }
+    if (intType->getBitWidth() <= 64) {
+      unannotatedPhis.push_back(phi);
+    }
   }
 
   std::vector<Group> groups;
   std::map<PHINode *, std::pair<int, unsigned>> phiToSlice;
+  std::vector<SliceInfo> leftoverSliceInfos;
   for (auto &[key, slices] : buckets) {
     std::sort(slices.begin(), slices.end(),
               [](const SliceInfo &lhs, const SliceInfo &rhs) {
@@ -523,6 +598,248 @@ void coalesceRegisterSlicePhis(
         }
       }
       index = end;
+    }
+  }
+
+  // LLVM 22 InstCombine can split a whole-range PHI into per-use bit-slice
+  // PHIs (demanded-bit phi splitting) and drop its metadata.  Recover those
+  // slice groups structurally: the incoming edge extracts encode both the
+  // slice width and its bit offset, and identical predecessor sets identify
+  // slices that belonged to one original PHI.  The existing profitability
+  // rules below still require every edge to either be all-constant, extract
+  // all slices from one wide source, or align with another profitable group,
+  // so unrelated narrow PHIs remain untouched.
+  std::set<PHINode *> invalidOffsets;
+  for (PHINode *phi : unannotatedPhis) {
+    auto width =
+        cast<IntegerType>(phi->getType())->getBitWidth();
+    bool sawOffset = false;
+    uint64_t offset = 0;
+    bool consistent = true;
+    for (unsigned incoming = 0; incoming < phi->getNumIncomingValues();
+         ++incoming) {
+      std::optional<uint64_t> candidate = inferExtractSliceOffset(
+          phi->getIncomingValue(incoming), width);
+      if (!candidate) {
+        continue;
+      }
+      if (sawOffset && offset != *candidate) {
+        consistent = false;
+        break;
+      }
+      sawOffset = true;
+      offset = *candidate;
+    }
+    if (!consistent) {
+      invalidOffsets.insert(phi);
+    } else if (sawOffset) {
+      knownOffsets[phi] = offset;
+    }
+  }
+  bool progressed = true;
+  while (progressed) {
+    progressed = false;
+    for (PHINode *phi : unannotatedPhis) {
+      if (invalidOffsets.count(phi) != 0 || knownOffsets.count(phi) != 0) {
+        continue;
+      }
+      unsigned width = cast<IntegerType>(phi->getType())->getBitWidth();
+      bool sawOffset = false;
+      uint64_t offset = 0;
+      bool consistent = true;
+      for (unsigned incoming = 0; incoming < phi->getNumIncomingValues();
+           ++incoming) {
+        auto *incomingPhi = dyn_cast<PHINode>(phi->getIncomingValue(incoming));
+        if (incomingPhi == nullptr ||
+            cast<IntegerType>(incomingPhi->getType())->getBitWidth() != width) {
+          continue;
+        }
+        auto it = knownOffsets.find(incomingPhi);
+        if (it == knownOffsets.end()) {
+          continue;
+        }
+        if (sawOffset && offset != it->second) {
+          consistent = false;
+          break;
+        }
+        sawOffset = true;
+        offset = it->second;
+      }
+      if (consistent && sawOffset) {
+        knownOffsets[phi] = offset;
+        progressed = true;
+      }
+    }
+  }
+
+  std::map<BasicBlock *, std::vector<SliceInfo>> unannotatedByBlock;
+  for (PHINode *phi : unannotatedPhis) {
+    if (invalidOffsets.count(phi) != 0 || knownOffsets.count(phi) == 0) {
+      continue;
+    }
+    unsigned width = cast<IntegerType>(phi->getType())->getBitWidth();
+    uint64_t offset = knownOffsets.at(phi);
+    if (width == 0 || width > 64 || offset > 64 || offset + width > 64 ||
+        phi->getNumIncomingValues() == 0) {
+      continue;
+    }
+    unannotatedByBlock[phi->getParent()].push_back(
+        SliceInfo{phi, offset, width});
+  }
+  for (auto &[block, entries] : unannotatedByBlock) {
+    (void)block;
+    std::vector<std::vector<SliceInfo>> predBuckets;
+    for (const SliceInfo &slice : entries) {
+      bool placed = false;
+      for (auto &bucket : predBuckets) {
+        if (sameIncomingPreds(bucket.front().Phi, slice.Phi)) {
+          bucket.push_back(slice);
+          placed = true;
+          break;
+        }
+      }
+      if (!placed) {
+        predBuckets.push_back({slice});
+      }
+    }
+    for (auto &pool : predBuckets) {
+      std::vector<SliceInfo> validSlices;
+      for (const SliceInfo &slice : pool) {
+        PHINode *phi = slice.Phi;
+        if (phi->getNumIncomingValues() == 0) {
+          continue;
+        }
+        std::map<BasicBlock *, Value *> byPred;
+        bool valid = true;
+        for (unsigned incoming = 0; incoming < phi->getNumIncomingValues();
+             ++incoming) {
+          BasicBlock *pred = phi->getIncomingBlock(incoming);
+          Value *value = phi->getIncomingValue(incoming);
+          auto inserted = byPred.emplace(pred, value);
+          if (!inserted.second && inserted.first->second != value) {
+            valid = false;
+            break;
+          }
+        }
+        if (valid) {
+          validSlices.push_back(slice);
+        }
+      }
+      if (validSlices.size() < 2) {
+        continue;
+      }
+      std::stable_sort(validSlices.begin(), validSlices.end(),
+                       [](const SliceInfo &lhs, const SliceInfo &rhs) {
+                         if (lhs.BitOffset != rhs.BitOffset) {
+                           return lhs.BitOffset < rhs.BitOffset;
+                         }
+                         return lhs.BitWidth < rhs.BitWidth;
+                       });
+      std::vector<bool> used(validSlices.size(), false);
+      for (size_t start = 0; start < validSlices.size(); ++start) {
+        if (used[start]) {
+          continue;
+        }
+        std::vector<size_t> chain{start};
+        std::vector<size_t> bestChain;
+        unsigned bestTotalWidth = 0;
+        std::function<void(uint64_t, unsigned)> search =
+            [&](uint64_t currentEnd, unsigned totalWidth) {
+              if (chain.size() >= 2 &&
+                  (totalWidth == 16 || totalWidth == 32 ||
+                   totalWidth == 64)) {
+                if (totalWidth > bestTotalWidth ||
+                    (totalWidth == bestTotalWidth &&
+                     chain.size() > bestChain.size())) {
+                  bestTotalWidth = totalWidth;
+                  bestChain = chain;
+                }
+              }
+              if (totalWidth >= 64) {
+                return;
+              }
+              for (size_t candidate = 0; candidate < validSlices.size();
+                   ++candidate) {
+                if (used[candidate] ||
+                    std::find(chain.begin(), chain.end(), candidate) !=
+                        chain.end()) {
+                  continue;
+                }
+                if (validSlices[candidate].BitOffset != currentEnd) {
+                  continue;
+                }
+                uint64_t nextWidth = validSlices[candidate].BitWidth;
+                if (currentEnd + nextWidth > 64) {
+                  continue;
+                }
+                chain.push_back(candidate);
+                search(currentEnd + nextWidth,
+                       totalWidth + static_cast<unsigned>(nextWidth));
+                chain.pop_back();
+              }
+            };
+        uint64_t startOffset = validSlices[start].BitOffset;
+        unsigned startWidth = validSlices[start].BitWidth;
+        if (startOffset + startWidth <= 64) {
+          search(startOffset + startWidth, startWidth);
+        }
+        if (bestChain.empty()) {
+          continue;
+        }
+        Group group;
+        group.Block = validSlices[bestChain.front()].Phi->getParent();
+        group.RegName = deriveSliceBaseName(validSlices[bestChain.front()].Phi);
+        group.BaseOffset = validSlices[bestChain.front()].BitOffset;
+        group.TotalWidth = bestTotalWidth;
+        bool valid = true;
+        for (size_t sliceIndex = 0; sliceIndex < bestChain.size();
+             ++sliceIndex) {
+          const SliceInfo &slice = validSlices[bestChain[sliceIndex]];
+          PHINode *phi = slice.Phi;
+          std::map<BasicBlock *, Value *> byPred;
+          std::map<BasicBlock *, unsigned> counts;
+          for (unsigned incoming = 0; incoming < phi->getNumIncomingValues();
+               ++incoming) {
+            BasicBlock *pred = phi->getIncomingBlock(incoming);
+            Value *value = phi->getIncomingValue(incoming);
+            auto inserted = byPred.emplace(pred, value);
+            if (!inserted.second && inserted.first->second != value) {
+              valid = false;
+              break;
+            }
+            ++counts[pred];
+          }
+          if (!valid) {
+            break;
+          }
+          group.Slices.push_back(slice);
+          group.ValuesByPred.push_back(std::move(byPred));
+          if (sliceIndex == 0) {
+            group.PredCounts = counts;
+          } else if (counts != group.PredCounts) {
+            valid = false;
+            break;
+          }
+        }
+        if (!valid) {
+          continue;
+        }
+        int groupIndex = static_cast<int>(groups.size());
+        for (unsigned sliceIndex = 0;
+             sliceIndex < group.Slices.size(); ++sliceIndex) {
+          phiToSlice.emplace(group.Slices[sliceIndex].Phi,
+                             std::make_pair(groupIndex, sliceIndex));
+        }
+        groups.push_back(std::move(group));
+        for (size_t index : bestChain) {
+          used[index] = true;
+        }
+      }
+      for (size_t index = 0; index < validSlices.size(); ++index) {
+        if (!used[index]) {
+          leftoverSliceInfos.push_back(validSlices[index]);
+        }
+      }
     }
   }
   if (groups.empty()) {
@@ -773,6 +1090,114 @@ void coalesceRegisterSlicePhis(
   for (PHINode *oldPhi : oldPhisToDelete) {
     if (oldPhi->getParent() != nullptr) {
       oldPhi->eraseFromParent();
+    }
+  }
+
+  // Recover overlapping slice PHIs (for example an i32@0 slice next to the
+  // i8@0 + i24@8 pair of the same split PHI): replace them with an extract
+  // from the coalesced wide PHI only when every incoming edge proves the
+  // equality.
+  bool leftoverChanged = true;
+  while (leftoverChanged) {
+    leftoverChanged = false;
+    for (SliceInfo &leftover : leftoverSliceInfos) {
+      PHINode *phi = leftover.Phi;
+      if (phi == nullptr || phi->getParent() == nullptr) {
+        continue;
+      }
+      if (phi->use_empty()) {
+        phi->eraseFromParent();
+        leftover.Phi = nullptr;
+        leftoverChanged = true;
+        continue;
+      }
+      bool hasSameBlockPhiUse = false;
+      for (User *user : phi->users()) {
+        auto *userPhi = dyn_cast<PHINode>(user);
+        if (userPhi != nullptr && userPhi->getParent() == phi->getParent()) {
+          hasSameBlockPhiUse = true;
+          break;
+        }
+      }
+      if (hasSameBlockPhiUse) {
+        continue;
+      }
+      for (Group &group : groups) {
+        if (!group.Profitable || group.WidePhi == nullptr ||
+            group.Block != phi->getParent() ||
+            leftover.BitOffset < group.BaseOffset ||
+            leftover.BitOffset + leftover.BitWidth >
+                group.BaseOffset + group.TotalWidth) {
+          continue;
+        }
+        uint64_t relativeOffset = leftover.BitOffset - group.BaseOffset;
+        bool matches = true;
+        for (unsigned incoming = 0;
+             incoming < phi->getNumIncomingValues(); ++incoming) {
+          BasicBlock *pred = phi->getIncomingBlock(incoming);
+          Value *value = phi->getIncomingValue(incoming);
+          Value *wideIncoming = nullptr;
+          for (unsigned wideIndex = 0;
+               wideIndex < group.WidePhi->getNumIncomingValues();
+               ++wideIndex) {
+            if (group.WidePhi->getIncomingBlock(wideIndex) == pred) {
+              wideIncoming = group.WidePhi->getIncomingValue(wideIndex);
+              break;
+            }
+          }
+          if (wideIncoming == nullptr) {
+            matches = false;
+            break;
+          }
+          if (auto *constant = dyn_cast<ConstantInt>(wideIncoming)) {
+            auto *valueConstant = dyn_cast<ConstantInt>(value);
+            if (valueConstant == nullptr) {
+              matches = false;
+              break;
+            }
+            APInt expected = constant->getValue()
+                                 .lshr(relativeOffset)
+                                 .zextOrTrunc(leftover.BitWidth);
+            APInt actual =
+                valueConstant->getValue().zextOrTrunc(leftover.BitWidth);
+            if (expected != actual) {
+              matches = false;
+              break;
+            }
+          } else {
+            std::optional<MatchedSource> matched =
+                matchSliceSource(value, leftover, relativeOffset,
+                                 group.TotalWidth);
+            if (!matched || matched->Source != wideIncoming) {
+              matches = false;
+              break;
+            }
+          }
+        }
+        if (!matches) {
+          continue;
+        }
+        IRBuilder<> builder(&*phi->getParent()->getFirstNonPHIIt());
+        Value *wide = group.WidePhi;
+        if (relativeOffset > 0) {
+          wide = builder.CreateLShr(
+              wide, ConstantInt::get(wide->getType(), relativeOffset),
+              group.RegName + ".coalesced_slice.shr");
+          createdExtractions.push_back(cast<Instruction>(wide));
+        }
+        Value *extracted = wide;
+        if (extracted->getType() != phi->getType()) {
+          extracted = builder.CreateTrunc(
+              extracted, phi->getType(),
+              group.RegName + ".coalesced_slice");
+          createdExtractions.push_back(cast<Instruction>(extracted));
+        }
+        phi->replaceAllUsesWith(extracted);
+        phi->eraseFromParent();
+        leftover.Phi = nullptr;
+        leftoverChanged = true;
+        break;
+      }
     }
   }
 

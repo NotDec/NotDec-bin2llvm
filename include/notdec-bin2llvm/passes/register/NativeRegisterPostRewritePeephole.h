@@ -24,6 +24,8 @@ struct NativeRegisterPostRewritePeepholeSummary {
   uint64_t PhiGroupsCoalesced = 0;
   uint64_t SignedComparisonFlagsFolded = 0;
   uint64_t SplitPtrToIntFolded = 0;
+  uint64_t BitSliceSelectsCoalesced = 0;
+  uint64_t BitSliceAssembliesFolded = 0;
 };
 
 // Coalesces contiguous scalar `*.range_summary_ssa` slice PHIs into a single

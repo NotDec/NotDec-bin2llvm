@@ -413,41 +413,217 @@ llvm::Value *
         before == nullptr || readWidth == 0) {
       return nullptr;
     }
-    llvm::Value *source = nullptr;
-    uint32_t sourceWidth = 0;
+    struct BitSlice {
+      llvm::Value *Source = nullptr;
+      uint32_t SourceWidth = 0;
+      uint64_t SourceBitOffset = 0;
+      uint32_t Width = 0;
+    };
+    auto parseSlice = [](llvm::Value *value) -> std::optional<BitSlice> {
+      if (value == nullptr) {
+        return std::nullopt;
+      }
+      if (auto *call = llvm::dyn_cast<llvm::CallBase>(value)) {
+        std::optional<NativeRegisterValueExtractInfo> extract =
+            parseNativeRegisterValueExtract(*call);
+        if (!extract) {
+          return std::nullopt;
+        }
+        auto *sourceType = llvm::dyn_cast<llvm::IntegerType>(
+            extract->FullValue->getType());
+        auto *resultType =
+            llvm::dyn_cast<llvm::IntegerType>(value->getType());
+        if (sourceType == nullptr || resultType == nullptr ||
+            extract->ReadWidth != resultType->getBitWidth() ||
+            extract->ReadWidth == 0 ||
+            extract->BitOffset + extract->ReadWidth > extract->FullWidth ||
+            extract->FullWidth != sourceType->getBitWidth()) {
+          return std::nullopt;
+        }
+        return BitSlice{extract->FullValue, extract->FullWidth,
+                        extract->BitOffset, extract->ReadWidth};
+      }
+      auto *trunc = llvm::dyn_cast<llvm::TruncInst>(value);
+      if (trunc == nullptr) {
+        return std::nullopt;
+      }
+      auto *resultType = llvm::dyn_cast<llvm::IntegerType>(trunc->getType());
+      if (resultType == nullptr || resultType->getBitWidth() == 0) {
+        return std::nullopt;
+      }
+      unsigned width = resultType->getBitWidth();
+      llvm::Value *inner = trunc->getOperand(0);
+      auto *innerType = llvm::dyn_cast<llvm::IntegerType>(inner->getType());
+      if (innerType == nullptr || innerType->getBitWidth() <= width) {
+        return std::nullopt;
+      }
+      unsigned innerWidth = innerType->getBitWidth();
+      uint64_t offset = 0;
+      if (auto *shift = llvm::dyn_cast<llvm::BinaryOperator>(inner)) {
+        if (shift->getOpcode() == llvm::Instruction::LShr) {
+          auto *amount = llvm::dyn_cast<llvm::ConstantInt>(shift->getOperand(1));
+          if (amount == nullptr || !amount->getValue().ult(innerWidth)) {
+            return std::nullopt;
+          }
+          offset = amount->getValue().getZExtValue();
+          if (offset + width > innerWidth) {
+            return std::nullopt;
+          }
+          inner = shift->getOperand(0);
+          innerType = llvm::dyn_cast<llvm::IntegerType>(inner->getType());
+          if (innerType == nullptr ||
+              innerType->getBitWidth() != innerWidth ||
+              innerType->getBitWidth() <= width) {
+            return std::nullopt;
+          }
+        }
+      }
+      return BitSlice{inner, innerWidth, offset, width};
+    };
+
+    llvm::Value *commonSource = nullptr;
+    uint32_t commonSourceWidth = 0;
+    int64_t sourceDelta = 0;
+    bool hasSourceDelta = false;
+    bool allConstants = true;
+    llvm::APInt constantValue(readWidth, 0);
+    std::vector<bool> covered(readWidth, false);
+    std::vector<bool> sourceCovered(readWidth, false);
     for (auto it : llvm::enumerate(ranges)) {
+      const RegisterRangeKey &range = it.value();
+      if (range.BitWidth == 0 || range.BitOffset < readOffset ||
+          range.BitOffset + range.BitWidth > readOffset + readWidth) {
+        return nullptr;
+      }
       llvm::Value *segment = resolve(segments[it.index()]);
-      auto *call = llvm::dyn_cast_or_null<llvm::CallBase>(segment);
-      if (call == nullptr) {
+      if (segment == nullptr) {
         return nullptr;
       }
-      std::optional<NativeRegisterValueExtractInfo> extract =
-          parseNativeRegisterValueExtract(*call);
-      if (!extract || extract->BitOffset != it.value().BitOffset ||
-          extract->ReadWidth != it.value().BitWidth) {
+      if (auto *constant = llvm::dyn_cast<llvm::ConstantInt>(segment)) {
+        if (constant->getBitWidth() != range.BitWidth) {
+          return nullptr;
+        }
+        for (uint32_t bit = 0; bit < range.BitWidth; ++bit) {
+          unsigned outputBit =
+              static_cast<unsigned>(range.BitOffset - readOffset + bit);
+          if (covered[outputBit]) {
+            return nullptr;
+          }
+          covered[outputBit] = true;
+          if (constant->getValue()[bit]) {
+            constantValue.setBit(outputBit);
+          }
+        }
+        continue;
+      }
+      std::optional<BitSlice> slice = parseSlice(segment);
+      if (!slice || slice->Width != range.BitWidth) {
         return nullptr;
       }
-      llvm::Value *candidate = resolve(extract->FullValue);
+      llvm::Value *candidate = resolve(slice->Source);
       if (candidate == nullptr) {
         return nullptr;
       }
-      if (source == nullptr) {
-        source = candidate;
-        sourceWidth = extract->FullWidth;
-        continue;
+      auto *candidateType =
+          llvm::dyn_cast<llvm::IntegerType>(candidate->getType());
+      if (candidateType == nullptr ||
+          candidateType->getBitWidth() != slice->SourceWidth) {
+        return nullptr;
       }
-      if (source != candidate || sourceWidth != extract->FullWidth) {
+      int64_t delta =
+          static_cast<int64_t>(slice->SourceBitOffset) -
+          static_cast<int64_t>(range.BitOffset);
+      if (commonSource == nullptr) {
+        commonSource = candidate;
+        commonSourceWidth = slice->SourceWidth;
+        sourceDelta = delta;
+        hasSourceDelta = true;
+      } else if (commonSource != candidate ||
+                 commonSourceWidth != slice->SourceWidth ||
+                 (hasSourceDelta && sourceDelta != delta)) {
+        return nullptr;
+      }
+      for (uint32_t bit = 0; bit < range.BitWidth; ++bit) {
+        unsigned outputBit =
+            static_cast<unsigned>(range.BitOffset - readOffset + bit);
+        if (covered[outputBit]) {
+          return nullptr;
+        }
+        covered[outputBit] = true;
+        sourceCovered[outputBit] = true;
+      }
+      allConstants = false;
+    }
+    for (bool bitCovered : covered) {
+      if (!bitCovered) {
         return nullptr;
       }
     }
-    if (source == nullptr || readOffset + readWidth > sourceWidth) {
+    if (allConstants) {
+      return llvm::ConstantInt::get(
+          llvm::IntegerType::get(Function.getContext(), readWidth),
+          constantValue);
+    }
+    if (commonSource == nullptr || !hasSourceDelta) {
       return nullptr;
     }
-    if (readOffset == 0 && readWidth == sourceWidth) {
-      return source;
+    bool hasConstantBits = false;
+    bool constantBitsAreUpperZero = true;
+    for (unsigned outputBit = 0; outputBit < readWidth; ++outputBit) {
+      if (!sourceCovered[outputBit]) {
+        hasConstantBits = true;
+        uint64_t registerBit = readOffset + outputBit;
+        if (registerBit < commonSourceWidth ||
+            constantValue[outputBit]) {
+          constantBitsAreUpperZero = false;
+        }
+      }
     }
-    return extractBitsFromIntegerValue(source, readWidth, readOffset, before,
-                                       name);
+    if (!hasConstantBits) {
+      int64_t sourceStart =
+          static_cast<int64_t>(readOffset) + sourceDelta;
+      if (sourceStart < 0 ||
+          static_cast<uint64_t>(sourceStart) + readWidth >
+              commonSourceWidth) {
+        return nullptr;
+      }
+      if (sourceStart == 0 &&
+          readWidth == commonSourceWidth) {
+        return commonSource;
+      }
+      return extractBitsFromIntegerValue(
+          commonSource, readWidth, static_cast<uint64_t>(sourceStart),
+          before, name);
+    }
+    // The only mixed constant/source shape we can prove from a source alone is
+    // zero-extension beyond the source width: source bits cover [readOffset,
+    // sourceWidth) and every higher output bit is a constant zero.
+    if (sourceDelta != 0 || !constantBitsAreUpperZero ||
+        readOffset > commonSourceWidth) {
+      return nullptr;
+    }
+    if (readOffset == 0) {
+      auto *resultType =
+          llvm::IntegerType::get(Function.getContext(), readWidth);
+      if (resultType == commonSource->getType()) {
+        return commonSource;
+      }
+      llvm::IRBuilder<> builder(before);
+      return builder.CreateZExt(commonSource, resultType, name);
+    }
+    unsigned lowerWidth = commonSourceWidth - readOffset;
+    if (lowerWidth == 0) {
+      return llvm::ConstantInt::get(
+          llvm::IntegerType::get(Function.getContext(), readWidth), 0);
+    }
+    llvm::Value *lower = extractBitsFromIntegerValue(
+        commonSource, lowerWidth, readOffset, before, name);
+    if (lower == nullptr) {
+      return nullptr;
+    }
+    llvm::IRBuilder<> builder(before);
+    return builder.CreateZExt(
+        lower, llvm::IntegerType::get(Function.getContext(), readWidth), name);
   }
 
 bool FunctionBuilder::valueDominatesUse(llvm::Value *value, llvm::Instruction *use,

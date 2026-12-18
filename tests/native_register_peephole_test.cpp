@@ -3225,6 +3225,442 @@ bool testSplitPtrToIntSkipsMixedGlobalsAndIncompleteMask() {
                   "module failed verifier after negative ptrtoint split test");
 }
 
+unsigned countIntegerWidthValues(llvm::Function &function,
+                                 unsigned wantedWidth) {
+  auto matches = [&](llvm::Type *type) {
+    auto *intType = llvm::dyn_cast<llvm::IntegerType>(type);
+    return intType != nullptr && intType->getBitWidth() == wantedWidth;
+  };
+  unsigned count = 0;
+  for (llvm::Instruction &inst : llvm::instructions(function)) {
+    if (matches(inst.getType())) {
+      ++count;
+    }
+    for (llvm::Value *operand : inst.operands()) {
+      if (matches(operand->getType())) {
+        ++count;
+      }
+    }
+  }
+  return count;
+}
+
+// 正例：i8 + i24 + i32 位段都从同一 i64 源经标准 trunc/lshr 提取后，
+// `or disjoint` 拼装应还原为源值本身。
+bool testBitSliceAssembliesFoldCommonExtractSource() {
+  llvm::LLVMContext context;
+  llvm::Module module("post-rewrite-bit-slice-common-extract", context);
+  auto *i8Type = llvm::Type::getInt8Ty(context);
+  auto *i24Type = llvm::IntegerType::get(context, 24);
+  auto *i32Type = llvm::Type::getInt32Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *functionType = llvm::FunctionType::get(i64Type, {i64Type}, false);
+  llvm::Function *function = llvm::Function::Create(
+      functionType, llvm::GlobalValue::ExternalLinkage,
+      "bit_slice_common_extract", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<llvm::NoFolder> builder(entry);
+  llvm::Value *source = function->getArg(0);
+  llvm::Value *lo = builder.CreateTrunc(source, i8Type, "lo");
+  llvm::Value *shr8 = builder.CreateLShr(
+      source, llvm::ConstantInt::get(i64Type, 8), "shr8");
+  llvm::Value *mid = builder.CreateTrunc(shr8, i24Type, "mid");
+  llvm::Value *shr32 = builder.CreateLShr(
+      source, llvm::ConstantInt::get(i64Type, 32), "shr32");
+  llvm::Value *hi = builder.CreateTrunc(shr32, i32Type, "hi");
+  llvm::Value *zlo = builder.CreateZExt(lo, i64Type, "zlo");
+  llvm::Value *zmid = builder.CreateZExt(mid, i64Type, "zmid");
+  llvm::Value *shmid = builder.CreateShl(
+      zmid, llvm::ConstantInt::get(i64Type, 8), "shmid");
+  llvm::Value *lowOr = builder.CreateOr(zlo, shmid, "low.or", true);
+  llvm::Value *zhi = builder.CreateZExt(hi, i64Type, "zhi");
+  llvm::Value *shhi = builder.CreateShl(
+      zhi, llvm::ConstantInt::get(i64Type, 32), "shhi");
+  llvm::Value *root = builder.CreateOr(lowOr, shhi, "full", true);
+  builder.CreateRet(root);
+
+  auto summary = notdec::bin2llvm::runNativeRegisterPostRewritePeephole(module);
+
+  bool folded = false;
+  for (llvm::Instruction &inst : llvm::instructions(*function)) {
+    if (auto *ret = llvm::dyn_cast<llvm::ReturnInst>(&inst)) {
+      folded = ret->getReturnValue() == source;
+    }
+  }
+  return expect(summary.BitSliceAssembliesFolded >= 1,
+                "common-extract reassembly was not folded") &&
+         expect(folded,
+                "common-extract reassembly did not fold to source value") &&
+         expect(function->getEntryBlock().size() == 1,
+                "dead slice assembly chain survived after folding") &&
+         verifyOk(module,
+                  "module failed verifier after common-extract reassembly");
+}
+
+// 正例：`zext i8 x` + 符号位填充片段拼回 `shl (sext i8 x to i64), 1`。
+bool testBitSliceAssembliesFoldShiftedSignExtension() {
+  llvm::LLVMContext context;
+  llvm::Module module("post-rewrite-bit-slice-sign-ext", context);
+  auto *i8Type = llvm::Type::getInt8Ty(context);
+  auto *i16Type = llvm::Type::getInt16Ty(context);
+  auto *i32Type = llvm::Type::getInt32Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *functionType = llvm::FunctionType::get(i64Type, {i8Type}, false);
+  llvm::Function *function = llvm::Function::Create(
+      functionType, llvm::GlobalValue::ExternalLinkage,
+      "bit_slice_sign_ext", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<llvm::NoFolder> builder(entry);
+  llvm::Value *source = function->getArg(0);
+  llvm::Value *sign = builder.CreateAShr(
+      source, llvm::ConstantInt::get(i8Type, 7), "sign");
+  llvm::Value *sext16 = builder.CreateSExt(sign, i16Type, "sext16");
+  llvm::Value *sext32 = builder.CreateSExt(sign, i32Type, "sext32");
+  llvm::Value *zextSource =
+      builder.CreateZExt(source, i64Type, "zsource");
+  llvm::Value *zextSign = builder.CreateZExt(sign, i64Type, "zsign");
+  llvm::Value *zext16 = builder.CreateZExt(sext16, i64Type, "z16");
+  llvm::Value *zext32 = builder.CreateZExt(sext32, i64Type, "z32");
+  llvm::Value *part0 = builder.CreateShl(
+      zextSource, llvm::ConstantInt::get(i64Type, 1), "p0");
+  llvm::Value *part1 = builder.CreateShl(
+      zextSign, llvm::ConstantInt::get(i64Type, 9), "p1");
+  llvm::Value *part2 = builder.CreateShl(
+      zext16, llvm::ConstantInt::get(i64Type, 17), "p2");
+  llvm::Value *part3 = builder.CreateShl(
+      zext32, llvm::ConstantInt::get(i64Type, 33), "p3");
+  llvm::Value *or01 = builder.CreateOr(part1, part0, "or01", true);
+  llvm::Value *or012 = builder.CreateOr(part2, or01, "or012", true);
+  llvm::Value *root = builder.CreateOr(part3, or012, "full", true);
+  builder.CreateRet(root);
+
+  auto summary = notdec::bin2llvm::runNativeRegisterPostRewritePeephole(module);
+
+  llvm::ShlOperator *shift = nullptr;
+  for (llvm::Instruction &inst : llvm::instructions(*function)) {
+    if (auto *ret = llvm::dyn_cast<llvm::ReturnInst>(&inst)) {
+      shift = llvm::dyn_cast_or_null<llvm::ShlOperator>(
+          ret->getReturnValue());
+    }
+  }
+  auto *sext =
+      shift == nullptr ? nullptr
+                       : llvm::dyn_cast<llvm::SExtInst>(shift->getOperand(0));
+  auto *shiftAmount =
+      shift == nullptr
+          ? nullptr
+          : llvm::dyn_cast<llvm::ConstantInt>(shift->getOperand(1));
+  return expect(summary.BitSliceAssembliesFolded >= 1,
+                "sign-extension slice assembly was not folded") &&
+         expect(sext != nullptr && sext->getOperand(0) == source,
+                "sign-extension assembly did not fold to sext source") &&
+         expect(shiftAmount != nullptr &&
+                    shiftAmount->getValue().getZExtValue() == 1,
+                "shifted sign-extension assembly lost its shift amount") &&
+         verifyOk(module,
+                  "module failed verifier after sign-extension fold");
+}
+
+// 正例：相邻 i8 + i56 位段 select 合并为单个 i64 select，拼装侧同步折叠。
+bool testBitSliceSelectsCoalesceAndFold() {
+  llvm::LLVMContext context;
+  llvm::Module module("post-rewrite-bit-slice-select", context);
+  auto *i1Type = llvm::Type::getInt1Ty(context);
+  auto *i8Type = llvm::Type::getInt8Ty(context);
+  auto *i56Type = llvm::IntegerType::get(context, 56);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *functionType =
+      llvm::FunctionType::get(i64Type, {i1Type, i64Type}, false);
+  llvm::Function *function = llvm::Function::Create(
+      functionType, llvm::GlobalValue::ExternalLinkage,
+      "bit_slice_select", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<llvm::NoFolder> builder(entry);
+  llvm::Value *condition = function->getArg(0);
+  llvm::Value *source = function->getArg(1);
+  llvm::Value *lo = builder.CreateTrunc(source, i8Type, "lo");
+  llvm::Value *shr = builder.CreateLShr(
+      source, llvm::ConstantInt::get(i64Type, 8), "shr");
+  llvm::Value *hi = builder.CreateTrunc(shr, i56Type, "hi");
+  llvm::Value *loSelect = builder.CreateSelect(
+      condition, llvm::ConstantInt::get(i8Type, 10), lo, "lo.select");
+  llvm::Value *hiSelect = builder.CreateSelect(
+      condition, llvm::ConstantInt::get(i56Type, 97), hi, "hi.select");
+  llvm::Value *zlo = builder.CreateZExt(loSelect, i64Type, "zlo");
+  llvm::Value *zhi = builder.CreateZExt(hiSelect, i64Type, "zhi");
+  llvm::Value *shifted = builder.CreateShl(
+      zhi, llvm::ConstantInt::get(i64Type, 8), "shifted");
+  llvm::Value *root =
+      builder.CreateOr(shifted, zlo, "full", true);
+  builder.CreateRet(root);
+
+  auto summary = notdec::bin2llvm::runNativeRegisterPostRewritePeephole(module);
+
+  llvm::SelectInst *wideSelect = nullptr;
+  for (llvm::Instruction &inst : llvm::instructions(*function)) {
+    if (auto *ret = llvm::dyn_cast<llvm::ReturnInst>(&inst)) {
+      wideSelect =
+          llvm::dyn_cast_or_null<llvm::SelectInst>(ret->getReturnValue());
+    }
+  }
+  auto *trueValue =
+      wideSelect == nullptr
+          ? nullptr
+          : llvm::dyn_cast<llvm::ConstantInt>(wideSelect->getTrueValue());
+  return expect(summary.BitSliceSelectsCoalesced >= 1,
+                "i8+i56 selects were not coalesced") &&
+         expect(summary.BitSliceAssembliesFolded >= 1,
+                "select slice reassembly was not folded") &&
+         expect(wideSelect != nullptr &&
+                    wideSelect->getCondition() == condition &&
+                    wideSelect->getFalseValue() == source,
+                "coalesced i64 select has wrong inputs") &&
+         expect(trueValue != nullptr &&
+                    trueValue->getValue().getZExtValue() == 24842,
+                "coalesced i64 select constant is wrong") &&
+         expect(countIntegerWidthValues(*function, 24) == 0 &&
+                    countIntegerWidthValues(*function, 56) == 0,
+                "sub-register select slices survived coalescing") &&
+         verifyOk(module,
+                  "module failed verifier after slice select coalescing");
+}
+
+// 正例：LLVM 拆分出来的无 metadata i8/i24/i32 切片 PHI 也能还原为宽 PHI。
+bool testUnannotatedSlicePhisCoalesceAndFold() {
+  llvm::LLVMContext context;
+  llvm::Module module("post-rewrite-bit-slice-phi", context);
+  auto *i1Type = llvm::Type::getInt1Ty(context);
+  auto *i8Type = llvm::Type::getInt8Ty(context);
+  auto *i24Type = llvm::IntegerType::get(context, 24);
+  auto *i32Type = llvm::Type::getInt32Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  struct Slices {
+    llvm::Value *Lo = nullptr;
+    llvm::Value *Mid = nullptr;
+    llvm::Value *Hi = nullptr;
+  };
+  auto *functionType = llvm::FunctionType::get(
+      i64Type, {i1Type, i64Type, i64Type}, false);
+  llvm::Function *function = llvm::Function::Create(
+      functionType, llvm::GlobalValue::ExternalLinkage,
+      "bit_slice_phi", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::BasicBlock *left =
+      llvm::BasicBlock::Create(context, "left", function);
+  llvm::BasicBlock *right =
+      llvm::BasicBlock::Create(context, "right", function);
+  llvm::BasicBlock *merge =
+      llvm::BasicBlock::Create(context, "merge", function);
+  {
+    llvm::IRBuilder<> builder(entry);
+    builder.CreateCondBr(function->getArg(0), left, right);
+  }
+  auto emitSlices = [&](llvm::BasicBlock *block, llvm::Value *source,
+                        const char *prefix) {
+    llvm::IRBuilder<> builder(block);
+    Slices slices;
+    slices.Lo = builder.CreateTrunc(
+        source, i8Type, (std::string(prefix) + ".lo").c_str());
+    llvm::Value *shr8 = builder.CreateLShr(
+        source, llvm::ConstantInt::get(i64Type, 8),
+        (std::string(prefix) + ".shr8").c_str());
+    slices.Mid = builder.CreateTrunc(
+        shr8, i24Type, (std::string(prefix) + ".mid").c_str());
+    llvm::Value *shr32 = builder.CreateLShr(
+        source, llvm::ConstantInt::get(i64Type, 32),
+        (std::string(prefix) + ".shr32").c_str());
+    slices.Hi = builder.CreateTrunc(
+        shr32, i32Type, (std::string(prefix) + ".hi").c_str());
+    builder.CreateBr(merge);
+    return slices;
+  };
+  Slices leftSlices = emitSlices(left, function->getArg(1), "left");
+  Slices rightSlices = emitSlices(right, function->getArg(2), "right");
+  llvm::IRBuilder<> mergeBuilder(merge);
+  llvm::PHINode *loPhi =
+      mergeBuilder.CreatePHI(i8Type, 2, "RAX.range_summary_ssa.off0");
+  llvm::PHINode *midPhi =
+      mergeBuilder.CreatePHI(i24Type, 2, "RAX.range_summary_ssa.off8");
+  llvm::PHINode *hiPhi =
+      mergeBuilder.CreatePHI(i32Type, 2, "RAX.range_summary_ssa.off32");
+  loPhi->addIncoming(leftSlices.Lo, left);
+  loPhi->addIncoming(rightSlices.Lo, right);
+  midPhi->addIncoming(leftSlices.Mid, left);
+  midPhi->addIncoming(rightSlices.Mid, right);
+  hiPhi->addIncoming(leftSlices.Hi, left);
+  hiPhi->addIncoming(rightSlices.Hi, right);
+  llvm::Value *zlo = mergeBuilder.CreateZExt(loPhi, i64Type, "zlo");
+  llvm::Value *zmid = mergeBuilder.CreateZExt(midPhi, i64Type, "zmid");
+  llvm::Value *shmid = mergeBuilder.CreateShl(
+      zmid, llvm::ConstantInt::get(i64Type, 8), "shmid");
+  llvm::Value *lowOr = mergeBuilder.CreateOr(zlo, shmid, "low.or", true);
+  llvm::Value *zhi = mergeBuilder.CreateZExt(hiPhi, i64Type, "zhi");
+  llvm::Value *shhi = mergeBuilder.CreateShl(
+      zhi, llvm::ConstantInt::get(i64Type, 32), "shhi");
+  llvm::Value *root =
+      mergeBuilder.CreateOr(lowOr, shhi, "full", true);
+  mergeBuilder.CreateRet(root);
+
+  auto summary = notdec::bin2llvm::runNativeRegisterPostRewritePeephole(module);
+
+  llvm::PHINode *widePhi = nullptr;
+  llvm::Value *returned = nullptr;
+  unsigned phiCount = 0;
+  for (llvm::Instruction &inst : llvm::instructions(*function)) {
+    if (auto *phi = llvm::dyn_cast<llvm::PHINode>(&inst)) {
+      ++phiCount;
+      if (phi->getType() == i64Type) {
+        widePhi = phi;
+      }
+    }
+    if (auto *ret = llvm::dyn_cast<llvm::ReturnInst>(&inst)) {
+      returned = ret->getReturnValue();
+    }
+  }
+  return expect(summary.PhiGroupsCoalesced >= 1,
+                "unannotated slice PHIs were not coalesced") &&
+         expect(phiCount == 1 && widePhi != nullptr &&
+                    widePhi->getParent() == merge &&
+                    returned == widePhi,
+                "unannotated slice PHIs did not become one wide PHI") &&
+         expect(countIntegerWidthValues(*function, 24) == 0,
+                "i24 slice PHI survived unannotated coalescing") &&
+         verifyOk(module,
+                  "module failed verifier after unannotated slice phi test");
+}
+
+// 负例：不同来源、非连续/重叠位段、非零高位常量都不能折叠。
+bool testBitSliceFoldSkipsUnsoundCases() {
+  llvm::LLVMContext context;
+  llvm::Module module("post-rewrite-bit-slice-negative", context);
+  auto *i8Type = llvm::Type::getInt8Ty(context);
+  auto *i16Type = llvm::Type::getInt16Ty(context);
+  auto *i24Type = llvm::IntegerType::get(context, 24);
+  auto *i32Type = llvm::Type::getInt32Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+
+  auto makeFunction = [&](const char *name, bool twoArgs) {
+    auto *type = llvm::FunctionType::get(
+        i64Type, twoArgs ? std::vector<llvm::Type *>{i64Type, i64Type}
+                         : std::vector<llvm::Type *>{i64Type},
+        false);
+    llvm::Function *function = llvm::Function::Create(
+        type, llvm::GlobalValue::ExternalLinkage, name, module);
+    llvm::BasicBlock::Create(context, "entry", function);
+    return function;
+  };
+  auto hasReturnedOr = [](llvm::Function *function) {
+    for (llvm::Instruction &inst : llvm::instructions(*function)) {
+      if (auto *ret = llvm::dyn_cast<llvm::ReturnInst>(&inst)) {
+        auto *binary =
+            llvm::dyn_cast_or_null<llvm::BinaryOperator>(
+                ret->getReturnValue());
+        return binary != nullptr &&
+               binary->getOpcode() == llvm::Instruction::Or;
+      }
+    }
+    return false;
+  };
+
+  // 1) 不同来源混拼。
+  llvm::Function *mismatchFunction =
+      makeFunction("bit_slice_mismatch", true);
+  {
+    llvm::IRBuilder<llvm::NoFolder> builder(
+        &mismatchFunction->getEntryBlock());
+    llvm::Value *x = mismatchFunction->getArg(0);
+    llvm::Value *y = mismatchFunction->getArg(1);
+    llvm::Value *lo = builder.CreateTrunc(x, i8Type, "lo");
+    llvm::Value *shr8 = builder.CreateLShr(
+        y, llvm::ConstantInt::get(i64Type, 8), "shr8");
+    llvm::Value *mid = builder.CreateTrunc(shr8, i24Type, "mid");
+    llvm::Value *shr32 = builder.CreateLShr(
+        x, llvm::ConstantInt::get(i64Type, 32), "shr32");
+    llvm::Value *hi = builder.CreateTrunc(shr32, i32Type, "hi");
+    llvm::Value *zlo = builder.CreateZExt(lo, i64Type, "zlo");
+    llvm::Value *zmid = builder.CreateZExt(mid, i64Type, "zmid");
+    llvm::Value *shmid = builder.CreateShl(
+        zmid, llvm::ConstantInt::get(i64Type, 8), "shmid");
+    llvm::Value *lowOr = builder.CreateOr(zlo, shmid, "low.or", true);
+    llvm::Value *zhi = builder.CreateZExt(hi, i64Type, "zhi");
+    llvm::Value *shhi = builder.CreateShl(
+        zhi, llvm::ConstantInt::get(i64Type, 32), "shhi");
+    llvm::Value *root = builder.CreateOr(lowOr, shhi, "full", true);
+    builder.CreateRet(root);
+  }
+
+  // 2) 非连续位段（bits 8..15 缺失）。
+  llvm::Function *gapFunction = makeFunction("bit_slice_gap", false);
+  {
+    llvm::IRBuilder<llvm::NoFolder> builder(
+        &gapFunction->getEntryBlock());
+    llvm::Value *x = gapFunction->getArg(0);
+    llvm::Value *lo = builder.CreateTrunc(x, i8Type, "lo");
+    llvm::Value *shr16 = builder.CreateLShr(
+        x, llvm::ConstantInt::get(i64Type, 16), "shr16");
+    llvm::Value *mid = builder.CreateTrunc(shr16, i16Type, "mid");
+    llvm::Value *zlo = builder.CreateZExt(lo, i64Type, "zlo");
+    llvm::Value *zmid = builder.CreateZExt(mid, i64Type, "zmid");
+    llvm::Value *shmid = builder.CreateShl(
+        zmid, llvm::ConstantInt::get(i64Type, 16), "shmid");
+    llvm::Value *root = builder.CreateOr(zlo, shmid, "full", true);
+    builder.CreateRet(root);
+  }
+
+  // 3) 重叠位段：同一输出位来自源的不同位。
+  llvm::Function *overlapFunction =
+      makeFunction("bit_slice_overlap", false);
+  {
+    llvm::IRBuilder<llvm::NoFolder> builder(
+        &overlapFunction->getEntryBlock());
+    llvm::Value *x = overlapFunction->getArg(0);
+    llvm::Value *lo = builder.CreateTrunc(x, i16Type, "lo");
+    llvm::Value *shr8 = builder.CreateLShr(
+        x, llvm::ConstantInt::get(i64Type, 8), "shr8");
+    llvm::Value *mid = builder.CreateTrunc(shr8, i24Type, "mid");
+    llvm::Value *zlo = builder.CreateZExt(lo, i64Type, "zlo");
+    llvm::Value *zmid = builder.CreateZExt(mid, i64Type, "zmid");
+    llvm::Value *shmid = builder.CreateShl(
+        zmid, llvm::ConstantInt::get(i64Type, 1), "shmid");
+    llvm::Value *root = builder.CreateOr(zlo, shmid, "full", true);
+    builder.CreateRet(root);
+  }
+
+  // 4) 源只有 8 位，但高位常量非零，不能当作 zext/sext。
+  llvm::Function *upperFunction =
+      makeFunction("bit_slice_nonzero_upper", false);
+  {
+    llvm::IRBuilder<llvm::NoFolder> builder(
+        &upperFunction->getEntryBlock());
+    llvm::Value *x = upperFunction->getArg(0);
+    llvm::Value *lo = builder.CreateTrunc(x, i8Type, "lo");
+    llvm::Value *zlo = builder.CreateZExt(lo, i64Type, "zlo");
+    llvm::Value *one = llvm::ConstantInt::get(i64Type, 1);
+    llvm::Value *upper = builder.CreateShl(
+        one, llvm::ConstantInt::get(i64Type, 8), "upper");
+    llvm::Value *root = builder.CreateOr(zlo, upper, "full", true);
+    builder.CreateRet(root);
+  }
+
+  auto summary = notdec::bin2llvm::runNativeRegisterPostRewritePeephole(module);
+
+  return expect(summary.BitSliceAssembliesFolded == 0,
+                "unsound bit-slice assembly was folded") &&
+         expect(summary.BitSliceSelectsCoalesced == 0,
+                "negative module unexpectedly coalesced selects") &&
+         expect(hasReturnedOr(mismatchFunction) &&
+                    hasReturnedOr(gapFunction) &&
+                    hasReturnedOr(overlapFunction) &&
+                    hasReturnedOr(upperFunction),
+                "negative bit-slice OR was modified") &&
+         verifyOk(module,
+                  "module failed verifier after negative bit-slice tests");
+}
+
 int main() {
   bool ok = true;
   ok &= testDeadFlagStoreBeforeCallIsRemoved();
@@ -3285,5 +3721,10 @@ int main() {
   ok &= testSplitPtrToIntFoldsLow8High56();
   ok &= testSplitPtrToIntFoldsHalvesAndThreeSlices();
   ok &= testSplitPtrToIntSkipsMixedGlobalsAndIncompleteMask();
+  ok &= testBitSliceAssembliesFoldCommonExtractSource();
+  ok &= testBitSliceAssembliesFoldShiftedSignExtension();
+  ok &= testBitSliceSelectsCoalesceAndFold();
+  ok &= testUnannotatedSlicePhisCoalesceAndFold();
+  ok &= testBitSliceFoldSkipsUnsoundCases();
   return ok ? 0 : 1;
 }

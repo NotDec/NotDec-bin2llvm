@@ -2167,6 +2167,290 @@ bool testLow32PartialWriteDoesNotSplitLoopPhi() {
                    "module failed verifier after low32 partial write test");
 }
 
+llvm::StoreInst *findStoreToGlobal(llvm::Function &function,
+                                   llvm::Value *global) {
+  for (llvm::Instruction &inst : llvm::instructions(function)) {
+    auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst);
+    if (store != nullptr &&
+        store->getPointerOperand()->stripPointerCasts() == global) {
+      return store;
+    }
+  }
+  return nullptr;
+}
+
+// 三个 planned range 的当前定义都是同一宽值上的标准 trunc / lshr+trunc
+// 位段提取时，整宽读取应直接还原为源值，而不是再拼出 part_insert 链。
+bool testLocalCommonExtractSourceRecovery() {
+  llvm::LLVMContext context;
+  llvm::Module module("local-ssa-common-extract", context);
+  attachTestAbi(module);
+  auto *i8Type = llvm::Type::getInt8Ty(context);
+  auto *i24Type = llvm::IntegerType::get(context, 24);
+  auto *i32Type = llvm::Type::getInt32Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  auto *source = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "common_extract_source");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "common_extract_sink");
+  llvm::Function *partialWrite8 =
+      notdec::bin2llvm::getOrInsertNativeRegisterPartialWrite(
+          module, rax->getType(), i8Type, 64, 8);
+  llvm::Function *partialWrite24 =
+      notdec::bin2llvm::getOrInsertNativeRegisterPartialWrite(
+          module, rax->getType(), i24Type, 64, 24);
+  llvm::Function *partialWrite32 =
+      notdec::bin2llvm::getOrInsertNativeRegisterPartialWrite(
+          module, rax->getType(), i32Type, 64, 32);
+  auto *voidType = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+  llvm::Function *function = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "common_extract_fold", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Value *src = builder.CreateLoad(i64Type, source, "src");
+  llvm::Value *lo = builder.CreateTrunc(src, i8Type, "lo");
+  builder.CreateCall(partialWrite8, {rax, lo, builder.getInt64(0)});
+  llvm::Value *shr8 = builder.CreateLShr(
+      src, llvm::ConstantInt::get(i64Type, 8), "shr8");
+  llvm::Value *mid = builder.CreateTrunc(shr8, i24Type, "mid");
+  builder.CreateCall(partialWrite24, {rax, mid, builder.getInt64(8)});
+  llvm::Value *shr32 = builder.CreateLShr(
+      src, llvm::ConstantInt::get(i64Type, 32), "shr32");
+  llvm::Value *hi = builder.CreateTrunc(shr32, i32Type, "hi");
+  builder.CreateCall(partialWrite32, {rax, hi, builder.getInt64(32)});
+  llvm::Value *full = builder.CreateLoad(i64Type, rax, "full");
+  builder.CreateStore(full, sink);
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+
+  llvm::Function *rewritten = module.getFunction("common_extract_fold");
+  llvm::StoreInst *store =
+      rewritten == nullptr ? nullptr : findStoreToGlobal(*rewritten, sink);
+  llvm::LoadInst *storedLoad =
+      store == nullptr
+          ? nullptr
+          : llvm::dyn_cast<llvm::LoadInst>(store->getValueOperand());
+  bool directSource =
+      storedLoad != nullptr &&
+      storedLoad->getPointerOperand()->stripPointerCasts() == source;
+  return expect(store != nullptr, "sink store missing") &&
+         expect(directSource,
+                "common trunc/lshr extracts were not folded back to source") &&
+         verifyOk(module,
+                  "module failed verifier after common extract fold");
+}
+
+// 源只有 32 位、高 32 位是零常量时，整宽读取应还原为 zext 源。
+bool testLocalCommonExtractSourceZeroExtend() {
+  llvm::LLVMContext context;
+  llvm::Module module("local-ssa-common-extract-zext", context);
+  attachTestAbi(module);
+  auto *i8Type = llvm::Type::getInt8Ty(context);
+  auto *i24Type = llvm::IntegerType::get(context, 24);
+  auto *i32Type = llvm::Type::getInt32Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  auto *source = new llvm::GlobalVariable(
+      module, i32Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "common_extract_source32");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "common_extract_zext_sink");
+  llvm::Function *partialWrite8 =
+      notdec::bin2llvm::getOrInsertNativeRegisterPartialWrite(
+          module, rax->getType(), i8Type, 64, 8);
+  llvm::Function *partialWrite24 =
+      notdec::bin2llvm::getOrInsertNativeRegisterPartialWrite(
+          module, rax->getType(), i24Type, 64, 24);
+  llvm::Function *partialWrite32 =
+      notdec::bin2llvm::getOrInsertNativeRegisterPartialWrite(
+          module, rax->getType(), i32Type, 64, 32);
+  auto *voidType = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+  llvm::Function *function = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "common_extract_zext_fold", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Value *src = builder.CreateLoad(i32Type, source, "src32");
+  llvm::Value *lo = builder.CreateTrunc(src, i8Type, "lo");
+  builder.CreateCall(partialWrite8, {rax, lo, builder.getInt64(0)});
+  llvm::Value *shr8 = builder.CreateLShr(
+      src, llvm::ConstantInt::get(i32Type, 8), "shr8");
+  llvm::Value *mid = builder.CreateTrunc(shr8, i24Type, "mid");
+  builder.CreateCall(partialWrite24, {rax, mid, builder.getInt64(8)});
+  builder.CreateCall(
+      partialWrite32,
+      {rax, llvm::ConstantInt::get(i32Type, 0), builder.getInt64(32)});
+  llvm::Value *full = builder.CreateLoad(i64Type, rax, "full");
+  builder.CreateStore(full, sink);
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+
+  llvm::Function *rewritten = module.getFunction("common_extract_zext_fold");
+  llvm::StoreInst *store =
+      rewritten == nullptr ? nullptr : findStoreToGlobal(*rewritten, sink);
+  auto *zext =
+      store == nullptr
+          ? nullptr
+          : llvm::dyn_cast<llvm::ZExtInst>(store->getValueOperand());
+  auto *sourceLoad =
+      zext == nullptr
+          ? nullptr
+          : llvm::dyn_cast<llvm::LoadInst>(zext->getOperand(0));
+  bool zeroExtended =
+      sourceLoad != nullptr &&
+      sourceLoad->getPointerOperand()->stripPointerCasts() == source;
+  return expect(store != nullptr, "sink store missing") &&
+         expect(zeroExtended,
+                "32-bit source with zero upper range was not zext-folded") &&
+         verifyOk(module,
+                  "module failed verifier after zero-extend extract fold");
+}
+
+// 负例：来源不同、提取偏移不匹配、上段零常量非零时都不能折叠。
+bool testLocalCommonExtractSourceNegativeCases() {
+  llvm::LLVMContext context;
+  llvm::Module module("local-ssa-common-extract-negative", context);
+  attachTestAbi(module);
+  auto *i8Type = llvm::Type::getInt8Ty(context);
+  auto *i24Type = llvm::IntegerType::get(context, 24);
+  auto *i32Type = llvm::Type::getInt32Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  auto *sourceA = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "common_negative_a");
+  auto *sourceB = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "common_negative_b");
+  auto *source32 = new llvm::GlobalVariable(
+      module, i32Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "common_negative_32");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "common_negative_sink");
+  llvm::Function *partialWrite8 =
+      notdec::bin2llvm::getOrInsertNativeRegisterPartialWrite(
+          module, rax->getType(), i8Type, 64, 8);
+  llvm::Function *partialWrite24 =
+      notdec::bin2llvm::getOrInsertNativeRegisterPartialWrite(
+          module, rax->getType(), i24Type, 64, 24);
+  llvm::Function *partialWrite32 =
+      notdec::bin2llvm::getOrInsertNativeRegisterPartialWrite(
+          module, rax->getType(), i32Type, 64, 32);
+  auto *voidType = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+  auto buildFunction = [&](const char *name, int mode) {
+    llvm::Function *function = llvm::Function::Create(
+        voidType, llvm::GlobalValue::InternalLinkage, name, module);
+    llvm::BasicBlock *entry =
+        llvm::BasicBlock::Create(context, "entry", function);
+    llvm::IRBuilder<> builder(entry);
+    llvm::Value *srcA = builder.CreateLoad(i64Type, sourceA, "srcA");
+    llvm::Value *srcB = builder.CreateLoad(i64Type, sourceB, "srcB");
+    llvm::Value *src32 = builder.CreateLoad(i32Type, source32, "src32");
+    llvm::Value *lo = nullptr;
+    llvm::Value *mid = nullptr;
+    llvm::Value *hi = nullptr;
+    if (mode == 0) {
+      // 不同来源混拼。
+      lo = builder.CreateTrunc(srcA, i8Type, "lo");
+      llvm::Value *shrB = builder.CreateLShr(
+          srcB, llvm::ConstantInt::get(i64Type, 8), "shrB");
+      mid = builder.CreateTrunc(shrB, i24Type, "mid");
+      llvm::Value *shrA = builder.CreateLShr(
+          srcA, llvm::ConstantInt::get(i64Type, 32), "shrA");
+      hi = builder.CreateTrunc(shrA, i32Type, "hi");
+    } else if (mode == 1) {
+      // [8:32) 的值不是源上 lshr 8 的提取，偏移映射不一致。
+      lo = builder.CreateTrunc(srcA, i8Type, "lo");
+      mid = builder.CreateTrunc(srcA, i24Type, "mid");
+      llvm::Value *shrA = builder.CreateLShr(
+          srcA, llvm::ConstantInt::get(i64Type, 32), "shrA");
+      hi = builder.CreateTrunc(shrA, i32Type, "hi");
+    } else {
+      // 高 32 位常量非零：不能把结果当作 32 位源的 zext。
+      lo = builder.CreateTrunc(src32, i8Type, "lo");
+      llvm::Value *shr32 = builder.CreateLShr(
+          src32, llvm::ConstantInt::get(i32Type, 8), "shr32");
+      mid = builder.CreateTrunc(shr32, i24Type, "mid");
+      hi = llvm::ConstantInt::get(i32Type, 1);
+    }
+    builder.CreateCall(partialWrite8, {rax, lo, builder.getInt64(0)});
+    builder.CreateCall(partialWrite24, {rax, mid, builder.getInt64(8)});
+    builder.CreateCall(partialWrite32, {rax, hi, builder.getInt64(32)});
+    llvm::Value *full = builder.CreateLoad(i64Type, rax, "full");
+    builder.CreateStore(full, sink);
+    builder.CreateRetVoid();
+    return function;
+  };
+  llvm::Function *mismatchedSource =
+      buildFunction("common_mismatched_source", 0);
+  llvm::Function *mismatchedOffset =
+      buildFunction("common_mismatched_offset", 1);
+  llvm::Function *nonzeroUpper = buildFunction("common_nonzero_upper", 2);
+
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+
+  auto findLoadFrom = [](llvm::Function *function, llvm::Value *global) {
+    if (function == nullptr) {
+      return static_cast<llvm::Value *>(nullptr);
+    }
+    for (llvm::Instruction &inst : llvm::instructions(*function)) {
+      auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst);
+      if (load != nullptr &&
+          load->getPointerOperand()->stripPointerCasts() == global) {
+        return static_cast<llvm::Value *>(load);
+      }
+    }
+    return static_cast<llvm::Value *>(nullptr);
+  };
+  auto checkNotFolded = [&](llvm::Function *function,
+                            llvm::ArrayRef<llvm::Value *> forbiddenLoads) {
+    llvm::StoreInst *store =
+        function == nullptr ? nullptr : findStoreToGlobal(*function, sink);
+    llvm::Value *stored =
+        store == nullptr ? nullptr : store->getValueOperand();
+    bool ok = expect(stored != nullptr, "negative sink store missing");
+    if (!ok) {
+      return false;
+    }
+    for (llvm::Value *forbidden : forbiddenLoads) {
+      ok &= expect(stored != forbidden,
+                   "negative case unexpectedly folded to source load");
+    }
+    ok &= expect(!llvm::isa<llvm::LoadInst>(stored),
+                 "negative case unexpectedly folded to a memory load");
+    ok &= expect(!llvm::isa<llvm::ZExtInst>(stored),
+                 "negative case unexpectedly folded to a zext");
+    return ok;
+  };
+  llvm::Function *rewrittenSource =
+      module.getFunction("common_mismatched_source");
+  llvm::Function *rewrittenOffset =
+      module.getFunction("common_mismatched_offset");
+  llvm::Function *rewrittenUpper =
+      module.getFunction("common_nonzero_upper");
+  llvm::Value *loadA = findLoadFrom(rewrittenSource, sourceA);
+  llvm::Value *loadB = findLoadFrom(rewrittenSource, sourceB);
+  llvm::Value *loadOffsetA = findLoadFrom(rewrittenOffset, sourceA);
+  llvm::Value *load32 = findLoadFrom(rewrittenUpper, source32);
+  bool ok = true;
+  ok &= checkNotFolded(rewrittenSource, {loadA, loadB});
+  ok &= checkNotFolded(rewrittenOffset, {loadOffsetA});
+  ok &= checkNotFolded(rewrittenUpper, {load32});
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after common extract negatives");
+}
+
 } // namespace
 
 int main() {
@@ -2198,5 +2482,8 @@ int main() {
   ok &= testCorrelatedEntryPhiThreadingInconsistentPred();
   ok &= testCorrelatedEntryPhiThreadingCrossBlockLoadWithStoreBlocked();
   ok &= testLow32PartialWriteDoesNotSplitLoopPhi();
+  ok &= testLocalCommonExtractSourceRecovery();
+  ok &= testLocalCommonExtractSourceZeroExtend();
+  ok &= testLocalCommonExtractSourceNegativeCases();
   return ok ? 0 : 1;
 }
