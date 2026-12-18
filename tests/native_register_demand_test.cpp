@@ -6853,6 +6853,111 @@ bool testAArch64IndirectCallReturnSlots() {
   return ok;
 }
 
+// AArch64 AAPCS64 的 long double 是 128 位 binary128，返回槽在 q0/z0[0:128)。
+// @strtold 的默认原型 TypedReturn = LongDouble：接口重建必须把它重建成返回
+// i128 的声明，并让 z0[0:128) 的观察值直接来自调用返回值，不得残留 @z0 读。
+bool testAArch64LongDoubleExternalReturnSlot() {
+  llvm::LLVMContext context;
+  llvm::Module module("demand-aarch64-long-double-external-return", context);
+  module.setDataLayout("e-p:64:64");
+  attachAArch64SubRegDemandAbi(module, "__aarch64_long_double_return_test");
+  auto *i64 = llvm::Type::getInt64Ty(context);
+  auto *i128 = llvm::IntegerType::get(context, 128);
+  auto *zType = llvm::IntegerType::get(context, 256);
+  llvm::GlobalVariable *z0 =
+      createRegisterGlobal(module, "z0", zType, 0x5000, 32);
+  llvm::GlobalVariable *x0 = createRegisterGlobal(module, "x0");
+  llvm::GlobalVariable *x1 = createRegisterGlobal(module, "x1");
+  auto *sink = new llvm::GlobalVariable(
+      module, i128, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "aarch64_strtold_return_sink");
+
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *strtold = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "strtold", module);
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "aarch64_strtold_return_caller", module);
+  llvm::BasicBlock *entry = llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::IRBuilder<> builder(entry);
+  storeRegister(builder, x0, llvm::ConstantInt::get(i64, 0x1000), "x0");
+  storeRegister(builder, x1, llvm::ConstantInt::get(i64, 0x2000), "x1");
+  builder.CreateCall(strtold);
+  // 观察 z0[0:128)：作为 long double 返回槽的完整 128 位值写入内存。
+  llvm::Value *z0Value = loadRegister(builder, z0, "z0", "z0.returned", 32);
+  llvm::Value *low128 = builder.CreateTrunc(z0Value, i128, "z0.low128");
+  builder.CreateStore(low128, sink);
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  bool ok = expect(summary.RemainingBoundaryNodes == 0,
+                   "AArch64 long double return left boundary nodes");
+  strtold = module.getFunction("strtold");
+  caller = module.getFunction("aarch64_strtold_return_caller");
+  z0 = module.getGlobalVariable("z0");
+  sink = module.getGlobalVariable("aarch64_strtold_return_sink");
+  ok &= expect(strtold != nullptr, "strtold declaration is missing");
+  ok &= expect(caller != nullptr, "AArch64 long double caller is missing");
+  if (strtold != nullptr) {
+    ok &= expect(strtold->getReturnType()->isIntegerTy(128),
+                 "AArch64 @strtold was not rebuilt to return i128");
+    ok &= expect(strtold->arg_size() == 2,
+                 "AArch64 @strtold did not keep its two arguments");
+  }
+  if (caller != nullptr) {
+    llvm::CallBase *strtoldCall = nullptr;
+    for (const llvm::Instruction &inst : llvm::instructions(*caller)) {
+      for (const llvm::Use &use : inst.operands()) {
+        ok &= expect(use.get() != z0,
+                     "AArch64 long double return kept a direct @z0 reference");
+      }
+      if (const auto *call = llvm::dyn_cast<llvm::CallBase>(&inst)) {
+        if (std::optional<notdec::bin2llvm::NativeRegisterPartialReadInfo>
+                partial =
+                    notdec::bin2llvm::parseNativeRegisterPartialRead(*call)) {
+          ok &= expect(partial->Global != z0,
+                       "AArch64 long double return kept an @z0 partial read");
+        }
+        if (call->getCalledFunction() == strtold) {
+          strtoldCall = const_cast<llvm::CallBase *>(call);
+        }
+      }
+    }
+    ok &= expect(strtoldCall != nullptr, "AArch64 @strtold call disappeared");
+    if (strtoldCall != nullptr) {
+      ok &= expect(strtoldCall->getType()->isIntegerTy(128),
+                   "AArch64 @strtold call did not return i128");
+    }
+    bool storedI128 = false;
+    for (const llvm::Instruction &inst : llvm::instructions(*caller)) {
+      const auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst);
+      if (store != nullptr &&
+          store->getPointerOperand()->stripPointerCasts() == sink &&
+          store->getValueOperand()->getType() == i128) {
+        storedI128 = true;
+      }
+    }
+    ok &= expect(storedI128,
+                 "AArch64 long double return was not stored as i128");
+    if (strtold != nullptr) {
+      ok &= expect(!llvm::verifyFunction(*strtold, &llvm::errs()),
+                   "AArch64 @strtold failed function verifier");
+    }
+    ok &= expect(!llvm::verifyFunction(*caller, &llvm::errs()),
+                 "AArch64 long double caller failed function verifier");
+  }
+  return ok &&
+         verifyOk(module,
+                  "module failed verifier after AArch64 long double return test");
+}
+
 } // namespace
 
 int main() {
@@ -6947,5 +7052,6 @@ int main() {
   ok &= testDeepDiamondCalleeSavedSaveDemand();
   ok &= testUnfoundedPureCycleCalleeSavedSaveDemand();
   ok &= testAArch64IndirectCallReturnSlots();
+  ok &= testAArch64LongDoubleExternalReturnSlot();
   return ok ? 0 : 1;
 }

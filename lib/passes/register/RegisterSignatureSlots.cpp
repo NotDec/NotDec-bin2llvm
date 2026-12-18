@@ -1083,6 +1083,16 @@ typedReturnSlot(NativeExternalPrototype::ValueType type,
                                     NativeSignatureSlotKind::FloatRegister);
       }
     }
+    // AArch64 AAPCS64 returns IEEE binary128 long double in q0/z0[0:128).
+    // Without ST0, use the 128-bit float output slot instead of dropping the
+    // return value and leaving a residual z0 register read.
+    if (!abi.FloatOutputsInOrder.empty() &&
+        abi.FloatOutputsInOrder.front().SizeBits == 128) {
+      return signatureSlotFromAbi(
+          abi.FloatOutputsInOrder.front(), units,
+          llvm::IntegerType::get(module.getContext(), 128),
+          NativeSignatureSlotKind::FloatRegister);
+    }
     return std::nullopt;
   }
   if (isFloatKnownValue(type)) {
