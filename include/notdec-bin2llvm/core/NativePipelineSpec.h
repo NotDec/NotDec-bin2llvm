@@ -194,6 +194,12 @@ struct NativeRodataMaterializeConfig {
   bool MaterializeDirectData = true;
 };
 
+// Recover direct index-based switches from jump-table load switches using the
+// immutable .rodata table bytes (runs right before rodata-materialize).
+struct NativeJumpTableSwitchIndexConfig {
+  bool Enable = true;
+};
+
 enum class NativeStageKind {
   InstCombine,
   StackFrameRewrite,
@@ -206,6 +212,7 @@ enum class NativeStageKind {
   FunctionPointerPromotion,
   PostRewritePeephole,
   IROverride,
+  JumpTableSwitchIndex,
   RodataMaterialize,
   FinalCleanup,
   EraseDeadHelpers,
@@ -225,6 +232,7 @@ struct NativeStageConfig {
   NativeRegisterEliminationConfig RegisterElimination;
   NativeInterfacePruningConfig InterfacePruning;
   NativeIROverrideOptions IROverride;
+  NativeJumpTableSwitchIndexConfig JumpTableSwitchIndex;
   NativeRodataMaterializeConfig RodataMaterialize;
   NativeFinalCleanupOptions FinalCleanup;
 };

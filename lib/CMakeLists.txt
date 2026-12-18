@@ -49,6 +49,7 @@ add_library(notdec-bin2llvm-core STATIC
   passes/register/InterfacePruning.cpp
   passes/register/RegisterReadProvenance.cpp
   passes/register/RegisterSignatureSlots.cpp
+  passes/rodata/NativeJumpTableSwitchIndex.cpp
   passes/rodata/NativeRodataMaterialize.cpp
   passes/stack/NativeStackAddress.cpp
   passes/stack/NativeStackCanaryCleanup.cpp

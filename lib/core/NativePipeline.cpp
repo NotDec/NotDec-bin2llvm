@@ -12,6 +12,7 @@
 #include "notdec-bin2llvm/passes/register/NativeInterfacePruning.h"
 #include "notdec-bin2llvm/passes/register/NativeRegisterPostRewritePeephole.h"
 #include "notdec-bin2llvm/passes/rodata/NativeRodataMaterialize.h"
+#include "notdec-bin2llvm/passes/rodata/NativeJumpTableSwitchIndex.h"
 #include "notdec-bin2llvm/passes/stack/NativeStackFrame.h"
 
 #include "llvm/ADT/ArrayRef.h"
@@ -523,6 +524,27 @@ bool runRodataMaterializeStage(const NativeStageConfig &Stage,
   return true;
 }
 
+bool runJumpTableSwitchIndexStage(const NativeStageConfig &Stage,
+                                  NativePipelineContext &Context,
+                                  StringRef Path, std::string &Error) {
+  (void)Path;
+  (void)Error;
+  const NativeJumpTableSwitchIndexConfig &Config =
+      Stage.JumpTableSwitchIndex;
+  if (!Config.Enable || Context.AddressResolver == nullptr) {
+    return true;
+  }
+  NativeJumpTableSwitchIndexOptions Options;
+  Options.Resolver = Context.AddressResolver;
+  Options.SkipFunctions = &Context.PinnedFunctions;
+  NativeJumpTableSwitchIndexSummary Summary =
+      runNativeJumpTableSwitchIndex(Context.Module, Options);
+  if (Context.PrintSummary) {
+    printNativeJumpTableSwitchIndexSummary(Summary, llvm::errs());
+  }
+  return true;
+}
+
 bool hasExternallyVisibleFunctionDefinition(const llvm::Module &Module) {
   for (const llvm::Function &Function : Module) {
     if (!Function.isDeclaration() && !Function.hasLocalLinkage()) {
@@ -753,6 +775,8 @@ bool runNativeStage(const NativeStageConfig &Stage,
     return runPostRewritePeepholeStage(Stage, Context, Path, Error);
   case NativeStageKind::IROverride:
     return runIROverrideStage(Stage, Context, Path, Error);
+  case NativeStageKind::JumpTableSwitchIndex:
+    return runJumpTableSwitchIndexStage(Stage, Context, Path, Error);
   case NativeStageKind::RodataMaterialize:
     return runRodataMaterializeStage(Stage, Context, Path, Error);
   case NativeStageKind::FinalCleanup:

@@ -717,6 +717,16 @@ bool parseRodataMaterializeOptions(const Object &Options, StringRef Path,
                   Rodata.MaterializeDirectData, Path, Error);
 }
 
+bool parseJumpTableSwitchIndexOptions(const Object &Options, StringRef Path,
+                                      NativeStageConfig &Stage,
+                                      std::string &Error) {
+  if (!checkKeys(Options, {"enable"}, Path, Error)) {
+    return false;
+  }
+  return readBool(Options, "enable",
+                  Stage.JumpTableSwitchIndex.Enable, Path, Error);
+}
+
 bool parseNoOptions(const Object &Options, StringRef Path,
                     NativeStageConfig &Stage, std::string &Error) {
   (void)Stage;
@@ -855,6 +865,9 @@ const NativeStageDescriptor StageDescriptors[] = {
      /*Repeatable=*/false, /*Filterable=*/false, &parseNoOptions},
     {"ir-override", NativeStageKind::IROverride, /*Repeatable=*/true,
      /*Filterable=*/false, &parseIROverrideOptions},
+    {"jumptable-switch-index", NativeStageKind::JumpTableSwitchIndex,
+     /*Repeatable=*/false, /*Filterable=*/false,
+     &parseJumpTableSwitchIndexOptions},
     {"rodata-materialize", NativeStageKind::RodataMaterialize,
      /*Repeatable=*/false, /*Filterable=*/false,
      &parseRodataMaterializeOptions},
@@ -913,6 +926,7 @@ NativeConfig defaultNativeConfig(NativePipelineInput Input) {
     append("function-pointer-promotion");
   }
   append("post-rewrite-peephole");
+  append("jumptable-switch-index");
   append("rodata-materialize");
   append("final-cleanup");
   // final-cleanup 会把 notdec.reg.insert/extract 展开成 zext/shl/and/or，再
@@ -1545,6 +1559,10 @@ Object nativeStageOptionsToJson(const NativeStageConfig &Stage) {
     Options["enable"] = Rodata.Enable;
     Options["materialize_strings"] = Rodata.MaterializeStrings;
     Options["materialize_direct_data"] = Rodata.MaterializeDirectData;
+    break;
+  }
+  case NativeStageKind::JumpTableSwitchIndex: {
+    Options["enable"] = Stage.JumpTableSwitchIndex.Enable;
     break;
   }
   case NativeStageKind::FinalCleanup: {

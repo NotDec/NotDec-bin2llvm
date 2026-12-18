@@ -246,6 +246,21 @@ if (BUILD_TESTING)
       native_rodata_materialize_test
   )
 
+  add_executable(native_jumptable_switch_test
+    tests/native_jumptable_switch_test.cpp
+  )
+
+  target_link_libraries(native_jumptable_switch_test
+    PRIVATE
+      notdec-bin2llvm-core
+  )
+
+  add_test(
+    NAME notdec.native_jumptable_switch
+    COMMAND
+      native_jumptable_switch_test
+  )
+
   add_executable(native_interface_closure_test
     tests/native_interface_closure_test.cpp
   )
