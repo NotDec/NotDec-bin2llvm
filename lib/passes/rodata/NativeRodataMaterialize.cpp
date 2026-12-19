@@ -76,6 +76,29 @@ decodeCStringAt(const NativeAddressResolver &resolver, uint64_t va,
   return std::vector<uint8_t>(prefix->begin(), prefix->begin() + length + 1);
 }
 
+// Recognize an empty C string formed by reusing the terminating NUL byte of a
+// preceding linker-merged .rodata string (e.g. the string suffix table).
+// This is deliberately very conservative: the byte at va must be NUL inside
+// immutable read-only data, and the immediately preceding byte (va - 1) must
+// also be immutable read-only data holding a printable C-string byte.  The two
+// bytes must be contiguous within one immutable segment; a single 2-byte read
+// prevents pairing bytes across adjacent independent segments.  That rejects
+// zero-fill alignment padding, zero-initialized data, and segment-start NUL
+// bytes while accepting a NUL that directly follows a printable string.
+std::optional<std::vector<uint8_t>>
+decodeSharedEmptyCStringAt(const NativeAddressResolver &resolver,
+                           uint64_t va) {
+  if (va == 0 || !resolver.isImmutableDataAddress(va)) {
+    return std::nullopt;
+  }
+  auto pair = resolver.readImmutableDataPrefix(va - 1, 2);
+  if (!pair.has_value() || pair->size() != 2 ||
+      !isPrintableCStringByte((*pair)[0]) || (*pair)[1] != 0) {
+    return std::nullopt;
+  }
+  return std::vector<uint8_t>{0};
+}
+
 struct PointerUseExtent {
   bool HasUnknownUse = false;
   bool HasUnknownOffset = false;
@@ -595,7 +618,8 @@ void RodataMaterializer::scanFunction(
 
   auto tryStringReplacement = [&](llvm::Value *value,
                                   unsigned &bitWidth,
-                                  bool allowNarrowAddress = false)
+                                  bool allowNarrowAddress = false,
+                                  bool allowEmptyString = false)
       -> std::optional<uint64_t> {
     if (!Options.MaterializeStrings) {
       return std::nullopt;
@@ -614,6 +638,10 @@ void RodataMaterializer::scanFunction(
     const uint64_t va = integer->getZExtValue();
     auto stringBytes =
         decodeCStringAt(Resolver, va, Options.MaxStringBytes);
+    if (!stringBytes.has_value() && allowEmptyString &&
+        matchesPointerWidth) {
+      stringBytes = decodeSharedEmptyCStringAt(Resolver, va);
+    }
     if (!stringBytes.has_value()) {
       return std::nullopt;
     }
@@ -661,7 +689,9 @@ void RodataMaterializer::scanFunction(
       for (unsigned index = 0; index < call->arg_size(); ++index) {
         unsigned bitWidth = 0;
         if (std::optional<uint64_t> va =
-                tryStringReplacement(call->getArgOperand(index), bitWidth)) {
+                tryStringReplacement(call->getArgOperand(index), bitWidth,
+                                     /*allowNarrowAddress=*/false,
+                                     /*allowEmptyString=*/true)) {
           operandRewrites.push_back(
               OperandRewrite{call, OperandKind::CallArg, index, *va, bitWidth});
           ++Summary.CallArgumentStringsRewritten;

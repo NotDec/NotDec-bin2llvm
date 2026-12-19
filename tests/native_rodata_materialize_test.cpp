@@ -1872,6 +1872,290 @@ bool testPipelineIntegration() {
   return ok;
 }
 
+bool testSharedEmptyCStringCallArgument() {
+  bool ok = true;
+  llvm::LLVMContext context;
+  llvm::Module module("rodata-shared-empty-string", context);
+  module.setDataLayout("e-p:64:64");
+
+  constexpr uint64_t DataStart = 0x6000;
+  std::vector<uint8_t> segmentBytes(0x100, 0);
+  // "(%s)\n%%\n" occupies 0x6010..0x6017 with its NUL terminator at 0x6018.
+  putString(segmentBytes, DataStart, 0x6010, "(%s)\n%%\n");
+  // Trailing NUL at 0x602a is only used as a store value.
+  putString(segmentBytes, DataStart, 0x6020, "store-tail");
+  // Trailing NUL at 0x6036 is only used as an i32 call argument.
+  putString(segmentBytes, DataStart, 0x6030, "narrow");
+  // 0x6000 (segment start) and 0x6040.. are zero padding / zero data.
+
+  NativeAddressResolver resolver;
+  resolver.setPointerByteSize(8);
+  resolver.addReadOnlyMemorySegment(DataStart, segmentBytes);
+  resolver.addImmutableDataRange(DataStart, segmentBytes.size());
+
+  llvm::Type *i32 = llvm::Type::getInt32Ty(context);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::Type *voidTy = llvm::Type::getVoidTy(context);
+  llvm::Function *setlocale = llvm::Function::Create(
+      llvm::FunctionType::get(i64, {i64, i64}, false),
+      llvm::GlobalValue::ExternalLinkage, "setlocale", module);
+  llvm::Function *sinkI32 = llvm::Function::Create(
+      llvm::FunctionType::get(voidTy, {i32}, false),
+      llvm::GlobalValue::ExternalLinkage, "sink_i32", module);
+  auto *storage = new llvm::GlobalVariable(
+      module, i64, /*isConstant=*/false,
+      llvm::GlobalValue::InternalLinkage, llvm::ConstantInt::get(i64, 0),
+      "storage");
+  llvm::IRBuilder<> builder(context);
+
+  llvm::Function *caller = llvm::Function::Create(
+      llvm::FunctionType::get(voidTy, {}, false),
+      llvm::GlobalValue::InternalLinkage, "empty_call_caller", module);
+  builder.SetInsertPoint(llvm::BasicBlock::Create(context, "entry", caller));
+  // Positive: trailing NUL immediately after a printable .rodata string.
+  builder.CreateCall(setlocale, {llvm::ConstantInt::get(i64, 6),
+                                 llvm::ConstantInt::get(i64, 0x6018)});
+  // Negative 1a: aligned zero padding (va and va - 1 are both NUL).
+  builder.CreateCall(setlocale, {llvm::ConstantInt::get(i64, 6),
+                                 llvm::ConstantInt::get(i64, 0x6040)});
+  // Negative 1b: segment-start NUL (va - 1 is outside the read-only segment).
+  builder.CreateCall(setlocale, {llvm::ConstantInt::get(i64, 6),
+                                 llvm::ConstantInt::get(i64, 0x6000)});
+  // Negative 2: store value is not a CallBase argument position.
+  builder.CreateStore(llvm::ConstantInt::get(i64, 0x602a), storage);
+  builder.CreateRetVoid();
+
+  llvm::Function *narrowCaller = llvm::Function::Create(
+      llvm::FunctionType::get(voidTy, {}, false),
+      llvm::GlobalValue::InternalLinkage, "empty_narrow_caller", module);
+  builder.SetInsertPoint(
+      llvm::BasicBlock::Create(context, "entry", narrowCaller));
+  // Negative 3: width is not pointer width (i32 on a 64-bit target).
+  builder.CreateCall(sinkI32,
+                     {llvm::ConstantInt::get(i32, 0x6036)});
+  builder.CreateRetVoid();
+
+  NativeRodataMaterializeOptions options;
+  options.Resolver = &resolver;
+  NativeRodataMaterializeSummary summary =
+      runNativeRodataMaterialize(module, options);
+
+  ok &= expect(summary.StringGlobalsCreated == 1,
+               "only the shared trailing-NUL string creates a global");
+  ok &= expect(summary.CallArgumentStringsRewritten == 1,
+               "only the shared trailing-NUL call argument is rewritten");
+  ok &= expect(summary.OtherOperandStringsRewritten == 0,
+               "no non-call operand strings rewritten");
+  llvm::GlobalVariable *emptyGlobal = module.getNamedGlobal(".str.6018");
+  ok &= expect(emptyGlobal != nullptr,
+               "shared trailing-NUL string global exists");
+  if (emptyGlobal != nullptr) {
+    ok &= expect(emptyGlobal->isConstant(), "empty string global is constant");
+    ok &= expect(emptyGlobal->hasPrivateLinkage(),
+                 "empty string global is private");
+    ok &= expect(emptyGlobal->hasGlobalUnnamedAddr(),
+                 "empty string global is unnamed_addr");
+    ok &= expect(emptyGlobal->getAlign() == llvm::Align(1),
+                 "empty string global alignment is 1");
+    llvm::Constant *initializer = emptyGlobal->getInitializer();
+    llvm::Type *initializerType = initializer->getType();
+    ok &= expect(initializerType->isArrayTy() &&
+                     initializerType->getArrayNumElements() == 1 &&
+                     initializerType->getArrayElementType()->isIntegerTy(8),
+                 "empty string global has type [1 x i8]");
+    // ConstantDataArray::getString canonicalizes an all-zero single-NUL array
+    // to ConstantAggregateZero, which still prints as an all-zero [1 x i8].
+    ok &= expect(initializer->isNullValue(),
+                 "empty string initializer is a single NUL byte");
+  }
+
+  auto calls = findCalls(caller, "setlocale");
+  ok &= expect(calls.size() == 3, "setlocale caller has three calls");
+  if (calls.size() == 3) {
+    ok &= expect(ptrToIntGlobal(calls[0]->getArgOperand(1), ".str.6018", 64) !=
+                     nullptr,
+                 "shared trailing-NUL call argument materialized");
+    ok &= expect(isConstantIntValue(calls[1]->getArgOperand(1), 0x6040),
+                 "zero-padding call argument untouched");
+    ok &= expect(isConstantIntValue(calls[2]->getArgOperand(1), 0x6000),
+                 "segment-start NUL call argument untouched");
+  }
+  ok &= expect(module.getNamedGlobal(".str.6040") == nullptr,
+               "zero-padding region not materialized as empty string");
+  ok &= expect(module.getNamedGlobal(".str.6000") == nullptr,
+               "segment-start NUL not materialized as empty string");
+  ok &= expect(module.getNamedGlobal(".str.602a") == nullptr,
+               "tail NUL used only by a store not materialized");
+  ok &= expect(module.getNamedGlobal(".str.6036") == nullptr,
+               "narrow i32 call argument not materialized");
+
+  llvm::StoreInst *store = nullptr;
+  for (llvm::Instruction &instruction : llvm::instructions(caller)) {
+    if (auto *candidate = llvm::dyn_cast<llvm::StoreInst>(&instruction)) {
+      store = candidate;
+    }
+  }
+  ok &= expect(store != nullptr &&
+                   isConstantIntValue(store->getValueOperand(), 0x602a),
+               "store value tail NUL left as integer constant");
+
+  llvm::CallInst *narrowCall = findCall(narrowCaller, "sink_i32");
+  ok &= expect(narrowCall != nullptr &&
+                   isConstantIntValue(narrowCall->getArgOperand(0), 0x6036),
+               "narrow i32 call argument left as integer constant");
+
+  std::string verifyMessage;
+  llvm::raw_string_ostream verifyStream(verifyMessage);
+  bool verifyFailed = llvm::verifyModule(module, &verifyStream);
+  verifyStream.flush();
+  ok &= expect(!verifyFailed, "shared empty string module verifies");
+  if (verifyFailed) {
+    std::cerr << verifyMessage << '\n';
+  }
+  return ok;
+}
+
+bool testSharedEmptyCStringBoundaryRejections() {
+  bool ok = true;
+  llvm::LLVMContext context;
+  llvm::Module module("rodata-shared-empty-string-negatives", context);
+  module.setDataLayout("e-p:64:64");
+
+  // Two adjacent but independent read-only segments: segment A ends at 0x7010
+  // with printable 'A' at 0x700f, and segment B starts at 0x7010 with NUL.
+  // They must not be paired across the segment boundary.
+  std::vector<uint8_t> segmentA(0x10, 0);
+  segmentA[0x0f] = 'A';
+  std::vector<uint8_t> segmentB(0x10, 0);
+  // Non-printable bytes immediately before NUL at 0x8001 (0x01) and 0x8003
+  // (0x80).
+  std::vector<uint8_t> nonPrintable(0x20, 0);
+  nonPrintable[0] = 0x01;
+  nonPrintable[2] = 0x80;
+  // A genuine shared trailing NUL ("phi-ret" ends at 0x9007) that should only
+  // be materialized in call-argument positions, never in a PHI or return.
+  std::vector<uint8_t> validShared(0x10, 0);
+  putString(validShared, 0x9000, 0x9000, "phi-ret");
+
+  NativeAddressResolver resolver;
+  resolver.setPointerByteSize(8);
+  resolver.addReadOnlyMemorySegment(0x7000, segmentA);
+  resolver.addReadOnlyMemorySegment(0x7010, segmentB);
+  resolver.addReadOnlyMemorySegment(0x8000, nonPrintable);
+  resolver.addReadOnlyMemorySegment(0x9000, validShared);
+  resolver.addImmutableDataRange(0x7000, 0x10);
+  resolver.addImmutableDataRange(0x7010, 0x10);
+  resolver.addImmutableDataRange(0x8000, 0x20);
+  resolver.addImmutableDataRange(0x9000, 0x10);
+
+  ok &= expect(resolver.isImmutableDataAddress(0x700f),
+               "segment A tail byte is immutable data");
+  ok &= expect(resolver.isImmutableDataAddress(0x7010),
+               "segment B head byte is immutable data");
+  auto pair = resolver.readImmutableDataPrefix(0x700f, 2);
+  ok &= expect(pair.has_value() && pair->size() == 1,
+               "2-byte read stops at the adjacent segment boundary");
+
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::Type *i1 = llvm::Type::getInt1Ty(context);
+  llvm::Type *voidTy = llvm::Type::getVoidTy(context);
+  llvm::Function *sinkI64 = llvm::Function::Create(
+      llvm::FunctionType::get(voidTy, {i64}, false),
+      llvm::GlobalValue::ExternalLinkage, "sink_i64", module);
+  llvm::IRBuilder<> builder(context);
+
+  llvm::Function *caller = llvm::Function::Create(
+      llvm::FunctionType::get(voidTy, {}, false),
+      llvm::GlobalValue::InternalLinkage, "boundary_caller", module);
+  builder.SetInsertPoint(llvm::BasicBlock::Create(context, "entry", caller));
+  // Cross-segment pair: 0x700f is printable 'A', 0x7010 is NUL.
+  builder.CreateCall(sinkI64, {llvm::ConstantInt::get(i64, 0x7010)});
+  // Previous byte is non-printable control byte 0x01.
+  builder.CreateCall(sinkI64, {llvm::ConstantInt::get(i64, 0x8001)});
+  // Previous byte is non-printable byte 0x80.
+  builder.CreateCall(sinkI64, {llvm::ConstantInt::get(i64, 0x8003)});
+  builder.CreateRetVoid();
+
+  llvm::Function *phiCaller = llvm::Function::Create(
+      llvm::FunctionType::get(i64, {i1}, false),
+      llvm::GlobalValue::InternalLinkage, "empty_phi_caller", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", phiCaller);
+  llvm::BasicBlock *left = llvm::BasicBlock::Create(context, "left", phiCaller);
+  llvm::BasicBlock *right =
+      llvm::BasicBlock::Create(context, "right", phiCaller);
+  llvm::BasicBlock *merge =
+      llvm::BasicBlock::Create(context, "merge", phiCaller);
+  builder.SetInsertPoint(entry);
+  builder.CreateCondBr(phiCaller->getArg(0), left, right);
+  builder.SetInsertPoint(left);
+  builder.CreateBr(merge);
+  builder.SetInsertPoint(right);
+  builder.CreateBr(merge);
+  builder.SetInsertPoint(merge);
+  llvm::PHINode *phi = builder.CreatePHI(i64, 2, "shared_empty");
+  phi->addIncoming(llvm::ConstantInt::get(i64, 0x9007), left);
+  phi->addIncoming(llvm::ConstantInt::get(i64, 0x9007), right);
+  builder.CreateRet(phi);
+
+  llvm::Function *returnCaller = llvm::Function::Create(
+      llvm::FunctionType::get(i64, {}, false),
+      llvm::GlobalValue::InternalLinkage, "empty_return_caller", module);
+  builder.SetInsertPoint(
+      llvm::BasicBlock::Create(context, "entry", returnCaller));
+  builder.CreateRet(llvm::ConstantInt::get(i64, 0x9007));
+
+  NativeRodataMaterializeOptions options;
+  options.Resolver = &resolver;
+  NativeRodataMaterializeSummary summary =
+      runNativeRodataMaterialize(module, options);
+
+  ok &= expect(summary.StringGlobalsCreated == 0,
+               "none of the rejected shared empty strings creates a global");
+  ok &= expect(summary.CallArgumentStringsRewritten == 0,
+               "no rejected call argument is rewritten");
+  ok &= expect(summary.OtherOperandStringsRewritten == 0,
+               "no PHI or return operand is rewritten");
+
+  auto calls = findCalls(caller, "sink_i64");
+  ok &= expect(calls.size() == 3, "boundary caller has three calls");
+  if (calls.size() == 3) {
+    ok &= expect(isConstantIntValue(calls[0]->getArgOperand(0), 0x7010),
+                 "cross-segment shared empty string argument untouched");
+    ok &= expect(isConstantIntValue(calls[1]->getArgOperand(0), 0x8001),
+                 "0x01-preceded NUL call argument untouched");
+    ok &= expect(isConstantIntValue(calls[2]->getArgOperand(0), 0x8003),
+                 "0x80-preceded NUL call argument untouched");
+  }
+  ok &= expect(module.getNamedGlobal(".str.7010") == nullptr,
+               "cross-segment pair not materialized as empty string");
+  ok &= expect(module.getNamedGlobal(".str.8001") == nullptr,
+               "0x01-preceded NUL not materialized as empty string");
+  ok &= expect(module.getNamedGlobal(".str.8003") == nullptr,
+               "0x80-preceded NUL not materialized as empty string");
+  ok &= expect(module.getNamedGlobal(".str.9007") == nullptr,
+               "shared empty string in PHI/return not materialized");
+  ok &= expect(phi->getNumIncomingValues() == 2 &&
+                   isConstantIntValue(phi->getIncomingValue(0), 0x9007) &&
+                   isConstantIntValue(phi->getIncomingValue(1), 0x9007),
+               "PHI shared empty string incoming values remain constants");
+  auto *ret =
+      llvm::cast<llvm::ReturnInst>(returnCaller->back().getTerminator());
+  ok &= expect(ret->getReturnValue() != nullptr &&
+                   isConstantIntValue(ret->getReturnValue(), 0x9007),
+               "return shared empty string remains an integer constant");
+
+  std::string verifyMessage;
+  llvm::raw_string_ostream verifyStream(verifyMessage);
+  bool verifyFailed = llvm::verifyModule(module, &verifyStream);
+  verifyStream.flush();
+  ok &= expect(!verifyFailed, "shared empty string negative module verifies");
+  if (verifyFailed) {
+    std::cerr << verifyMessage << '\n';
+  }
+  return ok;
+}
+
 } // namespace
 
 int main() {
@@ -1889,5 +2173,7 @@ int main() {
   ok &= testNarrowAddressPhiCycles();
   ok &= testNarrowAddressRejectsNonZeroAddressSpace();
   ok &= testPipelineIntegration();
+  ok &= testSharedEmptyCStringCallArgument();
+  ok &= testSharedEmptyCStringBoundaryRejections();
   return ok ? 0 : 1;
 }
