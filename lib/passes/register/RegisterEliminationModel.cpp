@@ -1,6 +1,7 @@
 #include "RegisterEliminationInternal.h"
 
 #include "notdec-bin2llvm/intrinsics/NativeRegisterBoundary.h"
+#include "notdec-bin2llvm/intrinsics/NativeSysRegIntrinsic.h"
 
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
@@ -203,6 +204,7 @@ bool isUnknownExternalFunction(const llvm::Function &function,
          !isNativeRegisterPartialReadName(function.getName()) &&
          !isNativeRegisterPartialWriteName(function.getName()) &&
          !isNativeX87IntrinsicName(function.getName()) &&
+         !isNativeSysRegIntrinsicName(function.getName()) &&
          !isKnownExternalFunction(function, prototypes);
 }
 

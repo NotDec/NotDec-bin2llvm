@@ -6958,6 +6958,113 @@ bool testAArch64LongDoubleExternalReturnSlot() {
                   "module failed verifier after AArch64 long double return test");
 }
 
+// 把入口寄存器写入硬件浮点控制/状态寄存器（notdec.sysreg.write.*）：
+// 写 intrinsic 不是可分析调用，但其值实参是执行时不可忽略的观察点，
+// 入口寄存器必须进入 EntryDemanded，不能因为调用不可分析而丢参。
+bool testFloatingPointControlRegisterWriteDemandsEntry() {
+  bool ok = true;
+  {
+    llvm::LLVMContext context;
+    llvm::Module module("demand-sysreg-fpcr", context);
+    notdec::bin2llvm::NativeAbiSpec abi;
+    abi.PrototypeName = "__demand_sysreg_aarch64";
+    abi.StackPointerRegister = "sp";
+    abi.StackPointerSpace = "register";
+    notdec::bin2llvm::NativeAbiParamEntry input;
+    input.MinSize = 1;
+    input.MaxSize = 8;
+    input.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+    input.Storage.Name = "x0";
+    abi.Inputs.push_back(input);
+    notdec::bin2llvm::NativeAbiParamEntry output;
+    output.MinSize = 1;
+    output.MaxSize = 8;
+    output.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+    output.Storage.Name = "x0";
+    abi.Outputs.push_back(output);
+    notdec::bin2llvm::NativeAbiEffect killed;
+    killed.Kind = notdec::bin2llvm::NativeAbiEffectKind::KilledByCall;
+    killed.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+    killed.Storage.Name = "x0";
+    abi.Effects.push_back(killed);
+    notdec::bin2llvm::attachNativeAbiMetadata(module, abi);
+
+    auto *i64Type = llvm::Type::getInt64Ty(context);
+    llvm::GlobalVariable *x0 = createRegisterGlobal(module, "x0");
+    llvm::GlobalVariable *fpcr = createRegisterGlobal(module, "fpcr");
+    auto *voidType =
+        llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+    llvm::Function *function = llvm::Function::Create(
+        voidType, llvm::GlobalValue::InternalLinkage, "write_fpcr_x0", module);
+    llvm::BasicBlock *entry =
+        llvm::BasicBlock::Create(context, "entry", function);
+    llvm::IRBuilder<> builder(entry);
+    llvm::Value *value = loadRegister(builder, x0, "x0", "x0.value");
+    storeRegister(builder, fpcr, value, "fpcr");
+    builder.CreateRetVoid();
+
+    (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+    notdec::bin2llvm::NativeRegisterDemandOptions options;
+    notdec::bin2llvm::NativeRegisterDemandSummary summary =
+        notdec::bin2llvm::runNativeRegisterDemandAnalysis(module, options);
+    const auto *facts = functionFacts(summary, "write_fpcr_x0");
+    ok &= expect(facts != nullptr, "write_fpcr_x0 demand facts missing");
+    if (facts != nullptr) {
+      const auto *x0Facts = registerFacts(*facts, "x0");
+      ok &= expect(x0Facts != nullptr, "write_fpcr_x0 x0 facts missing");
+      ok &= expect(x0Facts != nullptr &&
+                       maskEquals(x0Facts->EntryDemanded, 64, ~0ULL),
+                   "x0 passed to notdec.sysreg.write.fpcr was not demanded");
+    }
+    ok &= expect(module.getGlobalVariable("fpcr") == nullptr,
+                 "fpcr global survived local SSA");
+    ok &= verifyOk(module,
+                   "module failed verifier after fpcr write demand test");
+  }
+  {
+    llvm::LLVMContext context;
+    llvm::Module module("demand-sysreg-mxcsr", context);
+    attachTestAbi(module);
+    auto *i32Type = llvm::Type::getInt32Ty(context);
+    llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+    llvm::GlobalVariable *mxcsr =
+        createRegisterGlobal(module, "MXCSR", i32Type, 0, 4);
+    auto *voidType =
+        llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+    llvm::Function *function = llvm::Function::Create(
+        voidType, llvm::GlobalValue::InternalLinkage, "write_mxcsr_rdi",
+        module);
+    llvm::BasicBlock *entry =
+        llvm::BasicBlock::Create(context, "entry", function);
+    llvm::IRBuilder<> builder(entry);
+    llvm::Value *wide = loadRegister(builder, rdi, "RDI", "rdi.value");
+    llvm::Value *narrow = builder.CreateTrunc(wide, i32Type, "mxcsr.value");
+    storeRegister(builder, mxcsr, narrow, "MXCSR", 4);
+    builder.CreateRetVoid();
+
+    (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+    notdec::bin2llvm::NativeRegisterDemandOptions options;
+    notdec::bin2llvm::NativeRegisterDemandSummary summary =
+        notdec::bin2llvm::runNativeRegisterDemandAnalysis(module, options);
+    const auto *facts = functionFacts(summary, "write_mxcsr_rdi");
+    ok &= expect(facts != nullptr, "write_mxcsr_rdi demand facts missing");
+    if (facts != nullptr) {
+      const auto *rdiFacts = registerFacts(*facts, "RDI");
+      ok &= expect(rdiFacts != nullptr, "write_mxcsr_rdi RDI facts missing");
+      ok &= expect(
+          rdiFacts != nullptr &&
+              maskEquals(rdiFacts->EntryDemanded, 64, 0xffffffffULL),
+          "RDI low 32 bits passed to notdec.sysreg.write.mxcsr were not "
+          "demanded");
+    }
+    ok &= expect(module.getGlobalVariable("MXCSR") == nullptr,
+                 "MXCSR global survived local SSA");
+    ok &= verifyOk(module,
+                   "module failed verifier after MXCSR write demand test");
+  }
+  return ok;
+}
+
 } // namespace
 
 int main() {
@@ -7053,5 +7160,6 @@ int main() {
   ok &= testUnfoundedPureCycleCalleeSavedSaveDemand();
   ok &= testAArch64IndirectCallReturnSlots();
   ok &= testAArch64LongDoubleExternalReturnSlot();
+  ok &= testFloatingPointControlRegisterWriteDemandsEntry();
   return ok ? 0 : 1;
 }

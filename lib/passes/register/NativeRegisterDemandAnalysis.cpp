@@ -6,6 +6,7 @@
 #include "notdec-bin2llvm/intrinsics/NativeRegisterBoundary.h"
 #include "notdec-bin2llvm/intrinsics/NativeRegisterPartialRead.h"
 #include "notdec-bin2llvm/intrinsics/NativeRegisterPartialWrite.h"
+#include "notdec-bin2llvm/intrinsics/NativeSysRegIntrinsic.h"
 
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
@@ -3478,7 +3479,13 @@ private:
               (callee->getName().starts_with("llvm.memcpy") ||
                callee->getName().starts_with("llvm.memset") ||
                callee->getName().starts_with("llvm.memmove"));
-          if (isMemIntrinsic) {
+          // notdec.sysreg.write.* 写入线程级浮点控制/状态寄存器，也是可观察
+          // 副作用：其值实参必须进入初始观察值，否则把入口寄存器写入
+          // fpcr/fpsr/MXCSR 的函数会丢掉入口形参。
+          bool isSysRegWrite =
+              callee != nullptr &&
+              isNativeSysRegWriteIntrinsicName(callee->getName());
+          if (isMemIntrinsic || isSysRegWrite) {
             for (llvm::Value *arg : call->args()) {
               if (llvm::isa<llvm::MetadataAsValue>(arg)) {
                 continue;

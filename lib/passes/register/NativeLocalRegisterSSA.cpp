@@ -3,6 +3,7 @@
 #include "RegisterEliminationInternal.h"
 #include "RegisterSummaryInternal.h"
 
+#include "notdec-bin2llvm/intrinsics/NativeSysRegIntrinsic.h"
 #include "notdec-bin2llvm/passes/register/NativeRegisterSummary.h"
 #include "notdec-bin2llvm/passes/stack/NativeSpillReloadForward.h"
 #include "notdec-bin2llvm/passes/stack/NativeStackCanaryCleanup.h"
@@ -1378,6 +1379,301 @@ void retypeVarArgFunctions(llvm::Module &module) {
   }
 }
 
+bool canSysRegBitcast(llvm::Type *sourceType, llvm::Type *targetType) {
+  return sourceType->isSized() && targetType->isSized() &&
+         !sourceType->isPointerTy() && !targetType->isPointerTy() &&
+         !sourceType->getPrimitiveSizeInBits().isZero() &&
+         sourceType->getPrimitiveSizeInBits() ==
+             targetType->getPrimitiveSizeInBits();
+}
+
+llvm::Value *coerceSysRegAccessValue(llvm::IRBuilder<> &builder,
+                                     llvm::Value *value,
+                                     llvm::Type *targetType,
+                                     const llvm::Twine &name) {
+  if (value->getType() == targetType) {
+    return value;
+  }
+  // 整宽访问只允许同宽度、非指针类型的 bitcast；不同宽度之间的 zext/trunc
+  // 会改变寄存器语义，必须由调用方在明确的小端窄访问路径上处理。
+  if (canSysRegBitcast(value->getType(), targetType)) {
+    return builder.CreateBitCast(value, targetType, name);
+  }
+  return nullptr;
+}
+
+// 把硬件浮点控制/状态寄存器（AArch64 fpcr/fpsr、x86/x86_64 MXCSR）的寄存器
+// 全局读写规整为线程级浮点环境 intrinsic。它们不是 ABI 数据寄存器，规整后
+// 从 units 中移除，下游寄存器分析与接口重建不再把它们当形参/返回槽传播。
+uint64_t canonicalizeFloatingPointControlRegisters(
+    llvm::Module &module,
+    std::map<llvm::GlobalVariable *, RegisterUnit> &units) {
+  struct TargetRegister {
+    llvm::GlobalVariable *Global = nullptr;
+    std::string Name;
+  };
+  std::vector<TargetRegister> targets;
+  for (const auto &[global, unit] : units) {
+    if (global == nullptr || !global->getValueType()->isIntegerTy()) {
+      continue;
+    }
+    if (!isNativeFloatingPointControlRegisterName(unit.Name)) {
+      continue;
+    }
+    targets.push_back(TargetRegister{global, unit.Name});
+  }
+
+  uint64_t rewritten = 0;
+  for (const TargetRegister &target : targets) {
+    llvm::GlobalVariable *global = target.Global;
+    llvm::Type *valueType = global->getValueType();
+    unsigned fullWidth = valueType->getIntegerBitWidth();
+    const bool littleEndian = module.getDataLayout().isLittleEndian();
+    std::vector<llvm::Instruction *> accesses;
+    llvm::SmallPtrSet<llvm::Instruction *, 8> seenAccesses;
+    bool supported = true;
+    // 先对 global 的全部使用做完整预校验：只要有一个不支持的 Use（逃逸到
+    // opaque 调用、ConstantExpr、全局初始化器等），整个 global 原样跳过，
+    // 不做任何半截改写。
+    for (llvm::Use &use : global->uses()) {
+      auto *user = llvm::dyn_cast<llvm::Instruction>(use.getUser());
+      if (user == nullptr || user->getParent() == nullptr) {
+        supported = false;
+        break;
+      }
+      if (auto *load = llvm::dyn_cast<llvm::LoadInst>(user)) {
+        if (load->isVolatile() || load->isAtomic() ||
+            load->getPointerOperand() != global) {
+          supported = false;
+          break;
+        }
+        llvm::Type *loadType = load->getType();
+        bool fullWidthAccess =
+            loadType == valueType || canSysRegBitcast(valueType, loadType);
+        bool narrowInteger =
+            littleEndian && loadType->isIntegerTy() &&
+            loadType->getIntegerBitWidth() < fullWidth;
+        if (!fullWidthAccess && !narrowInteger) {
+          supported = false;
+          break;
+        }
+      } else if (auto *store = llvm::dyn_cast<llvm::StoreInst>(user)) {
+        if (store->isVolatile() || store->isAtomic() ||
+            store->getPointerOperand() != global ||
+            store->getValueOperand() == global) {
+          supported = false;
+          break;
+        }
+        llvm::Type *storeType = store->getValueOperand()->getType();
+        bool fullWidthAccess =
+            storeType == valueType || canSysRegBitcast(storeType, valueType);
+        bool narrowInteger =
+            littleEndian && storeType->isIntegerTy() &&
+            storeType->getIntegerBitWidth() < fullWidth;
+        if (!fullWidthAccess && !narrowInteger) {
+          supported = false;
+          break;
+        }
+      } else if (auto *call = llvm::dyn_cast<llvm::CallBase>(user)) {
+        if (std::optional<NativeRegisterPartialReadInfo> partial =
+                parseNativeRegisterPartialRead(*call)) {
+          if (partial->Global != global ||
+              partial->FullWidth != fullWidth || partial->ReadWidth == 0 ||
+              partial->ReadWidth > fullWidth ||
+              partial->BitOffset > fullWidth - partial->ReadWidth ||
+              !call->getType()->isIntegerTy(partial->ReadWidth)) {
+            supported = false;
+            break;
+          }
+        } else if (std::optional<NativeRegisterPartialWriteInfo> partial =
+                       parseNativeRegisterPartialWrite(*call)) {
+          if (partial->Global != global ||
+              partial->FullWidth != fullWidth || partial->WriteWidth == 0 ||
+              partial->WriteWidth > fullWidth ||
+              partial->BitOffset > fullWidth - partial->WriteWidth ||
+              partial->Value == nullptr || partial->Value == global ||
+              !partial->Value->getType()->isIntegerTy(
+                  partial->WriteWidth)) {
+            supported = false;
+            break;
+          }
+        } else {
+          supported = false;
+          break;
+        }
+      } else {
+        supported = false;
+        break;
+      }
+      if (seenAccesses.insert(user).second) {
+        accesses.push_back(user);
+      }
+    }
+    if (!supported) {
+      continue;
+    }
+
+    for (llvm::Instruction *inst : accesses) {
+      if (inst->getParent() == nullptr) {
+        continue;
+      }
+      if (auto *load = llvm::dyn_cast<llvm::LoadInst>(inst)) {
+        llvm::IRBuilder<> builder(load);
+        llvm::Function *readFunction =
+            getOrInsertNativeSysRegReadIntrinsic(module, target.Name,
+                                                 valueType);
+        llvm::CallInst *readCall = builder.CreateCall(readFunction, {});
+        readCall->setDebugLoc(load->getDebugLoc());
+        llvm::Type *loadType = load->getType();
+        llvm::Value *value = nullptr;
+        if (loadType == valueType || canSysRegBitcast(valueType, loadType)) {
+          value = coerceSysRegAccessValue(builder, readCall, loadType,
+                                          "sysreg.read");
+        } else {
+          value = builder.CreateTrunc(readCall, loadType,
+                                      "sysreg.read.trunc");
+        }
+        load->replaceAllUsesWith(value);
+        load->eraseFromParent();
+        ++rewritten;
+        continue;
+      }
+      if (auto *store = llvm::dyn_cast<llvm::StoreInst>(inst)) {
+        llvm::IRBuilder<> builder(store);
+        llvm::Value *stored = store->getValueOperand();
+        llvm::Type *storeType = stored->getType();
+        llvm::Value *value = nullptr;
+        if (storeType == valueType ||
+            canSysRegBitcast(storeType, valueType)) {
+          value = coerceSysRegAccessValue(builder, stored, valueType,
+                                          "sysreg.write");
+        } else {
+          // 小端窄写：保留旧值高位，低 storeWidth 位替换成写入值。
+          llvm::Function *readFunction =
+              getOrInsertNativeSysRegReadIntrinsic(module, target.Name,
+                                                   valueType);
+          llvm::CallInst *readCall = builder.CreateCall(readFunction, {});
+          readCall->setDebugLoc(store->getDebugLoc());
+          unsigned storeWidth = storeType->getIntegerBitWidth();
+          llvm::APInt keepMask =
+              ~llvm::APInt::getLowBitsSet(fullWidth, storeWidth);
+          llvm::Value *cleared = builder.CreateAnd(
+              readCall, llvm::ConstantInt::get(valueType, keepMask),
+              "sysreg.store.clear");
+          llvm::Value *insert =
+              builder.CreateZExt(stored, valueType, "sysreg.store.zext");
+          value = builder.CreateOr(cleared, insert, "sysreg.store.merged");
+        }
+        llvm::Function *writeFunction =
+            getOrInsertNativeSysRegWriteIntrinsic(module, target.Name,
+                                                  valueType);
+        llvm::CallInst *writeCall =
+            builder.CreateCall(writeFunction, {value});
+        writeCall->setDebugLoc(store->getDebugLoc());
+        store->eraseFromParent();
+        ++rewritten;
+        continue;
+      }
+      auto *call = llvm::dyn_cast<llvm::CallBase>(inst);
+      if (call == nullptr) {
+        continue;
+      }
+      if (std::optional<NativeRegisterPartialReadInfo> partial =
+              parseNativeRegisterPartialRead(*call)) {
+        if (partial->Global != global || !valueType->isIntegerTy() ||
+            !call->getType()->isIntegerTy()) {
+          continue;
+        }
+        unsigned fullWidth = valueType->getIntegerBitWidth();
+        if (partial->ReadWidth == 0 || partial->ReadWidth > fullWidth ||
+            partial->BitOffset > fullWidth - partial->ReadWidth ||
+            !call->getType()->isIntegerTy(partial->ReadWidth)) {
+          continue;
+        }
+        llvm::IRBuilder<> builder(call);
+        llvm::Function *readFunction =
+            getOrInsertNativeSysRegReadIntrinsic(module, target.Name,
+                                                 valueType);
+        llvm::CallInst *readCall = builder.CreateCall(readFunction, {});
+        readCall->setDebugLoc(call->getDebugLoc());
+        llvm::Value *value = readCall;
+        if (partial->BitOffset != 0) {
+          value = builder.CreateLShr(
+              value, llvm::ConstantInt::get(valueType, partial->BitOffset),
+              "sysreg.partial.shift");
+        }
+        if (value->getType() != call->getType()) {
+          value = builder.CreateTrunc(value, call->getType(),
+                                      "sysreg.partial.read");
+        }
+        call->replaceAllUsesWith(value);
+        call->eraseFromParent();
+        ++rewritten;
+        continue;
+      }
+      if (std::optional<NativeRegisterPartialWriteInfo> partial =
+              parseNativeRegisterPartialWrite(*call)) {
+        if (partial->Global != global || partial->Value == nullptr ||
+            !valueType->isIntegerTy() ||
+            !partial->Value->getType()->isIntegerTy()) {
+          continue;
+        }
+        unsigned fullWidth = valueType->getIntegerBitWidth();
+        if (partial->WriteWidth == 0 || partial->WriteWidth > fullWidth ||
+            partial->BitOffset > fullWidth - partial->WriteWidth ||
+            !partial->Value->getType()->isIntegerTy(partial->WriteWidth)) {
+          continue;
+        }
+        llvm::IRBuilder<> builder(call);
+        llvm::Function *readFunction =
+            getOrInsertNativeSysRegReadIntrinsic(module, target.Name,
+                                                 valueType);
+        llvm::CallInst *readCall = builder.CreateCall(readFunction, {});
+        readCall->setDebugLoc(call->getDebugLoc());
+        llvm::APInt fieldMask =
+            llvm::APInt::getLowBitsSet(fullWidth, partial->WriteWidth)
+                .shl(partial->BitOffset)
+                .zextOrTrunc(fullWidth);
+        llvm::APInt keepMask = ~fieldMask;
+        llvm::Value *cleared = builder.CreateAnd(
+            readCall, llvm::ConstantInt::get(valueType, keepMask),
+            "sysreg.partial.clear");
+        llvm::Value *insert = partial->Value;
+        if (insert->getType() != valueType) {
+          insert = builder.CreateZExt(insert, valueType,
+                                      "sysreg.partial.zext");
+        }
+        if (partial->BitOffset != 0) {
+          insert = builder.CreateShl(
+              insert, llvm::ConstantInt::get(valueType, partial->BitOffset),
+              "sysreg.partial.insert");
+        }
+        insert = builder.CreateAnd(
+            insert, llvm::ConstantInt::get(valueType, fieldMask),
+            "sysreg.partial.mask");
+        llvm::Value *merged =
+            builder.CreateOr(cleared, insert, "sysreg.partial.merged");
+        llvm::Function *writeFunction =
+            getOrInsertNativeSysRegWriteIntrinsic(module, target.Name,
+                                                  valueType);
+        llvm::CallInst *writeCall =
+            builder.CreateCall(writeFunction, {merged});
+        writeCall->setDebugLoc(call->getDebugLoc());
+        call->eraseFromParent();
+        ++rewritten;
+        continue;
+      }
+    }
+
+    if (!global->use_empty()) {
+      continue;
+    }
+    units.erase(global);
+    global->eraseFromParent();
+  }
+  return rewritten;
+}
+
 } // namespace
 
 NativeLocalRegisterSSASummary
@@ -1463,6 +1759,9 @@ runNativeLocalRegisterSSA(llvm::Module &module,
     (void)canonicalizeRegisterPointerPhiLoads(module, units);
     (void)canonicalizeX87WindowAccesses(module, units);
   }
+  // 硬件浮点控制/状态寄存器是无条件前置规整：无论是否跑其它前置步骤，
+  // 任何进入本阶段的模块都把 fpcr/fpsr/MXCSR 全局访问改写为环境 intrinsic。
+  (void)canonicalizeFloatingPointControlRegisters(module, units);
   printLocalTiming("canonicalize", localSecondsSince(tPhase));
   tPhase = std::chrono::steady_clock::now();
   AbiFacts abi = collectAbiFacts(module, units);

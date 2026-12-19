@@ -6,10 +6,15 @@
 #include "notdec-bin2llvm/intrinsics/NativeRegisterBoundary.h"
 #include "notdec-bin2llvm/intrinsics/NativeRegisterPartialRead.h"
 #include "notdec-bin2llvm/intrinsics/NativeRegisterPartialWrite.h"
+#include "notdec-bin2llvm/intrinsics/NativeSysRegIntrinsic.h"
 #include "notdec-bin2llvm/passes/register/NativeRegisterDemandAnalysis.h"
 #include "notdec-bin2llvm/passes/register/NativeRegisterInterfaceRewrite.h"
 
+#include "llvm/Analysis/CGSCCPassManager.h"
+#include "llvm/Analysis/LoopAnalysisManager.h"
 #include "llvm/IR/Instructions.h"
+#include "llvm/Passes/PassBuilder.h"
+#include "llvm/Transforms/Scalar/EarlyCSE.h"
 
 namespace {
 
@@ -10696,6 +10701,318 @@ bool testAArch64CallerSavedPartialReadToOutgoingStackArgBecomesParam() {
                   "arg test");
 }
 
+bool runFpcrReadInterfaceCase(bool sound) {
+  llvm::LLVMContext context;
+  llvm::Module module(sound ? "interface-fpcr-read-sound"
+                            : "interface-fpcr-read",
+                      context);
+  module.setDataLayout("e-p:64:64");
+  attachAArch64TestAbi(module);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::GlobalVariable *fpcr = createRegisterGlobal(module, "fpcr");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "fpcr_read_interface_sink");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *reader = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "read_fpcr", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", reader);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Value *full = loadRegister(builder, fpcr, "fpcr", "fpcr.full");
+  llvm::Value *bit0 = builder.CreateAnd(
+      full, llvm::ConstantInt::get(i64Type, 1), "fpcr.bit0");
+  llvm::Value *shifted = builder.CreateLShr(
+      full, llvm::ConstantInt::get(i64Type, 22), "fpcr.lshr22");
+  llvm::Value *bits22 = builder.CreateAnd(
+      shifted, llvm::ConstantInt::get(i64Type, 3), "fpcr.bits22");
+  llvm::Value *selected = builder.CreateOr(bit0, bits22, "fpcr.selected");
+  builder.CreateStore(selected, sink);
+  builder.CreateRetVoid();
+
+  (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteOptions options;
+  options.Sound = sound;
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module, options);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  bool ok = expect(summary.RemainingBoundaryNodes == 0,
+                   "fpcr read left boundary nodes");
+  ok &= expect(module.getGlobalVariable("fpcr") == nullptr,
+               "fpcr register global survived interface rewrite");
+  reader = module.getFunction("read_fpcr");
+  ok &= expect(reader != nullptr, "read_fpcr function is missing");
+  if (reader != nullptr) {
+    ok &= expect(reader->arg_size() == 0,
+                 "fpcr read incorrectly created a function parameter");
+    ok &= expect(reader->getReturnType()->isVoidTy(),
+                 "fpcr read incorrectly created a return slot");
+    ok &= expect(!hasRegisterLoad(*reader, "fpcr") &&
+                     !hasPartialReadCall(*reader),
+                 "fpcr register read remained after interface rewrite");
+    ok &= expect(hasCallTo(*reader, "notdec.sysreg.read.fpcr"),
+                 "sysreg read.fpcr call disappeared");
+  }
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after fpcr read interface test");
+}
+
+bool runFpcrWriteInterfaceCase(bool sound) {
+  llvm::LLVMContext context;
+  llvm::Module module(sound ? "interface-fpcr-write-sound"
+                            : "interface-fpcr-write",
+                      context);
+  module.setDataLayout("e-p:64:64");
+  attachAArch64TestAbi(module);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::GlobalVariable *x0 = createRegisterGlobal(module, "x0");
+  llvm::GlobalVariable *fpcr = createRegisterGlobal(module, "fpcr");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *writer = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "write_fpcr", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", writer);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Value *incoming = loadRegister(builder, x0, "x0", "x0.in");
+  storeRegister(builder, fpcr, incoming, "fpcr");
+  builder.CreateRetVoid();
+
+  (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteOptions options;
+  options.Sound = sound;
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module, options);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  bool ok = expect(summary.RemainingBoundaryNodes == 0,
+                   "fpcr write left boundary nodes");
+  ok &= expect(module.getGlobalVariable("fpcr") == nullptr,
+               "fpcr register global survived interface rewrite");
+  writer = module.getFunction("write_fpcr");
+  ok &= expect(writer != nullptr, "write_fpcr function is missing");
+  if (writer != nullptr) {
+    ok &= expect(writer->arg_size() == 1 &&
+                     writer->getArg(0)->getType()->isIntegerTy(64),
+                 "x0 written to fpcr did not become an i64 parameter");
+    ok &= expect(!hasRegisterLoad(*writer, "x0"),
+                 "x0 register read remained after interface rewrite");
+    llvm::CallBase *writeCall =
+        findCallTo(*writer, "notdec.sysreg.write.fpcr");
+    ok &= expect(writeCall != nullptr && writeCall->arg_size() == 1,
+                 "notdec.sysreg.write.fpcr call was dropped");
+    if (writeCall != nullptr && writer->arg_size() == 1) {
+      ok &= expect(writeCall->getArgOperand(0) == writer->getArg(0),
+                   "sysreg write.fpcr does not pass the x0 parameter");
+    }
+  }
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after fpcr write interface test");
+}
+
+bool runEarlyCSEPassOnFunction(llvm::Function &function) {
+  llvm::LoopAnalysisManager loopAnalysis;
+  llvm::FunctionAnalysisManager functionAnalysis;
+  llvm::CGSCCAnalysisManager cgsccAnalysis;
+  llvm::ModuleAnalysisManager moduleAnalysis;
+  llvm::PassBuilder builder;
+  builder.registerModuleAnalyses(moduleAnalysis);
+  builder.registerCGSCCAnalyses(cgsccAnalysis);
+  builder.registerFunctionAnalyses(functionAnalysis);
+  builder.registerLoopAnalyses(loopAnalysis);
+  builder.crossRegisterProxies(loopAnalysis, functionAnalysis, cgsccAnalysis,
+                               moduleAnalysis);
+  llvm::FunctionPassManager passes;
+  passes.addPass(llvm::EarlyCSEPass());
+  passes.run(function, functionAnalysis);
+  return true;
+}
+
+unsigned countCallsToName(llvm::Function &function, llvm::StringRef name) {
+  unsigned count = 0;
+  for (llvm::Instruction &inst : llvm::instructions(function)) {
+    auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+    if (call != nullptr && call->getCalledFunction() != nullptr &&
+        call->getCalledFunction()->getName() == name) {
+      ++count;
+    }
+  }
+  return count;
+}
+
+bool testFpcrReadAcrossFesetroundNotCSE() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-fpcr-fesetround", context);
+  module.setDataLayout("e-p:64:64");
+  attachAArch64TestAbi(module);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::GlobalVariable *fpcr = createRegisterGlobal(module, "fpcr");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "fpcr_fesetround_sink");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *fesetround = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "fesetround", module);
+  llvm::Function *reader = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "read_fpcr_around_fesetround", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", reader);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Value *first = loadRegister(builder, fpcr, "fpcr", "fpcr.first");
+  builder.CreateCall(fesetround);
+  llvm::Value *second = loadRegister(builder, fpcr, "fpcr", "fpcr.second");
+  llvm::Value *combined = builder.CreateXor(first, second, "fpcr.xor");
+  builder.CreateStore(combined, sink);
+  builder.CreateRetVoid();
+
+  (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  bool ok = expect(summary.RemainingBoundaryNodes == 0,
+                   "fpcr fesetround test left boundary nodes");
+  ok &= expect(module.getGlobalVariable("fpcr") == nullptr,
+               "fpcr register global survived interface rewrite");
+  reader = module.getFunction("read_fpcr_around_fesetround");
+  ok &= expect(reader != nullptr,
+               "read_fpcr_around_fesetround function is missing");
+  if (reader != nullptr) {
+    runEarlyCSEPassOnFunction(*reader);
+    unsigned readCalls = 0;
+    for (llvm::Instruction &inst : llvm::instructions(*reader)) {
+      auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+      if (call != nullptr && call->getCalledFunction() != nullptr &&
+          call->getCalledFunction()->getName() ==
+              "notdec.sysreg.read.fpcr") {
+        ++readCalls;
+      }
+    }
+    ok &= expect(readCalls == 2,
+                 "fpcr reads around fesetround were CSE-merged or dropped");
+    ok &= expect(findCallTo(*reader, "fesetround") != nullptr,
+                 "fesetround call disappeared");
+  }
+  return ok &&
+         verifyOk(module,
+                  "module failed verifier after fpcr fesetround test");
+}
+
+bool testFpcrReadAcrossWriteNotCSE() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-fpcr-write-read", context);
+  module.setDataLayout("e-p:64:64");
+  attachAArch64TestAbi(module);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::GlobalVariable *fpcr = createRegisterGlobal(module, "fpcr");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "fpcr_write_read_sink");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *reader = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "read_fpcr_around_write", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", reader);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Value *first = loadRegister(builder, fpcr, "fpcr", "fpcr.first");
+  storeRegister(builder, fpcr, llvm::ConstantInt::get(i64Type, 0x400000),
+                "fpcr");
+  llvm::Value *second = loadRegister(builder, fpcr, "fpcr", "fpcr.second");
+  llvm::Value *combined = builder.CreateXor(first, second, "fpcr.xor");
+  builder.CreateStore(combined, sink);
+  builder.CreateRetVoid();
+
+  (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  (void)notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  reader = module.getFunction("read_fpcr_around_write");
+  bool ok = expect(reader != nullptr,
+                   "read_fpcr_around_write function is missing");
+  ok &= expect(module.getGlobalVariable("fpcr") == nullptr,
+               "fpcr register global survived interface rewrite");
+  if (reader != nullptr) {
+    ok &= expect(countCallsToName(*reader, "notdec.sysreg.read.fpcr") == 2,
+                 "fpcr reads around write were not both materialized");
+    runEarlyCSEPassOnFunction(*reader);
+    ok &= expect(countCallsToName(*reader, "notdec.sysreg.read.fpcr") == 2,
+                 "fpcr reads across sysreg write were CSE-merged");
+    ok &= expect(
+        findCallTo(*reader, "notdec.sysreg.write.fpcr") != nullptr,
+        "sysreg write.fpcr call disappeared");
+  }
+  return ok &&
+         verifyOk(module,
+                  "module failed verifier after fpcr write-read test");
+}
+
+bool testFpcrFinalCleanupDeadReadLiveWrite() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-fpcr-final-cleanup", context);
+  module.setDataLayout("e-p:64:64");
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::Function *read = notdec::bin2llvm::getOrInsertNativeSysRegReadIntrinsic(
+      module, "fpcr", i64Type);
+  llvm::Function *write =
+      notdec::bin2llvm::getOrInsertNativeSysRegWriteIntrinsic(
+          module, "fpcr", i64Type);
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *user = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "fpcr_cleanup_user",
+      module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", user);
+  llvm::IRBuilder<> builder(entry);
+  builder.CreateCall(read);
+  builder.CreateCall(write,
+                     {llvm::ConstantInt::get(i64Type, 0x400000)});
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::runNativeRegisterFinalCleanup(module);
+
+  bool ok = expect(
+      findCallTo(*user, "notdec.sysreg.read.fpcr") == nullptr,
+      "dead notdec.sysreg.read.fpcr call survived final cleanup");
+  ok &= expect(module.getFunction("notdec.sysreg.read.fpcr") == nullptr,
+               "unused notdec.sysreg.read.fpcr declaration survived cleanup");
+  ok &= expect(findCallTo(*user, "notdec.sysreg.write.fpcr") != nullptr,
+               "notdec.sysreg.write.fpcr call was removed by cleanup");
+  ok &= expect(module.getFunction("notdec.sysreg.write.fpcr") != nullptr,
+               "used notdec.sysreg.write.fpcr declaration was removed");
+  return ok &&
+         verifyOk(module,
+                  "module failed verifier after fpcr final cleanup test");
+}
+
+bool testFloatingPointControlRegistersEndToEnd() {
+  bool ok = true;
+  ok &= runFpcrReadInterfaceCase(/*sound=*/false);
+  ok &= runFpcrReadInterfaceCase(/*sound=*/true);
+  ok &= runFpcrWriteInterfaceCase(/*sound=*/false);
+  ok &= runFpcrWriteInterfaceCase(/*sound=*/true);
+  ok &= testFpcrReadAcrossFesetroundNotCSE();
+  ok &= testFpcrReadAcrossWriteNotCSE();
+  ok &= testFpcrFinalCleanupDeadReadLiveWrite();
+  return ok;
+}
+
 } // namespace
 
 int main() {
@@ -10797,5 +11114,6 @@ int main() {
   ok &= testAArch64ClosedCycleKeptWithUnknownEscape();
   ok &= testAArch64CallerSavedPartialReadToOutgoingStackArgBecomesParam();
   ok &= testI32ExternalReturnDoesNotEmitHigh32ClobberRead();
+  ok &= testFloatingPointControlRegistersEndToEnd();
   return ok ? 0 : 1;
 }

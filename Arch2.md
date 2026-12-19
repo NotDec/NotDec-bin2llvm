@@ -154,6 +154,7 @@ x86 指令大量只读写寄存器的一部分（写 `EAX` 清零 `RAX` 高 32 �
 - **特殊寄存器处理**：
   - **DF 标志**：ABI 规定函数入口与调用返回后 `DF` 恒为 0。值侧在边界直接定为常量 0，活跃性侧跳过 `DF` 不记录活跃位（`isAbiBoundaryZeroRegister`），避免 `repz cmpsb`/`movs*` 等循环在调用图上扩散无意义的活跃性链。
   - **x87（`ST0`/`ST1` 窗口）**：p-code 提升层将 `ST0`/`ST1` 建模为 80 位寄存器全局并直接展开窗口内运算，深层栈 `ST2`..`ST7` 留在库内（仅保留 push/pop/peek/poke 四个衔接 intrinsic）。由此 `ST0`（SysV `long double` 返回）直接复用与 `RAX`/`XMM0` 相同的静态分析、活跃性传播与签名路径。
+  - **硬件浮点控制/状态寄存器（AArch64 `fpcr`/`fpsr`、x86/x86_64 `MXCSR`）**：它们属于线程级浮点环境状态，不是函数参数/返回值，也不进入跨函数寄存器活跃性与接口通道。前端仍以 `i64`（`fpcr`/`fpsr`）或 `i32`（`MXCSR`）寄存器全局表示，`NativeLocalRegisterSSA` 前置规整把所有可分析的读写改写为 `notdec.sysreg.read.<reg>()` 与 `notdec.sysreg.write.<reg>(iN)` intrinsic（`<reg>` 小写）；读带 `memory(inaccessiblemem: read)`、写带 `memory(inaccessiblemem: write)`，均配 `nounwind`/`willreturn`，因此死读可随使用点消除，而写不会被 DCE 误删，读与写及 `fesetround()` 等外部调用之间保持顺序、不会跨调用 CSE。整寄存器读写不做位域特判，原有 `partial_read`/`partial_write` 与位切片自然展开为普通 `lshr`/`trunc`/`and`/`or`/`shl` 值运算（如 `fpcr` bit 11 的 `UFE`、bits `[23:22]` 的 `RMode`）。
 
 
 ## 7. 第 6 代：局部 range SSA 与延后接口重建（当前默认三阶段架构）
@@ -169,7 +170,7 @@ NativeLocalRegisterSSA          (stage: local-register-ssa)
 ### 7.1 三阶段职责
 
 1. **`NativeLocalRegisterSSA`（函数内局部 range SSA + 符号边界）**
-   - 前置规整：截断已知 `noreturn` 调用、栈 canary 清理、寄存器指针 PHI 与 x87 窗口规整、变参序言恢复（含立即重类型化变参函数）、以及 spill/reload 前向（`forwardNativeSpillReloads` 仅删除确实发生过跨块前向替换且无剩余 reader 的保存 `store`，绝不碰调用点传出栈实参槽）。
+   - 前置规整：截断已知 `noreturn` 调用、栈 canary 清理、寄存器指针 PHI 与 x87 窗口规整、变参序言恢复（含立即重类型化变参函数）、以及 spill/reload 前向（`forwardNativeSpillReloads` 仅删除确实发生过跨块前向替换且无剩余 reader 的保存 `store`，绝不碰调用点传出栈实参槽）；`collectRegisterUnits` 之后、`collectAbiFacts` 之前**无条件**运行 `canonicalizeFloatingPointControlRegisters`，把 `fpcr`/`fpsr`/`MXCSR` 全局上的 `load`/`store`/`notdec.partial_read`/`notdec.partial_write` 改写为 `notdec.sysreg.read/write.*`（不依赖 `RunPreNormalization`），并将对应全局从 `units` 移除、无剩余使用者时删除全局，从源头截断下游寄存器分析。
    - 跑**一遍**自底向上 `NativeRegisterSummary` 取得结构效应事实（`!notdec.register.summary`），同步复用 `inferExternalCallShapes` 与 `inferIndirectCallInputs` 完成外部固定前缀和逐点间接调用输入推断（经临时 metadata `!notdec.external_inputs` / `!notdec.indirect_inputs` 交接给接口重建，空列表显式表示 0 参）。
    - 逐函数构建按位区间的局部 range SSA：寄存器全局变量读写化为 SSA 值与 PHI；`ESP`/`RSP` 等 `IgnoredRegisters` 保持普通整宽 `load @ESP/@RSP` 并切片（不发 `notdec.reg.entry`），保留可分析的栈指针坐标。
    - 跨函数边界统一用四类符号节点表达（此时不改任何函数签名）：
@@ -186,6 +187,7 @@ NativeLocalRegisterSSA          (stage: local-register-ssa)
 2. **`NativeRegisterDemandAnalysis`（纯只读的被观察位与活跃性分析）**
    - 直接读取 `!notdec.register.summary` 效应事实，不修改 IR、不重算 summary。
    - 在已由 LLVM 化简过的局部 SSA 值图上做一次单调反向 worklist，产出每个函数 × 寄存器的 `EntryDemanded`、`EntryObserved`、`LiveOut`、`ReturnEntry`、`BoundaryRead`、`ExternalReturn`，以及逐调用点的被观察位事实与接口 shape。
+   - **不可分析调用的副作用实参观察**：`llvm.memcpy`/`memset`/`memmove` 家族执行本身可观察；同理 `notdec.sysreg.write.*` 写入线程级浮点控制/状态寄存器，其非 metadata 值实参在 `initializeObservations` 中以 `enqueueAtUser(*call, arg, fullMaskFor(arg))` 注入初始观察值，确保把入口寄存器（如 `x0`/`RDI`）写入 `fpcr`/`fpsr`/`MXCSR` 的函数（如 `fesetround` 场景）入口形参不会丢失。
    - **未逃逸帧槽使用闭包与完整逃逸追踪**：从函数内所有 `notdec_stack.native` `AllocaInst` 出发做 worklist 追踪，穿透 `bitcast` / `addrspacecast` / GEP（指针操作数）/ `ptrtoint` / `inttoptr` / `zext` / `trunc` / 与常量做 `add`/`sub`/`or`，只接受 `load`/`store` 的指针操作数和 `notdec.register.native_frame.keep` 为终端；凡经 `ptrtoint(frame) + off -> call_in(@REG)`、普通 call、store value、ret、phi、select 等逃逸，整函数退回普通观察点。仅对确认未逃逸的帧槽，其 `store` 才通过“被观察的重叠 `load`”或“调用点传出栈实参槽”反向进入使用闭包。
 
 3. **`NativeRegisterInterfaceRewrite`（延后接口重建与物化）**

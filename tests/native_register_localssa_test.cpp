@@ -3,6 +3,8 @@
 #include "notdec-bin2llvm/intrinsics/NativeRegisterBoundary.h"
 #include "notdec-bin2llvm/passes/register/NativeLocalRegisterSSA.h"
 
+#include "llvm/Support/ModRef.h"
+
 #include <map>
 #include <string>
 
@@ -2451,6 +2453,520 @@ bool testLocalCommonExtractSourceNegativeCases() {
                    "module failed verifier after common extract negatives");
 }
 
+bool checkSysRegIntrinsicAttributes(llvm::Module &module,
+                                    llvm::StringRef readName,
+                                    llvm::StringRef writeName,
+                                    llvm::Type *valueType) {
+  llvm::Function *readFunction = module.getFunction(readName);
+  llvm::Function *writeFunction = module.getFunction(writeName);
+  bool ok = expect(readFunction != nullptr && writeFunction != nullptr,
+                   "sysreg intrinsic declarations are missing");
+  if (readFunction != nullptr) {
+    ok &= expect(readFunction->getReturnType() == valueType &&
+                     readFunction->arg_empty(),
+                 "sysreg read intrinsic signature mismatch");
+    ok &= expect(readFunction->getMemoryEffects() ==
+                     llvm::MemoryEffects::inaccessibleMemOnly(
+                         llvm::ModRefInfo::Ref),
+                 "sysreg read intrinsic is not inaccessiblemem: read");
+    ok &= expect(readFunction->hasFnAttribute(llvm::Attribute::NoUnwind) &&
+                     readFunction->hasFnAttribute(llvm::Attribute::WillReturn),
+                 "sysreg read intrinsic lost nounwind/willreturn");
+  }
+  if (writeFunction != nullptr) {
+    ok &= expect(writeFunction->getReturnType()->isVoidTy() &&
+                     writeFunction->arg_size() == 1 &&
+                     writeFunction->getArg(0)->getType() == valueType,
+                 "sysreg write intrinsic signature mismatch");
+    ok &= expect(writeFunction->getMemoryEffects() ==
+                     llvm::MemoryEffects::inaccessibleMemOnly(
+                         llvm::ModRefInfo::Mod),
+                 "sysreg write intrinsic is not inaccessiblemem: write");
+    ok &= expect(writeFunction->hasFnAttribute(llvm::Attribute::NoUnwind) &&
+                     writeFunction->hasFnAttribute(llvm::Attribute::WillReturn),
+                 "sysreg write intrinsic lost nounwind/willreturn");
+  }
+  return ok;
+}
+
+bool testLocalFpcrSysRegCanonicalization() {
+  llvm::LLVMContext context;
+  llvm::Module module("local-ssa-fpcr-sysreg", context);
+  attachTestAbi(module);
+  auto *i1Type = llvm::Type::getInt1Ty(context);
+  auto *i2Type = llvm::IntegerType::get(context, 2);
+  auto *i8Type = llvm::Type::getInt8Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::GlobalVariable *fpcr = createRegisterGlobal(module, "fpcr");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "fpcr_sysreg_sink");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *user = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "fpcr_sysreg_user", module);
+  llvm::BasicBlock *entry = llvm::BasicBlock::Create(context, "entry", user);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Value *fullRead = loadRegister(builder, fpcr, "fpcr", "fpcr.full");
+  llvm::Function *partialRead1 =
+      notdec::bin2llvm::getOrInsertNativeRegisterPartialRead(
+          module, fpcr->getType(), i1Type, 64, 1);
+  llvm::Value *bit11 = builder.CreateCall(
+      partialRead1, {fpcr, llvm::ConstantInt::get(i64Type, 11)},
+      "fpcr.bit11");
+  llvm::Function *partialRead2 =
+      notdec::bin2llvm::getOrInsertNativeRegisterPartialRead(
+          module, fpcr->getType(), i2Type, 64, 2);
+  llvm::Value *mode = builder.CreateCall(
+      partialRead2, {fpcr, llvm::ConstantInt::get(i64Type, 22)},
+      "fpcr.rmode");
+  storeRegister(builder, fpcr, llvm::ConstantInt::get(i64Type, 0x400000),
+                "fpcr");
+  llvm::Function *partialWrite =
+      notdec::bin2llvm::getOrInsertNativeRegisterPartialWrite(
+          module, fpcr->getType(), i8Type, 64, 8);
+  builder.CreateCall(partialWrite,
+                     {fpcr, llvm::ConstantInt::get(i8Type, 0x5a),
+                      llvm::ConstantInt::get(i64Type, 8)});
+  llvm::Value *combined = builder.CreateXor(
+      fullRead, builder.CreateZExt(bit11, i64Type, "bit11.wide"),
+      "fpcr.read.xor1");
+  combined = builder.CreateXor(
+      combined, builder.CreateZExt(mode, i64Type, "rmode.wide"),
+      "fpcr.read.xor2");
+  builder.CreateStore(combined, sink);
+  builder.CreateRetVoid();
+
+  (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+
+  bool ok = expect(module.getGlobalVariable("fpcr") == nullptr,
+                   "fpcr register global was not erased");
+  ok &= checkSysRegIntrinsicAttributes(
+      module, "notdec.sysreg.read.fpcr", "notdec.sysreg.write.fpcr", i64Type);
+  llvm::Function *readFunction =
+      module.getFunction("notdec.sysreg.read.fpcr");
+  llvm::Function *writeFunction =
+      module.getFunction("notdec.sysreg.write.fpcr");
+  llvm::Function *rewritten = module.getFunction("fpcr_sysreg_user");
+  ok &= expect(rewritten != nullptr, "fpcr_sysreg_user function is missing");
+  if (rewritten != nullptr) {
+    unsigned readCalls = 0;
+    unsigned writeCalls = 0;
+    bool residualPartial = false;
+    for (llvm::Instruction &inst : llvm::instructions(*rewritten)) {
+      auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+      if (call == nullptr || call->getCalledFunction() == nullptr) {
+        continue;
+      }
+      if (call->getCalledFunction() == readFunction) {
+        ++readCalls;
+      } else if (call->getCalledFunction() == writeFunction) {
+        ++writeCalls;
+      } else if (call->getCalledFunction()->getName().starts_with(
+                     "notdec.partial_")) {
+        residualPartial = true;
+      }
+    }
+    // 整读 1 + bit 11/22 partial_read 2 + partial_write 读旧值 1。
+    ok &= expect(readCalls == 4,
+                 "fpcr reads were not canonicalized into sysreg read calls");
+    // 整写 1 + partial_write 1。
+    ok &= expect(writeCalls == 2,
+                 "fpcr writes were not canonicalized into sysreg write calls");
+    ok &= expect(!residualPartial,
+                 "fpcr kept a partial_read/partial_write intrinsic call");
+  }
+  return ok &&
+         verifyOk(module, "module failed verifier after fpcr sysreg test");
+}
+
+bool testLocalFpsrAndMxcsrSysRegCanonicalization() {
+  bool ok = true;
+  {
+    llvm::LLVMContext context;
+    llvm::Module module("local-ssa-fpsr-sysreg", context);
+    attachTestAbi(module);
+    auto *i64Type = llvm::Type::getInt64Ty(context);
+    llvm::GlobalVariable *fpsr = createRegisterGlobal(module, "fpsr");
+    auto *sink = new llvm::GlobalVariable(
+        module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+        "fpsr_sysreg_sink");
+    auto *voidType =
+        llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+    llvm::Function *user = llvm::Function::Create(
+        voidType, llvm::GlobalValue::InternalLinkage, "fpsr_sysreg_user",
+        module);
+    llvm::BasicBlock *entry =
+        llvm::BasicBlock::Create(context, "entry", user);
+    llvm::IRBuilder<> builder(entry);
+    llvm::Value *value = loadRegister(builder, fpsr, "fpsr", "fpsr.entry");
+    builder.CreateStore(value, sink);
+    storeRegister(builder, fpsr, llvm::ConstantInt::get(i64Type, 0x81),
+                  "fpsr");
+    builder.CreateRetVoid();
+
+    (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+    ok &= expect(module.getGlobalVariable("fpsr") == nullptr,
+                 "fpsr register global was not erased");
+    ok &= checkSysRegIntrinsicAttributes(
+        module, "notdec.sysreg.read.fpsr", "notdec.sysreg.write.fpsr",
+        i64Type);
+    ok &= expect(findCallToName(*user, "notdec.sysreg.read.fpsr") != nullptr,
+                 "fpsr read was not rewritten to notdec.sysreg.read.fpsr");
+    ok &= expect(findCallToName(*user, "notdec.sysreg.write.fpsr") != nullptr,
+                 "fpsr write was not rewritten to notdec.sysreg.write.fpsr");
+    ok &= verifyOk(module,
+                   "module failed verifier after fpsr sysreg test");
+  }
+  {
+    llvm::LLVMContext context;
+    llvm::Module module("local-ssa-mxcsr-sysreg", context);
+    attachTestAbi(module);
+    auto *i32Type = llvm::Type::getInt32Ty(context);
+    llvm::GlobalVariable *mxcsr =
+        createRegisterGlobal(module, "MXCSR", i32Type, 0, 4);
+    auto *sink = new llvm::GlobalVariable(
+        module, i32Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+        "mxcsr_sysreg_sink");
+    auto *voidType =
+        llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+    llvm::Function *user = llvm::Function::Create(
+        voidType, llvm::GlobalValue::InternalLinkage, "mxcsr_sysreg_user",
+        module);
+    llvm::BasicBlock *entry =
+        llvm::BasicBlock::Create(context, "entry", user);
+    llvm::IRBuilder<> builder(entry);
+    llvm::Value *value = loadRegister(builder, mxcsr, "MXCSR", "mxcsr.entry");
+    builder.CreateStore(value, sink);
+    storeRegister(builder, mxcsr, llvm::ConstantInt::get(i32Type, 0x1f80),
+                  "MXCSR", 4);
+    builder.CreateRetVoid();
+
+    (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+    ok &= expect(module.getGlobalVariable("MXCSR") == nullptr,
+                 "MXCSR register global was not erased");
+    ok &= checkSysRegIntrinsicAttributes(
+        module, "notdec.sysreg.read.mxcsr", "notdec.sysreg.write.mxcsr",
+        i32Type);
+    ok &= expect(findCallToName(*user, "notdec.sysreg.read.mxcsr") != nullptr,
+                 "MXCSR read was not rewritten to notdec.sysreg.read.mxcsr");
+    ok &= expect(findCallToName(*user, "notdec.sysreg.write.mxcsr") != nullptr,
+                 "MXCSR write was not rewritten to notdec.sysreg.write.mxcsr");
+    ok &= verifyOk(module,
+                   "module failed verifier after MXCSR sysreg test");
+  }
+  return ok;
+}
+
+bool testLocalFpcrPartialBitOps() {
+  llvm::LLVMContext context;
+  llvm::Module module("local-ssa-fpcr-partial-bitops", context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAbi(module);
+  auto *i1Type = llvm::Type::getInt1Ty(context);
+  auto *i2Type = llvm::IntegerType::get(context, 2);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::GlobalVariable *fpcr = createRegisterGlobal(module, "fpcr");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "fpcr_partial_bits_sink");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  auto *userType = llvm::FunctionType::get(voidType->getReturnType(),
+                                           {i64Type}, false);
+  llvm::Function *user = llvm::Function::Create(
+      userType, llvm::GlobalValue::InternalLinkage, "fpcr_partial_bits_user",
+      module);
+  llvm::BasicBlock *entry = llvm::BasicBlock::Create(context, "entry", user);
+  llvm::IRBuilder<> builder(entry);
+
+  llvm::Function *partialRead2 =
+      notdec::bin2llvm::getOrInsertNativeRegisterPartialRead(
+          module, fpcr->getType(), i2Type, 64, 2);
+  llvm::Value *mode = builder.CreateCall(
+      partialRead2, {fpcr, llvm::ConstantInt::get(i64Type, 22)},
+      "fpcr.rmode");
+  builder.CreateStore(builder.CreateZExt(mode, i64Type, "fpcr.mode.wide"),
+                      sink);
+
+  llvm::Function *partialWrite1 =
+      notdec::bin2llvm::getOrInsertNativeRegisterPartialWrite(
+          module, fpcr->getType(), i1Type, 64, 1);
+  llvm::Value *bit =
+      builder.CreateTrunc(user->getArg(0), i1Type, "fpcr.in.bit");
+  builder.CreateCall(
+      partialWrite1,
+      {fpcr, bit, llvm::ConstantInt::get(i64Type, 11)});
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeLocalRegisterSSAOptions options;
+  options.RunStandardSimplification = false;
+  (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module, options);
+
+  user = module.getFunction("fpcr_partial_bits_user");
+  llvm::Function *readFunction =
+      module.getFunction("notdec.sysreg.read.fpcr");
+  llvm::Function *writeFunction =
+      module.getFunction("notdec.sysreg.write.fpcr");
+  bool ok = expect(module.getGlobalVariable("fpcr") == nullptr,
+                   "fpcr register global was not erased");
+  ok &= checkSysRegIntrinsicAttributes(
+      module, "notdec.sysreg.read.fpcr", "notdec.sysreg.write.fpcr", i64Type);
+  ok &= expect(user != nullptr && readFunction != nullptr &&
+                   writeFunction != nullptr,
+               "fpcr partial bit-ops functions are missing");
+  if (user == nullptr || readFunction == nullptr ||
+      writeFunction == nullptr) {
+    return false;
+  }
+
+  auto isReadCall = [&](llvm::Value *value) {
+    auto *call = llvm::dyn_cast<llvm::CallInst>(value);
+    return call != nullptr && call->getCalledFunction() == readFunction;
+  };
+  auto isConstant = [](llvm::Value *value, uint64_t expected) {
+    auto *constant = llvm::dyn_cast<llvm::ConstantInt>(value);
+    return constant != nullptr && constant->getBitWidth() == 64 &&
+           constant->getZExtValue() == expected;
+  };
+
+  bool sawShift22 = false;
+  bool sawTruncI2 = false;
+  bool sawClearMask = false;
+  llvm::Value *clearedValue = nullptr;
+  bool sawShl11 = false;
+  llvm::Value *shiftedValue = nullptr;
+  bool sawMergedOr = false;
+  llvm::Value *mergedValue = nullptr;
+  for (llvm::Instruction &inst : llvm::instructions(*user)) {
+    auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(&inst);
+    if (binary != nullptr && binary->getOpcode() == llvm::Instruction::LShr &&
+        isConstant(binary->getOperand(1), 22) &&
+        isReadCall(binary->getOperand(0))) {
+      sawShift22 = true;
+      for (llvm::User *use : binary->users()) {
+        auto *trunc = llvm::dyn_cast<llvm::TruncInst>(use);
+        if (trunc != nullptr && trunc->getType() == i2Type) {
+          sawTruncI2 = true;
+        }
+      }
+    }
+    if (binary != nullptr && binary->getOpcode() == llvm::Instruction::And &&
+        isConstant(binary->getOperand(1), 0xFFFFFFFFFFFFF7FFULL) &&
+        isReadCall(binary->getOperand(0))) {
+      sawClearMask = true;
+      clearedValue = binary;
+    }
+    if (binary != nullptr && binary->getOpcode() == llvm::Instruction::Shl &&
+        isConstant(binary->getOperand(1), 11)) {
+      sawShl11 = true;
+      shiftedValue = binary;
+    }
+  }
+  for (llvm::Instruction &inst : llvm::instructions(*user)) {
+    auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(&inst);
+    if (binary == nullptr || binary->getOpcode() != llvm::Instruction::Or ||
+        clearedValue == nullptr || shiftedValue == nullptr) {
+      continue;
+    }
+    bool hasCleared = binary->getOperand(0) == clearedValue ||
+                      binary->getOperand(1) == clearedValue;
+    llvm::Value *other =
+        binary->getOperand(0) == clearedValue ? binary->getOperand(1)
+                                              : binary->getOperand(0);
+    if (!hasCleared) {
+      continue;
+    }
+    bool hasShifted = other == shiftedValue;
+    if (auto *maskAnd = llvm::dyn_cast<llvm::BinaryOperator>(other)) {
+      if (maskAnd->getOpcode() == llvm::Instruction::And &&
+          (isConstant(maskAnd->getOperand(1), 0x800ULL) ||
+           isConstant(maskAnd->getOperand(0), 0x800ULL))) {
+        llvm::Value *masked =
+            isConstant(maskAnd->getOperand(1), 0x800ULL)
+                ? maskAnd->getOperand(0)
+                : maskAnd->getOperand(1);
+        hasShifted = masked == shiftedValue;
+      }
+    }
+    if (hasShifted) {
+      sawMergedOr = true;
+      mergedValue = binary;
+    }
+  }
+  ok &= expect(sawShift22 && sawTruncI2,
+               "partial_read offset 22 width 2 did not lower to lshr 22 + "
+               "trunc i2");
+  ok &= expect(sawClearMask,
+               "partial_write offset 11 width 1 did not clear ~fieldMask");
+  ok &= expect(sawShl11,
+               "partial_write offset 11 width 1 did not shift by 11");
+  ok &= expect(sawMergedOr,
+               "partial_write offset 11 width 1 did not merge with or");
+  const llvm::CallInst *writeCall = findCallToName(
+      *user, "notdec.sysreg.write.fpcr");
+  ok &= expect(writeCall != nullptr && writeCall->arg_size() == 1 &&
+                   writeCall->getArgOperand(0) == mergedValue,
+               "partial_write did not feed the merged value to "
+               "notdec.sysreg.write.fpcr");
+  return ok &&
+         verifyOk(module,
+                  "module failed verifier after fpcr partial bit-ops test");
+}
+
+bool testLocalFpcrSubWidthStoreReadModifyWrite() {
+  llvm::LLVMContext context;
+  llvm::Module module("local-ssa-fpcr-subwidth-store", context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAbi(module);
+  auto *i32Type = llvm::Type::getInt32Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::GlobalVariable *fpcr = createRegisterGlobal(module, "fpcr");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  auto *userType = llvm::FunctionType::get(voidType->getReturnType(),
+                                           {i32Type}, false);
+  llvm::Function *user = llvm::Function::Create(
+      userType, llvm::GlobalValue::InternalLinkage,
+      "fpcr_subwidth_store_user", module);
+  llvm::BasicBlock *entry = llvm::BasicBlock::Create(context, "entry", user);
+  llvm::IRBuilder<> builder(entry);
+  builder.CreateStore(user->getArg(0), fpcr);
+  builder.CreateRetVoid();
+
+  (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+
+  user = module.getFunction("fpcr_subwidth_store_user");
+  bool ok = expect(module.getGlobalVariable("fpcr") == nullptr,
+                   "fpcr register global was not erased");
+  ok &= checkSysRegIntrinsicAttributes(
+      module, "notdec.sysreg.read.fpcr", "notdec.sysreg.write.fpcr", i64Type);
+  ok &= expect(user != nullptr,
+               "fpcr_subwidth_store_user function is missing");
+  if (user == nullptr) {
+    return false;
+  }
+  const llvm::CallInst *readCall =
+      findCallToName(*user, "notdec.sysreg.read.fpcr");
+  const llvm::CallInst *writeCall =
+      findCallToName(*user, "notdec.sysreg.write.fpcr");
+  ok &= expect(readCall != nullptr && writeCall != nullptr,
+               "sub-width store did not emit sysreg read/write pair");
+  if (readCall == nullptr || writeCall == nullptr) {
+    return false;
+  }
+  auto *merged =
+      llvm::dyn_cast<llvm::BinaryOperator>(writeCall->getArgOperand(0));
+  ok &= expect(merged != nullptr &&
+                   merged->getOpcode() == llvm::Instruction::Or,
+               "sub-width store did not merge via or");
+  if (merged == nullptr) {
+    return false;
+  }
+  auto isClearedOldHigh = [&](llvm::Value *value) {
+    auto *andInst = llvm::dyn_cast<llvm::BinaryOperator>(value);
+    if (andInst == nullptr ||
+        andInst->getOpcode() != llvm::Instruction::And) {
+      return false;
+    }
+    bool sawRead = false;
+    bool sawKeepMask = false;
+    for (llvm::Value *operand : andInst->operands()) {
+      if (operand == readCall) {
+        sawRead = true;
+      }
+      auto *constant = llvm::dyn_cast<llvm::ConstantInt>(operand);
+      if (constant != nullptr && constant->getBitWidth() == 64 &&
+          constant->getZExtValue() == 0xFFFFFFFF00000000ULL) {
+        sawKeepMask = true;
+      }
+    }
+    return sawRead && sawKeepMask;
+  };
+  auto isZextI32 = [&](llvm::Value *value) {
+    auto *zext = llvm::dyn_cast<llvm::ZExtInst>(value);
+    return zext != nullptr && zext->getSrcTy()->isIntegerTy(32) &&
+           zext->getType() == i64Type;
+  };
+  ok &= expect((isClearedOldHigh(merged->getOperand(0)) &&
+                isZextI32(merged->getOperand(1))) ||
+                   (isClearedOldHigh(merged->getOperand(1)) &&
+                    isZextI32(merged->getOperand(0))),
+               "sub-width store did not preserve high 32 bits via "
+               "and+zext+or");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after fpcr sub-width store test");
+}
+
+bool testLocalFpcrEscapingUseSkipped() {
+  llvm::LLVMContext context;
+  llvm::Module module("local-ssa-fpcr-escape", context);
+  attachTestAbi(module);
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  llvm::GlobalVariable *fpcr = createRegisterGlobal(module, "fpcr");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "fpcr_escape_sink");
+  auto *opaqueType = llvm::FunctionType::get(voidType->getReturnType(),
+                                             {ptrType}, false);
+  llvm::Function *opaque = llvm::Function::Create(
+      opaqueType, llvm::GlobalValue::ExternalLinkage, "opaque", module);
+  llvm::Function *user = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "fpcr_escape_user",
+      module);
+  llvm::BasicBlock *entry = llvm::BasicBlock::Create(context, "entry", user);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Value *loaded = loadRegister(builder, fpcr, "fpcr", "fpcr.load");
+  builder.CreateStore(loaded, sink);
+  storeRegister(builder, fpcr, llvm::ConstantInt::get(i64Type, 0x400000),
+                "fpcr");
+  builder.CreateCall(opaque, {fpcr});
+  builder.CreateRetVoid();
+
+  (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+
+  user = module.getFunction("fpcr_escape_user");
+  bool ok = expect(module.getGlobalVariable("fpcr") != nullptr,
+                   "fpcr escaping global was conservatively kept but erased");
+  ok &= expect(user != nullptr, "fpcr_escape_user function is missing");
+  bool sawSysRegCall = false;
+  bool sawSysRegDeclaration = false;
+  for (llvm::Function &function : module) {
+    if (function.getName().starts_with("notdec.sysreg.")) {
+      sawSysRegDeclaration = true;
+    }
+  }
+  if (user != nullptr) {
+    bool sawOpaqueCall = false;
+    for (llvm::Instruction &inst : llvm::instructions(*user)) {
+      auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+      if (call == nullptr || call->getCalledFunction() == nullptr) {
+        continue;
+      }
+      llvm::StringRef calleeName = call->getCalledFunction()->getName();
+      if (calleeName.starts_with("notdec.sysreg.")) {
+        sawSysRegCall = true;
+      }
+      if (calleeName == "opaque") {
+        sawOpaqueCall = true;
+        ok &= expect(call->arg_size() == 1 &&
+                         call->getArgOperand(0) == fpcr,
+                     "opaque call lost its escaping @fpcr operand");
+      }
+    }
+    ok &= expect(sawOpaqueCall, "opaque escaping call disappeared");
+  }
+  ok &= expect(!sawSysRegDeclaration && !sawSysRegCall,
+               "escaping @fpcr was partially rewritten to notdec.sysreg.*");
+  return ok &&
+         verifyOk(module,
+                  "module failed verifier after fpcr escaping-use test");
+}
+
 } // namespace
 
 int main() {
@@ -2485,5 +3001,10 @@ int main() {
   ok &= testLocalCommonExtractSourceRecovery();
   ok &= testLocalCommonExtractSourceZeroExtend();
   ok &= testLocalCommonExtractSourceNegativeCases();
+  ok &= testLocalFpcrSysRegCanonicalization();
+  ok &= testLocalFpsrAndMxcsrSysRegCanonicalization();
+  ok &= testLocalFpcrPartialBitOps();
+  ok &= testLocalFpcrSubWidthStoreReadModifyWrite();
+  ok &= testLocalFpcrEscapingUseSkipped();
   return ok ? 0 : 1;
 }

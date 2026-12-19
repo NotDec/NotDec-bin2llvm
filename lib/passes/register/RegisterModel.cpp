@@ -7,6 +7,7 @@
 #include "notdec-bin2llvm/intrinsics/NativeRegisterPartialRead.h"
 #include "notdec-bin2llvm/intrinsics/NativeRegisterPartialWrite.h"
 #include "notdec-bin2llvm/intrinsics/NativeRegisterValueRange.h"
+#include "notdec-bin2llvm/intrinsics/NativeSysRegIntrinsic.h"
 #include "notdec-bin2llvm/intrinsics/NativeX87Intrinsic.h"
 
 #include "llvm/IR/GlobalVariable.h"
@@ -310,6 +311,7 @@ bool isNotDecRegisterHelperCall(const llvm::CallBase &call) {
   return callee->getName().starts_with("notdec.register.") ||
          callee->getName().starts_with("notdec.unknown.") ||
          isNativeX87IntrinsicName(callee->getName()) ||
+         isNativeSysRegIntrinsicName(callee->getName()) ||
          isNativeRegisterValueRangeName(callee->getName()) ||
          isNativeRegisterBoundaryName(callee->getName());
 }

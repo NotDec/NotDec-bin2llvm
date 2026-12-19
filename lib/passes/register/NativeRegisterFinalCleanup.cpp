@@ -3,6 +3,7 @@
 #include "notdec-bin2llvm/intrinsics/NativeRegisterPartialRead.h"
 #include "notdec-bin2llvm/intrinsics/NativeRegisterPartialWrite.h"
 #include "notdec-bin2llvm/intrinsics/NativeRegisterValueRange.h"
+#include "notdec-bin2llvm/intrinsics/NativeSysRegIntrinsic.h"
 
 #include "core/NotDecIntrinsics.h"
 
@@ -409,6 +410,7 @@ bool isDeadRemovableValueHelperName(llvm::StringRef name) {
          name.starts_with("notdec.reg.extract.") ||
          name.starts_with("notdec.reg.insert.") ||
          name.starts_with("notdec.partial_read.") ||
+         isNativeSysRegReadIntrinsicName(name) ||
          isVarArgUnknownHelperName(name);
 }
 
@@ -497,7 +499,9 @@ uint64_t eraseUnusedRegisterHelperDeclarationsImpl(llvm::Module &module) {
         isOpaqueUnknownHelperName(name) ||
         isNativeRegisterValueRangeName(name) ||
         isNativeRegisterPartialReadName(name) ||
-        isNativeRegisterPartialWriteName(name)) {
+        isNativeRegisterPartialWriteName(name) ||
+        isNativeSysRegReadIntrinsicName(name) ||
+        isNativeSysRegWriteIntrinsicName(name)) {
       deadHelpers.push_back(&function);
     }
   }

@@ -3,6 +3,7 @@
 
 #include "RegisterEliminationInternal.h"
 #include "core/NotDecIntrinsics.h"
+#include "notdec-bin2llvm/intrinsics/NativeSysRegIntrinsic.h"
 #include "passes/register/RegisterModel.h"
 
 #include "llvm/ADT/APInt.h"
@@ -1195,6 +1196,26 @@ void Justifier::initializeSinkSet() {
               markValue(call->getArgOperand(index));
             }
             markValue(call->getCalledOperand());
+            continue;
+          }
+          if (callee != nullptr &&
+              isNativeSysRegWriteIntrinsicName(callee->getName())) {
+            // sysreg.write 属于 notdec 寄存器 helper，不走外部调用 sink 分支；
+            // 显式把它的所有非 metadata 实参列为接口裁剪的根，避免启用
+            // interface-pruning 时把喂给写寄存器的形参裁掉。
+            ScopedOrigin scope(
+                *this,
+                makeSinkNode("sysreg_write:" + function.getName().str() +
+                             "->" + callee->getName().str()),
+                "sink");
+            for (unsigned index = 0; index < call->arg_size(); ++index) {
+              llvm::Value *argument = call->getArgOperand(index);
+              if (argument == nullptr ||
+                  argument->getType()->isMetadataTy()) {
+                continue;
+              }
+              markValue(argument);
+            }
             continue;
           }
           if (isExternalCall(*call, External)) {
