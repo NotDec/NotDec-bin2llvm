@@ -219,6 +219,7 @@ enum class OperandKind {
   SelectFalse,
   PhiIncoming,
   ReturnValue,
+  ZExtOperand,
 };
 
 struct OperandRewrite {
@@ -228,6 +229,124 @@ struct OperandRewrite {
   uint64_t VA = 0;
   unsigned BitWidth = 0;
 };
+
+// On 64-bit targets, lifted x86-64 small-model code often carries a 32-bit
+// address through `mov r32, imm32` (zero-extended at use time), so the address
+// arrives as an `i32` PHI/select followed by `zext i32 -> i64`.  Treat such a
+// narrow value as pointer/address-like only when every use flows through
+// narrow PHI/select forwarding or a `zext` to pointer width into a wide
+// address sink (call argument, store value, return value, inttoptr, or wide
+// PHI/select forwarding), and never into arithmetic/compare/shift/etc.
+bool isAddressContextOn64Bit(const llvm::Value *start) {
+  if (start == nullptr || !start->getType()->isIntegerTy()) {
+    return false;
+  }
+  constexpr unsigned PointerBits = 64;
+  llvm::SmallVector<const llvm::Value *, 16> worklist;
+  llvm::SmallPtrSet<const llvm::Value *, 32> visited;
+  bool hasSink = false;
+  worklist.push_back(start);
+  while (!worklist.empty()) {
+    const llvm::Value *value = worklist.pop_back_val();
+    if (!visited.insert(value).second) {
+      continue;
+    }
+    if (value->use_empty()) {
+      return false;
+    }
+    const unsigned width = value->getType()->getIntegerBitWidth();
+    if (width != 32 && width != PointerBits) {
+      return false;
+    }
+    const bool narrow = width == 32;
+    for (const llvm::Use &use : value->uses()) {
+      const llvm::User *user = use.getUser();
+      if (user == nullptr) {
+        return false;
+      }
+      if (narrow) {
+        if (const auto *zext = llvm::dyn_cast<llvm::ZExtInst>(user)) {
+          if (zext->getOperand(0) != value ||
+              !zext->getType()->isIntegerTy(PointerBits)) {
+            return false;
+          }
+          worklist.push_back(zext);
+          continue;
+        }
+        if (const auto *intToPtr = llvm::dyn_cast<llvm::IntToPtrInst>(user)) {
+          if (intToPtr->getOperand(0) != value ||
+              intToPtr->getType()->getPointerAddressSpace() != 0) {
+            return false;
+          }
+          hasSink = true;
+          continue;
+        }
+        if (const auto *phi = llvm::dyn_cast<llvm::PHINode>(user)) {
+          if (phi->getType() != value->getType()) {
+            return false;
+          }
+          worklist.push_back(phi);
+          continue;
+        }
+        if (const auto *select = llvm::dyn_cast<llvm::SelectInst>(user)) {
+          if (select->getType() != value->getType() ||
+              select->getCondition() == value) {
+            return false;
+          }
+          worklist.push_back(select);
+          continue;
+        }
+        return false;
+      }
+      if (const auto *call = llvm::dyn_cast<llvm::CallBase>(user)) {
+        if (call->isInlineAsm() || !call->isArgOperand(&use)) {
+          return false;
+        }
+        hasSink = true;
+        continue;
+      }
+      if (const auto *store = llvm::dyn_cast<llvm::StoreInst>(user)) {
+        if (store->getValueOperand() != value) {
+          return false;
+        }
+        hasSink = true;
+        continue;
+      }
+      if (const auto *ret = llvm::dyn_cast<llvm::ReturnInst>(user)) {
+        if (ret->getReturnValue() != value) {
+          return false;
+        }
+        hasSink = true;
+        continue;
+      }
+      if (const auto *intToPtr = llvm::dyn_cast<llvm::IntToPtrInst>(user)) {
+        if (intToPtr->getOperand(0) != value ||
+            intToPtr->getType()->getPointerAddressSpace() != 0) {
+          return false;
+        }
+        hasSink = true;
+        continue;
+      }
+      if (const auto *phi = llvm::dyn_cast<llvm::PHINode>(user)) {
+        if (phi->getType() != value->getType()) {
+          return false;
+        }
+        worklist.push_back(phi);
+        continue;
+      }
+      if (const auto *select = llvm::dyn_cast<llvm::SelectInst>(user)) {
+        if (select->getType() != value->getType() ||
+            select->getCondition() == value) {
+          return false;
+        }
+        worklist.push_back(select);
+        continue;
+      }
+      return false;
+    }
+  }
+  return hasSink;
+}
 
 class RodataMaterializer {
 public:
@@ -475,12 +594,21 @@ void RodataMaterializer::scanFunction(
   };
 
   auto tryStringReplacement = [&](llvm::Value *value,
-                                  unsigned &bitWidth) -> std::optional<uint64_t> {
+                                  unsigned &bitWidth,
+                                  bool allowNarrowAddress = false)
+      -> std::optional<uint64_t> {
     if (!Options.MaterializeStrings) {
       return std::nullopt;
     }
     auto *integer = llvm::dyn_cast<llvm::ConstantInt>(value);
-    if (integer == nullptr || integer->getBitWidth() != pointerBits) {
+    if (integer == nullptr) {
+      return std::nullopt;
+    }
+    const unsigned width = integer->getBitWidth();
+    const bool matchesPointerWidth = width == pointerBits;
+    const bool matchesNarrowAddress =
+        allowNarrowAddress && pointerBits == 64 && width == 32;
+    if (!matchesPointerWidth && !matchesNarrowAddress) {
       return std::nullopt;
     }
     const uint64_t va = integer->getZExtValue();
@@ -490,7 +618,7 @@ void RodataMaterializer::scanFunction(
       return std::nullopt;
     }
     getOrCreateStringGlobal(va, *stringBytes);
-    bitWidth = integer->getBitWidth();
+    bitWidth = width;
     return va;
   };
 
@@ -512,6 +640,20 @@ void RodataMaterializer::scanFunction(
 
     collectOperands(instruction);
 
+    if (auto *zext = llvm::dyn_cast<llvm::ZExtInst>(&instruction)) {
+      if (pointerBits == 64 && zext->getType()->isIntegerTy(64) &&
+          isAddressContextOn64Bit(zext)) {
+        unsigned bitWidth = 0;
+        if (std::optional<uint64_t> va = tryStringReplacement(
+                zext->getOperand(0), bitWidth,
+                /*allowNarrowAddress=*/true)) {
+          operandRewrites.push_back(OperandRewrite{
+              zext, OperandKind::ZExtOperand, 0, *va, bitWidth});
+          ++Summary.OtherOperandStringsRewritten;
+        }
+      }
+      continue;
+    }
     if (auto *call = llvm::dyn_cast<llvm::CallBase>(&instruction)) {
       if (call->isInlineAsm()) {
         continue;
@@ -539,16 +681,21 @@ void RodataMaterializer::scanFunction(
       continue;
     }
     if (auto *select = llvm::dyn_cast<llvm::SelectInst>(&instruction)) {
+      const bool narrowAddressContext =
+          pointerBits == 64 && select->getType()->isIntegerTy(32) &&
+          isAddressContextOn64Bit(select);
       unsigned bitWidth = 0;
       if (std::optional<uint64_t> va =
-              tryStringReplacement(select->getTrueValue(), bitWidth)) {
+              tryStringReplacement(select->getTrueValue(), bitWidth,
+                                   narrowAddressContext)) {
         operandRewrites.push_back(OperandRewrite{
             select, OperandKind::SelectTrue, 0, *va, bitWidth});
         ++Summary.OtherOperandStringsRewritten;
       }
       bitWidth = 0;
       if (std::optional<uint64_t> va =
-              tryStringReplacement(select->getFalseValue(), bitWidth)) {
+              tryStringReplacement(select->getFalseValue(), bitWidth,
+                                   narrowAddressContext)) {
         operandRewrites.push_back(OperandRewrite{
             select, OperandKind::SelectFalse, 0, *va, bitWidth});
         ++Summary.OtherOperandStringsRewritten;
@@ -556,10 +703,13 @@ void RodataMaterializer::scanFunction(
       continue;
     }
     if (auto *phi = llvm::dyn_cast<llvm::PHINode>(&instruction)) {
+      const bool narrowAddressContext =
+          pointerBits == 64 && phi->getType()->isIntegerTy(32) &&
+          isAddressContextOn64Bit(phi);
       for (unsigned index = 0; index < phi->getNumIncomingValues(); ++index) {
         unsigned bitWidth = 0;
-        if (std::optional<uint64_t> va =
-                tryStringReplacement(phi->getIncomingValue(index), bitWidth)) {
+        if (std::optional<uint64_t> va = tryStringReplacement(
+                phi->getIncomingValue(index), bitWidth, narrowAddressContext)) {
           operandRewrites.push_back(OperandRewrite{
               phi, OperandKind::PhiIncoming, index, *va, bitWidth});
           ++Summary.OtherOperandStringsRewritten;
@@ -671,6 +821,50 @@ void RodataMaterializer::rewriteConstantExprOperands(
   }
 }
 
+// Rewriting a narrow PHI/select incoming edge or arm to `ptrtoint @.str to i32`
+// may produce a negative 32-bit integer (bit 31 set).  Any downstream `zext`
+// reachable through narrow PHI/select forwarding must therefore drop `nneg`,
+// otherwise the zero extension becomes poison for such addresses.
+void clearDownstreamZExtNonNeg(llvm::Instruction *root) {
+  if (root == nullptr) {
+    return;
+  }
+  llvm::SmallVector<llvm::Value *, 8> worklist;
+  llvm::SmallPtrSet<llvm::Value *, 16> visited;
+  worklist.push_back(root);
+  while (!worklist.empty()) {
+    llvm::Value *value = worklist.pop_back_val();
+    if (!visited.insert(value).second) {
+      continue;
+    }
+    for (llvm::Use &use : value->uses()) {
+      llvm::User *user = use.getUser();
+      if (user == nullptr) {
+        continue;
+      }
+      if (auto *zext = llvm::dyn_cast<llvm::ZExtInst>(user)) {
+        if (zext->getOperand(0) == value) {
+          zext->setNonNeg(false);
+        }
+        continue;
+      }
+      if (auto *phi = llvm::dyn_cast<llvm::PHINode>(user)) {
+        if (phi->getType() == value->getType()) {
+          worklist.push_back(phi);
+        }
+        continue;
+      }
+      if (auto *select = llvm::dyn_cast<llvm::SelectInst>(user)) {
+        if (select->getType() == value->getType() &&
+            select->getCondition() != value) {
+          worklist.push_back(select);
+        }
+        continue;
+      }
+    }
+  }
+}
+
 void applyOperandRewrite(const OperandRewrite &rewrite,
                          llvm::Constant *replacement) {
   llvm::Instruction *instruction = rewrite.Instruction;
@@ -684,16 +878,23 @@ void applyOperandRewrite(const OperandRewrite &rewrite,
     break;
   case OperandKind::SelectTrue:
     llvm::cast<llvm::SelectInst>(instruction)->setTrueValue(replacement);
+    clearDownstreamZExtNonNeg(instruction);
     break;
   case OperandKind::SelectFalse:
     llvm::cast<llvm::SelectInst>(instruction)->setFalseValue(replacement);
+    clearDownstreamZExtNonNeg(instruction);
     break;
   case OperandKind::PhiIncoming:
     llvm::cast<llvm::PHINode>(instruction)
         ->setIncomingValue(rewrite.Index, replacement);
+    clearDownstreamZExtNonNeg(instruction);
     break;
   case OperandKind::ReturnValue:
     instruction->setOperand(0, replacement);
+    break;
+  case OperandKind::ZExtOperand:
+    instruction->setOperand(0, replacement);
+    llvm::cast<llvm::ZExtInst>(instruction)->setNonNeg(false);
     break;
   }
 }

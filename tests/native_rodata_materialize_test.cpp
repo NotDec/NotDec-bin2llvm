@@ -1005,6 +1005,785 @@ bool testPointerWidth32() {
   return ok;
 }
 
+bool testNarrowAddressPhiSelectMaterialization() {
+  bool ok = true;
+  llvm::LLVMContext context;
+  llvm::Module module("rodata-narrow-address-phi-select", context);
+  module.setDataLayout("e-p:64:64");
+
+  constexpr uint64_t DataStart = 0x6300;
+  constexpr uint64_t DataEnd = 0x6440;
+  const char *phiString0 = "fortune: probabilities sum to %d%%!\n";
+  const char *phiString1 =
+      "fortune: no place to put residual probability (%d%%)\n";
+  std::vector<uint8_t> segmentBytes(DataEnd - DataStart, 0);
+  putString(segmentBytes, DataStart, 0x6340, phiString0);
+  putString(segmentBytes, DataStart, 0x6368, phiString1);
+  // Valid strings placed at addresses used only by numeric (arithmetic or
+  // comparison) consumers: the narrow-address check must reject them.
+  putString(segmentBytes, DataStart, 0x63a0, "arith string one");
+  putString(segmentBytes, DataStart, 0x63c0, "arith string two");
+  putString(segmentBytes, DataStart, 0x63e0, "cmp string one");
+  putString(segmentBytes, DataStart, 0x6400, "cmp string two");
+  const uint8_t nonStringBytes[4] = {0xff, 0xfe, 0xfd, 0xfc};
+  putBytes(segmentBytes, DataStart, 0x6410,
+           llvm::ArrayRef<uint8_t>(nonStringBytes, 4));
+
+  NativeAddressResolver resolver;
+  resolver.setPointerByteSize(8);
+  resolver.addReadOnlyMemorySegment(DataStart, segmentBytes);
+  resolver.addImmutableDataRange(DataStart, segmentBytes.size());
+
+  llvm::Type *i1 = llvm::Type::getInt1Ty(context);
+  llvm::Type *i32 = llvm::Type::getInt32Ty(context);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::Type *voidTy = llvm::Type::getVoidTy(context);
+  llvm::Function *fprintfChk = llvm::Function::Create(
+      llvm::FunctionType::get(voidTy, {i64, i64, i64}, /*isVarArg=*/true),
+      llvm::GlobalValue::ExternalLinkage, "__fprintf_chk", module);
+  llvm::IRBuilder<> builder(context);
+  auto emitFprintfCall = [&](llvm::BasicBlock *block, llvm::Value *arg) {
+    builder.SetInsertPoint(block);
+    return builder.CreateCall(fprintfChk,
+                              {llvm::ConstantInt::get(i64, 0),
+                               llvm::ConstantInt::get(i64, 2), arg});
+  };
+
+  // Positive 1: phi i32 -> zext i32 to i64 -> call argument.
+  llvm::Function *phiFunction = llvm::Function::Create(
+      llvm::FunctionType::get(voidTy, {i1}, false),
+      llvm::GlobalValue::InternalLinkage, "narrow_phi_fn", module);
+  llvm::BasicBlock *phiEntry =
+      llvm::BasicBlock::Create(context, "entry", phiFunction);
+  llvm::BasicBlock *phiLeft =
+      llvm::BasicBlock::Create(context, "left", phiFunction);
+  llvm::BasicBlock *phiRight =
+      llvm::BasicBlock::Create(context, "right", phiFunction);
+  llvm::BasicBlock *phiJoin =
+      llvm::BasicBlock::Create(context, "join", phiFunction);
+  builder.SetInsertPoint(phiEntry);
+  builder.CreateCondBr(phiFunction->getArg(0), phiLeft, phiRight);
+  builder.SetInsertPoint(phiLeft);
+  builder.CreateBr(phiJoin);
+  builder.SetInsertPoint(phiRight);
+  builder.CreateBr(phiJoin);
+  builder.SetInsertPoint(phiJoin);
+  llvm::PHINode *phi = builder.CreatePHI(i32, 2, "addr");
+  phi->addIncoming(llvm::ConstantInt::get(i32, 0x6340), phiLeft);
+  phi->addIncoming(llvm::ConstantInt::get(i32, 0x6368), phiRight);
+  llvm::Value *widePhi = builder.CreateZExt(phi, i64, "wide");
+  emitFprintfCall(phiJoin, widePhi);
+  builder.CreateRetVoid();
+
+  // Positive 2: select i32 -> zext i32 to i64 -> call argument.
+  llvm::Function *selectFunction = llvm::Function::Create(
+      llvm::FunctionType::get(voidTy, {i1}, false),
+      llvm::GlobalValue::InternalLinkage, "narrow_select_fn", module);
+  llvm::BasicBlock *selectEntry =
+      llvm::BasicBlock::Create(context, "entry", selectFunction);
+  builder.SetInsertPoint(selectEntry);
+  llvm::SelectInst *select = llvm::cast<llvm::SelectInst>(
+      builder.CreateSelect(selectFunction->getArg(0),
+                           llvm::ConstantInt::get(i32, 0x6340),
+                           llvm::ConstantInt::get(i32, 0x6368), "addr"));
+  llvm::Value *wideSelect = builder.CreateZExt(select, i64, "wide");
+  emitFprintfCall(selectEntry, wideSelect);
+  builder.CreateRetVoid();
+
+  // Positive 3: direct zext i32 <const> to i64 -> call argument.
+  llvm::Function *zextFunction = llvm::Function::Create(
+      llvm::FunctionType::get(voidTy, {}, false),
+      llvm::GlobalValue::InternalLinkage, "narrow_zext_const_fn", module);
+  llvm::BasicBlock *zextEntry =
+      llvm::BasicBlock::Create(context, "entry", zextFunction);
+  builder.SetInsertPoint(zextEntry);
+  auto *zextConstant = new llvm::ZExtInst(
+      llvm::ConstantInt::get(i32, 0x6340), i64, "wide", zextEntry);
+  emitFprintfCall(zextEntry, zextConstant);
+  builder.CreateRetVoid();
+
+  // Positive 4 (mixed): only the C-string incoming edge is rewritten; the
+  // non-string address edge stays numeric.
+  llvm::Function *mixedFunction = llvm::Function::Create(
+      llvm::FunctionType::get(voidTy, {i1}, false),
+      llvm::GlobalValue::InternalLinkage, "narrow_mixed_phi_fn", module);
+  llvm::BasicBlock *mixedEntry =
+      llvm::BasicBlock::Create(context, "entry", mixedFunction);
+  llvm::BasicBlock *mixedLeft =
+      llvm::BasicBlock::Create(context, "left", mixedFunction);
+  llvm::BasicBlock *mixedRight =
+      llvm::BasicBlock::Create(context, "right", mixedFunction);
+  llvm::BasicBlock *mixedJoin =
+      llvm::BasicBlock::Create(context, "join", mixedFunction);
+  builder.SetInsertPoint(mixedEntry);
+  builder.CreateCondBr(mixedFunction->getArg(0), mixedLeft, mixedRight);
+  builder.SetInsertPoint(mixedLeft);
+  builder.CreateBr(mixedJoin);
+  builder.SetInsertPoint(mixedRight);
+  builder.CreateBr(mixedJoin);
+  builder.SetInsertPoint(mixedJoin);
+  llvm::PHINode *mixedPhi = builder.CreatePHI(i32, 2, "addr");
+  mixedPhi->addIncoming(llvm::ConstantInt::get(i32, 0x6340), mixedLeft);
+  mixedPhi->addIncoming(llvm::ConstantInt::get(i32, 0x6410), mixedRight);
+  llvm::Value *wideMixed = builder.CreateZExt(mixedPhi, i64, "wide");
+  emitFprintfCall(mixedJoin, wideMixed);
+  builder.CreateRetVoid();
+
+  // Positive 4b (mixed select): only the C-string arm is rewritten; the
+  // non-string arm stays numeric.
+  llvm::Function *mixedSelectFunction = llvm::Function::Create(
+      llvm::FunctionType::get(voidTy, {i1}, false),
+      llvm::GlobalValue::InternalLinkage, "narrow_mixed_select_fn", module);
+  llvm::BasicBlock *mixedSelectEntry =
+      llvm::BasicBlock::Create(context, "entry", mixedSelectFunction);
+  builder.SetInsertPoint(mixedSelectEntry);
+  llvm::SelectInst *mixedSelect = llvm::cast<llvm::SelectInst>(
+      builder.CreateSelect(mixedSelectFunction->getArg(0),
+                           llvm::ConstantInt::get(i32, 0x6340),
+                           llvm::ConstantInt::get(i32, 0x6410), "addr"));
+  llvm::Value *wideMixedSelect =
+      builder.CreateZExt(mixedSelect, i64, "wide");
+  emitFprintfCall(mixedSelectEntry, wideMixedSelect);
+  builder.CreateRetVoid();
+
+  // Negative 1: arithmetic use of a narrow phi must not be rewritten even
+  // though its constants point at valid .rodata strings.
+  llvm::Function *arithFunction = llvm::Function::Create(
+      llvm::FunctionType::get(voidTy, {i1}, false),
+      llvm::GlobalValue::InternalLinkage, "narrow_arith_phi_fn", module);
+  llvm::BasicBlock *arithEntry =
+      llvm::BasicBlock::Create(context, "entry", arithFunction);
+  llvm::BasicBlock *arithLeft =
+      llvm::BasicBlock::Create(context, "left", arithFunction);
+  llvm::BasicBlock *arithRight =
+      llvm::BasicBlock::Create(context, "right", arithFunction);
+  llvm::BasicBlock *arithJoin =
+      llvm::BasicBlock::Create(context, "join", arithFunction);
+  builder.SetInsertPoint(arithEntry);
+  builder.CreateCondBr(arithFunction->getArg(0), arithLeft, arithRight);
+  builder.SetInsertPoint(arithLeft);
+  builder.CreateBr(arithJoin);
+  builder.SetInsertPoint(arithRight);
+  builder.CreateBr(arithJoin);
+  builder.SetInsertPoint(arithJoin);
+  llvm::PHINode *arithPhi = builder.CreatePHI(i32, 2, "arith.addr");
+  arithPhi->addIncoming(llvm::ConstantInt::get(i32, 0x63a0), arithLeft);
+  arithPhi->addIncoming(llvm::ConstantInt::get(i32, 0x63c0), arithRight);
+  llvm::Value *arithSum =
+      builder.CreateAdd(arithPhi, llvm::ConstantInt::get(i32, 1), "sum");
+  llvm::Value *wideArith = builder.CreateZExt(arithSum, i64, "wide");
+  emitFprintfCall(arithJoin, wideArith);
+  builder.CreateRetVoid();
+
+  // Negative 2: comparison use of a narrow select must not be rewritten.
+  llvm::Function *compareFunction = llvm::Function::Create(
+      llvm::FunctionType::get(voidTy, {i1}, false),
+      llvm::GlobalValue::InternalLinkage, "narrow_cmp_select_fn", module);
+  llvm::BasicBlock *compareEntry =
+      llvm::BasicBlock::Create(context, "entry", compareFunction);
+  builder.SetInsertPoint(compareEntry);
+  llvm::SelectInst *compareSelect = llvm::cast<llvm::SelectInst>(
+      builder.CreateSelect(compareFunction->getArg(0),
+                           llvm::ConstantInt::get(i32, 0x63e0),
+                           llvm::ConstantInt::get(i32, 0x6400), "cmp.addr"));
+  llvm::Value *compared = builder.CreateICmpEQ(
+      compareSelect, llvm::ConstantInt::get(i32, 0), "cmp");
+  llvm::Value *wideCompare = builder.CreateZExt(compared, i64, "wide");
+  emitFprintfCall(compareEntry, wideCompare);
+  builder.CreateRetVoid();
+
+  NativeRodataMaterializeOptions options;
+  options.Resolver = &resolver;
+  NativeRodataMaterializeSummary summary =
+      runNativeRodataMaterialize(module, options);
+
+  ok &= checkStringGlobal(module, ".str.6340", phiString0);
+  ok &= checkStringGlobal(module, ".str.6368", phiString1);
+  ok &= expect(module.getNamedGlobal(".str.6410") == nullptr,
+               "non-string narrow phi edge is not materialized");
+  ok &= expect(module.getNamedGlobal(".str.63a0") == nullptr &&
+                   module.getNamedGlobal(".str.63c0") == nullptr,
+               "arithmetic narrow phi constants are not materialized");
+  ok &= expect(module.getNamedGlobal(".str.63e0") == nullptr &&
+                   module.getNamedGlobal(".str.6400") == nullptr,
+               "comparison narrow select constants are not materialized");
+  ok &= expect(summary.StringGlobalsCreated == 2,
+               "narrow address materialization creates only two string globals");
+
+  ok &= expect(phi->getIncomingValue(0) != nullptr &&
+                   ptrToIntGlobal(phi->getIncomingValue(0), ".str.6340", 32) !=
+                       nullptr,
+               "narrow phi first incoming string materialized as i32 ptrtoint");
+  ok &= expect(phi->getIncomingValue(1) != nullptr &&
+                   ptrToIntGlobal(phi->getIncomingValue(1), ".str.6368", 32) !=
+                       nullptr,
+               "narrow phi second incoming string materialized as i32 ptrtoint");
+  ok &= expect(ptrToIntGlobal(select->getTrueValue(), ".str.6340", 32) !=
+                   nullptr,
+               "narrow select true arm materialized as i32 ptrtoint");
+  ok &= expect(ptrToIntGlobal(select->getFalseValue(), ".str.6368", 32) !=
+                   nullptr,
+               "narrow select false arm materialized as i32 ptrtoint");
+  ok &= expect(ptrToIntGlobal(zextConstant->getOperand(0), ".str.6340", 32) !=
+                   nullptr,
+               "direct narrow zext constant materialized as i32 ptrtoint");
+  ok &= expect(ptrToIntGlobal(mixedPhi->getIncomingValue(0), ".str.6340",
+                              32) != nullptr,
+               "mixed narrow phi string edge materialized");
+  ok &= expect(isConstantIntValue(mixedPhi->getIncomingValue(1), 0x6410),
+               "mixed narrow phi non-string edge preserved numeric");
+  ok &= expect(
+      ptrToIntGlobal(mixedSelect->getTrueValue(), ".str.6340", 32) != nullptr,
+      "mixed narrow select string arm materialized");
+  ok &= expect(isConstantIntValue(mixedSelect->getFalseValue(), 0x6410),
+               "mixed narrow select non-string arm preserved numeric");
+  ok &= expect(isConstantIntValue(arithPhi->getIncomingValue(0), 0x63a0) &&
+                   isConstantIntValue(arithPhi->getIncomingValue(1), 0x63c0),
+               "arithmetic narrow phi incoming constants untouched");
+  ok &= expect(isConstantIntValue(compareSelect->getTrueValue(), 0x63e0) &&
+                   isConstantIntValue(compareSelect->getFalseValue(), 0x6400),
+               "comparison narrow select arms untouched");
+  ok &= expect(
+      llvm::dyn_cast<llvm::ZExtInst>(widePhi) != nullptr &&
+          llvm::dyn_cast<llvm::ZExtInst>(wideSelect) != nullptr &&
+          llvm::dyn_cast<llvm::ZExtInst>(wideArith) != nullptr,
+      "narrow address values stay widened through zext instructions");
+
+  std::string verifyMessage;
+  llvm::raw_string_ostream verifyStream(verifyMessage);
+  bool verifyFailed = llvm::verifyModule(module, &verifyStream);
+  verifyStream.flush();
+  ok &= expect(!verifyFailed, "narrow address module verifies");
+  if (verifyFailed) {
+    std::cerr << verifyMessage << '\n';
+  }
+  return ok;
+}
+
+bool testNarrowAddressClearsZExtNonNeg() {
+  bool ok = true;
+  llvm::LLVMContext context;
+  llvm::Module module("rodata-narrow-address-nneg", context);
+  module.setDataLayout("e-p:64:64");
+
+  constexpr uint64_t DataStart = 0x6300;
+  std::vector<uint8_t> segmentBytes(0x100, 0);
+  putString(segmentBytes, DataStart, 0x6340, "nneg string zero");
+  putString(segmentBytes, DataStart, 0x6368, "nneg string one");
+
+  NativeAddressResolver resolver;
+  resolver.setPointerByteSize(8);
+  resolver.addReadOnlyMemorySegment(DataStart, segmentBytes);
+  resolver.addImmutableDataRange(DataStart, segmentBytes.size());
+
+  llvm::Type *i1 = llvm::Type::getInt1Ty(context);
+  llvm::Type *i32 = llvm::Type::getInt32Ty(context);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::Type *voidTy = llvm::Type::getVoidTy(context);
+  llvm::Function *sinkI64 = llvm::Function::Create(
+      llvm::FunctionType::get(voidTy, {i64}, false),
+      llvm::GlobalValue::ExternalLinkage, "sink_i64", module);
+  llvm::IRBuilder<> builder(context);
+
+  // Direct `zext nneg i32 <const> to i64`.
+  llvm::Function *directFn = llvm::Function::Create(
+      llvm::FunctionType::get(voidTy, {}, false),
+      llvm::GlobalValue::InternalLinkage, "nneg_direct_zext_fn", module);
+  llvm::BasicBlock *directEntry =
+      llvm::BasicBlock::Create(context, "entry", directFn);
+  auto *directZext = new llvm::ZExtInst(llvm::ConstantInt::get(i32, 0x6340),
+                                        i64, "wide", directEntry);
+  directZext->setNonNeg(true);
+  builder.SetInsertPoint(directEntry);
+  builder.CreateCall(sinkI64, {directZext});
+  builder.CreateRetVoid();
+
+  // `phi i32` narrowed edge rewritten -> downstream `zext nneg` cleared.
+  llvm::Function *phiFn = llvm::Function::Create(
+      llvm::FunctionType::get(voidTy, {i1}, false),
+      llvm::GlobalValue::InternalLinkage, "nneg_phi_fn", module);
+  llvm::BasicBlock *phiEntry =
+      llvm::BasicBlock::Create(context, "entry", phiFn);
+  llvm::BasicBlock *phiLeft =
+      llvm::BasicBlock::Create(context, "left", phiFn);
+  llvm::BasicBlock *phiRight =
+      llvm::BasicBlock::Create(context, "right", phiFn);
+  llvm::BasicBlock *phiJoin =
+      llvm::BasicBlock::Create(context, "join", phiFn);
+  builder.SetInsertPoint(phiEntry);
+  builder.CreateCondBr(phiFn->getArg(0), phiLeft, phiRight);
+  builder.SetInsertPoint(phiLeft);
+  builder.CreateBr(phiJoin);
+  builder.SetInsertPoint(phiRight);
+  builder.CreateBr(phiJoin);
+  builder.SetInsertPoint(phiJoin);
+  llvm::PHINode *phi = builder.CreatePHI(i32, 2, "addr");
+  phi->addIncoming(llvm::ConstantInt::get(i32, 0x6340), phiLeft);
+  phi->addIncoming(llvm::ConstantInt::get(i32, 0x6368), phiRight);
+  auto *widePhi = llvm::cast<llvm::ZExtInst>(
+      builder.CreateZExt(phi, i64, "wide", /*IsNonNeg=*/true));
+  builder.CreateCall(sinkI64, {widePhi});
+  builder.CreateRetVoid();
+
+  // `select nneg` incoming edge rewritten -> downstream `zext nneg` cleared.
+  llvm::Function *selectFn = llvm::Function::Create(
+      llvm::FunctionType::get(voidTy, {i1}, false),
+      llvm::GlobalValue::InternalLinkage, "nneg_select_fn", module);
+  llvm::BasicBlock *selectEntry =
+      llvm::BasicBlock::Create(context, "entry", selectFn);
+  builder.SetInsertPoint(selectEntry);
+  llvm::SelectInst *select = llvm::cast<llvm::SelectInst>(
+      builder.CreateSelect(selectFn->getArg(0),
+                           llvm::ConstantInt::get(i32, 0x6340),
+                           llvm::ConstantInt::get(i32, 0x6368), "addr"));
+  auto *wideSelect = llvm::cast<llvm::ZExtInst>(
+      builder.CreateZExt(select, i64, "wide", /*IsNonNeg=*/true));
+  builder.CreateCall(sinkI64, {wideSelect});
+  builder.CreateRetVoid();
+
+  // Narrow PHI -> narrow select forwarding -> downstream `zext nneg` cleared.
+  llvm::Function *forwardFn = llvm::Function::Create(
+      llvm::FunctionType::get(voidTy, {i1, i1}, false),
+      llvm::GlobalValue::InternalLinkage, "nneg_forward_fn", module);
+  llvm::BasicBlock *forwardEntry =
+      llvm::BasicBlock::Create(context, "entry", forwardFn);
+  llvm::BasicBlock *forwardLeft =
+      llvm::BasicBlock::Create(context, "left", forwardFn);
+  llvm::BasicBlock *forwardRight =
+      llvm::BasicBlock::Create(context, "right", forwardFn);
+  llvm::BasicBlock *forwardJoin =
+      llvm::BasicBlock::Create(context, "join", forwardFn);
+  builder.SetInsertPoint(forwardEntry);
+  builder.CreateCondBr(forwardFn->getArg(0), forwardLeft, forwardRight);
+  builder.SetInsertPoint(forwardLeft);
+  builder.CreateBr(forwardJoin);
+  builder.SetInsertPoint(forwardRight);
+  builder.CreateBr(forwardJoin);
+  builder.SetInsertPoint(forwardJoin);
+  llvm::PHINode *forwardPhi = builder.CreatePHI(i32, 2, "addr");
+  forwardPhi->addIncoming(llvm::ConstantInt::get(i32, 0x6340), forwardLeft);
+  forwardPhi->addIncoming(llvm::ConstantInt::get(i32, 0x6368), forwardRight);
+  llvm::Value *forwardSelect = builder.CreateSelect(
+      forwardFn->getArg(1), forwardPhi, forwardPhi, "forwarded");
+  auto *wideForward = llvm::cast<llvm::ZExtInst>(
+      builder.CreateZExt(forwardSelect, i64, "wide", /*IsNonNeg=*/true));
+  builder.CreateCall(sinkI64, {wideForward});
+  builder.CreateRetVoid();
+
+  NativeRodataMaterializeOptions options;
+  options.Resolver = &resolver;
+  NativeRodataMaterializeSummary summary =
+      runNativeRodataMaterialize(module, options);
+
+  ok &= expect(summary.StringGlobalsCreated == 2,
+               "nneg scenarios create exactly two string globals");
+  ok &= expect(ptrToIntGlobal(directZext->getOperand(0), ".str.6340", 32) !=
+                   nullptr,
+               "direct narrow zext constant materialized");
+  ok &= expect(!directZext->hasNonNeg(),
+               "direct zext nneg flag cleared after operand rewrite");
+  ok &= expect(ptrToIntGlobal(phi->getIncomingValue(0), ".str.6340", 32) !=
+                   nullptr &&
+                   ptrToIntGlobal(phi->getIncomingValue(1), ".str.6368", 32) !=
+                       nullptr,
+               "nneg phi incoming strings materialized");
+  ok &= expect(!widePhi->hasNonNeg(),
+               "phi downstream zext nneg flag cleared");
+  ok &= expect(ptrToIntGlobal(select->getTrueValue(), ".str.6340", 32) !=
+                   nullptr &&
+                   ptrToIntGlobal(select->getFalseValue(), ".str.6368", 32) !=
+                       nullptr,
+               "nneg select arms materialized");
+  ok &= expect(!wideSelect->hasNonNeg(),
+               "select downstream zext nneg flag cleared");
+  ok &= expect(ptrToIntGlobal(forwardPhi->getIncomingValue(0), ".str.6340",
+                              32) != nullptr &&
+                   ptrToIntGlobal(forwardPhi->getIncomingValue(1), ".str.6368",
+                                  32) != nullptr,
+               "forwarded narrow phi strings materialized");
+  ok &= expect(!wideForward->hasNonNeg(),
+               "forwarded narrow closure zext nneg flag cleared");
+
+  std::string verifyMessage;
+  llvm::raw_string_ostream verifyStream(verifyMessage);
+  bool verifyFailed = llvm::verifyModule(module, &verifyStream);
+  verifyStream.flush();
+  ok &= expect(!verifyFailed, "nneg module verifies");
+  if (verifyFailed) {
+    std::cerr << verifyMessage << '\n';
+  }
+  return ok;
+}
+
+bool testNarrowAddressMultiUseRejectsMaterialization() {
+  bool ok = true;
+  llvm::LLVMContext context;
+  llvm::Module module("rodata-narrow-address-multiuse", context);
+  module.setDataLayout("e-p:64:64");
+
+  constexpr uint64_t DataStart = 0x6300;
+  std::vector<uint8_t> segmentBytes(0x100, 0);
+  putString(segmentBytes, DataStart, 0x6340, "multiuse string zero");
+  putString(segmentBytes, DataStart, 0x6368, "multiuse string one");
+
+  NativeAddressResolver resolver;
+  resolver.setPointerByteSize(8);
+  resolver.addReadOnlyMemorySegment(DataStart, segmentBytes);
+  resolver.addImmutableDataRange(DataStart, segmentBytes.size());
+
+  llvm::Type *i1 = llvm::Type::getInt1Ty(context);
+  llvm::Type *i32 = llvm::Type::getInt32Ty(context);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::Type *voidTy = llvm::Type::getVoidTy(context);
+  llvm::Function *sinkI64 = llvm::Function::Create(
+      llvm::FunctionType::get(voidTy, {i64}, false),
+      llvm::GlobalValue::ExternalLinkage, "sink_i64", module);
+  llvm::IRBuilder<> builder(context);
+
+  // The same narrow phi feeds both a legal zext->call and an arithmetic add:
+  // the mixed use must reject materialization globally.
+  llvm::Function *function = llvm::Function::Create(
+      llvm::FunctionType::get(voidTy, {i1}, false),
+      llvm::GlobalValue::InternalLinkage, "multiuse_phi_fn", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::BasicBlock *left = llvm::BasicBlock::Create(context, "left", function);
+  llvm::BasicBlock *right =
+      llvm::BasicBlock::Create(context, "right", function);
+  llvm::BasicBlock *join = llvm::BasicBlock::Create(context, "join", function);
+  builder.SetInsertPoint(entry);
+  builder.CreateCondBr(function->getArg(0), left, right);
+  builder.SetInsertPoint(left);
+  builder.CreateBr(join);
+  builder.SetInsertPoint(right);
+  builder.CreateBr(join);
+  builder.SetInsertPoint(join);
+  llvm::PHINode *phi = builder.CreatePHI(i32, 2, "addr");
+  phi->addIncoming(llvm::ConstantInt::get(i32, 0x6340), left);
+  phi->addIncoming(llvm::ConstantInt::get(i32, 0x6368), right);
+  auto *widePhi = llvm::cast<llvm::ZExtInst>(
+      builder.CreateZExt(phi, i64, "wide", /*IsNonNeg=*/true));
+  builder.CreateCall(sinkI64, {widePhi});
+  auto *sum = llvm::cast<llvm::Instruction>(
+      builder.CreateAdd(phi, llvm::ConstantInt::get(i32, 1), "sum"));
+  llvm::Value *wideSum = builder.CreateZExt(sum, i64, "wide.sum");
+  builder.CreateCall(sinkI64, {wideSum});
+  builder.CreateRetVoid();
+
+  NativeRodataMaterializeOptions options;
+  options.Resolver = &resolver;
+  NativeRodataMaterializeSummary summary =
+      runNativeRodataMaterialize(module, options);
+
+  ok &= expect(summary.StringGlobalsCreated == 0,
+               "multi-use narrow phi creates no string globals");
+  ok &= expect(module.getNamedGlobal(".str.6340") == nullptr &&
+                   module.getNamedGlobal(".str.6368") == nullptr,
+               "multi-use narrow phi strings not materialized");
+  ok &= expect(isConstantIntValue(phi->getIncomingValue(0), 0x6340) &&
+                   isConstantIntValue(phi->getIncomingValue(1), 0x6368),
+               "multi-use narrow phi incoming constants preserved");
+  ok &= expect(widePhi->getOperand(0) == phi && sum->getOperand(0) == phi,
+               "multi-use narrow phi uses remain attached to phi");
+  ok &= expect(widePhi->hasNonNeg(),
+               "unrewritten multi-use zext keeps its existing nneg flag");
+
+  std::string verifyMessage;
+  llvm::raw_string_ostream verifyStream(verifyMessage);
+  bool verifyFailed = llvm::verifyModule(module, &verifyStream);
+  verifyStream.flush();
+  ok &= expect(!verifyFailed, "multi-use module verifies");
+  if (verifyFailed) {
+    std::cerr << verifyMessage << '\n';
+  }
+  return ok;
+}
+
+bool testNarrowAddressPhiCycles() {
+  bool ok = true;
+  llvm::LLVMContext context;
+  llvm::Module module("rodata-narrow-address-phicycles", context);
+  module.setDataLayout("e-p:64:64");
+
+  constexpr uint64_t DataStart = 0x6300;
+  std::vector<uint8_t> segmentBytes(0x140, 0);
+  putString(segmentBytes, DataStart, 0x6340, "self-loop sink string");
+  putString(segmentBytes, DataStart, 0x6368, "mutual-loop sink string");
+  putString(segmentBytes, DataStart, 0x63a0, "self-loop no-sink string");
+  putString(segmentBytes, DataStart, 0x63c0, "mutual-loop no-sink string");
+
+  NativeAddressResolver resolver;
+  resolver.setPointerByteSize(8);
+  resolver.addReadOnlyMemorySegment(DataStart, segmentBytes);
+  resolver.addImmutableDataRange(DataStart, segmentBytes.size());
+
+  llvm::Type *i1 = llvm::Type::getInt1Ty(context);
+  llvm::Type *i32 = llvm::Type::getInt32Ty(context);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::Type *voidTy = llvm::Type::getVoidTy(context);
+  llvm::Function *sinkI64 = llvm::Function::Create(
+      llvm::FunctionType::get(voidTy, {i64}, false),
+      llvm::GlobalValue::ExternalLinkage, "sink_i64", module);
+  llvm::IRBuilder<> builder(context);
+
+  // Self-loop phi with no sink: traversal must terminate and reject.
+  llvm::Function *selfNoSinkFn = llvm::Function::Create(
+      llvm::FunctionType::get(voidTy, {i1}, false),
+      llvm::GlobalValue::InternalLinkage, "self_loop_no_sink_fn", module);
+  llvm::BasicBlock *selfNoSinkEntry =
+      llvm::BasicBlock::Create(context, "entry", selfNoSinkFn);
+  llvm::BasicBlock *selfNoSinkLoop =
+      llvm::BasicBlock::Create(context, "loop", selfNoSinkFn);
+  llvm::BasicBlock *selfNoSinkExit =
+      llvm::BasicBlock::Create(context, "exit", selfNoSinkFn);
+  builder.SetInsertPoint(selfNoSinkEntry);
+  builder.CreateBr(selfNoSinkLoop);
+  builder.SetInsertPoint(selfNoSinkLoop);
+  llvm::PHINode *selfNoSinkPhi = builder.CreatePHI(i32, 2, "addr");
+  selfNoSinkPhi->addIncoming(llvm::ConstantInt::get(i32, 0x63a0),
+                             selfNoSinkEntry);
+  selfNoSinkPhi->addIncoming(selfNoSinkPhi, selfNoSinkLoop);
+  builder.CreateCondBr(selfNoSinkFn->getArg(0), selfNoSinkLoop,
+                       selfNoSinkExit);
+  builder.SetInsertPoint(selfNoSinkExit);
+  builder.CreateRetVoid();
+
+  // Self-loop phi with a zext->call sink: traversal terminates and rewrites.
+  llvm::Function *selfSinkFn = llvm::Function::Create(
+      llvm::FunctionType::get(voidTy, {i1}, false),
+      llvm::GlobalValue::InternalLinkage, "self_loop_sink_fn", module);
+  llvm::BasicBlock *selfSinkEntry =
+      llvm::BasicBlock::Create(context, "entry", selfSinkFn);
+  llvm::BasicBlock *selfSinkLoop =
+      llvm::BasicBlock::Create(context, "loop", selfSinkFn);
+  llvm::BasicBlock *selfSinkExit =
+      llvm::BasicBlock::Create(context, "exit", selfSinkFn);
+  builder.SetInsertPoint(selfSinkEntry);
+  builder.CreateBr(selfSinkLoop);
+  builder.SetInsertPoint(selfSinkLoop);
+  llvm::PHINode *selfSinkPhi = builder.CreatePHI(i32, 2, "addr");
+  selfSinkPhi->addIncoming(llvm::ConstantInt::get(i32, 0x6340),
+                           selfSinkEntry);
+  selfSinkPhi->addIncoming(selfSinkPhi, selfSinkLoop);
+  auto *selfSinkWide = llvm::cast<llvm::ZExtInst>(
+      builder.CreateZExt(selfSinkPhi, i64, "wide", /*IsNonNeg=*/true));
+  builder.CreateCall(sinkI64, {selfSinkWide});
+  builder.CreateCondBr(selfSinkFn->getArg(0), selfSinkLoop, selfSinkExit);
+  builder.SetInsertPoint(selfSinkExit);
+  builder.CreateRetVoid();
+
+  // Mutual-loop phis with no sink: traversal must terminate and reject.
+  llvm::Function *mutualNoSinkFn = llvm::Function::Create(
+      llvm::FunctionType::get(voidTy, {i1}, false),
+      llvm::GlobalValue::InternalLinkage, "mutual_loop_no_sink_fn", module);
+  llvm::BasicBlock *mutualNoSinkEntry =
+      llvm::BasicBlock::Create(context, "entry", mutualNoSinkFn);
+  llvm::BasicBlock *mutualNoSinkLeft =
+      llvm::BasicBlock::Create(context, "left", mutualNoSinkFn);
+  llvm::BasicBlock *mutualNoSinkRight =
+      llvm::BasicBlock::Create(context, "right", mutualNoSinkFn);
+  llvm::BasicBlock *mutualNoSinkExit =
+      llvm::BasicBlock::Create(context, "exit", mutualNoSinkFn);
+  builder.SetInsertPoint(mutualNoSinkEntry);
+  builder.CreateBr(mutualNoSinkLeft);
+  builder.SetInsertPoint(mutualNoSinkLeft);
+  llvm::PHINode *mutualNoSinkA = builder.CreatePHI(i32, 2, "a");
+  mutualNoSinkA->addIncoming(llvm::ConstantInt::get(i32, 0x63c0),
+                             mutualNoSinkEntry);
+  builder.CreateBr(mutualNoSinkRight);
+  builder.SetInsertPoint(mutualNoSinkRight);
+  llvm::PHINode *mutualNoSinkB = builder.CreatePHI(i32, 1, "b");
+  mutualNoSinkB->addIncoming(mutualNoSinkA, mutualNoSinkLeft);
+  mutualNoSinkA->addIncoming(mutualNoSinkB, mutualNoSinkRight);
+  builder.CreateCondBr(mutualNoSinkFn->getArg(0), mutualNoSinkLeft,
+                       mutualNoSinkExit);
+  builder.SetInsertPoint(mutualNoSinkExit);
+  builder.CreateRetVoid();
+
+  // Mutual-loop phis with a zext->call sink: traversal terminates and rewrites.
+  llvm::Function *mutualSinkFn = llvm::Function::Create(
+      llvm::FunctionType::get(voidTy, {i1}, false),
+      llvm::GlobalValue::InternalLinkage, "mutual_loop_sink_fn", module);
+  llvm::BasicBlock *mutualSinkEntry =
+      llvm::BasicBlock::Create(context, "entry", mutualSinkFn);
+  llvm::BasicBlock *mutualSinkLeft =
+      llvm::BasicBlock::Create(context, "left", mutualSinkFn);
+  llvm::BasicBlock *mutualSinkRight =
+      llvm::BasicBlock::Create(context, "right", mutualSinkFn);
+  llvm::BasicBlock *mutualSinkExit =
+      llvm::BasicBlock::Create(context, "exit", mutualSinkFn);
+  builder.SetInsertPoint(mutualSinkEntry);
+  builder.CreateBr(mutualSinkLeft);
+  builder.SetInsertPoint(mutualSinkLeft);
+  llvm::PHINode *mutualSinkA = builder.CreatePHI(i32, 2, "a");
+  mutualSinkA->addIncoming(llvm::ConstantInt::get(i32, 0x6368),
+                           mutualSinkEntry);
+  builder.CreateBr(mutualSinkRight);
+  builder.SetInsertPoint(mutualSinkRight);
+  llvm::PHINode *mutualSinkB = builder.CreatePHI(i32, 1, "b");
+  mutualSinkB->addIncoming(mutualSinkA, mutualSinkLeft);
+  mutualSinkA->addIncoming(mutualSinkB, mutualSinkRight);
+  auto *mutualSinkWide = llvm::cast<llvm::ZExtInst>(
+      builder.CreateZExt(mutualSinkB, i64, "wide", /*IsNonNeg=*/true));
+  builder.CreateCall(sinkI64, {mutualSinkWide});
+  builder.CreateCondBr(mutualSinkFn->getArg(0), mutualSinkLeft,
+                       mutualSinkExit);
+  builder.SetInsertPoint(mutualSinkExit);
+  builder.CreateRetVoid();
+
+  NativeRodataMaterializeOptions options;
+  options.Resolver = &resolver;
+  NativeRodataMaterializeSummary summary =
+      runNativeRodataMaterialize(module, options);
+
+  ok &= expect(summary.StringGlobalsCreated == 2,
+               "phi cycle test creates only the two sink strings");
+  ok &= expect(module.getNamedGlobal(".str.63a0") == nullptr,
+               "self-loop phi without sink rejected");
+  ok &= expect(module.getNamedGlobal(".str.63c0") == nullptr,
+               "mutual-loop phi without sink rejected");
+  ok &= expect(isConstantIntValue(selfNoSinkPhi->getIncomingValue(0),
+                                  0x63a0) &&
+                   selfNoSinkPhi->getIncomingValue(1) == selfNoSinkPhi,
+               "self-loop no-sink phi preserved");
+  ok &= expect(isConstantIntValue(mutualNoSinkA->getIncomingValue(0),
+                                  0x63c0) &&
+                   mutualNoSinkA->getIncomingValue(1) == mutualNoSinkB,
+               "mutual-loop no-sink phis preserved");
+  ok &= expect(ptrToIntGlobal(selfSinkPhi->getIncomingValue(0), ".str.6340",
+                              32) != nullptr &&
+                   selfSinkPhi->getIncomingValue(1) == selfSinkPhi,
+               "self-loop with sink phi rewritten and cycle preserved");
+  ok &= expect(ptrToIntGlobal(mutualSinkA->getIncomingValue(0), ".str.6368",
+                              32) != nullptr &&
+                   mutualSinkA->getIncomingValue(1) == mutualSinkB,
+               "mutual-loop with sink phi rewritten and cycle preserved");
+  ok &= expect(!selfSinkWide->hasNonNeg(),
+               "self-loop downstream zext nneg flag cleared");
+  ok &= expect(!mutualSinkWide->hasNonNeg(),
+               "mutual-loop downstream zext nneg flag cleared");
+
+  std::string verifyMessage;
+  llvm::raw_string_ostream verifyStream(verifyMessage);
+  bool verifyFailed = llvm::verifyModule(module, &verifyStream);
+  verifyStream.flush();
+  ok &= expect(!verifyFailed, "phi cycle module verifies");
+  if (verifyFailed) {
+    std::cerr << verifyMessage << '\n';
+  }
+  return ok;
+}
+
+bool testNarrowAddressRejectsNonZeroAddressSpace() {
+  bool ok = true;
+  llvm::LLVMContext context;
+  llvm::Module module("rodata-narrow-address-addrspace", context);
+  module.setDataLayout("e-p:64:64");
+
+  constexpr uint64_t DataStart = 0x6300;
+  std::vector<uint8_t> segmentBytes(0x100, 0);
+  putString(segmentBytes, DataStart, 0x6340, "as1 narrow phi string zero");
+  putString(segmentBytes, DataStart, 0x6368, "as1 narrow phi string one");
+  putString(segmentBytes, DataStart, 0x63a0, "as1 direct inttoptr string");
+
+  NativeAddressResolver resolver;
+  resolver.setPointerByteSize(8);
+  resolver.addReadOnlyMemorySegment(DataStart, segmentBytes);
+  resolver.addImmutableDataRange(DataStart, segmentBytes.size());
+
+  llvm::Type *i1 = llvm::Type::getInt1Ty(context);
+  llvm::Type *i32 = llvm::Type::getInt32Ty(context);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::Type *voidTy = llvm::Type::getVoidTy(context);
+  llvm::PointerType *ptrAs1 = llvm::PointerType::get(context, 1);
+  llvm::Function *sinkAs1 = llvm::Function::Create(
+      llvm::FunctionType::get(voidTy, {ptrAs1}, false),
+      llvm::GlobalValue::ExternalLinkage, "sink_as1", module);
+  llvm::IRBuilder<> builder(context);
+
+  // Narrow phi feeding `inttoptr i32 ... to ptr addrspace(1)`.
+  llvm::Function *phiFn = llvm::Function::Create(
+      llvm::FunctionType::get(voidTy, {i1}, false),
+      llvm::GlobalValue::InternalLinkage, "as1_narrow_phi_fn", module);
+  llvm::BasicBlock *phiEntry =
+      llvm::BasicBlock::Create(context, "entry", phiFn);
+  llvm::BasicBlock *phiLeft =
+      llvm::BasicBlock::Create(context, "left", phiFn);
+  llvm::BasicBlock *phiRight =
+      llvm::BasicBlock::Create(context, "right", phiFn);
+  llvm::BasicBlock *phiJoin =
+      llvm::BasicBlock::Create(context, "join", phiFn);
+  builder.SetInsertPoint(phiEntry);
+  builder.CreateCondBr(phiFn->getArg(0), phiLeft, phiRight);
+  builder.SetInsertPoint(phiLeft);
+  builder.CreateBr(phiJoin);
+  builder.SetInsertPoint(phiRight);
+  builder.CreateBr(phiJoin);
+  builder.SetInsertPoint(phiJoin);
+  llvm::PHINode *phi = builder.CreatePHI(i32, 2, "addr");
+  phi->addIncoming(llvm::ConstantInt::get(i32, 0x6340), phiLeft);
+  phi->addIncoming(llvm::ConstantInt::get(i32, 0x6368), phiRight);
+  auto *phiAs1 = new llvm::IntToPtrInst(phi, ptrAs1, "itp.as1", phiJoin);
+  builder.CreateCall(sinkAs1, {phiAs1});
+  builder.CreateRetVoid();
+
+  // Wide path: `zext i32 <const> to i64` feeding `inttoptr ... to AS1`.
+  llvm::Function *zextFn = llvm::Function::Create(
+      llvm::FunctionType::get(voidTy, {}, false),
+      llvm::GlobalValue::InternalLinkage, "as1_wide_zext_fn", module);
+  llvm::BasicBlock *zextEntry =
+      llvm::BasicBlock::Create(context, "entry", zextFn);
+  auto *wideZext = new llvm::ZExtInst(llvm::ConstantInt::get(i32, 0x6368),
+                                      i64, "wide", zextEntry);
+  auto *wideAs1 =
+      new llvm::IntToPtrInst(wideZext, ptrAs1, "itp.as1", zextEntry);
+  builder.SetInsertPoint(zextEntry);
+  builder.CreateCall(sinkAs1, {wideAs1});
+  builder.CreateRetVoid();
+
+  // Direct `inttoptr i32 <const> to ptr addrspace(1)`.
+  llvm::Function *directFn = llvm::Function::Create(
+      llvm::FunctionType::get(voidTy, {}, false),
+      llvm::GlobalValue::InternalLinkage, "as1_direct_inttoptr_fn", module);
+  llvm::BasicBlock *directEntry =
+      llvm::BasicBlock::Create(context, "entry", directFn);
+  auto *directAs1 = new llvm::IntToPtrInst(
+      llvm::ConstantInt::get(i32, 0x63a0), ptrAs1, "itp.as1", directEntry);
+  builder.SetInsertPoint(directEntry);
+  builder.CreateCall(sinkAs1, {directAs1});
+  builder.CreateRetVoid();
+
+  NativeRodataMaterializeOptions options;
+  options.Resolver = &resolver;
+  NativeRodataMaterializeSummary summary =
+      runNativeRodataMaterialize(module, options);
+
+  ok &= expect(summary.StringGlobalsCreated == 0 &&
+                   summary.IntToPtrRewritten == 0,
+               "non-zero address space inttoptr creates no rewrite");
+  ok &= expect(module.getNamedGlobal(".str.6340") == nullptr &&
+                   module.getNamedGlobal(".str.6368") == nullptr &&
+                   module.getNamedGlobal(".str.63a0") == nullptr,
+               "non-zero address space strings not materialized");
+  ok &= expect(isConstantIntValue(phi->getIncomingValue(0), 0x6340) &&
+                   isConstantIntValue(phi->getIncomingValue(1), 0x6368),
+               "narrow phi incoming constants preserved for AS1 inttoptr");
+  ok &= expect(isConstantIntValue(wideZext->getOperand(0), 0x6368),
+               "wide zext operand preserved for AS1 inttoptr");
+  ok &= expect(isConstantIntValue(directAs1->getOperand(0), 0x63a0),
+               "direct AS1 inttoptr operand preserved");
+
+  std::string verifyMessage;
+  llvm::raw_string_ostream verifyStream(verifyMessage);
+  bool verifyFailed = llvm::verifyModule(module, &verifyStream);
+  verifyStream.flush();
+  ok &= expect(!verifyFailed, "addrspace module verifies");
+  if (verifyFailed) {
+    std::cerr << verifyMessage << '\n';
+  }
+  return ok;
+}
+
 bool testPipelineIntegration() {
   bool ok = true;
   NativeConfig defaultConfig = defaultNativeConfig(NativePipelineInput::Binary);
@@ -1104,6 +1883,11 @@ int main() {
   ok &= testConstantExprSkippedAndOverride();
   ok &= testConstantExprGlobalInitializerUntouched();
   ok &= testPointerWidth32();
+  ok &= testNarrowAddressPhiSelectMaterialization();
+  ok &= testNarrowAddressClearsZExtNonNeg();
+  ok &= testNarrowAddressMultiUseRejectsMaterialization();
+  ok &= testNarrowAddressPhiCycles();
+  ok &= testNarrowAddressRejectsNonZeroAddressSpace();
   ok &= testPipelineIntegration();
   return ok ? 0 : 1;
 }
