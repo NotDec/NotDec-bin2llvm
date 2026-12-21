@@ -1667,6 +1667,46 @@ bool PcodeLowerer::lowerCallOther(const PcodeOpView &op, std::string &errorMessa
       }
     }
 
+    // x86 SSE2 pshuflw (Sleigh userop 155): shuffle the low four 16-bit words
+    // of src according to imm8 while copying the high four words of src
+    // unchanged.  The old dst operand (Inputs[1]) is only the overwritten
+    // destination and does not contribute to the result.  Shape mismatches or
+    // a non-constant imm8 conservatively fall back to the unknown-userop
+    // placeholder.
+    if (isUserOp(op, "pshuflw", 155)) {
+      if (!op.Output || op.Output->Size != 16 || op.Inputs.size() != 4 ||
+          op.Inputs[1].Size != 16 || op.Inputs[2].Size != 16 ||
+          op.Inputs[3].Size == 0) {
+        return lowerUnknownUserOp(op, errorMessage);
+      }
+      // 真实 SLEIGH pshuflw 的 imm8 恒为 const varnode；非常量直接回退，
+      // 不在此处投机读操作数，避免产生多余的 dead load / unknown 副作用。
+      if (op.Inputs[3].Space != "const") {
+        return lowerUnknownUserOp(op, errorMessage);
+      }
+      const uint64_t imm8 = op.Inputs[3].Offset & 0xff;
+
+      llvm::Type *wordVectorType =
+          llvm::FixedVectorType::get(llvm::IntegerType::get(Context, 16), 8);
+      llvm::Value *src = read(op.Inputs[2]);
+      llvm::Value *srcWords = Builder.CreateBitCast(src, wordVectorType);
+      std::vector<int> mask = {
+          static_cast<int>(imm8 & 3),
+          static_cast<int>((imm8 >> 2) & 3),
+          static_cast<int>((imm8 >> 4) & 3),
+          static_cast<int>((imm8 >> 6) & 3),
+          4,
+          5,
+          6,
+          7,
+      };
+      llvm::Value *shuffled = Builder.CreateShuffleVector(
+          srcWords, llvm::PoisonValue::get(wordVectorType), mask);
+      write(*op.Output,
+            Builder.CreateBitCast(shuffled, intType(op.Output->Size)));
+      return true;
+    }
+
     // 其余 userop 还没建模：专用命名占位 + warning。
     return lowerUnknownUserOp(op, errorMessage);
   }

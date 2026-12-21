@@ -1012,6 +1012,340 @@ bool testPackssMalformedShapeFallsBackToUnknownUserOp() {
   return true;
 }
 
+struct PshuflwCase {
+  const char *functionName;
+  uint8_t imm8;
+  uint64_t dstLow;
+  uint64_t dstHigh;
+  uint64_t srcLow;
+  uint64_t srcHigh;
+  uint64_t expectedLow;
+  uint64_t expectedHigh;
+};
+
+bool runPshuflwCase(const PshuflwCase &testCase) {
+  llvm::LLVMContext context;
+  notdec::bin2llvm::PcodeProgram program;
+  addX64Registers(program);
+  program.UserOpNames.resize(216);
+  program.UserOpNames[155] = "pshuflw";
+
+  const notdec::bin2llvm::VarnodeView dst = uniqueVarnode(0x100, 16);
+  const notdec::bin2llvm::VarnodeView src = uniqueVarnode(0x140, 16);
+  const notdec::bin2llvm::VarnodeView out = uniqueVarnode(0x180, 16);
+  appendPackedConstant(program, dst, 16, testCase.dstLow, testCase.dstHigh);
+
+  notdec::bin2llvm::PcodeOpView callOther;
+  callOther.Address = 0x2000;
+  callOther.InstructionSize = 4;
+  callOther.Opcode = notdec::bin2llvm::PcodeOpcode::CallOther;
+  callOther.OpcodeName = "CALLOTHER";
+  callOther.Output = out;
+  callOther.Inputs.push_back(constVarnode(155, 4));
+  callOther.Inputs.push_back(dst);
+  callOther.Inputs.push_back(src);
+  callOther.Inputs.push_back(constVarnode(testCase.imm8, 8));
+  program.Ops.push_back(callOther);
+  program.Ops.push_back(returnOp(0x2004));
+
+  notdec::bin2llvm::PcodeLoweringConfig config;
+  config.EntryFunctionName = testCase.functionName;
+  std::string errorMessage;
+  std::unique_ptr<llvm::Module> module =
+      notdec::bin2llvm::buildPcodeModule(context, program, config, errorMessage);
+  if (!expect(module != nullptr, errorMessage)) {
+    return false;
+  }
+  llvm::Function *function = module->getFunction(config.EntryFunctionName);
+  if (!expect(function != nullptr, "pshuflw function is missing")) {
+    return false;
+  }
+  const bool verified = !llvm::verifyModule(*module, &llvm::errs());
+
+  bool hasPlaceholder = false;
+  for (llvm::Function &candidate : *module) {
+    hasPlaceholder |=
+        candidate.getName().contains("notdec.register.userop.pshuflw");
+  }
+
+  auto *wordVectorType = llvm::FixedVectorType::get(
+      llvm::IntegerType::get(context, 16), 8);
+  auto *resultType = llvm::IntegerType::get(context, 128);
+
+  std::vector<int> expectedMask = {
+      static_cast<int>(testCase.imm8 & 3),
+      static_cast<int>((testCase.imm8 >> 2) & 3),
+      static_cast<int>((testCase.imm8 >> 4) & 3),
+      static_cast<int>((testCase.imm8 >> 6) & 3),
+      4,
+      5,
+      6,
+      7};
+
+  llvm::BitCastInst *srcBitCast = nullptr;
+  llvm::ShuffleVectorInst *shuffle = nullptr;
+  llvm::BitCastInst *resultBitCast = nullptr;
+  bool shuffleMaskOk = false;
+  bool shufflePoisonOk = false;
+  unsigned shuffleCount = 0;
+  for (llvm::BasicBlock &block : *function) {
+    for (llvm::Instruction &instruction : block.instructionsWithoutDebug()) {
+      if (auto *shuffleInst =
+              llvm::dyn_cast<llvm::ShuffleVectorInst>(&instruction)) {
+        ++shuffleCount;
+        shuffle = shuffleInst;
+        shufflePoisonOk =
+            llvm::isa<llvm::PoisonValue>(shuffleInst->getOperand(1));
+        llvm::ArrayRef<int> mask = shuffleInst->getShuffleMask();
+        bool maskOk = shuffleInst->getType() == wordVectorType &&
+                      mask.size() == expectedMask.size();
+        for (size_t lane = 0; maskOk && lane < mask.size(); ++lane) {
+          maskOk = mask[lane] == expectedMask[lane];
+        }
+        shuffleMaskOk |= maskOk;
+      }
+      if (auto *bitCast = llvm::dyn_cast<llvm::BitCastInst>(&instruction)) {
+        if (bitCast->getOperand(0)->getType() == resultType &&
+            bitCast->getType() == wordVectorType) {
+          srcBitCast = bitCast;
+        }
+        if (bitCast->getOperand(0)->getType() == wordVectorType &&
+            bitCast->getType() == resultType) {
+          resultBitCast = bitCast;
+        }
+      }
+    }
+  }
+
+  const bool srcBitCastOk = srcBitCast != nullptr;
+  const bool resultBitCastOk = resultBitCast != nullptr;
+  const bool shuffleOperandsOk =
+      srcBitCastOk && shuffle != nullptr &&
+      shuffle->getOperand(0) == srcBitCast &&
+      resultBitCastOk && resultBitCast->getOperand(0) == shuffle;
+  llvm::Constant *folded = nullptr;
+  bool foldedMatches = false;
+  if (shuffleOperandsOk) {
+    // Substitute the concrete src constant into the emitted shuffle chain and
+    // constant-fold it to check the exact shuffled bit pattern.
+    srcBitCast->setOperand(
+        0, llvm::ConstantInt::get(
+               resultType,
+               packedExpectedBits(128, testCase.srcLow, testCase.srcHigh)));
+    folded = foldFunctionOutput(*function, resultBitCast);
+    if (auto *foldedInt = llvm::dyn_cast_or_null<llvm::ConstantInt>(folded)) {
+      llvm::APInt expected =
+          packedExpectedBits(128, testCase.expectedLow, testCase.expectedHigh);
+      foldedMatches = foldedInt->getValue() == expected;
+    }
+  }
+
+  return expect(verified, "module failed verifier after pshuflw lowering") &&
+         expect(!hasPlaceholder,
+                "pshuflw still emitted a notdec.register.userop.pshuflw "
+                "placeholder") &&
+         expect(srcBitCastOk,
+                "pshuflw did not bitcast the source to <8 x i16>") &&
+         expect(shuffleCount == 1 && shuffleMaskOk,
+                "pshuflw did not emit the expected <8 x i16> shufflevector") &&
+         expect(shufflePoisonOk,
+                "pshuflw shufflevector did not use a poison second operand") &&
+         expect(shuffleOperandsOk,
+                "pshuflw shuffle chain did not connect src bitcast, "
+                "shufflevector and result bitcast") &&
+         expect(resultBitCastOk,
+                "pshuflw did not bitcast the shuffled vector back to i128") &&
+         expect(foldedMatches,
+                "pshuflw constant-folded result does not match the expected "
+                "bit pattern");
+}
+
+// pshuflw imm8=0x00 broadcasts src word 0 across the low four words while the
+// high four words come from src high half (src != dst).
+bool testPshuflwBroadcastLowWord() {
+  return runPshuflwCase(
+      {"pshuflw_broadcast", 0x00,
+       0x4444333322221111ULL, 0x8888777766665555ULL,
+       0x4000300020001000ULL, 0xd000c000b000a000ULL,
+       0x1000100010001000ULL, 0xd000c000b000a000ULL});
+}
+
+// pshuflw imm8=0x1b reverses the low four src words: mask [3,2,1,0,4,5,6,7].
+bool testPshuflwReverseLowWords() {
+  return runPshuflwCase(
+      {"pshuflw_reverse", 0x1b,
+       0x4444333322221111ULL, 0x8888777766665555ULL,
+       0x4000300020001000ULL, 0xd000c000b000a000ULL,
+       0x1000200030004000ULL, 0xd000c000b000a000ULL});
+}
+
+// pshuflw imm8=0xb1 exercises imm8[7:6]=0b10 for lane 3:
+// bits[7:6]=2, bits[5:4]=3, bits[3:2]=0, bits[1:0]=1 -> mask [1,0,3,2,4,5,6,7].
+bool testPshuflwImm8HighBitsSelectChannels() {
+  return runPshuflwCase(
+      {"pshuflw_high_bits", 0xb1,
+       0x4444333322221111ULL, 0x8888777766665555ULL,
+       0x4000300020001000ULL, 0xd000c000b000a000ULL,
+       0x3000400010002000ULL, 0xd000c000b000a000ULL});
+}
+
+bool testPshuflwMalformedShapeFallsBackToUnknownUserOp() {
+  struct Case {
+    const char *functionName;
+    uint32_t outputSize;
+    uint32_t dstSize;
+    uint32_t srcSize;
+    bool includeImm;
+    bool immIsConstant;
+    uint32_t immSize;
+    const char *expectedPlaceholder;
+    unsigned expectedUnknownCalls;
+  };
+  const Case cases[] = {
+      {"pshuflw_nonconstant_imm", 16, 16, 16, true, false, 8,
+       "notdec.register.userop.pshuflw.i128.i128.i128.i64", 1},
+      {"pshuflw_output_width_mismatch", 8, 16, 16, true, true, 8,
+       "notdec.register.userop.pshuflw.i64.i128.i128.i64", 0},
+      {"pshuflw_dst_width_mismatch", 16, 8, 16, true, true, 8,
+       "notdec.register.userop.pshuflw.i128.i64.i128.i64", 0},
+      {"pshuflw_src_width_mismatch", 16, 16, 8, true, true, 8,
+       "notdec.register.userop.pshuflw.i128.i128.i64.i64", 0},
+      {"pshuflw_missing_imm", 16, 16, 16, false, true, 0,
+       "notdec.register.userop.pshuflw.i128.i128.i128", 0},
+  };
+  for (const Case &testCase : cases) {
+    llvm::LLVMContext context;
+    notdec::bin2llvm::PcodeProgram program;
+    addX64Registers(program);
+    program.UserOpNames.resize(216);
+    program.UserOpNames[155] = "pshuflw";
+
+    const notdec::bin2llvm::VarnodeView dst =
+        uniqueVarnode(0x100, testCase.dstSize);
+    const notdec::bin2llvm::VarnodeView src =
+        uniqueVarnode(0x140, testCase.srcSize);
+    // Materialize dst/src so the only notdec.unknown call can come from the
+    // non-constant imm operand, making speculative reads directly observable.
+    appendPackedConstant(program, dst, testCase.dstSize, 0, 0);
+    appendPackedConstant(program, src, testCase.srcSize, 0, 0);
+
+    notdec::bin2llvm::PcodeOpView callOther;
+    callOther.Address = 0x2000;
+    callOther.InstructionSize = 4;
+    callOther.Opcode = notdec::bin2llvm::PcodeOpcode::CallOther;
+    callOther.OpcodeName = "CALLOTHER";
+    callOther.Output = uniqueVarnode(0x180, testCase.outputSize);
+    callOther.Inputs.push_back(constVarnode(155, 4));
+    callOther.Inputs.push_back(dst);
+    callOther.Inputs.push_back(src);
+    if (testCase.includeImm) {
+      callOther.Inputs.push_back(
+          testCase.immIsConstant
+              ? constVarnode(0x1b, testCase.immSize)
+              : uniqueVarnode(0x300, testCase.immSize));
+    }
+    program.Ops.push_back(callOther);
+    program.Ops.push_back(returnOp(0x2004));
+
+    notdec::bin2llvm::PcodeLoweringConfig config;
+    config.EntryFunctionName = testCase.functionName;
+    std::string errorMessage;
+    std::unique_ptr<llvm::Module> module =
+        notdec::bin2llvm::buildPcodeModule(context, program, config,
+                                           errorMessage);
+    if (!expect(module != nullptr, errorMessage)) {
+      return false;
+    }
+    bool hasVectorLowering = false;
+    unsigned unknownCalls = 0;
+    unsigned deadUnknownCalls = 0;
+    for (llvm::Function &candidate : *module) {
+      for (llvm::BasicBlock &block : candidate) {
+        for (llvm::Instruction &instruction :
+             block.instructionsWithoutDebug()) {
+          hasVectorLowering |=
+              llvm::isa<llvm::ShuffleVectorInst>(&instruction);
+          auto *call = llvm::dyn_cast<llvm::CallBase>(&instruction);
+          if (call != nullptr && call->getCalledFunction() != nullptr &&
+              call->getCalledFunction()->getName().starts_with(
+                  "notdec.unknown")) {
+            ++unknownCalls;
+            deadUnknownCalls += call->use_empty() ? 1 : 0;
+          }
+        }
+      }
+    }
+    bool ok =
+        expect(
+            module->getFunction(testCase.expectedPlaceholder) != nullptr,
+            "malformed pshuflw did not fall back to the unknown userop "
+            "placeholder") &&
+        expect(!hasVectorLowering,
+               "malformed pshuflw still emitted vector lowering") &&
+        expect(unknownCalls == testCase.expectedUnknownCalls &&
+                   unknownCalls <= 1,
+               "malformed pshuflw emitted unexpected notdec.unknown calls") &&
+        expect(deadUnknownCalls == 0,
+               "malformed pshuflw emitted a dead notdec.unknown call") &&
+        expect(!llvm::verifyModule(*module, &llvm::errs()),
+               "module failed verifier after malformed pshuflw fallback");
+    if (!ok) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool testPshuflwNameMismatchFallsBackToUnknownUserOp() {
+  llvm::LLVMContext context;
+  notdec::bin2llvm::PcodeProgram program;
+  addX64Registers(program);
+  program.UserOpNames.resize(216);
+  program.UserOpNames[155] = "NEON_fcmgt";
+
+  notdec::bin2llvm::PcodeOpView callOther;
+  callOther.Address = 0x2000;
+  callOther.InstructionSize = 4;
+  callOther.Opcode = notdec::bin2llvm::PcodeOpcode::CallOther;
+  callOther.OpcodeName = "CALLOTHER";
+  callOther.Output = uniqueVarnode(0x180, 16);
+  callOther.Inputs.push_back(constVarnode(155, 4));
+  callOther.Inputs.push_back(uniqueVarnode(0x100, 16));
+  callOther.Inputs.push_back(uniqueVarnode(0x140, 16));
+  callOther.Inputs.push_back(constVarnode(0x1b, 8));
+  program.Ops.push_back(callOther);
+  program.Ops.push_back(returnOp(0x2004));
+
+  notdec::bin2llvm::PcodeLoweringConfig config;
+  config.EntryFunctionName = "pshuflw_neon_fcmgt_name_mismatch";
+  std::string errorMessage;
+  std::unique_ptr<llvm::Module> module =
+      notdec::bin2llvm::buildPcodeModule(context, program, config, errorMessage);
+  if (!expect(module != nullptr, errorMessage)) {
+    return false;
+  }
+  llvm::Function *function = module->getFunction(config.EntryFunctionName);
+  if (!expect(function != nullptr, "mismatched userop function is missing")) {
+    return false;
+  }
+  bool hasVectorLowering = false;
+  for (llvm::BasicBlock &block : *function) {
+    for (llvm::Instruction &instruction : block.instructionsWithoutDebug()) {
+      hasVectorLowering |= llvm::isa<llvm::ShuffleVectorInst>(&instruction);
+    }
+  }
+  return expect(
+             module->getFunction(
+                 "notdec.register.userop.NEON_fcmgt.i128.i128.i128.i64") !=
+                 nullptr,
+             "NEON_fcmgt at userop index 155 must not be lowered as pshuflw") &&
+         expect(!hasVectorLowering,
+                "NEON_fcmgt at userop index 155 emitted pshuflw vector "
+                "lowering") &&
+         expect(!llvm::verifyModule(*module, &llvm::errs()),
+                "module failed verifier after NEON_fcmgt name mismatch");
+}
+
 bool testUnreachablePcodeBlocksAreRemoved() {
   llvm::LLVMContext context;
   notdec::bin2llvm::PcodeProgram program;
@@ -6106,6 +6440,11 @@ int main() {
   ok &= testPacksswb128BitLowersToVectorSemantics();
   ok &= testPacksswb64BitLowersToVectorSemantics();
   ok &= testPackssMalformedShapeFallsBackToUnknownUserOp();
+  ok &= testPshuflwBroadcastLowWord();
+  ok &= testPshuflwReverseLowWords();
+  ok &= testPshuflwImm8HighBitsSelectChannels();
+  ok &= testPshuflwMalformedShapeFallsBackToUnknownUserOp();
+  ok &= testPshuflwNameMismatchFallsBackToUnknownUserOp();
   ok &= testIntraInstructionLoopUniqueBackEdge();
   ok &= testBitScanBsr64ZeroPreservesDestination();
   ok &= testBitScanBsf64ZeroPreservesDestination();
