@@ -79,6 +79,10 @@ INT_TYPES = {"i1", "i8", "i16", "i32", "i64", "i128", "i256"}
 
 FLOAT_TYPES = {"half", "bfloat", "float", "double", "fp128", "x86_fp80", "ppc_fp128"}
 
+# SysV XMM argument slots carry the low 32/64 bits of the floating-point
+# value; the lifter models those slots as integer registers.
+_FLOAT_INT_WIDTH = {"float": 32, "double": 64}
+
 CC_TOKENS = {
     "ccc", "fastcc", "coldcc", "tailcc", "swifterror", "ghccc", "x86_fastcallcc",
     "x86_stdcallcc", "x86_thiscallcc", "x86_vectorcallcc", "wasmcc", "spir_kernel",
@@ -307,10 +311,13 @@ def sig_complexity(gt_sig, lifted_sig):
             lifted_t = None
             if lifted_sig and idx < len(lifted_sig["param_types"]):
                 lifted_t = lifted_sig["param_types"][idx]
-            if lifted_t != p["type"]:
+            if lifted_t != p["type"] and not _float_param_bridgeable(
+                    p["type"], lifted_t):
                 return f"param{idx}_float_type_{p['type']}_lifted_{lifted_t}"
     if is_aggregate_type(gt_sig["ret"]):
-        return f"return_aggregate_type_{gt_sig['ret']}"
+        lifted_r = lifted_sig["ret"] if lifted_sig else None
+        if lifted_r != gt_sig["ret"]:
+            return f"return_aggregate_type_{gt_sig['ret']}"
     if gt_sig["ret"] in FLOAT_TYPES:
         lifted_r = lifted_sig["ret"] if lifted_sig else None
         if lifted_r != gt_sig["ret"]:
@@ -319,8 +326,37 @@ def sig_complexity(gt_sig, lifted_sig):
         return "swifterror_calling_convention"
     return None
 
+def _float_lifted_positional_ok(gt_type, lp):
+    """Same-position float compatibility when no SysV map applies."""
+    lifted_t = lp["type"]
+    if lifted_t == gt_type:
+        return True
+    if not _float_param_bridgeable(gt_type, lifted_t):
+        return False
+    # A named integer carrier must be a vector-register slot
+    # (XMM/YMM/ZMM); anonymous/legacy params keep positional bridging.
+    slot = _sysv_slot_from_param_name(lp.get("name"))
+    if slot is None:
+        return True
+    return isinstance(slot, str) and slot.startswith("XMM")
+
+def _float_lifted_sysv_ok(gt_type, lp):
+    """Mapped SysV-slot float compatibility."""
+    lifted_t = lp["type"]
+    if lifted_t == gt_type:
+        return True
+    return _float_param_bridgeable(gt_type, lifted_t)
+
 def sig_is_simple_for_callee(gt_sig, lifted_sig):
     """For a callee we may align fixed params; vararg callee is OK."""
+    lifted_params = lifted_sig["params"] if lifted_sig else []
+    # Bind by SysV slots when the lifted signature encodes them: this
+    # lets omitted leading dead GT params shift the remaining ones
+    # (``%XMM0.arg`` -> GT float index 1, ``%RSI.arg`` -> GT index 2).
+    sysv_map = None
+    if lifted_sig and lifted_params:
+        sysv_map = _sysv_wrapper_arg_map(
+            gt_sig["params"], lifted_params)
     for idx, p in enumerate(gt_sig["params"]):
         for bad in ("byval", "sret", "inalloca", "preallocated"):
             if bad in p["attrs"]:
@@ -328,10 +364,26 @@ def sig_is_simple_for_callee(gt_sig, lifted_sig):
         if is_aggregate_type(p["type"]):
             return False
         if p["type"] in FLOAT_TYPES:
-            if not lifted_sig or idx >= len(lifted_sig["param_types"]) or lifted_sig["param_types"][idx] != p["type"]:
+            if not lifted_sig:
                 return False
+            if sysv_map is not None:
+                lidx = None
+                for i, gt_idx in enumerate(sysv_map):
+                    if gt_idx == idx:
+                        lidx = i
+                        break
+                if lidx is None or not _float_lifted_sysv_ok(
+                        p["type"], lifted_params[lidx]):
+                    return False
+            else:
+                if idx >= len(lifted_params):
+                    return False
+                if not _float_lifted_positional_ok(
+                        p["type"], lifted_params[idx]):
+                    return False
     if is_aggregate_type(gt_sig["ret"]):
-        return False
+        if not lifted_sig or lifted_sig["ret"] != gt_sig["ret"]:
+            return False
     if gt_sig["ret"] in FLOAT_TYPES:
         if not lifted_sig or lifted_sig["ret"] != gt_sig["ret"]:
             return False
@@ -340,6 +392,12 @@ def sig_is_simple_for_callee(gt_sig, lifted_sig):
 def int_bits(t):
     m = re.fullmatch(r"i(\d+)", t or "")
     return int(m.group(1)) if m else None
+
+def _float_param_bridgeable(gt_type, lifted_type):
+    """GT float/double parameter backed by a sufficiently wide int slot."""
+    need = _FLOAT_INT_WIDTH.get(gt_type)
+    width = int_bits(lifted_type)
+    return need is not None and width is not None and width >= need
 
 def conversion_op(src, dst, signext=False):
     """LLVM conversion mnemonic taking src-typed value to dst type, or None."""
@@ -399,22 +457,35 @@ def _indirect_types_compatible(lifted_t, gt_t):
 # take stack slots in GT order.
 SYSV_INT_REG_NAMES = ("RDI", "RSI", "RDX", "RCX", "R8", "R9")
 SYSV_FLOAT_REG_NAMES = tuple(f"XMM{i}" for i in range(8))
-_SYSV_REG_NAME_RE = re.compile(r"^(RDI|RSI|RDX|RCX|R8|R9|XMM[0-7])(?:\.|$)")
+_SYSV_REG_NAME_RE = re.compile(r"^(RDI|RSI|RDX|RCX|R8|R9)(?:\.|$)")
+_SYSV_VEC_REG_NAME_RE = re.compile(r"^(?:XMM|YMM|ZMM)([0-7])(?:\.|$)")
 _SYSV_STACK_PLUS_RE = re.compile(r"^stack\+(\d+)(?:\.|$)")
 _SYSV_STACK_IDX_RE = re.compile(r"^stack_(\d+)(?:\.|$)")
 
-def _sysv_param_class(ptype):
-    """``int`` / ``float`` SysV argument class of a type, or None."""
+def _sysv_param_class(ptype, name=None):
+    """``int`` / ``float`` SysV argument class of a type, or None.
+
+    A lifted vector-register slot (``XMM*`` / ``YMM*`` / ``ZMM*``)
+    carrying a sufficiently wide integer payload is the floating-point
+    argument class for SysV binding purposes.
+    """
     if ptype in FLOAT_TYPES:
         return "float"
-    if ptype == "ptr" or int_bits(ptype) is not None:
+    if ptype == "ptr":
+        return "int"
+    if int_bits(ptype) is not None:
+        if name and int_bits(ptype) in (32, 64, 128):
+            slot = _sysv_slot_from_param_name(name)
+            if isinstance(slot, str) and slot.startswith("XMM"):
+                return "float"
         return "int"
     return None
 
 def _sysv_slot_from_param_name(name):
     """Decode the SysV slot encoded in a lifted parameter name.
 
-    Returns a register name (``RDI``..``R9``, ``XMM0``..``XMM7``), a
+    Returns a register name (``RDI``..``R9``, ``XMM0``..``XMM7``;
+    ``YMMn`` / ``ZMMn`` normalize to the aliased ``XMMn`` slot), a
     ``("stack", k)`` tuple (``stack+8`` is the first stack argument,
     i.e. ``stack_0``), or None when the name carries no slot.
     """
@@ -435,6 +506,9 @@ def _sysv_slot_from_param_name(name):
     m = _SYSV_REG_NAME_RE.match(bare.upper())
     if m:
         return m.group(1)
+    m = _SYSV_VEC_REG_NAME_RE.match(bare.upper())
+    if m:
+        return f"XMM{m.group(1)}"
     return None
 
 def _sysv_gt_slot_map(gt_params):
@@ -484,7 +558,15 @@ def _sysv_wrapper_arg_map(gt_params, lifted_params):
         gt_idx = slot_to_gt[slot]
         if gt_idx in seen:
             return None
-        if _sysv_param_class(lp["type"]) != _sysv_param_class(gt_params[gt_idx]["type"]):
+        gt_p = gt_params[gt_idx]
+        gt_cls = _sysv_param_class(gt_p["type"])
+        lp_cls = _sysv_param_class(lp["type"], lp["name"])
+        if lp_cls != gt_cls:
+            return None
+        # A wide integer vector slot may stand for GT float/double only
+        # when its width covers the floating-point type.
+        if (gt_cls == "float" and lp["type"] != gt_p["type"]
+                and not _float_param_bridgeable(gt_p["type"], lp["type"])):
             return None
         seen.add(gt_idx)
         result.append(gt_idx)
@@ -997,6 +1079,8 @@ class CanonContext:
             "agg_slot0_aligned": 0,
             "indirect_calls_aligned": 0,
             "indirect_calls_unadapted": 0,
+            "i1_global_load_lowered": 0,
+            "i1_global_store_lowered": 0,
         }
         self.needed_globals = {}  # name -> def line (insertion ordered)
         self.needed_decls = {}  # decl_name -> decl line
@@ -1211,6 +1295,135 @@ class CanonContext:
             self.stats["func_symbolized"] += 1
         if plain:
             self.stats["plain_addr_symbolized"] += 1
+
+    # --- GT scalar ``global i1`` access normalization --------------------
+    def _gt_scalar_i1_global(self, gname):
+        """True when GT declares ``gname`` as a scalar ``global i1``."""
+        g = self.gt_globals.get(gname)
+        if not g:
+            return False
+        line = g.get("line") or ""
+        if not re.search(r"\bglobal\s+i1\b", line):
+            return False
+        for am in re.finditer(r"\balign\s+(\d+)\b", line):
+            if int(am.group(1)) != 1:
+                return False
+        return True
+
+    def _normalize_one_i1_global(self, body_lines, gname, fresh_tmp):
+        """Normalize read-only direct lifted i8 loads of a GT ``global i1``.
+
+        The lifted IR reads one byte at the symbol while GT uses a
+        single-bit global.  Loading ``i8`` from an ``i1`` object leaves
+        the upper seven bits undefined/poison; lowering a direct
+        ``load i8, ptr @sym`` to ``load i1 + zext i1 to i8`` keeps every
+        read well-defined and type-consistent.
+
+        Stores are never rewritten: an ``i8`` store into a one-bit
+        object has no faithful single-bit lowering (which of the eight
+        bits is observed?).  Any ``store i8`` (non-``store i1``) to the
+        same symbol conservatively disqualifies the whole symbol (so
+        neither its stores nor its loads are touched).  Any other
+        non-direct/aggregate/volatile/atomic reference to the same
+        symbol disqualifies it as well (never touch GEP/arrays).
+        """
+        sym = quote_name(gname)
+        pat = re.compile(re.escape(sym) + r"(?![A-Za-z0-9_.$-])")
+        load_re = re.compile(
+            r'^(\s*)(%"[^"]+"|%[^\s=]+)\s*=\s*load\s+(i8|i1)\s*,\s*ptr\s+'
+            + re.escape(sym)
+            + r'(?![A-Za-z0-9_.$-])(?:\s*,\s*align\s+(\d+))?\s*$')
+        store_re = re.compile(
+            r'^(\s*)store\s+(i8|i1)\s+(.+),\s*ptr\s+'
+            + re.escape(sym)
+            + r'(?![A-Za-z0-9_.$-])(?:\s*,\s*align\s+(\d+))?\s*$')
+        accesses = []
+        for li, line in enumerate(body_lines):
+            if not pat.search(line):
+                continue
+            if len(pat.findall(line)) != 1:
+                return body_lines
+            lm = load_re.match(line)
+            if lm:
+                accesses.append((li, "load", lm))
+                continue
+            sm = store_re.match(line)
+            if sm:
+                if sm.group(2) == "i8":
+                    # No sound one-bit lowering for an i8 store: leave
+                    # the whole global untouched.
+                    return body_lines
+                accesses.append((li, "store", sm))
+                continue
+            # Any other mention (GEP, call argument, ptrtoint, atomic,
+            # volatile, scalar of another width, etc.) is left alone.
+            return body_lines
+        if not any(a[1] == "load" and a[2].group(3) == "i8"
+                   for a in accesses):
+            return body_lines
+
+        repl = {}
+        for li, kind, m in accesses:
+            if kind != "load" or m.group(3) != "i8":
+                continue
+            indent, res, _ty, align = (
+                m.group(1), m.group(2), m.group(3), m.group(4))
+            tmp = fresh_tmp()
+            suffix = f", align {align}" if align else ""
+            repl[li] = [
+                f"{indent}{tmp} = load i1, ptr {sym}{suffix}",
+                f"{indent}{res} = zext i1 {tmp} to i8",
+            ]
+            self.stats["i1_global_load_lowered"] += 1
+        out = []
+        for li, line in enumerate(body_lines):
+            out.extend(repl.get(li, [line]))
+        return out
+
+    def _normalize_i1_global_accesses(self, body_lines):
+        working = list(body_lines)
+        seen = set()
+        # Share the fresh-name set/counter across every normalized
+        # global: each fresh name must be unique in the whole function.
+        # ``SSA_RE`` includes the leading ``%`` in group(0).
+        used = [m.group(0) for m in re.finditer(
+            SSA_RE, "\n".join(body_lines))]
+        ctr = [0]
+
+        def fresh_tmp():
+            while True:
+                ctr[0] += 1
+                cand = f"%canon.i1g{ctr[0]}"
+                if cand not in used:
+                    used.append(cand)
+                    return cand
+
+        while True:
+            gname = None
+            for line in working:
+                for m in re.finditer(
+                        r'@("(?:[^"]+)"|[A-Za-z0-9_.$-]+)', line):
+                    raw = m.group(1)
+                    name = raw[1:-1] if raw.startswith('"') else raw
+                    if name in seen:
+                        continue
+                    if name not in self.needed_globals:
+                        continue
+                    if not self._gt_scalar_i1_global(name):
+                        continue
+                    if not re.search(
+                            r"\bglobal\s+i1\b",
+                            self.needed_globals.get(name, "")):
+                        continue
+                    gname = name
+                    break
+                if gname is not None:
+                    break
+            if gname is None:
+                return working
+            seen.add(gname)
+            working = self._normalize_one_i1_global(
+                working, gname, fresh_tmp)
 
     def resolve_address(self, addr, indexed=False):
         """Resolve a bare virtual address to a symbolic global reference.
@@ -2701,6 +2914,22 @@ class CanonContext:
             return f"{des_type} null", insertions
         if value in ("undef", "poison", "zeroinitializer"):
             return f"{des_type} {value}", insertions
+        # Integer XMM slot -> GT float/double parameter: take the low
+        # 32/64 bits (trunc when wider), then bitcast to the float type.
+        if des_type in _FLOAT_INT_WIDTH and int_bits(cur_type) is not None:
+            w = int_bits(cur_type)
+            tw = _FLOAT_INT_WIDTH[des_type]
+            if w >= tw:
+                val = value
+                if w > tw:
+                    t = self.fresh("canon.cv")
+                    insertions.append(
+                        f"  {t} = trunc {cur_type} {val} to i{tw}")
+                    val = t
+                fr = self.fresh("canon.cv")
+                insertions.append(
+                    f"  {fr} = bitcast i{tw} {val} to {des_type}")
+                return f"{des_type} {fr}", insertions
         if re.fullmatch(r"-?\d+", value):
             if des_type == "ptr":
                 if value == "0":
@@ -2766,6 +2995,7 @@ class CanonContext:
         # Same for slot-0 extracts printed before their call line.
         if self.agg_slot0_results:
             out_body = [self._rewrite_agg_extract(l) for l in out_body]
+        out_body = self._normalize_i1_global_accesses(out_body)
         self.stats["dropped_void_call_results"] = len(self.dropped_call_results)
         # Emit declarations for external functions referenced directly in
         # non-callee positions (e.g. function pointers passed as call args).
@@ -2842,6 +3072,25 @@ class CanonContext:
                     notes.append(f"arg{i}<-gt_arg{gt_idx}")
                 if gt_t == lt:
                     call_args.append(f"{lt} {src}")
+                elif (gt_t in _FLOAT_INT_WIDTH
+                      and int_bits(lt) is not None
+                      and int_bits(lt) >= _FLOAT_INT_WIDTH[gt_t]):
+                    # GT float/double argument -> lifted integer XMM slot:
+                    # bitcast to the low 32/64 bits, then zero-extend if
+                    # the lifted parameter is wider (e.g. i128).
+                    tw = _FLOAT_INT_WIDTH[gt_t]
+                    base_ty = f"i{tw}"
+                    f1 = self.fresh("canon.wrap")
+                    lines.append(
+                        f"  {f1} = bitcast {gt_t} {src} to {base_ty}")
+                    val = f1
+                    if int_bits(lt) > tw:
+                        f2 = self.fresh("canon.wrap")
+                        lines.append(
+                            f"  {f2} = zext {base_ty} {f1} to {lt}")
+                        val = f2
+                    call_args.append(f"{lt} {val}")
+                    notes.append(f"arg{i}:{gt_t}->{lt}")
                 elif re.fullmatch(r"%[A-Za-z0-9_.$-]+", src):
                     fr = self.fresh("canon.wrap")
                     signext = "signext" in gt_params[gt_idx]["attrs"]
@@ -5588,18 +5837,35 @@ def apply_ptr_lift(li_text):
         _ops = [mm.group(0) for mm in re.finditer(SSA_RE, _rhs)]
         for _op in _ops:
             _uses[_op].append(_k)
-        if _k in ("select", "phi", "addsub", "icmp"):
-            _preds[_res].update(_ops)
+        # Pointer-relevant reverse edges only: select follows its two
+        # branch values (never the i1 condition), phi follows incoming
+        # values (never block labels), add/sub follow both operands,
+        # and icmp is not followed (a comparison result is i1 and its
+        # operands do not carry pointer provenance into inttoptr).
+        if _k == "select":
+            _sel = _parse_select_i64(_rhs)
+            if _sel:
+                for _sub in _sel[1:]:
+                    _preds[_res].update(
+                        mm.group(0) for mm in re.finditer(SSA_RE, _sub))
+        elif _k == "phi":
+            for _v, _lbl in (_parse_phi_i64(_rhs) or []):
+                _preds[_res].update(
+                    mm.group(0) for mm in re.finditer(SSA_RE, _v))
+        elif _k == "addsub":
+            _ad = _parse_addsub_i64(_rhs)
+            if _ad:
+                for _sub in _ad[1:]:
+                    _preds[_res].update(
+                        mm.group(0) for mm in re.finditer(SSA_RE, _sub))
     for _li in range(def_start + 1, def_end):
         if _li in defs:
             continue
         for mm in re.finditer(SSA_RE, strip_comment(lines[_li])):
             _uses[mm.group(0)].append("external")
-    # SSA names that can reach an inttoptr operand via eligible defs
-    _rev = collections.defaultdict(set)  # operand -> eligible results
-    for _res, _ops in _preds.items():
-        for _op in _ops:
-            _rev[_op].add(_res)
+    # SSA names that can reach an inttoptr operand via eligible defs:
+    # start at each inttoptr operand and follow the reverse closure
+    # result -> operands (``_preds``), never forward along uses.
     _reaches = set()
     _frontier = []
     for _idx, (_ind, _res, _rhs) in defs.items():
@@ -5612,7 +5878,7 @@ def apply_ptr_lift(li_text):
         if _x in _reaches:
             continue
         _reaches.add(_x)
-        _frontier.extend(_rev.get(_x, ()))
+        _frontier.extend(_preds.get(_x, ()))
     # Store lift for lifted load slots: a parallel ``load ptr`` from a
     # slot that was stored as ``i64 ptrtoint(ptr %src)`` still reads
     # bare integer bits back, so Alive2 loses the pointer provenance
@@ -5633,12 +5899,31 @@ def apply_ptr_lift(li_text):
     _store_rewrites = {}  # line idx -> rewritten store line
     _slot_qualified = {}
 
+    def _global_declared_ptr(slot_tok):
+        """True when ``slot_tok`` is explicitly declared with ptr contents."""
+        pat = re.compile(
+            r'^\s*' + re.escape(slot_tok)
+            + r'\s*=[^;\n]*\bglobal\s+ptr\b')
+        for _line in lines:
+            if pat.search(strip_comment(_line)):
+                return True
+        return False
+
     def _qualify_slot_store_lift(slot_tok):
         if slot_tok in _slot_qualified:
             return _slot_qualified[slot_tok]
         _slot_qualified[slot_tok] = False
+        is_global = slot_tok.startswith("@")
+        # Positive proof that the loaded slot is a pointer object:
+        # globals must be explicitly declared ``global ptr`` (reject
+        # ``global i64`` and undeclared symbols); local slots must have
+        # at least one provable pointer store below (reject no-store
+        # slots / function parameters / aliases of unknown origin).
+        if is_global and not _global_declared_ptr(slot_tok):
+            return False
         slot_pat = re.compile(re.escape(slot_tok) + r"(?![A-Za-z0-9_.$-])")
         rewrites = []
+        provable_stores = 0
         ok = True
         for _li in range(def_start + 1, def_end):
             _line = strip_comment(lines[_li])
@@ -5654,6 +5939,25 @@ def apply_ptr_lift(li_text):
                 rewrites.append(
                     (_li, f"{_sm.group(1)}store ptr {_ptrtoint_src[_sm.group(2)]}, "
                           f"ptr {slot_tok}{_sm.group(3)}"))
+                provable_stores += 1
+                continue
+            _smc = re.match(
+                r'^(\s*)store\s+i64\s+ptrtoint\s*\(\s*ptr\s+'
+                r'((?:%|@)(?:"[^"]+"|[A-Za-z0-9_.$-]+)|null)\s+to\s+i64\s*\)'
+                r'\s*,\s*ptr\s+'
+                + re.escape(slot_tok) + r"(?![A-Za-z0-9_.$-])(.*)$", _line)
+            if _smc:
+                rewrites.append(
+                    (_li, f"{_smc.group(1)}store ptr {_smc.group(2)}, "
+                          f"ptr {slot_tok}{_smc.group(3)}"))
+                provable_stores += 1
+                continue
+            # Already pointer-typed stores are safe as-is.
+            _sp = re.match(
+                r'^\s*store\s+ptr\s+.+?,\s*ptr\s+'
+                + re.escape(slot_tok) + r"(?![A-Za-z0-9_.$-])", _line)
+            if _sp:
+                provable_stores += 1
                 continue
             _lm = re.match(
                 r'^\s*(?:%[^\s=]+\s*=\s*)?load\s+(?:i64|ptr)\s*,\s*ptr\s+'
@@ -5662,11 +5966,12 @@ def apply_ptr_lift(li_text):
                 continue
             ok = False
             break
-        if ok and rewrites:
+        if ok and (is_global or provable_stores > 0):
             _slot_qualified[slot_tok] = True
             for _li, _new in rewrites:
                 _store_rewrites[_li] = _new
-            stats["fix3_store_lifted"] += len(rewrites)
+            if rewrites:
+                stats["fix3_store_lifted"] += len(rewrites)
             return True
         return False
 
@@ -5679,14 +5984,20 @@ def apply_ptr_lift(li_text):
         if any(k not in ("inttoptr", "select", "phi", "addsub", "icmp")
                for k in _u):
             continue
+        # Fail-safe: only insert a parallel ``load ptr`` after proving every
+        # store to the loaded slot is (or can be rewritten to) a typed
+        # ``store ptr``.  Otherwise a ``store i64`` + ``load ptr`` pair
+        # would read a pointer with no provenance (Alive2 UB); keep the
+        # original i64 load + inttoptr chain untouched instead.
+        _lm2 = re.match(
+            r'^load\s+i64\s*,\s*ptr\s+(%[^\s,]+|@[^\s,]+)', _rhs.strip())
+        if not _lm2 or not _qualify_slot_store_lift(_lm2.group(1)):
+            continue
         _new_rhs = re.sub(r'^load\s+i64\b', 'load ptr', _rhs, count=1)
         _fresh = fresh_name(_res)
         inserts_before[_idx].append(f"{_ind}{_fresh} = {_new_rhs}")
         ptr_of[_res] = _fresh
         stats["fix3_load_lifted"] += 1
-        _lm2 = re.match(r'^load\s+i64\s*,\s*ptr\s+(%[^\s,]+)', _rhs.strip())
-        if _lm2:
-            _qualify_slot_store_lift(_lm2.group(1))
 
     icmp_rewrites = {}  # line idx -> new rhs
     subst = {}  # inttoptr result -> ptr token

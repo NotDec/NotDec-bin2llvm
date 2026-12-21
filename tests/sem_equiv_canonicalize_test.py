@@ -292,7 +292,9 @@ entry:
 """
     out, stats = canonicalize.apply_ptr_lift(text)
     assert stats.get("fix3_store_lifted") == 1
+    assert stats.get("fix3_load_lifted") == 1
     assert "store ptr %0, ptr %slot" in out
+    assert "load ptr, ptr %slot" in out
     assert "store i64 %w, ptr %slot" not in out
 
     # A non-ptrtoint store to the same slot disqualifies the lift.
@@ -301,7 +303,9 @@ entry:
                          "  %v = load i64, ptr %slot, align 8")
     out2, stats2 = canonicalize.apply_ptr_lift(text2)
     assert not stats2.get("fix3_store_lifted")
+    assert not stats2.get("fix3_load_lifted")
     assert "store ptr %0, ptr %slot" not in out2
+    assert "load ptr" not in out2
 
     # An escaping slot use (address passed to a call) disqualifies it.
     text3 = text.replace("  %r = call i32 %fp(ptr %1)",
@@ -309,7 +313,251 @@ entry:
                          "  %r = call i32 %fp(ptr %1)")
     out3, stats3 = canonicalize.apply_ptr_lift(text3)
     assert not stats3.get("fix3_store_lifted")
+    assert not stats3.get("fix3_load_lifted")
     assert "store ptr %0, ptr %slot" not in out3
+    assert "load ptr" not in out3
+
+
+def test_ptr_lift_load_add_reverse_reach_and_failsafe_c2() -> None:
+    # load -> add -> inttoptr: the load result must be reached by the
+    # reverse result->operand closure, then lifted only after the slot's
+    # stores qualify.
+    text = """
+declare i32 @g(ptr)
+
+define i32 @f(ptr %0) {
+entry:
+  %slot = alloca i64, align 8
+  %w = ptrtoint ptr %0 to i64
+  store i64 %w, ptr %slot, align 8
+  %v = load i64, ptr %slot, align 8
+  %a = add i64 %v, 8
+  %p = inttoptr i64 %a to ptr
+  %r = call i32 @g(ptr %p)
+  ret i32 %r
+}
+"""
+    out, stats = canonicalize.apply_ptr_lift(text)
+    assert stats.get("fix3_load_lifted") == 1, stats
+    assert stats.get("fix3_store_lifted") == 1, stats
+    assert stats.get("fix3_gep_lifted") == 1, stats
+    assert stats.get("fix3_inttoptr_eliminated") == 1, stats
+    assert "store ptr %0, ptr %slot" in out
+    assert "load ptr, ptr %slot" in out
+    assert re.search(
+        r"%v2bptr\d+_a = getelementptr i8, ptr %v2bptr\d+_v, i64 8",
+        out), out
+    _llvm22_opt_verify(out)
+    ok, opt_out, err = canonicalize.opt_pass(out, "instcombine,dce")
+    assert ok, err
+    assert "inttoptr" not in opt_out
+    _llvm22_opt_verify(opt_out)
+
+    # An already ``store ptr`` slot also qualifies (no rewrite needed).
+    ptr_slot = """
+declare i32 @g(ptr)
+
+define i32 @f(ptr %0) {
+entry:
+  %slot = alloca ptr, align 8
+  store ptr %0, ptr %slot, align 8
+  %v = load i64, ptr %slot, align 8
+  %a = add i64 %v, 8
+  %p = inttoptr i64 %a to ptr
+  %r = call i32 @g(ptr %p)
+  ret i32 %r
+}
+"""
+    out_ptr, stats_ptr = canonicalize.apply_ptr_lift(ptr_slot)
+    assert stats_ptr.get("fix3_load_lifted") == 1, stats_ptr
+    assert not stats_ptr.get("fix3_store_lifted"), stats_ptr
+    assert "load ptr, ptr %slot" in out_ptr
+    assert "store ptr %0, ptr %slot" in out_ptr
+    _llvm22_opt_verify(out_ptr)
+
+    # Fail-safe: a non-ptrtoint ``store i64`` disqualifies the slot; no
+    # isolated ``load ptr`` may be emitted (would read a pointer with no
+    # provenance), so the original i64 load + inttoptr chain survives.
+    bad = """
+declare i32 @g(ptr)
+
+define i32 @f(ptr %0) {
+entry:
+  %slot = alloca i64, align 8
+  %w = ptrtoint ptr %0 to i64
+  store i64 %w, ptr %slot, align 8
+  store i64 0, ptr %slot, align 8
+  %v = load i64, ptr %slot, align 8
+  %a = add i64 %v, 8
+  %p = inttoptr i64 %a to ptr
+  %r = call i32 @g(ptr %p)
+  ret i32 %r
+}
+"""
+    out_bad, stats_bad = canonicalize.apply_ptr_lift(bad)
+    assert not stats_bad.get("fix3_load_lifted"), stats_bad
+    assert not stats_bad.get("fix3_store_lifted"), stats_bad
+    assert "load ptr" not in out_bad
+    assert "store ptr" not in out_bad
+    assert "load i64, ptr %slot" in out_bad
+    assert "inttoptr i64 %a to ptr" in out_bad
+    _llvm22_opt_verify(out_bad)
+
+    # Same fail-safe on a direct load -> inttoptr chain.
+    direct_bad = """
+declare i32 @g(ptr)
+
+define i32 @f(ptr %0) {
+entry:
+  %slot = alloca i64, align 8
+  store i64 0, ptr %slot, align 8
+  %v = load i64, ptr %slot, align 8
+  %p = inttoptr i64 %v to ptr
+  %r = call i32 @g(ptr %p)
+  ret i32 %r
+}
+"""
+    out_direct, stats_direct = canonicalize.apply_ptr_lift(direct_bad)
+    assert not stats_direct.get("fix3_load_lifted"), stats_direct
+    assert "load ptr" not in out_direct
+    assert "inttoptr i64 %v to ptr" in out_direct
+    _llvm22_opt_verify(out_direct)
+
+
+def test_ptr_lift_slot_qualification_and_reaches_precision_c2() -> None:
+    # Negative: an i64 global loaded via ``load i64`` + add + inttoptr
+    # is not a pointer object (GT declares ``global i64``): never lift.
+    text_global_i64 = """
+@off = internal global i64 16
+declare i32 @g(ptr)
+
+define i32 @f() {
+entry:
+  %o = load i64, ptr @off, align 8
+  %a = add i64 %o, 8
+  %p = inttoptr i64 %a to ptr
+  %r = call i32 @g(ptr %p)
+  ret i32 %r
+}
+"""
+    out, stats = canonicalize.apply_ptr_lift(text_global_i64)
+    assert not stats.get("fix3_load_lifted"), stats
+    assert "load ptr" not in out, out
+    assert "load i64, ptr @off" in out, out
+    assert "%p = inttoptr i64 %a to ptr" in out, out
+    _llvm22_opt_verify(out)
+
+    # Positive: an explicitly ``global ptr`` symbol proves pointer
+    # contents without any store in the function.
+    text_global_ptr = """
+@stdout = external global ptr
+declare i32 @g(ptr)
+
+define i32 @f() {
+entry:
+  %o = load i64, ptr @stdout, align 8
+  %p = inttoptr i64 %o to ptr
+  %r = call i32 @g(ptr %p)
+  ret i32 %r
+}
+"""
+    out_gp, stats_gp = canonicalize.apply_ptr_lift(text_global_ptr)
+    assert stats_gp.get("fix3_load_lifted") == 1, stats_gp
+    assert "load ptr, ptr @stdout" in out_gp, out_gp
+    assert re.search(r"call i32 @g\(ptr %v2bptr\d+_o\)", out_gp), out_gp
+    _llvm22_opt_verify(out_gp)
+    ok, opt_gp, err = canonicalize.opt_pass(out_gp, "instcombine,dce")
+    assert ok, err
+    assert "inttoptr" not in opt_gp, opt_gp
+    _llvm22_opt_verify(opt_gp)
+
+    # Negative: local slots without any provable pointer store are
+    # rejected (alloca with zero stores, and a function-parameter ptr).
+    text_no_store = """
+declare i32 @g(ptr)
+
+define i32 @f() {
+entry:
+  %slot = alloca i64, align 8
+  %o = load i64, ptr %slot, align 8
+  %p = inttoptr i64 %o to ptr
+  %r = call i32 @g(ptr %p)
+  ret i32 %r
+}
+"""
+    out_ns, stats_ns = canonicalize.apply_ptr_lift(text_no_store)
+    assert not stats_ns.get("fix3_load_lifted"), stats_ns
+    assert "load ptr" not in out_ns, out_ns
+    assert "load i64, ptr %slot" in out_ns, out_ns
+    _llvm22_opt_verify(out_ns)
+
+    text_param_slot = """
+declare i32 @g(ptr)
+
+define i32 @f(ptr %src) {
+entry:
+  %o = load i64, ptr %src, align 8
+  %p = inttoptr i64 %o to ptr
+  %r = call i32 @g(ptr %p)
+  ret i32 %r
+}
+"""
+    out_ps, stats_ps = canonicalize.apply_ptr_lift(text_param_slot)
+    assert not stats_ps.get("fix3_load_lifted"), stats_ps
+    assert "load ptr" not in out_ps, out_ps
+    _llvm22_opt_verify(out_ps)
+
+    # Reverse reach precision: a load feeding only an icmp / select i1
+    # condition is not a pointer branch value and must not be lifted
+    # (select follows only its two branch values; icmp is not followed).
+    text_cond_only = """
+declare i32 @g(ptr)
+
+define i32 @f(ptr %0, ptr %1, ptr %2, i1 %c) {
+entry:
+  %slot = alloca ptr, align 8
+  store ptr %2, ptr %slot, align 8
+  %w0 = ptrtoint ptr %0 to i64
+  %w1 = ptrtoint ptr %1 to i64
+  %v = load i64, ptr %slot, align 8
+  %cmp = icmp eq i64 %v, 0
+  %s = select i1 %c, i64 %w0, i64 %w1
+  %p = inttoptr i64 %s to ptr
+  %r = call i32 @g(ptr %p)
+  ret i32 %r
+}
+"""
+    out_cond, stats_cond = canonicalize.apply_ptr_lift(text_cond_only)
+    assert not stats_cond.get("fix3_load_lifted"), stats_cond
+    assert "load ptr" not in out_cond, out_cond
+    assert "load i64, ptr %slot" in out_cond, out_cond
+    assert stats_cond.get("fix3_select_lifted") == 1, stats_cond
+    assert "select i1 %c, ptr" in out_cond, out_cond
+    _llvm22_opt_verify(out_cond)
+
+    # A select branch value that is itself a pointer load is still
+    # reached (only the i1 condition is excluded).
+    text_select_branch = """
+declare i32 @g(ptr)
+
+define i32 @f(ptr %0, ptr %1, i1 %c) {
+entry:
+  %slot = alloca ptr, align 8
+  store ptr %0, ptr %slot, align 8
+  %v = load i64, ptr %slot, align 8
+  %w = ptrtoint ptr %1 to i64
+  %s = select i1 %c, i64 %v, i64 %w
+  %p = inttoptr i64 %s to ptr
+  %r = call i32 @g(ptr %p)
+  ret i32 %r
+}
+"""
+    out_sb, stats_sb = canonicalize.apply_ptr_lift(text_select_branch)
+    assert stats_sb.get("fix3_load_lifted") == 1, stats_sb
+    assert stats_sb.get("fix3_select_lifted") == 1, stats_sb
+    assert "load ptr, ptr %slot" in out_sb, out_sb
+    assert "select i1 %c, ptr" in out_sb, out_sb
+    _llvm22_opt_verify(out_sb)
 
 
 def _llvm22_opt_verify(text):
@@ -2065,6 +2313,441 @@ def test_gt_tail_inline_from_bc_paths() -> None:
         assert canonicalize.verify_text(out2)[0], out2
 
 
+# --- C3/C4/C5: aggregate returns, global i1, float/int XMM bridge ---------
+
+def test_sig_aggregate_return_align_c3() -> None:
+    gt_sig = canonicalize.parse_sig_line(
+        "declare { i64, i64 } @get_stat_mtime(ptr %0)")
+    li_same = canonicalize.parse_sig_line(
+        "declare { i64, i64 } @FUN_67b0(i64 %RDI.arg)")
+    assert canonicalize.sig_complexity(gt_sig, li_same) is None
+    assert canonicalize.sig_is_simple_for_callee(gt_sig, li_same)
+
+    li_diff = canonicalize.parse_sig_line(
+        "declare { i64, i32 } @FUN_67b0(i64 %RDI.arg)")
+    reason = canonicalize.sig_complexity(gt_sig, li_diff)
+    assert reason == "return_aggregate_type_{ i64, i64 }", reason
+    assert not canonicalize.sig_is_simple_for_callee(gt_sig, li_diff)
+
+    gt = """
+declare { i64, i64 } @get_stat_mtime(ptr)
+define { i64, i64 } @f(ptr %0) {
+entry:
+  %r = call { i64, i64 } @get_stat_mtime(ptr %0)
+  ret { i64, i64 } %r
+}
+"""
+    ctx = make_ctx(gt, gt_name="f", level="A")
+    ctx.cd.matched_by_lifted["FUN_67b0"] = {"gt_name": "get_stat_mtime"}
+    li_sig = canonicalize.parse_sig_line(
+        "declare { i64, i64 } @FUN_67b0(i64 %RDI.arg)")
+    ctx.cd.lifted_declares["FUN_67b0"] = {
+        "line": "declare { i64, i64 } @FUN_67b0(i64 %RDI.arg)",
+        "sig": li_sig,
+    }
+    lifted_sig = canonicalize.parse_sig_line(
+        "define { i64, i64 } @f(i64 %RDI.arg)")
+    gt_sig_f = canonicalize.parse_sig_line(
+        "define { i64, i64 } @f(ptr %0)")
+    body = [
+        "entry:",
+        "  %r = call { i64, i64 } @FUN_67b0(i64 %RDI.arg)",
+        "  ret { i64, i64 } %r",
+    ]
+    out = ctx.build(lifted_sig, body, gt_sig_f)
+    assert "get_stat_mtime" in ctx.stats["aligned_internal_callees"], ctx.stats
+    assert not ctx.stats["unadapted_callees"], ctx.stats
+    assert re.search(
+        r"call \{ i64, i64 \} @get_stat_mtime\(ptr %canon\.cv\d+\)", out), out
+    _llvm22_opt_verify(out)
+
+
+def test_global_i1_load_i8_normalized_c4() -> None:
+    gt = """
+@input_swap = internal unnamed_addr global i1 false, align 1
+
+define i32 @f(ptr %0) {
+entry:
+  %g = load i1, ptr @input_swap, align 1
+  %z = zext i1 %g to i32
+  ret i32 %z
+}
+"""
+    objects = [{"name": "input_swap", "addr": 74586, "size": 1,
+                "section": ".bss"}]
+    ctx = make_ctx(gt, gt_name="f", level="A", objects=objects)
+    gt_sig = canonicalize.parse_sig_line("define i32 @f(ptr %0)")
+    li_sig = canonicalize.parse_sig_line("define i32 @f(i64 %RDI.arg)")
+    body = [
+        "entry:",
+        "  %v = load i8, ptr inttoptr (i64 74586 to ptr), align 1",
+        "  %z = zext i8 %v to i32",
+        "  ret i32 %z",
+    ]
+    out = ctx.build(li_sig, body, gt_sig)
+    assert ctx.stats["i1_global_load_lowered"] == 1, ctx.stats
+    assert re.search(
+        r"%canon\.i1g\d+ = load i1, ptr @input_swap, align 1", out), out
+    assert re.search(
+        r"%v = zext i1 %canon\.i1g\d+ to i8", out), out
+    assert "load i8, ptr @input_swap" not in out
+    assert ("@input_swap = internal unnamed_addr global i1 false, align 1"
+            in out)
+    _llvm22_opt_verify(out)
+    ok, opt_out, err = canonicalize.opt_pass(out, "instcombine,dce")
+    assert ok, err
+    _llvm22_opt_verify(opt_out)
+
+    # Conservative: a direct ``store i8`` to the same global is never
+    # rewritten (no faithful single-bit truncation); the whole global
+    # is skipped, including its loads.
+    ctx2 = make_ctx(gt, gt_name="f", level="A")
+    li_sig2 = canonicalize.parse_sig_line(
+        "define i32 @f(i64 %RDI.arg, i8 %RDX)")
+    body2 = [
+        "entry:",
+        "  store i8 %RDX, ptr @input_swap, align 1",
+        "  %v = load i8, ptr @input_swap, align 1",
+        "  %z = zext i8 %v to i32",
+        "  ret i32 %z",
+    ]
+    out2 = ctx2.build(li_sig2, body2, gt_sig)
+    assert ctx2.stats["i1_global_load_lowered"] == 0, ctx2.stats
+    assert ctx2.stats["i1_global_store_lowered"] == 0, ctx2.stats
+    assert "store i8 %RDX, ptr @input_swap, align 1" in out2, out2
+    assert "load i8, ptr @input_swap, align 1" in out2, out2
+    assert "trunc i8" not in out2
+    assert "load i1" not in out2
+    _llvm22_opt_verify(out2)
+
+    # A ``store i1`` is already type-correct and does not disqualify a
+    # direct i8 load from being normalized.
+    ctx2b = make_ctx(gt, gt_name="f", level="A")
+    li_sig2b = canonicalize.parse_sig_line(
+        "define i32 @f(i64 %RDI.arg, i1 %bit)")
+    body2b = [
+        "entry:",
+        "  store i1 %bit, ptr @input_swap, align 1",
+        "  %v = load i8, ptr @input_swap, align 1",
+        "  %z = zext i8 %v to i32",
+        "  ret i32 %z",
+    ]
+    out2b = ctx2b.build(li_sig2b, body2b, gt_sig)
+    assert ctx2b.stats["i1_global_load_lowered"] == 1, ctx2b.stats
+    assert "store i1 %bit, ptr @input_swap, align 1" in out2b, out2b
+    assert re.search(r"load i1, ptr @input_swap, align 1", out2b), out2b
+    _llvm22_opt_verify(out2b)
+
+    # Negative: a GEP / interior access must not be rewritten.
+    ctx3 = make_ctx(gt, gt_name="f", level="A", objects=objects)
+    body3 = [
+        "entry:",
+        "  %p = getelementptr inbounds i8, ptr inttoptr (i64 74586 to ptr), i64 1",
+        "  %v = load i8, ptr %p, align 1",
+        "  %z = zext i8 %v to i32",
+        "  ret i32 %z",
+    ]
+    out3 = ctx3.build(li_sig, body3, gt_sig)
+    assert ctx3.stats["i1_global_load_lowered"] == 0, ctx3.stats
+    assert "load i8, ptr %p" in out3
+    assert "zext i1" not in out3
+    _llvm22_opt_verify(out3)
+
+    # Negative: volatile access is not an ordinary scalar access.
+    ctx4 = make_ctx(gt, gt_name="f", level="A")
+    body4 = [
+        "entry:",
+        "  %v = load volatile i8, ptr @input_swap, align 1",
+        "  %z = zext i8 %v to i32",
+        "  ret i32 %z",
+    ]
+    out4 = ctx4.build(li_sig, body4, gt_sig)
+    assert ctx4.stats["i1_global_load_lowered"] == 0, ctx4.stats
+    assert "load volatile i8, ptr @input_swap" in out4
+    _llvm22_opt_verify(out4)
+
+    # Negative: a GT global declared i8 (not i1) is left untouched.
+    gt_i8 = gt.replace("global i1 false", "global i8 0")
+    ctx5 = make_ctx(gt_i8, gt_name="f", level="A", objects=objects)
+    out5 = ctx5.build(li_sig, body, gt_sig)
+    assert ctx5.stats["i1_global_load_lowered"] == 0, ctx5.stats
+    assert "load i8, ptr @input_swap" in out5
+    _llvm22_opt_verify(out5)
+
+
+def test_global_i1_multi_globals_unique_temps_c4() -> None:
+    # Two GT ``global i1`` symbols accessed in one function must share
+    # the fresh-name set/counter: ``%canon.i1g1`` etc. must never be
+    # defined twice (the old per-global set lost the leading ``%`` and
+    # restarted its counter for each symbol).
+    gt = """
+@a = internal unnamed_addr global i1 false, align 1
+@b = internal unnamed_addr global i1 false, align 1
+
+define i32 @f(ptr %0) {
+entry:
+  %ga = load i1, ptr @a, align 1
+  %gb = load i1, ptr @b, align 1
+  %za = zext i1 %ga to i32
+  %zb = zext i1 %gb to i32
+  %s = add i32 %za, %zb
+  ret i32 %s
+}
+"""
+    objects = [
+        {"name": "a", "addr": 74586, "size": 1, "section": ".bss"},
+        {"name": "b", "addr": 74587, "size": 1, "section": ".bss"},
+    ]
+    ctx = make_ctx(gt, gt_name="f", level="A", objects=objects)
+    gt_sig = canonicalize.parse_sig_line("define i32 @f(ptr %0)")
+    li_sig = canonicalize.parse_sig_line("define i32 @f(i64 %RDI.arg)")
+    body = [
+        "entry:",
+        "  %va = load i8, ptr inttoptr (i64 74586 to ptr), align 1",
+        "  %vb = load i8, ptr inttoptr (i64 74587 to ptr), align 1",
+        "  %za = zext i8 %va to i32",
+        "  %zb = zext i8 %vb to i32",
+        "  %s = add i32 %za, %zb",
+        "  ret i32 %s",
+    ]
+    out = ctx.build(li_sig, body, gt_sig)
+    assert ctx.stats["i1_global_load_lowered"] == 2, ctx.stats
+    assert "load i8, ptr @a" not in out, out
+    assert "load i8, ptr @b" not in out, out
+    assert re.search(r"load i1, ptr @a, align 1", out), out
+    assert re.search(r"load i1, ptr @b, align 1", out), out
+    defs = re.findall(
+        r"^\s*(%canon\.i1g\d+)\s*=\s*load i1", out, re.M)
+    assert len(defs) == 2 and len(set(defs)) == 2, (defs, out)
+    assert set(defs) == {"%canon.i1g1", "%canon.i1g2"}, defs
+    _llvm22_opt_verify(out)
+
+
+def test_sig_float_int_bridge_c5() -> None:
+    # Positive: float/double GT parameters backed by sufficiently wide
+    # integer XMM slots align at both the signature and IR levels.
+    cases = [
+        ("i128", "float", "i32", True, True),
+        ("i64", "float", "i32", True, True),
+        ("i32", "float", "i32", False, False),
+        ("i128", "double", "i64", True, True),
+        ("i64", "double", "i64", False, False),
+    ]
+    for src_ty, gt_ty, mid_ty, need_trunc, need_zext in cases:
+        gt_sig = canonicalize.parse_sig_line(
+            f"declare i32 @use({gt_ty})")
+        li_sig = canonicalize.parse_sig_line(
+            f"declare i32 @FUN_use({src_ty})")
+        assert canonicalize.sig_complexity(gt_sig, li_sig) is None
+        assert canonicalize.sig_is_simple_for_callee(gt_sig, li_sig)
+
+        gt = f"""
+declare i32 @use({gt_ty})
+define void @f({gt_ty} %x) {{
+entry:
+  %r = call i32 @use({gt_ty} %x)
+  ret void
+}}
+"""
+        ctx = make_ctx(gt, gt_name="f", level="A")
+        ctx.cd.matched_by_lifted["FUN_use"] = {"gt_name": "use"}
+        ctx.cd.lifted_declares["FUN_use"] = {
+            "line": f"declare i32 @FUN_use({src_ty})",
+            "sig": li_sig,
+        }
+        lifted_sig = canonicalize.parse_sig_line(
+            f"define void @f({src_ty} %v)")
+        gt_sig_f = canonicalize.parse_sig_line(
+            f"define void @f({gt_ty} %x)")
+        body = [
+            "entry:",
+            f"  %r = call i32 @FUN_use({src_ty} %v)",
+            "  ret void",
+        ]
+        out = ctx.build(lifted_sig, body, gt_sig_f)
+        assert "use" in ctx.stats["aligned_internal_callees"], ctx.stats
+        assert not ctx.stats["unadapted_callees"], ctx.stats
+        # Call-site arg: [trunc iW to i32/i64;] bitcast i32/i64 to float/double.
+        if need_trunc:
+            assert re.search(
+                rf"%canon\.cv\d+ = trunc {src_ty} %v to {mid_ty}", out), out
+        else:
+            assert f"trunc {src_ty.replace('i', 'i')} %v to {mid_ty}" not in out
+        assert re.search(
+            rf"%canon\.cv\d+ = bitcast {mid_ty} (?:%v|%canon\.cv\d+) to {gt_ty}",
+            out), out
+        assert re.search(
+            rf"call i32 @use\({gt_ty} %canon\.cv\d+\)", out), out
+        # Wrapper param: bitcast float/double to i32/i64 [; zext to iW].
+        assert re.search(
+            rf"%canon\.wrap\d+ = bitcast {gt_ty} %gt_arg0 to {mid_ty}",
+            out), out
+        if need_zext:
+            assert re.search(
+                rf"%canon\.wrap\d+ = zext {mid_ty} %canon\.wrap\d+ to {src_ty}",
+                out), out
+        _llvm22_opt_verify(out)
+
+    # Negative: insufficient widths are rejected and never bridged.
+    for gt_ty, src_ty in (("float", "i16"), ("double", "i32")):
+        gt_sig = canonicalize.parse_sig_line(
+            f"declare i32 @use({gt_ty})")
+        li_sig = canonicalize.parse_sig_line(
+            f"declare i32 @FUN_use({src_ty})")
+        reason = canonicalize.sig_complexity(gt_sig, li_sig)
+        assert reason == (
+            f"param0_float_type_{gt_ty}_lifted_{src_ty}"), reason
+        assert not canonicalize.sig_is_simple_for_callee(gt_sig, li_sig)
+
+        gt = f"""
+declare i32 @use({gt_ty})
+define void @f(ptr %x) {{
+entry:
+  ret void
+}}
+"""
+        ctx = make_ctx(gt, gt_name="f", level="A")
+        ctx.cd.matched_by_lifted["FUN_use"] = {"gt_name": "use"}
+        ctx.cd.lifted_declares["FUN_use"] = {
+            "line": f"declare i32 @FUN_use({src_ty})",
+            "sig": li_sig,
+        }
+        lifted_sig = canonicalize.parse_sig_line("define void @f(ptr %x)")
+        gt_sig_f = canonicalize.parse_sig_line("define void @f(ptr %x)")
+        body = [
+            "entry:",
+            f"  %r = call i32 @FUN_use({src_ty} 0)",
+            "  ret void",
+        ]
+        out = ctx.build(lifted_sig, body, gt_sig_f)
+        assert any(u.startswith("use:") for u in ctx.stats["unadapted_callees"]), \
+            ctx.stats
+        assert f"call i32 @use({src_ty} 0)" in out, out
+        assert "to float" not in out and "to double" not in out
+        _llvm22_opt_verify(out)
+
+
+def test_sysv_xmm_float_slot_binding_c5() -> None:
+    # SysV slot decoding/class: XMM/YMM/ZMM vector slots normalize to
+    # XMMn; sufficiently wide integer payloads on those slots belong to
+    # the float class and bind to a GT float/double parameter.
+    gt_sig = canonicalize.parse_sig_line(
+        "declare void @f(ptr %0, float %1, i64 %2)")
+    lifted_sig = canonicalize.parse_sig_line(
+        "define void @f(i64 %XMM0.arg, i64 %RSI.arg)")
+    assert canonicalize._sysv_wrapper_arg_map(
+        gt_sig["params"], lifted_sig["params"]) == [1, 2]
+    assert canonicalize.sig_complexity(gt_sig, lifted_sig) is None
+    assert canonicalize.sig_is_simple_for_callee(gt_sig, lifted_sig)
+
+    for vec, ty, gt_ty in (
+            ("XMM0", "i32", "float"),
+            ("YMM0", "i64", "double"),
+            ("ZMM0", "i128", "double")):
+        gt_b = canonicalize.parse_sig_line(
+            f"declare void @f(ptr %0, {gt_ty} %1, i64 %2)")
+        li_b = canonicalize.parse_sig_line(
+            f"define void @f({ty} %{vec}.arg, i64 %RSI.arg)")
+        assert canonicalize._sysv_wrapper_arg_map(
+            gt_b["params"], li_b["params"]) == [1, 2]
+        assert canonicalize.sig_is_simple_for_callee(gt_b, li_b)
+
+    # Insufficient integer width on an XMM slot is rejected.
+    gt_double = canonicalize.parse_sig_line(
+        "declare void @f(ptr %0, double %1, i64 %2)")
+    li_narrow = canonicalize.parse_sig_line(
+        "define void @f(i32 %XMM0.arg, i64 %RSI.arg)")
+    assert canonicalize._sysv_wrapper_arg_map(
+        gt_double["params"], li_narrow["params"]) is None
+    assert not canonicalize.sig_is_simple_for_callee(
+        gt_double, li_narrow)
+
+    # A named integer register slot cannot satisfy a GT float parameter
+    # even when its width would be sufficient.
+    gt_ff = canonicalize.parse_sig_line(
+        "declare void @f(ptr %0, float %1, i64 %2)")
+    li_intslots = canonicalize.parse_sig_line(
+        "define void @f(i64 %RSI.arg, i64 %RDX.arg)")
+    assert canonicalize._sysv_wrapper_arg_map(
+        gt_ff["params"], li_intslots["params"]) is None
+    assert not canonicalize.sig_is_simple_for_callee(gt_ff, li_intslots)
+
+    # Internal callee call-site: lifted FUN_f has only XMM0.arg / RSI.arg
+    # because the leading GT ``ptr`` param is dead.  XMM0.arg must bind
+    # to GT param 1 (float) and RSI.arg to GT param 2 (i64); the dead
+    # ptr is padded with null, never fed the float slot.
+    gt_module = """
+declare void @f(ptr, float, i64)
+define void @entry(ptr %p, float %fl, i64 %z) {
+entry:
+  call void @f(ptr %p, float %fl, i64 %z)
+  ret void
+}
+"""
+    ctx = make_ctx(gt_module, gt_name="entry", level="A")
+    gt_sig_f = canonicalize.parse_sig_line(
+        "declare void @f(ptr, float, i64)")
+    li_sig_f = canonicalize.parse_sig_line(
+        "define void @FUN_f(i64 %XMM0.arg, i64 %RSI.arg)")
+    ctx.plans["FUN_f"] = {
+        "decl_name": "f", "decl_line": None, "aligned": True,
+        "internal": True, "ret": "void",
+        "param_types": list(gt_sig_f["param_types"]),
+        "vararg": False, "cc": None, "noreturn": False,
+        "gt_sig": gt_sig_f, "lifted_sig": li_sig_f,
+        "gt_tail_types": {},
+    }
+    line = "  call void @FUN_f(i64 %xmm_bits, i64 %z_raw)"
+    text = joined(ctx.transform_call_line(line, set()))
+    assert ctx.stats.get("sysv_callee_binding") == 1, ctx.stats
+    assert "trunc i64 %xmm_bits to i32" in text, text
+    assert re.search(
+        r"%canon\.cv\d+ = bitcast i32 %canon\.cv\d+ to float",
+        text), text
+    assert re.search(
+        r"call void @f\(ptr null, float %canon\.cv\d+, i64 %z_raw\)",
+        text), text
+    li_module = (
+        "declare void @f(ptr, float, i64)\n"
+        "define void @entry(i64 %xmm_bits, i64 %z_raw) {\n"
+        + text + "\n  ret void\n}\n"
+    )
+    _llvm22_opt_verify(li_module)
+
+    # Entry wrapper: the same signatures produce a wrapper forwarding
+    # GT float %live into lifted %XMM0.arg and GT %z into %RSI.arg.
+    gt_entry = """
+define void @f(ptr %dead, float %live, i64 %z) {
+entry:
+  ret void
+}
+"""
+    ctx2 = make_ctx(gt_entry, gt_name="f", level="A")
+    gt_entry_sig = canonicalize.parse_sig_line(
+        "define void @f(ptr %dead, float %live, i64 %z)")
+    li_entry_sig = canonicalize.parse_sig_line(
+        "define void @f(i64 %XMM0.arg, i64 %RSI.arg)")
+    assert canonicalize.sig_complexity(gt_entry_sig, li_entry_sig) is None
+    assert canonicalize.sig_is_simple_for_callee(
+        gt_entry_sig, li_entry_sig)
+    out = ctx2.build(li_entry_sig, ["entry:", "  ret void"], gt_entry_sig)
+    assert re.search(
+        r"define internal void @f_lifted\(i64 %XMM0\.arg, "
+        r"i64 %RSI\.arg\)", out), out
+    assert re.search(
+        r"define void @f\(ptr %gt_arg0, float %gt_arg1, i64 %gt_arg2\)",
+        out), out
+    assert re.search(
+        r"%canon\.wrap\d+ = bitcast float %gt_arg1 to i32", out), out
+    assert re.search(
+        r"%canon\.wrap\d+ = zext i32 %canon\.wrap\d+ to i64", out), out
+    assert re.search(
+        r"call void @f_lifted\(i64 %canon\.wrap\d+, i64 %gt_arg2\)",
+        out), out
+    assert "@f_lifted(ptr" not in out, out
+    _llvm22_opt_verify(out)
+
+
 if __name__ == "__main__":
     test_indirect_i64_args_to_ptr_return_unchanged()
     test_indirect_i64_to_i32_arg_and_i32_return_to_i64()
@@ -2077,6 +2760,8 @@ if __name__ == "__main__":
     test_indirect_alignment_only_at_level_a()
     test_indirect_build_routing()
     test_ptr_lift_store_provenance()
+    test_ptr_lift_load_add_reverse_reach_and_failsafe_c2()
+    test_ptr_lift_slot_qualification_and_reaches_precision_c2()
     test_ptr_lift_scc_loop_phi_add()
     test_ptr_lift_scc_loop_phi_sub()
     test_ptr_lift_scc_negative_cases()
@@ -2114,4 +2799,9 @@ if __name__ == "__main__":
     test_gt_tail_inline_negative_vararg_recursive_budget_sig()
     test_gt_tail_inline_global_rename_on_conflict()
     test_gt_tail_inline_from_bc_paths()
+    test_sig_aggregate_return_align_c3()
+    test_global_i1_load_i8_normalized_c4()
+    test_global_i1_multi_globals_unique_temps_c4()
+    test_sig_float_int_bridge_c5()
+    test_sysv_xmm_float_slot_binding_c5()
     print("sem_equiv_canonicalize_test: all tests passed")
