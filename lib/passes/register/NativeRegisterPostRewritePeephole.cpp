@@ -1621,7 +1621,9 @@ bool isRemovablePureInstruction(llvm::Instruction *inst) {
 }
 
 void deleteDeadInstructionChain(llvm::Value *value) {
-  auto *inst = llvm::dyn_cast<llvm::Instruction>(value);
+  // Callers may pass WeakTrackingVH handles whose instructions were already
+  // erased by an earlier deletion in the same batch; those handles are null.
+  auto *inst = llvm::dyn_cast_or_null<llvm::Instruction>(value);
   if (!isRemovablePureInstruction(inst)) {
     return;
   }

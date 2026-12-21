@@ -3428,6 +3428,49 @@ bool testBitSliceSelectsCoalesceAndFold() {
                   "module failed verifier after slice select coalescing");
 }
 
+// 回归：合并的多个 select 共享同一切片指令作为 true/false 操作数时，该指令会
+// 被多次记录到 deadOperands；第一份句柄删除指令后，后续 WeakTrackingVH 变成
+// nullptr，清理循环必须安全跳过而不能解引用空值。
+bool testBitSliceSelectsSharedDeadOperandDoesNotCrash() {
+  llvm::LLVMContext context;
+  llvm::Module module("post-rewrite-bit-slice-select-dead-operand", context);
+  auto *i1Type = llvm::Type::getInt1Ty(context);
+  auto *i8Type = llvm::Type::getInt8Ty(context);
+  auto *i56Type = llvm::IntegerType::get(context, 56);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *functionType =
+      llvm::FunctionType::get(i64Type, {i1Type, i64Type}, false);
+  llvm::Function *function = llvm::Function::Create(
+      functionType, llvm::GlobalValue::ExternalLinkage,
+      "bit_slice_select_dead_operand", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<llvm::NoFolder> builder(entry);
+  llvm::Value *condition = function->getArg(0);
+  llvm::Value *source = function->getArg(1);
+  llvm::Value *lo = builder.CreateTrunc(source, i8Type, "lo");
+  llvm::Value *shr = builder.CreateLShr(
+      source, llvm::ConstantInt::get(i64Type, 8), "shr");
+  llvm::Value *hi = builder.CreateTrunc(shr, i56Type, "hi");
+  llvm::Value *loSelect =
+      builder.CreateSelect(condition, lo, lo, "lo.select");
+  llvm::Value *hiSelect =
+      builder.CreateSelect(condition, hi, hi, "hi.select");
+  llvm::Value *zlo = builder.CreateZExt(loSelect, i64Type, "zlo");
+  llvm::Value *zhi = builder.CreateZExt(hiSelect, i64Type, "zhi");
+  llvm::Value *shifted = builder.CreateShl(
+      zhi, llvm::ConstantInt::get(i64Type, 8), "shifted");
+  llvm::Value *root = builder.CreateOr(shifted, zlo, "full", true);
+  builder.CreateRet(root);
+
+  auto summary = notdec::bin2llvm::runNativeRegisterPostRewritePeephole(module);
+
+  return expect(summary.BitSliceSelectsCoalesced >= 1,
+                "shared-operand slice selects were not coalesced") &&
+         verifyOk(module,
+                  "module failed verifier after shared-operand coalescing");
+}
+
 // 正例：LLVM 拆分出来的无 metadata i8/i24/i32 切片 PHI 也能还原为宽 PHI。
 bool testUnannotatedSlicePhisCoalesceAndFold() {
   llvm::LLVMContext context;
@@ -3724,6 +3767,7 @@ int main() {
   ok &= testBitSliceAssembliesFoldCommonExtractSource();
   ok &= testBitSliceAssembliesFoldShiftedSignExtension();
   ok &= testBitSliceSelectsCoalesceAndFold();
+  ok &= testBitSliceSelectsSharedDeadOperandDoesNotCrash();
   ok &= testUnannotatedSlicePhisCoalesceAndFold();
   ok &= testBitSliceFoldSkipsUnsoundCases();
   return ok ? 0 : 1;
