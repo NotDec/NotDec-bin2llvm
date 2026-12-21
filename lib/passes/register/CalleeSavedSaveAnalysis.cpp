@@ -44,6 +44,8 @@ llvm::GlobalVariable *provePreservedCalleeSavedSaveGlobal(
   llvm::DenseMap<const llvm::Value *,
                  llvm::SmallVector<const llvm::Value *, 4>>
       dependents;
+  llvm::DenseSet<std::pair<const llvm::Value *, const llvm::Value *>>
+      recordedEdges;
   llvm::SmallVector<const llvm::Value *, 8> baseNodes;
   llvm::GlobalVariable *resolvedGlobal = nullptr;
 
@@ -62,7 +64,7 @@ llvm::GlobalVariable *provePreservedCalleeSavedSaveGlobal(
         normalizedBits = width;
       }
     }
-    if (user != nullptr) {
+    if (user != nullptr && recordedEdges.insert({value, user}).second) {
       dependents[value].push_back(user);
     }
     auto [it, inserted] = requiredBits.try_emplace(value, normalizedBits);
@@ -94,9 +96,9 @@ llvm::GlobalVariable *provePreservedCalleeSavedSaveGlobal(
     return nullptr;
   }
 
-  // 每个节点的正向边只在首次展开时记录：指令的操作数集合与观察宽度无关，
-  // 后续因位宽增长重新展开时只需传播更宽的 requiredBits，不能重复叠加边。
-  llvm::DenseSet<const llvm::Value *> expanded;
+  // 正向边 dependents 按 (operand, user) 对去重：节点因观察位宽增长重新
+  // 展开时仍要登记本次新要求的操作数（例如 Or 在窄宽度下跳过高位 Shl、
+  // 后续全宽重构又要求该 Shl 时），同时不重复叠加已有边。
   while (!worklist.empty()) {
     llvm::Value *value = worklist.pop_back_val();
     inWorklist.erase(value);
@@ -122,14 +124,8 @@ llvm::GlobalVariable *provePreservedCalleeSavedSaveGlobal(
       continue;
     }
 
-    bool firstExpansion = expanded.insert(value).second;
-    llvm::SmallPtrSet<const llvm::Value *, 8> requiredThisExpansion;
     auto requireOperand = [&](llvm::Value *operand, unsigned bits) -> bool {
-      if (firstExpansion && operand != nullptr &&
-          requiredThisExpansion.insert(operand).second) {
-        return require(operand, bits, value);
-      }
-      return require(operand, bits, nullptr);
+      return require(operand, bits, value);
     };
 
     if (auto *phi = llvm::dyn_cast<llvm::PHINode>(value)) {
@@ -184,6 +180,51 @@ llvm::GlobalVariable *provePreservedCalleeSavedSaveGlobal(
         for (llvm::Value *operand : binary->operand_values()) {
           if (llvm::isa<llvm::ConstantInt>(operand)) {
             continue;
+          }
+          if (observedBits != 0) {
+            // 低位观察时，`shl x, shift` 在 shift >= observedBits 时低
+            // observedBits 位恒为 0，对当前观察位宽没有任何贡献，跳过且不
+            // 计入 sawNonConstant；否则会把无关高位操作数误当成必需输入。
+            // 但 `shift >= operandWidth` 在 LLVM IR 中是 poison，绝不能当
+            // 作恒零跳过，必须落入 requireOperand 由 Shl 分支拒绝；带
+            // nsw/nuw 的 Shl 可能因数学溢出产生 poison，只有能证明永不
+            // 溢出的 nuw `zext` 情形才允许跳过。
+            auto *shl = llvm::dyn_cast<llvm::BinaryOperator>(operand);
+            if (shl != nullptr &&
+                shl->getOpcode() == llvm::Instruction::Shl) {
+              auto *shiftConst =
+                  llvm::dyn_cast<llvm::ConstantInt>(shl->getOperand(1));
+              if (shiftConst != nullptr) {
+                uint64_t shift =
+                    shiftConst->getValue().getLimitedValue();
+                unsigned operandWidth = 0;
+                llvm::Type *shiftedType = shl->getOperand(0)->getType();
+                if (shiftedType != nullptr && shiftedType->isIntegerTy()) {
+                  operandWidth = shiftedType->getIntegerBitWidth();
+                }
+                bool canSkip = operandWidth != 0 &&
+                               shift < operandWidth &&
+                               shift >= observedBits &&
+                               !shl->hasNoSignedWrap();
+                if (canSkip && shl->hasNoUnsignedWrap()) {
+                  auto *zext =
+                      llvm::dyn_cast<llvm::ZExtInst>(shl->getOperand(0));
+                  unsigned srcBitWidth = 0;
+                  if (zext != nullptr &&
+                      zext->getSrcTy() != nullptr &&
+                      zext->getSrcTy()->isIntegerTy()) {
+                    srcBitWidth =
+                        zext->getSrcTy()->getIntegerBitWidth();
+                  }
+                  canSkip = zext != nullptr && srcBitWidth != 0 &&
+                            static_cast<uint64_t>(srcBitWidth) + shift <=
+                                operandWidth;
+                }
+                if (canSkip) {
+                  continue;
+                }
+              }
+            }
           }
           sawNonConstant = true;
           if (!requireOperand(operand, observedBits)) {

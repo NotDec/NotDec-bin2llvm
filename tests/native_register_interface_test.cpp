@@ -1,6 +1,7 @@
 #include "RegisterTestHarness.h"
 
 #include "../lib/passes/register/RegisterModel.h"
+#include "../lib/passes/register/CalleeSavedSaveAnalysis.h"
 
 #include "notdec-bin2llvm/passes/register/NativeLocalRegisterSSA.h"
 #include "notdec-bin2llvm/intrinsics/NativeRegisterBoundary.h"
@@ -10501,6 +10502,335 @@ bool testAArch64ClosedCycleKeptWithUnknownEscape() {
       "aarch64_closed_cycle_unknown_escape_callee");
 }
 
+// AArch64 split low32/high32 拼装封闭死保存/恢复环（du::FUN_1b610 同构）：
+// - 正例：S1/S3 均为 or disjoint (shl (zext hi32), 32), (zext lo32)，S3 的
+//   低 32 位支路经 zext -> phi -> trunc(i64 load) 回到 S1；校验 S3 时 S1 只需
+//   低 32 位（observedBits=32），Or 必须跳过恒为 0 的高位 Shl，整条环应被擦除。
+// - 负例：S1 高位操数混入非 preserved @x0，按 64 位证明 S1 必须被拒绝，并借
+//   同槽非候选 store 重叠护栏保住整条保存/恢复环。
+void attachAArch64SplitHiLoClosedCycleAbi(llvm::Module &module,
+                                          const char *prototypeName) {
+  notdec::bin2llvm::NativeAbiSpec abi;
+  abi.PrototypeName = prototypeName;
+  abi.StackPointerRegister = "sp";
+  abi.StackPointerSpace = "register";
+  for (unsigned index = 0; index < 8; ++index) {
+    notdec::bin2llvm::NativeAbiParamEntry input;
+    input.MinSize = 1;
+    input.MaxSize = 8;
+    input.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+    input.Storage.Name = "x" + std::to_string(index);
+    abi.Inputs.push_back(input);
+  }
+  for (const char *name : {"x0", "x1"}) {
+    notdec::bin2llvm::NativeAbiParamEntry output;
+    output.MinSize = 1;
+    output.MaxSize = 8;
+    output.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+    output.Storage.Name = name;
+    abi.Outputs.push_back(output);
+  }
+  for (const char *name : {"x28"}) {
+    notdec::bin2llvm::NativeAbiEffect unaffected;
+    unaffected.Kind = notdec::bin2llvm::NativeAbiEffectKind::Unaffected;
+    unaffected.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+    unaffected.Storage.Name = name;
+    abi.Effects.push_back(unaffected);
+  }
+  for (const char *name : {"x0", "x1", "x8"}) {
+    notdec::bin2llvm::NativeAbiEffect killed;
+    killed.Kind = notdec::bin2llvm::NativeAbiEffectKind::KilledByCall;
+    killed.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+    killed.Storage.Name = name;
+    abi.Effects.push_back(killed);
+  }
+  notdec::bin2llvm::attachNativeAbiMetadata(module, abi);
+}
+
+llvm::Value *buildSplitHiLoOrDisjoint(llvm::IRBuilder<> &builder,
+                                      llvm::Value *hi32, llvm::Value *lo32,
+                                      const char *name) {
+  llvm::Type *i64 = builder.getInt64Ty();
+  llvm::Value *hiWide = builder.CreateZExt(hi32, i64, ".hi.wide");
+  llvm::Value *hiShifted =
+      builder.CreateShl(hiWide, builder.getInt64(32), ".hi.shifted");
+  llvm::Value *loWide = builder.CreateZExt(lo32, i64, ".lo.wide");
+  llvm::Value *assembled = builder.CreateOr(hiShifted, loWide, name);
+  if (auto *disjoint =
+          llvm::dyn_cast<llvm::PossiblyDisjointInst>(assembled)) {
+    disjoint->setIsDisjoint(true);
+  }
+  return assembled;
+}
+
+bool runAArch64ClosedCycleSplitHiLoOrShlCase(bool nonPreservedHigh,
+                                             const char *moduleName,
+                                             const char *functionName) {
+  llvm::LLVMContext context;
+  llvm::Module module(moduleName, context);
+  module.setDataLayout("e-p:64:64");
+  attachAArch64SplitHiLoClosedCycleAbi(
+      module, "__aarch64_split_hilo_cycle_test");
+  auto *i1 = llvm::Type::getInt1Ty(context);
+  auto *i8 = llvm::Type::getInt8Ty(context);
+  auto *i32 = llvm::Type::getInt32Ty(context);
+  auto *i64 = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  llvm::GlobalVariable *x28 = createRegisterGlobal(module, "x28");
+  llvm::GlobalVariable *x0 = createRegisterGlobal(module, "x0");
+  (void)createRegisterGlobal(module, "sp");
+  llvm::Function *escapeSink = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {i64}, false),
+      llvm::GlobalValue::ExternalLinkage,
+      std::string(moduleName) + ".escape_sink", module);
+  llvm::FunctionCallee keep = module.getOrInsertFunction(
+      "notdec.register.native_frame.keep",
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {ptrType},
+                              false));
+  auto *loopCondition = new llvm::GlobalVariable(
+      module, i1, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      std::string(moduleName) + ".loop_condition");
+  llvm::Function *function = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false),
+      llvm::GlobalValue::InternalLinkage, functionName, module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::BasicBlock *loop = llvm::BasicBlock::Create(context, "loop", function);
+  llvm::BasicBlock *exit = llvm::BasicBlock::Create(context, "exit", function);
+
+  llvm::Value *entryLo32 = nullptr;
+  llvm::Value *pureHi32 = nullptr;
+  llvm::Value *slot = nullptr;
+  llvm::AllocaInst *frame = nullptr;
+  {
+    llvm::IRBuilder<> builder(entry);
+    llvm::Function *partialReadX28 =
+        notdec::bin2llvm::getOrInsertNativeRegisterPartialRead(
+            module, ptrType, i64, 64, 64);
+    llvm::Value *entryX28 = builder.CreateCall(
+        partialReadX28, {x28, builder.getInt64(0)}, "x28.entry");
+    frame = builder.CreateAlloca(llvm::ArrayType::get(i8, 256), nullptr,
+                                 "notdec_stack.native");
+    builder.CreateCall(keep, {frame});
+    slot = builder.CreateInBoundsGEP(i8, frame, {builder.getInt64(160)},
+                                     "x28.slot");
+    entryLo32 = builder.CreateTrunc(entryX28, i32, "x28.lo32");
+    llvm::Value *hiShifted =
+        builder.CreateLShr(entryX28, builder.getInt64(32), "x28.hi.lshr");
+    pureHi32 = builder.CreateTrunc(hiShifted, i32, "x28.hi32");
+    llvm::Value *saveHi32 = pureHi32;
+    if (nonPreservedHigh) {
+      llvm::Function *partialReadX0 =
+          notdec::bin2llvm::getOrInsertNativeRegisterPartialRead(
+              module, ptrType, i64, 64, 64);
+      llvm::Value *entryX0 = builder.CreateCall(
+          partialReadX0, {x0, builder.getInt64(0)}, "x0.entry");
+      llvm::Value *x0Lo32 = builder.CreateTrunc(entryX0, i32, "x0.lo32");
+      saveHi32 =
+          builder.CreateOr(pureHi32, x0Lo32, "x28.hi32.mixed");
+    }
+    llvm::Value *saveS1 =
+        buildSplitHiLoOrDisjoint(builder, saveHi32, entryLo32, "x28.save.s1");
+    builder.CreateStore(saveS1, slot);
+    builder.CreateBr(loop);
+  }
+  {
+    llvm::IRBuilder<> builder(loop);
+    llvm::PHINode *lowPhi = builder.CreatePHI(i32, 2, "x28.low.phi");
+    llvm::Value *reload = builder.CreateLoad(i64, slot, "x28.reload");
+    llvm::Value *reloadLo32 =
+        builder.CreateTrunc(reload, i32, "x28.reload.lo32");
+    llvm::Value *restoreS3 =
+        buildSplitHiLoOrDisjoint(builder, pureHi32, lowPhi, "x28.restore.s3");
+    builder.CreateStore(restoreS3, slot);
+    lowPhi->addIncoming(entryLo32, entry);
+    lowPhi->addIncoming(reloadLo32, loop);
+    llvm::Value *take =
+        builder.CreateLoad(i1, loopCondition, "loop.take");
+    builder.CreateCondBr(take, loop, exit);
+  }
+  {
+    llvm::IRBuilder<> builder(exit);
+    llvm::Value *base = builder.CreatePtrToInt(frame, i64, "frame.base");
+    llvm::Value *escaped =
+        builder.CreateAdd(base, builder.getInt64(16), "frame.escape");
+    builder.CreateCall(escapeSink, {escaped});
+    builder.CreateRetVoid();
+  }
+
+  notdec::bin2llvm::NativeRegisterSummaryOptions summaryOptions;
+  summaryOptions.AttachMetadata = true;
+  (void)notdec::bin2llvm::runNativeRegisterSummary(module, summaryOptions);
+  overrideInterfaceSummaryMasks(*function, "x28", llvm::APInt(64, 0),
+                                llvm::APInt::getAllOnes(64),
+                                llvm::APInt(64, 0));
+  notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  function = module.getFunction(functionName);
+  bool ok = expect(function != nullptr,
+                   "split hi/lo closed cycle function is missing");
+  if (function == nullptr) {
+    return false;
+  }
+  if (!nonPreservedHigh) {
+    ok &= expect(countStoresAtFrameOffset(*function, 160) == 0,
+                 "split hi/lo or-shl closed cycle kept a frame store");
+    ok &= expect(countLoadsAtFrameOffset(*function, 160) == 0,
+                 "split hi/lo or-shl closed cycle kept a frame load");
+    ok &= expect(!hasRegisterReadInstructionNamed(*function, "x28"),
+                 "split hi/lo or-shl closed cycle kept an x28 register read");
+    unsigned phiCount = 0;
+    for (const llvm::BasicBlock &block : *function) {
+      for (const llvm::Instruction &inst : block) {
+        if (llvm::isa<llvm::PHINode>(inst)) {
+          ++phiCount;
+        }
+      }
+    }
+    ok &= expect(phiCount == 0,
+                 "split hi/lo or-shl closed cycle kept a dead phi");
+    const std::string escapeSinkName =
+        std::string(moduleName) + ".escape_sink";
+    unsigned escapeSinkCalls = 0;
+    for (const llvm::BasicBlock &block : *function) {
+      for (const llvm::Instruction &inst : block) {
+        const auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+        if (call != nullptr && call->getCalledFunction() != nullptr &&
+            call->getCalledFunction()->getName() == escapeSinkName) {
+          ++escapeSinkCalls;
+        }
+      }
+    }
+    ok &= expect(escapeSinkCalls == 1,
+                 "split hi/lo or-shl closed cycle lost the escape sink call");
+  } else {
+    ok &= expect(countStoresAtFrameOffset(*function, 160) == 2,
+                 "non-preserved high half dropped a split hi/lo frame store");
+    ok &= expect(countLoadsAtFrameOffset(*function, 160) == 1,
+                 "non-preserved high half dropped the split hi/lo frame load");
+    ok &= expect(hasRegisterReadInstructionNamed(*function, "x28"),
+                 "non-preserved high half lost its x28 register read");
+    ok &= expect(hasRegisterReadInstructionNamed(*function, "x0"),
+                 "non-preserved high half lost its x0 register read");
+  }
+  return ok &&
+         verifyOk(module,
+                  "module failed verifier after split hi/lo or-shl cycle "
+                  "interface test");
+}
+
+bool testAArch64ClosedCycleSplitHiLoOrShlErased() {
+  return runAArch64ClosedCycleSplitHiLoOrShlCase(
+      /*nonPreservedHigh=*/false,
+      "interface-aarch64-split-hilo-or-shl-erased",
+      "aarch64_split_hilo_or_shl_erased_callee");
+}
+
+bool testAArch64ClosedCycleSplitHiLoOrShlNonPreservedHiKept() {
+  return runAArch64ClosedCycleSplitHiLoOrShlCase(
+      /*nonPreservedHigh=*/true,
+      "interface-aarch64-split-hilo-or-shl-non-preserved-hi",
+      "aarch64_split_hilo_or_shl_non_preserved_hi_callee");
+}
+
+// 直接驱动 CalleeSavedSaveAnalysis 的 Or/Shl 护栏：
+// - shift=32 且 observedBits=32 时高位 Shl 的低 32 位恒零，允许跳过（基线）；
+// - shift=64 >= operandWidth 在 LLVM IR 中是 poison，绝不能被当成 0 跳过；
+// - nsw 一律不跳过；nuw 仅当操作数是 zext 且 srcBitWidth + shift <= width
+//   （数学上保证永不溢出）时才允许跳过。
+bool runCalleeSavedOrShlGuardCase(const char *name, unsigned shiftAmount,
+                                  bool noSignedWrap, bool noUnsignedWrap,
+                                  bool highIsZExt, unsigned highSrcWidth,
+                                  bool expectProven) {
+  llvm::LLVMContext context;
+  llvm::Module module(name, context);
+  module.setDataLayout("e-p:64:64");
+  auto *i32 = llvm::Type::getInt32Ty(context);
+  auto *i64 = llvm::Type::getInt64Ty(context);
+  llvm::Type *highArgType =
+      highIsZExt ? static_cast<llvm::Type *>(
+                       llvm::IntegerType::get(context, highSrcWidth))
+                 : static_cast<llvm::Type *>(i64);
+  llvm::GlobalVariable *x28 = createRegisterGlobal(module, "x28");
+  llvm::Function *function = llvm::Function::Create(
+      llvm::FunctionType::get(i32, {highArgType, i32}, false),
+      llvm::GlobalValue::ExternalLinkage, name, module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Value *highArg = function->getArg(0);
+  llvm::Value *lowArg = function->getArg(1);
+  llvm::Value *highWide =
+      highIsZExt ? builder.CreateZExt(highArg, i64, "high.wide") : highArg;
+  llvm::Value *shiftedValue =
+      builder.CreateShl(highWide, builder.getInt64(shiftAmount),
+                        "high.shifted");
+  auto *shifted = llvm::cast<llvm::BinaryOperator>(shiftedValue);
+  if (noSignedWrap) {
+    shifted->setHasNoSignedWrap(true);
+  }
+  if (noUnsignedWrap) {
+    shifted->setHasNoUnsignedWrap(true);
+  }
+  llvm::Value *lowWide = builder.CreateZExt(lowArg, i64, "low.wide");
+  llvm::Value *combined = builder.CreateOr(shifted, lowWide, "combined");
+  llvm::Value *root = builder.CreateTrunc(combined, i32, "observed.low32");
+  builder.CreateRet(root);
+
+  auto matchLeaf = [&](llvm::Value *value, unsigned)
+      -> notdec::bin2llvm::CalleeSavedLeafMatch {
+    if (value == highArg || value == lowArg) {
+      return {notdec::bin2llvm::CalleeSavedLeafMatchKind::ValidLeaf, x28};
+    }
+    return {notdec::bin2llvm::CalleeSavedLeafMatchKind::NotALeaf, nullptr};
+  };
+  auto noFrameLoad = [](llvm::LoadInst &,
+                        llvm::SmallVectorImpl<llvm::StoreInst *> &) {
+    return false;
+  };
+  llvm::GlobalVariable *proven =
+      notdec::bin2llvm::provePreservedCalleeSavedSaveGlobal(root, matchLeaf,
+                                                            noFrameLoad);
+  bool ok = expect((proven != nullptr) == expectProven,
+                   "callee-saved Or/Shl guard case returned wrong proof");
+  return ok &&
+         verifyOk(module,
+                  "module failed verifier after callee-saved Or/Shl guard "
+                  "case");
+}
+
+bool testCalleeSavedSaveAnalysisOrShlGuard() {
+  bool ok = true;
+  ok &= runCalleeSavedOrShlGuardCase(
+      "callee-saved-or-shl-baseline", /*shiftAmount=*/32,
+      /*noSignedWrap=*/false, /*noUnsignedWrap=*/false,
+      /*highIsZExt=*/true, /*highSrcWidth=*/32, /*expectProven=*/true);
+  ok &= runCalleeSavedOrShlGuardCase(
+      "callee-saved-or-shl-overwide", /*shiftAmount=*/64,
+      /*noSignedWrap=*/false, /*noUnsignedWrap=*/false,
+      /*highIsZExt=*/true, /*highSrcWidth=*/32, /*expectProven=*/false);
+  ok &= runCalleeSavedOrShlGuardCase(
+      "callee-saved-or-shl-nsw", /*shiftAmount=*/32,
+      /*noSignedWrap=*/true, /*noUnsignedWrap=*/false,
+      /*highIsZExt=*/true, /*highSrcWidth=*/32, /*expectProven=*/false);
+  ok &= runCalleeSavedOrShlGuardCase(
+      "callee-saved-or-shl-nuw-zext-safe", /*shiftAmount=*/32,
+      /*noSignedWrap=*/false, /*noUnsignedWrap=*/true,
+      /*highIsZExt=*/true, /*highSrcWidth=*/32, /*expectProven=*/true);
+  ok &= runCalleeSavedOrShlGuardCase(
+      "callee-saved-or-shl-nuw-non-zext", /*shiftAmount=*/32,
+      /*noSignedWrap=*/false, /*noUnsignedWrap=*/true,
+      /*highIsZExt=*/false, /*highSrcWidth=*/64, /*expectProven=*/false);
+  ok &= runCalleeSavedOrShlGuardCase(
+      "callee-saved-or-shl-nuw-zext-overflow", /*shiftAmount=*/40,
+      /*noSignedWrap=*/false, /*noUnsignedWrap=*/true,
+      /*highIsZExt=*/true, /*highSrcWidth=*/32, /*expectProven=*/false);
+  return ok;
+}
+
 // AArch64 传出栈实参测试 ABI：sp 为栈指针，StackShift=0（caller 帧槽
 // stack+8 直接对应 notdec_stack.native+8）；x0..x7 为整数输入，x5 是
 // caller-saved（不在 Unaffected 中）；x29/x30/sp 为 Unaffected。
@@ -11112,6 +11442,9 @@ int main() {
   ok &= testAArch64OverlappingEscapedStorePreventsCycleErase();
   ok &= testAArch64ClosedCycleErasedWithLocalFramePtrStoredInLowSlot();
   ok &= testAArch64ClosedCycleKeptWithUnknownEscape();
+  ok &= testAArch64ClosedCycleSplitHiLoOrShlErased();
+  ok &= testAArch64ClosedCycleSplitHiLoOrShlNonPreservedHiKept();
+  ok &= testCalleeSavedSaveAnalysisOrShlGuard();
   ok &= testAArch64CallerSavedPartialReadToOutgoingStackArgBecomesParam();
   ok &= testI32ExternalReturnDoesNotEmitHigh32ClobberRead();
   ok &= testFloatingPointControlRegistersEndToEnd();
