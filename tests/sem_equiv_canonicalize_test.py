@@ -28,8 +28,10 @@ over-budget, signature mismatch -- leaves GT untouched).
 
 from __future__ import annotations
 
+import importlib.util
 import os
 import re
+import shutil
 import struct
 import subprocess
 import sys
@@ -42,6 +44,19 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
 from sem_equiv import canonicalize  # noqa: E402
+
+_NSV_MODULE = None
+
+
+def _nsv():
+    global _NSV_MODULE
+    if _NSV_MODULE is None:
+        path = ROOT / "scripts" / "native-sem-equiv-verify.py"
+        spec = importlib.util.spec_from_file_location("nsv_under_test", str(path))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _NSV_MODULE = mod
+    return _NSV_MODULE
 
 
 def make_ctx(gt_text, gt_name="f", level="A", objects=None, section_data=None):
@@ -1686,6 +1701,338 @@ define i64 @caller_full(ptr %p) {
         assert info["targetfn"]["n_direct_calls"] == 2
 
 
+def _assemble_bcs(td, texts):
+    llvm_as = os.path.join(canonicalize.LLVM_BIN_DIR, "llvm-as")
+    if not os.path.exists(llvm_as):
+        return None
+    paths = {}
+    for tag, text in texts.items():
+        ll_path = os.path.join(td, tag + ".ll")
+        bc_path = os.path.join(td, tag + ".bc")
+        with open(ll_path, "w") as fh:
+            fh.write(text)
+        r = subprocess.run([llvm_as, ll_path, "-o", bc_path],
+                           capture_output=True, text=True)
+        assert r.returncode == 0, r.stderr
+        paths[tag] = bc_path
+    return paths
+
+
+def test_demanded_bits_ret_demand_mask() -> None:
+    ret_only = [
+        "define i64 @caller(ptr %p) {",
+        "  %r = call i64 @target(ptr %p)",
+        "  ret i64 %r",
+        "}",
+    ]
+    # ret_demand_mask=0: the return is unobserved, so no demand at all.
+    masks = canonicalize.demanded_bits_in_function(
+        ret_only, {"%r": 64}, ret_demand_mask=0)
+    assert masks["%r"] == 0
+    # Positive ret mask injects only those bits.
+    masks = canonicalize.demanded_bits_in_function(
+        ret_only, {"%r": 64}, ret_demand_mask=0xFF)
+    assert masks["%r"] == 0xFF
+    # Non-ret direct sinks still inject full demand with ret mask 0.
+    body = [
+        "define void @caller(ptr %p, ptr %out) {",
+        "  %r = call i64 @target(ptr %p)",
+        "  store i64 %r, ptr %out",
+        "  ret void",
+        "}",
+    ]
+    masks = canonicalize.demanded_bits_in_function(
+        body, {"%r": 64}, ret_demand_mask=0)
+    assert canonicalize.mask_to_width(masks["%r"], 64) == 64
+    # A multi-store non-escaping local alloca in the transitive model
+    # routes demand through its load(s), not through the store itself:
+    # ret_demand_mask=0 leaves the target unobserved, while a demanded
+    # return propagates all the way back; default mode stays conservative.
+    alloca_body = [
+        "define i64 @caller(ptr %p) {",
+        "  %slot = alloca i64, align 8",
+        "  %r = call i64 @target(ptr %p)",
+        "  %a = add i64 %r, 1",
+        "  store i64 %a, ptr %slot",
+        "  store i64 %a, ptr %slot",
+        "  %v = load i64, ptr %slot",
+        "  ret i64 %v",
+        "}",
+    ]
+    masks = canonicalize.demanded_bits_in_function(
+        alloca_body, {"%r": 64}, ret_demand_mask=0)
+    assert masks["%r"] == 0
+    masks = canonicalize.demanded_bits_in_function(
+        alloca_body, {"%r": 64}, ret_demand_mask=(1 << 64) - 1)
+    assert masks["%r"] == (1 << 64) - 1
+    masks = canonicalize.demanded_bits_in_function(
+        alloca_body, {"%r": 64})
+    assert canonicalize.mask_to_width(masks["%r"], 64) == 64
+    # If the slot escapes, its stores remain direct full-width sinks.
+    escaped = list(alloca_body)
+    escaped.insert(5, "  call void @use(ptr %slot)")
+    masks = canonicalize.demanded_bits_in_function(
+        escaped, {"%r": 64}, ret_demand_mask=0)
+    assert canonicalize.mask_to_width(masks["%r"], 64) == 64
+
+
+def test_analyze_demanded_linked_filter_positive_negative() -> None:
+    texts = {
+        # Linked TU: human_time ignores nstrftime's return value.
+        "strftime_linked": """
+define i64 @nstrftime(ptr %p) {
+  ret i64 7
+}
+define void @human_time(ptr %p) {
+  %r = call i64 @nstrftime(ptr %p)
+  ret void
+}
+""",
+        # Unlinked archive TU: debug_strfdatetime observes nstrftime's
+        # low 32 bits.
+        "strftime_unlinked": """
+declare i64 @nstrftime(ptr)
+define void @debug_strfdatetime(ptr %p, ptr %out) {
+  %r = call i64 @nstrftime(ptr %p)
+  %t = trunc i64 %r to i32
+  store i32 %t, ptr %out
+  ret void
+}
+""",
+        # Unlinked archive TU with only a global table taking the address.
+        "strftime_table_unlinked": """
+declare i64 @nstrftime(ptr)
+@unlinked_strftime_table = global ptr @nstrftime
+""",
+        # Linked TU: utimecmpat observes only the low 32 bits.
+        "atime_linked": """
+define i64 @get_stat_atime_ns(ptr %p) {
+  ret i64 9
+}
+define void @utimecmpat(ptr %p, ptr %out) {
+  %r = call i64 @get_stat_atime_ns(ptr %p)
+  %t = trunc i64 %r to i32
+  store i32 %t, ptr %out
+  ret void
+}
+""",
+        # Unlinked archive TU: utimens compares the full 64 bits.
+        "atime_unlinked": """
+declare i64 @get_stat_atime_ns(ptr)
+define void @utimens(ptr %p) {
+  %r = call i64 @get_stat_atime_ns(ptr %p)
+  %c = icmp eq i64 %r, 0
+  br i1 %c, label %x, label %y
+x:
+  ret void
+y:
+  ret void
+}
+""",
+    }
+    targets = {"nstrftime": "i64", "get_stat_atime_ns": "i64"}
+    linked = {"nstrftime", "human_time",
+              "get_stat_atime_ns", "utimecmpat"}
+    with tempfile.TemporaryDirectory() as td:
+        paths = _assemble_bcs(td, texts)
+        if paths is None:
+            return
+        all_bcs = list(paths.values())
+        # Positive 1: unlinked observers/address-taken tables are
+        # filtered out; linked callers give 0 and 32 respectively.
+        for transitive in (True, False):
+            info = canonicalize.analyze_demanded(
+                targets, all_bcs, linked_funcs=linked,
+                transitive_ret=transitive)
+            assert info["nstrftime"]["demanded_width"] == 0, info
+            assert info["nstrftime"]["n_direct_calls"] == 1
+            assert info["nstrftime"]["address_taken"] is False
+            assert info["get_stat_atime_ns"]["demanded_width"] == 32, info
+            assert info["get_stat_atime_ns"]["n_direct_calls"] == 1
+            assert info["nstrftime"]["filtered_unlinked_defines"] == 2
+            assert info["nstrftime"]["filtered_unlinked_call_sites"] == 1
+            assert info["get_stat_atime_ns"]["filtered_unlinked_call_sites"] == 1
+            assert info["nstrftime"]["transitive_ret"] is transitive
+            assert info["nstrftime"]["transitive_dead_callers"] == (
+                1 if transitive else 0)
+        # Negative 1: a caller that is really linked keeps its 32/64
+        # observation (never silently relaxed).
+        info = canonicalize.analyze_demanded(
+            targets, all_bcs,
+            linked_funcs=linked | {"utimens"}, transitive_ret=True)
+        assert info["get_stat_atime_ns"]["demanded_width"] == 64, info
+        assert info["get_stat_atime_ns"]["n_direct_calls"] == 2
+        assert info["get_stat_atime_ns"]["filtered_unlinked_call_sites"] == 0
+        assert info["nstrftime"]["filtered_unlinked_defines"] == 1
+        info = canonicalize.analyze_demanded(
+            targets, all_bcs,
+            linked_funcs=linked | {"debug_strfdatetime"},
+            transitive_ret=True)
+        assert info["nstrftime"]["demanded_width"] == 32, info
+        assert info["nstrftime"]["n_direct_calls"] == 2
+        assert info["nstrftime"]["filtered_unlinked_call_sites"] == 0
+        assert info["get_stat_atime_ns"]["filtered_unlinked_call_sites"] == 1
+        # Negative 2: linked_funcs=None falls back to the conservative
+        # full scan (unlinked callers and address table count).
+        info = canonicalize.analyze_demanded(
+            targets, all_bcs, linked_funcs=None, transitive_ret=False)
+        assert info["nstrftime"]["demanded_width"] == 64, info
+        assert info["nstrftime"]["address_taken"] is True
+        assert info["get_stat_atime_ns"]["demanded_width"] == 64, info
+        assert info["nstrftime"]["filtered_unlinked_defines"] == 0
+        assert info["nstrftime"]["filtered_unlinked_call_sites"] == 0
+        info = canonicalize.analyze_demanded(
+            targets, all_bcs, linked_funcs=None, transitive_ret=True)
+        assert info["nstrftime"]["demanded_width"] == 64, info
+        assert info["nstrftime"]["address_taken"] is True
+        assert info["get_stat_atime_ns"]["demanded_width"] == 64, info
+        assert info["nstrftime"]["filtered_unlinked_defines"] == 0
+        assert info["nstrftime"]["filtered_unlinked_call_sites"] == 0
+
+
+_TRANSITIVE_CALLER_ROOT = """
+define i64 @C(i64 %x) {
+  %r = add i64 %x, 1
+  ret i64 %r
+}
+"""
+
+
+def _run_transitive_child(td, b_text, extra="", linked=None,
+                          exported=None, main_text=None):
+    texts = {
+        "child": _TRANSITIVE_CALLER_ROOT + b_text + extra,
+        "root": main_text or """
+declare i64 @B(ptr)
+define void @main(ptr %p) {
+  %r = call i64 @B(ptr %p)
+  ret void
+}
+""",
+    }
+    paths = _assemble_bcs(td, texts)
+    if paths is None:
+        return None
+    if linked is None:
+        linked = {"main", "B", "C"}
+    return canonicalize.analyze_demanded(
+        {"C": "i64"}, list(paths.values()),
+        exported_names=exported, linked_funcs=linked, transitive_ret=True)
+
+
+def test_analyze_demanded_transitive_dead_return() -> None:
+    # Positive 2: main ignores B's return; B accumulates C's return and
+    # returns it with no other side effect => C is never observed.
+    b_text = """
+define i64 @B(ptr %p) {
+  %a = call i64 @C(i64 1)
+  %b = add i64 %a, 2
+  ret i64 %b
+}
+"""
+    with tempfile.TemporaryDirectory() as td:
+        paths = _assemble_bcs(td, {
+            "child": _TRANSITIVE_CALLER_ROOT + b_text,
+            "root": """
+declare i64 @B(ptr)
+define void @main(ptr %p) {
+  %r = call i64 @B(ptr %p)
+  ret void
+}
+""",
+        })
+        if paths is None:
+            return
+        local = canonicalize.analyze_demanded(
+            {"C": "i64"}, list(paths.values()),
+            linked_funcs={"main", "B", "C"}, transitive_ret=False)
+        assert local["C"]["demanded_width"] == 64, local
+        dead = canonicalize.analyze_demanded(
+            {"C": "i64"}, list(paths.values()),
+            linked_funcs={"main", "B", "C"}, transitive_ret=True)
+        assert dead["C"]["demanded_width"] == 0, dead
+        assert dead["C"]["demanded_ret"] == "void"
+        assert dead["C"]["transitive_ret"] is True
+        assert dead["C"]["transitive_dead_callers"] == 1
+
+        # Sanity: if main returns B's result, the chain stays demanded.
+        paths_live = _assemble_bcs(td, {
+            "child": _TRANSITIVE_CALLER_ROOT + b_text,
+            "root": """
+declare i64 @B(ptr)
+define i64 @main(ptr %p) {
+  %r = call i64 @B(ptr %p)
+  ret i64 %r
+}
+""",
+        })
+        live = canonicalize.analyze_demanded(
+            {"C": "i64"}, list(paths_live.values()),
+            linked_funcs={"main", "B", "C"}, transitive_ret=True)
+        assert live["C"]["demanded_width"] == 64, live
+
+
+def test_analyze_demanded_transitive_negative_observable_sinks() -> None:
+    # Negative 3: B has a direct observable sink for C's result (store,
+    # branch, or external call) even though main ignores B's return.
+    b_store = """
+define i64 @B(ptr %p) {
+  %a = call i64 @C(i64 1)
+  store i64 %a, ptr %p
+  ret i64 0
+}
+"""
+    b_branch = """
+define i64 @B(ptr %p) {
+  %a = call i64 @C(i64 1)
+  %c = icmp eq i64 %a, 0
+  br i1 %c, label %x, label %y
+x:
+  ret i64 0
+y:
+  ret i64 1
+}
+"""
+    b_external = """
+declare void @external_sink(i64)
+define i64 @B(ptr %p) {
+  %a = call i64 @C(i64 1)
+  call void @external_sink(i64 %a)
+  ret i64 0
+}
+"""
+    with tempfile.TemporaryDirectory() as td:
+        for b_text in (b_store, b_branch, b_external):
+            info = _run_transitive_child(td, b_text)
+            if info is None:
+                return
+            assert info["C"]["demanded_width"] == 64, info
+
+
+def test_analyze_demanded_transitive_negative_exported_or_addrtaken_b() -> None:
+    # Negative 4: B is exported or address-taken, so B's return is
+    # observable from outside even when main ignores it.
+    b_text = """
+define i64 @B(ptr %p) {
+  %a = call i64 @C(i64 1)
+  %b = add i64 %a, 2
+  ret i64 %b
+}
+"""
+    with tempfile.TemporaryDirectory() as td:
+        info = _run_transitive_child(
+            td, b_text, exported={"B"})
+        if info is None:
+            return
+        assert info["C"]["demanded_width"] == 64, info
+
+        # Address-taken through a linked global table (module-level line).
+        extra = "@fp_table = global ptr @B\n"
+        info = _run_transitive_child(
+            td, b_text, extra=extra, linked={"main", "B", "C"})
+        assert info["C"]["demanded_width"] == 64, info
+
+
 # --- GT-verified narrowed-param width projection --------------------------
 
 _WIDTH_GT = """
@@ -2748,6 +3095,545 @@ entry:
     _llvm22_opt_verify(out)
 
 
+# --- linked symbol extraction + compiler suffix normalisation -----------
+
+def test_strip_compiler_suffix_common_and_stacked() -> None:
+    assert canonicalize.strip_compiler_suffix("foo") == "foo"
+    for name in (
+            "foo.part.0", "foo.cold", "foo.cold.1", "foo.isra.12",
+            "foo.constprop.3", "foo.llvm.123456", "foo.lto_priv.0",
+            "foo.localalias", "foo.localalias.0", "foo.clone.7",
+            "foo.part.0.cold.2.isra.1.llvm.42",
+            "foo.lto_priv.0.localalias.isra.2.cold.1"):
+        assert canonicalize.strip_compiler_suffix(name) == "foo", name
+
+
+def test_parse_readelf_symtab_block_strict() -> None:
+    nsv = _nsv()
+    dynsym_only = """
+Symbol table '.dynsym' contains 2 entries:
+   Num:    Value          Size Type    Bind   Vis      Ndx Name
+     0: 0000000000000000     0 NOTYPE  LOCAL  DEFAULT  UND
+     1: 0000000000000000     0 FUNC    GLOBAL DEFAULT  UND gets
+"""
+    assert nsv._parse_readelf_symtab_output(dynsym_only) is None
+    symtab = """
+Symbol table '.dynsym' contains 1 entries:
+   Num:    Value          Size Type    Bind   Vis      Ndx Name
+     0: 0000000000000000     0 FUNC    GLOBAL DEFAULT  UND gets
+Symbol table '.symtab' contains 9 entries:
+   Num:    Value          Size Type    Bind   Vis      Ndx Name
+     0: 0000000000000000     0 NOTYPE  LOCAL  DEFAULT  UND
+     1: 0000000000000000     0 FILE    LOCAL  DEFAULT  ABS file.c
+     2: 0000000000000000     0 SECTION LOCAL  DEFAULT    1 .text
+     3: 0000000000000010    16 FUNC    LOCAL  DEFAULT    1 local_fn
+     4: 0000000000000020    16 FUNC    GLOBAL DEFAULT    1 global_fn
+     5: 0000000000000030    16 FUNC    WEAK   DEFAULT    1 weak_fn
+     6: 0000000000000040    16 OBJECT  GLOBAL DEFAULT    2 obj_table
+     7: 0000000000000050    16 GNU_IFUNC GLOBAL DEFAULT 1 ifunc_fn
+     8: 0000000000000060    16 LOOS    GLOBAL DEFAULT    1 os_sym
+     9: 0000000000000000     0 FUNC    GLOBAL DEFAULT  UND ext_undef
+"""
+    parsed = nsv._parse_readelf_symtab_output(symtab)
+    assert parsed == {
+        "local_fn", "global_fn", "weak_fn", "obj_table",
+        "ifunc_fn", "os_sym"}
+    # A malformed line inside the .symtab block is a parse failure.
+    broken = symtab.replace(
+        "     4: 0000000000000020    16 FUNC    GLOBAL DEFAULT    1 global_fn",
+        "     garbage line")
+    assert nsv._parse_readelf_symtab_output(broken) is None
+
+
+def test_extract_linked_funcs_symtab_object_and_dynsym_only() -> None:
+    nsv = _nsv()
+    assert nsv.extract_linked_funcs("/nonexistent/elf.debug") is None
+    clang = os.path.join(canonicalize.LLVM_BIN_DIR, "clang")
+    if not os.path.exists(clang):
+        return
+    src = (
+        "static int local_fn(int x) { return x + 1; }\n"
+        "int global_fn(int x) { return x + 2; }\n"
+        "__attribute__((weak)) int weak_fn(int x) { return x + 3; }\n"
+        "int obj_table[4] = {1, 2, 3, 4};\n"
+        "extern int extern_undef(int);\n"
+        "int caller(int x) { return local_fn(x) + global_fn(x) + "
+        "weak_fn(x) + obj_table[0] + extern_undef(x); }\n")
+    with tempfile.TemporaryDirectory() as td:
+        c_path = os.path.join(td, "sym.c")
+        o_path = os.path.join(td, "sym.o")
+        so_path = os.path.join(td, "sym.so")
+        with open(c_path, "w") as fh:
+            fh.write(src)
+        r = subprocess.run([clang, "-O0", "-c", c_path, "-o", o_path],
+                           capture_output=True, text=True)
+        assert r.returncode == 0, r.stderr
+        linked = nsv.extract_linked_funcs(
+            o_path, {"matched": [{"gt_name": "gt_alias"}]})
+        assert {"local_fn", "global_fn", "weak_fn",
+                "obj_table", "caller", "gt_alias"} <= linked, linked
+        # Undefined external references are filtered out.
+        assert "extern_undef" not in linked
+
+        # Symbol-table clone suffixes are normalised to their base names.
+        asm_path = os.path.join(td, "suffix.s")
+        asm_o = os.path.join(td, "suffix.o")
+        with open(asm_path, "w") as fh:
+            fh.write(
+                ".text\n"
+                ".globl clone_fn.part.0.isra.1.cold.2\n"
+                ".type clone_fn.part.0.isra.1.cold.2,@function\n"
+                "clone_fn.part.0.isra.1.cold.2:\n"
+                "  ret\n"
+                ".globl table.lto_priv.0\n"
+                ".type table.lto_priv.0,@object\n"
+                "table.lto_priv.0:\n"
+                "  .zero 8\n")
+        r = subprocess.run([clang, "-c", asm_path, "-o", asm_o],
+                           capture_output=True, text=True)
+        assert r.returncode == 0, r.stderr
+        linked_clone = nsv.extract_linked_funcs(asm_o)
+        assert "clone_fn.part.0.isra.1.cold.2" in linked_clone
+        assert "clone_fn" in linked_clone
+        assert "table.lto_priv.0" in linked_clone
+        assert "table" in linked_clone
+
+        # Stripped ELF carrying only .dynsym: no authoritative .symtab,
+        # so extraction must return None (full-scan fallback).
+        r = subprocess.run(
+            [clang, "-O0", "-shared", "-fPIC", c_path, "-o", so_path],
+            capture_output=True, text=True)
+        assert r.returncode == 0, r.stderr
+        strip_bin = shutil.which("strip")
+        assert strip_bin is not None
+        r = subprocess.run([strip_bin, "--strip-all", so_path],
+                           capture_output=True, text=True)
+        assert r.returncode == 0, r.stderr
+        assert nsv.extract_linked_funcs(so_path) is None
+
+
+def test_analyze_demanded_linked_data_only_tu_address_taken() -> None:
+    target_def = """
+define i64 @target(ptr %p) {
+  ret i64 7
+}
+"""
+    unlinked_observer = """
+declare i64 @target(ptr)
+define void @obs(ptr %p, ptr %out) {
+  %r = call i64 @target(ptr %p)
+  store i64 %r, ptr %out
+  ret void
+}
+"""
+    data_variants = {
+        "global": (
+            "@linked_table = global ptr @target\n", "linked_table"),
+        "constant": (
+            "@linked_const = private unnamed_addr constant ptr @target\n",
+            "linked_const"),
+    }
+    with tempfile.TemporaryDirectory() as td:
+        paths = _assemble_bcs(td, {
+            "def": target_def,
+            "obs": unlinked_observer,
+            "data_global": "declare i64 @target(ptr)\n"
+                           + data_variants["global"][0],
+        })
+        if paths is None:
+            return
+        for transitive in (False, True):
+            # Linked data-only TU (no define body, only an STT_OBJECT
+            # symbol whose global table takes @target's address):
+            # address_taken=True and full width, regardless of the
+            # unlinked 64-bit observer being filtered.
+            info = canonicalize.analyze_demanded(
+                {"target": "i64"}, list(paths.values()),
+                linked_funcs={"target", "linked_table"},
+                transitive_ret=transitive)
+            e = info["target"]
+            assert e["address_taken"] is True, e
+            assert e["demanded_width"] == 64, e
+            assert e["filtered_unlinked_defines"] == 1, e
+            assert e["filtered_unlinked_call_sites"] == 1, e
+            assert e["n_direct_calls"] == 0, e
+            # Negative: table object not linked -> its TU is not
+            # scanned, unlinked observer filtered, demand stays 0.
+            info = canonicalize.analyze_demanded(
+                {"target": "i64"}, list(paths.values()),
+                linked_funcs={"target"}, transitive_ret=transitive)
+            e = info["target"]
+            assert e["address_taken"] is False, e
+            assert e["demanded_width"] == 0, e
+
+        # Same with a `constant` global object definition.
+        const_path = os.path.join(td, "const_only.bc")
+        _paths2 = _assemble_bcs(td, {
+            "const_data": "declare i64 @target(ptr)\n"
+                          + data_variants["constant"][0]})
+        if _paths2 is None:
+            return
+        info = canonicalize.analyze_demanded(
+            {"target": "i64"},
+            [paths["def"], _paths2["const_data"]],
+            linked_funcs={"target", "linked_const"}, transitive_ret=True)
+        e = info["target"]
+        assert e["address_taken"] is True, e
+        assert e["demanded_width"] == 64, e
+
+
+def test_analyze_demanded_same_name_static_multiple_tus() -> None:
+    texts = {
+        "tu_store": """
+declare i64 @target(ptr)
+define i64 @helper(ptr %p) {
+  %r = call i64 @target(ptr %p)
+  store i64 %r, ptr %p
+  ret i64 0
+}
+""",
+        "tu_ignore": """
+declare i64 @target(ptr)
+define i64 @helper(ptr %p) {
+  %r = call i64 @target(ptr %p)
+  ret i64 0
+}
+""",
+        "tu_archive_same_name": """
+declare i64 @target(ptr)
+define i64 @helper(ptr %p) {
+  %r = call i64 @target(ptr %p)
+  store i64 %r, ptr %p
+  ret i64 0
+}
+""",
+        "tu_target": """
+define i64 @target(ptr %p) {
+  ret i64 1
+}
+""",
+    }
+    with tempfile.TemporaryDirectory() as td:
+        paths = _assemble_bcs(td, texts)
+        if paths is None:
+            return
+        info = canonicalize.analyze_demanded(
+            {"target": "i64"}, list(paths.values()),
+            linked_funcs={"helper", "target", "tu_store"},
+            transitive_ret=True)
+        e = info["target"]
+        # Every TU defining the linked static name @helper is scanned
+        # (including the archive TU with the identical name).
+        assert e["n_direct_calls"] == 3, e
+        assert e["demanded_width"] == 64, e
+
+
+# --- demanded_bits_in_function pointer/address sinks --------------------
+
+def test_demanded_pointer_return_uses_full_64bit_mask() -> None:
+    body = [
+        "define ptr @f(ptr %p) {",
+        "  %r = call ptr @target(ptr %p)",
+        "  ret ptr %r",
+        "}",
+    ]
+    masks = canonicalize.demanded_bits_in_function(body, {"%r": None})
+    assert masks["%r"] == (1 << 64) - 1
+    masks = canonicalize.demanded_bits_in_function(body, {"%r": 64})
+    assert masks["%r"] == (1 << 64) - 1
+
+
+def test_demanded_store_and_load_address_sinks() -> None:
+    full = (1 << 64) - 1
+    # Store target-address SSA (stored value is a constant): the
+    # address provenance depends on @target's return value.
+    body = [
+        "define void @f(ptr %p) {",
+        "  %r = call i64 @target(ptr %p)",
+        "  %q = inttoptr i64 %r to ptr",
+        "  store i32 0, ptr %q, align 4",
+        "  ret void",
+        "}",
+    ]
+    masks = canonicalize.demanded_bits_in_function(body, {"%r": 64})
+    assert masks["%r"] == full
+
+    # Store volatile/atomic and syncscope forms: both stored value and
+    # target-address SSA are observable sinks.
+    for store_instr in (
+            "  store volatile i64 %r, ptr %out, align 8",
+            "  store atomic i64 %r, ptr %out syncscope(\"singlethread\") "
+            "seq_cst, align 8"):
+        body_val = [
+            "define void @f(ptr %p, ptr %out) {",
+            "  %r = call i64 @target(ptr %p)",
+            store_instr,
+            "  ret void",
+            "}",
+        ]
+        masks = canonicalize.demanded_bits_in_function(body_val, {"%r": 64})
+        assert masks["%r"] == full, (store_instr, masks)
+    for store_instr in (
+            "  store volatile i32 0, ptr %q, align 4",
+            "  store atomic i32 0, ptr %q syncscope(\"singlethread\") "
+            "seq_cst, align 4"):
+        body_addr = [
+            "define void @f(ptr %p) {",
+            "  %r = call i64 @target(ptr %p)",
+            "  %q = inttoptr i64 %r to ptr",
+            store_instr,
+            "  ret void",
+            "}",
+        ]
+        masks = canonicalize.demanded_bits_in_function(body_addr, {"%r": 64})
+        assert masks["%r"] == full, (store_instr, masks)
+
+    # Loads from a non-alloca pointer: the address is an observable
+    # sink even when the loaded result is unused, and volatile/atomic
+    # loads likewise expose their address.
+    for load_instr in (
+            "  %v = load i32, ptr %q, align 4",
+            "  %v = load volatile i32, ptr %q, align 4",
+            "  %v = load atomic i32, ptr %q syncscope(\"singlethread\") "
+            "acquire, align 4"):
+        body_load = [
+            "define void @f(ptr %p) {",
+            "  %r = call i64 @target(ptr %p)",
+            "  %q = inttoptr i64 %r to ptr",
+            load_instr,
+            "  ret void",
+            "}",
+        ]
+        masks = canonicalize.demanded_bits_in_function(body_load, {"%r": 64})
+        assert masks["%r"] == full, (load_instr, masks)
+
+    # Negative: a store into a non-escaping local alloca is neither a
+    # value nor an address sink by itself (only its loads propagate).
+    body_alloca = [
+        "define void @f(ptr %p) {",
+        "  %slot = alloca i64, align 8",
+        "  %r = call i64 @target(ptr %p)",
+        "  store i64 %r, ptr %slot, align 8",
+        "  ret void",
+        "}",
+    ]
+    masks = canonicalize.demanded_bits_in_function(body_alloca, {"%r": 64})
+    assert masks["%r"] == 0, masks
+
+
+def test_demanded_multi_store_alloca_and_modifiers() -> None:
+    # Two stores with different stored SSAs: a load demand propagates
+    # to every stored SSA (not only one).
+    body = [
+        "define void @f(ptr %p, ptr %out) {",
+        "  %slot = alloca i64, align 16",
+        "  %r1 = call i64 @target1(ptr %p)",
+        "  %r2 = call i64 @target2(ptr %p)",
+        "  store i64 %r1, ptr %slot, align 8",
+        "  store i64 %r2, ptr %slot, align 8",
+        "  %v = load i64, ptr %slot, align 8",
+        "  %t = trunc i64 %v to i32",
+        "  store i32 %t, ptr %out, align 4",
+        "  ret void",
+        "}",
+    ]
+    masks = canonicalize.demanded_bits_in_function(
+        body, {"%r1": 64, "%r2": 64}, ret_demand_mask=0)
+    assert canonicalize.mask_to_width(masks["%r1"], 64) == 32
+    assert canonicalize.mask_to_width(masks["%r2"], 64) == 32
+
+    # volatile/atomic modifiers are skipped before taking the real
+    # access type, so a matching volatile/atomic slot still traces.
+    for store_instr in (
+            "  store volatile i64 %r, ptr %slot, align 8",
+            "  store atomic i64 %r, ptr %slot syncscope(\"singlethread\") "
+            "seq_cst, align 8"):
+        body_mod = [
+            "define i32 @f(ptr %p) {",
+            "  %slot = alloca i64, align 8",
+            "  %r = call i64 @target(ptr %p)",
+            store_instr,
+            "  %v = load i64, ptr %slot, align 8",
+            "  %t = trunc i64 %v to i32",
+            "  ret i32 %t",
+            "}",
+        ]
+        masks = canonicalize.demanded_bits_in_function(body_mod, {"%r": 64})
+        assert canonicalize.mask_to_width(masks["%r"], 64) == 32, (
+            store_instr, masks)
+
+    # Unknown-width (ptr) slot: conservatively pass the full 64-bit
+    # width to every stored SSA even without an observed load result.
+    body_ptr = [
+        "define void @f(ptr %p) {",
+        "  %slot = alloca ptr, align 8",
+        "  %r = call ptr @target(ptr %p)",
+        "  store ptr %r, ptr %slot, align 8",
+        "  %v = load ptr, ptr %slot, align 8",
+        "  ret void",
+        "}",
+    ]
+    masks = canonicalize.demanded_bits_in_function(
+        body_ptr, {"%r": None}, ret_demand_mask=0)
+    assert masks["%r"] == (1 << 64) - 1
+
+
+def test_demanded_indirect_call_and_inline_asm_all_ssa_sinks() -> None:
+    full = (1 << 64) - 1
+    body_indirect = [
+        "define void @f(ptr %fp, ptr %p) {",
+        "  %r1 = call i64 @target1(ptr %p)",
+        "  %r2 = call i64 @target2(ptr %p)",
+        "  %fp = inttoptr i64 %r1 to ptr",
+        "  call void %fp(i64 %r2)",
+        "  ret void",
+        "}",
+    ]
+    masks = canonicalize.demanded_bits_in_function(
+        body_indirect, {"%r1": 64, "%r2": 64})
+    assert masks["%r1"] == full
+    assert masks["%r2"] == full
+    body_asm = [
+        "define void @f(ptr %p) {",
+        "  %r1 = call i64 @target1(ptr %p)",
+        "  %r2 = call i64 @target2(ptr %p)",
+        "  %s = call i64 asm sideeffect \"add $1, $0\", \"=r,r\""
+        "(i64 %r1, i64 %r2)",
+        "  ret void",
+        "}",
+    ]
+    masks = canonicalize.demanded_bits_in_function(
+        body_asm, {"%r1": 64, "%r2": 64})
+    assert masks["%r1"] == full
+    assert masks["%r2"] == full
+
+
+def test_analyze_demanded_transitive_recursive_cycle_terminates() -> None:
+    child = """
+define i64 @A(i64 %x, ptr %p) {
+entry:
+  %c = icmp eq i64 %x, 0
+  br i1 %c, label %base, label %rec
+base:
+  ret i64 1
+rec:
+  %r = call i64 @B(i64 %x, ptr %p)
+  %y = add i64 %r, 1
+  ret i64 %y
+}
+define i64 @B(i64 %x, ptr %p) {
+entry:
+  %c = icmp eq i64 %x, 0
+  br i1 %c, label %base, label %rec
+base:
+  ret i64 2
+rec:
+  %r = call i64 @A(i64 %x, ptr %p)
+  %y = add i64 %r, 2
+  ret i64 %y
+}
+"""
+    root_dead = """
+declare i64 @B(i64, ptr)
+define void @main(ptr %p) {
+  %r = call i64 @B(i64 1, ptr %p)
+  ret void
+}
+"""
+    root_live = """
+declare i64 @B(i64, ptr)
+define i64 @main(ptr %p) {
+  %r = call i64 @B(i64 1, ptr %p)
+  ret i64 %r
+}
+"""
+    self_rec = """
+define i64 @R(i64 %x, ptr %p) {
+entry:
+  %c = icmp eq i64 %x, 0
+  br i1 %c, label %base, label %rec
+base:
+  ret i64 1
+rec:
+  %r = call i64 @R(i64 %x, ptr %p)
+  %y = add i64 %r, 1
+  ret i64 %y
+}
+"""
+    root_self_dead = """
+declare i64 @R(i64, ptr)
+define void @main(ptr %p) {
+  %r = call i64 @R(i64 1, ptr %p)
+  ret void
+}
+"""
+    root_self_live = """
+declare i64 @R(i64, ptr)
+define i64 @main(ptr %p) {
+  %r = call i64 @R(i64 1, ptr %p)
+  ret i64 %r
+}
+"""
+    with tempfile.TemporaryDirectory() as td:
+        for root_text, expected in ((root_dead, 0), (root_live, 64)):
+            paths = _assemble_bcs(td, {"child": child, "root": root_text})
+            if paths is None:
+                return
+            info = canonicalize.analyze_demanded(
+                {"A": "i64", "B": "i64"}, list(paths.values()),
+                linked_funcs={"main", "A", "B"}, transitive_ret=True)
+            assert info["A"]["demanded_width"] == expected, info
+            assert info["B"]["demanded_width"] == expected, info
+        for root_text, expected in ((root_self_dead, 0),
+                                    (root_self_live, 64)):
+            paths = _assemble_bcs(td, {"child": self_rec,
+                                       "root": root_text})
+            if paths is None:
+                return
+            info = canonicalize.analyze_demanded(
+                {"R": "i64"}, list(paths.values()),
+                linked_funcs={"main", "R"}, transitive_ret=True)
+            assert info["R"]["demanded_width"] == expected, info
+
+
+def test_canonicalize_one_pair_meta_passthrough() -> None:
+    orig = canonicalize.generate_gt_ll
+    canonicalize.generate_gt_ll = (
+        lambda gt_name, bc_path, gt_path: (False, "stub", ["llvm-extract"]))
+    try:
+        info = {
+            "demanded_ret": "i32",
+            "demanded_width": 32,
+            "transitive_ret": True,
+            "filtered_unlinked_call_sites": 2,
+            "transitive_dead_callers": 1,
+        }
+        matched = {
+            "gt_name": "f", "lifted_name": "FUN_1", "addr": "0x1000",
+            "size": 4, "gt_bc_path": None,
+        }
+        with tempfile.TemporaryDirectory() as td:
+            meta = canonicalize.canonicalize_one_pair(
+                types.SimpleNamespace(), matched,
+                os.path.join(td, "pair"), demanded_info=info)
+            assert meta["demanded_ret"] == "i32"
+            assert meta["demanded_width"] == 32
+            assert meta["transitive_ret"] is True
+            assert meta["filtered_unlinked_call_sites"] == 2
+            assert meta["transitive_dead_callers"] == 1
+        with tempfile.TemporaryDirectory() as td:
+            meta = canonicalize.canonicalize_one_pair(
+                types.SimpleNamespace(), matched,
+                os.path.join(td, "pair"), demanded_info=None)
+            assert meta["demanded_ret"] is None
+            assert meta["demanded_width"] is None
+            assert meta["transitive_ret"] is None
+            assert meta["filtered_unlinked_call_sites"] is None
+            assert meta["transitive_dead_callers"] is None
+    finally:
+        canonicalize.generate_gt_ll = orig
+
+
 if __name__ == "__main__":
     test_indirect_i64_args_to_ptr_return_unchanged()
     test_indirect_i64_to_i32_arg_and_i32_return_to_i64()
@@ -2785,6 +3671,11 @@ if __name__ == "__main__":
     test_demanded_alloca_escape_multiple_store_and_full_use()
     test_demanded_transitive_callee_param_width()
     test_analyze_demanded_alloca_end_to_end()
+    test_demanded_bits_ret_demand_mask()
+    test_analyze_demanded_linked_filter_positive_negative()
+    test_analyze_demanded_transitive_dead_return()
+    test_analyze_demanded_transitive_negative_observable_sinks()
+    test_analyze_demanded_transitive_negative_exported_or_addrtaken_b()
     test_fix2_width_projection_zext_and_mask()
     test_fix2_width_negative_cases()
     test_fix2_width_small_demanded_width_projection()
@@ -2804,4 +3695,15 @@ if __name__ == "__main__":
     test_global_i1_multi_globals_unique_temps_c4()
     test_sig_float_int_bridge_c5()
     test_sysv_xmm_float_slot_binding_c5()
+    test_strip_compiler_suffix_common_and_stacked()
+    test_parse_readelf_symtab_block_strict()
+    test_extract_linked_funcs_symtab_object_and_dynsym_only()
+    test_analyze_demanded_linked_data_only_tu_address_taken()
+    test_analyze_demanded_same_name_static_multiple_tus()
+    test_demanded_pointer_return_uses_full_64bit_mask()
+    test_demanded_store_and_load_address_sinks()
+    test_demanded_multi_store_alloca_and_modifiers()
+    test_demanded_indirect_call_and_inline_asm_all_ssa_sinks()
+    test_analyze_demanded_transitive_recursive_cycle_terminates()
+    test_canonicalize_one_pair_meta_passthrough()
     print("sem_equiv_canonicalize_test: all tests passed")

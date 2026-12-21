@@ -3511,6 +3511,94 @@ def split_functions(text):
     if cur_name is not None:
         yield cur_name, cur_body
 
+_SSA_TOKEN_FULL_RE = re.compile(
+    r'^(?:%"(?:\\.|[^"\\])+"|%[A-Za-z0-9_.$-]+)$')
+_MEM_ORDERING_TOKENS = {
+    "unordered", "monotonic", "acquire", "release", "acq_rel", "seq_cst",
+}
+
+
+def _ssa_tokens(text):
+    """Return all SSA operand tokens (with leading ``%``) in ``text``."""
+    return ["%" + m.group(1) for m in re.finditer(SSA_RE, text or "")]
+
+
+def _mem_type_and_mods(seg0):
+    """Strip leading ``volatile``/``atomic`` from a memory operand segment.
+
+    Returns ``(mods, type_token, tokens_after_type)`` so a store's
+    stored-value expression or a load's type can be taken from the
+    real type token instead of a modifier keyword.
+    """
+    toks = split_ws_top((seg0 or "").strip())
+    mods = set()
+    i = 0
+    while i < len(toks) and toks[i] in ("volatile", "atomic"):
+        mods.add(toks[i])
+        i += 1
+    if i >= len(toks):
+        return mods, None, []
+    return mods, toks[i], toks[i + 1:]
+
+
+def _parse_mem_instruction(line):
+    """Parse one ``load``/``store`` IR line into its operands.
+
+    Handles ``volatile`` / ``atomic`` modifiers (in any emitted order),
+    ``syncscope("...")`` and ordering clauses, and returns a dict with
+    ``kind``, ``result``, ``type``, ``width``, ``mods``,
+    ``value_ssas``, ``ptr_ssas`` and ``ptr_direct``.  ``ptr_direct``
+    is the pointer operand only when it is a bare SSA token (no GEP/
+    cast/address-space expression), else ``None``.
+    """
+    core = strip_comment(line).strip()
+    load_m = re.match(
+        r'^(%("[^"]+"|[^\s=]+))\s*=\s*load\b(.*)$', core)
+    if load_m:
+        kind = "load"
+        result = load_m.group(1)
+        rest = load_m.group(3)
+    else:
+        store_m = re.match(r'^store\b(.*)$', core)
+        if not store_m:
+            return None
+        kind = "store"
+        result = None
+        rest = store_m.group(1)
+    segs = split_top_level(rest)
+    if not segs:
+        return None
+    mods, typ, val_toks = _mem_type_and_mods(segs[0])
+    if typ is None:
+        return None
+    value_ssas = _ssa_tokens(" ".join(val_toks)) if kind == "store" else []
+    ptr_ssas = []
+    ptr_direct = None
+    if len(segs) >= 2:
+        ptoks = split_ws_top(segs[1].strip())
+        pidx = None
+        for j, tok in enumerate(ptoks):
+            if tok == "ptr":
+                pidx = j
+                break
+        after = ptoks[pidx + 1:] if pidx is not None else ptoks
+        ptr_ssas = _ssa_tokens(" ".join(after))
+        if after and _SSA_TOKEN_FULL_RE.match(after[0]):
+            if all(t in _MEM_ORDERING_TOKENS or t.startswith("syncscope(")
+                   for t in after[1:]):
+                ptr_direct = after[0]
+    return {
+        "kind": kind,
+        "result": result,
+        "type": typ,
+        "width": int_bits(typ),
+        "mods": mods,
+        "value_ssas": value_ssas,
+        "ptr_ssas": ptr_ssas,
+        "ptr_direct": ptr_direct,
+    }
+
+
 def ssa_width_from_def(rhs):
     """Bit width of the SSA defined by an RHS expression, or None (ptr)."""
     m = re.search(r"\bto\s+(i\d+)\b", rhs)
@@ -3536,9 +3624,12 @@ def ssa_width_from_def(rhs):
         return int_bits(sm.group(1)) if sm else None
     if rhs.startswith("icmp") or rhs.startswith("fcmp"):
         return 1
-    if rhs.startswith("load "):
-        lm = re.match(r"load\s+(?:volatile\s+|atomic\s+)?(i\d+|ptr|float|double)", rhs)
-        return int_bits(lm.group(1)) if lm else None
+    if re.match(r"load\b", rhs):
+        segs = split_top_level(rhs[len("load"):].strip())
+        if segs:
+            _mods, typ, _rest = _mem_type_and_mods(segs[0])
+            return int_bits(typ)
+        return None
     if "call " in rhs or rhs.startswith("call") or " invoke" in rhs:
         # ret type: token before callee / for indirect calls the type list
         cm = re.search(r"@([A-Za-z0-9_.$-]+)\s*\(", rhs)
@@ -3559,19 +3650,26 @@ def ssa_width_from_def(rhs):
         return None
     return None
 
-def _trace_single_store_allocas(body_lines):
-    """Trace single-store non-escaping local ``alloca`` slots.
+def _trace_single_store_allocas(body_lines, allow_multi_store=False):
+    """Trace non-escaping local ``alloca`` slots.
 
-    Returns ``(load_src, qualified_slots)`` where ``load_src`` maps
-    each load-result SSA of a qualified slot to the SSA stored into
-    that slot, and ``qualified_slots`` is the set of qualifying slot
-    SSA tokens.  A slot qualifies only when it has exactly one store
-    in the body and every other mention is its ``alloca`` definition
-    or a ``load`` from it (debug/lifetime mentions are ignored); any
-    escape -- passed to a call, stored to memory, GEP'd, cast,
-    ``ptrtoint``'d, used by a phi/select/other instruction, or more
-    than one store -- disqualifies the slot, and the caller keeps
-    the conservative full-width demand for its stored value.
+    Returns ``(load_src, qualified_slots, load_widths)`` where
+    ``load_src`` maps each load-result SSA of a qualified slot to the
+    list of SSAs stored into that slot, ``qualified_slots`` is the set
+    of qualifying slot SSA tokens, and ``load_widths`` maps the load
+    result to its integer access width (``None`` for ``ptr``/unknown
+    width).  A slot qualifies only when every mention is its ``alloca``
+    definition, a ``load`` from it, or a ``store`` to it (debug/lifetime
+    mentions are ignored) and all accesses agree on a single real type
+    after stripping ``volatile``/``atomic`` modifiers; by default
+    (``allow_multi_store=False``) exactly one store is required, while
+    ``allow_multi_store=True`` (used by the transitive demanded-return
+    model) accepts several stores and propagates a load's demand to
+    every stored SSA conservatively.  Any escape -- passed to a call,
+    stored to memory, GEP'd, cast, ``ptrtoint``'d, used by a
+    phi/select/other instruction, or a mismatched access type --
+    disqualifies the slot, and the caller keeps the conservative
+    full-width demand for its stored value.
     """
     slots = []
     for line in body_lines:
@@ -3580,11 +3678,13 @@ def _trace_single_store_allocas(body_lines):
             if m.group(1) not in slots:
                 slots.append(m.group(1))
     load_src = {}
+    load_widths = {}
     qualified = set()
     for slot in slots:
         slot_pat = re.compile(re.escape(slot) + r"(?![A-Za-z0-9_.$-])")
         stores = []
         loads = []
+        types = set()
         ok = True
         for raw_line in body_lines:
             line = strip_comment(raw_line)
@@ -3600,52 +3700,53 @@ def _trace_single_store_allocas(body_lines):
                     and len(slot_pat.findall(line)) == 1
                     and dm.group(3).strip().startswith("alloca")):
                 continue
-            # the single store: `store <ty> <val>, ptr %slot[, ...]`
-            if s.startswith("store ") and len(slot_pat.findall(line)) == 1:
-                segs = split_top_level(s[len("store"):].strip())
-                value_tok = None
-                ptr_tok = None
-                if len(segs) >= 2:
-                    val_toks = split_ws_top(segs[0].strip())
-                    if val_toks:
-                        value_tok = val_toks[-1].rstrip(",")
-                    ptr_toks = split_ws_top(segs[1].strip())
-                    ptr_ssa = [t for t in ptr_toks if t.startswith("%")]
-                    if ptr_ssa:
-                        ptr_tok = ptr_ssa[0].rstrip(",")
-                if ptr_tok == slot and value_tok is not None:
-                    stores.append(value_tok)
-                    continue
-                ok = False
-                break
-            # a load from the slot: `%v = load <ty>, ptr %slot[, ...]`
+            # stores to / loads from the slot with a bare pointer operand
+            if re.match(r'^store\b', s) and len(slot_pat.findall(line)) == 1:
+                parsed = _parse_mem_instruction(line)
+                if parsed is None or parsed["kind"] != "store":
+                    ok = False
+                    break
+                if parsed["ptr_direct"] != slot:
+                    ok = False
+                    break
+                types.add(parsed["type"])
+                stores.append(parsed["value_ssas"])
+                continue
             if (dm and len(slot_pat.findall(line)) == 1
                     and dm.group(3).strip().startswith("load")):
-                rhs = dm.group(3).strip()
-                segs = split_top_level(rhs[len("load"):].strip())
-                ptr_tok = None
-                if len(segs) >= 2:
-                    ptr_ssa = [t for t in split_ws_top(segs[1].strip())
-                               if t.startswith("%")]
-                    if ptr_ssa:
-                        ptr_tok = ptr_ssa[0].rstrip(",")
-                if ptr_tok == slot:
-                    loads.append(dm.group(1))
-                    continue
-                ok = False
-                break
+                parsed = _parse_mem_instruction(line)
+                if parsed is None or parsed["kind"] != "load":
+                    ok = False
+                    break
+                if parsed["ptr_direct"] != slot:
+                    ok = False
+                    break
+                types.add(parsed["type"])
+                loads.append((parsed["result"] or dm.group(1),
+                              parsed["width"]))
+                continue
             ok = False
             break
-        if ok and len(stores) == 1:
+        if not ok or len(types) != 1 or None in types:
+            continue
+        if allow_multi_store:
+            qualified_slot = len(stores) >= 1
+        else:
+            qualified_slot = len(stores) == 1
+        if qualified_slot:
             qualified.add(slot)
-            if stores[0].startswith("%"):
-                for loaded in loads:
-                    load_src[loaded] = stores[0]
-    return load_src, qualified
+            stored_ssas = list(dict.fromkeys(
+                v for vals in stores for v in vals))
+            if stored_ssas:
+                for loaded, lw in loads:
+                    load_src[loaded] = list(dict.fromkeys(stored_ssas))
+                    load_widths[loaded] = lw
+    return load_src, qualified, load_widths
 
 
 def demanded_bits_in_function(body_lines, tracked_results,
-                              callee_param_widths=None):
+                              callee_param_widths=None,
+                              ret_demand_mask=None):
     """Backward demanded-bits fixpoint for one GT function body.
 
     ``tracked_results``: {result_ssa: width_bits} for calls to pair
@@ -3664,31 +3765,49 @@ def demanded_bits_in_function(body_lines, tracked_results,
     non-escaping local ``alloca`` slots (``_trace_single_store_allocas``,
     the O0 spill shape) propagate a load's demand to the stored SSA
     instead of the store terminal demanding the full width.
+
+    ``ret_demand_mask`` (optional) overrides the terminal demand of
+    ``ret`` instructions: ``0`` makes ``ret`` inject no demand at all
+    (the function's return value is unobserved), while a positive mask
+    injects exactly those bits on the returned SSA (capped by its
+    width).  ``None`` keeps the historical conservative behaviour of
+    demanding every returned SSA's full width.
     """
     def_infos = {}   # result ssa -> (op, rhs, [operand ssas])
+    mem_by_idx = {}  # line index -> parsed load/store dict
     widths = dict(tracked_results)
-    for line in body_lines:
-        m = re.match(r'\s*(%("[^"]+"|[^\s=]+))\s*=\s*(.+)$', line)
-        if not m:
-            continue
-        result, rhs = m.group(1), m.group(3).strip()
-        op = rhs.split()[0] if rhs.split() else ""
-        if op in ("tail", "musttail", "notail"):
-            parts = rhs.split()
-            op = parts[1] if len(parts) > 1 else op
-        operands = re.findall(SSA_RE, rhs)
-        operands = ["%" + (g[0] if isinstance(g, tuple) else g) for g in operands]
-        def_infos[result] = (op, rhs, operands)
-        if result not in widths:
-            w = ssa_width_from_def(rhs)
-            if w:
-                widths[result] = w
+    for idx, raw_line in enumerate(body_lines):
+        core = strip_comment(raw_line)
+        m = re.match(r'\s*(%("[^"]+"|[^\s=]+))\s*=\s*(.+)$', core)
+        if m:
+            result = m.group(1)
+            rhs = m.group(3).strip()
+            op = rhs.split()[0] if rhs.split() else ""
+            if op in ("tail", "musttail", "notail"):
+                parts = rhs.split()
+                op = parts[1] if len(parts) > 1 else op
+            operands = _ssa_tokens(rhs)
+            def_infos[result] = (op, rhs, operands)
+            if result not in widths:
+                w = ssa_width_from_def(rhs)
+                if w:
+                    widths[result] = w
+        s = core.strip()
+        if re.match(r'^store\b', s) or (
+                m and m.group(3).strip().startswith("load")):
+            mem_by_idx[idx] = _parse_mem_instruction(core)
 
-    alloca_load_src, alloca_qualified = _trace_single_store_allocas(body_lines)
+    alloca_load_src, alloca_qualified, alloca_load_widths = \
+        _trace_single_store_allocas(
+            body_lines, allow_multi_store=(ret_demand_mask is not None))
 
     def full_mask(ssa):
         w = widths.get(ssa)
-        return (1 << w) - 1 if w and w <= 256 else None
+        if not w or w <= 0:
+            # Pointer/unknown width: never return None (which would
+            # silently inject zero demand and claim the value dead).
+            w = 64
+        return (1 << w) - 1
 
     def const_after_comma(rhs):
         m = re.search(r",\s*(-?\d+)\s*(?:,|$)", rhs)
@@ -3697,93 +3816,126 @@ def demanded_bits_in_function(body_lines, tracked_results,
     demand = collections.defaultdict(int)
 
     def add_demand(ssa, mask):
-        if mask and ssa in widths or (mask and ssa in tracked_results):
-            new = demand[ssa] | mask
-            if new != demand[ssa]:
-                demand[ssa] = new
-                return True
-        elif mask and ssa not in widths:
-            # unknown width: still record raw mask so tracked chains
-            # through unknown-width SSAs keep their low bits
-            new = demand[ssa] | mask
-            if new != demand[ssa]:
-                demand[ssa] = new
-                return True
+        if not mask:
+            return False
+        new = demand[ssa] | mask
+        if new != demand[ssa]:
+            demand[ssa] = new
+            return True
         return False
 
     for _pass in range(40):
         changed = False
-        for line in body_lines:
-            s = line.strip()
+        for idx, raw_line in enumerate(body_lines):
+            core = strip_comment(raw_line)
+            s = core.strip()
+            parsed_mem = mem_by_idx.get(idx)
+            # ---- load address is an observable sink when it reads a
+            # non-alloca pointer or is volatile/atomic ----
+            if parsed_mem is not None and parsed_mem["kind"] == "load":
+                qslot = (parsed_mem["ptr_direct"] is not None
+                         and parsed_mem["ptr_direct"] in alloca_qualified)
+                if not qslot or parsed_mem["mods"]:
+                    for ssa in parsed_mem["ptr_ssas"]:
+                        if add_demand(ssa, full_mask(ssa)):
+                            changed = True
+            elif parsed_mem is None and re.match(
+                    r'^(%("[^"]+"|[^\s=]+))\s*=\s*load\b', s):
+                rhs = s.split("=", 1)[1] if "=" in s else s
+                for ssa in _ssa_tokens(rhs):
+                    if add_demand(ssa, full_mask(ssa)):
+                        changed = True
             # ---- terminals: full demand ----
             if s.startswith("ret "):
-                for ssa in re.findall(SSA_RE, s):
-                    ssa = "%" + ssa if not ssa.startswith("%") else ssa
+                if ret_demand_mask == 0:
+                    continue
+                for ssa in _ssa_tokens(s[len("ret"):]):
                     fm = full_mask(ssa)
+                    if ret_demand_mask is not None:
+                        rmask = ret_demand_mask & fm
+                        if rmask and add_demand(ssa, rmask):
+                            changed = True
+                        continue
                     if fm and add_demand(ssa, fm):
                         changed = True
                 continue
-            if s.startswith("store "):
-                # A store into a qualified single-store non-escaping
-                # alloca slot does not by itself demand the stored
-                # value: the slot's load(s) propagate their (possibly
-                # narrowed) demand to it below.  Any other store --
-                # escaping slot or plain memory -- stays a full-width
-                # terminal.
-                _segs = split_top_level(s[len("store"):].strip())
-                _ptr_tok = None
-                if len(_segs) >= 2:
-                    _ptr_ssa = [t for t in split_ws_top(_segs[1].strip())
-                                if t.startswith("%")]
-                    if _ptr_ssa:
-                        _ptr_tok = _ptr_ssa[0].rstrip(",")
-                if _ptr_tok is not None and _ptr_tok in alloca_qualified:
+            if re.match(r"^store\b", s):
+                # A store into a qualified non-escaping alloca slot
+                # does not demand the stored value or the (local)
+                # address directly: the slot's load(s) propagate their
+                # demand to it below.  Any other store -- escaping
+                # slot or plain memory -- is a full-width terminal for
+                # both the stored value and the target-address SSAs.
+                if parsed_mem is None or parsed_mem["kind"] != "store":
+                    for ssa in _ssa_tokens(s):
+                        if add_demand(ssa, full_mask(ssa)):
+                            changed = True
                     continue
-                sm = re.search(r"store\s+(?:volatile\s+)?\S+\s+(" + SSA_RE + r")\s*,", s)
-                if sm:
-                    ssa = sm.group(1)
-                    fm = full_mask(ssa)
-                    if fm and add_demand(ssa, fm):
+                qslot = (parsed_mem["ptr_direct"] is not None
+                         and parsed_mem["ptr_direct"] in alloca_qualified)
+                if qslot:
+                    continue
+                for ssa in parsed_mem["value_ssas"]:
+                    if add_demand(ssa, full_mask(ssa)):
+                        changed = True
+                for ssa in parsed_mem["ptr_ssas"]:
+                    if add_demand(ssa, full_mask(ssa)):
                         changed = True
                 continue
             if s.startswith("switch "):
-                sm = re.search(r"switch\s+\S+\s+(" + SSA_RE + r")", s)
-                if sm:
-                    fm = full_mask(sm.group(1))
-                    if fm and add_demand(sm.group(1), fm):
+                rest = s[len("switch"):].strip()
+                segs = split_top_level(rest)
+                cond = segs[0] if segs else rest
+                for ssa in _ssa_tokens(cond):
+                    if add_demand(ssa, full_mask(ssa)):
                         changed = True
                 continue
             if re.match(r"br\s+i1\s+", s):
-                sm = re.search(r"br\s+i1\s+(" + SSA_RE + r")", s)
-                if sm:
-                    fm = full_mask(sm.group(1))
-                    if fm and add_demand(sm.group(1), fm):
+                rest = s[len("br"):].strip()
+                segs = split_top_level(rest)
+                cond = segs[0] if segs else rest
+                for ssa in _ssa_tokens(cond):
+                    if add_demand(ssa, full_mask(ssa)):
                         changed = True
                 continue
             cm = re.search(r"\b(?:call|invoke)\b(.*)$", s)
-            if cm and "@" in cm.group(1):
+            if cm:
                 rest = cm.group(1)
-                callee = re.search(r"@([A-Za-z0-9_.$-]+)\s*\(", rest)
+                # Inline asm is never a direct ``@callee`` call even if
+                # its template mentions a symbol; all of its SSA
+                # operands are directly observable sinks.
+                head = rest.split('"', 1)[0]
+                is_inline_asm = re.search(
+                    r"(?<![@%A-Za-z0-9_.$-])asm\b", head) is not None
+                callee = (None if is_inline_asm
+                          else re.search(
+                              r'@(?:"((?:\\.|[^"\\])*)"|([A-Za-z0-9_.$-]+))\s*\(',
+                              head))
                 if callee:
-                    oi = rest.index("(", callee.start())
+                    callee_name = (callee.group(1) if callee.group(1)
+                                   is not None else callee.group(2))
+                    oi = rest.rfind("(", callee.start(), callee.end())
                     ci = cp.find_matching(rest, oi)
-                    if ci > 0:
+                    if oi >= 0 and ci > oi:
                         for ai, arg in enumerate(cp.split_top_level(rest[oi + 1:ci])):
-                            atoks = cp.split_ws_top(arg.strip())
-                            for t in atoks:
-                                if t.startswith("%"):
-                                    # the value token (last % token of arg)
-                                    pass
-                            val = [t for t in atoks if t.startswith("%")]
-                            if val:
-                                ssa = val[-1]
-                                # width from arg type token
-                                aw = int_bits(atoks[0]) if atoks else None
+                            arg = arg.strip()
+                            if not arg or arg == "...":
+                                continue
+                            arg_ssas = _ssa_tokens(arg)
+                            if not arg_ssas:
+                                continue
+                            atoks = cp.split_ws_top(arg)
+                            aw = int_bits(atoks[0]) if atoks else None
+                            direct = None
+                            if atoks and _SSA_TOKEN_FULL_RE.match(atoks[-1]):
+                                direct = atoks[-1]
+                            if direct is not None and len(arg_ssas) == 1:
+                                ssa = direct
                                 if ssa not in widths and aw:
                                     widths[ssa] = aw
                                 cw = None
                                 if callee_param_widths:
-                                    _cmap = callee_param_widths.get(callee.group(1))
+                                    _cmap = callee_param_widths.get(callee_name)
                                     if _cmap is not None:
                                         cw = _cmap.get(ai)
                                 if cw is not None:
@@ -3798,16 +3950,46 @@ def demanded_bits_in_function(body_lines, tracked_results,
                                 fm = full_mask(ssa)
                                 if fm and add_demand(ssa, fm):
                                     changed = True
+                            else:
+                                # Expression argument: every SSA operand
+                                # is an observable sink.
+                                for ssa in dict.fromkeys(arg_ssas):
+                                    if add_demand(ssa, full_mask(ssa)):
+                                        changed = True
+                    continue
+                # Indirect call / inline asm: every SSA operand of the
+                # call expression (callee pointer and arguments) is an
+                # observable sink.
+                for ssa in dict.fromkeys(_ssa_tokens(rest)):
+                    if add_demand(ssa, full_mask(ssa)):
+                        changed = True
                 continue
             # ---- result -> operand propagation ----
-            m = re.match(r'\s*%("[^"]+"|[^\s=]+)\s*=\s*(.+)$', line)
+            m = re.match(r'\s*(%("[^"]+"|[^\s=]+))\s*=\s*(.+)$', core)
             if not m:
                 continue
-            result = "%" + m.group(1) if not m.group(1).startswith("%") else m.group(1)
+            result = m.group(1)
             if result not in def_infos:
                 continue
             op, rhs, operands = def_infos[result]
             dres = demand.get(result, 0)
+            if op == "load" and result in alloca_load_src:
+                # Qualified non-escaping local alloca: the load's
+                # demand flows to every stored SSA.  Unknown-width
+                # slots (ptr etc.) or a load demand that cannot be
+                # determined conservatively pass the full width.
+                lw = alloca_load_widths.get(result)
+                if lw is None:
+                    lmask = (1 << 64) - 1
+                elif result not in widths or widths.get(result) is None:
+                    lmask = (1 << lw) - 1
+                else:
+                    lmask = dres
+                if lmask:
+                    for src_ssa in alloca_load_src.get(result, ()):
+                        if add_demand(src_ssa, lmask):
+                            changed = True
+                continue
             if not dres:
                 continue
             if op == "trunc":
@@ -3879,16 +4061,6 @@ def demanded_bits_in_function(body_lines, tracked_results,
                 # arguments already handled as terminals; result demand
                 # does not flow into callee arguments beyond that.
                 continue
-            elif op == "load" and result in alloca_load_src:
-                # Qualified single-store non-escaping alloca: the
-                # loaded value is the stored SSA, so the load's
-                # demand (already narrowed by its consumers, e.g. a
-                # following trunc) flows to the stored value.  A
-                # full-width consumer demands the full mask here, so
-                # the stored value keeps its full width.
-                src_ssa = alloca_load_src.get(result)
-                if src_ssa and add_demand(src_ssa, dres):
-                    changed = True
             else:
                 for o in operands:
                     fm = full_mask(o)
@@ -3905,64 +4077,226 @@ def mask_to_width(mask, full_width):
         return mask.bit_length()
     return full_width
 
-def analyze_demanded(targets, bc_paths, exported_names=None):
+_COMPILER_SUFFIX_RES = (
+    re.compile(r"\.(?:part|isra|constprop|llvm|lto_priv|clone)\.\d+$"),
+    re.compile(r"\.cold(?:\.\d+)?$"),
+    re.compile(r"\.localalias(?:\.\d+)?$"),
+)
+
+
+def strip_compiler_suffix(name):
+    """Strip trailing compiler clone suffixes from a function name
+    (``.part.N`` / ``.cold`` / ``.cold.N`` / ``.isra.N`` /
+    ``.constprop.N`` / ``.llvm.N`` / ``.lto_priv.N`` /
+    ``.localalias`` / ``.localalias.N`` / ``.clone.N``), repeatedly if
+    several are stacked."""
+    cur = name or ""
+    while True:
+        nxt = cur
+        for pat in _COMPILER_SUFFIX_RES:
+            nxt = pat.sub("", nxt)
+        if nxt == cur:
+            return cur
+        cur = nxt
+
+
+def analyze_demanded(targets, bc_paths, exported_names=None,
+                     linked_funcs=None, transitive_ret=False):
     """targets: {gt_name: gt_ret_type}; bc_paths: GT bitcode files to
     scan for call sites; exported_names: never-relax names.
     Returns per-name demanded info.
 
-    Every GT body in ``bc_paths`` counts as a potential caller --
-    including bodies whose functions turn out not to be linked into
-    this binary.  That over-approximation is deliberate: it is the
-    soundness oracle for return relaxation (e.g. ``nstrftime`` in
-    ``stat`` keeps demanded width 32 from ``debug_strfdatetime``
-    even though that function is not in the binary, and must not be
-    relaxed to ``void``).  Narrowing the scan to a guessed caller
-    set proved unsound in practice (name mismatches silently drop
-    real demand), so no caller-name filtering is done here.
+    Soundness oracle for return-width relaxation:
+
+    * By default (``linked_funcs=None``) every GT body in ``bc_paths``
+      counts as a potential caller, including bodies whose functions
+      never linked into the target binary (conservative full scan).
+      That is the fallback when the ELF ``.symtab`` could not be read.
+    * When ``linked_funcs`` is supplied (extracted from the binary's
+      ELF ``.symtab`` functions and data objects plus the alignment's
+      matched GT names), only define bodies whose name (or
+      suffix-normalised base name) is in that set are scanned;
+      unlinked archive members are skipped and counted in
+      ``filtered_unlinked_defines``, with per-target call sites in
+      ``filtered_unlinked_call_sites``.  Module-level lines (global
+      initialisers that take a target's address) count when the
+      bitcode file contains at least one linked define OR a linked
+      global object definition (``@name = ... global/constant ...``).
+      A name that matches is always scanned in every TU that defines
+      it.
+    * When ``transitive_ret`` is true, return-value demand is closed
+      over the linked call graph: every scanned function starts with
+      a conservative return demand (or zero for ordinary internal
+      non-exported, non-address-taken bodies), direct sinks propagate
+      immediately, and bits flowing only through a caller's ``ret``
+      propagate once that caller's own return becomes demanded.  Roots
+      (``main``, exported, address-taken, body-less, or the
+      un-filtered fallback scan) keep full width.  If ``linked_funcs``
+      is ``None`` the fallback full scan treats all functions as roots
+      so the old conservative result is preserved.
+
+    ``demanded_map`` entries include the audit fields
+    ``filtered_unlinked_defines``, ``filtered_unlinked_call_sites``,
+    ``transitive_ret`` and ``transitive_dead_callers``.
     """
     exported = set(exported_names or ())
     bcs = [p for p in (bc_paths or []) if p and os.path.exists(p)]
-    # per target: list of per-call demanded widths, address-taken flag
-    agg = {name: {"call_widths": [], "address_taken": False, "n_calls": 0}
-           for name in targets}
     target_set = set(targets)
 
-    def process_text(text):
-        local = []  # (target, result_ssa_or_None, fn_body) handled inline
-        for fn_name, body in split_functions(text):
-            # --- scan for target references / direct calls ---
-            tracked = {}   # result ssa -> width (fill after scan)
-            pending = []   # (target_name, result_ssa_or_None)
-            for line in body:
-                for mref in re.finditer(r"@([A-Za-z0-9_.$-]+)", line):
-                    ref = mref.group(1)
-                    if ref not in target_set:
-                        continue
-                    # define/declare of the target itself: ignore
-                    if fn_name is None and re.match(r"\s*(define|declare)\b", line):
-                        continue
-                    if line.startswith("define ") and ref == fn_name:
-                        continue
-                    # callee occurrence?
-                    is_callee = False
-                    cm = re.search(r"\b(?:call|invoke)\b[^@]*@(" +
-                                   re.escape(ref) + r")\s*\(", line)
-                    if cm and cm.start(1) == mref.start(1):
-                        is_callee = True
-                    if is_callee:
-                        rm = re.match(r'\s*(%("[^"]+"|[^\s=]+))\s*=', line)
-                        result = rm.group(1) if rm else None
-                        pending.append((ref, result))
-                    else:
-                        # any other mention (global init, arg, store,
-                        # ptrtoint, phi, ...) is taking the address --
-                        # except a bare declare line.
-                        if re.match(r"\s*declare\b", line):
-                            continue
-                        agg[ref]["address_taken"] = True
-            if not pending:
+    linked_set = None
+    if linked_funcs is not None:
+        vals = [n for n in linked_funcs if n]
+        if vals:
+            linked_set = set()
+            for n in vals:
+                linked_set.add(n)
+                base = strip_compiler_suffix(n)
+                if base:
+                    linked_set.add(base)
+
+    def is_linked(name):
+        if linked_set is None:
+            return True
+        return name in linked_set or strip_compiler_suffix(name) in linked_set
+
+    def outside_has_linked_global(lines):
+        for line in lines:
+            gm = re.match(
+                r'^\s*@(?:"((?:\\.|[^"\\])*)"|([A-Za-z0-9_.$-]+))\s*=\s*(.*)$',
+                line)
+            if not gm:
                 continue
-            for ref, result in pending:
+            if not re.search(r'\b(?:global|constant)\b', gm.group(3)):
+                continue
+            if gm.group(1) is not None:
+                gname = decode_llvm_string(gm.group(1)).decode(
+                    "utf-8", "replace")
+            else:
+                gname = gm.group(2)
+            if gname and is_linked(gname):
+                return True
+        return False
+
+    filtered_unlinked_defines = 0
+    unlinked_defs = []   # skipped [(fn_name, body_lines)]
+    scanned_defs = []    # [(fn_name, body_lines)]
+    scan_outside = []    # eligible module-level lines
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+        texts = list(ex.map(lambda p: llvm_dis(p), bcs)) if bcs else []
+    for text in texts:
+        if not text:
+            continue
+        defines = []
+        outside = []
+        for fn_name, body in split_functions(text):
+            if fn_name is None:
+                outside.extend(body)
+            else:
+                defines.append((fn_name, body))
+        if linked_set is None:
+            # Cannot determine link membership: conservatively scan
+            # module-level address-taken references too.
+            scan_outside.extend(outside)
+        elif (any(is_linked(n) for n, _ in defines)
+              or outside_has_linked_global(outside)):
+            # At least one linked define (or linked global object)
+            # from this TU: its globals may legitimately reference a
+            # target (data-only TUs included).
+            scan_outside.extend(outside)
+        for fn_name, body in defines:
+            if linked_set is not None and not is_linked(fn_name):
+                filtered_unlinked_defines += 1
+                unlinked_defs.append((fn_name, body))
+                continue
+            scanned_defs.append((fn_name, body))
+
+    scanned_names = {fn for fn, _ in scanned_defs}
+    interesting = target_set | scanned_names
+    address_taken = set()
+
+    def scan_address_refs(fn_name, lines):
+        for line in lines:
+            if re.match(r"\s*declare\b", line):
+                continue
+            for mref in re.finditer(r"@([A-Za-z0-9_.$-]+)", line):
+                ref = mref.group(1)
+                if ref not in interesting:
+                    continue
+                if fn_name is None and re.match(
+                        r"\s*(define|declare)\b", line):
+                    continue
+                if line.startswith("define ") and ref == fn_name:
+                    continue
+                cm = re.search(r"\b(?:call|invoke)\b[^@]*@(" +
+                               re.escape(ref) + r")\s*\(", line)
+                if cm and cm.start(1) == mref.start(1):
+                    continue
+                # Any other mention (global init, arg, store, phi,
+                # ptrtoint, ...) is taking the function's address.
+                address_taken.add(ref)
+
+    for fn_name, body in scanned_defs:
+        scan_address_refs(fn_name, body)
+    if scan_outside:
+        scan_address_refs(None, scan_outside)
+
+    fn_ret_type = {}
+    for fn_name, body in scanned_defs:
+        sig = parse_sig_line(body[0]) if body else None
+        t = sig["ret"] if sig else None
+        old = fn_ret_type.get(fn_name)
+        if old is None or (int_bits(t) or 64) > (int_bits(old) or 64):
+            fn_ret_type[fn_name] = t
+
+    def full_width_of(fn):
+        if fn in targets:
+            w = int_bits(targets[fn])
+            if w is not None:
+                return w
+        w = int_bits(fn_ret_type.get(fn))
+        return w if w is not None else 64
+
+    def collect_sites(fn_name, body, callee_set):
+        sites = []
+        for line in body:
+            for mref in re.finditer(r"@([A-Za-z0-9_.$-]+)", line):
+                ref = mref.group(1)
+                if ref not in callee_set:
+                    continue
+                if line.startswith("define ") and ref == fn_name:
+                    continue
+                cm = re.search(r"\b(?:call|invoke)\b[^@]*@(" +
+                               re.escape(ref) + r")\s*\(", line)
+                if not (cm and cm.start(1) == mref.start(1)):
+                    continue
+                rm = re.match(r'\s*(%("[^"]+"|[^\s=]+))\s*=', line)
+                result = rm.group(1) if rm else None
+                sites.append({"callee": ref, "result": result})
+        return sites
+
+    diagnostics = {
+        "filtered_unlinked_defines": filtered_unlinked_defines,
+        "transitive_ret": bool(transitive_ret),
+    }
+    filtered_site_counts = {name: 0 for name in targets}
+    for fn_name, body in unlinked_defs:
+        for site in collect_sites(fn_name, body, target_set):
+            filtered_site_counts[site["callee"]] = (
+                filtered_site_counts.get(site["callee"], 0) + 1)
+
+    if not transitive_ret:
+        # Historical per-function local demanded-bits oracle (with the
+        # optional linked-function body filter above).
+        agg = {name: {"call_widths": [], "address_taken":
+                      name in address_taken, "n_calls": 0}
+               for name in targets}
+        for fn_name, body in scanned_defs:
+            sites = collect_sites(fn_name, body, target_set)
+            if not sites:
+                continue
+            tracked = {}
+            for site in sites:
+                ref, result = site["callee"], site["result"]
                 agg[ref]["n_calls"] += 1
                 if result is None:
                     agg[ref]["call_widths"].append(0)
@@ -3971,40 +4305,199 @@ def analyze_demanded(targets, bc_paths, exported_names=None):
             if tracked:
                 masks = demanded_bits_in_function(body, tracked)
                 inv = {}
-                for ref, result in pending:
-                    if result is not None:
-                        inv.setdefault(result, ref)
+                for site in sites:
+                    if site["result"] is not None:
+                        inv.setdefault(site["result"], site["callee"])
                 for result, mask in masks.items():
                     ref = inv.get(result)
                     if ref:
                         w = mask_to_width(mask, int_bits(targets[ref]) or 64)
                         agg[ref]["call_widths"].append(w)
-        return None
+        out = {}
+        for name, gt_ret in targets.items():
+            W = int_bits(gt_ret)
+            a = agg[name]
+            is_exported = name in exported
+            if name == "main" or is_exported:
+                demanded_width = W
+                reason = "exported_or_main"
+            elif a["address_taken"]:
+                demanded_width = W
+                reason = ("no_direct_calls_address_taken"
+                          if a["n_calls"] == 0 else "address_taken")
+            elif a["n_calls"] == 0:
+                demanded_width = 0
+                reason = "no_direct_calls"
+            else:
+                demanded_width = (max(a["call_widths"])
+                                  if a["call_widths"] else 0)
+                reason = "call_sites"
+            if demanded_width is None:
+                demanded_ret = gt_ret
+            elif demanded_width == 0:
+                demanded_ret = "void"
+            elif W is not None and demanded_width >= W:
+                demanded_ret = gt_ret
+            else:
+                demanded_ret = f"i{demanded_width}"
+            entry = {
+                "demanded_ret": demanded_ret,
+                "demanded_width": demanded_width,
+                "n_direct_calls": a["n_calls"],
+                "call_widths": {str(k): v for k, v in sorted(
+                    collections.Counter(a["call_widths"]).items())},
+                "address_taken": a["address_taken"],
+                "exported": is_exported,
+                "reason": reason,
+                "transitive_dead_callers": 0,
+                "filtered_unlinked_call_sites":
+                    filtered_site_counts.get(name, 0),
+            }
+            entry.update(diagnostics)
+            out[name] = entry
+        return out
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
-        texts = list(ex.map(lambda p: llvm_dis(p), bcs)) if bcs else []
-    for text in texts:
-        if text:
-            process_text(text)
+    # --- transitive demanded-return fixpoint over the linked call graph ---
+    tracked_callees = target_set | scanned_names
+    body_infos = []
+    site_by_id = {}
+    target_site_ids = {name: [] for name in targets}
+    bodies_by_fn = collections.defaultdict(list)
+    next_sid = 0
+    for fn_name, body in scanned_defs:
+        sites = collect_sites(fn_name, body, tracked_callees)
+        if not sites:
+            continue
+        info = {"fn": fn_name, "body": body, "sites": []}
+        for raw in sites:
+            ref, result = raw["callee"], raw["result"]
+            width = None
+            if result is not None:
+                if ref in targets:
+                    width = int_bits(targets[ref])
+                if width is None:
+                    width = int_bits(fn_ret_type.get(ref))
+                if width is None:
+                    width = 64
+            site = {"sid": next_sid, "callee": ref, "result": result,
+                    "width": width, "fn": fn_name}
+            next_sid += 1
+            info["sites"].append(site)
+            site_by_id[site["sid"]] = site
+            if ref in target_site_ids:
+                target_site_ids[ref].append(site["sid"])
+        body_infos.append(info)
+        bodies_by_fn[fn_name].append(info)
+
+    # Return-demand roots: main / exported / address-taken / no internal
+    # body or no trusted call-graph coverage (full unlinked fallback).
+    ret_demand = {}
+    full_scan_fallback = linked_set is None
+    for fn in (scanned_names | target_set):
+        w = full_width_of(fn)
+        full = (1 << w) - 1 if w and w > 0 else 0
+        if (full_scan_fallback or fn == "main" or fn in exported
+                or fn in address_taken or fn not in scanned_names):
+            ret_demand[fn] = full
+        else:
+            ret_demand[fn] = 0
+
+    site_masks = {sid: 0 for sid in site_by_id}
+    queue = collections.deque()
+    in_queue = set()
+
+    def enqueue(fn):
+        if fn in scanned_names and fn not in in_queue:
+            in_queue.add(fn)
+            queue.append(fn)
+
+    def process_body(info, ret_mask):
+        tracked = {}
+        for site in info["sites"]:
+            if site["result"] is not None:
+                tracked[site["result"]] = site["width"]
+        if not tracked:
+            return
+        kwargs = {}
+        if ret_mask is not None:
+            kwargs["ret_demand_mask"] = ret_mask
+        masks = demanded_bits_in_function(info["body"], tracked, **kwargs)
+        for site in info["sites"]:
+            if site["result"] is None:
+                continue
+            sid = site["sid"]
+            mask = masks.get(site["result"], 0)
+            old_site = site_masks[sid]
+            new_site = old_site | mask
+            if new_site != old_site:
+                site_masks[sid] = new_site
+            if not mask:
+                continue
+            callee = site["callee"]
+            if callee in ret_demand:
+                old = ret_demand[callee]
+                new = old | mask
+                if new != old:
+                    ret_demand[callee] = new
+                    enqueue(callee)
+
+    # Pass 1: direct observable sinks (ret_demand_mask == 0) propagate
+    # immediately, independent of each caller's own return demand.
+    for info in body_infos:
+        process_body(info, 0)
+    for fn in sorted(scanned_names):
+        if ret_demand.get(fn, 0):
+            enqueue(fn)
+
+    # Pass 2: monotone fixpoint.  Only re-process a caller when its own
+    # demanded return mask grew; via-ret demands then flow to callees.
+    last_used = {fn: 0 for fn in scanned_names}
+    while queue:
+        fn = queue.popleft()
+        in_queue.discard(fn)
+        mask = ret_demand.get(fn, 0)
+        if mask == last_used.get(fn, 0):
+            continue
+        last_used[fn] = mask
+        for info in bodies_by_fn.get(fn, []):
+            process_body(info, mask)
 
     out = {}
     for name, gt_ret in targets.items():
         W = int_bits(gt_ret)
-        a = agg[name]
         is_exported = name in exported
+        sids = target_site_ids.get(name, [])
+        n_calls = len(sids)
+        widths = []
+        dead_calls = 0
+        for sid in sids:
+            site = site_by_id[sid]
+            if site["result"] is None:
+                widths.append(0)
+                dead_calls += 1
+                continue
+            mask = site_masks.get(sid, 0)
+            w = mask_to_width(mask, site["width"] or 64)
+            widths.append(w)
+            if w == 0:
+                dead_calls += 1
+        addr_taken = name in address_taken
+        mask_width = W if W is not None else 64
         if name == "main" or is_exported:
             demanded_width = W
             reason = "exported_or_main"
-        elif a["n_calls"] == 0:
-            if a["address_taken"]:
-                demanded_width = W
-                reason = "no_direct_calls_address_taken"
-            else:
-                demanded_width = 0
-                reason = "no_direct_calls"
+        elif addr_taken:
+            demanded_width = W
+            reason = ("no_direct_calls_address_taken" if n_calls == 0
+                      else "address_taken")
         else:
-            demanded_width = max(a["call_widths"]) if a["call_widths"] else 0
-            reason = "call_sites"
+            mask = ret_demand.get(name, 0)
+            demanded_width = mask_to_width(mask, mask_width)
+            if n_calls == 0:
+                reason = ("no_direct_calls" if name in scanned_names
+                          else "no_direct_calls_no_body")
+            else:
+                reason = "call_sites"
         if demanded_width is None:
             demanded_ret = gt_ret
         elif demanded_width == 0:
@@ -4013,17 +4506,21 @@ def analyze_demanded(targets, bc_paths, exported_names=None):
             demanded_ret = gt_ret
         else:
             demanded_ret = f"i{demanded_width}"
-        out[name] = {
+        entry = {
             "demanded_ret": demanded_ret,
             "demanded_width": demanded_width,
-            "n_direct_calls": a["n_calls"],
-            "call_widths": collections.Counter(a["call_widths"]).__dict__
-            if False else {str(k): v for k, v in sorted(
-                collections.Counter(a["call_widths"]).items())},
-            "address_taken": a["address_taken"],
+            "n_direct_calls": n_calls,
+            "call_widths": {str(k): v for k, v in sorted(
+                collections.Counter(widths).items())},
+            "address_taken": addr_taken,
             "exported": is_exported,
             "reason": reason,
+            "transitive_dead_callers": dead_calls,
+            "filtered_unlinked_call_sites":
+                filtered_site_counts.get(name, 0),
         }
+        entry.update(diagnostics)
+        out[name] = entry
     return out
 
 def decide_unified(gt_ret, lifted_ret, demanded_width, never_relax):
@@ -7900,6 +8397,11 @@ def canonicalize_one_pair(case_data, matched, pair_dir, demanded_info=None,
         "lifted_sig": None,
         "demanded_ret": demanded_info.get("demanded_ret") if demanded_info else None,
         "demanded_width": demanded_info.get("demanded_width") if demanded_info else None,
+        "transitive_ret": demanded_info.get("transitive_ret") if demanded_info else None,
+        "filtered_unlinked_call_sites":
+            demanded_info.get("filtered_unlinked_call_sites") if demanded_info else None,
+        "transitive_dead_callers":
+            demanded_info.get("transitive_dead_callers") if demanded_info else None,
         "relaxed_ret": None,
         "over_pruned_ret": False,
         "unified_ret": None,

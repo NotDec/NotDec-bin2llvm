@@ -14,7 +14,7 @@
 | `../config/sem-equiv-default.json` | 默认工具路径与验证参数 |
 | `clang_gt_wrap.sh` | 两步非 LTO Clang 包装脚本：`clang ... -emit-llvm -o foo.gt.bc` → `clang -O<lvl> -Xclang -disable-llvm-optzns -c foo.gt.bc -o foo.o`；底层 clang 可用 `NOTDEC_REAL_CLANG` 覆盖（默认 LLVM 22 `.../bin/clang`） |
 | `align.py` | 由 `.debug` 的 `.symtab` + DWARF CU/subprogram 与 `lifted.ll` 对齐函数（支持 `gt_manifest.json` 与单文件 `--gt-bc` 两种模式） |
-| `canonicalize.py` | 一步到位的配对规范化（base + v2 + v2b + v2c）：GT `mem2reg`、去 metadata/严格属性、常量对象基址+偏移符号化、`call void` 对齐、死参双向投影、返回值被观察位宽放宽、指针提升消除 `inttoptr`、`llvm.memset/memcpy/memmove` 对齐、wrapper 内联 + `opt -passes=verify` |
+| `canonicalize.py` | 一步到位的配对规范化（base + v2 + v2b + v2c）：GT `mem2reg`、去 metadata/严格属性、常量对象基址+偏移符号化、`call void` 对齐、死参双向投影、基于链接 `.symtab` 与跨函数传递闭包的返回值被观察位宽放宽、指针提升消除 `inttoptr`、`llvm.memset/memcpy/memmove` 对齐、wrapper 内联 + `opt -passes=verify` |
 | `verify_alive2.py` | Alive2 两级级联验证，多进程并行、原子 checkpoint + `--resume` |
 | `report.py` | 生成 `sem_equiv.json` 与 `sem_equiv.md`（含全部 NEQ 的地址/类别/诊断片段） |
 
@@ -108,6 +108,50 @@ CLI 参数。环境变量：`SEM_EQUIV_LLVM_BIN_DIR`、`SEM_EQUIV_ALIVE_TV`、
 逐函数状态：`EQ` / `NEQ` / `TIMEOUT`（SMT 或墙钟超时，非语义结论）/
 `ERROR`（Alive2 不支持/崩溃）/ `SKIP_COMPLEX_ABI`（签名无法自动适配）/
 `VERIFY_FAIL`（规范化后 IR 未能通过 `opt -passes=verify`）。
+
+## demanded-ret oracle 语义
+
+`native-sem-equiv-verify.py` 在放宽返回值位宽前，先由 `debug_elf` 的
+`.symtab` 提取实际链接进二进制的符号集合 `linked_funcs`：优先使用
+pyelftools，否则用 `readelf -sW` 并显式确认存在
+`Symbol table '.symtab'` 块（仅含 `.dynsym` 的 stripped ELF 不会被
+当成权威全集；无 `.symtab` 或解析失败返回 `None` 回退全量扫描）。
+提取所有非 `UND` 的 `FUNC` / `GNU_IFUNC` / `IFUNC` / `OBJECT` 符号
+（含 LOCAL static 与 GLOBAL/WEAK；未知函数类符号保守纳入而不静默
+忽略），保留原名与去掉 `.part.N` / `.cold[.N]` / `.isra.N` /
+`.constprop.N` / `.llvm.N` / `.lto_priv.N` / `.localalias[.N]` /
+`.clone.N` 后缀的基础名，再合并 `alignment["matched"]` 的全部
+`gt_name`，然后调用
+`canonicalize.analyze_demanded(..., linked_funcs=linked_funcs,
+transitive_ret=True)`：
+
+- 仅扫描名字命中 `linked_funcs` 的 GT define 函数体（同名 static 函数
+  分布在多个 TU 时全部保守扫描）；未链接 archive `.o` 的函数体被跳过
+  并计入全局诊断字段 `filtered_unlinked_defines`，按目标统计未链接
+  调用点数计入 `filtered_unlinked_call_sites`。模块级非函数行（全局
+  初始化器中的函数指针取地址）仅在其 bitcode 文件至少有一个已链接
+  define，**或**有命中 `linked_funcs` 的全局对象定义（
+  `@^@name = ... global/constant ...`，覆盖无 define 函数的已链接
+  data-only TU）时扫描。
+- `transitive_ret=True` 对 `ret` 位做跨函数单调不动点传递：直接可观察
+  sink（store 的存储值与目标地址、load 的外部指针/volatile/atomic
+  地址、调用实参、间接调用/内联汇编的全部 SSA 操作数、分支/switch、
+  GEP/除余等）立即计入 callee 的返回需求；仅经 `ret` 流出的位在 caller
+  自身返回被观察后才传播。指针/未知宽度 SSA 保守按 64-bit 全宽处理；
+  非本函数未逃逸 alloca 槽按类型（跳过 volatile/atomic 修饰后）在多
+  store 时把 load 需求回传给全部 stored SSA，未知宽度（ptr 等）或
+  不可确定 load 需求时保守传全宽。`main`、`.dynsym` 导出、被取地址
+  函数以及无内部 body 的函数初始为全宽根。
+- 若符号表提取失败或为空，`linked_funcs` 返回 `None`，自动回退到保守
+  的全量扫描（所有 GT 函数体都算作潜在 caller 且不被跨函数死返回放宽）。
+
+返回字典每个目标条目附带 `filtered_unlinked_defines`、
+`filtered_unlinked_call_sites`、`transitive_ret`、
+`transitive_dead_callers` 审计字段；`canonicalize_one_pair` 将
+`demanded_ret`、`demanded_width`、`transitive_ret`、
+`filtered_unlinked_call_sites`、`transitive_dead_callers` 透传到
+`pair_meta.json`。`linked_funcs=None` 或 `transitive_ret=False`
+保持旧的局部/全量行为。
 
 ## 已知边界
 

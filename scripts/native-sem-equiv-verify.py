@@ -19,7 +19,9 @@ import argparse
 import json
 import os
 import pathlib
+import re
 import shutil
+import subprocess
 import sys
 import time
 import traceback
@@ -178,6 +180,152 @@ def _gt_ret_targets(alignment):
     return targets
 
 
+_PYELFTTOOLS_UNAVAILABLE = object()
+
+
+def _parse_readelf_symtab_output(text):
+    """Parse only the ``.symtab`` block of ``readelf -sW`` output.
+
+    Returns the set of defined symbol names, or ``None`` when no
+    ``Symbol table '.symtab'`` block is present (e.g. a stripped ELF
+    with only ``.dynsym``) or a line fails to parse.
+    """
+    names = set()
+    found_symtab = False
+    in_symtab = False
+    for raw_line in (text or "").splitlines():
+        line = raw_line.rstrip("\r\n")
+        if line.startswith("Symbol table "):
+            if line.startswith("Symbol table '.symtab'"):
+                found_symtab = True
+                in_symtab = True
+            else:
+                in_symtab = False
+            continue
+        if not in_symtab:
+            continue
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if stripped.startswith("Num:"):
+            continue
+        if not line[0].isspace():
+            # Some other readelf section ended the symbol block.
+            in_symtab = False
+            continue
+        m = re.match(
+            r"^\s*\d+:\s+[0-9a-fA-F]+\s+\d+\s+(\S+)\s+(\S+)\s+(\S+)\s+"
+            r"(\S+)\s*(.*)$", line)
+        if not m:
+            return None
+        typ, bind, vis, ndx, name_part = m.groups()
+        if ndx in ("UND", "UNDEF"):
+            continue
+        name_part = re.sub(r"\s+\(\d+\)\s*$", "", name_part.strip())
+        name = name_part.split("@", 1)[0].strip()
+        if not name:
+            continue
+        if typ in ("FILE", "SECTION"):
+            continue
+        # FUNC / IFUNC / GNU_IFUNC / OBJECT are extracted; any
+        # unknown/other type is included conservatively rather than
+        # silently dropped.
+        names.add(name)
+    if not found_symtab:
+        return None
+    return names
+
+
+def _symtab_names_pyelftools(path):
+    try:
+        from elftools.elf.elffile import ELFFile
+    except Exception:
+        return _PYELFTTOOLS_UNAVAILABLE
+    try:
+        with open(path, "rb") as fh:
+            elf = ELFFile(fh)
+            sec = elf.get_section_by_name(".symtab")
+            if sec is None:
+                return None
+            if getattr(sec.header, "sh_type", None) != "SHT_SYMTAB":
+                return None
+            if not hasattr(sec, "iter_symbols"):
+                return None
+            names = set()
+            for sym in sec.iter_symbols():
+                shndx = sym["st_shndx"]
+                if shndx == 0 or shndx == "SHN_UNDEF":
+                    continue
+                raw_name = sym.name or ""
+                name = raw_name.split("@", 1)[0].strip()
+                if not name:
+                    continue
+                try:
+                    typ = sym["st_info"]["type"]
+                except Exception:
+                    return None
+                if typ in ("STT_FILE", "STT_SECTION"):
+                    continue
+                names.add(name)
+            return names
+    except Exception:
+        return None
+
+
+def _collect_symtab_names(debug_elf):
+    result = _symtab_names_pyelftools(debug_elf)
+    if result is not _PYELFTTOOLS_UNAVAILABLE:
+        return result
+    try:
+        proc = subprocess.run(["readelf", "-sW", debug_elf],
+                              capture_output=True, text=True, timeout=60)
+    except Exception:
+        return None
+    if proc.returncode != 0:
+        return None
+    return _parse_readelf_symtab_output(proc.stdout or "")
+
+
+def extract_linked_funcs(debug_elf, alignment=None):
+    """Set of function/object symbol names actually linked into the binary.
+
+    Uses the standalone debug ELF's ``.symtab`` only (pyelftools,
+    falling back to ``readelf -sW`` with an explicit ``.symtab`` block
+    check): every non-``UND`` ``FUNC``/``GNU_IFUNC``/``IFUNC`` and
+    ``OBJECT`` symbol (LOCAL static bodies as well as GLOBAL/WEAK,
+    plus conservatively any unknown non-metadata type) is kept together
+    with its compiler-suffix-normalised base name (``.part.N`` /
+    ``.cold[.N]`` / ``.isra.N`` / ``.constprop.N`` / ``.llvm.N`` /
+    ``.lto_priv.N`` / ``.localalias[.N]`` / ``.clone.N``).  Data
+    objects are included so ``analyze_demanded`` can recognise linked
+    data-only TUs whose global tables take target addresses.  All
+    ``gt_name`` values from ``alignment["matched"]`` are merged in.
+    Returns ``None`` when there is no ``.symtab`` (e.g. stripped ELF
+    with only ``.dynsym``), parsing fails, or no symbols are found --
+    ``analyze_demanded`` then falls back to the conservative full GT
+    bitcode scan.
+    """
+    if not debug_elf or not os.path.isfile(debug_elf):
+        return None
+    names = _collect_symtab_names(debug_elf)
+    if not names:
+        return None
+    linked = set()
+    for name in names:
+        linked.add(name)
+        base = canonicalize.strip_compiler_suffix(name)
+        if base:
+            linked.add(base)
+    for matched in (alignment or {}).get("matched", []) or []:
+        gt_name = matched.get("gt_name")
+        if gt_name:
+            linked.add(gt_name)
+            base = canonicalize.strip_compiler_suffix(gt_name)
+            if base:
+                linked.add(base)
+    return linked
+
+
 def main(argv=None):
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -253,10 +401,17 @@ def main(argv=None):
             targets = _gt_ret_targets(alignment)
             exported = canonicalize.exported_dynsyms(
                 [args.debug_elf, args.stripped_elf])
+            linked_funcs = extract_linked_funcs(args.debug_elf, alignment)
+            if linked_funcs is None:
+                linked_note = "full-scan fallback"
+            else:
+                linked_note = f"linked_funcs={len(linked_funcs)}"
             demanded_map = canonicalize.analyze_demanded(
-                targets, demanded_bcs, exported_names=exported)
+                targets, demanded_bcs, exported_names=exported,
+                linked_funcs=linked_funcs, transitive_ret=True)
             print(f"demanded-ret analysis: {len(demanded_map)} targets "
-                  f"over {len(demanded_bcs)} bitcode files", flush=True)
+                  f"over {len(demanded_bcs)} bitcode files "
+                  f"({linked_note}, transitive_ret=True)", flush=True)
 
         dead_map = {}
         demanded_param_widths = {}
