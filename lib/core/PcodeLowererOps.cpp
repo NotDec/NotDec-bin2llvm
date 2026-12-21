@@ -1667,13 +1667,17 @@ bool PcodeLowerer::lowerCallOther(const PcodeOpView &op, std::string &errorMessa
       }
     }
 
-    // x86 SSE2 pshuflw (Sleigh userop 155): shuffle the low four 16-bit words
-    // of src according to imm8 while copying the high four words of src
-    // unchanged.  The old dst operand (Inputs[1]) is only the overwritten
+    // x86 SSE2 pshuflw (Sleigh userop 155) / pshufhw (Sleigh userop 154):
+    // shuffle four 16-bit words of src according to imm8 while copying the
+    // other four words of src unchanged.  pshuflw selects the low four words
+    // and copies the high four; pshufhw copies the low four and selects the
+    // high four.  The old dst operand (Inputs[1]) is only the overwritten
     // destination and does not contribute to the result.  Shape mismatches or
     // a non-constant imm8 conservatively fall back to the unknown-userop
     // placeholder.
-    if (isUserOp(op, "pshuflw", 155)) {
+    const bool isPshuflw = isUserOp(op, "pshuflw", 155);
+    const bool isPshufhw = isUserOp(op, "pshufhw", 154);
+    if (isPshuflw || isPshufhw) {
       if (!op.Output || op.Output->Size != 16 || op.Inputs.size() != 4 ||
           op.Inputs[1].Size != 16 || op.Inputs[2].Size != 16 ||
           op.Inputs[3].Size == 0) {
@@ -1690,16 +1694,30 @@ bool PcodeLowerer::lowerCallOther(const PcodeOpView &op, std::string &errorMessa
           llvm::FixedVectorType::get(llvm::IntegerType::get(Context, 16), 8);
       llvm::Value *src = read(op.Inputs[2]);
       llvm::Value *srcWords = Builder.CreateBitCast(src, wordVectorType);
-      std::vector<int> mask = {
-          static_cast<int>(imm8 & 3),
-          static_cast<int>((imm8 >> 2) & 3),
-          static_cast<int>((imm8 >> 4) & 3),
-          static_cast<int>((imm8 >> 6) & 3),
-          4,
-          5,
-          6,
-          7,
-      };
+      std::vector<int> mask;
+      if (isPshufhw) {
+        mask = {
+            0,
+            1,
+            2,
+            3,
+            4 + static_cast<int>(imm8 & 3),
+            4 + static_cast<int>((imm8 >> 2) & 3),
+            4 + static_cast<int>((imm8 >> 4) & 3),
+            4 + static_cast<int>((imm8 >> 6) & 3),
+        };
+      } else {
+        mask = {
+            static_cast<int>(imm8 & 3),
+            static_cast<int>((imm8 >> 2) & 3),
+            static_cast<int>((imm8 >> 4) & 3),
+            static_cast<int>((imm8 >> 6) & 3),
+            4,
+            5,
+            6,
+            7,
+        };
+      }
       llvm::Value *shuffled = Builder.CreateShuffleVector(
           srcWords, llvm::PoisonValue::get(wordVectorType), mask);
       write(*op.Output,

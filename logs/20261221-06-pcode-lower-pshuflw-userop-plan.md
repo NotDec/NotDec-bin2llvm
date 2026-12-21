@@ -33,3 +33,9 @@
   - `lift.stderr` 中 `pshuflw` 告警 **0 条**；`out.ll` 通过 LLVM 22 `opt -passes=verify`。
   - `O2/basenc :: base2msbf_encode`（`FUN_3490`）：`NEQ (external_call_ub)` → **EQ**（15.42s，`/tmp/wt1-pshuflw-verify/O2/sem_equiv/sem_equiv.json`）。
   - `O3/basenc :: base2msbf_encode`（`FUN_35f0`）：`NEQ (external_call_ub)` → **EQ**（15.04s，`/tmp/wt1-pshuflw-verify/O3/sem_equiv/sem_equiv.json`）。
+
+## 4. 对称扩展：x86 SSE2 `pshufhw` (Sleigh userop 154)
+
+- **背景**：Group D 调研发现 `clang22/Os/od :: print_float` (`FUN_477a`) 与 `print_double` (`FUN_4844`) 同时使用 `pshuflw`(155) 与 `pshufhw`(154) 进行 16-bit word 重排（`Os/od/lift.stderr`：`unsupported Sleigh userop 154 (pshufhw)`）。
+- **语义**：与 `pshuflw` 严格对称：低 4 个 16-bit lane 原样取 `src` 的 `[0, 1, 2, 3]`，高 4 个 lane 按 `imm8` 从 `src` 高 4 个 word 选择：`[0, 1, 2, 3, 4 + (imm & 3), 4 + ((imm >> 2) & 3), 4 + ((imm >> 4) & 3), 4 + ((imm >> 6) & 3)]`。同样仅接受 `op.Inputs[3].Space == "const"`，形状不符或非常量保守回退 `lowerUnknownUserOp`。
+- **白名单**：`lib/core/PcodeLowererOps.cpp`、`tests/pcode_to_llvm_test.cpp`。
