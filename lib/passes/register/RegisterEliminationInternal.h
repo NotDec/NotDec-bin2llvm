@@ -767,7 +767,8 @@ NativeExternalCallsiteShapeMap inferExternalCallShapes(
     NativeExternalPrototypeMap &prototypes,
     const NativeRegisterSummary &baseSummary,
     const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
-    std::vector<NativeRegisterEliminationWarning> &warnings);
+    std::vector<NativeRegisterEliminationWarning> &warnings,
+    bool annotateVarArgTailInputs = false);
 
 // Phase 1 -> Phase 3 的临时外部输入形状交接。局部 SSA 已经用
 // inferExternalCallShapes 推好了未知外部 callee 的固定前缀/vararg 元数；

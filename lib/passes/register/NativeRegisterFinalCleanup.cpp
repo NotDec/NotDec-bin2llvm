@@ -49,13 +49,15 @@ constexpr std::array<llvm::StringRef, 6> FunctionMetadataKeys = {
     "notdec.register.summary_ssa",
 };
 
-constexpr std::array<llvm::StringRef, 6> InstructionMetadataKeys = {
+constexpr std::array<llvm::StringRef, 8> InstructionMetadataKeys = {
     "notdec.register.summary_ssa.call_value",
     "notdec.register.summary_ssa.entry",
     "notdec.register.summary_ssa.phi",
     "notdec.register.summary_ssa.range_entry",
     "notdec.register.summary_ssa.replaced",
     "notdec.register.summary_ssa.zero_demanded_bits",
+    "notdec.vararg_tail_inputs",
+    "notdec.vararg_forwarded_entry",
 };
 
 bool isRegisterGlobal(const llvm::GlobalVariable &global) {

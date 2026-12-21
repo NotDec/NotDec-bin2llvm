@@ -37,6 +37,20 @@ functionShape(const notdec::bin2llvm::NativeRegisterDemandSummary &summary,
   return nullptr;
 }
 
+bool moduleHasInstructionMetadata(const llvm::Module &module,
+                                  llvm::StringRef name) {
+  for (const llvm::Function &function : module) {
+    for (const llvm::BasicBlock &block : function) {
+      for (const llvm::Instruction &inst : block) {
+        if (inst.getMetadata(name) != nullptr) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
 bool valueDependsOnArgument(llvm::Value *value, llvm::Argument *argument) {
   std::set<llvm::Value *> seen;
   std::vector<llvm::Value *> worklist{value};
@@ -394,6 +408,9 @@ bool testKnownVarArgExternalInfersDefinedAbiInputs() {
                 "known vararg external did not keep vararg function type") ||
         !expect(summary.DeadStoresRemoved == 6,
                 "dead ABI stores before vararg external were not removed") ||
+        !expect(!moduleHasInstructionMetadata(
+                    module, "notdec.vararg_tail_inputs"),
+                "legacy vararg external left !notdec.vararg_tail_inputs") ||
         !verifyOk(module,
                   "module failed verifier after vararg external rewrite")) {
       return false;
@@ -1371,6 +1388,210 @@ bool testKnownVarArgMidRegisterEntryCopyReachesTailE2E() {
                 "RDI entry parameter") &&
          verifyOk(module,
                   "module failed verifier after mid-register vararg rewrite");
+}
+
+// clang22/Os/stat out_string/out_uint 真实形态端到端：入口 RDX 先存进
+// callee-saved RBX，调用内部 helper（clobber RDX）后从 RBX 恢复到 RDX，
+// 再作为 __printf_chk 的第 3 个（vararg）实参。Phase 1 已按调用点证据
+// 接受该尾巴并挂 !notdec.vararg_forwarded_entry；Phase 2 必须把入口 RDX
+// 拉进形参，Phase 3 必须把 RDX.arg 传给 __printf_chk，且最终 IR 不残留
+// 临时 metadata。
+bool testKnownVarArgForwardedEntryArgTailE2E() {
+  llvm::LLVMContext context;
+  llvm::Module module("vararg-forwarded-entry-arg-e2e", context);
+  attachTestAbiWithInputs(module, {"RDI", "RSI", "RDX", "RCX", "R8", "R9"});
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rsi = createRegisterGlobal(module, "RSI");
+  llvm::GlobalVariable *rdx = createRegisterGlobal(module, "RDX");
+  llvm::GlobalVariable *rbx = createRegisterGlobal(module, "RBX");
+  auto *i64 = llvm::Type::getInt64Ty(context);
+  auto *sinkRdi = new llvm::GlobalVariable(
+      module, i64, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "forwarded_entry_arg_sink_rdi");
+  auto *sinkRsi = new llvm::GlobalVariable(
+      module, i64, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "forwarded_entry_arg_sink_rsi");
+
+  auto *calleeType = llvm::FunctionType::get(i64, {});
+  llvm::Function *printfChk = llvm::Function::Create(
+      calleeType, llvm::GlobalValue::ExternalLinkage, "__printf_chk", module);
+  auto *voidType = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+  // Internal helper like stat FUN_62ee: clobbers caller-saved RDX, preserves
+  // callee-saved RBX.
+  llvm::Function *helper = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "make_format_like", module);
+  {
+    llvm::IRBuilder<> b(
+        llvm::BasicBlock::Create(context, "entry", helper));
+    storeRegister(b, rdx, llvm::ConstantInt::get(i64, 0x1234), "RDX");
+    b.CreateRetVoid();
+  }
+
+  llvm::Function *function = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "out_string_like", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  // Observe entry RDI/RSI so the final signature retains RDI/RSI/RDX (RDX is
+  // the 3rd formal parameter, matching out_string/out_uint).
+  builder.CreateStore(loadRegister(builder, rdi, "RDI", "rdi.entry"), sinkRdi);
+  builder.CreateStore(loadRegister(builder, rsi, "RSI", "rsi.entry"), sinkRsi);
+  llvm::Value *rdxEntry = loadRegister(builder, rdx, "RDX", "rdx.entry");
+  storeRegister(builder, rbx, rdxEntry, "RBX");
+  builder.CreateCall(helper);
+  storeRegister(builder, rdi, llvm::ConstantInt::get(i64, 1), "RDI");
+  storeRegister(builder, rsi, llvm::ConstantInt::get(i64, 2), "RSI");
+  llvm::Value *restored = loadRegister(builder, rbx, "RBX", "rbx.reload");
+  storeRegister(builder, rdx, restored, "RDX");
+  builder.CreateCall(calleeType, printfChk);
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  notdec::bin2llvm::NativeRegisterDemandSummary demand =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+  const auto *functionDemand = functionFacts(demand, "out_string_like");
+  const auto *rdxDemand = functionDemand != nullptr
+                              ? registerFacts(*functionDemand, "RDX")
+                              : nullptr;
+  const auto *shape = functionShape(demand, "out_string_like");
+  bool phase2Ok =
+      expect(rdxDemand != nullptr && !rdxDemand->EntryDemanded.isZero(),
+             "phase 2 did not demand out_string_like RDX entry parameter") &&
+      expect(shape != nullptr && shape->ParamWidths.count("RDX") != 0,
+             "phase 2 shape is missing out_string_like RDX parameter");
+  if (!phase2Ok) {
+    if (::getenv("NOTDEC_DEBUG_VARARG_E2E") != nullptr) {
+      module.print(llvm::errs(), nullptr);
+    }
+    return false;
+  }
+
+  notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_VARARG_E2E") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+  llvm::Function *rewritten = module.getFunction("out_string_like");
+  llvm::Argument *rdxParam = nullptr;
+  unsigned rdxParamIndex = 0;
+  llvm::CallInst *call = nullptr;
+  if (rewritten != nullptr) {
+    unsigned index = 0;
+    for (llvm::Argument &arg : rewritten->args()) {
+      if (arg.getName().contains("RDX")) {
+        rdxParam = &arg;
+        rdxParamIndex = index;
+      }
+      ++index;
+    }
+    for (llvm::Instruction &inst : llvm::instructions(rewritten)) {
+      auto *candidate = llvm::dyn_cast<llvm::CallInst>(&inst);
+      if (candidate != nullptr && candidate->getCalledFunction() != nullptr &&
+          candidate->getCalledFunction()->getName() == "__printf_chk") {
+        call = candidate;
+      }
+    }
+  }
+  bool metadataRemains = false;
+  for (llvm::Function &f : module) {
+    for (llvm::Instruction &inst : llvm::instructions(f)) {
+      if (inst.getMetadata("notdec.vararg_forwarded_entry") != nullptr ||
+          inst.getMetadata("notdec.vararg_tail_inputs") != nullptr) {
+        metadataRemains = true;
+      }
+    }
+  }
+  return expect(rewritten != nullptr && rdxParam != nullptr,
+                "out_string_like lost its RDX entry parameter") &&
+         expect(rdxParamIndex == 2 && rewritten != nullptr &&
+                    rewritten->arg_size() == 3,
+                "out_string_like did not keep RDX as the 3rd parameter") &&
+         expect(call != nullptr && call->arg_size() == 3 &&
+                    call->getArgOperand(2) == rdxParam,
+                "out_string_like did not forward RDX.arg as the 3rd "
+                "__printf_chk argument") &&
+         expect(!hasRegisterLoad(*rewritten, "RDX"),
+                "out_string_like kept an RDX register read") &&
+         expect(!metadataRemains,
+                "vararg forwarded-entry temporary metadata remained in "
+                "final IR") &&
+         verifyOk(module,
+                  "module failed verifier after forwarded-entry vararg test");
+}
+
+// 负例：open(path, 0) 不触碰入口 RDX，Phase 1 不得把 RDX 收进 vararg 尾巴
+// 或挂转发标记，最终仍只有 2 个固定实参，不拖出 RDX 形参/寄存器读。
+bool testKnownVarArgUntouchedEntryTailStaysTwoArgsE2E() {
+  llvm::LLVMContext context;
+  llvm::Module module("vararg-untouched-entry-open-e2e", context);
+  attachTestAbiWithInputs(module, {"RDI", "RSI", "RDX", "RCX", "R8", "R9"});
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rsi = createRegisterGlobal(module, "RSI");
+  llvm::GlobalVariable *rdx = createRegisterGlobal(module, "RDX");
+  auto *i64 = llvm::Type::getInt64Ty(context);
+
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *open = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "open", module);
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "open_caller", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::IRBuilder<> builder(entry);
+  storeRegister(builder, rdi, llvm::ConstantInt::get(i64, 0x1000), "RDI");
+  storeRegister(builder, rsi, llvm::ConstantInt::get(i64, 0), "RSI");
+  // RDX intentionally untouched (no load/store/partial access).
+  builder.CreateCall(open);
+  builder.CreateRetVoid();
+
+  // 三阶段路径：局部 SSA 阶段挂临时 vararg 尾巴 metadata 供 Phase 2/3
+  // 使用，接口重写后必须全部清除；未触碰入口 RDX 仍不得变成第 3 参。
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  llvm::Function *rewrittenOpen = module.getFunction("open");
+  llvm::Function *rewrittenCaller = module.getFunction("open_caller");
+  llvm::CallInst *openCall = nullptr;
+  bool metadataRemains = false;
+  if (rewrittenCaller != nullptr) {
+    for (llvm::Instruction &inst : llvm::instructions(*rewrittenCaller)) {
+      auto *candidate = llvm::dyn_cast<llvm::CallInst>(&inst);
+      if (candidate != nullptr && candidate->getCalledFunction() != nullptr &&
+          candidate->getCalledFunction()->getName() == "open") {
+        openCall = candidate;
+      }
+    }
+  }
+  for (llvm::Function &f : module) {
+    for (llvm::Instruction &inst : llvm::instructions(f)) {
+      if (inst.getMetadata("notdec.vararg_forwarded_entry") != nullptr ||
+          inst.getMetadata("notdec.vararg_tail_inputs") != nullptr) {
+        metadataRemains = true;
+      }
+    }
+  }
+  bool hasRdxParam = false;
+  if (rewrittenCaller != nullptr) {
+    for (llvm::Argument &arg : rewrittenCaller->args()) {
+      if (arg.getName().contains("RDX")) {
+        hasRdxParam = true;
+      }
+    }
+  }
+  return expect(rewrittenOpen != nullptr && rewrittenOpen->isVarArg() &&
+                    rewrittenOpen->getFunctionType()->getNumParams() == 2,
+                "open did not stay vararg with 2 fixed parameters") &&
+         expect(openCall != nullptr && openCall->arg_size() == 2,
+                "open(path, 0) grew a third vararg from untouched RDX") &&
+         expect(rewrittenCaller != nullptr && !hasRdxParam &&
+                    rewrittenCaller->arg_size() == 0,
+                "open_caller fabricated an RDX entry parameter") &&
+         expect(!hasRegisterLoad(*rewrittenCaller, "RDX") &&
+                    !hasRegisterStore(*rewrittenCaller, "RDX"),
+                "open_caller left an untouched RDX register access") &&
+         expect(!metadataRemains,
+                "open vararg rewrite left temporary metadata in final IR") &&
+         verifyOk(module,
+                  "module failed verifier after untouched-entry open test");
 }
 
 bool testKnownVarArgZeroTailKeepsConstantZero() {
@@ -6806,6 +7027,8 @@ int main() {
   ok &= testMultiLevelCrossFunctionVarArgEntryCopyForwardsCallerRegisterE2E();
   ok &= testKnownVarArgNarrowFrameCopyReachesFcntlE2E();
   ok &= testKnownVarArgMidRegisterEntryCopyReachesTailE2E();
+  ok &= testKnownVarArgForwardedEntryArgTailE2E();
+  ok &= testKnownVarArgUntouchedEntryTailStaysTwoArgsE2E();
   ok &= testKnownVarArgZeroTailKeepsConstantZero();
   ok &= testKnownVarArgUnknownPhiTailUsesBareRead();
   ok &= testUnprovenVarArgSlotUsesBareRead();

@@ -1851,7 +1851,8 @@ runNativeLocalRegisterSSA(llvm::Module &module,
   std::vector<NativeRegisterEliminationWarning> externalInferenceWarnings;
   NativeExternalCallsiteShapeMap externalCallsiteShapes =
       inferExternalCallShapes(externalPrototypes, preSummary, units,
-                              externalInferenceWarnings);
+                              externalInferenceWarnings,
+                              /*annotateVarArgTailInputs=*/true);
   // 推断写回了未知外部原型：重新构建声明形状，未命中逐点 shape 的调用点
   // （例如各点元数一致的未知外部）才能拿到固定参数而不是所有证据槽。
   externalShapes =

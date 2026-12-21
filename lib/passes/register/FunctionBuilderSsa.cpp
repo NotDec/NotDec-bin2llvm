@@ -1313,8 +1313,12 @@ void FunctionBuilder::emitLocalCallEvidence(llvm::CallBase &call) {
     // 2) 已知外部原型的输入槽；
     // 3) 未知外部 / 间接 / vararg 调用的 ABI 候选输入槽（证据采集）。
     std::set<RegisterRangeKey> wanted;
+    // Phase 1 推断出的 vararg 尾巴槽所覆盖的 range：其 call_in 会挂
+    // !notdec.vararg_forwarded_entry，供 Phase 2/3 与未触碰入口寄存器区分。
+    std::set<RegisterRangeKey> varargTailRanges;
     auto addUnitRanges = [&](const RegisterUnit &unit, uint64_t offset,
-                             uint32_t width, bool useMayUseEntry) {
+                             uint32_t width, bool useMayUseEntry,
+                             std::set<RegisterRangeKey> *recorded = nullptr) {
       if (width == 0) {
         return;
       }
@@ -1363,6 +1367,9 @@ void FunctionBuilder::emitLocalCallEvidence(llvm::CallBase &call) {
           }
         }
         wanted.insert(range);
+        if (recorded != nullptr) {
+          recorded->insert(range);
+        }
       }
     };
 
@@ -1543,13 +1550,63 @@ void FunctionBuilder::emitLocalCallEvidence(llvm::CallBase &call) {
       // 只物化推断出的实参槽。VarArgInputs 是“候选尾巴”，其中大量槽是
       // 根本没被触碰的入口寄存器（FUN_4750: open(path, 0) 的 RDX）；把它们
       // 全变成 call_in 会被下游误当成第 3 个变参。
+      // inferExternalCallShapes 把逐调用点已接受为 vararg 尾巴的槽记在
+      // !notdec.vararg_tail_inputs 上（Phase 1 内部交接 metadata）：
+      // 只有这些槽的 call_in 需要携带 !notdec.vararg_forwarded_entry，
+      // 让 Phase 2/3 不再用查不到来源证据的 isNativeLocalDefinitionValue
+      // 二次误删（入口值经 callee-saved 转发后就是同寄存器 entry）。
+      struct VarArgTailSlotKey {
+        std::string UnitName;
+        uint64_t OffsetBits = 0;
+        uint32_t SizeBits = 0;
+        bool Float = false;
+      };
+      std::vector<VarArgTailSlotKey> acceptedTailSlots;
+      if (shape->VarArg) {
+        if (llvm::MDNode *node =
+                call.getMetadata("notdec.vararg_tail_inputs")) {
+          for (const llvm::MDOperand &operand : node->operands()) {
+            auto *text = llvm::dyn_cast_or_null<llvm::MDString>(operand.get());
+            if (text == nullptr) {
+              continue;
+            }
+            llvm::SmallVector<llvm::StringRef, 4> fields;
+            text->getString().split(fields, ',');
+            if (fields.size() != 4) {
+              continue;
+            }
+            VarArgTailSlotKey key;
+            key.UnitName = fields[0].str();
+            if (fields[1].getAsInteger(10, key.OffsetBits) ||
+                fields[2].getAsInteger(10, key.SizeBits)) {
+              continue;
+            }
+            key.Float = fields[3] == "1";
+            acceptedTailSlots.push_back(std::move(key));
+          }
+        }
+      }
+      auto isAcceptedTailSlot =
+          [&](const NativeRegisterCallInputSlot &slot) {
+            for (const VarArgTailSlotKey &key : acceptedTailSlots) {
+              if (key.UnitName == slot.UnitName &&
+                  key.OffsetBits == slot.OffsetBits &&
+                  key.SizeBits == slot.SizeBits && key.Float == slot.Float) {
+                return true;
+              }
+            }
+            return false;
+          };
       for (const NativeRegisterCallInputSlot &slot : shape->Inputs) {
         if (slot.Kind != NativeRegisterCallInputSlotKind::Register) {
           continue;
         }
         const RegisterUnit *unit = unitForName(slot.UnitName);
         if (unit != nullptr) {
-          addUnitRanges(*unit, slot.OffsetBits, slot.SizeBits, false);
+          const bool acceptedTail =
+              shape->VarArg && isAcceptedTailSlot(slot);
+          addUnitRanges(*unit, slot.OffsetBits, slot.SizeBits, false,
+                        acceptedTail ? &varargTailRanges : nullptr);
         }
       }
     } else if (callee != nullptr && !callee->isDeclaration() &&
@@ -1619,10 +1676,14 @@ void FunctionBuilder::emitLocalCallEvidence(llvm::CallBase &call) {
         continue;
       }
       llvm::IRBuilder<> builder(&call);
-      createNativeRegisterBoundary(
+      llvm::CallInst *node = createNativeRegisterBoundary(
           builder, NativeRegisterBoundaryKind::CallIn, range.Global,
           rangeType(range), range.BitWidth, range.BitOffset, value,
           unit->Name + ".call_in", callsiteIdFor(call));
+      if (node != nullptr && varargTailRanges.count(range) != 0) {
+        node->setMetadata("notdec.vararg_forwarded_entry",
+                          llvm::MDNode::get(call.getContext(), {}));
+      }
     }
   }
 
@@ -2006,6 +2067,14 @@ void FunctionBuilder::emitLocalExitAnchors() {
               rangeType(range), range.BitWidth, range.BitOffset, value,
               unit.Name + ".exit");
         }
+      }
+    }
+    // Phase 1 内部的逐调用点 vararg 尾巴交接 metadata 已消费完，立即清掉
+    // （call_in 上的 !notdec.vararg_forwarded_entry 继续供 Phase 2/3 使用，
+    // 由 Phase 3 cleanup / call_in 擦除一并清除）。
+    for (llvm::Instruction &inst : llvm::instructions(Function)) {
+      if (inst.getMetadata("notdec.vararg_tail_inputs") != nullptr) {
+        inst.setMetadata("notdec.vararg_tail_inputs", nullptr);
       }
     }
   }

@@ -822,8 +822,17 @@ NativeExternalCallsiteShapeMap inferExternalCallShapes(
     NativeExternalPrototypeMap &prototypes,
     const NativeRegisterSummary &baseSummary,
     const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
-    std::vector<NativeRegisterEliminationWarning> &warnings) {
+    std::vector<NativeRegisterEliminationWarning> &warnings,
+    bool annotateVarArgTailInputs) {
   NativeExternalCallsiteShapeMap callsiteShapes;
+  // Phase 1 已按逐调用点证据接受为 vararg 尾巴的槽位。FunctionBuilder 只对
+  // 这些槽发出的 call_in 挂 !notdec.vararg_forwarded_entry，供 Phase 2/3
+  // 放行（它们的 SSA 值可能是同寄存器入口或已替换后的 Argument，不能再被
+  // isNativeLocalDefinitionValue 二次过滤）。未触碰的入口寄存器从未进入
+  // acceptsVarArgTail/tailInputs，因此绝不会带该标记。
+  std::map<const llvm::CallBase *,
+           std::vector<NativeRegisterCallInputSlot>>
+      varArgTailInputs;
   std::set<std::string> zeroOperandWarned;
   std::map<std::string, std::vector<unsigned>> aritiesByCallee;
   std::map<std::string, std::vector<std::pair<unsigned, unsigned>>>
@@ -913,6 +922,7 @@ NativeExternalCallsiteShapeMap inferExternalCallShapes(
     shape.VarArg = true;
     shape.MaxArgs = callsite.MaxArgs;
     shape.FixedInputsComplete = callsite.FixedInputsComplete;
+    std::vector<NativeRegisterCallInputSlot> acceptedTailInputs;
 
     if (!callsite.FixedInputsComplete) {
       warnings.push_back(varArgInferenceWarning(
@@ -960,7 +970,9 @@ NativeExternalCallsiteShapeMap inferExternalCallShapes(
         if (added >= wanted || !acceptsVarArgTail(slot)) {
           break;
         }
-        shape.Inputs.push_back(callInputSlot(slot));
+        NativeRegisterCallInputSlot input = callInputSlot(slot);
+        shape.Inputs.push_back(input);
+        acceptedTailInputs.push_back(std::move(input));
         ++added;
       }
       if (added < *sseVarArgs) {
@@ -1028,6 +1040,10 @@ NativeExternalCallsiteShapeMap inferExternalCallShapes(
     unsigned inferredTail = std::min(rawPrefix, allowed);
     for (unsigned index = 0; index < inferredTail; ++index) {
       shape.Inputs.push_back(tailInputs[index]);
+      acceptedTailInputs.push_back(tailInputs[index]);
+    }
+    if (callsite.Call != nullptr && !acceptedTailInputs.empty()) {
+      varArgTailInputs[callsite.Call] = std::move(acceptedTailInputs);
     }
     if (rawPrefix > allowed) {
       warnings.push_back(
@@ -1123,11 +1139,25 @@ NativeExternalCallsiteShapeMap inferExternalCallShapes(
           shape.FixedArgs = minArity;
           shape.MaxArgs = maxArity;
           shape.FixedInputsComplete = true;
+          std::vector<NativeRegisterCallInputSlot> siteTailInputs;
           for (unsigned index = 0; index < site.IntegerCount; ++index) {
-            shape.Inputs.push_back(callInputSlot(site.IntegerSlots[index]));
+            NativeRegisterCallInputSlot input =
+                callInputSlot(site.IntegerSlots[index]);
+            shape.Inputs.push_back(input);
+            // 未定型变参原型的固定前缀只占整数输入序列：超出 minArity
+            // 的整数槽与全部浮点槽都可能按调用点尾巴下沉。
+            if (index >= minArity) {
+              siteTailInputs.push_back(std::move(input));
+            }
           }
           for (unsigned index = 0; index < site.FloatCount; ++index) {
-            shape.Inputs.push_back(callInputSlot(site.FloatSlots[index]));
+            NativeRegisterCallInputSlot input =
+                callInputSlot(site.FloatSlots[index]);
+            shape.Inputs.push_back(input);
+            siteTailInputs.push_back(std::move(input));
+          }
+          if (!siteTailInputs.empty()) {
+            varArgTailInputs[site.Call] = std::move(siteTailInputs);
           }
           callsiteShapes.emplace(site.Call, std::move(shape));
         }
@@ -1138,6 +1168,32 @@ NativeExternalCallsiteShapeMap inferExternalCallShapes(
         inferredVarArg ? "inferred_unknown_external_vararg"
                        : "inferred_unknown_external_arity",
         arities.size()));
+  }
+  // 把调用点接受的 vararg 尾巴槽交给 FunctionBuilder（只在 Phase 1 内部
+  // 使用，最终由 FunctionBuilder / Phase 3 清理，不进入最终 IR）。legacy
+  // 单体路径不消费这份 metadata，默认不挂，避免残留到最终 IR。
+  if (annotateVarArgTailInputs) {
+    for (const auto &[call, slots] : varArgTailInputs) {
+      if (call == nullptr || slots.empty()) {
+        continue;
+      }
+      auto *instruction = llvm::dyn_cast<llvm::Instruction>(
+          const_cast<llvm::CallBase *>(call));
+      if (instruction == nullptr || instruction->getParent() == nullptr) {
+        continue;
+      }
+      llvm::LLVMContext &context = instruction->getContext();
+      llvm::SmallVector<llvm::Metadata *, 8> operands;
+      operands.reserve(slots.size());
+      for (const NativeRegisterCallInputSlot &slot : slots) {
+        operands.push_back(llvm::MDString::get(
+            context, slot.UnitName + "," + std::to_string(slot.OffsetBits) +
+                         "," + std::to_string(slot.SizeBits) + "," +
+                         (slot.Float ? "1" : "0")));
+      }
+      instruction->setMetadata("notdec.vararg_tail_inputs",
+                               llvm::MDNode::get(context, operands));
+    }
   }
   return callsiteShapes;
 }

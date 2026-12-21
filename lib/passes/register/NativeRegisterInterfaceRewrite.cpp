@@ -987,15 +987,23 @@ void removeCallsiteStackPointerOffsetMetadata(llvm::Module &module) {
   }
 }
 
-// !notdec.callsite_vararg_hint 同样是 Phase 1 → 2 → 3 的临时交接。
+// !notdec.callsite_vararg_hint / !notdec.vararg_forwarded_entry /
+// !notdec.vararg_tail_inputs 同样是 Phase 1 → 2 → 3 的临时交接。
 void removeCallsiteVarArgHintMetadata(llvm::Module &module) {
+  static constexpr const char *kTempMetadataNames[] = {
+      "notdec.callsite_vararg_hint",
+      "notdec.vararg_forwarded_entry",
+      "notdec.vararg_tail_inputs",
+  };
   for (llvm::Function &function : module) {
     if (function.isDeclaration()) {
       continue;
     }
     for (llvm::Instruction &instruction : llvm::instructions(function)) {
-      if (instruction.getMetadata("notdec.callsite_vararg_hint") != nullptr) {
-        instruction.setMetadata("notdec.callsite_vararg_hint", nullptr);
+      for (const char *name : kTempMetadataNames) {
+        if (instruction.getMetadata(name) != nullptr) {
+          instruction.setMetadata(name, nullptr);
+        }
       }
     }
   }
@@ -4011,8 +4019,11 @@ private:
       // 外部变参尾巴只能来自本调用点真正写过的值。未触碰的 entry(@REG)
       // （FUN_4750: open(path, 0) 透传的 RDX）不是实参证据，绝不能当成
       // 第 3 个变参；内部 vararg 的透传参数仍要保留（wrapper 语义）。
+      // Phase 1 已按逐调用点证据接受并标记的尾巴槽必须放行：它的 SSA 值
+      // 可能经入口形参重建后变成 Argument 或同寄存器 entry。
       if (externalCallee &&
-          !isNativeLocalDefinitionValue(info->Value, info->Global)) {
+          !isNativeLocalDefinitionValue(info->Value, info->Global) &&
+          node->getMetadata("notdec.vararg_forwarded_entry") == nullptr) {
         continue;
       }
       // 内部变参也一样：未触碰的入口值只有在调用者自己就是变参函数（要把

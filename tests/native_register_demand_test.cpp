@@ -3112,6 +3112,73 @@ bool testExternalVarArgSameRegisterEntryTailDoesNotDemandEntry() {
                         "module failed verifier after external vararg tail");
 }
 
+// Phase 1 已接受并标记的 vararg 尾巴（入口值经 callee-saved 转发后本地 SSA
+// 就是同寄存器 entry）：Phase 2 必须放行并拉出入口形参；未带标记的同寄存器
+// entry 仍按上面的负例拒绝。
+bool testExternalVarArgMarkedEntryTailDemandsEntry() {
+  llvm::LLVMContext context;
+  llvm::Module module("demand-external-vararg-marked-tail", context);
+  attachTestAbiWithInputs(module, {"RDI", "RSI", "RDX", "RCX", "R8", "R9"});
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  createRegisterGlobal(module, "RDI");
+  createRegisterGlobal(module, "RSI");
+  createRegisterGlobal(module, "RDX");
+  llvm::GlobalVariable *r9 = createRegisterGlobal(module, "R9");
+
+  llvm::Function *error = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, true),
+      llvm::GlobalValue::ExternalLinkage, "error", module);
+  llvm::NamedMDNode *externalInputs =
+      module.getOrInsertNamedMetadata("notdec.external_inputs");
+  llvm::Metadata *fields[] = {
+      llvm::MDString::get(context, "callee=error"),
+      llvm::MDString::get(context, "fixed=3"),
+      llvm::MDString::get(context, "vararg=1"),
+      llvm::MDString::get(context, "maxargs=6"),
+      llvm::MDString::get(context, "inputs=R,RDI,,0,0,0,0,64,0;"
+                                   "R,RSI,,0,0,0,0,64,0;"
+                                   "R,RDX,,0,0,0,0,64,0"),
+  };
+  externalInputs->addOperand(llvm::MDNode::get(context, fields));
+
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "external_vararg_marked_caller", module);
+  llvm::BasicBlock *entry = llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Value *r9Entry = notdec::bin2llvm::createNativeRegisterBoundary(
+      builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, r9,
+      i64Type, 64, 0, nullptr, "R9.entry");
+  llvm::CallInst *call = builder.CreateCall(error->getFunctionType(), error);
+  constexpr uint64_t callsiteId = 1;
+  notdec::bin2llvm::setNativeRegisterCallsiteId(*call, callsiteId);
+  llvm::CallInst *callIn =
+      notdec::bin2llvm::createNativeRegisterBoundary(
+          builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn, r9,
+          i64Type, 64, 0, r9Entry, "R9.call_in", callsiteId);
+  callIn->setMetadata("notdec.vararg_forwarded_entry",
+                      llvm::MDNode::get(context, {}));
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+  const auto *facts = functionFacts(summary, "external_vararg_marked_caller");
+  bool ok = expect(facts != nullptr,
+                   "marked vararg caller facts missing");
+  if (facts != nullptr) {
+    const auto *r9Facts = registerFacts(*facts, "R9");
+    ok &= expect(r9Facts != nullptr && !r9Facts->EntryDemanded.isZero(),
+                 "phase 2 rejected a Phase 1 marked vararg tail entry");
+  }
+  const auto *shape = functionShape(summary, "external_vararg_marked_caller");
+  ok &= expect(shape != nullptr && shape->ParamWidths.count("R9") != 0,
+               "phase 2 shape is missing the marked R9 vararg tail parameter");
+  return ok && verifyOk(module,
+                        "module failed verifier after marked vararg tail");
+}
+
 // 跨函数外部变参尾巴：caller（入口 %R8）调用 callee（%RDI、%R9），callee 把
 // 入口 %R9 搬进 %RCX 作为已知外部变参 @error(i64,i64,i64,...) 的第 4 个
 // 变参。Phase 2 的变参尾巴初始观察必须接受跨寄存器 Entry 拷贝
@@ -7105,6 +7172,7 @@ int main() {
   ok &= testSelfEntryBoolReturnOrShapeNarrowsToI8();
   ok &= testSelfEntryBoolReturnWithEntryLowByteKeepsFullLiveOut();
   ok &= testExternalVarArgSameRegisterEntryTailDoesNotDemandEntry();
+  ok &= testExternalVarArgMarkedEntryTailDemandsEntry();
   ok &= testCrossFunctionExternalVarArgEntryCopyDemandsCallerParam();
   ok &= testInternalVarArgSkipsCallOutTailWhenCallerDoesNotUseReg();
   ok &= testInternalVarArgCrossRegisterCallOutMoveIsObserved();

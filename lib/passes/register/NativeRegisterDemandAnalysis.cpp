@@ -3447,10 +3447,16 @@ private:
               }
               // 外部 vararg 尾巴：与 appendVarArgTails 完全一致，只接受
               // 本调用点真正写过的值；未触碰的 entry 不是实参证据。
+              // Phase 1 已按逐调用点证据接受并标记的尾巴槽（入口值经
+              // callee-saved 转发后本地 SSA 就是同寄存器 entry）必须放行，
+              // 不能再被查不到来源证据的 isNativeLocalDefinitionValue 误删。
+              const bool phase1AcceptedTail =
+                  call->getMetadata("notdec.vararg_forwarded_entry") != nullptr;
               bool isFloat = false;
               if (!varArgTailIndex(boundary->Global, isFloat, {}) ||
-                  !isNativeLocalDefinitionValue(boundary->Value,
-                                               boundary->Global)) {
+                  (!phase1AcceptedTail &&
+                   !isNativeLocalDefinitionValue(boundary->Value,
+                                                 boundary->Global))) {
                 continue;
               }
               // Win64 变参浮点实参同步在 GP 槽传递，跳过 Float 尾巴。
