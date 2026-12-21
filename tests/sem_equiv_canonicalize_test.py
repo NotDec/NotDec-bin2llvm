@@ -312,6 +312,757 @@ entry:
     assert "store ptr %0, ptr %slot" not in out3
 
 
+def _llvm22_opt_verify(text):
+    """Run LLVM 22 ``opt -passes=verify`` on textual IR."""
+    opt = os.path.join(canonicalize.LLVM_BIN_DIR, "opt")
+    if not os.path.exists(opt):
+        raise RuntimeError(f"LLVM 22 opt not found: {opt}")
+    with tempfile.NamedTemporaryFile("w", suffix="_ptrlift.ll", delete=False) as fh:
+        fh.write(text)
+        path = fh.name
+    try:
+        r = subprocess.run([opt, "-passes=verify", "-disable-output", path],
+                           capture_output=True, text=True)
+        assert r.returncode == 0, r.stderr
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
+def _assert_block_phis_contiguous(text):
+    """Every block's phi instructions must be contiguous at block start."""
+    in_block = False
+    seen_non_phi = False
+    for line in text.splitlines():
+        s = line.strip()
+        head = s.split(";", 1)[0].strip()
+        if head.endswith(":") and not s.startswith(";"):
+            in_block = True
+            seen_non_phi = False
+            continue
+        if not in_block or not s or s == "}":
+            continue
+        is_phi = re.match(
+            r'^%(?:"[^"]+"|[A-Za-z0-9_.$-]+)\s*=\s*phi\b', s) is not None
+        if is_phi:
+            assert not seen_non_phi, f"phi not at block start: {line!r}"
+        else:
+            seen_non_phi = True
+
+
+def test_ptr_lift_scc_loop_phi_add() -> None:
+    # Loop-carried pointer recurrence: phi <-> add must be lifted as a
+    # single SCC even though neither node can be resolved alone.
+    text = """
+declare i64 @g(ptr)
+
+define i64 @f(ptr %0, i64 %n) {
+entry:
+  %w = ptrtoint ptr %0 to i64
+  br label %loop
+
+loop:
+  %i = phi i64 [ 0, %entry ], [ %i.next, %latch ]
+  %p = phi i64 [ %w, %entry ], [ %p.next, %latch ]
+  %q = inttoptr i64 %p to ptr
+  %r = call i64 @g(ptr %q)
+  %done = icmp eq i64 %i, %n
+  br i1 %done, label %exit, label %latch
+
+latch:
+  %i.next = add i64 %i, 1
+  %p.next = add i64 %p, %r
+  br label %loop
+
+exit:
+  ret i64 %r
+}
+"""
+    out, stats = canonicalize.apply_ptr_lift(text)
+    assert stats.get("fix3_scc_lifted") == 1, stats
+    assert stats.get("fix3_scc_nodes") == 2, stats
+    assert stats.get("fix3_inttoptr_eliminated") == 1, stats
+    assert re.search(r"%v2bptr\d+_p = phi ptr \[ %0, %entry \]", out), out
+    assert re.search(
+        r"%v2bptr\d+_p\.next = getelementptr i8, ptr %v2bptr\d+_p, i64 %r",
+        out), out
+    assert "call i64 @g(ptr %v2bptr" in out, out
+    # Pure integer loop %i/%i.next must remain untouched.
+    assert "%i = phi i64" in out and "%i.next = add i64 %i, 1" in out
+    _llvm22_opt_verify(out)
+    ok, opt_out, err = canonicalize.opt_pass(out, "instcombine,dce")
+    assert ok, err
+    assert "inttoptr" not in opt_out
+    _llvm22_opt_verify(opt_out)
+
+
+def test_ptr_lift_scc_loop_phi_sub() -> None:
+    text = """
+declare i64 @g(ptr)
+
+define i64 @f(ptr %0) {
+entry:
+  %w = ptrtoint ptr %0 to i64
+  br label %loop
+
+loop:
+  %p = phi i64 [ %w, %entry ], [ %p.next, %latch ]
+  %q = inttoptr i64 %p to ptr
+  %r = call i64 @g(ptr %q)
+  %done = icmp eq i64 %r, 0
+  br i1 %done, label %exit, label %latch
+
+latch:
+  %p.next = sub i64 %p, %r
+  br label %loop
+
+exit:
+  ret i64 %r
+}
+"""
+    out, stats = canonicalize.apply_ptr_lift(text)
+    assert stats.get("fix3_scc_lifted") == 1, stats
+    assert stats.get("fix3_scc_nodes") == 2, stats
+    assert stats.get("fix3_inttoptr_eliminated") == 1, stats
+    assert re.search(r"%v2bptr\d+_p = phi ptr \[ %0, %entry \]", out), out
+    # ptr - int lowers to GEP with the negated integer offset.
+    assert re.search(r"%v2bptr\d+_p\.next = sub i64 0, %r", out), out
+    assert re.search(
+        r"%v2bptr\d+_p\.next = getelementptr i8, ptr %v2bptr\d+_p, "
+        r"i64 %v2bptr\d+_p\.next",
+        out), out
+    assert "call i64 @g(ptr %v2bptr" in out, out
+    _llvm22_opt_verify(out)
+    ok, opt_out, err = canonicalize.opt_pass(out, "instcombine,dce")
+    assert ok, err
+    assert "inttoptr" not in opt_out
+    _llvm22_opt_verify(opt_out)
+
+
+def test_ptr_lift_scc_negative_cases() -> None:
+    # int - ptr must never be lifted as a pointer.
+    text_int_minus_ptr = """
+define i64 @f(ptr %0, i64 %n) {
+entry:
+  %w = ptrtoint ptr %0 to i64
+  %x = sub i64 %n, %w
+  ret i64 %x
+}
+"""
+    out, stats = canonicalize.apply_ptr_lift(text_int_minus_ptr)
+    assert not stats.get("fix3_scc_lifted"), stats
+    assert not stats.get("fix3_gep_lifted"), stats
+    assert "getelementptr" not in out
+    assert "%x = sub i64 %n, %w" in out
+    _llvm22_opt_verify(out)
+
+    # ptr + ptr is not pointer arithmetic either.
+    text_ptr_plus_ptr = """
+define i64 @f(ptr %0, ptr %1) {
+entry:
+  %w0 = ptrtoint ptr %0 to i64
+  %w1 = ptrtoint ptr %1 to i64
+  %x = add i64 %w0, %w1
+  ret i64 %x
+}
+"""
+    out, stats = canonicalize.apply_ptr_lift(text_ptr_plus_ptr)
+    assert not stats.get("fix3_scc_lifted"), stats
+    assert not stats.get("fix3_gep_lifted"), stats
+    assert "getelementptr" not in out
+    assert "%x = add i64 %w0, %w1" in out
+    _llvm22_opt_verify(out)
+
+    # A pointer-derived offset transformed by a bitwise op (and) is still
+    # pointer-tainted and must not be lifted as a GEP integer offset.
+    text_and_ptr_offset = """
+declare i64 @g(ptr)
+
+define i64 @f(ptr %0, ptr %1) {
+entry:
+  %w0 = ptrtoint ptr %0 to i64
+  %w1 = ptrtoint ptr %1 to i64
+  %t = and i64 %w1, -8
+  %x = add i64 %w0, %t
+  %q = inttoptr i64 %x to ptr
+  %r = call i64 @g(ptr %q)
+  ret i64 %r
+}
+"""
+    out, stats = canonicalize.apply_ptr_lift(text_and_ptr_offset)
+    assert not stats.get("fix3_scc_lifted"), stats
+    assert not stats.get("fix3_gep_lifted"), stats
+    assert not stats.get("fix3_inttoptr_eliminated"), stats
+    assert "getelementptr" not in out
+    assert "%x = add i64 %w0, %t" in out
+    assert "inttoptr i64 %x to ptr" in out
+    assert "call i64 @g(ptr %q)" in out
+    _llvm22_opt_verify(out)
+
+    # A pure integer loop phi <-> add with no pointer seed must stay
+    # entirely untouched.
+    text_int_loop = """
+define i64 @f(i64 %n) {
+entry:
+  br label %loop
+
+loop:
+  %i = phi i64 [ 0, %entry ], [ %i.next, %latch ]
+  %done = icmp eq i64 %i, %n
+  br i1 %done, label %exit, label %latch
+
+latch:
+  %i.next = add i64 %i, 8
+  br label %loop
+
+exit:
+  ret i64 %i
+}
+"""
+    out, stats = canonicalize.apply_ptr_lift(text_int_loop)
+    assert not stats.get("fix3_scc_lifted"), stats
+    assert not stats.get("fix3_gep_lifted"), stats
+    assert not stats.get("fix3_phi_lifted"), stats
+    assert "getelementptr" not in out and "phi ptr" not in out
+    assert "%i = phi i64" in out and "%i.next = add i64 %i, 8" in out
+    _llvm22_opt_verify(out)
+
+    # Loop-internal int - ptr: the SCC must not lift %p.
+    text_loop_int_minus_ptr = """
+declare i64 @g(ptr)
+
+define i64 @f(ptr %0, i64 %n) {
+entry:
+  %w = ptrtoint ptr %0 to i64
+  br label %loop
+
+loop:
+  %p = phi i64 [ %w, %entry ], [ %p.next, %latch ]
+  %q = inttoptr i64 %p to ptr
+  %r = call i64 @g(ptr %q)
+  %done = icmp eq i64 %r, 0
+  br i1 %done, label %exit, label %latch
+
+latch:
+  %p.next = sub i64 %n, %p
+  br label %loop
+
+exit:
+  ret i64 %r
+}
+"""
+    out, stats = canonicalize.apply_ptr_lift(text_loop_int_minus_ptr)
+    assert not stats.get("fix3_scc_lifted"), stats
+    assert not stats.get("fix3_gep_lifted"), stats
+    assert not stats.get("fix3_phi_lifted"), stats
+    assert not stats.get("fix3_inttoptr_eliminated"), stats
+    assert "getelementptr" not in out and "phi ptr" not in out
+    assert "inttoptr i64 %p to ptr" in out
+    assert "%p.next = sub i64 %n, %p" in out
+    _llvm22_opt_verify(out)
+
+    # Loop-internal ptr + ptr: both operands carry pointer provenance,
+    # so the add is integer addition, never pointer arithmetic.
+    text_loop_ptr_plus_ptr = """
+declare i64 @g(ptr)
+
+define i64 @f(ptr %0, ptr %1) {
+entry:
+  %w = ptrtoint ptr %0 to i64
+  %w2 = ptrtoint ptr %1 to i64
+  br label %loop
+
+loop:
+  %p = phi i64 [ %w, %entry ], [ %p.next, %latch ]
+  %q = inttoptr i64 %p to ptr
+  %r = call i64 @g(ptr %q)
+  %done = icmp eq i64 %r, 0
+  br i1 %done, label %exit, label %latch
+
+latch:
+  %p.next = add i64 %p, %w2
+  br label %loop
+
+exit:
+  ret i64 %r
+}
+"""
+    out, stats = canonicalize.apply_ptr_lift(text_loop_ptr_plus_ptr)
+    assert not stats.get("fix3_scc_lifted"), stats
+    assert not stats.get("fix3_gep_lifted"), stats
+    assert not stats.get("fix3_phi_lifted"), stats
+    assert not stats.get("fix3_inttoptr_eliminated"), stats
+    assert "getelementptr" not in out and "phi ptr" not in out
+    assert "inttoptr i64 %p to ptr" in out
+    assert "%p.next = add i64 %p, %w2" in out
+    _llvm22_opt_verify(out)
+
+    # A loop phi mixing in a nonzero integer constant is not a pointer
+    # recurrence (inttoptr of that constant loses provenance).
+    text_phi_const = """
+declare i64 @g(ptr)
+
+define i64 @f(ptr %0, i1 %c0) {
+entry:
+  %w = ptrtoint ptr %0 to i64
+  br i1 %c0, label %alt, label %loop
+
+loop:
+  %p = phi i64 [ %w, %entry ], [ 8, %alt ], [ %p.next, %latch ]
+  %q = inttoptr i64 %p to ptr
+  %r = call i64 @g(ptr %q)
+  %done = icmp eq i64 %r, 0
+  br i1 %done, label %exit, label %latch
+
+latch:
+  %p.next = add i64 %p, %r
+  br label %loop
+
+alt:
+  br label %loop
+
+exit:
+  ret i64 %r
+}
+"""
+    out, stats = canonicalize.apply_ptr_lift(text_phi_const)
+    assert not stats.get("fix3_scc_lifted"), stats
+    assert not stats.get("fix3_gep_lifted"), stats
+    assert not stats.get("fix3_phi_lifted"), stats
+    assert "getelementptr" not in out and "phi ptr" not in out
+    assert "%p = phi i64 [ %w, %entry ], [ 8, %alt ], [ %p.next, %latch ]" in out
+    assert "inttoptr i64 %p to ptr" in out
+    _llvm22_opt_verify(out)
+
+    # The offset points at an unresolved candidate outside the pointer
+    # SCC: it might itself carry a pointer, so it is not a proven
+    # integer offset and the pointer SCC must be skipped.
+    text_offset_external_candidate = """
+declare i64 @g(ptr)
+
+define i64 @f(ptr %0, i1 %c) {
+entry:
+  %w = ptrtoint ptr %0 to i64
+  br label %loop
+
+loop:
+  %p = phi i64 [ %w, %entry ], [ %p.next, %latch ]
+  %q = inttoptr i64 %p to ptr
+  %r = call i64 @g(ptr %q)
+  %done = icmp eq i64 %r, 0
+  br i1 %done, label %exit, label %latch
+
+latch:
+  %off = phi i64 [ 0, %loop ], [ %off.next, %back ]
+  %p.next = add i64 %p, %off
+  br i1 %c, label %back, label %loop
+
+back:
+  %off.next = add i64 %off, 1
+  br label %latch
+
+exit:
+  ret i64 %r
+}
+"""
+    out, stats = canonicalize.apply_ptr_lift(text_offset_external_candidate)
+    assert not stats.get("fix3_scc_lifted"), stats
+    assert not stats.get("fix3_gep_lifted"), stats
+    assert not stats.get("fix3_phi_lifted"), stats
+    assert "getelementptr" not in out and "phi ptr" not in out
+    assert "%p.next = add i64 %p, %off" in out
+    assert "inttoptr i64 %p to ptr" in out
+    _llvm22_opt_verify(out)
+
+    # A loop-carried pointer SCC whose offset is derived from another
+    # ptrtoint through xor/lshr must not be lifted.
+    text_scc_xor_lshr_offset = """
+declare i64 @g(ptr)
+
+define i64 @f(ptr %0, ptr %1, i64 %n) {
+entry:
+  %w0 = ptrtoint ptr %0 to i64
+  %w1 = ptrtoint ptr %1 to i64
+  br label %loop
+
+loop:
+  %i = phi i64 [ 0, %entry ], [ %i.next, %latch ]
+  %p = phi i64 [ %w0, %entry ], [ %p.next, %latch ]
+  %q = inttoptr i64 %p to ptr
+  %r = call i64 @g(ptr %q)
+  %done = icmp eq i64 %i, %n
+  br i1 %done, label %exit, label %latch
+
+latch:
+  %i.next = add i64 %i, 1
+  %t = xor i64 %w1, %r
+  %off = lshr i64 %t, 3
+  %p.next = add i64 %p, %off
+  br label %loop
+
+exit:
+  ret i64 %r
+}
+"""
+    out, stats = canonicalize.apply_ptr_lift(text_scc_xor_lshr_offset)
+    assert not stats.get("fix3_scc_lifted"), stats
+    assert not stats.get("fix3_gep_lifted"), stats
+    assert not stats.get("fix3_phi_lifted"), stats
+    assert not stats.get("fix3_inttoptr_eliminated"), stats
+    assert "getelementptr" not in out and "phi ptr" not in out
+    assert "inttoptr i64 %p to ptr" in out
+    assert "%off = lshr i64 %t, 3" in out
+    assert "%p.next = add i64 %p, %off" in out
+    _llvm22_opt_verify(out)
+
+
+def test_ptr_lift_ptr_taint_negative_cases() -> None:
+    # A narrow ptrtoint (i32) zero-extended to i64 still carries pointer
+    # bits: it must not be lifted as an integer GEP offset, either in the
+    # ordinary fixpoint or inside a pointer SCC.
+    text_i32_fix = """
+declare i64 @g(ptr)
+
+define i64 @f(ptr %0, ptr %1) {
+entry:
+  %w0 = ptrtoint ptr %0 to i64
+  %w1 = ptrtoint ptr %1 to i32
+  %z = zext i32 %w1 to i64
+  %x = add i64 %w0, %z
+  %q = inttoptr i64 %x to ptr
+  %r = call i64 @g(ptr %q)
+  ret i64 %r
+}
+"""
+    out, stats = canonicalize.apply_ptr_lift(text_i32_fix)
+    assert stats.get("fix3_ptrtoint_seeds") == 1, stats
+    assert not stats.get("fix3_gep_lifted"), stats
+    assert not stats.get("fix3_inttoptr_eliminated"), stats
+    assert "getelementptr" not in out
+    assert "%x = add i64 %w0, %z" in out
+    assert "inttoptr i64 %x to ptr" in out
+    _llvm22_opt_verify(out)
+
+    text_i32_scc = """
+declare i64 @g(ptr)
+
+define i64 @f(ptr %0, ptr %1, i64 %n) {
+entry:
+  %w0 = ptrtoint ptr %0 to i64
+  %w1 = ptrtoint ptr %1 to i32
+  %z = zext i32 %w1 to i64
+  br label %loop
+
+loop:
+  %i = phi i64 [ 0, %entry ], [ %i.next, %latch ]
+  %p = phi i64 [ %w0, %entry ], [ %p.next, %latch ]
+  %q = inttoptr i64 %p to ptr
+  %r = call i64 @g(ptr %q)
+  %done = icmp eq i64 %i, %n
+  br i1 %done, label %exit, label %latch
+
+latch:
+  %i.next = add i64 %i, 1
+  %p.next = add i64 %p, %z
+  br label %loop
+
+exit:
+  ret i64 %r
+}
+"""
+    out, stats = canonicalize.apply_ptr_lift(text_i32_scc)
+    assert stats.get("fix3_ptrtoint_seeds") == 1, stats
+    assert not stats.get("fix3_scc_lifted"), stats
+    assert not stats.get("fix3_gep_lifted"), stats
+    assert not stats.get("fix3_phi_lifted"), stats
+    assert not stats.get("fix3_inttoptr_eliminated"), stats
+    assert "getelementptr" not in out and "phi ptr" not in out
+    assert "%p.next = add i64 %p, %z" in out
+    assert "inttoptr i64 %p to ptr" in out
+    _llvm22_opt_verify(out)
+
+    # A compound constant expression containing ptrtoint is also
+    # pointer-tainted and must not be lifted as an integer offset.
+    text_const_fix = """
+declare i64 @g(ptr)
+@h = external global i8
+
+define i64 @f(ptr %0) {
+entry:
+  %w0 = ptrtoint ptr %0 to i64
+  %x = add i64 %w0, add (i64 ptrtoint (ptr @h to i64), i64 8)
+  %q = inttoptr i64 %x to ptr
+  %r = call i64 @g(ptr %q)
+  ret i64 %r
+}
+"""
+    out, stats = canonicalize.apply_ptr_lift(text_const_fix)
+    assert not stats.get("fix3_gep_lifted"), stats
+    assert not stats.get("fix3_inttoptr_eliminated"), stats
+    assert "getelementptr" not in out
+    assert ("%x = add i64 %w0, add (i64 ptrtoint (ptr @h to i64), i64 8)"
+            in out)
+    assert "inttoptr i64 %x to ptr" in out
+    _llvm22_opt_verify(out)
+
+    text_const_scc = """
+declare i64 @g(ptr)
+@h = external global i8
+
+define i64 @f(ptr %0, i64 %n) {
+entry:
+  %w0 = ptrtoint ptr %0 to i64
+  br label %loop
+
+loop:
+  %i = phi i64 [ 0, %entry ], [ %i.next, %latch ]
+  %p = phi i64 [ %w0, %entry ], [ %p.next, %latch ]
+  %q = inttoptr i64 %p to ptr
+  %r = call i64 @g(ptr %q)
+  %done = icmp eq i64 %i, %n
+  br i1 %done, label %exit, label %latch
+
+latch:
+  %i.next = add i64 %i, 1
+  %p.next = add i64 %p, add (i64 ptrtoint (ptr @h to i64), i64 8)
+  br label %loop
+
+exit:
+  ret i64 %r
+}
+"""
+    out, stats = canonicalize.apply_ptr_lift(text_const_scc)
+    assert not stats.get("fix3_scc_lifted"), stats
+    assert not stats.get("fix3_gep_lifted"), stats
+    assert not stats.get("fix3_phi_lifted"), stats
+    assert not stats.get("fix3_inttoptr_eliminated"), stats
+    assert "getelementptr" not in out and "phi ptr" not in out
+    assert ("%p.next = add i64 %p, add (i64 ptrtoint (ptr @h to i64), i64 8)"
+            in out)
+    assert "inttoptr i64 %p to ptr" in out
+    _llvm22_opt_verify(out)
+
+
+def test_ptr_lift_scc_select_recurrence() -> None:
+    text = """
+declare i64 @g(ptr)
+
+define i64 @f(ptr %0, ptr %1, i64 %n) {
+entry:
+  %w0 = ptrtoint ptr %0 to i64
+  %w1 = ptrtoint ptr %1 to i64
+  br label %loop
+
+loop:
+  %i = phi i64 [ 0, %entry ], [ %i.next, %latch ]
+  %p = phi i64 [ %w0, %entry ], [ %p.next, %latch ]
+  %q = inttoptr i64 %p to ptr
+  %r = call i64 @g(ptr %q)
+  %c = icmp eq i64 %r, 0
+  %done = icmp eq i64 %i, %n
+  br i1 %done, label %exit, label %latch
+
+latch:
+  %i.next = add i64 %i, 1
+  %sel = select i1 %c, i64 %p, i64 %w1
+  %p.next = add i64 %sel, %r
+  br label %loop
+
+exit:
+  ret i64 %r
+}
+"""
+    out, stats = canonicalize.apply_ptr_lift(text)
+    assert stats.get("fix3_scc_lifted") == 1, stats
+    assert stats.get("fix3_scc_nodes") == 3, stats
+    assert stats.get("fix3_phi_lifted") == 1, stats
+    assert stats.get("fix3_select_lifted") == 1, stats
+    assert stats.get("fix3_gep_lifted") == 1, stats
+    assert stats.get("fix3_inttoptr_eliminated") == 1, stats
+    assert re.search(
+        r"%v2bptr\d+_p = phi ptr \[ %0, %entry \], "
+        r"\[ %v2bptr\d+_p\.next, %latch \]", out), out
+    assert re.search(
+        r"%v2bptr\d+_sel = select i1 %c, ptr %v2bptr\d+_p, ptr %1",
+        out), out
+    assert re.search(
+        r"%v2bptr\d+_p\.next = getelementptr i8, ptr %v2bptr\d+_sel, "
+        r"i64 %r", out), out
+    assert "call i64 @g(ptr %v2bptr" in out, out
+    _assert_block_phis_contiguous(out)
+    _llvm22_opt_verify(out)
+    ok, opt_out, err = canonicalize.opt_pass(out, "instcombine,dce")
+    assert ok, err
+    assert "inttoptr" not in opt_out
+    _llvm22_opt_verify(opt_out)
+
+
+def test_ptr_lift_non_cyclic_phi_not_counted_as_scc() -> None:
+    # A plain diamond merge phi resolved by the fixpoint is not a cyclic
+    # SCC and must not inflate fix3_scc_lifted / fix3_scc_nodes.
+    text = """
+declare i64 @g(ptr)
+
+define i64 @f(ptr %0, ptr %1, i1 %c) {
+entry:
+  %w0 = ptrtoint ptr %0 to i64
+  %w1 = ptrtoint ptr %1 to i64
+  br i1 %c, label %left, label %right
+
+left:
+  br label %merge
+
+right:
+  br label %merge
+
+merge:
+  %p = phi i64 [ %w0, %left ], [ %w1, %right ]
+  %q = inttoptr i64 %p to ptr
+  %r = call i64 @g(ptr %q)
+  ret i64 %r
+}
+"""
+    out, stats = canonicalize.apply_ptr_lift(text)
+    assert stats.get("fix3_phi_lifted") == 1, stats
+    assert not stats.get("fix3_scc_lifted"), stats
+    assert not stats.get("fix3_scc_nodes"), stats
+    assert re.search(
+        r"%v2bptr\d+_p = phi ptr \[ %0, %left \], \[ %1, %right \]",
+        out), out
+    assert "call i64 @g(ptr %v2bptr" in out, out
+    _llvm22_opt_verify(out)
+    ok, opt_out, err = canonicalize.opt_pass(out, "instcombine,dce")
+    assert ok, err
+    assert "inttoptr" not in opt_out
+    _llvm22_opt_verify(opt_out)
+
+
+def test_ptr_lift_scc_dependent_topological() -> None:
+    # Two pointer SCCs where the second loop's phi seed is the first
+    # loop's phi result: the dependency must be lifted in topological
+    # order across SCC rounds.
+    text = """
+declare i64 @g(ptr)
+
+define i64 @f(ptr %0, i64 %n) {
+entry:
+  %w0 = ptrtoint ptr %0 to i64
+  br label %loop1
+
+loop1:
+  %i = phi i64 [ 0, %entry ], [ %i.next, %latch1 ]
+  %p = phi i64 [ %w0, %entry ], [ %p.next, %latch1 ]
+  %q = inttoptr i64 %p to ptr
+  %r = call i64 @g(ptr %q)
+  %done = icmp eq i64 %i, %n
+  br i1 %done, label %loop2, label %latch1
+
+latch1:
+  %i.next = add i64 %i, 1
+  %p.next = add i64 %p, %r
+  br label %loop1
+
+loop2:
+  %j = phi i64 [ 0, %loop1 ], [ %j.next, %latch2 ]
+  %p2 = phi i64 [ %p, %loop1 ], [ %p2.next, %latch2 ]
+  %q2 = inttoptr i64 %p2 to ptr
+  %r2 = call i64 @g(ptr %q2)
+  %done2 = icmp eq i64 %j, %n
+  br i1 %done2, label %exit, label %latch2
+
+latch2:
+  %j.next = add i64 %j, 1
+  %p2.next = add i64 %p2, %r2
+  br label %loop2
+
+exit:
+  ret i64 %r2
+}
+"""
+    out, stats = canonicalize.apply_ptr_lift(text)
+    assert stats.get("fix3_scc_lifted") == 2, stats
+    assert stats.get("fix3_scc_nodes") == 4, stats
+    assert stats.get("fix3_phi_lifted") == 2, stats
+    assert stats.get("fix3_gep_lifted") == 2, stats
+    assert stats.get("fix3_inttoptr_eliminated") == 2, stats
+    assert re.search(
+        r"%v2bptr\d+_p = phi ptr \[ %0, %entry \], "
+        r"\[ %v2bptr\d+_p\.next, %latch1 \]", out), out
+    assert re.search(
+        r"%v2bptr\d+_p2 = phi ptr \[ %v2bptr\d+_p, %loop1 \], "
+        r"\[ %v2bptr\d+_p2\.next, %latch2 \]", out), out
+    assert len(re.findall(r"call i64 @g\(ptr %v2bptr\d+", out)) == 2, out
+    _assert_block_phis_contiguous(out)
+    _llvm22_opt_verify(out)
+    ok, opt_out, err = canonicalize.opt_pass(out, "instcombine,dce")
+    assert ok, err
+    assert "inttoptr" not in opt_out
+    _llvm22_opt_verify(opt_out)
+
+
+def test_ptr_lift_scc_phi_insert_between_phis_contiguous() -> None:
+    # A lifted `phi ptr` inserted among multiple original `phi i64`
+    # instructions must keep all phis contiguous at the block start.
+    text = """
+declare i64 @g(ptr)
+
+define i64 @f(ptr %0, i64 %n) {
+entry:
+  %w = ptrtoint ptr %0 to i64
+  br label %loop
+
+loop:
+  %i = phi i64 [ 0, %entry ], [ %i.next, %latch ]
+  %p = phi i64 [ %w, %entry ], [ %p.next, %latch ]
+  %k = phi i64 [ 7, %entry ], [ %k.next, %latch ]
+  %q = inttoptr i64 %p to ptr
+  %r = call i64 @g(ptr %q)
+  %done = icmp eq i64 %i, %n
+  br i1 %done, label %exit, label %latch
+
+latch:
+  %i.next = add i64 %i, 1
+  %k.next = add i64 %k, 1
+  %p.next = add i64 %p, %r
+  br label %loop
+
+exit:
+  ret i64 %r
+}
+"""
+    out, stats = canonicalize.apply_ptr_lift(text)
+    assert stats.get("fix3_scc_lifted") == 1, stats
+    assert stats.get("fix3_scc_nodes") == 2, stats
+    assert re.search(
+        r"%i = phi i64[^\n]*\n"
+        r"\s*%v2bptr\d+_p = phi ptr[^\n]*\n"
+        r"\s*%p = phi i64[^\n]*\n"
+        r"\s*%k = phi i64", out), out
+    _assert_block_phis_contiguous(out)
+    _llvm22_opt_verify(out)
+    ok, opt_out, err = canonicalize.opt_pass(out, "instcombine,dce")
+    assert ok, err
+    assert "inttoptr" not in opt_out
+    _assert_block_phis_contiguous(opt_out)
+    _llvm22_opt_verify(opt_out)
+
+
+def test_llvm22_opt_verify_missing_opt_fails_explicitly() -> None:
+    orig = canonicalize.LLVM_BIN_DIR
+    try:
+        canonicalize.LLVM_BIN_DIR = "/nonexistent/llvm22-bin"
+        try:
+            _llvm22_opt_verify("define void @f() {\n  ret void\n}\n")
+        except (AssertionError, RuntimeError):
+            pass
+        else:
+            raise AssertionError("missing LLVM 22 opt must fail explicitly")
+    finally:
+        canonicalize.LLVM_BIN_DIR = orig
+
+
 # --- synthetic .rodata ---------------------------------------------------
 
 def _jump_table_ctx():
@@ -1326,6 +2077,15 @@ if __name__ == "__main__":
     test_indirect_alignment_only_at_level_a()
     test_indirect_build_routing()
     test_ptr_lift_store_provenance()
+    test_ptr_lift_scc_loop_phi_add()
+    test_ptr_lift_scc_loop_phi_sub()
+    test_ptr_lift_scc_negative_cases()
+    test_ptr_lift_ptr_taint_negative_cases()
+    test_ptr_lift_scc_select_recurrence()
+    test_ptr_lift_non_cyclic_phi_not_counted_as_scc()
+    test_ptr_lift_scc_dependent_topological()
+    test_ptr_lift_scc_phi_insert_between_phis_contiguous()
+    test_llvm22_opt_verify_missing_opt_fails_explicitly()
     test_rodata_jump_table_indexed_sizing()
     test_rodata_string_stays_short_but_indexed_spans()
     test_symbolize_rodata_folds_indexed_jump_table_load()

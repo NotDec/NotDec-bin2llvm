@@ -5691,101 +5691,417 @@ def apply_ptr_lift(li_text):
     icmp_rewrites = {}  # line idx -> new rhs
     subst = {}  # inttoptr result -> ptr token
 
-    for _round in range(24):
-        changed = False
-        for idx in sorted(defs):
-            indent, result, rhs = defs[idx]
-            # ptrtoint seed
-            m = PTRTOINT_RE.match(rhs)
-            if m and result not in ptr_of:
-                inner = m.group(1).strip()
-                tok = inner if (inner.startswith("%") or inner.startswith("@")
-                                or inner == "null") else None
-                if tok:
-                    ptr_of[result] = tok
-                    stats["fix3_ptrtoint_seeds"] += 1
-                    changed = True
+    def _tok_is_ptr_tainted(tok, tainted):
+        """True when an i64 token may carry pointer bits (ptrtoint-derived)."""
+        t = (tok or "").strip()
+        if t in ("0", "null", "zeroinitializer", "true", "false"):
+            return False
+        if t in tainted:
+            return True
+        if re.search(r'\bptrtoint\b', t):
+            return True
+        return False
+
+    def _compute_ptr_taint():
+        """Fixed point: SSA tokens whose i64 value may be pointer-derived.
+
+        Used as a soundness guard: an unresolved pointer-tainted operand
+        (e.g. a loop phi seeded by a ptrtoint) must never be treated as a
+        proven integer offset, or ``add i64 %p, %w2`` (two pointers added
+        as integers) would be mis-lifted to a GEP.
+
+        Taint propagates conservatively through every non-icmp/fcmp
+        instruction: bitwise/arithmetic/shift/cast/freeze/select/phi/add/sub
+        and integer-returning calls all inherit taint from any tainted i64
+        operand.  Pointer-typed results (e.g. ``inttoptr``) are not i64
+        values and are skipped, so passing a recovered pointer to a call
+        does not taint the call's integer return value.
+        """
+        # SSA values whose result is ptr-typed (never i64 bit carriers).
+        ptr_typed = set()
+        if header:
+            for ptype, pname in header["params"]:
+                if ptype == "ptr" and pname:
+                    ptr_typed.add(pname)
+        for _i, res, rhs in defs.values():
+            if (res in ptr_typed
+                    or INTOPT_RE.match(rhs)
+                    or rhs.startswith(("alloca", "getelementptr",
+                                       "addrspacecast"))
+                    or re.match(r'^load\s+(?:(?:volatile|atomic)\s+)*ptr\b', rhs)
+                    or re.match(r'^select\s+(?:\S+\s+)*i1\s+\S+,\s*ptr\b', rhs)
+                    or re.match(r'^phi\s+ptr\b', rhs)):
+                ptr_typed.add(res)
                 continue
-            # inttoptr elimination candidate
-            m = INTOPT_RE.match(rhs)
-            if m:
-                tok = _operand_ptr(m.group(1), ptr_of)
-                if tok and result not in subst:
-                    subst[result] = tok
-                    stats["fix3_inttoptr_eliminated"] += 1
+            if "call " in rhs or rhs.startswith(("tail call", "call")):
+                cm = CALLEE_RE.search(rhs)
+                if cm:
+                    toks = cp.split_ws_top(rhs[:cm.start()])
+                    type_toks = [t for t in toks
+                                 if t not in ("tail", "musttail", "notail",
+                                              "call")
+                                 and not t.startswith("%")]
+                    if type_toks and type_toks[-1] == "ptr":
+                        ptr_typed.add(res)
+        # Seed with pointer-derived i64 values already recovered (e.g. a
+        # lifted ``load i64`` that is really a pointer load).
+        tainted = {k for k in ptr_of if k not in ptr_typed}
+        changed = True
+        while changed:
+            changed = False
+            for _i, res, rhs in defs.values():
+                if res in tainted or res in ptr_typed:
+                    continue
+                if re.match(r'^ptrtoint\s+.*?\bto\s+i\d+\b', rhs):
+                    tainted.add(res)
                     changed = True
-                continue
-            # select i64 of known pointers
-            sel = _parse_select_i64(rhs)
-            if sel and result not in ptr_of:
-                cond, a, b = sel
-                pa, pb = _operand_ptr(a, ptr_of), _operand_ptr(b, ptr_of)
-                if pa and pb:
-                    fresh = fresh_name(result)
-                    inserts_before[idx].append(
-                        f"{indent}{fresh} = select i1 {cond}, ptr {pa}, ptr {pb}")
-                    ptr_of[result] = fresh
-                    stats["fix3_select_lifted"] += 1
+                    continue
+                if re.match(r'^(?:icmp|fcmp)\b', rhs):
+                    continue
+                toks = [mm.group(0) for mm in re.finditer(SSA_RE, rhs)]
+                if (any(t in tainted for t in toks)
+                        or re.search(r'\bptrtoint\s*\(', rhs)):
+                    tainted.add(res)
                     changed = True
-                continue
-            # phi i64 of known pointers
-            ph = _parse_phi_i64(rhs)
-            if ph and result not in ptr_of:
-                toks = [_operand_ptr(v, ptr_of) for (v, _l) in ph]
-                if all(toks):
-                    fresh = fresh_name(result)
-                    incoming = ", ".join(f"[ {t}, {l} ]" for t, (_v, l) in zip(toks, ph))
-                    inserts_before[idx].append(f"{indent}{fresh} = phi ptr {incoming}")
-                    ptr_of[result] = fresh
-                    stats["fix3_phi_lifted"] += 1
-                    changed = True
-                continue
-            # add/sub pointer arithmetic
-            ad = _parse_addsub_i64(rhs)
-            if ad and result not in ptr_of:
-                op, a, b = ad
-                pa, pb = _operand_ptr(a, ptr_of), _operand_ptr(b, ptr_of)
-                if bool(pa) != bool(pb):
-                    base = pa or pb
-                    off = b if pa else a
-                    if op == "sub" and pb:
-                        pass  # int - ptr is not a pointer; skip
-                    else:
-                        fresh = fresh_name(result)
-                        new_lines = []
-                        if op == "add":
-                            index_tok = off.strip()
-                        else:
-                            cval = parse_int_literal(off.strip())
-                            if cval is not None:
-                                index_tok = str(-cval)
-                            else:
-                                neg = fresh_name(result)
-                                # binary-op second operands are untyped
-                                # in textual IR (`sub i64 0, %x`).
-                                new_lines.append(
-                                    f"{indent}{neg} = sub i64 0, {off.strip()}")
-                                index_tok = neg
-                        new_lines.append(
-                            f"{indent}{fresh} = getelementptr i8, ptr {base}, i64 {index_tok}")
-                        inserts_before[idx].extend(new_lines)
-                        ptr_of[result] = fresh
-                        stats["fix3_gep_lifted"] += 1
+        return tainted
+
+    ptr_tainted = _compute_ptr_taint()
+
+    def _addsub_ptr(tok, mapping):
+        """Pointer token for an add/sub operand, or None.
+
+        Literal 0/null and ptrtoint-of-null are integer offsets, not
+        pointer bases: treating them as ``null`` would misread
+        ``sub i64 0, %x`` as pointer arithmetic.
+        """
+        t = (tok or "").strip()
+        if t in ("0", "null", "zeroinitializer"):
+            return None
+        p = _operand_ptr(t, mapping)
+        if p is None or p == "null":
+            return None
+        return p
+
+    def _run_fixpoint():
+        for _round in range(24):
+            changed = False
+            for idx in sorted(defs):
+                indent, result, rhs = defs[idx]
+                # ptrtoint seed
+                m = PTRTOINT_RE.match(rhs)
+                if m and result not in ptr_of:
+                    inner = m.group(1).strip()
+                    tok = inner if (inner.startswith("%") or inner.startswith("@")
+                                    or inner == "null") else None
+                    if tok:
+                        ptr_of[result] = tok
+                        stats["fix3_ptrtoint_seeds"] += 1
                         changed = True
+                    continue
+                # inttoptr elimination candidate
+                m = INTOPT_RE.match(rhs)
+                if m:
+                    tok = _operand_ptr(m.group(1), ptr_of)
+                    if tok and result not in subst:
+                        subst[result] = tok
+                        stats["fix3_inttoptr_eliminated"] += 1
+                        changed = True
+                    continue
+                # select i64 of known pointers
+                sel = _parse_select_i64(rhs)
+                if sel and result not in ptr_of:
+                    cond, a, b = sel
+                    pa, pb = _operand_ptr(a, ptr_of), _operand_ptr(b, ptr_of)
+                    if pa and pb:
+                        fresh = fresh_name(result)
+                        inserts_before[idx].append(
+                            f"{indent}{fresh} = select i1 {cond}, ptr {pa}, ptr {pb}")
+                        ptr_of[result] = fresh
+                        stats["fix3_select_lifted"] += 1
+                        changed = True
+                    continue
+                # phi i64 of known pointers
+                ph = _parse_phi_i64(rhs)
+                if ph and result not in ptr_of:
+                    toks = [_operand_ptr(v, ptr_of) for (v, _l) in ph]
+                    if all(toks):
+                        fresh = fresh_name(result)
+                        incoming = ", ".join(f"[ {t}, {l} ]" for t, (_v, l) in zip(toks, ph))
+                        inserts_before[idx].append(f"{indent}{fresh} = phi ptr {incoming}")
+                        ptr_of[result] = fresh
+                        stats["fix3_phi_lifted"] += 1
+                        changed = True
+                    continue
+                # add/sub pointer arithmetic
+                ad = _parse_addsub_i64(rhs)
+                if ad and result not in ptr_of:
+                    op, a, b = ad
+                    pa, pb = _addsub_ptr(a, ptr_of), _addsub_ptr(b, ptr_of)
+                    if bool(pa) != bool(pb):
+                        base = pa or pb
+                        off = b if pa else a
+                        # An unresolved pointer-derived operand is not a
+                        # proven integer offset (e.g. ptr + ptr).
+                        if _tok_is_ptr_tainted(off, ptr_tainted):
+                            continue
+                        if op == "sub" and pb:
+                            pass  # int - ptr is not a pointer; skip
+                        else:
+                            fresh = fresh_name(result)
+                            new_lines = []
+                            if op == "add":
+                                index_tok = off.strip()
+                            else:
+                                cval = parse_int_literal(off.strip())
+                                if cval is not None and -(1 << 63) <= -cval <= (1 << 63) - 1:
+                                    index_tok = str(-cval)
+                                else:
+                                    neg = fresh_name(result)
+                                    # binary-op second operands are untyped
+                                    # in textual IR (`sub i64 0, %x`).
+                                    new_lines.append(
+                                        f"{indent}{neg} = sub i64 0, {off.strip()}")
+                                    index_tok = neg
+                            new_lines.append(
+                                f"{indent}{fresh} = getelementptr i8, ptr {base}, i64 {index_tok}")
+                            inserts_before[idx].extend(new_lines)
+                            ptr_of[result] = fresh
+                            stats["fix3_gep_lifted"] += 1
+                            changed = True
+                    continue
+                # icmp eq/ne on known pointers
+                ic = _parse_icmp_i64(rhs)
+                if ic and idx not in icmp_rewrites:
+                    pred, a, b = ic
+                    pa, pb = _operand_ptr(a, ptr_of), _operand_ptr(b, ptr_of)
+                    if pa and pb:
+                        # icmp's second operand is untyped in textual IR:
+                        # `icmp eq ptr %p, null`, not `..., ptr null`.
+                        icmp_rewrites[idx] = f"icmp {pred} ptr {pa}, {pb}"
+                        stats["fix3_icmp_lifted"] += 1
+                        changed = True
+            if not changed:
+                break
+
+    _run_fixpoint()
+
+    # --- loop-carried pointer SCC lifting ------------------------------
+    # The fixpoint above needs every phi incoming edge and every add/sub
+    # base to already be resolved, so a loop-carried pointer recurrence
+    # such as
+    #   %p = phi i64 [ %w, %entry ], [ %p.next, %latch ]
+    #   %p.next = add i64 %p, %n
+    # deadlocks (phi waits for add, add waits for phi).  Lift one whole
+    # strongly-connected component at once only when every node is
+    # provably a pointer recurrence seeded by an already-known pointer.
+    def _lift_pointer_sccs():
+        cand = {}
+        for idx in sorted(defs):
+            _ind, result, rhs = defs[idx]
+            if result in ptr_of or result in subst:
                 continue
-            # icmp eq/ne on known pointers
-            ic = _parse_icmp_i64(rhs)
-            if ic and idx not in icmp_rewrites:
-                pred, a, b = ic
-                pa, pb = _operand_ptr(a, ptr_of), _operand_ptr(b, ptr_of)
-                if pa and pb:
-                    # icmp's second operand is untyped in textual IR:
-                    # `icmp eq ptr %p, null`, not `..., ptr null`.
-                    icmp_rewrites[idx] = f"icmp {pred} ptr {pa}, {pb}"
-                    stats["fix3_icmp_lifted"] += 1
-                    changed = True
-        if not changed:
+            ph = _parse_phi_i64(rhs)
+            if ph:
+                cand[result] = (idx, "phi", ph)
+                continue
+            sel = _parse_select_i64(rhs)
+            if sel:
+                cand[result] = (idx, "select", sel)
+                continue
+            ad = _parse_addsub_i64(rhs)
+            if ad:
+                cand[result] = (idx, "addsub", ad)
+        if not cand:
+            return 0
+
+        def _operands_of(kind, parsed):
+            if kind == "phi":
+                return [v.strip() for (v, _l) in parsed]
+            if kind == "select":
+                return [parsed[1].strip(), parsed[2].strip()]
+            return [parsed[1].strip(), parsed[2].strip()]
+
+        adj = collections.defaultdict(set)
+        radj = collections.defaultdict(set)
+        for u, (_idx, kind, parsed) in cand.items():
+            for tok in _operands_of(kind, parsed):
+                if tok in cand:
+                    adj[u].add(tok)
+                    radj[tok].add(u)
+
+        # Iterative Kosaraju SCC decomposition over the candidate graph.
+        visited = set()
+        order = []
+        for v in sorted(cand):
+            if v in visited:
+                continue
+            visited.add(v)
+            stack = [(v, iter(sorted(adj.get(v, ()))))]
+            while stack:
+                node, it = stack[-1]
+                try:
+                    w = next(it)
+                except StopIteration:
+                    order.append(node)
+                    stack.pop()
+                    continue
+                if w not in visited:
+                    visited.add(w)
+                    stack.append((w, iter(sorted(adj.get(w, ())))))
+        visited2 = set()
+        comps = []
+        for v in reversed(order):
+            if v in visited2:
+                continue
+            comp = []
+            st = [v]
+            visited2.add(v)
+            while st:
+                x = st.pop()
+                comp.append(x)
+                for w in radj.get(x, ()):
+                    if w not in visited2:
+                        visited2.add(w)
+                        st.append(w)
+            comps.append(comp)
+
+        lifted_sccs = 0
+        for comp in comps:
+            # Only genuinely cyclic SCCs (multi-node cycle or self-loop)
+            # qualify; a singleton without a self-edge would have been
+            # handled by the plain fixpoint.
+            if len(comp) == 1 and comp[0] not in adj.get(comp[0], ()):
+                continue
+            if not any(cand[x][1] == "phi" for x in comp):
+                continue
+            in_comp = set(comp)
+            plans = {}
+            seed = False
+            valid = True
+            for x in comp:
+                idx, kind, parsed = cand[x]
+                if kind == "phi":
+                    inc = []
+                    for v, label in parsed:
+                        vt = v.strip()
+                        if vt in in_comp:
+                            inc.append((vt, label))
+                            continue
+                        p = _operand_ptr(vt, ptr_of)
+                        if p is None:
+                            valid = False
+                            break
+                        if p != "null":
+                            seed = True
+                        inc.append((vt, label))
+                    if not valid:
+                        break
+                    plans[x] = ("phi", inc)
+                elif kind == "select":
+                    cond, a, b = parsed
+                    at, bt = a.strip(), b.strip()
+                    for vt in (at, bt):
+                        if vt in in_comp:
+                            continue
+                        p = _operand_ptr(vt, ptr_of)
+                        if p is None:
+                            valid = False
+                            break
+                        if p != "null":
+                            seed = True
+                    if not valid:
+                        break
+                    plans[x] = ("select", cond.strip(), at, bt)
+                else:  # addsub
+                    op, a, b = parsed
+                    at, bt = a.strip(), b.strip()
+                    pa = (at in in_comp) or (_addsub_ptr(at, ptr_of) is not None)
+                    pb = (bt in in_comp) or (_addsub_ptr(bt, ptr_of) is not None)
+                    if op == "sub":
+                        if not (pa and not pb):
+                            valid = False
+                            break
+                        base_tok, off_tok = at, bt
+                    else:
+                        if pa == pb:
+                            valid = False
+                            break
+                        base_tok, off_tok = (at, bt) if pa else (bt, at)
+                    # An unresolved candidate outside this SCC could itself
+                    # carry a pointer, so it is not a proven integer offset.
+                    if off_tok in cand and off_tok not in in_comp:
+                        valid = False
+                        break
+                    if _tok_is_ptr_tainted(off_tok, ptr_tainted):
+                        valid = False
+                        break
+                    for vt in (at, bt):
+                        if vt in in_comp:
+                            continue
+                        p = _operand_ptr(vt, ptr_of)
+                        if p is not None and p != "null":
+                            seed = True
+                    plans[x] = ("gep", op, base_tok, off_tok)
+            if not valid or not seed:
+                continue
+
+            ordered = sorted(comp, key=lambda r: cand[r][0])
+            fresh = {r: fresh_name(r) for r in ordered}
+
+            def _ptr_tok(tok):
+                t = tok.strip()
+                if t in fresh:
+                    return fresh[t]
+                p = _operand_ptr(t, ptr_of)
+                return p if p is not None else t
+
+            for x in ordered:
+                idx, kind, _parsed = cand[x]
+                indent, _res, _rhs = defs[idx]
+                plan = plans[x]
+                if kind == "phi":
+                    incoming = ", ".join(
+                        f"[ {_ptr_tok(vt)}, {label} ]" for vt, label in plan[1])
+                    inserts_before[idx].append(
+                        f"{indent}{fresh[x]} = phi ptr {incoming}")
+                    stats["fix3_phi_lifted"] += 1
+                elif kind == "select":
+                    _tag, cond, at, bt = plan
+                    inserts_before[idx].append(
+                        f"{indent}{fresh[x]} = select i1 {cond}, "
+                        f"ptr {_ptr_tok(at)}, ptr {_ptr_tok(bt)}")
+                    stats["fix3_select_lifted"] += 1
+                else:
+                    _tag, op, base_tok, off_tok = plan
+                    base_ptr = _ptr_tok(base_tok)
+                    new_lines = []
+                    if op == "add":
+                        index_tok = off_tok
+                    else:
+                        cval = parse_int_literal(off_tok)
+                        if cval is not None and -(1 << 63) <= -cval <= (1 << 63) - 1:
+                            index_tok = str(-cval)
+                        else:
+                            neg = fresh_name(x)
+                            new_lines.append(
+                                f"{indent}{neg} = sub i64 0, {off_tok}")
+                            index_tok = neg
+                    new_lines.append(
+                        f"{indent}{fresh[x]} = getelementptr i8, "
+                        f"ptr {base_ptr}, i64 {index_tok}")
+                    inserts_before[idx].extend(new_lines)
+                    stats["fix3_gep_lifted"] += 1
+            for r in ordered:
+                ptr_of[r] = fresh[r]
+            stats["fix3_scc_lifted"] += 1
+            stats["fix3_scc_nodes"] += len(ordered)
+            lifted_sccs += 1
+        return lifted_sccs
+
+    for _scc_round in range(max(1, len(defs))):
+        if not _lift_pointer_sccs():
             break
+        _run_fixpoint()
 
     if not inserts_before and not icmp_rewrites and not subst and not _store_rewrites:
         return li_text, dict(stats)
