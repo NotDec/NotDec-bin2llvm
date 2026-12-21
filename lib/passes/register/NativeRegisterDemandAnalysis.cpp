@@ -3384,8 +3384,8 @@ private:
               }
               // 与 Phase 3 appendVarArgTails 对齐：非本地定义值只有调用者
               // 自己就是 vararg 或该寄存器是调用者固定形参时才转下去。此时
-              // caller 的 EntryDemanded 还没算出来，先延迟；等 bit 0 真正
-              // 进入形参掩码时再由 addEntryDemanded 唤醒。
+              // caller 的 EntryDemanded 还没算出来，先延迟；等该寄存器满足
+              // 固定形参覆盖条件时再由 addEntryDemanded 唤醒。
               if (!isNativeLocalDefinitionValue(boundary->Value,
                                                boundary->Global) &&
                   !isNativeVarArgFunction(function)) {
@@ -3402,9 +3402,17 @@ private:
                     demanded = regIt->second;
                   }
                 }
-                bool covered = Options.Sound
-                                   ? !demanded.isZero()
-                                   : !(demanded & 1).isZero();
+                bool covered = false;
+                if (Options.Sound) {
+                  covered = !demanded.isZero();
+                } else {
+                  covered =
+                      !(demanded & 1).isZero() ||
+                      (!demanded.isZero() &&
+                       entrySlotAllowsSparseHighBitParam(
+                           &function, boundary->Global,
+                           factFor(&function, boundary->Global)));
+                }
                 if (!covered) {
                   DeferredInternalVarArgCallIns[&function][boundary->Global]
                       .push_back(boundary->Value);
@@ -5975,6 +5983,68 @@ private:
     return result;
   }
 
+  // ABI 入口是否从 bit 0 开始读取。Phase 1 原始结构效应
+  // RawMayUseEntryMask 是未被值层裁剪的入口读集合：真正的入口参数槽
+  // （如 RSI/R10 上执行 `and %esi, 0x80000`）入口读从 bit 0 起算，原始
+  // 掩码必含 bit 0；而先写低位再读高位的真中段访问（如 RDI 上先写 AL
+  // 再读 EAX，或仅 offset > 0 的入口）原始掩码不含 bit 0。该判据与
+  // RegisterSignatureSlots 的 rawStartsAtZero 判据一致，保证边界两侧对
+  // “是否建形参”的判断不会分叉。
+  bool entryReadStartsAtBitZero(
+      llvm::GlobalVariable *global,
+      const SummaryRegisterFact *fact) const {
+    if (global == nullptr || fact == nullptr) {
+      return false;
+    }
+    auto widthIt = Widths.find(global);
+    if (widthIt == Widths.end()) {
+      return false;
+    }
+    unsigned width = widthIt->second;
+    const llvm::APInt &raw =
+        fact->RawMayUseEntryMask.getBitWidth() != 0
+            ? fact->RawMayUseEntryMask
+            : fact->MayUseEntryMask;
+    llvm::APInt rawMask = normalize(raw, width);
+    return !rawMask.isZero() && rawMask[0];
+  }
+
+  // 该寄存器能否作为 function 的入口参数槽承载稀疏高位需求。判据与
+  // RegisterSignatureSlots.cpp 的 shapeForInternalFunction 建形参条件一致：
+  //   - ST0/ST1 是 x87 窗口内的调用点垃圾值，不能因
+  //     InternalReturnRegisters 中有 ST0 而成为入口形参；
+  //   - 遵守 ABI（External）的函数只接受 cspec 标注的 Abi.Inputs；
+  //   - 接口可改（Internal）的函数接受 InternalParamRegisters、
+  //     InternalReturnRegisters 或 isValueCarryingRegisterName（浮点槽也在
+  //     InternalParamRegisters/InternalReturnRegisters 中）；
+  //   - 原始结构效应入口读必须从 bit 0 开始，保证 R12[8:32) 与先写 AL
+  //     再读 EAX 等真正的中段访问仍被拒绝。
+  bool entrySlotAllowsSparseHighBitParam(
+      llvm::Function *function, llvm::GlobalVariable *global,
+      const SummaryRegisterFact *fact) const {
+    if (function == nullptr || global == nullptr) {
+      return false;
+    }
+    std::string name = unitNameForGlobal(global);
+    if (name.empty() || name == "ST0" || name == "ST1") {
+      return false;
+    }
+    AbiConvention own = abiConventionFor(
+        *function, /*abiForAllFunctions=*/false,
+        &Options.ForcedExternalAbiFunctions,
+        &Options.ForcedInternalAbiFunctions);
+    if (own == AbiConvention::External) {
+      if (Abi.Inputs.count(name) == 0) {
+        return false;
+      }
+    } else if (Abi.InternalParamRegisters.count(name) == 0 &&
+               Abi.InternalReturnRegisters.count(name) == 0 &&
+               !isValueCarryingRegisterName(name)) {
+      return false;
+    }
+    return entryReadStartsAtBitZero(global, fact);
+  }
+
   void addEntryDemanded(llvm::Function *function, llvm::GlobalVariable *global,
                         const llvm::APInt &bits,
                         bool closedReturnEntry = false,
@@ -6044,12 +6114,24 @@ private:
     // 的使用位，不是调用者需要在 call_in 上承载的入口形参；把它反向传播
     // 到 caller 会经循环 PHI 拉活 caller 的返回槽，形成正反馈环。
     // EntryObserved 已在上面如实记录，这里只门控向 CallIns 的反向传播。
+    // 例外：该寄存器能作为 function 的入口参数槽（按 Phase 3 的
+    // convention 规则，见 entrySlotAllowsSparseHighBitParam）且原始入口读
+    // 从 bit 0 开始时（如 RSI/R10 上 `and %esi, 0x80000` 只观察 bit 19），
+    // 稀疏高位只是真实形参的位级投影，允许其正常传播到 caller call_in；
+    // RegisterSignatureSlots 会经 naturalAbiEnvelope 把它收口成从 bit 0 起
+    // 的自然宽度形参槽（如 i32）。ST0/ST1、不可作为入口参数槽的寄存器
+    // （如遵守 ABI 函数的非输入寄存器）与真正的 offset > 0 中段入口读仍
+    // 保持原有门控不变。
     if (!Options.Sound && !hasLowBit) {
-      return;
+      if (!entrySlotAllowsSparseHighBitParam(function, global, fact)) {
+        return;
+      }
     }
     // 内部 vararg 尾巴里不是本地定义值的透传槽，初始化时因为 caller 还没有
-    // 该寄存器的固定入口形参而被延迟观察。现在 bit 0 已进入形参掩码（Phase 3
-    // 会真的把这个槽作为固定形参消费），这些 call_in 必须重新进入观察集合。
+    // 该寄存器的固定入口形参而被延迟观察。现在该寄存器已满足固定形参覆盖
+    // 条件（bit 0 已进入形参掩码，或稀疏高位经同一
+    // entrySlotAllowsSparseHighBitParam 判定会由 Phase 3 建形参），这些
+    // call_in 必须重新进入观察集合。
     auto deferredFnIt = DeferredInternalVarArgCallIns.find(function);
     if (deferredFnIt != DeferredInternalVarArgCallIns.end()) {
       auto deferredIt = deferredFnIt->second.find(global);
@@ -6798,7 +6880,8 @@ private:
            std::vector<NativeRegisterCallInputSlot>>
       IndirectCallInputs;
   // 内部 vararg 尾巴里暂时不能确认是否为固定形参的 call_in：等该函数该寄存器
-  // 的 EntryDemanded 真正包含 bit 0（非 sound 模式的形参起点）再唤醒。
+  // 的 EntryDemanded 满足固定形参覆盖条件（bit 0，或经
+  // entrySlotAllowsSparseHighBitParam 允许的稀疏高位）再唤醒。
   std::map<llvm::Function *,
            std::map<llvm::GlobalVariable *, std::vector<llvm::Value *>>>
       DeferredInternalVarArgCallIns;

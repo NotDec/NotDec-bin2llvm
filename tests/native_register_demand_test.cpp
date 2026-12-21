@@ -2343,6 +2343,335 @@ bool testMidGapEntryDemandDoesNotPropagateToCaller() {
                         "module failed verifier after mid-gap reverse demand");
 }
 
+// 正例：callee 只观察标量整数 ABI 输入 RSI 的 bit 19（and %esi, 0x80000）。
+// 稀疏高位 EntryDemanded 必须传播到 caller call_in，并在两侧都按自然 ABI
+// 宽度闭合成 i32 RSI 形参槽（而不是被 !hasLowBit 门控丢弃）。
+bool testSparseHighBitAbiInputDemandPropagatesToCaller() {
+  llvm::LLVMContext context;
+  llvm::Module module("demand-sparse-highbit-abi-input", context);
+  attachTestAbiWithInputs(module, {"RSI"});
+  llvm::Type *i32 = llvm::Type::getInt32Ty(context);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::GlobalVariable *rsi = createRegisterGlobal(module, "RSI");
+  (void)createRegisterGlobal(module, "RSP");
+  auto *sink = new llvm::GlobalVariable(
+      module, i32, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "sparse_highbit_abi_sink");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+
+  llvm::Function *callee = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "highbit_abi_callee",
+      module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", callee));
+    llvm::Value *entry = loadRegister(builder, rsi, "RSI", "entry.rsi");
+    llvm::Value *entry32 = builder.CreateTrunc(entry, i32, "entry.esi");
+    llvm::Value *masked = builder.CreateAnd(
+        entry32, llvm::ConstantInt::get(i32, 524288), "esi.bit19");
+    builder.CreateStore(masked, sink);
+    builder.CreateRetVoid();
+  }
+
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "highbit_abi_caller",
+      module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", caller));
+    (void)loadRegister(builder, rsi, "RSI", "caller.rsi");
+    builder.CreateCall(callee);
+    builder.CreateRetVoid();
+  }
+
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+
+  const auto *calleeFacts = functionFacts(summary, "highbit_abi_callee");
+  const auto *callerFacts = functionFacts(summary, "highbit_abi_caller");
+  bool ok = expect(calleeFacts != nullptr && callerFacts != nullptr,
+                   "sparse high-bit ABI demand facts missing");
+  if (calleeFacts != nullptr) {
+    const auto *rsiFacts = registerFacts(*calleeFacts, "RSI");
+    ok &= expect(rsiFacts != nullptr &&
+                     maskEquals(rsiFacts->EntryDemanded, 64, 0x80000ULL),
+                 "callee sparse high-bit RSI demand was not recorded");
+  }
+  if (callerFacts != nullptr) {
+    const auto *rsiFacts = registerFacts(*callerFacts, "RSI");
+    ok &= expect(rsiFacts != nullptr &&
+                     maskEquals(rsiFacts->EntryDemanded, 64, 0x80000ULL),
+                 "sparse high-bit RSI demand did not propagate to the caller");
+    const auto *observed = registerFacts(*callerFacts, "RSI");
+    ok &= expect(observed != nullptr &&
+                     maskEquals(observed->EntryObserved, 64, 0x80000ULL),
+                 "caller did not observe the propagated call_in RSI channel");
+  }
+  const auto *calleeShape = functionShape(summary, "highbit_abi_callee");
+  const auto *callerShape = functionShape(summary, "highbit_abi_caller");
+  ok &= expect(calleeShape != nullptr && calleeShape->Params == 1 &&
+                   calleeShape->ParamWidths.count("RSI") != 0 &&
+                   calleeShape->ParamWidths.at("RSI") == 32,
+               "callee sparse high-bit RSI did not form a natural i32 param");
+  ok &= expect(callerShape != nullptr &&
+                   callerShape->ParamWidths.count("RSI") != 0 &&
+                   callerShape->ParamWidths.at("RSI") == 32,
+               "caller propagated RSI demand did not form a natural i32 param");
+  llvm::GlobalVariable *rsiGlobal = module.getGlobalVariable("RSI");
+  llvm::Function *callerFn = module.getFunction("highbit_abi_caller");
+  ok &= expect(callerFn != nullptr && rsiGlobal != nullptr,
+               "sparse high-bit caller/RSI global missing");
+  if (callerFn != nullptr && rsiGlobal != nullptr) {
+    llvm::APInt covered = callInCoverage(*callerFn, rsiGlobal);
+    ok &= expect(!(covered & llvm::APInt(64, 0x80000ULL)).isZero(),
+                 "caller call_in channel did not cover RSI bit 19");
+  }
+  return ok &&
+         verifyOk(module, "module failed verifier after sparse high-bit ABI "
+                          "demand test");
+}
+
+// 正例（内部非 ABI 输入寄存器）：内部 callee 的 R10 原始入口读从 bit 0
+// 开始（RawMayUseEntryMask[0]=true），但只观察稀疏高位 bit 19
+// （and %r10d, 0x80000）。R10 不在 Abi.Inputs 中，但接口可改的内部函数
+// 可经 isValueCarryingRegisterName 把它接成入口形参；Phase 2 必须允许该
+// 稀疏高位需求传播到 caller call_in，且 Phase 3 必须在两侧都建出自然宽度
+// i32 R10.arg，保证传播判据与建形参判据一致。
+bool testSparseHighBitInternalNonAbiInputDemandAndParamAlign() {
+  llvm::LLVMContext context;
+  llvm::Module module("demand-sparse-highbit-r10-internal", context);
+  attachTestAbiWithInputs(module, {"RDI"});
+  llvm::Type *i32 = llvm::Type::getInt32Ty(context);
+  llvm::GlobalVariable *r10 = createRegisterGlobal(module, "R10");
+  (void)createRegisterGlobal(module, "RSP");
+  auto *sink = new llvm::GlobalVariable(
+      module, i32, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "r10_sparse_highbit_sink");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+
+  llvm::Function *callee = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "r10_highbit_callee",
+      module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", callee));
+    llvm::Value *entry = loadRegister(builder, r10, "R10", "entry.r10");
+    llvm::Value *entry32 = builder.CreateTrunc(entry, i32, "entry.r10d");
+    llvm::Value *masked = builder.CreateAnd(
+        entry32, llvm::ConstantInt::get(i32, 524288), "r10d.bit19");
+    builder.CreateStore(masked, sink);
+    builder.CreateRetVoid();
+  }
+
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "r10_highbit_caller",
+      module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", caller));
+    (void)loadRegister(builder, r10, "R10", "caller.r10");
+    builder.CreateCall(callee);
+    builder.CreateRetVoid();
+  }
+
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+  // 固定 Phase 1 原始结构效应：入口读从 bit 0 开始且覆盖整寄存器（含
+  // bit 19），但值层使用只观察 bit 19。
+  overrideRegisterSummaryMasks(*callee, "R10",
+                               llvm::APInt::getAllOnes(64),
+                               llvm::APInt::getAllOnes(64),
+                               llvm::APInt(64, 0));
+  overrideRegisterSummaryMasks(*caller, "R10",
+                               llvm::APInt::getAllOnes(64),
+                               llvm::APInt::getAllOnes(64),
+                               llvm::APInt(64, 0));
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+
+  const auto *calleeFacts = functionFacts(summary, "r10_highbit_callee");
+  const auto *callerFacts = functionFacts(summary, "r10_highbit_caller");
+  bool ok = expect(calleeFacts != nullptr && callerFacts != nullptr,
+                   "sparse high-bit R10 demand facts missing");
+  if (calleeFacts != nullptr) {
+    const auto *r10Facts = registerFacts(*calleeFacts, "R10");
+    ok &= expect(r10Facts != nullptr &&
+                     maskEquals(r10Facts->EntryDemanded, 64, 0x80000ULL),
+                 "internal non-ABI callee sparse high-bit R10 demand was not "
+                 "recorded");
+  }
+  if (callerFacts != nullptr) {
+    const auto *r10Facts = registerFacts(*callerFacts, "R10");
+    ok &= expect(r10Facts != nullptr &&
+                     maskEquals(r10Facts->EntryDemanded, 64, 0x80000ULL),
+                 "internal non-ABI sparse high-bit R10 demand did not "
+                 "propagate to the caller");
+    ok &= expect(r10Facts != nullptr &&
+                     maskEquals(r10Facts->EntryObserved, 64, 0x80000ULL),
+                 "caller did not observe the propagated call_in R10 channel");
+  }
+  const auto *calleeShape = functionShape(summary, "r10_highbit_callee");
+  const auto *callerShape = functionShape(summary, "r10_highbit_caller");
+  ok &= expect(calleeShape != nullptr && calleeShape->Params == 1 &&
+                   calleeShape->ParamWidths.count("R10") != 0 &&
+                   calleeShape->ParamWidths.at("R10") == 32,
+               "internal non-ABI callee R10 did not form a natural i32 param");
+  ok &= expect(callerShape != nullptr &&
+                   callerShape->ParamWidths.count("R10") != 0 &&
+                   callerShape->ParamWidths.at("R10") == 32,
+               "internal non-ABI caller R10 did not form a natural i32 param");
+  llvm::GlobalVariable *r10Global = module.getGlobalVariable("R10");
+  llvm::Function *callerFn = module.getFunction("r10_highbit_caller");
+  ok &= expect(callerFn != nullptr && r10Global != nullptr,
+               "internal non-ABI sparse high-bit caller/R10 global missing");
+  if (callerFn != nullptr && r10Global != nullptr) {
+    llvm::APInt covered = callInCoverage(*callerFn, r10Global);
+    ok &= expect(!(covered & llvm::APInt(64, 0x80000ULL)).isZero(),
+                 "caller call_in channel did not cover R10 bit 19");
+  }
+
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary rewriteSummary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+  ok &= expect(rewriteSummary.RemainingBoundaryNodes == 0,
+               "internal non-ABI sparse high-bit R10 left boundary nodes");
+  callee = module.getFunction("r10_highbit_callee");
+  caller = module.getFunction("r10_highbit_caller");
+  ok &= expect(callee != nullptr && caller != nullptr,
+               "internal non-ABI sparse high-bit R10 callee/caller missing");
+  if (callee != nullptr && caller != nullptr) {
+    ok &= expect(callee->arg_size() == 1 &&
+                     callee->getArg(0)->getName().starts_with("R10") &&
+                     callee->getArg(0)->getType()->isIntegerTy(32),
+                 "Phase 3 did not build the internal non-ABI callee R10.arg");
+    ok &= expect(caller->arg_size() == 1 &&
+                     caller->getArg(0)->getName().starts_with("R10") &&
+                     caller->getArg(0)->getType()->isIntegerTy(32),
+                 "Phase 3 did not build the internal non-ABI caller R10.arg");
+    bool sawCalleeCall = false;
+    for (llvm::Instruction &inst : llvm::instructions(*caller)) {
+      const auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+      if (call == nullptr || call->getCalledFunction() != callee) {
+        continue;
+      }
+      sawCalleeCall = true;
+      ok &= expect(call->arg_size() == 1,
+                   "internal non-ABI R10 callee callsite dropped the argument");
+      if (call->arg_size() == 1 && caller->arg_size() == 1) {
+        ok &= expect(call->getArgOperand(0) == caller->getArg(0),
+                     "internal non-ABI R10 callsite did not forward the "
+                     "caller R10 parameter");
+      }
+    }
+    ok &= expect(sawCalleeCall,
+                 "internal non-ABI R10 callee call is missing");
+    ok &= expect(!hasRegisterLoad(*callee, "R10"),
+                 "internal non-ABI R10 callee left an R10 register read");
+    ok &= expect(!hasRegisterLoad(*caller, "R10"),
+                 "internal non-ABI R10 caller left an R10 register read");
+  }
+  return ok &&
+         verifyOk(module,
+                  "module failed verifier after sparse high-bit internal "
+                  "non-ABI demand test");
+}
+
+// 负例：非 ABI 输入寄存器 R12 只读入口中段 [8:32) 时，!hasLowBit 门控必须
+// 保持原样——不能在 caller call_in 上反向传播需求，也不能建出 R12 形参。
+bool testMidRegisterNonAbiInputR12DoesNotPropagate() {
+  llvm::LLVMContext context;
+  llvm::Module module("demand-r12-mid-no-propagate", context);
+  module.setDataLayout("e-p:64:64");
+  attachR14TestAbi(module);
+  llvm::Type *i24 = llvm::Type::getIntNTy(context, 24);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::GlobalVariable *r12 = createRegisterGlobal(module, "R12");
+  (void)createRegisterGlobal(module, "RSP");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "r12_mid_sink");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+
+  llvm::Function *callee = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "r12_mid_callee", module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", callee));
+    llvm::Value *entryMid = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, r12, i24,
+        24, 8, nullptr, "R12.mid.entry");
+    llvm::Value *widened = builder.CreateZExt(entryMid, i64, "r12.mid.ext");
+    builder.CreateStore(widened, sink);
+    builder.CreateRetVoid();
+  }
+
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "r12_mid_caller", module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", caller));
+    // call_in 由本地常量承载，使 unaffected 防放大护栏不提前拦截，直接检验
+    // 非 ABI 输入寄存器的 !hasLowBit 门控。
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn, r12, i64,
+        64, 0, llvm::ConstantInt::get(i64, 0), "R12.call_in",
+        /*callsiteId=*/1);
+    llvm::CallInst *call = builder.CreateCall(callee);
+    notdec::bin2llvm::setNativeRegisterCallsiteId(*call, 1);
+    builder.CreateRetVoid();
+  }
+
+  overrideRegisterSummaryMasks(*callee, "R12", llvm::APInt(64, 0xffffff00ULL),
+                               llvm::APInt::getAllOnes(64),
+                               llvm::APInt(64, 0));
+  overrideRegisterSummaryMasks(*caller, "R12", llvm::APInt::getAllOnes(64),
+                               llvm::APInt::getAllOnes(64),
+                               llvm::APInt(64, 0));
+
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+  const auto *calleeFacts = functionFacts(summary, "r12_mid_callee");
+  const auto *callerFacts = functionFacts(summary, "r12_mid_caller");
+  bool ok = expect(calleeFacts != nullptr && callerFacts != nullptr,
+                   "R12 mid-register facts missing");
+  if (calleeFacts != nullptr) {
+    const auto *r12Facts = registerFacts(*calleeFacts, "R12");
+    ok &= expect(r12Facts != nullptr &&
+                     maskEquals(r12Facts->EntryObserved, 64, 0xffffff00ULL),
+                 "R12 mid-register observed bits were not recorded");
+    ok &= expect(r12Facts != nullptr &&
+                     maskEquals(r12Facts->EntryDemanded, 64, 0xffffff00ULL),
+                 "R12 mid-register local demand mask changed unexpectedly");
+  }
+  if (callerFacts != nullptr) {
+    const auto *r12Facts = registerFacts(*callerFacts, "R12");
+    ok &= expect(r12Facts != nullptr &&
+                     maskEquals(r12Facts->EntryDemanded, 64, 0),
+                 "R12 mid-register demand propagated to the caller");
+    ok &= expect(r12Facts != nullptr &&
+                     maskEquals(r12Facts->EntryObserved, 64, 0),
+                 "R12 mid-register caller call_in was observed");
+  }
+  const auto *calleeShape = functionShape(summary, "r12_mid_callee");
+  ok &= expect(calleeShape != nullptr && calleeShape->Params == 0 &&
+                   calleeShape->ParamWidths.count("R12") == 0,
+               "R12 mid-register read created a callee parameter");
+  return ok &&
+         verifyOk(module, "module failed verifier after R12 mid-register "
+                          "non-ABI demand test");
+}
+
 // 负例 5（防放大护栏）：Internal 函数 F 读了 R14 入口低 32 位，其唯一
 // 调用者是未定义 R14 的 External 函数且 call_in 依赖该调用者入口 →
 // F 不得把 R14 提升进 EntryDemanded（EntryObserved 仍如实记录低 32
@@ -7165,6 +7494,9 @@ int main() {
   ok &= testPinnedSignatureInjectsExactLiveOutAndEntryDemand();
   ok &= testLoopPhiThroughOrExitDoesNotRecurseForever();
   ok &= testMidGapEntryDemandDoesNotPropagateToCaller();
+  ok &= testSparseHighBitAbiInputDemandPropagatesToCaller();
+  ok &= testSparseHighBitInternalNonAbiInputDemandAndParamAlign();
+  ok &= testMidRegisterNonAbiInputR12DoesNotPropagate();
   ok &= testMultiHopCalleeSavedResaveIsProven();
   ok &= testTransitiveKnownVoidInternalHelperSkipsAbiReturnLive();
   ok &= testRootBoolReturnWithNonPrimaryCallOutUpperBitsNarrowsToI8();

@@ -2207,6 +2207,186 @@ bool testHighBitMaskTestKeepsEntryParameter() {
          verifyOk(module, "module failed verifier after high-bit mask test");
 }
 
+// 正例：callee 只观察标量 ABI 输入 RSI 的 bit 19（and %esi, 0x80000），
+// caller 把自身入口 RSI 传入 callee。修复后稀疏高位需求跨调用点传播，
+// callee 与 caller 都必须建出自然宽度 i32 RSI.arg，且调用点正确传参。
+bool testSparseHighBitAbiInputParamPropagatesAcrossCall() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-sparse-highbit-abi-param", context);
+  attachTestAbiWithInputs(module, {"RSI"});
+  llvm::GlobalVariable *rsi = createRegisterGlobal(module, "RSI");
+  llvm::Type *i32 = llvm::Type::getInt32Ty(context);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  auto *sink = new llvm::GlobalVariable(
+      module, i32, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "sparse_highbit_abi_sink");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+
+  llvm::Function *callee = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "sparse_highbit_callee",
+      module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", callee));
+    llvm::Value *entry = loadRegister(builder, rsi, "RSI", "entry.rsi");
+    llvm::Value *entry32 = builder.CreateTrunc(entry, i32, "entry.esi");
+    llvm::Value *masked = builder.CreateAnd(
+        entry32, llvm::ConstantInt::get(i32, 524288), "esi.bit19");
+    builder.CreateStore(masked, sink);
+    builder.CreateRetVoid();
+  }
+
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "sparse_highbit_caller",
+      module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", caller));
+    (void)loadRegister(builder, rsi, "RSI", "caller.rsi");
+    builder.CreateCall(callee);
+    builder.CreateRetVoid();
+  }
+
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  bool ok = summary.RemainingBoundaryNodes == 0;
+  callee = module.getFunction("sparse_highbit_callee");
+  caller = module.getFunction("sparse_highbit_caller");
+  ok &= expect(callee != nullptr && caller != nullptr,
+               "sparse high-bit ABI callee/caller is missing");
+  if (callee == nullptr || caller == nullptr) {
+    return false;
+  }
+  ok &= expect(callee->arg_size() == 1,
+               "sparse high-bit RSI callee did not get one parameter");
+  if (callee->arg_size() == 1) {
+    llvm::Argument *arg = callee->getArg(0);
+    ok &= expect(arg->getName() == "RSI.arg",
+                 "sparse high-bit callee parameter has the wrong name");
+    ok &= expect(arg->getType()->isIntegerTy(32),
+                 "sparse high-bit callee parameter is not natural i32");
+  }
+  ok &= expect(caller->arg_size() == 1,
+               "sparse high-bit RSI caller did not propagate its parameter");
+  if (caller->arg_size() == 1) {
+    llvm::Argument *arg = caller->getArg(0);
+    ok &= expect(arg->getName() == "RSI.arg",
+                 "sparse high-bit caller parameter has the wrong name");
+    ok &= expect(arg->getType()->isIntegerTy(32),
+                 "sparse high-bit caller parameter is not natural i32");
+  }
+  bool sawCalleeCall = false;
+  for (llvm::Instruction &inst : llvm::instructions(*caller)) {
+    const auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+    if (call == nullptr || call->getCalledFunction() != callee) {
+      continue;
+    }
+    sawCalleeCall = true;
+    ok &= expect(call->arg_size() == 1,
+                 "sparse high-bit callee callsite dropped the RSI argument");
+    if (call->arg_size() == 1) {
+      llvm::Value *passed = call->getArgOperand(0);
+      ok &= expect(!llvm::isa<llvm::ConstantInt>(passed),
+                   "sparse high-bit callee callsite materialized the RSI "
+                   "argument as a constant");
+      if (caller->arg_size() == 1) {
+        ok &= expect(passed == caller->getArg(0),
+                     "sparse high-bit callee callsite did not pass the "
+                     "caller RSI parameter");
+      }
+    }
+  }
+  ok &= expect(sawCalleeCall, "sparse high-bit callee call is missing");
+  ok &= expect(!hasRegisterLoad(*callee, "RSI"),
+               "sparse high-bit callee left an RSI register read");
+  ok &= expect(!hasRegisterLoad(*caller, "RSI"),
+               "sparse high-bit caller left an RSI register read");
+  return ok &&
+         verifyOk(module,
+                  "module failed verifier after sparse high-bit ABI param test");
+}
+
+// 负例：非 ABI 输入寄存器 R12 的入口中段读 [8:32) 必须继续被 !hasLowBit
+// 门控拦住：不能把 R12 传播成 caller 形参，也不能在 callee 建出 R12 形参。
+bool testMidRegisterNonAbiInputR12ParamBlocked() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-r12-mid-non-abi-param", context);
+  attachTestAbiWithInputs(module, {"RDI"});
+  llvm::Type *i8 = llvm::Type::getInt8Ty(context);
+  llvm::Type *i32 = llvm::Type::getInt32Ty(context);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::GlobalVariable *r12 = createRegisterGlobal(module, "R12");
+  auto *sink = new llvm::GlobalVariable(
+      module, i32, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "r12_mid_interface_sink");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *partialWrite =
+      notdec::bin2llvm::getOrInsertNativeRegisterPartialWrite(
+          module, r12->getType(), i8, 64, 8);
+  llvm::Function *partialRead =
+      notdec::bin2llvm::getOrInsertNativeRegisterPartialRead(
+          module, r12->getType(), i32, 64, 32);
+
+  llvm::Function *callee = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "r12_mid_callee", module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", callee));
+    builder.CreateCall(partialWrite,
+                       {r12, llvm::ConstantInt::get(i8, 7),
+                        llvm::ConstantInt::get(i64, 0)});
+    llvm::Value *midValue =
+        builder.CreateCall(partialRead, {r12, llvm::ConstantInt::get(i64, 0)},
+                           "entry.r12.eax");
+    builder.CreateStore(midValue, sink);
+    builder.CreateRetVoid();
+  }
+
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "r12_mid_caller", module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", caller));
+    (void)loadRegister(builder, r12, "R12", "caller.r12");
+    builder.CreateCall(callee);
+    builder.CreateRetVoid();
+  }
+
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  bool ok = summary.RemainingBoundaryNodes == 0;
+  callee = module.getFunction("r12_mid_callee");
+  caller = module.getFunction("r12_mid_caller");
+  ok &= expect(callee != nullptr && caller != nullptr,
+               "R12 mid-register callee/caller is missing");
+  if (callee == nullptr || caller == nullptr) {
+    return false;
+  }
+  for (const llvm::Argument &arg : callee->args()) {
+    ok &= expect(!arg.getName().starts_with("R12"),
+                 "R12 mid-register read created a callee parameter");
+  }
+  for (const llvm::Argument &arg : caller->args()) {
+    ok &= expect(!arg.getName().starts_with("R12"),
+                 "R12 mid-register demand propagated into a caller parameter");
+  }
+  return ok &&
+         verifyOk(module,
+                  "module failed verifier after R12 mid-register interface test");
+}
+
 // 未知外部 @custom_ext 由 @setup_ext 的两个显式 store（以及 @wrap_ext 本地
 // 物化的第三个实参）推出固定 2 参 + 尾巴。@wrap_ext 自己不读写 RDI/RSI，
 // 只把入口值透传给 @custom_ext。刷新后的 summary 必须把这两个入口值记成
@@ -11360,6 +11540,8 @@ int main() {
   ok &= testFloat32ZmmReturnStaysFloatWithoutGapRead();
   ok &= testDouble64ZmmParamStaysDouble();
   ok &= testHighBitMaskTestKeepsEntryParameter();
+  ok &= testSparseHighBitAbiInputParamPropagatesAcrossCall();
+  ok &= testMidRegisterNonAbiInputR12ParamBlocked();
   ok &= testNarrowParameterConnects();
   ok &= testPartialWriteThroughBitsUsePre();
   ok &= testCallOutSinksToSuccessorBlock();
