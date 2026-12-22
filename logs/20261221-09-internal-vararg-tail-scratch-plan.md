@@ -32,3 +32,17 @@
 
 ## 4. 建议决策
 请确认采用 **路线 A**（在 `NotDec-bin2llvm5` 实施保守扩展 `ConsumedLocal` 并补负例测试）、**路线 B**（走 `semantic-hints.json`），还是 **A+B 组合**（路线 A 覆盖明确 scratch 模式，剩余不可静判的 `xprintf` 交由路线 B）。
+
+## 5. 决策与落地验收记录（2026-12-22，已采用路线 A+B）
+
+- **决策**：采用 **路线 A+B**（C++ 侧实施保守版尾部 GP scratch 裁剪 + 严格护栏与负例单测；不可静态区分的 `O0/od::xprintf` 零常量尾参保留给路线 B `--semantic-hints`）。
+- **实现摘要**：
+  - `lib/passes/register/NativeRegisterInterfaceRewrite.cpp`：
+    1. 显式 `vararg_int_args` / `vararg_float_args` hint 优先（在 `createReplacementFunctions` 之前缓存 `CallBase* -> hint` 并按 Int/Float 分侧控制，单侧 hint 不误伤另一侧）；
+    2. 尾部连续 GP 槽裁剪扩展：`collectLocalStackStores` 严格限定为非逃逸常量偏移 alloca 的同块最后到达 store；`traverseArgumentChains` 收集固定实参链及 `chainConstants` provenance；`usedOnlyByArgumentChain` 仅跳过当前调用点 `callIns`；对更早 vararg tail 仅允许同块 `select` 的常量位运算分支臂；
+    3. 新增 `allCalleeVaStartsUnreachable`（对 `open_safer`/`openat_safer` 等内部 vararg callee 证明其 `va_start` 仅在某固定参数掩码位非零时可达，而调用点该位恒为 0 时安全丢弃尾参）。
+  - `tests/native_register_interface_test.cpp`：新增 14 个正/负例回归测试（含覆写/跨块 alloca store、无 provenance 常量等于 select 差异、跨调用点使用、普通变量作为更早 tail 操作数、单侧 float hint、函数替换后 hint fallback）。
+- **复审与验收**：
+  - 经独立只读 `dsh` 复审并完成全部 3 项阻塞项（B1/B2/B3）与 2 项非阻塞项加固；
+  - `native_register_interface_test`（120 项）、`native_register_localssa_test`、`native_register_demand_test` 全部通过（0 fail）；
+  - 定向语义复验：`O0/chcon::diropen`、`O0/sort::dup_safer_flag`、`Os/shred::direct_mode` 全部 **EQ**；`O0/od::print_*` 的 `i64 0` 尾参按护栏保留给路线 B。

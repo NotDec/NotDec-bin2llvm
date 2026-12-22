@@ -10,6 +10,7 @@
 #include "notdec-bin2llvm/passes/register/NativeRegisterDemandAnalysis.h"
 
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/APInt.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/CFG.h"
@@ -20,6 +21,7 @@
 #include "llvm/IR/GlobalVariable.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/InstIterator.h"
+#include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Metadata.h"
 #include "llvm/IR/Module.h"
@@ -1156,7 +1158,8 @@ void warnUnmatchedCallsiteHints(llvm::Module &module,
     const NativeCallsiteHint &hint = hints[i];
     if (matched[i] == 0 &&
         (hint.Params.has_value() || hint.Returns.has_value() ||
-         hint.NoReturn.has_value())) {
+         hint.NoReturn.has_value() || hint.VarArgIntArgs.has_value() ||
+         hint.VarArgFloatArgs.has_value())) {
       llvm::errs() << "warning: unmatched callsite semantic hint: caller="
                    << hint.Caller << " callee=" << hint.Callee
                    << " block=" << hint.Block
@@ -1232,6 +1235,7 @@ public:
     gatherDemandAndShapes();
     gatherIndirectCallsiteShapes();
     warnUnmatchedCallsiteHints(Module, Options.CallsiteHints);
+    cacheCallsiteHints();
     refineInternalStackParams();
     if (Options.DryRun) {
       reportShapes();
@@ -1251,6 +1255,34 @@ private:
     llvm::GlobalVariable *Global = nullptr;
     const RegisterUnit *Unit = nullptr;
   };
+
+  // findCallsiteHint 依赖被调函数名；createReplacementFunctions() 会把旧
+  // callee 的名字移交给新函数（takeName），之后 snapshot 单独跑 Phase 3 时
+  // callee->getName() 已经为空。因此在改名之前先把 CallBase* -> hint 缓存。
+  std::map<const llvm::CallBase *, const NativeCallsiteHint *>
+      CallsiteHintsByCall;
+
+  void cacheCallsiteHints() {
+    CallsiteHintsByCall.clear();
+    if (Options.CallsiteHints.empty()) {
+      return;
+    }
+    for (llvm::Function &function : Module) {
+      if (function.isDeclaration()) {
+        continue;
+      }
+      for (llvm::Instruction &inst : llvm::instructions(function)) {
+        auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+        if (call == nullptr) {
+          continue;
+        }
+        if (const NativeCallsiteHint *hint =
+                findCallsiteHint(*call, Options.CallsiteHints)) {
+          CallsiteHintsByCall[call] = hint;
+        }
+      }
+    }
+  }
 
   const RegisterUnit *unitForName(llvm::StringRef name) const {
     for (auto &[global, unit] : Units) {
@@ -3988,8 +4020,9 @@ private:
   // 实参；否则一个 64 位 GPR 会被当成两个 i64 变参。
   void appendVarArgTails(llvm::IRBuilder<> &builder,
                          llvm::ArrayRef<llvm::CallInst *> callIns,
-                         llvm::CallBase *call, const SignatureShape &shape,
-                         bool externalCallee,
+                         llvm::ArrayRef<llvm::CallInst *> callOuts,
+                         llvm::CallBase *call, llvm::Function *calleeBody,
+                         const SignatureShape &shape, bool externalCallee,
                          std::vector<llvm::Value *> &args) {
     struct TailGroup {
       llvm::GlobalVariable *Global = nullptr;
@@ -4080,34 +4113,20 @@ private:
       }
       return lhs.Index < rhs.Index;
     });
-    // O2 chcon::diropen: `or $0x90900,%edx; mov %edx,%esi; call open_safer`
-    // 把算好的 flags 留在 RDX，RDX 的 call_in 与固定参 RSI 的 call_in 是
-    // 同一个 SSA 值。这个尾部 GP 槽只是已消费的临时/中转寄存器，不能当成
-    // 第 3 个变参。只裁尾部连续的这类槽：后面若还有独立计算的新变参槽
-    // （例如 RDX 已消费但 RCX 是新值），整段保留。
-    size_t gpTailCount = 0;
-    while (gpTailCount < tails.size() && !tails[gpTailCount].Float) {
-      ++gpTailCount;
-    }
-    while (gpTailCount > 0) {
-      const TailGroup &tail = tails[gpTailCount - 1];
-      const bool onlyFixedArgumentValues =
-          !tail.Sources.empty() &&
-          llvm::all_of(tail.Sources, [&](const auto &source) {
-            return fixedArgumentValues.count(source.first) != 0;
-          });
-      if (!onlyFixedArgumentValues) {
-        break;
-      }
-      tails.erase(tails.begin() + static_cast<std::ptrdiff_t>(gpTailCount - 1));
-      --gpTailCount;
-    }
+    // 逐调用点显式声明的变参个数是用户/语义提示给出的精确覆盖；
+    // Int 侧声明只跳过 GP 启发式，Float 侧声明不影响 GP 侧。
     std::optional<CallsiteVarArgHintCounts> varArgCounts;
     if (call != nullptr) {
       varArgCounts = readCallsiteVarArgHint(*call);
       if (!varArgCounts) {
-        if (const NativeCallsiteHint *hint =
-                findCallsiteHint(*call, Options.CallsiteHints)) {
+        const NativeCallsiteHint *hint = nullptr;
+        auto cached = CallsiteHintsByCall.find(call);
+        if (cached != CallsiteHintsByCall.end()) {
+          hint = cached->second;
+        } else {
+          hint = findCallsiteHint(*call, Options.CallsiteHints);
+        }
+        if (hint != nullptr) {
           if (hint->VarArgIntArgs.has_value() ||
               hint->VarArgFloatArgs.has_value()) {
             CallsiteVarArgHintCounts counts;
@@ -4120,6 +4139,910 @@ private:
             varArgCounts = counts;
           }
         }
+      }
+    }
+
+    // 固定参数计算链里的局部 scratch 判定。只认保守的中间运算集合：
+    // icmp/select/and/or/xor/zext/trunc；允许沿着编译器的局部 alloca 栈槽
+    // 回溯（O0 常把 select 结果先 spill 回栈槽再在调用块 reload 给固定参）。
+    // 任何一个用户不在参数计算链上（例如另外存内存/用于别处）都不裁。
+    auto isAllowedScratchInstruction = [](llvm::Value *value) -> bool {
+      auto *inst = llvm::dyn_cast_or_null<llvm::Instruction>(value);
+      if (inst == nullptr) {
+        return false;
+      }
+      if (llvm::isa<llvm::ICmpInst>(inst) || llvm::isa<llvm::SelectInst>(inst) ||
+          llvm::isa<llvm::ZExtInst>(inst) || llvm::isa<llvm::TruncInst>(inst)) {
+        return true;
+      }
+      auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(inst);
+      if (binary == nullptr) {
+        return false;
+      }
+      switch (binary->getOpcode()) {
+      case llvm::Instruction::And:
+      case llvm::Instruction::Or:
+      case llvm::Instruction::Xor:
+        return true;
+      default:
+        return false;
+      }
+    };
+    auto underlyingAlloca = [](llvm::Value *pointer) -> const llvm::AllocaInst * {
+      llvm::Value *current = pointer;
+      for (unsigned depth = 0; depth < 16 && current != nullptr; ++depth) {
+        current = current->stripPointerCasts();
+        if (auto *alloca = llvm::dyn_cast<llvm::AllocaInst>(current)) {
+          return alloca;
+        }
+        if (auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(current)) {
+          current = gep->getPointerOperand();
+          continue;
+        }
+        if (auto *cast = llvm::dyn_cast<llvm::CastInst>(current)) {
+          current = cast->getOperand(0);
+          continue;
+        }
+        return nullptr;
+      }
+      return nullptr;
+    };
+    // 仅接受非逃逸、所有访问都是常量偏移的局部 alloca。任何指针逃逸、
+    // 非常量 GEP 访问或原子/volatile 访问都直接放弃回溯。
+    std::map<const llvm::AllocaInst *, bool> trackedAllocaCache;
+    auto isTrackedConstantOffsetAlloca =
+        [&](const llvm::AllocaInst *alloca) -> bool {
+      if (alloca == nullptr) {
+        return false;
+      }
+      auto cached = trackedAllocaCache.find(alloca);
+      if (cached != trackedAllocaCache.end()) {
+        return cached->second;
+      }
+      bool tracked = llvm::isa<llvm::ConstantInt>(alloca->getArraySize());
+      llvm::SmallVector<llvm::Value *, 16> worklist{
+          const_cast<llvm::AllocaInst *>(alloca)};
+      llvm::SmallPtrSet<const llvm::Value *, 32> seen;
+      while (tracked && !worklist.empty()) {
+        llvm::Value *value = worklist.pop_back_val();
+        if (!seen.insert(value).second) {
+          continue;
+        }
+        for (llvm::User *user : value->users()) {
+          if (auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(user)) {
+            if (gep->getPointerOperand() != value) {
+              tracked = false;
+              break;
+            }
+            worklist.push_back(gep);
+            continue;
+          }
+          if (auto *cast = llvm::dyn_cast<llvm::BitCastInst>(user)) {
+            if (cast->getOperand(0) != value) {
+              tracked = false;
+              break;
+            }
+            worklist.push_back(cast);
+            continue;
+          }
+          if (auto *cast = llvm::dyn_cast<llvm::AddrSpaceCastInst>(user)) {
+            if (cast->getOperand(0) != value) {
+              tracked = false;
+              break;
+            }
+            worklist.push_back(cast);
+            continue;
+          }
+          if (auto *load = llvm::dyn_cast<llvm::LoadInst>(user)) {
+            int64_t offset = 0;
+            if (load->getPointerOperand() != value || load->isAtomic() ||
+                load->isVolatile() ||
+                !constantAllocaOffset(load->getPointerOperand(), alloca,
+                                      offset)) {
+              tracked = false;
+              break;
+            }
+            continue;
+          }
+          if (auto *store = llvm::dyn_cast<llvm::StoreInst>(user)) {
+            int64_t offset = 0;
+            if (store->getPointerOperand() != value ||
+                store->getValueOperand() == value || store->isAtomic() ||
+                store->isVolatile() ||
+                !constantAllocaOffset(store->getPointerOperand(), alloca,
+                                      offset)) {
+              tracked = false;
+              break;
+            }
+            continue;
+          }
+          if (auto *callUser = llvm::dyn_cast<llvm::CallBase>(user)) {
+            llvm::Function *callee = callUser->getCalledFunction();
+            if (callee != nullptr &&
+                callee->getName() == "notdec.register.native_frame.keep" &&
+                llvm::is_contained(callUser->args(), value)) {
+              continue;
+            }
+            tracked = false;
+            break;
+          }
+          if (llvm::isa<llvm::ICmpInst>(user)) {
+            // 比较只产生 i1，不捕获指针，也不会经该指针写内存。
+            continue;
+          }
+          tracked = false;
+          break;
+        }
+      }
+      trackedAllocaCache[alloca] = tracked;
+      return tracked;
+    };
+    // 严格保守的同块到达定值：只从 load 向前扫；最近一条同 alloca、同常量
+    // 偏移、同类型的 store 才是到达定义。跨块 store 一律不收集；遇到调用、
+    // 原子/volatile 写、无法解析的别名写或同槽位被别的写覆盖时立即中止。
+    auto collectLocalStackStores =
+        [&](llvm::LoadInst *load, auto &&callback) {
+          if (load == nullptr || load->isAtomic() || load->isVolatile() ||
+              load->getParent() == nullptr) {
+            return;
+          }
+          const llvm::AllocaInst *alloca =
+              underlyingAlloca(load->getPointerOperand());
+          if (alloca == nullptr ||
+              !isTrackedConstantOffsetAlloca(alloca)) {
+            return;
+          }
+          int64_t loadOffset = 0;
+          if (!constantAllocaOffset(load->getPointerOperand(), alloca,
+                                    loadOffset)) {
+            return;
+          }
+          for (llvm::Instruction *cursor = load->getPrevNode();
+               cursor != nullptr; cursor = cursor->getPrevNode()) {
+            if (llvm::isa<llvm::DbgInfoIntrinsic>(cursor) ||
+                (llvm::isa<llvm::IntrinsicInst>(cursor) &&
+                 llvm::cast<llvm::IntrinsicInst>(cursor)
+                     ->isLifetimeStartOrEnd())) {
+              continue;
+            }
+            if (llvm::isa<llvm::CallBase>(cursor)) {
+              return;
+            }
+            if (auto *store = llvm::dyn_cast<llvm::StoreInst>(cursor)) {
+              if (store->isAtomic() || store->isVolatile()) {
+                return;
+              }
+              const llvm::AllocaInst *storeAlloca =
+                  underlyingAlloca(store->getPointerOperand());
+              int64_t storeOffset = 0;
+              if (storeAlloca == alloca &&
+                  constantAllocaOffset(store->getPointerOperand(), alloca,
+                                       storeOffset)) {
+                if (storeOffset != loadOffset ||
+                    store->getValueOperand()->getType() != load->getType()) {
+                  return;
+                }
+                callback(store->getValueOperand());
+                return;
+              }
+              if (storeAlloca == nullptr ||
+                  !isTrackedConstantOffsetAlloca(storeAlloca) ||
+                  !constantAllocaOffset(store->getPointerOperand(),
+                                        storeAlloca, storeOffset)) {
+                return;
+              }
+              // 不同非逃逸 alloca 的常量偏移写与当前槽位不可能别名。
+              continue;
+            }
+            if (cursor->mayWriteToMemory()) {
+              return;
+            }
+          }
+        };
+    auto isTrackedAllocaLoad = [&](llvm::LoadInst *load) -> bool {
+      if (load == nullptr || load->isAtomic() || load->isVolatile()) {
+        return false;
+      }
+      const llvm::AllocaInst *alloca =
+          underlyingAlloca(load->getPointerOperand());
+      if (alloca == nullptr ||
+          !isTrackedConstantOffsetAlloca(alloca)) {
+        return false;
+      }
+      int64_t offset = 0;
+      return constantAllocaOffset(load->getPointerOperand(), alloca, offset);
+    };
+    auto traverseArgumentChains =
+        [&](llvm::ArrayRef<llvm::Value *> roots,
+            std::set<llvm::Value *> &scratchValues,
+            std::set<llvm::Value *> &chainValues,
+            std::vector<std::pair<llvm::APInt, llvm::APInt>> *selectArms,
+            std::set<uint64_t> *chainConstants) {
+          std::vector<llvm::Value *> worklist;
+          std::set<llvm::Value *> pushed;
+          auto push = [&](llvm::Value *value) {
+            if (value == nullptr || !pushed.insert(value).second) {
+              return;
+            }
+            worklist.push_back(value);
+          };
+          auto collectInstructionConstants = [&](llvm::Instruction *inst) {
+            if (chainConstants == nullptr || inst == nullptr) {
+              return;
+            }
+            for (llvm::Value *operand : inst->operands()) {
+              auto *integer = llvm::dyn_cast<llvm::ConstantInt>(operand);
+              if (integer == nullptr || integer->getBitWidth() > 64) {
+                continue;
+              }
+              chainConstants->insert(
+                  integer->getValue().zextOrTrunc(64).getZExtValue());
+            }
+          };
+          for (llvm::Value *root : roots) {
+            if (root == nullptr) {
+              continue;
+            }
+            chainValues.insert(root);
+            if (isAllowedScratchInstruction(root)) {
+              push(root);
+              continue;
+            }
+            if (auto *load = llvm::dyn_cast<llvm::LoadInst>(root);
+                load != nullptr && isTrackedAllocaLoad(load)) {
+              push(root);
+            }
+          }
+          auto visitOperand = [&](llvm::Value *operand) {
+            if (operand == nullptr) {
+              return;
+            }
+            if (isAllowedScratchInstruction(operand)) {
+              scratchValues.insert(operand);
+              chainValues.insert(operand);
+              push(operand);
+              return;
+            }
+            if (auto *load = llvm::dyn_cast<llvm::LoadInst>(operand);
+                load != nullptr && isTrackedAllocaLoad(load)) {
+              chainValues.insert(load);
+              push(load);
+            }
+          };
+          unsigned budget = 512;
+          while (!worklist.empty() && budget-- != 0) {
+            llvm::Value *value = worklist.back();
+            worklist.pop_back();
+            if (auto *select = llvm::dyn_cast<llvm::SelectInst>(value)) {
+              collectInstructionConstants(select);
+              if (selectArms != nullptr) {
+                auto *trueConstant =
+                    llvm::dyn_cast<llvm::ConstantInt>(select->getTrueValue());
+                auto *falseConstant =
+                    llvm::dyn_cast<llvm::ConstantInt>(select->getFalseValue());
+                if (trueConstant != nullptr && falseConstant != nullptr &&
+                    trueConstant->getBitWidth() <= 64 &&
+                    falseConstant->getBitWidth() <= 64) {
+                  selectArms->emplace_back(
+                      trueConstant->getValue().zextOrTrunc(64),
+                      falseConstant->getValue().zextOrTrunc(64));
+                }
+              }
+              for (llvm::Value *operand : select->operands()) {
+                visitOperand(operand);
+              }
+              continue;
+            }
+            if (auto *inst = llvm::dyn_cast<llvm::Instruction>(value);
+                inst != nullptr && isAllowedScratchInstruction(inst)) {
+              collectInstructionConstants(inst);
+              for (llvm::Value *operand : inst->operands()) {
+                visitOperand(operand);
+              }
+              continue;
+            }
+            if (auto *load = llvm::dyn_cast<llvm::LoadInst>(value)) {
+              collectLocalStackStores(load, [&](llvm::Value *stored) {
+                if (isAllowedScratchInstruction(stored)) {
+                  chainValues.insert(stored);
+                  push(stored);
+                  return;
+                }
+                if (auto *innerLoad =
+                        llvm::dyn_cast<llvm::LoadInst>(stored);
+                    innerLoad != nullptr && isTrackedAllocaLoad(innerLoad)) {
+                  chainValues.insert(innerLoad);
+                  push(innerLoad);
+                }
+              });
+            }
+          }
+        };
+    std::set<const llvm::Value *> currentCallInNodes;
+    for (llvm::CallInst *node : callIns) {
+      currentCallInNodes.insert(node);
+    }
+    std::set<const llvm::Value *> currentCallOutNodes;
+    for (llvm::CallInst *node : callOuts) {
+      currentCallOutNodes.insert(node);
+    }
+    auto isTransparentCurrentCallBoundary =
+        [&](llvm::Instruction *userInst,
+            llvm::GlobalVariable *tailGlobal) -> bool {
+      auto *callUser = llvm::dyn_cast<llvm::CallBase>(userInst);
+      if (callUser == nullptr) {
+        return false;
+      }
+      std::optional<NativeRegisterBoundaryInfo> info =
+          parseNativeRegisterBoundary(*callUser);
+      if (!info) {
+        return false;
+      }
+      if (currentCallInNodes.count(callUser) != 0) {
+        return info->Kind == NativeRegisterBoundaryKind::CallIn;
+      }
+      if (currentCallOutNodes.count(callUser) != 0) {
+        return info->Kind == NativeRegisterBoundaryKind::CallOut &&
+               tailGlobal != nullptr && info->Global == tailGlobal;
+      }
+      return false;
+    };
+    auto usedOnlyByArgumentChain =
+        [&](llvm::Value *value,
+            const std::set<llvm::Value *> &chainValues,
+            llvm::GlobalVariable *tailGlobal) -> bool {
+      for (llvm::User *user : value->users()) {
+        auto *userInst = llvm::dyn_cast<llvm::Instruction>(user);
+        if (userInst == nullptr) {
+          return false;
+        }
+        if (auto *callUser = llvm::dyn_cast<llvm::CallBase>(userInst);
+            callUser != nullptr &&
+            parseNativeRegisterBoundary(*callUser).has_value()) {
+          if (isTransparentCurrentCallBoundary(userInst, tailGlobal)) {
+            continue;
+          }
+          // 其他调用点的 call_in / call_out，以及 exit / entry 边界都不是
+          // 透明用途：该值在别处仍被使用，绝不能裁掉。
+          return false;
+        }
+        // 寄存器 summary SSA 的 phi 只是把调用前的寄存器值沿 CFG 带到出口，
+        // 不是该值在调用点的独立用途（Os/shred::direct_mode 的 RCX scratch
+        // 会被出口 phi 引用一次）。
+        if (auto *phi = llvm::dyn_cast<llvm::PHINode>(userInst);
+            phi != nullptr &&
+            phi->getMetadata("notdec.register.summary_ssa.phi") != nullptr) {
+          continue;
+        }
+        if (chainValues.count(user) == 0) {
+          return false;
+        }
+      }
+      return true;
+    };
+    auto usedOnlyByEarlierSelectAndCallBoundary =
+        [&](llvm::Value *value, const llvm::SelectInst *select,
+            llvm::GlobalVariable *tailGlobal) -> bool {
+      for (llvm::User *user : value->users()) {
+        if (user == select) {
+          continue;
+        }
+        auto *userInst = llvm::dyn_cast<llvm::Instruction>(user);
+        if (userInst == nullptr) {
+          return false;
+        }
+        if (auto *callUser = llvm::dyn_cast<llvm::CallBase>(userInst);
+            callUser != nullptr &&
+            parseNativeRegisterBoundary(*callUser).has_value()) {
+          if (isTransparentCurrentCallBoundary(userInst, tailGlobal)) {
+            continue;
+          }
+          return false;
+        }
+        if (auto *phi = llvm::dyn_cast<llvm::PHINode>(userInst);
+            phi != nullptr &&
+            phi->getMetadata("notdec.register.summary_ssa.phi") != nullptr) {
+          continue;
+        }
+        return false;
+      }
+      return true;
+    };
+    std::vector<std::pair<llvm::APInt, llvm::APInt>> fixedSelectArms;
+    std::set<llvm::Value *> fixedScratchValues;
+    std::set<llvm::Value *> fixedChainValues;
+    std::set<uint64_t> fixedChainConstants;
+    std::vector<llvm::Value *> fixedRootValues(fixedArgumentValues.begin(),
+                                               fixedArgumentValues.end());
+    traverseArgumentChains(fixedRootValues, fixedScratchValues,
+                           fixedChainValues, &fixedSelectArms,
+                           &fixedChainConstants);
+    auto constantMatchesFixedSelectArmDifference =
+        [&](const llvm::APInt &constant) -> bool {
+      if (constant.getBitWidth() > 64) {
+        return false;
+      }
+      llvm::APInt narrowed = constant.zextOrTrunc(64);
+      if (narrowed.isZero() || narrowed.isAllOnes()) {
+        return false;
+      }
+      // 数值相等不足以证明 provenance：真实 mode=0600 可能恰好等于
+      // 0x40 ^ 0x1c0。常量必须确实作为固定实参计算链上的指令操作数出现。
+      if (fixedChainConstants.count(narrowed.getZExtValue()) == 0) {
+        return false;
+      }
+      for (const auto &[first, second] : fixedSelectArms) {
+        if (first == second) {
+          continue;
+        }
+        llvm::APInt overlap = first & second;
+        // 只接受编译器 `cmovne`/`select` 常量掩码形态：两个分支都是非零
+        // 常量且一个严格包含另一个，尾部常量正好是两者的差异位。
+        if (overlap.isZero() ||
+            (overlap != first && overlap != second)) {
+          continue;
+        }
+        llvm::APInt difference = (first | second) ^ overlap;
+        if (difference != 0 && difference == narrowed) {
+          return true;
+        }
+      }
+      return false;
+    };
+    auto matchesEarlierTailSelectArm =
+        [&](llvm::Value *value, size_t currentIndex,
+            llvm::GlobalVariable *tailGlobal) -> bool {
+      auto *bitwise = llvm::dyn_cast<llvm::BinaryOperator>(value);
+      if (bitwise == nullptr) {
+        return false;
+      }
+      switch (bitwise->getOpcode()) {
+      case llvm::Instruction::And:
+      case llvm::Instruction::Or:
+      case llvm::Instruction::Xor:
+        break;
+      default:
+        return false;
+      }
+      if (!llvm::isa<llvm::ConstantInt>(bitwise->getOperand(0)) &&
+          !llvm::isa<llvm::ConstantInt>(bitwise->getOperand(1))) {
+        return false;
+      }
+      for (size_t index = 0; index < currentIndex; ++index) {
+        for (const auto &earlier : tails[index].Sources) {
+          auto *select =
+              llvm::dyn_cast_or_null<llvm::SelectInst>(earlier.first);
+          if (select == nullptr || select->getParent() == nullptr ||
+              select->getParent() != bitwise->getParent()) {
+            continue;
+          }
+          if (select->getTrueValue() != value &&
+              select->getFalseValue() != value) {
+            continue;
+          }
+          if (usedOnlyByEarlierSelectAndCallBoundary(value, select,
+                                                     tailGlobal)) {
+            return true;
+          }
+        }
+      }
+      return false;
+    };
+    // 可变参 callee 的 va_start 若只在某个固定参数位掩码非零的分支里可达，
+    // 而调用点的固定实参已可证明该位恒为 0，则 callee 永远不会读取任何
+    // vararg；此时可以安全丢弃全部尾部实参。这里只处理可静态证明的
+    // 唯一到达 store 的非逃逸栈槽，不参与 scratch 链一般回溯。
+    auto resolveSingleDominatingStoreValue =
+        [&](llvm::LoadInst *load) -> llvm::Value * {
+      if (load == nullptr || load->isAtomic() || load->isVolatile() ||
+          load->getFunction() == nullptr) {
+        return nullptr;
+      }
+      const llvm::AllocaInst *alloca =
+          underlyingAlloca(load->getPointerOperand());
+      if (alloca == nullptr || !isTrackedConstantOffsetAlloca(alloca)) {
+        return nullptr;
+      }
+      int64_t loadOffset = 0;
+      if (!constantAllocaOffset(load->getPointerOperand(), alloca,
+                                loadOffset)) {
+        return nullptr;
+      }
+      const llvm::DataLayout &layout = Module.getDataLayout();
+      uint64_t loadSize =
+          layout.getTypeStoreSize(load->getType()).getFixedValue();
+      if (loadSize == 0) {
+        return nullptr;
+      }
+      llvm::StoreInst *onlyStore = nullptr;
+      for (llvm::Instruction &inst : llvm::instructions(*load->getFunction())) {
+        auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst);
+        if (store == nullptr || store->isAtomic() || store->isVolatile()) {
+          continue;
+        }
+        if (underlyingAlloca(store->getPointerOperand()) != alloca) {
+          continue;
+        }
+        int64_t storeOffset = 0;
+        if (!constantAllocaOffset(store->getPointerOperand(), alloca,
+                                  storeOffset)) {
+          return nullptr;
+        }
+        uint64_t storeSize =
+            layout.getTypeStoreSize(store->getValueOperand()->getType())
+                .getFixedValue();
+        if (storeSize == 0) {
+          continue;
+        }
+        int64_t loadBegin = loadOffset;
+        int64_t loadEnd = loadOffset + static_cast<int64_t>(loadSize);
+        int64_t storeBegin = storeOffset;
+        int64_t storeEnd = storeOffset + static_cast<int64_t>(storeSize);
+        if (storeBegin < loadEnd && loadBegin < storeEnd) {
+          if (onlyStore != nullptr) {
+            return nullptr;
+          }
+          onlyStore = store;
+        }
+      }
+      if (onlyStore == nullptr ||
+          onlyStore->getValueOperand()->getType() != load->getType()) {
+        return nullptr;
+      }
+      if (!dominatorTree(*load->getFunction()).dominates(onlyStore, load)) {
+        return nullptr;
+      }
+      return onlyStore->getValueOperand();
+    };
+    auto traceEntryGlobal = [&](llvm::Value *value) -> llvm::GlobalVariable * {
+      for (unsigned depth = 0; depth < 32 && value != nullptr; ++depth) {
+        if (auto *argument = llvm::dyn_cast<llvm::Argument>(value)) {
+          unsigned index = argument->getArgNo();
+          if (index < shape.Params.size() &&
+              shape.Params[index].Unit != nullptr) {
+            return shape.Params[index].Unit->Global;
+          }
+          return nullptr;
+        }
+        if (auto *call = llvm::dyn_cast<llvm::CallBase>(value)) {
+          std::optional<NativeRegisterBoundaryInfo> info =
+              parseNativeRegisterBoundary(*call);
+          if (info &&
+              info->Kind == NativeRegisterBoundaryKind::Entry) {
+            return info->Global;
+          }
+          return nullptr;
+        }
+        if (auto *cast = llvm::dyn_cast<llvm::TruncInst>(value)) {
+          value = cast->getOperand(0);
+          continue;
+        }
+        if (auto *cast = llvm::dyn_cast<llvm::ZExtInst>(value)) {
+          value = cast->getOperand(0);
+          continue;
+        }
+        if (auto *cast = llvm::dyn_cast<llvm::SExtInst>(value)) {
+          value = cast->getOperand(0);
+          continue;
+        }
+        if (auto *freeze = llvm::dyn_cast<llvm::FreezeInst>(value)) {
+          value = freeze->getOperand(0);
+          continue;
+        }
+        if (auto *cast = llvm::dyn_cast<llvm::BitCastInst>(value)) {
+          value = cast->getOperand(0);
+          continue;
+        }
+        return nullptr;
+      }
+      return nullptr;
+    };
+    auto canReachBlock = [&](llvm::BasicBlock *from,
+                             llvm::BasicBlock *target) -> bool {
+      if (from == nullptr || target == nullptr) {
+        return false;
+      }
+      if (from == target) {
+        return true;
+      }
+      llvm::SmallVector<llvm::BasicBlock *, 16> worklist{from};
+      llvm::SmallPtrSet<llvm::BasicBlock *, 16> seen;
+      unsigned budget = 256;
+      while (!worklist.empty() && budget-- != 0) {
+        llvm::BasicBlock *block = worklist.pop_back_val();
+        if (block == nullptr || !seen.insert(block).second) {
+          continue;
+        }
+        for (llvm::BasicBlock *successor : llvm::successors(block)) {
+          if (successor == target) {
+            return true;
+          }
+          worklist.push_back(successor);
+        }
+      }
+      return false;
+    };
+    auto provesMaskZero = [&](auto &&self, llvm::Value *value, uint64_t mask,
+                              unsigned depth) -> bool {
+      if (value == nullptr || mask == 0 || depth == 0) {
+        return false;
+      }
+      if (auto *integer = llvm::dyn_cast<llvm::ConstantInt>(value)) {
+        unsigned bits = integer->getBitWidth();
+        if (bits == 0 || bits > 64) {
+          return false;
+        }
+        uint64_t effectiveMask =
+            bits == 64 ? mask : (mask & ((1ULL << bits) - 1ULL));
+        return (integer->getValue().zextOrTrunc(64).getZExtValue() &
+                effectiveMask) == 0;
+      }
+      if (auto *select = llvm::dyn_cast<llvm::SelectInst>(value)) {
+        return self(self, select->getTrueValue(), mask, depth - 1) &&
+               self(self, select->getFalseValue(), mask, depth - 1);
+      }
+      if (auto *zext = llvm::dyn_cast<llvm::ZExtInst>(value)) {
+        return self(self, zext->getOperand(0), mask, depth - 1);
+      }
+      if (auto *trunc = llvm::dyn_cast<llvm::TruncInst>(value)) {
+        unsigned bits = value->getType()->getIntegerBitWidth();
+        uint64_t effectiveMask =
+            bits >= 64 ? mask : (mask & ((1ULL << bits) - 1ULL));
+        if (effectiveMask == 0) {
+          return true;
+        }
+        return self(self, trunc->getOperand(0), effectiveMask, depth - 1);
+      }
+      if (auto *cast = llvm::dyn_cast<llvm::BitCastInst>(value);
+          cast != nullptr && value->getType()->isIntegerTy()) {
+        return self(self, cast->getOperand(0), mask, depth - 1);
+      }
+      if (auto *freeze = llvm::dyn_cast<llvm::FreezeInst>(value)) {
+        return self(self, freeze->getOperand(0), mask, depth - 1);
+      }
+      if (auto *load = llvm::dyn_cast<llvm::LoadInst>(value)) {
+        if (llvm::Value *stored = resolveSingleDominatingStoreValue(load)) {
+          return self(self, stored, mask, depth - 1);
+        }
+        return false;
+      }
+      return false;
+    };
+    auto allCalleeVaStartsUnreachable =
+        [&](llvm::Function *callee) -> bool {
+      if (callee == nullptr || callee->isDeclaration() ||
+          shape.Params.empty()) {
+        return false;
+      }
+      std::vector<std::pair<llvm::GlobalVariable *, uint64_t>> guards;
+      unsigned vaStartCount = 0;
+      llvm::DominatorTree &dt = dominatorTree(*callee);
+      for (llvm::Instruction &inst : llvm::instructions(*callee)) {
+        auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+        if (call == nullptr) {
+          continue;
+        }
+        llvm::Function *called = call->getCalledFunction();
+        if (called == nullptr ||
+            !called->getName().starts_with("llvm.va_start")) {
+          continue;
+        }
+        ++vaStartCount;
+        llvm::BasicBlock *vaBlock = call->getParent();
+        bool matched = false;
+        for (llvm::DomTreeNode *node = dt.getNode(vaBlock);
+             node != nullptr && !matched; node = node->getIDom()) {
+          llvm::BasicBlock *domBlock = node->getBlock();
+          if (domBlock == nullptr || domBlock == vaBlock) {
+            continue;
+          }
+          auto *branch =
+              llvm::dyn_cast<llvm::BranchInst>(domBlock->getTerminator());
+          if (branch == nullptr || !branch->isConditional()) {
+            continue;
+          }
+          llvm::BasicBlock *trueSucc = branch->getSuccessor(0);
+          llvm::BasicBlock *falseSucc = branch->getSuccessor(1);
+          bool trueCan = canReachBlock(trueSucc, vaBlock);
+          bool falseCan = canReachBlock(falseSucc, vaBlock);
+          if (trueCan == falseCan) {
+            continue;
+          }
+          bool viaTrue = trueCan;
+          llvm::Value *condition = branch->getCondition();
+          while (auto *freeze =
+                     llvm::dyn_cast_or_null<llvm::FreezeInst>(condition)) {
+            condition = freeze->getOperand(0);
+          }
+          auto *cmp = llvm::dyn_cast_or_null<llvm::ICmpInst>(condition);
+          if (cmp == nullptr) {
+            continue;
+          }
+          auto predicate = cmp->getPredicate();
+          if (predicate != llvm::ICmpInst::ICMP_EQ &&
+              predicate != llvm::ICmpInst::ICMP_NE) {
+            continue;
+          }
+          llvm::Value *other = nullptr;
+          if (auto *zero =
+                  llvm::dyn_cast<llvm::ConstantInt>(cmp->getOperand(0));
+              zero != nullptr && zero->isZero()) {
+            other = cmp->getOperand(1);
+          } else if (auto *zero =
+                         llvm::dyn_cast<llvm::ConstantInt>(cmp->getOperand(1));
+                     zero != nullptr && zero->isZero()) {
+            other = cmp->getOperand(0);
+          }
+          if (other == nullptr) {
+            continue;
+          }
+          auto *andInst = llvm::dyn_cast<llvm::BinaryOperator>(other);
+          if (andInst == nullptr ||
+              andInst->getOpcode() != llvm::Instruction::And) {
+            continue;
+          }
+          llvm::ConstantInt *mask = nullptr;
+          llvm::Value *argValue = nullptr;
+          if (auto *constant =
+                  llvm::dyn_cast<llvm::ConstantInt>(andInst->getOperand(1))) {
+            mask = constant;
+            argValue = andInst->getOperand(0);
+          } else if (auto *constant = llvm::dyn_cast<llvm::ConstantInt>(
+                         andInst->getOperand(0))) {
+            mask = constant;
+            argValue = andInst->getOperand(1);
+          }
+          if (mask == nullptr || argValue == nullptr || mask->isZero() ||
+              mask->getBitWidth() > 64) {
+            continue;
+          }
+          llvm::GlobalVariable *global = traceEntryGlobal(argValue);
+          if (global == nullptr) {
+            continue;
+          }
+          bool predicateEq = predicate == llvm::ICmpInst::ICMP_EQ;
+          bool requiresNonZero =
+              (viaTrue && !predicateEq) || (!viaTrue && predicateEq);
+          if (!requiresNonZero) {
+            continue;
+          }
+          guards.emplace_back(global, mask->getZExtValue());
+          matched = true;
+        }
+        if (!matched) {
+          return false;
+        }
+      }
+      if (vaStartCount == 0) {
+        return false;
+      }
+      for (const auto &[global, mask] : guards) {
+        const NativeSignatureSlot *slot = nullptr;
+        for (const NativeSignatureSlot &param : shape.Params) {
+          if (param.Unit != nullptr && param.Unit->Global == global) {
+            if (slot != nullptr) {
+              slot = nullptr;
+              break;
+            }
+            slot = &param;
+          }
+        }
+        if (slot == nullptr) {
+          return false;
+        }
+        llvm::Value *fixedValue = nullptr;
+        unsigned matches = 0;
+        for (llvm::CallInst *node : callIns) {
+          std::optional<NativeRegisterBoundaryInfo> info =
+              parseNativeRegisterBoundary(*node);
+          if (!info || info->Global != global || info->Value == nullptr) {
+            continue;
+          }
+          if (info->BitOffset > slot->OffsetBits ||
+              info->BitOffset + info->BitWidth <
+                  slot->OffsetBits + slot->SizeBits ||
+              !info->Value->getType()->isIntegerTy()) {
+            continue;
+          }
+          fixedValue = info->Value;
+          ++matches;
+        }
+        if (matches != 1 || fixedValue == nullptr ||
+            !provesMaskZero(provesMaskZero, fixedValue, mask, 16)) {
+          return false;
+        }
+      }
+      return true;
+    };
+    if (!externalCallee && calleeBody != nullptr && !tails.empty() &&
+        allCalleeVaStartsUnreachable(calleeBody)) {
+      tails.clear();
+    }
+    // O2 chcon::diropen: `or $0x90900,%edx; mov %edx,%esi; call open_safer`
+    // 把算好的 flags 留在 RDX，RDX 的 call_in 与固定参 RSI 的 call_in 是
+    // 同一个 SSA 值。这个尾部 GP 槽只是已消费的临时/中转寄存器，不能当成
+    // 第 3 个变参。只裁尾部连续的这类槽：后面若还有独立计算的新变参槽
+    // （例如 RDX 已消费但 RCX 是新值），整段保留。
+    size_t gpTailCount = 0;
+    while (gpTailCount < tails.size() && !tails[gpTailCount].Float) {
+      ++gpTailCount;
+    }
+    if (!varArgCounts || varArgCounts->Int < 0) {
+      while (gpTailCount > 0) {
+        const size_t currentIndex = gpTailCount - 1;
+        const TailGroup &tail = tails[currentIndex];
+        const bool onlyFixedArgumentValues =
+            !tail.Sources.empty() &&
+            llvm::all_of(tail.Sources, [&](const auto &source) {
+              return fixedArgumentValues.count(source.first) != 0;
+            });
+        bool removable = onlyFixedArgumentValues;
+        if (!removable && !externalCallee) {
+          bool sawMeaningfulSource = false;
+          bool allSourcesRemovable = true;
+          for (const auto &source : tail.Sources) {
+            llvm::Value *value = source.first;
+            if (value == nullptr ||
+                llvm::isa<llvm::UndefValue>(value) ||
+                llvm::isa<llvm::PoisonValue>(value)) {
+              continue;
+            }
+            if (auto *integer =
+                    llvm::dyn_cast<llvm::ConstantInt>(value);
+                integer != nullptr && integer->isZero()) {
+              continue;
+            }
+            sawMeaningfulSource = true;
+            if (fixedArgumentValues.count(value) != 0) {
+              continue;
+            }
+            bool conflictsWithEarlierTail = false;
+            for (size_t index = 0; index < currentIndex; ++index) {
+              for (const auto &earlier : tails[index].Sources) {
+                if (earlier.first == value) {
+                  conflictsWithEarlierTail = true;
+                  break;
+                }
+              }
+              if (conflictsWithEarlierTail) {
+                break;
+              }
+            }
+            if (!conflictsWithEarlierTail) {
+              // 一般 scratch 链只允许来自固定实参计算链；更早的 vararg
+              // tail 不再作为通用表达式树 root。
+              if (isAllowedScratchInstruction(value) &&
+                  fixedScratchValues.count(value) != 0 &&
+                  usedOnlyByArgumentChain(value, fixedChainValues,
+                                          tail.Global)) {
+                continue;
+              }
+              if (auto *integer =
+                      llvm::dyn_cast<llvm::ConstantInt>(value);
+                  integer != nullptr &&
+                  constantMatchesFixedSelectArmDifference(
+                      integer->getValue())) {
+                continue;
+              }
+              // 对更早 vararg tail 只接受 cmov/select 的二元位运算分支臂：
+              // 更早 tail 本身是同块 select，候选值恰为一个 and/or/xor 臂，
+              // 且该臂只被当前 select 与当前调用点边界使用。
+              if (matchesEarlierTailSelectArm(value, currentIndex,
+                                              tail.Global)) {
+                continue;
+              }
+            }
+            allSourcesRemovable = false;
+            break;
+          }
+          removable = sawMeaningfulSource && allSourcesRemovable;
+        }
+        if (!removable) {
+          break;
+        }
+        tails.erase(tails.begin() +
+                    static_cast<std::ptrdiff_t>(currentIndex));
+        --gpTailCount;
       }
     }
     unsigned integerTailCount = 0;
@@ -4272,7 +5195,8 @@ private:
       args.push_back(arg);
     }
     if (shape->VarArg) {
-      appendVarArgTails(builder, callIns, &call, *shape, externalCallee, args);
+      appendVarArgTails(builder, callIns, callOuts, &call, newCallee, *shape,
+                        externalCallee, args);
     }
     llvm::CallInst *newCall = builder.CreateCall(newCallee, args);
     newCall->setCallingConv(call.getCallingConv());

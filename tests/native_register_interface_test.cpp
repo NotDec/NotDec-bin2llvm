@@ -1424,8 +1424,928 @@ bool testInternalVarArgKeepsIndependentComputedTail() {
   ok &= expect(call != nullptr && call->arg_size() == 3,
                "independent RDX vararg was dropped by the trailing-trim rule");
   return ok && verifyOk(
+                    module,
+                    "module failed verifier after internal vararg independent tail test");
+}
+
+// 正例（O0 sort::dup_safer_flag 形态）：固定参 RSI 由 `and + icmp eq +
+// select` 算出，真实变参 RDX=3 在 RDX 槽，尾槽 RCX 只是同一条件链里的 and
+// 中间值。RCX 是尾部连续 scratch，应被裁掉，同时保留前面真实的 RDX=3。
+bool testInternalVarArgDropsFixedArgConditionScratchTail() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-internal-vararg-condition-scratch", context);
+  InternalVarArgInterfaceFixture fixture =
+      buildInternalVarArgInterfaceFixture(module, "condition_scratch_callee");
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::Function *caller = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false),
+      llvm::GlobalValue::ExternalLinkage, "caller_condition_scratch", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Value *raw =
+      loadRegister(builder, fixture.Rdx, "RDX", "raw.entry");
+  llvm::Value *mask =
+      builder.CreateAnd(raw, llvm::ConstantInt::get(i64Type, 524288), "mask");
+  llvm::Value *isZero = builder.CreateICmpEQ(
+      mask, llvm::ConstantInt::get(i64Type, 0), "mask.zero");
+  llvm::Value *flags = builder.CreateSelect(
+      isZero, llvm::ConstantInt::get(i64Type, 0),
+      llvm::ConstantInt::get(i64Type, 1030), "flags");
+  llvm::GlobalVariable *rcx = module.getGlobalVariable("RCX", true);
+  storeRegister(builder, fixture.Rdi,
+                llvm::ConstantInt::get(i64Type, 4096), "RDI");
+  storeRegister(builder, fixture.Rsi, flags, "RSI");
+  storeRegister(builder, fixture.Rdx,
+                llvm::ConstantInt::get(i64Type, 3), "RDX");
+  storeRegister(builder, rcx, mask, "RCX");
+  storeRegister(builder, fixture.Rax, llvm::ConstantInt::get(i64Type, 0),
+                "RAX");
+  builder.CreateCall(fixture.Callee,
+                     {llvm::ConstantInt::get(i64Type, 0),
+                      llvm::ConstantInt::get(i64Type, 0)});
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  caller = module.getFunction("caller_condition_scratch");
+  llvm::Function *callee = module.getFunction("condition_scratch_callee");
+  llvm::CallBase *call =
+      caller != nullptr ? findCallTo(*caller, "condition_scratch_callee")
+                        : nullptr;
+  bool ok = expect(caller != nullptr && callee != nullptr && call != nullptr,
+                   "condition-scratch internal vararg callsite disappeared");
+  ok &= expect(callee != nullptr &&
+                   callee->getFunctionType()->getNumParams() == 2,
+               "condition-scratch callee lost fixed parameters");
+  ok &= expect(call != nullptr && call->arg_size() == 3,
+               "fixed-argument condition scratch tail was not trimmed");
+  if (call != nullptr && call->arg_size() == 3) {
+    auto *tail = llvm::dyn_cast<llvm::ConstantInt>(call->getArgOperand(2));
+    ok &= expect(tail != nullptr && tail->getSExtValue() == 3,
+                 "condition-scratch trim dropped the real RDX vararg");
+  }
+  return ok &&
+         verifyOk(module,
+                  "module failed verifier after condition scratch tail test");
+}
+
+// 正例（Os/shred::direct_mode 形态）：RDX 是真实的 select 计算变参，RCX 是
+// 同一条 select 计算链里的另一分支 `or %fd, 16384` 残留；只裁末尾 RCX。
+bool testInternalVarArgDropsSelectArmScratchTail() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-internal-vararg-select-arm", context);
+  InternalVarArgInterfaceFixture fixture =
+      buildInternalVarArgInterfaceFixture(module, "select_arm_callee");
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::Function *caller = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false),
+      llvm::GlobalValue::ExternalLinkage, "caller_select_arm", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Value *raw =
+      loadRegister(builder, fixture.Rdx, "RDX", "raw.entry");
+  llvm::Value *withDirect =
+      builder.CreateOr(raw, llvm::ConstantInt::get(i64Type, 16384),
+                       "direct.flags");
+  llvm::Value *withoutDirect =
+      builder.CreateAnd(raw, llvm::ConstantInt::get(i64Type, 2147467263),
+                        "nondirect.flags");
+  llvm::Value *cond = builder.CreateICmpEQ(
+      raw, llvm::ConstantInt::get(i64Type, 0), "raw.zero");
+  llvm::Value *selected =
+      builder.CreateSelect(cond, withoutDirect, withDirect, "selected.flags");
+  llvm::GlobalVariable *rcx = module.getGlobalVariable("RCX", true);
+  storeRegister(builder, fixture.Rdi,
+                llvm::ConstantInt::get(i64Type, 4096), "RDI");
+  storeRegister(builder, fixture.Rsi,
+                llvm::ConstantInt::get(i64Type, 4), "RSI");
+  storeRegister(builder, fixture.Rdx, selected, "RDX");
+  storeRegister(builder, rcx, withDirect, "RCX");
+  storeRegister(builder, fixture.Rax, llvm::ConstantInt::get(i64Type, 0),
+                "RAX");
+  builder.CreateCall(fixture.Callee,
+                     {llvm::ConstantInt::get(i64Type, 0),
+                      llvm::ConstantInt::get(i64Type, 0)});
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  caller = module.getFunction("caller_select_arm");
+  llvm::Function *callee = module.getFunction("select_arm_callee");
+  llvm::CallBase *call =
+      caller != nullptr ? findCallTo(*caller, "select_arm_callee") : nullptr;
+  bool ok = expect(caller != nullptr && callee != nullptr && call != nullptr,
+                   "select-arm internal vararg callsite disappeared");
+  ok &= expect(callee != nullptr &&
+                   callee->getFunctionType()->getNumParams() == 2,
+               "select-arm callee lost fixed parameters");
+  ok &= expect(call != nullptr && call->arg_size() == 3,
+               "select-arm scratch tail was not trimmed from the end");
+  return ok && verifyOk(
                    module,
-                   "module failed verifier after internal vararg independent tail test");
+                   "module failed verifier after select arm scratch test");
+}
+
+// 正例（O0 chcon::diropen 形态）：固定参 flags 先经 select 计算并 spill 到
+// 局部栈槽；尾槽 RDX 是条件 `and` 中间量、RCX 是 select 两常量分支的差异
+// 常量 0x20000（cmovne 残留）。两个尾部 GP scratch 都应裁掉，调用点只剩 2
+// 个固定参数。
+bool testInternalVarArgDropsSelectDifferenceConstantScratchTail() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-internal-vararg-select-diff-const", context);
+  InternalVarArgInterfaceFixture fixture =
+      buildInternalVarArgInterfaceFixture(module, "select_diff_callee");
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::Function *caller = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false),
+      llvm::GlobalValue::ExternalLinkage, "caller_select_diff", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Value *raw =
+      loadRegister(builder, fixture.Rdx, "RDX", "raw.entry");
+  llvm::Value *condBit =
+      builder.CreateAnd(raw, llvm::ConstantInt::get(i64Type, 16), "cond.bit");
+  llvm::Value *isZero = builder.CreateICmpEQ(
+      condBit, llvm::ConstantInt::get(i64Type, 0), "cond.zero");
+  llvm::Value *flags = builder.CreateSelect(
+      isZero, llvm::ConstantInt::get(i64Type, 592128),
+      llvm::ConstantInt::get(i64Type, 723200), "flags");
+  llvm::AllocaInst *slot =
+      builder.CreateAlloca(i64Type, nullptr, "flags.slot");
+  builder.CreateStore(flags, slot);
+  llvm::Value *loadedFlags = builder.CreateLoad(i64Type, slot, "flags.load");
+  // 0x20000 必须真正作为固定实参计算链上的整数常量操作数出现（provenance）。
+  llvm::Value *diffProbe =
+      builder.CreateAnd(raw, llvm::ConstantInt::get(i64Type, 131072),
+                        "diff.probe");
+  llvm::Value *fixedFlags =
+      builder.CreateXor(loadedFlags, diffProbe, "fixed.flags");
+  llvm::GlobalVariable *rcx = module.getGlobalVariable("RCX", true);
+  storeRegister(builder, fixture.Rdi,
+                llvm::ConstantInt::get(i64Type, 4096), "RDI");
+  storeRegister(builder, fixture.Rsi, fixedFlags, "RSI");
+  storeRegister(builder, fixture.Rdx, condBit, "RDX");
+  storeRegister(builder, rcx, llvm::ConstantInt::get(i64Type, 131072),
+                "RCX");
+  storeRegister(builder, fixture.Rax, llvm::ConstantInt::get(i64Type, 0),
+                "RAX");
+  builder.CreateCall(fixture.Callee,
+                     {llvm::ConstantInt::get(i64Type, 0),
+                      llvm::ConstantInt::get(i64Type, 0)});
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  caller = module.getFunction("caller_select_diff");
+  llvm::Function *callee = module.getFunction("select_diff_callee");
+  llvm::CallBase *call =
+      caller != nullptr ? findCallTo(*caller, "select_diff_callee") : nullptr;
+  bool ok = expect(caller != nullptr && callee != nullptr && call != nullptr,
+                   "select-diff internal vararg callsite disappeared");
+  ok &= expect(callee != nullptr &&
+                   callee->getFunctionType()->getNumParams() == 2,
+               "select-diff callee lost fixed parameters");
+  ok &= expect(call != nullptr && call->arg_size() == 2,
+               "select-difference constant scratch tails were not trimmed");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after select-diff scratch test");
+}
+
+// 反例：scratch 形态的 RDX 后面还有独立新变参 RCX=7 时，尾部裁剪必须立刻
+// 停止，RDX 与 RCX 都保留（不能因为 RDX 是条件链中间量就裁它）。
+bool testInternalVarArgKeepsScratchTailBeforeRealTail() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-internal-vararg-scratch-before-real",
+                      context);
+  InternalVarArgInterfaceFixture fixture =
+      buildInternalVarArgInterfaceFixture(module, "scratch_before_real_callee");
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::Function *caller = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false),
+      llvm::GlobalValue::ExternalLinkage, "caller_scratch_before_real",
+      module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Value *raw =
+      loadRegister(builder, fixture.Rdx, "RDX", "raw.entry");
+  llvm::Value *mask =
+      builder.CreateAnd(raw, llvm::ConstantInt::get(i64Type, 524288), "mask");
+  llvm::Value *isZero = builder.CreateICmpEQ(
+      mask, llvm::ConstantInt::get(i64Type, 0), "mask.zero");
+  llvm::Value *flags = builder.CreateSelect(
+      isZero, llvm::ConstantInt::get(i64Type, 0),
+      llvm::ConstantInt::get(i64Type, 1030), "flags");
+  llvm::GlobalVariable *rcx = module.getGlobalVariable("RCX", true);
+  storeRegister(builder, fixture.Rdi,
+                llvm::ConstantInt::get(i64Type, 4096), "RDI");
+  storeRegister(builder, fixture.Rsi, flags, "RSI");
+  storeRegister(builder, fixture.Rdx, mask, "RDX");
+  storeRegister(builder, rcx, llvm::ConstantInt::get(i64Type, 7), "RCX");
+  storeRegister(builder, fixture.Rax, llvm::ConstantInt::get(i64Type, 0),
+                "RAX");
+  builder.CreateCall(fixture.Callee,
+                     {llvm::ConstantInt::get(i64Type, 0),
+                      llvm::ConstantInt::get(i64Type, 0)});
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  caller = module.getFunction("caller_scratch_before_real");
+  llvm::Function *callee = module.getFunction("scratch_before_real_callee");
+  llvm::CallBase *call =
+      caller != nullptr
+          ? findCallTo(*caller, "scratch_before_real_callee")
+          : nullptr;
+  bool ok = expect(caller != nullptr && callee != nullptr && call != nullptr,
+                   "scratch-before-real callsite disappeared");
+  ok &= expect(call != nullptr && call->arg_size() == 4,
+               "trailing trim dropped a scratch-like tail before a real tail");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after scratch-before-real test");
+}
+
+// 反例（open_safer(path, flags, 0600) 形态）：固定 flags 用 select 常量
+// 计算，但尾部常量模式 384 (0600) 与 select 分支差异 0x20000 不相等，是
+// 真实变参，必须保留。
+bool testInternalVarArgKeepsConstantModeVarArg() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-internal-vararg-constant-mode", context);
+  InternalVarArgInterfaceFixture fixture =
+      buildInternalVarArgInterfaceFixture(module, "constant_mode_callee");
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::Function *caller = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false),
+      llvm::GlobalValue::ExternalLinkage, "caller_constant_mode", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Value *raw =
+      loadRegister(builder, fixture.Rdx, "RDX", "raw.entry");
+  llvm::Value *condBit =
+      builder.CreateAnd(raw, llvm::ConstantInt::get(i64Type, 16), "cond.bit");
+  llvm::Value *isZero = builder.CreateICmpEQ(
+      condBit, llvm::ConstantInt::get(i64Type, 0), "cond.zero");
+  llvm::Value *flags = builder.CreateSelect(
+      isZero, llvm::ConstantInt::get(i64Type, 592128),
+      llvm::ConstantInt::get(i64Type, 723200), "flags");
+  storeRegister(builder, fixture.Rdi,
+                llvm::ConstantInt::get(i64Type, 4096), "RDI");
+  storeRegister(builder, fixture.Rsi, flags, "RSI");
+  storeRegister(builder, fixture.Rdx,
+                llvm::ConstantInt::get(i64Type, 384), "RDX");
+  storeRegister(builder, fixture.Rax, llvm::ConstantInt::get(i64Type, 0),
+                "RAX");
+  builder.CreateCall(fixture.Callee,
+                     {llvm::ConstantInt::get(i64Type, 0),
+                      llvm::ConstantInt::get(i64Type, 0)});
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  caller = module.getFunction("caller_constant_mode");
+  llvm::Function *callee = module.getFunction("constant_mode_callee");
+  llvm::CallBase *call =
+      caller != nullptr ? findCallTo(*caller, "constant_mode_callee") : nullptr;
+  bool ok = expect(caller != nullptr && callee != nullptr && call != nullptr,
+                   "constant-mode callsite disappeared");
+  ok &= expect(call != nullptr && call->arg_size() == 3,
+               "real constant mode vararg (0600) was trimmed");
+  if (call != nullptr && call->arg_size() == 3) {
+    auto *mode = llvm::dyn_cast<llvm::ConstantInt>(call->getArgOperand(2));
+    ok &= expect(mode != nullptr && mode->getSExtValue() == 384,
+                 "constant mode vararg value changed");
+  }
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after constant mode vararg test");
+}
+
+// 反例（printf("%d %d", x, x) 形态）：两个尾槽携带同一个计算值 x，不能
+// 因为 x 参与过中间的 bit 运算就裁掉结尾那份真实变参。
+bool testInternalVarArgKeepsDuplicateVarArgValue() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-internal-vararg-duplicate", context);
+  InternalVarArgInterfaceFixture fixture =
+      buildInternalVarArgInterfaceFixture(module, "duplicate_vararg_callee");
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::Function *caller = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false),
+      llvm::GlobalValue::ExternalLinkage, "caller_duplicate_vararg", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Value *raw =
+      loadRegister(builder, fixture.Rdx, "RDX", "raw.entry");
+  llvm::Value *x =
+      builder.CreateAnd(raw, llvm::ConstantInt::get(i64Type, 7), "arg.x");
+  llvm::GlobalVariable *rcx = module.getGlobalVariable("RCX", true);
+  storeRegister(builder, fixture.Rdi,
+                llvm::ConstantInt::get(i64Type, 4096), "RDI");
+  storeRegister(builder, fixture.Rsi,
+                llvm::ConstantInt::get(i64Type, 42), "RSI");
+  storeRegister(builder, fixture.Rdx, x, "RDX");
+  storeRegister(builder, rcx, x, "RCX");
+  storeRegister(builder, fixture.Rax, llvm::ConstantInt::get(i64Type, 0),
+                "RAX");
+  builder.CreateCall(fixture.Callee,
+                     {llvm::ConstantInt::get(i64Type, 0),
+                      llvm::ConstantInt::get(i64Type, 0)});
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  caller = module.getFunction("caller_duplicate_vararg");
+  llvm::Function *callee = module.getFunction("duplicate_vararg_callee");
+  llvm::CallBase *call =
+      caller != nullptr ? findCallTo(*caller, "duplicate_vararg_callee")
+                        : nullptr;
+  bool ok = expect(caller != nullptr && callee != nullptr && call != nullptr,
+                   "duplicate-vararg callsite disappeared");
+  ok &= expect(call != nullptr && call->arg_size() == 4,
+               "duplicate vararg values were trimmed as scratch");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after duplicate vararg test");
+}
+
+// 反例：显式 callsite hint `vararg_int_args=1` 必须覆盖静态尾部 scratch
+// 启发式，保留这个（启发式会裁掉的）尾部槽。
+bool testInternalVarArgHintOverridesScratchHeuristic() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-internal-vararg-hint-override", context);
+  InternalVarArgInterfaceFixture fixture =
+      buildInternalVarArgInterfaceFixture(module, "hint_override_callee");
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::Function *caller = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false),
+      llvm::GlobalValue::ExternalLinkage, "caller_hint_override", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Value *raw =
+      loadRegister(builder, fixture.Rdx, "RDX", "raw.entry");
+  llvm::Value *mask =
+      builder.CreateAnd(raw, llvm::ConstantInt::get(i64Type, 524288), "mask");
+  llvm::Value *isZero = builder.CreateICmpEQ(
+      mask, llvm::ConstantInt::get(i64Type, 0), "mask.zero");
+  llvm::Value *flags = builder.CreateSelect(
+      isZero, llvm::ConstantInt::get(i64Type, 0),
+      llvm::ConstantInt::get(i64Type, 1030), "flags");
+  storeRegister(builder, fixture.Rdi,
+                llvm::ConstantInt::get(i64Type, 4096), "RDI");
+  storeRegister(builder, fixture.Rsi, flags, "RSI");
+  storeRegister(builder, fixture.Rdx, mask, "RDX");
+  storeRegister(builder, fixture.Rax, llvm::ConstantInt::get(i64Type, 0),
+                "RAX");
+  builder.CreateCall(fixture.Callee,
+                     {llvm::ConstantInt::get(i64Type, 0),
+                      llvm::ConstantInt::get(i64Type, 0)});
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeCallsiteHint hint;
+  hint.Caller = "caller_hint_override";
+  hint.Callee = "hint_override_callee";
+  hint.Block = "entry";
+  hint.Occurrence = 0;
+  hint.VarArgIntArgs = 1;
+  notdec::bin2llvm::NativeLocalRegisterSSAOptions localOptions;
+  localOptions.CallsiteHints.push_back(hint);
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module, localOptions);
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteOptions rewriteOptions;
+  rewriteOptions.CallsiteHints.push_back(hint);
+  notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module,
+                                                      rewriteOptions);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  caller = module.getFunction("caller_hint_override");
+  llvm::Function *callee = module.getFunction("hint_override_callee");
+  llvm::CallBase *call =
+      caller != nullptr ? findCallTo(*caller, "hint_override_callee") : nullptr;
+  bool ok = expect(caller != nullptr && callee != nullptr && call != nullptr,
+                   "hint-override callsite disappeared");
+  ok &= expect(call != nullptr && call->arg_size() == 3,
+               "vararg_int_args hint was overridden by scratch heuristic");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after hint override vararg test");
+}
+
+// 反例（B2 provenance）：真实 mode=0600 (384 = 0x180) 恰好等于 select
+// 两常量分支 0x40 ^ 0x1c0 的差异位，但 384 没有出现在固定实参计算链的
+// 常量操作数中，必须保留为真实变参。
+bool testInternalVarArgKeepsUnrelatedConstantMatchingSelectDiff() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-internal-vararg-unrelated-select-diff",
+                      context);
+  InternalVarArgInterfaceFixture fixture = buildInternalVarArgInterfaceFixture(
+      module, "unrelated_select_diff_callee");
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::Function *caller = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false),
+      llvm::GlobalValue::ExternalLinkage, "caller_unrelated_select_diff",
+      module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Value *raw =
+      loadRegister(builder, fixture.Rdx, "RDX", "raw.entry");
+  llvm::Value *condBit =
+      builder.CreateAnd(raw, llvm::ConstantInt::get(i64Type, 16), "cond.bit");
+  llvm::Value *isZero = builder.CreateICmpEQ(
+      condBit, llvm::ConstantInt::get(i64Type, 0), "cond.zero");
+  llvm::Value *flags = builder.CreateSelect(
+      isZero, llvm::ConstantInt::get(i64Type, 64),
+      llvm::ConstantInt::get(i64Type, 448), "flags");
+  storeRegister(builder, fixture.Rdi,
+                llvm::ConstantInt::get(i64Type, 4096), "RDI");
+  storeRegister(builder, fixture.Rsi, flags, "RSI");
+  storeRegister(builder, fixture.Rdx,
+                llvm::ConstantInt::get(i64Type, 384), "RDX");
+  storeRegister(builder, fixture.Rax, llvm::ConstantInt::get(i64Type, 0),
+                "RAX");
+  builder.CreateCall(fixture.Callee,
+                     {llvm::ConstantInt::get(i64Type, 0),
+                      llvm::ConstantInt::get(i64Type, 0)});
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  caller = module.getFunction("caller_unrelated_select_diff");
+  llvm::Function *callee =
+      module.getFunction("unrelated_select_diff_callee");
+  llvm::CallBase *call =
+      caller != nullptr
+          ? findCallTo(*caller, "unrelated_select_diff_callee")
+          : nullptr;
+  bool ok = expect(caller != nullptr && callee != nullptr && call != nullptr,
+                   "unrelated select-diff callsite disappeared");
+  ok &= expect(call != nullptr && call->arg_size() == 3,
+               "real mode=0600 vararg matching select diff without provenance "
+               "was trimmed");
+  if (call != nullptr && call->arg_size() == 3) {
+    auto *mode = llvm::dyn_cast<llvm::ConstantInt>(call->getArgOperand(2));
+    ok &= expect(mode != nullptr && mode->getSExtValue() == 384,
+                 "mode=0600 vararg value changed");
+  }
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after unrelated select-diff test");
+}
+
+// 反例（B1）：栈槽先存旧值 %w=or(%v,1)，随后被 flags 的 store 覆盖；load
+// 只应看到最近一条 store，不能把被覆盖 store 里的 %v 当成固定实参链 scratch。
+bool testInternalVarArgKeepsTailFromOverwrittenAllocaStore() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-internal-vararg-overwritten-slot", context);
+  InternalVarArgInterfaceFixture fixture = buildInternalVarArgInterfaceFixture(
+      module, "overwritten_slot_callee");
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *i8Type = llvm::Type::getInt8Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  llvm::FunctionCallee keep = module.getOrInsertFunction(
+      "notdec.register.native_frame.keep",
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {ptrType},
+                              false));
+  llvm::Function *caller = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false),
+      llvm::GlobalValue::ExternalLinkage, "caller_overwritten_slot", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::IRBuilder<> builder(entry);
+  auto *frameType = llvm::ArrayType::get(i8Type, 64);
+  llvm::AllocaInst *frame =
+      builder.CreateAlloca(frameType, nullptr, "notdec_stack.native");
+  builder.CreateCall(keep, {frame});
+  llvm::Value *slot = builder.CreateInBoundsGEP(
+      i8Type, frame, llvm::ConstantInt::get(i64Type, 0), "flags.slot");
+  llvm::Value *raw =
+      loadRegister(builder, fixture.Rdx, "RDX", "raw.entry");
+  llvm::Value *v =
+      builder.CreateAnd(raw, llvm::ConstantInt::get(i64Type, 7), "v");
+  llvm::Value *w =
+      builder.CreateOr(v, llvm::ConstantInt::get(i64Type, 1), "w");
+  llvm::Value *condBit =
+      builder.CreateAnd(raw, llvm::ConstantInt::get(i64Type, 16), "cond.bit");
+  llvm::Value *isZero = builder.CreateICmpEQ(
+      condBit, llvm::ConstantInt::get(i64Type, 0), "cond.zero");
+  llvm::Value *flags = builder.CreateSelect(
+      isZero, llvm::ConstantInt::get(i64Type, 0),
+      llvm::ConstantInt::get(i64Type, 1030), "flags");
+  builder.CreateStore(w, slot);
+  builder.CreateStore(flags, slot);
+  llvm::Value *loadedFlags = builder.CreateLoad(i64Type, slot, "flags.load");
+  storeRegister(builder, fixture.Rdi,
+                llvm::ConstantInt::get(i64Type, 4096), "RDI");
+  storeRegister(builder, fixture.Rsi, loadedFlags, "RSI");
+  storeRegister(builder, fixture.Rdx, v, "RDX");
+  storeRegister(builder, fixture.Rax, llvm::ConstantInt::get(i64Type, 0),
+                "RAX");
+  builder.CreateCall(fixture.Callee,
+                     {llvm::ConstantInt::get(i64Type, 0),
+                      llvm::ConstantInt::get(i64Type, 0)});
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  caller = module.getFunction("caller_overwritten_slot");
+  llvm::Function *callee = module.getFunction("overwritten_slot_callee");
+  llvm::CallBase *call =
+      caller != nullptr ? findCallTo(*caller, "overwritten_slot_callee")
+                        : nullptr;
+  bool ok = expect(caller != nullptr && callee != nullptr && call != nullptr,
+                   "overwritten-slot callsite disappeared");
+  ok &= expect(call != nullptr && call->arg_size() == 3,
+               "overwritten alloca store made real RDX vararg look like "
+               "fixed-argument scratch");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after overwritten-slot test");
+}
+
+// 反例（B1）：load 在 entry 块，而覆盖同一栈槽的 store 在调用后的另一个块；
+// 严格同块到达定值不能跨块收集 store，因此 %v 作为真实尾参必须保留。
+bool testInternalVarArgKeepsTailFromCrossBlockAllocaStore() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-internal-vararg-cross-block-slot", context);
+  InternalVarArgInterfaceFixture fixture = buildInternalVarArgInterfaceFixture(
+      module, "cross_block_slot_callee");
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *i8Type = llvm::Type::getInt8Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  llvm::FunctionCallee keep = module.getOrInsertFunction(
+      "notdec.register.native_frame.keep",
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {ptrType},
+                              false));
+  llvm::Function *caller = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false),
+      llvm::GlobalValue::ExternalLinkage, "caller_cross_block_slot", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::BasicBlock *storeBlock =
+      llvm::BasicBlock::Create(context, "store", caller);
+  llvm::BasicBlock *exit =
+      llvm::BasicBlock::Create(context, "exit", caller);
+  llvm::IRBuilder<> entryBuilder(entry);
+  auto *frameType = llvm::ArrayType::get(i8Type, 64);
+  llvm::AllocaInst *frame =
+      entryBuilder.CreateAlloca(frameType, nullptr, "notdec_stack.native");
+  entryBuilder.CreateCall(keep, {frame});
+  llvm::Value *slot = entryBuilder.CreateInBoundsGEP(
+      i8Type, frame, llvm::ConstantInt::get(i64Type, 0), "flags.slot");
+  llvm::Value *raw =
+      loadRegister(entryBuilder, fixture.Rdx, "RDX", "raw.entry");
+  llvm::Value *v =
+      entryBuilder.CreateAnd(raw, llvm::ConstantInt::get(i64Type, 7), "v");
+  llvm::Value *w =
+      entryBuilder.CreateOr(v, llvm::ConstantInt::get(i64Type, 1), "w");
+  llvm::Value *loaded =
+      entryBuilder.CreateLoad(i64Type, slot, "flags.load");
+  storeRegister(entryBuilder, fixture.Rdi,
+                llvm::ConstantInt::get(i64Type, 4096), "RDI");
+  storeRegister(entryBuilder, fixture.Rsi, loaded, "RSI");
+  storeRegister(entryBuilder, fixture.Rdx, v, "RDX");
+  storeRegister(entryBuilder, fixture.Rax, llvm::ConstantInt::get(i64Type, 0),
+                "RAX");
+  entryBuilder.CreateCall(fixture.Callee,
+                          {llvm::ConstantInt::get(i64Type, 0),
+                           llvm::ConstantInt::get(i64Type, 0)});
+  llvm::Value *branchCond = entryBuilder.CreateICmpEQ(
+      raw, llvm::ConstantInt::get(i64Type, 0), "branch.cond");
+  entryBuilder.CreateCondBr(branchCond, storeBlock, exit);
+
+  llvm::IRBuilder<> storeBuilder(storeBlock);
+  storeBuilder.CreateStore(w, slot);
+  storeBuilder.CreateBr(exit);
+  llvm::IRBuilder<> exitBuilder(exit);
+  exitBuilder.CreateRetVoid();
+
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  caller = module.getFunction("caller_cross_block_slot");
+  llvm::Function *callee = module.getFunction("cross_block_slot_callee");
+  llvm::CallBase *call =
+      caller != nullptr ? findCallTo(*caller, "cross_block_slot_callee")
+                        : nullptr;
+  bool ok = expect(caller != nullptr && callee != nullptr && call != nullptr,
+                   "cross-block-slot callsite disappeared");
+  ok &= expect(call != nullptr && call->arg_size() == 3,
+               "cross-block alloca store made real RDX vararg look like "
+               "fixed-argument scratch");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after cross-block-slot test");
+}
+
+// 反例（B3）：shred 形态的 select 分支臂还在另一个调用点被使用，不能在当前
+// 调用点把它当 scratch 裁掉。
+bool testInternalVarArgKeepsEarlierTailSelectArmUsedByOtherCallsite() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-internal-vararg-arm-other-callsite", context);
+  InternalVarArgInterfaceFixture fixture = buildInternalVarArgInterfaceFixture(
+      module, "arm_other_callsite_callee");
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::Function *caller = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false),
+      llvm::GlobalValue::ExternalLinkage, "caller_arm_other_callsite",
+      module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Value *raw =
+      loadRegister(builder, fixture.Rdx, "RDX", "raw.entry");
+  llvm::Value *withDirect =
+      builder.CreateOr(raw, llvm::ConstantInt::get(i64Type, 16384),
+                       "direct.flags");
+  llvm::Value *withoutDirect =
+      builder.CreateAnd(raw, llvm::ConstantInt::get(i64Type, 2147467263),
+                        "nondirect.flags");
+  llvm::Value *cond = builder.CreateICmpEQ(
+      raw, llvm::ConstantInt::get(i64Type, 0), "raw.zero");
+  llvm::Value *selected =
+      builder.CreateSelect(cond, withoutDirect, withDirect, "selected.flags");
+  llvm::GlobalVariable *rcx = module.getGlobalVariable("RCX", true);
+  storeRegister(builder, fixture.Rdi,
+                llvm::ConstantInt::get(i64Type, 4096), "RDI");
+  storeRegister(builder, fixture.Rsi,
+                llvm::ConstantInt::get(i64Type, 4), "RSI");
+  storeRegister(builder, fixture.Rdx, selected, "RDX");
+  storeRegister(builder, rcx, withDirect, "RCX");
+  storeRegister(builder, fixture.Rax, llvm::ConstantInt::get(i64Type, 0),
+                "RAX");
+  builder.CreateCall(fixture.Callee,
+                     {llvm::ConstantInt::get(i64Type, 0),
+                      llvm::ConstantInt::get(i64Type, 0)});
+  storeRegister(builder, fixture.Rdi,
+                llvm::ConstantInt::get(i64Type, 4096), "RDI");
+  storeRegister(builder, fixture.Rsi,
+                llvm::ConstantInt::get(i64Type, 4), "RSI");
+  storeRegister(builder, fixture.Rdx, withDirect, "RDX");
+  builder.CreateCall(fixture.Callee,
+                     {llvm::ConstantInt::get(i64Type, 0),
+                      llvm::ConstantInt::get(i64Type, 0)});
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  caller = module.getFunction("caller_arm_other_callsite");
+  llvm::Function *callee =
+      module.getFunction("arm_other_callsite_callee");
+  std::vector<llvm::CallBase *> calls;
+  if (caller != nullptr && callee != nullptr) {
+    for (llvm::Instruction &inst : llvm::instructions(*caller)) {
+      auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+      if (call != nullptr && call->getCalledFunction() == callee) {
+        calls.push_back(call);
+      }
+    }
+  }
+  bool ok = expect(caller != nullptr && callee != nullptr &&
+                       calls.size() == 2,
+                   "arm-other-callsite callsites disappeared");
+  ok &= expect(!calls.empty() && calls.front()->arg_size() == 4,
+               "select arm used by another callsite was trimmed as scratch");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after arm-other-callsite test");
+}
+
+// 反例（B3）：`foo(fixed, cond ? a : b, b)` 中的普通变量 b（非二元位运算
+// 分支臂）不能因为被更早 tail 的 select 引用就裁掉。
+bool testInternalVarArgKeepsEarlierTailPlainValueOperand() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-internal-vararg-plain-arm", context);
+  InternalVarArgInterfaceFixture fixture = buildInternalVarArgInterfaceFixture(
+      module, "plain_arm_callee");
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::Function *caller = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false),
+      llvm::GlobalValue::ExternalLinkage, "caller_plain_arm", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Value *raw =
+      loadRegister(builder, fixture.Rdx, "RDX", "raw.entry");
+  llvm::Value *condBit =
+      builder.CreateAnd(raw, llvm::ConstantInt::get(i64Type, 16), "cond.bit");
+  llvm::Value *cond = builder.CreateICmpEQ(
+      condBit, llvm::ConstantInt::get(i64Type, 0), "cond.zero");
+  llvm::Value *plainB =
+      builder.CreateZExt(cond, i64Type, "plain.b");
+  llvm::Value *selected = builder.CreateSelect(
+      cond, llvm::ConstantInt::get(i64Type, 1), plainB, "selected");
+  llvm::GlobalVariable *rcx = module.getGlobalVariable("RCX", true);
+  storeRegister(builder, fixture.Rdi,
+                llvm::ConstantInt::get(i64Type, 4096), "RDI");
+  storeRegister(builder, fixture.Rsi,
+                llvm::ConstantInt::get(i64Type, 4), "RSI");
+  storeRegister(builder, fixture.Rdx, selected, "RDX");
+  storeRegister(builder, rcx, plainB, "RCX");
+  storeRegister(builder, fixture.Rax, llvm::ConstantInt::get(i64Type, 0),
+                "RAX");
+  builder.CreateCall(fixture.Callee,
+                     {llvm::ConstantInt::get(i64Type, 0),
+                      llvm::ConstantInt::get(i64Type, 0)});
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  caller = module.getFunction("caller_plain_arm");
+  llvm::Function *callee = module.getFunction("plain_arm_callee");
+  llvm::CallBase *call =
+      caller != nullptr ? findCallTo(*caller, "plain_arm_callee") : nullptr;
+  bool ok = expect(caller != nullptr && callee != nullptr && call != nullptr,
+                   "plain-arm callsite disappeared");
+  ok &= expect(call != nullptr && call->arg_size() == 4,
+               "ordinary select arm variable was trimmed as scratch");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after plain-arm test");
+}
+
+// 非阻塞修复：只设置 vararg_float_args 时不应跳过 GP 侧的 scratch 裁剪。
+bool testInternalVarArgFloatHintDoesNotDisableGpScratchTrim() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-internal-vararg-float-hint", context);
+  InternalVarArgInterfaceFixture fixture =
+      buildInternalVarArgInterfaceFixture(module, "float_hint_callee");
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::Function *caller = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false),
+      llvm::GlobalValue::ExternalLinkage, "caller_float_hint", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Value *raw =
+      loadRegister(builder, fixture.Rdx, "RDX", "raw.entry");
+  llvm::Value *mask =
+      builder.CreateAnd(raw, llvm::ConstantInt::get(i64Type, 524288), "mask");
+  llvm::Value *isZero = builder.CreateICmpEQ(
+      mask, llvm::ConstantInt::get(i64Type, 0), "mask.zero");
+  llvm::Value *flags = builder.CreateSelect(
+      isZero, llvm::ConstantInt::get(i64Type, 0),
+      llvm::ConstantInt::get(i64Type, 1030), "flags");
+  llvm::GlobalVariable *rcx = module.getGlobalVariable("RCX", true);
+  storeRegister(builder, fixture.Rdi,
+                llvm::ConstantInt::get(i64Type, 4096), "RDI");
+  storeRegister(builder, fixture.Rsi, flags, "RSI");
+  storeRegister(builder, fixture.Rdx,
+                llvm::ConstantInt::get(i64Type, 3), "RDX");
+  storeRegister(builder, rcx, mask, "RCX");
+  storeRegister(builder, fixture.Rax, llvm::ConstantInt::get(i64Type, 0),
+                "RAX");
+  builder.CreateCall(fixture.Callee,
+                     {llvm::ConstantInt::get(i64Type, 0),
+                      llvm::ConstantInt::get(i64Type, 0)});
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeCallsiteHint hint;
+  hint.Caller = "caller_float_hint";
+  hint.Callee = "float_hint_callee";
+  hint.Block = "entry";
+  hint.Occurrence = 0;
+  hint.VarArgFloatArgs = 0;
+  notdec::bin2llvm::NativeLocalRegisterSSAOptions localOptions;
+  localOptions.CallsiteHints.push_back(hint);
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module, localOptions);
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteOptions rewriteOptions;
+  rewriteOptions.CallsiteHints.push_back(hint);
+  notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module, rewriteOptions);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  caller = module.getFunction("caller_float_hint");
+  llvm::Function *callee = module.getFunction("float_hint_callee");
+  llvm::CallBase *call =
+      caller != nullptr ? findCallTo(*caller, "float_hint_callee") : nullptr;
+  bool ok = expect(caller != nullptr && callee != nullptr && call != nullptr,
+                   "float-hint callsite disappeared");
+  ok &= expect(call != nullptr && call->arg_size() == 3,
+               "vararg_float_args hint disabled GP scratch heuristics");
+  if (call != nullptr && call->arg_size() == 3) {
+    auto *tail = llvm::dyn_cast<llvm::ConstantInt>(call->getArgOperand(2));
+    ok &= expect(tail != nullptr && tail->getSExtValue() == 3,
+                 "float-hint GP trim dropped the real RDX vararg");
+  }
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after float-hint test");
+}
+
+// 非阻塞修复：Phase 3 单独运行时没有 Phase 1 的 callsite metadata；
+// createReplacementFunctions() 改名后仍必须按原始函数名匹配 hint。
+bool testInternalVarArgHintFallbackAfterReplacement() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-internal-vararg-hint-fallback", context);
+  InternalVarArgInterfaceFixture fixture =
+      buildInternalVarArgInterfaceFixture(module, "hint_fallback_callee");
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::Function *caller = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false),
+      llvm::GlobalValue::ExternalLinkage, "caller_hint_fallback", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Value *raw =
+      loadRegister(builder, fixture.Rdx, "RDX", "raw.entry");
+  llvm::Value *mask =
+      builder.CreateAnd(raw, llvm::ConstantInt::get(i64Type, 524288), "mask");
+  llvm::Value *isZero = builder.CreateICmpEQ(
+      mask, llvm::ConstantInt::get(i64Type, 0), "mask.zero");
+  llvm::Value *flags = builder.CreateSelect(
+      isZero, llvm::ConstantInt::get(i64Type, 0),
+      llvm::ConstantInt::get(i64Type, 1030), "flags");
+  storeRegister(builder, fixture.Rdi,
+                llvm::ConstantInt::get(i64Type, 4096), "RDI");
+  storeRegister(builder, fixture.Rsi, flags, "RSI");
+  storeRegister(builder, fixture.Rdx, mask, "RDX");
+  storeRegister(builder, fixture.Rax, llvm::ConstantInt::get(i64Type, 0),
+                "RAX");
+  builder.CreateCall(fixture.Callee,
+                     {llvm::ConstantInt::get(i64Type, 0),
+                      llvm::ConstantInt::get(i64Type, 0)});
+  builder.CreateRetVoid();
+
+  // Phase 1 不带 hint，因此没有 !notdec.callsite_vararg_hint metadata。
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  notdec::bin2llvm::NativeCallsiteHint hint;
+  hint.Caller = "caller_hint_fallback";
+  hint.Callee = "hint_fallback_callee";
+  hint.Block = "entry";
+  hint.Occurrence = 0;
+  hint.VarArgIntArgs = 1;
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteOptions rewriteOptions;
+  rewriteOptions.CallsiteHints.push_back(hint);
+  notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module, rewriteOptions);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  caller = module.getFunction("caller_hint_fallback");
+  llvm::Function *callee = module.getFunction("hint_fallback_callee");
+  llvm::CallBase *call =
+      caller != nullptr ? findCallTo(*caller, "hint_fallback_callee")
+                        : nullptr;
+  bool ok = expect(caller != nullptr && callee != nullptr && call != nullptr,
+                   "hint-fallback callsite disappeared");
+  ok &= expect(call != nullptr && call->arg_size() == 3,
+               "callsite hint fallback failed after replacement function "
+               "rename");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after hint fallback test");
 }
 
 
@@ -11789,6 +12709,20 @@ int main() {
   ok &= testInternalVarArgDropsConsumedGpTail();
   ok &= testInternalVarArgKeepsConsumedTailBeforeNewTail();
   ok &= testInternalVarArgKeepsIndependentComputedTail();
+  ok &= testInternalVarArgDropsFixedArgConditionScratchTail();
+  ok &= testInternalVarArgDropsSelectArmScratchTail();
+  ok &= testInternalVarArgDropsSelectDifferenceConstantScratchTail();
+  ok &= testInternalVarArgKeepsScratchTailBeforeRealTail();
+  ok &= testInternalVarArgKeepsConstantModeVarArg();
+  ok &= testInternalVarArgKeepsDuplicateVarArgValue();
+  ok &= testInternalVarArgHintOverridesScratchHeuristic();
+  ok &= testInternalVarArgKeepsUnrelatedConstantMatchingSelectDiff();
+  ok &= testInternalVarArgKeepsTailFromOverwrittenAllocaStore();
+  ok &= testInternalVarArgKeepsTailFromCrossBlockAllocaStore();
+  ok &= testInternalVarArgKeepsEarlierTailSelectArmUsedByOtherCallsite();
+  ok &= testInternalVarArgKeepsEarlierTailPlainValueOperand();
+  ok &= testInternalVarArgFloatHintDoesNotDisableGpScratchTrim();
+  ok &= testInternalVarArgHintFallbackAfterReplacement();
   ok &= testDuplicateCallsiteIdInSiblingBlocks();
   ok &= testPassthroughToInferredUnknownExternalKeepsEntryParam();
   ok &= testVarArgPassthroughToInferredUnknownExternal();
