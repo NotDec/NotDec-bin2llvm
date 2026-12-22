@@ -860,6 +860,1158 @@ entry:
     _llvm22_opt_verify(out_sb)
 
 
+def test_ptr_lift_trusted_struct_heap_slot_positive() -> None:
+    # ``triple_free`` shape: a GT wrapper pointer parameter (struct/heap
+    # pointer) is used both as the load address and as a pointer call
+    # argument; its ``load i64`` must be lifted to ``load ptr`` so the
+    # ``inttoptr`` feeding ``free`` disappears.
+    triple = """
+declare void @free(ptr)
+
+define void @triple_free(ptr %gt_arg0) {
+entry:
+  %canon.wrap3 = ptrtoint ptr %gt_arg0 to i64
+  %unique_df00_819 = load i64, ptr %gt_arg0, align 1
+  %canon.cv1 = inttoptr i64 %unique_df00_819 to ptr
+  call void @free(ptr %canon.cv1)
+  call void @free(ptr nonnull %gt_arg0)
+  ret void
+}
+"""
+    out, stats = canonicalize.apply_ptr_lift(triple)
+    assert stats.get("fix3_load_lifted") == 1, stats
+    assert stats.get("fix3_inttoptr_eliminated") == 1, stats
+    assert not stats.get("fix3_store_lifted"), stats
+    # apply_ptr_lift inserts a parallel ``load ptr`` and rewrites the call
+    # site to the fresh pointer; the original i64 load/inttoptr stay
+    # textually valid until opt removes them.
+    assert "load ptr, ptr %gt_arg0" in out, out
+    assert "load i64, ptr %gt_arg0" in out, out
+    assert "%canon.cv1 = inttoptr i64 %unique_df00_819 to ptr" in out, out
+    assert re.search(
+        r"call void @free\(ptr %v2bptr\d+_unique_df00_819\)", out), out
+    assert "call void @free(ptr %canon.cv1)" not in out, out
+    assert "call void @free(ptr nonnull %gt_arg0)" in out, out
+    _llvm22_opt_verify(out)
+    ok, opt_out, err = canonicalize.opt_pass(out, "instcombine,dce")
+    assert ok, err
+    assert "load ptr, ptr %gt_arg0" in opt_out, opt_out
+    assert "load i64, ptr %gt_arg0" not in opt_out, opt_out
+    assert "inttoptr" not in opt_out, opt_out
+    _llvm22_opt_verify(opt_out)
+
+    # ``src_to_dest_free`` shape: the loaded slot is a GEP field pointer
+    # derived from the trusted wrapper pointer parameter.
+    src_dst = """
+declare void @free(ptr)
+
+define void @src_to_dest_free(ptr %gt_arg0) {
+entry:
+  %field = getelementptr i8, ptr %gt_arg0, i64 16
+  %unique_df00 = load i64, ptr %field, align 1
+  %p = inttoptr i64 %unique_df00 to ptr
+  call void @free(ptr %p)
+  call void @free(ptr %gt_arg0)
+  ret void
+}
+"""
+    out2, stats2 = canonicalize.apply_ptr_lift(src_dst)
+    assert stats2.get("fix3_load_lifted") == 1, stats2
+    assert stats2.get("fix3_inttoptr_eliminated") == 1, stats2
+    assert "load ptr, ptr %field" in out2, out2
+    assert "load i64, ptr %field" in out2, out2
+    assert "%p = inttoptr i64 %unique_df00 to ptr" in out2, out2
+    assert re.search(
+        r"call void @free\(ptr %v2bptr\d+_unique_df00\)", out2), out2
+    assert "call void @free(ptr %p)" not in out2, out2
+    _llvm22_opt_verify(out2)
+    ok2, opt_out2, err2 = canonicalize.opt_pass(out2, "instcombine,dce")
+    assert ok2, err2
+    assert "load ptr, ptr %field" in opt_out2, opt_out2
+    assert "load i64, ptr %field" not in opt_out2, opt_out2
+    assert "inttoptr" not in opt_out2, opt_out2
+    _llvm22_opt_verify(opt_out2)
+
+    # ``save_to_hold_area`` shape: an explicitly ``global ptr`` slot with
+    # a ptrtoint-derived i64 store written through the symbolized
+    # ``inttoptr(ptrtoint(@global))`` address.  Both the load and that
+    # store are upgraded together, preserving pointer provenance.
+    hold = """
+@hold_area = external hidden global ptr, align 8
+declare void @free(ptr)
+
+define void @save_to_hold_area(ptr %gt_arg0) {
+entry:
+  %canon.wrap2 = ptrtoint ptr %gt_arg0 to i64
+  %v = load i64, ptr @hold_area, align 1
+  %p = inttoptr i64 %v to ptr
+  call void @free(ptr %p)
+  store i64 %canon.wrap2, ptr inttoptr (i64 ptrtoint (ptr @hold_area to i64) to ptr), align 1
+  ret void
+}
+"""
+    out3, stats3 = canonicalize.apply_ptr_lift(hold)
+    assert stats3.get("fix3_load_lifted") == 1, stats3
+    assert stats3.get("fix3_store_lifted") == 1, stats3
+    assert "load ptr, ptr @hold_area" in out3, out3
+    assert "load i64, ptr @hold_area" in out3, out3
+    assert "%p = inttoptr i64 %v to ptr" in out3, out3
+    assert re.search(r"call void @free\(ptr %v2bptr\d+_v\)", out3), out3
+    assert "call void @free(ptr %p)" not in out3, out3
+    assert "store ptr %gt_arg0, ptr @hold_area" in out3, out3
+    assert "store i64 %canon.wrap2" not in out3, out3
+    _llvm22_opt_verify(out3)
+    ok3, opt_out3, err3 = canonicalize.opt_pass(out3, "instcombine,dce")
+    assert ok3, err3
+    assert "load ptr, ptr @hold_area" in opt_out3, opt_out3
+    assert "load i64, ptr @hold_area" not in opt_out3, opt_out3
+    assert "inttoptr" not in opt_out3, opt_out3
+    assert "store ptr %gt_arg0, ptr @hold_area" in opt_out3, opt_out3
+    _llvm22_opt_verify(opt_out3)
+
+
+def test_ptr_lift_trusted_slot_negative_guards() -> None:
+    # An untrusted pointer parameter (not a ``%gt_argN`` GT wrapper
+    # argument) stays rejected even when it has a pointer call use:
+    # arbitrary lifter ``ptr`` parameters are not pointer-content proof.
+    untrusted = """
+declare void @free(ptr)
+
+define void @f(ptr %src) {
+entry:
+  %v = load i64, ptr %src, align 1
+  %p = inttoptr i64 %v to ptr
+  call void @free(ptr %p)
+  call void @free(ptr %src)
+  ret void
+}
+"""
+    out_u, stats_u = canonicalize.apply_ptr_lift(untrusted)
+    assert not stats_u.get("fix3_load_lifted"), stats_u
+    assert "load ptr" not in out_u, out_u
+    assert "load i64, ptr %src" in out_u, out_u
+    assert "inttoptr i64 %v to ptr" in out_u, out_u
+    _llvm22_opt_verify(out_u)
+
+    # A trusted pointer parameter with a non-pointer i64 store (mixed
+    # integer-writing slot) is still disqualified: no isolated load ptr
+    # may be emitted and no partial store rewrite applied.
+    mixed = """
+declare void @free(ptr)
+
+define void @f(ptr %gt_arg0, ptr %gt_arg1) {
+entry:
+  store ptr %gt_arg1, ptr %gt_arg0, align 8
+  store i64 0, ptr %gt_arg0, align 8
+  %v = load i64, ptr %gt_arg0, align 1
+  %p = inttoptr i64 %v to ptr
+  call void @free(ptr %p)
+  ret void
+}
+"""
+    out_m, stats_m = canonicalize.apply_ptr_lift(mixed)
+    assert not stats_m.get("fix3_load_lifted"), stats_m
+    assert not stats_m.get("fix3_store_lifted"), stats_m
+    assert "load i64, ptr %gt_arg0" in out_m, out_m
+    assert "store ptr %gt_arg1, ptr %gt_arg0" in out_m, out_m
+    assert "store i64 0, ptr %gt_arg0" in out_m, out_m
+    assert "inttoptr i64 %v to ptr" in out_m, out_m
+    _llvm22_opt_verify(out_m)
+
+    # A global ptr slot written with an integer constant is likewise
+    # rejected (only provable pointer stores may be upgraded).
+    bad_global = """
+@hold_area = external hidden global ptr, align 8
+declare void @free(ptr)
+
+define void @f(ptr %gt_arg0) {
+entry:
+  %v = load i64, ptr @hold_area, align 1
+  %p = inttoptr i64 %v to ptr
+  call void @free(ptr %p)
+  store i64 0, ptr inttoptr (i64 ptrtoint (ptr @hold_area to i64) to ptr), align 1
+  ret void
+}
+"""
+    out_g, stats_g = canonicalize.apply_ptr_lift(bad_global)
+    assert not stats_g.get("fix3_load_lifted"), stats_g
+    assert not stats_g.get("fix3_store_lifted"), stats_g
+    assert "load i64, ptr @hold_area" in out_g, out_g
+    assert "inttoptr i64 %v to ptr" in out_g, out_g
+    _llvm22_opt_verify(out_g)
+
+    # A trusted pointer slot with a pointer-consuming call before the
+    # load is not proven pointer-only at the load site: conservative
+    # rejection (the call may have mutated the memory meanwhile).
+    call_before = """
+declare void @free(ptr)
+
+define void @f(ptr %gt_arg0) {
+entry:
+  call void @free(ptr %gt_arg0)
+  %v = load i64, ptr %gt_arg0, align 1
+  %p = inttoptr i64 %v to ptr
+  call void @free(ptr %p)
+  ret void
+}
+"""
+    out_c, stats_c = canonicalize.apply_ptr_lift(call_before)
+    assert not stats_c.get("fix3_load_lifted"), stats_c
+    assert "load i64, ptr %gt_arg0" in out_c, out_c
+    assert "inttoptr i64 %v to ptr" in out_c, out_c
+    _llvm22_opt_verify(out_c)
+
+    # A trusted-derived GEP slot with an in-function integer store is
+    # rejected as well.
+    gep_mixed = """
+declare void @free(ptr)
+
+define void @f(ptr %gt_arg0) {
+entry:
+  %field = getelementptr i8, ptr %gt_arg0, i64 16
+  store i64 0, ptr %field, align 8
+  %v = load i64, ptr %field, align 1
+  %p = inttoptr i64 %v to ptr
+  call void @free(ptr %p)
+  ret void
+}
+"""
+    out_gm, stats_gm = canonicalize.apply_ptr_lift(gep_mixed)
+    assert not stats_gm.get("fix3_load_lifted"), stats_gm
+    assert "load i64, ptr %field" in out_gm, out_gm
+    assert "inttoptr i64 %v to ptr" in out_gm, out_gm
+    _llvm22_opt_verify(out_gm)
+
+
+def test_ptr_lift_cfg_reachability_guards_b1() -> None:
+    # A call after the load in textual order still reaches the load
+    # through the loop backedge, so the slot may be mutated between
+    # iterations and lifting must be rejected.
+    loop_memset = r"""
+declare void @free(ptr)
+declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)
+
+define void @f(ptr %gt_arg0, i1 %c) {
+entry:
+  br label %loop
+loop:
+  %v = load i64, ptr %gt_arg0, align 1
+  %p = inttoptr i64 %v to ptr
+  call void @free(ptr %p)
+  call void @llvm.memset.p0.i64(ptr %gt_arg0, i8 0, i64 8, i1 false)
+  br i1 %c, label %loop, label %exit
+exit:
+  ret void
+}
+"""
+    out, stats = canonicalize.apply_ptr_lift(loop_memset)
+    assert not stats.get("fix3_load_lifted"), stats
+    assert "load ptr" not in out, out
+    assert "load i64, ptr %gt_arg0" in out, out
+    assert "inttoptr i64 %v to ptr" in out, out
+    assert "call void @llvm.memset.p0.i64(ptr %gt_arg0" in out, out
+    _llvm22_opt_verify(out)
+
+    # Non-loop CFG where block C appears textually after load block L:
+    # entry -> C -> L makes the call in C reach the load in L even
+    # though its line index is larger.
+    block_order = r"""
+declare void @free(ptr)
+declare void @foo(ptr)
+
+define void @f(ptr %gt_arg0) {
+entry:
+  br label %C
+L:
+  %v = load i64, ptr %gt_arg0, align 1
+  %p = inttoptr i64 %v to ptr
+  call void @free(ptr %p)
+  ret void
+C:
+  call void @foo(ptr %gt_arg0)
+  br label %L
+}
+"""
+    out2, stats2 = canonicalize.apply_ptr_lift(block_order)
+    assert not stats2.get("fix3_load_lifted"), stats2
+    assert "load ptr" not in out2, out2
+    assert "load i64, ptr %gt_arg0" in out2, out2
+    assert "inttoptr i64 %v to ptr" in out2, out2
+    _llvm22_opt_verify(out2)
+
+
+def test_ptr_lift_alias_closure_guards_b2() -> None:
+    # Any non-pointer store through a GEP-derived alias of the trusted
+    # slot disqualifies the lift.
+    gep_store = r"""
+declare void @free(ptr)
+
+define void @f(ptr %gt_arg0) {
+entry:
+  %field = getelementptr i8, ptr %gt_arg0, i64 0
+  store i64 42, ptr %field, align 8
+  %v = load i64, ptr %gt_arg0, align 1
+  %p = inttoptr i64 %v to ptr
+  call void @free(ptr %p)
+  ret void
+}
+"""
+    out, stats = canonicalize.apply_ptr_lift(gep_store)
+    assert not stats.get("fix3_load_lifted"), stats
+    assert "load ptr" not in out, out
+    assert "load i64, ptr %gt_arg0" in out, out
+    assert "inttoptr i64 %v to ptr" in out, out
+    _llvm22_opt_verify(out)
+
+    # Same integer store through a bitcast alias.
+    bitcast_store = r"""
+declare void @free(ptr)
+
+define void @f(ptr %gt_arg0) {
+entry:
+  %alias = bitcast ptr %gt_arg0 to ptr
+  store i64 42, ptr %alias, align 8
+  %v = load i64, ptr %gt_arg0, align 1
+  %p = inttoptr i64 %v to ptr
+  call void @free(ptr %p)
+  ret void
+}
+"""
+    out2, stats2 = canonicalize.apply_ptr_lift(bitcast_store)
+    assert not stats2.get("fix3_load_lifted"), stats2
+    assert "load ptr" not in out2, out2
+    assert "load i64, ptr %gt_arg0" in out2, out2
+    assert "inttoptr i64 %v to ptr" in out2, out2
+    _llvm22_opt_verify(out2)
+
+    # Same integer store through a ptrtoint -> inttoptr alias.
+    roundtrip_store = r"""
+declare void @free(ptr)
+
+define void @f(ptr %gt_arg0) {
+entry:
+  %w = ptrtoint ptr %gt_arg0 to i64
+  %alias = inttoptr i64 %w to ptr
+  store i64 42, ptr %alias, align 8
+  %v = load i64, ptr %gt_arg0, align 1
+  %p = inttoptr i64 %v to ptr
+  call void @free(ptr %p)
+  ret void
+}
+"""
+    out3, stats3 = canonicalize.apply_ptr_lift(roundtrip_store)
+    assert not stats3.get("fix3_load_lifted"), stats3
+    assert "load ptr" not in out3, out3
+    assert "load i64, ptr %gt_arg0" in out3, out3
+    assert "inttoptr i64 %v to ptr" in out3, out3
+    _llvm22_opt_verify(out3)
+
+    # A call through a GEP alias before the load can mutate the slot
+    # and must be rejected by the CFG reachability guard.
+    gep_call = r"""
+declare void @free(ptr)
+declare void @foo(ptr)
+
+define void @f(ptr %gt_arg0) {
+entry:
+  %field = getelementptr i8, ptr %gt_arg0, i64 16
+  call void @foo(ptr %field)
+  %v = load i64, ptr %gt_arg0, align 1
+  %p = inttoptr i64 %v to ptr
+  call void @free(ptr %p)
+  ret void
+}
+"""
+    out4, stats4 = canonicalize.apply_ptr_lift(gep_call)
+    assert not stats4.get("fix3_load_lifted"), stats4
+    assert "load ptr" not in out4, out4
+    assert "load i64, ptr %gt_arg0" in out4, out4
+    assert "inttoptr i64 %v to ptr" in out4, out4
+    _llvm22_opt_verify(out4)
+
+
+def test_ptr_lift_cfg_same_line_label_and_catchret_b1() -> None:
+    # A same-line label + terminator (``M: br label %L``): the
+    # instruction after the colon stays in block M, so the edge
+    # M -> L makes the pre-load call in entry reach L and reject.
+    same_line = r"""
+declare void @free(ptr)
+declare void @bar(ptr)
+
+define void @f(ptr %gt_arg0) {
+entry:
+  call void @bar(ptr %gt_arg0)
+  br label %M
+M: br label %L
+L:
+  %v = load i64, ptr %gt_arg0, align 1
+  %p = inttoptr i64 %v to ptr
+  call void @free(ptr %p)
+  ret void
+}
+"""
+    out, stats = canonicalize.apply_ptr_lift(same_line)
+    assert not stats.get("fix3_load_lifted"), stats
+    assert "load ptr" not in out, out
+    assert "load i64, ptr %gt_arg0" in out, out
+    assert "inttoptr i64 %v to ptr" in out, out
+    _llvm22_opt_verify(out)
+
+    # EH terminators: ``catchret from %cp to label %L`` is a real CFG
+    # edge, so the call in the handler before catchret reaches the
+    # load in L and must reject the lift.
+    eh_catchret = r"""
+declare i32 @__gxx_personality_v0(...)
+declare void @free(ptr)
+declare void @foo(ptr)
+declare void @bar(ptr)
+
+define void @f(ptr %gt_arg0) personality ptr @__gxx_personality_v0 {
+entry:
+  invoke void @foo(ptr %gt_arg0)
+          to label %exit unwind label %catch.sw
+catch.sw:
+  %cs = catchswitch within none [label %handler] unwind to caller
+handler:
+  %cp = catchpad within %cs []
+  call void @bar(ptr %gt_arg0)
+  catchret from %cp to label %L
+L:
+  %v = load i64, ptr %gt_arg0, align 1
+  %p = inttoptr i64 %v to ptr
+  call void @free(ptr %p)
+  ret void
+exit:
+  ret void
+}
+"""
+    out2, stats2 = canonicalize.apply_ptr_lift(eh_catchret)
+    assert not stats2.get("fix3_load_lifted"), stats2
+    assert "load ptr" not in out2, out2
+    assert "load i64, ptr %gt_arg0" in out2, out2
+    assert "inttoptr i64 %v to ptr" in out2, out2
+    _llvm22_opt_verify(out2)
+
+
+def test_ptr_lift_cfg_multiline_invoke_catchswitch_b1() -> None:
+    # Multi-line invoke continuation (``to label %normal`` / ``unwind
+    # label %lpad``) plus an SSA-result ``%cs = catchswitch ... [label
+    # %handler]`` are real CFG edges.  The call before the invoke in
+    # entry reaches the load inside %handler through entry -> lpad ->
+    # handler, with no helper call in the handler itself; lifting must
+    # be rejected.
+    eh = r"""
+declare i32 @__gxx_personality_v0(...)
+declare void @free(ptr)
+declare void @foo(ptr)
+declare void @bar(ptr)
+
+define void @f(ptr %gt_arg0) personality ptr @__gxx_personality_v0 {
+entry:
+  call void @foo(ptr %gt_arg0)
+  invoke void @bar(ptr %gt_arg0)
+          to label %normal
+          unwind label %lpad
+normal:
+  ret void
+lpad:
+  %cs = catchswitch within none [label %handler] unwind to caller
+handler:
+  %cp = catchpad within %cs []
+  %v = load i64, ptr %gt_arg0, align 1
+  %p = inttoptr i64 %v to ptr
+  call void @free(ptr %p)
+  catchret from %cp to label %normal
+}
+"""
+    out, stats = canonicalize.apply_ptr_lift(eh)
+    assert not stats.get("fix3_load_lifted"), stats
+    assert "load ptr" not in out, out
+    assert "load i64, ptr %gt_arg0" in out, out
+    assert "inttoptr i64 %v to ptr" in out, out
+    _llvm22_opt_verify(out)
+
+
+def test_ptr_lift_cfg_callbr_result_b1() -> None:
+    # A callbr with an SSA result (``%r = callbr ...``) still has a CFG
+    # edge to its label target %L; the pre-call in entry reaches the
+    # load in %L, so lifting must be rejected.
+    text = r"""
+declare void @free(ptr)
+declare void @foo(ptr)
+
+define void @f(ptr %gt_arg0) {
+entry:
+  call void @foo(ptr %gt_arg0)
+  %r = callbr i32 asm "", "=r,!i"() to label %L [label %fallback]
+fallback:
+  ret void
+L:
+  %v = load i64, ptr %gt_arg0, align 1
+  %p = inttoptr i64 %v to ptr
+  call void @free(ptr %p)
+  ret void
+}
+"""
+    out, stats = canonicalize.apply_ptr_lift(text)
+    assert not stats.get("fix3_load_lifted"), stats
+    assert "load ptr" not in out, out
+    assert "load i64, ptr %gt_arg0" in out, out
+    assert "inttoptr i64 %v to ptr" in out, out
+    _llvm22_opt_verify(out)
+
+
+def test_ptr_lift_cfg_comment_and_asm_string_ignored_b1() -> None:
+    # ``label %L`` inside a comment or an inline-asm string is not a CFG
+    # edge: %L is unreachable from entry, so the pre-call in entry does
+    # not reach the load and lifting stays legal.
+    text = r"""
+declare void @free(ptr)
+declare void @foo(ptr)
+
+define void @f(ptr %gt_arg0) {
+entry:
+  call void @foo(ptr %gt_arg0)
+  call void asm sideeffect "label %L", ""()
+  br label %exit ; label %L
+exit:
+  ret void
+L:
+  %v = load i64, ptr %gt_arg0, align 1
+  %p = inttoptr i64 %v to ptr
+  call void @free(ptr %p)
+  ret void
+}
+"""
+    out, stats = canonicalize.apply_ptr_lift(text)
+    assert stats.get("fix3_load_lifted") == 1, stats
+    assert "load ptr, ptr %gt_arg0" in out, out
+    _llvm22_opt_verify(out)
+
+
+def test_ptr_lift_reverse_root_and_sibling_alias_b2() -> None:
+    # Load through a GEP field while the root ``%gt_arg0`` carries a
+    # non-pointer store: reverse-root alias closure must cover the base.
+    base_store = r"""
+declare void @free(ptr)
+
+define void @f(ptr %gt_arg0) {
+entry:
+  %field = getelementptr i8, ptr %gt_arg0, i64 0
+  store i64 42, ptr %gt_arg0, align 8
+  %v = load i64, ptr %field, align 1
+  %p = inttoptr i64 %v to ptr
+  call void @free(ptr %p)
+  ret void
+}
+"""
+    out, stats = canonicalize.apply_ptr_lift(base_store)
+    assert not stats.get("fix3_load_lifted"), stats
+    assert "load ptr" not in out, out
+    assert "load i64, ptr %field" in out, out
+    assert "inttoptr i64 %v to ptr" in out, out
+    _llvm22_opt_verify(out)
+
+    # Pre-load call through the base slot also disqualifies the lift.
+    base_call = r"""
+declare void @free(ptr)
+declare void @foo(ptr)
+
+define void @f(ptr %gt_arg0) {
+entry:
+  %field = getelementptr i8, ptr %gt_arg0, i64 0
+  call void @foo(ptr %gt_arg0)
+  %v = load i64, ptr %field, align 1
+  %p = inttoptr i64 %v to ptr
+  call void @free(ptr %p)
+  ret void
+}
+"""
+    out2, stats2 = canonicalize.apply_ptr_lift(base_call)
+    assert not stats2.get("fix3_load_lifted"), stats2
+    assert "load ptr" not in out2, out2
+    assert "load i64, ptr %field" in out2, out2
+    assert "inttoptr i64 %v to ptr" in out2, out2
+    _llvm22_opt_verify(out2)
+
+    # Sibling alias (two GEP fields of the same root): store through
+    # the sibling must also be covered by the root-based closure.
+    sibling_store = r"""
+declare void @free(ptr)
+
+define void @f(ptr %gt_arg0) {
+entry:
+  %field = getelementptr i8, ptr %gt_arg0, i64 16
+  %sib = getelementptr i8, ptr %gt_arg0, i64 8
+  store i64 42, ptr %sib, align 8
+  %v = load i64, ptr %field, align 1
+  %p = inttoptr i64 %v to ptr
+  call void @free(ptr %p)
+  ret void
+}
+"""
+    out3, stats3 = canonicalize.apply_ptr_lift(sibling_store)
+    assert not stats3.get("fix3_load_lifted"), stats3
+    assert "load ptr" not in out3, out3
+    assert "load i64, ptr %field" in out3, out3
+    assert "inttoptr i64 %v to ptr" in out3, out3
+    _llvm22_opt_verify(out3)
+
+    # Positive: freeing the root only after the load with no loop
+    # backedge stays legal (src_to_dest_free shape).
+    root_free_after = r"""
+declare void @free(ptr)
+
+define void @f(ptr %gt_arg0) {
+entry:
+  %field = getelementptr i8, ptr %gt_arg0, i64 16
+  %v = load i64, ptr %field, align 1
+  %p = inttoptr i64 %v to ptr
+  call void @free(ptr %p)
+  call void @free(ptr %gt_arg0)
+  ret void
+}
+"""
+    out4, stats4 = canonicalize.apply_ptr_lift(root_free_after)
+    assert stats4.get("fix3_load_lifted") == 1, stats4
+    assert "load ptr, ptr %field" in out4, out4
+    _llvm22_opt_verify(out4)
+
+
+def test_ptr_lift_ptrtoint_arith_alias_b2() -> None:
+    # ptrtoint -> add -> inttoptr must stay in the alias closure and
+    # reject an integer store through the reconstructed pointer.
+    arith_store = r"""
+declare void @free(ptr)
+
+define void @f(ptr %gt_arg0) {
+entry:
+  %v = load i64, ptr %gt_arg0, align 1
+  %p = inttoptr i64 %v to ptr
+  call void @free(ptr %p)
+  %w = ptrtoint ptr %gt_arg0 to i64
+  %w2 = add i64 %w, 8
+  %a = inttoptr i64 %w2 to ptr
+  store i64 42, ptr %a, align 8
+  ret void
+}
+"""
+    out, stats = canonicalize.apply_ptr_lift(arith_store)
+    assert not stats.get("fix3_load_lifted"), stats
+    assert "load ptr" not in out, out
+    assert "load i64, ptr %gt_arg0" in out, out
+    assert "inttoptr i64 %v to ptr" in out, out
+    _llvm22_opt_verify(out)
+
+    # Same via trunc/zext/xor integer propagation.
+    cast_arith_store = r"""
+declare void @free(ptr)
+
+define void @f(ptr %gt_arg0) {
+entry:
+  %v = load i64, ptr %gt_arg0, align 1
+  %p = inttoptr i64 %v to ptr
+  call void @free(ptr %p)
+  %w = ptrtoint ptr %gt_arg0 to i64
+  %t = trunc i64 %w to i32
+  %z = zext i32 %t to i64
+  %w2 = xor i64 %z, 8
+  %a = inttoptr i64 %w2 to ptr
+  store i64 42, ptr %a, align 8
+  ret void
+}
+"""
+    out2, stats2 = canonicalize.apply_ptr_lift(cast_arith_store)
+    assert not stats2.get("fix3_load_lifted"), stats2
+    assert "load ptr" not in out2, out2
+    assert "load i64, ptr %gt_arg0" in out2, out2
+    _llvm22_opt_verify(out2)
+
+    # Integer propagation through select/freeze also re-enters
+    # ptr_aliases via inttoptr.
+    select_arith_store = r"""
+declare void @free(ptr)
+
+define void @f(ptr %gt_arg0, i1 %c) {
+entry:
+  %v = load i64, ptr %gt_arg0, align 1
+  %p = inttoptr i64 %v to ptr
+  call void @free(ptr %p)
+  %w = ptrtoint ptr %gt_arg0 to i64
+  %w2 = add i64 %w, 8
+  %s = select i1 %c, i64 %w2, i64 %w2
+  %f = freeze i64 %s
+  %a = inttoptr i64 %f to ptr
+  store i64 42, ptr %a, align 8
+  ret void
+}
+"""
+    out3, stats3 = canonicalize.apply_ptr_lift(select_arith_store)
+    assert not stats3.get("fix3_load_lifted"), stats3
+    assert "load ptr" not in out3, out3
+    assert "load i64, ptr %gt_arg0" in out3, out3
+    _llvm22_opt_verify(out3)
+
+
+def test_ptr_lift_freeze_and_general_select_alias_b2() -> None:
+    # freeze ptr %gt_arg0 derives a pointer alias; a call through it
+    # before the load must reject the lift.
+    freeze_call = r"""
+declare void @free(ptr)
+declare void @foo(ptr)
+
+define void @f(ptr %gt_arg0) {
+entry:
+  %f = freeze ptr %gt_arg0
+  call void @foo(ptr %f)
+  %v = load i64, ptr %gt_arg0, align 1
+  %p = inttoptr i64 %v to ptr
+  call void @free(ptr %p)
+  ret void
+}
+"""
+    out, stats = canonicalize.apply_ptr_lift(freeze_call)
+    assert not stats.get("fix3_load_lifted"), stats
+    assert "load ptr" not in out, out
+    assert "load i64, ptr %gt_arg0" in out, out
+    assert "inttoptr i64 %v to ptr" in out, out
+    _llvm22_opt_verify(out)
+
+    # select with a poison arm must still join ptr_aliases so the
+    # integer store through the selected pointer is rejected.
+    select_poison = r"""
+declare void @free(ptr)
+
+define void @f(ptr %gt_arg0, i1 %c) {
+entry:
+  %s = select i1 %c, ptr %gt_arg0, ptr poison
+  store i64 42, ptr %s, align 8
+  %v = load i64, ptr %gt_arg0, align 1
+  %p = inttoptr i64 %v to ptr
+  call void @free(ptr %p)
+  ret void
+}
+"""
+    out2, stats2 = canonicalize.apply_ptr_lift(select_poison)
+    assert not stats2.get("fix3_load_lifted"), stats2
+    assert "load ptr" not in out2, out2
+    assert "load i64, ptr %gt_arg0" in out2, out2
+    _llvm22_opt_verify(out2)
+
+    # General select spelling: undef/null arms plus a metadata
+    # attachment must not be missed either.
+    select_undef_meta = r"""
+declare void @free(ptr)
+
+define void @f(ptr %gt_arg0, i1 %c) {
+entry:
+  %s = select i1 %c, ptr %gt_arg0, ptr undef, !annotation !0
+  store i64 42, ptr %s, align 8
+  %v = load i64, ptr %gt_arg0, align 1
+  %p = inttoptr i64 %v to ptr
+  call void @free(ptr %p)
+  ret void
+}
+!0 = !{!"note"}
+"""
+    out3, stats3 = canonicalize.apply_ptr_lift(select_undef_meta)
+    assert not stats3.get("fix3_load_lifted"), stats3
+    assert "load ptr" not in out3, out3
+    assert "load i64, ptr %gt_arg0" in out3, out3
+    _llvm22_opt_verify(out3)
+
+
+def test_ptr_lift_select_slot_bidirectional_alias_b2() -> None:
+    # The lifted load uses a select-of-ptrs slot: bidirectional alias
+    # closure must walk from %p up to both arms (%gt_arg0/%gt_arg1) and
+    # see the integer store through %gt_arg0, rejecting the lift.
+    text = r"""
+declare void @free(ptr)
+
+define void @f(ptr %gt_arg0, ptr %gt_arg1, i1 %c) {
+entry:
+  %p = select i1 %c, ptr %gt_arg0, ptr %gt_arg1
+  store ptr %gt_arg1, ptr %p, align 8
+  store i64 42, ptr %gt_arg0, align 8
+  %v = load i64, ptr %p, align 1
+  %q = inttoptr i64 %v to ptr
+  call void @free(ptr %q)
+  ret void
+}
+"""
+    out, stats = canonicalize.apply_ptr_lift(text)
+    assert not stats.get("fix3_load_lifted"), stats
+    assert "load ptr" not in out, out
+    assert "load i64, ptr %p" in out, out
+    assert "%q = inttoptr i64 %v to ptr" in out, out
+    _llvm22_opt_verify(out)
+
+
+def test_ptr_lift_phi_ptr_slot_bidirectional_alias_b2() -> None:
+    # Same upward/sibling closure for a phi-ptr slot.
+    text = r"""
+declare void @free(ptr)
+
+define void @f(ptr %gt_arg0, ptr %gt_arg1, i1 %c) {
+entry:
+  br i1 %c, label %b1, label %b2
+b1:
+  br label %join
+b2:
+  br label %join
+join:
+  %p = phi ptr [ %gt_arg0, %b1 ], [ %gt_arg1, %b2 ]
+  store ptr %gt_arg1, ptr %p, align 8
+  store i64 42, ptr %gt_arg0, align 8
+  %v = load i64, ptr %p, align 1
+  %q = inttoptr i64 %v to ptr
+  call void @free(ptr %q)
+  ret void
+}
+"""
+    out, stats = canonicalize.apply_ptr_lift(text)
+    assert not stats.get("fix3_load_lifted"), stats
+    assert "load ptr" not in out, out
+    assert "load i64, ptr %p" in out, out
+    assert "%q = inttoptr i64 %v to ptr" in out, out
+    _llvm22_opt_verify(out)
+
+
+def test_ptr_lift_inttoptr_arith_slot_bidirectional_alias_b2() -> None:
+    # The lifted load slot is inttoptr(and(ptrtoint(%gt_arg0), -1)):
+    # bidirectional closure must walk up through the integer alias chain
+    # to %gt_arg0 and see its integer store, rejecting the lift.
+    text = r"""
+declare void @free(ptr)
+
+define void @f(ptr %gt_arg0, ptr %gt_arg1) {
+entry:
+  %w = ptrtoint ptr %gt_arg0 to i64
+  %w2 = and i64 %w, -1
+  %a = inttoptr i64 %w2 to ptr
+  store ptr %gt_arg1, ptr %a, align 8
+  store i64 42, ptr %gt_arg0, align 8
+  %v = load i64, ptr %a, align 1
+  %q = inttoptr i64 %v to ptr
+  call void @free(ptr %q)
+  ret void
+}
+"""
+    out, stats = canonicalize.apply_ptr_lift(text)
+    assert not stats.get("fix3_load_lifted"), stats
+    assert "load ptr" not in out, out
+    assert "load i64, ptr %a" in out, out
+    assert "%q = inttoptr i64 %v to ptr" in out, out
+    _llvm22_opt_verify(out)
+
+
+def test_global_declared_ptr_anchor_b4() -> None:
+    # A string initializer containing ``global ptr`` is not a global
+    # pointer declaration header and must never qualify as a ptr slot.
+    fake_string = r"""
+@s = private constant [11 x i8] c"global ptr", align 1
+declare void @free(ptr)
+
+define void @f() {
+entry:
+  %v = load i64, ptr @s, align 1
+  %p = inttoptr i64 %v to ptr
+  call void @free(ptr %p)
+  ret void
+}
+"""
+    out, stats = canonicalize.apply_ptr_lift(fake_string)
+    assert not stats.get("fix3_load_lifted"), stats
+    assert "load ptr" not in out, out
+    assert "load i64, ptr @s" in out, out
+    assert "inttoptr i64 %v to ptr" in out, out
+
+    # Valid LLVM spelling of the same string-initializer shape (the
+    # \00 makes the 11-byte array size legal).
+    fake_valid = fake_string.replace(
+        r'c"global ptr"', r'c"global ptr\00"')
+    out2, stats2 = canonicalize.apply_ptr_lift(fake_valid)
+    assert not stats2.get("fix3_load_lifted"), stats2
+    assert "load ptr" not in out2, out2
+    assert "load i64, ptr @s" in out2, out2
+    assert "inttoptr i64 %v to ptr" in out2, out2
+    _llvm22_opt_verify(out2)
+
+
+def test_ptr_lift_quoted_and_multiline_label_refs_b1() -> None:
+    # Quoted labels carrying spaces / commas / closing punctuation are
+    # real CFG targets: a non-alias call before the branch reaches the
+    # load block and must reject the lift.
+    for lbl in ("L x", "L,x", "L)x", "L]x"):
+        text = f'''
+declare void @free(ptr)
+declare void @foo(ptr)
+
+define void @f(ptr %gt_arg0) {{
+entry:
+  call void @foo(ptr %gt_arg0)
+  br label %"{lbl}"
+"{lbl}":
+  %v = load i64, ptr %gt_arg0, align 1
+  %p = inttoptr i64 %v to ptr
+  call void @free(ptr %p)
+  ret void
+}}
+'''
+        out, stats = canonicalize.apply_ptr_lift(text)
+        assert not stats.get("fix3_load_lifted"), (lbl, stats)
+        assert "load ptr" not in out, (lbl, out)
+        assert "load i64, ptr %gt_arg0" in out, (lbl, out)
+        assert "inttoptr i64 %v to ptr" in out, (lbl, out)
+        _llvm22_opt_verify(out)
+
+    # A terminator split across lines (``br label`` newline ``%L``) is
+    # still a CFG edge from entry to L, so the pre-branch call reaches
+    # the load and lifting must be rejected.
+    multiline = r'''
+declare void @free(ptr)
+declare void @foo(ptr)
+
+define void @f(ptr %gt_arg0) {
+entry:
+  call void @foo(ptr %gt_arg0)
+  br label
+   %L
+L:
+  %v = load i64, ptr %gt_arg0, align 1
+  %p = inttoptr i64 %v to ptr
+  call void @free(ptr %p)
+  ret void
+}
+'''
+    out_m, stats_m = canonicalize.apply_ptr_lift(multiline)
+    assert not stats_m.get("fix3_load_lifted"), stats_m
+    assert "load ptr" not in out_m, out_m
+    assert "load i64, ptr %gt_arg0" in out_m, out_m
+    assert "inttoptr i64 %v to ptr" in out_m, out_m
+    _llvm22_opt_verify(out_m)
+
+
+def test_ptr_lift_phi_const_expr_incoming_b2() -> None:
+    # A phi incoming constant expression containing an array type
+    # bracket ``[4 x i8]`` and commas must still contribute ``@hold``
+    # to the alias closure; the integer store through the selected
+    # pointer ``%p`` disqualifies the load lift.
+    text = r'''
+@hold = external global ptr, align 8
+declare void @free(ptr)
+
+define void @f(i1 %c) {
+entry:
+  br i1 %c, label %b1, label %b2
+b1:
+  br label %join
+b2:
+  br label %join
+join:
+  %p = phi ptr [ getelementptr inbounds ([4 x i8], ptr @hold, i64 0, i64 0), %b1 ], [ getelementptr inbounds ([4 x i8], ptr @hold, i64 0, i64 0), %b2 ]
+  store i64 0, ptr %p, align 8
+  %v = load i64, ptr @hold, align 8
+  %q = inttoptr i64 %v to ptr
+  call void @free(ptr %q)
+  ret void
+}
+'''
+    out, stats = canonicalize.apply_ptr_lift(text)
+    assert not stats.get("fix3_load_lifted"), stats
+    assert "load ptr" not in out, out
+    assert "load i64, ptr @hold" in out, out
+    assert "inttoptr i64 %v to ptr" in out, out
+    _llvm22_opt_verify(out)
+
+
+def test_ptr_lift_select_phi_freeze_constexpr_ptr_roots_b2() -> None:
+    # ``ptrtoint (ptr @g to i64)`` nested inside select/phi/freeze
+    # operands must mark ``@g`` as a pointer alias root, so the integer
+    # store ``store i64 0, ptr @g`` disqualifies the load lift.
+    select_text = r'''
+@g = external global i64, align 8
+@h = external global i64, align 8
+declare void @free(ptr)
+
+define void @f(i1 %c) {
+entry:
+  %w = select i1 %c, i64 ptrtoint (ptr @g to i64), i64 ptrtoint (ptr @h to i64)
+  %p = inttoptr i64 %w to ptr
+  store ptr @h, ptr %p, align 8
+  store i64 0, ptr @g, align 8
+  %v = load i64, ptr %p, align 8
+  %q = inttoptr i64 %v to ptr
+  call void @free(ptr %q)
+  ret void
+}
+'''
+    out_s, stats_s = canonicalize.apply_ptr_lift(select_text)
+    assert not stats_s.get("fix3_load_lifted"), stats_s
+    assert "load ptr" not in out_s, out_s
+    assert "store i64 0, ptr @g" in out_s, out_s
+    _llvm22_opt_verify(out_s)
+
+    phi_text = r'''
+@g = external global i64, align 8
+@h = external global i64, align 8
+declare void @free(ptr)
+
+define void @f(i1 %c) {
+entry:
+  br i1 %c, label %b1, label %b2
+b1:
+  br label %join
+b2:
+  br label %join
+join:
+  %w = phi i64 [ ptrtoint (ptr @g to i64), %b1 ], [ ptrtoint (ptr @h to i64), %b2 ]
+  %p = inttoptr i64 %w to ptr
+  store ptr @h, ptr %p, align 8
+  store i64 0, ptr @g, align 8
+  %v = load i64, ptr %p, align 8
+  %q = inttoptr i64 %v to ptr
+  call void @free(ptr %q)
+  ret void
+}
+'''
+    out_p, stats_p = canonicalize.apply_ptr_lift(phi_text)
+    assert not stats_p.get("fix3_load_lifted"), stats_p
+    assert "load ptr" not in out_p, out_p
+    _llvm22_opt_verify(out_p)
+
+    freeze_text = r'''
+@g = external global i64, align 8
+@h = external global i64, align 8
+declare void @free(ptr)
+
+define void @f() {
+entry:
+  %w = freeze i64 ptrtoint (ptr @g to i64)
+  %p = inttoptr i64 %w to ptr
+  store ptr @h, ptr %p, align 8
+  store i64 0, ptr @g, align 8
+  %v = load i64, ptr %p, align 8
+  %q = inttoptr i64 %v to ptr
+  call void @free(ptr %q)
+  ret void
+}
+'''
+    out_f, stats_f = canonicalize.apply_ptr_lift(freeze_text)
+    assert not stats_f.get("fix3_load_lifted"), stats_f
+    assert "load ptr" not in out_f, out_f
+    _llvm22_opt_verify(out_f)
+
+
+def test_ptr_lift_non_alias_unknown_call_guard_b1() -> None:
+    # An unknown external call with no alias argument can still write
+    # external memory reachable through a zero-store trusted slot; it
+    # reaches the load, so the lift is rejected.
+    clobber = r'''
+declare void @clobber()
+declare void @free(ptr)
+
+define void @f(ptr %gt_arg0) {
+entry:
+  call void @clobber()
+  %v = load i64, ptr %gt_arg0, align 1
+  %p = inttoptr i64 %v to ptr
+  call void @free(ptr %p)
+  ret void
+}
+'''
+    out_c, stats_c = canonicalize.apply_ptr_lift(clobber)
+    assert not stats_c.get("fix3_load_lifted"), stats_c
+    assert "load ptr" not in out_c, out_c
+    assert "load i64, ptr %gt_arg0" in out_c, out_c
+    assert "inttoptr i64 %v to ptr" in out_c, out_c
+    _llvm22_opt_verify(out_c)
+
+    # A call declared ``memory(readwrite)`` may still write memory and
+    # is not on the non-writing allow-list.
+    readwrite = r'''
+declare void @rw_fn() memory(readwrite)
+declare void @free(ptr)
+
+define void @f(ptr %gt_arg0) {
+entry:
+  call void @rw_fn()
+  %v = load i64, ptr %gt_arg0, align 1
+  %p = inttoptr i64 %v to ptr
+  call void @free(ptr %p)
+  ret void
+}
+'''
+    out_r, stats_r = canonicalize.apply_ptr_lift(readwrite)
+    assert not stats_r.get("fix3_load_lifted"), stats_r
+    assert "load ptr" not in out_r, out_r
+    _llvm22_opt_verify(out_r)
+
+    # Pure/read-only call-site and declaration attributes plus debug /
+    # lifetime intrinsics are allowed before the load.
+    allowed = r'''
+declare void @read_mem_fn() memory(read)
+declare void @none_mem_fn() memory(none)
+declare void @readnone_fn() readnone
+declare void @call_site_pure()
+declare void @llvm.lifetime.start.p0(i64, ptr)
+declare void @free(ptr)
+
+define void @f(ptr %gt_arg0) {
+entry:
+  %tmp = alloca i8
+  call void @call_site_pure() readonly
+  call void @read_mem_fn()
+  call void @none_mem_fn()
+  call void @readnone_fn()
+  call void @llvm.lifetime.start.p0(i64 1, ptr %tmp)
+  %v = load i64, ptr %gt_arg0, align 1
+  %p = inttoptr i64 %v to ptr
+  call void @free(ptr %p)
+  ret void
+}
+'''
+    out_a, stats_a = canonicalize.apply_ptr_lift(allowed)
+    assert stats_a.get("fix3_load_lifted") == 1, stats_a
+    assert "load ptr, ptr %gt_arg0" in out_a, out_a
+    _llvm22_opt_verify(out_a)
+
+    # ``triple_free`` shape: ``free(x->field0)`` before loading
+    # ``x->field1`` must stay liftable because the direct ``@free`` call
+    # carries no alias argument for ``%field1``.
+    triple = r'''
+declare void @free(ptr)
+
+define void @triple_free(ptr %gt_arg0) {
+entry:
+  %field0 = getelementptr i8, ptr %gt_arg0, i64 0
+  %v0 = load i64, ptr %field0, align 1
+  %p0 = inttoptr i64 %v0 to ptr
+  call void @free(ptr %p0)
+  %field1 = getelementptr i8, ptr %gt_arg0, i64 8
+  %v1 = load i64, ptr %field1, align 1
+  %p1 = inttoptr i64 %v1 to ptr
+  call void @free(ptr %p1)
+  call void @free(ptr %gt_arg0)
+  ret void
+}
+'''
+    out_t, stats_t = canonicalize.apply_ptr_lift(triple)
+    assert stats_t.get("fix3_load_lifted") == 2, stats_t
+    assert stats_t.get("fix3_inttoptr_eliminated") == 2, stats_t
+    assert "load ptr, ptr %field0" in out_t, out_t
+    assert "load ptr, ptr %field1" in out_t, out_t
+    assert re.search(r"call void @free\(ptr %v2bptr\d+_v0\)", out_t), out_t
+    assert re.search(r"call void @free\(ptr %v2bptr\d+_v1\)", out_t), out_t
+    _llvm22_opt_verify(out_t)
+    ok, opt_out, err = canonicalize.opt_pass(out_t, "instcombine,dce")
+    assert ok, err
+    assert "inttoptr" not in opt_out, opt_out
+    assert "load ptr, ptr %gt_arg0" in opt_out, opt_out
+    assert "load ptr, ptr %field1" in opt_out, opt_out
+    _llvm22_opt_verify(opt_out)
+
+
 def _llvm22_opt_verify(text):
     """Run LLVM 22 ``opt -passes=verify`` on textual IR."""
     opt = os.path.join(canonicalize.LLVM_BIN_DIR, "opt")
@@ -6295,6 +7447,47 @@ if __name__ == "__main__":
     test_ptr_lift_store_provenance()
     test_ptr_lift_load_add_reverse_reach_and_failsafe_c2()
     test_ptr_lift_slot_qualification_and_reaches_precision_c2()
+    test_ptr_lift_trusted_struct_heap_slot_positive()
+    print("  PASS test_ptr_lift_trusted_struct_heap_slot_positive", flush=True)
+    test_ptr_lift_trusted_slot_negative_guards()
+    print("  PASS test_ptr_lift_trusted_slot_negative_guards", flush=True)
+    test_ptr_lift_cfg_reachability_guards_b1()
+    print("  PASS test_ptr_lift_cfg_reachability_guards_b1", flush=True)
+    test_ptr_lift_alias_closure_guards_b2()
+    print("  PASS test_ptr_lift_alias_closure_guards_b2", flush=True)
+    test_ptr_lift_cfg_same_line_label_and_catchret_b1()
+    print("  PASS test_ptr_lift_cfg_same_line_label_and_catchret_b1", flush=True)
+    test_ptr_lift_cfg_multiline_invoke_catchswitch_b1()
+    print("  PASS test_ptr_lift_cfg_multiline_invoke_catchswitch_b1", flush=True)
+    test_ptr_lift_cfg_callbr_result_b1()
+    print("  PASS test_ptr_lift_cfg_callbr_result_b1", flush=True)
+    test_ptr_lift_cfg_comment_and_asm_string_ignored_b1()
+    print("  PASS test_ptr_lift_cfg_comment_and_asm_string_ignored_b1", flush=True)
+    test_ptr_lift_reverse_root_and_sibling_alias_b2()
+    print("  PASS test_ptr_lift_reverse_root_and_sibling_alias_b2", flush=True)
+    test_ptr_lift_ptrtoint_arith_alias_b2()
+    print("  PASS test_ptr_lift_ptrtoint_arith_alias_b2", flush=True)
+    test_ptr_lift_freeze_and_general_select_alias_b2()
+    print("  PASS test_ptr_lift_freeze_and_general_select_alias_b2", flush=True)
+    test_ptr_lift_select_slot_bidirectional_alias_b2()
+    print("  PASS test_ptr_lift_select_slot_bidirectional_alias_b2", flush=True)
+    test_ptr_lift_phi_ptr_slot_bidirectional_alias_b2()
+    print("  PASS test_ptr_lift_phi_ptr_slot_bidirectional_alias_b2", flush=True)
+    test_ptr_lift_inttoptr_arith_slot_bidirectional_alias_b2()
+    print("  PASS test_ptr_lift_inttoptr_arith_slot_bidirectional_alias_b2", flush=True)
+    test_global_declared_ptr_anchor_b4()
+    print("  PASS test_global_declared_ptr_anchor_b4", flush=True)
+    test_ptr_lift_quoted_and_multiline_label_refs_b1()
+    print("  PASS test_ptr_lift_quoted_and_multiline_label_refs_b1",
+          flush=True)
+    test_ptr_lift_phi_const_expr_incoming_b2()
+    print("  PASS test_ptr_lift_phi_const_expr_incoming_b2", flush=True)
+    test_ptr_lift_select_phi_freeze_constexpr_ptr_roots_b2()
+    print("  PASS test_ptr_lift_select_phi_freeze_constexpr_ptr_roots_b2",
+          flush=True)
+    test_ptr_lift_non_alias_unknown_call_guard_b1()
+    print("  PASS test_ptr_lift_non_alias_unknown_call_guard_b1",
+          flush=True)
     test_ptr_lift_scc_loop_phi_add()
     test_ptr_lift_scc_loop_phi_sub()
     test_ptr_lift_scc_fwrite_wait_external_int_phi_offset()

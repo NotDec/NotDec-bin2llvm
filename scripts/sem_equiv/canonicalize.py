@@ -5941,6 +5941,47 @@ def strip_comment(line):
         i += 1
     return line
 
+def strip_comment_and_mask_strings(line):
+    """Strip ``;`` comments and blank quoted string literal contents.
+
+    Quoted identifiers (``%"name"``/``@"name"``) and quoted block label
+    definitions (``"name":``) are preserved verbatim; all other
+    double-quoted string literals (``c"..."``, metadata strings, inline
+    asm templates) become ``""`` so text inside them can never be
+    mistaken for IR labels or operands.
+    """
+    out = []
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if ch == ";":
+            break
+        if ch != '"':
+            out.append(ch)
+            i += 1
+            continue
+        start = i
+        i += 1
+        while i < n:
+            if line[i] == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if line[i] == '"':
+                i += 1
+                break
+            i += 1
+        end = i
+        prev = line[start - 1] if start > 0 else ""
+        nxt = end
+        while nxt < n and line[nxt] in " \t":
+            nxt += 1
+        if prev in "%@" or (nxt < n and line[nxt] == ":"):
+            out.append(line[start:end])
+        else:
+            out.append('""')
+    return "".join(out)
+
 VALUE_KEYWORDS = {
     "null", "true", "false", "zeroinitializer", "undef", "poison",
     "ptrtoint", "inttoptr", "getelementptr", "bitcast", "addrspacecast",
@@ -7130,73 +7171,635 @@ def apply_ptr_lift(li_text):
     _slot_qualified = {}
 
     def _global_declared_ptr(slot_tok):
-        """True when ``slot_tok`` is explicitly declared with ptr contents."""
+        """True when ``slot_tok`` is explicitly declared with ptr contents.
+
+        Strip comments first and parse only the global definition header:
+        optional linkage/qualifier tokens, then the ``global`` keyword and
+        an immediately following ``ptr`` type.  A string initializer such
+        as ``c"global ptr"`` or a ``constant`` array definition must never
+        match.
+        """
         pat = re.compile(
-            r'^\s*' + re.escape(slot_tok)
-            + r'\s*=[^;\n]*\bglobal\s+ptr\b')
+            r'^\s*' + re.escape(slot_tok) + r'\s*=\s*(.*)$')
+        qual_re = re.compile(
+            r'^(?:private|internal|available_externally|linkonce_odr|'
+            r'linkonce|weak_odr|weak|common|appending|extern_weak|'
+            r'external|dso_local|dso_preemptable|default|hidden|'
+            r'protected|dllimport|dllexport|local_unnamed_addr|'
+            r'unnamed_addr|externally_initialized|'
+            r'thread_local(?:\s*\([^)]*\))?|'
+            r'addrspace\(\s*\d+\s*\))\s+')
         for _line in lines:
-            if pat.search(strip_comment(_line)):
+            _core = strip_comment(_line).strip()
+            _m = pat.match(_core)
+            if not _m:
+                continue
+            _rest = _m.group(1).strip()
+            while True:
+                _qm = qual_re.match(_rest)
+                if not _qm:
+                    break
+                _rest = _rest[_qm.end():].lstrip()
+            if re.match(r'^global\s+ptr(?![A-Za-z0-9_.$-])', _rest):
                 return True
         return False
 
-    def _qualify_slot_store_lift(slot_tok):
+    # GT wrapper parameters emitted by CanonContext._build_wrapper
+    # (``%gt_argN``) are authoritative source-level pointer arguments,
+    # unlike lifter-generated ``ptr`` guesses or arbitrary local
+    # slots.  Loads through them (and through GEP/casts/ptr loads
+    # derived from them, or through a global explicitly declared
+    # ``global ptr``) are struct/heap pointer-slot loads whose pointer
+    # provenance must be preserved.  A local alloca/spill slot or an
+    # untrusted pointer parameter still needs positive proof from its
+    # pointer stores (the 62d3464 guard).
+    _header_ptr_params = set()
+    if header:
+        for _ptype, _pname in header["params"]:
+            if _ptype == "ptr" and _pname:
+                _header_ptr_params.add(_pname)
+    _def_rhs = {_r: _rhs for (_i, (_ind, _r, _rhs)) in defs.items()}
+    _ptr_operand_re = re.compile(
+        r'\bptr\s+((?:%|@)(?:"[^"]+"|[A-Za-z0-9_.$-]+))')
+
+    def _is_trusted_ptr_slot(tok):
+        """Positive proof that ``tok`` is a GT/external pointer object.
+
+        Roots are ``%gt_argN`` wrapper pointer parameters and globals
+        explicitly declared ``global ptr``; GEP/cast/typed-``load ptr``
+        derivations keep the same provenance.  No local alloca or
+        arbitrary lifter parameter qualifies without a provable
+        pointer store.
+        """
+        if not tok:
+            return False
+        _stack = [tok]
+        _visited = set()
+        while _stack:
+            _cur = _stack.pop()
+            if not _cur or _cur in _visited:
+                continue
+            _visited.add(_cur)
+            if _cur.startswith("@"):
+                if _global_declared_ptr(_cur):
+                    return True
+                continue
+            if (_cur in _header_ptr_params
+                    and re.fullmatch(r'%gt_arg\d+', _cur)):
+                return True
+            _rhs = _def_rhs.get(_cur)
+            if _rhs is None:
+                continue
+            _rhs = _rhs.strip()
+            if re.match(
+                    r'^(?:getelementptr|bitcast|addrspacecast|freeze)\b',
+                    _rhs):
+                _m = _ptr_operand_re.search(_rhs)
+                if _m:
+                    _stack.append(_m.group(1))
+                continue
+            if re.match(r'^load\s+(?:(?:volatile|atomic)\s+)*ptr\b', _rhs):
+                _m = re.search(
+                    r',\s*ptr\s+((?:%|@)(?:"[^"]+"|[A-Za-z0-9_.$-]+))', _rhs)
+                if _m:
+                    _stack.append(_m.group(1))
+                continue
+        return False
+
+    # --- Real basic-block CFG for B1 ---------------------------------
+    # A call argument referencing the slot or one of its aliases may
+    # mutate the pointed-to memory.  Textual line order is not enough
+    # (branches can place a later block before the load and loops can
+    # return to an earlier load), so parse the function's block labels
+    # and successor labels and check true CFG reachability to every
+    # lifted load of the slot.
+    _label_def_re = re.compile(
+        r'^\s*((?:[A-Za-z0-9_.$-]+|"[^"]+"))\s*:(.*)$')
+    # Any line in the block (not only recognized terminator prefixes)
+    # may carry successor label references: multi-line ``invoke``
+    # continuations, SSA-assigned ``catchswitch`` / ``callbr``,
+    # ``switch``, ``catchret``, ``cleanupret``, ``indirectbr``.  Text is
+    # comment-stripped and string-masked first so inline asm or metadata
+    # strings containing ``label %X`` never create phantom edges.
+    _label_ref_re = re.compile(
+        r'\blabel\s+(%(?:"(?:[^"\\]|\\.)*"|[^\s,\]\)]+))')
+
+    def _norm_label(tok):
+        _t = tok.strip()
+        if _t.startswith("%"):
+            _t = _t[1:]
+        if _t.startswith('"') and _t.endswith('"'):
+            _t = _t[1:-1]
+        return _t
+
+    _block_labels = []
+    _block_lines = []
+    _line_block = {}
+    _cur_block = None
+    for _li in range(def_start + 1, def_end):
+        _core = strip_comment_and_mask_strings(lines[_li]).strip()
+        _lm = _label_def_re.match(_core)
+        if _lm:
+            _cur_block = len(_block_labels)
+            _block_labels.append(_norm_label(_lm.group(1)))
+            _block_lines.append([])
+            _line_block[_li] = _cur_block
+            # Same-line label + instruction (``M: br label %L``):
+            # keep the instruction in the block just opened so its
+            # terminator edges are parsed too.
+            _core = _lm.group(2).strip()
+            if not _core:
+                continue
+        if not _core:
+            if _cur_block is not None:
+                _line_block[_li] = _cur_block
+            continue
+        if _cur_block is None:
+            # Defensive: implicit entry block before the first label.
+            _cur_block = len(_block_labels)
+            _block_labels.append("")
+            _block_lines.append([])
+        _line_block[_li] = _cur_block
+        _block_lines[_cur_block].append((_li, _core))
+    _label_to_block = {}
+    for _bid, _lbl in enumerate(_block_labels):
+        _label_to_block.setdefault(_lbl, _bid)
+    _succ = {}
+    for _bid, _blines in enumerate(_block_lines):
+        _edge_labels = set()
+        # Join the comment-stripped, string-masked lines of the block so
+        # a terminator split across lines (``br label`` / ``%L``) is
+        # parsed as the same reference as its single-line spelling.
+        _blk_text = " ".join(_core for _ln_idx, _core in _blines)
+        for _m in _label_ref_re.finditer(_blk_text):
+            _edge_labels.add(_norm_label(_m.group(1)))
+        _succ[_bid] = {
+            _label_to_block[_lbl]
+            for _lbl in _edge_labels if _lbl in _label_to_block
+        }
+    _reach_succ_cache = {}
+
+    def _reachable_from_successors(bid):
+        if bid in _reach_succ_cache:
+            return _reach_succ_cache[bid]
+        _seen = set()
+        _stack = list(_succ.get(bid, ()))
+        while _stack:
+            _x = _stack.pop()
+            if _x in _seen:
+                continue
+            _seen.add(_x)
+            _stack.extend(_succ.get(_x, ()))
+        _reach_succ_cache[bid] = _seen
+        return _seen
+
+    def _call_reaches_any_load(call_idx, load_indices):
+        if not load_indices:
+            return False
+        _cb = _line_block.get(call_idx)
+        if _cb is None:
+            return True
+        _reach_succ = _reachable_from_successors(_cb)
+        for _load_idx in load_indices:
+            _lb = _line_block.get(_load_idx)
+            if _lb is None:
+                return True
+            if _lb == _cb:
+                if call_idx < _load_idx:
+                    return True
+                # Call after the load in textual order can still reach
+                # it through a backedge returning to this block.
+                if _lb in _reach_succ:
+                    return True
+            elif _lb in _reach_succ:
+                return True
+        return False
+
+    # --- Bidirectional pointer alias closure for B2 ------------------
+    _ptr_tok_group = r'(?:%|@)(?:"[^"]+"|[A-Za-z0-9_.$-]+)'
+    _ptr_typed_re = re.compile(
+        r'(?<![A-Za-z0-9_.$%@!\-])ptr'
+        r'(?:\s+addrspace\(\s*\d+\s*\))?\s+(' + _ptr_tok_group + r')')
+    _any_tok_re = re.compile(_ptr_tok_group)
+    _int_op_re = re.compile(
+        r'^(?:add|sub|mul|udiv|sdiv|urem|srem|shl|lshr|ashr|'
+        r'and|or|xor|zext|sext|trunc)\b')
+    _select_flags_re = re.compile(
+        r'^select\s+(?:(?:nnan|ninf|nsz|arcp|contract|afn|reassoc|'
+        r'fast|nuw|nsw|exact|disjoint|nneg)\s+)*')
+    _ptr_type_re = re.compile(
+        r'^ptr(?:\s+addrspace\(\s*\d+\s*\))?(?:\s|$)')
+
+    def _tokens_in(text):
+        return _any_tok_re.findall(text)
+
+    def _ptr_tokens_in(text):
+        return _ptr_typed_re.findall(text)
+
+    def _is_ptr_type(text):
+        return _ptr_type_re.match((text or "").strip()) is not None
+
+    def _phi_incoming_values(rhs):
+        _m = re.match(r'^phi\s+.*?\s+(.*)$', rhs)
+        if not _m:
+            return []
+        _rest = _m.group(1)
+        _vals = []
+        _pos = 0
+        _n = len(_rest)
+        while _pos < _n:
+            if _rest[_pos] != "[":
+                _pos += 1
+                continue
+            _start = _pos + 1
+            _j = _start
+            _sq_depth = 1
+            _par_depth = 0
+            _in_str = False
+            while _j < _n:
+                _c = _rest[_j]
+                if _in_str:
+                    if _c == "\\" and _j + 1 < _n:
+                        _j += 2
+                        continue
+                    if _c == '"':
+                        _in_str = False
+                elif _c == '"':
+                    _in_str = True
+                elif _c == "(":
+                    _par_depth += 1
+                elif _c == ")":
+                    _par_depth = max(_par_depth - 1, 0)
+                elif _par_depth == 0:
+                    if _c == "[":
+                        _sq_depth += 1
+                    elif _c == "]":
+                        _sq_depth -= 1
+                        if _sq_depth == 0:
+                            break
+                _j += 1
+            if _j >= _n:
+                break
+            _parts = split_top_level(_rest[_start:_j])
+            if len(_parts) >= 2 and _parts[1].strip().startswith("%"):
+                _vals.append(_parts[0].strip())
+            _pos = _j + 1
+        return _vals
+
+    _adj = collections.defaultdict(set)
+    _ptr_nodes = set()
+    _int_nodes = set()
+    if header:
+        for _ptype, _pname in header["params"]:
+            if not _pname:
+                continue
+            if _ptype == "ptr":
+                _ptr_nodes.add(_pname)
+            elif int_bits(_ptype) is not None:
+                _int_nodes.add(_pname)
+
+    def _mark_node(tok, is_ptr):
+        if not tok:
+            return
+        if is_ptr:
+            _ptr_nodes.add(tok)
+        else:
+            _int_nodes.add(tok)
+
+    def _add_edge(tok_a, tok_b):
+        if not tok_a or not tok_b or tok_a == tok_b:
+            return
+        _adj[tok_a].add(tok_b)
+        _adj[tok_b].add(tok_a)
+
+    def _connect(tok_res, res_is_ptr, tok_op, op_is_ptr):
+        """Undirected alias edge result <-> operand with side tags."""
+        _mark_node(tok_res, res_is_ptr)
+        if not tok_op:
+            return
+        _mark_node(tok_op, op_is_ptr)
+        _add_edge(tok_res, tok_op)
+
+    for _i, (_ind, _res, _rhs) in defs.items():
+        _r = strip_comment_and_mask_strings(_rhs).strip()
+        if not _r:
+            continue
+        _mm = re.match(r'^([A-Za-z0-9_.]+)', _r)
+        _mnem = _mm.group(1) if _mm else ""
+        if _mnem == "getelementptr":
+            for _t in _ptr_tokens_in(_r):
+                _connect(_res, True, _t, True)
+            _mark_node(_res, True)
+        elif _mnem in ("bitcast", "addrspacecast"):
+            _bm = re.match(
+                r'^' + _mnem + r'\s+(.*?)\s+(' + _ptr_tok_group
+                + r')\s+to\s+(.*)$', _r)
+            if _bm:
+                _src_ty, _op, _dst_ty = _bm.groups()
+                _is_ptr = (_mnem == "addrspacecast"
+                           or _is_ptr_type(_src_ty)
+                           or _is_ptr_type(_dst_ty))
+                _connect(_res, _is_ptr, _op, _is_ptr)
+            else:
+                _is_ptr = bool(_ptr_tokens_in(_r))
+                for _t in _tokens_in(_r):
+                    _connect(_res, _is_ptr, _t, _is_ptr)
+            _mark_node(_res, _is_ptr)
+        elif _mnem == "freeze":
+            _fm = re.match(r'^freeze\s+(.*)$', _r)
+            _rest = _fm.group(1) if _fm else ""
+            _is_ptr = _is_ptr_type(_rest)
+            for _t in _tokens_in(_rest):
+                _connect(_res, _is_ptr, _t, _is_ptr)
+            for _t in _ptr_tokens_in(_rest):
+                _mark_node(_t, True)
+            _mark_node(_res, _is_ptr)
+        elif _mnem == "select":
+            _rest = _select_flags_re.sub("", _r, count=1)
+            _parts = split_top_level(_rest)
+            if len(_parts) >= 3:
+                _value_parts = _parts[1:3]
+                _is_ptr = _is_ptr_type(_value_parts[0])
+                for _vp in _value_parts:
+                    for _t in _tokens_in(_vp):
+                        _connect(_res, _is_ptr, _t, _is_ptr)
+                    for _t in _ptr_tokens_in(_vp):
+                        _mark_node(_t, True)
+                _mark_node(_res, _is_ptr)
+        elif _mnem == "phi":
+            _is_ptr = _is_ptr_type(_r[len("phi"):])
+            for _val in _phi_incoming_values(_r):
+                for _t in _tokens_in(_val):
+                    _connect(_res, _is_ptr, _t, _is_ptr)
+                for _t in _ptr_tokens_in(_val):
+                    _mark_node(_t, True)
+            _mark_node(_res, _is_ptr)
+        elif _mnem == "ptrtoint":
+            _ops = _ptr_tokens_in(_r) or _tokens_in(_r)
+            for _t in _ops:
+                _connect(_res, False, _t, True)
+            _mark_node(_res, False)
+        elif _mnem == "inttoptr":
+            _im = re.match(
+                r'^inttoptr\s+\S+\s+(.*)\s+to\s+ptr'
+                r'(?:\s+addrspace\(\s*\d+\s*\))?\s*(?:,.*)?$', _r)
+            _src = _im.group(1) if _im else _r
+            _ptoks = set(_ptr_tokens_in(_src))
+            for _t in _tokens_in(_src):
+                _connect(_res, True, _t, _t in _ptoks)
+            _mark_node(_res, True)
+        elif _int_op_re.match(_r):
+            _ptoks = set(_ptr_tokens_in(_r))
+            for _t in _tokens_in(_r):
+                _connect(_res, False, _t, _t in _ptoks)
+            _mark_node(_res, False)
+
+    def _alias_closure(slot_tok):
+        """Bidirectional pointer/integer aliases of ``slot_tok``.
+
+        Graph nodes are SSA tokens and globals (literal constants and
+        null/poison/undef are ignored), with an undirected edge between
+        each definition result and its relevant value operands for
+        getelementptr/bitcast/addrspacecast/freeze/select/phi ptr,
+        ptrtoint/inttoptr and non-icmp/fcmp integer instructions.
+        Pointer-side and integer-side nodes are tagged; BFS from
+        ``slot_tok`` traverses edges in both directions, so select/phi
+        arms and inttoptr chains recover their root slot and siblings.
+        """
+        _ptr_aliases = {slot_tok}
+        _int_aliases = set()
+        _seen = {slot_tok}
+        _stack = [slot_tok]
+        while _stack:
+            _cur = _stack.pop()
+            for _nxt in _adj.get(_cur, ()):
+                if _nxt in _seen:
+                    continue
+                _seen.add(_nxt)
+                _stack.append(_nxt)
+        for _t in _seen:
+            if _t == slot_tok:
+                continue
+            if _t in _ptr_nodes:
+                _ptr_aliases.add(_t)
+            elif _t in _int_nodes:
+                _int_aliases.add(_t)
+        return _ptr_aliases, _int_aliases
+
+    # --- non-writing call allow-list for zero-store trusted slots ------
+    # A call with no alias/integer-alias argument can still mutate
+    # memory reachable through a trusted pointer slot (a wrapper
+    # parameter or a declared ``global ptr`` object).  On a zero-store
+    # trusted slot, conservatively reject when such a call can reach a
+    # lifted load, unless the callee is known not to write user memory:
+    # pure/read-only declarations or call-site attributes, LLVM debug
+    # and lifetime intrinsics, or a direct call to ``@free``.
+    _attr_groups = {}
+    for _line in lines:
+        _s = strip_comment_and_mask_strings(_line).strip()
+        _am = re.match(r'^attributes\s+#(\d+)\s*=\s*\{(.*)\}\s*$', _s)
+        if _am:
+            _attr_groups[_am.group(1)] = _am.group(2)
+
+    def _attrs_are_nonwriting(_text):
+        if not _text:
+            return False
+        if re.search(
+                r'(?<![A-Za-z0-9_.$-])(?:readonly|readnone)'
+                r'(?![A-Za-z0-9_.$-])', _text):
+            return True
+        for _mm in re.finditer(
+                r'(?<![A-Za-z0-9_.$-])memory\s*\(([^)]*)\)', _text):
+            _body = _mm.group(1)
+            if (re.search(
+                    r'(?<![A-Za-z0-9_.$-])(?:none|read)'
+                    r'(?![A-Za-z0-9_.$-])', _body)
+                    and not re.search(
+                        r'(?<![A-Za-z0-9_.$-])write'
+                        r'(?![A-Za-z0-9_.$-])', _body)):
+                return True
+        return False
+
+    def _attrs_text_with_groups(_suffix):
+        _txt = _suffix or ""
+        for _g in re.findall(r'#(\d+)\b', _suffix or ""):
+            _txt += " " + _attr_groups.get(_g, "")
+        return _txt
+
+    _safe_decl_attrs = set()
+    for _line in lines:
+        _s = strip_comment_and_mask_strings(_line).strip()
+        if not _s.startswith(("declare ", "define ")):
+            continue
+        _cm = CALLEE_RE.search(_s)
+        if not _cm:
+            continue
+        _callee = _cm.group(1).strip('"')
+        _open = _cm.end() - 1
+        _close = find_matching(_s, _open)
+        _suffix = _s[_close + 1:] if _close >= 0 else ""
+        if _attrs_are_nonwriting(_attrs_text_with_groups(_suffix)):
+            _safe_decl_attrs.add(_callee)
+
+    _call_kw_re = re.compile(r'\b(?:call|invoke)\b')
+
+    def _call_is_nonwriting(_raw_line):
+        _s = strip_comment_and_mask_strings(_raw_line)
+        if not _call_kw_re.search(_s):
+            return True
+        _cm = CALLEE_RE.search(_s)
+        if not _cm:
+            return False
+        _callee = _cm.group(1).strip('"')
+        if _callee == "free" or _callee.startswith(
+                ("llvm.dbg.", "llvm.lifetime.")):
+            return True
+        _open = _cm.end() - 1
+        _close = find_matching(_s, _open)
+        if _close < 0:
+            return False
+        _suffix = _s[_close + 1:]
+        if _attrs_are_nonwriting(_attrs_text_with_groups(_suffix)):
+            return True
+        return _callee in _safe_decl_attrs
+
+    def _qualify_slot_store_lift(slot_tok, load_indices):
         if slot_tok in _slot_qualified:
             return _slot_qualified[slot_tok]
         _slot_qualified[slot_tok] = False
         is_global = slot_tok.startswith("@")
         # Positive proof that the loaded slot is a pointer object:
         # globals must be explicitly declared ``global ptr`` (reject
-        # ``global i64`` and undeclared symbols); local slots must have
-        # at least one provable pointer store below (reject no-store
-        # slots / function parameters / aliases of unknown origin).
+        # ``global i64`` and undeclared symbols).  Non-global slots are
+        # either trusted GT/external pointer expressions (no local
+        # store needed) or local alloca/spill slots that must have at
+        # least one provable pointer store below (reject no-store
+        # slots / untrusted pointer parameters / aliases of unknown
+        # origin).
         if is_global and not _global_declared_ptr(slot_tok):
             return False
-        slot_pat = re.compile(re.escape(slot_tok) + r"(?![A-Za-z0-9_.$-])")
+        is_trusted = _is_trusted_ptr_slot(slot_tok)
+        ptr_aliases, int_aliases = _alias_closure(slot_tok)
+        alias_alt = "|".join(
+            re.escape(_t) for _t in sorted(ptr_aliases, key=len, reverse=True))
+        alias_pat = re.compile(
+            r'(?<![A-Za-z0-9_.$-])(?:' + alias_alt
+            + r')(?![A-Za-z0-9_.$-])')
+        alias_atom = r'(?:' + "|".join(
+            re.escape(_t) for _t in sorted(ptr_aliases, key=len, reverse=True)
+        ) + r')(?![A-Za-z0-9_.$-])'
+        call_alt = "|".join(
+            re.escape(_t)
+            for _t in sorted(ptr_aliases | int_aliases, key=len, reverse=True))
+        call_pat = re.compile(
+            r'(?<![A-Za-z0-9_.$-])(?:' + call_alt
+            + r')(?![A-Za-z0-9_.$-])')
+        # A direct alias address or the ``inttoptr(ptrtoint(alias))``
+        # round-trip emitted when a symbolized global/alias address feeds
+        # a store target (canonicalized before opt folds it back).
+        addr_expr = (
+            r'(?:' + alias_atom
+            + r'|inttoptr\s*\(\s*i64\s+ptrtoint\s*\(\s*ptr\s+'
+            + alias_atom
+            + r'\s+to\s+i64\s*\)\s+to\s+ptr\s*\))')
+        roundtrip_addr_re = re.compile(
+            r'^inttoptr\s*\(\s*i64\s+ptrtoint\s*\(\s*ptr\s+('
+            + _ptr_tok_group + r')\s+to\s+i64\s*\)\s+to\s+ptr\s*\)$')
+
+        def _store_target(_addr):
+            _addr = _addr.strip()
+            _m = roundtrip_addr_re.match(_addr)
+            return _m.group(1) if _m else _addr
+
         rewrites = []
         provable_stores = 0
+        unsafe_non_alias_calls = []
         ok = True
         for _li in range(def_start + 1, def_end):
             _line = strip_comment(lines[_li])
-            if not slot_pat.search(_line):
+            if not alias_pat.search(_line):
+                # A call may receive an integer ptrtoint intermediate
+                # (derived from the slot) and reconstruct a pointer in
+                # the callee; constrain it by the same CFG reachability.
+                if (call_pat.search(_line)
+                        and re.search(r'\b(?:call|invoke)\b', _line)):
+                    if (not is_trusted
+                            or _call_reaches_any_load(_li, load_indices)):
+                        ok = False
+                        break
+                elif (_call_kw_re.search(
+                        strip_comment_and_mask_strings(lines[_li]))
+                        and not _call_is_nonwriting(lines[_li])
+                        and _call_reaches_any_load(_li, load_indices)):
+                    unsafe_non_alias_calls.append(_li)
                 continue
             _dm = DEF_RE.match(_line)
-            if _dm and _dm.group(2) == slot_tok and len(slot_pat.findall(_line)) == 1:
+            if _dm and (_dm.group(2) in ptr_aliases
+                        or _dm.group(2) in int_aliases):
+                # The slot / alias definition itself (or a ptrtoint
+                # intermediate) is a value derivation, never a write.
                 continue
             _sm = re.match(
                 r'^(\s*)store\s+i64\s+(%[^\s,]+)\s*,\s*ptr\s+'
-                + re.escape(slot_tok) + r"(?![A-Za-z0-9_.$-])(.*)$", _line)
+                + '(' + addr_expr + r')(.*)$', _line)
             if _sm and _sm.group(2) in _ptrtoint_src:
                 rewrites.append(
                     (_li, f"{_sm.group(1)}store ptr {_ptrtoint_src[_sm.group(2)]}, "
-                          f"ptr {slot_tok}{_sm.group(3)}"))
+                          f"ptr {_store_target(_sm.group(3))}{_sm.group(4)}"))
                 provable_stores += 1
                 continue
             _smc = re.match(
                 r'^(\s*)store\s+i64\s+ptrtoint\s*\(\s*ptr\s+'
                 r'((?:%|@)(?:"[^"]+"|[A-Za-z0-9_.$-]+)|null)\s+to\s+i64\s*\)'
                 r'\s*,\s*ptr\s+'
-                + re.escape(slot_tok) + r"(?![A-Za-z0-9_.$-])(.*)$", _line)
+                + '(' + addr_expr + r')(.*)$', _line)
             if _smc:
                 rewrites.append(
                     (_li, f"{_smc.group(1)}store ptr {_smc.group(2)}, "
-                          f"ptr {slot_tok}{_smc.group(3)}"))
+                          f"ptr {_store_target(_smc.group(3))}{_smc.group(4)}"))
                 provable_stores += 1
                 continue
             # Already pointer-typed stores are safe as-is.
             _sp = re.match(
                 r'^\s*store\s+ptr\s+.+?,\s*ptr\s+'
-                + re.escape(slot_tok) + r"(?![A-Za-z0-9_.$-])", _line)
+                + addr_expr + r'(?:\s|,|$)', _line)
             if _sp:
                 provable_stores += 1
                 continue
             _lm = re.match(
                 r'^\s*(?:%[^\s=]+\s*=\s*)?load\s+(?:i64|ptr)\s*,\s*ptr\s+'
-                + re.escape(slot_tok) + r"(?![A-Za-z0-9_.$-])", _line)
+                + addr_expr, _line)
             if _lm:
+                continue
+            # Any call/invoke referencing the slot or one of its aliases
+            # is allowed only when it cannot reach any lifted load in
+            # the real CFG (a loop backedge or a branch-ordered block
+            # can reach a load that is textually earlier).
+            if (re.search(r'\b(?:call|invoke)\b', _line)
+                    and call_pat.search(_line)):
+                if (not is_trusted
+                        or _call_reaches_any_load(_li, load_indices)):
+                    ok = False
+                    break
+                continue
+            # Read-only pointer/value uses never mutate the slot.
+            if re.match(
+                    r'^\s*' + SSA_TOKEN_RE
+                    + r'\s*=\s*(?:ptrtoint|icmp|freeze)\b', _line):
+                continue
+            if re.match(
+                    r'^\s*' + SSA_TOKEN_RE
+                    + r'\s*=\s*(?:getelementptr|bitcast|addrspacecast|'
+                    r'phi|select)\b', _line):
+                continue
+            if re.match(r'^\s*ret\b', _line):
                 continue
             ok = False
             break
-        if ok and (is_global or provable_stores > 0):
+        if (ok and is_trusted and provable_stores == 0
+                and unsafe_non_alias_calls):
+            ok = False
+        if ok and (is_global or is_trusted or provable_stores > 0):
             _slot_qualified[slot_tok] = True
             for _li, _new in rewrites:
                 _store_rewrites[_li] = _new
@@ -7205,6 +7808,11 @@ def apply_ptr_lift(li_text):
             return True
         return False
 
+    # Collect load-lift candidates first so a slot's use check can
+    # require every potentially mutating call to be CFG-unreachable
+    # from every lifted load of that slot.
+    _load_candidates = []
+    _slot_load_indices = collections.defaultdict(list)
     for _idx, (_ind, _res, _rhs) in list(defs.items()):
         if not re.match(r'^load\s+i64\b', _rhs):
             continue
@@ -7221,7 +7829,13 @@ def apply_ptr_lift(li_text):
         # original i64 load + inttoptr chain untouched instead.
         _lm2 = re.match(
             r'^load\s+i64\s*,\s*ptr\s+(%[^\s,]+|@[^\s,]+)', _rhs.strip())
-        if not _lm2 or not _qualify_slot_store_lift(_lm2.group(1)):
+        if not _lm2:
+            continue
+        _slot = _lm2.group(1)
+        _load_candidates.append((_idx, _ind, _res, _rhs, _slot))
+        _slot_load_indices[_slot].append(_idx)
+    for _idx, _ind, _res, _rhs, _slot in _load_candidates:
+        if not _qualify_slot_store_lift(_slot, _slot_load_indices[_slot]):
             continue
         _new_rhs = re.sub(r'^load\s+i64\b', 'load ptr', _rhs, count=1)
         _fresh = fresh_name(_res)
