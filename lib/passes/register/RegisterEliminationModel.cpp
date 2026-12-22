@@ -3,9 +3,15 @@
 #include "notdec-bin2llvm/intrinsics/NativeRegisterBoundary.h"
 #include "notdec-bin2llvm/intrinsics/NativeSysRegIntrinsic.h"
 
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/Analysis/Loads.h"
+#include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/CFG.h"
+#include "llvm/IR/Dominators.h"
+
+#include <memory>
 
 namespace notdec::bin2llvm {
 
@@ -654,72 +660,285 @@ bool valueTypeMatchesRegisterStorage(llvm::Type *valueType,
   return valueType == global.getValueType();
 }
 
+// 把 load 从所在块中的位置前移到块入口（等价于在每条前驱边末执行）时，
+// load 与原位置之间的指令不能改变内存、抛异常、调用或阻塞。否则前驱块末
+// 读取到的是旧内存状态（或引入原路径上不会发生的副作用/异常）。
+static bool loadIsHoistableWithinBlock(const llvm::LoadInst &load) {
+  if (load.isVolatile() || load.isAtomic()) {
+    return false;
+  }
+  for (const llvm::Instruction &inst : *load.getParent()) {
+    if (&inst == &load) {
+      return true;
+    }
+    if (inst.isTerminator() || inst.isEHPad()) {
+      return false;
+    }
+    // 包括任意 load/store/atomic/fence/call/可能抛出的指令；保守拒绝所有
+    // 内存访问，避免与原 load 之间的别名写或潜在 trap 重排。
+    if (inst.mayReadOrWriteMemory() || inst.mayThrow() ||
+        llvm::isa<llvm::CallBase>(&inst) ||
+        llvm::isa<llvm::FenceInst>(&inst)) {
+      return false;
+    }
+    // 除零/除余在硬件上可能 trap，不能被提前的普通内存 load 越过。
+    switch (inst.getOpcode()) {
+    case llvm::Instruction::SDiv:
+    case llvm::Instruction::UDiv:
+    case llvm::Instruction::SRem:
+    case llvm::Instruction::URem:
+      return false;
+    default:
+      break;
+    }
+    // 可能不返回（如无限循环调用等）的指令同样不能被 load 越过。
+    if (!llvm::isGuaranteedToTransferExecutionToSuccessor(&inst)) {
+      return false;
+    }
+  }
+  return false;
+}
+
+// 终结指令必须无副作用、无内存读写、不抛异常，也不是 call/invoke/callbr；
+// 否则把 load 插到它前面会读到调用前旧值或引入 use-before-def。
+static bool terminatorIsPureForHoist(const llvm::Instruction *terminator) {
+  if (terminator == nullptr) {
+    return false;
+  }
+  if (llvm::isa<llvm::CallBase>(terminator) ||
+      llvm::isa<llvm::InvokeInst>(terminator) ||
+      llvm::isa<llvm::CallBrInst>(terminator)) {
+    return false;
+  }
+  return !terminator->mayHaveSideEffects() &&
+         !terminator->mayReadOrWriteMemory() && !terminator->mayThrow();
+}
+
+// 混合 PHI 把普通内存 load 下沉到前驱块末时，前驱不能有指向其他块的
+// critical edge，否则会在其他后继路径上产生 speculative load。标准情形是
+// 单后继无条件 BranchInst；退化 switch（所有 case/default 都指向同一 merge
+// 块）没有其他后继路径，也允许复用其同一前驱块的多条 incoming 项。
+static bool terminatorOnlyTargets(llvm::Instruction *terminator,
+                                  const llvm::BasicBlock *target) {
+  if (target == nullptr || !terminatorIsPureForHoist(terminator)) {
+    return false;
+  }
+  if (auto *branch = llvm::dyn_cast<llvm::BranchInst>(terminator)) {
+    return branch->isUnconditional() && branch->getNumSuccessors() == 1 &&
+           branch->getSuccessor(0) == target;
+  }
+  if (auto *switchInst = llvm::dyn_cast<llvm::SwitchInst>(terminator)) {
+    if (switchInst->getNumSuccessors() == 0) {
+      return false;
+    }
+    for (const llvm::BasicBlock *successor : llvm::successors(switchInst)) {
+      if (successor != target) {
+        return false;
+      }
+    }
+    return true;
+  }
+  return false;
+}
+
+// 指针值本身或其 select 操作数树中是否含寄存器全局；用于识别需要规整的
+// 混合 PHI（例如入边是 select ptr @RAX, @RBX）。
+static bool pointerValueReferencesRegisterGlobal(
+    llvm::Value *value,
+    const std::map<llvm::GlobalVariable *, RegisterUnit> &units) {
+  if (value == nullptr) {
+    return false;
+  }
+  if (registerGlobalFromValue(value, units) != nullptr) {
+    return true;
+  }
+  if (auto *select = llvm::dyn_cast<llvm::SelectInst>(
+          value->stripPointerCasts())) {
+    return pointerValueReferencesRegisterGlobal(select->getTrueValue(),
+                                                units) ||
+           pointerValueReferencesRegisterGlobal(select->getFalseValue(), units);
+  }
+  return false;
+}
+
+// 新生成的 load 的指针表达式树是否传递依赖旧指针；用于阻断 pointer
+// PHI 自环/互环经 worklist 无限递归。
+static bool pointerExpressionDependsOn(llvm::Value *value,
+                                       const llvm::Value *target) {
+  llvm::SmallVector<llvm::Value *, 8> stack;
+  llvm::SmallPtrSet<llvm::Value *, 16> visited;
+  if (value != nullptr) {
+    stack.push_back(value);
+  }
+  while (!stack.empty()) {
+    llvm::Value *current = stack.pop_back_val();
+    if (current == target) {
+      return true;
+    }
+    if (!visited.insert(current).second) {
+      continue;
+    }
+    auto *inst = llvm::dyn_cast<llvm::Instruction>(current);
+    if (inst == nullptr) {
+      continue;
+    }
+    if (auto *select = llvm::dyn_cast<llvm::SelectInst>(inst)) {
+      stack.push_back(select->getTrueValue());
+      stack.push_back(select->getFalseValue());
+    } else if (auto *phi = llvm::dyn_cast<llvm::PHINode>(inst)) {
+      for (llvm::Value *incoming : phi->incoming_values()) {
+        stack.push_back(incoming);
+      }
+    }
+  }
+  return false;
+}
+
 uint64_t canonicalizeRegisterPointerPhiLoads(
     llvm::Module &module,
     const std::map<llvm::GlobalVariable *, RegisterUnit> &units) {
   // InstCombine may turn a value PHI over register loads into
   // load(phi ptr @REG...).  SummarySSA only understands direct register global
   // accesses, so expose those loads again before building the register summary.
-  std::vector<llvm::LoadInst *> loads;
+  auto isCandidate = [](llvm::LoadInst *load) {
+    if (load == nullptr || load->isVolatile() || load->isAtomic()) {
+      return false;
+    }
+    return llvm::isa<llvm::PHINode>(load->getPointerOperand()) ||
+           llvm::isa<llvm::SelectInst>(load->getPointerOperand());
+  };
+  std::vector<llvm::LoadInst *> worklist;
   for (llvm::Function &function : module) {
     if (function.isDeclaration()) {
       continue;
     }
     for (llvm::Instruction &inst : llvm::instructions(function)) {
       auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst);
-      if (load == nullptr || load->isVolatile() || load->isAtomic()) {
-        continue;
-      }
-      if (llvm::isa<llvm::PHINode>(load->getPointerOperand()) ||
-          llvm::isa<llvm::SelectInst>(load->getPointerOperand())) {
-        loads.push_back(load);
+      if (isCandidate(load)) {
+        worklist.push_back(load);
       }
     }
   }
 
+  llvm::DenseMap<llvm::Function *, std::unique_ptr<llvm::DominatorTree>>
+      dominatorTrees;
+  auto dominates = [&](llvm::Instruction &definition,
+                       llvm::Instruction &use) {
+    if (definition.getParent() == use.getParent()) {
+      return definition.comesBefore(&use);
+    }
+    llvm::Function *function = use.getFunction();
+    auto &tree = dominatorTrees[function];
+    if (!tree) {
+      tree = std::make_unique<llvm::DominatorTree>(*function);
+    }
+    return tree->dominates(&definition, &use);
+  };
+  auto pushNewLoad = [&](llvm::LoadInst *newLoad,
+                         const llvm::Value *oldPointer) {
+    if (!isCandidate(newLoad)) {
+      return;
+    }
+    if (pointerExpressionDependsOn(newLoad->getPointerOperand(), oldPointer)) {
+      return;
+    }
+    worklist.push_back(newLoad);
+  };
+
   uint64_t rewritten = 0;
-  for (llvm::LoadInst *load : loads) {
+  while (!worklist.empty()) {
+    llvm::LoadInst *load = worklist.back();
+    worklist.pop_back();
+    if (load == nullptr || load->getParent() == nullptr ||
+        load->isVolatile() || load->isAtomic()) {
+      continue;
+    }
     // InstCombine also folds a select of register pointers into
     // `load(select i1 %cond, ptr @R1, ptr @R2)`.  Expose both sides as direct
     // register loads so local range SSA sees the reads instead of leaving a
     // raw load that bypasses the SSA value graph.
     if (auto *pointerSelect =
             llvm::dyn_cast<llvm::SelectInst>(load->getPointerOperand())) {
-      if (pointerSelect->getParent() != load->getParent()) {
+      if (!dominates(*pointerSelect, *load)) {
         continue;
       }
-      llvm::GlobalVariable *trueGlobal = registerGlobalFromValue(
-          pointerSelect->getTrueValue(), units);
-      llvm::GlobalVariable *falseGlobal = registerGlobalFromValue(
-          pointerSelect->getFalseValue(), units);
-      if (trueGlobal == nullptr || falseGlobal == nullptr ||
-          !valueTypeMatchesRegisterStorage(load->getType(), *trueGlobal) ||
-          !valueTypeMatchesRegisterStorage(load->getType(), *falseGlobal)) {
+      llvm::GlobalVariable *trueGlobal =
+          registerGlobalFromValue(pointerSelect->getTrueValue(), units);
+      llvm::GlobalVariable *falseGlobal =
+          registerGlobalFromValue(pointerSelect->getFalseValue(), units);
+      const bool trueIsRegister = trueGlobal != nullptr;
+      const bool falseIsRegister = falseGlobal != nullptr;
+      if (!trueIsRegister && !falseIsRegister) {
+        continue;
+      }
+      if ((trueIsRegister &&
+           !valueTypeMatchesRegisterStorage(load->getType(), *trueGlobal)) ||
+          (falseIsRegister &&
+           !valueTypeMatchesRegisterStorage(load->getType(), *falseGlobal))) {
+        continue;
+      }
+      const llvm::DataLayout &dataLayout = module.getDataLayout();
+      // select 两侧（无论普通内存侧还是寄存器全局侧）都必须按原访问宽度/
+      // 对齐可解引用：寄存器全局也可能对齐不足或是 extern_weak；否则拆分
+      // 会在条件选择另一侧时产生 speculative load。
+      if (
+          !llvm::isDereferenceableAndAlignedPointer(
+              pointerSelect->getTrueValue(), load->getType(), load->getAlign(),
+              dataLayout, load)) {
+        continue;
+      }
+      if (
+          !llvm::isDereferenceableAndAlignedPointer(
+              pointerSelect->getFalseValue(), load->getType(),
+              load->getAlign(), dataLayout, load)) {
         continue;
       }
 
       llvm::IRBuilder<> builder(load);
-      const RegisterUnit &trueUnit = units.find(trueGlobal)->second;
-      const RegisterUnit &falseUnit = units.find(falseGlobal)->second;
       std::string baseName = load->getName().str();
+      llvm::Value *truePointer =
+          trueIsRegister ? static_cast<llvm::Value *>(trueGlobal)
+                         : pointerSelect->getTrueValue();
       auto *trueLoad = builder.CreateLoad(
-          load->getType(), trueGlobal,
-          baseName.empty() ? "" : baseName + ".regload.true");
+          load->getType(), truePointer,
+          baseName.empty()
+              ? ""
+              : baseName + (trueIsRegister ? ".regload.true"
+                                           : ".memload.true"));
       trueLoad->setAlignment(load->getAlign());
       trueLoad->copyMetadata(*load);
-      trueLoad->setMetadata("notdec.register.access",
-                            registerAccessNode(module.getContext(), trueUnit));
+      if (trueIsRegister) {
+        const RegisterUnit &trueUnit = units.find(trueGlobal)->second;
+        trueLoad->setMetadata("notdec.register.access",
+                              registerAccessNode(module.getContext(), trueUnit));
+      } else {
+        trueLoad->setMetadata("notdec.register.access", nullptr);
+      }
+      llvm::Value *falsePointer =
+          falseIsRegister ? static_cast<llvm::Value *>(falseGlobal)
+                          : pointerSelect->getFalseValue();
       auto *falseLoad = builder.CreateLoad(
-          load->getType(), falseGlobal,
-          baseName.empty() ? "" : baseName + ".regload.false");
+          load->getType(), falsePointer,
+          baseName.empty()
+              ? ""
+              : baseName + (falseIsRegister ? ".regload.false"
+                                            : ".memload.false"));
       falseLoad->setAlignment(load->getAlign());
       falseLoad->copyMetadata(*load);
-      falseLoad->setMetadata("notdec.register.access",
-                             registerAccessNode(module.getContext(), falseUnit));
+      if (falseIsRegister) {
+        const RegisterUnit &falseUnit = units.find(falseGlobal)->second;
+        falseLoad->setMetadata(
+            "notdec.register.access",
+            registerAccessNode(module.getContext(), falseUnit));
+      } else {
+        falseLoad->setMetadata("notdec.register.access", nullptr);
+      }
       auto *valueSelect = builder.CreateSelect(
           pointerSelect->getCondition(), trueLoad, falseLoad,
           baseName.empty() ? "" : baseName + ".regsel");
       load->replaceAllUsesWith(valueSelect);
+      pushNewLoad(trueLoad, pointerSelect);
+      pushNewLoad(falseLoad, pointerSelect);
       load->eraseFromParent();
       if (pointerSelect->use_empty()) {
         pointerSelect->eraseFromParent();
@@ -732,39 +951,102 @@ uint64_t canonicalizeRegisterPointerPhiLoads(
     if (pointerPhi == nullptr || pointerPhi->getParent() != load->getParent()) {
       continue;
     }
-
-    std::vector<llvm::GlobalVariable *> incomingGlobals;
-    incomingGlobals.reserve(pointerPhi->getNumIncomingValues());
-    bool allRegisterGlobals = true;
-    for (llvm::Value *incoming : pointerPhi->incoming_values()) {
-      llvm::GlobalVariable *global = registerGlobalFromValue(incoming, units);
-      if (global == nullptr ||
-          !valueTypeMatchesRegisterStorage(load->getType(), *global)) {
-        allRegisterGlobals = false;
-        break;
-      }
-      incomingGlobals.push_back(global);
+    if (!loadIsHoistableWithinBlock(*load)) {
+      continue;
     }
-    if (!allRegisterGlobals || incomingGlobals.empty()) {
+
+    const unsigned incomingCount = pointerPhi->getNumIncomingValues();
+    if (incomingCount == 0) {
+      continue;
+    }
+    std::vector<llvm::GlobalVariable *> incomingGlobals(incomingCount, nullptr);
+    bool anyRegisterPointer = false;
+    bool allDirectRegisterGlobals = true;
+    bool canRewrite = true;
+    for (unsigned index = 0; index < incomingCount; ++index) {
+      llvm::Value *incoming = pointerPhi->getIncomingValue(index);
+      llvm::GlobalVariable *global = registerGlobalFromValue(incoming, units);
+      if (global != nullptr) {
+        if (!valueTypeMatchesRegisterStorage(load->getType(), *global)) {
+          canRewrite = false;
+          break;
+        }
+        incomingGlobals[index] = global;
+        anyRegisterPointer = true;
+      } else {
+        allDirectRegisterGlobals = false;
+        if (pointerValueReferencesRegisterGlobal(incoming, units)) {
+          anyRegisterPointer = true;
+        }
+      }
+    }
+    // 至少要暴露一条寄存器读才有规整价值；无寄存器入边的普通指针 PHI 保持
+    // 原样，避免无意义改写内存访问形态。
+    if (!canRewrite || !anyRegisterPointer) {
+      continue;
+    }
+    for (unsigned index = 0; index < incomingCount && canRewrite; ++index) {
+      llvm::BasicBlock *pred = pointerPhi->getIncomingBlock(index);
+      llvm::Instruction *terminator =
+          pred != nullptr ? pred->getTerminator() : nullptr;
+      if (allDirectRegisterGlobals) {
+        // 纯寄存器旧路径也拒绝 call/invoke/callbr/有副作用终结指令，避免把
+        // 寄存器 load 插到写寄存器调用之前读到旧值。
+        if (!terminatorIsPureForHoist(terminator)) {
+          canRewrite = false;
+        }
+      } else if (!terminatorOnlyTargets(terminator,
+                                        pointerPhi->getParent())) {
+        // 混合 PHI 的全部入边（含寄存器侧）都必须安全且无其他后继路径。
+        canRewrite = false;
+      }
+    }
+    if (!canRewrite) {
       continue;
     }
 
     auto *valuePhi = llvm::PHINode::Create(
-        load->getType(), pointerPhi->getNumIncomingValues(),
-        load->getName().empty() ? "" : (load->getName() + ".regphi"),
+        load->getType(), incomingCount,
+        load->getName().empty()
+            ? ""
+            : (load->getName() +
+               (allDirectRegisterGlobals ? ".regphi" : ".mixedphi")),
         pointerPhi->getParent()->getFirstNonPHIIt());
-    for (unsigned index = 0; index < pointerPhi->getNumIncomingValues();
-         ++index) {
+    // 同一前驱块可能通过 switch 的多个 case 指向 merge 而贡献多条 incoming
+    // 项；按 pred 复用同一条 LoadInst，避免同块重复 load 或非法 PHI。
+    llvm::DenseMap<llvm::BasicBlock *, llvm::LoadInst *> loadsByPred;
+    for (unsigned index = 0; index < incomingCount; ++index) {
       llvm::BasicBlock *pred = pointerPhi->getIncomingBlock(index);
-      llvm::IRBuilder<> builder(pred->getTerminator());
-      const RegisterUnit &unit = units.find(incomingGlobals[index])->second;
-      auto *incomingLoad = builder.CreateLoad(
-          load->getType(), incomingGlobals[index],
-          load->getName().empty() ? "" : (load->getName() + ".regload"));
-      incomingLoad->setAlignment(load->getAlign());
-      incomingLoad->copyMetadata(*load);
-      incomingLoad->setMetadata("notdec.register.access",
-                                registerAccessNode(module.getContext(), unit));
+      llvm::GlobalVariable *registerGlobal = incomingGlobals[index];
+      llvm::LoadInst *incomingLoad = nullptr;
+      auto existing = loadsByPred.find(pred);
+      if (existing != loadsByPred.end()) {
+        incomingLoad = existing->second;
+      } else {
+        llvm::IRBuilder<> builder(pred->getTerminator());
+        llvm::Value *pointer =
+            registerGlobal != nullptr
+                ? static_cast<llvm::Value *>(registerGlobal)
+                : pointerPhi->getIncomingValue(index);
+        incomingLoad = builder.CreateLoad(
+            load->getType(), pointer,
+            load->getName().empty()
+                ? ""
+                : (load->getName() +
+                   (registerGlobal != nullptr ? ".regload" : ".memload")));
+        incomingLoad->setAlignment(load->getAlign());
+        incomingLoad->copyMetadata(*load);
+        if (registerGlobal != nullptr) {
+          const RegisterUnit &unit = units.find(registerGlobal)->second;
+          incomingLoad->setMetadata(
+              "notdec.register.access",
+              registerAccessNode(module.getContext(), unit));
+        } else {
+          incomingLoad->setMetadata("notdec.register.access", nullptr);
+        }
+        loadsByPred[pred] = incomingLoad;
+        pushNewLoad(incomingLoad, pointerPhi);
+      }
       valuePhi->addIncoming(incomingLoad, pred);
     }
 

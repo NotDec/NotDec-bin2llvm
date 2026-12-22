@@ -3,6 +3,7 @@
 #include "notdec-bin2llvm/intrinsics/NativeRegisterBoundary.h"
 #include "notdec-bin2llvm/passes/register/NativeLocalRegisterSSA.h"
 
+#include "llvm/IR/InlineAsm.h"
 #include "llvm/Support/ModRef.h"
 
 #include <map>
@@ -2181,6 +2182,1399 @@ llvm::StoreInst *findStoreToGlobal(llvm::Function &function,
   return nullptr;
 }
 
+// 混合指针 PHI：一条入边是普通内存指针，另一条是寄存器全局 @RAX。
+// 非 critical edge 且 merge 块 load 前无副作用时，必须规范化为各前驱 load
+// 加 value PHI；普通内存侧保持普通 load，寄存器侧暴露为可直接被局部 SSA
+// 消费的寄存器读。
+bool testCanonicalizeMixedPointerPhiLoad() {
+  llvm::LLVMContext context;
+  llvm::Module module("local-ssa-mixed-pointer-phi-load", context);
+  attachTestAbi(module);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  auto *voidType = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "mixed_phi_sink");
+  llvm::Function *function = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "mixed_phi_user", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::BasicBlock *memPred =
+      llvm::BasicBlock::Create(context, "mem_pred", function);
+  llvm::BasicBlock *regPred =
+      llvm::BasicBlock::Create(context, "reg_pred", function);
+  llvm::BasicBlock *merge =
+      llvm::BasicBlock::Create(context, "merge", function);
+
+  llvm::IRBuilder<> builder(entry);
+  llvm::Value *arg = loadRegister(builder, rdi, "RDI", "arg");
+  llvm::Value *condition = builder.CreateICmpNE(
+      arg, llvm::ConstantInt::get(i64Type, 0), "condition");
+  builder.CreateCondBr(condition, memPred, regPred);
+
+  builder.SetInsertPoint(memPred);
+  llvm::Value *memPointer =
+      builder.CreateIntToPtr(arg, ptrType, "mem.pointer");
+  builder.CreateBr(merge);
+
+  builder.SetInsertPoint(regPred);
+  llvm::Value *regValue = builder.CreateAdd(
+      arg, llvm::ConstantInt::get(i64Type, 7), "reg.value");
+  storeRegister(builder, rax, regValue, "RAX");
+  builder.CreateBr(merge);
+
+  builder.SetInsertPoint(merge);
+  llvm::PHINode *pointerPhi =
+      builder.CreatePHI(ptrType, 2, "selected.pointer");
+  pointerPhi->addIncoming(memPointer, memPred);
+  pointerPhi->addIncoming(rax, regPred);
+  llvm::LoadInst *load = builder.CreateAlignedLoad(
+      i64Type, pointerPhi, llvm::Align(1), "selected.value");
+  builder.CreateStore(load, sink);
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeLocalRegisterSSAOptions options;
+  options.RunStandardSimplification = false;
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module, options);
+
+  llvm::Function *rewritten = module.getFunction("mixed_phi_user");
+  bool ok = expect(rewritten != nullptr, "mixed phi user function missing");
+  if (rewritten == nullptr) {
+    return false;
+  }
+  ok &= expect(!hasLoadFromPhiPointer(*rewritten),
+               "mixed pointer PHI load was not canonicalized");
+  llvm::StoreInst *sinkStore = findStoreToGlobal(*rewritten, sink);
+  ok &= expect(sinkStore != nullptr, "mixed phi sink store missing");
+  auto *valuePhi =
+      sinkStore == nullptr
+          ? nullptr
+          : llvm::dyn_cast<llvm::PHINode>(sinkStore->getValueOperand());
+  ok &= expect(valuePhi != nullptr,
+               "mixed pointer PHI value did not become a value PHI");
+  if (valuePhi != nullptr) {
+    ok &= expect(valuePhi->getNumIncomingValues() == 2,
+                 "mixed pointer PHI value PHI has wrong arity");
+    unsigned memLoads = 0;
+    unsigned regValues = 0;
+    for (llvm::Value *incoming : valuePhi->incoming_values()) {
+      auto *incomingLoad = llvm::dyn_cast<llvm::LoadInst>(incoming);
+      if (incomingLoad != nullptr &&
+          incomingLoad->getPointerOperand()->stripPointerCasts() != rax) {
+        ++memLoads;
+        ok &= expect(
+            incomingLoad->getMetadata("notdec.register.access") == nullptr,
+            "mixed phi ordinary memory load got register access metadata");
+      } else if (incoming == regValue) {
+        ++regValues;
+      }
+    }
+    ok &= expect(memLoads == 1 && regValues == 1,
+                 "mixed phi value PHI did not select ordinary load and "
+                 "register SSA value");
+  }
+  ok &= expect(countRegisterLoads(*rewritten, "RAX") == 0,
+               "mixed phi register load was not consumed by local SSA");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after mixed pointer PHI load test");
+}
+
+// 混合指针 PHI 的寄存器侧来自一次调用后的 @RAX（chroot O2/O3/Os 的实际
+// 形态：reg 前驱调用 callee 后直接跳 merge）。规范化必须把 @RAX load 放在
+// 该前驱调用之后，让局部 SSA 看见调用点后的寄存器读并保留 callee 返回槽。
+bool testCanonicalizeMixedPointerPhiLoadAfterCall() {
+  llvm::LLVMContext context;
+  llvm::Module module("local-ssa-mixed-pointer-phi-call", context);
+  attachTestAbi(module);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  auto *voidType = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+  auto *calleeType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {i64Type}, false);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "mixed_phi_call_sink");
+  llvm::Function *callee = llvm::Function::Create(
+      calleeType, llvm::GlobalValue::InternalLinkage, "mixed_phi_callee",
+      module);
+  llvm::BasicBlock *calleeEntry =
+      llvm::BasicBlock::Create(context, "entry", callee);
+  llvm::IRBuilder<> calleeBuilder(calleeEntry);
+  llvm::Value *calleeResult = calleeBuilder.CreateAdd(
+      callee->getArg(0), llvm::ConstantInt::get(i64Type, 17), "callee.result");
+  storeRegister(calleeBuilder, rax, calleeResult, "RAX");
+  calleeBuilder.CreateRetVoid();
+
+  llvm::Function *function = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "mixed_phi_call_user",
+      module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::BasicBlock *memPred =
+      llvm::BasicBlock::Create(context, "mem_pred", function);
+  llvm::BasicBlock *regPred =
+      llvm::BasicBlock::Create(context, "reg_pred", function);
+  llvm::BasicBlock *merge =
+      llvm::BasicBlock::Create(context, "merge", function);
+
+  llvm::IRBuilder<> builder(entry);
+  llvm::Value *arg = loadRegister(builder, rdi, "RDI", "arg");
+  llvm::Value *condition = builder.CreateICmpNE(
+      arg, llvm::ConstantInt::get(i64Type, 0), "condition");
+  builder.CreateCondBr(condition, memPred, regPred);
+
+  builder.SetInsertPoint(memPred);
+  llvm::Value *memPointer =
+      builder.CreateIntToPtr(arg, ptrType, "mem.pointer");
+  builder.CreateBr(merge);
+
+  builder.SetInsertPoint(regPred);
+  builder.CreateCall(calleeType, callee, {arg});
+  builder.CreateBr(merge);
+
+  builder.SetInsertPoint(merge);
+  llvm::PHINode *pointerPhi =
+      builder.CreatePHI(ptrType, 2, "selected.pointer");
+  pointerPhi->addIncoming(memPointer, memPred);
+  pointerPhi->addIncoming(rax, regPred);
+  llvm::LoadInst *load = builder.CreateAlignedLoad(
+      i64Type, pointerPhi, llvm::Align(1), "selected.value");
+  builder.CreateStore(load, sink);
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeLocalRegisterSSAOptions options;
+  options.RunStandardSimplification = false;
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module, options);
+
+  llvm::Function *rewritten = module.getFunction("mixed_phi_call_user");
+  bool ok = expect(rewritten != nullptr, "mixed phi call user missing");
+  if (rewritten == nullptr) {
+    return false;
+  }
+  ok &= expect(!hasLoadFromPhiPointer(*rewritten),
+               "mixed pointer PHI after call was not canonicalized");
+  ok &= expect(countRegisterLoads(*rewritten, "RAX") == 0,
+               "post-call RAX load behind mixed pointer PHI was not consumed");
+  const llvm::CallInst *raxCallOut = nullptr;
+  for (llvm::Instruction &inst : llvm::instructions(*rewritten)) {
+    auto *call = llvm::dyn_cast<llvm::CallInst>(&inst);
+    if (call == nullptr) {
+      continue;
+    }
+    std::optional<notdec::bin2llvm::NativeRegisterBoundaryInfo> info =
+        notdec::bin2llvm::parseNativeRegisterBoundary(*call);
+    if (info && info->Kind ==
+                    notdec::bin2llvm::NativeRegisterBoundaryKind::CallOut &&
+        info->Global == rax) {
+      raxCallOut = call;
+      break;
+    }
+  }
+  ok &= expect(raxCallOut != nullptr,
+               "mixed phi after call did not produce an RAX call_out boundary");
+  if (raxCallOut != nullptr) {
+    auto *producer =
+        llvm::dyn_cast_or_null<llvm::CallBase>(raxCallOut->getPrevNode());
+    ok &= expect(producer != nullptr && producer->getCalledFunction() == callee,
+                 "RAX call_out is not immediately after the real callee call");
+  }
+  llvm::StoreInst *sinkStore = findStoreToGlobal(*rewritten, sink);
+  auto *valuePhi =
+      sinkStore == nullptr
+          ? nullptr
+          : llvm::dyn_cast<llvm::PHINode>(sinkStore->getValueOperand());
+  ok &= expect(valuePhi != nullptr,
+               "mixed phi after call did not form a value PHI");
+  if (valuePhi != nullptr) {
+    ok &= expect(valuePhi->getNumIncomingValues() == 2,
+                 "mixed phi after call value PHI has wrong arity");
+    bool sawMemLoad = false;
+    bool sawCallOut = false;
+    for (llvm::Value *incoming : valuePhi->incoming_values()) {
+      if (auto *incomingLoad = llvm::dyn_cast<llvm::LoadInst>(incoming)) {
+        if (incomingLoad->getPointerOperand()->stripPointerCasts() != rax) {
+          sawMemLoad = true;
+        }
+      }
+      if (raxCallOut != nullptr && incoming == raxCallOut) {
+        sawCallOut = true;
+      }
+    }
+    ok &= expect(sawMemLoad,
+                 "mixed phi after call lost its ordinary memory load");
+    ok &= expect(sawCallOut,
+                 "mixed phi after call did not consume the post-call RAX value");
+  }
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after mixed phi post-call test");
+}
+
+// 混合 select 的普通内存侧是带初始化的 alloca（可证明按原对齐/宽度可解引用），
+// 可以在同位置双 load + value select 规范化。
+bool testCanonicalizeMixedDereferenceableSelectLoad() {
+  llvm::LLVMContext context;
+  llvm::Module module("local-ssa-mixed-select-pointer-load", context);
+  attachTestAbi(module);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  auto *voidType = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  rax->setAlignment(llvm::Align(8));
+  auto *sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "mixed_select_sink");
+  llvm::Function *function = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "mixed_select_user",
+      module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Value *arg = loadRegister(builder, rdi, "RDI", "arg");
+  auto *slot = builder.CreateAlloca(i64Type, nullptr, "slot");
+  slot->setAlignment(llvm::Align(8));
+  builder.CreateStore(builder.CreateAdd(arg,
+                                        llvm::ConstantInt::get(i64Type, 3)),
+                      slot);
+  llvm::Value *condition = builder.CreateICmpNE(
+      arg, llvm::ConstantInt::get(i64Type, 0), "condition");
+  llvm::Value *pointerSelect =
+      builder.CreateSelect(condition, slot, rax, "selected.pointer");
+  llvm::LoadInst *load = builder.CreateAlignedLoad(
+      i64Type, pointerSelect, llvm::Align(8), "selected.value");
+  builder.CreateStore(load, sink);
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeLocalRegisterSSAOptions options;
+  options.RunStandardSimplification = false;
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module, options);
+
+  llvm::Function *rewritten = module.getFunction("mixed_select_user");
+  bool ok = expect(rewritten != nullptr, "mixed select user function missing");
+  if (rewritten == nullptr) {
+    return false;
+  }
+  llvm::StoreInst *sinkStore = findStoreToGlobal(*rewritten, sink);
+  ok &= expect(sinkStore != nullptr, "mixed select sink store missing");
+  auto *valueSelect =
+      sinkStore == nullptr
+          ? nullptr
+          : llvm::dyn_cast<llvm::SelectInst>(sinkStore->getValueOperand());
+  ok &= expect(valueSelect != nullptr,
+               "dereferenceable mixed select was not split into value select");
+  if (valueSelect != nullptr) {
+    unsigned slotLoads = 0;
+    for (llvm::Value *operand : valueSelect->operands()) {
+      auto *operandLoad = llvm::dyn_cast<llvm::LoadInst>(operand);
+      if (operandLoad != nullptr &&
+          operandLoad->getPointerOperand()->stripPointerCasts() == slot) {
+        ++slotLoads;
+        ok &= expect(
+            operandLoad->getMetadata("notdec.register.access") == nullptr,
+            "mixed select ordinary memory load got register metadata");
+      }
+    }
+    ok &= expect(slotLoads == 1,
+                 "mixed select did not load the dereferenceable alloca side");
+  }
+  return ok &&
+         verifyOk(module,
+                  "module failed verifier after mixed select pointer load test");
+}
+
+// 负例：普通内存指针入边来自一个有两个后继（merge 与其他块）的前驱块。
+// 若把 load 下沉到该前驱块末，会在另一条后继路径上 speculative load；必须
+// 拒绝整个规范化，保持原 load(phi ptr) 形态。
+bool testMixedPointerPhiCriticalEdgeNotHoisted() {
+  llvm::LLVMContext context;
+  llvm::Module module("local-ssa-mixed-phi-critical-edge", context);
+  attachTestAbi(module);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  auto *voidType = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "mixed_phi_critical_sink");
+  llvm::Function *function = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "mixed_phi_critical_user",
+      module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::BasicBlock *memPred =
+      llvm::BasicBlock::Create(context, "mem_pred", function);
+  llvm::BasicBlock *regPred =
+      llvm::BasicBlock::Create(context, "reg_pred", function);
+  llvm::BasicBlock *other =
+      llvm::BasicBlock::Create(context, "other", function);
+  llvm::BasicBlock *merge =
+      llvm::BasicBlock::Create(context, "merge", function);
+
+  llvm::IRBuilder<> builder(entry);
+  llvm::Value *arg = loadRegister(builder, rdi, "RDI", "arg");
+  llvm::Value *condition = builder.CreateICmpNE(
+      arg, llvm::ConstantInt::get(i64Type, 0), "condition");
+  builder.CreateCondBr(condition, memPred, regPred);
+
+  builder.SetInsertPoint(memPred);
+  llvm::Value *memPointer =
+      builder.CreateIntToPtr(arg, ptrType, "mem.pointer");
+  llvm::Value *otherCondition = builder.CreateICmpNE(
+      arg, llvm::ConstantInt::get(i64Type, 1), "other.condition");
+  builder.CreateCondBr(otherCondition, merge, other);
+
+  builder.SetInsertPoint(regPred);
+  llvm::Value *regValue = builder.CreateAdd(
+      arg, llvm::ConstantInt::get(i64Type, 5), "reg.value");
+  storeRegister(builder, rax, regValue, "RAX");
+  builder.CreateBr(merge);
+
+  builder.SetInsertPoint(other);
+  builder.CreateRetVoid();
+
+  builder.SetInsertPoint(merge);
+  llvm::PHINode *pointerPhi =
+      builder.CreatePHI(ptrType, 2, "selected.pointer");
+  pointerPhi->addIncoming(memPointer, memPred);
+  pointerPhi->addIncoming(rax, regPred);
+  llvm::LoadInst *load = builder.CreateAlignedLoad(
+      i64Type, pointerPhi, llvm::Align(1), "selected.value");
+  builder.CreateStore(load, sink);
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeLocalRegisterSSAOptions options;
+  options.RunStandardSimplification = false;
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module, options);
+
+  llvm::Function *rewritten = module.getFunction("mixed_phi_critical_user");
+  bool ok = expect(rewritten != nullptr, "critical edge user missing");
+  if (rewritten == nullptr) {
+    return false;
+  }
+  ok &= expect(
+      hasLoadFromPhiPointer(*rewritten),
+      "critical-edge mixed pointer PHI was speculatively canonicalized");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after critical edge mixed phi test");
+}
+
+llvm::LoadInst *findLoadFromPhiPointer(llvm::Function &function) {
+  for (llvm::Instruction &inst : llvm::instructions(function)) {
+    auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst);
+    if (load != nullptr &&
+        llvm::isa<llvm::PHINode>(load->getPointerOperand())) {
+      return load;
+    }
+  }
+  return nullptr;
+}
+
+llvm::LoadInst *findLoadFromPointerMerge(llvm::Function &function) {
+  for (llvm::Instruction &inst : llvm::instructions(function)) {
+    auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst);
+    if (load == nullptr) {
+      continue;
+    }
+    llvm::Value *pointer = load->getPointerOperand()->stripPointerCasts();
+    if (llvm::isa<llvm::PHINode>(pointer) ||
+        llvm::isa<llvm::SelectInst>(pointer)) {
+      return load;
+    }
+  }
+  return nullptr;
+}
+
+// 负例：原 load 与前驱块之间存在可能写内存的 store（或可能写内存/调用的
+// call），把 load 提前到前驱块末会读到旧内存或提前产生副作用，必须拒绝。
+bool testMixedPointerPhiSideEffectBeforeLoadNotHoisted() {
+  for (bool useCall : {false, true}) {
+    llvm::LLVMContext context;
+    llvm::Module module("local-ssa-mixed-phi-side-effect", context);
+    attachTestAbi(module);
+    auto *i64Type = llvm::Type::getInt64Ty(context);
+    auto *ptrType = llvm::PointerType::get(context, 0);
+    auto *voidType =
+        llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+    llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+    llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+    auto *sink = new llvm::GlobalVariable(
+        module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+        "mixed_phi_side_effect_sink");
+    auto *sink2 = new llvm::GlobalVariable(
+        module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+        "mixed_phi_side_effect_sink2");
+    llvm::Function *effectCall = nullptr;
+    if (useCall) {
+      effectCall = llvm::Function::Create(
+          voidType, llvm::GlobalValue::ExternalLinkage, "mixed_phi_effect_call",
+          module);
+    }
+    llvm::Function *function = llvm::Function::Create(
+        voidType, llvm::GlobalValue::InternalLinkage,
+        useCall ? "mixed_phi_call_user" : "mixed_phi_store_user", module);
+    llvm::BasicBlock *entry =
+        llvm::BasicBlock::Create(context, "entry", function);
+    llvm::BasicBlock *memPred =
+        llvm::BasicBlock::Create(context, "mem_pred", function);
+    llvm::BasicBlock *regPred =
+        llvm::BasicBlock::Create(context, "reg_pred", function);
+    llvm::BasicBlock *merge =
+        llvm::BasicBlock::Create(context, "merge", function);
+
+    llvm::IRBuilder<> builder(entry);
+    llvm::Value *arg = loadRegister(builder, rdi, "RDI", "arg");
+    llvm::Value *condition = builder.CreateICmpNE(
+        arg, llvm::ConstantInt::get(i64Type, 0), "condition");
+    builder.CreateCondBr(condition, memPred, regPred);
+
+    builder.SetInsertPoint(memPred);
+    llvm::Value *memPointer =
+        builder.CreateIntToPtr(arg, ptrType, "mem.pointer");
+    builder.CreateBr(merge);
+
+    builder.SetInsertPoint(regPred);
+    llvm::Value *regValue = builder.CreateAdd(
+        arg, llvm::ConstantInt::get(i64Type, 9), "reg.value");
+    storeRegister(builder, rax, regValue, "RAX");
+    builder.CreateBr(merge);
+
+    builder.SetInsertPoint(merge);
+    llvm::PHINode *pointerPhi =
+        builder.CreatePHI(ptrType, 2, "selected.pointer");
+    pointerPhi->addIncoming(memPointer, memPred);
+    pointerPhi->addIncoming(rax, regPred);
+    if (useCall) {
+      builder.CreateCall(effectCall);
+    } else {
+      builder.CreateStore(llvm::ConstantInt::get(i64Type, 123), sink);
+    }
+    llvm::LoadInst *load = builder.CreateAlignedLoad(
+        i64Type, pointerPhi, llvm::Align(1), "selected.value");
+    builder.CreateStore(load, sink2);
+    builder.CreateRetVoid();
+
+    notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+
+    llvm::Function *rewritten = module.getFunction(
+        useCall ? "mixed_phi_call_user" : "mixed_phi_store_user");
+    bool ok =
+        expect(rewritten != nullptr, "side-effect mixed phi user missing");
+    if (rewritten == nullptr) {
+      return false;
+    }
+    llvm::StoreInst *sink2Store = findStoreToGlobal(*rewritten, sink2);
+    auto *remaining =
+        sink2Store == nullptr
+            ? nullptr
+            : llvm::dyn_cast<llvm::LoadInst>(sink2Store->getValueOperand());
+    if (remaining != nullptr) {
+      llvm::Value *pointer = remaining->getPointerOperand();
+      ok &= expect(llvm::isa<llvm::PHINode>(pointer) ||
+                       llvm::isa<llvm::SelectInst>(pointer),
+                   "mixed pointer PHI/select load lost its pointer merge");
+    }
+    ok &= expect(remaining != nullptr,
+                 useCall
+                     ? "mixed pointer PHI was hoisted across an intervening call"
+                     : "mixed pointer PHI was hoisted across an intervening "
+                       "store");
+    if (remaining != nullptr) {
+      bool seenSideEffect = false;
+      for (llvm::Instruction &inst : *remaining->getParent()) {
+        if (&inst == remaining) {
+          break;
+        }
+        if (useCall ? llvm::isa<llvm::CallBase>(&inst)
+                    : (llvm::isa<llvm::StoreInst>(&inst) &&
+                       llvm::cast<llvm::StoreInst>(&inst)
+                               ->getPointerOperand()
+                               ->stripPointerCasts() == sink)) {
+          seenSideEffect = true;
+          break;
+        }
+      }
+      ok &= expect(seenSideEffect,
+                   "side-effect guard test lost the intervening instruction");
+    }
+    ok &= verifyOk(
+        module,
+        "module failed verifier after intervening side-effect mixed phi test");
+    if (!ok) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// 负例：混合 select 的普通内存侧不可证明可解引用（这里来自未知参数转换）。
+// 不能在同块做 speculative load，必须保持原 load(select ptr)。
+bool testMixedSelectUnknownPointerNotSpeculated() {
+  llvm::LLVMContext context;
+  llvm::Module module("local-ssa-mixed-select-unknown", context);
+  attachTestAbi(module);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  auto *voidType = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "mixed_select_unknown_sink");
+  llvm::Function *function = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "mixed_select_unknown_user",
+      module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Value *arg = loadRegister(builder, rdi, "RDI", "arg");
+  llvm::Value *condition = builder.CreateICmpNE(
+      arg, llvm::ConstantInt::get(i64Type, 0), "condition");
+  llvm::Value *unknownPointer =
+      builder.CreateIntToPtr(arg, ptrType, "unknown.pointer");
+  llvm::Value *pointerSelect = builder.CreateSelect(
+      condition, unknownPointer, rax, "selected.pointer");
+  llvm::LoadInst *load = builder.CreateAlignedLoad(
+      i64Type, pointerSelect, llvm::Align(1), "selected.value");
+  builder.CreateStore(load, sink);
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeLocalRegisterSSAOptions options;
+  options.RunStandardSimplification = false;
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module, options);
+
+  llvm::Function *rewritten =
+      module.getFunction("mixed_select_unknown_user");
+  bool ok = expect(rewritten != nullptr, "unknown mixed select user missing");
+  if (rewritten == nullptr) {
+    return false;
+  }
+  llvm::StoreInst *sinkStore = findStoreToGlobal(*rewritten, sink);
+  ok &= expect(sinkStore != nullptr, "unknown mixed select sink store missing");
+  auto *storedLoad =
+      sinkStore == nullptr
+          ? nullptr
+          : llvm::dyn_cast<llvm::LoadInst>(sinkStore->getValueOperand());
+  ok &= expect(storedLoad != nullptr,
+               "unknown mixed select was speculatively rewritten");
+  if (storedLoad != nullptr) {
+    ok &= expect(llvm::isa<llvm::SelectInst>(
+                     storedLoad->getPointerOperand()->stripPointerCasts()),
+                 "unknown mixed select pointer load no longer selects pointer");
+  }
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after unknown mixed select test");
+}
+
+// 负例：混合 phi 上的 volatile / atomic load 不能被规范化提前到前驱块末。
+bool testMixedPointerPhiVolatileAtomicNotCanonicalized() {
+  for (bool atomic : {false, true}) {
+    llvm::LLVMContext context;
+    llvm::Module module("local-ssa-mixed-phi-volatile-atomic", context);
+    attachTestAbi(module);
+    auto *i64Type = llvm::Type::getInt64Ty(context);
+    auto *ptrType = llvm::PointerType::get(context, 0);
+    auto *voidType =
+        llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+    llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+    llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+    auto *sink = new llvm::GlobalVariable(
+        module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+        "mixed_phi_volatile_sink");
+    llvm::Function *function = llvm::Function::Create(
+        voidType, llvm::GlobalValue::InternalLinkage,
+        atomic ? "mixed_phi_atomic_user" : "mixed_phi_volatile_user", module);
+    llvm::BasicBlock *entry =
+        llvm::BasicBlock::Create(context, "entry", function);
+    llvm::BasicBlock *memPred =
+        llvm::BasicBlock::Create(context, "mem_pred", function);
+    llvm::BasicBlock *regPred =
+        llvm::BasicBlock::Create(context, "reg_pred", function);
+    llvm::BasicBlock *merge =
+        llvm::BasicBlock::Create(context, "merge", function);
+
+    llvm::IRBuilder<> builder(entry);
+    llvm::Value *arg = loadRegister(builder, rdi, "RDI", "arg");
+    llvm::Value *condition = builder.CreateICmpNE(
+        arg, llvm::ConstantInt::get(i64Type, 0), "condition");
+    builder.CreateCondBr(condition, memPred, regPred);
+
+    builder.SetInsertPoint(memPred);
+    llvm::Value *memPointer =
+        builder.CreateIntToPtr(arg, ptrType, "mem.pointer");
+    builder.CreateBr(merge);
+
+    builder.SetInsertPoint(regPred);
+    llvm::Value *regValue = builder.CreateAdd(
+        arg, llvm::ConstantInt::get(i64Type, 11), "reg.value");
+    storeRegister(builder, rax, regValue, "RAX");
+    builder.CreateBr(merge);
+
+    builder.SetInsertPoint(merge);
+    llvm::PHINode *pointerPhi =
+        builder.CreatePHI(ptrType, 2, "selected.pointer");
+    pointerPhi->addIncoming(memPointer, memPred);
+    pointerPhi->addIncoming(rax, regPred);
+    llvm::LoadInst *load = builder.CreateAlignedLoad(
+        i64Type, pointerPhi, llvm::Align(1), "selected.value");
+    if (atomic) {
+      load->setAtomic(llvm::AtomicOrdering::Monotonic);
+    } else {
+      load->setVolatile(true);
+    }
+    builder.CreateStore(load, sink);
+    builder.CreateRetVoid();
+
+    notdec::bin2llvm::NativeLocalRegisterSSAOptions options;
+    options.RunStandardSimplification = false;
+    notdec::bin2llvm::runNativeLocalRegisterSSA(module, options);
+
+    llvm::Function *rewritten = module.getFunction(
+        atomic ? "mixed_phi_atomic_user" : "mixed_phi_volatile_user");
+    bool ok = expect(rewritten != nullptr,
+                     "volatile/atomic mixed phi user missing");
+    if (rewritten == nullptr) {
+      return false;
+    }
+    llvm::LoadInst *remaining = findLoadFromPhiPointer(*rewritten);
+    ok &= expect(remaining != nullptr,
+                 atomic ? "atomic mixed pointer PHI load was canonicalized"
+                        : "volatile mixed pointer PHI load was canonicalized");
+    if (remaining != nullptr) {
+      ok &= expect(atomic ? remaining->isAtomic() : remaining->isVolatile(),
+                   "volatile/atomic mixed phi load lost its ordering");
+    }
+    ok &= verifyOk(
+        module,
+        "module failed verifier after volatile/atomic mixed phi test");
+    if (!ok) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// B1：switch 多个 case 指向同一 merge 块时，同一前驱块贡献多条 PHI incoming
+// 项；必须按 pred 复用同一条 load，且最终 value PHI 通过 verifier。
+bool testMixedPointerPhiSwitchDuplicatePredDedup() {
+  llvm::LLVMContext context;
+  llvm::Module module("local-ssa-mixed-phi-switch-dup-pred", context);
+  attachTestAbi(module);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  auto *voidType = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "mixed_phi_switch_sink");
+  llvm::Function *function = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "mixed_phi_switch_user",
+      module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::BasicBlock *switchPred =
+      llvm::BasicBlock::Create(context, "switch_pred", function);
+  llvm::BasicBlock *regPred =
+      llvm::BasicBlock::Create(context, "reg_pred", function);
+  llvm::BasicBlock *merge =
+      llvm::BasicBlock::Create(context, "merge", function);
+
+  llvm::IRBuilder<> builder(entry);
+  llvm::Value *arg = loadRegister(builder, rdi, "RDI", "arg");
+  llvm::Value *memPointer =
+      builder.CreateIntToPtr(arg, ptrType, "mem.pointer");
+  llvm::Value *condition = builder.CreateICmpNE(
+      arg, llvm::ConstantInt::get(i64Type, 0), "condition");
+  builder.CreateCondBr(condition, switchPred, regPred);
+
+  builder.SetInsertPoint(switchPred);
+  llvm::SwitchInst *switchInst = builder.CreateSwitch(arg, merge, 2);
+  switchInst->addCase(llvm::ConstantInt::get(i64Type, 1), merge);
+  switchInst->addCase(llvm::ConstantInt::get(i64Type, 2), merge);
+
+  builder.SetInsertPoint(regPred);
+  llvm::Value *regValue = builder.CreateAdd(
+      arg, llvm::ConstantInt::get(i64Type, 3), "reg.value");
+  storeRegister(builder, rax, regValue, "RAX");
+  builder.CreateBr(merge);
+
+  builder.SetInsertPoint(merge);
+  llvm::PHINode *pointerPhi =
+      builder.CreatePHI(ptrType, 4, "selected.pointer");
+  // switch default + 两个 case 全部指向 merge，同一前驱块有 3 条边。
+  pointerPhi->addIncoming(memPointer, switchPred);
+  pointerPhi->addIncoming(memPointer, switchPred);
+  pointerPhi->addIncoming(memPointer, switchPred);
+  pointerPhi->addIncoming(rax, regPred);
+  llvm::LoadInst *load = builder.CreateAlignedLoad(
+      i64Type, pointerPhi, llvm::Align(1), "selected.value");
+  builder.CreateStore(load, sink);
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeLocalRegisterSSAOptions options;
+  options.RunStandardSimplification = false;
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module, options);
+
+  llvm::Function *rewritten = module.getFunction("mixed_phi_switch_user");
+  bool ok = expect(rewritten != nullptr, "switch mixed phi user missing");
+  if (rewritten == nullptr) {
+    return false;
+  }
+  ok &= expect(!hasLoadFromPhiPointer(*rewritten),
+               "switch duplicate-pred mixed phi load was not canonicalized");
+  unsigned switchPredLoads = 0;
+  for (llvm::Instruction &inst : llvm::instructions(*rewritten)) {
+    if (inst.getParent() != nullptr &&
+        inst.getParent()->getName() == "switch_pred" &&
+        llvm::isa<llvm::LoadInst>(&inst)) {
+      ++switchPredLoads;
+    }
+  }
+  ok &= expect(switchPredLoads == 1,
+               "switch duplicate predecessor emitted multiple loads");
+  return ok &&
+         verifyOk(module,
+                  "module failed verifier after switch duplicate-pred mixed "
+                  "phi test");
+}
+
+// B2：invoke 作为混合 PHI 注册入边的前驱终结指令时必须拒绝，不能在 invoke
+// 之前插入 @RAX load 而读到调用前旧值。
+bool testMixedPointerPhiInvokePredecessorRejected() {
+  llvm::LLVMContext context;
+  llvm::Module module("local-ssa-mixed-phi-invoke", context);
+  attachTestAbi(module);
+  auto *i32Type = llvm::Type::getInt32Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  auto *voidType = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "mixed_phi_invoke_sink");
+
+  auto *calleeType =
+      llvm::FunctionType::get(i64Type, {i64Type}, false);
+  llvm::Function *callee = llvm::Function::Create(
+      calleeType, llvm::GlobalValue::InternalLinkage, "mixed_invoke_callee",
+      module);
+  llvm::BasicBlock *calleeEntry =
+      llvm::BasicBlock::Create(context, "entry", callee);
+  llvm::IRBuilder<> calleeBuilder(calleeEntry);
+  llvm::Value *calleeResult = calleeBuilder.CreateAdd(
+      callee->getArg(0), llvm::ConstantInt::get(i64Type, 5), "callee.result");
+  storeRegister(calleeBuilder, rax, calleeResult, "RAX");
+  calleeBuilder.CreateRet(calleeResult);
+
+  auto *personalityType = llvm::FunctionType::get(
+      i32Type, {i32Type, i32Type, i64Type, ptrType, ptrType}, false);
+  llvm::Function *personality = llvm::Function::Create(
+      personalityType, llvm::GlobalValue::ExternalLinkage,
+      "__gxx_personality_v0", module);
+  llvm::Function *function = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "mixed_phi_invoke_user",
+      module);
+  function->setPersonalityFn(personality);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::BasicBlock *memPred =
+      llvm::BasicBlock::Create(context, "mem_pred", function);
+  llvm::BasicBlock *invokePred =
+      llvm::BasicBlock::Create(context, "invoke_pred", function);
+  llvm::BasicBlock *merge =
+      llvm::BasicBlock::Create(context, "merge", function);
+  llvm::BasicBlock *lpad =
+      llvm::BasicBlock::Create(context, "lpad", function);
+
+  llvm::IRBuilder<> builder(entry);
+  llvm::Value *arg = loadRegister(builder, rdi, "RDI", "arg");
+  llvm::Value *memPointer =
+      builder.CreateIntToPtr(arg, ptrType, "mem.pointer");
+  llvm::Value *condition = builder.CreateICmpNE(
+      arg, llvm::ConstantInt::get(i64Type, 0), "condition");
+  builder.CreateCondBr(condition, memPred, invokePred);
+
+  builder.SetInsertPoint(memPred);
+  builder.CreateBr(merge);
+
+  builder.SetInsertPoint(invokePred);
+  builder.CreateInvoke(calleeType, callee, merge, lpad, {arg});
+
+  builder.SetInsertPoint(merge);
+  llvm::PHINode *pointerPhi =
+      builder.CreatePHI(ptrType, 2, "selected.pointer");
+  pointerPhi->addIncoming(memPointer, memPred);
+  pointerPhi->addIncoming(rax, invokePred);
+  llvm::LoadInst *load = builder.CreateAlignedLoad(
+      i64Type, pointerPhi, llvm::Align(1), "selected.value");
+  builder.CreateStore(load, sink);
+  builder.CreateRetVoid();
+
+  builder.SetInsertPoint(lpad);
+  auto *lpType =
+      llvm::StructType::get(context, llvm::ArrayRef<llvm::Type *>{
+                                         ptrType, i32Type});
+  llvm::LandingPadInst *landingPad =
+      builder.CreateLandingPad(lpType, 0, "lp");
+  landingPad->setCleanup(true);
+  builder.CreateResume(landingPad);
+
+  notdec::bin2llvm::NativeLocalRegisterSSAOptions options;
+  options.RunStandardSimplification = false;
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module, options);
+
+  llvm::Function *rewritten = module.getFunction("mixed_phi_invoke_user");
+  bool ok = expect(rewritten != nullptr, "invoke mixed phi user missing");
+  if (rewritten == nullptr) {
+    return false;
+  }
+  ok &= expect(hasLoadFromPhiPointer(*rewritten),
+               "invoke predecessor mixed phi was hoisted before invoke");
+  return ok &&
+         verifyOk(module,
+                  "module failed verifier after invoke mixed phi test");
+}
+
+// B2：callbr 定义普通指针并作为混合 PHI 入边时，终结指令不是安全纯跳转，
+// 必须拒绝规范化。
+bool testMixedPointerPhiCallBrPredecessorRejected() {
+  llvm::LLVMContext context;
+  llvm::Module module("local-ssa-mixed-phi-callbr", context);
+  attachTestAbi(module);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  auto *voidType = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "mixed_phi_callbr_sink");
+  llvm::Function *function = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "mixed_phi_callbr_user",
+      module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::BasicBlock *callbrPred =
+      llvm::BasicBlock::Create(context, "callbr_pred", function);
+  llvm::BasicBlock *regPred =
+      llvm::BasicBlock::Create(context, "reg_pred", function);
+  llvm::BasicBlock *fallthrough =
+      llvm::BasicBlock::Create(context, "fallthrough", function);
+  llvm::BasicBlock *merge =
+      llvm::BasicBlock::Create(context, "merge", function);
+
+  llvm::IRBuilder<> builder(entry);
+  llvm::Value *arg = loadRegister(builder, rdi, "RDI", "arg");
+  llvm::Value *condition = builder.CreateICmpNE(
+      arg, llvm::ConstantInt::get(i64Type, 0), "condition");
+  builder.CreateCondBr(condition, callbrPred, regPred);
+
+  builder.SetInsertPoint(callbrPred);
+  auto *asmType = llvm::FunctionType::get(ptrType, {}, false);
+  llvm::InlineAsm *asmCallee =
+      llvm::InlineAsm::get(asmType, "", "=r,!i", true);
+  llvm::BasicBlock *indirectDests[] = {merge};
+  llvm::CallBrInst *callbr = builder.CreateCallBr(
+      asmType, asmCallee, fallthrough, indirectDests);
+
+  builder.SetInsertPoint(regPred);
+  llvm::Value *regValue = builder.CreateAdd(
+      arg, llvm::ConstantInt::get(i64Type, 7), "reg.value");
+  storeRegister(builder, rax, regValue, "RAX");
+  builder.CreateBr(merge);
+
+  builder.SetInsertPoint(fallthrough);
+  builder.CreateRetVoid();
+
+  builder.SetInsertPoint(merge);
+  llvm::PHINode *pointerPhi =
+      builder.CreatePHI(ptrType, 2, "selected.pointer");
+  pointerPhi->addIncoming(callbr, callbrPred);
+  pointerPhi->addIncoming(rax, regPred);
+  llvm::LoadInst *load = builder.CreateAlignedLoad(
+      i64Type, pointerPhi, llvm::Align(1), "selected.value");
+  builder.CreateStore(load, sink);
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeLocalRegisterSSAOptions options;
+  options.RunStandardSimplification = false;
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module, options);
+
+  llvm::Function *rewritten = module.getFunction("mixed_phi_callbr_user");
+  bool ok = expect(rewritten != nullptr, "callbr mixed phi user missing");
+  if (rewritten == nullptr) {
+    return false;
+  }
+  ok &= expect(hasLoadFromPhiPointer(*rewritten),
+               "callbr predecessor mixed phi was hoisted before callbr");
+  return ok &&
+         verifyOk(module,
+                  "module failed verifier after callbr mixed phi test");
+}
+
+// B2：混合 PHI 的寄存器入边前驱有 2 个后继（critical edge）时也必须拒绝，
+// 不能把 @RAX load 提前到分叉前而 speculative 到另一条后继路径。
+bool testMixedPointerPhiRegisterCriticalEdgeRejected() {
+  llvm::LLVMContext context;
+  llvm::Module module("local-ssa-mixed-phi-reg-critical", context);
+  attachTestAbi(module);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  auto *voidType = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "mixed_phi_reg_critical_sink");
+  llvm::Function *function = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "mixed_phi_reg_critical_user", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::BasicBlock *memPred =
+      llvm::BasicBlock::Create(context, "mem_pred", function);
+  llvm::BasicBlock *regPred =
+      llvm::BasicBlock::Create(context, "reg_pred", function);
+  llvm::BasicBlock *other =
+      llvm::BasicBlock::Create(context, "other", function);
+  llvm::BasicBlock *merge =
+      llvm::BasicBlock::Create(context, "merge", function);
+
+  llvm::IRBuilder<> builder(entry);
+  llvm::Value *arg = loadRegister(builder, rdi, "RDI", "arg");
+  llvm::Value *condition = builder.CreateICmpNE(
+      arg, llvm::ConstantInt::get(i64Type, 0), "condition");
+  builder.CreateCondBr(condition, memPred, regPred);
+
+  builder.SetInsertPoint(memPred);
+  llvm::Value *memPointer =
+      builder.CreateIntToPtr(arg, ptrType, "mem.pointer");
+  builder.CreateBr(merge);
+
+  builder.SetInsertPoint(regPred);
+  llvm::Value *regValue = builder.CreateAdd(
+      arg, llvm::ConstantInt::get(i64Type, 5), "reg.value");
+  storeRegister(builder, rax, regValue, "RAX");
+  llvm::Value *sideCondition = builder.CreateICmpNE(
+      arg, llvm::ConstantInt::get(i64Type, 1), "side.condition");
+  builder.CreateCondBr(sideCondition, merge, other);
+
+  builder.SetInsertPoint(other);
+  builder.CreateRetVoid();
+
+  builder.SetInsertPoint(merge);
+  llvm::PHINode *pointerPhi =
+      builder.CreatePHI(ptrType, 2, "selected.pointer");
+  pointerPhi->addIncoming(memPointer, memPred);
+  pointerPhi->addIncoming(rax, regPred);
+  llvm::LoadInst *load = builder.CreateAlignedLoad(
+      i64Type, pointerPhi, llvm::Align(1), "selected.value");
+  builder.CreateStore(load, sink);
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeLocalRegisterSSAOptions options;
+  options.RunStandardSimplification = false;
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module, options);
+
+  llvm::Function *rewritten =
+      module.getFunction("mixed_phi_reg_critical_user");
+  bool ok = expect(rewritten != nullptr, "reg critical mixed phi user missing");
+  if (rewritten == nullptr) {
+    return false;
+  }
+  ok &= expect(hasLoadFromPhiPointer(*rewritten),
+               "register-edge critical-edge mixed phi was canonicalized");
+  return ok &&
+         verifyOk(module,
+                  "module failed verifier after register critical-edge mixed "
+                  "phi test");
+}
+
+// B3：phi 与 load 之间的 sdiv 可能除零 trap，不能为了提前 load 而越过它。
+bool testMixedPointerPhiDivisionBeforeLoadRejected() {
+  llvm::LLVMContext context;
+  llvm::Module module("local-ssa-mixed-phi-div", context);
+  attachTestAbi(module);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  auto *voidType = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "mixed_phi_div_sink");
+  llvm::Function *function = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "mixed_phi_div_user",
+      module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::BasicBlock *memPred =
+      llvm::BasicBlock::Create(context, "mem_pred", function);
+  llvm::BasicBlock *regPred =
+      llvm::BasicBlock::Create(context, "reg_pred", function);
+  llvm::BasicBlock *merge =
+      llvm::BasicBlock::Create(context, "merge", function);
+
+  llvm::IRBuilder<> builder(entry);
+  llvm::Value *arg = loadRegister(builder, rdi, "RDI", "arg");
+  llvm::Value *condition = builder.CreateICmpNE(
+      arg, llvm::ConstantInt::get(i64Type, 0), "condition");
+  builder.CreateCondBr(condition, memPred, regPred);
+
+  builder.SetInsertPoint(memPred);
+  llvm::Value *memPointer =
+      builder.CreateIntToPtr(arg, ptrType, "mem.pointer");
+  builder.CreateBr(merge);
+
+  builder.SetInsertPoint(regPred);
+  llvm::Value *regValue = builder.CreateAdd(
+      arg, llvm::ConstantInt::get(i64Type, 9), "reg.value");
+  storeRegister(builder, rax, regValue, "RAX");
+  builder.CreateBr(merge);
+
+  builder.SetInsertPoint(merge);
+  llvm::PHINode *pointerPhi =
+      builder.CreatePHI(ptrType, 2, "selected.pointer");
+  pointerPhi->addIncoming(memPointer, memPred);
+  pointerPhi->addIncoming(rax, regPred);
+  builder.CreateSDiv(llvm::ConstantInt::get(i64Type, 1), arg, "trap.div");
+  llvm::LoadInst *load = builder.CreateAlignedLoad(
+      i64Type, pointerPhi, llvm::Align(1), "selected.value");
+  builder.CreateStore(load, sink);
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeLocalRegisterSSAOptions options;
+  options.RunStandardSimplification = false;
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module, options);
+
+  llvm::Function *rewritten = module.getFunction("mixed_phi_div_user");
+  bool ok = expect(rewritten != nullptr, "division mixed phi user missing");
+  if (rewritten == nullptr) {
+    return false;
+  }
+  ok &= expect(hasLoadFromPhiPointer(*rewritten),
+               "mixed phi load was hoisted across a trapping sdiv");
+  return ok &&
+         verifyOk(module,
+                  "module failed verifier after division mixed phi test");
+}
+
+// B4：混合 select 的寄存器侧 @RAX align 1 不满足 load align 8，必须拒绝拆分。
+bool testMixedSelectInsufficientRegisterAlignmentNotSplit() {
+  llvm::LLVMContext context;
+  llvm::Module module("local-ssa-mixed-select-reg-align", context);
+  attachTestAbi(module);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  auto *voidType = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  rax->setAlignment(llvm::Align(1));
+  auto *sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "mixed_select_reg_align_sink");
+  llvm::Function *function = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "mixed_select_reg_align_user", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Value *arg = loadRegister(builder, rdi, "RDI", "arg");
+  auto *slot = builder.CreateAlloca(i64Type, nullptr, "slot");
+  slot->setAlignment(llvm::Align(8));
+  builder.CreateStore(
+      builder.CreateAdd(arg, llvm::ConstantInt::get(i64Type, 3)), slot);
+  llvm::Value *condition = builder.CreateICmpNE(
+      arg, llvm::ConstantInt::get(i64Type, 0), "condition");
+  llvm::Value *pointerSelect =
+      builder.CreateSelect(condition, slot, rax, "selected.pointer");
+  llvm::LoadInst *load = builder.CreateAlignedLoad(
+      i64Type, pointerSelect, llvm::Align(8), "selected.value");
+  builder.CreateStore(load, sink);
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeLocalRegisterSSAOptions options;
+  options.RunStandardSimplification = false;
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module, options);
+
+  llvm::Function *rewritten =
+      module.getFunction("mixed_select_reg_align_user");
+  bool ok = expect(rewritten != nullptr,
+                   "mixed select reg align user missing");
+  if (rewritten == nullptr) {
+    return false;
+  }
+  llvm::StoreInst *sinkStore = findStoreToGlobal(*rewritten, sink);
+  auto *storedLoad =
+      sinkStore == nullptr
+          ? nullptr
+          : llvm::dyn_cast<llvm::LoadInst>(sinkStore->getValueOperand());
+  ok &= expect(storedLoad != nullptr,
+               "under-aligned register side mixed select was split");
+  if (storedLoad != nullptr) {
+    ok &= expect(
+        llvm::isa<llvm::SelectInst>(
+            storedLoad->getPointerOperand()->stripPointerCasts()),
+        "under-aligned mixed select pointer load lost its select");
+  }
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after select reg align test");
+}
+
+// B4：extern_weak 寄存器全局即使声明 align 8 也不可证明可解引用，必须拒绝。
+bool testMixedSelectExternWeakRegisterNotSplit() {
+  llvm::LLVMContext context;
+  llvm::Module module("local-ssa-mixed-select-reg-weak", context);
+  attachTestAbi(module);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  auto *voidType = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  auto *weakRax = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalWeakLinkage, nullptr,
+      "RAX_WEAK");
+  weakRax->setAlignment(llvm::Align(8));
+  llvm::Metadata *fields[] = {
+      llvm::MDString::get(context, "space=register"),
+      llvm::MDString::get(context, "offset=0"),
+      llvm::MDString::get(context, "size=8"),
+      llvm::MDString::get(context, "name=RAX_WEAK"),
+  };
+  weakRax->setMetadata("notdec.register", llvm::MDNode::get(context, fields));
+  auto *sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "mixed_select_reg_weak_sink");
+  llvm::Function *function = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "mixed_select_reg_weak_user", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Value *arg = loadRegister(builder, rdi, "RDI", "arg");
+  auto *slot = builder.CreateAlloca(i64Type, nullptr, "slot");
+  slot->setAlignment(llvm::Align(8));
+  builder.CreateStore(
+      builder.CreateAdd(arg, llvm::ConstantInt::get(i64Type, 3)), slot);
+  llvm::Value *condition = builder.CreateICmpNE(
+      arg, llvm::ConstantInt::get(i64Type, 0), "condition");
+  llvm::Value *pointerSelect =
+      builder.CreateSelect(condition, slot, weakRax, "selected.pointer");
+  llvm::LoadInst *load = builder.CreateAlignedLoad(
+      i64Type, pointerSelect, llvm::Align(8), "selected.value");
+  builder.CreateStore(load, sink);
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeLocalRegisterSSAOptions options;
+  options.RunStandardSimplification = false;
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module, options);
+
+  llvm::Function *rewritten =
+      module.getFunction("mixed_select_reg_weak_user");
+  bool ok =
+      expect(rewritten != nullptr, "mixed select weak reg user missing");
+  if (rewritten == nullptr) {
+    return false;
+  }
+  llvm::StoreInst *sinkStore = findStoreToGlobal(*rewritten, sink);
+  auto *storedLoad =
+      sinkStore == nullptr
+          ? nullptr
+          : llvm::dyn_cast<llvm::LoadInst>(sinkStore->getValueOperand());
+  ok &= expect(storedLoad != nullptr,
+               "extern_weak register mixed select was split");
+  if (storedLoad != nullptr) {
+    ok &= expect(
+        llvm::isa<llvm::SelectInst>(
+            storedLoad->getPointerOperand()->stripPointerCasts()),
+        "extern_weak mixed select pointer load lost its select");
+  }
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after select weak reg test");
+}
+
+// B5：混合 PHI 入边是 select ptr @RAX, @RBX 时，worklist 必须继续处理
+// 新插入的 load，递归展开干净。
+bool testCanonicalizeMixedPhiSelectIncomingWorklist() {
+  llvm::LLVMContext context;
+  llvm::Module module("local-ssa-mixed-phi-select-worklist", context);
+  attachTestAbi(module);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  auto *voidType = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  llvm::GlobalVariable *rbx = createRegisterGlobal(module, "RBX");
+  llvm::GlobalVariable *rcx = createRegisterGlobal(module, "RCX");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "mixed_phi_select_sink");
+  llvm::Function *function = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "mixed_phi_select_user", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::BasicBlock *memPred =
+      llvm::BasicBlock::Create(context, "mem_pred", function);
+  llvm::BasicBlock *regPred =
+      llvm::BasicBlock::Create(context, "reg_pred", function);
+  llvm::BasicBlock *merge =
+      llvm::BasicBlock::Create(context, "merge", function);
+
+  llvm::IRBuilder<> builder(entry);
+  llvm::Value *arg = loadRegister(builder, rdi, "RDI", "arg");
+  storeRegister(builder, rax,
+                builder.CreateAdd(arg, llvm::ConstantInt::get(i64Type, 1)),
+                "RAX");
+  storeRegister(builder, rbx,
+                builder.CreateAdd(arg, llvm::ConstantInt::get(i64Type, 2)),
+                "RBX");
+  storeRegister(builder, rcx,
+                builder.CreateAdd(arg, llvm::ConstantInt::get(i64Type, 3)),
+                "RCX");
+  llvm::Value *condition = builder.CreateICmpNE(
+      arg, llvm::ConstantInt::get(i64Type, 0), "condition");
+  builder.CreateCondBr(condition, memPred, regPred);
+
+  builder.SetInsertPoint(memPred);
+  llvm::Value *pointerSelect =
+      builder.CreateSelect(condition, rax, rbx, "register.pointer");
+  builder.CreateBr(merge);
+
+  builder.SetInsertPoint(regPred);
+  builder.CreateBr(merge);
+
+  builder.SetInsertPoint(merge);
+  llvm::PHINode *pointerPhi =
+      builder.CreatePHI(ptrType, 2, "selected.pointer");
+  pointerPhi->addIncoming(pointerSelect, memPred);
+  pointerPhi->addIncoming(rcx, regPred);
+  llvm::LoadInst *load = builder.CreateAlignedLoad(
+      i64Type, pointerPhi, llvm::Align(1), "selected.value");
+  builder.CreateStore(load, sink);
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeLocalRegisterSSAOptions options;
+  options.RunStandardSimplification = false;
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module, options);
+
+  llvm::Function *rewritten = module.getFunction("mixed_phi_select_user");
+  bool ok = expect(rewritten != nullptr, "select worklist phi user missing");
+  if (rewritten == nullptr) {
+    return false;
+  }
+  ok &= expect(findLoadFromPointerMerge(*rewritten) == nullptr,
+               "worklist left a load from select in mixed phi incoming");
+  ok &= expect(countRegisterLoads(*rewritten, "RAX") == 0 &&
+                   countRegisterLoads(*rewritten, "RBX") == 0 &&
+                   countRegisterLoads(*rewritten, "RCX") == 0,
+               "select worklist register loads were not consumed");
+  return ok &&
+         verifyOk(module,
+                  "module failed verifier after select worklist mixed phi test");
+}
+
+// B5：嵌套 select(select(@RAX, @RBX), @RCX) 入边必须经 worklist 逐层
+// 递归展开，最终不残留任何 load(select ptr)。
+bool testCanonicalizeMixedPhiNestedSelectIncomingWorklist() {
+  llvm::LLVMContext context;
+  llvm::Module module("local-ssa-mixed-phi-nested-select", context);
+  attachTestAbi(module);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  auto *voidType = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  llvm::GlobalVariable *rbx = createRegisterGlobal(module, "RBX");
+  llvm::GlobalVariable *rcx = createRegisterGlobal(module, "RCX");
+  llvm::GlobalVariable *rdx = createRegisterGlobal(module, "RDX");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "mixed_phi_nested_select_sink");
+  llvm::Function *function = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "mixed_phi_nested_select_user", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::BasicBlock *memPred =
+      llvm::BasicBlock::Create(context, "mem_pred", function);
+  llvm::BasicBlock *regPred =
+      llvm::BasicBlock::Create(context, "reg_pred", function);
+  llvm::BasicBlock *merge =
+      llvm::BasicBlock::Create(context, "merge", function);
+
+  llvm::IRBuilder<> builder(entry);
+  llvm::Value *arg = loadRegister(builder, rdi, "RDI", "arg");
+  storeRegister(builder, rax,
+                builder.CreateAdd(arg, llvm::ConstantInt::get(i64Type, 1)),
+                "RAX");
+  storeRegister(builder, rbx,
+                builder.CreateAdd(arg, llvm::ConstantInt::get(i64Type, 2)),
+                "RBX");
+  storeRegister(builder, rcx,
+                builder.CreateAdd(arg, llvm::ConstantInt::get(i64Type, 3)),
+                "RCX");
+  storeRegister(builder, rdx,
+                builder.CreateAdd(arg, llvm::ConstantInt::get(i64Type, 4)),
+                "RDX");
+  llvm::Value *condition = builder.CreateICmpNE(
+      arg, llvm::ConstantInt::get(i64Type, 0), "condition");
+  builder.CreateCondBr(condition, memPred, regPred);
+
+  builder.SetInsertPoint(memPred);
+  llvm::Value *inner = builder.CreateSelect(condition, rax, rbx, "inner");
+  llvm::Value *outer = builder.CreateSelect(condition, inner, rcx, "outer");
+  builder.CreateBr(merge);
+
+  builder.SetInsertPoint(regPred);
+  llvm::Value *regSelect =
+      builder.CreateSelect(condition, rax, rdx, "reg.select");
+  builder.CreateBr(merge);
+
+  builder.SetInsertPoint(merge);
+  llvm::PHINode *pointerPhi =
+      builder.CreatePHI(ptrType, 2, "selected.pointer");
+  pointerPhi->addIncoming(outer, memPred);
+  pointerPhi->addIncoming(regSelect, regPred);
+  llvm::LoadInst *load = builder.CreateAlignedLoad(
+      i64Type, pointerPhi, llvm::Align(1), "selected.value");
+  builder.CreateStore(load, sink);
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeLocalRegisterSSAOptions options;
+  options.RunStandardSimplification = false;
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module, options);
+
+  llvm::Function *rewritten =
+      module.getFunction("mixed_phi_nested_select_user");
+  bool ok = expect(rewritten != nullptr, "nested select phi user missing");
+  if (rewritten == nullptr) {
+    return false;
+  }
+  ok &= expect(findLoadFromPointerMerge(*rewritten) == nullptr,
+               "worklist left a nested load from select");
+  ok &= expect(countRegisterLoads(*rewritten, "RAX") == 0 &&
+                   countRegisterLoads(*rewritten, "RBX") == 0 &&
+                   countRegisterLoads(*rewritten, "RCX") == 0 &&
+                   countRegisterLoads(*rewritten, "RDX") == 0,
+               "nested select worklist register loads were not consumed");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after nested select worklist test");
+}
+
 // 三个 planned range 的当前定义都是同一宽值上的标准 trunc / lshr+trunc
 // 位段提取时，整宽读取应直接还原为源值，而不是再拼出 part_insert 链。
 bool testLocalCommonExtractSourceRecovery() {
@@ -2979,6 +4373,22 @@ int main() {
   ok &= testIndirectInputLowBitsSurviveCallInClobberFilter();
   ok &= testIgnoredStackPointerKeepsPlainLoad();
   ok &= testCanonicalizeRegisterPointerSelectLoad();
+  ok &= testCanonicalizeMixedPointerPhiLoad();
+  ok &= testCanonicalizeMixedPointerPhiLoadAfterCall();
+  ok &= testCanonicalizeMixedDereferenceableSelectLoad();
+  ok &= testMixedPointerPhiCriticalEdgeNotHoisted();
+  ok &= testMixedPointerPhiSideEffectBeforeLoadNotHoisted();
+  ok &= testMixedSelectUnknownPointerNotSpeculated();
+  ok &= testMixedPointerPhiVolatileAtomicNotCanonicalized();
+  ok &= testMixedPointerPhiSwitchDuplicatePredDedup();
+  ok &= testMixedPointerPhiInvokePredecessorRejected();
+  ok &= testMixedPointerPhiCallBrPredecessorRejected();
+  ok &= testMixedPointerPhiRegisterCriticalEdgeRejected();
+  ok &= testMixedPointerPhiDivisionBeforeLoadRejected();
+  ok &= testMixedSelectInsufficientRegisterAlignmentNotSplit();
+  ok &= testMixedSelectExternWeakRegisterNotSplit();
+  ok &= testCanonicalizeMixedPhiSelectIncomingWorklist();
+  ok &= testCanonicalizeMixedPhiNestedSelectIncomingWorklist();
   ok &= testPureExternalThunkDirectCallsForwarded();
   ok &= testPreservedOrAddressTakenExternalThunkKept();
   ok &= testNonPureWrapperNotForwarded();
