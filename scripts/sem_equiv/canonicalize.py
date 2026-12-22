@@ -1441,7 +1441,22 @@ class CanonContext:
         for o in self.cd.objects:
             oaddr, osize = o["addr"], o["size"]
             if addr == oaddr:
-                score = 100 if o["section"] != ".rodata" else 70
+                # An exact named data/rodata object (STT_OBJECT at
+                # offset 0) is authoritative only when the name is an
+                # actual GT/lifted global: then it outranks the
+                # byte-content guess in _gt_const_at (score 95), which
+                # can otherwise misattribute an object whose opening
+                # byte coincidentally matches a short GT string (e.g.
+                # quoting_style_vals' first word/low byte is 0 and
+                # @.str is a 1-byte zeroinitializer).  Unknown ELF
+                # symbols keep the baseline 70 so a byte-matching GT
+                # constant wins instead of materializing an opaque
+                # ``external global i64`` placeholder.
+                known_global = (
+                    o["name"] in self.gt_globals
+                    or o["name"] in (
+                        getattr(self.cd, "lifted_globals", {}) or {}))
+                score = 110 if known_global else 70
                 candidates.append(
                     (score, {"name": o["name"], "offset": 0, "kind": "global", "section": o["section"]})
                 )
@@ -1647,10 +1662,20 @@ class CanonContext:
             return None
         best_exact = None
         best_interior = None
-        for name, g in self.gt_globals.items():
-            payload = g.get("bytes")
-            if not payload:
-                continue
+        best_interior_len = 0
+        # Match longer GT constants first so a valid 1-byte constant
+        # (``[1 x i8] zeroinitializer`` or ``[1 x i8] c"x"``) maps to
+        # its GT global only when no more specific longer payload
+        # matches the address.  Empty byte payloads would match every
+        # offset and are ignored.
+        entries = [
+            (name, g.get("bytes"))
+            for name, g in self.gt_globals.items()
+            if g.get("bytes")
+        ]
+        entries.sort(key=lambda item: -len(item[1]))
+        for name, payload in entries:
+            plen = len(payload)
             start = 0
             while True:
                 idx = data.find(payload, start)
@@ -1660,10 +1685,9 @@ class CanonContext:
                     best_exact = name
                     break
                 if idx < off < idx + len(payload):
-                    if best_interior is None or len(payload) > len(
-                        self.gt_globals[best_interior]["bytes"]
-                    ):
+                    if best_interior is None or plen > best_interior_len:
                         best_interior = (name, off - idx)
+                        best_interior_len = plen
                     break
                 start = idx + 1
             if best_exact:
@@ -2408,6 +2432,70 @@ class CanonContext:
                         self.register_global(gname, self.cd.lifted_globals[gname])
         return line
 
+    def _synthetic_string_plausible(self, addr):
+        """Synthetic .rodata literal: require a C-string-like start.
+
+        Arbitrary integer constants whose numeric value happens to
+        fall inside .rodata (e.g. openat flags / replacement-char
+        code points) must not create a synthetic global.  Genuine
+        string-address immediates point at a printable/UTF-8
+        NUL-terminated run beginning at the address (not the
+        middle of another string).
+        """
+        rodata = self.cd.section_data.get(".rodata")
+        if not rodata:
+            return False
+        base, data = rodata
+        off = addr - base
+        if off < 0 or off >= len(data):
+            return False
+        if data[off] == 0:
+            return True
+        if (off > 0 and 0x20 <= data[off - 1] <= 0x7e
+                and 0x20 <= data[off] <= 0x7e):
+            return False  # interior tail of a printable string
+        end = data.find(b"\x00", off, min(len(data), off + 4097))
+        if end < 0:
+            return False
+        try:
+            chunk = data[off:end].decode("utf-8")
+        except UnicodeDecodeError:
+            return False
+        return all(ch in "\t\n\r" or 0x20 <= ord(ch) <= 0x7e
+                   or ord(ch) >= 0x80 for ch in chunk)
+
+    def _plain_literal_resolution_ok(self, addr, res,
+                                     rodata_only=False, exact_only=False):
+        """Shared post-resolution gate for bare integer literals.
+
+        Used by both ``_replace_typed_literals`` (store/select/binop
+        immediates) and ``_replace_phi_literals`` (PHI incoming integer
+        constants) so both contexts reject the same address
+        coincidences:
+
+        * a function-kind match is always coincidental for a bare
+          integer literal (real function pointers are materialized as
+          ``ptrtoint (ptr @FUN...)`` already);
+        * ``exact_only``/``rodata_only`` address-arithmetic contexts
+          keep their established base/offset resolution;
+        * otherwise a named-object interior is allowed only for a
+          small field offset (``<= 256``), while a synthetic
+          ``.rodata`` symbol must be an exact C-string-like start (so
+          arbitrary integer constants never create a synthetic global).
+        """
+        if res["kind"] == "func":
+            return False
+        if exact_only or rodata_only:
+            return True
+        if res["offset"] != 0 and not (
+                res["kind"] == "global" and res["offset"] <= 256):
+            return False
+        if res["kind"] == "synthetic_rodata" and (
+                res["offset"] != 0
+                or not self._synthetic_string_plausible(addr)):
+            return False
+        return True
+
     def _replace_typed_literals(self, line, rodata_only=False, exact_only=False, indexed=False):
         def repl(m):
             typ, num = m.group(1), m.group(2)
@@ -2423,6 +2511,14 @@ class CanonContext:
             ):
                 return m.group(0)
             if rodata_only and res.get("section") not in (".rodata", ".data.rel.ro", ".data", ".bss"):
+                return m.group(0)
+            # A plain integer literal must never be rewritten into a
+            # function address, an arbitrary far-interior named-object
+            # address or a non-string synthetic .rodata slice.  Shared
+            # with PHI incoming constants (see helper).
+            if not self._plain_literal_resolution_ok(
+                    addr, res, rodata_only=rodata_only,
+                    exact_only=exact_only):
                 return m.group(0)
             # avoid symbolizing small immediates that merely fall inside a
             # huge object: require exact start for store/select unless the
@@ -2442,8 +2538,7 @@ class CanonContext:
         m = re.search(r"=\s*phi\s+(i\d+)\b", line)
         width = m.group(1) if m else "i64"
 
-        def repl(m):
-            num = m.group(1)
+        def repl(num):
             try:
                 addr = int(num)
             except ValueError:
@@ -2451,11 +2546,16 @@ class CanonContext:
             res = self.resolve_address(addr)
             if res is None:
                 return num
+            if not self._plain_literal_resolution_ok(addr, res):
+                return num
             self.register_for_resolved(res)
             self.count_kind(res, plain=True)
             return f"ptrtoint (ptr {self.ptr_expr(res)} to {width})"
 
-        return re.sub(r"\[\s*(\d{4,})\s*,", lambda m: "[" + repl(m) + ",", line)
+        return re.sub(
+            r"(\[\s*)(\d{4,})(\s*,)",
+            lambda m: m.group(1) + repl(m.group(2)) + m.group(3),
+            line)
 
     def _replace_inttoptr_consts(self, line):
         def repl(m):
@@ -2631,6 +2731,13 @@ class CanonContext:
             sysv_map = _sysv_wrapper_arg_map(
                 plan["gt_sig"]["params"], plan["lifted_sig"]["params"])
         new_args = []
+        # LLVM intrinsics and notdec userops carry an explicit semantic
+        # signature (not a lifter ABI guess), so their fixed integer
+        # parameters are authoritative just like aligned GT types
+        # (e.g. ``@llvm.umin.i64(i64 ..., i64 8192)`` must keep 8192 an
+        # integer, never ptrtoint(@_init)).
+        intrinsic_types = (
+            plan.get("unadapted_reason") == "intrinsic_or_userop_kept")
         if sysv_map is not None:
             new_args = [f"{ptype} {'null' if ptype == 'ptr' else '0'}"
                         for ptype in plan["param_types"]]
@@ -2641,7 +2748,8 @@ class CanonContext:
                       if gt_idx < len(plan["gt_sig"]["params"]) else None)
                 signext = bool(gp and "signext" in gp["attrs"])
                 new_arg, ins = self._transform_arg(
-                    raw_arg, des_type, insertions, signext=signext)
+                    raw_arg, des_type, insertions, signext=signext,
+                    gt_typed=True)
                 insertions.extend(ins)
                 if new_arg is not None:
                     new_args[gt_idx] = new_arg
@@ -2650,6 +2758,13 @@ class CanonContext:
         for idx, raw_arg in enumerate([] if sysv_map is not None else arg_strs):
             if idx < len(plan["param_types"]):
                 des_type = plan["param_types"][idx]
+                # Only an aligned plan carries authoritative GT fixed
+                # parameter types; unaligned (level-B fallback,
+                # byval/sret/aggregate mismatch, self-call) lifted i64
+                # parameters keep their pointer-immediate symbolization.
+                # Intrinsic/userop signatures are explicit and stay
+                # authoritative even though they are never GT-aligned.
+                gt_typed = bool(plan.get("aligned") or intrinsic_types)
                 signext = False
                 if plan.get("aligned") and plan.get("gt_sig"):
                     gp = plan["gt_sig"]["params"][idx] if idx < len(plan["gt_sig"]["params"]) else None
@@ -2665,6 +2780,8 @@ class CanonContext:
                 # constant) as needed.
                 tail_types = plan.get("gt_tail_types") or {}
                 des_type = tail_types.get(idx - len(plan["param_types"]))
+                # A unanimous GT call-site tail type is authoritative.
+                gt_typed = des_type is not None
                 signext = False
                 if des_type is not None:
                     first_tok = split_ws_top(raw_arg.strip())
@@ -2674,8 +2791,11 @@ class CanonContext:
                 # lifted passes more args than the aligned signature:
                 # drop extras (stack/register artefacts of the lifter)
                 des_type = "DROP"
+                gt_typed = False
                 signext = False
-            new_arg, ins = self._transform_arg(raw_arg, des_type, insertions, signext=signext)
+            new_arg, ins = self._transform_arg(
+                raw_arg, des_type, insertions, signext=signext,
+                gt_typed=gt_typed)
             insertions.extend(ins)
             if new_arg is not None:
                 new_args.append(new_arg)
@@ -2799,7 +2919,8 @@ class CanonContext:
             signext = (idx < len(sig.get("arg_signext") or ())
                        and bool(sig["arg_signext"][idx]))
             new_arg, ins = self._transform_arg(
-                raw_arg, des_type, insertions, signext=signext)
+                raw_arg, des_type, insertions, signext=signext,
+                gt_typed=True)
             insertions.extend(ins)
             if new_arg is None:
                 # _transform_arg only drops for the DROP sentinel,
@@ -2842,8 +2963,16 @@ class CanonContext:
             out.append(f"{indent}{fresh_res} = {call_core}")
         return out
 
-    def _transform_arg(self, raw_arg, des_type, _prior_insertions, signext=False):
-        """Transform one call argument. Returns (rendered_arg|None, insertions)."""
+    def _transform_arg(self, raw_arg, des_type, _prior_insertions,
+                       signext=False, gt_typed=False):
+        """Transform one call argument. Returns (rendered_arg|None, insertions).
+
+        ``gt_typed`` marks ``des_type`` as an authoritative type from
+        the GT signature (aligned fixed param, unanimous GT vararg tail
+        type, or matched GT indirect-call signature).  Only then does
+        an integer destination prove a plain literal is an immediate
+        value rather than a pointer.
+        """
         insertions = []
         if des_type == "DROP":
             return None, insertions
@@ -2880,7 +3009,21 @@ class CanonContext:
                 value = self.ptr_expr(res)
                 cur_type = "ptr"
         # plain integer literal that is an address
-        if re.fullmatch(r"-?\d+", value) and self.symbolize_plain_enabled():
+        # An authoritative GT integer destination proves the literal is
+        # an immediate value (openat flags, ioctl request, llvm.umin
+        # length, ...), never ptrtoint(@global): those addresses only
+        # coincide numerically with small integer constants.  Unaligned
+        # calls (level-B fallback, byval/sret/aggregate mismatch,
+        # lifted i64 params, undecided vararg tails) keep the original
+        # pointer / function-pointer immediate symbolization.
+        gt_authoritative_int = (
+            gt_typed and des_type is not None
+            and int_bits(des_type) is not None)
+        if (re.fullmatch(r"-?\d+", value)
+                and self.symbolize_plain_enabled()
+                and not gt_authoritative_int
+                and (des_type == "ptr" or des_type is None
+                     or int_bits(des_type) is not None)):
             try:
                 ival = int(value)
             except ValueError:
@@ -2895,8 +3038,10 @@ class CanonContext:
                         cur_type = "ptr"
                         if des_type is None:
                             des_type = "ptr"
-                    elif int_bits(des_type) is not None:
-                        value = f"ptrtoint (ptr {self.ptr_expr(res)} to {des_type})"
+                    else:
+                        value = (
+                            f"ptrtoint (ptr {self.ptr_expr(res)} "
+                            f"to {des_type})")
                         cur_type = des_type
         # rename FUN_ values inside (function pointers, ptrtoint forms)
         value = self.rename_fun_tokens(value)
@@ -8397,6 +8542,65 @@ def split_nonescaping_stack_slots(text, gt_name, gt_text=None):
                     out |= _am[tok]
             return out
 
+        _conv_expr_re = re.compile(
+            r'(?<![@%A-Za-z0-9_.$-])'
+            r'(?:getelementptr|bitcast|addrspacecast|ptrtoint|inttoptr)\b')
+        _conv_qual_re = re.compile(r'(?:inbounds|nuw|nusw)\b')
+
+        def _balanced_region(text, open_idx):
+            depth = 0
+            in_str = False
+            escaped = False
+            for i in range(open_idx, len(text)):
+                ch = text[i]
+                if in_str:
+                    if escaped:
+                        escaped = False
+                    elif ch == "\\":
+                        escaped = True
+                    elif ch == '"':
+                        in_str = False
+                    continue
+                if ch == '"':
+                    in_str = True
+                elif ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+                    if depth == 0:
+                        return text[open_idx:i + 1]
+            return text[open_idx:]
+
+        def _conversion_operand_entries(text):
+            """Alias entries appearing as operands of conversion/gep exprs.
+
+            A line can contain both a constant expression such as
+            ``ptrtoint (ptr @_init to i64)`` and an unrelated frame
+            alias token (e.g. the destination of a ``store``).  Only
+            alias tokens inside the conversion operand region count as
+            an escape/derivation; the constant's operand does not.
+            """
+            out = set()
+            for mm in _conv_expr_re.finditer(text):
+                pos = mm.end()
+                while True:
+                    while pos < len(text) and text[pos].isspace():
+                        pos += 1
+                    qm = _conv_qual_re.match(text, pos)
+                    if not qm:
+                        break
+                    pos = qm.end()
+                if pos < len(text) and text[pos] == "(":
+                    region = _balanced_region(text, pos)
+                else:
+                    # Instruction form (``ptrtoint ptr %p to i64`` or
+                    # ``getelementptr ... ptr %p, ...``): all operands
+                    # follow the keyword on this instruction line.
+                    region = text[pos:]
+                for tok in _alias_tokens_in(region):
+                    out |= alias_map[tok]
+            return out
+
         changed = True
         while changed:
             changed = False
@@ -8457,7 +8661,7 @@ def split_nonescaping_stack_slots(text, gt_name, gt_text=None):
             core = strip_comment(line)
             if not re.search(r'\bgetelementptr\b', core):
                 continue
-            for (r, _o) in _alias_entries_from_text(core):
+            for (r, _o) in _conversion_operand_entries(core):
                 if r in allocas:
                     dynamic_roots.add(r)
 
@@ -8515,9 +8719,7 @@ def split_nonescaping_stack_slots(text, gt_name, gt_text=None):
             if re.search(r'\b(?:call|invoke|callbr)\b[^@]*\basm\b', core):
                 _taint_entries(entries_here)
                 continue
-            if re.search(r'(?<![@%A-Za-z0-9_.$-])'
-                         r'(?:getelementptr|bitcast|addrspacecast|'
-                         r'ptrtoint|inttoptr)\b', core):
+            if _conversion_operand_entries(core):
                 _taint_entries(entries_here)
                 continue
             if site is not None:

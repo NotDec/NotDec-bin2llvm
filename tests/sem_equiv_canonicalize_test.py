@@ -4357,6 +4357,488 @@ define void @f() {
     assert "[32 x i8]" not in out, out
 
 
+def _c1_literal_ctx():
+    gt = """
+define void @f() {
+  ret void
+}
+"""
+    base = 0x20000
+    data = b"hello\x00" + b"\x00" * 64
+    ctx = make_ctx(gt, level="A", section_data={".rodata": (base, data)})
+    # 8192 == address of _init; 21523 == interior of set_mode;
+    # 67840 == interior of rpl_fopen.
+    ctx.cd.func_name_by_addr[8192] = "_init"
+    ctx.cd.func_name_by_addr[21523 - 451] = "set_mode"
+    ctx.cd.elf["funcs_by_addr"][21523 - 451] = [{"size": 1000}]
+    ctx.cd.func_name_by_addr[67840 - 208] = "rpl_fopen"
+    ctx.cd.elf["funcs_by_addr"][67840 - 208] = [{"size": 400}]
+    return ctx
+
+
+def test_c1_integer_immediates_not_symbolized() -> None:
+    ctx = _c1_literal_ctx()
+    # Authoritative GT integer parameter types never rewrite a literal
+    # to ptrtoint.
+    assert ctx._transform_arg(
+        "i32 67840", "i32", [], gt_typed=True) == ("i32 67840", [])
+    assert ctx._transform_arg(
+        "i64 21523", "i64", [], gt_typed=True) == ("i64 21523", [])
+    assert ctx._transform_arg(
+        "i64 8192", "i64", [], gt_typed=True) == ("i64 8192", [])
+    assert ctx._transform_arg(
+        "i32 65533", "i32", [], gt_typed=True) == ("i32 65533", [])
+
+    # store/select/binop integer positions: function-address coincidence
+    # and synthetic .rodata coincidences must stay untouched.
+    assert ctx.generic_line("  store i64 8192, ptr %slot, align 1", set()) == \
+        "  store i64 8192, ptr %slot, align 1"
+    assert ctx.generic_line(
+        "  %s = select i1 %c, i64 8192, i64 %x", set()) == \
+        "  %s = select i1 %c, i64 8192, i64 %x"
+    assert ctx.generic_line(
+        "  %y = sub nuw nsw i64 8192, %x", set()) == \
+        "  %y = sub nuw nsw i64 8192, %x"
+
+    # A synthetic .rodata integer coincidence (non-string bytes / middle
+    # of a string) is not a pointer literal either.
+    ro_base = 0x10000
+    ro_data = bytearray(b"\x00" * 0x2000)
+    ro_data[0x900:0x908] = b"\x8c\x91\xff\xff\x8c\x91\xff\xff"
+    ro_data[0xffd:0x1002] = b"tat "
+    ro_data[0xff0:0xffd] = b"stat current "
+    ctx2 = make_ctx(
+        "define void @f() {\n  ret void\n}\n", level="A",
+        section_data={".rodata": (ro_base, bytes(ro_data))})
+    ctx2.cd.func_name_by_addr[65533] = "dummy_func"
+    assert ctx2.generic_line(
+        "  store i32 67840, ptr %slot, align 1", set()) == \
+        "  store i32 67840, ptr %slot, align 1"
+    assert ctx2.generic_line(
+        "  store i32 65533, ptr %slot, align 1", set()) == \
+        "  store i32 65533, ptr %slot, align 1"
+    assert "plain_addr_symbolized" not in ctx2.stats or \
+        ctx2.stats["plain_addr_symbolized"] == 0
+
+
+def test_c1_real_ptr_arg_and_pointer_store_symbolized() -> None:
+    gt = """
+@msg = private unnamed_addr constant [6 x i8] c"hello\00", align 1
+define void @f() {
+  ret void
+}
+"""
+    base = 0x20000
+    ctx = make_ctx(gt, level="A",
+                   section_data={".rodata": (base, b"hello\x00")})
+    # Explicit ptr parameter (and unknown/vararg pointer slot) keep the
+    # literal -> @global symbolization.
+    assert ctx._transform_arg("i64 131072", "ptr", []) == (
+        "ptr @msg", [])
+    assert ctx._transform_arg("i64 131072", None, []) == (
+        "ptr @msg", [])
+    # Pointer store still symbolizes a real rodata address.
+    out = ctx.generic_line("  store i64 131072, ptr %slot, align 1", set())
+    assert "store i64 ptrtoint (ptr @msg to i64), ptr %slot" in out, out
+
+    # Synthetic rodata string literal address also remains symbolized.
+    base2 = 0x30000
+    ctx2 = make_ctx("define void @f() {\n  ret void\n}\n", level="A",
+                    section_data={".rodata": (base2, b"abc\x00")})
+    out2 = ctx2.generic_line(
+        "  store i64 196608, ptr %slot, align 1", set())
+    assert "ptrtoint (ptr @__rodata_30000 to i64)" in out2, out2
+
+
+def test_c1_stack_split_constant_ptrtoint_no_false_taint() -> None:
+    target = """
+declare void @_init()
+define i64 @f() {
+entry:
+  %notdec_stack.native = alloca [40 x i8], align 16
+  %p16 = getelementptr inbounds nuw i8, ptr %notdec_stack.native, i64 16
+  store i64 ptrtoint (ptr @_init to i64), ptr %p16, align 1
+  %v = load i64, ptr %p16, align 1
+  %p = inttoptr i64 %v to ptr
+  ret i64 %v
+}
+"""
+    out, st = canonicalize.split_nonescaping_stack_slots(
+        target, "f", None)
+    assert st.get("slots_split") == 1, st
+    assert "[40 x i8]" not in out, out
+
+
+def test_c3_named_object_outranks_short_gt_const() -> None:
+    base = 0x22000
+    obj_addr = base + 0x100
+    data = bytearray(b"\x01" * 0x100) + bytearray(b"\x00" * 64)
+    gt = """
+@.str = private unnamed_addr constant [1 x i8] zeroinitializer, align 1
+@.zero2 = private unnamed_addr constant [2 x i8] zeroinitializer, align 1
+@quoting_style_vals = external constant [0 x i32], align 4
+define void @f() {
+  ret void
+}
+"""
+    objects = [{
+        "name": "quoting_style_vals",
+        "addr": obj_addr,
+        "size": 40,
+        "section": ".rodata",
+        "bind": "GLOBAL",
+    }]
+    ctx = make_ctx(gt, level="A", objects=objects,
+                   section_data={".rodata": (base, bytes(data))})
+    # 1-byte zeroinitializer is too short to match by content.
+    assert ctx._gt_const_at(obj_addr) == (".zero2", 0)
+    # Even a longer byte-content match must not outrank the exact named
+    # STT_OBJECT at offset 0.
+    res = ctx.resolve_address(obj_addr)
+    assert res["name"] == "quoting_style_vals", res
+    assert res["kind"] == "global" and res["offset"] == 0, res
+
+
+def test_b1_unknown_object_does_not_outrank_gt_const() -> None:
+    base = 0x24000
+    obj_addr = base + 0x40
+    data = b"\x7f" * 0x40 + b"hello\x00" + b"\x00" * 32
+    gt = """
+@.str = private unnamed_addr constant [6 x i8] c"hello\\00", align 1
+define void @f() {
+  ret void
+}
+"""
+    objects = [{
+        "name": "mystery_obj",
+        "addr": obj_addr,
+        "size": 40,
+        "section": ".rodata",
+        "bind": "GLOBAL",
+    }]
+    ctx = make_ctx(gt, level="A", objects=objects,
+                   section_data={".rodata": (base, data)})
+    # The exact STT_OBJECT name is not a GT/lifted global: it keeps the
+    # baseline 70 score, so the byte-matching GT constant (95) wins.
+    res = ctx.resolve_address(obj_addr)
+    assert res["name"] == ".str", res
+    assert res["kind"] == "gt_const" and res["offset"] == 0, res
+    ctx.register_for_resolved(res)
+    assert ".str" in ctx.needed_globals
+    assert "mystery_obj" not in ctx.needed_globals
+    assert "external global i64" not in ctx.needed_globals[".str"]
+    out = ctx.generic_line(
+        f"  store i64 {obj_addr}, ptr %slot, align 1", set())
+    assert "ptrtoint (ptr @.str to i64)" in out, out
+    assert "mystery_obj" not in out, out
+    assert "external global i64" not in out, out
+
+
+def test_b1_known_gt_or_lifted_global_object_wins_over_gt_const() -> None:
+    base = 0x25000
+    obj_addr = base + 0x40
+    data = b"\x7f" * 0x40 + b"hello\x00" + b"\x00" * 32
+    gt = """
+@.str = private unnamed_addr constant [6 x i8] c"hello\\00", align 1
+@named_obj = external global [40 x i8], align 8
+define void @f() {
+  ret void
+}
+"""
+    objects = [{
+        "name": "named_obj",
+        "addr": obj_addr,
+        "size": 40,
+        "section": ".rodata",
+        "bind": "GLOBAL",
+    }]
+    ctx = make_ctx(gt, level="A", objects=objects,
+                   section_data={".rodata": (base, data)})
+    res = ctx.resolve_address(obj_addr)
+    assert res["name"] == "named_obj", res
+    assert res["kind"] == "global" and res["offset"] == 0, res
+    ctx.register_for_resolved(res)
+    assert ctx.needed_globals["named_obj"] == \
+        "@named_obj = external global [40 x i8], align 8"
+    out = ctx.generic_line(
+        f"  store i64 {obj_addr}, ptr %slot, align 1", set())
+    assert "ptrtoint (ptr @named_obj to i64)" in out, out
+    assert "@.str" not in out, out
+
+    # A name known only from the lifted module is likewise authoritative.
+    ctx_l = make_ctx(
+        '@.str = private unnamed_addr constant [6 x i8] c"hello\\00", align 1\n'
+        "define void @f() {\n  ret void\n}\n",
+        level="A", objects=objects,
+        section_data={".rodata": (base, data)})
+    ctx_l.cd.lifted_globals["named_obj"] = (
+        "@named_obj = external global [40 x i8], align 8")
+    res_l = ctx_l.resolve_address(obj_addr)
+    assert res_l["name"] == "named_obj", res_l
+    ctx_l.register_for_resolved(res_l)
+    assert ctx_l.needed_globals["named_obj"] == (
+        "@named_obj = external global [40 x i8], align 8")
+    out_l = ctx_l.generic_line(
+        f"  store i64 {obj_addr}, ptr %slot, align 1", set())
+    assert "ptrtoint (ptr @named_obj to i64)" in out_l, out_l
+    assert "@.str" not in out_l, out_l
+
+
+def test_b2_phi_literals_use_shared_integer_filter() -> None:
+    line = "  %p = phi i64 [ 67840, %bb1 ]"
+    ro_base = 0x10000
+    data = bytearray(b"\x01" * 0x1000)
+    data[0x900:0x908] = b"\x8c\x91\xff\xff\x8c\x91\xff\xff"
+    ctx_syn = make_ctx(
+        "define void @f() {\n  ret void\n}\n", level="A",
+        section_data={".rodata": (ro_base, bytes(data))})
+    assert ctx_syn.resolve_address(67840)["kind"] == "synthetic_rodata"
+    # 67840 = 0x10900 lies in non-string .rodata bytes: rejected as a
+    # synthetic literal (no address rewrite, no synthetic global).
+    assert ctx_syn.generic_line(line, set()) == line
+    assert "ptrtoint" not in ctx_syn.generic_line(line, set())
+    assert "__rodata_" not in ctx_syn.generic_line(line, set())
+    assert ctx_syn.stats["plain_addr_symbolized"] == 0
+
+    # Named-object interior beyond the allowed field offset is rejected.
+    ctx_named = make_ctx(
+        "define void @f() {\n  ret void\n}\n", level="A",
+        objects=[{"name": "big_obj", "addr": 0x10000, "size": 0x1000,
+                  "section": ".rodata"}],
+        section_data={".rodata": (ro_base, bytes(data))})
+    assert ctx_named.resolve_address(67840)["offset"] == 0x900
+    assert ctx_named.generic_line(line, set()) == line
+
+    # A function-address coincidence is rejected as well.
+    ctx_func = make_ctx("define void @f() {\n  ret void\n}\n", level="A")
+    ctx_func.cd.func_name_by_addr[67840 - 208] = "rpl_fopen"
+    ctx_func.cd.elf["funcs_by_addr"][67840 - 208] = [{"size": 400}]
+    assert ctx_func.resolve_address(67840)["kind"] == "func"
+    assert ctx_func.generic_line(line, set()) == line
+
+    # Positive: valid string / named-object addresses are still
+    # symbolized in PHIs.
+    base = 0x20000
+    obj_addr = base + 0x100
+    data_pos = (
+        b"hello\x00" + b"\x01" * (0x100 - 6)
+        + b"hello\x00" + b"\x00" * 58)
+    gt = """
+@msg = private unnamed_addr constant [6 x i8] c"hello\\00", align 1
+@named_obj = external global [40 x i8], align 8
+define void @f() {
+  ret void
+}
+"""
+    ctx_pos = make_ctx(
+        gt, level="A",
+        objects=[{"name": "named_obj", "addr": obj_addr, "size": 40,
+                  "section": ".rodata"}],
+        section_data={".rodata": (base, data_pos)})
+    out_str = ctx_pos.generic_line(
+        f"  %s = phi i64 [ {base}, %entry ]", set())
+    assert "ptrtoint (ptr @msg to i64)" in out_str, out_str
+    assert "msg" in ctx_pos.needed_globals
+    out_obj = ctx_pos.generic_line(
+        f"  %n = phi i64 [ {obj_addr}, %entry ]", set())
+    assert "ptrtoint (ptr @named_obj to i64)" in out_obj, out_obj
+    assert "ptrtoint (ptr @msg to i64)" not in out_obj, out_obj
+    # Small named-object field offsets stay allowed; a plausible
+    # synthetic string start is still symbolized.
+    out_off = ctx_pos.generic_line(
+        f"  %o = phi i64 [ {obj_addr + 8}, %entry ]", set())
+    assert ("getelementptr inbounds (i8, ptr @named_obj, i64 8)"
+            in out_off), out_off
+    ctx_str = make_ctx(
+        "define void @f() {\n  ret void\n}\n", level="A",
+        section_data={".rodata": (0x30000, b"abc\x00" + b"\x00" * 16)})
+    out_syn = ctx_str.generic_line(
+        "  %q = phi i64 [ 196608, %entry ]", set())
+    assert "ptrtoint (ptr @__rodata_30000 to i64)" in out_syn, out_syn
+
+
+def test_b3_level_b_and_byval_unaligned_calls_symbolize_literals() -> None:
+    base = 0x40000
+    fn_addr = base + 0x100
+    gt = """
+%struct.S = type { i64 }
+@.str = private unnamed_addr constant [6 x i8] c"hello\\00", align 1
+declare void @callback(ptr)
+declare void @take_byval(ptr byval(%struct.S), ptr)
+define void @f(ptr %0) {
+  call void @take_byval(ptr byval(%struct.S) %0, ptr @callback)
+  ret void
+}
+"""
+
+    # Level B: no GT alignment, lifted i64 parameters keep the
+    # historical string / function-pointer immediate symbolization.
+    ctx = make_ctx(
+        gt, level="B",
+        section_data={".rodata": (base, b"hello\x00")})
+    ctx.cd.func_name_by_addr[fn_addr] = "callback"
+    li_sig = canonicalize.parse_sig_line(
+        "declare void @FUN_7000(i64 %RDI.arg, i64 %RSI.arg)")
+    ctx.cd.lifted_declares["FUN_7000"] = {
+        "line": "declare void @FUN_7000(i64 %RDI.arg, i64 %RSI.arg)",
+        "sig": li_sig,
+    }
+    lifted_sig = canonicalize.parse_sig_line("define void @f()")
+    gt_sig = canonicalize.parse_sig_line("define void @f(ptr %0)")
+    body = [
+        "entry:",
+        f"  call void @FUN_7000(i64 {base}, i64 {fn_addr})",
+        "  ret void",
+    ]
+    out_b = ctx.build(lifted_sig, body, gt_sig)
+    assert "ptrtoint (ptr @.str to i64)" in out_b, out_b
+    assert "ptrtoint (ptr @callback to i64)" in out_b, out_b
+    assert "__rodata_" not in out_b, out_b
+    assert ctx.stats["plain_addr_symbolized"] >= 2, ctx.stats
+    _llvm22_opt_verify(out_b)
+
+    # Level A but byval GT parameter makes sig_is_simple_for_callee
+    # reject alignment: the kept lifted i64 signature must keep the
+    # same symbolization instead of dropping it via des_type == "i64".
+    ctx_a = make_ctx(
+        gt, level="A",
+        section_data={".rodata": (base, b"hello\x00")})
+    ctx_a.cd.func_name_by_addr[fn_addr] = "callback"
+    ctx_a.cd.matched_by_lifted["FUN_7000"] = {"gt_name": "take_byval"}
+    ctx_a.cd.lifted_declares["FUN_7000"] = {
+        "line": "declare void @FUN_7000(i64 %RDI.arg, i64 %RSI.arg)",
+        "sig": li_sig,
+    }
+    out_a = ctx_a.build(lifted_sig, body, gt_sig)
+    assert any("take_byval" in x for x in ctx_a.stats["unadapted_callees"]), \
+        ctx_a.stats
+    assert not any(
+        "take_byval" in x for x in ctx_a.stats["aligned_internal_callees"]), \
+        ctx_a.stats
+    assert "ptrtoint (ptr @.str to i64)" in out_a, out_a
+    assert "ptrtoint (ptr @callback to i64)" in out_a, out_a
+    assert "__rodata_" not in out_a, out_a
+    _llvm22_opt_verify(out_a)
+
+    # Aligned authoritative GT integer params still suppress the
+    # rewrite (including unanimous GT vararg tail integer types).
+    base_int = 0x44000
+    gt_int = """
+@.str = private unnamed_addr constant [6 x i8] c"hello\\00", align 1
+declare void @take_int(i64)
+declare void @vfn(i32, ...)
+define void @f() {
+  call void @take_int(i64 278528)
+  ret void
+}
+"""
+    ctx_i = make_ctx(
+        gt_int, level="A",
+        section_data={".rodata": (base_int, b"hello\x00")})
+    ctx_i.cd.matched_by_lifted["FUN_7000"] = {"gt_name": "take_int"}
+    li_int = canonicalize.parse_sig_line(
+        "declare void @FUN_7000(i64 %RDI.arg)")
+    ctx_i.cd.lifted_declares["FUN_7000"] = {
+        "line": "declare void @FUN_7000(i64 %RDI.arg)",
+        "sig": li_int,
+    }
+    ctx_i.cd.lifted_declares["llvm.umin.i64"] = {
+        "line": "declare i64 @llvm.umin.i64(i64, i64)",
+        "sig": canonicalize.parse_sig_line(
+            "declare i64 @llvm.umin.i64(i64, i64)"),
+    }
+    body_int = [
+        "entry:",
+        f"  call void @FUN_7000(i64 {base_int})",
+        f"  %m = call i64 @llvm.umin.i64(i64 1, i64 {base_int})",
+        "  ret void",
+    ]
+    out_i = ctx_i.build(lifted_sig, body_int,
+                        canonicalize.parse_sig_line("define void @f()"))
+    assert f"call void @take_int(i64 {base_int})" in out_i, out_i
+    assert (f"call i64 @llvm.umin.i64(i64 1, i64 {base_int})"
+            in out_i), out_i
+    assert "ptrtoint" not in out_i, out_i
+    _llvm22_opt_verify(out_i)
+
+    plan_var = {
+        "decl_name": "vfn", "decl_line": None, "aligned": True,
+        "internal": True, "ret": "void", "param_types": ["i32"],
+        "vararg": True, "cc": None, "noreturn": False,
+        "gt_sig": canonicalize.parse_sig_line("declare void @vfn(i32, ...)"),
+        "lifted_sig": canonicalize.parse_sig_line(
+            "define void @FUN_var(i64, i64) {"),
+        "gt_tail_types": {0: "i64"},
+    }
+    ctx_v = make_ctx(
+        gt_int, level="A",
+        section_data={".rodata": (base_int, b"hello\x00")})
+    ctx_v.plans["FUN_var"] = plan_var
+    out_v = joined(ctx_v.transform_call_line(
+        f"  call void @FUN_var(i64 7, i64 {base_int})", set()))
+    assert f"i64 {base_int}" in out_v, out_v
+    assert "ptrtoint" not in out_v and "@.str" not in out_v, out_v
+    # An undecided vararg tail keeps its pointer symbolization.
+    plan_var2 = dict(plan_var)
+    plan_var2["gt_tail_types"] = {}
+    ctx_v2 = make_ctx(
+        gt_int, level="A",
+        section_data={".rodata": (base_int, b"hello\x00")})
+    ctx_v2.plans["FUN_var"] = plan_var2
+    out_v2 = joined(ctx_v2.transform_call_line(
+        f"  call void @FUN_var(i64 7, i64 {base_int})", set()))
+    assert "ptr @.str" in out_v2, out_v2
+
+
+def test_b4_one_byte_gt_constants_and_longer_precedence() -> None:
+    base = 0x30000
+    data = b"\x00x\x00\x00ab\x00" + b"\x01" * 32
+    gt = """
+@.empty = private unnamed_addr constant [1 x i8] zeroinitializer, align 1
+@.x = private unnamed_addr constant [1 x i8] c"x", align 1
+define void @f() {
+  ret void
+}
+"""
+    ctx = make_ctx(gt, level="A", section_data={".rodata": (base, data)})
+    res_empty = ctx.resolve_address(base)
+    assert res_empty["name"] == ".empty", res_empty
+    assert res_empty["kind"] == "gt_const", res_empty
+    out_empty = ctx.generic_line(
+        f"  store i64 {base}, ptr %slot, align 1", set())
+    assert "ptrtoint (ptr @.empty to i64)" in out_empty, out_empty
+    assert "__rodata_" not in out_empty, out_empty
+    assert ".empty" in ctx.needed_globals
+    res_x = ctx.resolve_address(base + 1)
+    assert res_x["name"] == ".x", res_x
+    assert res_x["kind"] == "gt_const", res_x
+    out_x = ctx.generic_line(
+        f"  store i64 {base + 1}, ptr %slot, align 1", set())
+    assert "ptrtoint (ptr @.x to i64)" in out_x, out_x
+    assert "__rodata_" not in out_x, out_x
+    assert ".x" in ctx.needed_globals
+
+    # Longer payloads take precedence over 1-byte constants regardless
+    # of GT declaration order.
+    gt_long = """
+@.empty = private unnamed_addr constant [1 x i8] zeroinitializer, align 1
+@.long = private unnamed_addr constant [3 x i8] c"\\00ab", align 1
+define void @f() {
+  ret void
+}
+"""
+    data_long = b"\x00ab\x00" + b"\x01" * 32
+    ctx_long = make_ctx(
+        gt_long, level="A",
+        section_data={".rodata": (base, data_long)})
+    assert ctx_long._gt_const_at(base) == (".long", 0)
+    res_long = ctx_long.resolve_address(base)
+    assert res_long["name"] == ".long", res_long
+    out_long = ctx_long.generic_line(
+        f"  store i64 {base}, ptr %slot, align 1", set())
+    assert "@.long" in out_long and "__rodata_" not in out_long, out_long
+
+
 if __name__ == "__main__":
     test_indirect_i64_args_to_ptr_return_unchanged()
     test_indirect_i64_to_i32_arg_and_i32_return_to_i64()
@@ -4444,4 +4926,13 @@ if __name__ == "__main__":
     test_type_size_and_default_int_align()
     test_plan_escaping_slice_outside_overlap_and_align()
     test_split_stack_slots_nusw_nuw_gep()
+    test_c1_integer_immediates_not_symbolized()
+    test_c1_real_ptr_arg_and_pointer_store_symbolized()
+    test_c1_stack_split_constant_ptrtoint_no_false_taint()
+    test_c3_named_object_outranks_short_gt_const()
+    test_b1_unknown_object_does_not_outrank_gt_const()
+    test_b1_known_gt_or_lifted_global_object_wins_over_gt_const()
+    test_b2_phi_literals_use_shared_integer_filter()
+    test_b3_level_b_and_byval_unaligned_calls_symbolize_literals()
+    test_b4_one_byte_gt_constants_and_longer_precedence()
     print("sem_equiv_canonicalize_test: all tests passed")
