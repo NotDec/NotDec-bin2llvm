@@ -3948,6 +3948,349 @@ bool testBitSliceFoldSkipsUnsoundCases() {
                   "module failed verifier after negative bit-slice tests");
 }
 
+// C6 正例：O0/df::replace_problematic_chars 同形的 32/64 位 part_insert
+// 高低位重组：同一条件的两个 select（i64 高分片 / i32 低分片），
+// `and -4294967296` + `zext i32 -> i64` + `or disjoint` + `inttoptr`
+// 必须提升为 `select i1 %c, ptr @calleeA, ptr @calleeB`。
+bool testPartInsertPtrSelectReassembled() {
+  llvm::LLVMContext context;
+  llvm::Module module("post-rewrite-part-insert-select-ptr", context);
+  module.setDataLayout("e-p:64:64:64");
+  auto *voidType = llvm::Type::getVoidTy(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  auto *i32Type = llvm::Type::getInt32Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *calleeType = llvm::FunctionType::get(voidType, {i64Type}, false);
+  llvm::Function *calleeA = llvm::Function::Create(
+      calleeType, llvm::GlobalValue::ExternalLinkage,
+      "part_insert_callee_a", module);
+  llvm::Function *calleeB = llvm::Function::Create(
+      calleeType, llvm::GlobalValue::ExternalLinkage,
+      "part_insert_callee_b", module);
+  for (llvm::Function *callee : {calleeA, calleeB}) {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", callee));
+    builder.CreateRetVoid();
+  }
+
+  llvm::Function *function = llvm::Function::Create(
+      calleeType, llvm::GlobalValue::ExternalLinkage,
+      "replace_problematic_chars", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<llvm::NoFolder> builder(entry);
+  llvm::Value *loaded = builder.CreateLoad(
+      i32Type,
+      llvm::ConstantExpr::getIntToPtr(
+          llvm::ConstantInt::get(i64Type, 132408), ptrType),
+      "unique");
+  llvm::Value *condition = builder.CreateICmpEQ(
+      loaded, llvm::ConstantInt::get(i32Type, 0), "cond");
+  llvm::Value *loSelect = builder.CreateSelect(
+      condition,
+      llvm::ConstantExpr::getPtrToInt(calleeA, i32Type),
+      llvm::ConstantExpr::getPtrToInt(calleeB, i32Type), "lo.sel");
+  llvm::Value *hiSelect = builder.CreateSelect(
+      condition,
+      llvm::ConstantExpr::getPtrToInt(calleeA, i64Type),
+      llvm::ConstantExpr::getPtrToInt(calleeB, i64Type), "hi.sel");
+  llvm::Value *hi = builder.CreateAnd(
+      hiSelect, llvm::ConstantInt::getSigned(i64Type, -4294967296LL), "hi");
+  llvm::Value *lo = builder.CreateZExt(loSelect, i64Type, "lo");
+  llvm::Value *full = builder.CreateOr(hi, lo, "full", true);
+  llvm::Value *target = builder.CreateIntToPtr(full, ptrType, "target");
+  builder.CreateCall(calleeType, target, {function->getArg(0)});
+  builder.CreateRetVoid();
+
+  auto summary = notdec::bin2llvm::runNativeRegisterPostRewritePeephole(module);
+
+  const llvm::SelectInst *calleeSelect = nullptr;
+  unsigned intToPtrCount = 0;
+  unsigned integerSelectCount = 0;
+  unsigned integerGlueCount = 0;
+  for (llvm::Instruction &inst : llvm::instructions(*function)) {
+    if (auto *select = llvm::dyn_cast<llvm::SelectInst>(&inst)) {
+      if (select->getType()->isPointerTy()) {
+        calleeSelect = select;
+      } else {
+        ++integerSelectCount;
+      }
+    }
+    if (auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(&inst)) {
+      if (binary->getOpcode() == llvm::Instruction::And ||
+          binary->getOpcode() == llvm::Instruction::Or) {
+        ++integerGlueCount;
+      }
+    }
+    if (llvm::isa<llvm::IntToPtrInst>(inst) ||
+        llvm::isa<llvm::ZExtInst>(inst) ||
+        llvm::isa<llvm::SExtInst>(inst) ||
+        llvm::isa<llvm::TruncInst>(inst)) {
+      ++integerGlueCount;
+    }
+    if (llvm::isa<llvm::IntToPtrInst>(inst)) {
+      ++intToPtrCount;
+    }
+  }
+  return expect(summary.PointerChainsRecovered == 1,
+                "part_insert pointer select was not counted as recovered") &&
+         expect(intToPtrCount == 0,
+                "part_insert select chain kept the inttoptr") &&
+         expect(integerSelectCount == 0,
+                "dead integer select survived part_insert recovery") &&
+         expect(integerGlueCount == 0,
+                "dead and/zext/or glue survived part_insert recovery") &&
+         expect(calleeSelect != nullptr,
+                "part_insert recovery did not create a ptr select") &&
+         expect(calleeSelect != nullptr &&
+                    calleeSelect->getCondition() == condition,
+                "ptr select condition changed") &&
+         expect(calleeSelect != nullptr &&
+                    calleeSelect->getTrueValue() == calleeA &&
+                    calleeSelect->getFalseValue() == calleeB,
+                "ptr select branches do not match the original pointer pair") &&
+         verifyOk(module,
+                  "module failed verifier after part_insert select recovery");
+}
+
+// C6 正例：单指针高低位拆拼
+// `or(and(ptrtoint(@A), -4294967296), zext(trunc(ptrtoint(@A))))` 必须折叠为
+// `@A`，且中间整数链被清理干净。
+bool testPartInsertSinglePointerReassembled() {
+  llvm::LLVMContext context;
+  llvm::Module module("post-rewrite-part-insert-single-ptr", context);
+  module.setDataLayout("e-p:64:64:64");
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  auto *i8Type = llvm::Type::getInt8Ty(context);
+  auto *i32Type = llvm::Type::getInt32Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *global = new llvm::GlobalVariable(
+      module, i8Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "part_insert_single_global");
+  auto *functionType = llvm::FunctionType::get(ptrType, {}, false);
+  llvm::Function *function = llvm::Function::Create(
+      functionType, llvm::GlobalValue::ExternalLinkage,
+      "part_insert_single", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<llvm::NoFolder> builder(entry);
+  llvm::Value *ptrBits = llvm::ConstantExpr::getPtrToInt(global, i64Type);
+  llvm::Value *lo32 = builder.CreateTrunc(ptrBits, i32Type, "lo32");
+  llvm::Value *hi = builder.CreateAnd(
+      ptrBits, llvm::ConstantInt::getSigned(i64Type, -4294967296LL), "hi");
+  llvm::Value *lo = builder.CreateZExt(lo32, i64Type, "lo");
+  llvm::Value *full = builder.CreateOr(hi, lo, "full", true);
+  llvm::Value *target = builder.CreateIntToPtr(full, ptrType, "target");
+  builder.CreateRet(target);
+
+  auto summary = notdec::bin2llvm::runNativeRegisterPostRewritePeephole(module);
+
+  unsigned instructionCount = 0;
+  for (llvm::Instruction &inst : llvm::instructions(*function)) {
+    (void)inst;
+    ++instructionCount;
+  }
+  llvm::Value *returned =
+      function->getEntryBlock().getTerminator()->getOperand(0);
+  return expect(summary.PointerChainsRecovered == 1,
+                "single pointer part_insert was not counted as recovered") &&
+         expect(returned == global,
+                "single pointer part_insert did not fold to @global") &&
+         expect(instructionCount == 1,
+                "dead single pointer part_insert chain survived") &&
+         verifyOk(module,
+                  "module failed verifier after single pointer part_insert");
+}
+
+// C6 负例：不同条件、交叉指针分支、非精确掩码、低位 sext、分支含普通整数
+// 常量都必须拒绝折叠。
+bool testPartInsertPtrReassemblySkipsUnsoundCases() {
+  llvm::LLVMContext context;
+  llvm::Module module("post-rewrite-part-insert-negative", context);
+  module.setDataLayout("e-p:64:64:64");
+  auto *voidType = llvm::Type::getVoidTy(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  auto *i1Type = llvm::Type::getInt1Ty(context);
+  auto *i32Type = llvm::Type::getInt32Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *calleeType = llvm::FunctionType::get(voidType, {i64Type}, false);
+  llvm::Function *calleeA = llvm::Function::Create(
+      calleeType, llvm::GlobalValue::ExternalLinkage,
+      "part_insert_neg_callee_a", module);
+  llvm::Function *calleeB = llvm::Function::Create(
+      calleeType, llvm::GlobalValue::ExternalLinkage,
+      "part_insert_neg_callee_b", module);
+  for (llvm::Function *callee : {calleeA, calleeB}) {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", callee));
+    builder.CreateRetVoid();
+  }
+  auto *functionType = llvm::FunctionType::get(
+      voidType, {i1Type, i1Type, i64Type}, false);
+  auto createFunction = [&](const char *name) {
+    llvm::Function *function = llvm::Function::Create(
+        functionType, llvm::GlobalValue::ExternalLinkage, name, module);
+    llvm::BasicBlock::Create(context, "entry", function);
+    return function;
+  };
+  auto emitAssembly = [&](llvm::IRBuilder<llvm::NoFolder> &builder,
+                          llvm::Value *hiSource, llvm::Value *loSource,
+                          llvm::ConstantInt *mask, unsigned extensionOpcode) {
+    llvm::Value *hi = builder.CreateAnd(hiSource, mask, "hi");
+    llvm::Value *wide =
+        extensionOpcode == llvm::Instruction::ZExt
+            ? builder.CreateZExt(loSource, i64Type, "lo.wide")
+            : builder.CreateSExt(loSource, i64Type, "lo.wide");
+    return builder.CreateOr(hi, wide, "full", true);
+  };
+  auto finishFunction = [&](llvm::IRBuilder<llvm::NoFolder> &builder,
+                            llvm::Function *function, llvm::Value *full) {
+    llvm::Value *target = builder.CreateIntToPtr(full, ptrType, "target");
+    builder.CreateCall(calleeType, target, {function->getArg(2)});
+    builder.CreateRetVoid();
+  };
+  llvm::ConstantInt *exactMask =
+      llvm::ConstantInt::getSigned(i64Type, -4294967296LL);
+
+  {
+    llvm::Function *function = createFunction("part_insert_diff_cond");
+    llvm::IRBuilder<llvm::NoFolder> builder(&function->getEntryBlock());
+    llvm::Value *hiSelect = builder.CreateSelect(
+        function->getArg(0),
+        llvm::ConstantExpr::getPtrToInt(calleeA, i64Type),
+        llvm::ConstantExpr::getPtrToInt(calleeB, i64Type), "hi.sel");
+    llvm::Value *loSelect = builder.CreateSelect(
+        function->getArg(1),
+        llvm::ConstantExpr::getPtrToInt(calleeA, i32Type),
+        llvm::ConstantExpr::getPtrToInt(calleeB, i32Type), "lo.sel");
+    finishFunction(builder, function,
+                   emitAssembly(builder, hiSelect, loSelect, exactMask,
+                                llvm::Instruction::ZExt));
+  }
+  {
+    llvm::Function *function = createFunction("part_insert_crossed_branches");
+    llvm::IRBuilder<llvm::NoFolder> builder(&function->getEntryBlock());
+    llvm::Value *hiSelect = builder.CreateSelect(
+        function->getArg(0),
+        llvm::ConstantExpr::getPtrToInt(calleeA, i64Type),
+        llvm::ConstantExpr::getPtrToInt(calleeB, i64Type), "hi.sel");
+    llvm::Value *loSelect = builder.CreateSelect(
+        function->getArg(0),
+        llvm::ConstantExpr::getPtrToInt(calleeB, i32Type),
+        llvm::ConstantExpr::getPtrToInt(calleeA, i32Type), "lo.sel");
+    finishFunction(builder, function,
+                   emitAssembly(builder, hiSelect, loSelect, exactMask,
+                                llvm::Instruction::ZExt));
+  }
+  {
+    llvm::Function *function = createFunction("part_insert_bad_mask");
+    llvm::IRBuilder<llvm::NoFolder> builder(&function->getEntryBlock());
+    llvm::Value *hiSelect = builder.CreateSelect(
+        function->getArg(0),
+        llvm::ConstantExpr::getPtrToInt(calleeA, i64Type),
+        llvm::ConstantExpr::getPtrToInt(calleeB, i64Type), "hi.sel");
+    llvm::Value *loSelect = builder.CreateSelect(
+        function->getArg(0),
+        llvm::ConstantExpr::getPtrToInt(calleeA, i32Type),
+        llvm::ConstantExpr::getPtrToInt(calleeB, i32Type), "lo.sel");
+    finishFunction(
+        builder, function,
+        emitAssembly(builder, hiSelect, loSelect,
+                     llvm::ConstantInt::getSigned(i64Type, -512LL),
+                     llvm::Instruction::ZExt));
+  }
+  {
+    llvm::Function *function = createFunction("part_insert_low_sext");
+    llvm::IRBuilder<llvm::NoFolder> builder(&function->getEntryBlock());
+    llvm::Value *hiSelect = builder.CreateSelect(
+        function->getArg(0),
+        llvm::ConstantExpr::getPtrToInt(calleeA, i64Type),
+        llvm::ConstantExpr::getPtrToInt(calleeB, i64Type), "hi.sel");
+    llvm::Value *loSelect = builder.CreateSelect(
+        function->getArg(0),
+        llvm::ConstantExpr::getPtrToInt(calleeA, i32Type),
+        llvm::ConstantExpr::getPtrToInt(calleeB, i32Type), "lo.sel");
+    finishFunction(builder, function,
+                   emitAssembly(builder, hiSelect, loSelect, exactMask,
+                                llvm::Instruction::SExt));
+  }
+  {
+    llvm::Function *function =
+        createFunction("part_insert_high_integer_branch");
+    llvm::IRBuilder<llvm::NoFolder> builder(&function->getEntryBlock());
+    llvm::Value *hiSelect = builder.CreateSelect(
+        function->getArg(0),
+        llvm::ConstantExpr::getPtrToInt(calleeA, i64Type),
+        llvm::ConstantInt::get(i64Type, 12345), "hi.sel");
+    llvm::Value *loSelect = builder.CreateSelect(
+        function->getArg(0),
+        llvm::ConstantExpr::getPtrToInt(calleeA, i32Type),
+        llvm::ConstantInt::get(i32Type, 12345), "lo.sel");
+    finishFunction(builder, function,
+                   emitAssembly(builder, hiSelect, loSelect, exactMask,
+                                llvm::Instruction::ZExt));
+  }
+  {
+    llvm::Function *function =
+        createFunction("part_insert_low_integer_branch");
+    llvm::IRBuilder<llvm::NoFolder> builder(&function->getEntryBlock());
+    llvm::Value *hiSelect = builder.CreateSelect(
+        function->getArg(0),
+        llvm::ConstantExpr::getPtrToInt(calleeA, i64Type),
+        llvm::ConstantExpr::getPtrToInt(calleeB, i64Type), "hi.sel");
+    llvm::Value *loSelect = builder.CreateSelect(
+        function->getArg(0),
+        llvm::ConstantExpr::getPtrToInt(calleeA, i32Type),
+        llvm::ConstantInt::get(i32Type, 4660), "lo.sel");
+    finishFunction(builder, function,
+                   emitAssembly(builder, hiSelect, loSelect, exactMask,
+                                llvm::Instruction::ZExt));
+  }
+
+  auto summary = notdec::bin2llvm::runNativeRegisterPostRewritePeephole(module);
+
+  unsigned negativeFunctionCount = 0;
+  bool allUnfolded = true;
+  for (llvm::Function &function : module) {
+    if (function.isDeclaration() ||
+        function.getName().starts_with("part_insert_neg_callee")) {
+      continue;
+    }
+    ++negativeFunctionCount;
+    unsigned intToPtrCount = 0;
+    unsigned ptrSelectCount = 0;
+    unsigned intSelectCount = 0;
+    unsigned orCount = 0;
+    for (llvm::Instruction &inst : llvm::instructions(function)) {
+      if (llvm::isa<llvm::IntToPtrInst>(inst)) {
+        ++intToPtrCount;
+      }
+      if (auto *select = llvm::dyn_cast<llvm::SelectInst>(&inst)) {
+        if (select->getType()->isPointerTy()) {
+          ++ptrSelectCount;
+        } else {
+          ++intSelectCount;
+        }
+      }
+      if (auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(&inst)) {
+        if (binary->getOpcode() == llvm::Instruction::Or) {
+          ++orCount;
+        }
+      }
+    }
+    allUnfolded &= intToPtrCount == 1 && ptrSelectCount == 0 &&
+                   intSelectCount == 2 && orCount == 1;
+  }
+  return expect(summary.PointerChainsRecovered == 0,
+                "unsound part_insert pointer reassembly was folded") &&
+         expect(negativeFunctionCount == 6,
+                "negative part_insert function count mismatch") &&
+         expect(allUnfolded,
+                "unsound part_insert integer assembly was modified") &&
+         verifyOk(module,
+                  "module failed verifier after negative part_insert tests");
+}
+
 int main() {
   bool ok = true;
   ok &= testDeadFlagStoreBeforeCallIsRemoved();
@@ -4018,5 +4361,8 @@ int main() {
   ok &= testBitSliceSelectsSharedDeadOperandDoesNotCrash();
   ok &= testUnannotatedSlicePhisCoalesceAndFold();
   ok &= testBitSliceFoldSkipsUnsoundCases();
+  ok &= testPartInsertPtrSelectReassembled();
+  ok &= testPartInsertSinglePointerReassembled();
+  ok &= testPartInsertPtrReassemblySkipsUnsoundCases();
   return ok ? 0 : 1;
 }

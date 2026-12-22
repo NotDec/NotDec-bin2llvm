@@ -1058,6 +1058,332 @@ bool isDefaultAddressSpacePointerType(llvm::Type *type) {
   return pointerType != nullptr && pointerType->getAddressSpace() == 0;
 }
 
+bool getValueOpcode(llvm::Value *value, unsigned &opcode) {
+  if (value == nullptr) {
+    return false;
+  }
+  if (auto *inst = llvm::dyn_cast<llvm::Instruction>(value)) {
+    opcode = inst->getOpcode();
+    return true;
+  }
+  if (auto *expr = llvm::dyn_cast<llvm::ConstantExpr>(value)) {
+    opcode = expr->getOpcode();
+    return true;
+  }
+  return false;
+}
+
+llvm::Value *getValueOperand(llvm::Value *value, unsigned index) {
+  if (auto *inst = llvm::dyn_cast_or_null<llvm::Instruction>(value)) {
+    if (index < inst->getNumOperands()) {
+      return inst->getOperand(index);
+    }
+    return nullptr;
+  }
+  if (auto *expr = llvm::dyn_cast_or_null<llvm::ConstantExpr>(value)) {
+    if (index < expr->getNumOperands()) {
+      return expr->getOperand(index);
+    }
+    return nullptr;
+  }
+  return nullptr;
+}
+
+// Returns the underlying default-address-space pointer when `value` is a
+// `ptrtoint` leaf (instruction or constant expression).  Non-pointer integer
+// sources and non-default address spaces are deliberately rejected.
+llvm::Value *getDirectPointerLeaf(llvm::Value *value) {
+  if (auto *ptrToInt = llvm::dyn_cast_or_null<llvm::PtrToIntInst>(value)) {
+    llvm::Value *pointer = ptrToInt->getPointerOperand();
+    if (pointer != nullptr &&
+        isDefaultAddressSpacePointerType(pointer->getType())) {
+      return pointer;
+    }
+    return nullptr;
+  }
+  if (auto *expr = llvm::dyn_cast_or_null<llvm::ConstantExpr>(value)) {
+    if (expr->getOpcode() != llvm::Instruction::PtrToInt) {
+      return nullptr;
+    }
+    auto *pointer =
+        llvm::dyn_cast_or_null<llvm::Constant>(expr->getOperand(0));
+    if (pointer != nullptr &&
+        isDefaultAddressSpacePointerType(pointer->getType())) {
+      return pointer;
+    }
+  }
+  return nullptr;
+}
+
+bool isDirectPointerIntLeaf(llvm::Value *value) {
+  return getDirectPointerLeaf(value) != nullptr;
+}
+
+void collectConstantPtrToIntLeaves(
+    llvm::Value *value, unsigned width,
+    llvm::SmallPtrSetImpl<llvm::Value *> &leaves,
+    llvm::SmallPtrSetImpl<llvm::Value *> &visited) {
+  auto *expr = llvm::dyn_cast_or_null<llvm::ConstantExpr>(value);
+  if (expr == nullptr || !visited.insert(expr).second) {
+    return;
+  }
+  if (expr->getOpcode() == llvm::Instruction::PtrToInt) {
+    auto *resultType = llvm::dyn_cast<llvm::IntegerType>(expr->getType());
+    if (resultType != nullptr && resultType->getBitWidth() == width &&
+        getDirectPointerLeaf(expr) != nullptr) {
+      leaves.insert(expr);
+    }
+    return;
+  }
+  for (llvm::Value *operand : expr->operands()) {
+    collectConstantPtrToIntLeaves(operand, width, leaves, visited);
+  }
+}
+
+// True only when `value` is a recoverable pointer chain whose leaf is an
+// actual default-address-space `ptrtoint` (not an ordinary integer constant or
+// a null-only select/phi).
+bool valueHasPointerProvenanceImpl(
+    llvm::Value *value,
+    const llvm::SmallPtrSetImpl<llvm::Value *> &recoverable,
+    llvm::SmallPtrSetImpl<llvm::Value *> &visiting) {
+  if (value == nullptr) {
+    return false;
+  }
+  if (isDirectPointerIntLeaf(value)) {
+    return recoverable.contains(value);
+  }
+  auto *inst = llvm::dyn_cast<llvm::Instruction>(value);
+  if (inst == nullptr || !recoverable.contains(inst)) {
+    return false;
+  }
+  if (!visiting.insert(value).second) {
+    return true;
+  }
+  bool result = false;
+  if (auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(inst)) {
+    if (binary->getOpcode() == llvm::Instruction::Add) {
+      llvm::Value *lhs = binary->getOperand(0);
+      llvm::Value *rhs = binary->getOperand(1);
+      bool lhsRecoverable = recoverable.contains(lhs);
+      bool rhsRecoverable = recoverable.contains(rhs);
+      if (lhsRecoverable != rhsRecoverable) {
+        result = valueHasPointerProvenanceImpl(
+            lhsRecoverable ? lhs : rhs, recoverable, visiting);
+      }
+    } else if (binary->getOpcode() == llvm::Instruction::Sub) {
+      if (recoverable.contains(binary->getOperand(0)) &&
+          !recoverable.contains(binary->getOperand(1))) {
+        result = valueHasPointerProvenanceImpl(binary->getOperand(0),
+                                               recoverable, visiting);
+      }
+    }
+  } else if (auto *select = llvm::dyn_cast<llvm::SelectInst>(inst)) {
+    result =
+        valueHasPointerProvenanceImpl(select->getTrueValue(), recoverable,
+                                      visiting) &&
+        valueHasPointerProvenanceImpl(select->getFalseValue(), recoverable,
+                                      visiting);
+  } else if (auto *phi = llvm::dyn_cast<llvm::PHINode>(inst)) {
+    result = phi->getNumIncomingValues() != 0;
+    for (llvm::Value *incoming : phi->incoming_values()) {
+      if (!valueHasPointerProvenanceImpl(incoming, recoverable, visiting)) {
+        result = false;
+        break;
+      }
+    }
+  }
+  visiting.erase(value);
+  return result;
+}
+
+bool valueHasPointerProvenance(
+    llvm::Value *value,
+    const llvm::SmallPtrSetImpl<llvm::Value *> &recoverable) {
+  llvm::SmallPtrSet<llvm::Value *, 16> visiting;
+  return valueHasPointerProvenanceImpl(value, recoverable, visiting);
+}
+
+// Matches a low 32-bit half against its high 32-bit partner.  Both halves must
+// come from the same i64 value (typically `trunc` of the high source) or from
+// `ptrtoint` leaves of exactly the same pointer.  `sext` and arbitrary integer
+// low halves are rejected.
+bool lowMatchesHighPointer(
+    llvm::Value *highValue, llvm::Value *lowValue,
+    const llvm::SmallPtrSetImpl<llvm::Value *> &recoverable) {
+  if (highValue == nullptr || lowValue == nullptr) {
+    return false;
+  }
+  auto *lowType = llvm::dyn_cast<llvm::IntegerType>(lowValue->getType());
+  if (lowType == nullptr || lowType->getBitWidth() != 32) {
+    return false;
+  }
+  if (!valueHasPointerProvenance(highValue, recoverable)) {
+    return false;
+  }
+  unsigned opcode = 0;
+  if (!getValueOpcode(lowValue, opcode)) {
+    return false;
+  }
+  if (opcode == llvm::Instruction::Trunc) {
+    llvm::Value *wide = getValueOperand(lowValue, 0);
+    auto *wideType = llvm::dyn_cast_or_null<llvm::IntegerType>(
+        wide != nullptr ? wide->getType() : nullptr);
+    if (wide == nullptr || wideType == nullptr ||
+        wideType->getBitWidth() != 64) {
+      return false;
+    }
+    if (wide == highValue) {
+      return true;
+    }
+    llvm::Value *highPointer = getDirectPointerLeaf(highValue);
+    llvm::Value *widePointer = getDirectPointerLeaf(wide);
+    return highPointer != nullptr && highPointer == widePointer;
+  }
+  if (opcode == llvm::Instruction::PtrToInt) {
+    llvm::Value *lowPointer = getDirectPointerLeaf(lowValue);
+    llvm::Value *highPointer = getDirectPointerLeaf(highValue);
+    return lowPointer != nullptr && highPointer != nullptr &&
+           lowPointer == highPointer;
+  }
+  return false;
+}
+
+bool matchHighMaskOperand(llvm::Value *value, llvm::Value *&source) {
+  source = nullptr;
+  auto *type = llvm::dyn_cast_or_null<llvm::IntegerType>(
+      value != nullptr ? value->getType() : nullptr);
+  if (type == nullptr || type->getBitWidth() != 64) {
+    return false;
+  }
+  unsigned opcode = 0;
+  if (!getValueOpcode(value, opcode) ||
+      opcode != llvm::Instruction::And) {
+    return false;
+  }
+  llvm::Value *op0 = getValueOperand(value, 0);
+  llvm::Value *op1 = getValueOperand(value, 1);
+  auto *mask = llvm::dyn_cast_or_null<llvm::ConstantInt>(op1);
+  llvm::Value *other = op0;
+  if (mask == nullptr) {
+    mask = llvm::dyn_cast_or_null<llvm::ConstantInt>(op0);
+    other = op1;
+  }
+  if (mask == nullptr ||
+      mask->getValue() != llvm::APInt::getHighBitsSet(64, 32)) {
+    return false;
+  }
+  auto *otherType = llvm::dyn_cast_or_null<llvm::IntegerType>(
+      other != nullptr ? other->getType() : nullptr);
+  if (other == nullptr || otherType == nullptr ||
+      otherType->getBitWidth() != 64) {
+    return false;
+  }
+  source = other;
+  return true;
+}
+
+bool matchLowZExtOperand(llvm::Value *value, llvm::Value *&source) {
+  source = nullptr;
+  auto *destType = llvm::dyn_cast_or_null<llvm::IntegerType>(
+      value != nullptr ? value->getType() : nullptr);
+  if (destType == nullptr || destType->getBitWidth() != 64) {
+    return false;
+  }
+  unsigned opcode = 0;
+  if (!getValueOpcode(value, opcode) ||
+      opcode != llvm::Instruction::ZExt) {
+    return false;
+  }
+  llvm::Value *operand = getValueOperand(value, 0);
+  auto *sourceType = llvm::dyn_cast_or_null<llvm::IntegerType>(
+      operand != nullptr ? operand->getType() : nullptr);
+  if (operand == nullptr || sourceType == nullptr ||
+      sourceType->getBitWidth() != 32) {
+    return false;
+  }
+  source = operand;
+  return true;
+}
+
+// Recognizes `or (and %hiSource, 0xFFFFFFFF00000000), (zext i32 %lowSource)`
+// and proves that both halves describe the same pointer provenance:
+//   * single source X: `%hiSource == %lowSource` (or low is
+//     `trunc(ptrtoint @A)` matching a `ptrtoint @A` high leaf), or
+//   * two selects with the same condition and paired pointer branches.
+// Returns the recoverable i64 source that materializes to the pointer (the
+// select or the single 64-bit source), or nullptr when any guard fails.
+llvm::Value *matchPartInsertPtrReassembly(
+    llvm::Value *value,
+    const llvm::SmallPtrSetImpl<llvm::Value *> &recoverable) {
+  if (value == nullptr) {
+    return nullptr;
+  }
+  auto *valueType = llvm::dyn_cast<llvm::IntegerType>(value->getType());
+  if (valueType == nullptr || valueType->getBitWidth() != 64) {
+    return nullptr;
+  }
+  unsigned opcode = 0;
+  if (!getValueOpcode(value, opcode) ||
+      opcode != llvm::Instruction::Or) {
+    return nullptr;
+  }
+  llvm::Value *op0 = getValueOperand(value, 0);
+  llvm::Value *op1 = getValueOperand(value, 1);
+  llvm::Value *highSource = nullptr;
+  llvm::Value *lowSource = nullptr;
+  llvm::Value *hi0 = nullptr;
+  llvm::Value *lo1 = nullptr;
+  llvm::Value *hi1 = nullptr;
+  llvm::Value *lo0 = nullptr;
+  if (matchHighMaskOperand(op0, hi0) && matchLowZExtOperand(op1, lo1)) {
+    highSource = hi0;
+    lowSource = lo1;
+  } else if (matchHighMaskOperand(op1, hi1) &&
+             matchLowZExtOperand(op0, lo0)) {
+    highSource = hi1;
+    lowSource = lo0;
+  } else {
+    return nullptr;
+  }
+  if (highSource == nullptr || lowSource == nullptr) {
+    return nullptr;
+  }
+
+  if (auto *highSelect = llvm::dyn_cast<llvm::SelectInst>(highSource)) {
+    if (auto *lowSelect = llvm::dyn_cast<llvm::SelectInst>(lowSource)) {
+      if (highSelect->getCondition() != lowSelect->getCondition()) {
+        return nullptr;
+      }
+      if (!recoverable.contains(highSelect)) {
+        return nullptr;
+      }
+      if (!valueHasPointerProvenance(highSelect->getTrueValue(),
+                                     recoverable) ||
+          !valueHasPointerProvenance(highSelect->getFalseValue(),
+                                     recoverable)) {
+        return nullptr;
+      }
+      if (!lowMatchesHighPointer(highSelect->getTrueValue(),
+                                 lowSelect->getTrueValue(), recoverable) ||
+          !lowMatchesHighPointer(highSelect->getFalseValue(),
+                                 lowSelect->getFalseValue(), recoverable)) {
+        return nullptr;
+      }
+      return highSelect;
+    }
+  }
+
+  if (!recoverable.contains(highSource) ||
+      !valueHasPointerProvenance(highSource, recoverable)) {
+    return nullptr;
+  }
+  if (!lowMatchesHighPointer(highSource, lowSource, recoverable)) {
+    return nullptr;
+  }
+  return highSource;
+}
+
 bool isIntegerZeroConstant(llvm::Value *value) {
   auto *constant = llvm::dyn_cast<llvm::ConstantInt>(value);
   return constant != nullptr && constant->isZero();
@@ -1082,6 +1408,9 @@ bool isRecoverablePtrChainValue(
     if (binary->getOpcode() == llvm::Instruction::Sub) {
       return recoverable.contains(binary->getOperand(0)) &&
              !recoverable.contains(binary->getOperand(1));
+    }
+    if (binary->getOpcode() == llvm::Instruction::Or) {
+      return matchPartInsertPtrReassembly(binary, recoverable) != nullptr;
     }
     return false;
   }
@@ -1131,6 +1460,11 @@ void collectPtrChainDependencies(
       if (recoverable.contains(binary->getOperand(0))) {
         dependencies.push_back(binary->getOperand(0));
       }
+    } else if (binary->getOpcode() == llvm::Instruction::Or) {
+      llvm::Value *source = matchPartInsertPtrReassembly(binary, recoverable);
+      if (source != nullptr && recoverable.contains(source)) {
+        dependencies.push_back(source);
+      }
     }
     return;
   }
@@ -1175,6 +1509,13 @@ public:
       Cache[value] = nullPointer;
       return nullPointer;
     }
+    if (auto *expr = llvm::dyn_cast<llvm::ConstantExpr>(value)) {
+      if (llvm::Value *pointer = getDirectPointerLeaf(expr)) {
+        Cache[value] = pointer;
+        return pointer;
+      }
+      return nullptr;
+    }
     auto *inst = llvm::dyn_cast<llvm::Instruction>(value);
     if (inst == nullptr) {
       return nullptr;
@@ -1185,6 +1526,19 @@ public:
       return source;
     }
     if (auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(inst)) {
+      if (binary->getOpcode() == llvm::Instruction::Or) {
+        llvm::Value *source =
+            matchPartInsertPtrReassembly(binary, Recoverable);
+        if (source == nullptr) {
+          return nullptr;
+        }
+        llvm::Value *result = materialize(source);
+        if (result == nullptr) {
+          return nullptr;
+        }
+        Cache[value] = result;
+        return result;
+      }
       if (binary->getOpcode() == llvm::Instruction::Add) {
         llvm::Value *lhs = binary->getOperand(0);
         llvm::Value *rhs = binary->getOperand(1);
@@ -1307,7 +1661,8 @@ void recoverPtrToIntChains(llvm::Function &function,
     }
     if (llvm::isa<llvm::BinaryOperator>(&inst)) {
       if (inst.getOpcode() == llvm::Instruction::Add ||
-          inst.getOpcode() == llvm::Instruction::Sub) {
+          inst.getOpcode() == llvm::Instruction::Sub ||
+          inst.getOpcode() == llvm::Instruction::Or) {
         recoverable.insert(&inst);
       }
       continue;
@@ -1317,6 +1672,13 @@ void recoverPtrToIntChains(llvm::Function &function,
       recoverable.insert(&inst);
     }
   }
+  llvm::SmallPtrSet<llvm::Value *, 16> scannedConstants;
+  for (llvm::Instruction &inst : llvm::instructions(function)) {
+    for (llvm::Value *operand : inst.operands()) {
+      collectConstantPtrToIntLeaves(operand, ptrBits, recoverable,
+                                    scannedConstants);
+    }
+  }
 
   while (true) {
     bool changed = true;
@@ -1324,8 +1686,8 @@ void recoverPtrToIntChains(llvm::Function &function,
       changed = false;
       llvm::SmallVector<llvm::Instruction *, 16> invalid;
       for (llvm::Value *value : recoverable) {
-        auto *inst = llvm::cast<llvm::Instruction>(value);
-        if (!isRecoverablePtrChainValue(inst, recoverable)) {
+        auto *inst = llvm::dyn_cast<llvm::Instruction>(value);
+        if (inst != nullptr && !isRecoverablePtrChainValue(inst, recoverable)) {
           invalid.push_back(inst);
         }
       }
@@ -1338,8 +1700,7 @@ void recoverPtrToIntChains(llvm::Function &function,
     llvm::SmallVector<llvm::Value *, 32> worklist;
     llvm::SmallPtrSet<llvm::Value *, 32> reachable;
     for (llvm::Value *value : recoverable) {
-      if (llvm::isa<llvm::PtrToIntInst>(
-              llvm::cast<llvm::Instruction>(value)) &&
+      if (isDirectPointerIntLeaf(value) &&
           reachable.insert(value).second) {
         worklist.push_back(value);
       }
@@ -1347,8 +1708,8 @@ void recoverPtrToIntChains(llvm::Function &function,
     llvm::DenseMap<llvm::Value *, llvm::SmallVector<llvm::Value *, 4>>
         forwardEdges;
     for (llvm::Value *value : recoverable) {
-      auto *inst = llvm::cast<llvm::Instruction>(value);
-      if (llvm::isa<llvm::PtrToIntInst>(inst)) {
+      auto *inst = llvm::dyn_cast<llvm::Instruction>(value);
+      if (inst == nullptr || llvm::isa<llvm::PtrToIntInst>(inst)) {
         continue;
       }
       llvm::SmallVector<llvm::Value *, 4> dependencies;
@@ -2296,37 +2657,6 @@ void foldSignedComparisonFlags(
 //----------------------------------------------------------------------------
 // Split constant ptrtoint OR reassembly.
 //----------------------------------------------------------------------------
-
-bool getValueOpcode(llvm::Value *value, unsigned &opcode) {
-  if (value == nullptr) {
-    return false;
-  }
-  if (auto *inst = llvm::dyn_cast<llvm::Instruction>(value)) {
-    opcode = inst->getOpcode();
-    return true;
-  }
-  if (auto *expr = llvm::dyn_cast<llvm::ConstantExpr>(value)) {
-    opcode = expr->getOpcode();
-    return true;
-  }
-  return false;
-}
-
-llvm::Value *getValueOperand(llvm::Value *value, unsigned index) {
-  if (auto *inst = llvm::dyn_cast_or_null<llvm::Instruction>(value)) {
-    if (index < inst->getNumOperands()) {
-      return inst->getOperand(index);
-    }
-    return nullptr;
-  }
-  if (auto *expr = llvm::dyn_cast_or_null<llvm::ConstantExpr>(value)) {
-    if (index < expr->getNumOperands()) {
-      return expr->getOperand(index);
-    }
-    return nullptr;
-  }
-  return nullptr;
-}
 
 using MaskedConstantPtr = std::pair<llvm::Constant *, llvm::APInt>;
 
