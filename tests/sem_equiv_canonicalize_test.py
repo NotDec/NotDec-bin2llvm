@@ -5280,6 +5280,520 @@ define void @f() {
     assert "@.long" in out_long and "__rodata_" not in out_long, out_long
 
 
+# --- C2: conservative GT internal noreturn body inference -----------------
+
+_C2_NORETURN_POS_MODULE = r"""
+declare i32 @fprintf(ptr, ptr, ...)
+declare i32 @raise(i32)
+declare void @abort() #0
+declare void @exit(i32) noreturn
+declare void @error(i32, i32, ptr, ...)
+attributes #0 = { noreturn }
+
+; Placed first so wrapper_die is only proven after gmp_die in a later
+; fixed-point round (the call makes the following loop unreachable).
+define internal void @wrapper_die(ptr %msg) {
+entry:
+  call void @gmp_die(ptr %msg)
+  br label %after
+after:
+  br label %after
+}
+
+define internal void @gmp_die(ptr %msg) {
+  %r = call i32 (ptr, ptr, ...) @fprintf(ptr null, ptr %msg)
+  call void @abort()
+  unreachable
+}
+
+define internal void @sort_die(ptr %msg, ptr %file) {
+  call void (i32, i32, ptr, ...) @error(i32 2, i32 0, ptr %msg, ptr %file)
+  unreachable
+}
+
+define internal void @write_error() {
+  call void @error(i32 1, i32 0, ptr null)
+  unreachable
+}
+
+define internal void @die_pipe() {
+  %r = call i32 @raise(i32 13)
+  call void @exit(i32 1)
+  unreachable
+}
+"""
+
+_C2_NORETURN_NEG_MODULE = r"""
+declare void @abort() noreturn
+declare void @external_die()
+
+define void @has_ret_branch(i1 %c) {
+entry:
+  br i1 %c, label %die, label %ok
+die:
+  call void @abort()
+  unreachable
+ok:
+  ret void
+}
+
+define void @ret_in_dead_block() {
+entry:
+  call void @abort()
+  br label %dead
+dead:
+  ret void
+}
+
+define void @pure_spin() {
+entry:
+  br label %loop
+loop:
+  br label %loop
+}
+
+define void @conditional_spin(i1 %c) {
+entry:
+  br i1 %c, label %die, label %loop
+die:
+  call void @abort()
+  unreachable
+loop:
+  br label %loop
+}
+
+define void @calls_declare_only() {
+entry:
+  call void @external_die()
+  br label %loop
+loop:
+  br label %loop
+}
+"""
+
+_C2_ERROR_RETURN_NEG_MODULE = r"""
+declare void @error(i32, i32, ptr, ...)
+declare void @error_at_line(i32, i32, ptr, i32, ptr, ...)
+
+define i32 @warns_and_returns(i32 %status) {
+entry:
+  %is_zero = icmp eq i32 %status, 0
+  br i1 %is_zero, label %warn, label %die
+warn:
+  call void (i32, i32, ptr, ...) @error(i32 0, i32 0, ptr null)
+  call void (i32, i32, ptr, i32, ptr, ...) @error_at_line(i32 0, i32 0, ptr null, i32 0, ptr null)
+  ret i32 0
+die:
+  call void (i32, i32, ptr, ...) @error(i32 1, i32 0, ptr null)
+  unreachable
+}
+
+define void @die_line() {
+entry:
+  call void (i32, i32, ptr, i32, ptr, ...) @error_at_line(i32 1, i32 0, ptr null, i32 0, ptr null)
+  unreachable
+}
+"""
+
+_C2_ERROR_COMMENT_NEG_MODULE = r"""
+declare void @error(i32, i32, ptr, ...)
+
+define void @commented_call() {
+entry:
+  ; call void @error(i32 1, i32 0, ptr null)
+  unreachable
+}
+
+define void @still_returns() {
+entry:
+  call void (i32, i32, ptr, ...) @error(i32 0, i32 0, ptr null)
+  ret void
+}
+"""
+
+_C2_HEADER_ATTR_POS_MODULE = r"""
+attributes #0 = { noreturn }
+
+define void @literal_header_die() noreturn {
+entry:
+  br label %spin
+spin:
+  br label %spin
+}
+
+define void @group_header_die() #0 {
+entry:
+  br label %spin
+spin:
+  br label %spin
+}
+"""
+
+_C2_ATTR_SPOOF_NEG_MODULE = r"""
+declare void @abort() noreturn
+@fake_group = private constant [29 x i8] c"attributes #0 = { noreturn }\00"
+
+; attributes #1 = { noreturn }
+attributes #0 = { nounwind }
+attributes #1 = { nounwind }
+
+define void @fake_group_loop() #0 {
+entry:
+  br label %spin
+spin:
+  br label %spin
+}
+
+define void @fake_comment_group_loop() #1 {
+entry:
+  br label %spin
+spin:
+  br label %spin
+}
+
+define void @helper() { ; noreturn
+entry:
+  ret void
+}
+
+define void @"quoted) noreturn"() {
+entry:
+  br label %spin
+spin:
+  br label %spin
+}
+
+define void @caller_callsite_noreturn() {
+entry:
+  call void @helper() noreturn
+  br label %spin
+spin:
+  br label %spin
+}
+
+define void @caller_plain_call_then_unreachable() {
+entry:
+  call void @helper()
+  unreachable
+}
+
+define void @liar_define_noreturn() noreturn {
+entry:
+  ret void
+}
+"""
+
+_C2_B4_GUARD_NEG_MODULE = r"""
+declare void @abort() noreturn
+declare void @takes(ptr)
+attributes #0 = { naked }
+
+define void @asm_ret() {
+entry:
+  call void asm sideeffect "ret", ""()
+  unreachable
+}
+
+define void @asm_abort_string_loop() {
+entry:
+  call void asm sideeffect "call @abort()\0A", ""()
+  br label %loop
+loop:
+  br label %loop
+}
+
+define void @asm_abort_string_unreachable() {
+entry:
+  call void asm sideeffect "call @abort()\0A", ""()
+  unreachable
+}
+
+define void @arg_ref_only() {
+entry:
+  call void @takes(ptr @abort)
+  br label %loop
+loop:
+  br label %loop
+}
+
+define void @naked_literal_ret() naked {
+entry:
+  unreachable
+}
+
+define void @naked_group_ret() #0 {
+entry:
+  unreachable
+}
+"""
+
+
+def test_gt_noreturn_body_inference_positive_c2() -> None:
+    inferred = canonicalize._infer_noreturn_defines(_C2_NORETURN_POS_MODULE)
+    expected = {"gmp_die", "sort_die", "write_error", "die_pipe",
+                "wrapper_die"}
+    assert inferred == expected, inferred
+    # The module-level detector used by CanonContext exposes the same set.
+    detected = canonicalize.CanonContext._detect_gt_noreturn(
+        _C2_NORETURN_POS_MODULE)
+    assert detected == expected | {"abort", "exit"}, detected
+    assert "error" not in detected, detected
+    assert "error_at_line" not in detected, detected
+    # Cached detection must return a fresh mutable set each call.
+    detected.add("bogus")
+    again = canonicalize.CanonContext._detect_gt_noreturn(
+        _C2_NORETURN_POS_MODULE)
+    assert "bogus" not in again, again
+
+
+def test_gt_noreturn_body_inference_negative_c2() -> None:
+    inferred = canonicalize._infer_noreturn_defines(_C2_NORETURN_NEG_MODULE)
+    assert inferred == set(), inferred
+    # A declare-only external with no noreturn attribute is never inferred.
+    only_decl = "declare void @external_die()\n"
+    assert canonicalize._infer_noreturn_defines(only_decl) == set()
+    assert canonicalize.CanonContext._detect_gt_noreturn(only_decl) == set()
+
+
+def test_gt_noreturn_error_conditional_return_negative_c2() -> None:
+    inferred = canonicalize._infer_noreturn_defines(
+        _C2_ERROR_RETURN_NEG_MODULE)
+    assert inferred == {"die_line"}, inferred
+    detected = canonicalize.CanonContext._detect_gt_noreturn(
+        _C2_ERROR_RETURN_NEG_MODULE)
+    assert "error" not in detected, detected
+    assert "error_at_line" not in detected, detected
+    assert "warns_and_returns" not in detected, detected
+    # A commented-out call followed by unreachable must not leak a callee.
+    commented = canonicalize.CanonContext._detect_gt_noreturn(
+        _C2_ERROR_COMMENT_NEG_MODULE)
+    assert "error" not in commented, commented
+    assert "still_returns" not in commented, commented
+    assert canonicalize._infer_noreturn_defines(
+        _C2_ERROR_COMMENT_NEG_MODULE) == {"commented_call"}
+
+
+def test_gt_noreturn_header_attr_strict_positive_c2() -> None:
+    expected = {"literal_header_die", "group_header_die"}
+    assert canonicalize._explicit_noreturn_names(
+        _C2_HEADER_ATTR_POS_MODULE) == expected
+    assert canonicalize._infer_noreturn_defines(
+        _C2_HEADER_ATTR_POS_MODULE) == expected
+    assert canonicalize.CanonContext._detect_gt_noreturn(
+        _C2_HEADER_ATTR_POS_MODULE) == expected
+
+
+def test_gt_noreturn_attr_spoof_and_callsite_negative_c2() -> None:
+    mod = _C2_ATTR_SPOOF_NEG_MODULE
+    assert canonicalize._explicit_noreturn_names(mod) == {
+        "abort", "liar_define_noreturn"}
+    assert canonicalize._explicit_noreturn_names(
+        mod, kinds=("define",)) == {"liar_define_noreturn"}
+    spoofed = {
+        "fake_group_loop",
+        "fake_comment_group_loop",
+        "helper",
+        "quoted) noreturn",
+        "caller_callsite_noreturn",
+        "liar_define_noreturn",
+    }
+    inferred = canonicalize._infer_noreturn_defines(mod)
+    assert inferred == {"caller_plain_call_then_unreachable"}, inferred
+    assert not (inferred & spoofed), inferred
+    detected = canonicalize.CanonContext._detect_gt_noreturn(mod)
+    assert not (detected & spoofed), detected
+    assert "abort" in detected, detected
+
+
+def test_noreturn_inline_asm_naked_guards_c2() -> None:
+    mod = _C2_B4_GUARD_NEG_MODULE
+    inferred = canonicalize._infer_noreturn_defines(mod)
+    assert inferred == set(), inferred
+    detected = canonicalize.CanonContext._detect_gt_noreturn(mod)
+    assert detected == {"abort"}, detected
+    assert canonicalize._call_callee_name(
+        'call void asm sideeffect "call @abort()\\0A", ""()') is None
+    assert canonicalize._call_callee_name(
+        "call void %fp(ptr @abort)") is None
+    assert canonicalize._call_callee_name(
+        "  %r = call i32 (ptr, ...) @printf(ptr null)") == "printf"
+
+
+def test_gt_noreturn_worklist_chain_c2() -> None:
+    n = 300
+    parts = ["declare void @abort() noreturn\n"]
+    for i in range(n):
+        if i == n - 1:
+            body = "  call void @abort()\n  unreachable\n"
+        else:
+            body = (
+                f"  call void @f{i + 1}()\n"
+                "  br label %after\n"
+                "after:\n"
+                "  br label %after\n"
+            )
+        parts.append(f"define void @f{i}() {{\nentry:\n{body}}}\n")
+    inferred = canonicalize._infer_noreturn_defines("".join(parts))
+    assert inferred == {f"f{i}" for i in range(n)}, len(inferred)
+
+
+def test_gt_noreturn_inference_from_bc_c2() -> None:
+    llvm_as = os.path.join(canonicalize.LLVM_BIN_DIR, "llvm-as")
+    if not os.path.exists(llvm_as):
+        return
+    with tempfile.TemporaryDirectory() as td:
+        paths = {}
+        for name, text in (
+                ("pos", _C2_NORETURN_POS_MODULE),
+                ("neg", _C2_NORETURN_NEG_MODULE),
+                ("spoof", _C2_ATTR_SPOOF_NEG_MODULE),
+                ("b4", _C2_B4_GUARD_NEG_MODULE),
+                ("header", _C2_HEADER_ATTR_POS_MODULE)):
+            ll = os.path.join(td, name + ".ll")
+            bc = os.path.join(td, name + ".bc")
+            with open(ll, "w") as fh:
+                fh.write(text)
+            r = subprocess.run([llvm_as, ll, "-o", bc],
+                               capture_output=True, text=True)
+            assert r.returncode == 0, r.stderr
+            paths[name] = bc
+        assert canonicalize._bc_noreturn_defines(paths["pos"]) == {
+            "gmp_die", "sort_die", "write_error", "die_pipe",
+            "wrapper_die"}
+        assert canonicalize._bc_noreturn_defines(paths["neg"]) == set()
+        assert canonicalize._bc_noreturn_defines(paths["spoof"]) == {
+            "caller_plain_call_then_unreachable"}
+        assert canonicalize._bc_noreturn_defines(paths["b4"]) == set()
+        assert canonicalize._bc_noreturn_defines(paths["header"]) == {
+            "literal_header_die", "group_header_die"}
+
+
+def test_sync_noreturn_declares_bilateral_c2() -> None:
+    gt = """
+declare void @sort_die(ptr, ptr)
+declare void @other()
+define void @f() {
+  call void @sort_die(ptr null, ptr null)
+  call void @other()
+  ret void
+}
+"""
+    li = """
+declare void @sort_die(ptr, ptr)
+declare void @other()
+define void @f() {
+  call void @sort_die(ptr null, ptr null)
+  call void @other()
+  ret void
+}
+"""
+    gt2, li2, stats = canonicalize.sync_noreturn_declares(
+        gt, li, ["sort_die", "other", "f"], "f")
+    assert stats.get("noreturn_synced") == 2, stats
+    assert stats.get("names") == ["other", "sort_die"], stats
+    for out in (gt2, li2):
+        assert "declare void @sort_die(ptr, ptr) noreturn" in out
+        assert "declare void @other() noreturn" in out
+        assert "define void @f()" in out
+    # Names declared on only one side are left untouched on both sides.
+    gt_one = "declare void @only_gt()\ndefine void @f() {\n  ret void\n}\n"
+    li_one = "declare void @only_li()\ndefine void @f() {\n  ret void\n}\n"
+    g3, l3, st3 = canonicalize.sync_noreturn_declares(
+        gt_one, li_one, ["only_gt", "only_li"], "f")
+    assert st3.get("noreturn_synced") == 0, st3
+    assert g3 == gt_one and l3 == li_one
+
+
+def test_sync_noreturn_declares_mixed_single_side_c2() -> None:
+    gt = """declare void @A(ptr)
+declare void @B(ptr)
+define void @f() {
+  call void @A(ptr null)
+  call void @B(ptr null)
+  ret void
+}
+"""
+    li = """declare void @A(ptr)
+declare void @C(ptr)
+define void @f() {
+  call void @A(ptr null)
+  call void @C(ptr null)
+  ret void
+}
+"""
+    g2, l2, stats = canonicalize.sync_noreturn_declares(
+        gt, li, ["A", "B", "C"], "f")
+    assert stats == {"noreturn_synced": 1, "names": ["A"]}, stats
+    assert "declare void @A(ptr) noreturn" in g2.splitlines()
+    assert "declare void @A(ptr) noreturn" in l2.splitlines()
+    assert "declare void @B(ptr)" in g2.splitlines()
+    assert "declare void @B(ptr) noreturn" not in g2
+    assert "declare void @B" not in l2
+    assert "declare void @C(ptr)" in l2.splitlines()
+    assert "declare void @C(ptr) noreturn" not in l2
+    assert "declare void @C" not in g2
+
+
+def test_sync_noreturn_declares_one_side_existing_c2() -> None:
+    gt = ("declare void @sort_die(ptr, ptr) noreturn\n"
+          "define void @f() {\n"
+          "  ret void\n"
+          "}\n")
+    li = ("declare void @sort_die(ptr, ptr)\n"
+          "define void @f() {\n"
+          "  ret void\n"
+          "}\n")
+    g2, l2, stats = canonicalize.sync_noreturn_declares(
+        gt, li, ["sort_die"], "f")
+    assert stats == {"noreturn_synced": 1, "names": ["sort_die"]}, stats
+    assert g2 == gt
+    assert "declare void @sort_die(ptr, ptr) noreturn" in l2.splitlines()
+    # Symmetric direction: missing on GT, already present on LI.
+    g3, l3, stats3 = canonicalize.sync_noreturn_declares(
+        li, gt, ["sort_die"], "f")
+    assert stats3 == {"noreturn_synced": 1, "names": ["sort_die"]}, stats3
+    assert "declare void @sort_die(ptr, ptr) noreturn" in g3.splitlines()
+    assert l3 == gt
+    # Already present on both sides: no change and no sync count.
+    g4, l4, stats4 = canonicalize.sync_noreturn_declares(
+        gt, gt, ["sort_die"], "f")
+    assert stats4 == {"noreturn_synced": 0, "names": []}, stats4
+    assert g4 == gt and l4 == gt
+
+
+def test_sync_noreturn_declares_comment_and_token_accuracy_c2() -> None:
+    gt = ("declare void @has_noreturn_in_name(ptr) ; noreturn in comment\n"
+          "define void @f() {\n"
+          "  ret void\n"
+          "}\n")
+    li = ("declare void @has_noreturn_in_name(ptr)\n"
+          "define void @f() {\n"
+          "  ret void\n"
+          "}\n")
+    g2, l2, stats = canonicalize.sync_noreturn_declares(
+        gt, li, ["has_noreturn_in_name"], "f")
+    assert stats == {"noreturn_synced": 1,
+                     "names": ["has_noreturn_in_name"]}, stats
+    assert ("declare void @has_noreturn_in_name(ptr) noreturn "
+            "; noreturn in comment") in g2.splitlines()
+    assert ("declare void @has_noreturn_in_name(ptr) noreturn"
+            in l2.splitlines())
+    # Attribute-group noreturn already present on one side counts.
+    gt_group = ("attributes #0 = { noreturn }\n"
+                "declare void @A(ptr) #0\n"
+                "define void @f() {\n"
+                "  ret void\n"
+                "}\n")
+    li_group = ("declare void @A(ptr)\n"
+                "define void @f() {\n"
+                "  ret void\n"
+                "}\n")
+    g3, l3, stats3 = canonicalize.sync_noreturn_declares(
+        gt_group, li_group, ["A"], "f")
+    assert stats3 == {"noreturn_synced": 1, "names": ["A"]}, stats3
+    assert g3 == gt_group
+    assert "declare void @A(ptr) noreturn" in l3.splitlines()
+
 if __name__ == "__main__":
     test_indirect_i64_args_to_ptr_return_unchanged()
     test_indirect_i64_to_i32_arg_and_i32_return_to_i64()
@@ -5387,4 +5901,16 @@ if __name__ == "__main__":
     test_b2_phi_literals_use_shared_integer_filter()
     test_b3_level_b_and_byval_unaligned_calls_symbolize_literals()
     test_b4_one_byte_gt_constants_and_longer_precedence()
+    test_gt_noreturn_body_inference_positive_c2()
+    test_gt_noreturn_body_inference_negative_c2()
+    test_gt_noreturn_error_conditional_return_negative_c2()
+    test_gt_noreturn_header_attr_strict_positive_c2()
+    test_gt_noreturn_attr_spoof_and_callsite_negative_c2()
+    test_noreturn_inline_asm_naked_guards_c2()
+    test_gt_noreturn_worklist_chain_c2()
+    test_gt_noreturn_inference_from_bc_c2()
+    test_sync_noreturn_declares_bilateral_c2()
+    test_sync_noreturn_declares_mixed_single_side_c2()
+    test_sync_noreturn_declares_one_side_existing_c2()
+    test_sync_noreturn_declares_comment_and_token_accuracy_c2()
     print("sem_equiv_canonicalize_test: all tests passed")

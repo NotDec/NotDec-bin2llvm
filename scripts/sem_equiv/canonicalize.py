@@ -34,6 +34,7 @@ Tool paths are module globals set from the verifier config via
 
 import collections
 import concurrent.futures
+import functools
 import json
 import os
 import re
@@ -630,21 +631,565 @@ def _literal_for_type(t):
         return "0.0"
     return "zeroinitializer"
 
-def _noreturn_attr_groups(text):
-    """Attribute-group numbers whose definition contains ``noreturn``."""
+def _mask_ll_line(line, mask_identifiers=True):
+    """Strip an LLVM ``;`` comment and mask quoted literal contents.
+
+    Positions of non-comment characters are preserved and quote
+    delimiters stay in place; the contents between quotes become
+    spaces.  With ``mask_identifiers=False`` quoted identifiers directly
+    following ``@`` or ``%`` are kept intact so callee/name extraction
+    can still read them, while all other string literals are masked.
+    """
+    out = []
+    in_str = False
+    str_is_ident = False
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if in_str:
+            if ch == "\\" and i + 1 < n:
+                if str_is_ident and not mask_identifiers:
+                    out.append(line[i:i + 2])
+                else:
+                    out.append("  ")
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+                out.append(ch)
+                i += 1
+                continue
+            if str_is_ident and not mask_identifiers:
+                out.append(ch)
+            else:
+                out.append(" ")
+            i += 1
+            continue
+        if ch == ";":
+            break
+        if ch == '"':
+            in_str = True
+            prev = line[i - 1] if i > 0 else ""
+            str_is_ident = prev in ("@", "%")
+            out.append(ch)
+            i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _mask_ll_text(text, mask_identifiers=True):
+    """Apply :func:`_mask_ll_line` to every line of *text*."""
+    return "\n".join(
+        _mask_ll_line(line, mask_identifiers=mask_identifiers)
+        for line in (text or "").splitlines())
+
+
+def _attr_groups_with(text, attr):
+    """Attribute-group ids whose real definition contains token *attr*."""
     groups = set()
-    for m in re.finditer(r"attributes\s+#(\d+)\s*=\s*\{([^}]*)\}", text or ""):
-        if re.search(r"\bnoreturn\b", m.group(2)):
+    pat = re.compile(
+        r"(?<![A-Za-z0-9_.$-])" + re.escape(attr) + r"\b")
+    masked = _mask_ll_text(text)
+    for m in re.finditer(
+            r"attributes\s+#(\d+)\s*=\s*\{([^}]*)\}", masked):
+        if pat.search(m.group(2)):
             groups.add(m.group(1))
     return groups
+
+
+def _noreturn_attr_groups(text):
+    """Attribute-group numbers whose definition contains ``noreturn``."""
+    return _attr_groups_with(text, "noreturn")
+
+
+_NR_SSA_TOK = r'(?:%"(?:\\.|[^"\\])*"|%[^\s=]+)'
+_NR_CALL_RE = re.compile(r'@("(?:[^"]+)"|[A-Za-z0-9_.$-]+)\s*\(')
+_NR_LABEL_RE = re.compile(
+    r'^(?:"(?:[^"]+)"|[-A-Za-z$._0-9]+):\s*(?:;.*)?$')
+_NR_TARGET_RE = re.compile(
+    r'\blabel\s+%("[^"]+"|[-A-Za-z$._0-9]+)')
+_NR_CALL_INSTR_RE = re.compile(
+    r'^(?:' + _NR_SSA_TOK + r'\s*=\s*)?'
+    r'(?:tail\s+|musttail\s+|notail\s+)?call\b')
+_NR_BAD_INSTR_RE = re.compile(
+    r'^(?:' + _NR_SSA_TOK + r'\s*=\s*)?(?:invoke|resume|indirectbr|callbr|'
+    r'cleanupret|catchret|catchswitch)\b')
+_NR_ASM_RE = re.compile(r'(?<![@%A-Za-z0-9_.$-])asm\b')
+_NR_CONDITIONAL_RETURN_FUNCS = frozenset({"error", "error_at_line"})
+_NR_TERMINATORS = (
+    "unreachable", "br", "switch", "ret", "resume", "indirectbr",
+    "invoke", "callbr", "cleanupret", "catchret", "catchswitch",
+)
+
+
+def _header_parts(line):
+    """Return ``(core, masked, kind, attr_suffix)`` for a header line.
+
+    ``core`` has comments stripped, ``masked`` additionally masks all
+    quoted contents, and ``attr_suffix`` is the masked text after the
+    parameter list (where function attributes live).  Non-header lines
+    yield ``kind=None`` / ``attr_suffix=None``.
+    """
+    core = strip_comment(line)
+    masked = _mask_ll_line(core, mask_identifiers=True)
+    km = re.match(r'^\s*(define|declare)\b', masked)
+    kind = km.group(1) if km else None
+    suffix = None
+    if kind is not None:
+        nm = re.search(
+            r'@(?:"[^"]*"|[A-Za-z0-9_.$-]+)\s*\(', masked)
+        if nm:
+            open_idx = masked.index("(", nm.start())
+            close_idx = find_matching(masked, open_idx)
+            if close_idx >= 0:
+                suffix = masked[close_idx + 1:]
+    return core, masked, kind, suffix
+
+
+def _suffix_has_attr(suffix, attr, group_ids=()):
+    """True when real attribute text contains *attr* or a matching group."""
+    if suffix is None:
+        return False
+    pat = re.compile(
+        r"(?<![A-Za-z0-9_.$-])" + re.escape(attr) + r"\b")
+    if pat.search(suffix):
+        return True
+    if group_ids:
+        refs = set(re.findall(r"#(\d+)\b", suffix))
+        if refs & set(group_ids):
+            return True
+    return False
+
+
+def _header_has_attr(line, attr, group_ids=()):
+    """Token-accurate, comment/string-aware header attribute check."""
+    _core, _masked, kind, suffix = _header_parts(line)
+    if kind is None:
+        return False
+    return _suffix_has_attr(suffix, attr, group_ids)
+
+
+def _explicit_noreturn_names(text, kinds=("define", "declare")):
+    """Names explicitly marked ``noreturn`` on define/declare headers.
+
+    Only real header attributes (literal token or a referenced attribute
+    group whose sanitized definition contains ``noreturn``) count.
+    Comments, quoted string contents and call/invoke lines are ignored.
+    """
+    names = set()
+    kinds = tuple(kinds)
+    groups = _noreturn_attr_groups(text)
+    for line in (text or "").splitlines():
+        core, _masked, kind, suffix = _header_parts(line)
+        if kind is None or kind not in kinds or suffix is None:
+            continue
+        if _suffix_has_attr(suffix, "noreturn", groups):
+            sig = parse_sig_line(core)
+            if sig:
+                names.add(sig["name"])
+    return names
+
+
+def _llvm_define_bodies(text):
+    """Map defined function name -> [(header, body_lines), ...]."""
+    defs = {}
+    lines = (text or "").splitlines()
+    i = 0
+    n = len(lines)
+    while i < n:
+        line = lines[i]
+        if line.startswith("define "):
+            sig = parse_sig_line(line)
+            body = []
+            j = i + 1
+            while j < n and lines[j].strip() != "}":
+                body.append(lines[j])
+                j += 1
+            if sig:
+                defs.setdefault(sig["name"], []).append((line, body))
+            i = j + 1
+        else:
+            i += 1
+    return defs
+
+
+def _llvm_bracket_delta(line):
+    """Net ``[]`` bracket delta outside quoted LLVM string literals."""
+    delta = 0
+    in_str = False
+    i = 0
+    while i < len(line):
+        ch = line[i]
+        if in_str:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+        elif ch == '"':
+            in_str = True
+        elif ch == "[":
+            delta += 1
+        elif ch == "]":
+            delta -= 1
+        i += 1
+    return delta
+
+
+def _llvm_function_blocks(body_lines):
+    """Split a define body into [{"label": str|None, "instrs": [str]}].
+
+    Returns ``None`` when the body cannot be split conservatively (e.g.
+    an unbalanced multi-line instruction).
+    """
+    blocks = []
+    cur = {"label": None, "instrs": []}
+    cur_added = False
+    pending = []
+    depth = 0
+
+    def flush():
+        nonlocal cur_added, pending, depth
+        if not pending:
+            return
+        instr = " ".join(pending).strip()
+        pending = []
+        depth = 0
+        if not instr:
+            return
+        if not cur_added:
+            blocks.append(cur)
+            cur_added = True
+        cur["instrs"].append(instr)
+
+    for raw in body_lines:
+        line = strip_comment(raw).strip()
+        if not line or line.startswith("#dbg_"):
+            continue
+        if depth == 0 and _NR_LABEL_RE.match(line):
+            if pending:
+                return None
+            label = line[:-1].strip() if line.endswith(":") else line
+            if label.startswith('"') and label.endswith('"'):
+                label = label[1:-1]
+            cur = {"label": label, "instrs": []}
+            cur_added = True
+            blocks.append(cur)
+            continue
+        pending.append(line)
+        depth += _llvm_bracket_delta(line)
+        if depth < 0:
+            return None
+        if depth == 0:
+            flush()
+    if pending or depth != 0:
+        return None
+    return blocks
+
+
+def _noreturn_terminator_kind(instr):
+    s = _mask_ll_line(instr, mask_identifiers=False).lstrip()
+    m = re.match(
+        r'^(?:' + _NR_SSA_TOK + r'\s*=\s*)?(invoke|callbr)\b', s)
+    if m:
+        return m.group(1)
+    for kw in _NR_TERMINATORS:
+        if re.match(r'^' + kw + r'\b', s):
+            return kw
+    return None
+
+
+def _branch_successors(instr):
+    s = _mask_ll_line(instr, mask_identifiers=False).lstrip()
+    if not re.match(r"^(?:br|switch)\b", s):
+        return []
+    out = []
+    for tok in _NR_TARGET_RE.findall(s):
+        name = tok.strip('"')
+        if name not in out:
+            out.append(name)
+    return out
+
+
+def _call_callee_name(instr):
+    """Return the direct callee name of a ``call`` instruction or None.
+
+    Only the actual callee operand position is accepted: comments and
+    string literals are masked first, inline-asm keywords/indirect
+    callees are rejected, and argument values are never searched.
+    """
+    text = _mask_ll_line(instr, mask_identifiers=False).strip()
+    if not _NR_CALL_INSTR_RE.match(text):
+        return None
+    if _NR_ASM_RE.search(_mask_ll_line(instr, mask_identifiers=True)):
+        return None
+    m = re.match(
+        r'^(?:' + _NR_SSA_TOK + r'\s*=\s*)?'
+        r'(?:tail\s+|musttail\s+|notail\s+)?call\b(.*)$', text)
+    if not m:
+        return None
+    for tok in split_ws_top(m.group(1).strip()):
+        if tok.startswith("@"):
+            cm = re.match(
+                r'^@(?:"([^"]*)"|([A-Za-z0-9_.$-]+))\s*\(', tok)
+            if not cm:
+                return None
+            return cm.group(1) if cm.group(1) is not None else cm.group(2)
+        if tok.startswith("%") and "(" in tok:
+            return None
+    return None
+
+
+def _blocks_direct_callees(blocks):
+    """Direct callee names called from parsed function blocks."""
+    out = set()
+    for blk in blocks or ():
+        for ins in blk["instrs"]:
+            if not _NR_CALL_INSTR_RE.match(
+                    _mask_ll_line(ins, mask_identifiers=False).strip()):
+                continue
+            callee = _call_callee_name(ins)
+            if callee:
+                out.add(callee)
+    return out
+
+
+def _body_has_real_ret(body_lines):
+    """True when the body contains a real ``ret`` instruction."""
+    for raw in body_lines:
+        scan = _mask_ll_line(raw, mask_identifiers=True).strip()
+        if not scan or scan.startswith("#dbg_"):
+            continue
+        if _NR_LABEL_RE.match(scan):
+            continue
+        if re.match(r"^ret\b", scan):
+            return True
+    return False
+
+
+def _noreturn_body_proven(body_lines, known_noreturn, header="",
+                          naked_group_ids=(), _blocks=None):
+    """Conservatively prove a GT function body cannot return normally.
+
+    Rules (all must hold):
+    * the definition is not marked ``naked`` (literal or real group);
+    * the body contains no inline ``asm`` instruction;
+    * no ``ret``/``resume``/``invoke``/``indirectbr``/``callbr``/exception
+      terminators anywhere in the body;
+    * every block is well formed and ends in a terminator;
+    * every reachable path from entry ends either in ``unreachable`` or
+      in a call to a member of ``known_noreturn`` (an unconditional
+      proven-noreturn call makes the rest of its block dead);
+    * the reachable non-sink CFG is acyclic (no reachable back-edge loop
+      that can bypass an ``unreachable``/noreturn sink).
+    """
+    if header and _header_has_attr(header, "naked", naked_group_ids):
+        return False
+    for raw in body_lines:
+        s = _mask_ll_line(raw, mask_identifiers=True).strip()
+        if not s or s.startswith("#dbg_"):
+            continue
+        if _NR_LABEL_RE.match(s):
+            continue
+        if re.match(r"^ret\b", s):
+            return False
+        if _NR_BAD_INSTR_RE.match(s):
+            return False
+        if _NR_ASM_RE.search(s):
+            return False
+    blocks = (_blocks if _blocks is not None
+              else _llvm_function_blocks(body_lines))
+    if not blocks:
+        return False
+    label_to_idx = {}
+    for idx, blk in enumerate(blocks):
+        lbl = blk["label"]
+        if lbl is not None:
+            if lbl in label_to_idx:
+                return False
+            label_to_idx[lbl] = idx
+        if not blk["instrs"]:
+            return False
+    sinks = set()
+    edges = {}
+    for idx, blk in enumerate(blocks):
+        instrs = blk["instrs"]
+        for k, ins in enumerate(instrs):
+            if _NR_BAD_INSTR_RE.match(
+                    _mask_ll_line(ins, mask_identifiers=False).strip()):
+                return False
+            if _NR_ASM_RE.search(
+                    _mask_ll_line(ins, mask_identifiers=True)):
+                return False
+            term = _noreturn_terminator_kind(ins)
+            if term is not None and k != len(instrs) - 1:
+                return False
+        last = instrs[-1]
+        term = _noreturn_terminator_kind(last)
+        if term is None:
+            return False
+        if term not in ("unreachable", "br", "switch"):
+            return False
+        sink = term == "unreachable"
+        if not sink:
+            for ins in instrs:
+                if not _NR_CALL_INSTR_RE.match(
+                        _mask_ll_line(ins, mask_identifiers=False).strip()):
+                    continue
+                callee = _call_callee_name(ins)
+                if callee and callee in known_noreturn:
+                    sink = True
+                    break
+        if sink:
+            sinks.add(idx)
+            continue
+        succs = _branch_successors(last)
+        if not succs:
+            return False
+        for name in succs:
+            if name not in label_to_idx:
+                return False
+        edges[idx] = [label_to_idx[name] for name in succs]
+
+    reachable = set()
+    stack = [0]
+    while stack:
+        idx = stack.pop()
+        if idx in reachable:
+            continue
+        reachable.add(idx)
+        stack.extend(edges.get(idx, []))
+    if not (reachable & sinks):
+        return False
+    non_sink = [i for i in reachable if i not in sinks]
+    indeg = {i: 0 for i in non_sink}
+    for i in non_sink:
+        for j in edges.get(i, []):
+            if j in sinks:
+                continue
+            if j not in indeg:
+                return False
+            indeg[j] += 1
+    queue = [i for i, d in indeg.items() if d == 0]
+    processed = 0
+    while queue:
+        i = queue.pop()
+        processed += 1
+        for j in edges.get(i, []):
+            if j in sinks:
+                continue
+            indeg[j] -= 1
+            if indeg[j] == 0:
+                queue.append(j)
+    if processed != len(non_sink):
+        return False
+    can_reach_sink = set(reachable & sinks)
+    changed = True
+    while changed:
+        changed = False
+        for i in non_sink:
+            if i in can_reach_sink:
+                continue
+            if any(j in can_reach_sink for j in edges.get(i, [])):
+                can_reach_sink.add(i)
+                changed = True
+    return reachable <= can_reach_sink
+
+
+def _infer_noreturn_defines(text):
+    """Defined names proven noreturn by real header attrs or body proof.
+
+    Uses a reverse-call worklist: when a definition becomes proven only
+    its direct callers are queued for re-evaluation instead of rescanning
+    every definition per fixed-point round.
+    """
+    defs = _llvm_define_bodies(text)
+    if not defs:
+        return set()
+    naked_groups = _attr_groups_with(text, "naked")
+    explicit_decl = _explicit_noreturn_names(text, kinds=("declare",))
+    explicit_def = _explicit_noreturn_names(text, kinds=("define",))
+    single = {name: entries[0] for name, entries in defs.items()
+              if len(entries) == 1}
+    known = set(explicit_decl)
+    proven = set()
+    for name, (_header, body) in single.items():
+        # A real define-header noreturn attribute is trusted, but never
+        # for a definition whose body still contains a real ``ret``.
+        if name in explicit_def and not _body_has_real_ret(body):
+            proven.add(name)
+            known.add(name)
+    blocks_map = {}
+    rev_deps = collections.defaultdict(set)
+    for name, (_header, body) in single.items():
+        blocks = _llvm_function_blocks(body)
+        blocks_map[name] = blocks
+        for callee in _blocks_direct_callees(blocks):
+            rev_deps[callee].add(name)
+    work = collections.deque()
+    queued = set()
+    for name in single:
+        if name not in proven:
+            work.append(name)
+            queued.add(name)
+    while work:
+        name = work.popleft()
+        queued.discard(name)
+        if name in proven:
+            continue
+        header, body = single[name]
+        if _noreturn_body_proven(
+                body, known, header=header,
+                naked_group_ids=naked_groups,
+                _blocks=blocks_map.get(name)):
+            proven.add(name)
+            known.add(name)
+            for caller in rev_deps.get(name, ()):
+                if caller not in proven and caller not in queued:
+                    work.append(caller)
+                    queued.add(caller)
+    return proven
+
+
+@functools.lru_cache(maxsize=8)
+def _detect_gt_noreturn_cached(text):
+    """Cached implementation of :meth:`CanonContext._detect_gt_noreturn`."""
+    names = set(_explicit_noreturn_names(text, kinds=("declare",)))
+    names |= _infer_noreturn_defines(text)
+    defined_names = set(_llvm_define_bodies(text).keys())
+    lines = (text or "").splitlines()
+    for i, line in enumerate(lines):
+        callee = _call_callee_name(line)
+        if not callee:
+            continue
+        # GNU error/error_at_line return normally when status == 0, so
+        # one call followed by unreachable never proves them noreturn.
+        if callee in _NR_CONDITIONAL_RETURN_FUNCS:
+            continue
+        # Definitions are judged only by the real define/body proof.
+        if callee in defined_names:
+            continue
+        for nxt in lines[i + 1:]:
+            ns = _mask_ll_line(nxt, mask_identifiers=True).strip()
+            if not ns or ns.startswith("#dbg_"):
+                continue
+            if re.match(r"^unreachable\b", ns):
+                names.add(callee)
+            break
+    return frozenset(names)
+
 
 _BC_NORETURN_CACHE = {}
 
 def _bc_noreturn_defines(bc_path):
     """Function names defined ``noreturn`` in a GT bitcode file.
 
-    Parses the disassembled define lines plus their attribute groups
-    (cached per bitcode path).
+    Includes explicit ``noreturn`` attributes plus conservative
+    fixed-point body proofs for internal GT definitions (cached per
+    bitcode path).
     """
     if not bc_path:
         return set()
@@ -657,13 +1202,7 @@ def _bc_noreturn_defines(bc_path):
     except Exception:
         _BC_NORETURN_CACHE[bc_path] = result
         return result
-    groups = _noreturn_attr_groups(out)
-    if groups:
-        for line in out.splitlines():
-            if line.startswith("define "):
-                sig = parse_sig_line(line)
-                if sig and (set(re.findall(r"#(\d+)\b", line)) & groups):
-                    result.add(sig["name"])
+    result = _infer_noreturn_defines(out)
     _BC_NORETURN_CACHE[bc_path] = result
     return result
 
@@ -1140,39 +1679,15 @@ class CanonContext:
     def _detect_gt_noreturn(text):
         """Callees that are ``noreturn`` in the extracted GT module.
 
-        Three sources: an attribute group containing ``noreturn``
-        referenced by a declare/define/call line, a literal
-        ``noreturn`` function attribute on such a line, and a GT call
-        immediately followed by ``unreachable``.
+        Sources: real ``noreturn`` attributes on declare lines, real
+        define-header attributes or conservative body proofs (see
+        :func:`_infer_noreturn_defines`), and a direct GT ``call``
+        immediately followed by ``unreachable`` (excluding conditional
+        return functions such as GNU ``error``/``error_at_line``).
+        Text is scanned comment/string-aware; results are cached per
+        input text and returned as a fresh mutable set.
         """
-        names = set()
-        groups = _noreturn_attr_groups(text)
-        lines = text.splitlines()
-        for i, line in enumerate(lines):
-            s = line.strip()
-            is_decl = s.startswith(("declare ", "define "))
-            is_call = re.search(r"\b(call|invoke)\b", s) is not None
-            if not (is_decl or is_call):
-                continue
-            m = re.search(r'@("(?:[^"]+)"|[A-Za-z0-9_.$-]+)\s*\(', line)
-            if not m:
-                continue
-            callee = m.group(1).strip('"')
-            if groups and (set(re.findall(r"#(\d+)\b", line)) & groups):
-                names.add(callee)
-                continue
-            if re.search(r"\)\s+[^\n]*\bnoreturn\b", line):
-                names.add(callee)
-                continue
-            if is_call:
-                for nxt in lines[i + 1:]:
-                    ns = nxt.strip()
-                    if not ns:
-                        continue
-                    if ns.startswith("unreachable"):
-                        names.add(callee)
-                    break
-        return names
+        return set(_detect_gt_noreturn_cached(text or ""))
 
     def is_noreturn_name(self, name):
         """True when GT marks ``name`` noreturn (declare, call site or
@@ -9169,36 +9684,74 @@ def split_nonescaping_stack_slots(text, gt_name, gt_text=None):
         return mem_text, stats
     return text, stats
 
-def sync_noreturn_declares(gt_text, li_text, names, gt_name):
-    """Append ``noreturn`` to declarations of ``names`` on both sides.
+def _append_noreturn_attr(line):
+    """Append a real ``noreturn`` attribute before any trailing comment."""
+    code = strip_comment(line)
+    comment = line[len(code):]
+    new_code = code.rstrip() + " noreturn"
+    if comment:
+        return new_code + " " + comment
+    return new_code
 
-    Only names declared (not defined) in *both* modules are synced, so
-    the two sides always carry identical callee attributes.
+
+def sync_noreturn_declares(gt_text, li_text, names, gt_name):
+    """Append ``noreturn`` to shared declarations on both sides.
+
+    First scans declarations on both sides (comment/string-aware, with
+    token-accurate attribute detection) and computes the names declared
+    in *both* modules that lack ``noreturn`` on at least one side.  Only
+    those shared declarations are rewritten; a name declared on just one
+    side is never modified.  A name already carrying ``noreturn`` on one
+    side is still synced to the other side.
     """
     stats = {"noreturn_synced": 0, "names": []}
     wanted = {n for n in (names or []) if n and n != gt_name}
     if not wanted:
         return gt_text, li_text, stats
 
-    def _process(txt):
-        out_lines = txt.splitlines()
-        changed = []
-        for i, line in enumerate(out_lines):
-            if not line.lstrip().startswith("declare "):
+    def _scan(txt):
+        groups = _noreturn_attr_groups(txt)
+        decls = {}
+        for idx, line in enumerate(txt.splitlines()):
+            _core, _masked, kind, suffix = _header_parts(line)
+            if kind != "declare" or suffix is None:
                 continue
-            h = parse_header(line)
-            if h and h["name"] in wanted and "noreturn" not in line:
-                out_lines[i] = line.rstrip() + " noreturn"
-                changed.append(h["name"])
-        return "\n".join(out_lines) + "\n", changed
+            sig = parse_sig_line(strip_comment(line))
+            if not sig:
+                continue
+            has_nr = _suffix_has_attr(suffix, "noreturn", groups)
+            decls.setdefault(sig["name"], []).append((idx, has_nr))
+        return decls
 
-    gt2, gc = _process(gt_text)
-    li2, lc = _process(li_text)
-    synced = sorted(wanted & set(gc) & set(lc))
-    if not synced:
+    gt_decls = _scan(gt_text)
+    li_decls = _scan(li_text)
+    shared = wanted & set(gt_decls) & set(li_decls)
+    to_sync = sorted(
+        n for n in shared
+        if not all(has for _i, has in gt_decls[n])
+        or not all(has for _i, has in li_decls[n]))
+    if not to_sync:
         return gt_text, li_text, stats
-    stats["noreturn_synced"] = len(synced)
-    stats["names"] = synced
+
+    def _rewrite(txt, decls):
+        lines = txt.splitlines()
+        changed = False
+        for name in to_sync:
+            for idx, has_nr in decls.get(name, ()):
+                if has_nr:
+                    continue
+                new_line = _append_noreturn_attr(lines[idx])
+                if new_line != lines[idx]:
+                    lines[idx] = new_line
+                    changed = True
+        if not changed:
+            return txt
+        return "\n".join(lines) + "\n"
+
+    gt2 = _rewrite(gt_text, gt_decls)
+    li2 = _rewrite(li_text, li_decls)
+    stats["noreturn_synced"] = len(to_sync)
+    stats["names"] = to_sync
     return gt2, li2, stats
 
 
