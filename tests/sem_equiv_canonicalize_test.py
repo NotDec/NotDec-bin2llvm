@@ -3249,6 +3249,224 @@ def test_demanded_transitive_callee_param_width() -> None:
     assert masks["%m"].bit_length() == 16
 
 
+def test_demanded_vector_strmode_width_16_positive() -> None:
+    assert canonicalize.ssa_width_from_def(
+        "and <12 x i32> %14, <i32 1, i32 512, i32 2>") == 32
+    assert canonicalize.ssa_width_from_def(
+        "insertelement <12 x i32> poison, i32 %0, i64 0") == 32
+    assert canonicalize.ssa_width_from_def(
+        "shufflevector <12 x i32> %13, <12 x i32> poison, "
+        "<12 x i32> zeroinitializer") == 32
+    assert canonicalize.ssa_width_from_def(
+        "extractelement <12 x i1> %24, i64 11") == 1
+    assert canonicalize.ssa_width_from_def(
+        "trunc <4 x i32> %x to <4 x i8>") == 8
+    assert canonicalize.ssa_width_from_def(
+        "select <4 x i1> %c, <4 x i32> %a, <4 x i32> %b") == 32
+    assert canonicalize.ssa_width_from_def(
+        "and <vscale x 4 x i32> %x, splat (i32 1)") is None
+    body = [
+        "define void @strmode_like(i32 %m, ptr %p) {",
+        "  %hi = and i32 %m, 61440",
+        "  %adj = add nsw i32 %hi, -4096",
+        "  %cmp = icmp ult i32 %adj, 49152",
+        "  br i1 %cmp, label %t, label %f",
+        "t:",
+        "  %slice = lshr exact i32 %adj, 12",
+        "  br label %f",
+        "f:",
+        "  %v0 = insertelement <12 x i32> poison, i32 %m, i64 0",
+        "  %v1 = shufflevector <12 x i32> %v0, <12 x i32> poison, "
+        "<12 x i32> zeroinitializer",
+        "  %v2 = and <12 x i32> %v1, <i32 1, i32 512, i32 2, i32 4, "
+        "i32 8, i32 1024, i32 16, i32 32, i32 64, i32 2048, i32 128, "
+        "i32 256>",
+        "  %vc = icmp eq <12 x i32> %v2, zeroinitializer",
+        "  %b11 = extractelement <12 x i1> %vc, i64 11",
+        "  %r = select i1 %b11, i8 45, i8 114",
+        "  store i8 %r, ptr %p",
+        "  ret void",
+        "}",
+    ]
+    masks = canonicalize.demanded_bits_in_function(body, {"%m": 32})
+    assert masks["%m"] == 0xFFFF, hex(masks["%m"])
+    assert canonicalize.mask_to_width(masks["%m"], 32) == 16
+    # Also exercise LLVM's ``splat (iW c)`` vector constant form.
+    splat_body = [
+        "define void @f(i32 %m, ptr %p) {",
+        "  %v0 = insertelement <4 x i32> poison, i32 %m, i64 0",
+        "  %v1 = shufflevector <4 x i32> %v0, <4 x i32> poison, "
+        "<4 x i32> zeroinitializer",
+        "  %v2 = and <4 x i32> %v1, splat (i32 255)",
+        "  %c = icmp eq <4 x i32> %v2, zeroinitializer",
+        "  %e = extractelement <4 x i1> %c, i64 0",
+        "  %r = select i1 %e, i8 1, i8 2",
+        "  store i8 %r, ptr %p",
+        "  ret void",
+        "}",
+    ]
+    masks = canonicalize.demanded_bits_in_function(splat_body, {"%m": 32})
+    assert masks["%m"] == 0xFF, hex(masks["%m"])
+
+
+def test_demanded_vector_const_negative_high_bit_and_unknown_lanes() -> None:
+    def _vec_demand(const_expr):
+        body = [
+            "define void @f(i32 %m, ptr %p) {",
+            "  %v0 = insertelement <4 x i32> poison, i32 %m, i64 0",
+            "  %v1 = shufflevector <4 x i32> %v0, <4 x i32> poison, "
+            "<4 x i32> zeroinitializer",
+            f"  %v2 = and <4 x i32> %v1, {const_expr}",
+            "  %c = icmp eq <4 x i32> %v2, zeroinitializer",
+            "  %e = extractelement <4 x i1> %c, i64 0",
+            "  %r = select i1 %e, i8 1, i8 2",
+            "  store i8 %r, ptr %p",
+            "  ret void",
+            "}",
+        ]
+        masks = canonicalize.demanded_bits_in_function(body, {"%m": 32})
+        return masks["%m"]
+
+    # (a) A lane carrying a high bit (>= bit 16) must not narrow to 16.
+    for const_expr in (
+            "<i32 0x10000, i32 0, i32 0, i32 0>",
+            "<i32 65536, i32 1, i32 2, i32 4>",
+            "splat (i32 65536)"):
+        mask = _vec_demand(const_expr)
+        width = canonicalize.mask_to_width(mask, 32)
+        assert 17 <= width <= 32, (const_expr, hex(mask), width)
+        assert mask & 0x10000, (const_expr, hex(mask))
+    # (b) Non-integer/unknown lanes fall back to the full 32-bit mask.
+    for const_expr in (
+            "<i32 1, i32 undef, i32 2, i32 4>",
+            "<i32 1, i32 poison, i32 2, i32 4>",
+            "<i32 1, i32 ptrtoint (ptr @g to i32), i32 2, i32 4>",
+            "splat (i32 poison)"):
+        mask = _vec_demand(const_expr)
+        assert canonicalize.mask_to_width(mask, 32) == 32, (
+            const_expr, hex(mask))
+        assert mask == (1 << 32) - 1, (const_expr, hex(mask))
+
+
+def test_demanded_extractelement_unknown_index_and_unknown_width() -> None:
+    body = [
+        "define void @f(i32 %m, i32 %idx, ptr %p) {",
+        "  %v0 = insertelement <4 x i32> poison, i32 %m, i32 0",
+        "  %e = extractelement <4 x i32> %v0, i32 %idx",
+        "  %t = trunc i32 %e to i8",
+        "  store i8 %t, ptr %p",
+        "  ret void",
+        "}",
+    ]
+    masks = canonicalize.demanded_bits_in_function(
+        body, {"%m": 32, "%idx": 32})
+    # Unknown index: conservatively keep the full element width 32 on
+    # the vector and the full index width 32 on the index operand.
+    assert masks["%m"] == (1 << 32) - 1, hex(masks["%m"])
+    assert masks["%idx"] == (1 << 32) - 1, hex(masks["%idx"])
+    # Constant index still allows the narrow dres (low 8 bits).
+    body_const = [
+        "define void @f(i32 %m, ptr %p) {",
+        "  %v0 = insertelement <4 x i32> poison, i32 %m, i64 0",
+        "  %e = extractelement <4 x i32> %v0, i64 0",
+        "  %t = trunc i32 %e to i8",
+        "  store i8 %t, ptr %p",
+        "  ret void",
+        "}",
+    ]
+    masks = canonicalize.demanded_bits_in_function(
+        body_const, {"%m": 32})
+    assert masks["%m"] == 0xFF, hex(masks["%m"])
+    # (c) Non-vector unknown width stays on the conservative 64-bit path.
+    ptr_body = [
+        "define ptr @f(ptr %p) {",
+        "  %r = call ptr @target(ptr %p)",
+        "  ret ptr %r",
+        "}",
+    ]
+    masks = canonicalize.demanded_bits_in_function(ptr_body, {"%r": None})
+    assert masks["%r"] == (1 << 64) - 1
+    # Scalable vectors remain conservatively unknown-width (64-bit).
+    scalable_body = [
+        "define void @f(<vscale x 4 x i32> %m, ptr %p) {",
+        "  %a = and <vscale x 4 x i32> %m, splat (i32 1)",
+        "  %c = icmp eq <vscale x 4 x i32> %a, zeroinitializer",
+        "  %e = extractelement <vscale x 4 x i1> %c, i32 0",
+        "  %r = select i1 %e, i8 1, i8 2",
+        "  store i8 %r, ptr %p",
+        "  ret void",
+        "}",
+    ]
+    masks = canonicalize.demanded_bits_in_function(
+        scalable_body, {"%m": None})
+    assert masks["%m"] == (1 << 64) - 1, hex(masks["%m"])
+
+
+def test_demanded_select_condition_mask_one_b1() -> None:
+    # Review counterexample: a select whose value-width result demand
+    # (bit 2, mask 4) must not leak into the i1 condition as mask 4.
+    # The condition only observes bit 0; leaking 4 into the vector
+    # ``and <4 x i1>`` constant masks it to 4 & 1 == 0 and wrongly
+    # kills the entire condition chain including ``%x`` bit 1.
+    body = [
+        "define void @f(i32 %x, <4 x i32> %va, ptr %p) {",
+        "  %xb = and i32 %x, 2",
+        "  %cbit = icmp eq i32 %xb, 0",
+        "  %v0 = insertelement <4 x i1> poison, i1 %cbit, i64 0",
+        "  %cv = shufflevector <4 x i1> %v0, <4 x i1> poison, "
+        "<4 x i1> zeroinitializer",
+        "  %cond = and <4 x i1> %cv, "
+        "<i1 true, i1 true, i1 true, i1 true>",
+        "  %s = select <4 x i1> %cond, <4 x i32> %va, "
+        "<4 x i32> zeroinitializer",
+        "  %m = and <4 x i32> %s, <i32 4, i32 0, i32 0, i32 0>",
+        "  store <4 x i32> %m, ptr %p",
+        "  ret void",
+        "}",
+    ]
+    masks = canonicalize.demanded_bits_in_function(
+        body, {"%x": 32, "%va": 32})
+    assert masks["%x"] & 2, hex(masks["%x"])
+    assert canonicalize.mask_to_width(masks["%x"], 32) >= 2
+    # The true arm receives the value-width demand (bit 2 = mask 4).
+    assert masks["%va"] == 4, hex(masks["%va"])
+
+
+def test_demanded_vector_and_metadata_and_const_b2() -> None:
+    def _vec_and_demand(const_expr, meta=""):
+        body = [
+            "define void @f(i32 %m, ptr %p) {",
+            "  %v0 = insertelement <4 x i32> poison, i32 %m, i64 0",
+            "  %v1 = shufflevector <4 x i32> %v0, <4 x i32> poison, "
+            "<4 x i32> zeroinitializer",
+            f"  %v2 = and <4 x i32> %v1, {const_expr}{meta}",
+            "  store <4 x i32> %v2, ptr %p",
+            "  ret void",
+            "}",
+        ]
+        masks = canonicalize.demanded_bits_in_function(body, {"%m": 32})
+        return masks["%m"]
+
+    # LLVM legal metadata name chars (``-``, ``$``, ``.``) must be
+    # stripped before splitting the vector ``and`` operands.
+    assert _vec_and_demand(
+        "<i32 0, i32 255, i32 256, i32 0>", ", !foo-bar !0") == 0x1FF
+    assert _vec_and_demand(
+        "<i32 0, i32 255, i32 256, i32 0>", ", !a$b.c-d !7") == 0x1FF
+    # Even when metadata/operand parsing cannot be stripped cleanly and
+    # _split_typed_binary_operands fails, a vector ``and`` must fall
+    # back to the conservative full demand and never match the scalar
+    # regex (which would see lane ``i32 255,`` and yield 0xff).
+    assert _vec_and_demand(
+        "<i32 0, i32 255, i32 256, i32 0>", ", !{!0}") == (1 << 32) - 1
+    # Negative lane constants and splat forms keep their high bits.
+    assert _vec_and_demand("<i32 -1, i32 0, i32 0, i32 0>") == 0xFFFFFFFF
+    assert _vec_and_demand("<i32 -65536, i32 0, i32 0, i32 0>") == 0xFFFF0000
+    assert _vec_and_demand("splat (i32 -65536)") == 0xFFFF0000
+    # ``and`` with zeroinitializer masks everything away.
+    assert _vec_and_demand("zeroinitializer") == 0
+
+
 def test_analyze_demanded_alloca_end_to_end() -> None:
     # End-to-end through a real .bc when llvm-as is available: an
     # O0 alloca-spilled trunc caller demands 32 (the alloca tracing
@@ -7554,6 +7772,51 @@ def test_sync_noreturn_declares_comment_and_token_accuracy_c2() -> None:
     assert g3 == gt_group
     assert "declare void @A(ptr) noreturn" in l3.splitlines()
 
+_METADATA_NAME_CHARSET_MODULE = """
+!0 = !{i32 1}
+!1 = !{i32 2}
+!2 = !{i32 3}
+!3 = !{i32 4}
+!4 = !{i32 5}
+!foo-bar = !{!0}
+!a$b.c-d = !{!1}
+!.foo = !{!2}
+!-foo = !{!3}
+!$foo = !{!4}
+define i32 @f(i32 %x) {
+entry:
+  %a = add i32 %x, 1, !foo-bar !0
+  %b = add i32 %a, 2, !a$b.c-d !1
+  %c = add i32 %b, 3, !.foo !2
+  %d = add i32 %c, 4, !-foo !3
+  %e = add i32 %d, 5, !$foo !4
+  ret i32 %e
+}
+""".lstrip()
+
+
+def test_metadata_name_charset_strip_text_and_generic_line() -> None:
+    module = _METADATA_NAME_CHARSET_MODULE
+    _llvm22_opt_verify(module)
+
+    stripped, stats = canonicalize.strip_text(module)
+    assert not re.search(r"![-A-Za-z$_.]", stripped), stripped
+    assert stats["metadata_attachments_stripped"] == 5, stats
+    _llvm22_opt_verify(stripped)
+
+    ctx = make_ctx("define void @f() {\n  ret void\n}\n")
+    cases = [
+        ("  %a = add i32 %x, 1, !foo-bar !0", "  %a = add i32 %x, 1"),
+        ("  %a = add i32 %x, 1, !a$b.c-d !1", "  %a = add i32 %x, 1"),
+        ("  %a = add i32 %x, 1, !.foo !2", "  %a = add i32 %x, 1"),
+        ("  %a = add i32 %x, 1, !-foo !3", "  %a = add i32 %x, 1"),
+        ("  %a = add i32 %x, 1, !$foo !4", "  %a = add i32 %x, 1"),
+    ]
+    for line, expected in cases:
+        assert ctx.generic_line(line, set()) == expected, line
+    assert ctx.stats["metadata_stripped"] == len(cases), ctx.stats
+
+
 if __name__ == "__main__":
     test_indirect_i64_args_to_ptr_return_unchanged()
     test_indirect_i64_to_i32_arg_and_i32_return_to_i64()
@@ -7642,6 +7905,11 @@ if __name__ == "__main__":
     test_demanded_alloca_trunc_trace()
     test_demanded_alloca_escape_multiple_store_and_full_use()
     test_demanded_transitive_callee_param_width()
+    test_demanded_vector_strmode_width_16_positive()
+    test_demanded_vector_const_negative_high_bit_and_unknown_lanes()
+    test_demanded_extractelement_unknown_index_and_unknown_width()
+    test_demanded_select_condition_mask_one_b1()
+    test_demanded_vector_and_metadata_and_const_b2()
     test_analyze_demanded_alloca_end_to_end()
     test_demanded_bits_ret_demand_mask()
     test_analyze_demanded_linked_filter_positive_negative()
@@ -7726,4 +7994,5 @@ if __name__ == "__main__":
     test_sync_noreturn_declares_mixed_single_side_c2()
     test_sync_noreturn_declares_one_side_existing_c2()
     test_sync_noreturn_declares_comment_and_token_accuracy_c2()
+    test_metadata_name_charset_strip_text_and_generic_line()
     print("sem_equiv_canonicalize_test: all tests passed")

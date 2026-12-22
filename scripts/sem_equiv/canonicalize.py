@@ -573,8 +573,10 @@ def _sysv_wrapper_arg_map(gt_params, lifted_params):
         result.append(gt_idx)
     return result
 
+_LLVM_META_NAME_PAT = r'[-A-Za-z$_.][-A-Za-z0-9$_.]*'
+
 def strip_notdec_metadata(line):
-    new = re.sub(r"!notdec\.[A-Za-z0-9_.]*\s*!\d+", "", line)
+    new = re.sub(rf"!(?=notdec\.){_LLVM_META_NAME_PAT}\s*!\d+", "", line)
     return new
 
 def strip_all_metadata(line):
@@ -582,11 +584,10 @@ def strip_all_metadata(line):
     # (canon modules carry no metadata section).  Removing a trailing
     # ", !name !N" attachment (phi incoming lists, stores) would leave a
     # dangling comma, so clean that up too.
-    new = re.sub(r"![A-Za-z_][A-Za-z0-9_.]*\s+!\d+", "", line)
-    stripped = new.rstrip()
-    if stripped.endswith(","):
-        stripped = stripped[:-1].rstrip()
-    return stripped
+    # LLVM metadata identifiers follow the general identifier syntax
+    # ``[-a-zA-Z$._][-a-zA-Z$._0-9]*`` (hyphen, dollar and dot are legal).
+    new = re.sub(rf"!{_LLVM_META_NAME_PAT}\s+!\d+", "", line)
+    return re.sub(r"(?:\s*,\s*)+$", "", new.rstrip())
 
 def strip_attr_groups(line):
     return re.sub(r"\s+#\d+\b", "", line)
@@ -2932,7 +2933,7 @@ class CanonContext:
 
     def generic_line(self, line, addr_int_ssas):
         # strip metadata attachments (count them)
-        n_meta = len(re.findall(r"![A-Za-z_][A-Za-z0-9_.]*\s+!\d+", line))
+        n_meta = len(re.findall(rf"!{_LLVM_META_NAME_PAT}\s+!\d+", line))
         if n_meta:
             self.stats["metadata_stripped"] += n_meta
             line = strip_all_metadata(line)
@@ -4030,7 +4031,8 @@ def format_header(h, ret_override=None):
         head += " {"
     return head
 
-META_ATTACH_RE = re.compile(r",?\s*![A-Za-z_][A-Za-z0-9_.]*\s+!\d+")
+META_ATTACH_RE = re.compile(
+    rf",?\s*!{_LLVM_META_NAME_PAT}\s+!\d+")
 
 ATTR_GROUP_RE = re.compile(r"\s+#\d+\b")
 
@@ -4324,7 +4326,7 @@ def _parse_mem_instruction(line):
         "kind": kind,
         "result": result,
         "type": typ,
-        "width": int_bits(typ),
+        "width": _ssa_def_width_from_type(typ),
         "mods": mods,
         "value_ssas": value_ssas,
         "ptr_ssas": ptr_ssas,
@@ -4332,36 +4334,248 @@ def _parse_mem_instruction(line):
     }
 
 
-def ssa_width_from_def(rhs):
-    """Bit width of the SSA defined by an RHS expression, or None (ptr)."""
-    m = re.search(r"\bto\s+(i\d+)\b", rhs)
-    binm = re.match(
-        r"(add|sub|mul|and|or|xor|shl|lshr|ashr|udiv|sdiv|urem|srem|fadd|fsub|fmul|fdiv)\b"
-        r"(?:\s+(?:nuw|nsw|exact|disjoint))*\s+(i\d+|ptr|float|double|half)", rhs)
-    if binm:
-        return int_bits(binm.group(2))
-    if re.match(r"(trunc|zext|sext|freeze|fptrunc|fpext)\b", rhs) and m:
-        return int_bits(m.group(1))
-    if re.match(r"(ptrtoint)\b", rhs) and m:
-        return int_bits(m.group(1))
-    if re.match(r"(inttoptr|bitcast)\b", rhs):
-        bm = re.match(r"\w+\s+\S+\s+\S+\s+to\s+(i\d+|ptr)", rhs)
-        if bm:
-            return int_bits(bm.group(1))
+_FIXED_INT_VECTOR_TYPE_RE = re.compile(r"<\s*(\d+)\s*x\s*i(\d+)\s*>")
+_INT_CONST_RE = re.compile(r"-?(?:0[xX][0-9a-fA-F]+|\d+)")
+_BIN_OP_NAMES = {
+    "add", "sub", "mul", "and", "or", "xor", "shl", "lshr", "ashr",
+    "udiv", "sdiv", "urem", "srem", "fadd", "fsub", "fmul", "fdiv",
+}
+_BIN_OP_FLAGS = {
+    "nuw", "nsw", "exact", "disjoint", "nneg",
+    "fast", "nnan", "ninf", "nsz", "arcp", "contract", "afn", "reassoc",
+}
+_FAST_MATH_FLAGS = {
+    "fast", "nnan", "ninf", "nsz", "arcp", "contract", "afn", "reassoc",
+}
+
+
+def _fixed_vector_elem_width(type_token):
+    """Element width ``W`` of a fixed integer vector type ``<N x iW>``.
+
+    Only fixed integer vectors are recognised; scalable vectors
+    (``<vscale x ...>``), pointer/float vectors and malformed tokens
+    return ``None`` so callers keep the conservative unknown-width path.
+    """
+    m = _FIXED_INT_VECTOR_TYPE_RE.fullmatch((type_token or "").strip())
+    if not m:
         return None
-    if rhs.startswith("phi "):
-        pm = re.match(r"phi\s+(i\d+|ptr|float|double)", rhs)
-        return int_bits(pm.group(1)) if pm else None
-    if rhs.startswith("select "):
+    n, w = int(m.group(1)), int(m.group(2))
+    if n <= 0 or w <= 0:
+        return None
+    return w
+
+
+def _ssa_def_width_from_type(type_token):
+    """Demand-mask width for a scalar integer or fixed integer vector type.
+
+    For a fixed vector ``<N x iW>`` demand masks are per-element (the
+    lane union is folded into the mask), so its width is ``W``.
+    """
+    w = int_bits(type_token)
+    if w is not None:
+        return w
+    return _fixed_vector_elem_width(type_token)
+
+
+def _type_after_to(rhs):
+    matches = list(re.finditer(
+        r"\bto\s+(<[^>]+>|i\d+|ptr|void|half|bfloat|float|double|fp128|"
+        r"x86_fp80|ppc_fp128)(?=\s|$|[,)\]])", rhs or ""))
+    return matches[-1].group(1) if matches else None
+
+
+def _parse_int_const_literal(text):
+    text = (text or "").strip()
+    if text == "true":
+        return 1
+    if text == "false":
+        return 0
+    if not _INT_CONST_RE.fullmatch(text):
+        return None
+    neg = text.startswith("-")
+    body = text[1:] if neg else text
+    try:
+        val = int(body, 16) if body.lower().startswith("0x") else int(body, 10)
+    except ValueError:
+        return None
+    return -val if neg else val
+
+
+def _split_typed_binary_operands(rhs, opname):
+    """Return ``(type_token, [operand1, operand2])`` for a binary op RHS.
+
+    Trailing metadata attachments are ignored; top-level commas inside
+    fixed-vector integer constants are protected by angle depth.
+    """
+    clean = strip_all_metadata(rhs or "").strip()
+    m = re.match(r"^\s*" + re.escape(opname) + r"\b\s*(.*)$", clean, re.S)
+    if not m:
+        return None, []
+    rest = m.group(1)
+    while True:
+        fm = re.match(r"^\s*(?:nuw|nsw|exact|disjoint)\s+", rest)
+        if not fm:
+            break
+        rest = rest[fm.end():]
+    segs = split_top_level(rest)
+    if len(segs) != 2:
+        return None, []
+    toks0 = split_ws_top(segs[0].strip())
+    if not toks0:
+        return None, []
+    typ = toks0[0]
+    val1 = " ".join(toks0[1:]).strip()
+    val2 = segs[1].strip()
+    if not val1 or not val2:
+        return typ, []
+    return typ, [val1, val2]
+
+
+def _fixed_vector_const_mask(expr, elem_w):
+    """Conservative union lane mask of a fixed-vector constant operand.
+
+    Returns ``None`` when ``expr`` is an SSA value (no constant mask),
+    a per-lane OR mask when every lane is an integer constant (or
+    ``zeroinitializer``), and the full element mask ``(1 << W) - 1``
+    whenever any lane is ``undef``/``poison``/a symbolic expression or
+    the constant is otherwise not a recognised integer vector literal.
+    """
+    e = (expr or "").strip()
+    if not e or _SSA_TOKEN_FULL_RE.match(e):
+        return None
+    full = (1 << elem_w) - 1 if elem_w and elem_w > 0 else (1 << 64) - 1
+    if e in ("undef", "poison"):
+        return full
+    if e == "zeroinitializer":
+        return 0
+    sm = re.fullmatch(r"splat\s*\(\s*(i\d+)\s+(.+?)\s*\)", e, re.S)
+    if sm:
+        if int(sm.group(1)[1:]) != elem_w:
+            return full
+        val = _parse_int_const_literal(sm.group(2))
+        if val is None:
+            return full
+        return val & full
+    if e.startswith("<") and e.endswith(">"):
+        inner = e[1:-1].strip()
+        if not inner:
+            return full
+        union = 0
+        for lane in split_top_level(inner):
+            lane = lane.strip()
+            if not lane:
+                return full
+            ltoks = split_ws_top(lane)
+            val = None
+            if len(ltoks) == 2 and re.fullmatch(r"i\d+", ltoks[0]):
+                if int(ltoks[0][1:]) != elem_w:
+                    return full
+                val = _parse_int_const_literal(ltoks[1])
+            elif len(ltoks) == 1:
+                val = _parse_int_const_literal(ltoks[0])
+            if val is None:
+                return full
+            union |= val & full
+        return union
+    # Unrecognised constant expression (symbolic expression, cast expr,
+    # scalar constant, ...) -- stay conservative.
+    return full
+
+
+def _split_instr_operands(rhs, opname):
+    """Split an instruction RHS into top-level typed operand segments."""
+    clean = strip_all_metadata(rhs or "").strip()
+    m = re.match(r"^\s*" + re.escape(opname) + r"\b\s*(.*)$", clean, re.S)
+    if not m:
+        return []
+    rest = m.group(1).strip()
+    return split_top_level(rest) if rest else []
+
+
+def _operand_leading_type(seg):
+    toks = split_ws_top((seg or "").strip())
+    if not toks:
+        return None
+    t = toks[0]
+    if (t == "ptr" or t == "void" or t in FLOAT_TYPES
+            or int_bits(t) is not None or t.startswith("<")):
+        return t
+    return None
+
+
+def _operand_value_text(seg):
+    typ = _operand_leading_type(seg)
+    seg = (seg or "").strip()
+    if typ is None:
+        return seg
+    toks = split_ws_top(seg)
+    return " ".join(toks[1:]).strip() if len(toks) > 1 else ""
+
+
+def _operand_value_is_int_const(seg):
+    val = _operand_value_text(seg)
+    return bool(val) and _parse_int_const_literal(val) is not None
+
+
+def _operand_full_mask_from_type(seg):
+    typ = _operand_leading_type(seg)
+    if typ is None:
+        return None
+    w = _ssa_def_width_from_type(typ)
+    if w is None or w <= 0:
+        return None
+    return (1 << w) - 1
+
+
+def _rhs_has_vector_type(rhs):
+    return bool(re.search(r"<\s*(?:vscale\s*x\s*)?\d+\s*x\s*", rhs or ""))
+
+
+def ssa_width_from_def(rhs):
+    """Bit width of the SSA defined by an RHS expression, or None (ptr).
+
+    Fixed integer vectors ``<N x iW>`` report their element width ``W``
+    because demanded-bit masks are per element (lane unions are folded
+    into that mask).  Scalable vectors remain ``None`` so ``full_mask``
+    keeps the conservative 64-bit fallback.
+    """
+    rhs = (rhs or "").strip()
+    toks = split_ws_top(rhs)
+    op = toks[0] if toks else ""
+    if op in _BIN_OP_NAMES:
+        i = 1
+        while i < len(toks) and toks[i] in _BIN_OP_FLAGS:
+            i += 1
+        if i < len(toks):
+            return _ssa_def_width_from_type(toks[i])
+        return None
+    if op in ("trunc", "zext", "sext", "fptrunc", "fpext", "ptrtoint",
+              "inttoptr", "bitcast", "addrspacecast"):
+        return _ssa_def_width_from_type(_type_after_to(rhs))
+    if op == "freeze":
+        return _ssa_def_width_from_type(toks[1]) if len(toks) > 1 else None
+    if op == "phi":
+        return _ssa_def_width_from_type(toks[1]) if len(toks) > 1 else None
+    if op == "select":
+        clean = strip_all_metadata(rhs)
+        rest = re.sub(r"^select\b\s*", "", clean).strip()
+        segs = split_top_level(rest)
+        if len(segs) >= 2:
+            stoks = split_ws_top(segs[1])
+            j = 0
+            while j < len(stoks) and stoks[j] in _FAST_MATH_FLAGS:
+                j += 1
+            if j < len(stoks):
+                return _ssa_def_width_from_type(stoks[j])
         sm = re.match(r"select\s+i1\s+[^,]+,\s*(i\d+|ptr)", rhs)
         return int_bits(sm.group(1)) if sm else None
-    if rhs.startswith("icmp") or rhs.startswith("fcmp"):
+    if op in ("icmp", "fcmp"):
         return 1
-    if re.match(r"load\b", rhs):
+    if op == "load":
         segs = split_top_level(rhs[len("load"):].strip())
         if segs:
             _mods, typ, _rest = _mem_type_and_mods(segs[0])
-            return int_bits(typ)
+            return _ssa_def_width_from_type(typ)
         return None
     if "call " in rhs or rhs.startswith("call") or " invoke" in rhs:
         # ret type: token before callee / for indirect calls the type list
@@ -4369,17 +4583,29 @@ def ssa_width_from_def(rhs):
         if cm:
             prefix = rhs[:cm.start()]
             prefix = re.sub(r"^\S+\s+(?:tail\s+|musttail\s+|notail\s+)?call\b", "", prefix)
-            toks = [t for t in cp.split_ws_top(prefix)
-                    if t not in cp.CC_TOKENS and t.split("(", 1)[0] not in cp.NON_TYPE_TOKENS
-                    and not t.startswith("#")]
-            if toks:
-                return int_bits(toks[-1])
+            call_toks = [t for t in cp.split_ws_top(prefix)
+                         if t not in cp.CC_TOKENS and t.split("(", 1)[0] not in cp.NON_TYPE_TOKENS
+                         and not t.startswith("#")]
+            if call_toks:
+                return _ssa_def_width_from_type(call_toks[-1])
         return None
-    if rhs.startswith("alloca"):
+    if op in ("insertelement", "shufflevector", "extractelement"):
+        segs = _split_instr_operands(rhs, op)
+        if segs:
+            vec_w = _fixed_vector_elem_width(_operand_leading_type(segs[0]))
+            if vec_w is not None:
+                return vec_w
+            # Fallback for malformed/hand-written operands: parse the
+            # leading vector type token directly.
+            tm = re.match(r"<[^>]+>", rhs[len(op):].strip())
+            if tm:
+                return _fixed_vector_elem_width(tm.group(0))
         return None
-    if rhs.startswith("getelementptr"):
+    if op == "alloca":
         return None
-    if rhs.startswith("extractvalue") or rhs.startswith("extractelement"):
+    if op == "getelementptr":
+        return None
+    if op == "extractvalue":
         return None
     return None
 
@@ -4726,11 +4952,18 @@ def demanded_bits_in_function(body_lines, tracked_results,
             if not dres:
                 continue
             if op == "trunc":
-                tm = re.search(r"\bto\s+i(\d+)\b", rhs)
-                if tm:
-                    kmask = (1 << int(tm.group(1))) - 1
+                k_w = _ssa_def_width_from_type(_type_after_to(rhs))
+                if k_w is not None and k_w > 0:
+                    kmask = (1 << k_w) - 1
                     for o in operands:
                         if add_demand(o, dres & kmask):
+                            changed = True
+                else:
+                    # Unknown/scalable result width: never drop observed
+                    # demand; pass the full source width conservatively.
+                    for o in operands:
+                        fm = full_mask(o)
+                        if fm and add_demand(o, fm):
                             changed = True
             elif op in ("zext", "sext"):
                 for o in operands:
@@ -4742,17 +4975,115 @@ def demanded_bits_in_function(body_lines, tracked_results,
                     if add_demand(o, dres):
                         changed = True
             elif op == "and":
-                cval = const_after_comma(rhs)
-                # constant may also be the first operand: 'and i32 255, %x'
-                first_const = re.search(r"and\s+(?:\S+\s+)*?(i\d+)\s+(-?\d+)\s*,", rhs)
-                mask = dres
-                if cval is not None:
-                    mask = dres & (cval & ((1 << 256) - 1))
-                elif first_const:
-                    mask = dres & int(first_const.group(2))
+                clean_rhs = strip_all_metadata(rhs)
+                type_tok, and_vals = _split_typed_binary_operands(rhs, "and")
+                vec_w = (_fixed_vector_elem_width(type_tok)
+                         if type_tok is not None else None)
+                is_vector_rhs = (
+                    _rhs_has_vector_type(clean_rhs)
+                    or vec_w is not None
+                    or (type_tok is not None
+                        and type_tok.lstrip().startswith("<")))
+                if is_vector_rhs:
+                    # Once any operand involves a vector type, never
+                    # fall through to the scalar constant regexes: an
+                    # unparsed vector literal could otherwise match a
+                    # lane constant (e.g. ``i32 255,`` -> 0xff) and
+                    # silently drop high demanded bits.
+                    if vec_w is not None and len(and_vals) == 2:
+                        const_masks = []
+                        parse_failed = False
+                        for val in and_vals:
+                            if not (val or "").strip():
+                                parse_failed = True
+                                break
+                            cm = _fixed_vector_const_mask(val, vec_w)
+                            if cm is not None:
+                                const_masks.append(cm)
+                        if parse_failed:
+                            mask = dres
+                        elif const_masks:
+                            union = 0
+                            for cm in const_masks:
+                                union |= cm
+                            mask = dres & union
+                        else:
+                            mask = dres
+                    else:
+                        # Failed split, scalable or non-integer vector:
+                        # keep conservative.
+                        mask = dres
+                else:
+                    cval = const_after_comma(rhs)
+                    # constant may also be the first operand: 'and i32 255, %x'
+                    first_const = re.search(
+                        r"and\s+(?:\S+\s+)*?(i\d+)\s+(-?\d+)\s*,", rhs)
+                    mask = dres
+                    if cval is not None:
+                        mask = dres & (cval & ((1 << 256) - 1))
+                    elif first_const:
+                        mask = dres & int(first_const.group(2))
                 for o in operands:
                     if add_demand(o, mask):
                         changed = True
+            elif op in ("insertelement", "shufflevector", "extractelement"):
+                segs = _split_instr_operands(rhs, op)
+                vec_w = None
+                if segs:
+                    vec_w = _fixed_vector_elem_width(
+                        _operand_leading_type(segs[0]))
+                if op == "insertelement" and len(segs) == 3 and vec_w is not None:
+                    # Conservative union: both the incoming vector and
+                    # the inserted scalar can contribute any observed
+                    # result element bit; propagate dres to both.
+                    for seg in (segs[0], segs[1]):
+                        for o in _ssa_tokens(seg):
+                            if add_demand(o, dres):
+                                changed = True
+                    idx_mask = _operand_full_mask_from_type(segs[2])
+                    for o in _ssa_tokens(segs[2]):
+                        im = (idx_mask if idx_mask is not None
+                              else full_mask(o))
+                        if im and add_demand(o, im):
+                            changed = True
+                elif op == "shufflevector" and len(segs) == 3 and vec_w is not None:
+                    # Any result lane may come from either input vector;
+                    # demand all observed element bits on both.
+                    for seg in (segs[0], segs[1]):
+                        for o in _ssa_tokens(seg):
+                            if add_demand(o, dres):
+                                changed = True
+                    idx_mask = _operand_full_mask_from_type(segs[2])
+                    for o in _ssa_tokens(segs[2]):
+                        im = (idx_mask if idx_mask is not None
+                              else full_mask(o))
+                        if im and add_demand(o, im):
+                            changed = True
+                elif op == "extractelement" and len(segs) == 2 and vec_w is not None:
+                    # With an unknown/dynamic lane index, conservatively
+                    # demand the full element width from the vector (in
+                    # addition to dres); the index operand itself gets
+                    # its full index width.
+                    if _operand_value_is_int_const(segs[1]):
+                        vec_mask = dres
+                    else:
+                        vec_mask = dres | ((1 << vec_w) - 1)
+                    for o in _ssa_tokens(segs[0]):
+                        if vec_mask and add_demand(o, vec_mask):
+                            changed = True
+                    idx_mask = _operand_full_mask_from_type(segs[1])
+                    for o in _ssa_tokens(segs[1]):
+                        im = (idx_mask if idx_mask is not None
+                              else full_mask(o))
+                        if im and add_demand(o, im):
+                            changed = True
+                else:
+                    # Scalable/unknown vector or unrecognised shape:
+                    # never drop observed demand.
+                    for o in operands:
+                        fm = full_mask(o)
+                        if fm and add_demand(o, fm):
+                            changed = True
             elif op == "shl":
                 cval = const_after_comma(rhs)
                 sh = cval if cval is not None else None
@@ -4775,10 +5106,42 @@ def demanded_bits_in_function(body_lines, tracked_results,
                     fm = full_mask(o)
                     if fm and add_demand(o, fm):
                         changed = True
-            elif op in ("select", "phi", "freeze", "bitcast"):
+            elif op == "select":
+                # The condition operand is i1 or <N x i1>: only bit 0
+                # of each lane is observable, never the value-width
+                # result demand ``dres``.  The true/false arms receive
+                # the result demand.
+                segs = _split_instr_operands(rhs, "select")
+                if len(segs) == 3:
+                    for o in _ssa_tokens(segs[0]):
+                        if add_demand(o, 1):
+                            changed = True
+                    for seg in (segs[1], segs[2]):
+                        for o in _ssa_tokens(seg):
+                            if add_demand(o, dres):
+                                changed = True
+                else:
+                    # Unrecognised shape: conservatively pass both the
+                    # condition bit and the full result demand.
+                    for o in operands:
+                        if add_demand(o, dres | 1):
+                            changed = True
+            elif op in ("phi", "freeze"):
                 for o in operands:
                     if add_demand(o, dres):
                         changed = True
+            elif op == "bitcast":
+                if _rhs_has_vector_type(rhs):
+                    # Vector<->scalar or lane-width-changing bitcasts
+                    # remap bit positions; demand full source widths.
+                    for o in operands:
+                        fm = full_mask(o)
+                        if fm and add_demand(o, fm):
+                            changed = True
+                else:
+                    for o in operands:
+                        if add_demand(o, dres):
+                            changed = True
             elif op in ("icmp", "fcmp"):
                 if dres:
                     for o in operands:
