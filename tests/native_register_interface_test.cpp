@@ -4233,6 +4233,241 @@ bool testCallsiteIndirectParamsAndReturnsEndToEnd() {
                    module, "module failed verifier after indirect callsite hint");
 }
 
+// 纯间接尾调用跳板（`movq (%rcx), %rax; jmpq *%rax`）+ CallsiteHints：
+// params 必须把完全未触碰的 ForwardedEntry RDI/RSI/RDX 经 refreshCallsiteShapes
+// 传播成跳板入口形参并转发给间接调用；显式 returns: [] 必须把跳板与间接调用
+// 都定为 void，不能残留 RAX 返回槽或 clobber_read。post-rewrite-peephole 再把
+// 函数指针加载从 load i64+inttoptr 提升为 load ptr，保住指针 provenance。
+bool testIndirectTailTrampolineHintsForwardParamsAndVoidReturn() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-indirect-tail-trampoline-hint", context);
+  attachTestAbiWithInputs(module, {"RDI", "RSI", "RDX", "RCX"});
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  auto *voidType = llvm::Type::getVoidTy(context);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rsi = createRegisterGlobal(module, "RSI");
+  llvm::GlobalVariable *rdx = createRegisterGlobal(module, "RDX");
+  llvm::GlobalVariable *rcx = createRegisterGlobal(module, "RCX");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+
+  llvm::Function *trampoline = llvm::Function::Create(
+      llvm::FunctionType::get(voidType, {}, false),
+      llvm::GlobalValue::InternalLinkage, "indirect_tail_trampoline", module);
+  llvm::IRBuilder<> builder(
+      llvm::BasicBlock::Create(context, "entry", trampoline));
+  llvm::Value *rcxValue = loadRegister(builder, rcx, "RCX", "rcx.value");
+  llvm::Value *ramPointer =
+      builder.CreateIntToPtr(rcxValue, ptrType, "ram.ptr");
+  llvm::LoadInst *fpBits =
+      builder.CreateLoad(i64Type, ramPointer, "fp.bits");
+  storeRegister(builder, rax, fpBits, "RAX");
+  llvm::Value *fnPointer =
+      builder.CreateIntToPtr(fpBits, ptrType, "fn.ptr");
+  llvm::CallInst *tail = builder.CreateCall(
+      llvm::FunctionType::get(voidType, {}, false), fnPointer);
+  tail->setTailCall(true);
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeCallsiteHint hint;
+  hint.Caller = "indirect_tail_trampoline";
+  hint.Block = "entry";
+  hint.Indirect = true;
+  hint.Occurrence = 0;
+  hint.Params = std::vector<notdec::bin2llvm::NativeRegisterSlotSpec>{
+      {"RDI", 64}, {"RSI", 64}, {"RDX", 64}};
+  hint.Returns = std::vector<notdec::bin2llvm::NativeRegisterSlotSpec>{};
+
+  notdec::bin2llvm::NativeLocalRegisterSSAOptions localOptions;
+  localOptions.CallsiteHints = {hint};
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module, localOptions);
+  // Phase 1 固化的 !notdec.callsite_indirect_returns_hint 必须单独驱动
+  // Phase 2：即使不把 CallsiteHints 再传一次，间接调用也不能落回 ABI 返回槽。
+  notdec::bin2llvm::NativeRegisterDemandOptions demandOptions;
+  notdec::bin2llvm::NativeRegisterDemandSummary demand =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module, demandOptions);
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteOptions rewriteOptions;
+  rewriteOptions.CallsiteHints = localOptions.CallsiteHints;
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module,
+                                                          rewriteOptions);
+
+  bool ok = expect(demand.IrUnchanged,
+                   "indirect trampoline demand analysis modified the module");
+  bool sawTrampolineShape = false;
+  for (const notdec::bin2llvm::NativeRegisterDemandShapeFacts &shape :
+       demand.Shapes) {
+    if (shape.FunctionName != "indirect_tail_trampoline") {
+      continue;
+    }
+    sawTrampolineShape = true;
+    ok &= expect(shape.Params == 4,
+                 "demand shape did not see the hinted forwarded params");
+    ok &= expect(shape.Returns == 0,
+                 "demand shape kept a return slot despite returns: []");
+  }
+  ok &= expect(sawTrampolineShape,
+               "demand summary is missing the trampoline shape");
+  ok &= expect(summary.RemainingBoundaryNodes == 0,
+               "indirect trampoline rewrite left boundary nodes");
+  trampoline = module.getFunction("indirect_tail_trampoline");
+  ok &= expect(trampoline != nullptr, "indirect tail trampoline disappeared");
+  if (trampoline == nullptr) {
+    return false;
+  }
+  ok &= expect(trampoline->getReturnType()->isVoidTy(),
+               "explicit returns: [] did not force the trampoline void");
+  ok &= expect(trampoline->arg_size() == 4,
+               "trampoline did not expose RDI/RSI/RDX/RCX entry params");
+  const llvm::CallBase *indirectTailCall = nullptr;
+  for (const llvm::Instruction &inst : llvm::instructions(*trampoline)) {
+    const auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+    if (call != nullptr && call->getCalledFunction() == nullptr &&
+        !notdec::bin2llvm::parseNativeRegisterBoundary(*call).has_value()) {
+      indirectTailCall = call;
+    }
+  }
+  ok &= expect(indirectTailCall != nullptr,
+               "typed indirect tail call disappeared");
+  if (indirectTailCall != nullptr) {
+    ok &= expect(indirectTailCall->isTailCall(),
+                 "typed indirect trampoline lost its tail-call marker");
+    ok &= expect(indirectTailCall->getType()->isVoidTy(),
+                 "explicit returns: [] did not force the indirect call void");
+    ok &= expect(indirectTailCall->arg_size() == 3,
+                 "hint params were not forwarded as three call arguments");
+    if (indirectTailCall->arg_size() == 3 && trampoline->arg_size() == 4) {
+      for (unsigned index = 0; index < 3; ++index) {
+        ok &= expect(
+            indirectTailCall->getArgOperand(index) ==
+                trampoline->getArg(index),
+            "hinted param was not forwarded from the trampoline entry arg");
+      }
+    }
+  }
+  for (const llvm::Instruction &inst : llvm::instructions(*trampoline)) {
+    ok &= expect(!instructionTouchesRegister(inst, rdi) &&
+                     !instructionTouchesRegister(inst, rsi) &&
+                     !instructionTouchesRegister(inst, rdx) &&
+                     !instructionTouchesRegister(inst, rcx) &&
+                     !instructionTouchesRegister(inst, rax),
+                 "indirect trampoline kept a register interface access");
+  }
+
+  notdec::bin2llvm::NativeRegisterPostRewritePeepholeSummary peephole =
+      notdec::bin2llvm::runNativeRegisterPostRewritePeephole(module);
+  ok &= expect(peephole.FunctionPointerLoadsLifted == 1,
+               "indirect call target load was not lifted to load ptr");
+  bool hasPointerTargetLoad = false;
+  for (const llvm::Instruction &inst : llvm::instructions(*trampoline)) {
+    const auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst);
+    if (load != nullptr && load->getType()->isPointerTy()) {
+      hasPointerTargetLoad = true;
+    }
+  }
+  ok &= expect(hasPointerTargetLoad,
+               "indirect call target is still loaded as an integer");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after indirect tail trampoline hint");
+}
+
+// Phase 3 仅靠 Phase 1 固化的 !notdec.callsite_indirect_returns_hint 启动
+// （不传 Options.CallsiteHints）：returns: [] 必须强制 void，非空 returns
+// 也必须照常生效，且 finalize 后临时 metadata 清理干净。
+bool testIndirectReturnHintMetadataOnlyPhase3() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-indirect-returns-metadata-only", context);
+  attachTestAbi(module);
+  (void)createRegisterGlobal(module, "RDI");
+  (void)createRegisterGlobal(module, "RAX");
+  auto *voidType = llvm::Type::getVoidTy(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *functionPointer = new llvm::GlobalVariable(
+      module, ptrType, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "metadata_indirect_fp");
+  llvm::FunctionType *callType =
+      llvm::FunctionType::get(voidType, {}, false);
+
+  auto makeCaller = [&](llvm::StringRef name) {
+    llvm::Function *caller = llvm::Function::Create(
+        callType, llvm::GlobalValue::InternalLinkage, name, module);
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", caller));
+    builder.CreateCall(callType, functionPointer, {});
+    builder.CreateRetVoid();
+    return caller;
+  };
+  makeCaller("metadata_void_caller");
+  makeCaller("metadata_ret_caller");
+
+  notdec::bin2llvm::NativeCallsiteHint voidHint;
+  voidHint.Caller = "metadata_void_caller";
+  voidHint.Block = "entry";
+  voidHint.Indirect = true;
+  voidHint.Occurrence = 0;
+  voidHint.Returns =
+      std::vector<notdec::bin2llvm::NativeRegisterSlotSpec>{};
+  notdec::bin2llvm::NativeCallsiteHint retHint;
+  retHint.Caller = "metadata_ret_caller";
+  retHint.Block = "entry";
+  retHint.Indirect = true;
+  retHint.Occurrence = 0;
+  retHint.Returns = std::vector<notdec::bin2llvm::NativeRegisterSlotSpec>{
+      {"RAX", 64}};
+
+  notdec::bin2llvm::NativeLocalRegisterSSAOptions localOptions;
+  localOptions.CallsiteHints = {voidHint, retHint};
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module, localOptions);
+  const bool metadataPresentBefore = moduleHasInstructionMetadata(
+      module, "notdec.callsite_indirect_returns_hint");
+
+  // 故意不填 rewriteOptions.CallsiteHints：Phase 3 只能依赖 metadata。
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteOptions rewriteOptions;
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module,
+                                                          rewriteOptions);
+
+  auto findIndirectCall = [&](llvm::StringRef name) -> const llvm::CallBase * {
+    llvm::Function *function = module.getFunction(name);
+    if (function == nullptr) {
+      return nullptr;
+    }
+    for (const llvm::Instruction &inst : llvm::instructions(*function)) {
+      const auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+      if (call != nullptr && call->getCalledFunction() == nullptr) {
+        return call;
+      }
+    }
+    return nullptr;
+  };
+  const llvm::CallBase *voidCall = findIndirectCall("metadata_void_caller");
+  const llvm::CallBase *retCall = findIndirectCall("metadata_ret_caller");
+  bool ok = expect(metadataPresentBefore,
+                   "Phase 1 did not attach indirect returns hint metadata");
+  ok &= expect(summary.RemainingBoundaryNodes == 0,
+               "metadata-only Phase 3 rewrite left boundary nodes");
+  ok &= expect(voidCall != nullptr,
+               "metadata returns: [] indirect call disappeared");
+  ok &= expect(retCall != nullptr,
+               "metadata returns RAX indirect call disappeared");
+  if (voidCall != nullptr) {
+    ok &= expect(voidCall->getFunctionType()->getReturnType()->isVoidTy(),
+                 "metadata returns: [] did not force void return type");
+  }
+  if (retCall != nullptr) {
+    ok &= expect(retCall->getFunctionType()->getReturnType() == i64Type,
+                 "metadata returns RAX did not force i64 return type");
+  }
+  ok &= expect(!moduleHasInstructionMetadata(
+                   module, "notdec.callsite_indirect_returns_hint"),
+               "!notdec.callsite_indirect_returns_hint survived finalize");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after metadata-only indirect returns");
+}
+
 // 外部函数声明第 3 个固定输入槽 RDX 的值直接来自前一次内部调用 pair_callee
 // 的 RDX 返回值：Phase 1 的证据和 Phase 3 的调用点都不允许把这条 call_out
 // 来源当成 clobber 丢掉，否则 RDX 实参退化成 %RDX.arg.gap_read。
@@ -11579,6 +11814,8 @@ int main() {
   ok &= testPinnedSignaturesEndToEnd();
   ok &= testCallsiteVarArgHintIntZeroEndToEnd();
   ok &= testCallsiteIndirectParamsAndReturnsEndToEnd();
+  ok &= testIndirectTailTrampolineHintsForwardParamsAndVoidReturn();
+  ok &= testIndirectReturnHintMetadataOnlyPhase3();
   ok &= testTwoLevelVcallIndirectTailAndDirectPassesRdi();
   ok &= testTwoLevelVcallZeroOffsetSlotPassesRdi();
   ok &= testTwoLevelVcallRsiWithUsedRdiPassesTwoArgs();

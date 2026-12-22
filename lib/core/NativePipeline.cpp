@@ -382,6 +382,7 @@ bool runRegisterDemandAnalysisStage(const NativeStageConfig &Stage,
           : Config.ResolvedExternalPrototypes;
   Options.ExternalPrototypes = Context.ExternalPrototypes;
   Options.PinnedSignatures = Context.PinnedSignatures;
+  Options.CallsiteHints = Context.CallsiteHints;
   Options.ForcedExternalAbiFunctions = Context.ForcedExternalAbiFunctions;
   Options.ForcedInternalAbiFunctions = Context.ForcedInternalAbiFunctions;
   for (const std::string &Register : Config.IgnoredRegisters) {

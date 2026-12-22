@@ -799,6 +799,14 @@ readNativeIndirectInputMetadata(llvm::Module &module);
 
 void removeNativeIndirectInputMetadata(llvm::Module &module);
 
+// 局部 SSA -> Phase 2/3 的间接调用返回槽提示交接。metadata 存在即表示用户
+// 显式写了 `returns`；空槽列表表示 `returns: []`（void 返回）。
+void attachCallsiteIndirectReturnHintMetadata(
+    llvm::Module &module, llvm::ArrayRef<NativeCallsiteHint> hints);
+
+std::optional<std::vector<NativeRegisterSlotSpec>>
+readCallsiteIndirectReturnHintMetadata(const llvm::CallBase &call);
+
 void inferIndirectCallInputs(
     const NativeRegisterSummary &baseSummary,
     std::map<const llvm::CallBase *,

@@ -992,6 +992,7 @@ void removeCallsiteStackPointerOffsetMetadata(llvm::Module &module) {
 void removeCallsiteVarArgHintMetadata(llvm::Module &module) {
   static constexpr const char *kTempMetadataNames[] = {
       "notdec.callsite_vararg_hint",
+      "notdec.callsite_indirect_returns_hint",
       "notdec.vararg_forwarded_entry",
       "notdec.vararg_tail_inputs",
   };
@@ -1755,7 +1756,9 @@ private:
 
     // 用户显式给出的间接调用 params/returns 最后覆写：params 在局部 SSA
     // metadata 缺失时（例如直接从 Phase 2/3 快照起跑）也能生效；returns
-    // 包括显式空列表 []，必须压过保守返回槽补全与尾调用继承。
+    // 包括显式空列表 []，必须压过保守返回槽补全与尾调用继承。Phase 1 固化
+    // 的 !notdec.callsite_indirect_returns_hint 在没有 Options.CallsiteHints
+    // 时（仅靠 metadata 启动 Phase 3）同样要生效。
     for (llvm::Function &function : Module) {
       if (function.isDeclaration()) {
         continue;
@@ -1767,18 +1770,27 @@ private:
         }
         const NativeCallsiteHint *hint =
             findCallsiteHint(*call, Options.CallsiteHints);
-        if (hint == nullptr ||
-            (!hint->Params.has_value() && !hint->Returns.has_value())) {
+        const bool hasHintParams =
+            hint != nullptr && hint->Params.has_value();
+        const bool hasHintReturns =
+            hint != nullptr && hint->Returns.has_value();
+        std::optional<std::vector<NativeRegisterSlotSpec>> metadataReturns;
+        if (!hasHintReturns) {
+          metadataReturns = readCallsiteIndirectReturnHintMetadata(*call);
+        }
+        if (!hasHintParams && !hasHintReturns && !metadataReturns.has_value()) {
           continue;
         }
         SignatureShape &shape = IndirectCallShapes[call];
-        if (hint->Params.has_value()) {
+        if (hasHintParams) {
           // 用户槽带显式宽度；Phase 1 metadata 只保留寄存器名，直接按提示
           // 重建才能保留宽度。
           (void)buildSlotsFromSpecs(*hint->Params, shape.Params);
         }
-        if (hint->Returns.has_value()) {
+        if (hasHintReturns) {
           (void)buildSlotsFromSpecs(*hint->Returns, shape.Returns);
+        } else if (metadataReturns.has_value()) {
+          (void)buildSlotsFromSpecs(*metadataReturns, shape.Returns);
         }
       }
     }
@@ -1996,6 +2008,7 @@ private:
         Options.ExternalPrototypesJsonPath;
     demandOptions.ExternalPrototypes = Options.ExternalPrototypes;
     demandOptions.PinnedSignatures = Options.PinnedSignatures;
+    demandOptions.CallsiteHints = Options.CallsiteHints;
     demandOptions.ForcedExternalAbiFunctions =
         Options.ForcedExternalAbiFunctions;
     demandOptions.ForcedInternalAbiFunctions =

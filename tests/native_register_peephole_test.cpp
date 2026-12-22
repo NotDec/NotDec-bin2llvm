@@ -2114,6 +2114,250 @@ bool testIntToPtrFromIntegerOrZeroPhiNotRecovered() {
                   "module failed verifier after unrelated inttoptr skip");
 }
 
+// 函数指针加载提升：外部内存槽（函数内无 store）的
+// `load i64 -> inttoptr -> call` 提升为 `load ptr -> call`；被 store i64
+// 写过的本地槽保持原样，避免 store i64 + load ptr 的 provenance 风险。
+bool testFunctionPointerLoadLiftAndStoreGuard() {
+  llvm::LLVMContext context;
+  llvm::Module module("post-rewrite-fnptr-load-lift", context);
+  module.setDataLayout("e-p:64:64:64");
+  auto *voidType = llvm::Type::getVoidTy(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *callType = llvm::FunctionType::get(voidType, {}, false);
+
+  llvm::Function *externalSlot = llvm::Function::Create(
+      llvm::FunctionType::get(voidType, {ptrType}, false),
+      llvm::GlobalValue::ExternalLinkage, "fnptr_external_slot", module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", externalSlot));
+    llvm::Value *bits =
+        builder.CreateLoad(i64Type, externalSlot->getArg(0), "fn.bits");
+    llvm::Value *fp = builder.CreateIntToPtr(bits, ptrType, "fn.ptr");
+    llvm::CallInst *call = builder.CreateCall(callType, fp);
+    call->setTailCall(true);
+    builder.CreateRetVoid();
+  }
+
+  llvm::Function *storedSlot = llvm::Function::Create(
+      callType, llvm::GlobalValue::ExternalLinkage, "fnptr_stored_slot",
+      module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", storedSlot));
+    llvm::AllocaInst *slot =
+        builder.CreateAlloca(i64Type, nullptr, "fn.slot");
+    builder.CreateStore(llvm::ConstantInt::get(i64Type, 42), slot);
+    llvm::Value *bits = builder.CreateLoad(i64Type, slot, "fn.bits");
+    llvm::Value *fp = builder.CreateIntToPtr(bits, ptrType, "fn.ptr");
+    builder.CreateCall(callType, fp);
+    builder.CreateRetVoid();
+  }
+
+  auto summary = notdec::bin2llvm::runNativeRegisterPostRewritePeephole(module);
+
+  const llvm::CallBase *externalCall = nullptr;
+  for (const llvm::Instruction &inst : llvm::instructions(*externalSlot)) {
+    if (const auto *call = llvm::dyn_cast<llvm::CallBase>(&inst)) {
+      externalCall = call;
+    }
+  }
+  const llvm::CallBase *storedCall = nullptr;
+  for (const llvm::Instruction &inst : llvm::instructions(*storedSlot)) {
+    if (const auto *call = llvm::dyn_cast<llvm::CallBase>(&inst)) {
+      storedCall = call;
+    }
+  }
+  bool externalCalleeIsPtrLoad = false;
+  if (externalCall != nullptr) {
+    auto *load = llvm::dyn_cast<llvm::LoadInst>(
+        externalCall->getCalledOperand()->stripPointerCasts());
+    externalCalleeIsPtrLoad =
+        load != nullptr && load->getType()->isPointerTy();
+  }
+  bool storedCalleeStillIntToPtr = false;
+  if (storedCall != nullptr) {
+    storedCalleeStillIntToPtr =
+        llvm::isa<llvm::IntToPtrInst>(
+            storedCall->getCalledOperand()->stripPointerCasts());
+  }
+  return expect(summary.FunctionPointerLoadsLifted == 1,
+                "function pointer load lift count mismatch") &&
+         expect(externalCalleeIsPtrLoad,
+                "external function pointer load was not lifted to ptr") &&
+         expect(storedCalleeStillIntToPtr,
+                "stored i64 slot must not be lifted to load ptr") &&
+         verifyOk(module,
+                  "module failed verifier after function pointer load lift");
+}
+
+// 共享同一 `inttoptr(load i64)` 的两个间接调用：提升时同一 inttoptr 只能
+// erase 一次，不能因重复 erase 触发 UAF；两个调用都要改指向新的 `load ptr`。
+bool testFunctionPointerLoadLiftSharedIntToPtr() {
+  llvm::LLVMContext context;
+  llvm::Module module("post-rewrite-fnptr-shared-inttoptr", context);
+  module.setDataLayout("e-p:64:64:64");
+  auto *voidType = llvm::Type::getVoidTy(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *callType = llvm::FunctionType::get(voidType, {}, false);
+
+  llvm::Function *function = llvm::Function::Create(
+      llvm::FunctionType::get(voidType, {ptrType}, false),
+      llvm::GlobalValue::ExternalLinkage, "fnptr_shared_inttoptr", module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", function));
+    llvm::Value *bits =
+        builder.CreateLoad(i64Type, function->getArg(0), "fn.bits");
+    llvm::Value *fp = builder.CreateIntToPtr(bits, ptrType, "fn.ptr");
+    builder.CreateCall(callType, fp);
+    builder.CreateCall(callType, fp);
+    builder.CreateRetVoid();
+  }
+
+  auto summary = notdec::bin2llvm::runNativeRegisterPostRewritePeephole(module);
+
+  unsigned indirectCalls = 0;
+  unsigned pointerTargetLoads = 0;
+  bool hasIntToPtr = false;
+  for (const llvm::Instruction &inst : llvm::instructions(*function)) {
+    if (const auto *intToPtr = llvm::dyn_cast<llvm::IntToPtrInst>(&inst)) {
+      (void)intToPtr;
+      hasIntToPtr = true;
+    }
+    if (const auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst)) {
+      if (load->getType()->isPointerTy()) {
+        ++pointerTargetLoads;
+      }
+    }
+    if (const auto *call = llvm::dyn_cast<llvm::CallBase>(&inst)) {
+      if (call->getCalledFunction() != nullptr) {
+        continue;
+      }
+      ++indirectCalls;
+      auto *load = llvm::dyn_cast<llvm::LoadInst>(
+          call->getCalledOperand()->stripPointerCastsSameRepresentation());
+      if (load == nullptr || !load->getType()->isPointerTy()) {
+        return expect(false,
+                      "shared inttoptr indirect call was not lifted to load ptr");
+      }
+    }
+  }
+  return expect(summary.FunctionPointerLoadsLifted == 1,
+                "shared function pointer load lift count mismatch") &&
+         expect(indirectCalls == 2,
+                "shared inttoptr indirect calls disappeared") &&
+         expect(pointerTargetLoads == 1,
+                "shared function pointer load was not lifted exactly once") &&
+         expect(!hasIntToPtr,
+                "shared inttoptr survived function pointer load lift") &&
+         verifyOk(module,
+                  "module failed verifier after shared inttoptr lift");
+}
+
+// 逃逸 alloca（地址被 store 到外部指针）再被外部指针上的 `store i64` 写入：
+// 逃逸 alloca 与外部指针保守视为可能别名，不得提升 load。
+bool testFunctionPointerLoadLiftEscapedAllocaGuard() {
+  llvm::LLVMContext context;
+  llvm::Module module("post-rewrite-fnptr-escaped-alloca", context);
+  module.setDataLayout("e-p:64:64:64");
+  auto *voidType = llvm::Type::getVoidTy(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *callType = llvm::FunctionType::get(voidType, {}, false);
+
+  llvm::Function *function = llvm::Function::Create(
+      llvm::FunctionType::get(voidType, {ptrType}, false),
+      llvm::GlobalValue::ExternalLinkage, "fnptr_escaped_alloca_store", module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", function));
+    llvm::AllocaInst *slot = builder.CreateAlloca(i64Type, nullptr, "fn.slot");
+    llvm::Value *alias = function->getArg(0);
+    builder.CreateStore(slot, alias);
+    builder.CreateStore(llvm::ConstantInt::get(i64Type, 42), alias);
+    llvm::Value *bits = builder.CreateLoad(i64Type, slot, "fn.bits");
+    llvm::Value *fp = builder.CreateIntToPtr(bits, ptrType, "fn.ptr");
+    builder.CreateCall(callType, fp);
+    builder.CreateRetVoid();
+  }
+
+  auto summary = notdec::bin2llvm::runNativeRegisterPostRewritePeephole(module);
+
+  const llvm::CallBase *indirectCall = nullptr;
+  for (const llvm::Instruction &inst : llvm::instructions(*function)) {
+    if (const auto *call = llvm::dyn_cast<llvm::CallBase>(&inst)) {
+      if (call->getCalledFunction() == nullptr) {
+        indirectCall = call;
+      }
+    }
+  }
+  bool calleeStillIntToPtr = false;
+  if (indirectCall != nullptr) {
+    calleeStillIntToPtr =
+        llvm::isa<llvm::IntToPtrInst>(
+            indirectCall->getCalledOperand()->stripPointerCastsSameRepresentation());
+  }
+  return expect(summary.FunctionPointerLoadsLifted == 0,
+                "escaped alloca slot must not be lifted to load ptr") &&
+         expect(calleeStillIntToPtr,
+                "escaped alloca indirect call lost its inttoptr") &&
+         verifyOk(module,
+                  "module failed verifier after escaped alloca lift guard");
+}
+
+// load 之前存在可能写内存的调用：对来自参数指针的槽保守不提升。
+bool testFunctionPointerLoadLiftWriteCallBeforeLoadGuard() {
+  llvm::LLVMContext context;
+  llvm::Module module("post-rewrite-fnptr-write-call-before-load", context);
+  module.setDataLayout("e-p:64:64:64");
+  auto *voidType = llvm::Type::getVoidTy(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *callType = llvm::FunctionType::get(voidType, {}, false);
+
+  llvm::Function *writer = llvm::Function::Create(
+      callType, llvm::GlobalValue::ExternalLinkage, "external_writer", module);
+  llvm::Function *function = llvm::Function::Create(
+      llvm::FunctionType::get(voidType, {ptrType}, false),
+      llvm::GlobalValue::ExternalLinkage, "fnptr_param_write_call", module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", function));
+    builder.CreateCall(callType, writer);
+    llvm::Value *bits =
+        builder.CreateLoad(i64Type, function->getArg(0), "fn.bits");
+    llvm::Value *fp = builder.CreateIntToPtr(bits, ptrType, "fn.ptr");
+    builder.CreateCall(callType, fp);
+    builder.CreateRetVoid();
+  }
+
+  auto summary = notdec::bin2llvm::runNativeRegisterPostRewritePeephole(module);
+
+  const llvm::CallBase *indirectCall = nullptr;
+  for (const llvm::Instruction &inst : llvm::instructions(*function)) {
+    if (const auto *call = llvm::dyn_cast<llvm::CallBase>(&inst)) {
+      if (call->getCalledFunction() == nullptr) {
+        indirectCall = call;
+      }
+    }
+  }
+  bool calleeStillIntToPtr = false;
+  if (indirectCall != nullptr) {
+    calleeStillIntToPtr =
+        llvm::isa<llvm::IntToPtrInst>(
+            indirectCall->getCalledOperand()->stripPointerCastsSameRepresentation());
+  }
+  return expect(summary.FunctionPointerLoadsLifted == 0,
+                "load after a may-write call must not be lifted") &&
+         expect(calleeStillIntToPtr,
+                "write-call guard indirect call lost its inttoptr") &&
+         verifyOk(module,
+                  "module failed verifier after write-call lift guard");
+}
+
 // 正例 1：菱形合流点的 i8+i8+i16+i32 四片 PHI 合并为单个 i64 PHI，
 // 随后 recoverPtrToIntChains 能把合流后的 inttoptr 恢复成指针 PHI。
 bool testPhiCoalescingDiamondFourSlices() {
@@ -3751,6 +3995,10 @@ int main() {
   ok &= testPtrToIntLoopPhiRecovered();
   ok &= testPtrToIntPtrToIntSumNotRecovered();
   ok &= testIntToPtrFromIntegerOrZeroPhiNotRecovered();
+  ok &= testFunctionPointerLoadLiftAndStoreGuard();
+  ok &= testFunctionPointerLoadLiftSharedIntToPtr();
+  ok &= testFunctionPointerLoadLiftEscapedAllocaGuard();
+  ok &= testFunctionPointerLoadLiftWriteCallBeforeLoadGuard();
   ok &= testPhiCoalescingDiamondFourSlices();
   ok &= testPhiCoalescingLoopSccI8I56();
   ok &= testPhiCoalescingMixedEdge();

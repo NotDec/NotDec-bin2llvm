@@ -6,6 +6,8 @@
 
 #include "PeepholeUtils.h"
 
+#include "llvm/Analysis/CaptureTracking.h"
+#include "llvm/Analysis/ValueTracking.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/APInt.h"
 #include "llvm/ADT/SmallPtrSet.h"
@@ -1539,6 +1541,194 @@ void recoverPtrToIntChains(llvm::Function &function,
     if (inst != nullptr && inst->getParent() != nullptr &&
         inst->use_empty()) {
       llvm::RecursivelyDeleteTriviallyDeadInstructions(inst);
+    }
+  }
+}
+
+// 函数指针加载提升：native 提升把内存里的函数指针读成 `load i64` 再
+// `inttoptr` 喂给间接调用；在 Alive2 的指针 provenance 模型下，对任意
+// 加载整数做 `inttoptr` 会让间接调用的目标地址失去 provenance（SMT 无法
+// 证明与 GT `load ptr` 等价）。只有当该加载槽在函数内没有可能写入它的 store，
+// 且 load 之前没有可能写入该槽的调用/原子写时，才直接把 `load i64` 提升为
+// `load ptr` 并作为调用目标；否则保守跳过，避免 `store i64` + `load ptr`
+// 的 provenance 风险。
+bool loadedPointerSlotNonEscapingAlloca(const llvm::Value *base) {
+  const auto *alloca = llvm::dyn_cast<llvm::AllocaInst>(base);
+  return alloca != nullptr &&
+         !llvm::PointerMayBeCaptured(alloca, /*ReturnCaptures=*/true);
+}
+
+bool pointerMayBeDerivedFromBase(const llvm::Value *value,
+                                 const llvm::Value *base) {
+  if (value == nullptr || !value->getType()->isPointerTy()) {
+    return false;
+  }
+  if (value == base) {
+    return true;
+  }
+  llvm::SmallVector<const llvm::Value *, 8> underlyingObjects;
+  llvm::getUnderlyingObjects(value, underlyingObjects, nullptr, 8);
+  for (const llvm::Value *object : underlyingObjects) {
+    if (object == base) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool mayWriteLoadedSlotBeforeLoad(const llvm::LoadInst &load,
+                                  const llvm::Value *loadBase,
+                                  bool loadBaseNonEscapingAlloca) {
+  const llvm::Function *function = load.getFunction();
+  if (function == nullptr) {
+    return true;
+  }
+  for (const llvm::Instruction &inst : llvm::instructions(*function)) {
+    if (&inst == &load) {
+      break;
+    }
+    if (const auto *call = llvm::dyn_cast<llvm::CallBase>(&inst)) {
+      if (call->doesNotAccessMemory() || call->onlyReadsMemory()) {
+        continue;
+      }
+      if (!loadBaseNonEscapingAlloca) {
+        return true;
+      }
+      for (const llvm::Use &operand : call->operands()) {
+        if (pointerMayBeDerivedFromBase(operand.get(), loadBase)) {
+          return true;
+        }
+      }
+      continue;
+    }
+    const llvm::Value *atomicPointer = nullptr;
+    if (const auto *rmw = llvm::dyn_cast<llvm::AtomicRMWInst>(&inst)) {
+      atomicPointer = rmw->getPointerOperand();
+    } else if (const auto *cx =
+                   llvm::dyn_cast<llvm::AtomicCmpXchgInst>(&inst)) {
+      atomicPointer = cx->getPointerOperand();
+    }
+    if (atomicPointer == nullptr) {
+      continue;
+    }
+    if (!loadBaseNonEscapingAlloca ||
+        pointerMayBeDerivedFromBase(atomicPointer, loadBase)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool loadedPointerSlotIsSafe(const llvm::LoadInst &load) {
+  const llvm::Function *function = load.getFunction();
+  if (function == nullptr) {
+    return false;
+  }
+  const llvm::Value *loadBase =
+      llvm::getUnderlyingObject(load.getPointerOperand(), 8);
+  if (loadBase == nullptr) {
+    return false;
+  }
+  const bool loadBaseIsAlloca = llvm::isa<llvm::AllocaInst>(loadBase);
+  const bool loadBaseNonEscapingAlloca =
+      loadedPointerSlotNonEscapingAlloca(loadBase);
+  for (const llvm::Instruction &inst : llvm::instructions(*function)) {
+    const auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst);
+    if (store == nullptr) {
+      continue;
+    }
+    const llvm::Value *storeBase =
+        llvm::getUnderlyingObject(store->getPointerOperand(), 8);
+    if (storeBase == nullptr || storeBase == loadBase) {
+      return false;
+    }
+    // 只有两个不同 alloca 之间，或 load 来自非逃逸 alloca 且 store 基址
+    // 不同，才能判定不别名；逃逸 alloca 与外部指针/全局保守视为可能别名。
+    if (loadBaseIsAlloca && llvm::isa<llvm::AllocaInst>(storeBase)) {
+      continue;
+    }
+    if (loadBaseNonEscapingAlloca) {
+      continue;
+    }
+    return false;
+  }
+  if (mayWriteLoadedSlotBeforeLoad(load, loadBase,
+                                   loadBaseNonEscapingAlloca)) {
+    return false;
+  }
+  return true;
+}
+
+void liftIndirectCallPointerLoads(
+    llvm::Function &function,
+    NativeRegisterPostRewritePeepholeSummary &summary) {
+  unsigned ptrBits = function.getDataLayout().getPointerSizeInBits(0);
+  if (ptrBits == 0) {
+    return;
+  }
+  llvm::LLVMContext &context = function.getContext();
+  llvm::PointerType *ptrType = llvm::PointerType::get(context, 0);
+  struct Candidate {
+    llvm::CallBase *Call = nullptr;
+    llvm::IntToPtrInst *IntToPtr = nullptr;
+    llvm::LoadInst *Load = nullptr;
+  };
+  llvm::SmallVector<Candidate, 8> candidates;
+  for (llvm::Instruction &inst : llvm::instructions(function)) {
+    auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+    if (call == nullptr || call->getCalledFunction() != nullptr ||
+        !isDefaultAddressSpacePointerType(
+            call->getCalledOperand()->getType())) {
+      continue;
+    }
+    llvm::Value *called =
+        call->getCalledOperand()->stripPointerCastsSameRepresentation();
+    auto *intToPtr = llvm::dyn_cast<llvm::IntToPtrInst>(called);
+    if (intToPtr == nullptr ||
+        !isDefaultAddressSpacePointerType(intToPtr->getType())) {
+      continue;
+    }
+    auto *load = llvm::dyn_cast<llvm::LoadInst>(intToPtr->getOperand(0));
+    if (load == nullptr || load->getParent() == nullptr ||
+        load->isVolatile() || load->isAtomic() ||
+        !load->getType()->isIntegerTy(ptrBits) ||
+        !isDefaultAddressSpacePointerType(
+            load->getPointerOperand()->getType()) ||
+        !loadedPointerSlotIsSafe(*load)) {
+      continue;
+    }
+    candidates.push_back({call, intToPtr, load});
+  }
+  if (candidates.empty()) {
+    return;
+  }
+  llvm::DenseMap<llvm::LoadInst *, llvm::LoadInst *> ptrLoads;
+  llvm::SmallPtrSet<llvm::IntToPtrInst *, 8> intToPtrs;
+  for (const Candidate &candidate : candidates) {
+    llvm::LoadInst *&ptrLoad = ptrLoads[candidate.Load];
+    if (ptrLoad == nullptr) {
+      llvm::IRBuilder<> builder(candidate.Load);
+      ptrLoad = builder.CreateLoad(ptrType,
+                                   candidate.Load->getPointerOperand(),
+                                   candidate.Load->getName() + ".ptr");
+      ptrLoad->setAlignment(candidate.Load->getAlign());
+      if (candidate.Load->getDebugLoc()) {
+        ptrLoad->setDebugLoc(candidate.Load->getDebugLoc());
+      }
+      ++summary.FunctionPointerLoadsLifted;
+    }
+    candidate.Call->setCalledOperand(ptrLoad);
+    intToPtrs.insert(candidate.IntToPtr);
+  }
+  for (llvm::IntToPtrInst *intToPtr : intToPtrs) {
+    if (intToPtr->getParent() != nullptr && intToPtr->use_empty()) {
+      intToPtr->eraseFromParent();
+    }
+  }
+  for (auto &[load, ptrLoad] : ptrLoads) {
+    (void)ptrLoad;
+    if (load->getParent() != nullptr && load->use_empty()) {
+      load->eraseFromParent();
     }
   }
 }
@@ -3362,6 +3552,7 @@ runNativeRegisterPostRewritePeephole(llvm::Module &module) {
       continue;
     }
     recoverPtrToIntChains(function, summary);
+    liftIndirectCallPointerLoads(function, summary);
   }
   for (llvm::Function &function : module) {
     if (function.isDeclaration()) {
@@ -3382,6 +3573,8 @@ void printNativeRegisterPostRewritePeepholeSummary(
      << " signed_constant_divisions_recognized="
      << summary.SignedConstantDivisionsRecognized
      << " pointer_chains_recovered=" << summary.PointerChainsRecovered
+     << " function_pointer_loads_lifted="
+     << summary.FunctionPointerLoadsLifted
      << " phi_groups_coalesced=" << summary.PhiGroupsCoalesced
      << " signed_comparison_flags_folded="
      << summary.SignedComparisonFlagsFolded

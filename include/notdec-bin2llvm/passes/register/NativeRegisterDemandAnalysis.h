@@ -48,6 +48,10 @@ struct NativeRegisterDemandOptions {
   NativeExternalPrototypeMap ExternalPrototypes;
   // 按函数钉死的输入/输出寄存器；空 Returns 精确表示 void。
   std::map<std::string, NativeSignaturePin> PinnedSignatures;
+  // 逐调用点语义覆盖：间接调用点的显式返回槽（含空列表 = void）在
+  // Phase 2 也必须可见，否则 call_out 会被当成 ABI 返回值并给跳板注入
+  // 无用的返回槽。
+  std::vector<NativeCallsiteHint> CallsiteHints;
   // 强制内部函数按外部/内部调用约定解释接口。
   std::set<std::string> ForcedExternalAbiFunctions;
   std::set<std::string> ForcedInternalAbiFunctions;

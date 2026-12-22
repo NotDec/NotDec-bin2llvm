@@ -1201,6 +1201,89 @@ void runLocalSimplification(llvm::Module &module) {
 
 } // namespace
 
+// 把间接调用点的显式 returns 提示固化成临时 metadata，供只读 Phase 2 与
+// Phase 3 消费。空列表必须保留（表示显式 void），因此 metadata 存在本身
+// 就代表用户写了 returns。
+void attachCallsiteIndirectReturnHintMetadata(
+    llvm::Module &module, llvm::ArrayRef<NativeCallsiteHint> hints) {
+  if (hints.empty()) {
+    return;
+  }
+  llvm::LLVMContext &context = module.getContext();
+  for (llvm::Function &function : module) {
+    if (function.isDeclaration()) {
+      continue;
+    }
+    for (llvm::Instruction &inst : llvm::instructions(function)) {
+      auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+      if (call == nullptr || call->getCalledFunction() != nullptr) {
+        continue;
+      }
+      const NativeCallsiteHint *hint = findCallsiteHint(*call, hints);
+      if (hint == nullptr || !hint->Indirect || !hint->Returns.has_value()) {
+        continue;
+      }
+      std::string encoded = "returns=";
+      for (const NativeRegisterSlotSpec &spec : *hint->Returns) {
+        if (!encoded.empty() && encoded.back() != '=') {
+          encoded += ';';
+        }
+        encoded += spec.Register;
+        if (spec.Width != 0) {
+          encoded += ':';
+          encoded += std::to_string(spec.Width);
+        }
+      }
+      llvm::Metadata *fields[] = {
+          llvm::MDString::get(context, encoded),
+      };
+      call->setMetadata("notdec.callsite_indirect_returns_hint",
+                        llvm::MDNode::get(context, fields));
+    }
+  }
+}
+
+std::optional<std::vector<NativeRegisterSlotSpec>>
+readCallsiteIndirectReturnHintMetadata(const llvm::CallBase &call) {
+  llvm::MDNode *node =
+      call.getMetadata("notdec.callsite_indirect_returns_hint");
+  if (node == nullptr || node->getNumOperands() != 1) {
+    return std::nullopt;
+  }
+  auto *text = llvm::dyn_cast_or_null<llvm::MDString>(node->getOperand(0));
+  if (text == nullptr) {
+    return std::nullopt;
+  }
+  llvm::StringRef value = text->getString();
+  if (!value.consume_front("returns=")) {
+    return std::nullopt;
+  }
+  std::vector<NativeRegisterSlotSpec> specs;
+  if (value.empty()) {
+    return specs;
+  }
+  llvm::SmallVector<llvm::StringRef, 8> entries;
+  value.split(entries, ';');
+  for (llvm::StringRef entry : entries) {
+    llvm::SmallVector<llvm::StringRef, 2> fields;
+    entry.split(fields, ':');
+    if (fields.empty() || fields[0].empty()) {
+      return std::nullopt;
+    }
+    NativeRegisterSlotSpec spec;
+    spec.Register = fields[0].str();
+    if (fields.size() > 1) {
+      unsigned width = 0;
+      if (fields[1].getAsInteger(10, width)) {
+        return std::nullopt;
+      }
+      spec.Width = width;
+    }
+    specs.push_back(std::move(spec));
+  }
+  return specs;
+}
+
 
 namespace {
 
@@ -1717,6 +1800,9 @@ runNativeLocalRegisterSSA(llvm::Module &module,
   // 变参提示在结构规整之前挂到真实调用指令上：此时还没有 call_in/call_out
   // 边界 helper 干扰 occurrence，block 名也还是用户配置里看到的名字。
   attachCallsiteVarArgHintMetadata(module, options.CallsiteHints);
+  // 间接调用点的显式 returns（含空列表 = void）同样在边界 helper 插入前
+  // 固化到真实调用指令上，供只读 Phase 2/3 消费。
+  attachCallsiteIndirectReturnHintMetadata(module, options.CallsiteHints);
   // 纯外部转发 thunk 必须在外部调用形状推断之前消掉：否则 thunk 的 0 参调用
   // 会把外部 callee 的元数拖成 0，调用者写入的寄存器证据也传不进真实调用点。
   // 转发后若目标已知 noreturn，调用者自身也要按同样的规则截断。

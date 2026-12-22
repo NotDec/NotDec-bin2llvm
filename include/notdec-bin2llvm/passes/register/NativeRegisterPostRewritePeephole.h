@@ -21,6 +21,7 @@ struct NativeRegisterPostRewritePeepholeSummary {
   uint64_t ConstantDivisionsRecognized = 0;
   uint64_t SignedConstantDivisionsRecognized = 0;
   uint64_t PointerChainsRecovered = 0;
+  uint64_t FunctionPointerLoadsLifted = 0;
   uint64_t PhiGroupsCoalesced = 0;
   uint64_t SignedComparisonFlagsFolded = 0;
   uint64_t SplitPtrToIntFolded = 0;

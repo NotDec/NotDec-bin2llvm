@@ -647,6 +647,122 @@ readCallsiteVarArgHint(const llvm::CallBase &call) {
   return counts;
 }
 
+bool callsiteHintIdentityMatches(const NativeCallsiteHint &hint,
+                                 const llvm::CallBase &call) {
+  const llvm::Function *function = call.getFunction();
+  if (function == nullptr || hint.Caller != function->getName()) {
+    return false;
+  }
+  if (!hint.Block.empty() &&
+      (call.getParent() == nullptr ||
+       hint.Block != call.getParent()->getName())) {
+    return false;
+  }
+  llvm::Function *callee = call.getCalledFunction();
+  if (hint.Indirect) {
+    return callee == nullptr;
+  }
+  return callee != nullptr && !hint.Callee.empty() &&
+         hint.Callee == callee->getName();
+}
+
+unsigned callsiteHintOccurrence(const NativeCallsiteHint &hint,
+                                const llvm::CallBase &call) {
+  unsigned occurrence = 0;
+  if (call.getFunction() == nullptr) {
+    return occurrence;
+  }
+  auto matchesBefore = [&](const llvm::Instruction &inst) {
+    if (&inst == &call) {
+      return false;
+    }
+    const auto *candidate = llvm::dyn_cast<llvm::CallBase>(&inst);
+    return candidate != nullptr &&
+           callsiteHintIdentityMatches(hint, *candidate);
+  };
+  if (!hint.Block.empty()) {
+    if (call.getParent() == nullptr) {
+      return occurrence;
+    }
+    for (const llvm::Instruction &inst : *call.getParent()) {
+      if (&inst == &call) {
+        break;
+      }
+      if (matchesBefore(inst)) {
+        ++occurrence;
+      }
+    }
+    return occurrence;
+  }
+  for (const llvm::BasicBlock &block : *call.getFunction()) {
+    for (const llvm::Instruction &inst : block) {
+      if (&inst == &call) {
+        return occurrence;
+      }
+      if (matchesBefore(inst)) {
+        ++occurrence;
+      }
+    }
+  }
+  return occurrence;
+}
+
+const NativeCallsiteHint *findCallsiteHint(
+    const llvm::CallBase &call,
+    llvm::ArrayRef<NativeCallsiteHint> hints) {
+  for (const NativeCallsiteHint &hint : hints) {
+    if (!callsiteHintIdentityMatches(hint, call)) {
+      continue;
+    }
+    if (callsiteHintOccurrence(hint, call) == hint.Occurrence) {
+      return &hint;
+    }
+  }
+  const llvm::Function *callerFunction = call.getFunction();
+  if (callerFunction != nullptr) {
+    auto identityIgnoringBlock = [](const NativeCallsiteHint &hint,
+                                    const llvm::CallBase &candidate) {
+      const llvm::Function *function = candidate.getFunction();
+      if (function == nullptr || hint.Caller != function->getName()) {
+        return false;
+      }
+      llvm::Function *callee = candidate.getCalledFunction();
+      if (hint.Indirect) {
+        return callee == nullptr;
+      }
+      return callee != nullptr && !hint.Callee.empty() &&
+             hint.Callee == callee->getName();
+    };
+    for (const NativeCallsiteHint &hint : hints) {
+      if (hint.Block.empty() || hint.Occurrence != 0 ||
+          !identityIgnoringBlock(hint, call)) {
+        continue;
+      }
+      bool blockExists = false;
+      for (const llvm::BasicBlock &block : *callerFunction) {
+        if (block.getName() == hint.Block) {
+          blockExists = true;
+          break;
+        }
+      }
+      if (blockExists) {
+        continue;
+      }
+      unsigned matchingCalls = 0;
+      for (const llvm::Instruction &inst : llvm::instructions(*callerFunction)) {
+        const auto *candidate = llvm::dyn_cast<llvm::CallBase>(&inst);
+        if (candidate != nullptr && identityIgnoringBlock(hint, *candidate)) {
+          ++matchingCalls;
+        }
+      }
+      if (matchingCalls == 1) {
+        return &hint;
+      }
+    }
+  }
+  return nullptr;
+}
+
 } // namespace
 
 class DemandAnalyzer {
@@ -697,6 +813,7 @@ public:
     InferredExternalShapes = readNativeExternalInputMetadata(Module);
     IndirectCallInputs = readNativeIndirectInputMetadata(Module);
     index();
+    collectIndirectCallReturnHints();
     indexFrameAccesses();
   }
 
@@ -3222,6 +3339,89 @@ private:
     return false;
   }
 
+  struct IndirectCallReturnHint {
+    std::map<llvm::GlobalVariable *, llvm::APInt> Masks;
+  };
+
+  // 间接调用点的显式 returns（Options.CallsiteHints 优先，其次 Phase 1
+  // 固化的 metadata）。空 returns 列表记录为空 Masks，表示所有寄存器都不是
+  // 返回值（void 调用），不能落回 ABI 输出槽。
+  void collectIndirectCallReturnHints() {
+    for (llvm::Function &function : Module) {
+      if (function.isDeclaration()) {
+        continue;
+      }
+      for (llvm::Instruction &inst : llvm::instructions(function)) {
+        auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+        if (call == nullptr || call->getCalledFunction() != nullptr) {
+          continue;
+        }
+        std::optional<std::vector<NativeRegisterSlotSpec>> specs;
+        if (!Options.CallsiteHints.empty()) {
+          const NativeCallsiteHint *hint =
+              findCallsiteHint(*call, Options.CallsiteHints);
+          if (hint != nullptr && hint->Indirect &&
+              hint->Returns.has_value()) {
+            specs = *hint->Returns;
+          }
+        }
+        if (!specs) {
+          specs = readCallsiteIndirectReturnHintMetadata(*call);
+        }
+        if (!specs) {
+          continue;
+        }
+        IndirectCallReturnHint info;
+        bool valid = true;
+        for (const NativeRegisterSlotSpec &spec : *specs) {
+          std::optional<NativeSignatureSlot> slot =
+              explicitRegisterSlot(spec, Units, Module);
+          if (!slot || slot->Unit == nullptr) {
+            valid = false;
+            break;
+          }
+          llvm::GlobalVariable *global = slot->Unit->Global;
+          auto widthIt = Widths.find(global);
+          if (widthIt == Widths.end() || widthIt->second == 0) {
+            valid = false;
+            break;
+          }
+          llvm::APInt mask =
+              rangeMask(widthIt->second, slot->OffsetBits, slot->SizeBits);
+          auto it = info.Masks.find(global);
+          if (it == info.Masks.end()) {
+            info.Masks.emplace(global, mask);
+          } else {
+            it->second |= mask;
+          }
+        }
+        if (!valid) {
+          info.Masks.clear();
+        }
+        IndirectCallReturnHints[call] = std::move(info);
+      }
+    }
+  }
+
+  std::optional<llvm::APInt>
+  indirectCallHintReturnMask(const llvm::CallBase *call,
+                             llvm::GlobalVariable *global,
+                             unsigned width) const {
+    if (call == nullptr || call->getCalledFunction() != nullptr ||
+        global == nullptr) {
+      return std::nullopt;
+    }
+    auto it = IndirectCallReturnHints.find(call);
+    if (it == IndirectCallReturnHints.end()) {
+      return std::nullopt;
+    }
+    auto maskIt = it->second.Masks.find(global);
+    if (maskIt == it->second.Masks.end()) {
+      return llvm::APInt(width, 0);
+    }
+    return normalize(maskIt->second, width);
+  }
+
   void initializeObservations() {
     for (llvm::Function &function : Module) {
       if (function.isDeclaration()) {
@@ -5317,7 +5517,20 @@ private:
     }
     llvm::Function *callee = callOwner->getCalledFunction();
     if (callee == nullptr) {
-      // 间接调用可能写返回值，不能当作已知 void clobber。
+      // 间接调用点的显式 returns 未包含该寄存器低字节（含 returns: []）时，
+      // 它对该寄存器只是已知 clobber，不是返回值。
+      auto widthIt = Widths.find(global);
+      if (widthIt == Widths.end()) {
+        return false;
+      }
+      unsigned width = widthIt->second;
+      if (std::optional<llvm::APInt> hintMask =
+              indirectCallHintReturnMask(callOwner, global, width)) {
+        llvm::APInt lowByte =
+            llvm::APInt::getLowBitsSet(width, std::min(width, 8u));
+        return (normalize(*hintMask, width) & lowByte).isZero();
+      }
+      // 未给提示的间接调用可能写返回值，不能当作已知 void clobber。
       return false;
     }
     if (callee->isDeclaration()) {
@@ -5441,7 +5654,18 @@ private:
     }
     llvm::Function *callee = owner->getCalledFunction();
     if (callee == nullptr) {
-      // 间接尾调用可能真的写返回值，保守地不认定。
+      auto widthIt = Widths.find(global);
+      if (widthIt == Widths.end()) {
+        return false;
+      }
+      unsigned width = widthIt->second;
+      if (std::optional<llvm::APInt> hintMask =
+              indirectCallHintReturnMask(owner, global, width)) {
+        llvm::APInt lowByte =
+            llvm::APInt::getLowBitsSet(width, std::min(width, 8u));
+        return (normalize(*hintMask, width) & lowByte).isZero();
+      }
+      // 未给提示的间接尾调用可能真的写返回值，保守地不认定。
       return false;
     }
     if (callee->isDeclaration()) {
@@ -5598,7 +5822,16 @@ private:
     }
     llvm::Function *callee2 = owner->getCalledFunction();
     if (callee2 == nullptr) {
-      // 间接调用可能真的写返回值，保守地不认定。
+      auto widthIt = Widths.find(global);
+      if (widthIt == Widths.end()) {
+        return false;
+      }
+      unsigned width = widthIt->second;
+      if (std::optional<llvm::APInt> hintMask =
+              indirectCallHintReturnMask(owner, global, width)) {
+        return normalize(*hintMask, width).isZero();
+      }
+      // 未给提示的间接调用可能真的写返回值，保守地不认定。
       return false;
     }
     if (callee2->isDeclaration()) {
@@ -6440,6 +6673,14 @@ private:
     }
     // 外部 / 间接 / 缺事实：ABI 输出位由调用返回值承载，其余落边界读。
     llvm::APInt outputMask = abiOutputMask(info.Global) & nodeMask;
+    if (callee == nullptr && owner != nullptr) {
+      if (std::optional<llvm::APInt> hintMask =
+              indirectCallHintReturnMask(owner, info.Global, width)) {
+        // 用户显式给出了该间接调用点的返回槽：未列出的位（含 returns: []
+        // 的 void 情形）不是返回值，落回 boundary read/clobber。
+        outputMask &= *hintMask;
+      }
+    }
     llvm::APInt outBits = wanted & outputMask;
     if (!outBits.isZero()) {
       llvm::APInt &functionReturn = ExternalReturn[caller][info.Global];
@@ -6879,6 +7120,8 @@ private:
   std::map<const llvm::CallBase *,
            std::vector<NativeRegisterCallInputSlot>>
       IndirectCallInputs;
+  std::map<const llvm::CallBase *, IndirectCallReturnHint>
+      IndirectCallReturnHints;
   // 内部 vararg 尾巴里暂时不能确认是否为固定形参的 call_in：等该函数该寄存器
   // 的 EntryDemanded 满足固定形参覆盖条件（bit 0，或经
   // entrySlotAllowsSparseHighBitParam 允许的稀疏高位）再唤醒。
