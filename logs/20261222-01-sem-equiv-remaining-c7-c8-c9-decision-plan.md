@@ -33,12 +33,13 @@
 
 ---
 
-## 二、C8：`O0/stty :: screen_columns` 与 `Os/stty :: screen_columns`（2 处 `target_more_undefined` NEQ）
+## 二、C8：`O0/stty :: screen_columns`、`Os/stty :: screen_columns` 与 `O0/Os touch :: date_relative`（合计 4 处 `target_more_undefined` NEQ，含 N2）
 
 ### 1. 根因分析
 - **现象**：
   - `O0/stty :: screen_columns`：GT 存在 **2 个独立逃逸 alloca**（`%winsize` 8B 传给 `get_win_size`，`i64` 8B 传给 `xstrtol`）；lifted 侧落入单一栈帧 `[40 x i8]`，分别在偏移 `20` 与 `0` 逃逸。`split_nonescaping_stack_slots` 报 `slots_split=0`，Alive2 因源端 object offset 0 vs 目标端 offset 20 判定 `target_more_undefined`。
-  - `Os/stty :: screen_columns`：同样为单帧 `[24 x i8]` 上 2 个逃逸偏移（`0` 与 `8`），且叠加 C1 的 `21523` 立即数误符号化（C1 已在独立分支修复）。
+  - `Os/stty :: screen_columns`：同样为单帧 `[24 x i8]` 上 2 个逃逸偏移（`0` 与 `8`）；C1 已在 `bb4de0d` 修复 `21523` 立即数误符号化（`4cca985` 下转 TIMEOUT）。
+  - **N2（`O0/Os touch :: date_relative`，×2，由 `62d3464` 解禁相同聚合返回 `{i64, i64}` 后首次评估暴露）**：GT 有 **2 个独立 16B 逃逸 `alloca %struct.timespec`**（分别传给外部 `parse_datetime`），lifted 侧落入单一 `[56 x i8]` 帧且 2 个逃逸基址位于偏移 `16` 与 `32`（另有 `frame+0` spill 槽），同样被单逃逸子对象上限挡住。
 - **源码定位**：
   - `scripts/sem_equiv/canonicalize.py:7946`（`_parse_gt_escaped_alloca` 硬性要求 `len(escaped_offsets) == 1`）；
   - `scripts/sem_equiv/canonicalize.py:7988`（`_plan_escaping_slice` 硬性要求 `len(set(unks)) == 1`）；
