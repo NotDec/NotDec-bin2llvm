@@ -8,7 +8,7 @@
 
 ---
 
-## 一、C7：`O0/cksum :: secure_zero_memory`（1 处 `target_more_undefined` NEQ）
+## 一、C7：`O0/cksum :: secure_zero_memory` 与 `O0/b2sum :: secure_zero_memory`（合计 2 处 `target_more_undefined` NEQ）
 
 ### 1. 根因分析
 - **现象**：GT IR 通过只读函数指针全局 `@secure_zero_memory.memset_v = internal constant ptr @memset` 加载函数指针并做间接调用 `call ptr %3(ptr %dst, i32 0, i64 %len)`（源码通过 `volatile` 函数指针防编译器删清零）；lifted IR 经 `canonicalize.py:9559`（v2b `instcombine,dce`，仅在 lifted 侧执行）折叠为直接调用 `@llvm.memset.p0.i64(ptr align 1 %dst, i8 0, i64 %len, i1 false)`。
@@ -60,7 +60,7 @@
 
 ---
 
-## 三、C9：`Os/factor :: factor_using_pollard_rho`（1 处 `wrapper_not_inlined` NEQ）
+## 三、C9：`Os/O2/O3 factor :: factor_using_pollard_rho`（合计 3 处 `wrapper_not_inlined` NEQ）
 
 ### 1. 根因分析
 - **现象**：双层原因叠加：
