@@ -6874,6 +6874,30 @@ def apply_ptr_lift(li_text):
                 return [parsed[1].strip(), parsed[2].strip()]
             return [parsed[1].strip(), parsed[2].strip()]
 
+        def _cand_is_ptr_derived(start):
+            """True when candidate ``start`` carries pointer provenance.
+
+            Reject any candidate that is itself ptr-tainted / already a
+            resolved pointer, or that reaches such a value (or a ptrtoint
+            constant expression) through its candidate dependency chain.
+            A pure-integer phi/select/add/sub candidate reaches no
+            pointer seed and is therefore safe as a GEP integer offset.
+            """
+            seen = set()
+            stack = [(start or "").strip()]
+            while stack:
+                tok = stack.pop()
+                if not tok or tok in seen:
+                    continue
+                seen.add(tok)
+                if tok in ptr_of or _tok_is_ptr_tainted(tok, ptr_tainted):
+                    return True
+                entry = cand.get(tok)
+                if entry is not None:
+                    _idx2, kind2, parsed2 = entry
+                    stack.extend(_operands_of(kind2, parsed2))
+            return False
+
         adj = collections.defaultdict(set)
         radj = collections.defaultdict(set)
         for u, (_idx, kind, parsed) in cand.items():
@@ -6980,9 +7004,11 @@ def apply_ptr_lift(li_text):
                             valid = False
                             break
                         base_tok, off_tok = (at, bt) if pa else (bt, at)
-                    # An unresolved candidate outside this SCC could itself
-                    # carry a pointer, so it is not a proven integer offset.
-                    if off_tok in cand and off_tok not in in_comp:
+                    # An unresolved candidate offset is usable only when
+                    # it is provably pure integer: never a ptr-tainted
+                    # value, resolved pointer, or candidate reachable from
+                    # an external pointer seed (e.g. another pointer SCC).
+                    if off_tok in cand and _cand_is_ptr_derived(off_tok):
                         valid = False
                         break
                     if _tok_is_ptr_tainted(off_tok, ptr_tainted):
