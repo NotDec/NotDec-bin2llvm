@@ -6428,6 +6428,136 @@ define void @f() {
     assert out == target
 
 
+def test_plan_escaping_slice_ptrtoint_dead_local_store_positive() -> None:
+    # careadlinkat-shaped O0 frame: the 1024-byte stack buffer at frame+16
+    # escapes through readlink_stk, while
+    #   %int80 = ptrtoint ptr %p16 to i64
+    # is used only by a non-volatile store into the disjoint non-escaping
+    # local spill slot at frame+0.  Route-A slicing must drop the frame to
+    # [1024 x i8] and let mem2reg/instcombine delete the dead ptrtoint
+    # roundtrip and outside slots.
+    gt = """
+declare ptr @readlink_stk(i32, ptr, ptr, i64, ptr, ptr, ptr)
+define ptr @careadlinkat(i32 %0, ptr %1, ptr %2, i64 %3, ptr %4, ptr %5) {
+  %buf = alloca [1024 x i8], align 16
+  %p = getelementptr inbounds [1024 x i8], ptr %buf, i64 0, i64 0
+  %r = call ptr @readlink_stk(i32 %0, ptr %1, ptr %2, i64 %3, ptr %4, ptr %5, ptr %p)
+  ret ptr %r
+}
+"""
+    target = """
+declare ptr @readlink_stk(i32, ptr, ptr, i64, ptr, ptr, ptr)
+define ptr @careadlinkat(i32 %a, ptr %b, ptr %c, i64 %d, ptr %e, ptr %f) {
+entry:
+  %notdec_stack.native = alloca [1096 x i8], align 16
+  %p1088 = getelementptr inbounds nuw i8, ptr %notdec_stack.native, i64 1088
+  %p1084 = getelementptr inbounds nuw i8, ptr %notdec_stack.native, i64 1084
+  %p1040 = getelementptr inbounds nuw i8, ptr %notdec_stack.native, i64 1040
+  %p16 = getelementptr inbounds nuw i8, ptr %notdec_stack.native, i64 16
+  %int80 = ptrtoint ptr %p16 to i64
+  store i64 0, ptr %p1088, align 1
+  store i32 %a, ptr %p1084, align 1
+  store i64 %d, ptr %p1040, align 1
+  store i64 %int80, ptr %notdec_stack.native, align 1
+  %r = call ptr @readlink_stk(i32 %a, ptr %b, ptr %c, i64 %d, ptr %e, ptr %f, ptr nonnull %p16)
+  ret ptr %r
+}
+"""
+    out, st = canonicalize.split_nonescaping_stack_slots(
+        target, "careadlinkat", gt)
+    assert st.get("escaping_slices") == 1, st
+    assert re.search(r"alloca \[1024 x i8\], align 16\b", out), out
+    assert "[1096 x i8]" not in out, out
+    assert re.search(
+        r"call ptr @readlink_stk\(i32 %a, ptr %b, ptr %c, i64 %d, "
+        r"ptr %e, ptr %f, ptr nonnull %\S+slice\)", out), out
+    assert "ptrtoint" not in out, out
+    assert not re.search(r"^\s*store\b", out, re.M), out
+    ok, msg = canonicalize.verify_text(out)
+    assert ok, msg
+
+
+def test_plan_escaping_slice_ptrtoint_negative_guards() -> None:
+    gt = """
+declare ptr @readlink_stk(i32, ptr, ptr, i64, ptr, ptr, ptr)
+define ptr @careadlinkat(i32 %0, ptr %1, ptr %2, i64 %3, ptr %4, ptr %5) {
+  %buf = alloca [1024 x i8], align 16
+  %p = getelementptr inbounds [1024 x i8], ptr %buf, i64 0, i64 0
+  %r = call ptr @readlink_stk(i32 %0, ptr %1, ptr %2, i64 %3, ptr %4, ptr %5, ptr %p)
+  ret ptr %r
+}
+"""
+    base = """
+declare ptr @readlink_stk(i32, ptr, ptr, i64, ptr, ptr, ptr)
+declare void @sink(i64)
+declare void @ext(ptr)
+@g = external global i64
+define ptr @careadlinkat(i32 %a, ptr %b, ptr %c, i64 %d, ptr %e, ptr %f) {
+entry:
+  %notdec_stack.native = alloca [1096 x i8], align 16
+  %p16 = getelementptr inbounds nuw i8, ptr %notdec_stack.native, i64 16
+  %int80 = ptrtoint ptr %p16 to i64
+@USE@
+  %r = call ptr @readlink_stk(i32 %a, ptr %b, ptr %c, i64 %d, ptr %e, ptr %f, ptr nonnull %p16)
+  ret ptr %r
+}
+"""
+    bad_uses = {
+        "call": "  call void @sink(i64 %int80)",
+        "store_global": "  store i64 %int80, ptr @g, align 1",
+        "add": "  %bad = add i64 %int80, 1",
+        "icmp": "  %bad = icmp eq i64 %int80, 0",
+        "inttoptr": "  %bad = inttoptr i64 %int80 to ptr",
+        "select": "  %bad = select i1 true, i64 %int80, i64 0",
+        "store_inside_slice": "  store i64 %int80, ptr %p16, align 1",
+        "volatile_store": (
+            "  store volatile i64 %int80, ptr %notdec_stack.native, align 1"),
+        "atomic_store": (
+            "  store atomic i64 %int80, ptr %notdec_stack.native seq_cst, "
+            "align 1"),
+        "store_and_call": (
+            "  store i64 %int80, ptr %notdec_stack.native, align 1\n"
+            "  call void @sink(i64 %int80)"),
+        "slot_load_then_call": (
+            "  store i64 %int80, ptr %notdec_stack.native, align 1\n"
+            "  %v = load i64, ptr %notdec_stack.native, align 1\n"
+            "  call void @sink(i64 %v)"),
+    }
+    for name, use in bad_uses.items():
+        target = base.replace("@USE@", use)
+        out, st = canonicalize.split_nonescaping_stack_slots(
+            target, "careadlinkat", gt)
+        assert not st.get("escaping_slices"), (name, st)
+        assert not st.get("slots_split"), (name, st)
+        assert out == target, (name, out)
+    # Direct return of the ptrtoint result: GT still escapes one 1024B
+    # local alloca through the call, so only the ptrtoint-use guard can
+    # reject slicing.
+    gt_ret = """
+declare void @ext(ptr)
+define i64 @f() {
+  %buf = alloca [1024 x i8], align 16
+  call void @ext(ptr %buf)
+  ret i64 0
+}
+"""
+    target_ret = """
+declare void @ext(ptr)
+define i64 @f() {
+  %notdec_stack.native = alloca [1096 x i8], align 16
+  %p16 = getelementptr inbounds nuw i8, ptr %notdec_stack.native, i64 16
+  %int80 = ptrtoint ptr %p16 to i64
+  call void @ext(ptr nonnull %p16)
+  ret i64 %int80
+}
+"""
+    out_ret, st_ret = canonicalize.split_nonescaping_stack_slots(
+        target_ret, "f", gt_ret)
+    assert not st_ret.get("escaping_slices"), st_ret
+    assert not st_ret.get("slots_split"), st_ret
+    assert out_ret == target_ret, out_ret
+
+
 def _c1_literal_ctx():
     gt = """
 define void @f() {
@@ -7573,6 +7703,8 @@ if __name__ == "__main__":
     test_plan_escaping_slice_rejects_extreme_align()
     test_plan_escaping_slice_rejects_rebased_store_load_align_misaligned()
     test_plan_escaping_slice_rejects_gt_initial_align_above_max_slice_align()
+    test_plan_escaping_slice_ptrtoint_dead_local_store_positive()
+    test_plan_escaping_slice_ptrtoint_negative_guards()
     test_c1_integer_immediates_not_symbolized()
     test_c1_real_ptr_arg_and_pointer_store_symbolized()
     test_c1_stack_split_constant_ptrtoint_no_false_taint()

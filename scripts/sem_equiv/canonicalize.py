@@ -9342,10 +9342,133 @@ def _parse_gt_escaped_alloca(gt_text, gt_name):
             "align": align}
 
 
+def _validate_escaping_slice_ptrtoints(
+        body, root, token_off, S, E, N, root_align, alias_map, resolve,
+        root_idx, gep_def_rels):
+    """Validate every ptrtoint tainting *root* for route-A slicing.
+
+    The only accepted shape is a slice-inside frame pointer converted with
+    ``%res = ptrtoint ptr %tok to i64`` where *every* use of ``%res`` in
+    the function is the value operand of a non-volatile, non-atomic
+    ``store i64 %res, ptr %dst`` and ``%dst`` is a disjoint
+    outside-slice token of the same frame whose slot has no load or other
+    unsafe use.  Such a slot is split out and its dead stores (together
+    with the ptrtoint) are removed by mem2reg/instcombine, so the
+    pointer-to-integer value can never flow into a call, return, global,
+    arithmetic, comparison, inttoptr, phi/select, or escaping memory.
+
+    Returns ``(def_rels, store_rels, dst_tokens, dst_offsets)`` or None
+    when any guard fails.  ``def_rels`` maps a ptrtoint instruction line
+    index to ``(result_token, operand_token)``.
+    """
+    def _root_alias(tok):
+        if alias_map is not None:
+            return any(r == root for (r, _o) in alias_map.get(tok, set()))
+        if tok == root or tok in token_off:
+            return True
+        rr = resolve(tok)
+        return bool(rr and rr[0] == root)
+
+    def_rels = {}
+    for rel, line in enumerate(body):
+        core = strip_comment(line)
+        if "ptrtoint" not in core:
+            continue
+        if not any(_root_alias(mm.group(0))
+                   for mm in re.finditer(_SSA_TOK, core)):
+            continue
+        dm = DEF_RE.match(core)
+        if not dm:
+            return None
+        res = dm.group(2)
+        rhs = dm.group(3).strip()
+        pm = re.fullmatch(
+            r'ptrtoint\s+ptr\s+(' + _SSA_TOK + r')\s+to\s+i64', rhs)
+        if not pm:
+            return None
+        tok = pm.group(1)
+        if tok not in token_off:
+            return None
+        off = token_off[tok]
+        if not (S <= off < E):
+            return None
+        if res in {v[0] for v in def_rels.values()}:
+            return None
+        def_rels[rel] = (res, tok)
+    if not def_rels:
+        # Root was reported ptrtoint-tainted, but no line could be
+        # attributed to a valid slice-inside ptrtoint instruction.
+        return None
+
+    store_rels = {}
+    dst_tokens = set()
+    dst_offsets = set()
+    for rel, (res, _tok) in def_rels.items():
+        for urel, line in enumerate(body):
+            if urel == rel:
+                continue
+            core = strip_comment(line)
+            if not _tok_present(core, res):
+                continue
+            info = _parse_mem_access_line(core)
+            if info is None or info["kind"] != "store":
+                return None
+            if info["volatile"] or info["atomic"]:
+                return None
+            ty, val = parse_typed_operand(info["value_part"] or "")
+            if ty is None or ty.strip() != "i64" or val != res:
+                return None
+            pm = re.fullmatch(
+                r'ptr\s+(' + _SSA_TOK + r')', info["ptr_part"].strip())
+            if not pm:
+                return None
+            dst = pm.group(1)
+            if info["ptr_tok"] != dst or dst not in token_off:
+                return None
+            doff = token_off[dst]
+            if doff < 0 or doff + 8 > N:
+                return None
+            if not (doff + 8 <= S or doff >= E):
+                return None
+            line_toks = {mm.group(0) for mm in re.finditer(_SSA_TOK, core)
+                         if mm.group(0) in token_off}
+            if line_toks != {dst}:
+                return None
+            # Rebasing the slot to offset 0 must not strengthen (wash
+            # away) an alignment promise the original frame cannot make.
+            for a in info["aligns"]:
+                if not _is_valid_align(a) or a > root_align \
+                        or (a > 1 and doff % a != 0):
+                    return None
+            store_rels[urel] = dst
+            dst_tokens.add(dst)
+            dst_offsets.add(doff)
+
+    # The destination slot must stay a write-only local spill: reject
+    # loads, escaping uses, and any other instruction touching its token.
+    for dst in dst_tokens:
+        for urel, line in enumerate(body):
+            if urel == root_idx or urel in gep_def_rels \
+                    or urel in def_rels:
+                continue
+            core = strip_comment(line)
+            if not _tok_present(core, dst):
+                continue
+            site = parse_call_site(core)
+            if site is not None and site["name"].startswith(
+                    ("llvm.lifetime", "llvm.dbg.")):
+                # Existing first-pass lifetime/debug guards decide whether
+                # these lines are dropped or rejected.
+                continue
+            if store_rels.get(urel) != dst:
+                return None
+    return def_rels, store_rels, dst_tokens, dst_offsets
+
+
 def _plan_escaping_slice(body, root, alloca_info, geps, resolve,
                          dynamic_roots, ptrtoint_roots, escape_intervals,
                          unknown_escapes, gt_spec, existing_ssa,
-                         drop_lifetime, root_align=None):
+                         drop_lifetime, root_align=None, alias_map=None):
     """Plan route-A escaping sub-object slicing for one frame root.
 
     Returns a dict with ``replacements``/``deletions``/``insertions``
@@ -9355,7 +9478,7 @@ def _plan_escaping_slice(body, root, alloca_info, geps, resolve,
     """
     if not gt_spec or not alloca_info:
         return None
-    if root in dynamic_roots or root in ptrtoint_roots:
+    if root in dynamic_roots:
         return None
     if root_align is None:
         root_align = alloca_info.get("align", 1)
@@ -9398,6 +9521,18 @@ def _plan_escaping_slice(body, root, alloca_info, geps, resolve,
         token_off[tok] = off
         root_gep_defs[tok] = g
     gep_def_rels = {g["idx"] for g in root_gep_defs.values()}
+    allowed_ptrtoint_def_rels = {}
+    allowed_ptrtoint_store_rels = {}
+    ptrtoint_dst_tokens = set()
+    ptrtoint_dst_offsets = set()
+    if root in ptrtoint_roots:
+        checked = _validate_escaping_slice_ptrtoints(
+            body, root, token_off, S, E, N, root_align, alias_map,
+            resolve, root_idx, gep_def_rels)
+        if checked is None:
+            return None
+        (allowed_ptrtoint_def_rels, allowed_ptrtoint_store_rels,
+         ptrtoint_dst_tokens, ptrtoint_dst_offsets) = checked
     # Explicit call-argument ``align N`` attributes on frame pointers
     # inside the escaping slice may assert stronger alignment than the
     # GT object (e.g. an O0 stack frame passed to ``llvm.memcpy`` with
@@ -9450,6 +9585,12 @@ def _plan_escaping_slice(body, root, alloca_info, geps, resolve,
         if not toks_here:
             continue
         if rel == root_idx or rel in gep_def_rels:
+            continue
+        if rel in allowed_ptrtoint_def_rels:
+            _res, tok = allowed_ptrtoint_def_rels[rel]
+            if set(toks_here) != {tok}:
+                return None
+            used_tokens.add(tok)
             continue
         stripped = core.strip()
         site = parse_call_site(core)
@@ -9580,13 +9721,19 @@ def _plan_escaping_slice(body, root, alloca_info, geps, resolve,
             elif off + sz <= S or off >= E:
                 outside_accesses[off].append(
                     {"rel": rel, "tok": dest, "ty": ty, "sz": sz,
-                     "aligns": info["aligns"]})
+                     "kind": info["kind"], "aligns": info["aligns"]})
             else:
                 return None
             continue
         # Any other use of a frame pointer (phi/select/icmp/cast/...)
         # is rejected by the strict route-A guard.
         return None
+    for doff in ptrtoint_dst_offsets:
+        accs = outside_accesses.get(doff, [])
+        if not accs or any(
+                acc["rel"] not in allowed_ptrtoint_store_rels
+                or acc.get("kind") != "store" for acc in accs):
+            return None
     # Classify GEP tokens and verify all uses are covered.
     inside_geps = {}
     outside_geps = {}
@@ -9597,6 +9744,14 @@ def _plan_escaping_slice(body, root, alloca_info, geps, resolve,
             inside_geps[tok] = off
         else:
             outside_geps[tok] = off
+    for _rel, (_res, tok) in allowed_ptrtoint_def_rels.items():
+        if tok in inside_geps or (tok == root and S == 0):
+            continue
+        return None
+    for dst in ptrtoint_dst_tokens:
+        if dst == root or dst in outside_geps:
+            continue
+        return None
     outside_group_toks = set()
     for accesses in outside_accesses.values():
         for acc in accesses:
@@ -9736,10 +9891,13 @@ def split_nonescaping_stack_slots(text, gt_name, gt_text=None):
       delete initializing stores still visible to the callee).
     When the GT function has exactly one unambiguous escaping local
     ``alloca`` of constant size ``gt_size`` and every strict guard
-    holds (no dynamic/chained GEP or ptrtoint escape, all unknown
-    escapes at one fixed offset ``esc_off``, every remaining access
-    either inside ``[esc_off, esc_off+gt_size)`` or a disjoint
-    non-escaping access safe to split out), the escaping sub-object
+    holds (no dynamic/chained GEP escape; every ptrtoint tainting the
+    frame is a slice-inside ``ptrtoint ... to i64`` whose result is
+    used only by non-volatile/non-atomic ``store i64`` into a disjoint
+    write-only outside-slice local slot; all unknown escapes at one
+    fixed offset ``esc_off``; every remaining access either inside
+    ``[esc_off, esc_off+gt_size)`` or a disjoint non-escaping access
+    safe to split out), the escaping sub-object
     is sliced into an independent ``alloca [gt_size x i8]`` whose
     inside GEPs/call pointers are rebased to offset 0.  This aligns
     the local allocation block size/offset model Alive2 observes at
@@ -10270,7 +10428,7 @@ def split_nonescaping_stack_slots(text, gt_name, gt_text=None):
                     body, root, ainfo, geps, _resolve, dynamic_roots,
                     ptrtoint_roots, escape_intervals, unknown_escapes,
                     gt_spec, existing, drop_lifetime,
-                    root_align=ainfo["align"])
+                    root_align=ainfo["align"], alias_map=alias_map)
                 if plan:
                     slice_plans[root] = plan
         # Per-GEP access classification.
