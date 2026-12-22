@@ -5,8 +5,11 @@
 
 Soundness invariants covered here: indirect calls are aligned to a
 GT signature only when the match is unique and ABI-compatible --
-arguments are never fabricated or dropped, ambiguous/mismatched
-calls stay untouched -- and synthetic .rodata tables referenced via
+arguments are never fabricated, trailing extra lifted arguments are
+dropped only for a unique non-vararg GT signature compatible with
+the leading prefix (mirroring the direct-call DROP path), and
+ambiguous/missing-arg/mismatched calls stay untouched -- and
+synthetic .rodata tables referenced via
 ``add %idx, BASE`` are materialized over their full span (bounded by
 the next .rodata object / section end), including embedded NUL and
 negative-offset entries.
@@ -185,8 +188,8 @@ define void @f(ptr %0, i32 %1) {
 
 
 def test_indirect_arity_mismatch_left_untouched() -> None:
-    # GT arity 2 vs lifted arity 1 and 3: never fabricate the missing
-    # argument and never drop the live extra argument.
+    # GT arity 2 vs lifted arity 1 or 0: never fabricate a missing
+    # argument.
     gt = """
 define void @f(ptr %0, ptr %1, ptr %2) {
   call void %2(ptr %0, ptr %1)
@@ -194,13 +197,294 @@ define void @f(ptr %0, ptr %1, ptr %2) {
 }
 """
     for line in ("  call void %fp(i64 %x)",
-                 "  call void %fp(i64 %x, i64 %y, i64 %z)"):
+                 "  call void %fp()"):
         ctx = make_ctx(gt)
         ctx._current_body_lines = [line, "  ret void"]
         text = joined(ctx.transform_indirect_call_line(line, set()))
         assert line.strip() in text
         assert "null" not in text.split("call void %fp(")[1].split(")")[0]
         assert ctx.stats["indirect_calls_aligned"] == 0
+        assert ctx.stats["indirect_calls_unadapted"] >= 1
+
+
+def test_indirect_tail_extra_args_dropped_positive_c5() -> None:
+    # Unique 2-arg non-vararg GT indirect signature vs a 5-arg lifted
+    # indirect call (dirfirst_check shape): the trailing 3 lifter
+    # register artefacts are dropped and the leading prefix is adapted
+    # to the GT parameter types.
+    gt = """
+define i32 @f(ptr %0, ptr %1, ptr %2) {
+  %r = tail call i32 %2(ptr noundef nonnull %0, ptr noundef nonnull %1)
+  ret i32 %r
+}
+"""
+    ctx = make_ctx(gt)
+    line = ("  %r = tail call i64 %fp(i64 %a, i64 %b, i64 %c, "
+            "i64 %d, i64 %e)")
+    ctx._current_body_lines = [line, "  ret i64 %r"]
+    text = joined(ctx.transform_indirect_call_line(line, set()))
+    assert ctx.stats["indirect_calls_aligned"] == 1
+    assert ctx.stats["indirect_calls_unadapted"] == 0
+    assert ctx.stats["indirect_tail_args_dropped"] == 3
+    call_lines = [l for l in text.splitlines() if "call i32 %fp(" in l]
+    assert len(call_lines) == 1, text
+    assert re.search(
+        r"%canon\.res\d+ = tail call i32 %fp\(ptr %canon\.cv\d+, "
+        r"ptr %canon\.cv\d+\)$", call_lines[0]), text
+    assert "i64" not in call_lines[0]
+    assert "inttoptr i64 %a to ptr" in text
+    assert "inttoptr i64 %b to ptr" in text
+    assert re.search(r"%r = zext i32 %canon\.res\d+ to i64", text)
+
+    # End-to-end build emits module-level IR accepted by LLVM 22 verify.
+    ctx2 = make_ctx(gt)
+    body = [
+        "  %callee = inttoptr i64 %c to ptr",
+        "  %r = tail call i64 %callee(i64 %a, i64 %b, i64 %c, "
+        "i64 7, i64 9)",
+        "  ret i64 %r",
+    ]
+    lifted_sig = {
+        "ret": "i64", "cc": None, "vararg": False,
+        "params": [{"type": "i64", "name": "%a", "attrs": ""},
+                   {"type": "i64", "name": "%b", "attrs": ""},
+                   {"type": "i64", "name": "%c", "attrs": ""}],
+        "param_types": ["i64", "i64", "i64"],
+    }
+    gt_sig = {
+        "ret": "i32", "cc": None, "vararg": False,
+        "params": [{"type": "ptr", "name": "%0", "attrs": ""},
+                   {"type": "ptr", "name": "%1", "attrs": ""},
+                   {"type": "ptr", "name": "%2", "attrs": ""}],
+        "param_types": ["ptr", "ptr", "ptr"],
+    }
+    built = ctx2.build(lifted_sig, body, gt_sig)
+    assert re.search(
+        r"tail call i32 %callee\(ptr %canon\.cv\d+, ptr %canon\.cv\d+\)",
+        built), built
+    assert ctx2.stats["indirect_calls_aligned"] == 1
+    assert ctx2.stats["indirect_calls_unadapted"] == 0
+    assert ctx2.stats["indirect_tail_args_dropped"] == 3
+    _llvm22_opt_verify(built)
+
+
+def test_indirect_tail_ambiguous_signatures_left_untouched() -> None:
+    # Two distinct GT indirect signatures of different arities are both
+    # prefix-compatible with the lifted 5-arg call: ambiguity rejects.
+    gt = """
+define void @f(ptr %0, ptr %1, ptr %2, ptr %3) {
+  call void %0(ptr %1, ptr %2)
+  call void %1(ptr %1, ptr %2, ptr %3)
+  ret void
+}
+"""
+    ctx = make_ctx(gt)
+    line = "  call void %fp(i64 %a, i64 %b, i64 %c, i64 %d, i64 %e)"
+    ctx._current_body_lines = [line, "  ret void"]
+    text = joined(ctx.transform_indirect_call_line(line, set()))
+    assert line.strip() in text
+    assert ctx.stats["indirect_calls_aligned"] == 0
+    assert ctx.stats["indirect_calls_unadapted"] >= 1
+
+
+def test_indirect_tail_prefix_type_mismatch_left_untouched() -> None:
+    # Every one of the first N leading arguments must be ABI-compatible
+    # with the N GT parameters; a mismatch anywhere in the prefix
+    # rejects the rewrite even when trailing extras exist.
+    gt = """
+define void @f(ptr %0, double %1, ptr %2) {
+  call void %2(ptr %0, double %1)
+  ret void
+}
+"""
+    for line in (
+            "  call void %fp(double %a, i64 %b, i64 %c, i64 %d)",
+            "  call void %fp(i64 %a, float %b, i64 %c, i64 %d)"):
+        ctx = make_ctx(gt)
+        ctx._current_body_lines = [line, "  ret void"]
+        text = joined(ctx.transform_indirect_call_line(line, set()))
+        assert line.strip() in text
+        assert ctx.stats["indirect_calls_aligned"] == 0
+        assert ctx.stats["indirect_calls_unadapted"] >= 1
+
+
+def test_indirect_tail_vararg_not_dropped_negative() -> None:
+    # B1: GT has both a 2-arg non-vararg signature and a 2-fixed-arg
+    # vararg signature; the lifted call has 5 args.  The competing
+    # vararg signature means the trailing args may be vararg payload,
+    # so the call must stay untouched instead of dropping to the
+    # 2-arg non-vararg signature.
+    gt = """
+define void @f(ptr %0, ptr %1, ptr %2) {
+  call void %0(ptr %1, ptr %2)
+  call void (ptr, ptr, ...) %1(ptr %0, ptr %2)
+  ret void
+}
+"""
+    ctx = make_ctx(gt)
+    line = ("  call void %fp(i64 %a, i64 %b, i64 %c, i64 %d, "
+            "i64 %e)")
+    ctx._current_body_lines = [line, "  ret void"]
+    text = joined(ctx.transform_indirect_call_line(line, set()))
+    assert line.strip() in text
+    assert ctx.stats["indirect_calls_aligned"] == 0
+    assert ctx.stats["indirect_calls_unadapted"] >= 1
+    assert ctx.stats["indirect_tail_args_dropped"] == 0
+
+
+def test_indirect_tail_b2_longer_signature_veto_negative() -> None:
+    # B2: GT has 2-arg and 5-arg signatures while the lifted call has
+    # 4 args.  The longer (5-arg) GT signature vetoes any match, so the
+    # call must not be silently cropped/downgraded to the 2-arg one.
+    gt = """
+define void @f(ptr %0, ptr %1, ptr %2, ptr %3, ptr %4, ptr %5) {
+  call void %0(ptr %1, ptr %2)
+  call void %0(ptr %1, ptr %2, ptr %3, ptr %4, ptr %5)
+  ret void
+}
+"""
+    ctx = make_ctx(gt)
+    line = "  call void %fp(i64 %a, i64 %b, i64 %c, i64 %d)"
+    ctx._current_body_lines = [line, "  ret void"]
+    text = joined(ctx.transform_indirect_call_line(line, set()))
+    assert line.strip() in text
+    assert ctx.stats["indirect_calls_aligned"] == 0
+    assert ctx.stats["indirect_calls_unadapted"] >= 1
+    assert ctx.stats["indirect_tail_args_dropped"] == 0
+
+
+def test_indirect_tail_b3_exact_arity_incompatible_no_downgrade() -> None:
+    # B3: GT has a 2-arg (ptr, ptr) signature plus an incompatible
+    # 5-arg signature while the lifted call has 5 i64 args.  The exact
+    # arity matches exist but none is compatible, so the match must
+    # fail instead of downgrading to the shorter 2-arg signature.
+    gt_param_mismatch = """
+define void @f(ptr %0, ptr %1, double %2, double %3, double %4, double %5, double %6) {
+  call void %0(ptr %1, ptr %0)
+  call void %1(double %2, double %3, double %4, double %5, double %6)
+  ret void
+}
+"""
+    gt_ret_mismatch = """
+define double @f(ptr %0, ptr %1, ptr %2, i64 %3, i64 %4, i64 %5, ptr %fp2, ptr %fp5) {
+  %r2 = call i64 %fp2(ptr %1, ptr %2)
+  %r5 = call double %fp5(ptr %0, ptr %1, i64 %3, i64 %4, i64 %5)
+  ret double %r5
+}
+"""
+    for gt, line, ret_line in (
+            (gt_param_mismatch,
+             "  call void %fp(i64 %a, i64 %b, i64 %c, i64 %d, i64 %e)",
+             "  ret void"),
+            (gt_ret_mismatch,
+             "  %r = call i64 %fp(i64 %a, i64 %b, i64 %c, i64 %d, "
+             "i64 %e)",
+             "  ret i64 %r")):
+        ctx = make_ctx(gt)
+        ctx._current_body_lines = [line, ret_line]
+        text = joined(ctx.transform_indirect_call_line(line, set()))
+        assert line.strip() in text
+        assert ctx.stats["indirect_calls_aligned"] == 0
+        assert ctx.stats["indirect_calls_unadapted"] >= 1
+        assert ctx.stats["indirect_tail_args_dropped"] == 0
+
+
+def test_indirect_exact_arity_priority_positive() -> None:
+    # Exact arity wins over a shorter GT signature: with GT signatures
+    # of arity 2 and 5 and a lifted call of arity 5, align to the 5-arg
+    # signature without dropping any arguments.
+    gt = """
+define i64 @f(ptr %0, ptr %1, i64 %2, i64 %3, i64 %4, ptr %fp2, ptr %fp5) {
+  call void %fp2(ptr %0, ptr %1)
+  %r = call i64 %fp5(ptr %0, ptr %1, i64 %2, i64 %3, i64 %4)
+  ret i64 %r
+}
+"""
+    ctx = make_ctx(gt)
+    line = ("  %r = call i64 %fp(i64 %a, i64 %b, i64 %c, i64 %d, "
+            "i64 %e)")
+    ctx._current_body_lines = [line, "  ret i64 %r"]
+    text = joined(ctx.transform_indirect_call_line(line, set()))
+    assert ctx.stats["indirect_calls_aligned"] == 1
+    assert ctx.stats["indirect_calls_unadapted"] == 0
+    assert ctx.stats["indirect_tail_args_dropped"] == 0
+    assert re.search(
+        r"%r = call i64 %fp\(ptr %canon\.cv\d+, ptr %canon\.cv\d+, "
+        r"i64 %c, i64 %d, i64 %e\)$", text), text
+    assert "inttoptr i64 %a to ptr" in text
+    assert "inttoptr i64 %b to ptr" in text
+
+
+def test_indirect_tail_mixed_float_int_drop_positive() -> None:
+    # Mixed float/int prefix: GT (double, ptr) vs lifted
+    # (double, i64, i64) aligns the first two args and drops the one
+    # trailing lifter artefact.
+    gt = """
+define double @f(ptr %0, double %1, ptr %2) {
+  %r = call double %2(double %1, ptr %0)
+  ret double %r
+}
+"""
+    ctx = make_ctx(gt)
+    line = "  %r = call double %fp(double %a, i64 %b, i64 %c)"
+    ctx._current_body_lines = [line, "  ret double %r"]
+    text = joined(ctx.transform_indirect_call_line(line, set()))
+    assert ctx.stats["indirect_calls_aligned"] == 1
+    assert ctx.stats["indirect_calls_unadapted"] == 0
+    assert ctx.stats["indirect_tail_args_dropped"] == 1
+    assert "inttoptr i64 %b to ptr" in text
+    assert re.search(
+        r"%r = call double %fp\(double %a, ptr %canon\.cv\d+\)$", text), text
+    assert "i64 %c" not in text.split("call double %fp(")[1].splitlines()[0]
+
+
+def test_indirect_musttail_signature_change_left_untouched() -> None:
+    # ``musttail`` cannot drop arguments or change the return/parameter
+    # types, vararg-ness, or calling convention; any such rewrite is
+    # skipped to keep the call verifier-valid.
+    gt = """
+define i32 @f(ptr %0, ptr %1, ptr %2) {
+  %r = tail call i32 %2(ptr %0, ptr %1)
+  ret i32 %r
+}
+"""
+    gt_fastcc = """
+define i32 @f(ptr %0, ptr %1, ptr %2) {
+  %r = tail call fastcc i32 %2(ptr %0, ptr %1)
+  ret i32 %r
+}
+"""
+    gt_vararg = """
+define void @f(ptr %0, ptr %1) {
+  call void (ptr, ...) %1(ptr %0)
+  ret void
+}
+"""
+    cases = (
+        # Extra args would be dropped.
+        (gt,
+         "  %r = musttail call i64 %fp(i64 %a, i64 %b, i64 %c, "
+         "i64 %d, i64 %e)", "  ret i64 %r"),
+        # Parameter types would change (i64 -> ptr).
+        (gt, "  %r = musttail call i32 %fp(i64 %a, i64 %b)",
+         "  ret i32 %r"),
+        # Return type would change (i64 -> i32).
+        (gt, "  %r = musttail call i64 %fp(ptr %a, ptr %b)",
+         "  ret i64 %r"),
+        # Calling convention would change (ccc -> fastcc).
+        (gt_fastcc, "  %r = musttail call i32 %fp(ptr %a, ptr %b)",
+         "  ret i32 %r"),
+        # Vararg-ness would change (fixed -> vararg type list).
+        (gt_vararg, "  musttail call void %fp(ptr %a)", "  ret void"),
+    )
+    for case_gt, line, ret_line in cases:
+        ctx = make_ctx(case_gt)
+        ctx._current_body_lines = [line, ret_line]
+        text = joined(ctx.transform_indirect_call_line(line, set()))
+        assert line.strip() in text
+        assert ctx.stats["indirect_calls_aligned"] == 0
+        assert ctx.stats["indirect_calls_unadapted"] >= 1
+        assert ctx.stats["indirect_tail_args_dropped"] == 0
 
 
 def test_indirect_float_mismatch_left_untouched() -> None:
@@ -5003,6 +5287,15 @@ if __name__ == "__main__":
     test_indirect_return_ptr_to_i64()
     test_indirect_ambiguous_signatures_left_untouched()
     test_indirect_arity_mismatch_left_untouched()
+    test_indirect_tail_extra_args_dropped_positive_c5()
+    test_indirect_tail_ambiguous_signatures_left_untouched()
+    test_indirect_tail_prefix_type_mismatch_left_untouched()
+    test_indirect_tail_vararg_not_dropped_negative()
+    test_indirect_tail_b2_longer_signature_veto_negative()
+    test_indirect_tail_b3_exact_arity_incompatible_no_downgrade()
+    test_indirect_exact_arity_priority_positive()
+    test_indirect_tail_mixed_float_int_drop_positive()
+    test_indirect_musttail_signature_change_left_untouched()
     test_indirect_float_mismatch_left_untouched()
     test_indirect_void_drop_guard()
     test_indirect_alignment_only_at_level_a()

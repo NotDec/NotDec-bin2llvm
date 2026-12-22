@@ -1079,6 +1079,7 @@ class CanonContext:
             "agg_slot0_aligned": 0,
             "indirect_calls_aligned": 0,
             "indirect_calls_unadapted": 0,
+            "indirect_tail_args_dropped": 0,
             "i1_global_load_lowered": 0,
             "i1_global_store_lowered": 0,
         }
@@ -1934,32 +1935,41 @@ class CanonContext:
     def _match_gt_indirect_sig(self, orig_ret, lifted_arg_types, lifted_cc):
         """The unique GT indirect signature a lifted call may align to.
 
-        Conservative (soundness invariants): a candidate must have
-        exactly the lifted arity (for a vararg GT signature the lifted
-        call must supply exactly the fixed prefix -- arguments are
-        never fabricated or dropped), a non-conflicting calling
-        convention, and SysV-ABI-compatible parameter and return
-        types.  The match is used only when exactly one distinct GT
-        signature qualifies; ambiguous or mismatched calls are left
-        untouched by the caller.
+        Two-stage matching with strict vetoes:
+
+        1. Exact arity wins.  If any GT indirect signature has exactly
+           ``n_lifted`` fixed parameters, only those exact-arity
+           signatures are considered; exactly one compatible match is
+           returned, and zero/ambiguous matches return ``None`` without
+           ever falling back to a shorter signature.
+        2. Only when no exact-arity GT signature exists may trailing
+           lifted arguments be dropped as lifter register/stack
+           artefacts (mirroring the direct-call ``DROP`` path), and
+           only for a unique strictly-shorter non-vararg signature
+           compatible with the leading prefix.  A longer GT signature
+           (missing parameters must never be fabricated) or a competing
+           shorter vararg signature (trailing lifted arguments may be
+           vararg payload) vetoes the drop.
+
+        Conservative (soundness invariants): a non-conflicting calling
+        convention and SysV-ABI-compatible parameter and return types
+        are required; ambiguous or mismatched calls are left untouched
+        by the caller.
         """
-        candidates = []
-        for sig in self._gt_indirect_signatures():
-            if len(lifted_arg_types) != len(sig["param_types"]):
-                continue
+        def compatible(sig):
             if sig["cc"] and lifted_cc and sig["cc"] != lifted_cc:
-                continue
+                return False
             cc_out = lifted_cc or sig["cc"]
             if cc_out not in (None, "ccc", "fastcc", "tailcc", "coldcc"):
-                continue
+                return False
             if is_aggregate_type(sig["ret"]) or is_aggregate_type(orig_ret):
-                continue
+                return False
             if any(is_aggregate_type(t)
                    for t in list(sig["param_types"]) + list(lifted_arg_types)):
-                continue
+                return False
             if not all(_indirect_types_compatible(lt, gt)
                        for lt, gt in zip(lifted_arg_types, sig["param_types"])):
-                continue
+                return False
             # Return: ABI-compatible, or a GT ``void`` return whose
             # lifted register result may be dropped under the guard in
             # ``_indirect_void_drop_ok``.  A GT non-void return with a
@@ -1967,11 +1977,36 @@ class CanonContext:
             if sig["ret"] == "void" and orig_ret != "void":
                 pass  # handled by the void-drop guard before rewriting
             elif not _indirect_types_compatible(orig_ret, sig["ret"]):
-                continue
-            candidates.append(sig)
-        if len(candidates) != 1:
+                return False
+            return True
+
+        all_sigs = self._gt_indirect_signatures()
+        n_lifted = len(lifted_arg_types)
+        # Stage 1: exact-arity signatures take precedence; never
+        # downgrade to a shorter signature when exact candidates exist.
+        exact = [s for s in all_sigs
+                 if len(s["param_types"]) == n_lifted]
+        if exact:
+            candidates = [s for s in exact if compatible(s)]
+            if len(candidates) != 1:
+                return None
+            return candidates[0]
+        # Stage 2: no exact-arity GT signature exists.
+        # B2 veto: a longer GT signature means missing parameters could
+        # be fabricated; do not skip it and match a shorter signature.
+        if any(len(s["param_types"]) > n_lifted for s in all_sigs):
             return None
-        return candidates[0]
+        # B1 veto: a competing shorter vararg signature could consume
+        # the trailing lifted arguments as vararg payload.
+        if any(len(s["param_types"]) < n_lifted and s["vararg"]
+               for s in all_sigs):
+            return None
+        # B3 veto: only a single strictly-shorter non-vararg signature
+        # may drop the trailing arguments, and only if fully compatible.
+        if len(all_sigs) != 1:
+            return None
+        sig = all_sigs[0]
+        return sig if compatible(sig) else None
 
     def _indirect_void_drop_ok(self, result_name, gt_indirect_sig):
         """Whether dropping a lifted indirect-call result is sound when
@@ -2908,23 +2943,59 @@ class CanonContext:
             self.stats["indirect_calls_unadapted"] += 1
             return [self.generic_line(line, addr_int_ssas)]
         new_ret = sig["ret"]
+        # ``musttail`` requires the call signature to match the caller
+        # exactly; rewriting with dropped arguments or changed
+        # return/parameter/vararg types or calling convention would fail
+        # the LLVM verifier.
+        if parsed["tail"].strip() == "musttail":
+            new_cc = parsed["orig_cc"] or sig.get("cc")
+            vararg_changes = (
+                sig["vararg"] or parsed["type_list_vararg"]
+            ) and not (
+                sig["vararg"]
+                and parsed["type_list_vararg"]
+                and parsed["type_list_types"] == sig["param_types"]
+            )
+            signature_changes = (
+                new_ret != orig_ret
+                or new_cc != parsed["orig_cc"]
+                or len(sig["param_types"]) != len(arg_strs)
+                or any(lt != gt for lt, gt in zip(
+                    lifted_arg_types, sig["param_types"]))
+                or vararg_changes
+            )
+            if signature_changes:
+                self.stats["indirect_calls_unadapted"] += 1
+                return [self.generic_line(line, addr_int_ssas)]
         if new_ret == "void" and result_name and not self._indirect_void_drop_ok(
                 result_name, sig):
             self.stats["indirect_calls_unadapted"] += 1
             return [self.generic_line(line, addr_int_ssas)]
         insertions = []
         new_args = []
+        n_dropped = 0
         for idx, raw_arg in enumerate(arg_strs):
-            des_type = sig["param_types"][idx]
-            signext = (idx < len(sig.get("arg_signext") or ())
-                       and bool(sig["arg_signext"][idx]))
+            if idx < len(sig["param_types"]):
+                des_type = sig["param_types"][idx]
+                signext = (idx < len(sig.get("arg_signext") or ())
+                           and bool(sig["arg_signext"][idx]))
+            else:
+                if sig["vararg"]:
+                    self.stats["indirect_calls_unadapted"] += 1
+                    return [self.generic_line(line, addr_int_ssas)]
+                # Extra lifted args beyond the GT fixed signature are
+                # lifter register/stack artefacts: drop them exactly
+                # like the direct-call DROP path.
+                des_type = "DROP"
+                signext = False
+                n_dropped += 1
             new_arg, ins = self._transform_arg(
                 raw_arg, des_type, insertions, signext=signext,
                 gt_typed=True)
             insertions.extend(ins)
             if new_arg is None:
-                # _transform_arg only drops for the DROP sentinel,
-                # which is never passed here; stay untouched anyway.
+                if des_type == "DROP":
+                    continue
                 self.stats["indirect_calls_unadapted"] += 1
                 return [self.generic_line(line, addr_int_ssas)]
             new_args.append(new_arg)
@@ -2942,6 +3013,8 @@ class CanonContext:
             f"{parsed['callee_token']}({', '.join(new_args)})"
             f"{(' ' + suffix) if suffix else ''}")
         self.stats["indirect_calls_aligned"] += 1
+        if n_dropped:
+            self.stats["indirect_tail_args_dropped"] += n_dropped
         out = list(insertions)
         if new_ret == "void":
             out.append(f"{indent}{call_core}")
