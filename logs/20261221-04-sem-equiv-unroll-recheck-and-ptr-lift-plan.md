@@ -49,3 +49,14 @@
   - stage1 不再报 `target_more_undefined` / provenance 失败（与 stage2 同样命中外部 `/sn640/alive2/ir/function.cpp:578-840 Function::unroll` exit-phi 缺陷，需在外部 Alive2 修复）。
 - **Alive2 外部缺陷备忘（覆盖 `dd O0::iread_fullblock` 与 `factor O0::gcd_odd`）**：
   - `/sn640/alive2/ir/function.cpp:600, 766-795`（`Function::unroll`）在循环展开期间未刷新 `users` 且对含外部 merge 前驱的 exit phi 漏边；不在本仓库范围，待用户决定是否修复并重编外部 Alive2。
+
+## 5. 外部 Alive2 更新与修复验收记录（2026-12-22）
+
+- **决策**：先拉取 GitHub 上游最新 `origin/master`，再修复 `Function::unroll` 并重编 `/sn640/alive2/build/alive-tv`。
+- **实施结果（`/sn640/alive2` 分支 `local-llvm22-unroll`，commit `9d6f433a`，基于 `origin/master` `6f298a47`）**：
+  1. 切换至 `origin/master` `6f298a47` 并保留最小 LLVM 22.1.0 兼容补丁（`CMakeLists.txt`、`llvm_util/llvm2alive.cpp`、`llvm_util/known_fns.cpp`、`llvm_util/llvm_optimizer.cpp`）；上游 `6c6aa1bf`（`#1314`）已直接修复 `factor O0::gcd_odd`。
+  2. 修复 `ir/function.cpp` 中 `Function::unroll` 在单循环 exit merge 块含外部 merge 前驱时漏边的 exit-phi 构造缺陷（沿完整 CFG 前驱递归物化 exit 值，异常/环回退至 memory spill），经独立只读 `dsh` 复审 **APPROVE**。
+- **验证**：
+  - `ninja -C /sn640/alive2/build alive-tv` 编译通过（退出码 0）；
+  - Alive2 `tests/alive-tv/loops` **74/74 全部通过**；
+  - 默认 `--src-unroll=2 --tgt-unroll=2` 下：`dd O0::iread_fullblock`（stage1 **EQ**, 12.532s）、`factor O0::gcd_odd`（stage1 **EQ**, 0.270s）。
