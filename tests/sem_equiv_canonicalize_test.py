@@ -4906,6 +4906,376 @@ define void @f() {
     assert "[32 x i8]" not in out, out
 
 
+def test_split_stack_slots_quotearg_char_mem_shaped_align_raise() -> None:
+    gt = """
+%struct.quoting_options = type { i32, i32, [8 x i32], ptr, ptr }
+@default_quoting_options = external global %struct.quoting_options, align 8
+declare i32 @set_char_quoting(ptr, i8, i1)
+declare ptr @quotearg_n_options(i32, ptr, i64, ptr)
+declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
+define ptr @quotearg_char_mem(ptr %0, i64 %1, i8 %2) {
+  %4 = alloca %struct.quoting_options, align 8
+  call void @llvm.memcpy.p0.p0.i64(ptr %4, ptr @default_quoting_options, i64 56, i1 false)
+  %5 = call i32 @set_char_quoting(ptr %4, i8 %2, i1 -1)
+  %6 = call ptr @quotearg_n_options(i32 0, ptr %0, i64 %1, ptr %4)
+  ret ptr %6
+}
+"""
+    target = """
+declare i32 @set_char_quoting(ptr, i8, i1)
+declare ptr @quotearg_n_options(i32, ptr, i64, ptr)
+declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
+declare void @llvm.lifetime.start.p0(ptr)
+declare void @llvm.lifetime.end.p0(ptr)
+@default_quoting_options = external global [56 x i8], align 8
+define ptr @quotearg_char_mem(ptr %gt_arg0, i64 %gt_arg1, i8 %gt_arg2) {
+entry:
+  %notdec_stack.native = alloca [88 x i8], align 16
+  call void @llvm.lifetime.start.p0(ptr nonnull %notdec_stack.native)
+  %p80 = getelementptr inbounds nuw i8, ptr %notdec_stack.native, i64 80
+  %p72 = getelementptr inbounds nuw i8, ptr %notdec_stack.native, i64 72
+  %p64 = getelementptr inbounds nuw i8, ptr %notdec_stack.native, i64 64
+  %p63 = getelementptr inbounds nuw i8, ptr %notdec_stack.native, i64 63
+  store i64 0, ptr %p80, align 1
+  store ptr %gt_arg0, ptr %p72, align 1
+  store i64 %gt_arg1, ptr %p64, align 1
+  store i8 %gt_arg2, ptr %p63, align 1
+  call void @llvm.memcpy.p0.p0.i64(ptr noundef nonnull align 16 dereferenceable(56) %notdec_stack.native, ptr noundef nonnull align 8 dereferenceable(56) @default_quoting_options, i64 56, i1 false)
+  %r = call i32 @set_char_quoting(ptr nonnull %notdec_stack.native, i8 %gt_arg2, i1 true)
+  %a0 = load ptr, ptr %p72, align 1
+  %a1 = load i64, ptr %p64, align 1
+  %q = call ptr @quotearg_n_options(i32 0, ptr %a0, i64 %a1, ptr nonnull %notdec_stack.native)
+  call void @llvm.lifetime.end.p0(ptr nonnull %notdec_stack.native)
+  ret ptr %q
+}
+"""
+    out, st = canonicalize.split_nonescaping_stack_slots(
+        target, "quotearg_char_mem", gt)
+    assert st.get("escaping_slices") == 1, st
+    assert st.get("slots_split") == 5, st
+    assert re.search(r"alloca \[56 x i8\], align 16\b", out), out
+    assert "[88 x i8]" not in out, out
+    assert re.search(
+        r"call void @llvm\.memcpy\.p0\.p0\.i64\(ptr noundef nonnull "
+        r"align 16 dereferenceable\(56\) %\S+slice,", out), out
+    assert re.search(
+        r"call i32 @set_char_quoting\(ptr nonnull %\S+slice, "
+        r"i8 %gt_arg2, i1 true\)", out), out
+    assert re.search(
+        r"call ptr @quotearg_n_options\(i32 0, ptr %gt_arg0, "
+        r"i64 %gt_arg1, ptr nonnull %\S+slice\)", out), out
+
+
+def test_split_stack_slots_quotearg_like_align_negative_guards() -> None:
+    gt = """
+%struct.quoting_options = type { i32, i32, [8 x i32], ptr, ptr }
+@default_quoting_options = external global %struct.quoting_options, align 8
+declare i32 @set_char_quoting(ptr, i8, i1)
+declare ptr @quotearg_n_options(i32, ptr, i64, ptr)
+declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
+define ptr @quotearg_char_mem(ptr %0, i64 %1, i8 %2) {
+  %4 = alloca %struct.quoting_options, align 8
+  call void @llvm.memcpy.p0.p0.i64(ptr %4, ptr @default_quoting_options, i64 56, i1 false)
+  %5 = call i32 @set_char_quoting(ptr %4, i8 %2, i1 -1)
+  %6 = call ptr @quotearg_n_options(i32 0, ptr %0, i64 %1, ptr %4)
+  ret ptr %6
+}
+"""
+    base = """
+declare i32 @set_char_quoting(ptr, i8, i1)
+declare ptr @quotearg_n_options(i32, ptr, i64, ptr)
+declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
+@default_quoting_options = external global [56 x i8], align 8
+define ptr @quotearg_char_mem(ptr %gt_arg0, i64 %gt_arg1, i8 %gt_arg2) {
+entry:
+  %notdec_stack.native = alloca [88 x i8], align 16
+  %p80 = getelementptr inbounds nuw i8, ptr %notdec_stack.native, i64 80
+  store i64 0, ptr %p80, align 1
+@EXTRA@
+  call void @llvm.memcpy.p0.p0.i64(ptr noundef nonnull @ATTR@dereferenceable(56) %notdec_stack.native, ptr noundef nonnull align 8 dereferenceable(56) @default_quoting_options, i64 56, i1 false)
+  %r = call i32 @set_char_quoting(ptr nonnull %notdec_stack.native, i8 %gt_arg2, i1 true)
+  %q = call ptr @quotearg_n_options(i32 0, ptr %gt_arg0, i64 %gt_arg1, ptr nonnull %notdec_stack.native)
+  ret ptr %q
+}
+"""
+    bad_align_cases = [
+        # Non-power-of-two alignment assertion on an inside-slice arg.
+        base.replace("@ATTR@", "align 3 ").replace("@EXTRA@", ""),
+        # Inside-slice store alignment unsupported by GT/call alignment.
+        base.replace("@ATTR@", "").replace(
+            "@EXTRA@",
+            "  store i64 0, ptr %notdec_stack.native, align 32"),
+        # Alignment raise must not bypass the slice-crossing guard.
+        base.replace("@ATTR@", "align 16 ").replace(
+            "@EXTRA@",
+            "  %p52 = getelementptr inbounds nuw i8, ptr "
+            "%notdec_stack.native, i64 52\n"
+            "  store i64 0, ptr %p52, align 1"),
+    ]
+    for target in bad_align_cases:
+        out, st = canonicalize.split_nonescaping_stack_slots(
+            target, "quotearg_char_mem", gt)
+        assert not st.get("escaping_slices"), st
+        assert not st.get("slots_split"), st
+        assert out == target
+
+
+def test_split_stack_slots_alignment_counterexamples_a_b_c_d() -> None:
+    def assert_rejected(target: str, gt: str) -> None:
+        out, st = canonicalize.split_nonescaping_stack_slots(
+            target, "f", gt)
+        assert not st.get("escaping_slices"), st
+        assert not st.get("slots_split"), st
+        assert out == target
+
+    gt_align8 = """
+declare void @ext(ptr)
+define void @f() {
+  %buf = alloca [16 x i8], align 8
+  call void @ext(ptr %buf)
+  ret void
+}
+"""
+    # Counterexample A: root align 8, S=0, memcpy argument asserts
+    # align 16 > root_align -> reject (must not wash away original UB).
+    gt_a = """
+declare void @unknown(ptr)
+declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
+@src = external global [16 x i8], align 8
+define void @f() {
+  %buf = alloca [16 x i8], align 8
+  call void @llvm.memcpy.p0.p0.i64(ptr %buf, ptr @src, i64 16, i1 false)
+  call void @unknown(ptr %buf)
+  ret void
+}
+"""
+    target_a = """
+declare void @unknown(ptr)
+declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
+@src = external global [16 x i8], align 8
+define void @f() {
+  %notdec_stack.native = alloca [32 x i8], align 8
+  call void @llvm.memcpy.p0.p0.i64(ptr noundef nonnull align 16 dereferenceable(16) %notdec_stack.native, ptr noundef nonnull align 8 dereferenceable(16) @src, i64 16, i1 false)
+  call void @unknown(ptr nonnull %notdec_stack.native)
+  ret void
+}
+"""
+    assert_rejected(target_a, gt_a)
+
+    # Counterexample B: root align 16, S=8, %p8 passed with align 16:
+    # a <= root_align holds, but off % a != 0 -> reject.
+    target_b = """
+declare void @ext(ptr)
+define void @f() {
+  %notdec_stack.native = alloca [32 x i8], align 16
+  %p8 = getelementptr inbounds nuw i8, ptr %notdec_stack.native, i64 8
+  call void @ext(ptr align 16 %p8)
+  ret void
+}
+"""
+    assert_rejected(target_b, gt_align8)
+
+    # Counterexample C: root align 16, S=8, %p16 (rel=8) passed to
+    # memcpy with align 16: off % 16 == 0 holds, but the rebased
+    # offset fails (off - S) % 16 != 0 -> reject.
+    gt_c = """
+declare void @sink(ptr)
+define void @f() {
+  %buf = alloca [16 x i8], align 8
+  call void @sink(ptr %buf)
+  ret void
+}
+"""
+    target_c = """
+declare void @sink(ptr)
+declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
+@src = external global [16 x i8], align 8
+define void @f() {
+  %notdec_stack.native = alloca [32 x i8], align 16
+  %p8 = getelementptr inbounds nuw i8, ptr %notdec_stack.native, i64 8
+  %p16 = getelementptr inbounds nuw i8, ptr %notdec_stack.native, i64 16
+  call void @sink(ptr %p8)
+  call void @llvm.memcpy.p0.p0.i64(ptr noundef nonnull align 16 dereferenceable(8) %p16, ptr noundef nonnull align 8 dereferenceable(8) @src, i64 8, i1 false)
+  ret void
+}
+"""
+    assert_rejected(target_c, gt_c)
+
+    # Counterexample D: root align 16, S=0, call argument asserts
+    # align 32 (and extreme powers of two) > root_align -> reject.
+    for align in (32, 1 << 30, 1 << 63):
+        target_d = f"""
+declare void @ext(ptr)
+define void @f() {{
+  %notdec_stack.native = alloca [32 x i8], align 16
+  call void @ext(ptr align {align} %notdec_stack.native)
+  ret void
+}}
+"""
+        assert_rejected(target_d, gt_align8)
+
+    # Missing or non-power-of-two alloca align is conservatively 1.
+    target_no_align = """
+declare void @unknown(ptr)
+declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
+@src = external global [16 x i8], align 8
+define void @f() {
+  %notdec_stack.native = alloca [32 x i8]
+  call void @llvm.memcpy.p0.p0.i64(ptr noundef nonnull align 2 dereferenceable(16) %notdec_stack.native, ptr noundef nonnull align 8 dereferenceable(16) @src, i64 16, i1 false)
+  call void @unknown(ptr nonnull %notdec_stack.native)
+  ret void
+}
+"""
+    assert_rejected(target_no_align, gt_a)
+    target_bad_align = target_no_align.replace(
+        "alloca [32 x i8]", "alloca [32 x i8], align 3")
+    assert_rejected(target_bad_align, gt_a)
+
+
+def test_plan_escaping_slice_rejects_store_align_above_root_align() -> None:
+    gt = """
+declare void @ext(ptr)
+define void @f() {
+  %buf = alloca [16 x i8], align 16
+  call void @ext(ptr %buf)
+  ret void
+}
+"""
+    target = """
+declare void @ext(ptr)
+define void @f() {
+  %notdec_stack.native = alloca [24 x i8], align 8
+  store i64 0, ptr %notdec_stack.native, align 16
+  call void @ext(ptr nonnull %notdec_stack.native)
+  ret void
+}
+"""
+    out, st = canonicalize.split_nonescaping_stack_slots(target, "f", gt)
+    assert not st.get("escaping_slices"), st
+    assert not st.get("slots_split"), st
+    assert out == target
+
+
+def test_plan_escaping_slice_rejects_store_align_off_misaligned() -> None:
+    gt = """
+declare void @ext(ptr)
+define void @f() {
+  %buf = alloca [16 x i8], align 16
+  call void @ext(ptr %buf)
+  ret void
+}
+"""
+    target = """
+declare void @ext(ptr)
+define void @f() {
+  %notdec_stack.native = alloca [24 x i8], align 16
+  %p8 = getelementptr inbounds nuw i8, ptr %notdec_stack.native, i64 8
+  store i64 0, ptr %p8, align 16
+  call void @ext(ptr nonnull %p8)
+  ret void
+}
+"""
+    out, st = canonicalize.split_nonescaping_stack_slots(target, "f", gt)
+    assert not st.get("escaping_slices"), st
+    assert not st.get("slots_split"), st
+    assert out == target
+
+
+def test_plan_escaping_slice_rejects_extreme_align() -> None:
+    gt = """
+declare void @ext(ptr)
+define void @f() {
+  %buf = alloca [16 x i8], align 16
+  call void @ext(ptr %buf)
+  ret void
+}
+"""
+    target = """
+declare void @ext(ptr)
+define void @f() {
+  %notdec_stack.native = alloca [24 x i8], align 4294967296
+  call void @ext(ptr align 4294967296 %notdec_stack.native)
+  ret void
+}
+"""
+    out, st = canonicalize.split_nonescaping_stack_slots(target, "f", gt)
+    assert not st.get("escaping_slices"), st
+    assert not st.get("slots_split"), st
+    assert out == target
+    assert "4294967296" in out
+
+
+def test_plan_escaping_slice_rejects_rebased_store_load_align_misaligned() -> None:
+    # GT object size 24 align 16; target root align 16 with an escaped
+    # pointer at S=8.  A %p16 access at off=16 satisfies off % 16 == 0
+    # but its rebased offset (off - S) = 8 is not 16-byte aligned, so
+    # both the store and load alignment guards must reject the slice.
+    gt = """
+declare void @ext(ptr)
+define void @f() {
+  %buf = alloca [24 x i8], align 16
+  call void @ext(ptr %buf)
+  ret void
+}
+"""
+    targets = {
+        "store": """
+declare void @ext(ptr)
+define void @f() {
+  %notdec_stack.native = alloca [32 x i8], align 16
+  %p8 = getelementptr inbounds nuw i8, ptr %notdec_stack.native, i64 8
+  %p16 = getelementptr inbounds nuw i8, ptr %notdec_stack.native, i64 16
+  call void @ext(ptr nonnull %p8)
+  store i64 0, ptr %p16, align 16
+  ret void
+}
+""",
+        "load": """
+declare void @ext(ptr)
+define i64 @f() {
+  %notdec_stack.native = alloca [32 x i8], align 16
+  %p8 = getelementptr inbounds nuw i8, ptr %notdec_stack.native, i64 8
+  %p16 = getelementptr inbounds nuw i8, ptr %notdec_stack.native, i64 16
+  call void @ext(ptr nonnull %p8)
+  %v = load i64, ptr %p16, align 16
+  ret i64 %v
+}
+""",
+    }
+    for kind, target in targets.items():
+        out, st = canonicalize.split_nonescaping_stack_slots(
+            target, "f", gt)
+        assert not st.get("escaping_slices"), (kind, st)
+        assert not st.get("slots_split"), (kind, st)
+        assert out == target, (kind, out)
+
+
+def test_plan_escaping_slice_rejects_gt_initial_align_above_max_slice_align() -> None:
+    # GT initial alloca align 8192 exceeds _MAX_SLICE_ALIGN: slice
+    # planning must reject it even when the target root has align 8192.
+    assert 8192 > canonicalize._MAX_SLICE_ALIGN
+    gt = """
+declare void @ext(ptr)
+define void @f() {
+  %buf = alloca [16 x i8], align 8192
+  call void @ext(ptr %buf)
+  ret void
+}
+"""
+    target = """
+declare void @ext(ptr)
+define void @f() {
+  %notdec_stack.native = alloca [32 x i8], align 8192
+  call void @ext(ptr nonnull %notdec_stack.native)
+  ret void
+}
+"""
+    out, st = canonicalize.split_nonescaping_stack_slots(target, "f", gt)
+    assert not st.get("escaping_slices"), st
+    assert not st.get("slots_split"), st
+    assert out == target
+
+
 def _c1_literal_ctx():
     gt = """
 define void @f() {
@@ -6002,6 +6372,14 @@ if __name__ == "__main__":
     test_type_size_and_default_int_align()
     test_plan_escaping_slice_outside_overlap_and_align()
     test_split_stack_slots_nusw_nuw_gep()
+    test_split_stack_slots_quotearg_char_mem_shaped_align_raise()
+    test_split_stack_slots_quotearg_like_align_negative_guards()
+    test_split_stack_slots_alignment_counterexamples_a_b_c_d()
+    test_plan_escaping_slice_rejects_store_align_above_root_align()
+    test_plan_escaping_slice_rejects_store_align_off_misaligned()
+    test_plan_escaping_slice_rejects_extreme_align()
+    test_plan_escaping_slice_rejects_rebased_store_load_align_misaligned()
+    test_plan_escaping_slice_rejects_gt_initial_align_above_max_slice_align()
     test_c1_integer_immediates_not_symbolized()
     test_c1_real_ptr_arg_and_pointer_store_symbolized()
     test_c1_stack_split_constant_ptrtoint_no_false_taint()

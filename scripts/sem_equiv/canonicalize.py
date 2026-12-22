@@ -8239,6 +8239,9 @@ def _tok_present(line, tok):
     return re.search(re.escape(tok) + r"(?![A-Za-z0-9_.$-])", line) is not None
 
 
+_MAX_SLICE_ALIGN = 4096
+
+
 def _is_valid_align(n):
     return isinstance(n, int) and n > 0 and (n & (n - 1)) == 0
 
@@ -8728,7 +8731,7 @@ def _parse_gt_escaped_alloca(gt_text, gt_name):
 def _plan_escaping_slice(body, root, alloca_info, geps, resolve,
                          dynamic_roots, ptrtoint_roots, escape_intervals,
                          unknown_escapes, gt_spec, existing_ssa,
-                         drop_lifetime):
+                         drop_lifetime, root_align=None):
     """Plan route-A escaping sub-object slicing for one frame root.
 
     Returns a dict with ``replacements``/``deletions``/``insertions``
@@ -8740,11 +8743,16 @@ def _plan_escaping_slice(body, root, alloca_info, geps, resolve,
         return None
     if root in dynamic_roots or root in ptrtoint_roots:
         return None
+    if root_align is None:
+        root_align = alloca_info.get("align", 1)
+    if not _is_valid_align(root_align):
+        root_align = 1
     N = alloca_info["size"]
     root_idx = alloca_info["idx"]
     G = gt_spec["size"]
     slice_align = gt_spec.get("align")
-    if not _is_valid_align(slice_align):
+    if not _is_valid_align(slice_align) \
+            or slice_align > _MAX_SLICE_ALIGN:
         return None
     unks = list(unknown_escapes.get(root, []) or [])
     if not unks:
@@ -8776,6 +8784,44 @@ def _plan_escaping_slice(body, root, alloca_info, geps, resolve,
         token_off[tok] = off
         root_gep_defs[tok] = g
     gep_def_rels = {g["idx"] for g in root_gep_defs.values()}
+    # Explicit call-argument ``align N`` attributes on frame pointers
+    # inside the escaping slice may assert stronger alignment than the
+    # GT object (e.g. an O0 stack frame passed to ``llvm.memcpy`` with
+    # ``align 16`` while the GT struct is align 8).  Raise the sliced
+    # alloca's alignment only when every such assertion is provably
+    # satisfied by the original frame and survives rebasing to S:
+    # a valid power of two not exceeding the original alloca's
+    # alignment, dividing both the original offset and the rebased
+    # offset (``off - S``).  Rejecting otherwise avoids washing away
+    # original alignment UB or introducing rebound alignment UB.
+    for rel, line in enumerate(body):
+        core = strip_comment(line)
+        if rel == root_idx or rel in gep_def_rels:
+            continue
+        site = parse_call_site(core)
+        if site is None or site["name"].startswith(
+                ("llvm.lifetime", "llvm.dbg.")):
+            continue
+        for atext in site["args"]:
+            inside_offs = []
+            for mm in re.finditer(_SSA_TOK, atext):
+                tok = mm.group(0)
+                if tok in token_off:
+                    off = token_off[tok]
+                    if S <= off < E:
+                        inside_offs.append(off)
+            if not inside_offs:
+                continue
+            for am in re.finditer(r'\balign\s+(\d+)\b', atext):
+                a = int(am.group(1))
+                if not _is_valid_align(a) or a > root_align \
+                        or a > _MAX_SLICE_ALIGN:
+                    return None
+                for off in inside_offs:
+                    if off % a != 0 or (off - S) % a != 0:
+                        return None
+                if a > slice_align:
+                    slice_align = a
     replacements = {}
     deletions = set()
     insertions = {}
@@ -8818,11 +8864,17 @@ def _plan_escaping_slice(body, root, alloca_info, geps, resolve,
                 for mm in re.finditer(_SSA_TOK, atext):
                     tok = mm.group(0)
                     if tok in token_off:
-                        arg_entries.append((ai, tok, token_off[tok]))
-                        if S <= token_off[tok] < E:
+                        off = token_off[tok]
+                        arg_entries.append((ai, tok, off))
+                        if S <= off < E:
                             for am in re.finditer(
                                     r'\balign\s+(\d+)\b', atext):
-                                if int(am.group(1)) > slice_align:
+                                a = int(am.group(1))
+                                if not _is_valid_align(a) \
+                                        or a > slice_align \
+                                        or a > _MAX_SLICE_ALIGN:
+                                    return None
+                                if a > 1 and (off - S) % a != 0:
                                     return None
             if not arg_entries:
                 return None
@@ -8906,7 +8958,10 @@ def _plan_escaping_slice(body, root, alloca_info, geps, resolve,
                 return None
             if off >= S and off + sz <= E:
                 for a in info["aligns"]:
-                    if a > slice_align:
+                    if not _is_valid_align(a) or a > slice_align \
+                            or a > root_align:
+                        return None
+                    if a > 1 and (off % a != 0 or (off - S) % a != 0):
                         return None
             elif off + sz <= S or off >= E:
                 outside_accesses[off].append(
@@ -9128,11 +9183,16 @@ def split_nonescaping_stack_slots(text, gt_name, gt_text=None):
         body = lines[span_start:span_end + 1]
         allocas = {}  # tok -> {idx, size, indent}
         for rel, line in enumerate(body):
-            m = alloca_re.match(strip_comment(line))
+            core = strip_comment(line)
+            m = alloca_re.match(core)
             if m and "notdec_stack" in m.group("tok"):
+                am = re.search(r'\balign\s+(\d+)\b', core[m.end():])
+                align = int(am.group(1)) if am else 1
+                if not _is_valid_align(align):
+                    align = 1
                 allocas[m.group("tok")] = {
                     "idx": rel, "size": int(m.group("sz")),
-                    "indent": m.group(1) or "  "}
+                    "indent": m.group(1) or "  ", "align": align}
         if not allocas:
             continue
         stats["allocas_seen"] += len(allocas)
@@ -9595,7 +9655,8 @@ def split_nonescaping_stack_slots(text, gt_name, gt_text=None):
                 plan = _plan_escaping_slice(
                     body, root, ainfo, geps, _resolve, dynamic_roots,
                     ptrtoint_roots, escape_intervals, unknown_escapes,
-                    gt_spec, existing, drop_lifetime)
+                    gt_spec, existing, drop_lifetime,
+                    root_align=ainfo["align"])
                 if plan:
                     slice_plans[root] = plan
         # Per-GEP access classification.
