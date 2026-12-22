@@ -7468,16 +7468,820 @@ def _type_byte_size(t):
     m = re.fullmatch(r"\[(\d+) x i8\]", t)
     if m:
         return int(m.group(1))
-    m = re.fullmatch(r"<(\d+) x (.+)>", t)
-    if m:
-        esz = _type_byte_size(m.group(2).strip())
-        return int(m.group(1)) * esz if esz is not None else None
+    if t.startswith("<") and t.endswith(">"):
+        # Vector ABI sizes/alignments are target- and datalayout-dependent;
+        # refuse instead of guessing them.
+        return None
     return None
 
 _SSA_TOK = r'%("[^"]+"|[A-Za-z0-9_.$-]+)'
 
 def _tok_present(line, tok):
     return re.search(re.escape(tok) + r"(?![A-Za-z0-9_.$-])", line) is not None
+
+
+def _is_valid_align(n):
+    return isinstance(n, int) and n > 0 and (n & (n - 1)) == 0
+
+
+def _next_pow2(n):
+    if not isinstance(n, int) or n <= 1:
+        return 1
+    return 1 << (n - 1).bit_length()
+
+
+def _slot_align_for(size, aligns):
+    """Sound slot alignment: max(next_pow2(size), valid explicit aligns)."""
+    al = max(1, _next_pow2(size if isinstance(size, int) else 1))
+    for a in aligns or ():
+        if _is_valid_align(a):
+            al = max(al, a)
+    return al
+
+
+def _parse_mem_access_line(core):
+    """Parse a simple LLVM load/store line, or None.
+
+    Handles an optional ``%res = `` prefix, ``volatile``/``atomic`` flags
+    (reported separately), the pointer operand token and explicit
+    ``align N`` values.  Only single-line memory instructions are handled.
+    """
+    s = strip_comment(core)
+    dm = DEF_RE.match(s)
+    res = None
+    if dm:
+        res = dm.group(2)
+        s = dm.group(3).strip()
+    else:
+        s = s.strip()
+    m = re.match(r'^(load|store)\b\s*(.*)$', s)
+    if not m:
+        return None
+    kind = m.group(1)
+    rest = m.group(2).strip()
+    volatile = False
+    atomic = False
+    while True:
+        fm = re.match(
+            r'^(volatile|atomic|syncscope\s*\([^)]*\))\s+', rest)
+        if not fm:
+            break
+        word = fm.group(1)
+        if word == "volatile":
+            volatile = True
+        elif word == "atomic":
+            atomic = True
+        rest = rest[fm.end():]
+    parts = split_top_level(rest)
+    if len(parts) < 2:
+        return None
+    first = parts[0].strip()
+    second = parts[1].strip()
+    pm = re.match(
+        r'^ptr(?:\s+addrspace\(\s*\d+\s*\))?\s+('
+        + _SSA_TOK + r')(?![A-Za-z0-9_.$-])', second)
+    ptr_tok = pm.group(1) if pm else None
+    aligns = [int(x) for x in re.findall(r'\balign\s+(\d+)\b', s)]
+    return {
+        "kind": kind, "result": res, "volatile": volatile,
+        "atomic": atomic, "first": first, "ptr_part": second,
+        "value_part": first if kind == "store" else None,
+        "ptr_tok": ptr_tok, "aligns": aligns,
+    }
+
+
+def _parse_gep_rhs(rhs):
+    """Return (base_tok, zero_offset) for a GEP RHS, or None.
+
+    ``zero_offset`` is True only when every index operand is the constant
+    zero; otherwise False (non-zero or dynamic offset).  The base token is
+    still returned so callers can track non-zero aliases conservatively.
+    """
+    m = re.match(r'^getelementptr\b\s*(.*)$', (rhs or "").strip())
+    if not m:
+        return None
+    rest = m.group(1).strip()
+    while True:
+        fm = re.match(
+            r'^(?:inbounds|nuw|nusw|inrange\s*\([^)]*\))\b\s*', rest)
+        if not fm:
+            break
+        rest = rest[fm.end():]
+    segs = split_top_level(rest)
+    if len(segs) < 2:
+        return None
+    pm = re.match(
+        r'^ptr(?:\s+addrspace\(\s*\d+\s*\))?\s+('
+        + _SSA_TOK + r')(?![A-Za-z0-9_.$-])', segs[1].strip())
+    if not pm:
+        return None
+    base = pm.group(1)
+    idxs = segs[2:]
+    if not idxs:
+        return base, False
+    for seg in idxs:
+        ty, val = parse_typed_operand(seg)
+        if ty is None or val is None:
+            return base, False
+        if not re.fullmatch(r'i\d+', ty.strip()):
+            return base, False
+        if parse_int_literal(val) != 0:
+            return base, False
+    return base, True
+
+
+def _sub_ssa_tok(line, old, new):
+    """Replace an SSA token (with boundary checks) throughout a line."""
+    return re.sub(
+        r"(?<![A-Za-z0-9_.$-])" + re.escape(old)
+        + r"(?![A-Za-z0-9_.$-])",
+        lambda _m: new, line)
+
+
+def _default_int_align(bits):
+    if bits <= 0:
+        return 1
+    nbytes = (bits + 7) // 8
+    return min(8, _next_pow2(nbytes))
+
+
+def _parse_datalayout_info(datalayout):
+    ptr_size = 8
+    int_aligns = {}
+    float_aligns = {}
+    for tok in (datalayout or "").replace(" ", "-").split("-"):
+        if not tok:
+            continue
+        if tok.startswith("p:"):
+            parts = tok.split(":")
+            if len(parts) >= 2 and parts[1].isdigit():
+                ptr_size = max(1, int(parts[1]) // 8)
+        elif re.fullmatch(r"i\d+:\d+", tok):
+            m = re.fullmatch(r"i(\d+):(\d+)", tok)
+            int_aligns[int(m.group(1))] = max(1, int(m.group(2)) // 8)
+        elif re.fullmatch(r"f\d+:\d+", tok):
+            m = re.fullmatch(r"f(\d+):(\d+)", tok)
+            float_aligns[int(m.group(1))] = max(1, int(m.group(2)) // 8)
+    return ptr_size, int_aligns, float_aligns
+
+
+def _llvm_type_size_align(ty, type_defs, ptr_size=8, int_aligns=None,
+                          float_aligns=None, _seen=None):
+    """(alloc_size, abi_align) for a simple/named LLVM type, or None."""
+    t = (ty or "").strip()
+    int_aligns = int_aligns or {}
+    float_aligns = float_aligns or {}
+    _seen = _seen or set()
+    if not t:
+        return None
+    if t.startswith("%"):
+        if t in _seen:
+            return None
+        defn = (type_defs or {}).get(t)
+        if defn is None:
+            return None
+        return _llvm_type_size_align(
+            defn, type_defs, ptr_size, int_aligns, float_aligns,
+            _seen | {t})
+    if t == "ptr":
+        return ptr_size, ptr_size
+    m = re.fullmatch(r"i(\d+)", t)
+    if m:
+        bits = int(m.group(1))
+        size = max(1, (bits + 7) // 8)
+        align = int_aligns.get(bits, _default_int_align(bits))
+        return ((size + align - 1) // align) * align, align
+    fsizes = {"half": 2, "bfloat": 2, "float": 4, "double": 8,
+              "fp128": 16, "x86_fp80": 16, "ppc_fp128": 16}
+    if t in fsizes:
+        size = fsizes[t]
+        key = {"half": 16, "bfloat": 16, "float": 32, "double": 64,
+               "fp128": 128, "x86_fp80": 80, "ppc_fp128": 128}[t]
+        align = float_aligns.get(key, size)
+        return ((size + align - 1) // align) * align, align
+    if t.startswith("[") and t.endswith("]"):
+        inner = t[1:-1].strip()
+        am = re.match(r"^(\d+)\s+x\s+(.+)$", inner)
+        if not am:
+            return None
+        elem = _llvm_type_size_align(
+            am.group(2), type_defs, ptr_size, int_aligns, float_aligns,
+            _seen)
+        if elem is None:
+            return None
+        return int(am.group(1)) * elem[0], elem[1]
+    packed = t.startswith("<{") and t.endswith("}>")
+    if packed or (t.startswith("{") and t.endswith("}")):
+        inner = t[2:-2] if packed else t[1:-1]
+        fields = split_top_level(inner) if inner.strip() else []
+        offset = 0
+        max_align = 1
+        for field in fields:
+            fr = _llvm_type_size_align(
+                field, type_defs, ptr_size, int_aligns, float_aligns,
+                _seen)
+            if fr is None:
+                return None
+            fsize, falign = fr
+            if packed:
+                falign = 1
+            offset = ((offset + falign - 1) // falign) * falign
+            offset += fsize
+            max_align = max(max_align, falign)
+        if not packed:
+            offset = ((offset + max_align - 1) // max_align) * max_align
+        return offset, max_align
+    if t.startswith("<") and t.endswith(">"):
+        # Vector ABI alignment is target-specific and not safely derivable
+        # from the datalayout fields parsed here; reject the oracle.
+        return None
+    return None
+
+
+def _parse_gt_escaped_alloca(gt_text, gt_name):
+    """Unique escaping GT local alloca size/align oracle, or None.
+
+    Strictly conservative: returns a spec only when the GT function has
+    exactly one local ``alloca`` object that provably escapes (passed
+    to a non-lifetime call at offset 0, stored as a pointer value at
+    offset 0, or returned at offset 0), and its constant byte size and
+    alignment are unambiguous.  Any alloca/alias token in an
+    unrecognized instruction, or any escaping alias with a non-zero
+    offset, rejects the oracle.
+    """
+    if not gt_text or not gt_name:
+        return None
+    lines = gt_text.splitlines()
+    datalayout = ""
+    type_defs = {}
+    for line in lines:
+        s = strip_comment(line)
+        if s.startswith("target datalayout"):
+            dm = re.search(r'"([^"]*)"', s)
+            if dm:
+                datalayout = dm.group(1)
+            continue
+        tm = re.match(r'^\s*(%[^\s=]+)\s*=\s*type\s+(.+?)\s*$', s)
+        if tm:
+            type_defs[tm.group(1)] = tm.group(2).strip()
+    ptr_size, int_aligns, float_aligns = _parse_datalayout_info(datalayout)
+    body = None
+    for i, line in enumerate(lines):
+        if not line.lstrip().startswith("define "):
+            continue
+        h = parse_header(line)
+        if not h or h.get("name") != gt_name:
+            continue
+        j = i + 1
+        body = []
+        while j < len(lines) and lines[j].strip() != "}":
+            body.append(lines[j])
+            j += 1
+        if j >= len(lines):
+            return None
+        break
+    if body is None:
+        return None
+    alloca_re = re.compile(
+        r'^\s*(?P<tok>' + _SSA_TOK + r')\s*=\s*alloca\s+(?P<rest>.+?)\s*$')
+    allocas = {}
+    alloca_idxs = set()
+    for rel, line in enumerate(body):
+        core = strip_comment(line)
+        am = alloca_re.match(core)
+        if not am:
+            continue
+        tok = am.group("tok")
+        rest = am.group("rest").strip()
+        if re.search(r'\b(?:inalloca|swifterror)\b', rest):
+            return None
+        if re.search(r'\baddrspace\b', rest):
+            asm = re.search(r'\baddrspace\s*\(\s*(\d+)\s*\)', rest)
+            if not asm or int(asm.group(1)) != 0:
+                return None
+        segs = split_top_level(rest)
+        if not segs:
+            return None
+        ty = segs[0].strip()
+        align = None
+        count = 1
+        unknown_count = False
+        for seg in segs[1:]:
+            s = seg.strip()
+            alm = re.match(r'^align\s+(\d+)$', s)
+            if alm:
+                align = int(alm.group(1))
+                continue
+            if re.match(r'^addrspace\s*\(\s*\d+\s*\)$', s):
+                continue
+            if s.startswith("!annotate"):
+                continue
+            tyval = parse_typed_operand(s)
+            if tyval[0] and re.match(r'^i\d+$', tyval[0]):
+                n = parse_int_literal(tyval[1] or "")
+                if n is None or n < 0:
+                    unknown_count = True
+                else:
+                    count = n
+        if align is not None and not _is_valid_align(align):
+            return None
+        szinfo = _llvm_type_size_align(
+            ty, type_defs, ptr_size, int_aligns, float_aligns)
+        size = None
+        default_align = None
+        if szinfo is not None:
+            default_align = szinfo[1]
+            if not unknown_count:
+                size = szinfo[0] * count
+        allocas[tok] = {"type": ty, "size": size, "align": align,
+                        "default_align": default_align,
+                        "idx": rel}
+        alloca_idxs.add(rel)
+    if not allocas:
+        return None
+    alias_ops = {"bitcast", "addrspacecast", "freeze", "select", "phi"}
+    aliases = {tok: {(tok, 0)} for tok in allocas}
+
+    def _aliases_in_text(text):
+        out = set()
+        for mm in re.finditer(_SSA_TOK, text):
+            tok = mm.group(0)
+            if tok in aliases:
+                out |= aliases[tok]
+        return out
+
+    def _line_has_alias(text):
+        for mm in re.finditer(_SSA_TOK, text):
+            if mm.group(0) in aliases:
+                return True
+        return False
+
+    changed = True
+    while changed:
+        changed = False
+        for rel, line in enumerate(body):
+            if rel in alloca_idxs:
+                continue
+            core = strip_comment(line)
+            dm = DEF_RE.match(core)
+            if not dm:
+                continue
+            res = dm.group(2)
+            rhs = dm.group(3).strip()
+            if res in allocas:
+                continue
+            first = rhs.split(None, 1)[0] if rhs else ""
+            new = set()
+            if first == "getelementptr":
+                gep = _parse_gep_rhs(rhs)
+                if gep is None:
+                    continue
+                base, zero_off = gep
+                for (r, off) in aliases.get(base, set()):
+                    if zero_off and off is not None:
+                        new.add((r, off))
+                    else:
+                        new.add((r, None))
+            elif first in alias_ops:
+                new = _aliases_in_text(rhs)
+            if new and new != aliases.get(res, set()):
+                aliases[res] = new
+                changed = True
+
+    escaped_offsets = {}
+
+    def _record_escape(entries):
+        for (root, off) in entries:
+            if root not in allocas or off is None or off != 0:
+                return False
+            escaped_offsets.setdefault(root, set()).add(off)
+        return True
+
+    const_expr_re = re.compile(
+        r'(?<![@%A-Za-z0-9_.$-])'
+        r'(?:getelementptr|bitcast|addrspacecast|ptrtoint|inttoptr)\b')
+    for rel, line in enumerate(body):
+        if rel in alloca_idxs:
+            continue
+        core = strip_comment(line)
+        s = core.strip()
+        if not s:
+            continue
+        if not _line_has_alias(core):
+            continue
+        dm = DEF_RE.match(core)
+        res = dm.group(2) if dm else None
+        rhs = dm.group(3).strip() if dm else s
+        first = rhs.split(None, 1)[0] if rhs else ""
+        if dm and res not in allocas:
+            if first == "getelementptr":
+                if _parse_gep_rhs(rhs) is not None and res in aliases:
+                    continue
+                return None
+            if first in alias_ops:
+                if res in aliases:
+                    continue
+                return None
+        site = parse_call_site(core)
+        if site is not None and site["name"].startswith(
+                ("llvm.lifetime", "llvm.dbg.")):
+            continue
+        if re.search(r'\b(?:call|invoke|callbr)\b[^@]*\basm\b', core):
+            return None
+        if const_expr_re.search(core):
+            return None
+        if site is not None:
+            arg_entries = set()
+            arg_tokens = set()
+            for arg in site["args"]:
+                for mm in re.finditer(_SSA_TOK, arg):
+                    tok = mm.group(0)
+                    if tok in aliases:
+                        arg_tokens.add(tok)
+                        arg_entries |= aliases[tok]
+            line_tokens = {mm.group(0) for mm in re.finditer(_SSA_TOK, core)
+                           if mm.group(0) in aliases}
+            if line_tokens != arg_tokens:
+                return None
+            if not _record_escape(arg_entries):
+                return None
+            continue
+        info = _parse_mem_access_line(core)
+        if info is not None:
+            if info["atomic"] or info["ptr_tok"] is None:
+                return None
+            ptr_tokens = {mm.group(0)
+                          for mm in re.finditer(_SSA_TOK, info["ptr_part"])
+                          if mm.group(0) in aliases}
+            line_tokens = {mm.group(0) for mm in re.finditer(_SSA_TOK, core)
+                           if mm.group(0) in aliases}
+            if info["kind"] == "load":
+                if line_tokens != ptr_tokens:
+                    return None
+                continue
+            val_tokens = {mm.group(0)
+                          for mm in re.finditer(_SSA_TOK, info["value_part"])
+                          if mm.group(0) in aliases}
+            if line_tokens != ptr_tokens | val_tokens:
+                return None
+            val_entries = set()
+            for tok in val_tokens:
+                val_entries |= aliases[tok]
+            if not _record_escape(val_entries):
+                return None
+            continue
+        if first == "ret":
+            entries = set()
+            for mm in re.finditer(_SSA_TOK, rhs):
+                tok = mm.group(0)
+                if tok in aliases:
+                    entries |= aliases[tok]
+            if entries and not _record_escape(entries):
+                return None
+            continue
+        # Any other instruction (insertvalue/extractvalue, indirect call,
+        # inline asm, callbr, atomicrmw/cmpxchg, ptrtoint, ...) using an
+        # alloca or derived alias rejects the oracle conservatively.
+        return None
+    if len(escaped_offsets) != 1:
+        return None
+    root = next(iter(escaped_offsets))
+    info = allocas.get(root)
+    if not info:
+        return None
+    size = info["size"]
+    align = info["align"] if info["align"] is not None else info["default_align"]
+    if size is None or size <= 0 or not _is_valid_align(align):
+        return None
+    if len(escaped_offsets[root]) != 1:
+        return None
+    return {"root": root, "type": info["type"], "size": size,
+            "align": align}
+
+
+def _plan_escaping_slice(body, root, alloca_info, geps, resolve,
+                         dynamic_roots, ptrtoint_roots, escape_intervals,
+                         unknown_escapes, gt_spec, existing_ssa,
+                         drop_lifetime):
+    """Plan route-A escaping sub-object slicing for one frame root.
+
+    Returns a dict with ``replacements``/``deletions``/``insertions``
+    relative to *body*, plus diagnostics, or None when any soundness
+    guard fails.  The caller applies the plan only after all guards
+    succeed; verification failure later reverts the whole rewrite.
+    """
+    if not gt_spec or not alloca_info:
+        return None
+    if root in dynamic_roots or root in ptrtoint_roots:
+        return None
+    N = alloca_info["size"]
+    root_idx = alloca_info["idx"]
+    G = gt_spec["size"]
+    slice_align = gt_spec.get("align")
+    if not _is_valid_align(slice_align):
+        return None
+    unks = list(unknown_escapes.get(root, []) or [])
+    if not unks:
+        return None
+    if any(not isinstance(o, int) for o in unks):
+        return None
+    if len(set(unks)) != 1:
+        return None
+    S = unks[0]
+    if S < 0 or G <= 0 or S + G > N:
+        return None
+    E = S + G
+    if S == 0 and N == G:
+        return None
+    for (e0, e1) in escape_intervals.get(root, []) or []:
+        if e0 < S or e1 > E or e0 < 0 or e1 < e0:
+            return None
+    token_off = {root: 0}
+    root_gep_defs = {}
+    for tok, g in geps.items():
+        r = resolve(tok)
+        if not r or r[0] != root:
+            continue
+        if g["offset"] is None or g["base"] != root:
+            return None
+        off = g["offset"]
+        if off < 0 or off > N:
+            return None
+        token_off[tok] = off
+        root_gep_defs[tok] = g
+    gep_def_rels = {g["idx"] for g in root_gep_defs.values()}
+    replacements = {}
+    deletions = set()
+    insertions = {}
+    token_subst = {}
+    gep_rewrites = {}
+    outside_accesses = collections.defaultdict(list)
+    used_tokens = set()
+    # First pass: validate every use of the frame and collect accesses.
+    for rel, line in enumerate(body):
+        core = strip_comment(line)
+        toks_here = [t for t in token_off if _tok_present(core, t)]
+        if not toks_here:
+            continue
+        if rel == root_idx or rel in gep_def_rels:
+            continue
+        stripped = core.strip()
+        site = parse_call_site(core)
+        if site is not None:
+            name = site["name"]
+            if name.startswith("llvm.lifetime"):
+                if drop_lifetime:
+                    deletions.add(rel)
+                    continue
+                for t in toks_here:
+                    if not (S <= token_off[t] < E):
+                        return None
+                used_tokens.update(toks_here)
+                continue
+            if name.startswith("llvm.dbg."):
+                continue
+            if name.startswith("llvm.assume"):
+                return None
+            callee = name
+            is_memop = callee.startswith(("llvm.memcpy", "llvm.memmove")) \
+                or callee in ("memcpy", "memmove")
+            is_memset = callee.startswith("llvm.memset") \
+                or callee == "memset"
+            arg_entries = []
+            for ai, atext in enumerate(site["args"]):
+                for mm in re.finditer(_SSA_TOK, atext):
+                    tok = mm.group(0)
+                    if tok in token_off:
+                        arg_entries.append((ai, tok, token_off[tok]))
+                        if S <= token_off[tok] < E:
+                            for am in re.finditer(
+                                    r'\balign\s+(\d+)\b', atext):
+                                if int(am.group(1)) > slice_align:
+                                    return None
+            if not arg_entries:
+                return None
+            if set(t for _a, t, _o in arg_entries) != set(toks_here):
+                return None
+            if (is_memop or is_memset) and len(site["args"]) >= 3:
+                _st, sv = parse_typed_operand(site["args"][2])
+                sz_int = parse_int_literal(sv) if _st is not None else None
+                ptr_indices = [0, 1] if is_memop else [0]
+                if sz_int is not None and sz_int >= 0:
+                    for ai, _t, off in arg_entries:
+                        if ai not in ptr_indices:
+                            return None
+                        if off < S or off + sz_int > E:
+                            return None
+                else:
+                    for _ai, _t, off in arg_entries:
+                        if off != S:
+                            return None
+            else:
+                for _ai, _t, off in arg_entries:
+                    if off != S:
+                        return None
+            used_tokens.update(t for _a, t, _o in arg_entries)
+            continue
+        if stripped.startswith("ret "):
+            for t in toks_here:
+                if token_off[t] != S:
+                    return None
+            used_tokens.update(toks_here)
+            continue
+        info = _parse_mem_access_line(core)
+        if info is not None:
+            if info["volatile"] or info["atomic"]:
+                return None
+            if info["ptr_tok"] is None:
+                return None
+            if info["kind"] == "store":
+                val_part = info["value_part"]
+                ptr_part = info["ptr_part"]
+                ty, _v = parse_typed_operand(val_part)
+                if ty is None:
+                    return None
+                val_toks = [t for t in toks_here if _tok_present(val_part, t)]
+                if val_toks:
+                    # A stored frame pointer is an escaping pointer use;
+                    # only accept it when it is the same escaped offset.
+                    for t in val_toks:
+                        if token_off[t] != S:
+                            return None
+                dest_toks = [t for t in toks_here if _tok_present(ptr_part, t)]
+                if len(dest_toks) != 1:
+                    return None
+                if set(toks_here) != (set(dest_toks) | set(val_toks)):
+                    return None
+                dest = dest_toks[0]
+                if info["ptr_tok"] != dest:
+                    return None
+                sz = _type_byte_size(ty)
+                if sz is None:
+                    return None
+            else:
+                if info["result"] is None:
+                    return None
+                ty = info["first"]
+                sz = _type_byte_size(ty)
+                if sz is None:
+                    return None
+                ptr_part = info["ptr_part"]
+                dest_toks = [t for t in toks_here if _tok_present(ptr_part, t)]
+                if len(dest_toks) != 1:
+                    return None
+                if set(toks_here) != set(dest_toks):
+                    return None
+                dest = dest_toks[0]
+                if info["ptr_tok"] != dest:
+                    return None
+            used_tokens.add(dest)
+            off = token_off[dest]
+            if off < 0 or off + sz > N:
+                return None
+            if off >= S and off + sz <= E:
+                for a in info["aligns"]:
+                    if a > slice_align:
+                        return None
+            elif off + sz <= S or off >= E:
+                outside_accesses[off].append(
+                    {"rel": rel, "tok": dest, "ty": ty, "sz": sz,
+                     "aligns": info["aligns"]})
+            else:
+                return None
+            continue
+        # Any other use of a frame pointer (phi/select/icmp/cast/...)
+        # is rejected by the strict route-A guard.
+        return None
+    # Classify GEP tokens and verify all uses are covered.
+    inside_geps = {}
+    outside_geps = {}
+    for tok, off in token_off.items():
+        if tok == root:
+            continue
+        if S <= off < E:
+            inside_geps[tok] = off
+        else:
+            outside_geps[tok] = off
+    outside_group_toks = set()
+    for accesses in outside_accesses.values():
+        for acc in accesses:
+            if acc["tok"] != root:
+                outside_group_toks.add(acc["tok"])
+    for tok in outside_geps:
+        if tok in used_tokens and tok not in outside_group_toks:
+            return None
+    # Build outside independent-slot groups (including direct root
+    # accesses at offset 0).  All accesses at one offset must have a
+    # single width; the slot is a distinct non-overlapping object.
+    local_ssa = set(existing_ssa)
+    slice_tok = f"{root}.slice"
+    n = 0
+    while slice_tok in local_ssa:
+        n += 1
+        slice_tok = f"{root}.slice.x{n}"
+    local_ssa.add(slice_tok)
+    slot_lines = []
+    outside_slot_count = 0
+    prev_end = -1
+    for off in sorted(outside_accesses):
+        accs = outside_accesses[off]
+        sizes = {a["sz"] for a in accs}
+        if len(sizes) != 1:
+            return None
+        load_types = {a["ty"] for a in accs if a["ty"].strip()}
+        if len(load_types) != 1:
+            return None
+        ty = next(iter(load_types))
+        sz = next(iter(sizes))
+        # Outside slot intervals must not overlap each other.
+        if off < prev_end:
+            return None
+        prev_end = off + sz
+        slot = f"{root}.slot{off}"
+        n = 0
+        while slot in local_ssa:
+            n += 1
+            slot = f"{root}.slot{off}.x{n}"
+        local_ssa.add(slot)
+        align = _slot_align_for(
+            sz, [a for acc in accs for a in acc.get("aligns", [])])
+        slot_lines.append(
+            f"{alloca_info['indent']}{slot} = alloca {ty}, align {align}")
+        outside_slot_count += 1
+        for acc in accs:
+            rel = acc["rel"]
+            ln = replacements.get(rel, body[rel])
+            ln = re.sub(
+                r"(ptr\s+)" + re.escape(acc["tok"])
+                + r"(?![A-Za-z0-9_.$-])",
+                lambda m, _s=slot: m.group(1) + _s, ln)
+            replacements[rel] = ln
+    # Token substitutions and GEP rebasing inside the escaped slice.
+    if S == 0:
+        token_subst[root] = slice_tok
+    for tok, off in inside_geps.items():
+        k = off - S
+        if k == 0:
+            token_subst[tok] = slice_tok
+            deletions.add(root_gep_defs[tok]["idx"])
+        else:
+            g = root_gep_defs[tok]
+            indent = re.match(r'^(\s*)', body[g["idx"]]).group(1)
+            gep_rewrites[g["idx"]] = (
+                f"{indent}{tok} = getelementptr inbounds nuw i8, ptr "
+                f"{slice_tok}, i64 {k}")
+    for tok in outside_geps:
+        if tok in root_gep_defs:
+            deletions.add(root_gep_defs[tok]["idx"])
+    # Apply token substitutions to every surviving non-special line.
+    if token_subst:
+        for rel, line in enumerate(body):
+            if rel in deletions or rel == root_idx or rel in gep_rewrites:
+                continue
+            ln = replacements.get(rel, line)
+            new_ln = ln
+            for old, new in token_subst.items():
+                new_ln = _sub_ssa_tok(new_ln, old, new)
+            if new_ln != ln:
+                replacements[rel] = new_ln
+    replacements.update(gep_rewrites)
+    # New slice alloca replaces the old frame alloca; outside slot
+    # allocas are inserted right after it.
+    new_alloca_line = (
+        f"{alloca_info['indent']}{slice_tok} = alloca [{G} x i8], "
+        f"align {slice_align}")
+    replacements[root_idx] = new_alloca_line
+    if slot_lines:
+        insertions[root_idx] = slot_lines
+    # Ensure no deleted/rebased token leaks into surviving code lines.
+    gone_tokens = set(outside_geps)
+    gone_tokens.add(root)
+    for tok in inside_geps:
+        if token_off[tok] == S:
+            gone_tokens.add(tok)
+    for rel, line in enumerate(body):
+        if rel in deletions:
+            continue
+        core = strip_comment(replacements.get(rel, line))
+        for tok in gone_tokens:
+            if _tok_present(core, tok):
+                return None
+    for rel, line in replacements.items():
+        if rel in deletions:
+            continue
+        for tok in gone_tokens:
+            if _tok_present(strip_comment(line), tok):
+                return None
+    return {
+        "replacements": replacements,
+        "deletions": deletions,
+        "insertions": insertions,
+        "outside_slots": outside_slot_count,
+        "slice_tok": slice_tok,
+        "esc_off": S,
+        "gt_size": G,
+    }
+
 
 def split_nonescaping_stack_slots(text, gt_name, gt_text=None):
     """Split strictly non-escaping spill slots out of a flat stack frame.
@@ -7490,7 +8294,21 @@ def split_nonescaping_stack_slots(text, gt_name, gt_text=None):
     * the function contains no dynamic-offset (or chained) GEP from
       that frame, and
     * the slot interval overlaps no known-size escape interval
-      (``memcpy``/``memset``/``memmove`` with a constant length).
+      (``memcpy``/``memset``/``memmove`` with a constant length) and
+      does not overlap or follow an unknown-length escaping pointer
+      (an unknown pointer at ``esc_off`` may observe any bytes at or
+      after ``esc_off``, so splitting such slots would let mem2reg
+      delete initializing stores still visible to the callee).
+    When the GT function has exactly one unambiguous escaping local
+    ``alloca`` of constant size ``gt_size`` and every strict guard
+    holds (no dynamic/chained GEP or ptrtoint escape, all unknown
+    escapes at one fixed offset ``esc_off``, every remaining access
+    either inside ``[esc_off, esc_off+gt_size)`` or a disjoint
+    non-escaping access safe to split out), the escaping sub-object
+    is sliced into an independent ``alloca [gt_size x i8]`` whose
+    inside GEPs/call pointers are rebased to offset 0.  This aligns
+    the local allocation block size/offset model Alive2 observes at
+    external calls.
     Slots in a non-escaping frame are also split when they carry a
     ``ptrtoint``/``inttoptr`` provenance roundtrip (``xrealloc``'s
     result slot), where promotion plus ``instcombine`` folds the
@@ -7531,18 +8349,20 @@ def split_nonescaping_stack_slots(text, gt_name, gt_text=None):
         r'^(\s*)(?P<tok>' + _SSA_TOK + r')\s*=\s*alloca\s+(?:inalloca\s+)?\[(?P<sz>\d+) x i8\]')
     gep_re = re.compile(
         r'^\s*(?P<res>' + _SSA_TOK + r')\s*=\s*getelementptr\s+'
-        r'(?:inbounds\s+)?(?:nuw\s+|nusw\s+)?i8\s*,\s*ptr\s+'
+        r'(?:(?:inbounds|nuw|nusw)\s+)*i8\s*,\s*ptr\s+'
         r'(?P<base>' + _SSA_TOK + r')\s*,\s*(?:i\d+)\s+(?P<idx>\S+)\s*$')
-    pt_re = re.compile(
-        r'^\s*(?P<res>' + _SSA_TOK + r')\s*=\s*ptrtoint\s+ptr\s+'
-        r'(?P<src>' + _SSA_TOK + r')\s+to\s+i\d+\s*$')
     total_planned = 0
+    planned_slices = 0
+    gt_spec = _parse_gt_escaped_alloca(gt_text, gt_name) if gt_text else None
+    drop_lifetime = gt_text is not None and "@llvm.lifetime" not in gt_text
+    alias_ops = {"bitcast", "addrspacecast", "select", "phi", "freeze",
+                 "ptrtoint", "inttoptr", "insertvalue", "extractvalue"}
     # Process spans bottom-up so earlier indices stay valid.
     for span_start, span_end in sorted(spans, reverse=True):
         body = lines[span_start:span_end + 1]
         allocas = {}  # tok -> {idx, size, indent}
         for rel, line in enumerate(body):
-            m = alloca_re.match(line)
+            m = alloca_re.match(strip_comment(line))
             if m and "notdec_stack" in m.group("tok"):
                 allocas[m.group("tok")] = {
                     "idx": rel, "size": int(m.group("sz")),
@@ -7551,25 +8371,9 @@ def split_nonescaping_stack_slots(text, gt_name, gt_text=None):
             continue
         stats["allocas_seen"] += len(allocas)
         geps = {}  # tok -> {base, offset(int|None), idx}
-        dynamic_roots = set()
-
-        def _root_of(tok, _geps=geps, _allocas=allocas, _dyn=dynamic_roots):
-            seen = set()
-            cur = tok
-            off = 0
-            while cur in _geps and cur not in seen:
-                seen.add(cur)
-                g = _geps[cur]
-                if g["offset"] is None:
-                    return None, None
-                off += g["offset"]
-                cur = g["base"]
-            if cur in _allocas:
-                return cur, off
-            return None, None
-
+        alloca_idxs = {a["idx"] for a in allocas.values()}
         for rel, line in enumerate(body):
-            m = gep_re.match(line)
+            m = gep_re.match(strip_comment(line))
             if not m:
                 continue
             tok, base, idxs = m.group("res"), m.group("base"), m.group("idx")
@@ -7577,81 +8381,251 @@ def split_nonescaping_stack_slots(text, gt_name, gt_text=None):
                 geps[tok] = {"base": base, "offset": int(idxs), "idx": rel}
             else:
                 geps[tok] = {"base": base, "offset": None, "idx": rel}
-        for tok, g in geps.items():
-            if g["offset"] is None or g["base"] in geps:
-                root, _off = _root_of(tok)
-                # _root_of follows the chain from tok; a dynamic or
-                # chained GEP taints its root frame entirely.
-                r2, _o2 = _root_of(g["base"]) if g["base"] in geps else (g["base"], 0)
-                for rr in (root, r2):
-                    if rr in allocas:
-                        dynamic_roots.add(rr)
-        ptrtoint_map = {}
-        for line in body:
-            m = pt_re.match(line)
-            if m:
-                ptrtoint_map[m.group("res")] = m.group("src")
+        # Alias closure for frame roots and everything derived from them.
+        alias_map = {root: {(root, 0)} for root in allocas}
+        alias_def_rels = set(alloca_idxs)
 
-        def _resolve(tok, _depth=[0]):
-            if tok in allocas:
-                return (tok, 0)
-            if tok in geps and geps[tok]["offset"] is not None:
-                root, off = _root_of(tok)
-                return (root, off) if root else None
-            if tok in ptrtoint_map and _depth[0] < 8:
-                _depth[0] += 1
-                r = _resolve(ptrtoint_map[tok])
-                _depth[0] -= 1
-                return r
+        def _alias_tokens_in(text, _am=alias_map):
+            return [mm.group(0) for mm in re.finditer(_SSA_TOK, text)
+                    if mm.group(0) in _am]
+
+        def _alias_entries_from_text(text, _am=alias_map):
+            out = set()
+            for mm in re.finditer(_SSA_TOK, text):
+                tok = mm.group(0)
+                if tok in _am:
+                    out |= _am[tok]
+            return out
+
+        changed = True
+        while changed:
+            changed = False
+            for rel, line in enumerate(body):
+                if rel in alloca_idxs:
+                    continue
+                core = strip_comment(line)
+                dm = DEF_RE.match(core)
+                if not dm:
+                    continue
+                res = dm.group(2)
+                rhs = dm.group(3).strip()
+                if res in allocas:
+                    continue
+                first = rhs.split(None, 1)[0] if rhs else ""
+                recognized = False
+                new = set()
+                if first == "getelementptr":
+                    recognized = True
+                    if res in geps:
+                        g = geps[res]
+                        base_entries = alias_map.get(g["base"], set())
+                        if g["offset"] is None:
+                            new = {(r, None) for (r, _o) in base_entries}
+                        else:
+                            for (r, o) in base_entries:
+                                if o is None:
+                                    new.add((r, None))
+                                else:
+                                    new.add((r, o + g["offset"]))
+                    else:
+                        for tok in _alias_tokens_in(rhs):
+                            for (r, _o) in alias_map[tok]:
+                                new.add((r, None))
+                elif first in alias_ops:
+                    recognized = True
+                    new = _alias_entries_from_text(rhs)
+                if recognized and new:
+                    if new != alias_map.get(res, set()):
+                        alias_map[res] = new
+                        changed = True
+                    alias_def_rels.add(rel)
+
+        # Dynamic/chained or non-simple GEPs taint their root frame;
+        # any other GEP form referencing an alias token taints as well.
+        dynamic_roots = set()
+        for tok, g in geps.items():
+            if (g["offset"] is None or g["base"] in geps
+                    or g["base"] not in allocas):
+                for (r, _o) in (alias_map.get(tok, set())
+                                | alias_map.get(g["base"], set())):
+                    if r in allocas:
+                        dynamic_roots.add(r)
+        gep_line_idxs = {g["idx"] for g in geps.values()}
+        for rel, line in enumerate(body):
+            if rel in gep_line_idxs:
+                continue
+            core = strip_comment(line)
+            if not re.search(r'\bgetelementptr\b', core):
+                continue
+            for (r, _o) in _alias_entries_from_text(core):
+                if r in allocas:
+                    dynamic_roots.add(r)
+
+        ptrtoint_roots = set()
+        for line in body:
+            core = strip_comment(line)
+            if "ptrtoint" not in core:
+                continue
+            for mm in re.finditer(_SSA_TOK, core):
+                for (r, _o) in alias_map.get(mm.group(0), set()):
+                    if r in allocas:
+                        ptrtoint_roots.add(r)
+
+        def _resolve(tok):
+            entries = alias_map.get(tok)
+            if entries and len(entries) == 1:
+                return next(iter(entries))
             return None
 
         # Known-size escape intervals and escape existence per frame.
         escape_intervals = {root: [] for root in allocas}
+        unknown_escapes = {root: [] for root in allocas}
         base_escape_roots = set()
-        for line in body:
-            site = parse_call_site(line)
-            if site is None:
+
+        def _add_unknown_escape(root, off):
+            base_escape_roots.add(root)
+            unknown_escapes[root].append(off)
+
+        def _taint_entries(entries):
+            for (r, off) in entries:
+                if r in allocas:
+                    _add_unknown_escape(r, off)
+                    dynamic_roots.add(r)
+
+        for rel, line in enumerate(body):
+            if rel in alias_def_rels:
                 continue
-            callee = site["name"]
-            if callee.startswith("llvm.lifetime"):
+            core = strip_comment(line)
+            s = core.strip()
+            if not s:
                 continue
-            resolved = []
-            for atext in site["args"]:
-                _t, v = parse_typed_operand(atext)
-                r = _resolve(v) if v and v.startswith("%") else None
-                if r is None:
-                    # Post-opt arg texts carry attrs (align/dereferenceable)
-                    # that parse_typed_operand leaves in the value; fall
-                    # back to the last SSA token in the argument text.
-                    for mm in reversed(list(re.finditer(_SSA_TOK, atext))):
-                        r = _resolve(mm.group(0))
-                        if r:
-                            break
-                resolved.append(r)
-            is_memop = callee.startswith(("llvm.memcpy", "llvm.memmove")) \
-                or callee in ("memcpy", "memmove")
-            is_memset = callee.startswith("llvm.memset") or callee == "memset"
-            if (is_memop or is_memset) and len(site["args"]) >= 3:
-                _st, sv = parse_typed_operand(site["args"][2])
-                sz_int = int(sv) if sv and re.fullmatch(r"-?\d+", sv or "") else None
-                for ai in ([0, 1] if is_memop else [0]):
-                    r = resolved[ai] if ai < len(resolved) else None
-                    if r and r[0] in allocas:
-                        base_escape_roots.add(r[0])
-                        if sz_int is not None and sz_int >= 0:
-                            escape_intervals[r[0]].append((r[1], r[1] + sz_int))
+            tokens_here = []
+            entries_here = set()
+            for mm in re.finditer(_SSA_TOK, core):
+                tok = mm.group(0)
+                if tok in alias_map:
+                    tokens_here.append(tok)
+                    entries_here |= alias_map[tok]
+            if not tokens_here:
                 continue
-            for r in resolved:
-                if r and r[0] in allocas:
-                    base_escape_roots.add(r[0])
-        # Base-as-value escapes via store/ret (non-pointer-operand uses).
-        for line in body:
-            if re.search(r"\b(store|ret)\b", line):
-                for root in allocas:
-                    if _tok_present(line, root) and not re.search(
-                            r",\s*ptr\s+" + re.escape(root)
-                            + r"(?![A-Za-z0-9_.$-])", line):
-                        base_escape_roots.add(root)
+            site = parse_call_site(core)
+            if site is not None and site["name"].startswith(
+                    ("llvm.lifetime", "llvm.dbg.")):
+                continue
+            if re.search(r'\b(?:call|invoke|callbr)\b[^@]*\basm\b', core):
+                _taint_entries(entries_here)
+                continue
+            if re.search(r'(?<![@%A-Za-z0-9_.$-])'
+                         r'(?:getelementptr|bitcast|addrspacecast|'
+                         r'ptrtoint|inttoptr)\b', core):
+                _taint_entries(entries_here)
+                continue
+            if site is not None:
+                callee = site["name"]
+                arg_entries = set()
+                arg_tokens = set()
+                per_arg = []
+                for atext in site["args"]:
+                    ae = set()
+                    atoks = set()
+                    for mm in re.finditer(_SSA_TOK, atext):
+                        tok = mm.group(0)
+                        if tok in alias_map:
+                            atoks.add(tok)
+                            ae |= alias_map[tok]
+                    per_arg.append((atoks, ae))
+                    arg_tokens |= atoks
+                    arg_entries |= ae
+                if set(tokens_here) != arg_tokens:
+                    _taint_entries(entries_here)
+                    continue
+                is_memop = callee.startswith(("llvm.memcpy", "llvm.memmove")) \
+                    or callee in ("memcpy", "memmove")
+                is_memset = callee.startswith("llvm.memset") \
+                    or callee == "memset"
+                if (is_memop or is_memset) and len(site["args"]) >= 3:
+                    _st, sv = parse_typed_operand(site["args"][2])
+                    sz_int = (int(sv) if sv and
+                              re.fullmatch(r"-?\d+", sv or "") else None)
+                    ptr_indices = [0, 1] if is_memop else [0]
+                    for ai, (_atoks, ae) in enumerate(per_arg):
+                        if not ae:
+                            continue
+                        if ai in ptr_indices and sz_int is not None \
+                                and sz_int >= 0:
+                            for (r, off) in ae:
+                                if r not in allocas:
+                                    continue
+                                base_escape_roots.add(r)
+                                if isinstance(off, int):
+                                    escape_intervals[r].append(
+                                        (off, off + sz_int))
+                                else:
+                                    unknown_escapes[r].append(None)
+                        else:
+                            for (r, off) in ae:
+                                if r not in allocas:
+                                    continue
+                                _add_unknown_escape(r, off)
+                                if ai not in ptr_indices:
+                                    dynamic_roots.add(r)
+                    continue
+                for (r, off) in arg_entries:
+                    if r in allocas:
+                        _add_unknown_escape(r, off)
+                continue
+            info = _parse_mem_access_line(core)
+            if info is not None:
+                if info["atomic"] or info["ptr_tok"] is None:
+                    _taint_entries(entries_here)
+                    continue
+                ptr_tokens = {mm.group(0)
+                              for mm in re.finditer(_SSA_TOK, info["ptr_part"])
+                              if mm.group(0) in alias_map}
+                if info["kind"] == "load":
+                    if set(tokens_here) != ptr_tokens:
+                        _taint_entries(entries_here)
+                    continue
+                val_tokens = {mm.group(0)
+                              for mm in re.finditer(
+                                  _SSA_TOK, info["value_part"])
+                              if mm.group(0) in alias_map}
+                if set(tokens_here) != ptr_tokens | val_tokens:
+                    _taint_entries(entries_here)
+                    continue
+                val_entries = set()
+                for tok in val_tokens:
+                    val_entries |= alias_map[tok]
+                for (r, off) in val_entries:
+                    if r in allocas:
+                        _add_unknown_escape(r, off)
+                continue
+            if re.match(r'^ret\b', s):
+                for (r, off) in entries_here:
+                    if r in allocas:
+                        _add_unknown_escape(r, off)
+                continue
+            # Unrecognized instruction containing any frame/alias token:
+            # conservatively taint the root and record an unknown escape.
+            _taint_entries(entries_here)
+
+        # Route-A escaping sub-object slice planning (strict guards).
+        # The GT oracle describes at most one escaping local object, so
+        # only apply it when at most one target frame root escapes.
+        escaping_roots = {
+            root for root in allocas
+            if root in base_escape_roots or unknown_escapes.get(root)
+            or escape_intervals.get(root)}
+        slice_plans = {}
+        if gt_spec and len(escaping_roots) <= 1:
+            for root in escaping_roots:
+                ainfo = allocas[root]
+                plan = _plan_escaping_slice(
+                    body, root, ainfo, geps, _resolve, dynamic_roots,
+                    ptrtoint_roots, escape_intervals, unknown_escapes,
+                    gt_spec, existing, drop_lifetime)
+                if plan:
+                    slice_plans[root] = plan
         # Per-GEP access classification.
         gep_info = {}  # tok -> {root, offset, accesses, bad}
         inttoptr_operands = set()
@@ -7664,24 +8638,29 @@ def split_nonescaping_stack_slots(text, gt_name, gt_text=None):
             res = _resolve(tok)
             if not res or res[0] not in allocas:
                 continue
+            if res[1] is None:
+                continue
             accesses = []
             bad = False
             for rel, line in enumerate(body):
-                if rel == g["idx"] or not _tok_present(line, tok):
+                core = strip_comment(line)
+                if rel == g["idx"] or not _tok_present(core, tok):
                     continue
                 lm = re.search(r"=\s*load\s+(?:volatile\s+)?(.+?),\s*ptr\s+"
-                               + re.escape(tok) + r"(?![A-Za-z0-9_.$-])", line)
+                               + re.escape(tok) + r"(?![A-Za-z0-9_.$-])", core)
                 sm = None
                 if not lm:
                     sm = re.search(r"^\s*store\s+(?:volatile\s+)?(.+?),\s*ptr\s+"
-                                   + re.escape(tok) + r"(?![A-Za-z0-9_.$-])", line)
+                                   + re.escape(tok) + r"(?![A-Za-z0-9_.$-])", core)
                 m = lm or sm
                 if not m:
                     bad = True
                     break
+                aligns = [int(x) for x in
+                          re.findall(r'\balign\s+(\d+)\b', core)]
                 if lm:
                     ty = m.group(1).strip()
-                    dm = re.match(r"^\s*(" + _SSA_TOK + r")\s*=", line)
+                    dm = re.match(r"^\s*(" + _SSA_TOK + r")\s*=", core)
                     operand = dm.group(1) if dm else None
                     kind = "load"
                 else:
@@ -7693,8 +8672,8 @@ def split_nonescaping_stack_slots(text, gt_name, gt_text=None):
                 if sz is None:
                     bad = True
                     break
-                accesses.append((rel, ty, sz, kind, operand))
-            gep_info[tok] = {"root": res[0], "offset": g["offset"],
+                accesses.append((rel, ty, sz, kind, operand, aligns))
+            gep_info[tok] = {"root": res[0], "offset": res[1],
                              "accesses": accesses, "bad": bad,
                              "def_idx": g["idx"]}
         # Candidate groups by (root, offset).
@@ -7706,11 +8685,11 @@ def split_nonescaping_stack_slots(text, gt_name, gt_text=None):
                                           "load_types": set(), "store_types": set(),
                                           "sizes": set(), "roundtrip": False,
                                           "geps": set(), "accesses": [],
-                                          "bad": False})
+                                          "aligns": [], "bad": False})
             grp["geps"].add(tok)
             if info["bad"] or not info["accesses"]:
                 grp["bad"] = True
-            for rel, ty, sz, kind, operand in info["accesses"]:
+            for rel, ty, sz, kind, operand, aligns in info["accesses"]:
                 if kind == "load":
                     grp["load_types"].add(ty)
                     if operand in inttoptr_operands:
@@ -7724,11 +8703,14 @@ def split_nonescaping_stack_slots(text, gt_name, gt_text=None):
                     # Splitting other spill slots merely churns pairs
                     # that were TIMEOUT into NEQ (rpl_mbrtowc).
                 grp["sizes"].add(sz)
-                grp["accesses"].append((rel, tok, ty, sz))
+                grp["aligns"].extend(aligns)
+                grp["accesses"].append((rel, tok, ty, sz, aligns))
         qualified = []
         for grp in groups.values():
             root, off = grp["root"], grp["offset"]
             if grp["bad"] or len(grp["sizes"]) != 1:
+                continue
+            if root in slice_plans:
                 continue
             if root in dynamic_roots:
                 continue
@@ -7741,6 +8723,16 @@ def split_nonescaping_stack_slots(text, gt_name, gt_text=None):
                    for (e0, e1) in escape_intervals.get(root, [])
                    for s1 in [e0]):
                 continue
+            # Unknown-length escape pointer(s) can reach the escaped
+            # object at/after their offset: never split a slot that
+            # overlaps or follows the earliest such pointer, otherwise
+            # mem2reg/instcombine deletes its initializing stores while
+            # the callee still observes them through the frame pointer.
+            if unknown_escapes.get(root):
+                esc_offs = [o if isinstance(o, int) else 0
+                            for o in unknown_escapes[root]]
+                if off + sz > min(esc_offs):
+                    continue
             grp["size"] = sz
             # Mixed load/store types of equal size (i64 store of a
             # ptrtoint, ptr load after ptr-lifting): prefer the load
@@ -7765,11 +8757,23 @@ def split_nonescaping_stack_slots(text, gt_name, gt_text=None):
                 for b in qualified)
             if not overlap:
                 keep.append(a)
-        if not keep:
+        if not keep and not slice_plans:
             continue
         replacements = {}
         deletions = set()
         insertions = {}
+        for root, plan in slice_plans.items():
+            touched = (set(plan["replacements"]) | set(plan["deletions"])
+                       | set(plan["insertions"]))
+            if any(rel in replacements or rel in deletions
+                   or rel in insertions for rel in touched):
+                continue
+            replacements.update(plan["replacements"])
+            deletions.update(plan["deletions"])
+            for rel, ins in plan["insertions"].items():
+                insertions.setdefault(rel, []).extend(ins)
+            planned_slices += 1
+            total_planned += 1 + plan.get("outside_slots", 0)
         # Per-root shrink/lifetime alignment (see docstring).
         split_roots = {g["root"] for g in keep}
         kept_geps = set()
@@ -7805,7 +8809,7 @@ def split_nonescaping_stack_slots(text, gt_name, gt_text=None):
                 if info2["bad"]:
                     blocked = True
                     break
-                for (_r, _t, asz, _k, _o) in info2["accesses"]:
+                for (_r, _t, asz, _k, _o, _al) in info2["accesses"]:
                     ends.append(info2["offset"] + asz)
             if blocked or not ends:
                 continue
@@ -7819,7 +8823,6 @@ def split_nonescaping_stack_slots(text, gt_name, gt_text=None):
                 replacements[aidx] = re.sub(
                     r"\[\d+ x i8\]", f"[{m_new} x i8]", body[aidx], count=1)
             stats["allocas_shrunk"] = stats.get("allocas_shrunk", 0) + len(shrink)
-        drop_lifetime = gt_text is not None and "@llvm.lifetime" not in gt_text
         for grp in sorted(keep, key=lambda g: (g["root"], g["offset"])):
             root = grp["root"]
             slot = f"{root}.slot{grp['offset']}"
@@ -7828,11 +8831,11 @@ def split_nonescaping_stack_slots(text, gt_name, gt_text=None):
                 n += 1
                 slot = f"{root}.slot{grp['offset']}.x{n}"
             existing.add(slot)
-            align = 8 if grp["size"] >= 8 else max(grp["size"], 1)
+            align = _slot_align_for(grp["size"], grp.get("aligns", []))
             ainfo = allocas[root]
             insertions.setdefault(ainfo["idx"], []).append(
                 f"{ainfo['indent']}{slot} = alloca {grp['type']}, align {align}")
-            for rel, tok, _ty, _sz in grp["accesses"]:
+            for rel, tok, _ty, _sz, _al in grp["accesses"]:
                 new_line = re.sub(
                     r"(ptr\s+)" + re.escape(tok) + r"(?![A-Za-z0-9_.$-])",
                     r"\g<1>" + slot, replacements.get(rel, body[rel]))
@@ -7860,6 +8863,8 @@ def split_nonescaping_stack_slots(text, gt_name, gt_text=None):
     ok, mem_text, _err = opt_pass(rewritten, "mem2reg,instcombine", suffix="split")
     if ok and verify_text(mem_text)[0]:
         stats["slots_split"] = total_planned
+        if planned_slices:
+            stats["escaping_slices"] = planned_slices
         return mem_text, stats
     return text, stats
 

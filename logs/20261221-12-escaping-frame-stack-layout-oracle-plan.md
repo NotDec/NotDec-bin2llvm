@@ -18,3 +18,16 @@
 - **路线 A（在 `canonicalize.py` 中基于 GT local alloca 尺寸做 escaping 子对象切片/对齐）**：当 target 仅将 escaping frame 的某子区间（已知偏移）传给外部调用且其余字节未逃逸/未读写时，将对应子区间切片为匹配 GT 尺寸的独立 `alloca`（或先修复 `split_nonescaping_stack_slots` 误删并增加 escaping sub-object 对齐规则）。优点：可系统性解决 `gid/uid_to_str`、`forget_created` 等 O0 栈帧对齐假阳性；风险：属于 `sem_equiv` canonicalize 能力/oracle 扩展，需严格证明剩余帧字节不可被 callee 合法访问。
 - **路线 B（接受此类 O0 整帧 size 差异为已知 Alive2 限制，仅修 `split_nonescaping_stack_slots` 误删 bug）**：二进制层面无法静态还原 21 字节 vs 40 字节的 C 局部数组精确声明长度，接受其为函数级 Alive2 外部调用模型的已知局限，仅修掉 `split_nonescaping_stack_slots` 误删初始化 `store` 的 bug。
 - 请决策采用 **路线 A** 还是 **路线 B**。
+
+## 3. 决策与落地验收记录（2026-12-22，已采用路线 A）
+
+- **决策**：采用 **路线 A**（修复 `split_nonescaping_stack_slots` 误删 bug + 增加带严格 soundness 护栏的 escaping 子对象切片对齐）。
+- **实现摘要**：
+  - `scripts/sem_equiv/canonicalize.py`：
+    1. 区分常量长度 `memcpy/memset/memmove` 逃逸与未知长度逃逸，补齐 frame root/GEP 别名闭包及未知指令保守兜底，禁止在未知长度逃逸起点 `esc_off` 之后拆分重叠内部槽；
+    2. 新增 `_parse_gt_escaped_alloca`（严格校验单一逃逸局部 alloca 且逃逸发生在 offset 0，保守拒绝多 alloca、特殊 alloca、向量类型与未识别逃逸，保留 ABI 默认对齐）与 `_plan_escaping_slice`（校验无动态/链式 GEP、单偏移逃逸、区间外无跨界/重叠访问与合法对齐，切片后经 LLVM 22 `opt -passes=verify` 校验）。
+  - `tests/sem_equiv_canonicalize_test.py`：新增 15 个正/负例回归单测（总计 86/86 全部通过）。
+- **复审与定向复验**：
+  - 经独立只读 `dsh` 复审并完成全部 7 项阻塞问题加固；
+  - `python3 tests/sem_equiv_canonicalize_test.py`：**86/86 passed，0 failed**；
+  - 7 处定向复验（`cp/install/mv :: forget_created`、`chgrp/chown :: {gid,uid}_to_str`）全部 stage1 **EQ**（日志 `/tmp/wt6-verify/summary.json`）。

@@ -3634,6 +3634,729 @@ def test_canonicalize_one_pair_meta_passthrough() -> None:
         canonicalize.generate_gt_ll = orig
 
 
+# --- v2d: escaping stack-frame slot splitting / slice alignment --------
+
+def test_split_stack_slots_forget_created_slice_and_unknown_escape_bugfix() -> None:
+    gt = """
+%struct.Src_to_dest = type { i64, i64, ptr }
+declare ptr @hash_remove(ptr, ptr)
+declare void @src_to_dest_free(ptr)
+define void @forget_created(i64 %a, i64 %b) {
+  %s = alloca %struct.Src_to_dest, align 8
+  %f0 = getelementptr inbounds nuw %struct.Src_to_dest, ptr %s, i32 0, i32 0
+  store i64 %a, ptr %f0, align 8
+  %f1 = getelementptr inbounds nuw %struct.Src_to_dest, ptr %s, i32 0, i32 1
+  store i64 %b, ptr %f1, align 8
+  %f2 = getelementptr inbounds nuw %struct.Src_to_dest, ptr %s, i32 0, i32 2
+  store ptr null, ptr %f2, align 8
+  %r = call ptr @hash_remove(ptr null, ptr %s)
+  call void @src_to_dest_free(ptr %r)
+  ret void
+}
+"""
+    target = """
+declare ptr @hash_remove(ptr, ptr)
+declare void @src_to_dest_free(ptr)
+declare void @llvm.lifetime.start.p0(ptr)
+declare void @llvm.lifetime.end.p0(ptr)
+define void @forget_created(i64 %a, i64 %b) {
+entry:
+  %notdec_stack.native = alloca [56 x i8], align 16
+  call void @llvm.lifetime.start.p0(ptr nonnull %notdec_stack.native)
+  %p48 = getelementptr inbounds nuw i8, ptr %notdec_stack.native, i64 48
+  %p40 = getelementptr inbounds nuw i8, ptr %notdec_stack.native, i64 40
+  %p32 = getelementptr inbounds nuw i8, ptr %notdec_stack.native, i64 32
+  %p8 = getelementptr inbounds nuw i8, ptr %notdec_stack.native, i64 8
+  %p16 = getelementptr inbounds nuw i8, ptr %notdec_stack.native, i64 16
+  %p24 = getelementptr inbounds nuw i8, ptr %notdec_stack.native, i64 24
+  store i64 0, ptr %p48, align 1
+  store i64 %a, ptr %p40, align 1
+  store i64 %b, ptr %p32, align 1
+  store i64 %a, ptr %p8, align 1
+  store i64 %b, ptr %p16, align 1
+  store i64 0, ptr %p24, align 1
+  %r = call ptr @hash_remove(ptr null, ptr nonnull %p8)
+  %ri = ptrtoint ptr %r to i64
+  store i64 %ri, ptr %notdec_stack.native, align 1
+  %eq = icmp eq ptr %r, null
+  br i1 %eq, label %exit, label %free
+free:
+  call void @src_to_dest_free(ptr nonnull %r)
+  br label %exit
+exit:
+  call void @llvm.lifetime.end.p0(ptr nonnull %notdec_stack.native)
+  ret void
+}
+"""
+    out, st = canonicalize.split_nonescaping_stack_slots(
+        target, "forget_created", gt)
+    assert st.get("escaping_slices") == 1, st
+    assert st.get("slots_split") == 5, st
+    assert re.search(r"alloca \[24 x i8\], align 8\b", out), out
+    assert "[56 x i8]" not in out, out
+    # +16/+24 field initialization stores must survive the slice.
+    assert len(re.findall(r"store i64", out)) == 3, out
+    assert re.search(r"%p16 = getelementptr.*i64 8\b", out), out
+    assert re.search(r"%p24 = getelementptr.*i64 16\b", out), out
+    assert re.search(r"call ptr @hash_remove\(ptr null, ptr nonnull %\S+\)", out), out
+    # Without the GT oracle, route A is off and the unknown-length
+    # escape at +8 must also prevent standalone slot splitting from
+    # deleting the +16/+24 initializing stores.
+    out_nogt, st_nogt = canonicalize.split_nonescaping_stack_slots(
+        target, "forget_created", None)
+    assert not st_nogt.get("slots_split"), st_nogt
+    assert out_nogt == target
+    assert "store i64 %b, ptr %p16, align 1" in out_nogt
+    assert "store i64 0, ptr %p24, align 1" in out_nogt
+
+
+def test_split_stack_slots_gid_to_str_slice_alignment() -> None:
+    gt = """
+declare ptr @umaxtostr(i64, ptr)
+declare ptr @xstrdup(ptr)
+define ptr @gid_to_str(i32 %0) {
+  %buf = alloca [21 x i8], align 16
+  %w = zext i32 %0 to i64
+  %p = getelementptr inbounds [21 x i8], ptr %buf, i64 0, i64 0
+  %r = call ptr @umaxtostr(i64 %w, ptr %p)
+  %r2 = call ptr @xstrdup(ptr %r)
+  ret ptr %r2
+}
+"""
+    target = """
+declare ptr @umaxtostr(i64, ptr)
+declare ptr @xstrdup(ptr)
+declare void @llvm.lifetime.start.p0(ptr)
+declare void @llvm.lifetime.end.p0(ptr)
+define ptr @gid_to_str(i32 %a) {
+entry:
+  %notdec_stack.native = alloca [40 x i8], align 16
+  call void @llvm.lifetime.start.p0(ptr nonnull %notdec_stack.native)
+  %p32 = getelementptr inbounds nuw i8, ptr %notdec_stack.native, i64 32
+  %p28 = getelementptr inbounds nuw i8, ptr %notdec_stack.native, i64 28
+  store i64 0, ptr %p32, align 1
+  store i32 %a, ptr %p28, align 1
+  %w = zext i32 %a to i64
+  %r = call ptr @umaxtostr(i64 %w, ptr nonnull %notdec_stack.native)
+  %r2 = call ptr @xstrdup(ptr %r)
+  call void @llvm.lifetime.end.p0(ptr nonnull %notdec_stack.native)
+  ret ptr %r2
+}
+"""
+    out, st = canonicalize.split_nonescaping_stack_slots(
+        target, "gid_to_str", gt)
+    assert st.get("escaping_slices") == 1, st
+    assert st.get("slots_split") == 3, st
+    assert re.search(r"alloca \[21 x i8\], align 16\b", out), out
+    assert "[40 x i8]" not in out, out
+    assert not re.search(r"^\s*store\b", out, re.M), out
+    assert re.search(
+        r"call ptr @umaxtostr\(i64 %w, ptr nonnull %\S+\)", out), out
+
+
+def test_split_stack_slots_negative_multi_offset_and_known_escape() -> None:
+    gt = """
+declare void @ext(ptr)
+define void @f() {
+  %buf = alloca [16 x i8], align 16
+  call void @ext(ptr %buf)
+  ret void
+}
+"""
+    multi_escape = """
+declare void @ext(ptr)
+define void @f() {
+  %notdec_stack.native = alloca [48 x i8], align 16
+  %p16 = getelementptr inbounds nuw i8, ptr %notdec_stack.native, i64 16
+  store i64 0, ptr %notdec_stack.native, align 1
+  store i64 0, ptr %p16, align 1
+  call void @ext(ptr nonnull %notdec_stack.native)
+  call void @ext(ptr nonnull %p16)
+  ret void
+}
+"""
+    out, st = canonicalize.split_nonescaping_stack_slots(
+        multi_escape, "f", gt)
+    assert not st.get("escaping_slices"), st
+    assert not st.get("slots_split"), st
+    assert out == multi_escape
+    known_outside = """
+declare void @ext(ptr)
+declare void @memcpy(ptr, ptr, i64)
+define void @f() {
+  %notdec_stack.native = alloca [48 x i8], align 16
+  %p16 = getelementptr inbounds nuw i8, ptr %notdec_stack.native, i64 16
+  %p24 = getelementptr inbounds nuw i8, ptr %notdec_stack.native, i64 24
+  store i64 0, ptr %p16, align 1
+  call void @ext(ptr nonnull %notdec_stack.native)
+  call void @memcpy(ptr %p24, ptr %notdec_stack.native, i64 8)
+  ret void
+}
+"""
+    out2, st2 = canonicalize.split_nonescaping_stack_slots(
+        known_outside, "f", gt)
+    assert not st2.get("escaping_slices"), st2
+    assert "[48 x i8]" in out2
+
+
+def test_split_stack_slots_negative_crossing_and_oob() -> None:
+    gt = """
+declare void @ext(ptr)
+define void @f() {
+  %buf = alloca [24 x i8], align 8
+  call void @ext(ptr %buf)
+  ret void
+}
+"""
+    crossing = """
+declare void @ext(ptr)
+define void @f() {
+  %notdec_stack.native = alloca [56 x i8], align 16
+  %p8 = getelementptr inbounds nuw i8, ptr %notdec_stack.native, i64 8
+  %p28 = getelementptr inbounds nuw i8, ptr %notdec_stack.native, i64 28
+  store i64 0, ptr %p8, align 1
+  store i64 0, ptr %p28, align 1
+  call void @ext(ptr nonnull %p8)
+  ret void
+}
+"""
+    out, st = canonicalize.split_nonescaping_stack_slots(crossing, "f", gt)
+    assert not st.get("escaping_slices"), st
+    assert out == crossing
+    oob = """
+declare void @ext(ptr)
+define void @f() {
+  %notdec_stack.native = alloca [48 x i8], align 16
+  %p8 = getelementptr inbounds nuw i8, ptr %notdec_stack.native, i64 8
+  %p44 = getelementptr inbounds nuw i8, ptr %notdec_stack.native, i64 44
+  store i64 0, ptr %p8, align 1
+  store i64 0, ptr %p44, align 1
+  call void @ext(ptr nonnull %p8)
+  ret void
+}
+"""
+    out2, st2 = canonicalize.split_nonescaping_stack_slots(oob, "f", gt)
+    assert not st2.get("escaping_slices"), st2
+    assert out2 == oob
+
+
+def test_split_stack_slots_negative_dynamic_gep() -> None:
+    gt = """
+declare void @ext(ptr)
+define void @f() {
+  %buf = alloca [21 x i8], align 16
+  call void @ext(ptr %buf)
+  ret void
+}
+"""
+    target = """
+declare void @ext(ptr)
+define void @f(i32 %a, i64 %idx) {
+  %notdec_stack.native = alloca [40 x i8], align 16
+  %p = getelementptr inbounds nuw i8, ptr %notdec_stack.native, i64 %idx
+  store i32 %a, ptr %p, align 1
+  call void @ext(ptr nonnull %notdec_stack.native)
+  ret void
+}
+"""
+    out, st = canonicalize.split_nonescaping_stack_slots(target, "f", gt)
+    assert not st.get("escaping_slices"), st
+    assert not st.get("slots_split"), st
+    assert out == target
+
+
+def test_split_stack_slots_negative_gt_oracle_and_frame_size() -> None:
+    target = """
+declare void @ext(ptr)
+define void @f(i64 %a) {
+  %notdec_stack.native = alloca [40 x i8], align 16
+  %p20 = getelementptr inbounds nuw i8, ptr %notdec_stack.native, i64 20
+  store i32 0, ptr %p20, align 1
+  call void @ext(ptr nonnull %notdec_stack.native)
+  ret void
+}
+"""
+    gt_two_escaped = """
+declare void @ext(ptr)
+define void @f() {
+  %a = alloca [8 x i8], align 8
+  %b = alloca [16 x i8], align 8
+  call void @ext(ptr %a)
+  call void @ext(ptr %b)
+  ret void
+}
+"""
+    out, st = canonicalize.split_nonescaping_stack_slots(
+        target, "f", gt_two_escaped)
+    assert not st.get("escaping_slices"), st
+    assert out == target
+    gt_no_escape = """
+declare void @ext(ptr)
+define void @f() {
+  %buf = alloca [8 x i8], align 8
+  store i8 0, ptr %buf, align 1
+  ret void
+}
+"""
+    out2, st2 = canonicalize.split_nonescaping_stack_slots(
+        target, "f", gt_no_escape)
+    assert not st2.get("escaping_slices"), st2
+    assert out2 == target
+    gt_too_large = """
+declare void @ext(ptr)
+define void @f() {
+  %buf = alloca [48 x i8], align 8
+  call void @ext(ptr %buf)
+  ret void
+}
+"""
+    small_target = """
+declare void @ext(ptr)
+define void @f() {
+  %notdec_stack.native = alloca [40 x i8], align 16
+  call void @ext(ptr nonnull %notdec_stack.native)
+  ret void
+}
+"""
+    out3, st3 = canonicalize.split_nonescaping_stack_slots(
+        small_target, "f", gt_too_large)
+    assert not st3.get("escaping_slices"), st3
+    assert "[48 x i8]" not in out3
+    assert "[40 x i8]" in out3
+
+
+def test_split_stack_slots_load_slice_positive() -> None:
+    gt = """
+declare void @ext(ptr)
+define i64 @f() {
+  %buf = alloca [16 x i8], align 8
+  store i64 42, ptr %buf, align 8
+  call void @ext(ptr %buf)
+  %v = load i64, ptr %buf, align 8
+  ret i64 %v
+}
+"""
+    target = """
+declare void @ext(ptr)
+define i64 @f() {
+  %notdec_stack.native = alloca [24 x i8], align 16
+  %p8 = getelementptr inbounds nuw i8, ptr %notdec_stack.native, i64 8
+  store i64 42, ptr %p8, align 1
+  call void @ext(ptr nonnull %p8)
+  %v = load i64, ptr %p8, align 8
+  ret i64 %v
+}
+"""
+    out, st = canonicalize.split_nonescaping_stack_slots(
+        target, "f", gt)
+    assert st.get("escaping_slices") == 1, st
+    assert st.get("slots_split") == 1, st
+    assert re.search(r"alloca \[16 x i8\], align 8\b", out), out
+    assert "[24 x i8]" not in out, out
+    assert re.search(r"store i64 42, ptr %\S+slice, align 1", out), out
+    assert re.search(r"%v = load i64, ptr %\S+slice, align 8", out), out
+    assert re.search(
+        r"call void @ext\(ptr nonnull %\S+slice\)", out), out
+
+
+def test_split_stack_slots_alias_escape_protection() -> None:
+    gt = """
+declare void @ext(ptr)
+define void @f() {
+  %buf = alloca [16 x i8], align 8
+  call void @ext(ptr %buf)
+  ret void
+}
+"""
+    prefix = """
+declare void @ext(ptr)
+define void @f(i1 %cond, ptr %alt) {
+  %notdec_stack.native = alloca [40 x i8], align 16
+  %p16 = getelementptr inbounds nuw i8, ptr %notdec_stack.native, i64 16
+  %p32 = getelementptr inbounds nuw i8, ptr %notdec_stack.native, i64 32
+  store i64 0, ptr %p16, align 1
+  call void @ext(ptr nonnull %p32)
+"""
+    cases = {
+        "bitcast": """
+  %b = bitcast ptr %p16 to ptr
+  call void @ext(ptr %b)
+  ret void
+}
+""",
+        "select": """
+  %s = select i1 %cond, ptr %p16, ptr %alt
+  call void @ext(ptr %s)
+  ret void
+}
+""",
+        "freeze": """
+  %fz = freeze ptr %p16
+  call void @ext(ptr %fz)
+  ret void
+}
+""",
+        "insert_extract": """
+  %agg = insertvalue { ptr } undef, ptr %p16, 0
+  %ep = extractvalue { ptr } %agg, 0
+  call void @ext(ptr %ep)
+  ret void
+}
+""",
+        "ptrtoint_inttoptr": """
+  %pi = ptrtoint ptr %p16 to i64
+  %ip = inttoptr i64 %pi to ptr
+  call void @ext(ptr %ip)
+  ret void
+}
+""",
+    }
+    for name, tail in cases.items():
+        target = prefix + tail
+        out, st = canonicalize.split_nonescaping_stack_slots(
+            target, "f", None)
+        assert not st.get("slots_split"), (name, st)
+        assert out == target, (name, out)
+    # phi alias through a join block.
+    phi_target = """
+declare void @ext(ptr)
+define void @f(i1 %cond) {
+entry:
+  %notdec_stack.native = alloca [40 x i8], align 16
+  %p16 = getelementptr inbounds nuw i8, ptr %notdec_stack.native, i64 16
+  %p32 = getelementptr inbounds nuw i8, ptr %notdec_stack.native, i64 32
+  store i64 0, ptr %p16, align 1
+  call void @ext(ptr nonnull %p32)
+  br i1 %cond, label %b1, label %b2
+b1:
+  br label %merge
+b2:
+  br label %merge
+merge:
+  %phi = phi ptr [ %p16, %b1 ], [ %p16, %b2 ]
+  call void @ext(ptr nonnull %phi)
+  ret void
+}
+"""
+    out_phi, st_phi = canonicalize.split_nonescaping_stack_slots(
+        phi_target, "f", None)
+    assert not st_phi.get("slots_split"), st_phi
+    assert out_phi == phi_target
+    assert gt  # keep fixture explicit
+
+
+def test_split_stack_slots_indirect_and_unknown_escape_protection() -> None:
+    gt = """
+declare void @ext(ptr)
+define void @f() {
+  %buf = alloca [16 x i8], align 8
+  call void @ext(ptr %buf)
+  ret void
+}
+"""
+    base = """
+declare void @ext(ptr)
+define void @f(@PARAMS@) {
+  %notdec_stack.native = alloca [40 x i8], align 16
+  %p16 = getelementptr inbounds nuw i8, ptr %notdec_stack.native, i64 16
+  %p32 = getelementptr inbounds nuw i8, ptr %notdec_stack.native, i64 32
+  store i64 0, ptr %p16, align 1
+  call void @ext(ptr nonnull %p32)
+@TAIL@
+  ret void
+}
+"""
+    cases = [
+        ("ptr %fp", "  call void %fp(ptr %p16)"),
+        ("", '  call void asm sideeffect "", "r"(ptr %p16)'),
+        ("", "  %old = atomicrmw add ptr %p16, i64 1 seq_cst"),
+        ("", "  %old = cmpxchg ptr %p16, i64 0, i64 1 seq_cst"),
+    ]
+    for params, tail in cases:
+        target = base.replace("@PARAMS@", params).replace("@TAIL@", tail)
+        out, st = canonicalize.split_nonescaping_stack_slots(
+            target, "f", None)
+        assert not st.get("slots_split"), (tail, st)
+        assert out == target, (tail, out)
+    # Two escaping target frame roots sharing one single-escape GT oracle
+    # must not both be sliced with the same GT alloca description.
+    two_roots = """
+declare void @ext(ptr)
+define void @f() {
+  %notdec_stack.a = alloca [24 x i8], align 16
+  %pa8 = getelementptr inbounds nuw i8, ptr %notdec_stack.a, i64 8
+  store i64 0, ptr %pa8, align 1
+  call void @ext(ptr nonnull %pa8)
+  %notdec_stack.b = alloca [24 x i8], align 16
+  %pb8 = getelementptr inbounds nuw i8, ptr %notdec_stack.b, i64 8
+  store i64 0, ptr %pb8, align 1
+  call void @ext(ptr nonnull %pb8)
+  ret void
+}
+"""
+    out2, st2 = canonicalize.split_nonescaping_stack_slots(
+        two_roots, "f", gt)
+    assert not st2.get("escaping_slices"), st2
+    assert not st2.get("slots_split"), st2
+    assert out2 == two_roots
+
+
+def test_parse_gt_escaped_alloca_nonzero_offset_and_alias_reject() -> None:
+    def gt(body: str) -> str:
+        return "declare void @ext(ptr)\n" + body
+    zero_gep = gt("""
+define void @f() {
+  %buf = alloca [16 x i8], align 8
+  %p = getelementptr inbounds i8, ptr %buf, i64 0
+  call void @ext(ptr %p)
+  ret void
+}
+""")
+    spec = canonicalize._parse_gt_escaped_alloca(zero_gep, "f")
+    assert spec == {"root": "%buf", "type": "[16 x i8]",
+                    "size": 16, "align": 8}, spec
+    bitcast = gt("""
+define void @f() {
+  %buf = alloca [16 x i8], align 8
+  %b = bitcast ptr %buf to ptr
+  call void @ext(ptr %b)
+  ret void
+}
+""")
+    assert canonicalize._parse_gt_escaped_alloca(bitcast, "f") is not None
+    nonzero = gt("""
+define void @f() {
+  %buf = alloca [16 x i8], align 8
+  %p = getelementptr inbounds i8, ptr %buf, i64 4
+  call void @ext(ptr %p)
+  ret void
+}
+""")
+    assert canonicalize._parse_gt_escaped_alloca(nonzero, "f") is None
+    multi_offset = gt("""
+define void @f() {
+  %buf = alloca [16 x i8], align 8
+  %p = getelementptr inbounds i8, ptr %buf, i64 4
+  call void @ext(ptr %buf)
+  call void @ext(ptr %p)
+  ret void
+}
+""")
+    assert canonicalize._parse_gt_escaped_alloca(multi_offset, "f") is None
+
+
+def test_parse_gt_escaped_alloca_conservative_escape_and_special_alloca() -> None:
+    def wrap(body: str, sig: str = "define void @f()") -> str:
+        return ("declare void @ext(ptr)\n" + sig + " {\n" + body + "\n}\n")
+    multi_insertvalue = (
+        "declare void @ext(ptr)\n"
+        "define void @f() {\n"
+        "  %a = alloca [8 x i8], align 8\n"
+        "  %b = alloca [16 x i8], align 8\n"
+        "  %agg = insertvalue { ptr } undef, ptr %b, 0\n"
+        "  call void @ext(ptr %a)\n"
+        "  ret void\n"
+        "}\n")
+    assert canonicalize._parse_gt_escaped_alloca(
+        multi_insertvalue, "f") is None
+    rejects = [
+        wrap("  %buf = alloca [16 x i8], align 8\n"
+             "  %agg = insertvalue { ptr } undef, ptr %buf, 0\n"
+             "  ret void"),
+        wrap("  %buf = alloca [16 x i8], align 8\n"
+             "  call void %fp(ptr %buf)\n"
+             "  ret void", "define void @f(ptr %fp)"),
+        wrap("  %buf = alloca [16 x i8], align 8\n"
+             '  call void asm sideeffect "", "r"(ptr %buf)\n'
+             "  ret void"),
+        wrap("  %buf = alloca [16 x i8], align 8\n"
+             "  callbr void asm sideeffect \"\", \"r\"(ptr %buf)\n"
+             "  ret void"),
+        wrap("  %buf = alloca [16 x i8], align 8\n"
+             "  %old = atomicrmw add ptr %buf, i64 1 seq_cst\n"
+             "  ret void"),
+        wrap("  %buf = alloca [16 x i8], align 8\n"
+             "  %old = cmpxchg ptr %buf, i64 0, i64 1 seq_cst\n"
+             "  ret void"),
+        wrap("  %buf = alloca [16 x i8], align 8\n"
+             "  %x = ptrtoint ptr %buf to i64\n"
+             "  ret void"),
+        wrap("  %buf = alloca i32, inalloca, align 4\n"
+             "  call void @ext(ptr %buf)\n"
+             "  ret void"),
+        wrap("  %buf = alloca ptr, swifterror, align 8\n"
+             "  call void @ext(ptr %buf)\n"
+             "  ret void"),
+        wrap("  %buf = alloca i32, addrspace(1), align 4\n"
+             "  call void @ext(ptr %buf)\n"
+             "  ret void"),
+    ]
+    for text in rejects:
+        assert canonicalize._parse_gt_escaped_alloca(text, "f") is None, text
+
+
+def test_parse_gt_escaped_alloca_default_align_and_target_align_guard() -> None:
+    gt = """
+declare void @ext(ptr)
+define void @f() {
+  %buf = alloca [21 x i8]
+  call void @ext(ptr %buf)
+  ret void
+}
+"""
+    spec = canonicalize._parse_gt_escaped_alloca(gt, "f")
+    assert spec == {"root": "%buf", "type": "[21 x i8]",
+                    "size": 21, "align": 1}, spec
+    gt_i32 = """
+declare void @ext(ptr)
+define void @f() {
+  %buf = alloca i32
+  call void @ext(ptr %buf)
+  ret void
+}
+"""
+    spec2 = canonicalize._parse_gt_escaped_alloca(gt_i32, "f")
+    assert spec2 is not None and spec2["align"] == 4, spec2
+    target = """
+declare void @ext(ptr)
+define void @f() {
+  %notdec_stack.native = alloca [29 x i8], align 16
+  %p8 = getelementptr inbounds nuw i8, ptr %notdec_stack.native, i64 8
+  call void @ext(ptr nonnull %p8)
+  ret void
+}
+"""
+    out, st = canonicalize.split_nonescaping_stack_slots(target, "f", gt)
+    assert st.get("escaping_slices") == 1, st
+    assert re.search(r"alloca \[21 x i8\], align 1\b", out), out
+    assert "[29 x i8]" not in out
+    bad_align_target = """
+declare void @ext(ptr)
+define void @f() {
+  %notdec_stack.native = alloca [29 x i8], align 16
+  %p8 = getelementptr inbounds nuw i8, ptr %notdec_stack.native, i64 8
+  store i64 0, ptr %p8, align 8
+  call void @ext(ptr nonnull %p8)
+  ret void
+}
+"""
+    out2, st2 = canonicalize.split_nonescaping_stack_slots(
+        bad_align_target, "f", gt)
+    assert not st2.get("escaping_slices"), st2
+    assert out2 == bad_align_target
+
+
+def test_type_size_and_default_int_align() -> None:
+    assert canonicalize._default_int_align(8) == 1
+    assert canonicalize._default_int_align(16) == 2
+    assert canonicalize._default_int_align(24) == 4
+    assert canonicalize._default_int_align(32) == 4
+    assert canonicalize._default_int_align(64) == 8
+    assert canonicalize._default_int_align(128) == 8
+    assert canonicalize._default_int_align(256) == 8
+    assert canonicalize._llvm_type_size_align("i128", {}) == (16, 8)
+    assert canonicalize._llvm_type_size_align("i256", {}) == (32, 8)
+    assert canonicalize._llvm_type_size_align(
+        "i128", {}, int_aligns={128: 16}) == (16, 16)
+    assert canonicalize._llvm_type_size_align("<4 x i32>", {}) is None
+    assert canonicalize._type_byte_size("<4 x i32>") is None
+    gt_vec = """
+declare void @ext(ptr)
+define void @f() {
+  %v = alloca <4 x i32>, align 16
+  call void @ext(ptr %v)
+  ret void
+}
+"""
+    assert canonicalize._parse_gt_escaped_alloca(gt_vec, "f") is None
+
+
+def test_plan_escaping_slice_outside_overlap_and_align() -> None:
+    def plan_for(body_lines, root, n, s, g, galign):
+        root_idx = next(
+            i for i, l in enumerate(body_lines)
+            if f"alloca [{n} x i8]" in l)
+        ainfo = {"idx": root_idx, "size": n, "indent": "  "}
+        geps = {}
+        for i, l in enumerate(body_lines):
+            if "getelementptr" not in l:
+                continue
+            tok = l.split("=")[0].strip()
+            off = int(re.search(r"i64\s+(-?\d+)", l).group(1))
+            geps[tok] = {"base": root, "offset": off, "idx": i}
+
+        def resolve(tok):
+            if tok == root:
+                return (root, 0)
+            g = geps.get(tok)
+            return (root, g["offset"]) if g else None
+        return canonicalize._plan_escaping_slice(
+            body_lines, root, ainfo, geps, resolve, set(), set(), {},
+            {root: [s]}, {"size": g, "align": galign}, set(), False)
+
+    overlap_body = [
+        "define void @f() {",
+        "  %root = alloca [64 x i8], align 16",
+        "  %p0 = getelementptr inbounds nuw i8, ptr %root, i64 0",
+        "  %p4 = getelementptr inbounds nuw i8, ptr %root, i64 4",
+        "  %p16 = getelementptr inbounds nuw i8, ptr %root, i64 16",
+        "  store i64 0, ptr %p0, align 1",
+        "  store i32 0, ptr %p4, align 1",
+        "  call void @ext(ptr nonnull %p16)",
+        "  ret void",
+        "}",
+    ]
+    assert plan_for(overlap_body, "%root", 64, 16, 16, 8) is None
+    align_body = [
+        "define void @f() {",
+        "  %root = alloca [64 x i8], align 16",
+        "  %p0 = getelementptr inbounds nuw i8, ptr %root, i64 0",
+        "  %p8 = getelementptr inbounds nuw i8, ptr %root, i64 8",
+        "  %p16 = getelementptr inbounds nuw i8, ptr %root, i64 16",
+        "  %p40 = getelementptr inbounds nuw i8, ptr %root, i64 40",
+        "  store i64 0, ptr %p0, align 16",
+        "  store i32 0, ptr %p8, align 3",
+        "  store i64 0, ptr %p40, align 1",
+        "  call void @ext(ptr nonnull %p16)",
+        "  ret void",
+        "}",
+    ]
+    plan = plan_for(align_body, "%root", 64, 16, 16, 8)
+    assert plan is not None
+    assert plan["replacements"][1] == (
+        "  %root.slice = alloca [16 x i8], align 8")
+    assert plan["insertions"][1] == [
+        "  %root.slot0 = alloca i64, align 16",
+        "  %root.slot8 = alloca i32, align 4",
+        "  %root.slot40 = alloca i64, align 8",
+    ], plan["insertions"]
+
+
+def test_split_stack_slots_nusw_nuw_gep() -> None:
+    gt = """
+declare void @ext(ptr)
+define void @f() {
+  %buf = alloca [16 x i8], align 8
+  call void @ext(ptr %buf)
+  ret void
+}
+"""
+    target = """
+declare void @ext(ptr)
+define void @f() {
+  %notdec_stack.native = alloca [32 x i8], align 16
+  %p8 = getelementptr nusw nuw i8, ptr %notdec_stack.native, i64 8 ; c
+  store i64 0, ptr %p8, align 1
+  call void @ext(ptr nonnull %p8)
+  ret void
+}
+"""
+    out, st = canonicalize.split_nonescaping_stack_slots(target, "f", gt)
+    assert st.get("escaping_slices") == 1, st
+    assert re.search(r"alloca \[16 x i8\], align 8\b", out), out
+    assert "[32 x i8]" not in out, out
+
+
 if __name__ == "__main__":
     test_indirect_i64_args_to_ptr_return_unchanged()
     test_indirect_i64_to_i32_arg_and_i32_return_to_i64()
@@ -3706,4 +4429,19 @@ if __name__ == "__main__":
     test_demanded_indirect_call_and_inline_asm_all_ssa_sinks()
     test_analyze_demanded_transitive_recursive_cycle_terminates()
     test_canonicalize_one_pair_meta_passthrough()
+    test_split_stack_slots_forget_created_slice_and_unknown_escape_bugfix()
+    test_split_stack_slots_gid_to_str_slice_alignment()
+    test_split_stack_slots_negative_multi_offset_and_known_escape()
+    test_split_stack_slots_negative_crossing_and_oob()
+    test_split_stack_slots_negative_dynamic_gep()
+    test_split_stack_slots_negative_gt_oracle_and_frame_size()
+    test_split_stack_slots_load_slice_positive()
+    test_split_stack_slots_alias_escape_protection()
+    test_split_stack_slots_indirect_and_unknown_escape_protection()
+    test_parse_gt_escaped_alloca_nonzero_offset_and_alias_reject()
+    test_parse_gt_escaped_alloca_conservative_escape_and_special_alloca()
+    test_parse_gt_escaped_alloca_default_align_and_target_align_guard()
+    test_type_size_and_default_int_align()
+    test_plan_escaping_slice_outside_overlap_and_align()
+    test_split_stack_slots_nusw_nuw_gep()
     print("sem_equiv_canonicalize_test: all tests passed")
