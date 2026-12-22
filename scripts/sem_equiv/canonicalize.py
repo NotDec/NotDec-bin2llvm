@@ -8576,8 +8576,15 @@ def _parse_gt_escaped_alloca(gt_text, gt_name):
         return False
 
     changed = True
+    rounds = 0
+    max_rounds = len(body) + 2
     while changed:
         changed = False
+        rounds += 1
+        if rounds > max_rounds:
+            # Guard against any unforeseen cyclic offset growth: the
+            # oracle is optional, so conservatively reject it.
+            return None
         for rel, line in enumerate(body):
             if rel in alloca_idxs:
                 continue
@@ -9143,18 +9150,11 @@ def split_nonescaping_stack_slots(text, gt_name, gt_text=None):
         # Alias closure for frame roots and everything derived from them.
         alias_map = {root: {(root, 0)} for root in allocas}
         alias_def_rels = set(alloca_idxs)
+        dynamic_roots = set()
 
         def _alias_tokens_in(text, _am=alias_map):
             return [mm.group(0) for mm in re.finditer(_SSA_TOK, text)
                     if mm.group(0) in _am]
-
-        def _alias_entries_from_text(text, _am=alias_map):
-            out = set()
-            for mm in re.finditer(_SSA_TOK, text):
-                tok = mm.group(0)
-                if tok in _am:
-                    out |= _am[tok]
-            return out
 
         _conv_expr_re = re.compile(
             r'(?<![@%A-Za-z0-9_.$-])'
@@ -9215,52 +9215,208 @@ def split_nonescaping_stack_slots(text, gt_name, gt_text=None):
                     out |= alias_map[tok]
             return out
 
-        changed = True
-        while changed:
-            changed = False
-            for rel, line in enumerate(body):
-                if rel in alloca_idxs:
+        # Collect the recognized alias-defining instructions once.  The
+        # closure is then a monotone worklist propagation: a loop-carried
+        # ``phi ptr <-> getelementptr(phi, const)`` recurrence would make
+        # a naive ``while changed`` loop add ``(root, o+c)`` forever.
+        def_infos = []
+        for rel, line in enumerate(body):
+            if rel in alloca_idxs:
+                continue
+            core = strip_comment(line)
+            dm = DEF_RE.match(core)
+            if not dm:
+                continue
+            res = dm.group(2)
+            rhs = dm.group(3).strip()
+            if res in allocas:
+                continue
+            first = rhs.split(None, 1)[0] if rhs else ""
+            if first == "getelementptr":
+                if res in geps:
+                    g = geps[res]
+                    def_infos.append({
+                        "rel": rel, "res": res, "kind": "gep",
+                        "base": g["base"], "offset": g["offset"],
+                        "deps": {g["base"]},
+                        "offset_growing": (g["offset"] is None
+                                           or g["offset"] != 0),
+                    })
+                else:
+                    def_infos.append({
+                        "rel": rel, "res": res, "kind": "gep_none",
+                        "deps": {mm.group(0)
+                                 for mm in re.finditer(_SSA_TOK, rhs)},
+                        "offset_growing": True,
+                    })
+            elif first in alias_ops:
+                def_infos.append({
+                    "rel": rel, "res": res, "kind": "alias_op",
+                    "deps": {mm.group(0)
+                             for mm in re.finditer(_SSA_TOK, rhs)},
+                    "offset_growing": False,
+                })
+
+        # Detect offset-accumulating cycles (phi/select/bitcast/... back
+        # to a nonzero-offset GEP).  Such a loop walks a stack array with
+        # a dynamic index; the root frame cannot be split safely.  Mark
+        # every frame root that can reach such a recurrence as dynamic
+        # before the offset closure starts, so no offset can ever grow
+        # unboundedly.  Pure zero-offset alias cycles stay finite and
+        # keep the original behavior.
+        adj = {}
+        radj = {}
+        offset_nodes = set()
+        nodes = set(allocas)
+        for info in def_infos:
+            res = info["res"]
+            nodes.add(res)
+            if info["offset_growing"]:
+                offset_nodes.add(res)
+            for dep in info["deps"]:
+                nodes.add(dep)
+                adj.setdefault(dep, set()).add(res)
+                radj.setdefault(res, set()).add(dep)
+        visited = set()
+        order = []
+        for start in nodes:
+            if start in visited:
+                continue
+            visited.add(start)
+            stack = [(start, iter(adj.get(start, ())))]
+            while stack:
+                node, it = stack[-1]
+                try:
+                    nxt = next(it)
+                except StopIteration:
+                    stack.pop()
+                    order.append(node)
                     continue
-                core = strip_comment(line)
-                dm = DEF_RE.match(core)
-                if not dm:
-                    continue
-                res = dm.group(2)
-                rhs = dm.group(3).strip()
-                if res in allocas:
-                    continue
-                first = rhs.split(None, 1)[0] if rhs else ""
-                recognized = False
+                if nxt not in visited:
+                    visited.add(nxt)
+                    stack.append((nxt, iter(adj.get(nxt, ()))))
+        comp = {}
+        bad_nodes = set()
+        cid = 0
+        for start in reversed(order):
+            if start in comp:
+                continue
+            comp[start] = cid
+            members = []
+            stack = [start]
+            while stack:
+                u = stack.pop()
+                members.append(u)
+                for v in radj.get(u, ()):
+                    if v not in comp:
+                        comp[v] = cid
+                        stack.append(v)
+            cyclic = len(members) > 1 or any(
+                m in adj.get(m, ()) for m in members)
+            if cyclic and any(m in offset_nodes for m in members):
+                bad_nodes.update(members)
+            cid += 1
+        if bad_nodes:
+            ancestors = set(bad_nodes)
+            stack = list(bad_nodes)
+            while stack:
+                u = stack.pop()
+                for v in radj.get(u, ()):
+                    if v not in ancestors:
+                        ancestors.add(v)
+                        stack.append(v)
+            dynamic_roots.update(r for r in ancestors if r in allocas)
+
+        rev_deps = {}
+        for idx, info in enumerate(def_infos):
+            for dep in info["deps"]:
+                rev_deps.setdefault(dep, []).append(idx)
+        queue = collections.deque()
+        queued = set()
+
+        def _enqueue(tok):
+            if tok not in queued:
+                queued.add(tok)
+                queue.append(tok)
+
+        def _mark_root_dynamic(root):
+            if root in dynamic_roots:
+                return
+            dynamic_roots.add(root)
+            for tok, entries in list(alias_map.items()):
+                if any(r == root and o is not None for (r, o) in entries):
+                    normalized = {(r, None) if r == root else (r, o)
+                                  for (r, o) in entries}
+                    alias_map[tok] = normalized
+                    _enqueue(tok)
+
+        def _eval_def(info):
+            kind = info["kind"]
+            if kind == "gep":
+                offset = info["offset"]
+                base_entries = list(alias_map.get(info["base"], ()))
+                if offset is None:
+                    return {(r, None) for (r, _o) in base_entries}
                 new = set()
-                if first == "getelementptr":
-                    recognized = True
-                    if res in geps:
-                        g = geps[res]
-                        base_entries = alias_map.get(g["base"], set())
-                        if g["offset"] is None:
-                            new = {(r, None) for (r, _o) in base_entries}
-                        else:
-                            for (r, o) in base_entries:
-                                if o is None:
-                                    new.add((r, None))
-                                else:
-                                    new.add((r, o + g["offset"]))
+                for (r, o) in base_entries:
+                    if o is None or r in dynamic_roots:
+                        new.add((r, None))
+                        continue
+                    no = o + offset
+                    rinfo = allocas.get(r)
+                    if no < 0 or (rinfo is not None
+                                  and no >= rinfo["size"]):
+                        _mark_root_dynamic(r)
+                        new.add((r, None))
                     else:
-                        for tok in _alias_tokens_in(rhs):
-                            for (r, _o) in alias_map[tok]:
-                                new.add((r, None))
-                elif first in alias_ops:
-                    recognized = True
-                    new = _alias_entries_from_text(rhs)
-                if recognized and new:
-                    if new != alias_map.get(res, set()):
-                        alias_map[res] = new
-                        changed = True
-                    alias_def_rels.add(rel)
+                        new.add((r, no))
+                return new
+            if kind == "gep_none":
+                new = set()
+                for tok in info["deps"]:
+                    for (r, _o) in alias_map.get(tok, set()):
+                        new.add((r, None))
+                return new
+            new = set()
+            for tok in info["deps"]:
+                new |= alias_map.get(tok, set())
+            return new
+
+        for tok in nodes:
+            _enqueue(tok)
+        updates = 0
+        max_updates = max(100000,
+                          len(body) * (len(allocas) + 1) * 16)
+        aborted = False
+        while queue and not aborted:
+            tok = queue.popleft()
+            queued.discard(tok)
+            for di in rev_deps.get(tok, ()):
+                info = def_infos[di]
+                res = info["res"]
+                new = _eval_def(info)
+                if not new:
+                    continue
+                alias_def_rels.add(info["rel"])
+                if new != alias_map.get(res, set()):
+                    updates += 1
+                    if updates > max_updates:
+                        # Hard safety valve: on pathological input stop
+                        # expanding and conservatively forbid splitting
+                        # every frame root.
+                        dynamic_roots.update(allocas)
+                        for key, entries in list(alias_map.items()):
+                            alias_map[key] = {
+                                (r, None) if r in allocas else (r, o)
+                                for (r, o) in entries}
+                        queue.clear()
+                        aborted = True
+                        break
+                    alias_map[res] = new
+                    _enqueue(res)
 
         # Dynamic/chained or non-simple GEPs taint their root frame;
         # any other GEP form referencing an alias token taints as well.
-        dynamic_roots = set()
         for tok, g in geps.items():
             if (g["offset"] is None or g["base"] in geps
                     or g["base"] not in allocas):

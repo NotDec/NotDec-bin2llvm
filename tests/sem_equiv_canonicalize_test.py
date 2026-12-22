@@ -39,6 +39,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import types
 from pathlib import Path
 
@@ -4400,6 +4401,113 @@ define i64 @f() {
         r"call void @ext\(ptr nonnull %\S+slice\)", out), out
 
 
+def test_split_stack_slots_loop_carried_phi_gep_terminates() -> None:
+    gt = """
+declare void @memcpy(ptr, ptr, i64)
+@g = external global [8 x i8]
+define void @f() {
+  %buf = alloca [64 x i8], align 16
+  call void @memcpy(ptr %buf, ptr @g, i64 8)
+  ret void
+}
+"""
+    target = """
+declare void @memcpy(ptr, ptr, i64)
+@g = external global [8 x i8]
+define void @f(i64 %n) {
+entry:
+  %notdec_stack.native = alloca [64 x i8], align 16
+  %p8 = getelementptr inbounds nuw i8, ptr %notdec_stack.native, i64 8
+  store i64 0, ptr %p8, align 1
+  call void @memcpy(ptr nonnull %notdec_stack.native, ptr @g, i64 8)
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %i.next, %loop ]
+  %p = phi ptr [ %notdec_stack.native, %entry ], [ %p.next, %loop ]
+  %p.next = getelementptr i8, ptr %p, i64 8
+  store i64 %i, ptr %p, align 1
+  %i.next = add i64 %i, 1
+  %cond = icmp ult i64 %i.next, %n
+  br i1 %cond, label %loop, label %exit
+exit:
+  ret void
+}
+"""
+    t0 = time.monotonic()
+    out, st = canonicalize.split_nonescaping_stack_slots(
+        target, "f", gt)
+    elapsed = time.monotonic() - t0
+    # The loop-carried phi <-> gep(+8) recurrence is a dynamic array
+    # walk over the frame: mark the root dynamic, keep the frame as-is.
+    assert elapsed < 2.0, elapsed
+    assert st.get("allocas_seen") == 1, st
+    assert not st.get("slots_split"), st
+    assert not st.get("escaping_slices"), st
+    assert out == target, out
+    # Same recurrence without a GT oracle must also terminate and stay
+    # untouched instead of splitting %p8's slot.
+    t0 = time.monotonic()
+    out2, st2 = canonicalize.split_nonescaping_stack_slots(
+        target, "f", None)
+    elapsed2 = time.monotonic() - t0
+    assert elapsed2 < 2.0, elapsed2
+    assert not st2.get("slots_split"), st2
+    assert out2 == target, out2
+    # Control: the same function without the loop-carried recurrence
+    # still splits the non-escaping %p8 slot as before.
+    control = """
+declare void @memcpy(ptr, ptr, i64)
+@g = external global [8 x i8]
+define void @f(i64 %n) {
+entry:
+  %notdec_stack.native = alloca [64 x i8], align 16
+  %p8 = getelementptr inbounds nuw i8, ptr %notdec_stack.native, i64 8
+  store i64 0, ptr %p8, align 1
+  call void @memcpy(ptr nonnull %notdec_stack.native, ptr @g, i64 8)
+  ret void
+}
+"""
+    out_ctl, st_ctl = canonicalize.split_nonescaping_stack_slots(
+        control, "f", None)
+    assert st_ctl.get("slots_split") == 1, st_ctl
+    assert out_ctl != control, out_ctl
+
+
+def test_split_stack_slots_finite_phi_branch_merge_still_splits() -> None:
+    target = """
+declare void @memcpy(ptr, ptr, i64)
+@g = external global [8 x i8]
+define void @f(i1 %cond) {
+entry:
+  %notdec_stack.native = alloca [32 x i8], align 16
+  %p0 = getelementptr inbounds nuw i8, ptr %notdec_stack.native, i64 0
+  %p8 = getelementptr inbounds nuw i8, ptr %notdec_stack.native, i64 8
+  %p16 = getelementptr inbounds nuw i8, ptr %notdec_stack.native, i64 16
+  store i64 42, ptr %p16, align 1
+  call void @memcpy(ptr nonnull %notdec_stack.native, ptr @g, i64 8)
+  br i1 %cond, label %b1, label %b2
+b1:
+  br label %merge
+b2:
+  br label %merge
+merge:
+  %phi = phi ptr [ %p0, %b1 ], [ %p8, %b2 ]
+  %pi = ptrtoint ptr %phi to i64
+  %v = load i64, ptr %p16, align 1
+  ret void
+}
+"""
+    out, st = canonicalize.split_nonescaping_stack_slots(
+        target, "f", None)
+    # A non-cyclic phi joining two finite constant-offset GEPs must not
+    # mark the root dynamic: the unrelated constant slot still splits.
+    assert st.get("slots_split") == 1, st
+    assert out != target, out
+    assert "[32 x i8]" in out, out
+    assert "%notdec_stack.native.slot16" not in out, out
+    assert "store i64" not in out, out
+
+
 def test_split_stack_slots_alias_escape_protection() -> None:
     gt = """
 declare void @ext(ptr)
@@ -5884,6 +5992,8 @@ if __name__ == "__main__":
     test_split_stack_slots_negative_dynamic_gep()
     test_split_stack_slots_negative_gt_oracle_and_frame_size()
     test_split_stack_slots_load_slice_positive()
+    test_split_stack_slots_loop_carried_phi_gep_terminates()
+    test_split_stack_slots_finite_phi_branch_merge_still_splits()
     test_split_stack_slots_alias_escape_protection()
     test_split_stack_slots_indirect_and_unknown_escape_protection()
     test_parse_gt_escaped_alloca_nonzero_offset_and_alias_reject()
