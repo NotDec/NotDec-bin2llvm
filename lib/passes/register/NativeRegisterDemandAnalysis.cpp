@@ -10,6 +10,7 @@
 
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/SmallBitVector.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/STLExtras.h"
@@ -66,6 +67,27 @@ llvm::APInt parseHexMask(llvm::StringRef text) {
     return llvm::APInt();
   }
   unsigned width = static_cast<unsigned>(text.size()) * 4;
+  if (width <= 64) {
+    uint64_t value = 0;
+    bool valid = true;
+    for (char character : text) {
+      unsigned digit = 0;
+      if (character >= '0' && character <= '9') {
+        digit = static_cast<unsigned>(character - '0');
+      } else if (character >= 'a' && character <= 'f') {
+        digit = static_cast<unsigned>(character - 'a' + 10);
+      } else if (character >= 'A' && character <= 'F') {
+        digit = static_cast<unsigned>(character - 'A' + 10);
+      } else {
+        valid = false;
+        break;
+      }
+      value = (value << 4) | digit;
+    }
+    if (valid) {
+      return llvm::APInt(width, value);
+    }
+  }
   return llvm::APInt(width, text, 16);
 }
 
@@ -765,6 +787,70 @@ const NativeCallsiteHint *findCallsiteHint(
 
 } // namespace
 
+struct PreservedCalleeSavedGlobalCacheKey {
+  llvm::Value *Value = nullptr;
+  llvm::Function *Function = nullptr;
+  llvm::AllocaInst *Frame = nullptr;
+  bool AllowLowByteUsed = false;
+
+  bool operator==(const PreservedCalleeSavedGlobalCacheKey &other) const {
+    return Value == other.Value && Function == other.Function &&
+           Frame == other.Frame &&
+           AllowLowByteUsed == other.AllowLowByteUsed;
+  }
+};
+
+struct PreservedCalleeSavedGlobalCacheKeyInfo
+    : llvm::DenseMapInfo<PreservedCalleeSavedGlobalCacheKey> {
+  using Key = PreservedCalleeSavedGlobalCacheKey;
+
+  static Key getEmptyKey() {
+    return {llvm::DenseMapInfo<llvm::Value *>::getEmptyKey(), nullptr, nullptr,
+            false};
+  }
+
+  static Key getTombstoneKey() {
+    return {llvm::DenseMapInfo<llvm::Value *>::getTombstoneKey(), nullptr,
+            nullptr, false};
+  }
+
+  static unsigned getHashValue(const Key &key) {
+    auto mix = [](uintptr_t value) {
+      value ^= value >> 33;
+      value *= 0xff51afd7ed558ccdULL;
+      value ^= value >> 33;
+      value *= 0xc4ceb9fe1a85ec53ULL;
+      value ^= value >> 33;
+      return value;
+    };
+    uintptr_t hash = mix(reinterpret_cast<uintptr_t>(key.Value));
+    hash ^= mix(reinterpret_cast<uintptr_t>(key.Function)) + 0x9e3779b97f4a7c15ULL +
+            (hash << 6) + (hash >> 2);
+    hash ^= mix(reinterpret_cast<uintptr_t>(key.Frame)) + 0x9e3779b97f4a7c15ULL +
+            (hash << 6) + (hash >> 2);
+    if (key.AllowLowByteUsed) {
+      hash ^= 0x517cc1b727220a95ULL;
+    }
+    return static_cast<unsigned>(hash ^ (hash >> 32));
+  }
+
+  static bool isEqual(const Key &left, const Key &right) {
+    return left == right;
+  }
+};
+
+void synthesizeDemandFactsInPlace(
+    std::map<llvm::Function *, FunctionSummaryFacts> &facts,
+    llvm::Module &module, const NativeRegisterDemandSummary &demand,
+    const std::map<llvm::GlobalVariable *, RegisterUnit> &units);
+
+std::map<llvm::Function *, SignatureShape>
+buildDemandSignatureShapesFromFacts(
+    llvm::Module &module,
+    const std::map<llvm::Function *, FunctionSummaryFacts> &facts,
+    const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
+    const AbiFacts &abi, bool abiForAllFunctions);
+
 class DemandAnalyzer {
 public:
   DemandAnalyzer(llvm::Module &module, const NativeRegisterDemandOptions &options)
@@ -848,6 +934,35 @@ private:
     llvm::AllocaInst *Base = nullptr;
     int64_t Offset = 0;
     uint64_t Size = 0;
+  };
+
+  struct IndexedPtrToIntUse {
+    int64_t Offset = 0;
+    bool ImmediateEscape = false;
+    llvm::SmallVector<llvm::Instruction *, 8> ActualUses;
+  };
+
+  struct IndexedLoadAccess {
+    int64_t Offset = 0;
+    uint64_t Size = 0;
+  };
+
+  struct FrameAccessIndex {
+    llvm::SmallVector<IndexedPtrToIntUse, 8> PtrToInts;
+    llvm::SmallVector<IndexedLoadAccess, 8> Loads;
+    bool HasUnresolvedLoad = false;
+  };
+
+  struct BlockReachability {
+    llvm::SmallBitVector Forward;
+    llvm::SmallBitVector Backward;
+  };
+
+  struct FunctionBlockReachability {
+    bool Initialized = false;
+    unsigned BlockCount = 0;
+    llvm::DenseMap<const llvm::BasicBlock *, unsigned> BlockIds;
+    llvm::DenseMap<const llvm::BasicBlock *, BlockReachability> ByAnchor;
   };
 
   bool isCallsiteCandidate(const llvm::CallBase &call,
@@ -949,8 +1064,10 @@ private:
   }
 
   void index() {
-    // 先按 !notdec.callsite 建 (Function*, id) -> 真实 call 索引，再挂
-    // call_in/call_out；这样即使边界节点被 InstCombine 下沉到后继块也能归属。
+    // 第一遍：按 !notdec.callsite 建 (Function*, id) -> 真实 call 索引，
+    // 同时顺手建立 Callers（两者都只依赖可分析 call 本身，顺序与原独立
+    // 遍历一致）。第二遍再把 call_in/call_out 与 callsite_sp 归属挂上：
+    // 这要求第一遍的 CallsiteById 已完整，且两个归属表互不依赖。
     for (llvm::Function &function : Module) {
       if (function.isDeclaration()) {
         continue;
@@ -967,6 +1084,10 @@ private:
           // 归属时再按基本块/支配关系解析。
           CallsiteById[{&function, callsiteId}].push_back(call);
         }
+        llvm::Function *callee = call->getCalledFunction();
+        if (callee != nullptr && !callee->isDeclaration()) {
+          Callers[callee].push_back(call);
+        }
       }
     }
     for (llvm::Function &function : Module) {
@@ -980,46 +1101,34 @@ private:
         }
         std::optional<NativeRegisterBoundaryInfo> info =
             parseNativeRegisterBoundary(*call);
-        if (!info) {
-          continue;
-        }
-        switch (info->Kind) {
-        case NativeRegisterBoundaryKind::Exit:
-          ExitNodes[&function].push_back(call);
-          break;
-        case NativeRegisterBoundaryKind::CallIn: {
-          llvm::CallBase *owner = ownerOf(*call, *info);
-          if (owner != nullptr) {
-            CallIns[owner][RegisterRangeKey{info->Global, info->BitOffset,
-                                            info->BitWidth}] = call;
+        if (info) {
+          switch (info->Kind) {
+          case NativeRegisterBoundaryKind::Exit:
+            ExitNodes[&function].push_back(call);
+            break;
+          case NativeRegisterBoundaryKind::CallIn: {
+            llvm::CallBase *owner = ownerOf(*call, *info);
+            if (owner != nullptr) {
+              CallIns[owner][RegisterRangeKey{info->Global, info->BitOffset,
+                                              info->BitWidth}] = call;
+            }
+            break;
           }
-          break;
-        }
-        case NativeRegisterBoundaryKind::CallOut: {
-          llvm::CallBase *owner = ownerOf(*call, *info);
-          if (owner != nullptr) {
-            CallOuts[owner][RegisterRangeKey{info->Global, info->BitOffset,
-                                             info->BitWidth}] = call;
-            ++CallOutEdgeCount;
+          case NativeRegisterBoundaryKind::CallOut: {
+            llvm::CallBase *owner = ownerOf(*call, *info);
+            if (owner != nullptr) {
+              CallOuts[owner][RegisterRangeKey{info->Global, info->BitOffset,
+                                               info->BitWidth}] = call;
+              ++CallOutEdgeCount;
+            }
+            break;
           }
-          break;
+          case NativeRegisterBoundaryKind::Entry:
+            break;
+          }
         }
-        case NativeRegisterBoundaryKind::Entry:
-          break;
-        }
-      }
-    }
-    // 动态 SP 锚点归属：与 call_in 同规则——按 callsiteId 查候选，单个
-    // 直接取，多个在同块内向前找第一条同 id 可分析调用。
-    for (llvm::Function &function : Module) {
-      if (function.isDeclaration()) {
-        continue;
-      }
-      for (llvm::Instruction &inst : llvm::instructions(function)) {
-        auto *call = llvm::dyn_cast<llvm::CallInst>(&inst);
-        if (call == nullptr) {
-          continue;
-        }
+        // 动态 SP 锚点归属：与 call_in 同规则——按 callsiteId 查候选，单个
+        // 直接取，多个在同块内向前找第一条同 id 可分析调用。
         std::optional<std::pair<llvm::Value *, uint64_t>> spInfo =
             parseNativeCallsiteSp(*call);
         if (!spInfo) {
@@ -1049,21 +1158,6 @@ private:
         }
         if (owner != nullptr) {
           CallsiteSpByOwner[owner] = call;
-        }
-      }
-    }
-    for (llvm::Function &function : Module) {
-      if (function.isDeclaration()) {
-        continue;
-      }
-      for (llvm::Instruction &inst : llvm::instructions(function)) {
-        auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
-        if (call == nullptr || !isAnalyzableCall(*call)) {
-          continue;
-        }
-        llvm::Function *callee = call->getCalledFunction();
-        if (callee != nullptr && !callee->isDeclaration()) {
-          Callers[callee].push_back(call);
         }
       }
     }
@@ -1122,6 +1216,212 @@ private:
     return address;
   }
 
+  void collectPtrToIntActualUses(llvm::PtrToIntInst &ptrToInt,
+                                 IndexedPtrToIntUse &entry) {
+    constexpr unsigned kMaxDepth = 32;
+    constexpr unsigned kMaxNodes = 256;
+    struct WorkItem {
+      llvm::Value *Value;
+      unsigned Depth;
+    };
+    llvm::SmallPtrSet<llvm::Value *, 32> visited;
+    llvm::SmallVector<WorkItem, 16> worklist;
+    visited.insert(&ptrToInt);
+    worklist.push_back({&ptrToInt, 0});
+    unsigned nodeCount = 0;
+    while (!worklist.empty()) {
+      WorkItem item = worklist.pop_back_val();
+      for (llvm::User *user : item.Value->users()) {
+        if (++nodeCount > kMaxNodes) {
+          entry.ImmediateEscape = true;
+          entry.ActualUses.clear();
+          return;
+        }
+        auto *inst = llvm::dyn_cast<llvm::Instruction>(user);
+        if (inst == nullptr) {
+          entry.ImmediateEscape = true;
+          entry.ActualUses.clear();
+          return;
+        }
+        if (!visited.insert(inst).second) {
+          continue;
+        }
+        bool penetrable = false;
+        if (llvm::isa<llvm::CastInst>(inst) ||
+            llvm::isa<llvm::GetElementPtrInst>(inst)) {
+          penetrable = true;
+        } else if (auto *binOp = llvm::dyn_cast<llvm::BinaryOperator>(inst)) {
+          unsigned opcode = binOp->getOpcode();
+          if (opcode == llvm::Instruction::Add ||
+              opcode == llvm::Instruction::Sub ||
+              opcode == llvm::Instruction::Or ||
+              opcode == llvm::Instruction::And) {
+            llvm::Value *other = binOp->getOperand(0) == item.Value
+                                     ? binOp->getOperand(1)
+                                     : binOp->getOperand(0);
+            penetrable = llvm::isa<llvm::Constant>(other);
+          }
+        }
+        if (penetrable) {
+          if (item.Depth >= kMaxDepth) {
+            entry.ImmediateEscape = true;
+            entry.ActualUses.clear();
+            return;
+          }
+          worklist.push_back({inst, item.Depth + 1});
+        } else {
+          entry.ActualUses.push_back(inst);
+        }
+      }
+    }
+  }
+
+  void indexPtrToIntAccess(
+      llvm::PtrToIntInst &ptrToInt,
+      llvm::SmallPtrSetImpl<llvm::AllocaInst *> &touchedBases) {
+    std::optional<NativeStackAddress> address =
+        frameAddress(ptrToInt, ptrToInt.getOperand(0));
+    if (!address) {
+      return;
+    }
+    auto *base = llvm::dyn_cast_or_null<llvm::AllocaInst>(address->Base);
+    if (base == nullptr) {
+      return;
+    }
+    IndexedPtrToIntUse entry;
+    entry.Offset = address->Offset;
+    collectPtrToIntActualUses(ptrToInt, entry);
+    FrameAccessIndexes[base].PtrToInts.push_back(std::move(entry));
+    touchedBases.insert(base);
+  }
+
+  void indexLoadAccess(llvm::LoadInst &load,
+                       llvm::SmallPtrSetImpl<llvm::AllocaInst *> &touchedBases) {
+    std::optional<NativeStackAddress> address =
+        frameAddress(load, load.getPointerOperand());
+    llvm::AllocaInst *resolvedBase = nullptr;
+    if (address) {
+      resolvedBase = llvm::dyn_cast_or_null<llvm::AllocaInst>(address->Base);
+      if (resolvedBase != nullptr) {
+        uint64_t loadSize = Module.getDataLayout()
+                                .getTypeStoreSize(load.getType())
+                                .getFixedValue();
+        FrameAccessIndexes[resolvedBase].Loads.push_back(
+            IndexedLoadAccess{address->Offset, loadSize});
+        touchedBases.insert(resolvedBase);
+      }
+    }
+    llvm::Value *derived = load.getPointerOperand();
+    while (true) {
+      derived = derived->stripPointerCasts();
+      auto *gep = llvm::dyn_cast<llvm::GEPOperator>(derived);
+      if (gep == nullptr) {
+        break;
+      }
+      derived = gep->getPointerOperand();
+    }
+    auto *derivedBase = llvm::dyn_cast<llvm::AllocaInst>(derived);
+    if (derivedBase != nullptr && derivedBase != resolvedBase) {
+      FrameAccessIndexes[derivedBase].HasUnresolvedLoad = true;
+      touchedBases.insert(derivedBase);
+    }
+  }
+
+  void sortPtrToIntAccessIndexes(
+      const llvm::SmallPtrSetImpl<llvm::AllocaInst *> &touchedBases) {
+    for (llvm::AllocaInst *base : touchedBases) {
+      auto it = FrameAccessIndexes.find(base);
+      if (it == FrameAccessIndexes.end()) {
+        continue;
+      }
+      llvm::sort(it->second.PtrToInts,
+                 [](const IndexedPtrToIntUse &left,
+                    const IndexedPtrToIntUse &right) {
+                   return left.Offset < right.Offset;
+                 });
+    }
+  }
+
+  void ensureFrameAccessIndex(llvm::Function &function) {
+    if (!FrameAccessIndexedFunctions.insert(&function).second) {
+      return;
+    }
+    llvm::SmallPtrSet<llvm::AllocaInst *, 8> touchedBases;
+    for (llvm::Instruction &instruction : llvm::instructions(function)) {
+      if (auto *ptrToInt = llvm::dyn_cast<llvm::PtrToIntInst>(&instruction)) {
+        indexPtrToIntAccess(*ptrToInt, touchedBases);
+      } else if (auto *load = llvm::dyn_cast<llvm::LoadInst>(&instruction)) {
+        indexLoadAccess(*load, touchedBases);
+      }
+    }
+    sortPtrToIntAccessIndexes(touchedBases);
+  }
+
+  FunctionBlockReachability &
+  functionBlockReachability(llvm::Function &function) {
+    auto &info = BlockReachabilities[&function];
+    if (!info.Initialized) {
+      info.Initialized = true;
+      unsigned nextId = 0;
+      for (llvm::BasicBlock &block : function) {
+        info.BlockIds[&block] = nextId++;
+      }
+      info.BlockCount = nextId;
+    }
+    return info;
+  }
+
+  const BlockReachability &
+  anchorBlockReachability(FunctionBlockReachability &info,
+                          llvm::BasicBlock *anchorBlock) {
+    auto existing = info.ByAnchor.find(anchorBlock);
+    if (existing != info.ByAnchor.end()) {
+      return existing->second;
+    }
+    BlockReachability entry;
+    entry.Forward.resize(info.BlockCount);
+    entry.Backward.resize(info.BlockCount);
+    auto anchorIdIt = info.BlockIds.find(anchorBlock);
+    if (anchorIdIt != info.BlockIds.end()) {
+      entry.Forward.set(anchorIdIt->second);
+      entry.Backward.set(anchorIdIt->second);
+      llvm::SmallVector<llvm::BasicBlock *, 32> worklist;
+      worklist.push_back(anchorBlock);
+      while (!worklist.empty()) {
+        llvm::BasicBlock *block = worklist.pop_back_val();
+        for (auto it = llvm::succ_begin(block); it != llvm::succ_end(block);
+             ++it) {
+          llvm::BasicBlock *succ = *it;
+          auto succId = info.BlockIds.find(succ);
+          if (succId == info.BlockIds.end() ||
+              entry.Forward.test(succId->second)) {
+            continue;
+          }
+          entry.Forward.set(succId->second);
+          worklist.push_back(succ);
+        }
+      }
+      worklist.clear();
+      worklist.push_back(anchorBlock);
+      while (!worklist.empty()) {
+        llvm::BasicBlock *block = worklist.pop_back_val();
+        for (auto it = llvm::pred_begin(block); it != llvm::pred_end(block);
+             ++it) {
+          llvm::BasicBlock *pred = *it;
+          auto predId = info.BlockIds.find(pred);
+          if (predId == info.BlockIds.end() ||
+              entry.Backward.test(predId->second)) {
+            continue;
+          }
+          entry.Backward.set(predId->second);
+          worklist.push_back(pred);
+        }
+      }
+    }
+    auto inserted = info.ByAnchor.try_emplace(anchorBlock, std::move(entry));
+    return inserted.first->second;
+  }
+
   // anchor == nullptr 时保持全函数流不敏感语义：任意落在
   // [offset, offset+size) 内的 ptrtoint 都算逃逸。anchor != nullptr 时只
   // 当某个 ptrtoint 的实际使用点与 anchor 可能同路径共现（同块，或 CFG
@@ -1131,119 +1431,57 @@ private:
                                  llvm::AllocaInst *base, int64_t offset,
                                  uint64_t size,
                                  const llvm::Instruction *anchor = nullptr) {
-    llvm::BasicBlock *anchorBlock = nullptr;
-    llvm::SmallPtrSet<llvm::BasicBlock *, 32> reachableFromAnchor;
-    llvm::SmallPtrSet<llvm::BasicBlock *, 32> canReachAnchor;
-    if (anchor != nullptr) {
-      anchorBlock =
-          const_cast<llvm::BasicBlock *>(anchor->getParent());
-      if (anchorBlock != nullptr) {
-        auto collectReachable =
-            [&](bool forward,
-                llvm::SmallPtrSet<llvm::BasicBlock *, 32> &reachable) {
-              llvm::SmallVector<llvm::BasicBlock *, 32> worklist;
-              reachable.insert(anchorBlock);
-              worklist.push_back(anchorBlock);
-              while (!worklist.empty()) {
-                llvm::BasicBlock *block = worklist.pop_back_val();
-                if (forward) {
-                  for (auto it = llvm::succ_begin(block);
-                       it != llvm::succ_end(block); ++it) {
-                    llvm::BasicBlock *succ = *it;
-                    if (reachable.insert(succ).second) {
-                      worklist.push_back(succ);
-                    }
-                  }
-                } else {
-                  for (auto it = llvm::pred_begin(block);
-                       it != llvm::pred_end(block); ++it) {
-                    llvm::BasicBlock *pred = *it;
-                    if (reachable.insert(pred).second) {
-                      worklist.push_back(pred);
-                    }
-                  }
-                }
-              }
-            };
-        collectReachable(/*forward=*/true, reachableFromAnchor);
-        collectReachable(/*forward=*/false, canReachAnchor);
-      }
+    ensureFrameAccessIndex(function);
+    auto indexIt = FrameAccessIndexes.find(base);
+    if (indexIt == FrameAccessIndexes.end()) {
+      return false;
     }
-    for (llvm::Instruction &candidate : llvm::instructions(function)) {
-      auto *ptrToInt = llvm::dyn_cast<llvm::PtrToIntInst>(&candidate);
-      if (ptrToInt == nullptr) {
-        continue;
-      }
-      std::optional<NativeStackAddress> castAddress =
-          frameAddress(*ptrToInt, ptrToInt->getOperand(0));
-      if (!castAddress || castAddress->Base != base) {
-        continue;
-      }
-      if (castAddress->Offset < offset ||
-          castAddress->Offset >= offset + static_cast<int64_t>(size)) {
-        continue;
-      }
+    const int64_t begin = offset;
+    const int64_t end = offset + static_cast<int64_t>(size);
+    llvm::BasicBlock *anchorBlock = nullptr;
+    if (anchor != nullptr) {
+      anchorBlock = const_cast<llvm::BasicBlock *>(anchor->getParent());
+    }
+    FunctionBlockReachability *reachabilityInfo = nullptr;
+    const BlockReachability *anchorReachability = nullptr;
+    auto &candidates = indexIt->second.PtrToInts;
+    auto candidateIt = std::lower_bound(
+        candidates.begin(), candidates.end(), begin,
+        [](const IndexedPtrToIntUse &entry, int64_t value) {
+          return entry.Offset < value;
+        });
+    for (; candidateIt != candidates.end() && candidateIt->Offset < end;
+         ++candidateIt) {
       if (anchor == nullptr || anchorBlock == nullptr) {
         return true;
       }
-      // 穿透纯无副作用地址计算，收集实际使用指令。
-      constexpr unsigned kMaxDepth = 32;
-      constexpr unsigned kMaxNodes = 256;
-      struct WorkItem {
-        llvm::Value *Value;
-        unsigned Depth;
-      };
-      llvm::SmallPtrSet<llvm::Value *, 32> visited;
-      llvm::SmallVector<WorkItem, 16> worklist;
-      llvm::SmallVector<llvm::Instruction *, 8> actualUses;
-      visited.insert(ptrToInt);
-      worklist.push_back({ptrToInt, 0});
-      unsigned nodeCount = 0;
-      while (!worklist.empty()) {
-        WorkItem item = worklist.pop_back_val();
-        for (llvm::User *user : item.Value->users()) {
-          if (++nodeCount > kMaxNodes) {
-            return true;
-          }
-          auto *inst = llvm::dyn_cast<llvm::Instruction>(user);
-          if (inst == nullptr) {
-            return true;
-          }
-          if (!visited.insert(inst).second) {
+      if (candidateIt->ImmediateEscape) {
+        return true;
+      }
+      if (candidateIt->ActualUses.empty()) {
+        continue;
+      }
+      for (llvm::Instruction *useInst : candidateIt->ActualUses) {
+        llvm::BasicBlock *useBlock = useInst->getParent();
+        if (useBlock == nullptr || useBlock == anchorBlock) {
+          return true;
+        }
+        if (reachabilityInfo == nullptr) {
+          llvm::Function *anchorFunction = anchorBlock->getParent();
+          if (anchorFunction == nullptr) {
             continue;
           }
-          bool penetrable = false;
-          if (llvm::isa<llvm::CastInst>(inst) ||
-              llvm::isa<llvm::GetElementPtrInst>(inst)) {
-            penetrable = true;
-          } else if (auto *binOp =
-                         llvm::dyn_cast<llvm::BinaryOperator>(inst)) {
-            unsigned opcode = binOp->getOpcode();
-            if (opcode == llvm::Instruction::Add ||
-                opcode == llvm::Instruction::Sub ||
-                opcode == llvm::Instruction::Or ||
-                opcode == llvm::Instruction::And) {
-              llvm::Value *other = binOp->getOperand(0) == item.Value
-                                       ? binOp->getOperand(1)
-                                       : binOp->getOperand(0);
-              penetrable = llvm::isa<llvm::Constant>(other);
-            }
-          }
-          if (penetrable) {
-            if (item.Depth >= kMaxDepth) {
-              return true;
-            }
-            worklist.push_back({inst, item.Depth + 1});
-          } else {
-            actualUses.push_back(inst);
-          }
+          reachabilityInfo = &functionBlockReachability(*anchorFunction);
+          anchorReachability =
+              &anchorBlockReachability(*reachabilityInfo, anchorBlock);
         }
-      }
-      for (llvm::Instruction *useInst : actualUses) {
-        llvm::BasicBlock *useBlock = useInst->getParent();
-        if (useBlock == nullptr || useBlock == anchorBlock ||
-            reachableFromAnchor.count(useBlock) != 0 ||
-            canReachAnchor.count(useBlock) != 0) {
+        auto useIdIt = reachabilityInfo->BlockIds.find(useBlock);
+        if (useIdIt == reachabilityInfo->BlockIds.end()) {
+          continue;
+        }
+        unsigned useId = useIdIt->second;
+        if (anchorReachability->Forward.test(useId) ||
+            anchorReachability->Backward.test(useId)) {
           return true;
         }
       }
@@ -1259,36 +1497,20 @@ private:
   bool frameSlotHasOverlappingLoad(llvm::Function &function,
                                    llvm::AllocaInst *base, int64_t offset,
                                    uint64_t size) {
-    for (llvm::Instruction &candidate : llvm::instructions(function)) {
-      auto *load = llvm::dyn_cast<llvm::LoadInst>(&candidate);
-      if (load == nullptr) {
-        continue;
-      }
-      std::optional<NativeStackAddress> address =
-          frameAddress(*load, load->getPointerOperand());
-      if (address && address->Base == base) {
-        uint64_t loadSize = Module.getDataLayout()
-                                .getTypeStoreSize(load->getType())
-                                .getFixedValue();
-        int64_t loadBegin = address->Offset;
-        int64_t loadEnd = loadBegin + static_cast<int64_t>(loadSize);
-        int64_t begin = offset;
-        int64_t end = offset + static_cast<int64_t>(size);
-        if (loadBegin < end && begin < loadEnd) {
-          return true;
-        }
-        continue;
-      }
-      const llvm::Value *derived = load->getPointerOperand();
-      while (true) {
-        derived = derived->stripPointerCasts();
-        auto *gep = llvm::dyn_cast<llvm::GEPOperator>(derived);
-        if (gep == nullptr) {
-          break;
-        }
-        derived = gep->getPointerOperand();
-      }
-      if (derived == base) {
+    ensureFrameAccessIndex(function);
+    auto indexIt = FrameAccessIndexes.find(base);
+    if (indexIt == FrameAccessIndexes.end()) {
+      return false;
+    }
+    if (indexIt->second.HasUnresolvedLoad) {
+      return true;
+    }
+    const int64_t begin = offset;
+    const int64_t end = offset + static_cast<int64_t>(size);
+    for (const IndexedLoadAccess &load : indexIt->second.Loads) {
+      int64_t loadBegin = load.Offset;
+      int64_t loadEnd = loadBegin + static_cast<int64_t>(load.Size);
+      if (loadBegin < end && begin < loadEnd) {
         return true;
       }
     }
@@ -1301,6 +1523,21 @@ private:
   llvm::GlobalVariable *provenPreservedCalleeSavedGlobal(
       llvm::Value *value, llvm::Function &function, llvm::AllocaInst *frame,
       bool allowLowByteUsed = false) {
+    PreservedCalleeSavedGlobalCacheKey key{value, &function, frame,
+                                           allowLowByteUsed};
+    auto cacheIt = ProvenPreservedCalleeSavedGlobalCache.find(key);
+    if (cacheIt != ProvenPreservedCalleeSavedGlobalCache.end()) {
+      return cacheIt->second;
+    }
+    llvm::GlobalVariable *result = computeProvenPreservedCalleeSavedGlobal(
+        value, function, frame, allowLowByteUsed);
+    ProvenPreservedCalleeSavedGlobalCache.try_emplace(key, result);
+    return result;
+  }
+
+  llvm::GlobalVariable *computeProvenPreservedCalleeSavedGlobal(
+      llvm::Value *value, llvm::Function &function, llvm::AllocaInst *frame,
+      bool allowLowByteUsed) {
     auto matchLeaf = [&](llvm::Value *candidate,
                          unsigned maxObservedBits) -> CalleeSavedLeafMatch {
       auto *call = llvm::dyn_cast<llvm::CallInst>(candidate);
@@ -1451,6 +1688,16 @@ private:
   // 被别处使用（lowByteUsed）时，只有全函数没有任何重叠/未解析 load 时
   // 才允许放宽跳过。
   bool isProvenCalleeSavedFrameStore(llvm::StoreInst &store) {
+    auto cacheIt = ProvenCalleeSavedFrameStoreCache.find(&store);
+    if (cacheIt != ProvenCalleeSavedFrameStoreCache.end()) {
+      return cacheIt->second;
+    }
+    bool result = computeIsProvenCalleeSavedFrameStore(store);
+    ProvenCalleeSavedFrameStoreCache.try_emplace(&store, result);
+    return result;
+  }
+
+  bool computeIsProvenCalleeSavedFrameStore(llvm::StoreInst &store) {
     llvm::Function *function = store.getFunction();
     if (function == nullptr) {
       return false;
@@ -1615,32 +1862,19 @@ private:
       FrameStores[base].push_back(frameStore);
       byBlock[store->getParent()].push_back(frameStore);
     }
-    for (auto &[block, stores] : byBlock) {
-      (void)block;
-      llvm::sort(stores, [&](const FrameStore &left, const FrameStore &right) {
-        auto leftIt = InstructionOrder.find(left.Store);
-        auto rightIt = InstructionOrder.find(right.Store);
-        uint64_t leftOrder =
-            leftIt == InstructionOrder.end() ? 0 : leftIt->second;
-        uint64_t rightOrder =
-            rightIt == InstructionOrder.end() ? 0 : rightIt->second;
-        return leftOrder < rightOrder;
-      });
-    }
+    // 指令按函数/基本块/指令链顺序扫描，追加即为块内顺序，无需额外排序。
   }
 
   void indexFrameAccesses() {
     if (StackPointer == nullptr) {
       return;
     }
-    uint64_t order = 0;
     for (llvm::Function &function : Module) {
       if (function.isDeclaration()) {
         continue;
       }
       std::vector<llvm::AllocaInst *> frames;
       for (llvm::Instruction &instruction : llvm::instructions(function)) {
-        InstructionOrder[&instruction] = order++;
         auto *alloca = llvm::dyn_cast<llvm::AllocaInst>(&instruction);
         if (alloca != nullptr && alloca->hasName() &&
             (alloca->getName().starts_with("notdec_stack.native") ||
@@ -1655,22 +1889,16 @@ private:
         // 同一函数里可能同时有逃逸帧（如 Win64 shadow 参数/保存区）和
         // 未逃逸帧（独立的 callee-saved shadow 桶）；逐帧分类，未逃逸帧
         // 仍按本地帧槽处理，不能因同函数另一帧逃逸而整体放弃。
-        bool hasNonEscapingFrame = false;
         for (llvm::AllocaInst *frame : frames) {
           FrameEscapeInfo escapeInfo =
               computeFrameEscapeInfo(*frame, Module.getDataLayout());
           if (!escapeInfo.Escapes) {
             NonEscapingFrames.insert(frame);
             FrameBases[&function].push_back(frame);
-            hasNonEscapingFrame = true;
           } else if (escapeInfo.HasSafeLowBound) {
             SafeLowFrameBounds[frame] = escapeInfo.SafeLowBound;
             FrameBases[&function].push_back(frame);
-            indexFrameStoresForBase(frame);
           }
-        }
-        if (!hasNonEscapingFrame) {
-          continue;
         }
       } else {
         for (llvm::AllocaInst *frame : frames) {
@@ -1682,14 +1910,32 @@ private:
       if (analysis == nullptr) {
         continue;
       }
+      llvm::SmallPtrSet<llvm::AllocaInst *, 8> storeBases;
+      auto frameBasesIt = FrameBases.find(&function);
+      if (frameBasesIt != FrameBases.end()) {
+        for (llvm::AllocaInst *base : frameBasesIt->second) {
+          storeBases.insert(base);
+          FrameStoresByBlock.try_emplace(base);
+        }
+      }
+      llvm::SmallPtrSet<llvm::AllocaInst *, 8> touchedAccessBases;
       for (llvm::Instruction &instruction : llvm::instructions(function)) {
         if (auto *store = llvm::dyn_cast<llvm::StoreInst>(&instruction)) {
+          if (storeBases.empty()) {
+            continue;
+          }
           std::optional<NativeStackAddress> address =
-              nonEscapingFrameAddress(instruction, store->getPointerOperand());
+              frameAddress(instruction, store->getPointerOperand());
           if (!address) {
             continue;
           }
           auto *base = llvm::cast<llvm::AllocaInst>(address->Base);
+          if (storeBases.count(base) == 0) {
+            continue;
+          }
+          if (NonEscapingFrames.count(base) != 0) {
+            NonEscapingFrameStores.insert(store);
+          }
           uint64_t size = Module.getDataLayout()
                               .getTypeStoreSize(store->getValueOperand()
                                                     ->getType())
@@ -1702,26 +1948,19 @@ private:
           FrameStoresByBlock[base][store->getParent()].push_back(frameStore);
           continue;
         }
-        // Loads themselves are handled on demand in transferInstruction().
+        if (auto *ptrToInt =
+                llvm::dyn_cast<llvm::PtrToIntInst>(&instruction)) {
+          indexPtrToIntAccess(*ptrToInt, touchedAccessBases);
+          continue;
+        }
+        // Loads themselves are handled on demand in transferInstruction();
+        // here we only build the read-only frame access index.
         if (auto *load = llvm::dyn_cast<llvm::LoadInst>(&instruction)) {
-          (void)load;
+          indexLoadAccess(*load, touchedAccessBases);
         }
       }
-    }
-    for (auto &[base, blocks] : FrameStoresByBlock) {
-      (void)base;
-      for (auto &[block, stores] : blocks) {
-        (void)block;
-        llvm::sort(stores, [&](const FrameStore &left, const FrameStore &right) {
-          auto leftIt = InstructionOrder.find(left.Store);
-          auto rightIt = InstructionOrder.find(right.Store);
-          uint64_t leftOrder =
-              leftIt == InstructionOrder.end() ? 0 : leftIt->second;
-          uint64_t rightOrder =
-              rightIt == InstructionOrder.end() ? 0 : rightIt->second;
-          return leftOrder < rightOrder;
-        });
-      }
+      sortPtrToIntAccessIndexes(touchedAccessBases);
+      FrameAccessIndexedFunctions.insert(&function);
     }
   }
 
@@ -3464,7 +3703,7 @@ private:
           }
           // 未逃逸 notdec_stack.native 帧槽 store 不是初始观察值：只有同帧
           // 被观察 load 或调用点的传出栈实参槽才通过使用闭包传播它的 value。
-          if (nonEscapingFrameAddress(*store, store->getPointerOperand())) {
+          if (NonEscapingFrameStores.count(store) != 0) {
             continue;
           }
           // 帧因其他局部缓冲区逃逸时，顶部已证保留的 callee-saved 序言保存
@@ -6952,9 +7191,12 @@ private:
   }
 
   void buildShapes(NativeRegisterDemandSummary &summary) {
+    // IR 在分析期只读：构造时已解析的 Phase 1 事实直接原地合成为 demand
+    // shape 事实，避免再次读取/解析 Module metadata 与整表拷贝。
+    synthesizeDemandFactsInPlace(Facts, Module, summary, Units);
     std::map<llvm::Function *, SignatureShape> shapes =
-        buildDemandSignatureShapes(Module, summary, Units, Abi,
-                                   /*abiForAllFunctions=*/false);
+        buildDemandSignatureShapesFromFacts(Module, Facts, Units, Abi,
+                                            /*abiForAllFunctions=*/false);
     for (auto &[function, shape] : shapes) {
       NativeRegisterDemandShapeFacts out;
       AbiConvention own = abiConventionFor(*function, false);
@@ -7138,7 +7380,17 @@ private:
            std::map<llvm::BasicBlock *, std::vector<FrameStore>>>
       FrameStoresByBlock;
   std::map<llvm::Function *, std::vector<llvm::AllocaInst *>> FrameBases;
-  std::map<const llvm::Instruction *, uint64_t> InstructionOrder;
+  // 分析期 IR 只读：帧访问索引（ptrtoint 使用点已按 kMaxDepth/kMaxNodes
+  // 预算预解析，load 含未解析偏移保守标记）、按块编号的 CFG 双向可达性
+  // 位图以及 callee-saved 证明结果都可安全复用。
+  std::map<llvm::AllocaInst *, FrameAccessIndex> FrameAccessIndexes;
+  std::set<llvm::Function *> FrameAccessIndexedFunctions;
+  std::map<llvm::Function *, FunctionBlockReachability> BlockReachabilities;
+  llvm::DenseSet<const llvm::StoreInst *> NonEscapingFrameStores;
+  llvm::DenseMap<llvm::StoreInst *, bool> ProvenCalleeSavedFrameStoreCache;
+  llvm::DenseMap<PreservedCalleeSavedGlobalCacheKey, llvm::GlobalVariable *,
+                 PreservedCalleeSavedGlobalCacheKeyInfo>
+      ProvenPreservedCalleeSavedGlobalCache;
   std::map<llvm::Function *, std::vector<NativeSignatureSlot>>
       CalleeStackParams;
   std::map<llvm::GlobalVariable *, RegisterUnit> Units;
@@ -7272,14 +7524,10 @@ void printNativeRegisterDemandSummary(
 }
 
 
-std::map<llvm::Function *, FunctionSummaryFacts>
-synthesizeDemandFacts(
+void synthesizeDemandFactsInPlace(
+    std::map<llvm::Function *, FunctionSummaryFacts> &facts,
     llvm::Module &module, const NativeRegisterDemandSummary &demand,
-    const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
-    const AbiFacts &abi) {
-  (void)abi;
-  std::map<llvm::Function *, FunctionSummaryFacts> facts =
-      readRegisterSummaryFacts(module);
+    const std::map<llvm::GlobalVariable *, RegisterUnit> &units) {
   std::map<std::string, const NativeRegisterDemandFunctionFacts *> byName;
   for (const auto &function : demand.Functions) {
     byName.emplace(function.FunctionName, &function);
@@ -7357,16 +7605,26 @@ synthesizeDemandFacts(
       reg.ReturnEntryMask = entry & mayEntry & defined;
     }
   }
+}
+
+std::map<llvm::Function *, FunctionSummaryFacts>
+synthesizeDemandFacts(
+    llvm::Module &module, const NativeRegisterDemandSummary &demand,
+    const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
+    const AbiFacts &abi) {
+  (void)abi;
+  std::map<llvm::Function *, FunctionSummaryFacts> facts =
+      readRegisterSummaryFacts(module);
+  synthesizeDemandFactsInPlace(facts, module, demand, units);
   return facts;
 }
 
 std::map<llvm::Function *, SignatureShape>
-buildDemandSignatureShapes(
-    llvm::Module &module, const NativeRegisterDemandSummary &demand,
+buildDemandSignatureShapesFromFacts(
+    llvm::Module &module,
+    const std::map<llvm::Function *, FunctionSummaryFacts> &facts,
     const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
     const AbiFacts &abi, bool abiForAllFunctions) {
-  std::map<llvm::Function *, FunctionSummaryFacts> facts =
-      synthesizeDemandFacts(module, demand, units, abi);
   std::map<llvm::Function *, SignatureShape> shapes;
   for (llvm::Function &function : module) {
     if (function.isDeclaration() || function.isIntrinsic() ||
@@ -7378,6 +7636,17 @@ buildDemandSignatureShapes(
         shapeForInternalFunction(function, units, facts, abi, own, false);
   }
   return shapes;
+}
+
+std::map<llvm::Function *, SignatureShape>
+buildDemandSignatureShapes(
+    llvm::Module &module, const NativeRegisterDemandSummary &demand,
+    const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
+    const AbiFacts &abi, bool abiForAllFunctions) {
+  std::map<llvm::Function *, FunctionSummaryFacts> facts =
+      synthesizeDemandFacts(module, demand, units, abi);
+  return buildDemandSignatureShapesFromFacts(module, facts, units, abi,
+                                             abiForAllFunctions);
 }
 
 } // namespace notdec::bin2llvm
