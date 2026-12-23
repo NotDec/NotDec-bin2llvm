@@ -23,6 +23,7 @@
 #include "llvm/Support/raw_ostream.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <deque>
 #include <map>
 #include <optional>
@@ -1092,83 +1093,40 @@ void RegisterReadProvenanceAnalysis::print(llvm::raw_ostream &os) const {
   // (caller, block, callee, occurrence, indirect)，行尾追加
   // func_occurrence= 与 causal=（arg_flow 优先于 store_before_call）。
   if (summary.Reads > 0) {
-    auto isVariadicOrUnknownExternal = [](const llvm::CallBase &call) {
+    llvm::DenseMap<const llvm::Function *, bool> variadicOrUnknownExternalCache;
+    auto isVariadicOrUnknownExternal = [&](const llvm::CallBase &call) {
       const llvm::Function *callee = call.getCalledFunction();
       if (callee == nullptr || !callee->isDeclaration()) {
         return false;
       }
+      auto cacheIt = variadicOrUnknownExternalCache.find(callee);
+      if (cacheIt != variadicOrUnknownExternalCache.end()) {
+        return cacheIt->second;
+      }
       const llvm::StringRef name = callee->getName();
-      if (name.starts_with("notdec.") || name.starts_with("llvm.")) {
-        return false;
+      bool result = false;
+      if (!name.starts_with("notdec.") && !name.starts_with("llvm.")) {
+        if (callee->isVarArg()) {
+          result = true;
+        } else {
+          const NativeExternalPrototype *proto =
+              lookupNativeExternalPrototype(defaultNativeExternalPrototypes(),
+                                            name);
+          result = proto == nullptr || proto->VarArg;
+        }
       }
-      if (callee->isVarArg()) {
-        return true;
-      }
-      const NativeExternalPrototype *proto = lookupNativeExternalPrototype(
-          defaultNativeExternalPrototypes(), name);
-      return proto == nullptr || proto->VarArg;
+      variadicOrUnknownExternalCache[callee] = result;
+      return result;
     };
     auto isIndirectCall = [](const llvm::CallBase &call) {
       return call.getCalledFunction() == nullptr && !call.isInlineAsm();
     };
-    auto occurrenceInBlock = [](const llvm::CallBase &call) {
-      unsigned occurrence = 0;
-      const llvm::BasicBlock *block = call.getParent();
-      if (block == nullptr) {
-        return occurrence;
-      }
-      for (const llvm::Instruction &inst : *block) {
-        if (&inst == &call) {
-          break;
-        }
-        const auto *candidate = llvm::dyn_cast<llvm::CallBase>(&inst);
-        if (candidate == nullptr) {
-          continue;
-        }
-        const bool sameIdentity =
-            (call.getCalledFunction() == nullptr &&
-             candidate->getCalledFunction() == nullptr &&
-             !candidate->isInlineAsm()) ||
-            (call.getCalledFunction() != nullptr &&
-             candidate->getCalledFunction() == call.getCalledFunction());
-        if (sameIdentity) {
-          ++occurrence;
-        }
-      }
-      return occurrence;
-    };
-    auto sameCallIdentity = [](const llvm::CallBase &lhs,
-                               const llvm::CallBase &rhs) {
-      if (lhs.getCalledFunction() == nullptr &&
-          rhs.getCalledFunction() == nullptr) {
-        return !lhs.isInlineAsm() && !rhs.isInlineAsm();
-      }
-      return lhs.getCalledFunction() != nullptr &&
-             lhs.getCalledFunction() == rhs.getCalledFunction();
-    };
-    auto funcOccurrenceInFunction = [&](const llvm::CallBase &call) {
-      unsigned occurrence = 0;
-      const llvm::Function *function = call.getFunction();
-      if (function == nullptr) {
-        return occurrence;
-      }
-      for (const llvm::BasicBlock &block : *function) {
-        for (const llvm::Instruction &inst : block) {
-          if (&inst == &call) {
-            return occurrence;
-          }
-          const auto *candidate = llvm::dyn_cast<llvm::CallBase>(&inst);
-          if (candidate != nullptr && sameCallIdentity(call, *candidate)) {
-            ++occurrence;
-          }
-        }
-      }
-      return occurrence;
-    };
     const bool hasIndirectSink =
         summary.Sinks.find("indirect") != summary.Sinks.end() &&
         summary.Sinks.at("indirect") > 0;
-    auto findNearestCallAfterStore =
+    llvm::DenseMap<const llvm::StoreInst *, const llvm::CallBase *>
+        nearestCallAfterStoreCache;
+    auto findNearestCallAfterStoreUncached =
         [&](const llvm::StoreInst *store) -> const llvm::CallBase * {
       if (store == nullptr || store->getParent() == nullptr) {
         return nullptr;
@@ -1213,12 +1171,22 @@ void RegisterReadProvenanceAnalysis::print(llvm::raw_ostream &os) const {
       }
       return nullptr;
     };
+    auto findNearestCallAfterStore =
+        [&](const llvm::StoreInst *store) -> const llvm::CallBase * {
+      if (store == nullptr) {
+        return nullptr;
+      }
+      auto cacheIt = nearestCallAfterStoreCache.find(store);
+      if (cacheIt != nearestCallAfterStoreCache.end()) {
+        return cacheIt->second;
+      }
+      const llvm::CallBase *call =
+          findNearestCallAfterStoreUncached(store);
+      nearestCallAfterStoreCache[store] = call;
+      return call;
+    };
 
     enum class CausalKind { ArgFlow, StoreBeforeCall };
-    struct CausalCandidate {
-      CausalKind Kind = CausalKind::StoreBeforeCall;
-      bool Indirect = false;
-    };
     using HintKey =
         std::tuple<std::string, std::string, std::string, unsigned, bool>;
     struct HintAggregate {
@@ -1227,113 +1195,384 @@ void RegisterReadProvenanceAnalysis::print(llvm::raw_ostream &os) const {
       bool HasArgFlow = false;
     };
     std::map<HintKey, HintAggregate> hintCandidates;
-    for (const RegisterReadProvenance &read : Impl_->Reads) {
-      if (read.Read == nullptr) {
+    struct CallMeta {
+      HintKey Key;
+      unsigned FuncOccurrence = 0;
+      bool Skip = true;
+    };
+    auto getCallId = [&](llvm::DenseMap<const llvm::CallBase *, unsigned> &ids,
+                         std::vector<const llvm::CallBase *> &calls,
+                         const llvm::CallBase *call) {
+      auto it = ids.find(call);
+      if (it != ids.end()) {
+        return it->second;
+      }
+      const unsigned id = static_cast<unsigned>(calls.size());
+      ids[call] = id;
+      calls.push_back(call);
+      return id;
+    };
+    llvm::DenseMap<const llvm::CallBase *, unsigned> callIds;
+    std::vector<const llvm::CallBase *> candidateCalls;
+    const unsigned nodeCount = static_cast<unsigned>(Impl_->Nodes.size());
+    std::vector<std::vector<unsigned>> directArg(nodeCount);
+    std::vector<std::vector<unsigned>> directStore(nodeCount);
+    // 每个图节点只扫描一次 value->uses()，收集该节点的直接候选调用。
+    for (unsigned nodeId = 0; nodeId < nodeCount; ++nodeId) {
+      const llvm::Value *value = Impl_->Nodes[nodeId].Key.Value;
+      if (value == nullptr) {
         continue;
       }
-      auto startIt = Impl_->NodeIds.find(NodeKey{read.Read, -1});
-      if (startIt == Impl_->NodeIds.end()) {
-        continue;
+      for (const llvm::Use &use : value->uses()) {
+        llvm::User *user = use.getUser();
+        if (auto *call = llvm::dyn_cast<llvm::CallBase>(user)) {
+          const unsigned operandNo = use.getOperandNo();
+          const llvm::Function *callee = call->getCalledFunction();
+          bool isArgFlowCandidate = false;
+          if (operandNo >= call->arg_size()) {
+            isArgFlowCandidate = true;
+          } else if (callee == nullptr) {
+            if (!call->isInlineAsm()) {
+              isArgFlowCandidate = true;
+            }
+          } else if (callee->getName().starts_with("llvm.") ||
+                     callee->getName().starts_with("notdec.")) {
+            // intrinsic / notdec 边界不作语义覆盖候选。
+          } else if (callee->isDeclaration() ||
+                     isInterfacePruningExternallyVisible(*callee)) {
+            if (isVariadicOrUnknownExternal(*call) || callee->isVarArg()) {
+              isArgFlowCandidate = true;
+            }
+          } else if (operandNo >= callee->arg_size()) {
+            if (callee->isVarArg()) {
+              isArgFlowCandidate = true;
+            }
+          }
+          if (isArgFlowCandidate) {
+            directArg[nodeId].push_back(
+                getCallId(callIds, candidateCalls, call));
+          }
+        } else if (auto *store = llvm::dyn_cast<llvm::StoreInst>(user)) {
+          if (use.getOperandNo() != 0) {
+            continue;
+          }
+          if (const llvm::CallBase *call =
+                  findNearestCallAfterStore(store)) {
+            directStore[nodeId].push_back(
+                getCallId(callIds, candidateCalls, call));
+          }
+        }
       }
-      std::map<const llvm::CallBase *, CausalCandidate> perRead;
-      auto recordCandidate = [&](const llvm::CallBase *call,
-                                 CausalKind kind, bool indirect) {
-        if (call == nullptr) {
-          return;
+    }
+    const unsigned candidateCount =
+        static_cast<unsigned>(candidateCalls.size());
+    if (candidateCount > 0) {
+      // 单遍扫描模块/函数/块，只统计出现序号，避免对每个候选调用重复线性扫描。
+      std::vector<CallMeta> callMetas(candidateCount);
+      llvm::DenseMap<const llvm::Function *, bool> functionsWithCandidates;
+      for (const llvm::CallBase *call : candidateCalls) {
+        if (const llvm::Function *caller = call->getFunction()) {
+          functionsWithCandidates[caller] = true;
         }
-        auto it = perRead.find(call);
-        if (it == perRead.end()) {
-          perRead.emplace(call, CausalCandidate{kind, indirect});
-        } else if (kind == CausalKind::ArgFlow) {
-          it->second.Kind = CausalKind::ArgFlow;
-          it->second.Indirect = indirect;
-        }
-      };
-      std::deque<unsigned> work;
-      std::set<unsigned> visited;
-      work.push_back(startIt->second);
-      visited.insert(startIt->second);
-      while (!work.empty()) {
-        const unsigned id = work.front();
-        work.pop_front();
-        if (id >= Impl_->Nodes.size()) {
+      }
+      for (const llvm::Function &function : Impl_->Module) {
+        if (function.isDeclaration()) {
           continue;
         }
-        const auto &node = Impl_->Nodes[id];
-        const llvm::Value *value = node.Key.Value;
-        if (value != nullptr) {
-          for (const llvm::Use &use : value->uses()) {
-            llvm::User *user = use.getUser();
-            if (auto *call = llvm::dyn_cast<llvm::CallBase>(user)) {
-              const unsigned operandNo = use.getOperandNo();
-              const llvm::Function *callee = call->getCalledFunction();
-              bool isArgFlowCandidate = false;
-              bool indirect = false;
-              if (operandNo >= call->arg_size()) {
-                isArgFlowCandidate = true;
-                indirect = true;
-              } else if (callee == nullptr) {
-                if (!call->isInlineAsm()) {
-                  isArgFlowCandidate = true;
-                  indirect = true;
-                }
-              } else if (callee->getName().starts_with("llvm.") ||
-                         callee->getName().starts_with("notdec.")) {
-                // intrinsic / notdec 边界不作语义覆盖候选。
-              } else if (callee->isDeclaration() ||
-                         isInterfacePruningExternallyVisible(*callee)) {
-                if (isVariadicOrUnknownExternal(*call) ||
-                    callee->isVarArg()) {
-                  isArgFlowCandidate = true;
-                }
-              } else if (operandNo >= callee->arg_size()) {
-                if (callee->isVarArg()) {
-                  isArgFlowCandidate = true;
-                }
-              }
-              if (isArgFlowCandidate) {
-                recordCandidate(call, CausalKind::ArgFlow, indirect);
-              }
-            } else if (auto *store =
-                           llvm::dyn_cast<llvm::StoreInst>(user)) {
-              if (use.getOperandNo() != 0) {
+        if (functionsWithCandidates.find(&function) ==
+            functionsWithCandidates.end()) {
+          continue;
+        }
+        llvm::DenseMap<const llvm::Function *, unsigned> funcCounters;
+        llvm::DenseMap<const llvm::Function *, unsigned> blockCounters;
+        unsigned funcIndirectCounter = 0;
+        for (const llvm::BasicBlock &block : function) {
+          blockCounters.clear();
+          unsigned blockIndirectCounter = 0;
+          for (const llvm::Instruction &inst : block) {
+            const auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+            if (call == nullptr) {
+              continue;
+            }
+            const llvm::Function *callee = call->getCalledFunction();
+            unsigned blockOccurrence = 0;
+            unsigned funcOccurrence = 0;
+            if (callee != nullptr) {
+              blockOccurrence = blockCounters.lookup(callee);
+              funcOccurrence = funcCounters.lookup(callee);
+              ++blockCounters[callee];
+              ++funcCounters[callee];
+            } else if (!call->isInlineAsm()) {
+              blockOccurrence = blockIndirectCounter++;
+              funcOccurrence = funcIndirectCounter++;
+            } else {
+              blockOccurrence = blockIndirectCounter;
+              funcOccurrence = 0;
+            }
+            auto idIt = callIds.find(call);
+            if (idIt == callIds.end()) {
+              continue;
+            }
+            CallMeta &meta = callMetas[idIt->second];
+            const llvm::Function *caller = call->getFunction();
+            if (caller == nullptr) {
+              meta.Skip = true;
+              continue;
+            }
+            const bool indirect = callee == nullptr;
+            meta.Skip = false;
+            meta.FuncOccurrence = funcOccurrence;
+            meta.Key = HintKey{
+                caller->getName().str(),
+                call->getParent() == nullptr
+                    ? std::string()
+                    : call->getParent()->getName().str(),
+                indirect ? std::string() : callee->getName().str(),
+                blockOccurrence, indirect};
+          }
+        }
+      }
+      auto recordAggregate = [&](unsigned callId, CausalKind kind) {
+        const CallMeta &meta = callMetas[callId];
+        if (meta.Skip) {
+          return;
+        }
+        HintAggregate &aggregate = hintCandidates[meta.Key];
+        if (aggregate.Reads == 0) {
+          aggregate.FuncOccurrence = meta.FuncOccurrence;
+        }
+        ++aggregate.Reads;
+        if (kind == CausalKind::ArgFlow) {
+          aggregate.HasArgFlow = true;
+        }
+      };
+      // 位图阈值默认 8192；环境变量仅供单测强制覆盖以验证两条实现路径一致。
+      unsigned bitmapLimit = 8192;
+      if (const char *overrideLimit = std::getenv(
+              "NOTDEC_REGISTER_READ_PROVENANCE_BITMAP_LIMIT")) {
+        char *parseEnd = nullptr;
+        const unsigned long parsed =
+            std::strtoul(overrideLimit, &parseEnd, 10);
+        if (overrideLimit[0] != '\0' && parseEnd != overrideLimit &&
+            *parseEnd == '\0') {
+          bitmapLimit = static_cast<unsigned>(parsed);
+        }
+      }
+      if (candidateCount <= bitmapLimit) {
+        // 迭代式 Tarjan（无递归）求 SCC；节点弹出顺序即 SCC 凝缩 DAG 的
+        // 逆拓扑序（子 SCC 先于父 SCC 完成），据此做按位 OR 传播。
+        std::vector<int> index(nodeCount, -1);
+        std::vector<int> low(nodeCount, 0);
+        std::vector<unsigned char> onStack(nodeCount, 0);
+        std::vector<unsigned> sccId(nodeCount, 0);
+        std::vector<unsigned> tarjanStack;
+        std::vector<unsigned> callStack;
+        std::vector<unsigned> edgePos;
+        tarjanStack.reserve(nodeCount);
+        callStack.reserve(nodeCount);
+        edgePos.reserve(nodeCount);
+        int nextIndex = 0;
+        unsigned sccCount = 0;
+        for (unsigned root = 0; root < nodeCount; ++root) {
+          if (index[root] != -1) {
+            continue;
+          }
+          index[root] = low[root] = nextIndex++;
+          tarjanStack.push_back(root);
+          onStack[root] = 1;
+          callStack.push_back(root);
+          edgePos.push_back(0);
+          while (!callStack.empty()) {
+            const unsigned v = callStack.back();
+            unsigned &pos = edgePos.back();
+            const auto &children = Impl_->Nodes[v].Children;
+            if (pos < children.size()) {
+              const unsigned w = children[pos++];
+              if (w >= nodeCount) {
                 continue;
               }
-              if (const llvm::CallBase *call =
-                      findNearestCallAfterStore(store)) {
-                recordCandidate(call, CausalKind::StoreBeforeCall,
-                                call->getCalledFunction() == nullptr);
+              if (index[w] == -1) {
+                index[w] = low[w] = nextIndex++;
+                tarjanStack.push_back(w);
+                onStack[w] = 1;
+                callStack.push_back(w);
+                edgePos.push_back(0);
+              } else if (onStack[w]) {
+                if (index[w] < low[v]) {
+                  low[v] = index[w];
+                }
+              }
+            } else {
+              callStack.pop_back();
+              edgePos.pop_back();
+              if (!callStack.empty()) {
+                const unsigned parent = callStack.back();
+                if (low[v] < low[parent]) {
+                  low[parent] = low[v];
+                }
+              }
+              if (low[v] == index[v]) {
+                while (true) {
+                  const unsigned w = tarjanStack.back();
+                  tarjanStack.pop_back();
+                  onStack[w] = 0;
+                  sccId[w] = sccCount;
+                  if (w == v) {
+                    break;
+                  }
+                }
+                ++sccCount;
               }
             }
           }
         }
-        for (unsigned childId : node.Children) {
-          if (visited.insert(childId).second) {
-            work.push_back(childId);
+        std::vector<unsigned> sccHead(sccCount, UINT_MAX);
+        std::vector<unsigned> sccNext(nodeCount, UINT_MAX);
+        for (unsigned v = 0; v < nodeCount; ++v) {
+          const unsigned s = sccId[v];
+          sccNext[v] = sccHead[s];
+          sccHead[s] = v;
+        }
+        const size_t words =
+            (static_cast<size_t>(candidateCount) + 63) / 64;
+        std::vector<uint64_t> argMasks(
+            static_cast<size_t>(sccCount) * words, 0);
+        std::vector<uint64_t> storeMasks(
+            static_cast<size_t>(sccCount) * words, 0);
+        for (unsigned s = 0; s < sccCount; ++s) {
+          const size_t row = static_cast<size_t>(s) * words;
+          for (unsigned v = sccHead[s]; v != UINT_MAX; v = sccNext[v]) {
+            for (unsigned callId : directArg[v]) {
+              argMasks[row + callId / 64] |=
+                  uint64_t{1} << (callId % 64);
+            }
+            for (unsigned callId : directStore[v]) {
+              storeMasks[row + callId / 64] |=
+                  uint64_t{1} << (callId % 64);
+            }
+            for (unsigned w : Impl_->Nodes[v].Children) {
+              if (w >= nodeCount) {
+                continue;
+              }
+              const unsigned childScc = sccId[w];
+              if (childScc == s) {
+                continue;
+              }
+              const size_t childRow =
+                  static_cast<size_t>(childScc) * words;
+              for (size_t word = 0; word < words; ++word) {
+                argMasks[row + word] |= argMasks[childRow + word];
+                storeMasks[row + word] |= storeMasks[childRow + word];
+              }
+            }
           }
         }
-      }
-      for (const auto &[call, candidate] : perRead) {
-        const llvm::Function *caller = call->getFunction();
-        if (caller == nullptr) {
-          continue;
+        for (const RegisterReadProvenance &read : Impl_->Reads) {
+          if (read.Read == nullptr) {
+            continue;
+          }
+          auto startIt = Impl_->NodeIds.find(NodeKey{read.Read, -1});
+          if (startIt == Impl_->NodeIds.end() ||
+              startIt->second >= nodeCount) {
+            continue;
+          }
+          const unsigned s = sccId[startIt->second];
+          const size_t row = static_cast<size_t>(s) * words;
+          for (size_t word = 0; word < words; ++word) {
+            uint64_t bits = argMasks[row + word];
+            while (bits != 0) {
+              const unsigned bit =
+                  static_cast<unsigned>(__builtin_ctzll(bits));
+              const unsigned callId =
+                  static_cast<unsigned>(word * 64 + bit);
+              if (callId < candidateCount) {
+                recordAggregate(callId, CausalKind::ArgFlow);
+              }
+              bits &= bits - 1;
+            }
+          }
+          for (size_t word = 0; word < words; ++word) {
+            uint64_t bits =
+                storeMasks[row + word] & ~argMasks[row + word];
+            while (bits != 0) {
+              const unsigned bit =
+                  static_cast<unsigned>(__builtin_ctzll(bits));
+              const unsigned callId =
+                  static_cast<unsigned>(word * 64 + bit);
+              if (callId < candidateCount) {
+                recordAggregate(callId, CausalKind::StoreBeforeCall);
+              }
+              bits &= bits - 1;
+            }
+          }
         }
-        const llvm::Function *callee = call->getCalledFunction();
-        HintKey hintKey{caller->getName().str(),
-                        call->getParent() == nullptr
-                            ? std::string()
-                            : call->getParent()->getName().str(),
-                        candidate.Indirect || callee == nullptr
-                            ? std::string()
-                            : callee->getName().str(),
-                        occurrenceInBlock(*call), candidate.Indirect};
-        HintAggregate &aggregate = hintCandidates[hintKey];
-        if (aggregate.Reads == 0) {
-          aggregate.FuncOccurrence = funcOccurrenceInFunction(*call);
-        }
-        ++aggregate.Reads;
-        if (candidate.Kind == CausalKind::ArgFlow) {
-          aggregate.HasArgFlow = true;
+      } else {
+        // 超大候选集内存护栏：复用 generation-stamped visited 与 worklist。
+        std::vector<uint32_t> nodeVisitStamp(nodeCount, 0);
+        std::vector<uint32_t> callStamp(candidateCount, 0);
+        std::vector<unsigned char> callKind(candidateCount, 0);
+        uint32_t nodeGeneration = 0;
+        uint32_t callGeneration = 0;
+        std::vector<unsigned> worklist;
+        std::vector<unsigned> touched;
+        for (const RegisterReadProvenance &read : Impl_->Reads) {
+          if (read.Read == nullptr) {
+            continue;
+          }
+          auto startIt = Impl_->NodeIds.find(NodeKey{read.Read, -1});
+          if (startIt == Impl_->NodeIds.end() ||
+              startIt->second >= nodeCount) {
+            continue;
+          }
+          ++nodeGeneration;
+          if (nodeGeneration == 0) {
+            std::fill(nodeVisitStamp.begin(), nodeVisitStamp.end(), 0);
+            nodeGeneration = 1;
+          }
+          ++callGeneration;
+          if (callGeneration == 0) {
+            std::fill(callStamp.begin(), callStamp.end(), 0);
+            callGeneration = 1;
+          }
+          worklist.clear();
+          touched.clear();
+          worklist.push_back(startIt->second);
+          nodeVisitStamp[startIt->second] = nodeGeneration;
+          size_t head = 0;
+          while (head < worklist.size()) {
+            const unsigned id = worklist[head++];
+            for (unsigned callId : directArg[id]) {
+              if (callStamp[callId] != callGeneration) {
+                callStamp[callId] = callGeneration;
+                callKind[callId] = 1;
+                touched.push_back(callId);
+              } else if (callKind[callId] != 1) {
+                callKind[callId] = 1;
+              }
+            }
+            for (unsigned callId : directStore[id]) {
+              if (callStamp[callId] != callGeneration) {
+                callStamp[callId] = callGeneration;
+                callKind[callId] = 0;
+                touched.push_back(callId);
+              }
+            }
+            for (unsigned childId : Impl_->Nodes[id].Children) {
+              if (childId >= nodeCount) {
+                continue;
+              }
+              if (nodeVisitStamp[childId] != nodeGeneration) {
+                nodeVisitStamp[childId] = nodeGeneration;
+                worklist.push_back(childId);
+              }
+            }
+          }
+          for (unsigned callId : touched) {
+            recordAggregate(
+                callId, callKind[callId] != 0
+                            ? CausalKind::ArgFlow
+                            : CausalKind::StoreBeforeCall);
+          }
         }
       }
     }

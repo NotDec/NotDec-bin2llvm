@@ -9,6 +9,7 @@
 #include "llvm/IR/Metadata.h"
 #include "llvm/IR/Module.h"
 
+#include <cstdlib>
 #include <iostream>
 #include <string>
 
@@ -40,6 +41,16 @@ llvm::LoadInst *createEntryRead(llvm::Module &module,
                     llvm::MDNode::get(
                         context, {llvm::MDString::get(context, "true")}));
   return load;
+}
+
+size_t countOccurrences(const std::string &text, const std::string &needle) {
+  size_t count = 0;
+  size_t position = 0;
+  while ((position = text.find(needle, position)) != std::string::npos) {
+    ++count;
+    position += needle.size();
+  }
+  return count;
 }
 
 } // namespace
@@ -143,6 +154,198 @@ bool testControlOnlyReadNoHint() {
   return true;
 }
 
+// Loop/SCC: 同一读经循环 PHI 同时以 ArgFlow（直接实参）和
+// StoreBeforeCall（store 后紧跟同一调用）命中同一调用；ArgFlow 优先，
+// 且同一读经循环/多路径只计 1 次。
+bool testLoopSccArgFlowBeatsStoreBeforeCall() {
+  llvm::LLVMContext context;
+  llvm::Module module("register-read-provenance-loop-scc-test", context);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  llvm::Function *fmt = llvm::Function::Create(
+      llvm::FunctionType::get(i64, {}, true),
+      llvm::GlobalValue::ExternalLinkage, "__fprintf_chk", module);
+  llvm::Function *fn = llvm::Function::Create(
+      llvm::FunctionType::get(i64, {}, false),
+      llvm::GlobalValue::ExternalLinkage, "loop_fn", module);
+  llvm::BasicBlock *entry = llvm::BasicBlock::Create(context, "entry", fn);
+  llvm::BasicBlock *loop = llvm::BasicBlock::Create(context, "loop", fn);
+  llvm::BasicBlock *exit = llvm::BasicBlock::Create(context, "exit", fn);
+  llvm::IRBuilder<> entryBuilder(entry);
+  llvm::LoadInst *read =
+      createEntryRead(module, rax, entryBuilder, "loop_read");
+  llvm::AllocaInst *slot =
+      entryBuilder.CreateAlloca(i64, nullptr, "loop_slot");
+  entryBuilder.CreateBr(loop);
+  llvm::IRBuilder<> loopBuilder(loop);
+  llvm::PHINode *phi = loopBuilder.CreatePHI(i64, 2, "loop_phi");
+  phi->addIncoming(read, entry);
+  llvm::Value *next =
+      loopBuilder.CreateAdd(phi, loopBuilder.getInt64(1), "loop_next");
+  phi->addIncoming(next, loop);
+  loopBuilder.CreateStore(phi, slot);
+  loopBuilder.CreateCall(fmt, {loopBuilder.getInt64(0), phi});
+  loopBuilder.CreateCondBr(
+      loopBuilder.CreateICmpEQ(next, loopBuilder.getInt64(10)), loop, exit);
+  llvm::IRBuilder<> exitBuilder(exit);
+  exitBuilder.CreateRet(exitBuilder.getInt64(0));
+
+  notdec::bin2llvm::RegisterReadProvenanceAnalysis analysis(module);
+  std::string text;
+  llvm::raw_string_ostream stream(text);
+  analysis.print(stream);
+  const std::string expected =
+      "    variadic_callsite caller=loop_fn block=loop callee=__fprintf_chk "
+      "occurrence=0 reads=1 func_occurrence=0 causal=arg_flow\n";
+  if (text.find(expected) == std::string::npos ||
+      countOccurrences(text, "variadic_callsite ") != 1) {
+    std::cerr << "loop SCC arg_flow hint mismatch:\n" << text << "\n";
+    return false;
+  }
+  return true;
+}
+
+// Diamond 多路径：同一读从 left/right 两条路径汇合到 merge，再流向同一
+// CallBase，每条读对该调用只计 1 次。
+bool testMultiPathSameReadCountedOnce() {
+  llvm::LLVMContext context;
+  llvm::Module module("register-read-provenance-multipath-test", context);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  llvm::Function *fmt = llvm::Function::Create(
+      llvm::FunctionType::get(i64, {}, true),
+      llvm::GlobalValue::ExternalLinkage, "__fprintf_chk", module);
+  llvm::Function *fn = llvm::Function::Create(
+      llvm::FunctionType::get(i64, {}, false),
+      llvm::GlobalValue::ExternalLinkage, "multi_fn", module);
+  llvm::BasicBlock *entry = llvm::BasicBlock::Create(context, "entry", fn);
+  llvm::BasicBlock *left = llvm::BasicBlock::Create(context, "left", fn);
+  llvm::BasicBlock *right = llvm::BasicBlock::Create(context, "right", fn);
+  llvm::BasicBlock *merge = llvm::BasicBlock::Create(context, "merge", fn);
+  llvm::IRBuilder<> entryBuilder(entry);
+  llvm::LoadInst *read =
+      createEntryRead(module, rax, entryBuilder, "multi_read");
+  entryBuilder.CreateCondBr(
+      entryBuilder.CreateICmpEQ(read, entryBuilder.getInt64(0)), left, right);
+  llvm::IRBuilder<> leftBuilder(left);
+  llvm::Value *leftValue =
+      leftBuilder.CreateAdd(read, leftBuilder.getInt64(1), "left_value");
+  leftBuilder.CreateBr(merge);
+  llvm::IRBuilder<> rightBuilder(right);
+  llvm::Value *rightValue =
+      rightBuilder.CreateAdd(read, rightBuilder.getInt64(2), "right_value");
+  rightBuilder.CreateBr(merge);
+  llvm::IRBuilder<> mergeBuilder(merge);
+  llvm::PHINode *phi = mergeBuilder.CreatePHI(i64, 2, "merge_phi");
+  phi->addIncoming(leftValue, left);
+  phi->addIncoming(rightValue, right);
+  mergeBuilder.CreateCall(fmt, {mergeBuilder.getInt64(0), phi});
+  mergeBuilder.CreateRet(mergeBuilder.getInt64(0));
+
+  notdec::bin2llvm::RegisterReadProvenanceAnalysis analysis(module);
+  std::string text;
+  llvm::raw_string_ostream stream(text);
+  analysis.print(stream);
+  const std::string expected =
+      "    variadic_callsite caller=multi_fn block=merge callee=__fprintf_chk "
+      "occurrence=0 reads=1 func_occurrence=0 causal=arg_flow\n";
+  if (text.find(expected) == std::string::npos ||
+      countOccurrences(text, "variadic_callsite ") != 1) {
+    std::cerr << "multi-path hint mismatch:\n" << text << "\n";
+    return false;
+  }
+  return true;
+}
+
+// HasArgFlow OR 聚合：两条读命中同一调用，一条 ArgFlow、一条
+// StoreBeforeCall；reads 累加为 2，causal 由 HasArgFlow OR 得到 arg_flow。
+bool testHasArgFlowOrAggregation() {
+  llvm::LLVMContext context;
+  llvm::Module module("register-read-provenance-hasargflow-test", context);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  llvm::Function *fmt = llvm::Function::Create(
+      llvm::FunctionType::get(i64, {}, true),
+      llvm::GlobalValue::ExternalLinkage, "__fprintf_chk", module);
+  llvm::Function *fn = llvm::Function::Create(
+      llvm::FunctionType::get(i64, {}, false),
+      llvm::GlobalValue::ExternalLinkage, "or_fn", module);
+  llvm::IRBuilder<> builder(
+      llvm::BasicBlock::Create(context, "entry", fn));
+  llvm::LoadInst *argRead =
+      createEntryRead(module, rax, builder, "or_arg_read");
+  llvm::LoadInst *storeRead =
+      createEntryRead(module, rax, builder, "or_store_read");
+  llvm::AllocaInst *slot = builder.CreateAlloca(i64, nullptr, "or_slot");
+  builder.CreateStore(storeRead, slot);
+  builder.CreateCall(fmt, {builder.getInt64(0), argRead});
+  builder.CreateRet(builder.getInt64(0));
+
+  notdec::bin2llvm::RegisterReadProvenanceAnalysis analysis(module);
+  std::string text;
+  llvm::raw_string_ostream stream(text);
+  analysis.print(stream);
+  const std::string expected =
+      "    variadic_callsite caller=or_fn block=entry callee=__fprintf_chk "
+      "occurrence=0 reads=2 func_occurrence=0 causal=arg_flow\n";
+  if (text.find(expected) == std::string::npos ||
+      countOccurrences(text, "variadic_callsite ") != 1) {
+    std::cerr << "HasArgFlow OR aggregation hint mismatch:\n" << text << "\n";
+    return false;
+  }
+  return true;
+}
+
+// K > 8192 时默认走 generation-stamped 回退路径；用测试专用阈值覆盖强制
+// 同一模块走位图路径，二者输出必须逐字节一致。
+bool testLargeCandidateSetFallbackMatchesBitmap() {
+  constexpr unsigned CallCount = 8193;
+  llvm::LLVMContext context;
+  llvm::Module module("register-read-provenance-large-candidates-test",
+                      context);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  llvm::Function *fmt = llvm::Function::Create(
+      llvm::FunctionType::get(i64, {}, true),
+      llvm::GlobalValue::ExternalLinkage, "__fprintf_chk", module);
+  llvm::Function *fn = llvm::Function::Create(
+      llvm::FunctionType::get(i64, {}, false),
+      llvm::GlobalValue::ExternalLinkage, "many_fn", module);
+  llvm::IRBuilder<> builder(
+      llvm::BasicBlock::Create(context, "entry", fn));
+  llvm::LoadInst *read =
+      createEntryRead(module, rax, builder, "many_read");
+  for (unsigned i = 0; i < CallCount; ++i) {
+    builder.CreateCall(fmt, {builder.getInt64(0), read});
+  }
+  builder.CreateRet(builder.getInt64(0));
+
+  notdec::bin2llvm::RegisterReadProvenanceAnalysis analysis(module);
+  unsetenv("NOTDEC_REGISTER_READ_PROVENANCE_BITMAP_LIMIT");
+  std::string fallbackText;
+  llvm::raw_string_ostream fallbackStream(fallbackText);
+  analysis.print(fallbackStream);
+  setenv("NOTDEC_REGISTER_READ_PROVENANCE_BITMAP_LIMIT", "1000000", 1);
+  std::string bitmapText;
+  llvm::raw_string_ostream bitmapStream(bitmapText);
+  analysis.print(bitmapStream);
+  unsetenv("NOTDEC_REGISTER_READ_PROVENANCE_BITMAP_LIMIT");
+
+  const std::string expectedLast =
+      "    variadic_callsite caller=many_fn block=entry callee=__fprintf_chk "
+      "occurrence=8192 reads=1 func_occurrence=8192 causal=arg_flow\n";
+  if (fallbackText != bitmapText ||
+      fallbackText.find(expectedLast) == std::string::npos ||
+      countOccurrences(fallbackText, "variadic_callsite ") != CallCount) {
+    std::cerr << "large candidate fallback/bitmap mismatch: fallback_len="
+              << fallbackText.size() << " bitmap_len=" << bitmapText.size()
+              << " lines="
+              << countOccurrences(fallbackText, "variadic_callsite ") << "\n";
+    return false;
+  }
+  return true;
+}
+
 // 两条读：一条经返回链到达导出函数返回（observed），一条只到没人用的调用
 // 结果（unobserved/dead）。
 int main() {
@@ -224,7 +427,10 @@ int main() {
     std::cerr << "trace did not report a dead root:\n" << text << "\n";
     return 1;
   }
-  if (!testCausalStoreBeforeCallHint() || !testControlOnlyReadNoHint()) {
+  if (!testCausalStoreBeforeCallHint() || !testControlOnlyReadNoHint() ||
+      !testLoopSccArgFlowBeatsStoreBeforeCall() ||
+      !testMultiPathSameReadCountedOnce() || !testHasArgFlowOrAggregation() ||
+      !testLargeCandidateSetFallbackMatchesBitmap()) {
     return 1;
   }
   std::cout << "native-register-read-provenance-test: OK\n";
