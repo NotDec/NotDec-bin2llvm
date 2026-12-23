@@ -99,3 +99,14 @@
   - `O0/cksum :: secure_zero_memory`：`NEQ → EQ`（0.112s），整例 `EQ 87→88, NEQ 1→0`；
   - `O0/b2sum :: secure_zero_memory`：`NEQ → EQ`（0.079s），整例 `EQ 41→42, NEQ 1→0`；
   - 独立复跑 `alive-tv` 两处均 `1 correct transformations, 0 incorrect, 0 errors`。
+
+### C8 路线 A 落地记录（`2bdf1c8`，2026-12-23）
+- **改动**：
+  - `scripts/sem_equiv/canonicalize.py`：新增 `_parse_gt_escaped_allocas`（保留 `_parse_gt_escaped_alloca` 兼容单对象接口），记录各逃逸 `alloca` 的 `(callee_name, arg_index)` 调用特征；将 `_plan_escaping_slice` 与 `_validate_escaping_slice_ptrtoints` 扩展至多不重叠逃逸子对象，要求 GT 逃逸对象与 lifted 逃逸偏移建立严格 1-to-1 无歧义映射（相同 `(size, align)` 几何或精确 `(callee_name, arg_index)` 双射），并严格校验区间两两不重叠、无跨切片边界的 `load`/`store`/`memcpy`/`call`、`root_align` 与重基址对齐护栏；
+  - `tests/sem_equiv_canonicalize_test.py`：补充多逃逸子对象正例（异大小按 callee 匹配、同大小多对象 + 帧外 spill 槽）与负例护栏（区间重叠、跨边界访问、匹配歧义、对齐违规）。
+- **验证**：
+  - `python3 -m unittest tests/sem_equiv_canonicalize_test.py`：**164/164 OK**（6.19s）；
+  - `O0/touch :: date_relative`：**`NEQ → EQ`**（整例 `EQ=63, NEQ=0, VERIFY_FAIL=0`）；
+  - `Os/touch :: date_relative`：**`NEQ → EQ`**（整例 `EQ=29, NEQ=0, VERIFY_FAIL=0`）；
+  - `O0/stty :: screen_columns`：**`NEQ → TIMEOUT`**（`target_more_undefined` NEQ 清零，整例 `EQ=37, NEQ=0, VERIFY_FAIL=0`）；
+  - `Os/stty :: screen_columns`：保持 `TIMEOUT`（整例 `EQ=18, NEQ=0, VERIFY_FAIL=0`，零回归）。
