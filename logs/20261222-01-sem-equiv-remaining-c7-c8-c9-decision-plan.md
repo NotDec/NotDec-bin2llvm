@@ -89,3 +89,13 @@
 - **C7（`O0/cksum` + `O0/b2sum :: secure_zero_memory`，2 NEQ）**：拍板 **路线 A**，立即立项在独立 worktree 中推进（`canonicalize.py` 双侧对称折叠严格只读 `constant ptr @fn` 内部全局 load 为直接调用，配零写护栏）。
 - **C8（`O0/stty::screen_columns` + `O0/Os touch::date_relative`，3 NEQ）**：拍板 **暂缓**，待进一步思考栈帧整体处理方案后再定路线。
 - **C9（`Os/O2/O3 factor::factor_using_pollard_rho`，3 NEQ）**：拍板 **路线 A（暂缓）**，后续拆分为两步单独立项（先排查 C++ Phase 2/3 `prime_p` 多出第 2 返回槽根因，再评估递归 wrapper 自调用重定向策略）。
+
+### C7 路线 A 落地记录（`e1c43db`，2026-12-23）
+- **改动**：
+  - `scripts/sem_equiv/canonicalize.py`：新增 `fold_constant_fnptr_global_loads(ir_text)`，在 v2c 之前对 GT 与 lifted 双侧对称折叠严格只读 `constant ptr @fn` 全局的普通 `load ptr`（拒绝 `global`、`weak`/`linkonce*`/`common`/`extern_weak`/`available_externally`/`appending`/`externally_initialized`/`external`、`dso_preemptable`、`thread_local`、非零 `addrspace`、非函数初值、模块内任何写引用、原子/GEP/非 `ptr` load），按精确 SSA token 边界替换并带独立 `verify_text` 回退护栏；同步修复 `convert_side` 声明清理条件，避免误删仍被全局初始化引用的 `declare ptr @memset(...)`。
+  - `tests/sem_equiv_canonicalize_test.py`：新增正例（双侧折叠 + v2c 对齐）、全套负例护栏（含 `dso_preemptable`）与 SSA token 边界单测，并补 `load_tests` 支持 `unittest` 发现。
+- **验证**：
+  - `python3 -m unittest tests/sem_equiv_canonicalize_test.py`：**158/158 OK**（5.16s）；
+  - `O0/cksum :: secure_zero_memory`：`NEQ → EQ`（0.112s），整例 `EQ 87→88, NEQ 1→0`；
+  - `O0/b2sum :: secure_zero_memory`：`NEQ → EQ`（0.079s），整例 `EQ 41→42, NEQ 1→0`；
+  - 独立复跑 `alive-tv` 两处均 `1 correct transformations, 0 incorrect, 0 errors`。
