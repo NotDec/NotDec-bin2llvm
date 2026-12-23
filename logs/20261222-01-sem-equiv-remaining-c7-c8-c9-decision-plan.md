@@ -80,3 +80,12 @@
 
 ### 3. 建议
 推荐 **路线 A（暂缓，待本轮 P0/P1 批量合流并刷新全量基线后再单独立项）**。
+
+---
+
+## 四、决策结论（2026-12-23）
+
+已与用户确认并清理 `worktrees/messages.md` 对应条目：
+- **C7（`O0/cksum` + `O0/b2sum :: secure_zero_memory`，2 NEQ）**：拍板 **路线 A**，立即立项在独立 worktree 中推进（`canonicalize.py` 双侧对称折叠严格只读 `constant ptr @fn` 内部全局 load 为直接调用，配零写护栏）。
+- **C8（`O0/stty::screen_columns` + `O0/Os touch::date_relative`，3 NEQ）**：拍板 **暂缓**，待进一步思考栈帧整体处理方案后再定路线。
+- **C9（`Os/O2/O3 factor::factor_using_pollard_rho`，3 NEQ）**：拍板 **路线 A（暂缓）**，后续拆分为两步单独立项（先排查 C++ Phase 2/3 `prime_p` 多出第 2 返回槽根因，再评估递归 wrapper 自调用重定向策略）。
