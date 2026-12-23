@@ -721,8 +721,10 @@ void Analyzer::transferInstruction(llvm::Instruction &inst, State &state) {
                   narrowEntryCopyOrigin(partial->Value)) {
             if (copyOrigin->Offset == 0 &&
                 copyOrigin->Base != partial->Global &&
+                writeMask.getBitWidth() != 0 &&
                 copyOrigin->Mask.getBitWidth() != 0 &&
-                (copyOrigin->Mask & writeMask) == writeMask) {
+                (copyOrigin->Mask.zextOrTrunc(writeMask.getBitWidth()) &
+                 writeMask) == writeMask) {
               state.EntryCopies.insert(partial->Global);
             }
           }

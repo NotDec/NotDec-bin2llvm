@@ -2872,6 +2872,166 @@ bool testO0CallerSavedEntryForwardedToOutgoingStackIsLocalDefinition() {
                 "O0 outgoing stack widened R9 entry read past low 32 bits");
 }
 
+// 宽窄部分写拷贝（源宽 512 > 目的宽 64）：movd %xmm2,%r15d 在 lift 中是
+// partial_read.i512.i128(@ZMM2, 0) -> trunc i128 to i32 ->
+// partial_write.i64.i32(@R15, %1, 0) + partial_write.i64.i32(@R15, 0, 32)。
+// copyOrigin->Mask 是 512 位、writeMask 是 64 位，位宽未归一化时 & 会
+// 触发 APInt 位宽断言/SIGSEGV。
+bool testWideToNarrowPartialWriteCopyDoesNotCrash() {
+  llvm::LLVMContext context;
+  llvm::Module module("summary-wide-to-narrow-partial-copy", context);
+  attachTestAbi(module);
+  auto *zmmType = llvm::IntegerType::get(context, 512);
+  auto *i32 = llvm::Type::getInt32Ty(context);
+  auto *i64 = llvm::Type::getInt64Ty(context);
+  auto *i128 = llvm::IntegerType::get(context, 128);
+  llvm::GlobalVariable *zmm2 =
+      createRegisterGlobal(module, "ZMM2", zmmType, 4736, 64);
+  llvm::GlobalVariable *r15 = createRegisterGlobal(module, "R15");
+
+  auto *type = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+  llvm::Function *function = llvm::Function::Create(
+      type, llvm::GlobalValue::ExternalLinkage,
+      "wide_to_narrow_partial_copy", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Function *partialRead =
+      notdec::bin2llvm::getOrInsertNativeRegisterPartialRead(
+          module, zmm2->getType(), i128, 512, 128);
+  llvm::Function *partialWrite =
+      notdec::bin2llvm::getOrInsertNativeRegisterPartialWrite(
+          module, r15->getType(), i32, 64, 32);
+  llvm::Value *lane = builder.CreateCall(
+      partialRead, {zmm2, llvm::ConstantInt::get(i64, 0)}, "zmm2.lane");
+  llvm::Value *low32 = builder.CreateTrunc(lane, i32, "zmm2.lane.low32");
+  builder.CreateCall(
+      partialWrite, {r15, low32, llvm::ConstantInt::get(i64, 0)});
+  builder.CreateCall(
+      partialWrite,
+      {r15, llvm::ConstantInt::get(i32, 0),
+       llvm::ConstantInt::get(i64, 32)});
+  builder.CreateRetVoid();
+
+  auto summary = notdec::bin2llvm::runNativeRegisterSummary(module);
+  const auto *fn = functionSummary(summary, "wide_to_narrow_partial_copy");
+  const auto *zmm2Summary =
+      fn == nullptr ? nullptr : registerSummary(*fn, "ZMM2");
+  const auto *r15Summary =
+      fn == nullptr ? nullptr : registerSummary(*fn, "R15");
+  auto lower = [](std::string text) {
+    std::transform(text.begin(), text.end(), text.begin(),
+                   [](unsigned char ch) {
+                     return static_cast<char>(std::tolower(ch));
+                   });
+    return text;
+  };
+  std::string zmm2Read =
+      zmm2Summary == nullptr ? "" : zmm2Summary->MayUseEntryMaskHex;
+  std::string r15Entry =
+      r15Summary == nullptr ? "" : r15Summary->MayBeEntryMaskHex;
+  std::string r15Defined =
+      r15Summary == nullptr ? "" : r15Summary->MayBeDefinedMaskHex;
+  return expect(zmm2Summary != nullptr, "missing wide-to-narrow ZMM2 summary") &&
+         expect(zmm2Summary->MayUseEntry,
+                "wide-to-narrow copy lost ZMM2 entry read") &&
+         expect(lower(zmm2Read) == std::string(32, 'f'),
+                "wide-to-narrow copy did not restrict ZMM2 entry read to low 128 bits") &&
+         expect(zmm2Summary->MayBeEntry,
+                "wide-to-narrow copy killed untouched ZMM2 bits") &&
+         expect(!zmm2Summary->MayBeDefined,
+                "wide-to-narrow copy marked ZMM2 as modified") &&
+         expect(r15Summary != nullptr, "missing wide-to-narrow R15 summary") &&
+         expect(!r15Summary->MayUseEntry,
+                "wide-to-narrow copy counted R15 as entry read") &&
+         expect(!r15Summary->MayBeEntry,
+                "wide-to-narrow copy left R15 entry bits after two 32-bit writes") &&
+         expect(r15Summary->MayBeDefined,
+                "wide-to-narrow copy did not modify R15") &&
+         expect(lower(r15Entry) == "",
+                "wide-to-narrow copy kept R15 entry mask") &&
+         expect(lower(r15Defined) == "ffffffffffffffff",
+                "wide-to-narrow copy did not define both R15 halves");
+}
+
+// 反向宽窄部分写拷贝（源宽 64 < 目的宽 512）：movd %eax,%xmm0 是
+// partial_read.i64.i32(@RAX, 0) -> zext i32 to i128 ->
+// partial_write.i512.i128(@ZMM0, %1, 0)。64 位源掩码归一化到 512 位后
+// 只覆盖低 32 位，不得把低 128 位整段写当成源寄存器整段入口拷贝。
+bool testNarrowToWidePartialWriteCopyDoesNotCrash() {
+  llvm::LLVMContext context;
+  llvm::Module module("summary-narrow-to-wide-partial-copy", context);
+  attachTestAbi(module);
+  auto *zmmType = llvm::IntegerType::get(context, 512);
+  auto *i32 = llvm::Type::getInt32Ty(context);
+  auto *i64 = llvm::Type::getInt64Ty(context);
+  auto *i128 = llvm::IntegerType::get(context, 128);
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  llvm::GlobalVariable *zmm0 =
+      createRegisterGlobal(module, "ZMM0", zmmType, 4608, 64);
+
+  auto *type = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+  llvm::Function *function = llvm::Function::Create(
+      type, llvm::GlobalValue::ExternalLinkage,
+      "narrow_to_wide_partial_copy", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Function *partialRead =
+      notdec::bin2llvm::getOrInsertNativeRegisterPartialRead(
+          module, rax->getType(), i32, 64, 32);
+  llvm::Function *partialWrite =
+      notdec::bin2llvm::getOrInsertNativeRegisterPartialWrite(
+          module, zmm0->getType(), i128, 512, 128);
+  llvm::Value *eax = builder.CreateCall(
+      partialRead, {rax, llvm::ConstantInt::get(i64, 0)}, "eax");
+  llvm::Value *zext = builder.CreateZExt(eax, i128, "eax.wide");
+  builder.CreateCall(
+      partialWrite, {zmm0, zext, llvm::ConstantInt::get(i64, 0)});
+  builder.CreateRetVoid();
+
+  auto summary = notdec::bin2llvm::runNativeRegisterSummary(module);
+  const auto *fn = functionSummary(summary, "narrow_to_wide_partial_copy");
+  const auto *raxSummary =
+      fn == nullptr ? nullptr : registerSummary(*fn, "RAX");
+  const auto *zmm0Summary =
+      fn == nullptr ? nullptr : registerSummary(*fn, "ZMM0");
+  auto lower = [](std::string text) {
+    std::transform(text.begin(), text.end(), text.begin(),
+                   [](unsigned char ch) {
+                     return static_cast<char>(std::tolower(ch));
+                   });
+    return text;
+  };
+  std::string raxRead =
+      raxSummary == nullptr ? "" : raxSummary->MayUseEntryMaskHex;
+  std::string zmm0Entry =
+      zmm0Summary == nullptr ? "" : zmm0Summary->MayBeEntryMaskHex;
+  std::string zmm0Defined =
+      zmm0Summary == nullptr ? "" : zmm0Summary->MayBeDefinedMaskHex;
+  return expect(raxSummary != nullptr, "missing narrow-to-wide RAX summary") &&
+         expect(raxSummary->MayUseEntry,
+                "narrow-to-wide copy lost RAX entry read") &&
+         expect(lower(raxRead) == "ffffffff",
+                "narrow-to-wide copy widened RAX entry read past low 32 bits") &&
+         expect(raxSummary->MayBeEntry,
+                "narrow-to-wide copy killed untouched RAX bits") &&
+         expect(!raxSummary->MayBeDefined,
+                "narrow-to-wide copy marked RAX as modified") &&
+         expect(zmm0Summary != nullptr, "missing narrow-to-wide ZMM0 summary") &&
+         expect(!zmm0Summary->MayUseEntry,
+                "narrow-to-wide copy counted ZMM0 as entry read") &&
+         expect(zmm0Summary->MayBeEntry,
+                "narrow-to-wide copy killed untouched ZMM0 high bits") &&
+         expect(zmm0Summary->MayBeDefined,
+                "narrow-to-wide copy did not modify ZMM0") &&
+         expect(lower(zmm0Entry) ==
+                    std::string(96, 'f') + std::string(32, '0'),
+                "narrow-to-wide copy cleared bits beyond the written 128-bit lane") &&
+         expect(lower(zmm0Defined) == std::string(32, 'f'),
+                "narrow-to-wide copy did not restrict ZMM0 write to low 128 bits");
+}
+
 int main() {
   bool ok = true;
   ok &= testKilledReadDoesNotBecomeInput();
@@ -2921,5 +3081,7 @@ int main() {
   ok &= testO0NarrowEntryReloadIntoSameRegisterIsLocalDefinition();
   ok &= testO0FullWidthEntryReloadIntoSameRegisterIsLocalDefinition();
   ok &= testO0CallerSavedEntryForwardedToOutgoingStackIsLocalDefinition();
+  ok &= testWideToNarrowPartialWriteCopyDoesNotCrash();
+  ok &= testNarrowToWidePartialWriteCopyDoesNotCrash();
   return ok ? EXIT_SUCCESS : EXIT_FAILURE;
 }
