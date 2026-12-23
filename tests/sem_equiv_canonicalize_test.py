@@ -6936,6 +6936,269 @@ define i64 @f() {
     assert out_ret == target_ret, out_ret
 
 
+def test_split_stack_slots_multi_escaping_slice_distinct_geoms_positive() -> None:
+    # O0/stty screen_columns shape: GT escapes two local allocas of
+    # different sizes/aligns to two different callees (arg indices 1
+    # and 3); the lifted single frame has two non-overlapping escape
+    # offsets that map uniquely through (callee, arg_index).
+    gt = """
+%struct.winsize = type { i16, i16, i16, i16 }
+declare i32 @get_win_size(i32, ptr)
+declare i32 @xstrtol(ptr, ptr, i32, ptr, ptr)
+define i32 @f(ptr %env) {
+  %win = alloca %struct.winsize, align 2
+  %val = alloca [16 x i8], align 8
+  %r = call i32 @get_win_size(i32 1, ptr %win)
+  %w = getelementptr inbounds nuw %struct.winsize, ptr %win, i32 0, i32 1
+  %cols = load i16, ptr %w, align 2
+  %ok = call i32 @xstrtol(ptr %env, ptr null, i32 0, ptr %val, ptr null)
+  %v = load i64, ptr %val, align 8
+  %v32 = trunc i64 %v to i32
+  %c32 = zext i16 %cols to i32
+  %t = add i32 %r, %ok
+  %t2 = add i32 %t, %v32
+  %t3 = add i32 %t2, %c32
+  ret i32 %t3
+}
+"""
+    target = """
+declare i32 @get_win_size(i32, ptr)
+declare i32 @xstrtol(ptr, ptr, i32, ptr, ptr)
+define i32 @f(ptr %env) {
+  %notdec_stack.native = alloca [48 x i8], align 16
+  %p20 = getelementptr inbounds nuw i8, ptr %notdec_stack.native, i64 20
+  %p22 = getelementptr inbounds nuw i8, ptr %notdec_stack.native, i64 22
+  store i64 0, ptr %notdec_stack.native, align 1
+  store i16 0, ptr %p22, align 1
+  %r = call i32 @get_win_size(i32 1, ptr nonnull %p20)
+  %cols = load i16, ptr %p22, align 1
+  %ok = call i32 @xstrtol(ptr %env, ptr null, i32 0, ptr nonnull %notdec_stack.native, ptr null)
+  %v = load i64, ptr %notdec_stack.native, align 1
+  %v32 = trunc i64 %v to i32
+  %c32 = zext i16 %cols to i32
+  %t = add i32 %r, %ok
+  %t2 = add i32 %t, %v32
+  %t3 = add i32 %t2, %c32
+  ret i32 %t3
+}
+"""
+    out, st = canonicalize.split_nonescaping_stack_slots(target, "f", gt)
+    assert st.get("escaping_slices") == 2, st
+    assert st.get("slots_split") == 2, st
+    assert re.search(r"alloca \[16 x i8\], align 8\b", out), out
+    assert re.search(r"alloca \[8 x i8\], align 2\b", out), out
+    assert "[48 x i8]" not in out, out
+    assert re.search(
+        r"call i32 @get_win_size\(i32 1, ptr nonnull %\S+\)", out), out
+    assert re.search(
+        r"call i32 @xstrtol\(ptr %env, ptr null, i32 0, "
+        r"ptr nonnull %\S+, ptr null\)", out), out
+    assert re.search(
+        r"%p22 = getelementptr inbounds nuw i8, ptr "
+        r"%notdec_stack\.native\.slice20, i64 2", out), out
+
+
+def test_split_stack_slots_multi_escaping_slice_uniform_geometry_positive() -> None:
+    # O0/Os touch date_relative shape: GT escapes two same-size/align
+    # timespec allocas through one callee at different arg positions;
+    # the lifted frame also has an outside frame spill slot.
+    gt = """
+%struct.timespec = type { i64, i64 }
+declare i1 @parse_datetime(ptr, ptr, ptr)
+define i64 @f(ptr %s, i64 %a, i64 %b) {
+  %out = alloca %struct.timespec, align 8
+  %in = alloca %struct.timespec, align 8
+  %g0 = getelementptr inbounds nuw %struct.timespec, ptr %in, i32 0, i32 0
+  store i64 %a, ptr %g0, align 8
+  %g1 = getelementptr inbounds nuw %struct.timespec, ptr %in, i32 0, i32 1
+  store i64 %b, ptr %g1, align 8
+  %ok = call i1 @parse_datetime(ptr %out, ptr %s, ptr %in)
+  %v = load i64, ptr %out, align 8
+  %ok64 = zext i1 %ok to i64
+  %sum = add i64 %v, %ok64
+  ret i64 %sum
+}
+"""
+    target = """
+declare i1 @parse_datetime(ptr, ptr, ptr)
+define i64 @f(ptr %s, i64 %a, i64 %b) {
+  %notdec_stack.native = alloca [56 x i8], align 16
+  %p0 = getelementptr inbounds nuw i8, ptr %notdec_stack.native, i64 0
+  %p16 = getelementptr inbounds nuw i8, ptr %notdec_stack.native, i64 16
+  %p24 = getelementptr inbounds nuw i8, ptr %notdec_stack.native, i64 24
+  %p32 = getelementptr inbounds nuw i8, ptr %notdec_stack.native, i64 32
+  store i64 %a, ptr %p0, align 1
+  store i64 %a, ptr %p16, align 1
+  store i64 %b, ptr %p24, align 1
+  %ok = call i1 @parse_datetime(ptr nonnull %p32, ptr %s, ptr nonnull %p16)
+  %v = load i64, ptr %p32, align 1
+  %sp = load i64, ptr %p0, align 1
+  %ok64 = zext i1 %ok to i64
+  %sum = add i64 %v, %sp
+  %sum2 = add i64 %sum, %ok64
+  ret i64 %sum2
+}
+"""
+    out, st = canonicalize.split_nonescaping_stack_slots(target, "f", gt)
+    assert st.get("escaping_slices") == 2, st
+    assert st.get("slots_split") == 3, st
+    assert len(re.findall(r"alloca \[16 x i8\], align 8\b", out)) == 2, out
+    assert "[56 x i8]" not in out, out
+    assert re.search(
+        r"call i1 @parse_datetime\(ptr nonnull %\S+, ptr %s, "
+        r"ptr nonnull %\S+\)", out), out
+
+
+def test_split_stack_slots_multi_escaping_slice_overlap_negative() -> None:
+    gt = """
+declare void @ext(ptr)
+declare void @g(ptr)
+define void @f() {
+  %a = alloca [8 x i8], align 8
+  %b = alloca [16 x i8], align 8
+  call void @ext(ptr %a)
+  call void @g(ptr %b)
+  ret void
+}
+"""
+    target = """
+declare void @ext(ptr)
+declare void @g(ptr)
+define void @f() {
+  %notdec_stack.native = alloca [48 x i8], align 16
+  %p8 = getelementptr inbounds nuw i8, ptr %notdec_stack.native, i64 8
+  %p12 = getelementptr inbounds nuw i8, ptr %notdec_stack.native, i64 12
+  store i64 0, ptr %p8, align 1
+  store i64 0, ptr %p12, align 1
+  call void @ext(ptr nonnull %p8)
+  call void @g(ptr nonnull %p12)
+  ret void
+}
+"""
+    out, st = canonicalize.split_nonescaping_stack_slots(target, "f", gt)
+    assert not st.get("escaping_slices"), st
+    assert not st.get("slots_split"), st
+    assert out == target
+
+
+def test_split_stack_slots_multi_escaping_slice_crossing_negative() -> None:
+    gt = """
+declare void @ext(ptr, ptr)
+define void @f() {
+  %a = alloca [8 x i8], align 8
+  %b = alloca [8 x i8], align 8
+  call void @ext(ptr %a, ptr %b)
+  ret void
+}
+"""
+    base = """
+declare void @ext(ptr, ptr)
+declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
+@src = external global [8 x i8]
+define void @f() {
+  %notdec_stack.native = alloca [40 x i8], align 16
+  %p8 = getelementptr inbounds nuw i8, ptr %notdec_stack.native, i64 8
+  %p16 = getelementptr inbounds nuw i8, ptr %notdec_stack.native, i64 16
+  %p12 = getelementptr inbounds nuw i8, ptr %notdec_stack.native, i64 12
+  store i64 0, ptr %p8, align 1
+@EXTRA@
+  call void @ext(ptr nonnull %p8, ptr nonnull %p16)
+  ret void
+}
+"""
+    crossing_cases = [
+        "  %v = load i64, ptr %p12, align 1",
+        "  store i64 0, ptr %p12, align 1",
+        "  call void @llvm.memcpy.p0.p0.i64(ptr nonnull %p12, "
+        "ptr @src, i64 8, i1 false)",
+    ]
+    for extra in crossing_cases:
+        target = base.replace("@EXTRA@", extra)
+        out, st = canonicalize.split_nonescaping_stack_slots(
+            target, "f", gt)
+        assert not st.get("escaping_slices"), (extra, st)
+        assert not st.get("slots_split"), (extra, st)
+        assert out == target, (extra, out)
+
+
+def test_split_stack_slots_multi_escaping_slice_ambiguous_match_negative() -> None:
+    # Two different-size GT objects both escape via the same
+    # (callee, arg_index); the lifted offsets have identical features
+    # too, so the geometry assignment is ambiguous.
+    gt = """
+declare void @ext(ptr)
+define void @f() {
+  %a = alloca [8 x i8], align 8
+  %b = alloca [16 x i8], align 8
+  call void @ext(ptr %a)
+  call void @ext(ptr %b)
+  ret void
+}
+"""
+    target = """
+declare void @ext(ptr)
+define void @f() {
+  %notdec_stack.native = alloca [40 x i8], align 16
+  %p16 = getelementptr inbounds nuw i8, ptr %notdec_stack.native, i64 16
+  store i64 0, ptr %notdec_stack.native, align 1
+  store i64 0, ptr %p16, align 1
+  call void @ext(ptr nonnull %notdec_stack.native)
+  call void @ext(ptr nonnull %p16)
+  ret void
+}
+"""
+    out, st = canonicalize.split_nonescaping_stack_slots(target, "f", gt)
+    assert not st.get("escaping_slices"), st
+    assert not st.get("slots_split"), st
+    assert out == target
+
+
+def test_split_stack_slots_multi_escaping_slice_alignment_negative() -> None:
+    gt = """
+declare void @ext(ptr, ptr)
+define void @f() {
+  %a = alloca [16 x i8], align 16
+  %b = alloca [16 x i8], align 16
+  call void @ext(ptr %a, ptr %b)
+  ret void
+}
+"""
+    # Store alignment 16 exceeds the original frame's align 8.
+    root_align_bad = """
+declare void @ext(ptr, ptr)
+define void @f() {
+  %notdec_stack.native = alloca [48 x i8], align 8
+  %p16 = getelementptr inbounds nuw i8, ptr %notdec_stack.native, i64 16
+  %p24 = getelementptr inbounds nuw i8, ptr %notdec_stack.native, i64 24
+  store i64 0, ptr %notdec_stack.native, align 16
+  store i64 0, ptr %p24, align 1
+  call void @ext(ptr nonnull %notdec_stack.native, ptr nonnull %p16)
+  ret void
+}
+"""
+    # off=16 satisfies off % 16 == 0, but the rebased offset
+    # (off - S) = 16 - 8 is not 16-byte aligned.
+    rebased_misaligned = """
+declare void @ext(ptr, ptr)
+define void @f() {
+  %notdec_stack.native = alloca [48 x i8], align 16
+  %p8 = getelementptr inbounds nuw i8, ptr %notdec_stack.native, i64 8
+  %p16 = getelementptr inbounds nuw i8, ptr %notdec_stack.native, i64 16
+  %p24 = getelementptr inbounds nuw i8, ptr %notdec_stack.native, i64 24
+  store i64 0, ptr %p8, align 1
+  store i64 0, ptr %p16, align 16
+  call void @ext(ptr nonnull %p8, ptr nonnull %p24)
+  ret void
+}
+"""
+    for target in (root_align_bad, rebased_misaligned):
+        out, st = canonicalize.split_nonescaping_stack_slots(
+            target, "f", gt)
+        assert not st.get("escaping_slices"), st
+        assert not st.get("slots_split"), st
+        assert out == target
+
+
 def _c1_literal_ctx():
     gt = """
 define void @f() {
@@ -8136,6 +8399,12 @@ if __name__ == "__main__":
     test_plan_escaping_slice_rejects_gt_initial_align_above_max_slice_align()
     test_plan_escaping_slice_ptrtoint_dead_local_store_positive()
     test_plan_escaping_slice_ptrtoint_negative_guards()
+    test_split_stack_slots_multi_escaping_slice_distinct_geoms_positive()
+    test_split_stack_slots_multi_escaping_slice_uniform_geometry_positive()
+    test_split_stack_slots_multi_escaping_slice_overlap_negative()
+    test_split_stack_slots_multi_escaping_slice_crossing_negative()
+    test_split_stack_slots_multi_escaping_slice_ambiguous_match_negative()
+    test_split_stack_slots_multi_escaping_slice_alignment_negative()
     test_c1_integer_immediates_not_symbolized()
     test_c1_real_ptr_arg_and_pointer_store_symbolized()
     test_c1_stack_split_constant_ptrtoint_no_false_taint()

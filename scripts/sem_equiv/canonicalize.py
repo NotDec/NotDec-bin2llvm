@@ -9676,16 +9676,19 @@ def _llvm_type_size_align(ty, type_defs, ptr_size=8, int_aligns=None,
     return None
 
 
-def _parse_gt_escaped_alloca(gt_text, gt_name):
-    """Unique escaping GT local alloca size/align oracle, or None.
+def _parse_gt_escaped_allocas(gt_text, gt_name):
+    """Escaping GT local alloca size/align oracle (one or more objects).
 
-    Strictly conservative: returns a spec only when the GT function has
-    exactly one local ``alloca`` object that provably escapes (passed
-    to a non-lifetime call at offset 0, stored as a pointer value at
-    offset 0, or returned at offset 0), and its constant byte size and
-    alignment are unambiguous.  Any alloca/alias token in an
+    Strictly conservative: returns a list of specs when every local
+    ``alloca`` object that provably escapes is passed to a non-lifetime
+    call at offset 0, stored as a pointer value at offset 0, or returned
+    at offset 0, and its constant byte size and alignment are
+    unambiguous.  Each spec records the escaping call features
+    ``(callee_name, arg_index)`` used to correlate the object with a
+    lifted stack-frame offset.  Any alloca/alias token in an
     unrecognized instruction, or any escaping alias with a non-zero
-    offset, rejects the oracle.
+    offset, rejects the oracle.  Returns None when there is no escaping
+    local alloca or any guard fails.
     """
     if not gt_text or not gt_name:
         return None
@@ -9834,12 +9837,15 @@ def _parse_gt_escaped_alloca(gt_text, gt_name):
                 changed = True
 
     escaped_offsets = {}
+    escape_sites = {}
 
-    def _record_escape(entries):
+    def _record_escape(entries, feature=None):
         for (root, off) in entries:
             if root not in allocas or off is None or off != 0:
                 return False
             escaped_offsets.setdefault(root, set()).add(off)
+            if feature is not None:
+                escape_sites.setdefault(root, set()).add(feature)
         return True
 
     const_expr_re = re.compile(
@@ -9878,18 +9884,27 @@ def _parse_gt_escaped_alloca(gt_text, gt_name):
         if site is not None:
             arg_entries = set()
             arg_tokens = set()
-            for arg in site["args"]:
+            per_arg = []
+            for ai, arg in enumerate(site["args"]):
+                ae = set()
+                atoks = set()
                 for mm in re.finditer(_SSA_TOK, arg):
                     tok = mm.group(0)
                     if tok in aliases:
-                        arg_tokens.add(tok)
-                        arg_entries |= aliases[tok]
+                        atoks.add(tok)
+                        ae |= aliases[tok]
+                per_arg.append((ai, atoks, ae))
+                arg_tokens |= atoks
+                arg_entries |= ae
             line_tokens = {mm.group(0) for mm in re.finditer(_SSA_TOK, core)
                            if mm.group(0) in aliases}
             if line_tokens != arg_tokens:
                 return None
-            if not _record_escape(arg_entries):
-                return None
+            for ai, _atoks, ae in per_arg:
+                if not ae:
+                    continue
+                if not _record_escape(ae, (site["name"], ai)):
+                    return None
             continue
         info = _parse_mem_access_line(core)
         if info is not None:
@@ -9928,24 +9943,48 @@ def _parse_gt_escaped_alloca(gt_text, gt_name):
         # inline asm, callbr, atomicrmw/cmpxchg, ptrtoint, ...) using an
         # alloca or derived alias rejects the oracle conservatively.
         return None
-    if len(escaped_offsets) != 1:
+    if not escaped_offsets:
         return None
-    root = next(iter(escaped_offsets))
-    info = allocas.get(root)
-    if not info:
+    specs = []
+    for root, info in sorted(allocas.items(), key=lambda kv: kv[1]["idx"]):
+        if root not in escaped_offsets:
+            continue
+        size = info["size"]
+        align = info["align"] if info["align"] is not None \
+            else info["default_align"]
+        if size is None or size <= 0 or not _is_valid_align(align):
+            return None
+        if escaped_offsets[root] != {0}:
+            return None
+        sites = sorted(
+            escape_sites.get(root, set()),
+            key=lambda f: (str(f[0]),
+                           f[1] if isinstance(f[1], int) else -1))
+        specs.append({"root": root, "type": info["type"], "size": size,
+                      "align": align, "escape_sites": sites})
+    if not specs:
         return None
-    size = info["size"]
-    align = info["align"] if info["align"] is not None else info["default_align"]
-    if size is None or size <= 0 or not _is_valid_align(align):
+    return specs
+
+
+def _parse_gt_escaped_alloca(gt_text, gt_name):
+    """Unique escaping GT local alloca size/align oracle, or None.
+
+    Backwards-compatible single-object wrapper around
+    :func:`_parse_gt_escaped_allocas`: returns the historical
+    ``root/type/size/align`` dict only when exactly one local alloca
+    escapes unambiguously, otherwise None.
+    """
+    specs = _parse_gt_escaped_allocas(gt_text, gt_name)
+    if not specs or len(specs) != 1:
         return None
-    if len(escaped_offsets[root]) != 1:
-        return None
-    return {"root": root, "type": info["type"], "size": size,
-            "align": align}
+    spec = specs[0]
+    return {"root": spec["root"], "type": spec["type"],
+            "size": spec["size"], "align": spec["align"]}
 
 
 def _validate_escaping_slice_ptrtoints(
-        body, root, token_off, S, E, N, root_align, alias_map, resolve,
+        body, root, token_off, slices, N, root_align, alias_map, resolve,
         root_idx, gep_def_rels):
     """Validate every ptrtoint tainting *root* for route-A slicing.
 
@@ -9992,7 +10031,7 @@ def _validate_escaping_slice_ptrtoints(
         if tok not in token_off:
             return None
         off = token_off[tok]
-        if not (S <= off < E):
+        if not any(sl["S"] <= off < sl["E"] for sl in slices):
             return None
         if res in {v[0] for v in def_rels.values()}:
             return None
@@ -10030,7 +10069,8 @@ def _validate_escaping_slice_ptrtoints(
             doff = token_off[dst]
             if doff < 0 or doff + 8 > N:
                 return None
-            if not (doff + 8 <= S or doff >= E):
+            if not all(doff + 8 <= sl["S"] or doff >= sl["E"]
+                       for sl in slices):
                 return None
             line_toks = {mm.group(0) for mm in re.finditer(_SSA_TOK, core)
                          if mm.group(0) in token_off}
@@ -10070,15 +10110,30 @@ def _validate_escaping_slice_ptrtoints(
 def _plan_escaping_slice(body, root, alloca_info, geps, resolve,
                          dynamic_roots, ptrtoint_roots, escape_intervals,
                          unknown_escapes, gt_spec, existing_ssa,
-                         drop_lifetime, root_align=None, alias_map=None):
+                         drop_lifetime, root_align=None, alias_map=None,
+                         gt_specs=None, escape_features=None):
     """Plan route-A escaping sub-object slicing for one frame root.
 
     Returns a dict with ``replacements``/``deletions``/``insertions``
     relative to *body*, plus diagnostics, or None when any soundness
     guard fails.  The caller applies the plan only after all guards
     succeed; verification failure later reverts the whole rewrite.
+
+    The GT oracle may describe one or several escaping local objects.
+    With multiple objects every lifted unknown-length escape offset must
+    map unambiguously to one GT object by its ``(size, align)``
+    geometry (when all GT objects share the same geometry) or by its
+    escaping call ``(callee_name, arg_index)`` feature set.  Every
+    resulting slice ``[S_i, S_i + G_i)`` must lie inside the frame and
+    be strictly non-overlapping; known-size escape intervals and every
+    ordinary load/store access must fall completely inside one slice or
+    completely outside all slices.
     """
-    if not gt_spec or not alloca_info:
+    if not alloca_info:
+        return None
+    spec_list = list(gt_specs) if gt_specs is not None \
+        else ([gt_spec] if gt_spec else [])
+    if not spec_list:
         return None
     if root in dynamic_roots:
         return None
@@ -10088,27 +10143,119 @@ def _plan_escaping_slice(body, root, alloca_info, geps, resolve,
         root_align = 1
     N = alloca_info["size"]
     root_idx = alloca_info["idx"]
-    G = gt_spec["size"]
-    slice_align = gt_spec.get("align")
-    if not _is_valid_align(slice_align) \
-            or slice_align > _MAX_SLICE_ALIGN:
-        return None
+    validated_specs = []
+    for sp in spec_list:
+        if not sp:
+            return None
+        G = sp.get("size")
+        slice_align = sp.get("align")
+        if not isinstance(G, int) or G <= 0:
+            return None
+        if not _is_valid_align(slice_align) \
+                or slice_align > _MAX_SLICE_ALIGN:
+            return None
+        validated_specs.append(sp)
     unks = list(unknown_escapes.get(root, []) or [])
     if not unks:
         return None
     if any(not isinstance(o, int) for o in unks):
         return None
-    if len(set(unks)) != 1:
-        return None
-    S = unks[0]
-    if S < 0 or G <= 0 or S + G > N:
-        return None
-    E = S + G
-    if S == 0 and N == G:
+    if len(validated_specs) == 1:
+        if len(set(unks)) != 1:
+            return None
+        S = unks[0]
+        G = validated_specs[0]["size"]
+        slots = [{"S": S, "G": G,
+                  "align": validated_specs[0]["align"]}]
+    else:
+        lift_offs = sorted(set(unks))
+        if len(lift_offs) != len(validated_specs):
+            return None
+        geos = {(sp["size"], sp["align"]) for sp in validated_specs}
+        if len(geos) == 1:
+            G, A = next(iter(geos))
+            slots = [{"S": S, "G": G, "align": A}
+                     for S in lift_offs]
+        else:
+            feat_map = (escape_features or {}).get(root, {}) or {}
+
+            def _spec_features(sp):
+                raw = sp.get("escape_sites")
+                if not raw:
+                    return frozenset()
+                out = set()
+                for f in raw:
+                    if isinstance(f, (tuple, list)) and len(f) == 2:
+                        out.add((f[0], f[1]))
+                    elif isinstance(f, str):
+                        out.add((f,))
+                    else:
+                        return None
+                return frozenset(out)
+
+            spec_feats = []
+            for sp in validated_specs:
+                sf = _spec_features(sp)
+                if sf is None:
+                    return None
+                spec_feats.append(sf)
+            off_feats = []
+            for S in lift_offs:
+                raw = feat_map.get(S, set()) or set()
+                try:
+                    off_feats.append(frozenset(raw))
+                except TypeError:
+                    return None
+            assign = {}
+            used = set()
+            for i, Fi in enumerate(spec_feats):
+                cands = [j for j, Fj in enumerate(off_feats)
+                         if Fi == Fj]
+                if len(cands) != 1 or cands[0] in used:
+                    return None
+                assign[i] = cands[0]
+                used.add(cands[0])
+            if len(used) != len(lift_offs):
+                return None
+            slots = []
+            for i, sp in enumerate(validated_specs):
+                S = lift_offs[assign[i]]
+                slots.append({"S": S, "G": sp["size"],
+                              "align": sp["align"]})
+        slots.sort(key=lambda sl: sl["S"])
+    for sl in slots:
+        sl["E"] = sl["S"] + sl["G"]
+        if sl["S"] < 0 or sl["G"] <= 0 or sl["E"] > N:
+            return None
+    prev_end = -1
+    for sl in slots:
+        if sl["S"] < prev_end:
+            return None
+        prev_end = sl["E"]
+    if len(slots) == 1 and slots[0]["S"] == 0 and N == slots[0]["G"]:
         return None
     for (e0, e1) in escape_intervals.get(root, []) or []:
-        if e0 < S or e1 > E or e0 < 0 or e1 < e0:
+        if e0 < 0 or e1 < e0:
             return None
+        if not any(sl["S"] <= e0 and e1 <= sl["E"] for sl in slots):
+            return None
+
+    def _slice_at(off):
+        for i, sl in enumerate(slots):
+            if sl["S"] <= off < sl["E"]:
+                return i
+        return None
+
+    def _interval_slice(off, sz):
+        for i, sl in enumerate(slots):
+            if sl["S"] <= off and off + sz <= sl["E"]:
+                return i
+        return None
+
+    def _overlaps_slice(off, sz):
+        return any(off < sl["E"] and sl["S"] < off + sz
+                   for sl in slots)
+
     token_off = {root: 0}
     root_gep_defs = {}
     for tok, g in geps.items():
@@ -10129,14 +10276,14 @@ def _plan_escaping_slice(body, root, alloca_info, geps, resolve,
     ptrtoint_dst_offsets = set()
     if root in ptrtoint_roots:
         checked = _validate_escaping_slice_ptrtoints(
-            body, root, token_off, S, E, N, root_align, alias_map,
+            body, root, token_off, slots, N, root_align, alias_map,
             resolve, root_idx, gep_def_rels)
         if checked is None:
             return None
         (allowed_ptrtoint_def_rels, allowed_ptrtoint_store_rels,
          ptrtoint_dst_tokens, ptrtoint_dst_offsets) = checked
     # Explicit call-argument ``align N`` attributes on frame pointers
-    # inside the escaping slice may assert stronger alignment than the
+    # inside an escaping slice may assert stronger alignment than the
     # GT object (e.g. an O0 stack frame passed to ``llvm.memcpy`` with
     # ``align 16`` while the GT struct is align 8).  Raise the sliced
     # alloca's alignment only when every such assertion is provably
@@ -10154,25 +10301,31 @@ def _plan_escaping_slice(body, root, alloca_info, geps, resolve,
                 ("llvm.lifetime", "llvm.dbg.")):
             continue
         for atext in site["args"]:
-            inside_offs = []
+            inside = []
             for mm in re.finditer(_SSA_TOK, atext):
                 tok = mm.group(0)
                 if tok in token_off:
                     off = token_off[tok]
-                    if S <= off < E:
-                        inside_offs.append(off)
-            if not inside_offs:
+                    si = _slice_at(off)
+                    if si is not None:
+                        inside.append((off, si))
+            if not inside:
                 continue
+            sis = {si for _off, si in inside}
+            if len(sis) != 1:
+                return None
+            si = next(iter(sis))
+            sl = slots[si]
             for am in re.finditer(r'\balign\s+(\d+)\b', atext):
                 a = int(am.group(1))
                 if not _is_valid_align(a) or a > root_align \
                         or a > _MAX_SLICE_ALIGN:
                     return None
-                for off in inside_offs:
-                    if off % a != 0 or (off - S) % a != 0:
+                for off, _si in inside:
+                    if off % a != 0 or (off - sl["S"]) % a != 0:
                         return None
-                if a > slice_align:
-                    slice_align = a
+                if a > sl["align"]:
+                    sl["align"] = a
     replacements = {}
     deletions = set()
     insertions = {}
@@ -10203,7 +10356,7 @@ def _plan_escaping_slice(body, root, alloca_info, geps, resolve,
                     deletions.add(rel)
                     continue
                 for t in toks_here:
-                    if not (S <= token_off[t] < E):
+                    if _slice_at(token_off[t]) is None:
                         return None
                 used_tokens.update(toks_here)
                 continue
@@ -10223,15 +10376,17 @@ def _plan_escaping_slice(body, root, alloca_info, geps, resolve,
                     if tok in token_off:
                         off = token_off[tok]
                         arg_entries.append((ai, tok, off))
-                        if S <= off < E:
+                        si = _slice_at(off)
+                        if si is not None:
+                            sl = slots[si]
                             for am in re.finditer(
                                     r'\balign\s+(\d+)\b', atext):
                                 a = int(am.group(1))
                                 if not _is_valid_align(a) \
-                                        or a > slice_align \
+                                        or a > sl["align"] \
                                         or a > _MAX_SLICE_ALIGN:
                                     return None
-                                if a > 1 and (off - S) % a != 0:
+                                if a > 1 and (off - sl["S"]) % a != 0:
                                     return None
             if not arg_entries:
                 return None
@@ -10245,21 +10400,25 @@ def _plan_escaping_slice(body, root, alloca_info, geps, resolve,
                     for ai, _t, off in arg_entries:
                         if ai not in ptr_indices:
                             return None
-                        if off < S or off + sz_int > E:
+                        if _interval_slice(off, sz_int) is None:
                             return None
                 else:
                     for _ai, _t, off in arg_entries:
-                        if off != S:
+                        si = _slice_at(off)
+                        if si is None or off != slots[si]["S"]:
                             return None
             else:
                 for _ai, _t, off in arg_entries:
-                    if off != S:
+                    si = _slice_at(off)
+                    if si is None or off != slots[si]["S"]:
                         return None
             used_tokens.update(t for _a, t, _o in arg_entries)
             continue
         if stripped.startswith("ret "):
             for t in toks_here:
-                if token_off[t] != S:
+                off = token_off[t]
+                si = _slice_at(off)
+                if si is None or off != slots[si]["S"]:
                     return None
             used_tokens.update(toks_here)
             continue
@@ -10269,20 +10428,25 @@ def _plan_escaping_slice(body, root, alloca_info, geps, resolve,
                 return None
             if info["ptr_tok"] is None:
                 return None
+            val_toks = []
             if info["kind"] == "store":
                 val_part = info["value_part"]
                 ptr_part = info["ptr_part"]
                 ty, _v = parse_typed_operand(val_part)
                 if ty is None:
                     return None
-                val_toks = [t for t in toks_here if _tok_present(val_part, t)]
+                val_toks = [t for t in toks_here
+                            if _tok_present(val_part, t)]
                 if val_toks:
                     # A stored frame pointer is an escaping pointer use;
-                    # only accept it when it is the same escaped offset.
+                    # only accept it at the start of an escaped slice.
                     for t in val_toks:
-                        if token_off[t] != S:
+                        offv = token_off[t]
+                        vsi = _slice_at(offv)
+                        if vsi is None or offv != slots[vsi]["S"]:
                             return None
-                dest_toks = [t for t in toks_here if _tok_present(ptr_part, t)]
+                dest_toks = [t for t in toks_here
+                             if _tok_present(ptr_part, t)]
                 if len(dest_toks) != 1:
                     return None
                 if set(toks_here) != (set(dest_toks) | set(val_toks)):
@@ -10301,7 +10465,8 @@ def _plan_escaping_slice(body, root, alloca_info, geps, resolve,
                 if sz is None:
                     return None
                 ptr_part = info["ptr_part"]
-                dest_toks = [t for t in toks_here if _tok_present(ptr_part, t)]
+                dest_toks = [t for t in toks_here
+                             if _tok_present(ptr_part, t)]
                 if len(dest_toks) != 1:
                     return None
                 if set(toks_here) != set(dest_toks):
@@ -10313,14 +10478,21 @@ def _plan_escaping_slice(body, root, alloca_info, geps, resolve,
             off = token_off[dest]
             if off < 0 or off + sz > N:
                 return None
-            if off >= S and off + sz <= E:
+            si = _interval_slice(off, sz)
+            if si is not None:
+                sl = slots[si]
+                if val_toks and any(
+                        _slice_at(token_off[t]) != si
+                        for t in val_toks):
+                    return None
                 for a in info["aligns"]:
-                    if not _is_valid_align(a) or a > slice_align \
+                    if not _is_valid_align(a) or a > sl["align"] \
                             or a > root_align:
                         return None
-                    if a > 1 and (off % a != 0 or (off - S) % a != 0):
+                    if a > 1 and (off % a != 0
+                                  or (off - sl["S"]) % a != 0):
                         return None
-            elif off + sz <= S or off >= E:
+            elif not _overlaps_slice(off, sz):
                 outside_accesses[off].append(
                     {"rel": rel, "tok": dest, "ty": ty, "sz": sz,
                      "kind": info["kind"], "aligns": info["aligns"]})
@@ -10338,16 +10510,20 @@ def _plan_escaping_slice(body, root, alloca_info, geps, resolve,
             return None
     # Classify GEP tokens and verify all uses are covered.
     inside_geps = {}
+    inside_gep_slices = {}
     outside_geps = {}
     for tok, off in token_off.items():
         if tok == root:
             continue
-        if S <= off < E:
+        si = _slice_at(off)
+        if si is not None:
             inside_geps[tok] = off
+            inside_gep_slices[tok] = si
         else:
             outside_geps[tok] = off
+    root_slice = _slice_at(0)
     for _rel, (_res, tok) in allowed_ptrtoint_def_rels.items():
-        if tok in inside_geps or (tok == root and S == 0):
+        if tok in inside_geps or (tok == root and root_slice is not None):
             continue
         return None
     for dst in ptrtoint_dst_tokens:
@@ -10366,12 +10542,18 @@ def _plan_escaping_slice(body, root, alloca_info, geps, resolve,
     # accesses at offset 0).  All accesses at one offset must have a
     # single width; the slot is a distinct non-overlapping object.
     local_ssa = set(existing_ssa)
-    slice_tok = f"{root}.slice"
-    n = 0
-    while slice_tok in local_ssa:
-        n += 1
-        slice_tok = f"{root}.slice.x{n}"
-    local_ssa.add(slice_tok)
+    for sl in slots:
+        if len(slots) == 1:
+            base = f"{root}.slice"
+        else:
+            base = f"{root}.slice{sl['S']}"
+        tok = base
+        n = 0
+        while tok in local_ssa:
+            n += 1
+            tok = f"{base}.x{n}"
+        local_ssa.add(tok)
+        sl["tok"] = tok
     slot_lines = []
     outside_slot_count = 0
     prev_end = -1
@@ -10408,20 +10590,22 @@ def _plan_escaping_slice(body, root, alloca_info, geps, resolve,
                 + r"(?![A-Za-z0-9_.$-])",
                 lambda m, _s=slot: m.group(1) + _s, ln)
             replacements[rel] = ln
-    # Token substitutions and GEP rebasing inside the escaped slice.
-    if S == 0:
-        token_subst[root] = slice_tok
+    # Token substitutions and GEP rebasing inside each escaped slice.
+    if root_slice is not None:
+        token_subst[root] = slots[root_slice]["tok"]
     for tok, off in inside_geps.items():
-        k = off - S
+        si = inside_gep_slices[tok]
+        sl = slots[si]
+        k = off - sl["S"]
         if k == 0:
-            token_subst[tok] = slice_tok
+            token_subst[tok] = sl["tok"]
             deletions.add(root_gep_defs[tok]["idx"])
         else:
             g = root_gep_defs[tok]
             indent = re.match(r'^(\s*)', body[g["idx"]]).group(1)
             gep_rewrites[g["idx"]] = (
                 f"{indent}{tok} = getelementptr inbounds nuw i8, ptr "
-                f"{slice_tok}, i64 {k}")
+                f"{sl['tok']}, i64 {k}")
     for tok in outside_geps:
         if tok in root_gep_defs:
             deletions.add(root_gep_defs[tok]["idx"])
@@ -10437,19 +10621,24 @@ def _plan_escaping_slice(body, root, alloca_info, geps, resolve,
             if new_ln != ln:
                 replacements[rel] = new_ln
     replacements.update(gep_rewrites)
-    # New slice alloca replaces the old frame alloca; outside slot
-    # allocas are inserted right after it.
-    new_alloca_line = (
-        f"{alloca_info['indent']}{slice_tok} = alloca [{G} x i8], "
-        f"align {slice_align}")
-    replacements[root_idx] = new_alloca_line
-    if slot_lines:
-        insertions[root_idx] = slot_lines
+    # New slice allocas replace the old frame alloca; additional slice
+    # allocas and outside slot allocas are inserted right after it.
+    first_sl = slots[0]
+    replacements[root_idx] = (
+        f"{alloca_info['indent']}{first_sl['tok']} = alloca "
+        f"[{first_sl['G']} x i8], align {first_sl['align']}")
+    extra_slice_lines = [
+        f"{alloca_info['indent']}{sl['tok']} = alloca "
+        f"[{sl['G']} x i8], align {sl['align']}"
+        for sl in slots[1:]]
+    if extra_slice_lines or slot_lines:
+        insertions[root_idx] = extra_slice_lines + slot_lines
     # Ensure no deleted/rebased token leaks into surviving code lines.
     gone_tokens = set(outside_geps)
     gone_tokens.add(root)
-    for tok in inside_geps:
-        if token_off[tok] == S:
+    for tok, off in inside_geps.items():
+        si = inside_gep_slices[tok]
+        if off == slots[si]["S"]:
             gone_tokens.add(tok)
     for rel, line in enumerate(body):
         if rel in deletions:
@@ -10469,9 +10658,13 @@ def _plan_escaping_slice(body, root, alloca_info, geps, resolve,
         "deletions": deletions,
         "insertions": insertions,
         "outside_slots": outside_slot_count,
-        "slice_tok": slice_tok,
-        "esc_off": S,
-        "gt_size": G,
+        "slice_count": len(slots),
+        "slices": [{"tok": sl["tok"], "esc_off": sl["S"],
+                    "gt_size": sl["G"], "align": sl["align"]}
+                   for sl in slots],
+        "slice_tok": first_sl["tok"],
+        "esc_off": first_sl["S"],
+        "gt_size": first_sl["G"],
     }
 
 
@@ -10491,19 +10684,21 @@ def split_nonescaping_stack_slots(text, gt_name, gt_text=None):
       (an unknown pointer at ``esc_off`` may observe any bytes at or
       after ``esc_off``, so splitting such slots would let mem2reg
       delete initializing stores still visible to the callee).
-    When the GT function has exactly one unambiguous escaping local
-    ``alloca`` of constant size ``gt_size`` and every strict guard
-    holds (no dynamic/chained GEP escape; every ptrtoint tainting the
-    frame is a slice-inside ``ptrtoint ... to i64`` whose result is
-    used only by non-volatile/non-atomic ``store i64`` into a disjoint
-    write-only outside-slice local slot; all unknown escapes at one
-    fixed offset ``esc_off``; every remaining access either inside
-    ``[esc_off, esc_off+gt_size)`` or a disjoint non-escaping access
-    safe to split out), the escaping sub-object
-    is sliced into an independent ``alloca [gt_size x i8]`` whose
-    inside GEPs/call pointers are rebased to offset 0.  This aligns
-    the local allocation block size/offset model Alive2 observes at
-    external calls.
+    When the GT function has one or more unambiguous escaping local
+    ``alloca`` objects of constant size/alignment and every strict
+    guard holds (no dynamic/chained GEP escape; every ptrtoint
+    tainting the frame is a slice-inside ``ptrtoint ... to i64`` whose
+    result is used only by non-volatile/non-atomic ``store i64`` into
+    a disjoint write-only outside-all-slices local slot; the lifted
+    unknown-length escape offsets match the GT objects one-to-one and
+    their intervals are pairwise strictly non-overlapping; all
+    known-size escape intervals lie inside one slice; every remaining
+    access either lies completely inside one slice or disjointly
+    outside all slices and is safe to split out), each escaping
+    sub-object is sliced into an independent ``alloca [gt_size x i8]``
+    whose inside GEPs/call pointers are rebased to offset 0.  This
+    aligns the local allocation block size/offset model Alive2
+    observes at external calls.
     Slots in a non-escaping frame are also split when they carry a
     ``ptrtoint``/``inttoptr`` provenance roundtrip (``xrealloc``'s
     result slot), where promotion plus ``instcombine`` folds the
@@ -10548,7 +10743,7 @@ def split_nonescaping_stack_slots(text, gt_name, gt_text=None):
         r'(?P<base>' + _SSA_TOK + r')\s*,\s*(?:i\d+)\s+(?P<idx>\S+)\s*$')
     total_planned = 0
     planned_slices = 0
-    gt_spec = _parse_gt_escaped_alloca(gt_text, gt_name) if gt_text else None
+    gt_specs = _parse_gt_escaped_allocas(gt_text, gt_name) if gt_text else None
     drop_lifetime = gt_text is not None and "@llvm.lifetime" not in gt_text
     alias_ops = {"bitcast", "addrspacecast", "select", "phi", "freeze",
                  "ptrtoint", "inttoptr", "insertvalue", "extractvalue"}
@@ -10888,11 +11083,15 @@ def split_nonescaping_stack_slots(text, gt_name, gt_text=None):
         # Known-size escape intervals and escape existence per frame.
         escape_intervals = {root: [] for root in allocas}
         unknown_escapes = {root: [] for root in allocas}
+        unknown_escape_sites = {
+            root: collections.defaultdict(set) for root in allocas}
         base_escape_roots = set()
 
-        def _add_unknown_escape(root, off):
+        def _add_unknown_escape(root, off, feature=None):
             base_escape_roots.add(root)
             unknown_escapes[root].append(off)
+            if feature is not None:
+                unknown_escape_sites[root][off].add(feature)
 
         def _taint_entries(entries):
             for (r, off) in entries:
@@ -10966,19 +11165,24 @@ def split_nonescaping_stack_slots(text, gt_name, gt_text=None):
                                 if isinstance(off, int):
                                     escape_intervals[r].append(
                                         (off, off + sz_int))
+                                    unknown_escape_sites[r][off].add(
+                                        (callee, ai))
                                 else:
                                     unknown_escapes[r].append(None)
                         else:
                             for (r, off) in ae:
                                 if r not in allocas:
                                     continue
-                                _add_unknown_escape(r, off)
+                                _add_unknown_escape(
+                                    r, off, (callee, ai))
                                 if ai not in ptr_indices:
                                     dynamic_roots.add(r)
                     continue
-                for (r, off) in arg_entries:
-                    if r in allocas:
-                        _add_unknown_escape(r, off)
+                for ai, (_atoks, ae) in enumerate(per_arg):
+                    for (r, off) in ae:
+                        if r in allocas:
+                            _add_unknown_escape(
+                                r, off, (callee, ai))
                 continue
             info = _parse_mem_access_line(core)
             if info is not None:
@@ -11016,21 +11220,24 @@ def split_nonescaping_stack_slots(text, gt_name, gt_text=None):
             _taint_entries(entries_here)
 
         # Route-A escaping sub-object slice planning (strict guards).
-        # The GT oracle describes at most one escaping local object, so
-        # only apply it when at most one target frame root escapes.
+        # The GT oracle describes one or more escaping local objects
+        # (matched to this frame's escaping offsets), so only apply it
+        # when at most one target frame root escapes.
         escaping_roots = {
             root for root in allocas
             if root in base_escape_roots or unknown_escapes.get(root)
             or escape_intervals.get(root)}
         slice_plans = {}
-        if gt_spec and len(escaping_roots) <= 1:
+        if gt_specs and len(escaping_roots) <= 1:
             for root in escaping_roots:
                 ainfo = allocas[root]
                 plan = _plan_escaping_slice(
                     body, root, ainfo, geps, _resolve, dynamic_roots,
                     ptrtoint_roots, escape_intervals, unknown_escapes,
-                    gt_spec, existing, drop_lifetime,
-                    root_align=ainfo["align"], alias_map=alias_map)
+                    None, existing, drop_lifetime,
+                    root_align=ainfo["align"], alias_map=alias_map,
+                    gt_specs=gt_specs,
+                    escape_features=unknown_escape_sites)
                 if plan:
                     slice_plans[root] = plan
         # Per-GEP access classification.
@@ -11179,8 +11386,9 @@ def split_nonescaping_stack_slots(text, gt_name, gt_text=None):
             deletions.update(plan["deletions"])
             for rel, ins in plan["insertions"].items():
                 insertions.setdefault(rel, []).extend(ins)
-            planned_slices += 1
-            total_planned += 1 + plan.get("outside_slots", 0)
+            n_slices = plan.get("slice_count", 1)
+            planned_slices += n_slices
+            total_planned += n_slices + plan.get("outside_slots", 0)
         # Per-root shrink/lifetime alignment (see docstring).
         split_roots = {g["root"] for g in keep}
         kept_geps = set()
