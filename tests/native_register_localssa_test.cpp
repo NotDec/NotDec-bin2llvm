@@ -4638,6 +4638,105 @@ bool testLocalFpcrEscapingUseSkipped() {
                   "module failed verifier after fpcr escaping-use test");
 }
 
+// 大基本块内的寄存器读写：覆盖相邻读写与跨数百条指令的远距离读写，
+// 验证不依赖 Instruction::comesBefore 的块内顺序判断保持局部 SSA 正确。
+bool testLocalLargeBasicBlockOrdering() {
+  llvm::LLVMContext context;
+  llvm::Module module("local-ssa-large-block", context);
+  attachTestAbi(module);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  auto makeSink = [&](llvm::StringRef name) {
+    return new llvm::GlobalVariable(
+        module, llvm::Type::getInt64Ty(context), false,
+        llvm::GlobalValue::ExternalLinkage, nullptr, name);
+  };
+  llvm::GlobalVariable *farSink = makeSink("large_block_far_sink");
+  llvm::GlobalVariable *nearSink = makeSink("large_block_near_sink");
+  llvm::GlobalVariable *tailSink = makeSink("large_block_tail_sink");
+  auto *i64 = llvm::Type::getInt64Ty(context);
+
+  auto *functionType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *function = llvm::Function::Create(
+      functionType, llvm::GlobalValue::InternalLinkage, "large_block_user",
+      module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+
+  llvm::Value *input = loadRegister(builder, rdi, "RDI", "input");
+  llvm::Value *pad = builder.CreateAdd(
+      input, llvm::ConstantInt::get(i64, 1), "pad_init");
+  for (unsigned index = 0; index < 256; ++index) {
+    pad = builder.CreateAdd(
+        pad, llvm::ConstantInt::get(i64, index + 3),
+        "pad_" + std::to_string(index));
+  }
+  // 跨距写 → 读：写与读之间隔着数百条指令。
+  storeRegister(builder, rax, pad, "RAX");
+  for (unsigned index = 0; index < 256; ++index) {
+    pad = builder.CreateXor(
+        pad, llvm::ConstantInt::get(i64, index * 2 + 5),
+        "far_pad_" + std::to_string(index));
+  }
+  llvm::Value *farRead = loadRegister(builder, rax, "RAX", "far_read");
+  builder.CreateStore(farRead, farSink);
+
+  // 相邻写 → 读：紧邻的写后读必须取到刚写入的值。
+  llvm::Value *next = builder.CreateAdd(
+      farRead, llvm::ConstantInt::get(i64, 7), "near_value");
+  storeRegister(builder, rax, next, "RAX");
+  llvm::Value *nearRead = loadRegister(builder, rax, "RAX", "near_read");
+  builder.CreateStore(nearRead, nearSink);
+
+  // 相邻写 → 跨距读：再次用与上方无关的长区间验证块尾附近的顺序判断。
+  storeRegister(builder, rax, builder.CreateAdd(
+                                  pad, llvm::ConstantInt::get(i64, 11),
+                                  "tail_value"),
+                "RAX");
+  for (unsigned index = 0; index < 256; ++index) {
+    pad = builder.CreateSub(
+        pad, llvm::ConstantInt::get(i64, index + 1),
+        "tail_pad_" + std::to_string(index));
+  }
+  llvm::Value *tailRead = loadRegister(builder, rax, "RAX", "tail_read");
+  builder.CreateStore(tailRead, tailSink);
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+
+  llvm::Function *rewritten = module.getFunction("large_block_user");
+  bool ok = true;
+  ok &= expect(rewritten != nullptr, "large block user function missing");
+  if (rewritten != nullptr) {
+    ok &= expect(countRegisterLoads(*rewritten, "RAX") == 0,
+                 "large-block RAX reads were not SSA-ized");
+    ok &= expect(countRegisterLoads(*rewritten, "RDI") == 0,
+                 "large-block RDI reads were not replaced by boundaries");
+    ok &= expect(countRegisterStores(*rewritten, "RAX") == 0,
+                 "large-block RAX stores were not all consumed");
+    bool sawFarStore = false;
+    bool sawNearStore = false;
+    bool sawTailStore = false;
+    for (llvm::Instruction &inst : llvm::instructions(*rewritten)) {
+      if (auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+        llvm::Value *ptr = store->getPointerOperand()->stripPointerCasts();
+        sawFarStore |= ptr == farSink;
+        sawNearStore |= ptr == nearSink;
+        sawTailStore |= ptr == tailSink;
+      }
+    }
+    ok &= expect(sawFarStore && sawNearStore && sawTailStore,
+                 "large-block sink stores missing");
+    ok &= expect(!moduleHasUsedFunctionNamed(
+                     module, "notdec.reg.insert.i64.i64"),
+                 "large-block read fell back to opaque reg.insert");
+  }
+  return ok && verifyOk(module,
+                        "module failed verifier after large-block ordering");
+}
+
 } // namespace
 
 int main() {
@@ -4696,5 +4795,6 @@ int main() {
   ok &= testLocalFpcrPartialBitOps();
   ok &= testLocalFpcrSubWidthStoreReadModifyWrite();
   ok &= testLocalFpcrEscapingUseSkipped();
+  ok &= testLocalLargeBasicBlockOrdering();
   return ok ? 0 : 1;
 }

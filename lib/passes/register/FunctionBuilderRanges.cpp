@@ -1,7 +1,46 @@
 #include "RegisterEliminationInternal.h"
 #include "RegisterSummaryInternal.h"
 
+#include <cassert>
+
 namespace notdec::bin2llvm {
+
+// 同一基本块内的相对顺序判断：不调用 Instruction::comesBefore，避免其在
+// 频繁插删指令的大基本块中触发 BasicBlock::renumberInstructions() 的 O(B)
+// 重编号。双向交替步进，复杂度 O(min(dist(A, B), dist(B, end)))，与
+// Instruction::comesBefore 语义严格等价。
+bool sameBlockComesBefore(const llvm::Instruction *A,
+                          const llvm::Instruction *B) {
+  if (A == B) {
+    return false;
+  }
+  assert(A != nullptr && B != nullptr);
+  assert(A->getParent() != nullptr && A->getParent() == B->getParent());
+  const bool aIsPhi = llvm::isa<llvm::PHINode>(A);
+  const bool bIsPhi = llvm::isa<llvm::PHINode>(B);
+  if (aIsPhi != bIsPhi) {
+    return aIsPhi;
+  }
+  const auto end = A->getParent()->end();
+  auto itA = A->getIterator();
+  auto itB = B->getIterator();
+  while (true) {
+    ++itA;
+    if (itA == end) {
+      return false;
+    }
+    if (&*itA == B) {
+      return true;
+    }
+    ++itB;
+    if (itB == end) {
+      return true;
+    }
+    if (&*itB == A) {
+      return false;
+    }
+  }
+}
 
 unsigned FunctionBuilder::registerBitWidth(const RegisterUnit &unit) const {
     auto *type = llvm::dyn_cast<llvm::IntegerType>(unit.Global->getValueType());
@@ -643,7 +682,7 @@ bool FunctionBuilder::valueDominatesUse(llvm::Value *value, llvm::Instruction *u
       return false;
     }
     if (inst->getParent() == use->getParent()) {
-      return inst->comesBefore(use);
+      return sameBlockComesBefore(inst, use);
     }
     return domTree.dominates(inst->getParent(), use->getParent());
   }

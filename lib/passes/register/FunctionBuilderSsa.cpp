@@ -3,6 +3,9 @@
 
 namespace notdec::bin2llvm {
 
+bool sameBlockComesBefore(const llvm::Instruction *A,
+                          const llvm::Instruction *B);
+
 bool FunctionBuilder::rangesOverlap(const RegisterRangeKey &lhs,
                      const RegisterRangeKey &rhs) const {
     if (lhs.Global != rhs.Global) {
@@ -662,7 +665,7 @@ bool FunctionBuilder::transferRangeBlockUntil(llvm::BasicBlock &block,
       clearAllBlockRangeDefs(block);
       position = nullptr;
     }
-    if (position != nullptr && !position->comesBefore(before)) {
+    if (position != nullptr && !sameBlockComesBefore(position, before)) {
       clearAllBlockRangeDefs(block);
       position = nullptr;
     }
