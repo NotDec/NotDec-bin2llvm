@@ -35,6 +35,7 @@ Tool paths are module globals set from the verifier config via
 import collections
 import concurrent.futures
 import functools
+import hashlib
 import json
 import os
 import re
@@ -598,29 +599,96 @@ def clean_decl_line(line):
     line = strip_attr_groups(line)
     return line.strip()
 
+
+_VERIFY_OPT_FLAGS = ("-passes=verify", "-disable-output")
+_VERIFY_CACHE = align_mod.BoundedCache(maxsize=4096)
+
+
+class _VerifySubprocessFailure:
+    """Wrapper for a verify subprocess exception (never cached)."""
+
+    __slots__ = ("exc",)
+
+    def __init__(self, exc):
+        self.exc = exc
+
+
+def _verify_subprocess_cached(text, flags=_VERIFY_OPT_FLAGS):
+    """Run ``opt`` verify once per ``(sha256(text), flags, OPT)``.
+
+    Returns ``(returncode, stderr, stdout)`` on a completed subprocess
+    run, or a ``_VerifySubprocessFailure`` wrapper on timeout/exception.
+    Only completed subprocess runs are cached; exceptions (including
+    ``TimeoutExpired``) must retry on the next call.
+    """
+    digest = hashlib.sha256(
+        text.encode("utf-8", "surrogatepass")).hexdigest()
+    key = (digest, tuple(flags), OPT)
+
+    def _compute():
+        with tempfile.NamedTemporaryFile(
+                "w", suffix="_v.ll", delete=False) as fh:
+            fh.write(text)
+            path = fh.name
+        try:
+            try:
+                r = subprocess.run(
+                    [OPT, *tuple(flags), path],
+                    capture_output=True,
+                    text=True,
+                    timeout=120,
+                )
+                # Stabilize the ephemeral temp path so cached error
+                # messages never point at a deleted file.
+                stderr = (r.stderr or "").replace(path, "<verify.ll>")
+                stdout = (r.stdout or "").replace(path, "<verify.ll>")
+                return (r.returncode, stderr, stdout)
+            except Exception as exc:  # pragma: no cover - timeout path
+                return _VerifySubprocessFailure(exc)
+        finally:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+
+    return _VERIFY_CACHE.get_or_compute(
+        key, _compute,
+        cacheable=lambda value: not isinstance(
+            value, _VerifySubprocessFailure))
+
+
 def verify_ir_text(text, tag):
     """Run LLVM22 opt -passes=verify on in-memory IR. Return (ok, msg)."""
-    with tempfile.NamedTemporaryFile("w", suffix=".ll", delete=False) as fh:
-        fh.write(text)
-        path = fh.name
-    try:
-        proc = subprocess.run(
-            [OPT, "-passes=verify", "-disable-output", path],
-            capture_output=True,
-            text=True,
-            timeout=120,
-        )
-        ok = proc.returncode == 0
-        msg = (proc.stderr or proc.stdout or "").strip().splitlines()
-        msg = " | ".join(msg[:3]) if msg else ""
-        return ok, msg, proc.returncode
-    except Exception as exc:  # pragma: no cover
-        return False, str(exc), -1
-    finally:
+    if not isinstance(text, str):
+        with tempfile.NamedTemporaryFile("w", suffix=".ll", delete=False) as fh:
+            fh.write(text)
+            path = fh.name
         try:
-            os.unlink(path)
-        except OSError:
-            pass
+            proc = subprocess.run(
+                [OPT, "-passes=verify", "-disable-output", path],
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            ok = proc.returncode == 0
+            msg = (proc.stderr or proc.stdout or "").strip().splitlines()
+            msg = " | ".join(msg[:3]) if msg else ""
+            return ok, msg, proc.returncode
+        except Exception as exc:  # pragma: no cover
+            return False, str(exc), -1
+        finally:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+    outcome = _verify_subprocess_cached(text)
+    if isinstance(outcome, _VerifySubprocessFailure):
+        return False, str(outcome.exc), -1
+    returncode, stderr, stdout = outcome
+    ok = returncode == 0
+    msg = (stderr or stdout or "").strip().splitlines()
+    msg = " | ".join(msg[:3]) if msg else ""
+    return ok, msg, returncode
 
 def _literal_for_type(t):
     """A constant literal of type ``t`` (for dropped void-call results)."""
@@ -681,24 +749,66 @@ def _mask_ll_line(line, mask_identifiers=True):
     return "".join(out)
 
 
+_TEXT_MASK_CACHE = align_mod.BoundedCache(maxsize=512)
+_TEXT_ATTR_GROUPS_CACHE = align_mod.BoundedCache(maxsize=1024)
+_TEXT_EXPLICIT_NORETURN_CACHE = align_mod.BoundedCache(maxsize=1024)
+_TEXT_INFER_NORETURN_CACHE = align_mod.BoundedCache(maxsize=512)
+
+
+def _text_content_hash(text):
+    """Full-text content hash used as the memoization key."""
+    if text is None:
+        text = ""
+    return hashlib.sha256(
+        text.encode("utf-8", "surrogatepass")).hexdigest()
+
+
+@functools.lru_cache(maxsize=64)
+def _attr_token_re(attr):
+    return re.compile(
+        r"(?<![A-Za-z0-9_.$-])" + re.escape(attr) + r"\b")
+
+
+_ATTR_DEF_RE = re.compile(
+    r"attributes\s+#(\d+)\s*=\s*\{([^}]*)\}")
+_ATTR_GROUP_REF_RE = re.compile(r"#(\d+)\b")
+_RET_RE = re.compile(r"^ret\b")
+_UNREACHABLE_RE = re.compile(r"^unreachable\b")
+
+
 def _mask_ll_text(text, mask_identifiers=True):
-    """Apply :func:`_mask_ll_line` to every line of *text*."""
-    return "\n".join(
-        _mask_ll_line(line, mask_identifiers=mask_identifiers)
-        for line in (text or "").splitlines())
+    """Apply :func:`_mask_ll_line` to every line of *text* (memoized)."""
+    key = (_text_content_hash(text), bool(mask_identifiers))
+    cached = _TEXT_MASK_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    def _compute():
+        return "\n".join(
+            _mask_ll_line(line, mask_identifiers=mask_identifiers)
+            for line in (text or "").splitlines())
+
+    return _TEXT_MASK_CACHE.get_or_compute(key, _compute)
 
 
 def _attr_groups_with(text, attr):
     """Attribute-group ids whose real definition contains token *attr*."""
-    groups = set()
-    pat = re.compile(
-        r"(?<![A-Za-z0-9_.$-])" + re.escape(attr) + r"\b")
-    masked = _mask_ll_text(text)
-    for m in re.finditer(
-            r"attributes\s+#(\d+)\s*=\s*\{([^}]*)\}", masked):
-        if pat.search(m.group(2)):
-            groups.add(m.group(1))
-    return groups
+    key = (_text_content_hash(text), attr)
+    cached = _TEXT_ATTR_GROUPS_CACHE.get(key)
+    if cached is not None:
+        return set(cached)
+
+    def _compute():
+        groups = set()
+        pat = _attr_token_re(attr)
+        masked = _mask_ll_text(text)
+        for m in _ATTR_DEF_RE.finditer(masked):
+            if pat.search(m.group(2)):
+                groups.add(m.group(1))
+        return frozenset(groups)
+
+    value = _TEXT_ATTR_GROUPS_CACHE.get_or_compute(key, _compute)
+    return set(value)
 
 
 def _noreturn_attr_groups(text):
@@ -724,6 +834,19 @@ _NR_TERMINATORS = (
     "unreachable", "br", "switch", "ret", "resume", "indirectbr",
     "invoke", "callbr", "cleanupret", "catchret", "catchswitch",
 )
+_HEADER_KIND_RE = re.compile(r'^\s*(define|declare)\b')
+_HEADER_AT_RE = re.compile(r'@(?:"[^"]*"|[A-Za-z0-9_.$-]+)\s*\(')
+_NR_INVOKE_DEF_RE = re.compile(
+    r'^(?:' + _NR_SSA_TOK + r'\s*=\s*)?(invoke|callbr)\b')
+_NR_TERM_RES = {
+    kw: re.compile(r'^' + kw + r'\b') for kw in _NR_TERMINATORS
+}
+_NR_BR_SWITCH_RE = re.compile(r"^(?:br|switch)\b")
+_NR_CALL_HEAD_RE = re.compile(
+    r'^(?:' + _NR_SSA_TOK + r'\s*=\s*)?'
+    r'(?:tail\s+|musttail\s+|notail\s+)?call\b(.*)$')
+_NR_CALLEE_TOKEN_RE = re.compile(
+    r'^@(?:"([^"]*)"|([A-Za-z0-9_.$-]+))\s*\(')
 
 
 def _header_parts(line):
@@ -736,12 +859,11 @@ def _header_parts(line):
     """
     core = strip_comment(line)
     masked = _mask_ll_line(core, mask_identifiers=True)
-    km = re.match(r'^\s*(define|declare)\b', masked)
+    km = _HEADER_KIND_RE.match(masked)
     kind = km.group(1) if km else None
     suffix = None
     if kind is not None:
-        nm = re.search(
-            r'@(?:"[^"]*"|[A-Za-z0-9_.$-]+)\s*\(', masked)
+        nm = _HEADER_AT_RE.search(masked)
         if nm:
             open_idx = masked.index("(", nm.start())
             close_idx = find_matching(masked, open_idx)
@@ -754,12 +876,11 @@ def _suffix_has_attr(suffix, attr, group_ids=()):
     """True when real attribute text contains *attr* or a matching group."""
     if suffix is None:
         return False
-    pat = re.compile(
-        r"(?<![A-Za-z0-9_.$-])" + re.escape(attr) + r"\b")
+    pat = _attr_token_re(attr)
     if pat.search(suffix):
         return True
     if group_ids:
-        refs = set(re.findall(r"#(\d+)\b", suffix))
+        refs = set(_ATTR_GROUP_REF_RE.findall(suffix))
         if refs & set(group_ids):
             return True
     return False
@@ -780,18 +901,27 @@ def _explicit_noreturn_names(text, kinds=("define", "declare")):
     group whose sanitized definition contains ``noreturn``) count.
     Comments, quoted string contents and call/invoke lines are ignored.
     """
-    names = set()
     kinds = tuple(kinds)
-    groups = _noreturn_attr_groups(text)
-    for line in (text or "").splitlines():
-        core, _masked, kind, suffix = _header_parts(line)
-        if kind is None or kind not in kinds or suffix is None:
-            continue
-        if _suffix_has_attr(suffix, "noreturn", groups):
-            sig = parse_sig_line(core)
-            if sig:
-                names.add(sig["name"])
-    return names
+    key = (_text_content_hash(text), kinds)
+    cached = _TEXT_EXPLICIT_NORETURN_CACHE.get(key)
+    if cached is not None:
+        return set(cached)
+
+    def _compute():
+        names = set()
+        groups = _noreturn_attr_groups(text)
+        for line in (text or "").splitlines():
+            core, _masked, kind, suffix = _header_parts(line)
+            if kind is None or kind not in kinds or suffix is None:
+                continue
+            if _suffix_has_attr(suffix, "noreturn", groups):
+                sig = parse_sig_line(core)
+                if sig:
+                    names.add(sig["name"])
+        return frozenset(names)
+
+    value = _TEXT_EXPLICIT_NORETURN_CACHE.get_or_compute(key, _compute)
+    return set(value)
 
 
 def _llvm_define_bodies(text):
@@ -893,19 +1023,18 @@ def _llvm_function_blocks(body_lines):
 
 def _noreturn_terminator_kind(instr):
     s = _mask_ll_line(instr, mask_identifiers=False).lstrip()
-    m = re.match(
-        r'^(?:' + _NR_SSA_TOK + r'\s*=\s*)?(invoke|callbr)\b', s)
+    m = _NR_INVOKE_DEF_RE.match(s)
     if m:
         return m.group(1)
     for kw in _NR_TERMINATORS:
-        if re.match(r'^' + kw + r'\b', s):
+        if _NR_TERM_RES[kw].match(s):
             return kw
     return None
 
 
 def _branch_successors(instr):
     s = _mask_ll_line(instr, mask_identifiers=False).lstrip()
-    if not re.match(r"^(?:br|switch)\b", s):
+    if not _NR_BR_SWITCH_RE.match(s):
         return []
     out = []
     for tok in _NR_TARGET_RE.findall(s):
@@ -927,15 +1056,12 @@ def _call_callee_name(instr):
         return None
     if _NR_ASM_RE.search(_mask_ll_line(instr, mask_identifiers=True)):
         return None
-    m = re.match(
-        r'^(?:' + _NR_SSA_TOK + r'\s*=\s*)?'
-        r'(?:tail\s+|musttail\s+|notail\s+)?call\b(.*)$', text)
+    m = _NR_CALL_HEAD_RE.match(text)
     if not m:
         return None
     for tok in split_ws_top(m.group(1).strip()):
         if tok.startswith("@"):
-            cm = re.match(
-                r'^@(?:"([^"]*)"|([A-Za-z0-9_.$-]+))\s*\(', tok)
+            cm = _NR_CALLEE_TOKEN_RE.match(tok)
             if not cm:
                 return None
             return cm.group(1) if cm.group(1) is not None else cm.group(2)
@@ -966,7 +1092,7 @@ def _body_has_real_ret(body_lines):
             continue
         if _NR_LABEL_RE.match(scan):
             continue
-        if re.match(r"^ret\b", scan):
+        if _RET_RE.match(scan):
             return True
     return False
 
@@ -995,7 +1121,7 @@ def _noreturn_body_proven(body_lines, known_noreturn, header="",
             continue
         if _NR_LABEL_RE.match(s):
             continue
-        if re.match(r"^ret\b", s):
+        if _RET_RE.match(s):
             return False
         if _NR_BAD_INSTR_RE.match(s):
             return False
@@ -1100,7 +1226,7 @@ def _noreturn_body_proven(body_lines, known_noreturn, header="",
     return reachable <= can_reach_sink
 
 
-def _infer_noreturn_defines(text):
+def _infer_noreturn_defines_uncached(text):
     """Defined names proven noreturn by real header attrs or body proof.
 
     Uses a reverse-call worklist: when a definition becomes proven only
@@ -1155,6 +1281,20 @@ def _infer_noreturn_defines(text):
     return proven
 
 
+def _infer_noreturn_defines(text):
+    """Memoized wrapper around :func:`_infer_noreturn_defines_uncached`."""
+    key = (_text_content_hash(text),)
+    cached = _TEXT_INFER_NORETURN_CACHE.get(key)
+    if cached is not None:
+        return set(cached)
+
+    def _compute():
+        return frozenset(_infer_noreturn_defines_uncached(text))
+
+    value = _TEXT_INFER_NORETURN_CACHE.get_or_compute(key, _compute)
+    return set(value)
+
+
 @functools.lru_cache(maxsize=8)
 def _detect_gt_noreturn_cached(text):
     """Cached implementation of :meth:`CanonContext._detect_gt_noreturn`."""
@@ -1177,13 +1317,13 @@ def _detect_gt_noreturn_cached(text):
             ns = _mask_ll_line(nxt, mask_identifiers=True).strip()
             if not ns or ns.startswith("#dbg_"):
                 continue
-            if re.match(r"^unreachable\b", ns):
+            if _UNREACHABLE_RE.match(ns):
                 names.add(callee)
             break
     return frozenset(names)
 
 
-_BC_NORETURN_CACHE = {}
+_BC_NORETURN_CACHE = align_mod.BoundedCache(maxsize=512)
 
 def _bc_noreturn_defines(bc_path):
     """Function names defined ``noreturn`` in a GT bitcode file.
@@ -1194,18 +1334,24 @@ def _bc_noreturn_defines(bc_path):
     """
     if not bc_path:
         return set()
-    if bc_path in _BC_NORETURN_CACHE:
-        return _BC_NORETURN_CACHE[bc_path]
-    result = set()
-    try:
-        out = subprocess.check_output(
-            [LLVM_DIS, bc_path, "-o", "-"], text=True, timeout=300)
-    except Exception:
-        _BC_NORETURN_CACHE[bc_path] = result
-        return result
-    result = _infer_noreturn_defines(out)
-    _BC_NORETURN_CACHE[bc_path] = result
-    return result
+    key = align_mod._bc_raw_cache_key(bc_path, LLVM_DIS)
+    if key is None:
+        return set()
+    cached = _BC_NORETURN_CACHE.get(key)
+    if cached is not None:
+        return set(cached)
+
+    def _compute():
+        out = align_mod.bc_disassembly(bc_path, LLVM_DIS, timeout=300)
+        if out is None:
+            return None
+        return frozenset(_infer_noreturn_defines(out))
+
+    value = _BC_NORETURN_CACHE.get_or_compute(
+        key, _compute, cacheable=lambda v: v is not None)
+    if value is None:
+        return set()
+    return set(value)
 
 def decode_llvm_string(s):
     """Decode the inside of an LLVM c\"...\" literal to bytes."""
@@ -4422,21 +4568,28 @@ def opt_pass(text, passes, suffix="in"):
 def verify_text(text):
     if text is None:
         return False, "empty"
-    with tempfile.NamedTemporaryFile("w", suffix="_v.ll", delete=False) as fh:
-        fh.write(text)
-        path = fh.name
-    try:
-        r = subprocess.run([OPT, "-passes=verify", "-disable-output", path],
-                           capture_output=True, text=True, timeout=120)
-        msg = ((r.stderr or "") + (r.stdout or "")).strip()
-        return r.returncode == 0, msg[:400]
-    except Exception as exc:  # pragma: no cover
-        return False, repr(exc)
-    finally:
+    if not isinstance(text, str):
+        with tempfile.NamedTemporaryFile("w", suffix="_v.ll", delete=False) as fh:
+            fh.write(text)
+            path = fh.name
         try:
-            os.unlink(path)
-        except OSError:
-            pass
+            r = subprocess.run([OPT, "-passes=verify", "-disable-output", path],
+                               capture_output=True, text=True, timeout=120)
+            msg = ((r.stderr or "") + (r.stdout or "")).strip()
+            return r.returncode == 0, msg[:400]
+        except Exception as exc:  # pragma: no cover
+            return False, repr(exc)
+        finally:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+    outcome = _verify_subprocess_cached(text)
+    if isinstance(outcome, _VerifySubprocessFailure):
+        return False, repr(outcome.exc)
+    returncode, stderr, stdout = outcome
+    msg = ((stderr or "") + (stdout or "")).strip()
+    return returncode == 0, msg[:400]
 
 def collect_bc_paths(manifest):
     build_dir = manifest.get("build_dir", "")
@@ -4454,12 +4607,8 @@ def collect_bc_paths(manifest):
     return sorted(p for p in paths if os.path.exists(p))
 
 def llvm_dis(path):
-    try:
-        r = subprocess.run([LLVM_DIS, path, "-o", "-"], capture_output=True,
-                           text=True, timeout=120)
-        return r.stdout if r.returncode == 0 else ""
-    except Exception:
-        return ""
+    out = align_mod.bc_disassembly(path, LLVM_DIS, timeout=120)
+    return out if out is not None else ""
 
 def split_functions(text):
     """Yield (name_or_None, [body_lines]) for each define; lines outside
@@ -6723,19 +6872,109 @@ def _clean_bc_text(text):
         out.append(line.rstrip())
     return "\n".join(out) + "\n"
 
-def _analyze_bc(path):
-    """Return {func_name: (param_names, use_descriptors)} for one .gt.bc.
+_BC_NORM_CACHE = align_mod.BoundedCache(maxsize=512)
 
-    use_descriptors maps each param name to a list of uses, each either
-    ("other", None, None) or ("call", callee_name, arg_index).
-    The bc is disassembled, debug-stripped and run through
-    mem2reg,dce so O0 store/load chains collapse to direct SSA uses.
+
+class _BCAnalysisBundle:
+    """Shared parsed result for one GT bitcode file.
+
+    ``body_text`` is the once-normalized ``strip_text`` +
+    ``opt -passes=mem2reg,dce -S`` IR (or the stripped text when opt
+    failed), with ``dead_funcs`` and ``width_funcs`` parsed from it
+    exactly like the historical per-pass scans.
     """
+
+    __slots__ = ("body_text", "opt_ok", "dead_funcs", "width_funcs")
+
+    def __init__(self, body_text, opt_ok, dead_funcs, width_funcs):
+        self.body_text = body_text
+        self.opt_ok = opt_ok
+        self.dead_funcs = dead_funcs
+        self.width_funcs = width_funcs
+
+
+def _bc_norm_cache_key(path):
+    if not path:
+        return None
     try:
-        r = subprocess.run([LLVM_DIS, path, "-o", "-"], capture_output=True,
-                           text=True, timeout=60)
-        if r.returncode != 0:
-            return {}
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (os.path.abspath(path), st.st_size, st.st_mtime_ns,
+            LLVM_DIS, OPT)
+
+
+def _parse_bc_dead_uses(h, body):
+    """Parse parameter uses for one define (the old ``_analyze_bc`` body)."""
+    param_names = [pname for (_t, pname) in h["params"]]
+    named = {p for p in param_names if p}
+    uses = {p: [] for p in named}
+    name_re = None
+    if named:
+        alts = "|".join(re.escape(p) for p in sorted(
+            named, key=len, reverse=True))
+        name_re = re.compile(r"(?:" + alts + r")(?![" + NAME_CHARS + r"])")
+    for bline in body:
+        core = strip_comment(bline)
+        if "@llvm.dbg." in core or "@llvm.lifetime" in core:
+            # lifetime intrinsics only mention allocas; dbg uses
+            # metadata operands that are not real parameter uses.
+            if "@llvm.dbg." in core:
+                continue
+        site = parse_call_site(core)
+        if site is not None and name_re is not None:
+            # occurrences inside arg i -> ("call", callee, i);
+            # occurrences elsewhere (callee/result) -> other.
+            hit_args = set()
+            for ai, atext in enumerate(site["args"]):
+                for mm in name_re.finditer(atext):
+                    uses[mm.group(0)].append(("call", site["name"], ai))
+                    hit_args.add(mm.group(0))
+            # any param token in the non-arg part of the line
+            head = core[:core.index("(")] if "(" in core else core
+            for mm in name_re.finditer(head):
+                uses[mm.group(0)].append(("other", None, None))
+        elif name_re is not None:
+            for mm in name_re.finditer(core):
+                uses[mm.group(0)].append(("other", None, None))
+    return param_names, uses
+
+
+def _parse_bc_analysis_bundle(body_text, opt_ok):
+    dead_funcs = {}
+    width_funcs = []
+    lines = body_text.splitlines()
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        if line.lstrip().startswith("define "):
+            h = cv2.parse_header(line)
+            body = [line]
+            i += 1
+            while i < len(lines) and lines[i].strip() != "}":
+                body.append(lines[i])
+                i += 1
+            if h is not None:
+                param_names, uses = _parse_bc_dead_uses(h, body[1:])
+                dead_funcs[h["name"]] = (param_names, uses)
+                width_funcs.append((
+                    h["name"],
+                    tuple((t, n) for (t, n) in h["params"]),
+                    tuple(body),
+                    bool(h["vararg"]),
+                ))
+            i += 1
+            continue
+        i += 1
+    return _BCAnalysisBundle(body_text, opt_ok, dead_funcs,
+                             tuple(width_funcs))
+
+
+def _compute_bc_analysis(path):
+    raw_full = align_mod.bc_disassembly(path, LLVM_DIS, timeout=60)
+    if raw_full is None:
+        return None
+    try:
         # strip_text (not just debug lines) matters: O0 clang output
         # carries `optnone` in the attribute group, which makes
         # mem2reg/dce skip the function entirely.  Rebuilding headers
@@ -6743,71 +6982,81 @@ def _analyze_bc(path):
         # LLVM 22 `#dbg_declare` records must be dropped first: they
         # reference metadata nodes that strip_text deletes, which
         # would make opt fail on the whole module.
-        raw = "\n".join(l for l in r.stdout.splitlines()
+        raw = "\n".join(l for l in raw_full.splitlines()
                         if not l.lstrip().startswith("#dbg"))
         text, _strip_stats = cv2.strip_text(raw)
     except Exception:
-        return {}
+        return None
     ok, opt_text, _err = cv2.opt_pass(text, "mem2reg,dce", suffix="dead")
     body_text = opt_text if ok else text
-    funcs = {}
-    lines = body_text.splitlines()
-    i = 0
-    while i < len(lines):
-        line = lines[i]
-        if line.lstrip().startswith("define "):
-            h = cv2.parse_header(line)
-            body = []
-            i += 1
-            while i < len(lines) and lines[i].strip() != "}":
-                body.append(lines[i])
-                i += 1
-            if h is not None:
-                param_names = [pname for (_t, pname) in h["params"]]
-                named = {p for p in param_names if p}
-                uses = {p: [] for p in named}
-                name_re = None
-                if named:
-                    alts = "|".join(re.escape(p) for p in sorted(named, key=len, reverse=True))
-                    name_re = re.compile(r"(?:" + alts + r")(?![" + NAME_CHARS + r"])")
-                for bline in body:
-                    core = strip_comment(bline)
-                    if "@llvm.dbg." in core or "@llvm.lifetime" in core:
-                        # lifetime intrinsics only mention allocas; dbg uses
-                        # metadata operands that are not real parameter uses.
-                        if "@llvm.dbg." in core:
-                            continue
-                    site = parse_call_site(core)
-                    if site is not None and name_re is not None:
-                        # occurrences inside arg i -> ("call", callee, i);
-                        # occurrences elsewhere (callee/result) -> other.
-                        hit_args = set()
-                        for ai, atext in enumerate(site["args"]):
-                            for mm in name_re.finditer(atext):
-                                uses[mm.group(0)].append(("call", site["name"], ai))
-                                hit_args.add(mm.group(0))
-                        # any param token in the non-arg part of the line
-                        head = core[:core.index("(")] if "(" in core else core
-                        for mm in name_re.finditer(head):
-                            uses[mm.group(0)].append(("other", None, None))
-                    elif name_re is not None:
-                        for mm in name_re.finditer(core):
-                            uses[mm.group(0)].append(("other", None, None))
-                funcs[h["name"]] = (param_names, uses)
-            i += 1
-            continue
-        i += 1
-    return funcs
+    return _parse_bc_analysis_bundle(body_text, ok)
+
+
+def _get_bc_analysis(path):
+    key = _bc_norm_cache_key(path)
+    if key is None:
+        return None
+    return _BC_NORM_CACHE.get_or_compute(
+        key, lambda: _compute_bc_analysis(path),
+        cacheable=lambda value: value is not None and value.opt_ok)
+
+
+def _prewarm_bc_analysis(bc_paths, workers=8):
+    """Populate the normalized per-BC cache in the parent process.
+
+    Downstream ProcessPool workers are forked after this prewarm and
+    inherit the cache copy-on-write, so each bitcode is really
+    disassembled/optimized/parsed once per case even in the parallel
+    width fixpoint rounds.
+    """
+    bcs = [p for p in (bc_paths or []) if p and os.path.exists(p)]
+    if not bcs:
+        return
+    try:
+        nworkers = int(workers) if workers else 1
+    except (TypeError, ValueError):
+        nworkers = 1
+    if nworkers > 1 and len(bcs) > 1:
+        with concurrent.futures.ThreadPoolExecutor(
+                max_workers=min(nworkers, len(bcs))) as ex:
+            list(ex.map(_get_bc_analysis, bcs))
+    else:
+        for p in bcs:
+            _get_bc_analysis(p)
+
+
+def _copy_dead_funcs(funcs):
+    return {
+        name: (list(param_names),
+               {p: list(plist) for p, plist in uses.items()})
+        for name, (param_names, uses) in (funcs or {}).items()
+    }
+
+
+def _analyze_bc(path):
+    """Return {func_name: (param_names, use_descriptors)} for one .gt.bc.
+
+    use_descriptors maps each param name to a list of uses, each either
+    ("other", None, None) or ("call", callee_name, arg_index).
+    The bc is disassembled, debug-stripped and run through
+    mem2reg,dce so O0 store/load chains collapse to direct SSA uses.
+    Results come from the shared A1 per-bitcode cache.
+    """
+    bundle = _get_bc_analysis(path)
+    if bundle is None:
+        return {}
+    return _copy_dead_funcs(bundle.dead_funcs)
 
 def build_dead_map(bc_paths, workers=8):
     """{func_name: sorted dead param indices} from GT bitcode files."""
     bcs = [p for p in (bc_paths or []) if p and os.path.exists(p)]
     per_func = collections.defaultdict(list)  # name -> [(param_names, uses)]
     if bcs:
-        with concurrent.futures.ProcessPoolExecutor(max_workers=workers) as ex:
-            for res in ex.map(_analyze_bc, bcs):
-                for name, val in res.items():
-                    per_func[name].append(val)
+        _prewarm_bc_analysis(bcs, workers)
+        for path in bcs:
+            res = _analyze_bc(path)
+            for name, val in res.items():
+                per_func[name].append(val)
     # candidate dead sets per definition entry, then transitive closure
     # over call-arg uses across the case.
     entries = []  # (name, param_names, uses)
@@ -6930,52 +7179,30 @@ def _analyze_bc_param_widths(arg):
     width is the full type width (no narrowing is ever claimed).
     """
     path, callee_widths = arg
-    try:
-        r = subprocess.run([LLVM_DIS, path, "-o", "-"], capture_output=True,
-                           text=True, timeout=60)
-        if r.returncode != 0:
-            return {}
-        raw = "\n".join(l for l in r.stdout.splitlines()
-                        if not l.lstrip().startswith("#dbg"))
-        text, _strip_stats = cv2.strip_text(raw)
-    except Exception:
+    bundle = _get_bc_analysis(path)
+    if bundle is None:
         return {}
-    ok, opt_text, _err = cv2.opt_pass(text, "mem2reg,dce", suffix="pwidth")
-    body_text = opt_text if ok else text
+    ok = bundle.opt_ok
     funcs = {}
-    lines = body_text.splitlines()
-    i = 0
-    while i < len(lines):
-        line = lines[i]
-        if line.lstrip().startswith("define "):
-            h = cv2.parse_header(line)
-            body = [line]
-            i += 1
-            while i < len(lines) and lines[i].strip() != "}":
-                body.append(lines[i])
-                i += 1
-            if h is not None:
-                param_types = [t for (t, _n) in h["params"]]
-                widths = {}
-                for idx, (ptype, pname) in enumerate(h["params"]):
-                    W = int_bits(ptype)
-                    if W is None:
-                        continue
-                    if not ok or not pname:
-                        widths[idx] = W
-                        continue
-                    masks = demanded_bits_in_function(
-                        body, {pname: W}, callee_param_widths=callee_widths)
-                    mask = masks.get(pname, 0) or 0
-                    widths[idx] = min(mask.bit_length(), W)
-                funcs[h["name"]] = {
-                    "param_types": param_types,
-                    "widths": widths,
-                    "vararg": bool(h["vararg"]),
-                }
-            i += 1
-            continue
-        i += 1
+    for name, params, body, vararg in bundle.width_funcs:
+        param_types = [t for (t, _n) in params]
+        widths = {}
+        for idx, (ptype, pname) in enumerate(params):
+            W = int_bits(ptype)
+            if W is None:
+                continue
+            if not ok or not pname:
+                widths[idx] = W
+                continue
+            masks = demanded_bits_in_function(
+                body, {pname: W}, callee_param_widths=callee_widths)
+            mask = masks.get(pname, 0) or 0
+            widths[idx] = min(mask.bit_length(), W)
+        funcs[name] = {
+            "param_types": param_types,
+            "widths": widths,
+            "vararg": vararg,
+        }
     return funcs
 
 def build_demanded_param_widths(bc_paths, workers=8):
@@ -6996,19 +7223,41 @@ def build_demanded_param_widths(bc_paths, workers=8):
     bcs = [p for p in (bc_paths or []) if p and os.path.exists(p)]
     if not bcs:
         return {}
+    _prewarm_bc_analysis(bcs, workers)
     snapshot = {}
-    for _round in range(4):
-        args = [(p, snapshot) for p in bcs]
+    try:
+        nworkers = int(workers) if workers else 0
+    except (TypeError, ValueError):
+        nworkers = 0
+    ex = None
+    if nworkers > 1 and len(bcs) > 1:
         try:
-            with concurrent.futures.ProcessPoolExecutor(
-                    max_workers=workers) as ex:
-                per_file = list(ex.map(_analyze_bc_param_widths, args))
+            ex = concurrent.futures.ProcessPoolExecutor(
+                max_workers=nworkers)
         except Exception:
-            per_file = [_analyze_bc_param_widths(a) for a in args]
-        merged = _merge_demanded_param_width_entries(per_file)
-        if merged == snapshot:
-            break
-        snapshot = merged
+            ex = None
+    try:
+        for _round in range(4):
+            args = [(p, snapshot) for p in bcs]
+            per_file = None
+            if ex is not None:
+                try:
+                    per_file = list(ex.map(
+                        _analyze_bc_param_widths, args))
+                except Exception:
+                    per_file = None
+            if per_file is None:
+                per_file = [_analyze_bc_param_widths(a) for a in args]
+            merged = _merge_demanded_param_width_entries(per_file)
+            if merged == snapshot:
+                break
+            snapshot = merged
+    finally:
+        if ex is not None:
+            try:
+                ex.shutdown(wait=True)
+            except Exception:
+                pass
     return snapshot
 
 def apply_fix2(gt_text, li_text, pair_func, dead_map, demanded_param_widths=None):
@@ -12418,3 +12667,24 @@ def canonicalize_case(case_data, alignment, pairs_root, demanded_map=None,
         meta["pair_dir"] = pair_dir
         metas.append(meta)
     return metas
+
+
+def clear_caches():
+    """Drop all sem_equiv module-level caches (primarily for tests)."""
+    _VERIFY_CACHE.clear()
+    _TEXT_MASK_CACHE.clear()
+    _TEXT_ATTR_GROUPS_CACHE.clear()
+    _TEXT_EXPLICIT_NORETURN_CACHE.clear()
+    _TEXT_INFER_NORETURN_CACHE.clear()
+    _BC_NORM_CACHE.clear()
+    _BC_NORETURN_CACHE.clear()
+    _GT_CALLEE_TEXT_CACHE.clear()
+    _detect_gt_noreturn_cached.cache_clear()
+    try:
+        align_mod.clear_bc_caches()
+    except Exception:
+        pass
+
+
+clear_sem_equiv_caches = clear_caches
+_clear_caches = clear_caches

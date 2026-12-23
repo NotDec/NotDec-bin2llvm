@@ -30,10 +30,12 @@ a standalone CLI writes one ``alignment.json``::
 """
 
 import argparse
+import collections
 import json
 import os
 import re
 import subprocess
+import threading
 
 from elftools.elf.elffile import ELFFile
 
@@ -49,6 +51,142 @@ def configure_tools(llvm_dis_path=None):
     if llvm_dis_path:
         LLVM_DIS = llvm_dis_path
     return LLVM_DIS
+
+
+class BoundedCache:
+    """Thread-safe bounded LRU cache with single-flight computation.
+
+    ``get_or_compute(key, compute)`` avoids duplicate work when several
+    threads request the same missing key concurrently: one thread runs
+    ``compute`` while the others wait on an event.  If ``cacheable``
+    rejects the result (for example a timeout or ``llvm-dis`` failure),
+    the value is returned without being stored so later calls retry
+    exactly like the uncached code path.
+    """
+
+    def __init__(self, maxsize=512):
+        self.maxsize = max(1, int(maxsize))
+        self._data = collections.OrderedDict()
+        self._pending = {}
+        self._lock = threading.Lock()
+
+    def clear(self):
+        with self._lock:
+            self._data.clear()
+
+    def __len__(self):
+        with self._lock:
+            return len(self._data)
+
+    def __contains__(self, key):
+        with self._lock:
+            return key in self._data
+
+    def get(self, key, default=None):
+        with self._lock:
+            try:
+                value = self._data[key]
+            except KeyError:
+                return default
+            self._data.move_to_end(key)
+            return value
+
+    def put(self, key, value):
+        with self._lock:
+            self._data[key] = value
+            self._data.move_to_end(key)
+            while len(self._data) > self.maxsize:
+                self._data.popitem(last=False)
+
+    def get_or_compute(self, key, compute, cacheable=None):
+        while True:
+            with self._lock:
+                if key in self._data:
+                    value = self._data[key]
+                    self._data.move_to_end(key)
+                    return value
+                event = self._pending.get(key)
+                owner = event is None
+                if owner:
+                    event = threading.Event()
+                    self._pending[key] = event
+            if owner:
+                try:
+                    value = compute()
+                except BaseException:
+                    with self._lock:
+                        self._pending.pop(key, None)
+                        event.set()
+                    raise
+                store = cacheable(value) if cacheable is not None else True
+                with self._lock:
+                    self._pending.pop(key, None)
+                    if store:
+                        self._data[key] = value
+                        self._data.move_to_end(key)
+                        while len(self._data) > self.maxsize:
+                            self._data.popitem(last=False)
+                    event.set()
+                return value
+            event.wait()
+
+
+# Bounded shared caches for GT bitcode disassembly and define parsing.
+_BC_DISASSEMBLY_CACHE = BoundedCache(maxsize=512)
+_bc_define_cache = BoundedCache(maxsize=512)
+_DEFINE_LINE_RE = re.compile(r'@("?)([A-Za-z0-9_.$-]+)\1\(')
+
+
+def _bc_raw_cache_key(bc_path, llvm_dis=None):
+    """Stable cache key ``(abs_path, size, mtime_ns, tool)`` or None."""
+    if not bc_path:
+        return None
+    tool = llvm_dis or LLVM_DIS
+    try:
+        st = os.stat(bc_path)
+    except OSError:
+        return None
+    return (os.path.abspath(bc_path), st.st_size, st.st_mtime_ns, tool)
+
+
+def bc_disassembly(bc_path, llvm_dis=None, timeout=None):
+    """Cached ``llvm-dis <bc> -o -`` text, or None on failure.
+
+    The key includes the absolute path, file size/mtime and the
+    ``llvm-dis`` tool path so changed bitcode or reconfigured tools
+    never reuse stale output.  Failures/timeouts are not cached.
+    """
+    key = _bc_raw_cache_key(bc_path, llvm_dis)
+    if key is None:
+        return None
+    tool = llvm_dis or LLVM_DIS
+
+    def _compute():
+        try:
+            r = subprocess.run(
+                [tool, bc_path, "-o", "-"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=timeout,
+            )
+        except Exception:
+            return None
+        if r.returncode != 0:
+            return None
+        return r.stdout
+
+    return _BC_DISASSEMBLY_CACHE.get_or_compute(
+        key, _compute, cacheable=lambda value: value is not None)
+
+
+def clear_bc_caches():
+    """Drop all module-level GT bitcode caches (primarily for tests)."""
+    _BC_DISASSEMBLY_CACHE.clear()
+    _bc_define_cache.clear()
+
+
+clear_caches = clear_bc_caches
 
 
 
@@ -354,29 +492,25 @@ def resolve_cu_to_bc(cu_file, cu_resolved, tu_index):
     tu = candidates[0]
     return os.path.join(tu_index["build_dir"], tu.get("gt_bc", "")), tu
 
-_bc_define_cache = {}
-
 def bc_defines(bc_path, llvm_dis=None):
     """Return {func_name: define_line} for a .bc via llvm-dis (cached)."""
-    if bc_path in _bc_define_cache:
-        return _bc_define_cache[bc_path]
+    key = _bc_raw_cache_key(bc_path, llvm_dis)
+    if key is None or not os.path.isfile(bc_path):
+        return {}
+    cached = _bc_define_cache.get(key)
+    if cached is not None:
+        return dict(cached)
+    out = bc_disassembly(bc_path, llvm_dis=llvm_dis)
+    if out is None:
+        return {}
     result = {}
-    if bc_path and os.path.isfile(bc_path):
-        try:
-            out = subprocess.check_output(
-                [llvm_dis or LLVM_DIS, bc_path, "-o", "-"],
-                text=True,
-                stderr=subprocess.DEVNULL,
-            )
-            for line in out.splitlines():
-                if line.startswith("define "):
-                    m = re.search(r'@("?)([A-Za-z0-9_.$-]+)\1\(', line)
-                    if m:
-                        result[m.group(2)] = line
-        except subprocess.CalledProcessError:
-            result = {}
-    _bc_define_cache[bc_path] = result
-    return result
+    for line in out.splitlines():
+        if line.startswith("define "):
+            m = _DEFINE_LINE_RE.search(line)
+            if m:
+                result[m.group(2)] = line
+    _bc_define_cache.put(key, result)
+    return dict(result)
 
 def parse_lifted_defines(text):
     """Return [(lifted_name, line_no)] for every define in lifted.ll."""

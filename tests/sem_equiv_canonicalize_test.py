@@ -42,6 +42,7 @@ import tempfile
 import time
 import types
 import unittest
+from unittest import mock
 from pathlib import Path
 
 
@@ -8240,6 +8241,519 @@ def test_metadata_name_charset_strip_text_and_generic_line() -> None:
     assert ctx.stats["metadata_stripped"] == len(cases), ctx.stats
 
 
+_CACHE_A1_MODULE = """
+declare void @abort() noreturn
+
+define i32 @helper(i32 %a, i32 %dead) {
+entry:
+  ret i32 %a
+}
+
+define i32 @caller(i32 %x) {
+entry:
+  %r = call i32 @helper(i32 %x, i32 7)
+  ret i32 %r
+}
+
+define void @die() {
+entry:
+  call void @abort()
+  unreachable
+}
+"""
+
+
+def test_cache_a1_shared_bitcode_disassembly_and_bundle() -> None:
+    llvm_as = os.path.join(canonicalize.LLVM_BIN_DIR, "llvm-as")
+    if not os.path.exists(llvm_as):
+        return
+    align_mod = canonicalize.align_mod
+    with tempfile.TemporaryDirectory() as td:
+        ll = os.path.join(td, "a1.bc.ll")
+        bc = os.path.join(td, "a1.bc")
+        with open(ll, "w") as fh:
+            fh.write(_CACHE_A1_MODULE)
+        r = subprocess.run([llvm_as, ll, "-o", bc],
+                           capture_output=True, text=True)
+        assert r.returncode == 0, r.stderr
+
+        orig_run = canonicalize.subprocess.run
+
+        def run_flow():
+            calls = []
+            canonicalize.clear_caches()
+
+            def counting_run(cmd, *a, **kw):
+                calls.append([str(x) for x in cmd])
+                return orig_run(cmd, *a, **kw)
+
+            with mock.patch.object(
+                    canonicalize.subprocess, "run",
+                    side_effect=counting_run):
+                d1 = align_mod.bc_defines(bc)
+                raw1 = canonicalize.llvm_dis(bc)
+                raw2 = canonicalize.llvm_dis(bc)
+                d2 = align_mod.bc_defines(bc)
+                dead = canonicalize.build_dead_map([bc], workers=1)
+                widths = canonicalize.build_demanded_param_widths(
+                    [bc], workers=1)
+                widths2 = canonicalize.build_demanded_param_widths(
+                    [bc], workers=1)
+                idx = canonicalize.build_gt_definition_index(
+                    [bc], workers=1)
+                nr = canonicalize._bc_noreturn_defines(bc)
+                nr2 = canonicalize._bc_noreturn_defines(bc)
+            result = {
+                "defines": d1, "raw1": raw1, "raw2": raw2, "d2": d2,
+                "dead": dead, "widths": widths, "widths2": widths2,
+                "idx": idx, "nr": nr, "nr2": nr2,
+            }
+            return result, calls
+
+        try:
+            res1, calls1 = run_flow()
+            res2, calls2 = run_flow()
+            assert res1 == res2
+            assert res1["raw1"] == res1["raw2"]
+            assert "define i32 @helper" in res1["raw1"]
+            assert res1["defines"] == res1["d2"]
+            assert "helper" in res1["defines"]
+            assert res1["dead"]["helper"] == [1], res1["dead"]
+            assert res1["widths"] == res1["widths2"]
+            assert res1["widths"]["helper"][1] == 0, res1["widths"]
+            assert res1["idx"].get("helper") == [bc], res1["idx"]
+            assert res1["nr"] == res1["nr2"] == {"die"}, res1["nr"]
+            for calls in (calls1, calls2):
+                dis = [c for c in calls
+                       if os.path.basename(c[0]) == "llvm-dis"]
+                opt = [c for c in calls
+                       if os.path.basename(c[0]) == "opt"
+                       and "-passes=mem2reg,dce" in c]
+                assert len(dis) == 1, calls
+                assert len(opt) == 1, calls
+            # Returned mutable containers must not alias cached entries.
+            res1["defines"]["bogus"] = "x"
+            assert "bogus" not in align_mod.bc_defines(bc)
+            res1["nr"].add("bogus")
+            assert "bogus" not in canonicalize._bc_noreturn_defines(bc)
+
+            # Concurrent requests for the same bitcode use one llvm-dis.
+            import concurrent.futures
+            canonicalize.clear_caches()
+            calls = []
+
+            def counting_run2(cmd, *a, **kw):
+                calls.append([str(x) for x in cmd])
+                return orig_run(cmd, *a, **kw)
+
+            with mock.patch.object(
+                    canonicalize.subprocess, "run",
+                    side_effect=counting_run2):
+                with concurrent.futures.ThreadPoolExecutor(
+                        max_workers=8) as ex:
+                    raws = list(ex.map(
+                        lambda _i: canonicalize.llvm_dis(bc), range(4)))
+                    defs = list(ex.map(
+                        lambda _i: align_mod.bc_defines(bc), range(4)))
+            assert len(set(raws)) == 1 and "define i32 @helper" in raws[0]
+            assert all(d == res1["defines"] or "bogus" not in d
+                       for d in defs)
+            dis = [c for c in calls if os.path.basename(c[0]) == "llvm-dis"]
+            assert len(dis) == 1, calls
+
+            # Bounded LRU eviction sanity.
+            small = align_mod.BoundedCache(maxsize=2)
+            small.put("a", 1)
+            small.put("b", 2)
+            assert small.get("a") == 1
+            small.put("c", 3)
+            assert len(small) == 2
+            assert small.get("b") is None
+            assert small.get("a") == 1 and small.get("c") == 3
+        finally:
+            canonicalize.clear_caches()
+
+
+def test_cache_a2_verify_shared_format_flags_and_timeout() -> None:
+    canonicalize.clear_caches()
+    orig_run = canonicalize.subprocess.run
+    try:
+        good = "define void @a2_cache_good() {\n  ret void\n}\n"
+        bad = "define void @a2_cache_bad() {\n  ret i32 1\n}\n"
+        calls = []
+
+        def counting_run(cmd, *a, **kw):
+            calls.append([str(x) for x in cmd])
+            return orig_run(cmd, *a, **kw)
+
+        with mock.patch.object(
+                canonicalize.subprocess, "run",
+                side_effect=counting_run):
+            assert canonicalize.verify_text(good) == (True, "")
+            assert canonicalize.verify_ir_text(good, "t") == (True, "", 0)
+            assert len(calls) == 1, calls
+            assert canonicalize.verify_text(good) == (True, "")
+            assert len(calls) == 1, calls
+            ok_b, msg_b = canonicalize.verify_text(bad)
+            assert not ok_b and "error:" in msg_b, msg_b
+            assert len(calls) == 2, calls
+            assert canonicalize.verify_text(bad) == (ok_b, msg_b)
+            ok_ib, msg_ib, rc_ib = canonicalize.verify_ir_text(bad, "t")
+            assert not ok_ib and rc_ib == 1, msg_ib
+            assert len(calls) == 2, calls
+
+        # Format differences are preserved from the shared raw outcome.
+        canonicalize.clear_caches()
+        fake_text = "define void @a2_cache_fake() {\n  ret void\n}\n"
+        fake_calls = []
+
+        def fake_run(cmd, *a, **kw):
+            fake_calls.append([str(x) for x in cmd])
+            return types.SimpleNamespace(
+                returncode=1, stderr="e1\ne2\ne3\ne4\n", stdout="out")
+
+        with mock.patch.object(
+                canonicalize.subprocess, "run", side_effect=fake_run):
+            assert canonicalize.verify_text(fake_text) == (
+                False, "e1\ne2\ne3\ne4\nout")
+            assert canonicalize.verify_ir_text(fake_text, "t") == (
+                False, "e1 | e2 | e3", 1)
+            assert len(fake_calls) == 1, fake_calls
+            same = canonicalize._verify_subprocess_cached(fake_text)
+            assert same == (1, "e1\ne2\ne3\ne4\n", "out")
+            assert len(fake_calls) == 1, fake_calls
+            other_flags = ("-passes=verify", "-disable-output",
+                           "-opaque-pointers")
+            other = canonicalize._verify_subprocess_cached(
+                fake_text, flags=other_flags)
+            assert other == (1, "e1\ne2\ne3\ne4\n", "out")
+            assert len(fake_calls) == 2, fake_calls
+            assert "-opaque-pointers" in fake_calls[1], fake_calls[1]
+            # Different text is an independent cache key.
+            other_text = fake_text + "; distinct\n"
+            assert canonicalize.verify_text(other_text) == (
+                False, "e1\ne2\ne3\ne4\nout")
+            assert len(fake_calls) == 3, fake_calls
+
+        # Timeout/exception results must never be cached.
+        canonicalize.clear_caches()
+        timeout_text = "define void @a2_timeout_probe() {\n  ret void\n}\n"
+        timeout_calls = []
+
+        def timeout_run(cmd, *a, **kw):
+            timeout_calls.append([str(x) for x in cmd])
+            raise subprocess.TimeoutExpired(cmd, 120)
+
+        with mock.patch.object(
+                canonicalize.subprocess, "run", side_effect=timeout_run):
+            ok1, msg1 = canonicalize.verify_text(timeout_text)
+            assert not ok1 and "TimeoutExpired" in msg1, msg1
+            assert len(timeout_calls) == 1, timeout_calls
+            ok2, msg2 = canonicalize.verify_text(timeout_text)
+            assert not ok2 and "TimeoutExpired" in msg2, msg2
+            assert len(timeout_calls) == 2, timeout_calls
+            ok3, msg3, rc3 = canonicalize.verify_ir_text(timeout_text, "t")
+            assert not ok3 and rc3 == -1 and "timed out" in msg3, msg3
+            assert len(timeout_calls) == 3, timeout_calls
+    finally:
+        canonicalize.clear_caches()
+
+
+def test_cache_a3_text_memoization_isolation_and_mutability() -> None:
+    canonicalize.clear_caches()
+    text = (
+        "@.s = private constant [2 x i8] c\"hi\"\n"
+        "attributes #1 = { noreturn }\n"
+        "attributes #2 = { naked }\n"
+        "declare void @die() #1\n"
+        "declare void @\"q id\"()\n"
+        "define void @f(i32 %x) {\n"
+        "  call void @die()\n"
+        "  unreachable\n"
+        "}\n"
+    )
+    try:
+        # _mask_ll_text memoizes full-text results per mask_identifiers.
+        orig_mask_line = canonicalize._mask_ll_line
+        mask_cnt = [0]
+
+        def counting_mask_line(line, mask_identifiers=True):
+            mask_cnt[0] += 1
+            return orig_mask_line(
+                line, mask_identifiers=mask_identifiers)
+
+        with mock.patch.object(
+                canonicalize, "_mask_ll_line",
+                side_effect=counting_mask_line):
+            m1 = canonicalize._mask_ll_text(text)
+            c1 = mask_cnt[0]
+            assert c1 == len(text.splitlines()), (c1, text.splitlines())
+            m2 = canonicalize._mask_ll_text(text)
+            assert m2 == m1 and mask_cnt[0] == c1
+            m3 = canonicalize._mask_ll_text(
+                text, mask_identifiers=False)
+            assert m3 != m1 and mask_cnt[0] == 2 * c1
+            m4 = canonicalize._mask_ll_text(
+                text, mask_identifiers=False)
+            assert m4 == m3 and mask_cnt[0] == 2 * c1
+
+        # _attr_groups_with hits only once and returns fresh sets.
+        canonicalize.clear_caches()
+        orig_mask_text = canonicalize._mask_ll_text
+        with mock.patch.object(
+                canonicalize, "_mask_ll_text",
+                wraps=orig_mask_text) as mm:
+            g1 = canonicalize._attr_groups_with(text, "noreturn")
+            assert g1 == {"1"} and mm.call_count == 1, (g1, mm.call_count)
+            g2 = canonicalize._attr_groups_with(text, "noreturn")
+            assert g2 == {"1"} and mm.call_count == 1
+            g1.add("999")
+            g3 = canonicalize._attr_groups_with(text, "noreturn")
+            assert g3 == {"1"} and "999" not in g3
+            g4 = canonicalize._attr_groups_with(text, "naked")
+            assert g4 == {"2"} and mm.call_count == 2
+
+        # _explicit_noreturn_names hits only once per (text, kinds).
+        canonicalize.clear_caches()
+        orig_header_parts = canonicalize._header_parts
+        with mock.patch.object(
+                canonicalize, "_header_parts",
+                side_effect=orig_header_parts) as hp:
+            e1 = canonicalize._explicit_noreturn_names(text)
+            c1 = hp.call_count
+            assert e1 == {"die"} and c1 > 0, (e1, c1)
+            e2 = canonicalize._explicit_noreturn_names(text)
+            assert e2 == {"die"} and hp.call_count == c1
+            e1.add("polluted")
+            e3 = canonicalize._explicit_noreturn_names(text)
+            assert e3 == {"die"} and "polluted" not in e3
+            e4 = canonicalize._explicit_noreturn_names(
+                text, kinds=("define",))
+            assert e4 == set() and hp.call_count > c1
+            assert canonicalize._explicit_noreturn_names(
+                text + "; other\n") == {"die"}
+
+        # _infer_noreturn_defines hits only once per full text content.
+        canonicalize.clear_caches()
+        orig_define_bodies = canonicalize._llvm_define_bodies
+        with mock.patch.object(
+                canonicalize, "_llvm_define_bodies",
+                side_effect=orig_define_bodies) as ldb:
+            i1 = canonicalize._infer_noreturn_defines(text)
+            c1 = ldb.call_count
+            assert i1 == {"f"} and c1 > 0, (i1, c1)
+            i2 = canonicalize._infer_noreturn_defines(text)
+            assert i2 == {"f"} and ldb.call_count == c1
+            i1.add("polluted")
+            i3 = canonicalize._infer_noreturn_defines(text)
+            assert i3 == {"f"} and "polluted" not in i3
+            i4 = canonicalize._infer_noreturn_defines(text + "; other\n")
+            assert i4 == {"f"} and ldb.call_count > c1
+    finally:
+        canonicalize.clear_caches()
+
+
+def test_cache_a4_bc_noreturn_failure_not_cached() -> None:
+    canonicalize.clear_caches()
+    align_mod = canonicalize.align_mod
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            bc = os.path.join(td, "nr.bc")
+            with open(bc, "w") as fh:
+                fh.write("dummy")
+            key = align_mod._bc_raw_cache_key(
+                bc, canonicalize.LLVM_DIS)
+            assert key is not None
+            good = (
+                "define void @die() {\n"
+                "entry:\n"
+                "  call void @abort()\n"
+                "  unreachable\n"
+                "}\n"
+            )
+            dis_calls = []
+
+            def fake_dis(path, llvm_dis=None, timeout=None):
+                dis_calls.append(path)
+                if len(dis_calls) == 1:
+                    return None
+                return good
+
+            with mock.patch.object(
+                    align_mod, "bc_disassembly", side_effect=fake_dis):
+                assert canonicalize._bc_noreturn_defines(bc) == set()
+                assert len(dis_calls) == 1
+                assert key not in canonicalize._BC_NORETURN_CACHE
+                # Recovery retries instead of reusing the failed result.
+                assert canonicalize._bc_noreturn_defines(bc) == {"die"}
+                assert len(dis_calls) == 2
+                assert key in canonicalize._BC_NORETURN_CACHE
+                assert canonicalize._bc_noreturn_defines(bc) == {"die"}
+                assert len(dis_calls) == 2
+
+            # A genuinely empty successful parse is still cached.
+            empty_bc = os.path.join(td, "empty.bc")
+            with open(empty_bc, "w") as fh:
+                fh.write("dummy2")
+            empty_key = align_mod._bc_raw_cache_key(
+                empty_bc, canonicalize.LLVM_DIS)
+            empty_calls = []
+
+            def fake_empty_dis(path, llvm_dis=None, timeout=None):
+                empty_calls.append(path)
+                return ""
+
+            with mock.patch.object(
+                    align_mod, "bc_disassembly",
+                    side_effect=fake_empty_dis):
+                assert canonicalize._bc_noreturn_defines(empty_bc) == set()
+                assert canonicalize._bc_noreturn_defines(empty_bc) == set()
+                assert len(empty_calls) == 1
+                assert empty_key in canonicalize._BC_NORETURN_CACHE
+    finally:
+        canonicalize.clear_caches()
+
+
+def test_cache_a5_bc_analysis_opt_failure_not_cached() -> None:
+    canonicalize.clear_caches()
+    align_mod = canonicalize.align_mod
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            bc = os.path.join(td, "opt.bc")
+            with open(bc, "w") as fh:
+                fh.write("dummy")
+            raw = (
+                "define i32 @helper(i32 %a, i32 %dead) {\n"
+                "entry:\n"
+                "  ret i32 %a\n"
+                "}\n"
+            )
+            key = canonicalize._bc_norm_cache_key(bc)
+            assert key is not None
+            opt_calls = []
+
+            def fake_opt(text, passes, suffix="in"):
+                opt_calls.append(passes)
+                if len(opt_calls) == 1:
+                    return False, "", "TimeoutExpired"
+                return True, text, ""
+
+            with mock.patch.object(
+                    align_mod, "bc_disassembly", return_value=raw), \
+                 mock.patch.object(
+                    canonicalize.cv2, "opt_pass", side_effect=fake_opt):
+                b1 = canonicalize._get_bc_analysis(bc)
+                assert b1 is not None and b1.opt_ok is False
+                assert len(opt_calls) == 1
+                assert key not in canonicalize._BC_NORM_CACHE
+                # After opt recovers, the bundle is recomputed and cached.
+                b2 = canonicalize._get_bc_analysis(bc)
+                assert b2 is not None and b2.opt_ok is True
+                assert len(opt_calls) == 2
+                assert key in canonicalize._BC_NORM_CACHE
+                b3 = canonicalize._get_bc_analysis(bc)
+                assert b3 is b2
+                assert len(opt_calls) == 2
+    finally:
+        canonicalize.clear_caches()
+
+
+def test_cache_a6_bc_file_and_tool_invalidation() -> None:
+    canonicalize.clear_caches()
+    align_mod = canonicalize.align_mod
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            bc = os.path.join(td, "x.bc")
+            with open(bc, "w") as fh:
+                fh.write("v1")
+            calls = []
+            outputs = iter((
+                "define i32 @one() {\n  ret i32 1\n}\n",
+                "define i32 @two() {\n  ret i32 2\n}\n",
+                "define i32 @three() {\n  ret i32 3\n}\n",
+                "define i32 @four() {\n  ret i32 4\n}\n",
+            ))
+
+            def fake_run(cmd, *a, **kw):
+                calls.append([str(x) for x in cmd])
+                return types.SimpleNamespace(
+                    returncode=0, stdout=next(outputs), stderr="")
+
+            tool1 = "/fake/llvm-dis-1"
+            tool2 = "/fake/llvm-dis-2"
+            with mock.patch.object(
+                    align_mod.subprocess, "run", side_effect=fake_run):
+                out1 = align_mod.bc_disassembly(bc, llvm_dis=tool1)
+                assert "define i32 @one" in out1 and len(calls) == 1
+                assert align_mod.bc_disassembly(
+                    bc, llvm_dis=tool1) == out1
+                assert len(calls) == 1
+                d1 = align_mod.bc_defines(bc, llvm_dis=tool1)
+                assert set(d1) == {"one"} and len(calls) == 1
+
+                # mtime change invalidates both disassembly and defines.
+                st = os.stat(bc)
+                os.utime(bc, ns=(st.st_atime_ns,
+                                 st.st_mtime_ns + 1_000_000_000))
+                out2 = align_mod.bc_disassembly(bc, llvm_dis=tool1)
+                assert "define i32 @two" in out2 and len(calls) == 2
+                d2 = align_mod.bc_defines(bc, llvm_dis=tool1)
+                assert set(d2) == {"two"} and len(calls) == 2
+
+                # size change with unchanged mtime also invalidates.
+                st2 = os.stat(bc)
+                with open(bc, "a") as fh:
+                    fh.write("more")
+                os.utime(bc, ns=(st2.st_atime_ns, st2.st_mtime_ns))
+                out3 = align_mod.bc_disassembly(bc, llvm_dis=tool1)
+                assert "define i32 @three" in out3 and len(calls) == 3
+                d3 = align_mod.bc_defines(bc, llvm_dis=tool1)
+                assert set(d3) == {"three"} and len(calls) == 3
+
+                # tool change invalidates even for the same file stat.
+                out4 = align_mod.bc_disassembly(bc, llvm_dis=tool2)
+                assert "define i32 @four" in out4 and len(calls) == 4
+                assert calls[-1][0] == tool2
+                d4 = align_mod.bc_defines(bc, llvm_dis=tool2)
+                assert set(d4) == {"four"} and len(calls) == 4
+    finally:
+        canonicalize.clear_caches()
+
+
+def test_cache_a7_verify_cached_message_stable_path() -> None:
+    canonicalize.clear_caches()
+    bad = "define void @a7_cache_bad() {\n  ret i32 1\n}\n"
+    seen = []
+
+    def fake_run(cmd, *a, **kw):
+        path = str(cmd[-1])
+        seen.append(path)
+        return types.SimpleNamespace(
+            returncode=1,
+            stderr=f"{path}: error: expected type\n",
+            stdout="")
+
+    try:
+        with mock.patch.object(
+                canonicalize.subprocess, "run", side_effect=fake_run):
+            ok1, msg1 = canonicalize.verify_text(bad)
+            assert not ok1
+            assert "<verify.ll>" in msg1, msg1
+            assert seen[0] not in msg1, msg1
+            assert not os.path.exists(seen[0])
+            ok2, msg2 = canonicalize.verify_text(bad)
+            assert (ok2, msg2) == (False, msg1)
+            assert len(seen) == 1
+            assert seen[0] not in msg2, msg2
+            ok3, msg3, rc3 = canonicalize.verify_ir_text(bad, "t")
+            assert not ok3 and rc3 == 1
+            assert "<verify.ll>" in msg3, msg3
+            assert seen[0] not in msg3, msg3
+            assert len(seen) == 1
+    finally:
+        canonicalize.clear_caches()
+
+
 if __name__ == "__main__":
     test_indirect_i64_args_to_ptr_return_unchanged()
     test_indirect_i64_to_i32_arg_and_i32_return_to_i64()
@@ -8427,6 +8941,13 @@ if __name__ == "__main__":
     test_sync_noreturn_declares_one_side_existing_c2()
     test_sync_noreturn_declares_comment_and_token_accuracy_c2()
     test_metadata_name_charset_strip_text_and_generic_line()
+    test_cache_a1_shared_bitcode_disassembly_and_bundle()
+    test_cache_a2_verify_shared_format_flags_and_timeout()
+    test_cache_a3_text_memoization_isolation_and_mutability()
+    test_cache_a4_bc_noreturn_failure_not_cached()
+    test_cache_a5_bc_analysis_opt_failure_not_cached()
+    test_cache_a6_bc_file_and_tool_invalidation()
+    test_cache_a7_verify_cached_message_stable_path()
     print("sem_equiv_canonicalize_test: all tests passed")
 
 
