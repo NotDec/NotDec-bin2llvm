@@ -1070,17 +1070,7 @@ bool joinState(State &target, const State &source) {
       ++it;
     }
   }
-  for (auto it = target.ValueOrigins.begin();
-       it != target.ValueOrigins.end();) {
-    auto sourceIt = source.ValueOrigins.find(it->first);
-    if (sourceIt == source.ValueOrigins.end() ||
-        sourceIt->second != it->second) {
-      it = target.ValueOrigins.erase(it);
-      changed = true;
-    } else {
-      ++it;
-    }
-  }
+  changed |= target.retainValueOrigins(source);
   return changed;
 }
 

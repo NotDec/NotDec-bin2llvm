@@ -4,15 +4,31 @@ namespace notdec::bin2llvm {
 
 std::optional<ValueOrigin> Analyzer::entryValueOrigin(llvm::Value *value,
                                               const State &state) const {
-    value = value->stripPointerCasts();
-    auto it = state.ValueOrigins.find(value);
-    if (it != state.ValueOrigins.end()) {
-      return it->second;
-    }
-    auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(value);
-    if (binary == nullptr || (binary->getOpcode() != llvm::Instruction::Add &&
-                              binary->getOpcode() != llvm::Instruction::Sub)) {
+    // 没有任何入口值来源记录时，下面的查询与 Add/Sub 递归都只能得到
+    // nullopt，直接早退（在 stripPointerCasts 之前）。
+    if (state.valueOriginsEmpty()) {
       return std::nullopt;
+    }
+    // LLVM 保证非指针类型上 stripPointerCasts() 恒等返回 this；显式按类型
+    // 跳过可省掉非指针值上不必要的调用/分支开销。
+    auto normalize = [](llvm::Value *candidate) -> llvm::Value * {
+      return candidate->getType()->isPointerTy()
+                 ? candidate->stripPointerCasts()
+                 : candidate;
+    };
+    value = normalize(value);
+
+    // 缓存只绑定到当前 State 地址与 ValueOrigins 版本号。ValueOrigins 的
+    // 任何修改都会分配新的单调递增版本号，因此这里既不会陈旧也不会 ABA。
+    if (EntryOriginMemoState != &state ||
+        EntryOriginMemoVersion != state.valueOriginsVersion()) {
+      EntryOriginMemo.clear();
+      EntryOriginMemoState = &state;
+      EntryOriginMemoVersion = state.valueOriginsVersion();
+    }
+    if (auto it = EntryOriginMemo.find(value);
+        it != EntryOriginMemo.end()) {
+      return it->second;
     }
 
     auto parseConstantOffset = [](llvm::Value *constant,
@@ -25,23 +41,100 @@ std::optional<ValueOrigin> Analyzer::entryValueOrigin(llvm::Value *value,
       return negate ? -value : value;
     };
 
-    if (auto origin = entryValueOrigin(binary->getOperand(0), state)) {
-      if (auto offset = parseConstantOffset(binary->getOperand(1),
-                                            binary->getOpcode() ==
-                                                llvm::Instruction::Sub)) {
-        origin->Offset += *offset;
-        return origin;
-      }
-    }
-    if (binary->getOpcode() == llvm::Instruction::Add) {
-      if (auto origin = entryValueOrigin(binary->getOperand(1), state)) {
-        if (auto offset = parseConstantOffset(binary->getOperand(0), false)) {
-          origin->Offset += *offset;
-          return origin;
+    // 迭代 DFS + memo 替代递归：与原递归完全相同的求值顺序与短路规则，
+    // 但共享 DAG 节点只求一次，且不会因深层 Add/Sub 链耗尽调用栈。
+    struct Frame {
+      llvm::Value *Key = nullptr;
+      llvm::BinaryOperator *Binary = nullptr;
+      // 1 = 等待/处理 operand0；2 = 等待/处理 operand1（仅 Add）。
+      unsigned Stage = 1;
+    };
+    llvm::SmallVector<Frame, 16> stack;
+    llvm::SmallPtrSet<const llvm::Value *, 8> visiting;
+    std::optional<ValueOrigin> pending;
+    bool hasPending = false;
+    llvm::Value *nextRaw = value;
+    while (true) {
+      if (!hasPending) {
+        llvm::Value *key = normalize(nextRaw);
+        if (auto it = EntryOriginMemo.find(key);
+            it != EntryOriginMemo.end()) {
+          pending = it->second;
+          hasPending = true;
+        } else if (const ValueOrigin *direct = state.valueOriginFor(key)) {
+          pending = *direct;
+          EntryOriginMemo[key] = pending;
+          hasPending = true;
+        } else {
+          auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(key);
+          if (binary == nullptr ||
+              (binary->getOpcode() != llvm::Instruction::Add &&
+               binary->getOpcode() != llvm::Instruction::Sub)) {
+            pending = std::nullopt;
+            EntryOriginMemo[key] = pending;
+            hasPending = true;
+          } else if (!visiting.insert(key).second) {
+            // 合法 SSA 的 Add/Sub 依赖无环；仅防御畸形输入死循环。
+            pending = std::nullopt;
+            hasPending = true;
+          } else {
+            Frame frame;
+            frame.Key = key;
+            frame.Binary = binary;
+            frame.Stage = 1;
+            stack.push_back(frame);
+            nextRaw = binary->getOperand(0);
+            continue;
+          }
         }
       }
+      if (stack.empty()) {
+        return pending;
+      }
+      Frame &frame = stack.back();
+      if (frame.Stage == 1) {
+        if (pending) {
+          if (auto offset = parseConstantOffset(
+                  frame.Binary->getOperand(1),
+                  frame.Binary->getOpcode() == llvm::Instruction::Sub)) {
+            ValueOrigin origin = *pending;
+            origin.Offset += *offset;
+            EntryOriginMemo[frame.Key] = origin;
+            visiting.erase(frame.Key);
+            stack.pop_back();
+            pending = std::move(origin);
+            hasPending = true;
+            continue;
+          }
+        }
+        if (frame.Binary->getOpcode() == llvm::Instruction::Add) {
+          frame.Stage = 2;
+          nextRaw = frame.Binary->getOperand(1);
+          hasPending = false;
+          continue;
+        }
+        EntryOriginMemo[frame.Key] = std::nullopt;
+        visiting.erase(frame.Key);
+        stack.pop_back();
+        pending = std::nullopt;
+        hasPending = true;
+        continue;
+      }
+      std::optional<ValueOrigin> result;
+      if (pending) {
+        if (auto offset =
+                parseConstantOffset(frame.Binary->getOperand(0), false)) {
+          ValueOrigin origin = *pending;
+          origin.Offset += *offset;
+          result = std::move(origin);
+        }
+      }
+      EntryOriginMemo[frame.Key] = result;
+      visiting.erase(frame.Key);
+      stack.pop_back();
+      pending = std::move(result);
+      hasPending = true;
     }
-    return std::nullopt;
   }
 
 RegisterOriginKind

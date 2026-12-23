@@ -3032,6 +3032,171 @@ bool testNarrowToWidePartialWriteCopyDoesNotCrash() {
                 "narrow-to-wide copy did not restrict ZMM0 write to low 128 bits");
 }
 
+// 共享 DAG 的 Add/Sub 偏移链（含较深链）仍必须正确追到入口寄存器值并
+// 精确抵消偏移，验证迭代化 + memo 后的 entryValueOrigin 语义与原递归一致。
+bool testSharedEntryOriginDagChainSummary() {
+  llvm::LLVMContext context;
+  llvm::Module module("summary-shared-entry-origin-dag", context);
+  attachTestAbi(module);
+  llvm::GlobalVariable *rbx = createRegisterGlobal(module, "RBX");
+  auto *i64 = llvm::Type::getInt64Ty(context);
+
+  auto *type = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+  llvm::Function *function = llvm::Function::Create(
+      type, llvm::GlobalValue::ExternalLinkage, "shared_entry_origin_dag",
+      module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  llvm::LoadInst *rbxEntry = loadRegister(builder, rbx, "RBX", "rbx.entry");
+
+  // 50 层共享上升链；多条下降链都引用同一个 up 节点，覆盖共享 DAG 节点
+  // 被反复查询的情形，并让总递归深度超过 100 层。
+  llvm::Value *up = rbxEntry;
+  for (int i = 0; i < 50; ++i) {
+    up = builder.CreateAdd(up, llvm::ConstantInt::get(i64, 1), "up");
+  }
+  llvm::Value *last = nullptr;
+  for (int chain = 0; chain < 6; ++chain) {
+    llvm::Value *down = up;
+    for (int i = 0; i < 50; ++i) {
+      down = builder.CreateSub(down, llvm::ConstantInt::get(i64, 1), "down");
+    }
+    last = down;
+  }
+  storeRegisterValue(builder, rbx, last, "RBX");
+  builder.CreateRetVoid();
+
+  auto summary = notdec::bin2llvm::runNativeRegisterSummary(module);
+  const auto *fn = functionSummary(summary, "shared_entry_origin_dag");
+  const auto *rbxSummary =
+      fn == nullptr ? nullptr : registerSummary(*fn, "RBX");
+  return expect(rbxSummary != nullptr, "missing DAG RBX summary") &&
+         expect(rbxSummary->MayBeEntry,
+                "shared DAG offset chain lost entry RBX value") &&
+         expect(!rbxSummary->MayBeDefined,
+                "shared DAG offset chain was treated as local definition") &&
+         expect(rbxSummary->MayUseEntry,
+                "shared DAG offset chain lost entry RBX read");
+}
+
+// 同块内先读入口值（并让 entryValueOrigin 缓存它），随后覆写该寄存器并
+// 重新读入：新读出的值绝不能被当成入口值，缓存必须严格随 ValueOrigins 失效。
+bool testEntryOriginCacheInvalidatedAfterRegisterOverwrite() {
+  llvm::LLVMContext context;
+  llvm::Module module("summary-entry-origin-overwrite", context);
+  attachTestAbi(module);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *rbx = createRegisterGlobal(module, "RBX");
+  auto *sink = new llvm::GlobalVariable(
+      module, llvm::Type::getInt64Ty(context), false,
+      llvm::GlobalValue::ExternalLinkage, nullptr, "sink");
+  auto *i64 = llvm::Type::getInt64Ty(context);
+
+  auto *type = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+  llvm::Function *function = llvm::Function::Create(
+      type, llvm::GlobalValue::ExternalLinkage,
+      "entry_origin_cache_overwrite", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  llvm::LoadInst *rspEntry = loadRegister(builder, rsp, "RSP", "rsp.entry");
+  llvm::Value *slotAddress =
+      builder.CreateAdd(rspEntry, llvm::ConstantInt::get(i64, -8, true));
+  llvm::Value *slot =
+      builder.CreateIntToPtr(slotAddress, llvm::PointerType::get(context, 0));
+  llvm::LoadInst *first = loadRegister(builder, rbx, "RBX", "rbx.first");
+  builder.CreateStore(first, slot);
+  storeRegister(builder, rbx, 42, "RBX");
+  // 覆盖保存槽，避免出口把 ABI Unaffected 的 RBX 当作隐式恢复。
+  builder.CreateStore(llvm::ConstantInt::get(i64, 7), slot);
+  llvm::LoadInst *after = loadRegister(builder, rbx, "RBX", "rbx.after");
+  builder.CreateStore(after, sink);
+  builder.CreateRetVoid();
+
+  auto summary = notdec::bin2llvm::runNativeRegisterSummary(module);
+  const auto *fn = functionSummary(summary, "entry_origin_cache_overwrite");
+  const auto *rbxSummary =
+      fn == nullptr ? nullptr : registerSummary(*fn, "RBX");
+  return expect(rbxSummary != nullptr, "missing overwrite RBX summary") &&
+         expect(rbxSummary->MayBeDefined,
+                "RBX overwrite was not marked defined") &&
+         expect(!rbxSummary->MayUseEntry,
+                "reload after overwrite returned stale entry origin");
+}
+
+// 分支汇合会从目标 State 的 ValueOrigins 中删掉仅一条路径存在的值；
+// 此前该值在左分支已被 memo 缓存。汇合后的 PHI 使用该值时必须重新查询并
+// 得到 nullopt，绝不能命中陈旧缓存把 RBX 记成入口读。
+// 入口的共有 RDI 入口读会被两分支继承并在 merge 后继续使用，因此 join
+// 删掉 RBX 的 ValueOrigin 后 ValueOrigins 仍非空，确保测试走到
+// ValueOriginsVersion 失效检查，而不是被 valueOriginsEmpty() 早退掩盖。
+bool testEntryOriginCacheInvalidatedAcrossJoin() {
+  llvm::LLVMContext context;
+  llvm::Module module("summary-entry-origin-join-invalidation", context);
+  attachTestAbi(module);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *rbx = createRegisterGlobal(module, "RBX");
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  auto *sink = new llvm::GlobalVariable(
+      module, llvm::Type::getInt64Ty(context), false,
+      llvm::GlobalValue::ExternalLinkage, nullptr, "sink");
+  auto *rdiSink = new llvm::GlobalVariable(
+      module, llvm::Type::getInt64Ty(context), false,
+      llvm::GlobalValue::ExternalLinkage, nullptr, "rdi.sink");
+  auto *i64 = llvm::Type::getInt64Ty(context);
+
+  auto *type = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+  llvm::Function *function = llvm::Function::Create(
+      type, llvm::GlobalValue::ExternalLinkage,
+      "entry_origin_cache_join_invalidation", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::BasicBlock *left =
+      llvm::BasicBlock::Create(context, "left", function);
+  llvm::BasicBlock *right =
+      llvm::BasicBlock::Create(context, "right", function);
+  llvm::BasicBlock *merge =
+      llvm::BasicBlock::Create(context, "merge", function);
+  llvm::IRBuilder<> entryBuilder(entry);
+  // 两分支共有且 merge 后继续观察的无关入口读：保证 join 只删掉 RBX 的
+  // ValueOrigin 后 ValueOrigins 仍非空，不会触发 valueOriginsEmpty() 早退。
+  llvm::LoadInst *rdiEntry =
+      loadRegister(entryBuilder, rdi, "RDI", "rdi.entry");
+  entryBuilder.CreateCondBr(entryBuilder.getTrue(), left, right);
+  llvm::IRBuilder<> leftBuilder(left);
+  llvm::LoadInst *rspEntry =
+      loadRegister(leftBuilder, rsp, "RSP", "rsp.entry");
+  llvm::Value *slotAddress =
+      leftBuilder.CreateAdd(rspEntry, llvm::ConstantInt::get(i64, -8, true));
+  llvm::Value *slot = leftBuilder.CreateIntToPtr(
+      slotAddress, llvm::PointerType::get(context, 0));
+  llvm::LoadInst *v = loadRegister(leftBuilder, rbx, "RBX", "rbx.left");
+  leftBuilder.CreateStore(v, slot);
+  leftBuilder.CreateStore(rdiEntry, rdiSink);
+  leftBuilder.CreateBr(merge);
+  llvm::IRBuilder<> rightBuilder(right);
+  rightBuilder.CreateStore(rdiEntry, rdiSink);
+  rightBuilder.CreateBr(merge);
+  llvm::IRBuilder<> mergeBuilder(merge);
+  llvm::PHINode *phi =
+      mergeBuilder.CreatePHI(i64, 2, "joined");
+  phi->addIncoming(v, left);
+  phi->addIncoming(llvm::ConstantInt::get(i64, 0), right);
+  mergeBuilder.CreateStore(phi, sink);
+  mergeBuilder.CreateStore(rdiEntry, rdiSink);
+  mergeBuilder.CreateRetVoid();
+
+  auto summary = notdec::bin2llvm::runNativeRegisterSummary(module);
+  const auto *fn =
+      functionSummary(summary, "entry_origin_cache_join_invalidation");
+  const auto *rbxSummary =
+      fn == nullptr ? nullptr : registerSummary(*fn, "RBX");
+  return expect(rbxSummary != nullptr, "missing join RBX summary") &&
+         expect(!rbxSummary->MayUseEntry,
+                "join-erased ValueOrigin returned stale cached entry origin");
+}
+
 int main() {
   bool ok = true;
   ok &= testKilledReadDoesNotBecomeInput();
@@ -3083,5 +3248,8 @@ int main() {
   ok &= testO0CallerSavedEntryForwardedToOutgoingStackIsLocalDefinition();
   ok &= testWideToNarrowPartialWriteCopyDoesNotCrash();
   ok &= testNarrowToWidePartialWriteCopyDoesNotCrash();
+  ok &= testSharedEntryOriginDagChainSummary();
+  ok &= testEntryOriginCacheInvalidatedAfterRegisterOverwrite();
+  ok &= testEntryOriginCacheInvalidatedAcrossJoin();
   return ok ? EXIT_SUCCESS : EXIT_FAILURE;
 }

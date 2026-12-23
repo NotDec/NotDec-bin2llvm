@@ -298,17 +298,16 @@ State Analyzer::transferBlock(llvm::BasicBlock &block, State state) {
   }
 
 void Analyzer::pruneBlockLocalValueFacts(llvm::BasicBlock &block, State &state) const {
-    if (state.ValueOrigins.empty()) {
+    if (state.valueOriginsEmpty()) {
       return;
     }
     for (llvm::Instruction &inst : block) {
-      auto it = state.ValueOrigins.find(&inst);
-      if (it != state.ValueOrigins.end() &&
+      if (state.valueOriginFor(&inst) != nullptr &&
           CrossBlockValues.count(&inst) == 0) {
-        state.ValueOrigins.erase(it);
+        state.eraseValueOrigin(&inst);
       }
     }
-  }
+}
 
 void Analyzer::transferInstruction(llvm::Instruction &inst, State &state) {
     // 入口值的窄拷贝证据：直接值、以及 zext/trunc 后的值（mov %esi,%edx
@@ -408,12 +407,12 @@ void Analyzer::transferInstruction(llvm::Instruction &inst, State &state) {
         }
         if (pureEntryValue) {
           if (access.Unit->Global != stackPointerGlobal()) {
-            state.ValueOrigins[load] =
-                ValueOrigin{access.Unit->Global, 0,
-                            fullRegisterMask(access.Unit->Global)};
+            state.setValueOrigin(
+                load, ValueOrigin{access.Unit->Global, 0,
+                                  fullRegisterMask(access.Unit->Global)});
           }
         } else {
-          state.ValueOrigins.erase(load);
+          state.eraseValueOrigin(load);
         }
         // 只把"与函数地址比较"算作跨块的消费证据。`loadValueIsMovedAway`
         // （读到值后搬到栈上）跨块传播会误伤 spill/reload：编译器把寄存器
@@ -445,12 +444,14 @@ void Analyzer::transferInstruction(llvm::Instruction &inst, State &state) {
               storeIt->second.SizeBytes != 0) {
             bits = std::min(bits, storeIt->second.SizeBytes * 8);
           }
-          state.ValueOrigins[load] = ValueOrigin{
-              saved->second, 0,
-              bits == width ? fullRegisterMask(saved->second)
-                            : registerRangeMask(saved->second, 0, bits)};
+          state.setValueOrigin(
+              load, ValueOrigin{saved->second, 0,
+                                bits == width
+                                    ? fullRegisterMask(saved->second)
+                                    : registerRangeMask(saved->second, 0,
+                                                        bits)});
         } else {
-          state.ValueOrigins.erase(load);
+          state.eraseValueOrigin(load);
         }
       }
       return;
@@ -459,7 +460,7 @@ void Analyzer::transferInstruction(llvm::Instruction &inst, State &state) {
       RegisterAccess access = registerStore(*store, Units);
       if (access.Unit != nullptr) {
         if (isIgnored(*access.Unit, Options)) {
-          state.ValueOrigins.erase(store);
+          state.eraseValueOrigin(store);
           return;
         }
         if (isKeepHighPartialStoreValue(store->getValueOperand(),
@@ -469,7 +470,7 @@ void Analyzer::transferInstruction(llvm::Instruction &inst, State &state) {
           setFullRegisterOrigin(state, access.Unit->Global,
                                 RegisterOriginKind::Mixed);
           state.EntryCopies.erase(access.Unit->Global);
-          state.ValueOrigins.erase(store);
+          state.eraseValueOrigin(store);
           return;
         }
         std::optional<ValueOrigin> origin =
@@ -532,7 +533,7 @@ void Analyzer::transferInstruction(llvm::Instruction &inst, State &state) {
                 hasFloatWriteMetadata(*store));
           }
         }
-        state.ValueOrigins.erase(store);
+        state.eraseValueOrigin(store);
         return;
       }
       if (std::optional<StackSlotKey> slot =
@@ -634,8 +635,8 @@ void Analyzer::transferInstruction(llvm::Instruction &inst, State &state) {
               if (isNonNullComparisonConsumer(*call)) {
                 state.ConsumedLocals.insert(partialRead->Global);
               }
-              state.ValueOrigins[&inst] =
-                  ValueOrigin{partialRead->Global, 0, readMask};
+              state.setValueOrigin(
+                  &inst, ValueOrigin{partialRead->Global, 0, readMask});
               return;
             }
           }
@@ -650,13 +651,13 @@ void Analyzer::transferInstruction(llvm::Instruction &inst, State &state) {
             state.ConsumedLocals.insert(partialRead->Global);
           }
           if (pureEntryValue) {
-            state.ValueOrigins[&inst] =
-                ValueOrigin{partialRead->Global, 0, readMask};
+            state.setValueOrigin(
+                &inst, ValueOrigin{partialRead->Global, 0, readMask});
           } else {
-            state.ValueOrigins.erase(&inst);
+            state.eraseValueOrigin(&inst);
           }
         } else {
-          state.ValueOrigins.erase(&inst);
+          state.eraseValueOrigin(&inst);
         }
         return;
       }
@@ -696,7 +697,7 @@ void Analyzer::transferInstruction(llvm::Instruction &inst, State &state) {
               restoreRegister(state, partial->Global, writeMask);
               setRegisterOrigin(state, partial->Global, writeMask,
                                 RegisterOriginKind::Entry);
-              state.ValueOrigins.erase(&inst);
+              state.eraseValueOrigin(&inst);
               return;
             }
           }
@@ -751,7 +752,7 @@ void Analyzer::transferInstruction(llvm::Instruction &inst, State &state) {
             }
           }
         }
-        state.ValueOrigins.erase(&inst);
+        state.eraseValueOrigin(&inst);
         return;
       }
     }

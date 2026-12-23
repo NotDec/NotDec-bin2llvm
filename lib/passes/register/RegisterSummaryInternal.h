@@ -13,6 +13,7 @@
 #include "notdec-bin2llvm/passes/vararg/NativeVarArgRewrite.h"
 
 #include "llvm/ADT/APInt.h"
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
@@ -32,6 +33,8 @@
 #include "llvm/Support/raw_ostream.h"
 
 #include <algorithm>
+#include <atomic>
+#include <cstdint>
 #include <deque>
 #include <functional>
 #include <limits>
@@ -140,9 +143,48 @@ struct State {
     }
   };
   std::map<StackSlotKey, StackSlotStoreInfo> StackSlotStores;
-  // SSA values known to be a function-entry register plus a constant offset.
-  // Offset 0 is also used for saved register values loaded back from stack.
-  std::map<llvm::Value *, ValueOrigin> ValueOrigins;
+  // entryValueOrigin 缓存的版本号。ValueOrigins 的每次实际修改都通过
+  // setValueOrigin/eraseValueOrigin/retainValueOrigins 从全局单调计数器取
+  // 一个新版本号；State 的拷贝/移动/赋值保持版本号不变（内容完全相同）。
+  // 因此任意两个相同版本号的状态必然拥有相同的 ValueOrigins 内容，缓存
+  // 不会因对象地址复用或重新赋值而读到旧结果。
+  uint64_t valueOriginsVersion() const { return ValueOriginsVersion; }
+  bool valueOriginsEmpty() const { return ValueOrigins.empty(); }
+  const ValueOrigin *valueOriginFor(llvm::Value *value) const {
+    auto it = ValueOrigins.find(value);
+    return it == ValueOrigins.end() ? nullptr : &it->second;
+  }
+  void setValueOrigin(llvm::Value *value, ValueOrigin origin) {
+    auto it = ValueOrigins.find(value);
+    if (it != ValueOrigins.end() && it->second == origin) {
+      return;
+    }
+    ValueOrigins[value] = std::move(origin);
+    bumpValueOriginsVersion();
+  }
+  void eraseValueOrigin(llvm::Value *value) {
+    if (ValueOrigins.erase(value) != 0) {
+      bumpValueOriginsVersion();
+    }
+  }
+  // joinState 的 ValueOrigins 交集（只保留 source 也有且相等的条目）。
+  bool retainValueOrigins(const State &source) {
+    bool changed = false;
+    for (auto it = ValueOrigins.begin(); it != ValueOrigins.end();) {
+      auto sourceIt = source.ValueOrigins.find(it->first);
+      if (sourceIt == source.ValueOrigins.end() ||
+          sourceIt->second != it->second) {
+        it = ValueOrigins.erase(it);
+        changed = true;
+      } else {
+        ++it;
+      }
+    }
+    if (changed) {
+      bumpValueOriginsVersion();
+    }
+    return changed;
+  }
   bool operator==(const State &other) const {
     return Reachable == other.Reachable &&
            EndsInNoReturn == other.EndsInNoReturn && Cells == other.Cells &&
@@ -156,6 +198,20 @@ struct State {
     return Reachable == other.Reachable &&
            EndsInNoReturn == other.EndsInNoReturn && Cells == other.Cells;
   }
+
+private:
+  static uint64_t nextValueOriginsVersion() {
+    static std::atomic<uint64_t> counter{0};
+    return ++counter;
+  }
+  void bumpValueOriginsVersion() {
+    ValueOriginsVersion = nextValueOriginsVersion();
+  }
+  // SSA values known to be a function-entry register plus a constant offset.
+  // Offset 0 is also used for saved register values loaded back from stack.
+  // 所有写/擦除必须走上面的辅助函数，保证版本号严格同步。
+  std::map<llvm::Value *, ValueOrigin> ValueOrigins;
+  uint64_t ValueOriginsVersion = 0;
 };
 
 struct FunctionEffect {
@@ -580,6 +636,12 @@ private:
                    std::unique_ptr<NativeStackAddressAnalysis>>
       StackAddressAnalyses;
   mutable std::map<llvm::Function *, std::set<StackSlotKey>> StackAdjustmentSlots;
+  // entryValueOrigin 的纯缓存：只对最近一次查询的 (State*, ValueOrigins
+  // 版本号) 有效；任一变化都整体失效。缓存不随 State 拷贝，State 体积不变。
+  mutable llvm::DenseMap<const llvm::Value *, std::optional<ValueOrigin>>
+      EntryOriginMemo;
+  mutable const State *EntryOriginMemoState = nullptr;
+  mutable uint64_t EntryOriginMemoVersion = 0;
   static const FunctionLiveness EmptyLiveness;
 };
 
