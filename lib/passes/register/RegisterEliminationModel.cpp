@@ -699,6 +699,68 @@ static bool loadIsHoistableWithinBlock(const llvm::LoadInst &load) {
   return false;
 }
 
+// 纯直接寄存器全局 PHI 的正例护栏：merge 块里该 load 只读取
+// incomingGlobals 中的寄存器全局。若 load 前的同块指令不写这些全局（也
+// 不通过调用/trap/fence/atomic/volatile/未知指针内存访问改变状态），把
+// 每个入边的寄存器 load 提前到前驱块末是等价的：
+//   * 非 atomic/非 volatile 的 load 不修改任何寄存器全局；
+//   * 目标是另一个直接寄存器全局的普通 store 与 incomingGlobals 是不同
+//     的 LLVM 全局对象，绝不别名；
+//   * 其余内存访问（未知指针 store、notdec.partial_write、普通 call 等）
+//     以及 trap/除零/不返回/fence/atomic/volatile 一律保守拒绝。
+static bool loadIsHoistableWithinBlockForRegisterPhi(
+    const llvm::LoadInst &load,
+    const llvm::SmallPtrSetImpl<llvm::GlobalVariable *> &incomingGlobals,
+    const std::map<llvm::GlobalVariable *, RegisterUnit> &units) {
+  if (load.isVolatile() || load.isAtomic()) {
+    return false;
+  }
+  for (const llvm::Instruction &inst : *load.getParent()) {
+    if (&inst == &load) {
+      return true;
+    }
+    if (inst.isTerminator() || inst.isEHPad()) {
+      return false;
+    }
+    if (auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+      if (store->isVolatile() || store->isAtomic()) {
+        return false;
+      }
+      llvm::GlobalVariable *global =
+          registerGlobalFromValue(
+              const_cast<llvm::Value *>(store->getPointerOperand()), units);
+      if (global == nullptr || incomingGlobals.contains(global)) {
+        return false;
+      }
+      continue;
+    }
+    if (auto *otherLoad = llvm::dyn_cast<llvm::LoadInst>(&inst)) {
+      if (otherLoad->isVolatile() || otherLoad->isAtomic()) {
+        return false;
+      }
+      continue;
+    }
+    if (inst.mayReadOrWriteMemory() || inst.mayThrow() ||
+        llvm::isa<llvm::CallBase>(&inst) ||
+        llvm::isa<llvm::FenceInst>(&inst)) {
+      return false;
+    }
+    switch (inst.getOpcode()) {
+    case llvm::Instruction::SDiv:
+    case llvm::Instruction::UDiv:
+    case llvm::Instruction::SRem:
+    case llvm::Instruction::URem:
+      return false;
+    default:
+      break;
+    }
+    if (!llvm::isGuaranteedToTransferExecutionToSuccessor(&inst)) {
+      return false;
+    }
+  }
+  return false;
+}
+
 // 终结指令必须无副作用、无内存读写、不抛异常，也不是 call/invoke/callbr；
 // 否则把 load 插到它前面会读到调用前旧值或引入 use-before-def。
 static bool terminatorIsPureForHoist(const llvm::Instruction *terminator) {
@@ -951,9 +1013,6 @@ uint64_t canonicalizeRegisterPointerPhiLoads(
     if (pointerPhi == nullptr || pointerPhi->getParent() != load->getParent()) {
       continue;
     }
-    if (!loadIsHoistableWithinBlock(*load)) {
-      continue;
-    }
 
     const unsigned incomingCount = pointerPhi->getNumIncomingValues();
     if (incomingCount == 0) {
@@ -983,6 +1042,20 @@ uint64_t canonicalizeRegisterPointerPhiLoads(
     // 至少要暴露一条寄存器读才有规整价值；无寄存器入边的普通指针 PHI 保持
     // 原样，避免无意义改写内存访问形态。
     if (!canRewrite || !anyRegisterPointer) {
+      continue;
+    }
+    if (allDirectRegisterGlobals) {
+      llvm::SmallPtrSet<llvm::GlobalVariable *, 8> incomingGlobalSet;
+      for (llvm::GlobalVariable *global : incomingGlobals) {
+        if (global != nullptr) {
+          incomingGlobalSet.insert(global);
+        }
+      }
+      if (!loadIsHoistableWithinBlockForRegisterPhi(*load, incomingGlobalSet,
+                                                    units)) {
+        continue;
+      }
+    } else if (!loadIsHoistableWithinBlock(*load)) {
       continue;
     }
     for (unsigned index = 0; index < incomingCount && canRewrite; ++index) {

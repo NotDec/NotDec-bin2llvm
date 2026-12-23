@@ -1,4 +1,5 @@
 #include "RegisterTestHarness.h"
+#include "../lib/passes/register/RegisterModel.h"
 
 #include "notdec-bin2llvm/intrinsics/NativeRegisterBoundary.h"
 #include "notdec-bin2llvm/passes/register/NativeLocalRegisterSSA.h"
@@ -8,6 +9,12 @@
 
 #include <map>
 #include <string>
+
+namespace notdec::bin2llvm {
+uint64_t canonicalizeRegisterPointerPhiLoads(
+    llvm::Module &module,
+    const std::map<llvm::GlobalVariable *, RegisterUnit> &units);
+} // namespace notdec::bin2llvm
 
 namespace {
 
@@ -3270,6 +3277,276 @@ bool testMixedPointerPhiDivisionBeforeLoadRejected() {
                   "module failed verifier after division mixed phi test");
 }
 
+// 纯直接寄存器 PHI：merge 块在 load(phi ptr @R14, @R15) 之前只读取其它
+// 寄存器（load @RAX）并写入不在 incomingGlobals 中的直接寄存器全局
+// （store @RDI/@RSI）。不同寄存器全局在 LLVM IR 中互不别名，这些指令不
+// 改变 @R14/@R15，load 必须能前移为 `.regphi`。
+bool testCanonicalizeRegisterPointerPhiLoadAcrossOtherRegisterAccesses() {
+  llvm::LLVMContext context;
+  llvm::Module module("local-ssa-register-phi-other-register-access", context);
+  attachTestAbi(module);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  auto *voidType = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rsi = createRegisterGlobal(module, "RSI");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  llvm::GlobalVariable *r14 = createRegisterGlobal(module, "R14");
+  llvm::GlobalVariable *r15 = createRegisterGlobal(module, "R15");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "register_phi_other_access_sink");
+  llvm::Function *function = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "register_phi_other_access_user", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::BasicBlock *leftPred =
+      llvm::BasicBlock::Create(context, "left_pred", function);
+  llvm::BasicBlock *rightPred =
+      llvm::BasicBlock::Create(context, "right_pred", function);
+  llvm::BasicBlock *merge =
+      llvm::BasicBlock::Create(context, "merge", function);
+
+  llvm::IRBuilder<> builder(entry);
+  llvm::Value *arg = loadRegister(builder, rdi, "RDI", "arg");
+  llvm::Value *condition = builder.CreateICmpNE(
+      arg, llvm::ConstantInt::get(i64Type, 0), "condition");
+  builder.CreateCondBr(condition, leftPred, rightPred);
+
+  builder.SetInsertPoint(leftPred);
+  llvm::Value *leftValue = builder.CreateAdd(
+      arg, llvm::ConstantInt::get(i64Type, 11), "left.value");
+  storeRegister(builder, r14, leftValue, "R14");
+  builder.CreateBr(merge);
+
+  builder.SetInsertPoint(rightPred);
+  llvm::Value *rightValue = builder.CreateAdd(
+      arg, llvm::ConstantInt::get(i64Type, 23), "right.value");
+  storeRegister(builder, r15, rightValue, "R15");
+  builder.CreateBr(merge);
+
+  builder.SetInsertPoint(merge);
+  llvm::PHINode *pointerPhi =
+      builder.CreatePHI(ptrType, 2, "selected.pointer");
+  pointerPhi->addIncoming(r14, leftPred);
+  pointerPhi->addIncoming(r15, rightPred);
+  builder.CreateStore(llvm::ConstantInt::get(i64Type, 0x1234), rdi);
+  llvm::Value *savedRax = builder.CreateLoad(i64Type, rax, "saved.rax");
+  builder.CreateStore(savedRax, rsi);
+  llvm::LoadInst *load = builder.CreateAlignedLoad(
+      i64Type, pointerPhi, llvm::Align(4), "selected.value");
+  builder.CreateStore(load, sink);
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::RegisterUnitMap units =
+      notdec::bin2llvm::collectRegisterUnits(module);
+  uint64_t rewritten =
+      notdec::bin2llvm::canonicalizeRegisterPointerPhiLoads(module, units);
+  llvm::Function *rewrittenFunction =
+      module.getFunction("register_phi_other_access_user");
+  bool ok = expect(rewrittenFunction != nullptr,
+                   "register phi other access user missing");
+  if (rewrittenFunction == nullptr) {
+    return false;
+  }
+  ok &= expect(rewritten == 1,
+               "direct register phi load was not canonicalized across stores "
+               "to other register globals");
+  ok &= expect(!hasLoadFromPhiPointer(*rewrittenFunction),
+               "direct register phi load was not hoisted across stores to "
+               "other register globals");
+  llvm::PHINode *regPhi = nullptr;
+  for (llvm::Instruction &inst : llvm::instructions(*rewrittenFunction)) {
+    auto *phi = llvm::dyn_cast<llvm::PHINode>(&inst);
+    if (phi != nullptr && phi->getName().contains(".regphi")) {
+      regPhi = phi;
+    }
+  }
+  ok &= expect(regPhi != nullptr && regPhi->getNumIncomingValues() == 2,
+               "hoisted direct register phi load did not become .regphi");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after direct register phi other "
+                   "register access test");
+}
+
+// 负例：merge 块在 load(phi ptr @R14, @R15) 之前写入 incomingGlobals 中的
+// @R14，提前 load 会读到旧值，必须拒绝。
+bool testRegisterPointerPhiLoadAcrossIncomingStoreRejected() {
+  llvm::LLVMContext context;
+  llvm::Module module("local-ssa-register-phi-incoming-store", context);
+  attachTestAbi(module);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  auto *voidType = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *r14 = createRegisterGlobal(module, "R14");
+  llvm::GlobalVariable *r15 = createRegisterGlobal(module, "R15");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "register_phi_incoming_store_sink");
+  llvm::Function *function = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "register_phi_incoming_store_user", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::BasicBlock *leftPred =
+      llvm::BasicBlock::Create(context, "left_pred", function);
+  llvm::BasicBlock *rightPred =
+      llvm::BasicBlock::Create(context, "right_pred", function);
+  llvm::BasicBlock *merge =
+      llvm::BasicBlock::Create(context, "merge", function);
+
+  llvm::IRBuilder<> builder(entry);
+  llvm::Value *arg = loadRegister(builder, rdi, "RDI", "arg");
+  llvm::Value *condition = builder.CreateICmpNE(
+      arg, llvm::ConstantInt::get(i64Type, 0), "condition");
+  builder.CreateCondBr(condition, leftPred, rightPred);
+
+  builder.SetInsertPoint(leftPred);
+  storeRegister(builder, r14, arg, "R14");
+  builder.CreateBr(merge);
+
+  builder.SetInsertPoint(rightPred);
+  storeRegister(builder, r15, arg, "R15");
+  builder.CreateBr(merge);
+
+  builder.SetInsertPoint(merge);
+  llvm::PHINode *pointerPhi =
+      builder.CreatePHI(ptrType, 2, "selected.pointer");
+  pointerPhi->addIncoming(r14, leftPred);
+  pointerPhi->addIncoming(r15, rightPred);
+  builder.CreateStore(llvm::ConstantInt::get(i64Type, 0x5678), r14);
+  llvm::LoadInst *load = builder.CreateAlignedLoad(
+      i64Type, pointerPhi, llvm::Align(4), "selected.value");
+  builder.CreateStore(load, sink);
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::RegisterUnitMap units =
+      notdec::bin2llvm::collectRegisterUnits(module);
+  uint64_t rewritten =
+      notdec::bin2llvm::canonicalizeRegisterPointerPhiLoads(module, units);
+  llvm::Function *rewrittenFunction =
+      module.getFunction("register_phi_incoming_store_user");
+  bool ok =
+      expect(rewrittenFunction != nullptr,
+             "incoming store register phi user missing");
+  if (rewrittenFunction == nullptr) {
+    return false;
+  }
+  ok &= expect(rewritten == 0,
+               "direct register phi load was canonicalized across a store to "
+               "an incoming register global");
+  ok &= expect(
+      hasLoadFromPhiPointer(*rewrittenFunction),
+      "direct register phi load was hoisted across a store to an incoming "
+      "register global");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after incoming register store "
+                   "guard test");
+}
+
+// 负例：merge 块在 load(phi ptr @R14, @R15) 之前有未知指针 store 或普通
+// call，必须保守拒绝前移。
+bool testRegisterPointerPhiLoadAcrossUnknownStoreOrCallRejected() {
+  for (bool useCall : {false, true}) {
+    llvm::LLVMContext context;
+    llvm::Module module("local-ssa-register-phi-side-effect", context);
+    attachTestAbi(module);
+    auto *i64Type = llvm::Type::getInt64Ty(context);
+    auto *ptrType = llvm::PointerType::get(context, 0);
+    auto *voidType =
+        llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+    llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+    llvm::GlobalVariable *r14 = createRegisterGlobal(module, "R14");
+    llvm::GlobalVariable *r15 = createRegisterGlobal(module, "R15");
+    auto *sink = new llvm::GlobalVariable(
+        module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+        "register_phi_side_effect_sink");
+    llvm::Function *effectCall = nullptr;
+    if (useCall) {
+      effectCall = llvm::Function::Create(
+          voidType, llvm::GlobalValue::ExternalLinkage,
+          "register_phi_effect_call", module);
+    }
+    llvm::Function *function = llvm::Function::Create(
+        voidType, llvm::GlobalValue::InternalLinkage,
+        useCall ? "register_phi_call_user" : "register_phi_store_user",
+        module);
+    llvm::BasicBlock *entry =
+        llvm::BasicBlock::Create(context, "entry", function);
+    llvm::BasicBlock *leftPred =
+        llvm::BasicBlock::Create(context, "left_pred", function);
+    llvm::BasicBlock *rightPred =
+        llvm::BasicBlock::Create(context, "right_pred", function);
+    llvm::BasicBlock *merge =
+        llvm::BasicBlock::Create(context, "merge", function);
+
+    llvm::IRBuilder<> builder(entry);
+    llvm::Value *arg = loadRegister(builder, rdi, "RDI", "arg");
+    llvm::Value *condition = builder.CreateICmpNE(
+        arg, llvm::ConstantInt::get(i64Type, 0), "condition");
+    llvm::AllocaInst *unknownSlot =
+        useCall ? nullptr
+                : builder.CreateAlloca(i64Type, nullptr, "unknown.slot");
+    builder.CreateCondBr(condition, leftPred, rightPred);
+
+    builder.SetInsertPoint(leftPred);
+    builder.CreateBr(merge);
+
+    builder.SetInsertPoint(rightPred);
+    builder.CreateBr(merge);
+
+    builder.SetInsertPoint(merge);
+    llvm::PHINode *pointerPhi =
+        builder.CreatePHI(ptrType, 2, "selected.pointer");
+    pointerPhi->addIncoming(r14, leftPred);
+    pointerPhi->addIncoming(r15, rightPred);
+    if (useCall) {
+      builder.CreateCall(effectCall);
+    } else {
+      builder.CreateStore(llvm::ConstantInt::get(i64Type, 0x9abc),
+                          unknownSlot);
+    }
+    llvm::LoadInst *load = builder.CreateAlignedLoad(
+        i64Type, pointerPhi, llvm::Align(4), "selected.value");
+    builder.CreateStore(load, sink);
+    builder.CreateRetVoid();
+
+    notdec::bin2llvm::RegisterUnitMap units =
+        notdec::bin2llvm::collectRegisterUnits(module);
+    uint64_t rewritten =
+        notdec::bin2llvm::canonicalizeRegisterPointerPhiLoads(module, units);
+    llvm::Function *rewrittenFunction = module.getFunction(
+        useCall ? "register_phi_call_user" : "register_phi_store_user");
+    bool ok = expect(rewrittenFunction != nullptr,
+                     "side-effect register phi user missing");
+    if (rewrittenFunction == nullptr) {
+      return false;
+    }
+    ok &= expect(rewritten == 0,
+                 useCall
+                     ? "direct register phi load was canonicalized across a "
+                       "call"
+                     : "direct register phi load was canonicalized across a "
+                       "store to an unknown pointer");
+    ok &= expect(
+        hasLoadFromPhiPointer(*rewrittenFunction),
+        useCall ? "direct register phi load was hoisted across a call"
+                : "direct register phi load was hoisted across a store to an "
+                  "unknown pointer");
+    ok &= verifyOk(
+        module,
+        "module failed verifier after register phi side-effect guard test");
+    if (!ok) {
+      return false;
+    }
+  }
+  return true;
+}
+
 // B4：混合 select 的寄存器侧 @RAX align 1 不满足 load align 8，必须拒绝拆分。
 bool testMixedSelectInsufficientRegisterAlignmentNotSplit() {
   llvm::LLVMContext context;
@@ -4385,6 +4662,9 @@ int main() {
   ok &= testMixedPointerPhiCallBrPredecessorRejected();
   ok &= testMixedPointerPhiRegisterCriticalEdgeRejected();
   ok &= testMixedPointerPhiDivisionBeforeLoadRejected();
+  ok &= testCanonicalizeRegisterPointerPhiLoadAcrossOtherRegisterAccesses();
+  ok &= testRegisterPointerPhiLoadAcrossIncomingStoreRejected();
+  ok &= testRegisterPointerPhiLoadAcrossUnknownStoreOrCallRejected();
   ok &= testMixedSelectInsufficientRegisterAlignmentNotSplit();
   ok &= testMixedSelectExternWeakRegisterNotSplit();
   ok &= testCanonicalizeMixedPhiSelectIncomingWorklist();
