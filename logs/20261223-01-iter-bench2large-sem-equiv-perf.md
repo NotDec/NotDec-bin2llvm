@@ -1,0 +1,132 @@
+# 2026-12-23 迭代记录：71ad9c8 全量复验、bench2-large 18 件拓展、C9 根因调研与性能优化
+
+## 用户原始 Prompt（摘要）
+> 1. **A1**：在最新 `main`（`71ad9c8`）重建 `notdec-native-llvm` 并生成不可变快照；刷新三套静态基准（x86_64 `gcc13` 428 / AArch64 106 / MSVC x64 165），更新 `runs/latest` 与 `PROGRESS.md`。
+> 2. **A2**：新建干净全量 `clang22` 428 Alive2 语义等价 run（主口径无 hints、默认 `unroll=2`），保留历史 run，更新 `runs/latest-clang22` 与 `PROGRESS.md`；与 `4cca985` 的 34 NEQ 做逐函数对比，核验 21 处收敛、检查零回归（含 `ERROR +59` / `SKIP -74` 来源核查），新暴露项按流程分诊/修复。
+> 3. **B3**：使用已有 `bench2-large` 资产（18 件大二进制），现场生成并缓存缺失 ddisasm GTIRB，跑一次全量 large 基准，汇报每 case verify/reads/unknown/耗时与 Top 慢点，修简单明确缺陷、记录复杂项。
+> 4. **B4**：只读调查 C9 拆分后的第一步：`Os/factor::prime_p` 为何多出第 2 返回槽，给出精确根因与结论（涉及算法/分析步骤的走 `messages.md`）。
+> 5. **C5**：对耗时最长环节做 profiling（`bench2-large` 大件 ddisasm/lift/audit 与 `clang22` sem-equiv 耗时分布），低风险不改算法/oracle 口径的优化走“独立只读复审 → APPROVE → 合流”并做前后对比；涉及算法/oracle 口径的写入规划并登记 `worktrees/messages.md`。
+
+---
+
+## 一、A1：`main` (`71ad9c8`) 快照与三套静态基准刷新（699/699 零回归）
+
+- **不可变快照**：`/tmp/notdec-native-llvm-71ad9c8`（`615,900,856` B，SHA-256 `1a06be9993c772d3f23a3939f1885af3d5d34e5796999de56168a434cc14649b`）。
+- **已更新**：`runs/latest -> 20261223-clean-gcc13-all107-71ad9c8` 与 `/sn640/NotDec-bin2llvm-Bench/PROGRESS.md`。
+
+| 基准 | Run ID | wall(s) | cases | verify_ok | unknown | 0-read | total_reads | unobserved | 与 `4cca985` 对比 |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---|
+| x86_64 `gcc13` | `20261223-clean-gcc13-all107-71ad9c8` | 32.88 | 428 | 428 | 0 | 400/428 | 355 | 0 | 0 case 变化，零回归 |
+| AArch64 | `20261223-clean-aarch64-all106-71ad9c8` | 28.66 | 106 | 106 | 0 | 91/106 | 25 | 0 | 0 case 变化，零回归 |
+| MSVC x64 | `20261223-clean-msvc2022-x64-all55-71ad9c8` | 8.47 | 165 | 165 | 0 | 159/165 | 8 | 0 | 0 case 变化，零回归 |
+
+---
+
+## 二、A2：干净全量 `clang22` 428 Alive2 语义等价基准与回归收口
+
+- **Run ID**：`20261223-clean-clang22-all107-sem-equiv-71ad9c8`（`428/428` cases OK，`verify_fail=0`；已更新 `runs/latest-clang22` 与 `PROGRESS.md`；保留历史 `de452b0`/`e29577a`/`4cca985`/`2f52fc5`）。
+- 完整逐函数对比：`/tmp/clang22-71ad9c8-vs-4cca985-triage.md`；完整 5×5 状态转移矩阵：`/tmp/clang22-71ad9c8-error-skip-delta.md`。
+
+### 2.1 完整 5×5 状态转移矩阵（`4cca985` → `71ad9c8`，28,226 函数 1-to-1 匹配）
+
+| 旧 \ 新 | EQ | NEQ | TIMEOUT | ERROR | SKIP | 旧合计 |
+|---|---:|---:|---:|---:|---:|---:|
+| **EQ** | 12,522 | **3** | 51 | **0** | 0 | 12,576 |
+| **NEQ** | 20 | 13 | 1 | 0 | 0 | 34 |
+| **TIMEOUT** | 73 | 0 | 14,125 | 0 | 1 | 14,199 |
+| **ERROR** | 0 | 0 | 0 | 292 | 0 | 292 |
+| **SKIP** | 0 | 0 | 16 | **59** | 1,050 | 1,125 |
+| **新合计** | **12,615** (+39) | **16** (-18) | **14,193** (-6) | **351** (+59) | **1,051** (-74) | **28,226** |
+
+### 2.2 旧 34 NEQ 去向（目标 21 处 100% 收敛）
+- **R4 (`filemodestring`)**：12/12 EQ；
+- **R5 (`careadlinkat`)**：1/1 EQ；
+- **N1 (`chroot::umaxtostr`)**：3/3 EQ；
+- **C7 (`secure_zero_memory`)**：2/2 EQ；
+- **C8 (`screen_columns` / `date_relative`)**：3/3 非 NEQ（2 EQ + `O0/stty::screen_columns` TIMEOUT）；
+- **旧 NEQ 剩余精确 13 处**：路线 B 10 处（`O0/od::print_*` ×7 + `O2/O3/Os du::call_addfn` ×3）+ C9 3 处（`O2/O3/Os factor::factor_using_pollard_rho`）。
+
+### 2.3 `ERROR +59` 与 `SKIP -74` 来源核查（正常解禁转移，零回归）
+- **`EQ → ERROR = 0`、`TIMEOUT → ERROR = 0`、`NEQ → ERROR = 0`**，旧 292 条 ERROR 原样保留（160 `alive_crash` + 132 `x86_fp80`）。
+- 全部 **+59 ERROR** 均为 **`SKIP(verify_failed_all_levels(base)) → ERROR(Unsupported type: x86_fp80)`**，且 100% 为 `vasnprintf`（O0:11 / O2:16 / O3:16 / Os:16）；另 16 条 `SKIP → TIMEOUT` 为 `cp/df/stat` 含 `@RSP` 函数（另有 1 条 `Os/comm::compare_files` `TIMEOUT → SKIP`，净变化 `-75 + 1 = -74`）。
+- 原因：`canonicalize.py` 修复使这 75 个此前在 base verify 门禁被 SKIP 的函数首次通过 canonicalize 送入 Alive2，暴露出 Alive2 原生不支持 `x86_fp80`，属于评估面扩大的正常转移，非语义回归。
+
+### 2.4 3 处新回归（N4：`O2/df::umaxtostr`、`Os/df::umaxtostr`、`Os/sort::uinttostr`）定位与修复合流（`e9c31e7`）
+- **根因**：`525b8de` 在 `lib/passes/register/RegisterEliminationModel.cpp:666-700, 954-956` 引入的 `loadIsHoistableWithinBlock` 无条件拒绝任意 `mayReadOrWriteMemory()`，导致 merge 块中 `load(phi ptr @R14, @R15)` 之前存在对**不相交寄存器全局**（如 `@RDI/@RSI/@RDX`）的 `store` 时被跳过规范化，局部 SSA 随后删掉 `@R14/@R15` 写并将 callee 返回值错剪为 `void`（Alive2 报 `value_mismatch_counterexample`）。
+- **修复**（commit `e9c31e7`，经独立只读 `dsh` 复审 **APPROVE** 线性合流）：为 `allDirectRegisterGlobals == true` 新增 `loadIsHoistableWithinBlockForRegisterPhi`，放行非 atomic/非 volatile `LoadInst` 与目标为不相交直接寄存器全局的 `StoreInst`（仍严格拒绝 `CallBase`/`fence`/atomic/volatile/未知指针 store/冲突 incoming store/trap/mayThrow）；`mixed` PHI 完全保留原保守护栏。
+- **验收**：`native_register_localssa_test` 54/54 pass、`native_register_interface_test` 122/122 pass；定向 Alive2 复验 **3/3 回归恢复 `i64` 返回且 EQ**（`O2/df::umaxtostr` 0.502s、`Os/df::umaxtostr` 0.517s、`Os/sort::uinttostr` 0.313s），且 N1 `O2/O3/Os chroot::umaxtostr` **3/3 保持 EQ**。
+
+---
+
+## 三、B3：`bench2-large` 18 件大二进制基准与 `ffmpeg-libswscale` 崩溃修复
+
+- **Run ID**：`20261223-bench2large-all18-71ad9c8`（详报 `/tmp/bench2large-71ad9c8-report.md`，全部新生成 GTIRB 已缓存至 `snapshots/bench2-large/`）。
+- **基线（`71ad9c8`）结果**：**15/18 `verify_ok=True`**（含 `python` 9.0M / `vim` 4.1M / `ffmpeg-libavformat` 2.8M / `wolfssl` 2.0M / `tmux` 1.1M）、**5 个 0-read**（`fortune`/`php-calendar`/`php-sockets`/`vsftpd`/`wrk`）、**14/15 `unknown=0`**（仅 `python` `FUN_39d530` 有 3 条 unknown）。
+
+| Binary | Size (B) | Funcs | Verify | Status | Reads | Unk | Unobs | ddisasm (s) | lift (s) | audit (s) | Total (s) |
+|---|---:|---:|---|---|---:|---:|---:|---:|---:|---:|---:|
+| `ffmpeg-libavcodec` | 16,550,936 | — | false | `ddisasm_fail` (-9 OOM) | — | — | — | 1737.9 | — | — | 1737.9 |
+| `ffmpeg-libavfilter` | 13,549,208 | — | false | `timeout` (1800s ddisasm) | — | — | — | 1802.1 | — | — | 1802.1 |
+| `python` | 9,056,904 | 6,920 | true | ok | 4,850 | 3 | 3,712 | 456.4 | 343.0 | 5.0 | 806.8 |
+| `vim` | 4,126,480 | 4,618 | true | ok | 58,977 | 0 | 707 | 227.2 | 492.1 | **500.2** | 1222.8 |
+| `ffmpeg-libavformat` | 2,844,824 | 2,882 | true | ok | 556 | 0 | 29 | (cached) | 393.9 | 1.5 | 398.8 |
+| `wolfssl` | 2,062,200 | 4,133 | true | ok | 1,226 | 0 | 299 | 175.6 | 81.0 | 0.5 | 82.4 |
+| `tmux` | 1,102,608 | 1,283 | true | ok | 34 | 0 | 0 | 73.2 | 127.4 | 0.6 | 202.7 |
+| `ffmpeg-libavutil` | 1,087,520 | 1,235 | true | ok | 82 | 0 | 0 | 64.7 | 234.3 | 0.4 | 300.7 |
+| `ffmpeg-libswscale` | 636,920 | — | **false → true** | `lift_crash` → **已修 `ba13043`** | **106** | **0** | **0** | 47.0 | 40.9 | — | 89.8 |
+| `memcached` | 262,344 | 236 | true | ok | 5 | 0 | 0 | 13.6 | 26.7 | 0.3 | 41.1 |
+| `libuv` | 211,032 | 427 | true | ok | 2 | 0 | 0 | 9.4 | 15.1 | 0.2 | 25.0 |
+| `php-ffi` | 178,440 | 260 | true | ok | 72 | 0 | 5 | 12.2 | 15.7 | 0.2 | 28.4 |
+| `vsftpd` | 160,232 | 174 | true | ok | 0 | 0 | 0 | 8.3 | 10.7 | 0.1 | 19.3 |
+| `ffmpeg-libswresample` | 133,112 | 139 | true | ok | 37 | 0 | 0 | 5.9 | 10.0 | 0.1 | 16.2 |
+| `php-sockets` | 108,808 | 133 | true | ok | 0 | 0 | 0 | 3.9 | 5.6 | 0.1 | 9.7 |
+| `wrk` | 80,760 | 87 | true | ok | 0 | 0 | 0 | 1.1 | 1.8 | 0.0 | 3.0 |
+| `php-calendar` | 39,176 | 36 | true | ok | 0 | 0 | 0 | 0.7 | 1.3 | 0.0 | 2.1 |
+| `fortune` | 30,952 | 12 | true | ok | 0 | 0 | 0 | 0.2 | 1.0 | 0.1 | 1.2 |
+
+- **`ffmpeg-libswscale` `lift_crash`（SIGSEGV）定位与修复合流（`ba13043`）**：
+  - **根因**：`lib/passes/register/RegisterSummaryFlow.cpp:725`（由 `2f74472` 引入）在跨位宽部分写拷贝（如 `sws_getDefaultFilter` 中 `movd %xmm2, %r15d`，源 `@ZMM2` 512-bit、目的 `@R15` 64-bit）时直接执行 `copyOrigin->Mask & writeMask`，因 `APInt` 位宽不匹配进入 `andAssignSlowCase` 触发 SIGSEGV。
+  - **修复**（commit `ba13043`，独立只读 `dsh` 复审 **APPROVE** 线性合流）：在 `writeMask.getBitWidth() != 0 && copyOrigin->Mask.getBitWidth() != 0` 下先做 `copyOrigin->Mask.zextOrTrunc(writeMask.getBitWidth())` 归一化，补 512→64 与 64→512 双向单测（`native_register_summary_test` 49/49 pass）。
+  - **验收**：`ffmpeg-libswscale` 从 `SIGSEGV (-11)` 恢复为 **lift 退出 0、LLVM 22 `verify OK`、`unknown=0`、`unobserved=0`、`reads=106`**（40.9s）。至此全部 16 个产出 GTIRB 的大件 100% `verify OK`。
+- **复杂/超大件限制记录**：`ffmpeg-libavcodec` (16M) 与 `ffmpeg-libavfilter` (13M) 均卡在外部 `ddisasm` 阶段（`>1800s` 超时或并发 OOM -9），非 `notdec-native-llvm` 缺陷。
+
+---
+
+## 四、B4：C9 第一步只读调研——`Os/factor::prime_p` 多出第 2 返回槽（待架构审批）
+
+- **结论**：`prime_p`（`FUN_47a2`）多出的第 2 返回槽是 **`RCX[0:32)`（`i32`）**，**非真实硬件寄存器复用**，而是 **Phase 1 位扫描零源伪依赖经 Phase 2 跨函数传播形成的闭合假活跃**。
+- **精确因果链**：
+  1. **根种子（Phase 1）**：`lib/core/PcodeLowererCfg.cpp:966-1002`（`lowerBitScan`）对 `bsf`/`bsr` 建模为 `select(isZero, oldDestination, newDestination)`。在 `prime2_p`（`0x36c0`）的 `0x373a: bsf rcx, [rsp+0xf8]` 路径上，支配分支已保证源 `n1 != 0`，但 Phase 2 不做路径可行性裁剪，将 `%RCX.entry` 记为 `MayUseEntry/EntryDemanded=0xFFFFFFFF`，使 `prime2_p` 凭空多出入口形参 `p:[RCX=32]`。
+  2. **跨函数回流（Phase 2）**：`FUN_3fe1` 调用 `prime2_p` 处从前一次 `factor_using_pollard_rho`（`FUN_3c27`）的 `call_out` 喂 `RCX`，`lib/passes/register/NativeRegisterDemandAnalysis.cpp:6617-6665`（`processCallOut`）将 `RCX=32` 注入 `FUN_3c27` 的 `LiveOut`（`nonAbiFakeReturn` 护栏因环内 `prime_p` 对 `RCX` 有真实计算残留值 `%25 = mul ...` 未触发），进而沿 `FUN_3c27` 的 `exit` 节点回流至 `prime_p`（`FUN_47a2`），最终由 `RegisterSignatureSlots.cpp:906-974` 建成 `r:[RAX=8, RCX=32]`。
+- **架构边界与候选路线（已登记 `worktrees/messages.md` 待审批）**：
+  - **涉及 `Arch2.md` 分析语义**（Phase 1 BSF/BSR 零源语义建模 + Phase 2 非 ABI caller-saved 返回槽规则），绝不直接合流：
+  - **路线 1（推荐，源头治理）**：在 Phase 1 / 局部规整中消除已由支配分支保证非零的 `bsf/bsr` 零源 `oldDestination` 依赖，或为位扫描零源未定义语义引入不污染跨函数入口活跃性的专门占位（严守“接口值 > 寄存器读 > unknown”与禁用 poison/undef 准则）。
+  - **路线 2（防御性收紧 Phase 2）**：在 `NativeRegisterDemandAnalysis` 中对非 ABI caller-saved 返回槽增加真实非环消费者证明，或默认仅对 ABI 输出寄存器建返回槽（需评估对既有 699 静态基准的影响）。
+
+---
+
+## 五、C5：性能 Profiling、低风险优化落地与 B 类待决策方案
+
+### 5.1 热点定位
+1. **`clang22` 428 sem-equiv（`4cca985` 基线，总 wall `4h23m52s` = 15,832s，详报 `/tmp/profile-clang22/report.md`）**：
+   - **Alive2 TIMEOUT**：占 Alive2 任务时间 **96.36%**（351,626 / 364,917 pair-s），折合 **~69.4% run wall（~3h03m）**。
+   - **pre-Alive2（分析扫描 + canonicalize）**：占 `sem_equiv` wall **21.7%**（~55 min）。分析侧全量调用 **164 万次**子进程（`llvm-dis` 96 万 + `opt mem2reg,dce` 68 万），83.5% 为同一 `.bc` 重复扫描；canonicalize 内 `opt -passes=verify` 重复率 **52.5%–62.3%**（~18 万次可缓存消除）。
+   - **外层调度 straggler**：字母序提交导致尾部 `Os/vdir` 独跑 551s，LPT 降序提交可省 **~507s（~8.4 min）**。
+2. **`bench2-large` 大件（详报 `/tmp/bench2large-71ad9c8-report.md`）**：
+   - **`--register-read-audit`（`vim` 500.2s，比 4.1M `vim` 整个 lift 492.1s 还慢！）**：解析与图构造仅 **4.45s**，其余 **495.8s（99.1%）** 全在 `RegisterReadProvenance.cpp:1230-1339` 对 58,977 条 read 逐条 `std::set`+`std::deque` 全图 BFS（560,841 节点）且无缓存重复扫描 `findNearestCallAfterStore`/`occurrence`。
+   - **大件 lift stage 分布（`tmux` standalone 34.8s，peak RSS 1,192 MiB）**：`local-register-ssa` 占 **36.2% wall / 53.7% stage-only**（其中 `NativeRegisterSummary` 6.55s 占 53.9%、`builder` 3.35s 占 27.6%），`register-interface-rewrite` 占 **15.5% / 23.0%**，初始 decode/load 占 22.4%，其余 7 stage 合计 <2s。
+
+### 5.2 已落地并通过独立只读复审 APPROVE 的低风险工程优化
+
+| 优化项 | Commit / 位置 | 改动要点 | 实测前后对比与等价性校验 |
+|---|---|---|---|
+| **A1+A2+A3** | `30378b2` (`scripts/sem_equiv/{align,canonicalize}.py`) | 有界 LRU + single-flight 共享 GT `.bc` `llvm-dis` / `mem2reg,dce`；`opt -passes=verify` 内容哈希缓存（失败/超时绝不缓存）；热路径文本 helper memoize + regex 预编译 | `O2/stty` pre-Alive2 **114.5s → 69.9s (-39.0%)**，subprocess **4,616 → 1,109 (-76.0%)**；`O0/paste` **100.9s → 56.5s (-44.0%)**，subprocess **4,820 → 1,232 (-74.4%)**；366/366 与 481/481 产物 **SHA-256 逐字节 0 diff**；单测 171/171 pass |
+| **A4** | `/sn640/NotDec-bin2llvm-Bench/scripts/run_coreutils_bench.py` | 外层 `dispatch_cases` 按二进制大小降序稳定 LPT 调度，保持 `run_meta.json` 与 `summarize_run.py` 输出顺序不变 | 模拟全量 428 run wall 省 **~507s (~8.4 min)**；`py_compile` 与端到端微测通过，独立复审 APPROVE |
+| **RegisterReadProvenance SCC 位图** | `77adc42` (`lib/passes/register/RegisterReadProvenance.cpp`) | 预缓存 `StoreInst*` nearest call 与单遍 call occurrence；以迭代式 Tarjan SCC 凝缩 + 逆拓扑 `uint64` 位图传播替代逐 read 全图 BFS（`K > 8192` 回退至 generation-stamped vector） | `bench2-large/vim` audit **500.213s → 2.949s（169.6× 加速）**；`vim` 与 `python`（含 `BITMAP_LIMIT=0` 回退路径）输出与原版 **`cmp` 逐字节 0 diff**；单测 7/7 pass |
+
+### 5.3 待决策的 B 类性能优化（涉及 oracle/timeout 口径，已登记 `worktrees/messages.md`）
+- **B1（调整 `smt_to`/`wall_timeout`）**：预算减半（15s/30s → 7.5s/15s）预计省 ~35% run wall（~1h33m），但会把当前 287 个 >15s EQ（2.3%）与 32/34 个 >15s NEQ 判为 TIMEOUT。
+- **B2（廉价语法预检跳过 Alive2）**：无零误杀阈值（`instr>=25` 覆盖 91.1% TIMEOUT 时间但错杀 1,747 个 EQ）。
+- **B3（调整 canonicalize/Alive2 unroll 参数）**：91.6% TIMEOUT 函数无环，单改 unroll 收益有限且改 oracle 口径。
+- **B4（跨 case 复用等价 canonical pair 的 Alive2 结果）**：Top 50 唯一函数名占 TIMEOUT 时间 56.5%（14,199 实例 / 1,294 唯一名），按完整 canonical GT+lifted IR 文本 hash 跨 case 去重潜力极大，但需拍板是否允许在 benchmark 口径下启用跨 case 确定性结果缓存（含 TIMEOUT 缓存策略）。
+- **B5（后续 C++ lift 深度提速方向）**：`tmux` profiling 显示 `NativeRegisterSummary`（53.9%）与 `local-register-ssa builder`（27.6%）占大件 lift 核心耗时，后续可单独立项对 `NativeRegisterSummary` 做热点采样与纯数据结构优化。
