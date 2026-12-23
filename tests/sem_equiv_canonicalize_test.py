@@ -41,6 +41,7 @@ import sys
 import tempfile
 import time
 import types
+import unittest
 from pathlib import Path
 
 
@@ -4067,6 +4068,165 @@ def test_relro_got_function_load_fold_positive_and_negative() -> None:
         assert canonicalize.verify_text(out4)[0], out4
 
 
+# --- constant read-only fnptr global load folding --------------------------
+
+def test_const_fnptr_global_load_fold_positive_and_v2c_align() -> None:
+    # Positive: internal/private/implicit-default (hidden) read-only
+    # ``constant ptr @memset`` globals fold loads into direct calls on
+    # BOTH sides.
+    global_lines = (
+        "@G = internal constant ptr @memset, align 8",
+        "@G = private constant ptr @memset, align 8",
+        "@G = hidden constant ptr @memset, align 8",
+    )
+    for global_line in global_lines:
+        gt = f"""
+{global_line}
+declare ptr @memset(ptr, i32, i64)
+define void @secure_zero_memory(ptr %dst, i64 %len) {{
+  %3 = load ptr, ptr @G, align 8
+  %4 = call ptr %3(ptr %dst, i32 0, i64 %len)
+  ret void
+}}
+"""
+        li = f"""
+{global_line}
+declare ptr @memset(ptr, i32, i64)
+define void @secure_zero_memory(ptr %dst, i64 %len) {{
+  %5 = load ptr, ptr @G, align 8
+  %6 = call ptr %5(ptr %dst, i32 0, i64 %len)
+  ret void
+}}
+"""
+        gt_fold, gt_st = canonicalize.fold_constant_fnptr_global_loads(gt)
+        li_fold, li_st = canonicalize.fold_constant_fnptr_global_loads(li)
+        assert gt_st.get("const_fnptr_loads_folded") == 1, gt_st
+        assert li_st.get("const_fnptr_loads_folded") == 1, li_st
+        assert "load ptr, ptr @G" not in gt_fold
+        assert "load ptr, ptr @G" not in li_fold
+        assert "call ptr %3" not in gt_fold
+        assert "call ptr %5" not in li_fold
+        assert "call ptr @memset(ptr %dst, i32 0, i64 %len)" in gt_fold, gt_fold
+        assert "call ptr @memset(ptr %dst, i32 0, i64 %len)" in li_fold, li_fold
+        if os.path.exists(canonicalize.OPT):
+            assert canonicalize.verify_text(gt_fold)[0], gt_fold
+            assert canonicalize.verify_text(li_fold)[0], li_fold
+
+    # After the GT fold, v2c sees the libc ``memset`` call directly and
+    # aligns it to the lifted side's ``llvm.memset.p0.i64`` intrinsic.
+    li_intr = """
+declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)
+define void @secure_zero_memory(ptr %dst, i64 %len) {
+  call void @llvm.memset.p0.i64(ptr align 1 %dst, i8 0, i64 %len, i1 false)
+  ret void
+}
+"""
+    gt_libc, gt_intr = canonicalize.called_families(gt_fold)
+    li_libc, li_intr_fams = canonicalize.called_families(li_intr)
+    assert gt_libc == {"memset"} and not gt_intr, (gt_libc, gt_intr)
+    assert not li_libc and li_intr_fams == {"memset"}, (li_libc, li_intr_fams)
+    gt_families = gt_libc & li_intr_fams
+    assert gt_families == {"memset"}, gt_families
+    gt2c, v2c_st = canonicalize.convert_side(gt_fold, gt_families)
+    assert v2c_st.get("sites_memset") == 1, v2c_st
+    assert re.search(
+        r"call void @llvm\.memset\.p0\.i64\("
+        r"ptr (?:align 1 )?%dst, i8 0, i64 %len, i1 false\)", gt2c), gt2c
+    assert "call ptr @memset" not in gt2c
+    # The folded global still references ``@memset``, so its declare
+    # must be kept (removing it would leave invalid IR).
+    assert "declare ptr @memset(ptr, i32, i64)" in gt2c, gt2c
+    if os.path.exists(canonicalize.OPT):
+        assert canonicalize.verify_text(gt2c)[0], gt2c
+
+
+def test_const_fnptr_global_load_fold_negative_guards() -> None:
+    def check_not_folded(global_defs, load_snippet="", *,
+                         call_snippet=None, extra_after=""):
+        if call_snippet is None:
+            call_snippet = "  %4 = call ptr %3(ptr %dst, i32 0, i64 %len)"
+        src = f"""
+{global_defs}
+declare ptr @memset(ptr, i32, i64)
+define void @f(ptr %dst, i64 %len) {{
+{load_snippet or "  %3 = load ptr, ptr @G, align 8"}
+{call_snippet}
+  ret void
+}}
+{extra_after}"""
+        out, stats = canonicalize.fold_constant_fnptr_global_loads(src)
+        assert out == src, (out, stats)
+        assert not stats.get("const_fnptr_loads_folded"), stats
+        return out, stats
+
+    # Mutable global (``global`` keyword, not ``constant``).
+    check_not_folded("@G = global ptr @memset, align 8")
+    # Interposable linkage / preemption.
+    check_not_folded("@G = weak constant ptr @memset, align 8")
+    check_not_folded("@G = linkonce_odr constant ptr @memset, align 8")
+    check_not_folded("@G = dso_preemptable constant ptr @memset, align 8")
+    # Initializer is not a function symbol (data object).
+    check_not_folded("@not_a_func = global i32 0\n"
+                     "@G = internal constant ptr @not_a_func, align 8",
+                     )
+    # Atomic load.
+    check_not_folded(
+        "@G = internal constant ptr @memset, align 8",
+        "  %3 = load atomic ptr, ptr @G seq_cst, align 8")
+    # Offset GEP load (pointer operand is not exactly @G).
+    check_not_folded(
+        "@G = internal constant ptr @memset, align 8",
+        "  %p = getelementptr inbounds i8, ptr @G, i64 8\n"
+        "  %3 = load ptr, ptr %p, align 8")
+    # Module-level write reference to @G disqualifies the global.
+    check_not_folded(
+        "@G = internal constant ptr @memset, align 8",
+        extra_after="define void @writer() {\n"
+                    "  store ptr @memset, ptr @G, align 8\n"
+                    "  ret void\n"
+                    "}\n")
+    # thread_local / non-zero addrspace / non-ptr type are rejected too.
+    check_not_folded(
+        "@G = internal thread_local constant ptr @memset, align 8")
+    check_not_folded(
+        "@G = internal addrspace(1) constant ptr @memset, align 8")
+    check_not_folded(
+        "@G = internal constant i64 0, align 8",
+        "  %3 = load i64, ptr @G, align 8",
+        call_snippet="  %4 = add i64 %3, 1")
+
+
+def test_const_fnptr_global_load_fold_ssa_token_boundary() -> None:
+    # ``%3`` must never rewrite ``%30`` (or ``%31`` / ``%x3``).
+    src = """
+@G = internal constant ptr @memset, align 8
+declare ptr @memset(ptr, i32, i64)
+declare void @sink(i64)
+define void @f(ptr %dst, i64 %len) {
+  %3 = load ptr, ptr @G, align 8
+  %30 = add i64 %len, 1
+  %31 = add i64 %len, 2
+  %x3 = add i64 %len, 3
+  call void @sink(i64 %30)
+  call void @sink(i64 %31)
+  call void @sink(i64 %x3)
+  %res = call ptr %3(ptr %dst, i32 0, i64 %30)
+  ret void
+}
+"""
+    out, stats = canonicalize.fold_constant_fnptr_global_loads(src)
+    assert stats.get("const_fnptr_loads_folded") == 1, stats
+    assert "load ptr, ptr @G" not in out
+    assert "%res = call ptr @memset(ptr %dst, i32 0, i64 %30)" in out, out
+    assert "%30 = add i64 %len, 1" in out, out
+    assert "%31 = add i64 %len, 2" in out, out
+    assert "%x3 = add i64 %len, 3" in out, out
+    assert "@memset(i64 %30)" not in out
+    assert "@memset(ptr %dst, i32 0, i64 @memset)" not in out
+    if os.path.exists(canonicalize.OPT):
+        assert canonicalize.verify_text(out)[0], out
+
+
 # --- non-callee external function symbol declarations --------------------
 
 _STRCMP_NAME_GT = """
@@ -7921,6 +8081,9 @@ if __name__ == "__main__":
     test_fix2_width_small_demanded_width_projection()
     test_merge_demanded_param_width_entries()
     test_relro_got_function_load_fold_positive_and_negative()
+    test_const_fnptr_global_load_fold_positive_and_v2c_align()
+    test_const_fnptr_global_load_fold_negative_guards()
+    test_const_fnptr_global_load_fold_ssa_token_boundary()
     test_non_callee_external_fnptr_ref_emits_gt_decl()
     test_non_callee_fnptr_ref_skips_defined_or_global()
     test_parse_relro_got_function_slots_real_elf()
@@ -7996,3 +8159,13 @@ if __name__ == "__main__":
     test_sync_noreturn_declares_comment_and_token_accuracy_c2()
     test_metadata_name_charset_strip_text_and_generic_line()
     print("sem_equiv_canonicalize_test: all tests passed")
+
+
+def load_tests(loader, tests, pattern):
+    """Allow ``python3 -m unittest tests/sem_equiv_canonicalize_test.py``
+    to discover the script-style ``test_*`` functions as well."""
+    suite = unittest.TestSuite()
+    for name, obj in sorted(globals().items()):
+        if name.startswith("test_") and callable(obj):
+            suite.addTest(unittest.FunctionTestCase(obj, description=name))
+    return suite

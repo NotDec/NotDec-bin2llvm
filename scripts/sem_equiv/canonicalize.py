@@ -1452,6 +1452,244 @@ def fold_relro_got_function_loads(li_text, gt_text, slots):
         stats["relro_got_fnptr_decls_added"] += len(add)
     return text, dict(stats)
 
+
+# ---------------------------------------------------------------------------
+# Read-only constant function-pointer global load folding
+# ---------------------------------------------------------------------------
+
+_SYM_TOKEN_PAT = r'@(?:"(?:\\.|[^"])+"|[A-Za-z0-9_.$-]+)'
+_SSA_TOKEN_PAT = r'%(?:"(?:\\.|[^"])+"|[A-Za-z0-9_.$-]+)'
+
+_CONST_FNPTR_GLOBAL_RE = re.compile(
+    r'^(' + _SYM_TOKEN_PAT + r')\s*=\s*(.*)$')
+_CONST_FNPTR_LOAD_RE = re.compile(
+    r'^(\s*)(' + _SSA_TOKEN_PAT + r')\s*=\s*'
+    r'load\s+ptr\s*,\s*ptr\s+(' + _SYM_TOKEN_PAT + r')'
+    r'(?:\s*,[^;]*)?\s*$')
+_SSA_OR_STRING_RE = re.compile(
+    r'%(?:"(?:\\.|[^"])+"|[A-Za-z0-9_.$-]+)|"(?:\\.|[^"])*"')
+_WRITE_OP_RE = re.compile(r'\b(?:store|atomicrmw|cmpxchg)\b')
+_ADDRSPACE_RE = re.compile(r'^addrspace\((\d+)\)$')
+
+_CONST_FNPTR_FORBIDDEN_LINKAGE = {
+    "weak", "weak_odr", "linkonce", "linkonce_odr", "common",
+    "extern_weak", "available_externally", "appending",
+    "externally_initialized", "external",
+}
+_CONST_FNPTR_ALLOWED_QUALIFIERS = {
+    "internal", "private", "hidden", "protected", "default",
+    "dso_local", "unnamed_addr", "local_unnamed_addr",
+    "addrspace(0)",
+}
+
+
+def _const_fnptr_norm_sym(tok):
+    if not tok or not tok.startswith("@"):
+        return None
+    return tok[1:].strip('"')
+
+
+def _const_fnptr_has_ref(line, sym_token):
+    pat = re.compile(re.escape(sym_token) + r'(?![A-Za-z0-9_.$-])')
+    return pat.search(line) is not None
+
+
+def _const_fnptr_replace_ssa_token(line, old_tok, new_tok):
+    """Replace exact SSA token ``old_tok`` outside comments/strings."""
+    core = strip_comment(line)
+    if old_tok not in core:
+        return line
+    comment = line[len(core):]
+    changed = [False]
+
+    def _repl(m):
+        tok = m.group(0)
+        if tok == old_tok:
+            changed[0] = True
+            return new_tok
+        return tok
+
+    new_core = _SSA_OR_STRING_RE.sub(_repl, core)
+    if not changed[0]:
+        return line
+    return new_core + comment
+
+
+def _const_fnptr_parse_global(line, func_names):
+    """Return ``(g_token, g_name, fn_token)`` for an eligible definition.
+
+    Strict read-only gate for ``@G = [hidden] constant ptr @fn``:
+    only a ``constant`` (never ``global``) definition, only
+    non-interposable linkage (internal/private or an implicit default
+    external definition, never weak/linkonce/...), non-zero addrspace
+    and thread_local rejected, exact ``ptr`` type initialized with a
+    named function symbol that is declared/defined in the same module.
+    Write-access rejection is checked separately over the whole module.
+    """
+    core = strip_comment(line).strip()
+    if not core.startswith("@"):
+        return None
+    m = _CONST_FNPTR_GLOBAL_RE.match(core)
+    if not m:
+        return None
+    g_tok, rhs = m.group(1), m.group(2)
+    parts = split_top_level(rhs)
+    if not parts:
+        return None
+    head_toks = split_ws_top(parts[0].strip())
+    if "constant" not in head_toks or "global" in head_toks:
+        return None
+    cidx = head_toks.index("constant")
+    quals = head_toks[:cidx]
+    rest = head_toks[cidx + 1:]
+    for tok in head_toks:
+        if tok.startswith("thread_local"):
+            return None
+        if tok in _CONST_FNPTR_FORBIDDEN_LINKAGE:
+            return None
+        am = _ADDRSPACE_RE.match(tok)
+        if "addrspace" in tok and (am is None or int(am.group(1)) != 0):
+            return None
+    # Every qualifier before ``constant`` must be a known safe linkage /
+    # visibility / preemption / unnamed-addr token (or addrspace(0)).
+    for tok in quals:
+        if tok not in _CONST_FNPTR_ALLOWED_QUALIFIERS:
+            return None
+    if len(rest) != 2 or rest[0] != "ptr":
+        return None
+    fn_tok = rest[1]
+    if not re.fullmatch(_SYM_TOKEN_PAT, fn_tok):
+        return None
+    fn_name = _const_fnptr_norm_sym(fn_tok)
+    if not fn_name or fn_name not in func_names:
+        return None
+    return (g_tok, _const_fnptr_norm_sym(g_tok), fn_tok)
+
+
+def fold_constant_fnptr_global_loads(ir_text):
+    """Fold loads from strictly read-only ``constant ptr @fn`` globals.
+
+    Both GT and lifted IR often load a libc function pointer from a
+    module-local ``constant`` pointer global (for example
+    ``@secure_zero_memory.memset_v = hidden constant ptr @memset``)
+    and then invoke it indirectly.  This helper rewrites every exact
+    ordinary ``%res = load ptr, ptr @G`` (no atomic/volatile/offset
+    GEP/non-ptr form) to direct ``@fn`` uses in the same function and
+    deletes the load, so both sides become direct calls before v2c
+    family matching.
+
+    Soundness gates (whole-module):
+      * ``@G`` must be a ``constant`` definition (not ``global``),
+        with internal/private or implicit default non-interposable
+        linkage (weak/linkonce/common/... and thread_local/addrspace
+        rejected);
+      * its type must be exactly ``ptr`` initialized with a named
+        function ``@fn`` declared or defined in the same module;
+      * the module must contain no ``store`` / ``atomicrmw`` /
+        ``cmpxchg`` write reference to ``@G``.
+
+    Every use replacement is an exact SSA token boundary (so ``%3``
+    never rewrites ``%30``) and is scoped to the enclosing function.
+    Returns ``(new_text, stats)``; unchanged input is returned as-is.
+    """
+    stats = collections.Counter()
+    if not ir_text:
+        return ir_text, dict(stats)
+    lines = ir_text.splitlines()
+
+    func_names = set()
+    for line in lines:
+        s = line.strip()
+        if s.startswith(("declare ", "define ")):
+            sig = parse_sig_line(line)
+            if sig:
+                func_names.add(sig["name"])
+
+    # Function body line ranges (define ... }), used to scope SSA
+    # replacement and skip global definitions.
+    func_ranges = []
+    func_line_indices = set()
+    i = 0
+    while i < len(lines):
+        if lines[i].startswith("define "):
+            start = i
+            j = i + 1
+            while j < len(lines) and lines[j].rstrip() != "}":
+                j += 1
+            if j < len(lines):
+                func_ranges.append((start, j))
+                func_line_indices.update(range(start, j + 1))
+                i = j + 1
+                continue
+        i += 1
+
+    # Collect eligible globals, rejecting any module-wide write access.
+    eligible = {}
+    for idx, line in enumerate(lines):
+        if idx in func_line_indices or not line.startswith("@"):
+            continue
+        parsed = _const_fnptr_parse_global(line, func_names)
+        if parsed is None:
+            continue
+        g_tok, g_name, fn_tok = parsed
+        writable = False
+        for other in lines:
+            core_other = strip_comment(other)
+            if _WRITE_OP_RE.search(core_other) \
+                    and _const_fnptr_has_ref(core_other, g_tok):
+                writable = True
+                break
+        if writable:
+            stats["const_fnptr_globals_writable_rejected"] += 1
+            continue
+        if g_name and g_name not in eligible:
+            eligible[g_name] = (fn_tok, g_tok)
+            stats["const_fnptr_globals_eligible"] += 1
+
+    if not eligible:
+        return ir_text, dict(stats)
+
+    deletions = set()
+    replacements = {}
+    for start, end in func_ranges:
+        for idx in range(start + 1, end):
+            line = lines[idx]
+            core = strip_comment(line)
+            m = _CONST_FNPTR_LOAD_RE.match(core)
+            if not m:
+                continue
+            _indent, res_tok, g_tok = m.groups()
+            g_name = _const_fnptr_norm_sym(g_tok)
+            info = eligible.get(g_name)
+            if info is None:
+                continue
+            fn_tok, _def_g_tok = info
+            for j in range(start, end + 1):
+                if j in deletions:
+                    continue
+                # Skip the load's own defining line.
+                if j == idx:
+                    continue
+                base_line = replacements.get(j, lines[j])
+                new_line = _const_fnptr_replace_ssa_token(
+                    base_line, res_tok, fn_tok)
+                if new_line != base_line:
+                    replacements[j] = new_line
+            deletions.add(idx)
+            stats["const_fnptr_loads_folded"] += 1
+
+    if not deletions:
+        return ir_text, dict(stats)
+    out_lines = []
+    for idx, line in enumerate(lines):
+        if idx in deletions:
+            continue
+        out_lines.append(replacements.get(idx, line))
+    new_text = "\n".join(out_lines)
+    if ir_text.endswith("\n"):
+        new_text += "\n"
+    return new_text, dict(stats)
+
 # ---------------------------------------------------------------------------
 # Case data (generalised: explicit file paths instead of a case directory)
 # ---------------------------------------------------------------------------
@@ -9106,7 +9344,8 @@ def convert_side(text, families):
                     break
         rest = "\n".join(l for j, l in enumerate(dlines) if j != decl_idx)
         if decl_idx >= 0 and not re.search(
-                r"(?<![\w.])@" + re.escape(fam) + r"\s*\(", rest):
+                r"(?<![\w.])@" + re.escape(fam)
+                + r"(?![A-Za-z0-9_.$-])", rest):
             del dlines[decl_idx]
             new_text = "\n".join(dlines) + "\n"
             stats[f"declare_removed_{fam}"] += 1
@@ -11796,6 +12035,25 @@ def canonicalize_one_pair(case_data, matched, pair_dir, demanded_info=None,
     meta["v2b_level"], gt1, li1 = chosen_b
     _write_text(os.path.join(pair_dir, "gt_v2b.ll"), gt1)
     _write_text(os.path.join(pair_dir, "lifted_v2b.ll"), li1)
+
+    # Symmetric pre-v2c fold of strictly read-only ``constant ptr @fn``
+    # global loads into direct ``@fn`` calls on BOTH sides (e.g.
+    # ``@secure_zero_memory.memset_v = hidden constant ptr @memset``
+    # loaded then called indirectly in GT).  Each side is guarded by
+    # ``opt -passes=verify`` and falls back independently on failure.
+    const_fold_stats = {}
+    for side, side_text in (("gt", gt1), ("lifted", li1)):
+        folded_side, side_stats = fold_constant_fnptr_global_loads(side_text)
+        if side_stats.get("const_fnptr_loads_folded"):
+            if verify_text(folded_side)[0]:
+                if side == "gt":
+                    gt1 = folded_side
+                else:
+                    li1 = folded_side
+            else:
+                side_stats["const_fnptr_reverted"] = 1
+        const_fold_stats[side] = side_stats
+    meta["stats"]["const_fnptr_global"] = const_fold_stats
 
     # --- v2c stage: llvm.mem* intrinsic alignment ----------------------
     if not align_mem_intrinsics:
