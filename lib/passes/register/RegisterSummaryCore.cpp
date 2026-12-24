@@ -2,6 +2,23 @@
 
 namespace notdec::bin2llvm {
 
+namespace {
+
+bool samePtrSet(const llvm::SmallPtrSetImpl<llvm::GlobalVariable *> &lhs,
+                const llvm::SmallPtrSetImpl<llvm::GlobalVariable *> &rhs) {
+  if (lhs.size() != rhs.size()) {
+    return false;
+  }
+  for (llvm::GlobalVariable *item : lhs) {
+    if (!rhs.contains(item)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+} // namespace
+
 Analyzer::Analyzer(llvm::Module &module, NativeRegisterSummaryOptions options)
       : Module(module), Options(std::move(options)),
         Units(collectRegisterUnits(module)),
@@ -233,6 +250,7 @@ void Analyzer::runBottomUp() {
 FunctionFlow Analyzer::solveFunction(llvm::Function &function) {
     FunctionFlow flow;
     flow.In[&function.getEntryBlock()].Reachable = true;
+    const State emptyState;
 
     // 工作队列：只重算"前驱出口变了"的块。原来是 while(changed){for each block}，
     // 每轮把所有块从头转移一遍，对长链/大 CFG 是 轮数 × 块数（实测 wolfssl sp_mul
@@ -246,9 +264,12 @@ FunctionFlow Analyzer::solveFunction(llvm::Function &function) {
         worklist.push_back(block);
       }
     };
-    for (llvm::BasicBlock &block : function) {
-      enqueue(&block);
-    }
+    // 只从入口块开始传播：入口的 Out 第一次必然变化（Reachable=true），
+    // 会沿 CFG 依次入队所有可达后继；不可达块从未被访问，不在 In/Out 中。
+    // 下游对"不在表中"与"空 State(Reachable=false)"完全等价：joinState 忽略
+    // 不可达源；出口收集跳过不在 Out 中的块，空 Out 的 joinState 也是无操作；
+    // collectExternalCallsiteEvidenceForFunction 跳过不在 In 中或不可达的块。
+    enqueue(&function.getEntryBlock());
 
     while (!worklist.empty()) {
       llvm::BasicBlock &block = *worklist.front();
@@ -256,12 +277,31 @@ FunctionFlow Analyzer::solveFunction(llvm::Function &function) {
       queued.erase(&block);
       if (&block != &function.getEntryBlock()) {
         State joined;
+        bool hasReachablePred = false;
         for (llvm::BasicBlock *pred : llvm::predecessors(&block)) {
           auto outIt = flow.Out.find(pred);
-          if (outIt == flow.Out.end()) {
+          if (outIt == flow.Out.end() || !outIt->second.Reachable) {
             continue;
           }
-          joinState(joined, outIt->second);
+          if (!hasReachablePred) {
+            // 第一个可达前驱：joinState 对未初始化 target 就是 target = source。
+            joined = outIt->second;
+            hasReachablePred = true;
+          } else {
+            joinState(joined, outIt->second);
+          }
+        }
+        auto oldInIt = flow.In.find(&block);
+        auto oldOutIt = flow.Out.find(&block);
+        if (oldOutIt != flow.Out.end() && oldInIt != flow.In.end() &&
+            oldInIt->second == joined &&
+            samePtrSet(oldInIt->second.EntryCopies, joined.EntryCopies) &&
+            samePtrSet(oldInIt->second.ConsumedLocals, joined.ConsumedLocals)) {
+          // 汇合后的 In 与上次算出 Out 时完全相同：transferBlock 确定性且
+          // Out 不会变化，跳过 In 覆盖拷贝与整块重算。判等必须用完整
+          // State（含 Origins/StackSlots/ValueOrigins 等），不能改用
+          // sameSummaryLattice，否则会漏掉非 summary 字段导致的输出变化。
+          continue;
         }
         flow.In.insert_or_assign(&block, std::move(joined));
       }
@@ -271,8 +311,8 @@ FunctionFlow Analyzer::solveFunction(llvm::Function &function) {
       bool outputChanged =
           outIt == flow.Out.end()
               ? (Options.CollectExternalCallsiteEvidence
-                     ? !(State{} == next)
-                     : !State{}.sameSummaryLattice(next))
+                     ? !(emptyState == next)
+                     : !emptyState.sameSummaryLattice(next))
               : (Options.CollectExternalCallsiteEvidence
                      ? !(outIt->second == next)
                      : !outIt->second.sameSummaryLattice(next));
@@ -328,6 +368,12 @@ FunctionFlow Analyzer::solveFunction(llvm::Function &function) {
     } else if (sawNoReturnExit) {
       flow.Effect.Registers = std::move(noReturnReads);
       flow.Effect.NoReturn = true;
+    }
+    // 出口收集只用 Out，已在此完成；collectExternalCallsiteEvidenceForFunction
+    // 只读 In、从不读 Out；不需要调用点证据时 In 也不会再被读。
+    flow.Out.clear();
+    if (!Options.CollectExternalCallsiteEvidence) {
+      flow.In.clear();
     }
     return flow;
   }
