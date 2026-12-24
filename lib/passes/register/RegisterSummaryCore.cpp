@@ -153,6 +153,7 @@ void Analyzer::runBottomUp() {
     Effects.clear();
     CompletedFunctions.clear();
     StackAdjustmentSlots.clear();
+    ExternalCallsitesByFunction.clear();
     for (llvm::Function *function : Functions) {
       Effects[function] = FunctionEffect{};
     }
@@ -183,6 +184,7 @@ void Analyzer::runBottomUp() {
         }
       }
 
+      std::map<llvm::Function *, FunctionFlow> sccFlows;
       bool changed = true;
       while (changed) {
         changed = false;
@@ -194,13 +196,32 @@ void Analyzer::runBottomUp() {
             changed = true;
           }
           if (Options.CollectExternalCallsiteEvidence) {
-            StableFlows[function] = std::move(flow);
+            sccFlows[function] = std::move(flow);
           }
         }
       }
       done.insert(id);
       for (llvm::Function *function : components[id]) {
         CompletedFunctions.insert(function);
+      }
+      if (Options.CollectExternalCallsiteEvidence) {
+        for (llvm::Function *function : components[id]) {
+          auto flowIt = sccFlows.find(function);
+          if (flowIt == sccFlows.end()) {
+            continue;
+          }
+          collectExternalCallsiteEvidenceForFunction(
+              *function, flowIt->second,
+              ExternalCallsitesByFunction[function]);
+        }
+        // 立即释放本 SCC 所有函数的 In/Out 状态，不再跨 SCC 驻留。
+        sccFlows.clear();
+      }
+      if (!Options.RunTopDownLiveness) {
+        // 后续不再做活跃性分析/重写时，栈地址分析结果也随 SCC 立即释放。
+        for (llvm::Function *function : components[id]) {
+          StackAddressAnalyses.erase(function);
+        }
       }
     };
 

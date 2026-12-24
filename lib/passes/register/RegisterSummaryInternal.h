@@ -444,7 +444,13 @@ public:
                    llvm::ArrayRef<NativeRegisterCallInputSlot> slots) const;
 
   void recordExternalCallsite(llvm::Function &caller, llvm::CallBase &call,
-                              const State &state);
+                              const State &state,
+                              std::vector<NativeRegisterExternalCallsite>
+                                  &callsites);
+
+  void collectExternalCallsiteEvidenceForFunction(
+      llvm::Function &function, const FunctionFlow &flow,
+      std::vector<NativeRegisterExternalCallsite> &callsites);
 
   void collectExternalCallsiteEvidence();
 
@@ -634,7 +640,10 @@ private:
   std::set<llvm::Function *> CompletedFunctions;
   std::map<llvm::Function *, FunctionLiveness> Liveness;
   std::set<llvm::Value *> CrossBlockValues;
-  std::map<llvm::Function *, FunctionFlow> StableFlows;
+  // 按函数暂存调用点证据；runBottomUp 每个 SCC 收敛后立即采集并释放
+  // 该 SCC 的 FunctionFlow，最后按 Functions 原顺序拼接成 ExternalCallsites。
+  std::map<llvm::Function *, std::vector<NativeRegisterExternalCallsite>>
+      ExternalCallsitesByFunction;
   std::vector<NativeRegisterExternalCallsite> ExternalCallsites;
   mutable std::map<llvm::Function *,
                    std::unique_ptr<NativeStackAddressAnalysis>>

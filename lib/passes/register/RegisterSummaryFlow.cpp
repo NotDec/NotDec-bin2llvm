@@ -215,7 +215,9 @@ std::vector<NativeRegisterCallsiteSlotEvidence>
   }
 
 void Analyzer::recordExternalCallsite(llvm::Function &caller, llvm::CallBase &call,
-                              const State &state) {
+                              const State &state,
+                              std::vector<NativeRegisterExternalCallsite>
+                                  &callsites) {
     NativeRegisterExternalCallsite evidence;
     evidence.Call = &call;
     evidence.CallerName = caller.getName().str();
@@ -241,11 +243,12 @@ void Analyzer::recordExternalCallsite(llvm::Function &caller, llvm::CallBase &ca
       evidence.Slots =
           callsiteEvidence(state, call, Options.ExternalEvidenceSlots);
     }
-    ExternalCallsites.push_back(std::move(evidence));
+    callsites.push_back(std::move(evidence));
   }
 
-void Analyzer::collectExternalCallsiteEvidence() {
-    ExternalCallsites.clear();
+void Analyzer::collectExternalCallsiteEvidenceForFunction(
+    llvm::Function &function, const FunctionFlow &flow,
+    std::vector<NativeRegisterExternalCallsite> &callsites) {
     auto isEvidenceCandidate = [this](llvm::Instruction &inst) {
       auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
       if (call == nullptr || !isAnalyzableCall(inst)) {
@@ -258,40 +261,48 @@ void Analyzer::collectExternalCallsiteEvidence() {
       return isUnknownExternalCall(*call) ||
              knownVarArgExternalShape(*call) != nullptr || isInternalVarArg;
     };
-    for (llvm::Function *function : Functions) {
-      auto flowIt = StableFlows.find(function);
-      if (flowIt == StableFlows.end()) {
+    for (llvm::BasicBlock &block : function) {
+      auto stateIt = flow.In.find(&block);
+      if (stateIt == flow.In.end() || !stateIt->second.Reachable) {
         continue;
       }
-      const FunctionFlow &flow = flowIt->second;
-      for (llvm::BasicBlock &block : *function) {
-        auto stateIt = flow.In.find(&block);
-        if (stateIt == flow.In.end() || !stateIt->second.Reachable) {
-          continue;
-        }
-        bool hasCandidate = false;
-        for (llvm::Instruction &inst : block) {
-          if (isEvidenceCandidate(inst)) {
-            hasCandidate = true;
-            break;
-          }
-        }
-        if (!hasCandidate) {
-          continue;
-        }
-        State state = stateIt->second;
-        for (llvm::Instruction &inst : block) {
-          if (!state.Reachable) {
-            break;
-          }
-          if (isEvidenceCandidate(inst)) {
-            recordExternalCallsite(*function,
-                                   llvm::cast<llvm::CallBase>(inst), state);
-          }
-          transferInstruction(inst, state);
+      bool hasCandidate = false;
+      for (llvm::Instruction &inst : block) {
+        if (isEvidenceCandidate(inst)) {
+          hasCandidate = true;
+          break;
         }
       }
+      if (!hasCandidate) {
+        continue;
+      }
+      State state = stateIt->second;
+      for (llvm::Instruction &inst : block) {
+        if (!state.Reachable) {
+          break;
+        }
+        if (isEvidenceCandidate(inst)) {
+          recordExternalCallsite(function,
+                                 llvm::cast<llvm::CallBase>(inst), state,
+                                 callsites);
+        }
+        transferInstruction(inst, state);
+      }
     }
+  }
+
+void Analyzer::collectExternalCallsiteEvidence() {
+    ExternalCallsites.clear();
+    for (llvm::Function *function : Functions) {
+      auto callsiteIt = ExternalCallsitesByFunction.find(function);
+      if (callsiteIt == ExternalCallsitesByFunction.end()) {
+        continue;
+      }
+      for (NativeRegisterExternalCallsite &callsite : callsiteIt->second) {
+        ExternalCallsites.push_back(std::move(callsite));
+      }
+    }
+    ExternalCallsitesByFunction.clear();
   }
 
 State Analyzer::transferBlock(llvm::BasicBlock &block, State state) {
