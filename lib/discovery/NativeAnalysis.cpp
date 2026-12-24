@@ -280,15 +280,111 @@ NativeProgramState::functionAt(uint64_t entry) const {
 
 const NativeFunction *
 NativeProgramState::functionContaining(uint64_t address) const {
+  ensureBlockIndex();
+  if (BlockIndex.empty()) {
+    return nullptr;
+  }
+
+  auto iterator = std::upper_bound(
+      BlockIndex.begin(), BlockIndex.end(), address,
+      [](uint64_t key, const FunctionBlockRange &range) {
+        return key < range.Start;
+      });
+  if (iterator == BlockIndex.begin()) {
+    return nullptr;
+  }
+  size_t index = static_cast<size_t>(iterator - BlockIndex.begin() - 1);
+  if (!BlockIndexHasOverlaps) {
+    const FunctionBlockRange &range = BlockIndex[index];
+    if (range.Start <= address && address < range.End) {
+      return functionAt(range.FunctionEntry);
+    }
+    return nullptr;
+  }
+
+  // The original linear scan visited Functions in entry order and returned the
+  // first function with any block covering address.  When intervals overlap,
+  // walk backwards over every interval whose Start <= address and End > address
+  // (pruned by the prefix maximum) and pick the smallest entry, matching that
+  // order exactly.  MaxEndPrefix lets us stop as soon as no earlier interval
+  // can cover address.
+  bool found = false;
+  uint64_t bestEntry = 0;
+  for (;;) {
+    const FunctionBlockRange &range = BlockIndex[index];
+    if (range.MaxEndPrefix <= address) {
+      break;
+    }
+    if (range.Start <= address && address < range.End &&
+        (!found || range.FunctionEntry < bestEntry)) {
+      found = true;
+      bestEntry = range.FunctionEntry;
+    }
+    if (index == 0) {
+      break;
+    }
+    --index;
+  }
+  if (!found) {
+    return nullptr;
+  }
+  return functionAt(bestEntry);
+}
+
+void NativeProgramState::invalidateBlockIndex() const {
+  BlockIndexValid = false;
+  BlockIndexHasOverlaps = false;
+  BlockIndex.clear();
+}
+
+void NativeProgramState::ensureBlockIndex() const {
+  if (BlockIndexValid) {
+    return;
+  }
+
+  BlockIndex.clear();
+  size_t totalBlocks = 0;
   for (const auto &[entry, function] : Functions) {
     (void)entry;
+    totalBlocks += function.Blocks.size();
+  }
+  BlockIndex.reserve(totalBlocks);
+  for (const auto &[entry, function] : Functions) {
     for (const NativeBasicBlock &block : function.Blocks) {
-      if (block.Start <= address && address < block.End) {
-        return &function;
+      if (block.Start >= block.End) {
+        continue;
       }
+      FunctionBlockRange range;
+      range.Start = block.Start;
+      range.End = block.End;
+      range.FunctionEntry = entry;
+      BlockIndex.push_back(range);
     }
   }
-  return nullptr;
+  std::sort(BlockIndex.begin(), BlockIndex.end(),
+            [](const FunctionBlockRange &lhs, const FunctionBlockRange &rhs) {
+              if (lhs.Start != rhs.Start) {
+                return lhs.Start < rhs.Start;
+              }
+              if (lhs.End != rhs.End) {
+                return lhs.End < rhs.End;
+              }
+              return lhs.FunctionEntry < rhs.FunctionEntry;
+            });
+
+  uint64_t maxEnd = 0;
+  bool hasRange = false;
+  bool hasOverlaps = false;
+  for (FunctionBlockRange &range : BlockIndex) {
+    if (hasRange && range.Start < maxEnd) {
+      hasOverlaps = true;
+    }
+    maxEnd = hasRange ? std::max(maxEnd, range.End) : range.End;
+    range.MaxEndPrefix = maxEnd;
+    hasRange = true;
+  }
+  BlockIndexHasOverlaps = hasOverlaps;
+  BlockIndexValid = true;
 }
 
 std::vector<const NativeXref *>
@@ -436,6 +532,7 @@ bool NativeProgramState::addFunction(NativeFunction function) {
   }
 
   Functions.emplace(function.Entry, std::move(function));
+  invalidateBlockIndex();
   return true;
 }
 
@@ -449,7 +546,11 @@ bool NativeProgramState::markFunctionSeedExternallyVisible(uint64_t address) {
 }
 
 bool NativeProgramState::removeFunction(uint64_t entry) {
-  return Functions.erase(entry) != 0;
+  bool removed = Functions.erase(entry) != 0;
+  if (removed) {
+    invalidateBlockIndex();
+  }
+  return removed;
 }
 
 bool NativeProgramState::demoteFunctionSeedToRangeHint(uint64_t address) {
@@ -749,6 +850,9 @@ bool NativeProgramState::addBasicBlock(uint64_t functionEntry,
   if (iterator == Functions.end() || block.Start >= block.End) {
     return false;
   }
+  // Every path below may change a block Start/End or append a block, so
+  // invalidate before any mutation to keep the range index from going stale.
+  invalidateBlockIndex();
 
   // Splitting an already discovered range is only a fallthrough edge when the
   // decoded instruction facts say so.  Empty successor lists also represent

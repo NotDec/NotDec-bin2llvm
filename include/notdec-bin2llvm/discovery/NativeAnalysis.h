@@ -392,7 +392,16 @@ public:
   void addNote(std::string note);
 
 private:
+  struct FunctionBlockRange {
+    uint64_t Start = 0;
+    uint64_t End = 0;
+    uint64_t FunctionEntry = 0;
+    uint64_t MaxEndPrefix = 0;
+  };
+
   void initializeFromLinkedImage();
+  void invalidateBlockIndex() const;
+  void ensureBlockIndex() const;
 
   const LIEF::ELF::Binary *ElfBinary = nullptr;
   const LIEF::PE::Binary *PeBinary = nullptr;
@@ -416,6 +425,9 @@ private:
   std::vector<std::string> Notes;
   NativeControlFlowAuthority ControlFlowAuthority =
       NativeControlFlowAuthority::Unknown;
+  mutable std::vector<FunctionBlockRange> BlockIndex;
+  mutable bool BlockIndexValid = false;
+  mutable bool BlockIndexHasOverlaps = false;
 };
 
 class NativeAnalysisManager;

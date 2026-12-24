@@ -127,6 +127,303 @@ makeInstruction(uint64_t address, uint64_t size,
   return instruction;
 }
 
+std::optional<uint64_t>
+firstExecutableRangeStart(const notdec::bin2llvm::NativeProgramState &state,
+                          uint64_t minSize) {
+  for (const notdec::bin2llvm::NativeMemoryRange &range :
+       state.memoryRanges()) {
+    if (range.Executable && range.Size >= minSize) {
+      return range.Start;
+    }
+  }
+  return std::nullopt;
+}
+
+const notdec::bin2llvm::NativeFunction *
+linearFunctionContaining(const notdec::bin2llvm::NativeProgramState &state,
+                         uint64_t address) {
+  for (const auto &[entry, function] : state.functions()) {
+    (void)entry;
+    for (const notdec::bin2llvm::NativeBasicBlock &block : function.Blocks) {
+      if (block.Start <= address && address < block.End) {
+        return &function;
+      }
+    }
+  }
+  return nullptr;
+}
+
+bool expectContainingMatches(const notdec::bin2llvm::NativeProgramState &state,
+                             uint64_t address,
+                             const notdec::bin2llvm::NativeFunction *expected,
+                             const std::string &label) {
+  const notdec::bin2llvm::NativeFunction *actual =
+      state.functionContaining(address);
+  const notdec::bin2llvm::NativeFunction *reference =
+      linearFunctionContaining(state, address);
+  if (actual == expected && reference == expected) {
+    return true;
+  }
+  auto entryText = [](const notdec::bin2llvm::NativeFunction *function) {
+    return function == nullptr ? std::string("null")
+                               : std::to_string(function->Entry);
+  };
+  std::cerr << label << " at " << address << ": expected "
+            << entryText(expected) << ", indexed " << entryText(actual)
+            << ", linear " << entryText(reference) << '\n';
+  return false;
+}
+
+bool testFunctionContainingBlockBounds(const char *argv0) {
+  using namespace notdec::bin2llvm;
+  auto binary = parseSelfBinary(argv0);
+  if (!binary) {
+    return false;
+  }
+  NativeProgramState state(*binary);
+  std::optional<uint64_t> baseOpt =
+      firstExecutableRangeStart(state, 0x400);
+  if (!baseOpt) {
+    std::cerr << "test binary has no executable range of 0x400 bytes\n";
+    return false;
+  }
+  const uint64_t base = *baseOpt;
+  const uint64_t f1Entry = base + 0x100;
+  const uint64_t f2Entry = base + 0x200;
+  const uint64_t emptyEntry = base + 0x300;
+  const uint64_t zeroEntry = base + 0x350;
+
+  NativeFunction f1;
+  f1.Entry = f1Entry;
+  f1.RangeStart = base + 0x100;
+  f1.RangeEnd = base + 0x140;
+  f1.Source = "native-analysis-facts-test";
+  f1.Blocks.push_back({base + 0x100, base + 0x110, {}});
+  f1.Blocks.push_back({base + 0x120, base + 0x130, {}});
+
+  NativeFunction f2;
+  f2.Entry = f2Entry;
+  f2.RangeStart = base + 0x200;
+  f2.RangeEnd = base + 0x210;
+  f2.Source = "native-analysis-facts-test";
+  f2.Blocks.push_back({base + 0x200, base + 0x210, {}});
+
+  NativeFunction emptyFunction;
+  emptyFunction.Entry = emptyEntry;
+  emptyFunction.RangeStart = base + 0x300;
+  emptyFunction.RangeEnd = base + 0x310;
+  emptyFunction.Source = "native-analysis-facts-test";
+
+  NativeFunction zeroLengthBlock;
+  zeroLengthBlock.Entry = zeroEntry;
+  zeroLengthBlock.RangeStart = base + 0x350;
+  zeroLengthBlock.RangeEnd = base + 0x360;
+  zeroLengthBlock.Source = "native-analysis-facts-test";
+  zeroLengthBlock.Blocks.push_back({base + 0x350, base + 0x350, {}});
+
+  bool ok = true;
+  ok &= expectTrue(state.addFunction(std::move(f1)), "add f1");
+  ok &= expectTrue(state.addFunction(std::move(f2)), "add f2");
+  ok &= expectTrue(state.addFunction(std::move(emptyFunction)),
+                   "add empty function");
+  ok &= expectTrue(!state.addFunction(std::move(zeroLengthBlock)),
+                   "zero-length block must be rejected");
+  ok &= expectTrue(static_cast<bool>(state.addBasicBlock(
+                       f1Entry, {base + 0x150, base + 0x150, {}})) == false,
+                   "addBasicBlock must reject zero-length block");
+  ok &= expectTrue(state.functionAt(zeroEntry) == nullptr,
+                   "rejected zero-length function was inserted");
+
+  const NativeFunction *f1Ptr = state.functionAt(f1Entry);
+  const NativeFunction *f2Ptr = state.functionAt(f2Entry);
+  ok &= expectTrue(f1Ptr != nullptr && f2Ptr != nullptr,
+                   "test functions missing");
+  if (!f1Ptr || !f2Ptr) {
+    return false;
+  }
+
+  ok &= expectContainingMatches(state, base + 0x0ff, nullptr, "before f1");
+  ok &= expectContainingMatches(state, base + 0x100, f1Ptr, "f1 Start");
+  ok &= expectContainingMatches(state, base + 0x10f, f1Ptr, "f1 End-1");
+  ok &= expectContainingMatches(state, base + 0x110, nullptr, "f1 End");
+  ok &= expectContainingMatches(state, base + 0x11f, nullptr, "f1 gap");
+  ok &= expectContainingMatches(state, base + 0x120, f1Ptr,
+                                "f1 second block Start");
+  ok &= expectContainingMatches(state, base + 0x12f, f1Ptr,
+                                "f1 second block End-1");
+  ok &= expectContainingMatches(state, base + 0x130, nullptr,
+                                "f1 second block End");
+  ok &= expectContainingMatches(state, base + 0x1ff, nullptr, "before f2");
+  ok &= expectContainingMatches(state, base + 0x200, f2Ptr, "f2 Start");
+  ok &= expectContainingMatches(state, base + 0x20f, f2Ptr, "f2 End-1");
+  ok &= expectContainingMatches(state, base + 0x210, nullptr, "f2 End");
+  ok &= expectContainingMatches(state, base + 0x2ff, nullptr,
+                                "before empty function");
+  ok &= expectContainingMatches(state, base + 0x300, nullptr,
+                                "empty function Entry");
+  ok &= expectContainingMatches(state, base + 0x30f, nullptr,
+                                "empty function End-1");
+  ok &= expectContainingMatches(state, base + 0x350, nullptr,
+                                "rejected zero-length block Entry");
+  ok &= expectContainingMatches(state, 0, nullptr, "address zero");
+  return ok;
+}
+
+bool testFunctionContainingOverlappingBlocks(const char *argv0) {
+  using namespace notdec::bin2llvm;
+  auto binary = parseSelfBinary(argv0);
+  if (!binary) {
+    return false;
+  }
+  NativeProgramState state(*binary);
+  std::optional<uint64_t> baseOpt =
+      firstExecutableRangeStart(state, 0x400);
+  if (!baseOpt) {
+    std::cerr << "test binary has no executable range of 0x400 bytes\n";
+    return false;
+  }
+  const uint64_t base = *baseOpt;
+  const uint64_t f1Entry = base + 0x100;
+  const uint64_t f2Entry = base + 0x180;
+
+  // Add the higher entry first so the test also checks sorted entry order
+  // rather than insertion order.  f1 has the smaller entry but its block
+  // starts later than f2's block: the overlapping region must still return f1.
+  NativeFunction f2;
+  f2.Entry = f2Entry;
+  f2.RangeStart = base + 0x180;
+  f2.RangeEnd = base + 0x220;
+  f2.Source = "native-analysis-facts-test";
+  f2.Blocks.push_back({base + 0x180, base + 0x220, {}});
+
+  NativeFunction f1;
+  f1.Entry = f1Entry;
+  f1.RangeStart = base + 0x100;
+  f1.RangeEnd = base + 0x240;
+  f1.Source = "native-analysis-facts-test";
+  f1.Blocks.push_back({base + 0x200, base + 0x240, {}});
+
+  bool ok = true;
+  ok &= expectTrue(state.addFunction(std::move(f2)), "add f2");
+  ok &= expectTrue(state.addFunction(std::move(f1)), "add f1");
+  const NativeFunction *f1Ptr = state.functionAt(f1Entry);
+  const NativeFunction *f2Ptr = state.functionAt(f2Entry);
+  ok &= expectTrue(f1Ptr != nullptr && f2Ptr != nullptr,
+                   "overlap test functions missing");
+  if (!f1Ptr || !f2Ptr) {
+    return false;
+  }
+
+  for (uint64_t offset = 0x170; offset <= 0x250; ++offset) {
+    const uint64_t address = base + offset;
+    const NativeFunction *expected = nullptr;
+    if (offset >= 0x200 && offset < 0x240) {
+      expected = f1Ptr;
+    } else if (offset >= 0x180 && offset < 0x220) {
+      expected = f2Ptr;
+    }
+    ok &= expectContainingMatches(
+        state, address, expected,
+        "overlap offset " + std::to_string(offset));
+  }
+  return ok;
+}
+
+bool testFunctionContainingIndexInvalidation(const char *argv0) {
+  using namespace notdec::bin2llvm;
+  auto binary = parseSelfBinary(argv0);
+  if (!binary) {
+    return false;
+  }
+  NativeProgramState state(*binary);
+  std::optional<uint64_t> baseOpt =
+      firstExecutableRangeStart(state, 0x400);
+  if (!baseOpt) {
+    std::cerr << "test binary has no executable range of 0x400 bytes\n";
+    return false;
+  }
+  const uint64_t base = *baseOpt;
+  const uint64_t f1Entry = base + 0x100;
+  const uint64_t f2Entry = base + 0x180;
+  const uint64_t f3Entry = base + 0x200;
+
+  NativeFunction f1;
+  f1.Entry = f1Entry;
+  f1.RangeStart = base + 0x100;
+  f1.RangeEnd = base + 0x110;
+  f1.Source = "native-analysis-facts-test";
+  f1.Blocks.push_back({base + 0x100, base + 0x110, {}});
+
+  bool ok = true;
+  ok &= expectTrue(state.addFunction(std::move(f1)), "add f1");
+  const NativeFunction *f1Ptr = state.functionAt(f1Entry);
+  ok &= expectTrue(f1Ptr != nullptr, "f1 missing");
+  if (!f1Ptr) {
+    return false;
+  }
+  // Build the index before mutating anything.
+  ok &= expectContainingMatches(state, base + 0x100, f1Ptr,
+                                "initial f1 query");
+  ok &= expectContainingMatches(state, base + 0x180, nullptr,
+                                "initial miss query");
+
+  NativeFunction f2;
+  f2.Entry = f2Entry;
+  f2.RangeStart = base + 0x180;
+  f2.RangeEnd = base + 0x1a0;
+  f2.Source = "native-analysis-facts-test";
+  f2.Blocks.push_back({base + 0x180, base + 0x1a0, {}});
+  ok &= expectTrue(state.addFunction(std::move(f2)), "add f2");
+  const NativeFunction *f2Ptr = state.functionAt(f2Entry);
+  ok &= expectTrue(f2Ptr != nullptr, "f2 missing");
+  if (!f2Ptr) {
+    return false;
+  }
+  ok &= expectContainingMatches(state, base + 0x180, f2Ptr,
+                                "new function query");
+  ok &= expectContainingMatches(state, base + 0x19f, f2Ptr,
+                                "new function End-1 query");
+
+  ok &= expectTrue(
+      state.addBasicBlock(f1Entry, {base + 0x120, base + 0x130, {}}),
+      "append block to existing f1");
+  ok &= expectContainingMatches(state, base + 0x120, f1Ptr,
+                                "appended block Start query");
+  ok &= expectContainingMatches(state, base + 0x12f, f1Ptr,
+                                "appended block End-1 query");
+  ok &= expectContainingMatches(state, base + 0x130, nullptr,
+                                "appended block End query");
+
+  NativeFunction f3;
+  f3.Entry = f3Entry;
+  f3.RangeStart = base + 0x200;
+  f3.RangeEnd = base + 0x230;
+  f3.Source = "native-analysis-facts-test";
+  f3.Blocks.push_back({base + 0x200, base + 0x230, {}});
+  ok &= expectTrue(state.addFunction(std::move(f3)), "add f3");
+  const NativeFunction *f3Ptr = state.functionAt(f3Entry);
+  ok &= expectTrue(f3Ptr != nullptr, "f3 missing");
+  if (!f3Ptr) {
+    return false;
+  }
+  ok &= expectContainingMatches(state, base + 0x220, f3Ptr,
+                                "before truncating f3 block");
+  ok &= expectTrue(
+      state.addBasicBlock(f3Entry, {base + 0x200, base + 0x210, {}}),
+      "truncate existing f3 block");
+  ok &= expectContainingMatches(state, base + 0x20f, f3Ptr,
+                                "truncated f3 block End-1 query");
+  ok &= expectContainingMatches(state, base + 0x210, nullptr,
+                                "truncated f3 block End query");
+  ok &= expectContainingMatches(state, base + 0x220, nullptr,
+                                "truncated f3 block old tail query");
+
+  ok &= expectTrue(state.removeFunction(f2Entry), "remove f2");
+  ok &= expectContainingMatches(state, base + 0x180, nullptr,
+                                "removed f2 query");
+  return ok;
+}
+
 bool testInstructionFlowKindStrings() {
   using notdec::bin2llvm::NativeInstructionFlowKind;
   using notdec::bin2llvm::toString;
@@ -1632,6 +1929,9 @@ int main(int argc, char **argv) {
   bool ok = true;
   ok &= testInstructionFlowKindStrings();
   ok &= testUnresolvedFlowKindStrings();
+  ok &= testFunctionContainingBlockBounds(argv[0]);
+  ok &= testFunctionContainingOverlappingBlocks(argv[0]);
+  ok &= testFunctionContainingIndexInvalidation(argv[0]);
   ok &= testElfArchitectureSpecFields(argv[0]);
   ok &= testRuntimeFilterPredicates(argv[0]);
   ok &= testFlowNormalizerFoldsEhFrameOnlyBranchTarget(argv[0]);
