@@ -188,3 +188,14 @@
   - **lift 合计**：`1,759.5s → 945.1s`（**-46.3%**，其中 `tmux` `-77.7%`、`ffmpeg-libavutil` `-77.6%`、`ffmpeg-libavformat` `-75.4%`、`vim` `-20.1%`、`python` `-19.5%`）；
   - **audit 合计**：`509.3s → 8.3s`（**-98.4%**，`vim` `500.2s → 2.18s` = **230× 加速**）；
   - **端到端 `case_wall`**：`3,160.2s → 962.9s`（**-69.5%**）。
+
+---
+
+## 八、阶段四：两项待决策事项审批落地（C9 路线 1a 与 sem-equiv B4/B1 并行实施与合流，2026-12-24）
+
+用户确认按推荐方案推进 `worktrees/messages.md` 中的两项决策，由 Reviewer 编排两路独立 worktree 并行委派 `dsh` 实施、二次审计、独立只读 `dsh` 复审 `APPROVE` 并线性 `ff-only` 合流至 `main`，已清空 `worktrees/messages.md` 中对应待决项：
+
+| 项目 | Commit / 位置 | 改动要点 | 复审拦截与加固 | 验收结果 |
+|---|---|---|---|---|
+| **sem-equiv B4 跨 case 缓存 + B1 `--fast-timeout`** | `2601431`（`scripts/sem_equiv/{verify_alive2,report}.py`、`scripts/native-sem-equiv-verify.py`、`tests/sem_equiv_verify_alive2_test.py`；配套更新 `/sn640/NotDec-bin2llvm-Bench/scripts/run_coreutils_bench.py`） | 实现单次 run 内（`<run_dir>/alive2_cache/<key[:2]>/<key>.json`）无锁原子分桶 canonical pair 缓存（含 `TIMEOUT`，拒缓 `alive_invocation_failed`），默认在 `run_coreutils_bench.py --sem-equiv` 开启并提供 `--no-sem-equiv-cache`；新增非默认 `--fast-timeout`（`7500ms / 15s`，主口径默认 `15000ms / 30s` 100% 不变） | 独立只读复审拦下并修复：`run_coreutils_bench.py` `--sem-equiv-smt-to` 默认改 `None` 使 `--sem-equiv-fast-timeout --sem-equiv-smt-to 15000` 保留显式 15000；`--no-sem-equiv-cache` 透传 `--alive2-cache-dir ""` 阻断 `SEM_EQUIV_ALIVE2_CACHE_DIR` 绕过；缓存键改独立 `gt_sha256`/`lifted_sha256` JSON header；二轮复审 **APPROVE** | `tests/sem_equiv_verify_alive2_test.py` **18/18 PASS**，`tests/sem_equiv_canonicalize_test.py` **171/171 PASS**，`py_compile` 全过 |
+| **C9 路线 1a：支配条件驱动位扫描零源守卫化简** | `187ee71`（`lib/passes/register/NativeLocalRegisterSSA.cpp`、`tests/native_register_localssa_test.cpp`） | 在 `runLocalSimplification` 中新增 `simplifyDominatedBitscanZeroGuards`，沿 `DominatorTree` 收集单前驱条件分支边事实（含 `add/sub` 模运算精确反解与有界深度求值），仅替换已证条件恒定为常量的 `select(icmp eq/ne X, 0, old, new)`，彻底消除 `Os/factor::prime2_p` 对 `%RCX.entry` 的假活跃 | 独立只读复审拦下无候选 `select` 时无条件构造 `DominatorTree`（改为先筛选候选、为空立即返回，并加 `kMaxDomWalkDepth = 64` 上限）；Reviewer 二次审计拦下 `Candidate::subject` 缓存潜在悬垂指针（改为只存 `SelectInst*` 每轮重读条件）；二轮复审 **APPROVE** | `native_register_localssa_test` **61/61 PASS**（含 5 项新增正/负例与共享 `cmp`/循环头测试） |
