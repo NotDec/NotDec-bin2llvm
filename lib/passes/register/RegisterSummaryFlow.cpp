@@ -246,6 +246,18 @@ void Analyzer::recordExternalCallsite(llvm::Function &caller, llvm::CallBase &ca
 
 void Analyzer::collectExternalCallsiteEvidence() {
     ExternalCallsites.clear();
+    auto isEvidenceCandidate = [this](llvm::Instruction &inst) {
+      auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+      if (call == nullptr || !isAnalyzableCall(inst)) {
+        return false;
+      }
+      llvm::Function *callee = call->getCalledFunction();
+      const bool isInternalVarArg = callee != nullptr &&
+                                    !callee->isDeclaration() &&
+                                    isNativeVarArgFunction(*callee);
+      return isUnknownExternalCall(*call) ||
+             knownVarArgExternalShape(*call) != nullptr || isInternalVarArg;
+    };
     for (llvm::Function *function : Functions) {
       auto flowIt = StableFlows.find(function);
       if (flowIt == StableFlows.end()) {
@@ -254,28 +266,27 @@ void Analyzer::collectExternalCallsiteEvidence() {
       const FunctionFlow &flow = flowIt->second;
       for (llvm::BasicBlock &block : *function) {
         auto stateIt = flow.In.find(&block);
-        if (stateIt == flow.In.end()) {
+        if (stateIt == flow.In.end() || !stateIt->second.Reachable) {
+          continue;
+        }
+        bool hasCandidate = false;
+        for (llvm::Instruction &inst : block) {
+          if (isEvidenceCandidate(inst)) {
+            hasCandidate = true;
+            break;
+          }
+        }
+        if (!hasCandidate) {
           continue;
         }
         State state = stateIt->second;
-        if (!state.Reachable) {
-          continue;
-        }
         for (llvm::Instruction &inst : block) {
           if (!state.Reachable) {
             break;
           }
-          if (auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
-              call != nullptr && isAnalyzableCall(inst)) {
-            llvm::Function *callee = call->getCalledFunction();
-            const bool isInternalVarArg = callee != nullptr &&
-                                          !callee->isDeclaration() &&
-                                          isNativeVarArgFunction(*callee);
-            if (isUnknownExternalCall(*call) ||
-                knownVarArgExternalShape(*call) != nullptr ||
-                isInternalVarArg) {
-              recordExternalCallsite(*function, *call, state);
-            }
+          if (isEvidenceCandidate(inst)) {
+            recordExternalCallsite(*function,
+                                   llvm::cast<llvm::CallBase>(inst), state);
           }
           transferInstruction(inst, state);
         }

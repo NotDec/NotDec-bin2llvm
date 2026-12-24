@@ -87,6 +87,7 @@ struct Cell {
     return MayBeEntry == other.MayBeEntry && MayBeDefined == other.MayBeDefined &&
            MayUseEntry == other.MayUseEntry;
   }
+  bool operator!=(const Cell &other) const { return !(*this == other); }
 };
 
 struct RegisterOriginBits {
@@ -102,26 +103,29 @@ struct RegisterOriginBits {
            FloatLocal == other.FloatLocal &&
            CallClobber == other.CallClobber;
   }
+  bool operator!=(const RegisterOriginBits &other) const {
+    return !(*this == other);
+  }
 };
 
 struct State {
   bool Reachable = false;
   bool EndsInNoReturn = false;
-  std::map<llvm::GlobalVariable *, Cell> Cells;
-  std::map<llvm::GlobalVariable *, RegisterOriginBits> Origins;
+  llvm::DenseMap<llvm::GlobalVariable *, Cell> Cells;
+  llvm::DenseMap<llvm::GlobalVariable *, RegisterOriginBits> Origins;
   // 调用点前"该寄存器的当前值是把另一个寄存器的入口值整寄存器拷贝过来"
   // （`mov rdi, rsi`）。这类写已经按 LocalDefinition 记（显式准备目标
   // 寄存器），但它同时保留了入口值的透传性质：调用点推断时它可以继续算
   // "前导透传实参"，不能被当成 computed local 截断（否则
   // `mov rdi,rsi; mov rsi,rdi; call *rax` 这种交换会丢掉中间的透传实参）。
-  std::set<llvm::GlobalVariable *> EntryCopies;
+  llvm::SmallPtrSet<llvm::GlobalVariable *, 4> EntryCopies;
   // 该寄存器当前的值在本次写之后已经被"消费"过：devirtualization 形态的
   // 比较读过它（load/partial read 与函数/全局地址常量比较），或它只是一个
   // 死常量写（常量被直接折进 icmp，见 constantIsComparedAfter）。写该
   // 寄存器 / 调用 clobber 会清掉；多前驱汇合取交集。调用点推断据此把
   // "已经用掉的临时值"从实参里排除（见 localDefinitionPrefix 的尾部
   // consumed 规则）。
-  std::set<llvm::GlobalVariable *> ConsumedLocals;
+  llvm::SmallPtrSet<llvm::GlobalVariable *, 4> ConsumedLocals;
   // Narrow frame-local model for saved-register recognition.  It only tracks
   // fixed entry-SP offsets or notdec_stack.native alloca offsets, not arbitrary
   // memory.
@@ -215,7 +219,7 @@ private:
 };
 
 struct FunctionEffect {
-  std::map<llvm::GlobalVariable *, Cell> Registers;
+  llvm::DenseMap<llvm::GlobalVariable *, Cell> Registers;
   bool NoReturn = false;
 
   bool operator==(const FunctionEffect &other) const {
@@ -224,8 +228,8 @@ struct FunctionEffect {
 };
 
 struct FunctionFlow {
-  std::map<llvm::BasicBlock *, State> In;
-  std::map<llvm::BasicBlock *, State> Out;
+  llvm::DenseMap<llvm::BasicBlock *, State> In;
+  llvm::DenseMap<llvm::BasicBlock *, State> Out;
   FunctionEffect Effect;
 };
 
@@ -348,7 +352,7 @@ Cell cellIn(const FunctionEffect &effect, llvm::GlobalVariable *global);
 
 bool joinCell(Cell &lhs, const Cell &rhs);
 
-void joinMayUseEntryOnly(std::map<llvm::GlobalVariable *, Cell> &target,
+void joinMayUseEntryOnly(llvm::DenseMap<llvm::GlobalVariable *, Cell> &target,
                        const State &source);
 
 unsigned registerBitWidth(llvm::GlobalVariable *global);

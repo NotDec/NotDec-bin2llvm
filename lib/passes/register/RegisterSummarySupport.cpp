@@ -874,14 +874,15 @@ bool joinCell(Cell &lhs, const Cell &rhs) {
   return !(lhs == old);
 }
 
-void joinMayUseEntryOnly(std::map<llvm::GlobalVariable *, Cell> &target,
+void joinMayUseEntryOnly(llvm::DenseMap<llvm::GlobalVariable *, Cell> &target,
                        const State &source) {
   for (const auto &[global, cell] : source.Cells) {
     if (cell.MayUseEntry.getBitWidth() == 0 || cell.MayUseEntry.isZero()) {
       continue;
     }
-    auto [it, inserted] = target.try_emplace(global, defaultCell(global));
+    auto [it, inserted] = target.try_emplace(global);
     if (inserted) {
+      it->second = defaultCell(global);
       it->second.MayUseEntry = cell.MayUseEntry;
     } else {
       it->second.MayUseEntry |= cell.MayUseEntry;
@@ -988,57 +989,87 @@ bool joinState(State &target, const State &source) {
     return true;
   }
   bool changed = false;
+  // Sparse maps treat missing cells as untouched.  When target lacks a key its
+  // implicit cell is defaultCell (MayBeEntry = all ones), so the join result is
+  // the source cell with MayBeEntry forced to all ones; no default Cell needs
+  // to be constructed.
   for (const auto &[global, cell] : source.Cells) {
-    changed |= joinCell(cellFor(target, global), cell);
+    auto targetIt = target.Cells.find(global);
+    if (targetIt == target.Cells.end()) {
+      Cell joined = cell;
+      if (joined.MayBeEntry.getBitWidth() != 0) {
+        joined.MayBeEntry.setAllBits();
+      }
+      bool differsFromDefault =
+          !joined.MayBeDefined.isZero() || !joined.MayUseEntry.isZero();
+      target.Cells.try_emplace(global, std::move(joined));
+      changed |= differsFromDefault;
+    } else {
+      changed |= joinCell(targetIt->second, cell);
+    }
   }
-  // Sparse maps treat missing cells as untouched. If target already contains a
-  // register and source omits it, the join still has to include that default
-  // untouched path; otherwise predecessor order would change the result.
+  // Registers present only in target still have to include the default
+  // untouched source path: joining with defaultCell only forces MayBeEntry to
+  // all ones, leaving MayBeDefined / MayUseEntry unchanged.
   for (auto &[global, cell] : target.Cells) {
-    if (source.Cells.count(global) == 0) {
-      changed |= joinCell(cell, defaultCell(global));
+    if (source.Cells.find(global) == source.Cells.end()) {
+      if (cell.MayBeEntry.getBitWidth() != 0 &&
+          !cell.MayBeEntry.isAllOnes()) {
+        cell.MayBeEntry.setAllBits();
+        changed = true;
+      }
     }
   }
-  std::set<llvm::GlobalVariable *> originGlobals;
-  for (const auto &[global, bits] : target.Origins) {
-    (void)bits;
-    originGlobals.insert(global);
-  }
-  for (const auto &[global, bits] : source.Origins) {
-    (void)bits;
-    originGlobals.insert(global);
-  }
-  for (llvm::GlobalVariable *global : originGlobals) {
-    RegisterOriginBits before = originIn(target, global);
-    RegisterOriginBits incoming = originIn(source, global);
+  // Origins join is a bitwise intersection.  Missing source origin is
+  // defaultOrigin (Entry = all ones, other groups = 0): target-only entries
+  // keep Entry and clear Local/FloatLocal/CallClobber; source-only entries
+  // contribute only their Entry bits (and are skipped when equal to default).
+  for (auto &[global, bits] : target.Origins) {
+    auto sourceIt = source.Origins.find(global);
+    if (sourceIt == source.Origins.end()) {
+      if (!bits.Local.isZero() || !bits.FloatLocal.isZero() ||
+          !bits.CallClobber.isZero()) {
+        bits.Local.clearAllBits();
+        bits.FloatLocal.clearAllBits();
+        bits.CallClobber.clearAllBits();
+        changed = true;
+      }
+      continue;
+    }
+    const RegisterOriginBits &incoming = sourceIt->second;
     RegisterOriginBits joined = {
-        before.Entry & incoming.Entry,
-        before.Local & incoming.Local,
-        before.FloatLocal & incoming.FloatLocal,
-        before.CallClobber & incoming.CallClobber,
+        bits.Entry & incoming.Entry,
+        bits.Local & incoming.Local,
+        bits.FloatLocal & incoming.FloatLocal,
+        bits.CallClobber & incoming.CallClobber,
     };
-    if (!(joined == before)) {
-      target.Origins[global] = std::move(joined);
+    if (!(joined == bits)) {
+      bits = std::move(joined);
       changed = true;
     }
   }
-  for (auto it = target.EntryCopies.begin(); it != target.EntryCopies.end();) {
-    if (source.EntryCopies.count(*it) == 0) {
-      it = target.EntryCopies.erase(it);
-      changed = true;
-    } else {
-      ++it;
+  for (const auto &[global, incoming] : source.Origins) {
+    if (target.Origins.find(global) != target.Origins.end()) {
+      continue;
     }
-  }
-  for (auto it = target.ConsumedLocals.begin();
-       it != target.ConsumedLocals.end();) {
-    if (source.ConsumedLocals.count(*it) == 0) {
-      it = target.ConsumedLocals.erase(it);
-      changed = true;
-    } else {
-      ++it;
+    if (incoming.Entry.isAllOnes()) {
+      continue;
     }
+    RegisterOriginBits joined = incoming;
+    joined.Local.clearAllBits();
+    joined.FloatLocal.clearAllBits();
+    joined.CallClobber.clearAllBits();
+    target.Origins.try_emplace(global, std::move(joined));
+    changed = true;
   }
+  changed |= target.EntryCopies.remove_if(
+      [&](llvm::GlobalVariable *global) {
+        return source.EntryCopies.count(global) == 0;
+      });
+  changed |= target.ConsumedLocals.remove_if(
+      [&](llvm::GlobalVariable *global) {
+        return source.ConsumedLocals.count(global) == 0;
+      });
   for (auto it = target.StackSlots.begin(); it != target.StackSlots.end();) {
     auto sourceIt = source.StackSlots.find(it->first);
     if (sourceIt == source.StackSlots.end() || sourceIt->second != it->second) {

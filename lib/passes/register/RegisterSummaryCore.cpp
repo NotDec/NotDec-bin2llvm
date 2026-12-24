@@ -236,15 +236,30 @@ FunctionFlow Analyzer::solveFunction(llvm::Function &function) {
       if (&block != &function.getEntryBlock()) {
         State joined;
         for (llvm::BasicBlock *pred : llvm::predecessors(&block)) {
-          joinState(joined, flow.Out[pred]);
+          auto outIt = flow.Out.find(pred);
+          if (outIt == flow.Out.end()) {
+            continue;
+          }
+          joinState(joined, outIt->second);
         }
-        flow.In[&block] = std::move(joined);
+        flow.In.insert_or_assign(&block, std::move(joined));
       }
-      State next = transferBlock(block, flow.In[&block]);
-      bool outputChanged = Options.CollectExternalCallsiteEvidence
-                               ? !(flow.Out[&block] == next)
-                               : !flow.Out[&block].sameSummaryLattice(next);
-      flow.Out[&block] = std::move(next);
+      auto inIt = flow.In.find(&block);
+      State next = transferBlock(block, inIt->second);
+      auto outIt = flow.Out.find(&block);
+      bool outputChanged =
+          outIt == flow.Out.end()
+              ? (Options.CollectExternalCallsiteEvidence
+                     ? !(State{} == next)
+                     : !State{}.sameSummaryLattice(next))
+              : (Options.CollectExternalCallsiteEvidence
+                     ? !(outIt->second == next)
+                     : !outIt->second.sameSummaryLattice(next));
+      if (outIt == flow.Out.end()) {
+        flow.Out.insert_or_assign(&block, std::move(next));
+      } else {
+        outIt->second = std::move(next);
+      }
       if (outputChanged) {
         for (llvm::BasicBlock *succ : llvm::successors(&block)) {
           enqueue(succ);
@@ -254,12 +269,16 @@ FunctionFlow Analyzer::solveFunction(llvm::Function &function) {
 
     State exits;
     bool sawNoReturnExit = false;
-    std::map<llvm::GlobalVariable *, Cell> noReturnReads;
+    llvm::DenseMap<llvm::GlobalVariable *, Cell> noReturnReads;
     for (llvm::BasicBlock &block : function) {
-      if (llvm::isa<llvm::ReturnInst>(block.getTerminator())) {
-        joinState(exits, exitStateWithSavedRegisters(flow.Out[&block]));
+      auto outIt = flow.Out.find(&block);
+      if (outIt == flow.Out.end()) {
+        continue;
       }
-      const State &out = flow.Out[&block];
+      const State &out = outIt->second;
+      if (llvm::isa<llvm::ReturnInst>(block.getTerminator())) {
+        joinState(exits, exitStateWithSavedRegisters(out));
+      }
       // 被 error(const_nonzero)、callsite noreturn hint 或 ud2 截断成
       // unreachable 的可达块同样是 noreturn 出口：它后面的代码不会再执行，
       // 必须收集该出口的 MayUseEntry 并把 NoReturn 传播给调用者，否则这类
@@ -277,9 +296,9 @@ FunctionFlow Analyzer::solveFunction(llvm::Function &function) {
         if (cell.MayUseEntry.getBitWidth() == 0 || cell.MayUseEntry.isZero()) {
           continue;
         }
-        auto [it, inserted] =
-            flow.Effect.Registers.try_emplace(global, defaultCell(global));
+        auto [it, inserted] = flow.Effect.Registers.try_emplace(global);
         if (inserted) {
+          it->second = defaultCell(global);
           it->second.MayUseEntry = cell.MayUseEntry;
         } else {
           it->second.MayUseEntry |= cell.MayUseEntry;
