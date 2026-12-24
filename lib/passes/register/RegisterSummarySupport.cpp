@@ -866,12 +866,111 @@ Cell cellIn(const FunctionEffect &effect, llvm::GlobalVariable *global) {
   return it->second;
 }
 
+namespace {
+
+bool unionAPIntInPlace(llvm::APInt &dst, const llvm::APInt &src) {
+  if (dst.getBitWidth() != src.getBitWidth()) {
+    llvm::APInt bounded = src.zextOrTrunc(dst.getBitWidth());
+    if (bounded.isSubsetOf(dst)) {
+      return false;
+    }
+    dst |= bounded;
+    return true;
+  }
+  if (src.isSubsetOf(dst)) {
+    return false;
+  }
+  dst |= src;
+  return true;
+}
+
+bool intersectAPIntInPlace(llvm::APInt &dst, const llvm::APInt &src) {
+  if (dst.getBitWidth() != src.getBitWidth()) {
+    llvm::APInt bounded = src.zextOrTrunc(dst.getBitWidth());
+    if (dst.isSubsetOf(bounded)) {
+      return false;
+    }
+    dst &= bounded;
+    return true;
+  }
+  if (dst.isSubsetOf(src)) {
+    return false;
+  }
+  dst &= src;
+  return true;
+}
+
+// dst &= ~mask without materializing a temporary inverted APInt.
+void clearAPIntMaskInPlace(llvm::APInt &dst, const llvm::APInt &mask) {
+  assert(dst.getBitWidth() == mask.getBitWidth() &&
+         "Bit widths must be the same");
+  if (mask.isZero()) {
+    return;
+  }
+  dst.flipAllBits();
+  dst |= mask;
+  dst.flipAllBits();
+}
+
+// dst |= (lhs & rhs) without materializing the `lhs & rhs` temporary APInt.
+void orAndAPIntInPlace(llvm::APInt &dst, const llvm::APInt &lhs,
+                       const llvm::APInt &rhs) {
+  assert(dst.getBitWidth() == lhs.getBitWidth() &&
+         dst.getBitWidth() == rhs.getBitWidth() &&
+         "Bit widths must be the same");
+  unsigned width = dst.getBitWidth();
+  if (width == 0) {
+    return;
+  }
+  unsigned numWords = dst.getNumWords();
+  const uint64_t *lhsData = lhs.getRawData();
+  const uint64_t *rhsData = rhs.getRawData();
+  const uint64_t *dstData = dst.getRawData();
+  for (unsigned word = 0; word < numWords; ++word) {
+    uint64_t added = (lhsData[word] & rhsData[word]) & ~dstData[word];
+    if (added == 0) {
+      continue;
+    }
+    unsigned base = word * 64;
+    while (added != 0) {
+      unsigned lo = llvm::countr_zero(added);
+      unsigned run = llvm::countr_one(added >> lo);
+      unsigned hi = std::min<unsigned>(base + lo + run, width);
+      dst.setBits(base + lo, hi);
+      if (lo + run >= 64) {
+        break;
+      }
+      added &= ~(((uint64_t(1) << run) - 1) << lo);
+    }
+  }
+}
+
+template <typename MapTy>
+void intersectMapInPlace(MapTy &target, const MapTy &source, bool &changed) {
+  auto sourceIt = source.begin();
+  for (auto targetIt = target.begin(); targetIt != target.end();) {
+    while (sourceIt != source.end() && sourceIt->first < targetIt->first) {
+      ++sourceIt;
+    }
+    if (sourceIt == source.end() || targetIt->first < sourceIt->first ||
+        !(sourceIt->second == targetIt->second)) {
+      targetIt = target.erase(targetIt);
+      changed = true;
+    } else {
+      ++targetIt;
+      ++sourceIt;
+    }
+  }
+}
+
+} // namespace
+
 bool joinCell(Cell &lhs, const Cell &rhs) {
-  Cell old = lhs;
-  lhs.MayBeEntry |= rhs.MayBeEntry;
-  lhs.MayBeDefined |= rhs.MayBeDefined;
-  lhs.MayUseEntry |= rhs.MayUseEntry;
-  return !(lhs == old);
+  bool changed = false;
+  changed |= unionAPIntInPlace(lhs.MayBeEntry, rhs.MayBeEntry);
+  changed |= unionAPIntInPlace(lhs.MayBeDefined, rhs.MayBeDefined);
+  changed |= unionAPIntInPlace(lhs.MayUseEntry, rhs.MayUseEntry);
+  return changed;
 }
 
 void joinMayUseEntryOnly(llvm::DenseMap<llvm::GlobalVariable *, Cell> &target,
@@ -937,19 +1036,29 @@ void setRegisterOrigin(State &state, llvm::GlobalVariable *global,
   if (width == 0 || mask.getBitWidth() == 0 || mask.isZero()) {
     return;
   }
-  llvm::APInt boundedMask = mask.zextOrTrunc(width);
-  RegisterOriginBits bits = originIn(state, global);
-  bits.Entry &= ~boundedMask;
-  bits.Local &= ~boundedMask;
-  bits.CallClobber &= ~boundedMask;
-  if (kind == RegisterOriginKind::Entry) {
-    bits.Entry |= boundedMask;
-  } else if (kind == RegisterOriginKind::Local) {
-    bits.Local |= boundedMask;
-  } else if (kind == RegisterOriginKind::CallClobber) {
-    bits.CallClobber |= boundedMask;
+  const llvm::APInt *boundedMask = &mask;
+  llvm::APInt boundedStorage;
+  if (mask.getBitWidth() != width) {
+    boundedStorage = mask.zextOrTrunc(width);
+    boundedMask = &boundedStorage;
   }
-  state.Origins[global] = std::move(bits);
+  auto [it, inserted] = state.Origins.try_emplace(global);
+  if (inserted) {
+    it->second = defaultOrigin(global);
+  }
+  RegisterOriginBits &bits = it->second;
+  if (!boundedMask->isZero()) {
+    clearAPIntMaskInPlace(bits.Entry, *boundedMask);
+    clearAPIntMaskInPlace(bits.Local, *boundedMask);
+    clearAPIntMaskInPlace(bits.CallClobber, *boundedMask);
+    if (kind == RegisterOriginKind::Entry) {
+      bits.Entry |= *boundedMask;
+    } else if (kind == RegisterOriginKind::Local) {
+      bits.Local |= *boundedMask;
+    } else if (kind == RegisterOriginKind::CallClobber) {
+      bits.CallClobber |= *boundedMask;
+    }
+  }
 }
 
 void setFullRegisterOrigin(State &state, llvm::GlobalVariable *global,
@@ -970,14 +1079,22 @@ void recordRegisterFloatWrite(State &state, llvm::GlobalVariable *global,
   if (width == 0 || mask.getBitWidth() == 0 || mask.isZero()) {
     return;
   }
-  llvm::APInt boundedMask = mask.zextOrTrunc(width);
-  RegisterOriginBits bits = originIn(state, global);
-  if (isFloatWrite) {
-    bits.FloatLocal |= boundedMask;
-  } else {
-    bits.FloatLocal &= ~boundedMask;
+  const llvm::APInt *boundedMask = &mask;
+  llvm::APInt boundedStorage;
+  if (mask.getBitWidth() != width) {
+    boundedStorage = mask.zextOrTrunc(width);
+    boundedMask = &boundedStorage;
   }
-  state.Origins[global] = std::move(bits);
+  auto [it, inserted] = state.Origins.try_emplace(global);
+  if (inserted) {
+    it->second = defaultOrigin(global);
+  }
+  RegisterOriginBits &bits = it->second;
+  if (isFloatWrite) {
+    bits.FloatLocal |= *boundedMask;
+  } else {
+    clearAPIntMaskInPlace(bits.FloatLocal, *boundedMask);
+  }
 }
 
 bool joinState(State &target, const State &source) {
@@ -996,14 +1113,11 @@ bool joinState(State &target, const State &source) {
   for (const auto &[global, cell] : source.Cells) {
     auto targetIt = target.Cells.find(global);
     if (targetIt == target.Cells.end()) {
-      Cell joined = cell;
+      Cell &joined = target.Cells.try_emplace(global, cell).first->second;
       if (joined.MayBeEntry.getBitWidth() != 0) {
         joined.MayBeEntry.setAllBits();
       }
-      bool differsFromDefault =
-          !joined.MayBeDefined.isZero() || !joined.MayUseEntry.isZero();
-      target.Cells.try_emplace(global, std::move(joined));
-      changed |= differsFromDefault;
+      changed |= !joined.MayBeDefined.isZero() || !joined.MayUseEntry.isZero();
     } else {
       changed |= joinCell(targetIt->second, cell);
     }
@@ -1037,29 +1151,22 @@ bool joinState(State &target, const State &source) {
       continue;
     }
     const RegisterOriginBits &incoming = sourceIt->second;
-    RegisterOriginBits joined = {
-        bits.Entry & incoming.Entry,
-        bits.Local & incoming.Local,
-        bits.FloatLocal & incoming.FloatLocal,
-        bits.CallClobber & incoming.CallClobber,
-    };
-    if (!(joined == bits)) {
-      bits = std::move(joined);
-      changed = true;
-    }
+    changed |= intersectAPIntInPlace(bits.Entry, incoming.Entry);
+    changed |= intersectAPIntInPlace(bits.Local, incoming.Local);
+    changed |= intersectAPIntInPlace(bits.FloatLocal, incoming.FloatLocal);
+    changed |= intersectAPIntInPlace(bits.CallClobber, incoming.CallClobber);
   }
   for (const auto &[global, incoming] : source.Origins) {
-    if (target.Origins.find(global) != target.Origins.end()) {
-      continue;
-    }
     if (incoming.Entry.isAllOnes()) {
       continue;
     }
-    RegisterOriginBits joined = incoming;
-    joined.Local.clearAllBits();
-    joined.FloatLocal.clearAllBits();
-    joined.CallClobber.clearAllBits();
-    target.Origins.try_emplace(global, std::move(joined));
+    auto [it, inserted] = target.Origins.try_emplace(global, incoming);
+    if (!inserted) {
+      continue;
+    }
+    it->second.Local.clearAllBits();
+    it->second.FloatLocal.clearAllBits();
+    it->second.CallClobber.clearAllBits();
     changed = true;
   }
   changed |= target.EntryCopies.remove_if(
@@ -1070,37 +1177,9 @@ bool joinState(State &target, const State &source) {
       [&](llvm::GlobalVariable *global) {
         return source.ConsumedLocals.count(global) == 0;
       });
-  for (auto it = target.StackSlots.begin(); it != target.StackSlots.end();) {
-    auto sourceIt = source.StackSlots.find(it->first);
-    if (sourceIt == source.StackSlots.end() || sourceIt->second != it->second) {
-      it = target.StackSlots.erase(it);
-      changed = true;
-    } else {
-      ++it;
-    }
-  }
-  for (auto it = target.StackSlotOrigins.begin();
-       it != target.StackSlotOrigins.end();) {
-    auto sourceIt = source.StackSlotOrigins.find(it->first);
-    if (sourceIt == source.StackSlotOrigins.end() ||
-        sourceIt->second != it->second) {
-      it = target.StackSlotOrigins.erase(it);
-      changed = true;
-    } else {
-      ++it;
-    }
-  }
-  for (auto it = target.StackSlotStores.begin();
-       it != target.StackSlotStores.end();) {
-    auto sourceIt = source.StackSlotStores.find(it->first);
-    if (sourceIt == source.StackSlotStores.end() ||
-        !(sourceIt->second == it->second)) {
-      it = target.StackSlotStores.erase(it);
-      changed = true;
-    } else {
-      ++it;
-    }
-  }
+  intersectMapInPlace(target.StackSlots, source.StackSlots, changed);
+  intersectMapInPlace(target.StackSlotOrigins, source.StackSlotOrigins, changed);
+  intersectMapInPlace(target.StackSlotStores, source.StackSlotStores, changed);
   changed |= target.retainValueOrigins(source);
   return changed;
 }
@@ -1111,8 +1190,24 @@ void readRegister(State &state, llvm::GlobalVariable *global,
     return;
   }
   Cell &cell = cellFor(state, global);
-  llvm::APInt bounded = readMask.zextOrTrunc(cell.MayBeEntry.getBitWidth());
-  cell.MayUseEntry |= (cell.MayBeEntry & bounded);
+  unsigned width = cell.MayBeEntry.getBitWidth();
+  if (width == 0 || cell.MayBeEntry.isZero()) {
+    return;
+  }
+  const llvm::APInt *bounded = &readMask;
+  llvm::APInt boundedStorage;
+  if (readMask.getBitWidth() != width) {
+    boundedStorage = readMask.zextOrTrunc(width);
+    bounded = &boundedStorage;
+    if (boundedStorage.isZero()) {
+      return;
+    }
+  }
+  if (bounded->isAllOnes()) {
+    cell.MayUseEntry |= cell.MayBeEntry;
+    return;
+  }
+  orAndAPIntInPlace(cell.MayUseEntry, cell.MayBeEntry, *bounded);
 }
 
 void writeRegister(State &state, llvm::GlobalVariable *global,
@@ -1121,9 +1216,23 @@ void writeRegister(State &state, llvm::GlobalVariable *global,
     return;
   }
   Cell &cell = cellFor(state, global);
-  llvm::APInt bounded = writeMask.zextOrTrunc(cell.MayBeEntry.getBitWidth());
-  cell.MayBeEntry &= ~bounded;
-  cell.MayBeDefined |= bounded;
+  unsigned width = cell.MayBeEntry.getBitWidth();
+  if (width != 0) {
+    const llvm::APInt *bounded = &writeMask;
+    llvm::APInt boundedStorage;
+    if (writeMask.getBitWidth() != width) {
+      boundedStorage = writeMask.zextOrTrunc(width);
+      bounded = &boundedStorage;
+    }
+    if (!bounded->isZero()) {
+      if (bounded->isAllOnes()) {
+        cell.MayBeEntry.clearAllBits();
+      } else {
+        clearAPIntMaskInPlace(cell.MayBeEntry, *bounded);
+      }
+      cell.MayBeDefined |= *bounded;
+    }
+  }
   // 新写出的值还没有被消费。
   state.ConsumedLocals.erase(global);
 }
