@@ -21,8 +21,11 @@
 #include "notdec-bin2llvm/passes/vararg/NativeVarArgRewrite.h"
 
 #include "llvm/ADT/APInt.h"
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/Hashing.h"
 #include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/Attributes.h"
@@ -49,6 +52,7 @@
 #include "llvm/Transforms/Utils/Local.h"
 
 #include <algorithm>
+#include <deque>
 #include <functional>
 #include <limits>
 #include <map>
@@ -172,6 +176,344 @@ enum class RangeEventKind { Read, Write, Clobber };
 
 using CallRangeValueKey =
     std::tuple<llvm::Instruction *, RegisterRangeKey, std::string>;
+
+// FunctionBuilder-local DenseMap key descriptors. They live in
+// notdec::bin2llvm (never in namespace llvm) and are only passed explicitly as
+// the KeyInfo template argument of the containers that need them.
+struct RegisterRangeKeyDenseMapInfo {
+  static RegisterRangeKey getEmptyKey() {
+    return RegisterRangeKey{
+        llvm::DenseMapInfo<llvm::GlobalVariable *>::getEmptyKey(),
+        ~uint64_t(0), ~uint32_t(0)};
+  }
+  static RegisterRangeKey getTombstoneKey() {
+    return RegisterRangeKey{
+        llvm::DenseMapInfo<llvm::GlobalVariable *>::getTombstoneKey(),
+        ~uint64_t(0) - 1, ~uint32_t(0) - 1};
+  }
+  static unsigned getHashValue(const RegisterRangeKey &key) {
+    return llvm::hash_combine(key.Global, key.BitOffset, key.BitWidth);
+  }
+  static bool isEqual(const RegisterRangeKey &lhs,
+                      const RegisterRangeKey &rhs) {
+    return lhs == rhs;
+  }
+};
+
+struct BlockRangeKeyDenseMapInfo {
+  static BlockRangeKey getEmptyKey() {
+    return BlockRangeKey{llvm::DenseMapInfo<llvm::BasicBlock *>::getEmptyKey(),
+                         RegisterRangeKeyDenseMapInfo::getEmptyKey()};
+  }
+  static BlockRangeKey getTombstoneKey() {
+    return BlockRangeKey{
+        llvm::DenseMapInfo<llvm::BasicBlock *>::getTombstoneKey(),
+        RegisterRangeKeyDenseMapInfo::getTombstoneKey()};
+  }
+  static unsigned getHashValue(const BlockRangeKey &key) {
+    return llvm::hash_combine(
+        llvm::DenseMapInfo<llvm::BasicBlock *>::getHashValue(key.first),
+        RegisterRangeKeyDenseMapInfo::getHashValue(key.second));
+  }
+  static bool isEqual(const BlockRangeKey &lhs, const BlockRangeKey &rhs) {
+    return lhs.first == rhs.first && lhs.second == rhs.second;
+  }
+};
+
+struct CallRangeEvidenceKey {
+  llvm::CallBase *Call = nullptr;
+  RegisterRangeKey Range;
+
+  bool operator==(const CallRangeEvidenceKey &other) const {
+    return Call == other.Call && Range == other.Range;
+  }
+};
+
+struct CallRangeEvidenceKeyDenseMapInfo {
+  static CallRangeEvidenceKey getEmptyKey() {
+    return CallRangeEvidenceKey{
+        llvm::DenseMapInfo<llvm::CallBase *>::getEmptyKey(),
+        RegisterRangeKeyDenseMapInfo::getEmptyKey()};
+  }
+  static CallRangeEvidenceKey getTombstoneKey() {
+    return CallRangeEvidenceKey{
+        llvm::DenseMapInfo<llvm::CallBase *>::getTombstoneKey(),
+        RegisterRangeKeyDenseMapInfo::getTombstoneKey()};
+  }
+  static unsigned getHashValue(const CallRangeEvidenceKey &key) {
+    return llvm::hash_combine(
+        llvm::DenseMapInfo<llvm::CallBase *>::getHashValue(key.Call),
+        RegisterRangeKeyDenseMapInfo::getHashValue(key.Range));
+  }
+  static bool isEqual(const CallRangeEvidenceKey &lhs,
+                      const CallRangeEvidenceKey &rhs) {
+    return lhs == rhs;
+  }
+};
+
+struct CallRangeValueKeyDenseMapInfo {
+  static CallRangeValueKey getEmptyKey() {
+    return CallRangeValueKey{
+        llvm::DenseMapInfo<llvm::Instruction *>::getEmptyKey(),
+        RegisterRangeKeyDenseMapInfo::getEmptyKey(), std::string()};
+  }
+  static CallRangeValueKey getTombstoneKey() {
+    return CallRangeValueKey{
+        llvm::DenseMapInfo<llvm::Instruction *>::getTombstoneKey(),
+        RegisterRangeKeyDenseMapInfo::getTombstoneKey(), std::string()};
+  }
+  static unsigned getHashValue(const CallRangeValueKey &key) {
+    return llvm::hash_combine(
+        llvm::DenseMapInfo<llvm::Instruction *>::getHashValue(std::get<0>(key)),
+        RegisterRangeKeyDenseMapInfo::getHashValue(std::get<1>(key)),
+        llvm::StringRef(std::get<2>(key)));
+  }
+  static bool isEqual(const CallRangeValueKey &lhs,
+                      const CallRangeValueKey &rhs) {
+    return std::get<0>(lhs) == std::get<0>(rhs) &&
+           std::get<1>(lhs) == std::get<1>(rhs) &&
+           std::get<2>(lhs) == std::get<2>(rhs);
+  }
+};
+
+struct PlannedRangeLookupKey {
+  llvm::GlobalVariable *Global = nullptr;
+  uint64_t BitOffset = 0;
+  uint32_t BitWidth = 0;
+
+  bool operator==(const PlannedRangeLookupKey &other) const {
+    return Global == other.Global && BitOffset == other.BitOffset &&
+           BitWidth == other.BitWidth;
+  }
+};
+
+struct PlannedRangeLookupKeyDenseMapInfo {
+  static PlannedRangeLookupKey getEmptyKey() {
+    return PlannedRangeLookupKey{
+        llvm::DenseMapInfo<llvm::GlobalVariable *>::getEmptyKey(),
+        ~uint64_t(0), ~uint32_t(0)};
+  }
+  static PlannedRangeLookupKey getTombstoneKey() {
+    return PlannedRangeLookupKey{
+        llvm::DenseMapInfo<llvm::GlobalVariable *>::getTombstoneKey(),
+        ~uint64_t(0) - 1, ~uint32_t(0) - 1};
+  }
+  static unsigned getHashValue(const PlannedRangeLookupKey &key) {
+    return llvm::hash_combine(key.Global, key.BitOffset, key.BitWidth);
+  }
+  static bool isEqual(const PlannedRangeLookupKey &lhs,
+                      const PlannedRangeLookupKey &rhs) {
+    return lhs == rhs;
+  }
+};
+
+// Per-block layered range caches. Clearing a block is a single outer-map
+// erase instead of scanning every range in the function.
+template <typename ValueT>
+using BlockRangeMap = llvm::DenseMap<
+    llvm::BasicBlock *,
+    llvm::SmallDenseMap<RegisterRangeKey, ValueT, 4,
+                        RegisterRangeKeyDenseMapInfo>>;
+
+using RegisterRangeSet =
+    llvm::DenseSet<RegisterRangeKey, RegisterRangeKeyDenseMapInfo>;
+using BlockRangeSetMap =
+    llvm::DenseMap<llvm::BasicBlock *, RegisterRangeSet>;
+
+// Thin local adapter: LLVM 22's DenseMap does not expose emplace(), while a
+// few existing call sites in FunctionBuilderSignature.cpp still spell
+// emplace(...). Keep those maps as DenseMaps while forwarding emplace to
+// try_emplace, without touching namespace llvm.
+template <typename KeyT, typename ValueT,
+          typename KeyInfoT = llvm::DenseMapInfo<KeyT>>
+class FunctionBuilderDenseMap
+    : public llvm::DenseMap<KeyT, ValueT, KeyInfoT> {
+  using Base = llvm::DenseMap<KeyT, ValueT, KeyInfoT>;
+
+public:
+  using Base::Base;
+  using Base::operator=;
+
+  template <typename KeyArgT, typename... ArgsT>
+  std::pair<typename Base::iterator, bool> emplace(KeyArgT &&key,
+                                                   ArgsT &&...args) {
+    return this->try_emplace(std::forward<KeyArgT>(key),
+                             std::forward<ArgsT>(args)...);
+  }
+};
+
+// Non-owning view of a cached SmallVector; converts implicitly to std::vector
+// so existing callers that still expect a value vector keep compiling.
+struct PlannedRangeCoveringResult {
+  llvm::ArrayRef<RegisterRangeKey> Ranges;
+
+  bool empty() const { return Ranges.empty(); }
+  size_t size() const { return Ranges.size(); }
+  const RegisterRangeKey &front() const { return Ranges.front(); }
+  const RegisterRangeKey &operator[](size_t index) const {
+    return Ranges[index];
+  }
+  const RegisterRangeKey *begin() const { return Ranges.begin(); }
+  const RegisterRangeKey *end() const { return Ranges.end(); }
+  const RegisterRangeKey *data() const { return Ranges.data(); }
+
+  operator llvm::ArrayRef<RegisterRangeKey>() const { return Ranges; }
+  operator std::vector<RegisterRangeKey>() const {
+    if (Ranges.empty()) {
+      return {};
+    }
+    return std::vector<RegisterRangeKey>(Ranges.begin(), Ranges.end());
+  }
+};
+
+namespace fb_detail {
+
+template <typename ValueT>
+inline ValueT *lookupBlockRange(BlockRangeMap<ValueT> &map,
+                                const BlockRangeKey &key) {
+  auto outerIt = map.find(key.first);
+  if (outerIt == map.end()) {
+    return nullptr;
+  }
+  auto innerIt = outerIt->second.find(key.second);
+  if (innerIt == outerIt->second.end()) {
+    return nullptr;
+  }
+  return &innerIt->second;
+}
+
+template <typename ValueT>
+inline const ValueT *lookupBlockRange(const BlockRangeMap<ValueT> &map,
+                                      const BlockRangeKey &key) {
+  auto outerIt = map.find(key.first);
+  if (outerIt == map.end()) {
+    return nullptr;
+  }
+  auto innerIt = outerIt->second.find(key.second);
+  if (innerIt == outerIt->second.end()) {
+    return nullptr;
+  }
+  return &innerIt->second;
+}
+
+template <typename ValueT>
+inline bool containsBlockRange(const BlockRangeMap<ValueT> &map,
+                               const BlockRangeKey &key) {
+  auto outerIt = map.find(key.first);
+  if (outerIt == map.end()) {
+    return false;
+  }
+  return outerIt->second.count(key.second) != 0;
+}
+
+template <typename ValueT>
+inline ValueT &getOrCreateBlockRange(BlockRangeMap<ValueT> &map,
+                                     const BlockRangeKey &key) {
+  return map[key.first][key.second];
+}
+
+template <typename ValueT>
+inline void setBlockRange(BlockRangeMap<ValueT> &map, const BlockRangeKey &key,
+                          ValueT value) {
+  map[key.first][key.second] = std::move(value);
+}
+
+template <typename ValueT>
+inline bool eraseBlockRange(BlockRangeMap<ValueT> &map,
+                            const BlockRangeKey &key) {
+  auto outerIt = map.find(key.first);
+  if (outerIt == map.end()) {
+    return false;
+  }
+  bool erased = outerIt->second.erase(key.second) != 0;
+  if (outerIt->second.empty()) {
+    map.erase(outerIt);
+  }
+  return erased;
+}
+
+template <typename ValueT>
+inline void clearBlockRangeGlobal(BlockRangeMap<ValueT> &map,
+                                  llvm::BasicBlock &block,
+                                  llvm::GlobalVariable *global) {
+  auto outerIt = map.find(&block);
+  if (outerIt == map.end()) {
+    return;
+  }
+  auto &inner = outerIt->second;
+  llvm::SmallVector<RegisterRangeKey, 8> toErase;
+  for (const auto &entry : inner) {
+    if (entry.first.Global == global) {
+      toErase.push_back(entry.first);
+    }
+  }
+  for (const RegisterRangeKey &key : toErase) {
+    inner.erase(key);
+  }
+  if (inner.empty()) {
+    map.erase(outerIt);
+  }
+}
+
+template <typename ValueT>
+inline void clearBlockRanges(BlockRangeMap<ValueT> &map,
+                             llvm::BasicBlock &block) {
+  map.erase(&block);
+}
+
+inline bool containsBlockRange(const BlockRangeSetMap &map,
+                               const BlockRangeKey &key) {
+  auto outerIt = map.find(key.first);
+  if (outerIt == map.end()) {
+    return false;
+  }
+  return outerIt->second.count(key.second) != 0;
+}
+
+inline bool insertBlockRange(BlockRangeSetMap &map, const BlockRangeKey &key) {
+  return map[key.first].insert(key.second).second;
+}
+
+inline bool eraseBlockRange(BlockRangeSetMap &map, const BlockRangeKey &key) {
+  auto outerIt = map.find(key.first);
+  if (outerIt == map.end()) {
+    return false;
+  }
+  bool erased = outerIt->second.erase(key.second);
+  if (outerIt->second.empty()) {
+    map.erase(outerIt);
+  }
+  return erased;
+}
+
+inline void clearBlockRangeGlobal(BlockRangeSetMap &map,
+                                  llvm::BasicBlock &block,
+                                  llvm::GlobalVariable *global) {
+  auto outerIt = map.find(&block);
+  if (outerIt == map.end()) {
+    return;
+  }
+  auto &inner = outerIt->second;
+  llvm::SmallVector<RegisterRangeKey, 8> toErase;
+  for (const RegisterRangeKey &key : inner) {
+    if (key.Global == global) {
+      toErase.push_back(key);
+    }
+  }
+  for (const RegisterRangeKey &key : toErase) {
+    inner.erase(key);
+  }
+  if (inner.empty()) {
+    map.erase(outerIt);
+  }
+}
+
+inline void clearBlockRanges(BlockRangeSetMap &map,
+                             llvm::BasicBlock &block) {
+  map.erase(&block);
+}
+
+} // namespace fb_detail
 
 struct CallArgStoreBinding {
   llvm::StoreInst *Store = nullptr;
@@ -1105,33 +1447,38 @@ private:
   std::vector<llvm::WeakVH> PartialReads;
   // 本遍 rewritePartialReads()/rewriteLoads() 没能替换掉的寄存器读（bits 链会
   // 断在这些读上）。rewritePartialWrites() 用它对写侧暂缓下毒。
-  std::set<llvm::GlobalVariable *> UnresolvedReadGlobals;
+  llvm::DenseSet<llvm::GlobalVariable *> UnresolvedReadGlobals;
   std::vector<llvm::WeakVH> ReplacedLoads;
   std::vector<llvm::WeakVH> ReplacedPartialReads;
   std::vector<llvm::WeakVH> FoldedZeroXors;
   std::vector<llvm::WeakVH> ReturnObservationValues;
-  std::map<BlockRangeKey, llvm::Value *> EntryRangeValue;
-  std::map<BlockRangeKey, llvm::Value *> ExitRangeValue;
-  std::map<BlockRangeKey, llvm::PHINode *> PendingRangePhi;
-  std::set<BlockRangeKey> ResolvingRangeEntry;
-  std::map<BlockRangeKey, RangedSSAValue> CurrentDef;
-  std::set<BlockRangeKey> UnknownCurrentDef;
-  std::map<BlockRangeKey, RangeLossCause> RangeLossCauses;
-  std::map<llvm::BasicBlock *, llvm::Instruction *> CurrentDefPosition;
-  std::map<llvm::Value *, llvm::Value *> Replacement;
-  std::map<llvm::Value *, std::vector<llvm::Value *>> ReplacementSources;
+  BlockRangeMap<llvm::Value *> EntryRangeValue;
+  BlockRangeMap<llvm::Value *> ExitRangeValue;
+  BlockRangeMap<llvm::PHINode *> PendingRangePhi;
+  llvm::DenseSet<BlockRangeKey, BlockRangeKeyDenseMapInfo> ResolvingRangeEntry;
+  BlockRangeMap<RangedSSAValue> CurrentDef;
+  BlockRangeSetMap UnknownCurrentDef;
+  llvm::DenseMap<BlockRangeKey, RangeLossCause, BlockRangeKeyDenseMapInfo>
+      RangeLossCauses;
+  llvm::DenseMap<llvm::BasicBlock *, llvm::Instruction *> CurrentDefPosition;
+  llvm::DenseMap<llvm::Value *, llvm::Value *> Replacement;
+  llvm::DenseMap<llvm::Value *, std::vector<llvm::Value *>> ReplacementSources;
   llvm::DenseSet<llvm::Value *> ZeroDemandedWalkClean;
   mutable const std::vector<llvm::Value *> *LocalRecordedValues = nullptr;
   mutable bool LocalRecordedValuesLooked = false;
   mutable bool FunctionReturnCacheDirty = true;
   mutable llvm::DenseSet<llvm::Value *> RecordedFunctionReturnValues;
-  std::set<llvm::PHINode *> DeadPhis;
-  std::map<RegisterRangeKey, llvm::Value *> EntryRangeInputs;
-  std::map<llvm::Value *, RegisterRangeKey> EntryInputRanges;
-  std::map<llvm::GlobalVariable *, llvm::LoadInst *> EntryRegisterLoads;
+  llvm::DenseSet<llvm::PHINode *> DeadPhis;
+  FunctionBuilderDenseMap<RegisterRangeKey, llvm::Value *,
+                          RegisterRangeKeyDenseMapInfo>
+      EntryRangeInputs;
+  FunctionBuilderDenseMap<llvm::Value *, RegisterRangeKey> EntryInputRanges;
+  FunctionBuilderDenseMap<llvm::GlobalVariable *, llvm::LoadInst *>
+      EntryRegisterLoads;
   // 局部 SSA 模式：每个寄存器最多一个整宽 notdec.reg.entry 节点，区间读从它
   // 用标准位运算切出来（见 logs/20261201-01-local-ssa-deferred-interface-plan.md）。
-  std::map<llvm::GlobalVariable *, llvm::Value *> EntryBoundaryValues;
+  FunctionBuilderDenseMap<llvm::GlobalVariable *, llvm::Value *>
+      EntryBoundaryValues;
   // 局部 SSA：块内某 range 在"最后一次本地写"之后经过的调用链（按顺序）。
   // 真正的 notdec.reg.call_out 只在有人读这个 range（或出口锚点）时物化，
   // 避免每个调用点 × 每个可能被写的 range 都造边界节点（hexx64 实测 178 万条）。
@@ -1139,20 +1486,30 @@ private:
     llvm::Value *PreAtStart = nullptr;
     std::vector<llvm::CallBase *> Calls;
   };
-  std::map<BlockRangeKey, PendingLocalCallChain> LocalCallChains;
+  BlockRangeMap<PendingLocalCallChain> LocalCallChains;
   // 局部 SSA：函数内每个可分析调用点的唯一编号（从 1 起步）。真实 call 与
   // 它生成的 call_in/call_out 共用 !notdec.callsite / i64 常量操作数，跨块
   // 下沉后仍能精确归属。
-  std::map<llvm::CallBase *, uint64_t> LocalCallsiteIds;
-  std::map<uint64_t, llvm::CallBase *> LocalCallsitesById;
+  llvm::DenseMap<llvm::CallBase *, uint64_t> LocalCallsiteIds;
+  llvm::DenseMap<uint64_t, llvm::CallBase *> LocalCallsitesById;
   uint64_t NextLocalCallsiteId = 1;
   // 同一 (call, range) 的证据锚点只生成一次：transfer 可能因为回退重放同一块。
-  std::set<std::pair<llvm::CallBase *, RegisterRangeKey>> EmittedCallEvidence;
+  llvm::DenseSet<CallRangeEvidenceKey, CallRangeEvidenceKeyDenseMapInfo>
+      EmittedCallEvidence;
   // 同一调用点的 callsite_sp 锚点只生成一次（transfer 回退重放时防重）。
   llvm::DenseSet<llvm::CallBase *> EmittedCallsiteSp;
-  std::map<llvm::GlobalVariable *, std::set<uint64_t>> RangeBoundaries;
-  std::map<llvm::GlobalVariable *, std::vector<RegisterRangeKey>> PlannedRanges;
-  std::map<CallRangeValueKey, llvm::Value *> CallRangeValues;
+  llvm::DenseMap<llvm::GlobalVariable *, std::set<uint64_t>> RangeBoundaries;
+  llvm::DenseMap<llvm::GlobalVariable *,
+                 llvm::SmallVector<RegisterRangeKey, 4>>
+      PlannedRanges;
+  FunctionBuilderDenseMap<CallRangeValueKey, llvm::Value *,
+                          CallRangeValueKeyDenseMapInfo>
+      CallRangeValues;
+  mutable llvm::DenseMap<PlannedRangeLookupKey, size_t,
+                         PlannedRangeLookupKeyDenseMapInfo>
+      PlannedRangeCoveringCache;
+  mutable std::deque<llvm::SmallVector<RegisterRangeKey, 4>>
+      PlannedRangeCoveringStorage;
   std::unique_ptr<NativeStackAddressAnalysis> StackAddresses;
   bool PostSignatureCleanup = false;
   // 局部 Range SSA（符号边界）模式：函数内寄存器读写全部 SSA 化，只在调用点
@@ -1264,7 +1621,7 @@ private:
 
   void planRegisterRanges();
 
-  std::vector<RegisterRangeKey>
+  PlannedRangeCoveringResult
   plannedRangesCovering(llvm::GlobalVariable *global, uint64_t offset,
                         uint32_t width) const;
 
@@ -1295,7 +1652,7 @@ private:
                          llvm::DominatorTree &domTree) const;
 
   llvm::Value *assembleRangeReadIfDominating(
-      const std::vector<RegisterRangeKey> &ranges, uint64_t readOffset,
+      llvm::ArrayRef<RegisterRangeKey> ranges, uint64_t readOffset,
       uint32_t readWidth, llvm::Instruction *before, llvm::Twine name,
       llvm::DominatorTree &domTree, bool allowUnknownSegments = false,
       bool entryFallback = false);

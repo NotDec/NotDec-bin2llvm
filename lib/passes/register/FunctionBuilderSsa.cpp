@@ -89,8 +89,7 @@ void FunctionBuilder::eraseGlobalRanges(LiveRegisterRanges &live,
 void FunctionBuilder::insertPartialRanges(LiveRegisterRanges &live,
                            llvm::GlobalVariable *global, uint64_t offset,
                            uint32_t width) const {
-    std::vector<RegisterRangeKey> ranges =
-        plannedRangesCovering(global, offset, width);
+    auto ranges = plannedRangesCovering(global, offset, width);
     if (ranges.empty()) {
       insertGlobalRanges(live, global);
       return;
@@ -101,8 +100,7 @@ void FunctionBuilder::insertPartialRanges(LiveRegisterRanges &live,
 void FunctionBuilder::erasePartialRanges(LiveRegisterRanges &live,
                           llvm::GlobalVariable *global, uint64_t offset,
                           uint32_t width) const {
-    std::vector<RegisterRangeKey> ranges =
-        plannedRangesCovering(global, offset, width);
+    auto ranges = plannedRangesCovering(global, offset, width);
     if (ranges.empty()) {
       return;
     }
@@ -124,8 +122,7 @@ bool FunctionBuilder::hasLiveGlobalRange(const LiveRegisterRanges &live,
 bool FunctionBuilder::hasLivePartialRange(const LiveRegisterRanges &live,
                            llvm::GlobalVariable *global, uint64_t offset,
                            uint32_t width) const {
-    std::vector<RegisterRangeKey> ranges =
-        plannedRangesCovering(global, offset, width);
+    auto ranges = plannedRangesCovering(global, offset, width);
     if (ranges.empty()) {
       return hasLiveGlobalRange(live, global);
     }
@@ -143,8 +140,7 @@ bool FunctionBuilder::hasLiveWriteRange(const LiveRegisterRanges &live,
     if (width == 0) {
       return false;
     }
-    std::vector<RegisterRangeKey> written =
-        plannedRangesCovering(unit.Global, 0, width);
+    auto written = plannedRangesCovering(unit.Global, 0, width);
     if (written.empty()) {
       return hasLiveGlobalRange(live, unit.Global);
     }
@@ -231,9 +227,11 @@ llvm::Value *FunctionBuilder::attributedRangeUnknown(llvm::Instruction &insertBe
             "notdec.register.summary_ssa.call_effect_read",
             llvm::MDNode::get(context, fields));
         // 这个读定义在 insertBefore 之前、同一块内，后续同块读复用它。
-        CurrentDef[{insertBefore.getParent(), range}] =
-            RangedSSAValue{read, range};
-        UnknownCurrentDef.erase({insertBefore.getParent(), range});
+        fb_detail::setBlockRange(CurrentDef,
+                                 {insertBefore.getParent(), range},
+                                 RangedSSAValue{read, range});
+        fb_detail::eraseBlockRange(UnknownCurrentDef,
+                                   {insertBefore.getParent(), range});
         return read;
       }
     }
@@ -367,13 +365,15 @@ llvm::Value *FunctionBuilder::coerceStoreValueToRangeWidth(llvm::Value *value,
 
 llvm::Value *FunctionBuilder::writeSegment(llvm::Instruction &writeInst,
                             const RegisterRangeKey &range, llvm::Value *value) {
-    LocalCallChains.erase({writeInst.getParent(), range});
+    fb_detail::eraseBlockRange(LocalCallChains, {writeInst.getParent(), range});
     value = resolve(value);
     if (value == nullptr || value->getType() != rangeType(range)) {
       return nullptr;
     }
-    CurrentDef[{writeInst.getParent(), range}] = RangedSSAValue{value, range};
-    UnknownCurrentDef.erase({writeInst.getParent(), range});
+    fb_detail::setBlockRange(CurrentDef, {writeInst.getParent(), range},
+                             RangedSSAValue{value, range});
+    fb_detail::eraseBlockRange(UnknownCurrentDef,
+                               {writeInst.getParent(), range});
     RangeLossCauses.erase({writeInst.getParent(), range});
     return value;
   }
@@ -385,7 +385,7 @@ bool FunctionBuilder::writeCoveredValue(llvm::Instruction &writeInst,
     if (value == nullptr || valueBitWidth(value) != coveredRange.BitWidth) {
       return false;
     }
-    std::vector<RegisterRangeKey> ranges = plannedRangesCovering(
+    auto ranges = plannedRangesCovering(
         coveredRange.Global, coveredRange.BitOffset, coveredRange.BitWidth);
     if (ranges.empty()) {
       return false;
@@ -393,10 +393,12 @@ bool FunctionBuilder::writeCoveredValue(llvm::Instruction &writeInst,
     for (const RegisterRangeKey &range : ranges) {
       // 只清掉这次写真正覆盖的 range 的待物化调用链；同寄存器别的 range 的
       // 调用后状态仍然有效（否则它们的 call_out 会被静默丢弃）。
-      LocalCallChains.erase({writeInst.getParent(), range});
-      CurrentDef[{writeInst.getParent(), range}] =
-          RangedSSAValue{value, coveredRange};
-      UnknownCurrentDef.erase({writeInst.getParent(), range});
+      fb_detail::eraseBlockRange(LocalCallChains,
+                                 {writeInst.getParent(), range});
+      fb_detail::setBlockRange(CurrentDef, {writeInst.getParent(), range},
+                               RangedSSAValue{value, coveredRange});
+      fb_detail::eraseBlockRange(UnknownCurrentDef,
+                                 {writeInst.getParent(), range});
       RangeLossCauses.erase({writeInst.getParent(), range});
     }
     return true;
@@ -410,8 +412,7 @@ bool FunctionBuilder::writeAccessRange(llvm::Instruction &writeInst,
     if (source == nullptr || insertBefore == nullptr || writeWidth == 0) {
       return false;
     }
-    std::vector<RegisterRangeKey> ranges =
-        plannedRangesCovering(global, writeOffset, writeWidth);
+    auto ranges = plannedRangesCovering(global, writeOffset, writeWidth);
     if (ranges.empty()) {
       return false;
     }
@@ -434,11 +435,12 @@ bool FunctionBuilder::writeAccessRange(llvm::Instruction &writeInst,
 llvm::Value *FunctionBuilder::currentSegment(llvm::BasicBlock &block,
                               const RegisterRangeKey &range,
                               llvm::Instruction *before) {
-    auto cached = CurrentDef.find({&block, range});
-    if (cached == CurrentDef.end()) {
+    const RangedSSAValue *cached =
+        fb_detail::lookupBlockRange(CurrentDef, {&block, range});
+    if (cached == nullptr) {
       return nullptr;
     }
-    const RangedSSAValue &def = cached->second;
+    const RangedSSAValue &def = *cached;
     llvm::Value *value = resolve(def.Value);
     if (value == nullptr) {
       return nullptr;
@@ -455,59 +457,23 @@ llvm::Value *FunctionBuilder::currentSegment(llvm::BasicBlock &block,
 
 void FunctionBuilder::clearBlockRangeDefs(llvm::BasicBlock &block,
                            llvm::GlobalVariable *global) {
-    for (auto it = LocalCallChains.begin(); it != LocalCallChains.end();) {
-      if (it->first.first == &block && it->first.second.Global == global) {
-        it = LocalCallChains.erase(it);
-      } else {
-        ++it;
-      }
-    }
-    for (auto it = CurrentDef.begin(); it != CurrentDef.end();) {
-      if (it->first.first == &block && it->first.second.Global == global) {
-        it = CurrentDef.erase(it);
-      } else {
-        ++it;
-      }
-    }
-    for (auto it = UnknownCurrentDef.begin(); it != UnknownCurrentDef.end();) {
-      if (it->first == &block && it->second.Global == global) {
-        it = UnknownCurrentDef.erase(it);
-      } else {
-        ++it;
-      }
-    }
+    fb_detail::clearBlockRangeGlobal(LocalCallChains, block, global);
+    fb_detail::clearBlockRangeGlobal(CurrentDef, block, global);
+    fb_detail::clearBlockRangeGlobal(UnknownCurrentDef, block, global);
   }
 
 void FunctionBuilder::clearAllBlockRangeDefs(llvm::BasicBlock &block) {
-    for (auto it = LocalCallChains.begin(); it != LocalCallChains.end();) {
-      if (it->first.first == &block) {
-        it = LocalCallChains.erase(it);
-      } else {
-        ++it;
-      }
-    }
-    for (auto it = CurrentDef.begin(); it != CurrentDef.end();) {
-      if (it->first.first == &block) {
-        it = CurrentDef.erase(it);
-      } else {
-        ++it;
-      }
-    }
-    for (auto it = UnknownCurrentDef.begin(); it != UnknownCurrentDef.end();) {
-      if (it->first == &block) {
-        it = UnknownCurrentDef.erase(it);
-      } else {
-        ++it;
-      }
-    }
+    fb_detail::clearBlockRanges(LocalCallChains, block);
+    fb_detail::clearBlockRanges(CurrentDef, block);
+    fb_detail::clearBlockRanges(UnknownCurrentDef, block);
     CurrentDefPosition.erase(&block);
   }
 
 void FunctionBuilder::markBlockRangeUnknown(llvm::BasicBlock &block,
                              const RegisterRangeKey &range,
                              const RangeLossCause &cause ) {
-    CurrentDef.erase({&block, range});
-    UnknownCurrentDef.insert({&block, range});
+    fb_detail::eraseBlockRange(CurrentDef, {&block, range});
+    fb_detail::insertBlockRange(UnknownCurrentDef, {&block, range});
     if (!cause.Reason.empty()) {
       RangeLossCauses[{&block, range}] = cause;
     }
@@ -520,7 +486,8 @@ void FunctionBuilder::inheritRangeLossCause(const BlockRangeKey &dst,
     }
     auto it = RangeLossCauses.find(src);
     if (it != RangeLossCauses.end()) {
-      RangeLossCauses[dst] = it->second;
+      RangeLossCause cause = it->second;
+      RangeLossCauses.try_emplace(dst, std::move(cause));
     }
   }
 
@@ -610,8 +577,7 @@ bool FunctionBuilder::transferRangeInstruction(llvm::Instruction &inst,
         ++Summary.UnknownCallEffects;
         countedUnknownCall = true;
       }
-      std::vector<RegisterRangeKey> ranges =
-          plannedRangesCovering(global, 0, registerBitWidth(unit));
+      auto ranges = plannedRangesCovering(global, 0, registerBitWidth(unit));
       if (ranges.empty()) {
         clearBlockRangeDefs(block, global);
         continue;
@@ -640,8 +606,9 @@ bool FunctionBuilder::transferRangeInstruction(llvm::Instruction &inst,
         llvm::Value *value = callRangeValue(*call, range);
         value = resolve(value);
         if (value != nullptr && value->getType() == rangeType(range)) {
-          CurrentDef[{&block, range}] = RangedSSAValue{value, range};
-          UnknownCurrentDef.erase({&block, range});
+          fb_detail::setBlockRange(CurrentDef, {&block, range},
+                                   RangedSSAValue{value, range});
+          fb_detail::eraseBlockRange(UnknownCurrentDef, {&block, range});
           RangeLossCauses.erase({&block, range});
         }
       }
@@ -696,7 +663,7 @@ llvm::Value *FunctionBuilder::readRangeBefore(llvm::BasicBlock &block,
     if (llvm::Value *value = currentSegment(block, range, before)) {
       return value;
     }
-    if (UnknownCurrentDef.count({&block, range}) != 0) {
+    if (fb_detail::containsBlockRange(UnknownCurrentDef, {&block, range})) {
       return nullptr;
     }
     return readRangeEntry(block, range, domTree);
@@ -706,9 +673,8 @@ llvm::Value *FunctionBuilder::readRangeEntry(llvm::BasicBlock &block,
                               const RegisterRangeKey &range,
                               llvm::DominatorTree &domTree) {
     BlockRangeKey key{&block, range};
-    if (auto cached = EntryRangeValue.find(key);
-        cached != EntryRangeValue.end()) {
-      return resolve(cached->second);
+    if (auto *cached = fb_detail::lookupBlockRange(EntryRangeValue, key)) {
+      return resolve(*cached);
     }
     if (ResolvingRangeEntry.count(key) != 0) {
       return ensureRangePhi(block, range);
@@ -722,30 +688,31 @@ llvm::Value *FunctionBuilder::readRangeEntry(llvm::BasicBlock &block,
       value = entryRangeInput(block, range);
     } else if (preds.size() == 1) {
       value = readRangeExit(*preds.front(), range, domTree);
-      if (PendingRangePhi.count(key) != 0) {
+      if (fb_detail::containsBlockRange(PendingRangePhi, key)) {
         value = completeRangePhi(block, range, domTree);
       }
     } else {
       value = completeRangePhi(block, range, domTree);
     }
     ResolvingRangeEntry.erase(key);
-    EntryRangeValue[key] = resolve(value);
-    if (EntryRangeValue[key] == nullptr) {
+    llvm::Value *&entryValue =
+        fb_detail::getOrCreateBlockRange(EntryRangeValue, key);
+    entryValue = resolve(value);
+    if (entryValue == nullptr) {
       // 值丢失时把成因沿 pred 传上来，phi 兜底才能指名到具体调用点。
       for (llvm::BasicBlock *pred : preds) {
         inheritRangeLossCause(key, {pred, range});
       }
     }
-    return EntryRangeValue[key];
+    return entryValue;
   }
 
 llvm::Value *FunctionBuilder::readRangeExit(llvm::BasicBlock &block,
                              const RegisterRangeKey &range,
                              llvm::DominatorTree &domTree) {
     BlockRangeKey key{&block, range};
-    if (auto cached = ExitRangeValue.find(key);
-        cached != ExitRangeValue.end()) {
-      return resolve(cached->second);
+    if (auto *cached = fb_detail::lookupBlockRange(ExitRangeValue, key)) {
+      return resolve(*cached);
     }
     llvm::Instruction *terminator = block.getTerminator();
     llvm::Value *value =
@@ -755,7 +722,7 @@ llvm::Value *FunctionBuilder::readRangeExit(llvm::BasicBlock &block,
     value = resolve(value);
     if (terminator == nullptr ||
         valueDominatesUse(value, terminator, domTree)) {
-      ExitRangeValue[key] = value;
+      fb_detail::setBlockRange(ExitRangeValue, key, value);
     }
     return value;
   }
@@ -767,9 +734,8 @@ llvm::PHINode *FunctionBuilder::ensureRangePhi(llvm::BasicBlock &block,
       return nullptr;
     }
     BlockRangeKey key{&block, range};
-    if (auto existing = PendingRangePhi.find(key);
-        existing != PendingRangePhi.end()) {
-      return existing->second;
+    if (auto *existing = fb_detail::lookupBlockRange(PendingRangePhi, key)) {
+      return *existing;
     }
     llvm::IRBuilder<> builder(&block, block.getFirstNonPHIIt());
     llvm::PHINode *phi = builder.CreatePHI(rangeType(range), 0,
@@ -781,8 +747,8 @@ llvm::PHINode *FunctionBuilder::ensureRangePhi(llvm::BasicBlock &block,
     };
     phi->setMetadata("notdec.register.summary_ssa.phi",
                      llvm::MDNode::get(Function.getContext(), phiFields));
-    PendingRangePhi.emplace(key, phi);
-    EntryRangeValue[key] = phi;
+    fb_detail::setBlockRange(PendingRangePhi, key, phi);
+    fb_detail::setBlockRange(EntryRangeValue, key, static_cast<llvm::Value *>(phi));
     ++Summary.PhisCreated;
     return phi;
   }
@@ -794,17 +760,17 @@ llvm::Value *FunctionBuilder::completeRangePhi(llvm::BasicBlock &block,
     if (phi == nullptr) {
       return nullptr;
     }
-    std::map<llvm::BasicBlock *, unsigned> existingIncoming;
+    llvm::SmallDenseMap<llvm::BasicBlock *, unsigned, 4> existingIncoming;
     for (unsigned index = 0; index < phi->getNumIncomingValues(); ++index) {
       ++existingIncoming[phi->getIncomingBlock(index)];
     }
-    std::map<llvm::BasicBlock *, unsigned> requiredIncoming;
+    llvm::SmallDenseMap<llvm::BasicBlock *, unsigned, 4> requiredIncoming;
     // 同一个前驱在 CFG 里可能出现多次（重复边：switch 多个 case 指向同一块、
     // 条件分支两边同目标等）。LLVM 要求同一前驱的多个 incoming **值相同**，所以本轮
     // 为同一个 pred 补的多个槽必须复用同一个值——否则每条边各造一个 unknown 会得到
     // 非法 phi（实测 tmux 上偶发 verifier 报 "multiple entries for the same basic
     // block with different incoming values"，是随堆布局变化的偶发失败）。
-    std::map<llvm::BasicBlock *, llvm::Value *> appendedIncoming;
+    llvm::SmallDenseMap<llvm::BasicBlock *, llvm::Value *, 4> appendedIncoming;
     for (llvm::BasicBlock *pred : llvm::predecessors(&block)) {
       unsigned requiredCount = ++requiredIncoming[pred];
       if (existingIncoming[pred] >= requiredCount) {
@@ -829,7 +795,7 @@ llvm::Value *FunctionBuilder::completeRangePhi(llvm::BasicBlock &block,
                 ? attributedRangeUnknown(*terminator, range, ".range_unknown")
                 : llvm::UndefValue::get(rangeType(range));
       }
-      appendedIncoming.emplace(pred, incoming);
+      appendedIncoming.try_emplace(pred, incoming);
       phi->addIncoming(incoming, pred);
     }
     return simplifyRangePhi(*phi, range);
@@ -874,9 +840,16 @@ llvm::Value *FunctionBuilder::simplifyRangePhi(llvm::PHINode &phi,
 llvm::Value *FunctionBuilder::readValueBefore(llvm::BasicBlock &block,
                                const RegisterUnit &unit,
                                llvm::Instruction *before) {
-    llvm::DominatorTree domTree(Function);
-    llvm::Value *rangeValue = readFullRangeValueBefore(
-        block, unit, before, domTree, /*allowUnknownSegments=*/true);
+    llvm::Value *rangeValue = nullptr;
+    if (LocalBoundary) {
+      rangeValue = readFullRangeValueBefore(
+          block, unit, before, localBoundaryDomTree(),
+          /*allowUnknownSegments=*/true);
+    } else {
+      llvm::DominatorTree domTree(Function);
+      rangeValue = readFullRangeValueBefore(
+          block, unit, before, domTree, /*allowUnknownSegments=*/true);
+    }
     rangeValue = resolve(rangeValue);
     if (rangeValue != nullptr &&
         rangeValue->getType() == unit.Global->getValueType()) {
@@ -891,7 +864,7 @@ llvm::Value *FunctionBuilder::readBlockLocalValueBefore(llvm::LoadInst &load,
     if (!transferRangeBlockUntil(block, &load)) {
       return nullptr;
     }
-    std::vector<RegisterRangeKey> ranges =
+    auto ranges =
         plannedRangesCovering(unit.Global, 0, registerBitWidth(unit));
     if (ranges.size() != 1) {
       return nullptr;
@@ -917,24 +890,46 @@ void FunctionBuilder::finalizePendingPhis() {
     bool changed = true;
     while (changed) {
       changed = false;
-      std::vector<std::pair<llvm::BasicBlock *, RegisterRangeKey>> rangeWork;
-      for (const auto &[key, phi] : PendingRangePhi) {
-        if (DeadPhis.count(phi) == 0 && !isCompletePhi(*phi)) {
-          rangeWork.push_back({key.first, key.second});
+      std::vector<BlockRangeKey> rangeWork;
+      for (const auto &blockEntry : PendingRangePhi) {
+        for (const auto &rangeEntry : blockEntry.second) {
+          llvm::PHINode *phi = rangeEntry.second;
+          if (DeadPhis.count(phi) == 0 && !isCompletePhi(*phi)) {
+            rangeWork.push_back({blockEntry.first, rangeEntry.first});
+          }
         }
       }
-      for (const auto &[block, range] : rangeWork) {
-        llvm::PHINode *phi = PendingRangePhi[{block, range}];
+      // Preserve the original std::map<BlockRangeKey, ...> iteration order:
+      // PHI completion order affects generated instruction order/names.
+      std::sort(rangeWork.begin(), rangeWork.end(),
+                [](const BlockRangeKey &lhs, const BlockRangeKey &rhs) {
+                  if (lhs.first != rhs.first) {
+                    return std::less<llvm::BasicBlock *>{}(lhs.first,
+                                                           rhs.first);
+                  }
+                  return lhs.second < rhs.second;
+                });
+      for (const BlockRangeKey &key : rangeWork) {
+        llvm::PHINode *phi =
+            *fb_detail::lookupBlockRange(PendingRangePhi, key);
         unsigned before = phi->getNumIncomingValues();
-        llvm::DominatorTree domTree(Function);
-        (void)completeRangePhi(*block, range, domTree);
+        if (LocalBoundary) {
+          (void)completeRangePhi(*key.first, key.second,
+                                 localBoundaryDomTree());
+        } else {
+          llvm::DominatorTree domTree(Function);
+          (void)completeRangePhi(*key.first, key.second, domTree);
+        }
         changed |= phi->getNumIncomingValues() != before;
       }
     }
-  }
+}
 
 void FunctionBuilder::eraseDeadPhis() {
-    for (llvm::PHINode *phi : DeadPhis) {
+    std::vector<llvm::PHINode *> phis(DeadPhis.begin(), DeadPhis.end());
+    std::sort(phis.begin(), phis.end(),
+              std::less<llvm::PHINode *>{});
+    for (llvm::PHINode *phi : phis) {
       if (phi->use_empty()) {
         phi->eraseFromParent();
       }
@@ -997,7 +992,7 @@ llvm::Value *FunctionBuilder::localRangeValueAtCall(llvm::BasicBlock &block,
                                                     llvm::CallBase &call) {
     llvm::Value *value = resolve(currentSegment(block, range, &call));
     if (value == nullptr) {
-      if (LocalCallChains.count({&block, range}) != 0) {
+      if (fb_detail::containsBlockRange(LocalCallChains, {&block, range})) {
         value = materializeLocalCallChain(block, range, &call);
       } else {
         value = localBlockEntryValue(block, range);
@@ -1255,7 +1250,7 @@ void FunctionBuilder::emitLocalCallEvidence(llvm::CallBase &call) {
               spUnit->Global, 0, fullWidth, &call,
               "RSP.callsite_sp.covered"));
           if (spValue == nullptr) {
-            std::vector<RegisterRangeKey> ranges =
+            auto ranges =
                 plannedRangesCovering(spUnit->Global, 0, fullWidth);
             std::vector<llvm::Value *> segments;
             segments.reserve(ranges.size());
@@ -1325,8 +1320,9 @@ void FunctionBuilder::emitLocalCallEvidence(llvm::CallBase &call) {
       if (width == 0) {
         return;
       }
-      std::vector<RegisterRangeKey> ranges =
-          plannedRangesCovering(unit.Global, offset, width);
+      auto coverage = plannedRangesCovering(unit.Global, offset, width);
+      llvm::SmallVector<RegisterRangeKey, 4> ranges(coverage.begin(),
+                                                    coverage.end());
       if (ranges.empty()) {
         // PlannedRanges 可能比请求的槽位更粗（例如 32 位零扩展写合并成
         // [0:64)，或 32 位写切出 [0:32)+[32:64) 而没有 bit 8 边界）。
@@ -1344,7 +1340,9 @@ void FunctionBuilder::emitLocalCallEvidence(llvm::CallBase &call) {
         }
       }
       if (ranges.empty() && offset == 0 && width == registerBitWidth(unit)) {
-        ranges = plannedRangesCovering(unit.Global, 0, registerBitWidth(unit));
+        auto fullWidthRanges =
+            plannedRangesCovering(unit.Global, 0, registerBitWidth(unit));
+        ranges.assign(fullWidthRanges.begin(), fullWidthRanges.end());
       }
       for (const RegisterRangeKey &range : ranges) {
         if (useMayUseEntry && callee != nullptr && !callee->isDeclaration()) {
@@ -1523,12 +1521,14 @@ void FunctionBuilder::emitLocalCallEvidence(llvm::CallBase &call) {
               isX87StackRegisterName(unit->Name)) {
             continue;
           }
-          std::vector<RegisterRangeKey> ranges =
-              plannedRangesCovering(unit->Global, slot.OffsetBits,
-                                    slot.SizeBits);
+          auto coverage = plannedRangesCovering(
+              unit->Global, slot.OffsetBits, slot.SizeBits);
+          llvm::SmallVector<RegisterRangeKey, 4> ranges(coverage.begin(),
+                                                        coverage.end());
           if (ranges.empty()) {
-            ranges = plannedRangesCovering(unit->Global, 0,
-                                           registerBitWidth(*unit));
+            auto fullWidthRanges = plannedRangesCovering(
+                unit->Global, 0, registerBitWidth(*unit));
+            ranges.assign(fullWidthRanges.begin(), fullWidthRanges.end());
           }
           for (const RegisterRangeKey &range : ranges) {
             llvm::Value *value =
@@ -1644,7 +1644,9 @@ void FunctionBuilder::emitLocalCallEvidence(llvm::CallBase &call) {
     }
 
     for (const RegisterRangeKey &range : wanted) {
-      if (!EmittedCallEvidence.insert({&call, range}).second) {
+      if (!EmittedCallEvidence
+               .insert(CallRangeEvidenceKey{&call, range})
+               .second) {
         continue;
       }
       llvm::Value *value = localRangeValueAtCall(*block, range, call);
@@ -1902,7 +1904,7 @@ void FunctionBuilder::handleLocalCallBoundary(llvm::CallBase &call) {
            Abi.Outputs.count(unit.Name) == 0)) {
         continue;
       }
-      std::vector<RegisterRangeKey> ranges =
+      auto ranges =
           plannedRangesCovering(unit.Global, 0, registerBitWidth(unit));
       if (ranges.empty()) {
         clearBlockRangeDefs(*block, unit.Global);
@@ -1913,7 +1915,7 @@ void FunctionBuilder::handleLocalCallBoundary(llvm::CallBase &call) {
         for (const RegisterRangeKey &range : ranges) {
           writeSegment(call, range,
                        llvm::ConstantInt::get(rangeType(range), 0));
-          LocalCallChains.erase({block, range});
+          fb_detail::eraseBlockRange(LocalCallChains, {block, range});
         }
         continue;
       }
@@ -1924,7 +1926,8 @@ void FunctionBuilder::handleLocalCallBoundary(llvm::CallBase &call) {
         }
         // 只记录边界链；真正的 call_out 在有人读这个 range（或出口锚点）时
         // 才物化（见 materializeLocalCallChain）。
-        PendingLocalCallChain &chain = LocalCallChains[{block, range}];
+        PendingLocalCallChain &chain =
+            fb_detail::getOrCreateBlockRange(LocalCallChains, {block, range});
         if (std::find(chain.Calls.begin(), chain.Calls.end(), &call) !=
             chain.Calls.end()) {
           continue;
@@ -1933,8 +1936,8 @@ void FunctionBuilder::handleLocalCallBoundary(llvm::CallBase &call) {
           chain.PreAtStart = resolve(currentSegment(*block, range, &call));
         }
         chain.Calls.push_back(&call);
-        CurrentDef.erase({block, range});
-        UnknownCurrentDef.erase({block, range});
+        fb_detail::eraseBlockRange(CurrentDef, {block, range});
+        fb_detail::eraseBlockRange(UnknownCurrentDef, {block, range});
         RangeLossCauses.erase({block, range});
       }
     }
@@ -1942,9 +1945,9 @@ void FunctionBuilder::handleLocalCallBoundary(llvm::CallBase &call) {
 
 llvm::Value *FunctionBuilder::localBlockEntryValue(llvm::BasicBlock &block,
                                                    const RegisterRangeKey &range) {
-    if (auto cached = EntryRangeValue.find({&block, range});
-        cached != EntryRangeValue.end()) {
-      if (llvm::Value *value = resolve(cached->second)) {
+    if (auto *cached =
+            fb_detail::lookupBlockRange(EntryRangeValue, {&block, range})) {
+      if (llvm::Value *value = resolve(*cached)) {
         return value;
       }
     }
@@ -1960,12 +1963,13 @@ llvm::Value *FunctionBuilder::localBlockEntryValue(llvm::BasicBlock &block,
 llvm::Value *FunctionBuilder::materializeLocalCallChain(
       llvm::BasicBlock &block, const RegisterRangeKey &range,
       llvm::Instruction *before) {
-    auto it = LocalCallChains.find({&block, range});
-    if (it == LocalCallChains.end()) {
+    PendingLocalCallChain *chainPtr =
+        fb_detail::lookupBlockRange(LocalCallChains, {&block, range});
+    if (chainPtr == nullptr) {
       return nullptr;
     }
-    PendingLocalCallChain chain = std::move(it->second);
-    LocalCallChains.erase(it);
+    PendingLocalCallChain chain = std::move(*chainPtr);
+    fb_detail::eraseBlockRange(LocalCallChains, {&block, range});
     const RegisterUnit *unit = unitForRange(range);
     if (unit == nullptr) {
       return nullptr;
@@ -1987,8 +1991,9 @@ llvm::Value *FunctionBuilder::materializeLocalCallChain(
           builder, NativeRegisterBoundaryKind::CallOut, range.Global,
           rangeType(range), range.BitWidth, range.BitOffset, pre,
           unit->Name + ".call_out", callsiteIdFor(*call));
-      CurrentDef[{&block, range}] = RangedSSAValue{post, range};
-      UnknownCurrentDef.erase({&block, range});
+      fb_detail::setBlockRange(CurrentDef, {&block, range},
+                               RangedSSAValue{post, range});
+      fb_detail::eraseBlockRange(UnknownCurrentDef, {&block, range});
       RangeLossCauses.erase({&block, range});
       pre = post;
     }
@@ -2040,7 +2045,7 @@ void FunctionBuilder::emitLocalExitAnchors() {
           // 纯入口透传/死出口，不需要锚点。
           continue;
         }
-        std::vector<RegisterRangeKey> ranges =
+        auto ranges =
             plannedRangesCovering(unit.Global, 0, width);
         for (const RegisterRangeKey &range : ranges) {
           llvm::APInt rangeMask =

@@ -1113,9 +1113,12 @@ llvm::MDNode *FunctionBuilder::markerNode(llvm::StringRef value) const {
 
 void FunctionBuilder::attachMetadata() {
     uint64_t phisRemaining = 0;
-    for (const auto &[key, phi] : PendingRangePhi) {
-      if (DeadPhis.count(phi) == 0 && phi->getParent() != nullptr) {
-        ++phisRemaining;
+    for (const auto &blockEntry : PendingRangePhi) {
+      for (const auto &rangeEntry : blockEntry.second) {
+        llvm::PHINode *phi = rangeEntry.second;
+        if (DeadPhis.count(phi) == 0 && phi->getParent() != nullptr) {
+          ++phisRemaining;
+        }
       }
     }
     llvm::Metadata *fields[] = {

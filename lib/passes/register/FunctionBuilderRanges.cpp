@@ -113,8 +113,7 @@ void FunctionBuilder::addRangeBoundariesForMask(llvm::GlobalVariable *global,
 
 void FunctionBuilder::recordRangeEvent(llvm::GlobalVariable *global, uint64_t offset,
                         uint32_t width, RangeEventKind kind) {
-    std::vector<RegisterRangeKey> ranges =
-        plannedRangesCovering(global, offset, width);
+    auto ranges = plannedRangesCovering(global, offset, width);
     uint64_t count = ranges.empty() ? 1 : ranges.size();
     switch (kind) {
     case RangeEventKind::Read:
@@ -191,6 +190,8 @@ void FunctionBuilder::addCallParamRangeBoundaries() {
 void FunctionBuilder::planRegisterRanges() {
     RangeBoundaries.clear();
     PlannedRanges.clear();
+    PlannedRangeCoveringCache.clear();
+    PlannedRangeCoveringStorage.clear();
     for (const auto &[global, unit] : Units) {
       unsigned fullWidth = registerBitWidth(unit);
       if (fullWidth == 0) {
@@ -260,7 +261,7 @@ void FunctionBuilder::planRegisterRanges() {
       if (boundaries.size() < 2) {
         continue;
       }
-      std::vector<RegisterRangeKey> &ranges = PlannedRanges[global];
+      llvm::SmallVector<RegisterRangeKey, 4> &ranges = PlannedRanges[global];
       auto previous = boundaries.begin();
       for (auto current = std::next(previous); current != boundaries.end();
            previous = current, ++current) {
@@ -333,16 +334,28 @@ void FunctionBuilder::planRegisterRanges() {
     }
   }
 
-std::vector<RegisterRangeKey>
+PlannedRangeCoveringResult
   FunctionBuilder::plannedRangesCovering(llvm::GlobalVariable *global, uint64_t offset,
                         uint32_t width) const {
-    std::vector<RegisterRangeKey> result;
     if (width == 0) {
-      return result;
+      return {};
     }
+    PlannedRangeLookupKey lookup{global, offset, width};
+    if (auto cached = PlannedRangeCoveringCache.find(lookup);
+        cached != PlannedRangeCoveringCache.end()) {
+      const auto &stored = PlannedRangeCoveringStorage[cached->second];
+      return PlannedRangeCoveringResult{
+          llvm::ArrayRef<RegisterRangeKey>(stored.data(), stored.size())};
+    }
+    llvm::SmallVector<RegisterRangeKey, 4> result;
     auto rangesIt = PlannedRanges.find(global);
     if (rangesIt == PlannedRanges.end()) {
-      return result;
+      PlannedRangeCoveringCache.try_emplace(
+          lookup, PlannedRangeCoveringStorage.size());
+      PlannedRangeCoveringStorage.push_back(std::move(result));
+      const auto &stored = PlannedRangeCoveringStorage.back();
+      return PlannedRangeCoveringResult{
+          llvm::ArrayRef<RegisterRangeKey>(stored.data(), stored.size())};
     }
 
     uint64_t cursor = offset;
@@ -360,11 +373,21 @@ std::vector<RegisterRangeKey>
       result.push_back(range);
       cursor = range.BitOffset + range.BitWidth;
       if (cursor == end) {
-        return result;
+        PlannedRangeCoveringCache.try_emplace(
+            lookup, PlannedRangeCoveringStorage.size());
+        PlannedRangeCoveringStorage.push_back(std::move(result));
+        const auto &stored = PlannedRangeCoveringStorage.back();
+        return PlannedRangeCoveringResult{
+            llvm::ArrayRef<RegisterRangeKey>(stored.data(), stored.size())};
       }
     }
     result.clear();
-    return result;
+    PlannedRangeCoveringCache.try_emplace(
+        lookup, PlannedRangeCoveringStorage.size());
+    PlannedRangeCoveringStorage.push_back(std::move(result));
+    const auto &stored = PlannedRangeCoveringStorage.back();
+    return PlannedRangeCoveringResult{
+        llvm::ArrayRef<RegisterRangeKey>(stored.data(), stored.size())};
   }
 
 bool FunctionBuilder::rangeContains(const RegisterRangeKey &outer,
@@ -408,8 +431,7 @@ llvm::Value *FunctionBuilder::tryCurrentCoveredAccess(llvm::GlobalVariable *glob
         before->getParent() == nullptr) {
       return nullptr;
     }
-    std::vector<RegisterRangeKey> ranges =
-        plannedRangesCovering(global, readOffset, readWidth);
+    auto ranges = plannedRangesCovering(global, readOffset, readWidth);
     if (ranges.empty() ||
         !transferRangeBlockUntil(*before->getParent(), before)) {
       return nullptr;
@@ -418,23 +440,24 @@ llvm::Value *FunctionBuilder::tryCurrentCoveredAccess(llvm::GlobalVariable *glob
     const RangedSSAValue *first = nullptr;
     llvm::Value *firstValue = nullptr;
     for (const RegisterRangeKey &range : ranges) {
-      auto it = CurrentDef.find({before->getParent(), range});
-      if (it == CurrentDef.end()) {
+      const RangedSSAValue *cached =
+          fb_detail::lookupBlockRange(CurrentDef, {before->getParent(), range});
+      if (cached == nullptr) {
         return nullptr;
       }
-      llvm::Value *value = resolve(it->second.Value);
+      llvm::Value *value = resolve(cached->Value);
       if (value == nullptr ||
-          !rangeContainsAccess(it->second.CoveredRange, global, readOffset,
+          !rangeContainsAccess(cached->CoveredRange, global, readOffset,
                                readWidth)) {
         return nullptr;
       }
       if (first == nullptr) {
-        first = &it->second;
+        first = cached;
         firstValue = value;
         continue;
       }
       if (firstValue != value ||
-          !(first->CoveredRange == it->second.CoveredRange)) {
+          !(first->CoveredRange == cached->CoveredRange)) {
         return nullptr;
       }
     }
@@ -688,7 +711,7 @@ bool FunctionBuilder::valueDominatesUse(llvm::Value *value, llvm::Instruction *u
   }
 
 llvm::Value *FunctionBuilder::assembleRangeReadIfDominating(
-      const std::vector<RegisterRangeKey> &ranges, uint64_t readOffset,
+      llvm::ArrayRef<RegisterRangeKey> ranges, uint64_t readOffset,
       uint32_t readWidth, llvm::Instruction *before, llvm::Twine name,
       llvm::DominatorTree &domTree, bool allowUnknownSegments ,
       bool entryFallback ) {
@@ -710,7 +733,8 @@ llvm::Value *FunctionBuilder::assembleRangeReadIfDominating(
       if (segment == nullptr || segment->getType() != rangeType(range) ||
           !valueDominatesUse(segment, before, domTree)) {
         if (!allowUnknownSegments ||
-            UnknownCurrentDef.count({before->getParent(), range}) != 0) {
+            fb_detail::containsBlockRange(UnknownCurrentDef,
+                                          {before->getParent(), range})) {
           return nullptr;
         }
         segment = attributedRangeUnknown(*before, range, ".range_unknown");
@@ -759,8 +783,7 @@ llvm::Value *
                  ? covered
                  : nullptr;
     }
-    std::vector<RegisterRangeKey> ranges =
-        plannedRangesCovering(global, readOffset, readWidth);
+    auto ranges = plannedRangesCovering(global, readOffset, readWidth);
     return assembleRangeReadIfDominating(ranges, readOffset, readWidth, before,
                                          name, domTree, allowUnknownSegments);
   }
@@ -807,7 +830,7 @@ void FunctionBuilder::recordReplacement(llvm::Value *key, llvm::Value *target) {
       removeReplacementSource(it->second, key);
       it->second = target;
     } else {
-      Replacement.emplace(key, target);
+      Replacement.try_emplace(key, target);
     }
     ReplacementSources[target].push_back(key);
   }
