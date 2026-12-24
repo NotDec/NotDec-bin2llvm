@@ -909,6 +909,30 @@ bool correlatedApplyThreading(
       return false;
     }
   }
+  // 循环回边支配守卫：若 TakenBB 自身或其任意 CFG 可达后继落入 chain，
+  // 说明 TakenBB 位于 chain 的回边路径上。此时把 PredBB 的入边改接到
+  // 克隆链并让克隆链直接进入 TakenBB，会给 TakenBB/回边打开一条绕过
+  // chain[0] 的入口，形成多入口不可约环，破坏 chain 内定义（含自引用
+  // 环路 PHI）对循环体与回边 PHI 的支配关系。
+  llvm::SmallPtrSet<const llvm::BasicBlock *, 32> chainSet;
+  for (llvm::BasicBlock *block : chain) {
+    chainSet.insert(block);
+  }
+  llvm::SmallPtrSet<const llvm::BasicBlock *, 32> visited;
+  llvm::SmallVector<const llvm::BasicBlock *, 32> worklist;
+  visited.insert(takenBB);
+  worklist.push_back(takenBB);
+  while (!worklist.empty()) {
+    const llvm::BasicBlock *block = worklist.pop_back_val();
+    if (chainSet.count(block) != 0) {
+      return false;
+    }
+    for (const llvm::BasicBlock *successor : llvm::successors(block)) {
+      if (visited.insert(successor).second) {
+        worklist.push_back(successor);
+      }
+    }
+  }
   llvm::Function *function = predBB->getParent();
   llvm::LLVMContext &context = function->getContext();
   std::vector<llvm::BasicBlock *> clones;

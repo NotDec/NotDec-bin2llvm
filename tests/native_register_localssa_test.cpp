@@ -2056,6 +2056,105 @@ bool testCorrelatedEntryPhiThreadingCrossBlockLoadWithStoreBlocked() {
                    "blocked test");
 }
 
+// 负例 4：回边型不可约候选负例。S 条件进入 D1/EF，A1 写 R14 后进入 D1，
+// D1 <-> DA 构成回边（DA 唯一前驱为 D1）；D1 有从 S 来的 correlated entry
+// PHI，同时经 DA 形成自引用环路 PHI，且 S 与 D1 的分支条件同源，使 D1 的
+// 守卫可从 S 证明必走 takenBB=DA。若对此形态做线程化，克隆链把 S 直接送到
+// DA，绕过 D1，使 D1 的环路 PHI 在 DA 侧失去支配关系（多入口不可约环），
+// 必须由回边支配守卫拒绝；模块必须通过 verifier 且保留 R14 入口边界。
+bool testCorrelatedEntryPhiThreadingLoopBackDominance() {
+  llvm::LLVMContext context;
+  llvm::Module module("local-ssa-correlated-loop-back", context);
+  attachTestAbi(module);
+  llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::GlobalVariable *r14 = createRegisterGlobal(module, "R14");
+  llvm::GlobalVariable *r8 = createRegisterGlobal(module, "R8");
+  auto *condition = new llvm::GlobalVariable(
+      module, llvm::Type::getInt1Ty(context), false,
+      llvm::GlobalValue::ExternalLinkage, nullptr, "correlated_loop_cond");
+  auto *condition2 = new llvm::GlobalVariable(
+      module, llvm::Type::getInt1Ty(context), false,
+      llvm::GlobalValue::ExternalLinkage, nullptr, "correlated_loop_cond2");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "correlated_loop_sink");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *function = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "correlated_loop_back_user", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::BasicBlock *s = llvm::BasicBlock::Create(context, "S", function);
+  llvm::BasicBlock *a1 = llvm::BasicBlock::Create(context, "A1", function);
+  llvm::BasicBlock *a2 = llvm::BasicBlock::Create(context, "A2", function);
+  llvm::BasicBlock *ef = llvm::BasicBlock::Create(context, "EF", function);
+  llvm::BasicBlock *d1 = llvm::BasicBlock::Create(context, "D1", function);
+  llvm::BasicBlock *da = llvm::BasicBlock::Create(context, "DA", function);
+  llvm::BasicBlock *merge = llvm::BasicBlock::Create(context, "M", function);
+
+  llvm::IRBuilder<> builder(entry);
+  (void)loadRegister(builder, r14, "R14", "r14_entry");
+  llvm::Value *r8Entry = loadRegister(builder, r8, "R8", "r8_entry");
+  llvm::Value *entryCond =
+      builder.CreateLoad(llvm::Type::getInt1Ty(context), condition, "cond");
+  llvm::Value *entryCond2 =
+      builder.CreateLoad(llvm::Type::getInt1Ty(context), condition2, "cond2");
+  builder.CreateCondBr(entryCond, s, a1);
+
+  builder.SetInsertPoint(s);
+  llvm::Value *sCond = builder.CreateICmpEQ(
+      r8Entry, llvm::ConstantInt::get(i64Type, 0), "cond_eq0_s");
+  builder.CreateCondBr(sCond, d1, ef);
+
+  builder.SetInsertPoint(a1);
+  llvm::Value *a1Value = builder.CreateAdd(
+      r8Entry, llvm::ConstantInt::get(i64Type, 1), "a1_value");
+  storeRegister(builder, r14, a1Value, "R14");
+  builder.CreateStore(llvm::ConstantInt::get(i64Type, 1), sink);
+  builder.CreateCondBr(entryCond2, d1, a2);
+
+  builder.SetInsertPoint(a2);
+  llvm::Value *a2Value = builder.CreateAdd(
+      r8Entry, llvm::ConstantInt::get(i64Type, 2), "a2_value");
+  storeRegister(builder, r14, a2Value, "R14");
+  builder.CreateStore(llvm::ConstantInt::get(i64Type, 2), sink);
+  builder.CreateBr(d1);
+
+  builder.SetInsertPoint(ef);
+  storeRegister(builder, r14, llvm::ConstantInt::get(i64Type, 0), "R14");
+  builder.CreateBr(merge);
+
+  builder.SetInsertPoint(d1);
+  llvm::Value *d1Cond = builder.CreateICmpEQ(
+      r8Entry, llvm::ConstantInt::get(i64Type, 0), "cond_eq0_d1");
+  builder.CreateCondBr(d1Cond, da, merge);
+
+  builder.SetInsertPoint(da);
+  // 保留 DA 为独立回边块（否则空块会被 SimplifyCFG 折进 D1）。
+  builder.CreateStore(llvm::ConstantInt::get(i64Type, 1), sink);
+  builder.CreateBr(d1);
+
+  builder.SetInsertPoint(merge);
+  llvm::Value *usedR14 = loadRegister(builder, r14, "R14", "r14_use");
+  builder.CreateStore(usedR14, sink);
+  storeRegister(builder, r14, llvm::ConstantInt::get(i64Type, 0), "R14");
+  builder.CreateRetVoid();
+
+  (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  bool ok = expect(function != nullptr, "loop-back user missing");
+  if (function == nullptr) {
+    return false;
+  }
+  ok &= expect(hasBoundaryForUnit(
+                   *function, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry,
+                   r14),
+               "loop-back case lost notdec.reg.entry(@R14)");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after correlated loop-back test");
+}
+
 // 正例：x86-64 低 32 位写（notdec.partial_write.i64.i32(@R14, ..., 0)）
 // 语义上是清零高 32 位的整寄存器写，不得给 @R14 引入 bit 32 假边界；
 // 循环合流点必须是单个 i64 PHI，而不是 i32+i32 两片 PHI。
@@ -4786,6 +4885,7 @@ int main() {
   ok &= testCorrelatedEntryPhiThreadingStoreBlocked();
   ok &= testCorrelatedEntryPhiThreadingInconsistentPred();
   ok &= testCorrelatedEntryPhiThreadingCrossBlockLoadWithStoreBlocked();
+  ok &= testCorrelatedEntryPhiThreadingLoopBackDominance();
   ok &= testLow32PartialWriteDoesNotSplitLoopPhi();
   ok &= testLocalCommonExtractSourceRecovery();
   ok &= testLocalCommonExtractSourceZeroExtend();
