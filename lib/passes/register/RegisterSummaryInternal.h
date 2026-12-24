@@ -495,6 +495,15 @@ public:
   std::optional<ValueOrigin> entryValueOrigin(llvm::Value *value,
                                               const State &state) const;
 
+  // 按函数缓存 nativeFrameOrigin 的结果。Analyzer 生命周期（run()）内不会
+  // 增删或重命名任何 AllocaInst，因此缓存与重新扫描严格等价。
+  std::optional<std::pair<llvm::AllocaInst *, int64_t>>
+  frameOrigin(llvm::Function &function) const;
+
+  std::optional<StackSlotKey>
+  entrySlotToNativeFrameKey(llvm::Function &function,
+                            const StackSlotKey &entryKey) const;
+
   RegisterOriginKind registerOriginKindForStoredValue(
       llvm::Value *value, const State &state,
       llvm::GlobalVariable *target) const;
@@ -649,6 +658,10 @@ private:
                    std::unique_ptr<NativeStackAddressAnalysis>>
       StackAddressAnalyses;
   mutable std::map<llvm::Function *, std::set<StackSlotKey>> StackAdjustmentSlots;
+  mutable llvm::DenseMap<
+      llvm::Function *,
+      std::optional<std::pair<llvm::AllocaInst *, int64_t>>>
+      FrameOriginCache;
   // entryValueOrigin 的纯缓存：只对最近一次查询的 (State*, ValueOrigins
   // 版本号) 有效；任一变化都整体失效。缓存不随 State 拷贝，State 体积不变。
   mutable llvm::DenseMap<const llvm::Value *, std::optional<ValueOrigin>>

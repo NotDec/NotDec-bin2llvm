@@ -122,11 +122,11 @@ nativeFrameOrigin(llvm::Function &function) {
   return std::make_pair(alloca, -static_cast<int64_t>(frameSize));
 }
 
-std::optional<StackSlotKey>
-entrySlotToNativeFrameKey(llvm::Function &function,
-                          const StackSlotKey &entryKey) {
-  std::optional<std::pair<llvm::AllocaInst *, int64_t>> frame =
-      nativeFrameOrigin(function);
+namespace {
+
+std::optional<StackSlotKey> entrySlotToNativeFrameKeyWithFrame(
+    llvm::Function &function, const StackSlotKey &entryKey,
+    const std::optional<std::pair<llvm::AllocaInst *, int64_t>> &frame) {
   if (frame && frame->second <= 0) {
     if (entryKey.Offset >= frame->second && entryKey.Offset < 0) {
       int64_t allocaOffset = entryKey.Offset - frame->second;
@@ -180,6 +180,34 @@ entrySlotToNativeFrameKey(llvm::Function &function,
     }
   }
   return std::nullopt;
+}
+
+} // namespace
+
+std::optional<StackSlotKey>
+entrySlotToNativeFrameKey(llvm::Function &function,
+                          const StackSlotKey &entryKey) {
+  return entrySlotToNativeFrameKeyWithFrame(function, entryKey,
+                                            nativeFrameOrigin(function));
+}
+
+std::optional<std::pair<llvm::AllocaInst *, int64_t>>
+Analyzer::frameOrigin(llvm::Function &function) const {
+  auto it = FrameOriginCache.find(&function);
+  if (it != FrameOriginCache.end()) {
+    return it->second;
+  }
+  std::optional<std::pair<llvm::AllocaInst *, int64_t>> origin =
+      nativeFrameOrigin(function);
+  FrameOriginCache[&function] = origin;
+  return origin;
+}
+
+std::optional<StackSlotKey>
+Analyzer::entrySlotToNativeFrameKey(llvm::Function &function,
+                                    const StackSlotKey &entryKey) const {
+  return entrySlotToNativeFrameKeyWithFrame(function, entryKey,
+                                            frameOrigin(function));
 }
 
 Cell defaultCell(llvm::GlobalVariable *global) {

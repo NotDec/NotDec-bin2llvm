@@ -180,7 +180,7 @@ std::optional<StackSlotKey>
       return key;
     }
     if (std::optional<StackSlotKey> converted =
-            entrySlotToNativeFrameKey(function, *key)) {
+            this->entrySlotToNativeFrameKey(function, *key)) {
       return converted;
     }
     return key;

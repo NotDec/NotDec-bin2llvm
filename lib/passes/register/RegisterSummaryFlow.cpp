@@ -115,7 +115,7 @@ NativeRegisterCallsiteValueOrigin
       // notdec_stack.native under alloca-relative offsets.  Try that coordinate
       // space as a fallback so cspec stack slots still see their stores.
       if (std::optional<StackSlotKey> frameKey =
-              entrySlotToNativeFrameKey(*call.getFunction(), *key)) {
+              this->entrySlotToNativeFrameKey(*call.getFunction(), *key)) {
         if (std::optional<NativeRegisterCallsiteValueOrigin> origin =
                 originFor(*frameKey)) {
           if (resolvedKey != nullptr) {
