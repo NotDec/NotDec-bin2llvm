@@ -2,7 +2,18 @@
 
 namespace notdec::bin2llvm {
 
-FunctionBuilder::FunctionBuilder( llvm::Function &function, const std::map<llvm::GlobalVariable *, RegisterUnit> &units, const std::map<llvm::Function *, FunctionSummaryFacts> &summaryFacts, const AbiFacts &abiFacts, const NativeRegisterEliminationOptions &options, NativeRegisterEliminationFunctionSummary &summary, SignatureRewriteState &signatureState, bool localBoundary) : Function(function), Units(units), SummaryFacts(summaryFacts), Abi(abiFacts), Options(options), Summary(summary), SignatureState(signatureState), LocalBoundary(localBoundary) {}
+FunctionBuilder::FunctionBuilder( llvm::Function &function, const std::map<llvm::GlobalVariable *, RegisterUnit> &units, const std::map<llvm::Function *, FunctionSummaryFacts> &summaryFacts, const AbiFacts &abiFacts, const NativeRegisterEliminationOptions &options, NativeRegisterEliminationFunctionSummary &summary, SignatureRewriteState &signatureState, bool localBoundary) : Function(function), Units(units), SummaryFacts(summaryFacts), Abi(abiFacts), Options(options), Summary(summary), SignatureState(signatureState), LocalBoundary(localBoundary) {
+  unsigned rank = 0;
+  for (llvm::BasicBlock &block : Function) {
+    BlockRanks.try_emplace(&block, rank++);
+  }
+  if (llvm::Module *module = Function.getParent()) {
+    rank = 0;
+    for (const RegisterUnit *unit : unitsInCreationOrder(*module, Units)) {
+      UnitCreationRanks.try_emplace(unit->Global, rank++);
+    }
+  }
+}
 
 void FunctionBuilder::run() {
     Summary.FunctionName = Function.getName().str();

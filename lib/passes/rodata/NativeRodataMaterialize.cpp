@@ -420,7 +420,10 @@ private:
   const NativeAddressResolver &Resolver;
   NativeRodataMaterializeSummary Summary;
   std::map<uint64_t, GlobalRecord> GlobalsByVA;
-  std::map<llvm::ConstantExpr *, uint64_t> MaterializedExprVAs;
+  // Preserve discovery order (module/instruction/operand order) instead of
+  // pointer-keyed map order.
+  std::vector<std::pair<llvm::ConstantExpr *, uint64_t>>
+      MaterializedExprVAs;
 };
 
 std::string RodataMaterializer::uniqueGlobalName(llvm::StringRef base) const {
@@ -763,8 +766,9 @@ void RodataMaterializer::scanFunction(
   for (llvm::ConstantExpr *expr : intToPtrExprs) {
     bool usedData = false;
     if (materializeIntToPtr(expr, pointerBits, usedData) != nullptr) {
-      MaterializedExprVAs[expr] =
-          llvm::cast<llvm::ConstantInt>(expr->getOperand(0))->getZExtValue();
+      MaterializedExprVAs.emplace_back(
+          expr,
+          llvm::cast<llvm::ConstantInt>(expr->getOperand(0))->getZExtValue());
       ++Summary.ConstantExprIntToPtrRewritten;
       if (usedData) {
         ++Summary.IntToPtrDataRewritten;

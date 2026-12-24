@@ -1502,6 +1502,9 @@ private:
   llvm::DenseMap<llvm::GlobalVariable *,
                  llvm::SmallVector<RegisterRangeKey, 4>>
       PlannedRanges;
+  // 构造时一次性缓存，避免在排序/证据生成循环内反复遍历 Function/Module。
+  llvm::DenseMap<llvm::BasicBlock *, unsigned> BlockRanks;
+  llvm::DenseMap<llvm::GlobalVariable *, unsigned> UnitCreationRanks;
   FunctionBuilderDenseMap<CallRangeValueKey, llvm::Value *,
                           CallRangeValueKeyDenseMapInfo>
       CallRangeValues;
@@ -1906,6 +1909,8 @@ private:
   llvm::Value *completeRangePhi(llvm::BasicBlock &block,
                                 const RegisterRangeKey &range,
                                 llvm::DominatorTree &domTree);
+  llvm::SmallVector<llvm::BasicBlock *, 8>
+  orderedPredecessors(llvm::BasicBlock &block) const;
 
   llvm::Value *simplifyRangePhi(llvm::PHINode &phi,
                                 const RegisterRangeKey &range);

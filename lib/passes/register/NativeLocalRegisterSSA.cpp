@@ -42,6 +42,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace notdec::bin2llvm {
@@ -2396,9 +2397,8 @@ runNativeLocalRegisterSSA(llvm::Module &module,
   {
     std::vector<llvm::GlobalVariable *> registerGlobals;
     registerGlobals.reserve(units.size());
-    for (auto &[global, unit] : units) {
-      (void)unit;
-      registerGlobals.push_back(global);
+    for (const RegisterUnit *unit : unitsInCreationOrder(module, units)) {
+      registerGlobals.push_back(unit->Global);
     }
     NativeSpillReloadForwardSummary spillForward =
         forwardNativeSpillReloads(module, abi.StackPointer, registerGlobals,
@@ -2480,6 +2480,35 @@ runNativeLocalRegisterSSA(llvm::Module &module,
   // 未命中逐点 shape 的未知外部 callee 用声明的统一固定前缀；变参声明
   // 的固定前缀取“元数恰好等于 FixedArgs”的调用点证据，保留整数/浮点槽的
   // 真实寄存器顺序（不能只按 untyped integer 槽猜）。
+  // 按模块顺序单次扫描调用点，建立 (callee, fixed arity) -> 首个 callsite
+  // shape 的索引，避免每个变参声明都重扫整个模块指令流（O(V·I)）。
+  std::unordered_map<
+      std::string,
+      std::unordered_map<size_t, const NativeExternalCallShape *>>
+      firstCallsiteShapeByCalleeAndArity;
+  for (llvm::Function &function : module) {
+    if (function.isDeclaration()) {
+      continue;
+    }
+    for (llvm::Instruction &inst : llvm::instructions(function)) {
+      auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+      if (call == nullptr) {
+        continue;
+      }
+      llvm::Function *called = call->getCalledFunction();
+      if (called == nullptr) {
+        continue;
+      }
+      auto callsiteIt = externalCallsiteShapes.find(call);
+      if (callsiteIt == externalCallsiteShapes.end()) {
+        continue;
+      }
+      auto &byArity =
+          firstCallsiteShapeByCalleeAndArity[called->getName().str()];
+      byArity.emplace(callsiteIt->second.Inputs.size(),
+                      &callsiteIt->second);
+    }
+  }
   std::map<std::string, NativeExternalCallShape, std::less<>>
       inferredDeclarationShapes;
   for (const std::string &callee : inferredExternalCallees) {
@@ -2489,14 +2518,13 @@ runNativeLocalRegisterSSA(llvm::Module &module,
       shape = declarationIt->second;
     }
     if (shape.VarArg) {
-      for (const auto &[call, callsiteShape] : externalCallsiteShapes) {
-        llvm::Function *called = call->getCalledFunction();
-        if (called == nullptr || called->getName() != callee ||
-            callsiteShape.Inputs.size() != shape.FixedArgs) {
-          continue;
+      auto calleeIt = firstCallsiteShapeByCalleeAndArity.find(callee);
+      if (calleeIt != firstCallsiteShapeByCalleeAndArity.end()) {
+        auto callsiteIt =
+            calleeIt->second.find(static_cast<size_t>(shape.FixedArgs));
+        if (callsiteIt != calleeIt->second.end()) {
+          shape.Inputs = callsiteIt->second->Inputs;
         }
-        shape.Inputs = callsiteShape.Inputs;
-        break;
       }
     }
     inferredDeclarationShapes.emplace(callee, std::move(shape));

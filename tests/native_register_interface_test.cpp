@@ -12958,6 +12958,65 @@ bool testFloatingPointControlRegistersEndToEnd() {
   return ok;
 }
 
+// Local-SSA boundary evidence ordering must follow module global order (the
+// register creation order), not pointer-keyed std::set/std::map order.
+bool testDeterministicLocalBoundaryOrder() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-deterministic-boundary-order", context);
+  attachTestAbiWithInputs(module, {"RDI", "RSI", "RDX", "RCX"});
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rsi = createRegisterGlobal(module, "RSI");
+  llvm::GlobalVariable *rdx = createRegisterGlobal(module, "RDX");
+  llvm::GlobalVariable *rcx = createRegisterGlobal(module, "RCX");
+
+  // Reorder module globals so pointer order (creation order) differs from
+  // module global order: [rcx, rdx, rsi, rdi].
+  module.removeGlobalVariable(rcx);
+  module.insertGlobalVariable(rdi->getIterator(), rcx);
+  module.removeGlobalVariable(rdx);
+  module.insertGlobalVariable(rdi->getIterator(), rdx);
+  module.removeGlobalVariable(rsi);
+  module.insertGlobalVariable(rdi->getIterator(), rsi);
+
+  auto *voidType = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {},
+                                           false);
+  llvm::Function *callee = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "fread", module);
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "boundary_order_caller", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::IRBuilder<> builder(entry);
+  builder.CreateCall(callee);
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+
+  caller = module.getFunction("boundary_order_caller");
+  std::vector<llvm::GlobalVariable *> callInGlobals;
+  if (caller != nullptr) {
+    for (llvm::Instruction &inst : llvm::instructions(*caller)) {
+      auto *call = llvm::dyn_cast<llvm::CallInst>(&inst);
+      if (call == nullptr) {
+        continue;
+      }
+      std::optional<notdec::bin2llvm::NativeRegisterBoundaryInfo> info =
+          notdec::bin2llvm::parseNativeRegisterBoundary(*call);
+      if (info &&
+          info->Kind == notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn) {
+        callInGlobals.push_back(info->Global);
+      }
+    }
+  }
+  const std::vector<llvm::GlobalVariable *> expected{rcx, rdx, rsi, rdi};
+  return expect(caller != nullptr, "boundary order caller disappeared") &&
+         expect(callInGlobals == expected,
+                "call_in evidence order is not module global order") &&
+         verifyOk(module,
+                  "module failed verifier after boundary order test");
+}
+
 } // namespace
 
 int main() {
@@ -13086,5 +13145,6 @@ int main() {
   ok &= testAArch64CallerSavedPartialReadToOutgoingStackArgBecomesParam();
   ok &= testI32ExternalReturnDoesNotEmitHigh32ClobberRead();
   ok &= testFloatingPointControlRegistersEndToEnd();
+  ok &= testDeterministicLocalBoundaryOrder();
   return ok ? 0 : 1;
 }

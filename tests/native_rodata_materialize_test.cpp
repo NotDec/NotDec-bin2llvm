@@ -2156,6 +2156,220 @@ bool testSharedEmptyCStringBoundaryRejections() {
   return ok;
 }
 
+// Materialized globals must follow module/instruction discovery order rather
+// than pointer-keyed container order (which depends on allocator/ASLR).
+bool testDeterministicMaterializationOrder() {
+  bool ok = true;
+  llvm::LLVMContext context;
+  llvm::Module module("rodata-materialize-order", context);
+  module.setDataLayout("e-p:64:64");
+
+  constexpr uint64_t DataStart = 0x5000;
+  std::vector<uint8_t> segmentBytes(0x100, 0);
+  putString(segmentBytes, DataStart, 0x5010, "first");
+  putString(segmentBytes, DataStart, 0x5020, "second");
+  putString(segmentBytes, DataStart, 0x5030, "third");
+
+  NativeAddressResolver resolver;
+  resolver.setPointerByteSize(8);
+  resolver.addReadOnlyMemorySegment(DataStart, segmentBytes);
+  resolver.addImmutableDataRange(DataStart, segmentBytes.size());
+
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::Type *voidTy = llvm::Type::getVoidTy(context);
+  llvm::Function *sink = llvm::Function::Create(
+      llvm::FunctionType::get(voidTy, {i64}, false),
+      llvm::GlobalValue::ExternalLinkage, "sink_i64", module);
+  llvm::IRBuilder<> builder(context);
+  auto makeCaller = [&](const char *name, std::initializer_list<uint64_t> vas) {
+    llvm::Function *function = llvm::Function::Create(
+        llvm::FunctionType::get(voidTy, {}, false),
+        llvm::GlobalValue::InternalLinkage, name, module);
+    llvm::BasicBlock *entry =
+        llvm::BasicBlock::Create(context, "entry", function);
+    builder.SetInsertPoint(entry);
+    for (uint64_t va : vas) {
+      builder.CreateCall(sink, {llvm::ConstantInt::get(i64, va)});
+    }
+    builder.CreateRetVoid();
+    return function;
+  };
+
+  // Create fn_b before fn_a so allocation/pointer order differs from module
+  // order after splicing fn_a before fn_b; scanning must follow module order.
+  llvm::Function *fnB = makeCaller("order_caller_b", {0x5030});
+  llvm::Function *fnA = makeCaller("order_caller_a", {0x5010, 0x5020});
+  module.getFunctionList().splice(fnB->getIterator(),
+                                  module.getFunctionList(),
+                                  fnA->getIterator());
+
+  NativeRodataMaterializeOptions options;
+  options.Resolver = &resolver;
+  NativeRodataMaterializeSummary summary =
+      runNativeRodataMaterialize(module, options);
+
+  std::vector<std::string> names;
+  for (llvm::GlobalVariable &global : module.globals()) {
+    if (global.getName().starts_with(".str.")) {
+      names.push_back(global.getName().str());
+    }
+  }
+  const std::vector<std::string> expected{".str.5010", ".str.5020",
+                                           ".str.5030"};
+  ok &= expect(summary.StringGlobalsCreated == 3,
+               "deterministic order test created unexpected globals");
+  ok &= expect(names == expected,
+               "materialized global declaration order is not module order");
+  ok &= checkStringGlobal(module, ".str.5010", "first");
+  ok &= checkStringGlobal(module, ".str.5020", "second");
+  ok &= checkStringGlobal(module, ".str.5030", "third");
+
+  std::string verifyMessage;
+  llvm::raw_string_ostream verifyStream(verifyMessage);
+  bool verifyFailed = llvm::verifyModule(module, &verifyStream);
+  verifyStream.flush();
+  ok &= expect(!verifyFailed, "deterministic order module verifies");
+  if (verifyFailed) {
+    std::cerr << verifyMessage << '\n';
+  }
+  return ok;
+}
+
+// A shared ConstantExpr inttoptr used by multiple instructions across
+// functions must be replaced at every use site with the same materialized
+// global, without duplicate globals, and in deterministic discovery order.
+bool testSharedConstantExprMultipleUsesDeterministic() {
+  bool ok = true;
+  llvm::LLVMContext context;
+  llvm::Module module("rodata-ce-shared-multiuse", context);
+  module.setDataLayout("e-p:64:64");
+
+  constexpr uint64_t DataStart = 0x5000;
+  std::vector<uint8_t> segmentBytes(0x100, 0);
+  const uint8_t firstBytes[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+  const uint8_t secondBytes[8] = {9, 10, 11, 12, 13, 14, 15, 16};
+  putBytes(segmentBytes, DataStart, 0x50a0,
+           llvm::ArrayRef<uint8_t>(firstBytes, 8));
+  putBytes(segmentBytes, DataStart, 0x50c0,
+           llvm::ArrayRef<uint8_t>(secondBytes, 8));
+
+  NativeAddressResolver resolver;
+  resolver.setPointerByteSize(8);
+  resolver.addReadOnlyMemorySegment(DataStart, segmentBytes);
+  resolver.addImmutableDataRange(DataStart, segmentBytes.size());
+
+  llvm::Type *i32 = llvm::Type::getInt32Ty(context);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::Type *voidTy = llvm::Type::getVoidTy(context);
+  llvm::PointerType *ptrTy = llvm::PointerType::get(context, 0);
+  llvm::Function *sink = llvm::Function::Create(
+      llvm::FunctionType::get(voidTy, {i64}, false),
+      llvm::GlobalValue::ExternalLinkage, "sink_i64", module);
+  // Allocate second before first so pointer order does not match IR use order.
+  llvm::Constant *secondExpr = llvm::ConstantExpr::getIntToPtr(
+      llvm::ConstantInt::get(i64, 0x50c0), ptrTy);
+  llvm::Constant *firstExpr = llvm::ConstantExpr::getIntToPtr(
+      llvm::ConstantInt::get(i64, 0x50a0), ptrTy);
+  llvm::IRBuilder<> builder(context);
+
+  auto makeLoader = [&](const char *name) {
+    llvm::Function *function = llvm::Function::Create(
+        llvm::FunctionType::get(voidTy, {}, false),
+        llvm::GlobalValue::InternalLinkage, name, module);
+    llvm::BasicBlock *entry =
+        llvm::BasicBlock::Create(context, "entry", function);
+    builder.SetInsertPoint(entry);
+    return std::make_pair(function, entry);
+  };
+
+  auto [fnB, entryB] = makeLoader("shared_expr_loader_b");
+  builder.SetInsertPoint(entryB);
+  llvm::Value *b1 = builder.CreateLoad(i32, firstExpr);
+  builder.CreateCall(sink, {builder.CreateZExt(b1, i64, "b1.wide")});
+  llvm::Value *b2 = builder.CreateLoad(i64, secondExpr);
+  builder.CreateCall(sink, {b2});
+  builder.CreateRetVoid();
+
+  auto [fnA, entryA] = makeLoader("shared_expr_loader_a");
+  builder.SetInsertPoint(entryA);
+  llvm::Value *a1 = builder.CreateLoad(i32, firstExpr);
+  builder.CreateCall(sink, {builder.CreateZExt(a1, i64, "a1.wide")});
+  llvm::Value *a2 = builder.CreateLoad(i64, firstExpr);
+  builder.CreateCall(sink, {a2});
+  llvm::Value *a3 = builder.CreateLoad(i32, secondExpr);
+  builder.CreateCall(sink, {builder.CreateZExt(a3, i64, "a3.wide")});
+  builder.CreateRetVoid();
+
+  // Put fnA before fnB in module order; discovery must follow module order,
+  // not the order in which the ConstantExpr objects were allocated.
+  module.getFunctionList().splice(fnB->getIterator(),
+                                  module.getFunctionList(),
+                                  fnA->getIterator());
+
+  NativeRodataMaterializeOptions options;
+  options.Resolver = &resolver;
+  NativeRodataMaterializeSummary summary =
+      runNativeRodataMaterialize(module, options);
+
+  llvm::GlobalVariable *firstGlobal =
+      module.getNamedGlobal("__notdec_rodata_50a0");
+  llvm::GlobalVariable *secondGlobal =
+      module.getNamedGlobal("__notdec_rodata_50c0");
+  std::vector<std::string> rodataNames;
+  for (llvm::GlobalVariable &global : module.globals()) {
+    if (global.getName().starts_with("__notdec_rodata_")) {
+      rodataNames.push_back(global.getName().str());
+    }
+  }
+  const std::vector<std::string> expectedNames{"__notdec_rodata_50a0",
+                                               "__notdec_rodata_50c0"};
+  ok &= expect(firstGlobal != nullptr && secondGlobal != nullptr,
+               "shared ConstantExpr data globals exist");
+  ok &= expect(rodataNames == expectedNames,
+               "shared ConstantExpr globals are in discovery order");
+  ok &= expect(summary.ConstantExprIntToPtrRewritten == 2 &&
+                   summary.DataGlobalsCreated == 2 &&
+                   summary.DataGlobalsUpgraded == 0,
+               "shared ConstantExpr materialized once per address");
+  ok &= expect(firstExpr->use_empty() && secondExpr->use_empty(),
+               "all shared ConstantExpr use sites were replaced");
+
+  auto checkLoads = [&](llvm::Function *function,
+                        std::initializer_list<llvm::GlobalVariable *> expected) {
+    std::vector<llvm::LoadInst *> loads;
+    for (llvm::Instruction &inst : llvm::instructions(function)) {
+      if (auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst)) {
+        loads.push_back(load);
+      }
+    }
+    bool matches = loads.size() == expected.size() &&
+                   firstGlobal != nullptr && secondGlobal != nullptr;
+    size_t index = 0;
+    for (llvm::GlobalVariable *global : expected) {
+      if (index < loads.size()) {
+        matches &= loads[index]->getPointerOperand() == global;
+      }
+      ++index;
+    }
+    return matches;
+  };
+  ok &= expect(checkLoads(fnA, {firstGlobal, firstGlobal, secondGlobal}),
+               "fnA shared ConstantExpr loads use materialized globals");
+  ok &= expect(checkLoads(fnB, {firstGlobal, secondGlobal}),
+               "fnB shared ConstantExpr loads use materialized globals");
+
+  std::string verifyMessage;
+  llvm::raw_string_ostream verifyStream(verifyMessage);
+  bool verifyFailed = llvm::verifyModule(module, &verifyStream);
+  verifyStream.flush();
+  ok &= expect(!verifyFailed,
+               "shared ConstantExpr multi-use module verifies");
+  if (verifyFailed) {
+    std::cerr << verifyMessage << '\n';
+  }
+  return ok;
+}
+
 } // namespace
 
 int main() {
@@ -2175,5 +2389,7 @@ int main() {
   ok &= testPipelineIntegration();
   ok &= testSharedEmptyCStringCallArgument();
   ok &= testSharedEmptyCStringBoundaryRejections();
+  ok &= testDeterministicMaterializationOrder();
+  ok &= testSharedConstantExprMultipleUsesDeterministic();
   return ok ? 0 : 1;
 }

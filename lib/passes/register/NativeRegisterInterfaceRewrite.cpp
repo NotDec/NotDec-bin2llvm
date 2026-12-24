@@ -2155,7 +2155,20 @@ private:
   }
 
   void createReplacementFunctions() {
-    for (auto &[function, shape] : Shapes) {
+    // Shapes is keyed by Function*; iterate functions in module order so
+    // replacement function creation and argument naming do not depend on
+    // heap layout.
+    std::vector<llvm::Function *> orderedFunctions;
+    orderedFunctions.reserve(Module.size());
+    for (llvm::Function &function : Module) {
+      orderedFunctions.push_back(&function);
+    }
+    for (llvm::Function *function : orderedFunctions) {
+      auto shapeIt = Shapes.find(function);
+      if (shapeIt == Shapes.end()) {
+        continue;
+      }
+      SignatureShape &shape = shapeIt->second;
       ++Summary.FunctionsSeen;
       if (isSkipped(*function)) {
         if (isNativeVarArgFunction(*function)) {
@@ -2207,7 +2220,12 @@ private:
       }
     }
     // 已知原型的外部函数：换一个带类型的声明，调用点按原型传参/取返回值。
-    for (auto &[declaration, shape] : ExternalShapes) {
+    for (llvm::Function *declaration : orderedFunctions) {
+      auto shapeIt = ExternalShapes.find(declaration);
+      if (shapeIt == ExternalShapes.end()) {
+        continue;
+      }
+      SignatureShape &shape = shapeIt->second;
       llvm::FunctionType *newType =
           functionTypeForShape(Module.getContext(), shape);
       if (newType == declaration->getFunctionType()) {
@@ -6148,12 +6166,15 @@ private:
 
   void finalize() {
     // 删除空的旧函数（已经 splice 掉函数体、且不再被调用）。
-    for (auto &[oldFunction, newFunction] : NewFunctions) {
-      (void)newFunction;
-      if (oldFunction->use_empty() && oldFunction->empty() &&
-          oldFunction->getParent() != nullptr) {
-        oldFunction->eraseFromParent();
+    std::vector<llvm::Function *> deadOldFunctions;
+    for (llvm::Function &function : Module) {
+      if (NewFunctions.count(&function) != 0 && function.use_empty() &&
+          function.empty()) {
+        deadOldFunctions.push_back(&function);
       }
+    }
+    for (llvm::Function *oldFunction : deadOldFunctions) {
+      oldFunction->eraseFromParent();
     }
     // 删除残留的边界节点（理论上已被全部替换；保底再扫一遍）。
     for (llvm::Function &function : Module) {

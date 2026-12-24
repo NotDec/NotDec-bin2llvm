@@ -486,8 +486,12 @@ void cleanupDeadPureInstructions(const std::vector<Instruction *> &instructions)
 void coalesceRegisterSlicePhis(
     llvm::Function &function,
     NativeRegisterPostRewritePeepholeSummary &summary) {
-  std::map<std::pair<BasicBlock *, std::string>, std::vector<SliceInfo>>
-      buckets;
+  std::map<BasicBlock *, unsigned> blockRanks;
+  unsigned blockRank = 0;
+  for (BasicBlock &block : function) {
+    blockRanks.emplace(&block, blockRank++);
+  }
+  std::map<std::pair<unsigned, std::string>, std::vector<SliceInfo>> buckets;
   std::vector<PHINode *> unannotatedPhis;
   std::map<PHINode *, uint64_t> knownOffsets;
   for (Instruction &inst : instructions(function)) {
@@ -503,7 +507,10 @@ void coalesceRegisterSlicePhis(
     uint64_t offset = 0;
     if (parsePhiMetadata(*phi, name, offset)) {
       knownOffsets[phi] = offset;
-      buckets[std::make_pair(phi->getParent(), std::move(name))].push_back(
+      auto rankIt = blockRanks.find(phi->getParent());
+      unsigned blockRank =
+          rankIt == blockRanks.end() ? ~0u : rankIt->second;
+      buckets[std::make_pair(blockRank, std::move(name))].push_back(
           SliceInfo{phi, offset, intType->getBitWidth()});
       continue;
     }
@@ -516,13 +523,11 @@ void coalesceRegisterSlicePhis(
   std::map<PHINode *, std::pair<int, unsigned>> phiToSlice;
   std::vector<SliceInfo> leftoverSliceInfos;
   for (auto &[key, slices] : buckets) {
-    std::sort(slices.begin(), slices.end(),
-              [](const SliceInfo &lhs, const SliceInfo &rhs) {
-                if (lhs.BitOffset != rhs.BitOffset) {
-                  return lhs.BitOffset < rhs.BitOffset;
-                }
-                return lhs.Phi < rhs.Phi;
-              });
+    BasicBlock *bucketBlock = slices.front().Phi->getParent();
+    std::stable_sort(slices.begin(), slices.end(),
+                     [](const SliceInfo &lhs, const SliceInfo &rhs) {
+                       return lhs.BitOffset < rhs.BitOffset;
+                     });
     bool conflict = false;
     for (size_t index = 1; index < slices.size(); ++index) {
       if (slices[index].BitOffset <
@@ -549,7 +554,7 @@ void coalesceRegisterSlicePhis(
         uint64_t totalWidth = totalEnd - baseOffset;
         if (totalWidth == 16 || totalWidth == 32 || totalWidth == 64) {
           Group group;
-          group.Block = key.first;
+          group.Block = bucketBlock;
           group.RegName = key.second;
           group.BaseOffset = baseOffset;
           group.TotalWidth = static_cast<unsigned>(totalWidth);
@@ -672,7 +677,7 @@ void coalesceRegisterSlicePhis(
     }
   }
 
-  std::map<BasicBlock *, std::vector<SliceInfo>> unannotatedByBlock;
+  std::map<unsigned, std::vector<SliceInfo>> unannotatedByBlock;
   for (PHINode *phi : unannotatedPhis) {
     if (invalidOffsets.count(phi) != 0 || knownOffsets.count(phi) == 0) {
       continue;
@@ -683,11 +688,13 @@ void coalesceRegisterSlicePhis(
         phi->getNumIncomingValues() == 0) {
       continue;
     }
-    unannotatedByBlock[phi->getParent()].push_back(
-        SliceInfo{phi, offset, width});
+    auto rankIt = blockRanks.find(phi->getParent());
+    unsigned blockRank =
+        rankIt == blockRanks.end() ? ~0u : rankIt->second;
+    unannotatedByBlock[blockRank].push_back(SliceInfo{phi, offset, width});
   }
-  for (auto &[block, entries] : unannotatedByBlock) {
-    (void)block;
+  for (auto &[blockRankKey, entries] : unannotatedByBlock) {
+    (void)blockRankKey;
     std::vector<std::vector<SliceInfo>> predBuckets;
     for (const SliceInfo &slice : entries) {
       bool placed = false;

@@ -1864,7 +1864,7 @@ bool testKnownExternalUsesSingleIntegerReturn() {
 
   return expect(call != nullptr, "known external fclose call missing") &&
          expect(
-             call->getType()->isIntegerTy(64),
+             call->getType()->isIntegerTy(32),
              "known external fclose was widened to a multi-register return") &&
          verifyOk(module,
                   "module failed verifier after known external return rewrite");
@@ -5405,15 +5405,46 @@ bool testDeadPartialWriteUsesRangeLiveness() {
   // 必须按名字重新取。
   llvm::Function *rewritten =
       module.getFunction("dead_partial_write_range_liveness");
+  // x86-64 低 32 位写会清零高 32 位，所以高半读应直接取自零扩展后的写值，
+  // 不再需要 partial_read 入口回退。
+  bool highReadFoldedFromZeroExtendedWrite = false;
+  if (rewritten != nullptr) {
+    for (llvm::Instruction &inst : llvm::instructions(*rewritten)) {
+      auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst);
+      if (store == nullptr || store->getPointerOperand() != sink) {
+        continue;
+      }
+      llvm::Value *value = store->getValueOperand();
+      if (auto *call = llvm::dyn_cast<llvm::CallInst>(value)) {
+        if (call->getCalledFunction() != nullptr &&
+            call->getCalledFunction()->getName().starts_with(
+                "notdec.reg.extract.")) {
+          auto *extracted =
+              llvm::dyn_cast_or_null<llvm::ConstantInt>(
+                  call->getArgOperand(0));
+          auto *offset =
+              llvm::dyn_cast_or_null<llvm::ConstantInt>(
+                  call->getArgOperand(1));
+          highReadFoldedFromZeroExtendedWrite =
+              extracted != nullptr && offset != nullptr &&
+              extracted->getZExtValue() == 7 &&
+              offset->getZExtValue() == 32;
+        }
+      } else if (auto *constant = llvm::dyn_cast<llvm::ConstantInt>(value)) {
+        highReadFoldedFromZeroExtendedWrite = constant->isZero();
+      }
+    }
+  }
   return expect(summary.DeadStoresRemoved >= 1,
                 "dead low partial write was not removed") &&
          expect(rewritten == nullptr || !hasPartialWriteCall(*rewritten),
                 "dead low partial write helper remained") &&
-         // 高半部分从没被写过，它的值就是入口值：保留成入口寄存器读，不是 unknown。
-         // （可能有两份重复读：两遍改写各建了一次，后续可以再合并。）
          expect(rewritten == nullptr ||
-                    countPartialReadCalls(*rewritten, rax, 32, 32) >= 1,
-                "high partial read is missing after entry raw read fallback") &&
+                    countPartialReadCalls(*rewritten, rax, 32, 32) == 0,
+                "high half still fell back to a partial read") &&
+         expect(rewritten == nullptr ||
+                    highReadFoldedFromZeroExtendedWrite,
+                "high half was not folded from the zero-extended low write") &&
          verifyOk(module,
                   "module failed verifier after partial write liveness test");
 }
@@ -7418,34 +7449,42 @@ bool testMixedCallBoundaryAttributesUnknownToCallee() {
       notdec::bin2llvm::countRemainingUnknownValues(module);
 
   bool reasonAttributed = false;
-  bool calleeAttributed = false;
+  bool callEffectReadPresent = false;
   if (rewritten != nullptr) {
     for (llvm::Instruction &inst : llvm::instructions(*rewritten)) {
       auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
-      if (call == nullptr || call->getCalledFunction() == nullptr ||
-          !call->getCalledFunction()->getName().starts_with("notdec.unknown.")) {
+      auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst);
+      llvm::MDNode *source = nullptr;
+      if (load != nullptr) {
+        source = load->getMetadata(
+            "notdec.register.summary_ssa.call_effect_read");
+      } else if (call != nullptr && call->getCalledFunction() != nullptr &&
+                 call->getCalledFunction()->getName().starts_with(
+                     "notdec.partial_read.")) {
+        source = call->getMetadata(
+            "notdec.register.summary_ssa.call_effect_read");
+      }
+      if (source == nullptr) {
         continue;
       }
-      if (llvm::MDNode *source = call->getMetadata("notdec.unknown.source")) {
-        for (const llvm::MDOperand &operand : source->operands()) {
-          auto *text = llvm::dyn_cast_or_null<llvm::MDString>(operand.get());
-          if (text == nullptr) {
-            continue;
-          }
-          reasonAttributed |= text->getString() == "reason=call_effect_mixed";
-          calleeAttributed |= text->getString() == "callee=mixed_rdi_callee";
+      callEffectReadPresent = true;
+      for (const llvm::MDOperand &operand : source->operands()) {
+        auto *text = llvm::dyn_cast_or_null<llvm::MDString>(operand.get());
+        if (text == nullptr) {
+          continue;
         }
+        reasonAttributed |= text->getString() == "reason=call_effect_mixed";
       }
     }
   }
 
   return expect(rewritten != nullptr, "mixed call caller missing") &&
          expect(reasonAttributed,
-                "mixed call boundary unknown was not attributed to the call") &&
-         expect(calleeAttributed,
-                "mixed call boundary unknown did not name the callee") &&
-         expect(counts.count("call_effect_mixed:mixed_rdi_callee:RDI") != 0,
-                "remaining unknown tally did not group by mixed call callee") &&
+                "mixed call boundary read was not attributed to the call") &&
+         expect(callEffectReadPresent,
+                "mixed call boundary did not fall back to a register read") &&
+         expect(counts.count("call_effect_mixed:mixed_rdi_callee:RDI") == 0,
+                "mixed call boundary still produced an unknown value") &&
          verifyOk(module,
                   "module failed verifier after unknown attribution test");
 }
@@ -7676,6 +7715,133 @@ bool testX64Low32WriteKeepsZeroExtension() {
          verifyOk(module, "module failed verifier after low32 zero extension");
 }
 
+// Coalesced group creation/naming must follow function block order, not
+// pointer-keyed block map order.
+bool testPhiCoalescingOrdersGroupsByBlockOrder() {
+  llvm::LLVMContext context;
+  llvm::Module module("summary-ssa-phi-coalesce-order", context);
+  attachTestAbi(module);
+  auto *i1Type = llvm::Type::getInt1Ty(context);
+  auto *i8Type = llvm::Type::getInt8Ty(context);
+  auto *i16Type = llvm::Type::getInt16Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *voidType = llvm::Type::getVoidTy(context);
+  auto *sink = new llvm::GlobalVariable(
+      module, i8Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "phi_order_sink");
+
+  llvm::Function *function = llvm::Function::Create(
+      llvm::FunctionType::get(voidType, {i1Type, i1Type, i64Type, i64Type},
+                              false),
+      llvm::GlobalValue::ExternalLinkage, "phi_coalesce_order", module);
+  // Create A blocks before B blocks so pointer order is A < B.
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::BasicBlock *leftA =
+      llvm::BasicBlock::Create(context, "leftA", function);
+  llvm::BasicBlock *rightA =
+      llvm::BasicBlock::Create(context, "rightA", function);
+  llvm::BasicBlock *mergeA =
+      llvm::BasicBlock::Create(context, "mergeA", function);
+  llvm::BasicBlock *leftB =
+      llvm::BasicBlock::Create(context, "leftB", function);
+  llvm::BasicBlock *rightB =
+      llvm::BasicBlock::Create(context, "rightB", function);
+  llvm::BasicBlock *mergeB =
+      llvm::BasicBlock::Create(context, "mergeB", function);
+
+  auto makePhiMetadata = [&](const char *name, uint64_t offset) {
+    llvm::Metadata *fields[] = {
+        llvm::MDString::get(context, std::string("name=") + name),
+        llvm::ConstantAsMetadata::get(
+            llvm::ConstantInt::get(i64Type, offset))};
+    return llvm::MDNode::get(context, fields);
+  };
+  auto emitSplit = [&](llvm::BasicBlock *block, llvm::BasicBlock *target,
+                       llvm::Value *source, const char *prefix) {
+    llvm::IRBuilder<> builder(block);
+    llvm::Value *lo = builder.CreateTrunc(
+        source, i8Type, (std::string(prefix) + ".lo").c_str());
+    llvm::Value *shifted = builder.CreateLShr(
+        source, llvm::ConstantInt::get(i16Type, 8),
+        (std::string(prefix) + ".shr").c_str());
+    llvm::Value *hi = builder.CreateTrunc(
+        shifted, i8Type, (std::string(prefix) + ".hi").c_str());
+    builder.CreateBr(target);
+    return std::pair<llvm::Value *, llvm::Value *>(lo, hi);
+  };
+  auto emitMerge = [&](llvm::BasicBlock *merge, llvm::BasicBlock *left,
+                       llvm::BasicBlock *right,
+                       std::pair<llvm::Value *, llvm::Value *> leftValues,
+                       std::pair<llvm::Value *, llvm::Value *> rightValues,
+                       const char *prefix) {
+    llvm::IRBuilder<> builder(merge);
+    llvm::PHINode *p0 = builder.CreatePHI(
+        i8Type, 2, (std::string(prefix) + ".range_summary_ssa").c_str());
+    llvm::PHINode *p1 = builder.CreatePHI(
+        i8Type, 2, (std::string(prefix) + ".range_summary_ssa.1").c_str());
+    p0->addIncoming(leftValues.first, left);
+    p0->addIncoming(rightValues.first, right);
+    p1->addIncoming(leftValues.second, left);
+    p1->addIncoming(rightValues.second, right);
+    p0->setMetadata("notdec.register.summary_ssa.phi",
+                    makePhiMetadata("RAX", 0));
+    p1->setMetadata("notdec.register.summary_ssa.phi",
+                    makePhiMetadata("RAX", 8));
+    llvm::Value *combined =
+        builder.CreateAdd(p0, p1, (std::string(prefix) + ".sum").c_str());
+    builder.CreateStore(combined, sink);
+  };
+
+  llvm::IRBuilder<> entryBuilder(entry);
+  llvm::Value *sourceA = entryBuilder.CreateTrunc(
+      function->getArg(2), i16Type, "source.a");
+  llvm::Value *sourceB = entryBuilder.CreateTrunc(
+      function->getArg(3), i16Type, "source.b");
+  entryBuilder.CreateCondBr(function->getArg(0), leftA, rightA);
+  auto leftAValues = emitSplit(leftA, mergeA, sourceA, "leftA");
+  auto rightAValues = emitSplit(rightA, mergeA, sourceB, "rightA");
+  emitMerge(mergeA, leftA, rightA, leftAValues, rightAValues, "RAX");
+  llvm::IRBuilder<> mergeABuilder(mergeA);
+  mergeABuilder.CreateCondBr(function->getArg(1), leftB, rightB);
+  auto leftBValues = emitSplit(leftB, mergeB, sourceA, "leftB");
+  auto rightBValues = emitSplit(rightB, mergeB, sourceB, "rightB");
+  emitMerge(mergeB, leftB, rightB, leftBValues, rightBValues, "RAX");
+  llvm::IRBuilder<> mergeBBuilder(mergeB);
+  mergeBBuilder.CreateRetVoid();
+
+  // Move mergeB before mergeA so IR block order differs from pointer order.
+  mergeB->moveBefore(mergeA);
+
+  auto summary = notdec::bin2llvm::runNativeRegisterPostRewritePeephole(module);
+
+  auto findWidePhi = [&](llvm::BasicBlock *block) -> llvm::PHINode * {
+    for (llvm::Instruction &inst : *block) {
+      auto *phi = llvm::dyn_cast<llvm::PHINode>(&inst);
+      if (phi != nullptr && phi->getType() == i16Type &&
+          phi->getMetadata("notdec.register.summary_ssa.phi") != nullptr) {
+        return phi;
+      }
+    }
+    return nullptr;
+  };
+  llvm::PHINode *wideB = findWidePhi(mergeB);
+  llvm::PHINode *wideA = findWidePhi(mergeA);
+  return expect(summary.PhiGroupsCoalesced == 2,
+                "expected two coalesced PHI groups") &&
+         expect(wideB != nullptr && wideA != nullptr,
+                "coalesced wide PHIs are missing") &&
+         expect(wideB != nullptr &&
+                    wideB->getName() == "RAX.coalesced_ssa",
+                "first IR block did not receive the base coalesced name") &&
+         expect(wideA != nullptr &&
+                    wideA->getName().starts_with("RAX.coalesced_ssa") &&
+                    wideA->getName() != "RAX.coalesced_ssa",
+                "later IR block did not receive the suffixed name") &&
+         verifyOk(module,
+                  "module failed verifier after phi coalescing order test");
+}
+
 } // namespace
 
 
@@ -7809,5 +7975,6 @@ int main() {
   ok &= testFinalCleanupLowersValueRangeHelpers();
   ok &= testEraseDeadUnknownValueCalls();
   ok &= testMixedCallBoundaryAttributesUnknownToCallee();
+  ok &= testPhiCoalescingOrdersGroupsByBlockOrder();
   return ok ? 0 : 1;
 }

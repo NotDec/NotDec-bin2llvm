@@ -6,6 +6,58 @@ namespace notdec::bin2llvm {
 bool sameBlockComesBefore(const llvm::Instruction *A,
                           const llvm::Instruction *B);
 
+namespace {
+
+bool rangeKeyLessByCreation(
+    const RegisterRangeKey &lhs, const RegisterRangeKey &rhs,
+    const llvm::DenseMap<llvm::GlobalVariable *, unsigned> &unitRanks) {
+  auto lhsRank = unitRanks.find(lhs.Global);
+  auto rhsRank = unitRanks.find(rhs.Global);
+  unsigned lhsValue =
+      lhsRank == unitRanks.end() ? ~0u : lhsRank->second;
+  unsigned rhsValue =
+      rhsRank == unitRanks.end() ? ~0u : rhsRank->second;
+  if (lhsValue != rhsValue) {
+    return lhsValue < rhsValue;
+  }
+  if (lhs.BitOffset != rhs.BitOffset) {
+    return lhs.BitOffset < rhs.BitOffset;
+  }
+  if (lhs.BitWidth != rhs.BitWidth) {
+    return lhs.BitWidth < rhs.BitWidth;
+  }
+  if (lhs.Global == rhs.Global) {
+    return false;
+  }
+  if (lhs.Global == nullptr || rhs.Global == nullptr) {
+    return lhs.Global == nullptr;
+  }
+  return lhs.Global->getName() < rhs.Global->getName();
+}
+
+} // namespace
+
+llvm::SmallVector<llvm::BasicBlock *, 8>
+FunctionBuilder::orderedPredecessors(llvm::BasicBlock &block) const {
+  llvm::SmallVector<llvm::BasicBlock *, 8> preds;
+  for (llvm::BasicBlock *pred : llvm::predecessors(&block)) {
+    preds.push_back(pred);
+  }
+  std::stable_sort(
+      preds.begin(), preds.end(),
+      [&](llvm::BasicBlock *lhs, llvm::BasicBlock *rhs) {
+        auto lhsIt = BlockRanks.find(lhs);
+        auto rhsIt = BlockRanks.find(rhs);
+        unsigned lhsRank = lhsIt == BlockRanks.end() ? ~0u : lhsIt->second;
+        unsigned rhsRank = rhsIt == BlockRanks.end() ? ~0u : rhsIt->second;
+        if (lhsRank != rhsRank) {
+          return lhsRank < rhsRank;
+        }
+        return lhs->getName() < rhs->getName();
+      });
+  return preds;
+}
+
 bool FunctionBuilder::rangesOverlap(const RegisterRangeKey &lhs,
                      const RegisterRangeKey &rhs) const {
     if (lhs.Global != rhs.Global) {
@@ -771,7 +823,7 @@ llvm::Value *FunctionBuilder::completeRangePhi(llvm::BasicBlock &block,
     // 非法 phi（实测 tmux 上偶发 verifier 报 "multiple entries for the same basic
     // block with different incoming values"，是随堆布局变化的偶发失败）。
     llvm::SmallDenseMap<llvm::BasicBlock *, llvm::Value *, 4> appendedIncoming;
-    for (llvm::BasicBlock *pred : llvm::predecessors(&block)) {
+    for (llvm::BasicBlock *pred : orderedPredecessors(block)) {
       unsigned requiredCount = ++requiredIncoming[pred];
       if (existingIncoming[pred] >= requiredCount) {
         continue;
@@ -899,15 +951,26 @@ void FunctionBuilder::finalizePendingPhis() {
           }
         }
       }
-      // Preserve the original std::map<BlockRangeKey, ...> iteration order:
-      // PHI completion order affects generated instruction order/names.
+      // PHI completion order affects generated instruction order/names.  Sort
+      // by IR block order and deterministic register range order instead of
+      // pointer order (DenseMap/std::map pointer keys vary with allocator and
+      // ASLR).  BlockRanks/UnitCreationRanks are cached once per builder.
       std::sort(rangeWork.begin(), rangeWork.end(),
-                [](const BlockRangeKey &lhs, const BlockRangeKey &rhs) {
+                [&](const BlockRangeKey &lhs, const BlockRangeKey &rhs) {
                   if (lhs.first != rhs.first) {
-                    return std::less<llvm::BasicBlock *>{}(lhs.first,
-                                                           rhs.first);
+                    auto lhsIt = BlockRanks.find(lhs.first);
+                    auto rhsIt = BlockRanks.find(rhs.first);
+                    unsigned lhsRank =
+                        lhsIt == BlockRanks.end() ? ~0u : lhsIt->second;
+                    unsigned rhsRank =
+                        rhsIt == BlockRanks.end() ? ~0u : rhsIt->second;
+                    if (lhsRank != rhsRank) {
+                      return lhsRank < rhsRank;
+                    }
+                    return lhs.first->getName() < rhs.first->getName();
                   }
-                  return lhs.second < rhs.second;
+                  return rangeKeyLessByCreation(lhs.second, rhs.second,
+                                                UnitCreationRanks);
                 });
       for (const BlockRangeKey &key : rangeWork) {
         llvm::PHINode *phi =
@@ -926,9 +989,14 @@ void FunctionBuilder::finalizePendingPhis() {
 }
 
 void FunctionBuilder::eraseDeadPhis() {
-    std::vector<llvm::PHINode *> phis(DeadPhis.begin(), DeadPhis.end());
-    std::sort(phis.begin(), phis.end(),
-              std::less<llvm::PHINode *>{});
+    std::vector<llvm::PHINode *> phis;
+    for (llvm::Instruction &inst : llvm::instructions(Function)) {
+      if (auto *phi = llvm::dyn_cast<llvm::PHINode>(&inst)) {
+        if (DeadPhis.count(phi) != 0) {
+          phis.push_back(phi);
+        }
+      }
+    }
     for (llvm::PHINode *phi : phis) {
       if (phi->use_empty()) {
         phi->eraseFromParent();
@@ -1643,7 +1711,13 @@ void FunctionBuilder::emitLocalCallEvidence(llvm::CallBase &call) {
       }
     }
 
-    for (const RegisterRangeKey &range : wanted) {
+    std::vector<RegisterRangeKey> orderedWanted(wanted.begin(), wanted.end());
+    std::sort(orderedWanted.begin(), orderedWanted.end(),
+              [&](const RegisterRangeKey &lhs,
+                  const RegisterRangeKey &rhs) {
+                return rangeKeyLessByCreation(lhs, rhs, UnitCreationRanks);
+              });
+    for (const RegisterRangeKey &range : orderedWanted) {
       if (!EmittedCallEvidence
                .insert(CallRangeEvidenceKey{&call, range})
                .second) {
