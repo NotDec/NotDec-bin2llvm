@@ -4836,6 +4836,529 @@ bool testLocalLargeBasicBlockOrdering() {
                         "module failed verifier after large-block ordering");
 }
 
+unsigned countSelectInsts(const llvm::Function &function) {
+  unsigned count = 0;
+  for (const llvm::Instruction &inst : llvm::instructions(function)) {
+    if (llvm::isa<llvm::SelectInst>(inst)) {
+      ++count;
+    }
+  }
+  return count;
+}
+
+bool hasCttzStoreToGlobal(const llvm::Function &function,
+                          llvm::GlobalVariable *global) {
+  for (const llvm::Instruction &inst : llvm::instructions(function)) {
+    auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst);
+    if (store == nullptr ||
+        store->getPointerOperand()->stripPointerCasts() != global) {
+      continue;
+    }
+    auto *call = llvm::dyn_cast<llvm::CallInst>(store->getValueOperand());
+    if (call != nullptr && call->getCalledFunction() != nullptr &&
+        call->getCalledFunction()->getIntrinsicID() ==
+            llvm::Intrinsic::cttz) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// 正例 1：复现 Os/factor::prime2_p 的 128-bit 减法链（RDI != 0 且
+// RSI - 1 == 0 => RDI + sext(RSI == 0) != 0）。bb_372f 的 bsf 零源守卫
+// select 必须被消去，结果直接取 cttz，且 @RCX 不再留下入口边界读。
+bool testDominatedBitscanZeroGuardPrime2Chain() {
+  llvm::LLVMContext context;
+  llvm::Module module("local-ssa-bitscan-prime2-chain", context);
+  attachTestAbiWithInputs(module, {"RDI", "RSI", "RCX"});
+  auto *i64 = llvm::Type::getInt64Ty(context);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rsi = createRegisterGlobal(module, "RSI");
+  llvm::GlobalVariable *rcx = createRegisterGlobal(module, "RCX");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "bitscan_prime2_sink");
+  auto *functionType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *function = llvm::Function::Create(
+      functionType, llvm::GlobalValue::InternalLinkage,
+      "bitscan_prime2_user", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::BasicBlock *bb3716 =
+      llvm::BasicBlock::Create(context, "bb_3716", function);
+  llvm::BasicBlock *bb36d9 =
+      llvm::BasicBlock::Create(context, "bb_36d9", function);
+  llvm::BasicBlock *bb36f5 =
+      llvm::BasicBlock::Create(context, "bb_36f5", function);
+  llvm::BasicBlock *bb372f =
+      llvm::BasicBlock::Create(context, "bb_372f", function);
+  llvm::BasicBlock *done =
+      llvm::BasicBlock::Create(context, "done", function);
+
+  llvm::IRBuilder<> builder(entry);
+  llvm::Value *rdiArg = loadRegister(builder, rdi, "RDI", "RDI.arg");
+  llvm::Value *rsiArg = loadRegister(builder, rsi, "RSI", "RSI.arg");
+  llvm::Value *entryZero = builder.CreateICmpEQ(
+      rdiArg, llvm::ConstantInt::get(i64, 0), "entry.iszero");
+  builder.CreateCondBr(entryZero, bb3716, bb36d9);
+
+  builder.SetInsertPoint(bb3716);
+  builder.CreateStore(llvm::ConstantInt::get(i64, 0), sink);
+  builder.CreateBr(done);
+
+  builder.SetInsertPoint(bb36d9);
+  llvm::Value *rsiZero = builder.CreateICmpEQ(
+      rsiArg, llvm::ConstantInt::get(i64, 0), "rsi.iszero");
+  llvm::Value *neg = builder.CreateSExt(rsiZero, i64, "neg");
+  llvm::Value *hi = builder.CreateAdd(rdiArg, neg, "hi");
+  llvm::Value *lo = builder.CreateAdd(
+      rsiArg, llvm::ConstantInt::get(i64, -1), "lo");
+  llvm::Value *loZero = builder.CreateICmpEQ(
+      lo, llvm::ConstantInt::get(i64, 0), "lo.iszero");
+  builder.CreateCondBr(loZero, bb372f, bb36f5);
+
+  builder.SetInsertPoint(bb36f5);
+  builder.CreateStore(llvm::ConstantInt::get(i64, 1), sink);
+  builder.CreateBr(done);
+
+  builder.SetInsertPoint(bb372f);
+  llvm::Value *oldDestination =
+      loadRegister(builder, rcx, "RCX", "RCX.entry");
+  llvm::Value *hiZero = builder.CreateICmpEQ(
+      hi, llvm::ConstantInt::get(i64, 0), "hi.iszero");
+  llvm::Function *cttz = llvm::Intrinsic::getOrInsertDeclaration(
+      &module, llvm::Intrinsic::cttz, {i64});
+  llvm::Value *index = builder.CreateCall(
+      cttz, {hi, llvm::ConstantInt::getTrue(context)}, "cttz.index");
+  llvm::Value *destination = builder.CreateSelect(
+      hiZero, oldDestination, index, "bitscan.dst");
+  builder.CreateStore(destination, sink);
+  builder.CreateBr(done);
+
+  builder.SetInsertPoint(done);
+  builder.CreateRetVoid();
+
+  (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  llvm::Function *rewritten = module.getFunction("bitscan_prime2_user");
+  bool ok = expect(rewritten != nullptr, "prime2 bitscan user missing");
+  if (rewritten == nullptr) {
+    return false;
+  }
+  ok &= expect(countSelectInsts(*rewritten) == 0,
+               "prime2 bitscan zero-source select was not eliminated");
+  ok &= expect(!hasBoundaryForUnit(
+                   *rewritten,
+                   notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, rcx),
+               "prime2 bitscan case kept RCX in may_use_entry");
+  ok &= expect(hasCttzStoreToGlobal(*rewritten, sink),
+               "prime2 bitscan result is not directly cttz");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after prime2 bitscan guard test");
+}
+
+// 正例 2：RDI != 0 直接支配守卫 select(RDI == 0, RCX, cttz(RDI))，
+// select 必须消去且 @RCX 不再留下入口边界读。
+bool testDominatedBitscanZeroGuardDirectDominance() {
+  llvm::LLVMContext context;
+  llvm::Module module("local-ssa-bitscan-direct-dominance", context);
+  attachTestAbiWithInputs(module, {"RDI", "RCX"});
+  auto *i64 = llvm::Type::getInt64Ty(context);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rcx = createRegisterGlobal(module, "RCX");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "bitscan_direct_sink");
+  auto *zeroSink = new llvm::GlobalVariable(
+      module, i64, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "bitscan_direct_zero_sink");
+  auto *functionType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *function = llvm::Function::Create(
+      functionType, llvm::GlobalValue::InternalLinkage,
+      "bitscan_direct_user", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::BasicBlock *zeroBlock =
+      llvm::BasicBlock::Create(context, "zero", function);
+  llvm::BasicBlock *nonzeroBlock =
+      llvm::BasicBlock::Create(context, "nonzero", function);
+  llvm::BasicBlock *done =
+      llvm::BasicBlock::Create(context, "done", function);
+
+  llvm::IRBuilder<> builder(entry);
+  llvm::Value *arg = loadRegister(builder, rdi, "RDI", "arg");
+  llvm::Value *argZero = builder.CreateICmpEQ(
+      arg, llvm::ConstantInt::get(i64, 0), "arg.iszero");
+  builder.CreateCondBr(argZero, zeroBlock, nonzeroBlock);
+
+  builder.SetInsertPoint(zeroBlock);
+  builder.CreateStore(llvm::ConstantInt::get(i64, 0), zeroSink);
+  builder.CreateBr(done);
+
+  builder.SetInsertPoint(nonzeroBlock);
+  llvm::Value *oldDestination =
+      loadRegister(builder, rcx, "RCX", "RCX.entry");
+  llvm::Value *againZero = builder.CreateICmpEQ(
+      arg, llvm::ConstantInt::get(i64, 0), "again.iszero");
+  llvm::Function *cttz = llvm::Intrinsic::getOrInsertDeclaration(
+      &module, llvm::Intrinsic::cttz, {i64});
+  llvm::Value *index = builder.CreateCall(
+      cttz, {arg, llvm::ConstantInt::getTrue(context)}, "cttz.index");
+  llvm::Value *destination = builder.CreateSelect(
+      againZero, oldDestination, index, "bitscan.dst");
+  builder.CreateStore(destination, sink);
+  builder.CreateBr(done);
+
+  builder.SetInsertPoint(done);
+  builder.CreateRetVoid();
+
+  (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  llvm::Function *rewritten = module.getFunction("bitscan_direct_user");
+  bool ok = expect(rewritten != nullptr, "direct bitscan user missing");
+  if (rewritten == nullptr) {
+    return false;
+  }
+  ok &= expect(countSelectInsts(*rewritten) == 0,
+               "direct-dominance bitscan select was not eliminated");
+  ok &= expect(!hasBoundaryForUnit(
+                   *rewritten,
+                   notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, rcx),
+               "direct-dominance bitscan case kept RCX in may_use_entry");
+  ok &= expect(hasCttzStoreToGlobal(*rewritten, sink),
+               "direct bitscan result is not directly cttz");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after direct-dominance bitscan test");
+}
+
+// 负例：汇聚块双前驱与条件不蕴含非零（RSI - 1 != 0 分支）都不得化简，
+// select 与 @RCX 入口边界（may_use_entry）必须完整保留。
+bool testDominatedBitscanZeroGuardNegativeCases() {
+  llvm::LLVMContext context;
+  llvm::Module module("local-ssa-bitscan-negative", context);
+  attachTestAbiWithInputs(module, {"RDI", "RSI", "RCX"});
+  auto *i64 = llvm::Type::getInt64Ty(context);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rsi = createRegisterGlobal(module, "RSI");
+  llvm::GlobalVariable *rcx = createRegisterGlobal(module, "RCX");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "bitscan_negative_sink");
+  auto *functionType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *cttz = llvm::Intrinsic::getOrInsertDeclaration(
+      &module, llvm::Intrinsic::cttz, {i64});
+
+  // 负例 A：两条路径在 merge 汇聚；任一路径都不能把守卫条件变成常量。
+  llvm::Function *convergent = llvm::Function::Create(
+      functionType, llvm::GlobalValue::InternalLinkage,
+      "bitscan_negative_convergent_user", module);
+  llvm::BasicBlock *cEntry =
+      llvm::BasicBlock::Create(context, "entry", convergent);
+  llvm::BasicBlock *cLeft =
+      llvm::BasicBlock::Create(context, "left", convergent);
+  llvm::BasicBlock *cRight =
+      llvm::BasicBlock::Create(context, "right", convergent);
+  llvm::BasicBlock *cMerge =
+      llvm::BasicBlock::Create(context, "merge", convergent);
+  llvm::BasicBlock *cDone =
+      llvm::BasicBlock::Create(context, "done", convergent);
+  llvm::IRBuilder<> cBuilder(cEntry);
+  llvm::Value *cRdi = loadRegister(cBuilder, rdi, "RDI", "c.rdi");
+  llvm::Value *cRsi = loadRegister(cBuilder, rsi, "RSI", "c.rsi");
+  llvm::Value *cRsiZero = cBuilder.CreateICmpEQ(
+      cRsi, llvm::ConstantInt::get(i64, 0), "c.rsi.iszero");
+  llvm::Value *cNeg = cBuilder.CreateSExt(cRsiZero, i64, "c.neg");
+  llvm::Value *cHi = cBuilder.CreateAdd(cRdi, cNeg, "c.hi");
+  llvm::Value *cBranch = cBuilder.CreateICmpEQ(
+      cRdi, llvm::ConstantInt::get(i64, 0), "c.rdi.iszero");
+  cBuilder.CreateCondBr(cBranch, cLeft, cRight);
+  cBuilder.SetInsertPoint(cLeft);
+  cBuilder.CreateStore(llvm::ConstantInt::get(i64, 0), sink);
+  cBuilder.CreateBr(cMerge);
+  cBuilder.SetInsertPoint(cRight);
+  cBuilder.CreateStore(llvm::ConstantInt::get(i64, 1), sink);
+  cBuilder.CreateBr(cMerge);
+  cBuilder.SetInsertPoint(cMerge);
+  llvm::Value *cOld = loadRegister(cBuilder, rcx, "RCX", "c.RCX.entry");
+  llvm::Value *cHiZero = cBuilder.CreateICmpEQ(
+      cHi, llvm::ConstantInt::get(i64, 0), "c.hi.iszero");
+  llvm::Value *cIndex = cBuilder.CreateCall(
+      cttz, {cHi, llvm::ConstantInt::getTrue(context)}, "c.cttz.index");
+  llvm::Value *cDst =
+      cBuilder.CreateSelect(cHiZero, cOld, cIndex, "c.bitscan.dst");
+  cBuilder.CreateStore(cDst, sink);
+  cBuilder.CreateBr(cDone);
+  cBuilder.SetInsertPoint(cDone);
+  cBuilder.CreateRetVoid();
+
+  // 负例 B：分支只见证 RSI - 1 != 0，不能推出 hi 非零。
+  llvm::Function *loNe = llvm::Function::Create(
+      functionType, llvm::GlobalValue::InternalLinkage,
+      "bitscan_negative_lo_ne_user", module);
+  llvm::BasicBlock *lEntry =
+      llvm::BasicBlock::Create(context, "entry", loNe);
+  llvm::BasicBlock *lGuarded =
+      llvm::BasicBlock::Create(context, "guarded", loNe);
+  llvm::BasicBlock *lOther =
+      llvm::BasicBlock::Create(context, "other", loNe);
+  llvm::BasicBlock *lDone =
+      llvm::BasicBlock::Create(context, "done", loNe);
+  llvm::IRBuilder<> lBuilder(lEntry);
+  llvm::Value *lRdi = loadRegister(lBuilder, rdi, "RDI", "l.rdi");
+  llvm::Value *lRsi = loadRegister(lBuilder, rsi, "RSI", "l.rsi");
+  llvm::Value *lLo = lBuilder.CreateAdd(
+      lRsi, llvm::ConstantInt::get(i64, -1), "l.lo");
+  llvm::Value *lLoNonZero = lBuilder.CreateICmpNE(
+      lLo, llvm::ConstantInt::get(i64, 0), "l.lo.nonzero");
+  lBuilder.CreateCondBr(lLoNonZero, lGuarded, lOther);
+  lBuilder.SetInsertPoint(lOther);
+  lBuilder.CreateStore(llvm::ConstantInt::get(i64, 0), sink);
+  lBuilder.CreateBr(lDone);
+  lBuilder.SetInsertPoint(lGuarded);
+  llvm::Value *lOld = loadRegister(lBuilder, rcx, "RCX", "l.RCX.entry");
+  llvm::Value *lRsiZero = lBuilder.CreateICmpEQ(
+      lRsi, llvm::ConstantInt::get(i64, 0), "l.rsi.iszero");
+  llvm::Value *lNeg = lBuilder.CreateSExt(lRsiZero, i64, "l.neg");
+  llvm::Value *lHi = lBuilder.CreateAdd(lRdi, lNeg, "l.hi");
+  llvm::Value *lHiZero = lBuilder.CreateICmpEQ(
+      lHi, llvm::ConstantInt::get(i64, 0), "l.hi.iszero");
+  llvm::Value *lIndex = lBuilder.CreateCall(
+      cttz, {lHi, llvm::ConstantInt::getTrue(context)}, "l.cttz.index");
+  llvm::Value *lDst =
+      lBuilder.CreateSelect(lHiZero, lOld, lIndex, "l.bitscan.dst");
+  lBuilder.CreateStore(lDst, sink);
+  lBuilder.CreateBr(lDone);
+  lBuilder.SetInsertPoint(lDone);
+  lBuilder.CreateRetVoid();
+
+  (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  bool ok = true;
+  for (llvm::StringRef functionName :
+       {"bitscan_negative_convergent_user", "bitscan_negative_lo_ne_user"}) {
+    llvm::Function *rewritten = module.getFunction(functionName);
+    ok &= expect(rewritten != nullptr,
+                 "negative bitscan user function missing");
+    if (rewritten == nullptr) {
+      continue;
+    }
+    ok &= expect(countSelectInsts(*rewritten) == 1,
+                 "negative bitscan case incorrectly eliminated select");
+    ok &= expect(hasBoundaryForUnit(
+                     *rewritten,
+                     notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, rcx),
+                 "negative bitscan case lost RCX may_use_entry boundary");
+  }
+  return ok && verifyOk(
+                   module, "module failed verifier after negative bitscan test");
+}
+
+// 轻量正例：守卫 select 的 icmp 同时被 zext 写入全局/栈使用时，只替换
+// select，icmp 本身及其它使用者必须完整保留。
+bool testDominatedBitscanZeroGuardKeepsSharedCmpUses() {
+  llvm::LLVMContext context;
+  llvm::Module module("local-ssa-bitscan-shared-cmp", context);
+  attachTestAbiWithInputs(module, {"RDI", "RCX"});
+  auto *i64 = llvm::Type::getInt64Ty(context);
+  auto *i8 = llvm::Type::getInt8Ty(context);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rcx = createRegisterGlobal(module, "RCX");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "bitscan_shared_sink");
+  auto *zeroSink = new llvm::GlobalVariable(
+      module, i64, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "bitscan_shared_zero_sink");
+  auto *flagSink = new llvm::GlobalVariable(
+      module, i8, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "bitscan_shared_flag_sink");
+  auto *functionType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *function = llvm::Function::Create(
+      functionType, llvm::GlobalValue::InternalLinkage,
+      "bitscan_shared_cmp_user", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::BasicBlock *zeroBlock =
+      llvm::BasicBlock::Create(context, "zero", function);
+  llvm::BasicBlock *nonzeroBlock =
+      llvm::BasicBlock::Create(context, "nonzero", function);
+  llvm::BasicBlock *done =
+      llvm::BasicBlock::Create(context, "done", function);
+
+  llvm::IRBuilder<> builder(entry);
+  llvm::Value *arg = loadRegister(builder, rdi, "RDI", "arg");
+  llvm::Value *argZero = builder.CreateICmpEQ(
+      arg, llvm::ConstantInt::get(i64, 0), "shared.iszero");
+  llvm::Value *flag =
+      builder.CreateZExt(argZero, i8, "shared.cmp.zext");
+  builder.CreateStore(flag, flagSink);
+  builder.CreateCondBr(argZero, zeroBlock, nonzeroBlock);
+
+  builder.SetInsertPoint(zeroBlock);
+  builder.CreateStore(llvm::ConstantInt::get(i64, 0), zeroSink);
+  builder.CreateBr(done);
+
+  builder.SetInsertPoint(nonzeroBlock);
+  llvm::Value *oldDestination =
+      loadRegister(builder, rcx, "RCX", "RCX.entry");
+  llvm::Function *cttz = llvm::Intrinsic::getOrInsertDeclaration(
+      &module, llvm::Intrinsic::cttz, {i64});
+  llvm::Value *index = builder.CreateCall(
+      cttz, {arg, llvm::ConstantInt::getTrue(context)}, "cttz.index");
+  llvm::Value *destination = builder.CreateSelect(
+      argZero, oldDestination, index, "bitscan.shared.dst");
+  builder.CreateStore(destination, sink);
+  builder.CreateBr(done);
+
+  builder.SetInsertPoint(done);
+  builder.CreateRetVoid();
+
+  (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  llvm::Function *rewritten = module.getFunction("bitscan_shared_cmp_user");
+  bool ok = expect(rewritten != nullptr, "shared-cmp bitscan user missing");
+  if (rewritten == nullptr) {
+    return false;
+  }
+  llvm::ICmpInst *sharedCmp = nullptr;
+  llvm::ZExtInst *sharedZext = nullptr;
+  bool zextStored = false;
+  for (llvm::Instruction &inst : llvm::instructions(*rewritten)) {
+    if (auto *cmp = llvm::dyn_cast<llvm::ICmpInst>(&inst);
+        cmp != nullptr && cmp->getName() == "shared.iszero") {
+      sharedCmp = cmp;
+    }
+    if (auto *zext = llvm::dyn_cast<llvm::ZExtInst>(&inst);
+        zext != nullptr && zext->getName() == "shared.cmp.zext") {
+      sharedZext = zext;
+    }
+    if (auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst);
+        store != nullptr &&
+        store->getPointerOperand()->stripPointerCasts() == flagSink &&
+        llvm::isa<llvm::ZExtInst>(store->getValueOperand())) {
+      zextStored = true;
+    }
+  }
+  ok &= expect(countSelectInsts(*rewritten) == 0,
+               "shared-cmp bitscan select was not eliminated");
+  ok &= expect(sharedCmp != nullptr,
+               "shared-cmp bitscan case erased the condition icmp");
+  ok &= expect(sharedZext != nullptr && sharedCmp != nullptr &&
+                   sharedZext->getOperand(0) == sharedCmp,
+               "shared-cmp bitscan case broke the zext cmp user");
+  ok &= expect(sharedCmp != nullptr && sharedCmp->getNumUses() >= 2,
+               "shared-cmp bitscan case lost other cmp users");
+  ok &= expect(zextStored,
+               "shared-cmp bitscan case lost the stored zext user");
+  ok &= expect(hasCttzStoreToGlobal(*rewritten, sink),
+               "shared-cmp bitscan result is not directly cttz");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after shared-cmp bitscan test");
+}
+
+// 轻量负例：循环头（entry + latch 回边，双前驱）的分支条件不得泄漏到
+// 循环体内（双前驱 body）的 select；select 必须保留。
+bool testDominatedBitscanZeroGuardLoopHeaderNoLeak() {
+  llvm::LLVMContext context;
+  llvm::Module module("local-ssa-bitscan-loop-header", context);
+  attachTestAbiWithInputs(module, {"RDI", "RCX"});
+  auto *i64 = llvm::Type::getInt64Ty(context);
+  auto *i1 = llvm::Type::getInt1Ty(context);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rcx = createRegisterGlobal(module, "RCX");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "bitscan_loop_sink");
+  auto *dispatchCond = new llvm::GlobalVariable(
+      module, i1, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "bitscan_loop_dispatch_cond");
+  auto *latchCond = new llvm::GlobalVariable(
+      module, i1, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "bitscan_loop_latch_cond");
+  auto *functionType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *function = llvm::Function::Create(
+      functionType, llvm::GlobalValue::InternalLinkage,
+      "bitscan_loop_header_user", module);
+  llvm::Function *cttz = llvm::Intrinsic::getOrInsertDeclaration(
+      &module, llvm::Intrinsic::cttz, {i64});
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::BasicBlock *header =
+      llvm::BasicBlock::Create(context, "header", function);
+  llvm::BasicBlock *body =
+      llvm::BasicBlock::Create(context, "body", function);
+  llvm::BasicBlock *dispatch =
+      llvm::BasicBlock::Create(context, "dispatch", function);
+  llvm::BasicBlock *latch =
+      llvm::BasicBlock::Create(context, "latch", function);
+  llvm::BasicBlock *exitBlock =
+      llvm::BasicBlock::Create(context, "exit", function);
+
+  llvm::IRBuilder<> builder(entry);
+  llvm::Value *arg = loadRegister(builder, rdi, "RDI", "loop.rdi");
+  builder.CreateBr(header);
+
+  builder.SetInsertPoint(header);
+  llvm::PHINode *loopValue =
+      builder.CreatePHI(i64, 2, "loop.value");
+  loopValue->addIncoming(arg, entry);
+  llvm::Value *headerCmp = builder.CreateICmpEQ(
+      loopValue, llvm::ConstantInt::get(i64, 0), "loop.header.iszero");
+  builder.CreateCondBr(headerCmp, body, dispatch);
+
+  builder.SetInsertPoint(body);
+  llvm::Value *oldDestination =
+      loadRegister(builder, rcx, "RCX", "loop.RCX.entry");
+  llvm::Value *index = builder.CreateCall(
+      cttz, {loopValue, llvm::ConstantInt::getTrue(context)},
+      "loop.cttz.index");
+  llvm::Value *destination = builder.CreateSelect(
+      headerCmp, oldDestination, index, "loop.bitscan.dst");
+  builder.CreateStore(destination, sink);
+  llvm::Value *bodyNext =
+      builder.CreateAdd(loopValue, llvm::ConstantInt::get(i64, 1),
+                        "loop.body.next");
+  builder.CreateBr(latch);
+
+  builder.SetInsertPoint(dispatch);
+  llvm::Value *dispatchFlag =
+      builder.CreateLoad(i1, dispatchCond, "loop.dispatch.cond");
+  builder.CreateCondBr(dispatchFlag, latch, exitBlock);
+
+  builder.SetInsertPoint(latch);
+  llvm::PHINode *latchValue =
+      builder.CreatePHI(i64, 2, "loop.latch.value");
+  latchValue->addIncoming(bodyNext, body);
+  latchValue->addIncoming(loopValue, dispatch);
+  loopValue->addIncoming(latchValue, latch);
+  llvm::Value *latchFlag =
+      builder.CreateLoad(i1, latchCond, "loop.latch.cond");
+  builder.CreateCondBr(latchFlag, header, body);
+
+  builder.SetInsertPoint(exitBlock);
+  builder.CreateRetVoid();
+
+  (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  llvm::Function *rewritten = module.getFunction("bitscan_loop_header_user");
+  bool ok = expect(rewritten != nullptr, "loop-header bitscan user missing");
+  if (rewritten == nullptr) {
+    return false;
+  }
+  ok &= expect(countSelectInsts(*rewritten) == 1,
+               "loop-header branch condition leaked into loop select");
+  ok &= expect(hasBoundaryForUnit(
+                   *rewritten,
+                   notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, rcx),
+               "loop-header bitscan case lost RCX may_use_entry boundary");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after loop-header bitscan test");
+}
+
 } // namespace
 
 int main() {
@@ -4896,5 +5419,10 @@ int main() {
   ok &= testLocalFpcrSubWidthStoreReadModifyWrite();
   ok &= testLocalFpcrEscapingUseSkipped();
   ok &= testLocalLargeBasicBlockOrdering();
+  ok &= testDominatedBitscanZeroGuardPrime2Chain();
+  ok &= testDominatedBitscanZeroGuardDirectDominance();
+  ok &= testDominatedBitscanZeroGuardNegativeCases();
+  ok &= testDominatedBitscanZeroGuardKeepsSharedCmpUses();
+  ok &= testDominatedBitscanZeroGuardLoopHeaderNoLeak();
   return ok ? 0 : 1;
 }

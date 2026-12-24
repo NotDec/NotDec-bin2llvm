@@ -16,6 +16,7 @@
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/ConstantRange.h"
 #include "llvm/IR/CFG.h"
+#include "llvm/IR/Dominators.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/GlobalVariable.h"
 #include "llvm/IR/InstIterator.h"
@@ -514,6 +515,488 @@ bool correlatedIsEntryBoundaryValue(llvm::Value *value) {
       parseNativeRegisterBoundary(*call);
   return info.has_value() &&
          info->Kind == NativeRegisterBoundaryKind::Entry;
+}
+
+// 支配条件驱动位扫描零源守卫化简：若 select(icmp eq src, 0, old, new) 所在块
+// 的支配路径已经蕴含 src != 0（或 src == 0），则 select 条件在该点恒为常量，
+// 可直接用选定臂替换 select。只替换 select 本身，绝不改写条件 icmp 的其它
+// 使用。路径事实仅来自 domTree 祖先块上"唯一前驱 + 条件分支"的边条件，
+// 深度受限，任何冲突或不满足形态都保守放弃。
+bool simplifyDominatedBitscanZeroGuards(llvm::Function &function) {
+  llvm::SmallVector<llvm::SelectInst *, 16> candidates;
+  for (llvm::BasicBlock &block : function) {
+    for (llvm::Instruction &inst : block) {
+      auto *select = llvm::dyn_cast<llvm::SelectInst>(&inst);
+      if (select == nullptr) {
+        continue;
+      }
+      auto *cmp = llvm::dyn_cast<llvm::ICmpInst>(select->getCondition());
+      if (cmp == nullptr || !cmp->isEquality()) {
+        continue;
+      }
+      llvm::Value *lhs = cmp->getOperand(0);
+      llvm::Value *rhs = cmp->getOperand(1);
+      llvm::Value *subject = nullptr;
+      if (auto *constant = llvm::dyn_cast<llvm::ConstantInt>(lhs);
+          constant != nullptr && constant->isZero()) {
+        subject = rhs;
+      } else if (auto *constant = llvm::dyn_cast<llvm::ConstantInt>(rhs);
+                 constant != nullptr && constant->isZero()) {
+        subject = lhs;
+      } else {
+        continue;
+      }
+      if (subject == nullptr || !subject->getType()->isIntegerTy()) {
+        continue;
+      }
+      candidates.push_back(select);
+    }
+  }
+  if (candidates.empty()) {
+    return false;
+  }
+  llvm::DominatorTree domTree(function);
+  bool changed = false;
+  for (llvm::SelectInst *select : candidates) {
+    // 前序候选可能已擦除某个 select 并 RAUW 更新了这里的 cmp 操作数，
+    // 因此每次从当前 select 条件重新读取 cmp 与 subject，避免缓存悬垂。
+    auto *cmp = llvm::dyn_cast<llvm::ICmpInst>(select->getCondition());
+    if (cmp == nullptr || !cmp->isEquality()) {
+      continue;
+    }
+    llvm::Value *lhs = cmp->getOperand(0);
+    llvm::Value *rhs = cmp->getOperand(1);
+    llvm::Value *subject = nullptr;
+    if (auto *constant = llvm::dyn_cast<llvm::ConstantInt>(lhs);
+        constant != nullptr && constant->isZero()) {
+      subject = rhs;
+    } else if (auto *constant = llvm::dyn_cast<llvm::ConstantInt>(rhs);
+               constant != nullptr && constant->isZero()) {
+      subject = lhs;
+    } else {
+      continue;
+    }
+    if (subject == nullptr || !subject->getType()->isIntegerTy()) {
+      continue;
+    }
+    llvm::BasicBlock *selectBlock = select->getParent();
+    if (!domTree.isReachableFromEntry(selectBlock)) {
+      continue;
+    }
+
+    llvm::DenseMap<llvm::Value *, llvm::APInt> knownEq;
+    llvm::DenseMap<llvm::Value *, llvm::SmallVector<llvm::APInt, 2>> knownNe;
+    bool consistent = true;
+
+    auto insertNe = [&](llvm::Value *value, const llvm::APInt &constant) {
+      if (!consistent) {
+        return false;
+      }
+      if (value == nullptr || !value->getType()->isIntegerTy()) {
+        return true;
+      }
+      if (!llvm::isa<llvm::Instruction>(value) &&
+          !llvm::isa<llvm::Argument>(value)) {
+        return true;
+      }
+      unsigned width = value->getType()->getIntegerBitWidth();
+      if (constant.getBitWidth() != width) {
+        return true;
+      }
+      auto eqIt = knownEq.find(value);
+      if (eqIt != knownEq.end() && eqIt->second == constant) {
+        consistent = false;
+        return false;
+      }
+      auto &list = knownNe[value];
+      for (const llvm::APInt &existing : list) {
+        if (existing == constant) {
+          return true;
+        }
+      }
+      list.push_back(constant);
+      return true;
+    };
+    auto insertEq = [&](llvm::Value *value, const llvm::APInt &constant) {
+      if (!consistent) {
+        return false;
+      }
+      if (value == nullptr || !value->getType()->isIntegerTy()) {
+        return true;
+      }
+      if (!llvm::isa<llvm::Instruction>(value) &&
+          !llvm::isa<llvm::Argument>(value)) {
+        return true;
+      }
+      unsigned width = value->getType()->getIntegerBitWidth();
+      if (constant.getBitWidth() != width) {
+        return true;
+      }
+      auto eqIt = knownEq.find(value);
+      if (eqIt != knownEq.end()) {
+        if (eqIt->second != constant) {
+          consistent = false;
+          return false;
+        }
+      } else {
+        auto neIt = knownNe.find(value);
+        if (neIt != knownNe.end()) {
+          for (const llvm::APInt &existing : neIt->second) {
+            if (existing == constant) {
+              consistent = false;
+              return false;
+            }
+          }
+        }
+        knownEq[value] = constant;
+      }
+      if (!constant.isZero()) {
+        return insertNe(value, llvm::APInt::getZero(constant.getBitWidth()));
+      }
+      return true;
+    };
+    auto recordEqOrNe = [&](llvm::Value *value, bool isEq,
+                            const llvm::APInt &constant) {
+      auto record = [&](llvm::Value *target, const llvm::APInt &c) {
+        return isEq ? insertEq(target, c) : insertNe(target, c);
+      };
+      if (!record(value, constant)) {
+        return false;
+      }
+      auto *bin = llvm::dyn_cast<llvm::BinaryOperator>(value);
+      if (bin == nullptr) {
+        return true;
+      }
+      llvm::Instruction::BinaryOps opcode = bin->getOpcode();
+      if (opcode != llvm::Instruction::Add &&
+          opcode != llvm::Instruction::Sub) {
+        return true;
+      }
+      llvm::Value *opLhs = bin->getOperand(0);
+      llvm::Value *opRhs = bin->getOperand(1);
+      unsigned width = constant.getBitWidth();
+      if (!opLhs->getType()->isIntegerTy() ||
+          static_cast<unsigned>(opLhs->getType()->getIntegerBitWidth()) !=
+              width) {
+        return true;
+      }
+      llvm::Value *subjectValue = nullptr;
+      llvm::APInt transformed = constant;
+      if (opcode == llvm::Instruction::Add) {
+        if (auto *k = llvm::dyn_cast<llvm::ConstantInt>(opRhs);
+            k != nullptr && k->getBitWidth() == width) {
+          subjectValue = opLhs;
+          transformed = constant - k->getValue();
+        } else if (auto *k = llvm::dyn_cast<llvm::ConstantInt>(opLhs);
+                   k != nullptr && k->getBitWidth() == width) {
+          subjectValue = opRhs;
+          transformed = constant - k->getValue();
+        } else {
+          return true;
+        }
+      } else {
+        if (auto *k = llvm::dyn_cast<llvm::ConstantInt>(opRhs);
+            k != nullptr && k->getBitWidth() == width) {
+          subjectValue = opLhs;
+          transformed = constant + k->getValue();
+        } else if (auto *k = llvm::dyn_cast<llvm::ConstantInt>(opLhs);
+                   k != nullptr && k->getBitWidth() == width) {
+          subjectValue = opRhs;
+          transformed = k->getValue() - constant;
+        } else {
+          return true;
+        }
+      }
+      if (subjectValue == nullptr) {
+        return true;
+      }
+      return record(subjectValue, transformed);
+    };
+    auto recordEdgeCondition = [&](llvm::Value *condition, bool edgeTrue) {
+      auto *edgeCmp = llvm::dyn_cast<llvm::ICmpInst>(condition);
+      if (edgeCmp == nullptr ||
+          !edgeCmp->getOperand(0)->getType()->isIntegerTy()) {
+        return true;
+      }
+      llvm::ICmpInst::Predicate pred = edgeCmp->getPredicate();
+      if (!edgeTrue) {
+        pred = llvm::ICmpInst::getInversePredicate(pred);
+      }
+      llvm::Value *edgeLhs = edgeCmp->getOperand(0);
+      llvm::Value *edgeRhs = edgeCmp->getOperand(1);
+      auto *lhsConst = llvm::dyn_cast<llvm::ConstantInt>(edgeLhs);
+      auto *rhsConst = llvm::dyn_cast<llvm::ConstantInt>(edgeRhs);
+      if (rhsConst == nullptr && lhsConst != nullptr) {
+        std::swap(edgeLhs, edgeRhs);
+        std::swap(lhsConst, rhsConst);
+        pred = llvm::ICmpInst::getSwappedPredicate(pred);
+      }
+      if (rhsConst == nullptr || lhsConst != nullptr) {
+        return true;
+      }
+      const llvm::APInt &constant = rhsConst->getValue();
+      switch (pred) {
+      case llvm::ICmpInst::ICMP_EQ:
+        return recordEqOrNe(edgeLhs, /*isEq=*/true, constant);
+      case llvm::ICmpInst::ICMP_NE:
+        return recordEqOrNe(edgeLhs, /*isEq=*/false, constant);
+      case llvm::ICmpInst::ICMP_UGT:
+      case llvm::ICmpInst::ICMP_SGT:
+      case llvm::ICmpInst::ICMP_SLT:
+        if (constant.isZero()) {
+          return insertNe(edgeLhs, llvm::APInt::getZero(constant.getBitWidth()));
+        }
+        return true;
+      default:
+        return true;
+      }
+    };
+
+    llvm::BasicBlock *block = selectBlock;
+    unsigned domDepth = 0;
+    constexpr unsigned kMaxDomWalkDepth = 64;
+    while (consistent && block != nullptr &&
+           block != &function.getEntryBlock() &&
+           domDepth < kMaxDomWalkDepth) {
+      if (llvm::BasicBlock *pred = block->getSinglePredecessor()) {
+        if (pred != block) {
+          if (auto *branch =
+                  llvm::dyn_cast<llvm::BranchInst>(pred->getTerminator());
+              branch != nullptr && branch->isConditional() &&
+              branch->getSuccessor(0) != branch->getSuccessor(1)) {
+            bool edgeTrue = branch->getSuccessor(0) == block;
+            if (!recordEdgeCondition(branch->getCondition(), edgeTrue)) {
+              break;
+            }
+          }
+        }
+      }
+      auto *node = domTree.getNode(block);
+      auto *idom = node == nullptr ? nullptr : node->getIDom();
+      llvm::BasicBlock *parentBlock =
+          idom == nullptr ? nullptr : idom->getBlock();
+      if (parentBlock == nullptr || parentBlock == block) {
+        break;
+      }
+      block = parentBlock;
+      ++domDepth;
+    }
+    if (!consistent) {
+      continue;
+    }
+
+    auto knownNeContains = [&](llvm::Value *value,
+                               const llvm::APInt &constant) {
+      if (value == nullptr) {
+        return false;
+      }
+      auto it = knownNe.find(value);
+      if (it == knownNe.end()) {
+        return false;
+      }
+      for (const llvm::APInt &existing : it->second) {
+        if (existing == constant) {
+          return true;
+        }
+      }
+      return false;
+    };
+    auto evalKnownConst = [&](auto &&self, llvm::Value *value, unsigned depth)
+        -> std::optional<llvm::APInt> {
+      if (value == nullptr || depth > 8 ||
+          !value->getType()->isIntegerTy()) {
+        return std::nullopt;
+      }
+      if (auto *constant = llvm::dyn_cast<llvm::ConstantInt>(value)) {
+        return constant->getValue();
+      }
+      auto eqIt = knownEq.find(value);
+      if (eqIt != knownEq.end()) {
+        return eqIt->second;
+      }
+      if (depth == 8) {
+        return std::nullopt;
+      }
+      if (auto *icmp = llvm::dyn_cast<llvm::ICmpInst>(value)) {
+        auto lhsConst = self(self, icmp->getOperand(0), depth + 1);
+        auto rhsConst = self(self, icmp->getOperand(1), depth + 1);
+        if (lhsConst && rhsConst) {
+          if (lhsConst->getBitWidth() != rhsConst->getBitWidth()) {
+            return std::nullopt;
+          }
+          bool result = llvm::ICmpInst::compare(*lhsConst, *rhsConst,
+                                                icmp->getPredicate());
+          return llvm::APInt(1, result ? 1 : 0);
+        }
+        if (llvm::ICmpInst::isEquality(icmp->getPredicate())) {
+          bool isNe = icmp->getPredicate() == llvm::ICmpInst::ICMP_NE;
+          if (lhsConst &&
+              knownNeContains(icmp->getOperand(1), *lhsConst)) {
+            return llvm::APInt(1, isNe ? 1 : 0);
+          }
+          if (rhsConst &&
+              knownNeContains(icmp->getOperand(0), *rhsConst)) {
+            return llvm::APInt(1, isNe ? 1 : 0);
+          }
+        }
+        return std::nullopt;
+      }
+      if (auto *sext = llvm::dyn_cast<llvm::SExtInst>(value)) {
+        auto operand = self(self, sext->getOperand(0), depth + 1);
+        if (!operand) {
+          return std::nullopt;
+        }
+        unsigned dstWidth = sext->getType()->getIntegerBitWidth();
+        if (operand->getBitWidth() > dstWidth) {
+          return std::nullopt;
+        }
+        return operand->sext(dstWidth);
+      }
+      if (auto *zext = llvm::dyn_cast<llvm::ZExtInst>(value)) {
+        auto operand = self(self, zext->getOperand(0), depth + 1);
+        if (!operand) {
+          return std::nullopt;
+        }
+        unsigned dstWidth = zext->getType()->getIntegerBitWidth();
+        if (operand->getBitWidth() > dstWidth) {
+          return std::nullopt;
+        }
+        return operand->zext(dstWidth);
+      }
+      if (auto *trunc = llvm::dyn_cast<llvm::TruncInst>(value)) {
+        auto operand = self(self, trunc->getOperand(0), depth + 1);
+        if (!operand) {
+          return std::nullopt;
+        }
+        unsigned dstWidth = trunc->getType()->getIntegerBitWidth();
+        if (operand->getBitWidth() < dstWidth) {
+          return std::nullopt;
+        }
+        return operand->trunc(dstWidth);
+      }
+      if (auto *bin = llvm::dyn_cast<llvm::BinaryOperator>(value)) {
+        auto lhsConst = self(self, bin->getOperand(0), depth + 1);
+        auto rhsConst = self(self, bin->getOperand(1), depth + 1);
+        if (!lhsConst || !rhsConst ||
+            lhsConst->getBitWidth() != rhsConst->getBitWidth() ||
+            static_cast<unsigned>(bin->getType()->getIntegerBitWidth()) !=
+                lhsConst->getBitWidth()) {
+          return std::nullopt;
+        }
+        switch (bin->getOpcode()) {
+        case llvm::Instruction::Add:
+          return *lhsConst + *rhsConst;
+        case llvm::Instruction::Sub:
+          return *lhsConst - *rhsConst;
+        case llvm::Instruction::And:
+          return *lhsConst & *rhsConst;
+        case llvm::Instruction::Or:
+          return *lhsConst | *rhsConst;
+        case llvm::Instruction::Xor:
+          return *lhsConst ^ *rhsConst;
+        default:
+          return std::nullopt;
+        }
+      }
+      if (auto *innerSelect = llvm::dyn_cast<llvm::SelectInst>(value)) {
+        auto condition =
+            self(self, innerSelect->getCondition(), depth + 1);
+        if (!condition) {
+          return std::nullopt;
+        }
+        return condition->getBoolValue()
+                   ? self(self, innerSelect->getTrueValue(), depth + 1)
+                   : self(self, innerSelect->getFalseValue(), depth + 1);
+      }
+      return std::nullopt;
+    };
+    auto proveNonZero = [&](auto &&self, llvm::Value *value,
+                            unsigned depth) -> bool {
+      if (value == nullptr || depth > 8 ||
+          !value->getType()->isIntegerTy()) {
+        return false;
+      }
+      if (auto constant = evalKnownConst(evalKnownConst, value, depth)) {
+        return !constant->isZero();
+      }
+      unsigned width = value->getType()->getIntegerBitWidth();
+      if (knownNeContains(value, llvm::APInt::getZero(width))) {
+        return true;
+      }
+      if (depth == 8) {
+        return false;
+      }
+      if (auto *bin = llvm::dyn_cast<llvm::BinaryOperator>(value)) {
+        switch (bin->getOpcode()) {
+        case llvm::Instruction::Add:
+        case llvm::Instruction::Or:
+        case llvm::Instruction::Xor: {
+          if (auto constant = evalKnownConst(
+                  evalKnownConst, bin->getOperand(0), depth + 1);
+              constant && constant->isZero()) {
+            return self(self, bin->getOperand(1), depth + 1);
+          }
+          if (auto constant = evalKnownConst(
+                  evalKnownConst, bin->getOperand(1), depth + 1);
+              constant && constant->isZero()) {
+            return self(self, bin->getOperand(0), depth + 1);
+          }
+          return false;
+        }
+        case llvm::Instruction::Sub: {
+          if (auto constant = evalKnownConst(
+                  evalKnownConst, bin->getOperand(1), depth + 1);
+              constant && constant->isZero()) {
+            return self(self, bin->getOperand(0), depth + 1);
+          }
+          return false;
+        }
+        default:
+          return false;
+        }
+      }
+      if (auto *zext = llvm::dyn_cast<llvm::ZExtInst>(value)) {
+        return self(self, zext->getOperand(0), depth + 1);
+      }
+      if (auto *sext = llvm::dyn_cast<llvm::SExtInst>(value)) {
+        return self(self, sext->getOperand(0), depth + 1);
+      }
+      if (auto *innerSelect = llvm::dyn_cast<llvm::SelectInst>(value)) {
+        auto condition =
+            evalKnownConst(evalKnownConst, innerSelect->getCondition(),
+                           depth + 1);
+        if (!condition) {
+          return false;
+        }
+        return self(self,
+                    condition->getBoolValue()
+                        ? innerSelect->getTrueValue()
+                        : innerSelect->getFalseValue(),
+                    depth + 1);
+      }
+      return false;
+    };
+
+    std::optional<bool> cmpValue;
+    if (auto subjectConst = evalKnownConst(evalKnownConst, subject, 0)) {
+      bool isEq = cmp->getPredicate() == llvm::ICmpInst::ICMP_EQ;
+      cmpValue = isEq ? subjectConst->isZero() : !subjectConst->isZero();
+    } else if (proveNonZero(proveNonZero, subject, 0)) {
+      cmpValue = cmp->getPredicate() == llvm::ICmpInst::ICMP_NE;
+    }
+    if (!cmpValue.has_value()) {
+      continue;
+    }
+    llvm::Value *liveArm =
+        *cmpValue ? select->getTrueValue() : select->getFalseValue();
+    if (liveArm == nullptr) {
+      continue;
+    }
+    select->replaceAllUsesWith(liveArm);
+    select->eraseFromParent();
+    changed = true;
+  }
+  return changed;
 }
 
 // entry 派生判定：穿透 Cast / 含常量操作数的 BinaryOperator /
@@ -1208,6 +1691,17 @@ void runLocalSimplification(llvm::Module &module) {
   functionPasses.addPass(llvm::SimplifyCFGPass());
   for (llvm::Function &function : module) {
     if (!function.isDeclaration()) {
+      functionPasses.run(function, functionAnalysis);
+    }
+  }
+  // 支配条件驱动的位扫描零源守卫化简：消去已被路径条件证明恒假的
+  // select(isZero, oldDestination, newDestination)，再补跑一遍化简清理
+  // 死 icmp 与不再使用的 oldDestination（如入口边界节点）。
+  for (llvm::Function &function : module) {
+    if (!function.isDeclaration() &&
+        simplifyDominatedBitscanZeroGuards(function)) {
+      functionAnalysis.invalidate(function,
+                                  llvm::PreservedAnalyses::none());
       functionPasses.run(function, functionAnalysis);
     }
   }
