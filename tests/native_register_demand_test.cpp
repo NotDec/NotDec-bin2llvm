@@ -4645,6 +4645,367 @@ bool testNonAbiRsiFakeReturnNotInterceptedInSoundMode() {
       "sound mode lost the RSI LiveOut for the fake-return shape");
 }
 
+// 导出 wrapper（External 约定函数）调用内部 inner，inner 本地定义并返回
+// R10；根调用者调用 wrapper 后观察 call_out(@R10)。Phase 3 的 shape 只允许
+// External 函数用 ABI 输出/InternalReturnRegisters 作返回槽，因此 Phase 2
+// 不得把调用点观察位注入 wrapper 的 LiveOut，否则会沿 wrapper 的 Exit
+// anchor 反向给 inner 长出 R10 返回槽。
+bool runExportedWrapperNonAbiReturnCase(llvm::StringRef moduleName,
+                                        bool pinNonAbiReturn,
+                                        bool expectIntercepted) {
+  llvm::LLVMContext context;
+  llvm::Module module(moduleName.str(), context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAbi(module);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  (void)createRegisterGlobal(module, "RDI");
+  (void)createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  llvm::GlobalVariable *r10 = createRegisterGlobal(module, "R10");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "nonabi_return_sink");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+
+  llvm::Function *inner = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "nonabi_return_inner",
+      module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", inner));
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, r10, i64,
+        64, 0, llvm::ConstantInt::get(i64, 7), "R10.exit");
+    builder.CreateRetVoid();
+  }
+
+  llvm::Function *wrapper = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "nonabi_return_wrapper",
+      module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", wrapper));
+    llvm::CallInst *innerCall = builder.CreateCall(inner);
+    notdec::bin2llvm::setNativeRegisterCallsiteId(*innerCall, 1);
+    llvm::Value *postInnerR10 = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallOut, r10,
+        i64, 64, 0, llvm::ConstantInt::get(i64, 0), "R10.call_out.inner", 1);
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, r10, i64,
+        64, 0, postInnerR10, "R10.exit");
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, rax, i64,
+        64, 0, llvm::ConstantInt::get(i64, 11), "RAX.exit");
+    builder.CreateRetVoid();
+  }
+
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "nonabi_return_caller",
+      module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", caller));
+    llvm::CallInst *wrapperCall = builder.CreateCall(wrapper);
+    notdec::bin2llvm::setNativeRegisterCallsiteId(*wrapperCall, 1);
+    llvm::Value *observedR10 = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallOut, r10,
+        i64, 64, 0, llvm::ConstantInt::get(i64, 0), "R10.call_out.wrapper", 1);
+    builder.CreateStore(observedR10, sink);
+    llvm::Value *observedRax = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallOut, rax,
+        i64, 64, 0, llvm::ConstantInt::get(i64, 0), "RAX.call_out.wrapper", 1);
+    builder.CreateStore(observedRax, sink);
+    builder.CreateRetVoid();
+  }
+
+  overrideRegisterSummaryMasks(*inner, "R10", llvm::APInt(64, 0),
+                               llvm::APInt(64, 0),
+                               llvm::APInt::getAllOnes(64));
+  overrideRegisterSummaryMasks(*wrapper, "R10", llvm::APInt(64, 0),
+                               llvm::APInt(64, 0),
+                               llvm::APInt::getAllOnes(64));
+  overrideRegisterSummaryMasks(*wrapper, "RAX", llvm::APInt(64, 0),
+                               llvm::APInt(64, 0),
+                               llvm::APInt::getAllOnes(64));
+
+  notdec::bin2llvm::NativeRegisterDemandOptions options;
+  if (pinNonAbiReturn) {
+    notdec::bin2llvm::NativeSignaturePin pin;
+    pin.Returns.push_back(
+        notdec::bin2llvm::NativeRegisterSlotSpec{"R10", 64});
+    options.PinnedSignatures["nonabi_return_wrapper"] = pin;
+  }
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module, options);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  const auto *wrapperFacts = functionFacts(summary, "nonabi_return_wrapper");
+  const auto *innerFacts = functionFacts(summary, "nonabi_return_inner");
+  const auto *callerFacts = functionFacts(summary, "nonabi_return_caller");
+  bool ok = true;
+  ok &= expect(wrapperFacts != nullptr, "exported wrapper facts missing");
+  ok &= expect(innerFacts != nullptr, "internal inner facts missing");
+  ok &= expect(callerFacts != nullptr, "return boundary caller facts missing");
+  const auto *wrapperR10Facts =
+      wrapperFacts != nullptr ? registerFacts(*wrapperFacts, "R10") : nullptr;
+  const auto *wrapperRaxFacts =
+      wrapperFacts != nullptr ? registerFacts(*wrapperFacts, "RAX") : nullptr;
+  const auto *innerR10Facts =
+      innerFacts != nullptr ? registerFacts(*innerFacts, "R10") : nullptr;
+  const auto *callerR10Facts =
+      callerFacts != nullptr ? registerFacts(*callerFacts, "R10") : nullptr;
+  ok &= expect(wrapperR10Facts != nullptr && wrapperRaxFacts != nullptr &&
+                   innerR10Facts != nullptr && callerR10Facts != nullptr,
+               "non-ABI return register facts missing");
+  const notdec::bin2llvm::NativeRegisterDemandShapeFacts *wrapperShape =
+      functionShape(summary, "ext:nonabi_return_wrapper");
+  const notdec::bin2llvm::NativeRegisterDemandShapeFacts *innerShape =
+      functionShape(summary, "nonabi_return_inner");
+  ok &= expect(wrapperShape != nullptr && innerShape != nullptr,
+               "non-ABI return shapes missing");
+  if (expectIntercepted) {
+    ok &= expect(wrapperR10Facts != nullptr &&
+                     maskEquals(wrapperR10Facts->LiveOut, 64, 0),
+                 "exported wrapper non-ABI R10 call-out entered LiveOut");
+    ok &= expect(callerR10Facts != nullptr &&
+                     maskEquals(callerR10Facts->BoundaryRead, 64, ~0ULL),
+                 "intercepted wrapper R10 observation did not become a "
+                 "caller boundary read");
+    ok &= expect(innerR10Facts != nullptr &&
+                     maskEquals(innerR10Facts->LiveOut, 64, 0),
+                 "exported wrapper leaked non-ABI R10 LiveOut into inner");
+    ok &= expect(innerShape != nullptr &&
+                     innerShape->ReturnWidths.count("R10") == 0,
+                 "internal inner grew a dead R10 return field");
+    ok &= expect(wrapperShape != nullptr &&
+                     wrapperShape->ReturnWidths.count("R10") == 0 &&
+                     wrapperShape->ReturnWidths.count("RAX") != 0,
+                 "exported wrapper shape is not ABI-only (RAX)");
+    ok &= expect(wrapperRaxFacts != nullptr &&
+                     !wrapperRaxFacts->LiveOut.isZero(),
+                 "ABI RAX return was dropped from exported wrapper LiveOut");
+  } else {
+    ok &= expect(wrapperR10Facts != nullptr &&
+                     !wrapperR10Facts->LiveOut.isZero(),
+                 "pinned external non-ABI R10 LiveOut was not honored");
+    ok &= expect(callerR10Facts != nullptr &&
+                     callerR10Facts->BoundaryRead.isZero(),
+                 "pinned external R10 observation was turned into boundary read");
+    // Phase 2 的 summary.Shapes 在 External 约定下先按 ABI 过滤，pinned
+    // 槽在 Phase 3 的 applyForcedAbiAndPinnedShapes 中精确覆写 shape；用
+    // 完整 rewrite 验证 pinned 的 R10 返回槽仍被保留。
+    notdec::bin2llvm::NativeRegisterInterfaceRewriteOptions rewriteOptions;
+    rewriteOptions.PinnedSignatures = options.PinnedSignatures;
+    notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module,
+                                                        rewriteOptions);
+    llvm::Function *rewrittenWrapper =
+        module.getFunction("nonabi_return_wrapper");
+    ok &= expect(rewrittenWrapper != nullptr &&
+                     rewrittenWrapper->getReturnType()->isIntegerTy(64) &&
+                     rewrittenWrapper->arg_size() == 0,
+                 "pinned external non-ABI R10 return slot was dropped from "
+                 "the rewritten interface shape");
+  }
+  if (!ok) {
+    return false;
+  }
+  return verifyOk(module,
+                  "module failed verifier after non-ABI return boundary test");
+}
+
+// 核心回归：External 约定 wrapper 的非 ABI 返回观察不得注入 wrapper LiveOut，
+// 不得经 Exit anchor 反向给内部 callee 长出 R10 死返回字段。
+bool testExternalCalleeNonAbiReturnBecomesBoundaryRead() {
+  return runExportedWrapperNonAbiReturnCase(
+      "demand-external-nonabi-return-boundary",
+      /*pinNonAbiReturn=*/false, /*expectIntercepted=*/true);
+}
+
+// 正例护栏：Internal callee 的真实 caller-saved 返回通道不受新边界检查
+// 影响，R10 仍进入 LiveOut 与 shape.Returns。
+bool testInternalCalleeNonAbiReturnStillAllowed() {
+  llvm::LLVMContext context;
+  llvm::Module module("demand-internal-nonabi-return-allowed", context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAbi(module);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  (void)createRegisterGlobal(module, "RDI");
+  (void)createRegisterGlobal(module, "RSP");
+  (void)createRegisterGlobal(module, "RAX");
+  llvm::GlobalVariable *r10 = createRegisterGlobal(module, "R10");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "internal_return_sink");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+
+  llvm::Function *callee = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "internal_r10_callee",
+      module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", callee));
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, r10, i64,
+        64, 0, llvm::ConstantInt::get(i64, 7), "R10.exit");
+    builder.CreateRetVoid();
+  }
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "internal_r10_caller",
+      module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", caller));
+    llvm::CallInst *calleeCall = builder.CreateCall(callee);
+    notdec::bin2llvm::setNativeRegisterCallsiteId(*calleeCall, 1);
+    llvm::Value *observedR10 = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallOut, r10,
+        i64, 64, 0, llvm::ConstantInt::get(i64, 0), "R10.call_out.callee", 1);
+    builder.CreateStore(observedR10, sink);
+    builder.CreateRetVoid();
+  }
+  overrideRegisterSummaryMasks(*callee, "R10", llvm::APInt(64, 0),
+                               llvm::APInt(64, 0),
+                               llvm::APInt::getAllOnes(64));
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  bool ok = true;
+  const auto *calleeFacts = functionFacts(summary, "internal_r10_callee");
+  const auto *callerFacts = functionFacts(summary, "internal_r10_caller");
+  ok &= expect(calleeFacts != nullptr && callerFacts != nullptr,
+               "internal non-ABI return facts missing");
+  const auto *calleeR10 =
+      calleeFacts != nullptr ? registerFacts(*calleeFacts, "R10") : nullptr;
+  const auto *callerR10 =
+      callerFacts != nullptr ? registerFacts(*callerFacts, "R10") : nullptr;
+  ok &= expect(calleeR10 != nullptr && !calleeR10->LiveOut.isZero(),
+               "internal caller-saved R10 return lost its LiveOut");
+  const auto *calleeShape = functionShape(summary, "internal_r10_callee");
+  ok &= expect(calleeShape != nullptr &&
+                   calleeShape->ReturnWidths.count("R10") != 0,
+               "internal caller-saved R10 return lost its shape slot");
+  ok &= expect(callerR10 != nullptr && callerR10->BoundaryRead.isZero(),
+               "internal R10 return observation became a boundary read");
+  if (!ok) {
+    return false;
+  }
+  return verifyOk(module,
+                  "module failed verifier after internal non-ABI return test");
+}
+
+// 回归：用户 pinned 的 External 非 ABI 返回槽必须继续生效，不落边界读。
+bool testPinnedExternalNonAbiReturnStillHonored() {
+  return runExportedWrapperNonAbiReturnCase(
+      "demand-pinned-external-nonabi-return",
+      /*pinNonAbiReturn=*/true, /*expectIntercepted=*/false);
+}
+
+// 回归：External ABI 输出（RAX/RDX）仍正常注入 LiveOut 并进入返回 shape，
+// 不被新边界检查误杀。
+bool testExternalAbiOutputReturnStillPropagates() {
+  llvm::LLVMContext context;
+  llvm::Module module("demand-external-abi-output-return", context);
+  module.setDataLayout("e-p:64:64");
+  attachMultiOutputTestAbi(module);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  (void)createRegisterGlobal(module, "RDI");
+  (void)createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  llvm::GlobalVariable *rdx = createRegisterGlobal(module, "RDX");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "abi_output_sink");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+
+  llvm::Function *external = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "abi_output_callee",
+      module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", external));
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, rax, i64,
+        64, 0, llvm::ConstantInt::get(i64, 11), "RAX.exit");
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, rdx, i64,
+        64, 0, llvm::ConstantInt::get(i64, 13), "RDX.exit");
+    builder.CreateRetVoid();
+  }
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "abi_output_caller",
+      module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", caller));
+    llvm::CallInst *externalCall = builder.CreateCall(external);
+    notdec::bin2llvm::setNativeRegisterCallsiteId(*externalCall, 1);
+    for (auto &[global, name] :
+         std::vector<std::pair<llvm::GlobalVariable *, const char *>>{
+             {rax, "RAX"}, {rdx, "RDX"}}) {
+      llvm::Value *observed = notdec::bin2llvm::createNativeRegisterBoundary(
+          builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallOut,
+          global, i64, 64, 0, llvm::ConstantInt::get(i64, 0),
+          (std::string(name) + ".call_out.callee").c_str(), 1);
+      builder.CreateStore(observed, sink);
+    }
+    builder.CreateRetVoid();
+  }
+  overrideRegisterSummaryMasks(*external, "RAX", llvm::APInt(64, 0),
+                               llvm::APInt(64, 0),
+                               llvm::APInt::getAllOnes(64));
+  overrideRegisterSummaryMasks(*external, "RDX", llvm::APInt(64, 0),
+                               llvm::APInt(64, 0),
+                               llvm::APInt::getAllOnes(64));
+  // caller 是无调用者的根函数；把自身 primary ABI 输出标成未定义，避免
+  // initializeAbiReturnLive 的根返回种子在 BoundaryRead 里制造无关噪声。
+  overrideRegisterSummaryMasks(*caller, "RAX", llvm::APInt(64, 0),
+                               llvm::APInt(64, 0), llvm::APInt(64, 0));
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  bool ok = true;
+  const auto *externalFacts = functionFacts(summary, "abi_output_callee");
+  const auto *callerFacts = functionFacts(summary, "abi_output_caller");
+  ok &= expect(externalFacts != nullptr && callerFacts != nullptr,
+               "external ABI output facts missing");
+  const auto *raxFacts =
+      externalFacts != nullptr ? registerFacts(*externalFacts, "RAX") : nullptr;
+  const auto *rdxFacts =
+      externalFacts != nullptr ? registerFacts(*externalFacts, "RDX") : nullptr;
+  ok &= expect(raxFacts != nullptr && !raxFacts->LiveOut.isZero(),
+               "external ABI RAX return lost LiveOut");
+  ok &= expect(rdxFacts != nullptr && !rdxFacts->LiveOut.isZero(),
+               "external ABI RDX return lost LiveOut");
+  const auto *externalShape = functionShape(summary, "ext:abi_output_callee");
+  ok &= expect(externalShape != nullptr &&
+                   externalShape->ReturnWidths.count("RAX") != 0 &&
+                   externalShape->ReturnWidths.count("RDX") != 0,
+               "external ABI output shape missing RAX/RDX returns");
+  for (const char *name : {"RAX", "RDX"}) {
+    const auto *callerFactsForReg =
+        callerFacts != nullptr ? registerFacts(*callerFacts, name) : nullptr;
+    ok &= expect(callerFactsForReg != nullptr &&
+                     callerFactsForReg->BoundaryRead.isZero(),
+                 "external ABI output return turned into a boundary read");
+  }
+  if (!ok) {
+    return false;
+  }
+  return verifyOk(module,
+                  "module failed verifier after external ABI output test");
+}
+
 // EntryStackPointer 负偏移保存已证保留 callee-saved R12 的正/负例公共
 // 构造：store hoist 到 %RSP.entry + offset。若 slot 严格在入口 RSP 以下、
 // 无地址逃逸且 R12 已证保留（MayBeDefined=0、MayUseEntry=0），该死保存
@@ -7521,6 +7882,10 @@ int main() {
   ok &= testNonAbiRsiClobberAndEntryExitDoesNotCreateFakeReturn();
   ok &= testNonAbiRsiLocallyDefinedExitKeepsReturnSlot();
   ok &= testNonAbiRsiFakeReturnNotInterceptedInSoundMode();
+  ok &= testExternalCalleeNonAbiReturnBecomesBoundaryRead();
+  ok &= testInternalCalleeNonAbiReturnStillAllowed();
+  ok &= testPinnedExternalNonAbiReturnStillHonored();
+  ok &= testExternalAbiOutputReturnStillPropagates();
   ok &= testEntryStackNegativeSlotSkipsProvenR12Save();
   ok &= testEntryStackNegativeSlotEscapeKeepsR12Save();
   ok &= testEntryStackNonNegativeSlotKeepsR12Save();

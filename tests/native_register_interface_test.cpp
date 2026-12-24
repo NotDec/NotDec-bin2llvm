@@ -9052,6 +9052,102 @@ bool testNonAbiRsiLocalDefinitionKeepsReturnSlotEndToEnd() {
                                    /*locallyDefinedRsi=*/true);
 }
 
+// 端到端回归：导出 wrapper（External 约定）调用内部 inner，inner 本地写
+// RAX/R10；根调用者调用 wrapper 后读 RAX/R10。修复前 wrapper 的非 ABI R10
+// call_out 观察会经 Phase 2 processCallOut 注入 wrapper LiveOut，再沿 wrapper
+// 的 Exit(@R10) 反向注入 inner LiveOut，把 inner 撑成 {RAX, R10} 多字段返回
+// 并留下无 caller 提取的死字段。修复后 inner 只能保留单 ABI 返回字段 RAX。
+bool testExportedWrapperDoesNotLeakNonAbiFieldToInternalCallee() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-exported-wrapper-nonabi-return", context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAbi(module);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  (void)createRegisterGlobal(module, "RDI");
+  (void)createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  llvm::GlobalVariable *r10 = createRegisterGlobal(module, "R10");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "exported_wrapper_sink");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+
+  llvm::Function *inner = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "wrapper_inner_callee",
+      module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", inner));
+    storeRegister(builder, rax, llvm::ConstantInt::get(i64, 11), "RAX");
+    storeRegister(builder, r10, llvm::ConstantInt::get(i64, 7), "R10");
+    builder.CreateRetVoid();
+  }
+  llvm::Function *wrapper = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "exported_wrapper", module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", wrapper));
+    builder.CreateCall(inner);
+    builder.CreateRetVoid();
+  }
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "wrapper_root_caller",
+      module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", caller));
+    builder.CreateCall(wrapper);
+    llvm::Value *postRax = loadRegister(builder, rax, "RAX", "returned.rax");
+    builder.CreateStore(postRax, sink);
+    llvm::Value *postR10 = loadRegister(builder, r10, "R10", "returned.r10");
+    builder.CreateStore(postR10, sink);
+    builder.CreateRetVoid();
+  }
+
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  inner = module.getFunction("wrapper_inner_callee");
+  wrapper = module.getFunction("exported_wrapper");
+  caller = module.getFunction("wrapper_root_caller");
+  bool ok = expect(inner != nullptr && wrapper != nullptr && caller != nullptr,
+                   "exported wrapper interface functions are missing");
+  if (!ok) {
+    return false;
+  }
+  ok &= expect(summary.RemainingBoundaryNodes == 0,
+               "boundary nodes survived the exported wrapper rewrite");
+  // inner 实际只写 ABI 主返回 RAX；非 ABI 的 R10 不能成为死返回字段。
+  ok &= expect(!inner->getReturnType()->isStructTy(),
+               "exported wrapper leaked a non-ABI field into inner return");
+  ok &= expect(inner->getReturnType()->isIntegerTy(64),
+               "inner did not keep its single ABI i64 return slot");
+  ok &= expect(!wrapper->getReturnType()->isStructTy(),
+               "exported wrapper grew a non-ABI struct return");
+  ok &= expect(!functionHasRegisterRead(*inner, r10),
+               "inner still contains an @R10 register read");
+  const llvm::CallBase *innerCall = findCallTo(*wrapper, "wrapper_inner_callee");
+  ok &= expect(innerCall != nullptr && !innerCall->getType()->isStructTy(),
+               "caller did not receive a single-field inner return");
+  for (llvm::Function *function : {inner, wrapper, caller}) {
+    for (llvm::Instruction &inst : llvm::instructions(*function)) {
+      ok &= expect(llvm::dyn_cast<llvm::ExtractValueInst>(&inst) == nullptr,
+                   "caller must not extract a dead struct return field");
+    }
+  }
+  return ok &&
+         verifyOk(module,
+                  "module failed verifier after exported wrapper interface");
+}
+
 // 传出栈实参窄写（xdectoumax 形状）：callee 以 i64 读 [RSP_entry+8] 的第
 // 7 参栈槽，caller 把入口 R9 的低 32 位以 `store i32` 同起点写入该 8B 槽。
 // mode 0 正例：caller 必须恢复 %R9.arg（i32），调用点实参必须是对它的
@@ -13116,6 +13212,7 @@ int main() {
   ok &= testStoreI80ExtractsHighSliceForPaddedStackSlot();
   ok &= testNonAbiRsiFakeReturnSlotEndToEnd();
   ok &= testNonAbiRsiLocalDefinitionKeepsReturnSlotEndToEnd();
+  ok &= testExportedWrapperDoesNotLeakNonAbiFieldToInternalCallee();
   ok &= testNarrowOutgoingStackArgZextPassesR9();
   ok &= testNarrowOutgoingStackArgCoveredByLaterStore();
   ok &= testNarrowOutgoingStackArgOffsetMismatchNotUsed();

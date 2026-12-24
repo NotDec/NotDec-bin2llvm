@@ -6884,6 +6884,23 @@ private:
       }
       llvm::APInt writeBits = wanted & defined;
       if (!writeBits.isZero()) {
+        const std::string calleeUnitName = unitNameForGlobal(info.Global);
+        // 与 RegisterSignatureSlots.cpp shapeForInternalFunction 保持同一
+        // 返回槽边界：External 约定函数只允许 ABI Outputs /
+        // InternalReturnRegisters（含 Unaffected/ST0）作返回槽；非 ABI
+        // caller-saved 位在 Phase 3 会被 shape 丢弃，因此 Phase 2 不得把
+        // 它们注入 External callee 的 LiveOut，否则会观察其 exit anchor 并
+        // 经 processCallOut 反向污染内部 callee 的 LiveOut/Returns。
+        const bool calleeIsAbiExternal =
+            abiConventionFor(*callee, /*abiForAllFunctions=*/false,
+                             &Options.ForcedExternalAbiFunctions,
+                             &Options.ForcedInternalAbiFunctions) ==
+            AbiConvention::External;
+        const bool nonAbiExternalReturn =
+            !Options.Sound &&
+            calleeIsAbiExternal &&
+            Options.PinnedSignatures.count(callee->getName().str()) == 0 &&
+            Abi.InternalReturnRegisters.count(calleeUnitName) == 0;
         // caller-saved 非 ABI 返回寄存器不得因外部 clobber + 入口保留的
         // 出口值撑出假返回槽：出口值全部只来自非 ABI clobber/入口值时，
         // 不向 callee 注入 LiveOut，调用点观察位直接落边界读（与外部
@@ -6893,11 +6910,11 @@ private:
             !Options.Sound &&
             Options.PinnedSignatures.count(callee->getName().str()) == 0 &&
             Abi.InternalReturnRegisters.count(
-                unitNameForGlobal(info.Global)) == 0 &&
+                calleeUnitName) == 0 &&
             abiOutputMask(info.Global).isZero() &&
             exitRegisterHasOnlyNonAbiClobberOrEntrySources(*callee,
                                                            info.Global);
-        if (nonAbiFakeReturn) {
+        if (nonAbiFakeReturn || nonAbiExternalReturn) {
           BoundaryRead[caller][info.Global] |= writeBits;
         } else {
           addLiveOut(callee, info.Global, writeBits);
