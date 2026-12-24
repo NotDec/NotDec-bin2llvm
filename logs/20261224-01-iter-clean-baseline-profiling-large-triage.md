@@ -41,7 +41,7 @@
 | B1 | 容器安装并验证 `libjemalloc2`/`libjemalloc-dev` | ✅ 完成 | jemalloc `5.3.0-2build1` + `jeprof` 已在 `fortune` 实测通过（验证必须加 `prof_accum:true` 才能出 `--alloc_space`） |
 | B2 | 新增 `docs/performance-profiling.md` | ✅ 合流 | 独立只读复审 `APPROVE`，线性快进合流 `main` (`8fa1cfe`) |
 | B3 | 宿主机 profiling（`fortune` 验证 + 四大件） | 📋 清单就绪 | 见下文 §2 宿主机可直接执行命令清单 |
-| C1/C2 | `vim`/`python`/`libavfilter`/`libavcodec` 残留 reads 分诊 | 🔄 运行中 | 2 路只读 `dsh` 分别输出 `/tmp/triage-large-vim-python.md` 与 `/tmp/triage-large-ffmpeg.md` |
+| C1/C2 | `vim`/`python`/`libavfilter`/`libavcodec` 残留 reads 分诊 | ✅ 完成 | 报告 `/tmp/triage-large-vim-python.md` 与 `/tmp/triage-large-ffmpeg.md`；低风险外部返回槽多数投票 + libc/FFmpeg/libstdc++ 原型修复已合流 `main` (`8166955`) |
 
 ---
 
@@ -261,10 +261,40 @@ PY
   - **口径调整**：跨 allocator（glibc vs jemalloc）profiling 验收更新为 `verify.ok=true` + 指标一致 + **函数内 SSA 归一后 `out.ll` 逐行结构一致**（已同步更新 `docs/performance-profiling.md` 与本文 §2）；`fortune` 按新口径判定**验证通过**，宿主机可继续执行 `vim`、`python`。
   - **是否作为待决策条目评估**：该现象本质是 `coalesced_ssa` 等处的指针序遍历非确定性（不影响语义、不涉及 `Arch2.md` 分析阶段增减），**不构成需要拍板的架构决策**，因此暂不占 `worktrees/messages.md` 架构审批位；记录为低优先级确定性清理项（若后续同 allocator 优化需要逐字节 sha 对比，可随时单开小工单改 `MapVector`/`SetVector` 消除）。
 
+### 4.2 宿主机大件策略调整与 `vim` 首批 CPU self 热点
+
+- **方法调整（已同步至 `docs/performance-profiling.md`）**：宿主机 `vim` 实测 `-g --call-graph dwarf,16384` 生成 1.36 GB `perf.data`（81K samples），DWARF 符号化耗时 >7 min 导致 `dsh` 等待超时。因此调整为：
+  1. 大件时间 profiling 默认 **self-only**（`perf record -F 99` + `perf report --stdio --no-children -g none --percent-limit 0.5`），仅小件/短窗按需用 `-g --call-graph dwarf`；
+  2. 宿主机改用 **detached 后台脚本**（`nohup bash /tmp/run-host-vim-python.sh > /tmp/host-vim-python.log 2>&1 &`），每件完成后自动把报告文本复制到 `/sn640/NotDec-bin2llvm-Bench/runs/host-profile-fa11fa5/<case>/` 并写 `DONE`。
+- **`vim` CPU self 首批热点（来自 `perf report --stdio --no-children -g none --percent-limit 1`）**：
+  - `_int_malloc` **17.14%** + `_int_free` **8.53%** + `malloc_consolidate` **6.08%** + `operator new` **5.79%** = **≥37.54% glibc 分配器开销**；
+  - `joinState` **2.16%**（`lib/passes/register/RegisterSummarySupport.cpp:983`，与 `fortune` 峰值 `inuse` 中 `NativeRegisterSummary` `State::State`/`DenseMap` 占 67.3% 高度呼应）；
+  - `NativeProgramState::functionContaining` **1.39%**（`lib/discovery/NativeAnalysis.cpp:282`）。
+
 ---
 
-## 5. 后续追加区（待 C1 / C2 / A3 / 四大件 Profiling 结果回填）
+## 5. C1/C2 四大件残留 Reads 分诊与低风险修复进展
 
-- C1/C2（四大件残留 reads 聚类与低风险修复清单）：待回填
+### 5.1 聚类与定性总览（详见 `/tmp/triage-large-vim-python.md`、`/tmp/triage-large-ffmpeg.md`）
+
+| Case | 总 reads / unknown | 低风险静态修复（可直接合流） | 架构/算法级（待进 `worktrees/messages.md`） | 设计边界 / 静态不可判定 | Agent 评估 |
+|---|---:|---|---|---|---|
+| `vim` | 58,977 / 0 | **157 个外部声明误判 `double` 返回**（`dcgettext`/`free`/`strlen`/`memmove`/`strcmp` 等 ~13.5k 调用点）：直接错误 RAX 重建 **21,068–21,865（35.7–37.1%）** | 内部全寄存器多返回槽（`FUN_53561` 11 字段、`FUN_82d00` 9 字段）+ `emitLocalExitAnchors` (`use_live_out_facts=false`) 透传放大（覆盖 54,158 clobber） | 11 个内部 vararg consumer、959 variadic + 613 indirect hints；跳转表/`setjmp` 非主因 | **不建议**：`run_agent_override.py` 不适配 bench2-large；静态修原型直接拿 36%+ |
+| `python` | 4,850 / 3 | 无主静态修复 | **57 个内部函数多返回 struct 含 214 个未使用死字段 → `unobserved=3,712`（76.5%）**；observed 1,138 中 ~92% 为 `RSI` 跨调用/phi 保守传播 | 7 条 hint 理论上限 ≤4.7%；`unknown=3` 为 `FUN_39d530` `.rodata` SHA3 rate 表动态除零 UB 路径 | **不建议**：76.5% 为无 sink 死读 hint 无法触及 |
+| `ffmpeg-libavfilter` | 4,741 / 0 | **F1（2,346 / 49.5%）** `av_calloc`/`av_pix_fmt_desc_get` 等同源误判 `double`；**F2（204 / 4.3%）** `_M_need_rehash` 缺 RAX+RDX pair 返回；**F4（164 / 3.5%）** void 跳板返回传播 | **F3（~2,027 / 42.8%）** 间接 vtable 调用过参数化（假 RSI 实参/返回槽沿调用图放大） | 125 非 void 回调返回歧义、34 unobserved dead/cycle | **不建议**：静态修复直接拿 50–58%，Agent 单轮 18–21 min / 24.9 GB |
+| `ffmpeg-libavcodec` | 742 / 2 | **C5（`unknown=2→0`）** `vaMapBuffer` 缺 3 参原型致 out-pointer 栈槽 poison；**C4（17 / 2.3%）** `FS_OFFSET` canary 残留候选 | **C1（496 / 66.8%）** 路径相关性/内存等价丢失导致未定义临时 `R10/R8/R9` 升格为形参/返回槽跨函数传播 | **C2（198 / 26.7%）** RSP 栈参数/tail-call thunk；**C3（30 / 4.0%）** 手写 MMX/SSE/AVX/x87 asm | **不建议**：54 hints 几乎全为伪关联，预期收益接近 0 |
+
+### 5.2 已合流低风险修复
+
+- **`8166955` (`fix-ext-ret-and-protos`)**：
+  1. `lib/passes/register/NativeRegisterInterfaceRewrite.cpp`：`appendObservedExternalReturns` 增加多调用点整型/浮点首返回槽多数投票（`calls.size() > 1` 且 `intCallCount > floatCallCount` 时排除偶发 `ZMM0` 污染，单调用点保持原行为）；
+  2. `lib/abi/NativeExternalPrototype.cpp`：补齐 `_ZNKSt8__detail20_Prime_rehash_policy14_M_need_rehashEmmm`（`{RAX, RDX}` pair 返回）、`vaMapBuffer`（3 参 `I32`）、FFmpeg 常用 API（`av_freep`/`av_frame_free` void、`av_calloc`/`av_mallocz`/`av_frame_alloc`/`av_pix_fmt_desc_get`/`av_buffer_pool_*`）以及 `vim` 命中的高频标准 C/POSIX 原型（`free`/`qsort`/`perror` void，`dcgettext`/`strlen`/`memcpy`/`memmove`/`malloc`/`calloc`/`realloc`/`strtol` 等 `PointerSized`，`strcmp`/`strncmp`/`printf`/`fprintf`/`sprintf`/`__sprintf_chk`/`sigismember` 等 `I32`）；
+  3. 独立只读 `dsh` 复审 `APPROVE`（0 Blocker / 0 Major），`native_register_interface_test` **124/124 PASS**。
+
+---
+
+## 6. 后续追加区（待 A3 / 四大件 Profiling / 性能优化回填）
+
 - A3（`clang22` 428 全量 `sem-equiv` 对比与 B4 cache 总耗时）：待回填
-- B3（宿主机 `vim`/`python`/`ffmpeg-libavcodec`/`ffmpeg-libavfilter` 热点分析与零 IR 变更优化清单）：待回填
+- B3（宿主机 `vim`/`python`/`ffmpeg-libavcodec`/`ffmpeg-libavfilter` 完整热点分析与零 IR 变更优化清单）：待回填
+- `worktrees/messages.md` 架构审批条目汇总：待回填

@@ -67,13 +67,25 @@ ls -l "/tmp/notdec-native-llvm-$SHA"
 
 在默认 allocator（**不加** `LD_PRELOAD=libjemalloc.so.2`）下录制：
 
+**先区分大件与小件/短窗**：本机实测，在 589 MB 的 `notdec-native-llvm` 上对
+`vim` 使用 `-g --call-graph dwarf,16384` 会生成约 **1.36 GB** 的 `perf.data`，
+且 DWARF 符号化耗时 **>7 min 超时**。因此：
+
+- **大件（`vim`、`python`、`ffmpeg-libavcodec`、`ffmpeg-libavfilter`）默认 self-only**：
+  录制**不加** `-g --call-graph dwarf,16384`，报告用 `-g none --no-children`，
+  秒级即可产出清晰的 self 热点；
+- **小件（如 `fortune`）或针对单个 stage 的短时间窗**，才按需加
+  `-g --call-graph dwarf,16384` 与 `--children` 查看调用树。
+
+大件 self-only 录制（默认）：
+
 ```bash
 TOOL=/tmp/notdec-native-llvm-<sha>
 BENCH=/sn640/NotDec-bin2llvm-Bench
 OUT=/tmp/perf-notdec-$(date +%Y%m%d-%H%M%S)
 mkdir -p "$OUT"
 
-perf record -F 99 -g --call-graph dwarf,16384 -o "$OUT/perf.data" -- \
+perf record -F 99 -o "$OUT/perf.data" -- \
   "$TOOL" "$BENCH/binaries/bench2-large/vim" \
     --all-confirmed \
     --gtirb "$BENCH/snapshots/bench2-large/vim/vim.gtirb" \
@@ -84,12 +96,21 @@ perf record -F 99 -g --call-graph dwarf,16384 -o "$OUT/perf.data" -- \
 ```
 
 - `-F 99`：99 Hz 采样，开销可控；
-- `-g --call-graph dwarf,16384`：DWARF 展开调用栈，每线程 16 KiB 栈；
-  若目标构建带 frame pointer，可用更轻的 `-g`（默认 frame-pointer 展开）；
+- 大件默认**不加**调用图采集：`-g --call-graph dwarf,16384` 在大件上会产生 GB 级
+  `perf.data` 与数分钟以上的 DWARF 展开，只在小件（如 `fortune`）或单个 stage 的
+  短时间窗按需追加（每线程 16 KiB 栈）；若目标构建带 frame pointer，可用更轻的
+  `-g`（默认 frame-pointer 展开）；
 - `-o <out>/perf.data`：显式落盘，避免污染 CWD；
 - `--` 后是被采样命令，注意 `--` 与后续参数的位置不能丢。
 
-分析命令：
+分析命令（大件 self-only 默认报告）：
+
+```bash
+# 大件 self-only 默认报告：秒级产出清晰 self 热点
+perf report --stdio --no-children -g none --percent-limit 0.5 -i "$OUT/perf.data"
+```
+
+仅当录制时加了 `-g --call-graph dwarf,16384`（小件或短窗）才使用调用树视图：
 
 ```bash
 # 自身耗时视图（不把子调用耗时累加到调用者）
@@ -260,8 +281,9 @@ env LD_PRELOAD=/lib/x86_64-linux-gnu/libjemalloc.so.2 \
   `snapshots/bench2-large/<name>/<name>.gtirb`；其中前两个是 24 GiB 级重件，执行前
   务必读 §5.3（**一次只跑一个**）；
 - 要做**时间** profile 时，把上面的 `env LD_PRELOAD=... MALLOC_CONF=...` 整段替换成
-  `perf record -F 99 -g --call-graph dwarf,16384 -o "$OUT/perf.data" -- "$TOOL" ...`
-  并去掉 jemalloc（§2.1），或改用 `/usr/bin/time -v` 比对；
+  `perf record -F 99 -o "$OUT/perf.data" -- "$TOOL" ...` 并去掉 jemalloc（§2.1）；
+  大件默认 self-only，只有小件或短时间窗才加 `-g --call-graph dwarf,16384`，
+  或改用 `/usr/bin/time -v` 比对；
 - 若 runner 使用了语义覆盖 hints，需要保持一致时再追加
   `--semantic-hints "$BENCH/configs/semantic-hints/<...>.json"`（没有用到则不加）。
 
@@ -417,3 +439,22 @@ coreutils 同理，把 `SNAP` 换成
   验收改为：`metrics.json` 均 `verify.ok=true` 且指标一致 + **函数内 SSA 归一后 `out.ll`
   逐行结构一致**；
 - 同 allocator 下的纯性能 / 内存优化验收仍要求 `out.ll` 逐字节一致或函数内 SSA 归一后完全一致。
+
+### 5.5 大件单次 profiling 用 detached 后台脚本
+
+大件单次 profiling（CPU + Heap）耗时约 **15–55 min**，远超 `dsh` 单条命令的等待上限；
+直接前台执行会触发超时。宿主机上应把录制、报告与产物归档写成脚本，用 detached 后台方式运行：
+
+```bash
+LOG=/tmp/host-profile.log
+nohup bash /tmp/host-profile.sh > "$LOG" 2>&1 &
+echo "pid=$! log=$LOG"
+```
+
+- 脚本按 §5.3 **一次只跑一个大件**：先跑 self-only `perf record` + `perf report --stdio
+  --no-children -g none --percent-limit 0.5`（§2.1），再跑 jemalloc Heap profile
+  （§3、§4.2），不要并行；
+- 每件完成后自动把报告文本（CPU `perf report` 与 peak/`alloc_space` 的 `jeprof --text`）
+  复制到共享目录 `/sn640/NotDec-bin2llvm-Bench/runs/host-profile-<sha>/<case>/`，
+  便于容器侧直接查看；
+- 通过 `tail -f /tmp/host-profile.log` 跟踪进度，避免在 `dsh` 会话里阻塞等待长命令。
