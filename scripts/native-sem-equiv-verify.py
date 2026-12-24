@@ -45,6 +45,7 @@ BUILTIN_DEFAULTS = {
     "relax_caller_demanded_ret": True,
     "align_mem_intrinsics": True,
     "project_dead_callee_params": True,
+    "alive2_cache_dir": None,
 }
 
 # env var -> (config key, kind)
@@ -60,6 +61,7 @@ ENV_OVERRIDES = {
     "SEM_EQUIV_RELAX_CALLER_DEMANDED_RET": ("relax_caller_demanded_ret", bool),
     "SEM_EQUIV_ALIGN_MEM_INTRINSICS": ("align_mem_intrinsics", bool),
     "SEM_EQUIV_PROJECT_DEAD_CALLEE_PARAMS": ("project_dead_callee_params", bool),
+    "SEM_EQUIV_ALIVE2_CACHE_DIR": ("alive2_cache_dir", str),
 }
 
 
@@ -95,6 +97,13 @@ def apply_cli_overrides(cfg, args):
         cfg["smt_to_ms"] = args.smt_to
     if args.wall_timeout is not None:
         cfg["wall_timeout_sec"] = args.wall_timeout
+    if getattr(args, "fast_timeout", False):
+        if getattr(args, "smt_to", None) is None:
+            cfg["smt_to_ms"] = 7500
+        if getattr(args, "wall_timeout", None) is None:
+            cfg["wall_timeout_sec"] = 15
+    if getattr(args, "alive2_cache_dir", None) is not None:
+        cfg["alive2_cache_dir"] = args.alive2_cache_dir or None
     if args.unroll is not None:
         cfg["unroll"] = args.unroll
     if args.no_relax_ret:
@@ -119,7 +128,8 @@ def build_parser():
                "SEM_EQUIV_CASCADE_TGT_ASM, "
                "SEM_EQUIV_RELAX_CALLER_DEMANDED_RET, "
                "SEM_EQUIV_ALIGN_MEM_INTRINSICS, "
-               "SEM_EQUIV_PROJECT_DEAD_CALLEE_PARAMS.")
+               "SEM_EQUIV_PROJECT_DEAD_CALLEE_PARAMS, "
+               "SEM_EQUIV_ALIVE2_CACHE_DIR.")
     p.add_argument("--lifted", required=True, help="lifted LLVM IR (.ll)")
     p.add_argument("--debug-elf", required=True,
                    help="standalone .debug ELF (objcopy --only-keep-debug)")
@@ -142,6 +152,11 @@ def build_parser():
     p.add_argument("--wall-timeout", type=int, default=None, metavar="SEC",
                    help="per-stage wall timeout in seconds "
                         "(default: config, 30)")
+    p.add_argument("--fast-timeout", action="store_true",
+                   help="non-default fast profile: smt-to 7500ms and "
+                        "wall-timeout 15s unless explicitly overridden")
+    p.add_argument("--alive2-cache-dir", default=None,
+                   help="shared cross-case pair result cache directory")
     p.add_argument("--unroll", type=int, default=None,
                    help="Alive2 src/tgt unroll (default: config, 2)")
     p.add_argument("--no-relax-ret", action="store_true",
@@ -497,7 +512,8 @@ def main(argv=None):
             unroll=cfg["unroll"],
             cascade_tgt_asm=bool(cfg["cascade_tgt_asm"]),
             checkpoint_path=str(checkpoint_path),
-            resume=bool(args.resume))
+            resume=bool(args.resume),
+            cache_dir=cfg.get("alive2_cache_dir"))
 
         # 5. Report --------------------------------------------------------
         inputs = {

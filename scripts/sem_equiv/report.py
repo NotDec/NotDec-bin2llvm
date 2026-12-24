@@ -96,6 +96,9 @@ def build_report(inputs, config, alignment_counts, pair_metas,
         "over_pruned_ret_count": _count(lambda f: bool(f.get("over_pruned_ret"))),
         "cascade_triggered": _count(lambda f: bool(f.get("trigger_stage2"))),
         "rescued_eq_via_tgt_asm": _count(lambda f: bool(f.get("via_tgt_asm"))),
+        "cache_hits": sum(
+            1 for r in (alive_results or [])
+            if isinstance(r, dict) and r.get("cached") is True),
         "wall_seconds_total": round(float(wall_seconds_total or 0.0), 3),
     }
     doc = {
@@ -146,7 +149,8 @@ def render_markdown(doc):
                  f"{cfg.get('wall_timeout_sec')}  unroll: {cfg.get('unroll')}  "
                  f"cascade_tgt_asm: {cfg.get('cascade_tgt_asm')}  "
                  f"workers: {cfg.get('workers')}")
-    lines.append(f"- total wall seconds: {s.get('wall_seconds_total')}")
+    lines.append(f"- total wall seconds: {s.get('wall_seconds_total')}  "
+                 f"cache_hits: {s.get('cache_hits', 0)}")
     lines.append("")
     lines.append("## Summary")
     lines.append("")
@@ -155,7 +159,7 @@ def render_markdown(doc):
     for key in ("matched", "ready", "skip_complex_abi", "eq", "neq",
                 "timeout", "error", "VERIFY_FAIL", "relaxed_ret_count",
                 "over_pruned_ret_count", "cascade_triggered",
-                "rescued_eq_via_tgt_asm"):
+                "rescued_eq_via_tgt_asm", "cache_hits"):
         lines.append(f"| {key} | {s.get(key, 0)} |")
     lines.append("")
     neqs = [f for f in doc["functions"] if f["status"] == "NEQ"]

@@ -81,14 +81,19 @@ scripts/native-sem-equiv-verify.py \
 `--no-cascade-tgt-asm`（关级联第二级）、`--resume`（从
 `<out-dir>/alive2_checkpoint.json` 断点续跑）、`--keep-pairs`（保留
 `<out-dir>/pairs/` 下的规范化模块）、`--fail-on-neq`（有 NEQ 时退出码 1，
-CI 用）。默认退出码 0 = 流水线本身完成；逐函数结果见报告。
+CI 用）、`--alive2-cache-dir <dir>`（跨 case 共享的 pair 结果缓存；
+按规范化 GT/lifted IR 内容 + 配置 + alive-tv 指纹哈希分桶原子写入，
+`alive_invocation_failed` 不缓存）、`--fast-timeout`（非默认快速档：
+未显式指定时把 SMT 超时降为 7500ms、墙钟超时降为 15s；默认口径仍为
+15000ms / 30s）。默认退出码 0 = 流水线本身完成；逐函数结果见报告。
 
 配置优先级：内置默认 < `--config` 文件 < `SEM_EQUIV_*` 环境变量 <
 CLI 参数。环境变量：`SEM_EQUIV_LLVM_BIN_DIR`、`SEM_EQUIV_ALIVE_TV`、
 `SEM_EQUIV_CLANG`、`SEM_EQUIV_WORKERS`、`SEM_EQUIV_SMT_TO_MS`、
 `SEM_EQUIV_WALL_TIMEOUT_SEC`、`SEM_EQUIV_UNROLL`、
 `SEM_EQUIV_CASCADE_TGT_ASM`、`SEM_EQUIV_RELAX_CALLER_DEMANDED_RET`、
-`SEM_EQUIV_ALIGN_MEM_INTRINSICS`、`SEM_EQUIV_PROJECT_DEAD_CALLEE_PARAMS`。
+`SEM_EQUIV_ALIGN_MEM_INTRINSICS`、`SEM_EQUIV_PROJECT_DEAD_CALLEE_PARAMS`、
+`SEM_EQUIV_ALIVE2_CACHE_DIR`。
 
 ## 输出
 
@@ -96,7 +101,8 @@ CLI 参数。环境变量：`SEM_EQUIV_LLVM_BIN_DIR`、`SEM_EQUIV_ALIVE_TV`、
 
 - `sem_equiv.json`：`summary`（`matched`、`ready`、`skip_complex_abi`、
   `eq`、`neq`、`timeout`、`error`、`VERIFY_FAIL`、`relaxed_ret_count`、
-  `over_pruned_ret_count`、级联统计、总耗时，顶层亦镜像计数）与
+  `over_pruned_ret_count`、级联统计、`cache_hits` 缓存命中数、总耗时；
+  基础计数亦镜像到顶层，但 `cache_hits` 仅出现在 `summary` 中）与
   `functions` 逐函数条目（状态、类别、耗时、级联阶段、`relaxed_ret`、
   Alive2 错误行与反例摘要、规范化层级）。
 - `sem_equiv.md`：可读报告，`NEQ functions` 一节逐条列出全部 NEQ 的

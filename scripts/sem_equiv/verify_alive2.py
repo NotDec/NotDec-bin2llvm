@@ -16,12 +16,14 @@ pairs whose config fingerprint matches.
 """
 
 import concurrent.futures
+import hashlib
 import json
 import os
 import pathlib
 import re
 import subprocess
 import sys
+import threading
 import time
 
 
@@ -39,6 +41,113 @@ def write_json_atomic(path, obj):
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(json.dumps(obj, indent=1, ensure_ascii=False))
     tmp.replace(path)
+
+
+def _alive_tv_identity(alive_tv):
+    """Identity of the alive-tv binary for cache-key fingerprinting."""
+    path = os.path.realpath(str(alive_tv))
+    try:
+        st = os.stat(path)
+        return {
+            "path": path,
+            "st_size": int(st.st_size),
+            "st_mtime_ns": int(st.st_mtime_ns),
+        }
+    except OSError:
+        return {"path": str(alive_tv)}
+
+
+def pair_cache_key(gt_name, gt_bytes, lifted_bytes, cfg, alive_tv_id):
+    """Deterministic 64-hex key over canonical pair content + config."""
+    header = {
+        "schema_version": 1,
+        "gt_name": gt_name,
+        "gt_sha256": hashlib.sha256(gt_bytes).hexdigest(),
+        "lifted_sha256": hashlib.sha256(lifted_bytes).hexdigest(),
+        "alive_tv_id": alive_tv_id,
+        "smt_to_ms": int(cfg["smt_to_ms"]),
+        "wall_timeout_sec": int(cfg["wall_timeout_sec"]),
+        "unroll": int(cfg["unroll"]),
+        "cascade_tgt_asm": bool(cfg.get("cascade_tgt_asm", True)),
+    }
+    blob = json.dumps(header, sort_keys=True, separators=(",", ":"),
+                      ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(blob).hexdigest()
+
+
+def _pair_cache_path(cache_dir, key):
+    return pathlib.Path(cache_dir) / key[:2] / f"{key}.json"
+
+
+def _load_pair_cache(cache_dir, key, rec):
+    path = _pair_cache_path(cache_dir, key)
+    try:
+        doc = json.loads(path.read_text())
+    except Exception:
+        return None
+    if not isinstance(doc, dict) or doc.get("cache_key") != key:
+        return None
+    if not isinstance(doc.get("stage1"), dict):
+        return None
+    return {
+        "id": rec["id"],
+        "gt_name": rec["gt_name"],
+        "lifted_name": rec.get("lifted_name"),
+        "addr": rec.get("addr"),
+        "status": doc.get("status"),
+        "final_label": doc.get("final_label"),
+        "via_tgt_asm": bool(doc.get("via_tgt_asm", False)),
+        "trigger_stage2": bool(doc.get("trigger_stage2", False)),
+        "category": doc.get("category"),
+        "detail": doc.get("detail", ""),
+        "error_line": doc.get("error_line", ""),
+        "counterexample_excerpt": doc.get("counterexample_excerpt", ""),
+        "alive": doc.get("alive", {}),
+        "stage1": doc.get("stage1"),
+        "stage2": doc.get("stage2"),
+        "cached": True,
+        "seconds": 0.0,
+        "seconds_stage1": 0.0,
+        "seconds_stage2": 0.0 if doc.get("stage2") is not None else None,
+        "cached_original_seconds": doc.get("seconds", 0.0),
+    }
+
+
+def _write_pair_cache(cache_dir, key, final):
+    if final.get("category") == "alive_invocation_failed":
+        return
+    path = _pair_cache_path(cache_dir, key)
+    tmp = None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        doc = {
+            "cache_key": key,
+            "schema_version": 1,
+            "status": final.get("status"),
+            "final_label": final.get("final_label"),
+            "via_tgt_asm": bool(final.get("via_tgt_asm", False)),
+            "trigger_stage2": bool(final.get("trigger_stage2", False)),
+            "category": final.get("category"),
+            "detail": final.get("detail", ""),
+            "error_line": final.get("error_line", ""),
+            "counterexample_excerpt": final.get("counterexample_excerpt", ""),
+            "alive": final.get("alive", {}),
+            "stage1": final.get("stage1"),
+            "stage2": final.get("stage2"),
+            "seconds": final.get("seconds", 0.0),
+        }
+        tmp = path.parent / (
+            f"{key}.json.tmp.{os.getpid()}.{threading.get_ident()}")
+        tmp.write_text(json.dumps(doc, indent=1, ensure_ascii=False))
+        os.replace(tmp, path)
+    except Exception:
+        # Cache writes are best-effort; concurrent writers/readers must
+        # never turn a benign race into a verification failure.
+        if tmp is not None:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
 
 
 def categorize(output, lifted_text):
@@ -193,6 +302,20 @@ def _run_one(task):
     timeout = cfg["wall_timeout_sec"]
     flags1 = stage_flags(cfg["smt_to_ms"], cfg["unroll"], tgt_is_asm=False)
     flags2 = stage_flags(cfg["smt_to_ms"], cfg["unroll"], tgt_is_asm=True)
+    cache_dir = cfg.get("cache_dir")
+    cache_key = None
+    if cache_dir:
+        try:
+            gt_bytes = pathlib.Path(rec["gt_path"]).read_bytes()
+            lifted_bytes = pathlib.Path(rec["lifted_path"]).read_bytes()
+            alive_tv_id = _alive_tv_identity(alive_tv)
+            cache_key = pair_cache_key(
+                rec["gt_name"], gt_bytes, lifted_bytes, cfg, alive_tv_id)
+            hit = _load_pair_cache(cache_dir, cache_key, rec)
+            if hit is not None:
+                return hit
+        except OSError:
+            cache_key = None
     lifted_text = ""
     try:
         lifted_text = pathlib.Path(rec["lifted_path"]).read_text(errors="ignore")
@@ -209,7 +332,7 @@ def _run_one(task):
         final = s2
         via_asm = (s2["status"] == "EQ")
     total = s1["seconds"] + (s2["seconds"] if s2 else 0.0)
-    return {
+    result = {
         "id": rec["id"],
         "gt_name": rec["gt_name"],
         "lifted_name": rec.get("lifted_name"),
@@ -228,7 +351,11 @@ def _run_one(task):
         "seconds": round(total, 3),
         "seconds_stage1": s1["seconds"],
         "seconds_stage2": s2["seconds"] if s2 else None,
+        "cached": False,
     }
+    if cache_dir and cache_key:
+        _write_pair_cache(cache_dir, cache_key, result)
+    return result
 
 
 def _fingerprint(cfg):
@@ -257,13 +384,17 @@ def _load_checkpoint(path, fingerprint, wanted_ids):
 
 def run_cascade(records, alive_tv, workers=8, smt_to_ms=15000,
                 wall_timeout_sec=30, unroll=2, cascade_tgt_asm=True,
-                checkpoint_path=None, resume=False):
+                checkpoint_path=None, resume=False, cache_dir=None):
     """Verify every record (dicts with id/gt_name/lifted_name/addr/
     gt_path/lifted_path).  Returns result dicts sorted by id.
 
     With ``checkpoint_path`` set, progress is persisted atomically
     after every completed pair.  ``resume=True`` reuses a checkpoint
     with a matching config fingerprint.
+
+    With ``cache_dir`` set, pair results are cached by canonical
+    content + config + alive-tv identity in ``<cache_dir>/<key[:2]>/``
+    and reused across cases sharing the same cache directory.
     """
     cfg = {
         "alive_tv": str(alive_tv),
@@ -272,6 +403,7 @@ def run_cascade(records, alive_tv, workers=8, smt_to_ms=15000,
         "wall_timeout_sec": int(wall_timeout_sec),
         "unroll": int(unroll),
         "cascade_tgt_asm": bool(cascade_tgt_asm),
+        "cache_dir": str(cache_dir) if cache_dir else None,
     }
     fingerprint = _fingerprint(cfg)
     wanted = {r["id"] for r in records}
@@ -304,4 +436,9 @@ def run_cascade(records, alive_tv, workers=8, smt_to_ms=15000,
                 futs = {ex.submit(_run_one, (rec, cfg)): rec for rec in todo}
                 for fut in concurrent.futures.as_completed(futs):
                     _absorb(fut.result())
+    if cfg.get("cache_dir"):
+        cache_hits = sum(1 for r in results.values()
+                         if r.get("cached") is True)
+        print(f"alive2 cascade: cache_hits={cache_hits} "
+              f"total={len(results)}", flush=True)
     return sorted(results.values(), key=lambda x: x["id"])
