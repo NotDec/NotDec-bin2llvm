@@ -29,7 +29,7 @@
 | 用途 | 工具 / 路径 | 来源 / 版本 | 说明 |
 |---|---|---|---|
 | CPU 时间采样 | `/usr/bin/perf`（实际二进制 `/usr/lib/linux-tools/6.8.0-31-generic/perf`） | `linux-tools-common` + `linux-tools-6.8.0-31-generic`；`perf version 6.8.1` | `record` / `report` / `annotate` |
-| 墙钟与 RSS 旁证 | `/usr/bin/time -v` | `time` 包 | 提供 User/System/Elapsed time 与 `Maximum resident set size`；缺失时 runner 自动回退到 `/proc/<pid>/status` 的 `VmHWM` 轮询 |
+| 墙钟与 RSS 旁证 | `/usr/bin/time -v` | `time` 包 | 提供 User/System/Elapsed time 与 `Maximum resident set size`；缺失时 `run_bench2_large_bench.py` 自动回退到 `/proc/<pid>/status` 的 `VmHWM` 轮询（`run_coreutils_bench.py` 无 `/usr/bin/time` 时不轮询 `VmHWM`） |
 | Runner 阶段产物 | `status.json`、`lift.time.txt`、`metrics.json` | `/sn640/NotDec-bin2llvm-Bench/scripts/run_{bench2_large,coreutils}_bench.py` | `status.json` 记录 `wall_sec` / `max_rss_kb`；`lift.time.txt` 是 `/usr/bin/time -v` 原样输出；`metrics.json` 是最终 IR 指标与 `verify.ok` |
 | 内置阶段计时 | `NOTDEC_TIMING=1` 环境变量 | `tools/notdec-native-llvm.cpp`、`lib/passes/register/NativeLocalRegisterSSA.cpp` | stderr 打印 `[timing] pipeline total`、`[timing] write-module` 以及 `local-register-ssa` 内部各阶段耗时 |
 | Heap profile | `libjemalloc.so.2`（`/lib/x86_64-linux-gnu/libjemalloc.so.2`） | `libjemalloc2` + `libjemalloc-dev`；jemalloc `5.3.0-2build1` | 只通过 `LD_PRELOAD` 注入 |
@@ -294,12 +294,11 @@ env LD_PRELOAD=/lib/x86_64-linux-gnu/libjemalloc.so.2 \
     --config "$CONFIG"
 ```
 
-小件如 `fortune` / coreutils 小工具建议把采样密度调高（`lg_prof_sample:16`），必要时
+coreutils 小工具（如 `echo`）建议把采样密度调高（`lg_prof_sample:16`），必要时
 降低 `lg_prof_interval` 才会出现 `.i*.heap`：
 
 ```bash
-CASE=fortune
-SNAP_DIR="$BENCH/snapshots/bench2-large/$CASE"
+NAME=echo
 # MALLOC_CONF 使用 lg_prof_sample:16,lg_prof_interval:27
 ```
 
@@ -408,3 +407,13 @@ coreutils 同理，把 `SNAP` 换成
 - 纯性能 / 内存优化必须保证生成的 LLVM IR **逐字节不变**，或经过严格等价校验；
 - 涉及算法 / 分析步骤增减的改动，禁止绕过流程，必须走架构审批流程；
 - profile 只是定位手段，不能用“指标外观变好”或“时间下降”替代 IR 等价性验证。
+
+**跨 allocator 产物一致性口径**（CPU vs Heap）：
+
+- 宿主机 `fortune` 实测发现：`cpu/out.ll`（glibc）与 `heap/out.ll`（jemalloc）在函数内 SSA
+  命名归一后 **3864 行逐行一致**（指令 / 块 / 常量 / 元数据零差异）；但受 allocator 与 ASLR
+  指针序影响，部分 SSA 名称后缀（如 `%RAX.coalesced_ssa` 编号）会变化，导致 `sha256sum` 不同；
+- 因此，**跨 allocator（CPU vs Heap）profiling 验收不要求 `out.ll` sha256 逐字节一致**，
+  验收改为：`metrics.json` 均 `verify.ok=true` 且指标一致 + **函数内 SSA 归一后 `out.ll`
+  逐行结构一致**；
+- 同 allocator 下的纯性能 / 内存优化验收仍要求 `out.ll` 逐字节一致或函数内 SSA 归一后完全一致。

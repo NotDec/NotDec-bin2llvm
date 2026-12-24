@@ -84,7 +84,7 @@ free -h
 - **验收标准**：
   1. `cpu/perf.data` 非空，且 `perf report --stdio --children` 与 `--no-children` 输出解析出 `notdec::` / `llvm::` 可读函数名（非纯 `[unknown]` / 裸地址）；
   2. `heap/jeprof.out.*.heap` 非空，且 `jeprof --text --cum --alloc_space` 输出 `Total:` 非零与可读符号名；
-  3. `cpu/metrics.json` 与 `heap/metrics.json` 均显示 `"verify": {"ok": true}`，且 `sha256sum cpu/out.ll heap/out.ll` 逐字节一致。
+  3. `cpu/metrics.json` 与 `heap/metrics.json` 均显示 `"verify": {"ok": true}` 且关键计数（`definitions`/`blocks`/`instructions`/`unknown`/`register_reads`）一致，且**函数内 SSA 归一后两份 `out.ll` 逐行结构一致**（跨 glibc vs jemalloc 不要求原始 `sha256sum` 逐字节一致，原因见 §4.1）。
 
 ```bash
 CASE=fortune
@@ -179,8 +179,34 @@ profile_large_case() {
   jeprof --text --cum --alloc_space "$TOOL" "$FINAL_HEAP" | head -n 80 > "$OUT/heap/jeprof-alloc-cum.txt"
   jeprof --text --alloc_space "$TOOL" "$FINAL_HEAP" | head -n 80 > "$OUT/heap/jeprof-alloc-flat.txt"
 
-  echo "=== [$CASE] verify IR parity & summary ==="
+  echo "=== [$CASE] verify IR parity (SSA-normalized across allocators) & summary ==="
   sha256sum "$OUT/cpu/out.ll" "$OUT/heap/out.ll" | tee "$OUT/ir-sha256.txt"
+  python3 - "$OUT/cpu/out.ll" "$OUT/heap/out.ll" <<'PY' | tee "$OUT/ir-norm-parity.txt"
+import re, sys
+def norm(path):
+    out, cur, idx = [], {}, 0
+    tok = re.compile(r'%(?:"[^"]+"|[-a-zA-Z$._0-9]+)')
+    with open(path) as f:
+        for line in f:
+            if line.startswith("define "):
+                cur, idx = {}, 0
+            def repl(m):
+                nonlocal idx
+                k = m.group(0)
+                if k not in cur:
+                    cur[k] = f"%v{idx}"; idx += 1
+                return cur[k]
+            out.append(tok.sub(repl, line) if cur or line.startswith("define ") else line)
+            if line.strip() == "}":
+                cur, idx = {}, 0
+    return out
+a, b = norm(sys.argv[1]), norm(sys.argv[2])
+if a == b:
+    print(f"SSA_NORMALIZED_PARITY=OK lines={len(a)}")
+else:
+    print(f"SSA_NORMALIZED_PARITY=DIFF lines_a={len(a)} lines_b={len(b)}")
+    sys.exit(1)
+PY
   grep -E "User time|System time|Elapsed|Maximum resident" "$OUT/cpu/lift.time.txt" "$OUT/heap/lift.time.txt"
   grep "\[timing\]" "$OUT/cpu/lift.stderr" || true
 }
@@ -196,7 +222,7 @@ profile_large_case() {
 | 4 | `ffmpeg-libavfilter` | `binaries/bench2-large/ffmpeg-libavfilter` (13M) / `ffmpeg-libavfilter.gtirb` (177M) | ~1565s / ~1650s | **~24.3 GiB** | **等 `sem-equiv` 结束，`available >= 32 GiB`，单件独跑** | `profile_large_case ffmpeg-libavfilter` |
 
 - **每件验收标准**：
-  1. `cpu/metrics.json` 与 `heap/metrics.json` 均 `"verify": {"ok": true}`，且 `ir-sha256.txt` 两者 `out.ll` 逐字节一致；
+  1. `cpu/metrics.json` 与 `heap/metrics.json` 均 `"verify": {"ok": true}` 且 `module`/`unknown`/`register_reads` 指标一致，且 `ir-norm-parity.txt` 显示 `SSA_NORMALIZED_PARITY=OK`（**跨 glibc vs jemalloc 不要求原始 `sha256sum` 逐字节一致**）；
   2. `cpu/perf-cum.txt`、`cpu/perf-flat.txt` 正常解析出 Top 热点符号及占比，`cpu/lift.stderr` 包含 `[timing]` 阶段耗时；
   3. `heap/inuse-by-interval.txt` 含多份 `.i*.heap` 周期快照，峰值 `inuse` 接近 `Maximum resident set size` 量级，`heap/jeprof-peak-inuse-cum.txt` 与 `heap/jeprof-alloc-cum.txt` 均解析出清晰调用栈。
 - **产物回收**：宿主机跑完后，容器与宿主机共享 `/sn640`；若 `/tmp` 不共享，请将 `/tmp/host-profile-fa11fa5` 下的报告文本（`*.txt`、`metrics.json`、`lift.stderr`、`ir-sha256.txt`，不含大体积 `out.ll`/`perf.data`）复制到 `/sn640/NotDec-bin2llvm-Bench/runs/host-profile-fa11fa5/` 供容器内 Reviewer 与 `dsh` 直接读取分析。
@@ -219,8 +245,26 @@ profile_large_case() {
 
 ---
 
-## 4. 后续追加区（待 C1 / C2 / A3 / Profiling 结果回填）
+## 4. B3 宿主机 Profiling 进展与发现
+
+### 4.1 `fortune` 端到端验证结果（通过，更新跨 allocator 验收口径）
+
+报告位置：`/sn640/NotDec-bin2llvm-Bench/runs/host-profile-fa11fa5/fortune/report-host-dsh.md`。
+
+- **工具链验证通过**：
+  - CPU `perf`：74 samples（1.197 MiB），符号完整可读（`notdec::`、`llvm::`、`ghidra::`）；elapsed `1.57s`，RSS `599.5 MiB`（glibc malloc）。
+  - Heap `jemalloc` + `jeprof`：elapsed `0.78s`，RSS `111.7 MiB`；峰值 `i2.heap` 估算 `inuse = 18.4 MB`，累计 `alloc = 493.1 MB`，符号完整可读。
+  - **早期热点线索**：即使在 `fortune` 上，`jeprof` 峰值 `inuse` 中 `runNativeRegisterSummary → Analyzer::run / runBottomUp / solveFunction → DenseMap::allocateBuckets / DenseMapBase::copyFrom / State::State` 已占 **67.3%（12.4/18.4 MB）**，值得在四大件报告出来后重点对照验证。
+- **IR 命名随 allocator/ASLR 变化（非确定性发现与评估）**：
+  - `cpu/out.ll`（glibc）与 `heap/out.ll`（jemalloc）两份 `metrics.json` 均 `verify.ok=true`、`unknown=0`、`reads=0`；
+  - 函数内 SSA 归一后 **3,864 行逐行完全一致**（指令、基本块、常量、元数据零差异），唯一差异是 `%RAX.coalesced_ssa` / `%RBX.coalesced_ssa` 等 SSA 变量编号后缀不同（由指针哈希容器遍历顺序受 allocator/ASLR 地址影响导致）。
+  - **口径调整**：跨 allocator（glibc vs jemalloc）profiling 验收更新为 `verify.ok=true` + 指标一致 + **函数内 SSA 归一后 `out.ll` 逐行结构一致**（已同步更新 `docs/performance-profiling.md` 与本文 §2）；`fortune` 按新口径判定**验证通过**，宿主机可继续执行 `vim`、`python`。
+  - **是否作为待决策条目评估**：该现象本质是 `coalesced_ssa` 等处的指针序遍历非确定性（不影响语义、不涉及 `Arch2.md` 分析阶段增减），**不构成需要拍板的架构决策**，因此暂不占 `worktrees/messages.md` 架构审批位；记录为低优先级确定性清理项（若后续同 allocator 优化需要逐字节 sha 对比，可随时单开小工单改 `MapVector`/`SetVector` 消除）。
+
+---
+
+## 5. 后续追加区（待 C1 / C2 / A3 / 四大件 Profiling 结果回填）
 
 - C1/C2（四大件残留 reads 聚类与低风险修复清单）：待回填
 - A3（`clang22` 428 全量 `sem-equiv` 对比与 B4 cache 总耗时）：待回填
-- B3（宿主机 Profiling 热点分析与零 IR 变更优化清单）：待回填
+- B3（宿主机 `vim`/`python`/`ffmpeg-libavcodec`/`ffmpeg-libavfilter` 热点分析与零 IR 变更优化清单）：待回填
