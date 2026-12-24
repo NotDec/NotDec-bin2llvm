@@ -158,3 +158,33 @@
 | 2 | `bbd106a` | `RegisterSummary*.{h,cpp}`：`Analyzer::entryValueOrigin` 空表早退 + 非指针跳过 `stripPointerCasts` + 全局单调 `ValueOriginsVersion` 驱动的迭代 DFS 记忆化 | `ffmpeg-libavutil` `summary` **8.42s → 5.25s (-37.6%)**，`lrssa total` **25.13s → 21.64s (-13.9%)** | `ffmpeg`/`tmux` `.ll` SHA-256 **逐字节 0 diff**，`summary_test` 60/60 pass |
 | 3 | `4f8e426` | `NativeRegisterDemandAnalysis.cpp`：`indexFrameAccesses` 帧访问索引化（`FramePtrToInts`/`FrameLoads` 含 `HasUnresolvedLoad`）+ per-block 可达性位图缓存 + `isProvenCalleeSavedFrameStore` / `provenPreservedCalleeSavedGlobal` 记忆化 | `tmux` `register-demand-analysis` **1.20s → 0.80s (-33.3%)**（rewrite stage **3.06s → 2.72s, -11.1%**）；`ffmpeg-libavutil` demand **1.08s → 0.76s (-29.6%)** | `tmux`/`ffmpeg` `.ll` SHA-256 **逐字节 0 diff**，`demand_test` 全绿 |
 | 4 | `367a3c6` | `RegisterSummary*.{h,cpp}`：`State` 热容器 `std::map`/`std::set` 换标准 `llvm::DenseMap`/`llvm::SmallPtrSet` + `joinState` 消除 `originGlobals` 临时 set 与默认 `Cell`/`RegisterOriginBits` 构造 + `solveFunction`/`collectExternalCallsiteEvidence` 跳过无用拷贝 | **叠加（1+2+4）相对初始基线**：`ffmpeg-libavutil` `summary` **8.42s → 3.76s (-55.3%，2.24×)**，`lrssa total` **25.13s → 17.09s (-32.0%)**；`tmux` `summary` **5.14s → 3.52s (-31.5%)**，`lrssa total` **10.30s → 8.22s (-20.2%)** | `tmux`/`ffmpeg` 完整 `.ll` 与基线 **逐字节 0 diff**，LLVM 22 `verify OK`，`summary_test` 全绿 |
+
+---
+
+## 七、阶段三：B5 候选 4 合流、`ffmpeg-libavcodec` 支配修复与 `bench2-large` 18/18 满贯（2026-12-24）
+
+### 7.1 B5 候选 4 合流（`233f777`，全部 5/5 B5 纯数据结构优化收口）
+- **Commit**：`233f777`（`perf(local-ssa): use block-tiered DenseMaps, reuse DominatorTree, and cache plannedRangesCovering`，独立只读复审拦下并修复 `FunctionBuilderSsa.cpp:487-491` `RangeLossCauses` DenseMap 迭代器失效后获 **APPROVE** 线性合流）。
+- **实测效果（clean 快照）**：
+  - `tmux` `builder`：**3.00s → 1.65s (-45.0%)**，`local-register-ssa total` **8.48s → 7.22s (-15.0%)**；
+  - `ffmpeg-libavutil` `builder`：**2.87s → 1.86s (-35.2%，相对初始 5.47s 累计 2.94× 加速)**；
+  - `tmux` 与 `ffmpeg-libavutil` 完整输出 `.ll` 与基线 **SHA-256 逐字节 0 diff**，LLVM 22 `verify OK`。
+
+### 7.2 `ffmpeg-libavcodec` 支配错误定位与修复合流（`dc0c8a3`）
+- **现象**：16.5M `ffmpeg-libavcodec` 在 `5765f61` 下 `local-register-ssa` 报 15 条 `Instruction does not dominate all uses!`，全部集中在单函数 `@FUN_5e2220`。
+- **根因（既有缺陷，由 `70dfbef` 引入，非 B5 引入）**：`lib/passes/register/NativeLocalRegisterSSA.cpp:903-977`（`correlatedApplyThreading`）对 `S → D1 → DA` 执行 jump-threading 时未检查 `takenBB`（`DA`）沿后继会回边到达 `chainSet`（`D1`），将原本仅由 `D1` 支配的单前驱循环体 `DA` 变成多入口不可约环，破坏了 `D1` 内自引用/环路 PHI 的支配关系（单函数 `/tmp/triage-libavcodec/fn_pre.ll` 在 `71ad9c8` 与 `5765f61` 上均秒级复现一致的 16 条报错）。
+- **修复**：`dc0c8a3`（独立只读复审 **APPROVE** 线性合流）在 `correlatedApplyThreading` 开头增加迭代 BFS 守卫——若 `takenBB` 沿后继可达 `chainSet` 则拒绝线程化（对 DAG 正向线程化零误杀），补回边自引用 PHI 回归单测（`native_register_localssa_test` 全绿），`/tmp/triage-libavcodec/fn_pre.ll` 由 exit 1 恢复 **exit 0 + LLVM 22 `verify OK` (0.169s)**。
+
+### 7.3 `bench2-large` 18/18 满贯 `verify OK` 与 B5 端到端前后对比
+- **最终合并 Run**：`runs/20261224-bench2large-all18-dc0c8a3`（快照 `/tmp/notdec-native-llvm-dc0c8a3` + `5765f61` 17 件；已刷新 [PROGRESS.md](file:///sn640/NotDec-bin2llvm-Bench/PROGRESS.md) 的 `## bench2-large` 章节，`gcc13` 与 `clang22` 章节逐字节不变；详报 `/tmp/bench2large-dc0c8a3-report.md`）。
+- **最终 18/18 满贯汇总**：
+  - **`verify_ok`**：**18/18（100% 满贯，全部 `error_class=ok`）**；
+  - **0-read**：**5/18**（`fortune`、`php-calendar`、`php-sockets`、`vsftpd`、`wrk`）；
+  - **`unknown`**：全 18 件仅 **5 条**（`python` 3 条不可达除零死路径 + `ffmpeg-libavcodec` 2 条 `poison_terminator_value`），其余 **16/18 均为 `unknown=0`**；
+  - **两大超大规模库实测指标**：
+    - **`ffmpeg-libavcodec` (16.5M)**：**11,278 函数**、252,695 blocks、**3,612,849 指令**，`verify_ok=true`，`reads=742`，`unobserved=0`，`unknown=2`，`lift=859.8s`，`audit=3.59s`，峰值 RSS `24.28 GiB`；
+    - **`ffmpeg-libavfilter` (13.5M)**：**10,497 函数**、260,622 blocks、**2,338,200 指令**，`verify_ok=true`，`reads=4,741`，`unobserved=34`，**`unknown=0`**，`lift=1,564.5s`，`audit=2.56s`，峰值 RSS `24.35 GiB`。
+- **B5 + `77adc42` 端到端总提速（旧 15 成功 case，`71ad9c8 → 5765f61`）**：
+  - **lift 合计**：`1,759.5s → 945.1s`（**-46.3%**，其中 `tmux` `-77.7%`、`ffmpeg-libavutil` `-77.6%`、`ffmpeg-libavformat` `-75.4%`、`vim` `-20.1%`、`python` `-19.5%`）；
+  - **audit 合计**：`509.3s → 8.3s`（**-98.4%**，`vim` `500.2s → 2.18s` = **230× 加速**）；
+  - **端到端 `case_wall`**：`3,160.2s → 962.9s`（**-69.5%**）。
