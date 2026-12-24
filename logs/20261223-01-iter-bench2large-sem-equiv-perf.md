@@ -130,3 +130,31 @@
 - **B3（调整 canonicalize/Alive2 unroll 参数）**：91.6% TIMEOUT 函数无环，单改 unroll 收益有限且改 oracle 口径。
 - **B4（跨 case 复用等价 canonical pair 的 Alive2 结果）**：Top 50 唯一函数名占 TIMEOUT 时间 56.5%（14,199 实例 / 1,294 唯一名），按完整 canonical GT+lifted IR 文本 hash 跨 case 去重潜力极大，但需拍板是否允许在 benchmark 口径下启用跨 case 确定性结果缓存（含 TIMEOUT 缓存策略）。
 - **B5（后续 C++ lift 深度提速方向）**：`tmux` profiling 显示 `NativeRegisterSummary`（53.9%）与 `local-register-ssa builder`（27.6%）占大件 lift 核心耗时，后续可单独立项对 `NativeRegisterSummary` 做热点采样与纯数据结构优化。
+
+---
+
+## 六、阶段二：B5 大件 Lift 纯数据结构优化与 `bench2-large` 超大件突破（2026-12-24）
+
+### 6.1 `bench2-large` 超大件 `ddisasm` 排查（非外部工具限制）与 runner 增强
+- **排查结论**：`ffmpeg-libavfilter` (13.5M) 与 `ffmpeg-libavcodec` (16.5M) 此前失败并非外部 `ddisasm` 限制，而是 `run_bench2_large_bench.py` 硬编码 `--threads 1` 且此前并发叠加触发 40G 容器 OOM。
+- **单件 `--threads 4` 受控实测**（内存相对 `--threads 1` 仅增加 **+1.0%**，compute 提速 **1.8–1.9×**，`gtirb-pprinter` 汇编输出逐字节一致）：
+  - **`ffmpeg-libavfilter` (13.5M)**：**666.0s**，峰值 RSS **15.49 GiB**，成功产出 176.3 MiB 有效 GTIRB；
+  - **`ffmpeg-libavcodec` (16.5M)**：**408.7s**，峰值 RSS **18.43 GiB**，成功产出 147.8 MiB 有效 GTIRB；
+  - 两个 GTIRB 已归档缓存至 `/sn640/NotDec-bin2llvm-Bench/snapshots/bench2-large/`（**18/18 全部大件现已具备 GTIRB 缓存**）。
+  - 注：`ffmpeg-libavfilter` 的单线程 `notdec-native-llvm` lift 超过 900s（900s 时 RSS 仅 1.81 GiB，正常持续运行无崩溃），后续可用更大超时预算或配合 B5 提速后全量复跑。
+- **Runner 改进（`/sn640/NotDec-bin2llvm-Bench/scripts/run_bench2_large_bench.py`）**：新增 `--ddisasm-threads`（默认 `4`），并在缺少 `/usr/bin/time` 时通过 `/proc/<pid>/status` `VmHWM` 后台采样线程补齐 `ddisasm` 与 lift 峰值 RSS 采集（`fortune` 实测 `ddisasm_threads=4`、`max_rss_kb=88456`）。
+
+### 6.2 `bench2-large/python` 唯一 3 条 `notdec.unknown` 分诊结论
+- `FUN_39d530`（`python_hashlib_Hacl_Hash_SHA3_update`）中的 3 条 `notdec.unknown`（`poison_phi_incoming=2`、`poison_terminator_value=1`）全部落在 `rate == 0` 后的不可达除零陷阱死路径（`39db2c: div %ebx`，前序 `39d5bc: div %rbx` 及全非零 rate 表保证可达路径 `rate != 0`）。
+- 局部 SSA 正确合并了 `%EBX` 值，LLVM 22 `InstCombine` 依据支配条件 `rate == 0` 将 `udiv/urem` 合法折叠为 `poison`，`NativeRegisterFinalCleanup` 按既有策略将其替换为 `notdec.unknown`。**非 lifter 缺陷，归档为死/陷阱路径 UB 表示边界，无需补丁。**
+
+### 6.3 B5 大件 Lift 热点剖析与 4 项纯数据结构优化合流（零算法改动、输出 IR 逐字节一致）
+- **Profiling 方法**：500Hz `SIGPROF` + `backtrace` 采样（详报 `/tmp/profile-lift/report.md`），在 `bench2-large/tmux` 与 `ffmpeg-libavutil` 快照上锁定 `local-register-ssa`（`summary` + `builder`）与 `register-demand-analysis` 核心纯数据结构热点。
+- **4 项已通过独立只读复审 `APPROVE` 并线性 `ff-only` 合流至 `main` 的优化**：
+
+| 序号 | Commit | 模块 / 优化要点 | 实测前后对比（clean 快照隔离） | 等价性校验 |
+|---:|---|---|---|---|
+| 1 | `10c3856` | `FunctionBuilderRanges.cpp` / `FunctionBuilderSsa.cpp`：用双向交替 `ilist` 步进 `sameBlockComesBefore` 替代 `Instruction::comesBefore`，彻底消除大基本块反复触发 `BasicBlock::renumberInstructions()` | `ffmpeg-libavutil` `builder` **5.145s → 2.985s (-42.0%)**；`tmux` `builder` **3.095s → 2.920s (-5.7%)** | `ffmpeg`/`tmux` `.ll` SHA-256 **逐字节 0 diff**，`localssa_test` 全绿 |
+| 2 | `bbd106a` | `RegisterSummary*.{h,cpp}`：`Analyzer::entryValueOrigin` 空表早退 + 非指针跳过 `stripPointerCasts` + 全局单调 `ValueOriginsVersion` 驱动的迭代 DFS 记忆化 | `ffmpeg-libavutil` `summary` **8.42s → 5.25s (-37.6%)**，`lrssa total` **25.13s → 21.64s (-13.9%)** | `ffmpeg`/`tmux` `.ll` SHA-256 **逐字节 0 diff**，`summary_test` 60/60 pass |
+| 3 | `4f8e426` | `NativeRegisterDemandAnalysis.cpp`：`indexFrameAccesses` 帧访问索引化（`FramePtrToInts`/`FrameLoads` 含 `HasUnresolvedLoad`）+ per-block 可达性位图缓存 + `isProvenCalleeSavedFrameStore` / `provenPreservedCalleeSavedGlobal` 记忆化 | `tmux` `register-demand-analysis` **1.20s → 0.80s (-33.3%)**（rewrite stage **3.06s → 2.72s, -11.1%**）；`ffmpeg-libavutil` demand **1.08s → 0.76s (-29.6%)** | `tmux`/`ffmpeg` `.ll` SHA-256 **逐字节 0 diff**，`demand_test` 全绿 |
+| 4 | `367a3c6` | `RegisterSummary*.{h,cpp}`：`State` 热容器 `std::map`/`std::set` 换标准 `llvm::DenseMap`/`llvm::SmallPtrSet` + `joinState` 消除 `originGlobals` 临时 set 与默认 `Cell`/`RegisterOriginBits` 构造 + `solveFunction`/`collectExternalCallsiteEvidence` 跳过无用拷贝 | **叠加（1+2+4）相对初始基线**：`ffmpeg-libavutil` `summary` **8.42s → 3.76s (-55.3%，2.24×)**，`lrssa total` **25.13s → 17.09s (-32.0%)**；`tmux` `summary` **5.14s → 3.52s (-31.5%)**，`lrssa total` **10.30s → 8.22s (-20.2%)** | `tmux`/`ffmpeg` 完整 `.ll` 与基线 **逐字节 0 diff**，LLVM 22 `verify OK`，`summary_test` 全绿 |
