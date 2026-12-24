@@ -4066,6 +4066,211 @@ bool testInternalVarArgCallSkipsNonParamCallerEntryRegisters() {
                    "module failed verifier after internal vararg filter test");
 }
 
+// 外部返回槽多数投票测试用 ABI：一个整型输出 RAX 与一个浮点输出
+// XMM0_Qa（映射到 ZMM0 单元），以及一个整型入参 RDI。
+void attachIntFloatExternalReturnTestAbi(llvm::Module &module) {
+  notdec::bin2llvm::NativeAbiSpec abi;
+  abi.PrototypeName = "__int_float_external_return_test";
+  abi.StackPointerRegister = "RSP";
+  abi.StackPointerSpace = "register";
+
+  notdec::bin2llvm::NativeAbiParamEntry input;
+  input.MinSize = 1;
+  input.MaxSize = 8;
+  input.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+  input.Storage.Name = "RDI";
+  abi.Inputs.push_back(input);
+
+  auto addOutput = [&](const char *name, bool isFloat) {
+    notdec::bin2llvm::NativeAbiParamEntry output;
+    output.MinSize = isFloat ? 4 : 1;
+    output.MaxSize = 8;
+    if (isFloat) {
+      output.MetaType = "float";
+    }
+    output.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+    output.Storage.Name = name;
+    abi.Outputs.push_back(output);
+
+    notdec::bin2llvm::NativeAbiEffect killed;
+    killed.Kind = notdec::bin2llvm::NativeAbiEffectKind::KilledByCall;
+    killed.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+    killed.Storage.Name = name;
+    abi.Effects.push_back(killed);
+  };
+  addOutput("RAX", false);
+  addOutput("XMM0_Qa", true);
+  notdec::bin2llvm::attachNativeAbiMetadata(module, abi);
+}
+
+// 多调用点外部声明的返回槽：observations 每项 bit0 表示该调用点观察
+// RAX，bit1 表示观察 ZMM0。多调用点且两者都被观察时，按 callsite 计数
+// 多数决定整型（i64）或浮点（double）返回；单调用点保持原优先级（浮点）。
+bool runObservedExternalReturnMajorityCase(
+    const char *moduleName, const char *externalName,
+    const std::vector<unsigned> &observations, bool expectInteger) {
+  llvm::LLVMContext context;
+  llvm::Module module(moduleName, context);
+  module.setDataLayout("e-p:64:64");
+  attachIntFloatExternalReturnTestAbi(module);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *zmmType = llvm::IntegerType::get(context, 512);
+  llvm::GlobalVariable *zmm =
+      createRegisterGlobal(module, "ZMM0", zmmType, 0, 64);
+  (void)createRegisterGlobal(module, "RSP");
+  auto *intSink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      std::string(moduleName) + ".int.sink");
+  auto *floatSink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      std::string(moduleName) + ".float.sink");
+
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *external = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, externalName, module);
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      std::string(moduleName) + ".caller", module);
+  llvm::BasicBlock *entry = llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Function *partialRead64 =
+      notdec::bin2llvm::getOrInsertNativeRegisterPartialRead(
+          module, zmm->getType(), i64Type, 512, 64);
+  for (unsigned index = 0; index < observations.size(); ++index) {
+    storeRegister(builder, rdi,
+                  llvm::ConstantInt::get(i64Type, index + 1), "RDI");
+    builder.CreateCall(external);
+    if ((observations[index] & 1u) != 0) {
+      llvm::Value *returned = loadRegister(builder, rax, "RAX", "ret.rax");
+      builder.CreateStore(returned, intSink);
+    }
+    if ((observations[index] & 2u) != 0) {
+      llvm::Value *returned = builder.CreateCall(
+          partialRead64, {zmm, llvm::ConstantInt::get(i64Type, 0)},
+          "ret.zmm0");
+      builder.CreateStore(returned, floatSink);
+    }
+  }
+  builder.CreateRetVoid();
+
+  (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  (void)notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  external = module.getFunction(externalName);
+  bool ok = expect(external != nullptr,
+                   "majority-vote external declaration is missing");
+  if (external != nullptr) {
+    if (expectInteger) {
+      ok &= expect(external->getReturnType()->isIntegerTy(64),
+                   "majority integer external did not return i64 (RAX)");
+    } else {
+      ok &= expect(external->getReturnType()->isDoubleTy(),
+                   "majority float external did not return double (ZMM0)");
+    }
+  }
+  return ok && verifyOk(module,
+                        "module failed verifier after external return "
+                        "majority-vote test");
+}
+
+// 3 个调用点观察 RAX、1 个观察 ZMM0：整型返回胜出，声明返回 i64。
+bool testMultiCallsiteExternalReturnIntegerMajority() {
+  return runObservedExternalReturnMajorityCase(
+      "interface-external-return-int-majority",
+      "multi_site_int_majority_external", {1u, 1u, 1u, 2u},
+      /*expectInteger=*/true);
+}
+
+// 3 个调用点观察 ZMM0、1 个观察 RAX：浮点返回胜出，声明返回 double。
+bool testMultiCallsiteExternalReturnFloatMajority() {
+  return runObservedExternalReturnMajorityCase(
+      "interface-external-return-float-majority",
+      "multi_site_float_majority_external", {2u, 2u, 2u, 1u},
+      /*expectInteger=*/false);
+}
+
+// 单调用点同时观察 RAX 和 ZMM0：保持原有浮点优先行为（double）。
+bool testSingleCallsiteExternalReturnKeepsFloatPriority() {
+  return runObservedExternalReturnMajorityCase(
+      "interface-external-return-single-both",
+      "single_site_both_observed_external", {3u},
+      /*expectInteger=*/false);
+}
+
+// FFmpeg / libva / libstdc++ 关键外部原型：多返回槽 pair、i32 返回、
+// void 返回以及指针返回都必须按真实导入签名钉死。
+bool testFfmpegLibvaAndRehashPrototypes() {
+  using ValueType = notdec::bin2llvm::NativeExternalPrototype::ValueType;
+  const notdec::bin2llvm::NativeExternalPrototypeMap &prototypes =
+      notdec::bin2llvm::defaultNativeExternalPrototypes();
+  struct ExpectedPrototype {
+    const char *Name;
+    unsigned FixedArgs;
+    unsigned MaxReturnRegisters;
+    std::optional<ValueType> TypedReturn;
+  };
+  const ExpectedPrototype expected[] = {
+      {"_ZNKSt8__detail20_Prime_rehash_policy14_M_need_rehashEmmm", 4, 2,
+       std::nullopt},
+      {"vaMapBuffer", 3, 1, ValueType::I32},
+      {"av_freep", 1, 0, std::nullopt},
+      {"av_frame_free", 1, 0, std::nullopt},
+      {"av_calloc", 2, 1, ValueType::PointerSized},
+      {"av_mallocz", 1, 1, ValueType::PointerSized},
+      {"av_frame_alloc", 0, 1, ValueType::PointerSized},
+      {"av_pix_fmt_desc_get", 1, 1, ValueType::PointerSized},
+      {"av_buffer_pool_get", 1, 1, ValueType::PointerSized},
+      {"av_buffer_pool_init", 2, 1, ValueType::PointerSized},
+  };
+  bool ok = true;
+  for (const ExpectedPrototype &prototype : expected) {
+    auto it = prototypes.find(prototype.Name);
+    ok &= expect(it != prototypes.end(),
+                 (std::string("missing external prototype for ") +
+                  prototype.Name)
+                     .c_str());
+    if (it == prototypes.end()) {
+      continue;
+    }
+    const notdec::bin2llvm::NativeExternalPrototype &actual = it->second;
+    ok &= expect(actual.FixedArgs == prototype.FixedArgs &&
+                     !actual.VarArg && !actual.NoReturn &&
+                     actual.MaxReturnRegisters ==
+                         prototype.MaxReturnRegisters &&
+                     actual.TypedReturn == prototype.TypedReturn,
+                 (std::string("external prototype signature mismatch for ") +
+                  prototype.Name)
+                     .c_str());
+  }
+  auto rehashIt =
+      prototypes.find("_ZNKSt8__detail20_Prime_rehash_policy14_M_need_rehashEmmm");
+  ok &= expect(rehashIt != prototypes.end(),
+               "Prime_rehash_policy::_M_need_rehash prototype is missing");
+  if (rehashIt != prototypes.end()) {
+    const notdec::bin2llvm::NativeExternalPrototype &actual = rehashIt->second;
+    ok &= expect(actual.TypedParams ==
+                     std::vector<ValueType>{ValueType::I64, ValueType::I64,
+                                            ValueType::I64, ValueType::I64},
+                 "Prime_rehash_policy::_M_need_rehash params are not 4x i64");
+    ok &= expect(actual.ReturnSlots.size() == 2 &&
+                     actual.ReturnSlots[0].Register == "RAX" &&
+                     actual.ReturnSlots[1].Register == "RDX",
+                 "Prime_rehash_policy::_M_need_rehash did not keep RAX+RDX "
+                 "return slots");
+  }
+  auto freepIt = prototypes.find("av_freep");
+  ok &= expect(freepIt != prototypes.end() &&
+                   freepIt->second.ReturnSlots.empty(),
+               "av_freep unexpectedly gained explicit return slots");
+  return ok;
+}
+
 // 标准 libstdc++ 红黑树重平衡入口是 4 参 void，不能被调用点观察出的 RAX
 // 用法推成有返回值。
 bool testStdlibRbTreeInsertAndRebalanceIsVoid() {
@@ -4194,6 +4399,81 @@ bool testPosixBatch2ExternalPrototypes() {
                      it->second.MaxReturnRegisters ==
                          prototype.MaxReturnRegisters &&
                      it->second.TypedReturn == prototype.TypedReturn,
+                 (std::string("external prototype signature mismatch for ") +
+                  prototype.Name)
+                     .c_str());
+  }
+  return ok;
+}
+
+// 高频标准 C/POSIX 库函数按真实签名钉死返回类型，防止个别调用点的偶发
+// XMM 观察把 void 或整型/指针返回值污染成 double。
+bool testHighFrequencyCLibraryPrototypes() {
+  using ValueType = notdec::bin2llvm::NativeExternalPrototype::ValueType;
+  const notdec::bin2llvm::NativeExternalPrototypeMap &prototypes =
+      notdec::bin2llvm::defaultNativeExternalPrototypes();
+  struct ExpectedPrototype {
+    const char *Name;
+    unsigned FixedArgs;
+    bool VarArg;
+    unsigned MaxReturnRegisters;
+    std::optional<ValueType> TypedReturn;
+  };
+  const ExpectedPrototype expected[] = {
+      {"free", 1, false, 0, std::nullopt},
+      {"qsort", 4, false, 0, std::nullopt},
+      {"perror", 1, false, 0, std::nullopt},
+      {"rewind", 1, false, 0, std::nullopt},
+      {"dcgettext", 3, false, 1, ValueType::PointerSized},
+      {"strlen", 1, false, 1, ValueType::PointerSized},
+      {"memcpy", 3, false, 1, ValueType::PointerSized},
+      {"memmove", 3, false, 1, ValueType::PointerSized},
+      {"memset", 3, false, 1, ValueType::PointerSized},
+      {"memchr", 3, false, 1, ValueType::PointerSized},
+      {"strchr", 2, false, 1, ValueType::PointerSized},
+      {"strstr", 2, false, 1, ValueType::PointerSized},
+      {"strcpy", 2, false, 1, ValueType::PointerSized},
+      {"strncpy", 3, false, 1, ValueType::PointerSized},
+      {"strcat", 2, false, 1, ValueType::PointerSized},
+      {"strtol", 3, false, 1, ValueType::PointerSized},
+      {"malloc", 1, false, 1, ValueType::PointerSized},
+      {"calloc", 2, false, 1, ValueType::PointerSized},
+      {"realloc", 2, false, 1, ValueType::PointerSized},
+      {"fopen", 2, false, 1, ValueType::PointerSized},
+      {"getenv", 1, false, 1, ValueType::PointerSized},
+      {"strcmp", 2, false, 1, ValueType::I32},
+      {"strncmp", 3, false, 1, ValueType::I32},
+      {"strcasecmp", 2, false, 1, ValueType::I32},
+      {"strncasecmp", 3, false, 1, ValueType::I32},
+      {"strcoll", 2, false, 1, ValueType::I32},
+      {"fclose", 1, false, 1, ValueType::I32},
+      {"putc", 2, false, 1, ValueType::I32},
+      {"fputc", 2, false, 1, ValueType::I32},
+      {"getc", 1, false, 1, ValueType::I32},
+      {"fgetc", 1, false, 1, ValueType::I32},
+      {"fprintf", 2, true, 1, ValueType::I32},
+      {"printf", 1, true, 1, ValueType::I32},
+      {"sprintf", 2, true, 1, ValueType::I32},
+      {"__sprintf_chk", 4, true, 1, ValueType::I32},
+      {"sigismember", 2, false, 1, ValueType::I32},
+  };
+  bool ok = true;
+  for (const ExpectedPrototype &prototype : expected) {
+    auto it = prototypes.find(prototype.Name);
+    ok &= expect(it != prototypes.end(),
+                 (std::string("missing external prototype for ") +
+                  prototype.Name)
+                     .c_str());
+    if (it == prototypes.end()) {
+      continue;
+    }
+    const notdec::bin2llvm::NativeExternalPrototype &actual = it->second;
+    ok &= expect(actual.FixedArgs == prototype.FixedArgs &&
+                     actual.VarArg == prototype.VarArg &&
+                     !actual.NoReturn &&
+                     actual.MaxReturnRegisters ==
+                         prototype.MaxReturnRegisters &&
+                     actual.TypedReturn == prototype.TypedReturn,
                  (std::string("external prototype signature mismatch for ") +
                   prototype.Name)
                      .c_str());
@@ -12733,9 +13013,14 @@ int main() {
   ok &= testEraseDeadCalleeSavedStoreOnEscapedAndICmpFrame();
   ok &= testEraseMultiHopAndColdBlockPreservedCalleeSavedSaves();
   ok &= testInternalVarArgCallSkipsNonParamCallerEntryRegisters();
+  ok &= testMultiCallsiteExternalReturnIntegerMajority();
+  ok &= testMultiCallsiteExternalReturnFloatMajority();
+  ok &= testSingleCallsiteExternalReturnKeepsFloatPriority();
+  ok &= testFfmpegLibvaAndRehashPrototypes();
   ok &= testStdlibRbTreeInsertAndRebalanceIsVoid();
   ok &= testStdioExtAndPosixFadvisePrototypes();
   ok &= testPosixBatch2ExternalPrototypes();
+  ok &= testHighFrequencyCLibraryPrototypes();
   ok &= testMsvcUcrtAndWin32Prototypes();
   ok &= testExternalFixedArgumentFromPriorCallRdx();
   ok &= testCallsiteSpOffsetPreservesNonZeroFrameStackArg();

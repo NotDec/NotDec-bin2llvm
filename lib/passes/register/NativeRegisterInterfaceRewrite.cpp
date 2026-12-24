@@ -1612,6 +1612,40 @@ private:
     if (observed.empty()) {
       return;
     }
+    // 多调用点外部声明：整型首返回槽与浮点首返回槽同时被观察时按
+    // callsite 计数多数胜出。否则个别偶发/伪浮点观察（如某个调用点的
+    // ZMM0）会把整个外部声明推成 double，其余调用点的 RAX 返回值全部
+    // 退化成寄存器读。
+    if (calls.size() > 1 && !Abi.IntegerOutputsInOrder.empty() &&
+        !Abi.FloatOutputsInOrder.empty()) {
+      const std::string &firstIntName =
+          Abi.IntegerOutputsInOrder.front().UnitName;
+      const std::string &firstFloatName =
+          Abi.FloatOutputsInOrder.front().UnitName;
+      unsigned intCallCount = 0;
+      unsigned floatCallCount = 0;
+      for (const llvm::CallBase *call : calls) {
+        const NativeRegisterDemandCallsiteFacts *facts =
+            demandFactsForCall(call);
+        if (facts == nullptr) {
+          continue;
+        }
+        auto observes = [&](const std::string &name) {
+          auto it = facts->ExternalReturn.find(name);
+          return it != facts->ExternalReturn.end() && !it->second.isZero();
+        };
+        if (observes(firstIntName)) {
+          ++intCallCount;
+        }
+        if (observes(firstFloatName)) {
+          ++floatCallCount;
+        }
+      }
+      if (intCallCount > 0 && floatCallCount > 0 &&
+          intCallCount > floatCallCount) {
+        observed.erase(firstFloatName);
+      }
+    }
     std::map<std::string, llvm::APInt> observedMasks =
         observedExternalReturnMasks(calls);
     // 只看 Demand 真正观察到的 call_out；整型主输出与浮点输出互斥，绝不
