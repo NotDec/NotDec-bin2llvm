@@ -1317,7 +1317,7 @@ bool PcodeLowerer::lowerTerminator(size_t blockIndex, size_t opIndex, const Pcod
         auto blockIt = BlockForAddress.find(*target);
         if (blockIt == BlockForAddress.end()) {
           ResolvedCallTarget resolved =
-              Config.AddressResolver.resolveTailBranch(*target);
+              pcodeAddressResolver(Config).resolveTailBranch(*target);
           if (resolved.TargetKind ==
                   ResolvedCallTarget::Kind::ExternalFunction ||
               resolved.TargetKind ==
@@ -1379,7 +1379,7 @@ bool PcodeLowerer::lowerTerminator(size_t blockIndex, size_t opIndex, const Pcod
               blockIt != BlockForAddress.end()) {
             trueBlock = blockIt->second;
           } else if (auto resolved =
-                         Config.AddressResolver.resolveTailBranch(*target);
+                         pcodeAddressResolver(Config).resolveTailBranch(*target);
                      resolved.TargetKind ==
                              ResolvedCallTarget::Kind::ExternalFunction ||
                          resolved.TargetKind ==
@@ -1455,7 +1455,7 @@ bool PcodeLowerer::lowerTerminator(size_t blockIndex, size_t opIndex, const Pcod
       }
       if (auto gotAddress = sourceRam(op.Inputs[0])) {
         ResolvedIndirectSlot slot =
-            Config.AddressResolver.resolveIndirectSlot(*gotAddress);
+            pcodeAddressResolver(Config).resolveIndirectSlot(*gotAddress);
         if (slot.SlotKind == ResolvedIndirectSlot::Kind::ExternalFunction ||
             slot.SlotKind ==
                 ResolvedIndirectSlot::Kind::RelroInternalFunction) {

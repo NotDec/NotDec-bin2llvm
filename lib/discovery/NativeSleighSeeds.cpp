@@ -175,7 +175,8 @@ private:
     uint64_t requestedBytes = std::min<uint64_t>(end - start, *availableBytes);
     SleighInstructionDecode decode =
         decoder.decode(start, std::numeric_limits<uint64_t>::max(),
-                       requestedBytes, NullErrors);
+                       requestedBytes, NullErrors,
+                       /*includeMetadata=*/false);
     std::vector<NativeInstruction> decodedInstructions;
     for (const SleighInstructionSummary &summary : decode.Instructions) {
       if (summary.Address < start || summary.Address + summary.Size > end) {
@@ -362,7 +363,7 @@ private:
                                     *availableBytes));
     SleighInstructionDecode decode =
         decoder.decode(address, MaxInstructionsPerSeed, decodeBytes,
-                       NullErrors);
+                       NullErrors, /*includeMetadata=*/false);
     std::vector<NativeInstruction> decodedInstructions;
     uint64_t rangeStart = 0;
     uint64_t rangeEnd = 0;

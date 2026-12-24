@@ -513,15 +513,21 @@ PcodeProgram SleighInstructionDecoder::collectPcode(
 
 SleighInstructionDecode
 SleighInstructionDecoder::decode(uint64_t address, uint64_t maxInstructions,
-                                 uint64_t maxBytes, std::ostream &errorStream) {
+                                 uint64_t maxBytes, std::ostream &errorStream,
+                                 bool includeMetadata) {
   SleighInstructionDecode decode;
   if (!isValid() || maxInstructions == 0 || maxBytes == 0) {
     return decode;
   }
 
   decode.Pcode.IsBigEndian = Pimpl->IsBigEndian;
-  decode.Pcode.Registers = Pimpl->Registers;
-  decode.Pcode.UserOpNames = Pimpl->UserOpNames;
+  // Native discovery only consumes decode.Instructions and decode.Pcode.Ops;
+  // copying the per-architecture register/userop tables for every decoded
+  // basic block dominated decode allocation churn.
+  if (includeMetadata) {
+    decode.Pcode.Registers = Pimpl->Registers;
+    decode.Pcode.UserOpNames = Pimpl->UserOpNames;
+  }
 
   AssemblyCollector collector;
   PcodeCollector pcodeCollector(Pimpl->Engine, decode.Pcode);

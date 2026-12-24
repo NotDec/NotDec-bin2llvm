@@ -864,7 +864,7 @@ void PcodeLowerer::suppressAArch64LinkRegisterEffects(size_t start, size_t end,
 void PcodeLowerer::prepareX86PcThunkSuppression(const PcodeProgram &program) {
     ThunkBaseWrites.clear();
     PicBaseByVarnode.clear();
-    if (Config.AddressResolver.pcThunks().empty()) {
+    if (pcodeAddressResolver(Config).pcThunks().empty()) {
       return;
     }
 
@@ -886,7 +886,8 @@ void PcodeLowerer::prepareX86PcThunkSuppression(const PcodeProgram &program) {
       }
       ResolvedCallTarget thunkTarget;
       if (callTarget) {
-        thunkTarget = Config.AddressResolver.resolveDirectCall(*callTarget);
+        thunkTarget =
+            pcodeAddressResolver(Config).resolveDirectCall(*callTarget);
       }
       if (thunkTarget.TargetKind != ResolvedCallTarget::Kind::PcThunk) {
         start = end;

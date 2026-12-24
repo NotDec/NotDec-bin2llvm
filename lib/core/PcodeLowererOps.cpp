@@ -276,7 +276,7 @@ llvm::Value *PcodeLowerer::read(const VarnodeView &varnode) {
     llvm::Type *type = intType(varnode.Size);
     if (varnode.Space == "const") {
       if (varnode.Size == pointerByteSize()) {
-        ResolvedConstant resolved = Config.AddressResolver.resolveConstant(
+        ResolvedConstant resolved = pcodeAddressResolver(Config).resolveConstant(
             varnode.Offset, varnode.Size, currentConstantOrigin());
         if (resolved.RefKind == ResolvedConstant::Kind::FunctionRef) {
           return Builder.CreatePtrToInt(
@@ -310,7 +310,7 @@ llvm::Value *PcodeLowerer::read(const VarnodeView &varnode) {
     }
 
     if (varnode.Space == "ram") {
-      ResolvedMemorySlot slot = Config.AddressResolver.resolveStaticMemory(
+      ResolvedMemorySlot slot = pcodeAddressResolver(Config).resolveStaticMemory(
           varnode.Offset, varnode.Size, /*isWrite=*/false);
       if (slot.SlotKind == ResolvedMemorySlot::Kind::CopyExternalData) {
         if (llvm::GlobalVariable *global =
@@ -329,7 +329,7 @@ llvm::Value *PcodeLowerer::read(const VarnodeView &varnode) {
         }
       }
       if (auto bytes =
-              Config.AddressResolver.readReadOnlyConstantBytes(
+              pcodeAddressResolver(Config).readReadOnlyConstantBytes(
                   varnode.Offset, varnode.Size)) {
         return constantIntFromBytes(
             type, *bytes, CurrentProgram != nullptr &&
@@ -464,7 +464,7 @@ void PcodeLowerer::write(const VarnodeView &varnode, llvm::Value *value) {
     // 只会停留在 SSA 缓存里：函数指针表、全局计数器这类写会直接从 IR 里消失。
     // 不写回缓存，读侧继续走 load，避免跨动态写/调用读到过期的缓存值。
     if (varnode.Space == "ram") {
-      ResolvedMemorySlot slot = Config.AddressResolver.resolveStaticMemory(
+      ResolvedMemorySlot slot = pcodeAddressResolver(Config).resolveStaticMemory(
           varnode.Offset, varnode.Size, /*isWrite=*/true);
       if (slot.SlotKind == ResolvedMemorySlot::Kind::CopyExternalData) {
         if (llvm::GlobalVariable *global =
@@ -719,7 +719,7 @@ bool PcodeLowerer::lowerBinary(const PcodeOpView &op, std::string &errorMessage)
         if (pointerByteSize() == 4) {
           address &= 0xffffffffULL;
         }
-        ResolvedConstant resolved = Config.AddressResolver.resolveConstant(
+        ResolvedConstant resolved = pcodeAddressResolver(Config).resolveConstant(
             address, pointerByteSize(), ConstantAddressOrigin::PicBaseOffset);
         if (resolved.RefKind == ResolvedConstant::Kind::FunctionRef) {
           write(*op.Output,
@@ -1274,7 +1274,7 @@ bool PcodeLowerer::lowerLoad(const PcodeOpView &op, std::string &errorMessage) {
     if (auto *addressConstant = llvm::dyn_cast<llvm::ConstantInt>(address);
         addressConstant != nullptr && addressConstant->getBitWidth() <= 64) {
       const uint64_t va = addressConstant->getZExtValue();
-      ResolvedMemorySlot slot = Config.AddressResolver.resolveStaticMemory(
+      ResolvedMemorySlot slot = pcodeAddressResolver(Config).resolveStaticMemory(
           va, op.Output->Size, /*isWrite=*/false);
       if (slot.SlotKind == ResolvedMemorySlot::Kind::CopyExternalData) {
         if (llvm::GlobalVariable *global =
@@ -1294,7 +1294,7 @@ bool PcodeLowerer::lowerLoad(const PcodeOpView &op, std::string &errorMessage) {
           return true;
         }
       }
-      if (auto bytes = Config.AddressResolver.readReadOnlyConstantBytes(
+      if (auto bytes = pcodeAddressResolver(Config).readReadOnlyConstantBytes(
               va, op.Output->Size)) {
         write(*op.Output,
               constantIntFromBytes(
@@ -1401,7 +1401,7 @@ bool PcodeLowerer::lowerCall(const PcodeOpView &op, std::string &errorMessage) {
     if (!op.Output) {
       if (auto target = directTarget(op, 0)) {
         ResolvedCallTarget resolved =
-            Config.AddressResolver.resolveDirectCall(*target);
+            pcodeAddressResolver(Config).resolveDirectCall(*target);
         if (resolved.TargetKind ==
                 ResolvedCallTarget::Kind::ExternalFunction ||
             resolved.TargetKind ==
@@ -1422,7 +1422,7 @@ bool PcodeLowerer::lowerCallInd(const PcodeOpView &op, std::string &errorMessage
     if (!op.Output && requireInputCount(op, 1, errorMessage)) {
       if (auto gotAddress = sourceRam(op.Inputs[0])) {
         ResolvedIndirectSlot slot =
-            Config.AddressResolver.resolveIndirectSlot(*gotAddress);
+            pcodeAddressResolver(Config).resolveIndirectSlot(*gotAddress);
         if (slot.SlotKind == ResolvedIndirectSlot::Kind::ExternalFunction ||
             slot.SlotKind ==
                 ResolvedIndirectSlot::Kind::RelroInternalFunction) {

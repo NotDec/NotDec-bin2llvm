@@ -62,7 +62,8 @@ public:
 
   bool isValid() const;
   SleighInstructionDecode decode(uint64_t address, uint64_t maxInstructions,
-                                 uint64_t maxBytes, std::ostream &errorStream);
+                                 uint64_t maxBytes, std::ostream &errorStream,
+                                 bool includeMetadata = true);
 
   // Collect p-code for one range set with the decoder's already initialized
   // engine.  Native function lifting walks hundreds of functions; reparsing

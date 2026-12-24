@@ -999,7 +999,7 @@ std::unique_ptr<llvm::Module> buildConfirmedModule(
     }
     config.EntryFunctionName = resolverIt->second.Name;
     config.EntryFunctionLinkage = nativeFunctionLinkage(state, function);
-    config.AddressResolver = addressResolver;
+    config.AddressResolverPtr = &addressResolver;
     config.BlockRanges = blockRangesByStart(function);
     config.BlockSuccessors = blockSuccessors(function);
 
@@ -1839,7 +1839,7 @@ int main(int argc, char **argv) {
           }
           addressResolver->addInternalFunction(
               *options->FunctionEntry, config.EntryFunctionName, glue);
-          config.AddressResolver = *addressResolver;
+          config.AddressResolverPtr = &*addressResolver;
         }
         config.BlockRanges = blockRangesByStart(options->FunctionBlockRanges);
         config.BlockSuccessors = options->FunctionBlockSuccessors;

@@ -45,6 +45,10 @@ struct PcodeLoweringConfig {
   // live in this single resolver, built by buildNativeAddressResolver()
   // in discovery. The lowerer only queries it.
   NativeAddressResolver AddressResolver;
+  // Borrowed resolver used by callers that already own the resolver (e.g.
+  // buildConfirmedModule's per-function loop).  When set, the lowerer reads
+  // from here instead of copying AddressResolver into every config.
+  const NativeAddressResolver *AddressResolverPtr = nullptr;
 
   // Optional native block facts keyed by block start.  Native sparse functions
   // can have cold blocks far away from the entry, so contiguous P-Code order is
@@ -53,6 +57,12 @@ struct PcodeLoweringConfig {
   std::unordered_map<uint64_t, uint64_t> BlockRanges;
   std::unordered_map<uint64_t, std::vector<uint64_t>> BlockSuccessors;
 };
+
+inline const NativeAddressResolver &
+pcodeAddressResolver(const PcodeLoweringConfig &config) {
+  return config.AddressResolverPtr != nullptr ? *config.AddressResolverPtr
+                                              : config.AddressResolver;
+}
 
 std::unique_ptr<llvm::Module>
 buildPcodeModule(llvm::LLVMContext &context, const PcodeProgram &program,
