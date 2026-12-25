@@ -915,7 +915,25 @@ public:
         continue;
       }
       llvm::APInt bits = it->second;
-      if (processValue(value, bits)) {
+      llvm::APInt hardBits;
+      auto hardIt = HardDemand.find(value);
+      if (hardIt != HardDemand.end()) {
+        hardBits = hardIt->second;
+      }
+      bool processed = false;
+      if (hardBits.getBitWidth() != 0 && hardBits == bits) {
+        CurrentPropagationHard = true;
+        processed = processValue(value, bits);
+      } else if (hardBits.getBitWidth() == 0 || hardBits.isZero()) {
+        CurrentPropagationHard = false;
+        processed = processValue(value, bits);
+      } else {
+        CurrentPropagationHard = false;
+        processValue(value, bits);
+        CurrentPropagationHard = true;
+        processed = processValue(value, hardBits);
+      }
+      if (processed) {
         ++DemandedValuesSeen;
       }
     }
@@ -2749,7 +2767,8 @@ private:
     }
   }
 
-  void enqueue(llvm::Value *value, const llvm::APInt &bits) {
+  void enqueueWithHardness(llvm::Value *value, const llvm::APInt &bits,
+                           bool hard) {
     if (value == nullptr || bits.getBitWidth() == 0 || bits.isZero()) {
       return;
     }
@@ -2761,15 +2780,30 @@ private:
     if (trimmed.isZero()) {
       return;
     }
+    bool changed = false;
     auto [it, inserted] = Demand.try_emplace(value, llvm::APInt(width, 0));
     llvm::APInt merged = it->second | trimmed;
-    if (!inserted && merged == it->second) {
-      return;
+    if (inserted || merged != it->second) {
+      it->second = std::move(merged);
+      changed = true;
     }
-    it->second = std::move(merged);
-    if (InWorklist.insert(value).second) {
+    bool hardChanged = false;
+    if (hard) {
+      auto [hardIt, hardInserted] =
+          HardDemand.try_emplace(value, llvm::APInt(width, 0));
+      llvm::APInt hardMerged = hardIt->second | trimmed;
+      if (hardInserted || hardMerged != hardIt->second) {
+        hardIt->second = std::move(hardMerged);
+        hardChanged = true;
+      }
+    }
+    if ((changed || hardChanged) && InWorklist.insert(value).second) {
       Worklist.push_back(value);
     }
+  }
+
+  void enqueue(llvm::Value *value, const llvm::APInt &bits) {
+    enqueueWithHardness(value, bits, CurrentPropagationHard);
   }
 
   // 配对 PHI 守卫：守卫表达式被拆成互不重叠的位段，每段来自 phiBlock 内的
@@ -3281,12 +3315,20 @@ private:
       enqueue(operand, bits);
       return;
     }
-    llvm::APInt trimmed = bits.zextOrTrunc(width);
-    auto demandIt = Demand.find(phi);
-    if (demandIt != Demand.end() && (demandIt->second & trimmed) == trimmed) {
-      enqueue(operand, bits);
-      return;
-    }
+  llvm::APInt trimmed = bits.zextOrTrunc(width);
+  auto demandIt = Demand.find(phi);
+  bool alreadyDemanded =
+      demandIt != Demand.end() && (demandIt->second & trimmed) == trimmed;
+  if (alreadyDemanded && CurrentPropagationHard) {
+    auto hardIt = HardDemand.find(phi);
+    alreadyDemanded =
+        hardIt != HardDemand.end() &&
+        (hardIt->second & trimmed) == trimmed;
+  }
+  if (alreadyDemanded) {
+    enqueue(operand, bits);
+    return;
+  }
     llvm::DominatorTree &tree = dominatorTree(*function);
     if (!tree.isReachableFromEntry(phiBlock) ||
         !tree.isReachableFromEntry(useBB) ||
@@ -3403,7 +3445,8 @@ private:
         continue;
       }
       addLiveOut(&function, global,
-                 rangeMask(widthIt->second, slot->OffsetBits, slot->SizeBits));
+                 rangeMask(widthIt->second, slot->OffsetBits, slot->SizeBits),
+                 /*forceHard=*/true);
     }
     for (const NativeRegisterSlotSpec &spec : pin.Params) {
       std::optional<NativeSignatureSlot> slot =
@@ -3662,6 +3705,7 @@ private:
   }
 
   void initializeObservations() {
+    CurrentPropagationHard = true;
     for (llvm::Function &function : Module) {
       if (function.isDeclaration()) {
         continue;
@@ -3858,7 +3902,9 @@ private:
                   continue;
                 }
               }
-              enqueue(boundary->Value, fullMaskFor(boundary->Value));
+              enqueueWithHardness(boundary->Value,
+                                  fullMaskFor(boundary->Value),
+                                  /*hard=*/false);
             } else if (callee == nullptr) {
               // 间接调用：Phase 1 已经按逐点证据推好了输入槽集合。有该
               // 调用点的 metadata 时只观察其中列出的槽；没有 metadata 的
@@ -3871,12 +3917,16 @@ private:
                   continue;
                 }
               }
-              enqueue(boundary->Value, fullMaskFor(boundary->Value));
+              enqueueWithHardness(boundary->Value,
+                                  fullMaskFor(boundary->Value),
+                                  /*hard=*/false);
             } else if (callee->isDeclaration()) {
               SignatureShape shape = externalShapeForCall(*callee);
               if (shape.Params.empty() && !shape.VarArg) {
                 // 缺失 metadata（例如裸手写单测）：保留原有保守观察。
-                enqueue(boundary->Value, fullMaskFor(boundary->Value));
+                enqueueWithHardness(boundary->Value,
+                                    fullMaskFor(boundary->Value),
+                                    /*hard=*/false);
                 demandCrossRegisterEntryVarArgTail(&function, boundary->Value,
                                                    boundary->Global);
                 continue;
@@ -3885,7 +3935,12 @@ private:
                 llvm::APInt observed =
                     externalFixedSlotObservedMask(*boundary, shape);
                 if (!observed.isZero()) {
-                  enqueue(boundary->Value, observed);
+                  const bool knownPrototype =
+                      Prototypes != nullptr &&
+                      lookupNativeExternalPrototype(
+                          *Prototypes, callee->getName()) != nullptr;
+                  enqueueWithHardness(boundary->Value, observed,
+                                      /*hard=*/knownPrototype);
                 }
                 continue;
               }
@@ -3910,12 +3965,16 @@ private:
               if (isFloat && Win64Abi) {
                 continue;
               }
-              enqueue(boundary->Value, fullMaskFor(boundary->Value));
+              enqueueWithHardness(boundary->Value,
+                                  fullMaskFor(boundary->Value),
+                                  /*hard=*/false);
               demandCrossRegisterEntryVarArgTail(&function, boundary->Value,
                                                  boundary->Global);
             } else {
               // 内部 callee 但缺结构效应事实：保持原有保守观察。
-              enqueue(boundary->Value, fullMaskFor(boundary->Value));
+              enqueueWithHardness(boundary->Value,
+                                  fullMaskFor(boundary->Value),
+                                  /*hard=*/false);
             }
           }
           continue;
@@ -6241,7 +6300,7 @@ private:
   }
 
   void addLiveOut(llvm::Function *function, llvm::GlobalVariable *global,
-                  const llvm::APInt &bits) {
+                  const llvm::APInt &bits, bool forceHard = false) {
     unsigned width = Widths.at(global);
     llvm::APInt wanted = normalize(bits, width);
     if (wanted.isZero()) {
@@ -6256,6 +6315,10 @@ private:
       return;
     }
     stored |= delta;
+    const bool exitHard =
+        forceHard || Options.Sound ||
+        Abi.InternalReturnRegisters.count(unitNameForGlobal(global)) != 0 ||
+        !abiOutputMask(global).isZero();
     llvm::APInt covered(width, 0);
     auto exitsIt = ExitNodes.find(function);
     if (exitsIt != ExitNodes.end()) {
@@ -6272,8 +6335,10 @@ private:
         if (want.isZero()) {
           continue;
         }
-        enqueue(info->Value,
-                want.lshr(info->BitOffset).zextOrTrunc(info->BitWidth));
+        enqueueWithHardness(info->Value,
+                            want.lshr(info->BitOffset)
+                                .zextOrTrunc(info->BitWidth),
+                            exitHard);
       }
     }
     llvm::APInt uncovered = delta & ~covered;
@@ -6609,7 +6674,7 @@ private:
       auto deferredIt = deferredFnIt->second.find(global);
       if (deferredIt != deferredFnIt->second.end()) {
         for (llvm::Value *value : deferredIt->second) {
-          enqueue(value, fullMaskFor(value));
+          enqueueWithHardness(value, fullMaskFor(value), /*hard=*/false);
         }
         deferredFnIt->second.erase(deferredIt);
       }
@@ -6621,6 +6686,10 @@ private:
     if (!Options.Sound && !hadLowBit && hasLowBit) {
       propagate = stored;
     }
+    const bool callInHard =
+        Options.Sound ||
+        (!closedReturnEntry &&
+         Abi.Inputs.count(unitNameForGlobal(global)) != 0);
     auto callersIt = Callers.find(function);
     if (callersIt == Callers.end()) {
       return;
@@ -6639,8 +6708,10 @@ private:
           if (want.isZero()) {
             continue;
           }
-          enqueue(node->getArgOperand(2),
-                  want.lshr(range.BitOffset).zextOrTrunc(range.BitWidth));
+          enqueueWithHardness(
+              node->getArgOperand(2),
+              want.lshr(range.BitOffset).zextOrTrunc(range.BitWidth),
+              callInHard);
           remaining &= ~nodeMask;
         }
       }
@@ -6901,20 +6972,51 @@ private:
             calleeIsAbiExternal &&
             Options.PinnedSignatures.count(callee->getName().str()) == 0 &&
             Abi.InternalReturnRegisters.count(calleeUnitName) == 0;
-        // caller-saved 非 ABI 返回寄存器不得因外部 clobber + 入口保留的
-        // 出口值撑出假返回槽：出口值全部只来自非 ABI clobber/入口值时，
-        // 不向 callee 注入 LiveOut，调用点观察位直接落边界读（与外部
-        // 调用非 ABI 输出寄存器一致）。Sound 模式与用户钉死签名不受影响；
-        // ABI 返回寄存器（RAX/RDX/XMM0/ST0 等）完全不受影响。
-        bool nonAbiFakeReturn =
+        const bool isTier2NonAbiReturn =
             !Options.Sound &&
+            !calleeIsAbiExternal &&
             Options.PinnedSignatures.count(callee->getName().str()) == 0 &&
-            Abi.InternalReturnRegisters.count(
-                calleeUnitName) == 0 &&
-            abiOutputMask(info.Global).isZero() &&
-            exitRegisterHasOnlyNonAbiClobberOrEntrySources(*callee,
-                                                           info.Global);
-        if (nonAbiFakeReturn || nonAbiExternalReturn) {
+            Abi.InternalReturnRegisters.count(calleeUnitName) == 0 &&
+            abiOutputMask(info.Global).isZero();
+        if (isTier2NonAbiReturn) {
+          // Tier 2 非 ABI 返回槽准入：只有调用点存在 Hard 语义观察、callee
+          // 对这些位是本地 Must-Def、且出口不是纯非 ABI clobber/入口来源时，
+          // 才允许注入 callee LiveOut；其余位落 caller 边界读，绝不跨函数
+          // 污染或沿 exit 链式传播。
+          llvm::APInt hardWriteBits(width, 0);
+          auto hardIt = HardDemand.find(node);
+          if (hardIt != HardDemand.end()) {
+            llvm::APInt hardWanted =
+                hardIt->second.zextOrTrunc(width).shl(info.BitOffset) &
+                nodeMask;
+            hardWriteBits = writeBits & hardWanted;
+          }
+          llvm::APInt mayEntry =
+              calleeFact != nullptr
+                  ? normalize(calleeFact->MayBeEntryMask, width)
+                  : llvm::APInt::getAllOnes(width);
+          llvm::APInt allowedTier2 = hardWriteBits & ~mayEntry;
+          if (!allowedTier2.isZero() &&
+              exitRegisterHasOnlyNonAbiClobberOrEntrySources(*callee,
+                                                             info.Global)) {
+            allowedTier2.clearAllBits();
+          }
+          if (!allowedTier2.isZero()) {
+            addLiveOut(callee, info.Global, allowedTier2);
+            auto boundaryIt = BoundaryRead.find(caller);
+            if (boundaryIt != BoundaryRead.end()) {
+              auto regIt = boundaryIt->second.find(info.Global);
+              if (regIt != boundaryIt->second.end() &&
+                  regIt->second.getBitWidth() == width) {
+                regIt->second &= ~allowedTier2;
+              }
+            }
+          }
+          llvm::APInt blockedBits = writeBits & ~allowedTier2;
+          if (!blockedBits.isZero()) {
+            BoundaryRead[caller][info.Global] |= blockedBits;
+          }
+        } else if (nonAbiExternalReturn) {
           BoundaryRead[caller][info.Global] |= writeBits;
         } else {
           addLiveOut(callee, info.Global, writeBits);
@@ -6922,8 +7024,10 @@ private:
       }
       llvm::APInt throughBits = wanted & ~defined;
       if (!throughBits.isZero()) {
-        enqueue(info.Value,
-                throughBits.lshr(info.BitOffset).zextOrTrunc(info.BitWidth));
+        enqueueWithHardness(
+            info.Value,
+            throughBits.lshr(info.BitOffset).zextOrTrunc(info.BitWidth),
+            CurrentPropagationHard);
       }
       return;
     }
@@ -7429,6 +7533,8 @@ private:
   llvm::DenseMap<llvm::CallBase *, llvm::CallInst *> CallsiteSpByOwner;
   std::map<llvm::Function *, std::vector<llvm::CallBase *>> Callers;
   llvm::DenseMap<llvm::Value *, llvm::APInt> Demand;
+  llvm::DenseMap<llvm::Value *, llvm::APInt> HardDemand;
+  bool CurrentPropagationHard = true;
   std::deque<llvm::Value *> Worklist;
   llvm::DenseSet<llvm::Value *> InWorklist;
   std::map<llvm::Function *, std::map<llvm::GlobalVariable *, llvm::APInt>>

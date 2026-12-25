@@ -13689,6 +13689,133 @@ bool testDeadInterfaceEliminationGuardsEscapingStructReturnAndStoredParam() {
                         "module failed verifier after escape guard test");
 }
 
+// 端到端：内部 callee 仅在一条路径写 R9，另一条路径保留入口值
+// （MayBeEntry(@R9)!=0）。非 Sound 模式下 caller 的 R9 观察只能落边界读，
+// callee 保持单 RAX 返回，不能被撑成 {RAX, R9} 结构体；Sound 模式仍保留
+// 原有把 R9 作为返回字段的行为。
+bool runTier2NonAbiPartialPathInterfaceCase(bool sound) {
+  llvm::LLVMContext context;
+  llvm::Module module(sound ? "interface-tier2-nonabi-partial-sound"
+                            : "interface-tier2-nonabi-partial",
+                      context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAbi(module);
+  llvm::Type *i1 = llvm::Type::getInt1Ty(context);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  llvm::GlobalVariable *r9 = createRegisterGlobal(module, "R9");
+  (void)createRegisterGlobal(module, "RDI");
+  (void)createRegisterGlobal(module, "RSP");
+  auto *sinkRax = new llvm::GlobalVariable(
+      module, i64, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "tier2_partial_sink_rax");
+  auto *sinkR9 = new llvm::GlobalVariable(
+      module, i64, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "tier2_partial_sink_r9");
+  auto *condition = new llvm::GlobalVariable(
+      module, i1, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "tier2_partial_condition");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+
+  llvm::Function *callee = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "tier2_partial_callee",
+      module);
+  {
+    llvm::BasicBlock *entry =
+        llvm::BasicBlock::Create(context, "entry", callee);
+    llvm::BasicBlock *write =
+        llvm::BasicBlock::Create(context, "write", callee);
+    llvm::BasicBlock *keep =
+        llvm::BasicBlock::Create(context, "keep", callee);
+    llvm::BasicBlock *merge =
+        llvm::BasicBlock::Create(context, "merge", callee);
+    llvm::IRBuilder<> entryBuilder(entry);
+    llvm::Value *take = entryBuilder.CreateLoad(i1, condition, "take");
+    entryBuilder.CreateCondBr(take, write, keep);
+    llvm::IRBuilder<> writeBuilder(write);
+    storeRegister(writeBuilder, r9, llvm::ConstantInt::get(i64, 42), "R9");
+    writeBuilder.CreateBr(merge);
+    llvm::IRBuilder<> keepBuilder(keep);
+    keepBuilder.CreateBr(merge);
+    llvm::IRBuilder<> mergeBuilder(merge);
+    storeRegister(mergeBuilder, rax, llvm::ConstantInt::get(i64, 7), "RAX");
+    mergeBuilder.CreateRetVoid();
+  }
+
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "tier2_partial_caller",
+      module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", caller));
+    builder.CreateCall(callee);
+    llvm::Value *returnedRax =
+        loadRegister(builder, rax, "RAX", "returned.rax");
+    builder.CreateStore(returnedRax, sinkRax);
+    llvm::Value *returnedR9 =
+        loadRegister(builder, r9, "R9", "returned.r9");
+    builder.CreateStore(returnedR9, sinkR9);
+    builder.CreateRetVoid();
+  }
+
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteOptions options;
+  options.Sound = sound;
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module, options);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  callee = module.getFunction("tier2_partial_callee");
+  caller = module.getFunction("tier2_partial_caller");
+  bool ok = expect(callee != nullptr && caller != nullptr,
+                   "tier2 partial-path interface functions are missing");
+  if (!ok) {
+    return false;
+  }
+  ok &= expect(summary.RemainingBoundaryNodes == 0,
+               "tier2 partial-path interface left boundary nodes");
+  if (!sound) {
+    ok &= expect(!callee->getReturnType()->isStructTy(),
+                 "partial-path R9 widened callee return to a struct");
+    ok &= expect(callee->getReturnType()->isIntegerTy(64),
+                 "partial-path callee lost its single ABI i64 return");
+    ok &= expect(functionHasRegisterRead(*caller, r9),
+                 "caller lost its honest R9 boundary register read");
+    ok &= expect(!functionHasRegisterRead(*callee, r9),
+                 "partial-path callee still contains an @R9 register read");
+  } else {
+    ok &= expect(callee->getReturnType()->isStructTy(),
+                 "sound mode dropped the partial-path R9 return slot");
+    if (auto *structType =
+            llvm::dyn_cast<llvm::StructType>(callee->getReturnType())) {
+      ok &= expect(structType->getNumElements() == 2,
+                   "sound mode callee return does not have RAX and R9 slots");
+      for (unsigned index = 0; index < structType->getNumElements(); ++index) {
+        ok &= expect(structType->getElementType(index)->isIntegerTy(64),
+                     "sound mode callee return slot is not i64");
+      }
+    }
+    ok &= expect(!functionHasRegisterRead(*caller, r9),
+                 "sound mode caller still reads @R9 instead of the return "
+                 "slot");
+  }
+  return ok &&
+         verifyOk(module,
+                  "module failed verifier after tier2 partial-path interface");
+}
+
+bool testTier2NonAbiPartialPathAndSoftIndirectDoNotWidenInternalReturnEndToEnd() {
+  bool ok = runTier2NonAbiPartialPathInterfaceCase(/*sound=*/false);
+  ok &= runTier2NonAbiPartialPathInterfaceCase(/*sound=*/true);
+  return ok;
+}
+
 } // namespace
 
 int main() {
@@ -13824,5 +13951,6 @@ int main() {
   ok &= testDeadInterfaceEliminationHandlesSelfRecursion();
   ok &= testDeadInterfaceEliminationGuardsExternalRootAddrTakenPinnedAndSound();
   ok &= testDeadInterfaceEliminationGuardsEscapingStructReturnAndStoredParam();
+  ok &= testTier2NonAbiPartialPathAndSoftIndirectDoNotWidenInternalReturnEndToEnd();
   return ok ? 0 : 1;
 }

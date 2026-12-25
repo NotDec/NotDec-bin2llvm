@@ -3731,15 +3731,12 @@ bool runInternalVarArgCallOutTailCase(bool callerUsesRcx) {
                "internal vararg tail facts missing");
   if (calleeFacts != nullptr) {
     const auto *rcxFacts = registerFacts(*calleeFacts, "RCX");
-    if (callerUsesRcx) {
-      ok &= expect(rcxFacts != nullptr && !rcxFacts->LiveOut.isZero(),
-                   "deferred internal vararg call_in did not drive callee "
-                   "RCX live-out");
-    } else {
-      ok &= expect(rcxFacts == nullptr || rcxFacts->LiveOut.isZero(),
-                   "untouched internal vararg call_out tail drove callee "
-                   "RCX live-out");
-    }
+    // Tier 2 非 ABI 返回槽：内部 vararg call_in 尾巴是 Soft 观察，即使
+    // caller 自己的 RCX 形参被使用、延迟通道被唤醒，也不能驱动 callee 的
+    // 非 ABI RCX 返回槽。
+    ok &= expect(rcxFacts == nullptr || rcxFacts->LiveOut.isZero(),
+                 "soft internal vararg call_in tail drove callee RCX "
+                 "live-out");
   }
   if (callerFacts != nullptr) {
     const auto *callerRcx = registerFacts(*callerFacts, "RCX");
@@ -3747,6 +3744,10 @@ bool runInternalVarArgCallOutTailCase(bool callerUsesRcx) {
       ok &= expect(callerRcx != nullptr &&
                        !callerRcx->EntryDemanded.isZero(),
                    "caller RCX formal was not demanded by its own use");
+      ok &= expect(callerRcx != nullptr &&
+                       !callerRcx->BoundaryRead.isZero(),
+                   "deferred internal vararg call_in was not woken into a "
+                   "caller boundary read");
     } else {
       ok &= expect(callerRcx == nullptr ||
                        callerRcx->EntryDemanded.isZero(),
@@ -4567,9 +4568,12 @@ bool runNonAbiRsiFakeReturnCase(llvm::StringRef moduleName,
   }
 
   // 外部 strcmp 的 clobber 使 callee 的 RSI 可能被定义、也可能仍是入口值。
-  overrideRegisterSummaryMasks(*callee, "RSI", llvm::APInt::getAllOnes(64),
-                               llvm::APInt::getAllOnes(64),
-                               llvm::APInt::getAllOnes(64));
+  // Tier 2 非 ABI 返回槽要求 callee 对这些位是本地 Must-Def：正例的出口
+  // 全部由本地常量或外部 clobber 构成，不再可能保留入口值。
+  overrideRegisterSummaryMasks(
+      *callee, "RSI", llvm::APInt::getAllOnes(64),
+      locallyDefinedRsi ? llvm::APInt(64, 0) : llvm::APInt::getAllOnes(64),
+      llvm::APInt::getAllOnes(64));
 
   notdec::bin2llvm::NativeRegisterDemandOptions options;
   options.Sound = sound;
@@ -7822,6 +7826,287 @@ bool testFloatingPointControlRegisterWriteDemandsEntry() {
   return ok;
 }
 
+// Tier 2 非 ABI 返回槽：内部 callee 仅在一条分支写 R9，另一条分支保留入口
+// 值（MayBeEntry(@R9)!=0）。即使 caller 对 call_out 有直接 Hard 语义观察，
+// 也不能注入 callee LiveOut，必须落为 caller 侧 BoundaryRead。
+bool testTier2NonAbiPartialPathMayBeEntryBlockedFromLiveOut() {
+  llvm::LLVMContext context;
+  llvm::Module module("demand-tier2-nonabi-partial-path", context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAbi(module);
+  llvm::Type *i1 = llvm::Type::getInt1Ty(context);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  (void)createRegisterGlobal(module, "RDI");
+  (void)createRegisterGlobal(module, "RAX");
+  (void)createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *r9 = createRegisterGlobal(module, "R9");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "tier2_partial_sink");
+  auto *condition = new llvm::GlobalVariable(
+      module, i1, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "tier2_partial_condition");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+
+  llvm::Function *callee = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "tier2_partial_callee",
+      module);
+  {
+    llvm::BasicBlock *entry =
+        llvm::BasicBlock::Create(context, "entry", callee);
+    llvm::BasicBlock *write =
+        llvm::BasicBlock::Create(context, "write", callee);
+    llvm::BasicBlock *keep =
+        llvm::BasicBlock::Create(context, "keep", callee);
+    llvm::IRBuilder<> entryBuilder(entry);
+    llvm::Value *entryR9 = notdec::bin2llvm::createNativeRegisterBoundary(
+        entryBuilder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, r9,
+        i64, 64, 0, nullptr, "R9.entry");
+    llvm::Value *take = entryBuilder.CreateLoad(i1, condition, "take");
+    entryBuilder.CreateCondBr(take, write, keep);
+    llvm::IRBuilder<> writeBuilder(write);
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        writeBuilder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, r9,
+        i64, 64, 0, llvm::ConstantInt::get(i64, 7), "R9.exit.write");
+    writeBuilder.CreateRetVoid();
+    llvm::IRBuilder<> keepBuilder(keep);
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        keepBuilder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, r9,
+        i64, 64, 0, entryR9, "R9.exit.keep");
+    keepBuilder.CreateRetVoid();
+  }
+  overrideRegisterSummaryMasks(*callee, "R9", llvm::APInt::getAllOnes(64),
+                               llvm::APInt::getAllOnes(64),
+                               llvm::APInt::getAllOnes(64));
+
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "tier2_partial_caller",
+      module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", caller));
+    llvm::CallInst *calleeCall = builder.CreateCall(callee);
+    notdec::bin2llvm::setNativeRegisterCallsiteId(*calleeCall, 1);
+    llvm::Value *observedR9 = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallOut, r9,
+        i64, 64, 0, llvm::ConstantInt::get(i64, 0), "R9.call_out.callee", 1);
+    builder.CreateStore(observedR9, sink);
+    builder.CreateRetVoid();
+  }
+
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  const auto *calleeFacts = functionFacts(summary, "tier2_partial_callee");
+  const auto *callerFacts = functionFacts(summary, "tier2_partial_caller");
+  bool ok = expect(calleeFacts != nullptr && callerFacts != nullptr,
+                   "tier2 partial-path facts missing");
+  const auto *calleeR9 =
+      calleeFacts != nullptr ? registerFacts(*calleeFacts, "R9") : nullptr;
+  const auto *callerR9 =
+      callerFacts != nullptr ? registerFacts(*callerFacts, "R9") : nullptr;
+  ok &= expect(calleeR9 != nullptr && calleeR9->LiveOut.isZero(),
+               "partial-path MayBeEntry R9 was injected into callee LiveOut");
+  ok &= expect(callerR9 != nullptr &&
+                   maskEquals(callerR9->BoundaryRead, 64, ~0ULL),
+               "blocked partial-path R9 did not become a caller boundary "
+               "read");
+  const auto *calleeShape = functionShape(summary, "tier2_partial_callee");
+  ok &= expect(calleeShape != nullptr &&
+                   calleeShape->ReturnWidths.count("R9") == 0,
+               "partial-path callee grew a dead R9 return field");
+  if (!ok) {
+    return false;
+  }
+  return verifyOk(module,
+                  "module failed verifier after tier2 partial-path test");
+}
+
+// Tier 2 非 ABI 返回槽链式禁止：caller 对 mid 的 R9 有 Hard 观察，mid 的
+// exit 来自 leaf 的 call_out；mid 的 Tier 2 exit 只有 Soft 传播，不得向
+// leaf 继续注入非 ABI LiveOut。
+bool testTier2NonAbiChainDoesNotPropagateThroughMiddleCallee() {
+  llvm::LLVMContext context;
+  llvm::Module module("demand-tier2-nonabi-chain", context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAbi(module);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  (void)createRegisterGlobal(module, "RDI");
+  (void)createRegisterGlobal(module, "RAX");
+  (void)createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *r9 = createRegisterGlobal(module, "R9");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "tier2_chain_sink");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+
+  llvm::Function *leaf = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "tier2_chain_leaf",
+      module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", leaf));
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, r9, i64,
+        64, 0, llvm::ConstantInt::get(i64, 7), "R9.exit.leaf");
+    builder.CreateRetVoid();
+  }
+  overrideRegisterSummaryMasks(*leaf, "R9", llvm::APInt(64, 0),
+                               llvm::APInt(64, 0),
+                               llvm::APInt::getAllOnes(64));
+
+  llvm::Function *mid = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "tier2_chain_mid", module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", mid));
+    llvm::CallInst *leafCall = builder.CreateCall(leaf);
+    notdec::bin2llvm::setNativeRegisterCallsiteId(*leafCall, 1);
+    llvm::Value *leafR9 = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallOut, r9,
+        i64, 64, 0, llvm::ConstantInt::get(i64, 0), "R9.call_out.leaf", 1);
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, r9, i64,
+        64, 0, leafR9, "R9.exit.mid");
+    builder.CreateRetVoid();
+  }
+  overrideRegisterSummaryMasks(*mid, "R9", llvm::APInt(64, 0),
+                               llvm::APInt(64, 0),
+                               llvm::APInt::getAllOnes(64));
+
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "tier2_chain_caller",
+      module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", caller));
+    llvm::CallInst *midCall = builder.CreateCall(mid);
+    notdec::bin2llvm::setNativeRegisterCallsiteId(*midCall, 1);
+    llvm::Value *observedR9 = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallOut, r9,
+        i64, 64, 0, llvm::ConstantInt::get(i64, 0), "R9.call_out.mid", 1);
+    builder.CreateStore(observedR9, sink);
+    builder.CreateRetVoid();
+  }
+
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  const auto *midFacts = functionFacts(summary, "tier2_chain_mid");
+  const auto *leafFacts = functionFacts(summary, "tier2_chain_leaf");
+  bool ok = expect(midFacts != nullptr && leafFacts != nullptr,
+                   "tier2 chain facts missing");
+  const auto *midR9 =
+      midFacts != nullptr ? registerFacts(*midFacts, "R9") : nullptr;
+  const auto *leafR9 =
+      leafFacts != nullptr ? registerFacts(*leafFacts, "R9") : nullptr;
+  ok &= expect(midR9 != nullptr && !midR9->LiveOut.isZero(),
+               "caller hard observation did not admit mid R9 return slot");
+  ok &= expect(leafR9 == nullptr || leafR9->LiveOut.isZero(),
+               "Tier 2 soft exit chain injected non-ABI R9 into leaf LiveOut");
+  ok &= expect(midR9 != nullptr &&
+                   maskEquals(midR9->BoundaryRead, 64, ~0ULL),
+               "chained leaf R9 was not blocked as a mid boundary read");
+  const auto *leafShape = functionShape(summary, "tier2_chain_leaf");
+  ok &= expect(leafShape != nullptr &&
+                   leafShape->ReturnWidths.count("R9") == 0,
+               "chained leaf grew a dead R9 return field");
+  if (!ok) {
+    return false;
+  }
+  return verifyOk(module,
+                  "module failed verifier after tier2 chain test");
+}
+
+// Tier 2 非 ABI 返回槽：caller 只把 callee 的 R9 喂给间接调用的 call_in
+// （启发式 Soft 观察），callee 不得因此长出 R9 返回槽。
+bool testTier2NonAbiSoftIndirectCallInDoesNotCreateReturnSlot() {
+  llvm::LLVMContext context;
+  llvm::Module module("demand-tier2-nonabi-soft-indirect", context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAbi(module);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  (void)createRegisterGlobal(module, "RDI");
+  (void)createRegisterGlobal(module, "RAX");
+  (void)createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *r9 = createRegisterGlobal(module, "R9");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+
+  llvm::Function *callee = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "tier2_soft_callee",
+      module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", callee));
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, r9, i64,
+        64, 0, llvm::ConstantInt::get(i64, 7), "R9.exit.callee");
+    builder.CreateRetVoid();
+  }
+  overrideRegisterSummaryMasks(*callee, "R9", llvm::APInt(64, 0),
+                               llvm::APInt(64, 0),
+                               llvm::APInt::getAllOnes(64));
+
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "tier2_soft_caller",
+      module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", caller));
+    llvm::CallInst *calleeCall = builder.CreateCall(callee);
+    notdec::bin2llvm::setNativeRegisterCallsiteId(*calleeCall, 1);
+    llvm::Value *calleeR9 = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallOut, r9,
+        i64, 64, 0, llvm::ConstantInt::get(i64, 0), "R9.call_out.callee", 1);
+    llvm::CallInst *indirectCall = builder.CreateCall(
+        voidType, llvm::ConstantPointerNull::get(builder.getPtrTy()));
+    notdec::bin2llvm::setNativeRegisterCallsiteId(*indirectCall, 2);
+    llvm::IRBuilder<> callInBuilder(indirectCall);
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        callInBuilder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn, r9,
+        i64, 64, 0, calleeR9, "R9.call_in.indirect", 2);
+    builder.CreateRetVoid();
+  }
+
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  const auto *calleeFacts = functionFacts(summary, "tier2_soft_callee");
+  const auto *callerFacts = functionFacts(summary, "tier2_soft_caller");
+  bool ok = expect(calleeFacts != nullptr && callerFacts != nullptr,
+                   "tier2 soft indirect-call facts missing");
+  const auto *calleeR9 =
+      calleeFacts != nullptr ? registerFacts(*calleeFacts, "R9") : nullptr;
+  const auto *callerR9 =
+      callerFacts != nullptr ? registerFacts(*callerFacts, "R9") : nullptr;
+  ok &= expect(calleeR9 == nullptr || calleeR9->LiveOut.isZero(),
+               "soft indirect call_in created a non-ABI R9 return slot");
+  ok &= expect(callerR9 != nullptr && !callerR9->BoundaryRead.isZero(),
+               "soft indirect call_in R9 observation did not stay a caller "
+               "boundary read");
+  const auto *calleeShape = functionShape(summary, "tier2_soft_callee");
+  ok &= expect(calleeShape != nullptr &&
+                   calleeShape->ReturnWidths.count("R9") == 0,
+               "soft indirect call_in callee grew a dead R9 return field");
+  if (!ok) {
+    return false;
+  }
+  return verifyOk(module,
+                  "module failed verifier after tier2 soft indirect test");
+}
+
 } // namespace
 
 int main() {
@@ -7926,5 +8211,8 @@ int main() {
   ok &= testAArch64IndirectCallReturnSlots();
   ok &= testAArch64LongDoubleExternalReturnSlot();
   ok &= testFloatingPointControlRegisterWriteDemandsEntry();
+  ok &= testTier2NonAbiPartialPathMayBeEntryBlockedFromLiveOut();
+  ok &= testTier2NonAbiChainDoesNotPropagateThroughMiddleCallee();
+  ok &= testTier2NonAbiSoftIndirectCallInDoesNotCreateReturnSlot();
   return ok ? 0 : 1;
 }

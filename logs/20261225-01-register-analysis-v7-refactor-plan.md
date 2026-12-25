@@ -62,5 +62,8 @@
 - 审计修补：消除 $O(F \times I)$ 全模块重复扫描，改为每轮单遍构建 `callOrder` + $O(\text{deg}(F))$ `uses()` 稳定排序；`returnTypeChanged` 剥离存活参数 `Attribute::Returned`；删除冗余嵌套索引死分支。
 - 验证：`native_register_interface_test`（含 5 条新增正/负/自递归单测）与 `native_register_demand_test` 全量 PASS。
 
-### Step 1-B：ABI-First 分层通道（进行中）
-- 目标：在 `!Options.Sound` 下，区分 Tier 1（标准 ABI 返回槽 + `MayBeDefined==0` `throughBits` 直通保留）与 Tier 2（非 ABI caller-saved 返回槽强准入：要求 callee 纯本地 must-def 且 caller 为直接 Hard 观察，禁止 Soft 源头与链式非 ABI `LiveOut` 传播）；同时对非 ABI caller-saved 入口读施加条件路径 containment（仅无条件必观察时升格为形参）。
+### Step 1-B1：ABI-First 分层通道 — Tier 2 返回槽强准入 + Hard/Soft 观察分级（✅ 已通过审计并提交于 `refactor-reg-analysis-v7`）
+- 修改 `lib/passes/register/NativeRegisterDemandAnalysis.cpp`（+145 / -39）：引入 `HardDemand` 与 `CurrentPropagationHard` 两级单调传播；对间接调用、未知外部/vararg 尾参、非 ABI/ReturnEntry 反灌以及 Tier 2 非 ABI `exit` 显式标 Soft；`processCallOut` 对非 ABI caller-saved 寄存器实施 Tier 2 三重强准入（Hard 观察 + Callee Must-Def `MayBeEntry==0` + 非纯 clobber/入口护栏）。
+- 验证：`native_register_demand_test`（103 项含 3 条新增单测）与 `native_register_interface_test`（132 项含 1 条端到端单测）全量 PASS。
+
+### Step 1-B2 / 1-C：大二进制实测验证（`fortune`/`python`/`vim`）与条件非 ABI 入口读 containment 评估（进行中）
