@@ -6282,6 +6282,26 @@ private:
     }
     eraseDeadNativeFrameSaves(Module, Units, preservedCalleeSaved);
     runInterfaceSimplification(Module);
+    {
+      std::set<std::string> pinnedNames;
+      for (const auto &entry : Options.PinnedSignatures) {
+        pinnedNames.insert(entry.first);
+      }
+      DeadInterfaceEliminationOptions dieOptions;
+      dieOptions.Sound = Options.Sound;
+      dieOptions.ForcedExternalAbiFunctions =
+          &Options.ForcedExternalAbiFunctions;
+      dieOptions.ForcedInternalAbiFunctions =
+          &Options.ForcedInternalAbiFunctions;
+      dieOptions.PinnedFunctionNames = &pinnedNames;
+      const DeadInterfaceEliminationSummary dieSummary =
+          runDeadInterfaceElimination(Module, dieOptions,
+                                      runInterfaceSimplification);
+      if (dieSummary.FunctionsRewritten != 0) {
+        eraseDeadNativeFrameSaves(Module, Units, preservedCalleeSaved);
+        runInterfaceSimplification(Module);
+      }
+    }
     // !notdec.callsite 只是局部 SSA 到接口重建之间的临时绑定，不进入最终 IR。
     removeNativeRegisterCallsiteMetadata(Module);
     // Phase 1 交接的未知外部固定前缀和间接调用输入槽也是临时 metadata。

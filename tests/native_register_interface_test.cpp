@@ -15,7 +15,35 @@
 #include "llvm/Analysis/LoopAnalysisManager.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/Passes/PassBuilder.h"
+#include "llvm/Transforms/InstCombine/InstCombine.h"
+#include "llvm/Transforms/Scalar/BDCE.h"
 #include "llvm/Transforms/Scalar/EarlyCSE.h"
+#include "llvm/Transforms/Scalar/SimplifyCFG.h"
+
+#include <functional>
+#include <set>
+
+namespace notdec::bin2llvm {
+struct DeadInterfaceEliminationSummary {
+  uint64_t Rounds = 0;
+  uint64_t FunctionsRewritten = 0;
+  uint64_t DeadReturnFieldsRemoved = 0;
+  uint64_t DeadScalarReturnsRemoved = 0;
+  uint64_t DeadParamsRemoved = 0;
+};
+
+struct DeadInterfaceEliminationOptions {
+  bool Sound = false;
+  const std::set<std::string> *ForcedExternalAbiFunctions = nullptr;
+  const std::set<std::string> *ForcedInternalAbiFunctions = nullptr;
+  const std::set<std::string> *PinnedFunctionNames = nullptr;
+  unsigned MaxRounds = 8;
+};
+
+DeadInterfaceEliminationSummary runDeadInterfaceElimination(
+    llvm::Module &module, const DeadInterfaceEliminationOptions &options,
+    const std::function<void(llvm::Module &)> &simplifyCallback);
+} // namespace notdec::bin2llvm
 
 namespace {
 
@@ -13113,6 +13141,554 @@ bool testDeterministicLocalBoundaryOrder() {
                   "module failed verifier after boundary order test");
 }
 
+bool runDeadInterfaceSimplify(llvm::Module &module) {
+  llvm::LoopAnalysisManager loopAnalysis;
+  llvm::FunctionAnalysisManager functionAnalysis;
+  llvm::CGSCCAnalysisManager cgsccAnalysis;
+  llvm::ModuleAnalysisManager moduleAnalysis;
+  llvm::PassBuilder builder;
+  builder.registerModuleAnalyses(moduleAnalysis);
+  builder.registerCGSCCAnalyses(cgsccAnalysis);
+  builder.registerFunctionAnalyses(functionAnalysis);
+  builder.registerLoopAnalyses(loopAnalysis);
+  builder.crossRegisterProxies(loopAnalysis, functionAnalysis, cgsccAnalysis,
+                               moduleAnalysis);
+  llvm::FunctionPassManager passes;
+  passes.addPass(llvm::InstCombinePass());
+  passes.addPass(llvm::BDCEPass());
+  passes.addPass(llvm::InstCombinePass());
+  passes.addPass(llvm::SimplifyCFGPass());
+  for (llvm::Function &function : module) {
+    if (!function.isDeclaration()) {
+      passes.run(function, functionAnalysis);
+    }
+  }
+  return true;
+}
+
+// 返回 {i64, i64} 的字段 1 由 partial_read(@R9) + 形参 1 计算；caller 只看
+// 字段 0 → 字段 1 被裁，形参 1 与 @R9 的读在不动点后续轮被级联清除。
+bool testDeadInterfaceEliminationPrunesDeadReturnFieldAndCascadingPartialReadAndParam() {
+  llvm::LLVMContext context;
+  llvm::Module module("die-prune-field", context);
+  module.setDataLayout("e-p:64:64");
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *voidType = llvm::Type::getVoidTy(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  llvm::GlobalVariable *r9 = createRegisterGlobal(module, "R9");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "die_field_sink");
+  llvm::Function *partialRead =
+      notdec::bin2llvm::getOrInsertNativeRegisterPartialRead(
+          module, ptrType, i64Type, 64, 64);
+  partialRead->setMemoryEffects(
+      llvm::MemoryEffects::argMemOnly(llvm::ModRefInfo::Ref));
+  partialRead->addFnAttr(llvm::Attribute::NoUnwind);
+  partialRead->addFnAttr(llvm::Attribute::WillReturn);
+  const std::string partialReadName = partialRead->getName().str();
+
+  auto *structType =
+      llvm::StructType::get(context, {i64Type, i64Type});
+  llvm::Function *callee = llvm::Function::Create(
+      llvm::FunctionType::get(structType, {i64Type, i64Type}, false),
+      llvm::GlobalValue::InternalLinkage, "die_field_callee", module);
+  llvm::BasicBlock *calleeEntry =
+      llvm::BasicBlock::Create(context, "entry", callee);
+  llvm::IRBuilder<> calleeBuilder(calleeEntry);
+  llvm::Value *fieldOne = calleeBuilder.CreateAdd(
+      calleeBuilder.CreateCall(
+          partialRead, {r9, llvm::ConstantInt::get(i64Type, 0)}, "r9.read"),
+      callee->getArg(1), "field1");
+  llvm::Value *result = llvm::PoisonValue::get(structType);
+  result = calleeBuilder.CreateInsertValue(result, callee->getArg(0), {0});
+  result = calleeBuilder.CreateInsertValue(result, fieldOne, {1});
+  calleeBuilder.CreateRet(result);
+
+  llvm::Function *caller = llvm::Function::Create(
+      llvm::FunctionType::get(voidType, {}, false),
+      llvm::GlobalValue::ExternalLinkage, "die_field_caller", module);
+  llvm::BasicBlock *callerEntry =
+      llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::IRBuilder<> callerBuilder(callerEntry);
+  llvm::CallInst *call = callerBuilder.CreateCall(
+      callee, {llvm::ConstantInt::get(i64Type, 5),
+               llvm::ConstantInt::get(i64Type, 7)},
+      "callee.ret");
+  callerBuilder.CreateStore(
+      callerBuilder.CreateExtractValue(call, {0}, "field0"), sink);
+  callerBuilder.CreateRetVoid();
+
+  notdec::bin2llvm::DeadInterfaceEliminationOptions options;
+  notdec::bin2llvm::DeadInterfaceEliminationSummary summary =
+      notdec::bin2llvm::runDeadInterfaceElimination(
+          module, options, runDeadInterfaceSimplify);
+  bool ok = expect(summary.DeadReturnFieldsRemoved == 1,
+                   "dead return field was not counted");
+  ok &= expect(summary.DeadParamsRemoved == 1,
+               "cascading dead parameter was not counted");
+  callee = module.getFunction("die_field_callee");
+  caller = module.getFunction("die_field_caller");
+  ok &= expect(callee != nullptr && caller != nullptr,
+               "rewritten field functions are missing");
+  if (callee != nullptr) {
+    ok &= expect(callee->getReturnType()->isIntegerTy(64),
+                 "dead return field did not shrink struct return to i64");
+    ok &= expect(callee->arg_size() == 1 &&
+                     callee->getArg(0)->getType()->isIntegerTy(64),
+                 "dead parameter did not cascade away");
+    ok &= expect(!functionHasRegisterRead(*callee, r9),
+                 "dead @R9 partial_read survived interface pruning");
+    ok &= expect(countCallsToName(*callee, partialReadName) == 0,
+                 "dead partial_read call survived interface pruning");
+  }
+  if (caller != nullptr) {
+    llvm::CallBase *newCall =
+        findCallTo(*caller, "die_field_callee");
+    ok &= expect(newCall != nullptr && newCall->arg_size() == 1 &&
+                     newCall->getType()->isIntegerTy(64),
+                 "caller call was not updated to the pruned interface");
+  }
+  return ok &&
+         verifyOk(module, "module failed verifier after dead field test");
+}
+
+// {i64, i32, i64} 只用字段 0/2 → {i64, i64} 且旧索引 2 重映射到 1；
+// 未使用的标量返回 → void。
+bool testDeadInterfaceEliminationRemapsStructAndDropsVoidScalarReturn() {
+  llvm::LLVMContext context;
+  llvm::Module module("die-remap-struct", context);
+  module.setDataLayout("e-p:64:64");
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *i32Type = llvm::Type::getInt32Ty(context);
+  auto *voidType = llvm::Type::getVoidTy(context);
+  auto *sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "die_remap_sink");
+
+  auto *structType =
+      llvm::StructType::get(context, {i64Type, i32Type, i64Type});
+  llvm::Function *callee = llvm::Function::Create(
+      llvm::FunctionType::get(structType, {i64Type}, false),
+      llvm::GlobalValue::InternalLinkage, "die_remap_callee", module);
+  llvm::BasicBlock *calleeEntry =
+      llvm::BasicBlock::Create(context, "entry", callee);
+  llvm::IRBuilder<> calleeBuilder(calleeEntry);
+  llvm::Value *result = llvm::PoisonValue::get(structType);
+  result = calleeBuilder.CreateInsertValue(result, callee->getArg(0), {0});
+  result = calleeBuilder.CreateInsertValue(
+      result, llvm::ConstantInt::get(i32Type, 7), {1});
+  result = calleeBuilder.CreateInsertValue(
+      result,
+      calleeBuilder.CreateAdd(callee->getArg(0),
+                              llvm::ConstantInt::get(i64Type, 1)),
+      {2});
+  calleeBuilder.CreateRet(result);
+
+  llvm::Function *callee2 = llvm::Function::Create(
+      llvm::FunctionType::get(i64Type, {i64Type, i64Type}, false),
+      llvm::GlobalValue::InternalLinkage, "die_scalar_callee", module);
+  llvm::BasicBlock *callee2Entry =
+      llvm::BasicBlock::Create(context, "entry", callee2);
+  llvm::IRBuilder<> callee2Builder(callee2Entry);
+  llvm::Value *sum =
+      callee2Builder.CreateAdd(callee2->getArg(0), callee2->getArg(1));
+  auto *sideEffectSink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "die_scalar_side_effect");
+  callee2Builder.CreateStore(sum, sideEffectSink);
+  callee2Builder.CreateRet(sum);
+
+  llvm::Function *caller = llvm::Function::Create(
+      llvm::FunctionType::get(voidType, {}, false),
+      llvm::GlobalValue::ExternalLinkage, "die_remap_caller", module);
+  llvm::BasicBlock *callerEntry =
+      llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::IRBuilder<> callerBuilder(callerEntry);
+  llvm::Value *aggregate =
+      callerBuilder.CreateCall(callee, {llvm::ConstantInt::get(i64Type, 9)},
+                               "aggregate");
+  llvm::Value *field0 =
+      callerBuilder.CreateExtractValue(aggregate, {0}, "field0");
+  llvm::Value *field2 =
+      callerBuilder.CreateExtractValue(aggregate, {2}, "field2");
+  callerBuilder.CreateStore(
+      callerBuilder.CreateAdd(field0, field2), sink);
+  callerBuilder.CreateCall(callee2, {llvm::ConstantInt::get(i64Type, 3),
+                                     llvm::ConstantInt::get(i64Type, 4)});
+  callerBuilder.CreateRetVoid();
+
+  notdec::bin2llvm::DeadInterfaceEliminationOptions options;
+  notdec::bin2llvm::DeadInterfaceEliminationSummary summary =
+      notdec::bin2llvm::runDeadInterfaceElimination(
+          module, options, runDeadInterfaceSimplify);
+  bool ok = expect(summary.DeadReturnFieldsRemoved == 1,
+                   "struct return field removal was not counted");
+  ok &= expect(summary.DeadScalarReturnsRemoved == 1,
+               "dead scalar return removal was not counted");
+  callee = module.getFunction("die_remap_callee");
+  callee2 = module.getFunction("die_scalar_callee");
+  caller = module.getFunction("die_remap_caller");
+  ok &= expect(callee != nullptr && callee2 != nullptr && caller != nullptr,
+               "remapped functions are missing");
+  if (callee != nullptr) {
+    auto *newStruct = llvm::dyn_cast<llvm::StructType>(callee->getReturnType());
+    ok &= expect(newStruct != nullptr && newStruct->getNumElements() == 2 &&
+                     newStruct->getElementType(0)->isIntegerTy(64) &&
+                     newStruct->getElementType(1)->isIntegerTy(64),
+                 "struct return was not remapped to {i64, i64}");
+  }
+  if (callee2 != nullptr) {
+    ok &= expect(callee2->getReturnType()->isVoidTy(),
+                 "unused scalar return was not dropped to void");
+    ok &= expect(callee2->arg_size() == 2,
+                 "live scalar callee parameters were dropped");
+  }
+  if (caller != nullptr) {
+    bool sawIndexZero = false;
+    bool sawIndexOne = false;
+    bool sawOldIndexTwo = false;
+    for (llvm::Instruction &inst : llvm::instructions(*caller)) {
+      auto *extract = llvm::dyn_cast<llvm::ExtractValueInst>(&inst);
+      if (extract == nullptr || extract->getNumIndices() != 1) {
+        continue;
+      }
+      unsigned index = extract->getIndices()[0];
+      if (index == 0) {
+        sawIndexZero = true;
+      } else if (index == 1) {
+        sawIndexOne = true;
+      } else if (index == 2) {
+        sawOldIndexTwo = true;
+      }
+    }
+    ok &= expect(sawIndexZero && sawIndexOne && !sawOldIndexTwo,
+                 "struct return extract indices were not remapped");
+    llvm::CallBase *scalarCall = findCallTo(*caller, "die_scalar_callee");
+    ok &= expect(scalarCall != nullptr && scalarCall->getType()->isVoidTy(),
+                 "caller call to void scalar callee was not updated");
+  }
+  return ok &&
+         verifyOk(module, "module failed verifier after remap struct test");
+}
+
+// 自递归内部函数的死返回字段与死形参：外层 call 与自调用都必须同步重写。
+bool testDeadInterfaceEliminationHandlesSelfRecursion() {
+  llvm::LLVMContext context;
+  llvm::Module module("die-self-recursion", context);
+  module.setDataLayout("e-p:64:64");
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *voidType = llvm::Type::getVoidTy(context);
+  auto *sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "die_rec_sink");
+  auto *structType =
+      llvm::StructType::get(context, {i64Type, i64Type});
+
+  llvm::Function *recursive = llvm::Function::Create(
+      llvm::FunctionType::get(structType, {i64Type, i64Type}, false),
+      llvm::GlobalValue::InternalLinkage, "die_recursive", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", recursive);
+  llvm::BasicBlock *base =
+      llvm::BasicBlock::Create(context, "base", recursive);
+  llvm::BasicBlock *recBlock =
+      llvm::BasicBlock::Create(context, "rec", recursive);
+  llvm::IRBuilder<> entryBuilder(entry);
+  entryBuilder.CreateCondBr(
+      entryBuilder.CreateICmpEQ(recursive->getArg(0),
+                                llvm::ConstantInt::get(i64Type, 0)),
+      base, recBlock);
+  llvm::IRBuilder<> baseBuilder(base);
+  llvm::Value *baseValue = llvm::PoisonValue::get(structType);
+  baseValue = baseBuilder.CreateInsertValue(
+      baseValue, recursive->getArg(0), {0});
+  baseValue = baseBuilder.CreateInsertValue(
+      baseValue, recursive->getArg(0), {1});
+  baseBuilder.CreateRet(baseValue);
+  llvm::IRBuilder<> recBuilder(recBlock);
+  llvm::Value *next = recBuilder.CreateSub(
+      recursive->getArg(0), llvm::ConstantInt::get(i64Type, 1));
+  llvm::CallInst *selfCall = recBuilder.CreateCall(
+      recursive, {next, llvm::ConstantInt::get(i64Type, 0)}, "self");
+  llvm::Value *carried =
+      recBuilder.CreateExtractValue(selfCall, {0}, "carried");
+  llvm::Value *recValue = llvm::PoisonValue::get(structType);
+  recValue = recBuilder.CreateInsertValue(recValue, carried, {0});
+  recValue = recBuilder.CreateInsertValue(
+      recValue, recursive->getArg(0), {1});
+  recBuilder.CreateRet(recValue);
+
+  llvm::Function *caller = llvm::Function::Create(
+      llvm::FunctionType::get(voidType, {}, false),
+      llvm::GlobalValue::ExternalLinkage, "die_rec_caller", module);
+  llvm::BasicBlock *callerEntry =
+      llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::IRBuilder<> callerBuilder(callerEntry);
+  llvm::CallInst *outer = callerBuilder.CreateCall(
+      recursive, {llvm::ConstantInt::get(i64Type, 4),
+                  llvm::ConstantInt::get(i64Type, 99)},
+      "outer");
+  callerBuilder.CreateStore(
+      callerBuilder.CreateExtractValue(outer, {0}, "outer.field0"), sink);
+  callerBuilder.CreateRetVoid();
+
+  notdec::bin2llvm::DeadInterfaceEliminationOptions options;
+  notdec::bin2llvm::DeadInterfaceEliminationSummary summary =
+      notdec::bin2llvm::runDeadInterfaceElimination(
+          module, options, runDeadInterfaceSimplify);
+  bool ok = expect(summary.DeadReturnFieldsRemoved == 1,
+                   "recursive dead return field was not counted");
+  ok &= expect(summary.DeadParamsRemoved == 1,
+               "recursive dead parameter was not counted");
+  recursive = module.getFunction("die_recursive");
+  caller = module.getFunction("die_rec_caller");
+  ok &= expect(recursive != nullptr && caller != nullptr,
+               "rewritten recursive function is missing");
+  if (recursive != nullptr) {
+    ok &= expect(recursive->getReturnType()->isIntegerTy(64),
+                 "recursive struct return did not shrink to i64");
+    ok &= expect(recursive->arg_size() == 1,
+                 "recursive dead parameter was not dropped");
+    llvm::CallBase *selfCall = findCallTo(*recursive, "die_recursive");
+    ok &= expect(selfCall != nullptr && selfCall->arg_size() == 1 &&
+                     selfCall->getType()->isIntegerTy(64),
+                 "self-recursive call was not rewritten");
+  }
+  if (caller != nullptr) {
+    llvm::CallBase *outer = findCallTo(*caller, "die_recursive");
+    ok &= expect(outer != nullptr && outer->arg_size() == 1 &&
+                     outer->getType()->isIntegerTy(64),
+                 "outer call to recursive function was not rewritten");
+  }
+  return ok &&
+         verifyOk(module, "module failed verifier after self recursion test");
+}
+
+// 外部链接 / 无调用者根函数 / 取地址 / Pinned / Sound=true 必须原样不动。
+bool testDeadInterfaceEliminationGuardsExternalRootAddrTakenPinnedAndSound() {
+  llvm::LLVMContext context;
+  llvm::Module module("die-guards", context);
+  module.setDataLayout("e-p:64:64");
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *voidType = llvm::Type::getVoidTy(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  auto *structType =
+      llvm::StructType::get(context, {i64Type, i64Type});
+  auto *sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "die_guard_sink");
+  auto *addressSlot = new llvm::GlobalVariable(
+      module, ptrType, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "die_guard_addr_slot");
+
+  auto makeCallee = [&](llvm::StringRef name,
+                        llvm::GlobalValue::LinkageTypes linkage) {
+    llvm::Function *function = llvm::Function::Create(
+        llvm::FunctionType::get(structType, {i64Type, i64Type}, false),
+        linkage, name, module);
+    llvm::BasicBlock *entry =
+        llvm::BasicBlock::Create(context, "entry", function);
+    llvm::IRBuilder<> builder(entry);
+    llvm::Value *result = llvm::PoisonValue::get(structType);
+    result = builder.CreateInsertValue(result, function->getArg(0), {0});
+    result = builder.CreateInsertValue(result, function->getArg(1), {1});
+    builder.CreateRet(result);
+    return function;
+  };
+
+  llvm::Function *externalCallee =
+      makeCallee("die_guard_external", llvm::GlobalValue::ExternalLinkage);
+  llvm::Function *rootCallee =
+      makeCallee("die_guard_root", llvm::GlobalValue::InternalLinkage);
+  (void)rootCallee;
+  llvm::Function *addressTakenCallee =
+      makeCallee("die_guard_addr", llvm::GlobalValue::InternalLinkage);
+  llvm::Function *pinnedCallee =
+      makeCallee("die_guard_pinned", llvm::GlobalValue::InternalLinkage);
+
+  llvm::Function *caller = llvm::Function::Create(
+      llvm::FunctionType::get(voidType, {}, false),
+      llvm::GlobalValue::ExternalLinkage, "die_guard_caller", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::IRBuilder<> builder(entry);
+  builder.CreateStore(addressTakenCallee, addressSlot);
+  auto callAndConsume = [&](llvm::Function *callee) {
+    llvm::CallInst *call = builder.CreateCall(
+        callee, {llvm::ConstantInt::get(i64Type, 1),
+                 llvm::ConstantInt::get(i64Type, 2)},
+        "guard.call");
+    builder.CreateStore(builder.CreateExtractValue(call, {0}), sink);
+  };
+  callAndConsume(externalCallee);
+  callAndConsume(addressTakenCallee);
+  callAndConsume(pinnedCallee);
+  builder.CreateRetVoid();
+
+  std::set<std::string> pinnedNames{"die_guard_pinned"};
+  notdec::bin2llvm::DeadInterfaceEliminationOptions options;
+  options.PinnedFunctionNames = &pinnedNames;
+  notdec::bin2llvm::DeadInterfaceEliminationSummary summary =
+      notdec::bin2llvm::runDeadInterfaceElimination(
+          module, options, runDeadInterfaceSimplify);
+  bool ok = expect(summary.FunctionsRewritten == 0 &&
+                       summary.DeadReturnFieldsRemoved == 0 &&
+                       summary.DeadScalarReturnsRemoved == 0 &&
+                       summary.DeadParamsRemoved == 0,
+                   "guarded functions were rewritten");
+  for (llvm::StringRef name :
+       {"die_guard_external", "die_guard_root", "die_guard_addr",
+        "die_guard_pinned"}) {
+    llvm::Function *function = module.getFunction(name);
+    ok &= expect(function != nullptr &&
+                     function->getReturnType() == structType &&
+                     function->arg_size() == 2,
+                 "guarded function signature changed");
+  }
+  ok &= verifyOk(module, "module failed verifier after guard test");
+
+  // Sound=true：即便候选函数完全可裁，也必须立即返回空 summary 且不改 IR。
+  llvm::LLVMContext soundContext;
+  llvm::Module soundModule("die-sound", soundContext);
+  soundModule.setDataLayout("e-p:64:64");
+  auto *soundI64Type = llvm::Type::getInt64Ty(soundContext);
+  auto *soundStruct =
+      llvm::StructType::get(soundContext, {soundI64Type, soundI64Type});
+  llvm::Function *soundCallee = llvm::Function::Create(
+      llvm::FunctionType::get(soundStruct,
+                              {soundI64Type, soundI64Type}, false),
+      llvm::GlobalValue::InternalLinkage, "die_sound_callee", soundModule);
+  llvm::BasicBlock *soundEntry =
+      llvm::BasicBlock::Create(soundContext, "entry", soundCallee);
+  llvm::IRBuilder<> soundBuilder(soundEntry);
+  llvm::Value *soundResult = llvm::PoisonValue::get(soundStruct);
+  soundResult =
+      soundBuilder.CreateInsertValue(soundResult, soundCallee->getArg(0), {0});
+  soundResult =
+      soundBuilder.CreateInsertValue(soundResult, soundCallee->getArg(1), {1});
+  soundBuilder.CreateRet(soundResult);
+  llvm::Function *soundCaller = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(soundContext), {}, false),
+      llvm::GlobalValue::ExternalLinkage, "die_sound_caller", soundModule);
+  llvm::BasicBlock *soundCallerEntry =
+      llvm::BasicBlock::Create(soundContext, "entry", soundCaller);
+  llvm::IRBuilder<> soundCallerBuilder(soundCallerEntry);
+  llvm::CallInst *soundCall = soundCallerBuilder.CreateCall(
+      soundCallee, {llvm::ConstantInt::get(soundI64Type, 1),
+                    llvm::ConstantInt::get(soundI64Type, 2)});
+  soundCallerBuilder.CreateStore(
+      soundCallerBuilder.CreateExtractValue(soundCall, {0}),
+      new llvm::GlobalVariable(
+          soundModule, soundI64Type, false,
+          llvm::GlobalValue::ExternalLinkage, nullptr, "die_sound_sink"));
+  soundCallerBuilder.CreateRetVoid();
+  notdec::bin2llvm::DeadInterfaceEliminationOptions soundOptions;
+  soundOptions.Sound = true;
+  notdec::bin2llvm::DeadInterfaceEliminationSummary soundSummary =
+      notdec::bin2llvm::runDeadInterfaceElimination(
+          soundModule, soundOptions, runDeadInterfaceSimplify);
+  ok &= expect(soundSummary.Rounds == 0 &&
+                   soundSummary.FunctionsRewritten == 0 &&
+                   soundSummary.DeadReturnFieldsRemoved == 0 &&
+                   soundSummary.DeadScalarReturnsRemoved == 0 &&
+                   soundSummary.DeadParamsRemoved == 0,
+               "Sound=true did not return an empty summary");
+  soundCallee = soundModule.getFunction("die_sound_callee");
+  ok &= expect(soundCallee != nullptr &&
+                   soundCallee->getReturnType() == soundStruct &&
+                   soundCallee->arg_size() == 2,
+               "Sound=true modified the module");
+  ok &= verifyOk(soundModule, "module failed verifier after sound guard test");
+  return ok;
+}
+
+// struct 返回值直接传给外部调用（非 ExtractValue 用户）不裁；形参 store 回
+// @RDI 全局寄存器也不裁。
+bool testDeadInterfaceEliminationGuardsEscapingStructReturnAndStoredParam() {
+  llvm::LLVMContext context;
+  llvm::Module module("die-escape-guards", context);
+  module.setDataLayout("e-p:64:64");
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *voidType = llvm::Type::getVoidTy(context);
+  auto *structType =
+      llvm::StructType::get(context, {i64Type, i64Type});
+  auto *sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "die_escape_sink");
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+
+  llvm::Function *structCallee = llvm::Function::Create(
+      llvm::FunctionType::get(structType, {i64Type, i64Type}, false),
+      llvm::GlobalValue::InternalLinkage, "die_escape_struct", module);
+  llvm::BasicBlock *structEntry =
+      llvm::BasicBlock::Create(context, "entry", structCallee);
+  llvm::IRBuilder<> structBuilder(structEntry);
+  llvm::Value *structResult = llvm::PoisonValue::get(structType);
+  structResult = structBuilder.CreateInsertValue(
+      structResult,
+      structBuilder.CreateAdd(structCallee->getArg(0),
+                              llvm::ConstantInt::get(i64Type, 1)),
+      {0});
+  structResult = structBuilder.CreateInsertValue(
+      structResult, structCallee->getArg(1), {1});
+  structBuilder.CreateRet(structResult);
+
+  llvm::Function *externalConsumer = llvm::Function::Create(
+      llvm::FunctionType::get(voidType, {structType}, false),
+      llvm::GlobalValue::ExternalLinkage, "die_escape_consumer", module);
+  llvm::Function *caller = llvm::Function::Create(
+      llvm::FunctionType::get(voidType, {}, false),
+      llvm::GlobalValue::ExternalLinkage, "die_escape_caller", module);
+  llvm::BasicBlock *callerEntry =
+      llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::IRBuilder<> callerBuilder(callerEntry);
+  llvm::CallInst *structCall = callerBuilder.CreateCall(
+      structCallee, {llvm::ConstantInt::get(i64Type, 4),
+                     llvm::ConstantInt::get(i64Type, 8)});
+  callerBuilder.CreateCall(externalConsumer, {structCall});
+  callerBuilder.CreateRetVoid();
+
+  llvm::Function *storedParamCallee = llvm::Function::Create(
+      llvm::FunctionType::get(i64Type, {i64Type}, false),
+      llvm::GlobalValue::InternalLinkage, "die_stored_param", module);
+  llvm::BasicBlock *storedEntry =
+      llvm::BasicBlock::Create(context, "entry", storedParamCallee);
+  llvm::IRBuilder<> storedBuilder(storedEntry);
+  storeRegister(storedBuilder, rdi, storedParamCallee->getArg(0), "RDI");
+  storedBuilder.CreateRet(llvm::ConstantInt::get(i64Type, 11));
+
+  llvm::Function *storedCaller = llvm::Function::Create(
+      llvm::FunctionType::get(voidType, {}, false),
+      llvm::GlobalValue::ExternalLinkage, "die_stored_caller", module);
+  llvm::BasicBlock *storedCallerEntry =
+      llvm::BasicBlock::Create(context, "entry", storedCaller);
+  llvm::IRBuilder<> storedCallerBuilder(storedCallerEntry);
+  llvm::Value *storedReturn = storedCallerBuilder.CreateCall(
+      storedParamCallee, {llvm::ConstantInt::get(i64Type, 42)});
+  storedCallerBuilder.CreateStore(storedReturn, sink);
+  storedCallerBuilder.CreateRetVoid();
+
+  notdec::bin2llvm::DeadInterfaceEliminationOptions options;
+  notdec::bin2llvm::DeadInterfaceEliminationSummary summary =
+      notdec::bin2llvm::runDeadInterfaceElimination(
+          module, options, runDeadInterfaceSimplify);
+  bool ok = expect(summary.FunctionsRewritten == 0,
+                   "escaping struct or stored parameter function was rewritten");
+  structCallee = module.getFunction("die_escape_struct");
+  storedParamCallee = module.getFunction("die_stored_param");
+  ok &= expect(structCallee != nullptr &&
+                   structCallee->getReturnType() == structType &&
+                   structCallee->arg_size() == 2,
+               "struct return escaping to external call was pruned");
+  ok &= expect(storedParamCallee != nullptr &&
+                   storedParamCallee->arg_size() == 1 &&
+                   hasRegisterStore(*storedParamCallee, "RDI"),
+               "parameter stored back to @RDI was pruned");
+  return ok && verifyOk(module,
+                        "module failed verifier after escape guard test");
+}
+
 } // namespace
 
 int main() {
@@ -13243,5 +13819,10 @@ int main() {
   ok &= testI32ExternalReturnDoesNotEmitHigh32ClobberRead();
   ok &= testFloatingPointControlRegistersEndToEnd();
   ok &= testDeterministicLocalBoundaryOrder();
+  ok &= testDeadInterfaceEliminationPrunesDeadReturnFieldAndCascadingPartialReadAndParam();
+  ok &= testDeadInterfaceEliminationRemapsStructAndDropsVoidScalarReturn();
+  ok &= testDeadInterfaceEliminationHandlesSelfRecursion();
+  ok &= testDeadInterfaceEliminationGuardsExternalRootAddrTakenPinnedAndSound();
+  ok &= testDeadInterfaceEliminationGuardsEscapingStructReturnAndStoredParam();
   return ok ? 0 : 1;
 }

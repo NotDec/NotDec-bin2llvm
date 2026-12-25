@@ -2078,4 +2078,24 @@ private:
 
 };
 
+struct DeadInterfaceEliminationSummary {
+  uint64_t Rounds = 0;
+  uint64_t FunctionsRewritten = 0;
+  uint64_t DeadReturnFieldsRemoved = 0;
+  uint64_t DeadScalarReturnsRemoved = 0;
+  uint64_t DeadParamsRemoved = 0;
+};
+
+struct DeadInterfaceEliminationOptions {
+  bool Sound = false;
+  const std::set<std::string> *ForcedExternalAbiFunctions = nullptr;
+  const std::set<std::string> *ForcedInternalAbiFunctions = nullptr;
+  const std::set<std::string> *PinnedFunctionNames = nullptr;
+  unsigned MaxRounds = 8;
+};
+
+DeadInterfaceEliminationSummary runDeadInterfaceElimination(
+    llvm::Module &module, const DeadInterfaceEliminationOptions &options,
+    const std::function<void(llvm::Module &)> &simplifyCallback);
+
 } // namespace notdec::bin2llvm
