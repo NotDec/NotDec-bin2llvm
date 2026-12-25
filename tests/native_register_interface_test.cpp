@@ -13254,8 +13254,9 @@ bool testDeadInterfaceEliminationPrunesDeadReturnFieldAndCascadingPartialReadAnd
 }
 
 // {i64, i32, i64} 只用字段 0/2 → {i64, i64} 且旧索引 2 重映射到 1；
-// 未使用的标量返回 → void。
-bool testDeadInterfaceEliminationRemapsStructAndDropsVoidScalarReturn() {
+// 全死多字段 struct 返回 → void 并清掉 returns metadata；
+// 调用点结果未用的单标量 i32/i64 返回必须保留原标量类型。
+bool testDeadInterfaceEliminationRemapsStructAndPreservesUnusedScalarReturn() {
   llvm::LLVMContext context;
   llvm::Module module("die-remap-struct", context);
   module.setDataLayout("e-p:64:64");
@@ -13299,6 +13300,31 @@ bool testDeadInterfaceEliminationRemapsStructAndDropsVoidScalarReturn() {
   callee2Builder.CreateStore(sum, sideEffectSink);
   callee2Builder.CreateRet(sum);
 
+  llvm::Function *callee3 = llvm::Function::Create(
+      llvm::FunctionType::get(i32Type, {}, false),
+      llvm::GlobalValue::InternalLinkage, "die_scalar_i32_callee", module);
+  llvm::BasicBlock *callee3Entry =
+      llvm::BasicBlock::Create(context, "entry", callee3);
+  llvm::IRBuilder<> callee3Builder(callee3Entry);
+  callee3Builder.CreateRet(llvm::ConstantInt::get(i32Type, 7));
+
+  auto *allDeadStructType =
+      llvm::StructType::get(context, {i64Type, i32Type});
+  llvm::Function *calleeAllDead = llvm::Function::Create(
+      llvm::FunctionType::get(allDeadStructType, {}, false),
+      llvm::GlobalValue::InternalLinkage, "die_all_dead_struct_callee", module);
+  llvm::BasicBlock *calleeAllDeadEntry =
+      llvm::BasicBlock::Create(context, "entry", calleeAllDead);
+  llvm::IRBuilder<> calleeAllDeadBuilder(calleeAllDeadEntry);
+  llvm::Value *allDeadResult = llvm::PoisonValue::get(allDeadStructType);
+  allDeadResult = calleeAllDeadBuilder.CreateInsertValue(
+      allDeadResult, llvm::ConstantInt::get(i64Type, 11), {0});
+  allDeadResult = calleeAllDeadBuilder.CreateInsertValue(
+      allDeadResult, llvm::ConstantInt::get(i32Type, 22), {1});
+  calleeAllDeadBuilder.CreateRet(allDeadResult);
+  calleeAllDead->setMetadata("notdec.register.returns",
+                             llvm::MDNode::get(context, {}));
+
   llvm::Function *caller = llvm::Function::Create(
       llvm::FunctionType::get(voidType, {}, false),
       llvm::GlobalValue::ExternalLinkage, "die_remap_caller", module);
@@ -13316,20 +13342,26 @@ bool testDeadInterfaceEliminationRemapsStructAndDropsVoidScalarReturn() {
       callerBuilder.CreateAdd(field0, field2), sink);
   callerBuilder.CreateCall(callee2, {llvm::ConstantInt::get(i64Type, 3),
                                      llvm::ConstantInt::get(i64Type, 4)});
+  callerBuilder.CreateCall(callee3);
+  callerBuilder.CreateCall(calleeAllDead);
   callerBuilder.CreateRetVoid();
 
   notdec::bin2llvm::DeadInterfaceEliminationOptions options;
   notdec::bin2llvm::DeadInterfaceEliminationSummary summary =
       notdec::bin2llvm::runDeadInterfaceElimination(
           module, options, runDeadInterfaceSimplify);
-  bool ok = expect(summary.DeadReturnFieldsRemoved == 1,
+  bool ok = expect(summary.DeadReturnFieldsRemoved == 3,
                    "struct return field removal was not counted");
-  ok &= expect(summary.DeadScalarReturnsRemoved == 1,
-               "dead scalar return removal was not counted");
+  ok &= expect(summary.DeadScalarReturnsRemoved == 0,
+               "scalar return removal must stay zero");
   callee = module.getFunction("die_remap_callee");
   callee2 = module.getFunction("die_scalar_callee");
+  callee3 = module.getFunction("die_scalar_i32_callee");
+  calleeAllDead = module.getFunction("die_all_dead_struct_callee");
   caller = module.getFunction("die_remap_caller");
-  ok &= expect(callee != nullptr && callee2 != nullptr && caller != nullptr,
+  ok &= expect(callee != nullptr && callee2 != nullptr &&
+                   callee3 != nullptr && calleeAllDead != nullptr &&
+                   caller != nullptr,
                "remapped functions are missing");
   if (callee != nullptr) {
     auto *newStruct = llvm::dyn_cast<llvm::StructType>(callee->getReturnType());
@@ -13339,10 +13371,21 @@ bool testDeadInterfaceEliminationRemapsStructAndDropsVoidScalarReturn() {
                  "struct return was not remapped to {i64, i64}");
   }
   if (callee2 != nullptr) {
-    ok &= expect(callee2->getReturnType()->isVoidTy(),
-                 "unused scalar return was not dropped to void");
+    ok &= expect(callee2->getReturnType()->isIntegerTy(64),
+                 "unused i64 scalar return must be preserved");
     ok &= expect(callee2->arg_size() == 2,
                  "live scalar callee parameters were dropped");
+  }
+  if (callee3 != nullptr) {
+    ok &= expect(callee3->getReturnType()->isIntegerTy(32),
+                 "unused i32 scalar return must be preserved");
+  }
+  if (calleeAllDead != nullptr) {
+    ok &= expect(calleeAllDead->getReturnType()->isVoidTy(),
+                 "fully dead struct return was not dropped to void");
+    ok &= expect(calleeAllDead->getMetadata("notdec.register.returns") ==
+                     nullptr,
+                 "stale returns metadata survived void return pruning");
   }
   if (caller != nullptr) {
     bool sawIndexZero = false;
@@ -13365,8 +13408,17 @@ bool testDeadInterfaceEliminationRemapsStructAndDropsVoidScalarReturn() {
     ok &= expect(sawIndexZero && sawIndexOne && !sawOldIndexTwo,
                  "struct return extract indices were not remapped");
     llvm::CallBase *scalarCall = findCallTo(*caller, "die_scalar_callee");
-    ok &= expect(scalarCall != nullptr && scalarCall->getType()->isVoidTy(),
-                 "caller call to void scalar callee was not updated");
+    ok &= expect(scalarCall != nullptr &&
+                     scalarCall->getType()->isIntegerTy(64),
+                 "caller call to i64 scalar callee lost its result type");
+    llvm::CallBase *i32Call = findCallTo(*caller, "die_scalar_i32_callee");
+    ok &= expect(i32Call != nullptr &&
+                     i32Call->getType()->isIntegerTy(32),
+                 "caller call to i32 scalar callee lost its result type");
+    llvm::CallBase *allDeadCall =
+        findCallTo(*caller, "die_all_dead_struct_callee");
+    ok &= expect(allDeadCall != nullptr && allDeadCall->getType()->isVoidTy(),
+                 "caller call to fully dead struct callee was not updated");
   }
   return ok &&
          verifyOk(module, "module failed verifier after remap struct test");
@@ -14119,7 +14171,8 @@ int main() {
   ok &= testFloatingPointControlRegistersEndToEnd();
   ok &= testDeterministicLocalBoundaryOrder();
   ok &= testDeadInterfaceEliminationPrunesDeadReturnFieldAndCascadingPartialReadAndParam();
-  ok &= testDeadInterfaceEliminationRemapsStructAndDropsVoidScalarReturn();
+  ok &=
+      testDeadInterfaceEliminationRemapsStructAndPreservesUnusedScalarReturn();
   ok &= testDeadInterfaceEliminationHandlesSelfRecursion();
   ok &= testDeadInterfaceEliminationGuardsExternalRootAddrTakenPinnedAndSound();
   ok &= testDeadInterfaceEliminationGuardsEscapingStructReturnAndStoredParam();

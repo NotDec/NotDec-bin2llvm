@@ -91,7 +91,6 @@ bool rewriteCandidateFunction(
 
   std::vector<unsigned> keptReturnFields;
   bool pruneStructFields = false;
-  bool pruneScalarReturn = false;
   llvm::Type *newReturn = oldReturn;
   if (oldStruct != nullptr && oldStruct->getNumElements() >= 1) {
     const unsigned fieldCount = oldStruct->getNumElements();
@@ -140,18 +139,6 @@ bool rewriteCandidateFunction(
         newReturn = llvm::StructType::get(module.getContext(), fieldTypes);
       }
     }
-  } else if (!oldReturn->isVoidTy() && oldStruct == nullptr) {
-    bool allUnused = true;
-    for (llvm::CallInst *call : callSites) {
-      if (!call->use_empty()) {
-        allUnused = false;
-        break;
-      }
-    }
-    if (allUnused) {
-      pruneScalarReturn = true;
-      newReturn = llvm::Type::getVoidTy(module.getContext());
-    }
   }
 
   const unsigned oldArgCount = function.arg_size();
@@ -163,8 +150,7 @@ bool rewriteCandidateFunction(
       keptParams.push_back(index);
     }
   }
-  if (!pruneStructFields && !pruneScalarReturn &&
-      keptParams.size() == oldArgCount) {
+  if (!pruneStructFields && keptParams.size() == oldArgCount) {
     return false;
   }
   if (callSites.size() != function.getNumUses()) {
@@ -193,6 +179,9 @@ bool rewriteCandidateFunction(
                                                  newFunction);
   newFunction->takeName(&function);
   newFunction->copyMetadata(&function, 0);
+  if (newReturn->isVoidTy()) {
+    newFunction->setMetadata("notdec.register.returns", nullptr);
+  }
   newFunction->splice(newFunction->end(), &function);
 
   for (unsigned newIndex = 0; newIndex < keptParams.size(); ++newIndex) {
@@ -274,11 +263,6 @@ bool rewriteCandidateFunction(
       call->eraseFromParent();
       continue;
     }
-    if (oldStruct == nullptr) {
-      // Scalar/vector return became void: analysis guarantees no users.
-      call->eraseFromParent();
-      continue;
-    }
     llvm::SmallVector<llvm::ExtractValueInst *, 8> extracts;
     for (llvm::User *user : call->users()) {
       if (auto *extract = llvm::dyn_cast<llvm::ExtractValueInst>(user)) {
@@ -330,9 +314,6 @@ bool rewriteCandidateFunction(
   if (pruneStructFields) {
     summary.DeadReturnFieldsRemoved +=
         oldStruct->getNumElements() - keptReturnFields.size();
-  }
-  if (pruneScalarReturn) {
-    summary.DeadScalarReturnsRemoved += 1;
   }
   summary.DeadParamsRemoved += oldArgCount - keptParams.size();
   return true;
