@@ -8107,6 +8107,401 @@ bool testTier2NonAbiSoftIndirectCallInDoesNotCreateReturnSlot() {
                   "module failed verifier after tier2 soft indirect test");
 }
 
+void attachZmm01FloatDemandAbi(llvm::Module &module) {
+  notdec::bin2llvm::NativeAbiSpec abi;
+  abi.PrototypeName = "__zmm01_float_demand_test";
+  abi.StackPointerRegister = "RSP";
+  abi.StackPointerSpace = "register";
+  auto addFloat = [&](const std::string &name, bool input, bool output) {
+    notdec::bin2llvm::NativeAbiParamEntry entry;
+    entry.MinSize = 4;
+    entry.MaxSize = 8;
+    entry.MetaType = "float";
+    entry.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+    entry.Storage.Name = name;
+    entry.Storage.Space = "register";
+    if (input) {
+      abi.Inputs.push_back(entry);
+    }
+    if (output) {
+      abi.Outputs.push_back(entry);
+    }
+  };
+  addFloat("XMM0_Qa", true, true);
+  addFloat("XMM1_Qa", true, true);
+  for (const char *name : {"XMM0", "XMM1"}) {
+    notdec::bin2llvm::NativeAbiEffect killed;
+    killed.Kind = notdec::bin2llvm::NativeAbiEffectKind::KilledByCall;
+    killed.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+    killed.Storage.Name = name;
+    killed.Storage.Space = "register";
+    abi.Effects.push_back(killed);
+  }
+  notdec::bin2llvm::attachNativeAbiMetadata(module, abi);
+}
+
+// 间接调用 call_in 的 Soft 观察沿 ABI 输入 ZMM1 回到 caller 时不得被
+// 洗白成 Hard，因而不能驱动前序内部 producer 长出 ZMM1 返回槽。
+bool testSoftEntryDemandDoesNotLaunderToHardThroughAbiInput() {
+  llvm::LLVMContext context;
+  llvm::Module module("demand-soft-entry-no-launder", context);
+  module.setDataLayout("e-p:64:64");
+  attachZmm01FloatDemandAbi(module);
+  auto *i1 = llvm::Type::getInt1Ty(context);
+  auto *i64 = llvm::Type::getInt64Ty(context);
+  auto *zmmType = llvm::IntegerType::get(context, 512);
+  llvm::GlobalVariable *zmm1 =
+      createRegisterGlobal(module, "ZMM1", zmmType, 0, 64);
+  (void)createRegisterGlobal(module, "ZMM0", zmmType, 0, 64);
+  (void)createRegisterGlobal(module, "RSP");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::APInt full = llvm::APInt::getAllOnes(512);
+  llvm::APInt zero(512, 0);
+
+  llvm::Function *producer = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "soft_launder_producer",
+      module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", producer));
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, zmm1, i64,
+        64, 0, llvm::ConstantInt::get(i64, 0), "ZMM1.exit.producer");
+    builder.CreateRetVoid();
+  }
+  overrideRegisterSummaryMasks(*producer, "ZMM1", zero, full, full);
+
+  llvm::Function *consumer = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "soft_launder_consumer",
+      module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", consumer));
+    llvm::Value *entryZmm1 = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, zmm1, i64,
+        64, 0, nullptr, "ZMM1.entry.consumer");
+    llvm::CallInst *indirect = builder.CreateCall(
+        voidType, llvm::ConstantPointerNull::get(builder.getPtrTy()));
+    notdec::bin2llvm::setNativeRegisterCallsiteId(*indirect, 1);
+    llvm::IRBuilder<> callInBuilder(indirect);
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        callInBuilder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn,
+        zmm1, i64, 64, 0, entryZmm1, "ZMM1.call_in.indirect", 1);
+    builder.CreateRetVoid();
+  }
+  overrideRegisterSummaryMasks(*consumer, "ZMM1", full, zero, zero);
+
+  llvm::Function *outer = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "soft_launder_outer",
+      module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", outer));
+    llvm::CallInst *producerCall = builder.CreateCall(producer);
+    notdec::bin2llvm::setNativeRegisterCallsiteId(*producerCall, 2);
+    llvm::Value *producerZmm1 = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallOut, zmm1,
+        i64, 64, 0, llvm::ConstantInt::get(i64, 0),
+        "ZMM1.call_out.producer", 2);
+    llvm::CallInst *consumerCall = builder.CreateCall(consumer);
+    notdec::bin2llvm::setNativeRegisterCallsiteId(*consumerCall, 3);
+    llvm::IRBuilder<> callInBuilder(consumerCall);
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        callInBuilder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn,
+        zmm1, i64, 64, 0, producerZmm1, "ZMM1.call_in.consumer", 3);
+    builder.CreateRetVoid();
+  }
+  (void)i1;
+
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  const auto *consumerFacts = functionFacts(summary, "soft_launder_consumer");
+  const auto *producerFacts = functionFacts(summary, "soft_launder_producer");
+  const auto *outerFacts = functionFacts(summary, "soft_launder_outer");
+  bool ok = expect(consumerFacts != nullptr && producerFacts != nullptr &&
+                       outerFacts != nullptr,
+                   "soft launder facts missing");
+  const auto *consumerZmm1 =
+      consumerFacts != nullptr ? registerFacts(*consumerFacts, "ZMM1")
+                               : nullptr;
+  const auto *producerZmm1 =
+      producerFacts != nullptr ? registerFacts(*producerFacts, "ZMM1")
+                               : nullptr;
+  const auto *outerZmm1 =
+      outerFacts != nullptr ? registerFacts(*outerFacts, "ZMM1") : nullptr;
+  ok &= expect(consumerZmm1 != nullptr &&
+                   !consumerZmm1->EntryDemanded.isZero(),
+               "soft indirect call_in did not demand consumer ZMM1 entry");
+  ok &= expect(producerZmm1 == nullptr || producerZmm1->LiveOut.isZero(),
+               "soft indirect call_in was laundered to a hard producer ZMM1 "
+               "return slot");
+  ok &= expect(outerZmm1 != nullptr &&
+                   !outerZmm1->BoundaryRead.isZero(),
+               "soft indirect call_in ZMM1 did not stay a caller boundary "
+               "read");
+  const auto *producerShape = functionShape(summary, "soft_launder_producer");
+  ok &= expect(producerShape != nullptr &&
+                   producerShape->ReturnWidths.count("ZMM1") == 0,
+               "soft launder producer grew a ZMM1 return field");
+  if (!ok) {
+    return false;
+  }
+  return verifyOk(module,
+                  "module failed verifier after soft launder demand test");
+}
+
+// 纯非浮点 clobber/入口来源的内部函数（调 free/strlen + 早退）即使 caller
+// Hard 观察 ZMM0/ZMM1，也不得被注入浮点 LiveOut 或返回槽。
+bool testFloatOutputPureExternalClobberAndEntryDoesNotCreateFloatReturn() {
+  llvm::LLVMContext context;
+  llvm::Module module("demand-float-pure-clobber", context);
+  module.setDataLayout("e-p:64:64");
+  attachZmm01FloatDemandAbi(module);
+  auto *i1 = llvm::Type::getInt1Ty(context);
+  auto *i64 = llvm::Type::getInt64Ty(context);
+  auto *zmmType = llvm::IntegerType::get(context, 512);
+  llvm::GlobalVariable *zmm0 =
+      createRegisterGlobal(module, "ZMM0", zmmType, 0, 64);
+  llvm::GlobalVariable *zmm1 =
+      createRegisterGlobal(module, "ZMM1", zmmType, 0, 64);
+  (void)createRegisterGlobal(module, "RSP");
+  auto *sink0 = new llvm::GlobalVariable(
+      module, i64, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "float_clobber_sink0");
+  auto *sink1 = new llvm::GlobalVariable(
+      module, i64, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "float_clobber_sink1");
+  auto *condition = new llvm::GlobalVariable(
+      module, i1, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "float_clobber_condition");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::APInt full = llvm::APInt::getAllOnes(512);
+  llvm::APInt zero(512, 0);
+
+  llvm::Function *strlenFn = llvm::Function::Create(
+      llvm::FunctionType::get(i64, {llvm::PointerType::get(context, 0)},
+                              false),
+      llvm::GlobalValue::ExternalLinkage, "strlen", module);
+
+  llvm::Function *helper = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "float_clobber_helper",
+      module);
+  {
+    llvm::BasicBlock *entry =
+        llvm::BasicBlock::Create(context, "entry", helper);
+    llvm::BasicBlock *callBlock =
+        llvm::BasicBlock::Create(context, "call", helper);
+    llvm::BasicBlock *early =
+        llvm::BasicBlock::Create(context, "early", helper);
+    llvm::IRBuilder<> entryBuilder(entry);
+    llvm::Value *entry0 = notdec::bin2llvm::createNativeRegisterBoundary(
+        entryBuilder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry,
+        zmm0, i64, 64, 0, nullptr, "ZMM0.entry.helper");
+    llvm::Value *entry1 = notdec::bin2llvm::createNativeRegisterBoundary(
+        entryBuilder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry,
+        zmm1, i64, 64, 0, nullptr, "ZMM1.entry.helper");
+    llvm::Value *take = entryBuilder.CreateLoad(i1, condition, "take");
+    entryBuilder.CreateCondBr(take, callBlock, early);
+    llvm::IRBuilder<> callBuilder(callBlock);
+    llvm::CallInst *strlenCall = callBuilder.CreateCall(
+        strlenFn, {llvm::ConstantPointerNull::get(
+                       llvm::PointerType::get(context, 0))});
+    notdec::bin2llvm::setNativeRegisterCallsiteId(*strlenCall, 1);
+    llvm::Value *out0 = notdec::bin2llvm::createNativeRegisterBoundary(
+        callBuilder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallOut,
+        zmm0, i64, 64, 0, entry0, "ZMM0.call_out.strlen", 1);
+    llvm::Value *out1 = notdec::bin2llvm::createNativeRegisterBoundary(
+        callBuilder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallOut,
+        zmm1, i64, 64, 0, entry1, "ZMM1.call_out.strlen", 1);
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        callBuilder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, zmm0,
+        i64, 64, 0, out0, "ZMM0.exit.helper");
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        callBuilder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, zmm1,
+        i64, 64, 0, out1, "ZMM1.exit.helper");
+    callBuilder.CreateRetVoid();
+    llvm::IRBuilder<> earlyBuilder(early);
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        earlyBuilder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, zmm0,
+        i64, 64, 0, entry0, "ZMM0.exit.helper.early");
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        earlyBuilder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, zmm1,
+        i64, 64, 0, entry1, "ZMM1.exit.helper.early");
+    earlyBuilder.CreateRetVoid();
+  }
+  overrideRegisterSummaryMasks(*helper, "ZMM0", zero, full, full);
+  overrideRegisterSummaryMasks(*helper, "ZMM1", zero, full, full);
+
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "float_clobber_caller",
+      module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", caller));
+    llvm::CallInst *helperCall = builder.CreateCall(helper);
+    notdec::bin2llvm::setNativeRegisterCallsiteId(*helperCall, 2);
+    llvm::Value *out0 = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallOut, zmm0,
+        i64, 64, 0, llvm::ConstantInt::get(i64, 0),
+        "ZMM0.call_out.helper", 2);
+    llvm::Value *out1 = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallOut, zmm1,
+        i64, 64, 0, llvm::ConstantInt::get(i64, 0),
+        "ZMM1.call_out.helper", 2);
+    builder.CreateStore(out0, sink0);
+    builder.CreateStore(out1, sink1);
+    builder.CreateRetVoid();
+  }
+
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  const auto *helperFacts = functionFacts(summary, "float_clobber_helper");
+  const auto *callerFacts = functionFacts(summary, "float_clobber_caller");
+  bool ok = expect(helperFacts != nullptr && callerFacts != nullptr,
+                   "float clobber facts missing");
+  const auto *helperZmm0 =
+      helperFacts != nullptr ? registerFacts(*helperFacts, "ZMM0") : nullptr;
+  const auto *helperZmm1 =
+      helperFacts != nullptr ? registerFacts(*helperFacts, "ZMM1") : nullptr;
+  const auto *callerZmm0 =
+      callerFacts != nullptr ? registerFacts(*callerFacts, "ZMM0") : nullptr;
+  const auto *callerZmm1 =
+      callerFacts != nullptr ? registerFacts(*callerFacts, "ZMM1") : nullptr;
+  ok &= expect(helperZmm0 == nullptr || helperZmm0->LiveOut.isZero(),
+               "pure external clobber helper got a ZMM0 LiveOut");
+  ok &= expect(helperZmm1 == nullptr || helperZmm1->LiveOut.isZero(),
+               "pure external clobber helper got a ZMM1 LiveOut");
+  ok &= expect(callerZmm0 != nullptr && !callerZmm0->BoundaryRead.isZero(),
+               "blocked ZMM0 did not become caller boundary read");
+  ok &= expect(callerZmm1 != nullptr && !callerZmm1->BoundaryRead.isZero(),
+               "blocked ZMM1 did not become caller boundary read");
+  const auto *helperShape = functionShape(summary, "float_clobber_helper");
+  ok &= expect(helperShape != nullptr &&
+                   helperShape->ReturnWidths.count("ZMM0") == 0 &&
+                   helperShape->ReturnWidths.count("ZMM1") == 0,
+               "pure external clobber helper grew float return fields");
+  if (!ok) {
+    return false;
+  }
+  return verifyOk(module,
+                  "module failed verifier after float clobber demand test");
+}
+
+bool runFloatLocalDefinitionDemandCase(bool constantZero,
+                                       const char *moduleName) {
+  llvm::LLVMContext context;
+  llvm::Module module(moduleName, context);
+  module.setDataLayout("e-p:64:64");
+  attachZmm01FloatDemandAbi(module);
+  auto *i64 = llvm::Type::getInt64Ty(context);
+  auto *doubleType = llvm::Type::getDoubleTy(context);
+  auto *zmmType = llvm::IntegerType::get(context, 512);
+  llvm::GlobalVariable *zmm0 =
+      createRegisterGlobal(module, "ZMM0", zmmType, 0, 64);
+  (void)createRegisterGlobal(module, "ZMM1", zmmType, 0, 64);
+  (void)createRegisterGlobal(module, "RSP");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      constantZero ? "float_zero_sink" : "float_op_sink");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::APInt full = llvm::APInt::getAllOnes(512);
+  llvm::APInt low64 = llvm::APInt::getLowBitsSet(512, 64);
+  llvm::APInt zero(512, 0);
+
+  llvm::Function *callee = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      constantZero ? "float_zero_callee" : "float_op_callee", module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", callee));
+    llvm::Value *bits = nullptr;
+    if (constantZero) {
+      bits = builder.CreateBitCast(
+          llvm::ConstantFP::get(doubleType, 0.0), i64, "zero.bits");
+    } else {
+      llvm::Value *entryBits = notdec::bin2llvm::createNativeRegisterBoundary(
+          builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, zmm0,
+          i64, 64, 0, nullptr, "ZMM0.entry.callee");
+      llvm::Value *entryDouble = builder.CreateBitCast(
+          entryBits, doubleType, "entry.double");
+      llvm::Value *sum = builder.CreateFAdd(
+          entryDouble, llvm::ConstantFP::get(doubleType, 1.0), "sum");
+      bits = builder.CreateBitCast(sum, i64, "sum.bits");
+    }
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, zmm0, i64,
+        64, 0, bits, "ZMM0.exit.callee");
+    builder.CreateRetVoid();
+  }
+  overrideRegisterSummaryMasks(*callee, "ZMM0", constantZero ? zero : full,
+                               zero, low64);
+
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      constantZero ? "float_zero_caller" : "float_op_caller", module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", caller));
+    llvm::CallInst *calleeCall = builder.CreateCall(callee);
+    notdec::bin2llvm::setNativeRegisterCallsiteId(*calleeCall, 1);
+    llvm::Value *out = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallOut, zmm0,
+        i64, 64, 0, llvm::ConstantInt::get(i64, 0), "ZMM0.call_out.callee", 1);
+    builder.CreateStore(out, sink);
+    builder.CreateRetVoid();
+  }
+
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+  const char *calleeName =
+      constantZero ? "float_zero_callee" : "float_op_callee";
+  const auto *calleeFacts = functionFacts(summary, calleeName);
+  bool ok = expect(calleeFacts != nullptr,
+                   "local float definition facts missing");
+  const auto *calleeZmm0 =
+      calleeFacts != nullptr ? registerFacts(*calleeFacts, "ZMM0") : nullptr;
+  ok &= expect(calleeZmm0 != nullptr &&
+                   calleeZmm0->LiveOut ==
+                       llvm::APInt::getLowBitsSet(512, 64),
+               "local 0.0/float result did not keep ZMM0 LiveOut");
+  const auto *calleeShape = functionShape(summary, calleeName);
+  ok &= expect(calleeShape != nullptr &&
+                   calleeShape->ReturnWidths.count("ZMM0") != 0 &&
+                   calleeShape->ReturnWidths.at("ZMM0") == 64,
+               "local 0.0/float result did not keep a double ZMM0 return "
+               "slot");
+  if (!ok) {
+    return false;
+  }
+  return verifyOk(module,
+                  "module failed verifier after local float definition test");
+}
+
+// 负例/防误杀：callee 本地写 0.0 或浮点算术结果时，caller Hard 观察
+// ZMM0 必须保留 ZMM0 LiveOut 与 double 返回槽。
+bool testFloatOutputRealZeroConstantOrFloatDefKeepsFloatReturn() {
+  bool ok =
+      runFloatLocalDefinitionDemandCase(/*constantZero=*/true,
+                                        "demand-float-zero-constant");
+  ok &= runFloatLocalDefinitionDemandCase(/*constantZero=*/false,
+                                          "demand-float-arithmetic");
+  return ok;
+}
+
 } // namespace
 
 int main() {
@@ -8214,5 +8609,8 @@ int main() {
   ok &= testTier2NonAbiPartialPathMayBeEntryBlockedFromLiveOut();
   ok &= testTier2NonAbiChainDoesNotPropagateThroughMiddleCallee();
   ok &= testTier2NonAbiSoftIndirectCallInDoesNotCreateReturnSlot();
+  ok &= testSoftEntryDemandDoesNotLaunderToHardThroughAbiInput();
+  ok &= testFloatOutputPureExternalClobberAndEntryDoesNotCreateFloatReturn();
+  ok &= testFloatOutputRealZeroConstantOrFloatDefKeepsFloatReturn();
   return ok ? 0 : 1;
 }

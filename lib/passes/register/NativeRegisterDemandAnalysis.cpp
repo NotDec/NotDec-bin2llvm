@@ -3446,7 +3446,7 @@ private:
       }
       addLiveOut(&function, global,
                  rangeMask(widthIt->second, slot->OffsetBits, slot->SizeBits),
-                 /*forceHard=*/true);
+                 /*incomingHard=*/true);
     }
     for (const NativeRegisterSlotSpec &spec : pin.Params) {
       std::optional<NativeSignatureSlot> slot =
@@ -3463,7 +3463,9 @@ private:
       addEntryDemanded(&function, global,
                        rangeMask(widthIt->second, slot->OffsetBits,
                                  slot->SizeBits),
-                       /*closedReturnEntry=*/true);
+                       /*closedReturnEntry=*/true,
+                       /*explicitInterfaceUse=*/false,
+                       /*incomingHard=*/true);
     }
   }
 
@@ -4195,7 +4197,7 @@ private:
     if (narrowHighBits) {
       mask = llvm::APInt::getLowBitsSet(width, std::min(width, 8u));
     }
-    addLiveOut(&function, global, mask);
+    addLiveOut(&function, global, mask, /*incomingHard=*/true);
   }
 
   void initializeCarrierFirst(llvm::Function &function) {
@@ -4216,7 +4218,7 @@ private:
       llvm::APInt defined =
           normalize(regIt->second.MayBeDefinedMask, Widths[global]);
       if (!defined.isZero()) {
-        addLiveOut(&function, global, defined);
+        addLiveOut(&function, global, defined, /*incomingHard=*/true);
       }
     }
   }
@@ -6233,6 +6235,313 @@ private:
                                                           visitedFunctions);
   }
 
+  bool externalPrototypeReturnsNonFloat(
+      const NativeExternalPrototype &prototype) const {
+    if (prototype.TypedReturn.has_value()) {
+      switch (*prototype.TypedReturn) {
+      case NativeExternalPrototype::ValueType::Float:
+      case NativeExternalPrototype::ValueType::Double:
+      case NativeExternalPrototype::ValueType::LongDouble:
+        return false;
+      default:
+        return true;
+      }
+    }
+    if (prototype.NoReturn || prototype.MaxReturnRegisters == 0) {
+      return true;
+    }
+    if (!prototype.ReturnSlots.empty()) {
+      for (const NativeRegisterSlotSpec &spec : prototype.ReturnSlots) {
+        llvm::StringRef name = spec.Register;
+        if (name.starts_with("XMM") || name.starts_with("YMM") ||
+            name.starts_with("ZMM") || name.starts_with("ST")) {
+          return false;
+        }
+      }
+      return true;
+    }
+    // 只有 arity 没有返回值类型的原型：返回值是否浮点未知，保守视为可能。
+    return false;
+  }
+
+  bool exitValueIsFloatNonFloatClobberOrEntrySource(
+      llvm::Value *value, llvm::Function &function,
+      llvm::GlobalVariable *global,
+      std::set<const llvm::Value *> &visitedValues,
+      std::set<const llvm::Function *> &visitedFunctions) {
+    if (value == nullptr) {
+      return false;
+    }
+    if (!visitedValues.insert(value).second) {
+      return true;
+    }
+    if (llvm::isa<llvm::Constant>(value)) {
+      // 任何常量（包括 0 与 0.0 的位模式）都是本地定值：返回 0.0 的函数
+      // 必须保留浮点返回槽。
+      return false;
+    }
+    if (auto *cast = llvm::dyn_cast<llvm::CastInst>(value)) {
+      switch (cast->getOpcode()) {
+      case llvm::Instruction::FPToUI:
+      case llvm::Instruction::FPToSI:
+      case llvm::Instruction::UIToFP:
+      case llvm::Instruction::SIToFP:
+      case llvm::Instruction::FPTrunc:
+      case llvm::Instruction::FPExt:
+        return false;
+      default:
+        break;
+      }
+      return exitValueIsFloatNonFloatClobberOrEntrySource(
+          cast->getOperand(0), function, global, visitedValues,
+          visitedFunctions);
+    }
+    if (auto *freeze = llvm::dyn_cast<llvm::FreezeInst>(value)) {
+      return exitValueIsFloatNonFloatClobberOrEntrySource(
+          freeze->getOperand(0), function, global, visitedValues,
+          visitedFunctions);
+    }
+    if (auto *phi = llvm::dyn_cast<llvm::PHINode>(value)) {
+      if (phi->getNumIncomingValues() == 0) {
+        return false;
+      }
+      for (unsigned index = 0; index < phi->getNumIncomingValues(); ++index) {
+        if (!exitValueIsFloatNonFloatClobberOrEntrySource(
+                phi->getIncomingValue(index), function, global, visitedValues,
+                visitedFunctions)) {
+          return false;
+        }
+      }
+      return true;
+    }
+    if (auto *select = llvm::dyn_cast<llvm::SelectInst>(value)) {
+      return exitValueIsFloatNonFloatClobberOrEntrySource(
+                 select->getTrueValue(), function, global, visitedValues,
+                 visitedFunctions) &&
+             exitValueIsFloatNonFloatClobberOrEntrySource(
+                 select->getFalseValue(), function, global, visitedValues,
+                 visitedFunctions);
+    }
+    if (auto *extract = llvm::dyn_cast<llvm::ExtractElementInst>(value)) {
+      return exitValueIsFloatNonFloatClobberOrEntrySource(
+          extract->getVectorOperand(), function, global, visitedValues,
+          visitedFunctions);
+    }
+    if (auto *insert = llvm::dyn_cast<llvm::InsertElementInst>(value)) {
+      llvm::Value *vector = insert->getOperand(0);
+      bool vectorOk = llvm::isa<llvm::UndefValue>(vector) ||
+                      llvm::isa<llvm::PoisonValue>(vector) ||
+                      exitValueIsFloatNonFloatClobberOrEntrySource(
+                          vector, function, global, visitedValues,
+                          visitedFunctions);
+      if (!vectorOk) {
+        return false;
+      }
+      return exitValueIsFloatNonFloatClobberOrEntrySource(
+          insert->getOperand(1), function, global, visitedValues,
+          visitedFunctions);
+    }
+    if (auto *shuffle = llvm::dyn_cast<llvm::ShuffleVectorInst>(value)) {
+      bool sawSource = false;
+      bool allOk = true;
+      for (llvm::Value *operand : {shuffle->getOperand(0),
+                                   shuffle->getOperand(1)}) {
+        if (llvm::isa<llvm::UndefValue>(operand) ||
+            llvm::isa<llvm::PoisonValue>(operand)) {
+          continue;
+        }
+        sawSource = true;
+        if (!exitValueIsFloatNonFloatClobberOrEntrySource(
+                operand, function, global, visitedValues, visitedFunctions)) {
+          allOk = false;
+          break;
+        }
+      }
+      return sawSource && allOk;
+    }
+    if (auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(value)) {
+      switch (binary->getOpcode()) {
+      case llvm::Instruction::Or:
+      case llvm::Instruction::And:
+      case llvm::Instruction::Xor: {
+        bool sawSource = false;
+        bool allOk = true;
+        for (llvm::Value *operand : {binary->getOperand(0),
+                                     binary->getOperand(1)}) {
+          if (llvm::isa<llvm::Constant>(operand)) {
+            continue;
+          }
+          sawSource = true;
+          if (!exitValueIsFloatNonFloatClobberOrEntrySource(
+                  operand, function, global, visitedValues,
+                  visitedFunctions)) {
+            allOk = false;
+            break;
+          }
+        }
+        return sawSource && allOk;
+      }
+      case llvm::Instruction::Shl:
+      case llvm::Instruction::LShr:
+      case llvm::Instruction::AShr:
+        // 位移只改变位坐标，不改变数据来源：穿透被移位值。
+        if (llvm::isa<llvm::Constant>(binary->getOperand(0))) {
+          return false;
+        }
+        return exitValueIsFloatNonFloatClobberOrEntrySource(
+            binary->getOperand(0), function, global, visitedValues,
+            visitedFunctions);
+      default:
+        // FAdd/FSub/FMul/FDiv/FRem/整数算术等都不是纯搬运：视为本地定义。
+        return false;
+      }
+    }
+    auto *call = llvm::dyn_cast<llvm::CallInst>(value);
+    if (call == nullptr) {
+      // LoadInst 与其它不可分类指令都视为本地定义。
+      return false;
+    }
+    std::optional<NativeRegisterBoundaryInfo> boundary =
+        parseNativeRegisterBoundary(*call);
+    if (!boundary) {
+      return false;
+    }
+    if (boundary->Kind == NativeRegisterBoundaryKind::Entry) {
+      return boundary->Global == global;
+    }
+    if (boundary->Kind != NativeRegisterBoundaryKind::CallOut ||
+        boundary->Global != global) {
+      return false;
+    }
+    llvm::CallBase *owner = ownerOf(*call, *boundary);
+    if (owner == nullptr || owner->getFunction() != &function) {
+      return false;
+    }
+    llvm::Function *callee = owner->getCalledFunction();
+    if (callee == nullptr) {
+      // 间接调用可能真的返回浮点值，保守不认定。
+      return false;
+    }
+    if (callee->isDeclaration()) {
+      if (Prototypes == nullptr) {
+        return false;
+      }
+      const NativeExternalPrototype *prototype =
+          lookupNativeExternalPrototype(*Prototypes, callee->getName());
+      if (prototype == nullptr) {
+        return false;
+      }
+      return externalPrototypeReturnsNonFloat(*prototype);
+    }
+    const SummaryRegisterFact *fact = factFor(callee, global);
+    if (fact == nullptr) {
+      return false;
+    }
+    unsigned width = Widths[global];
+    llvm::APInt defined = normalize(fact->MayBeDefinedMask, width);
+    if (defined.isZero()) {
+      // callee 不改写该寄存器，call_out 透传调用前的值。
+      return exitValueIsFloatNonFloatClobberOrEntrySource(
+          boundary->Value, function, global, visitedValues, visitedFunctions);
+    }
+    if (!exitFloatRegisterHasOnlyNonFloatClobberOrEntrySources(
+            *callee, global, visitedFunctions)) {
+      return false;
+    }
+    llvm::APInt throughBits = llvm::APInt::getAllOnes(width) & ~defined;
+    llvm::APInt mayEntry = normalize(fact->MayBeEntryMask, width);
+    if (!throughBits.isZero() && !mayEntry.isZero()) {
+      if (!exitValueIsFloatNonFloatClobberOrEntrySource(
+              boundary->Value, function, global, visitedValues,
+              visitedFunctions)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  bool exitFloatRegisterHasOnlyNonFloatClobberOrEntrySources(
+      llvm::Function &function, llvm::GlobalVariable *global,
+      std::set<const llvm::Function *> &visitedFunctions) {
+    bool topLevel = visitedFunctions.empty();
+    std::pair<const llvm::Function *, const llvm::GlobalVariable *> cacheKey{
+        &function, global};
+    if (topLevel) {
+      auto cacheIt = ExitFloatOnlyNonFloatClobberCache.find(cacheKey);
+      if (cacheIt != ExitFloatOnlyNonFloatClobberCache.end()) {
+        return cacheIt->second;
+      }
+    }
+    bool result = true;
+    do {
+      if (!visitedFunctions.insert(&function).second) {
+        // 递归环与 exitRegisterHasOnlyNonAbiClobberOrEntrySources 一致：
+        // 回边按 true 保守处理，由非递归出口决定。
+        result = true;
+        break;
+      }
+      auto exitsIt = ExitNodes.find(&function);
+      if (exitsIt == ExitNodes.end()) {
+        // 没有该寄存器的 exit 节点：出口值只能是入口值，允许拦截。
+        result = true;
+        break;
+      }
+      bool hasExit = false;
+      bool hasRealEvidence = false;
+      bool allSourcesAreNonFloatClobberOrEntry = true;
+      for (llvm::CallInst *node : exitsIt->second) {
+        std::optional<NativeRegisterBoundaryInfo> boundary =
+            parseNativeRegisterBoundary(*node);
+        if (!boundary || boundary->Global != global ||
+            boundary->BitWidth == 0) {
+          continue;
+        }
+        hasExit = true;
+        bool selfRecursive = false;
+        llvm::Value *source = boundary->Value;
+        while (auto *cast =
+                   llvm::dyn_cast_or_null<llvm::CastInst>(source)) {
+          source = cast->getOperand(0);
+        }
+        if (auto *sourceCall =
+                llvm::dyn_cast_or_null<llvm::CallInst>(source)) {
+          if (std::optional<NativeRegisterBoundaryInfo> sourceBoundary =
+                  parseNativeRegisterBoundary(*sourceCall)) {
+            if (sourceBoundary->Kind == NativeRegisterBoundaryKind::CallOut) {
+              llvm::CallBase *owner =
+                  ownerOf(*sourceCall, *sourceBoundary);
+              selfRecursive =
+                  owner != nullptr && owner->getCalledFunction() == &function;
+            }
+          }
+        }
+        std::set<const llvm::Value *> visitedValues;
+        if (!exitValueIsFloatNonFloatClobberOrEntrySource(
+                boundary->Value, function, global, visitedValues,
+                visitedFunctions)) {
+          allSourcesAreNonFloatClobberOrEntry = false;
+          break;
+        }
+        if (!selfRecursive) {
+          hasRealEvidence = true;
+        }
+      }
+      result = !hasExit ||
+               (allSourcesAreNonFloatClobberOrEntry && hasRealEvidence);
+    } while (false);
+    if (topLevel) {
+      ExitFloatOnlyNonFloatClobberCache[cacheKey] = result;
+    }
+    return result;
+  }
+
+  bool exitFloatRegisterHasOnlyNonFloatClobberOrEntrySources(
+      llvm::Function &function, llvm::GlobalVariable *global) {
+    std::set<const llvm::Function *> visitedFunctions;
+    return exitFloatRegisterHasOnlyNonFloatClobberOrEntrySources(
+        function, global, visitedFunctions);
+  }
+
   // ReturnEntry 单边并入 EntryDemanded 前的边界闭合判据。callee 入口形参
   // 要的位必须在每个内部调用点都有 call_in 通道答得出来；边界两侧不闭合的
   // 位只能留在函数体内的寄存器读/返回槽，不能反向扩入口形参。
@@ -6300,7 +6609,7 @@ private:
   }
 
   void addLiveOut(llvm::Function *function, llvm::GlobalVariable *global,
-                  const llvm::APInt &bits, bool forceHard = false) {
+                  const llvm::APInt &bits, bool incomingHard = true) {
     unsigned width = Widths.at(global);
     llvm::APInt wanted = normalize(bits, width);
     if (wanted.isZero()) {
@@ -6311,14 +6620,29 @@ private:
       stored = llvm::APInt(width, 0);
     }
     llvm::APInt delta = wanted & ~stored;
-    if (delta.isZero()) {
+    const bool allowHardExit =
+        incomingHard &&
+        (Options.Sound ||
+         Options.PinnedSignatures.count(function->getName().str()) != 0 ||
+         Abi.InternalReturnRegisters.count(unitNameForGlobal(global)) != 0 ||
+         !abiOutputMask(global).isZero());
+    llvm::APInt hardDelta(width, 0);
+    llvm::APInt *hardStoredPtr = nullptr;
+    if (allowHardExit) {
+      llvm::APInt &hardStored = HardLiveOut[function][global];
+      if (hardStored.getBitWidth() != width) {
+        hardStored = llvm::APInt(width, 0);
+      }
+      hardDelta = wanted & ~hardStored;
+      hardStoredPtr = &hardStored;
+    }
+    if (delta.isZero() && hardDelta.isZero()) {
       return;
     }
     stored |= delta;
-    const bool exitHard =
-        forceHard || Options.Sound ||
-        Abi.InternalReturnRegisters.count(unitNameForGlobal(global)) != 0 ||
-        !abiOutputMask(global).isZero();
+    if (hardStoredPtr != nullptr) {
+      *hardStoredPtr |= hardDelta;
+    }
     llvm::APInt covered(width, 0);
     auto exitsIt = ExitNodes.find(function);
     if (exitsIt != ExitNodes.end()) {
@@ -6331,14 +6655,20 @@ private:
         llvm::APInt nodeMask =
             rangeMask(width, info->BitOffset, info->BitWidth);
         covered |= nodeMask;
-        llvm::APInt want = delta & nodeMask;
-        if (want.isZero()) {
-          continue;
+        llvm::APInt softWant = (delta & ~hardDelta) & nodeMask;
+        if (!softWant.isZero()) {
+          enqueueWithHardness(info->Value,
+                              softWant.lshr(info->BitOffset)
+                                  .zextOrTrunc(info->BitWidth),
+                              /*hard=*/false);
         }
-        enqueueWithHardness(info->Value,
-                            want.lshr(info->BitOffset)
-                                .zextOrTrunc(info->BitWidth),
-                            exitHard);
+        llvm::APInt hardWant = hardDelta & nodeMask;
+        if (!hardWant.isZero()) {
+          enqueueWithHardness(info->Value,
+                              hardWant.lshr(info->BitOffset)
+                                  .zextOrTrunc(info->BitWidth),
+                              /*hard=*/true);
+        }
       }
     }
     llvm::APInt uncovered = delta & ~covered;
@@ -6350,15 +6680,19 @@ private:
     // 但只允许并入边界两侧真正闭合的位：原始入口读为零（Phase 1 没有给
     // 任何调用点建 call_in）时一位都不并入；原始入口读非零时，还要逐位
     // 确认每个内部调用点都有 call_in 覆盖。
-    if (const SummaryRegisterFact *fact = factFor(function, global)) {
-      llvm::APInt canBeEntry =
-          normalize(fact->MayBeEntryMask, width) &
-          normalize(fact->MayBeDefinedMask, width);
-      llvm::APInt returnEntry = closedReturnEntryBits(
-          function, global, *fact, stored & canBeEntry);
-      if (!returnEntry.isZero()) {
-        addEntryDemanded(function, global, returnEntry,
-                         /*closedReturnEntry=*/true);
+    if (!delta.isZero()) {
+      if (const SummaryRegisterFact *fact = factFor(function, global)) {
+        llvm::APInt canBeEntry =
+            normalize(fact->MayBeEntryMask, width) &
+            normalize(fact->MayBeDefinedMask, width);
+        llvm::APInt returnEntry = closedReturnEntryBits(
+            function, global, *fact, stored & canBeEntry);
+        if (!returnEntry.isZero()) {
+          addEntryDemanded(function, global, returnEntry,
+                           /*closedReturnEntry=*/true,
+                           /*explicitInterfaceUse=*/false,
+                           /*incomingHard=*/false);
+        }
       }
     }
   }
@@ -6585,7 +6919,8 @@ private:
   void addEntryDemanded(llvm::Function *function, llvm::GlobalVariable *global,
                         const llvm::APInt &bits,
                         bool closedReturnEntry = false,
-                        bool explicitInterfaceUse = false) {
+                        bool explicitInterfaceUse = false,
+                        bool incomingHard = true) {
     unsigned width = Widths.at(global);
     llvm::APInt wanted = normalize(bits, width);
     if (wanted.isZero()) {
@@ -6640,11 +6975,30 @@ private:
       stored = llvm::APInt(width, 0);
     }
     llvm::APInt delta = wanted & ~stored;
-    if (delta.isZero()) {
+    const bool allowHardCallIn =
+        incomingHard &&
+        (Options.Sound ||
+         Options.PinnedSignatures.count(function->getName().str()) != 0 ||
+         (!closedReturnEntry &&
+          Abi.Inputs.count(unitNameForGlobal(global)) != 0));
+    llvm::APInt hardDelta(width, 0);
+    llvm::APInt *hardStoredPtr = nullptr;
+    if (allowHardCallIn) {
+      llvm::APInt &hardStored = HardEntryDemanded[function][global];
+      if (hardStored.getBitWidth() != width) {
+        hardStored = llvm::APInt(width, 0);
+      }
+      hardDelta = wanted & ~hardStored;
+      hardStoredPtr = &hardStored;
+    }
+    if (delta.isZero() && hardDelta.isZero()) {
       return;
     }
     bool hadLowBit = !(stored & 1).isZero();
     stored |= delta;
+    if (hardStoredPtr != nullptr) {
+      *hardStoredPtr |= hardDelta;
+    }
     bool hasLowBit = !(stored & 1).isZero();
     // 默认（非 sound）模式按 Arch2.md §10.1 的槽位起点约束：入口形参掩码
     // 必须覆盖 bit 0 才会建形参。中段起点（例如 R12[8:32)）只是寄存器内部
@@ -6686,10 +7040,14 @@ private:
     if (!Options.Sound && !hadLowBit && hasLowBit) {
       propagate = stored;
     }
-    const bool callInHard =
-        Options.Sound ||
-        (!closedReturnEntry &&
-         Abi.Inputs.count(unitNameForGlobal(global)) != 0);
+    // Hard 与 Soft 分开补传：先前以 Soft 进过 EntryDemanded 的位，后来
+    // 真正收到 Hard 观察时 delta 为 0 但 hardDelta 非 0，仍要沿 Hard
+    // 通道增量补发，不能因为 delta 为空而丢掉这次硬度提升。
+    propagate |= hardDelta;
+    llvm::APInt hardPropagate(width, 0);
+    if (allowHardCallIn && hardStoredPtr != nullptr) {
+      hardPropagate = *hardStoredPtr & propagate;
+    }
     auto callersIt = Callers.find(function);
     if (callersIt == Callers.end()) {
       return;
@@ -6708,10 +7066,20 @@ private:
           if (want.isZero()) {
             continue;
           }
-          enqueueWithHardness(
-              node->getArgOperand(2),
-              want.lshr(range.BitOffset).zextOrTrunc(range.BitWidth),
-              callInHard);
+          llvm::APInt wantHard = hardPropagate & nodeMask;
+          llvm::APInt wantSoft = want & ~wantHard;
+          if (!wantSoft.isZero()) {
+            enqueueWithHardness(
+                node->getArgOperand(2),
+                wantSoft.lshr(range.BitOffset).zextOrTrunc(range.BitWidth),
+                /*hard=*/false);
+          }
+          if (!wantHard.isZero()) {
+            enqueueWithHardness(
+                node->getArgOperand(2),
+                wantHard.lshr(range.BitOffset).zextOrTrunc(range.BitWidth),
+                /*hard=*/true);
+          }
           remaining &= ~nodeMask;
         }
       }
@@ -6921,7 +7289,8 @@ private:
         llvm::APInt::getLowBitsSet(regWidth, envelopeWidth);
     addEntryDemanded(function, source, envelope,
                      /*closedReturnEntry=*/false,
-                     /*explicitInterfaceUse=*/true);
+                     /*explicitInterfaceUse=*/true,
+                     /*incomingHard=*/false);
   }
 
   void processCallOut(llvm::CallInst *node,
@@ -6956,6 +7325,18 @@ private:
       llvm::APInt writeBits = wanted & defined;
       if (!writeBits.isZero()) {
         const std::string calleeUnitName = unitNameForGlobal(info.Global);
+        llvm::APInt hardWriteBits(width, 0);
+        auto hardIt = HardDemand.find(node);
+        if (hardIt != HardDemand.end()) {
+          llvm::APInt hardWanted =
+              hardIt->second.zextOrTrunc(width).shl(info.BitOffset) & nodeMask;
+          hardWriteBits = writeBits & hardWanted;
+        }
+        llvm::APInt softOnlyWriteBits = writeBits & ~hardWriteBits;
+        llvm::APInt mayEntry =
+            calleeFact != nullptr
+                ? normalize(calleeFact->MayBeEntryMask, width)
+                : llvm::APInt::getAllOnes(width);
         // 与 RegisterSignatureSlots.cpp shapeForInternalFunction 保持同一
         // 返回槽边界：External 约定函数只允许 ABI Outputs /
         // InternalReturnRegisters（含 Unaffected/ST0）作返回槽；非 ABI
@@ -6983,18 +7364,6 @@ private:
           // 对这些位是本地 Must-Def、且出口不是纯非 ABI clobber/入口来源时，
           // 才允许注入 callee LiveOut；其余位落 caller 边界读，绝不跨函数
           // 污染或沿 exit 链式传播。
-          llvm::APInt hardWriteBits(width, 0);
-          auto hardIt = HardDemand.find(node);
-          if (hardIt != HardDemand.end()) {
-            llvm::APInt hardWanted =
-                hardIt->second.zextOrTrunc(width).shl(info.BitOffset) &
-                nodeMask;
-            hardWriteBits = writeBits & hardWanted;
-          }
-          llvm::APInt mayEntry =
-              calleeFact != nullptr
-                  ? normalize(calleeFact->MayBeEntryMask, width)
-                  : llvm::APInt::getAllOnes(width);
           llvm::APInt allowedTier2 = hardWriteBits & ~mayEntry;
           if (!allowedTier2.isZero() &&
               exitRegisterHasOnlyNonAbiClobberOrEntrySources(*callee,
@@ -7002,7 +7371,8 @@ private:
             allowedTier2.clearAllBits();
           }
           if (!allowedTier2.isZero()) {
-            addLiveOut(callee, info.Global, allowedTier2);
+            addLiveOut(callee, info.Global, allowedTier2,
+                       /*incomingHard=*/false);
             auto boundaryIt = BoundaryRead.find(caller);
             if (boundaryIt != BoundaryRead.end()) {
               auto regIt = boundaryIt->second.find(info.Global);
@@ -7018,8 +7388,55 @@ private:
           }
         } else if (nonAbiExternalReturn) {
           BoundaryRead[caller][info.Global] |= writeBits;
+        } else if (!Options.Sound &&
+                   Options.PinnedSignatures.count(callee->getName().str()) ==
+                       0 &&
+                   isFloatAbiOutputUnit(Abi, calleeUnitName)) {
+          if (exitFloatRegisterHasOnlyNonFloatClobberOrEntrySources(
+                  *callee, info.Global)) {
+            // 浮点 ABI 输出槽护栏 A：callee 出口只来自入口/已知非浮点
+            // 外部 clobber，整段拦截为 caller 边界读，绝不为纯整数函数
+            // 伪造浮点返回槽（包括 caller 的 Hard 观察）。
+            BoundaryRead[caller][info.Global] |= writeBits;
+          } else {
+            llvm::APInt allowedSoftFloat =
+                softOnlyWriteBits & ~mayEntry;
+            llvm::APInt blockedSoftFloat =
+                softOnlyWriteBits & mayEntry;
+            if (!hardWriteBits.isZero()) {
+              addLiveOut(callee, info.Global, hardWriteBits,
+                         /*incomingHard=*/true);
+            }
+            if (!allowedSoftFloat.isZero()) {
+              addLiveOut(callee, info.Global, allowedSoftFloat,
+                         /*incomingHard=*/false);
+            }
+            if (!blockedSoftFloat.isZero()) {
+              BoundaryRead[caller][info.Global] |= blockedSoftFloat;
+            }
+            llvm::APInt accepted = hardWriteBits | allowedSoftFloat;
+            if (!accepted.isZero()) {
+              auto boundaryIt = BoundaryRead.find(caller);
+              if (boundaryIt != BoundaryRead.end()) {
+                auto regIt = boundaryIt->second.find(info.Global);
+                if (regIt != boundaryIt->second.end() &&
+                    regIt->second.getBitWidth() == width) {
+                  regIt->second &= ~accepted;
+                }
+              }
+            }
+          }
         } else {
-          addLiveOut(callee, info.Global, writeBits);
+          // 整数 ABI 输出 / Unaffected / Sound / Pinned：Hard 与 Soft 分开
+          // 传递，Soft 观察不会被洗白成 Hard 出口活跃性。
+          if (!hardWriteBits.isZero()) {
+            addLiveOut(callee, info.Global, hardWriteBits,
+                       /*incomingHard=*/true);
+          }
+          if (!softOnlyWriteBits.isZero()) {
+            addLiveOut(callee, info.Global, softOnlyWriteBits,
+                       /*incomingHard=*/false);
+          }
         }
       }
       llvm::APInt throughBits = wanted & ~defined;
@@ -7075,7 +7492,10 @@ private:
             unsigned regWidth = Widths.at(info->Global);
             addEntryDemanded(
                 function, info->Global,
-                bits.zextOrTrunc(regWidth).shl(info->BitOffset));
+                bits.zextOrTrunc(regWidth).shl(info->BitOffset),
+                /*closedReturnEntry=*/false,
+                /*explicitInterfaceUse=*/false,
+                /*incomingHard=*/CurrentPropagationHard);
           }
           return true;
         case NativeRegisterBoundaryKind::CallIn:
@@ -7540,7 +7960,11 @@ private:
   std::map<llvm::Function *, std::map<llvm::GlobalVariable *, llvm::APInt>>
       LiveOut;
   std::map<llvm::Function *, std::map<llvm::GlobalVariable *, llvm::APInt>>
+      HardLiveOut;
+  std::map<llvm::Function *, std::map<llvm::GlobalVariable *, llvm::APInt>>
       EntryDemanded;
+  std::map<llvm::Function *, std::map<llvm::GlobalVariable *, llvm::APInt>>
+      HardEntryDemanded;
   // addEntryDemanded 在 MayUseEntry 过滤之前请求过的位。
   std::map<llvm::Function *, std::map<llvm::GlobalVariable *, llvm::APInt>>
       EntryObserved;
@@ -7553,6 +7977,10 @@ private:
   std::map<std::pair<const llvm::Function *, const llvm::GlobalVariable *>,
            bool>
       NonAbiClobberExitCache;
+  // exitFloatRegisterHasOnlyNonFloatClobberOrEntrySources 的顶层结果缓存。
+  std::map<std::pair<const llvm::Function *, const llvm::GlobalVariable *>,
+           bool>
+      ExitFloatOnlyNonFloatClobberCache;
   std::map<llvm::Function *, std::map<llvm::GlobalVariable *, llvm::APInt>>
       BoundaryRead;
   std::map<llvm::Function *, std::map<llvm::GlobalVariable *, llvm::APInt>>

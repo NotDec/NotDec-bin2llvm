@@ -13816,6 +13816,178 @@ bool testTier2NonAbiPartialPathAndSoftIndirectDoNotWidenInternalReturnEndToEnd()
   return ok;
 }
 
+void attachZmm01FloatInterfaceTestAbi(llvm::Module &module) {
+  notdec::bin2llvm::NativeAbiSpec abi;
+  abi.PrototypeName = "__zmm01_float_interface_test";
+  abi.StackPointerRegister = "RSP";
+  abi.StackPointerSpace = "register";
+  auto addFloat = [&](const std::string &name, bool input, bool output) {
+    notdec::bin2llvm::NativeAbiParamEntry entry;
+    entry.MinSize = 4;
+    entry.MaxSize = 8;
+    entry.MetaType = "float";
+    entry.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+    entry.Storage.Name = name;
+    entry.Storage.Space = "register";
+    if (input) {
+      abi.Inputs.push_back(entry);
+    }
+    if (output) {
+      abi.Outputs.push_back(entry);
+    }
+  };
+  addFloat("XMM0_Qa", true, true);
+  addFloat("XMM1_Qa", true, true);
+  for (const char *name : {"XMM0", "XMM1"}) {
+    notdec::bin2llvm::NativeAbiEffect killed;
+    killed.Kind = notdec::bin2llvm::NativeAbiEffectKind::KilledByCall;
+    killed.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+    killed.Storage.Name = name;
+    killed.Storage.Space = "register";
+    abi.Effects.push_back(killed);
+  }
+  notdec::bin2llvm::attachNativeAbiMetadata(module, abi);
+}
+
+// 端到端复现 vim FUN_132cf0 -> FUN_16d8d0：外层先调纯整数 helper
+// （内调 free + 早退），再调含间接浮点猜测的 consumer。indirect call_in 的
+// Soft 观察不得洗白成 Hard，纯整数 helper 必须保持 void/i64，不能长出
+// double 返回字段或 @ZMM1 gap_read。
+bool testIndirectFloatArgGuessDoesNotPolluteIntegerHelperWithDoubleReturnEndToEnd() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-indirect-float-helper", context);
+  module.setDataLayout("e-p:64:64");
+  attachZmm01FloatInterfaceTestAbi(module);
+  auto *i1 = llvm::Type::getInt1Ty(context);
+  auto *i64 = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  auto *zmmType = llvm::IntegerType::get(context, 512);
+  llvm::GlobalVariable *zmm0 =
+      createRegisterGlobal(module, "ZMM0", zmmType, 0, 64);
+  llvm::GlobalVariable *zmm1 =
+      createRegisterGlobal(module, "ZMM1", zmmType, 0, 64);
+  (void)createRegisterGlobal(module, "RSP");
+  auto *condition = new llvm::GlobalVariable(
+      module, i1, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "indirect_float_condition");
+  auto *indirectFp = new llvm::GlobalVariable(
+      module, ptrType, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "indirect_float_fp");
+  llvm::FunctionCallee freeFn = module.getOrInsertFunction(
+      "free", llvm::FunctionType::get(llvm::Type::getVoidTy(context),
+                                      {ptrType}, false));
+
+  llvm::Function *helper = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "indirect_float_helper",
+      module);
+  {
+    llvm::BasicBlock *entry =
+        llvm::BasicBlock::Create(context, "entry", helper);
+    llvm::BasicBlock *callBlock =
+        llvm::BasicBlock::Create(context, "call", helper);
+    llvm::BasicBlock *early =
+        llvm::BasicBlock::Create(context, "early", helper);
+    llvm::BasicBlock *done =
+        llvm::BasicBlock::Create(context, "done", helper);
+    llvm::IRBuilder<> entryBuilder(entry);
+    llvm::Value *take = entryBuilder.CreateLoad(i1, condition, "take");
+    entryBuilder.CreateCondBr(take, callBlock, early);
+    llvm::IRBuilder<> callBuilder(callBlock);
+    callBuilder.CreateCall(freeFn, {llvm::ConstantPointerNull::get(ptrType)});
+    callBuilder.CreateBr(done);
+    llvm::IRBuilder<> earlyBuilder(early);
+    earlyBuilder.CreateBr(done);
+    llvm::IRBuilder<> doneBuilder(done);
+    doneBuilder.CreateRetVoid();
+  }
+
+  llvm::Function *consumer = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "indirect_float_consumer",
+      module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", consumer));
+    builder.CreateCall(llvm::FunctionType::get(voidType, {}, false),
+                       indirectFp, {});
+    builder.CreateRetVoid();
+  }
+
+  llvm::Function *outer = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "indirect_float_outer",
+      module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", outer));
+    builder.CreateCall(helper);
+    builder.CreateCall(consumer);
+    builder.CreateRetVoid();
+  }
+  (void)i64;
+  (void)zmm0;
+
+  notdec::bin2llvm::NativeCallsiteHint hint;
+  hint.Caller = "indirect_float_consumer";
+  hint.Block = "entry";
+  hint.Indirect = true;
+  hint.Occurrence = 0;
+  hint.Params = std::vector<notdec::bin2llvm::NativeRegisterSlotSpec>{
+      {"ZMM1", 64}};
+  hint.Returns = std::vector<notdec::bin2llvm::NativeRegisterSlotSpec>{};
+
+  notdec::bin2llvm::NativeLocalRegisterSSAOptions localOptions;
+  localOptions.CallsiteHints = {hint};
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module, localOptions);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+  notdec::bin2llvm::NativeRegisterDemandSummary demand =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteOptions rewriteOptions;
+  rewriteOptions.CallsiteHints = localOptions.CallsiteHints;
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module,
+                                                          rewriteOptions);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  bool ok = expect(demand.IrUnchanged,
+                   "indirect float helper demand analysis modified module");
+  ok &= expect(summary.RemainingBoundaryNodes == 0,
+               "indirect float helper rewrite left boundary nodes");
+  helper = module.getFunction("indirect_float_helper");
+  consumer = module.getFunction("indirect_float_consumer");
+  outer = module.getFunction("indirect_float_outer");
+  ok &= expect(helper != nullptr && consumer != nullptr && outer != nullptr,
+               "indirect float helper functions are missing");
+  if (!ok) {
+    return false;
+  }
+  llvm::Type *helperReturn = helper->getReturnType();
+  ok &= expect(helperReturn->isVoidTy() || helperReturn->isIntegerTy(64),
+               "integer helper grew a non-void/i64 return type");
+  ok &= expect(!helperReturn->isFloatingPointTy() &&
+                   !helperReturn->isStructTy(),
+               "integer helper grew a double/struct float return field");
+  ok &= expect(!functionHasRegisterRead(*helper, zmm1),
+               "integer helper kept an @ZMM1 register read/gap_read");
+  for (llvm::Function *function : {helper, consumer, outer}) {
+    for (llvm::Instruction &inst : llvm::instructions(*function)) {
+      ok &= expect(!(inst.getName().contains("ZMM1") &&
+                     inst.getName().contains("gap_read")),
+                   "module kept a named ZMM1 gap_read");
+    }
+  }
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after indirect float helper test");
+}
+
 } // namespace
 
 int main() {
@@ -13952,5 +14124,6 @@ int main() {
   ok &= testDeadInterfaceEliminationGuardsExternalRootAddrTakenPinnedAndSound();
   ok &= testDeadInterfaceEliminationGuardsEscapingStructReturnAndStoredParam();
   ok &= testTier2NonAbiPartialPathAndSoftIndirectDoNotWidenInternalReturnEndToEnd();
+  ok &= testIndirectFloatArgGuessDoesNotPolluteIntegerHelperWithDoubleReturnEndToEnd();
   return ok ? 0 : 1;
 }
