@@ -6,6 +6,7 @@
 
 #include "llvm/IR/InlineAsm.h"
 #include "llvm/Support/ModRef.h"
+#include "llvm/ADT/DenseSet.h"
 
 #include <map>
 #include <string>
@@ -92,6 +93,46 @@ void attachLocalSsaEffectSummaryMetadata(
     const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
     const AbiFacts &abi,
     const std::set<std::string> &ignoredRegisters);
+
+std::map<llvm::Function *, FunctionSummaryFacts>
+computeQuickRegisterPreScan(
+    llvm::Module &module,
+    const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
+    const AbiFacts &abi,
+    const std::set<std::string> &ignoredRegisters,
+    const NativeExternalCallShapeMap &externalShapes);
+
+struct LocalSsaCallsiteEvidenceOptions {
+  std::set<std::string> IgnoredRegisters;
+  const NativeExternalCallShapeMap *ExternalShapes = nullptr;
+  const std::vector<NativeRegisterCallInputSlot> *EvidenceSlots = nullptr;
+  const llvm::DenseSet<const llvm::Value *> *FloatWrittenValues = nullptr;
+};
+
+std::vector<NativeRegisterExternalCallsite>
+collectLocalSsaExternalCallsiteEvidence(
+    llvm::Module &module,
+    const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
+    const AbiFacts &abi,
+    const LocalSsaCallsiteEvidenceOptions &options);
+
+uint64_t pruneUnselectedLocalCallIns(
+    llvm::Module &module,
+    const std::map<const llvm::CallBase *,
+                   std::vector<NativeRegisterCallInputSlot>> &selectedSlots,
+    const std::map<llvm::GlobalVariable *, RegisterUnit> &units);
+
+NativeExternalCallsiteShapeMap inferExternalCallShapes(
+    NativeExternalPrototypeMap &prototypes,
+    const NativeRegisterSummary &baseSummary,
+    const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
+    std::vector<NativeRegisterEliminationWarning> &warnings,
+    bool annotateVarArgTailInputs = false);
+
+void inferIndirectCallInputs(
+    const NativeRegisterSummary &baseSummary,
+    std::map<const llvm::CallBase *,
+             std::vector<NativeRegisterCallInputSlot>> &out);
 } // namespace notdec::bin2llvm
 
 namespace {
@@ -6306,6 +6347,597 @@ bool testLocalSsaEffectSummaryExternalCallClobberAndNoReturn() {
                    "module failed verifier after external call/noreturn test");
 }
 
+notdec::bin2llvm::NativeRegisterCallInputSlot
+makeTestEvidenceRegSlot(const std::string &name, unsigned offsetBits = 0,
+                        unsigned sizeBits = 64, bool isFloat = false) {
+  notdec::bin2llvm::NativeRegisterCallInputSlot slot;
+  slot.Kind = notdec::bin2llvm::NativeRegisterCallInputSlotKind::Register;
+  slot.UnitName = name;
+  slot.OffsetBits = offsetBits;
+  slot.SizeBits = sizeBits;
+  slot.Float = isFloat;
+  return slot;
+}
+
+const notdec::bin2llvm::NativeRegisterExternalCallsite *
+findLocalSsaCallsiteEvidence(
+    const std::vector<notdec::bin2llvm::NativeRegisterExternalCallsite>
+        &callsites,
+    const llvm::CallBase *call) {
+  for (const auto &callsite : callsites) {
+    if (callsite.Call == call) {
+      return &callsite;
+    }
+  }
+  return nullptr;
+}
+
+const notdec::bin2llvm::NativeRegisterCallsiteSlotEvidence *
+findLocalSsaSlotEvidence(
+    const notdec::bin2llvm::NativeRegisterExternalCallsite &callsite,
+    llvm::StringRef unitName) {
+  for (const auto &slot : callsite.Slots) {
+    if (slot.UnitName == unitName) {
+      return &slot;
+    }
+  }
+  return nullptr;
+}
+
+bool testQuickRegisterPreScanModRefAndRecursiveScc() {
+  llvm::LLVMContext context;
+  llvm::Module module("quick-prescan-modref-scc", context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAbi(module);
+  llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::Type *i8Type = llvm::Type::getInt8Ty(context);
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rsi = createRegisterGlobal(module, "RSI");
+  (void)rsi;
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  llvm::GlobalVariable *rbx = createRegisterGlobal(module, "RBX");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "quick_prescan_sink");
+  auto *frameType = llvm::ArrayType::get(i8Type, 128);
+
+  llvm::Function *leaf = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "quick_prescan_leaf",
+      module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", leaf));
+    llvm::AllocaInst *frame = builder.CreateAlloca(
+        frameType, nullptr, "notdec_stack.native");
+    llvm::Value *slot = builder.CreateInBoundsGEP(
+        frameType, frame, {builder.getInt64(0), builder.getInt64(16)},
+        "frame.slot");
+    llvm::Value *rdiValue = loadRegister(builder, rdi, "RDI", "leaf.rdi");
+    llvm::Value *rbxValue = loadRegister(builder, rbx, "RBX", "leaf.rbx");
+    builder.CreateStore(rbxValue, slot);
+    storeRegister(builder, rax, rdiValue, "RAX");
+    builder.CreateRetVoid();
+  }
+
+  llvm::Function *unknownExternal = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "quick_unknown_ext",
+      module);
+  llvm::Function *knownExternal = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "quick_known_ext",
+      module);
+  llvm::Function *unknownCaller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "quick_unknown_caller",
+      module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", unknownCaller));
+    builder.CreateCall(unknownExternal);
+    builder.CreateRetVoid();
+  }
+  llvm::Function *knownCaller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "quick_known_caller",
+      module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", knownCaller));
+    builder.CreateCall(knownExternal);
+    builder.CreateRetVoid();
+  }
+
+  llvm::Function *sccA = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "quick_scc_a", module);
+  llvm::Function *sccB = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "quick_scc_b", module);
+  llvm::Function *sccC = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "quick_scc_c", module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", sccA));
+    builder.CreateCall(sccB);
+    builder.CreateRetVoid();
+  }
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", sccB));
+    storeRegister(builder, rax, llvm::ConstantInt::get(i64Type, 5), "RAX");
+    builder.CreateCall(sccC);
+    builder.CreateRetVoid();
+  }
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", sccC));
+    llvm::Value *rdiValue = loadRegister(builder, rdi, "RDI", "scc.rdi");
+    builder.CreateStore(rdiValue, sink);
+    builder.CreateCall(sccA);
+    builder.CreateRetVoid();
+  }
+  llvm::Function *sccCaller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "quick_scc_caller",
+      module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", sccCaller));
+    builder.CreateCall(sccA);
+    builder.CreateRetVoid();
+  }
+  llvm::Function *tailNoReturn = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "quick_tail_noreturn",
+      module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", tailNoReturn));
+    builder.CreateUnreachable();
+  }
+
+  notdec::bin2llvm::NativeExternalCallShapeMap externalShapes;
+  notdec::bin2llvm::NativeExternalCallShape knownShape;
+  knownShape.Inputs.push_back(makeTestEvidenceRegSlot("RSI"));
+  externalShapes.emplace("quick_known_ext", std::move(knownShape));
+
+  notdec::bin2llvm::RegisterUnitMap units =
+      notdec::bin2llvm::collectRegisterUnits(module);
+  notdec::bin2llvm::AbiFacts abi =
+      notdec::bin2llvm::collectAbiFacts(module, units);
+  std::map<llvm::Function *, notdec::bin2llvm::FunctionSummaryFacts> facts =
+      notdec::bin2llvm::computeQuickRegisterPreScan(
+          module, units, abi, {}, externalShapes);
+
+  bool ok = true;
+  ok &= expectLocalSsaRegister(facts, "quick_prescan_leaf", "RDI", 0, ~0ULL,
+                               ~0ULL, "quick leaf read");
+  ok &= expectLocalSsaRegister(facts, "quick_prescan_leaf", "RAX", ~0ULL, ~0ULL,
+                               0, "quick leaf write");
+  ok &= expectLocalSsaRegister(facts, "quick_prescan_leaf", "RBX", 0, ~0ULL,
+                               0, "quick leaf unaffected save");
+  ok &= expectLocalSsaRegister(facts, "quick_unknown_caller", "RDI", ~0ULL,
+                               ~0ULL, ~0ULL, "quick unknown external input");
+  ok &= expectLocalSsaRegister(facts, "quick_unknown_caller", "RAX", ~0ULL,
+                               ~0ULL, 0, "quick unknown external clobber");
+  ok &= expectLocalSsaRegister(facts, "quick_unknown_caller", "RBX", 0, ~0ULL,
+                               0, "quick unknown external unaffected");
+  ok &= expectLocalSsaRegister(facts, "quick_known_caller", "RSI", ~0ULL,
+                               ~0ULL, ~0ULL, "quick known external input");
+  ok &= expectLocalSsaRegister(facts, "quick_known_caller", "RDI", ~0ULL,
+                               ~0ULL, 0, "quick known external no RDI read");
+  for (llvm::StringRef name :
+       {"quick_scc_a", "quick_scc_b", "quick_scc_c", "quick_scc_caller"}) {
+    ok &= expectLocalSsaRegister(facts, name, "RDI", 0, ~0ULL, ~0ULL,
+                                 "quick scc ref");
+    ok &= expectLocalSsaRegister(facts, name, "RAX", ~0ULL, ~0ULL, 0,
+                                 "quick scc mod");
+  }
+  const notdec::bin2llvm::FunctionSummaryFacts *noReturnFacts =
+      localSsaFunctionFacts(facts, "quick_tail_noreturn");
+  const notdec::bin2llvm::FunctionSummaryFacts *leafFacts =
+      localSsaFunctionFacts(facts, "quick_prescan_leaf");
+  ok &= expect(noReturnFacts != nullptr && noReturnFacts->NoReturn,
+               "quick prescan missed NoReturn function");
+  ok &= expect(leafFacts != nullptr && !leafFacts->NoReturn,
+               "quick prescan marked returning function NoReturn");
+  return ok && verifyOk(module,
+                        "module failed verifier after quick prescan test");
+}
+
+bool testLocalSsaExternalCallsiteEvidenceOriginClassification() {
+  llvm::LLVMContext context;
+  llvm::Module module("local-ssa-evidence-origins", context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAbi(module);
+  llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::Type *doubleType = llvm::Type::getDoubleTy(context);
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rsi = createRegisterGlobal(module, "RSI");
+  llvm::GlobalVariable *rdx = createRegisterGlobal(module, "RDX");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  llvm::GlobalVariable *xmm0 = createRegisterGlobal(module, "XMM0");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "evidence_origin_sink");
+  auto *floatSource = new llvm::GlobalVariable(
+      module, doubleType, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "evidence_origin_float_source");
+  llvm::Function *extA = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "evidence_origin_ext_a",
+      module);
+  llvm::Function *extB = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "evidence_origin_ext_b",
+      module);
+
+  llvm::Function *originUser = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "evidence_origin_user",
+      module);
+  llvm::CallInst *call1 = nullptr;
+  llvm::CallInst *call2 = nullptr;
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", originUser));
+    llvm::Value *entryRdi = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, rdi,
+        i64Type, 64, 0, nullptr, "RDI.entry");
+    llvm::Value *entryRsi = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, rsi,
+        i64Type, 64, 0, nullptr, "RSI.entry");
+    llvm::Value *rdiUsed =
+        builder.CreateAdd(entryRdi, llvm::ConstantInt::get(i64Type, 1),
+                          "rdi.entry.use");
+    builder.CreateStore(rdiUsed, sink);
+
+    // Call 1: forwarded RDI, local RSI, explicit copy RDX, float XMM0.
+    llvm::Value *loadedFloat =
+        builder.CreateLoad(doubleType, floatSource, "float.load");
+    llvm::Value *floatValue =
+        builder.CreateFAdd(loadedFloat, llvm::ConstantFP::get(doubleType, 1.0),
+                           "float.arg");
+    llvm::Value *floatBits =
+        builder.CreateBitCast(floatValue, i64Type, "float.bits");
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn, rdi,
+        i64Type, 64, 0, entryRdi, "RDI.call_in", 1);
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn, rsi,
+        i64Type, 64, 0, llvm::ConstantInt::get(i64Type, 42), "RSI.call_in", 1);
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn, rdx,
+        i64Type, 64, 0, entryRsi, "RDX.call_in", 1);
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn, xmm0,
+        i64Type, 64, 0, floatBits, "XMM0.call_in", 1);
+    call1 = builder.CreateCall(voidType, extA);
+    notdec::bin2llvm::setNativeRegisterCallsiteId(*call1, 1);
+    llvm::Value *postRax = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallOut, rax,
+        i64Type, 64, 0, llvm::ConstantInt::get(i64Type, 0), "RAX.call_out", 1);
+
+    // Call 2: consumed local RDI, integer-packed XMM0, CallClobber RAX, missing
+    // RSI (forwarded entry without call_in).
+    llvm::Value *consumed = builder.CreateAdd(
+        entryRdi, llvm::ConstantInt::get(i64Type, 3), "consumed.local");
+    builder.CreateStore(consumed, sink);
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn, xmm0,
+        i64Type, 64, 0, llvm::ConstantInt::get(i64Type, 7), "XMM0.call_in", 2);
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn, rax,
+        i64Type, 64, 0, postRax, "RAX.call_in", 2);
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn, rdi,
+        i64Type, 64, 0, consumed, "RDI.call_in", 2);
+    call2 = builder.CreateCall(voidType, extB);
+    notdec::bin2llvm::setNativeRegisterCallsiteId(*call2, 2);
+    builder.CreateRetVoid();
+  }
+
+  llvm::Function *untouchedUser = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "evidence_untouched_user",
+      module);
+  llvm::CallInst *untouchedCall = nullptr;
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", untouchedUser));
+    untouchedCall = builder.CreateCall(voidType, extA);
+    builder.CreateRetVoid();
+  }
+
+  std::vector<notdec::bin2llvm::NativeRegisterCallInputSlot> slots;
+  slots.push_back(makeTestEvidenceRegSlot("RDI"));
+  slots.push_back(makeTestEvidenceRegSlot("RSI"));
+  slots.push_back(makeTestEvidenceRegSlot("RDX"));
+  slots.push_back(makeTestEvidenceRegSlot("RAX"));
+  slots.push_back(makeTestEvidenceRegSlot("XMM0", 0, 64, true));
+  notdec::bin2llvm::LocalSsaCallsiteEvidenceOptions options;
+  options.EvidenceSlots = &slots;
+  notdec::bin2llvm::RegisterUnitMap units =
+      notdec::bin2llvm::collectRegisterUnits(module);
+  notdec::bin2llvm::AbiFacts abi =
+      notdec::bin2llvm::collectAbiFacts(module, units);
+  std::vector<notdec::bin2llvm::NativeRegisterExternalCallsite> callsites =
+      notdec::bin2llvm::collectLocalSsaExternalCallsiteEvidence(module, units,
+                                                                abi, options);
+
+  bool ok = true;
+  using Origin = notdec::bin2llvm::NativeRegisterCallsiteValueOrigin;
+  const auto *first = findLocalSsaCallsiteEvidence(callsites, call1);
+  const auto *second = findLocalSsaCallsiteEvidence(callsites, call2);
+  const auto *untouched =
+      findLocalSsaCallsiteEvidence(callsites, untouchedCall);
+  ok &= expect(first != nullptr && second != nullptr && untouched != nullptr,
+               "local SSA evidence callsites missing");
+  if (first != nullptr) {
+    const auto *rdiSlot = findLocalSsaSlotEvidence(*first, "RDI");
+    const auto *rsiSlot = findLocalSsaSlotEvidence(*first, "RSI");
+    const auto *rdxSlot = findLocalSsaSlotEvidence(*first, "RDX");
+    const auto *xmmSlot = findLocalSsaSlotEvidence(*first, "XMM0");
+    ok &= expect(rdiSlot != nullptr && rdiSlot->Origin == Origin::ForwardedEntry &&
+                     rdiSlot->ForwardedEntryLike && rdiSlot->CallerInput,
+                 "forwarded caller entry slot misclassified");
+    ok &= expect(rsiSlot != nullptr &&
+                     rsiSlot->Origin == Origin::LocalDefinition &&
+                     !rsiSlot->ExplicitCopy && !rsiSlot->ConsumedLocal,
+                 "local constant slot misclassified");
+    ok &= expect(rdxSlot != nullptr &&
+                     rdxSlot->Origin == Origin::LocalDefinition &&
+                     rdxSlot->ExplicitCopy && rdxSlot->ForwardedEntryLike,
+                 "explicit copy slot misclassified");
+    ok &= expect(xmmSlot != nullptr &&
+                     xmmSlot->Origin == Origin::LocalDefinition,
+                 "float local slot was not LocalDefinition");
+  }
+  if (second != nullptr) {
+    const auto *rdiSlot = findLocalSsaSlotEvidence(*second, "RDI");
+    const auto *rsiSlot = findLocalSsaSlotEvidence(*second, "RSI");
+    const auto *raxSlot = findLocalSsaSlotEvidence(*second, "RAX");
+    const auto *xmmSlot = findLocalSsaSlotEvidence(*second, "XMM0");
+    ok &= expect(rdiSlot != nullptr &&
+                     rdiSlot->Origin == Origin::LocalDefinition &&
+                     !rdiSlot->ExplicitCopy && rdiSlot->ConsumedLocal,
+                 "consumed local slot misclassified");
+    ok &= expect(rsiSlot != nullptr &&
+                     rsiSlot->Origin == Origin::ForwardedEntry &&
+                     rsiSlot->ForwardedEntryLike,
+                 "missing call_in slot was not ForwardedEntry");
+    ok &= expect(raxSlot != nullptr && raxSlot->Origin == Origin::CallClobber,
+                 "call_out slot was not CallClobber");
+    ok &= expect(xmmSlot != nullptr && xmmSlot->Origin == Origin::Mixed,
+                 "integer packed XMM slot was not Mixed");
+  }
+  if (untouched != nullptr) {
+    const auto *rsiSlot = findLocalSsaSlotEvidence(*untouched, "RSI");
+    ok &= expect(rsiSlot != nullptr &&
+                     rsiSlot->Origin == Origin::ForwardedEntry &&
+                     rsiSlot->ForwardedEntryLike && !rsiSlot->CallerInput,
+                 "untouched entry slot was not ForwardedEntry/!CallerInput");
+  }
+  return ok &&
+         verifyOk(module, "module failed verifier after evidence origin test");
+}
+
+bool testLocalSsaExternalCallsiteEvidenceDrivesInferExternalAndIndirect() {
+  llvm::LLVMContext context;
+  llvm::Module module("local-ssa-evidence-infer", context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAbiWithInputs(module, {"RDI", "RSI", "RDX"});
+  llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rsi = createRegisterGlobal(module, "RSI");
+  createRegisterGlobal(module, "RDX");
+  auto *targetSlot = new llvm::GlobalVariable(
+      module, ptrType, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "local_ssa_indirect_target");
+  llvm::Function *directExt = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "local_ssa_direct_ext",
+      module);
+
+  llvm::Function *directCaller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "local_ssa_direct_caller",
+      module);
+  llvm::CallInst *directCall = nullptr;
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", directCaller));
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn, rdi,
+        i64Type, 64, 0, llvm::ConstantInt::get(i64Type, 7), "RDI.call_in", 1);
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn, rsi,
+        i64Type, 64, 0, llvm::ConstantInt::get(i64Type, 9), "RSI.call_in", 1);
+    directCall = builder.CreateCall(voidType, directExt);
+    notdec::bin2llvm::setNativeRegisterCallsiteId(*directCall, 1);
+    builder.CreateRetVoid();
+  }
+
+  llvm::Function *indirectCaller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "local_ssa_indirect_caller",
+      module);
+  llvm::CallInst *indirectCall = nullptr;
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", indirectCaller));
+    llvm::Value *target =
+        builder.CreateLoad(ptrType, targetSlot, "indirect.target");
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn, rdi,
+        i64Type, 64, 0, llvm::ConstantInt::get(i64Type, 5), "RDI.call_in", 1);
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn, rsi,
+        i64Type, 64, 0, llvm::ConstantInt::get(i64Type, 6), "RSI.call_in", 1);
+    indirectCall = builder.CreateCall(voidType, target);
+    notdec::bin2llvm::setNativeRegisterCallsiteId(*indirectCall, 1);
+    builder.CreateRetVoid();
+  }
+
+  std::vector<notdec::bin2llvm::NativeRegisterCallInputSlot> slots;
+  slots.push_back(makeTestEvidenceRegSlot("RDI"));
+  slots.push_back(makeTestEvidenceRegSlot("RSI"));
+  slots.push_back(makeTestEvidenceRegSlot("RDX"));
+  notdec::bin2llvm::LocalSsaCallsiteEvidenceOptions options;
+  options.EvidenceSlots = &slots;
+  notdec::bin2llvm::RegisterUnitMap units =
+      notdec::bin2llvm::collectRegisterUnits(module);
+  notdec::bin2llvm::AbiFacts abi =
+      notdec::bin2llvm::collectAbiFacts(module, units);
+  std::vector<notdec::bin2llvm::NativeRegisterExternalCallsite> callsites =
+      notdec::bin2llvm::collectLocalSsaExternalCallsiteEvidence(module, units,
+                                                                abi, options);
+
+  bool ok = expect(callsites.size() == 2,
+                   "local SSA evidence did not collect both callsites");
+  const auto *directEvidence =
+      findLocalSsaCallsiteEvidence(callsites, directCall);
+  const auto *indirectEvidence =
+      findLocalSsaCallsiteEvidence(callsites, indirectCall);
+  ok &= expect(directEvidence != nullptr &&
+                   directEvidence->Kind ==
+                       notdec::bin2llvm::NativeRegisterExternalCallsiteKind::
+                           UnknownExternal &&
+                   !directEvidence->Indirect,
+               "direct external evidence misclassified");
+  ok &= expect(indirectEvidence != nullptr && indirectEvidence->Indirect &&
+                   indirectEvidence->Kind ==
+                       notdec::bin2llvm::NativeRegisterExternalCallsiteKind::
+                           UnknownExternal &&
+                   indirectEvidence->CalleeName == "<indirect>",
+               "indirect evidence misclassified");
+
+  notdec::bin2llvm::NativeRegisterSummary baseSummary;
+  baseSummary.ExternalCallsites = callsites;
+  notdec::bin2llvm::NativeExternalPrototypeMap prototypes;
+  std::vector<notdec::bin2llvm::NativeRegisterEliminationWarning> warnings;
+  (void)notdec::bin2llvm::inferExternalCallShapes(prototypes, baseSummary,
+                                                  units, warnings, false);
+  auto prototypeIt = prototypes.find("local_ssa_direct_ext");
+  ok &= expect(prototypeIt != prototypes.end() &&
+                   prototypeIt->second.FixedArgs == 2 &&
+                   !prototypeIt->second.VarArg,
+               "inferExternalCallShapes did not infer fixed arity 2");
+  std::map<const llvm::CallBase *,
+           std::vector<notdec::bin2llvm::NativeRegisterCallInputSlot>>
+      indirectInputs;
+  notdec::bin2llvm::inferIndirectCallInputs(baseSummary, indirectInputs);
+  auto indirectIt = indirectInputs.find(indirectCall);
+  ok &= expect(indirectIt != indirectInputs.end() &&
+                   indirectIt->second.size() == 2 &&
+                   indirectIt->second[0].UnitName == "RDI" &&
+                   indirectIt->second[1].UnitName == "RSI",
+               "inferIndirectCallInputs did not infer RDI,RSI");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after evidence inference test");
+}
+
+bool testPruneUnselectedLocalCallInsRemovesOnlyExtraSlots() {
+  llvm::LLVMContext context;
+  llvm::Module module("local-ssa-prune-call-ins", context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAbi(module);
+  llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::Type *i32Type = llvm::Type::getInt32Ty(context);
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rsi = createRegisterGlobal(module, "RSI");
+  llvm::GlobalVariable *rdx = createRegisterGlobal(module, "RDX");
+  llvm::Function *ext1 = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "prune_ext1", module);
+  llvm::Function *ext2 = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "prune_ext2", module);
+  llvm::Function *ext3 = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "prune_ext3", module);
+  llvm::Function *user = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "prune_user", module);
+  llvm::CallInst *call1 = nullptr;
+  llvm::CallInst *call2 = nullptr;
+  llvm::CallInst *call3 = nullptr;
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", user));
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn, rdi,
+        i64Type, 64, 0, llvm::ConstantInt::get(i64Type, 1), "RDI.call_in", 1);
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn, rdi,
+        i32Type, 32, 0, llvm::ConstantInt::get(i32Type, 1),
+        "RDI.low.call_in", 1);
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn, rsi,
+        i64Type, 64, 0, llvm::ConstantInt::get(i64Type, 2), "RSI.call_in", 1);
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn, rdx,
+        i64Type, 64, 0, llvm::ConstantInt::get(i64Type, 3), "RDX.call_in", 1);
+    call1 = builder.CreateCall(voidType, ext1);
+    notdec::bin2llvm::setNativeRegisterCallsiteId(*call1, 1);
+
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn, rdi,
+        i64Type, 64, 0, llvm::ConstantInt::get(i64Type, 4), "RDI.call_in", 2);
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn, rsi,
+        i64Type, 64, 0, llvm::ConstantInt::get(i64Type, 5), "RSI.call_in", 2);
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn, rdx,
+        i64Type, 64, 0, llvm::ConstantInt::get(i64Type, 6), "RDX.call_in", 2);
+    call2 = builder.CreateCall(voidType, ext2);
+    notdec::bin2llvm::setNativeRegisterCallsiteId(*call2, 2);
+
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn, rdi,
+        i64Type, 64, 0, llvm::ConstantInt::get(i64Type, 7), "RDI.call_in", 3);
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn, rsi,
+        i64Type, 64, 0, llvm::ConstantInt::get(i64Type, 8), "RSI.call_in", 3);
+    call3 = builder.CreateCall(voidType, ext3);
+    notdec::bin2llvm::setNativeRegisterCallsiteId(*call3, 3);
+    builder.CreateRetVoid();
+  }
+
+  std::map<const llvm::CallBase *,
+           std::vector<notdec::bin2llvm::NativeRegisterCallInputSlot>>
+      selectedSlots;
+  selectedSlots[call1] = {makeTestEvidenceRegSlot("RDI"),
+                          makeTestEvidenceRegSlot("RSI")};
+  selectedSlots[call2] = {makeTestEvidenceRegSlot("RDI")};
+  notdec::bin2llvm::RegisterUnitMap units =
+      notdec::bin2llvm::collectRegisterUnits(module);
+  uint64_t removed =
+      notdec::bin2llvm::pruneUnselectedLocalCallIns(module, selectedSlots,
+                                                    units);
+  bool ok = expect(removed == 3,
+                   "pruneUnselectedLocalCallIns removed wrong node count");
+  std::map<std::pair<uint64_t, std::string>, unsigned> remaining;
+  for (llvm::Instruction &inst : llvm::instructions(*user)) {
+    auto *call = llvm::dyn_cast<llvm::CallInst>(&inst);
+    if (call == nullptr) {
+      continue;
+    }
+    auto info = notdec::bin2llvm::parseNativeRegisterBoundary(*call);
+    if (!info ||
+        info->Kind != notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn) {
+      continue;
+    }
+    uint64_t id = notdec::bin2llvm::getNativeRegisterCallsiteId(*call);
+    remaining[{id, info->Global->getName().str()}]++;
+  }
+  ok &= expect(remaining[{1, "RDI"}] == 2 &&
+                   remaining[{1, "RSI"}] == 1 &&
+                   remaining[{1, "RDX"}] == 0,
+               "call1 selected call_in slots were not preserved correctly");
+  ok &= expect(remaining[{2, "RDI"}] == 1 &&
+                   remaining[{2, "RSI"}] == 0 &&
+                   remaining[{2, "RDX"}] == 0,
+               "call2 selected call_in slots were not preserved correctly");
+  ok &= expect(remaining[{3, "RDI"}] == 1 &&
+                   remaining[{3, "RSI"}] == 1,
+               "unselected callsite call_in nodes were modified");
+  return ok &&
+         verifyOk(module, "module failed verifier after prune call_in test");
+}
+
 } // namespace
 
 int main() {
@@ -6376,5 +7008,9 @@ int main() {
   ok &= testLocalSsaEffectSummaryCalleeSavedFrameSaveRestoreNotEntryUse();
   ok &= testLocalSsaEffectSummaryRecursiveSccAndTransitiveMayUseEntry();
   ok &= testLocalSsaEffectSummaryExternalCallClobberAndNoReturn();
+  ok &= testQuickRegisterPreScanModRefAndRecursiveScc();
+  ok &= testLocalSsaExternalCallsiteEvidenceOriginClassification();
+  ok &= testLocalSsaExternalCallsiteEvidenceDrivesInferExternalAndIndirect();
+  ok &= testPruneUnselectedLocalCallInsRemovesOnlyExtraSlots();
   return ok ? 0 : 1;
 }

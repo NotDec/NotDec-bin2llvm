@@ -76,5 +76,12 @@
   - `gcc13-aarch64` `O1` 106 full clean：`106/106` verify OK、`unknown=0`、`reads=27`（28s）。
   - `clang22` smoke-14 `sem-equiv`：56/56 `verify_ok=56`、`unknown=0`、`reads=86`；修补 `34020eb` 后 `Os/expr:c_strcasecmp` 恢复 `EQ`，**0 新增语义回归**。
 
-### Step 2-A：局部 SSA 值图上的零-State SCC 结构效应求解器（进行中）
-- 新增 `lib/passes/register/NativeLocalSsaEffectSummary.cpp`，直接在已化简的局部 range SSA 边界 IR（`entry`/`call_in`/`call_out`/`exit`）上按 CallGraph SCC 自底向上计算每函数×寄存器的 `(MayBeDefinedMask, MayBeEntryMask, MayUseEntryMask, NoReturn)`，完全零 per-block `State` 拷贝，并提供与旧 `!notdec.register.summary` 对拍校验能力与完备单测。
+### Step 2-A：局部 SSA 值图上的零-State SCC 结构效应求解器（✅ 已提交于 `refactor-reg-analysis-v7` `f4f2886`）
+- 新增 `lib/passes/register/NativeLocalSsaEffectSummary.cpp`（1,954 行），在已化简局部 SSA 边界 IR 上以零 per-block `State` 拷贝、单调 OR 格 worklist + SCC 增量 worklist 稀疏求解 `(MayBeDefinedMask, MayBeEntryMask, MayUseEntryMask, NoReturn)`，并补充 5 条单测全 PASS。
+- 实测对比（`001-stack-frame-rewrite-after.bc` 起跑，LLVM 22 verify 全 OK）：
+  - `fortune`：`4.5 ms`（旧 `30 ms`，**6.6×**），458/468（97.9%）精确一致，`MayBeDefined` 0 差异，`reads=0`；
+  - `python`：`7.95 s`（旧 `31.61 s`，**4.0×**，相对 `fa11fa5` 278.7s **35×**），`NoReturn` 0 差异，`reads=934`；
+  - `vim`：`11.26 s`（旧 `106.35 s`，**9.4×**，相对 `fa11fa5` 490.9s **43.6×**），`NoReturn` 0 差异，`reads=594`。
+
+### Step 2-B1：毫秒级粗粒度 Mod/Ref 预扫 + 局部 SSA 调用点证据提取模块（进行中）
+- 新增 `lib/passes/register/NativeQuickPreScanAndEvidence.cpp`，为彻底拔除 Phase 1 重型 `NativeRegisterSummary` 提供两个无 `StableFlows` 的基础组件与单测验证。

@@ -2115,4 +2115,35 @@ void attachLocalSsaEffectSummaryMetadata(
     const AbiFacts &abi,
     const std::set<std::string> &ignoredRegisters);
 
+std::map<llvm::Function *, FunctionSummaryFacts>
+computeQuickRegisterPreScan(
+    llvm::Module &module,
+    const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
+    const AbiFacts &abi,
+    const std::set<std::string> &ignoredRegisters,
+    const NativeExternalCallShapeMap &externalShapes);
+
+struct LocalSsaCallsiteEvidenceOptions {
+  std::set<std::string> IgnoredRegisters;
+  const NativeExternalCallShapeMap *ExternalShapes = nullptr;
+  const std::vector<NativeRegisterCallInputSlot> *EvidenceSlots = nullptr;
+  // 可选：记录局部 SSA 构建前由 !notdec.register.float_write 写出的值集合（或 call_in 上的 metadata）
+  const llvm::DenseSet<const llvm::Value *> *FloatWrittenValues = nullptr;
+};
+
+std::vector<NativeRegisterExternalCallsite>
+collectLocalSsaExternalCallsiteEvidence(
+    llvm::Module &module,
+    const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
+    const AbiFacts &abi,
+    const LocalSsaCallsiteEvidenceOptions &options);
+
+// 删除某个特殊调用点（未知外部 / 已知 vararg / 间接调用 / 内部 vararg）上
+// 未被最终选中输入槽集合保留的多余候选 call_in 节点。
+uint64_t pruneUnselectedLocalCallIns(
+    llvm::Module &module,
+    const std::map<const llvm::CallBase *,
+                   std::vector<NativeRegisterCallInputSlot>> &selectedSlots,
+    const std::map<llvm::GlobalVariable *, RegisterUnit> &units);
+
 } // namespace notdec::bin2llvm
