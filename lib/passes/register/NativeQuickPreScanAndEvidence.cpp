@@ -274,6 +274,69 @@ bool isPenetratedBinaryOpcode(unsigned opcode) {
   }
 }
 
+bool isByteAlignedContiguousMask(const llvm::APInt &mask) {
+  if (mask.isZero()) {
+    return false;
+  }
+  unsigned first = mask.countTrailingZeros();
+  unsigned active = mask.getActiveBits();
+  if (first % 8 != 0 || active % 8 != 0) {
+    return false;
+  }
+  llvm::APInt expected =
+      llvm::APInt::getBitsSet(mask.getBitWidth(), first, active);
+  return mask == expected;
+}
+
+bool isReassemblyBinaryOperator(const llvm::BinaryOperator *binary) {
+  if (binary == nullptr) {
+    return false;
+  }
+  switch (binary->getOpcode()) {
+  case llvm::Instruction::Or: {
+    if (binary->getNumOperands() != 2) {
+      return false;
+    }
+    for (llvm::Value *operand : binary->operands()) {
+      if (auto *constant = llvm::dyn_cast<llvm::ConstantInt>(operand)) {
+        if (!constant->isZero()) {
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+  case llvm::Instruction::And: {
+    if (binary->getNumOperands() != 2) {
+      return false;
+    }
+    for (llvm::Value *operand : binary->operands()) {
+      if (auto *constant = llvm::dyn_cast<llvm::ConstantInt>(operand)) {
+        if (isByteAlignedContiguousMask(constant->getValue())) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+  case llvm::Instruction::Shl:
+  case llvm::Instruction::LShr: {
+    if (binary->getNumOperands() != 2) {
+      return false;
+    }
+    auto *constant =
+        llvm::dyn_cast<llvm::ConstantInt>(binary->getOperand(1));
+    if (constant == nullptr) {
+      return false;
+    }
+    uint64_t shift = constant->getValue().getLimitedValue();
+    return shift % 8 == 0;
+  }
+  default:
+    return false;
+  }
+}
+
 bool isBareOrCastOtherEntry(llvm::Value *value,
                             llvm::GlobalVariable *slotGlobal) {
   llvm::SmallPtrSet<const llvm::Value *, 16> seen;
@@ -506,7 +569,7 @@ struct EvidenceClassifier {
       return;
     }
     if (auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(inst)) {
-      if (isPenetratedBinaryOpcode(binary->getOpcode())) {
+      if (isReassemblyBinaryOperator(binary)) {
         bool visitedDynamic = false;
         for (llvm::Value *operand : binary->operands()) {
           if (llvm::isa<llvm::Constant>(operand)) {
@@ -626,7 +689,6 @@ struct EvidenceClassifier {
     }
     llvm::SmallPtrSet<const llvm::Value *, 32> visited;
     llvm::SmallVector<llvm::Value *, 32> worklist{value};
-    const bool multiUse = !value->hasOneUse();
     auto happensBeforeCall = [&](llvm::Instruction &inst) {
       if (inst.getParent() == call.getParent()) {
         return inst.comesBefore(&call);
@@ -639,16 +701,6 @@ struct EvidenceClassifier {
         continue;
       }
       for (llvm::User *user : current->users()) {
-        if (auto *store = llvm::dyn_cast<llvm::StoreInst>(user)) {
-          if (store->getParent() == call.getParent() &&
-              store->comesBefore(&call)) {
-            return true;
-          }
-          if (multiUse && domTree.dominates(store, &call)) {
-            return true;
-          }
-          continue;
-        }
         if (auto *compare = llvm::dyn_cast<llvm::ICmpInst>(user)) {
           bool addressCompare = false;
           for (unsigned index = 0; index < 2; ++index) {
@@ -693,6 +745,7 @@ struct LocalStackSlotHelper {
   llvm::GlobalVariable *StackPointer = nullptr;
   std::map<llvm::Function *, std::unique_ptr<NativeStackAddressAnalysis>>
       Analyses;
+  std::map<llvm::Function *, std::unique_ptr<llvm::DominatorTree>> DomTrees;
 
   LocalStackSlotHelper(
       const AbiFacts &abi, llvm::Module &module,
@@ -711,6 +764,14 @@ struct LocalStackSlotHelper {
     if (!slot) {
       slot = std::make_unique<NativeStackAddressAnalysis>(
           function, StackPointer, Abi.StackPointer);
+    }
+    return *slot;
+  }
+
+  llvm::DominatorTree &domTreeFor(llvm::Function &function) {
+    auto &slot = DomTrees[&function];
+    if (!slot) {
+      slot = std::make_unique<llvm::DominatorTree>(function);
     }
     return *slot;
   }
@@ -745,6 +806,28 @@ struct LocalStackSlotHelper {
       return keyFor(NativeStackAddress{
           NativeStackAddressKind::EntryStackPointer, nullptr, stackOffset});
     }
+    llvm::MDNode *spNode = call.getMetadata("notdec.callsite_sp_offset");
+    if (spNode != nullptr && spNode->getNumOperands() == 1) {
+      auto *constant = llvm::dyn_cast_or_null<llvm::ConstantAsMetadata>(
+          spNode->getOperand(0).get());
+      auto *frameOffset =
+          constant == nullptr
+              ? nullptr
+              : llvm::dyn_cast_or_null<llvm::ConstantInt>(
+                    constant->getValue());
+      if (frameOffset != nullptr) {
+        std::optional<std::pair<llvm::AllocaInst *, int64_t>> frame =
+            nativeFrameOrigin(*function);
+        if (frame && frame->first != nullptr) {
+          int64_t stackShift = static_cast<int64_t>(Abi.StackShift);
+          int64_t delta = stackOffset >= stackShift
+                              ? stackOffset - stackShift
+                              : -(stackShift - stackOffset);
+          return StackSlotKey{frame->first,
+                              frameOffset->getSExtValue() + delta};
+        }
+      }
+    }
     NativeStackAddressAnalysis &analysis = analysisFor(*function);
     std::optional<NativeStackAddress> current =
         analysis.stackPointerBefore(call);
@@ -777,30 +860,11 @@ struct LocalStackSlotHelper {
     std::optional<StackSlotKey> expectedFrame =
         entrySlotToNativeFrameKey(*function, *expected);
     NativeStackAddressAnalysis &analysis = analysisFor(*function);
-    for (llvm::Instruction *cursor = call.getPrevNode(); cursor != nullptr;
-         cursor = cursor->getPrevNode()) {
-      if (auto *other = llvm::dyn_cast<llvm::CallBase>(cursor)) {
-        if (isAnalyzableCall(*other)) {
-          break;
-        }
-      }
-      auto *store = llvm::dyn_cast<llvm::StoreInst>(cursor);
-      if (store == nullptr) {
-        continue;
-      }
-      std::optional<NativeStackAddress> address =
-          analysis.addressForPointer(store->getPointerOperand());
-      if (!address) {
-        continue;
-      }
-      std::optional<StackSlotKey> storeKey = keyFor(*address);
-      if (!storeKey) {
-        continue;
-      }
-      if (!(*storeKey == *expected) &&
-          !(expectedFrame && *storeKey == *expectedFrame)) {
-        continue;
-      }
+    auto matchesExpected = [&](const StackSlotKey &storeKey) {
+      return storeKey == *expected ||
+             (expectedFrame && storeKey == *expectedFrame);
+    };
+    auto fillFromStore = [&](llvm::StoreInst *store) {
       evidence.Origin = NativeRegisterCallsiteValueOrigin::LocalDefinition;
       llvm::Type *valueType = store->getValueOperand()->getType();
       if (valueType != nullptr && valueType->isSized() &&
@@ -809,7 +873,73 @@ struct LocalStackSlotHelper {
             static_cast<uint32_t>(valueType->getScalarSizeInBits() / 8);
         evidence.StoreIsFloat = valueType->isFloatingPointTy();
       }
+    };
+    auto scanBlock = [&](llvm::BasicBlock &scanBlock,
+                         llvm::Instruction *start,
+                         bool &crossedAnalyzableCall) -> bool {
+      for (llvm::Instruction *cursor = start; cursor != nullptr;
+           cursor = cursor->getPrevNode()) {
+        if (auto *other = llvm::dyn_cast<llvm::CallBase>(cursor)) {
+          if (isAnalyzableCall(*other)) {
+            crossedAnalyzableCall = true;
+            return false;
+          }
+        }
+        auto *store = llvm::dyn_cast<llvm::StoreInst>(cursor);
+        if (store == nullptr) {
+          continue;
+        }
+        std::optional<NativeStackAddress> address =
+            analysis.addressForPointer(store->getPointerOperand());
+        if (!address) {
+          continue;
+        }
+        std::optional<StackSlotKey> storeKey = keyFor(*address);
+        if (!storeKey || !matchesExpected(*storeKey)) {
+          continue;
+        }
+        fillFromStore(store);
+        return true;
+      }
+      return false;
+    };
+    bool crossedCall = false;
+    if (scanBlock(*block, call.getPrevNode(), crossedCall)) {
       return;
+    }
+    if (crossedCall) {
+      return;
+    }
+    // 调用点 store 不在同一块时，沿支配前驱/单前驱链向上找（最多 4 块），
+    // 碰到任何可分析调用就停止，绝不跨越调用。
+    llvm::DominatorTree &domTree = domTreeFor(*function);
+    llvm::SmallPtrSet<llvm::BasicBlock *, 16> visited;
+    visited.insert(block);
+    llvm::BasicBlock *current = block;
+    for (unsigned depth = 0; depth < 4; ++depth) {
+      llvm::SmallVector<llvm::BasicBlock *, 4> candidates;
+      const unsigned predCount = llvm::pred_size(current);
+      for (llvm::BasicBlock *pred : llvm::predecessors(current)) {
+        if (visited.count(pred) != 0) {
+          continue;
+        }
+        if (predCount == 1 || domTree.dominates(pred, current)) {
+          candidates.push_back(pred);
+        }
+      }
+      if (candidates.empty()) {
+        break;
+      }
+      llvm::BasicBlock *pred = candidates.front();
+      visited.insert(pred);
+      bool predCrossedCall = false;
+      if (scanBlock(*pred, pred->getTerminator(), predCrossedCall)) {
+        return;
+      }
+      if (predCrossedCall) {
+        return;
+      }
+      current = pred;
     }
   }
 };

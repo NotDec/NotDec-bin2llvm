@@ -24,6 +24,7 @@ void FunctionBuilder::run() {
       UseStandardBitOps = true;
       collectAccesses();
       planRegisterRanges();
+      computeFloatWrittenBlockEntries();
       rewritePartialReads();
       foldDuplicatePartialReadXors();
       rewriteLoads();

@@ -1465,6 +1465,12 @@ private:
   llvm::DenseSet<BlockRangeKey, BlockRangeKeyDenseMapInfo> ResolvingRangeEntry;
   BlockRangeMap<RangedSSAValue> CurrentDef;
   BlockRangeSetMap UnknownCurrentDef;
+  // 局部 SSA：每条 planned range 当前定义是否来自 float write。块入口状态
+  // 在 builder 改写前按前驱出口交集（must）预算好，块内随 transfer 更新，
+  // 用于给 call_in 直接挂 !notdec.register.float_write，避免模块级值集合
+  // 把常量（例如 i64 0）泄漏到别的函数。
+  BlockRangeSetMap FloatWrittenBlockEntry;
+  BlockRangeSetMap FloatWrittenRanges;
   llvm::DenseMap<BlockRangeKey, RangeLossCause, BlockRangeKeyDenseMapInfo>
       RangeLossCauses;
   llvm::DenseMap<llvm::BasicBlock *, llvm::Instruction *> CurrentDefPosition;
@@ -1831,6 +1837,14 @@ private:
 
   void clearAllBlockRangeDefs(llvm::BasicBlock &block);
 
+  void computeFloatWrittenBlockEntries();
+  void resetFloatWrittenBlock(llvm::BasicBlock &block);
+  void updateFloatWrittenRange(llvm::Instruction &writeInst,
+                               llvm::GlobalVariable *global, uint64_t offset,
+                               uint32_t width, bool isFloatWrite);
+  bool isFloatWrittenRange(llvm::BasicBlock &block,
+                           const RegisterRangeKey &range) const;
+
   void markBlockRangeUnknown(llvm::BasicBlock &block,
                              const RegisterRangeKey &range,
                              const RangeLossCause &cause = {});
@@ -2108,6 +2122,12 @@ DeadInterfaceEliminationSummary runDeadInterfaceElimination(
 struct LocalSsaEffectSummaryOptions {
   std::set<std::string> IgnoredRegisters;
   const NativeExternalPrototypeMap *Prototypes = nullptr;
+  // 非空时只索引/求解这些目标函数（V7 单引擎内部 vararg 固定前缀只需要
+  // vararg callee 及其直接内部 callee）。
+  const std::set<llvm::Function *> *TargetFunctions = nullptr;
+  // 为 true 时忽略内部 vararg 调用点上尚未裁剪的候选 call_in，避免它们
+  // 污染固定前缀的 MayUseEntry。
+  bool IgnoreInternalVarArgCallIns = false;
 };
 std::map<llvm::Function *, FunctionSummaryFacts>
 computeLocalSsaEffectSummary(

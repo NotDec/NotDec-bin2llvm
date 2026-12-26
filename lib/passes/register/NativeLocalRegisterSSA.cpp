@@ -2281,18 +2281,20 @@ bool isForwardedVarArgTailSlot(const NativeRegisterCallsiteSlotEvidence &slot) {
          slot.ForwardedEntryLike;
 }
 
-void markForwardedVarArgTailCallIns(
-    llvm::CallBase &call,
-    llvm::ArrayRef<NativeRegisterCallInputSlot> slots) {
-  if (slots.empty()) {
-    return;
+struct VarArgCallInIndex {
+  std::map<uint64_t, std::vector<llvm::CallInst *>> ByCallsite;
+  std::vector<llvm::CallInst *> All;
+};
+
+const VarArgCallInIndex &varArgCallInIndexFor(
+    std::map<llvm::Function *, VarArgCallInIndex> &cache,
+    llvm::Function &function) {
+  auto found = cache.find(&function);
+  if (found != cache.end()) {
+    return found->second;
   }
-  llvm::Function *function = call.getFunction();
-  if (function == nullptr) {
-    return;
-  }
-  const uint64_t callsiteId = getNativeRegisterCallsiteId(call);
-  for (llvm::Instruction &inst : llvm::instructions(*function)) {
+  VarArgCallInIndex index;
+  for (llvm::Instruction &inst : llvm::instructions(function)) {
     auto *node = llvm::dyn_cast<llvm::CallInst>(&inst);
     if (node == nullptr) {
       continue;
@@ -2302,11 +2304,47 @@ void markForwardedVarArgTailCallIns(
     if (!info || info->Kind != NativeRegisterBoundaryKind::CallIn) {
       continue;
     }
-    if (callsiteId != 0) {
-      if (info->CallsiteId != callsiteId) {
-        continue;
+    index.All.push_back(node);
+    if (info->CallsiteId != 0) {
+      index.ByCallsite[info->CallsiteId].push_back(node);
+    }
+  }
+  return cache.emplace(&function, std::move(index)).first->second;
+}
+
+void markForwardedVarArgTailCallIns(
+    llvm::CallBase &call,
+    llvm::ArrayRef<NativeRegisterCallInputSlot> slots,
+    std::map<llvm::Function *, VarArgCallInIndex> &indexCache) {
+  if (slots.empty()) {
+    return;
+  }
+  llvm::Function *function = call.getFunction();
+  if (function == nullptr) {
+    return;
+  }
+  const uint64_t callsiteId = getNativeRegisterCallsiteId(call);
+  const VarArgCallInIndex &index = varArgCallInIndexFor(indexCache, *function);
+  std::vector<llvm::CallInst *> fallbackCandidates;
+  const std::vector<llvm::CallInst *> *candidates = nullptr;
+  if (callsiteId != 0) {
+    auto it = index.ByCallsite.find(callsiteId);
+    if (it == index.ByCallsite.end()) {
+      return;
+    }
+    candidates = &it->second;
+  } else {
+    for (llvm::CallInst *node : index.All) {
+      if (node->comesBefore(&call)) {
+        fallbackCandidates.push_back(node);
       }
-    } else if (!node->comesBefore(&call)) {
+    }
+    candidates = &fallbackCandidates;
+  }
+  for (llvm::CallInst *node : *candidates) {
+    std::optional<NativeRegisterBoundaryInfo> info =
+        parseNativeRegisterBoundary(*node);
+    if (!info || info->Kind != NativeRegisterBoundaryKind::CallIn) {
       continue;
     }
     if (info->Global == nullptr) {
@@ -2653,28 +2691,9 @@ runNativeLocalRegisterSSA(llvm::Module &module,
     warnUnmatchedCallsiteHints(module, options.CallsiteHints);
     attachNativeIndirectInputMetadata(module, indirectInputs);
 
-    // 内部 vararg 的固定参数前缀必须来自 callee 精确的入口读事实。
-    // V7 的 quick pre-scan 对外部未知调用保守标记了全部 ABI 输入寄存器，
-    // 会让带未知外部调用的 callee 看起来读了 RDI..ZMM0 全部槽；这里在
-    // builder 之后、裁剪 call_in 之前用同一套局部 SSA 效应摘要重算一份，
-    // 只用于固定前缀判定（最终 metadata 仍由简化后的摘要生成）。
-    std::map<llvm::Function *, FunctionSummaryFacts> varArgFixedFacts;
-    bool needVarArgFixedFacts = false;
-    for (const NativeRegisterExternalCallsite &callsite :
-         evidenceSummary.ExternalCallsites) {
-      if (callsite.Kind == NativeRegisterExternalCallsiteKind::InternalVarArg) {
-        needVarArgFixedFacts = true;
-        break;
-      }
-    }
-    if (needVarArgFixedFacts) {
-      LocalSsaEffectSummaryOptions effectOptions;
-      effectOptions.IgnoredRegisters = eliminationOptions.IgnoredRegisters;
-      effectOptions.Prototypes = &externalPrototypes;
-      varArgFixedFacts =
-          computeLocalSsaEffectSummary(module, units, abi, effectOptions);
-    }
-
+    // FIRST: external/indirect callsites 的 call_in 候选先按精确槽集合裁剪。
+    // 之后内部 vararg 的固定前缀效应摘要才能看到已经裁剪干净的外部/间接
+    // call_in，不会被它们误标记。
     std::map<const llvm::CallBase *,
              std::vector<NativeRegisterCallInputSlot>>
         selectedSlots;
@@ -2697,6 +2716,64 @@ runNativeLocalRegisterSSA(llvm::Module &module,
       }
       selectedSlots[call] = slots;
     }
+    (void)pruneUnselectedLocalCallIns(module, selectedSlots, units);
+
+    // 内部 vararg 的固定参数前缀必须来自 callee 精确的入口读事实。
+    // V7 的 quick pre-scan 对外部未知调用保守标记了全部 ABI 输入寄存器，
+    // 会让带未知外部调用的 callee 看起来读了 RDI..ZMM0 全部槽；这里在
+    // builder 之后、裁剪 call_in 之前用同一套局部 SSA 效应摘要重算一份，
+    // 只用于固定前缀判定（最终 metadata 仍由简化后的摘要生成）。
+    // SECOND: 只求解 vararg callee 及其传递直接内部 callee，并忽略尚未裁剪
+    // 的内部 vararg call_in。
+    std::map<llvm::Function *, FunctionSummaryFacts> varArgFixedFacts;
+    std::set<llvm::Function *> varArgTargets;
+    std::vector<llvm::Function *> varArgWorklist;
+    for (const NativeRegisterExternalCallsite &callsite :
+         evidenceSummary.ExternalCallsites) {
+      if (callsite.Kind !=
+              NativeRegisterExternalCallsiteKind::InternalVarArg ||
+          callsite.Call == nullptr) {
+        continue;
+      }
+      llvm::Function *callee = callsite.Call->getCalledFunction();
+      if (callee != nullptr && varArgTargets.insert(callee).second) {
+        varArgWorklist.push_back(callee);
+      }
+    }
+    for (size_t head = 0; head < varArgWorklist.size(); ++head) {
+      llvm::Function *function = varArgWorklist[head];
+      for (llvm::Instruction &inst : llvm::instructions(*function)) {
+        auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+        if (call == nullptr ||
+            parseNativeRegisterBoundary(*call).has_value()) {
+          continue;
+        }
+        llvm::Function *target = call->getCalledFunction();
+        if (target == nullptr || target->isDeclaration() ||
+            target->isIntrinsic() ||
+            target->getName().starts_with("notdec.")) {
+          continue;
+        }
+        if (varArgTargets.insert(target).second) {
+          varArgWorklist.push_back(target);
+        }
+      }
+    }
+    if (!varArgTargets.empty()) {
+      LocalSsaEffectSummaryOptions effectOptions;
+      effectOptions.IgnoredRegisters = eliminationOptions.IgnoredRegisters;
+      effectOptions.Prototypes = &externalPrototypes;
+      effectOptions.TargetFunctions = &varArgTargets;
+      effectOptions.IgnoreInternalVarArgCallIns = true;
+      varArgFixedFacts =
+          computeLocalSsaEffectSummary(module, units, abi, effectOptions);
+    }
+
+    // THIRD: 内部 vararg 调用点的固定前缀 + 尾巴槽选择与裁剪。
+    std::map<const llvm::CallBase *,
+             std::vector<NativeRegisterCallInputSlot>>
+        internalVarArgSelectedSlots;
+    std::map<llvm::Function *, VarArgCallInIndex> varArgCallInIndices;
     for (const NativeRegisterExternalCallsite &callsite :
          evidenceSummary.ExternalCallsites) {
       if (callsite.Kind !=
@@ -2759,7 +2836,14 @@ runNativeLocalRegisterSSA(llvm::Module &module,
           forwardedTailSlots.push_back(selected.back());
         }
       };
-      const unsigned integerCount = localDefinitionPrefix(integerSlots);
+      const NativeCallsiteHint *hint =
+          findCallsiteHint(call, options.CallsiteHints);
+      unsigned integerCount = localDefinitionPrefix(integerSlots);
+      if (hint != nullptr && hint->VarArgIntArgs.has_value()) {
+        const unsigned hinted =
+            std::min<unsigned>(*hint->VarArgIntArgs, integerSlots.size());
+        integerCount = std::max(integerCount, hinted);
+      }
       for (unsigned index = 0; index < integerCount; ++index) {
         addTail(integerSlots[index]);
       }
@@ -2767,7 +2851,13 @@ runNativeLocalRegisterSSA(llvm::Module &module,
           isLikelyX86_64SysVAbi(abi)
               ? constantLowByteBeforeCall(callsite, units, "RAX")
               : std::nullopt;
-      if (sseVarArgs.has_value()) {
+      if (hint != nullptr && hint->VarArgFloatArgs.has_value()) {
+        const unsigned wanted =
+            std::min<unsigned>(*hint->VarArgFloatArgs, floatSlots.size());
+        for (unsigned index = 0; index < wanted; ++index) {
+          addTail(floatSlots[index]);
+        }
+      } else if (sseVarArgs.has_value()) {
         const unsigned wanted =
             std::min<unsigned>(*sseVarArgs, floatSlots.size());
         unsigned added = 0;
@@ -2786,13 +2876,17 @@ runNativeLocalRegisterSSA(llvm::Module &module,
           addTail(floatSlots[index]);
         }
       }
-      selectedSlots[callsite.Call] = std::move(selected);
+      internalVarArgSelectedSlots[callsite.Call] = std::move(selected);
       if (!forwardedTailSlots.empty()) {
         markForwardedVarArgTailCallIns(
-            const_cast<llvm::CallBase &>(call), forwardedTailSlots);
+            const_cast<llvm::CallBase &>(call), forwardedTailSlots,
+            varArgCallInIndices);
       }
     }
-    (void)pruneUnselectedLocalCallIns(module, selectedSlots, units);
+    if (!internalVarArgSelectedSlots.empty()) {
+      (void)pruneUnselectedLocalCallIns(module, internalVarArgSelectedSlots,
+                                        units);
+    }
     printLocalTiming("evidence-infer", localSecondsSince(tPhase));
     tPhase = std::chrono::steady_clock::now();
 

@@ -77,6 +77,8 @@ struct AbiFacts {
 struct LocalSsaEffectSummaryOptions {
   std::set<std::string> IgnoredRegisters;
   const NativeExternalPrototypeMap *Prototypes = nullptr;
+  const std::set<llvm::Function *> *TargetFunctions = nullptr;
+  bool IgnoreInternalVarArgCallIns = false;
 };
 
 AbiFacts
@@ -6618,6 +6620,10 @@ bool testLocalSsaExternalCallsiteEvidenceOriginClassification() {
     llvm::Value *consumed = builder.CreateAdd(
         entryRdi, llvm::ConstantInt::get(i64Type, 3), "consumed.local");
     builder.CreateStore(consumed, sink);
+    llvm::Value *consumedAddress =
+        llvm::ConstantExpr::getPtrToInt(sink, i64Type);
+    (void)builder.CreateICmpNE(consumed, consumedAddress,
+                               "consumed.address.cmp");
     notdec::bin2llvm::createNativeRegisterBoundary(
         builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn, xmm0,
         i64Type, 64, 0, llvm::ConstantInt::get(i64Type, 7), "XMM0.call_in", 2);
@@ -7352,6 +7358,333 @@ bool testV7SingleEngineEndToEndIndirectAndFloatArgs() {
                    "module failed verifier after V7 indirect/float e2e test");
 }
 
+// LShr 拆分出来的高位 range 喂给 call_out/exit 时，不应把 ZMM0.entry 的
+// 全部 512 位都记成 MayUseEntry。
+bool testLocalSsaEffectSummaryLShrSplitNotEntryUse() {
+  llvm::LLVMContext context;
+  llvm::Module module("ssa-effect-lshr-split", context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAbi(module);
+  llvm::Type *i512Type = llvm::IntegerType::get(context, 512);
+  llvm::Type *i448Type = llvm::IntegerType::get(context, 448);
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::GlobalVariable *zmm0 =
+      createRegisterGlobal(module, "ZMM0", i512Type, 0, 64);
+  llvm::Function *external = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "lshr_split_ext", module);
+  llvm::Function *function = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "lshr_split_high_range",
+      module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", function));
+    llvm::Value *entry = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, zmm0,
+        i512Type, 512, 0, nullptr, "ZMM0.entry");
+    llvm::Value *shifted = builder.CreateLShr(
+        entry, llvm::ConstantInt::get(i512Type, 64), "zmm0.shifted");
+    llvm::Value *high = builder.CreateTrunc(shifted, i448Type, "zmm0.high");
+    llvm::CallInst *call = builder.CreateCall(voidType, external);
+    notdec::bin2llvm::setNativeRegisterCallsiteId(*call, 1);
+    (void)notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallOut, zmm0,
+        i448Type, 448, 64, high, "ZMM0.high.call_out", 1);
+    (void)notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, zmm0,
+        i448Type, 448, 64, high, "ZMM0.high.exit");
+    builder.CreateRetVoid();
+  }
+
+  notdec::bin2llvm::RegisterUnitMap units =
+      notdec::bin2llvm::collectRegisterUnits(module);
+  notdec::bin2llvm::AbiFacts abi =
+      notdec::bin2llvm::collectAbiFacts(module, units);
+  notdec::bin2llvm::LocalSsaEffectSummaryOptions options;
+  std::map<llvm::Function *, notdec::bin2llvm::FunctionSummaryFacts> facts =
+      notdec::bin2llvm::computeLocalSsaEffectSummary(module, units, abi,
+                                                     options);
+  bool ok = true;
+  const notdec::bin2llvm::FunctionSummaryFacts *functionFacts =
+      localSsaFunctionFacts(facts, "lshr_split_high_range");
+  ok &= expect(functionFacts != nullptr, "LShr split facts missing");
+  if (functionFacts != nullptr) {
+    auto regIt = functionFacts->Registers.find("ZMM0");
+    ok &= expect(regIt != functionFacts->Registers.end(),
+                 "LShr split ZMM0 facts missing");
+    if (regIt != functionFacts->Registers.end()) {
+      ok &= expect(regIt->second.MayUseEntryMask.isZero() &&
+                       !regIt->second.MayUseEntry,
+                   "LShr split marked ZMM0 entry bits as MayUseEntry");
+    }
+  }
+  return ok &&
+         verifyOk(module, "module failed verifier after LShr split test");
+}
+
+// notdec.register.native_frame.keep 只是生命周期锚点，不应让 offset 0 的
+// callee-saved 保存槽被判逃逸。
+bool testLocalSsaEffectSummaryNativeFrameKeepNotEscape() {
+  llvm::LLVMContext context;
+  llvm::Module module("ssa-effect-native-frame-keep", context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAbi(module);
+  llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::Type *i8Type = llvm::Type::getInt8Ty(context);
+  llvm::PointerType *ptrType = llvm::PointerType::get(context, 0);
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  auto *frameType = llvm::ArrayType::get(i8Type, 128);
+  llvm::GlobalVariable *rbx = createRegisterGlobal(module, "RBX");
+  llvm::GlobalVariable *rbp = createRegisterGlobal(module, "RBP");
+  llvm::FunctionCallee keep = module.getOrInsertFunction(
+      "notdec.register.native_frame.keep",
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {ptrType},
+                              false));
+  llvm::Function *function = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "native_frame_keep_saves",
+      module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", function));
+    llvm::Value *entryRbx = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, rbx,
+        i64Type, 64, 0, nullptr, "RBX.entry");
+    llvm::Value *entryRbp = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, rbp,
+        i64Type, 64, 0, nullptr, "RBP.entry");
+    llvm::AllocaInst *frame =
+        builder.CreateAlloca(frameType, nullptr, "notdec_stack.native");
+    llvm::Value *slot0 = builder.CreateInBoundsGEP(
+        frameType, frame, {builder.getInt64(0), builder.getInt64(0)},
+        "frame.save0");
+    llvm::Value *slot8 = builder.CreateInBoundsGEP(
+        frameType, frame, {builder.getInt64(0), builder.getInt64(8)},
+        "frame.save8");
+    builder.CreateStore(entryRbx, slot0);
+    builder.CreateStore(entryRbp, slot8);
+    builder.CreateCall(keep, {frame});
+    llvm::Value *reloadedRbx = builder.CreateLoad(i64Type, slot0, "rbx.reload");
+    llvm::Value *reloadedRbp = builder.CreateLoad(i64Type, slot8, "rbp.reload");
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, rbx,
+        i64Type, 64, 0, reloadedRbx, "RBX.exit");
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, rbp,
+        i64Type, 64, 0, reloadedRbp, "RBP.exit");
+    builder.CreateRetVoid();
+  }
+
+  notdec::bin2llvm::RegisterUnitMap units =
+      notdec::bin2llvm::collectRegisterUnits(module);
+  notdec::bin2llvm::AbiFacts abi =
+      notdec::bin2llvm::collectAbiFacts(module, units);
+  notdec::bin2llvm::LocalSsaEffectSummaryOptions options;
+  std::map<llvm::Function *, notdec::bin2llvm::FunctionSummaryFacts> facts =
+      notdec::bin2llvm::computeLocalSsaEffectSummary(module, units, abi,
+                                                     options);
+  bool ok = true;
+  const notdec::bin2llvm::FunctionSummaryFacts *functionFacts =
+      localSsaFunctionFacts(facts, "native_frame_keep_saves");
+  ok &= expect(functionFacts != nullptr, "native_frame.keep facts missing");
+  for (llvm::StringRef name : {"RBX", "RBP"}) {
+    if (functionFacts == nullptr) {
+      break;
+    }
+    auto regIt = functionFacts->Registers.find(name.str());
+    ok &= expect(regIt != functionFacts->Registers.end() &&
+                     regIt->second.MayUseEntryMask.isZero() &&
+                     !regIt->second.MayUseEntry,
+                 "native_frame.keep caused callee-saved slot to escape");
+  }
+  notdec::bin2llvm::attachLocalSsaEffectSummaryMetadata(
+      module, facts, units, abi, options.IgnoredRegisters);
+  llvm::Function *rewritten = module.getFunction("native_frame_keep_saves");
+  ok &= expect(rewritten != nullptr,
+               "native_frame.keep rewritten function missing");
+  if (rewritten != nullptr) {
+    ok &= expect(localSsaMetadataHasRegister(
+                     *rewritten, "notdec.register.summary.preserves", "RBX") &&
+                     localSsaMetadataHasRegister(
+                         *rewritten, "notdec.register.summary.preserves",
+                         "RBP"),
+                 "native_frame.keep broke callee-saved preserve metadata");
+  }
+  return ok &&
+         verifyOk(module, "module failed verifier after native_frame.keep test");
+}
+
+// 一个函数里的 float constant 写不能通过模块级 FloatWrittenValues 污染
+// 另一个函数里的同名 integer constant 0。
+bool testV7SingleEngineFloatConstantWriteDoesNotLeakAcrossFunctions() {
+  ScopedV7SingleEngineEnv env;
+  llvm::LLVMContext context;
+  llvm::Module module("v7-float-constant-no-leak", context);
+  module.setDataLayout("e-p:64:64");
+  attachV7SingleEngineAbi(module);
+  llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::Type *ptrType = llvm::PointerType::get(context, 0);
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *xmm0 = createRegisterGlobal(module, "XMM0");
+  llvm::GlobalVariable *xmm1 = createRegisterGlobal(module, "XMM1");
+  auto *targetGlobal = new llvm::GlobalVariable(
+      module, ptrType, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "v7_float_leak_target");
+  llvm::Function *floatWriter = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "v7_float_zero_writer",
+      module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", floatWriter));
+    llvm::Value *target =
+        builder.CreateLoad(ptrType, targetGlobal, "float.target");
+    storeRegister(builder, rdi, llvm::ConstantInt::get(i64Type, 1), "RDI");
+    llvm::StoreInst *floatStore = storeRegister(
+        builder, xmm0, llvm::ConstantInt::get(i64Type, 0), "XMM0");
+    floatStore->setMetadata(
+        "notdec.register.float_write",
+        llvm::MDNode::get(context, llvm::MDString::get(context, "1")));
+    builder.CreateCall(voidType, target);
+    builder.CreateRetVoid();
+  }
+  llvm::Function *integerWriter = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "v7_integer_zero_writer",
+      module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", integerWriter));
+    llvm::Value *target =
+        builder.CreateLoad(ptrType, targetGlobal, "integer.target");
+    storeRegister(builder, rdi, llvm::ConstantInt::get(i64Type, 2), "RDI");
+    storeRegister(builder, xmm1, llvm::ConstantInt::get(i64Type, 0), "XMM1");
+    builder.CreateCall(voidType, target);
+    builder.CreateRetVoid();
+  }
+
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  llvm::Function *rewrittenFloat = module.getFunction("v7_float_zero_writer");
+  llvm::Function *rewrittenInteger =
+      module.getFunction("v7_integer_zero_writer");
+  bool ok = expect(rewrittenFloat != nullptr && rewrittenInteger != nullptr,
+                   "V7 float leak test functions missing");
+  if (!ok) {
+    return false;
+  }
+  auto indirectCallOf = [](llvm::Function &function) -> llvm::CallBase * {
+    for (llvm::Instruction &inst : llvm::instructions(function)) {
+      auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+      if (call != nullptr && call->getCalledFunction() == nullptr) {
+        return call;
+      }
+    }
+    return nullptr;
+  };
+  llvm::CallBase *floatCall = indirectCallOf(*rewrittenFloat);
+  llvm::CallBase *integerCall = indirectCallOf(*rewrittenInteger);
+  ok &= expect(floatCall != nullptr && integerCall != nullptr,
+               "V7 float leak indirect calls missing");
+  if (ok) {
+    const std::string floatText = v7IndirectInputsText(floatCall);
+    const std::string integerText = v7IndirectInputsText(integerCall);
+    ok &= expect(v7InputsTextHasUnit(floatText, "RDI") &&
+                     v7InputsTextHasUnit(floatText, "XMM0"),
+                 "constant float write was not classified locally as float");
+    ok &= expect(v7InputsTextHasUnit(integerText, "RDI") &&
+                     !v7InputsTextHasUnit(integerText, "XMM1"),
+                 "float constant leaked into integer constant callsite");
+  }
+  return ok &&
+         verifyOk(module, "module failed verifier after float leak test");
+}
+
+// builder 之后 @RSP 读写已删除，只能靠 !notdec.callsite_sp_offset 恢复
+// 第 7/8 个栈实参；跨单前驱块的 store 也要能找到。
+bool testLocalSsaStackArgMetadataRecoveryAndCrossBlock() {
+  llvm::LLVMContext context;
+  llvm::Module module("local-ssa-stack-meta-recovery", context);
+  module.setDataLayout("e-p:64:64");
+  attachX64StackTestAbi(module, 8);
+  llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::Type *i8Type = llvm::Type::getInt8Ty(context);
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  auto *frameType = llvm::ArrayType::get(i8Type, 64);
+  llvm::Function *external = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "stack_meta_ext", module);
+  llvm::Function *function = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "stack_meta_caller",
+      module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::BasicBlock *callBlock =
+      llvm::BasicBlock::Create(context, "call", function);
+  llvm::AllocaInst *frame = nullptr;
+  llvm::CallInst *call = nullptr;
+  {
+    llvm::IRBuilder<> builder(entry);
+    frame = builder.CreateAlloca(frameType, nullptr, "notdec_stack.native");
+    llvm::Value *slot8 = builder.CreateInBoundsGEP(
+        frameType, frame, {builder.getInt64(0), builder.getInt64(8)},
+        "arg8.slot");
+    builder.CreateStore(llvm::ConstantInt::get(i64Type, 222), slot8);
+    builder.CreateBr(callBlock);
+    builder.SetInsertPoint(callBlock);
+    llvm::Value *slot0 = builder.CreateInBoundsGEP(
+        frameType, frame, {builder.getInt64(0), builder.getInt64(0)},
+        "arg7.slot");
+    builder.CreateStore(llvm::ConstantInt::get(i64Type, 111), slot0);
+    call = builder.CreateCall(voidType, external);
+    llvm::Metadata *fields[] = {llvm::ConstantAsMetadata::get(
+        llvm::ConstantInt::get(i64Type, 0))};
+    call->setMetadata("notdec.callsite_sp_offset",
+                      llvm::MDNode::get(context, fields));
+    builder.CreateRetVoid();
+  }
+
+  auto makeStackSlot = [](uint64_t offset) {
+    notdec::bin2llvm::NativeRegisterCallInputSlot slot;
+    slot.Kind = notdec::bin2llvm::NativeRegisterCallInputSlotKind::Stack;
+    slot.StackSpace = "stack";
+    slot.StackOffset = offset;
+    slot.StackSize = 8;
+    slot.StackAlign = 8;
+    return slot;
+  };
+  std::vector<notdec::bin2llvm::NativeRegisterCallInputSlot> slots;
+  slots.push_back(makeStackSlot(8));
+  slots.push_back(makeStackSlot(16));
+  notdec::bin2llvm::LocalSsaCallsiteEvidenceOptions options;
+  options.EvidenceSlots = &slots;
+  notdec::bin2llvm::RegisterUnitMap units =
+      notdec::bin2llvm::collectRegisterUnits(module);
+  notdec::bin2llvm::AbiFacts abi =
+      notdec::bin2llvm::collectAbiFacts(module, units);
+  std::vector<notdec::bin2llvm::NativeRegisterExternalCallsite> callsites =
+      notdec::bin2llvm::collectLocalSsaExternalCallsiteEvidence(module, units,
+                                                                abi, options);
+  bool ok = true;
+  const notdec::bin2llvm::NativeRegisterExternalCallsite *evidence =
+      findLocalSsaCallsiteEvidence(callsites, call);
+  ok &= expect(evidence != nullptr, "stack metadata callsite evidence missing");
+  if (evidence != nullptr) {
+    ok &= expect(evidence->Slots.size() == 2,
+                 "stack metadata callsite slot count mismatch");
+    for (const auto &slot : evidence->Slots) {
+      ok &= expect(
+          slot.Kind == notdec::bin2llvm::NativeRegisterCallInputSlotKind::Stack &&
+              slot.Origin ==
+                  notdec::bin2llvm::NativeRegisterCallsiteValueOrigin::
+                      LocalDefinition &&
+              slot.StoreSizeBytes == 8,
+          "stack argument 7/8 was not recovered from callsite_sp_offset");
+    }
+  }
+  return ok &&
+         verifyOk(module, "module failed verifier after stack metadata test");
+}
+
 } // namespace
 
 int main() {
@@ -7428,5 +7761,9 @@ int main() {
   ok &= testPruneUnselectedLocalCallInsRemovesOnlyExtraSlots();
   ok &= testV7SingleEngineEndToEndInternalAndExternalCalls();
   ok &= testV7SingleEngineEndToEndIndirectAndFloatArgs();
+  ok &= testLocalSsaEffectSummaryLShrSplitNotEntryUse();
+  ok &= testLocalSsaEffectSummaryNativeFrameKeepNotEscape();
+  ok &= testV7SingleEngineFloatConstantWriteDoesNotLeakAcrossFunctions();
+  ok &= testLocalSsaStackArgMetadataRecoveryAndCrossBlock();
   return ok ? 0 : 1;
 }

@@ -273,6 +273,11 @@ struct SummarySolver {
     return Effects.find(callee) != Effects.end();
   }
 
+  bool isTargetFunction(llvm::Function &function) const {
+    return Options.TargetFunctions == nullptr ||
+           Options.TargetFunctions->count(&function) != 0;
+  }
+
   std::string unitNameFor(llvm::GlobalVariable *global) const {
     auto it = Units.find(global);
     return it == Units.end() ? std::string() : it->second.Name;
@@ -597,6 +602,9 @@ FunctionIndex &SummarySolver::indexFor(llvm::Function &function) {
         }
         if (auto *call = llvm::dyn_cast<llvm::CallBase>(user)) {
           llvm::Function *callee = call->getCalledFunction();
+          if (isNotDecRegisterHelperCall(*call)) {
+            continue;
+          }
           if (callee != nullptr &&
               (callee->getName().starts_with("llvm.lifetime.start") ||
                callee->getName().starts_with("llvm.lifetime.end") ||
@@ -1275,6 +1283,10 @@ struct ForwardState {
       }
       llvm::Function *callee =
           owner == nullptr ? nullptr : owner->getCalledFunction();
+      if (Solver.Options.IgnoreInternalVarArgCallIns && callee != nullptr &&
+          !callee->isDeclaration() && isNativeVarArgFunction(*callee)) {
+        return true;
+      }
       llvm::APInt usedMask = allOnes(mask.getBitWidth());
       if (Solver.isInternalCallee(callee)) {
         if (callee == nullptr || !isNativeVarArgFunction(*callee)) {
@@ -1458,9 +1470,20 @@ struct ForwardState {
               push(binary, nextOffset, projected);
             }
           } else {
-            if (!llvm::isInstructionTriviallyDead(binary)) {
+            if (shift % 8 != 0) {
+              if (!llvm::isInstructionTriviallyDead(binary)) {
+                recordUse(mask, offset);
+              }
+              return;
+            }
+            int64_t nextOffset = offset + static_cast<int64_t>(shift);
+            if (nextOffset < -512 || nextOffset > 512) {
               recordUse(mask, offset);
               return;
+            }
+            llvm::APInt projected = mask.lshr(shift);
+            if (maskNonZero(projected)) {
+              push(binary, nextOffset, projected);
             }
           }
           return;
@@ -1635,7 +1658,7 @@ void SummarySolver::solveFunction(llvm::Function &function,
 
 void SummarySolver::buildIndices() {
   for (llvm::Function &function : Module) {
-    if (!function.isDeclaration()) {
+    if (!function.isDeclaration() && isTargetFunction(function)) {
       indexFor(function);
     }
   }
@@ -1645,7 +1668,7 @@ void SummarySolver::solve() {
   buildIndices();
   std::vector<llvm::Function *> functions;
   for (llvm::Function &function : Module) {
-    if (!function.isDeclaration()) {
+    if (!function.isDeclaration() && isTargetFunction(function)) {
       functions.push_back(&function);
     }
   }
