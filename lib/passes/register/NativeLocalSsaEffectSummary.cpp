@@ -207,42 +207,88 @@ struct FunctionEffect {
   }
 };
 
-bool traceStoreValueToEntry(llvm::Value *value, llvm::GlobalVariable *global,
-                            llvm::SmallPtrSetImpl<llvm::Value *> &visiting) {
+// 返回 width 位整数中"必定为 0"的位掩码（1 表示已知为 0）。
+llvm::APInt knownZeroBits(const llvm::Value *value, unsigned width,
+                          unsigned depth = 0) {
+  if (width == 0) {
+    return llvm::APInt();
+  }
   if (value == nullptr) {
-    return false;
+    return zeroMask(width);
   }
-  if (auto *call = llvm::dyn_cast<llvm::CallBase>(value)) {
-    if (auto info = parseNativeRegisterBoundary(*call)) {
-      return info->Kind == NativeRegisterBoundaryKind::Entry &&
-             info->Global == global;
+  if (auto *constant = llvm::dyn_cast<llvm::ConstantInt>(value)) {
+    return ~normalizeMask(constant->getValue(), width);
+  }
+  if (depth >= 8) {
+    return zeroMask(width);
+  }
+  if (integerWidth(value->getType()) != width) {
+    return zeroMask(width);
+  }
+  if (auto *zext = llvm::dyn_cast<llvm::ZExtInst>(value)) {
+    unsigned sourceWidth = integerWidth(zext->getSrcTy());
+    if (sourceWidth == 0 || sourceWidth > width) {
+      return zeroMask(width);
     }
+    llvm::APInt result = zeroMask(width);
+    if (width > sourceWidth) {
+      result = allOnes(width).shl(sourceWidth);
+    }
+    llvm::APInt low =
+        knownZeroBits(zext->getOperand(0), sourceWidth, depth + 1);
+    return result | normalizeMask(low, width);
   }
-  if (!visiting.insert(value).second) {
-    return false;
-  }
-  bool result = false;
-  if (auto *cast = llvm::dyn_cast<llvm::CastInst>(value)) {
-    result = traceStoreValueToEntry(cast->getOperand(0), global, visiting);
-  } else if (auto *freeze = llvm::dyn_cast<llvm::FreezeInst>(value)) {
-    result = traceStoreValueToEntry(freeze->getOperand(0), global, visiting);
-  } else if (auto *phi = llvm::dyn_cast<llvm::PHINode>(value)) {
-    result = phi->getNumIncomingValues() != 0;
-    for (llvm::Value *incoming : phi->incoming_values()) {
-      if (!traceStoreValueToEntry(incoming, global, visiting)) {
-        result = false;
-        break;
+  if (auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(value)) {
+    switch (binary->getOpcode()) {
+    case llvm::Instruction::Shl:
+    case llvm::Instruction::LShr: {
+      auto *constant =
+          llvm::dyn_cast<llvm::ConstantInt>(binary->getOperand(1));
+      if (constant == nullptr) {
+        return zeroMask(width);
       }
+      uint64_t limited = constant->getValue().getLimitedValue(
+          static_cast<uint64_t>(width));
+      if (limited >= width) {
+        return allOnes(width);
+      }
+      unsigned shift = static_cast<unsigned>(limited);
+      llvm::APInt inner =
+          knownZeroBits(binary->getOperand(0), width, depth + 1);
+      if (binary->getOpcode() == llvm::Instruction::Shl) {
+        llvm::APInt low =
+            shift == 0 ? zeroMask(width)
+                       : llvm::APInt::getLowBitsSet(width, shift);
+        return low | inner.shl(shift).zextOrTrunc(width);
+      }
+      llvm::APInt high =
+          shift == 0 ? zeroMask(width)
+                     : llvm::APInt::getHighBitsSet(width, shift);
+      return high | inner.lshr(shift);
+    }
+    case llvm::Instruction::And: {
+      auto *lhsConst =
+          llvm::dyn_cast<llvm::ConstantInt>(binary->getOperand(0));
+      auto *rhsConst =
+          llvm::dyn_cast<llvm::ConstantInt>(binary->getOperand(1));
+      if (lhsConst != nullptr && rhsConst == nullptr) {
+        return (~normalizeMask(lhsConst->getValue(), width)) |
+               knownZeroBits(binary->getOperand(1), width, depth + 1);
+      }
+      if (rhsConst != nullptr && lhsConst == nullptr) {
+        return (~normalizeMask(rhsConst->getValue(), width)) |
+               knownZeroBits(binary->getOperand(0), width, depth + 1);
+      }
+      return zeroMask(width);
+    }
+    case llvm::Instruction::Or:
+      return knownZeroBits(binary->getOperand(0), width, depth + 1) &
+             knownZeroBits(binary->getOperand(1), width, depth + 1);
+    default:
+      return zeroMask(width);
     }
   }
-  visiting.erase(value);
-  return result;
-}
-
-bool storeValueComesFromEntry(llvm::Value *value,
-                              llvm::GlobalVariable *global) {
-  llvm::SmallPtrSet<llvm::Value *, 16> visiting;
-  return traceStoreValueToEntry(value, global, visiting);
+  return zeroMask(width);
 }
 
 struct SummarySolver {
@@ -590,11 +636,24 @@ FunctionIndex &SummarySolver::indexFor(llvm::Function &function) {
         }
         if (auto *cast = llvm::dyn_cast<llvm::CastInst>(user)) {
           if (cast->getOpcode() == llvm::Instruction::BitCast ||
-              cast->getOpcode() == llvm::Instruction::AddrSpaceCast) {
+              cast->getOpcode() == llvm::Instruction::AddrSpaceCast ||
+              cast->getOpcode() == llvm::Instruction::PtrToInt ||
+              cast->getOpcode() == llvm::Instruction::IntToPtr) {
             worklist.push_back(cast);
             continue;
           }
           recordEscape(alloca, cast);
+          continue;
+        }
+        if (auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(user)) {
+          if ((binary->getOpcode() == llvm::Instruction::Add ||
+               binary->getOpcode() == llvm::Instruction::Sub) &&
+              (llvm::isa<llvm::ConstantInt>(binary->getOperand(0)) ||
+               llvm::isa<llvm::ConstantInt>(binary->getOperand(1)))) {
+            worklist.push_back(binary);
+            continue;
+          }
+          recordEscape(alloca, binary);
           continue;
         }
         if (auto *load = llvm::dyn_cast<llvm::LoadInst>(user)) {
@@ -611,6 +670,27 @@ FunctionIndex &SummarySolver::indexFor(llvm::Function &function) {
           continue;
         }
         if (auto *call = llvm::dyn_cast<llvm::CallBase>(user)) {
+          if (auto info = parseNativeRegisterBoundary(*call)) {
+            if (info->Kind == NativeRegisterBoundaryKind::CallOut) {
+              // 调用前透传值，不逃逸到 callee。
+              continue;
+            }
+            if (info->Kind == NativeRegisterBoundaryKind::CallIn) {
+              std::string unitName = unitNameFor(info->Global);
+              // 纯 callee-saved 寄存器（Unaffected 且不是 ABI 输入）的
+              // call_in 只把帧指针/保存槽地址交给内部 callee 自己的
+              // callee-saved 保存槽语义，不应把该帧槽判成逃逸。
+              if (!unitName.empty() &&
+                  Abi.Unaffected.count(unitName) != 0 &&
+                  Abi.Inputs.count(unitName) == 0) {
+                continue;
+              }
+              recordEscape(alloca, value);
+              continue;
+            }
+            recordEscape(alloca, value);
+            continue;
+          }
           llvm::Function *callee = call->getCalledFunction();
           if (isNotDecRegisterHelperCall(*call)) {
             continue;
@@ -907,6 +987,29 @@ struct ReverseEvaluator {
               normalizeMask(source.Entry, width) & (~c);
           return EvalResult{def, entry};
         }
+        if (opcode == llvm::Instruction::Or && lhsConst == nullptr &&
+            rhsConst == nullptr) {
+          llvm::Value *lhs = binary->getOperand(0);
+          llvm::Value *rhs = binary->getOperand(1);
+          if (valueWidth(lhs) == width && valueWidth(rhs) == width) {
+            llvm::APInt lhsZero = knownZeroBits(lhs, width);
+            llvm::APInt rhsZero = knownZeroBits(rhs, width);
+            if ((lhsZero | rhsZero).isAllOnes()) {
+              llvm::APInt lhsActive = ~lhsZero;
+              llvm::APInt rhsActive = ~rhsZero;
+              llvm::APInt bothZero = lhsZero & rhsZero;
+              EvalResult lhsRes = childState(lhs, offset);
+              EvalResult rhsRes = childState(rhs, offset);
+              llvm::APInt def =
+                  (normalizeMask(lhsRes.Def, width) & lhsActive) |
+                  (normalizeMask(rhsRes.Def, width) & rhsActive) | bothZero;
+              llvm::APInt entry =
+                  (normalizeMask(lhsRes.Entry, width) & lhsActive) |
+                  (normalizeMask(rhsRes.Entry, width) & rhsActive);
+              return EvalResult{def, entry};
+            }
+          }
+        }
         return defResult(width);
       }
       if (opcode == llvm::Instruction::Shl ||
@@ -936,6 +1039,9 @@ struct ReverseEvaluator {
           entry |= (normalizeMask(source.Entry, width).shl(shift)) & highMask;
           return EvalResult{def, entry};
         }
+        if (offset < static_cast<uint64_t>(shift)) {
+          return defResult(width);
+        }
         uint64_t nextOffset =
             offset - static_cast<uint64_t>(shift);
         EvalResult source = childState(operand, nextOffset);
@@ -961,27 +1067,33 @@ struct ReverseEvaluator {
           if (!frameSlotEscaped(Index, alloca, loadAccess.Offset,
                                 loadAccess.Size)) {
             auto storesIt = Index.FrameStoresByAlloca.find(alloca);
-            bool foundStore = false;
-            bool allEntry = true;
-            if (storesIt != Index.FrameStoresByAlloca.end()) {
-              for (const SlotAccess &access : storesIt->second) {
-                if (!byteRangesOverlap(access.Offset, access.Size,
-                                       loadAccess.Offset,
-                                       loadAccess.Size)) {
-                  continue;
-                }
-                foundStore = true;
-                auto *store = llvm::dyn_cast<llvm::StoreInst>(access.Inst);
-                if (store == nullptr ||
-                    !storeValueComesFromEntry(store->getValueOperand(),
-                                              TargetGlobal)) {
-                  allEntry = false;
-                  break;
-                }
-              }
+            if (storesIt == Index.FrameStoresByAlloca.end()) {
+              return defResult(width);
             }
-            if (foundStore && allEntry) {
-              return entryResult(width);
+            llvm::APInt def = zeroMask(width);
+            llvm::APInt entry = zeroMask(width);
+            bool foundStore = false;
+            bool allSameShape = true;
+            for (const SlotAccess &access : storesIt->second) {
+              if (!byteRangesOverlap(access.Offset, access.Size,
+                                     loadAccess.Offset, loadAccess.Size)) {
+                continue;
+              }
+              auto *store = llvm::dyn_cast<llvm::StoreInst>(access.Inst);
+              if (store == nullptr ||
+                  access.Offset != loadAccess.Offset ||
+                  access.Size != loadAccess.Size) {
+                allSameShape = false;
+                break;
+              }
+              foundStore = true;
+              EvalResult stored =
+                  childState(store->getValueOperand(), offset);
+              def |= normalizeMask(stored.Def, width);
+              entry |= normalizeMask(stored.Entry, width);
+            }
+            if (foundStore && allSameShape) {
+              return EvalResult{def, entry};
             }
           }
         }
@@ -1441,7 +1553,12 @@ struct ForwardState {
       }
       if (select->getTrueValue() == value ||
           select->getFalseValue() == value) {
-        push(select, offset, mask);
+        if (select->getTrueValue() == select->getFalseValue()) {
+          push(select, offset, mask);
+        } else if (!llvm::isInstructionTriviallyDead(select)) {
+          // cmov/csel 是有条件计算，两个数据操作数都被真实观察。
+          recordUse(mask, offset);
+        }
       }
       return;
     }
@@ -1478,6 +1595,27 @@ struct ForwardState {
       llvm::Instruction::BinaryOps opcode = binary->getOpcode();
       if (opcode == llvm::Instruction::And ||
           opcode == llvm::Instruction::Or) {
+        if (opcode == llvm::Instruction::Or &&
+            !llvm::isa<llvm::ConstantInt>(binary->getOperand(0)) &&
+            !llvm::isa<llvm::ConstantInt>(binary->getOperand(1)) &&
+            valueWidth(binary) == width) {
+          llvm::Value *other = binary->getOperand(0) == value
+                                   ? binary->getOperand(1)
+                                   : binary->getOperand(0);
+          llvm::APInt selfZero = knownZeroBits(value, width);
+          llvm::APInt otherZero = knownZeroBits(other, width);
+          if ((selfZero | otherZero).isAllOnes()) {
+            llvm::APInt projected = mask & otherZero;
+            if (maskNonZero(projected)) {
+              push(binary, offset, projected);
+            }
+            llvm::APInt used = mask & (~otherZero);
+            if (maskNonZero(used)) {
+              recordUse(used, offset);
+            }
+            return;
+          }
+        }
         llvm::ConstantInt *constant = nullptr;
         if (binary->getOperand(0) == value) {
           constant =

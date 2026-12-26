@@ -8044,6 +8044,419 @@ bool testLocalSsaEffectSummaryTailCallRestoreNotEntryUse() {
                    "module failed verifier after tail call restore test");
 }
 
+void attachTestAArch64SummaryAbi(llvm::Module &module) {
+  notdec::bin2llvm::NativeAbiSpec abi;
+  abi.PrototypeName = "__aarch64_summary_test";
+  abi.StackPointerRegister = "sp";
+  abi.StackPointerSpace = "register";
+  for (unsigned index = 0; index < 8; ++index) {
+    notdec::bin2llvm::NativeAbiParamEntry input;
+    input.MinSize = 1;
+    input.MaxSize = 8;
+    input.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+    input.Storage.Name = "x" + std::to_string(index);
+    abi.Inputs.push_back(input);
+  }
+  notdec::bin2llvm::NativeAbiParamEntry output;
+  output.MinSize = 1;
+  output.MaxSize = 8;
+  output.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+  output.Storage.Name = "x0";
+  abi.Outputs.push_back(output);
+  for (unsigned index = 0; index < 8; ++index) {
+    notdec::bin2llvm::NativeAbiEffect killed;
+    killed.Kind = notdec::bin2llvm::NativeAbiEffectKind::KilledByCall;
+    killed.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+    killed.Storage.Name = "x" + std::to_string(index);
+    abi.Effects.push_back(killed);
+  }
+  for (unsigned index = 19; index <= 30; ++index) {
+    notdec::bin2llvm::NativeAbiEffect unaffected;
+    unaffected.Kind = notdec::bin2llvm::NativeAbiEffectKind::Unaffected;
+    unaffected.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+    unaffected.Storage.Name = "x" + std::to_string(index);
+    abi.Effects.push_back(unaffected);
+  }
+  {
+    notdec::bin2llvm::NativeAbiEffect unaffected;
+    unaffected.Kind = notdec::bin2llvm::NativeAbiEffectKind::Unaffected;
+    unaffected.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+    unaffected.Storage.Name = "sp";
+    abi.Effects.push_back(unaffected);
+  }
+  notdec::bin2llvm::attachNativeAbiMetadata(module, abi);
+}
+
+// KnownVarArg 外部调用的候选尾参槽（open(path, 0) 的 RDX）没有被调用点
+// 触碰时，Phase 1 必须把候选 call_in 裁掉，不能留成真实外部变参实参。
+bool testV7SingleEngineKnownVarArgPrunesUntouchedTailSlot() {
+  ScopedV7SingleEngineEnv env;
+  llvm::LLVMContext context;
+  llvm::Module module("v7-known-vararg-prune-rdx", context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAbiWithInputs(module, {"RDI", "RSI", "RDX"});
+  llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rsi = createRegisterGlobal(module, "RSI");
+  llvm::GlobalVariable *rdx = createRegisterGlobal(module, "RDX");
+  llvm::Function *open = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "open", module);
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "known_vararg_open_caller", module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", caller));
+    storeRegister(builder, rdi, llvm::ConstantInt::get(i64Type, 0x1000),
+                  "RDI");
+    storeRegister(builder, rsi, llvm::ConstantInt::get(i64Type, 0), "RSI");
+    builder.CreateCall(voidType, open);
+    builder.CreateRetVoid();
+  }
+  (void)rdx;
+
+  notdec::bin2llvm::NativeExternalPrototype openProto;
+  openProto.FixedArgs = 2;
+  openProto.VarArg = true;
+  notdec::bin2llvm::NativeLocalRegisterSSAOptions localOptions;
+  localOptions.ExternalPrototypes.emplace("open", openProto);
+  (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module, localOptions);
+
+  bool ok = true;
+  caller = module.getFunction("known_vararg_open_caller");
+  ok &= expect(caller != nullptr, "known vararg caller missing");
+  if (caller == nullptr) {
+    return false;
+  }
+  bool sawRdiCallIn = false;
+  bool sawRsiCallIn = false;
+  bool sawRdxCallIn = false;
+  for (llvm::Instruction &inst : llvm::instructions(*caller)) {
+    auto *call = llvm::dyn_cast<llvm::CallInst>(&inst);
+    if (call == nullptr) {
+      continue;
+    }
+    std::optional<notdec::bin2llvm::NativeRegisterBoundaryInfo> info =
+        notdec::bin2llvm::parseNativeRegisterBoundary(*call);
+    if (!info ||
+        info->Kind !=
+            notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn) {
+      continue;
+    }
+    if (info->Global == rdi) {
+      sawRdiCallIn = true;
+    } else if (info->Global == rsi) {
+      sawRsiCallIn = true;
+    } else if (info->Global == rdx) {
+      sawRdxCallIn = true;
+    }
+  }
+  ok &= expect(sawRdiCallIn && sawRsiCallIn,
+               "known vararg fixed call_in slots were lost");
+  ok &= expect(!sawRdxCallIn,
+               "untouched RDX vararg tail slot left a call_in node");
+
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteOptions rewriteOptions;
+  rewriteOptions.ExternalPrototypes = localOptions.ExternalPrototypes;
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module,
+                                                          rewriteOptions);
+  ok &= expect(summary.RemainingBoundaryNodes == 0,
+               "known vararg rewrite left boundary nodes");
+  caller = module.getFunction("known_vararg_open_caller");
+  ok &= expect(caller != nullptr, "rewritten known vararg caller missing");
+  if (caller != nullptr) {
+    ok &= expect(countRegisterLoads(*caller, "RDI") == 0 &&
+                     countRegisterLoads(*caller, "RSI") == 0 &&
+                     countRegisterLoads(*caller, "RDX") == 0,
+                 "known vararg caller left register reads after rewrite");
+  }
+  return ok && verifyOk(module,
+                        "module failed verifier after known vararg prune test");
+}
+
+// AArch64 帧指针序言把 gep(frame+80) -> ptrtoint 喂给 call_in(@x29)；
+// [frame+80] 是 x29 的 callee-saved 保存槽，不能被误判逃逸。
+bool testLocalSsaEffectSummaryFramePointerPtrToIntCallInNotEscape() {
+  llvm::LLVMContext context;
+  llvm::Module module("ssa-effect-fp-ptrtoint-call-in", context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAArch64SummaryAbi(module);
+  llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::Type *i8Type = llvm::Type::getInt8Ty(context);
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  auto *frameType = llvm::ArrayType::get(i8Type, 128);
+  llvm::GlobalVariable *x29 = createRegisterGlobal(module, "x29");
+  llvm::Function *callee = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "fp_prologue_target",
+      module);
+  llvm::Function *function = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "fp_prologue_caller",
+      module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", function));
+    llvm::Value *entryX29 = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, x29,
+        i64Type, 64, 0, nullptr, "x29.entry");
+    llvm::AllocaInst *frame =
+        builder.CreateAlloca(frameType, nullptr, "notdec_stack.native");
+    llvm::Value *saveSlot = builder.CreateInBoundsGEP(
+        frameType, frame, {builder.getInt64(0), builder.getInt64(80)},
+        "frame.save80");
+    builder.CreateStore(entryX29, saveSlot);
+    llvm::Value *framePtr = builder.CreateInBoundsGEP(
+        frameType, frame, {builder.getInt64(0), builder.getInt64(80)},
+        "frame.fp");
+    llvm::Value *framePtrInt =
+        builder.CreatePtrToInt(framePtr, i64Type, "frame.fp.int");
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn, x29,
+        i64Type, 64, 0, framePtrInt, "x29.call_in", 1);
+    llvm::CallInst *call = builder.CreateCall(voidType, callee);
+    notdec::bin2llvm::setNativeRegisterCallsiteId(*call, 1);
+    llvm::Value *reloaded =
+        builder.CreateLoad(i64Type, saveSlot, "x29.reload");
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, x29,
+        i64Type, 64, 0, reloaded, "x29.exit");
+    builder.CreateRetVoid();
+  }
+
+  notdec::bin2llvm::RegisterUnitMap units =
+      notdec::bin2llvm::collectRegisterUnits(module);
+  notdec::bin2llvm::AbiFacts abi =
+      notdec::bin2llvm::collectAbiFacts(module, units);
+  notdec::bin2llvm::LocalSsaEffectSummaryOptions options;
+  std::map<llvm::Function *, notdec::bin2llvm::FunctionSummaryFacts> facts =
+      notdec::bin2llvm::computeLocalSsaEffectSummary(module, units, abi,
+                                                     options);
+  bool ok = expectLocalSsaRegister(facts, "fp_prologue_caller", "x29", 0,
+                                   ~0ULL, 0, "frame pointer prologue");
+  notdec::bin2llvm::attachLocalSsaEffectSummaryMetadata(
+      module, facts, units, abi, options.IgnoredRegisters);
+  llvm::Function *rewritten = module.getFunction("fp_prologue_caller");
+  ok &= expect(rewritten != nullptr, "rewritten fp prologue missing");
+  if (rewritten != nullptr) {
+    ok &= expect(localSsaMetadataHasRegister(
+                     *rewritten, "notdec.register.summary.preserves", "x29"),
+                 "frame pointer prologue broke x29 preserve metadata");
+    ok &= expect(!localSsaMetadataHasRegister(
+                     *rewritten,
+                     "notdec.register.summary.may_use_entry", "x29"),
+                 "frame pointer prologue marked x29 may_use_entry");
+  }
+  return ok &&
+         verifyOk(module,
+                  "module failed verifier after frame pointer prologue test");
+}
+
+// select i1 %cond, i64 %x1.entry, i64 %x0.entry 写回 exit(@x0)：csel 是
+// 有条件计算，两个数据臂都被真实观察，x0 必须登记 may_use_entry。
+bool testLocalSsaEffectSummarySelectBothArmsUseEntry() {
+  llvm::LLVMContext context;
+  llvm::Module module("ssa-effect-select-both-arms", context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAArch64SummaryAbi(module);
+  llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::GlobalVariable *x0 = createRegisterGlobal(module, "x0");
+  llvm::GlobalVariable *x1 = createRegisterGlobal(module, "x1");
+  llvm::Function *function = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "select_entry_x0", module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", function));
+    llvm::Value *entryX0 = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, x0,
+        i64Type, 64, 0, nullptr, "x0.entry");
+    llvm::Value *entryX1 = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, x1,
+        i64Type, 64, 0, nullptr, "x1.entry");
+    llvm::Value *condition = builder.CreateICmpNE(
+        entryX1, llvm::ConstantInt::get(i64Type, 0), "cond");
+    llvm::Value *selected =
+        builder.CreateSelect(condition, entryX1, entryX0, "selected");
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, x0,
+        i64Type, 64, 0, selected, "x0.exit");
+    builder.CreateRetVoid();
+  }
+
+  notdec::bin2llvm::RegisterUnitMap units =
+      notdec::bin2llvm::collectRegisterUnits(module);
+  notdec::bin2llvm::AbiFacts abi =
+      notdec::bin2llvm::collectAbiFacts(module, units);
+  notdec::bin2llvm::LocalSsaEffectSummaryOptions options;
+  std::map<llvm::Function *, notdec::bin2llvm::FunctionSummaryFacts> facts =
+      notdec::bin2llvm::computeLocalSsaEffectSummary(module, units, abi,
+                                                     options);
+  bool ok = expectLocalSsaRegister(facts, "select_entry_x0", "x0", ~0ULL,
+                                   ~0ULL, ~0ULL, "select both arms");
+  notdec::bin2llvm::attachLocalSsaEffectSummaryMetadata(
+      module, facts, units, abi, options.IgnoredRegisters);
+  llvm::Function *rewritten = module.getFunction("select_entry_x0");
+  ok &= expect(rewritten != nullptr, "rewritten select entry missing");
+  if (rewritten != nullptr) {
+    ok &= expect(localSsaMetadataHasRegister(
+                     *rewritten,
+                     "notdec.register.summary.may_use_entry", "x0"),
+                 "select data arm lost x0 may_use_entry metadata");
+  }
+  return ok &&
+         verifyOk(module, "module failed verifier after select entry test");
+}
+
+// callee-saved 寄存器保存到非逃逸帧槽后，经拆位/phi/zext/shl/or disjoint
+// 重组重存回同一帧槽再恢复到 exit：必须保持 preserves 且 may_use_entry=false。
+bool testLocalSsaEffectSummaryDisjointOrFrameRestore() {
+  llvm::LLVMContext context;
+  llvm::Module module("ssa-effect-disjoint-or-restore", context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAArch64SummaryAbi(module);
+  llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::Type *i32Type = llvm::Type::getInt32Ty(context);
+  llvm::Type *i8Type = llvm::Type::getInt8Ty(context);
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  auto *frameType = llvm::ArrayType::get(i8Type, 128);
+  llvm::GlobalVariable *x27 = createRegisterGlobal(module, "x27");
+
+  llvm::Function *frameFunction = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "disjoint_or_frame_restore", module);
+  {
+    llvm::BasicBlock *entry =
+        llvm::BasicBlock::Create(context, "entry", frameFunction);
+    llvm::BasicBlock *loop =
+        llvm::BasicBlock::Create(context, "loop", frameFunction);
+    llvm::BasicBlock *exitBlock =
+        llvm::BasicBlock::Create(context, "exit", frameFunction);
+    llvm::IRBuilder<> builder(entry);
+    llvm::Value *entryX27 = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, x27,
+        i64Type, 64, 0, nullptr, "x27.entry");
+    llvm::AllocaInst *frame =
+        builder.CreateAlloca(frameType, nullptr, "notdec_stack.native");
+    llvm::Value *slot = builder.CreateInBoundsGEP(
+        frameType, frame, {builder.getInt64(0), builder.getInt64(16)},
+        "frame.save16");
+    builder.CreateStore(entryX27, slot);
+    llvm::Value *entryLo = builder.CreateTrunc(entryX27, i32Type,
+                                               "x27.entry.lo");
+    llvm::Value *entryHiShift = builder.CreateLShr(
+        entryX27, llvm::ConstantInt::get(i64Type, 32),
+        "x27.entry.hi.shift");
+    llvm::Value *entryHi =
+        builder.CreateTrunc(entryHiShift, i32Type, "x27.entry.hi");
+    builder.CreateBr(loop);
+
+    builder.SetInsertPoint(loop);
+    llvm::PHINode *loPhi =
+        builder.CreatePHI(i32Type, 2, "x27.lo.phi");
+    llvm::PHINode *hiPhi =
+        builder.CreatePHI(i32Type, 2, "x27.hi.phi");
+    llvm::Value *loaded =
+        builder.CreateLoad(i64Type, slot, "x27.reload");
+    llvm::Value *lo = builder.CreateTrunc(loaded, i32Type, "x27.lo");
+    llvm::Value *hiShift = builder.CreateLShr(
+        loaded, llvm::ConstantInt::get(i64Type, 32), "x27.hi.shift");
+    llvm::Value *hi = builder.CreateTrunc(hiShift, i32Type, "x27.hi");
+    loPhi->addIncoming(entryLo, entry);
+    loPhi->addIncoming(lo, loop);
+    hiPhi->addIncoming(entryHi, entry);
+    hiPhi->addIncoming(hi, loop);
+    llvm::Value *zextLo =
+        builder.CreateZExt(loPhi, i64Type, "x27.lo.zext");
+    llvm::Value *zextHi =
+        builder.CreateZExt(hiPhi, i64Type, "x27.hi.zext");
+    llvm::Value *shlHi = builder.CreateShl(
+        zextHi, llvm::ConstantInt::get(i64Type, 32), "x27.hi.shl");
+    llvm::Value *recombined =
+        builder.CreateOr(shlHi, zextLo, "x27.recombine",
+                         /*IsDisjoint=*/true);
+    builder.CreateStore(recombined, slot);
+    builder.CreateCondBr(llvm::ConstantInt::getFalse(context), loop,
+                         exitBlock);
+
+    builder.SetInsertPoint(exitBlock);
+    llvm::Value *final = builder.CreateLoad(i64Type, slot, "x27.final");
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, x27,
+        i64Type, 64, 0, final, "x27.exit");
+    builder.CreateRetVoid();
+  }
+
+  llvm::Function *directFunction = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "disjoint_or_direct_restore", module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", directFunction));
+    llvm::Value *entryX27 = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, x27,
+        i64Type, 64, 0, nullptr, "x27.direct.entry");
+    llvm::Value *lo = builder.CreateTrunc(entryX27, i32Type,
+                                          "x27.direct.lo");
+    llvm::Value *hiShift = builder.CreateLShr(
+        entryX27, llvm::ConstantInt::get(i64Type, 32),
+        "x27.direct.hi.shift");
+    llvm::Value *hi = builder.CreateTrunc(hiShift, i32Type,
+                                          "x27.direct.hi");
+    llvm::Value *zextLo =
+        builder.CreateZExt(lo, i64Type, "x27.direct.lo.zext");
+    llvm::Value *zextHi =
+        builder.CreateZExt(hi, i64Type, "x27.direct.hi.zext");
+    llvm::Value *shlHi = builder.CreateShl(
+        zextHi, llvm::ConstantInt::get(i64Type, 32),
+        "x27.direct.hi.shl");
+    llvm::Value *recombined =
+        builder.CreateOr(shlHi, zextLo, "x27.direct.recombine",
+                         /*IsDisjoint=*/true);
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, x27,
+        i64Type, 64, 0, recombined, "x27.direct.exit");
+    builder.CreateRetVoid();
+  }
+
+  notdec::bin2llvm::RegisterUnitMap units =
+      notdec::bin2llvm::collectRegisterUnits(module);
+  notdec::bin2llvm::AbiFacts abi =
+      notdec::bin2llvm::collectAbiFacts(module, units);
+  notdec::bin2llvm::LocalSsaEffectSummaryOptions options;
+  std::map<llvm::Function *, notdec::bin2llvm::FunctionSummaryFacts> facts =
+      notdec::bin2llvm::computeLocalSsaEffectSummary(module, units, abi,
+                                                     options);
+  bool ok = expectLocalSsaRegister(facts, "disjoint_or_frame_restore", "x27",
+                                   0, ~0ULL, 0, "disjoint or frame restore");
+  ok &= expectLocalSsaRegister(facts, "disjoint_or_direct_restore", "x27", 0,
+                               ~0ULL, 0, "disjoint or direct restore");
+  notdec::bin2llvm::attachLocalSsaEffectSummaryMetadata(
+      module, facts, units, abi, options.IgnoredRegisters);
+  for (llvm::StringRef name :
+       {"disjoint_or_frame_restore", "disjoint_or_direct_restore"}) {
+    llvm::Function *rewritten = module.getFunction(name);
+    ok &= expect(rewritten != nullptr,
+                 "rewritten disjoint_or function missing");
+    if (rewritten == nullptr) {
+      continue;
+    }
+    ok &= expect(localSsaMetadataHasRegister(
+                     *rewritten, "notdec.register.summary.preserves", "x27"),
+                 "disjoint_or restore broke x27 preserve metadata");
+    ok &= expect(!localSsaMetadataHasRegister(
+                     *rewritten,
+                     "notdec.register.summary.may_use_entry", "x27"),
+                 "disjoint_or restore marked x27 may_use_entry");
+  }
+  return ok &&
+         verifyOk(module, "module failed verifier after disjoint or test");
+}
+
 } // namespace
 
 int main() {
@@ -8128,5 +8541,9 @@ int main() {
   ok &= testV7SingleEngineExplicitCopyPreservesArgument();
   ok &= testLocalSsaEffectSummarySkipsCallsiteSpOwner();
   ok &= testLocalSsaEffectSummaryTailCallRestoreNotEntryUse();
+  ok &= testV7SingleEngineKnownVarArgPrunesUntouchedTailSlot();
+  ok &= testLocalSsaEffectSummaryFramePointerPtrToIntCallInNotEscape();
+  ok &= testLocalSsaEffectSummarySelectBothArmsUseEntry();
+  ok &= testLocalSsaEffectSummaryDisjointOrFrameRestore();
   return ok ? 0 : 1;
 }

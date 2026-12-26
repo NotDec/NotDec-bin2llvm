@@ -2744,10 +2744,6 @@ runNativeLocalRegisterSSA(llvm::Module &module,
           selectedSlots[call];
       selected.insert(selected.end(), shape.Inputs.begin(),
                       shape.Inputs.end());
-      if (!shape.VarArgInputs.empty()) {
-        selected.insert(selected.end(), shape.VarArgInputs.begin(),
-                        shape.VarArgInputs.end());
-      }
     }
     for (const auto &[call, slots] : indirectInputs) {
       if (call == nullptr) {
