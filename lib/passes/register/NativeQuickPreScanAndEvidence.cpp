@@ -778,6 +778,23 @@ struct EvidenceClassifier {
   }
 };
 
+std::optional<StackSlotKey>
+resolveFastNativeFrameSlot(llvm::Value *ptr, const llvm::DataLayout &dl) {
+  if (ptr == nullptr) {
+    return std::nullopt;
+  }
+  ptr = ptr->stripPointerCasts();
+  llvm::APInt offset(64, 0);
+  llvm::Value *base = ptr->stripAndAccumulateConstantOffsets(
+      dl, offset, /*AllowNonInbounds=*/true);
+  auto *alloca = llvm::dyn_cast_or_null<llvm::AllocaInst>(base);
+  if (alloca == nullptr || !alloca->hasName() ||
+      !alloca->getName().starts_with("notdec_stack.native")) {
+    return std::nullopt;
+  }
+  return StackSlotKey{alloca, offset.getSExtValue()};
+}
+
 struct LocalStackSlotHelper {
   const AbiFacts &Abi;
   llvm::GlobalVariable *StackPointer = nullptr;
@@ -906,7 +923,18 @@ struct LocalStackSlotHelper {
     if (function == nullptr || block == nullptr) {
       return stores;
     }
-    NativeStackAddressAnalysis &analysis = analysisFor(*function);
+    // With callsite_sp_offset present and a valid native frame origin, every
+    // expected stack slot is already expressed in notdec_stack.native
+    // coordinates, so direct alloca + constant-offset GEP resolution is
+    // equivalent to NativeStackAddressAnalysis without building the full
+    // per-block SP dataflow (which is very expensive on huge functions).
+    const bool useFastNativeFrame =
+        call.getMetadata("notdec.callsite_sp_offset") != nullptr &&
+        frameOriginFor(*function).has_value();
+    NativeStackAddressAnalysis *analysis =
+        useFastNativeFrame ? nullptr : &analysisFor(*function);
+    const llvm::DataLayout &dl =
+        function->getParent()->getDataLayout();
     auto scanBlock = [&](llvm::BasicBlock &scanBlock,
                          llvm::Instruction *start) -> bool {
       for (llvm::Instruction *cursor = start; cursor != nullptr;
@@ -920,12 +948,17 @@ struct LocalStackSlotHelper {
         if (store == nullptr) {
           continue;
         }
-        std::optional<NativeStackAddress> address =
-            analysis.addressForPointer(store->getPointerOperand());
-        if (!address) {
-          continue;
+        std::optional<StackSlotKey> storeKey;
+        if (useFastNativeFrame) {
+          storeKey = resolveFastNativeFrameSlot(
+              store->getPointerOperand(), dl);
+        } else {
+          std::optional<NativeStackAddress> address =
+              analysis->addressForPointer(store->getPointerOperand());
+          if (address) {
+            storeKey = keyFor(*address);
+          }
         }
-        std::optional<StackSlotKey> storeKey = keyFor(*address);
         if (!storeKey) {
           continue;
         }

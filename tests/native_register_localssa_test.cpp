@@ -6949,16 +6949,16 @@ bool testPruneUnselectedLocalCallInsRemovesOnlyExtraSlots() {
 struct ScopedV7SingleEngineEnv {
   std::optional<std::string> Previous;
   ScopedV7SingleEngineEnv() {
-    if (const char *value = ::getenv("NOTDEC_V7_SINGLE_ENGINE")) {
+    if (const char *value = ::getenv("NOTDEC_LEGACY_SUMMARY")) {
       Previous = value;
     }
-    ::setenv("NOTDEC_V7_SINGLE_ENGINE", "1", 1);
+    ::unsetenv("NOTDEC_LEGACY_SUMMARY");
   }
   ~ScopedV7SingleEngineEnv() {
     if (Previous.has_value()) {
-      ::setenv("NOTDEC_V7_SINGLE_ENGINE", Previous->c_str(), 1);
+      ::setenv("NOTDEC_LEGACY_SUMMARY", Previous->c_str(), 1);
     } else {
-      ::unsetenv("NOTDEC_V7_SINGLE_ENGINE");
+      ::unsetenv("NOTDEC_LEGACY_SUMMARY");
     }
   }
 };

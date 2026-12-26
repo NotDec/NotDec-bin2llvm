@@ -2369,6 +2369,40 @@ void markForwardedVarArgTailCallIns(
   }
 }
 
+std::vector<NativeRegisterCallInputSlot>
+parseVarArgTailInputsMetadata(const llvm::CallBase &call) {
+  std::vector<NativeRegisterCallInputSlot> slots;
+  llvm::MDNode *node = call.getMetadata("notdec.vararg_tail_inputs");
+  if (node == nullptr) {
+    return slots;
+  }
+  for (const llvm::MDOperand &operand : node->operands()) {
+    auto *text = llvm::dyn_cast_or_null<llvm::MDString>(operand.get());
+    if (text == nullptr) {
+      continue;
+    }
+    llvm::SmallVector<llvm::StringRef, 4> fields;
+    text->getString().split(fields, ',');
+    if (fields.size() != 4) {
+      continue;
+    }
+    uint64_t offsetBits = 0;
+    uint64_t sizeBits = 0;
+    if (fields[1].getAsInteger(10, offsetBits) ||
+        fields[2].getAsInteger(10, sizeBits)) {
+      continue;
+    }
+    NativeRegisterCallInputSlot slot;
+    slot.Kind = NativeRegisterCallInputSlotKind::Register;
+    slot.UnitName = fields[0].str();
+    slot.OffsetBits = static_cast<unsigned>(offsetBits);
+    slot.SizeBits = static_cast<unsigned>(sizeBits);
+    slot.Float = fields[3] == "1";
+    slots.push_back(std::move(slot));
+  }
+  return slots;
+}
+
 } // namespace
 
 NativeLocalRegisterSSASummary
@@ -2522,8 +2556,11 @@ runNativeLocalRegisterSSA(llvm::Module &module,
   std::vector<NativeRegisterCallInputSlot> evidenceSlots =
       unknownExternalEvidenceSlots(abi, module);
 
+  // Gen-7 single-engine is the default path when !options.UseLiveOutFacts.
+  // NOTDEC_LEGACY_SUMMARY=1 remains as a debugging escape hatch to force the
+  // legacy standalone summary path.
   const bool useV7SingleEngine =
-      (::getenv("NOTDEC_V7_SINGLE_ENGINE") != nullptr) &&
+      (::getenv("NOTDEC_LEGACY_SUMMARY") == nullptr) &&
       !options.UseLiveOutFacts;
   if (useV7SingleEngine) {
     // V7 单引擎：快速粗粒度 pre-scan 代替完整自底向上 summary，builder 先
@@ -2722,6 +2759,29 @@ runNativeLocalRegisterSSA(llvm::Module &module,
     printLocalTiming("evidence-shapes", localSecondsSince(tPhase));
     tPhase = std::chrono::steady_clock::now();
 
+    // V7: builder 在调用点形状推断之前运行，外部 vararg 尾巴是在这里才被
+    // 接受的。消费推断阶段挂在真实调用上的 !notdec.vararg_tail_inputs，
+    // 给对应 call_in 补上 !notdec.vararg_forwarded_entry（与 legacy builder
+    // 语义一致），随后清掉临时交接 metadata。
+    std::map<llvm::Function *, VarArgCallInIndex> varArgCallInIndices;
+    for (llvm::Function &function : module) {
+      if (function.isDeclaration()) {
+        continue;
+      }
+      for (llvm::Instruction &inst : llvm::instructions(function)) {
+        auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+        if (call == nullptr ||
+            call->getMetadata("notdec.vararg_tail_inputs") == nullptr) {
+          continue;
+        }
+        std::vector<NativeRegisterCallInputSlot> tailSlots =
+            parseVarArgTailInputsMetadata(*call);
+        markForwardedVarArgTailCallIns(*call, tailSlots,
+                                       varArgCallInIndices);
+        call->setMetadata("notdec.vararg_tail_inputs", nullptr);
+      }
+    }
+
     // 内部 vararg 的固定参数前缀必须来自 callee 精确的入口读事实。
     // V7 的 quick pre-scan 对外部未知调用保守标记了全部 ABI 输入寄存器，
     // 会让带未知外部调用的 callee 看起来读了 RDI..ZMM0 全部槽；这里在
@@ -2784,7 +2844,6 @@ runNativeLocalRegisterSSA(llvm::Module &module,
     std::map<const llvm::CallBase *,
              std::vector<NativeRegisterCallInputSlot>>
         internalVarArgSelectedSlots;
-    std::map<llvm::Function *, VarArgCallInIndex> varArgCallInIndices;
     for (const NativeRegisterExternalCallsite &callsite :
          evidenceSummary.ExternalCallsites) {
       if (callsite.Kind !=
