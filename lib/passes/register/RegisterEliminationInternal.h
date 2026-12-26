@@ -2098,4 +2098,21 @@ DeadInterfaceEliminationSummary runDeadInterfaceElimination(
     llvm::Module &module, const DeadInterfaceEliminationOptions &options,
     const std::function<void(llvm::Module &)> &simplifyCallback);
 
+struct LocalSsaEffectSummaryOptions {
+  std::set<std::string> IgnoredRegisters;
+  const NativeExternalPrototypeMap *Prototypes = nullptr;
+};
+std::map<llvm::Function *, FunctionSummaryFacts>
+computeLocalSsaEffectSummary(
+    llvm::Module &module,
+    const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
+    const AbiFacts &abi,
+    const LocalSsaEffectSummaryOptions &options);
+void attachLocalSsaEffectSummaryMetadata(
+    llvm::Module &module,
+    const std::map<llvm::Function *, FunctionSummaryFacts> &facts,
+    const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
+    const AbiFacts &abi,
+    const std::set<std::string> &ignoredRegisters);
+
 } // namespace notdec::bin2llvm

@@ -66,4 +66,15 @@
 - 修改 `lib/passes/register/NativeRegisterDemandAnalysis.cpp`（+145 / -39）：引入 `HardDemand` 与 `CurrentPropagationHard` 两级单调传播；对间接调用、未知外部/vararg 尾参、非 ABI/ReturnEntry 反灌以及 Tier 2 非 ABI `exit` 显式标 Soft；`processCallOut` 对非 ABI caller-saved 寄存器实施 Tier 2 三重强准入（Hard 观察 + Callee Must-Def `MayBeEntry==0` + 非纯 clobber/入口护栏）。
 - 验证：`native_register_demand_test`（103 项含 3 条新增单测）与 `native_register_interface_test`（132 项含 1 条端到端单测）全量 PASS。
 
-### Step 1-B2 / 1-C：大二进制实测验证（`fortune`/`python`/`vim`）与条件非 ABI 入口读 containment 评估（进行中）
+### Step 1-B2 / 1-C：第一阶段全量验收与黄金基线（✅ 已完成并提交于 `refactor-reg-analysis-v7` `34020eb`）
+- **Step 1-B2 (`3759b23`)**：新增 `HardEntryDemanded`/`HardLiveOut` 彻底杜绝 Soft 观察洗白为 Hard；新增 `exitFloatRegisterHasOnlyNonFloatClobberOrEntrySources`（带顶层缓存）与浮点 ABI 输出槽 Soft-only 混合路径护栏。
+- **Step 1-A 语义护栏修补 (`34020eb`)**：经 `clang22` smoke-14 `sem-equiv` 抓出 `Os/expr:c_strcasecmp`（被 `FUN_bd04` 级联将单标量返回裁成 `void`），将 DRFE 收紧为仅裁剪 `StructType` 多返回中的死字段与 `use_empty()` 死形参，绝不将普通单标量返回裁为 `void`。
+- **第一阶段实测黄金基线**：
+  - `vim`（`002` 快照）：`38,602 → 537 reads`（**-98.61%**；相对 `fa11fa5` 58,977 **-99.09%**），`unobserved=1`，LLVM 22 verify OK，`33.56s`。
+  - `python`（`002` 快照）：`4,849 → 850 reads`（**-82.5%**），`unobserved=42`（-98.9%），LLVM 22 verify OK，`31.09s`。
+  - `gcc13` 428 full clean：`428/428` verify OK、`unknown=4`、`reads=1300 → 990`（**-23.8%**，46s）。
+  - `gcc13-aarch64` `O1` 106 full clean：`106/106` verify OK、`unknown=0`、`reads=27`（28s）。
+  - `clang22` smoke-14 `sem-equiv`：56/56 `verify_ok=56`、`unknown=0`、`reads=86`；修补 `34020eb` 后 `Os/expr:c_strcasecmp` 恢复 `EQ`，**0 新增语义回归**。
+
+### Step 2-A：局部 SSA 值图上的零-State SCC 结构效应求解器（进行中）
+- 新增 `lib/passes/register/NativeLocalSsaEffectSummary.cpp`，直接在已化简的局部 range SSA 边界 IR（`entry`/`call_in`/`call_out`/`exit`）上按 CallGraph SCC 自底向上计算每函数×寄存器的 `(MayBeDefinedMask, MayBeEntryMask, MayUseEntryMask, NoReturn)`，完全零 per-block `State` 拷贝，并提供与旧 `!notdec.register.summary` 对拍校验能力与完备单测。

@@ -14,6 +14,84 @@ namespace notdec::bin2llvm {
 uint64_t canonicalizeRegisterPointerPhiLoads(
     llvm::Module &module,
     const std::map<llvm::GlobalVariable *, RegisterUnit> &units);
+
+// 本测试目标没有暴露 lib/ 私有 include 路径；这里镜像
+// RegisterEliminationInternal.h 里局部 SSA 效应摘要的公开数据结构与入口，
+// 布局与生产代码保持完全一致。
+struct SummaryRegisterFact {
+  bool MayUseEntry = false;
+  bool MayBeEntry = true;
+  bool MayBeDefined = false;
+  bool LiveOut = false;
+  llvm::APInt MayUseEntryMask;
+  llvm::APInt RawMayUseEntryMask;
+  llvm::APInt MayBeEntryMask;
+  llvm::APInt MayBeDefinedMask;
+  llvm::APInt LiveInMask;
+  llvm::APInt LiveOutMask;
+  llvm::APInt ReturnEntryMask;
+};
+
+struct FunctionSummaryFacts {
+  bool NoReturn = false;
+  std::map<std::string, SummaryRegisterFact> Registers;
+};
+
+struct AbiFacts {
+  std::set<std::string> Inputs;
+  std::vector<std::string> InputsInOrder;
+  struct RegisterSlot {
+    std::string UnitName;
+    std::string AbiName;
+    std::string MetaType;
+    unsigned OffsetBits = 0;
+    unsigned SizeBits = 0;
+  };
+  struct StackSlot {
+    std::string Space;
+    std::string MetaType;
+    uint64_t Offset = 0;
+    uint32_t MinSize = 0;
+    uint32_t MaxSize = 0;
+    uint32_t Align = 0;
+    size_t AbiIndex = 0;
+  };
+  std::vector<RegisterSlot> IntegerInputsInOrder;
+  std::vector<RegisterSlot> FloatInputsInOrder;
+  std::vector<StackSlot> StackInputsInOrder;
+  std::set<std::string> Outputs;
+  std::vector<std::string> OutputsInOrder;
+  std::vector<RegisterSlot> IntegerOutputsInOrder;
+  std::vector<RegisterSlot> FloatOutputsInOrder;
+  std::set<std::string> InternalParamRegisters;
+  std::set<std::string> InternalReturnRegisters;
+  std::set<std::string> Unaffected;
+  std::map<std::string, llvm::APInt> UnaffectedMasks;
+  std::set<std::string> KilledByCall;
+  std::string StackPointer;
+  uint64_t StackShift = 0;
+};
+
+struct LocalSsaEffectSummaryOptions {
+  std::set<std::string> IgnoredRegisters;
+  const NativeExternalPrototypeMap *Prototypes = nullptr;
+};
+
+AbiFacts
+collectAbiFacts(const llvm::Module &module,
+                const std::map<llvm::GlobalVariable *, RegisterUnit> &units);
+std::map<llvm::Function *, FunctionSummaryFacts>
+computeLocalSsaEffectSummary(
+    llvm::Module &module,
+    const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
+    const AbiFacts &abi,
+    const LocalSsaEffectSummaryOptions &options);
+void attachLocalSsaEffectSummaryMetadata(
+    llvm::Module &module,
+    const std::map<llvm::Function *, FunctionSummaryFacts> &facts,
+    const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
+    const AbiFacts &abi,
+    const std::set<std::string> &ignoredRegisters);
 } // namespace notdec::bin2llvm
 
 namespace {
@@ -5359,6 +5437,875 @@ bool testDominatedBitscanZeroGuardLoopHeaderNoLeak() {
                    "module failed verifier after loop-header bitscan test");
 }
 
+bool localSsaMaskEquals(const llvm::APInt &mask, uint64_t expected) {
+  if (mask.getBitWidth() == 0) {
+    return expected == 0;
+  }
+  if (mask.getBitWidth() < 64) {
+    uint64_t limit = (uint64_t(1) << mask.getBitWidth()) - 1;
+    return (mask.getZExtValue() & limit) == (expected & limit);
+  }
+  if (mask.getBitWidth() == 64) {
+    return mask.getZExtValue() == expected;
+  }
+  return false;
+}
+
+const notdec::bin2llvm::FunctionSummaryFacts *localSsaFunctionFacts(
+    const std::map<llvm::Function *,
+                   notdec::bin2llvm::FunctionSummaryFacts> &facts,
+    llvm::StringRef name) {
+  for (const auto &[function, entry] : facts) {
+    if (function != nullptr && function->getName() == name) {
+      return &entry;
+    }
+  }
+  return nullptr;
+}
+
+bool expectLocalSsaRegister(
+    const std::map<llvm::Function *,
+                   notdec::bin2llvm::FunctionSummaryFacts> &facts,
+    llvm::StringRef functionName, llvm::StringRef registerName,
+    uint64_t expectedDef, uint64_t expectedEntry, uint64_t expectedUse,
+    const char *label) {
+  const notdec::bin2llvm::FunctionSummaryFacts *functionFacts =
+      localSsaFunctionFacts(facts, functionName);
+  std::string prefix =
+      std::string(label) + " " + functionName.str() + " " + registerName.str();
+  if (!expect(functionFacts != nullptr, (prefix + " facts missing").c_str())) {
+    return false;
+  }
+  auto regIt = functionFacts->Registers.find(registerName.str());
+  if (!expect(regIt != functionFacts->Registers.end(),
+              (prefix + " register facts missing").c_str())) {
+    return false;
+  }
+  const notdec::bin2llvm::SummaryRegisterFact &reg = regIt->second;
+  bool ok = true;
+  ok &= expect(localSsaMaskEquals(reg.MayBeDefinedMask, expectedDef),
+               (prefix + " MayBeDefined mismatch").c_str());
+  ok &= expect(localSsaMaskEquals(reg.MayBeEntryMask, expectedEntry),
+               (prefix + " MayBeEntry mismatch").c_str());
+  ok &= expect(localSsaMaskEquals(reg.MayUseEntryMask, expectedUse),
+               (prefix + " MayUseEntry mismatch").c_str());
+  return ok;
+}
+
+bool localSsaMetadataHasRegister(llvm::Function &function,
+                                 llvm::StringRef metadataName,
+                                 llvm::StringRef registerName) {
+  llvm::MDNode *metadata = function.getMetadata(metadataName);
+  if (metadata == nullptr) {
+    return false;
+  }
+  std::string wanted = ("name=" + registerName).str();
+  for (const llvm::MDOperand &operand : metadata->operands()) {
+    auto *node = llvm::dyn_cast_or_null<llvm::MDNode>(operand.get());
+    if (node == nullptr || node->getNumOperands() != 1) {
+      continue;
+    }
+    auto *text =
+        llvm::dyn_cast_or_null<llvm::MDString>(node->getOperand(0).get());
+    if (text != nullptr && text->getString() == wanted) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool localSsaSummaryHasField(llvm::Function &function,
+                             llvm::StringRef registerName,
+                             llvm::StringRef field) {
+  llvm::MDNode *metadata = function.getMetadata("notdec.register.summary");
+  if (metadata == nullptr) {
+    return false;
+  }
+  std::string wanted = ("name=" + registerName).str();
+  for (const llvm::MDOperand &operand : metadata->operands()) {
+    auto *node = llvm::dyn_cast_or_null<llvm::MDNode>(operand.get());
+    if (node == nullptr) {
+      continue;
+    }
+    bool nameMatch = false;
+    bool fieldMatch = false;
+    for (const llvm::MDOperand &sub : node->operands()) {
+      auto *text = llvm::dyn_cast_or_null<llvm::MDString>(sub.get());
+      if (text == nullptr) {
+        continue;
+      }
+      if (text->getString() == wanted) {
+        nameMatch = true;
+      }
+      if (text->getString() == field) {
+        fieldMatch = true;
+      }
+    }
+    if (nameMatch && fieldMatch) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool testLocalSsaEffectSummaryBasicDefAndPassthrough() {
+  llvm::LLVMContext context;
+  llvm::Module module("ssa-effect-basic", context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAbi(module);
+  llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  llvm::GlobalVariable *rbx = createRegisterGlobal(module, "RBX");
+
+  llvm::Function *passThrough = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "effect_passthrough_rdi", module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", passThrough));
+    llvm::Value *entryRdi = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, rdi,
+        i64Type, 64, 0, nullptr, "RDI.entry");
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, rdi,
+        i64Type, 64, 0, entryRdi, "RDI.exit");
+    builder.CreateRetVoid();
+  }
+
+  llvm::Function *defineRax = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "effect_define_rax",
+      module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", defineRax));
+    llvm::Value *entryRdi = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, rdi,
+        i64Type, 64, 0, nullptr, "RDI.entry");
+    llvm::Value *loadedRbx =
+        loadRegister(builder, rbx, "RBX", "rbx.direct.read");
+    llvm::Value *sum =
+        builder.CreateAdd(entryRdi, loadedRbx, "define.rax");
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, rax,
+        i64Type, 64, 0, sum, "RAX.exit");
+    builder.CreateRetVoid();
+  }
+
+  notdec::bin2llvm::RegisterUnitMap units =
+      notdec::bin2llvm::collectRegisterUnits(module);
+  notdec::bin2llvm::AbiFacts abi =
+      notdec::bin2llvm::collectAbiFacts(module, units);
+  notdec::bin2llvm::LocalSsaEffectSummaryOptions options;
+  std::map<llvm::Function *, notdec::bin2llvm::FunctionSummaryFacts> facts =
+      notdec::bin2llvm::computeLocalSsaEffectSummary(module, units, abi,
+                                                     options);
+
+  bool ok = true;
+  ok &= expectLocalSsaRegister(facts, "effect_passthrough_rdi", "RDI", 0,
+                               ~0ULL, 0, "passthrough");
+  ok &= expectLocalSsaRegister(facts, "effect_passthrough_rdi", "RAX", 0,
+                               ~0ULL, 0, "passthrough");
+  ok &= expectLocalSsaRegister(facts, "effect_define_rax", "RDI", 0, ~0ULL,
+                               ~0ULL, "define");
+  ok &= expectLocalSsaRegister(facts, "effect_define_rax", "RAX", ~0ULL, 0, 0,
+                               "define");
+  ok &= expectLocalSsaRegister(facts, "effect_define_rax", "RBX", 0, ~0ULL,
+                               ~0ULL, "define");
+  const notdec::bin2llvm::FunctionSummaryFacts *passFacts =
+      localSsaFunctionFacts(facts, "effect_passthrough_rdi");
+  const notdec::bin2llvm::FunctionSummaryFacts *defineFacts =
+      localSsaFunctionFacts(facts, "effect_define_rax");
+  ok &= expect(passFacts != nullptr && defineFacts != nullptr,
+               "basic effect summary function facts missing");
+  if (passFacts != nullptr) {
+    ok &= expect(!passFacts->NoReturn,
+                 "passthrough function was marked noreturn");
+  }
+  if (defineFacts != nullptr) {
+    ok &= expect(!defineFacts->NoReturn, "define function was marked noreturn");
+  }
+
+  notdec::bin2llvm::attachLocalSsaEffectSummaryMetadata(
+      module, facts, units, abi, options.IgnoredRegisters);
+  llvm::Function *rewrittenPass = module.getFunction("effect_passthrough_rdi");
+  llvm::Function *rewrittenDefine = module.getFunction("effect_define_rax");
+  ok &= expect(rewrittenPass != nullptr && rewrittenDefine != nullptr,
+               "basic effect summary rewritten functions missing");
+  if (rewrittenPass != nullptr) {
+    ok &= expect(!localSsaMetadataHasRegister(
+                     *rewrittenPass, "notdec.register.summary.may_use_entry",
+                     "RDI"),
+                 "passthrough RDI was reported as may_use_entry");
+    ok &= expect(localSsaMetadataHasRegister(
+                     *rewrittenPass, "notdec.register.summary.preserves",
+                     "RDI"),
+                 "passthrough RDI was not reported as preserved");
+    ok &= expect(localSsaSummaryHasField(*rewrittenPass, "RDI",
+                                         "may_be_entry=true"),
+                 "passthrough RDI summary lost may_be_entry");
+    ok &= expect(
+        rewrittenPass->getMetadata("notdec.register.summary.noreturn") ==
+            nullptr,
+        "passthrough function got noreturn metadata");
+  }
+  if (rewrittenDefine != nullptr) {
+    ok &= expect(localSsaMetadataHasRegister(
+                     *rewrittenDefine,
+                     "notdec.register.summary.may_use_entry", "RDI"),
+                 "define function RDI was not reported as may_use_entry");
+    ok &= expect(localSsaMetadataHasRegister(
+                     *rewrittenDefine,
+                     "notdec.register.summary.may_use_entry", "RBX"),
+                 "define function RBX direct read was not may_use_entry");
+    ok &= expect(localSsaMetadataHasRegister(
+                     *rewrittenDefine, "notdec.register.summary.modifies",
+                     "RAX"),
+                 "define function RAX was not reported as modified");
+    ok &= expect(localSsaSummaryHasField(*rewrittenDefine, "RAX",
+                                         "may_be_defined=true"),
+                 "define function RAX summary lost may_be_defined");
+  }
+  return ok &&
+         verifyOk(module, "module failed verifier after basic effect summary");
+}
+
+bool testLocalSsaEffectSummaryPartialWriteAndBranchMerge() {
+  llvm::LLVMContext context;
+  llvm::Module module("ssa-effect-partial-merge", context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAbi(module);
+  llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::Type *i32Type = llvm::Type::getInt32Ty(context);
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+
+  llvm::Function *partial = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "effect_partial_write_rax", module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", partial));
+    llvm::Value *entryRdi = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, rdi,
+        i64Type, 64, 0, nullptr, "RDI.entry");
+    llvm::Value *low32 = builder.CreateTrunc(entryRdi, i32Type, "low32");
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, rax,
+        i32Type, 32, 0, low32, "RAX.low32.exit");
+    builder.CreateRetVoid();
+  }
+
+  llvm::Function *branchMerge = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "effect_branch_merge_phi", module);
+  {
+    llvm::BasicBlock *entry =
+        llvm::BasicBlock::Create(context, "entry", branchMerge);
+    llvm::BasicBlock *left =
+        llvm::BasicBlock::Create(context, "left", branchMerge);
+    llvm::BasicBlock *right =
+        llvm::BasicBlock::Create(context, "right", branchMerge);
+    llvm::BasicBlock *merge =
+        llvm::BasicBlock::Create(context, "merge", branchMerge);
+    llvm::IRBuilder<> builder(entry);
+    llvm::Value *entryRdi = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, rdi,
+        i64Type, 64, 0, nullptr, "RDI.entry");
+    llvm::Value *condition = builder.CreateICmpNE(
+        entryRdi, llvm::ConstantInt::get(i64Type, 0), "condition");
+    builder.CreateCondBr(condition, left, right);
+
+    builder.SetInsertPoint(left);
+    llvm::Value *leftValue =
+        builder.CreateAdd(entryRdi, llvm::ConstantInt::get(i64Type, 11),
+                          "left.value");
+    builder.CreateBr(merge);
+
+    builder.SetInsertPoint(right);
+    builder.CreateBr(merge);
+
+    builder.SetInsertPoint(merge);
+    llvm::PHINode *phi = builder.CreatePHI(i64Type, 2, "merged.value");
+    phi->addIncoming(leftValue, left);
+    phi->addIncoming(entryRdi, right);
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, rdi,
+        i64Type, 64, 0, phi, "RDI.exit");
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, rax,
+        i64Type, 64, 0, phi, "RAX.exit");
+    builder.CreateRetVoid();
+  }
+
+  notdec::bin2llvm::RegisterUnitMap units =
+      notdec::bin2llvm::collectRegisterUnits(module);
+  notdec::bin2llvm::AbiFacts abi =
+      notdec::bin2llvm::collectAbiFacts(module, units);
+  notdec::bin2llvm::LocalSsaEffectSummaryOptions options;
+  std::map<llvm::Function *, notdec::bin2llvm::FunctionSummaryFacts> facts =
+      notdec::bin2llvm::computeLocalSsaEffectSummary(module, units, abi,
+                                                     options);
+
+  bool ok = true;
+  ok &= expectLocalSsaRegister(facts, "effect_partial_write_rax", "RAX",
+                               0xFFFFFFFFULL, 0xFFFFFFFF00000000ULL, 0,
+                               "partial write");
+  ok &= expectLocalSsaRegister(facts, "effect_partial_write_rax", "RDI", 0,
+                               ~0ULL, 0xFFFFFFFFULL, "partial write");
+  ok &= expectLocalSsaRegister(facts, "effect_branch_merge_phi", "RDI",
+                               ~0ULL, ~0ULL, ~0ULL, "branch merge");
+  ok &= expectLocalSsaRegister(facts, "effect_branch_merge_phi", "RAX",
+                               ~0ULL, 0, 0, "branch merge");
+
+  notdec::bin2llvm::attachLocalSsaEffectSummaryMetadata(
+      module, facts, units, abi, options.IgnoredRegisters);
+  llvm::Function *rewrittenPartial =
+      module.getFunction("effect_partial_write_rax");
+  llvm::Function *rewrittenMerge =
+      module.getFunction("effect_branch_merge_phi");
+  ok &= expect(rewrittenPartial != nullptr && rewrittenMerge != nullptr,
+               "partial/merge rewritten functions missing");
+  if (rewrittenPartial != nullptr) {
+    ok &= expect(
+        localSsaSummaryHasField(*rewrittenPartial, "RAX",
+                                "may_be_entry=true"),
+        "partial write RAX summary lost high-half may_be_entry");
+    ok &= expect(
+        localSsaSummaryHasField(*rewrittenPartial, "RAX",
+                                "may_be_defined=true"),
+        "partial write RAX summary lost low-half may_be_defined");
+    ok &= expect(!localSsaMetadataHasRegister(
+                     *rewrittenPartial,
+                     "notdec.register.summary.may_use_entry", "RAX"),
+                 "partial write RAX was reported as may_use_entry");
+  }
+  if (rewrittenMerge != nullptr) {
+    ok &= expect(localSsaMetadataHasRegister(
+                     *rewrittenMerge, "notdec.register.summary.may_use_entry",
+                     "RDI"),
+                 "branch merge RDI was not reported as may_use_entry");
+    ok &= expect(localSsaMetadataHasRegister(
+                     *rewrittenMerge, "notdec.register.summary.modifies",
+                     "RAX"),
+                 "branch merge RAX was not reported as modified");
+  }
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after partial write/branch merge");
+}
+
+bool testLocalSsaEffectSummaryCalleeSavedFrameSaveRestoreNotEntryUse() {
+  llvm::LLVMContext context;
+  llvm::Module module("ssa-effect-callee-saved", context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAbi(module);
+  llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::Type *i8Type = llvm::Type::getInt8Ty(context);
+  llvm::PointerType *ptrType = llvm::PointerType::get(context, 0);
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  auto *frameType = llvm::ArrayType::get(i8Type, 160);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rbx = createRegisterGlobal(module, "RBX");
+  (void)rdi;
+  auto *frameIndex = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "effect_frame_dynamic_index");
+  llvm::FunctionCallee escapeFrame = module.getOrInsertFunction(
+      "effect_escape_frame",
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {ptrType},
+                              false));
+
+  llvm::Function *roundTrip = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "callee_saved_dynamic_escape", module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", roundTrip));
+    llvm::Value *entryRbx = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, rbx,
+        i64Type, 64, 0, nullptr, "RBX.entry");
+    llvm::AllocaInst *frame = builder.CreateAlloca(
+        frameType, nullptr, "notdec_stack.native.saved");
+    llvm::Value *slot = builder.CreateInBoundsGEP(
+        frameType, frame, {builder.getInt64(0), builder.getInt64(64)},
+        "frame.save64");
+    builder.CreateStore(entryRbx, slot);
+    llvm::Value *dynamicIndex =
+        builder.CreateLoad(i64Type, frameIndex, "frame.dynamic.index");
+    llvm::Value *dynamicSlot = builder.CreateInBoundsGEP(
+        frameType, frame, {builder.getInt64(0), dynamicIndex}, "frame.dynamic");
+    builder.CreateCall(escapeFrame, {dynamicSlot});
+    llvm::Value *reloaded =
+        builder.CreateLoad(i64Type, slot, "frame.reload64");
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, rbx,
+        i64Type, 64, 0, reloaded, "RBX.exit");
+    builder.CreateRetVoid();
+  }
+
+  llvm::Function *storeOnly = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "callee_saved_store_only_high_offset", module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", storeOnly));
+    llvm::Value *entryRbx = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, rbx,
+        i64Type, 64, 0, nullptr, "RBX.entry");
+    llvm::AllocaInst *frame = builder.CreateAlloca(
+        frameType, nullptr, "notdec_stack.native.forwarded");
+    llvm::Value *slot = builder.CreateInBoundsGEP(
+        frameType, frame, {builder.getInt64(0), builder.getInt64(96)},
+        "frame.save96");
+    builder.CreateStore(entryRbx, slot);
+    llvm::Value *dynamicIndex =
+        builder.CreateLoad(i64Type, frameIndex, "frame.dynamic.index");
+    llvm::Value *dynamicSlot = builder.CreateInBoundsGEP(
+        frameType, frame, {builder.getInt64(0), dynamicIndex}, "frame.dynamic");
+    builder.CreateCall(escapeFrame, {dynamicSlot});
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, rbx,
+        i64Type, 64, 0, entryRbx, "RBX.exit");
+    builder.CreateRetVoid();
+  }
+
+  llvm::Function *exactEscape = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "callee_saved_exact_escaped_slot", module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", exactEscape));
+    llvm::Value *entryRbx = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, rbx,
+        i64Type, 64, 0, nullptr, "RBX.entry");
+    llvm::AllocaInst *frame = builder.CreateAlloca(
+        frameType, nullptr, "notdec_stack.native.escaped");
+    llvm::Value *slot = builder.CreateInBoundsGEP(
+        frameType, frame, {builder.getInt64(0), builder.getInt64(32)},
+        "frame.save32");
+    builder.CreateStore(entryRbx, slot);
+    builder.CreateCall(escapeFrame, {slot});
+    llvm::Value *reloaded =
+        builder.CreateLoad(i64Type, slot, "frame.reload32");
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, rbx,
+        i64Type, 64, 0, reloaded, "RBX.exit");
+    builder.CreateRetVoid();
+  }
+
+  notdec::bin2llvm::RegisterUnitMap units =
+      notdec::bin2llvm::collectRegisterUnits(module);
+  notdec::bin2llvm::AbiFacts abi =
+      notdec::bin2llvm::collectAbiFacts(module, units);
+  notdec::bin2llvm::LocalSsaEffectSummaryOptions options;
+  std::map<llvm::Function *, notdec::bin2llvm::FunctionSummaryFacts> facts =
+      notdec::bin2llvm::computeLocalSsaEffectSummary(module, units, abi,
+                                                     options);
+
+  bool ok = true;
+  ok &= expectLocalSsaRegister(facts, "callee_saved_dynamic_escape", "RBX", 0,
+                               ~0ULL, 0, "callee-saved dynamic escape");
+  ok &= expectLocalSsaRegister(facts, "callee_saved_store_only_high_offset",
+                               "RBX", 0, ~0ULL, 0,
+                               "callee-saved store-only high offset");
+  ok &= expectLocalSsaRegister(facts, "callee_saved_exact_escaped_slot",
+                               "RBX", ~0ULL, 0, ~0ULL,
+                               "callee-saved exact escape");
+
+  notdec::bin2llvm::attachLocalSsaEffectSummaryMetadata(
+      module, facts, units, abi, options.IgnoredRegisters);
+  llvm::Function *rewrittenRoundTrip =
+      module.getFunction("callee_saved_dynamic_escape");
+  llvm::Function *rewrittenStoreOnly =
+      module.getFunction("callee_saved_store_only_high_offset");
+  llvm::Function *rewrittenExact =
+      module.getFunction("callee_saved_exact_escaped_slot");
+  ok &= expect(rewrittenRoundTrip != nullptr && rewrittenStoreOnly != nullptr &&
+                   rewrittenExact != nullptr,
+               "callee-saved rewritten functions missing");
+  if (rewrittenRoundTrip != nullptr) {
+    ok &= expect(!localSsaMetadataHasRegister(
+                     *rewrittenRoundTrip,
+                     "notdec.register.summary.may_use_entry", "RBX"),
+                 "dynamic escape frame save slot made RBX may_use_entry");
+    ok &= expect(localSsaMetadataHasRegister(
+                     *rewrittenRoundTrip,
+                     "notdec.register.summary.preserves", "RBX"),
+                 "callee-saved round-trip RBX was not reported as preserved");
+  }
+  if (rewrittenStoreOnly != nullptr) {
+    ok &= expect(!localSsaMetadataHasRegister(
+                     *rewrittenStoreOnly,
+                     "notdec.register.summary.may_use_entry", "RBX"),
+                 "store-only frame save slot made RBX may_use_entry");
+  }
+  if (rewrittenExact != nullptr) {
+    ok &= expect(localSsaMetadataHasRegister(
+                     *rewrittenExact,
+                     "notdec.register.summary.may_use_entry", "RBX"),
+                 "exact escaped frame slot did not report RBX may_use_entry");
+    ok &= expect(localSsaMetadataHasRegister(
+                     *rewrittenExact, "notdec.register.summary.modifies",
+                     "RBX"),
+                 "exact escaped frame slot did not report RBX modified");
+  }
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after callee-saved frame test");
+}
+
+bool testLocalSsaEffectSummaryRecursiveSccAndTransitiveMayUseEntry() {
+  llvm::LLVMContext context;
+  llvm::Module module("ssa-effect-recursive-scc", context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAbi(module);
+  llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+
+  auto emitRdiCall = [&](llvm::IRBuilder<> &builder, llvm::Function *callee,
+                         llvm::Value *pre, uint64_t callsiteId,
+                         llvm::StringRef suffix) {
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn, rdi,
+        i64Type, 64, 0, pre, std::string(suffix) + ".call_in",
+        callsiteId);
+    llvm::CallInst *call = builder.CreateCall(callee);
+    notdec::bin2llvm::setNativeRegisterCallsiteId(*call, callsiteId);
+    return notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallOut, rdi,
+        i64Type, 64, 0, pre, std::string(suffix) + ".call_out",
+        callsiteId);
+  };
+
+  llvm::Function *leaf = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "scc_leaf_use", module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", leaf));
+    llvm::Value *entryRdi = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, rdi,
+        i64Type, 64, 0, nullptr, "leaf.RDI.entry");
+    llvm::Value *sum =
+        builder.CreateAdd(entryRdi, llvm::ConstantInt::get(i64Type, 1),
+                          "leaf.sum");
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, rax,
+        i64Type, 64, 0, sum, "leaf.RAX.exit");
+    builder.CreateRetVoid();
+  }
+
+  llvm::Function *middle = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "scc_middle_call", module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", middle));
+    llvm::Value *entryRdi = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, rdi,
+        i64Type, 64, 0, nullptr, "middle.RDI.entry");
+    llvm::Value *post = emitRdiCall(builder, leaf, entryRdi, 1, "middle");
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, rdi,
+        i64Type, 64, 0, post, "middle.RDI.exit");
+    builder.CreateRetVoid();
+  }
+
+  llvm::Function *top = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "scc_top_call", module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", top));
+    llvm::Value *entryRdi = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, rdi,
+        i64Type, 64, 0, nullptr, "top.RDI.entry");
+    llvm::Value *post = emitRdiCall(builder, middle, entryRdi, 1, "top");
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, rdi,
+        i64Type, 64, 0, post, "top.RDI.exit");
+    builder.CreateRetVoid();
+  }
+
+  llvm::Function *mutualA = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "mutual_a", module);
+  llvm::Function *mutualB = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "mutual_b", module);
+  llvm::Function *mutualC = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "mutual_c", module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", mutualA));
+    llvm::Value *entryRdi = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, rdi,
+        i64Type, 64, 0, nullptr, "a.RDI.entry");
+    llvm::Value *sum =
+        builder.CreateAdd(entryRdi, llvm::ConstantInt::get(i64Type, 5),
+                          "a.base.use");
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, rax,
+        i64Type, 64, 0, sum, "a.RAX.exit");
+    llvm::Value *post = emitRdiCall(builder, mutualB, entryRdi, 1, "a");
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, rdi,
+        i64Type, 64, 0, post, "a.RDI.exit");
+    builder.CreateRetVoid();
+  }
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", mutualB));
+    llvm::Value *entryRdi = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, rdi,
+        i64Type, 64, 0, nullptr, "b.RDI.entry");
+    llvm::Value *post = emitRdiCall(builder, mutualC, entryRdi, 1, "b");
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, rdi,
+        i64Type, 64, 0, post, "b.RDI.exit");
+    builder.CreateRetVoid();
+  }
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", mutualC));
+    llvm::Value *entryRdi = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, rdi,
+        i64Type, 64, 0, nullptr, "c.RDI.entry");
+    llvm::Value *post = emitRdiCall(builder, mutualA, entryRdi, 1, "c");
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, rdi,
+        i64Type, 64, 0, post, "c.RDI.exit");
+    builder.CreateRetVoid();
+  }
+
+  llvm::Function *selfRecursive = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "self_recursive_use",
+      module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", selfRecursive));
+    llvm::Value *entryRdi = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, rdi,
+        i64Type, 64, 0, nullptr, "self.RDI.entry");
+    llvm::Value *post =
+        emitRdiCall(builder, selfRecursive, entryRdi, 1, "self");
+    llvm::Value *sum =
+        builder.CreateAdd(post, llvm::ConstantInt::get(i64Type, 3),
+                          "self.sum");
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, rax,
+        i64Type, 64, 0, sum, "self.RAX.exit");
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, rdi,
+        i64Type, 64, 0, post, "self.RDI.exit");
+    builder.CreateRetVoid();
+  }
+
+  notdec::bin2llvm::RegisterUnitMap units =
+      notdec::bin2llvm::collectRegisterUnits(module);
+  notdec::bin2llvm::AbiFacts abi =
+      notdec::bin2llvm::collectAbiFacts(module, units);
+  notdec::bin2llvm::LocalSsaEffectSummaryOptions options;
+  std::map<llvm::Function *, notdec::bin2llvm::FunctionSummaryFacts> facts =
+      notdec::bin2llvm::computeLocalSsaEffectSummary(module, units, abi,
+                                                     options);
+
+  bool ok = true;
+  for (llvm::StringRef name :
+       {"scc_leaf_use", "scc_middle_call", "scc_top_call", "mutual_a",
+        "mutual_b", "mutual_c", "self_recursive_use"}) {
+    ok &= expectLocalSsaRegister(facts, name, "RDI", 0, ~0ULL, ~0ULL,
+                                 "transitive/recursive may_use_entry");
+  }
+  ok &= expectLocalSsaRegister(facts, "scc_leaf_use", "RAX", ~0ULL, 0, 0,
+                               "scc leaf");
+  ok &= expectLocalSsaRegister(facts, "mutual_a", "RAX", ~0ULL, 0, 0,
+                               "mutual base");
+  ok &= expectLocalSsaRegister(facts, "self_recursive_use", "RAX", ~0ULL, 0,
+                               0, "self recursive");
+
+  notdec::bin2llvm::attachLocalSsaEffectSummaryMetadata(
+      module, facts, units, abi, options.IgnoredRegisters);
+  for (llvm::StringRef name :
+       {"scc_leaf_use", "scc_middle_call", "scc_top_call", "mutual_a",
+        "mutual_b", "mutual_c", "self_recursive_use"}) {
+    llvm::Function *rewritten = module.getFunction(name);
+    ok &= expect(rewritten != nullptr,
+                 "recursive SCC rewritten function missing");
+    if (rewritten != nullptr) {
+      ok &= expect(localSsaMetadataHasRegister(
+                       *rewritten, "notdec.register.summary.may_use_entry",
+                       "RDI"),
+                   "recursive SCC RDI was not reported as may_use_entry");
+    }
+  }
+  return ok && verifyOk(module,
+                        "module failed verifier after recursive SCC test");
+}
+
+bool testLocalSsaEffectSummaryExternalCallClobberAndNoReturn() {
+  llvm::LLVMContext context;
+  llvm::Module module("ssa-effect-external-noreturn", context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAbi(module);
+  llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  llvm::GlobalVariable *rbx = createRegisterGlobal(module, "RBX");
+  llvm::Function *external = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "effect_unknown_external",
+      module);
+
+  llvm::Function *clobber = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "effect_external_clobber", module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", clobber));
+    llvm::Value *entryRax = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, rax,
+        i64Type, 64, 0, nullptr, "RAX.entry");
+    llvm::Value *entryRbx = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, rbx,
+        i64Type, 64, 0, nullptr, "RBX.entry");
+    llvm::Value *entryRdi = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, rdi,
+        i64Type, 64, 0, nullptr, "RDI.entry");
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn, rdi,
+        i64Type, 64, 0, entryRdi, "RDI.call_in", 1);
+    llvm::CallInst *call = builder.CreateCall(external);
+    notdec::bin2llvm::setNativeRegisterCallsiteId(*call, 1);
+    llvm::Value *postRax = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallOut, rax,
+        i64Type, 64, 0, entryRax, "RAX.call_out", 1);
+    llvm::Value *postRbx = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallOut, rbx,
+        i64Type, 64, 0, entryRbx, "RBX.call_out", 1);
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, rax,
+        i64Type, 64, 0, postRax, "RAX.exit");
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, rbx,
+        i64Type, 64, 0, postRbx, "RBX.exit");
+    builder.CreateRetVoid();
+  }
+
+  llvm::Function *noReturn = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "effect_no_return_wrapper",
+      module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", noReturn));
+    llvm::Value *entryRdi = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, rdi,
+        i64Type, 64, 0, nullptr, "no_return.RDI.entry");
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn, rdi,
+        i64Type, 64, 0, entryRdi, "no_return.RDI.call_in", 1);
+    llvm::CallInst *call = builder.CreateCall(external);
+    notdec::bin2llvm::setNativeRegisterCallsiteId(*call, 1);
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, rax,
+        i64Type, 64, 0, entryRdi, "no_return.RAX.exit");
+    builder.CreateUnreachable();
+  }
+
+  notdec::bin2llvm::RegisterUnitMap units =
+      notdec::bin2llvm::collectRegisterUnits(module);
+  notdec::bin2llvm::AbiFacts abi =
+      notdec::bin2llvm::collectAbiFacts(module, units);
+  notdec::bin2llvm::LocalSsaEffectSummaryOptions options;
+  std::map<llvm::Function *, notdec::bin2llvm::FunctionSummaryFacts> facts =
+      notdec::bin2llvm::computeLocalSsaEffectSummary(module, units, abi,
+                                                     options);
+
+  bool ok = true;
+  ok &= expectLocalSsaRegister(facts, "effect_external_clobber", "RAX",
+                               ~0ULL, 0, 0, "external clobber");
+  ok &= expectLocalSsaRegister(facts, "effect_external_clobber", "RBX", 0,
+                               ~0ULL, 0, "external unaffected");
+  ok &= expectLocalSsaRegister(facts, "effect_external_clobber", "RDI", 0,
+                               ~0ULL, ~0ULL, "external call_in use");
+  ok &= expectLocalSsaRegister(facts, "effect_no_return_wrapper", "RAX", 0,
+                               ~0ULL, 0, "no-return");
+  ok &= expectLocalSsaRegister(facts, "effect_no_return_wrapper", "RBX", 0,
+                               ~0ULL, 0, "no-return");
+  ok &= expectLocalSsaRegister(facts, "effect_no_return_wrapper", "RDI", 0,
+                               ~0ULL, ~0ULL, "no-return");
+  const notdec::bin2llvm::FunctionSummaryFacts *clobberFacts =
+      localSsaFunctionFacts(facts, "effect_external_clobber");
+  const notdec::bin2llvm::FunctionSummaryFacts *noReturnFacts =
+      localSsaFunctionFacts(facts, "effect_no_return_wrapper");
+  ok &= expect(clobberFacts != nullptr && noReturnFacts != nullptr,
+               "external/noreturn effect facts missing");
+  if (clobberFacts != nullptr) {
+    ok &= expect(!clobberFacts->NoReturn,
+                 "external clobber function was marked noreturn");
+  }
+  if (noReturnFacts != nullptr) {
+    ok &= expect(noReturnFacts->NoReturn,
+                 "unreachable wrapper was not marked noreturn");
+  }
+
+  notdec::bin2llvm::attachLocalSsaEffectSummaryMetadata(
+      module, facts, units, abi, options.IgnoredRegisters);
+  llvm::Function *rewrittenClobber =
+      module.getFunction("effect_external_clobber");
+  llvm::Function *rewrittenNoReturn =
+      module.getFunction("effect_no_return_wrapper");
+  ok &= expect(rewrittenClobber != nullptr && rewrittenNoReturn != nullptr,
+               "external/noreturn rewritten functions missing");
+  if (rewrittenClobber != nullptr) {
+    ok &= expect(localSsaMetadataHasRegister(
+                     *rewrittenClobber,
+                     "notdec.register.summary.may_use_entry", "RDI"),
+                 "external call_in RDI was not reported as may_use_entry");
+    ok &= expect(!localSsaMetadataHasRegister(
+                     *rewrittenClobber,
+                     "notdec.register.summary.may_use_entry", "RAX"),
+                 "external-clobbered RAX was reported as may_use_entry");
+    ok &= expect(localSsaMetadataHasRegister(
+                     *rewrittenClobber, "notdec.register.summary.modifies",
+                     "RAX"),
+                 "external-clobbered RAX was not reported as modified");
+    ok &= expect(localSsaMetadataHasRegister(
+                     *rewrittenClobber, "notdec.register.summary.preserves",
+                     "RBX"),
+                 "external call RBX was not reported as preserved");
+    ok &= expect(!rewrittenClobber->hasFnAttribute(llvm::Attribute::NoReturn),
+                 "external clobber function got NoReturn attribute");
+  }
+  if (rewrittenNoReturn != nullptr) {
+    ok &= expect(
+        rewrittenNoReturn->hasFnAttribute(llvm::Attribute::NoReturn),
+        "no-return wrapper did not get NoReturn attribute");
+    ok &= expect(
+        rewrittenNoReturn->getMetadata("notdec.register.summary.noreturn") !=
+            nullptr,
+        "no-return wrapper did not get noreturn metadata");
+    ok &= expect(
+        localSsaMetadataHasRegister(
+            *rewrittenNoReturn,
+            "notdec.register.summary.may_use_entry", "RDI"),
+        "no-return wrapper RDI was not reported as may_use_entry");
+    ok &= expect(
+        !localSsaMetadataHasRegister(*rewrittenNoReturn,
+                                     "notdec.register.summary.modifies",
+                                     "RAX"),
+        "no-return wrapper reported RAX as modified");
+  }
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after external call/noreturn test");
+}
+
 } // namespace
 
 int main() {
@@ -5424,5 +6371,10 @@ int main() {
   ok &= testDominatedBitscanZeroGuardNegativeCases();
   ok &= testDominatedBitscanZeroGuardKeepsSharedCmpUses();
   ok &= testDominatedBitscanZeroGuardLoopHeaderNoLeak();
+  ok &= testLocalSsaEffectSummaryBasicDefAndPassthrough();
+  ok &= testLocalSsaEffectSummaryPartialWriteAndBranchMerge();
+  ok &= testLocalSsaEffectSummaryCalleeSavedFrameSaveRestoreNotEntryUse();
+  ok &= testLocalSsaEffectSummaryRecursiveSccAndTransitiveMayUseEntry();
+  ok &= testLocalSsaEffectSummaryExternalCallClobberAndNoReturn();
   return ok ? 0 : 1;
 }

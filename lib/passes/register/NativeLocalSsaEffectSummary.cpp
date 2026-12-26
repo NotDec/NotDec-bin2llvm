@@ -1,0 +1,1954 @@
+#include "RegisterEliminationInternal.h"
+
+#include "llvm/ADT/APInt.h"
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/ADT/SmallVector.h"
+#include "llvm/IR/CFG.h"
+#include "llvm/IR/Constants.h"
+#include "llvm/IR/DataLayout.h"
+#include "llvm/IR/Dominators.h"
+#include "llvm/IR/Instructions.h"
+#include "llvm/IR/Module.h"
+#include "llvm/Transforms/Utils/Local.h"
+
+#include <algorithm>
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <map>
+#include <memory>
+#include <set>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace notdec::bin2llvm {
+
+namespace {
+
+unsigned integerWidth(llvm::Type *type) {
+  auto *integer = llvm::dyn_cast_or_null<llvm::IntegerType>(type);
+  return integer == nullptr ? 0 : integer->getBitWidth();
+}
+
+unsigned valueWidth(llvm::Value *value) {
+  return value == nullptr ? 0 : integerWidth(value->getType());
+}
+
+unsigned globalWidth(llvm::GlobalVariable *global,
+                     const std::map<llvm::GlobalVariable *, RegisterUnit> &units) {
+  if (global == nullptr) {
+    return 0;
+  }
+  unsigned width = integerWidth(global->getValueType());
+  if (width == 0) {
+    auto it = units.find(global);
+    if (it != units.end()) {
+      width = static_cast<unsigned>(it->second.Size * 8);
+    }
+  }
+  return width;
+}
+
+llvm::APInt zeroMask(unsigned width) {
+  return width == 0 ? llvm::APInt() : llvm::APInt(width, 0);
+}
+
+llvm::APInt allOnes(unsigned width) {
+  return width == 0 ? llvm::APInt() : llvm::APInt::getAllOnes(width);
+}
+
+llvm::APInt normalizeMask(const llvm::APInt &mask, unsigned width) {
+  if (width == 0) {
+    return llvm::APInt();
+  }
+  if (mask.getBitWidth() == 0) {
+    return llvm::APInt(width, 0);
+  }
+  return mask.zextOrTrunc(width);
+}
+
+llvm::APInt rangeMask(unsigned width, uint64_t offset, uint32_t partWidth) {
+  if (width == 0 || partWidth == 0 || offset >= width) {
+    return zeroMask(width);
+  }
+  unsigned usable = std::min<uint32_t>(
+      partWidth, width - static_cast<unsigned>(offset));
+  if (usable == 0) {
+    return zeroMask(width);
+  }
+  return llvm::APInt::getLowBitsSet(width, usable)
+      .shl(static_cast<unsigned>(offset))
+      .zextOrTrunc(width);
+}
+
+llvm::APInt extractSegment(const llvm::APInt &mask, uint64_t offset,
+                           unsigned width, unsigned sourceWidth) {
+  if (width == 0) {
+    return llvm::APInt();
+  }
+  if (sourceWidth == 0 || offset >= sourceWidth) {
+    return zeroMask(width);
+  }
+  llvm::APInt normalized = normalizeMask(mask, sourceWidth);
+  return normalizeMask(normalized.lshr(static_cast<unsigned>(offset)), width);
+}
+
+bool maskNonZero(const llvm::APInt &mask) {
+  return mask.getBitWidth() != 0 && !mask.isZero();
+}
+
+std::string hexMask(const llvm::APInt &mask) {
+  if (mask.getBitWidth() == 0) {
+    return "0";
+  }
+  llvm::SmallVector<char, 64> text;
+  mask.toString(text, 16, false);
+  return std::string(text.begin(), text.end());
+}
+
+uint64_t storeSizeBytes(const llvm::DataLayout &layout, llvm::Type *type) {
+  if (type == nullptr || !type->isSized()) {
+    return 0;
+  }
+  return static_cast<uint64_t>(
+      layout.getTypeStoreSize(type).getFixedValue());
+}
+
+bool byteRangesOverlap(int64_t lhsOffset, uint64_t lhsSize, int64_t rhsOffset,
+                       uint64_t rhsSize) {
+  if (lhsSize == 0 || rhsSize == 0) {
+    return false;
+  }
+  int64_t lhsEnd = lhsOffset + static_cast<int64_t>(lhsSize);
+  int64_t rhsEnd = rhsOffset + static_cast<int64_t>(rhsSize);
+  return lhsOffset < rhsEnd && rhsOffset < lhsEnd;
+}
+
+struct EntryNode {
+  llvm::CallInst *Call = nullptr;
+  NativeRegisterBoundaryInfo Info;
+};
+
+struct ExitNode {
+  llvm::CallInst *Call = nullptr;
+  NativeRegisterBoundaryInfo Info;
+};
+
+struct SlotAccess {
+  llvm::Instruction *Inst = nullptr;
+  int64_t Offset = 0;
+  uint64_t Size = 0;
+};
+
+struct FunctionIndex {
+  llvm::Function *Function = nullptr;
+  std::vector<llvm::ReturnInst *> Returns;
+  std::map<llvm::GlobalVariable *, std::vector<EntryNode>> Entries;
+  std::map<std::pair<llvm::ReturnInst *, llvm::GlobalVariable *>,
+           std::vector<ExitNode>>
+      Exits;
+  std::map<const llvm::CallBase *, llvm::CallBase *> CallInOwner;
+  std::map<const llvm::CallBase *, llvm::CallBase *> CallOutOwner;
+  llvm::DenseMap<llvm::GlobalVariable *, llvm::APInt> DirectReadMasks;
+  std::map<llvm::AllocaInst *, std::vector<SlotAccess>> FrameStoresByAlloca;
+  std::map<llvm::AllocaInst *, std::vector<SlotAccess>> FrameLoadsByAlloca;
+  std::map<llvm::AllocaInst *, std::set<int64_t>> EscapedFrameOffsets;
+  std::set<llvm::GlobalVariable *> ExitGlobals;
+  std::map<const llvm::Instruction *,
+           std::pair<llvm::AllocaInst *, SlotAccess>>
+      FrameStoreByInst;
+  std::map<const llvm::Instruction *,
+           std::pair<llvm::AllocaInst *, SlotAccess>>
+      FrameLoadByInst;
+};
+
+bool frameSlotEscaped(const FunctionIndex &index, llvm::AllocaInst *alloca,
+                      int64_t offset, uint64_t size) {
+  if (alloca == nullptr || size == 0) {
+    return true;
+  }
+  // 只按精确逃逸偏移判断固定帧槽是否逃逸：同帧其他局部数组的动态索引
+  // （未知偏移逃逸）不会否决固定常量偏移上的 callee-saved 保存槽豁免。
+  auto escapedIt = index.EscapedFrameOffsets.find(alloca);
+  if (escapedIt != index.EscapedFrameOffsets.end()) {
+    for (int64_t escaped : escapedIt->second) {
+      if (escaped >= offset &&
+          static_cast<uint64_t>(escaped - offset) < size) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+struct CellMasks {
+  llvm::APInt Def;
+  llvm::APInt Entry;
+  llvm::APInt Use;
+
+  bool operator==(const CellMasks &other) const {
+    return Def == other.Def && Entry == other.Entry && Use == other.Use;
+  }
+  bool operator!=(const CellMasks &other) const { return !(*this == other); }
+};
+
+struct FunctionEffect {
+  bool NoReturn = false;
+  std::map<llvm::GlobalVariable *, CellMasks> Registers;
+
+  bool operator==(const FunctionEffect &other) const {
+    return NoReturn == other.NoReturn && Registers == other.Registers;
+  }
+  bool operator!=(const FunctionEffect &other) const {
+    return !(*this == other);
+  }
+};
+
+bool traceStoreValueToEntry(llvm::Value *value, llvm::GlobalVariable *global,
+                            llvm::SmallPtrSetImpl<llvm::Value *> &visiting) {
+  if (value == nullptr) {
+    return false;
+  }
+  if (auto *call = llvm::dyn_cast<llvm::CallBase>(value)) {
+    if (auto info = parseNativeRegisterBoundary(*call)) {
+      return info->Kind == NativeRegisterBoundaryKind::Entry &&
+             info->Global == global;
+    }
+  }
+  if (!visiting.insert(value).second) {
+    return false;
+  }
+  bool result = false;
+  if (auto *cast = llvm::dyn_cast<llvm::CastInst>(value)) {
+    result = traceStoreValueToEntry(cast->getOperand(0), global, visiting);
+  } else if (auto *freeze = llvm::dyn_cast<llvm::FreezeInst>(value)) {
+    result = traceStoreValueToEntry(freeze->getOperand(0), global, visiting);
+  } else if (auto *phi = llvm::dyn_cast<llvm::PHINode>(value)) {
+    result = phi->getNumIncomingValues() != 0;
+    for (llvm::Value *incoming : phi->incoming_values()) {
+      if (!traceStoreValueToEntry(incoming, global, visiting)) {
+        result = false;
+        break;
+      }
+    }
+  }
+  visiting.erase(value);
+  return result;
+}
+
+bool storeValueComesFromEntry(llvm::Value *value,
+                              llvm::GlobalVariable *global) {
+  llvm::SmallPtrSet<llvm::Value *, 16> visiting;
+  return traceStoreValueToEntry(value, global, visiting);
+}
+
+struct SummarySolver {
+  llvm::Module &Module;
+  const std::map<llvm::GlobalVariable *, RegisterUnit> &Units;
+  const AbiFacts &Abi;
+  const LocalSsaEffectSummaryOptions &Options;
+  std::map<llvm::Function *, FunctionIndex> Indices;
+  std::map<llvm::Function *, FunctionEffect> Effects;
+
+  SummarySolver(llvm::Module &module,
+                const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
+                const AbiFacts &abi,
+                const LocalSsaEffectSummaryOptions &options)
+      : Module(module), Units(units), Abi(abi), Options(options) {}
+
+  bool isIgnored(const RegisterUnit &unit) const {
+    return Options.IgnoredRegisters.count(unit.Name) != 0;
+  }
+
+  bool isInternalCallee(llvm::Function *callee) const {
+    if (callee == nullptr || callee->isDeclaration() || callee->isIntrinsic()) {
+      return false;
+    }
+    if (callee->getName().starts_with("notdec.")) {
+      return false;
+    }
+    return Effects.find(callee) != Effects.end();
+  }
+
+  std::string unitNameFor(llvm::GlobalVariable *global) const {
+    auto it = Units.find(global);
+    return it == Units.end() ? std::string() : it->second.Name;
+  }
+
+  unsigned registerWidth(llvm::GlobalVariable *global) const {
+    return globalWidth(global, Units);
+  }
+
+  CellMasks cellFor(llvm::Function *callee, llvm::GlobalVariable *global,
+                    unsigned width) const {
+    CellMasks cell{zeroMask(width), allOnes(width), zeroMask(width)};
+    auto fnIt = Effects.find(callee);
+    if (fnIt == Effects.end()) {
+      return cell;
+    }
+    auto regIt = fnIt->second.Registers.find(global);
+    if (regIt == fnIt->second.Registers.end()) {
+      return cell;
+    }
+    cell.Def = normalizeMask(regIt->second.Def, width);
+    cell.Entry = normalizeMask(regIt->second.Entry, width);
+    cell.Use = normalizeMask(regIt->second.Use, width);
+    return cell;
+  }
+
+  FunctionIndex &indexFor(llvm::Function &function);
+  void buildIndices();
+  void solve();
+  void solveFunction(llvm::Function &function, FunctionEffect &out);
+  llvm::APInt computeUseMask(const FunctionIndex &index,
+                             llvm::GlobalVariable *global, unsigned width);
+};
+
+llvm::CallBase *
+resolveBoundaryOwner(const FunctionIndex &index, llvm::CallBase &node,
+                     const NativeRegisterBoundaryInfo &info,
+                     const std::map<uint64_t, std::vector<llvm::CallBase *>> &callsById,
+                     const llvm::DominatorTree &domTree) {
+  auto isBoundary = [](llvm::CallBase *call) {
+    return parseNativeRegisterBoundary(*call).has_value();
+  };
+  auto idIt = info.CallsiteId == 0 ? callsById.end()
+                                   : callsById.find(info.CallsiteId);
+  if (idIt != callsById.end() && !idIt->second.empty()) {
+    llvm::CallBase *sameBlockUnique = nullptr;
+    unsigned sameBlockCount = 0;
+    const llvm::BasicBlock *nodeBlock =
+        llvm::dyn_cast<llvm::Instruction>(&node)->getParent();
+    for (llvm::CallBase *candidate : idIt->second) {
+      if (candidate == &node || isBoundary(candidate)) {
+        continue;
+      }
+      if (candidate->getParent() == nodeBlock) {
+        sameBlockUnique = candidate;
+        ++sameBlockCount;
+      }
+    }
+    if (sameBlockCount == 1) {
+      return sameBlockUnique;
+    }
+    if (sameBlockCount > 1) {
+      for (llvm::CallBase *candidate : idIt->second) {
+        if (candidate != &node && !isBoundary(candidate) &&
+            domTree.dominates(candidate, &node)) {
+          return candidate;
+        }
+      }
+    }
+    if (nodeBlock != nullptr) {
+      llvm::DomTreeNode *dtNode =
+          domTree.getNode(const_cast<llvm::BasicBlock *>(nodeBlock));
+      while (dtNode != nullptr) {
+        llvm::BasicBlock *block = dtNode->getBlock();
+        if (block != nodeBlock) {
+          for (llvm::CallBase *candidate : idIt->second) {
+            if (candidate != &node && !isBoundary(candidate) &&
+                candidate->getParent() == block &&
+                domTree.dominates(candidate, &node)) {
+              return candidate;
+            }
+          }
+        }
+        dtNode = dtNode->getIDom();
+      }
+    }
+  }
+
+  // Legacy / handwritten boundary IR without a callsite id: fall back to the
+  // nearest non-boundary call in the same block.
+  bool forward = info.Kind == NativeRegisterBoundaryKind::CallIn;
+  llvm::Instruction *cursor = forward ? node.getNextNode()
+                                      : node.getPrevNode();
+  unsigned budget = 4096;
+  while (cursor != nullptr && budget-- != 0) {
+    if (auto *candidate = llvm::dyn_cast<llvm::CallBase>(cursor)) {
+      if (parseNativeRegisterBoundary(*candidate).has_value()) {
+        cursor = forward ? candidate->getNextNode()
+                         : candidate->getPrevNode();
+        continue;
+      }
+      llvm::Function *callee = candidate->getCalledFunction();
+      if (callee != nullptr && callee->getName().starts_with("notdec.")) {
+        cursor = forward ? candidate->getNextNode()
+                         : candidate->getPrevNode();
+        continue;
+      }
+      return candidate;
+    }
+    cursor = forward ? cursor->getNextNode() : cursor->getPrevNode();
+  }
+  return nullptr;
+}
+
+FunctionIndex &SummarySolver::indexFor(llvm::Function &function) {
+  auto found = Indices.find(&function);
+  if (found != Indices.end()) {
+    return found->second;
+  }
+
+  FunctionIndex index;
+  index.Function = &function;
+  std::vector<std::pair<llvm::CallInst *, NativeRegisterBoundaryInfo>>
+      boundaryNodes;
+  std::map<uint64_t, std::vector<llvm::CallBase *>> callsById;
+  llvm::DominatorTree domTree(function);
+  auto addDirectRead = [&](llvm::GlobalVariable *global, unsigned width,
+                           const llvm::APInt &bits) {
+    if (global == nullptr || width == 0) {
+      return;
+    }
+    llvm::APInt &mask = index.DirectReadMasks[global];
+    if (mask.getBitWidth() == 0) {
+      mask = zeroMask(width);
+    }
+    mask |= normalizeMask(bits, width);
+  };
+  for (llvm::Instruction &inst : llvm::instructions(function)) {
+    if (auto *ret = llvm::dyn_cast<llvm::ReturnInst>(&inst)) {
+      index.Returns.push_back(ret);
+      continue;
+    }
+    if (auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst)) {
+      if (!llvm::isInstructionTriviallyDead(load)) {
+        auto *global = llvm::dyn_cast_or_null<llvm::GlobalVariable>(
+            load->getPointerOperand()->stripPointerCasts());
+        if (global != nullptr) {
+          unsigned width = registerWidth(global);
+          addDirectRead(global, width, allOnes(width));
+        }
+      }
+    }
+    auto *callBase = llvm::dyn_cast<llvm::CallBase>(&inst);
+    if (callBase == nullptr) {
+      continue;
+    }
+    if (auto info = parseNativeRegisterBoundary(*callBase)) {
+      auto *call = llvm::dyn_cast<llvm::CallInst>(callBase);
+      if (call == nullptr) {
+        continue;
+      }
+      boundaryNodes.emplace_back(call, *info);
+      if (info->Kind == NativeRegisterBoundaryKind::Entry) {
+        index.Entries[info->Global].push_back(EntryNode{call, *info});
+      } else if (info->Kind == NativeRegisterBoundaryKind::Exit) {
+        llvm::ReturnInst *ret = nullptr;
+        if (llvm::BasicBlock *block = call->getParent()) {
+          ret = llvm::dyn_cast<llvm::ReturnInst>(block->getTerminator());
+        }
+        index.Exits[std::make_pair(ret, info->Global)].push_back(
+            ExitNode{call, *info});
+        if (ret != nullptr) {
+          index.ExitGlobals.insert(info->Global);
+        }
+      }
+      continue;
+    }
+    if (auto partial = parseNativeRegisterPartialRead(*callBase)) {
+      if (!llvm::isInstructionTriviallyDead(callBase)) {
+        unsigned width = registerWidth(partial->Global);
+        addDirectRead(partial->Global, width,
+                      rangeMask(width, partial->BitOffset,
+                                partial->ReadWidth));
+      }
+    }
+    uint64_t id = getNativeRegisterCallsiteId(*callBase);
+    if (id != 0) {
+      callsById[id].push_back(callBase);
+    }
+  }
+
+  for (auto &[call, info] : boundaryNodes) {
+    if (info.Kind == NativeRegisterBoundaryKind::CallIn) {
+      index.CallInOwner[call] =
+          resolveBoundaryOwner(index, *call, info, callsById, domTree);
+    } else if (info.Kind == NativeRegisterBoundaryKind::CallOut) {
+      index.CallOutOwner[call] =
+          resolveBoundaryOwner(index, *call, info, callsById, domTree);
+    }
+  }
+
+  std::vector<llvm::AllocaInst *> frameAllocas;
+  for (llvm::Instruction &inst : llvm::instructions(function)) {
+    auto *alloca = llvm::dyn_cast<llvm::AllocaInst>(&inst);
+    if (alloca != nullptr &&
+        alloca->getName().starts_with("notdec_stack.native")) {
+      frameAllocas.push_back(alloca);
+    }
+  }
+
+  llvm::GlobalVariable *stackPointerGlobal = nullptr;
+  if (const RegisterUnit *unit = unitByName(Units, Abi.StackPointer)) {
+    stackPointerGlobal = unit->Global;
+  }
+  if (stackPointerGlobal == nullptr && !Abi.StackPointer.empty()) {
+    stackPointerGlobal =
+        findNativeStackPointerGlobal(Module, Abi.StackPointer);
+  }
+  NativeStackAddressAnalysis addresses(function, stackPointerGlobal,
+                                       Abi.StackPointer);
+  const llvm::DataLayout &layout = Module.getDataLayout();
+  for (llvm::Instruction &inst : llvm::instructions(function)) {
+    if (auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst)) {
+      auto address = addresses.addressForPointer(load->getPointerOperand());
+      if (!address || address->Kind != NativeStackAddressKind::NativeFrame ||
+          address->Base == nullptr) {
+        continue;
+      }
+      auto *alloca = llvm::dyn_cast<llvm::AllocaInst>(address->Base);
+      if (alloca == nullptr ||
+          !alloca->getName().starts_with("notdec_stack.native")) {
+        continue;
+      }
+      uint64_t size = storeSizeBytes(layout, load->getType());
+      if (size == 0) {
+        continue;
+      }
+      SlotAccess access{load, address->Offset, size};
+      index.FrameLoadsByAlloca[alloca].push_back(access);
+      index.FrameLoadByInst.emplace(load, std::make_pair(alloca, access));
+      continue;
+    }
+    if (auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+      auto address = addresses.addressForPointer(store->getPointerOperand());
+      if (!address || address->Kind != NativeStackAddressKind::NativeFrame ||
+          address->Base == nullptr) {
+        continue;
+      }
+      auto *alloca = llvm::dyn_cast<llvm::AllocaInst>(address->Base);
+      if (alloca == nullptr ||
+          !alloca->getName().starts_with("notdec_stack.native")) {
+        continue;
+      }
+      uint64_t size =
+          storeSizeBytes(layout, store->getValueOperand()->getType());
+      if (size == 0) {
+        continue;
+      }
+      SlotAccess access{store, address->Offset, size};
+      index.FrameStoresByAlloca[alloca].push_back(access);
+      index.FrameStoreByInst.emplace(store, std::make_pair(alloca, access));
+    }
+  }
+
+  auto recordEscape = [&](llvm::AllocaInst *alloca, llvm::Value *escaped) {
+    std::optional<NativeStackAddress> address;
+    if (escaped != nullptr) {
+      if (escaped->getType()->isPointerTy()) {
+        address = addresses.addressForPointer(escaped);
+      }
+      if (!address && escaped->getType()->isIntegerTy()) {
+        address = addresses.addressForIntegerValue(escaped);
+      }
+      if (!address) {
+        address = addresses.addressForIntegerValue(escaped);
+      }
+      if (!address) {
+        address = addresses.addressForPointer(escaped);
+      }
+    }
+    if (address && address->Kind == NativeStackAddressKind::NativeFrame &&
+        address->Base == alloca) {
+      index.EscapedFrameOffsets[alloca].insert(address->Offset);
+    }
+  };
+
+  for (llvm::AllocaInst *alloca : frameAllocas) {
+    llvm::SmallVector<llvm::Value *, 16> worklist;
+    llvm::SmallPtrSet<llvm::Value *, 32> seen;
+    worklist.push_back(alloca);
+    while (!worklist.empty()) {
+      llvm::Value *value = worklist.pop_back_val();
+      if (!seen.insert(value).second) {
+        continue;
+      }
+      for (llvm::User *user : value->users()) {
+        if (auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(user)) {
+          worklist.push_back(gep);
+          continue;
+        }
+        if (auto *cast = llvm::dyn_cast<llvm::CastInst>(user)) {
+          if (cast->getOpcode() == llvm::Instruction::BitCast ||
+              cast->getOpcode() == llvm::Instruction::AddrSpaceCast) {
+            worklist.push_back(cast);
+            continue;
+          }
+          recordEscape(alloca, cast);
+          continue;
+        }
+        if (auto *load = llvm::dyn_cast<llvm::LoadInst>(user)) {
+          if (load->getPointerOperand() != value) {
+            recordEscape(alloca, value);
+          }
+          continue;
+        }
+        if (auto *store = llvm::dyn_cast<llvm::StoreInst>(user)) {
+          if (store->getPointerOperand() == value) {
+            continue;
+          }
+          recordEscape(alloca, value);
+          continue;
+        }
+        if (auto *call = llvm::dyn_cast<llvm::CallBase>(user)) {
+          llvm::Function *callee = call->getCalledFunction();
+          if (callee != nullptr &&
+              (callee->getName().starts_with("llvm.lifetime.start") ||
+               callee->getName().starts_with("llvm.lifetime.end") ||
+               callee->getName().starts_with("llvm.dbg."))) {
+            continue;
+          }
+          recordEscape(alloca, value);
+          continue;
+        }
+        if (auto *inst = llvm::dyn_cast<llvm::Instruction>(user)) {
+          recordEscape(alloca, inst);
+        } else {
+          recordEscape(alloca, value);
+        }
+      }
+    }
+  }
+
+  return Indices.emplace(&function, std::move(index)).first->second;
+}
+
+struct EvalResult {
+  llvm::APInt Def;
+  llvm::APInt Entry;
+};
+
+struct ReverseEvaluator {
+  using Key = std::pair<llvm::Value *, uint64_t>;
+  struct KeyLess {
+    bool operator()(const Key &lhs, const Key &rhs) const {
+      if (lhs.first != rhs.first) {
+        return std::less<llvm::Value *>()(lhs.first, rhs.first);
+      }
+      return lhs.second < rhs.second;
+    }
+  };
+
+  SummarySolver &Solver;
+  const FunctionIndex &Index;
+  llvm::GlobalVariable *TargetGlobal = nullptr;
+  std::map<Key, EvalResult, KeyLess> State;
+  std::map<Key, std::vector<Key>, KeyLess> Dependents;
+  std::set<Key, KeyLess> Discovered;
+  std::set<Key, KeyLess> InWorklist;
+  std::deque<Key> Worklist;
+
+  static constexpr uint64_t MaxBitOffset = 1024;
+
+  ReverseEvaluator(SummarySolver &solver, const FunctionIndex &index,
+                   llvm::GlobalVariable *global)
+      : Solver(solver), Index(index), TargetGlobal(global) {}
+
+  EvalResult zeroResult(unsigned width) const {
+    return EvalResult{zeroMask(width), zeroMask(width)};
+  }
+
+  EvalResult defResult(unsigned width) const {
+    return EvalResult{allOnes(width), zeroMask(width)};
+  }
+
+  EvalResult entryResult(unsigned width) const {
+    return EvalResult{zeroMask(width), allOnes(width)};
+  }
+
+  EvalResult stateFor(llvm::Value *value, uint64_t offset) const {
+    unsigned width = valueWidth(value);
+    if (width == 0) {
+      return zeroResult(0);
+    }
+    auto it = State.find(Key{value, offset});
+    if (it == State.end()) {
+      return zeroResult(width);
+    }
+    const EvalResult &result = it->second;
+    if (result.Def.getBitWidth() != width ||
+        result.Entry.getBitWidth() != width) {
+      return EvalResult{normalizeMask(result.Def, width),
+                        normalizeMask(result.Entry, width)};
+    }
+    return result;
+  }
+
+  EvalResult evalWithMask(llvm::Value *value, uint64_t offset,
+                          const llvm::APInt &mask) {
+    EvalResult full = evalFull(value, offset);
+    unsigned width = mask.getBitWidth();
+    if (full.Def.getBitWidth() != width || full.Entry.getBitWidth() != width) {
+      if (width == 0) {
+        return zeroResult(0);
+      }
+      return EvalResult{normalizeMask(full.Def, width) & mask,
+                        normalizeMask(full.Entry, width) & mask};
+    }
+    return EvalResult{full.Def & mask, full.Entry & mask};
+  }
+
+  bool isInternal(llvm::Function *callee) const {
+    return Solver.isInternalCallee(callee);
+  }
+
+  llvm::APInt localThroughMask(llvm::GlobalVariable *global, uint64_t bitOffset,
+                               unsigned width) const {
+    unsigned sourceWidth = Solver.registerWidth(global);
+    if (sourceWidth == 0 || width == 0) {
+      return zeroMask(width);
+    }
+    return allOnes(width);
+  }
+
+  template <typename EvalChild>
+  void accumulateCallOut(llvm::CallBase &call,
+                         const NativeRegisterBoundaryInfo &info,
+                         unsigned width, llvm::APInt &def,
+                         llvm::APInt &entry, EvalChild &&evalChild) {
+    llvm::CallBase *owner = nullptr;
+    auto ownerIt = Index.CallOutOwner.find(&call);
+    if (ownerIt != Index.CallOutOwner.end()) {
+      owner = ownerIt->second;
+    }
+    llvm::Function *callee = owner == nullptr ? nullptr
+                                              : owner->getCalledFunction();
+    if (isInternal(callee)) {
+      unsigned globalWidthBits = Solver.registerWidth(info.Global);
+      CellMasks calleeCell =
+          Solver.cellFor(callee, info.Global, globalWidthBits);
+      llvm::APInt localDef = extractSegment(calleeCell.Def, info.BitOffset,
+                                            width, globalWidthBits);
+      llvm::APInt localEntry = extractSegment(calleeCell.Entry, info.BitOffset,
+                                              width, globalWidthBits);
+      llvm::APInt localThrough =
+          normalizeMask((~localDef) | localEntry, width);
+      def |= width == 0 ? zeroMask(0) : localDef;
+      if (maskNonZero(localThrough)) {
+        llvm::Value *pre = call.getArgOperand(2);
+        EvalResult preResult = evalChild(pre, info.BitOffset);
+        def |= normalizeMask(preResult.Def, width) & localThrough;
+        entry |= normalizeMask(preResult.Entry, width) & localThrough;
+      }
+      return;
+    }
+
+    std::string unitName = Solver.unitNameFor(info.Global);
+    if (unitName.empty() || Solver.Abi.Unaffected.count(unitName) == 0) {
+      def |= allOnes(width);
+      return;
+    }
+    llvm::APInt unaffected = allOnes(Solver.registerWidth(info.Global));
+    auto unaffectedIt = Solver.Abi.UnaffectedMasks.find(unitName);
+    if (unaffectedIt != Solver.Abi.UnaffectedMasks.end() &&
+        unaffectedIt->second.getBitWidth() != 0) {
+      unaffected = normalizeMask(unaffectedIt->second,
+                                 Solver.registerWidth(info.Global));
+    }
+    llvm::APInt localUnaffected =
+        extractSegment(unaffected, info.BitOffset, width,
+                       Solver.registerWidth(info.Global));
+    def |= normalizeMask((~localUnaffected), width);
+    if (maskNonZero(localUnaffected)) {
+      llvm::Value *pre = call.getArgOperand(2);
+      EvalResult preResult = evalChild(pre, info.BitOffset);
+      def |= normalizeMask(preResult.Def, width) & localUnaffected;
+      entry |= normalizeMask(preResult.Entry, width) & localUnaffected;
+    }
+  }
+
+  EvalResult evaluateNode(llvm::Value *value, uint64_t offset,
+                          llvm::SmallVectorImpl<Key> *children) {
+    unsigned width = valueWidth(value);
+    if (width == 0) {
+      return zeroResult(0);
+    }
+    auto childState = [&](llvm::Value *child, uint64_t childOffset) {
+      unsigned childWidth = valueWidth(child);
+      if (childWidth == 0) {
+        return zeroResult(0);
+      }
+      if (childOffset > MaxBitOffset) {
+        return defResult(childWidth);
+      }
+      if (children != nullptr) {
+        children->emplace_back(Key{child, childOffset});
+      }
+      return stateFor(child, childOffset);
+    };
+    if (auto *call = llvm::dyn_cast<llvm::CallBase>(value)) {
+      if (auto info = parseNativeRegisterBoundary(*call)) {
+        if (info->Kind == NativeRegisterBoundaryKind::Entry) {
+          if (info->Global == TargetGlobal && info->BitOffset == offset) {
+            return entryResult(width);
+          }
+          return defResult(width);
+        }
+        if (info->Kind == NativeRegisterBoundaryKind::CallOut) {
+          if (info->Global != TargetGlobal || info->BitOffset != offset) {
+            return defResult(width);
+          }
+          llvm::APInt def = zeroMask(width);
+          llvm::APInt entry = zeroMask(width);
+          accumulateCallOut(*call, *info, width, def, entry, childState);
+          return EvalResult{def, entry};
+        }
+      }
+    }
+    if (llvm::isa<llvm::PHINode>(value)) {
+      auto *phi = llvm::cast<llvm::PHINode>(value);
+      llvm::APInt def = zeroMask(width);
+      llvm::APInt entry = zeroMask(width);
+      for (llvm::Value *incoming : phi->incoming_values()) {
+        EvalResult result = childState(incoming, offset);
+        def |= normalizeMask(result.Def, width);
+        entry |= normalizeMask(result.Entry, width);
+      }
+      return EvalResult{def, entry};
+    }
+    if (auto *select = llvm::dyn_cast<llvm::SelectInst>(value)) {
+      EvalResult trueResult = childState(select->getTrueValue(), offset);
+      EvalResult falseResult = childState(select->getFalseValue(), offset);
+      return EvalResult{
+          normalizeMask(trueResult.Def, width) |
+              normalizeMask(falseResult.Def, width),
+          normalizeMask(trueResult.Entry, width) |
+              normalizeMask(falseResult.Entry, width)};
+    }
+    if (auto *zext = llvm::dyn_cast<llvm::ZExtInst>(value)) {
+      unsigned sourceWidth = valueWidth(zext->getOperand(0));
+      if (sourceWidth == 0) {
+        return defResult(width);
+      }
+      EvalResult source = childState(zext->getOperand(0), offset);
+      llvm::APInt def = normalizeMask(source.Def, width);
+      llvm::APInt entry = normalizeMask(source.Entry, width);
+      if (width > sourceWidth) {
+        llvm::APInt highMask = allOnes(width).shl(sourceWidth);
+        def |= highMask;
+        entry &= ~highMask;
+      }
+      return EvalResult{def, entry};
+    }
+    if (auto *trunc = llvm::dyn_cast<llvm::TruncInst>(value)) {
+      unsigned sourceWidth = valueWidth(trunc->getOperand(0));
+      if (sourceWidth == 0) {
+        return defResult(width);
+      }
+      EvalResult source = childState(trunc->getOperand(0), offset);
+      return EvalResult{normalizeMask(source.Def, width),
+                        normalizeMask(source.Entry, width)};
+    }
+    if (auto *bitcast = llvm::dyn_cast<llvm::BitCastInst>(value)) {
+      unsigned sourceWidth = valueWidth(bitcast->getOperand(0));
+      if (sourceWidth == width && sourceWidth != 0) {
+        EvalResult source = childState(bitcast->getOperand(0), offset);
+        return EvalResult{normalizeMask(source.Def, width),
+                          normalizeMask(source.Entry, width)};
+      }
+      return defResult(width);
+    }
+    if (auto *freeze = llvm::dyn_cast<llvm::FreezeInst>(value)) {
+      EvalResult source = childState(freeze->getOperand(0), offset);
+      return EvalResult{normalizeMask(source.Def, width),
+                        normalizeMask(source.Entry, width)};
+    }
+    if (auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(value)) {
+      llvm::Instruction::BinaryOps opcode = binary->getOpcode();
+      if (opcode == llvm::Instruction::And ||
+          opcode == llvm::Instruction::Or) {
+        llvm::Value *operand = nullptr;
+        llvm::ConstantInt *constant = nullptr;
+        auto *lhsConst =
+            llvm::dyn_cast<llvm::ConstantInt>(binary->getOperand(0));
+        auto *rhsConst =
+            llvm::dyn_cast<llvm::ConstantInt>(binary->getOperand(1));
+        if (lhsConst != nullptr && rhsConst == nullptr) {
+          constant = lhsConst;
+          operand = binary->getOperand(1);
+        } else if (rhsConst != nullptr && lhsConst == nullptr) {
+          constant = rhsConst;
+          operand = binary->getOperand(0);
+        }
+        if (constant != nullptr && operand != nullptr &&
+            valueWidth(operand) == width) {
+          llvm::APInt c = normalizeMask(constant->getValue(), width);
+          EvalResult source = childState(operand, offset);
+          if (opcode == llvm::Instruction::And) {
+            llvm::APInt def = (~c) | (normalizeMask(source.Def, width) & c);
+            llvm::APInt entry = normalizeMask(source.Entry, width) & c;
+            return EvalResult{def, entry};
+          }
+          llvm::APInt def = c | (normalizeMask(source.Def, width) & (~c));
+          llvm::APInt entry =
+              normalizeMask(source.Entry, width) & (~c);
+          return EvalResult{def, entry};
+        }
+        return defResult(width);
+      }
+      if (opcode == llvm::Instruction::Shl ||
+          opcode == llvm::Instruction::LShr) {
+        auto *constant =
+            llvm::dyn_cast<llvm::ConstantInt>(binary->getOperand(1));
+        llvm::Value *operand = binary->getOperand(0);
+        if (constant == nullptr || valueWidth(operand) != width) {
+          return defResult(width);
+        }
+        uint64_t limited =
+            constant->getValue().getLimitedValue(static_cast<uint64_t>(width));
+        if (limited >= width) {
+          return defResult(width);
+        }
+        unsigned shift = static_cast<unsigned>(limited);
+        if (shift == 0) {
+          return childState(operand, offset);
+        }
+        if (opcode == llvm::Instruction::Shl) {
+          EvalResult source =
+              childState(operand, offset + static_cast<uint64_t>(shift));
+          llvm::APInt def = llvm::APInt::getLowBitsSet(width, shift);
+          llvm::APInt entry = zeroMask(width);
+          llvm::APInt highMask = allOnes(width).shl(shift);
+          def |= (normalizeMask(source.Def, width).shl(shift)) & highMask;
+          entry |= (normalizeMask(source.Entry, width).shl(shift)) & highMask;
+          return EvalResult{def, entry};
+        }
+        uint64_t nextOffset =
+            offset - static_cast<uint64_t>(shift);
+        EvalResult source = childState(operand, nextOffset);
+        llvm::APInt highZero =
+            shift == 0 ? zeroMask(width)
+                       : allOnes(width).shl(width - shift);
+        llvm::APInt def = highZero |
+                          normalizeMask(source.Def, width).lshr(shift);
+        llvm::APInt entry =
+            normalizeMask(source.Entry, width).lshr(shift);
+        return EvalResult{def, entry};
+      }
+      return defResult(width);
+    }
+    if (auto *load = llvm::dyn_cast<llvm::LoadInst>(value)) {
+      std::string unitName = Solver.unitNameFor(TargetGlobal);
+      if (!unitName.empty() &&
+          Solver.Abi.Unaffected.count(unitName) != 0) {
+        auto frameIt = Index.FrameLoadByInst.find(load);
+        if (frameIt != Index.FrameLoadByInst.end()) {
+          llvm::AllocaInst *alloca = frameIt->second.first;
+          const SlotAccess &loadAccess = frameIt->second.second;
+          if (!frameSlotEscaped(Index, alloca, loadAccess.Offset,
+                                loadAccess.Size)) {
+            auto storesIt = Index.FrameStoresByAlloca.find(alloca);
+            bool foundStore = false;
+            bool allEntry = true;
+            if (storesIt != Index.FrameStoresByAlloca.end()) {
+              for (const SlotAccess &access : storesIt->second) {
+                if (!byteRangesOverlap(access.Offset, access.Size,
+                                       loadAccess.Offset,
+                                       loadAccess.Size)) {
+                  continue;
+                }
+                foundStore = true;
+                auto *store = llvm::dyn_cast<llvm::StoreInst>(access.Inst);
+                if (store == nullptr ||
+                    !storeValueComesFromEntry(store->getValueOperand(),
+                                              TargetGlobal)) {
+                  allEntry = false;
+                  break;
+                }
+              }
+            }
+            if (foundStore && allEntry) {
+              return entryResult(width);
+            }
+          }
+        }
+      }
+      return defResult(width);
+    }
+    return defResult(width);
+  }
+
+  void discover(Key root) {
+    if (Discovered.count(root) != 0) {
+      return;
+    }
+    std::vector<Key> stack;
+    stack.push_back(root);
+    while (!stack.empty()) {
+      Key key = stack.back();
+      stack.pop_back();
+      if (!Discovered.insert(key).second) {
+        continue;
+      }
+      unsigned width = valueWidth(key.first);
+      State.emplace(key, zeroResult(width));
+      InWorklist.insert(key);
+      Worklist.push_back(key);
+      llvm::SmallVector<Key, 8> children;
+      evaluateNode(key.first, key.second, &children);
+      if (children.size() > 1) {
+        std::sort(children.begin(), children.end(), KeyLess());
+        children.erase(std::unique(children.begin(), children.end()),
+                       children.end());
+      }
+      for (const Key &child : children) {
+        Dependents[child].push_back(key);
+        if (Discovered.count(child) == 0) {
+          stack.push_back(child);
+        }
+      }
+    }
+  }
+
+  void runWorklist() {
+    while (!Worklist.empty()) {
+      Key key = Worklist.front();
+      Worklist.pop_front();
+      InWorklist.erase(key);
+      unsigned width = valueWidth(key.first);
+      auto stateIt = State.find(key);
+      if (stateIt == State.end()) {
+        continue;
+      }
+      EvalResult next = evaluateNode(key.first, key.second, nullptr);
+      llvm::APInt newDef =
+          normalizeMask(stateIt->second.Def | next.Def, width);
+      llvm::APInt newEntry =
+          normalizeMask(stateIt->second.Entry | next.Entry, width);
+      if (newDef == stateIt->second.Def &&
+          newEntry == stateIt->second.Entry) {
+        continue;
+      }
+      stateIt->second.Def = std::move(newDef);
+      stateIt->second.Entry = std::move(newEntry);
+      auto depsIt = Dependents.find(key);
+      if (depsIt == Dependents.end()) {
+        continue;
+      }
+      for (const Key &parent : depsIt->second) {
+        if (InWorklist.insert(parent).second) {
+          Worklist.push_back(parent);
+        }
+      }
+    }
+  }
+
+  EvalResult evalFull(llvm::Value *value, uint64_t offset) {
+    unsigned width = valueWidth(value);
+    if (width == 0) {
+      return zeroResult(0);
+    }
+    Key key{value, offset};
+    if (Discovered.count(key) == 0) {
+      discover(key);
+    }
+    runWorklist();
+    auto it = State.find(key);
+    if (it == State.end()) {
+      return zeroResult(width);
+    }
+    if (it->second.Def.getBitWidth() != width ||
+        it->second.Entry.getBitWidth() != width) {
+      return EvalResult{normalizeMask(it->second.Def, width),
+                        normalizeMask(it->second.Entry, width)};
+    }
+    return it->second;
+  }
+};
+
+struct ForwardState {
+  SummarySolver &Solver;
+  const FunctionIndex &Index;
+  llvm::GlobalVariable *EntryGlobal = nullptr;
+  const EntryNode &Entry;
+  unsigned GlobalWidth = 0;
+  llvm::APInt &UseMask;
+  std::map<std::pair<llvm::Value *, int64_t>, llvm::APInt> Seen;
+  struct WorkItem {
+    llvm::Value *Value = nullptr;
+    int64_t Offset = 0;
+    llvm::APInt Mask;
+  };
+  std::vector<WorkItem> Worklist;
+
+  ForwardState(SummarySolver &solver, const FunctionIndex &index,
+               llvm::GlobalVariable *global, const EntryNode &entry,
+               unsigned width, llvm::APInt &useMask)
+      : Solver(solver), Index(index), EntryGlobal(global), Entry(entry),
+        GlobalWidth(width), UseMask(useMask) {}
+
+  void recordUse(const llvm::APInt &mask, int64_t offset) {
+    if (!maskNonZero(mask)) {
+      return;
+    }
+    int64_t shift = static_cast<int64_t>(Entry.Info.BitOffset) + offset;
+    for (unsigned bit = 0; bit < mask.getBitWidth(); ++bit) {
+      if (!mask[bit]) {
+        continue;
+      }
+      int64_t globalBit = static_cast<int64_t>(bit) + shift;
+      if (globalBit >= 0 &&
+          globalBit < static_cast<int64_t>(GlobalWidth)) {
+        UseMask.setBit(static_cast<unsigned>(globalBit));
+      }
+    }
+  }
+
+  void push(llvm::Value *value, int64_t offset, llvm::APInt mask) {
+    unsigned width = valueWidth(value);
+    if (width == 0 || !maskNonZero(mask)) {
+      return;
+    }
+    mask = normalizeMask(mask, width);
+    if (mask.isZero()) {
+      return;
+    }
+    auto key = std::make_pair(value, offset);
+    auto it = Seen.find(key);
+    llvm::APInt old = it == Seen.end() ? zeroMask(width) : it->second;
+    llvm::APInt delta = mask & (~old);
+    if (delta.isZero()) {
+      return;
+    }
+    if (it == Seen.end()) {
+      Seen.emplace(key, delta);
+    } else {
+      it->second |= delta;
+    }
+    Worklist.push_back(WorkItem{value, offset, delta});
+  }
+
+  bool loadOnlyRestoresToGlobal(llvm::LoadInst *load) {
+    llvm::SmallPtrSet<llvm::Value *, 16> seen;
+    llvm::SmallVector<llvm::Value *, 16> worklist;
+    worklist.push_back(load);
+    while (!worklist.empty()) {
+      llvm::Value *current = worklist.pop_back_val();
+      if (!seen.insert(current).second) {
+        continue;
+      }
+      for (llvm::User *user : current->users()) {
+        if (auto *call = llvm::dyn_cast<llvm::CallBase>(user)) {
+          if (auto info = parseNativeRegisterBoundary(*call)) {
+            if (info->Kind == NativeRegisterBoundaryKind::Exit &&
+                info->Value == current &&
+                info->Global == EntryGlobal) {
+              continue;
+            }
+          }
+          return false;
+        }
+        if (auto *phi = llvm::dyn_cast<llvm::PHINode>(user)) {
+          worklist.push_back(phi);
+          continue;
+        }
+        if (auto *cast = llvm::dyn_cast<llvm::CastInst>(user)) {
+          worklist.push_back(cast);
+          continue;
+        }
+        if (auto *freeze = llvm::dyn_cast<llvm::FreezeInst>(user)) {
+          worklist.push_back(freeze);
+          continue;
+        }
+        if (auto *select = llvm::dyn_cast<llvm::SelectInst>(user)) {
+          if (select->getCondition() != current) {
+            worklist.push_back(select);
+            continue;
+          }
+        }
+        return false;
+      }
+    }
+    return true;
+  }
+
+  bool storeSlotExempt(llvm::StoreInst *store, llvm::APInt mask,
+                       int64_t offset) {
+    std::string unitName = Solver.unitNameFor(EntryGlobal);
+    if (unitName.empty() || Solver.Abi.Unaffected.count(unitName) == 0) {
+      return false;
+    }
+    auto frameIt = Index.FrameStoreByInst.find(store);
+    if (frameIt == Index.FrameStoreByInst.end()) {
+      return false;
+    }
+    llvm::AllocaInst *alloca = frameIt->second.first;
+    const SlotAccess &storeAccess = frameIt->second.second;
+    if (frameSlotEscaped(Index, alloca, storeAccess.Offset,
+                         storeAccess.Size)) {
+      return false;
+    }
+    auto loadsIt = Index.FrameLoadsByAlloca.find(alloca);
+    if (loadsIt == Index.FrameLoadsByAlloca.end()) {
+      return true;
+    }
+    for (const SlotAccess &access : loadsIt->second) {
+      if (!byteRangesOverlap(access.Offset, access.Size, storeAccess.Offset,
+                             storeAccess.Size)) {
+        continue;
+      }
+      auto *load = llvm::dyn_cast<llvm::LoadInst>(access.Inst);
+      if (load == nullptr || !loadOnlyRestoresToGlobal(load)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  bool boundaryPrestep(llvm::CallBase *call,
+                       const NativeRegisterBoundaryInfo &info,
+                       llvm::Value *value, int64_t offset,
+                       const llvm::APInt &mask) {
+    if (info.Kind == NativeRegisterBoundaryKind::Exit) {
+      if (info.Value != value) {
+        return true;
+      }
+      int64_t destination =
+          static_cast<int64_t>(Entry.Info.BitOffset) + offset;
+      if (!(info.Global == EntryGlobal &&
+            destination >= 0 &&
+            static_cast<uint64_t>(destination) == info.BitOffset)) {
+        recordUse(mask, offset);
+      }
+      return true;
+    }
+    if (info.Kind == NativeRegisterBoundaryKind::CallIn) {
+      if (info.Value != value) {
+        return true;
+      }
+      llvm::CallBase *owner = nullptr;
+      auto ownerIt = Index.CallInOwner.find(call);
+      if (ownerIt != Index.CallInOwner.end()) {
+        owner = ownerIt->second;
+      }
+      llvm::Function *callee =
+          owner == nullptr ? nullptr : owner->getCalledFunction();
+      llvm::APInt usedMask = allOnes(mask.getBitWidth());
+      if (Solver.isInternalCallee(callee)) {
+        unsigned callWidth = Solver.registerWidth(info.Global);
+        CellMasks calleeCell =
+            Solver.cellFor(callee, info.Global, callWidth);
+        usedMask = extractSegment(calleeCell.Use, info.BitOffset,
+                                  mask.getBitWidth(), callWidth);
+      }
+      recordUse(mask & usedMask, offset);
+      return true;
+    }
+    if (info.Kind == NativeRegisterBoundaryKind::CallOut) {
+      if (info.Value != value) {
+        return true;
+      }
+      llvm::CallBase *owner = nullptr;
+      auto ownerIt = Index.CallOutOwner.find(call);
+      if (ownerIt != Index.CallOutOwner.end()) {
+        owner = ownerIt->second;
+      }
+      llvm::Function *callee =
+          owner == nullptr ? nullptr : owner->getCalledFunction();
+      unsigned width = valueWidth(call);
+      unsigned callWidth = Solver.registerWidth(info.Global);
+      llvm::APInt through = zeroMask(width);
+      if (Solver.isInternalCallee(callee)) {
+        CellMasks calleeCell =
+            Solver.cellFor(callee, info.Global, callWidth);
+        llvm::APInt localDef = extractSegment(calleeCell.Def, info.BitOffset,
+                                              width, callWidth);
+        llvm::APInt localEntry = extractSegment(calleeCell.Entry,
+                                                info.BitOffset, width,
+                                                callWidth);
+        through = normalizeMask((~localDef) | localEntry, width);
+      } else {
+        std::string unitName = Solver.unitNameFor(info.Global);
+        if (!unitName.empty() &&
+            Solver.Abi.Unaffected.count(unitName) != 0) {
+          llvm::APInt unaffected = allOnes(callWidth);
+          auto unaffectedIt = Solver.Abi.UnaffectedMasks.find(unitName);
+          if (unaffectedIt != Solver.Abi.UnaffectedMasks.end() &&
+              unaffectedIt->second.getBitWidth() != 0) {
+            unaffected = normalizeMask(unaffectedIt->second, callWidth);
+          }
+          through = extractSegment(unaffected, info.BitOffset, width,
+                                   callWidth);
+        }
+      }
+      if (maskNonZero(through)) {
+        push(call, offset, mask & through);
+      }
+      return true;
+    }
+    return true;
+  }
+
+  void processUser(llvm::Instruction *inst, llvm::Value *value,
+                   int64_t offset, const llvm::APInt &mask) {
+    unsigned width = mask.getBitWidth();
+    if (auto *call = llvm::dyn_cast<llvm::CallBase>(inst)) {
+      if (auto info = parseNativeRegisterBoundary(*call)) {
+        boundaryPrestep(call, *info, value, offset, mask);
+        return;
+      }
+      llvm::Function *callee = call->getCalledFunction();
+      if (callee != nullptr &&
+          callee->getName().starts_with("llvm.dbg.")) {
+        return;
+      }
+      if (!llvm::isInstructionTriviallyDead(call)) {
+        recordUse(mask, offset);
+      }
+      return;
+    }
+    if (auto *phi = llvm::dyn_cast<llvm::PHINode>(inst)) {
+      push(phi, offset, mask);
+      return;
+    }
+    if (auto *select = llvm::dyn_cast<llvm::SelectInst>(inst)) {
+      if (select->getCondition() == value) {
+        if (!llvm::isInstructionTriviallyDead(select)) {
+          recordUse(mask, offset);
+        }
+      }
+      if (select->getTrueValue() == value ||
+          select->getFalseValue() == value) {
+        push(select, offset, mask);
+      }
+      return;
+    }
+    if (auto *trunc = llvm::dyn_cast<llvm::TruncInst>(inst)) {
+      unsigned resultWidth = valueWidth(trunc);
+      if (resultWidth == 0) {
+        return;
+      }
+      push(trunc, offset, normalizeMask(mask, resultWidth));
+      return;
+    }
+    if (auto *zext = llvm::dyn_cast<llvm::ZExtInst>(inst)) {
+      unsigned resultWidth = valueWidth(zext);
+      if (resultWidth == 0) {
+        return;
+      }
+      push(zext, offset, normalizeMask(mask, resultWidth));
+      return;
+    }
+    if (auto *bitcast = llvm::dyn_cast<llvm::BitCastInst>(inst)) {
+      unsigned resultWidth = valueWidth(bitcast);
+      if (resultWidth == width) {
+        push(bitcast, offset, mask);
+      } else if (!llvm::isInstructionTriviallyDead(bitcast)) {
+        recordUse(mask, offset);
+      }
+      return;
+    }
+    if (auto *freeze = llvm::dyn_cast<llvm::FreezeInst>(inst)) {
+      push(freeze, offset, mask);
+      return;
+    }
+    if (auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(inst)) {
+      llvm::Instruction::BinaryOps opcode = binary->getOpcode();
+      if (opcode == llvm::Instruction::And ||
+          opcode == llvm::Instruction::Or) {
+        llvm::ConstantInt *constant = nullptr;
+        if (binary->getOperand(0) == value) {
+          constant =
+              llvm::dyn_cast<llvm::ConstantInt>(binary->getOperand(1));
+        } else if (binary->getOperand(1) == value) {
+          constant =
+              llvm::dyn_cast<llvm::ConstantInt>(binary->getOperand(0));
+        }
+        if (constant != nullptr && valueWidth(binary) == width) {
+          llvm::APInt c = normalizeMask(constant->getValue(), width);
+          llvm::APInt projected =
+              opcode == llvm::Instruction::And ? (mask & c)
+                                               : (mask & (~c));
+          if (maskNonZero(projected)) {
+            push(binary, offset, projected);
+          }
+          return;
+        }
+        if (!llvm::isInstructionTriviallyDead(binary)) {
+          recordUse(mask, offset);
+        }
+        return;
+      }
+      if (opcode == llvm::Instruction::Shl ||
+          opcode == llvm::Instruction::LShr) {
+        auto *constant =
+            llvm::dyn_cast<llvm::ConstantInt>(binary->getOperand(1));
+        if (binary->getOperand(0) == value && constant != nullptr &&
+            valueWidth(binary) == width) {
+          uint64_t limited =
+              constant->getValue().getLimitedValue(
+                  static_cast<uint64_t>(width));
+          if (limited >= width) {
+            return;
+          }
+          unsigned shift = static_cast<unsigned>(limited);
+          if (shift == 0) {
+            push(binary, offset, mask);
+            return;
+          }
+          if (shift >= width) {
+            return;
+          }
+          if (opcode == llvm::Instruction::Shl) {
+            int64_t nextOffset = offset - static_cast<int64_t>(shift);
+            if (nextOffset < -512 || nextOffset > 512) {
+              recordUse(mask, offset);
+              return;
+            }
+            llvm::APInt projected = mask.shl(shift);
+            if (maskNonZero(projected)) {
+              push(binary, nextOffset, projected);
+            }
+          } else {
+            int64_t nextOffset = offset + static_cast<int64_t>(shift);
+            if (nextOffset < -512 || nextOffset > 512) {
+              recordUse(mask, offset);
+              return;
+            }
+            llvm::APInt projected = mask.lshr(shift);
+            if (maskNonZero(projected)) {
+              push(binary, nextOffset, projected);
+            }
+          }
+          return;
+        }
+        if (!llvm::isInstructionTriviallyDead(binary)) {
+          recordUse(mask, offset);
+        }
+        return;
+      }
+      if (!llvm::isInstructionTriviallyDead(binary)) {
+        recordUse(mask, offset);
+      }
+      return;
+    }
+    if (auto *store = llvm::dyn_cast<llvm::StoreInst>(inst)) {
+      if (store->getPointerOperand() == value) {
+        recordUse(mask, offset);
+        return;
+      }
+      if (store->getValueOperand() == value) {
+        if (!storeSlotExempt(store, mask, offset)) {
+          recordUse(mask, offset);
+        }
+        return;
+      }
+      return;
+    }
+    if (auto *load = llvm::dyn_cast<llvm::LoadInst>(inst)) {
+      if (load->getPointerOperand() == value &&
+          !llvm::isInstructionTriviallyDead(load)) {
+        recordUse(mask, offset);
+      }
+      return;
+    }
+    if (llvm::isa<llvm::CmpInst>(inst) ||
+        llvm::isa<llvm::GetElementPtrInst>(inst) ||
+        llvm::isa<llvm::UnaryOperator>(inst) ||
+        llvm::isa<llvm::ExtractValueInst>(inst) ||
+        llvm::isa<llvm::InsertValueInst>(inst) ||
+        llvm::isa<llvm::AllocaInst>(inst)) {
+      if (!llvm::isInstructionTriviallyDead(inst)) {
+        recordUse(mask, offset);
+      }
+      return;
+    }
+    if (inst->isTerminator()) {
+      recordUse(mask, offset);
+      return;
+    }
+    if (!llvm::isInstructionTriviallyDead(inst)) {
+      recordUse(mask, offset);
+    }
+  }
+
+  void run() {
+    unsigned entryWidth = valueWidth(Entry.Call);
+    push(Entry.Call, 0, allOnes(entryWidth));
+    while (!Worklist.empty()) {
+      WorkItem item = Worklist.back();
+      Worklist.pop_back();
+      if (!maskNonZero(item.Mask)) {
+        continue;
+      }
+      for (llvm::User *user : item.Value->users()) {
+        if (auto *inst = llvm::dyn_cast<llvm::Instruction>(user)) {
+          processUser(inst, item.Value, item.Offset, item.Mask);
+        } else {
+          recordUse(item.Mask, item.Offset);
+        }
+      }
+    }
+  }
+};
+
+llvm::APInt SummarySolver::computeUseMask(const FunctionIndex &index,
+                                          llvm::GlobalVariable *global,
+                                          unsigned width) {
+  llvm::APInt use = zeroMask(width);
+  auto directIt = index.DirectReadMasks.find(global);
+  if (directIt != index.DirectReadMasks.end()) {
+    use |= normalizeMask(directIt->second, width);
+  }
+
+  auto entriesIt = index.Entries.find(global);
+  if (entriesIt == index.Entries.end()) {
+    return use;
+  }
+  for (const EntryNode &entry : entriesIt->second) {
+    ForwardState state(*this, index, global, entry, width, use);
+    state.run();
+  }
+  return use;
+}
+
+void SummarySolver::solveFunction(llvm::Function &function,
+                                  FunctionEffect &out) {
+  FunctionIndex &index = indexFor(function);
+  out = FunctionEffect{};
+  out.NoReturn = index.Returns.empty();
+
+  for (const RegisterUnit *unitPtr : unitsInNameOrder(Units)) {
+    const RegisterUnit &unit = *unitPtr;
+    if (isIgnored(unit)) {
+      continue;
+    }
+    llvm::GlobalVariable *global = unitPtr->Global;
+    unsigned width = registerWidth(global);
+    if (width == 0) {
+      continue;
+    }
+    llvm::APInt def = zeroMask(width);
+    llvm::APInt entry = zeroMask(width);
+    if (out.NoReturn || index.ExitGlobals.count(global) == 0) {
+      entry = allOnes(width);
+    } else {
+      ReverseEvaluator evaluator{*this, index, global};
+      for (llvm::ReturnInst *ret : index.Returns) {
+        llvm::APInt retDef = zeroMask(width);
+        llvm::APInt retEntry = zeroMask(width);
+        llvm::APInt covered = zeroMask(width);
+        auto exitsIt = index.Exits.find(std::make_pair(ret, global));
+        if (exitsIt != index.Exits.end()) {
+          for (const ExitNode &exit : exitsIt->second) {
+            unsigned valueWidthBits = exit.Info.BitWidth;
+            if (valueWidthBits == 0 ||
+                exit.Info.BitOffset >= width) {
+              continue;
+            }
+            EvalResult result = evaluator.evalWithMask(
+                exit.Info.Value, exit.Info.BitOffset,
+                allOnes(valueWidthBits));
+            unsigned usable = std::min<unsigned>(
+                valueWidthBits, width - static_cast<unsigned>(
+                                           exit.Info.BitOffset));
+            if (usable == 0) {
+              continue;
+            }
+            llvm::APInt segmentDef =
+                normalizeMask(result.Def, usable)
+                    .zextOrTrunc(width)
+                    .shl(static_cast<unsigned>(exit.Info.BitOffset))
+                    .zextOrTrunc(width);
+            llvm::APInt segmentEntry =
+                normalizeMask(result.Entry, usable)
+                    .zextOrTrunc(width)
+                    .shl(static_cast<unsigned>(exit.Info.BitOffset))
+                    .zextOrTrunc(width);
+            llvm::APInt segmentMask =
+                llvm::APInt::getLowBitsSet(width, usable)
+                    .shl(static_cast<unsigned>(exit.Info.BitOffset))
+                    .zextOrTrunc(width);
+            retDef |= segmentDef;
+            retEntry |= segmentEntry;
+            covered |= segmentMask;
+          }
+        }
+        retEntry |= (~covered) & allOnes(width);
+        def |= retDef;
+        entry |= retEntry;
+      }
+    }
+    llvm::APInt use = zeroMask(width);
+    bool hasEntry = index.Entries.find(global) != index.Entries.end();
+    bool hasDirectRead =
+        index.DirectReadMasks.find(global) != index.DirectReadMasks.end();
+    if (hasEntry || hasDirectRead) {
+      use = computeUseMask(index, global, width);
+    }
+    out.Registers.emplace(global, CellMasks{def, entry, use});
+  }
+}
+
+void SummarySolver::buildIndices() {
+  for (llvm::Function &function : Module) {
+    if (!function.isDeclaration()) {
+      indexFor(function);
+    }
+  }
+}
+
+void SummarySolver::solve() {
+  buildIndices();
+  std::vector<llvm::Function *> functions;
+  for (llvm::Function &function : Module) {
+    if (!function.isDeclaration()) {
+      functions.push_back(&function);
+    }
+  }
+  std::map<llvm::Function *, unsigned> moduleRank;
+  for (unsigned i = 0; i < functions.size(); ++i) {
+    moduleRank[functions[i]] = i;
+  }
+  std::map<llvm::Function *, std::vector<llvm::Function *>> callees;
+  for (llvm::Function *function : functions) {
+    auto &outEdges = callees[function];
+    for (llvm::Instruction &inst : llvm::instructions(*function)) {
+      auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+      if (call == nullptr || parseNativeRegisterBoundary(*call).has_value()) {
+        continue;
+      }
+      llvm::Function *target = call->getCalledFunction();
+      if (target == nullptr || target->isDeclaration() ||
+          target->isIntrinsic() ||
+          target->getName().starts_with("notdec.")) {
+        continue;
+      }
+      if (moduleRank.find(target) == moduleRank.end()) {
+        continue;
+      }
+      outEdges.push_back(target);
+    }
+    std::sort(outEdges.begin(), outEdges.end(),
+              [&](llvm::Function *lhs, llvm::Function *rhs) {
+                return moduleRank[lhs] < moduleRank[rhs];
+              });
+    outEdges.erase(std::unique(outEdges.begin(), outEdges.end()),
+                   outEdges.end());
+  }
+
+  std::map<llvm::Function *, unsigned> index;
+  std::map<llvm::Function *, unsigned> lowlink;
+  std::vector<llvm::Function *> stack;
+  std::set<llvm::Function *> onStack;
+  std::vector<std::vector<llvm::Function *>> sccs;
+  unsigned nextIndex = 0;
+  std::function<void(llvm::Function *)> visit =
+      [&](llvm::Function *function) {
+        index[function] = nextIndex;
+        lowlink[function] = nextIndex;
+        ++nextIndex;
+        stack.push_back(function);
+        onStack.insert(function);
+        for (llvm::Function *callee : callees[function]) {
+          if (index.find(callee) == index.end()) {
+            visit(callee);
+            lowlink[function] =
+                std::min(lowlink[function], lowlink[callee]);
+          } else if (onStack.count(callee) != 0) {
+            lowlink[function] =
+                std::min(lowlink[function], index[callee]);
+          }
+        }
+        if (lowlink[function] == index[function]) {
+          std::vector<llvm::Function *> component;
+          while (!stack.empty()) {
+            llvm::Function *member = stack.back();
+            stack.pop_back();
+            onStack.erase(member);
+            component.push_back(member);
+            if (member == function) {
+              break;
+            }
+          }
+          sccs.push_back(std::move(component));
+        }
+      };
+  for (llvm::Function *function : functions) {
+    if (index.find(function) == index.end()) {
+      visit(function);
+    }
+  }
+
+  FunctionEffect initial;
+  initial.NoReturn = false;
+  for (const RegisterUnit *unitPtr : unitsInNameOrder(Units)) {
+    if (isIgnored(*unitPtr)) {
+      continue;
+    }
+    unsigned width = registerWidth(unitPtr->Global);
+    if (width == 0) {
+      continue;
+    }
+    initial.Registers.emplace(
+        unitPtr->Global, CellMasks{zeroMask(width), allOnes(width),
+                                   zeroMask(width)});
+  }
+
+  for (const std::vector<llvm::Function *> &component : sccs) {
+    if (component.size() == 1) {
+      llvm::Function *function = component.front();
+      bool selfRecursive = false;
+      for (llvm::Function *callee : callees[function]) {
+        if (callee == function) {
+          selfRecursive = true;
+          break;
+        }
+      }
+      if (!selfRecursive) {
+        FunctionEffect effect;
+        solveFunction(*function, effect);
+        Effects[function] = std::move(effect);
+        continue;
+      }
+    }
+
+    for (llvm::Function *function : component) {
+      Effects[function] = initial;
+    }
+    std::set<llvm::Function *> componentSet(component.begin(),
+                                             component.end());
+    std::map<llvm::Function *, std::vector<llvm::Function *>> callers;
+    for (llvm::Function *function : component) {
+      for (llvm::Function *callee : callees[function]) {
+        if (componentSet.count(callee) != 0) {
+          callers[callee].push_back(function);
+        }
+      }
+    }
+    std::deque<llvm::Function *> worklist;
+    std::set<llvm::Function *> inWorklist;
+    for (llvm::Function *function : component) {
+      worklist.push_back(function);
+      inWorklist.insert(function);
+    }
+    std::map<llvm::Function *, unsigned> solveRounds;
+    while (!worklist.empty()) {
+      llvm::Function *function = worklist.front();
+      worklist.pop_front();
+      inWorklist.erase(function);
+      unsigned &round = solveRounds[function];
+      if (round >= 32) {
+        continue;
+      }
+      ++round;
+      FunctionEffect effect;
+      solveFunction(*function, effect);
+      if (effect == Effects[function]) {
+        continue;
+      }
+      Effects[function] = std::move(effect);
+      auto callersIt = callers.find(function);
+      if (callersIt == callers.end()) {
+        continue;
+      }
+      for (llvm::Function *caller : callersIt->second) {
+        if (inWorklist.insert(caller).second) {
+          worklist.push_back(caller);
+        }
+      }
+    }
+  }
+}
+
+llvm::MDNode *registerNameNode(llvm::LLVMContext &context,
+                               const RegisterUnit &unit) {
+  llvm::Metadata *fields[] = {
+      llvm::MDString::get(context, "name=" + unit.Name)};
+  return llvm::MDNode::get(context, fields);
+}
+
+llvm::MDNode *registerSummaryNode(llvm::LLVMContext &context,
+                                  const RegisterUnit &unit,
+                                  const SummaryRegisterFact &fact,
+                                  bool liveOut) {
+  bool useNonZero = maskNonZero(fact.MayUseEntryMask) ||
+                    (fact.MayUseEntryMask.getBitWidth() == 0 &&
+                     fact.MayUseEntry);
+  bool entryNonZero = maskNonZero(fact.MayBeEntryMask) ||
+                      (fact.MayBeEntryMask.getBitWidth() == 0 &&
+                       fact.MayBeEntry);
+  bool definedNonZero = maskNonZero(fact.MayBeDefinedMask) ||
+                        (fact.MayBeDefinedMask.getBitWidth() == 0 &&
+                         fact.MayBeDefined);
+  std::vector<llvm::Metadata *> fields{
+      llvm::MDString::get(context, "name=" + unit.Name),
+      llvm::MDString::get(context,
+                          std::string("may_use_entry=") +
+                              (useNonZero ? "true" : "false")),
+      llvm::MDString::get(
+          context, "may_use_entry_mask=0x" + hexMask(fact.MayUseEntryMask)),
+      llvm::MDString::get(context,
+                          std::string("may_be_entry=") +
+                              (entryNonZero ? "true" : "false")),
+      llvm::MDString::get(
+          context, "may_be_entry_mask=0x" + hexMask(fact.MayBeEntryMask)),
+      llvm::MDString::get(context,
+                          std::string("may_be_defined=") +
+                              (definedNonZero ? "true" : "false")),
+      llvm::MDString::get(
+          context, "may_be_defined_mask=0x" +
+                       hexMask(fact.MayBeDefinedMask)),
+      llvm::MDString::get(context,
+                          std::string("live_out=") +
+                              (liveOut ? "true" : "false")),
+  };
+  if (maskNonZero(fact.LiveInMask)) {
+    fields.push_back(llvm::MDString::get(
+        context, "live_in_mask=0x" + hexMask(fact.LiveInMask)));
+  }
+  if (maskNonZero(fact.LiveOutMask)) {
+    fields.push_back(llvm::MDString::get(
+        context, "live_out_mask=0x" + hexMask(fact.LiveOutMask)));
+  }
+  if (maskNonZero(fact.ReturnEntryMask)) {
+    fields.push_back(llvm::MDString::get(
+        context, "return_entry_mask=0x" + hexMask(fact.ReturnEntryMask)));
+  }
+  return llvm::MDNode::get(context, fields);
+}
+
+} // namespace
+
+std::map<llvm::Function *, FunctionSummaryFacts>
+computeLocalSsaEffectSummary(
+    llvm::Module &module,
+    const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
+    const AbiFacts &abi,
+    const LocalSsaEffectSummaryOptions &options) {
+  SummarySolver solver(module, units, abi, options);
+  solver.solve();
+
+  std::map<llvm::Function *, FunctionSummaryFacts> result;
+  for (llvm::Function &function : module) {
+    if (function.isDeclaration()) {
+      continue;
+    }
+    auto effectIt = solver.Effects.find(&function);
+    if (effectIt == solver.Effects.end()) {
+      continue;
+    }
+    FunctionSummaryFacts facts;
+    facts.NoReturn = effectIt->second.NoReturn;
+    for (const RegisterUnit *unitPtr : unitsInNameOrder(units)) {
+      const RegisterUnit &unit = *unitPtr;
+      if (options.IgnoredRegisters.count(unit.Name) != 0) {
+        continue;
+      }
+      llvm::GlobalVariable *global = unitPtr->Global;
+      unsigned width = solver.registerWidth(global);
+      if (width == 0) {
+        continue;
+      }
+      CellMasks cell{zeroMask(width), allOnes(width), zeroMask(width)};
+      auto regIt = effectIt->second.Registers.find(global);
+      if (regIt != effectIt->second.Registers.end()) {
+        cell = regIt->second;
+      }
+      SummaryRegisterFact fact;
+      fact.MayBeDefinedMask = normalizeMask(cell.Def, width);
+      fact.MayBeEntryMask = normalizeMask(cell.Entry, width);
+      fact.MayUseEntryMask = normalizeMask(cell.Use, width);
+      fact.RawMayUseEntryMask = fact.MayUseEntryMask;
+      fact.LiveInMask = zeroMask(width);
+      fact.LiveOutMask = zeroMask(width);
+      fact.ReturnEntryMask = zeroMask(width);
+      fact.MayUseEntry = maskNonZero(fact.MayUseEntryMask);
+      fact.MayBeEntry = maskNonZero(fact.MayBeEntryMask);
+      fact.MayBeDefined = maskNonZero(fact.MayBeDefinedMask);
+      fact.LiveOut = false;
+      facts.Registers.emplace(unit.Name, std::move(fact));
+    }
+    result.emplace(&function, std::move(facts));
+  }
+  return result;
+}
+
+void attachLocalSsaEffectSummaryMetadata(
+    llvm::Module &module,
+    const std::map<llvm::Function *, FunctionSummaryFacts> &facts,
+    const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
+    const AbiFacts &abi,
+    const std::set<std::string> &ignoredRegisters) {
+  llvm::LLVMContext &context = module.getContext();
+  for (llvm::Function &function : module) {
+    if (function.isDeclaration()) {
+      continue;
+    }
+    auto factsIt = facts.find(&function);
+    if (factsIt == facts.end()) {
+      continue;
+    }
+    const FunctionSummaryFacts &functionFacts = factsIt->second;
+    std::vector<llvm::Metadata *> all;
+    std::vector<llvm::Metadata *> reads;
+    std::vector<llvm::Metadata *> preserves;
+    std::vector<llvm::Metadata *> modifies;
+    std::vector<llvm::Metadata *> liveReturns;
+    for (const RegisterUnit *unitPtr : unitsInNameOrder(units)) {
+      const RegisterUnit &unit = *unitPtr;
+      if (ignoredRegisters.count(unit.Name) != 0) {
+        continue;
+      }
+      llvm::GlobalVariable *global = unitPtr->Global;
+      unsigned width = globalWidth(global, units);
+      SummaryRegisterFact fact;
+      auto regIt = functionFacts.Registers.find(unit.Name);
+      if (regIt != functionFacts.Registers.end()) {
+        fact = regIt->second;
+      } else {
+        fact.MayBeEntryMask = allOnes(width);
+        fact.MayBeEntry = maskNonZero(fact.MayBeEntryMask);
+      }
+      llvm::APInt defMask = normalizeMask(fact.MayBeDefinedMask, width);
+      llvm::APInt entryMask = normalizeMask(fact.MayBeEntryMask, width);
+      llvm::APInt useMask = normalizeMask(fact.MayUseEntryMask, width);
+      fact.MayBeDefinedMask = defMask;
+      fact.MayBeEntryMask = entryMask;
+      fact.MayUseEntryMask = useMask;
+      bool liveOut = fact.LiveOut || maskNonZero(fact.LiveOutMask);
+      bool useNonZero = maskNonZero(useMask);
+      bool entryNonZero = maskNonZero(entryMask);
+      bool definedNonZero = maskNonZero(defMask);
+      all.push_back(
+          registerSummaryNode(context, unit, fact, liveOut));
+      if (useNonZero) {
+        reads.push_back(registerNameNode(context, unit));
+      }
+      if (entryNonZero && defMask.isZero()) {
+        preserves.push_back(registerNameNode(context, unit));
+      }
+      if (definedNonZero) {
+        modifies.push_back(registerNameNode(context, unit));
+      }
+      if (liveOut && definedNonZero &&
+          abi.Outputs.count(unit.Name) != 0) {
+        liveReturns.push_back(registerNameNode(context, unit));
+      }
+    }
+    function.setMetadata("notdec.register.summary",
+                         llvm::MDNode::get(context, all));
+    function.setMetadata("notdec.register.summary.may_use_entry",
+                         llvm::MDNode::get(context, reads));
+    function.setMetadata("notdec.register.summary.preserves",
+                         llvm::MDNode::get(context, preserves));
+    function.setMetadata("notdec.register.summary.modifies",
+                         llvm::MDNode::get(context, modifies));
+    function.setMetadata("notdec.register.summary.live_returns",
+                         llvm::MDNode::get(context, liveReturns));
+    if (functionFacts.NoReturn) {
+      function.addFnAttr(llvm::Attribute::NoReturn);
+      function.setMetadata("notdec.register.summary.noreturn",
+                           llvm::MDNode::get(context, {}));
+    } else {
+      function.removeFnAttr(llvm::Attribute::NoReturn);
+      function.setMetadata("notdec.register.summary.noreturn", nullptr);
+    }
+  }
+}
+
+} // namespace notdec::bin2llvm

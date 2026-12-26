@@ -2676,6 +2676,146 @@ runNativeLocalRegisterSSA(llvm::Module &module,
     }
   }
 
+  if (::getenv("NOTDEC_SSA_EFFECT_COMPARE") != nullptr ||
+      ::getenv("NOTDEC_USE_SSA_EFFECT_SUMMARY") != nullptr) {
+    LocalSsaEffectSummaryOptions effectOptions;
+    effectOptions.IgnoredRegisters = eliminationOptions.IgnoredRegisters;
+    effectOptions.Prototypes = &externalPrototypes;
+    auto effectStart = std::chrono::steady_clock::now();
+    std::map<llvm::Function *, FunctionSummaryFacts> ssaFacts =
+        computeLocalSsaEffectSummary(module, units, abi, effectOptions);
+    double effectMs =
+        std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - effectStart)
+            .count();
+    if (::getenv("NOTDEC_SSA_EFFECT_COMPARE") != nullptr) {
+      auto normalize = [](const llvm::APInt &mask, unsigned width) {
+        if (width == 0) {
+          return llvm::APInt();
+        }
+        if (mask.getBitWidth() == 0) {
+          return llvm::APInt(width, 0);
+        }
+        return mask.zextOrTrunc(width);
+      };
+      auto hex = [](const llvm::APInt &mask) {
+        if (mask.getBitWidth() == 0) {
+          return std::string("0");
+        }
+        llvm::SmallVector<char, 64> text;
+        mask.toString(text, 16, false);
+        return std::string(text.begin(), text.end());
+      };
+      uint64_t totalItems = 0;
+      uint64_t exactItems = 0;
+      uint64_t defDiffs = 0;
+      uint64_t entryDiffs = 0;
+      uint64_t useDiffs = 0;
+      uint64_t noReturnDiffs = 0;
+      unsigned sampleCount = 0;
+      auto addSample = [&](const std::string &text) {
+        if (sampleCount >= 15) {
+          return;
+        }
+        ++sampleCount;
+        llvm::errs() << "[ssa-effect-compare] sample " << text << "\n";
+      };
+      FunctionSummaryFacts emptyFacts;
+      for (llvm::Function &function : module) {
+        if (function.isDeclaration()) {
+          continue;
+        }
+        auto oldIt = facts.find(&function);
+        auto newIt = ssaFacts.find(&function);
+        if (oldIt == facts.end() && newIt == ssaFacts.end()) {
+          continue;
+        }
+        const FunctionSummaryFacts &oldFacts =
+            oldIt == facts.end() ? emptyFacts : oldIt->second;
+        const FunctionSummaryFacts &newFacts =
+            newIt == ssaFacts.end() ? emptyFacts : newIt->second;
+        ++totalItems;
+        if (oldFacts.NoReturn == newFacts.NoReturn) {
+          ++exactItems;
+        } else {
+          ++noReturnDiffs;
+          addSample(function.getName().str() + " NoReturn old=" +
+                    (oldFacts.NoReturn ? "true" : "false") + " new=" +
+                    (newFacts.NoReturn ? "true" : "false"));
+        }
+        for (const RegisterUnit *unitPtr : unitsInNameOrder(units)) {
+          const RegisterUnit &unit = *unitPtr;
+          if (eliminationOptions.IgnoredRegisters.count(unit.Name) != 0) {
+            continue;
+          }
+          unsigned width = 0;
+          if (auto *integer = llvm::dyn_cast<llvm::IntegerType>(
+                  unitPtr->Global->getValueType())) {
+            width = integer->getBitWidth();
+          }
+          if (width == 0) {
+            width = static_cast<unsigned>(unit.Size * 8);
+          }
+          if (width == 0) {
+            continue;
+          }
+          SummaryRegisterFact oldReg;
+          SummaryRegisterFact newReg;
+          auto oldRegIt = oldFacts.Registers.find(unit.Name);
+          if (oldRegIt != oldFacts.Registers.end()) {
+            oldReg = oldRegIt->second;
+          }
+          auto newRegIt = newFacts.Registers.find(unit.Name);
+          if (newRegIt != newFacts.Registers.end()) {
+            newReg = newRegIt->second;
+          }
+          llvm::APInt oldDef = normalize(oldReg.MayBeDefinedMask, width);
+          llvm::APInt newDef = normalize(newReg.MayBeDefinedMask, width);
+          llvm::APInt oldEntry = normalize(oldReg.MayBeEntryMask, width);
+          llvm::APInt newEntry = normalize(newReg.MayBeEntryMask, width);
+          llvm::APInt oldUse = normalize(oldReg.MayUseEntryMask, width);
+          llvm::APInt newUse = normalize(newReg.MayUseEntryMask, width);
+          ++totalItems;
+          bool defEqual = oldDef == newDef;
+          bool entryEqual = oldEntry == newEntry;
+          bool useEqual = oldUse == newUse;
+          if (defEqual && entryEqual && useEqual) {
+            ++exactItems;
+          }
+          if (!defEqual) {
+            ++defDiffs;
+            addSample(function.getName().str() + " " + unit.Name +
+                      " MayBeDefined old=0x" + hex(oldDef) + " new=0x" +
+                      hex(newDef));
+          }
+          if (!entryEqual) {
+            ++entryDiffs;
+            addSample(function.getName().str() + " " + unit.Name +
+                      " MayBeEntry old=0x" + hex(oldEntry) + " new=0x" +
+                      hex(newEntry));
+          }
+          if (!useEqual) {
+            ++useDiffs;
+            addSample(function.getName().str() + " " + unit.Name +
+                      " MayUseEntry old=0x" + hex(oldUse) + " new=0x" +
+                      hex(newUse));
+          }
+        }
+      }
+      llvm::errs() << "[ssa-effect-compare] ms=" << effectMs
+                   << " total=" << totalItems << " exact=" << exactItems
+                   << " diff{MayBeDefined=" << defDiffs
+                   << " MayBeEntry=" << entryDiffs
+                   << " MayUseEntry=" << useDiffs
+                   << " NoReturn=" << noReturnDiffs << "}\n";
+    }
+    if (::getenv("NOTDEC_USE_SSA_EFFECT_SUMMARY") != nullptr) {
+      attachLocalSsaEffectSummaryMetadata(
+          module, ssaFacts, units, abi,
+          eliminationOptions.IgnoredRegisters);
+    }
+  }
+
   printLocalTiming("residual-stats", localSecondsSince(tPhase));
   tPhase = std::chrono::steady_clock::now();
   // 统计残余：入口锚点（entry/live-in 寄存器读）、未解析读、被忽略寄存器。
