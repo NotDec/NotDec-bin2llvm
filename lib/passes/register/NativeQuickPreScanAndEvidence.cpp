@@ -374,10 +374,11 @@ struct EvidenceClassifier {
 
   bool calleePreservesRegister(llvm::Function *function,
                                llvm::GlobalVariable *global) const {
-    if (function == nullptr || registerIsUnaffected(global)) {
+    if (registerIsUnaffected(global)) {
       return true;
     }
-    if (function->isDeclaration() || function->isIntrinsic()) {
+    if (function == nullptr || function->isDeclaration() ||
+        function->isIntrinsic()) {
       return false;
     }
     const auto &written = writtenGlobalsOf(*function);
@@ -552,6 +553,13 @@ struct EvidenceClassifier {
         if (auto info = parseNativeRegisterBoundary(*boundaryCall)) {
           if (info->Kind == NativeRegisterBoundaryKind::Exit &&
               info->Global == global && info->Value == entry) {
+            continue;
+          }
+          if (info->Kind == NativeRegisterBoundaryKind::CallOut &&
+              info->Global == global && info->Value == entry) {
+            // 调用后默认沿用入口值只是出口透传状态，不是调用者对入口值的
+            // 真实消费；否则未触碰的 RDI 会仅凭 call_out/exit 链被误判为
+            // CallerInput，绕开间接虚调用前缀护栏。
             continue;
           }
           if (info->Kind == NativeRegisterBoundaryKind::CallIn &&

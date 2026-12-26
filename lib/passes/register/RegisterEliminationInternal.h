@@ -662,6 +662,13 @@ struct SignatureRewriteState {
   // Keep their inferred type on the callsite, then rebuild the call with the
   // typed function pointer during signature rewrite.
   std::map<llvm::CallBase *, SignatureShape> IndirectCallShapes;
+  // V7 single-engine: local SSA builder runs before callsite evidence inference,
+  // so keep candidate call_in nodes and defer pruning to the outer engine.
+  bool DeferCallsiteEvidenceInference = false;
+  // Values written to a register by an instruction tagged with
+  // !notdec.register.float_write.  Reused by local evidence collection so
+  // integer-packed values are not mistaken for floating-point arguments.
+  llvm::DenseSet<const llvm::Value *> FloatWrittenValues;
   // Per-callsite parameter evidence for indirect calls.  The evidence is
   // collected by NativeRegisterSummary from LocalDefinition / ForwardedEntry /
   // CallClobber provenance before SSA rewriting; this avoids treating every

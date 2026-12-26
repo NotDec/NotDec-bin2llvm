@@ -3,6 +3,7 @@
 
 #include "notdec-bin2llvm/intrinsics/NativeRegisterBoundary.h"
 #include "notdec-bin2llvm/passes/register/NativeLocalRegisterSSA.h"
+#include "notdec-bin2llvm/passes/register/NativeRegisterInterfaceRewrite.h"
 
 #include "llvm/IR/InlineAsm.h"
 #include "llvm/Support/ModRef.h"
@@ -6938,6 +6939,419 @@ bool testPruneUnselectedLocalCallInsRemovesOnlyExtraSlots() {
          verifyOk(module, "module failed verifier after prune call_in test");
 }
 
+struct ScopedV7SingleEngineEnv {
+  std::optional<std::string> Previous;
+  ScopedV7SingleEngineEnv() {
+    if (const char *value = ::getenv("NOTDEC_V7_SINGLE_ENGINE")) {
+      Previous = value;
+    }
+    ::setenv("NOTDEC_V7_SINGLE_ENGINE", "1", 1);
+  }
+  ~ScopedV7SingleEngineEnv() {
+    if (Previous.has_value()) {
+      ::setenv("NOTDEC_V7_SINGLE_ENGINE", Previous->c_str(), 1);
+    } else {
+      ::unsetenv("NOTDEC_V7_SINGLE_ENGINE");
+    }
+  }
+};
+
+void attachV7SingleEngineAbi(llvm::Module &module) {
+  notdec::bin2llvm::NativeAbiSpec abi;
+  abi.PrototypeName = "__v7_single_engine_test";
+  abi.StackPointerRegister = "RSP";
+  abi.StackPointerSpace = "register";
+  for (llvm::StringRef name : {"RDI", "RSI", "RDX"}) {
+    notdec::bin2llvm::NativeAbiParamEntry input;
+    input.MinSize = 1;
+    input.MaxSize = 8;
+    input.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+    input.Storage.Name = name.str();
+    abi.Inputs.push_back(input);
+  }
+  for (llvm::StringRef name : {"XMM0", "XMM1"}) {
+    notdec::bin2llvm::NativeAbiParamEntry input;
+    input.MinSize = 4;
+    input.MaxSize = 8;
+    input.MetaType = "float";
+    input.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+    input.Storage.Name = name.str();
+    abi.Inputs.push_back(input);
+  }
+  notdec::bin2llvm::NativeAbiParamEntry output;
+  output.MinSize = 1;
+  output.MaxSize = 8;
+  output.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+  output.Storage.Name = "RAX";
+  abi.Outputs.push_back(output);
+  for (llvm::StringRef name : {"RAX", "XMM0", "XMM1"}) {
+    notdec::bin2llvm::NativeAbiEffect killed;
+    killed.Kind = notdec::bin2llvm::NativeAbiEffectKind::KilledByCall;
+    killed.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+    killed.Storage.Name = name.str();
+    abi.Effects.push_back(killed);
+  }
+  for (llvm::StringRef name : {"RBX", "RBP"}) {
+    notdec::bin2llvm::NativeAbiEffect unaffected;
+    unaffected.Kind = notdec::bin2llvm::NativeAbiEffectKind::Unaffected;
+    unaffected.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+    unaffected.Storage.Name = name.str();
+    abi.Effects.push_back(unaffected);
+  }
+  notdec::bin2llvm::attachNativeAbiMetadata(module, abi);
+}
+
+bool v7SingleEngineHasRawRegisterAccess(llvm::Function &function,
+                                        llvm::ArrayRef<llvm::StringRef> names) {
+  for (llvm::StringRef name : names) {
+    if (hasRegisterLoad(function, name) ||
+        hasRegisterStore(function, name)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+std::string v7IndirectInputsText(const llvm::CallBase *call) {
+  if (call == nullptr) {
+    return {};
+  }
+  llvm::MDNode *node = call->getMetadata("notdec.indirect_inputs");
+  if (node == nullptr) {
+    return {};
+  }
+  const std::string prefix = "inputs=";
+  for (const llvm::MDOperand &operand : node->operands()) {
+    auto *text = llvm::dyn_cast_or_null<llvm::MDString>(operand.get());
+    if (text != nullptr && text->getString().starts_with(prefix)) {
+      return text->getString().drop_front(prefix.size()).str();
+    }
+  }
+  return {};
+}
+
+bool v7InputsTextHasUnit(const std::string &text, llvm::StringRef unit) {
+  return text.find(("R," + unit + ",").str()) != std::string::npos;
+}
+
+bool testV7SingleEngineEndToEndInternalAndExternalCalls() {
+  ScopedV7SingleEngineEnv env;
+  llvm::LLVMContext context;
+  llvm::Module module("v7-single-engine-e2e-internal-external", context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAbiWithInputs(module, {"RDI", "RSI", "RDX"});
+  llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::Type *i8Type = llvm::Type::getInt8Ty(context);
+  llvm::Type *ptrType = llvm::PointerType::get(context, 0);
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  auto *voidPtrType = llvm::FunctionType::get(
+      llvm::Type::getVoidTy(context), {ptrType}, false);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rsi = createRegisterGlobal(module, "RSI");
+  llvm::GlobalVariable *rdx = createRegisterGlobal(module, "RDX");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  llvm::GlobalVariable *rbx = createRegisterGlobal(module, "RBX");
+  (void)rsi;
+  (void)rdx;
+  auto *sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "v7_e2e_sink");
+  llvm::FunctionCallee keep = module.getOrInsertFunction(
+      "notdec.register.native_frame.keep", voidPtrType);
+
+  llvm::Function *internalCallee = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "v7_internal_add",
+      module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", internalCallee));
+    llvm::Value *arg = loadRegister(builder, rdi, "RDI", "arg");
+    llvm::Value *sum = builder.CreateAdd(
+        arg, llvm::ConstantInt::get(i64Type, 1), "sum");
+    storeRegister(builder, rax, sum, "RAX");
+    builder.CreateRetVoid();
+  }
+  llvm::Function *unknownExternal = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "v7_unknown_ext", module);
+  llvm::Function *knownExternal = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "v7_known_ext", module);
+
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "v7_main_caller", module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", caller));
+    llvm::Type *frameType = llvm::ArrayType::get(i8Type, 64);
+    llvm::AllocaInst *frame =
+        builder.CreateAlloca(frameType, nullptr, "notdec_stack.native");
+    builder.CreateCall(keep, {frame});
+    llvm::Value *rbxSlot = builder.CreateInBoundsGEP(
+        i8Type, frame, llvm::ConstantInt::get(i64Type, 16), "rbx.slot");
+    llvm::Value *entryRbx = loadRegister(builder, rbx, "RBX", "entry.rbx");
+    builder.CreateStore(entryRbx, rbxSlot);
+
+    storeRegister(builder, rdi, llvm::ConstantInt::get(i64Type, 41), "RDI");
+    builder.CreateCall(internalCallee);
+    llvm::Value *internalReturn =
+        loadRegister(builder, rax, "RAX", "internal.ret");
+    builder.CreateStore(internalReturn, sink);
+
+    storeRegister(builder, rdi, llvm::ConstantInt::get(i64Type, 7), "RDI");
+    storeRegister(builder, rsi, llvm::ConstantInt::get(i64Type, 9), "RSI");
+    builder.CreateCall(unknownExternal);
+
+    storeRegister(builder, rdi, llvm::ConstantInt::get(i64Type, 0x1234),
+                  "RDI");
+    builder.CreateCall(knownExternal);
+    llvm::Value *knownReturn =
+        loadRegister(builder, rax, "RAX", "known.ret");
+    builder.CreateStore(knownReturn, sink);
+
+    llvm::Value *reloaded =
+        builder.CreateLoad(i64Type, rbxSlot, "rbx.reload");
+    storeRegister(builder, rbx, reloaded, "RBX");
+    builder.CreateRetVoid();
+  }
+
+  notdec::bin2llvm::NativeExternalPrototype knownProto;
+  knownProto.FixedArgs = 1;
+  knownProto.TypedParams = {
+      notdec::bin2llvm::NativeExternalPrototype::ValueType::PointerSized};
+  knownProto.TypedReturn =
+      notdec::bin2llvm::NativeExternalPrototype::ValueType::I64;
+  knownProto.MaxReturnRegisters = 1;
+  notdec::bin2llvm::NativeLocalRegisterSSAOptions localOptions;
+  localOptions.ExternalPrototypes.emplace("v7_known_ext", knownProto);
+  (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module, localOptions);
+
+  bool ok = true;
+  for (llvm::Function &function : module) {
+    if (function.isDeclaration()) {
+      continue;
+    }
+    ok &= expect(function.getMetadata("notdec.register.summary") != nullptr,
+                 "V7 single engine did not attach register summary metadata");
+  }
+  llvm::NamedMDNode *externalInputs =
+      module.getNamedMetadata("notdec.external_inputs");
+  ok &= expect(externalInputs != nullptr &&
+                   externalInputs->getNumOperands() > 0,
+               "V7 single engine did not attach external_inputs metadata");
+
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteOptions rewriteOptions;
+  rewriteOptions.ExternalPrototypes = localOptions.ExternalPrototypes;
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module,
+                                                          rewriteOptions);
+  ok &= expect(summary.RemainingBoundaryNodes == 0,
+               "V7 single engine rewrite left boundary nodes");
+
+  llvm::Function *rewrittenInternal = module.getFunction("v7_internal_add");
+  llvm::Function *rewrittenCaller = module.getFunction("v7_main_caller");
+  llvm::Function *rewrittenUnknown = module.getFunction("v7_unknown_ext");
+  llvm::Function *rewrittenKnown = module.getFunction("v7_known_ext");
+  ok &= expect(rewrittenInternal != nullptr && rewrittenCaller != nullptr &&
+                   rewrittenUnknown != nullptr &&
+                   rewrittenKnown != nullptr,
+               "V7 single engine rewritten functions are missing");
+  if (!ok) {
+    return false;
+  }
+  ok &= expect(rewrittenInternal->arg_size() == 1 &&
+                   rewrittenInternal->getReturnType()->isIntegerTy(64),
+               "V7 internal callee has wrong rewritten signature");
+  ok &= expect(rewrittenCaller->arg_size() == 0,
+               "V7 caller exposed a fake parameter");
+  ok &= expect(rewrittenKnown->getFunctionType()->getNumParams() == 1 &&
+                   rewrittenKnown->getReturnType()->isIntegerTy(64),
+               "V7 known external has wrong rewritten signature");
+  ok &= expect(rewrittenUnknown->getFunctionType()->getNumParams() == 2,
+               "V7 unknown external did not get two inferred parameters");
+  ok &= expect(!v7SingleEngineHasRawRegisterAccess(
+                   *rewrittenCaller,
+                   {"RDI", "RSI", "RDX", "RAX", "RBX"}),
+               "V7 caller left a raw register load/store");
+  ok &= expect(!v7SingleEngineHasRawRegisterAccess(
+                   *rewrittenInternal, {"RDI", "RSI", "RDX", "RAX", "RBX"}),
+               "V7 callee left a raw register load/store");
+  for (llvm::Instruction &inst : llvm::instructions(*rewrittenCaller)) {
+    auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+    if (call == nullptr) {
+      continue;
+    }
+    if (call->getCalledFunction() == rewrittenInternal) {
+      ok &= expect(call->arg_size() == 1 &&
+                       llvm::isa<llvm::ConstantInt>(call->getArgOperand(0)),
+                   "V7 internal call argument was not rewritten");
+    }
+    if (call->getCalledFunction() == rewrittenUnknown) {
+      ok &= expect(call->arg_size() == 2,
+                   "V7 unknown external call argument count mismatch");
+    }
+    if (call->getCalledFunction() == rewrittenKnown) {
+      ok &= expect(call->arg_size() == 1,
+                   "V7 known external call argument count mismatch");
+    }
+  }
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after V7 internal/external e2e test");
+}
+
+bool testV7SingleEngineEndToEndIndirectAndFloatArgs() {
+  ScopedV7SingleEngineEnv env;
+  llvm::LLVMContext context;
+  llvm::Module module("v7-single-engine-e2e-indirect-float", context);
+  module.setDataLayout("e-p:64:64");
+  attachV7SingleEngineAbi(module);
+  llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::Type *ptrType = llvm::PointerType::get(context, 0);
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rsi = createRegisterGlobal(module, "RSI");
+  llvm::GlobalVariable *rdx = createRegisterGlobal(module, "RDX");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  llvm::GlobalVariable *xmm0 = createRegisterGlobal(module, "XMM0");
+  llvm::GlobalVariable *xmm1 = createRegisterGlobal(module, "XMM1");
+  (void)rax;
+  auto *targetGlobal = new llvm::GlobalVariable(
+      module, ptrType, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "v7_indirect_target");
+  llvm::Function *clobberExternal = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "v7_clobber_ext", module);
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "v7_indirect_caller",
+      module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", caller));
+    llvm::Value *target =
+        builder.CreateLoad(ptrType, targetGlobal, "indirect.target");
+    storeRegister(builder, rdi, llvm::ConstantInt::get(i64Type, 0x1234),
+                  "RDI");
+    llvm::StoreInst *floatStore = storeRegister(
+        builder, xmm0,
+        llvm::ConstantInt::get(i64Type, 0x3ff0000000000000ULL), "XMM0");
+    floatStore->setMetadata(
+        "notdec.register.float_write",
+        llvm::MDNode::get(context,
+                          llvm::MDString::get(context, "1")));
+    // Integer bits packed into a float register without a float write marker:
+    // must not be selected as a double argument.
+    storeRegister(builder, xmm1, llvm::ConstantInt::get(i64Type, 7), "XMM1");
+    builder.CreateCall(voidType, target);
+
+    builder.CreateCall(clobberExternal);
+    storeRegister(builder, rdi, llvm::ConstantInt::get(i64Type, 0x5678),
+                  "RDI");
+    llvm::StoreInst *floatStore2 = storeRegister(
+        builder, xmm0,
+        llvm::ConstantInt::get(i64Type, 0x4000000000000000ULL), "XMM0");
+    floatStore2->setMetadata(
+        "notdec.register.float_write",
+        llvm::MDNode::get(context,
+                          llvm::MDString::get(context, "1")));
+    builder.CreateCall(voidType, target);
+    builder.CreateRetVoid();
+  }
+  (void)rsi;
+  (void)rdx;
+
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  if (::getenv("NOTDEC_DEBUG_V7_SINGLE_ENGINE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  llvm::Function *rewrittenCaller = module.getFunction("v7_indirect_caller");
+  bool ok = expect(rewrittenCaller != nullptr,
+                   "V7 indirect caller is missing");
+  if (!ok) {
+    return false;
+  }
+  std::vector<llvm::CallBase *> indirectCalls;
+  for (llvm::Instruction &inst : llvm::instructions(*rewrittenCaller)) {
+    auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+    if (call != nullptr && call->getCalledFunction() == nullptr) {
+      indirectCalls.push_back(call);
+    }
+  }
+  ok &= expect(indirectCalls.size() == 2,
+               "V7 indirect caller did not keep two indirect callsites");
+  if (!ok) {
+    return false;
+  }
+  for (llvm::CallBase *call : indirectCalls) {
+    const std::string text = v7IndirectInputsText(call);
+    ok &= expect(v7InputsTextHasUnit(text, "RDI") &&
+                     v7InputsTextHasUnit(text, "XMM0"),
+                 "V7 indirect_inputs missing local integer/float argument");
+    ok &= expect(!v7InputsTextHasUnit(text, "RSI") &&
+                     !v7InputsTextHasUnit(text, "RDX") &&
+                     !v7InputsTextHasUnit(text, "XMM1"),
+                 "V7 indirect_inputs pulled untouched/clobber/integer-packed slot");
+    const uint64_t id = notdec::bin2llvm::getNativeRegisterCallsiteId(*call);
+    std::set<std::string> callInRegisters;
+    for (llvm::Instruction &inst : llvm::instructions(*rewrittenCaller)) {
+      auto *node = llvm::dyn_cast<llvm::CallInst>(&inst);
+      if (node == nullptr) {
+        continue;
+      }
+      std::optional<notdec::bin2llvm::NativeRegisterBoundaryInfo> info =
+          notdec::bin2llvm::parseNativeRegisterBoundary(*node);
+      if (info &&
+          info->Kind == notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn &&
+          info->CallsiteId == id) {
+        callInRegisters.insert(info->Global->getName().str());
+      }
+    }
+    ok &= expect(callInRegisters ==
+                     std::set<std::string>{"RDI", "XMM0"},
+                 "V7 indirect call kept wrong call_in candidate set");
+  }
+
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_V7_SINGLE_ENGINE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+  ok &= expect(summary.RemainingBoundaryNodes == 0,
+               "V7 indirect rewrite left boundary nodes");
+  rewrittenCaller = module.getFunction("v7_indirect_caller");
+  ok &= expect(rewrittenCaller != nullptr,
+               "V7 indirect caller disappeared after rewrite");
+  if (rewrittenCaller != nullptr) {
+    unsigned indirectCount = 0;
+    for (llvm::Instruction &inst : llvm::instructions(*rewrittenCaller)) {
+      auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+      if (call == nullptr || call->getCalledFunction() != nullptr) {
+        continue;
+      }
+      ++indirectCount;
+      ok &= expect(call->arg_size() == 2,
+                   "V7 indirect call did not materialize two arguments");
+      unsigned floatArgs = 0;
+      unsigned intArgs = 0;
+      for (llvm::Value *arg : call->args()) {
+        floatArgs += arg->getType()->isDoubleTy() ? 1 : 0;
+        intArgs += arg->getType()->isIntegerTy(64) ? 1 : 0;
+      }
+      ok &= expect(floatArgs == 1 && intArgs == 1,
+                   "V7 indirect call argument types are wrong");
+    }
+    ok &= expect(indirectCount == 2,
+                 "V7 indirect rewrite lost an indirect callsite");
+    ok &= expect(!v7SingleEngineHasRawRegisterAccess(
+                     *rewrittenCaller,
+                     {"RDI", "RSI", "RDX", "RAX", "XMM0", "XMM1"}),
+                 "V7 indirect caller left a raw register load/store");
+  }
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after V7 indirect/float e2e test");
+}
+
 } // namespace
 
 int main() {
@@ -7012,5 +7426,7 @@ int main() {
   ok &= testLocalSsaExternalCallsiteEvidenceOriginClassification();
   ok &= testLocalSsaExternalCallsiteEvidenceDrivesInferExternalAndIndirect();
   ok &= testPruneUnselectedLocalCallInsRemovesOnlyExtraSlots();
+  ok &= testV7SingleEngineEndToEndInternalAndExternalCalls();
+  ok &= testV7SingleEngineEndToEndIndirectAndFloatArgs();
   return ok ? 0 : 1;
 }

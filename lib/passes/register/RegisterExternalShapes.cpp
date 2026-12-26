@@ -1296,9 +1296,51 @@ bool isRegisterGlobalLoad(const llvm::LoadInst &load) {
       load.getPointerOperand()->stripPointerCasts());
 }
 
+// A register read node is either the legacy lifted load/partial_read from a
+// register global, or the local-SSA boundary value node that replaced it
+// (`notdec.reg.entry` / `notdec.reg.call_out`).
+struct RegisterReadNode {
+  const llvm::Instruction *Inst = nullptr;
+  const llvm::GlobalVariable *Global = nullptr;
+};
+
+std::optional<RegisterReadNode>
+matchRegisterReadNode(const llvm::Value *value) {
+  const llvm::Value *stripped = stripPointerAndIntCasts(value);
+  if (auto *load = llvm::dyn_cast_or_null<llvm::LoadInst>(stripped)) {
+    if (!isRegisterGlobalLoad(*load)) {
+      return std::nullopt;
+    }
+    auto *global = llvm::dyn_cast_or_null<llvm::GlobalVariable>(
+        load->getPointerOperand()->stripPointerCasts());
+    if (global == nullptr) {
+      return std::nullopt;
+    }
+    return RegisterReadNode{load, global};
+  }
+  if (auto *call = llvm::dyn_cast_or_null<llvm::CallBase>(stripped)) {
+    if (auto info = parseNativeRegisterBoundary(*call)) {
+      if ((info->Kind == NativeRegisterBoundaryKind::Entry ||
+           info->Kind == NativeRegisterBoundaryKind::CallOut) &&
+          info->Global != nullptr) {
+        return RegisterReadNode{call, info->Global};
+      }
+      return std::nullopt;
+    }
+    if (auto partial = parseNativeRegisterPartialRead(*call)) {
+      if (partial->Global != nullptr) {
+        return RegisterReadNode{call, partial->Global};
+      }
+    }
+  }
+  return std::nullopt;
+}
+
 // Match `load (load (reg) + const)` (and the zero-offset slot-0 form), i.e. a
 // two-level vtable dispatch whose receiver lives in a lifted register global.
-std::optional<std::pair<const llvm::LoadInst *, const llvm::GlobalVariable *>>
+// In the V7 single-engine path the receiver read is a notdec.reg.entry /
+// call_out boundary node instead of the old load @REG / partial_read @REG.
+std::optional<std::pair<const llvm::Instruction *, const llvm::GlobalVariable *>>
 matchTwoLevelVcallReceiverLoad(const llvm::CallBase &call) {
   const llvm::Value *called =
       peelSameBlockRegisterStoreLoad(call.getCalledOperand());
@@ -1338,29 +1380,24 @@ matchTwoLevelVcallReceiverLoad(const llvm::CallBase &call) {
 
   // The receiver side is deliberately strict: `*(reg)`, not `*(reg + field)`.
   // A constant offset here is a struct member callback, not a vtable base.
-  const auto *regLoad = llvm::dyn_cast_or_null<llvm::LoadInst>(
-      stripPointerAndIntCasts(vptrLoad->getPointerOperand()));
-  if (regLoad == nullptr) {
+  std::optional<RegisterReadNode> regRead =
+      matchRegisterReadNode(vptrLoad->getPointerOperand());
+  if (!regRead.has_value()) {
     return std::nullopt;
   }
-  const auto *regGlobal = llvm::dyn_cast<llvm::GlobalVariable>(
-      regLoad->getPointerOperand()->stripPointerCasts());
-  if (regGlobal == nullptr) {
-    return std::nullopt;
-  }
-  return std::make_pair(regLoad, regGlobal);
+  return std::make_pair(regRead->Inst, regRead->Global);
 }
 
 // True when the receiver register still holds the value read by regLoad at the
 // indirect call.  Only a same-block scan is attempted; cross-block freshness is
 // covered separately by ForwardedEntry evidence in the summary.
-bool isRegisterUnmodifiedBetween(const llvm::LoadInst &regLoad,
+bool isRegisterUnmodifiedBetween(const llvm::Instruction &regRead,
                                  const llvm::CallBase &call,
                                  const llvm::GlobalVariable &regGlobal) {
-  if (regLoad.getParent() != call.getParent()) {
+  if (regRead.getParent() != call.getParent()) {
     return false;
   }
-  for (const llvm::Instruction *inst = regLoad.getNextNode(); inst != nullptr;
+  for (const llvm::Instruction *inst = regRead.getNextNode(); inst != nullptr;
        inst = inst->getNextNode()) {
     if (inst == &call) {
       return true;
@@ -1389,6 +1426,7 @@ bool isRegisterUnmodifiedBetween(const llvm::LoadInst &regLoad,
     const bool allowedHelper =
         name.starts_with("notdec.partial_read.") ||
         name.starts_with("notdec.partial_write.") ||
+        name.starts_with("notdec.reg.") ||
         name == "notdec.register.native_frame.keep";
     if (!callee->isIntrinsic() && !allowedHelper) {
       return false;
@@ -1397,16 +1435,16 @@ bool isRegisterUnmodifiedBetween(const llvm::LoadInst &regLoad,
   return false;
 }
 
-unsigned inferTwoLevelVcallIntegerPrefix(
+  unsigned inferTwoLevelVcallIntegerPrefix(
     const llvm::CallBase &call,
     llvm::ArrayRef<NativeRegisterCallsiteSlotEvidence> integerSlots) {
   std::optional<
-      std::pair<const llvm::LoadInst *, const llvm::GlobalVariable *>>
+      std::pair<const llvm::Instruction *, const llvm::GlobalVariable *>>
       matched = matchTwoLevelVcallReceiverLoad(call);
   if (!matched.has_value()) {
     return 0;
   }
-  const llvm::LoadInst *regLoad = matched->first;
+  const llvm::Instruction *regRead = matched->first;
   const llvm::GlobalVariable *regGlobal = matched->second;
 
   unsigned index = 0;
@@ -1425,7 +1463,7 @@ unsigned inferTwoLevelVcallIntegerPrefix(
 
   const NativeRegisterCallsiteSlotEvidence &receiver = integerSlots[index];
   const bool fresh =
-      isRegisterUnmodifiedBetween(*regLoad, call, *regGlobal) ||
+      isRegisterUnmodifiedBetween(*regRead, call, *regGlobal) ||
       receiver.Origin == NativeRegisterCallsiteValueOrigin::ForwardedEntry;
   if (!fresh) {
     return 0;

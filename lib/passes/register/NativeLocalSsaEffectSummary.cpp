@@ -1,4 +1,5 @@
 #include "RegisterEliminationInternal.h"
+#include "notdec-bin2llvm/passes/vararg/NativeVarArgRewrite.h"
 
 #include "llvm/ADT/APInt.h"
 #include "llvm/ADT/DenseMap.h"
@@ -1122,10 +1123,11 @@ struct ForwardState {
     Worklist.push_back(WorkItem{value, offset, delta});
   }
 
-  bool loadOnlyRestoresToGlobal(llvm::LoadInst *load) {
-    llvm::SmallPtrSet<llvm::Value *, 16> seen;
+  bool valueOnlyRestoresToGlobal(
+      llvm::Value *root, llvm::SmallPtrSetImpl<llvm::Value *> &seen,
+      llvm::SmallPtrSetImpl<const llvm::LoadInst *> &visitedLoads) {
     llvm::SmallVector<llvm::Value *, 16> worklist;
-    worklist.push_back(load);
+    worklist.push_back(root);
     while (!worklist.empty()) {
       llvm::Value *current = worklist.pop_back_val();
       if (!seen.insert(current).second) {
@@ -1160,10 +1162,56 @@ struct ForwardState {
             continue;
           }
         }
+        if (auto *store = llvm::dyn_cast<llvm::StoreInst>(user)) {
+          if (store->getPointerOperand() == current) {
+            return false;
+          }
+          auto frameStoreIt = Index.FrameStoreByInst.find(store);
+          if (frameStoreIt == Index.FrameStoreByInst.end()) {
+            return false;
+          }
+          llvm::AllocaInst *alloca = frameStoreIt->second.first;
+          const SlotAccess &storeAccess = frameStoreIt->second.second;
+          if (alloca == nullptr ||
+              frameSlotEscaped(Index, alloca, storeAccess.Offset,
+                               storeAccess.Size)) {
+            return false;
+          }
+          auto loadsIt = Index.FrameLoadsByAlloca.find(alloca);
+          if (loadsIt == Index.FrameLoadsByAlloca.end()) {
+            continue;
+          }
+          for (const SlotAccess &access : loadsIt->second) {
+            if (!byteRangesOverlap(access.Offset, access.Size,
+                                   storeAccess.Offset, storeAccess.Size)) {
+              continue;
+            }
+            auto *targetLoad = llvm::dyn_cast<llvm::LoadInst>(access.Inst);
+            if (targetLoad == nullptr) {
+              return false;
+            }
+            if (!visitedLoads.insert(targetLoad).second) {
+              continue;
+            }
+            if (!valueOnlyRestoresToGlobal(targetLoad, seen, visitedLoads)) {
+              return false;
+            }
+          }
+          continue;
+        }
         return false;
       }
     }
     return true;
+  }
+
+  bool loadOnlyRestoresToGlobal(llvm::LoadInst *load) {
+    llvm::SmallPtrSet<llvm::Value *, 16> seen;
+    llvm::SmallPtrSet<const llvm::LoadInst *, 16> visitedLoads;
+    if (!visitedLoads.insert(load).second) {
+      return true;
+    }
+    return valueOnlyRestoresToGlobal(load, seen, visitedLoads);
   }
 
   bool storeSlotExempt(llvm::StoreInst *store, llvm::APInt mask,
@@ -1229,11 +1277,13 @@ struct ForwardState {
           owner == nullptr ? nullptr : owner->getCalledFunction();
       llvm::APInt usedMask = allOnes(mask.getBitWidth());
       if (Solver.isInternalCallee(callee)) {
-        unsigned callWidth = Solver.registerWidth(info.Global);
-        CellMasks calleeCell =
-            Solver.cellFor(callee, info.Global, callWidth);
-        usedMask = extractSegment(calleeCell.Use, info.BitOffset,
-                                  mask.getBitWidth(), callWidth);
+        if (callee == nullptr || !isNativeVarArgFunction(*callee)) {
+          unsigned callWidth = Solver.registerWidth(info.Global);
+          CellMasks calleeCell =
+              Solver.cellFor(callee, info.Global, callWidth);
+          usedMask = extractSegment(calleeCell.Use, info.BitOffset,
+                                    mask.getBitWidth(), callWidth);
+        }
       }
       recordUse(mask & usedMask, offset);
       return true;
@@ -1360,11 +1410,15 @@ struct ForwardState {
         }
         if (constant != nullptr && valueWidth(binary) == width) {
           llvm::APInt c = normalizeMask(constant->getValue(), width);
-          llvm::APInt projected =
-              opcode == llvm::Instruction::And ? (mask & c)
-                                               : (mask & (~c));
-          if (maskNonZero(projected)) {
-            push(binary, offset, projected);
+          if (opcode == llvm::Instruction::And) {
+            if (maskNonZero(mask & c)) {
+              push(binary, offset, mask);
+            }
+          } else {
+            llvm::APInt projected = mask & (~c);
+            if (maskNonZero(projected)) {
+              push(binary, offset, projected);
+            }
           }
           return;
         }
@@ -1404,14 +1458,9 @@ struct ForwardState {
               push(binary, nextOffset, projected);
             }
           } else {
-            int64_t nextOffset = offset + static_cast<int64_t>(shift);
-            if (nextOffset < -512 || nextOffset > 512) {
+            if (!llvm::isInstructionTriviallyDead(binary)) {
               recordUse(mask, offset);
               return;
-            }
-            llvm::APInt projected = mask.lshr(shift);
-            if (maskNonZero(projected)) {
-              push(binary, nextOffset, projected);
             }
           }
           return;

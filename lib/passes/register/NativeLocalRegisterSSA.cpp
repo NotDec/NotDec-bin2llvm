@@ -2276,6 +2276,61 @@ uint64_t canonicalizeFloatingPointControlRegisters(
   return rewritten;
 }
 
+bool isForwardedVarArgTailSlot(const NativeRegisterCallsiteSlotEvidence &slot) {
+  return slot.Origin == NativeRegisterCallsiteValueOrigin::ForwardedEntry ||
+         slot.ForwardedEntryLike;
+}
+
+void markForwardedVarArgTailCallIns(
+    llvm::CallBase &call,
+    llvm::ArrayRef<NativeRegisterCallInputSlot> slots) {
+  if (slots.empty()) {
+    return;
+  }
+  llvm::Function *function = call.getFunction();
+  if (function == nullptr) {
+    return;
+  }
+  const uint64_t callsiteId = getNativeRegisterCallsiteId(call);
+  for (llvm::Instruction &inst : llvm::instructions(*function)) {
+    auto *node = llvm::dyn_cast<llvm::CallInst>(&inst);
+    if (node == nullptr) {
+      continue;
+    }
+    std::optional<NativeRegisterBoundaryInfo> info =
+        parseNativeRegisterBoundary(*node);
+    if (!info || info->Kind != NativeRegisterBoundaryKind::CallIn) {
+      continue;
+    }
+    if (callsiteId != 0) {
+      if (info->CallsiteId != callsiteId) {
+        continue;
+      }
+    } else if (!node->comesBefore(&call)) {
+      continue;
+    }
+    if (info->Global == nullptr) {
+      continue;
+    }
+    const uint64_t nodeStart = info->BitOffset;
+    const uint64_t nodeEnd = nodeStart + info->BitWidth;
+    for (const NativeRegisterCallInputSlot &slot : slots) {
+      if (slot.Kind != NativeRegisterCallInputSlotKind::Register ||
+          info->Global->getName() != slot.UnitName) {
+        continue;
+      }
+      const uint64_t slotStart = slot.OffsetBits;
+      const uint64_t slotEnd =
+          slotStart + (slot.SizeBits != 0 ? slot.SizeBits : info->BitWidth);
+      if (slotStart < nodeEnd && nodeStart < slotEnd) {
+        node->setMetadata("notdec.vararg_forwarded_entry",
+                          llvm::MDNode::get(call.getContext(), {}));
+        break;
+      }
+    }
+  }
+}
+
 } // namespace
 
 NativeLocalRegisterSSASummary
@@ -2429,6 +2484,340 @@ runNativeLocalRegisterSSA(llvm::Module &module,
   std::vector<NativeRegisterCallInputSlot> evidenceSlots =
       unknownExternalEvidenceSlots(abi, module);
 
+  const bool useV7SingleEngine =
+      (::getenv("NOTDEC_V7_SINGLE_ENGINE") != nullptr) &&
+      !options.UseLiveOutFacts;
+  if (useV7SingleEngine) {
+    // V7 单引擎：快速粗粒度 pre-scan 代替完整自底向上 summary，builder 先
+    // 发出候选 call_in，再做逐调用点证据推断并精确裁剪。
+    std::map<llvm::Function *, FunctionSummaryFacts> facts =
+        computeQuickRegisterPreScan(module, units, abi,
+                                    eliminationOptions.IgnoredRegisters,
+                                    externalShapes);
+    printLocalTiming("prescan", localSecondsSince(tPhase));
+    tPhase = std::chrono::steady_clock::now();
+
+    SignatureRewriteState signatureState;
+    signatureState.DynamicSpCallsites = dynamicSpCallsites;
+    signatureState.LocalEvidenceSlots = evidenceSlots;
+    signatureState.LocalExternalShapes = &externalShapes;
+    signatureState.DeferCallsiteEvidenceInference = true;
+
+    for (llvm::Function &function : module) {
+      if (function.isDeclaration()) {
+        continue;
+      }
+      ++summary.FunctionsSeen;
+      NativeRegisterEliminationFunctionSummary functionSummary;
+      FunctionBuilder builder(function, units, facts, abi, eliminationOptions,
+                              functionSummary, signatureState,
+                              /*localBoundary=*/true);
+      builder.run();
+      summary.LoadsSeen += functionSummary.LoadsSeen;
+      summary.LoadsReplaced += functionSummary.LoadsReplaced;
+      summary.PhisCreated += functionSummary.PhisCreated;
+      summary.DeadStoresRemoved += functionSummary.DeadStoresRemoved;
+    }
+    printLocalTiming("builder", localSecondsSince(tPhase));
+    tPhase = std::chrono::steady_clock::now();
+
+    LocalSsaCallsiteEvidenceOptions evidenceOpts;
+    evidenceOpts.IgnoredRegisters = eliminationOptions.IgnoredRegisters;
+    evidenceOpts.ExternalShapes = &externalShapes;
+    evidenceOpts.EvidenceSlots = &evidenceSlots;
+    evidenceOpts.FloatWrittenValues = &signatureState.FloatWrittenValues;
+    std::vector<NativeRegisterExternalCallsite> callsites =
+        collectLocalSsaExternalCallsiteEvidence(module, units, abi,
+                                                evidenceOpts);
+    NativeRegisterSummary evidenceSummary;
+    evidenceSummary.ExternalCallsites = std::move(callsites);
+
+    std::vector<NativeRegisterEliminationWarning> externalInferenceWarnings;
+    NativeExternalCallsiteShapeMap externalCallsiteShapes =
+        inferExternalCallShapes(externalPrototypes, evidenceSummary, units,
+                                externalInferenceWarnings,
+                                /*annotateVarArgTailInputs=*/true);
+    externalShapes =
+        buildExternalCallShapes(module, units, abi, externalPrototypes);
+    for (const NativeRegisterExternalCallsite &callsite :
+         evidenceSummary.ExternalCallsites) {
+      if (callsite.Call == nullptr ||
+          callsite.Kind !=
+              NativeRegisterExternalCallsiteKind::UnknownExternal ||
+          callsite.Indirect ||
+          externalCallsiteShapes.count(callsite.Call) != 0) {
+        continue;
+      }
+      auto declarationIt = externalShapes.find(callsite.CalleeName);
+      if (declarationIt != externalShapes.end()) {
+        externalCallsiteShapes.emplace(callsite.Call, declarationIt->second);
+        continue;
+      }
+      if (lookupNativeExternalPrototype(externalPrototypes,
+                                        callsite.CalleeName) == nullptr) {
+        externalCallsiteShapes.emplace(callsite.Call,
+                                       NativeExternalCallShape{});
+      }
+    }
+
+    std::unordered_map<
+        std::string,
+        std::unordered_map<size_t, const NativeExternalCallShape *>>
+        firstCallsiteShapeByCalleeAndArity;
+    for (llvm::Function &function : module) {
+      if (function.isDeclaration()) {
+        continue;
+      }
+      for (llvm::Instruction &inst : llvm::instructions(function)) {
+        auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+        if (call == nullptr) {
+          continue;
+        }
+        llvm::Function *called = call->getCalledFunction();
+        if (called == nullptr) {
+          continue;
+        }
+        auto callsiteIt = externalCallsiteShapes.find(call);
+        if (callsiteIt == externalCallsiteShapes.end()) {
+          continue;
+        }
+        auto &byArity =
+            firstCallsiteShapeByCalleeAndArity[called->getName().str()];
+        byArity.emplace(callsiteIt->second.Inputs.size(),
+                        &callsiteIt->second);
+      }
+    }
+    std::map<std::string, NativeExternalCallShape, std::less<>>
+        inferredDeclarationShapes;
+    for (const std::string &callee : inferredExternalCallees) {
+      NativeExternalCallShape shape;
+      auto declarationIt = externalShapes.find(callee);
+      if (declarationIt != externalShapes.end()) {
+        shape = declarationIt->second;
+      }
+      if (shape.VarArg) {
+        auto calleeIt = firstCallsiteShapeByCalleeAndArity.find(callee);
+        if (calleeIt != firstCallsiteShapeByCalleeAndArity.end()) {
+          auto callsiteIt =
+              calleeIt->second.find(static_cast<size_t>(shape.FixedArgs));
+          if (callsiteIt != calleeIt->second.end()) {
+            shape.Inputs = callsiteIt->second->Inputs;
+          }
+        }
+      }
+      inferredDeclarationShapes.emplace(callee, std::move(shape));
+    }
+    if (!inferredDeclarationShapes.empty()) {
+      attachNativeExternalInputMetadata(module, inferredDeclarationShapes);
+    }
+
+    std::map<const llvm::CallBase *,
+             std::vector<NativeRegisterCallInputSlot>>
+        indirectInputs;
+    inferIndirectCallInputs(evidenceSummary, indirectInputs);
+    for (const NativeRegisterExternalCallsite &callsite :
+         evidenceSummary.ExternalCallsites) {
+      if (callsite.Call == nullptr || !callsite.Indirect ||
+          callsite.Kind !=
+              NativeRegisterExternalCallsiteKind::UnknownExternal) {
+        continue;
+      }
+      indirectInputs.emplace(callsite.Call,
+                             std::vector<NativeRegisterCallInputSlot>{});
+    }
+    for (llvm::Function &function : module) {
+      if (function.isDeclaration()) {
+        continue;
+      }
+      for (llvm::Instruction &inst : llvm::instructions(function)) {
+        auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+        if (call == nullptr) {
+          continue;
+        }
+        const NativeCallsiteHint *hint =
+            findCallsiteHint(*call, options.CallsiteHints);
+        if (hint == nullptr || !hint->Indirect || !hint->Params.has_value()) {
+          continue;
+        }
+        std::vector<NativeRegisterCallInputSlot> slots;
+        for (const NativeRegisterSlotSpec &spec : *hint->Params) {
+          std::optional<NativeRegisterCallInputSlot> slot =
+              callInputSlotForHintParam(spec, units, module);
+          if (slot) {
+            slots.push_back(std::move(*slot));
+          }
+        }
+        indirectInputs[call] = std::move(slots);
+      }
+    }
+    warnUnmatchedCallsiteHints(module, options.CallsiteHints);
+    attachNativeIndirectInputMetadata(module, indirectInputs);
+
+    // 内部 vararg 的固定参数前缀必须来自 callee 精确的入口读事实。
+    // V7 的 quick pre-scan 对外部未知调用保守标记了全部 ABI 输入寄存器，
+    // 会让带未知外部调用的 callee 看起来读了 RDI..ZMM0 全部槽；这里在
+    // builder 之后、裁剪 call_in 之前用同一套局部 SSA 效应摘要重算一份，
+    // 只用于固定前缀判定（最终 metadata 仍由简化后的摘要生成）。
+    std::map<llvm::Function *, FunctionSummaryFacts> varArgFixedFacts;
+    bool needVarArgFixedFacts = false;
+    for (const NativeRegisterExternalCallsite &callsite :
+         evidenceSummary.ExternalCallsites) {
+      if (callsite.Kind == NativeRegisterExternalCallsiteKind::InternalVarArg) {
+        needVarArgFixedFacts = true;
+        break;
+      }
+    }
+    if (needVarArgFixedFacts) {
+      LocalSsaEffectSummaryOptions effectOptions;
+      effectOptions.IgnoredRegisters = eliminationOptions.IgnoredRegisters;
+      effectOptions.Prototypes = &externalPrototypes;
+      varArgFixedFacts =
+          computeLocalSsaEffectSummary(module, units, abi, effectOptions);
+    }
+
+    std::map<const llvm::CallBase *,
+             std::vector<NativeRegisterCallInputSlot>>
+        selectedSlots;
+    for (const auto &[call, shape] : externalCallsiteShapes) {
+      if (call == nullptr) {
+        continue;
+      }
+      std::vector<NativeRegisterCallInputSlot> &selected =
+          selectedSlots[call];
+      selected.insert(selected.end(), shape.Inputs.begin(),
+                      shape.Inputs.end());
+      if (!shape.VarArgInputs.empty()) {
+        selected.insert(selected.end(), shape.VarArgInputs.begin(),
+                        shape.VarArgInputs.end());
+      }
+    }
+    for (const auto &[call, slots] : indirectInputs) {
+      if (call == nullptr) {
+        continue;
+      }
+      selectedSlots[call] = slots;
+    }
+    for (const NativeRegisterExternalCallsite &callsite :
+         evidenceSummary.ExternalCallsites) {
+      if (callsite.Kind !=
+              NativeRegisterExternalCallsiteKind::InternalVarArg ||
+          callsite.Call == nullptr) {
+        continue;
+      }
+      const llvm::CallBase &call = *callsite.Call;
+      std::vector<NativeRegisterCallInputSlot> selected;
+      std::set<llvm::GlobalVariable *> fixedUnits;
+      llvm::Function *callee = call.getCalledFunction();
+      auto fnIt = callee != nullptr ? varArgFixedFacts.find(callee)
+                                    : varArgFixedFacts.end();
+      if (callee != nullptr && fnIt != varArgFixedFacts.end()) {
+        auto addFixedPrefix = [&](const auto &abiSlots) {
+          for (const AbiFacts::RegisterSlot &regSlot : abiSlots) {
+            const RegisterUnit *unit =
+                unitByName(units, regSlot.UnitName);
+            if (unit == nullptr ||
+                eliminationOptions.IgnoredRegisters.count(unit->Name) != 0 ||
+                isSegmentBaseUnit(unit->Name) ||
+                isX87StackRegisterName(unit->Name)) {
+              break;
+            }
+            auto regIt = fnIt->second.Registers.find(unit->Name);
+            if (regIt == fnIt->second.Registers.end() ||
+                regIt->second.MayUseEntryMask.isZero()) {
+              break;
+            }
+            fixedUnits.insert(unit->Global);
+            selected.push_back(callInputSlot(regSlot));
+          }
+        };
+        addFixedPrefix(abi.IntegerInputsInOrder);
+        addFixedPrefix(abi.FloatInputsInOrder);
+      }
+
+      std::vector<NativeRegisterCallsiteSlotEvidence> integerSlots;
+      std::vector<NativeRegisterCallsiteSlotEvidence> floatSlots;
+      for (NativeRegisterCallsiteSlotEvidence slot : callsite.Slots) {
+        if (slot.Kind != NativeRegisterCallInputSlotKind::Register) {
+          continue;
+        }
+        const RegisterUnit *unit = unitByName(units, slot.UnitName);
+        if (unit == nullptr || fixedUnits.count(unit->Global) != 0) {
+          continue;
+        }
+        if (slot.Float) {
+          slot.Index = floatSlots.size();
+          floatSlots.push_back(std::move(slot));
+        } else {
+          slot.Index = integerSlots.size();
+          integerSlots.push_back(std::move(slot));
+        }
+      }
+      std::vector<NativeRegisterCallInputSlot> forwardedTailSlots;
+      auto addTail = [&](const NativeRegisterCallsiteSlotEvidence &slot) {
+        selected.push_back(callInputSlot(slot));
+        if (isForwardedVarArgTailSlot(slot)) {
+          forwardedTailSlots.push_back(selected.back());
+        }
+      };
+      const unsigned integerCount = localDefinitionPrefix(integerSlots);
+      for (unsigned index = 0; index < integerCount; ++index) {
+        addTail(integerSlots[index]);
+      }
+      const std::optional<unsigned> sseVarArgs =
+          isLikelyX86_64SysVAbi(abi)
+              ? constantLowByteBeforeCall(callsite, units, "RAX")
+              : std::nullopt;
+      if (sseVarArgs.has_value()) {
+        const unsigned wanted =
+            std::min<unsigned>(*sseVarArgs, floatSlots.size());
+        unsigned added = 0;
+        for (const NativeRegisterCallsiteSlotEvidence &slot : floatSlots) {
+          if (added >= wanted ||
+              slot.Origin !=
+                  NativeRegisterCallsiteValueOrigin::LocalDefinition) {
+            break;
+          }
+          addTail(slot);
+          ++added;
+        }
+      } else {
+        const unsigned floatCount = localDefinitionPrefix(floatSlots);
+        for (unsigned index = 0; index < floatCount; ++index) {
+          addTail(floatSlots[index]);
+        }
+      }
+      selectedSlots[callsite.Call] = std::move(selected);
+      if (!forwardedTailSlots.empty()) {
+        markForwardedVarArgTailCallIns(
+            const_cast<llvm::CallBase &>(call), forwardedTailSlots);
+      }
+    }
+    (void)pruneUnselectedLocalCallIns(module, selectedSlots, units);
+    printLocalTiming("evidence-infer", localSecondsSince(tPhase));
+    tPhase = std::chrono::steady_clock::now();
+
+    if (options.RunStandardSimplification) {
+      runLocalSimplification(module);
+      printLocalTiming("simplification", localSecondsSince(tPhase));
+      tPhase = std::chrono::steady_clock::now();
+    }
+    if (options.RunPreNormalization && options.EnableVarArgRecovery) {
+      if (foldManualVaArgSequences(module) > 0 &&
+          options.RunStandardSimplification) {
+        runLocalSimplification(module);
+      }
+    }
+    LocalSsaEffectSummaryOptions effectOptions;
+    effectOptions.IgnoredRegisters = eliminationOptions.IgnoredRegisters;
+    effectOptions.Prototypes = &externalPrototypes;
+    std::map<llvm::Function *, FunctionSummaryFacts> ssaFacts =
+        computeLocalSsaEffectSummary(module, units, abi, effectOptions);
+    attachLocalSsaEffectSummaryMetadata(
+        module, ssaFacts, units, abi,
+        eliminationOptions.IgnoredRegisters);
+    printLocalTiming("ssa-effects", localSecondsSince(tPhase));
+    tPhase = std::chrono::steady_clock::now();
+  } else {
   NativeRegisterSummaryOptions summaryOptions;
   // Phase 2 从 !notdec.register.summary 读结构效应事实（边界 IR 里已经没有
   // 寄存器读写可以扫描了），所以这里必须把事实落到 metadata 上。
@@ -2814,6 +3203,7 @@ runNativeLocalRegisterSSA(llvm::Module &module,
           module, ssaFacts, units, abi,
           eliminationOptions.IgnoredRegisters);
     }
+  }
   }
 
   printLocalTiming("residual-stats", localSecondsSince(tPhase));
