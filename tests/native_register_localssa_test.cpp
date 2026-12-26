@@ -7889,6 +7889,79 @@ bool testV7SingleEngineExplicitCopyPreservesArgument() {
          verifyOk(module, "module failed verifier after explicit copy test");
 }
 
+// notdec.register.callsite_sp.* 与真实调用共享同一个 !notdec.callsite id，
+// 且排在 call_in 之前。边界归属必须跳过它解析到真正的内部 callee，否则
+// call_in/call_out 会被当成外部调用，caller 的 R12 被误标成 MayUseEntry。
+bool testLocalSsaEffectSummarySkipsCallsiteSpOwner() {
+  llvm::LLVMContext context;
+  llvm::Module module("ssa-effect-callsite-sp-owner", context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAbiWithR12CalleeSaved(module);
+  llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::GlobalVariable *r12 = createRegisterGlobal(module, "R12");
+
+  llvm::Function *callee = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "callsite_sp_preserve_r12_callee", module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", callee));
+    llvm::Value *entryR12 = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, r12,
+        i64Type, 64, 0, nullptr, "callee.R12.entry");
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, r12,
+        i64Type, 64, 0, entryR12, "callee.R12.exit");
+    builder.CreateRetVoid();
+  }
+
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "callsite_sp_owner_caller", module);
+  llvm::CallInst *realCall = nullptr;
+  {
+    constexpr uint64_t callsiteId = 7;
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", caller));
+    llvm::Value *entryR12 = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, r12,
+        i64Type, 64, 0, nullptr, "caller.R12.entry");
+    notdec::bin2llvm::createNativeCallsiteSp(
+        builder, llvm::ConstantInt::get(i64Type, 0), callsiteId);
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn, r12,
+        i64Type, 64, 0, entryR12, "caller.R12.call_in", callsiteId);
+    realCall = builder.CreateCall(callee);
+    notdec::bin2llvm::setNativeRegisterCallsiteId(*realCall, callsiteId);
+    llvm::Value *postR12 = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallOut, r12,
+        i64Type, 64, 0, entryR12, "caller.R12.call_out", callsiteId);
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, r12,
+        i64Type, 64, 0, postR12, "caller.R12.exit");
+    builder.CreateRetVoid();
+  }
+
+  notdec::bin2llvm::RegisterUnitMap units =
+      notdec::bin2llvm::collectRegisterUnits(module);
+  notdec::bin2llvm::AbiFacts abi =
+      notdec::bin2llvm::collectAbiFacts(module, units);
+  notdec::bin2llvm::LocalSsaEffectSummaryOptions options;
+  std::map<llvm::Function *, notdec::bin2llvm::FunctionSummaryFacts> facts =
+      notdec::bin2llvm::computeLocalSsaEffectSummary(module, units, abi,
+                                                     options);
+  bool ok = true;
+  ok &= expect(realCall != nullptr, "callsite_sp test real call missing");
+  ok &= expectLocalSsaRegister(facts, "callsite_sp_preserve_r12_callee",
+                               "R12", 0, ~0ULL, 0, "callsite_sp callee");
+  ok &= expectLocalSsaRegister(facts, "callsite_sp_owner_caller", "R12", 0,
+                               ~0ULL, 0, "callsite_sp caller");
+  return ok && verifyOk(module,
+                        "module failed verifier after callsite_sp owner test");
+}
+
 } // namespace
 
 int main() {
@@ -7971,5 +8044,6 @@ int main() {
   ok &= testLocalSsaStackArgMetadataRecoveryAndCrossBlock();
   ok &= testLocalSsaEffectSummarySplit32RestoreNotEntryUse();
   ok &= testV7SingleEngineExplicitCopyPreservesArgument();
+  ok &= testLocalSsaEffectSummarySkipsCallsiteSpOwner();
   return ok ? 0 : 1;
 }

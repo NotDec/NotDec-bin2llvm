@@ -317,8 +317,14 @@ resolveBoundaryOwner(const FunctionIndex &index, llvm::CallBase &node,
                      const NativeRegisterBoundaryInfo &info,
                      const std::map<uint64_t, std::vector<llvm::CallBase *>> &callsById,
                      const llvm::DominatorTree &domTree) {
-  auto isBoundary = [](llvm::CallBase *call) {
-    return parseNativeRegisterBoundary(*call).has_value();
+  auto isRealCall = [](llvm::CallBase *call) {
+    if (call == nullptr || isNotDecRegisterHelperCall(*call) ||
+        parseNativeRegisterPartialRead(*call).has_value() ||
+        parseNativeRegisterPartialWrite(*call).has_value()) {
+      return false;
+    }
+    llvm::Function *callee = call->getCalledFunction();
+    return callee == nullptr || !callee->isIntrinsic();
   };
   auto idIt = info.CallsiteId == 0 ? callsById.end()
                                    : callsById.find(info.CallsiteId);
@@ -328,7 +334,7 @@ resolveBoundaryOwner(const FunctionIndex &index, llvm::CallBase &node,
     const llvm::BasicBlock *nodeBlock =
         llvm::dyn_cast<llvm::Instruction>(&node)->getParent();
     for (llvm::CallBase *candidate : idIt->second) {
-      if (candidate == &node || isBoundary(candidate)) {
+      if (candidate == &node || !isRealCall(candidate)) {
         continue;
       }
       if (candidate->getParent() == nodeBlock) {
@@ -341,7 +347,7 @@ resolveBoundaryOwner(const FunctionIndex &index, llvm::CallBase &node,
     }
     if (sameBlockCount > 1) {
       for (llvm::CallBase *candidate : idIt->second) {
-        if (candidate != &node && !isBoundary(candidate) &&
+        if (candidate != &node && isRealCall(candidate) &&
             domTree.dominates(candidate, &node)) {
           return candidate;
         }
@@ -354,7 +360,7 @@ resolveBoundaryOwner(const FunctionIndex &index, llvm::CallBase &node,
         llvm::BasicBlock *block = dtNode->getBlock();
         if (block != nodeBlock) {
           for (llvm::CallBase *candidate : idIt->second) {
-            if (candidate != &node && !isBoundary(candidate) &&
+            if (candidate != &node && isRealCall(candidate) &&
                 candidate->getParent() == block &&
                 domTree.dominates(candidate, &node)) {
               return candidate;
@@ -374,7 +380,7 @@ resolveBoundaryOwner(const FunctionIndex &index, llvm::CallBase &node,
   unsigned budget = 4096;
   while (cursor != nullptr && budget-- != 0) {
     if (auto *candidate = llvm::dyn_cast<llvm::CallBase>(cursor)) {
-      if (parseNativeRegisterBoundary(*candidate).has_value()) {
+      if (!isRealCall(candidate)) {
         cursor = forward ? candidate->getNextNode()
                          : candidate->getPrevNode();
         continue;
@@ -464,7 +470,11 @@ FunctionIndex &SummarySolver::indexFor(llvm::Function &function) {
       }
     }
     uint64_t id = getNativeRegisterCallsiteId(*callBase);
-    if (id != 0) {
+    if (id != 0 && !isNotDecRegisterHelperCall(*callBase) &&
+        !parseNativeRegisterPartialRead(*callBase) &&
+        !parseNativeRegisterPartialWrite(*callBase) &&
+        (callBase->getCalledFunction() == nullptr ||
+         !callBase->getCalledFunction()->isIntrinsic())) {
       callsById[id].push_back(callBase);
     }
   }

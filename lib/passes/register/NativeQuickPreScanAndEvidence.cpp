@@ -746,6 +746,9 @@ struct LocalStackSlotHelper {
   std::map<llvm::Function *, std::unique_ptr<NativeStackAddressAnalysis>>
       Analyses;
   std::map<llvm::Function *, std::unique_ptr<llvm::DominatorTree>> DomTrees;
+  std::map<llvm::Function *,
+           std::optional<std::pair<llvm::AllocaInst *, int64_t>>>
+      FrameOrigins;
 
   LocalStackSlotHelper(
       const AbiFacts &abi, llvm::Module &module,
@@ -774,6 +777,18 @@ struct LocalStackSlotHelper {
       slot = std::make_unique<llvm::DominatorTree>(function);
     }
     return *slot;
+  }
+
+  std::optional<std::pair<llvm::AllocaInst *, int64_t>>
+  frameOriginFor(llvm::Function &function) {
+    auto found = FrameOrigins.find(&function);
+    if (found != FrameOrigins.end()) {
+      return found->second;
+    }
+    std::optional<std::pair<llvm::AllocaInst *, int64_t>> origin =
+        nativeFrameOrigin(function);
+    FrameOrigins.emplace(&function, origin);
+    return origin;
   }
 
   std::optional<StackSlotKey> keyFor(const NativeStackAddress &address) const {
@@ -817,7 +832,7 @@ struct LocalStackSlotHelper {
                     constant->getValue());
       if (frameOffset != nullptr) {
         std::optional<std::pair<llvm::AllocaInst *, int64_t>> frame =
-            nativeFrameOrigin(*function);
+            frameOriginFor(*function);
         if (frame && frame->first != nullptr) {
           int64_t stackShift = static_cast<int64_t>(Abi.StackShift);
           int64_t delta = stackOffset >= stackShift
@@ -857,8 +872,10 @@ struct LocalStackSlotHelper {
     if (!expected) {
       return;
     }
-    std::optional<StackSlotKey> expectedFrame =
-        entrySlotToNativeFrameKey(*function, *expected);
+    std::optional<StackSlotKey> expectedFrame;
+    if (expected->Base == StackPointer) {
+      expectedFrame = entrySlotToNativeFrameKey(*function, *expected);
+    }
     NativeStackAddressAnalysis &analysis = analysisFor(*function);
     auto matchesExpected = [&](const StackSlotKey &storeKey) {
       return storeKey == *expected ||

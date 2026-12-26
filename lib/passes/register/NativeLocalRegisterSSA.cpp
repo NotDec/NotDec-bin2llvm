@@ -2567,6 +2567,8 @@ runNativeLocalRegisterSSA(llvm::Module &module,
     std::vector<NativeRegisterExternalCallsite> callsites =
         collectLocalSsaExternalCallsiteEvidence(module, units, abi,
                                                 evidenceOpts);
+    printLocalTiming("evidence-collect", localSecondsSince(tPhase));
+    tPhase = std::chrono::steady_clock::now();
     NativeRegisterSummary evidenceSummary;
     evidenceSummary.ExternalCallsites = std::move(callsites);
 
@@ -2717,6 +2719,8 @@ runNativeLocalRegisterSSA(llvm::Module &module,
       selectedSlots[call] = slots;
     }
     (void)pruneUnselectedLocalCallIns(module, selectedSlots, units);
+    printLocalTiming("evidence-shapes", localSecondsSince(tPhase));
+    tPhase = std::chrono::steady_clock::now();
 
     // 内部 vararg 的固定参数前缀必须来自 callee 精确的入口读事实。
     // V7 的 quick pre-scan 对外部未知调用保守标记了全部 ABI 输入寄存器，
@@ -2768,6 +2772,12 @@ runNativeLocalRegisterSSA(llvm::Module &module,
       varArgFixedFacts =
           computeLocalSsaEffectSummary(module, units, abi, effectOptions);
     }
+    if (localTimingEnabled()) {
+      llvm::errs() << "[timing] local-register-ssa vararg-targets: "
+                   << varArgTargets.size() << "\n";
+    }
+    printLocalTiming("vararg-facts", localSecondsSince(tPhase));
+    tPhase = std::chrono::steady_clock::now();
 
     // THIRD: 内部 vararg 调用点的固定前缀 + 尾巴槽选择与裁剪。
     std::map<const llvm::CallBase *,
@@ -2887,6 +2897,8 @@ runNativeLocalRegisterSSA(llvm::Module &module,
       (void)pruneUnselectedLocalCallIns(module, internalVarArgSelectedSlots,
                                         units);
     }
+    printLocalTiming("vararg-prune", localSecondsSince(tPhase));
+    tPhase = std::chrono::steady_clock::now();
     printLocalTiming("evidence-infer", localSecondsSince(tPhase));
     tPhase = std::chrono::steady_clock::now();
 
