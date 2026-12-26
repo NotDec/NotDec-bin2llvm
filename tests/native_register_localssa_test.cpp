@@ -8177,6 +8177,253 @@ bool testV7SingleEngineKnownVarArgPrunesUntouchedTailSlot() {
                         "module failed verifier after known vararg prune test");
 }
 
+// 入口 @RDX 因另一分支的 32-bit partial write 产生 trunc/lshr range split，
+// 但 open(path, 0) 所在主路径并未触碰 @RDX：range 拆分不能把 @RDX 误判为
+// CallerInput，open 的候选尾参 call_in 必须被裁掉。
+bool testV7SingleEngineRangeSplitUntouchedRdxNotCallerInput() {
+  ScopedV7SingleEngineEnv env;
+  llvm::LLVMContext context;
+  llvm::Module module("v7-range-split-untouched-rdx", context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAbiWithInputs(module, {"RDI", "RSI", "RDX"});
+  llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::Type *i32Type = llvm::Type::getInt32Ty(context);
+  llvm::Type *i1Type = llvm::Type::getInt1Ty(context);
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rsi = createRegisterGlobal(module, "RSI");
+  llvm::GlobalVariable *rdx = createRegisterGlobal(module, "RDX");
+  auto *conditionGlobal = new llvm::GlobalVariable(
+      module, i1Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "range_split_condition");
+  llvm::Function *open = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "open", module);
+  llvm::Function *partialWrite32 =
+      notdec::bin2llvm::getOrInsertNativeRegisterPartialWrite(
+          module, rdx->getType(), i32Type, 64, 32);
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "range_split_open_caller", module);
+  llvm::CallInst *openCall = nullptr;
+  {
+    llvm::BasicBlock *entry =
+        llvm::BasicBlock::Create(context, "entry", caller);
+    llvm::BasicBlock *split =
+        llvm::BasicBlock::Create(context, "split", caller);
+    llvm::BasicBlock *cont =
+        llvm::BasicBlock::Create(context, "cont", caller);
+    llvm::IRBuilder<> builder(entry);
+    storeRegister(builder, rdi, llvm::ConstantInt::get(i64Type, 0x1000),
+                  "RDI");
+    storeRegister(builder, rsi, llvm::ConstantInt::get(i64Type, 0), "RSI");
+    openCall = builder.CreateCall(voidType, open);
+    llvm::Value *condition =
+        builder.CreateLoad(i1Type, conditionGlobal, "cond");
+    builder.CreateCondBr(condition, split, cont);
+
+    builder.SetInsertPoint(split);
+    builder.CreateCall(partialWrite32,
+                       {rdx, llvm::ConstantInt::get(i32Type, 1),
+                        llvm::ConstantInt::get(i64Type, 32)});
+    builder.CreateBr(cont);
+
+    builder.SetInsertPoint(cont);
+    builder.CreateRetVoid();
+  }
+
+  notdec::bin2llvm::NativeExternalPrototype openProto;
+  openProto.FixedArgs = 2;
+  openProto.VarArg = true;
+  notdec::bin2llvm::NativeLocalRegisterSSAOptions localOptions;
+  localOptions.ExternalPrototypes.emplace("open", openProto);
+  (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module, localOptions);
+
+  bool ok = true;
+  caller = module.getFunction("range_split_open_caller");
+  ok &= expect(caller != nullptr, "range split open caller missing");
+  if (caller == nullptr) {
+    return false;
+  }
+  bool sawRdiCallIn = false;
+  bool sawRsiCallIn = false;
+  bool sawRdxCallIn = false;
+  for (llvm::Instruction &inst : llvm::instructions(*caller)) {
+    auto *call = llvm::dyn_cast<llvm::CallInst>(&inst);
+    if (call == nullptr) {
+      continue;
+    }
+    std::optional<notdec::bin2llvm::NativeRegisterBoundaryInfo> info =
+        notdec::bin2llvm::parseNativeRegisterBoundary(*call);
+    if (!info ||
+        info->Kind !=
+            notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn) {
+      continue;
+    }
+    if (info->Global == rdi) {
+      sawRdiCallIn = true;
+    } else if (info->Global == rsi) {
+      sawRsiCallIn = true;
+    } else if (info->Global == rdx) {
+      sawRdxCallIn = true;
+    }
+  }
+  ok &= expect(sawRdiCallIn && sawRsiCallIn,
+               "range split open fixed call_in slots were lost");
+  ok &= expect(!sawRdxCallIn,
+               "range split marked untouched RDX as caller input");
+
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteOptions rewriteOptions;
+  rewriteOptions.ExternalPrototypes = localOptions.ExternalPrototypes;
+  (void)notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module,
+                                                            rewriteOptions);
+  caller = module.getFunction("range_split_open_caller");
+  ok &= expect(caller != nullptr,
+               "range split open caller missing after rewrite");
+  if (caller != nullptr) {
+    ok &= expect(countRegisterLoads(*caller, "RDX") == 0,
+                 "range split open caller left RDX register reads");
+  }
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after range split open test");
+}
+
+// 同一函数先后调用两个已知外部变参函数且都不传可选尾参：两处未剪枝的
+// 候选 call_in(@x4..@x7, %x4.entry) 不能互相把候选 owner 数放大成
+// CallerInput，尾槽必须全部裁掉。
+bool testV7SingleEngineTwoVarArgCallsDoNotAmplifyUntouchedTail() {
+  ScopedV7SingleEngineEnv env;
+  llvm::LLVMContext context;
+  llvm::Module module("v7-two-vararg-untouched-tail", context);
+  module.setDataLayout("e-p:64:64");
+  notdec::bin2llvm::NativeAbiSpec abi;
+  abi.PrototypeName = "__two_vararg_tail_test";
+  abi.StackPointerRegister = "sp";
+  abi.StackPointerSpace = "register";
+  for (unsigned index = 0; index < 8; ++index) {
+    notdec::bin2llvm::NativeAbiParamEntry input;
+    input.MinSize = 1;
+    input.MaxSize = 8;
+    input.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+    input.Storage.Name = "x" + std::to_string(index);
+    abi.Inputs.push_back(input);
+  }
+  {
+    notdec::bin2llvm::NativeAbiParamEntry output;
+    output.MinSize = 1;
+    output.MaxSize = 8;
+    output.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+    output.Storage.Name = "x0";
+    abi.Outputs.push_back(output);
+  }
+  for (unsigned index = 0; index < 3; ++index) {
+    notdec::bin2llvm::NativeAbiEffect killed;
+    killed.Kind = notdec::bin2llvm::NativeAbiEffectKind::KilledByCall;
+    killed.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+    killed.Storage.Name = "x" + std::to_string(index);
+    abi.Effects.push_back(killed);
+  }
+  for (unsigned index = 3; index <= 30; ++index) {
+    notdec::bin2llvm::NativeAbiEffect unaffected;
+    unaffected.Kind = notdec::bin2llvm::NativeAbiEffectKind::Unaffected;
+    unaffected.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+    unaffected.Storage.Name = "x" + std::to_string(index);
+    abi.Effects.push_back(unaffected);
+  }
+  {
+    notdec::bin2llvm::NativeAbiEffect unaffected;
+    unaffected.Kind = notdec::bin2llvm::NativeAbiEffectKind::Unaffected;
+    unaffected.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+    unaffected.Storage.Name = "sp";
+    abi.Effects.push_back(unaffected);
+  }
+  notdec::bin2llvm::attachNativeAbiMetadata(module, abi);
+  llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  std::vector<llvm::GlobalVariable *> regs;
+  for (unsigned index = 0; index < 8; ++index) {
+    regs.push_back(createRegisterGlobal(module, "x" + std::to_string(index)));
+  }
+  llvm::Function *fprintfChk = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "__fprintf_chk", module);
+  llvm::Function *printfChk = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "__printf_chk", module);
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "two_vararg_untouched_tail_caller", module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", caller));
+    storeRegister(builder, regs[0], llvm::ConstantInt::get(i64Type, 0x1000),
+                  "x0");
+    storeRegister(builder, regs[1], llvm::ConstantInt::get(i64Type, 0), "x1");
+    storeRegister(builder, regs[2], llvm::ConstantInt::get(i64Type, 0x2000),
+                  "x2");
+    builder.CreateCall(voidType, fprintfChk);
+    storeRegister(builder, regs[0], llvm::ConstantInt::get(i64Type, 0), "x0");
+    storeRegister(builder, regs[1], llvm::ConstantInt::get(i64Type, 0x3000),
+                  "x1");
+    builder.CreateCall(voidType, printfChk);
+    builder.CreateRetVoid();
+  }
+
+  notdec::bin2llvm::NativeExternalPrototype fprintfProto;
+  fprintfProto.FixedArgs = 3;
+  fprintfProto.VarArg = true;
+  notdec::bin2llvm::NativeExternalPrototype printfProto;
+  printfProto.FixedArgs = 2;
+  printfProto.VarArg = true;
+  notdec::bin2llvm::NativeLocalRegisterSSAOptions localOptions;
+  localOptions.ExternalPrototypes.emplace("__fprintf_chk", fprintfProto);
+  localOptions.ExternalPrototypes.emplace("__printf_chk", printfProto);
+  (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module, localOptions);
+
+  bool ok = true;
+  caller = module.getFunction("two_vararg_untouched_tail_caller");
+  ok &= expect(caller != nullptr, "two vararg caller missing");
+  if (caller == nullptr) {
+    return false;
+  }
+  for (llvm::Instruction &inst : llvm::instructions(*caller)) {
+    auto *call = llvm::dyn_cast<llvm::CallInst>(&inst);
+    if (call == nullptr) {
+      continue;
+    }
+    std::optional<notdec::bin2llvm::NativeRegisterBoundaryInfo> info =
+        notdec::bin2llvm::parseNativeRegisterBoundary(*call);
+    if (!info ||
+        info->Kind !=
+            notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn) {
+      continue;
+    }
+    for (unsigned index = 4; index < 8; ++index) {
+      if (info->Global == regs[index]) {
+        ok &= expect(false,
+                     "two vararg calls amplified an untouched tail call_in");
+      }
+    }
+  }
+
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteOptions rewriteOptions;
+  rewriteOptions.ExternalPrototypes = localOptions.ExternalPrototypes;
+  (void)notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module,
+                                                            rewriteOptions);
+  caller = module.getFunction("two_vararg_untouched_tail_caller");
+  ok &= expect(caller != nullptr, "two vararg caller missing after rewrite");
+  if (caller != nullptr) {
+    for (unsigned index = 4; index < 8; ++index) {
+      ok &= expect(
+          countRegisterLoads(*caller, "x" + std::to_string(index)) == 0,
+          "two vararg calls left untouched tail register reads");
+    }
+  }
+  return ok &&
+         verifyOk(module,
+                  "module failed verifier after two vararg tail test");
+}
+
 // AArch64 帧指针序言把 gep(frame+80) -> ptrtoint 喂给 call_in(@x29)；
 // [frame+80] 是 x29 的 callee-saved 保存槽，不能被误判逃逸。
 bool testLocalSsaEffectSummaryFramePointerPtrToIntCallInNotEscape() {
@@ -8542,6 +8789,8 @@ int main() {
   ok &= testLocalSsaEffectSummarySkipsCallsiteSpOwner();
   ok &= testLocalSsaEffectSummaryTailCallRestoreNotEntryUse();
   ok &= testV7SingleEngineKnownVarArgPrunesUntouchedTailSlot();
+  ok &= testV7SingleEngineRangeSplitUntouchedRdxNotCallerInput();
+  ok &= testV7SingleEngineTwoVarArgCallsDoNotAmplifyUntouchedTail();
   ok &= testLocalSsaEffectSummaryFramePointerPtrToIntCallInNotEscape();
   ok &= testLocalSsaEffectSummarySelectBothArmsUseEntry();
   ok &= testLocalSsaEffectSummaryDisjointOrFrameRestore();

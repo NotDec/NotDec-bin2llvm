@@ -103,8 +103,8 @@ struct QuickPreScanState {
 struct LocalBoundaryIndex {
   struct EntryUseSummary {
     bool HasOtherEntryUse = false;
-    unsigned DistinctCallInOwners = 0;
-    const llvm::CallBase *SingleCallInOwner = nullptr;
+    unsigned DistinctKnownFixedCallInOwners = 0;
+    const llvm::CallBase *SingleKnownFixedCallInOwner = nullptr;
   };
 
   llvm::Function *Function = nullptr;
@@ -203,7 +203,32 @@ llvm::CallBase *resolveLocalBoundaryOwner(
   return nullptr;
 }
 
-LocalBoundaryIndex buildLocalBoundaryIndex(llvm::Function &function) {
+bool isKnownFixedExternalCallInput(
+    const llvm::CallBase *owner, llvm::GlobalVariable *global,
+    const NativeExternalCallShapeMap &externalShapes) {
+  if (owner == nullptr || global == nullptr) {
+    return false;
+  }
+  llvm::Function *callee = owner->getCalledFunction();
+  if (callee == nullptr) {
+    return false;
+  }
+  auto shapeIt = externalShapes.find(callee->getName().str());
+  if (shapeIt == externalShapes.end()) {
+    return false;
+  }
+  for (const NativeRegisterCallInputSlot &slot : shapeIt->second.Inputs) {
+    if (slot.Kind == NativeRegisterCallInputSlotKind::Register &&
+        llvm::StringRef(slot.UnitName) == global->getName()) {
+      return true;
+    }
+  }
+  return false;
+}
+
+LocalBoundaryIndex
+buildLocalBoundaryIndex(llvm::Function &function,
+                        const NativeExternalCallShapeMap &externalShapes) {
   LocalBoundaryIndex index;
   index.Function = &function;
   std::map<uint64_t, std::vector<llvm::CallBase *>> callsById;
@@ -246,17 +271,57 @@ LocalBoundaryIndex buildLocalBoundaryIndex(llvm::Function &function) {
   }
   for (const auto &[global, entries] : index.Entries) {
     LocalBoundaryIndex::EntryUseSummary summary;
+    llvm::SmallPtrSet<const llvm::Value *, 32> visited;
+    llvm::SmallVector<llvm::Value *, 32> worklist;
     for (llvm::CallInst *entry : entries) {
-      if (summary.HasOtherEntryUse) {
-        break;
+      worklist.push_back(entry);
+    }
+    while (!worklist.empty() && !summary.HasOtherEntryUse) {
+      llvm::Value *value = worklist.pop_back_val();
+      if (value == nullptr || !visited.insert(value).second) {
+        continue;
       }
-      for (llvm::User *user : entry->users()) {
+      for (llvm::User *user : value->users()) {
+        if (summary.HasOtherEntryUse) {
+          break;
+        }
         auto *inst = llvm::dyn_cast<llvm::Instruction>(user);
         if (inst == nullptr) {
           continue;
         }
         if (llvm::isInstructionTriviallyDead(inst)) {
           continue;
+        }
+        // 范围拆分/复制/合并节点本身不是真实消费，继续向使用者追踪。
+        if (llvm::isa<llvm::TruncInst>(inst) ||
+            llvm::isa<llvm::ZExtInst>(inst) ||
+            llvm::isa<llvm::BitCastInst>(inst) ||
+            llvm::isa<llvm::FreezeInst>(inst) ||
+            llvm::isa<llvm::PHINode>(inst)) {
+          worklist.push_back(inst);
+          continue;
+        }
+        if (auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(inst)) {
+          bool rangeNode = false;
+          switch (binary->getOpcode()) {
+          case llvm::Instruction::Shl:
+          case llvm::Instruction::LShr:
+            rangeNode =
+                llvm::isa<llvm::ConstantInt>(binary->getOperand(1));
+            break;
+          case llvm::Instruction::And:
+          case llvm::Instruction::Or:
+            rangeNode = true;
+            break;
+          default:
+            break;
+          }
+          if (rangeNode) {
+            worklist.push_back(binary);
+            continue;
+          }
+          summary.HasOtherEntryUse = true;
+          break;
         }
         auto *boundaryCall = llvm::dyn_cast<llvm::CallBase>(inst);
         if (boundaryCall == nullptr) {
@@ -265,11 +330,11 @@ LocalBoundaryIndex buildLocalBoundaryIndex(llvm::Function &function) {
         }
         if (auto info = parseNativeRegisterBoundary(*boundaryCall)) {
           if (info->Kind == NativeRegisterBoundaryKind::Exit &&
-              info->Global == global && info->Value == entry) {
+              info->Global == global) {
             continue;
           }
           if (info->Kind == NativeRegisterBoundaryKind::CallOut &&
-              info->Global == global && info->Value == entry) {
+              info->Global == global) {
             continue;
           }
           if (info->Kind == NativeRegisterBoundaryKind::CallIn &&
@@ -279,13 +344,19 @@ LocalBoundaryIndex buildLocalBoundaryIndex(llvm::Function &function) {
             if (ownerIt != index.CallInOwner.end()) {
               owner = ownerIt->second;
             }
-            if (summary.DistinctCallInOwners == 0) {
-              summary.DistinctCallInOwners = 1;
-              summary.SingleCallInOwner = owner;
-            } else if (summary.DistinctCallInOwners == 1 &&
-                       summary.SingleCallInOwner != owner) {
-              summary.DistinctCallInOwners = 2;
-              summary.SingleCallInOwner = nullptr;
+            // 未剪枝的候选 call_in（外部变参尾参、未知外部调用、间接调用、
+            // 内部调用）不是调用者对入口值的真实使用，必须忽略。
+            if (!isKnownFixedExternalCallInput(owner, global,
+                                               externalShapes)) {
+              continue;
+            }
+            if (summary.DistinctKnownFixedCallInOwners == 0) {
+              summary.DistinctKnownFixedCallInOwners = 1;
+              summary.SingleKnownFixedCallInOwner = owner;
+            } else if (summary.DistinctKnownFixedCallInOwners == 1 &&
+                       summary.SingleKnownFixedCallInOwner != owner) {
+              summary.DistinctKnownFixedCallInOwners = 2;
+              summary.SingleKnownFixedCallInOwner = nullptr;
             }
             continue;
           }
@@ -666,11 +737,11 @@ struct EvidenceClassifier {
     if (summary.HasOtherEntryUse) {
       return true;
     }
-    if (summary.DistinctCallInOwners >= 2) {
+    if (summary.DistinctKnownFixedCallInOwners >= 2) {
       return true;
     }
-    if (summary.DistinctCallInOwners == 1 &&
-        summary.SingleCallInOwner != currentCall) {
+    if (summary.DistinctKnownFixedCallInOwners == 1 &&
+        summary.SingleKnownFixedCallInOwner != currentCall) {
       return true;
     }
     return false;
@@ -1531,7 +1602,8 @@ collectLocalSsaExternalCallsiteEvidence(
     if (!hasTarget) {
       continue;
     }
-    LocalBoundaryIndex index = buildLocalBoundaryIndex(function);
+    LocalBoundaryIndex index =
+        buildLocalBoundaryIndex(function, externalShapes);
     std::unique_ptr<llvm::DominatorTree> domTree;
     auto getDomTree = [&]() -> llvm::DominatorTree & {
       if (!domTree) {
@@ -1727,7 +1799,8 @@ uint64_t pruneUnselectedLocalCallIns(
     if (function.isDeclaration()) {
       continue;
     }
-    LocalBoundaryIndex index = buildLocalBoundaryIndex(function);
+    static const NativeExternalCallShapeMap emptyShapes;
+    LocalBoundaryIndex index = buildLocalBoundaryIndex(function, emptyShapes);
     for (const auto &[node, owner] : index.CallInOwner) {
       if (owner == nullptr) {
         continue;
