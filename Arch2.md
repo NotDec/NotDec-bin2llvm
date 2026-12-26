@@ -1,39 +1,41 @@
 # 静态分析与寄存器消除的核心思路
 
-## 结构效应摘要（自底向上）
+## 结构效应摘要（第 7 代：局部 SSA 单引擎 SCC 求解）
 
-先在 CallGraph SCC 上跑一遍自底向上的结构效应分析，收集每个寄存器按位的三类效应事实（与调用者无关，写入 `!notdec.register.summary`）：
+第 7 代架构移除了前置重型 `NativeRegisterSummary` 全量 CFG 数据流（仅保留 `NOTDEC_LEGACY_SUMMARY=1` 作为调试回退）：Phase 1 先跑毫秒级粗粒度函数 Mod/Ref 预扫（`NativeQuickPreScanAndEvidence`），立即构建局部 range SSA 与符号边界并做局部 LLVM 化简，再在**已化简的局部 SSA 值图**上按 CallGraph SCC 直接做零 per-block `State` 拷贝的稀疏结构效应求解（`NativeLocalSsaEffectSummary`），写入 `!notdec.register.summary`：
 
 1. **`MayUseEntry`**：入口值在被改写前是否被读到（向上暴露使用，参数候选）。入口值被读过说明很可能存在参数；反之即使原本有参数，函数内完全不用，也等价于无此参数。
-   - 特殊情况：参数在原位置直接透传给其他函数，中间没有任何显式读写。
-2. **`MayBeDefined`**：出口处可能已被本函数或其 callee 改写过（may-def）。补集表示函数一定不会改动的位；对调用者而言，被改写过的位不能再假定保留原值（callee-saved 寄存器通过保存槽识别单独处理）。
+   - 特殊情况：参数在原位置直接透传给其他函数，中间没有任何显式读写；`select`（`cmov`/`csel`）两臂不同时视为真实数据消费。
+2. **`MayBeDefined`**：出口处可能已被本函数或其 callee 改写过（may-def）。补集为直通位（through bits），表示函数一定不会改动的位；对调用者而言，被改写过的位不能再假定保留原值（callee-saved 寄存器通过未逃逸帧槽的 worklist 反向求值与非重叠位重组 `Or` 识别单独处理）。
 3. **`MayBeEntry`**：某条到达出口的路径上，该位仍是入口值（入口定值可能到达出口；补集为 must-def）。若为 false，说明该位在调用后一定不再是原值。
 
 外部导入函数严格按**调用约定（ABI）**建模被改动与被保留的寄存器：
 
-- **内部函数（有函数体）**：参数和返回值都按“使用线索”判定。参数来自自底向上 `MayUseEntry`（及返回槽透传位 `ReturnEntryMask`）；返回值汇总所有 caller，看调用点之后实际观察到了哪些被该函数改写过的位。
+- **内部函数（有函数体）**：参数和返回值都按“使用线索”判定。参数来自自底向上 `MayUseEntry`（及返回槽透传位 `ReturnEntryMask`）；返回值汇总所有 caller，并遵循 **ABI-First 分层通道**（Tier 1 标准 ABI 通道 + `throughBits` 直通 vs Tier 2 非 ABI 扩展强准入）。
 - **外部导入函数**：返回值同样可按调用点后续观察位推断；参数没有函数体，需按调用点的“定义线索”推断（见下节）。
 
 ## 未知外部参数、vararg 与间接调用推断
 
-对每个“未知外部 / 已知 vararg 外部 / 间接调用”调用点，基于自底向上稳定后的正向数据流状态，对每个候选寄存器/栈槽按来源分类：
+对每个“未知外部 / 已知 vararg 外部 / 间接调用”调用点，直接在局部 SSA 边界图上（`collectLocalSsaExternalCallsiteEvidence`）配合 pre-SSA 轻量写标记（`!notdec.register.float_write` / `!notdec.register.explicit_copy` / `!notdec.register.consumed_local`）与 `!notdec.callsite_sp_offset` 栈实参定位，对每个候选寄存器/栈槽按来源分类：
 
-- **Entry**：入口值透传（不算参数证据）
+- **Entry**：入口值透传（不算参数证据；仅当调用者本身对入口值存在真实非候选消费或已知固定外部实参消费时才标 `CallerInput`）
 - **Local**：本函数显式写过（参数证据）
 - **FloatLocal**：`Local` 中最后一次写为浮点指令的子集（区分 `movsd` 真浮点参数与 `movq` 等整数打包，避免误判假浮点参数）
 - **CallClobber**：前一次调用弄脏的（不算）
 - **Mixed**：多条路径合并后来源不唯一
 
-在此基础上，`inferExternalCallShapes` 推断未知外部声明的固定前缀与 vararg 尾参，`inferIndirectCallInputs` 为每个间接调用点独立推断寄存器输入槽（空列表显式表示 0 参，不退回采集全部 ABI 槽）。
+在此基础上，`inferExternalCallShapes` 推断未知外部声明的固定前缀与 vararg 尾参，`inferIndirectCallInputs` 为每个间接调用点独立推断寄存器输入槽（空列表显式表示 0 参，不退回采集全部 ABI 槽）。随后执行两阶段 `pruneUnselectedLocalCallIns` 裁剪未入选的外部/间接与内部 vararg 候选 `call_in`（仅保留 `shape.Inputs`，不保留未入选的 `shape.VarArgInputs`），再对已化简 IR 跑最终 SCC 结构效应求解。
 
-## 被观察位分析与跨函数活跃性传播（纯只读双向不动点）
+## 被观察位分析与跨函数活跃性传播（纯只读双向不动点 + 分层通道）
 
-在局部 range SSA 建好“值图 + 符号边界（`entry` / `exit` / `call_in` / `call_out`）”并完成常规 LLVM 局部化简后，直接在边界 SSA IR 上运行一遍**纯只读**的按位被观察位分析（`NativeRegisterDemandAnalysis`），配合跨函数活跃性传播反推每个函数的接口：
+在局部 range SSA 建好“值图 + 符号边界（`entry` / `exit` / `call_in` / `call_out`）”并完成局部化简与 SCC 效应摘要后，直接在边界 SSA IR 上运行一遍**纯只读**的按位被观察位分析（`NativeRegisterDemandAnalysis`），配合跨函数活跃性传播反推每个函数的接口：
 
 - **初始观察值与使用闭包**：从逃逸内存 `store`、分支/switch 条件、`ret`、调用实参、以及根函数（顶层导出 / 无内部 caller）的 ABI 输出寄存器注入初始观察值。对未逃逸的 `notdec_stack.native` 本地帧槽，其 `store` 默认不作为初始观察值，仅当同帧存在被观察的重叠 `load` 或该槽是后续调用点的传出栈实参时，才反向观察最近到达的 `store` 值（避免 callee-saved 序言保存拉出假形参）。
-- **`LiveOut`（返回值判定的关键）**：函数退出时调用者还会观察的寄存器位。多个 caller 的活跃性取并集（部分调用点可能忽略返回值）。`shapeForInternalFunction` 要求 `MayBeDefined && LiveOut`，返回槽按 `LiveOut ∩ MayBeDefined` 收窄。
-- **单调双向不动点**：沿 SSA def-use 链按位反向传播被观察位（所有位掩码只做 `|=`）。在调用边界上：`call_out` 的被观察位按 callee 的 `MayBeDefined` 路由到 callee 的 `exit` 值（写回 callee 的 `LiveOut`），未改写位回流到 `pre`（through 位）；外部/未知/间接 callee 的 ABI 输出位记入调用点返回观察集合，非输出位落边界寄存器读。同时将 callee 返回槽中可能仍是入口值的混合位 `ReturnEntryMask = LiveOut ∩ MayBeEntry ∩ MayBeDefined` 反馈到 callee 入口，再经调用点 `call_in` 传回 caller，保证边界两侧闭合。
-- **入口形参与 `LiveIn`**：内部函数入口形参以 `(EntryDemanded ∩ MayUseEntry) | ReturnEntryMask` 为准，避免未使用的部分写保留位把寄存器拖成假形参。
+- **ABI-First 分层通道与强/弱观察分级（Hard / Soft）**：活跃性传播区分两级单调来源——**Hard**（直接内存写、控制流、已知确定实参、根函数 ABI 返回等真实消费）与 **Soft**（间接调用、未知外部/vararg 尾参、`ReturnEntry` 反灌、Tier 2 非 ABI 出口），并独立维护 `HardEntryDemanded` / `HardLiveOut` 杜绝 Soft 观察洗白为 Hard。默认模式下：
+  - **Tier 1（标准 ABI 通道）**：ABI 输出寄存器与罕见改写的 `Unaffected` 寄存器按 `LiveOut ∩ MayBeDefined` 建返回槽；其中浮点 ABI 输出槽增加纯 clobber/入口来源护栏（`exitFloatRegisterHasOnlyNonFloatClobberOrEntrySources`）与 Soft-only 混合路径护栏；
+  - **Tier 2（非 ABI 扩展通道）**：非 ABI caller-saved 临时寄存器（`RCX`/`RSI`/`RDI`/`R8`..`R11` 等）必须同时满足**强观察（Hard）+ Callee Must-Def（`MayBeEntry == 0`）+ 非纯 clobber/入口护栏**才允许升格为自定义返回槽；否则走局部阻断（containment），斩断全调用图死返回槽雪崩。
+- **单调双向不动点**：沿 SSA def-use 链按位反向传播被观察位（所有位掩码只做 `|=`）。在调用边界上：`call_out` 的被观察位按 callee 的 `MayBeDefined` 路由到 callee 的 `exit` 值（写回 callee 的 `LiveOut`），未改写位（直通位 `throughBits`）直接回流到 `pre`；外部/未知/间接 callee 的 ABI 输出位记入调用点返回观察集合，非输出位落边界寄存器读。同时将 callee 返回槽中可能仍是入口值的混合位 `ReturnEntryMask = LiveOut ∩ MayBeEntry ∩ MayBeDefined` 反馈到 callee 入口，再经调用点 `call_in` 传回 caller，保证边界两侧闭合。
+- **入口形参与后置死接口裁剪（DRFE / DAE）**：内部函数入口形参以 `(EntryDemanded ∩ MayUseEntry) | ReturnEntryMask` 为准。在 `NativeRegisterInterfaceRewrite::finalize()` 尾部局部化简后（默认 `!Options.Sound` 模式），追加纯 LLVM IR 级不动点裁剪（`NativeDeadInterfaceElimination`），100% 编译器级 sound 地剔除结构体多返回中无调用点 `extractvalue` 的死字段与 `use_empty` 死形参（保留普通单标量返回类型不裁为 `void`）。
 
 ---
 
@@ -157,23 +159,25 @@ x86 指令大量只读写寄存器的一部分（写 `EAX` 清零 `RAX` 高 32 �
   - **硬件浮点控制/状态寄存器（AArch64 `fpcr`/`fpsr`、x86/x86_64 `MXCSR`）**：它们属于线程级浮点环境状态，不是函数参数/返回值，也不进入跨函数寄存器活跃性与接口通道。前端仍以 `i64`（`fpcr`/`fpsr`）或 `i32`（`MXCSR`）寄存器全局表示，`NativeLocalRegisterSSA` 前置规整把所有可分析的读写改写为 `notdec.sysreg.read.<reg>()` 与 `notdec.sysreg.write.<reg>(iN)` intrinsic（`<reg>` 小写）；读带 `memory(inaccessiblemem: read)`、写带 `memory(inaccessiblemem: write)`，均配 `nounwind`/`willreturn`，因此死读可随使用点消除，而写不会被 DCE 误删，读与写及 `fesetround()` 等外部调用之间保持顺序、不会跨调用 CSE。整寄存器读写不做位域特判，原有 `partial_read`/`partial_write` 与位切片自然展开为普通 `lshr`/`trunc`/`and`/`or`/`shl` 值运算（如 `fpcr` bit 11 的 `UFE`、bits `[23:22]` 的 `RMode`）。
 
 
-## 7. 第 6 代：局部 range SSA 与延后接口重建（当前默认三阶段架构）
+## 7. 第 6–7 代：局部 range SSA、单引擎统一与延后接口重建（当前默认三阶段架构）
 
 ```text
-NativeLocalRegisterSSA          (stage: local-register-ssa)
-  -> NativeRegisterDemandAnalysis   (只读分析，stage: register-demand-analysis)
-  -> NativeRegisterInterfaceRewrite (stage: register-interface-rewrite)
+NativeLocalRegisterSSA          (stage: local-register-ssa; 第 7 代默认单引擎)
+  -> NativeRegisterDemandAnalysis   (只读分析，stage: register-demand-analysis; ABI-First 分层通道)
+  -> NativeRegisterInterfaceRewrite (stage: register-interface-rewrite; 含后置 DRFE/DAE)
 ```
 
-默认 pipeline 在 `register-interface-rewrite` 内部直接运行只读的 `NativeRegisterDemandAnalysis`；独立 `register-demand-analysis` stage 保留给快照、诊断和按 stage 复现。
+默认 pipeline 在 `register-interface-rewrite` 内部直接运行只读的 `NativeRegisterDemandAnalysis`；独立 `register-demand-analysis` stage 保留给快照、诊断和按 stage 复现。第 7 代（2026-12-26 默认开启，保留 `NOTDEC_LEGACY_SUMMARY=1` 调试回退）在保留三阶段外部契约不变的前提下，完成了两项核心底座升级：
+
+- **取消两遍沉重数据流，统一精细分析到已化简局部 SSA**：Phase 1 不再在原始未化简 CFG 上跑拷贝 `StableFlows` 块状态的重型 `NativeRegisterSummary`，改为“毫秒级粗粒度 Mod/Ref 预扫 → 局部 range SSA 构建 → 局部 SSA 调用点证据提取与两阶段候选 `call_in` 裁剪 → LLVM 局部化简 → 零-`State` 局部 SSA SCC 效应摘要求解”。在大二进制（如 `vim`）上将 `local-register-ssa` 耗时压降至 `72.5s`（相对第 6 代初期 `538s` 提速 **7.4×**，且彻底消除 per-block `State` 内存峰值）。
+- **ABI-First 分层通道 + 后置 sound DRFE/DAE**：终结“默认全寄存器自由透传”底座——区分直通位（`throughBits`）与非 ABI 扩展返回槽（Tier 2 强准入 + 不洗白 Hard/Soft 观察分级 + 浮点 ABI 输出纯 clobber 护栏），并在接口重建后追加纯 LLVM IR 级不动点死返回字段/死形参裁剪（`NativeDeadInterfaceElimination`），将 `vim` 残留读压降 **-98.61%**（`38,602 → 537`）、`python` 压降 **-82.5%**（`4,849 → 851`，`unobserved` 降 **-98.9%**）。
 
 ### 7.1 三阶段职责
 
-1. **`NativeLocalRegisterSSA`（函数内局部 range SSA + 符号边界）**
+1. **`NativeLocalRegisterSSA`（第 7 代单引擎：预扫 + 局部 range SSA + 证据裁剪 + SCC 效应摘要）**
    - 前置规整：截断已知 `noreturn` 调用、栈 canary 清理、寄存器指针 PHI 与 x87 窗口规整、变参序言恢复（含立即重类型化变参函数）、以及 spill/reload 前向（`forwardNativeSpillReloads` 仅删除确实发生过跨块前向替换且无剩余 reader 的保存 `store`，绝不碰调用点传出栈实参槽）；`collectRegisterUnits` 之后、`collectAbiFacts` 之前**无条件**运行 `canonicalizeFloatingPointControlRegisters`，把 `fpcr`/`fpsr`/`MXCSR` 全局上的 `load`/`store`/`notdec.partial_read`/`notdec.partial_write` 改写为 `notdec.sysreg.read/write.*`（不依赖 `RunPreNormalization`），并将对应全局从 `units` 移除、无剩余使用者时删除全局，从源头截断下游寄存器分析。
-   - 跑**一遍**自底向上 `NativeRegisterSummary` 取得结构效应事实（`!notdec.register.summary`），同步复用 `inferExternalCallShapes` 与 `inferIndirectCallInputs` 完成外部固定前缀和逐点间接调用输入推断（经临时 metadata `!notdec.external_inputs` / `!notdec.indirect_inputs` 交接给接口重建，空列表显式表示 0 参）。
-   - 逐函数构建按位区间的局部 range SSA：寄存器全局变量读写化为 SSA 值与 PHI；`ESP`/`RSP` 等 `IgnoredRegisters` 保持普通整宽 `load @ESP/@RSP` 并切片（不发 `notdec.reg.entry`），保留可分析的栈指针坐标。
-   - 跨函数边界统一用四类符号节点表达（此时不改任何函数签名）：
+   - **毫秒级粗粒度预扫（`runQuickRegisterPreScan`）**：单遍线性扫描每个函数的显式寄存器读写与调用图，在毫秒级内产出 `Mod`/`Ref`/`NoReturn` 粗粒度掩码供 `FunctionBuilderSsa` 建局部 SSA，替代旧版重型 `NativeRegisterSummary`。
+   - **逐函数构建局部 range SSA + 符号边界 + 轻量 pre-SSA 元数据**：寄存器全局变量读写化为 SSA 值与 PHI；`ESP`/`RSP` 等 `IgnoredRegisters` 保持普通整宽 `load @ESP/@RSP` 并切片（不发 `notdec.reg.entry`），保留可分析的栈指针坐标。同时在 `@RSP` 消除前给调用点挂 `!notdec.callsite_sp_offset`，给 `call_in` 挂轻量写标记（`!notdec.register.float_write` / `!notdec.register.explicit_copy` / `!notdec.register.consumed_local`）。跨函数边界统一用四类符号节点表达（此时不改任何函数签名）：
 
      ```text
      entry   : %v    = call iW @notdec.reg.entry.iW(ptr @REG, i64 bitOffset)
@@ -182,19 +186,22 @@ NativeLocalRegisterSSA          (stage: local-register-ssa)
      exit    :         call void @notdec.reg.exit.iW(ptr @REG, i64 bitOffset, iW %val)
      ```
 
-   - **显式调用点绑定**：每个可分析调用点分配唯一 `callsiteId`，同时以 `!notdec.callsite` 元数据和常量操作数挂在真实 `call` 与其 `call_in` / `call_out` 上。随后直接运行标准 LLVM `InstCombine + BDCE + InstCombine + SimplifyCFG`：高位死位、零扩展链和未观察的 `entry`/`call_out` 由 LLVM 原生按位优化直接切掉；即使 `InstCombine` 把 `call_out` 跨块下沉到后继块，或 `SimplifyCFG` 克隆基本块产生多个同 ID 调用，下游仍能按 `callsiteId` + 同块/支配关系精确归属，不会丢返回值或跨调用点串值。
+   - **局部 SSA 调用点证据提取与两阶段剪枝（`NativeQuickPreScanAndEvidence`）**：直接在已建好的边界 SSA IR 上提取外部/间接/内部 vararg 调用点证据（`collectLocalSsaExternalCallsiteEvidence`），完成 `inferExternalCallShapes` 与 `inferIndirectCallInputs`（经 `!notdec.external_inputs` / `!notdec.indirect_inputs` 交接，空列表显式表示 0 参）。第一阶段用 `pruneUnselectedLocalCallIns` 仅保留 `shape.Inputs` 与间接选中槽（丢弃未入选的 `shape.VarArgInputs`），再对内部 vararg callee 跑作用域受限的 `AbiInputsOnly` 效应求解以精确剪枝内部 vararg 候选 `call_in`，并消费 `!notdec.vararg_tail_inputs` 补齐 `!notdec.vararg_forwarded_entry`。
+   - **显式调用点绑定 + LLVM 局部化简**：每个可分析调用点分配唯一 `callsiteId`，同时以 `!notdec.callsite` 元数据和常量操作数挂在真实 `call` 与其 `call_in` / `call_out` 上。随后运行标准 LLVM `InstCombine + BDCE + InstCombine + SimplifyCFG`：高位死位、零扩展链和未观察的 `entry`/`call_out` 由 LLVM 原生按位优化直接切掉；下游仍能按 `callsiteId` + 同块/支配关系精确归属。
+   - **零-`State` 局部 SSA SCC 结构效应求解（`NativeLocalSsaEffectSummary`）**：在已化简的边界 SSA IR 上按 CallGraph SCC 求解每个函数的 `(MayBeDefinedMask, MayBeEntryMask, MayUseEntryMask, NoReturn)` 并写入 `!notdec.register.summary`：反向求值器（`ReverseEvaluator`）与前向使用分析（`ForwardState`）均原生支持非重叠位重组 `Or`（`knownZeroBits`）与非逃逸帧槽 `LoadInst` 环路求值，帧指针 `PtrToInt` 流向纯 callee-saved `call_in` 不误标逃逸，`SelectInst` 两臂不同时计入真实使用。
 
-2. **`NativeRegisterDemandAnalysis`（纯只读的被观察位与活跃性分析）**
+2. **`NativeRegisterDemandAnalysis`（纯只读的被观察位与活跃性分析 + ABI-First 分层通道）**
    - 直接读取 `!notdec.register.summary` 效应事实，不修改 IR、不重算 summary。
-   - 在已由 LLVM 化简过的局部 SSA 值图上做一次单调反向 worklist，产出每个函数 × 寄存器的 `EntryDemanded`、`EntryObserved`、`LiveOut`、`ReturnEntry`、`BoundaryRead`、`ExternalReturn`，以及逐调用点的被观察位事实与接口 shape。
+   - 在已由 LLVM 化简过的局部 SSA 值图上做一次单调双向 worklist，维护 `EntryDemanded`、`HardEntryDemanded`、`EntryObserved`、`LiveOut`、`HardLiveOut`、`ReturnEntry`、`BoundaryRead`、`ExternalReturn`，以及逐调用点的被观察位事实与接口 shape。
+   - **ABI-First 分层通道与不洗白 Hard/Soft**：间接调用、未知外部/vararg 尾参、`ReturnEntry` 反灌及 Tier 2 出口均记为 Soft 观察；Tier 2 非 ABI caller-saved 寄存器仅在满足 Hard 观察 + callee must-def（`MayBeEntry == 0`）+ 非纯 clobber/入口护栏时升格为自定义返回槽；浮点 ABI 输出槽附加纯 clobber/入口来源护栏与 Soft-only 混合路径护栏。
    - **不可分析调用的副作用实参观察**：`llvm.memcpy`/`memset`/`memmove` 家族执行本身可观察；同理 `notdec.sysreg.write.*` 写入线程级浮点控制/状态寄存器，其非 metadata 值实参在 `initializeObservations` 中以 `enqueueAtUser(*call, arg, fullMaskFor(arg))` 注入初始观察值，确保把入口寄存器（如 `x0`/`RDI`）写入 `fpcr`/`fpsr`/`MXCSR` 的函数（如 `fesetround` 场景）入口形参不会丢失。
    - **未逃逸帧槽使用闭包与完整逃逸追踪**：从函数内所有 `notdec_stack.native` `AllocaInst` 出发做 worklist 追踪，穿透 `bitcast` / `addrspacecast` / GEP（指针操作数）/ `ptrtoint` / `inttoptr` / `zext` / `trunc` / 与常量做 `add`/`sub`/`or`，只接受 `load`/`store` 的指针操作数和 `notdec.register.native_frame.keep` 为终端；凡经 `ptrtoint(frame) + off -> call_in(@REG)`、普通 call、store value、ret、phi、select 等逃逸，整函数退回普通观察点。仅对确认未逃逸的帧槽，其 `store` 才通过“被观察的重叠 `load`”或“调用点传出栈实参槽”反向进入使用闭包。
 
-3. **`NativeRegisterInterfaceRewrite`（延后接口重建与物化）**
+3. **`NativeRegisterInterfaceRewrite`（延后接口重建、物化与后置 DRFE/DAE）**
    - **内部函数与地址取用一致性**：按 shape 重建函数签名，直接调用点重写 callee；地址被取走的函数不再生成寄存器接口 thunk，直接经 `Value::replaceAllUsesWith` 替换为类型化函数（保持与类型化间接调用相同的 ABI 约定，消除 thunk 及其读写开销）。
    - **外部与间接调用类型化**：已知原型外部函数（含 i386/x86_64 栈参数）、未知外部函数（复用 `inferExternalCallShapes` 固定前缀 + 仅基于被观察 `call_out` 的互斥返回槽，绝不覆盖已知原型）以及间接调用（复用 `!notdec.indirect_inputs` + 观察返回槽 + 间接尾调用继承 caller ABI 返回槽）全部统一类型化重写；剩余未重写 `call_in` 跳过对同寄存器纯入口值的自读写回。
    - **内部与外部栈参数完整打通**：接入 `appendInternalStackParams` 与调用点连续可读前缀精化；调用点通过 `NativeStackAddressAnalysis` 读取传出栈实参槽（在调用点重写完成前绝不删除未读帧槽 `store`），函数体将 `[ESP_entry + offset]` 的入口栈读替换为栈形参 `Argument*`。
-   - **收尾清理**：重写完成后先跑 `InstCombine + BDCE + InstCombine + SimplifyCFG`，再运行后置 `runNativeStackFrameCleanup` 与晚期 `runNativeStackCanaryCleanup` 清理死 `@ESP`/`@RSP` 读写与死帧槽保存，最后清理 `!notdec.callsite` / `!notdec.external_inputs` / `!notdec.indirect_inputs` 等临时 metadata 与死原型声明（不跑 `GlobalDCE`，避免库模块因只有元数据引用而被删空）。
+   - **后置 sound DRFE/DAE 与收尾清理**：重写完成后先跑 `InstCombine + BDCE + InstCombine + SimplifyCFG`，在默认模式（`!Options.Sound`）下运行 `NativeDeadInterfaceElimination`（与局部简化交替迭代至不动点，上限 8 轮）裁剪结构体多返回中的死字段与 `use_empty` 死形参（保留普通单标量返回类型）；随后运行后置 `runNativeStackFrameCleanup` 与晚期 `runNativeStackCanaryCleanup` 清理死 `@ESP`/`@RSP` 读写与死帧槽保存，最后清理 `!notdec.callsite` / `!notdec.external_inputs` / `!notdec.indirect_inputs` 等临时 metadata 与死原型声明（不跑 `GlobalDCE`，避免库模块因只有元数据引用而被删空）。
 
 ### 7.2 当前完整流程
 
@@ -216,21 +223,24 @@ ELF 机器码
       x87 ST0/ST1 窗口展开；同块内重复寄存器读 CSE
   -> instcombine (early_cse=false)
   -> stack-frame-rewrite（RSP/RBP -> notdec_stack.native alloca）
-  -> local-register-ssa（NativeLocalRegisterSSA）
-      1. 截断已知 noreturn 调用；栈 canary 清理；寄存器指针 PHI / x87 窗口规整
+  -> local-register-ssa（NativeLocalRegisterSSA，第 7 代默认单引擎）
+      1. 截断已知 noreturn 调用；栈 canary 清理；寄存器指针 PHI / x87 / 浮点控制寄存器规整
       2. 变参序言恢复（NativeVarArgRewrite + 重类型化变参函数）
       3. spill/reload 前向（仅删已前向且无 reader 的保存 store）
-      4. 单遍自底向上 NativeRegisterSummary + inferExternalCallShapes + inferIndirectCallInputs
-      5. 逐函数局部 range SSA + 符号边界节点（entry / exit / call_in / call_out + !notdec.callsite）
-      6. 局部 InstCombine + BDCE + InstCombine + SimplifyCFG
+      4. 毫秒级粗粒度 Mod/Ref 预扫（runQuickRegisterPreScan）
+      5. 逐函数局部 range SSA + 符号边界（entry / exit / call_in / call_out + !notdec.callsite）+ 轻量 pre-SSA 标记
+      6. 局部 SSA 调用点证据提取（collectLocalSsaExternalCallsiteEvidence）-> inferExternalCallShapes / inferIndirectCallInputs
+         -> 两阶段候选 call_in 裁剪（外部/间接 + 内部 vararg 固定前缀）
+      7. 局部 InstCombine + BDCE + InstCombine + SimplifyCFG
+      8. 零-State 局部 SSA SCC 结构效应求解（NativeLocalSsaEffectSummary -> !notdec.register.summary）
   -> register-interface-rewrite（NativeRegisterInterfaceRewrite）
-      1. 内置只读 NativeRegisterDemandAnalysis（被观察位 + 双向活跃性 + 未逃逸帧槽使用闭包）
+      1. 内置只读 NativeRegisterDemandAnalysis（ABI-First 分层通道 + 不洗白 Hard/Soft + 双向活跃性 + 未逃逸帧槽使用闭包）
       2. 内部/外部/间接 shape 构建与内部栈参数前缀精化
       3. 重建函数对象（地址取用直接 RAUW，无 thunk）
       4. 重写内部调用、外部调用、间接调用（含寄存器与栈实参提取、call_out 按支配关系接线）
       5. 重写函数体（entry/exit、入口栈参数读替换、区间按位拼装、跳过自读写回）
-      6. InstCombine/BDCE/SimplifyCFG -> 后置 NativeStackFrameCleanup + 晚期 canary 清理
-         -> 死帧保存清理 -> 清理临时 metadata 与死原型
+      6. InstCombine/BDCE/SimplifyCFG <-> 后置 sound DRFE/DAE（NativeDeadInterfaceElimination，!Options.Sound）
+         -> 后置 NativeStackFrameCleanup + 晚期 canary 清理 -> 死帧保存清理 -> 清理临时 metadata 与死原型
   -> instcombine (early_cse=true)
   -> function-pointer-promotion
   -> post-rewrite-peephole
@@ -281,17 +291,21 @@ ELF 机器码
 4. **边界保持寄存器读**：未知外部 / 间接调用后的非 ABI post-state 是信息缺失边界，宁可留寄存器读也不落 `notdec.unknown`（值优先级：接口值 > 寄存器读 > unknown）。
 5. **未知外部与间接调用参数按调用点证据推断**（`Local` 前缀 + vararg 尾参，不用“假设读全部 ABI 输入”的保守策略——后者会把 8 个向量参数寄存器也当成输入，hexx64 实测 ZMM 的 `call_effect_mixed` unknown 86,254 条、IR 228 MB）。
 
-**当前默认三阶段实测基线（2026-12-02）**：
+**第 7 代默认单引擎全量实测基线（2026-12-26，`c4dc65b`）**：
 
-全部产物经 LLVM 22 `llvm-as` + `opt -passes=verify` 校验通过（退出码 0）；墙钟时间由 `/usr/bin/time -f '%e'` 测量；3 组产物 `thunks` 均为 0。`hexx64` 从快照 `/tmp/phase0-base-snap/001-stack-frame-rewrite-after.bc` 起跑，且无外部原型覆盖：
+全部产物经 LLVM 22 `llvm-as` + `opt -passes=verify` 校验通过（退出码 0）。`fortune` / `python` / `vim` 从 `001-stack-frame-rewrite-after.bc` 快照起跑（`--start-stage local-register-ssa`）；`gcc13` / `gcc13-aarch64` / `msvc2022-x64` / `clang22` 为完整端到端 clean 评测：
 
-| 输入 | 墙钟 s | reads（entry/range/post/place） | unobserved | reg_stores | partial_writes | unknowns | verify |
-|---|---:|---|---:|---:|---:|---:|---|
-| fortune x86_64 | 0.58 | 0 (0/0/0/0) | 0 | 0 | 0 | 0 | OK |
-| fortune i386 | 0.63 | 19 (19/0/0/0) | 0 | 0 | 0 | 0 | OK |
-| hexx64 | 113.15 | 306 (266/40/0/0) | 0 | 0 | 0 | 0 | OK |
+| 基准套件 | 规模 / 校验 | 残留寄存器读（audit） | unobserved | unknown | 关键对比（vs 旧主线 `main`/`fa11fa5`） |
+|---|---|---:|---:|---:|---|
+| `fortune` x86_64 | 1/1 verify OK | **0** | 0 | 0 | `local-register-ssa 0.08s`，0 读对齐 |
+| `python`（大样本） | 1/1 verify OK | **851** | 42 | 0 | 相对 `main`（4,849 读 / 3,712 unobs）**-82.5% 读 / -98.9% unobs**，`local-ssa 98.03s` |
+| `vim`（大样本） | 1/1 verify OK | **537** | 1 | 0 | 相对 `main`（38,602 读）**-98.61%**、相对 `fa11fa5`（58,977 读, 538s）**-99.09% / 7.4× 提速**（`local-ssa 72.49s`） |
+| `gcc13` coreutils | **428/428** verify OK | **857** | 0 | 4 | 相对 `main`（1,300 读）**-34.1%**，优于一阶段基线（990 读）-13.4% |
+| `msvc2022-x64` | **165/165** verify OK | **6** | 0 | 0 | 相对 `main`（8 读）**-25.0%** |
+| `gcc13-aarch64` O1 | **106/106** verify OK | **57** | 0 | 0 | `external=0`、`vararg=0`、`poison=0` |
+| `clang22` smoke-14 `sem-equiv` | **56/56** verify OK | **87** | 8 | 0 | Alive2 `EQ=1711`（较一阶段 `+16`）、`TIMEOUT=1621`（`-29`）、**0 例 `EQ→NEQ` 回归**（修复 `Os/expr:c_strcasecmp` 为 `EQ`） |
 
-`hexx64` 补充指标：`defs=6187`、`params=13551`、`IR=76.34 MiB`；306 条残余读中 `FS_OFFSET=73`、`RSP=30`，`vararg=0`、`ZMM=0`。当前默认三阶段在 `fortune` 双架构上已无 `notdec.unknown`、无寄存器写、无 partial write，`hexx64` 的宽向量与 vararg 读也已清零。
+*历史对照（第 6 代初期，2026-12-02）*：`fortune x86_64` 0 读（0.58s）、`fortune i386` 19 读（0.63s）、`hexx64` 306 读（113.15s，0 unknown，0 vararg/ZMM）。
 
 ### 10.2 sound 模式（`sound=true`，论文对照）
 

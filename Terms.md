@@ -78,3 +78,13 @@ register signature rewrite。中文不使用被禁用的旧称，统一用上面
   先用符号节点表示，接口值晚点再重建。
 - **接口值（interface value）**：由入口形参 / 返回槽 / 调用点实参承载的寄存器值。
   值的优先级：接口值 > 寄存器读 > `notdec.unknown`。
+
+### 第 7 代分层通道与接口裁剪（2026-12-26）
+
+- **直通位（through bits）**：callee 未改写（`MayBeDefined = 0`）从而调用后直接沿用调用前值的寄存器位。直通位在调用者内部走本地值流，不进入 callee 的返回槽或形参签名。
+- **标准 ABI 通道 vs 非 ABI 扩展通道（Tier 1 vs Tier 2）**：
+  - **标准 ABI 通道（Tier 1）**：ABI 定义的返回/参数寄存器（含罕见改写的 `Unaffected` 寄存器），常规观察即可建返回槽；
+  - **非 ABI 扩展通道（Tier 2）**：非 ABI caller-saved 临时寄存器（如 x86_64 的 `RCX`/`RSI`/`RDI`/`R8`..`R11`），仅在强准入条件同时满足（强观察 + callee must-def `MayBeEntry = 0` + 非纯 clobber/入口来源）时才允许升格为自定义返回槽。
+- **强/弱观察分级（Hard / Soft observation）**：活跃性与被观察位传播区分两级单调来源——**强观察（Hard）**来自直接内存写、分支/控制流、已知确定实参、根函数 ABI 返回等真实语义消费；**弱观察（Soft）**来自间接调用、未知外部/vararg 尾参、`ReturnEntry` 反灌或 Tier 2 非 ABI 出口。通过独立维护 `HardEntryDemanded` / `HardLiveOut` 防止 Soft 观察经 callee/caller 往返洗白为 Hard。
+- **后置死接口裁剪（DRFE / DAE，Dead Return Field / Dead Argument Elimination）**：在 `register-interface-rewrite` 完成后、纯 LLVM IR 级按不动点执行的 100% 编译器级 sound 裁剪——仅针对接口可改的内部非变参函数，删除所有调用点均未 `extractvalue` 的结构体多返回死字段与函数体内 `use_empty` 的死形参（保留普通单标量返回类型以避免级联误删）。
+- **局部阻断（containment）**：面对信息不足或仅条件路径诱导的非 ABI 寄存器读，宁可在局部保留一条 `load @REG` / `partial_read`，也不盲目升格为跨函数形参或返回槽引发全调用图扩散。

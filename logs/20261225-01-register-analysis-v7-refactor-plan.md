@@ -83,5 +83,29 @@
   - `python`：`7.95 s`（旧 `31.61 s`，**4.0×**，相对 `fa11fa5` 278.7s **35×**），`NoReturn` 0 差异，`reads=934`；
   - `vim`：`11.26 s`（旧 `106.35 s`，**9.4×**，相对 `fa11fa5` 490.9s **43.6×**），`NoReturn` 0 差异，`reads=594`。
 
-### Step 2-B1：毫秒级粗粒度 Mod/Ref 预扫 + 局部 SSA 调用点证据提取模块（进行中）
-- 新增 `lib/passes/register/NativeQuickPreScanAndEvidence.cpp`，为彻底拔除 Phase 1 重型 `NativeRegisterSummary` 提供两个无 `StableFlows` 的基础组件与单测验证。
+### Step 2-B1 ~ 2-B6：第 7 代单引擎全量接入、性能打磨、默认开启与对齐修复（✅ 已完成并提交于 `refactor-reg-analysis-v7` `c4dc65b`）
+- **Step 2-B1 (`b1802f8`)**：新增 `lib/passes/register/NativeQuickPreScanAndEvidence.cpp`（毫秒级粗粒度函数 Mod/Ref 预扫 + 局部 SSA 调用点证据提取 + `pruneUnselectedLocalCallIns`）。
+- **Step 2-B2 (`d7221de`)**：将第 7 代单引擎全链路接入 `NativeLocalRegisterSSA.cpp`（初期以 `NOTDEC_V7_SINGLE_ENGINE=1` 灰度验证）。
+- **Step 2-B3 ~ 2-B3e (`cb595b6`, `fd3651b`, `738ce72`, `c0ec1e0`)**：逐项消解单引擎与旧路径的全部差异与性能瓶颈：
+  - `LShr` 仅按字节对齐拆分、`isNotDecRegisterHelperCall` 帧逃逸豁免、两阶段候选 `call_in` 裁剪与作用域受限 `AbiInputsOnly` 内部 vararg 效应求解；
+  - 函数级 `BitVector` 浮点/显式写追踪与 pre-SSA `!notdec.register.float_write` / `!notdec.register.explicit_copy` / `!notdec.register.consumed_local` 标记；
+  - `!notdec.callsite_sp_offset` + `LocalStackSlotHelper` 帧基址缓存与批量栈实参收集；`resolveBoundaryOwner` 跳过 `notdec.register.callsite_sp.*`；尾调用 callee-saved 恢复放行（`vim` `4507 → 534`，`python` `852`）。
+- **Step 2-B4 (`a19a35c`)**：将第 7 代单引擎切换为**默认路径**（保留 `NOTDEC_LEGACY_SUMMARY=1` 调试回退）；新增 `resolveFastNativeFrameSlot` 与 `!notdec.vararg_tail_inputs` → `!notdec.vararg_forwarded_entry` 交接。
+- **Step 2-B5 (`a47e3e5`) & Step 2-B6 (`c4dc65b`)**：修复全量对齐套件抓出的 5 个根因并补齐 6 条回归单测：
+  1. 删除 `NativeLocalRegisterSSA.cpp` 中误将未入选候选 `shape.VarArgInputs` 并入 `selectedSlots` 的 4 行；
+  2. `NativeLocalSsaEffectSummary.cpp` 帧槽逃逸追踪穿透 `PtrToInt`/`IntToPtr`/`Add`/`Sub`，并放行 `CallOut` 与纯 callee-saved `CallIn`（消除 AArch64 `add x29, sp, #80` 导致的 162 条 `x29` 读）；
+  3. `ForwardState` 对两臂不同的 `SelectInst`（`cmov`/`csel`）记入真实使用（消除 AArch64 全部 106 用例 `proper_name_utf8` 的 `x0` 漏参读）；
+  4. `ReverseEvaluator` 与 `ForwardState` 补齐 `knownZeroBits` 驱动的非重叠位重组 `Or`，`ReverseEvaluator` `LoadInst` 改用自身 worklist 求解同偏移同尺寸非逃逸帧槽（消除 `x21`/`x27`/`x28`/`z8`/`z9` 循环重存误判）；
+  5. `NativeQuickPreScanAndEvidence.cpp` 修复 `buildLocalBoundaryIndex` 中 `EntryUseSummaries` 将 range split（`trunc`/`lshr`）与未剪枝候选 `call_in` 误计为 `CallerInput=true` 的 bug（`fortune 8→0`、`aarch64 date 126→0`、`aarch64 chgrp 23→0`）。
+- 全部 6 套寄存器单测（默认 Gen-7 路径）及 `NOTDEC_LEGACY_SUMMARY=1` 回退单测 100% PASS。
+
+### Step 2-C：全量对齐验证与文档收口（✅ 已完成，验证基于 `c4dc65b`）
+- **全量实测对齐汇总（默认 Gen-7 单引擎，`--jobs 2`，`--no-update-latest`）**：
+  - **`fortune` x86_64**：`0 reads`、`0 unobserved`、LLVM 22 verify OK、`local-register-ssa 0.08s`（`wall 0.15s`）。
+  - **`python`（大样本）**：`851 reads`（`unobserved=42`）、LLVM 22 verify OK、`local-register-ssa 98.03s`（相对主线 `4,849 reads / 3,712 unobs` 降 **-82.5% / -98.9%**，对齐一阶段黄金基线 `850`）。
+  - **`vim`（大样本）**：`537 reads`（`unobserved=1`）、LLVM 22 verify OK、`local-register-ssa 72.49s`（相对主线 `38,602` 降 **-98.61%**、相对 `fa11fa5` `58,977 / 538s` 降 **-99.09% / 提速 7.4×**，精确对齐一阶段黄金基线 `537`）。
+  - **`gcc13` 428 全量 clean**（`20261226-v7-b6-gcc13-all428`）：`428/428` verify OK、`unknown=4`、`poison=0`、**`reads=857`**（相对主线 `1,300` 降 **-34.1%**，优于一阶段黄金基线 `990` **-13.4%**）。
+  - **`msvc2022-x64` 165 全量 clean**（`20261226-v7-b6-msvc165`）：`165/165` verify OK、`unknown=0`、`poison=0`、**`reads=6`**（相对主线 `8` 降 **-25.0%**）。
+  - **`gcc13-aarch64` O1 106 全量 clean**（`20261226-v7-b6-aarch64-o1`）：`106/106` verify OK、`unknown=0`、`poison=0`、`reads=57`（`external=0`, `vararg=0`, `unobserved=0`）。
+  - **`clang22` smoke-14 `sem-equiv` 56 用例**（`20261226-v7-b6-clang22-smoke14-sem-equiv`）：`56/56` verify OK、`unknown=0`、`reads=87`；Alive2 `matched=4774`, `EQ=1711`（较一阶段 `1695` **+16**）, `TIMEOUT=1621`（较一阶段 `1650` **-29**）, `verify_fail=0`；**0 例 `EQ→NEQ` 回归**，且修复 `Os/expr:c_strcasecmp`（`NEQ→EQ`）；15 例由一阶段 `TIMEOUT` 转入 `NEQ` 的函数全部为既有的 `locale_charset` / `argmatch_invalid`，逐行比对提升后 IR 均与一阶段黄金基线 **0 行差异**。
+- **文档更新**：同步更新 `Arch2.md`、`Terms.md` 与本计划日志。
