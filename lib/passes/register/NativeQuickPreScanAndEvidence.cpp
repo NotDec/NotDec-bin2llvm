@@ -101,8 +101,15 @@ struct QuickPreScanState {
 // ---------------------------------------------------------------------------
 
 struct LocalBoundaryIndex {
+  struct EntryUseSummary {
+    bool HasOtherEntryUse = false;
+    unsigned DistinctCallInOwners = 0;
+    const llvm::CallBase *SingleCallInOwner = nullptr;
+  };
+
   llvm::Function *Function = nullptr;
   std::map<llvm::GlobalVariable *, std::vector<llvm::CallInst *>> Entries;
+  std::map<llvm::GlobalVariable *, EntryUseSummary> EntryUseSummaries;
   std::map<const llvm::CallBase *, llvm::CallBase *> CallInOwner;
   std::map<const llvm::CallBase *, llvm::CallBase *> CallOutOwner;
   std::map<const llvm::CallBase *,
@@ -236,6 +243,58 @@ LocalBoundaryIndex buildLocalBoundaryIndex(llvm::Function &function) {
       index.CallOutOwner[node] =
           resolveLocalBoundaryOwner(function, *node, info, callsById);
     }
+  }
+  for (const auto &[global, entries] : index.Entries) {
+    LocalBoundaryIndex::EntryUseSummary summary;
+    for (llvm::CallInst *entry : entries) {
+      if (summary.HasOtherEntryUse) {
+        break;
+      }
+      for (llvm::User *user : entry->users()) {
+        auto *inst = llvm::dyn_cast<llvm::Instruction>(user);
+        if (inst == nullptr) {
+          continue;
+        }
+        if (llvm::isInstructionTriviallyDead(inst)) {
+          continue;
+        }
+        auto *boundaryCall = llvm::dyn_cast<llvm::CallBase>(inst);
+        if (boundaryCall == nullptr) {
+          summary.HasOtherEntryUse = true;
+          break;
+        }
+        if (auto info = parseNativeRegisterBoundary(*boundaryCall)) {
+          if (info->Kind == NativeRegisterBoundaryKind::Exit &&
+              info->Global == global && info->Value == entry) {
+            continue;
+          }
+          if (info->Kind == NativeRegisterBoundaryKind::CallOut &&
+              info->Global == global && info->Value == entry) {
+            continue;
+          }
+          if (info->Kind == NativeRegisterBoundaryKind::CallIn &&
+              info->Global == global) {
+            const llvm::CallBase *owner = nullptr;
+            auto ownerIt = index.CallInOwner.find(boundaryCall);
+            if (ownerIt != index.CallInOwner.end()) {
+              owner = ownerIt->second;
+            }
+            if (summary.DistinctCallInOwners == 0) {
+              summary.DistinctCallInOwners = 1;
+              summary.SingleCallInOwner = owner;
+            } else if (summary.DistinctCallInOwners == 1 &&
+                       summary.SingleCallInOwner != owner) {
+              summary.DistinctCallInOwners = 2;
+              summary.SingleCallInOwner = nullptr;
+            }
+            continue;
+          }
+        }
+        summary.HasOtherEntryUse = true;
+        break;
+      }
+    }
+    index.EntryUseSummaries.emplace(global, summary);
   }
   return index;
 }
@@ -596,44 +655,23 @@ struct EvidenceClassifier {
   bool hasCallerEntryUse(const LocalBoundaryIndex &index,
                          llvm::GlobalVariable *global,
                          const llvm::CallBase *currentCall) const {
-    auto entriesIt = index.Entries.find(global);
-    if (entriesIt == index.Entries.end()) {
+    auto summaryIt = index.EntryUseSummaries.find(global);
+    if (summaryIt == index.EntryUseSummaries.end()) {
       return false;
     }
-    for (llvm::CallInst *entry : entriesIt->second) {
-      for (llvm::User *user : entry->users()) {
-        auto *inst = llvm::dyn_cast<llvm::Instruction>(user);
-        if (inst == nullptr) {
-          continue;
-        }
-        if (llvm::isInstructionTriviallyDead(inst)) {
-          continue;
-        }
-        auto *boundaryCall = llvm::dyn_cast<llvm::CallBase>(inst);
-        if (boundaryCall == nullptr) {
-          return true;
-        }
-        if (auto info = parseNativeRegisterBoundary(*boundaryCall)) {
-          if (info->Kind == NativeRegisterBoundaryKind::Exit &&
-              info->Global == global && info->Value == entry) {
-            continue;
-          }
-          if (info->Kind == NativeRegisterBoundaryKind::CallOut &&
-              info->Global == global && info->Value == entry) {
-            // 调用后默认沿用入口值只是出口透传状态，不是调用者对入口值的
-            // 真实消费；否则未触碰的 RDI 会仅凭 call_out/exit 链被误判为
-            // CallerInput，绕开间接虚调用前缀护栏。
-            continue;
-          }
-          if (info->Kind == NativeRegisterBoundaryKind::CallIn &&
-              info->Global == global &&
-              index.CallInOwner.count(boundaryCall) != 0 &&
-              index.CallInOwner.at(boundaryCall) == currentCall) {
-            continue;
-          }
-        }
-        return true;
-      }
+    const LocalBoundaryIndex::EntryUseSummary &summary = summaryIt->second;
+    // 调用后默认沿用入口值只是出口透传状态，不是调用者对入口值的真实消费；
+    // 否则未触碰的 RDI 会仅凭 call_out/exit 链被误判为 CallerInput，绕开
+    // 间接虚调用前缀护栏。
+    if (summary.HasOtherEntryUse) {
+      return true;
+    }
+    if (summary.DistinctCallInOwners >= 2) {
+      return true;
+    }
+    if (summary.DistinctCallInOwners == 1 &&
+        summary.SingleCallInOwner != currentCall) {
+      return true;
     }
     return false;
   }
@@ -860,45 +898,21 @@ struct LocalStackSlotHelper {
     return keyFor(*address);
   }
 
-  void fillStackEvidence(llvm::CallBase &call,
-                         const NativeRegisterCallInputSlot &slot,
-                         NativeRegisterCallsiteSlotEvidence &evidence) {
+  std::map<StackSlotKey, llvm::StoreInst *>
+  collectStackStoresAtCall(llvm::CallBase &call) {
+    std::map<StackSlotKey, llvm::StoreInst *> stores;
     llvm::Function *function = call.getFunction();
     llvm::BasicBlock *block = call.getParent();
     if (function == nullptr || block == nullptr) {
-      return;
-    }
-    std::optional<StackSlotKey> expected = callsiteKey(call, slot);
-    if (!expected) {
-      return;
-    }
-    std::optional<StackSlotKey> expectedFrame;
-    if (expected->Base == StackPointer) {
-      expectedFrame = entrySlotToNativeFrameKey(*function, *expected);
+      return stores;
     }
     NativeStackAddressAnalysis &analysis = analysisFor(*function);
-    auto matchesExpected = [&](const StackSlotKey &storeKey) {
-      return storeKey == *expected ||
-             (expectedFrame && storeKey == *expectedFrame);
-    };
-    auto fillFromStore = [&](llvm::StoreInst *store) {
-      evidence.Origin = NativeRegisterCallsiteValueOrigin::LocalDefinition;
-      llvm::Type *valueType = store->getValueOperand()->getType();
-      if (valueType != nullptr && valueType->isSized() &&
-          (valueType->isIntegerTy() || valueType->isFloatingPointTy())) {
-        evidence.StoreSizeBytes =
-            static_cast<uint32_t>(valueType->getScalarSizeInBits() / 8);
-        evidence.StoreIsFloat = valueType->isFloatingPointTy();
-      }
-    };
     auto scanBlock = [&](llvm::BasicBlock &scanBlock,
-                         llvm::Instruction *start,
-                         bool &crossedAnalyzableCall) -> bool {
+                         llvm::Instruction *start) -> bool {
       for (llvm::Instruction *cursor = start; cursor != nullptr;
            cursor = cursor->getPrevNode()) {
         if (auto *other = llvm::dyn_cast<llvm::CallBase>(cursor)) {
           if (isAnalyzableCall(*other)) {
-            crossedAnalyzableCall = true;
             return false;
           }
         }
@@ -912,20 +926,16 @@ struct LocalStackSlotHelper {
           continue;
         }
         std::optional<StackSlotKey> storeKey = keyFor(*address);
-        if (!storeKey || !matchesExpected(*storeKey)) {
+        if (!storeKey) {
           continue;
         }
-        fillFromStore(store);
-        return true;
+        // 沿调用点向前扫描，同一 slot 首次遇到的就是最近 store。
+        stores.emplace(*storeKey, store);
       }
-      return false;
+      return true;
     };
-    bool crossedCall = false;
-    if (scanBlock(*block, call.getPrevNode(), crossedCall)) {
-      return;
-    }
-    if (crossedCall) {
-      return;
+    if (!scanBlock(*block, call.getPrevNode())) {
+      return stores;
     }
     // 调用点 store 不在同一块时，沿支配前驱/单前驱链向上找（最多 4 块），
     // 碰到任何可分析调用就停止，绝不跨越调用。
@@ -949,14 +959,50 @@ struct LocalStackSlotHelper {
       }
       llvm::BasicBlock *pred = candidates.front();
       visited.insert(pred);
-      bool predCrossedCall = false;
-      if (scanBlock(*pred, pred->getTerminator(), predCrossedCall)) {
-        return;
-      }
-      if (predCrossedCall) {
-        return;
+      if (!scanBlock(*pred, pred->getTerminator())) {
+        break;
       }
       current = pred;
+    }
+    return stores;
+  }
+
+  void fillStackEvidence(
+      llvm::CallBase &call, const NativeRegisterCallInputSlot &slot,
+      const std::map<StackSlotKey, llvm::StoreInst *> &stackStoresAtCall,
+      NativeRegisterCallsiteSlotEvidence &evidence) {
+    llvm::Function *function = call.getFunction();
+    if (function == nullptr) {
+      return;
+    }
+    std::optional<StackSlotKey> expected = callsiteKey(call, slot);
+    if (!expected) {
+      return;
+    }
+    std::optional<StackSlotKey> expectedFrame;
+    if (expected->Base == StackPointer) {
+      expectedFrame = entrySlotToNativeFrameKey(*function, *expected);
+    }
+    llvm::StoreInst *store = nullptr;
+    auto storeIt = stackStoresAtCall.find(*expected);
+    if (storeIt != stackStoresAtCall.end()) {
+      store = storeIt->second;
+    } else if (expectedFrame) {
+      auto frameIt = stackStoresAtCall.find(*expectedFrame);
+      if (frameIt != stackStoresAtCall.end()) {
+        store = frameIt->second;
+      }
+    }
+    if (store == nullptr) {
+      return;
+    }
+    evidence.Origin = NativeRegisterCallsiteValueOrigin::LocalDefinition;
+    llvm::Type *valueType = store->getValueOperand()->getType();
+    if (valueType != nullptr && valueType->isSized() &&
+        (valueType->isIntegerTy() || valueType->isFloatingPointTy())) {
+      evidence.StoreSizeBytes =
+          static_cast<uint32_t>(valueType->getScalarSizeInBits() / 8);
+      evidence.StoreIsFloat = valueType->isFloatingPointTy();
     }
   }
 };
@@ -1496,6 +1542,18 @@ collectLocalSsaExternalCallsiteEvidence(
       const auto *callIns =
           callInsIt == index.CallInsByOwner.end() ? nullptr : &callInsIt->second;
 
+      bool hasStackSlot = false;
+      for (const NativeRegisterCallInputSlot &slot : *slots) {
+        if (slot.Kind == NativeRegisterCallInputSlotKind::Stack) {
+          hasStackSlot = true;
+          break;
+        }
+      }
+      std::map<StackSlotKey, llvm::StoreInst *> stackStoresAtCall;
+      if (hasStackSlot) {
+        stackStoresAtCall = stackHelper.collectStackStoresAtCall(call);
+      }
+
       for (unsigned slotIndex = 0; slotIndex < slots->size(); ++slotIndex) {
         const NativeRegisterCallInputSlot &slot = (*slots)[slotIndex];
         NativeRegisterCallsiteSlotEvidence slotEvidence;
@@ -1511,7 +1569,8 @@ collectLocalSsaExternalCallsiteEvidence(
         slotEvidence.Float = slot.Float;
 
         if (slot.Kind == NativeRegisterCallInputSlotKind::Stack) {
-          stackHelper.fillStackEvidence(call, slot, slotEvidence);
+          stackHelper.fillStackEvidence(call, slot, stackStoresAtCall,
+                                        slotEvidence);
           evidence.Slots.push_back(std::move(slotEvidence));
           continue;
         }

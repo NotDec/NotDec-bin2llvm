@@ -79,6 +79,7 @@ struct LocalSsaEffectSummaryOptions {
   const NativeExternalPrototypeMap *Prototypes = nullptr;
   const std::set<llvm::Function *> *TargetFunctions = nullptr;
   bool IgnoreInternalVarArgCallIns = false;
+  bool AbiInputsOnly = false;
 };
 
 AbiFacts
@@ -7962,6 +7963,87 @@ bool testLocalSsaEffectSummarySkipsCallsiteSpOwner() {
                         "module failed verifier after callsite_sp owner test");
 }
 
+// 内部尾调用前从 notdec_stack.native 恢复 R12，并同时喂给 call_in 和
+// call_out -> exit；callee 保留 R12（MayUseEntry == 0）时，caller 不应把
+// 恢复出的 R12 记为 MayUseEntry / MayBeDefined。
+bool testLocalSsaEffectSummaryTailCallRestoreNotEntryUse() {
+  llvm::LLVMContext context;
+  llvm::Module module("ssa-effect-tail-call-restore", context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAbiWithR12CalleeSaved(module);
+  llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::Type *i8Type = llvm::Type::getInt8Ty(context);
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  auto *frameType = llvm::ArrayType::get(i8Type, 128);
+  llvm::GlobalVariable *r12 = createRegisterGlobal(module, "R12");
+
+  llvm::Function *callee = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "tail_call_preserve_r12_callee", module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", callee));
+    llvm::Value *entryR12 = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, r12,
+        i64Type, 64, 0, nullptr, "callee.R12.entry");
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, r12,
+        i64Type, 64, 0, entryR12, "callee.R12.exit");
+    builder.CreateRetVoid();
+  }
+
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "tail_call_restore_r12_caller", module);
+  {
+    constexpr uint64_t callsiteId = 3;
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", caller));
+    llvm::Value *entryR12 = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, r12,
+        i64Type, 64, 0, nullptr, "caller.R12.entry");
+    llvm::AllocaInst *frame =
+        builder.CreateAlloca(frameType, nullptr, "notdec_stack.native");
+    llvm::Value *slot = builder.CreateInBoundsGEP(
+        frameType, frame, {builder.getInt64(0), builder.getInt64(16)},
+        "frame.save16");
+    builder.CreateStore(entryR12, slot);
+    llvm::Value *reloaded =
+        builder.CreateLoad(i64Type, slot, "r12.reload");
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn, r12,
+        i64Type, 64, 0, reloaded, "caller.R12.call_in", callsiteId);
+    llvm::CallInst *realCall = builder.CreateCall(callee);
+    realCall->setTailCall(true);
+    notdec::bin2llvm::setNativeRegisterCallsiteId(*realCall, callsiteId);
+    llvm::Value *postR12 = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallOut, r12,
+        i64Type, 64, 0, reloaded, "caller.R12.call_out", callsiteId);
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, r12,
+        i64Type, 64, 0, postR12, "caller.R12.exit");
+    builder.CreateRetVoid();
+  }
+
+  notdec::bin2llvm::RegisterUnitMap units =
+      notdec::bin2llvm::collectRegisterUnits(module);
+  notdec::bin2llvm::AbiFacts abi =
+      notdec::bin2llvm::collectAbiFacts(module, units);
+  notdec::bin2llvm::LocalSsaEffectSummaryOptions options;
+  std::map<llvm::Function *, notdec::bin2llvm::FunctionSummaryFacts> facts =
+      notdec::bin2llvm::computeLocalSsaEffectSummary(module, units, abi,
+                                                     options);
+  bool ok = true;
+  ok &= expectLocalSsaRegister(facts, "tail_call_preserve_r12_callee", "R12",
+                               0, ~0ULL, 0, "tail call callee");
+  ok &= expectLocalSsaRegister(facts, "tail_call_restore_r12_caller", "R12",
+                               0, ~0ULL, 0, "tail call restore caller");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after tail call restore test");
+}
+
 } // namespace
 
 int main() {
@@ -8045,5 +8127,6 @@ int main() {
   ok &= testLocalSsaEffectSummarySplit32RestoreNotEntryUse();
   ok &= testV7SingleEngineExplicitCopyPreservesArgument();
   ok &= testLocalSsaEffectSummarySkipsCallsiteSpOwner();
+  ok &= testLocalSsaEffectSummaryTailCallRestoreNotEntryUse();
   return ok ? 0 : 1;
 }

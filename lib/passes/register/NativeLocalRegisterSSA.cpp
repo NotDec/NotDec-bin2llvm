@@ -2769,6 +2769,7 @@ runNativeLocalRegisterSSA(llvm::Module &module,
       effectOptions.Prototypes = &externalPrototypes;
       effectOptions.TargetFunctions = &varArgTargets;
       effectOptions.IgnoreInternalVarArgCallIns = true;
+      effectOptions.AbiInputsOnly = true;
       varArgFixedFacts =
           computeLocalSsaEffectSummary(module, units, abi, effectOptions);
     }

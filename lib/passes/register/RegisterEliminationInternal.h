@@ -2148,6 +2148,9 @@ struct LocalSsaEffectSummaryOptions {
   // 为 true 时忽略内部 vararg 调用点上尚未裁剪的候选 call_in，避免它们
   // 污染固定前缀的 MayUseEntry。
   bool IgnoreInternalVarArgCallIns = false;
+  // 为 true 时只求解 Abi.Inputs 里的寄存器（跳过 flags、callee-saved、
+  // RAX、ZMM8..ZMM15），用于只需固定 ABI 输入前缀的 vararg 事实。
+  bool AbiInputsOnly = false;
 };
 std::map<llvm::Function *, FunctionSummaryFacts>
 computeLocalSsaEffectSummary(

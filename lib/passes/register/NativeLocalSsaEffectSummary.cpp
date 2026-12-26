@@ -1154,10 +1154,37 @@ struct ForwardState {
       for (llvm::User *user : current->users()) {
         if (auto *call = llvm::dyn_cast<llvm::CallBase>(user)) {
           if (auto info = parseNativeRegisterBoundary(*call)) {
-            if (info->Kind == NativeRegisterBoundaryKind::Exit &&
-                info->Value == current &&
-                info->Global == EntryGlobal) {
-              continue;
+            if (info->Value == current && info->Global == EntryGlobal) {
+              if (info->Kind == NativeRegisterBoundaryKind::Exit) {
+                continue;
+              }
+              if (info->Kind == NativeRegisterBoundaryKind::CallOut) {
+                // 尾调用前的 epilogue reload 会同时喂给 call_in 和
+                // call_out；继续跟着 call_out 结果走，确认它只流向 exit。
+                worklist.push_back(call);
+                continue;
+              }
+              if (info->Kind == NativeRegisterBoundaryKind::CallIn) {
+                llvm::CallBase *owner = nullptr;
+                auto ownerIt = Index.CallInOwner.find(call);
+                if (ownerIt != Index.CallInOwner.end()) {
+                  owner = ownerIt->second;
+                }
+                llvm::Function *callee =
+                    owner == nullptr ? nullptr : owner->getCalledFunction();
+                if (Solver.isInternalCallee(callee) &&
+                    !isNativeVarArgFunction(*callee)) {
+                  unsigned callWidth = Solver.registerWidth(info->Global);
+                  CellMasks calleeCell =
+                      Solver.cellFor(callee, info->Global, callWidth);
+                  llvm::APInt used =
+                      extractSegment(calleeCell.Use, info->BitOffset,
+                                     info->BitWidth, callWidth);
+                  if (!maskNonZero(used)) {
+                    continue;
+                  }
+                }
+              }
             }
           }
           return false;
@@ -1626,6 +1653,9 @@ void SummarySolver::solveFunction(llvm::Function &function,
   for (const RegisterUnit *unitPtr : unitsInNameOrder(Units)) {
     const RegisterUnit &unit = *unitPtr;
     if (isIgnored(unit)) {
+      continue;
+    }
+    if (Options.AbiInputsOnly && Abi.Inputs.count(unit.Name) == 0) {
       continue;
     }
     llvm::GlobalVariable *global = unitPtr->Global;
