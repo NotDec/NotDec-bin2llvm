@@ -1,6 +1,8 @@
 #include "RegisterEliminationInternal.h"
 #include "RegisterSummaryInternal.h"
 
+#include "llvm/ADT/BitVector.h"
+
 namespace notdec::bin2llvm {
 
 bool sameBlockComesBefore(const llvm::Instruction *A,
@@ -468,14 +470,23 @@ bool FunctionBuilder::writeAccessRange(llvm::Instruction &writeInst,
     if (ranges.empty()) {
       return false;
     }
-    const bool isFloatWrite =
+  const bool isFloatWrite =
         writeInst.getMetadata("notdec.register.float_write") != nullptr;
-    if (valueBitWidth(source) == writeWidth && sourceBitOffset == writeOffset) {
+  const bool trackExplicitWrite =
+      LocalBoundary && SignatureState.DeferCallsiteEvidenceInference;
+  auto recordExplicitWrite = [&]() {
+    if (trackExplicitWrite) {
+      updateExplicitWrittenRange(writeInst, global, writeOffset, writeWidth,
+                                 true);
+    }
+  };
+  if (valueBitWidth(source) == writeWidth && sourceBitOffset == writeOffset) {
       if (isFloatWrite && !llvm::isa<llvm::Constant>(source)) {
         SignatureState.FloatWrittenValues.insert(source);
       }
       RegisterRangeKey coveredRange{global, writeOffset, writeWidth};
       if (writeCoveredValue(writeInst, coveredRange, source)) {
+        recordExplicitWrite();
         updateFloatWrittenRange(writeInst, global, writeOffset, writeWidth,
                                 isFloatWrite);
         return true;
@@ -492,6 +503,7 @@ bool FunctionBuilder::writeAccessRange(llvm::Instruction &writeInst,
         return false;
       }
     }
+    recordExplicitWrite();
     updateFloatWrittenRange(writeInst, global, writeOffset, writeWidth,
                             isFloatWrite);
     return true;
@@ -523,11 +535,15 @@ llvm::Value *FunctionBuilder::currentSegment(llvm::BasicBlock &block,
 void FunctionBuilder::clearBlockRangeDefs(llvm::BasicBlock &block,
                            llvm::GlobalVariable *global) {
     fb_detail::clearBlockRangeGlobal(LocalCallChains, block, global);
-    fb_detail::clearBlockRangeGlobal(CurrentDef, block, global);
-    fb_detail::clearBlockRangeGlobal(UnknownCurrentDef, block, global);
-    if (LocalBoundary) {
-      fb_detail::clearBlockRangeGlobal(FloatWrittenRanges, block, global);
-    }
+  fb_detail::clearBlockRangeGlobal(CurrentDef, block, global);
+  fb_detail::clearBlockRangeGlobal(UnknownCurrentDef, block, global);
+  if (LocalBoundary && HasAnyFloatWrite) {
+    fb_detail::clearBlockRangeGlobal(FloatWrittenRanges, block, global);
+  }
+  if (LocalBoundary && SignatureState.DeferCallsiteEvidenceInference &&
+      HasAnyExplicitWrite) {
+    fb_detail::clearBlockRangeGlobal(ExplicitWrittenRanges, block, global);
+  }
 }
 
 void FunctionBuilder::clearAllBlockRangeDefs(llvm::BasicBlock &block) {
@@ -535,16 +551,21 @@ void FunctionBuilder::clearAllBlockRangeDefs(llvm::BasicBlock &block) {
     fb_detail::clearBlockRanges(CurrentDef, block);
     fb_detail::clearBlockRanges(UnknownCurrentDef, block);
     resetFloatWrittenBlock(block);
+    resetExplicitWrittenBlock(block);
     CurrentDefPosition.erase(&block);
-}
+  }
 
 void FunctionBuilder::markBlockRangeUnknown(llvm::BasicBlock &block,
                              const RegisterRangeKey &range,
                              const RangeLossCause &cause ) {
     fb_detail::eraseBlockRange(CurrentDef, {&block, range});
     fb_detail::insertBlockRange(UnknownCurrentDef, {&block, range});
-    if (LocalBoundary) {
+    if (LocalBoundary && HasAnyFloatWrite) {
       fb_detail::eraseBlockRange(FloatWrittenRanges, {&block, range});
+    }
+    if (LocalBoundary && SignatureState.DeferCallsiteEvidenceInference &&
+        HasAnyExplicitWrite) {
+      fb_detail::eraseBlockRange(ExplicitWrittenRanges, {&block, range});
     }
     if (!cause.Reason.empty()) {
       RangeLossCauses[{&block, range}] = cause;
@@ -552,7 +573,7 @@ void FunctionBuilder::markBlockRangeUnknown(llvm::BasicBlock &block,
 }
 
 void FunctionBuilder::resetFloatWrittenBlock(llvm::BasicBlock &block) {
-  if (!LocalBoundary) {
+  if (!LocalBoundary || !HasAnyFloatWrite) {
     return;
   }
   auto it = FloatWrittenBlockEntry.find(&block);
@@ -567,7 +588,7 @@ void FunctionBuilder::updateFloatWrittenRange(llvm::Instruction &writeInst,
                                                llvm::GlobalVariable *global,
                                                uint64_t offset, uint32_t width,
                                                bool isFloatWrite) {
-  if (!LocalBoundary || global == nullptr || width == 0) {
+  if (!LocalBoundary || !HasAnyFloatWrite || global == nullptr || width == 0) {
     return;
   }
   llvm::BasicBlock *block = writeInst.getParent();
@@ -590,6 +611,9 @@ void FunctionBuilder::updateFloatWrittenRange(llvm::Instruction &writeInst,
 
 bool FunctionBuilder::isFloatWrittenRange(llvm::BasicBlock &block,
                                            const RegisterRangeKey &range) const {
+  if (!HasAnyFloatWrite) {
+    return false;
+  }
   auto outerIt = FloatWrittenRanges.find(&block);
   return outerIt != FloatWrittenRanges.end() &&
          outerIt->second.count(range) != 0;
@@ -597,45 +621,93 @@ bool FunctionBuilder::isFloatWrittenRange(llvm::BasicBlock &block,
 
 void FunctionBuilder::computeFloatWrittenBlockEntries() {
   FloatWrittenBlockEntry.clear();
+  HasAnyFloatWrite = false;
   if (Function.empty()) {
     return;
   }
-  RegisterRangeSet universe;
-  for (const auto &[global, ranges] : PlannedRanges) {
-    (void)global;
-    for (const RegisterRangeKey &range : ranges) {
-      universe.insert(range);
+  llvm::SmallPtrSet<llvm::GlobalVariable *, 8> floatGlobals;
+  for (llvm::Instruction &inst : llvm::instructions(Function)) {
+    if (auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+      if (store->getMetadata("notdec.register.float_write") == nullptr) {
+        continue;
+      }
+      RegisterAccess access = registerStore(*store, Units);
+      if (access.Unit != nullptr && access.Unit->Global != nullptr) {
+        floatGlobals.insert(access.Unit->Global);
+      }
+      continue;
     }
-  }
-  auto clearGlobal = [](RegisterRangeSet &state,
-                        llvm::GlobalVariable *global) {
-    llvm::SmallVector<RegisterRangeKey, 8> toErase;
-    for (const RegisterRangeKey &range : state) {
-      if (range.Global == global) {
-        toErase.push_back(range);
+    auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+    if (call == nullptr ||
+        call->getMetadata("notdec.register.float_write") == nullptr) {
+      continue;
+    }
+    if (std::optional<NativeRegisterPartialWriteInfo> partial =
+            parseNativeRegisterPartialWrite(*call)) {
+      if (partial->Global != nullptr) {
+        floatGlobals.insert(partial->Global);
       }
     }
-    for (const RegisterRangeKey &range : toErase) {
-      state.erase(range);
+  }
+  if (floatGlobals.empty()) {
+    return;
+  }
+  HasAnyFloatWrite = true;
+  llvm::SmallVector<RegisterRangeKey, 16> ranges;
+  llvm::DenseMap<llvm::GlobalVariable *, llvm::SmallVector<unsigned, 4>>
+      rangeIndicesByGlobal;
+  for (const auto &[global, globalRanges] : PlannedRanges) {
+    if (floatGlobals.count(global) == 0) {
+      continue;
+    }
+    for (const RegisterRangeKey &range : globalRanges) {
+      unsigned index = static_cast<unsigned>(ranges.size());
+      ranges.push_back(range);
+      rangeIndicesByGlobal[global].push_back(index);
+    }
+  }
+  if (ranges.empty()) {
+    HasAnyFloatWrite = false;
+    return;
+  }
+  llvm::DenseMap<RegisterRangeKey, unsigned, RegisterRangeKeyDenseMapInfo>
+      rangeIndex;
+  for (unsigned index = 0; index < ranges.size(); ++index) {
+    rangeIndex.try_emplace(ranges[index], index);
+  }
+  const unsigned rangeCount = static_cast<unsigned>(ranges.size());
+  auto clearGlobal = [&](llvm::BitVector &state,
+                         llvm::GlobalVariable *global) {
+    auto it = rangeIndicesByGlobal.find(global);
+    if (it == rangeIndicesByGlobal.end()) {
+      return;
+    }
+    for (unsigned index : it->second) {
+      state[index] = false;
+    }
+  };
+  auto applyCoveredRanges = [&](llvm::BitVector &state,
+                                llvm::GlobalVariable *global,
+                                uint64_t offset, uint32_t width, bool value) {
+    auto covering = plannedRangesCovering(global, offset, width);
+    for (const RegisterRangeKey &range : covering) {
+      auto it = rangeIndex.find(range);
+      if (it != rangeIndex.end()) {
+        state[it->second] = value;
+      }
     }
   };
   auto transferBlock = [&](llvm::BasicBlock &block,
-                           RegisterRangeSet state) {
+                           llvm::BitVector state) {
     for (llvm::Instruction &inst : block) {
       if (auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
         RegisterAccess access = registerStore(*store, Units);
-        if (access.Unit != nullptr) {
+        if (access.Unit != nullptr &&
+            floatGlobals.count(access.Unit->Global) != 0) {
           const bool isFloatWrite =
               store->getMetadata("notdec.register.float_write") != nullptr;
-          auto ranges = plannedRangesCovering(
-              access.Unit->Global, 0, registerBitWidth(*access.Unit));
-          for (const RegisterRangeKey &range : ranges) {
-            if (isFloatWrite) {
-              state.insert(range);
-            } else {
-              state.erase(range);
-            }
-          }
+          applyCoveredRanges(state, access.Unit->Global, 0,
+                             registerBitWidth(*access.Unit), isFloatWrite);
         }
         continue;
       }
@@ -646,7 +718,8 @@ void FunctionBuilder::computeFloatWrittenBlockEntries() {
       if (std::optional<NativeRegisterPartialWriteInfo> partial =
               parseNativeRegisterPartialWrite(*call)) {
         auto unitIt = Units.find(partial->Global);
-        if (unitIt == Units.end()) {
+        if (unitIt == Units.end() ||
+            floatGlobals.count(partial->Global) == 0) {
           continue;
         }
         const bool isFloatWrite =
@@ -657,15 +730,8 @@ void FunctionBuilder::computeFloatWrittenBlockEntries() {
           writeOffset = 0;
           writeWidth = registerBitWidth(unitIt->second);
         }
-        auto ranges = plannedRangesCovering(partial->Global, writeOffset,
-                                            writeWidth);
-        for (const RegisterRangeKey &range : ranges) {
-          if (isFloatWrite) {
-            state.insert(range);
-          } else {
-            state.erase(range);
-          }
-        }
+        applyCoveredRanges(state, partial->Global, writeOffset, writeWidth,
+                           isFloatWrite);
         continue;
       }
       if (!isAnalyzableCall(*call)) {
@@ -674,6 +740,9 @@ void FunctionBuilder::computeFloatWrittenBlockEntries() {
       for (const RegisterUnit *unitPtr :
            unitsInCreationOrder(*Function.getParent(), Units)) {
         const RegisterUnit &unit = *unitPtr;
+        if (floatGlobals.count(unit.Global) == 0) {
+          continue;
+        }
         if (Options.IgnoredRegisters.count(unit.Name) != 0 ||
             isSegmentBaseUnit(unit.Name) ||
             callPreservesRegisterByAbi(unit) ||
@@ -688,14 +757,16 @@ void FunctionBuilder::computeFloatWrittenBlockEntries() {
           continue;
         }
         if (isAbiBoundaryZeroRegister(unit.Name)) {
-          for (const RegisterRangeKey &range : ranges) {
-            state.erase(range);
-          }
+          applyCoveredRanges(state, unit.Global, 0, registerBitWidth(unit),
+                             false);
           continue;
         }
         for (const RegisterRangeKey &range : ranges) {
           if (!calleeNeverWritesRange(*call, range)) {
-            state.erase(range);
+            auto it = rangeIndex.find(range);
+            if (it != rangeIndex.end()) {
+              state[it->second] = false;
+            }
           }
         }
       }
@@ -714,36 +785,26 @@ void FunctionBuilder::computeFloatWrittenBlockEntries() {
       reachWork.push_back(successor);
     }
   }
-  llvm::DenseMap<llvm::BasicBlock *, RegisterRangeSet> inStates;
-  llvm::DenseMap<llvm::BasicBlock *, RegisterRangeSet> outStates;
+  llvm::DenseMap<llvm::BasicBlock *, llvm::BitVector> outStates;
   llvm::BasicBlock &entry = Function.getEntryBlock();
-  inStates[&entry] = RegisterRangeSet();
-  outStates[&entry] = transferBlock(entry, RegisterRangeSet());
+  llvm::DenseMap<llvm::BasicBlock *, llvm::BitVector> bitInStates;
+  llvm::BitVector emptyState(rangeCount, false);
+  llvm::BitVector universe(rangeCount, true);
+  bitInStates[&entry] = emptyState;
+  outStates[&entry] = transferBlock(entry, emptyState);
   llvm::SmallVector<llvm::BasicBlock *, 16> worklist;
   for (llvm::BasicBlock &block : Function) {
     if (&block == &entry || reachable.count(&block) == 0) {
       continue;
     }
-    inStates[&block] = universe;
+    bitInStates[&block] = universe;
     outStates[&block] = universe;
     worklist.push_back(&block);
   }
-  auto setsEqual = [](const RegisterRangeSet &lhs,
-                      const RegisterRangeSet &rhs) {
-    if (lhs.size() != rhs.size()) {
-      return false;
-    }
-    for (const RegisterRangeKey &key : lhs) {
-      if (rhs.count(key) == 0) {
-        return false;
-      }
-    }
-    return true;
-  };
   while (!worklist.empty()) {
     llvm::BasicBlock *block = worklist.back();
     worklist.pop_back();
-    RegisterRangeSet newIn;
+    llvm::BitVector newIn(rangeCount, true);
     bool firstPred = true;
     for (llvm::BasicBlock *pred : llvm::predecessors(block)) {
       if (reachable.count(pred) == 0) {
@@ -757,26 +818,302 @@ void FunctionBuilder::computeFloatWrittenBlockEntries() {
         newIn = outIt->second;
         firstPred = false;
       } else {
-        llvm::SmallVector<RegisterRangeKey, 8> toErase;
-        for (const RegisterRangeKey &key : newIn) {
-          if (outIt->second.count(key) == 0) {
-            toErase.push_back(key);
-          }
-        }
-        for (const RegisterRangeKey &key : toErase) {
-          newIn.erase(key);
-        }
+        newIn &= outIt->second;
       }
     }
     if (firstPred) {
-      newIn.clear();
+      newIn.reset();
     }
-    if (setsEqual(inStates[block], newIn)) {
+    if (bitInStates[block] == newIn) {
+      continue;
+    }
+    bitInStates[block] = std::move(newIn);
+    llvm::BitVector newOut = transferBlock(*block, bitInStates[block]);
+    if (outStates[block] == newOut) {
+      continue;
+    }
+    outStates[block] = std::move(newOut);
+    for (llvm::BasicBlock *successor : llvm::successors(block)) {
+      if (reachable.count(successor) != 0) {
+        worklist.push_back(successor);
+      }
+    }
+  }
+  for (llvm::BasicBlock &block : Function) {
+    auto inIt = bitInStates.find(&block);
+    if (inIt != bitInStates.end() && inIt->second.any()) {
+      RegisterRangeSet &entrySet = FloatWrittenBlockEntry[&block];
+      for (unsigned index : inIt->second.set_bits()) {
+        entrySet.insert(ranges[index]);
+      }
+    }
+  }
+}
+
+void FunctionBuilder::resetExplicitWrittenBlock(llvm::BasicBlock &block) {
+  if (!LocalBoundary || !HasAnyExplicitWrite) {
+    return;
+  }
+  auto it = ExplicitWrittenBlockEntry.find(&block);
+  if (it != ExplicitWrittenBlockEntry.end() && !it->second.empty()) {
+    ExplicitWrittenRanges[&block] = it->second;
+  } else {
+    ExplicitWrittenRanges.erase(&block);
+  }
+}
+
+void FunctionBuilder::updateExplicitWrittenRange(
+    llvm::Instruction &writeInst, llvm::GlobalVariable *global,
+    uint64_t offset, uint32_t width, bool isExplicitWrite) {
+  if (!LocalBoundary || !HasAnyExplicitWrite || global == nullptr ||
+      width == 0) {
+    return;
+  }
+  llvm::BasicBlock *block = writeInst.getParent();
+  if (block == nullptr) {
+    return;
+  }
+  auto ranges = plannedRangesCovering(global, offset, width);
+  if (ranges.empty()) {
+    return;
+  }
+  RegisterRangeSet &state = ExplicitWrittenRanges[block];
+  for (const RegisterRangeKey &range : ranges) {
+    if (isExplicitWrite) {
+      state.insert(range);
+    } else {
+      state.erase(range);
+    }
+  }
+}
+
+bool FunctionBuilder::isExplicitWrittenRange(
+    llvm::BasicBlock &block, const RegisterRangeKey &range) const {
+  if (!HasAnyExplicitWrite) {
+    return false;
+  }
+  auto outerIt = ExplicitWrittenRanges.find(&block);
+  return outerIt != ExplicitWrittenRanges.end() &&
+         outerIt->second.count(range) != 0;
+}
+
+void FunctionBuilder::computeExplicitWrittenBlockEntries() {
+  ExplicitWrittenBlockEntry.clear();
+  HasAnyExplicitWrite = false;
+  if (!LocalBoundary || !SignatureState.DeferCallsiteEvidenceInference ||
+      Function.empty()) {
+    return;
+  }
+  llvm::SmallPtrSet<llvm::GlobalVariable *, 8> writtenGlobals;
+  llvm::SmallPtrSet<llvm::GlobalVariable *, 8> trackedAll;
+  for (const auto &[global, ranges] : PlannedRanges) {
+    (void)ranges;
+    trackedAll.insert(global);
+  }
+  bool hasCandidateCall = false;
+  for (llvm::Instruction &inst : llvm::instructions(Function)) {
+    if (auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+      RegisterAccess access = registerStore(*store, Units);
+      if (access.Unit != nullptr && access.Unit->Global != nullptr &&
+          trackedAll.count(access.Unit->Global) != 0) {
+        writtenGlobals.insert(access.Unit->Global);
+      }
+      continue;
+    }
+    auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+    if (call == nullptr) {
+      continue;
+    }
+    if (std::optional<NativeRegisterPartialWriteInfo> partial =
+            parseNativeRegisterPartialWrite(*call)) {
+      if (partial->Global != nullptr &&
+          trackedAll.count(partial->Global) != 0) {
+        writtenGlobals.insert(partial->Global);
+      }
+      continue;
+    }
+    if (!hasCandidateCall && isAnalyzableCall(*call)) {
+      llvm::Function *callee = call->getCalledFunction();
+      hasCandidateCall = callee == nullptr || callee->isDeclaration() ||
+                         isNativeVarArgFunction(*callee);
+    }
+  }
+  if (writtenGlobals.empty() || !hasCandidateCall) {
+    return;
+  }
+  llvm::SmallVector<RegisterRangeKey, 16> ranges;
+  llvm::DenseMap<llvm::GlobalVariable *, llvm::SmallVector<unsigned, 4>>
+      rangeIndicesByGlobal;
+  for (const auto &[global, globalRanges] : PlannedRanges) {
+    if (writtenGlobals.count(global) == 0) {
+      continue;
+    }
+    for (const RegisterRangeKey &range : globalRanges) {
+      unsigned index = static_cast<unsigned>(ranges.size());
+      ranges.push_back(range);
+      rangeIndicesByGlobal[global].push_back(index);
+    }
+  }
+  if (ranges.empty()) {
+    return;
+  }
+  llvm::DenseMap<RegisterRangeKey, unsigned, RegisterRangeKeyDenseMapInfo>
+      rangeIndex;
+  for (unsigned index = 0; index < ranges.size(); ++index) {
+    rangeIndex.try_emplace(ranges[index], index);
+  }
+  HasAnyExplicitWrite = true;
+  const unsigned rangeCount = static_cast<unsigned>(ranges.size());
+  auto clearGlobal = [&](llvm::BitVector &state,
+                         llvm::GlobalVariable *global) {
+    auto it = rangeIndicesByGlobal.find(global);
+    if (it == rangeIndicesByGlobal.end()) {
+      return;
+    }
+    for (unsigned index : it->second) {
+      state[index] = false;
+    }
+  };
+  auto applyCoveredRanges = [&](llvm::BitVector &state,
+                                llvm::GlobalVariable *global,
+                                uint64_t offset, uint32_t width, bool value) {
+    auto covering = plannedRangesCovering(global, offset, width);
+    for (const RegisterRangeKey &range : covering) {
+      auto it = rangeIndex.find(range);
+      if (it != rangeIndex.end()) {
+        state[it->second] = value;
+      }
+    }
+  };
+  auto transferBlock = [&](llvm::BasicBlock &block,
+                           llvm::BitVector state) {
+    for (llvm::Instruction &inst : block) {
+      if (auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+        RegisterAccess access = registerStore(*store, Units);
+        if (access.Unit != nullptr &&
+            writtenGlobals.count(access.Unit->Global) != 0) {
+          applyCoveredRanges(state, access.Unit->Global, 0,
+                             registerBitWidth(*access.Unit), true);
+        }
+        continue;
+      }
+      auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+      if (call == nullptr || parseNativeRegisterPartialRead(*call)) {
+        continue;
+      }
+      if (std::optional<NativeRegisterPartialWriteInfo> partial =
+              parseNativeRegisterPartialWrite(*call)) {
+        auto unitIt = Units.find(partial->Global);
+        if (unitIt == Units.end() ||
+            writtenGlobals.count(partial->Global) == 0) {
+          continue;
+        }
+        uint64_t writeOffset = partial->BitOffset;
+        uint32_t writeWidth = partial->WriteWidth;
+        if (isX64Low32GprWrite(*partial, unitIt->second)) {
+          writeOffset = 0;
+          writeWidth = registerBitWidth(unitIt->second);
+        }
+        applyCoveredRanges(state, partial->Global, writeOffset, writeWidth,
+                           true);
+        continue;
+      }
+      if (!isAnalyzableCall(*call)) {
+        continue;
+      }
+      for (const RegisterUnit *unitPtr :
+           unitsInCreationOrder(*Function.getParent(), Units)) {
+        const RegisterUnit &unit = *unitPtr;
+        if (writtenGlobals.count(unit.Global) == 0) {
+          continue;
+        }
+        if (Options.IgnoredRegisters.count(unit.Name) != 0 ||
+            isSegmentBaseUnit(unit.Name) ||
+            callPreservesRegisterByAbi(unit) ||
+            (isX87StackRegisterName(unit.Name) &&
+             Abi.Outputs.count(unit.Name) == 0)) {
+          continue;
+        }
+        auto covering =
+            plannedRangesCovering(unit.Global, 0, registerBitWidth(unit));
+        if (covering.empty()) {
+          clearGlobal(state, unit.Global);
+          continue;
+        }
+        if (isAbiBoundaryZeroRegister(unit.Name)) {
+          applyCoveredRanges(state, unit.Global, 0, registerBitWidth(unit),
+                             false);
+          continue;
+        }
+        for (const RegisterRangeKey &range : covering) {
+          if (!calleeNeverWritesRange(*call, range)) {
+            auto it = rangeIndex.find(range);
+            if (it != rangeIndex.end()) {
+              state[it->second] = false;
+            }
+          }
+        }
+      }
+    }
+    return state;
+  };
+  llvm::SmallPtrSet<llvm::BasicBlock *, 16> reachable;
+  llvm::SmallVector<llvm::BasicBlock *, 16> reachWork{
+      &Function.getEntryBlock()};
+  while (!reachWork.empty()) {
+    llvm::BasicBlock *block = reachWork.pop_back_val();
+    if (!reachable.insert(block).second) {
+      continue;
+    }
+    for (llvm::BasicBlock *successor : llvm::successors(block)) {
+      reachWork.push_back(successor);
+    }
+  }
+  llvm::BitVector emptyState(rangeCount, false);
+  llvm::BitVector universe(rangeCount, true);
+  llvm::DenseMap<llvm::BasicBlock *, llvm::BitVector> inStates;
+  llvm::DenseMap<llvm::BasicBlock *, llvm::BitVector> outStates;
+  llvm::BasicBlock &entry = Function.getEntryBlock();
+  inStates[&entry] = emptyState;
+  outStates[&entry] = transferBlock(entry, emptyState);
+  llvm::SmallVector<llvm::BasicBlock *, 16> worklist;
+  for (llvm::BasicBlock &block : Function) {
+    if (&block == &entry || reachable.count(&block) == 0) {
+      continue;
+    }
+    inStates[&block] = universe;
+    outStates[&block] = universe;
+    worklist.push_back(&block);
+  }
+  while (!worklist.empty()) {
+    llvm::BasicBlock *block = worklist.back();
+    worklist.pop_back();
+    llvm::BitVector newIn(rangeCount, true);
+    bool firstPred = true;
+    for (llvm::BasicBlock *pred : llvm::predecessors(block)) {
+      if (reachable.count(pred) == 0) {
+        continue;
+      }
+      auto outIt = outStates.find(pred);
+      if (outIt == outStates.end()) {
+        continue;
+      }
+      if (firstPred) {
+        newIn = outIt->second;
+        firstPred = false;
+      } else {
+        newIn &= outIt->second;
+      }
+    }
+    if (firstPred) {
+      newIn.reset();
+    }
+    if (inStates[block] == newIn) {
       continue;
     }
     inStates[block] = std::move(newIn);
-    RegisterRangeSet newOut = transferBlock(*block, inStates[block]);
-    if (setsEqual(outStates[block], newOut)) {
+    llvm::BitVector newOut = transferBlock(*block, inStates[block]);
+    if (outStates[block] == newOut) {
       continue;
     }
     outStates[block] = std::move(newOut);
@@ -788,8 +1125,11 @@ void FunctionBuilder::computeFloatWrittenBlockEntries() {
   }
   for (llvm::BasicBlock &block : Function) {
     auto inIt = inStates.find(&block);
-    if (inIt != inStates.end() && !inIt->second.empty()) {
-      FloatWrittenBlockEntry[&block] = inIt->second;
+    if (inIt != inStates.end() && inIt->second.any()) {
+      RegisterRangeSet &entrySet = ExplicitWrittenBlockEntry[&block];
+      for (unsigned index : inIt->second.set_bits()) {
+        entrySet.insert(ranges[index]);
+      }
     }
   }
 }
@@ -970,6 +1310,7 @@ bool FunctionBuilder::transferRangeBlockUntil(llvm::BasicBlock &block,
     }
     if (position == nullptr) {
       resetFloatWrittenBlock(block);
+      resetExplicitWrittenBlock(block);
     }
     auto it = position == nullptr ? block.begin()
                                   : std::next(position->getIterator());
@@ -2085,6 +2426,19 @@ void FunctionBuilder::emitLocalCallEvidence(llvm::CallBase &call) {
           node->setMetadata("notdec.register.float_write",
                             llvm::MDNode::get(call.getContext(), {}));
         }
+        if (LocalBoundary &&
+            SignatureState.DeferCallsiteEvidenceInference) {
+          if (isExplicitWrittenRange(*block, range)) {
+            node->setMetadata("notdec.register.explicit_copy",
+                              llvm::MDNode::get(call.getContext(), {}));
+          }
+          auto consumedIt = ConsumedBeforeCall.find(&call);
+          if (consumedIt != ConsumedBeforeCall.end() &&
+              consumedIt->second.count(range.Global) != 0) {
+            node->setMetadata("notdec.register.consumed_local",
+                              llvm::MDNode::get(call.getContext(), {}));
+          }
+        }
       }
     }
   }
@@ -2317,8 +2671,13 @@ void FunctionBuilder::handleLocalCallBoundary(llvm::CallBase &call) {
           writeSegment(call, range,
                        llvm::ConstantInt::get(rangeType(range), 0));
           fb_detail::eraseBlockRange(LocalCallChains, {block, range});
-          if (LocalBoundary) {
+          if (LocalBoundary && HasAnyFloatWrite) {
             fb_detail::eraseBlockRange(FloatWrittenRanges, {block, range});
+          }
+          if (LocalBoundary &&
+              SignatureState.DeferCallsiteEvidenceInference &&
+              HasAnyExplicitWrite) {
+            fb_detail::eraseBlockRange(ExplicitWrittenRanges, {block, range});
           }
         }
         continue;
@@ -2328,8 +2687,13 @@ void FunctionBuilder::handleLocalCallBoundary(llvm::CallBase &call) {
           // callee 从不写这些位：调用后值就是调用前的值，不生成节点。
           continue;
         }
-        if (LocalBoundary) {
+        if (LocalBoundary && HasAnyFloatWrite) {
           fb_detail::eraseBlockRange(FloatWrittenRanges, {block, range});
+        }
+        if (LocalBoundary &&
+            SignatureState.DeferCallsiteEvidenceInference &&
+            HasAnyExplicitWrite) {
+          fb_detail::eraseBlockRange(ExplicitWrittenRanges, {block, range});
         }
         // 只记录边界链；真正的 call_out 在有人读这个 range（或出口锚点）时
         // 才物化（见 materializeLocalCallChain）。

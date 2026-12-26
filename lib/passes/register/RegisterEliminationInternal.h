@@ -1471,6 +1471,17 @@ private:
   // 把常量（例如 i64 0）泄漏到别的函数。
   BlockRangeSetMap FloatWrittenBlockEntry;
   BlockRangeSetMap FloatWrittenRanges;
+  bool HasAnyFloatWrite = false;
+  // 局部 SSA：每条 planned range 当前定义是否来自显式 store/partial_write
+  // （用于在 V7 延后证据推断时给 call_in 保留 ExplicitCopy 事实）。
+  BlockRangeSetMap ExplicitWrittenBlockEntry;
+  BlockRangeSetMap ExplicitWrittenRanges;
+  bool HasAnyExplicitWrite = false;
+  // 局部 SSA 预扫描：调用点同一基本块内、在未遇到对 @G 的 store 前先读到
+  // 被搬到其它内存位置的 load @G，该寄存器实参在旧证据分类里属于
+  // ConsumedLocal；按 (call, @G) 记录供 call_in 携带 metadata。
+  std::map<const llvm::CallBase *, std::set<llvm::GlobalVariable *>>
+      ConsumedBeforeCall;
   llvm::DenseMap<BlockRangeKey, RangeLossCause, BlockRangeKeyDenseMapInfo>
       RangeLossCauses;
   llvm::DenseMap<llvm::BasicBlock *, llvm::Instruction *> CurrentDefPosition;
@@ -1844,6 +1855,15 @@ private:
                                uint32_t width, bool isFloatWrite);
   bool isFloatWrittenRange(llvm::BasicBlock &block,
                            const RegisterRangeKey &range) const;
+  void computeExplicitWrittenBlockEntries();
+  void resetExplicitWrittenBlock(llvm::BasicBlock &block);
+  void updateExplicitWrittenRange(llvm::Instruction &writeInst,
+                                  llvm::GlobalVariable *global,
+                                  uint64_t offset, uint32_t width,
+                                  bool isExplicitWrite);
+  bool isExplicitWrittenRange(llvm::BasicBlock &block,
+                              const RegisterRangeKey &range) const;
+  void preScanConsumedBeforeCall();
 
   void markBlockRangeUnknown(llvm::BasicBlock &block,
                              const RegisterRangeKey &range,

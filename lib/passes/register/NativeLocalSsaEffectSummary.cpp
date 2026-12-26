@@ -1170,6 +1170,35 @@ struct ForwardState {
             continue;
           }
         }
+        if (auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(user)) {
+          bool pureBitExtractionOrReassembly = false;
+          switch (binary->getOpcode()) {
+          case llvm::Instruction::LShr:
+          case llvm::Instruction::Shl: {
+            auto *shift =
+                llvm::dyn_cast<llvm::ConstantInt>(binary->getOperand(1));
+            pureBitExtractionOrReassembly =
+                shift != nullptr && binary->getOperand(0) == current &&
+                shift->getValue().urem(8) == 0;
+            break;
+          }
+          case llvm::Instruction::And:
+            pureBitExtractionOrReassembly =
+                llvm::isa<llvm::ConstantInt>(binary->getOperand(0)) ||
+                llvm::isa<llvm::ConstantInt>(binary->getOperand(1));
+            break;
+          case llvm::Instruction::Or:
+            pureBitExtractionOrReassembly = true;
+            break;
+          default:
+            break;
+          }
+          if (pureBitExtractionOrReassembly) {
+            worklist.push_back(binary);
+            continue;
+          }
+          return false;
+        }
         if (auto *store = llvm::dyn_cast<llvm::StoreInst>(user)) {
           if (store->getPointerOperand() == current) {
             return false;

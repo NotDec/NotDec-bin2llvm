@@ -2,6 +2,34 @@
 
 namespace notdec::bin2llvm {
 
+namespace {
+
+// Mirrors Analyzer::loadValueIsMovedAway: the loaded value flows through
+// optional casts into a store (spill / argument home), so it is not waiting in
+// the register for the call.
+bool registerLoadValueIsMovedAway(const llvm::LoadInst &load) {
+  llvm::SmallVector<const llvm::Value *, 8> worklist{&load};
+  llvm::SmallPtrSet<const llvm::Value *, 8> seen;
+  unsigned budget = 16;
+  while (!worklist.empty() && budget-- != 0) {
+    const llvm::Value *value = worklist.pop_back_val();
+    if (!seen.insert(value).second) {
+      continue;
+    }
+    for (const llvm::User *user : value->users()) {
+      if (llvm::isa<llvm::StoreInst>(user)) {
+        return true;
+      }
+      if (auto *cast = llvm::dyn_cast<llvm::CastInst>(user)) {
+        worklist.push_back(cast);
+      }
+    }
+  }
+  return false;
+}
+
+} // namespace
+
 FunctionBuilder::FunctionBuilder( llvm::Function &function, const std::map<llvm::GlobalVariable *, RegisterUnit> &units, const std::map<llvm::Function *, FunctionSummaryFacts> &summaryFacts, const AbiFacts &abiFacts, const NativeRegisterEliminationOptions &options, NativeRegisterEliminationFunctionSummary &summary, SignatureRewriteState &signatureState, bool localBoundary) : Function(function), Units(units), SummaryFacts(summaryFacts), Abi(abiFacts), Options(options), Summary(summary), SignatureState(signatureState), LocalBoundary(localBoundary) {
   unsigned rank = 0;
   for (llvm::BasicBlock &block : Function) {
@@ -25,6 +53,8 @@ void FunctionBuilder::run() {
       collectAccesses();
       planRegisterRanges();
       computeFloatWrittenBlockEntries();
+      computeExplicitWrittenBlockEntries();
+      preScanConsumedBeforeCall();
       rewritePartialReads();
       foldDuplicatePartialReadXors();
       rewriteLoads();
@@ -85,6 +115,69 @@ void FunctionBuilder::run() {
       attachMetadata();
     }
   }
+
+void FunctionBuilder::preScanConsumedBeforeCall() {
+  ConsumedBeforeCall.clear();
+  if (!LocalBoundary || !SignatureState.DeferCallsiteEvidenceInference) {
+    return;
+  }
+  // 0 = no decisive event in the current call window, 1 = written (store /
+  // partial_write), 2 = loaded and moved away.
+  for (llvm::BasicBlock &block : Function) {
+    llvm::DenseMap<llvm::GlobalVariable *, unsigned> state;
+    for (llvm::Instruction &inst : block) {
+      if (auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+        RegisterAccess access = registerStore(*store, Units);
+        if (access.Unit != nullptr && access.Unit->Global != nullptr) {
+          state[access.Unit->Global] = 1;
+        }
+        continue;
+      }
+      if (auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst)) {
+        llvm::GlobalVariable *global = llvm::dyn_cast<llvm::GlobalVariable>(
+            load->getPointerOperand()->stripPointerCasts());
+        if (global == nullptr || Units.count(global) == 0) {
+          continue;
+        }
+        if (registerLoadValueIsMovedAway(*load)) {
+          state[global] = 2;
+        }
+        continue;
+      }
+      auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+      if (call == nullptr) {
+        continue;
+      }
+      if (std::optional<NativeRegisterPartialWriteInfo> partial =
+              parseNativeRegisterPartialWrite(*call)) {
+        if (partial->Global != nullptr) {
+          state[partial->Global] = 1;
+        }
+        continue;
+      }
+      if (!isAnalyzableCall(*call)) {
+        continue;
+      }
+      llvm::Function *callee = call->getCalledFunction();
+      const bool isCandidate =
+          callee == nullptr || callee->isDeclaration() ||
+          isNativeVarArgFunction(*callee);
+      if (isCandidate) {
+        std::set<llvm::GlobalVariable *> consumed;
+        for (const auto &[global, event] : state) {
+          if (event == 2) {
+            consumed.insert(global);
+          }
+        }
+        if (!consumed.empty()) {
+          ConsumedBeforeCall.emplace(call, std::move(consumed));
+        }
+      }
+      // A new call starts a fresh same-block window.
+      state.clear();
+    }
+  }
+}
 
 void FunctionBuilder::removeDeadStoresAfterSignatureRewrite(bool collectReturns ) {
     Summary.FunctionName = Function.getName().str();

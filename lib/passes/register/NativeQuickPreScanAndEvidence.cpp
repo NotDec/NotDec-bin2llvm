@@ -1539,10 +1539,18 @@ collectLocalSsaExternalCallsiteEvidence(
 
         ValueSourceFlags flags;
         bool topLevelOtherEntry = false;
+        bool allExplicitCopy = true;
+        bool anyConsumedLocal = false;
         llvm::SmallPtrSet<const llvm::Value *, 32> visited;
         for (const auto &entry : overlaps) {
           llvm::CallBase *node = entry.first;
           const NativeRegisterBoundaryInfo &nodeInfo = entry.second;
+          if (node->getMetadata("notdec.register.explicit_copy") == nullptr) {
+            allExplicitCopy = false;
+          }
+          if (node->getMetadata("notdec.register.consumed_local") != nullptr) {
+            anyConsumedLocal = true;
+          }
           classifier.markFloatMetadata(node, flags);
           if (nodeInfo.Value != nullptr) {
             classifier.visit(nodeInfo.Value, global, flags, visited,
@@ -1560,10 +1568,21 @@ collectLocalSsaExternalCallsiteEvidence(
         slotEvidence.Origin =
             projectOrigin(flags, slot.Float, topLevelOtherEntry,
                           forwardedEntryLike, explicitCopy);
+        if (slotEvidence.Origin ==
+                NativeRegisterCallsiteValueOrigin::ForwardedEntry &&
+            allExplicitCopy) {
+          slotEvidence.Origin =
+              NativeRegisterCallsiteValueOrigin::LocalDefinition;
+          explicitCopy = true;
+          forwardedEntryLike = true;
+        }
         slotEvidence.ForwardedEntryLike = forwardedEntryLike;
         slotEvidence.ExplicitCopy = explicitCopy;
         slotEvidence.CallerInput =
             classifier.hasCallerEntryUse(index, global, &call);
+        if (anyConsumedLocal) {
+          slotEvidence.ConsumedLocal = true;
+        }
         if (slotEvidence.Origin ==
                 NativeRegisterCallsiteValueOrigin::LocalDefinition &&
             !slotEvidence.ExplicitCopy) {

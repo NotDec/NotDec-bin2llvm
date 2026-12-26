@@ -7685,6 +7685,210 @@ bool testLocalSsaStackArgMetadataRecoveryAndCrossBlock() {
          verifyOk(module, "module failed verifier after stack metadata test");
 }
 
+void attachTestAbiWithR12CalleeSaved(llvm::Module &module) {
+  notdec::bin2llvm::NativeAbiSpec abi;
+  abi.PrototypeName = "__summary_ssa_r12_test";
+  abi.StackPointerRegister = "RSP";
+  abi.StackPointerSpace = "register";
+  notdec::bin2llvm::NativeAbiParamEntry input;
+  input.MinSize = 1;
+  input.MaxSize = 8;
+  input.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+  input.Storage.Name = "RDI";
+  abi.Inputs.push_back(input);
+  notdec::bin2llvm::NativeAbiParamEntry output;
+  output.MinSize = 1;
+  output.MaxSize = 8;
+  output.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+  output.Storage.Name = "RAX";
+  abi.Outputs.push_back(output);
+  notdec::bin2llvm::NativeAbiEffect killed;
+  killed.Kind = notdec::bin2llvm::NativeAbiEffectKind::KilledByCall;
+  killed.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+  killed.Storage.Name = "RAX";
+  abi.Effects.push_back(killed);
+  for (llvm::StringRef name : {"RBX", "RBP", "R12"}) {
+    notdec::bin2llvm::NativeAbiEffect unaffected;
+    unaffected.Kind = notdec::bin2llvm::NativeAbiEffectKind::Unaffected;
+    unaffected.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+    unaffected.Storage.Name = name.str();
+    abi.Effects.push_back(unaffected);
+  }
+  notdec::bin2llvm::attachNativeAbiMetadata(module, abi);
+}
+
+// 32-bit 子段拆分的 callee-saved 恢复（load i64 + trunc/lshr 32 + 两条
+// exit.i32）只把入口值写回 @R12，不应记成 MayUseEntry。
+bool testLocalSsaEffectSummarySplit32RestoreNotEntryUse() {
+  llvm::LLVMContext context;
+  llvm::Module module("ssa-effect-split32-restore", context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAbiWithR12CalleeSaved(module);
+  llvm::Type *i32Type = llvm::Type::getInt32Ty(context);
+  llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::Type *i8Type = llvm::Type::getInt8Ty(context);
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  auto *frameType = llvm::ArrayType::get(i8Type, 128);
+  llvm::GlobalVariable *r12 = createRegisterGlobal(module, "R12");
+  llvm::Function *function = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "split32_callee_saved_restore", module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", function));
+    llvm::Value *entryR12 = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, r12,
+        i64Type, 64, 0, nullptr, "R12.entry");
+    llvm::AllocaInst *frame =
+        builder.CreateAlloca(frameType, nullptr, "notdec_stack.native");
+    llvm::Value *slot = builder.CreateInBoundsGEP(
+        frameType, frame, {builder.getInt64(0), builder.getInt64(16)},
+        "frame.save16");
+    builder.CreateStore(entryR12, slot);
+    llvm::Value *loaded =
+        builder.CreateLoad(i64Type, slot, "r12.reload");
+    llvm::Value *lo = builder.CreateTrunc(loaded, i32Type, "r12.lo");
+    llvm::Value *shifted = builder.CreateLShr(
+        loaded, llvm::ConstantInt::get(i64Type, 32), "r12.hi.shift");
+    llvm::Value *hi = builder.CreateTrunc(shifted, i32Type, "r12.hi");
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, r12,
+        i32Type, 32, 0, lo, "R12.lo.exit");
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, r12,
+        i32Type, 32, 32, hi, "R12.hi.exit");
+    builder.CreateRetVoid();
+  }
+
+  notdec::bin2llvm::RegisterUnitMap units =
+      notdec::bin2llvm::collectRegisterUnits(module);
+  notdec::bin2llvm::AbiFacts abi =
+      notdec::bin2llvm::collectAbiFacts(module, units);
+  notdec::bin2llvm::LocalSsaEffectSummaryOptions options;
+  std::map<llvm::Function *, notdec::bin2llvm::FunctionSummaryFacts> facts =
+      notdec::bin2llvm::computeLocalSsaEffectSummary(module, units, abi,
+                                                     options);
+  bool ok = true;
+  const notdec::bin2llvm::FunctionSummaryFacts *functionFacts =
+      localSsaFunctionFacts(facts, "split32_callee_saved_restore");
+  ok &= expect(functionFacts != nullptr, "split32 restore facts missing");
+  if (functionFacts != nullptr) {
+    auto regIt = functionFacts->Registers.find("R12");
+    ok &= expect(regIt != functionFacts->Registers.end(),
+                 "split32 restore R12 facts missing");
+    if (regIt != functionFacts->Registers.end()) {
+      ok &= expect(regIt->second.MayUseEntryMask.isZero() &&
+                       !regIt->second.MayUseEntry,
+                   "split32 restore marked R12 entry bits as MayUseEntry");
+    }
+  }
+  return ok &&
+         verifyOk(module, "module failed verifier after split32 restore test");
+}
+
+// mov rbx,rdi; call other_ext; mov rdi,rbx; call target_unknown_ext：
+// 第二次调用前 @RDI 是显式拷贝写（值仍是 RDI.entry），必须保留为
+// LocalDefinition(ExplicitCopy=true)，不能因 copy-prop 被误判成
+// ForwardedEntry 而丢掉实参。
+bool testV7SingleEngineExplicitCopyPreservesArgument() {
+  ScopedV7SingleEngineEnv env;
+  llvm::LLVMContext context;
+  llvm::Module module("v7-explicit-copy-arg", context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAbiWithInputs(module, {"RDI"});
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rbx = createRegisterGlobal(module, "RBX");
+  llvm::Function *otherExt = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "v7_copy_other_ext",
+      module);
+  llvm::Function *targetExt = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage,
+      "v7_copy_target_unknown_ext", module);
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "v7_explicit_copy_caller",
+      module);
+  llvm::CallInst *firstCall = nullptr;
+  llvm::CallInst *secondCall = nullptr;
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", caller));
+    llvm::Value *rdiValue = loadRegister(builder, rdi, "RDI", "rdi.entry");
+    storeRegister(builder, rbx, rdiValue, "RBX");
+    firstCall = builder.CreateCall(voidType, otherExt);
+    llvm::Value *rbxValue = loadRegister(builder, rbx, "RBX", "rbx.copy");
+    storeRegister(builder, rdi, rbxValue, "RDI");
+    secondCall = builder.CreateCall(voidType, targetExt);
+    builder.CreateRetVoid();
+  }
+  (void)firstCall;
+
+  (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  bool ok = true;
+  {
+    llvm::Function *rewrittenCaller =
+        module.getFunction("v7_explicit_copy_caller");
+    ok &= expect(rewrittenCaller != nullptr,
+                 "V7 explicit copy caller missing");
+    if (rewrittenCaller != nullptr) {
+      const uint64_t targetId =
+          notdec::bin2llvm::getNativeRegisterCallsiteId(*secondCall);
+      const uint64_t otherId =
+          notdec::bin2llvm::getNativeRegisterCallsiteId(*firstCall);
+      bool targetCallInHasExplicitCopy = false;
+      bool otherCallInHasExplicitCopy = false;
+      for (llvm::Instruction &inst : llvm::instructions(*rewrittenCaller)) {
+        auto *node = llvm::dyn_cast<llvm::CallInst>(&inst);
+        if (node == nullptr) {
+          continue;
+        }
+        std::optional<notdec::bin2llvm::NativeRegisterBoundaryInfo> info =
+            notdec::bin2llvm::parseNativeRegisterBoundary(*node);
+        if (!info ||
+            info->Kind !=
+                notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn ||
+            info->Global != rdi) {
+          continue;
+        }
+        if (info->CallsiteId == targetId &&
+            node->getMetadata("notdec.register.explicit_copy") != nullptr) {
+          targetCallInHasExplicitCopy = true;
+        }
+        if (info->CallsiteId == otherId &&
+            node->getMetadata("notdec.register.explicit_copy") != nullptr) {
+          otherCallInHasExplicitCopy = true;
+        }
+      }
+      ok &= expect(targetCallInHasExplicitCopy,
+                   "explicit copy RDI call_in lost explicit_copy metadata");
+      ok &= expect(!otherCallInHasExplicitCopy,
+                   "untouched RDI call_in was wrongly marked explicit_copy");
+    }
+  }
+
+  (void)notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  llvm::Function *rewrittenTarget =
+      module.getFunction("v7_copy_target_unknown_ext");
+  llvm::Function *rewrittenOther =
+      module.getFunction("v7_copy_other_ext");
+  ok &= expect(rewrittenTarget != nullptr && rewrittenOther != nullptr,
+               "V7 explicit copy rewritten externals missing");
+  if (rewrittenTarget != nullptr) {
+    ok &= expect(rewrittenTarget->getFunctionType()->getNumParams() == 1 &&
+                     rewrittenTarget->getFunctionType()->getParamType(0)
+                         ->isIntegerTy(64),
+                 "explicit-copy target_unknown_ext did not keep 1 i64 arg");
+  }
+  if (rewrittenOther != nullptr) {
+    ok &= expect(rewrittenOther->getFunctionType()->getNumParams() == 0,
+                 "untouched RDI call unexpectedly grew a parameter");
+  }
+  return ok &&
+         verifyOk(module, "module failed verifier after explicit copy test");
+}
+
 } // namespace
 
 int main() {
@@ -7765,5 +7969,7 @@ int main() {
   ok &= testLocalSsaEffectSummaryNativeFrameKeepNotEscape();
   ok &= testV7SingleEngineFloatConstantWriteDoesNotLeakAcrossFunctions();
   ok &= testLocalSsaStackArgMetadataRecoveryAndCrossBlock();
+  ok &= testLocalSsaEffectSummarySplit32RestoreNotEntryUse();
+  ok &= testV7SingleEngineExplicitCopyPreservesArgument();
   return ok ? 0 : 1;
 }
