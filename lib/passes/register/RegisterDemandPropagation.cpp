@@ -38,6 +38,16 @@ bool decomposeBitAssemblyImpl(llvm::Value *v, unsigned baseOffset,
     if (auto *zext = llvm::dyn_cast<llvm::ZExtInst>(value)) {
       return rec(zext->getOperand(0), offset, depth + 1);
     }
+    if (auto *trunc = llvm::dyn_cast<llvm::TruncInst>(value)) {
+      llvm::Value *src = trunc->getOperand(0);
+      unsigned width = valueBitWidth(trunc);
+      if (src == nullptr || width == 0 || offset + width > totalWidth ||
+          llvm::isa<llvm::ConstantInt>(src)) {
+        return false;
+      }
+      pieces.push_back(Piece{src, offset, width});
+      return true;
+    }
     if (auto *inst = llvm::dyn_cast<llvm::Instruction>(value)) {
       if (inst->getOpcode() == llvm::Instruction::Shl) {
         auto *shiftConst =

@@ -9198,6 +9198,112 @@ bool testLongPhiRingConvergesToEntryDemand() {
                         "module failed verifier after long phi ring test");
 }
 
+// Trunc 低位切片 PHI 守卫公共构造：header 块内 %guard 与 %r9 为配对 PHI，
+// false 边 store %r9；分支条件为 icmp eq (add (trunc i64 %guard to i32), 1), 0，
+// 复现 087ce18 后 php-ffi FUN_1c570 处标量整宽 PHI 形态。
+// 正例 guardBadValue=0xffffffff（低 32 位 +1 归零，与 false 边矛盾），
+// 负例 guardBadValue=0x100000001（低 32 位为 1，不矛盾）。
+bool runPhiGuardTruncCase(const char *moduleName, const char *functionName,
+                          uint64_t guardBadValue, uint64_t expectedMask,
+                          const char *failureLabel) {
+  llvm::LLVMContext context;
+  llvm::Module module(moduleName, context);
+  attachTestAbi(module);
+  llvm::Type *i1 = llvm::Type::getInt1Ty(context);
+  llvm::Type *i32 = llvm::Type::getInt32Ty(context);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::GlobalVariable *r9 = createRegisterGlobal(module, "R9");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64, false, llvm::GlobalValue::ExternalLinkage, nullptr, "sink");
+  auto *functionType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {i1}, false);
+  llvm::Function *function = llvm::Function::Create(
+      functionType, llvm::GlobalValue::ExternalLinkage, functionName, module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::BasicBlock *bbBad =
+      llvm::BasicBlock::Create(context, "bb_bad", function);
+  llvm::BasicBlock *bbOk =
+      llvm::BasicBlock::Create(context, "bb_ok", function);
+  llvm::BasicBlock *header =
+      llvm::BasicBlock::Create(context, "header", function);
+  llvm::BasicBlock *storeBlock =
+      llvm::BasicBlock::Create(context, "store_bb", function);
+  llvm::BasicBlock *skipBlock =
+      llvm::BasicBlock::Create(context, "skip_bb", function);
+
+  llvm::IRBuilder<> entryBuilder(entry);
+  llvm::Value *entryR9 = notdec::bin2llvm::createNativeRegisterBoundary(
+      entryBuilder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, r9,
+      i64, 64, 0, nullptr, "R9.entry");
+  entryBuilder.CreateCondBr(function->getArg(0), bbBad, bbOk);
+
+  llvm::IRBuilder<> badBuilder(bbBad);
+  badBuilder.CreateBr(header);
+  llvm::IRBuilder<> okBuilder(bbOk);
+  okBuilder.CreateBr(header);
+
+  llvm::IRBuilder<> headerBuilder(header);
+  llvm::PHINode *guardPhi = headerBuilder.CreatePHI(i64, 2, "guard");
+  llvm::PHINode *r9Phi = headerBuilder.CreatePHI(i64, 2, "r9");
+  guardPhi->addIncoming(llvm::ConstantInt::get(i64, guardBadValue), bbBad);
+  guardPhi->addIncoming(llvm::ConstantInt::get(i64, 77), bbOk);
+  r9Phi->addIncoming(entryR9, bbBad);
+  r9Phi->addIncoming(llvm::ConstantInt::get(i64, 12), bbOk);
+  llvm::Value *low = headerBuilder.CreateTrunc(guardPhi, i32, "guard_low");
+  llvm::Value *plusOne = headerBuilder.CreateAdd(
+      low, llvm::ConstantInt::get(i32, 1), "guard_plus_one");
+  llvm::Value *guard = headerBuilder.CreateICmpEQ(
+      plusOne, llvm::ConstantInt::get(i32, 0), "guard_is_zero");
+  headerBuilder.CreateCondBr(guard, skipBlock, storeBlock);
+
+  llvm::IRBuilder<> storeBuilder(storeBlock);
+  storeBuilder.CreateStore(r9Phi, sink);
+  storeBuilder.CreateRetVoid();
+
+  llvm::IRBuilder<> skipBuilder(skipBlock);
+  skipBuilder.CreateRetVoid();
+
+  overrideRegisterSummaryMasks(*function, "R9",
+                               llvm::APInt::getAllOnes(64),
+                               llvm::APInt::getAllOnes(64),
+                               llvm::APInt(64, 0));
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+  const auto *facts = functionFacts(summary, functionName);
+  bool ok = expect(facts != nullptr, "trunc phi-guard facts missing");
+  const notdec::bin2llvm::NativeRegisterDemandRegisterFacts *r9Facts =
+      facts != nullptr ? registerFacts(*facts, "R9") : nullptr;
+  ok &= expect(r9Facts != nullptr, "trunc phi-guard R9 facts missing");
+  ok &= expect(r9Facts != nullptr &&
+                   maskEquals(r9Facts->EntryDemanded, 64, expectedMask),
+               failureLabel);
+  ok &= expect(r9Facts != nullptr &&
+                   maskEquals(r9Facts->EntryObserved, 64, expectedMask),
+               failureLabel);
+  return ok && verifyOk(module,
+                        "module failed verifier after trunc phi-guard test");
+}
+
+// 正例：trunc i64 %guard to i32 低 32 位 +1 归零，与 false 边矛盾，剪掉
+// bb_bad 入边（携带 R9.entry），R9 入口不被需求。
+bool testPhiGuardTruncLowSlicePrunesEntryR9() {
+  return runPhiGuardTruncCase(
+      "demand-phi-guard-trunc-pos", "phi_guard_trunc_pos", 0xffffffffULL, 0,
+      "trunc low-slice phi guard did not prune R9.entry");
+}
+
+// 负例：bb_bad 入边 0x100000001 低 32 位为 1，+1 后为 2 != 0，与 false 边
+// 不矛盾，保守保留 R9.entry 全宽需求。
+bool testPhiGuardTruncLowSliceNonContradictionKeepsEntryR9() {
+  return runPhiGuardTruncCase(
+      "demand-phi-guard-trunc-neg", "phi_guard_trunc_neg", 0x100000001ULL,
+      ~0ULL, "trunc low-slice non-contradicting guard pruned R9.entry");
+}
+
 } // namespace
 
 int main() {
@@ -9276,6 +9382,8 @@ int main() {
   ok &= testPhiGuardAddOffsetIcmpPrunesEntryR9();
   ok &= testPhiGuardAllPredsPrunesEntryR9();
   ok &= testPhiGuardPartialPredsKeepsEntryR9();
+  ok &= testPhiGuardTruncLowSlicePrunesEntryR9();
+  ok &= testPhiGuardTruncLowSliceNonContradictionKeepsEntryR9();
   ok &= testNonEscapingFrameLoadProjectsPartialDemandBits();
   ok &= testEscapedFrameSafeLowLocalSpillProjectsPartialDemandBits();
   ok &= testEscapedFrameAtOrAboveEscapeBoundKeepsFullDemand();
