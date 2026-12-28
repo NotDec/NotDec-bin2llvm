@@ -31,6 +31,9 @@ add_library(notdec-bin2llvm-core STATIC
   passes/register/NativeLocalSsaEffectSummary.cpp
   passes/register/NativeQuickPreScanAndEvidence.cpp
   passes/register/NativeRegisterDemandAnalysis.cpp
+  passes/register/RegisterDemandFrame.cpp
+  passes/register/RegisterDemandExitSources.cpp
+  passes/register/RegisterDemandPropagation.cpp
   passes/register/NativeRegisterBoundaryMaterialize.cpp
   passes/register/NativeRegisterInterfaceRewrite.cpp
   passes/register/NativeDeadInterfaceElimination.cpp
