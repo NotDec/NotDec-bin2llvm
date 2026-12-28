@@ -79,7 +79,7 @@ register signature rewrite。中文不使用被禁用的旧称，统一用上面
 - **接口值（interface value）**：由入口形参 / 返回槽 / 调用点实参承载的寄存器值。
   值的优先级：接口值 > 寄存器读 > `notdec.unknown`。
 
-### 第 7 代分层通道与接口裁剪（2026-12-26）
+### 分层通道与接口裁剪
 
 - **直通位（through bits）**：callee 未改写（`MayBeDefined = 0`）从而调用后直接沿用调用前值的寄存器位。直通位在调用者内部走本地值流，不进入 callee 的返回槽或形参签名。
 - **标准 ABI 通道 vs 非 ABI 扩展通道（Tier 1 vs Tier 2）**：
