@@ -323,33 +323,66 @@ InterfaceRewriter::callerFrameOffsetForStackSlot(llvm::CallBase &call,
   if (CallsiteSpByOwner.count(&call) != 0) {
     return std::nullopt;
   }
-  int64_t delta = static_cast<int64_t>(slot.StackOffset) -
-                  static_cast<int64_t>(Abi.StackShift);
+  // 尾调用（jmp）不压返回地址：callee 栈形参相对调用点 SP 的偏移是
+  // StackOffset 本身，而不是 StackOffset - ABI.StackShift。
+  const auto *callInst = llvm::dyn_cast<llvm::CallInst>(&call);
+  const bool isTailCall = callInst != nullptr && callInst->isTailCall();
+  std::optional<int64_t> delta =
+      stackOffsetToCallerDelta(slot.StackOffset, Abi.StackShift, isTailCall);
+  if (!delta) {
+    return std::nullopt;
+  }
   if (std::optional<int64_t> spOffset = callsiteStackPointerOffset(call)) {
-    return *spOffset + delta;
+    int64_t total = 0;
+    if (__builtin_add_overflow(*spOffset, *delta, &total)) {
+      return std::nullopt;
+    }
+    return total;
   }
   NativeStackAddressAnalysis *analysis = stackAnalysis(*function);
   if (analysis == nullptr) {
-    return delta;
+    return *delta;
   }
   std::optional<NativeStackAddress> stack = analysis->stackPointerBefore(call);
   if (stack && stack->Kind == NativeStackAddressKind::NativeFrame) {
-    return stack->Offset + delta;
+    int64_t total = 0;
+    if (__builtin_add_overflow(stack->Offset, *delta, &total)) {
+      return std::nullopt;
+    }
+    return total;
   }
-  return delta;
+  return *delta;
 }
 
-llvm::Value *InterfaceRewriter::buildStackArgForSlot(llvm::IRBuilder<> &builder,
-                                  const NativeSignatureSlot &slot,
-                                  llvm::CallBase &call) {
+llvm::Value *InterfaceRewriter::buildStackArgForSlot(
+    llvm::IRBuilder<> &builder, const NativeSignatureSlot &slot,
+    llvm::CallBase &call,
+    llvm::SmallVectorImpl<ConsumedTailStackStore> *consumedStores) {
   llvm::Value *spValue = nullptr;
   int64_t delta = 0;
   uint64_t dynamicSize = 0;
   if (dynamicSpForSlot(call, slot, spValue, delta, dynamicSize)) {
     if (llvm::StoreInst *store = findDynamicStackStoreBefore(
             call, spValue, delta, dynamicSize)) {
-      return coerceStackValue(builder, store->getValueOperand(),
-                              slotType(slot), "stack.arg.cast");
+      llvm::Value *coerced = coerceStackValue(builder, store->getValueOperand(),
+                                              slotType(slot),
+                                              "stack.arg.cast");
+      // 只在 coercion 成功时记录候选清理；失败时调用方不会用这个 store 的
+      // 值，绝不能借清理删掉它。记录 [delta, delta + dynamicSize) 字节区间，
+      // 供清理阶段验证完整覆盖整条 store。
+      if (coerced != nullptr && consumedStores != nullptr) {
+        int64_t consumedEnd = 0;
+        if (dynamicSize <=
+                static_cast<uint64_t>(
+                    std::numeric_limits<int64_t>::max()) &&
+            !__builtin_add_overflow(delta,
+                                    static_cast<int64_t>(dynamicSize),
+                                    &consumedEnd)) {
+          consumedStores->push_back(
+              ConsumedTailStackStore{store, delta, consumedEnd});
+        }
+      }
+      return coerced;
     }
     if (!canLoadDynamicStackSlotBefore(call, spValue, delta,
                                        dynamicSize)) {
@@ -410,15 +443,15 @@ llvm::Value *InterfaceRewriter::buildStackArgForSlot(llvm::IRBuilder<> &builder,
                                    "stack.arg.frame");
 }
 
-llvm::Value *InterfaceRewriter::buildArgForSlot(llvm::IRBuilder<> &builder,
-                             llvm::ArrayRef<llvm::CallInst *> callIns,
-                             const NativeSignatureSlot &slot,
-                             llvm::CallBase *targetCall) {
+llvm::Value *InterfaceRewriter::buildArgForSlot(
+    llvm::IRBuilder<> &builder, llvm::ArrayRef<llvm::CallInst *> callIns,
+    const NativeSignatureSlot &slot, llvm::CallBase *targetCall,
+    llvm::SmallVectorImpl<ConsumedTailStackStore> *consumedStores) {
   if (slot.Unit == nullptr) {
     if (targetCall == nullptr) {
       return nullptr;
     }
-    return buildStackArgForSlot(builder, slot, *targetCall);
+    return buildStackArgForSlot(builder, slot, *targetCall, consumedStores);
   }
   std::vector<BitSource> sources;
   for (llvm::CallInst *node : callIns) {
@@ -440,6 +473,413 @@ llvm::Value *InterfaceRewriter::buildArgForSlot(llvm::IRBuilder<> &builder,
                     slot.SizeBits, sources, /*readGaps=*/true,
                     slot.Unit->Name + ".arg");
   return bitsToSlot(builder, assembled, slot);
+}
+
+// 100% sound 护栏：判断被尾调用栈实参消费的入口栈槽 store 是否可删除。
+// 仅当 store 与尾调用同块、非 volatile/atomic、块终结于 ReturnInst、地址
+// 解析为 EntryStackPointer 且 Offset >= ABI.StackShift，并且 store 之后到
+// ret 之间没有任何可能读取该内存的 load、重叠写、其他可分析调用或地址
+// 逃逸时，才允许删除。任何不确定情况都保守保留 store。
+bool InterfaceRewriter::canEraseTailOutgoingStackStore(
+    llvm::StoreInst &store, llvm::Instruction *rewrittenCall,
+    llvm::Function &function,
+    llvm::ArrayRef<std::pair<int64_t, int64_t>> consumedRanges) {
+  llvm::BasicBlock *block = store.getParent();
+  if (block == nullptr || rewrittenCall == nullptr ||
+      rewrittenCall->getParent() != block || store.isVolatile() ||
+      store.isAtomic()) {
+    return false;
+  }
+  llvm::Instruction *terminator = block->getTerminator();
+  if (llvm::isa_and_nonnull<llvm::ReturnInst>(terminator) == false) {
+    return false;
+  }
+  if (Abi.StackShift >
+      static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+    return false;
+  }
+  NativeStackAddressAnalysis *analysis = stackAnalysis(function);
+  if (analysis == nullptr) {
+    return false;
+  }
+  std::optional<NativeStackAddress> address =
+      analysis->addressForPointer(store.getPointerOperand());
+  if (!address ||
+      address->Kind != NativeStackAddressKind::EntryStackPointer ||
+      address->Offset < static_cast<int64_t>(Abi.StackShift)) {
+    return false;
+  }
+  const llvm::DataLayout &layout = Module.getDataLayout();
+  uint64_t storeSize =
+      layout.getTypeStoreSize(store.getValueOperand()->getType())
+          .getFixedValue();
+  if (storeSize == 0 ||
+      storeSize >
+          static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+    return false;
+  }
+  const int64_t storeBegin = address->Offset;
+  int64_t storeEnd = 0;
+  if (__builtin_add_overflow(storeBegin, static_cast<int64_t>(storeSize),
+                             &storeEnd)) {
+    return false;
+  }
+  // 仅当被消费区间的并集完整覆盖整条 store 时才允许删除：宽 store 被窄
+  // 栈形参只消费一部分时，剩余字节仍可能被后续使用，不能误删整条 store。
+  {
+    llvm::SmallVector<std::pair<int64_t, int64_t>, 4> intervals(
+        consumedRanges.begin(), consumedRanges.end());
+    std::sort(intervals.begin(), intervals.end());
+    int64_t coveredUntil = storeBegin;
+    for (const auto &interval : intervals) {
+      if (interval.second <= interval.first ||
+          interval.second <= coveredUntil) {
+        continue;
+      }
+      if (interval.first > coveredUntil) {
+        return false;
+      }
+      coveredUntil = interval.second;
+      if (coveredUntil >= storeEnd) {
+        break;
+      }
+    }
+    if (coveredUntil < storeEnd) {
+      return false;
+    }
+  }
+  auto isAllowedBoundaryHelper = [](const llvm::CallBase &call) {
+    return isNotDecRegisterHelperCall(call) ||
+           parseNativeRegisterPartialRead(call).has_value() ||
+           parseNativeRegisterPartialWrite(call).has_value();
+  };
+  llvm::GlobalVariable *stackPointerGlobal =
+      findNativeStackPointerGlobal(Module, Abi.StackPointer);
+  auto storeUpdatesStackPointer = [&](const llvm::StoreInst &candidate) {
+    const llvm::Value *pointer = candidate.getPointerOperand();
+    if (pointer == nullptr) {
+      return false;
+    }
+    pointer = pointer->stripPointerCasts();
+    if (auto *global = llvm::dyn_cast<llvm::GlobalVariable>(pointer)) {
+      if (stackPointerGlobal != nullptr) {
+        return global == stackPointerGlobal;
+      }
+      return global->getName() == Abi.StackPointer;
+    }
+    return false;
+  };
+  // store 之后到 ReturnInst 之间不得有非寄存器全局 load、重叠写或其他可
+  // 分析调用（notdec.reg.* / notdec.register.callsite_sp.* 等辅助锚点除外）。
+  for (llvm::Instruction *cursor = store.getNextNode(); cursor != nullptr;
+       cursor = cursor->getNextNode()) {
+    if (cursor == terminator) {
+      break;
+    }
+    if (llvm::isa<llvm::AtomicRMWInst>(cursor) ||
+        llvm::isa<llvm::AtomicCmpXchgInst>(cursor) ||
+        llvm::isa<llvm::FenceInst>(cursor)) {
+      return false;
+    }
+    if (auto *load = llvm::dyn_cast<llvm::LoadInst>(cursor)) {
+      if (registerGlobalReferencedBy(load->getPointerOperand()) == nullptr) {
+        return false;
+      }
+      continue;
+    }
+    if (auto *otherStore = llvm::dyn_cast<llvm::StoreInst>(cursor)) {
+      if (registerGlobalReferencedBy(otherStore->getPointerOperand()) !=
+          nullptr) {
+        continue;
+      }
+      std::optional<NativeStackAddress> otherAddress =
+          analysis->addressForPointer(otherStore->getPointerOperand());
+      if (!otherAddress ||
+          otherAddress->Kind != NativeStackAddressKind::EntryStackPointer) {
+        // 无法证明不重叠（动态/帧/未知地址写）——保守保留。
+        return false;
+      }
+      uint64_t otherSize =
+          layout.getTypeStoreSize(otherStore->getValueOperand()->getType())
+              .getFixedValue();
+      if (otherSize == 0 ||
+          otherSize >
+              static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+        return false;
+      }
+      int64_t otherBegin = otherAddress->Offset;
+      int64_t otherEnd = 0;
+      if (__builtin_add_overflow(otherBegin, static_cast<int64_t>(otherSize),
+                                 &otherEnd)) {
+        return false;
+      }
+      if (otherBegin < storeEnd && storeBegin < otherEnd) {
+        return false;
+      }
+      continue;
+    }
+    if (auto *call = llvm::dyn_cast<llvm::CallBase>(cursor)) {
+      if (call == rewrittenCall || isAllowedBoundaryHelper(*call)) {
+        continue;
+      }
+      // 纯只读调用（如尾声标志计算里的 llvm.ctpop）不读写内存，无法观察
+      // 被清理的栈槽，放行其副作用检查。
+      if (call->doesNotAccessMemory() && call->willReturn() &&
+          call->doesNotThrow()) {
+        continue;
+      }
+      return false;
+    }
+    // 任何其他可能读内存的指令（既非寄存器访问，也非 rewrittenCall 或
+    // 允许的边界辅助调用）都保守阻止删除。
+    if (cursor->mayReadFromMemory()) {
+      return false;
+    }
+  }
+  // 全函数范围的入口栈地址逃逸检查：任何解析为 EntryStackPointer 的值都
+  // 不得在 store 之前或之后逃逸（作为真实调用实参、写入普通内存、返回、
+  // 进入 PHI/Select 等）。允许 load/store 指针操作数（重叠由线性扫描
+  // 负责）、写 @RSP 的值、边界辅助调用与纯常量地址算术/转换。
+  auto entryStackPointerAddressOf =
+      [&](llvm::Value *value) -> std::optional<NativeStackAddress> {
+    if (value == nullptr) {
+      return std::nullopt;
+    }
+    if (std::optional<NativeStackAddress> address =
+            analysis->addressForIntegerValue(value);
+        address && address->Kind == NativeStackAddressKind::EntryStackPointer) {
+      return address;
+    }
+    if (std::optional<NativeStackAddress> address =
+            analysis->addressForPointer(value);
+        address && address->Kind == NativeStackAddressKind::EntryStackPointer) {
+      return address;
+    }
+    return std::nullopt;
+  };
+  auto isBareEntryStackPointer = [](const NativeStackAddress &address) {
+    return address.Kind == NativeStackAddressKind::EntryStackPointer &&
+           address.Base == nullptr && address.Offset == 0;
+  };
+  auto isNarrowInteger = [](const llvm::Value *value) {
+    return value != nullptr && value->getType()->isIntegerTy() &&
+           value->getType()->getIntegerBitWidth() <= 8;
+  };
+  auto isNarrowFlagGlobal = [](const llvm::GlobalVariable *global) {
+    if (global == nullptr) {
+      return false;
+    }
+    llvm::Type *valueType = global->getValueType();
+    return valueType != nullptr && valueType->isIntegerTy() &&
+           valueType->getIntegerBitWidth() <= 8;
+  };
+  auto isEpilogueFlagOpUser = [&](llvm::Instruction *user,
+                                  llvm::Use &use) -> bool {
+    if (user == nullptr) {
+      return false;
+    }
+    if (auto *icmp = llvm::dyn_cast<llvm::ICmpInst>(user)) {
+      return icmp->getType()->isIntegerTy(1);
+    }
+    if (auto *trunc = llvm::dyn_cast<llvm::TruncInst>(user)) {
+      return trunc->getType()->isIntegerTy() &&
+             trunc->getType()->getIntegerBitWidth() <= 8;
+    }
+    if (auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(user)) {
+      if (binary->getOpcode() != llvm::Instruction::LShr ||
+          use.getOperandNo() != 0 || binary->getOperand(0) != use.get()) {
+        return false;
+      }
+      auto *shift = llvm::dyn_cast<llvm::ConstantInt>(binary->getOperand(1));
+      if (shift == nullptr || !binary->getType()->isIntegerTy()) {
+        return false;
+      }
+      unsigned width = binary->getType()->getIntegerBitWidth();
+      return static_cast<int64_t>(shift->getZExtValue()) >=
+             static_cast<int64_t>(width) - 8;
+    }
+    return false;
+  };
+  // 追踪尾声标志位标量运算链（上限 32 节点）：只允许 <=8 位标量整型值在
+  // ZExt/Trunc/And/Or/Xor/ICmp/llvm.ctpop.* 之间传播；允许的叶落点仅限
+  // 死指令、写入 <=8 位标志寄存器全局的 StoreInst，或目标寄存器全局位宽
+  // <=8 的 CallOut/Exit 边界节点。严禁落入 64 位 GPR、call_in 或其它调用。
+  auto traceEpilogueFlagChain = [&](llvm::Instruction *start) -> bool {
+    llvm::SmallVector<llvm::Instruction *, 8> worklist{start};
+    llvm::SmallPtrSet<llvm::Instruction *, 16> visited;
+    unsigned budget = 32;
+    while (!worklist.empty()) {
+      llvm::Instruction *node = worklist.pop_back_val();
+      if (node == nullptr || !visited.insert(node).second) {
+        continue;
+      }
+      if (budget-- == 0) {
+        return false;
+      }
+      if (!node->getType()->isIntegerTy()) {
+        return false;
+      }
+      // 首运算 LShr 丢弃高位后可能仍是整型大类型，但其有效值只占低 <=8 位；
+      // 之后的传播节点必须严格是 <=8 位标量整型。
+      if (node != start && !isNarrowInteger(node)) {
+        return false;
+      }
+      if (node->use_empty()) {
+        continue;
+      }
+      for (llvm::Use &use : node->uses()) {
+        auto *user = llvm::dyn_cast<llvm::Instruction>(use.getUser());
+        if (user == nullptr) {
+          return false;
+        }
+        if (auto *call = llvm::dyn_cast<llvm::CallBase>(user)) {
+          if (std::optional<NativeRegisterBoundaryInfo> info =
+                  parseNativeRegisterBoundary(*call)) {
+            if ((info->Kind == NativeRegisterBoundaryKind::CallOut ||
+                 info->Kind == NativeRegisterBoundaryKind::Exit) &&
+                use.getOperandNo() == 2 && isNarrowInteger(node) &&
+                isNarrowFlagGlobal(info->Global)) {
+              continue;
+            }
+            return false;
+          }
+          llvm::Function *callee = call->getCalledFunction();
+          if (callee != nullptr &&
+              callee->getName().starts_with("llvm.ctpop.") &&
+              isNarrowInteger(user)) {
+            worklist.push_back(user);
+            continue;
+          }
+          return false;
+        }
+        if (llvm::isa<llvm::ReturnInst>(user) ||
+            llvm::isa<llvm::IntToPtrInst>(user)) {
+          return false;
+        }
+        if (auto *otherStore = llvm::dyn_cast<llvm::StoreInst>(user)) {
+          llvm::GlobalVariable *target =
+              registerGlobalReferencedBy(otherStore->getPointerOperand());
+          if (use.getOperandNo() == 0 && isNarrowInteger(node) &&
+              isNarrowInteger(otherStore->getValueOperand()) &&
+              isNarrowFlagGlobal(target)) {
+            continue;
+          }
+          return false;
+        }
+        bool isPassthrough = false;
+        if (isNarrowInteger(user)) {
+          if (llvm::isa<llvm::ZExtInst>(user) ||
+              llvm::isa<llvm::TruncInst>(user) ||
+              llvm::isa<llvm::ICmpInst>(user)) {
+            isPassthrough = true;
+          } else if (auto *binary =
+                         llvm::dyn_cast<llvm::BinaryOperator>(user)) {
+            llvm::Instruction::BinaryOps opcode = binary->getOpcode();
+            isPassthrough = opcode == llvm::Instruction::And ||
+                            opcode == llvm::Instruction::Or ||
+                            opcode == llvm::Instruction::Xor;
+          }
+        }
+        if (!isPassthrough) {
+          return false;
+        }
+        worklist.push_back(user);
+      }
+    }
+    return true;
+  };
+  auto isPureAddressUser = [](llvm::User *user, llvm::Use &use) -> bool {
+    if (llvm::isa<llvm::BitCastInst>(user) ||
+        llvm::isa<llvm::AddrSpaceCastInst>(user) ||
+        llvm::isa<llvm::IntToPtrInst>(user) ||
+        llvm::isa<llvm::PtrToIntInst>(user)) {
+      return use.getOperandNo() == 0;
+    }
+    if (auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(user)) {
+      return use.getOperandNo() == 0 && gep->getPointerOperand() == use.get();
+    }
+    if (auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(user)) {
+      return (binary->getOpcode() == llvm::Instruction::Add ||
+              binary->getOpcode() == llvm::Instruction::Sub) &&
+             (llvm::isa<llvm::ConstantInt>(binary->getOperand(0)) ||
+              llvm::isa<llvm::ConstantInt>(binary->getOperand(1)));
+    }
+    return false;
+  };
+  llvm::SmallVector<llvm::Instruction *, 32> entryStackPointerValues;
+  for (llvm::Instruction &instruction : llvm::instructions(function)) {
+    if (entryStackPointerAddressOf(&instruction)) {
+      entryStackPointerValues.push_back(&instruction);
+    }
+  }
+  for (llvm::Instruction *value : entryStackPointerValues) {
+    std::optional<NativeStackAddress> valueAddress =
+        entryStackPointerAddressOf(value);
+    if (!valueAddress) {
+      continue;
+    }
+    const bool bareEntry = isBareEntryStackPointer(*valueAddress);
+    for (llvm::Use &use : value->uses()) {
+      llvm::User *rawUser = use.getUser();
+      auto *user = llvm::dyn_cast<llvm::Instruction>(rawUser);
+      if (user == nullptr) {
+        return false;
+      }
+      if (auto *load = llvm::dyn_cast<llvm::LoadInst>(user)) {
+        if (use.getOperandNo() == 0 &&
+            use.get() == load->getPointerOperand()) {
+          continue;
+        }
+        return false;
+      }
+      if (auto *otherStore = llvm::dyn_cast<llvm::StoreInst>(user)) {
+        if (use.getOperandNo() == 1 &&
+            use.get() == otherStore->getPointerOperand()) {
+          continue;
+        }
+        if (storeUpdatesStackPointer(*otherStore)) {
+          continue;
+        }
+        return false;
+      }
+      if (auto *call = llvm::dyn_cast<llvm::CallBase>(user)) {
+        if (parseNativeCallsiteSp(*call).has_value()) {
+          continue;
+        }
+        if (parseNativeRegisterBoundary(*call).has_value()) {
+          // 仅允许寄存器全局地址指针操作数（op0）；作为 call_in / call_out /
+          // exit 的值操作数（op2）出现即构成入口栈地址逃逸。
+          if (use.getOperandNo() == 0) {
+            continue;
+          }
+          return false;
+        }
+        if (parseNativeRegisterPartialWrite(*call).has_value()) {
+          // partial_write 同样只允许全局地址指针操作数（op0）；值操作数
+          // 出现入口栈地址一律判定逃逸。
+          if (use.getOperandNo() == 0) {
+            continue;
+          }
+          return false;
+        }
+        return false;
+      }
+      if (isPureAddressUser(user, use)) {
+        // 结果仍是 EntryStackPointer 时会在同一全函数遍历中继续检查；
+        // 否则只有无使用者（死指令）才安全，其余保守拒绝。
+        if (entryStackPointerAddressOf(user) || user->use_empty()) {
+          continue;
+        }
+        return false;
+      }
+      if (bareEntry && isEpilogueFlagOpUser(user, use) &&
+          traceEpilogueFlagChain(user)) {
+        continue;
+      }
+      return false;
+    }
+  }
+  return true;
 }
 
 // buildEntryValue 只给 EntryObserved 里未被 shape 形参覆盖的位落 gap
@@ -1849,11 +2289,15 @@ void InterfaceRewriter::rewriteInternalCall(llvm::CallBase &call) {
     return;
   }
   llvm::Function *newCallee = newIt->second;
+  const auto *oldCallInst = llvm::dyn_cast<llvm::CallInst>(&call);
+  const bool isTailCall = oldCallInst != nullptr && oldCallInst->isTailCall();
+  llvm::SmallVector<ConsumedTailStackStore, 4> consumedTailStores;
   llvm::IRBuilder<> builder(&call);
   std::vector<llvm::Value *> args;
   args.reserve(shape->Params.size());
   for (const NativeSignatureSlot &slot : shape->Params) {
-    llvm::Value *arg = buildArgForSlot(builder, callIns, slot, &call);
+    llvm::Value *arg =
+        buildArgForSlot(builder, callIns, slot, &call, &consumedTailStores);
     if (arg == nullptr) {
       arg = llvm::Constant::getNullValue(slotType(slot));
       ++Summary.MissingArgs;
@@ -1892,6 +2336,40 @@ void InterfaceRewriter::rewriteInternalCall(llvm::CallBase &call) {
   call.eraseFromParent();
   ++Summary.CallsRewritten;
   rewriteCallOuts(newCallee, *shape, callPointer, externalCallee, callOuts);
+  // 新调用已提交并替换旧调用：此时才允许按 100% sound 护栏清理被尾调用
+  // 栈实参消费的入口栈槽 store。同一 store 可能被多个子槽共享，按 store
+  // 聚合所有被消费字节区间，只有并集完整覆盖整条 store 才允许删除。
+  if (isTailCall && !consumedTailStores.empty()) {
+    llvm::SmallVector<llvm::StoreInst *, 4> orderedStores;
+    llvm::SmallPtrSet<llvm::StoreInst *, 8> seenStores;
+    std::map<llvm::StoreInst *,
+             llvm::SmallVector<std::pair<int64_t, int64_t>, 2>>
+        rangesByStore;
+    for (const ConsumedTailStackStore &record : consumedTailStores) {
+      if (record.Store == nullptr || record.Store->getParent() == nullptr) {
+        continue;
+      }
+      auto &ranges = rangesByStore[record.Store];
+      if (seenStores.insert(record.Store).second) {
+        orderedStores.push_back(record.Store);
+      }
+      if (record.End > record.Begin) {
+        ranges.push_back({record.Begin, record.End});
+      }
+    }
+    for (llvm::StoreInst *store : orderedStores) {
+      const auto &ranges = rangesByStore[store];
+      if (ranges.empty()) {
+        continue;
+      }
+      llvm::Function *function = callPointer->getFunction();
+      if (function != nullptr &&
+          canEraseTailOutgoingStackStore(*store, callPointer, *function,
+                                         ranges)) {
+        store->eraseFromParent();
+      }
+    }
+  }
 }
 
 void InterfaceRewriter::rewriteIndirectCalls() {

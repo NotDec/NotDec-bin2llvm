@@ -14,6 +14,7 @@
 #include "llvm/Analysis/CGSCCPassManager.h"
 #include "llvm/Analysis/LoopAnalysisManager.h"
 #include "llvm/IR/Instructions.h"
+#include "llvm/IR/Intrinsics.h"
 #include "llvm/Passes/PassBuilder.h"
 #include "llvm/Transforms/InstCombine/InstCombine.h"
 #include "llvm/Transforms/Scalar/BDCE.h"
@@ -9078,6 +9079,937 @@ bool testDynamicSpCallsiteDoesNotStealAcrossInterveningCall() {
                          "module failed verifier after dynamic SP guard test");
 }
 
+// 构造一个读取 [RSP.entry + 8] 的 i64 栈形参 callee，结果存到 sink。
+llvm::Function *createTailCallStackCallee(llvm::Module &module,
+                                          llvm::GlobalVariable *rsp,
+                                          llvm::GlobalVariable *sink,
+                                          const char *name) {
+  llvm::LLVMContext &context = module.getContext();
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *callee = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, name, module);
+  llvm::IRBuilder<> builder(
+      llvm::BasicBlock::Create(context, "entry", callee));
+  llvm::Value *calleeRsp = loadRegister(builder, rsp, "RSP", "RSP.entry");
+  llvm::Value *pointer = builder.CreateIntToPtr(
+      builder.CreateAdd(calleeRsp, llvm::ConstantInt::get(i64Type, 8),
+                        "stack8.address"),
+      ptrType);
+  llvm::Value *incoming = builder.CreateLoad(i64Type, pointer, "stack8.load");
+  builder.CreateStore(incoming, sink);
+  builder.CreateRetVoid();
+  return callee;
+}
+
+// 正例（复刻 FUN_8da170）：caller 读入口栈形参 i32 [RSP.entry+8]，算出 i64
+// 后原地 store i64 回 [RSP.entry+8]，再经 callsite_sp(%RSP.entry) 尾调用
+// callee（callee 需要 i64 stack+8）。修复后：tail call 实参必须是计算后的
+// 新值（不是静默 0），caller 的 load i32 替换为形参，死 store i64 被清理。
+bool testTailCallInPlaceStackOverwritePassesNewValue() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-tail-call-stack-overwrite", context);
+  module.setDataLayout("e-p:64:64");
+  attachX64StackTestAbi(module);
+  auto *i8Type = llvm::Type::getInt8Ty(context);
+  auto *i32Type = llvm::Type::getInt32Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *cf = createRegisterGlobal(module, "CF", i8Type, 0, 1);
+  llvm::GlobalVariable *sf = createRegisterGlobal(module, "SF", i8Type, 0, 1);
+  llvm::GlobalVariable *pf = createRegisterGlobal(module, "PF", i8Type, 0, 1);
+  (void)createRegisterGlobal(module, "RAX");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "tailcall_stack_sink");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+
+  llvm::Function *callee = createTailCallStackCallee(
+      module, rsp, sink, "tailcall_stack_callee");
+  // 让 callee 的摘要声明它可能改写标志位寄存器，确保 caller 的 flag 写入
+  // 在尾调用边界生成 call_out.i8（复刻 FUN_8da170 的边界形态）。
+  {
+    llvm::IRBuilder<> flagClobber(callee->getEntryBlock().getTerminator());
+    flagClobber.CreateStore(llvm::ConstantInt::get(i8Type, 0), cf);
+    flagClobber.CreateStore(llvm::ConstantInt::get(i8Type, 0), sf);
+    flagClobber.CreateStore(llvm::ConstantInt::get(i8Type, 0), pf);
+  }
+
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "tailcall_stack_caller",
+      module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", caller));
+    llvm::Value *callerRsp = loadRegister(builder, rsp, "RSP", "RSP.entry");
+    // 触发 Phase 1 动态 SP 标记：静态 frame 无效且曾有 @RSP 写。
+    storeRegister(builder, rsp, callerRsp, "RSP");
+    llvm::Value *slotPointer = builder.CreateIntToPtr(
+        builder.CreateAdd(callerRsp, llvm::ConstantInt::get(i64Type, 8),
+                          "incoming.slot.address"),
+        ptrType);
+    llvm::Value *oldValue =
+        builder.CreateLoad(i32Type, slotPointer, "stack8.old");
+    llvm::Value *newValue =
+        builder.CreateZExt(oldValue, i64Type, "stack8.new");
+    builder.CreateStore(newValue, slotPointer);
+    // 复刻 FUN_8da170 完整尾声标志位计算：%RSP.entry 的裸 offset 0 值
+    // 只流入严格丢弃高位地址信息的标志位链：
+    //   icmp ult -> CF；
+    //   lshr 63 -> trunc i8 -> SF；
+    //   trunc i8 -> ctpop.i8 -> and 1 -> xor 1 -> PF。
+    // flag 写入发生在尾调用之前，因此 local SSA 会在尾调用边界把它们物化成
+    // call_out.i8；这些裸 entry 值不应被视为地址逃逸而阻止死 store 清理。
+    llvm::Value *epilogueCmp = builder.CreateICmpULT(
+        callerRsp, llvm::ConstantInt::get(i64Type, 24), "epilogue.cf.cmp");
+    llvm::Value *epilogueCf =
+        builder.CreateZExt(epilogueCmp, i8Type, "epilogue.cf");
+    storeRegister(builder, cf, epilogueCf, "CF", 1);
+    llvm::Value *epilogueShift = builder.CreateLShr(
+        callerRsp, llvm::ConstantInt::get(i64Type, 63), "epilogue.sf.lshr");
+    llvm::Value *epilogueSf =
+        builder.CreateTrunc(epilogueShift, i8Type, "epilogue.sf");
+    storeRegister(builder, sf, epilogueSf, "SF", 1);
+    llvm::Value *epilogueTrunc =
+        builder.CreateTrunc(callerRsp, i8Type, "epilogue.pf.trunc");
+    llvm::Function *ctpop = llvm::Intrinsic::getOrInsertDeclaration(
+        &module, llvm::Intrinsic::ctpop, {i8Type});
+    llvm::Value *epiloguePop =
+        builder.CreateCall(ctpop, {epilogueTrunc}, "epilogue.pf.pop");
+    llvm::Value *epilogueAnd = builder.CreateAnd(
+        epiloguePop, llvm::ConstantInt::get(i8Type, 1), "epilogue.pf.and");
+    llvm::Value *epiloguePf = builder.CreateXor(
+        epilogueAnd, llvm::ConstantInt::get(i8Type, 1), "epilogue.pf");
+    storeRegister(builder, pf, epiloguePf, "PF", 1);
+    llvm::CallInst *tail = builder.CreateCall(callee);
+    tail->setTailCall(true);
+    builder.CreateRetVoid();
+  }
+
+  (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  bool ok = true;
+  llvm::CallInst *cfCallOut = nullptr;
+  llvm::CallInst *sfCallOut = nullptr;
+  llvm::CallInst *pfCallOut = nullptr;
+  if (llvm::Function *localCaller =
+          module.getFunction("tailcall_stack_caller")) {
+    for (llvm::Instruction &inst : llvm::instructions(*localCaller)) {
+      auto *call = llvm::dyn_cast<llvm::CallInst>(&inst);
+      if (call == nullptr) {
+        continue;
+      }
+      std::optional<notdec::bin2llvm::NativeRegisterBoundaryInfo> info =
+          notdec::bin2llvm::parseNativeRegisterBoundary(*call);
+      if (!info ||
+          info->Kind != notdec::bin2llvm::NativeRegisterBoundaryKind::CallOut ||
+          info->BitWidth != 8) {
+        continue;
+      }
+      if (info->Global == cf) {
+        cfCallOut = call;
+      } else if (info->Global == sf) {
+        sfCallOut = call;
+      } else if (info->Global == pf) {
+        pfCallOut = call;
+      }
+    }
+  }
+  ok &= expect(cfCallOut != nullptr && sfCallOut != nullptr &&
+                   pfCallOut != nullptr,
+               "tail call flag store did not produce call_out.i8 boundaries");
+  if (pfCallOut != nullptr) {
+    std::optional<notdec::bin2llvm::NativeRegisterBoundaryInfo> pfInfo =
+        notdec::bin2llvm::parseNativeRegisterBoundary(*pfCallOut);
+    const auto *pfBinary = pfInfo == std::nullopt
+                               ? nullptr
+                               : llvm::dyn_cast<llvm::BinaryOperator>(
+                                     pfInfo->Value);
+    ok &= expect(pfBinary != nullptr &&
+                     pfBinary->getOpcode() == llvm::Instruction::Xor,
+                 "PF call_out.i8 was not fed by the ctpop/and/xor chain");
+  }
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  ok &= expect(summary.RemainingBoundaryNodes == 0,
+               "tail call stack overwrite test left boundary nodes");
+  callee = module.getFunction("tailcall_stack_callee");
+  caller = module.getFunction("tailcall_stack_caller");
+  ok &= expect(callee != nullptr && caller != nullptr,
+               "tail call stack overwrite functions are missing");
+  if (callee != nullptr) {
+    ok &= expect(callee->arg_size() == 1 &&
+                     callee->getArg(0)->getType()->isIntegerTy(64) &&
+                     callee->getArg(0)->getName() == "stack+8.arg",
+                 "tail call callee did not recover i64 stack+8 param");
+  }
+  if (caller != nullptr) {
+    ok &= expect(caller->arg_size() == 1 &&
+                     caller->getArg(0)->getType()->isIntegerTy(32) &&
+                     caller->getArg(0)->getName() == "stack+8.arg",
+                 "tail call caller did not recover i32 stack+8 param");
+    const llvm::CallBase *call = findCallTo(*caller, "tailcall_stack_callee");
+    ok &= expect(call != nullptr && call->arg_size() == 1,
+                 "tail call was not rewritten with one stack arg");
+    if (call != nullptr && call->arg_size() == 1) {
+      const auto *callInst = llvm::dyn_cast<llvm::CallInst>(call);
+      ok &= expect(callInst != nullptr && callInst->isTailCall(),
+                   "rewritten tail call lost its tail-call marker");
+      const llvm::Value *arg = call->getArgOperand(0);
+      const auto *constant = llvm::dyn_cast<llvm::ConstantInt>(arg);
+      ok &= expect(constant == nullptr || constant->getZExtValue() != 0,
+                   "tail call stack argument was silently zeroed");
+      bool derivedFromEntryParam = false;
+      if (caller->arg_size() >= 1) {
+        llvm::SmallVector<const llvm::Value *, 8> worklist{arg};
+        llvm::SmallPtrSet<const llvm::Value *, 16> seen;
+        while (!worklist.empty()) {
+          const llvm::Value *current = worklist.pop_back_val();
+          if (current == nullptr || !seen.insert(current).second) {
+            continue;
+          }
+          if (current == caller->getArg(0)) {
+            derivedFromEntryParam = true;
+            break;
+          }
+          const auto *inst = llvm::dyn_cast<llvm::Instruction>(current);
+          if (inst == nullptr || llvm::isa<llvm::CallBase>(inst)) {
+            continue;
+          }
+          for (const llvm::Use &operand : inst->operands()) {
+            worklist.push_back(operand.get());
+          }
+        }
+      }
+      ok &= expect(derivedFromEntryParam,
+                   "tail call stack argument is not derived from the computed "
+                   "new value");
+    }
+    // 死 store i64 必须已清理：caller 中不应再有写非全局栈内存的 store。
+    const llvm::StoreInst *retainedStackStore = nullptr;
+    for (const llvm::Instruction &inst : llvm::instructions(*caller)) {
+      const auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst);
+      if (store == nullptr) {
+        continue;
+      }
+      if (llvm::isa<llvm::GlobalVariable>(
+              store->getPointerOperand()->stripPointerCasts())) {
+        continue;
+      }
+      retainedStackStore = store;
+      break;
+    }
+    ok &= expect(retainedStackStore == nullptr,
+                 "dead tail-call stack overwrite store was not cleaned up");
+    // 原 load i32 已被入口形参替换，caller 不应再有 i32 load。
+    bool keptI32Load = false;
+    for (const llvm::Instruction &inst : llvm::instructions(*caller)) {
+      const auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst);
+      if (load != nullptr && load->getType()->isIntegerTy(32)) {
+        keptI32Load = true;
+        break;
+      }
+    }
+    ok &= expect(!keptI32Load,
+                 "caller kept the original i32 stack load instead of using the "
+                 "stack param");
+  }
+  ok &= expect(countLoadsOfGlobal(module, rsp) == 0,
+               "tail call stack overwrite test kept a %RSP load");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after tail call stack overwrite test");
+}
+
+// 负例 1（非 tail call 普通 call）：callee 的 stack+8 对应调用点 SP+0
+// （StackOffset - StackShift = 8 - 8 = 0），普通调用仍必须减 StackShift。
+bool testNonTailCallStackArgStillSubtractsStackShift() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-non-tail-call-stack-shift", context);
+  module.setDataLayout("e-p:64:64");
+  attachX64StackTestAbi(module);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  (void)createRegisterGlobal(module, "RAX");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "nontail_stack_sink");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  const uint64_t wanted = 0x1122334455667788ULL;
+
+  llvm::Function *callee = createTailCallStackCallee(
+      module, rsp, sink, "nontail_stack_callee");
+
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "nontail_stack_caller",
+      module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", caller));
+    llvm::Value *callerRsp = loadRegister(builder, rsp, "RSP", "RSP.entry");
+    storeRegister(builder, rsp, callerRsp, "RSP");
+    llvm::Value *slotPointer =
+        builder.CreateIntToPtr(callerRsp, ptrType, "outgoing.slot.ptr");
+    builder.CreateStore(llvm::ConstantInt::get(i64Type, wanted), slotPointer);
+    builder.CreateCall(callee);
+    builder.CreateRetVoid();
+  }
+
+  (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  bool ok = expect(summary.RemainingBoundaryNodes == 0,
+                   "non-tail stack shift test left boundary nodes");
+  callee = module.getFunction("nontail_stack_callee");
+  caller = module.getFunction("nontail_stack_caller");
+  ok &= expect(callee != nullptr && caller != nullptr,
+               "non-tail stack shift functions are missing");
+  if (callee != nullptr) {
+    ok &= expect(callee->arg_size() == 1 &&
+                     callee->getArg(0)->getName() == "stack+8.arg",
+                 "non-tail callee did not recover stack+8 param");
+  }
+  if (caller != nullptr) {
+    const llvm::CallBase *call = findCallTo(*caller, "nontail_stack_callee");
+    const auto *argument =
+        call == nullptr || call->arg_size() != 1
+            ? nullptr
+            : llvm::dyn_cast<llvm::ConstantInt>(call->getArgOperand(0));
+    ok &= expect(argument != nullptr && argument->getZExtValue() == wanted,
+                 "non-tail call did not subtract StackShift (SP+0 -> stack+8)");
+  }
+  ok &= expect(!moduleHasCallsiteSpRemnant(module),
+               "non-tail stack shift test kept a callsite_sp remnant");
+  return ok && verifyOk(module,
+                        "module failed verifier after non-tail stack shift test");
+}
+
+// 负例 2：tail call 前 store 之后、call 之前还有 load 读回该槽。tail call
+// 实参仍必须拿到新值，但 store 不得被提前误删（因为中间 load 依赖它）。
+bool testTailCallStackStoreKeptWhenReloadedBeforeCall() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-tail-call-stack-reload", context);
+  module.setDataLayout("e-p:64:64");
+  attachX64StackTestAbi(module);
+  auto *i32Type = llvm::Type::getInt32Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  (void)createRegisterGlobal(module, "RAX");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "tailcall_reload_sink");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+
+  llvm::Function *callee = createTailCallStackCallee(
+      module, rsp, sink, "tailcall_reload_callee");
+
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "tailcall_reload_caller",
+      module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", caller));
+    llvm::Value *callerRsp = loadRegister(builder, rsp, "RSP", "RSP.entry");
+    storeRegister(builder, rsp, callerRsp, "RSP");
+    llvm::Value *slotPointer = builder.CreateIntToPtr(
+        builder.CreateAdd(callerRsp, llvm::ConstantInt::get(i64Type, 8),
+                          "incoming.slot.address"),
+        ptrType);
+    llvm::Value *oldValue =
+        builder.CreateLoad(i32Type, slotPointer, "stack8.old");
+    llvm::Value *newValue =
+        builder.CreateZExt(oldValue, i64Type, "stack8.new");
+    builder.CreateStore(newValue, slotPointer);
+    // store 之后、call 之前的读回。volatile 阻止标准化简把该 load 当死指令
+    // 删除，从而保留 store -> load 的真实依赖。
+    llvm::LoadInst *readback =
+        builder.CreateLoad(i32Type, slotPointer, "stack8.readback");
+    readback->setVolatile(true);
+    (void)readback;
+    llvm::CallInst *tail = builder.CreateCall(callee);
+    tail->setTailCall(true);
+    builder.CreateRetVoid();
+  }
+
+  (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  bool ok = expect(summary.RemainingBoundaryNodes == 0,
+                   "tail call stack reload test left boundary nodes");
+  callee = module.getFunction("tailcall_reload_callee");
+  caller = module.getFunction("tailcall_reload_caller");
+  ok &= expect(callee != nullptr && caller != nullptr,
+               "tail call stack reload functions are missing");
+  if (callee != nullptr) {
+    ok &= expect(callee->arg_size() == 1 &&
+                     callee->getArg(0)->getName() == "stack+8.arg",
+                 "tail call reload callee did not recover stack+8 param");
+  }
+  if (caller != nullptr) {
+    const llvm::StoreInst *retainedStackStore = nullptr;
+    for (const llvm::Instruction &inst : llvm::instructions(*caller)) {
+      const auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst);
+      if (store == nullptr || store->getValueOperand()->getType() != i64Type) {
+        continue;
+      }
+      if (llvm::isa<llvm::GlobalVariable>(
+              store->getPointerOperand()->stripPointerCasts())) {
+        continue;
+      }
+      retainedStackStore = store;
+      break;
+    }
+    ok &= expect(retainedStackStore != nullptr,
+                 "tail call stack store was wrongly deleted despite an "
+                 "intervening reload");
+    const llvm::CallBase *call = findCallTo(*caller, "tailcall_reload_callee");
+    ok &= expect(call != nullptr && call->arg_size() == 1,
+                 "tail call reload was not rewritten with one stack arg");
+    if (call != nullptr && call->arg_size() == 1 && retainedStackStore != nullptr) {
+      const auto *callInst = llvm::dyn_cast<llvm::CallInst>(call);
+      ok &= expect(callInst != nullptr && callInst->isTailCall(),
+                   "tail call reload lost its tail-call marker");
+      const auto *constant =
+          llvm::dyn_cast<llvm::ConstantInt>(call->getArgOperand(0));
+      ok &= expect(constant == nullptr || constant->getZExtValue() != 0,
+                   "tail call reload stack argument was silently zeroed");
+      ok &= expect(call->getArgOperand(0) == retainedStackStore->getValueOperand(),
+                   "tail call reload did not pass the computed new value");
+    }
+  }
+  return ok && verifyOk(module,
+                        "module failed verifier after tail call stack reload test");
+}
+
+// 负例 3（store 前逃逸）：store 之前把 &[RSP.entry+8] 传给外部调用。
+// 即便 tail call 栈实参仍正确传新值，已逃逸的入口栈槽 store 也不得删除。
+bool testTailCallStackStoreKeptWhenAddressEscapesBeforeStore() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-tail-call-stack-escape-before-store", context);
+  module.setDataLayout("e-p:64:64");
+  attachX64StackTestAbi(module);
+  auto *i32Type = llvm::Type::getInt32Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  (void)createRegisterGlobal(module, "RAX");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "escape_stack_sink");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  auto *escapeType = voidType;
+  llvm::Function *escape = llvm::Function::Create(
+      escapeType, llvm::GlobalValue::ExternalLinkage, "escape", module);
+
+  llvm::Function *callee = createTailCallStackCallee(
+      module, rsp, sink, "escape_stack_callee");
+
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "escape_stack_caller",
+      module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", caller));
+    llvm::Value *callerRsp = loadRegister(builder, rsp, "RSP", "RSP.entry");
+    storeRegister(builder, rsp, callerRsp, "RSP");
+    llvm::Value *slotPointer = builder.CreateIntToPtr(
+        builder.CreateAdd(callerRsp, llvm::ConstantInt::get(i64Type, 8),
+                          "incoming.slot.address"),
+        ptrType);
+    llvm::Value *oldValue =
+        builder.CreateLoad(i32Type, slotPointer, "stack8.old");
+    llvm::Value *newValue =
+        builder.CreateZExt(oldValue, i64Type, "stack8.new");
+    // store 之前逃逸：把 &[RSP.entry+8] 传给外部调用。按 lifted IR 的
+    // ABI 形式先写入 RDI 再 call @escape；接口重建后该调用变为
+    // call void @escape(i64 %escaped.addr)，地址使用存活到尾调用清理阶段。
+    llvm::Value *escapedAddress = builder.CreateAdd(
+        callerRsp, llvm::ConstantInt::get(i64Type, 8), "escaped.addr");
+    storeRegister(builder, rdi, escapedAddress, "RDI");
+    builder.CreateCall(escape);
+    builder.CreateStore(newValue, slotPointer);
+    llvm::CallInst *tail = builder.CreateCall(callee);
+    tail->setTailCall(true);
+    builder.CreateRetVoid();
+  }
+
+  (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  bool ok = expect(summary.RemainingBoundaryNodes == 0,
+                   "escape before store test left boundary nodes");
+  callee = module.getFunction("escape_stack_callee");
+  caller = module.getFunction("escape_stack_caller");
+  ok &= expect(callee != nullptr && caller != nullptr,
+               "escape before store functions are missing");
+  if (caller != nullptr) {
+    const llvm::CallBase *call = findCallTo(*caller, "escape_stack_callee");
+    ok &= expect(call != nullptr && call->arg_size() == 1 &&
+                     call->getArgOperand(0)->getType()->isIntegerTy(64),
+                 "escape before store tail call lost its new-value argument");
+    if (call != nullptr && call->arg_size() == 1) {
+      const auto *constant =
+          llvm::dyn_cast<llvm::ConstantInt>(call->getArgOperand(0));
+      ok &= expect(constant == nullptr || constant->getZExtValue() != 0,
+                   "escape before store tail call arg was silently zeroed");
+    }
+    const llvm::CallBase *escapeCall = findCallTo(*caller, "escape");
+    ok &= expect(escapeCall != nullptr && escapeCall->arg_size() == 1 &&
+                     escapeCall->getArgOperand(0)->getType()->isIntegerTy(64),
+                 "escape call did not receive the escaped stack address");
+    const llvm::StoreInst *retainedStackStore = nullptr;
+    for (const llvm::Instruction &inst : llvm::instructions(*caller)) {
+      const auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst);
+      if (store == nullptr || store->getValueOperand()->getType() != i64Type) {
+        continue;
+      }
+      if (llvm::isa<llvm::GlobalVariable>(
+              store->getPointerOperand()->stripPointerCasts())) {
+        continue;
+      }
+      retainedStackStore = store;
+      break;
+    }
+    ok &= expect(retainedStackStore != nullptr,
+                 "tail call stack store was wrongly deleted despite address "
+                 "escaping before the store");
+  }
+  return ok &&
+         verifyOk(module,
+                  "module failed verifier after escape-before-store test");
+}
+
+// 负例 4（宽 store 只覆盖部分字节）：caller 写 i64 到 [RSP.entry+8]，
+// callee 只读 i32 同一地址。tail call 实参应传截断后的新值，但 8B store
+// 只被消费了低 4 字节，不得删除整条 store。
+bool testTailCallStackStoreKeptWhenOnlyPartiallyConsumed() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-tail-call-stack-partial-consume", context);
+  module.setDataLayout("e-p:64:64");
+  attachX64StackTestAbi(module);
+  auto *i32Type = llvm::Type::getInt32Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *r9 = createRegisterGlobal(module, "R9");
+  (void)createRegisterGlobal(module, "RAX");
+  auto *sink = new llvm::GlobalVariable(
+      module, i32Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "partial_consume_sink");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+
+  llvm::Function *callee = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "partial_consume_callee",
+      module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", callee));
+    llvm::Value *calleeRsp = loadRegister(builder, rsp, "RSP", "RSP.entry");
+    llvm::Value *pointer = builder.CreateIntToPtr(
+        builder.CreateAdd(calleeRsp, llvm::ConstantInt::get(i64Type, 8),
+                          "stack8.address"),
+        ptrType);
+    llvm::Value *incoming =
+        builder.CreateLoad(i32Type, pointer, "stack8.load");
+    builder.CreateStore(incoming, sink);
+    builder.CreateRetVoid();
+  }
+
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "partial_consume_caller",
+      module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", caller));
+    llvm::Value *entryR9 = loadRegister(builder, r9, "R9", "R9.entry");
+    llvm::Value *callerRsp = loadRegister(builder, rsp, "RSP", "RSP.entry");
+    storeRegister(builder, rsp, callerRsp, "RSP");
+    llvm::Value *slotPointer = builder.CreateIntToPtr(
+        builder.CreateAdd(callerRsp, llvm::ConstantInt::get(i64Type, 8),
+                          "outgoing.slot.address"),
+        ptrType);
+    builder.CreateStore(entryR9, slotPointer);
+    llvm::CallInst *tail = builder.CreateCall(callee);
+    tail->setTailCall(true);
+    builder.CreateRetVoid();
+  }
+
+  (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  bool ok = expect(summary.RemainingBoundaryNodes == 0,
+                   "partial consume test left boundary nodes");
+  callee = module.getFunction("partial_consume_callee");
+  caller = module.getFunction("partial_consume_caller");
+  ok &= expect(callee != nullptr && caller != nullptr,
+               "partial consume functions are missing");
+  if (caller != nullptr) {
+    const llvm::StoreInst *retainedStackStore = nullptr;
+    for (const llvm::Instruction &inst : llvm::instructions(*caller)) {
+      const auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst);
+      if (store == nullptr || store->getValueOperand()->getType() != i64Type) {
+        continue;
+      }
+      if (llvm::isa<llvm::GlobalVariable>(
+              store->getPointerOperand()->stripPointerCasts())) {
+        continue;
+      }
+      retainedStackStore = store;
+      break;
+    }
+    ok &= expect(retainedStackStore != nullptr,
+                 "8-byte stack store was wrongly deleted when only 4 bytes "
+                 "were consumed");
+    const llvm::CallBase *call =
+        findCallTo(*caller, "partial_consume_callee");
+    ok &= expect(call != nullptr && call->arg_size() == 1 &&
+                     call->getArgOperand(0)->getType()->isIntegerTy(32),
+                 "partial consume tail call did not pass a truncated i32 arg");
+    if (call != nullptr && call->arg_size() == 1) {
+      const auto *constant =
+          llvm::dyn_cast<llvm::ConstantInt>(call->getArgOperand(0));
+      ok &= expect(constant == nullptr || constant->getZExtValue() != 0,
+                   "partial consume tail call arg was silently zeroed");
+    }
+  }
+  return ok &&
+         verifyOk(module,
+                  "module failed verifier after partial-consume test");
+}
+
+// 负例 5：store 与 tail call 之间有 fence seq_cst 原子内存序指令，
+// 保守不得删除 store（即使 tail call 实参仍正确传新值）。
+bool testTailCallStackStoreKeptAcrossFence() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-tail-call-stack-fence", context);
+  module.setDataLayout("e-p:64:64");
+  attachX64StackTestAbi(module);
+  auto *i32Type = llvm::Type::getInt32Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  (void)createRegisterGlobal(module, "RAX");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "fence_stack_sink");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+
+  llvm::Function *callee = createTailCallStackCallee(
+      module, rsp, sink, "fence_stack_callee");
+
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "fence_stack_caller",
+      module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", caller));
+    llvm::Value *callerRsp = loadRegister(builder, rsp, "RSP", "RSP.entry");
+    storeRegister(builder, rsp, callerRsp, "RSP");
+    llvm::Value *slotPointer = builder.CreateIntToPtr(
+        builder.CreateAdd(callerRsp, llvm::ConstantInt::get(i64Type, 8),
+                          "incoming.slot.address"),
+        ptrType);
+    llvm::Value *oldValue =
+        builder.CreateLoad(i32Type, slotPointer, "stack8.old");
+    llvm::Value *newValue =
+        builder.CreateZExt(oldValue, i64Type, "stack8.new");
+    builder.CreateStore(newValue, slotPointer);
+    builder.CreateFence(llvm::AtomicOrdering::SequentiallyConsistent);
+    llvm::CallInst *tail = builder.CreateCall(callee);
+    tail->setTailCall(true);
+    builder.CreateRetVoid();
+  }
+
+  (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  bool ok = expect(summary.RemainingBoundaryNodes == 0,
+                   "fence test left boundary nodes");
+  callee = module.getFunction("fence_stack_callee");
+  caller = module.getFunction("fence_stack_caller");
+  ok &= expect(callee != nullptr && caller != nullptr,
+               "fence test functions are missing");
+  if (caller != nullptr) {
+    const llvm::StoreInst *retainedStackStore = nullptr;
+    for (const llvm::Instruction &inst : llvm::instructions(*caller)) {
+      const auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst);
+      if (store == nullptr || store->getValueOperand()->getType() != i64Type) {
+        continue;
+      }
+      if (llvm::isa<llvm::GlobalVariable>(
+              store->getPointerOperand()->stripPointerCasts())) {
+        continue;
+      }
+      retainedStackStore = store;
+      break;
+    }
+    ok &= expect(retainedStackStore != nullptr,
+                 "tail call stack store was wrongly deleted despite an "
+                 "intervening fence");
+    const llvm::CallBase *call = findCallTo(*caller, "fence_stack_callee");
+    ok &= expect(call != nullptr && call->arg_size() == 1 &&
+                     call->getArgOperand(0)->getType()->isIntegerTy(64),
+                 "fence case tail call did not pass the new-value argument");
+  }
+  bool sawFence = false;
+  if (caller != nullptr) {
+    for (const llvm::Instruction &inst : llvm::instructions(*caller)) {
+      if (llvm::isa<llvm::FenceInst>(&inst)) {
+        sawFence = true;
+        break;
+      }
+    }
+  }
+  ok &= expect(sawFence, "fence test lost its fence instruction");
+  return ok && verifyOk(module, "module failed verifier after fence test");
+}
+
+// 负例 6（exit 值操作数逃逸）：%addr = add i64 %RSP.entry, 8 作为值操作数
+// 喂给 notdec.reg.exit.i64(@RAX, 0, %addr)。入口栈地址经 exit 边界值操作数
+// 逃逸，即使其余条件都满足，死 store 也必须保留。
+bool testTailCallStackStoreKeptWhenAddressFeedsExitValue() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-tail-call-stack-escape-exit-value", context);
+  module.setDataLayout("e-p:64:64");
+  attachX64StackTestAbi(module);
+  auto *i32Type = llvm::Type::getInt32Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "escape_exit_value_sink");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+
+  llvm::Function *callee = createTailCallStackCallee(
+      module, rsp, sink, "escape_exit_value_callee");
+
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "escape_exit_value_caller",
+      module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", caller));
+    llvm::Value *callerRsp = loadRegister(builder, rsp, "RSP", "RSP.entry");
+    storeRegister(builder, rsp, callerRsp, "RSP");
+    llvm::Value *slotPointer = builder.CreateIntToPtr(
+        builder.CreateAdd(callerRsp, llvm::ConstantInt::get(i64Type, 8),
+                          "incoming.slot.address"),
+        ptrType);
+    llvm::Value *oldValue =
+        builder.CreateLoad(i32Type, slotPointer, "stack8.old");
+    llvm::Value *newValue =
+        builder.CreateZExt(oldValue, i64Type, "stack8.new");
+    builder.CreateStore(newValue, slotPointer);
+    llvm::CallInst *tail = builder.CreateCall(callee);
+    tail->setTailCall(true);
+    llvm::Value *escapedAddress = builder.CreateAdd(
+        callerRsp, llvm::ConstantInt::get(i64Type, 8), "escape.addr");
+    storeRegister(builder, rax, escapedAddress, "RAX");
+    builder.CreateRetVoid();
+  }
+
+  (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  bool ok = true;
+  bool sawExitWithAddress = false;
+  if (llvm::Function *localCaller =
+          module.getFunction("escape_exit_value_caller")) {
+    for (llvm::Instruction &inst : llvm::instructions(*localCaller)) {
+      auto *call = llvm::dyn_cast<llvm::CallInst>(&inst);
+      if (call == nullptr) {
+        continue;
+      }
+      std::optional<notdec::bin2llvm::NativeRegisterBoundaryInfo> info =
+          notdec::bin2llvm::parseNativeRegisterBoundary(*call);
+      if (info &&
+          info->Kind == notdec::bin2llvm::NativeRegisterBoundaryKind::Exit &&
+          info->Global == rax && info->Value != nullptr) {
+        const auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(info->Value);
+        if (binary != nullptr &&
+            binary->getOpcode() == llvm::Instruction::Add) {
+          sawExitWithAddress = true;
+        }
+      }
+    }
+  }
+  ok &= expect(sawExitWithAddress,
+               "escape exit value test did not produce exit.i64(@RAX, %addr)");
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  ok &= expect(summary.RemainingBoundaryNodes == 0,
+               "escape exit value test left boundary nodes");
+  caller = module.getFunction("escape_exit_value_caller");
+  ok &= expect(caller != nullptr, "escape exit value caller is missing");
+  if (caller != nullptr) {
+    const llvm::StoreInst *retainedStackStore = nullptr;
+    for (const llvm::Instruction &inst : llvm::instructions(*caller)) {
+      const auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst);
+      if (store == nullptr || store->getValueOperand()->getType() != i64Type) {
+        continue;
+      }
+      if (llvm::isa<llvm::GlobalVariable>(
+              store->getPointerOperand()->stripPointerCasts())) {
+        continue;
+      }
+      retainedStackStore = store;
+      break;
+    }
+    ok &= expect(retainedStackStore != nullptr,
+                 "tail call stack store was wrongly deleted despite the "
+                 "address escaping as exit.i64 value operand");
+  }
+  return ok &&
+         verifyOk(module,
+                  "module failed verifier after escape-exit-value test");
+}
+
+// 负例 7（无损恒等变换后门）：%x = and i64 %RSP.entry, -1 把入口栈地址
+// 恒等变换后 store 到 @RAX。And 不再是允许的尾声标志位首运算，必须判定
+// 逃逸并保留死 store。
+bool testTailCallStackStoreKeptWhenAndIdentityFlowsToRax() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-tail-call-stack-escape-and-identity", context);
+  module.setDataLayout("e-p:64:64");
+  attachX64StackTestAbi(module);
+  auto *i32Type = llvm::Type::getInt32Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "escape_and_identity_sink");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+
+  llvm::Function *callee = createTailCallStackCallee(
+      module, rsp, sink, "escape_and_identity_callee");
+
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "escape_and_identity_caller", module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", caller));
+    llvm::Value *callerRsp = loadRegister(builder, rsp, "RSP", "RSP.entry");
+    storeRegister(builder, rsp, callerRsp, "RSP");
+    llvm::Value *slotPointer = builder.CreateIntToPtr(
+        builder.CreateAdd(callerRsp, llvm::ConstantInt::get(i64Type, 8),
+                          "incoming.slot.address"),
+        ptrType);
+    llvm::Value *oldValue =
+        builder.CreateLoad(i32Type, slotPointer, "stack8.old");
+    llvm::Value *newValue =
+        builder.CreateZExt(oldValue, i64Type, "stack8.new");
+    builder.CreateStore(newValue, slotPointer);
+    llvm::CallInst *tail = builder.CreateCall(callee);
+    tail->setTailCall(true);
+    llvm::Value *identityMasked = llvm::BinaryOperator::CreateAnd(
+        callerRsp, llvm::ConstantInt::get(i64Type, -1), "escape.and");
+    builder.Insert(identityMasked);
+    storeRegister(builder, rax, identityMasked, "RAX");
+    builder.CreateRetVoid();
+  }
+
+  // 保留 `and i64 %RSP.entry, -1` 恒等变换形态，避免 InstCombine 把它折回
+  // %RSP.entry：本用例专门验证 And 不再被当尾声标志位首运算放行。
+  notdec::bin2llvm::NativeLocalRegisterSSAOptions localSsaOptions;
+  localSsaOptions.RunStandardSimplification = false;
+  (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module, localSsaOptions);
+  bool ok = true;
+  bool sawIdentityAnd = false;
+  if (llvm::Function *localCaller =
+          module.getFunction("escape_and_identity_caller")) {
+    for (llvm::Instruction &inst : llvm::instructions(*localCaller)) {
+      auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(&inst);
+      if (binary == nullptr ||
+          binary->getOpcode() != llvm::Instruction::And ||
+          binary->getType() != i64Type) {
+        continue;
+      }
+      const auto *mask = llvm::dyn_cast<llvm::ConstantInt>(
+          binary->getOperand(1));
+      if (mask != nullptr && mask->isAllOnesValue()) {
+        sawIdentityAnd = true;
+      }
+    }
+  }
+  ok &= expect(sawIdentityAnd,
+               "escape and-identity test lost its and i64 -1 instruction");
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  ok &= expect(summary.RemainingBoundaryNodes == 0,
+               "escape and-identity test left boundary nodes");
+  caller = module.getFunction("escape_and_identity_caller");
+  ok &= expect(caller != nullptr, "escape and-identity caller is missing");
+  if (caller != nullptr) {
+    const llvm::StoreInst *retainedStackStore = nullptr;
+    for (const llvm::Instruction &inst : llvm::instructions(*caller)) {
+      const auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst);
+      if (store == nullptr || store->getValueOperand()->getType() != i64Type) {
+        continue;
+      }
+      if (llvm::isa<llvm::GlobalVariable>(
+              store->getPointerOperand()->stripPointerCasts())) {
+        continue;
+      }
+      retainedStackStore = store;
+      break;
+    }
+    ok &= expect(retainedStackStore != nullptr,
+                 "tail call stack store was wrongly deleted despite the "
+                 "and i64 %RSP.entry, -1 identity transform");
+  }
+  return ok &&
+         verifyOk(module,
+                  "module failed verifier after escape-and-identity test");
+}
+
 // T2：caller 以单条 i80 写（10 字节）写 notdec_stack.native+0，传递
 // SysV x86-64 long double 的 16 字节对齐栈槽；callee 按两个 i64 分别读
 // [RSP.entry+8]（frame+0 低 64 位）与 [RSP.entry+16]（frame+8 高半段，
@@ -14947,6 +15879,14 @@ int main() {
   ok &= testPartiallyOverlappingFp80AndI64StackParamMerges();
   ok &= testDynamicSpCallsiteRecoversStackArgsWithoutFrameZeroFallback();
   ok &= testDynamicSpCallsiteDoesNotStealAcrossInterveningCall();
+  ok &= testTailCallInPlaceStackOverwritePassesNewValue();
+  ok &= testNonTailCallStackArgStillSubtractsStackShift();
+  ok &= testTailCallStackStoreKeptWhenReloadedBeforeCall();
+  ok &= testTailCallStackStoreKeptWhenAddressEscapesBeforeStore();
+  ok &= testTailCallStackStoreKeptWhenOnlyPartiallyConsumed();
+  ok &= testTailCallStackStoreKeptAcrossFence();
+  ok &= testTailCallStackStoreKeptWhenAddressFeedsExitValue();
+  ok &= testTailCallStackStoreKeptWhenAndIdentityFlowsToRax();
   ok &= testStoreI80ExtractsHighSliceForPaddedStackSlot();
   ok &= testNonAbiRsiFakeReturnSlotEndToEnd();
   ok &= testNonAbiRsiLocalDefinitionKeepsReturnSlotEndToEnd();

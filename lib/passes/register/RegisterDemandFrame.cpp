@@ -1481,23 +1481,38 @@ DemandAnalyzer::callerFrameOffsetForStackSlot(llvm::CallBase &call,
   if (CallsiteSpByOwner.count(&call) != 0) {
     return std::nullopt;
   }
-  int64_t delta = static_cast<int64_t>(slot.StackOffset) -
-                  static_cast<int64_t>(Abi.StackShift);
+  // 尾调用（jmp）不压返回地址，callee 的栈形参 [RSP_callee + StackOffset]
+  // 对应 caller 调用点 SP + StackOffset，不能再减 ABI.StackShift。
+  const auto *callInst = llvm::dyn_cast<llvm::CallInst>(&call);
+  const bool isTailCall = callInst != nullptr && callInst->isTailCall();
+  std::optional<int64_t> delta =
+      stackOffsetToCallerDelta(slot.StackOffset, Abi.StackShift, isTailCall);
+  if (!delta) {
+    return std::nullopt;
+  }
   if (std::optional<int64_t> spOffset = callsiteStackPointerOffset(call)) {
-    return *spOffset + delta;
+    int64_t total = 0;
+    if (__builtin_add_overflow(*spOffset, *delta, &total)) {
+      return std::nullopt;
+    }
+    return total;
   }
   NativeStackAddressAnalysis *analysis = stackAnalysis(*function);
   if (analysis == nullptr) {
-    return delta;
+    return *delta;
   }
   std::optional<NativeStackAddress> stack = analysis->stackPointerBefore(call);
   if (stack && stack->Kind == NativeStackAddressKind::NativeFrame) {
-    return stack->Offset + delta;
+    int64_t total = 0;
+    if (__builtin_add_overflow(stack->Offset, *delta, &total)) {
+      return std::nullopt;
+    }
+    return total;
   }
   // The rewritten frame alloca starts at the function's deepest localized
   // stack pointer; at a call point that base is the current SP.  Entry /
   // relative SP states therefore map the ABI slot directly onto the frame.
-  return delta;
+  return *delta;
 }
 
 llvm::ArrayRef<NativeSignatureSlot>
@@ -1847,6 +1862,8 @@ void DemandAnalyzer::initializeInternalVarArgOverflowArguments(llvm::CallBase &c
   constexpr unsigned MaxOverflowProbes = 64;
   constexpr uint64_t OverflowSlotSize = 8;
   const uint64_t firstOffset = firstVarArgOverflowStackOffset(call);
+  const auto *callInst = llvm::dyn_cast<llvm::CallInst>(&call);
+  const bool isTailCall = callInst != nullptr && callInst->isTailCall();
   if (auto ownerIt = CallsiteSpByOwner.find(&call);
       ownerIt != CallsiteSpByOwner.end()) {
     std::optional<std::pair<llvm::Value *, uint64_t>> spInfo =
@@ -1856,10 +1873,13 @@ void DemandAnalyzer::initializeInternalVarArgOverflowArguments(llvm::CallBase &c
     }
     for (unsigned probe = 0; probe < MaxOverflowProbes; ++probe) {
       const uint64_t stackOffset = firstOffset + probe * OverflowSlotSize;
-      const int64_t delta = static_cast<int64_t>(stackOffset) -
-                            static_cast<int64_t>(Abi.StackShift);
+      std::optional<int64_t> delta =
+          stackOffsetToCallerDelta(stackOffset, Abi.StackShift, isTailCall);
+      if (!delta) {
+        return;
+      }
       llvm::SmallVector<llvm::StoreInst *, 8> reachingStores;
-      collectDynamicStackStoresBefore(call, spInfo->first, delta,
+      collectDynamicStackStoresBefore(call, spInfo->first, *delta,
                                       OverflowSlotSize, reachingStores);
       if (reachingStores.empty()) {
         break;
@@ -1913,6 +1933,10 @@ void DemandAnalyzer::initializeOutgoingStackArguments(llvm::CallBase &call, bool
   if (function == nullptr || !isAnalyzableCall(call)) {
     return;
   }
+  // 尾调用（jmp）不压返回地址：callee 栈形参相对调用点 SP 的偏移是
+  // StackOffset 本身，而不是 StackOffset - ABI.StackShift。
+  const auto *callInst = llvm::dyn_cast<llvm::CallInst>(&call);
+  const bool isTailCall = callInst != nullptr && callInst->isTailCall();
   // 动态 SP 调用点：没有静态帧映射，按锚点固化的 %sp_at_call 仿射偏移
   // 找到达 store，把其 value 纳入观察根（不跨中间可分析调用）。
   if (auto ownerIt = CallsiteSpByOwner.find(&call);
@@ -1923,8 +1947,11 @@ void DemandAnalyzer::initializeOutgoingStackArguments(llvm::CallBase &call, bool
       return;
     }
     for (const NativeSignatureSlot &slot : outgoingStackSlots(call)) {
-      int64_t delta = static_cast<int64_t>(slot.StackOffset) -
-                      static_cast<int64_t>(Abi.StackShift);
+      std::optional<int64_t> delta =
+          stackOffsetToCallerDelta(slot.StackOffset, Abi.StackShift, isTailCall);
+      if (!delta) {
+        continue;
+      }
       uint64_t size = slot.StackSize;
       if (size == 0) {
         llvm::Type *type = slotType(slot);
@@ -1939,7 +1966,7 @@ void DemandAnalyzer::initializeOutgoingStackArguments(llvm::CallBase &call, bool
         continue;
       }
       llvm::SmallVector<llvm::StoreInst *, 8> reachingStores;
-      collectDynamicStackStoresBefore(call, spInfo->first, delta, size,
+      collectDynamicStackStoresBefore(call, spInfo->first, *delta, size,
                                       reachingStores);
       for (llvm::StoreInst *store : reachingStores) {
         enqueue(store->getValueOperand(),

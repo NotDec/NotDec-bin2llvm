@@ -67,6 +67,38 @@
 
 namespace notdec::bin2llvm {
 
+// Convert a callee ABI stack slot offset into the caller call-site-relative
+// byte delta. Tail calls (jmp) do not push a return address, so the callee's
+// StackOffset is already relative to the caller's call-site SP; non-tail calls
+// subtract Abi.StackShift. Returns nullopt for out-of-range inputs instead of
+// invoking signed-overflow UB.
+inline std::optional<int64_t>
+stackOffsetToCallerDelta(uint64_t stackOffset, uint64_t stackShift,
+                         bool isTailCall) {
+  constexpr uint64_t MaxInt64 =
+      static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+  if (stackOffset > MaxInt64) {
+    return std::nullopt;
+  }
+  if (isTailCall) {
+    return static_cast<int64_t>(stackOffset);
+  }
+  if (stackShift > MaxInt64) {
+    return std::nullopt;
+  }
+  if (stackOffset >= stackShift) {
+    return static_cast<int64_t>(stackOffset - stackShift);
+  }
+  const uint64_t magnitude = stackShift - stackOffset;
+  if (magnitude > MaxInt64) {
+    if (magnitude == MaxInt64 + 1) {
+      return std::numeric_limits<int64_t>::min();
+    }
+    return std::nullopt;
+  }
+  return -static_cast<int64_t>(magnitude);
+}
+
 using KnownExternalPrototype = NativeExternalPrototype;
 
 struct SummaryRegisterFact {

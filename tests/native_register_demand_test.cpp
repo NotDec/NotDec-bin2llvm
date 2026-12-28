@@ -6614,6 +6614,83 @@ bool testOutgoingNarrowStackStoreCoveredAfterDoesNotDemandEntry() {
       "narrow_stack_covered_caller", 0);
 }
 
+// 正例：tail call（jmp 不压返回地址）经 callsite_sp(%RSP.entry) 覆盖
+// [%RSP.entry+8] 传出栈参。Phase 2 必须按 delta = StackOffset（不减
+// StackShift）找到该 store，观察其值并把依赖的入口寄存器 R9 纳入需求；
+// 若误减 StackShift 查 offset 0 则漏观察。
+bool testTailCallDynamicSpStackStoreDemandsEntry() {
+  llvm::LLVMContext context;
+  llvm::Module module("demand-tail-call-dynamic-sp-stack-store", context);
+  module.setDataLayout("e-p:64:64");
+  attachX64StackTestAbi(module);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *r9 = createRegisterGlobal(module, "R9");
+  (void)createRegisterGlobal(module, "RAX");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "tail_call_stack_sink");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+
+  llvm::Function *callee = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "tail_call_stack_callee",
+      module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", callee));
+    llvm::Value *calleeRsp = builder.CreateLoad(i64, rsp, "RSP.entry");
+    llvm::Value *address = builder.CreateAdd(
+        calleeRsp, llvm::ConstantInt::get(i64, 8), "stack8.address");
+    llvm::Value *pointer =
+        builder.CreateIntToPtr(address, llvm::PointerType::get(context, 0));
+    llvm::Value *incoming =
+        builder.CreateLoad(i64, pointer, "stack8.load");
+    builder.CreateStore(incoming, sink);
+    builder.CreateRetVoid();
+  }
+
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "tail_call_stack_caller",
+      module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", caller));
+    llvm::Value *entryR9 = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, r9, i64,
+        64, 0, nullptr, "R9.entry");
+    llvm::Value *entryRsp = builder.CreateLoad(i64, rsp, "RSP.entry");
+    llvm::Value *slotAddress = builder.CreateAdd(
+        entryRsp, llvm::ConstantInt::get(i64, 8), "tail.slot.address");
+    llvm::Value *slotPointer =
+        builder.CreateIntToPtr(slotAddress, llvm::PointerType::get(context, 0));
+    builder.CreateStore(entryR9, slotPointer);
+    (void)notdec::bin2llvm::createNativeCallsiteSp(builder, entryRsp, 0);
+    llvm::CallInst *tail = builder.CreateCall(callee);
+    tail->setTailCall(true);
+    builder.CreateRetVoid();
+  }
+
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+  const auto *facts = functionFacts(summary, "tail_call_stack_caller");
+  bool ok = expect(facts != nullptr, "tail call stack caller facts missing");
+  const auto *r9Facts =
+      facts != nullptr ? registerFacts(*facts, "R9") : nullptr;
+  ok &= expect(r9Facts != nullptr, "tail call stack caller R9 facts missing");
+  ok &= expect(r9Facts != nullptr &&
+                   maskEquals(r9Facts->EntryDemanded, 64, ~0ULL),
+               "tail call outgoing stack store did not demand its R9 producer");
+  ok &= expect(r9Facts != nullptr &&
+                   maskEquals(r9Facts->EntryObserved, 64, ~0ULL),
+               "tail call outgoing stack store was not observed");
+  return ok && verifyOk(module,
+                        "module failed verifier after tail call stack demand");
+}
+
 void attachAArch64SubRegDemandAbi(llvm::Module &module,
                                   const char *prototypeName) {
   notdec::bin2llvm::NativeAbiSpec abi;
@@ -9401,6 +9478,7 @@ int main() {
   ok &= testNativeFrameKeepDoesNotDemandEntryValue();
   ok &= testOutgoingNarrowStackStoreDemandsEntry();
   ok &= testOutgoingNarrowStackStoreCoveredAfterDoesNotDemandEntry();
+  ok &= testTailCallDynamicSpStackStoreDemandsEntry();
   ok &= testAArch64D8SubRegDemandMasks();
   ok &= testAArch64D8BitAssembledSaveDemandMasks();
   ok &= testWin64Xmm6SubRegDemandMasks();

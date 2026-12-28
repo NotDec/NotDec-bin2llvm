@@ -1337,8 +1337,16 @@ bool InterfaceRewriter::dynamicSpForSlot(llvm::CallBase &call, const NativeSigna
     return false;
   }
   spValue = spInfo->first;
-  delta = static_cast<int64_t>(slot.StackOffset) -
-          static_cast<int64_t>(Abi.StackShift);
+  // 尾调用（jmp）不压返回地址：callee 栈形参相对调用点 SP 的偏移就是
+  // slot.StackOffset，不能减 ABI.StackShift。
+  const auto *callInst = llvm::dyn_cast<llvm::CallInst>(&call);
+  const bool isTailCall = callInst != nullptr && callInst->isTailCall();
+  std::optional<int64_t> deltaValue =
+      stackOffsetToCallerDelta(slot.StackOffset, Abi.StackShift, isTailCall);
+  if (!deltaValue) {
+    return false;
+  }
+  delta = *deltaValue;
   size = slot.StackSize;
   if (size == 0) {
     llvm::Type *type = slotType(slot);

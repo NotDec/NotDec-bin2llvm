@@ -56,6 +56,13 @@ using FrameStoreRange =
 using FrameStoresByBlock =
     std::map<const llvm::BasicBlock *, std::vector<FrameStoreRange>>;
 
+// 被尾调用栈实参消费的入口栈槽 store 及其消费字节区间（相对调用点 SP）。
+struct ConsumedTailStackStore {
+  llvm::StoreInst *Store = nullptr;
+  int64_t Begin = 0;
+  int64_t End = 0;
+};
+
 bool integerFrameOffset(llvm::Value *value, const llvm::AllocaInst *alloca,
                         int64_t &offset);
 bool constantAllocaOffset(llvm::Value *pointer, const llvm::AllocaInst *alloca,
@@ -320,14 +327,25 @@ private:
   bool canReadStackSlotBefore(llvm::CallBase &call,
                               const NativeSignatureSlot &slot);
 
-  llvm::Value *buildStackArgForSlot(llvm::IRBuilder<> &builder,
-                                    const NativeSignatureSlot &slot,
-                                    llvm::CallBase &call);
+  llvm::Value *buildStackArgForSlot(
+      llvm::IRBuilder<> &builder, const NativeSignatureSlot &slot,
+      llvm::CallBase &call,
+      llvm::SmallVectorImpl<interface_rewrite_detail::ConsumedTailStackStore>
+          *consumedStores = nullptr);
 
-  llvm::Value *buildArgForSlot(llvm::IRBuilder<> &builder,
-                               llvm::ArrayRef<llvm::CallInst *> callIns,
-                               const NativeSignatureSlot &slot,
-                               llvm::CallBase *targetCall);
+  llvm::Value *buildArgForSlot(
+      llvm::IRBuilder<> &builder, llvm::ArrayRef<llvm::CallInst *> callIns,
+      const NativeSignatureSlot &slot, llvm::CallBase *targetCall,
+      llvm::SmallVectorImpl<interface_rewrite_detail::ConsumedTailStackStore>
+          *consumedStores = nullptr);
+
+  // 100% sound 护栏：判断被尾调用栈实参消费的入口栈槽 store 是否可删除。
+  bool canEraseTailOutgoingStackStore(llvm::StoreInst &store,
+                                      llvm::Instruction *rewrittenCall,
+                                      llvm::Function &function,
+                                      llvm::ArrayRef<
+                                          std::pair<int64_t, int64_t>>
+                                          consumedRanges);
 
   bool entryBoundaryNeedsRegisterRead(llvm::Function &function,
                                       llvm::GlobalVariable *global);
