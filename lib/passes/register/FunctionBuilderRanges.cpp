@@ -427,7 +427,7 @@ PlannedRangeCoveringResult
       if (range.BitOffset + range.BitWidth <= cursor) {
         continue;
       }
-      if (range.BitOffset > cursor || range.BitOffset >= end) {
+      if (range.BitOffset != cursor || range.BitOffset >= end) {
         break;
       }
       if (range.BitOffset + range.BitWidth > end) {
@@ -866,6 +866,10 @@ llvm::Value *FunctionBuilder::assembleRangeReadIfDominating(
     llvm::Value *result = llvm::ConstantInt::get(resultType, 0);
     for (auto it : llvm::enumerate(ranges)) {
       const RegisterRangeKey &range = it.value();
+      if (range.BitOffset < readOffset || range.BitWidth > readWidth ||
+          range.BitOffset - readOffset > readWidth - range.BitWidth) {
+        return nullptr;
+      }
       result = insertBitsIntoInteger(
           result, segments[it.index()], range.BitWidth,
           range.BitOffset - readOffset, before, name + ".part_insert");

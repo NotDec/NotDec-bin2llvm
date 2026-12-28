@@ -10454,6 +10454,195 @@ bool testKnownVarArgTailKeepsIndependentComputedValue() {
   return ok && verifyOk(module, "independent-tail local SSA failed verifier");
 }
 
+bool hasShiftThenTrunc(llvm::Function &function, uint64_t shiftBits,
+                       llvm::Type *truncType) {
+  for (llvm::Instruction &inst : llvm::instructions(function)) {
+    auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(&inst);
+    if (binary == nullptr || binary->getOpcode() != llvm::Instruction::LShr) {
+      continue;
+    }
+    auto *amount = llvm::dyn_cast<llvm::ConstantInt>(binary->getOperand(1));
+    if (amount == nullptr || amount->getZExtValue() != shiftBits) {
+      continue;
+    }
+    for (llvm::User *use : binary->users()) {
+      auto *trunc = llvm::dyn_cast<llvm::TruncInst>(use);
+      if (trunc != nullptr && trunc->getType() == truncType) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+bool functionHasResidualPartialRead(llvm::Function &function) {
+  for (llvm::Instruction &inst : llvm::instructions(function)) {
+    auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+    if (call != nullptr && call->getCalledFunction() != nullptr &&
+        notdec::bin2llvm::isNativeRegisterPartialReadName(
+            call->getCalledFunction()->getName())) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool moduleContainsPoison(llvm::Module &module) {
+  for (llvm::Function &function : module) {
+    for (llvm::Instruction &inst : llvm::instructions(function)) {
+      for (llvm::Value *operand : inst.operands()) {
+        if (llvm::isa<llvm::PoisonValue>(operand)) {
+          return true;
+        }
+      }
+    }
+  }
+  std::string ir;
+  llvm::raw_string_ostream os(ir);
+  module.print(os, nullptr);
+  os.flush();
+  return ir.find("poison") != std::string::npos;
+}
+
+// 回归：64 位标量/MMX 寄存器仅有末端对齐的窄 partial_read（[48:16] 与
+// [32:32]）时，plannedRangesCovering 只能返回精确拼接的计划区间。计划区间
+// [0:64] 不得被误判为精确覆盖 [48:16]，否则 insertBitsIntoInteger 的无符号
+// 回绕会生成非法 `shl i64, i16 -48` / poison；正确路径应先从入口整宽值
+// 提取高位（lshr 48 + trunc i16 / lshr 32 + trunc i32）。
+bool testEndAlignedNarrowPartialReadCoveringPrecision() {
+  llvm::LLVMContext context;
+  llvm::Module module("local-ssa-end-aligned-narrow-read", context);
+  attachTestAbi(module);
+  auto *i16Type = llvm::Type::getInt16Ty(context);
+  auto *i32Type = llvm::Type::getInt32Ty(context);
+  llvm::GlobalVariable *mm0 = createRegisterGlobal(module, "MM0");
+  auto *sink16 = new llvm::GlobalVariable(
+      module, i16Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "end_aligned_narrow_sink16");
+  auto *sink32 = new llvm::GlobalVariable(
+      module, i32Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "end_aligned_narrow_sink32");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *user = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "end_aligned_narrow_read_user", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", user);
+  llvm::IRBuilder<> builder(entry);
+
+  llvm::Function *partialRead16 =
+      notdec::bin2llvm::getOrInsertNativeRegisterPartialRead(
+          module, mm0->getType(), i16Type, 64, 16);
+  llvm::Function *partialRead32 =
+      notdec::bin2llvm::getOrInsertNativeRegisterPartialRead(
+          module, mm0->getType(), i32Type, 64, 32);
+  llvm::Value *high16 = builder.CreateCall(
+      partialRead16, {mm0, builder.getInt64(48)}, "mm0.high16");
+  builder.CreateStore(high16, sink16);
+  llvm::Value *high32 = builder.CreateCall(
+      partialRead32, {mm0, builder.getInt64(32)}, "mm0.high32");
+  builder.CreateStore(high32, sink32);
+  builder.CreateRetVoid();
+
+  (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+
+  llvm::Function *rewritten =
+      module.getFunction("end_aligned_narrow_read_user");
+  bool ok = expect(rewritten != nullptr,
+                   "end-aligned narrow read user function is missing");
+  if (rewritten == nullptr) {
+    return false;
+  }
+  ok &= expect(!moduleContainsPoison(module),
+               "end-aligned narrow partial_read produced poison in IR");
+  ok &= expect(!functionHasResidualPartialRead(*rewritten),
+               "end-aligned narrow partial_read was not lowered");
+  ok &= expect(hasShiftThenTrunc(*rewritten, 48, i16Type),
+               "partial_read [48:16] did not lower to lshr 48 + trunc i16");
+  ok &= expect(hasShiftThenTrunc(*rewritten, 32, i32Type),
+               "partial_read [32:32] did not lower to lshr 32 + trunc i32");
+  return ok &&
+         verifyOk(module,
+                  "module failed verifier after end-aligned narrow read test");
+}
+
+// 回归：寄存器仅有 [0:16] 写（或全宽写）时，末端对齐的 [8:8] / [48:16]
+// 窄读不能被 [0:16] / [0:64] 计划区间误判为精确覆盖。窄读放在写之前，
+// 避免当前定义快路径（tryCurrentCoveredAccess）掩盖 plannedRangesCovering
+// 的错配。
+bool testEndAlignedNarrowReadAfterPartialWriteRange() {
+  llvm::LLVMContext context;
+  llvm::Module module("local-ssa-narrow-read-after-narrow-write", context);
+  attachTestAbi(module);
+  auto *i8Type = llvm::Type::getInt8Ty(context);
+  auto *i16Type = llvm::Type::getInt16Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::GlobalVariable *mm1 = createRegisterGlobal(module, "MM1");
+  llvm::GlobalVariable *mm2 = createRegisterGlobal(module, "MM2");
+  auto *sink8 = new llvm::GlobalVariable(
+      module, i8Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "narrow_read_after_write_sink8");
+  auto *sink16 = new llvm::GlobalVariable(
+      module, i16Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "narrow_read_after_write_sink16");
+  auto *userType = llvm::FunctionType::get(
+      llvm::Type::getVoidTy(context), {i16Type, i64Type}, false);
+  llvm::Function *user = llvm::Function::Create(
+      userType, llvm::GlobalValue::InternalLinkage,
+      "narrow_read_after_write_user", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", user);
+  llvm::IRBuilder<> builder(entry);
+
+  llvm::Function *partialRead8 =
+      notdec::bin2llvm::getOrInsertNativeRegisterPartialRead(
+          module, mm1->getType(), i8Type, 64, 8);
+  llvm::Function *partialRead16 =
+      notdec::bin2llvm::getOrInsertNativeRegisterPartialRead(
+          module, mm2->getType(), i16Type, 64, 16);
+  llvm::Function *partialWrite16 =
+      notdec::bin2llvm::getOrInsertNativeRegisterPartialWrite(
+          module, mm1->getType(), i16Type, 64, 16);
+
+  // MM1: [8:8] 读落在 [0:16] 计划区间的末端。
+  llvm::Value *narrow8 = builder.CreateCall(
+      partialRead8, {mm1, builder.getInt64(8)}, "mm1.narrow8");
+  builder.CreateStore(narrow8, sink8);
+  builder.CreateCall(partialWrite16,
+                     {mm1, user->getArg(0), builder.getInt64(0)});
+
+  // MM2: [48:16] 读落在全宽 [0:64] 计划区间的末端。
+  llvm::Value *narrow16 = builder.CreateCall(
+      partialRead16, {mm2, builder.getInt64(48)}, "mm2.narrow16");
+  builder.CreateStore(narrow16, sink16);
+  storeRegister(builder, mm2, user->getArg(1), "MM2");
+  builder.CreateRetVoid();
+
+  (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+
+  llvm::Function *rewritten =
+      module.getFunction("narrow_read_after_write_user");
+  bool ok = expect(rewritten != nullptr,
+                   "narrow read after partial write user is missing");
+  if (rewritten == nullptr) {
+    return false;
+  }
+  ok &= expect(!moduleContainsPoison(module),
+               "narrow read after partial write produced poison in IR");
+  ok &= expect(!functionHasResidualPartialRead(*rewritten),
+               "narrow read after partial write was not lowered");
+  ok &= expect(hasShiftThenTrunc(*rewritten, 8, i8Type),
+               "partial_read [8:8] in [0:16] range did not lower to "
+               "lshr 8 + trunc i8");
+  ok &= expect(hasShiftThenTrunc(*rewritten, 48, i16Type),
+               "partial_read [48:16] in full-width range did not lower to "
+               "lshr 48 + trunc i16");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after narrow read/write range test");
+}
+
 } // namespace
 
 int main() {
@@ -10561,5 +10750,7 @@ int main() {
   ok &= testKnownVarArgTailDropsTrailingConsumedLocal();
   ok &= testKnownVarArgTailKeepsConsumedLocalBeforeNewTail();
   ok &= testKnownVarArgTailKeepsIndependentComputedValue();
+  ok &= testEndAlignedNarrowPartialReadCoveringPrecision();
+  ok &= testEndAlignedNarrowReadAfterPartialWriteRange();
   return ok ? 0 : 1;
 }

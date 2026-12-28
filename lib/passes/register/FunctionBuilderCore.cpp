@@ -174,7 +174,8 @@ llvm::Value *FunctionBuilder::insertBitsIntoInteger(
   if (baseType == nullptr || value->getType() == nullptr ||
       !value->getType()->isIntegerTy() ||
       value->getType()->getIntegerBitWidth() != writeWidth ||
-      bitOffset + writeWidth > baseType->getBitWidth()) {
+      writeWidth > baseType->getBitWidth() ||
+      bitOffset > baseType->getBitWidth() - writeWidth) {
     return nullptr;
   }
   if (bitOffset == 0 && writeWidth == baseType->getBitWidth() &&
