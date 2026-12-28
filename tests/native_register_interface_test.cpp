@@ -13166,6 +13166,92 @@ bool runDeadInterfaceSimplify(llvm::Module &module) {
   return true;
 }
 
+struct RegisterInterfaceMetadataSlot {
+  unsigned Index = 0;
+  unsigned Kind = 0;
+  std::string Unit;
+  unsigned OffsetBits = 0;
+  unsigned SizeBits = 0;
+};
+
+llvm::MDNode *makeRegisterInterfaceMetadataNode(
+    llvm::LLVMContext &context,
+    llvm::ArrayRef<RegisterInterfaceMetadataSlot> slots) {
+  llvm::Type *i32 = llvm::Type::getInt32Ty(context);
+  llvm::SmallVector<llvm::Metadata *, 8> entries;
+  for (const RegisterInterfaceMetadataSlot &slot : slots) {
+    llvm::Metadata *fields[] = {
+        llvm::ConstantAsMetadata::get(
+            llvm::ConstantInt::get(i32, slot.Index)),
+        llvm::ConstantAsMetadata::get(
+            llvm::ConstantInt::get(i32, slot.Kind)),
+        llvm::MDString::get(context, slot.Unit),
+        llvm::ConstantAsMetadata::get(
+            llvm::ConstantInt::get(i32, slot.OffsetBits)),
+        llvm::ConstantAsMetadata::get(
+            llvm::ConstantInt::get(i32, slot.SizeBits)),
+    };
+    entries.push_back(llvm::MDNode::get(context, fields));
+  }
+  return llvm::MDNode::get(context, entries);
+}
+
+bool readRegisterInterfaceMetadata(
+    llvm::Function &function, llvm::StringRef name,
+    std::vector<RegisterInterfaceMetadataSlot> &out) {
+  out.clear();
+  llvm::MDNode *node = function.getMetadata(name);
+  if (node == nullptr) {
+    return false;
+  }
+  for (llvm::Metadata *operand : node->operands()) {
+    auto *entry = llvm::dyn_cast_or_null<llvm::MDNode>(operand);
+    if (entry == nullptr || entry->getNumOperands() < 5) {
+      return false;
+    }
+    auto *index =
+        llvm::mdconst::dyn_extract<llvm::ConstantInt>(entry->getOperand(0));
+    auto *kind =
+        llvm::mdconst::dyn_extract<llvm::ConstantInt>(entry->getOperand(1));
+    auto *unit =
+        llvm::dyn_cast_or_null<llvm::MDString>(entry->getOperand(2));
+    auto *offset =
+        llvm::mdconst::dyn_extract<llvm::ConstantInt>(entry->getOperand(3));
+    auto *size =
+        llvm::mdconst::dyn_extract<llvm::ConstantInt>(entry->getOperand(4));
+    if (index == nullptr || kind == nullptr || unit == nullptr ||
+        offset == nullptr || size == nullptr) {
+      return false;
+    }
+    RegisterInterfaceMetadataSlot slot;
+    slot.Index = static_cast<unsigned>(index->getZExtValue());
+    slot.Kind = static_cast<unsigned>(kind->getZExtValue());
+    slot.Unit = unit->getString().str();
+    slot.OffsetBits = static_cast<unsigned>(offset->getZExtValue());
+    slot.SizeBits = static_cast<unsigned>(size->getZExtValue());
+    out.push_back(std::move(slot));
+  }
+  return true;
+}
+
+bool sameRegisterInterfaceMetadataSlots(
+    llvm::ArrayRef<RegisterInterfaceMetadataSlot> actual,
+    llvm::ArrayRef<RegisterInterfaceMetadataSlot> expected) {
+  if (actual.size() != expected.size()) {
+    return false;
+  }
+  for (unsigned index = 0; index < actual.size(); ++index) {
+    if (actual[index].Index != expected[index].Index ||
+        actual[index].Kind != expected[index].Kind ||
+        actual[index].Unit != expected[index].Unit ||
+        actual[index].OffsetBits != expected[index].OffsetBits ||
+        actual[index].SizeBits != expected[index].SizeBits) {
+      return false;
+    }
+  }
+  return true;
+}
+
 // 返回 {i64, i64} 的字段 1 由 partial_read(@R9) + 形参 1 计算；caller 只看
 // 字段 0 → 字段 1 被裁，形参 1 与 @R9 的读在不动点后续轮被级联清除。
 bool testDeadInterfaceEliminationPrunesDeadReturnFieldAndCascadingPartialReadAndParam() {
@@ -13422,6 +13508,192 @@ bool testDeadInterfaceEliminationRemapsStructAndPreservesUnusedScalarReturn() {
   }
   return ok &&
          verifyOk(module, "module failed verifier after remap struct test");
+}
+
+// 3 字段 struct 返回裁为 2 字段、3 形参裁为 2 形参：保留槽按原顺序重排为
+// 0, 1，寄存器名、kind 与位段必须与存活旧槽完全一致。
+bool testDeadInterfaceEliminationRemapsRegisterInterfaceMetadata() {
+  llvm::LLVMContext context;
+  llvm::Module module("die-metadata-remap", context);
+  module.setDataLayout("e-p:64:64");
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *voidType = llvm::Type::getVoidTy(context);
+  auto *sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "die_metadata_sink");
+
+  auto *structType =
+      llvm::StructType::get(context, {i64Type, i64Type, i64Type});
+  llvm::Function *callee = llvm::Function::Create(
+      llvm::FunctionType::get(structType,
+                              {i64Type, i64Type, i64Type}, false),
+      llvm::GlobalValue::InternalLinkage, "die_metadata_callee", module);
+  llvm::BasicBlock *calleeEntry =
+      llvm::BasicBlock::Create(context, "entry", callee);
+  llvm::IRBuilder<> calleeBuilder(calleeEntry);
+  llvm::Value *result = llvm::PoisonValue::get(structType);
+  result = calleeBuilder.CreateInsertValue(result, callee->getArg(0), {0});
+  result = calleeBuilder.CreateInsertValue(
+      result, llvm::ConstantInt::get(i64Type, 11), {1});
+  result = calleeBuilder.CreateInsertValue(result, callee->getArg(2), {2});
+  calleeBuilder.CreateRet(result);
+  callee->setMetadata(
+      "notdec.register.params",
+      makeRegisterInterfaceMetadataNode(
+          context,
+          {{0, 0, "RDI", 0, 64},
+           {1, 0, "RSI", 0, 32},
+           {2, 1, "XMM0_Qa", 0, 128}}));
+  callee->setMetadata(
+      "notdec.register.returns",
+      makeRegisterInterfaceMetadataNode(
+          context,
+          {{0, 0, "RAX", 0, 64},
+           {1, 0, "RDX", 0, 32},
+           {2, 0, "RCX", 0, 64}}));
+
+  llvm::Function *caller = llvm::Function::Create(
+      llvm::FunctionType::get(voidType, {}, false),
+      llvm::GlobalValue::ExternalLinkage, "die_metadata_caller", module);
+  llvm::BasicBlock *callerEntry =
+      llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::IRBuilder<> callerBuilder(callerEntry);
+  llvm::Value *aggregate = callerBuilder.CreateCall(
+      callee,
+      {llvm::ConstantInt::get(i64Type, 1),
+       llvm::ConstantInt::get(i64Type, 2),
+       llvm::ConstantInt::get(i64Type, 3)},
+      "aggregate");
+  llvm::Value *field0 =
+      callerBuilder.CreateExtractValue(aggregate, {0}, "field0");
+  llvm::Value *field2 =
+      callerBuilder.CreateExtractValue(aggregate, {2}, "field2");
+  callerBuilder.CreateStore(callerBuilder.CreateAdd(field0, field2), sink);
+  callerBuilder.CreateRetVoid();
+
+  notdec::bin2llvm::DeadInterfaceEliminationOptions options;
+  notdec::bin2llvm::DeadInterfaceEliminationSummary summary =
+      notdec::bin2llvm::runDeadInterfaceElimination(
+          module, options, runDeadInterfaceSimplify);
+  bool ok = expect(summary.DeadReturnFieldsRemoved == 1,
+                   "dead metadata return field was not removed");
+  ok &= expect(summary.DeadParamsRemoved == 1,
+               "dead metadata parameter was not removed");
+  callee = module.getFunction("die_metadata_callee");
+  ok &= expect(callee != nullptr, "metadata callee is missing");
+  if (callee != nullptr) {
+    auto *newStruct =
+        llvm::dyn_cast<llvm::StructType>(callee->getReturnType());
+    ok &= expect(newStruct != nullptr && newStruct->getNumElements() == 2,
+                 "metadata callee return struct was not pruned to 2 fields");
+    ok &= expect(callee->arg_size() == 2,
+                 "metadata callee parameters were not pruned to 2");
+    std::vector<RegisterInterfaceMetadataSlot> returnSlots;
+    ok &= expect(
+        readRegisterInterfaceMetadata(*callee, "notdec.register.returns",
+                                      returnSlots),
+        "returns metadata disappeared after pruning");
+    ok &= expect(
+        sameRegisterInterfaceMetadataSlots(
+            returnSlots,
+            {{0, 0, "RAX", 0, 64}, {1, 0, "RCX", 0, 64}}),
+        "returns metadata slots were not filtered and reindexed");
+    std::vector<RegisterInterfaceMetadataSlot> paramSlots;
+    ok &= expect(
+        readRegisterInterfaceMetadata(*callee, "notdec.register.params",
+                                      paramSlots),
+        "params metadata disappeared after pruning");
+    ok &= expect(
+        sameRegisterInterfaceMetadataSlots(
+            paramSlots,
+            {{0, 0, "RDI", 0, 64}, {1, 1, "XMM0_Qa", 0, 128}}),
+        "params metadata slots were not filtered and reindexed");
+  }
+  return ok && verifyOk(module,
+                        "module failed verifier after metadata remap test");
+}
+
+// 2 字段 struct 返回裁为单标量、全部形参被裁：returns metadata 只剩旧索引 0
+// 对应的单项且重排为 0，params metadata 清空为 nullptr。
+bool testDeadInterfaceEliminationDropsRegisterMetadataForAllDeadParams() {
+  llvm::LLVMContext context;
+  llvm::Module module("die-metadata-scalar", context);
+  module.setDataLayout("e-p:64:64");
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *voidType = llvm::Type::getVoidTy(context);
+  auto *sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "die_metadata_scalar_sink");
+
+  auto *structType = llvm::StructType::get(context, {i64Type, i64Type});
+  llvm::Function *callee = llvm::Function::Create(
+      llvm::FunctionType::get(structType, {i64Type, i64Type}, false),
+      llvm::GlobalValue::InternalLinkage, "die_metadata_scalar_callee",
+      module);
+  llvm::BasicBlock *calleeEntry =
+      llvm::BasicBlock::Create(context, "entry", callee);
+  llvm::IRBuilder<> calleeBuilder(calleeEntry);
+  llvm::Value *result = llvm::PoisonValue::get(structType);
+  result = calleeBuilder.CreateInsertValue(
+      result, llvm::ConstantInt::get(i64Type, 5), {0});
+  result = calleeBuilder.CreateInsertValue(
+      result, llvm::ConstantInt::get(i64Type, 6), {1});
+  calleeBuilder.CreateRet(result);
+  callee->setMetadata(
+      "notdec.register.params",
+      makeRegisterInterfaceMetadataNode(
+          context, {{0, 0, "RDI", 0, 64}, {1, 0, "RSI", 0, 64}}));
+  callee->setMetadata(
+      "notdec.register.returns",
+      makeRegisterInterfaceMetadataNode(
+          context, {{0, 0, "RAX", 0, 64}, {1, 0, "RDX", 0, 64}}));
+
+  llvm::Function *caller = llvm::Function::Create(
+      llvm::FunctionType::get(voidType, {}, false),
+      llvm::GlobalValue::ExternalLinkage, "die_metadata_scalar_caller",
+      module);
+  llvm::BasicBlock *callerEntry =
+      llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::IRBuilder<> callerBuilder(callerEntry);
+  llvm::Value *aggregate = callerBuilder.CreateCall(
+      callee,
+      {llvm::ConstantInt::get(i64Type, 1),
+       llvm::ConstantInt::get(i64Type, 2)},
+      "aggregate");
+  callerBuilder.CreateStore(
+      callerBuilder.CreateExtractValue(aggregate, {0}, "field0"), sink);
+  callerBuilder.CreateRetVoid();
+
+  notdec::bin2llvm::DeadInterfaceEliminationOptions options;
+  notdec::bin2llvm::DeadInterfaceEliminationSummary summary =
+      notdec::bin2llvm::runDeadInterfaceElimination(
+          module, options, runDeadInterfaceSimplify);
+  bool ok = expect(summary.DeadReturnFieldsRemoved == 1,
+                   "dead scalar-return struct field was not removed");
+  ok &= expect(summary.DeadParamsRemoved == 2,
+               "all-dead metadata parameters were not removed");
+  callee = module.getFunction("die_metadata_scalar_callee");
+  ok &= expect(callee != nullptr, "metadata scalar callee is missing");
+  if (callee != nullptr) {
+    ok &= expect(callee->getReturnType()->isIntegerTy(64),
+                 "metadata scalar callee did not return i64");
+    ok &= expect(callee->arg_size() == 0,
+                 "metadata scalar callee kept dead parameters");
+    std::vector<RegisterInterfaceMetadataSlot> returnSlots;
+    ok &= expect(
+        readRegisterInterfaceMetadata(*callee, "notdec.register.returns",
+                                      returnSlots),
+        "returns metadata disappeared for pruned scalar return");
+    ok &= expect(
+        sameRegisterInterfaceMetadataSlots(
+            returnSlots, {{0, 0, "RAX", 0, 64}}),
+        "returns metadata was not reduced to the single live slot");
+    ok &= expect(callee->getMetadata("notdec.register.params") == nullptr,
+                 "all-dead params metadata was not cleared to nullptr");
+  }
+  return ok &&
+         verifyOk(module,
+                  "module failed verifier after scalar metadata test");
 }
 
 // 自递归内部函数的死返回字段与死形参：外层 call 与自调用都必须同步重写。
@@ -14173,6 +14445,8 @@ int main() {
   ok &= testDeadInterfaceEliminationPrunesDeadReturnFieldAndCascadingPartialReadAndParam();
   ok &=
       testDeadInterfaceEliminationRemapsStructAndPreservesUnusedScalarReturn();
+  ok &= testDeadInterfaceEliminationRemapsRegisterInterfaceMetadata();
+  ok &= testDeadInterfaceEliminationDropsRegisterMetadataForAllDeadParams();
   ok &= testDeadInterfaceEliminationHandlesSelfRecursion();
   ok &= testDeadInterfaceEliminationGuardsExternalRootAddrTakenPinnedAndSound();
   ok &= testDeadInterfaceEliminationGuardsEscapingStructReturnAndStoredParam();

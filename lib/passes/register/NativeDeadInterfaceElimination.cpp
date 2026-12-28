@@ -43,6 +43,54 @@ bool isEligibleCallee(const llvm::Function &function,
   return true;
 }
 
+llvm::MDNode *
+remapRegisterInterfaceMetadata(llvm::LLVMContext &context,
+                               llvm::MDNode *oldMd,
+                               llvm::ArrayRef<unsigned> keptOldIndices) {
+  if (oldMd == nullptr) {
+    return nullptr;
+  }
+  llvm::DenseMap<unsigned, unsigned> newIndexByOldIndex;
+  for (unsigned newIndex = 0; newIndex < keptOldIndices.size(); ++newIndex) {
+    newIndexByOldIndex.try_emplace(keptOldIndices[newIndex], newIndex);
+  }
+  llvm::SmallVector<llvm::Metadata *, 8> newEntries;
+  for (llvm::Metadata *operand : oldMd->operands()) {
+    auto *entry = llvm::dyn_cast_or_null<llvm::MDNode>(operand);
+    if (entry == nullptr || entry->getNumOperands() == 0) {
+      continue;
+    }
+    auto *indexConstant =
+        llvm::dyn_cast_or_null<llvm::ConstantAsMetadata>(entry->getOperand(0));
+    auto *indexInteger =
+        indexConstant == nullptr
+            ? nullptr
+            : llvm::dyn_cast_or_null<llvm::ConstantInt>(
+                  indexConstant->getValue());
+    if (indexInteger == nullptr) {
+      continue;
+    }
+    unsigned oldIndex =
+        static_cast<unsigned>(indexInteger->getZExtValue());
+    auto position = newIndexByOldIndex.find(oldIndex);
+    if (position == newIndexByOldIndex.end()) {
+      continue;
+    }
+    llvm::SmallVector<llvm::Metadata *, 8> fields;
+    fields.push_back(llvm::ConstantAsMetadata::get(
+        llvm::ConstantInt::get(llvm::Type::getInt32Ty(context),
+                               position->second)));
+    for (unsigned index = 1; index < entry->getNumOperands(); ++index) {
+      fields.push_back(entry->getOperand(index).get());
+    }
+    newEntries.push_back(llvm::MDNode::get(context, fields));
+  }
+  if (newEntries.empty()) {
+    return nullptr;
+  }
+  return llvm::MDNode::get(context, newEntries);
+}
+
 std::vector<llvm::CallInst *>
 collectCallSitesStable(
     const llvm::Function &callee,
@@ -179,8 +227,19 @@ bool rewriteCandidateFunction(
                                                  newFunction);
   newFunction->takeName(&function);
   newFunction->copyMetadata(&function, 0);
-  if (newReturn->isVoidTy()) {
-    newFunction->setMetadata("notdec.register.returns", nullptr);
+  if (returnTypeChanged) {
+    newFunction->setMetadata(
+        "notdec.register.returns",
+        remapRegisterInterfaceMetadata(
+            context, function.getMetadata("notdec.register.returns"),
+            keptReturnFields));
+  }
+  if (keptParams.size() != oldArgCount) {
+    newFunction->setMetadata(
+        "notdec.register.params",
+        remapRegisterInterfaceMetadata(
+            context, function.getMetadata("notdec.register.params"),
+            keptParams));
   }
   newFunction->splice(newFunction->end(), &function);
 
