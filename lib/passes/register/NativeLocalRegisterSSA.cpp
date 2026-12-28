@@ -2403,6 +2403,118 @@ parseVarArgTailInputsMetadata(const llvm::CallBase &call) {
   return slots;
 }
 
+// 汇总外部声明形状与间接调用输入槽，并把结果挂到模块 metadata 上。V7 与
+// legacy 两条路径共用同一份实现，避免接线语义漂移。
+void finalizeExternalAndIndirectCallShapes(
+    llvm::Module &module,
+    const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
+    const NativeRegisterSummary &summary,
+    const std::set<std::string> &inferredExternalCallees,
+    const NativeExternalCallShapeMap &externalShapes,
+    const NativeExternalCallsiteShapeMap &externalCallsiteShapes,
+    llvm::ArrayRef<NativeCallsiteHint> callsiteHints,
+    std::map<std::string, NativeExternalCallShape, std::less<>>
+        &inferredDeclarationShapes,
+    std::map<const llvm::CallBase *,
+             std::vector<NativeRegisterCallInputSlot>> &indirectInputs) {
+  // 未命中逐点 shape 的未知外部 callee 用声明的统一固定前缀；变参声明
+  // 的固定前缀取“元数恰好等于 FixedArgs”的调用点证据，保留整数/浮点槽的
+  // 真实寄存器顺序（不能只按 untyped integer 槽猜）。
+  // 按模块顺序单次扫描调用点，建立 (callee, fixed arity) -> 首个 callsite
+  // shape 的索引，避免每个变参声明都重扫整个模块指令流（O(V·I)）。
+  std::unordered_map<
+      std::string,
+      std::unordered_map<size_t, const NativeExternalCallShape *>>
+      firstCallsiteShapeByCalleeAndArity;
+  for (llvm::Function &function : module) {
+    if (function.isDeclaration()) {
+      continue;
+    }
+    for (llvm::Instruction &inst : llvm::instructions(function)) {
+      auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+      if (call == nullptr) {
+        continue;
+      }
+      llvm::Function *called = call->getCalledFunction();
+      if (called == nullptr) {
+        continue;
+      }
+      auto callsiteIt = externalCallsiteShapes.find(call);
+      if (callsiteIt == externalCallsiteShapes.end()) {
+        continue;
+      }
+      auto &byArity =
+          firstCallsiteShapeByCalleeAndArity[called->getName().str()];
+      byArity.emplace(callsiteIt->second.Inputs.size(),
+                      &callsiteIt->second);
+    }
+  }
+  for (const std::string &callee : inferredExternalCallees) {
+    NativeExternalCallShape shape;
+    auto declarationIt = externalShapes.find(callee);
+    if (declarationIt != externalShapes.end()) {
+      shape = declarationIt->second;
+    }
+    if (shape.VarArg) {
+      auto calleeIt = firstCallsiteShapeByCalleeAndArity.find(callee);
+      if (calleeIt != firstCallsiteShapeByCalleeAndArity.end()) {
+        auto callsiteIt =
+            calleeIt->second.find(static_cast<size_t>(shape.FixedArgs));
+        if (callsiteIt != calleeIt->second.end()) {
+          shape.Inputs = callsiteIt->second->Inputs;
+        }
+      }
+    }
+    inferredDeclarationShapes.emplace(callee, std::move(shape));
+  }
+  if (!inferredDeclarationShapes.empty()) {
+    attachNativeExternalInputMetadata(module, inferredDeclarationShapes);
+  }
+
+  // 间接调用没有 callee Function 对象。复用旧路径已经验证过的逐调用点证据
+  // 推断（LocalDefinition / ForwardedEntry / CallClobber 分类），把结果同时交给
+  // builder（只对本调用点推断出的槽生成 call_in）和接口重建（按同一份槽列表
+  // 构造类型化函数指针调用）。空列表也要记录：它表示这个调用点推断为 0 参，
+  // 不能退回“所有 ABI 证据槽”的盲采集。
+  inferIndirectCallInputs(summary, indirectInputs);
+  for (const NativeRegisterExternalCallsite &callsite :
+       summary.ExternalCallsites) {
+    if (callsite.Call == nullptr || !callsite.Indirect ||
+        callsite.Kind != NativeRegisterExternalCallsiteKind::UnknownExternal) {
+      continue;
+    }
+    indirectInputs.emplace(callsite.Call,
+                           std::vector<NativeRegisterCallInputSlot>{});
+  }
+  // 用户显式给出的间接调用输入槽覆盖静态推断：空列表同样合法（0 参）。
+  for (llvm::Function &function : module) {
+    if (function.isDeclaration()) {
+      continue;
+    }
+    for (llvm::Instruction &inst : llvm::instructions(function)) {
+      auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+      if (call == nullptr) {
+        continue;
+      }
+      const NativeCallsiteHint *hint = findCallsiteHint(*call, callsiteHints);
+      if (hint == nullptr || !hint->Indirect || !hint->Params.has_value()) {
+        continue;
+      }
+      std::vector<NativeRegisterCallInputSlot> slots;
+      for (const NativeRegisterSlotSpec &spec : *hint->Params) {
+        std::optional<NativeRegisterCallInputSlot> slot =
+            callInputSlotForHintParam(spec, units, module);
+        if (slot) {
+          slots.push_back(std::move(*slot));
+        }
+      }
+      indirectInputs[call] = std::move(slots);
+    }
+  }
+  warnUnmatchedCallsiteHints(module, callsiteHints);
+  attachNativeIndirectInputMetadata(module, indirectInputs);
+}
+
 } // namespace
 
 NativeLocalRegisterSSASummary
@@ -2641,98 +2753,15 @@ runNativeLocalRegisterSSA(llvm::Module &module,
       }
     }
 
-    std::unordered_map<
-        std::string,
-        std::unordered_map<size_t, const NativeExternalCallShape *>>
-        firstCallsiteShapeByCalleeAndArity;
-    for (llvm::Function &function : module) {
-      if (function.isDeclaration()) {
-        continue;
-      }
-      for (llvm::Instruction &inst : llvm::instructions(function)) {
-        auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
-        if (call == nullptr) {
-          continue;
-        }
-        llvm::Function *called = call->getCalledFunction();
-        if (called == nullptr) {
-          continue;
-        }
-        auto callsiteIt = externalCallsiteShapes.find(call);
-        if (callsiteIt == externalCallsiteShapes.end()) {
-          continue;
-        }
-        auto &byArity =
-            firstCallsiteShapeByCalleeAndArity[called->getName().str()];
-        byArity.emplace(callsiteIt->second.Inputs.size(),
-                        &callsiteIt->second);
-      }
-    }
     std::map<std::string, NativeExternalCallShape, std::less<>>
         inferredDeclarationShapes;
-    for (const std::string &callee : inferredExternalCallees) {
-      NativeExternalCallShape shape;
-      auto declarationIt = externalShapes.find(callee);
-      if (declarationIt != externalShapes.end()) {
-        shape = declarationIt->second;
-      }
-      if (shape.VarArg) {
-        auto calleeIt = firstCallsiteShapeByCalleeAndArity.find(callee);
-        if (calleeIt != firstCallsiteShapeByCalleeAndArity.end()) {
-          auto callsiteIt =
-              calleeIt->second.find(static_cast<size_t>(shape.FixedArgs));
-          if (callsiteIt != calleeIt->second.end()) {
-            shape.Inputs = callsiteIt->second->Inputs;
-          }
-        }
-      }
-      inferredDeclarationShapes.emplace(callee, std::move(shape));
-    }
-    if (!inferredDeclarationShapes.empty()) {
-      attachNativeExternalInputMetadata(module, inferredDeclarationShapes);
-    }
-
     std::map<const llvm::CallBase *,
              std::vector<NativeRegisterCallInputSlot>>
         indirectInputs;
-    inferIndirectCallInputs(evidenceSummary, indirectInputs);
-    for (const NativeRegisterExternalCallsite &callsite :
-         evidenceSummary.ExternalCallsites) {
-      if (callsite.Call == nullptr || !callsite.Indirect ||
-          callsite.Kind !=
-              NativeRegisterExternalCallsiteKind::UnknownExternal) {
-        continue;
-      }
-      indirectInputs.emplace(callsite.Call,
-                             std::vector<NativeRegisterCallInputSlot>{});
-    }
-    for (llvm::Function &function : module) {
-      if (function.isDeclaration()) {
-        continue;
-      }
-      for (llvm::Instruction &inst : llvm::instructions(function)) {
-        auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
-        if (call == nullptr) {
-          continue;
-        }
-        const NativeCallsiteHint *hint =
-            findCallsiteHint(*call, options.CallsiteHints);
-        if (hint == nullptr || !hint->Indirect || !hint->Params.has_value()) {
-          continue;
-        }
-        std::vector<NativeRegisterCallInputSlot> slots;
-        for (const NativeRegisterSlotSpec &spec : *hint->Params) {
-          std::optional<NativeRegisterCallInputSlot> slot =
-              callInputSlotForHintParam(spec, units, module);
-          if (slot) {
-            slots.push_back(std::move(*slot));
-          }
-        }
-        indirectInputs[call] = std::move(slots);
-      }
-    }
-    warnUnmatchedCallsiteHints(module, options.CallsiteHints);
-    attachNativeIndirectInputMetadata(module, indirectInputs);
+    finalizeExternalAndIndirectCallShapes(
+        module, units, evidenceSummary, inferredExternalCallees,
+        externalShapes, externalCallsiteShapes, options.CallsiteHints,
+        inferredDeclarationShapes, indirectInputs);
 
     // FIRST: external/indirect callsites 的 call_in 候选先按精确槽集合裁剪。
     // 之后内部 vararg 的固定前缀效应摘要才能看到已经裁剪干净的外部/间接
@@ -3032,108 +3061,15 @@ runNativeLocalRegisterSSA(llvm::Module &module,
     }
   }
 
-  // 未命中逐点 shape 的未知外部 callee 用声明的统一固定前缀；变参声明
-  // 的固定前缀取“元数恰好等于 FixedArgs”的调用点证据，保留整数/浮点槽的
-  // 真实寄存器顺序（不能只按 untyped integer 槽猜）。
-  // 按模块顺序单次扫描调用点，建立 (callee, fixed arity) -> 首个 callsite
-  // shape 的索引，避免每个变参声明都重扫整个模块指令流（O(V·I)）。
-  std::unordered_map<
-      std::string,
-      std::unordered_map<size_t, const NativeExternalCallShape *>>
-      firstCallsiteShapeByCalleeAndArity;
-  for (llvm::Function &function : module) {
-    if (function.isDeclaration()) {
-      continue;
-    }
-    for (llvm::Instruction &inst : llvm::instructions(function)) {
-      auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
-      if (call == nullptr) {
-        continue;
-      }
-      llvm::Function *called = call->getCalledFunction();
-      if (called == nullptr) {
-        continue;
-      }
-      auto callsiteIt = externalCallsiteShapes.find(call);
-      if (callsiteIt == externalCallsiteShapes.end()) {
-        continue;
-      }
-      auto &byArity =
-          firstCallsiteShapeByCalleeAndArity[called->getName().str()];
-      byArity.emplace(callsiteIt->second.Inputs.size(),
-                      &callsiteIt->second);
-    }
-  }
   std::map<std::string, NativeExternalCallShape, std::less<>>
       inferredDeclarationShapes;
-  for (const std::string &callee : inferredExternalCallees) {
-    NativeExternalCallShape shape;
-    auto declarationIt = externalShapes.find(callee);
-    if (declarationIt != externalShapes.end()) {
-      shape = declarationIt->second;
-    }
-    if (shape.VarArg) {
-      auto calleeIt = firstCallsiteShapeByCalleeAndArity.find(callee);
-      if (calleeIt != firstCallsiteShapeByCalleeAndArity.end()) {
-        auto callsiteIt =
-            calleeIt->second.find(static_cast<size_t>(shape.FixedArgs));
-        if (callsiteIt != calleeIt->second.end()) {
-          shape.Inputs = callsiteIt->second->Inputs;
-        }
-      }
-    }
-    inferredDeclarationShapes.emplace(callee, std::move(shape));
-  }
-  if (!inferredDeclarationShapes.empty()) {
-    attachNativeExternalInputMetadata(module, inferredDeclarationShapes);
-  }
-
-  // 间接调用没有 callee Function 对象。复用旧路径已经验证过的逐调用点证据
-  // 推断（LocalDefinition / ForwardedEntry / CallClobber 分类），把结果同时交给
-  // builder（只对本调用点推断出的槽生成 call_in）和接口重建（按同一份槽列表
-  // 构造类型化函数指针调用）。空列表也要记录：它表示这个调用点推断为 0 参，
-  // 不能退回“所有 ABI 证据槽”的盲采集。
   std::map<const llvm::CallBase *,
            std::vector<NativeRegisterCallInputSlot>>
       indirectInputs;
-  inferIndirectCallInputs(preSummary, indirectInputs);
-  for (const NativeRegisterExternalCallsite &callsite :
-       preSummary.ExternalCallsites) {
-    if (callsite.Call == nullptr || !callsite.Indirect ||
-        callsite.Kind != NativeRegisterExternalCallsiteKind::UnknownExternal) {
-      continue;
-    }
-    indirectInputs.emplace(callsite.Call,
-                           std::vector<NativeRegisterCallInputSlot>{});
-  }
-  // 用户显式给出的间接调用输入槽覆盖静态推断：空列表同样合法（0 参）。
-  for (llvm::Function &function : module) {
-    if (function.isDeclaration()) {
-      continue;
-    }
-    for (llvm::Instruction &inst : llvm::instructions(function)) {
-      auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
-      if (call == nullptr) {
-        continue;
-      }
-      const NativeCallsiteHint *hint =
-          findCallsiteHint(*call, options.CallsiteHints);
-      if (hint == nullptr || !hint->Indirect || !hint->Params.has_value()) {
-        continue;
-      }
-      std::vector<NativeRegisterCallInputSlot> slots;
-      for (const NativeRegisterSlotSpec &spec : *hint->Params) {
-        std::optional<NativeRegisterCallInputSlot> slot =
-            callInputSlotForHintParam(spec, units, module);
-        if (slot) {
-          slots.push_back(std::move(*slot));
-        }
-      }
-      indirectInputs[call] = std::move(slots);
-    }
-  }
-  warnUnmatchedCallsiteHints(module, options.CallsiteHints);
-  attachNativeIndirectInputMetadata(module, indirectInputs);
+  finalizeExternalAndIndirectCallShapes(
+      module, units, preSummary, inferredExternalCallees, externalShapes,
+      externalCallsiteShapes, options.CallsiteHints, inferredDeclarationShapes,
+      indirectInputs);
 
   // preSummary 是在形状推断之前算的：那时未知外部/间接调用还没有 Inputs，
   // 只穿过寄存器把入口参数透传给它们的内部包装函数（hexx64 的

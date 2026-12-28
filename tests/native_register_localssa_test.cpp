@@ -9,6 +9,7 @@
 #include "llvm/Support/ModRef.h"
 #include "llvm/ADT/DenseSet.h"
 
+#include <chrono>
 #include <map>
 #include <string>
 
@@ -9256,6 +9257,107 @@ bool testTruncateKnownAndDerivedNoReturnCallsIdempotent() {
                    "module failed verifier after noreturn idempotence test");
 }
 
+// 深互递归 SCC 收敛：64 个函数构成一个调用环，每个函数都有入口读、
+// 本地定义和透传出口。求解器必须快速收敛且结果与浅环一致，不能因 SCC
+// 反复重排而挂死或产生非保守错误掩码。
+bool testLocalSsaEffectSummaryDeepMutuallyRecursiveSccConverges() {
+  constexpr unsigned kCycleSize = 64;
+  llvm::LLVMContext context;
+  llvm::Module module("ssa-effect-deep-recursive-scc", context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAbi(module);
+  llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+
+  std::vector<llvm::Function *> functions;
+  functions.reserve(kCycleSize);
+  for (unsigned index = 0; index < kCycleSize; ++index) {
+    functions.push_back(llvm::Function::Create(
+        voidType, llvm::GlobalValue::InternalLinkage,
+        "deep_scc_" + std::to_string(index), module));
+  }
+
+  auto emitRdiCall = [&](llvm::IRBuilder<> &builder, llvm::Function *callee,
+                         llvm::Value *pre, llvm::StringRef suffix) {
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn, rdi,
+        i64Type, 64, 0, pre, std::string(suffix) + ".call_in",
+        /*callsiteId=*/1);
+    llvm::CallInst *call = builder.CreateCall(callee);
+    notdec::bin2llvm::setNativeRegisterCallsiteId(*call, 1);
+    return notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallOut, rdi,
+        i64Type, 64, 0, pre, std::string(suffix) + ".call_out",
+        /*callsiteId=*/1);
+  };
+
+  for (unsigned index = 0; index < kCycleSize; ++index) {
+    llvm::Function *function = functions[index];
+    llvm::Function *callee = functions[(index + 1) % kCycleSize];
+    std::string suffix = "deep" + std::to_string(index);
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", function));
+    llvm::Value *entryRdi = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, rdi,
+        i64Type, 64, 0, nullptr, suffix + ".RDI.entry");
+    llvm::Value *sum = builder.CreateAdd(
+        entryRdi, llvm::ConstantInt::get(i64Type, index + 1),
+        suffix + ".sum");
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, rax,
+        i64Type, 64, 0, sum, suffix + ".RAX.exit");
+    llvm::Value *post = emitRdiCall(builder, callee, entryRdi, suffix);
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, rdi,
+        i64Type, 64, 0, post, suffix + ".RDI.exit");
+    builder.CreateRetVoid();
+  }
+
+  notdec::bin2llvm::RegisterUnitMap units =
+      notdec::bin2llvm::collectRegisterUnits(module);
+  notdec::bin2llvm::AbiFacts abi =
+      notdec::bin2llvm::collectAbiFacts(module, units);
+  notdec::bin2llvm::LocalSsaEffectSummaryOptions options;
+  const auto start = std::chrono::steady_clock::now();
+  std::map<llvm::Function *, notdec::bin2llvm::FunctionSummaryFacts> facts =
+      notdec::bin2llvm::computeLocalSsaEffectSummary(module, units, abi,
+                                                     options);
+  const auto elapsedMs =
+      std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::steady_clock::now() - start)
+          .count();
+
+  bool ok = expect(elapsedMs < 1000,
+                   "deep mutually recursive SCC took too long to converge");
+  for (unsigned index = 0; index < kCycleSize; ++index) {
+    std::string name = "deep_scc_" + std::to_string(index);
+    ok &= expectLocalSsaRegister(facts, name, "RDI", 0, ~0ULL, ~0ULL,
+                                 "deep scc RDI passthrough");
+    ok &= expectLocalSsaRegister(facts, name, "RAX", ~0ULL, 0, 0,
+                                 "deep scc RAX local def");
+  }
+
+  notdec::bin2llvm::attachLocalSsaEffectSummaryMetadata(
+      module, facts, units, abi, options.IgnoredRegisters);
+  for (unsigned index = 0; index < kCycleSize; ++index) {
+    std::string name = "deep_scc_" + std::to_string(index);
+    llvm::Function *rewritten = module.getFunction(name);
+    ok &= expect(rewritten != nullptr, "deep scc rewritten function missing");
+    if (rewritten != nullptr) {
+      ok &= expect(localSsaMetadataHasRegister(
+                       *rewritten, "notdec.register.summary.may_use_entry",
+                       "RDI"),
+                   "deep scc RDI was not reported as may_use_entry");
+    }
+  }
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after deep recursive SCC test");
+}
+
 } // namespace
 
 int main() {
@@ -9352,5 +9454,6 @@ int main() {
   ok &= testDerivedInternalNoReturnMultiLayerTruncates();
   ok &= testDerivedInternalNoReturnNegativeKeepsReturnPaths();
   ok &= testTruncateKnownAndDerivedNoReturnCallsIdempotent();
+  ok &= testLocalSsaEffectSummaryDeepMutuallyRecursiveSccConverges();
   return ok ? 0 : 1;
 }

@@ -8917,6 +8917,87 @@ bool testConditionalEntryContainmentSkipsAbiInputAndSoundMode() {
   return ok;
 }
 
+// 长 PHI 环收敛：512 个 PHI 首尾相接成环，单个 sink 要求整 i64 被观察位。
+// 被观察位必须沿整条 PHI 环单调传播到入口读，并快速收敛为合法结果。
+bool testLongPhiRingConvergesToEntryDemand() {
+  constexpr unsigned kRingSize = 512;
+  llvm::LLVMContext context;
+  llvm::Module module("demand-long-phi-ring", context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAbi(module);
+  llvm::Type *i1 = llvm::Type::getInt1Ty(context);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  (void)createRegisterGlobal(module, "RSP");
+  auto *condition = new llvm::GlobalVariable(
+      module, i1, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "long_phi_ring_condition");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "long_phi_ring_sink");
+  llvm::Function *root = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false),
+      llvm::GlobalValue::InternalLinkage, "long_phi_ring_root", module);
+  llvm::BasicBlock *entry = llvm::BasicBlock::Create(context, "entry", root);
+  llvm::BasicBlock *loop = llvm::BasicBlock::Create(context, "loop", root);
+  llvm::BasicBlock *done = llvm::BasicBlock::Create(context, "done", root);
+  {
+    llvm::IRBuilder<> entryBuilder(entry);
+    llvm::Value *entryRdi = notdec::bin2llvm::createNativeRegisterBoundary(
+        entryBuilder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, rdi,
+        i64, 64, 0, nullptr, "ring.RDI.entry");
+    entryBuilder.CreateBr(loop);
+    llvm::IRBuilder<> loopBuilder(loop);
+    std::vector<llvm::PHINode *> phis;
+    phis.reserve(kRingSize);
+    for (unsigned index = 0; index < kRingSize; ++index) {
+      phis.push_back(loopBuilder.CreatePHI(
+          i64, 2, "ring.phi." + std::to_string(index)));
+    }
+    for (unsigned index = 0; index < kRingSize; ++index) {
+      llvm::Value *entryValue =
+          index == 0 ? entryRdi
+                     : llvm::ConstantInt::get(i64, index + 1);
+      phis[index]->addIncoming(entryValue, entry);
+      phis[index]->addIncoming(phis[(index + 1) % kRingSize], loop);
+    }
+    loopBuilder.CreateStore(phis.front(), sink);
+    llvm::Value *take = loopBuilder.CreateLoad(i1, condition, "take");
+    loopBuilder.CreateCondBr(take, loop, done);
+    llvm::IRBuilder<> doneBuilder(done);
+    doneBuilder.CreateRetVoid();
+  }
+  overrideRegisterSummaryMasks(*root, "RDI", llvm::APInt::getAllOnes(64),
+                               llvm::APInt::getAllOnes(64),
+                               llvm::APInt::getAllOnes(64));
+  const auto start = std::chrono::steady_clock::now();
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+  const auto elapsedMs =
+      std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::steady_clock::now() - start)
+          .count();
+  const auto *facts = functionFacts(summary, "long_phi_ring_root");
+  bool ok = expect(facts != nullptr, "long phi ring facts missing");
+  ok &= expect(summary.IrUnchanged,
+               "long phi ring analysis modified the module");
+  if (facts != nullptr) {
+    const auto *rdiFacts = registerFacts(*facts, "RDI");
+    ok &= expect(rdiFacts != nullptr, "long phi ring RDI facts missing");
+    ok &= expect(rdiFacts != nullptr &&
+                     maskEquals(rdiFacts->EntryDemanded, 64, ~0ULL),
+                 "long phi ring demand did not reach RDI entry read");
+  }
+  const auto *shape = functionShape(summary, "long_phi_ring_root");
+  ok &= expect(shape != nullptr && shape->ParamWidths.count("RDI") != 0 &&
+                   shape->ParamWidths.at("RDI") == 64,
+               "long phi ring did not build its i64 RDI parameter");
+  ok &= expect(elapsedMs < 1000,
+               "long phi ring took too long to converge");
+  return ok && verifyOk(module,
+                        "module failed verifier after long phi ring test");
+}
+
 } // namespace
 
 int main() {
@@ -9032,5 +9113,6 @@ int main() {
   ok &= testUnconditionalNonAbiEntryR10KeepsParam();
   ok &= testAllBranchNonAbiEntryR10KeepsParam();
   ok &= testConditionalEntryContainmentSkipsAbiInputAndSoundMode();
+  ok &= testLongPhiRingConvergesToEntryDemand();
   return ok ? 0 : 1;
 }

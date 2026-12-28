@@ -740,6 +740,7 @@ struct ReverseEvaluator {
   std::set<Key, KeyLess> Discovered;
   std::set<Key, KeyLess> InWorklist;
   std::deque<Key> Worklist;
+  bool Overflowed = false;
 
   static constexpr uint64_t MaxBitOffset = 1024;
 
@@ -780,6 +781,10 @@ struct ReverseEvaluator {
   EvalResult evalWithMask(llvm::Value *value, uint64_t offset,
                           const llvm::APInt &mask) {
     EvalResult full = evalFull(value, offset);
+    if (Overflowed) {
+      unsigned width = valueWidth(value);
+      return EvalResult{allOnes(width), allOnes(width)};
+    }
     unsigned width = mask.getBitWidth();
     if (full.Def.getBitWidth() != width || full.Entry.getBitWidth() != width) {
       if (width == 0) {
@@ -1136,7 +1141,17 @@ struct ReverseEvaluator {
   }
 
   void runWorklist() {
+    constexpr size_t kMaxReverseSteps = 262144;
+    if (Overflowed) {
+      return;
+    }
+    size_t steps = 0;
     while (!Worklist.empty()) {
+      if (++steps > kMaxReverseSteps) {
+        Overflowed = true;
+        Worklist.clear();
+        return;
+      }
       Key key = Worklist.front();
       Worklist.pop_front();
       InWorklist.erase(key);
@@ -1178,6 +1193,9 @@ struct ReverseEvaluator {
       discover(key);
     }
     runWorklist();
+    if (Overflowed) {
+      return EvalResult{allOnes(width), allOnes(width)};
+    }
     auto it = State.find(key);
     if (it == State.end()) {
       return zeroResult(width);
@@ -1743,9 +1761,16 @@ struct ForwardState {
   }
 
   void run() {
+    constexpr size_t kMaxForwardSteps = 262144;
     unsigned entryWidth = valueWidth(Entry.Call);
     push(Entry.Call, 0, allOnes(entryWidth));
+    size_t steps = 0;
     while (!Worklist.empty()) {
+      if (++steps > kMaxForwardSteps) {
+        UseMask = allOnes(GlobalWidth);
+        Worklist.clear();
+        return;
+      }
       WorkItem item = Worklist.back();
       Worklist.pop_back();
       if (!maskNonZero(item.Mask)) {
@@ -2006,7 +2031,15 @@ void SummarySolver::solve() {
       inWorklist.insert(function);
     }
     std::map<llvm::Function *, unsigned> solveRounds;
+    const size_t maxSccSteps =
+        std::max<size_t>(component.size() * 16, 128);
+    size_t sccSteps = 0;
+    bool sccOverflow = false;
     while (!worklist.empty()) {
+      if (++sccSteps > maxSccSteps) {
+        sccOverflow = true;
+        break;
+      }
       llvm::Function *function = worklist.front();
       worklist.pop_front();
       inWorklist.erase(function);
@@ -2028,6 +2061,22 @@ void SummarySolver::solve() {
       for (llvm::Function *caller : callersIt->second) {
         if (inWorklist.insert(caller).second) {
           worklist.push_back(caller);
+        }
+      }
+    }
+    if (sccOverflow) {
+      for (llvm::Function *function : component) {
+        FunctionEffect &effect = Effects[function];
+        for (const RegisterUnit *unitPtr : unitsInNameOrder(Units)) {
+          if (isIgnored(*unitPtr)) {
+            continue;
+          }
+          unsigned width = registerWidth(unitPtr->Global);
+          if (width == 0) {
+            continue;
+          }
+          effect.Registers[unitPtr->Global] =
+              CellMasks{allOnes(width), allOnes(width), allOnes(width)};
         }
       }
     }

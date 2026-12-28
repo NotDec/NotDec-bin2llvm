@@ -907,7 +907,17 @@ public:
   NativeRegisterDemandSummary run() {
     countInstructions(beforeInstructionCount, beforeMetadataCount);
     initializeObservations();
+    const uint64_t maxDemandSteps = std::max<uint64_t>(
+        2000000ULL, static_cast<uint64_t>(Module.size()) * 8192ULL);
+    uint64_t demandSteps = 0;
     while (!Worklist.empty()) {
+      if (++demandSteps > maxDemandSteps) {
+        llvm::errs()
+            << "warning: register-demand-analysis exceeded worklist step "
+               "limit ("
+            << maxDemandSteps << "); stopping with partial facts\n";
+        break;
+      }
       llvm::Value *value = Worklist.front();
       Worklist.pop_front();
       InWorklist.erase(value);
@@ -7709,7 +7719,12 @@ private:
 
     setState(&entryNode, directState());
     visited.insert(&entryNode);
+    constexpr size_t kMaxContainmentSteps = 8192;
+    size_t containmentSteps = 0;
     while (!worklist.empty()) {
+      if (++containmentSteps > kMaxContainmentSteps) {
+        return cacheAndReturn(false);
+      }
       const llvm::Value *value = worklist.pop_back_val();
       inWorklist.erase(value);
       for (const llvm::Use &use : value->uses()) {
