@@ -7154,23 +7154,6 @@ bool testPruneUnselectedLocalCallInsRemovesOnlyExtraSlots() {
          verifyOk(module, "module failed verifier after prune call_in test");
 }
 
-struct ScopedV7SingleEngineEnv {
-  std::optional<std::string> Previous;
-  ScopedV7SingleEngineEnv() {
-    if (const char *value = ::getenv("NOTDEC_LEGACY_SUMMARY")) {
-      Previous = value;
-    }
-    ::unsetenv("NOTDEC_LEGACY_SUMMARY");
-  }
-  ~ScopedV7SingleEngineEnv() {
-    if (Previous.has_value()) {
-      ::setenv("NOTDEC_LEGACY_SUMMARY", Previous->c_str(), 1);
-    } else {
-      ::unsetenv("NOTDEC_LEGACY_SUMMARY");
-    }
-  }
-};
-
 void attachV7SingleEngineAbi(llvm::Module &module) {
   notdec::bin2llvm::NativeAbiSpec abi;
   abi.PrototypeName = "__v7_single_engine_test";
@@ -7250,7 +7233,6 @@ bool v7InputsTextHasUnit(const std::string &text, llvm::StringRef unit) {
 }
 
 bool testV7SingleEngineEndToEndInternalAndExternalCalls() {
-  ScopedV7SingleEngineEnv env;
   llvm::LLVMContext context;
   llvm::Module module("v7-single-engine-e2e-internal-external", context);
   module.setDataLayout("e-p:64:64");
@@ -7415,7 +7397,6 @@ bool testV7SingleEngineEndToEndInternalAndExternalCalls() {
 }
 
 bool testV7SingleEngineEndToEndIndirectAndFloatArgs() {
-  ScopedV7SingleEngineEnv env;
   llvm::LLVMContext context;
   llvm::Module module("v7-single-engine-e2e-indirect-float", context);
   module.setDataLayout("e-p:64:64");
@@ -7726,7 +7707,6 @@ bool testLocalSsaEffectSummaryNativeFrameKeepNotEscape() {
 // 一个函数里的 float constant 写不能通过模块级 FloatWrittenValues 污染
 // 另一个函数里的同名 integer constant 0。
 bool testV7SingleEngineFloatConstantWriteDoesNotLeakAcrossFunctions() {
-  ScopedV7SingleEngineEnv env;
   llvm::LLVMContext context;
   llvm::Module module("v7-float-constant-no-leak", context);
   module.setDataLayout("e-p:64:64");
@@ -8001,7 +7981,6 @@ bool testLocalSsaEffectSummarySplit32RestoreNotEntryUse() {
 // LocalDefinition(ExplicitCopy=true)，不能因 copy-prop 被误判成
 // ForwardedEntry 而丢掉实参。
 bool testV7SingleEngineExplicitCopyPreservesArgument() {
-  ScopedV7SingleEngineEnv env;
   llvm::LLVMContext context;
   llvm::Module module("v7-explicit-copy-arg", context);
   module.setDataLayout("e-p:64:64");
@@ -8298,7 +8277,6 @@ void attachTestAArch64SummaryAbi(llvm::Module &module) {
 // KnownVarArg 外部调用的候选尾参槽（open(path, 0) 的 RDX）没有被调用点
 // 触碰时，Phase 1 必须把候选 call_in 裁掉，不能留成真实外部变参实参。
 bool testV7SingleEngineKnownVarArgPrunesUntouchedTailSlot() {
-  ScopedV7SingleEngineEnv env;
   llvm::LLVMContext context;
   llvm::Module module("v7-known-vararg-prune-rdx", context);
   module.setDataLayout("e-p:64:64");
@@ -8389,7 +8367,6 @@ bool testV7SingleEngineKnownVarArgPrunesUntouchedTailSlot() {
 // 但 open(path, 0) 所在主路径并未触碰 @RDX：range 拆分不能把 @RDX 误判为
 // CallerInput，open 的候选尾参 call_in 必须被裁掉。
 bool testV7SingleEngineRangeSplitUntouchedRdxNotCallerInput() {
-  ScopedV7SingleEngineEnv env;
   llvm::LLVMContext context;
   llvm::Module module("v7-range-split-untouched-rdx", context);
   module.setDataLayout("e-p:64:64");
@@ -8501,7 +8478,6 @@ bool testV7SingleEngineRangeSplitUntouchedRdxNotCallerInput() {
 // 候选 call_in(@x4..@x7, %x4.entry) 不能互相把候选 owner 数放大成
 // CallerInput，尾槽必须全部裁掉。
 bool testV7SingleEngineTwoVarArgCallsDoNotAmplifyUntouchedTail() {
-  ScopedV7SingleEngineEnv env;
   llvm::LLVMContext context;
   llvm::Module module("v7-two-vararg-untouched-tail", context);
   module.setDataLayout("e-p:64:64");
@@ -8916,7 +8892,6 @@ bool testLocalSsaEffectSummaryDisjointOrFrameRestore() {
 // 寄存器 RBX 后调用 die() 再坠入公共 ret，分支 B 正常恢复 RBX。若不在局部
 // SSA 前截断分支 A，未恢复的常数会沿 phi 污染出口并破坏 RBX 的 preserves。
 bool testDerivedInternalNoReturnSingleLayerTruncatesAndPreserves() {
-  ScopedV7SingleEngineEnv env;
   llvm::LLVMContext context;
   llvm::Module module("local-ssa-derived-noreturn-single", context);
   module.setDataLayout("e-p:64:64");
@@ -9021,7 +8996,6 @@ bool testDerivedInternalNoReturnSingleLayerTruncatesAndPreserves() {
 // 多层传递内部 noreturn：caller -> wrap_die -> die -> @exit，两层内部函数
 // 都应获 NoReturn，且 caller 在调用 wrap_die 后截断为 unreachable。
 bool testDerivedInternalNoReturnMultiLayerTruncates() {
-  ScopedV7SingleEngineEnv env;
   llvm::LLVMContext context;
   llvm::Module module("local-ssa-derived-noreturn-multi", context);
   module.setDataLayout("e-p:64:64");
@@ -9096,7 +9070,6 @@ bool testDerivedInternalNoReturnMultiLayerTruncates() {
 
 // 负例：任一可达路径仍能 ret 的内部函数绝不能被标 NoReturn 或截断调用者。
 bool testDerivedInternalNoReturnNegativeKeepsReturnPaths() {
-  ScopedV7SingleEngineEnv env;
   llvm::LLVMContext context;
   llvm::Module module("local-ssa-derived-noreturn-negative", context);
   module.setDataLayout("e-p:64:64");
@@ -9187,7 +9160,6 @@ bool testDerivedInternalNoReturnNegativeKeepsReturnPaths() {
 // truncateKnownAndDerivedNoReturnCalls 必须立即返回 false（0 空转），
 // 不能把已经紧跟 unreachable 的 noreturn 调用点重复计入 work。
 bool testTruncateKnownAndDerivedNoReturnCallsIdempotent() {
-  ScopedV7SingleEngineEnv env;
   llvm::LLVMContext context;
   llvm::Module module("local-ssa-truncate-noreturn-idempotent", context);
   module.setDataLayout("e-p:64:64");

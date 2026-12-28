@@ -216,21 +216,6 @@ if (BUILD_TESTING)
       native_register_read_provenance_test
   )
 
-  add_executable(native_interface_materialize_test
-    tests/native_interface_materialize_test.cpp
-  )
-
-  target_link_libraries(native_interface_materialize_test
-    PRIVATE
-      notdec-bin2llvm-core
-  )
-
-  add_test(
-    NAME notdec.native_interface_materialize
-    COMMAND
-      native_interface_materialize_test
-  )
-
   add_executable(native_rodata_materialize_test
     tests/native_rodata_materialize_test.cpp
   )
@@ -259,21 +244,6 @@ if (BUILD_TESTING)
     NAME notdec.native_jumptable_switch
     COMMAND
       native_jumptable_switch_test
-  )
-
-  add_executable(native_interface_closure_test
-    tests/native_interface_closure_test.cpp
-  )
-
-  target_link_libraries(native_interface_closure_test
-    PRIVATE
-      notdec-bin2llvm-core
-  )
-
-  add_test(
-    NAME notdec.native_interface_closure
-    COMMAND
-      native_interface_closure_test
   )
 
   add_executable(native_spill_reload_forward_test

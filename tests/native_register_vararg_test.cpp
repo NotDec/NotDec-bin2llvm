@@ -1,5 +1,4 @@
 #include "RegisterTestHarness.h"
-#include "notdec-bin2llvm/passes/register/NativeInterfacePruning.h"
 #include "notdec-bin2llvm/passes/register/NativeLocalRegisterSSA.h"
 #include "notdec-bin2llvm/passes/register/NativeRegisterDemandAnalysis.h"
 #include "notdec-bin2llvm/passes/register/NativeRegisterInterfaceRewrite.h"
@@ -3747,77 +3746,6 @@ bool testInternalVarArgCallsiteKeepsFloatSlotWhenAlNonZero() {
                   "module failed verifier after float internal vararg narrowing");
 }
 
-bool testInterfacePruningDropsUnusedInternalVarArgTail() {
-  llvm::LLVMContext context;
-  llvm::Module module("pruning-unused-internal-vararg", context);
-  llvm::GlobalVariable *r9 = createRegisterGlobal(module, "R9");
-  auto *i64Type = llvm::Type::getInt64Ty(context);
-  auto *ptrType = llvm::PointerType::get(context, 0);
-
-  auto *calleeType =
-      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {i64Type}, true);
-  llvm::Function *callee = llvm::Function::Create(
-      calleeType, llvm::GlobalValue::InternalLinkage, "unused_vararg", module);
-  {
-    llvm::BasicBlock *entry =
-        llvm::BasicBlock::Create(context, "entry", callee);
-    llvm::IRBuilder<> builder(entry);
-    llvm::AllocaInst *va = builder.CreateAlloca(i64Type, nullptr, "va");
-    llvm::Function *vaStart = llvm::Intrinsic::getOrInsertDeclaration(
-        &module, llvm::Intrinsic::vastart, {ptrType});
-    builder.CreateCall(vaStart, {va});
-    llvm::Value *sinkPtr = builder.CreateIntToPtr(callee->getArg(0), ptrType);
-    builder.CreateStore(llvm::ConstantInt::get(i64Type, 7), sinkPtr);
-    builder.CreateRetVoid();
-  }
-
-  auto *callerType =
-      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {i64Type}, false);
-  llvm::Function *caller = llvm::Function::Create(
-      callerType, llvm::GlobalValue::ExternalLinkage, "caller_unused_vararg",
-      module);
-  {
-    llvm::BasicBlock *entry =
-        llvm::BasicBlock::Create(context, "entry", caller);
-    llvm::IRBuilder<> builder(entry);
-    llvm::LoadInst *junk = loadRegister(builder, r9, "R9", "junk_r9");
-    builder.CreateCall(calleeType, callee,
-                       {caller->getArg(0), junk,
-                        llvm::ConstantInt::get(i64Type, 99)});
-    builder.CreateRetVoid();
-  }
-
-  auto pruning = notdec::bin2llvm::analyzeNativeInterface(module);
-  (void)notdec::bin2llvm::materializeNativeInterfaces(module, pruning);
-
-  llvm::Function *rewrittenCaller = module.getFunction("caller_unused_vararg");
-  llvm::CallBase *callsite = nullptr;
-  bool hasR9Load = false;
-  if (rewrittenCaller != nullptr) {
-    for (llvm::Instruction &inst : llvm::instructions(*rewrittenCaller)) {
-      if (auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst)) {
-        if (load->getPointerOperand()->stripPointerCasts() == r9) {
-          hasR9Load = true;
-        }
-      }
-      auto *candidate = llvm::dyn_cast<llvm::CallBase>(&inst);
-      if (candidate != nullptr && candidate->getCalledFunction() != nullptr &&
-          candidate->getCalledFunction()->getName() == "unused_vararg") {
-        callsite = candidate;
-      }
-    }
-  }
-  return expect(pruning.PrunedVarArgTails.count("unused_vararg") != 0,
-                "unused internal vararg callee was not marked for tail pruning") &&
-         expect(callsite != nullptr, "pruned vararg callsite missing") &&
-         expect(callsite->arg_size() == 1,
-                "unused internal vararg tail args were not dropped") &&
-         expect(!hasR9Load,
-                "dead R9 register read survived after pruning vararg tail") &&
-         verifyOk(module,
-                  "module failed verifier after pruning unused vararg tail");
-}
-
 void attachPromotedVarArgLayout(llvm::Function &function, uint64_t fixedGp,
                                 uint64_t saveAreaOffset,
                                 uint64_t vaListOffset) {
@@ -7069,7 +6997,6 @@ int main() {
   ok &= testUnrolledOverflowVaArgChainWithUnmatchedStackLoadIsRejected();
   ok &= testInternalVarArgCallsiteNarrowsIntegerAndZeroAlFloatSlots();
   ok &= testInternalVarArgCallsiteKeepsFloatSlotWhenAlNonZero();
-  ok &= testInterfacePruningDropsUnusedInternalVarArgTail();
   ok &= testWin64O2RegisterVaStartIsRewritten();
   ok &= testWin64OdStackVaStartIsRewritten();
   ok &= testWin64FprintfVaStartIsRewritten();

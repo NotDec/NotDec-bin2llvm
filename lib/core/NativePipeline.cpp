@@ -9,7 +9,6 @@
 #include "notdec-bin2llvm/passes/register/NativeRegisterDemandAnalysis.h"
 #include "notdec-bin2llvm/passes/register/NativeRegisterInterfaceRewrite.h"
 #include "notdec-bin2llvm/passes/register/NativeRegisterFinalCleanup.h"
-#include "notdec-bin2llvm/passes/register/NativeInterfacePruning.h"
 #include "notdec-bin2llvm/passes/register/NativeRegisterPostRewritePeephole.h"
 #include "notdec-bin2llvm/passes/rodata/NativeRodataMaterialize.h"
 #include "notdec-bin2llvm/passes/rodata/NativeJumpTableSwitchIndex.h"
@@ -241,9 +240,7 @@ bool verifyStageOutput(NativePipelineContext &Context, size_t Index,
 
 // --- 各 stage 的执行 --------------------------------------------------------
 
-// 跑"函数级化简"（InstCombine [+BDCE] [+EarlyCSE]）。除了 instcombine stage，
-// interface-pruning 的收敛轮次也复用它：重建函数体之后必须先把新露出的
-// zext/shl/and/or 死位切掉，再裁一次才有收益。
+// 跑"函数级化简"（InstCombine [+BDCE] [+EarlyCSE]）。
 bool runFunctionSimplification(llvm::Module &Module,
                                const std::set<std::string> &Pinned,
                                bool EarlyCSE, bool Bdce,
@@ -336,7 +333,7 @@ bool runLocalRegisterSSAStage(const NativeStageConfig &Stage,
   Options.AttachMetadata = false;
   Options.PrintSummary = Config.PrintSummary;
   Options.RunStandardSimplification = Config.StandardSimplification;
-  Options.UseLiveOutFacts = Config.UseLiveOutFacts;
+  // 旧 `use_live_out_facts` 配置仍可解析，Gen-7 单引擎路径忽略它。
   Options.EnableVarArgRecovery = Config.EnableVarArgRecovery;
   Options.ExternalPrototypesJsonPath =
       Config.ResolvedExternalPrototypes.empty()
@@ -583,109 +580,6 @@ void preserveAddressTakenFunctions(llvm::Module &Module,
 
 } // namespace
 
-bool runInterfacePruningStage(const NativeStageConfig &Stage,
-                             NativePipelineContext &Context, StringRef Path,
-                             std::string &Error) {
-  (void)Path;
-  (void)Error;
-  const NativeInterfacePruningConfig &Config = Stage.InterfacePruning;
-  if (!Config.Enable) {
-    return true;
-  }
-  // sound 模式（register-elimination 写的模块标记）：保留全部通道，不裁剪。
-  if (Context.Module.getNamedMetadata("notdec.sound") != nullptr) {
-    if (Config.Report) {
-      llvm::errs() << "interface pruning: skipped (sound mode)\n";
-    }
-    return true;
-  }
-  NativeInterfacePruningOptions Options;
-  Options.Report = Config.Report;
-  Options.PinnedFunctions = &Context.PinnedFunctions;
-  const unsigned Rounds = std::max(1u, Config.Rounds);
-  NativeInterfacePruningResult Result;
-  NativeInterfaceMaterializeSummary Applied;
-  for (unsigned Round = 0; Round < Rounds; ++Round) {
-    // 第 2 轮起：先把上一轮重建函数体后露出来的死值切掉，再重新分析。
-    if (Round != 0) {
-      runFunctionSimplification(Context.Module, Context.PinnedFunctions,
-                                /*EarlyCSE=*/true, /*Bdce=*/true, {});
-    }
-    Result = analyzeNativeInterface(Context.Module, Options);
-    if (Round != 0) {
-      // 分析已经说明没有可裁的了：不必再重建一次整个模块。
-      size_t Removable = 0;
-      if (Config.RemoveParams) {
-        for (const auto &Entry : Result.UnusedParams) {
-          Removable += Entry.second.size();
-        }
-      }
-      if (Config.RemoveReturns) {
-        for (const auto &Entry : Result.DroppedReturns) {
-          Removable += Entry.second.size();
-        }
-      }
-      if (Removable == 0) {
-        break;
-      }
-    }
-    // 配置开关：不裁返回/形参时，把 kept 集合补全（闭包本身不变）。
-    if (!Config.RemoveReturns) {
-      for (auto &[name, kept] : Result.KeptReturns) {
-        kept.clear();
-        llvm::Function *function = Context.Module.getFunction(name);
-        if (function == nullptr) {
-          continue;
-        }
-        llvm::Type *returnType = function->getReturnType();
-        unsigned fields = 0;
-        if (auto *structType = llvm::dyn_cast<llvm::StructType>(returnType)) {
-          fields = structType->getNumElements();
-        } else if (!returnType->isVoidTy()) {
-          fields = 1;
-        }
-        for (unsigned index = 0; index < fields; ++index) {
-          kept.push_back(index);
-        }
-      }
-    }
-    if (!Config.RemoveParams) {
-      for (auto &[name, kept] : Result.KeptParams) {
-        kept.clear();
-        llvm::Function *function = Context.Module.getFunction(name);
-        if (function == nullptr) {
-          continue;
-        }
-        for (unsigned index = 0; index < function->arg_size(); ++index) {
-          kept.push_back(index);
-        }
-      }
-    }
-    NativeInterfaceMaterializeSummary RoundApplied =
-        materializeNativeInterfaces(Context.Module, Result);
-    Applied.Functions = RoundApplied.Functions;
-    Applied.ParamsRemoved += RoundApplied.ParamsRemoved;
-    Applied.ReturnFieldsRemoved += RoundApplied.ReturnFieldsRemoved;
-    if (Config.Report) {
-      llvm::errs() << "Native interface pruning round " << Round + 1 << ": ";
-      printNativeInterfacePruning(Result, llvm::errs());
-    }
-    // 本轮没有裁掉任何东西：已经收敛，没必要再化简 + 重分析。
-    if (RoundApplied.ParamsRemoved == 0 &&
-        RoundApplied.ReturnFieldsRemoved == 0) {
-      break;
-    }
-  }
-  if (Config.Report) {
-    llvm::errs() << "Native interface materialization: functions="
-                 << Applied.Functions
-                 << " params_removed=" << Applied.ParamsRemoved
-                 << " return_fields_removed=" << Applied.ReturnFieldsRemoved
-                 << "\n";
-  }
-  return true;
-}
-
 bool runFinalCleanupStage(const NativeStageConfig &Stage,
                           NativePipelineContext &Context, StringRef Path,
                           std::string &Error) {
@@ -768,8 +662,6 @@ bool runNativeStage(const NativeStageConfig &Stage,
     return runRegisterInterfaceRewriteStage(Stage, Context, Path, Error);
   case NativeStageKind::RegisterElimination:
     return runRegisterEliminationStage(Stage, Context, Path, Error);
-  case NativeStageKind::InterfacePruning:
-    return runInterfacePruningStage(Stage, Context, Path, Error);
   case NativeStageKind::FunctionPointerPromotion:
     return runFunctionPointerPromotionStage(Stage, Context, Path, Error);
   case NativeStageKind::PostRewritePeephole:

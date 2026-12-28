@@ -41,9 +41,8 @@ struct NativeLocalRegisterSSAOptions {
   bool AttachMetadata = false;
   // 把 pre-pass 的结构效应事实写到 !notdec.register.summary（Phase 2 消费）。
   bool AttachFactsMetadata = true;
-  // 出口锚点按只读活跃性（LiveOut）裁剪：pre-pass 多跑一遍 top-down liveness。
-  // 仅供 Phase 1 的回放 A/B 验证使用；目标架构里这层判断由 Phase 2 的只读
-  // demanded/liveness 分析负责。
+  // 已废弃：Gen-7 单引擎路径不再支持 top-down LiveOut 回退，此字段仅为
+  // 兼容旧配置保留并被忽略；出口锚点裁剪由后续 Phase 2 负责。
   bool UseLiveOutFacts = false;
   bool PrintSummary = false;
   // 阶段 1b：跑 InstCombine + BDCE + SimplifyCFG。

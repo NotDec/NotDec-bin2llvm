@@ -4,7 +4,6 @@
 
 #include "notdec-bin2llvm/abi/NativeExternalPrototype.h"
 #include "notdec-bin2llvm/intrinsics/NativeRegisterPartialRead.h"
-#include "notdec-bin2llvm/passes/register/NativeInterfacePruning.h"
 
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/Analysis/ValueTracking.h"
@@ -65,6 +64,17 @@ std::string metadataField(const llvm::MDNode *node, llvm::StringRef key) {
     }
   }
   return "";
+}
+
+bool isExternallyVisibleInterface(const llvm::Function &function) {
+  if (function.isDeclaration()) {
+    return true;
+  }
+  if (!function.hasLocalLinkage() || function.hasAddressTaken()) {
+    return true;
+  }
+  return metadataField(function.getMetadata("notdec.abi"), "conventions") ==
+         "external";
 }
 
 const llvm::Function *functionOf(const llvm::Value *value) {
@@ -424,7 +434,7 @@ void RegisterReadProvenanceAnalysis::Impl::expandUse(
       return;
     }
     if (callee->isDeclaration() ||
-        isInterfacePruningExternallyVisible(*callee)) {
+        isExternallyVisibleInterface(*callee)) {
       classification.TerminalMask |= BitExternal;
       return;
     }
@@ -440,7 +450,7 @@ void RegisterReadProvenanceAnalysis::Impl::expandUse(
   if (auto *ret = llvm::dyn_cast<llvm::ReturnInst>(user)) {
     const llvm::Function *retFunction = ret->getFunction();
     if (retFunction != nullptr &&
-        isInterfacePruningExternallyVisible(*retFunction)) {
+        isExternallyVisibleInterface(*retFunction)) {
       classification.TerminalMask |= BitAbiReturn;
       return;
     }
@@ -1239,7 +1249,7 @@ void RegisterReadProvenanceAnalysis::print(llvm::raw_ostream &os) const {
                      callee->getName().starts_with("notdec.")) {
             // intrinsic / notdec 边界不作语义覆盖候选。
           } else if (callee->isDeclaration() ||
-                     isInterfacePruningExternallyVisible(*callee)) {
+                     isExternallyVisibleInterface(*callee)) {
             if (isVariadicOrUnknownExternal(*call) || callee->isVarArg()) {
               isArgFlowCandidate = true;
             }

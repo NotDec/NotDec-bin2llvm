@@ -139,6 +139,7 @@ struct NativeRegisterEliminationConfig {
 struct NativeLocalRegisterSSAConfig {
   bool EnableVarArgRecovery = true;
   bool PrintSummary = false;
+  // 兼容旧 JSON 配置字段；Gen-7 单引擎路径忽略它（不再回退 legacy summary）。
   bool UseLiveOutFacts = false;
   bool StandardSimplification = true;
   // 原始路径 + 解析后的绝对路径与内容 sha256（load 阶段填充）。
@@ -170,24 +171,14 @@ struct NativeRegisterInterfaceRewriteConfig {
   std::vector<std::string> IgnoredRegisters;
 };
 
-struct NativeInterfacePruningConfig {
-  bool Enable = true;
-  bool RemoveReturns = true;
-  bool RemoveParams = true;
-  bool Report = true;
-  // 外层收敛：裁掉字段/形参后重建函数体会暴露新的死值，跑一轮
-  // InstCombine+BDCE 再裁一次；没有新增裁剪就提前停。1 = 只裁一轮。
-  unsigned Rounds = 2;
-};
-
 struct NativeFinalCleanupOptions {
   enum class GlobalDceMode { Auto, Enabled, Disabled };
   GlobalDceMode GlobalDce = GlobalDceMode::Auto;
   bool PreserveAddressTaken = true;
 };
 
-// Late immutable .rodata materialization (after register interface rewrite /
-// interface pruning, before final cleanup).
+// Late immutable .rodata materialization (after register interface rewrite,
+// before final cleanup).
 struct NativeRodataMaterializeConfig {
   bool Enable = true;
   bool MaterializeStrings = true;
@@ -208,7 +199,6 @@ enum class NativeStageKind {
   RegisterDemandAnalysis,
   RegisterInterfaceRewrite,
   RegisterElimination,
-  InterfacePruning,
   FunctionPointerPromotion,
   PostRewritePeephole,
   IROverride,
@@ -230,7 +220,6 @@ struct NativeStageConfig {
   NativeRegisterDemandConfig RegisterDemand;
   NativeRegisterInterfaceRewriteConfig RegisterInterfaceRewrite;
   NativeRegisterEliminationConfig RegisterElimination;
-  NativeInterfacePruningConfig InterfacePruning;
   NativeIROverrideOptions IROverride;
   NativeJumpTableSwitchIndexConfig JumpTableSwitchIndex;
   NativeRodataMaterializeConfig RodataMaterialize;

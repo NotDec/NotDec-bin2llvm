@@ -1,10 +1,8 @@
 #include "notdec-bin2llvm/passes/register/NativeLocalRegisterSSA.h"
 
 #include "RegisterEliminationInternal.h"
-#include "RegisterSummaryInternal.h"
 
 #include "notdec-bin2llvm/intrinsics/NativeSysRegIntrinsic.h"
-#include "notdec-bin2llvm/passes/register/NativeRegisterSummary.h"
 #include "notdec-bin2llvm/passes/stack/NativeSpillReloadForward.h"
 #include "notdec-bin2llvm/passes/stack/NativeStackCanaryCleanup.h"
 #include "notdec-bin2llvm/passes/vararg/NativeVarArgRewrite.h"
@@ -46,6 +44,11 @@
 #include <vector>
 
 namespace notdec::bin2llvm {
+
+// 仅声明局部栈帧 origin 查询（定义在 RegisterSummarySupport.cpp），避免把
+// legacy summary 头引入三阶段主链。
+std::optional<std::pair<llvm::AllocaInst *, int64_t>>
+nativeFrameOrigin(llvm::Function &function);
 
 namespace {
 
@@ -2578,7 +2581,6 @@ runNativeLocalRegisterSSA(llvm::Module &module,
   NativeRegisterEliminationOptions eliminationOptions;
   eliminationOptions.IgnoredRegisters = options.IgnoredRegisters;
   eliminationOptions.AttachMetadata = options.AttachMetadata;
-  eliminationOptions.ExitAnchorsUseLiveOut = options.UseLiveOutFacts;
   if (std::optional<NativeAbiSpec> abiSpec = readNativeAbiMetadata(module);
       abiSpec && !abiSpec->StackPointerRegister.empty()) {
     eliminationOptions.IgnoredRegisters.insert(abiSpec->StackPointerRegister);
@@ -2672,15 +2674,9 @@ runNativeLocalRegisterSSA(llvm::Module &module,
   std::vector<NativeRegisterCallInputSlot> evidenceSlots =
       unknownExternalEvidenceSlots(abi, module);
 
-  // Gen-7 single-engine is the default path when !options.UseLiveOutFacts.
-  // NOTDEC_LEGACY_SUMMARY=1 remains as a debugging escape hatch to force the
-  // legacy standalone summary path.
-  const bool useV7SingleEngine =
-      (::getenv("NOTDEC_LEGACY_SUMMARY") == nullptr) &&
-      !options.UseLiveOutFacts;
-  if (useV7SingleEngine) {
-    // V7 单引擎：快速粗粒度 pre-scan 代替完整自底向上 summary，builder 先
-    // 发出候选 call_in，再做逐调用点证据推断并精确裁剪。
+  // Gen-7 单引擎：快速粗粒度 pre-scan 代替完整自底向上 summary，builder 先
+  // 发出候选 call_in，再做逐调用点证据推断并精确裁剪。
+  {
     std::map<llvm::Function *, FunctionSummaryFacts> facts =
         computeQuickRegisterPreScan(module, units, abi,
                                     eliminationOptions.IgnoredRegisters,
@@ -3012,300 +3008,6 @@ runNativeLocalRegisterSSA(llvm::Module &module,
         eliminationOptions.IgnoredRegisters);
     printLocalTiming("ssa-effects", localSecondsSince(tPhase));
     tPhase = std::chrono::steady_clock::now();
-  } else {
-  NativeRegisterSummaryOptions summaryOptions;
-  // Phase 2 从 !notdec.register.summary 读结构效应事实（边界 IR 里已经没有
-  // 寄存器读写可以扫描了），所以这里必须把事实落到 metadata 上。
-  summaryOptions.AttachMetadata = options.AttachFactsMetadata;
-  summaryOptions.PrintSummary = false;
-  summaryOptions.IgnoredRegisters = eliminationOptions.IgnoredRegisters;
-  summaryOptions.ExternalCallShapes = externalShapes;
-  summaryOptions.UnknownExternalInputPolicy =
-      NativeRegisterUnknownExternalInputPolicy::NoInputs;
-  summaryOptions.RunTopDownLiveness = options.UseLiveOutFacts;
-  // 未知外部/已知 vararg 的调用点证据只在底部向上状态稳定时采集。这里仍然
-  // 是只读 pre-pass，不能用 top-down 活跃性改写证据语义。
-  summaryOptions.CollectExternalCallsiteEvidence = true;
-  summaryOptions.ExternalEvidenceSlots = evidenceSlots;
-  NativeRegisterSummary preSummary =
-      runNativeRegisterSummary(module, summaryOptions);
-  std::map<llvm::Function *, FunctionSummaryFacts> facts =
-      summaryFactsByFunction(preSummary, module);
-
-  // 复用旧路径已经验证过的逐调用点形状推断：FloatLocal / ConsumedLocal /
-  // CallerInput / ExplicitCopy / 栈槽边界 / 已知 vararg 尾参都在这里处理。
-  // 推断会为未知外部 callee 生成统一原型（固定 min + 逐点尾巴），并把已知
-  // vararg 的精确尾参写进对应调用点 shape。
-  std::vector<NativeRegisterEliminationWarning> externalInferenceWarnings;
-  NativeExternalCallsiteShapeMap externalCallsiteShapes =
-      inferExternalCallShapes(externalPrototypes, preSummary, units,
-                              externalInferenceWarnings,
-                              /*annotateVarArgTailInputs=*/true);
-  // 推断写回了未知外部原型：重新构建声明形状，未命中逐点 shape 的调用点
-  // （例如各点元数一致的未知外部）才能拿到固定参数而不是所有证据槽。
-  externalShapes =
-      buildExternalCallShapes(module, units, abi, externalPrototypes);
-  // 元数为 0 的未知外部调用点不会被 inferExternalCallShapes 写进 map。
-  // 给它一个空 shape，builder 就不会退回“所有 ABI 证据槽”的盲采集。
-  for (const NativeRegisterExternalCallsite &callsite :
-       preSummary.ExternalCallsites) {
-    if (callsite.Call == nullptr ||
-        callsite.Kind != NativeRegisterExternalCallsiteKind::UnknownExternal ||
-        callsite.Indirect ||
-        externalCallsiteShapes.count(callsite.Call) != 0) {
-      continue;
-    }
-    if (lookupNativeExternalPrototype(externalPrototypes,
-                                      callsite.CalleeName) == nullptr) {
-      externalCallsiteShapes.emplace(callsite.Call, NativeExternalCallShape{});
-    }
-  }
-
-  std::map<std::string, NativeExternalCallShape, std::less<>>
-      inferredDeclarationShapes;
-  std::map<const llvm::CallBase *,
-           std::vector<NativeRegisterCallInputSlot>>
-      indirectInputs;
-  finalizeExternalAndIndirectCallShapes(
-      module, units, preSummary, inferredExternalCallees, externalShapes,
-      externalCallsiteShapes, options.CallsiteHints, inferredDeclarationShapes,
-      indirectInputs);
-
-  // preSummary 是在形状推断之前算的：那时未知外部/间接调用还没有 Inputs，
-  // 只穿过寄存器把入口参数透传给它们的内部包装函数（hexx64 的
-  // FUN_4acf0 -> @qvfprintf、FUN_798c0 -> @_ZdlPvm）不会留下 MayUseEntry，
-  // 调用点也不会生成 call_in。形状和间接输入现在都定了，按同一份调用点
-  // 形状纯只读地重跑一次自底向上 summary，刷新 facts 和 Phase 2 读取的
-  // !notdec.register.summary。preSummary 仍保留：刷新时
-  // CollectExternalCallsiteEvidence=false，InternalVarArg 的调用点证据只能
-  // 从 preSummary.ExternalCallsites 取。
-  if (!inferredDeclarationShapes.empty() || !externalCallsiteShapes.empty() ||
-      !indirectInputs.empty()) {
-    NativeExternalCallsiteShapeMap refreshCallsiteShapes =
-        externalCallsiteShapes;
-    for (const auto &[call, inputs] : indirectInputs) {
-      if (call == nullptr || refreshCallsiteShapes.count(call) != 0) {
-        continue;
-      }
-      NativeExternalCallShape shape;
-      shape.Inputs = inputs;
-      refreshCallsiteShapes.emplace(call, std::move(shape));
-    }
-    NativeRegisterSummaryOptions refreshOptions;
-    // attachMetadata 对五个 summary 键都是 setMetadata 覆写；这里再跑一次
-    // AttachMetadata=true 只是替换旧节点，不会留下重复条目。
-    refreshOptions.AttachMetadata = options.AttachFactsMetadata;
-    refreshOptions.PrintSummary = false;
-    refreshOptions.IgnoredRegisters = eliminationOptions.IgnoredRegisters;
-    refreshOptions.ExternalCallShapes = externalShapes;
-    refreshOptions.ExternalCallsiteShapes = std::move(refreshCallsiteShapes);
-    // NoInputs 只作用于仍未推断出形状的调用；刷新时那些调用的 Inputs 已经
-    // 由上面的 map 表达，不能再退回“所有 ABI 证据槽”的盲采集。
-    refreshOptions.UnknownExternalInputPolicy =
-        NativeRegisterUnknownExternalInputPolicy::NoInputs;
-    refreshOptions.RunTopDownLiveness = options.UseLiveOutFacts;
-    refreshOptions.CollectExternalCallsiteEvidence = false;
-    NativeRegisterSummary refreshedSummary =
-        runNativeRegisterSummary(module, refreshOptions);
-    facts = summaryFactsByFunction(refreshedSummary, module);
-  }
-
-  printLocalTiming("summary", localSecondsSince(tPhase));
-  tPhase = std::chrono::steady_clock::now();
-  SignatureRewriteState signatureState;
-  signatureState.DynamicSpCallsites = dynamicSpCallsites;
-  signatureState.LocalEvidenceSlots = evidenceSlots;
-  signatureState.LocalExternalShapes = &externalShapes;
-  signatureState.LocalExternalCallsiteShapes = &externalCallsiteShapes;
-  signatureState.IndirectCallInputs = std::move(indirectInputs);
-  // 复用旧路径已经验证过的内部 vararg 逐调用点证据：preSummary 在
-  // CollectExternalCallsiteEvidence=true 下采集了全部 InternalVarArg 调用点，
-  // 这里必须在 builder 改任何 IR 之前把 AL（SseVarArgCount）算出来——builder
-  // 后续会删除/改写 @RAX 的 store，之后就算不出来了。
-  for (const NativeRegisterExternalCallsite &callsite :
-       preSummary.ExternalCallsites) {
-    if (callsite.Kind != NativeRegisterExternalCallsiteKind::InternalVarArg ||
-        callsite.Call == nullptr) {
-      continue;
-    }
-    SignatureRewriteState::InternalVarArgCallsiteInfo info;
-    info.SseVarArgCount =
-        isLikelyX86_64SysVAbi(abi)
-            ? constantLowByteBeforeCall(callsite, units, "RAX")
-            : std::nullopt;
-    info.Evidence = callsite;
-    signatureState.InternalVarArgCallsites.emplace(callsite.Call,
-                                                   std::move(info));
-  }
-  for (llvm::Function &function : module) {
-    if (function.isDeclaration()) {
-      continue;
-    }
-    ++summary.FunctionsSeen;
-    NativeRegisterEliminationFunctionSummary functionSummary;
-    FunctionBuilder builder(function, units, facts, abi, eliminationOptions,
-                            functionSummary, signatureState,
-                            /*localBoundary=*/true);
-    builder.run();
-    summary.LoadsSeen += functionSummary.LoadsSeen;
-    summary.LoadsReplaced += functionSummary.LoadsReplaced;
-    summary.PhisCreated += functionSummary.PhisCreated;
-    summary.DeadStoresRemoved += functionSummary.DeadStoresRemoved;
-  }
-
-  printLocalTiming("builder", localSecondsSince(tPhase));
-  tPhase = std::chrono::steady_clock::now();
-  if (options.RunStandardSimplification) {
-    runLocalSimplification(module);
-    printLocalTiming("simplification", localSecondsSince(tPhase));
-    tPhase = std::chrono::steady_clock::now();
-  }
-  if (options.RunPreNormalization && options.EnableVarArgRecovery) {
-    if (foldManualVaArgSequences(module) > 0 &&
-        options.RunStandardSimplification) {
-      runLocalSimplification(module);
-    }
-  }
-
-  if (::getenv("NOTDEC_SSA_EFFECT_COMPARE") != nullptr ||
-      ::getenv("NOTDEC_USE_SSA_EFFECT_SUMMARY") != nullptr) {
-    LocalSsaEffectSummaryOptions effectOptions;
-    effectOptions.IgnoredRegisters = eliminationOptions.IgnoredRegisters;
-    effectOptions.Prototypes = &externalPrototypes;
-    auto effectStart = std::chrono::steady_clock::now();
-    std::map<llvm::Function *, FunctionSummaryFacts> ssaFacts =
-        computeLocalSsaEffectSummary(module, units, abi, effectOptions);
-    double effectMs =
-        std::chrono::duration<double, std::milli>(
-            std::chrono::steady_clock::now() - effectStart)
-            .count();
-    if (::getenv("NOTDEC_SSA_EFFECT_COMPARE") != nullptr) {
-      auto normalize = [](const llvm::APInt &mask, unsigned width) {
-        if (width == 0) {
-          return llvm::APInt();
-        }
-        if (mask.getBitWidth() == 0) {
-          return llvm::APInt(width, 0);
-        }
-        return mask.zextOrTrunc(width);
-      };
-      auto hex = [](const llvm::APInt &mask) {
-        if (mask.getBitWidth() == 0) {
-          return std::string("0");
-        }
-        llvm::SmallVector<char, 64> text;
-        mask.toString(text, 16, false);
-        return std::string(text.begin(), text.end());
-      };
-      uint64_t totalItems = 0;
-      uint64_t exactItems = 0;
-      uint64_t defDiffs = 0;
-      uint64_t entryDiffs = 0;
-      uint64_t useDiffs = 0;
-      uint64_t noReturnDiffs = 0;
-      unsigned sampleCount = 0;
-      auto addSample = [&](const std::string &text) {
-        if (sampleCount >= 15) {
-          return;
-        }
-        ++sampleCount;
-        llvm::errs() << "[ssa-effect-compare] sample " << text << "\n";
-      };
-      FunctionSummaryFacts emptyFacts;
-      for (llvm::Function &function : module) {
-        if (function.isDeclaration()) {
-          continue;
-        }
-        auto oldIt = facts.find(&function);
-        auto newIt = ssaFacts.find(&function);
-        if (oldIt == facts.end() && newIt == ssaFacts.end()) {
-          continue;
-        }
-        const FunctionSummaryFacts &oldFacts =
-            oldIt == facts.end() ? emptyFacts : oldIt->second;
-        const FunctionSummaryFacts &newFacts =
-            newIt == ssaFacts.end() ? emptyFacts : newIt->second;
-        ++totalItems;
-        if (oldFacts.NoReturn == newFacts.NoReturn) {
-          ++exactItems;
-        } else {
-          ++noReturnDiffs;
-          addSample(function.getName().str() + " NoReturn old=" +
-                    (oldFacts.NoReturn ? "true" : "false") + " new=" +
-                    (newFacts.NoReturn ? "true" : "false"));
-        }
-        for (const RegisterUnit *unitPtr : unitsInNameOrder(units)) {
-          const RegisterUnit &unit = *unitPtr;
-          if (eliminationOptions.IgnoredRegisters.count(unit.Name) != 0) {
-            continue;
-          }
-          unsigned width = 0;
-          if (auto *integer = llvm::dyn_cast<llvm::IntegerType>(
-                  unitPtr->Global->getValueType())) {
-            width = integer->getBitWidth();
-          }
-          if (width == 0) {
-            width = static_cast<unsigned>(unit.Size * 8);
-          }
-          if (width == 0) {
-            continue;
-          }
-          SummaryRegisterFact oldReg;
-          SummaryRegisterFact newReg;
-          auto oldRegIt = oldFacts.Registers.find(unit.Name);
-          if (oldRegIt != oldFacts.Registers.end()) {
-            oldReg = oldRegIt->second;
-          }
-          auto newRegIt = newFacts.Registers.find(unit.Name);
-          if (newRegIt != newFacts.Registers.end()) {
-            newReg = newRegIt->second;
-          }
-          llvm::APInt oldDef = normalize(oldReg.MayBeDefinedMask, width);
-          llvm::APInt newDef = normalize(newReg.MayBeDefinedMask, width);
-          llvm::APInt oldEntry = normalize(oldReg.MayBeEntryMask, width);
-          llvm::APInt newEntry = normalize(newReg.MayBeEntryMask, width);
-          llvm::APInt oldUse = normalize(oldReg.MayUseEntryMask, width);
-          llvm::APInt newUse = normalize(newReg.MayUseEntryMask, width);
-          ++totalItems;
-          bool defEqual = oldDef == newDef;
-          bool entryEqual = oldEntry == newEntry;
-          bool useEqual = oldUse == newUse;
-          if (defEqual && entryEqual && useEqual) {
-            ++exactItems;
-          }
-          if (!defEqual) {
-            ++defDiffs;
-            addSample(function.getName().str() + " " + unit.Name +
-                      " MayBeDefined old=0x" + hex(oldDef) + " new=0x" +
-                      hex(newDef));
-          }
-          if (!entryEqual) {
-            ++entryDiffs;
-            addSample(function.getName().str() + " " + unit.Name +
-                      " MayBeEntry old=0x" + hex(oldEntry) + " new=0x" +
-                      hex(newEntry));
-          }
-          if (!useEqual) {
-            ++useDiffs;
-            addSample(function.getName().str() + " " + unit.Name +
-                      " MayUseEntry old=0x" + hex(oldUse) + " new=0x" +
-                      hex(newUse));
-          }
-        }
-      }
-      llvm::errs() << "[ssa-effect-compare] ms=" << effectMs
-                   << " total=" << totalItems << " exact=" << exactItems
-                   << " diff{MayBeDefined=" << defDiffs
-                   << " MayBeEntry=" << entryDiffs
-                   << " MayUseEntry=" << useDiffs
-                   << " NoReturn=" << noReturnDiffs << "}\n";
-    }
-    if (::getenv("NOTDEC_USE_SSA_EFFECT_SUMMARY") != nullptr) {
-      attachLocalSsaEffectSummaryMetadata(
-          module, ssaFacts, units, abi,
-          eliminationOptions.IgnoredRegisters);
-    }
-  }
   }
 
   printLocalTiming("residual-stats", localSecondsSince(tPhase));

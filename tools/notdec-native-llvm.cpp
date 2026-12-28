@@ -7,7 +7,6 @@
 #include "notdec-bin2llvm/core/PcodeToLLVM.h"
 #include "notdec-bin2llvm/core/SleighLift.h"
 #include "notdec-bin2llvm/passes/register/NativeRegisterFinalCleanup.h"
-#include "notdec-bin2llvm/passes/register/NativeInterfacePruning.h"
 #include "notdec-bin2llvm/passes/register/RegisterReadProvenance.h"
 #include "notdec-bin2llvm/passes/register/NativeRegisterPostRewritePeephole.h"
 #include <chrono>
@@ -111,10 +110,6 @@ struct CliOptions {
   bool SkipRuntimeFunctions = false;
   // 独立只读模式：不跑 pipeline，只审计输入 .ll/.bc 里的残留寄存器读。
   bool RegisterReadAudit = false;
-  // 只读：打印 使用闭包（kept params/returns、useful 值统计）。
-  bool InterfaceClosure = false;
-  // 在 IR 输入上直接跑闭包 + 函数体重建，输出到 -o（调试/迭代用）。
-  bool MaterializeInterfaces = false;
   // 可选的单条链追踪："FN:VAL" 或 "FN@line"。
   std::string RegisterReadTrace;
 };
@@ -172,8 +167,6 @@ void printUsage(const char *argv0) {
                "standalone modes:\n"
                "  --list-stages              print the stage registry as JSON\n"
                "  --register-read-audit      audit residual register reads in an IR input (read-only)\n"
-               "  --interface-closure        print the use closure (kept params/returns, read-only)\n"
-               "  --materialize-interfaces   run closure+materialization on an IR input (debug)\n"
                "  --register-read-trace FN:VAL  print one read's provenance chain\n"
                "  --print-config [<path>]    print the effective pipeline "
                "config as JSON\n";
@@ -277,14 +270,6 @@ std::optional<CliOptions> parseArgs(int argc, char **argv) {
       options.RegisterReadAudit = true;
       continue;
     }
-    if (flag == "--interface-closure") {
-      options.InterfaceClosure = true;
-      continue;
-    }
-    if (flag == "--materialize-interfaces") {
-      options.MaterializeInterfaces = true;
-      continue;
-    }
     if (flag == "--register-read-trace") {
       if (argIndex + 1 >= argc) {
         std::cerr << "flag has no value: " << flag << '\n';
@@ -383,8 +368,7 @@ std::optional<CliOptions> parseArgs(int argc, char **argv) {
   }
 
   if (options.ListStages || options.HasPrintConfig ||
-      options.RegisterReadAudit || options.InterfaceClosure ||
-      options.MaterializeInterfaces) {
+      options.RegisterReadAudit) {
     return options;
   }
   if (options.ElfPath.empty()) {
@@ -1503,62 +1487,6 @@ int main(int argc, char **argv) {
         analysis.printTrace(options->RegisterReadTrace, llvm::outs());
       }
       return 0;
-    }
-
-    if (options->InterfaceClosure) {
-      if (options->ElfPath.empty()) {
-        std::cerr << "--interface-closure requires a module input\n";
-        return 1;
-      }
-      llvm::LLVMContext context;
-      std::string errorMessage;
-      std::unique_ptr<llvm::Module> module =
-          readIRModule(options->ElfPath, context, errorMessage);
-      if (!module) {
-        std::cerr << "failed to parse IR input: " << errorMessage << '\n';
-        return 1;
-      }
-      notdec::bin2llvm::NativeInterfacePruningOptions closureOptions;
-      notdec::bin2llvm::NativeInterfacePruningResult result =
-          notdec::bin2llvm::analyzeNativeInterface(*module, closureOptions);
-      notdec::bin2llvm::printNativeInterfacePruning(result, llvm::outs());
-      return 0;
-    }
-
-    if (options->MaterializeInterfaces) {
-      if (options->ElfPath.empty() || options->OutputPath.empty()) {
-        std::cerr << "--materialize-interfaces requires input and -o\n";
-        return 1;
-      }
-      llvm::LLVMContext context;
-      std::string errorMessage;
-      std::unique_ptr<llvm::Module> module =
-          readIRModule(options->ElfPath, context, errorMessage);
-      if (!module) {
-        std::cerr << "failed to parse IR input: " << errorMessage << '\n';
-        return 1;
-      }
-      notdec::bin2llvm::NativeInterfacePruningOptions closureOptions;
-      notdec::bin2llvm::NativeInterfacePruningResult result =
-          notdec::bin2llvm::analyzeNativeInterface(*module, closureOptions);
-      notdec::bin2llvm::NativeInterfaceMaterializeSummary summary =
-          notdec::bin2llvm::materializeNativeInterfaces(*module, result);
-      llvm::errs() << "Native interface materialization: functions="
-                   << summary.Functions
-                   << " params_removed=" << summary.ParamsRemoved
-                   << " return_fields_removed="
-                   << summary.ReturnFieldsRemoved << "\n";
-      auto writeStart = std::chrono::steady_clock::now();
-      bool wrote = writeModule(*module, options->OutputPath);
-      if (std::getenv("NOTDEC_TIMING") != nullptr) {
-        double seconds =
-            std::chrono::duration<double>(std::chrono::steady_clock::now() -
-                                          writeStart)
-                .count();
-        std::cerr << "[timing] write-module: " << std::fixed
-                  << std::setprecision(2) << seconds << " s\n";
-      }
-      return wrote;
     }
 
     notdec::bin2llvm::NativePipelineInput inputKind =
