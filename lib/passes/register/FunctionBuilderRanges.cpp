@@ -1,5 +1,4 @@
 #include "RegisterEliminationInternal.h"
-#include "RegisterSummaryInternal.h"
 
 #include <cassert>
 
@@ -168,25 +167,6 @@ void FunctionBuilder::addSummaryLiveOutRangeBoundaries() {
     }
   }
 
-void FunctionBuilder::addCallParamRangeBoundaries() {
-    for (llvm::Instruction &inst : llvm::instructions(Function)) {
-      auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
-      if (call == nullptr || !isAnalyzableCall(*call)) {
-        continue;
-      }
-      const SignatureShape *shape = shapeForCall(SignatureState, *call);
-      if (shape == nullptr) {
-        continue;
-      }
-      for (const NativeSignatureSlot &slot : callParamSlots(*call, *shape)) {
-        if (slot.Unit == nullptr) {
-          continue;
-        }
-        addRangeBoundary(slot.Unit->Global, slot.OffsetBits, slot.SizeBits);
-      }
-    }
-  }
-
 void FunctionBuilder::planRegisterRanges() {
     RangeBoundaries.clear();
     PlannedRanges.clear();
@@ -246,7 +226,6 @@ void FunctionBuilder::planRegisterRanges() {
 
     addAbiRangeBoundaries();
     addSummaryLiveOutRangeBoundaries();
-    addCallParamRangeBoundaries();
 
     // Iterate registers in name order, not std::map<GlobalVariable*> order:
     // PlannedRanges is a vector, and the order in which its segments are later
@@ -312,24 +291,6 @@ void FunctionBuilder::planRegisterRanges() {
               parseNativeRegisterPartialWrite(*call)) {
         recordRangeEvent(partial->Global, partial->BitOffset,
                          partial->WriteWidth, RangeEventKind::Write);
-        continue;
-      }
-      if (!isAnalyzableCall(*call)) {
-        continue;
-      }
-      for (const auto &[global, unit] : Units) {
-        if (callReadsRegister(*call, unit)) {
-          recordRangeEvent(global, 0, registerBitWidth(unit),
-                           RangeEventKind::Read);
-        }
-        CallRegisterEffect effect = callEffect(*call, unit);
-        if (effect == CallRegisterEffect::ReturnValue) {
-          recordRangeEvent(global, 0, registerBitWidth(unit),
-                           RangeEventKind::Write);
-        } else if (effect == CallRegisterEffect::Clobber) {
-          recordRangeEvent(global, 0, registerBitWidth(unit),
-                           RangeEventKind::Clobber);
-        }
       }
     }
   }
@@ -857,7 +818,6 @@ void FunctionBuilder::eraseInstructionFromParent(llvm::Instruction &inst) {
   }
 
 void FunctionBuilder::rewritePartialReads() {
-    UnresolvedReadGlobals.clear();
     llvm::DominatorTree domTree(Function);
     for (llvm::WeakVH &handle : PartialReads) {
       auto *call = llvm::dyn_cast_or_null<llvm::CallBase>(handle);
@@ -876,14 +836,11 @@ void FunctionBuilder::rewritePartialReads() {
       if (unitIt == Units.end()) {
         continue;
       }
-      llvm::Value *value = nullptr;
-      value = readAccessRangeIfDominating(
+      llvm::Value *value = readAccessRangeIfDominating(
           partial->Global, partial->BitOffset, partial->ReadWidth, call,
           unitIt->second.Name + ".partial_range", domTree,
           /*allowUnknownSegments=*/true);
       if (value == nullptr || value->getType() != call->getType()) {
-        // 读没解析掉：活跃性链会断在这里，写侧这一遍不能按零被观察位下毒。
-        UnresolvedReadGlobals.insert(partial->Global);
         continue;
       }
       recordReplacement(call, value);
@@ -919,9 +876,6 @@ void FunctionBuilder::rewriteLoads() {
       value = resolve(value);
       if (value == nullptr || value == load ||
           value->getType() != load->getType()) {
-        if (access.Unit->Global != nullptr) {
-          UnresolvedReadGlobals.insert(access.Unit->Global);
-        }
         continue;
       }
       recordReplacement(load, value);
@@ -936,7 +890,7 @@ void FunctionBuilder::rewriteLoads() {
 void FunctionBuilder::removeDeadPartialReads() {
     // 候选按记录顺序（IR 扫描顺序）遍历，而不是 SmallPtrSet 的指针顺序：
     // 删除一条读会让它的操作数变死，不同删除顺序会留下不同的死链，最终只
-    // 表现为 `...clobberNNN` 编号和 IR 字节漂移。
+    // 表现为编号和 IR 字节漂移。
     llvm::SmallPtrSet<llvm::CallBase *, 16> seen;
     std::vector<llvm::CallBase *> candidates;
     auto appendCandidate = [&](llvm::WeakVH &handle) {
@@ -953,9 +907,6 @@ void FunctionBuilder::removeDeadPartialReads() {
     }
     for (llvm::CallBase *call : candidates) {
       if (call->getParent() == nullptr || !call->use_empty()) {
-        continue;
-      }
-      if (isRecordedCallArgValue(call) || isRecordedFunctionReturnValue(call)) {
         continue;
       }
       eraseInstructionFromParent(*call);
@@ -1001,9 +952,6 @@ void FunctionBuilder::removeDeadEntryReads() {
 
     for (llvm::Instruction *inst : deadReads) {
       if (inst->getParent() == nullptr || !inst->use_empty()) {
-        continue;
-      }
-      if (isRecordedCallArgValue(inst) || isRecordedFunctionReturnValue(inst)) {
         continue;
       }
       eraseInstructionFromParent(*inst);
@@ -1118,87 +1066,9 @@ void FunctionBuilder::removeDeadReplacedLoads() {
       if (load->getParent() == nullptr || !load->use_empty()) {
         continue;
       }
-      if (isRecordedCallArgValue(load) || isRecordedFunctionReturnValue(load)) {
-        continue;
-      }
       eraseInstructionFromParent(*load);
       ++Summary.DeadLoadsRemoved;
     }
-  }
-
-void FunctionBuilder::invalidateRecordedValueCache() const { FunctionReturnCacheDirty = true; }
-
-
-void FunctionBuilder::ensureFunctionReturnValueCache() const {
-    if (!FunctionReturnCacheDirty) {
-      return;
-    }
-    FunctionReturnCacheDirty = false;
-    RecordedFunctionReturnValues.clear();
-    auto returnsIt = SignatureState.FunctionReturns.find(&Function);
-    if (returnsIt == SignatureState.FunctionReturns.end()) {
-      return;
-    }
-    for (const auto &[ret, values] : returnsIt->second) {
-      (void)ret;
-      for (llvm::Value *retValue : values) {
-        llvm::Value *value = retValue;
-        llvm::SmallPtrSet<llvm::Value *, 8> seen;
-        while (value != nullptr && seen.insert(value).second) {
-          RecordedFunctionReturnValues.insert(value);
-          auto it = Replacement.find(value);
-          if (it == Replacement.end() || it->second == value) {
-            break;
-          }
-          value = it->second;
-        }
-      }
-    }
-  }
-
-bool FunctionBuilder::isRecordedCallArgStore(llvm::StoreInst *store) const {
-    if (SignatureState.StoresToErase.count(store) != 0) {
-      return true;
-    }
-    return SignatureState.CallArgRecordedStores.count(store) != 0;
-  }
-
-bool FunctionBuilder::isRecordedCallArgValue(llvm::Value *value) const {
-    llvm::Value *resolved = resolve(value);
-    // 模块级集合存的是原始值。resolve 的终点一定不再被改写，所以"跨函数的记录值
-    // （resolve 恒等）"和"本函数自己记录、没被改写的值"都能直接命中。
-    if (SignatureState.CallArgRecordedValues.count(resolved) != 0) {
-      return true;
-    }
-    // 本函数记录、且被 Replacement 改写过的值：按解析结果再比一次。
-    if (!LocalRecordedValuesLooked) {
-      LocalRecordedValuesLooked = true;
-      auto it = SignatureState.CallArgRecordedValuesByFunction.find(
-          Function.getName().str());
-      if (it != SignatureState.CallArgRecordedValuesByFunction.end()) {
-        LocalRecordedValues = &it->second;
-      }
-    }
-    if (LocalRecordedValues != nullptr) {
-      for (llvm::Value *recorded : *LocalRecordedValues) {
-        if (recorded != nullptr && resolve(recorded) == resolved) {
-          return true;
-        }
-      }
-    }
-    return false;
-  }
-
-bool FunctionBuilder::isRecordedFunctionReturnValue(llvm::Value *value) const {
-    auto shapeIt = SignatureState.Shapes.find(&Function);
-    if (shapeIt == SignatureState.Shapes.end() ||
-        shapeIt->second.Returns.empty() ||
-        Function.getFunctionType() ==
-            functionTypeForShape(Function.getContext(), shapeIt->second)) {
-      return false;
-    }
-    ensureFunctionReturnValueCache();
-    return RecordedFunctionReturnValues.count(resolve(value)) != 0;
   }
 
 void FunctionBuilder::removeDeadStoresByLiveness() {
@@ -1222,13 +1092,8 @@ void FunctionBuilder::removeDeadStoresByLiveness() {
             out.insert(succLive->second.begin(), succLive->second.end());
           }
         }
-        // After signature rewrite, explicit function returns carry these
-        // values.  Register globals should no longer stay live just because a
-        // summary return register exists.
-        if (!PostSignatureCleanup && llvm::succ_empty(&block)) {
-          addExitLiveRegisters(out);
-        }
-
+        // 局部 SSA 的出口状态已经由 notdec.reg.exit 锚点显式承载，寄存器
+        // store 不再需要因出口而保持活跃。
         LiveRegisterRanges in = transferBlockLiveness(block, out);
         changed |= liveOut[&block] != out || liveIn[&block] != in;
         liveOut[&block] = std::move(out);
@@ -1263,7 +1128,6 @@ LiveRegisterRanges FunctionBuilder::transferBlockLiveness(llvm::BasicBlock &bloc
         if (transferPartialWriteLiveness(*call, live)) {
           continue;
         }
-        transferCallLiveness(*call, live);
         continue;
       }
     }
@@ -1279,8 +1143,7 @@ void FunctionBuilder::eraseDeadStoresInBlock(llvm::BasicBlock &block,
       if (auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
         RegisterAccess access = registerStore(*store, Units);
         if (access.Unit != nullptr && access.IsStorageValue &&
-            !hasLiveWriteRange(live, *access.Unit) &&
-            !isRecordedCallArgStore(store)) {
+            !hasLiveWriteRange(live, *access.Unit)) {
           deadStores.push_back(store);
         }
         transferStoreLiveness(*store, live);
@@ -1304,7 +1167,6 @@ void FunctionBuilder::eraseDeadStoresInBlock(llvm::BasicBlock &block,
           transferPartialWriteLiveness(*call, live);
           continue;
         }
-        transferCallLiveness(*call, live);
         continue;
       }
     }
@@ -1329,8 +1191,8 @@ void FunctionBuilder::transferLoadLiveness(llvm::LoadInst &load,
                             LiveRegisterRanges &live) const {
     RegisterAccess access = registerLoad(load, Units);
     if (access.Unit != nullptr && access.IsStorageValue) {
-      // Entry/replaced loads are SummarySSA scaffolding.  Only still-raw
-      // register loads should keep earlier register stores live.
+      // Entry/replaced loads are scaffolding.  Only still-raw register loads
+      // should keep earlier register stores live.
       if (load.getMetadata("notdec.register.summary_ssa.entry") != nullptr ||
           hasReplacementMetadata(load)) {
         return;
@@ -1368,62 +1230,6 @@ bool FunctionBuilder::transferPartialWriteLiveness(llvm::CallBase &call,
     erasePartialRanges(live, partial->Global, partial->BitOffset,
                        partial->WriteWidth);
     return true;
-  }
-
-void FunctionBuilder::transferCallLiveness(llvm::CallBase &call,
-                            LiveRegisterRanges &live) const {
-    if (!isAnalyzableCall(call)) {
-      return;
-    }
-    if (LocalBoundary) {
-      // 局部 SSA 已经把调用前后状态换成 call_out 值；残余 store 不再因为
-      // "调用可能读寄存器"而保活。
-      return;
-    }
-    for (const auto &[global, unit] : Units) {
-      CallRegisterEffect effect = callEffect(call, unit);
-      if (effect == CallRegisterEffect::ReturnValue ||
-          effect == CallRegisterEffect::Clobber) {
-        eraseRegisterEffectRanges(live, unit);
-      }
-      if (callReadsRegister(call, unit)) {
-        insertGlobalRanges(live, global);
-      }
-    }
-  }
-
-void FunctionBuilder::addExitLiveRegisters(LiveRegisterRanges &live) const {
-    auto functionFacts = SummaryFacts.find(&Function);
-    if (functionFacts == SummaryFacts.end()) {
-      return;
-    }
-    for (const auto &[global, unit] : Units) {
-      auto regIt = functionFacts->second.Registers.find(unit.Name);
-      if (regIt == functionFacts->second.Registers.end()) {
-        continue;
-      }
-      const SummaryRegisterFact &fact = regIt->second;
-      if (LocalBoundary) {
-        // 局部 SSA 的出口状态已经由 notdec.reg.exit 锚点显式承载，寄存器
-        // store 不再需要保持活跃：让 liveness 把残余 store 全部判死删掉。
-        continue;
-      }
-      if (fact.LiveOut && fact.MayBeDefined) {
-        // 返回Demand 只取"被本函数改过"（MayBeDefined）的位：LiveOutMask
-        // 可能包含写保留位，那些位不是返回值。两个 mask 来自 hex 文本，
-        // 前导零丢失会让宽度不一致，统一按寄存器宽度对齐再求交集。
-        unsigned width = registerBitWidth(unit);
-        if (width == 0) {
-          continue;
-        }
-        llvm::APInt returnedMask =
-            fact.LiveOutMask.zextOrTrunc(width) &
-            fact.MayBeDefinedMask.zextOrTrunc(width);
-        if (returnedMask.getBitWidth() != 0 && !returnedMask.isZero()) {
-          insertMaskRanges(live, global, returnedMask);
-        }
-      }
-    }
   }
 
 } // namespace notdec::bin2llvm

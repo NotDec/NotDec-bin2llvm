@@ -2,9 +2,10 @@
   "schema_version": 1,
   "pipeline": [
     {
-      "stage": "register-elimination",
-      "options": {"post_rewrite_instcombine": false}
+      "stage": "local-register-ssa",
+      "options": {"standard_simplification": false}
     },
+    {"stage": "register-interface-rewrite"},
     {"stage": "post-rewrite-peephole"},
     {"stage": "final-cleanup"},
     {"stage": "erase-dead-helpers"}

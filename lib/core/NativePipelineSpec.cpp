@@ -575,49 +575,6 @@ bool parseRegisterInterfaceRewriteOptions(const Object &Options,
                          Path, Error);
 }
 
-bool parseRegisterEliminationOptions(const Object &Options, StringRef Path,
-                                     NativeStageConfig &Stage,
-                                     std::string &Error) {
-  if (!checkKeys(Options,
-                 {"sound", "residue_removal", "post_rewrite_instcombine",
-                  "vararg_recovery", "collapse_zero_extension",
-                  "unproven_vararg_bare_read",
-                  "uncarried_clobber_bare_read",
-                  "return_binding_bare_read",
-                  "abi_for_all_functions",
-                  "attach_metadata",
-                  "external_prototypes", "ignored_registers"},
-                 Path, Error)) {
-    return false;
-  }
-  NativeRegisterEliminationConfig &Elimination = Stage.RegisterElimination;
-  if (!readBool(Options, "sound", Elimination.Sound, Path, Error) ||
-      !readBool(Options, "residue_removal", Elimination.ResidueRemoval, Path,
-                Error) ||
-      !readBool(Options, "post_rewrite_instcombine",
-                Elimination.PostRewriteInstCombine, Path, Error) ||
-      !readBool(Options, "vararg_recovery", Elimination.VarArgRecovery, Path,
-                Error) ||
-      !readBool(Options, "collapse_zero_extension",
-                Elimination.CollapseZeroExtension, Path, Error) ||
-      !readBool(Options, "unproven_vararg_bare_read",
-                Elimination.UnprovenVarArgBareRead, Path, Error) ||
-      !readBool(Options, "uncarried_clobber_bare_read",
-                Elimination.UncarriedClobberBareRead, Path, Error) ||
-      !readBool(Options, "return_binding_bare_read",
-                Elimination.ReturnBindingBareRead, Path, Error) ||
-      !readBool(Options, "abi_for_all_functions",
-                Elimination.AbiForAllFunctions, Path, Error) ||
-      !readBool(Options, "attach_metadata", Elimination.AttachMetadata, Path,
-                Error) ||
-      !readString(Options, "external_prototypes",
-                  Elimination.ExternalPrototypes, Path, Error)) {
-    return false;
-  }
-  return readStringArray(Options, "ignored_registers",
-                         Elimination.IgnoredRegisters, Path, Error);
-}
-
 bool parseIROverrideOptions(const Object &Options, StringRef Path,
                             NativeStageConfig &Stage, std::string &Error) {
   if (!checkKeys(Options,
@@ -824,16 +781,11 @@ const NativeStageDescriptor StageDescriptors[] = {
     {"local-register-ssa", NativeStageKind::LocalRegisterSSA,
      /*Repeatable=*/false, /*Filterable=*/false,
      &parseLocalRegisterSSAOptions},
-    {"boundary-materialize", NativeStageKind::BoundaryMaterialize,
-     /*Repeatable=*/false, /*Filterable=*/false, &parseNoOptions},
     {"register-demand-analysis", NativeStageKind::RegisterDemandAnalysis,
      /*Repeatable=*/false, /*Filterable=*/false, &parseRegisterDemandOptions},
     {"register-interface-rewrite",
      NativeStageKind::RegisterInterfaceRewrite, /*Repeatable=*/false,
      /*Filterable=*/false, &parseRegisterInterfaceRewriteOptions},
-    {"register-elimination", NativeStageKind::RegisterElimination,
-     /*Repeatable=*/false, /*Filterable=*/false,
-     &parseRegisterEliminationOptions},
     {"function-pointer-promotion", NativeStageKind::FunctionPointerPromotion,
      /*Repeatable=*/false, /*Filterable=*/false, &parseNoOptions},
     {"post-rewrite-peephole", NativeStageKind::PostRewritePeephole,
@@ -892,8 +844,7 @@ NativeConfig defaultNativeConfig(NativePipelineInput Input) {
 
   append("instcombine");
   append("stack-frame-rewrite");
-  // Phase 3 默认路径：函数内局部 Range SSA（符号边界）→ 只读需求分析
-  // → 延后接口重建。旧的 register-elimination 仍可通过 --config 显式选择。
+  // 三阶段寄存器消除：局部 Range SSA（符号边界）→ 只读跨函数活跃性分析 → 延后接口重建。
   append("local-register-ssa");
   append("register-interface-rewrite");
   append("instcombine");
@@ -1102,19 +1053,6 @@ std::optional<NativeConfig> parseNativeConfig(StringRef Text,
               Path + ".options.external_prototypes",
               Rewrite.ResolvedExternalPrototypes,
               Rewrite.ExternalPrototypesSha256, Error)) {
-        return std::nullopt;
-      }
-      break;
-    }
-    case NativeStageKind::RegisterElimination: {
-      NativeRegisterEliminationConfig &Elimination =
-          Stage.RegisterElimination;
-      if (!Elimination.ExternalPrototypes.empty() &&
-          !resolveExternalPrototypesPath(
-              Elimination.ExternalPrototypes, Config.RootPath,
-              Path + ".options.external_prototypes",
-              Elimination.ResolvedExternalPrototypes,
-              Elimination.ExternalPrototypesSha256, Error)) {
         return std::nullopt;
       }
       break;
@@ -1479,31 +1417,6 @@ Object nativeStageOptionsToJson(const NativeStageConfig &Stage) {
     Options["ignored_registers"] = std::move(Registers);
     break;
   }
-  case NativeStageKind::RegisterElimination: {
-    const NativeRegisterEliminationConfig &Elimination =
-        Stage.RegisterElimination;
-    Options["sound"] = Elimination.Sound;
-    Options["residue_removal"] = Elimination.ResidueRemoval;
-    Options["post_rewrite_instcombine"] =
-        Elimination.PostRewriteInstCombine;
-    Options["vararg_recovery"] = Elimination.VarArgRecovery;
-    Options["collapse_zero_extension"] = Elimination.CollapseZeroExtension;
-    Options["unproven_vararg_bare_read"] =
-        Elimination.UnprovenVarArgBareRead;
-    Options["uncarried_clobber_bare_read"] =
-        Elimination.UncarriedClobberBareRead;
-    Options["return_binding_bare_read"] = Elimination.ReturnBindingBareRead;
-    Options["abi_for_all_functions"] = Elimination.AbiForAllFunctions;
-    Options["attach_metadata"] = Elimination.AttachMetadata;
-    Options["external_prototypes"] = Elimination.ExternalPrototypes;
-    Array Registers;
-    for (const std::string &Register : Elimination.IgnoredRegisters) {
-      Registers.push_back(Register);
-    }
-    Options["ignored_registers"] = std::move(Registers);
-    break;
-  }
-  case NativeStageKind::BoundaryMaterialize:
   case NativeStageKind::FunctionPointerPromotion:
   case NativeStageKind::PostRewritePeephole:
     break;
@@ -1821,11 +1734,6 @@ llvm::json::Object nativeConfigManifest(const NativeConfig &Config) {
           Stage.RegisterInterfaceRewrite.ResolvedExternalPrototypes,
           Stage.RegisterInterfaceRewrite.ExternalPrototypesSha256);
       break;
-    case NativeStageKind::RegisterElimination:
-      addExternalPrototypeFile(
-          Stage.RegisterElimination.ResolvedExternalPrototypes,
-          Stage.RegisterElimination.ExternalPrototypesSha256);
-      break;
     default:
       break;
     }
@@ -1888,11 +1796,6 @@ void attachNativeConfigMetadata(llvm::Module &Module,
       addExternalPrototypeNode(
           Stage.RegisterInterfaceRewrite.ResolvedExternalPrototypes,
           Stage.RegisterInterfaceRewrite.ExternalPrototypesSha256);
-      break;
-    case NativeStageKind::RegisterElimination:
-      addExternalPrototypeNode(
-          Stage.RegisterElimination.ResolvedExternalPrototypes,
-          Stage.RegisterElimination.ExternalPrototypesSha256);
       break;
     default:
       break;

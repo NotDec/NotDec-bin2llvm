@@ -276,21 +276,6 @@ if (BUILD_TESTING)
       native_stack_pad_slot_test
   )
 
-  add_executable(native_register_summary_test
-    tests/native_register_summary_test.cpp
-  )
-
-  target_link_libraries(native_register_summary_test
-    PRIVATE
-      notdec-bin2llvm-core
-  )
-
-  add_test(
-    NAME notdec.native_register_summary.fixpoint
-    COMMAND
-      native_register_summary_test
-  )
-
   foreach(register_test_group core vararg stack peephole audit boundary localssa demand interface)
     add_executable(native_register_${register_test_group}_test
       tests/native_register_${register_test_group}_test.cpp

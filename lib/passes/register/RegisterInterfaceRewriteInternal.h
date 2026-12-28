@@ -4,7 +4,6 @@
 
 #include "CalleeSavedSaveAnalysis.h"
 #include "RegisterEliminationInternal.h"
-#include "RegisterSummaryInternal.h"
 
 #include "notdec-bin2llvm/intrinsics/NativeRegisterBoundary.h"
 #include "notdec-bin2llvm/intrinsics/NativeRegisterPartialRead.h"

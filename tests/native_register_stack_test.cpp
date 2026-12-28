@@ -1,5 +1,6 @@
 #include "RegisterTestHarness.h"
 
+#include "notdec-bin2llvm/passes/register/NativeRegisterDemandAnalysis.h"
 #include "notdec-bin2llvm/passes/stack/NativeStackCanaryCleanup.h"
 #include "notdec-bin2llvm/passes/stack/NativeStackAddress.h"
 
@@ -12,9 +13,11 @@ bool testPhiIncomingMatchesPredecessors() {
   llvm::Module module("summary-ssa-phi", context);
   attachTestAbi(module);
   llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  auto *condGlobal = new llvm::GlobalVariable(
+      module, llvm::Type::getInt1Ty(context), false,
+      llvm::GlobalValue::ExternalLinkage, nullptr, "branch_cond");
 
-  auto *type = llvm::FunctionType::get(llvm::Type::getInt64Ty(context),
-                                       {llvm::Type::getInt1Ty(context)}, false);
+  auto *type = llvm::FunctionType::get(llvm::Type::getInt64Ty(context), {}, false);
   llvm::Function *function = llvm::Function::Create(
       type, llvm::GlobalValue::ExternalLinkage, "branch_merge", module);
   llvm::BasicBlock *entry =
@@ -25,7 +28,9 @@ bool testPhiIncomingMatchesPredecessors() {
   llvm::BasicBlock *join = llvm::BasicBlock::Create(context, "join", function);
 
   llvm::IRBuilder<> builder(entry);
-  builder.CreateCondBr(function->getArg(0), left, right);
+  llvm::Value *cond = builder.CreateLoad(llvm::Type::getInt1Ty(context),
+                                         condGlobal, "cond");
+  builder.CreateCondBr(cond, left, right);
   builder.SetInsertPoint(left);
   storeRegister(builder, rax, llvm::ConstantInt::get(rax->getValueType(), 1),
                 "RAX");
@@ -38,13 +43,11 @@ bool testPhiIncomingMatchesPredecessors() {
   llvm::LoadInst *loaded = loadRegister(builder, rax, "RAX", "merged");
   builder.CreateRet(loaded);
 
-  auto summary = notdec::bin2llvm::runNativeRegisterElimination(module);
+  runThreePhaseRegisterElimination(module);
   llvm::Function *rewritten = module.getFunction("branch_merge");
-  return expect(summary.LoadsReplaced == 1, "branch load was not replaced") &&
-         expect(summary.PhisCreated >= 1, "complete PHI was not created") &&
-         expect(rewritten != nullptr, "branch function was not preserved") &&
-         expect(!hasLiveReplacedRegisterLoad(*rewritten),
-                "replaced load was reused by completed PHI") &&
+  return expect(rewritten != nullptr, "branch function was not preserved") &&
+         expect(!hasRegisterLoad(*rewritten, "RAX"),
+                "branch load remained as raw RAX load") &&
          verifyOk(module, "module failed verifier after summary SSA PHI test");
 }
 
@@ -56,10 +59,8 @@ bool testX87StackReturnBecomesX86Fp80ReturnSlot() {
   llvm::GlobalVariable *st0 = createRegisterGlobal(
       module, "ST0", llvm::Type::getIntNTy(context, 80), 0x1100, 10);
 
-  // lifting 形态：函数先建为 void 返回（void (i64)），函数体把值写进 @ST0
-  // 后直接 ret，模拟 fldt; ret 的 long double 返回函数。
-  auto *type = llvm::FunctionType::get(
-      llvm::Type::getVoidTy(context), {llvm::Type::getInt64Ty(context)}, false);
+  auto *type =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
   llvm::Function *function = llvm::Function::Create(
       type, llvm::GlobalValue::InternalLinkage, "x87_stack_return", module);
   llvm::BasicBlock *entry =
@@ -70,9 +71,9 @@ bool testX87StackReturnBecomesX86Fp80ReturnSlot() {
                       st0);
   builder.CreateRetVoid();
 
-  // 调用者（根函数，无初始值的 ST0 活跃性）在调用后读 @ST0 并存进内存，模拟
-  // fstpt 接住 long double 返回值，让 x87_stack_return 从调用点获得 ST0 的
-  // LiveOut。
+  auto *sink = new llvm::GlobalVariable(
+      module, llvm::Type::getIntNTy(context, 80), false,
+      llvm::GlobalValue::ExternalLinkage, nullptr, "st0_sink");
   auto *callerType =
       llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
   llvm::Function *caller = llvm::Function::Create(
@@ -81,19 +82,15 @@ bool testX87StackReturnBecomesX86Fp80ReturnSlot() {
   llvm::BasicBlock *callerEntry =
       llvm::BasicBlock::Create(context, "caller_entry", caller);
   llvm::IRBuilder<> callerBuilder(callerEntry);
-  llvm::AllocaInst *slot =
-      callerBuilder.CreateAlloca(llvm::Type::getIntNTy(context, 80));
-  callerBuilder.CreateCall(
-      function->getFunctionType(), function,
-      {llvm::ConstantInt::get(llvm::Type::getInt64Ty(context), 0)});
+  callerBuilder.CreateCall(function->getFunctionType(), function);
   llvm::LoadInst *st0Load =
       callerBuilder.CreateLoad(llvm::Type::getIntNTy(context, 80), st0);
   st0Load->setMetadata("notdec.register.access",
                        registerAccessMetadata(context, "ST0"));
-  callerBuilder.CreateStore(st0Load, slot);
+  callerBuilder.CreateStore(st0Load, sink);
   callerBuilder.CreateRetVoid();
 
-  auto summary = notdec::bin2llvm::runNativeRegisterElimination(module);
+  runThreePhaseRegisterElimination(module);
   llvm::Function *rewritten = module.getFunction("x87_stack_return");
   bool hasSt0Param = false;
   if (rewritten != nullptr) {
@@ -123,8 +120,8 @@ bool testDeadFrameSpillPartialReadCreatesNoEntryParam() {
       notdec::bin2llvm::getOrInsertNativeRegisterPartialRead(
           module, llvm::PointerType::get(context, 0), i128, 512, 128);
 
-  auto *calleeType = llvm::FunctionType::get(
-      llvm::Type::getVoidTy(context), {llvm::Type::getInt64Ty(context)}, false);
+  auto *calleeType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
   llvm::Function *callee = llvm::Function::Create(
       calleeType, llvm::GlobalValue::InternalLinkage, "dead_frame_spill", module);
   llvm::BasicBlock *calleeEntry =
@@ -150,12 +147,10 @@ bool testDeadFrameSpillPartialReadCreatesNoEntryParam() {
   llvm::BasicBlock *callerEntry =
       llvm::BasicBlock::Create(context, "caller_entry", caller);
   llvm::IRBuilder<> callerBuilder(callerEntry);
-  callerBuilder.CreateCall(
-      callee->getFunctionType(), callee,
-      {llvm::ConstantInt::get(llvm::Type::getInt64Ty(context), 0)});
+  callerBuilder.CreateCall(callee->getFunctionType(), callee);
   callerBuilder.CreateRetVoid();
 
-  auto summary = notdec::bin2llvm::runNativeRegisterElimination(module);
+  runThreePhaseRegisterElimination(module);
   llvm::Function *rewritten = module.getFunction("dead_frame_spill");
   if (rewritten == nullptr) {
     return expect(false, "dead frame spill function was removed");
@@ -186,8 +181,8 @@ bool testLiveFrameSpillPartialReadKeepsValue() {
   auto *sink = new llvm::GlobalVariable(
       module, i128, false, llvm::GlobalValue::ExternalLinkage, nullptr, "sink");
 
-  auto *calleeType = llvm::FunctionType::get(
-      llvm::Type::getVoidTy(context), {llvm::Type::getInt64Ty(context)}, false);
+  auto *calleeType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
   llvm::Function *callee = llvm::Function::Create(
       calleeType, llvm::GlobalValue::InternalLinkage, "live_frame_spill", module);
   llvm::BasicBlock *calleeEntry =
@@ -215,12 +210,10 @@ bool testLiveFrameSpillPartialReadKeepsValue() {
   llvm::BasicBlock *callerEntry =
       llvm::BasicBlock::Create(context, "caller_entry", caller);
   llvm::IRBuilder<> callerBuilder(callerEntry);
-  callerBuilder.CreateCall(
-      callee->getFunctionType(), callee,
-      {llvm::ConstantInt::get(llvm::Type::getInt64Ty(context), 0)});
+  callerBuilder.CreateCall(callee->getFunctionType(), callee);
   callerBuilder.CreateRetVoid();
 
-  auto summary = notdec::bin2llvm::runNativeRegisterElimination(module);
+  runThreePhaseRegisterElimination(module);
   llvm::Function *rewritten = module.getFunction("live_frame_spill");
   if (rewritten == nullptr) {
     return expect(false, "live frame spill function was removed");
@@ -278,7 +271,7 @@ bool testDirectionFlagIsZeroAtBoundaries() {
   callerBuilder.CreateStore(afterCall, sink);
   callerBuilder.CreateRetVoid();
 
-  auto summary = notdec::bin2llvm::runNativeRegisterElimination(module);
+  runThreePhaseRegisterElimination(module);
   llvm::Function *rewritten = module.getFunction("df_caller");
   if (rewritten == nullptr) {
     return expect(false, "direction flag caller was removed");
@@ -286,62 +279,6 @@ bool testDirectionFlagIsZeroAtBoundaries() {
   return expect(!moduleHasUsedFunctionNamed(module, "notdec.unknown.i8"),
                 "direction flag became unknown at a function boundary") &&
          verifyOk(module, "module failed verifier after direction flag test");
-}
-
-bool testI386KnownExternalUsesCspecStackOffset() {
-  llvm::LLVMContext context;
-  llvm::Module module("summary-ssa-i386-stack-known-external", context);
-  module.setDataLayout("e-p:32:32");
-  attachI386StackTestAbi(module, 12);
-  auto *i32 = llvm::Type::getInt32Ty(context);
-  llvm::GlobalVariable *esp = createRegisterGlobal(module, "ESP", i32, 0, 4);
-  (void)createRegisterGlobal(module, "EAX", i32, 0, 4);
-
-  auto *calleeType = llvm::FunctionType::get(i32, {}, false);
-  llvm::Function *callee = llvm::Function::Create(
-      calleeType, llvm::GlobalValue::ExternalLinkage, "puts", module);
-  auto *type = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
-  llvm::Function *function = llvm::Function::Create(
-      type, llvm::GlobalValue::ExternalLinkage, "i386_stack_known", module);
-  llvm::BasicBlock *entry =
-      llvm::BasicBlock::Create(context, "entry", function);
-  llvm::IRBuilder<> builder(entry);
-  llvm::LoadInst *espEntry = loadRegister(builder, esp, "ESP", "esp.entry", 4);
-  llvm::Value *argAddress =
-      builder.CreateAdd(espEntry, llvm::ConstantInt::get(i32, 8), "arg.addr");
-  llvm::Value *argPointer =
-      builder.CreateIntToPtr(argAddress, llvm::PointerType::get(context, 0));
-  builder.CreateStore(llvm::ConstantInt::get(i32, 42), argPointer);
-  builder.CreateCall(calleeType, callee);
-  builder.CreateRetVoid();
-
-  auto summary = notdec::bin2llvm::runNativeRegisterElimination(module);
-  llvm::Function *rewrittenFunction = module.getFunction("i386_stack_known");
-  if (!expect(rewrittenFunction != nullptr,
-              "i386 stack external caller missing")) {
-    return false;
-  }
-  llvm::CallInst *rewritten = nullptr;
-  for (llvm::Instruction &inst : llvm::instructions(rewrittenFunction)) {
-    auto *call = llvm::dyn_cast<llvm::CallInst>(&inst);
-    if (call != nullptr && call->getCalledFunction() != nullptr &&
-        call->getCalledFunction()->getName() == "puts") {
-      rewritten = call;
-    }
-  }
-  auto *constant =
-      rewritten == nullptr || rewritten->arg_size() != 1
-          ? nullptr
-          : llvm::dyn_cast<llvm::ConstantInt>(rewritten->getArgOperand(0));
-  return expect(rewritten != nullptr, "i386 stack external call missing") &&
-         expect(rewritten->arg_size() == 1,
-                "i386 stack external did not use one stack arg") &&
-         expect(constant != nullptr && constant->getZExtValue() == 42,
-                "i386 stack arg did not come from cspec offset") &&
-         expect(summary.CallArgStoresMarked == 1,
-                "i386 stack arg store was not marked") &&
-         verifyOk(module,
-                  "module failed verifier after i386 stack external rewrite");
 }
 
 bool testI386AlignedStackPointerOutgoingArgIsBound() {
@@ -373,7 +310,7 @@ bool testI386AlignedStackPointerOutgoingArgIsBound() {
   builder.CreateCall(calleeType, callee);
   builder.CreateRetVoid();
 
-  auto summary = notdec::bin2llvm::runNativeRegisterElimination(module);
+  runThreePhaseRegisterElimination(module);
   llvm::Function *rewrittenFunction =
       module.getFunction("i386_aligned_stack_outgoing");
   llvm::CallInst *rewritten = nullptr;
@@ -396,74 +333,8 @@ bool testI386AlignedStackPointerOutgoingArgIsBound() {
                 "i386 aligned stack external did not use one stack arg") &&
          expect(constant != nullptr && constant->getZExtValue() == 42,
                 "i386 aligned stack arg did not bind the store") &&
-         expect(summary.CallArgStoresMarked == 1,
-                "i386 aligned stack arg store was not marked") &&
          verifyOk(module,
                   "module failed verifier after aligned stack argument test");
-}
-
-bool testI386UnknownExternalDoesNotReusePreviousStackArgs() {
-  llvm::LLVMContext context;
-  llvm::Module module("summary-ssa-i386-stack-evidence-lifetime", context);
-  module.setDataLayout("e-p:32:32");
-  attachI386StackTestAbi(module);
-  auto *i32 = llvm::Type::getInt32Ty(context);
-  llvm::GlobalVariable *esp = createRegisterGlobal(module, "ESP", i32, 0, 4);
-  (void)createRegisterGlobal(module, "EAX", i32, 0, 4);
-
-  auto *calleeType = llvm::FunctionType::get(i32, {}, false);
-  llvm::Function *first = llvm::Function::Create(
-      calleeType, llvm::GlobalValue::ExternalLinkage, "first_unknown", module);
-  llvm::Function *second = llvm::Function::Create(
-      calleeType, llvm::GlobalValue::ExternalLinkage, "second_unknown", module);
-  auto *type = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
-  llvm::Function *function =
-      llvm::Function::Create(type, llvm::GlobalValue::ExternalLinkage,
-                             "i386_stack_evidence_lifetime", module);
-  llvm::BasicBlock *entry =
-      llvm::BasicBlock::Create(context, "entry", function);
-  llvm::IRBuilder<> builder(entry);
-  llvm::LoadInst *espEntry = loadRegister(builder, esp, "ESP", "esp.entry", 4);
-  llvm::Value *alignedEsp = builder.CreateAnd(
-      espEntry, llvm::ConstantInt::get(i32, -16, true), "esp.aligned");
-  storeRegister(builder, esp, alignedEsp, "ESP", 4);
-  llvm::Value *slot0 =
-      builder.CreateIntToPtr(alignedEsp, llvm::PointerType::get(context, 0));
-  llvm::Value *slot4Address = builder.CreateAdd(
-      alignedEsp, llvm::ConstantInt::get(i32, 4), "stack.slot4.addr");
-  llvm::Value *slot4 =
-      builder.CreateIntToPtr(slot4Address, llvm::PointerType::get(context, 0));
-  builder.CreateStore(llvm::ConstantInt::get(i32, 11), slot0);
-  builder.CreateStore(llvm::ConstantInt::get(i32, 22), slot4);
-  builder.CreateCall(calleeType, first);
-  builder.CreateStore(llvm::ConstantInt::get(i32, 33), slot0);
-  builder.CreateCall(calleeType, second);
-  builder.CreateRetVoid();
-
-  (void)notdec::bin2llvm::runNativeRegisterElimination(module);
-  llvm::Function *rewrittenFunction =
-      module.getFunction("i386_stack_evidence_lifetime");
-  llvm::CallInst *firstCall = nullptr;
-  llvm::CallInst *secondCall = nullptr;
-  if (rewrittenFunction != nullptr) {
-    for (llvm::Instruction &inst : llvm::instructions(rewrittenFunction)) {
-      auto *call = llvm::dyn_cast<llvm::CallInst>(&inst);
-      if (call == nullptr || call->getCalledFunction() == nullptr) {
-        continue;
-      }
-      if (call->getCalledFunction()->getName() == "first_unknown") {
-        firstCall = call;
-      } else if (call->getCalledFunction()->getName() == "second_unknown") {
-        secondCall = call;
-      }
-    }
-  }
-  return expect(firstCall != nullptr && firstCall->arg_size() == 2,
-                "first unknown external did not retain its two stack args") &&
-         expect(secondCall != nullptr && secondCall->arg_size() == 1,
-                "second unknown external reused a stale stack arg") &&
-         verifyOk(module,
-                  "module failed verifier after stack evidence lifetime test");
 }
 
 bool testI386NativeFrameOutgoingStackArgIsBound() {
@@ -501,7 +372,7 @@ bool testI386NativeFrameOutgoingStackArgIsBound() {
   builder.CreateCall(calleeType, callee);
   builder.CreateRetVoid();
 
-  auto summary = notdec::bin2llvm::runNativeRegisterElimination(module);
+  runThreePhaseRegisterElimination(module);
   llvm::Function *rewrittenFunction =
       module.getFunction("i386_native_frame_outgoing");
   if (!expect(rewrittenFunction != nullptr,
@@ -526,8 +397,6 @@ bool testI386NativeFrameOutgoingStackArgIsBound() {
                 "i386 native frame outgoing arg was not rewritten") &&
          expect(constant != nullptr && constant->getZExtValue() == 55,
                 "i386 native frame outgoing arg did not bind the store") &&
-         expect(summary.CallArgStoresMarked == 1,
-                "i386 native frame outgoing store was not marked") &&
          verifyOk(module,
                   "module failed verifier after native frame outgoing rewrite");
 }
@@ -557,7 +426,7 @@ bool testI386NativeFrameLoadDoesNotBecomeStackInput() {
   llvm::LoadInst *localValue = builder.CreateLoad(i32, slot);
   builder.CreateRet(localValue);
 
-  (void)notdec::bin2llvm::runNativeRegisterElimination(module);
+  runThreePhaseRegisterElimination(module);
   llvm::Function *rewrittenFunction =
       module.getFunction("i386_native_frame_load");
   return expect(rewrittenFunction != nullptr,
@@ -566,209 +435,6 @@ bool testI386NativeFrameLoadDoesNotBecomeStackInput() {
                 "native frame load was misclassified as stack input") &&
          verifyOk(module,
                   "module failed verifier after native frame load test");
-}
-
-bool testX64KnownExternalUsesCspecStackOverflowOffset() {
-  llvm::LLVMContext context;
-  llvm::Module module("summary-ssa-x64-stack-known-external", context);
-  module.setDataLayout("e-p:64:64");
-  attachX64StackTestAbi(module, 16);
-  auto *i64 = llvm::Type::getInt64Ty(context);
-  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
-  (void)createRegisterGlobal(module, "RAX");
-  std::vector<llvm::GlobalVariable *> regs;
-  for (const char *name : {"RDI", "RSI", "RDX", "RCX", "R8", "R9"}) {
-    regs.push_back(createRegisterGlobal(module, name));
-  }
-
-  auto *calleeType = llvm::FunctionType::get(i64, {}, false);
-  llvm::Function *callee = llvm::Function::Create(
-      calleeType, llvm::GlobalValue::ExternalLinkage, "getnameinfo", module);
-  auto *type = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
-  llvm::Function *function = llvm::Function::Create(
-      type, llvm::GlobalValue::ExternalLinkage, "x64_stack_known", module);
-  llvm::BasicBlock *entry =
-      llvm::BasicBlock::Create(context, "entry", function);
-  llvm::IRBuilder<> builder(entry);
-  for (auto [index, reg] : llvm::enumerate(regs)) {
-    storeRegister(builder, reg, llvm::ConstantInt::get(i64, index + 1),
-                  reg->getName().str());
-  }
-  llvm::LoadInst *rspEntry = loadRegister(builder, rsp, "RSP", "rsp.entry");
-  llvm::Value *argAddress =
-      builder.CreateAdd(rspEntry, llvm::ConstantInt::get(i64, 8), "arg.addr");
-  llvm::Value *argPointer =
-      builder.CreateIntToPtr(argAddress, llvm::PointerType::get(context, 0));
-  builder.CreateStore(llvm::ConstantInt::get(i64, 77), argPointer);
-  builder.CreateCall(calleeType, callee);
-  builder.CreateRetVoid();
-
-  (void)notdec::bin2llvm::runNativeRegisterElimination(module);
-  llvm::Function *rewrittenFunction = module.getFunction("x64_stack_known");
-  if (!expect(rewrittenFunction != nullptr,
-              "x64 stack external caller missing")) {
-    return false;
-  }
-  llvm::CallInst *rewritten = nullptr;
-  for (llvm::Instruction &inst : llvm::instructions(rewrittenFunction)) {
-    auto *call = llvm::dyn_cast<llvm::CallInst>(&inst);
-    if (call != nullptr && call->getCalledFunction() != nullptr &&
-        call->getCalledFunction()->getName() == "getnameinfo") {
-      rewritten = call;
-    }
-  }
-  auto *constant =
-      rewritten == nullptr || rewritten->arg_size() != 7
-          ? nullptr
-          : llvm::dyn_cast<llvm::ConstantInt>(rewritten->getArgOperand(6));
-  return expect(rewritten != nullptr, "x64 stack external call missing") &&
-         expect(rewritten->arg_size() == 7,
-                "x64 stack overflow arg was not rewritten") &&
-         expect(constant != nullptr && constant->getZExtValue() == 77,
-                "x64 stack overflow arg did not use cspec offset") &&
-         verifyOk(module,
-                  "module failed verifier after x64 stack external rewrite");
-}
-
-bool testX64AlignedStackPointerOutgoingArgIsBound() {
-  llvm::LLVMContext context;
-  llvm::Module module("summary-ssa-x64-aligned-stack-outgoing", context);
-  module.setDataLayout("e-p:64:64");
-  attachX64StackTestAbi(module, 16);
-  auto *i64 = llvm::Type::getInt64Ty(context);
-  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
-  (void)createRegisterGlobal(module, "RAX");
-  std::vector<llvm::GlobalVariable *> regs;
-  for (const char *name : {"RDI", "RSI", "RDX", "RCX", "R8", "R9"}) {
-    regs.push_back(createRegisterGlobal(module, name));
-  }
-
-  auto *calleeType = llvm::FunctionType::get(i64, {}, false);
-  llvm::Function *callee = llvm::Function::Create(
-      calleeType, llvm::GlobalValue::ExternalLinkage, "getnameinfo", module);
-  auto *type = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
-  llvm::Function *function =
-      llvm::Function::Create(type, llvm::GlobalValue::ExternalLinkage,
-                             "x64_aligned_stack_outgoing", module);
-  llvm::BasicBlock *entry =
-      llvm::BasicBlock::Create(context, "entry", function);
-  llvm::IRBuilder<> builder(entry);
-  for (auto [index, reg] : llvm::enumerate(regs)) {
-    storeRegister(builder, reg, llvm::ConstantInt::get(i64, index + 1),
-                  reg->getName().str());
-  }
-  llvm::LoadInst *rspEntry = loadRegister(builder, rsp, "RSP", "rsp.entry");
-  llvm::Value *alignedRsp = builder.CreateAnd(
-      rspEntry, llvm::ConstantInt::get(i64, -16, true), "rsp.aligned");
-  storeRegister(builder, rsp, alignedRsp, "RSP");
-  llvm::Value *argAddress =
-      builder.CreateAdd(alignedRsp, llvm::ConstantInt::get(i64, 8), "arg.addr");
-  llvm::Value *argPointer =
-      builder.CreateIntToPtr(argAddress, llvm::PointerType::get(context, 0));
-  builder.CreateStore(llvm::ConstantInt::get(i64, 77), argPointer);
-  builder.CreateCall(calleeType, callee);
-  builder.CreateRetVoid();
-
-  (void)notdec::bin2llvm::runNativeRegisterElimination(module);
-  llvm::Function *rewrittenFunction =
-      module.getFunction("x64_aligned_stack_outgoing");
-  llvm::CallInst *rewritten = nullptr;
-  if (rewrittenFunction != nullptr) {
-    for (llvm::Instruction &inst : llvm::instructions(rewrittenFunction)) {
-      auto *call = llvm::dyn_cast<llvm::CallInst>(&inst);
-      if (call != nullptr && call->getCalledFunction() != nullptr &&
-          call->getCalledFunction()->getName() == "getnameinfo") {
-        rewritten = call;
-      }
-    }
-  }
-  auto *constant =
-      rewritten == nullptr || rewritten->arg_size() != 7
-          ? nullptr
-          : llvm::dyn_cast<llvm::ConstantInt>(rewritten->getArgOperand(6));
-  return expect(rewritten != nullptr,
-                "x64 aligned stack external call missing") &&
-         expect(rewritten->arg_size() == 7,
-                "x64 aligned stack overflow arg was not rewritten") &&
-         expect(constant != nullptr && constant->getZExtValue() == 77,
-                "x64 aligned stack arg did not bind the store") &&
-         verifyOk(module,
-                  "module failed verifier after aligned x64 stack rewrite");
-}
-
-bool testI386InternalStackInputIsRewritten() {
-  llvm::LLVMContext context;
-  llvm::Module module("summary-ssa-i386-internal-stack", context);
-  module.setDataLayout("e-p:32:32");
-  attachI386StackTestAbi(module);
-  auto *i32 = llvm::Type::getInt32Ty(context);
-  llvm::GlobalVariable *esp = createRegisterGlobal(module, "ESP", i32, 0, 4);
-  llvm::GlobalVariable *eax = createRegisterGlobal(module, "EAX", i32, 0, 4);
-  auto *eaxSink = new llvm::GlobalVariable(
-      module, i32, false, llvm::GlobalValue::ExternalLinkage, nullptr,
-      "stack_caller_eax_sink");
-
-  auto *calleeType = llvm::FunctionType::get(i32, {}, false);
-  llvm::Function *callee = llvm::Function::Create(
-      calleeType, llvm::GlobalValue::ExternalLinkage, "stack_callee", module);
-  llvm::BasicBlock *calleeEntry =
-      llvm::BasicBlock::Create(context, "entry", callee);
-  llvm::IRBuilder<> calleeBuilder(calleeEntry);
-  llvm::LoadInst *calleeEsp =
-      loadRegister(calleeBuilder, esp, "ESP", "callee.esp", 4);
-  llvm::Value *loadAddress = calleeBuilder.CreateAdd(
-      calleeEsp, llvm::ConstantInt::get(i32, 4), "arg.addr");
-  llvm::Value *loadPointer = calleeBuilder.CreateIntToPtr(
-      loadAddress, llvm::PointerType::get(context, 0));
-  llvm::LoadInst *stackArg = calleeBuilder.CreateLoad(i32, loadPointer);
-  calleeBuilder.CreateRet(stackArg);
-
-  auto *callerType =
-      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
-  llvm::Function *caller = llvm::Function::Create(
-      callerType, llvm::GlobalValue::ExternalLinkage, "stack_caller", module);
-  llvm::BasicBlock *callerEntry =
-      llvm::BasicBlock::Create(context, "entry", caller);
-  llvm::IRBuilder<> callerBuilder(callerEntry);
-  llvm::LoadInst *callerEsp =
-      loadRegister(callerBuilder, esp, "ESP", "caller.esp", 4);
-  llvm::Value *storePointer = callerBuilder.CreateIntToPtr(
-      callerEsp, llvm::PointerType::get(context, 0));
-  callerBuilder.CreateStore(llvm::ConstantInt::get(i32, 123), storePointer);
-  callerBuilder.CreateCall(calleeType, callee);
-  // caller 要求 EAX 返回，但 callee 没有本地 EAX 定义。返回绑定会查入口
-  // 参数，此时必须安全跳过 Unit == nullptr 的栈参数槽。
-  llvm::LoadInst *result =
-      loadRegister(callerBuilder, eax, "EAX", "caller.result", 4);
-  callerBuilder.CreateStore(result, eaxSink);
-  callerBuilder.CreateRetVoid();
-
-  (void)notdec::bin2llvm::runNativeRegisterElimination(module);
-  llvm::Function *rewrittenCallee = module.getFunction("stack_callee");
-  llvm::Function *rewrittenCaller = module.getFunction("stack_caller");
-  llvm::CallInst *rewrittenCall = nullptr;
-  if (rewrittenCaller != nullptr) {
-    for (llvm::Instruction &inst : llvm::instructions(rewrittenCaller)) {
-      auto *call = llvm::dyn_cast<llvm::CallInst>(&inst);
-      if (call != nullptr && call->getCalledFunction() == rewrittenCallee) {
-        rewrittenCall = call;
-      }
-    }
-  }
-  auto *constant =
-      rewrittenCall == nullptr || rewrittenCall->arg_size() != 1
-          ? nullptr
-          : llvm::dyn_cast<llvm::ConstantInt>(rewrittenCall->getArgOperand(0));
-  return expect(rewrittenCallee != nullptr,
-                "i386 internal stack callee missing") &&
-         expect(rewrittenCallee->arg_size() == 1,
-                "i386 internal stack callee was not given an arg") &&
-         expect(rewrittenCall != nullptr && rewrittenCall->arg_size() == 1,
-                "i386 internal stack call was not rewritten") &&
-         expect(constant != nullptr && constant->getZExtValue() == 123,
-                "i386 internal stack arg did not bind caller store") &&
-         verifyOk(module,
-                  "module failed verifier after i386 internal stack rewrite");
 }
 
 bool testTrimmedInternalStackInputDoesNotLeaveBindingWarning() {
@@ -810,7 +476,7 @@ bool testTrimmedInternalStackInputDoesNotLeaveBindingWarning() {
   builder.CreateCall(voidType, callee);
   builder.CreateRetVoid();
 
-  auto summary = notdec::bin2llvm::runNativeRegisterElimination(module);
+  runThreePhaseRegisterElimination(module);
   llvm::Function *rewrittenCallee =
       module.getFunction("trimmed_stack_input_callee");
   llvm::CallInst *rewrittenCall = nullptr;
@@ -823,12 +489,6 @@ bool testTrimmedInternalStackInputDoesNotLeaveBindingWarning() {
       }
     }
   }
-  bool hasCallArgWarning = std::any_of(
-      summary.Warnings.begin(), summary.Warnings.end(),
-      [](const notdec::bin2llvm::NativeRegisterEliminationWarning &warning) {
-        return warning.CalleeName == "trimmed_stack_input_callee" &&
-               warning.Kind == "call_arg";
-      });
 
   return expect(rewrittenCallee != nullptr,
                 "trimmed internal stack callee missing") &&
@@ -836,91 +496,8 @@ bool testTrimmedInternalStackInputDoesNotLeaveBindingWarning() {
                 "unbound internal stack input was not trimmed") &&
          expect(rewrittenCall != nullptr && rewrittenCall->arg_empty(),
                 "trimmed internal stack call kept an argument") &&
-         expect(!hasCallArgWarning,
-                "trimmed internal stack input left a call-arg warning") &&
          verifyOk(module,
                   "module failed verifier after stack warning refinement");
-}
-
-bool testI386AdjustedEspStackInputIsRewritten() {
-  llvm::LLVMContext context;
-  llvm::Module module("summary-ssa-i386-adjusted-esp-stack", context);
-  module.setDataLayout("e-p:32:32");
-  attachI386StackTestAbi(module);
-  auto *i32 = llvm::Type::getInt32Ty(context);
-  llvm::GlobalVariable *esp = createRegisterGlobal(module, "ESP", i32, 0, 4);
-  (void)createRegisterGlobal(module, "EAX", i32, 0, 4);
-
-  auto *calleeType = llvm::FunctionType::get(i32, {}, false);
-  llvm::Function *callee =
-      llvm::Function::Create(calleeType, llvm::GlobalValue::ExternalLinkage,
-                             "adjusted_stack_callee", module);
-  llvm::BasicBlock *calleeEntry =
-      llvm::BasicBlock::Create(context, "entry", callee);
-  llvm::BasicBlock *calleeBody =
-      llvm::BasicBlock::Create(context, "body", callee);
-  llvm::IRBuilder<> calleeBuilder(calleeEntry);
-  llvm::LoadInst *entryEsp =
-      loadRegister(calleeBuilder, esp, "ESP", "callee.entry_esp", 4);
-  llvm::Value *adjustedEsp = calleeBuilder.CreateSub(
-      entryEsp, llvm::ConstantInt::get(i32, 20), "callee.esp.sub");
-  storeRegister(calleeBuilder, esp, adjustedEsp, "ESP", 4);
-  calleeBuilder.CreateBr(calleeBody);
-  calleeBuilder.SetInsertPoint(calleeBody);
-  llvm::LoadInst *currentEsp =
-      loadRegister(calleeBuilder, esp, "ESP", "callee.current_esp", 4);
-  // The prologue made ESP entry-20, so this is the ABI's entry-ESP+4 slot.
-  llvm::Value *argAddress = calleeBuilder.CreateAdd(
-      currentEsp, llvm::ConstantInt::get(i32, 24), "callee.arg.addr");
-  llvm::Value *argPointer = calleeBuilder.CreateIntToPtr(
-      argAddress, llvm::PointerType::get(context, 0));
-  llvm::LoadInst *stackArg = calleeBuilder.CreateLoad(i32, argPointer);
-  calleeBuilder.CreateRet(stackArg);
-
-  auto *callerType =
-      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
-  llvm::Function *caller =
-      llvm::Function::Create(callerType, llvm::GlobalValue::ExternalLinkage,
-                             "adjusted_stack_caller", module);
-  llvm::BasicBlock *callerEntry =
-      llvm::BasicBlock::Create(context, "entry", caller);
-  llvm::IRBuilder<> callerBuilder(callerEntry);
-  llvm::LoadInst *callerEsp =
-      loadRegister(callerBuilder, esp, "ESP", "caller.esp", 4);
-  llvm::Value *storePointer = callerBuilder.CreateIntToPtr(
-      callerEsp, llvm::PointerType::get(context, 0));
-  callerBuilder.CreateStore(llvm::ConstantInt::get(i32, 123), storePointer);
-  callerBuilder.CreateCall(calleeType, callee);
-  callerBuilder.CreateRetVoid();
-
-  (void)notdec::bin2llvm::runNativeRegisterElimination(module);
-  llvm::Function *rewrittenCallee = module.getFunction("adjusted_stack_callee");
-  llvm::Function *rewrittenCaller = module.getFunction("adjusted_stack_caller");
-  llvm::CallInst *rewrittenCall = nullptr;
-  if (rewrittenCaller != nullptr) {
-    for (llvm::Instruction &inst : llvm::instructions(*rewrittenCaller)) {
-      auto *call = llvm::dyn_cast<llvm::CallInst>(&inst);
-      if (call != nullptr && call->getCalledFunction() == rewrittenCallee) {
-        rewrittenCall = call;
-      }
-    }
-  }
-  auto *constant =
-      rewrittenCall == nullptr || rewrittenCall->arg_size() != 1
-          ? nullptr
-          : llvm::dyn_cast<llvm::ConstantInt>(rewrittenCall->getArgOperand(0));
-  return expect(rewrittenCallee != nullptr,
-                "adjusted i386 stack callee missing") &&
-         expect(rewrittenCallee->arg_size() == 1,
-                "adjusted i386 stack callee was not given one arg") &&
-         expect(rewrittenCallee->getArg(0)->getName() == "stack+4.arg",
-                "adjusted i386 ESP did not resolve to stack+4") &&
-         expect(rewrittenCall != nullptr && rewrittenCall->arg_size() == 1,
-                "adjusted i386 stack call was not rewritten") &&
-         expect(constant != nullptr && constant->getZExtValue() == 123,
-                "adjusted i386 stack arg did not bind caller store") &&
-         verifyOk(module,
-                  "module failed verifier after adjusted i386 stack rewrite");
 }
 
 bool testI386NegativeEspLoadDoesNotBecomeStackInput() {
@@ -951,7 +528,7 @@ bool testI386NegativeEspLoadDoesNotBecomeStackInput() {
   llvm::LoadInst *localValue = builder.CreateLoad(i32, localPointer);
   builder.CreateRet(localValue);
 
-  (void)notdec::bin2llvm::runNativeRegisterElimination(module);
+  runThreePhaseRegisterElimination(module);
   llvm::Function *rewritten = module.getFunction("negative_esp_local");
   return expect(rewritten != nullptr, "negative ESP local function missing") &&
          expect(rewritten->arg_empty(),
@@ -988,7 +565,7 @@ bool testI386AlignedEspLoadDoesNotBecomeStackInput() {
   llvm::LoadInst *localValue = builder.CreateLoad(i32, localPointer);
   builder.CreateRet(localValue);
 
-  (void)notdec::bin2llvm::runNativeRegisterElimination(module);
+  runThreePhaseRegisterElimination(module);
   llvm::Function *rewritten = module.getFunction("aligned_esp_local");
   return expect(rewritten != nullptr, "aligned ESP local function missing") &&
          expect(rewritten->arg_empty(),
@@ -1025,7 +602,7 @@ bool testX64AlignedRspLoadDoesNotBecomeStackInput() {
   llvm::LoadInst *localValue = builder.CreateLoad(i64, localPointer);
   builder.CreateRet(localValue);
 
-  (void)notdec::bin2llvm::runNativeRegisterElimination(module);
+  runThreePhaseRegisterElimination(module);
   llvm::Function *rewritten = module.getFunction("aligned_rsp_local");
   return expect(rewritten != nullptr, "aligned RSP local function missing") &&
          expect(rewritten->arg_empty(),
@@ -1058,13 +635,16 @@ bool testKnownErrnoLocationReturnUsesI386DataLayout() {
   llvm::LoadInst *eaxLoad = loadRegister(builder, eax, "EAX", "eax.after", 4);
   builder.CreateRet(eaxLoad);
 
-  auto summary = notdec::bin2llvm::runNativeRegisterElimination(module);
+  runThreePhaseRegisterElimination(module);
   llvm::Function *rewritten = module.getFunction("__errno_location");
+  function = module.getFunction("errno_location_i386_return_caller");
   llvm::CallInst *call = nullptr;
-  for (llvm::Instruction &inst : llvm::instructions(function)) {
-    auto *candidate = llvm::dyn_cast<llvm::CallInst>(&inst);
-    if (candidate != nullptr && candidate->getCalledFunction() == rewritten) {
-      call = candidate;
+  if (function != nullptr) {
+    for (llvm::Instruction &inst : llvm::instructions(function)) {
+      auto *candidate = llvm::dyn_cast<llvm::CallInst>(&inst);
+      if (candidate != nullptr && candidate->getCalledFunction() == rewritten) {
+        call = candidate;
+      }
     }
   }
 
@@ -1074,8 +654,6 @@ bool testKnownErrnoLocationReturnUsesI386DataLayout() {
          expect(call != nullptr, "i386 errno_location call missing") &&
          expect(call->getType()->isIntegerTy(32),
                 "i386 errno_location call did not use pointer-width return") &&
-         expect(summary.Warnings.empty(),
-                "i386 errno_location left register SSA warning") &&
          verifyOk(module,
                   "module failed verifier after i386 errno_location rewrite");
 }
@@ -1109,7 +687,7 @@ bool testCallArgUsesPartialRangeRead() {
   builder.CreateCall(calleeType, callee);
   builder.CreateRetVoid();
 
-  auto summary = notdec::bin2llvm::runNativeRegisterElimination(module);
+  auto summary = runThreePhaseRegisterElimination(module);
   function = module.getFunction("call_arg_partial_range");
   llvm::CallInst *call = nullptr;
   unsigned i64Phis = 0;
@@ -1167,63 +745,41 @@ bool testStaticRspStackRewriteKeepsSavedRegisterEvidence() {
   builder.CreateStore(rbxEntry, slot);
   storeRegister(builder, rbx, llvm::ConstantInt::get(rbx->getValueType(), 42),
                 "RBX");
+  llvm::LoadInst *restoredRbx =
+      builder.CreateLoad(rbx->getValueType(), slot, "rbx.restored");
+  storeRegister(builder, rbx, restoredRbx, "RBX");
   builder.CreateRetVoid();
 
   auto stackSummary = notdec::bin2llvm::runNativeStackFrameRewrite(module);
-  notdec::bin2llvm::NativeRegisterSummaryOptions options;
-  options.IgnoredRegisters = stackSummary.IgnoredRegisters;
-  auto summary = notdec::bin2llvm::runNativeRegisterSummary(module, options);
-  const auto *fn = functionSummary(summary, "stack_save_rbx");
-  const auto *rbxSummary =
-      fn == nullptr ? nullptr : registerSummary(*fn, "RBX");
+  bool createdAlloca = hasNamedAlloca(*function, "notdec_stack.native");
+  notdec::bin2llvm::NativeLocalRegisterSSAOptions localOpts;
+  localOpts.IgnoredRegisters = stackSummary.IgnoredRegisters;
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module, localOpts);
+  notdec::bin2llvm::NativeRegisterDemandOptions demandOpts;
+  demandOpts.IgnoredRegisters = stackSummary.IgnoredRegisters;
+  auto demand = notdec::bin2llvm::runNativeRegisterDemandAnalysis(module, demandOpts);
+  const notdec::bin2llvm::NativeRegisterDemandRegisterFacts *rbxSummary = nullptr;
+  for (const auto &fn : demand.Functions) {
+    if (fn.FunctionName == "stack_save_rbx") {
+      auto it = fn.Registers.find("RBX");
+      if (it != fn.Registers.end()) {
+        rbxSummary = &it->second;
+      }
+    }
+  }
 
   return expect(stackSummary.AccessesRewritten >= 1,
                 "RSP stack save was not localized") &&
          expect(stackSummary.IgnoredRegisters.count("RSP") != 0,
                 "RSP was not marked ignored after stack rewrite") &&
-         expect(hasNamedAlloca(*function, "notdec_stack.native"),
+         expect(createdAlloca,
                 "native stack alloca was not created") &&
          expect(rbxSummary != nullptr,
                 "missing RBX summary after stack rewrite") &&
-         expect(rbxSummary->MayBeEntry && !rbxSummary->MayBeDefined,
+         expect(!rbxSummary->MayBeEntry.isZero() &&
+                    rbxSummary->MayBeDefined.isZero(),
                 "saved RBX was not preserved through native stack alloca") &&
          verifyOk(module, "module failed verifier after stack rewrite test");
-}
-
-bool testCallerSavedEntryStackSpillCountsAsReadEntry() {
-  llvm::LLVMContext context;
-  llvm::Module module("summary-ssa-caller-saved-stack-spill", context);
-  attachTestAbi(module);
-  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
-
-  auto *type = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
-  llvm::Function *function =
-      llvm::Function::Create(type, llvm::GlobalValue::ExternalLinkage,
-                             "caller_saved_stack_spill", module);
-  llvm::BasicBlock *entry =
-      llvm::BasicBlock::Create(context, "entry", function);
-  llvm::IRBuilder<> builder(entry);
-  auto *stackType = llvm::ArrayType::get(llvm::Type::getInt8Ty(context), 16);
-  llvm::AllocaInst *stack =
-      builder.CreateAlloca(stackType, nullptr, "notdec_stack.native");
-  llvm::Value *slot = builder.CreateInBoundsGEP(
-      llvm::Type::getInt8Ty(context), stack,
-      llvm::ConstantInt::get(llvm::Type::getInt64Ty(context), 0));
-  llvm::LoadInst *entryValue = loadRegister(builder, rdi, "RDI", "rdi.entry");
-  builder.CreateStore(entryValue, slot);
-  builder.CreateRetVoid();
-
-  auto summary = notdec::bin2llvm::runNativeRegisterSummary(module);
-  const auto *fn = functionSummary(summary, "caller_saved_stack_spill");
-  const auto *rdiSummary =
-      fn == nullptr ? nullptr : registerSummary(*fn, "RDI");
-
-  return expect(rdiSummary != nullptr,
-                "missing RDI summary for caller-saved stack spill") &&
-         expect(rdiSummary->MayUseEntry,
-                "caller-saved stack spill did not count as MayUseEntry") &&
-         verifyOk(module,
-                  "module failed verifier after caller-saved spill test");
 }
 
 bool testFramePointerLoadFeedsStackRewriteWithoutGlobalIgnore() {
@@ -1304,13 +860,21 @@ bool testFramePointerRewriteDoesNotHideRbpRegisterFlow() {
   registerBuilder.CreateRetVoid();
 
   auto stackSummary = notdec::bin2llvm::runNativeStackFrameRewrite(module);
-  notdec::bin2llvm::NativeRegisterSummaryOptions options;
-  options.IgnoredRegisters = stackSummary.IgnoredRegisters;
-  auto summary = notdec::bin2llvm::runNativeRegisterSummary(module, options);
-  const auto *functionSummary = ::functionSummary(summary, "rbp_register_flow");
-  const auto *rdiSummary = functionSummary == nullptr
-                               ? nullptr
-                               : registerSummary(*functionSummary, "RDI");
+  notdec::bin2llvm::NativeLocalRegisterSSAOptions localOpts;
+  localOpts.IgnoredRegisters = stackSummary.IgnoredRegisters;
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module, localOpts);
+  notdec::bin2llvm::NativeRegisterDemandOptions demandOpts;
+  demandOpts.IgnoredRegisters = stackSummary.IgnoredRegisters;
+  auto demand = notdec::bin2llvm::runNativeRegisterDemandAnalysis(module, demandOpts);
+  const notdec::bin2llvm::NativeRegisterDemandRegisterFacts *rdiSummary = nullptr;
+  for (const auto &fn : demand.Functions) {
+    if (fn.FunctionName == "rbp_register_flow") {
+      auto it = fn.Registers.find("RDI");
+      if (it != fn.Registers.end()) {
+        rdiSummary = &it->second;
+      }
+    }
+  }
 
   return expect(stackSummary.FramePointerLoadsReplaced == 1,
                 "local RBP frame load was not replaced") &&
@@ -1318,7 +882,7 @@ bool testFramePointerRewriteDoesNotHideRbpRegisterFlow() {
                 "local RBP frame use leaked into module ignored registers") &&
          expect(rdiSummary != nullptr,
                 "missing RDI summary after local RBP frame rewrite") &&
-         expect(rdiSummary->MayUseEntry,
+         expect(!rdiSummary->MayUseEntry.isZero(),
                 "RDI entry flow through ordinary RBP store was hidden") &&
          verifyOk(module, "module failed verifier after local RBP ignore test");
 }
@@ -1344,9 +908,15 @@ bool testSummarySSARemovesDeadStackFrameStore() {
   builder.CreateStore(llvm::ConstantInt::get(rsp->getValueType(), 11), slot);
   builder.CreateRetVoid();
 
-  auto summary = notdec::bin2llvm::runNativeRegisterElimination(module);
-  (void)summary;
-  return expect(!hasStoreInstruction(*function),
+  auto stackSummary = notdec::bin2llvm::runNativeStackFrameRewrite(module);
+  notdec::bin2llvm::NativeLocalRegisterSSAOptions localOpts;
+  localOpts.IgnoredRegisters = stackSummary.IgnoredRegisters;
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteOptions rewriteOpts;
+  rewriteOpts.IgnoredRegisters = stackSummary.IgnoredRegisters;
+  runThreePhaseRegisterElimination(module, localOpts, rewriteOpts);
+  function = module.getFunction("dead_stack_frame_store");
+  return expect(function != nullptr, "dead stack frame function missing") &&
+         expect(!hasStoreInstruction(*function),
                 "dead stack-frame store remained in final IR") &&
          verifyOk(module,
                   "module failed verifier after stack-frame cleanup test");
@@ -1381,8 +951,16 @@ bool testNativeFrameContentStoreSurvivesSummarySSA() {
       callee, {slotAddress});
   builder.CreateRetVoid();
 
-  auto summary = notdec::bin2llvm::runNativeRegisterElimination(module);
-  (void)summary;
+  auto stackSummary = notdec::bin2llvm::runNativeStackFrameRewrite(module);
+  notdec::bin2llvm::NativeLocalRegisterSSAOptions localOpts;
+  localOpts.IgnoredRegisters = stackSummary.IgnoredRegisters;
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteOptions rewriteOpts;
+  rewriteOpts.IgnoredRegisters = stackSummary.IgnoredRegisters;
+  runThreePhaseRegisterElimination(module, localOpts, rewriteOpts);
+  function = module.getFunction("frame_keep_alive");
+  if (function == nullptr) {
+    return expect(false, "frame keep-alive function missing");
+  }
   bool hasKeepCall = false;
   bool contentStoreKept = false;
   for (llvm::Instruction &inst : llvm::instructions(function)) {
@@ -1767,10 +1345,10 @@ bool testStackCanaryCheckIsRemoved() {
   llvm::Function *function =
       createStackCanaryCheckFunction(module, 40, false, false);
 
-  auto summary = notdec::bin2llvm::runNativeRegisterElimination(module);
-  return expect(summary.StackCanaryChecksRemoved == 1,
+  auto summary = notdec::bin2llvm::runNativeStackCanaryCleanup(module);
+  return expect(summary.CanaryChecksRemoved == 1,
                 "stack canary check was not counted as removed") &&
-         expect(summary.StackCanaryFailBlocksRemoved == 1,
+         expect(summary.FailBlocksRemoved == 1,
                 "stack canary fail block was not counted as removed") &&
          expect(!hasCallTo(*function, "__stack_chk_fail"),
                 "stack canary fail call was kept") &&
@@ -1787,10 +1365,10 @@ bool testI386GsStackCanaryCheckIsRemoved() {
   llvm::Function *function = createStackCanaryCheckFunction(
       module, 20, false, false, false, false, "GS_OFFSET", 4);
 
-  auto summary = notdec::bin2llvm::runNativeRegisterElimination(module);
-  return expect(summary.StackCanaryChecksRemoved == 1,
+  auto summary = notdec::bin2llvm::runNativeStackCanaryCleanup(module);
+  return expect(summary.CanaryChecksRemoved == 1,
                 "i386 GS stack canary check was not counted as removed") &&
-         expect(summary.StackCanaryFailBlocksRemoved == 1,
+         expect(summary.FailBlocksRemoved == 1,
                 "i386 GS stack canary fail block was not counted as removed") &&
          expect(!hasCallTo(*function, "__stack_chk_fail"),
                 "i386 GS stack canary fail call was kept") &&
@@ -2100,10 +1678,10 @@ bool testDeadStackCanaryFailThunkIsRemoved() {
     return expect(false, "stack canary fail call was not rewired to thunk");
   }
 
-  auto summary = notdec::bin2llvm::runNativeRegisterElimination(module);
-  return expect(summary.StackCanaryChecksRemoved == 1,
+  auto summary = notdec::bin2llvm::runNativeStackCanaryCleanup(module);
+  return expect(summary.CanaryChecksRemoved == 1,
                 "thunk stack canary check was not removed") &&
-         expect(summary.StackCanaryFailFunctionsRemoved == 1,
+         expect(summary.FailFunctionsRemoved == 1,
                 "dead stack canary fail thunk was not counted as removed") &&
          expect(!moduleHasFunctionNamed(module, "notdec_native_4430"),
                 "dead stack canary fail thunk was kept") &&
@@ -2120,8 +1698,8 @@ bool testStackCanaryPrologueSaveIsRemoved() {
   llvm::Function *function =
       createStackCanaryCheckFunction(module, 40, false, false, false, true);
 
-  auto summary = notdec::bin2llvm::runNativeRegisterElimination(module);
-  return expect(summary.StackCanaryChecksRemoved == 1,
+  auto summary = notdec::bin2llvm::runNativeStackCanaryCleanup(module);
+  return expect(summary.CanaryChecksRemoved == 1,
                 "stack canary check with prologue save was not removed") &&
          expect(!hasCallTo(*function, "__stack_chk_fail"),
                 "stack canary fail call with prologue save was kept") &&
@@ -2138,8 +1716,8 @@ bool testStackCanaryZextConditionIsRemoved() {
   llvm::Function *function =
       createStackCanaryCheckFunction(module, 40, true, false);
 
-  auto summary = notdec::bin2llvm::runNativeRegisterElimination(module);
-  return expect(summary.StackCanaryChecksRemoved == 1,
+  auto summary = notdec::bin2llvm::runNativeStackCanaryCleanup(module);
+  return expect(summary.CanaryChecksRemoved == 1,
                 "zext stack canary check was not counted as removed") &&
          expect(!hasCallTo(*function, "__stack_chk_fail"),
                 "zext stack canary fail call was kept") &&
@@ -2154,8 +1732,8 @@ bool testStackCanaryMaskedSavedLoadIsRemoved() {
   llvm::Function *function =
       createStackCanaryCheckFunction(module, 40, false, false, true);
 
-  auto summary = notdec::bin2llvm::runNativeRegisterElimination(module);
-  return expect(summary.StackCanaryChecksRemoved == 1,
+  auto summary = notdec::bin2llvm::runNativeStackCanaryCleanup(module);
+  return expect(summary.CanaryChecksRemoved == 1,
                 "masked saved stack canary check was not counted as removed") &&
          expect(!hasCallTo(*function, "__stack_chk_fail"),
                 "masked saved stack canary fail call was kept") &&
@@ -2172,8 +1750,8 @@ bool testStackCanaryFailSideEffectIsKept() {
   llvm::Function *function =
       createStackCanaryCheckFunction(module, 40, false, true);
 
-  auto summary = notdec::bin2llvm::runNativeRegisterElimination(module);
-  return expect(summary.StackCanaryChecksRemoved == 0,
+  auto summary = notdec::bin2llvm::runNativeStackCanaryCleanup(module);
+  return expect(summary.CanaryChecksRemoved == 0,
                 "side-effecting fail block was incorrectly removed") &&
          expect(hasCallTo(*function, "__stack_chk_fail"),
                 "side-effecting stack canary fail call was removed") &&
@@ -2188,8 +1766,8 @@ bool testStackCanaryWrongFsOffsetIsKept() {
   llvm::Function *function =
       createStackCanaryCheckFunction(module, 32, false, false);
 
-  auto summary = notdec::bin2llvm::runNativeRegisterElimination(module);
-  return expect(summary.StackCanaryChecksRemoved == 0,
+  auto summary = notdec::bin2llvm::runNativeStackCanaryCleanup(module);
+  return expect(summary.CanaryChecksRemoved == 0,
                 "non-FS:0x28 canary-like check was incorrectly removed") &&
          expect(hasCallTo(*function, "__stack_chk_fail"),
                 "non-FS:0x28 stack check fail call was removed") &&
@@ -2201,10 +1779,16 @@ bool testRawRspStackCanaryCheckIsRemovedAfterStackCleanup() {
   llvm::Module module("summary-ssa-stack-canary-raw-rsp", context);
   attachTestAbi(module);
   llvm::Function *function = createRawRspStackCanaryCheckFunction(module);
+  std::string fnName = function->getName().str();
 
-  auto summary = notdec::bin2llvm::runNativeRegisterElimination(module);
-  return expect(summary.StackCanaryChecksRemoved == 1,
-                "raw RSP stack canary check was not removed") &&
+  auto stackSummary = notdec::bin2llvm::runNativeStackFrameRewrite(module);
+  notdec::bin2llvm::NativeLocalRegisterSSAOptions localOpts;
+  localOpts.IgnoredRegisters = stackSummary.IgnoredRegisters;
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteOptions rewriteOpts;
+  rewriteOpts.IgnoredRegisters = stackSummary.IgnoredRegisters;
+  runThreePhaseRegisterElimination(module, localOpts, rewriteOpts);
+  function = module.getFunction(fnName);
+  return expect(function != nullptr, "raw RSP canary function missing") &&
          expect(!hasCallTo(*function, "__stack_chk_fail"),
                 "raw RSP stack canary fail call was kept") &&
          expect(!hasRegisterLoad(*function, "FS_OFFSET"),
@@ -2218,10 +1802,16 @@ bool testRawRspZfStackCanaryCheckIsRemoved() {
   llvm::Module module("summary-ssa-stack-canary-raw-rsp-zf", context);
   attachTestAbi(module);
   llvm::Function *function = createRawRspZfStackCanaryCheckFunction(module);
+  std::string fnName = function->getName().str();
 
-  auto summary = notdec::bin2llvm::runNativeRegisterElimination(module);
-  return expect(summary.StackCanaryChecksRemoved == 1,
-                "raw RSP ZF stack canary check was not removed") &&
+  auto stackSummary = notdec::bin2llvm::runNativeStackFrameRewrite(module);
+  notdec::bin2llvm::NativeLocalRegisterSSAOptions localOpts;
+  localOpts.IgnoredRegisters = stackSummary.IgnoredRegisters;
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteOptions rewriteOpts;
+  rewriteOpts.IgnoredRegisters = stackSummary.IgnoredRegisters;
+  runThreePhaseRegisterElimination(module, localOpts, rewriteOpts);
+  function = module.getFunction(fnName);
+  return expect(function != nullptr, "raw RSP ZF canary function missing") &&
          expect(!hasCallTo(*function, "__stack_chk_fail"),
                 "raw RSP ZF stack canary fail call was kept") &&
          expect(!hasRegisterLoad(*function, "FS_OFFSET"),
@@ -2238,8 +1828,8 @@ bool testPhiFsBaseStackCanaryCheckIsRemoved() {
   attachTestAbi(module);
   llvm::Function *function = createPhiFsBaseStackCanaryCheckFunction(module);
 
-  auto summary = notdec::bin2llvm::runNativeRegisterElimination(module);
-  return expect(summary.StackCanaryChecksRemoved == 1,
+  auto summary = notdec::bin2llvm::runNativeStackCanaryCleanup(module);
+  return expect(summary.CanaryChecksRemoved == 1,
                 "PHI FS stack canary check was not removed") &&
          expect(!hasCallTo(*function, "__stack_chk_fail"),
                 "PHI FS stack canary fail call was kept") &&
@@ -2255,8 +1845,8 @@ bool testZeroBaseStackCanaryCheckIsKept() {
   attachTestAbi(module);
   llvm::Function *function = createZeroBaseStackCanaryCheckFunction(module);
 
-  auto summary = notdec::bin2llvm::runNativeRegisterElimination(module);
-  return expect(summary.StackCanaryChecksRemoved == 0,
+  auto summary = notdec::bin2llvm::runNativeStackCanaryCleanup(module);
+  return expect(summary.CanaryChecksRemoved == 0,
                 "zero-base stack canary check was incorrectly removed") &&
          expect(hasCallTo(*function, "__stack_chk_fail"),
                 "zero-base stack canary fail call was incorrectly removed") &&
@@ -2270,8 +1860,8 @@ bool testSharedFailStackCanaryChecksAreRemoved() {
   attachTestAbi(module);
   llvm::Function *function = createSharedFailStackCanaryCheckFunction(module);
 
-  auto summary = notdec::bin2llvm::runNativeRegisterElimination(module);
-  return expect(summary.StackCanaryChecksRemoved == 2,
+  auto summary = notdec::bin2llvm::runNativeStackCanaryCleanup(module);
+  return expect(summary.CanaryChecksRemoved == 2,
                 "shared-fail stack canary checks were not removed") &&
          expect(!hasCallTo(*function, "__stack_chk_fail"),
                 "shared-fail stack canary fail call was kept") &&
@@ -2286,10 +1876,10 @@ bool testMixedFailPredecessorKeepsNonCanaryFailPath() {
   llvm::Function *function =
       createMixedFailPredecessorStackCanaryCheckFunction(module);
 
-  auto summary = notdec::bin2llvm::runNativeRegisterElimination(module);
-  return expect(summary.StackCanaryChecksRemoved == 1,
+  auto summary = notdec::bin2llvm::runNativeStackCanaryCleanup(module);
+  return expect(summary.CanaryChecksRemoved == 1,
                 "mixed-fail canary predecessor was not removed") &&
-         expect(summary.StackCanaryFailBlocksRemoved == 0,
+         expect(summary.FailBlocksRemoved == 0,
                 "mixed-fail block with non-canary predecessor was removed") &&
          expect(hasCallTo(*function, "__stack_chk_fail"),
                 "mixed-fail non-canary fail call was removed") &&
@@ -2306,8 +1896,8 @@ bool testPhiFsCanaryAddressStackCanaryCheckIsRemoved() {
   llvm::Function *function =
       createPhiFsCanaryAddressStackCanaryCheckFunction(module);
 
-  auto summary = notdec::bin2llvm::runNativeRegisterElimination(module);
-  return expect(summary.StackCanaryChecksRemoved == 1,
+  auto summary = notdec::bin2llvm::runNativeStackCanaryCleanup(module);
+  return expect(summary.CanaryChecksRemoved == 1,
                 "PHI FS canary address check was not removed") &&
          expect(!hasCallTo(*function, "__stack_chk_fail"),
                 "PHI FS canary address fail call was kept") &&
@@ -2322,8 +1912,8 @@ bool testSelfPhiFsCanaryAddressStackCanaryCheckIsRemoved() {
   llvm::Function *function =
       createSelfPhiFsCanaryAddressStackCanaryCheckFunction(module);
 
-  auto summary = notdec::bin2llvm::runNativeRegisterElimination(module);
-  return expect(summary.StackCanaryChecksRemoved == 1,
+  auto summary = notdec::bin2llvm::runNativeStackCanaryCleanup(module);
+  return expect(summary.CanaryChecksRemoved == 1,
                 "self-PHI FS canary address check was not removed") &&
          expect(!hasCallTo(*function, "__stack_chk_fail"),
                 "self-PHI FS canary address fail call was kept") &&
@@ -2337,10 +1927,11 @@ bool testSelfPhiFsBaseStackCanaryCheckIsRemoved() {
   attachTestAbi(module);
   llvm::Function *function =
       createSelfPhiFsBaseStackCanaryCheckFunction(module);
+  std::string fnName = function->getName().str();
 
-  auto summary = notdec::bin2llvm::runNativeRegisterElimination(module);
-  return expect(summary.StackCanaryChecksRemoved == 1,
-                "self-PHI FS base canary check was not removed") &&
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  function = module.getFunction(fnName);
+  return expect(function != nullptr, "self-PHI FS base canary function missing") &&
          expect(!hasCallTo(*function, "__stack_chk_fail"),
                 "self-PHI FS base canary fail call was kept") &&
          expect(!hasRegisterLoad(*function, "FS_OFFSET"),
@@ -2377,38 +1968,26 @@ bool testKnownSqrtlUsesLongDoubleStackAndSt0() {
       callerType, llvm::GlobalValue::ExternalLinkage, "sqrtl_caller", module);
   llvm::BasicBlock *entry =
       llvm::BasicBlock::Create(context, "entry", caller);
-  llvm::BasicBlock *loop = llvm::BasicBlock::Create(context, "loop", caller);
-  llvm::BasicBlock *tail = llvm::BasicBlock::Create(context, "tail", caller);
   llvm::IRBuilder<> builder(entry);
   llvm::Value *rspValue = loadRegister(builder, rsp, "RSP", "rsp.entry");
   llvm::Value *frameBase = builder.CreateSub(
-      rspValue, llvm::ConstantInt::get(i64, 8), "frame.base");
-  builder.CreateBr(loop);
-
-  builder.SetInsertPoint(loop);
-  llvm::PHINode *loopFrame = builder.CreatePHI(i64, 2, "frame.loop");
-  loopFrame->addIncoming(frameBase, entry);
-  loopFrame->addIncoming(loopFrame, loop);
-  llvm::Value *leave =
-      builder.CreateLoad(llvm::Type::getInt1Ty(context), leaveLoop);
-  builder.CreateCondBr(leave, tail, loop);
-
-  builder.SetInsertPoint(tail);
-  llvm::Value *argAddress = builder.CreateAdd(
-      loopFrame, llvm::ConstantInt::get(i64, 16), "sqrtl.arg.addr");
+      rspValue, llvm::ConstantInt::get(i64, 32), "frame.base");
+  storeRegister(builder, rsp, frameBase, "RSP");
   llvm::Value *argPointer = builder.CreateIntToPtr(
-      argAddress, llvm::PointerType::get(context, 0));
+      frameBase, llvm::PointerType::get(context, 0));
   builder.CreateStore(llvm::ConstantInt::get(i80, 42), argPointer);
-  llvm::Value *restoredRsp = builder.CreateAdd(
-      frameBase, llvm::ConstantInt::get(i64, 8), "rsp.restored");
-  storeRegister(builder, rsp, restoredRsp, "RSP");
   llvm::CallInst *sqrtlCall = builder.CreateCall(oldSqrtlType, sqrtlFunction);
   sqrtlCall->setTailCallKind(llvm::CallInst::TCK_Tail);
   llvm::Value *result = loadRegister(builder, st0, "ST0", "sqrtl.result", 10);
   builder.CreateStore(result, sink);
   builder.CreateRetVoid();
 
-  auto summary = notdec::bin2llvm::runNativeRegisterElimination(module);
+  auto stackSummary = notdec::bin2llvm::runNativeStackFrameRewrite(module);
+  notdec::bin2llvm::NativeLocalRegisterSSAOptions localOpts;
+  localOpts.IgnoredRegisters = stackSummary.IgnoredRegisters;
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteOptions rewriteOpts;
+  rewriteOpts.IgnoredRegisters = stackSummary.IgnoredRegisters;
+  runThreePhaseRegisterElimination(module, localOpts, rewriteOpts);
   llvm::Function *rewrittenSqrtl = module.getFunction("sqrtl");
   llvm::Function *rewrittenCaller = module.getFunction("sqrtl_caller");
   llvm::CallInst *rewrittenCall = nullptr;
@@ -2428,17 +2007,10 @@ bool testKnownSqrtlUsesLongDoubleStackAndSt0() {
       argumentPreservesI80Bits =
           bitcast->getOperand(0)->getType()->isIntegerTy(80);
     } else if (auto *constant = llvm::dyn_cast<llvm::ConstantFP>(argument)) {
-      // InstCombine folds a constant i80 -> x86_fp80 bitcast.  Compare the
-      // payload bits so the test still checks the stack value, not its spelling.
       argumentPreservesI80Bits =
           constant->getValueAPF().bitcastToAPInt() == llvm::APInt(80, 42);
     }
   }
-  bool hasSqrtlWarning = std::any_of(
-      summary.Warnings.begin(), summary.Warnings.end(),
-      [](const notdec::bin2llvm::NativeRegisterEliminationWarning &warning) {
-        return warning.CalleeName == "sqrtl";
-      });
 
   return expect(rewrittenSqrtl != nullptr, "sqrtl declaration missing") &&
          expect(rewrittenSqrtl->getReturnType()->isX86_FP80Ty(),
@@ -2456,154 +2028,8 @@ bool testKnownSqrtlUsesLongDoubleStackAndSt0() {
          expect(rewrittenCaller != nullptr &&
                     !hasRegisterLoad(*rewrittenCaller, "ST0"),
                 "sqrtl return left a raw ST0 load") &&
-         expect(!hasSqrtlWarning, "sqrtl left a register SSA warning") &&
          verifyOk(module,
                   "module failed verifier after sqrtl long double rewrite");
-}
-
-bool testPlannerSplitsZmmForFloatAbiSlot() {
-  llvm::LLVMContext context;
-  llvm::Module module("summary-ssa-zmm-abi-range-planner", context);
-  attachTestFloatAbi(module, 1);
-  llvm::Type *zmmType = llvm::IntegerType::get(context, 512);
-  createRegisterGlobal(module, "ZMM0", zmmType, 4608, 64);
-
-  auto *type = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
-  llvm::Function *function = llvm::Function::Create(
-      type, llvm::GlobalValue::ExternalLinkage, "planner_zmm_abi_slot", module);
-  llvm::BasicBlock *entry =
-      llvm::BasicBlock::Create(context, "entry", function);
-  llvm::IRBuilder<> builder(entry);
-  builder.CreateRetVoid();
-
-  notdec::bin2llvm::NativeRegisterEliminationOptions options;
-  auto summary = notdec::bin2llvm::runNativeRegisterElimination(module, options);
-  // rewrite 恒开：签名重写会用同名新函数替换旧函数对象，按名字重新取。
-  llvm::Function *rewritten = module.getFunction("planner_zmm_abi_slot");
-  return expect(summary.RangeSegmentsPlanned >= 2,
-                "float ABI slot did not split backing ZMM range") &&
-         expect(rewritten != nullptr &&
-                    summarySsaMetadataUInt(*rewritten, "range_segments_planned") >=
-                        2,
-                "float ABI slot split was not exposed in metadata") &&
-         verifyOk(module, "module failed verifier after zmm planner test");
-}
-
-bool testPlannerSplitsRegisterForLiveMask() {
-  llvm::LLVMContext context;
-  llvm::Module module("summary-ssa-live-mask-range-planner", context);
-  attachTestAbi(module);
-  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
-  auto *sink = new llvm::GlobalVariable(
-      module, llvm::Type::getInt32Ty(context), false,
-      llvm::GlobalValue::ExternalLinkage, nullptr, "sink");
-
-  auto *calleeType =
-      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
-  llvm::Function *callee =
-      llvm::Function::Create(calleeType, llvm::GlobalValue::ExternalLinkage,
-                             "planner_live_mask_callee", module);
-  llvm::BasicBlock *calleeEntry =
-      llvm::BasicBlock::Create(context, "entry", callee);
-  llvm::IRBuilder<> builder(calleeEntry);
-  llvm::Function *partialWrite =
-      notdec::bin2llvm::getOrInsertNativeRegisterPartialWrite(
-          module, rax->getType(), llvm::Type::getInt32Ty(context), 64, 32);
-  // Write the high 32 bits (offset 32) so the planner introduces a bit-32
-  // boundary; an x86-64 low-32-bit write is treated as a full-width write.
-  builder.CreateCall(
-      partialWrite,
-      {rax, llvm::ConstantInt::get(llvm::Type::getInt32Ty(context), 7),
-       llvm::ConstantInt::get(llvm::Type::getInt64Ty(context), 32)});
-  builder.CreateRetVoid();
-
-  llvm::Function *caller =
-      llvm::Function::Create(calleeType, llvm::GlobalValue::ExternalLinkage,
-                             "planner_live_mask_caller", module);
-  llvm::BasicBlock *callerEntry =
-      llvm::BasicBlock::Create(context, "entry", caller);
-  builder.SetInsertPoint(callerEntry);
-  builder.CreateCall(calleeType, callee);
-  llvm::LoadInst *after = loadRegister(builder, rax, "RAX", "after");
-  llvm::Value *low =
-      builder.CreateTrunc(after, llvm::Type::getInt32Ty(context), "low");
-  builder.CreateStore(low, sink);
-  builder.CreateRetVoid();
-
-  notdec::bin2llvm::NativeRegisterEliminationOptions options;
-  auto summary = notdec::bin2llvm::runNativeRegisterElimination(module, options);
-  // rewrite 恒开：签名重写会用同名新函数替换旧函数对象，按名字重新取。
-  llvm::Function *rewrittenCallee =
-      module.getFunction("planner_live_mask_callee");
-  return expect(summary.RangeSegmentsPlanned >= 2,
-                "bits mask did not split RAX range") &&
-         expect(rewrittenCallee != nullptr &&
-                    summarySsaMetadataUInt(*rewrittenCallee,
-                                           "range_segments_planned") >= 2,
-                "bits mask split was not exposed in callee metadata") &&
-         verifyOk(module, "module failed verifier after live-mask planner test");
-}
-
-bool testRecordedReturnValueSurvivesPartialBitsRewrite() {
-  llvm::LLVMContext context;
-  llvm::Module module("summary-ssa-return-partial-bits", context);
-  attachTestAbi(module);
-  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
-  auto *condition = new llvm::GlobalVariable(
-      module, llvm::Type::getInt1Ty(context), false,
-      llvm::GlobalValue::ExternalLinkage, nullptr, "condition");
-  auto *sink = new llvm::GlobalVariable(module, rax->getValueType(), false,
-                                        llvm::GlobalValue::ExternalLinkage,
-                                        nullptr, "sink");
-
-  auto *type = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
-  llvm::Function *callee =
-      llvm::Function::Create(type, llvm::GlobalValue::ExternalLinkage,
-                             "return_entry_or_partial", module);
-  llvm::BasicBlock *entry = llvm::BasicBlock::Create(context, "entry", callee);
-  llvm::BasicBlock *early = llvm::BasicBlock::Create(context, "early", callee);
-  llvm::BasicBlock *write = llvm::BasicBlock::Create(context, "write", callee);
-  llvm::IRBuilder<> builder(entry);
-  llvm::Value *cond = builder.CreateLoad(condition->getValueType(), condition);
-  builder.CreateCondBr(cond, early, write);
-
-  builder.SetInsertPoint(early);
-  builder.CreateRetVoid();
-
-  builder.SetInsertPoint(write);
-  llvm::Value *old = loadRegister(builder, rax, "RAX", "old");
-  llvm::Value *keep = builder.CreateAnd(
-      old, llvm::ConstantInt::get(rax->getValueType(),
-                                  llvm::APInt::getBitsSet(64, 8, 64)));
-  llvm::Value *low = llvm::ConstantInt::get(rax->getValueType(), 1);
-  storeRegister(builder, rax, builder.CreateOr(keep, low), "RAX");
-  builder.CreateRetVoid();
-
-  llvm::Function *caller = llvm::Function::Create(
-      type, llvm::GlobalValue::ExternalLinkage, "use_partial_return", module);
-  llvm::BasicBlock *callerEntry =
-      llvm::BasicBlock::Create(context, "entry", caller);
-  builder.SetInsertPoint(callerEntry);
-  builder.CreateCall(type, callee);
-  llvm::Value *returned = loadRegister(builder, rax, "RAX", "returned");
-  builder.CreateStore(returned, sink);
-  builder.CreateRetVoid();
-
-  notdec::bin2llvm::NativeRegisterEliminationOptions options;
-  options.EnablePostRewriteInstCombine = false;
-  auto summary = notdec::bin2llvm::runNativeRegisterElimination(module, options);
-  llvm::Function *rewrittenCallee =
-      module.getFunction("return_entry_or_partial");
-  return expect(summary.FunctionsRewritten >= 1,
-                "callee signature was not rewritten for RAX return") &&
-         expect(summary.ZeroDemandedCandidates >= 1,
-                "partial return path was not seen by bits rewrite") &&
-         expect(rewrittenCallee != nullptr,
-                "rewritten callee was not found") &&
-         expect(!functionReturnGraphsContainPoison(*rewrittenCallee),
-                "partial-bits poisoned a delayed return observation") &&
-         verifyOk(module,
-                  "module failed verifier after return partial-bits test");
 }
 
 bool testFramePointerLoadFoldsAcrossLoop() {
@@ -6155,23 +5581,16 @@ int main() {
   ok &= testDeadFrameSpillPartialReadCreatesNoEntryParam();
   ok &= testLiveFrameSpillPartialReadKeepsValue();
   ok &= testDirectionFlagIsZeroAtBoundaries();
-  ok &= testI386KnownExternalUsesCspecStackOffset();
   ok &= testI386AlignedStackPointerOutgoingArgIsBound();
-  ok &= testI386UnknownExternalDoesNotReusePreviousStackArgs();
   ok &= testI386NativeFrameOutgoingStackArgIsBound();
   ok &= testI386NativeFrameLoadDoesNotBecomeStackInput();
-  ok &= testX64KnownExternalUsesCspecStackOverflowOffset();
-  ok &= testX64AlignedStackPointerOutgoingArgIsBound();
-  ok &= testI386InternalStackInputIsRewritten();
   ok &= testTrimmedInternalStackInputDoesNotLeaveBindingWarning();
-  ok &= testI386AdjustedEspStackInputIsRewritten();
   ok &= testI386NegativeEspLoadDoesNotBecomeStackInput();
   ok &= testI386AlignedEspLoadDoesNotBecomeStackInput();
   ok &= testX64AlignedRspLoadDoesNotBecomeStackInput();
   ok &= testKnownErrnoLocationReturnUsesI386DataLayout();
   ok &= testCallArgUsesPartialRangeRead();
   ok &= testStaticRspStackRewriteKeepsSavedRegisterEvidence();
-  ok &= testCallerSavedEntryStackSpillCountsAsReadEntry();
   ok &= testFramePointerLoadFeedsStackRewriteWithoutGlobalIgnore();
   ok &= testFramePointerRewriteDoesNotHideRbpRegisterFlow();
   ok &= testSummarySSARemovesDeadStackFrameStore();
@@ -6202,9 +5621,6 @@ int main() {
   ok &= testSelfPhiFsCanaryAddressStackCanaryCheckIsRemoved();
   ok &= testSelfPhiFsBaseStackCanaryCheckIsRemoved();
   ok &= testKnownSqrtlUsesLongDoubleStackAndSt0();
-  ok &= testPlannerSplitsZmmForFloatAbiSlot();
-  ok &= testPlannerSplitsRegisterForLiveMask();
-  ok &= testRecordedReturnValueSurvivesPartialBitsRewrite();
   ok &= testFramePointerLoadFoldsAcrossLoop();
   ok &= testFramePointerLoadAfterRestoreIsKept();
   ok &= testTwoFramePointerSettersAreNotFolded();

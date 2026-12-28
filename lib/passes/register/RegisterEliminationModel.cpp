@@ -15,37 +15,6 @@
 
 namespace notdec::bin2llvm {
 
-const CallArgStoreBinding *
-bindingForIndex(const std::vector<CallArgStoreBinding> &bindings,
-                unsigned index) {
-  auto it = std::find_if(bindings.begin(), bindings.end(),
-                         [&](const CallArgStoreBinding &binding) {
-                           return binding.Index == index;
-                         });
-  return it == bindings.end() ? nullptr : &*it;
-}
-
-bool sameStackSignatureSlot(const NativeSignatureSlot &lhs,
-                            const NativeSignatureSlot &rhs);
-
-const NativeExternalPrototypeMap &
-externalPrototypesForState(const SignatureRewriteState &state) {
-  if (state.ExternalPrototypes != nullptr) {
-    return *state.ExternalPrototypes;
-  }
-  return defaultNativeExternalPrototypes();
-}
-
-const NativeExternalCallShape *
-externalCallsiteShapeForCall(const SignatureRewriteState &state,
-                             const llvm::CallBase &call) {
-  if (state.ExternalCallsiteShapes == nullptr) {
-    return nullptr;
-  }
-  auto it = state.ExternalCallsiteShapes->find(&call);
-  return it == state.ExternalCallsiteShapes->end() ? nullptr : &it->second;
-}
-
 void attachUnknownValueMetadata(llvm::Value *value, llvm::StringRef reason,
                                 llvm::StringRef functionName ,
                                 llvm::StringRef calleeName ,
@@ -123,51 +92,6 @@ void attachAbiUndefinedValueMetadata(llvm::Value *value,
 
 bool isAbiUndefinedValue(const llvm::Instruction &inst) {
   return inst.getMetadata("notdec.abi_undefined") != nullptr;
-}
-
-llvm::Function *getOrInsertVarArgUnknownHelper(llvm::Module &module,
-                                               llvm::Type *type) {
-  std::string name = "notdec.register.vararg_unknown." + llvmTypeName(type);
-  llvm::FunctionType *functionType = llvm::FunctionType::get(type, {}, false);
-  return llvm::cast<llvm::Function>(
-      module.getOrInsertFunction(name, functionType).getCallee());
-}
-
-void attachZeroDemandedBitsMetadata(llvm::Instruction &instruction,
-                                     unsigned operandIndex,
-                                     llvm::Value &original) {
-  llvm::LLVMContext &context = instruction.getContext();
-  std::vector<llvm::Metadata *> entries;
-  if (llvm::MDNode *existing = instruction.getMetadata(
-          "notdec.register.summary_ssa.zero_demanded_bits")) {
-    for (const llvm::MDOperand &operand : existing->operands()) {
-      if (llvm::Metadata *metadata = operand.get()) {
-        entries.push_back(metadata);
-      }
-    }
-  }
-
-  // Poison cannot carry metadata.  Mark the user instruction instead so a
-  // zero-demanded operand can be traced without changing the operand type.
-  std::vector<llvm::Metadata *> fields = {
-      llvm::MDString::get(context, "operand=" + std::to_string(operandIndex)),
-      llvm::MDString::get(context,
-                          "original_type=" + llvmTypeName(original.getType())),
-      llvm::MDString::get(context, "replacement=poison"),
-  };
-  if (original.hasName()) {
-    fields.push_back(llvm::MDString::get(
-        context, "original_name=" + original.getName().str()));
-  }
-  if (auto *originalInst = llvm::dyn_cast<llvm::Instruction>(&original)) {
-    fields.push_back(
-        llvm::MDString::get(context, std::string("original_opcode=") +
-                                         originalInst->getOpcodeName()));
-  }
-
-  entries.push_back(llvm::MDNode::get(context, fields));
-  instruction.setMetadata("notdec.register.summary_ssa.zero_demanded_bits",
-                          llvm::MDNode::get(context, entries));
 }
 
 const KnownExternalPrototype *
@@ -544,84 +468,6 @@ bool truncateKnownAndDerivedNoReturnCalls(
   return changedAnyRound;
 }
 
-void eraseUnusedSummaryHelperDeclarations(llvm::Module &module) {
-  std::vector<llvm::Function *> deadHelpers;
-  for (llvm::Function &function : module) {
-    if (function.isDeclaration() && function.use_empty() &&
-        function.getName().starts_with("notdec.register.summary_")) {
-      deadHelpers.push_back(&function);
-    }
-  }
-  for (llvm::Function *function : deadHelpers) {
-    function->eraseFromParent();
-  }
-}
-
-uint64_t eraseDeadSummarySSAEntryReads(llvm::Module &module) {
-  std::vector<llvm::Instruction *> deadReads;
-  for (llvm::Function &function : module) {
-    if (function.isDeclaration()) {
-      continue;
-    }
-    for (llvm::Instruction &inst : llvm::instructions(function)) {
-      if (!inst.use_empty()) {
-        continue;
-      }
-      if (auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst)) {
-        if (load->getMetadata("notdec.register.summary_ssa.entry") != nullptr) {
-          deadReads.push_back(load);
-        }
-        continue;
-      }
-      auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
-      if (call == nullptr ||
-          call->getMetadata("notdec.register.summary_ssa.range_entry") ==
-              nullptr ||
-          !parseNativeRegisterPartialRead(*call)) {
-        continue;
-      }
-      deadReads.push_back(call);
-    }
-  }
-
-  for (llvm::Instruction *inst : deadReads) {
-    if (inst->getParent() == nullptr || !inst->use_empty()) {
-      continue;
-    }
-    inst->eraseFromParent();
-  }
-  return deadReads.size();
-}
-
-uint64_t eraseDeadSummaryCallValueHelpers(llvm::Module &module) {
-  std::vector<llvm::CallBase *> deadHelpers;
-  for (llvm::Function &function : module) {
-    if (function.isDeclaration()) {
-      continue;
-    }
-    for (llvm::Instruction &inst : llvm::instructions(function)) {
-      auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
-      if (call == nullptr || !call->use_empty()) {
-        continue;
-      }
-      llvm::Function *callee = call->getCalledFunction();
-      if (callee == nullptr ||
-          !callee->getName().starts_with("notdec.register.summary_")) {
-        continue;
-      }
-      if (call->getMetadata("notdec.register.summary_ssa.call_value") ==
-          nullptr) {
-        continue;
-      }
-      deadHelpers.push_back(call);
-    }
-  }
-  for (llvm::CallBase *call : deadHelpers) {
-    call->eraseFromParent();
-  }
-  return deadHelpers.size();
-}
-
 bool registerValueSourceIsControlled(const llvm::Function &function) {
   return function.hasLocalLinkage() && !function.hasAddressTaken();
 }
@@ -719,6 +565,12 @@ auditRegisterValueSourcesImpl(llvm::Module &module, bool abiForAllFunctions,
     }
   }
   return audit;
+}
+
+NativeRegisterValueSourceAudit
+auditNativeRegisterValueSources(llvm::Module &module,
+                                bool abiForAllFunctions) {
+  return auditRegisterValueSourcesImpl(module, abiForAllFunctions);
 }
 
 llvm::MDNode *registerAccessNode(llvm::LLVMContext &context,
@@ -1529,51 +1381,6 @@ collectAbiFacts(const llvm::Module &module,
   facts.StackPointer = abi->StackPointerRegister;
   facts.StackShift = abi->StackShift;
   return facts;
-}
-
-std::map<llvm::Function *, FunctionSummaryFacts>
-summaryFactsByFunction(const NativeRegisterSummary &summary,
-                       llvm::Module &module) {
-  std::map<llvm::Function *, FunctionSummaryFacts> result;
-  for (const NativeRegisterSummaryFunction &functionSummary :
-       summary.Functions) {
-    llvm::Function *function = module.getFunction(functionSummary.FunctionName);
-    if (function == nullptr) {
-      continue;
-    }
-    FunctionSummaryFacts facts;
-    facts.NoReturn = functionSummary.NoReturn;
-    for (const NativeRegisterSummaryRegister &reg : functionSummary.Registers) {
-      auto parseMask = [](llvm::StringRef text) -> llvm::APInt {
-        if (text.empty()) {
-          return llvm::APInt();
-        }
-        if (text.consume_front("0x") || text.consume_front("0X")) {
-          return llvm::APInt(std::max<unsigned>(1, text.size() * 4), text, 16);
-        }
-        return llvm::APInt(std::max<unsigned>(1, text.size() * 4), text, 16);
-      };
-      SummaryRegisterFact fact;
-      fact.MayUseEntry = reg.MayUseEntry;
-      fact.MayBeEntry = reg.MayBeEntry;
-      fact.MayBeDefined = reg.MayBeDefined;
-      fact.LiveOut = reg.LiveOut;
-      fact.MayUseEntryMask = parseMask(reg.MayUseEntryMaskHex);
-      fact.MayBeEntryMask = parseMask(reg.MayBeEntryMaskHex);
-      fact.MayBeDefinedMask = parseMask(reg.MayBeDefinedMaskHex);
-      fact.LiveInMask = parseMask(reg.LiveInMaskHex);
-      fact.LiveOutMask = parseMask(reg.LiveOutMaskHex);
-      fact.ReturnEntryMask = parseMask(reg.ReturnEntryMaskHex);
-      if (fact.ReturnEntryMask.getBitWidth() == 0) {
-        // 旧 summary 没有这个字段：按定义补算一次（Arch2.md 第 13 节）。
-        fact.ReturnEntryMask = intersectBitMasks(
-            {fact.LiveOutMask, fact.MayBeEntryMask, fact.MayBeDefinedMask});
-      }
-      facts.Registers.emplace(reg.Name, std::move(fact));
-    }
-    result.emplace(function, std::move(facts));
-  }
-  return result;
 }
 
 } // namespace notdec::bin2llvm

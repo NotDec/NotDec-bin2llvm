@@ -25,7 +25,6 @@ add_library(notdec-bin2llvm-core STATIC
   passes/register/CalleeSavedSaveAnalysis.cpp
   passes/register/FunctionBuilderCore.cpp
   passes/register/FunctionBuilderRanges.cpp
-  passes/register/FunctionBuilderSignature.cpp
   passes/register/FunctionBuilderSsa.cpp
   passes/register/NativeLocalRegisterSSA.cpp
   passes/register/NativeLocalSsaEffectSummary.cpp
@@ -34,24 +33,15 @@ add_library(notdec-bin2llvm-core STATIC
   passes/register/RegisterDemandFrame.cpp
   passes/register/RegisterDemandExitSources.cpp
   passes/register/RegisterDemandPropagation.cpp
-  passes/register/NativeRegisterBoundaryMaterialize.cpp
   passes/register/NativeRegisterInterfaceRewrite.cpp
   passes/register/RegisterInterfaceCallRewrite.cpp
   passes/register/RegisterInterfaceBodyRewrite.cpp
   passes/register/RegisterInterfaceCleanup.cpp
   passes/register/NativeDeadInterfaceElimination.cpp
-  passes/register/NativeRegisterElimination.cpp
   passes/register/NativeRegisterFinalCleanup.cpp
   passes/register/NativeRegisterPhiCoalescing.cpp
   passes/register/NativeRegisterPostRewritePeephole.cpp
   passes/register/NativeRegisterPreSummaryPeephole.cpp
-  passes/register/NativeRegisterSummary.cpp
-  passes/register/RegisterSummarySupport.cpp
-  passes/register/RegisterSummaryCore.cpp
-  passes/register/RegisterSummaryFlow.cpp
-  passes/register/RegisterSummaryLiveness.cpp
-  passes/register/RegisterSummaryRewrite.cpp
-  passes/register/RegisterSummarySignature.cpp
   passes/register/RegisterEliminationModel.cpp
   passes/register/RegisterExternalShapes.cpp
   passes/register/RegisterModel.cpp

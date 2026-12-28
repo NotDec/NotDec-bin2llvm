@@ -10443,10 +10443,6 @@ bool runAArch64D8EscapedFrameDeadSaveCase(SubRegCalleeSavedCase mode) {
   builder.CreateCall(escapeSink, {base});
   builder.CreateRetVoid();
 
-  notdec::bin2llvm::NativeRegisterSummaryOptions summaryOptions;
-  summaryOptions.AttachMetadata = false;
-  notdec::bin2llvm::NativeRegisterSummary registerFacts =
-      notdec::bin2llvm::runNativeRegisterSummary(module, summaryOptions);
   notdec::bin2llvm::runNativeLocalRegisterSSA(module);
   notdec::bin2llvm::NativeRegisterDemandSummary demand =
       notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
@@ -10470,12 +10466,6 @@ bool runAArch64D8EscapedFrameDeadSaveCase(SubRegCalleeSavedCase mode) {
   bool lowDemanded =
       z8Facts != nullptr && z8Facts->EntryDemanded.getBitWidth() == 256 &&
       !(z8Facts->EntryDemanded & low64).isZero();
-  const auto *summaryFn = function != nullptr
-                              ? functionSummary(registerFacts,
-                                                function->getName())
-                              : nullptr;
-  const auto *summaryReg =
-      summaryFn != nullptr ? registerSummary(*summaryFn, "z8") : nullptr;
   z8 = module.getGlobalVariable("z8");
   ok &= expect(function != nullptr, "AArch64 d8 callee is missing");
   if (function == nullptr) {
@@ -10486,8 +10476,6 @@ bool runAArch64D8EscapedFrameDeadSaveCase(SubRegCalleeSavedCase mode) {
                  "dead d8 save created a z8 parameter");
     ok &= expect(!hasRegisterReadInstructionNamed(*function, "z8"),
                  "dead d8 save left a z8 register read");
-    ok &= expect(summaryReg != nullptr && !summaryReg->MayUseEntry,
-                 "dead d8 save entered summary MayUseEntry");
     ok &= expect(z8Facts != nullptr &&
                      (z8Facts->MayUseEntry.getBitWidth() == 0 ||
                       z8Facts->MayUseEntry.isZero()) &&
@@ -10498,7 +10486,9 @@ bool runAArch64D8EscapedFrameDeadSaveCase(SubRegCalleeSavedCase mode) {
                      (hasRegisterReadInstruction(*function, z8) ||
                       function->arg_size() != 0),
                  "observed d8 use lost its z8 read/parameter");
-    ok &= expect(summaryReg != nullptr && summaryReg->MayUseEntry,
+    ok &= expect(z8Facts != nullptr &&
+                     z8Facts->MayUseEntry.getBitWidth() == 256 &&
+                     !(z8Facts->MayUseEntry & low64).isZero(),
                  "observed d8 use missing from summary MayUseEntry");
     ok &= expect(lowObserved, "observed d8 use is missing from z8 entry facts");
   } else {
@@ -10592,10 +10582,6 @@ bool runWin64Xmm6EscapedFrameDeadSaveCase(SubRegCalleeSavedCase mode) {
   builder.CreateCall(escapeSink, {base});
   builder.CreateRetVoid();
 
-  notdec::bin2llvm::NativeRegisterSummaryOptions summaryOptions;
-  summaryOptions.AttachMetadata = false;
-  notdec::bin2llvm::NativeRegisterSummary registerFacts =
-      notdec::bin2llvm::runNativeRegisterSummary(module, summaryOptions);
   notdec::bin2llvm::runNativeLocalRegisterSSA(module);
   notdec::bin2llvm::NativeRegisterDemandSummary demand =
       notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
@@ -10619,12 +10605,6 @@ bool runWin64Xmm6EscapedFrameDeadSaveCase(SubRegCalleeSavedCase mode) {
   bool lowDemanded =
       zmm6Facts != nullptr && zmm6Facts->EntryDemanded.getBitWidth() == 512 &&
       !(zmm6Facts->EntryDemanded & low128).isZero();
-  const auto *summaryFn = function != nullptr
-                              ? functionSummary(registerFacts,
-                                                function->getName())
-                              : nullptr;
-  const auto *summaryReg =
-      summaryFn != nullptr ? registerSummary(*summaryFn, "ZMM6") : nullptr;
   zmm6 = module.getGlobalVariable("ZMM6");
   ok &= expect(function != nullptr, "Win64 XMM6 callee is missing");
   if (function == nullptr) {
@@ -10635,8 +10615,6 @@ bool runWin64Xmm6EscapedFrameDeadSaveCase(SubRegCalleeSavedCase mode) {
                  "dead XMM6 save created a ZMM6 parameter");
     ok &= expect(!hasRegisterReadInstructionNamed(*function, "ZMM6"),
                  "dead XMM6 save left a ZMM6 register read");
-    ok &= expect(summaryReg != nullptr && !summaryReg->MayUseEntry,
-                 "dead XMM6 save entered summary MayUseEntry");
     ok &= expect(zmm6Facts != nullptr &&
                      (zmm6Facts->MayUseEntry.getBitWidth() == 0 ||
                       zmm6Facts->MayUseEntry.isZero()) &&
@@ -10647,7 +10625,9 @@ bool runWin64Xmm6EscapedFrameDeadSaveCase(SubRegCalleeSavedCase mode) {
                      (hasRegisterReadInstruction(*function, zmm6) ||
                       function->arg_size() != 0),
                  "observed XMM6 use lost its ZMM6 read/parameter");
-    ok &= expect(summaryReg != nullptr && summaryReg->MayUseEntry,
+    ok &= expect(zmm6Facts != nullptr &&
+                     zmm6Facts->MayUseEntry.getBitWidth() == 512 &&
+                     !(zmm6Facts->MayUseEntry & low128).isZero(),
                  "observed XMM6 use missing from summary MayUseEntry");
     ok &= expect(lowObserved,
                  "observed XMM6 use is missing from ZMM6 entry facts");
@@ -10912,9 +10892,6 @@ bool runCyclicCalleeSavedInterfaceCase(CyclicCalleeSavedInterfaceCase mode,
     builder.CreateRetVoid();
   }
 
-  notdec::bin2llvm::NativeRegisterSummaryOptions summaryOptions;
-  summaryOptions.AttachMetadata = true;
-  (void)notdec::bin2llvm::runNativeRegisterSummary(module, summaryOptions);
   // 手工构造未做局部 SSA 的逃逸帧循环形态：固定 Phase 1 的 preserved
   // 事实（MayUseEntry=0、MayBeDefined=0）后直接验证 eraseDead 的协同归纳。
   overrideInterfaceSummaryMasks(*function, "x23", llvm::APInt(64, 0),
@@ -12019,9 +11996,6 @@ bool runAArch64ClosedPreservedSaveRestoreCycleCase(
     builder.CreateRetVoid();
   }
 
-  notdec::bin2llvm::NativeRegisterSummaryOptions summaryOptions;
-  summaryOptions.AttachMetadata = true;
-  (void)notdec::bin2llvm::runNativeRegisterSummary(module, summaryOptions);
   overrideInterfaceSummaryMasks(*function, "x23", llvm::APInt(64, 0),
                                 llvm::APInt::getAllOnes(64),
                                 llvm::APInt(64, 0));
@@ -12203,9 +12177,6 @@ bool testAArch64OverlappingEscapedStorePreventsCycleErase() {
     builder.CreateRetVoid();
   }
 
-  notdec::bin2llvm::NativeRegisterSummaryOptions summaryOptions;
-  summaryOptions.AttachMetadata = true;
-  (void)notdec::bin2llvm::runNativeRegisterSummary(module, summaryOptions);
   overrideInterfaceSummaryMasks(*function, "x23", llvm::APInt(64, 0),
                                 llvm::APInt::getAllOnes(64),
                                 llvm::APInt(64, 0));
@@ -12438,9 +12409,6 @@ bool runAArch64ClosedCycleFrameEscapeCase(bool localPtrStoreInLowSlot,
     builder.CreateRetVoid();
   }
 
-  notdec::bin2llvm::NativeRegisterSummaryOptions summaryOptions;
-  summaryOptions.AttachMetadata = true;
-  (void)notdec::bin2llvm::runNativeRegisterSummary(module, summaryOptions);
   overrideInterfaceSummaryMasks(*function, "x23", llvm::APInt(64, 0),
                                 llvm::APInt::getAllOnes(64),
                                 llvm::APInt(64, 0));
@@ -12719,9 +12687,6 @@ bool runAArch64ClosedCycleSplitHiLoOrShlCase(bool nonPreservedHigh,
     builder.CreateRetVoid();
   }
 
-  notdec::bin2llvm::NativeRegisterSummaryOptions summaryOptions;
-  summaryOptions.AttachMetadata = true;
-  (void)notdec::bin2llvm::runNativeRegisterSummary(module, summaryOptions);
   overrideInterfaceSummaryMasks(*function, "x28", llvm::APInt(64, 0),
                                 llvm::APInt::getAllOnes(64),
                                 llvm::APInt(64, 0));

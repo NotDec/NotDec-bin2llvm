@@ -43,7 +43,7 @@ bool PcodeLowerer::lower(const PcodeProgram &program, std::string &errorMessage)
       return false;
     }
     // x87 入口深度 0（x86-64 SysV：long double 参数走栈传递，见
-    // NativeRegisterElimination 的 isX87StackRegisterName）。整函数深度都能静态
+    // isX87StackRegisterName）。整函数深度都能静态证明时启用精确窗口模型；
     // 证明时启用精确窗口模型；证不出来就退回旧模型（入口空槽读已由 poison
     // 规则兜住，不会再产生 unknown）。
     if (pointerByteSize() == 8) {

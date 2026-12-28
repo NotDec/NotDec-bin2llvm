@@ -25,11 +25,6 @@
      --start-stage register-interface-rewrite --register-ssa-summary -o /tmp/out.ll
    ```
 
-**旧 `register-elimination` stage 专用诊断**（仅在 `--config` 显式跑 `register-elimination` stage 时输出）：
-
-- 带 `--register-ssa-summary` 会打印活跃性源头追踪（`Native register liveness: <REG> nodes=... sources=... pass_through=...`），按 `sources` / `pass_through` / Top source `reach` 排查透传源头；
-- `NOTDEC_TRACE_LIVENESS=R10` 可追踪旧 `NativeRegisterSummary` 中单寄存器的逐边/逐块活跃性细节。
-
 ## 1. native discovery (只做“发现”，不产出 IR)
 
 输入一个 ELF，输出一份 discovery JSON：函数边界、基本块、CFG、重定位表、.eh_frame 信息。它默认读 DDISASM 生成的 GTIRB facts，再用 ELF/LIEF 补全。
@@ -96,7 +91,7 @@ build/bin/notdec-native-llvm --list-stages
 - 旧的逐 pass 开关（`--no-instcombine-pass`、`--no-register-ssa-pass`、
   `--no-summary-register-residue-removal`、`--no-vararg-recovery`、`--abi-for-all-functions`）
   已删除，统一走 `--config`。
-- 例外：`--external-prototypes <file>` 目前仅覆盖 `register-elimination.options.external_prototypes`。在默认三阶段路径中，需通过 `--config` 在 `local-register-ssa.options.external_prototypes` 与 `register-interface-rewrite.options.external_prototypes` 中指定外部原型路径（注意：当前这两个新 stage 按进程 CWD 解析相对路径，推荐填绝对路径或从对应目录运行）。
+- `--external-prototypes <file>` 覆盖配置里所有寄存器 stage（`local-register-ssa`、`register-demand-analysis`、`register-interface-rewrite`）的 `external_prototypes` 路径，便于交互式迭代外部函数原型。
 
 ## 2.1.1 增量迭代：stage 快照
 
@@ -142,8 +137,7 @@ scripts/native-iterate-prototypes.py --elf /path/to/bin --gtirb /tmp/bin.gtirb \
 ## 2.1.2 只改一个 pass：子 pipeline + 快照缓存
 
 `--config` 只能选 **stage**，stage 内部的子 pass 选不了。所以“只改一个 pass”的前提是
-那个 pass 自己是 stage（`--list-stages` 能查到）。默认三阶段已把原先的单体
-`register-elimination` 拆为独立 stage：`stack-frame-rewrite`、`local-register-ssa`、
+那个 pass 自己是 stage（`--list-stages` 能查到）。默认 pipeline 的寄存器相关阶段由独立 stage 组成：`stack-frame-rewrite`、`local-register-ssa`、
 `register-demand-analysis`（只读快照/诊断用）、`register-interface-rewrite`。
 
 ```bash

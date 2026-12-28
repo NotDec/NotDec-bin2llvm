@@ -45,11 +45,6 @@
 
 namespace notdec::bin2llvm {
 
-// 仅声明局部栈帧 origin 查询（定义在 RegisterSummarySupport.cpp），避免把
-// legacy summary 头引入三阶段主链。
-std::optional<std::pair<llvm::AllocaInst *, int64_t>>
-nativeFrameOrigin(llvm::Function &function);
-
 namespace {
 
 bool localTimingEnabled() { return std::getenv("NOTDEC_TIMING") != nullptr; }
@@ -2406,12 +2401,11 @@ parseVarArgTailInputsMetadata(const llvm::CallBase &call) {
   return slots;
 }
 
-// 汇总外部声明形状与间接调用输入槽，并把结果挂到模块 metadata 上。V7 与
-// legacy 两条路径共用同一份实现，避免接线语义漂移。
+// 汇总外部声明形状与间接调用输入槽，并把结果挂到模块 metadata 上。
 void finalizeExternalAndIndirectCallShapes(
     llvm::Module &module,
     const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
-    const NativeRegisterSummary &summary,
+    const std::vector<NativeRegisterExternalCallsite> &externalCallsites,
     const std::set<std::string> &inferredExternalCallees,
     const NativeExternalCallShapeMap &externalShapes,
     const NativeExternalCallsiteShapeMap &externalCallsiteShapes,
@@ -2479,9 +2473,8 @@ void finalizeExternalAndIndirectCallShapes(
   // builder（只对本调用点推断出的槽生成 call_in）和接口重建（按同一份槽列表
   // 构造类型化函数指针调用）。空列表也要记录：它表示这个调用点推断为 0 参，
   // 不能退回“所有 ABI 证据槽”的盲采集。
-  inferIndirectCallInputs(summary, indirectInputs);
-  for (const NativeRegisterExternalCallsite &callsite :
-       summary.ExternalCallsites) {
+  inferIndirectCallInputs(externalCallsites, indirectInputs);
+  for (const NativeRegisterExternalCallsite &callsite : externalCallsites) {
     if (callsite.Call == nullptr || !callsite.Indirect ||
         callsite.Kind != NativeRegisterExternalCallsiteKind::UnknownExternal) {
       continue;
@@ -2578,12 +2571,12 @@ runNativeLocalRegisterSSA(llvm::Module &module,
   printLocalTiming("noreturn-truncation", localSecondsSince(tPhase));
   tPhase = std::chrono::steady_clock::now();
 
-  NativeRegisterEliminationOptions eliminationOptions;
-  eliminationOptions.IgnoredRegisters = options.IgnoredRegisters;
-  eliminationOptions.AttachMetadata = options.AttachMetadata;
+  LocalRangeBuilderOptions builderOptions;
+  builderOptions.IgnoredRegisters = options.IgnoredRegisters;
+  builderOptions.AttachMetadata = options.AttachMetadata;
   if (std::optional<NativeAbiSpec> abiSpec = readNativeAbiMetadata(module);
       abiSpec && !abiSpec->StackPointerRegister.empty()) {
-    eliminationOptions.IgnoredRegisters.insert(abiSpec->StackPointerRegister);
+    builderOptions.IgnoredRegisters.insert(abiSpec->StackPointerRegister);
   }
 
   if (options.RunPreNormalization) {
@@ -2674,31 +2667,53 @@ runNativeLocalRegisterSSA(llvm::Module &module,
   std::vector<NativeRegisterCallInputSlot> evidenceSlots =
       unknownExternalEvidenceSlots(abi, module);
 
-  // Gen-7 单引擎：快速粗粒度 pre-scan 代替完整自底向上 summary，builder 先
-  // 发出候选 call_in，再做逐调用点证据推断并精确裁剪。
+  // 快速粗粒度 pre-scan 后由 builder 先发出候选 call_in，再做逐调用点证据
+  // 推断并精确裁剪。
   {
     std::map<llvm::Function *, FunctionSummaryFacts> facts =
         computeQuickRegisterPreScan(module, units, abi,
-                                    eliminationOptions.IgnoredRegisters,
+                                    builderOptions.IgnoredRegisters,
                                     externalShapes);
     printLocalTiming("prescan", localSecondsSince(tPhase));
     tPhase = std::chrono::steady_clock::now();
 
-    SignatureRewriteState signatureState;
-    signatureState.DynamicSpCallsites = dynamicSpCallsites;
-    signatureState.LocalEvidenceSlots = evidenceSlots;
-    signatureState.LocalExternalShapes = &externalShapes;
-    signatureState.DeferCallsiteEvidenceInference = true;
+    LocalSsaBuilderState builderState;
+    builderState.DynamicSpCallsites = dynamicSpCallsites;
+    builderState.LocalEvidenceSlots = evidenceSlots;
+    builderState.LocalExternalShapes = &externalShapes;
+
+    // SysV x86-64 vararg calls pass the SSE register count in %al right before
+    // CALL. FunctionBuilder erases dead raw @RAX stores during local SSA
+    // construction, so capture any constant low byte of @RAX before builder.
+    std::map<const llvm::CallBase *, unsigned> preSsaAlCounts;
+    if (isLikelyX86_64SysVAbi(abi)) {
+      for (llvm::Function &function : module) {
+        if (function.isDeclaration()) {
+          continue;
+        }
+        for (llvm::Instruction &inst : llvm::instructions(function)) {
+          auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+          if (call == nullptr || !isAnalyzableCall(*call)) {
+            continue;
+          }
+          NativeRegisterExternalCallsite probe;
+          probe.Call = call;
+          if (std::optional<unsigned> al =
+                  constantLowByteBeforeCall(probe, units, "RAX")) {
+            preSsaAlCounts.emplace(call, *al);
+          }
+        }
+      }
+    }
 
     for (llvm::Function &function : module) {
       if (function.isDeclaration()) {
         continue;
       }
       ++summary.FunctionsSeen;
-      NativeRegisterEliminationFunctionSummary functionSummary;
-      FunctionBuilder builder(function, units, facts, abi, eliminationOptions,
-                              functionSummary, signatureState,
-                              /*localBoundary=*/true);
+      LocalRangeBuilderStats functionSummary;
+      FunctionBuilder builder(function, units, facts, abi, builderOptions,
+                              functionSummary, builderState);
       builder.run();
       summary.LoadsSeen += functionSummary.LoadsSeen;
       summary.LoadsReplaced += functionSummary.LoadsReplaced;
@@ -2709,27 +2724,27 @@ runNativeLocalRegisterSSA(llvm::Module &module,
     tPhase = std::chrono::steady_clock::now();
 
     LocalSsaCallsiteEvidenceOptions evidenceOpts;
-    evidenceOpts.IgnoredRegisters = eliminationOptions.IgnoredRegisters;
+    evidenceOpts.IgnoredRegisters = builderOptions.IgnoredRegisters;
     evidenceOpts.ExternalShapes = &externalShapes;
     evidenceOpts.EvidenceSlots = &evidenceSlots;
-    evidenceOpts.FloatWrittenValues = &signatureState.FloatWrittenValues;
+    evidenceOpts.FloatWrittenValues = &builderState.FloatWrittenValues;
     std::vector<NativeRegisterExternalCallsite> callsites =
         collectLocalSsaExternalCallsiteEvidence(module, units, abi,
                                                 evidenceOpts);
+    for (NativeRegisterExternalCallsite &callsite : callsites) {
+      auto alIt = preSsaAlCounts.find(callsite.Call);
+      if (alIt != preSsaAlCounts.end()) {
+        callsite.ConstantLowByteRax = alIt->second;
+      }
+    }
     printLocalTiming("evidence-collect", localSecondsSince(tPhase));
     tPhase = std::chrono::steady_clock::now();
-    NativeRegisterSummary evidenceSummary;
-    evidenceSummary.ExternalCallsites = std::move(callsites);
-
-    std::vector<NativeRegisterEliminationWarning> externalInferenceWarnings;
     NativeExternalCallsiteShapeMap externalCallsiteShapes =
-        inferExternalCallShapes(externalPrototypes, evidenceSummary, units,
-                                externalInferenceWarnings,
+        inferExternalCallShapes(externalPrototypes, callsites, units,
                                 /*annotateVarArgTailInputs=*/true);
     externalShapes =
         buildExternalCallShapes(module, units, abi, externalPrototypes);
-    for (const NativeRegisterExternalCallsite &callsite :
-         evidenceSummary.ExternalCallsites) {
+    for (const NativeRegisterExternalCallsite &callsite : callsites) {
       if (callsite.Call == nullptr ||
           callsite.Kind !=
               NativeRegisterExternalCallsiteKind::UnknownExternal ||
@@ -2755,7 +2770,7 @@ runNativeLocalRegisterSSA(llvm::Module &module,
              std::vector<NativeRegisterCallInputSlot>>
         indirectInputs;
     finalizeExternalAndIndirectCallShapes(
-        module, units, evidenceSummary, inferredExternalCallees,
+        module, units, callsites, inferredExternalCallees,
         externalShapes, externalCallsiteShapes, options.CallsiteHints,
         inferredDeclarationShapes, indirectInputs);
 
@@ -2784,10 +2799,9 @@ runNativeLocalRegisterSSA(llvm::Module &module,
     printLocalTiming("evidence-shapes", localSecondsSince(tPhase));
     tPhase = std::chrono::steady_clock::now();
 
-    // V7: builder 在调用点形状推断之前运行，外部 vararg 尾巴是在这里才被
-    // 接受的。消费推断阶段挂在真实调用上的 !notdec.vararg_tail_inputs，
-    // 给对应 call_in 补上 !notdec.vararg_forwarded_entry（与 legacy builder
-    // 语义一致），随后清掉临时交接 metadata。
+    // builder 在调用点形状推断之前运行，外部 vararg 尾巴是在这里才被接受的。
+    // 消费推断阶段挂在真实调用上的 !notdec.vararg_tail_inputs，给对应 call_in
+    // 补上 !notdec.vararg_forwarded_entry，随后清掉临时交接 metadata。
     std::map<llvm::Function *, VarArgCallInIndex> varArgCallInIndices;
     for (llvm::Function &function : module) {
       if (function.isDeclaration()) {
@@ -2808,7 +2822,7 @@ runNativeLocalRegisterSSA(llvm::Module &module,
     }
 
     // 内部 vararg 的固定参数前缀必须来自 callee 精确的入口读事实。
-    // V7 的 quick pre-scan 对外部未知调用保守标记了全部 ABI 输入寄存器，
+    // quick pre-scan 对外部未知调用保守标记了全部 ABI 输入寄存器，
     // 会让带未知外部调用的 callee 看起来读了 RDI..ZMM0 全部槽；这里在
     // builder 之后、裁剪 call_in 之前用同一套局部 SSA 效应摘要重算一份，
     // 只用于固定前缀判定（最终 metadata 仍由简化后的摘要生成）。
@@ -2817,8 +2831,7 @@ runNativeLocalRegisterSSA(llvm::Module &module,
     std::map<llvm::Function *, FunctionSummaryFacts> varArgFixedFacts;
     std::set<llvm::Function *> varArgTargets;
     std::vector<llvm::Function *> varArgWorklist;
-    for (const NativeRegisterExternalCallsite &callsite :
-         evidenceSummary.ExternalCallsites) {
+    for (const NativeRegisterExternalCallsite &callsite : callsites) {
       if (callsite.Kind !=
               NativeRegisterExternalCallsiteKind::InternalVarArg ||
           callsite.Call == nullptr) {
@@ -2850,7 +2863,7 @@ runNativeLocalRegisterSSA(llvm::Module &module,
     }
     if (!varArgTargets.empty()) {
       LocalSsaEffectSummaryOptions effectOptions;
-      effectOptions.IgnoredRegisters = eliminationOptions.IgnoredRegisters;
+      effectOptions.IgnoredRegisters = builderOptions.IgnoredRegisters;
       effectOptions.Prototypes = &externalPrototypes;
       effectOptions.TargetFunctions = &varArgTargets;
       effectOptions.IgnoreInternalVarArgCallIns = true;
@@ -2869,8 +2882,7 @@ runNativeLocalRegisterSSA(llvm::Module &module,
     std::map<const llvm::CallBase *,
              std::vector<NativeRegisterCallInputSlot>>
         internalVarArgSelectedSlots;
-    for (const NativeRegisterExternalCallsite &callsite :
-         evidenceSummary.ExternalCallsites) {
+    for (const NativeRegisterExternalCallsite &callsite : callsites) {
       if (callsite.Kind !=
               NativeRegisterExternalCallsiteKind::InternalVarArg ||
           callsite.Call == nullptr) {
@@ -2888,7 +2900,7 @@ runNativeLocalRegisterSSA(llvm::Module &module,
             const RegisterUnit *unit =
                 unitByName(units, regSlot.UnitName);
             if (unit == nullptr ||
-                eliminationOptions.IgnoredRegisters.count(unit->Name) != 0 ||
+                builderOptions.IgnoredRegisters.count(unit->Name) != 0 ||
                 isSegmentBaseUnit(unit->Name) ||
                 isX87StackRegisterName(unit->Name)) {
               break;
@@ -2999,13 +3011,13 @@ runNativeLocalRegisterSSA(llvm::Module &module,
       }
     }
     LocalSsaEffectSummaryOptions effectOptions;
-    effectOptions.IgnoredRegisters = eliminationOptions.IgnoredRegisters;
+    effectOptions.IgnoredRegisters = builderOptions.IgnoredRegisters;
     effectOptions.Prototypes = &externalPrototypes;
     std::map<llvm::Function *, FunctionSummaryFacts> ssaFacts =
         computeLocalSsaEffectSummary(module, units, abi, effectOptions);
     attachLocalSsaEffectSummaryMetadata(
         module, ssaFacts, units, abi,
-        eliminationOptions.IgnoredRegisters);
+        builderOptions.IgnoredRegisters);
     printLocalTiming("ssa-effects", localSecondsSince(tPhase));
     tPhase = std::chrono::steady_clock::now();
   }

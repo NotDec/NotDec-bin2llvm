@@ -1,7 +1,6 @@
 #pragma once
 
 #include "notdec-bin2llvm/core/NativePipelineSpec.h"
-#include "notdec-bin2llvm/passes/register/NativeRegisterElimination.h"
 
 #include <set>
 #include <string>
@@ -32,7 +31,7 @@ struct NativePipelineContext {
   // 由 Config.Functions 里 pin 解析出的函数名，后续 stage 跳过它们。
   std::set<std::string> PinnedFunctions;
   // 由 Config.Functions 里 abi 声明解析出的函数名：强制 external/internal
-  // 调用约定（register-elimination 用）。
+  // 调用约定。
   std::set<std::string> ForcedExternalAbiFunctions;
   std::set<std::string> ForcedInternalAbiFunctions;
   // 由 Config.Functions 里 signature 声明解析出的按函数钉死的输入/输出寄存器。
@@ -49,9 +48,6 @@ struct NativePipelineContext {
   // 校验失败时写 <OutputPath>.<NN>-<name>.bad.ll（OutputPath 非空时）。
   std::string OutputPath;
   bool PrintSummary = false;
-
-  // 由 register-elimination stage 填充：tool 用它写 warning TSV 和末尾审计。
-  NativeRegisterEliminationSummary EliminationSummary;
   bool AbiForAllFunctions = false;
 };
 

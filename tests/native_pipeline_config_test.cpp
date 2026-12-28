@@ -61,8 +61,10 @@ bool testRoundTrip(const std::string &Dir) {
     "schema_version": 1,
     "pipeline": [
       {"stage": "instcombine", "options": {"early_cse": true}},
-      {"stage": "register-elimination", "options": {
-        "residue_removal": false, "ignored_registers": ["RSP"]}}
+      {"stage": "local-register-ssa", "options": {
+        "ignored_registers": ["RSP"]}},
+      {"stage": "register-interface-rewrite", "options": {
+        "ignored_registers": ["RSP"]}}
     ],
     "functions": [
       {"select": {"name": "foo"}, "pin": true,
@@ -142,7 +144,7 @@ bool testPaths(const std::string &Dir) {
   std::string Text = R"({
     "schema_version": 1,
     "pipeline": [
-      {"stage": "register-elimination", "options": {
+      {"stage": "local-register-ssa", "options": {
         "external_prototypes": "protos.json"}}
     ]
   })";
@@ -151,11 +153,11 @@ bool testPaths(const std::string &Dir) {
   if (!expect(Config.has_value(), "path config parses: " + Error)) {
     return false;
   }
-  const NativeRegisterEliminationConfig &Elimination =
-      Config->Pipeline[0].RegisterElimination;
-  Ok &= expect(Elimination.ExternalPrototypes == "protos.json",
+  const NativeLocalRegisterSSAConfig &LocalSsa =
+      Config->Pipeline[0].LocalRegisterSSA;
+  Ok &= expect(LocalSsa.ExternalPrototypes == "protos.json",
                "raw path is preserved for printing");
-  Ok &= expect(Elimination.ResolvedExternalPrototypes ==
+  Ok &= expect(LocalSsa.ResolvedExternalPrototypes ==
                    (std::filesystem::path(Dir) / "protos.json").string(),
                "external prototype path resolves next to the config");
   return Ok;

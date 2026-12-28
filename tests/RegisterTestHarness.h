@@ -6,11 +6,12 @@
 #include "notdec-bin2llvm/intrinsics/NativeRegisterPartialWrite.h"
 #include "notdec-bin2llvm/intrinsics/NativeRegisterValueRange.h"
 #include "notdec-bin2llvm/intrinsics/NativeX87Intrinsic.h"
+#include "notdec-bin2llvm/passes/register/NativeLocalRegisterSSA.h"
 #include "notdec-bin2llvm/passes/register/NativeRegisterFinalCleanup.h"
+#include "notdec-bin2llvm/passes/register/NativeRegisterInterfaceRewrite.h"
 #include "notdec-bin2llvm/passes/register/NativeRegisterPreSummaryPeephole.h"
 #include "notdec-bin2llvm/passes/register/NativeRegisterPostRewritePeephole.h"
-#include "notdec-bin2llvm/passes/register/NativeRegisterSummary.h"
-#include "notdec-bin2llvm/passes/register/NativeRegisterElimination.h"
+#include "notdec-bin2llvm/passes/register/NativeRegisterValueSourceAudit.h"
 #include "notdec-bin2llvm/passes/stack/NativeStackFrame.h"
 #include "notdec-bin2llvm/passes/vararg/NativeVarArgRewrite.h"
 
@@ -395,26 +396,15 @@ bool hasNamedAlloca(llvm::Function &function, llvm::StringRef prefix) {
   return false;
 }
 
-const notdec::bin2llvm::NativeRegisterSummaryFunction *
-functionSummary(const notdec::bin2llvm::NativeRegisterSummary &summary,
-                llvm::StringRef name) {
-  for (const auto &function : summary.Functions) {
-    if (function.FunctionName == name) {
-      return &function;
-    }
-  }
-  return nullptr;
-}
-
-const notdec::bin2llvm::NativeRegisterSummaryRegister *
-registerSummary(const notdec::bin2llvm::NativeRegisterSummaryFunction &function,
-                llvm::StringRef name) {
-  for (const auto &reg : function.Registers) {
-    if (reg.Name == name) {
-      return &reg;
-    }
-  }
-  return nullptr;
+notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary
+runThreePhaseRegisterElimination(
+    llvm::Module &module,
+    const notdec::bin2llvm::NativeLocalRegisterSSAOptions &localOptions = {},
+    const notdec::bin2llvm::NativeRegisterInterfaceRewriteOptions
+        &rewriteOptions = {}) {
+  (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module, localOptions);
+  return notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module,
+                                                             rewriteOptions);
 }
 
 bool hasLiveReplacedRegisterLoad(llvm::Function &function) {

@@ -1866,6 +1866,10 @@ void InterfaceRewriter::rewriteInternalCall(llvm::CallBase &call) {
   }
   llvm::CallInst *newCall = builder.CreateCall(newCallee, args);
   newCall->setCallingConv(call.getCallingConv());
+  newCall->setDebugLoc(call.getDebugLoc());
+  if (auto *oldCall = llvm::dyn_cast<llvm::CallInst>(&call)) {
+    newCall->setTailCallKind(oldCall->getTailCallKind());
+  }
   if (!call.getType()->isVoidTy()) {
     if (call.use_empty()) {
       // 返回值无使用者：新调用无论返回 void 还是不同类型都可安全替换。

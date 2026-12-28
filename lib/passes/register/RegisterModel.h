@@ -6,22 +6,28 @@
 #include <cstdint>
 #include <initializer_list>
 #include <map>
+#include <optional>
 #include <string>
+#include <tuple>
+#include <utility>
 #include <vector>
 
 namespace llvm {
+class AllocaInst;
 class CallBase;
+class Function;
 class GlobalVariable;
 class Instruction;
 class LoadInst;
 class Module;
-class Module;
 class StoreInst;
+class Value;
 } // namespace llvm
 
 namespace notdec::bin2llvm {
 
 struct NativeAbiStorage;
+struct NativeRegisterPartialWriteInfo;
 
 // One lifted register global (@RAX, @ZMM0, @FS_OFFSET ...) with the metadata
 // that names its space/offset/size.  This is the read-only base shared by the
@@ -94,5 +100,34 @@ bool isAnalyzableCall(const llvm::CallBase &call);
 bool isAnalyzableCall(const llvm::Instruction &inst);
 
 llvm::APInt intersectBitMasks(std::initializer_list<llvm::APInt> masks);
+
+unsigned registerBitWidth(const RegisterUnit &unit);
+unsigned registerBitWidth(llvm::GlobalVariable *global);
+llvm::APInt registerRangeMask(llvm::GlobalVariable *global, unsigned offsetBits,
+                              unsigned sizeBits);
+
+bool isX64GprName(llvm::StringRef name);
+bool isX64Low32GprWrite(const NativeRegisterPartialWriteInfo &partial,
+                        const RegisterUnit &unit);
+
+struct StackSlotKey {
+  llvm::Value *Base = nullptr;
+  int64_t Offset = 0;
+
+  bool operator<(const StackSlotKey &other) const {
+    return std::tie(Base, Offset) < std::tie(other.Base, other.Offset);
+  }
+
+  bool operator==(const StackSlotKey &other) const {
+    return Base == other.Base && Offset == other.Offset;
+  }
+};
+
+std::optional<std::pair<llvm::AllocaInst *, int64_t>>
+nativeFrameOrigin(llvm::Function &function);
+
+std::optional<StackSlotKey>
+entrySlotToNativeFrameKey(llvm::Function &function,
+                          const StackSlotKey &entryKey);
 
 } // namespace notdec::bin2llvm

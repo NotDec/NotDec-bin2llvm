@@ -1,5 +1,4 @@
 #include "RegisterEliminationInternal.h"
-#include "RegisterSummaryInternal.h"
 
 #include "llvm/ADT/BitVector.h"
 
@@ -68,48 +67,6 @@ bool FunctionBuilder::rangesOverlap(const RegisterRangeKey &lhs,
     uint64_t lhsEnd = lhs.BitOffset + lhs.BitWidth;
     uint64_t rhsEnd = rhs.BitOffset + rhs.BitWidth;
     return lhs.BitOffset < rhsEnd && rhs.BitOffset < lhsEnd;
-  }
-
-void FunctionBuilder::insertMaskRanges(LiveRegisterRanges &live, llvm::GlobalVariable *global,
-                        const llvm::APInt &mask) const {
-    auto unitIt = Units.find(global);
-    if (unitIt == Units.end()) {
-      return;
-    }
-    unsigned width = registerBitWidth(unitIt->second);
-    if (width == 0) {
-      return;
-    }
-    if (mask.getBitWidth() == 0 || mask.isZero()) {
-      insertGlobalRanges(live, global);
-      return;
-    }
-    llvm::APInt trimmed = mask.zextOrTrunc(width);
-    unsigned bit = 0;
-    while (bit < width) {
-      while (bit < width && !trimmed[bit]) {
-        ++bit;
-      }
-      unsigned start = bit;
-      while (bit < width && trimmed[bit]) {
-        ++bit;
-      }
-      if (start < bit) {
-        insertPartialRanges(live, global, start, bit - start);
-      }
-    }
-  }
-
-void FunctionBuilder::eraseRegisterEffectRanges(LiveRegisterRanges &live,
-                                 const RegisterUnit &unit) const {
-    if (isFloatAbiOutputUnit(Abi, unit.Name)) {
-      if (const AbiFacts::RegisterSlot *slot =
-              floatAbiOutputSlotForUnit(Abi, unit.Name)) {
-        erasePartialRanges(live, unit.Global, slot->OffsetBits, slot->SizeBits);
-        return;
-      }
-    }
-    eraseGlobalRanges(live, unit.Global);
   }
 
 void FunctionBuilder::insertGlobalRanges(LiveRegisterRanges &live,
@@ -295,63 +252,6 @@ llvm::Value *FunctionBuilder::attributedRangeUnknown(llvm::Instruction &insertBe
     return unknownRangeBefore(insertBefore, range, cause->Reason, cause->Callee);
   }
 
-llvm::Value *FunctionBuilder::uncarriedCallBareRead(
-    llvm::Instruction &insertBefore, const RegisterRangeKey &range,
-    llvm::StringRef callee) {
-    if (llvm::isa<llvm::PHINode>(insertBefore) ||
-        insertBefore.getParent() == nullptr) {
-      return nullptr;
-    }
-    const RegisterUnit *unit = unitForRange(range);
-    if (unit == nullptr || range.BitWidth == 0) {
-      return nullptr;
-    }
-    unsigned fullWidth = registerBitWidth(*unit);
-    if (fullWidth == 0 || range.BitOffset + range.BitWidth > fullWidth) {
-      return nullptr;
-    }
-    if (isX87StackRegisterName(unit->Name)) {
-      // x87 是窗口模型（栈顶搬移），寄存器读没有"空槽"语义，保持占位路径。
-      return nullptr;
-    }
-    if (isAbiBoundaryZeroRegister(unit->Name)) {
-      return llvm::ConstantInt::get(rangeType(range), 0);
-    }
-    llvm::LLVMContext &context = Function.getContext();
-    llvm::IRBuilder<> builder(&insertBefore);
-    llvm::Value *value = nullptr;
-    if (range.BitOffset == 0 && range.BitWidth == fullWidth) {
-      llvm::LoadInst *load = builder.CreateLoad(
-          unit->Global->getValueType(), unit->Global, unit->Name + ".call_read");
-      load->setMetadata("notdec.register.access",
-                        registerAccessNode(context, *unit));
-      value = load;
-    } else {
-      llvm::Function *read = getOrInsertNativeRegisterPartialRead(
-          *Function.getParent(), unit->Global->getType(), rangeType(range),
-          fullWidth, range.BitWidth);
-      llvm::Value *offset = llvm::ConstantInt::get(
-          llvm::Type::getInt64Ty(context), range.BitOffset);
-      llvm::CallInst *call = builder.CreateCall(
-          read, {unit->Global, offset}, unit->Name + ".call_read");
-      call->setMetadata("notdec.register.access",
-                        registerAccessNode(context, *unit));
-      value = call;
-    }
-    llvm::Metadata *fields[] = {
-        llvm::MDString::get(context, "reason=call_effect_uncarried"),
-        llvm::MDString::get(context, "callee=" + callee.str()),
-        llvm::MDString::get(context, "name=" + unit->Name),
-        llvm::MDString::get(context,
-                            "bit_offset=" + std::to_string(range.BitOffset)),
-        llvm::MDString::get(context,
-                            "bit_width=" + std::to_string(range.BitWidth))};
-    llvm::cast<llvm::Instruction>(value)->setMetadata(
-        "notdec.register.summary_ssa.call_effect_read",
-        llvm::MDNode::get(context, fields));
-    return value;
-  }
-
 llvm::Value *FunctionBuilder::rangeTypedValueOrUnknown(llvm::Value *value,
                                         const RegisterRangeKey &range,
                                         llvm::Instruction *insertBefore,
@@ -472,17 +372,13 @@ bool FunctionBuilder::writeAccessRange(llvm::Instruction &writeInst,
     }
   const bool isFloatWrite =
         writeInst.getMetadata("notdec.register.float_write") != nullptr;
-  const bool trackExplicitWrite =
-      LocalBoundary && SignatureState.DeferCallsiteEvidenceInference;
   auto recordExplicitWrite = [&]() {
-    if (trackExplicitWrite) {
-      updateExplicitWrittenRange(writeInst, global, writeOffset, writeWidth,
-                                 true);
-    }
+    updateExplicitWrittenRange(writeInst, global, writeOffset, writeWidth,
+                               true);
   };
   if (valueBitWidth(source) == writeWidth && sourceBitOffset == writeOffset) {
       if (isFloatWrite && !llvm::isa<llvm::Constant>(source)) {
-        SignatureState.FloatWrittenValues.insert(source);
+        BuilderState.FloatWrittenValues.insert(source);
       }
       RegisterRangeKey coveredRange{global, writeOffset, writeWidth};
       if (writeCoveredValue(writeInst, coveredRange, source)) {
@@ -497,7 +393,7 @@ bool FunctionBuilder::writeAccessRange(llvm::Instruction &writeInst,
           extractRangeValue(range, source, sourceBitOffset, insertBefore, name);
       if (isFloatWrite && segment != nullptr &&
           !llvm::isa<llvm::Constant>(segment)) {
-        SignatureState.FloatWrittenValues.insert(segment);
+        BuilderState.FloatWrittenValues.insert(segment);
       }
       if (writeSegment(writeInst, range, segment) == nullptr) {
         return false;
@@ -537,11 +433,10 @@ void FunctionBuilder::clearBlockRangeDefs(llvm::BasicBlock &block,
     fb_detail::clearBlockRangeGlobal(LocalCallChains, block, global);
   fb_detail::clearBlockRangeGlobal(CurrentDef, block, global);
   fb_detail::clearBlockRangeGlobal(UnknownCurrentDef, block, global);
-  if (LocalBoundary && HasAnyFloatWrite) {
+  if (HasAnyFloatWrite) {
     fb_detail::clearBlockRangeGlobal(FloatWrittenRanges, block, global);
   }
-  if (LocalBoundary && SignatureState.DeferCallsiteEvidenceInference &&
-      HasAnyExplicitWrite) {
+  if (HasAnyExplicitWrite) {
     fb_detail::clearBlockRangeGlobal(ExplicitWrittenRanges, block, global);
   }
 }
@@ -560,11 +455,10 @@ void FunctionBuilder::markBlockRangeUnknown(llvm::BasicBlock &block,
                              const RangeLossCause &cause ) {
     fb_detail::eraseBlockRange(CurrentDef, {&block, range});
     fb_detail::insertBlockRange(UnknownCurrentDef, {&block, range});
-    if (LocalBoundary && HasAnyFloatWrite) {
+    if (HasAnyFloatWrite) {
       fb_detail::eraseBlockRange(FloatWrittenRanges, {&block, range});
     }
-    if (LocalBoundary && SignatureState.DeferCallsiteEvidenceInference &&
-        HasAnyExplicitWrite) {
+    if (HasAnyExplicitWrite) {
       fb_detail::eraseBlockRange(ExplicitWrittenRanges, {&block, range});
     }
     if (!cause.Reason.empty()) {
@@ -573,7 +467,7 @@ void FunctionBuilder::markBlockRangeUnknown(llvm::BasicBlock &block,
 }
 
 void FunctionBuilder::resetFloatWrittenBlock(llvm::BasicBlock &block) {
-  if (!LocalBoundary || !HasAnyFloatWrite) {
+  if (!HasAnyFloatWrite) {
     return;
   }
   auto it = FloatWrittenBlockEntry.find(&block);
@@ -588,7 +482,7 @@ void FunctionBuilder::updateFloatWrittenRange(llvm::Instruction &writeInst,
                                                llvm::GlobalVariable *global,
                                                uint64_t offset, uint32_t width,
                                                bool isFloatWrite) {
-  if (!LocalBoundary || !HasAnyFloatWrite || global == nullptr || width == 0) {
+  if (!HasAnyFloatWrite || global == nullptr || width == 0) {
     return;
   }
   llvm::BasicBlock *block = writeInst.getParent();
@@ -851,7 +745,7 @@ void FunctionBuilder::computeFloatWrittenBlockEntries() {
 }
 
 void FunctionBuilder::resetExplicitWrittenBlock(llvm::BasicBlock &block) {
-  if (!LocalBoundary || !HasAnyExplicitWrite) {
+  if (!HasAnyExplicitWrite) {
     return;
   }
   auto it = ExplicitWrittenBlockEntry.find(&block);
@@ -865,8 +759,7 @@ void FunctionBuilder::resetExplicitWrittenBlock(llvm::BasicBlock &block) {
 void FunctionBuilder::updateExplicitWrittenRange(
     llvm::Instruction &writeInst, llvm::GlobalVariable *global,
     uint64_t offset, uint32_t width, bool isExplicitWrite) {
-  if (!LocalBoundary || !HasAnyExplicitWrite || global == nullptr ||
-      width == 0) {
+  if (!HasAnyExplicitWrite || global == nullptr || width == 0) {
     return;
   }
   llvm::BasicBlock *block = writeInst.getParent();
@@ -900,8 +793,7 @@ bool FunctionBuilder::isExplicitWrittenRange(
 void FunctionBuilder::computeExplicitWrittenBlockEntries() {
   ExplicitWrittenBlockEntry.clear();
   HasAnyExplicitWrite = false;
-  if (!LocalBoundary || !SignatureState.DeferCallsiteEvidenceInference ||
-      Function.empty()) {
+  if (Function.empty()) {
     return;
   }
   llvm::SmallPtrSet<llvm::GlobalVariable *, 8> writtenGlobals;
@@ -1154,7 +1046,7 @@ const RangeLossCause *FunctionBuilder::rangeLossCause(const BlockRangeKey &key) 
 bool FunctionBuilder::transferRangeInstruction(llvm::Instruction &inst,
                                 llvm::Instruction *readBefore,
                                 llvm::DominatorTree *domTree) {
-    llvm::BasicBlock &block = *inst.getParent();
+    (void)domTree;
     if (auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
       RegisterAccess access = registerStore(*store, Units);
       if (access.Unit != nullptr) {
@@ -1162,7 +1054,7 @@ bool FunctionBuilder::transferRangeInstruction(llvm::Instruction &inst,
             store->getMetadata("notdec.register.float_write") != nullptr;
         if (isFloatWrite &&
             !llvm::isa<llvm::Constant>(store->getValueOperand())) {
-          SignatureState.FloatWrittenValues.insert(store->getValueOperand());
+          BuilderState.FloatWrittenValues.insert(store->getValueOperand());
         }
         llvm::Instruction *insertBefore =
             rangeWriteInsertPoint(*store, readBefore);
@@ -1173,7 +1065,7 @@ bool FunctionBuilder::transferRangeInstruction(llvm::Instruction &inst,
                                                *access.Unit, insertBefore);
         if (source != nullptr) {
           if (isFloatWrite && !llvm::isa<llvm::Constant>(source)) {
-            SignatureState.FloatWrittenValues.insert(source);
+            BuilderState.FloatWrittenValues.insert(source);
           }
           (void)writeAccessRange(
               *store, access.Unit->Global, 0, registerBitWidth(*access.Unit),
@@ -1194,13 +1086,13 @@ bool FunctionBuilder::transferRangeInstruction(llvm::Instruction &inst,
         const bool isFloatWrite =
             call->getMetadata("notdec.register.float_write") != nullptr;
         if (isFloatWrite && !llvm::isa<llvm::Constant>(partial->Value)) {
-          SignatureState.FloatWrittenValues.insert(partial->Value);
+          BuilderState.FloatWrittenValues.insert(partial->Value);
         }
         llvm::Instruction *insertBefore = rangeWriteInsertPoint(*call, readBefore);
         if (isX64Low32GprWrite(*partial, unitIt->second)) {
           // x86-64：写 EAX/EDI 等低 32 位会清零对应 R* 的高 32 位。按整宽
-          // 零扩展写处理，未写高位不保留入口值——旧路径同样按此规则处理
-          // 否则 partial write 之后的高位入口读会变成假形参/寄存器读。
+          // 零扩展写处理，未写高位不保留入口值，否则 partial write 之后的高位
+          // 入口读会变成假形参/寄存器读。
           unsigned fullWidth = registerBitWidth(unitIt->second);
           llvm::Value *wide = partial->Value;
           if (valueBitWidth(wide) < fullWidth) {
@@ -1210,7 +1102,7 @@ bool FunctionBuilder::transferRangeInstruction(llvm::Instruction &inst,
                                                              fullWidth));
           }
           if (isFloatWrite && !llvm::isa<llvm::Constant>(wide)) {
-            SignatureState.FloatWrittenValues.insert(wide);
+            BuilderState.FloatWrittenValues.insert(wide);
           }
           (void)writeAccessRange(*call, partial->Global, 0, fullWidth, wide, 0,
                                  insertBefore,
@@ -1227,64 +1119,7 @@ bool FunctionBuilder::transferRangeInstruction(llvm::Instruction &inst,
     if (!isAnalyzableCall(*call)) {
       return true;
     }
-    if (LocalBoundary) {
-      handleLocalCallBoundary(*call);
-      return true;
-    }
-
-    bool countedUnknownCall = false;
-    // Register order decides the order of the post-call placeholders created
-    // below (and therefore every generated value name); keep it name-stable
-    // instead of relying on std::map<GlobalVariable*> pointer order.
-    for (const RegisterUnit *unitPtr : unitsInCreationOrder(*Function.getParent(), Units)) {
-      llvm::GlobalVariable *global = unitPtr->Global;
-      const RegisterUnit &unit = *unitPtr;
-      CallRegisterEffect effect = callEffect(*call, unit);
-      if (effect == CallRegisterEffect::Preserve) {
-        continue;
-      }
-      bool mixed = effect != CallRegisterEffect::ReturnValue &&
-                   effect != CallRegisterEffect::Clobber;
-      if (mixed && !countedUnknownCall) {
-        ++Summary.UnknownCallEffects;
-        countedUnknownCall = true;
-      }
-      auto ranges = plannedRangesCovering(global, 0, registerBitWidth(unit));
-      if (ranges.empty()) {
-        clearBlockRangeDefs(block, global);
-        continue;
-      }
-      // Mixed（出口既可能保留入口值、也可能是新值）。按"第一遍统一生成
-      // 调用后状态占位、是不是返回由签名决定"的原则，这不该直接判丢：只要签名
-      // 说这个寄存器在 callee 的返回槽里，就照 Clobber 一样生成可替换占位，
-      // 重写 / 清理遍再按签名解析成真实返回值（就是调用后寄存器真实持有的值，
-      // 包含"原样保留入口值"的路径）。注意这里只动分派、不动 callEffect 的
-      // 分类：活跃性里"入口值可能活过这次调用"那条仍然保留。
-      // 不在返回槽里才保持原来的"判丢 + 归因"路径，省掉一次无意义的占位。
-      bool carried = signatureReturnUsesUnit(*call, unit);
-      RangeLossCause cause =
-          mixed ? unknownCallEffectCause(*call) : RangeLossCause();
-      for (const RegisterRangeKey &range : ranges) {
-        // 按位细化：callee 从不写这些位，出口值就等于入口值，调用者自己的调用
-        // 前值就是答案（Arch2.md 第 13 节第二/三行）。整寄存器的 Mixed 布尔在
-        // 这里被拆到每一位，这是"返回槽只覆盖真写过的位"能成立的前提。
-        if (calleeNeverWritesRange(*call, range)) {
-          continue;
-        }
-        if (mixed && !carried) {
-          markBlockRangeUnknown(block, range, cause);
-          continue;
-        }
-        llvm::Value *value = callRangeValue(*call, range);
-        value = resolve(value);
-        if (value != nullptr && value->getType() == rangeType(range)) {
-          fb_detail::setBlockRange(CurrentDef, {&block, range},
-                                   RangedSSAValue{value, range});
-          fb_detail::eraseBlockRange(UnknownCurrentDef, {&block, range});
-          RangeLossCauses.erase({&block, range});
-        }
-      }
-    }
+    handleLocalCallBoundary(*call);
     return true;
   }
 
@@ -1516,16 +1351,9 @@ llvm::Value *FunctionBuilder::simplifyRangePhi(llvm::PHINode &phi,
 llvm::Value *FunctionBuilder::readValueBefore(llvm::BasicBlock &block,
                                const RegisterUnit &unit,
                                llvm::Instruction *before) {
-    llvm::Value *rangeValue = nullptr;
-    if (LocalBoundary) {
-      rangeValue = readFullRangeValueBefore(
-          block, unit, before, localBoundaryDomTree(),
-          /*allowUnknownSegments=*/true);
-    } else {
-      llvm::DominatorTree domTree(Function);
-      rangeValue = readFullRangeValueBefore(
-          block, unit, before, domTree, /*allowUnknownSegments=*/true);
-    }
+    llvm::Value *rangeValue = readFullRangeValueBefore(
+        block, unit, before, localBoundaryDomTree(),
+        /*allowUnknownSegments=*/true);
     rangeValue = resolve(rangeValue);
     if (rangeValue != nullptr &&
         rangeValue->getType() == unit.Global->getValueType()) {
@@ -1600,13 +1428,7 @@ void FunctionBuilder::finalizePendingPhis() {
         llvm::PHINode *phi =
             *fb_detail::lookupBlockRange(PendingRangePhi, key);
         unsigned before = phi->getNumIncomingValues();
-        if (LocalBoundary) {
-          (void)completeRangePhi(*key.first, key.second,
-                                 localBoundaryDomTree());
-        } else {
-          llvm::DominatorTree domTree(Function);
-          (void)completeRangePhi(*key.first, key.second, domTree);
-        }
+        (void)completeRangePhi(*key.first, key.second, localBoundaryDomTree());
         changed |= phi->getNumIncomingValues() != before;
       }
     }
@@ -1639,39 +1461,6 @@ llvm::Value *FunctionBuilder::resolve(llvm::Value *value) const {
     return nullptr;
   }
 
-llvm::GlobalVariable *FunctionBuilder::stackPointerGlobal() const {
-    if (Abi.StackPointer.empty()) {
-      return nullptr;
-    }
-    for (const auto &[global, unit] : Units) {
-      if (unit.Name == Abi.StackPointer) {
-        return global;
-      }
-    }
-    return nullptr;
-  }
-
-std::pair<llvm::Argument *, const NativeSignatureSlot *>
-  FunctionBuilder::entryArgumentSlot(const RegisterUnit &unit) const {
-    auto shapeIt = SignatureState.Shapes.find(&Function);
-    if (shapeIt == SignatureState.Shapes.end()) {
-      return {nullptr, nullptr};
-    }
-    llvm::Argument *arg = Function.arg_begin();
-    for (const NativeSignatureSlot &slot : shapeIt->second.Params) {
-      if (arg == Function.arg_end()) {
-        return {nullptr, nullptr};
-      }
-      if (slot.Unit != nullptr &&
-          (slot.Unit == &unit || slot.Unit->Global == unit.Global)) {
-        return {arg, &slot};
-      }
-      ++arg;
-    }
-    return {nullptr, nullptr};
-  }
-
-
 llvm::DominatorTree &FunctionBuilder::localBoundaryDomTree() {
     if (!LocalBoundaryDomTree) {
       LocalBoundaryDomTree = std::make_unique<llvm::DominatorTree>(Function);
@@ -1696,165 +1485,6 @@ llvm::Value *FunctionBuilder::localRangeValueAtCall(llvm::BasicBlock &block,
     }
     return value;
   }
-
-namespace {
-// 值是否"调用后状态派生"：同一个寄存器的 call_out（或包含它的 phi/select/
-// 位运算）。这类值在给定的调用点只是"上一次调用弄脏的"，按旧证据分类是
-// CallClobber/Mixed，不需要（也不该）为了证据把整条调用链物化出来。
-bool isCallClobberDerived(llvm::Value *value, llvm::GlobalVariable *global) {
-  llvm::SmallVector<llvm::Value *, 32> worklist{value};
-  llvm::SmallPtrSet<llvm::Value *, 32> seen;
-  unsigned budget = 512;
-  while (!worklist.empty() && budget-- != 0) {
-    llvm::Value *current = worklist.pop_back_val();
-    if (current == nullptr || !seen.insert(current).second) {
-      continue;
-    }
-    if (auto *call = llvm::dyn_cast<llvm::CallBase>(current)) {
-      std::optional<NativeRegisterBoundaryInfo> info =
-          parseNativeRegisterBoundary(*call);
-      if (info && info->Kind == NativeRegisterBoundaryKind::CallOut &&
-          info->Global == global) {
-        return true;
-      }
-      continue;
-    }
-    auto *inst = llvm::dyn_cast<llvm::Instruction>(current);
-    if (inst == nullptr) {
-      continue;
-    }
-    switch (inst->getOpcode()) {
-    case llvm::Instruction::Trunc:
-    case llvm::Instruction::ZExt:
-    case llvm::Instruction::SExt:
-    case llvm::Instruction::BitCast:
-    case llvm::Instruction::Freeze:
-      worklist.push_back(inst->getOperand(0));
-      break;
-    case llvm::Instruction::And:
-    case llvm::Instruction::Or:
-    case llvm::Instruction::Xor:
-    case llvm::Instruction::LShr:
-    case llvm::Instruction::Shl:
-    case llvm::Instruction::Select:
-    case llvm::Instruction::PHI:
-      for (llvm::Value *operand : inst->operand_values()) {
-        worklist.push_back(operand);
-      }
-      break;
-    default:
-      break;
-    }
-  }
-  return false;
-}
-
-// 值是否是"本函数内定义"的（旧 summary 的 LocalDefinition）。用于内部
-// vararg 调用点没有 preSummary 证据时的保守回退：未触碰的入口值/上一次调用
-// 残留不是实参，只有本地计算或本地显式写才发 call_in。
-bool isLocallyDefinedValue(llvm::Value *value, llvm::SmallPtrSetImpl<llvm::Value *> &seen) {
-  if (value == nullptr || !seen.insert(value).second) {
-    return true;
-  }
-  if (llvm::isa<llvm::Constant>(value) || llvm::isa<llvm::GlobalValue>(value)) {
-    return true;
-  }
-  if (llvm::isa<llvm::Argument>(value)) {
-    return false;
-  }
-  if (auto *call = llvm::dyn_cast<llvm::CallBase>(value)) {
-    return !parseNativeRegisterBoundary(*call).has_value();
-  }
-  if (auto *cast = llvm::dyn_cast<llvm::CastInst>(value)) {
-    return isLocallyDefinedValue(cast->getOperand(0), seen);
-  }
-  if (auto *freeze = llvm::dyn_cast<llvm::FreezeInst>(value)) {
-    return isLocallyDefinedValue(freeze->getOperand(0), seen);
-  }
-  if (auto *phi = llvm::dyn_cast<llvm::PHINode>(value)) {
-    for (llvm::Value *incoming : phi->incoming_values()) {
-      if (!isLocallyDefinedValue(incoming, seen)) {
-        return false;
-      }
-    }
-    return true;
-  }
-  if (auto *select = llvm::dyn_cast<llvm::SelectInst>(value)) {
-    return isLocallyDefinedValue(select->getTrueValue(), seen) &&
-           isLocallyDefinedValue(select->getFalseValue(), seen);
-  }
-  if (auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(value)) {
-    // 位型变换（常量掩码/移位/位或）保留"来自入口"这个事实；普通算术是本
-    // 函数新算出的值，算本地定义。
-    switch (binary->getOpcode()) {
-    case llvm::Instruction::And:
-    case llvm::Instruction::Or:
-    case llvm::Instruction::Xor:
-    case llvm::Instruction::Shl:
-    case llvm::Instruction::LShr:
-    case llvm::Instruction::AShr:
-      if (llvm::isa<llvm::Constant>(binary->getOperand(0)) ||
-          llvm::isa<llvm::Constant>(binary->getOperand(1))) {
-        llvm::Value *other = llvm::isa<llvm::Constant>(binary->getOperand(0))
-                                 ? binary->getOperand(1)
-                                 : binary->getOperand(0);
-        return isLocallyDefinedValue(other, seen);
-      }
-      return true;
-    default:
-      return true;
-    }
-  }
-  return true;
-}
-
-bool isLocallyDefinedValue(llvm::Value *value) {
-  llvm::SmallPtrSet<llvm::Value *, 32> seen;
-  return isLocallyDefinedValue(value, seen);
-}
-
-// 间接调用的输入通道：Phase 1 已把推断出的逐调用点输入槽写进
-// !notdec.indirect_inputs（格式见 RegisterExternalShapes.cpp 的
-// attachNativeIndirectInputMetadata：单个 MDString "inputs=R,RDX,,0,0,0,0,64,0;..."）。
-// 这些槽是调用点真实写过的实参，即使值来自上一次调用也必须保留。
-bool isIndirectArgumentChannel(
-    const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
-    llvm::CallBase *owner, llvm::GlobalVariable *global) {
-  if (owner == nullptr || global == nullptr ||
-      owner->getCalledFunction() != nullptr) {
-    return false;
-  }
-  llvm::MDNode *node = owner->getMetadata("notdec.indirect_inputs");
-  if (node == nullptr) {
-    return false;
-  }
-  auto unitIt = units.find(global);
-  if (unitIt == units.end() || unitIt->second.Name.empty()) {
-    return false;
-  }
-  llvm::StringRef wanted = unitIt->second.Name;
-  for (const llvm::MDOperand &operand : node->operands()) {
-    auto *text = llvm::dyn_cast_or_null<llvm::MDString>(operand.get());
-    if (text == nullptr) {
-      continue;
-    }
-    llvm::StringRef value = text->getString();
-    if (!value.consume_front("inputs=")) {
-      continue;
-    }
-    llvm::SmallVector<llvm::StringRef, 16> entries;
-    value.split(entries, ';');
-    for (llvm::StringRef entry : entries) {
-      llvm::SmallVector<llvm::StringRef, 10> fields;
-      entry.split(fields, ',');
-      if (fields.size() >= 2 && fields[0] == "R" && fields[1] == wanted) {
-        return true;
-      }
-    }
-  }
-  return false;
-}
-} // namespace
 
 void FunctionBuilder::assignLocalCallsiteIds() {
     LocalCallsiteIds.clear();
@@ -1915,12 +1545,6 @@ uint64_t FunctionBuilder::callsiteIdFor(llvm::CallBase &call) {
     return id;
   }
 
-llvm::CallBase *
-FunctionBuilder::callsiteOwner(uint64_t callsiteId) const {
-    auto it = LocalCallsitesById.find(callsiteId);
-    return it == LocalCallsitesById.end() ? nullptr : it->second;
-  }
-
 void FunctionBuilder::emitLocalCallEvidence(llvm::CallBase &call) {
     llvm::BasicBlock *block = call.getParent();
     if (block == nullptr) {
@@ -1931,7 +1555,7 @@ void FunctionBuilder::emitLocalCallEvidence(llvm::CallBase &call) {
     // transferRangeBlockUntil 重入当前块的 transfer 并可能物化调用链，
     // 当前正处在 transferRangeBlockUntil 的回调里；先试已覆盖的当前值，
     // 否则逐段取 localRangeValueAtCall 再拼装。
-    if (SignatureState.DynamicSpCallsites.count(&call) != 0 &&
+    if (BuilderState.DynamicSpCallsites.count(&call) != 0 &&
         EmittedCallsiteSp.insert(&call).second) {
       const RegisterUnit *spUnit = unitForName(Abi.StackPointer);
       if (spUnit != nullptr) {
@@ -2003,12 +1627,8 @@ void FunctionBuilder::emitLocalCallEvidence(llvm::CallBase &call) {
     // 2) 已知外部原型的输入槽；
     // 3) 未知外部 / 间接 / vararg 调用的 ABI 候选输入槽（证据采集）。
     std::set<RegisterRangeKey> wanted;
-    // Phase 1 推断出的 vararg 尾巴槽所覆盖的 range：其 call_in 会挂
-    // !notdec.vararg_forwarded_entry，供 Phase 2/3 与未触碰入口寄存器区分。
-    std::set<RegisterRangeKey> varargTailRanges;
     auto addUnitRanges = [&](const RegisterUnit &unit, uint64_t offset,
-                             uint32_t width, bool useMayUseEntry,
-                             std::set<RegisterRangeKey> *recorded = nullptr) {
+                             uint32_t width, bool useMayUseEntry) {
       if (width == 0) {
         return;
       }
@@ -2060,36 +1680,15 @@ void FunctionBuilder::emitLocalCallEvidence(llvm::CallBase &call) {
           }
         }
         wanted.insert(range);
-        if (recorded != nullptr) {
-          recorded->insert(range);
-        }
       }
     };
 
     const NativeExternalCallShape *shape = nullptr;
-    if (SignatureState.LocalExternalCallsiteShapes != nullptr) {
-      auto callsiteIt =
-          SignatureState.LocalExternalCallsiteShapes->find(&call);
-      if (callsiteIt != SignatureState.LocalExternalCallsiteShapes->end()) {
-        shape = &callsiteIt->second;
-      }
-    }
-    if (shape == nullptr && callee != nullptr &&
-        SignatureState.LocalExternalShapes != nullptr) {
+    if (callee != nullptr && BuilderState.LocalExternalShapes != nullptr) {
       auto shapeIt =
-          SignatureState.LocalExternalShapes->find(callee->getName().str());
-      if (shapeIt != SignatureState.LocalExternalShapes->end()) {
+          BuilderState.LocalExternalShapes->find(callee->getName().str());
+      if (shapeIt != BuilderState.LocalExternalShapes->end()) {
         shape = &shapeIt->second;
-      }
-    }
-
-    // 间接调用：只用逐调用点推断出的输入槽。空列表表示 0 参，必须吃掉这个
-    // 分支，不能落回 LocalEvidenceSlots（那会把 14 个 ABI 槽全部变成 call_in）。
-    const std::vector<NativeRegisterCallInputSlot> *indirectInputs = nullptr;
-    if (callee == nullptr) {
-      auto indirectIt = SignatureState.IndirectCallInputs.find(&call);
-      if (indirectIt != SignatureState.IndirectCallInputs.end()) {
-        indirectInputs = &indirectIt->second;
       }
     }
 
@@ -2097,17 +1696,11 @@ void FunctionBuilder::emitLocalCallEvidence(llvm::CallBase &call) {
         callee != nullptr && !callee->isDeclaration() &&
         isNativeVarArgFunction(*callee);
     if (internalVarArg) {
-      // 内部 vararg 调用点不能盲发全部 14 个 ABI 证据槽：固定形参按 callee
-      // 的 MayUseEntryMask 收集；`...` 尾巴按旧路径的逐调用点证据
-      // （InternalVarArgCallsites）收窄，浮点尾巴还受 AL（SseVarArgCount）
-      // 约束。两条通道分开，固定通道后续不受 clobber 过滤。
+      // 固定形参按 callee 的 MayUseEntryMask 连续前缀收集；其余 ABI 候选槽
+      // 先发出 call_in，随后由外层证据提取与精确裁剪收窄。
       std::set<llvm::GlobalVariable *> fixedUnits;
       auto fnIt = SummaryFacts.find(callee);
       if (fnIt != SummaryFacts.end()) {
-        // 固定形参必须是 ABI 输入序列的连续前缀：vararg 函数的固定参数仍
-        // 按 SysV 顺序占寄存器。只按 MayUseEntryMask 逐个收集会把 R9/RAX/DF
-        // 这类“零散被读位”也算成固定通道；接口重建的 shape 只收连续前缀，
-        // 这些孤立的 call_in 随后会被 appendVarArgTails 误当成 `...` 尾巴。
         auto addFixedPrefix = [&](const auto &abiSlots) {
           for (const AbiFacts::RegisterSlot &regSlot : abiSlots) {
             const RegisterUnit *unit = unitForName(regSlot.UnitName);
@@ -2130,130 +1723,23 @@ void FunctionBuilder::emitLocalCallEvidence(llvm::CallBase &call) {
         addFixedPrefix(Abi.FloatInputsInOrder);
       }
 
-      auto infoIt = SignatureState.InternalVarArgCallsites.find(&call);
-      if (infoIt != SignatureState.InternalVarArgCallsites.end()) {
-        const NativeRegisterExternalCallsite &evidence =
-            infoIt->second.Evidence;
-        std::vector<NativeRegisterCallsiteSlotEvidence> integerSlots;
-        std::vector<NativeRegisterCallsiteSlotEvidence> floatSlots;
-        for (NativeRegisterCallsiteSlotEvidence slot : evidence.Slots) {
-          if (slot.Kind != NativeRegisterCallInputSlotKind::Register) {
-            continue;
-          }
-          const RegisterUnit *unit = unitForName(slot.UnitName);
-          if (unit == nullptr || fixedUnits.count(unit->Global) != 0) {
-            continue;
-          }
-          if (slot.Float) {
-            slot.Index = floatSlots.size();
-            floatSlots.push_back(std::move(slot));
-          } else {
-            slot.Index = integerSlots.size();
-            integerSlots.push_back(std::move(slot));
-          }
+      for (const NativeRegisterCallInputSlot &slot :
+           BuilderState.LocalEvidenceSlots) {
+        if (slot.Kind != NativeRegisterCallInputSlotKind::Register) {
+          continue;
         }
-
-        const unsigned integerCount = localDefinitionPrefix(integerSlots);
-        for (unsigned index = 0; index < integerCount; ++index) {
-          const RegisterUnit *unit =
-              unitForName(integerSlots[index].UnitName);
-          if (unit != nullptr && fixedUnits.count(unit->Global) == 0) {
-            addUnitRanges(*unit, 0, registerBitWidth(*unit), false);
-          }
+        const RegisterUnit *unit = unitForName(slot.UnitName);
+        if (unit == nullptr ||
+            Options.IgnoredRegisters.count(unit->Name) != 0 ||
+            isSegmentBaseUnit(unit->Name) ||
+            isX87StackRegisterName(unit->Name) ||
+            fixedUnits.count(unit->Global) != 0) {
+          continue;
         }
-
-        auto addFloatTail =
-            [&](const NativeRegisterCallsiteSlotEvidence &slot) {
-              const RegisterUnit *unit = unitForName(slot.UnitName);
-              if (unit == nullptr || fixedUnits.count(unit->Global) != 0) {
-                return;
-              }
-              // 按真实 ABI 位宽收窄（AL=1 的 ZMM0 只读 [0:64)，不能发整宽
-              // i512 call_in 把 ZMM 低位的 512 位读膨胀拉回来）。
-              NativeRegisterCallInputSlot input = callInputSlot(slot);
-              addUnitRanges(*unit, input.OffsetBits, input.SizeBits, false);
-            };
-
-        const std::optional<unsigned> &sseVarArgs =
-            infoIt->second.SseVarArgCount;
-        if (sseVarArgs.has_value()) {
-          // 与 appendNarrowedInternalVarArgSlots 完全一致：AL 给出浮点尾巴
-          // 个数，只取连续的 LocalDefinition 浮点槽；AL=0 时一个都不取。
-          const unsigned wanted =
-              std::min<unsigned>(*sseVarArgs, floatSlots.size());
-          unsigned added = 0;
-          for (const NativeRegisterCallsiteSlotEvidence &slot : floatSlots) {
-            if (added >= wanted ||
-                slot.Origin !=
-                    NativeRegisterCallsiteValueOrigin::LocalDefinition) {
-              break;
-            }
-            addFloatTail(slot);
-            ++added;
-          }
-        } else {
-          const unsigned floatCount = localDefinitionPrefix(floatSlots);
-          for (unsigned index = 0; index < floatCount; ++index) {
-            addFloatTail(floatSlots[index]);
-          }
-        }
-      } else {
-        if (SignatureState.DeferCallsiteEvidenceInference) {
-          // V7 单引擎：builder 在调用点证据推断之前运行。除固定前缀外，
-          // 对所有 ABI 证据寄存器槽发候选 call_in，稍后由证据提取器精确
-          // 分类并由 pruneUnselectedLocalCallIns 裁剪。
-          for (const NativeRegisterCallInputSlot &slot :
-               SignatureState.LocalEvidenceSlots) {
-            if (slot.Kind != NativeRegisterCallInputSlotKind::Register) {
-              continue;
-            }
-            const RegisterUnit *unit = unitForName(slot.UnitName);
-            if (unit == nullptr ||
-                Options.IgnoredRegisters.count(unit->Name) != 0 ||
-                isSegmentBaseUnit(unit->Name) ||
-                isX87StackRegisterName(unit->Name) ||
-                fixedUnits.count(unit->Global) != 0) {
-              continue;
-            }
-            addUnitRanges(*unit, slot.OffsetBits, slot.SizeBits, false);
-          }
-        } else {
-          // 没有 preSummary 证据（例如直接跑在手写测试 IR 上）：只对调用点
-          // 已经是本地定义值的 ABI 输入槽发 call_in。未触碰的入口值不是实参，
-          // 绝不能把 ZMM0..7 全变成 call_in。
-          for (const NativeRegisterCallInputSlot &slot :
-               SignatureState.LocalEvidenceSlots) {
-            if (slot.Kind != NativeRegisterCallInputSlotKind::Register) {
-              continue;
-            }
-            const RegisterUnit *unit = unitForName(slot.UnitName);
-            if (unit == nullptr ||
-                Options.IgnoredRegisters.count(unit->Name) != 0 ||
-                isSegmentBaseUnit(unit->Name) ||
-                isX87StackRegisterName(unit->Name)) {
-              continue;
-            }
-            auto coverage = plannedRangesCovering(
-                unit->Global, slot.OffsetBits, slot.SizeBits);
-            llvm::SmallVector<RegisterRangeKey, 4> ranges(coverage.begin(),
-                                                          coverage.end());
-            if (ranges.empty()) {
-              auto fullWidthRanges = plannedRangesCovering(
-                  unit->Global, 0, registerBitWidth(*unit));
-              ranges.assign(fullWidthRanges.begin(), fullWidthRanges.end());
-            }
-            for (const RegisterRangeKey &range : ranges) {
-              llvm::Value *value =
-                  localRangeValueAtCall(*block, range, call);
-              if (value != nullptr && isLocallyDefinedValue(value)) {
-                wanted.insert(range);
-              }
-            }
-          }
-        }
+        addUnitRanges(*unit, slot.OffsetBits, slot.SizeBits, false);
       }
-    } else if (indirectInputs != nullptr) {
-      for (const NativeRegisterCallInputSlot &slot : *indirectInputs) {
+    } else if (shape != nullptr) {
+      for (const NativeRegisterCallInputSlot &slot : shape->Inputs) {
         if (slot.Kind != NativeRegisterCallInputSlotKind::Register) {
           continue;
         }
@@ -2262,71 +1748,8 @@ void FunctionBuilder::emitLocalCallEvidence(llvm::CallBase &call) {
           addUnitRanges(*unit, slot.OffsetBits, slot.SizeBits, false);
         }
       }
-    } else if (shape != nullptr) {
-      // 只物化推断出的实参槽。VarArgInputs 是“候选尾巴”，其中大量槽是
-      // 根本没被触碰的入口寄存器（FUN_4750: open(path, 0) 的 RDX）；把它们
-      // 全变成 call_in 会被下游误当成第 3 个变参。
-      // inferExternalCallShapes 把逐调用点已接受为 vararg 尾巴的槽记在
-      // !notdec.vararg_tail_inputs 上（Phase 1 内部交接 metadata）：
-      // 只有这些槽的 call_in 需要携带 !notdec.vararg_forwarded_entry，
-      // 让 Phase 2/3 不再用查不到来源证据的 isNativeLocalDefinitionValue
-      // 二次误删（入口值经 callee-saved 转发后就是同寄存器 entry）。
-      struct VarArgTailSlotKey {
-        std::string UnitName;
-        uint64_t OffsetBits = 0;
-        uint32_t SizeBits = 0;
-        bool Float = false;
-      };
-      std::vector<VarArgTailSlotKey> acceptedTailSlots;
       if (shape->VarArg) {
-        if (llvm::MDNode *node =
-                call.getMetadata("notdec.vararg_tail_inputs")) {
-          for (const llvm::MDOperand &operand : node->operands()) {
-            auto *text = llvm::dyn_cast_or_null<llvm::MDString>(operand.get());
-            if (text == nullptr) {
-              continue;
-            }
-            llvm::SmallVector<llvm::StringRef, 4> fields;
-            text->getString().split(fields, ',');
-            if (fields.size() != 4) {
-              continue;
-            }
-            VarArgTailSlotKey key;
-            key.UnitName = fields[0].str();
-            if (fields[1].getAsInteger(10, key.OffsetBits) ||
-                fields[2].getAsInteger(10, key.SizeBits)) {
-              continue;
-            }
-            key.Float = fields[3] == "1";
-            acceptedTailSlots.push_back(std::move(key));
-          }
-        }
-      }
-      auto isAcceptedTailSlot =
-          [&](const NativeRegisterCallInputSlot &slot) {
-            for (const VarArgTailSlotKey &key : acceptedTailSlots) {
-              if (key.UnitName == slot.UnitName &&
-                  key.OffsetBits == slot.OffsetBits &&
-                  key.SizeBits == slot.SizeBits && key.Float == slot.Float) {
-                return true;
-              }
-            }
-            return false;
-          };
-      for (const NativeRegisterCallInputSlot &slot : shape->Inputs) {
-        if (slot.Kind != NativeRegisterCallInputSlotKind::Register) {
-          continue;
-        }
-        const RegisterUnit *unit = unitForName(slot.UnitName);
-        if (unit != nullptr) {
-          const bool acceptedTail =
-              shape->VarArg && isAcceptedTailSlot(slot);
-          addUnitRanges(*unit, slot.OffsetBits, slot.SizeBits, false,
-                        acceptedTail ? &varargTailRanges : nullptr);
-        }
-      }
-      if (SignatureState.DeferCallsiteEvidenceInference && shape->VarArg) {
-        // V7 单引擎：已知外部 vararg 的精确尾巴尚未推断，先发全部候选槽。
+        // 已知外部 vararg 的精确尾巴随后由证据提取器推断，先发全部候选槽。
         for (const NativeRegisterCallInputSlot &slot : shape->VarArgInputs) {
           if (slot.Kind != NativeRegisterCallInputSlotKind::Register) {
             continue;
@@ -2352,7 +1775,7 @@ void FunctionBuilder::emitLocalCallEvidence(llvm::CallBase &call) {
       }
     } else {
       for (const NativeRegisterCallInputSlot &slot :
-           SignatureState.LocalEvidenceSlots) {
+           BuilderState.LocalEvidenceSlots) {
         if (slot.Kind != NativeRegisterCallInputSlotKind::Register) {
           continue;
         }
@@ -2388,65 +1811,31 @@ void FunctionBuilder::emitLocalCallEvidence(llvm::CallBase &call) {
       if (unit == nullptr) {
         continue;
       }
-      // 调用前值本身就是"上一次调用弄脏的"：旧证据分类是 CallClobber/Mixed，
-      // 不是实参候选。不为它物化整条 call_out 链（否则 loop 里的外部调用会
-      // 把每个 ABI 输入槽的链都拉出来）。
-      // 例外：内部 callee 的入口读位和外部声明的固定输入槽都是**真实实参**，
-      // 值即使来自上一次调用也必须传下去，否则调用点的参数通道丢失（Phase 3
-      // 只能落寄存器读）。
-      bool internalArgumentChannel =
-          callee != nullptr && !callee->isDeclaration() &&
-          SummaryFacts.count(callee) != 0 &&
-          (!isNativeVarArgFunction(*callee) ||
-           isInternalFixedArgumentRange(callee, range.Global,
-                                        range.BitOffset, range.BitWidth));
-      bool externalFixedArgumentChannel = isExternalFixedArgumentChannel(
-          &call, range.Global, range.BitOffset, range.BitWidth);
-      // 间接调用的输入槽已是逐调用点确认要物化的实参，和
-      // pruneClobberDerivedCallEvidence 的 isIndirectArgumentChannel 保持一致：
-      // 即使值混有上一次调用的高位，也不能在这里丢掉整个实参通道。
-      bool indirectArgumentChannel = indirectInputs != nullptr;
-      if (!internalArgumentChannel && !externalFixedArgumentChannel &&
-          !indirectArgumentChannel &&
-          !SignatureState.DeferCallsiteEvidenceInference &&
-          isCallClobberDerived(value, unit->Global)) {
-        continue;
-      }
       llvm::IRBuilder<> builder(&call);
       llvm::CallInst *node = createNativeRegisterBoundary(
           builder, NativeRegisterBoundaryKind::CallIn, range.Global,
           rangeType(range), range.BitWidth, range.BitOffset, value,
           unit->Name + ".call_in", callsiteIdFor(call));
       if (node != nullptr) {
-        if (varargTailRanges.count(range) != 0) {
-          node->setMetadata("notdec.vararg_forwarded_entry",
-                            llvm::MDNode::get(call.getContext(), {}));
-        }
-        if (LocalBoundary && isFloatWrittenRange(*block, range)) {
+        if (isFloatWrittenRange(*block, range)) {
           node->setMetadata("notdec.register.float_write",
                             llvm::MDNode::get(call.getContext(), {}));
         }
-        if (LocalBoundary &&
-            SignatureState.DeferCallsiteEvidenceInference) {
-          if (isExplicitWrittenRange(*block, range)) {
-            node->setMetadata("notdec.register.explicit_copy",
-                              llvm::MDNode::get(call.getContext(), {}));
-          }
-          auto consumedIt = ConsumedBeforeCall.find(&call);
-          if (consumedIt != ConsumedBeforeCall.end() &&
-              consumedIt->second.count(range.Global) != 0) {
-            node->setMetadata("notdec.register.consumed_local",
-                              llvm::MDNode::get(call.getContext(), {}));
-          }
+        if (isExplicitWrittenRange(*block, range)) {
+          node->setMetadata("notdec.register.explicit_copy",
+                            llvm::MDNode::get(call.getContext(), {}));
+        }
+        auto consumedIt = ConsumedBeforeCall.find(&call);
+        if (consumedIt != ConsumedBeforeCall.end() &&
+            consumedIt->second.count(range.Global) != 0) {
+          node->setMetadata("notdec.register.consumed_local",
+                            llvm::MDNode::get(call.getContext(), {}));
         }
       }
     }
   }
 
 void FunctionBuilder::sweepLocalCallBoundaries() {
-    if (!LocalBoundary) {
-      return;
-    }
     llvm::DominatorTree domTree(Function);
     for (llvm::BasicBlock &block : Function) {
       llvm::Instruction *terminator = block.getTerminator();
@@ -2454,172 +1843,6 @@ void FunctionBuilder::sweepLocalCallBoundaries() {
         continue;
       }
       (void)transferRangeBlockUntil(block, terminator, &domTree);
-    }
-  }
-
-bool FunctionBuilder::isInternalFixedArgumentRange(
-    llvm::Function *callee, llvm::GlobalVariable *global, uint64_t bitOffset,
-    uint32_t bitWidth) const {
-    if (callee == nullptr || callee->isDeclaration() || global == nullptr ||
-        bitWidth == 0) {
-      return false;
-    }
-    auto fnIt = SummaryFacts.find(callee);
-    if (fnIt == SummaryFacts.end()) {
-      return false;
-    }
-    auto unitIt = Units.find(global);
-    if (unitIt == Units.end()) {
-      return false;
-    }
-    unsigned fullWidth = registerBitWidth(unitIt->second);
-    if (fullWidth == 0 || bitOffset + bitWidth > fullWidth) {
-      return false;
-    }
-    auto regIt = fnIt->second.Registers.find(unitIt->second.Name);
-    if (regIt == fnIt->second.Registers.end()) {
-      return false;
-    }
-    llvm::APInt mask =
-        regIt->second.MayUseEntryMask.zextOrTrunc(fullWidth);
-    llvm::APInt rangeMask = llvm::APInt::getLowBitsSet(fullWidth, bitWidth)
-                                .shl(bitOffset)
-                                .zextOrTrunc(fullWidth);
-    // 固定形参通道只要求 range 与入口读集合有交集：emitLocalCallEvidence
-    // 生成固定通道时就是按这个 mask 过滤的，变参尾槽则来自未被固定单元覆盖的
-    // 候选槽，不会落进这里。尾巴的 clobber 过滤仍由调用点单独处理。
-    return !(mask & rangeMask).isZero();
-  }
-
-bool FunctionBuilder::isExternalFixedArgumentChannel(
-    llvm::CallBase *owner, llvm::GlobalVariable *global, uint64_t bitOffset,
-    uint32_t bitWidth) const {
-    if (owner == nullptr || global == nullptr || bitWidth == 0) {
-      return false;
-    }
-    const NativeExternalCallShape *shape = nullptr;
-    if (SignatureState.LocalExternalCallsiteShapes != nullptr) {
-      auto callsiteIt =
-          SignatureState.LocalExternalCallsiteShapes->find(owner);
-      if (callsiteIt != SignatureState.LocalExternalCallsiteShapes->end()) {
-        shape = &callsiteIt->second;
-      }
-    }
-    if (shape == nullptr) {
-      llvm::Function *callee = owner->getCalledFunction();
-      if (callee != nullptr && SignatureState.LocalExternalShapes != nullptr) {
-        auto shapeIt =
-            SignatureState.LocalExternalShapes->find(callee->getName().str());
-        if (shapeIt != SignatureState.LocalExternalShapes->end()) {
-          shape = &shapeIt->second;
-        }
-      }
-    }
-    if (shape == nullptr) {
-      return false;
-    }
-    for (const NativeRegisterCallInputSlot &slot : shape->Inputs) {
-      if (slot.Kind != NativeRegisterCallInputSlotKind::Register ||
-          slot.SizeBits == 0) {
-        continue;
-      }
-      const RegisterUnit *unit = unitForName(slot.UnitName);
-      if (unit == nullptr || unit->Global != global) {
-        continue;
-      }
-      uint64_t slotBegin = slot.OffsetBits;
-      uint64_t slotEnd = slotBegin + slot.SizeBits;
-      if (slotBegin <= bitOffset && bitOffset + bitWidth <= slotEnd) {
-        return true;
-      }
-    }
-    return false;
-  }
-
-llvm::CallBase *FunctionBuilder::evidenceCallsiteOwner(
-    llvm::CallInst &node) const {
-    std::optional<NativeRegisterBoundaryInfo> nodeInfo =
-        parseNativeRegisterBoundary(node);
-    // 显式调用点绑定优先：call_in 即使被优化搬到别处，也能直接找到真实 call。
-    if (nodeInfo && nodeInfo->CallsiteId != 0) {
-      if (llvm::CallBase *owner = callsiteOwner(nodeInfo->CallsiteId)) {
-        return owner;
-      }
-    }
-    llvm::Instruction *cursor = node.getNextNode();
-    unsigned budget = 4096;
-    while (cursor != nullptr && budget-- != 0) {
-      auto *call = llvm::dyn_cast<llvm::CallBase>(cursor);
-      if (call == nullptr) {
-        // 证据节点和调用之间可能被实参计算指令（trunc/lshr/…）隔开。
-        if (cursor->isTerminator()) {
-          return nullptr;
-        }
-        cursor = cursor->getNextNode();
-        continue;
-      }
-      if (parseNativeRegisterBoundary(*call).has_value()) {
-        cursor = call->getNextNode();
-        continue;
-      }
-      return call;
-    }
-    return nullptr;
-  }
-
-bool FunctionBuilder::isInternalArgumentChannel(llvm::CallInst &node) const {
-    std::optional<NativeRegisterBoundaryInfo> nodeInfo =
-        parseNativeRegisterBoundary(node);
-    auto isChannelFor = [&](llvm::Function *callee) {
-      if (callee == nullptr || callee->isDeclaration() ||
-          SummaryFacts.count(callee) == 0) {
-        return false;
-      }
-      if (!isNativeVarArgFunction(*callee)) {
-        return true;
-      }
-      // 内部 vararg 调用点里只有固定形参通道免受 clobber 过滤；`...` 尾巴
-      // 仍按旧证据分类处理（来自上一次调用返回值就删掉）。
-      return nodeInfo.has_value() &&
-             isInternalFixedArgumentRange(callee, nodeInfo->Global,
-                                          nodeInfo->BitOffset,
-                                          nodeInfo->BitWidth);
-    };
-    llvm::CallBase *owner = evidenceCallsiteOwner(node);
-    return owner != nullptr && isChannelFor(owner->getCalledFunction());
-  }
-
-void FunctionBuilder::pruneClobberDerivedCallEvidence() {
-    if (SignatureState.DeferCallsiteEvidenceInference) {
-      // V7 单引擎：候选 call_in 留给外层证据提取器分类，统一裁剪。
-      return;
-    }
-    // 证据是在前向 transfer 过程中生成的，那时 loop header 的块入口 phi 还没
-    // 补全，看不到"这个值其实来自上一次调用"。等 finalizePendingPhis 把 phi
-    // 补全、simplify 之后再做一次判定：值确实是调用后状态派生的（CallClobber/
-    // Mixed），就删掉证据锚点；它引出的死 phi/链由后面的 InstCombine/DCE 收掉。
-    std::vector<llvm::CallInst *> toErase;
-    for (llvm::Instruction &inst : llvm::instructions(Function)) {
-      auto *call = llvm::dyn_cast<llvm::CallInst>(&inst);
-      if (call == nullptr) {
-        continue;
-      }
-      std::optional<NativeRegisterBoundaryInfo> info =
-          parseNativeRegisterBoundary(*call);
-      if (!info || info->Kind != NativeRegisterBoundaryKind::CallIn) {
-        continue;
-      }
-      llvm::CallBase *owner = evidenceCallsiteOwner(*call);
-      if (!isInternalArgumentChannel(*call) &&
-          !isExternalFixedArgumentChannel(owner, info->Global,
-                                          info->BitOffset, info->BitWidth) &&
-          !isIndirectArgumentChannel(Units, owner, info->Global) &&
-          isCallClobberDerived(info->Value, info->Global)) {
-        toErase.push_back(call);
-      }
-    }
-    for (llvm::CallInst *call : toErase) {
-      call->eraseFromParent();
     }
   }
 
@@ -2671,12 +1894,10 @@ void FunctionBuilder::handleLocalCallBoundary(llvm::CallBase &call) {
           writeSegment(call, range,
                        llvm::ConstantInt::get(rangeType(range), 0));
           fb_detail::eraseBlockRange(LocalCallChains, {block, range});
-          if (LocalBoundary && HasAnyFloatWrite) {
+          if (HasAnyFloatWrite) {
             fb_detail::eraseBlockRange(FloatWrittenRanges, {block, range});
           }
-          if (LocalBoundary &&
-              SignatureState.DeferCallsiteEvidenceInference &&
-              HasAnyExplicitWrite) {
+          if (HasAnyExplicitWrite) {
             fb_detail::eraseBlockRange(ExplicitWrittenRanges, {block, range});
           }
         }
@@ -2687,12 +1908,10 @@ void FunctionBuilder::handleLocalCallBoundary(llvm::CallBase &call) {
           // callee 从不写这些位：调用后值就是调用前的值，不生成节点。
           continue;
         }
-        if (LocalBoundary && HasAnyFloatWrite) {
+        if (HasAnyFloatWrite) {
           fb_detail::eraseBlockRange(FloatWrittenRanges, {block, range});
         }
-        if (LocalBoundary &&
-            SignatureState.DeferCallsiteEvidenceInference &&
-            HasAnyExplicitWrite) {
+        if (HasAnyExplicitWrite) {
           fb_detail::eraseBlockRange(ExplicitWrittenRanges, {block, range});
         }
         // 只记录边界链；真正的 call_out 在有人读这个 range（或出口锚点）时
@@ -2801,14 +2020,6 @@ void FunctionBuilder::emitLocalExitAnchors() {
           auto regIt = fnIt->second.Registers.find(unit.Name);
           if (regIt != fnIt->second.Registers.end()) {
             defined = regIt->second.MayBeDefinedMask.zextOrTrunc(width);
-          }
-        }
-        if (Options.ExitAnchorsUseLiveOut && fnIt != SummaryFacts.end()) {
-          auto regIt = fnIt->second.Registers.find(unit.Name);
-          if (regIt != fnIt->second.Registers.end()) {
-            defined &= regIt->second.LiveOutMask.zextOrTrunc(width);
-          } else {
-            defined = llvm::APInt(width, 0);
           }
         }
         if (defined.getBitWidth() == 0 || defined.isZero()) {

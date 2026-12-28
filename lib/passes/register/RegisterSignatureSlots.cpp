@@ -760,9 +760,8 @@ SignatureShape shapeForInternalFunction(
     }
     // 返回槽里"可能还是入口值"的位（ReturnEntryMask = LiveOut ∩ MayBeEntry ∩
     // MayBeDefined）也必须由形参承载：出口要交回它们，而"没写过的路径"上它们的值
-    // 只能从入口来（Arch2.md 第 13 节）。调用点侧靠 liveMask 把"callee 入口需要的
-    // 位"算成调用点的 live 活跃性，值才能从更早的返回槽接上（见
-    // NativeRegisterSummary.cpp 的 applyCallLiveness）。
+    // 只能从入口来。调用点侧在 Phase 2 活跃性传播中把 callee 入口需要的位拉成
+    // 调用点的观察位，值才能从更早的返回槽接上。
     // 两类先不做（沿用 1c 的实验取舍）：浮点返回寄存器、变参函数——调用点侧还答
     // 不出整条向量/被变参占用的槽。
     // 参数宽度以 MayUseEntryMask 为准："入口值在被覆盖前被读过"的位才是

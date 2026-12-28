@@ -15,6 +15,7 @@
 #include "llvm/IR/Module.h"
 
 #include <algorithm>
+#include <limits>
 #include <utility>
 
 namespace notdec::bin2llvm {
@@ -344,6 +345,191 @@ llvm::APInt intersectBitMasks(std::initializer_list<llvm::APInt> masks) {
     result &= mask.zextOrTrunc(width);
   }
   return result;
+}
+
+unsigned registerBitWidth(const RegisterUnit &unit) {
+  llvm::Type *type = unit.Global->getValueType();
+  if (auto *integer = llvm::dyn_cast<llvm::IntegerType>(type)) {
+    return integer->getBitWidth();
+  }
+  if (type != nullptr && type->isSized()) {
+    return type->getScalarSizeInBits();
+  }
+  return static_cast<unsigned>(unit.Size * 8);
+}
+
+unsigned registerBitWidth(llvm::GlobalVariable *global) {
+  if (global == nullptr) {
+    return 0;
+  }
+  llvm::Type *type = global->getValueType();
+  if (auto *integer = llvm::dyn_cast<llvm::IntegerType>(type)) {
+    return integer->getBitWidth();
+  }
+  return type->isSized() ? type->getScalarSizeInBits() : 0;
+}
+
+llvm::APInt registerRangeMask(llvm::GlobalVariable *global, unsigned offsetBits,
+                              unsigned sizeBits) {
+  unsigned width = registerBitWidth(global);
+  if (width == 0 || offsetBits >= width) {
+    return llvm::APInt();
+  }
+  unsigned boundedSize = sizeBits == 0 ? width - offsetBits
+                                       : std::min(sizeBits, width - offsetBits);
+  return llvm::APInt::getLowBitsSet(width, boundedSize).shl(offsetBits);
+}
+
+bool isX64GprName(llvm::StringRef name) {
+  if (name == "RAX" || name == "RBX" || name == "RCX" || name == "RDX" ||
+      name == "RSI" || name == "RDI" || name == "RBP" || name == "RSP" ||
+      name == "R8" || name == "R9" || name == "R10" || name == "R11" ||
+      name == "R12" || name == "R13" || name == "R14" || name == "R15") {
+    return true;
+  }
+  // AArch64 x0..x30: writing the 32-bit wN view zero-extends into xN.
+  if (name.size() >= 2 && name[0] == 'x') {
+    llvm::StringRef digits = name.drop_front(1);
+    if (digits.size() > 2 || (digits.size() > 1 && digits[0] == '0')) {
+      return false;
+    }
+    unsigned index = 0;
+    for (char ch : digits) {
+      if (ch < '0' || ch > '9') {
+        return false;
+      }
+      index = index * 10 + static_cast<unsigned>(ch - '0');
+    }
+    return index <= 30;
+  }
+  return false;
+}
+
+bool isX64Low32GprWrite(const NativeRegisterPartialWriteInfo &partial,
+                        const RegisterUnit &unit) {
+  // In x86-64 / AArch64, writing the low 32-bit view clears the high 32 bits
+  // of the 64-bit GPR.
+  return partial.FullWidth == 64 && partial.WriteWidth == 32 &&
+         partial.BitOffset == 0 && registerBitWidth(unit) == 64 &&
+         isX64GprName(unit.Name);
+}
+
+std::optional<std::pair<llvm::AllocaInst *, int64_t>>
+nativeFrameOrigin(llvm::Function &function) {
+  llvm::AllocaInst *native = nullptr;
+  std::vector<llvm::AllocaInst *> shadowAllocas;
+  for (llvm::BasicBlock &block : function) {
+    for (llvm::Instruction &inst : block) {
+      auto *candidate = llvm::dyn_cast<llvm::AllocaInst>(&inst);
+      if (candidate == nullptr || !candidate->hasName()) {
+        continue;
+      }
+      if (candidate->getName().starts_with("notdec_stack.native")) {
+        if (native != nullptr) {
+          return std::nullopt;
+        }
+        native = candidate;
+      } else if (candidate->getName().starts_with("notdec_stack.shadow")) {
+        shadowAllocas.push_back(candidate);
+      }
+    }
+  }
+  llvm::AllocaInst *alloca = native;
+  if (alloca == nullptr) {
+    if (shadowAllocas.size() != 1) {
+      return std::nullopt;
+    }
+    alloca = shadowAllocas.front();
+  }
+  if (alloca == nullptr) {
+    return std::nullopt;
+  }
+  auto *array = llvm::dyn_cast<llvm::ArrayType>(alloca->getAllocatedType());
+  if (array == nullptr || !array->getElementType()->isIntegerTy(8)) {
+    return std::nullopt;
+  }
+  uint64_t frameSize = array->getNumElements();
+  if (frameSize > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+    return std::nullopt;
+  }
+  if (native == nullptr) {
+    llvm::StringRef name = alloca->getName();
+    if (name == "notdec_stack.shadow") {
+      if (frameSize != 32) {
+        return std::nullopt;
+      }
+      return std::make_pair(alloca, static_cast<int64_t>(8));
+    }
+    if (!name.starts_with("notdec_stack.shadow.")) {
+      return std::nullopt;
+    }
+    llvm::StringRef suffix =
+        name.drop_front(llvm::StringRef("notdec_stack.shadow.").size());
+    int64_t base = 0;
+    if (frameSize != 8 || suffix.getAsInteger(10, base)) {
+      return std::nullopt;
+    }
+    if (base != 8 && base != 16 && base != 24 && base != 32) {
+      return std::nullopt;
+    }
+    return std::make_pair(alloca, base);
+  }
+  return std::make_pair(alloca, -static_cast<int64_t>(frameSize));
+}
+
+std::optional<StackSlotKey>
+entrySlotToNativeFrameKey(llvm::Function &function,
+                          const StackSlotKey &entryKey) {
+  std::optional<std::pair<llvm::AllocaInst *, int64_t>> frame =
+      nativeFrameOrigin(function);
+  if (frame && frame->second <= 0) {
+    if (entryKey.Offset >= frame->second && entryKey.Offset < 0) {
+      int64_t allocaOffset = entryKey.Offset - frame->second;
+      if (allocaOffset < 0) {
+        return std::nullopt;
+      }
+      return StackSlotKey{frame->first, allocaOffset};
+    }
+    if (entryKey.Offset < frame->second) {
+      return std::nullopt;
+    }
+  }
+  for (llvm::BasicBlock &block : function) {
+    for (llvm::Instruction &inst : block) {
+      auto *alloca = llvm::dyn_cast<llvm::AllocaInst>(&inst);
+      if (alloca == nullptr || !alloca->hasName() ||
+          !alloca->getName().starts_with("notdec_stack.shadow")) {
+        continue;
+      }
+      auto *array = llvm::dyn_cast<llvm::ArrayType>(alloca->getAllocatedType());
+      if (array == nullptr || !array->getElementType()->isIntegerTy(8)) {
+        continue;
+      }
+      uint64_t size = array->getNumElements();
+      int64_t base = 0;
+      if (alloca->getName() == "notdec_stack.shadow") {
+        if (size != 32) {
+          continue;
+        }
+        base = 8;
+      } else if (alloca->getName().starts_with("notdec_stack.shadow.")) {
+        llvm::StringRef suffix = alloca->getName().drop_front(
+            llvm::StringRef("notdec_stack.shadow.").size());
+        if (size != 8 || suffix.getAsInteger(10, base)) {
+          continue;
+        }
+        if (base != 8 && base != 16 && base != 24 && base != 32) {
+          continue;
+        }
+      }
+      if (entryKey.Offset < base ||
+          entryKey.Offset >= base + static_cast<int64_t>(size)) {
+        continue;
+      }
+      return StackSlotKey{alloca, entryKey.Offset - base};
+    }
+  }
+  return std::nullopt;
 }
 
 } // namespace notdec::bin2llvm

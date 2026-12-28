@@ -1,4 +1,5 @@
 #include "RegisterTestHarness.h"
+#include "../lib/passes/register/RegisterModel.h"
 
 #include "notdec-bin2llvm/intrinsics/NativeRegisterBoundary.h"
 
@@ -7259,38 +7260,15 @@ bool testWin64ShadowEntrySlotMapsToShadowAlloca() {
   call->setTailCallKind(llvm::CallInst::TCK_Tail);
   builder.CreateRetVoid();
 
-  notdec::bin2llvm::NativeRegisterSummaryOptions options;
-  options.AttachMetadata = false;
-  options.UnknownExternalInputPolicy =
-      notdec::bin2llvm::NativeRegisterUnknownExternalInputPolicy::NoInputs;
-  options.CollectExternalCallsiteEvidence = true;
-  notdec::bin2llvm::NativeRegisterCallInputSlot stackSlot;
-  stackSlot.Kind = notdec::bin2llvm::NativeRegisterCallInputSlotKind::Stack;
-  stackSlot.StackSpace = "stack";
-  stackSlot.StackOffset = 8;
-  stackSlot.StackSize = 8;
-  stackSlot.StackAlign = 8;
-  stackSlot.SizeBits = 64;
-  options.ExternalEvidenceSlots = {stackSlot};
-  notdec::bin2llvm::NativeRegisterSummary summary =
-      notdec::bin2llvm::runNativeRegisterSummary(module, options);
-  const notdec::bin2llvm::NativeRegisterExternalCallsite *callsite = nullptr;
-  for (const auto &candidate : summary.ExternalCallsites) {
-    if (candidate.CalleeName == "win64_shadow_unknown_target") {
-      callsite = &candidate;
-      break;
-    }
-  }
-  bool ok = expect(callsite != nullptr,
-                   "Win64 shadow callsite evidence missing");
-  ok &= expect(callsite != nullptr && callsite->Slots.size() == 1,
-               "Win64 shadow callsite slot evidence missing");
-  ok &= expect(
-      callsite != nullptr && callsite->Slots.size() == 1 &&
-          callsite->Slots[0].Origin ==
-              notdec::bin2llvm::NativeRegisterCallsiteValueOrigin::
-                  ForwardedEntry,
-      "Win64 entry_sp+8 slot did not map to notdec_stack.shadow.8");
+  std::optional<notdec::bin2llvm::StackSlotKey> mapped =
+      notdec::bin2llvm::entrySlotToNativeFrameKey(
+          *function, notdec::bin2llvm::StackSlotKey{nullptr, 8});
+  bool ok = expect(mapped.has_value(),
+                   "Win64 entry_sp+8 slot did not map to any frame key");
+  ok &= expect(mapped.has_value() && mapped->Base == shadow8 &&
+                   mapped->Offset == 0,
+               "Win64 entry_sp+8 slot did not map to notdec_stack.shadow.8");
+  (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module);
   return ok &&
          verifyOk(module, "module failed verifier after Win64 shadow test");
 }

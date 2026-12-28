@@ -42,7 +42,7 @@
 当前默认且唯一重点是**三阶段架构**（局部 range SSA → 纯只读跨函数分析 → 延后接口重建）：
 
 - 代码在 `include/notdec-bin2llvm/passes/register/`、`lib/passes/register/`
-- 默认三阶段链路为 `NativeLocalRegisterSSA`（`local-register-ssa`，内置单遍只读自底向上 `NativeRegisterSummary`）→ `NativeRegisterDemandAnalysis`（只读跨函数被观察位与双向活跃性）→ `NativeRegisterInterfaceRewrite`（`register-interface-rewrite`，延后接口重建）；旧单体 `register-elimination` 中的夹心窄化代码已物理删除。
+- 默认三阶段链路为 `NativeLocalRegisterSSA`（`local-register-ssa`，局部 range SSA + 稀疏 SCC 结构效应摘要）→ `NativeRegisterDemandAnalysis`（只读跨函数被观察位与双向活跃性）→ `NativeRegisterInterfaceRewrite`（`register-interface-rewrite`，延后接口重建与后置 sound 死接口裁剪）。
 - Pass 顺序与参数统一通过 `--config <pipeline.json>` 控制（`--print-config` 导出默认配置、`--list-stages` 查 stage/参数），不再提供逐 pass 的 CLI 开关。
 
 **寄存器值的表示准则（硬性，2026-09-28 定）**

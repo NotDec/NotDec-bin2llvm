@@ -1,4 +1,5 @@
 #include "RegisterTestHarness.h"
+#include "../lib/passes/register/RegisterCallsiteEvidence.h"
 #include "../lib/passes/register/RegisterModel.h"
 
 #include "notdec-bin2llvm/intrinsics/NativeRegisterBoundary.h"
@@ -132,13 +133,12 @@ uint64_t pruneUnselectedLocalCallIns(
 
 NativeExternalCallsiteShapeMap inferExternalCallShapes(
     NativeExternalPrototypeMap &prototypes,
-    const NativeRegisterSummary &baseSummary,
+    const std::vector<NativeRegisterExternalCallsite> &externalCallsites,
     const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
-    std::vector<NativeRegisterEliminationWarning> &warnings,
     bool annotateVarArgTailInputs = false);
 
 void inferIndirectCallInputs(
-    const NativeRegisterSummary &baseSummary,
+    const std::vector<NativeRegisterExternalCallsite> &externalCallsites,
     std::map<const llvm::CallBase *,
              std::vector<NativeRegisterCallInputSlot>> &out);
 
@@ -6822,12 +6822,9 @@ bool testLocalSsaExternalCallsiteEvidenceDrivesInferExternalAndIndirect() {
                    indirectEvidence->CalleeName == "<indirect>",
                "indirect evidence misclassified");
 
-  notdec::bin2llvm::NativeRegisterSummary baseSummary;
-  baseSummary.ExternalCallsites = callsites;
   notdec::bin2llvm::NativeExternalPrototypeMap prototypes;
-  std::vector<notdec::bin2llvm::NativeRegisterEliminationWarning> warnings;
-  (void)notdec::bin2llvm::inferExternalCallShapes(prototypes, baseSummary,
-                                                  units, warnings, false);
+  (void)notdec::bin2llvm::inferExternalCallShapes(prototypes, callsites, units,
+                                                  false);
   auto prototypeIt = prototypes.find("local_ssa_direct_ext");
   ok &= expect(prototypeIt != prototypes.end() &&
                    prototypeIt->second.FixedArgs == 2 &&
@@ -6836,7 +6833,7 @@ bool testLocalSsaExternalCallsiteEvidenceDrivesInferExternalAndIndirect() {
   std::map<const llvm::CallBase *,
            std::vector<notdec::bin2llvm::NativeRegisterCallInputSlot>>
       indirectInputs;
-  notdec::bin2llvm::inferIndirectCallInputs(baseSummary, indirectInputs);
+  notdec::bin2llvm::inferIndirectCallInputs(callsites, indirectInputs);
   auto indirectIt = indirectInputs.find(indirectCall);
   ok &= expect(indirectIt != indirectInputs.end() &&
                    indirectIt->second.size() == 2 &&
@@ -6941,12 +6938,9 @@ bool testLocalSsaEvidenceExplicitCopyZeroExtendExternalCall() {
                  "explicitly restored RSI slot was not promoted");
   }
 
-  notdec::bin2llvm::NativeRegisterSummary summary;
-  summary.ExternalCallsites = callsites;
   notdec::bin2llvm::NativeExternalPrototypeMap prototypes;
-  std::vector<notdec::bin2llvm::NativeRegisterEliminationWarning> warnings;
-  (void)notdec::bin2llvm::inferExternalCallShapes(prototypes, summary, units,
-                                                  warnings, false);
+  (void)notdec::bin2llvm::inferExternalCallShapes(prototypes, callsites, units,
+                                                  false);
   auto prototypeIt = prototypes.find("zeroext_external_faccessat_like");
   ok &= expect(prototypeIt != prototypes.end() &&
                    prototypeIt->second.FixedArgs == 4 &&
@@ -7044,12 +7038,10 @@ bool testLocalSsaEvidenceExplicitCopyZeroExtendIndirectCall() {
                  "zero-extended indirect RDI slot was not promoted");
   }
 
-  notdec::bin2llvm::NativeRegisterSummary summary;
-  summary.ExternalCallsites = callsites;
   std::map<const llvm::CallBase *,
            std::vector<notdec::bin2llvm::NativeRegisterCallInputSlot>>
       indirectInputs;
-  notdec::bin2llvm::inferIndirectCallInputs(summary, indirectInputs);
+  notdec::bin2llvm::inferIndirectCallInputs(callsites, indirectInputs);
   auto indirectIt = indirectInputs.find(call);
   ok &= expect(indirectIt != indirectInputs.end() &&
                    indirectIt->second.size() == 4 &&
@@ -7260,12 +7252,10 @@ bool testIndirectCallTargetRegisterMarkedConsumedLocal() {
                  "indirect call target RDX slot was not marked ConsumedLocal");
   }
 
-  notdec::bin2llvm::NativeRegisterSummary baseSummary;
-  baseSummary.ExternalCallsites = callsites;
   std::map<const llvm::CallBase *,
            std::vector<notdec::bin2llvm::NativeRegisterCallInputSlot>>
       indirectInputs;
-  notdec::bin2llvm::inferIndirectCallInputs(baseSummary, indirectInputs);
+  notdec::bin2llvm::inferIndirectCallInputs(callsites, indirectInputs);
   auto indirectIt = indirectInputs.find(indirectCall);
   ok &= expect(indirectIt != indirectInputs.end() &&
                    indirectIt->second.size() == 1 &&
@@ -10099,6 +10089,174 @@ bool testLocalSsaEffectSummaryExitOriginNonFloatClobber() {
                    "module failed verifier after non-float exit origin test");
 }
 
+bool testKnownVarArgTailDropsTrailingConsumedLocal() {
+  llvm::LLVMContext context;
+  llvm::Module module("localssa-vararg-consumed-tail", context);
+  attachTestAbiWithInputs(module, {"RDI", "RSI", "RDX", "RCX"});
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rsi = createRegisterGlobal(module, "RSI");
+  llvm::GlobalVariable *rdx = createRegisterGlobal(module, "RDX");
+  (void)createRegisterGlobal(module, "RCX");
+  auto *i64 = llvm::Type::getInt64Ty(context);
+
+  auto *callType = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+  llvm::Function *external = llvm::Function::Create(
+      callType, llvm::GlobalValue::ExternalLinkage, "__isoc99_sscanf", module);
+  llvm::Function *function = llvm::Function::Create(
+      callType, llvm::GlobalValue::ExternalLinkage, "diropen_like", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  storeRegister(builder, rdi, llvm::ConstantInt::get(i64, 0x1000), "RDI");
+  llvm::Value *rdxEntry = loadRegister(builder, rdx, "RDX", "rdx.entry");
+  llvm::Value *flags = builder.CreateOr(
+      rdxEntry, llvm::ConstantInt::get(i64, 0x90900), "flags");
+  storeRegister(builder, rdx, flags, "RDX");
+  llvm::Value *copied = loadRegister(builder, rdx, "RDX", "flags.copy");
+  storeRegister(builder, rsi, copied, "RSI");
+  builder.CreateCall(callType, external);
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  function = module.getFunction("diropen_like");
+  bool ok = expect(function != nullptr, "consumed-tail caller disappeared");
+  if (function == nullptr) {
+    return false;
+  }
+  auto countCallInsFor = [&](llvm::GlobalVariable *global) {
+    unsigned count = 0;
+    for (llvm::Instruction &inst : llvm::instructions(*function)) {
+      auto *call = llvm::dyn_cast<llvm::CallInst>(&inst);
+      if (call == nullptr) {
+        continue;
+      }
+      auto info = notdec::bin2llvm::parseNativeRegisterBoundary(*call);
+      if (info &&
+          info->Kind == notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn &&
+          info->Global == global) {
+        ++count;
+      }
+    }
+    return count;
+  };
+  ok &= expect(countCallInsFor(rdx) == 0,
+               "known vararg kept the trailing consumed RDX tail");
+  ok &= expect(countCallInsFor(rsi) == 1,
+               "known vararg dropped the fixed RSI argument");
+  return ok && verifyOk(module, "consumed-tail local SSA failed verifier");
+}
+
+bool testKnownVarArgTailKeepsConsumedLocalBeforeNewTail() {
+  llvm::LLVMContext context;
+  llvm::Module module("localssa-vararg-consumed-before-new", context);
+  attachTestAbiWithInputs(module, {"RDI", "RSI", "RDX", "RCX"});
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rsi = createRegisterGlobal(module, "RSI");
+  llvm::GlobalVariable *rdx = createRegisterGlobal(module, "RDX");
+  llvm::GlobalVariable *rcx = createRegisterGlobal(module, "RCX");
+  auto *i64 = llvm::Type::getInt64Ty(context);
+
+  auto *callType = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+  llvm::Function *external = llvm::Function::Create(
+      callType, llvm::GlobalValue::ExternalLinkage, "__isoc99_sscanf", module);
+  llvm::Function *function = llvm::Function::Create(
+      callType, llvm::GlobalValue::ExternalLinkage, "diropen_like", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  storeRegister(builder, rdi, llvm::ConstantInt::get(i64, 0x1000), "RDI");
+  llvm::Value *rdxEntry = loadRegister(builder, rdx, "RDX", "rdx.entry");
+  llvm::Value *flags = builder.CreateOr(
+      rdxEntry, llvm::ConstantInt::get(i64, 0x90900), "flags");
+  storeRegister(builder, rdx, flags, "RDX");
+  llvm::Value *copied = loadRegister(builder, rdx, "RDX", "flags.copy");
+  storeRegister(builder, rsi, copied, "RSI");
+  storeRegister(builder, rcx, llvm::ConstantInt::get(i64, 7), "RCX");
+  builder.CreateCall(callType, external);
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  function = module.getFunction("diropen_like");
+  bool ok = expect(function != nullptr, "consumed-before-new caller disappeared");
+  if (function == nullptr) {
+    return false;
+  }
+  auto countCallInsFor = [&](llvm::GlobalVariable *global) {
+    unsigned count = 0;
+    for (llvm::Instruction &inst : llvm::instructions(*function)) {
+      auto *call = llvm::dyn_cast<llvm::CallInst>(&inst);
+      if (call == nullptr) {
+        continue;
+      }
+      auto info = notdec::bin2llvm::parseNativeRegisterBoundary(*call);
+      if (info &&
+          info->Kind == notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn &&
+          info->Global == global) {
+        ++count;
+      }
+    }
+    return count;
+  };
+  ok &= expect(countCallInsFor(rdx) == 1,
+               "trailing-trim rule dropped the consumed RDX slot early");
+  ok &= expect(countCallInsFor(rcx) == 1,
+               "trailing-trim rule dropped a real RCX vararg");
+  return ok && verifyOk(module, "consumed-before-new local SSA failed verifier");
+}
+
+bool testKnownVarArgTailKeepsIndependentComputedValue() {
+  llvm::LLVMContext context;
+  llvm::Module module("localssa-vararg-independent-tail", context);
+  attachTestAbiWithInputs(module, {"RDI", "RSI", "RDX", "RCX"});
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  (void)createRegisterGlobal(module, "RSI");
+  llvm::GlobalVariable *rdx = createRegisterGlobal(module, "RDX");
+  (void)createRegisterGlobal(module, "RCX");
+  auto *i64 = llvm::Type::getInt64Ty(context);
+
+  auto *callType = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+  llvm::Function *external = llvm::Function::Create(
+      callType, llvm::GlobalValue::ExternalLinkage, "__isoc99_sscanf", module);
+  llvm::Function *function = llvm::Function::Create(
+      callType, llvm::GlobalValue::ExternalLinkage, "diropen_like", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  storeRegister(builder, rdi, llvm::ConstantInt::get(i64, 0x1000), "RDI");
+  llvm::Value *rdxEntry = loadRegister(builder, rdx, "RDX", "rdx.entry");
+  llvm::Value *flags = builder.CreateOr(
+      rdxEntry, llvm::ConstantInt::get(i64, 0x90900), "flags");
+  storeRegister(builder, rdx, flags, "RDX");
+  builder.CreateCall(callType, external);
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  function = module.getFunction("diropen_like");
+  bool ok = expect(function != nullptr, "independent-tail caller disappeared");
+  if (function == nullptr) {
+    return false;
+  }
+  auto countCallInsFor = [&](llvm::GlobalVariable *global) {
+    unsigned count = 0;
+    for (llvm::Instruction &inst : llvm::instructions(*function)) {
+      auto *call = llvm::dyn_cast<llvm::CallInst>(&inst);
+      if (call == nullptr) {
+        continue;
+      }
+      auto info = notdec::bin2llvm::parseNativeRegisterBoundary(*call);
+      if (info &&
+          info->Kind == notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn &&
+          info->Global == global) {
+        ++count;
+      }
+    }
+    return count;
+  };
+  ok &= expect(countCallInsFor(rdx) == 1,
+               "independent RDX vararg was dropped");
+  return ok && verifyOk(module, "independent-tail local SSA failed verifier");
+}
+
 } // namespace
 
 int main() {
@@ -10201,5 +10359,8 @@ int main() {
   ok &= testLocalSsaEffectSummaryDeepMutuallyRecursiveSccConverges();
   ok &= testLocalSsaEffectSummaryExitOriginNonAbiClobber();
   ok &= testLocalSsaEffectSummaryExitOriginNonFloatClobber();
+  ok &= testKnownVarArgTailDropsTrailingConsumedLocal();
+  ok &= testKnownVarArgTailKeepsConsumedLocalBeforeNewTail();
+  ok &= testKnownVarArgTailKeepsIndependentComputedValue();
   return ok ? 0 : 1;
 }

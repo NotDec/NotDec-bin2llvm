@@ -47,12 +47,10 @@ bool testDeadFlagStoreBeforeCallIsRemoved() {
   builder.CreateCall(calleeType, callee);
   builder.CreateRetVoid();
 
-  auto summary = notdec::bin2llvm::runNativeRegisterElimination(module);
-  (void)summary;
-  // 现在这条 store 在 summary 之前的 peephole 就判死删掉了（见
-  // NativeRegisterPreSummaryPeephole.cpp 的 dead flag value 一段）；这里只断言最终没有留下
-  // 这条死 store。
-  return expect(countStoresTo(*function, of) == 0,
+  runThreePhaseRegisterElimination(module);
+  function = module.getFunction("dead_flag_store_before_call");
+  return expect(function != nullptr, "dead flag store function missing") &&
+         expect(countStoresTo(*function, of) == 0,
                 "dead flag store before call was not removed") &&
          verifyOk(module, "module failed verifier after dead flag store test");
 }
@@ -86,21 +84,20 @@ bool testPostRewriteInstCombineExposesDeadFlagStore() {
                            llvm::ConstantInt::get(of->getValueType(), 0));
   builder.CreateRet(deadUse);
 
-  notdec::bin2llvm::NativeRegisterEliminationOptions options;
-  options.EnablePostRewriteInstCombine = true;
-  auto summary = notdec::bin2llvm::runNativeRegisterElimination(module, options);
+  runThreePhaseRegisterElimination(module);
+  function = module.getFunction("post_instcombine_flag_store");
   unsigned ofStores = 0;
-  for (llvm::Instruction &inst : llvm::instructions(function)) {
-    auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst);
-    if (store != nullptr &&
-        store->getPointerOperand()->stripPointerCasts() == of) {
-      ++ofStores;
+  if (function != nullptr) {
+    for (llvm::Instruction &inst : llvm::instructions(function)) {
+      auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst);
+      if (store != nullptr &&
+          store->getPointerOperand()->stripPointerCasts() == of) {
+        ++ofStores;
+      }
     }
   }
-
-  (void)summary;
-  // 这条 store 现在在 summary 之前的 peephole 就被判死删掉了；只断言最终没留下。
-  return expect(ofStores == 0, "dead OF store remained after cleanup loop") &&
+  return expect(function != nullptr, "post-rewrite flag function missing") &&
+         expect(ofStores == 0, "dead OF store remained after cleanup loop") &&
          verifyOk(module,
                   "module failed verifier after post-rewrite cleanup test");
 }
@@ -139,7 +136,7 @@ bool testPartialEntryMaskDoesNotCreateNarrowParam() {
   builder.CreateStore(value, sink);
   builder.CreateRetVoid();
 
-  (void)notdec::bin2llvm::runNativeRegisterElimination(module);
+  runThreePhaseRegisterElimination(module);
   llvm::Function *rewritten = module.getFunction("partial_entry_param");
   bool hasR8Param = false;
   if (rewritten != nullptr) {
@@ -180,7 +177,7 @@ bool testInternalSignatureRewriteUsesNarrowEntryRangeArg() {
   builder.CreateStore(input, sink);
   builder.CreateRetVoid();
 
-  notdec::bin2llvm::runNativeRegisterElimination(module);
+  runThreePhaseRegisterElimination(module);
   llvm::Function *rewritten =
       module.getFunction("notdec_native_read_entry_rdi32");
 
@@ -224,20 +221,18 @@ bool testNarrowEntryRangeDoesNotCreateWholeEntryLoad() {
   builder.CreateStore(input, sink);
   builder.CreateRetVoid();
 
-  notdec::bin2llvm::NativeRegisterEliminationOptions options;
-  auto summary = notdec::bin2llvm::runNativeRegisterElimination(module, options);
-  // runNativeRegisterElimination 会重写签名替换函数对象，旧指针会悬空，
-  // 必须按名字重新取。
+  runThreePhaseRegisterElimination(module);
   llvm::Function *rewritten =
       module.getFunction("notdec_native_entry_rdi32_no_full_load");
 
   return expect(rewritten != nullptr,
                 "narrow entry range callee missing after rewrite") &&
-         expect(summary.RangeEntryInputs == 1,
-                "narrow entry range did not create one segment entry input") &&
-         expect(rewritten == nullptr || !hasRegisterLoad(*rewritten, "RDI"),
+         expect(rewritten->arg_size() == 1 &&
+                    rewritten->getArg(0)->getType()->isIntegerTy(32),
+                "narrow entry range did not create one i32 entry argument") &&
+         expect(!hasRegisterLoad(*rewritten, "RDI"),
                 "narrow entry range created whole RDI entry load") &&
-         expect(rewritten == nullptr || !hasPartialReadCall(*rewritten),
+         expect(!hasPartialReadCall(*rewritten),
                 "narrow entry range left partial read helper") &&
          verifyOk(module,
                   "module failed verifier after narrow entry range input test");
@@ -357,109 +352,6 @@ bool testZeroExtensionMaterializationRequiresAdjacency() {
                 "module failed verifier after non-adjacent materialization");
 }
 
-bool testNarrowReturnSlotKeepsRangeCoordinates() {
-  llvm::LLVMContext context;
-  llvm::Module module("narrow-return-slot-coordinates", context);
-  attachTestAbi(module);
-  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
-  auto *sink = new llvm::GlobalVariable(
-      module, llvm::Type::getInt64Ty(context), false,
-      llvm::GlobalValue::ExternalLinkage, nullptr, "sink");
-  auto *i24Type = llvm::IntegerType::get(context, 24);
-  auto *i64Type = llvm::Type::getInt64Ty(context);
-  auto *voidType = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
-  llvm::Function *partialWrite =
-      notdec::bin2llvm::getOrInsertNativeRegisterPartialWrite(
-          module, rax->getType(), i24Type, 64, 24);
-  llvm::Function *partialRead =
-      notdec::bin2llvm::getOrInsertNativeRegisterPartialRead(
-          module, rax->getType(), i24Type, 64, 24);
-
-  // callee: RAX[8,32) = 0x123456（24 位常量），出口交回这 24 位。
-  llvm::Function *callee =
-      llvm::Function::Create(voidType, llvm::GlobalValue::InternalLinkage,
-                             "slot_callee", module);
-  {
-    llvm::BasicBlock *entry =
-        llvm::BasicBlock::Create(context, "entry", callee);
-    llvm::IRBuilder<> builder(entry);
-    builder.CreateCall(
-        partialWrite,
-        {rax, llvm::ConstantInt::get(i24Type, 0x123456),
-         llvm::ConstantInt::get(i64Type, 8)});
-    builder.CreateRetVoid();
-  }
-
-  // caller: 调用后读 RAX[8,32)，零扩展到 64 位存到 sink。
-  llvm::Function *caller =
-      llvm::Function::Create(voidType, llvm::GlobalValue::ExternalLinkage,
-                             "slot_caller", module);
-  {
-    llvm::BasicBlock *entry =
-        llvm::BasicBlock::Create(context, "entry", caller);
-    llvm::IRBuilder<> builder(entry);
-    builder.CreateCall(callee);
-    llvm::Value *value = builder.CreateCall(
-        partialRead, {rax, llvm::ConstantInt::get(i64Type, 8)}, "rax_range");
-    builder.CreateStore(builder.CreateZExt(value, i64Type), sink);
-    builder.CreateRetVoid();
-  }
-
-  // 中段返回槽只在 sound 模式里建：默认模式要求返回槽起点在 bit 0（与形参同一
-  // 条判据），中段位段留在调用点当寄存器读。这个用例验证的是 sound 模式下
-  // 窄 range 槽的相对坐标不被二次移位。
-  notdec::bin2llvm::NativeRegisterEliminationOptions options;
-  options.Sound = true;
-  auto summary = notdec::bin2llvm::runNativeRegisterElimination(module, options);
-  (void)summary;
-  if (::getenv("NOTDEC_DUMP_TEST_IR") != nullptr) {
-    module.print(llvm::errs(), nullptr);
-  }
-
-  // 返回槽是 i24 @ offset 8，它的值本身已经按 range 相对坐标放好；
-  // 调用方拿它重建 [8,32) 时不能再右移 8 位，否则低位丢失。
-  llvm::Function *rewritten = module.getFunction("slot_caller");
-  llvm::StoreInst *store = nullptr;
-  if (rewritten != nullptr) {
-    for (llvm::Instruction &inst : llvm::instructions(*rewritten)) {
-      if (auto *candidate = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
-        if (candidate->getPointerOperand()->stripPointerCasts() == sink) {
-          store = candidate;
-        }
-      }
-    }
-  }
-  // 正确形态：sink 存的是 callee 返回槽的值本身（i24，窗口相对坐标），
-  // 最多只允许 zext/trunc 胶水；出现 lshr/notdec.reg.extract 说明又按寄存器
-  // 绝对坐标切了一次。
-  bool storesSlotValue = false;
-  if (store != nullptr) {
-    llvm::Value *stored = store->getValueOperand();
-    while (true) {
-      if (auto *zext = llvm::dyn_cast<llvm::ZExtInst>(stored)) {
-        stored = zext->getOperand(0);
-        continue;
-      }
-      if (auto *trunc = llvm::dyn_cast<llvm::TruncInst>(stored)) {
-        stored = trunc->getOperand(0);
-        continue;
-      }
-      break;
-    }
-    if (auto *call = llvm::dyn_cast<llvm::CallInst>(stored)) {
-      llvm::Function *calleeFn = call->getCalledFunction();
-      storesSlotValue =
-          calleeFn != nullptr && calleeFn->getName() == "slot_callee";
-    }
-  }
-  return expect(rewritten != nullptr, "slot caller missing after rewrite") &&
-         expect(store != nullptr, "slot caller lost the sink store") &&
-         expect(storesSlotValue,
-                "caller did not reproduce RAX[8,32) from the narrow return slot "
-                "(shifted by slot offset?)") &&
-         verifyOk(module, "module failed verifier after narrow return slot test");
-}
-
 bool testBranchPartialReadUsesNarrowRangePhi() {
   llvm::LLVMContext context;
   llvm::Module module("summary-ssa-partial-read-range-phi", context);
@@ -518,32 +410,33 @@ bool testBranchPartialReadUsesNarrowRangePhi() {
   builder.CreateStore(after, sink);
   builder.CreateRetVoid();
 
-  auto summary = notdec::bin2llvm::runNativeRegisterElimination(module);
-  // runNativeRegisterElimination 会重写签名替换函数对象，旧指针会悬空，
-  // 必须按名字重新取。
+  runThreePhaseRegisterElimination(module);
   llvm::Function *rewritten =
       module.getFunction("branch_partial_read_range_phi");
+  unsigned i32Merge = 0;
   unsigned i64Phis = 0;
   if (rewritten != nullptr) {
     for (llvm::Instruction &inst : llvm::instructions(*rewritten)) {
-      auto *phi = llvm::dyn_cast<llvm::PHINode>(&inst);
-      if (phi == nullptr) {
-        continue;
-      }
-      if (phi->getType()->isIntegerTy(64)) {
-        ++i64Phis;
+      if (auto *phi = llvm::dyn_cast<llvm::PHINode>(&inst)) {
+        if (phi->getType()->isIntegerTy(32)) {
+          ++i32Merge;
+        }
+        if (phi->getType()->isIntegerTy(64)) {
+          ++i64Phis;
+        }
+      } else if (auto *sel = llvm::dyn_cast<llvm::SelectInst>(&inst)) {
+        if (sel->getType()->isIntegerTy(32)) {
+          ++i32Merge;
+        }
       }
     }
   }
 
-  return expect(summary.LoadsReplaced >= 1,
-                "branch partial read was not replaced") &&
-         // 原读（offset 32）必须被折进 range phi；没被写过的低 32 位保留入口值。
-         expect(rewritten == nullptr ||
-                    countPartialReadCalls(*rewritten, rax, 32, 32) == 0,
+  return expect(rewritten != nullptr, "branch partial read function missing") &&
+         expect(countPartialReadCalls(*rewritten, rax, 32, 32) == 0,
                 "branch partial read helper call remained") &&
-         expect(summary.PhisCreated >= 1,
-                "branch partial read did not create a range phi") &&
+         expect(i32Merge >= 1,
+                "branch partial read did not create a narrow i32 phi/select") &&
          expect(i64Phis == 0,
                 "branch partial read created a whole-register i64 phi") &&
          verifyOk(module, "module failed verifier after branch range phi test");
@@ -603,7 +496,11 @@ bool testBranchFullLoadAfterPartialWriteUsesNarrowRangePhi() {
   builder.CreateStore(after, sink);
   builder.CreateRetVoid();
 
-  auto summary = notdec::bin2llvm::runNativeRegisterElimination(module);
+  runThreePhaseRegisterElimination(module);
+  function = module.getFunction("branch_full_load_range_phi");
+  if (function == nullptr) {
+    return expect(false, "branch full load function missing after rewrite");
+  }
   unsigned i64Phis = 0;
   for (llvm::Instruction &inst : llvm::instructions(function)) {
     auto *phi = llvm::dyn_cast<llvm::PHINode>(&inst);
@@ -615,14 +512,10 @@ bool testBranchFullLoadAfterPartialWriteUsesNarrowRangePhi() {
     }
   }
 
-  return expect(summary.LoadsReplaced >= 1,
-                "branch full load was not replaced") &&
-         expect(!hasRegisterLoad(*function, "RAX"),
+  return expect(!hasRegisterLoad(*function, "RAX"),
                 "branch full load left raw RAX load") &&
          expect(!hasPartialWriteCall(*function),
                 "branch full load left partial write helper") &&
-         expect(functionHasInstructionNameContaining(*function, "full_range"),
-                "branch full load did not assemble from ranges") &&
          expect(i64Phis == 0,
                 "branch full load created a whole-register i64 phi") &&
          verifyOk(
@@ -693,7 +586,7 @@ bool testLoopPartialWriteUsesNarrowRangePhi() {
   builder.CreateStore(after, sink);
   builder.CreateRetVoid();
 
-  auto summary = notdec::bin2llvm::runNativeRegisterElimination(module);
+  runThreePhaseRegisterElimination(module);
   function = module.getFunction("loop_partial_write_range_phi");
   if (function == nullptr) {
     return expect(false, "loop partial write function missing after rewrite");
@@ -713,10 +606,7 @@ bool testLoopPartialWriteUsesNarrowRangePhi() {
     }
   }
 
-  return expect(summary.LoadsReplaced >= 2,
-                "loop partial reads were not replaced") &&
-         // 原读（offset 32）必须被折进 range phi；没被写过的低 32 位保留入口值。
-         expect(countPartialReadCalls(*function, rax, 32, 32) == 0,
+  return expect(countPartialReadCalls(*function, rax, 32, 32) == 0,
                 "loop partial read helper call remained") &&
          expect(!hasPartialWriteCall(*function),
                 "loop partial write helper call remained") &&
@@ -4312,7 +4202,6 @@ int main() {
   ok &= testWidthNarrowNarrowsRegisterMove();
   ok &= testWidthNarrowNarrowsToHalfWordObservation();
   ok &= testWidthNarrowHandlesConstantShift();
-  ok &= testNarrowReturnSlotKeepsRangeCoordinates();
   ok &= testZeroExtensionMaterializationCollapsed();
   ok &= testZeroExtensionMaterializationRequiresAdjacency();
   ok &= testWidthNarrowSkipsDivision();

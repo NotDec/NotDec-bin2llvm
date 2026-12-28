@@ -618,6 +618,9 @@ std::optional<unsigned> constantLowByteBeforeCall(
     const NativeRegisterExternalCallsite &callsite,
     const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
     llvm::StringRef registerName) {
+  if (registerName == "RAX" && callsite.ConstantLowByteRax.has_value()) {
+    return callsite.ConstantLowByteRax;
+  }
   auto unitIt =
       std::find_if(units.begin(), units.end(), [&](const auto &entry) {
         return entry.second.Name == registerName;
@@ -666,81 +669,6 @@ std::optional<unsigned> constantLowByteBeforeCall(
   return std::nullopt;
 }
 
-NativeRegisterEliminationWarning externalInferenceWarning(llvm::StringRef callee,
-                                                         llvm::StringRef detail,
-                                                         llvm::StringRef reason,
-                                                         unsigned uses) {
-  NativeRegisterEliminationWarning warning;
-  warning.FunctionName = "<external-signature>";
-  warning.CalleeName = callee.str();
-  warning.RegisterName = detail.str();
-  warning.Kind = "signature";
-  warning.Reason = reason.str();
-  warning.Uses = uses;
-  return warning;
-}
-
-NativeRegisterEliminationWarning
-varArgInferenceWarning(const NativeRegisterExternalCallsite &callsite,
-                       llvm::StringRef detail, llvm::StringRef reason) {
-  NativeRegisterEliminationWarning warning;
-  warning.FunctionName = callsite.CallerName;
-  warning.CalleeName = callsite.CalleeName;
-  warning.RegisterName = detail.str();
-  warning.Kind = "signature";
-  warning.Reason = reason.str();
-  warning.Uses = 1;
-  return warning;
-}
-
-llvm::StringRef originName(NativeRegisterCallsiteValueOrigin origin) {
-  switch (origin) {
-  case NativeRegisterCallsiteValueOrigin::LocalDefinition:
-    return "local";
-  case NativeRegisterCallsiteValueOrigin::ForwardedEntry:
-    return "entry";
-  case NativeRegisterCallsiteValueOrigin::CallClobber:
-    return "call_clobber";
-  case NativeRegisterCallsiteValueOrigin::Mixed:
-    return "mixed";
-  case NativeRegisterCallsiteValueOrigin::Unknown:
-    return "unknown";
-  }
-  return "unknown";
-}
-
-const NativeRegisterCallsiteSlotEvidence *
-slotAtPrefix(llvm::ArrayRef<NativeRegisterCallsiteSlotEvidence> slots,
-             unsigned prefix) {
-  if (prefix >= slots.size()) {
-    return nullptr;
-  }
-  return &slots[prefix];
-}
-
-std::string slotDetail(const NativeRegisterCallsiteSlotEvidence &slot) {
-  if (slot.Kind == NativeRegisterCallInputSlotKind::Stack) {
-    return slot.StackSpace + "+" + std::to_string(slot.StackOffset) + "[" +
-           std::to_string(slot.SizeBits) + "]=" + originName(slot.Origin).str();
-  }
-  return slot.UnitName + "[" + std::to_string(slot.OffsetBits) + ":" +
-         std::to_string(slot.SizeBits) + "]=" + originName(slot.Origin).str();
-}
-
-void warnIfStoppedAtCallClobber(
-    std::vector<NativeRegisterEliminationWarning> &warnings,
-    const NativeRegisterExternalCallsite &callsite,
-    llvm::ArrayRef<NativeRegisterCallsiteSlotEvidence> slots, unsigned prefix,
-    llvm::StringRef reason) {
-  const NativeRegisterCallsiteSlotEvidence *slot = slotAtPrefix(slots, prefix);
-  if (slot == nullptr ||
-      slot->Origin != NativeRegisterCallsiteValueOrigin::CallClobber) {
-    return;
-  }
-  warnings.push_back(
-      varArgInferenceWarning(callsite, slotDetail(*slot), reason));
-}
-
 std::string calleeNameForWarning(const llvm::CallBase &call) {
   llvm::Function *callee = call.getCalledFunction();
   return callee == nullptr ? std::string("<indirect>")
@@ -758,71 +686,10 @@ std::string slotRegisterName(const NativeSignatureSlot &slot) {
   return slot.AbiName;
 }
 
-NativeRegisterEliminationWarning callSlotWarning(const llvm::CallBase &call,
-                                                const NativeSignatureSlot &slot,
-                                                llvm::StringRef kind,
-                                                llvm::StringRef reason) {
-  NativeRegisterEliminationWarning warning;
-  const llvm::Function *function = call.getFunction();
-  warning.FunctionName =
-      function == nullptr ? std::string("") : function->getName().str();
-  warning.CalleeName = calleeNameForWarning(call);
-  warning.RegisterName = slotRegisterName(slot);
-  warning.Kind = kind.str();
-  warning.Reason = reason.str();
-  warning.Uses = 1;
-  return warning;
-}
-
-NativeRegisterEliminationWarning
-callRegisterWarning(const llvm::CallBase &call, llvm::StringRef registerName,
-                    llvm::StringRef kind, llvm::StringRef reason) {
-  NativeRegisterEliminationWarning warning;
-  const llvm::Function *function = call.getFunction();
-  warning.FunctionName =
-      function == nullptr ? std::string("") : function->getName().str();
-  warning.CalleeName = calleeNameForWarning(call);
-  warning.RegisterName = registerName.str();
-  warning.Kind = kind.str();
-  warning.Reason = reason.str();
-  warning.Uses = 1;
-  return warning;
-}
-
-std::string registerNameForRange(const RegisterRangeKey &range) {
-  return range.Global == nullptr ? std::string("")
-                                 : range.Global->getName().str();
-}
-
-NativeRegisterEliminationWarning callRangeWarning(const llvm::CallBase &call,
-                                                 const RegisterRangeKey &range,
-                                                 llvm::StringRef kind,
-                                                 llvm::StringRef reason) {
-  NativeRegisterEliminationWarning warning =
-      callRegisterWarning(call, registerNameForRange(range), kind, reason);
-  warning.RangeBitOffset = range.BitOffset;
-  warning.RangeBitWidth = range.BitWidth;
-  return warning;
-}
-
-NativeRegisterEliminationWarning
-returnSlotWarning(const llvm::Function &function,
-                  const NativeSignatureSlot &slot, llvm::StringRef reason) {
-  NativeRegisterEliminationWarning warning;
-  warning.FunctionName = function.getName().str();
-  warning.CalleeName = "<return>";
-  warning.RegisterName = slotRegisterName(slot);
-  warning.Kind = "return_binding";
-  warning.Reason = reason.str();
-  warning.Uses = 1;
-  return warning;
-}
-
 NativeExternalCallsiteShapeMap inferExternalCallShapes(
     NativeExternalPrototypeMap &prototypes,
-    const NativeRegisterSummary &baseSummary,
+    const std::vector<NativeRegisterExternalCallsite> &externalCallsites,
     const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
-    std::vector<NativeRegisterEliminationWarning> &warnings,
     bool annotateVarArgTailInputs) {
   NativeExternalCallsiteShapeMap callsiteShapes;
   // Phase 1 已按逐调用点证据接受为 vararg 尾巴的槽位。FunctionBuilder 只对
@@ -833,7 +700,6 @@ NativeExternalCallsiteShapeMap inferExternalCallShapes(
   std::map<const llvm::CallBase *,
            std::vector<NativeRegisterCallInputSlot>>
       varArgTailInputs;
-  std::set<std::string> zeroOperandWarned;
   std::map<std::string, std::vector<unsigned>> aritiesByCallee;
   std::map<std::string, std::vector<std::pair<unsigned, unsigned>>>
       intFloatAritiesByCallee;
@@ -850,16 +716,14 @@ NativeExternalCallsiteShapeMap inferExternalCallShapes(
   // SysV x86-64 passes the SSE register count for varargs in AL.  AAPCS64 has
   // no such convention, so only consult @RAX when the module uses the SysV ABI.
   std::optional<AbiFacts> abiFacts;
-  for (const NativeRegisterExternalCallsite &callsite :
-       baseSummary.ExternalCallsites) {
+  for (const NativeRegisterExternalCallsite &callsite : externalCallsites) {
     if (callsite.Call != nullptr &&
         callsite.Call->getModule() != nullptr) {
       abiFacts = collectAbiFacts(*callsite.Call->getModule(), units);
       break;
     }
   }
-  for (const NativeRegisterExternalCallsite &callsite :
-       baseSummary.ExternalCallsites) {
+  for (const NativeRegisterExternalCallsite &callsite : externalCallsites) {
     if (callsite.Kind == NativeRegisterExternalCallsiteKind::InternalVarArg) {
       continue;
     }
@@ -879,27 +743,6 @@ NativeExternalCallsiteShapeMap inferExternalCallShapes(
                                                        floatCount);
         intFloatAritiesByCallee[callsite.CalleeName].push_back(
             {integerCount, floatCount});
-        warnIfStoppedAtCallClobber(
-            warnings, callsite, integerSlots, integerCount,
-            "unknown_external_arity_stopped_at_call_clobber");
-        if (callsite.Call != nullptr && callsite.Call->arg_size() == 0 &&
-            integerCount + floatCount > 0 &&
-            zeroOperandWarned.insert(callsite.CalleeName).second) {
-          warnings.push_back(varArgInferenceWarning(
-              callsite,
-              "operands=0 inferred=" +
-                  std::to_string(integerCount + floatCount),
-              "zero_operand_callsite_inferred_args"));
-        }
-
-        // 浮点侧的 ZMM 寄存器在函数入口就是 ABI call-clobber，绝大多数调用点
-        // 根本没有浮点参数证据（floatCount==0），第一个槽就是 clobber 不算
-        // "证据被打断"，只在已有浮点参数证据后才报告。
-        if (floatCount > 0) {
-          warnIfStoppedAtCallClobber(
-              warnings, callsite, floatSlots, floatCount,
-              "float_unknown_external_arity_stopped_at_call_clobber");
-        }
         if (callsite.Call != nullptr) {
           UnknownExternalSite site;
           site.Call = callsite.Call;
@@ -925,9 +768,6 @@ NativeExternalCallsiteShapeMap inferExternalCallShapes(
     std::vector<NativeRegisterCallInputSlot> acceptedTailInputs;
 
     if (!callsite.FixedInputsComplete) {
-      warnings.push_back(varArgInferenceWarning(
-          callsite, "fixed=" + std::to_string(callsite.FixedArgs),
-          "incomplete_fixed_vararg_mapping"));
       callsiteShapes.emplace(callsite.Call, std::move(shape));
       continue;
     }
@@ -974,16 +814,6 @@ NativeExternalCallsiteShapeMap inferExternalCallShapes(
         shape.Inputs.push_back(input);
         acceptedTailInputs.push_back(std::move(input));
         ++added;
-      }
-      if (added < *sseVarArgs) {
-        warnings.push_back(
-            varArgInferenceWarning(callsite,
-                                   "float_tail=" + std::to_string(added) + "/" +
-                                       std::to_string(*sseVarArgs),
-                                   "incomplete_float_vararg_mapping"));
-        warnIfStoppedAtCallClobber(
-            warnings, callsite, floatSlots, added,
-            "float_vararg_evidence_stopped_at_call_clobber");
       }
       // 同一调用点可以同时带浮点与整型变参（%al 只数向量寄存器个数）：
       // 收完浮点尾巴后不要 continue，继续往下收集整型尾参。
@@ -1045,41 +875,13 @@ NativeExternalCallsiteShapeMap inferExternalCallShapes(
     if (callsite.Call != nullptr && !acceptedTailInputs.empty()) {
       varArgTailInputs[callsite.Call] = std::move(acceptedTailInputs);
     }
-    if (rawPrefix > allowed) {
-      warnings.push_back(
-          varArgInferenceWarning(callsite,
-                                 "tail=" + std::to_string(rawPrefix) +
-                                     "/max=" + std::to_string(allowed),
-                                 "vararg_evidence_truncated_by_max_args"));
-    }
-    if (hasLocalDefinitionAfter(integerSlots, consumedSlots + 1)) {
-      warnings.push_back(varArgInferenceWarning(
-          callsite, "tail=" + std::to_string(inferredTail),
-          "non_contiguous_vararg_evidence"));
-    }
-    warnIfStoppedAtCallClobber(warnings, callsite, integerSlots, consumedSlots,
-                               "vararg_evidence_stopped_at_call_clobber");
     callsiteShapes.emplace(callsite.Call, std::move(shape));
   }
 
   for (const auto &[callee, arities] : aritiesByCallee) {
     unsigned minArity = *std::min_element(arities.begin(), arities.end());
     unsigned maxArity = *std::max_element(arities.begin(), arities.end());
-    std::string detail = "arity=" + std::to_string(minArity) + ".." +
-                         std::to_string(maxArity) +
-                         (minArity != maxArity
-                              ? "/final=(fixed=" + std::to_string(minArity) +
-                                    ",...)"
-                              : "/final=" + std::to_string(maxArity));
-    if (minArity != maxArity) {
-      warnings.push_back(externalInferenceWarning(
-          callee, detail, "inconsistent_unknown_external_arity",
-          arities.size()));
-    }
     if (maxArity == 0) {
-      warnings.push_back(externalInferenceWarning(
-          callee, detail, "unresolved_unknown_external_signature",
-          arities.size()));
       continue;
     }
     // 各调用点证据推出来的元数不一致时，真实函数几乎只能是变参：非变参函数在
@@ -1163,15 +965,9 @@ NativeExternalCallsiteShapeMap inferExternalCallShapes(
         }
       }
     }
-    warnings.push_back(externalInferenceWarning(
-        callee, detail,
-        inferredVarArg ? "inferred_unknown_external_vararg"
-                       : "inferred_unknown_external_arity",
-        arities.size()));
   }
   // 把调用点接受的 vararg 尾巴槽交给 FunctionBuilder（只在 Phase 1 内部
-  // 使用，最终由 FunctionBuilder / Phase 3 清理，不进入最终 IR）。legacy
-  // 单体路径不消费这份 metadata，默认不挂，避免残留到最终 IR。
+  // 使用，最终由 FunctionBuilder / Phase 3 清理，不进入最终 IR）。
   if (annotateVarArgTailInputs) {
     for (const auto &[call, slots] : varArgTailInputs) {
       if (call == nullptr || slots.empty()) {
@@ -1374,8 +1170,8 @@ const llvm::Value *stripConstantPointerOffset(const llvm::Value *value) {
 // two-level form is `load (load (reg) + const)` (including slot-0 with no
 // offset); the CPython type-slot form is
 // `load (load (load (reg + 8) + off1) + off2)`.
-// In the V7 single-engine path the receiver read is a notdec.reg.entry /
-// call_out boundary node instead of the old load @REG / partial_read @REG.
+// The receiver read is a notdec.reg.entry / call_out boundary node (or a raw
+// register load / partial_read in standalone unit tests).
 std::optional<std::pair<const llvm::Instruction *, const llvm::GlobalVariable *>>
 matchBoundedVcallReceiverLoad(const llvm::CallBase &call) {
   const llvm::Value *cursor = call.getCalledOperand();
@@ -1515,11 +1311,10 @@ bool isRegisterUnmodifiedBetween(const llvm::Instruction &regRead,
 } // namespace
 
 void inferIndirectCallInputs(
-    const NativeRegisterSummary &baseSummary,
+    const std::vector<NativeRegisterExternalCallsite> &externalCallsites,
     std::map<const llvm::CallBase *,
              std::vector<NativeRegisterCallInputSlot>> &out) {
-  for (const NativeRegisterExternalCallsite &callsite :
-       baseSummary.ExternalCallsites) {
+  for (const NativeRegisterExternalCallsite &callsite : externalCallsites) {
     if (callsite.Call == nullptr || !callsite.Indirect ||
         callsite.Kind != NativeRegisterExternalCallsiteKind::UnknownExternal) {
       continue;
@@ -1641,858 +1436,6 @@ void addConservativeUnknownReturnSlots(
       addReturnSlot(*unit, false);
     }
   }
-}
-
-void addIndirectCallsiteShapes(
-    SignatureRewriteState &state,
-    const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
-    const AbiFacts &abi) {
-  auto addIndirectInputParams = [&](llvm::CallBase *call,
-                                    SignatureShape &shape) {
-    if (!shape.Params.empty()) {
-      return;
-    }
-    auto inputIt = state.IndirectCallInputs.find(call);
-    if (inputIt == state.IndirectCallInputs.end()) {
-      // 证据机制成立的前提：真实参要么是调用点前显式写进实参寄存器
-      // （LocalDefinition），要么是入口透传（ForwardedEntry）。两者都没有时，
-      // 寄存器里只是调用者对 caller-saved 寄存器的残留，把 6 个 ABI 入参寄存器
-      // 全当实参只会在调用点凭空造出 5 个 unknown（lighttpd plugins_call_init
-      // 那类，最后以寄存器读形式保留，见 entryRangeInput 的闸门）。所以无证据就不加形参。
-      return;
-    }
-    for (const NativeRegisterCallInputSlot &input : inputIt->second) {
-      if (std::optional<NativeSignatureSlot> slot =
-              makeSignatureSlotForCallInput(input, units,
-                                            call->getContext())) {
-        shape.Params.push_back(*slot);
-      }
-    }
-  };
-
-  // 只丢弃返回值/void 的间接调用不会出现在 ReturnHelpers / RangeReturnHelpers
-  // 里，但它们的入参证据同样有效（hexx64 FUN_2e83c0 里 `callui(24,4,arg,&ap)`
-  // 就是这样丢掉了全部实参）。先为所有有入参证据的间接调用建 shape，后面两个
-  // 循环再补返回值。
-  for (const auto &[call, inputs] : state.IndirectCallInputs) {
-    if (call == nullptr || call->getParent() == nullptr ||
-        call->getCalledFunction() != nullptr) {
-      continue;
-    }
-    llvm::CallBase *mutableCall = const_cast<llvm::CallBase *>(call);
-    if (state.IndirectCallShapes.count(mutableCall) != 0) {
-      continue;
-    }
-    SignatureShape &shape = state.IndirectCallShapes[mutableCall];
-    addIndirectInputParams(mutableCall, shape);
-  }
-
-  for (const auto &[call, helpers] : state.ReturnHelpers) {
-    if (call == nullptr || call->getParent() == nullptr ||
-        call->getCalledFunction() != nullptr) {
-      continue;
-    }
-    SignatureShape &shape = state.IndirectCallShapes[call];
-    addIndirectInputParams(call, shape);
-    for (const auto &[name, helper] : helpers) {
-      if (helper == nullptr || helper->use_empty()) {
-        continue;
-      }
-      const RegisterUnit *unit = unitByName(units, name);
-      if (unit != nullptr && !signatureHasReturnForRegister(shape, *unit)) {
-        shape.Returns.push_back(integerSignatureSlot(*unit));
-      }
-    }
-  }
-
-  for (const auto &[call, helpers] : state.RangeReturnHelpers) {
-    if (call == nullptr || call->getParent() == nullptr ||
-        call->getCalledFunction() != nullptr) {
-      continue;
-    }
-    SignatureShape &shape = state.IndirectCallShapes[call];
-    addIndirectInputParams(call, shape);
-    // RangeReturnHelpers are generated for every ABI output register after an
-    // analyzable call, including outputs that are never read.  An indirect
-    // callee is unknown, so apply the same conservative single-class return
-    // policy as direct unknown externals: old call return type first, then
-    // live post-call reads, but never promote every live ABI output into a
-    // multi-register aggregate.
-    auto hasLiveReadEvidence = [&](llvm::StringRef name) {
-      for (const RangeReturnHelper &helper : helpers) {
-        if (helper.Helper == nullptr || helper.Helper->use_empty()) {
-          continue;
-        }
-        auto unitIt = units.find(helper.Range.Global);
-        if (unitIt != units.end() && unitIt->second.Name == name) {
-          return true;
-        }
-      }
-      return false;
-    };
-    addConservativeUnknownReturnSlots(shape, call->getType(), units, abi,
-                                      hasLiveReadEvidence);
-  }
-}
-
-namespace {
-
-// 纯跳板判据：单块、恰好一条 tail call + ret（允许 dbg intrinsic），没有别的
-// 指令。命中时返回那条 tail call。
-llvm::CallInst *pureForwarderCall(llvm::Function &function) {
-  if (function.isDeclaration() || function.isIntrinsic()) {
-    return nullptr;
-  }
-  if (function.size() != 1) {
-    return nullptr;
-  }
-  llvm::CallInst *forwarded = nullptr;
-  for (llvm::Instruction &inst : function.getEntryBlock()) {
-    if (auto *call = llvm::dyn_cast<llvm::CallInst>(&inst)) {
-      if (!call->isTailCall() || forwarded != nullptr) {
-        return nullptr;
-      }
-      forwarded = call;
-      continue;
-    }
-    if (llvm::isa<llvm::ReturnInst>(inst) ||
-        llvm::isa<llvm::DbgInfoIntrinsic>(inst)) {
-      continue;
-    }
-    return nullptr;
-  }
-  return forwarded;
-}
-
-bool isStackKind(NativeSignatureSlotKind kind) {
-  return kind == NativeSignatureSlotKind::IntegerStack ||
-         kind == NativeSignatureSlotKind::FloatStack;
-}
-
-// 同槽判据：寄存器槽看 unit + 位段，栈槽看 space/offset/size。
-bool sameSignatureSlot(const NativeSignatureSlot &lhs,
-                       const NativeSignatureSlot &rhs) {
-  if (lhs.Kind != rhs.Kind) {
-    return false;
-  }
-  if (isStackKind(lhs.Kind)) {
-    return lhs.StackSpace == rhs.StackSpace &&
-           lhs.StackOffset == rhs.StackOffset &&
-           lhs.StackSize == rhs.StackSize;
-  }
-  return lhs.Unit == rhs.Unit && lhs.OffsetBits == rhs.OffsetBits &&
-         lhs.SizeBits == rhs.SizeBits;
-}
-
-bool sameSignatureSlots(llvm::ArrayRef<NativeSignatureSlot> lhs,
-                        llvm::ArrayRef<NativeSignatureSlot> rhs) {
-  if (lhs.size() != rhs.size()) {
-    return false;
-  }
-  for (size_t index = 0; index < lhs.size(); ++index) {
-    if (!sameSignatureSlot(lhs[index], rhs[index])) {
-      return false;
-    }
-  }
-  return true;
-}
-
-} // namespace
-
-// builder 之前收集纯跳板：函数体 = 单条 tail call + ret。
-//
-// 目标可以是声明（`jmp qfree@plt` → 未知外部），也可以是内部函数（`jmp` 到
-// 本模块里的另一个函数）。以前只收声明，内部目标的跳板完全不进 forwarder
-// 机制：返回槽拿不到目标的返回，`ret` 只能绑定目标调用后的占位 → 返回值丢失
-// （hexx64 FUN_1f06b0 这类 `jmp` 到内部函数的跳板）。
-//
-// 链式跳板（`jmp` → `jmp` → …）解析到最终目标，环直接放弃。
-void collectForwarderTargets(llvm::Module &module,
-                             SignatureRewriteState &state) {
-  std::map<llvm::Function *, llvm::Function *> direct;
-  for (llvm::Function &function : module) {
-    llvm::CallInst *forwarded = pureForwarderCall(function);
-    if (forwarded == nullptr) {
-      continue;
-    }
-    llvm::Function *target = forwarded->getCalledFunction();
-    if (target == nullptr) {
-      // 间接尾调用没有 callee Function 对象，返回通道由
-      // propagateIndirectTailCallReturns 按调用点 shape 处理。
-      continue;
-    }
-    direct.emplace(&function, target);
-  }
-  for (const auto &[forwarder, target] : direct) {
-    llvm::Function *ultimate = target;
-    std::set<llvm::Function *> seen{forwarder};
-    while (direct.count(ultimate) != 0) {
-      if (!seen.insert(ultimate).second) {
-        ultimate = nullptr;
-        break;
-      }
-      ultimate = direct.find(ultimate)->second;
-    }
-    if (ultimate == nullptr) {
-      continue;
-    }
-    if (std::getenv("NOTDEC_TRACE_FORWARDERS") != nullptr) {
-      llvm::errs() << "trace-forwarder: " << forwarder->getName() << " -> @"
-                   << ultimate->getName()
-                   << (ultimate == target ? "" : " (via chain)") << '\n';
-    }
-    state.ForwarderTargets.emplace(forwarder, ultimate);
-  }
-}
-
-// 纯跳板（单条 tail call + ret）的返回槽必须落在目标的返回槽上：跳板只是把
-// 目标的 ABI 输出原样交回，签名应当与目标一致。否则目标的调用后值没有通道，
-// 跳板的 ret 只能落 notdec.unknown（return_binding_uses_clobber_value）。
-//
-// 两个方向：
-//   1. 目标是声明：跳板是目标返回侧的**唯一证据来源**（声明没有函数体），把跳板
-//      观察到的返回槽并进目标声明。
-//   2. 跳板自己：尾调用返回后直接回到跳板的调用者，所以**跳板的返回槽就是目标
-//      的返回槽**（和 propagateIndirectTailCallReturns 的定义式相同）。目标有
-//      返回槽时直接复制过来，覆盖跳板按自己调用者的 LiveOut 推出来的那份——
-//      后者只会更窄，或者被中段 mask（setcc 族）污染。
-void propagateForwarderReturns(
-    llvm::Module &module, SignatureRewriteState &state,
-    const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
-    NativeRegisterEliminationSummary &summary) {
-  (void)units;
-  // 按 module 顺序遍历：state.ForwarderTargets 以 Function* 为 key，直接遍历它
-  // 会让"并进目标声明的返回槽顺序"取决于堆布局（IR 文本不稳定）。
-  std::vector<std::pair<llvm::Function *, llvm::Function *>> orderedForwarders;
-  for (llvm::Function &function : module) {
-    auto it = state.ForwarderTargets.find(&function);
-    if (it != state.ForwarderTargets.end()) {
-      orderedForwarders.emplace_back(it->first, it->second);
-    }
-  }
-  // 不按 "ABI 输出寄存器" 过滤：对未知外部函数而言，"该寄存器是返回值" 等价于
-  // "调用后这个寄存器里有调用者会读的值"，建模成返回槽就是给它一个接口值；过滤
-  // 掉非 ABI 输出的部分只会把这些位重新变回 unknown（实测 246 -> 375）。
-  for (const auto &[forwarder, target] : orderedForwarders) {
-    if (!target->isDeclaration() || target->isIntrinsic()) {
-      // 目标有函数体：它自己的 summary 已经给出返回槽（下一步按目标复制）。
-      // intrinsic 不参与签名重写，不能给它加返回槽。
-      continue;
-    }
-    auto forwarderIt = state.Shapes.find(forwarder);
-    if (forwarderIt == state.Shapes.end() ||
-        forwarderIt->second.Returns.empty()) {
-      continue;
-    }
-    // 目标已有显式原型（typed return / noreturn）时以原型为准，不再补槽。
-    if (state.ExternalPrototypes != nullptr) {
-      const KnownExternalPrototype *known =
-          knownExternalPrototype(*state.ExternalPrototypes, target->getName());
-      if (known != nullptr && (known->TypedReturn || known->NoReturn)) {
-        continue;
-      }
-    }
-    auto targetIt = state.Shapes.try_emplace(target).first;
-    bool changed = false;
-    for (const NativeSignatureSlot &slot : forwarderIt->second.Returns) {
-      if (slot.Unit == nullptr) {
-        continue;
-      }
-      if (slot.Kind != NativeSignatureSlotKind::IntegerRegister &&
-          slot.Kind != NativeSignatureSlotKind::FloatRegister) {
-        continue;
-      }
-      if (signatureHasReturnForRegister(targetIt->second, *slot.Unit)) {
-        continue;
-      }
-      targetIt->second.Returns.push_back(slot);
-      ++summary.ForwarderReturnSlots;
-      changed = true;
-    }
-    if (changed) {
-      ++summary.ForwardersDetected;
-    }
-  }
-  // 跳板自己的返回槽跟着目标走。只对内部目标做：目标有函数体时它的 summary
-  // 是权威的，跳板返回的就是目标调用后的值（尾调用直接回到跳板的调用者）。
-  for (const auto &[forwarder, target] : orderedForwarders) {
-    if (target->isDeclaration()) {
-      // 声明目标的返回槽是"调用点证据 + 保守补槽"推出来的（未知外部可能带
-      // 8 个 i64 槽），不是目标的真实返回；复制过来会把整族 deleter 跳板
-      // 撑成 8 返回字段，反而和间接调用点的类型不一致。声明目标沿用上面的
-      // 证据方向就够了。
-      continue;
-    }
-    auto targetIt = state.Shapes.find(target);
-    if (targetIt == state.Shapes.end() || targetIt->second.Returns.empty()) {
-      continue;
-    }
-    // 只在跳板本来就有 shape 时才覆盖：shape 不存在的跳板，它的调用点在
-    // builder 阶段没收集过实参绑定（shapeForCall 为空），事后给它造一个新类型
-    // 会让那些调用点保留旧实参列表 → 调用元数和形参对不上（opaque pointer 下
-    // 验证器发现不了）。宁可不修返回槽，也不要造出错误的调用点。
-    auto forwarderIt = state.Shapes.find(forwarder);
-    if (forwarderIt == state.Shapes.end()) {
-      continue;
-    }
-    if (sameSignatureSlots(forwarderIt->second.Returns,
-                           targetIt->second.Returns)) {
-      continue;
-    }
-    forwarderIt->second.Returns = targetIt->second.Returns;
-    ++summary.ForwarderReturnCopies;
-  }
-}
-
-// 间接尾调用的返回通道。尾调用（`tail call %p()`）返回后直接回到本函数的
-// 调用者，所以本函数的返回槽就是这条调用的返回槽：caller 的
-// shape.Returns 是"调用者会观察的寄存器"，尾调用执行完之后这些寄存器的值
-// 就是 callee 留下的值。间接调用没有 callee Function 对象，签名表
-// （IndirectCallShapes）按调用指令指针存，这里把 caller 的 ABI 输出返回槽
-// 补到调用点的 shape 上，签名重写后调用点就能把 callee 的返回值接出来。
-//
-// 边界（都会让这条修法失效，必须保守跳过）：
-//   - 只增补已经存在的 IndirectCallShapes 条目：凭空建一个只有 Returns 的
-//     shape 会让重写拿不到 Params，把实参全部丢掉。
-//   - 只补 ABI 输出寄存器：未知间接 callee 只按 ABI 承诺返回值；callee-saved
-//     寄存器的值来自调用者入口（ABI 保证保留），不是 callee 返回的。
-//   - 已知 void/typed 原型、noreturn 的目标不在这一步处理（这里只看间接调用，
-//     直接目标的返回槽由 callee 自己的 shape / propagateForwarderReturns 负责）。
-void propagateIndirectTailCallReturns(
-    llvm::Module &module, SignatureRewriteState &state,
-    const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
-    const AbiFacts &abi, NativeRegisterEliminationSummary &summary) {
-  (void)units;
-  for (llvm::Function &function : module) {
-    if (function.isDeclaration()) {
-      continue;
-    }
-    auto callerShapeIt = state.Shapes.find(&function);
-    if (callerShapeIt == state.Shapes.end() ||
-        callerShapeIt->second.Returns.empty()) {
-      continue;
-    }
-    const SignatureShape &callerShape = callerShapeIt->second;
-    for (llvm::BasicBlock &block : function) {
-      if (!llvm::isa<llvm::ReturnInst>(block.getTerminator())) {
-        continue;
-      }
-      for (llvm::Instruction &inst : block) {
-        auto *call = llvm::dyn_cast<llvm::CallInst>(&inst);
-        if (call == nullptr || !call->isTailCall() ||
-            call->getCalledFunction() != nullptr) {
-          continue;
-        }
-        auto callsiteShapeIt = state.IndirectCallShapes.find(call);
-        if (callsiteShapeIt == state.IndirectCallShapes.end()) {
-          ++summary.IndirectTailCallNoShape;
-          continue;
-        }
-        SignatureShape &callsiteShape = callsiteShapeIt->second;
-        for (const NativeSignatureSlot &slot : callerShape.Returns) {
-          if (slot.Unit == nullptr) {
-            continue;
-          }
-          if (slot.Kind != NativeSignatureSlotKind::IntegerRegister &&
-              slot.Kind != NativeSignatureSlotKind::FloatRegister) {
-            continue;
-          }
-          if (abi.Outputs.count(slot.Unit->Name) == 0) {
-            continue;
-          }
-          if (abi.Unaffected.count(slot.Unit->Name) != 0) {
-            continue;
-          }
-          if (signatureHasReturnForRegister(callsiteShape, *slot.Unit)) {
-            continue;
-          }
-          callsiteShape.Returns.push_back(slot);
-          ++summary.IndirectTailCallReturnSlots;
-        }
-      }
-    }
-  }
-}
-
-void addLiveExternalReturns(
-    llvm::Module &module, SignatureRewriteState &state,
-    const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
-    const AbiFacts &abi, const NativeExternalPrototypeMap &prototypes) {
-  // 收集有返回占位的调用点。不能直接遍历 ReturnHelpers/RangeReturnHelpers
-  // （std::map<CallBase*>，顺序随堆布局），也不能遍历 std::set<CallBase*>：
-  // 同一个外部 callee 的返回槽是按调用点顺序追加的，顺序一变返回结构体字段
-  // 和后续取值的编号就会漂移。按 module/指令顺序收集，保证同一 IR 上稳定。
-  std::set<llvm::CallBase *> wantedCalls;
-  for (const auto &[call, helpers] : state.ReturnHelpers) {
-    (void)helpers;
-    wantedCalls.insert(call);
-  }
-  for (const auto &[call, helpers] : state.RangeReturnHelpers) {
-    (void)helpers;
-    wantedCalls.insert(call);
-  }
-  std::vector<llvm::CallBase *> calls;
-  for (llvm::Function &function : module) {
-    for (llvm::Instruction &inst : llvm::instructions(function)) {
-      auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
-      if (call != nullptr && wantedCalls.count(call) != 0) {
-        calls.push_back(call);
-      }
-    }
-  }
-
-  for (llvm::CallBase *call : calls) {
-    llvm::Function *callee = call->getCalledFunction();
-    if (callee == nullptr || !callee->isDeclaration()) {
-      continue;
-    }
-    auto shapeIt = state.Shapes.try_emplace(callee).first;
-    auto rangeHelpersIt = state.RangeReturnHelpers.find(call);
-    auto hasAnyRangeHelper = [&](llvm::StringRef name) {
-      if (rangeHelpersIt == state.RangeReturnHelpers.end()) {
-        return false;
-      }
-      for (const RangeReturnHelper &helper : rangeHelpersIt->second) {
-        auto unitIt = units.find(helper.Range.Global);
-        if (unitIt != units.end() && unitIt->second.Name == name) {
-          return true;
-        }
-      }
-      return false;
-    };
-    // 读证据：只有"调用后状态"占位被实际读取（有 use）才算。第一遍对每个
-    // ABI 输出寄存器都会生成占位（callRangeValue），没被读的占位只是死值，
-    // 不能当成"该寄存器是返回寄存器"的证据。
-    auto hasLiveReadEvidence = [&](llvm::StringRef name) {
-      if (rangeHelpersIt == state.RangeReturnHelpers.end()) {
-        return false;
-      }
-      for (const RangeReturnHelper &helper : rangeHelpersIt->second) {
-        if (helper.Helper == nullptr || helper.Helper->use_empty()) {
-          continue;
-        }
-        auto unitIt = units.find(helper.Range.Global);
-        if (unitIt != units.end() && unitIt->second.Name == name) {
-          return true;
-        }
-      }
-      return false;
-    };
-    const KnownExternalPrototype *known =
-        knownExternalPrototype(prototypes, callee->getName());
-    // arity 推断产物（MaxReturnRegisters = UINT_MAX，见
-    // inferUnknownExternalCallsiteShapes）没有可信返回形状，返回槽推断和
-    // 完全未知外部走同一套保守规则；只有内置/JSON 原型才按
-    // MaxReturnRegisters 上限补槽。
-    const bool trustedReturns =
-        known != nullptr &&
-        known->MaxReturnRegisters != std::numeric_limits<unsigned>::max();
-    const std::optional<unsigned> maxReturnRegisters =
-        trustedReturns
-            ? std::optional<unsigned>(known->NoReturn ? 0
-                                                      : known->MaxReturnRegisters)
-            : std::nullopt;
-
-    // A typed return is the complete trusted prototype.  Post-call register
-    // placeholders are clobber bookkeeping and must not append RAX (or another
-    // ABI output) to an explicitly selected XMM/ST0 return.
-    if (known != nullptr && known->TypedReturn) {
-      continue;
-    }
-
-    auto addReturnSlot = [&](const RegisterUnit &unit, bool floatSlot) {
-      if (signatureHasReturnForRegister(shapeIt->second, unit)) {
-        return;
-      }
-      std::optional<NativeSignatureSlot> slot =
-          floatSlot ? floatReturnSlotForUnit(unit, units, abi)
-                    : integerReturnSlotForUnit(unit, abi);
-      if (slot) {
-        shapeIt->second.Returns.push_back(*slot);
-      }
-    };
-
-    if (trustedReturns) {
-      unsigned returnIndex = 0;
-      for (const std::string &name : abi.OutputsInOrder) {
-        if (returnIndex >= *maxReturnRegisters) {
-          break;
-        }
-        if (!hasAnyRangeHelper(name)) {
-          ++returnIndex;
-          continue;
-        }
-        const RegisterUnit *unit = unitByName(units, name);
-        if (unit != nullptr) {
-          addReturnSlot(*unit, isFloatAbiOutputUnit(abi, name));
-        }
-        ++returnIndex;
-      }
-      continue;
-    }
-
-    // 未知外部（含 arity 推断产物）：SysV 下普通函数返回要么走整型
-    // （RAX，结构体可带 RDX 等），要么走浮点（XMM0 或 x87 ST0），浮点
-    // 返回和整型返回互斥，保守只取一类。具体规则见
-    // addConservativeUnknownReturnSlots()。
-    addConservativeUnknownReturnSlots(shapeIt->second, call->getType(), units,
-                                      abi, hasLiveReadEvidence);
-  }
-}
-
-bool isDirectSummaryClobberValue(const llvm::Value *value) {
-  auto *call = llvm::dyn_cast_or_null<llvm::CallBase>(value);
-  if (call == nullptr) {
-    return false;
-  }
-  llvm::Function *callee = call->getCalledFunction();
-  return callee != nullptr &&
-         callee->getName().starts_with("notdec.register.summary_clobber");
-}
-
-unsigned classifyValueSources(
-    const llvm::Value *value,
-    llvm::SmallPtrSetImpl<const llvm::Value *> &visiting) {
-  if (value == nullptr || !visiting.insert(value).second) {
-    return 0;
-  }
-  if (llvm::isa<llvm::PoisonValue>(value) ||
-      llvm::isa<llvm::UndefValue>(value)) {
-    return SourceUnknown;
-  }
-  if (isDirectSummaryClobberValue(value)) {
-    return SourceClobber;
-  }
-  if (auto *call = llvm::dyn_cast<llvm::CallBase>(value)) {
-    llvm::Function *callee = call->getCalledFunction();
-    if (callee != nullptr &&
-        (isNotDecOpaqueUnknownName(callee->getName()) ||
-         callee->getName().starts_with("notdec.register.vararg_unknown."))) {
-      return SourceUnknown;
-    }
-    return SourceReal;
-  }
-  if (auto *select = llvm::dyn_cast<llvm::SelectInst>(value)) {
-    return classifyValueSources(select->getTrueValue(), visiting) |
-           classifyValueSources(select->getFalseValue(), visiting);
-  }
-  auto *user = llvm::dyn_cast<llvm::User>(value);
-  if (user != nullptr &&
-      (llvm::isa<llvm::PHINode>(user) || llvm::isa<llvm::CastInst>(user) ||
-       llvm::isa<llvm::UnaryOperator>(user) ||
-       llvm::isa<llvm::BinaryOperator>(user))) {
-    unsigned sources = 0;
-    for (const llvm::Use &operand : user->operands()) {
-      sources |= classifyValueSources(operand.get(), visiting);
-    }
-    return sources;
-  }
-  return SourceReal;
-}
-
-unsigned classifyValueSources(const llvm::Value *value) {
-  llvm::SmallPtrSet<const llvm::Value *, 16> visiting;
-  return classifyValueSources(value, visiting);
-}
-
-bool mayDependOnSummaryClobberValue(const llvm::Value *value) {
-  return (classifyValueSources(value) & SourceClobber) != 0;
-}
-
-unsigned
-callsiteBoundArgPrefix(const std::vector<CallArgStoreBinding> &bindings) {
-  unsigned prefix = 0;
-  for (const CallArgStoreBinding &binding : bindings) {
-    if (binding.Index != prefix) {
-      break;
-    }
-    // A clobber helper means the register only came from a previous call's
-    // caller-clobbered state.  It is not strong evidence that this call really
-    // has that ABI argument.
-    if (mayDependOnSummaryClobberValue(binding.RegisterValue)) {
-      break;
-    }
-    ++prefix;
-  }
-  return prefix;
-}
-
-void refineIndirectCallsiteParamShapes(SignatureRewriteState &state) {
-  for (auto &[call, shape] : state.IndirectCallShapes) {
-    if (call == nullptr || call->getParent() == nullptr || shape.VarArg) {
-      continue;
-    }
-    auto bindingsIt = state.CallArgs.find(call);
-    unsigned finalArity = bindingsIt == state.CallArgs.end()
-                              ? 0
-                              : callsiteBoundArgPrefix(bindingsIt->second);
-    if (finalArity < shape.Params.size()) {
-      shape.Params.resize(finalArity);
-    }
-    if (bindingsIt == state.CallArgs.end()) {
-      continue;
-    }
-    bindingsIt->second.erase(
-        std::remove_if(bindingsIt->second.begin(), bindingsIt->second.end(),
-                       [&](const CallArgStoreBinding &binding) {
-                         return binding.Index >= finalArity;
-                       }),
-        bindingsIt->second.end());
-  }
-}
-
-void refineInternalStackParamShapes(SignatureRewriteState &state) {
-  for (auto &[function, shape] : state.Shapes) {
-    if (function == nullptr || function->isDeclaration()) {
-      continue;
-    }
-    auto firstStack = std::find_if(
-        shape.Params.begin(), shape.Params.end(),
-        [](const NativeSignatureSlot &slot) {
-          return slot.Kind == NativeSignatureSlotKind::IntegerStack;
-        });
-    if (firstStack == shape.Params.end()) {
-      continue;
-    }
-
-    unsigned finalArity = shape.Params.size();
-    bool hasDirectCall = false;
-    bool hasTailCall = false;
-    for (auto &[call, bindings] : state.CallArgs) {
-      if (call == nullptr || call->getCalledFunction() != function) {
-        continue;
-      }
-      hasDirectCall = true;
-      if (auto *callInst = llvm::dyn_cast<llvm::CallInst>(call);
-          callInst != nullptr && callInst->isTailCall()) {
-        hasTailCall = true;
-      }
-      finalArity = std::min(finalArity, callsiteBoundArgPrefix(bindings));
-    }
-    if (!hasDirectCall || finalArity >= shape.Params.size()) {
-      continue;
-    }
-    // Tail jumps preserve the caller's incoming stack slots.  Propagated
-    // wrapper stack params are likewise authoritative even though their own
-    // caller may be a normal call.
-    bool hasPreservedParam =
-        std::any_of(shape.Params.begin(), shape.Params.end(),
-                    [](const NativeSignatureSlot &slot) {
-                      return slot.PreserveParam && isStackSignatureSlot(slot);
-                    });
-    if (hasTailCall || hasPreservedParam) {
-      continue;
-    }
-    shape.Params.resize(finalArity);
-    for (auto &[call, bindings] : state.CallArgs) {
-      if (call == nullptr || call->getCalledFunction() != function) {
-        continue;
-      }
-      bindings.erase(std::remove_if(bindings.begin(), bindings.end(),
-                                    [&](const CallArgStoreBinding &binding) {
-                                      return binding.Index >= finalArity;
-                                    }),
-                     bindings.end());
-    }
-  }
-}
-
-void markSignatureCallArgStores(SignatureRewriteState &state,
-                                NativeRegisterEliminationSummary &summary) {
-  for (const auto &[call, bindings] : state.CallArgs) {
-    (void)call;
-    for (const CallArgStoreBinding &binding : bindings) {
-      if (binding.Store != nullptr &&
-          state.StoresToErase.insert(binding.Store).second) {
-        ++summary.CallArgStoresMarked;
-      }
-    }
-  }
-}
-
-std::map<llvm::Function *, SignatureShape> buildInitialSignatureShapes(
-    llvm::Module &module,
-    const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
-    const std::map<llvm::Function *, FunctionSummaryFacts> &summaryFacts,
-    const AbiFacts &abi, const NativeExternalPrototypeMap &prototypes,
-    bool abiForAllFunctions, const std::set<std::string> *forcedExternal,
-    const std::set<std::string> *forcedInternal,
-    const std::map<std::string, NativeSignaturePin> *pinnedSignatures,
-    bool allowMidRegisterParams) {
-  std::map<llvm::Function *, SignatureShape> shapes;
-  for (llvm::Function &function : module) {
-    // 内置 intrinsic（notdec.register.* 命名空间 + 历史前缀）不参与签名重写，
-    // 也就不会在调用点生成 summary_clobber 占位。
-    if (function.isIntrinsic() ||
-        function.getName().starts_with("notdec.register.") ||
-        isNativeRegisterBoundaryName(function.getName()) ||
-        isNotDecOpaqueUnknownName(function.getName()) ||
-        isNativeRegisterValueRangeName(function.getName()) ||
-        isNativeRegisterPartialReadName(function.getName()) ||
-        isNativeRegisterPartialWriteName(function.getName())) {
-      continue;
-    }
-    const KnownExternalPrototype *known =
-        function.isDeclaration()
-            ? nullptr
-            : knownExternalPrototype(prototypes, function.getName());
-    SignatureShape shape =
-        function.isDeclaration() || (known != nullptr && known->VarArg)
-            ? shapeForKnownExternal(function, units, abi, prototypes)
-            : shapeForInternalFunction(
-                  function, units, summaryFacts, abi,
-                  abiConventionFor(function, abiForAllFunctions,
-                                   forcedExternal, forcedInternal),
-                  allowMidRegisterParams);
-    if (pinnedSignatures != nullptr) {
-      auto pinnedIt = pinnedSignatures->find(function.getName().str());
-      if (pinnedIt != pinnedSignatures->end()) {
-        // 用户钉死的签名：参数/返回槽完全按声明来，不再看 summary 推断。
-        SignatureShape pinnedShape;
-        pinnedShape.VarArg = shape.VarArg;
-        pinnedShape.MaxArgs = shape.MaxArgs;
-        for (const NativeRegisterSlotSpec &spec : pinnedIt->second.Params) {
-          if (std::optional<NativeSignatureSlot> slot =
-                  explicitRegisterSlot(spec, units, module)) {
-            pinnedShape.Params.push_back(*slot);
-          }
-        }
-        for (const NativeRegisterSlotSpec &spec : pinnedIt->second.Returns) {
-          if (std::optional<NativeSignatureSlot> slot =
-                  explicitRegisterSlot(spec, units, module)) {
-            pinnedShape.Returns.push_back(*slot);
-          }
-        }
-        shape = std::move(pinnedShape);
-      }
-    }
-    if (!shape.Params.empty() || !shape.Returns.empty() || shape.VarArg) {
-      shapes.emplace(&function, std::move(shape));
-    }
-  }
-  return shapes;
-}
-
-bool isStackSignatureSlot(const NativeSignatureSlot &slot) {
-  return slot.Kind == NativeSignatureSlotKind::IntegerStack ||
-         slot.Kind == NativeSignatureSlotKind::FloatStack;
-}
-
-bool sameStackSignatureSlot(const NativeSignatureSlot &lhs,
-                            const NativeSignatureSlot &rhs) {
-  return lhs.StackSpace == rhs.StackSpace &&
-         lhs.StackOffset == rhs.StackOffset &&
-         lhs.StackSize == rhs.StackSize;
-}
-
-void propagateTailCallStackParams(llvm::Module &module,
-                                  SignatureRewriteState &state) {
-  bool changed = true;
-  while (changed) {
-    changed = false;
-    for (llvm::Function &caller : module) {
-      if (caller.isDeclaration()) {
-        continue;
-      }
-      auto callerIt = state.Shapes.find(&caller);
-      if (callerIt == state.Shapes.end()) {
-        continue;
-      }
-      for (llvm::Instruction &inst : llvm::instructions(caller)) {
-        auto *call = llvm::dyn_cast<llvm::CallInst>(&inst);
-        if (call == nullptr || !call->isTailCall()) {
-          continue;
-        }
-        llvm::Function *callee = call->getCalledFunction();
-        if (callee == nullptr || callee == &caller) {
-          continue;
-        }
-        auto calleeIt = state.Shapes.find(callee);
-        if (calleeIt == state.Shapes.end()) {
-          continue;
-        }
-        for (const NativeSignatureSlot &calleeSlot : calleeIt->second.Params) {
-          if (!isStackSignatureSlot(calleeSlot)) {
-            continue;
-          }
-          auto existing = std::find_if(
-              callerIt->second.Params.begin(), callerIt->second.Params.end(),
-              [&](const NativeSignatureSlot &slot) {
-                return isStackSignatureSlot(slot) &&
-                       sameStackSignatureSlot(slot, calleeSlot);
-              });
-          if (existing != callerIt->second.Params.end()) {
-            if (!existing->PreserveParam) {
-              existing->PreserveParam = true;
-              changed = true;
-            }
-            continue;
-          }
-          NativeSignatureSlot propagated = calleeSlot;
-          propagated.PreserveParam = true;
-          callerIt->second.Params.push_back(std::move(propagated));
-          changed = true;
-        }
-      }
-    }
-  }
-}
-
-const SignatureShape *shapeForCall(const SignatureRewriteState &state,
-                                   const llvm::CallBase &call) {
-  if (llvm::Function *callee = call.getCalledFunction()) {
-    auto shapeIt = state.Shapes.find(callee);
-    return shapeIt == state.Shapes.end() ? nullptr : &shapeIt->second;
-  }
-  auto shapeIt =
-      state.IndirectCallShapes.find(const_cast<llvm::CallBase *>(&call));
-  return shapeIt == state.IndirectCallShapes.end() ? nullptr : &shapeIt->second;
-}
-
-llvm::Value *extractReturnRange(llvm::IRBuilder<> &builder,
-                                const SignatureShape &shape, llvm::Value &call,
-                                const RegisterRangeKey &range);
-
-llvm::Value *buildReturnValue(llvm::IRBuilder<> &builder,
-                              const SignatureShape &shape,
-                              const std::vector<llvm::Value *> &values);
-
-bool runPostRewriteInstCombine(llvm::Module &module) {
-  llvm::LoopAnalysisManager loopAnalysis;
-  llvm::FunctionAnalysisManager functionAnalysis;
-  llvm::CGSCCAnalysisManager cgsccAnalysis;
-  llvm::ModuleAnalysisManager moduleAnalysis;
-
-  llvm::PassBuilder builder;
-  builder.registerModuleAnalyses(moduleAnalysis);
-  builder.registerCGSCCAnalyses(cgsccAnalysis);
-  builder.registerFunctionAnalyses(functionAnalysis);
-  builder.registerLoopAnalyses(loopAnalysis);
-  builder.crossRegisterProxies(loopAnalysis, functionAnalysis, cgsccAnalysis,
-                               moduleAnalysis);
-
-  if (const char *dumpDir = std::getenv("NOTDEC_DUMP_PREINST")) {
-    static unsigned dumpCounter = 0;
-    std::string path = std::string(dumpDir) + "/preinst_" +
-                       std::to_string(dumpCounter++) + ".ll";
-    std::error_code ec;
-    llvm::raw_fd_ostream out(path, ec);
-    if (!ec) {
-      module.print(out, nullptr);
-    }
-  }
-  llvm::FunctionPassManager functionPasses;
-  functionPasses.addPass(llvm::InstCombinePass());
-  functionPasses.addPass(llvm::SimplifyCFGPass());
-  bool changed = false;
-  for (llvm::Function &function : module) {
-    if (!function.isDeclaration()) {
-      llvm::PreservedAnalyses preserved =
-          functionPasses.run(function, functionAnalysis);
-      changed |= !preserved.areAllPreserved();
-    }
-  }
-  return changed;
 }
 
 } // namespace notdec::bin2llvm

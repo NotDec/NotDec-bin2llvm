@@ -110,36 +110,11 @@ struct NativeInstCombineOptions {
   std::vector<NativeFunctionSelector> Exclude;
 };
 
-struct NativeRegisterEliminationConfig {
-  bool Sound = false;
-  bool ResidueRemoval = true;
-  bool PostRewriteInstCombine = true;
-  bool VarArgRecovery = true;
-  bool CollapseZeroExtension = true;
-  // 未被证明的变参槽实参落成调用点寄存器读而不是 vararg_unknown（默认关，见
-  // NativeRegisterEliminationOptions::UnprovenVarArgBareRead）。
-  bool UnprovenVarArgBareRead = true;
-  // 没有返回通道的调用后值落成调用点寄存器读（见
-  // NativeRegisterEliminationOptions::UncarriedClobberBareRead）。
-  bool UncarriedClobberBareRead = true;
-  // 返回槽的值只能来自"无法解析的 clobber"时落寄存器读，而不是 notdec.unknown
-  // （见 NativeRegisterEliminationOptions::ReturnBindingBareRead）。
-  bool ReturnBindingBareRead = true;
-  bool AbiForAllFunctions = false;
-  bool AttachMetadata = true;
-  // 原始路径 + 解析后的绝对路径（可能是同一个）。
-  std::string ExternalPrototypes;
-  std::string ResolvedExternalPrototypes;
-  std::string ExternalPrototypesSha256;
-  std::vector<std::string> IgnoredRegisters;
-};
-
-// 函数内局部 Range SSA（阶段 1）。见
-// logs/20261201-01-local-ssa-deferred-interface-plan.md。
+// 函数内局部 Range SSA（Phase 1）。
 struct NativeLocalRegisterSSAConfig {
   bool EnableVarArgRecovery = true;
   bool PrintSummary = false;
-  // 兼容旧 JSON 配置字段；Gen-7 单引擎路径忽略它（不再回退 legacy summary）。
+  // 兼容历史 JSON 配置字段，现行分析路径忽略它。
   bool UseLiveOutFacts = false;
   bool StandardSimplification = true;
   // 原始路径 + 解析后的绝对路径与内容 sha256（load 阶段填充）。
@@ -195,10 +170,8 @@ enum class NativeStageKind {
   InstCombine,
   StackFrameRewrite,
   LocalRegisterSSA,
-  BoundaryMaterialize,
   RegisterDemandAnalysis,
   RegisterInterfaceRewrite,
-  RegisterElimination,
   FunctionPointerPromotion,
   PostRewritePeephole,
   IROverride,
@@ -219,7 +192,6 @@ struct NativeStageConfig {
   NativeLocalRegisterSSAConfig LocalRegisterSSA;
   NativeRegisterDemandConfig RegisterDemand;
   NativeRegisterInterfaceRewriteConfig RegisterInterfaceRewrite;
-  NativeRegisterEliminationConfig RegisterElimination;
   NativeIROverrideOptions IROverride;
   NativeJumpTableSwitchIndexConfig JumpTableSwitchIndex;
   NativeRodataMaterializeConfig RodataMaterialize;

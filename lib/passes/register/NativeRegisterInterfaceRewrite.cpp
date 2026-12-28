@@ -24,6 +24,9 @@ InterfaceRewriter::InterfaceRewriter(llvm::Module &module,
 
 NativeRegisterInterfaceRewriteSummary InterfaceRewriter::run() {
   Summary = {};
+  if (Units.empty()) {
+    return Summary;
+  }
   // 不能在 rewriteInternalCalls() 读取传出栈实参之前删除未读帧槽 store：
   // fwrite/exit 的栈实参槽在函数内没有 load，唯一的读者在 callee 里。
   // 未逃逸帧槽的使用闭包由 NativeRegisterDemandAnalysis 负责；真正死掉的

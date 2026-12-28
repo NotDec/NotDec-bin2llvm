@@ -7,6 +7,7 @@
 #include "notdec-bin2llvm/core/PcodeToLLVM.h"
 #include "notdec-bin2llvm/core/SleighLift.h"
 #include "notdec-bin2llvm/passes/register/NativeRegisterFinalCleanup.h"
+#include "notdec-bin2llvm/passes/register/NativeRegisterValueSourceAudit.h"
 #include "notdec-bin2llvm/passes/register/RegisterReadProvenance.h"
 #include "notdec-bin2llvm/passes/register/NativeRegisterPostRewritePeephole.h"
 #include <chrono>
@@ -15,7 +16,6 @@
 #include "llvm/Support/Format.h"
 
 #include "notdec-bin2llvm/core/NativePipeline.h"
-#include "notdec-bin2llvm/passes/register/NativeRegisterElimination.h"
 
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/GlobalValue.h"
@@ -83,9 +83,8 @@ struct CliOptions {
   std::string MetricsJsonPath;
   // 改变 module 的配置全部走 --config；CLI 只负责输入、输出、诊断。
   std::string ConfigPath;
-  // 外部函数原型 JSON（与 pipeline 里 register-elimination 的
-  // external_prototypes 是同一个键/同一套 schema）。命令行给的路径覆盖配置里
-  // 的那一项，便于交互式迭代：只改这个文件重跑，不用维护整份 pipeline JSON。
+  // 外部函数原型 JSON（与 pipeline 里寄存器 stage 的 external_prototypes
+  // 是同一个键/同一套 schema）。命令行给的路径覆盖配置里的对应项，便于交互式迭代：
   std::string ExternalPrototypesPath;
   // 轻量语义提示 JSON：顶层 external_prototypes/functions/callsites 均可选，
   // 合并进配置，不需要复制整份 pipeline JSON。
@@ -626,22 +625,7 @@ bool writeSummaryJson(const notdec::bin2llvm::NativeProgramState &state,
   return true;
 }
 
-std::string tsvEscape(const std::string &text) {
-  std::string escaped;
-  escaped.reserve(text.size());
-  for (char ch : text) {
-    if (ch == '\t' || ch == '\n' || ch == '\r') {
-      escaped += ' ';
-    } else {
-      escaped += ch;
-    }
-  }
-  return escaped;
-}
-
-bool writeRegisterSSAWarnings(
-    const notdec::bin2llvm::NativeRegisterEliminationSummary &summary,
-    const std::string &path) {
+bool writeRegisterSSAWarnings(const std::string &path) {
   std::ofstream output(path);
   if (!output) {
     std::cerr << "failed to open register SSA warning file: " << path << '\n';
@@ -650,15 +634,6 @@ bool writeRegisterSSAWarnings(
 
   output << "function\tcallee\tregister\tkind\treason\tuses"
          << "\trange_offset\trange_width\n";
-  for (const notdec::bin2llvm::NativeRegisterEliminationWarning &warning :
-       summary.Warnings) {
-    output << tsvEscape(warning.FunctionName) << '\t'
-           << tsvEscape(warning.CalleeName) << '\t'
-           << tsvEscape(warning.RegisterName) << '\t'
-           << tsvEscape(warning.Kind) << '\t'
-           << tsvEscape(warning.Reason) << '\t' << warning.Uses << '\t'
-           << warning.RangeBitOffset << '\t' << warning.RangeBitWidth << '\n';
-  }
   return true;
 }
 
@@ -1440,12 +1415,6 @@ void applyExternalPrototypesPath(notdec::bin2llvm::NativeConfig &config,
       stage.RegisterInterfaceRewrite.ExternalPrototypesSha256 = sha256;
       applied = true;
       break;
-    case notdec::bin2llvm::NativeStageKind::RegisterElimination:
-      stage.RegisterElimination.ExternalPrototypes = path;
-      stage.RegisterElimination.ResolvedExternalPrototypes = path;
-      stage.RegisterElimination.ExternalPrototypesSha256 = sha256;
-      applied = true;
-      break;
     default:
       break;
     }
@@ -1588,8 +1557,7 @@ int main(int argc, char **argv) {
         return 1;
       }
       if (!options->RegisterSSAWarningPath.empty() &&
-          !writeRegisterSSAWarnings(pipeline.EliminationSummary,
-                                    options->RegisterSSAWarningPath)) {
+          !writeRegisterSSAWarnings(options->RegisterSSAWarningPath)) {
         return 1;
       }
       if (options->PrintRegisterSSASummary) {
@@ -1857,8 +1825,7 @@ int main(int argc, char **argv) {
       return 1;
     }
     if (!options->RegisterSSAWarningPath.empty() &&
-        !writeRegisterSSAWarnings(pipeline.EliminationSummary,
-                                  options->RegisterSSAWarningPath)) {
+        !writeRegisterSSAWarnings(options->RegisterSSAWarningPath)) {
       return 1;
     }
     if (options->PrintRegisterSSASummary) {

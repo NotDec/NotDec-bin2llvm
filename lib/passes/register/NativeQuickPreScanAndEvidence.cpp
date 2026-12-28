@@ -1,5 +1,4 @@
 #include "RegisterEliminationInternal.h"
-#include "RegisterSummaryInternal.h"
 
 #include "notdec-bin2llvm/intrinsics/NativeRegisterBoundary.h"
 
