@@ -4,6 +4,7 @@
 #include "notdec-bin2llvm/passes/stack/NativeStackCanaryCleanup.h"
 #include "notdec-bin2llvm/passes/stack/NativeStackAddress.h"
 
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/ValueHandle.h"
 
 namespace {
@@ -5572,6 +5573,392 @@ bool testDynamicGepNativeFrameIsNeverSplit() {
          verifyOk(module, "module failed verifier after dynamic GEP test");
 }
 
+enum class AlignedRetAddrSaveVariant {
+  Positive,
+  TopSlotLoaded,
+  CrossBlockTopSlotLoad,
+  NonZeroOffset,
+  TopSlotEscaped,
+  AllocaEscaped,
+  AllocaDynamicGepEscape,
+  NativeFrameAlloca,
+  CallBetweenSpAndRetLoad,
+  CallBetweenRetLoadAndStore,
+  TopSlotStoreBetweenRetLoadAndStore,
+  SpLoadWrongWidth,
+  StoreRspBeforeSpLoad,
+  AdjacentTopSlotEscaped,
+};
+
+struct AlignedRetAddrSaveFixture {
+  llvm::Function *Function = nullptr;
+  llvm::AllocaInst *Frame = nullptr;
+  llvm::AllocaInst *StackParamsLocal = nullptr;
+  llvm::SmallVector<llvm::StoreInst *, 4> StackParamsStores;
+  llvm::GlobalVariable *Rsp = nullptr;
+  llvm::Value *LocalPtr = nullptr;
+  llvm::Value *LocalIndexed = nullptr;
+  llvm::Value *TopSlot = nullptr;
+  llvm::LoadInst *RetLoad = nullptr;
+  llvm::IntToPtrInst *RetPtr = nullptr;
+  llvm::LoadInst *SpLoad = nullptr;
+  llvm::StoreInst *LocalStore = nullptr;
+  llvm::StoreInst *LocalDynamicStore = nullptr;
+  llvm::StoreInst *TopStore = nullptr;
+};
+
+// Replicate the MOVAPS/DRAP prologue shape from FUN_29c9e0: an aligned frame
+// whose offset-80 local buffer has both a ptrtoint escape and a dynamic GEP
+// index, plus an entry-block copy of [RSP_entry + 0] into the frame's top
+// pointer-width slot (offset 296).  The base instruction order follows the
+// real IR: entry RSP load -> aligned alloca -> native_frame.keep -> local
+// buffer operations -> inttoptr -> retLoad -> top-slot store.
+AlignedRetAddrSaveFixture buildAlignedRetAddrSaveFixture(
+    llvm::Module &module, AlignedRetAddrSaveVariant variant) {
+  llvm::LLVMContext &context = module.getContext();
+  module.setDataLayout("e-p:64:64");
+  attachTestAbi(module);
+  llvm::Type *voidType = llvm::Type::getVoidTy(context);
+  llvm::Type *i8Type = llvm::Type::getInt8Ty(context);
+  llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::Type *ptrType = llvm::PointerType::get(context, 0);
+
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "aligned_retaddr_load_sink");
+  auto *consumerType = llvm::FunctionType::get(voidType, {i64Type}, false);
+  llvm::Function *consumer = llvm::Function::Create(
+      consumerType, llvm::GlobalValue::ExternalLinkage,
+      "aligned_escape_consumer", module);
+  auto *keepType = llvm::FunctionType::get(voidType, {ptrType}, false);
+  llvm::Function *keep = llvm::Function::Create(
+      keepType, llvm::GlobalValue::ExternalLinkage,
+      "notdec.register.native_frame.keep", module);
+
+  auto *fnType = llvm::FunctionType::get(voidType, {i64Type}, false);
+  llvm::Function *function = llvm::Function::Create(
+      fnType, llvm::GlobalValue::ExternalLinkage,
+      "aligned_retaddr_save_fn", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  function->getArg(0)->setName("idx");
+
+  // Replicate the FUN_29c9e0 entry-block prefix inserted by
+  // rewriteStackParamLoads: a local stack-parameter buffer initialized by
+  // constant GEP stores before the entry RSP register load.
+  llvm::AllocaInst *stackParamsLocal = builder.CreateAlloca(
+      llvm::ArrayType::get(i8Type, 40), nullptr, "stack_params.local");
+  stackParamsLocal->setAlignment(llvm::Align(16));
+  llvm::Value *paramsSlot0 = builder.CreateInBoundsGEP(
+      i8Type, stackParamsLocal, llvm::ConstantInt::get(i64Type, 0),
+      "stack_params.local.slot.ptr0");
+  llvm::Value *paramsSlot1 = builder.CreateInBoundsGEP(
+      i8Type, stackParamsLocal, llvm::ConstantInt::get(i64Type, 8),
+      "stack_params.local.slot.ptr1");
+  llvm::Value *paramsSlot24 = builder.CreateInBoundsGEP(
+      i8Type, stackParamsLocal, llvm::ConstantInt::get(i64Type, 24),
+      "stack_params.local.slot.ptr24");
+  llvm::StoreInst *paramsStore0 =
+      builder.CreateStore(function->getArg(0), paramsSlot0);
+  llvm::StoreInst *paramsStore1 =
+      builder.CreateStore(function->getArg(0), paramsSlot1);
+  llvm::StoreInst *paramsStore24 =
+      builder.CreateStore(function->getArg(0), paramsSlot24);
+
+  if (variant == AlignedRetAddrSaveVariant::StoreRspBeforeSpLoad) {
+    storeRegister(builder, rsp, llvm::ConstantInt::get(i64Type, 0x1000),
+                  "RSP");
+  }
+  llvm::LoadInst *spLoad = nullptr;
+  if (variant == AlignedRetAddrSaveVariant::SpLoadWrongWidth) {
+    spLoad = builder.CreateLoad(llvm::Type::getInt32Ty(context), rsp,
+                                "rsp.entry");
+    spLoad->setMetadata(
+        "notdec.register.access",
+        registerAccessMetadata(context, "RSP", 4));
+  } else {
+    spLoad = loadRegister(builder, rsp, "RSP", "rsp.entry");
+  }
+  const bool nativeFrame = variant == AlignedRetAddrSaveVariant::NativeFrameAlloca;
+  llvm::AllocaInst *frame = builder.CreateAlloca(
+      llvm::ArrayType::get(i8Type, 304), nullptr,
+      nativeFrame ? "notdec_stack.native" : "notdec_stack.aligned");
+  frame->setAlignment(llvm::Align(32));
+  builder.CreateCall(keep, {frame});
+
+  llvm::Value *localPtr = builder.CreateInBoundsGEP(
+      i8Type, frame, llvm::ConstantInt::get(i64Type, 80), "local.buffer");
+  llvm::Value *localIndexed = builder.CreateInBoundsGEP(
+      i8Type, localPtr, function->getArg(0), "local.indexed");
+  llvm::StoreInst *localStore = builder.CreateStore(
+      llvm::ConstantInt::get(i64Type, 0x1122334455667788ULL), localPtr);
+  llvm::Value *localEscapeInt =
+      builder.CreatePtrToInt(localPtr, i64Type, "local.buffer.int");
+
+  if (variant == AlignedRetAddrSaveVariant::CallBetweenSpAndRetLoad) {
+    builder.CreateCall(consumer,
+                       {llvm::ConstantInt::get(i64Type, 0)});
+  }
+
+  llvm::Value *topSlot = builder.CreateInBoundsGEP(
+      i8Type, frame, llvm::ConstantInt::get(i64Type, 296), "top.slot");
+
+  llvm::Value *sourceValue = spLoad;
+  if (variant == AlignedRetAddrSaveVariant::NonZeroOffset) {
+    sourceValue = builder.CreateAdd(
+        spLoad, llvm::ConstantInt::get(i64Type, 8), "rsp.plus8");
+  }
+  llvm::Value *sourcePtr =
+      builder.CreateIntToPtr(sourceValue, ptrType, "retaddr.ptr");
+  llvm::LoadInst *retLoad =
+      builder.CreateLoad(i64Type, sourcePtr, "retaddr");
+
+  if (variant == AlignedRetAddrSaveVariant::CallBetweenRetLoadAndStore) {
+    builder.CreateCall(consumer,
+                       {llvm::ConstantInt::get(i64Type, 0)});
+  }
+  if (variant ==
+      AlignedRetAddrSaveVariant::TopSlotStoreBetweenRetLoadAndStore) {
+    builder.CreateStore(llvm::ConstantInt::get(i64Type, 0), topSlot);
+  }
+  llvm::StoreInst *topStore = builder.CreateStore(retLoad, topSlot);
+
+  llvm::StoreInst *localDynamicStore = builder.CreateStore(
+      llvm::ConstantInt::get(i8Type, 0x5a), localIndexed);
+  builder.CreateCall(consumer, {localEscapeInt});
+
+  if (variant == AlignedRetAddrSaveVariant::TopSlotLoaded) {
+    llvm::LoadInst *topLoad =
+        builder.CreateLoad(i64Type, topSlot, "top.slot.loaded");
+    builder.CreateStore(topLoad, sink);
+  }
+  if (variant == AlignedRetAddrSaveVariant::TopSlotEscaped) {
+    llvm::Value *topPtr = builder.CreateInBoundsGEP(
+        i8Type, frame, llvm::ConstantInt::get(i64Type, 296),
+        "top.escape.ptr");
+    builder.CreateCall(
+        consumer,
+        {builder.CreatePtrToInt(topPtr, i64Type, "top.escape.int")});
+  }
+  if (variant == AlignedRetAddrSaveVariant::AdjacentTopSlotEscaped) {
+    // topOffset - 4 (topSlot is at offset 296 for a 304-byte frame).
+    llvm::Value *adjacentPtr = builder.CreateInBoundsGEP(
+        i8Type, frame, llvm::ConstantInt::get(i64Type, 292),
+        "adjacent.top.escape.ptr");
+    builder.CreateCall(
+        consumer,
+        {builder.CreatePtrToInt(adjacentPtr, i64Type,
+                                "adjacent.top.escape.int")});
+  }
+  if (variant == AlignedRetAddrSaveVariant::AllocaEscaped) {
+    builder.CreateCall(
+        consumer,
+        {builder.CreatePtrToInt(frame, i64Type, "frame.escape.int")});
+  }
+  if (variant == AlignedRetAddrSaveVariant::AllocaDynamicGepEscape) {
+    llvm::Value *frameDynamic = builder.CreateInBoundsGEP(
+        i8Type, frame, function->getArg(0), "frame.dynamic");
+    builder.CreateCall(
+        consumer,
+        {builder.CreatePtrToInt(frameDynamic, i64Type,
+                                "frame.dynamic.int")});
+  }
+  if (variant == AlignedRetAddrSaveVariant::CrossBlockTopSlotLoad) {
+    llvm::BasicBlock *topLoadBlock =
+        llvm::BasicBlock::Create(context, "top.load.block", function);
+    builder.CreateBr(topLoadBlock);
+    builder.SetInsertPoint(topLoadBlock);
+    llvm::LoadInst *topLoad = builder.CreateLoad(
+        i64Type, topSlot, "top.slot.cross.block.loaded");
+    builder.CreateStore(topLoad, sink);
+    builder.CreateRetVoid();
+  } else {
+    builder.CreateRetVoid();
+  }
+
+  AlignedRetAddrSaveFixture result;
+  result.Function = function;
+  result.Frame = frame;
+  result.StackParamsLocal = stackParamsLocal;
+  result.StackParamsStores = {paramsStore0, paramsStore1, paramsStore24};
+  result.Rsp = rsp;
+  result.LocalPtr = localPtr;
+  result.LocalIndexed = localIndexed;
+  result.TopSlot = topSlot;
+  result.RetLoad = retLoad;
+  result.RetPtr = llvm::dyn_cast<llvm::IntToPtrInst>(sourcePtr);
+  result.SpLoad = spLoad;
+  result.LocalStore = localStore;
+  result.LocalDynamicStore = localDynamicStore;
+  result.TopStore = topStore;
+  return result;
+}
+
+bool testAlignedFramePrologueReturnAddressSaveIsRemoved() {
+  llvm::LLVMContext context;
+  llvm::Module module("summary-ssa-aligned-retaddr-save", context);
+  AlignedRetAddrSaveFixture fixture = buildAlignedRetAddrSaveFixture(
+      module, AlignedRetAddrSaveVariant::Positive);
+  notdec::bin2llvm::NativeStackFrameCleanupOptions options;
+  options.StackPointerRegister = "RSP";
+  options.Registers = {"RSP"};
+  auto summary =
+      notdec::bin2llvm::runNativeStackFrameCleanup(module, options);
+
+  bool topStoreRemains = false;
+  bool localStoreRemains = false;
+  bool localDynamicStoreRemains = false;
+  bool stackParamsLocalPresent = false;
+  bool stackParamsStoresRemain = true;
+  unsigned loadCount = 0;
+  unsigned intToPtrCount = 0;
+  for (llvm::Instruction &inst : llvm::instructions(*fixture.Function)) {
+    if (&inst == fixture.StackParamsLocal) {
+      stackParamsLocalPresent = true;
+    }
+    if (auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+      topStoreRemains |=
+          store->getPointerOperand() == fixture.TopSlot &&
+          llvm::isa<llvm::LoadInst>(store->getValueOperand());
+      localStoreRemains |= store->getPointerOperand() == fixture.LocalPtr;
+      localDynamicStoreRemains |=
+          store->getPointerOperand() == fixture.LocalIndexed;
+      continue;
+    }
+    if (llvm::isa<llvm::LoadInst>(&inst)) {
+      ++loadCount;
+      continue;
+    }
+    if (llvm::isa<llvm::IntToPtrInst>(&inst)) {
+      ++intToPtrCount;
+    }
+  }
+  for (llvm::StoreInst *paramsStore : fixture.StackParamsStores) {
+    bool found = false;
+    for (llvm::Instruction &inst : llvm::instructions(*fixture.Function)) {
+      if (&inst != paramsStore) {
+        continue;
+      }
+      found = true;
+      auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(
+          paramsStore->getPointerOperand());
+      stackParamsStoresRemain &=
+          gep != nullptr &&
+          gep->getPointerOperand() == fixture.StackParamsLocal;
+      break;
+    }
+    stackParamsStoresRemain &= found;
+  }
+  return expect(!topStoreRemains,
+                "aligned prologue return-address save was not removed") &&
+         expect(localStoreRemains,
+                "escaped offset-80 local store did not survive cleanup") &&
+         expect(localDynamicStoreRemains,
+                "escaped offset-80 dynamic-indexed local store was removed") &&
+         expect(stackParamsLocalPresent &&
+                    stackParamsStoresRemain,
+                "stack_params.local initialization stores were affected") &&
+         expect(loadCount == 0,
+                "return-address or entry RSP load remained after cleanup") &&
+         expect(intToPtrCount == 0,
+                "dead inttoptr remained after return-address save cleanup") &&
+         expect(fixture.Rsp->use_empty(),
+                "dead @RSP register read was not cleaned up") &&
+         expect(summary.StackAllocaStoresRemoved >= 1,
+                "cleanup summary did not report the removed save store") &&
+         expect(summary.EscapedFrameStoresKept >= 1,
+                "cleanup summary did not report the kept escaped local store") &&
+         verifyOk(module,
+                  "module failed verifier after aligned retaddr save cleanup");
+}
+
+bool expectAlignedRetAddrSaveKept(llvm::StringRef moduleName,
+                                  AlignedRetAddrSaveVariant variant,
+                                  const char *message) {
+  llvm::LLVMContext context;
+  llvm::Module module(moduleName.str(), context);
+  AlignedRetAddrSaveFixture fixture =
+      buildAlignedRetAddrSaveFixture(module, variant);
+  notdec::bin2llvm::NativeStackFrameCleanupOptions options;
+  options.StackPointerRegister = "RSP";
+  options.Registers = {"RSP"};
+  auto summary =
+      notdec::bin2llvm::runNativeStackFrameCleanup(module, options);
+  bool topStoreRemains = false;
+  for (llvm::Instruction &inst : llvm::instructions(*fixture.Function)) {
+    if (auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+      if (store->getPointerOperand() == fixture.TopSlot &&
+          llvm::isa<llvm::LoadInst>(store->getValueOperand())) {
+        topStoreRemains = true;
+      }
+    }
+  }
+  return expect(topStoreRemains, message) &&
+         expect(summary.EscapedFrameStoresKept >= 1,
+                "negative case did not count the kept escaped store") &&
+         verifyOk(module,
+                  "module failed verifier after aligned retaddr save negative test");
+}
+
+bool testAlignedFramePrologueReturnAddressSaveNegativeCases() {
+  bool ok = true;
+  ok &= expectAlignedRetAddrSaveKept(
+      "summary-ssa-aligned-retaddr-loaded",
+      AlignedRetAddrSaveVariant::TopSlotLoaded,
+      "loaded top save slot must keep the prologue return-address store");
+  ok &= expectAlignedRetAddrSaveKept(
+      "summary-ssa-aligned-retaddr-cross-block-loaded",
+      AlignedRetAddrSaveVariant::CrossBlockTopSlotLoad,
+      "cross-block top-slot load must keep the prologue return-address store");
+  ok &= expectAlignedRetAddrSaveKept(
+      "summary-ssa-aligned-retaddr-rsp-plus8",
+      AlignedRetAddrSaveVariant::NonZeroOffset,
+      "non-zero [RSP_entry + 8] source must not be treated as return address");
+  ok &= expectAlignedRetAddrSaveKept(
+      "summary-ssa-aligned-retaddr-top-escape",
+      AlignedRetAddrSaveVariant::TopSlotEscaped,
+      "escaping the top save slot pointer must keep the save store");
+  ok &= expectAlignedRetAddrSaveKept(
+      "summary-ssa-aligned-retaddr-alloca-escape",
+      AlignedRetAddrSaveVariant::AllocaEscaped,
+      "escaping the whole aligned frame must keep the save store");
+  ok &= expectAlignedRetAddrSaveKept(
+      "summary-ssa-aligned-retaddr-alloca-dynamic-gep",
+      AlignedRetAddrSaveVariant::AllocaDynamicGepEscape,
+      "dynamic GEP straight from the aligned frame must keep the save store");
+  ok &= expectAlignedRetAddrSaveKept(
+      "summary-ssa-native-retaddr-save",
+      AlignedRetAddrSaveVariant::NativeFrameAlloca,
+      "plain native frame must not match the aligned-frame return-address save");
+  ok &= expectAlignedRetAddrSaveKept(
+      "summary-ssa-aligned-retaddr-call-before-retload",
+      AlignedRetAddrSaveVariant::CallBetweenSpAndRetLoad,
+      "ordinary call between spLoad and retLoad must keep the save store");
+  ok &= expectAlignedRetAddrSaveKept(
+      "summary-ssa-aligned-retaddr-call-after-retload",
+      AlignedRetAddrSaveVariant::CallBetweenRetLoadAndStore,
+      "ordinary call between retLoad and top-slot store must keep the save store");
+  ok &= expectAlignedRetAddrSaveKept(
+      "summary-ssa-aligned-retaddr-top-store-after-retload",
+      AlignedRetAddrSaveVariant::TopSlotStoreBetweenRetLoadAndStore,
+      "top-slot store between retLoad and save store must keep the save store");
+  ok &= expectAlignedRetAddrSaveKept(
+      "summary-ssa-aligned-retaddr-sp-load-wrong-width",
+      AlignedRetAddrSaveVariant::SpLoadWrongWidth,
+      "non-pointer-width entry RSP load must keep the save store");
+  ok &= expectAlignedRetAddrSaveKept(
+      "summary-ssa-aligned-retaddr-store-rsp-before-sp-load",
+      AlignedRetAddrSaveVariant::StoreRspBeforeSpLoad,
+      "store to @RSP before the entry RSP load must keep the save store");
+  ok &= expectAlignedRetAddrSaveKept(
+      "summary-ssa-aligned-retaddr-adjacent-top-escape",
+      AlignedRetAddrSaveVariant::AdjacentTopSlotEscaped,
+      "ptrtoint escape at topOffset - 4 must keep the save store");
+  return ok;
+}
+
 } // namespace
 
 int main() {
@@ -5655,5 +6042,7 @@ int main() {
   ok &= testNonEscapingNativeFrameOverlappingSlotKeptInFrame();
   ok &= testEscapingNativeFrameIsNeverSplit();
   ok &= testDynamicGepNativeFrameIsNeverSplit();
+  ok &= testAlignedFramePrologueReturnAddressSaveIsRemoved();
+  ok &= testAlignedFramePrologueReturnAddressSaveNegativeCases();
   return ok ? 0 : 1;
 }

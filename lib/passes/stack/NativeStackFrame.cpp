@@ -11,6 +11,7 @@
 #include "llvm/ADT/APInt.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/CFG.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DataLayout.h"
@@ -3419,10 +3420,443 @@ bool stackAllocaConstantOffset(llvm::Value *pointer,
     if (!gep->accumulateConstantOffset(layout, byteOffset)) {
       return false;
     }
-    accumulated += byteOffset.getSExtValue();
+    std::optional<int64_t> signedOffset = byteOffset.trySExtValue();
+    if (!signedOffset) {
+      return false;
+    }
+    int64_t next = 0;
+    if (__builtin_add_overflow(accumulated, *signedOffset, &next)) {
+      return false;
+    }
+    accumulated = next;
     current = gep->getPointerOperand()->stripPointerCasts();
   }
   return false;
+}
+
+// Strip only pointer-preserving cast instructions.  Unlike stripPointerCasts()
+// this deliberately does not walk through GEPs, so a [RSP_entry + 8] argument
+// slot can never be mistaken for [RSP_entry + 0].
+llvm::Value *stripPointerCastInstructions(llvm::Value *value) {
+  while (value != nullptr) {
+    if (auto *cast = llvm::dyn_cast<llvm::BitCastInst>(value)) {
+      value = cast->getOperand(0);
+      continue;
+    }
+    if (auto *cast = llvm::dyn_cast<llvm::AddrSpaceCastInst>(value)) {
+      value = cast->getOperand(0);
+      continue;
+    }
+    break;
+  }
+  return value;
+}
+
+bool storeWritesStackPointerRegister(const llvm::StoreInst &store,
+                                     llvm::StringRef stackPointerRegister) {
+  if (isRegisterAccess(store, stackPointerRegister)) {
+    return true;
+  }
+  auto *global = llvm::dyn_cast<llvm::GlobalVariable>(
+      store.getPointerOperand()->stripPointerCasts());
+  return global != nullptr && global->hasMetadata("notdec.register") &&
+         registerName(*global) == stackPointerRegister;
+}
+
+bool isNativeFrameKeepCall(const llvm::Instruction &instruction) {
+  auto *call = llvm::dyn_cast<llvm::CallBase>(&instruction);
+  if (call == nullptr) {
+    return false;
+  }
+  llvm::Function *callee = call->getCalledFunction();
+  return callee != nullptr &&
+         callee->getName() == "notdec.register.native_frame.keep";
+}
+
+// A store into the entry block between the entry-SP load and the return
+// address load is only harmless when it provably cannot touch
+// [RSP_entry + 0].  Register stores and stack alloca slots outside the aligned
+// frame's top save slot are local; everything else is treated as aliasing.
+bool storeMayCoverEntryReturnAddressSlot(
+    llvm::StoreInst &store, const llvm::AllocaInst &alignedAlloca,
+    uint64_t frameBytes, uint64_t ptrSize, const llvm::DataLayout &layout) {
+  llvm::Value *pointer = store.getPointerOperand()->stripPointerCasts();
+  if (auto *global = llvm::dyn_cast<llvm::GlobalVariable>(pointer)) {
+    return !global->hasMetadata("notdec.register");
+  }
+  if (auto *otherAlloca = llvm::dyn_cast_or_null<llvm::AllocaInst>(
+          llvm::getUnderlyingObject(store.getPointerOperand()))) {
+    if (otherAlloca != &alignedAlloca) {
+      // Independent LLVM local objects (for example the stack_params.local
+      // buffer inserted by rewriteStackParamLoads and its constant GEP
+      // initialization stores) are disjoint from the aligned frame's
+      // [RSP_entry + 0] slot.
+      return false;
+    }
+  }
+  llvm::AllocaInst *base = stackAllocaBase(store.getPointerOperand());
+  if (base == nullptr) {
+    return true;
+  }
+  int64_t offset = 0;
+  if (!stackAllocaConstantOffset(store.getPointerOperand(), base, offset) ||
+      offset < 0) {
+    return true;
+  }
+  if (base != &alignedAlloca) {
+    // Native/shadow frames are modeled as disjoint local objects relative to
+    // the aligned frame's top return-address slot.
+    return false;
+  }
+  llvm::TypeSize storeSize =
+      layout.getTypeStoreSize(store.getValueOperand()->getType());
+  if (storeSize.isScalable()) {
+    return true;
+  }
+  uint64_t bytes = storeSize.getFixedValue();
+  if (bytes == 0) {
+    return false;
+  }
+  uint64_t unsignedOffset = static_cast<uint64_t>(offset);
+  if (unsignedOffset >= frameBytes) {
+    return true;
+  }
+  if (bytes > std::numeric_limits<uint64_t>::max() - unsignedOffset) {
+    return true;
+  }
+  uint64_t topOffset = frameBytes - ptrSize;
+  return unsignedOffset + bytes > topOffset;
+}
+
+bool storeWritesAlignedFrameTopSlot(
+    llvm::StoreInst &store, const llvm::AllocaInst &alignedAlloca,
+    uint64_t frameBytes, uint64_t ptrSize, const llvm::DataLayout &layout) {
+  if (stackAllocaBase(store.getPointerOperand()) != &alignedAlloca) {
+    return false;
+  }
+  int64_t offset = 0;
+  if (!stackAllocaConstantOffset(store.getPointerOperand(), &alignedAlloca,
+                                 offset) ||
+      offset < 0) {
+    return true;
+  }
+  uint64_t unsignedOffset = static_cast<uint64_t>(offset);
+  if (unsignedOffset >= frameBytes) {
+    return true;
+  }
+  llvm::TypeSize storeSize =
+      layout.getTypeStoreSize(store.getValueOperand()->getType());
+  if (storeSize.isScalable()) {
+    return true;
+  }
+  uint64_t bytes = storeSize.getFixedValue();
+  if (bytes == 0) {
+    return false;
+  }
+  if (bytes > std::numeric_limits<uint64_t>::max() - unsignedOffset) {
+    return true;
+  }
+  uint64_t topOffset = frameBytes - ptrSize;
+  return unsignedOffset + bytes > topOffset;
+}
+
+// The aligned frame's top pointer-width slot holds a copy of the entry return
+// address for DWARF/unwinders.  Any pointer that directly escapes the whole
+// frame (offset 0), points at/above that top slot, is immediately adjacent to
+// it, or is derived through a dynamic GEP straight from the frame could
+// expose/overwrite it; reject the optimization accordingly.  Escaping a lower
+// local buffer (0 < offset <= topOffset - ptrSize, e.g. the offset-80 local
+// array in FUN_29c9e0) is tolerated, including its own dynamic GEP / ptrtoint /
+// call-argument uses, and native_frame.keep is not an escape.
+bool alignedFrameHasNoTopSlotEscape(llvm::AllocaInst &alloca,
+                                    uint64_t frameBytes, uint64_t ptrSize,
+                                    const llvm::DataLayout &layout) {
+  const uint64_t topOffset = frameBytes - ptrSize;
+  const unsigned indexBits = layout.getIndexTypeSizeInBits(alloca.getType());
+  struct WorkItem {
+    llvm::Value *Pointer = nullptr;
+    int64_t Offset = 0;
+  };
+  std::vector<WorkItem> worklist;
+  worklist.push_back({&alloca, 0});
+  llvm::SmallPtrSet<llvm::Value *, 32> visited;
+  // A pointer derived at 0 < offset <= topOffset - ptrSize points into a
+  // low-offset local object (for example the offset-80 local array in
+  // FUN_29c9e0).  Operations on such objects are local array operations even
+  // when they dynamically index, convert to an integer, or pass the pointer as
+  // a call argument.  Offsets outside this region (whole frame, negative,
+  // immediately adjacent to the top slot, or at/above it) still reject any
+  // escape because it could expose or overwrite the saved return address.
+  auto isLowLocalOffset = [&](int64_t offset) {
+    if (offset <= 0 || topOffset < ptrSize) {
+      return false;
+    }
+    return static_cast<uint64_t>(offset) <= topOffset - ptrSize;
+  };
+  while (!worklist.empty()) {
+    WorkItem item = worklist.back();
+    worklist.pop_back();
+    if (!visited.insert(item.Pointer).second) {
+      continue;
+    }
+    for (llvm::User *user : item.Pointer->users()) {
+      if (auto *load = llvm::dyn_cast<llvm::LoadInst>(user)) {
+        if (load->getPointerOperand() != item.Pointer) {
+          return false;
+        }
+        continue;
+      }
+      if (auto *store = llvm::dyn_cast<llvm::StoreInst>(user)) {
+        if (store->getValueOperand() == item.Pointer &&
+            !isLowLocalOffset(item.Offset)) {
+          return false;
+        }
+        if (store->getPointerOperand() == item.Pointer ||
+            store->getValueOperand() == item.Pointer) {
+          continue;
+        }
+        return false;
+      }
+      if (auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(user)) {
+        if (gep->getPointerOperand() != item.Pointer) {
+          return false;
+        }
+        llvm::APInt delta(indexBits, 0);
+        if (!gep->accumulateConstantOffset(layout, delta)) {
+          if (isLowLocalOffset(item.Offset)) {
+            continue;
+          }
+          return false;
+        }
+        std::optional<int64_t> signedDelta = delta.trySExtValue();
+        if (!signedDelta) {
+          return false;
+        }
+        int64_t nextOffset = 0;
+        if (__builtin_add_overflow(item.Offset, *signedDelta, &nextOffset)) {
+          return false;
+        }
+        worklist.push_back({gep, nextOffset});
+        continue;
+      }
+      if (auto *cast = llvm::dyn_cast<llvm::BitCastInst>(user)) {
+        if (cast->getOperand(0) != item.Pointer) {
+          return false;
+        }
+        worklist.push_back({cast, item.Offset});
+        continue;
+      }
+      if (auto *cast = llvm::dyn_cast<llvm::AddrSpaceCastInst>(user)) {
+        if (cast->getOperand(0) != item.Pointer) {
+          return false;
+        }
+        worklist.push_back({cast, item.Offset});
+        continue;
+      }
+      if (auto *call = llvm::dyn_cast<llvm::CallBase>(user)) {
+        if (isNativeFrameKeepCall(*call) &&
+            call->getCalledOperand() != item.Pointer) {
+          continue;
+        }
+        if (!isLowLocalOffset(item.Offset)) {
+          return false;
+        }
+        continue;
+      }
+      if (auto *ptrToInt = llvm::dyn_cast<llvm::PtrToIntInst>(user)) {
+        if (ptrToInt->getOperand(0) != item.Pointer ||
+            !isLowLocalOffset(item.Offset)) {
+          return false;
+        }
+        continue;
+      }
+      return false;
+    }
+  }
+  return true;
+}
+
+// Match the DRAP prologue return-address save GCC/Clang emits for an AVX
+// 32/64-byte aligned frame: load [RSP_entry + 0], then store that value into
+// the top pointer-width slot of notdec_stack.aligned for DWARF/unwinders.  The
+// function body never reads that slot, so it may be dropped even when the
+// escaped frame keeps its other content stores.  Every guard below is strict:
+// any deviation abandons the match.
+bool isAlignedFramePrologueReturnAddressSave(
+    const llvm::StoreInst &store, const llvm::AllocaInst &alloca,
+    llvm::StringRef stackPointerRegister, const llvm::DataLayout &layout) {
+  llvm::StoreInst &mutableStore = const_cast<llvm::StoreInst &>(store);
+  llvm::AllocaInst &mutableAlloca = const_cast<llvm::AllocaInst &>(alloca);
+  if (stackPointerRegister.empty() || !alloca.hasName() ||
+      !alloca.getName().starts_with("notdec_stack.aligned")) {
+    return false;
+  }
+  llvm::Function *function = mutableStore.getFunction();
+  if (function == nullptr || function->isDeclaration() ||
+      mutableStore.getParent() == nullptr ||
+      mutableStore.getParent() != &function->getEntryBlock() ||
+      mutableStore.isVolatile() || mutableStore.isAtomic()) {
+    return false;
+  }
+  std::optional<uint64_t> frameBytesOpt = byteArrayAllocaSize(mutableAlloca);
+  if (!frameBytesOpt) {
+    return false;
+  }
+  uint64_t frameBytes = *frameBytesOpt;
+  unsigned ptrSize = layout.getPointerSize();
+  if ((ptrSize != 4 && ptrSize != 8) || frameBytes < ptrSize) {
+    return false;
+  }
+  llvm::Type *valueType = mutableStore.getValueOperand()->getType();
+  if (!valueType->isIntegerTy()) {
+    return false;
+  }
+  llvm::TypeSize valueStoreSize = layout.getTypeStoreSize(valueType);
+  if (valueStoreSize.isScalable() ||
+      valueStoreSize.getFixedValue() != ptrSize) {
+    return false;
+  }
+  int64_t storeOffset = 0;
+  if (!stackAllocaConstantOffset(mutableStore.getPointerOperand(), &alloca,
+                                 storeOffset) ||
+      storeOffset < 0 ||
+      static_cast<uint64_t>(storeOffset) != frameBytes - ptrSize) {
+    return false;
+  }
+  llvm::Value *storePointer = mutableStore.getPointerOperand();
+  if (auto *storeGep = llvm::dyn_cast<llvm::GetElementPtrInst>(
+          storePointer->stripPointerCasts())) {
+    for (llvm::User *user : storeGep->users()) {
+      if (auto *load = llvm::dyn_cast<llvm::LoadInst>(user)) {
+        if (load->getPointerOperand()->stripPointerCasts() == storeGep) {
+          continue;
+        }
+        return false;
+      }
+      if (auto *otherStore = llvm::dyn_cast<llvm::StoreInst>(user)) {
+        if (otherStore->getPointerOperand()->stripPointerCasts() == storeGep &&
+            otherStore->getValueOperand() != storeGep) {
+          continue;
+        }
+        return false;
+      }
+      return false;
+    }
+  }
+  auto *retLoad =
+      llvm::dyn_cast<llvm::LoadInst>(mutableStore.getValueOperand());
+  if (retLoad == nullptr || retLoad->isVolatile() || retLoad->isAtomic() ||
+      retLoad->getParent() != mutableStore.getParent() ||
+      !retLoad->hasOneUse() || retLoad->user_back() != &mutableStore) {
+    return false;
+  }
+  if (!retLoad->getType()->isIntegerTy()) {
+    return false;
+  }
+  llvm::TypeSize retLoadSize = layout.getTypeStoreSize(retLoad->getType());
+  if (retLoadSize.isScalable() || retLoadSize.getFixedValue() != ptrSize) {
+    return false;
+  }
+  llvm::Value *retPointer =
+      stripPointerCastInstructions(retLoad->getPointerOperand());
+  auto *intToPtr = llvm::dyn_cast_or_null<llvm::IntToPtrInst>(retPointer);
+  if (intToPtr == nullptr) {
+    return false;
+  }
+  auto *spLoad = llvm::dyn_cast<llvm::LoadInst>(intToPtr->getOperand(0));
+  if (spLoad == nullptr || spLoad->isVolatile() || spLoad->isAtomic() ||
+      spLoad->getParent() != &function->getEntryBlock()) {
+    return false;
+  }
+  if (!spLoad->getType()->isIntegerTy()) {
+    return false;
+  }
+  llvm::TypeSize spLoadSize = layout.getTypeStoreSize(spLoad->getType());
+  if (spLoadSize.isScalable() || spLoadSize.getFixedValue() != ptrSize) {
+    return false;
+  }
+  auto *spGlobal = llvm::dyn_cast<llvm::GlobalVariable>(
+      spLoad->getPointerOperand()->stripPointerCasts());
+  if (spGlobal == nullptr || !spGlobal->hasMetadata("notdec.register") ||
+      registerName(*spGlobal) != stackPointerRegister) {
+    return false;
+  }
+  bool sawSpLoad = false;
+  bool sawRetLoad = false;
+  for (llvm::Instruction &inst : *mutableStore.getParent()) {
+    if (&inst == &mutableStore) {
+      break;
+    }
+    if (&inst == spLoad) {
+      if (sawSpLoad) {
+        return false;
+      }
+      sawSpLoad = true;
+      continue;
+    }
+    if (&inst == retLoad) {
+      if (!sawSpLoad || sawRetLoad) {
+        return false;
+      }
+      sawRetLoad = true;
+      continue;
+    }
+    if (!sawSpLoad) {
+      if (llvm::isa<llvm::CallBase>(&inst) &&
+          !isNativeFrameKeepCall(inst)) {
+        return false;
+      }
+      if (llvm::isa<llvm::AtomicRMWInst>(&inst) ||
+          llvm::isa<llvm::AtomicCmpXchgInst>(&inst)) {
+        return false;
+      }
+      if (auto *write = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+        if (storeWritesStackPointerRegister(*write, stackPointerRegister) ||
+            storeMayCoverEntryReturnAddressSlot(*write, mutableAlloca,
+                                                frameBytes, ptrSize, layout)) {
+          return false;
+        }
+      }
+      continue;
+    }
+    if (!sawRetLoad) {
+      if (llvm::isa<llvm::CallBase>(&inst) &&
+          !isNativeFrameKeepCall(inst)) {
+        return false;
+      }
+      if (llvm::isa<llvm::AtomicRMWInst>(&inst) ||
+          llvm::isa<llvm::AtomicCmpXchgInst>(&inst)) {
+        return false;
+      }
+      if (auto *write = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+        if (storeWritesStackPointerRegister(*write, stackPointerRegister) ||
+            storeMayCoverEntryReturnAddressSlot(*write, mutableAlloca,
+                                                frameBytes, ptrSize, layout)) {
+          return false;
+        }
+      }
+      continue;
+    }
+    if (llvm::isa<llvm::CallBase>(&inst) &&
+        !isNativeFrameKeepCall(inst)) {
+      return false;
+    }
+    if (llvm::isa<llvm::AtomicRMWInst>(&inst) ||
+        llvm::isa<llvm::AtomicCmpXchgInst>(&inst)) {
+      return false;
+    }
+    if (auto *write = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+      if (storeWritesAlignedFrameTopSlot(*write, mutableAlloca, frameBytes,
+                                         ptrSize, layout)) {
+        return false;
+      }
+    }
+  }
+  if (!sawSpLoad || !sawRetLoad) {
+    return false;
+  }
+  return alignedFrameHasNoTopSlotEscape(mutableAlloca, frameBytes, ptrSize,
+                                        layout);
 }
 
 bool constantCarriesFunctionAddress(llvm::Constant *constant) {
@@ -3630,7 +4064,13 @@ bool stackAllocaStoreIsLoaded(llvm::StoreInst &store,
 }
 
 void cleanupStackAllocaAccesses(llvm::Function &function,
+                                llvm::StringRef stackPointerRegister,
                                 NativeStackFrameCleanupSummary &summary) {
+  if (function.getParent() == nullptr) {
+    return;
+  }
+  const llvm::DataLayout &layout =
+      function.getParent()->getDataLayout();
   const std::set<llvm::AllocaInst *> escaped = collectEscapedStackAllocas(function);
   summary.EscapedStackObjects += escaped.size();
   bool changed = true;
@@ -3690,18 +4130,65 @@ void cleanupStackAllocaAccesses(llvm::Function &function,
     for (llvm::StoreInst *store : stackStores) {
       // An escaped frame can be read by a callee, so its content stores are
       // never dead.  Pure register spills keep the plain liveness rule: they
-      // are caller/callee register bookkeeping, not frame content.
+      // are caller/callee register bookkeeping, not frame content.  The DRAP
+      // prologue return-address save into the aligned frame's top slot is also
+      // compiler bookkeeping for DWARF/unwinders and may be dropped even when
+      // a lower local buffer in the same escaped frame is address-taken.
       llvm::AllocaInst *alloca = stackAllocaBase(store->getPointerOperand());
+      llvm::LoadInst *retLoad = nullptr;
       if (alloca != nullptr && escaped.count(alloca) != 0 &&
           !valueIsRegisterSpill(store->getValueOperand())) {
-        ++summary.EscapedFrameStoresKept;
-        continue;
+        if (!isAlignedFramePrologueReturnAddressSave(
+                *store, *alloca, stackPointerRegister, layout)) {
+          ++summary.EscapedFrameStoresKept;
+          continue;
+        }
+        if (stackAllocaStoreIsLoaded(*store, stackLoads)) {
+          ++summary.EscapedFrameStoresKept;
+          continue;
+        }
+        retLoad = llvm::dyn_cast<llvm::LoadInst>(store->getValueOperand());
       }
       if (store->getParent() != nullptr && !store->isVolatile() &&
           !store->isAtomic() && !stackAllocaStoreIsLoaded(*store, stackLoads)) {
         eraseInstructionOnly(*store);
         ++summary.StackAllocaStoresRemoved;
         changed = true;
+        if (retLoad != nullptr && retLoad->getParent() != nullptr &&
+            retLoad->use_empty() && !retLoad->isVolatile() &&
+            !retLoad->isAtomic()) {
+          llvm::Value *pointer = retLoad->getPointerOperand();
+          eraseInstructionOnly(*retLoad);
+          while (pointer != nullptr) {
+            if (auto *cast = llvm::dyn_cast<llvm::BitCastInst>(pointer)) {
+              if (!cast->use_empty()) {
+                break;
+              }
+              llvm::Value *operand = cast->getOperand(0);
+              eraseInstructionOnly(*cast);
+              pointer = operand;
+              continue;
+            }
+            if (auto *cast =
+                    llvm::dyn_cast<llvm::AddrSpaceCastInst>(pointer)) {
+              if (!cast->use_empty()) {
+                break;
+              }
+              llvm::Value *operand = cast->getOperand(0);
+              eraseInstructionOnly(*cast);
+              pointer = operand;
+              continue;
+            }
+            break;
+          }
+          if (auto *intToPtr =
+                  llvm::dyn_cast_or_null<llvm::IntToPtrInst>(pointer)) {
+            if (intToPtr->getParent() != nullptr &&
+                intToPtr->use_empty()) {
+              eraseInstructionOnly(*intToPtr);
+            }
+          }
+        }
       }
     }
 
@@ -4863,7 +5350,8 @@ runNativeStackFrameCleanup(llvm::Module &module,
     summary.FramePointerLoadsReplaced +=
         rewriteSummary.FramePointerLoadsReplaced;
     cleanupRegisterBookkeeping(function, options.Registers, summary);
-    cleanupStackAllocaAccesses(function, summary);
+    cleanupStackAllocaAccesses(function, options.StackPointerRegister,
+                               summary);
     cleanupRegisterBookkeeping(function, options.Registers, summary);
     splitNonEscapingNativeStackSlots(function, summary);
   }
