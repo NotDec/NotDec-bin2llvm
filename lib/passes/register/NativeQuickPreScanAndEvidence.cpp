@@ -1797,9 +1797,25 @@ collectLocalSsaExternalCallsiteEvidence(
         slotEvidence.Origin =
             projectOrigin(flags, slot.Float, topLevelOtherEntry,
                           forwardedEntryLike, explicitCopy);
-        if (slotEvidence.Origin ==
-                NativeRegisterCallsiteValueOrigin::ForwardedEntry &&
-            allExplicitCopy) {
+        // 32 位零扩展显式恢复：函数先把 32 位入口实参保存到 callee-saved
+        // 寄存器，跨调用后再用 `mov %r14d, %edi` 恢复到 RDI。此时 RDI 被拆成
+        // 两段显式拷贝 call_in：`RDI[0:32] = RDI.entry[0:32]`（只看到
+        // SawEntry）与 `RDI[32:32] = i32 0`（只看到 SawLocal），因此
+        // projectOrigin 会返回 Mixed。但整槽已被完整显式写回（低位入口值 +
+        // 高位零扩展），应视为本地定义实参而不是真正的混合值。
+        // 安全护栏：
+        //   - fullyCovered：仅部分位被显式写、其余位未覆盖时不能提升；
+        //   - allExplicitCopy：覆盖该槽的所有 call_in 都必须是显式拷贝；
+        //   - !flags.SawCallOut：值链中含 call clobber 的路径不能提升；
+        //   - (!slot.Float || flags.SawFloatDef)：浮点槽必须看到 float_write
+        //     或浮点定义，避免整数 movq 打包进 XMM 被误判为浮点实参。
+        const bool fullyExplicitZeroExtendRestore =
+            fullyCovered && allExplicitCopy && !flags.SawCallOut &&
+            (!slot.Float || flags.SawFloatDef) &&
+            (slotEvidence.Origin ==
+                 NativeRegisterCallsiteValueOrigin::ForwardedEntry ||
+             slotEvidence.Origin == NativeRegisterCallsiteValueOrigin::Mixed);
+        if (fullyExplicitZeroExtendRestore) {
           slotEvidence.Origin =
               NativeRegisterCallsiteValueOrigin::LocalDefinition;
           explicitCopy = true;

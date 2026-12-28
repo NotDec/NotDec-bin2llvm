@@ -6848,6 +6848,323 @@ bool testLocalSsaExternalCallsiteEvidenceDrivesInferExternalAndIndirect() {
                    "module failed verifier after evidence inference test");
 }
 
+// 外部未知调用（类似 faccessat）：RDI 经 callee-saved 32 位零扩展显式恢复，
+// 拆成 `RDI[0:32]=entry` + `RDI[32:32]=0` 两段 explicit_copy call_in；RSI 经
+// callee-saved 64 位显式恢复，RDX=2、RCX=512。evidence 必须提升为
+// LocalDefinition(ExplicitCopy+ForwardedEntryLike)，推断完整 4 参而非 0 参。
+bool testLocalSsaEvidenceExplicitCopyZeroExtendExternalCall() {
+  llvm::LLVMContext context;
+  llvm::Module module("local-ssa-evidence-zeroext-external", context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAbiWithInputs(module, {"RDI", "RSI", "RDX", "RCX"});
+  llvm::Type *i32Type = llvm::Type::getInt32Ty(context);
+  llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rsi = createRegisterGlobal(module, "RSI");
+  llvm::GlobalVariable *rdx = createRegisterGlobal(module, "RDX");
+  llvm::GlobalVariable *rcx = createRegisterGlobal(module, "RCX");
+  llvm::Function *external = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage,
+      "zeroext_external_faccessat_like", module);
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "zeroext_external_caller", module);
+  llvm::CallInst *call = nullptr;
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", caller));
+    llvm::Value *entryRdi = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, rdi,
+        i64Type, 64, 0, nullptr, "RDI.entry");
+    llvm::Value *entryRsi = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, rsi,
+        i64Type, 64, 0, nullptr, "RSI.entry");
+    llvm::CallInst *rdiLo = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn, rdi,
+        i32Type, 32, 0, builder.CreateTrunc(entryRdi, i32Type, "rdi.lo32"),
+        "RDI.call_in", 1);
+    rdiLo->setMetadata("notdec.register.explicit_copy",
+                       llvm::MDNode::get(context, {}));
+    llvm::CallInst *rdiHi = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn, rdi,
+        i32Type, 32, 32, llvm::ConstantInt::get(i32Type, 0), "RDI.call_in", 1);
+    rdiHi->setMetadata("notdec.register.explicit_copy",
+                       llvm::MDNode::get(context, {}));
+    llvm::CallInst *rsiRestore = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn, rsi,
+        i64Type, 64, 0, entryRsi, "RSI.call_in", 1);
+    rsiRestore->setMetadata("notdec.register.explicit_copy",
+                            llvm::MDNode::get(context, {}));
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn, rdx,
+        i64Type, 64, 0, llvm::ConstantInt::get(i64Type, 2), "RDX.call_in", 1);
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn, rcx,
+        i64Type, 64, 0, llvm::ConstantInt::get(i64Type, 512), "RCX.call_in", 1);
+    call = builder.CreateCall(voidType, external);
+    notdec::bin2llvm::setNativeRegisterCallsiteId(*call, 1);
+    builder.CreateRetVoid();
+  }
+
+  std::vector<notdec::bin2llvm::NativeRegisterCallInputSlot> slots;
+  slots.push_back(makeTestEvidenceRegSlot("RDI"));
+  slots.push_back(makeTestEvidenceRegSlot("RSI"));
+  slots.push_back(makeTestEvidenceRegSlot("RDX"));
+  slots.push_back(makeTestEvidenceRegSlot("RCX"));
+  notdec::bin2llvm::LocalSsaCallsiteEvidenceOptions options;
+  options.EvidenceSlots = &slots;
+  notdec::bin2llvm::RegisterUnitMap units =
+      notdec::bin2llvm::collectRegisterUnits(module);
+  notdec::bin2llvm::AbiFacts abi =
+      notdec::bin2llvm::collectAbiFacts(module, units);
+  std::vector<notdec::bin2llvm::NativeRegisterExternalCallsite> callsites =
+      notdec::bin2llvm::collectLocalSsaExternalCallsiteEvidence(module, units,
+                                                                abi, options);
+
+  bool ok = true;
+  using Origin = notdec::bin2llvm::NativeRegisterCallsiteValueOrigin;
+  const auto *evidence = findLocalSsaCallsiteEvidence(callsites, call);
+  ok &= expect(evidence != nullptr,
+               "zero-ext external callsite evidence missing");
+  if (evidence != nullptr) {
+    const auto *rdiSlot = findLocalSsaSlotEvidence(*evidence, "RDI");
+    const auto *rsiSlot = findLocalSsaSlotEvidence(*evidence, "RSI");
+    ok &= expect(rdiSlot != nullptr &&
+                     rdiSlot->Origin == Origin::LocalDefinition &&
+                     rdiSlot->ExplicitCopy && rdiSlot->ForwardedEntryLike,
+                 "zero-extended RDI slot was not promoted to LocalDefinition");
+    ok &= expect(rsiSlot != nullptr &&
+                     rsiSlot->Origin == Origin::LocalDefinition &&
+                     rsiSlot->ExplicitCopy && rsiSlot->ForwardedEntryLike,
+                 "explicitly restored RSI slot was not promoted");
+  }
+
+  notdec::bin2llvm::NativeRegisterSummary summary;
+  summary.ExternalCallsites = callsites;
+  notdec::bin2llvm::NativeExternalPrototypeMap prototypes;
+  std::vector<notdec::bin2llvm::NativeRegisterEliminationWarning> warnings;
+  (void)notdec::bin2llvm::inferExternalCallShapes(prototypes, summary, units,
+                                                  warnings, false);
+  auto prototypeIt = prototypes.find("zeroext_external_faccessat_like");
+  ok &= expect(prototypeIt != prototypes.end() &&
+                   prototypeIt->second.FixedArgs == 4 &&
+                   !prototypeIt->second.VarArg,
+               "zero-extended external call did not infer 4 fixed args");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after zero-ext external test");
+}
+
+// 间接调用（类似 careadlinkat）：RDI 经 32 位零扩展显式恢复 + RSI/RDX/RCX
+// 本地值，!notdec.indirect_inputs 推理必须给出完整 4 参而非空列表。
+bool testLocalSsaEvidenceExplicitCopyZeroExtendIndirectCall() {
+  llvm::LLVMContext context;
+  llvm::Module module("local-ssa-evidence-zeroext-indirect", context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAbiWithInputs(module, {"RDI", "RSI", "RDX", "RCX"});
+  llvm::Type *i32Type = llvm::Type::getInt32Ty(context);
+  llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rsi = createRegisterGlobal(module, "RSI");
+  llvm::GlobalVariable *rdx = createRegisterGlobal(module, "RDX");
+  llvm::GlobalVariable *rcx = createRegisterGlobal(module, "RCX");
+  auto *targetSlot = new llvm::GlobalVariable(
+      module, ptrType, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "zeroext_indirect_target");
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "zeroext_indirect_caller", module);
+  llvm::CallInst *call = nullptr;
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", caller));
+    llvm::Value *target =
+        builder.CreateLoad(ptrType, targetSlot, "indirect.target");
+    llvm::Value *entryRdi = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, rdi,
+        i64Type, 64, 0, nullptr, "RDI.entry");
+    llvm::CallInst *rdiLo = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn, rdi,
+        i32Type, 32, 0, builder.CreateTrunc(entryRdi, i32Type, "rdi.lo32"),
+        "RDI.call_in", 1);
+    rdiLo->setMetadata("notdec.register.explicit_copy",
+                       llvm::MDNode::get(context, {}));
+    llvm::CallInst *rdiHi = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn, rdi,
+        i32Type, 32, 32, llvm::ConstantInt::get(i32Type, 0), "RDI.call_in", 1);
+    rdiHi->setMetadata("notdec.register.explicit_copy",
+                       llvm::MDNode::get(context, {}));
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn, rsi,
+        i64Type, 64, 0, llvm::ConstantInt::get(i64Type, 0x11), "RSI.call_in",
+        1);
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn, rdx,
+        i64Type, 64, 0, llvm::ConstantInt::get(i64Type, 0x22), "RDX.call_in",
+        1);
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn, rcx,
+        i64Type, 64, 0, llvm::ConstantInt::get(i64Type, 0x33), "RCX.call_in",
+        1);
+    call = builder.CreateCall(voidType, target);
+    notdec::bin2llvm::setNativeRegisterCallsiteId(*call, 1);
+    builder.CreateRetVoid();
+  }
+
+  std::vector<notdec::bin2llvm::NativeRegisterCallInputSlot> slots;
+  slots.push_back(makeTestEvidenceRegSlot("RDI"));
+  slots.push_back(makeTestEvidenceRegSlot("RSI"));
+  slots.push_back(makeTestEvidenceRegSlot("RDX"));
+  slots.push_back(makeTestEvidenceRegSlot("RCX"));
+  notdec::bin2llvm::LocalSsaCallsiteEvidenceOptions options;
+  options.EvidenceSlots = &slots;
+  notdec::bin2llvm::RegisterUnitMap units =
+      notdec::bin2llvm::collectRegisterUnits(module);
+  notdec::bin2llvm::AbiFacts abi =
+      notdec::bin2llvm::collectAbiFacts(module, units);
+  std::vector<notdec::bin2llvm::NativeRegisterExternalCallsite> callsites =
+      notdec::bin2llvm::collectLocalSsaExternalCallsiteEvidence(module, units,
+                                                                abi, options);
+
+  bool ok = true;
+  using Origin = notdec::bin2llvm::NativeRegisterCallsiteValueOrigin;
+  const auto *evidence = findLocalSsaCallsiteEvidence(callsites, call);
+  ok &= expect(evidence != nullptr && evidence->Indirect,
+               "zero-ext indirect callsite evidence missing");
+  if (evidence != nullptr) {
+    const auto *rdiSlot = findLocalSsaSlotEvidence(*evidence, "RDI");
+    ok &= expect(rdiSlot != nullptr &&
+                     rdiSlot->Origin == Origin::LocalDefinition &&
+                     rdiSlot->ExplicitCopy && rdiSlot->ForwardedEntryLike,
+                 "zero-extended indirect RDI slot was not promoted");
+  }
+
+  notdec::bin2llvm::NativeRegisterSummary summary;
+  summary.ExternalCallsites = callsites;
+  std::map<const llvm::CallBase *,
+           std::vector<notdec::bin2llvm::NativeRegisterCallInputSlot>>
+      indirectInputs;
+  notdec::bin2llvm::inferIndirectCallInputs(summary, indirectInputs);
+  auto indirectIt = indirectInputs.find(call);
+  ok &= expect(indirectIt != indirectInputs.end() &&
+                   indirectIt->second.size() == 4 &&
+                   indirectIt->second[0].UnitName == "RDI" &&
+                   indirectIt->second[1].UnitName == "RSI" &&
+                   indirectIt->second[2].UnitName == "RDX" &&
+                   indirectIt->second[3].UnitName == "RCX",
+               "zero-extended indirect call did not infer RDI,RSI,RDX,RCX");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after zero-ext indirect test");
+}
+
+// 负向护栏：Mixed 槽若值链含 call clobber（SawCallOut），或浮点槽没有
+// float_write/浮点定义标记，都不能被提升为 LocalDefinition。
+bool testLocalSsaEvidenceExplicitCopyZeroExtendGuards() {
+  llvm::LLVMContext context;
+  llvm::Module module("local-ssa-evidence-zeroext-guards", context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAbiWithInputs(module, {"RDI"});
+  llvm::Type *i32Type = llvm::Type::getInt32Ty(context);
+  llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *xmm0 = createRegisterGlobal(module, "XMM0");
+  llvm::Function *clobberExternal = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage,
+      "zeroext_guard_clobber_ext", module);
+  llvm::Function *targetExternal = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage,
+      "zeroext_guard_target_ext", module);
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "zeroext_guard_caller", module);
+  llvm::CallInst *targetCall = nullptr;
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", caller));
+    llvm::Value *entryRdi = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, rdi,
+        i64Type, 64, 0, nullptr, "RDI.entry");
+    llvm::Value *clobberedRdi =
+        notdec::bin2llvm::createNativeRegisterBoundary(
+            builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallOut,
+            rdi, i64Type, 64, 0, llvm::ConstantInt::get(i64Type, 0),
+            "RDI.call_out", 1);
+    llvm::CallInst *clobberCall = builder.CreateCall(voidType, clobberExternal);
+    notdec::bin2llvm::setNativeRegisterCallsiteId(*clobberCall, 1);
+
+    // RDI: 低位入口值 + 高位来自被外部调用 clobber 的 call_out。
+    llvm::CallInst *rdiLo = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn, rdi,
+        i32Type, 32, 0, builder.CreateTrunc(entryRdi, i32Type, "rdi.lo32"),
+        "RDI.call_in", 2);
+    rdiLo->setMetadata("notdec.register.explicit_copy",
+                       llvm::MDNode::get(context, {}));
+    llvm::CallInst *rdiHi = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn, rdi,
+        i32Type, 32, 32,
+        builder.CreateTrunc(clobberedRdi, i32Type, "rdi.hi32"), "RDI.call_in",
+        2);
+    rdiHi->setMetadata("notdec.register.explicit_copy",
+                       llvm::MDNode::get(context, {}));
+
+    // XMM0: 两段整数显式拷贝填满 64 位槽，但没有 float_write 标记。
+    llvm::CallInst *xmmLo = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn, xmm0,
+        i32Type, 32, 0, builder.CreateTrunc(entryRdi, i32Type, "xmm.lo32"),
+        "XMM0.call_in", 2);
+    xmmLo->setMetadata("notdec.register.explicit_copy",
+                       llvm::MDNode::get(context, {}));
+    llvm::CallInst *xmmHi = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn, xmm0,
+        i32Type, 32, 32, llvm::ConstantInt::get(i32Type, 0), "XMM0.call_in",
+        2);
+    xmmHi->setMetadata("notdec.register.explicit_copy",
+                       llvm::MDNode::get(context, {}));
+
+    targetCall = builder.CreateCall(voidType, targetExternal);
+    notdec::bin2llvm::setNativeRegisterCallsiteId(*targetCall, 2);
+    builder.CreateRetVoid();
+  }
+
+  std::vector<notdec::bin2llvm::NativeRegisterCallInputSlot> slots;
+  slots.push_back(makeTestEvidenceRegSlot("RDI"));
+  slots.push_back(makeTestEvidenceRegSlot("XMM0", 0, 64, true));
+  notdec::bin2llvm::LocalSsaCallsiteEvidenceOptions options;
+  options.EvidenceSlots = &slots;
+  notdec::bin2llvm::RegisterUnitMap units =
+      notdec::bin2llvm::collectRegisterUnits(module);
+  notdec::bin2llvm::AbiFacts abi =
+      notdec::bin2llvm::collectAbiFacts(module, units);
+  std::vector<notdec::bin2llvm::NativeRegisterExternalCallsite> callsites =
+      notdec::bin2llvm::collectLocalSsaExternalCallsiteEvidence(module, units,
+                                                                abi, options);
+
+  bool ok = true;
+  using Origin = notdec::bin2llvm::NativeRegisterCallsiteValueOrigin;
+  const auto *evidence = findLocalSsaCallsiteEvidence(callsites, targetCall);
+  ok &= expect(evidence != nullptr, "guard callsite evidence missing");
+  if (evidence != nullptr) {
+    const auto *rdiSlot = findLocalSsaSlotEvidence(*evidence, "RDI");
+    const auto *xmmSlot = findLocalSsaSlotEvidence(*evidence, "XMM0");
+    ok &= expect(rdiSlot != nullptr && rdiSlot->Origin == Origin::Mixed &&
+                     !rdiSlot->ExplicitCopy,
+                 "call-clobber Mixed RDI slot was wrongly promoted");
+    ok &= expect(xmmSlot != nullptr && xmmSlot->Origin == Origin::Mixed &&
+                     !xmmSlot->ExplicitCopy,
+                 "float slot without float_write was wrongly promoted");
+  }
+  return ok &&
+         verifyOk(module, "module failed verifier after zero-ext guard test");
+}
+
 // CPython 3 层 type-slot 派发：`*( *( *(RDI+8) + 80 ) + 0 )` 载入目标指针到
 // RDX 后 `call rdx`，RSI 是未写透传入口值。目标指针被间接调用本身消费，
 // RDX 槽必须标 ConsumedLocal；间接调用只推断 1 参 [RDI]，绝不拉出 RSI/RDX。
@@ -9855,6 +10172,9 @@ int main() {
   ok &= testQuickRegisterPreScanModRefAndRecursiveScc();
   ok &= testLocalSsaExternalCallsiteEvidenceOriginClassification();
   ok &= testLocalSsaExternalCallsiteEvidenceDrivesInferExternalAndIndirect();
+  ok &= testLocalSsaEvidenceExplicitCopyZeroExtendExternalCall();
+  ok &= testLocalSsaEvidenceExplicitCopyZeroExtendIndirectCall();
+  ok &= testLocalSsaEvidenceExplicitCopyZeroExtendGuards();
   ok &= testIndirectCallTargetRegisterMarkedConsumedLocal();
   ok &= testIndirectCallExplicitCopyTargetMarkedConsumedLocal();
   ok &= testPruneUnselectedLocalCallInsRemovesOnlyExtraSlots();
