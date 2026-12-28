@@ -916,6 +916,429 @@ bool testBuiltinLibcPrototypeTableGaps() {
                 "builtin regfree prototype should have no return registers");
 }
 
+using PrototypeValueType =
+    notdec::bin2llvm::NativeExternalPrototype::ValueType;
+
+// 联合 ABI：4 个浮点输入 + 6 个整数输入，XMM0/RAX 双输出。用于核对
+// ldexp/frexp/modf/sincos 这类 int/float 混合参数原型的精确槽位。
+void attachPrototypeSlotTestAbi(llvm::Module &module) {
+  notdec::bin2llvm::NativeAbiSpec abi;
+  abi.PrototypeName = "__prototype_slot_test";
+  abi.StackPointerRegister = "RSP";
+  abi.StackPointerSpace = "register";
+
+  for (unsigned index = 0; index < 4; ++index) {
+    notdec::bin2llvm::NativeAbiParamEntry input;
+    input.MinSize = 4;
+    input.MaxSize = 8;
+    input.MetaType = "float";
+    input.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+    input.Storage.Name = "XMM" + std::to_string(index) + "_Qa";
+    abi.Inputs.push_back(input);
+  }
+  for (llvm::StringRef name : {"RDI", "RSI", "RDX", "RCX", "R8", "R9"}) {
+    notdec::bin2llvm::NativeAbiParamEntry input;
+    input.MinSize = 1;
+    input.MaxSize = 8;
+    input.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+    input.Storage.Name = name.str();
+    abi.Inputs.push_back(input);
+  }
+
+  notdec::bin2llvm::NativeAbiParamEntry floatOutput;
+  floatOutput.MinSize = 4;
+  floatOutput.MaxSize = 8;
+  floatOutput.MetaType = "float";
+  floatOutput.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+  floatOutput.Storage.Name = "XMM0_Qa";
+  abi.Outputs.push_back(floatOutput);
+  notdec::bin2llvm::NativeAbiParamEntry integerOutput;
+  integerOutput.MinSize = 1;
+  integerOutput.MaxSize = 8;
+  integerOutput.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+  integerOutput.Storage.Name = "RAX";
+  abi.Outputs.push_back(integerOutput);
+
+  for (llvm::StringRef name : {"RAX", "XMM0", "XMM1", "XMM2", "XMM3"}) {
+    notdec::bin2llvm::NativeAbiEffect killed;
+    killed.Kind = notdec::bin2llvm::NativeAbiEffectKind::KilledByCall;
+    killed.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+    killed.Storage.Name = name.str();
+    abi.Effects.push_back(killed);
+  }
+  notdec::bin2llvm::attachNativeAbiMetadata(module, abi);
+}
+
+llvm::Type *prototypeSlotLlvmType(llvm::LLVMContext &context,
+                                  const llvm::DataLayout &dataLayout,
+                                  PrototypeValueType type) {
+  using VT = PrototypeValueType;
+  switch (type) {
+  case VT::I8:
+    return llvm::Type::getInt8Ty(context);
+  case VT::I32:
+    return llvm::Type::getInt32Ty(context);
+  case VT::I64:
+    return llvm::Type::getInt64Ty(context);
+  case VT::PointerSized:
+    return llvm::IntegerType::get(context, dataLayout.getPointerSizeInBits());
+  case VT::Float:
+    return llvm::Type::getFloatTy(context);
+  case VT::Double:
+    return llvm::Type::getDoubleTy(context);
+  case VT::LongDouble:
+    return llvm::Type::getX86_FP80Ty(context);
+  case VT::Vector128:
+    return llvm::IntegerType::get(context, 128);
+  }
+  return llvm::Type::getInt64Ty(context);
+}
+
+// 构造一个只写必要输入寄存器、调用声明为 void() 的外部函数的最小模块，
+// 跑三阶段中的 LocalSSA + InterfaceRewrite，断言被重写出的精确参数槽位：
+// 浮点参数依次走 XMM0..、整数/指针参数依次走 RDI/RSI..，未用到的输入
+// 寄存器（如 towlower 的 RSI）不得出现寄存器读。
+bool runPrototypeSlotRewriteCase(
+    const char *calleeName,
+    const std::vector<PrototypeValueType> &expectedParams,
+    std::optional<PrototypeValueType> expectedReturn) {
+  using VT = PrototypeValueType;
+  llvm::LLVMContext context;
+  llvm::Module module((std::string("prototype-slot-") + calleeName).c_str(),
+                      context);
+  module.setDataLayout("e-p:64:64");
+  attachPrototypeSlotTestAbi(module);
+
+  llvm::Type *zmmType = llvm::IntegerType::get(context, 512);
+  std::vector<llvm::GlobalVariable *> zmmRegisters;
+  for (unsigned index = 0; index < 4; ++index) {
+    zmmRegisters.push_back(createRegisterGlobal(
+        module, "ZMM" + std::to_string(index), zmmType, 4608 + 64 * index, 64));
+  }
+  const std::vector<std::string> integerRegisterNames = {
+      "RDI", "RSI", "RDX", "RCX", "R8", "R9"};
+  std::vector<llvm::GlobalVariable *> integerRegisters;
+  for (const std::string &name : integerRegisterNames) {
+    integerRegisters.push_back(createRegisterGlobal(module, name));
+  }
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  (void)createRegisterGlobal(module, "RSP");
+
+  unsigned floatCount = 0;
+  unsigned integerCount = 0;
+  for (VT type : expectedParams) {
+    if (type == VT::Float || type == VT::Double) {
+      ++floatCount;
+    } else {
+      ++integerCount;
+    }
+  }
+
+  auto *voidCalleeType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *callee = llvm::Function::Create(
+      voidCalleeType, llvm::GlobalValue::ExternalLinkage, calleeName, module);
+
+  llvm::Type *callerReturnType =
+      expectedReturn.has_value() ? llvm::Type::getInt64Ty(context)
+                                 : llvm::Type::getVoidTy(context);
+  auto *callerType = llvm::FunctionType::get(callerReturnType, {}, false);
+  std::string callerName = std::string(calleeName) + "_slot_caller";
+  llvm::Function *caller = llvm::Function::Create(
+      callerType, llvm::GlobalValue::ExternalLinkage, callerName, module);
+  llvm::BasicBlock *entry = llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::IRBuilder<> builder(entry);
+  for (unsigned index = 0; index < floatCount; ++index) {
+    storeRegister(builder, zmmRegisters[index],
+                  llvm::ConstantInt::get(zmmType, index + 1),
+                  "ZMM" + std::to_string(index));
+  }
+  for (unsigned index = 0; index < integerCount; ++index) {
+    storeRegister(builder, integerRegisters[index],
+                  llvm::ConstantInt::get(llvm::Type::getInt64Ty(context),
+                                         index + 1),
+                  integerRegisterNames[index]);
+  }
+  builder.CreateCall(voidCalleeType, callee);
+  if (!expectedReturn.has_value()) {
+    builder.CreateRetVoid();
+  } else if (*expectedReturn == VT::Double ||
+             *expectedReturn == VT::Float) {
+    llvm::Value *bits = builder.CreateTrunc(
+        loadRegister(builder, zmmRegisters[0], "ZMM0", "ret.bits"),
+        llvm::Type::getInt64Ty(context));
+    builder.CreateRet(bits);
+  } else {
+    llvm::Value *result = loadRegister(builder, rax, "RAX", "ret");
+    builder.CreateRet(result);
+  }
+
+  runThreePhaseRegisterElimination(module);
+
+  std::string prefix = std::string(calleeName) + ": ";
+  llvm::Function *rewritten = module.getFunction(calleeName);
+  llvm::Function *rewrittenCaller = module.getFunction(callerName);
+  bool ok = true;
+  ok &= expect(rewritten != nullptr && rewrittenCaller != nullptr,
+               (prefix + "rewritten function missing").c_str());
+  if (rewritten == nullptr || rewrittenCaller == nullptr) {
+    return false;
+  }
+
+  llvm::Type *expectedReturnType =
+      expectedReturn.has_value()
+          ? prototypeSlotLlvmType(context, module.getDataLayout(),
+                                  *expectedReturn)
+          : llvm::Type::getVoidTy(context);
+  std::vector<llvm::Type *> expectedParamTypes;
+  for (VT type : expectedParams) {
+    expectedParamTypes.push_back(
+        prototypeSlotLlvmType(context, module.getDataLayout(), type));
+  }
+  llvm::FunctionType *expectedType = llvm::FunctionType::get(
+      expectedReturnType, expectedParamTypes, false);
+  ok &= expect(rewritten->getFunctionType() == expectedType,
+               (prefix + "rewritten parameter/return slot type mismatch")
+                   .c_str());
+
+  llvm::CallInst *rewrittenCall = nullptr;
+  for (llvm::Instruction &inst : llvm::instructions(*rewrittenCaller)) {
+    if (auto *call = llvm::dyn_cast<llvm::CallInst>(&inst)) {
+      if (call->getCalledFunction() == rewritten) {
+        rewrittenCall = call;
+      }
+    }
+  }
+  ok &= expect(rewrittenCall != nullptr,
+               (prefix + "rewritten call missing").c_str());
+  if (rewrittenCall != nullptr) {
+    ok &= expect(rewrittenCall->arg_size() == expectedParams.size(),
+                 (prefix + "call argument count mismatch").c_str());
+    if (rewrittenCall->arg_size() == expectedParams.size()) {
+      for (unsigned index = 0; index < expectedParams.size(); ++index) {
+        ok &= expect(rewrittenCall->getArgOperand(index)->getType() ==
+                         expectedParamTypes[index],
+                     (prefix + "call argument slot type mismatch").c_str());
+      }
+    }
+    ok &= expect(rewrittenCall->getType() == expectedReturnType,
+                 (prefix + "call return slot type mismatch").c_str());
+  }
+  for (unsigned index = integerCount; index < integerRegisterNames.size();
+       ++index) {
+    ok &= expect(
+        !hasRegisterLoad(*rewrittenCaller, integerRegisterNames[index]),
+        (prefix + "unexpected register read from " +
+         integerRegisterNames[index])
+            .c_str());
+  }
+  return ok &&
+         verifyOk(module,
+                  (prefix + "module failed verifier after slot test").c_str());
+}
+
+bool testBuiltinC99AndPosixExternalPrototypes() {
+  using VT = PrototypeValueType;
+  const notdec::bin2llvm::NativeExternalPrototypeMap &prototypes =
+      notdec::bin2llvm::defaultNativeExternalPrototypes();
+  auto lookup = [&](const char *name) {
+    return notdec::bin2llvm::lookupNativeExternalPrototype(prototypes, name);
+  };
+  struct ExpectedPrototype {
+    const char *Name;
+    unsigned FixedArgs;
+    std::vector<VT> Params;
+    std::optional<VT> Return;
+    unsigned MaxReturnRegisters;
+  };
+  const ExpectedPrototype expected[] = {
+      // <wctype.h>
+      {"iswalnum", 1, {VT::I32}, VT::I32, 1},
+      {"iswalpha", 1, {VT::I32}, VT::I32, 1},
+      {"iswblank", 1, {VT::I32}, VT::I32, 1},
+      {"iswdigit", 1, {VT::I32}, VT::I32, 1},
+      {"iswgraph", 1, {VT::I32}, VT::I32, 1},
+      {"iswlower", 1, {VT::I32}, VT::I32, 1},
+      {"iswpunct", 1, {VT::I32}, VT::I32, 1},
+      {"iswspace", 1, {VT::I32}, VT::I32, 1},
+      {"iswupper", 1, {VT::I32}, VT::I32, 1},
+      {"iswxdigit", 1, {VT::I32}, VT::I32, 1},
+      {"towlower", 1, {VT::I32}, VT::I32, 1},
+      {"towupper", 1, {VT::I32}, VT::I32, 1},
+      {"wctype", 1, {VT::PointerSized}, VT::PointerSized, 1},
+      {"iswctype", 2, {VT::I32, VT::PointerSized}, VT::I32, 1},
+      {"wctrans", 1, {VT::PointerSized}, VT::PointerSized, 1},
+      {"towctrans", 2, {VT::I32, VT::PointerSized}, VT::I32, 1},
+      // <ctype.h>
+      {"isalnum", 1, {VT::I32}, VT::I32, 1},
+      {"isalpha", 1, {VT::I32}, VT::I32, 1},
+      {"isblank", 1, {VT::I32}, VT::I32, 1},
+      {"iscntrl", 1, {VT::I32}, VT::I32, 1},
+      {"isdigit", 1, {VT::I32}, VT::I32, 1},
+      {"isgraph", 1, {VT::I32}, VT::I32, 1},
+      {"islower", 1, {VT::I32}, VT::I32, 1},
+      {"isprint", 1, {VT::I32}, VT::I32, 1},
+      {"ispunct", 1, {VT::I32}, VT::I32, 1},
+      {"isspace", 1, {VT::I32}, VT::I32, 1},
+      {"isupper", 1, {VT::I32}, VT::I32, 1},
+      {"isxdigit", 1, {VT::I32}, VT::I32, 1},
+      // <wchar.h>
+      {"wcslen", 1, {VT::PointerSized}, VT::PointerSized, 1},
+      {"wcschr", 2, {VT::PointerSized, VT::I32}, VT::PointerSized, 1},
+      {"wcsrchr", 2, {VT::PointerSized, VT::I32}, VT::PointerSized, 1},
+      {"wcscmp", 2, {VT::PointerSized, VT::PointerSized}, VT::I32, 1},
+      {"wcsncmp",
+       3,
+       {VT::PointerSized, VT::PointerSized, VT::PointerSized},
+       VT::I32,
+       1},
+      {"wcscpy", 2, {VT::PointerSized, VT::PointerSized},
+       VT::PointerSized, 1},
+      {"wcsncpy",
+       3,
+       {VT::PointerSized, VT::PointerSized, VT::PointerSized},
+       VT::PointerSized,
+       1},
+      {"wcscat", 2, {VT::PointerSized, VT::PointerSized},
+       VT::PointerSized, 1},
+      {"wcsncat",
+       3,
+       {VT::PointerSized, VT::PointerSized, VT::PointerSized},
+       VT::PointerSized,
+       1},
+      {"wmemchr", 3, {VT::PointerSized, VT::I32, VT::PointerSized},
+       VT::PointerSized, 1},
+      {"wmemcmp",
+       3,
+       {VT::PointerSized, VT::PointerSized, VT::PointerSized},
+       VT::I32,
+       1},
+      {"wmemcpy",
+       3,
+       {VT::PointerSized, VT::PointerSized, VT::PointerSized},
+       VT::PointerSized,
+       1},
+      {"wmemmove",
+       3,
+       {VT::PointerSized, VT::PointerSized, VT::PointerSized},
+       VT::PointerSized,
+       1},
+      {"wmemset", 3, {VT::PointerSized, VT::I32, VT::PointerSized},
+       VT::PointerSized, 1},
+      {"wcswidth", 2, {VT::PointerSized, VT::PointerSized}, VT::I32, 1},
+      {"mblen", 2, {VT::PointerSized, VT::PointerSized}, VT::I32, 1},
+      {"mbstowcs",
+       3,
+       {VT::PointerSized, VT::PointerSized, VT::PointerSized},
+       VT::PointerSized,
+       1},
+      {"wcstombs",
+       3,
+       {VT::PointerSized, VT::PointerSized, VT::PointerSized},
+       VT::PointerSized,
+       1},
+      // <math.h>
+      {"ldexp", 1, {VT::Double, VT::I32}, VT::Double, 1},
+      {"ldexpf", 1, {VT::Float, VT::I32}, VT::Float, 1},
+      {"scalbn", 1, {VT::Double, VT::I32}, VT::Double, 1},
+      {"scalbnf", 1, {VT::Float, VT::I32}, VT::Float, 1},
+      {"frexp", 1, {VT::Double, VT::PointerSized}, VT::Double, 1},
+      {"frexpf", 1, {VT::Float, VT::PointerSized}, VT::Float, 1},
+      {"modf", 1, {VT::Double, VT::PointerSized}, VT::Double, 1},
+      {"modff", 1, {VT::Float, VT::PointerSized}, VT::Float, 1},
+      {"fma", 0, {VT::Double, VT::Double, VT::Double}, VT::Double, 1},
+      {"fmaf", 0, {VT::Float, VT::Float, VT::Float}, VT::Float, 1},
+      {"sincos",
+       2,
+       {VT::Double, VT::PointerSized, VT::PointerSized},
+       std::nullopt,
+       0},
+      {"sincosf",
+       2,
+       {VT::Float, VT::PointerSized, VT::PointerSized},
+       std::nullopt,
+       0},
+      // <string.h> / <stdio.h> / POSIX / Itanium C++ ABI
+      {"strncat",
+       3,
+       {VT::PointerSized, VT::PointerSized, VT::PointerSized},
+       VT::PointerSized,
+       1},
+      {"strpbrk", 2, {VT::PointerSized, VT::PointerSized},
+       VT::PointerSized, 1},
+      {"strspn", 2, {VT::PointerSized, VT::PointerSized},
+       VT::PointerSized, 1},
+      {"memrchr", 3, {VT::PointerSized, VT::I8, VT::PointerSized},
+       VT::PointerSized, 1},
+      {"ungetc", 2, {VT::I32, VT::PointerSized}, VT::I32, 1},
+      {"fseeko",
+       3,
+       {VT::PointerSized, VT::PointerSized, VT::I32},
+       VT::I32,
+       1},
+      {"fseeko64", 3, {}, std::nullopt, 1},
+      {"ftello", 1, {VT::PointerSized}, VT::PointerSized, 1},
+      {"ftello64", 1, {}, std::nullopt, 1},
+      {"sigaltstack", 2, {VT::PointerSized, VT::PointerSized}, VT::I32, 1},
+      {"strsignal", 1, {VT::I32}, VT::PointerSized, 1},
+      {"tcgetpgrp", 1, {VT::I32}, VT::I32, 1},
+      {"if_freenameindex", 1, {VT::PointerSized}, std::nullopt, 0},
+      {"__cxa_guard_acquire", 1, {VT::PointerSized}, VT::I32, 1},
+      {"__cxa_guard_release", 1, {VT::PointerSized}, std::nullopt, 0},
+      {"__cxa_guard_abort", 1, {VT::PointerSized}, std::nullopt, 0},
+  };
+  bool ok = true;
+  for (const ExpectedPrototype &entry : expected) {
+    const notdec::bin2llvm::NativeExternalPrototype *prototype =
+        lookup(entry.Name);
+    std::string prefix = std::string("builtin ") + entry.Name + ": ";
+    ok &= expect(prototype != nullptr, (prefix + "missing").c_str());
+    if (prototype == nullptr) {
+      continue;
+    }
+    ok &= expect(!prototype->VarArg && !prototype->NoReturn,
+                 (prefix + "should be fixed non-noreturn").c_str());
+    ok &= expect(prototype->FixedArgs == entry.FixedArgs &&
+                     prototype->TypedParams == entry.Params &&
+                     prototype->TypedReturn == entry.Return &&
+                     prototype->MaxReturnRegisters ==
+                         entry.MaxReturnRegisters,
+                 (prefix + "signature mismatch").c_str());
+    ok &= expect(prototype->ReturnSlots.empty() &&
+                     prototype->ParamSlots.empty(),
+                 (prefix + "unexpected explicit register slots").c_str());
+  }
+  return ok;
+}
+
+bool testBuiltinC99LibmAndWctypeSlotRewriting() {
+  using VT = PrototypeValueType;
+  struct SlotCase {
+    const char *Name;
+    std::vector<VT> Params;
+    std::optional<VT> Return;
+  };
+  const SlotCase cases[] = {
+      {"towlower", {VT::I32}, VT::I32},
+      {"iswupper", {VT::I32}, VT::I32},
+      {"wcslen", {VT::PointerSized}, VT::PointerSized},
+      {"ldexp", {VT::Double, VT::I32}, VT::Double},
+      {"frexp", {VT::Double, VT::PointerSized}, VT::Double},
+      {"modf", {VT::Double, VT::PointerSized}, VT::Double},
+      {"fma", {VT::Double, VT::Double, VT::Double}, VT::Double},
+      {"sincos",
+       {VT::Double, VT::PointerSized, VT::PointerSized},
+       std::nullopt},
+      {"__cxa_guard_acquire", {VT::PointerSized}, VT::I32},
+  };
+  bool ok = true;
+  for (const SlotCase &slotCase : cases) {
+    ok &= runPrototypeSlotRewriteCase(slotCase.Name, slotCase.Params,
+                                      slotCase.Return);
+  }
+  return ok;
+}
+
 bool testPoisonAggregateBaseGetsFilledFields() {
   llvm::LLVMContext context;
   llvm::Module module("summary-ssa-poison-aggregate-base", context);
@@ -2285,6 +2708,8 @@ int main() {
   ok &= testExternalPrototypeJsonAcceptsVector128();
   ok &= testBuiltinMathExternalPrototypes();
   ok &= testBuiltinLibcPrototypeTableGaps();
+  ok &= testBuiltinC99AndPosixExternalPrototypes();
+  ok &= testBuiltinC99LibmAndWctypeSlotRewriting();
   ok &= testPoisonAggregateBaseGetsFilledFields();
   ok &= testFinalCleanupReplacesPoisonReturnValue();
   ok &= testFinalCleanupFillsOnlyUncoveredPoisonAggregateFields();
