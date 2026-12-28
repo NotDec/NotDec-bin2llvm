@@ -810,6 +810,15 @@ struct EvidenceClassifier {
         continue;
       }
       for (llvm::User *user : current->users()) {
+        // 当前值（穿透 CastInst/FreezeInst 后）被该间接调用本身当作被调用
+        // 函数指针消费：装目标地址的 scratch 寄存器（例如 `mov rdx, %fn;
+        // call rdx` 的 RDX）是调用目标，不是实参。这里必须识别为已消费，否则
+        // 它会被当成强 LocalDefinition 实参证据，隔着前面的 ForwardedEntry
+        // 把未写的入口寄存器（如 RSI）一起架桥拉出来。
+        if (user == &call && call.getCalledFunction() == nullptr &&
+            call.getCalledOperand() == current) {
+          return true;
+        }
         if (auto *compare = llvm::dyn_cast<llvm::ICmpInst>(user)) {
           bool addressCompare = false;
           for (unsigned index = 0; index < 2; ++index) {
@@ -1268,6 +1277,45 @@ bool callInOverlapsSelectedSlots(
     uint64_t slotEnd = slotStart + slotWidth;
     if (callStart < slotEnd && slotStart < callEnd) {
       return true;
+    }
+  }
+  return false;
+}
+
+// True when `value` (penetrating CastInst / FreezeInst up to 16 steps) is
+// consumed directly as the callee operand of this indirect call.  Used to keep
+// the scratch register that carries an indirect call target (`mov rdx, %fn;
+// call rdx`) from being treated as a real argument; ordinary ExplicitCopy
+// argument copies such as `mov rdi, rsi; call ...` are unaffected because
+// their value is not the called operand.
+bool valueUsedAsIndirectCallTarget(llvm::Value *value,
+                                   const llvm::CallBase &call) {
+  if (value == nullptr || call.getCalledFunction() != nullptr) {
+    return false;
+  }
+  struct PendingValue {
+    llvm::Value *Value;
+    unsigned Depth;
+  };
+  llvm::SmallVector<PendingValue, 8> worklist{{value, 0}};
+  llvm::SmallPtrSet<const llvm::Value *, 32> visited;
+  while (!worklist.empty()) {
+    PendingValue pending = worklist.pop_back_val();
+    if (pending.Value == nullptr || pending.Depth > 16 ||
+        !visited.insert(pending.Value).second) {
+      continue;
+    }
+    for (llvm::User *user : pending.Value->users()) {
+      if (user == &call && call.getCalledFunction() == nullptr &&
+          call.getCalledOperand() == pending.Value) {
+        return true;
+      }
+      if (pending.Depth < 16 &&
+          (llvm::isa<llvm::CastInst>(user) ||
+           llvm::isa<llvm::FreezeInst>(user))) {
+        worklist.push_back(
+            {llvm::cast<llvm::Value>(user), pending.Depth + 1});
+      }
     }
   }
   return false;
@@ -1765,15 +1813,30 @@ collectLocalSsaExternalCallsiteEvidence(
           slotEvidence.ConsumedLocal = true;
         }
         if (slotEvidence.Origin ==
-                NativeRegisterCallsiteValueOrigin::LocalDefinition &&
-            !slotEvidence.ExplicitCopy) {
-          llvm::DominatorTree &domTreeRef = getDomTree();
-          for (const auto &entry : overlaps) {
-            if (entry.second.Value != nullptr &&
-                classifier.valueConsumedBeforeCall(entry.second.Value, call,
-                                                    domTreeRef)) {
-              slotEvidence.ConsumedLocal = true;
-              break;
+            NativeRegisterCallsiteValueOrigin::LocalDefinition) {
+          // 间接调用的目标值本身（例如 `mov rdx, rax; call rdx` 里拷贝进
+          // RDX 的 %fn）是 call 目标而不是实参；显式拷贝给 call target 的槽
+          // 同样要标记为已消费。这里只检查值是否直接就是
+          // call.getCalledOperand()，不会影响普通 ExplicitCopy 实参
+          // （`mov rdi, rsi; call ...`）。
+          if (callee == nullptr) {
+            for (const auto &entry : overlaps) {
+              if (entry.second.Value != nullptr &&
+                  valueUsedAsIndirectCallTarget(entry.second.Value, call)) {
+                slotEvidence.ConsumedLocal = true;
+                break;
+              }
+            }
+          }
+          if (!slotEvidence.ExplicitCopy) {
+            llvm::DominatorTree &domTreeRef = getDomTree();
+            for (const auto &entry : overlaps) {
+              if (entry.second.Value != nullptr &&
+                  classifier.valueConsumedBeforeCall(entry.second.Value, call,
+                                                      domTreeRef)) {
+                slotEvidence.ConsumedLocal = true;
+                break;
+              }
             }
           }
         }

@@ -6681,6 +6681,305 @@ bool testTwoLevelVcallThroughScratchRegisterStoreLoad() {
                    "module failed verifier after scratch-register vcall");
 }
 
+enum class TypeSlotOffsetOp { Add, Or, Gep };
+
+// Build a bounded multi-level type-slot dispatch chain
+//   %fn = load (load (... load(receiver + off0) ... + offLast))
+// Optionally stage the loaded target through a scratch register
+// (`store %fn, @RDX; %rdx = load @RDX; call %rdx`) to model `call rdx`.
+// When TypeSlotOffsetOp::Gep is selected every non-zero byte offset must be a
+// multiple of 8 because it is expressed as an i64-element GEP index.
+llvm::CallInst *buildTypeSlotVcall(llvm::IRBuilder<> &builder,
+                                   llvm::GlobalVariable *receiver,
+                                   llvm::GlobalVariable *targetReg,
+                                   llvm::ArrayRef<uint64_t> offsets,
+                                   TypeSlotOffsetOp op) {
+  llvm::LLVMContext &context = builder.getContext();
+  llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::Type *pointerType = llvm::PointerType::get(context, 0);
+  std::string baseName = receiver->getName().str();
+  llvm::Value *current =
+      loadRegister(builder, receiver, baseName, baseName + ".value");
+  llvm::Value *fn = nullptr;
+  for (size_t index = 0; index < offsets.size(); ++index) {
+    uint64_t offset = offsets[index];
+    llvm::Value *pointer = nullptr;
+    if (offset == 0) {
+      pointer = builder.CreateIntToPtr(current, pointerType);
+    } else if (op == TypeSlotOffsetOp::Gep) {
+      llvm::Value *basePtr = builder.CreateIntToPtr(current, pointerType);
+      pointer = builder.CreateGEP(
+          i64Type, basePtr,
+          llvm::ConstantInt::get(i64Type, offset / 8),
+          baseName + ".gep" + std::to_string(index));
+    } else {
+      llvm::Value *address = builder.CreateBinOp(
+          op == TypeSlotOffsetOp::Or ? llvm::Instruction::Or
+                                     : llvm::Instruction::Add,
+          current, llvm::ConstantInt::get(i64Type, offset),
+          baseName + ".addr" + std::to_string(index));
+      pointer = builder.CreateIntToPtr(address, pointerType);
+    }
+    fn = builder.CreateLoad(i64Type, pointer,
+                            baseName + ".load" + std::to_string(index));
+    current = fn;
+  }
+  if (targetReg != nullptr) {
+    std::string targetName = targetReg->getName().str();
+    storeRegister(builder, targetReg, fn, targetName);
+    fn = loadRegister(builder, targetReg, targetName,
+                      targetName + ".call_target");
+  }
+  auto *callType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  return builder.CreateCall(callType,
+                            builder.CreateIntToPtr(fn, pointerType));
+}
+
+// CPython 3 层 type-slot 派发：
+//   *( *( *(RDI+8) + 80 ) + 0 ) 载入 RDX 后 `call rdx`，RSI 是未写透传入口值。
+// 必须推断为仅 1 参 [RDI]，绝不把未写的 RSI 或装目标地址的 RDX 当实参。
+bool testThreeLevelTypeSlotVcallUntouchedRsiOnlyRdi() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-three-level-type-slot-rdi", context);
+  attachTestAbiWithInputs(module, {"RDI", "RSI", "RDX"});
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rsi = createRegisterGlobal(module, "RSI");
+  llvm::GlobalVariable *rdx = createRegisterGlobal(module, "RDX");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "three_level_type_slot",
+      module);
+  llvm::IRBuilder<> builder(
+      llvm::BasicBlock::Create(context, "entry", caller));
+  buildTypeSlotVcall(builder, rdi, rdx, {8, 80, 0},
+                     TypeSlotOffsetOp::Add);
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+
+  bool ok = summary.RemainingBoundaryNodes == 0;
+  caller = module.getFunction("three_level_type_slot");
+  ok &= expect(caller != nullptr, "three-level caller is missing");
+  if (caller == nullptr) {
+    return false;
+  }
+  const llvm::CallBase *indirectCall = findIndirectCall(*caller);
+  ok &= expect(indirectCall != nullptr,
+               "three-level indirect call disappeared");
+  if (indirectCall != nullptr) {
+    ok &= expect(indirectCall->arg_size() == 1,
+                 "three-level indirect call did not take only RDI");
+    ok &= expect(caller->arg_size() == 1,
+                 "three-level caller did not expose only the receiver");
+    if (indirectCall->arg_size() == 1 && caller->arg_size() == 1) {
+      ok &= expect(indirectCall->getArgOperand(0) == caller->getArg(0),
+                   "three-level indirect call did not pass the RDI argument");
+    }
+  }
+  for (const llvm::Instruction &inst : llvm::instructions(*caller)) {
+    ok &= expect(!instructionTouchesRegister(inst, rdi) &&
+                     !instructionTouchesRegister(inst, rsi) &&
+                     !instructionTouchesRegister(inst, rdx),
+                 "three-level indirect call kept a register read");
+  }
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after three-level type-slot vcall");
+}
+
+// CPython 3 层 type-slot 派发 + 真 2 参 `RDI, RSI`：RSI 在本函数被显式写入，
+// 目标指针仍在 RDX 后 `call rdx`。必须推断为 2 参 [RDI, RSI]：不误删 RSI，
+// 也不把 RDX 当第 3 参。这里用 GEP 常量偏移路径覆盖非 Add 形式。
+bool testThreeLevelTypeSlotVcallExplicitTwoArgs() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-three-level-type-slot-two-args", context);
+  attachTestAbiWithInputs(module, {"RDI", "RSI", "RDX"});
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rsi = createRegisterGlobal(module, "RSI");
+  llvm::GlobalVariable *rdx = createRegisterGlobal(module, "RDX");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "three_level_explicit_two_args", module);
+  llvm::IRBuilder<> builder(
+      llvm::BasicBlock::Create(context, "entry", caller));
+  llvm::Value *rsiEntry = loadRegister(builder, rsi, "RSI", "rsi.entry");
+  llvm::Value *rsiNext =
+      builder.CreateAdd(rsiEntry, llvm::ConstantInt::get(i64Type, 1),
+                        "rsi.next");
+  storeRegister(builder, rsi, rsiNext, "RSI");
+  buildTypeSlotVcall(builder, rdi, rdx, {8, 80, 0},
+                     TypeSlotOffsetOp::Gep);
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+
+  bool ok = summary.RemainingBoundaryNodes == 0;
+  caller = module.getFunction("three_level_explicit_two_args");
+  ok &= expect(caller != nullptr, "two-arg type-slot caller is missing");
+  if (caller == nullptr) {
+    return false;
+  }
+  const llvm::CallBase *indirectCall = findIndirectCall(*caller);
+  ok &= expect(indirectCall != nullptr,
+               "two-arg type-slot indirect call disappeared");
+  if (indirectCall != nullptr) {
+    ok &= expect(indirectCall->arg_size() == 2,
+                 "two-arg type-slot indirect call did not take (RDI, RSI)");
+    ok &= expect(caller->arg_size() == 2,
+                 "two-arg type-slot caller did not expose two arguments");
+    if (indirectCall->arg_size() == 2 && caller->arg_size() == 2) {
+      // RDI 接收者原样转发；RSI 是本函数显式写过的值（rsiEntry + 1），
+      // 因此第二个实参是从 caller RSI 形参派生出来的计算值。
+      auto derivesFrom = [](const llvm::Value *value,
+                            const llvm::Value *root) {
+        llvm::SmallPtrSet<const llvm::Value *, 16> seen;
+        llvm::SmallVector<const llvm::Value *, 16> worklist{value};
+        while (!worklist.empty()) {
+          const llvm::Value *current = worklist.pop_back_val();
+          if (current == nullptr || !seen.insert(current).second) {
+            continue;
+          }
+          if (current == root) {
+            return true;
+          }
+          const auto *inst = llvm::dyn_cast<llvm::Instruction>(current);
+          if (inst == nullptr || llvm::isa<llvm::CallBase>(inst)) {
+            continue;
+          }
+          for (const llvm::Value *operand : inst->operand_values()) {
+            worklist.push_back(operand);
+          }
+        }
+        return false;
+      };
+      ok &= expect(indirectCall->getArgOperand(0) == caller->getArg(0),
+                   "two-arg type-slot call did not forward the RDI receiver");
+      ok &= expect(derivesFrom(indirectCall->getArgOperand(1),
+                               caller->getArg(1)),
+                   "two-arg type-slot call did not forward the written RSI");
+    }
+  }
+  for (const llvm::Instruction &inst : llvm::instructions(*caller)) {
+    ok &= expect(!instructionTouchesRegister(inst, rdi) &&
+                     !instructionTouchesRegister(inst, rsi) &&
+                     !instructionTouchesRegister(inst, rdx),
+                 "two-arg type-slot indirect call kept a register read");
+  }
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after two-arg type-slot vcall");
+}
+
+// 4 层 type-slot 派发（每层都带常量偏移，且用 Or 形式表达偏移）+ 只有
+// RDI 入口透传：仍必须匹配并推断为 1 参 [RDI]。
+bool testFourLevelTypeSlotVcallThroughRdi() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-four-level-type-slot-rdi", context);
+  attachTestAbiWithInputs(module, {"RDI", "RSI", "RDX"});
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rsi = createRegisterGlobal(module, "RSI");
+  llvm::GlobalVariable *rdx = createRegisterGlobal(module, "RDX");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "four_level_type_slot",
+      module);
+  llvm::IRBuilder<> builder(
+      llvm::BasicBlock::Create(context, "entry", caller));
+  buildTypeSlotVcall(builder, rdi, rdx, {8, 80, 16, 32},
+                     TypeSlotOffsetOp::Or);
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+
+  bool ok = summary.RemainingBoundaryNodes == 0;
+  caller = module.getFunction("four_level_type_slot");
+  ok &= expect(caller != nullptr, "four-level caller is missing");
+  if (caller == nullptr) {
+    return false;
+  }
+  const llvm::CallBase *indirectCall = findIndirectCall(*caller);
+  ok &= expect(indirectCall != nullptr,
+               "four-level indirect call disappeared");
+  if (indirectCall != nullptr) {
+    ok &= expect(indirectCall->arg_size() == 1,
+                 "four-level indirect call did not take only RDI");
+    ok &= expect(caller->arg_size() == 1,
+                 "four-level caller did not expose only the receiver");
+    if (indirectCall->arg_size() == 1 && caller->arg_size() == 1) {
+      ok &= expect(indirectCall->getArgOperand(0) == caller->getArg(0),
+                   "four-level indirect call did not pass the RDI argument");
+    }
+  }
+  for (const llvm::Instruction &inst : llvm::instructions(*caller)) {
+    ok &= expect(!instructionTouchesRegister(inst, rdi) &&
+                     !instructionTouchesRegister(inst, rsi) &&
+                     !instructionTouchesRegister(inst, rdx),
+                 "four-level indirect call kept a register read");
+  }
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after four-level type-slot vcall");
+}
+
+// 负例：单层回调 `*(RDI + 16)`，RDI 没有其它使用且无本地写。loadDepth == 1
+// 绝不能匹配为多级 vcall，否则前缀护栏会把 RDI 入口值拉成 1 个实参。
+bool testSingleLevelCallbackWithOffsetNotVcall() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-single-level-callback-offset", context);
+  attachTestAbi(module);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "single_level_offset_callback", module);
+  llvm::IRBuilder<> builder(
+      llvm::BasicBlock::Create(context, "entry", caller));
+  llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::Type *pointerType = llvm::PointerType::get(context, 0);
+  llvm::Value *base = loadRegister(builder, rdi, "RDI", "rdi.base");
+  llvm::Value *field = builder.CreateAdd(
+      base, llvm::ConstantInt::get(i64Type, 16), "callback.field");
+  llvm::Value *fn = builder.CreateLoad(
+      i64Type, builder.CreateIntToPtr(field, pointerType), "callback.fn");
+  builder.CreateCall(voidType,
+                     builder.CreateIntToPtr(fn, pointerType), {});
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+
+  bool ok = summary.RemainingBoundaryNodes == 0;
+  caller = module.getFunction("single_level_offset_callback");
+  ok &= expect(caller != nullptr, "single-level offset caller is missing");
+  if (caller == nullptr) {
+    return false;
+  }
+  const llvm::CallBase *indirectCall = findIndirectCall(*caller);
+  ok &= expect(indirectCall != nullptr,
+               "single-level offset indirect call disappeared");
+  if (indirectCall != nullptr) {
+    ok &= expect(indirectCall->arg_size() == 0,
+                 "single-level callback field was treated as a multi-level vcall");
+  }
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after single-level offset callback");
+}
+
 // SysV x86-64 的 XMM0_Qa 浮点 ABI 槽：输入/输出都指向 512 位的 @ZMM0。
 // storageUnitName 会把 XMM0_Qa 映射到提升后最大重叠的 @ZMM0。
 void attachXmm0FloatTestAbi(llvm::Module &module) {
@@ -14396,6 +14695,10 @@ int main() {
   ok &= testSingleLevelCallbackFieldNotTreatedAsVcall();
   ok &= testTwoLevelVcallBlockedByClobberBetweenLoadAndCall();
   ok &= testTwoLevelVcallThroughScratchRegisterStoreLoad();
+  ok &= testThreeLevelTypeSlotVcallUntouchedRsiOnlyRdi();
+  ok &= testThreeLevelTypeSlotVcallExplicitTwoArgs();
+  ok &= testFourLevelTypeSlotVcallThroughRdi();
+  ok &= testSingleLevelCallbackWithOffsetNotVcall();
   ok &= testEscapedFrameViaStoredPointerValueKeepsArgumentSaves();
   ok &= testVoidInternalCalleeDropsUnusedBoundaryCallInBeforeBodyRewrite();
   ok &= testX87UnknownExternalFstptReturnsFp80();

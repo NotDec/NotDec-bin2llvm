@@ -1336,56 +1336,79 @@ matchRegisterReadNode(const llvm::Value *value) {
   return std::nullopt;
 }
 
-// Match `load (load (reg) + const)` (and the zero-offset slot-0 form), i.e. a
-// two-level vtable dispatch whose receiver lives in a lifted register global.
-// In the V7 single-engine path the receiver read is a notdec.reg.entry /
-// call_out boundary node instead of the old load @REG / partial_read @REG.
-std::optional<std::pair<const llvm::Instruction *, const llvm::GlobalVariable *>>
-matchTwoLevelVcallReceiverLoad(const llvm::CallBase &call) {
-  const llvm::Value *called =
-      peelSameBlockRegisterStoreLoad(call.getCalledOperand());
-  const auto *fnPtrLoad = llvm::dyn_cast_or_null<llvm::LoadInst>(
-      stripPointerAndIntCasts(called));
-  if (fnPtrLoad == nullptr || isRegisterGlobalLoad(*fnPtrLoad)) {
-    return std::nullopt;
-  }
+// Upper bound on the number of ordinary memory loads peeled from an indirect
+// call target while matching a vtable / type-slot dispatch chain.  CPython
+// style dispatch needs 3 loads (`obj->ob_type`, `tp->tp_as_*`, `slot->fn`);
+// 4 also covers one extra wrapper load.
+constexpr unsigned MaxVcallLoadDepth = 4;
 
-  const llvm::Value *vtablePtr = peelSameBlockRegisterStoreLoad(
-      stripPointerAndIntCasts(fnPtrLoad->getPointerOperand()));
-  if (const auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(vtablePtr)) {
+// Remove a constant offset applied to a pointer-like value (`add p, const`,
+// `or p, const`, or a constant GEP) so the underlying pointer value is exposed.
+const llvm::Value *stripConstantPointerOffset(const llvm::Value *value) {
+  const llvm::Value *stripped = stripPointerAndIntCasts(value);
+  if (const auto *binary =
+          llvm::dyn_cast_or_null<llvm::BinaryOperator>(stripped)) {
     if (binary->getOpcode() == llvm::Instruction::Add ||
         binary->getOpcode() == llvm::Instruction::Or) {
       const llvm::Value *left = binary->getOperand(0);
       const llvm::Value *right = binary->getOperand(1);
       if (llvm::isa<llvm::ConstantInt>(right)) {
-        vtablePtr = stripPointerAndIntCasts(left);
-      } else if (llvm::isa<llvm::ConstantInt>(left)) {
-        vtablePtr = stripPointerAndIntCasts(right);
+        return stripPointerAndIntCasts(left);
+      }
+      if (llvm::isa<llvm::ConstantInt>(left)) {
+        return stripPointerAndIntCasts(right);
       }
     }
-  } else if (const auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(
-                 vtablePtr)) {
+    return stripped;
+  }
+  if (const auto *gep = llvm::dyn_cast_or_null<llvm::GEPOperator>(stripped)) {
     if (gep->hasAllConstantIndices()) {
-      vtablePtr = stripPointerAndIntCasts(gep->getPointerOperand());
+      return stripPointerAndIntCasts(gep->getPointerOperand());
     }
   }
-  // Peel again after removing the constant slot offset: the scratch register
-  // may hold the already-offset vtable pointer (`store (add vptr, 80), @RAX`).
-  vtablePtr = peelSameBlockRegisterStoreLoad(vtablePtr);
+  return stripped;
+}
 
-  const auto *vptrLoad = llvm::dyn_cast_or_null<llvm::LoadInst>(vtablePtr);
-  if (vptrLoad == nullptr || isRegisterGlobalLoad(*vptrLoad)) {
-    return std::nullopt;
+// Match a bounded multi-level (2..MaxVcallLoadDepth) vtable / type-slot
+// dispatch whose receiver lives in a lifted register global.  The canonical
+// two-level form is `load (load (reg) + const)` (including slot-0 with no
+// offset); the CPython type-slot form is
+// `load (load (load (reg + 8) + off1) + off2)`.
+// In the V7 single-engine path the receiver read is a notdec.reg.entry /
+// call_out boundary node instead of the old load @REG / partial_read @REG.
+std::optional<std::pair<const llvm::Instruction *, const llvm::GlobalVariable *>>
+matchBoundedVcallReceiverLoad(const llvm::CallBase &call) {
+  const llvm::Value *cursor = call.getCalledOperand();
+  unsigned loadDepth = 0;
+  for (unsigned step = 0; step <= MaxVcallLoadDepth; ++step) {
+    cursor = stripPointerAndIntCasts(cursor);
+    cursor = peelSameBlockRegisterStoreLoad(cursor);
+    // Reaching a register read at depth 0/1 is a plain register value or a
+    // single-level struct member callback (`*(reg + off)`), not a vtable
+    // dispatch; only 2..MaxVcallLoadDepth ordinary memory loads qualify.
+    if (std::optional<RegisterReadNode> regRead =
+            matchRegisterReadNode(cursor)) {
+      if (loadDepth >= 2 && loadDepth <= MaxVcallLoadDepth) {
+        return std::make_pair(regRead->Inst, regRead->Global);
+      }
+      return std::nullopt;
+    }
+    const auto *load = llvm::dyn_cast_or_null<llvm::LoadInst>(cursor);
+    if (load == nullptr || isRegisterGlobalLoad(*load)) {
+      return std::nullopt;
+    }
+    ++loadDepth;
+    if (loadDepth > MaxVcallLoadDepth) {
+      return std::nullopt;
+    }
+    // Peel the scratch register before and after removing a constant field
+    // offset: the scratch may hold either the already-offset pointer
+    // (`store (add vptr, 80), @RAX`) or the base pointer.
+    const llvm::Value *pointer = peelSameBlockRegisterStoreLoad(
+        stripPointerAndIntCasts(load->getPointerOperand()));
+    cursor = stripConstantPointerOffset(pointer);
   }
-
-  // The receiver side is deliberately strict: `*(reg)`, not `*(reg + field)`.
-  // A constant offset here is a struct member callback, not a vtable base.
-  std::optional<RegisterReadNode> regRead =
-      matchRegisterReadNode(vptrLoad->getPointerOperand());
-  if (!regRead.has_value()) {
-    return std::nullopt;
-  }
-  return std::make_pair(regRead->Inst, regRead->Global);
+  return std::nullopt;
 }
 
 // True when the receiver register still holds the value read by regLoad at the
@@ -1440,7 +1463,7 @@ bool isRegisterUnmodifiedBetween(const llvm::Instruction &regRead,
     llvm::ArrayRef<NativeRegisterCallsiteSlotEvidence> integerSlots) {
   std::optional<
       std::pair<const llvm::Instruction *, const llvm::GlobalVariable *>>
-      matched = matchTwoLevelVcallReceiverLoad(call);
+      matched = matchBoundedVcallReceiverLoad(call);
   if (!matched.has_value()) {
     return 0;
   }
