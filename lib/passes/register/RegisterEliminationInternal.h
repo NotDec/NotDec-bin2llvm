@@ -817,6 +817,15 @@ bool truncateKnownNoReturnCalls(
     const std::map<llvm::Function *, FunctionSummaryFacts> *facts = nullptr,
     const std::set<llvm::Function *> *extraNoReturn = nullptr);
 
+// 传递不动点版本：每轮先截断已知外部/条件非零状态/extraNoReturn/已带
+// NoReturn 属性的调用点，再把模块内无任何可达 ReturnInst 的非空内部函数
+// 标记为 NoReturn，直到不再有新函数或新截断。用于在局部 SSA 之前把内部
+// noreturn 沿调用图传播到不动点。
+bool truncateKnownAndDerivedNoReturnCalls(
+    llvm::Module &module, const NativeExternalPrototypeMap &prototypes,
+    const std::map<llvm::Function *, FunctionSummaryFacts> *facts = nullptr,
+    const std::set<llvm::Function *> *extraNoReturn = nullptr);
+
 void eraseUnusedSummaryHelperDeclarations(llvm::Module &module);
 
 uint64_t eraseDeadSummarySSAEntryReads(llvm::Module &module);

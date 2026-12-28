@@ -2443,6 +2443,10 @@ runNativeLocalRegisterSSA(llvm::Module &module,
   truncateKnownNoReturnCalls(module, externalPrototypes, nullptr,
                              &declaredNoReturnFunctions);
   truncateCallsiteHintNoReturnCalls(module, options.CallsiteHints);
+  // 调用点 hint 截断后，可能让新的内部函数失去全部 ReturnInst；在局部 SSA
+  // 之前把内部 noreturn 沿调用图传播到不动点。
+  truncateKnownAndDerivedNoReturnCalls(
+      module, externalPrototypes, nullptr, &declaredNoReturnFunctions);
   // 变参提示在结构规整之前挂到真实调用指令上：此时还没有 call_in/call_out
   // 边界 helper 干扰 occurrence，block 名也还是用户配置里看到的名字。
   attachCallsiteVarArgHintMetadata(module, options.CallsiteHints);
@@ -2453,8 +2457,8 @@ runNativeLocalRegisterSSA(llvm::Module &module,
   // 会把外部 callee 的元数拖成 0，调用者写入的寄存器证据也传不进真实调用点。
   // 转发后若目标已知 noreturn，调用者自身也要按同样的规则截断。
   if (options.RunPreNormalization && forwardPureExternalThunks(module) > 0) {
-    truncateKnownNoReturnCalls(module, externalPrototypes, nullptr,
-                               &declaredNoReturnFunctions);
+    truncateKnownAndDerivedNoReturnCalls(
+        module, externalPrototypes, nullptr, &declaredNoReturnFunctions);
   }
   printLocalTiming("noreturn-truncation", localSecondsSince(tPhase));
   tPhase = std::chrono::steady_clock::now();

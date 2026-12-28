@@ -137,6 +137,11 @@ void inferIndirectCallInputs(
     const NativeRegisterSummary &baseSummary,
     std::map<const llvm::CallBase *,
              std::vector<NativeRegisterCallInputSlot>> &out);
+
+bool truncateKnownAndDerivedNoReturnCalls(
+    llvm::Module &module, const NativeExternalPrototypeMap &prototypes,
+    const std::map<llvm::Function *, FunctionSummaryFacts> *facts = nullptr,
+    const std::set<llvm::Function *> *extraNoReturn = nullptr);
 } // namespace notdec::bin2llvm
 
 namespace {
@@ -8704,6 +8709,354 @@ bool testLocalSsaEffectSummaryDisjointOrFrameRestore() {
          verifyOk(module, "module failed verifier after disjoint or test");
 }
 
+// 单层内部 noreturn：die() 内部调 @exit，caller 分支 A 改写 callee-saved
+// 寄存器 RBX 后调用 die() 再坠入公共 ret，分支 B 正常恢复 RBX。若不在局部
+// SSA 前截断分支 A，未恢复的常数会沿 phi 污染出口并破坏 RBX 的 preserves。
+bool testDerivedInternalNoReturnSingleLayerTruncatesAndPreserves() {
+  ScopedV7SingleEngineEnv env;
+  llvm::LLVMContext context;
+  llvm::Module module("local-ssa-derived-noreturn-single", context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAbi(module);
+  llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::Type *i32Type = llvm::Type::getInt32Ty(context);
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  auto *exitType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {i32Type}, false);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rbx = createRegisterGlobal(module, "RBX");
+  llvm::Function *exitFn = llvm::Function::Create(
+      exitType, llvm::GlobalValue::ExternalLinkage, "exit", module);
+
+  llvm::Function *die = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "derived_die", module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", die));
+    builder.CreateCall(exitFn, {llvm::ConstantInt::get(i32Type, 1)});
+    builder.CreateRetVoid();
+  }
+
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "derived_noreturn_caller",
+      module);
+  {
+    llvm::BasicBlock *entry =
+        llvm::BasicBlock::Create(context, "entry", caller);
+    llvm::BasicBlock *dead =
+        llvm::BasicBlock::Create(context, "dead_branch", caller);
+    llvm::BasicBlock *live =
+        llvm::BasicBlock::Create(context, "live_branch", caller);
+    llvm::BasicBlock *merge =
+        llvm::BasicBlock::Create(context, "common.ret", caller);
+    llvm::IRBuilder<> builder(entry);
+    llvm::Value *saved = loadRegister(builder, rbx, "RBX", "rbx.saved");
+    llvm::Value *cond = loadRegister(builder, rdi, "RDI", "cond");
+    llvm::Value *nonzero =
+        builder.CreateICmpNE(cond, llvm::ConstantInt::get(i64Type, 0),
+                             "cond.nonzero");
+    builder.CreateCondBr(nonzero, dead, live);
+
+    builder.SetInsertPoint(dead);
+    storeRegister(builder, rbx, llvm::ConstantInt::get(i64Type, 42), "RBX");
+    builder.CreateCall(die);
+    builder.CreateBr(merge);
+
+    builder.SetInsertPoint(live);
+    storeRegister(builder, rbx, saved, "RBX");
+    builder.CreateBr(merge);
+
+    builder.SetInsertPoint(merge);
+    builder.CreateRetVoid();
+  }
+
+  (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+
+  die = module.getFunction("derived_die");
+  caller = module.getFunction("derived_noreturn_caller");
+  bool ok = expect(die != nullptr && caller != nullptr,
+                   "derived noreturn single-layer functions missing");
+  if (!ok) {
+    return false;
+  }
+  ok &= expect(die->hasFnAttribute(llvm::Attribute::NoReturn),
+               "derived internal noreturn function was not marked NoReturn");
+  const llvm::CallInst *dieCall = findCallToName(*caller, "derived_die");
+  ok &= expect(dieCall != nullptr, "call to derived_die disappeared");
+  if (dieCall != nullptr) {
+    ok &= expect(dieCall->getNextNode() != nullptr &&
+                     llvm::isa<llvm::UnreachableInst>(dieCall->getNextNode()),
+                 "call to derived internal noreturn was not truncated");
+  }
+
+  notdec::bin2llvm::RegisterUnitMap units =
+      notdec::bin2llvm::collectRegisterUnits(module);
+  notdec::bin2llvm::AbiFacts abi =
+      notdec::bin2llvm::collectAbiFacts(module, units);
+  notdec::bin2llvm::LocalSsaEffectSummaryOptions options;
+  std::map<llvm::Function *, notdec::bin2llvm::FunctionSummaryFacts> facts =
+      notdec::bin2llvm::computeLocalSsaEffectSummary(module, units, abi,
+                                                     options);
+  const notdec::bin2llvm::FunctionSummaryFacts *callerFacts =
+      localSsaFunctionFacts(facts, "derived_noreturn_caller");
+  ok &= expect(callerFacts != nullptr, "derived caller effect facts missing");
+  if (callerFacts != nullptr) {
+    auto rbxIt = callerFacts->Registers.find("RBX");
+    ok &= expect(rbxIt != callerFacts->Registers.end() &&
+                     rbxIt->second.MayBeDefinedMask.isZero(),
+                 "derived noreturn dead branch polluted caller RBX MayBeDefined");
+  }
+  ok &= expect(localSsaMetadataHasRegister(
+                   *caller, "notdec.register.summary.preserves", "RBX"),
+               "derived noreturn dead branch broke caller RBX preserve");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after single-layer derived noreturn");
+}
+
+// 多层传递内部 noreturn：caller -> wrap_die -> die -> @exit，两层内部函数
+// 都应获 NoReturn，且 caller 在调用 wrap_die 后截断为 unreachable。
+bool testDerivedInternalNoReturnMultiLayerTruncates() {
+  ScopedV7SingleEngineEnv env;
+  llvm::LLVMContext context;
+  llvm::Module module("local-ssa-derived-noreturn-multi", context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAbi(module);
+  llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::Type *i32Type = llvm::Type::getInt32Ty(context);
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  auto *exitType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {i32Type}, false);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::Function *exitFn = llvm::Function::Create(
+      exitType, llvm::GlobalValue::ExternalLinkage, "exit", module);
+
+  llvm::Function *die = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "derived_chain_die",
+      module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", die));
+    builder.CreateCall(exitFn, {llvm::ConstantInt::get(i32Type, 2)});
+    builder.CreateRetVoid();
+  }
+  llvm::Function *wrapDie = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "derived_chain_wrap_die",
+      module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", wrapDie));
+    builder.CreateCall(die);
+    builder.CreateRetVoid();
+  }
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "derived_chain_caller",
+      module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", caller));
+    builder.CreateCall(wrapDie);
+    storeRegister(builder, rdi, llvm::ConstantInt::get(i64Type, 9), "RDI");
+    builder.CreateRetVoid();
+  }
+
+  (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+
+  die = module.getFunction("derived_chain_die");
+  wrapDie = module.getFunction("derived_chain_wrap_die");
+  caller = module.getFunction("derived_chain_caller");
+  bool ok =
+      expect(die != nullptr && wrapDie != nullptr && caller != nullptr,
+             "derived noreturn multi-layer functions missing");
+  if (!ok) {
+    return false;
+  }
+  ok &= expect(die->hasFnAttribute(llvm::Attribute::NoReturn),
+               "deep derived noreturn function was not marked NoReturn");
+  ok &= expect(wrapDie->hasFnAttribute(llvm::Attribute::NoReturn),
+               "middle derived noreturn function was not marked NoReturn");
+  const llvm::CallInst *wrapCall =
+      findCallToName(*caller, "derived_chain_wrap_die");
+  ok &= expect(wrapCall != nullptr, "call to derived_chain_wrap_die missing");
+  if (wrapCall != nullptr) {
+    ok &= expect(wrapCall->getNextNode() != nullptr &&
+                     llvm::isa<llvm::UnreachableInst>(
+                         wrapCall->getNextNode()),
+                 "caller of multi-layer derived noreturn was not truncated");
+  }
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after multi-layer derived noreturn");
+}
+
+// 负例：任一可达路径仍能 ret 的内部函数绝不能被标 NoReturn 或截断调用者。
+bool testDerivedInternalNoReturnNegativeKeepsReturnPaths() {
+  ScopedV7SingleEngineEnv env;
+  llvm::LLVMContext context;
+  llvm::Module module("local-ssa-derived-noreturn-negative", context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAbi(module);
+  llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::Type *i32Type = llvm::Type::getInt32Ty(context);
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  auto *exitType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {i32Type}, false);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::Function *exitFn = llvm::Function::Create(
+      exitType, llvm::GlobalValue::ExternalLinkage, "exit", module);
+
+  llvm::Function *maybeDie = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "derived_maybe_die",
+      module);
+  {
+    llvm::BasicBlock *entry =
+        llvm::BasicBlock::Create(context, "entry", maybeDie);
+    llvm::BasicBlock *exitBlock =
+        llvm::BasicBlock::Create(context, "exit_path", maybeDie);
+    llvm::BasicBlock *retBlock =
+        llvm::BasicBlock::Create(context, "ret_path", maybeDie);
+    llvm::IRBuilder<> builder(entry);
+    llvm::Value *cond = loadRegister(builder, rdi, "RDI", "cond");
+    llvm::Value *nonzero =
+        builder.CreateICmpNE(cond, llvm::ConstantInt::get(i64Type, 0),
+                             "cond.nonzero");
+    builder.CreateCondBr(nonzero, exitBlock, retBlock);
+    builder.SetInsertPoint(exitBlock);
+    builder.CreateCall(exitFn, {llvm::ConstantInt::get(i32Type, 1)});
+    builder.CreateRetVoid();
+    builder.SetInsertPoint(retBlock);
+    builder.CreateRetVoid();
+  }
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "derived_negative_caller",
+      module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", caller));
+    builder.CreateCall(maybeDie);
+    storeRegister(builder, rdi, llvm::ConstantInt::get(i64Type, 7), "RDI");
+    builder.CreateRetVoid();
+  }
+
+  (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+
+  maybeDie = module.getFunction("derived_maybe_die");
+  caller = module.getFunction("derived_negative_caller");
+  bool ok = expect(maybeDie != nullptr && caller != nullptr,
+                   "derived noreturn negative functions missing");
+  if (!ok) {
+    return false;
+  }
+  ok &= expect(!maybeDie->hasFnAttribute(llvm::Attribute::NoReturn),
+               "function with a reachable return was marked NoReturn");
+  bool maybeDieHasReturn = false;
+  for (llvm::BasicBlock &block : *maybeDie) {
+    maybeDieHasReturn |= llvm::isa<llvm::ReturnInst>(block.getTerminator());
+  }
+  ok &= expect(maybeDieHasReturn,
+               "reachable return path was unexpectedly removed");
+
+  const llvm::CallInst *maybeCall =
+      findCallToName(*caller, "derived_maybe_die");
+  ok &= expect(maybeCall != nullptr,
+               "call to returning internal function disappeared");
+  if (maybeCall != nullptr) {
+    ok &= expect(maybeCall->getNextNode() != nullptr &&
+                     !llvm::isa<llvm::UnreachableInst>(
+                         maybeCall->getNextNode()),
+                 "call to returning internal function was truncated");
+  }
+  bool callerHasReturn = false;
+  for (llvm::BasicBlock &block : *caller) {
+    callerHasReturn |= llvm::isa<llvm::ReturnInst>(block.getTerminator());
+  }
+  ok &= expect(callerHasReturn,
+               "caller return path after returning internal call was lost");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after derived noreturn negative");
+}
+
+// 不动点幂等：模块完成 noreturn 截断后再次调用
+// truncateKnownAndDerivedNoReturnCalls 必须立即返回 false（0 空转），
+// 不能把已经紧跟 unreachable 的 noreturn 调用点重复计入 work。
+bool testTruncateKnownAndDerivedNoReturnCallsIdempotent() {
+  ScopedV7SingleEngineEnv env;
+  llvm::LLVMContext context;
+  llvm::Module module("local-ssa-truncate-noreturn-idempotent", context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAbi(module);
+  llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::Function *external = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage,
+      "truncate_fixed_point_noreturn_ext", module);
+
+  notdec::bin2llvm::NativeExternalPrototypeMap prototypes;
+  notdec::bin2llvm::NativeExternalPrototype prototype;
+  prototype.NoReturn = true;
+  prototypes.emplace("truncate_fixed_point_noreturn_ext", prototype);
+
+  llvm::Function *die = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "truncate_fixed_point_die",
+      module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", die));
+    builder.CreateCall(external);
+    builder.CreateRetVoid();
+  }
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "truncate_fixed_point_caller", module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", caller));
+    builder.CreateCall(die);
+    storeRegister(builder, rdi, llvm::ConstantInt::get(i64Type, 9), "RDI");
+    builder.CreateRetVoid();
+  }
+
+  const bool firstChanged =
+      notdec::bin2llvm::truncateKnownAndDerivedNoReturnCalls(module,
+                                                             prototypes);
+  bool ok = expect(firstChanged,
+                   "first noreturn truncation pass did not report changes");
+  die = module.getFunction("truncate_fixed_point_die");
+  caller = module.getFunction("truncate_fixed_point_caller");
+  ok &= expect(die != nullptr && caller != nullptr,
+               "noreturn truncation test functions missing");
+  if (!ok) {
+    return false;
+  }
+  ok &= expect(die->hasFnAttribute(llvm::Attribute::NoReturn),
+               "derived internal noreturn function was not marked NoReturn");
+  const llvm::CallInst *dieCall =
+      findCallToName(*caller, "truncate_fixed_point_die");
+  ok &= expect(dieCall != nullptr, "call to derived noreturn disappeared");
+  if (dieCall != nullptr) {
+    ok &= expect(dieCall->getNextNode() != nullptr &&
+                     llvm::isa<llvm::UnreachableInst>(dieCall->getNextNode()),
+                 "derived noreturn call was not truncated to unreachable");
+  }
+
+  // 已截断的模块必须是不动点：再次调用不得报告任何截断/派生变化，
+  // 否则外层不动点循环会在存在 noreturn 调用的模块上空转到上限。
+  const bool secondChanged =
+      notdec::bin2llvm::truncateKnownAndDerivedNoReturnCalls(module,
+                                                             prototypes);
+  ok &= expect(!secondChanged,
+               "already truncated module was not a noreturn fixed point");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after noreturn idempotence test");
+}
+
 } // namespace
 
 int main() {
@@ -8794,5 +9147,9 @@ int main() {
   ok &= testLocalSsaEffectSummaryFramePointerPtrToIntCallInNotEscape();
   ok &= testLocalSsaEffectSummarySelectBothArmsUseEntry();
   ok &= testLocalSsaEffectSummaryDisjointOrFrameRestore();
+  ok &= testDerivedInternalNoReturnSingleLayerTruncatesAndPreserves();
+  ok &= testDerivedInternalNoReturnMultiLayerTruncates();
+  ok &= testDerivedInternalNoReturnNegativeKeepsReturnPaths();
+  ok &= testTruncateKnownAndDerivedNoReturnCallsIdempotent();
   return ok ? 0 : 1;
 }

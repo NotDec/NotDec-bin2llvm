@@ -422,7 +422,8 @@ bool truncateKnownNoReturnCalls(
     for (llvm::BasicBlock &block : function) {
       for (llvm::Instruction &inst : block) {
         auto *call = llvm::dyn_cast<llvm::CallInst>(&inst);
-        if (call == nullptr || call->getNextNode() == nullptr) {
+        if (call == nullptr || call->getNextNode() == nullptr ||
+            llvm::isa<llvm::UnreachableInst>(call->getNextNode())) {
           continue;
         }
         llvm::Function *callee = call->getCalledFunction();
@@ -453,6 +454,94 @@ bool truncateKnownNoReturnCalls(
     llvm::removeUnreachableBlocks(*function);
   }
   return !work.empty();
+}
+
+namespace {
+
+bool isDerivedNoReturnCandidate(const llvm::Function &function) {
+  if (function.isDeclaration() || function.isIntrinsic() ||
+      function.getName().starts_with("notdec.") || function.empty() ||
+      function.hasFnAttribute(llvm::Attribute::Naked) ||
+      function.isVarArg()) {
+    return false;
+  }
+  return true;
+}
+
+// 只统计从入口可达的块：前面已对截断过的函数做过 removeUnreachableBlocks，
+// 这里再显式只看可达块，避免不可达块里的 ret 把真正不返回的函数漏掉。
+bool functionHasNoReachableReturn(const llvm::Function &function) {
+  llvm::SmallVector<const llvm::BasicBlock *, 16> worklist;
+  llvm::SmallPtrSet<const llvm::BasicBlock *, 16> visited;
+  worklist.push_back(&function.getEntryBlock());
+  bool hasInstruction = false;
+  while (!worklist.empty()) {
+    const llvm::BasicBlock *block = worklist.pop_back_val();
+    if (!visited.insert(block).second) {
+      continue;
+    }
+    for (const llvm::Instruction &inst : *block) {
+      hasInstruction = true;
+      if (llvm::isa<llvm::ReturnInst>(inst)) {
+        return false;
+      }
+    }
+    for (const llvm::BasicBlock *successor : llvm::successors(block)) {
+      if (visited.count(successor) == 0) {
+        worklist.push_back(successor);
+      }
+    }
+  }
+  // 空函数/没有任何指令的函数不能仅凭"没有 ret"就推成 noreturn。
+  return hasInstruction;
+}
+
+} // namespace
+
+bool truncateKnownAndDerivedNoReturnCalls(
+    llvm::Module &module, const NativeExternalPrototypeMap &prototypes,
+    const std::map<llvm::Function *, FunctionSummaryFacts> *facts,
+    const std::set<llvm::Function *> *extraNoReturn) {
+  std::set<llvm::Function *> derivedNoReturn;
+  bool changedAnyRound = false;
+  // 每轮要么新增至少一个 derivedNoReturn 函数、要么截断至少一个调用点，
+  // 模块内函数数量有限，module.size() + 1 是确定性安全上限。
+  const size_t maxRounds = module.size() + 1;
+  for (size_t round = 0; round < maxRounds; ++round) {
+    std::set<llvm::Function *> effectiveNoReturn;
+    if (extraNoReturn != nullptr) {
+      effectiveNoReturn.insert(extraNoReturn->begin(), extraNoReturn->end());
+    }
+    effectiveNoReturn.insert(derivedNoReturn.begin(), derivedNoReturn.end());
+    for (llvm::Function &function : module) {
+      if (function.hasFnAttribute(llvm::Attribute::NoReturn)) {
+        effectiveNoReturn.insert(&function);
+      }
+    }
+    const bool truncated = truncateKnownNoReturnCalls(
+        module, prototypes, facts, &effectiveNoReturn);
+
+    bool derivedNew = false;
+    for (llvm::Function &function : module) {
+      if (!isDerivedNoReturnCandidate(function)) {
+        continue;
+      }
+      if (function.hasFnAttribute(llvm::Attribute::NoReturn)) {
+        continue;
+      }
+      if (!functionHasNoReachableReturn(function)) {
+        continue;
+      }
+      derivedNoReturn.insert(&function);
+      function.addFnAttr(llvm::Attribute::NoReturn);
+      derivedNew = true;
+    }
+    if (!truncated && !derivedNew) {
+      break;
+    }
+    changedAnyRound = true;
+  }
+  return changedAnyRound;
 }
 
 void eraseUnusedSummaryHelperDeclarations(llvm::Module &module) {
