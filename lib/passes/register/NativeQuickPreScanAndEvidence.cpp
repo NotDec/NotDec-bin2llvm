@@ -494,6 +494,160 @@ bool isBareOrCastOtherEntry(llvm::Value *value,
   return false;
 }
 
+const llvm::Value *stripCastAndFreezeValue(const llvm::Value *value) {
+  for (unsigned depth = 0; value != nullptr && depth < 16; ++depth) {
+    auto *inst = llvm::dyn_cast<llvm::Instruction>(value);
+    if (inst == nullptr) {
+      break;
+    }
+    if (!llvm::isa<llvm::CastInst>(inst) &&
+        !llvm::isa<llvm::FreezeInst>(inst)) {
+      break;
+    }
+    value = inst->getOperand(0);
+  }
+  return value;
+}
+
+bool isRegisterGlobalMemoryLoad(const llvm::LoadInst &load) {
+  if (load.getMetadata("notdec.register.access") != nullptr) {
+    return true;
+  }
+  return pointerIsRegisterGlobal(load.getPointerOperand());
+}
+
+const llvm::Value *stripChainConstantOffset(const llvm::Value *value) {
+  // Bounded peel of nested casts/freezes and constant pointer offsets, matching
+  // RegisterExternalShapes.cpp's stripConstantPointerOffset.  Operator walks
+  // both Instruction and ConstantExpr forms so constant folded pointer casts
+  // such as `ptr inttoptr (i64 CONST)` are peeled as well.
+  for (unsigned step = 0; value != nullptr && step < 8; ++step) {
+    auto *op = llvm::dyn_cast<llvm::Operator>(value);
+    if (op == nullptr) {
+      break;
+    }
+    const unsigned opcode = op->getOpcode();
+    if (llvm::isa<llvm::FreezeInst>(value) ||
+        llvm::Instruction::isCast(opcode)) {
+      if (op->getNumOperands() == 0) {
+        break;
+      }
+      value = op->getOperand(0);
+      continue;
+    }
+    switch (opcode) {
+    case llvm::Instruction::Add:
+    case llvm::Instruction::Or: {
+      const llvm::Value *lhs = op->getOperand(0);
+      const llvm::Value *rhs = op->getOperand(1);
+      if (llvm::isa<llvm::ConstantInt>(rhs)) {
+        value = lhs;
+        continue;
+      }
+      if (llvm::isa<llvm::ConstantInt>(lhs)) {
+        value = rhs;
+        continue;
+      }
+      return value;
+    }
+    case llvm::Instruction::Sub: {
+      if (llvm::isa<llvm::ConstantInt>(op->getOperand(1))) {
+        value = op->getOperand(0);
+        continue;
+      }
+      return value;
+    }
+    case llvm::Instruction::GetElementPtr: {
+      if (auto *gep = llvm::dyn_cast<llvm::GEPOperator>(value)) {
+        if (gep->hasAllConstantIndices()) {
+          value = gep->getPointerOperand();
+          continue;
+        }
+      }
+      return value;
+    }
+    default:
+      return value;
+    }
+  }
+  return value;
+}
+
+bool isNonzeroConstantAddressOrGlobalLoad(const llvm::Value *value) {
+  auto *load = llvm::dyn_cast_or_null<llvm::LoadInst>(value);
+  if (load == nullptr || isRegisterGlobalMemoryLoad(*load)) {
+    return false;
+  }
+  const llvm::Value *pointer =
+      stripChainConstantOffset(load->getPointerOperand());
+  if (auto *integer = llvm::dyn_cast_or_null<llvm::ConstantInt>(pointer)) {
+    return !integer->isZero();
+  }
+  return llvm::isa_and_nonnull<llvm::GlobalValue>(pointer);
+}
+
+bool isSlot0ChainHit(
+    const llvm::Value *value, llvm::GlobalVariable *slot0Global,
+    const llvm::SmallPtrSetImpl<const llvm::Value *> &slot0Values) {
+  const llvm::Value *stripped = stripCastAndFreezeValue(value);
+  if (stripped == nullptr) {
+    return false;
+  }
+  if (slot0Values.count(value) != 0 || slot0Values.count(stripped) != 0) {
+    return true;
+  }
+  auto *call = llvm::dyn_cast<llvm::CallBase>(stripped);
+  if (call == nullptr) {
+    return false;
+  }
+  auto info = parseNativeRegisterBoundary(*call);
+  return info &&
+         info->Global == slot0Global &&
+         (info->Kind == NativeRegisterBoundaryKind::Entry ||
+          info->Kind == NativeRegisterBoundaryKind::CallOut);
+}
+
+llvm::SmallPtrSet<const llvm::LoadInst *, 8>
+collectIndirectCallTargetChainIntermediates(
+    const llvm::CallBase &call, llvm::GlobalVariable *slot0Global,
+    const llvm::SmallPtrSetImpl<const llvm::Value *> &slot0Values) {
+  llvm::SmallPtrSet<const llvm::LoadInst *, 8> intermediates;
+  if (slot0Global == nullptr || call.getCalledFunction() != nullptr) {
+    return intermediates;
+  }
+  constexpr unsigned MaxChainLoads = 4;
+  llvm::SmallVector<const llvm::LoadInst *, MaxChainLoads> chainLoads;
+  const llvm::Value *cursor = call.getCalledOperand();
+  bool reachedSlot0 = false;
+  bool tooDeep = false;
+  while (cursor != nullptr) {
+    cursor = stripCastAndFreezeValue(cursor);
+    if (isSlot0ChainHit(cursor, slot0Global, slot0Values)) {
+      reachedSlot0 = true;
+      break;
+    }
+    auto *load = llvm::dyn_cast_or_null<llvm::LoadInst>(cursor);
+    if (load == nullptr || isRegisterGlobalMemoryLoad(*load)) {
+      break;
+    }
+    if (chainLoads.size() >= MaxChainLoads) {
+      tooDeep = true;
+      break;
+    }
+    chainLoads.push_back(load);
+    cursor = stripChainConstantOffset(load->getPointerOperand());
+  }
+  if (!reachedSlot0 || tooDeep || chainLoads.size() < 2) {
+    return intermediates;
+  }
+  for (const llvm::LoadInst *load : chainLoads) {
+    if (slot0Values.count(load) == 0) {
+      intermediates.insert(load);
+    }
+  }
+  return intermediates;
+}
+
 struct ValueSourceFlags {
   bool SawEntry = false;
   bool SawOtherEntry = false;
@@ -854,6 +1008,80 @@ struct EvidenceClassifier {
       }
     }
     return false;
+  }
+
+  // Sibling devirtualization target evidence: a residual value register is
+  // consumed before the call when the same value is both compared against a
+  // non-null address/global/constant-address load and used as another indirect
+  // call target in the same function.  Traverse only CastInst/FreezeInst users
+  // (max 16 steps) so derived masks/shifts (And/LShr) cannot manufacture this
+  // evidence for the original argument slot.
+  bool siblingDevirtTargetConsumedBeforeCall(
+      llvm::Value *value, llvm::CallBase &call,
+      llvm::DominatorTree &domTree) const {
+    if (value == nullptr || call.getCalledFunction() != nullptr) {
+      return false;
+    }
+    auto happensBeforeCall = [&](llvm::Instruction &inst) {
+      if (inst.getParent() == call.getParent()) {
+        return inst.comesBefore(&call);
+      }
+      return domTree.dominates(&inst, &call);
+    };
+    struct PendingValue {
+      llvm::Value *Value;
+      unsigned Depth;
+    };
+    llvm::SmallVector<PendingValue, 16> worklist{{value, 0}};
+    llvm::SmallPtrSet<const llvm::Value *, 32> visited;
+    bool sawDominatingEqNeCmp = false;
+    bool sawSiblingIndirectCallTarget = false;
+    while (!worklist.empty()) {
+      PendingValue pending = worklist.pop_back_val();
+      if (pending.Value == nullptr ||
+          !visited.insert(pending.Value).second) {
+        continue;
+      }
+      llvm::Value *current = pending.Value;
+      for (llvm::User *user : current->users()) {
+        if (auto *otherCall = llvm::dyn_cast<llvm::CallBase>(user)) {
+          if (otherCall != &call &&
+              otherCall->getCalledFunction() == nullptr &&
+              otherCall->getCalledOperand() == current &&
+              otherCall->getFunction() == call.getFunction()) {
+            sawSiblingIndirectCallTarget = true;
+          }
+        }
+        if (auto *compare = llvm::dyn_cast<llvm::ICmpInst>(user)) {
+          const llvm::ICmpInst::Predicate predicate =
+              compare->getPredicate();
+          if ((predicate == llvm::ICmpInst::ICMP_EQ ||
+               predicate == llvm::ICmpInst::ICMP_NE) &&
+              happensBeforeCall(*compare)) {
+            for (unsigned index = 0; index < 2; ++index) {
+              if (compare->getOperand(index) != current) {
+                continue;
+              }
+              const llvm::Value *other = compare->getOperand(1 - index);
+              if (!isZeroConstantValue(other) &&
+                  (isAddressConstantCounterpart(other) ||
+                   isNonzeroConstantAddressOrGlobalLoad(other))) {
+                sawDominatingEqNeCmp = true;
+                break;
+              }
+            }
+          }
+          continue;
+        }
+        if (pending.Depth < 16 &&
+            (llvm::isa<llvm::CastInst>(user) ||
+             llvm::isa<llvm::FreezeInst>(user))) {
+          worklist.push_back(
+              {llvm::cast<llvm::Value>(user), pending.Depth + 1});
+        }
+      }
+    }
+    return sawDominatingEqNeCmp && sawSiblingIndirectCallTarget;
   }
 };
 
@@ -1694,6 +1922,66 @@ collectLocalSsaExternalCallsiteEvidence(
       const auto *callIns =
           callInsIt == index.CallInsByOwner.end() ? nullptr : &callInsIt->second;
 
+      llvm::GlobalVariable *slot0Global = nullptr;
+      llvm::SmallPtrSet<const llvm::Value *, 16> slot0Values;
+      llvm::SmallPtrSet<const llvm::LoadInst *, 8>
+          indirectCallChainIntermediates;
+      if (callee == nullptr) {
+        const NativeRegisterCallInputSlot *slot0 = nullptr;
+        for (const NativeRegisterCallInputSlot &slot : *slots) {
+          if (slot.Float ||
+              slot.Kind != NativeRegisterCallInputSlotKind::Register) {
+            continue;
+          }
+          slot0 = &slot;
+          auto globalIt = unitsByName.find(slot.UnitName);
+          if (globalIt != unitsByName.end()) {
+            slot0Global = globalIt->second;
+          }
+          break;
+        }
+        if (slot0 != nullptr && slot0Global != nullptr) {
+          unsigned registerWidth = 0;
+          auto unitIt = units.find(slot0Global);
+          if (unitIt != units.end()) {
+            registerWidth = registerWidthOf(unitIt->second);
+          }
+          uint64_t slotStart = slot0->OffsetBits;
+          uint64_t slotWidth = slot0->SizeBits;
+          if (slotWidth == 0 && registerWidth > slot0->OffsetBits) {
+            slotWidth = registerWidth - slot0->OffsetBits;
+          }
+          uint64_t slotEnd = slotStart + slotWidth;
+          std::vector<std::pair<llvm::CallBase *,
+                                NativeRegisterBoundaryInfo>>
+              slot0Overlaps;
+          if (slotWidth != 0) {
+            isRegisterSlotCoveredByCallIns(callIns, slot0Global, slotStart,
+                                           slotEnd, slot0Overlaps);
+          }
+          for (const auto &entry : slot0Overlaps) {
+            if (entry.second.Value != nullptr) {
+              slot0Values.insert(
+                  stripCastAndFreezeValue(entry.second.Value));
+            }
+          }
+          if (slot0Overlaps.empty()) {
+            auto entriesIt = index.Entries.find(slot0Global);
+            if (entriesIt != index.Entries.end()) {
+              for (llvm::CallInst *entryNode : entriesIt->second) {
+                if (entryNode != nullptr) {
+                  slot0Values.insert(
+                      stripCastAndFreezeValue(entryNode));
+                }
+              }
+            }
+          }
+          indirectCallChainIntermediates =
+              collectIndirectCallTargetChainIntermediates(
+                  call, slot0Global, slot0Values);
+        }
+      }
+
       bool hasStackSlot = false;
       for (const NativeRegisterCallInputSlot &slot : *slots) {
         if (slot.Kind == NativeRegisterCallInputSlotKind::Stack) {
@@ -1842,6 +2130,38 @@ collectLocalSsaExternalCallsiteEvidence(
                 break;
               }
             }
+            if (!slot.Float && global != slot0Global) {
+              // Only protect an intermediate table pointer when an untouched
+              // non-input entry gap already sits before it in the integer
+              // prefix (e.g. FUN_620250's untouched RSI before RDX).  Without
+              // such a gap the pointer is a real argument (e.g. RSI=%tbl).
+              bool hasUntouchedEntryGapBefore = false;
+              for (const auto &prevEntry : evidence.Slots) {
+                if (!prevEntry.Float &&
+                    prevEntry.Kind ==
+                        NativeRegisterCallInputSlotKind::Register &&
+                    prevEntry.Origin ==
+                        NativeRegisterCallsiteValueOrigin::ForwardedEntry &&
+                    !prevEntry.CallerInput && !prevEntry.ExplicitCopy) {
+                  hasUntouchedEntryGapBefore = true;
+                  break;
+                }
+              }
+              if (hasUntouchedEntryGapBefore) {
+                for (const auto &entry : overlaps) {
+                  if (entry.second.Value == nullptr) {
+                    continue;
+                  }
+                  auto *load = llvm::dyn_cast<llvm::LoadInst>(
+                      stripCastAndFreezeValue(entry.second.Value));
+                  if (load != nullptr &&
+                      indirectCallChainIntermediates.count(load) != 0) {
+                    slotEvidence.ConsumedLocal = true;
+                    break;
+                  }
+                }
+              }
+            }
           }
           if (!slotEvidence.ExplicitCopy) {
             llvm::DominatorTree &domTreeRef = getDomTree();
@@ -1851,6 +2171,17 @@ collectLocalSsaExternalCallsiteEvidence(
                                                       domTreeRef)) {
                 slotEvidence.ConsumedLocal = true;
                 break;
+              }
+            }
+            if (!slotEvidence.ConsumedLocal) {
+              llvm::DominatorTree &domTreeRef = getDomTree();
+              for (const auto &entry : overlaps) {
+                if (entry.second.Value != nullptr &&
+                    classifier.siblingDevirtTargetConsumedBeforeCall(
+                        entry.second.Value, call, domTreeRef)) {
+                  slotEvidence.ConsumedLocal = true;
+                  break;
+                }
               }
             }
           }
