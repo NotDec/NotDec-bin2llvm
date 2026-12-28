@@ -5616,6 +5616,228 @@ bool testPhiGuardBitAssemblyPrPrunesEntryRsi() {
   return ok && verifyOk(module, "module failed verifier after pr phi-guard test");
 }
 
+// 正例 1（add 常量偏移剥离）：header 块内 i64 guardPhi 与 valuePhi 配对，
+// 分支条件为 icmp eq (add guardPhi, 1), 0（php-ffi FUN_1c570 形态）。
+// store 出边要求 guardPhi != -1；predEntry 入边 guardPhi=-1 与守卫矛盾，
+// 被剪掉，%R9.entry 不进入 EntryDemanded。
+bool testPhiGuardAddOffsetIcmpPrunesEntryR9() {
+  llvm::LLVMContext context;
+  llvm::Module module("demand-phi-guard-add-offset", context);
+  attachTestAbi(module);
+  llvm::Type *i1 = llvm::Type::getInt1Ty(context);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::GlobalVariable *r9 = createRegisterGlobal(module, "R9");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64, false, llvm::GlobalValue::ExternalLinkage, nullptr, "sink");
+  auto *functionType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {i1}, false);
+  llvm::Function *function = llvm::Function::Create(
+      functionType, llvm::GlobalValue::ExternalLinkage,
+      "phi_guard_add_offset", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::BasicBlock *predDefined =
+      llvm::BasicBlock::Create(context, "pred_defined", function);
+  llvm::BasicBlock *predEntry =
+      llvm::BasicBlock::Create(context, "pred_entry", function);
+  llvm::BasicBlock *header =
+      llvm::BasicBlock::Create(context, "header", function);
+  llvm::BasicBlock *storeBlock =
+      llvm::BasicBlock::Create(context, "store_bb", function);
+  llvm::BasicBlock *skipBlock =
+      llvm::BasicBlock::Create(context, "skip_bb", function);
+
+  llvm::IRBuilder<> entryBuilder(entry);
+  entryBuilder.CreateCondBr(function->getArg(0), predEntry, predDefined);
+
+  llvm::IRBuilder<> definedBuilder(predDefined);
+  definedBuilder.CreateBr(header);
+
+  llvm::IRBuilder<> entryReadBuilder(predEntry);
+  llvm::Value *entryR9 = notdec::bin2llvm::createNativeRegisterBoundary(
+      entryReadBuilder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry,
+      r9, i64, 64, 0, nullptr, "R9.entry");
+  entryReadBuilder.CreateBr(header);
+
+  llvm::IRBuilder<> headerBuilder(header);
+  llvm::PHINode *guardPhi = headerBuilder.CreatePHI(i64, 2, "guard_phi");
+  llvm::PHINode *valuePhi = headerBuilder.CreatePHI(i64, 2, "val");
+  guardPhi->addIncoming(llvm::ConstantInt::get(i64, 0), predDefined);
+  guardPhi->addIncoming(llvm::ConstantInt::get(i64, ~0ULL), predEntry);
+  valuePhi->addIncoming(llvm::ConstantInt::get(i64, 9), predDefined);
+  valuePhi->addIncoming(entryR9, predEntry);
+  llvm::Value *offset =
+      headerBuilder.CreateAdd(guardPhi, llvm::ConstantInt::get(i64, 1),
+                              "guard_offset");
+  llvm::Value *guard =
+      headerBuilder.CreateICmpEQ(offset, llvm::ConstantInt::get(i64, 0),
+                                 "guard_eq");
+  headerBuilder.CreateCondBr(guard, skipBlock, storeBlock);
+
+  llvm::IRBuilder<> storeBuilder(storeBlock);
+  storeBuilder.CreateStore(valuePhi, sink);
+  storeBuilder.CreateRetVoid();
+
+  llvm::IRBuilder<> skipBuilder(skipBlock);
+  skipBuilder.CreateRetVoid();
+
+  overrideRegisterSummaryMasks(*function, "R9",
+                               llvm::APInt::getAllOnes(64),
+                               llvm::APInt::getAllOnes(64),
+                               llvm::APInt(64, 0));
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+  const auto *facts = functionFacts(summary, "phi_guard_add_offset");
+  bool ok = expect(facts != nullptr, "add-offset phi-guard facts missing");
+  const notdec::bin2llvm::NativeRegisterDemandRegisterFacts *r9Facts =
+      facts != nullptr ? registerFacts(*facts, "R9") : nullptr;
+  ok &= expect(r9Facts != nullptr, "add-offset phi-guard R9 facts missing");
+  ok &= expect(r9Facts != nullptr && maskEquals(r9Facts->EntryDemanded, 64, 0),
+               "add-offset phi guard did not prune R9.entry");
+  ok &= expect(r9Facts != nullptr && maskEquals(r9Facts->EntryObserved, 64, 0),
+               "add-offset phi guard did not prune R9 entry observation");
+  return ok && verifyOk(module, "module failed verifier after add-offset test");
+}
+
+// 多前驱全覆盖 PHI 守卫用例：header 块内 flag/value 两个配对 PHI；
+// valuePhi 在 predA 入边承载 R9.entry（flag=1），在 predB 入边承载常量 9
+// （flag=0）。useBB 有 pred1/pred2 两个可达前驱，idom(useBB)=dispatch 无守卫。
+// mode 0（正例）：pred1/pred2 的出边都蕴含 flag==0，predA 入边被剪掉；
+// mode 1（负例）：pred1 有守卫、pred2 无守卫（无条件跳 useBB），不剪枝；
+// mode 2（负例）：pred2 的守卫蕴含 flag==1，与 predA 入边不矛盾，不剪枝。
+bool runAllPredsPhiGuardCase(const char *moduleName, const char *functionName,
+                             int mode, uint64_t expectedMask,
+                             const char *failureLabel) {
+  llvm::LLVMContext context;
+  llvm::Module module(moduleName, context);
+  attachTestAbi(module);
+  llvm::Type *i1 = llvm::Type::getInt1Ty(context);
+  llvm::Type *i8 = llvm::Type::getInt8Ty(context);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::GlobalVariable *r9 = createRegisterGlobal(module, "R9");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64, false, llvm::GlobalValue::ExternalLinkage, nullptr, "sink");
+  auto *functionType = llvm::FunctionType::get(
+      llvm::Type::getVoidTy(context), {i1, i1}, false);
+  llvm::Function *function = llvm::Function::Create(
+      functionType, llvm::GlobalValue::ExternalLinkage, functionName, module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::BasicBlock *predA =
+      llvm::BasicBlock::Create(context, "pred_a", function);
+  llvm::BasicBlock *predB =
+      llvm::BasicBlock::Create(context, "pred_b", function);
+  llvm::BasicBlock *header =
+      llvm::BasicBlock::Create(context, "header", function);
+  llvm::BasicBlock *dispatch =
+      llvm::BasicBlock::Create(context, "dispatch", function);
+  llvm::BasicBlock *pred1 =
+      llvm::BasicBlock::Create(context, "pred1", function);
+  llvm::BasicBlock *pred2 =
+      llvm::BasicBlock::Create(context, "pred2", function);
+  llvm::BasicBlock *useBB =
+      llvm::BasicBlock::Create(context, "use_bb", function);
+  llvm::BasicBlock *exit1 =
+      llvm::BasicBlock::Create(context, "exit1", function);
+  llvm::BasicBlock *exit2 =
+      llvm::BasicBlock::Create(context, "exit2", function);
+
+  llvm::IRBuilder<> entryBuilder(entry);
+  llvm::Value *entryR9 = notdec::bin2llvm::createNativeRegisterBoundary(
+      entryBuilder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, r9,
+      i64, 64, 0, nullptr, "R9.entry");
+  entryBuilder.CreateCondBr(function->getArg(0), predA, predB);
+
+  llvm::IRBuilder<> predABuilder(predA);
+  predABuilder.CreateBr(header);
+  llvm::IRBuilder<> predBBuilder(predB);
+  predBBuilder.CreateBr(header);
+
+  llvm::IRBuilder<> headerBuilder(header);
+  llvm::PHINode *flagPhi = headerBuilder.CreatePHI(i8, 2, "flag");
+  llvm::PHINode *valuePhi = headerBuilder.CreatePHI(i64, 2, "val");
+  flagPhi->addIncoming(llvm::ConstantInt::get(i8, 1), predA);
+  flagPhi->addIncoming(llvm::ConstantInt::get(i8, 0), predB);
+  valuePhi->addIncoming(entryR9, predA);
+  valuePhi->addIncoming(llvm::ConstantInt::get(i64, 9), predB);
+  headerBuilder.CreateBr(dispatch);
+
+  llvm::IRBuilder<> dispatchBuilder(dispatch);
+  dispatchBuilder.CreateCondBr(function->getArg(1), pred1, pred2);
+
+  llvm::IRBuilder<> pred1Builder(pred1);
+  llvm::Value *cmp1 = pred1Builder.CreateICmpEQ(
+      flagPhi, llvm::ConstantInt::get(i8, 0), "flag_is_zero");
+  pred1Builder.CreateCondBr(cmp1, useBB, exit1);
+
+  llvm::IRBuilder<> pred2Builder(pred2);
+  if (mode == 1) {
+    pred2Builder.CreateBr(useBB);
+  } else {
+    llvm::Value *cmp2 = pred2Builder.CreateICmpEQ(
+        flagPhi, llvm::ConstantInt::get(i8, mode == 2 ? 1 : 0),
+        "flag_is_expected");
+    pred2Builder.CreateCondBr(cmp2, useBB, exit2);
+  }
+
+  llvm::IRBuilder<> useBuilder(useBB);
+  useBuilder.CreateStore(valuePhi, sink);
+  useBuilder.CreateRetVoid();
+
+  llvm::IRBuilder<> exit1Builder(exit1);
+  exit1Builder.CreateRetVoid();
+  llvm::IRBuilder<> exit2Builder(exit2);
+  exit2Builder.CreateRetVoid();
+
+  overrideRegisterSummaryMasks(*function, "R9",
+                               llvm::APInt::getAllOnes(64),
+                               llvm::APInt::getAllOnes(64),
+                               llvm::APInt(64, 0));
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+  const auto *facts = functionFacts(summary, functionName);
+  bool ok = expect(facts != nullptr, "all-preds phi-guard facts missing");
+  const notdec::bin2llvm::NativeRegisterDemandRegisterFacts *r9Facts =
+      facts != nullptr ? registerFacts(*facts, "R9") : nullptr;
+  ok &= expect(r9Facts != nullptr, "all-preds phi-guard R9 facts missing");
+  ok &= expect(r9Facts != nullptr &&
+                   maskEquals(r9Facts->EntryDemanded, 64, expectedMask),
+               failureLabel);
+  ok &= expect(r9Facts != nullptr &&
+                   maskEquals(r9Facts->EntryObserved, 64, expectedMask),
+               failureLabel);
+  return ok && verifyOk(module,
+                        "module failed verifier after all-preds phi-guard test");
+}
+
+// 正例 2：两个前驱 pred1/pred2 到 useBB 的出边都蕴含 flag==0，predA 的
+// valuePhi 入边（flag=1）与所有前驱守卫矛盾，被剪掉，R9 入口不被需求。
+bool testPhiGuardAllPredsPrunesEntryR9() {
+  return runAllPredsPhiGuardCase(
+      "demand-phi-guard-allpreds-pos", "phi_guard_allpreds_pos", 0, 0,
+      "all-preds phi guard did not prune R9.entry");
+}
+
+// 负例：仅一个前驱有守卫（另一些无守卫或与该入边不矛盾），不得剪枝，
+// 保守保留 R9.entry 需求。
+bool testPhiGuardPartialPredsKeepsEntryR9() {
+  bool ok = runAllPredsPhiGuardCase(
+      "demand-phi-guard-allpreds-neg-noguard",
+      "phi_guard_allpreds_neg_noguard", 1, ~0ULL,
+      "unguarded predecessor edge pruned R9.entry");
+  ok &= runAllPredsPhiGuardCase(
+      "demand-phi-guard-allpreds-neg-noncontra",
+      "phi_guard_allpreds_neg_noncontra", 2, ~0ULL,
+      "non-contradicting predecessor guard pruned R9.entry");
+  return ok;
+}
+
 enum class FramePartialCase {
   NonEscaping,
   EscapedSafeLow,
@@ -9051,6 +9273,9 @@ int main() {
   ok &= testPhiGuardNonSyncSelfLoopKeepsEntryRsi();
   ok &= testPhiGuardSwitchTwoCasesKeepsEntryRsi();
   ok &= testPhiGuardOppositeDirectionKeepsEntryRsi();
+  ok &= testPhiGuardAddOffsetIcmpPrunesEntryR9();
+  ok &= testPhiGuardAllPredsPrunesEntryR9();
+  ok &= testPhiGuardPartialPredsKeepsEntryR9();
   ok &= testNonEscapingFrameLoadProjectsPartialDemandBits();
   ok &= testEscapedFrameSafeLowLocalSpillProjectsPartialDemandBits();
   ok &= testEscapedFrameAtOrAboveEscapeBoundKeepsFullDemand();
