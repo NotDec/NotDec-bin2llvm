@@ -90,6 +90,12 @@ struct SummaryRegisterFact {
   // 返回槽里"可能还是入口值"的位（LiveOut ∩ MayBeEntry ∩ MayBeDefined）。出口
   // 要交回这些位，入口就必须有形参承载（Arch2.md 第 13 节的"双向位"）。
   llvm::APInt ReturnEntryMask;
+  // 非 ABI 输出寄存器 / 浮点 ABI 输出寄存器的出口来源摘要（Phase 1 计算，
+  // 写入 !notdec.register.summary 的 exit_origin_facts 字段）。HasExitOriginFacts
+  // 标记这两个 bool 是否已由 rich summary 填充（区分手写/旧 metadata）。
+  bool HasExitOriginFacts = false;
+  bool ExitOnlyNonAbiClobberOrEntry = false;
+  bool ExitOnlyNonFloatClobberOrEntry = false;
 };
 
 struct FunctionSummaryFacts {
@@ -2172,6 +2178,18 @@ void attachLocalSsaEffectSummaryMetadata(
     const std::map<llvm::Function *, FunctionSummaryFacts> &facts,
     const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
     const AbiFacts &abi,
+    const std::set<std::string> &ignoredRegisters);
+
+// 用单调 SCC 不动点填充非 ABI 输出寄存器 / 浮点 ABI 输出寄存器的出口来源
+// 摘要：ExitOnlyNonAbiClobberOrEntry 表示该寄存器的全部 exit 值只来自入口值
+// 或非 ABI 外部 clobber；ExitOnlyNonFloatClobberOrEntry 表示浮点 ABI 输出
+// 寄存器的全部 exit 值只来自入口值或已知非浮点外部 clobber。
+void populateLocalSsaExitOriginFacts(
+    llvm::Module &module,
+    std::map<llvm::Function *, FunctionSummaryFacts> &facts,
+    const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
+    const AbiFacts &abi,
+    const NativeExternalPrototypeMap *prototypes,
     const std::set<std::string> &ignoredRegisters);
 
 std::map<llvm::Function *, FunctionSummaryFacts>

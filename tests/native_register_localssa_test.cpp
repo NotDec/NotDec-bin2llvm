@@ -33,6 +33,9 @@ struct SummaryRegisterFact {
   llvm::APInt LiveInMask;
   llvm::APInt LiveOutMask;
   llvm::APInt ReturnEntryMask;
+  bool HasExitOriginFacts = false;
+  bool ExitOnlyNonAbiClobberOrEntry = false;
+  bool ExitOnlyNonFloatClobberOrEntry = false;
 };
 
 struct FunctionSummaryFacts {
@@ -9358,6 +9361,455 @@ bool testLocalSsaEffectSummaryDeepMutuallyRecursiveSccConverges() {
                    "module failed verifier after deep recursive SCC test");
 }
 
+const notdec::bin2llvm::SummaryRegisterFact *localSsaRegisterFacts(
+    const std::map<llvm::Function *,
+                   notdec::bin2llvm::FunctionSummaryFacts> &facts,
+    llvm::StringRef functionName, llvm::StringRef registerName) {
+  const notdec::bin2llvm::FunctionSummaryFacts *functionFacts =
+      localSsaFunctionFacts(facts, functionName);
+  if (functionFacts == nullptr) {
+    return nullptr;
+  }
+  auto it = functionFacts->Registers.find(registerName.str());
+  return it == functionFacts->Registers.end() ? nullptr : &it->second;
+}
+
+bool localSsaReadExitOriginFacts(llvm::Function &function,
+                                 llvm::StringRef registerName,
+                                 bool &hasFacts, bool &onlyNonAbi,
+                                 bool &onlyNonFloat) {
+  hasFacts = false;
+  onlyNonAbi = false;
+  onlyNonFloat = false;
+  llvm::MDNode *metadata = function.getMetadata("notdec.register.summary");
+  if (metadata == nullptr) {
+    return false;
+  }
+  std::string wanted = ("name=" + registerName).str();
+  for (const llvm::MDOperand &operand : metadata->operands()) {
+    auto *node = llvm::dyn_cast_or_null<llvm::MDNode>(operand.get());
+    if (node == nullptr) {
+      continue;
+    }
+    bool nameMatch = false;
+    bool localHas = false;
+    bool localNonAbi = false;
+    bool localNonFloat = false;
+    for (const llvm::MDOperand &field : node->operands()) {
+      auto *text = llvm::dyn_cast_or_null<llvm::MDString>(field.get());
+      if (text == nullptr) {
+        continue;
+      }
+      llvm::StringRef value = text->getString();
+      if (value == wanted) {
+        nameMatch = true;
+        continue;
+      }
+      if (value.consume_front("exit_origin_facts=")) {
+        localHas = value == "true";
+      } else if (value.consume_front("exit_only_non_abi_clobber=")) {
+        localNonAbi = value == "true";
+      } else if (value.consume_front("exit_only_non_float_clobber=")) {
+        localNonFloat = value == "true";
+      }
+    }
+    if (nameMatch) {
+      hasFacts = localHas;
+      onlyNonAbi = localNonAbi;
+      onlyNonFloat = localNonFloat;
+      return true;
+    }
+  }
+  return false;
+}
+
+bool testLocalSsaEffectSummaryExitOriginNonAbiClobber() {
+  llvm::LLVMContext context;
+  llvm::Module module("ssa-effect-exit-origin-nonabi", context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAbi(module);
+  llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  (void)createRegisterGlobal(module, "RDI");
+  (void)createRegisterGlobal(module, "RAX");
+  llvm::GlobalVariable *r9 = createRegisterGlobal(module, "R9");
+  llvm::Function *external = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage,
+      "exit_origin_nonabi_external", module);
+
+  llvm::Function *entryFn = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "exit_nonabi_entry_passthrough", module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", entryFn));
+    llvm::Value *entryR9 = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, r9,
+        i64Type, 64, 0, nullptr, "R9.entry");
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, r9,
+        i64Type, 64, 0, entryR9, "R9.exit");
+    builder.CreateRetVoid();
+  }
+
+  llvm::Function *externalClobberFn = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "exit_nonabi_external_clobber", module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", externalClobberFn));
+    llvm::Value *entryR9 = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, r9,
+        i64Type, 64, 0, nullptr, "R9.entry");
+    llvm::CallInst *call = builder.CreateCall(external);
+    notdec::bin2llvm::setNativeRegisterCallsiteId(*call, 1);
+    llvm::Value *postR9 = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallOut, r9,
+        i64Type, 64, 0, entryR9, "R9.call_out", 1);
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, r9,
+        i64Type, 64, 0, postR9, "R9.exit");
+    builder.CreateRetVoid();
+  }
+
+  llvm::Function *realFn = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "exit_nonabi_real_constant", module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", realFn));
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, r9,
+        i64Type, 64, 0, llvm::ConstantInt::get(i64Type, 7), "R9.exit");
+    builder.CreateRetVoid();
+  }
+
+  llvm::Function *noExitFn = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "exit_nonabi_no_exit", module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", noExitFn));
+    builder.CreateRetVoid();
+  }
+
+  notdec::bin2llvm::RegisterUnitMap units =
+      notdec::bin2llvm::collectRegisterUnits(module);
+  notdec::bin2llvm::AbiFacts abi =
+      notdec::bin2llvm::collectAbiFacts(module, units);
+  notdec::bin2llvm::LocalSsaEffectSummaryOptions options;
+  std::map<llvm::Function *, notdec::bin2llvm::FunctionSummaryFacts> facts =
+      notdec::bin2llvm::computeLocalSsaEffectSummary(module, units, abi,
+                                                     options);
+
+  bool ok = true;
+  const auto *entryR9 = localSsaRegisterFacts(
+      facts, "exit_nonabi_entry_passthrough", "R9");
+  ok &= expect(entryR9 != nullptr,
+               "non-ABI entry passthrough R9 facts missing");
+  if (entryR9 != nullptr) {
+    ok &= expect(entryR9->HasExitOriginFacts,
+                 "non-ABI entry passthrough R9 missing exit origin facts");
+    ok &= expect(entryR9->ExitOnlyNonAbiClobberOrEntry,
+                 "non-ABI entry passthrough R9 was not clobber/entry only");
+    ok &= expect(!entryR9->ExitOnlyNonFloatClobberOrEntry,
+                 "non-ABI register set float exit origin flag");
+  }
+  const auto *clobberR9 = localSsaRegisterFacts(
+      facts, "exit_nonabi_external_clobber", "R9");
+  ok &= expect(clobberR9 != nullptr,
+               "non-ABI external clobber R9 facts missing");
+  if (clobberR9 != nullptr) {
+    ok &= expect(clobberR9->HasExitOriginFacts,
+                 "non-ABI external clobber R9 missing exit origin facts");
+    ok &= expect(clobberR9->ExitOnlyNonAbiClobberOrEntry,
+                 "non-ABI external clobber R9 was not clobber/entry only");
+  }
+  const auto *realR9 = localSsaRegisterFacts(
+      facts, "exit_nonabi_real_constant", "R9");
+  ok &= expect(realR9 != nullptr, "non-ABI real constant R9 facts missing");
+  if (realR9 != nullptr) {
+    ok &= expect(realR9->HasExitOriginFacts,
+                 "non-ABI real constant R9 missing exit origin facts");
+    ok &= expect(!realR9->ExitOnlyNonAbiClobberOrEntry,
+                 "non-ABI real constant R9 was marked clobber/entry only");
+  }
+  const auto *noExitR9 =
+      localSsaRegisterFacts(facts, "exit_nonabi_no_exit", "R9");
+  ok &= expect(noExitR9 != nullptr, "non-ABI no-exit R9 facts missing");
+  if (noExitR9 != nullptr) {
+    ok &= expect(noExitR9->HasExitOriginFacts,
+                 "non-ABI no-exit R9 missing exit origin facts");
+    ok &= expect(!noExitR9->ExitOnlyNonAbiClobberOrEntry,
+                 "non-ABI no-exit R9 was marked clobber/entry only");
+  }
+  const auto *entryRax = localSsaRegisterFacts(
+      facts, "exit_nonabi_entry_passthrough", "RAX");
+  ok &= expect(entryRax != nullptr && !entryRax->HasExitOriginFacts,
+               "ABI output RAX should not carry non-ABI/float origin facts");
+
+  notdec::bin2llvm::attachLocalSsaEffectSummaryMetadata(
+      module, facts, units, abi, options.IgnoredRegisters);
+  auto readMetadata = [&](llvm::StringRef functionName, llvm::StringRef reg,
+                          bool &hasFacts, bool &onlyNonAbi,
+                          bool &onlyNonFloat) {
+    llvm::Function *function = module.getFunction(functionName);
+    if (function == nullptr) {
+      return false;
+    }
+    return localSsaReadExitOriginFacts(*function, reg, hasFacts, onlyNonAbi,
+                                       onlyNonFloat);
+  };
+  bool hasFacts = false;
+  bool onlyNonAbi = false;
+  bool onlyNonFloat = false;
+  ok &= expect(readMetadata("exit_nonabi_entry_passthrough", "R9", hasFacts,
+                            onlyNonAbi, onlyNonFloat) &&
+                   hasFacts && onlyNonAbi && !onlyNonFloat,
+               "non-ABI entry passthrough R9 metadata readback mismatch");
+  ok &= expect(readMetadata("exit_nonabi_external_clobber", "R9", hasFacts,
+                            onlyNonAbi, onlyNonFloat) &&
+                   hasFacts && onlyNonAbi && !onlyNonFloat,
+               "non-ABI external clobber R9 metadata readback mismatch");
+  ok &= expect(readMetadata("exit_nonabi_real_constant", "R9", hasFacts,
+                            onlyNonAbi, onlyNonFloat) &&
+                   hasFacts && !onlyNonAbi && !onlyNonFloat,
+               "non-ABI real constant R9 metadata readback mismatch");
+  ok &= expect(readMetadata("exit_nonabi_no_exit", "R9", hasFacts, onlyNonAbi,
+                            onlyNonFloat) &&
+                   hasFacts && !onlyNonAbi,
+               "non-ABI no-exit R9 metadata readback mismatch");
+  ok &= expect(readMetadata("exit_nonabi_entry_passthrough", "RAX", hasFacts,
+                            onlyNonAbi, onlyNonFloat) &&
+                   !hasFacts,
+               "ABI output RAX metadata unexpectedly has exit origin facts");
+  return ok &&
+         verifyOk(module, "module failed verifier after non-ABI exit origin test");
+}
+
+void attachExitOriginFloatTestAbi(llvm::Module &module) {
+  notdec::bin2llvm::NativeAbiSpec abi;
+  abi.PrototypeName = "__exit_origin_float_test";
+  abi.StackPointerRegister = "RSP";
+  abi.StackPointerSpace = "register";
+
+  notdec::bin2llvm::NativeAbiParamEntry input;
+  input.MinSize = 1;
+  input.MaxSize = 8;
+  input.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+  input.Storage.Name = "RDI";
+  input.Storage.Space = "register";
+  abi.Inputs.push_back(input);
+
+  notdec::bin2llvm::NativeAbiParamEntry intOutput;
+  intOutput.MinSize = 1;
+  intOutput.MaxSize = 8;
+  intOutput.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+  intOutput.Storage.Name = "RAX";
+  intOutput.Storage.Space = "register";
+  abi.Outputs.push_back(intOutput);
+
+  notdec::bin2llvm::NativeAbiParamEntry floatOutput;
+  floatOutput.MinSize = 4;
+  floatOutput.MaxSize = 8;
+  floatOutput.MetaType = "float";
+  floatOutput.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+  floatOutput.Storage.Name = "XMM0_Qa";
+  floatOutput.Storage.Space = "register";
+  abi.Outputs.push_back(floatOutput);
+
+  notdec::bin2llvm::NativeAbiEffect killed;
+  killed.Kind = notdec::bin2llvm::NativeAbiEffectKind::KilledByCall;
+  killed.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+  killed.Storage.Name = "XMM0";
+  killed.Storage.Space = "register";
+  abi.Effects.push_back(killed);
+
+  notdec::bin2llvm::attachNativeAbiMetadata(module, abi);
+}
+
+bool testLocalSsaEffectSummaryExitOriginNonFloatClobber() {
+  llvm::LLVMContext context;
+  llvm::Module module("ssa-effect-exit-origin-nonfloat", context);
+  module.setDataLayout("e-p:64:64");
+  attachExitOriginFloatTestAbi(module);
+  llvm::Type *zmmType = llvm::IntegerType::get(context, 512);
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  (void)createRegisterGlobal(module, "RDI");
+  (void)createRegisterGlobal(module, "RAX");
+  llvm::GlobalVariable *zmm0 =
+      createRegisterGlobal(module, "ZMM0", zmmType, 0, 64);
+  llvm::Function *nonFloatExternal = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage,
+      "exit_origin_nonfloat_ext", module);
+  llvm::Function *floatExternal = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "exit_origin_float_ext",
+      module);
+
+  notdec::bin2llvm::NativeExternalPrototypeMap prototypes;
+  notdec::bin2llvm::NativeExternalPrototype nonFloatProto;
+  nonFloatProto.MaxReturnRegisters = 1;
+  nonFloatProto.TypedReturn =
+      notdec::bin2llvm::NativeExternalPrototype::ValueType::I64;
+  prototypes["exit_origin_nonfloat_ext"] = nonFloatProto;
+  notdec::bin2llvm::NativeExternalPrototype floatProto;
+  floatProto.MaxReturnRegisters = 1;
+  floatProto.TypedReturn =
+      notdec::bin2llvm::NativeExternalPrototype::ValueType::Double;
+  prototypes["exit_origin_float_ext"] = floatProto;
+
+  llvm::Function *nonFloatClobberFn = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "float_exit_nonfloat_clobber", module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", nonFloatClobberFn));
+    llvm::Value *entryZmm0 = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, zmm0,
+        zmmType, 512, 0, nullptr, "ZMM0.entry");
+    llvm::CallInst *call = builder.CreateCall(nonFloatExternal);
+    notdec::bin2llvm::setNativeRegisterCallsiteId(*call, 1);
+    llvm::Value *postZmm0 = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallOut, zmm0,
+        zmmType, 512, 0, entryZmm0, "ZMM0.call_out", 1);
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, zmm0,
+        zmmType, 512, 0, postZmm0, "ZMM0.exit");
+    builder.CreateRetVoid();
+  }
+
+  llvm::Function *realFloatFn = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "float_exit_constant_zero", module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", realFloatFn));
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, zmm0,
+        zmmType, 512, 0, llvm::ConstantInt::get(zmmType, 0), "ZMM0.exit");
+    builder.CreateRetVoid();
+  }
+
+  llvm::Function *floatExternalFn = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "float_exit_float_external", module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", floatExternalFn));
+    llvm::Value *entryZmm0 = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, zmm0,
+        zmmType, 512, 0, nullptr, "ZMM0.entry");
+    llvm::CallInst *call = builder.CreateCall(floatExternal);
+    notdec::bin2llvm::setNativeRegisterCallsiteId(*call, 1);
+    llvm::Value *postZmm0 = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallOut, zmm0,
+        zmmType, 512, 0, entryZmm0, "ZMM0.call_out", 1);
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, zmm0,
+        zmmType, 512, 0, postZmm0, "ZMM0.exit");
+    builder.CreateRetVoid();
+  }
+
+  llvm::Function *noExitFn = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "float_exit_no_exit", module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", noExitFn));
+    builder.CreateRetVoid();
+  }
+
+  notdec::bin2llvm::RegisterUnitMap units =
+      notdec::bin2llvm::collectRegisterUnits(module);
+  notdec::bin2llvm::AbiFacts abi =
+      notdec::bin2llvm::collectAbiFacts(module, units);
+  notdec::bin2llvm::LocalSsaEffectSummaryOptions options;
+  options.Prototypes = &prototypes;
+  std::map<llvm::Function *, notdec::bin2llvm::FunctionSummaryFacts> facts =
+      notdec::bin2llvm::computeLocalSsaEffectSummary(module, units, abi,
+                                                     options);
+
+  bool ok = true;
+  const auto *clobberZmm =
+      localSsaRegisterFacts(facts, "float_exit_nonfloat_clobber", "ZMM0");
+  ok &= expect(clobberZmm != nullptr,
+               "float non-float clobber ZMM0 facts missing");
+  if (clobberZmm != nullptr) {
+    ok &= expect(clobberZmm->HasExitOriginFacts,
+                 "float non-float clobber ZMM0 missing exit origin facts");
+    ok &= expect(clobberZmm->ExitOnlyNonFloatClobberOrEntry,
+                 "float non-float clobber ZMM0 was not clobber/entry only");
+    ok &= expect(!clobberZmm->ExitOnlyNonAbiClobberOrEntry,
+                 "float ABI output ZMM0 set non-ABI exit origin flag");
+  }
+  const auto *constantZmm =
+      localSsaRegisterFacts(facts, "float_exit_constant_zero", "ZMM0");
+  ok &= expect(constantZmm != nullptr,
+               "float constant zero ZMM0 facts missing");
+  if (constantZmm != nullptr) {
+    ok &= expect(constantZmm->HasExitOriginFacts,
+                 "float constant zero ZMM0 missing exit origin facts");
+    ok &= expect(!constantZmm->ExitOnlyNonFloatClobberOrEntry,
+                 "float constant zero ZMM0 was marked non-float clobber only");
+  }
+  const auto *floatExternalZmm =
+      localSsaRegisterFacts(facts, "float_exit_float_external", "ZMM0");
+  ok &= expect(floatExternalZmm != nullptr,
+               "float external return ZMM0 facts missing");
+  if (floatExternalZmm != nullptr) {
+    ok &= expect(floatExternalZmm->HasExitOriginFacts,
+                 "float external return ZMM0 missing exit origin facts");
+    ok &= expect(!floatExternalZmm->ExitOnlyNonFloatClobberOrEntry,
+                 "float external return ZMM0 was marked non-float clobber only");
+  }
+  const auto *noExitZmm =
+      localSsaRegisterFacts(facts, "float_exit_no_exit", "ZMM0");
+  ok &= expect(noExitZmm != nullptr, "float no-exit ZMM0 facts missing");
+  if (noExitZmm != nullptr) {
+    ok &= expect(noExitZmm->HasExitOriginFacts,
+                 "float no-exit ZMM0 missing exit origin facts");
+    ok &= expect(noExitZmm->ExitOnlyNonFloatClobberOrEntry,
+                 "float no-exit ZMM0 should be exit-only clobber/entry");
+  }
+
+  notdec::bin2llvm::attachLocalSsaEffectSummaryMetadata(
+      module, facts, units, abi, options.IgnoredRegisters);
+  auto readMetadata = [&](llvm::StringRef functionName, llvm::StringRef reg,
+                          bool &hasFacts, bool &onlyNonAbi,
+                          bool &onlyNonFloat) {
+    llvm::Function *function = module.getFunction(functionName);
+    if (function == nullptr) {
+      return false;
+    }
+    return localSsaReadExitOriginFacts(*function, reg, hasFacts, onlyNonAbi,
+                                       onlyNonFloat);
+  };
+  bool hasFacts = false;
+  bool onlyNonAbi = false;
+  bool onlyNonFloat = false;
+  ok &= expect(readMetadata("float_exit_nonfloat_clobber", "ZMM0", hasFacts,
+                            onlyNonAbi, onlyNonFloat) &&
+                   hasFacts && !onlyNonAbi && onlyNonFloat,
+               "float non-float clobber ZMM0 metadata readback mismatch");
+  ok &= expect(readMetadata("float_exit_constant_zero", "ZMM0", hasFacts,
+                            onlyNonAbi, onlyNonFloat) &&
+                   hasFacts && !onlyNonAbi && !onlyNonFloat,
+               "float constant zero ZMM0 metadata readback mismatch");
+  ok &= expect(readMetadata("float_exit_float_external", "ZMM0", hasFacts,
+                            onlyNonAbi, onlyNonFloat) &&
+                   hasFacts && !onlyNonAbi && !onlyNonFloat,
+               "float external return ZMM0 metadata readback mismatch");
+  ok &= expect(readMetadata("float_exit_no_exit", "ZMM0", hasFacts,
+                            onlyNonAbi, onlyNonFloat) &&
+                   hasFacts && !onlyNonAbi && onlyNonFloat,
+               "float no-exit ZMM0 metadata readback mismatch");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after non-float exit origin test");
+}
+
 } // namespace
 
 int main() {
@@ -9455,5 +9907,7 @@ int main() {
   ok &= testDerivedInternalNoReturnNegativeKeepsReturnPaths();
   ok &= testTruncateKnownAndDerivedNoReturnCallsIdempotent();
   ok &= testLocalSsaEffectSummaryDeepMutuallyRecursiveSccConverges();
+  ok &= testLocalSsaEffectSummaryExitOriginNonAbiClobber();
+  ok &= testLocalSsaEffectSummaryExitOriginNonFloatClobber();
   return ok ? 0 : 1;
 }

@@ -291,6 +291,96 @@ llvm::APInt knownZeroBits(const llvm::Value *value, unsigned width,
   return zeroMask(width);
 }
 
+struct CallGraphOrder {
+  std::vector<llvm::Function *> Functions;
+  std::map<llvm::Function *, std::vector<llvm::Function *>> Callees;
+  std::vector<std::vector<llvm::Function *>> Sccs;
+};
+
+// 构造确定性调用图 SCC 排序（callee 先于 caller）。SummarySolver 与
+// exit-origin 不动点共用同一套排序，避免两处各自维护 Tarjan 逻辑。
+CallGraphOrder buildCallGraphOrder(
+    llvm::Module &module,
+    const std::function<bool(llvm::Function &)> &includeFunction) {
+  CallGraphOrder order;
+  for (llvm::Function &function : module) {
+    if (!function.isDeclaration() && includeFunction(function)) {
+      order.Functions.push_back(&function);
+    }
+  }
+  std::map<llvm::Function *, unsigned> moduleRank;
+  for (unsigned i = 0; i < order.Functions.size(); ++i) {
+    moduleRank[order.Functions[i]] = i;
+  }
+  for (llvm::Function *function : order.Functions) {
+    auto &outEdges = order.Callees[function];
+    for (llvm::Instruction &inst : llvm::instructions(*function)) {
+      auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+      if (call == nullptr || parseNativeRegisterBoundary(*call).has_value()) {
+        continue;
+      }
+      llvm::Function *target = call->getCalledFunction();
+      if (target == nullptr || target->isDeclaration() ||
+          target->isIntrinsic() || target->getName().starts_with("notdec.")) {
+        continue;
+      }
+      if (moduleRank.find(target) == moduleRank.end()) {
+        continue;
+      }
+      outEdges.push_back(target);
+    }
+    std::sort(outEdges.begin(), outEdges.end(),
+              [&](llvm::Function *lhs, llvm::Function *rhs) {
+                return moduleRank[lhs] < moduleRank[rhs];
+              });
+    outEdges.erase(std::unique(outEdges.begin(), outEdges.end()),
+                   outEdges.end());
+  }
+
+  std::map<llvm::Function *, unsigned> index;
+  std::map<llvm::Function *, unsigned> lowlink;
+  std::vector<llvm::Function *> stack;
+  std::set<llvm::Function *> onStack;
+  unsigned nextIndex = 0;
+  std::function<void(llvm::Function *)> visit =
+      [&](llvm::Function *function) {
+        index[function] = nextIndex;
+        lowlink[function] = nextIndex;
+        ++nextIndex;
+        stack.push_back(function);
+        onStack.insert(function);
+        for (llvm::Function *callee : order.Callees[function]) {
+          if (index.find(callee) == index.end()) {
+            visit(callee);
+            lowlink[function] =
+                std::min(lowlink[function], lowlink[callee]);
+          } else if (onStack.count(callee) != 0) {
+            lowlink[function] =
+                std::min(lowlink[function], index[callee]);
+          }
+        }
+        if (lowlink[function] == index[function]) {
+          std::vector<llvm::Function *> component;
+          while (!stack.empty()) {
+            llvm::Function *member = stack.back();
+            stack.pop_back();
+            onStack.erase(member);
+            component.push_back(member);
+            if (member == function) {
+              break;
+            }
+          }
+          order.Sccs.push_back(std::move(component));
+        }
+      };
+  for (llvm::Function *function : order.Functions) {
+    if (index.find(function) == index.end()) {
+      visit(function);
+    }
+  }
+  return order;
+}
+
 struct SummarySolver {
   llvm::Module &Module;
   const std::map<llvm::GlobalVariable *, RegisterUnit> &Units;
@@ -1898,85 +1988,11 @@ void SummarySolver::buildIndices() {
 
 void SummarySolver::solve() {
   buildIndices();
-  std::vector<llvm::Function *> functions;
-  for (llvm::Function &function : Module) {
-    if (!function.isDeclaration() && isTargetFunction(function)) {
-      functions.push_back(&function);
-    }
-  }
-  std::map<llvm::Function *, unsigned> moduleRank;
-  for (unsigned i = 0; i < functions.size(); ++i) {
-    moduleRank[functions[i]] = i;
-  }
-  std::map<llvm::Function *, std::vector<llvm::Function *>> callees;
-  for (llvm::Function *function : functions) {
-    auto &outEdges = callees[function];
-    for (llvm::Instruction &inst : llvm::instructions(*function)) {
-      auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
-      if (call == nullptr || parseNativeRegisterBoundary(*call).has_value()) {
-        continue;
-      }
-      llvm::Function *target = call->getCalledFunction();
-      if (target == nullptr || target->isDeclaration() ||
-          target->isIntrinsic() ||
-          target->getName().starts_with("notdec.")) {
-        continue;
-      }
-      if (moduleRank.find(target) == moduleRank.end()) {
-        continue;
-      }
-      outEdges.push_back(target);
-    }
-    std::sort(outEdges.begin(), outEdges.end(),
-              [&](llvm::Function *lhs, llvm::Function *rhs) {
-                return moduleRank[lhs] < moduleRank[rhs];
-              });
-    outEdges.erase(std::unique(outEdges.begin(), outEdges.end()),
-                   outEdges.end());
-  }
-
-  std::map<llvm::Function *, unsigned> index;
-  std::map<llvm::Function *, unsigned> lowlink;
-  std::vector<llvm::Function *> stack;
-  std::set<llvm::Function *> onStack;
-  std::vector<std::vector<llvm::Function *>> sccs;
-  unsigned nextIndex = 0;
-  std::function<void(llvm::Function *)> visit =
-      [&](llvm::Function *function) {
-        index[function] = nextIndex;
-        lowlink[function] = nextIndex;
-        ++nextIndex;
-        stack.push_back(function);
-        onStack.insert(function);
-        for (llvm::Function *callee : callees[function]) {
-          if (index.find(callee) == index.end()) {
-            visit(callee);
-            lowlink[function] =
-                std::min(lowlink[function], lowlink[callee]);
-          } else if (onStack.count(callee) != 0) {
-            lowlink[function] =
-                std::min(lowlink[function], index[callee]);
-          }
-        }
-        if (lowlink[function] == index[function]) {
-          std::vector<llvm::Function *> component;
-          while (!stack.empty()) {
-            llvm::Function *member = stack.back();
-            stack.pop_back();
-            onStack.erase(member);
-            component.push_back(member);
-            if (member == function) {
-              break;
-            }
-          }
-          sccs.push_back(std::move(component));
-        }
-      };
-  for (llvm::Function *function : functions) {
-    if (index.find(function) == index.end()) {
-      visit(function);
-    }
-  }
+  CallGraphOrder graph = buildCallGraphOrder(
+      Module, [&](llvm::Function &function) {
+        return isTargetFunction(function);
+      });
+  const std::vector<std::vector<llvm::Function *>> &sccs = graph.Sccs;
 
   FunctionEffect initial;
   initial.NoReturn = false;
@@ -1997,10 +2013,13 @@ void SummarySolver::solve() {
     if (component.size() == 1) {
       llvm::Function *function = component.front();
       bool selfRecursive = false;
-      for (llvm::Function *callee : callees[function]) {
-        if (callee == function) {
-          selfRecursive = true;
-          break;
+      auto calleesIt = graph.Callees.find(function);
+      if (calleesIt != graph.Callees.end()) {
+        for (llvm::Function *callee : calleesIt->second) {
+          if (callee == function) {
+            selfRecursive = true;
+            break;
+          }
         }
       }
       if (!selfRecursive) {
@@ -2018,7 +2037,11 @@ void SummarySolver::solve() {
                                              component.end());
     std::map<llvm::Function *, std::vector<llvm::Function *>> callers;
     for (llvm::Function *function : component) {
-      for (llvm::Function *callee : callees[function]) {
+      auto calleesIt = graph.Callees.find(function);
+      if (calleesIt == graph.Callees.end()) {
+        continue;
+      }
+      for (llvm::Function *callee : calleesIt->second) {
         if (componentSet.count(callee) != 0) {
           callers[callee].push_back(function);
         }
@@ -2083,6 +2106,865 @@ void SummarySolver::solve() {
   }
 }
 
+bool externalPrototypeReturnsNonFloat(
+    const NativeExternalPrototype &prototype) {
+  if (prototype.TypedReturn.has_value()) {
+    switch (*prototype.TypedReturn) {
+    case NativeExternalPrototype::ValueType::Float:
+    case NativeExternalPrototype::ValueType::Double:
+    case NativeExternalPrototype::ValueType::LongDouble:
+      return false;
+    default:
+      return true;
+    }
+  }
+  if (prototype.NoReturn || prototype.MaxReturnRegisters == 0) {
+    return true;
+  }
+  if (!prototype.ReturnSlots.empty()) {
+    for (const NativeRegisterSlotSpec &spec : prototype.ReturnSlots) {
+      llvm::StringRef name = spec.Register;
+      if (name.starts_with("XMM") || name.starts_with("YMM") ||
+          name.starts_with("ZMM") || name.starts_with("ST")) {
+        return false;
+      }
+    }
+    return true;
+  }
+  // 只有 arity 没有返回值类型的原型：返回值是否浮点未知，保守视为可能。
+  return false;
+}
+
+struct ExitOriginState {
+  bool MayHaveRealNonAbiSource = false;
+  bool MayHaveRealFloatSource = false;
+
+  bool operator==(const ExitOriginState &other) const {
+    return MayHaveRealNonAbiSource == other.MayHaveRealNonAbiSource &&
+           MayHaveRealFloatSource == other.MayHaveRealFloatSource;
+  }
+  bool operator!=(const ExitOriginState &other) const {
+    return !(*this == other);
+  }
+};
+
+struct ExitOriginFunctionState {
+  std::map<llvm::GlobalVariable *, ExitOriginState> Registers;
+
+  bool operator==(const ExitOriginFunctionState &other) const {
+    return Registers == other.Registers;
+  }
+  bool operator!=(const ExitOriginFunctionState &other) const {
+    return !(*this == other);
+  }
+};
+
+struct ExitOriginStaticInfo {
+  bool HasExit = false;
+  bool HasNonSelfRecursiveExit = false;
+};
+
+struct ExitOriginFunctionIndex {
+  std::map<llvm::GlobalVariable *, std::vector<llvm::CallInst *>>
+      ExitsByGlobal;
+  std::map<uint64_t, std::vector<llvm::CallBase *>> CallsBySiteId;
+  std::unique_ptr<llvm::DominatorTree> DomTree;
+};
+
+struct IndirectExitReturnHint {
+  bool Present = false;
+  std::map<llvm::GlobalVariable *, llvm::APInt> Masks;
+};
+
+// 出口来源事实（非 ABI 输出是否仅来自 clobber/入口、浮点 ABI 输出是否仅
+// 来自非浮点 clobber/入口）的单调 SCC 不动点求解器。语义与原 DemandAnalyzer
+// 里的递归回溯器保持一致，但跨函数依赖改成单调 May 布尔格上的不动点，
+// 不再依赖手写 visitedFunctions 回边特判。
+struct ExitOriginSolver {
+  llvm::Module &Module;
+  std::map<llvm::Function *, FunctionSummaryFacts> &Facts;
+  const std::map<llvm::GlobalVariable *, RegisterUnit> &Units;
+  const AbiFacts &Abi;
+  const NativeExternalPrototypeMap *Prototypes;
+  const std::set<std::string> &IgnoredRegisters;
+  std::map<llvm::Function *, ExitOriginFunctionIndex> Indices;
+  std::map<llvm::Function *, ExitOriginFunctionState> States;
+  std::map<llvm::Function *,
+           std::map<llvm::GlobalVariable *, ExitOriginStaticInfo>>
+      StaticInfos;
+  std::map<const llvm::CallBase *, IndirectExitReturnHint> IndirectHints;
+  std::map<const llvm::CallInst *, llvm::CallBase *> OwnerCache;
+
+  ExitOriginSolver(
+      llvm::Module &module,
+      std::map<llvm::Function *, FunctionSummaryFacts> &facts,
+      const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
+      const AbiFacts &abi,
+      const NativeExternalPrototypeMap *prototypes,
+      const std::set<std::string> &ignoredRegisters)
+      : Module(module), Facts(facts), Units(units), Abi(abi),
+        Prototypes(prototypes), IgnoredRegisters(ignoredRegisters) {}
+
+  bool isNonAbiClobberRegister(const std::string &name) const {
+    return Abi.InternalReturnRegisters.count(name) == 0 &&
+           Abi.Outputs.count(name) == 0;
+  }
+
+  const SummaryRegisterFact *factFor(llvm::Function *function,
+                                     llvm::GlobalVariable *global) const {
+    if (function == nullptr || global == nullptr) {
+      return nullptr;
+    }
+    auto fnIt = Facts.find(function);
+    if (fnIt == Facts.end()) {
+      return nullptr;
+    }
+    auto unitIt = Units.find(global);
+    if (unitIt == Units.end()) {
+      return nullptr;
+    }
+    auto regIt = fnIt->second.Registers.find(unitIt->second.Name);
+    return regIt == fnIt->second.Registers.end() ? nullptr : &regIt->second;
+  }
+
+  bool stateMayNonAbi(llvm::Function *function,
+                      llvm::GlobalVariable *global) const {
+    auto fnIt = States.find(function);
+    if (fnIt == States.end()) {
+      return true;
+    }
+    auto regIt = fnIt->second.Registers.find(global);
+    if (regIt == fnIt->second.Registers.end()) {
+      return true;
+    }
+    return regIt->second.MayHaveRealNonAbiSource;
+  }
+
+  bool stateMayFloat(llvm::Function *function,
+                     llvm::GlobalVariable *global) const {
+    auto fnIt = States.find(function);
+    if (fnIt == States.end()) {
+      return false;
+    }
+    auto regIt = fnIt->second.Registers.find(global);
+    if (regIt == fnIt->second.Registers.end()) {
+      return false;
+    }
+    return regIt->second.MayHaveRealFloatSource;
+  }
+
+  static llvm::APInt hintSlotMask(unsigned width, uint64_t offset,
+                                  unsigned partWidth) {
+    if (width == 0 || partWidth == 0 || offset + partWidth > width) {
+      return llvm::APInt(width, 0);
+    }
+    return llvm::APInt::getLowBitsSet(width, partWidth)
+        .shl(static_cast<unsigned>(offset))
+        .zextOrTrunc(width);
+  }
+
+  std::optional<llvm::APInt>
+  indirectHintReturnMask(const llvm::CallBase *call,
+                         llvm::GlobalVariable *global, unsigned width) {
+    if (call == nullptr || call->getCalledFunction() != nullptr ||
+        global == nullptr) {
+      return std::nullopt;
+    }
+    auto it = IndirectHints.find(call);
+    if (it == IndirectHints.end()) {
+      IndirectExitReturnHint hint;
+      std::optional<std::vector<NativeRegisterSlotSpec>> specs =
+          readCallsiteIndirectReturnHintMetadata(*call);
+      if (specs) {
+        hint.Present = true;
+        bool valid = true;
+        for (const NativeRegisterSlotSpec &spec : *specs) {
+          std::optional<NativeSignatureSlot> slot =
+              explicitRegisterSlot(spec, Units, Module);
+          if (!slot || slot->Unit == nullptr) {
+            valid = false;
+            break;
+          }
+          llvm::GlobalVariable *slotGlobal = slot->Unit->Global;
+          unsigned slotWidth = globalWidth(slotGlobal, Units);
+          if (slotWidth == 0) {
+            valid = false;
+            break;
+          }
+          llvm::APInt mask =
+              hintSlotMask(slotWidth, slot->OffsetBits, slot->SizeBits);
+          auto maskIt = hint.Masks.find(slotGlobal);
+          if (maskIt == hint.Masks.end()) {
+            hint.Masks.emplace(slotGlobal, mask);
+          } else {
+            maskIt->second |= mask;
+          }
+        }
+        if (!valid) {
+          hint.Masks.clear();
+        }
+      }
+      it = IndirectHints.emplace(call, std::move(hint)).first;
+    }
+    if (!it->second.Present) {
+      return std::nullopt;
+    }
+    auto maskIt = it->second.Masks.find(global);
+    if (maskIt == it->second.Masks.end()) {
+      return llvm::APInt(width, 0);
+    }
+    return normalizeMask(maskIt->second, width);
+  }
+
+  ExitOriginFunctionIndex &indexFor(llvm::Function &function) {
+    auto found = Indices.find(&function);
+    if (found != Indices.end()) {
+      return found->second;
+    }
+    ExitOriginFunctionIndex index;
+    for (llvm::Instruction &inst : llvm::instructions(function)) {
+      auto *callBase = llvm::dyn_cast<llvm::CallBase>(&inst);
+      if (callBase == nullptr) {
+        continue;
+      }
+      if (isAnalyzableCall(*callBase)) {
+        uint64_t callsiteId = getNativeRegisterCallsiteId(*callBase);
+        if (callsiteId != 0) {
+          index.CallsBySiteId[callsiteId].push_back(callBase);
+        }
+      }
+      auto *call = llvm::dyn_cast<llvm::CallInst>(callBase);
+      if (call == nullptr) {
+        continue;
+      }
+      std::optional<NativeRegisterBoundaryInfo> info =
+          parseNativeRegisterBoundary(*call);
+      if (info && info->Kind == NativeRegisterBoundaryKind::Exit) {
+        index.ExitsByGlobal[info->Global].push_back(call);
+      }
+    }
+    return Indices.emplace(&function, std::move(index)).first->second;
+  }
+
+  llvm::CallBase *forwardInBlock(llvm::CallInst &node,
+                                 uint64_t callsiteId) {
+    for (llvm::Instruction *cursor = node.getNextNode(); cursor != nullptr;
+         cursor = cursor->getNextNode()) {
+      auto *call = llvm::dyn_cast<llvm::CallBase>(cursor);
+      if (call != nullptr && isAnalyzableCall(*call) &&
+          getNativeRegisterCallsiteId(*call) == callsiteId) {
+        return call;
+      }
+    }
+    return nullptr;
+  }
+
+  llvm::CallBase *backwardInBlock(llvm::CallInst &node,
+                                  uint64_t callsiteId) {
+    for (llvm::Instruction *cursor = node.getPrevNode(); cursor != nullptr;
+         cursor = cursor->getPrevNode()) {
+      auto *call = llvm::dyn_cast<llvm::CallBase>(cursor);
+      if (call != nullptr && isAnalyzableCall(*call) &&
+          getNativeRegisterCallsiteId(*call) == callsiteId) {
+        return call;
+      }
+    }
+    return nullptr;
+  }
+
+  llvm::CallBase *uniqueDominatingCallsite(
+      llvm::CallInst &node, llvm::ArrayRef<llvm::CallBase *> candidates,
+      ExitOriginFunctionIndex &index) {
+    llvm::Function *function = node.getFunction();
+    if (function == nullptr) {
+      return nullptr;
+    }
+    if (!index.DomTree) {
+      index.DomTree = std::make_unique<llvm::DominatorTree>(*function);
+    }
+    llvm::CallBase *found = nullptr;
+    for (llvm::CallBase *candidate : candidates) {
+      if (candidate == nullptr || !index.DomTree->dominates(candidate, &node)) {
+        continue;
+      }
+      if (found != nullptr) {
+        return nullptr;
+      }
+      found = candidate;
+    }
+    return found;
+  }
+
+  llvm::CallBase *owningCall(llvm::CallInst &node,
+                             NativeRegisterBoundaryKind kind) {
+    bool forward = kind == NativeRegisterBoundaryKind::CallIn;
+    llvm::Instruction *candidate =
+        forward ? node.getNextNode() : node.getPrevNode();
+    unsigned budget = 4096;
+    while (candidate != nullptr && budget-- != 0) {
+      auto *call = llvm::dyn_cast<llvm::CallBase>(candidate);
+      if (call == nullptr) {
+        if (!forward && candidate->isEHPad()) {
+          return nullptr;
+        }
+        candidate = forward ? candidate->getNextNode()
+                            : candidate->getPrevNode();
+        continue;
+      }
+      if (parseNativeRegisterBoundary(*call).has_value()) {
+        candidate =
+            forward ? call->getNextNode() : call->getPrevNode();
+        continue;
+      }
+      return isAnalyzableCall(*call) ? call : nullptr;
+    }
+    return nullptr;
+  }
+
+  llvm::CallBase *ownerOf(llvm::CallInst &node,
+                          const NativeRegisterBoundaryInfo &info) {
+    auto cached = OwnerCache.find(&node);
+    if (cached != OwnerCache.end()) {
+      return cached->second;
+    }
+    llvm::CallBase *result = nullptr;
+    bool resolvedViaCallsite = false;
+    llvm::Function *function = node.getFunction();
+    if (info.CallsiteId != 0 && function != nullptr) {
+      ExitOriginFunctionIndex &index = indexFor(*function);
+      auto it = index.CallsBySiteId.find(info.CallsiteId);
+      if (it != index.CallsBySiteId.end() && !it->second.empty()) {
+        resolvedViaCallsite = true;
+        llvm::ArrayRef<llvm::CallBase *> candidates = it->second;
+        if (candidates.size() == 1) {
+          result = candidates.front();
+        } else if (info.Kind == NativeRegisterBoundaryKind::CallIn) {
+          result = forwardInBlock(node, info.CallsiteId);
+        } else if (info.Kind == NativeRegisterBoundaryKind::CallOut) {
+          result = backwardInBlock(node, info.CallsiteId);
+          if (result == nullptr) {
+            result = uniqueDominatingCallsite(node, candidates, index);
+          }
+        }
+      }
+    }
+    if (!resolvedViaCallsite) {
+      result = owningCall(node, info.Kind);
+    }
+    OwnerCache.emplace(&node, result);
+    return result;
+  }
+
+  bool exitBoundaryIsDirectSelfRecursive(
+      llvm::CallInst &node, const NativeRegisterBoundaryInfo &boundary,
+      llvm::Function &function) {
+    llvm::Value *source = boundary.Value;
+    while (auto *cast = llvm::dyn_cast_or_null<llvm::CastInst>(source)) {
+      source = cast->getOperand(0);
+    }
+    if (auto *sourceCall = llvm::dyn_cast_or_null<llvm::CallInst>(source)) {
+      if (std::optional<NativeRegisterBoundaryInfo> sourceBoundary =
+              parseNativeRegisterBoundary(*sourceCall)) {
+        if (sourceBoundary->Kind == NativeRegisterBoundaryKind::CallOut) {
+          llvm::CallBase *owner = ownerOf(*sourceCall, *sourceBoundary);
+          return owner != nullptr &&
+                 owner->getCalledFunction() == &function;
+        }
+      }
+    }
+    return false;
+  }
+
+  bool valueMayHaveRealNonAbiSource(
+      llvm::Value *value, llvm::Function &function,
+      llvm::GlobalVariable *global, unsigned width,
+      std::set<const llvm::Value *> &visited) {
+    if (value == nullptr) {
+      return true;
+    }
+    if (!visited.insert(value).second) {
+      return false;
+    }
+    if (auto *cast = llvm::dyn_cast<llvm::CastInst>(value)) {
+      return valueMayHaveRealNonAbiSource(cast->getOperand(0), function,
+                                          global, width, visited);
+    }
+    if (auto *phi = llvm::dyn_cast<llvm::PHINode>(value)) {
+      if (phi->getNumIncomingValues() == 0) {
+        return true;
+      }
+      for (unsigned index = 0; index < phi->getNumIncomingValues(); ++index) {
+        if (valueMayHaveRealNonAbiSource(phi->getIncomingValue(index),
+                                         function, global, width, visited)) {
+          return true;
+        }
+      }
+      return false;
+    }
+    if (auto *select = llvm::dyn_cast<llvm::SelectInst>(value)) {
+      return valueMayHaveRealNonAbiSource(select->getTrueValue(), function,
+                                          global, width, visited) ||
+             valueMayHaveRealNonAbiSource(select->getFalseValue(), function,
+                                          global, width, visited);
+    }
+    if (auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(value)) {
+      if (binary->getOpcode() == llvm::Instruction::LShr &&
+          llvm::isa<llvm::ConstantInt>(binary->getOperand(1))) {
+        return valueMayHaveRealNonAbiSource(binary->getOperand(0), function,
+                                            global, width, visited);
+      }
+      return true;
+    }
+    auto *call = llvm::dyn_cast<llvm::CallInst>(value);
+    if (call == nullptr) {
+      return true;
+    }
+    std::optional<NativeRegisterBoundaryInfo> boundary =
+        parseNativeRegisterBoundary(*call);
+    if (!boundary) {
+      return true;
+    }
+    if (boundary->Kind == NativeRegisterBoundaryKind::Entry) {
+      return boundary->Global != global;
+    }
+    if (boundary->Kind != NativeRegisterBoundaryKind::CallOut ||
+        boundary->Global != global) {
+      return true;
+    }
+    llvm::CallBase *owner = ownerOf(*call, *boundary);
+    if (owner == nullptr || owner->getFunction() != &function) {
+      return true;
+    }
+    llvm::Function *callee = owner->getCalledFunction();
+    if (callee == nullptr) {
+      if (width == 0) {
+        return true;
+      }
+      if (std::optional<llvm::APInt> hintMask =
+              indirectHintReturnMask(owner, global, width)) {
+        return !normalizeMask(*hintMask, width).isZero();
+      }
+      return true;
+    }
+    if (callee->isDeclaration()) {
+      return false;
+    }
+    const SummaryRegisterFact *fact = factFor(callee, global);
+    if (fact == nullptr) {
+      return true;
+    }
+    llvm::APInt defined = normalizeMask(fact->MayBeDefinedMask, width);
+    if (defined.isZero()) {
+      return valueMayHaveRealNonAbiSource(boundary->Value, function, global,
+                                          width, visited);
+    }
+    return stateMayNonAbi(callee, global);
+  }
+
+  bool valueMayHaveRealFloatSource(
+      llvm::Value *value, llvm::Function &function,
+      llvm::GlobalVariable *global, unsigned width,
+      std::set<const llvm::Value *> &visited) {
+    if (value == nullptr) {
+      return true;
+    }
+    if (!visited.insert(value).second) {
+      return false;
+    }
+    if (llvm::isa<llvm::Constant>(value)) {
+      return true;
+    }
+    if (auto *cast = llvm::dyn_cast<llvm::CastInst>(value)) {
+      switch (cast->getOpcode()) {
+      case llvm::Instruction::FPToUI:
+      case llvm::Instruction::FPToSI:
+      case llvm::Instruction::UIToFP:
+      case llvm::Instruction::SIToFP:
+      case llvm::Instruction::FPTrunc:
+      case llvm::Instruction::FPExt:
+        return true;
+      default:
+        break;
+      }
+      return valueMayHaveRealFloatSource(cast->getOperand(0), function,
+                                         global, width, visited);
+    }
+    if (auto *freeze = llvm::dyn_cast<llvm::FreezeInst>(value)) {
+      return valueMayHaveRealFloatSource(freeze->getOperand(0), function,
+                                         global, width, visited);
+    }
+    if (auto *phi = llvm::dyn_cast<llvm::PHINode>(value)) {
+      if (phi->getNumIncomingValues() == 0) {
+        return true;
+      }
+      for (unsigned index = 0; index < phi->getNumIncomingValues(); ++index) {
+        if (valueMayHaveRealFloatSource(phi->getIncomingValue(index),
+                                        function, global, width, visited)) {
+          return true;
+        }
+      }
+      return false;
+    }
+    if (auto *select = llvm::dyn_cast<llvm::SelectInst>(value)) {
+      return valueMayHaveRealFloatSource(select->getTrueValue(), function,
+                                         global, width, visited) ||
+             valueMayHaveRealFloatSource(select->getFalseValue(), function,
+                                         global, width, visited);
+    }
+    if (auto *extract = llvm::dyn_cast<llvm::ExtractElementInst>(value)) {
+      return valueMayHaveRealFloatSource(extract->getVectorOperand(), function,
+                                         global, width, visited);
+    }
+    if (auto *insert = llvm::dyn_cast<llvm::InsertElementInst>(value)) {
+      llvm::Value *vector = insert->getOperand(0);
+      if (!llvm::isa<llvm::UndefValue>(vector) &&
+          !llvm::isa<llvm::PoisonValue>(vector) &&
+          valueMayHaveRealFloatSource(vector, function, global, width,
+                                      visited)) {
+        return true;
+      }
+      return valueMayHaveRealFloatSource(insert->getOperand(1), function,
+                                         global, width, visited);
+    }
+    if (auto *shuffle = llvm::dyn_cast<llvm::ShuffleVectorInst>(value)) {
+      bool sawSource = false;
+      for (llvm::Value *operand :
+           {shuffle->getOperand(0), shuffle->getOperand(1)}) {
+        if (llvm::isa<llvm::UndefValue>(operand) ||
+            llvm::isa<llvm::PoisonValue>(operand)) {
+          continue;
+        }
+        sawSource = true;
+        if (valueMayHaveRealFloatSource(operand, function, global, width,
+                                        visited)) {
+          return true;
+        }
+      }
+      return !sawSource;
+    }
+    if (auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(value)) {
+      switch (binary->getOpcode()) {
+      case llvm::Instruction::Or:
+      case llvm::Instruction::And:
+      case llvm::Instruction::Xor: {
+        bool sawSource = false;
+        for (llvm::Value *operand :
+             {binary->getOperand(0), binary->getOperand(1)}) {
+          if (llvm::isa<llvm::Constant>(operand)) {
+            continue;
+          }
+          sawSource = true;
+          if (valueMayHaveRealFloatSource(operand, function, global, width,
+                                          visited)) {
+            return true;
+          }
+        }
+        return !sawSource;
+      }
+      case llvm::Instruction::Shl:
+      case llvm::Instruction::LShr:
+      case llvm::Instruction::AShr:
+        if (llvm::isa<llvm::Constant>(binary->getOperand(0))) {
+          return true;
+        }
+        return valueMayHaveRealFloatSource(binary->getOperand(0), function,
+                                           global, width, visited);
+      default:
+        return true;
+      }
+    }
+    auto *call = llvm::dyn_cast<llvm::CallInst>(value);
+    if (call == nullptr) {
+      return true;
+    }
+    std::optional<NativeRegisterBoundaryInfo> boundary =
+        parseNativeRegisterBoundary(*call);
+    if (!boundary) {
+      return true;
+    }
+    if (boundary->Kind == NativeRegisterBoundaryKind::Entry) {
+      return boundary->Global != global;
+    }
+    if (boundary->Kind != NativeRegisterBoundaryKind::CallOut ||
+        boundary->Global != global) {
+      return true;
+    }
+    llvm::CallBase *owner = ownerOf(*call, *boundary);
+    if (owner == nullptr || owner->getFunction() != &function) {
+      return true;
+    }
+    llvm::Function *callee = owner->getCalledFunction();
+    if (callee == nullptr) {
+      return true;
+    }
+    if (callee->isDeclaration()) {
+      if (Prototypes == nullptr) {
+        return true;
+      }
+      const NativeExternalPrototype *prototype =
+          lookupNativeExternalPrototype(*Prototypes, callee->getName());
+      if (prototype == nullptr) {
+        return true;
+      }
+      return !externalPrototypeReturnsNonFloat(*prototype);
+    }
+    const SummaryRegisterFact *fact = factFor(callee, global);
+    if (fact == nullptr) {
+      return true;
+    }
+    llvm::APInt defined = normalizeMask(fact->MayBeDefinedMask, width);
+    if (defined.isZero()) {
+      return valueMayHaveRealFloatSource(boundary->Value, function, global,
+                                         width, visited);
+    }
+    if (stateMayFloat(callee, global)) {
+      return true;
+    }
+    llvm::APInt throughBits = llvm::APInt::getAllOnes(width) & ~defined;
+    llvm::APInt mayEntry = normalizeMask(fact->MayBeEntryMask, width);
+    if (!throughBits.isZero() && !mayEntry.isZero()) {
+      if (valueMayHaveRealFloatSource(boundary->Value, function, global,
+                                      width, visited)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  ExitOriginFunctionState zeroStateFor(llvm::Function &function) const {
+    ExitOriginFunctionState out;
+    for (const RegisterUnit *unitPtr : unitsInNameOrder(Units)) {
+      const RegisterUnit &unit = *unitPtr;
+      if (IgnoredRegisters.count(unit.Name) != 0) {
+        continue;
+      }
+      llvm::GlobalVariable *global = unitPtr->Global;
+      if (globalWidth(global, Units) == 0) {
+        continue;
+      }
+      if (!isNonAbiClobberRegister(unit.Name) &&
+          !isFloatAbiOutputUnit(Abi, unit.Name)) {
+        continue;
+      }
+      out.Registers.emplace(global, ExitOriginState{});
+    }
+    return out;
+  }
+
+  ExitOriginFunctionState
+  solveExitOriginsForFunction(llvm::Function &function) {
+    ExitOriginFunctionState out;
+    ExitOriginFunctionIndex &index = indexFor(function);
+    auto &staticInfoMap = StaticInfos[&function];
+    for (const RegisterUnit *unitPtr : unitsInNameOrder(Units)) {
+      const RegisterUnit &unit = *unitPtr;
+      if (IgnoredRegisters.count(unit.Name) != 0) {
+        continue;
+      }
+      llvm::GlobalVariable *global = unitPtr->Global;
+      unsigned width = globalWidth(global, Units);
+      if (width == 0) {
+        continue;
+      }
+      bool nonAbiApplicable = isNonAbiClobberRegister(unit.Name);
+      bool floatApplicable = isFloatAbiOutputUnit(Abi, unit.Name);
+      if (!nonAbiApplicable && !floatApplicable) {
+        continue;
+      }
+      ExitOriginStaticInfo staticInfo;
+      bool sourceMayNonAbi = false;
+      bool sourceMayFloat = false;
+      auto exitsIt = index.ExitsByGlobal.find(global);
+      if (exitsIt != index.ExitsByGlobal.end()) {
+        for (llvm::CallInst *node : exitsIt->second) {
+          std::optional<NativeRegisterBoundaryInfo> boundary =
+              parseNativeRegisterBoundary(*node);
+          if (!boundary || boundary->Global != global ||
+              boundary->BitWidth == 0) {
+            continue;
+          }
+          staticInfo.HasExit = true;
+          if (!exitBoundaryIsDirectSelfRecursive(*node, *boundary,
+                                                 function)) {
+            staticInfo.HasNonSelfRecursiveExit = true;
+          }
+          if (nonAbiApplicable && !sourceMayNonAbi) {
+            std::set<const llvm::Value *> visited;
+            if (valueMayHaveRealNonAbiSource(boundary->Value, function,
+                                             global, width, visited)) {
+              sourceMayNonAbi = true;
+            }
+          }
+          if (floatApplicable && !sourceMayFloat) {
+            std::set<const llvm::Value *> visited;
+            if (valueMayHaveRealFloatSource(boundary->Value, function,
+                                            global, width, visited)) {
+              sourceMayFloat = true;
+            }
+          }
+        }
+      }
+      staticInfoMap[global] = staticInfo;
+      ExitOriginState state;
+      if (nonAbiApplicable) {
+        state.MayHaveRealNonAbiSource =
+            !staticInfo.HasExit || !staticInfo.HasNonSelfRecursiveExit ||
+            sourceMayNonAbi;
+      }
+      if (floatApplicable) {
+        state.MayHaveRealFloatSource =
+            staticInfo.HasExit &&
+            (sourceMayFloat || !staticInfo.HasNonSelfRecursiveExit);
+      }
+      out.Registers.emplace(global, state);
+    }
+    return out;
+  }
+
+  void solve() {
+    CallGraphOrder graph =
+        buildCallGraphOrder(Module, [](llvm::Function &) { return true; });
+    for (const std::vector<llvm::Function *> &component : graph.Sccs) {
+      if (component.size() == 1) {
+        llvm::Function *function = component.front();
+        bool selfRecursive = false;
+        auto calleesIt = graph.Callees.find(function);
+        if (calleesIt != graph.Callees.end()) {
+          for (llvm::Function *callee : calleesIt->second) {
+            if (callee == function) {
+              selfRecursive = true;
+              break;
+            }
+          }
+        }
+        if (!selfRecursive) {
+          States[function] = solveExitOriginsForFunction(*function);
+          continue;
+        }
+      }
+      for (llvm::Function *function : component) {
+        States[function] = zeroStateFor(*function);
+      }
+      std::set<llvm::Function *> componentSet(component.begin(),
+                                               component.end());
+      std::map<llvm::Function *, std::vector<llvm::Function *>> callers;
+      for (llvm::Function *function : component) {
+        auto calleesIt = graph.Callees.find(function);
+        if (calleesIt == graph.Callees.end()) {
+          continue;
+        }
+        for (llvm::Function *callee : calleesIt->second) {
+          if (componentSet.count(callee) != 0) {
+            callers[callee].push_back(function);
+          }
+        }
+      }
+      std::deque<llvm::Function *> worklist;
+      std::set<llvm::Function *> inWorklist;
+      for (llvm::Function *function : component) {
+        worklist.push_back(function);
+        inWorklist.insert(function);
+      }
+      std::map<llvm::Function *, unsigned> solveRounds;
+      const size_t maxSccSteps =
+          std::max<size_t>(component.size() * 16, 128);
+      size_t sccSteps = 0;
+      bool sccOverflow = false;
+      while (!worklist.empty()) {
+        if (++sccSteps > maxSccSteps) {
+          sccOverflow = true;
+          break;
+        }
+        llvm::Function *function = worklist.front();
+        worklist.pop_front();
+        inWorklist.erase(function);
+        unsigned &round = solveRounds[function];
+        if (round >= 32) {
+          sccOverflow = true;
+          break;
+        }
+        ++round;
+        ExitOriginFunctionState state = solveExitOriginsForFunction(*function);
+        if (state == States[function]) {
+          continue;
+        }
+        States[function] = std::move(state);
+        auto callersIt = callers.find(function);
+        if (callersIt == callers.end()) {
+          continue;
+        }
+        for (llvm::Function *caller : callersIt->second) {
+          if (inWorklist.insert(caller).second) {
+            worklist.push_back(caller);
+          }
+        }
+      }
+      if (sccOverflow) {
+        for (llvm::Function *function : component) {
+          // 先算一遍以填好 HasExit/HasNonSelfRecursiveExit 静态信息，再统一
+          // 把两个 May 来源标志置 true，保证溢出回退对已存在出口是保守的。
+          (void)solveExitOriginsForFunction(*function);
+          for (auto &[global, state] : States[function].Registers) {
+            (void)global;
+            state.MayHaveRealNonAbiSource = true;
+            state.MayHaveRealFloatSource = true;
+          }
+        }
+      }
+    }
+  }
+
+  void applyToFacts() {
+    for (auto &[function, functionFacts] : Facts) {
+      if (function == nullptr || function->isDeclaration()) {
+        continue;
+      }
+      auto stateFnIt = States.find(function);
+      auto staticFnIt = StaticInfos.find(function);
+      for (auto &[name, fact] : functionFacts.Registers) {
+        if (IgnoredRegisters.count(name) != 0) {
+          continue;
+        }
+        const RegisterUnit *unit = unitByName(Units, name);
+        if (unit == nullptr || unit->Global == nullptr) {
+          continue;
+        }
+        bool nonAbiApplicable = isNonAbiClobberRegister(name);
+        bool floatApplicable = isFloatAbiOutputUnit(Abi, name);
+        if (!nonAbiApplicable && !floatApplicable) {
+          continue;
+        }
+        ExitOriginState state;
+        if (stateFnIt != States.end()) {
+          auto regIt = stateFnIt->second.Registers.find(unit->Global);
+          if (regIt != stateFnIt->second.Registers.end()) {
+            state = regIt->second;
+          }
+        }
+        ExitOriginStaticInfo staticInfo;
+        if (staticFnIt != StaticInfos.end()) {
+          auto infoIt = staticFnIt->second.find(unit->Global);
+          if (infoIt != staticFnIt->second.end()) {
+            staticInfo = infoIt->second;
+          }
+        }
+        if (nonAbiApplicable) {
+          fact.ExitOnlyNonAbiClobberOrEntry =
+              staticInfo.HasExit && staticInfo.HasNonSelfRecursiveExit &&
+              !state.MayHaveRealNonAbiSource;
+        }
+        if (floatApplicable) {
+          fact.ExitOnlyNonFloatClobberOrEntry =
+              !staticInfo.HasExit ||
+              (staticInfo.HasNonSelfRecursiveExit &&
+               !state.MayHaveRealFloatSource);
+        }
+        fact.HasExitOriginFacts = true;
+      }
+    }
+  }
+};
+
 llvm::MDNode *registerNameNode(llvm::LLVMContext &context,
                                const RegisterUnit &unit) {
   llvm::Metadata *fields[] = {
@@ -2137,10 +3019,35 @@ llvm::MDNode *registerSummaryNode(llvm::LLVMContext &context,
     fields.push_back(llvm::MDString::get(
         context, "return_entry_mask=0x" + hexMask(fact.ReturnEntryMask)));
   }
+  if (fact.HasExitOriginFacts) {
+    fields.push_back(
+        llvm::MDString::get(context, "exit_origin_facts=true"));
+    if (fact.ExitOnlyNonAbiClobberOrEntry) {
+      fields.push_back(llvm::MDString::get(
+          context, "exit_only_non_abi_clobber=true"));
+    }
+    if (fact.ExitOnlyNonFloatClobberOrEntry) {
+      fields.push_back(llvm::MDString::get(
+          context, "exit_only_non_float_clobber=true"));
+    }
+  }
   return llvm::MDNode::get(context, fields);
 }
 
 } // namespace
+
+void populateLocalSsaExitOriginFacts(
+    llvm::Module &module,
+    std::map<llvm::Function *, FunctionSummaryFacts> &facts,
+    const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
+    const AbiFacts &abi,
+    const NativeExternalPrototypeMap *prototypes,
+    const std::set<std::string> &ignoredRegisters) {
+  ExitOriginSolver solver(module, facts, units, abi, prototypes,
+                          ignoredRegisters);
+  solver.solve();
+  solver.applyToFacts();
+}
 
 std::map<llvm::Function *, FunctionSummaryFacts>
 computeLocalSsaEffectSummary(
@@ -2192,6 +3099,11 @@ computeLocalSsaEffectSummary(
       facts.Registers.emplace(unit.Name, std::move(fact));
     }
     result.emplace(&function, std::move(facts));
+  }
+  if (!options.AbiInputsOnly && options.TargetFunctions == nullptr) {
+    populateLocalSsaExitOriginFacts(module, result, units, abi,
+                                    options.Prototypes,
+                                    options.IgnoredRegisters);
   }
   return result;
 }
