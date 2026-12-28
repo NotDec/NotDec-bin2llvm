@@ -177,7 +177,7 @@ ELF / PE 机器码
 | `clang22` coreutils `sem-equiv` | `977d906` + `30673cc` | **428/428** verify OK（28,226 函数） | **395** | 4 | **0** | `runs/latest-clang22`：`EQ=10,770`、`NEQ=429`（经 `30673cc` 复测确认 **6/6 `EQ->NEQ` 全部恢复为 `EQ`，相对 `fa11fa5` 0 例 `EQ->NEQ` 回归**） |
 | `gcc13-aarch64` O1 | `9e3ccea` | **106/106** verify OK | **30** | **0** | 0 | full clean，`poison=0` |
 | `msvc2022-x64` PE | `9e3ccea` | **165/165** verify OK | **6** | **0** | 0 | full clean，`poison=0` |
-| `bench2-large` 全套 18 件 | `2cb048e` / `7f67405` | **18/18** verify OK | **3,889** | 46 | 3 | 四大件已在 `2cb048e` 逐项等价复验（33,298 函数）：`vim=466`、`python=591`（`indirect=0`）、`ffmpeg-libavcodec=574`（`R10=49`）、`ffmpeg-libavfilter=973`、`wolfssl=262`、`fortune`/`php-calendar`/`php-sockets`/`wrk`=0 |
+| `bench2-large` 全套 18 件 | `89d90d7` | **18/18** verify OK | **2,274** | 27 | 3 | `runs/latest-bench2large`（16m53s 串行增量全量）：全部 18 件均 < 470 reads，`ffmpeg-libavcodec=467`、`ffmpeg-libavfilter=441`（`RSI=254`、`unknown=0`）、`python=389`、`ffmpeg-libavformat=322`、`vim=308`（`RSI=14`）、`wolfssl=119`、`php-ffi=3`、0-read 5/18（`fortune`/`php-calendar`/`php-sockets`/`vsftpd`/`wrk`） |
 | `hexx64.so` | `9e3ccea` | 1/1 verify OK（7,487 函数） | **2,762** | **0** | 0 | 含 1,300 个无调用者 `_Unwind_Resume` C++ EH landing pad（2,268 条合法父帧读）；`poison=0` |
 
 ## 7. 已知边界
