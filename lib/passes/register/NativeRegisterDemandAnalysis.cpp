@@ -26,6 +26,7 @@
 #include "llvm/IR/Metadata.h"
 #include "llvm/IR/Module.h"
 #include "llvm/Support/raw_ostream.h"
+#include "llvm/Transforms/Utils/Local.h"
 
 #include <algorithm>
 #include <deque>
@@ -7481,6 +7482,403 @@ private:
     }
   }
 
+  // 条件入口读（conditional entry read）containment：默认模式下，对接口可改
+  // 的内部函数，若非 ABI caller-saved 临时寄存器的入口边界值只沿某些控制流
+  // 路径到达真实观察点（典型：分支菱形后进入 PHI 的派生入臂，或只经 select
+  // 单臂被消费），则拒绝把它提升为 EntryDemanded（不建形参、不向 caller
+  // 传播 call_in），留给 Phase 3 在局部自然物化为 1 条寄存器读。
+  // 纯只读：不修改 IR，仅按 entryNode 缓存结果。
+  bool shouldContainConditionalNonAbiEntry(
+      llvm::Function &function, llvm::CallInst &entryNode,
+      const NativeRegisterBoundaryInfo &info) {
+    auto cacheIt = ConditionalNonAbiEntryCache.find(&entryNode);
+    if (cacheIt != ConditionalNonAbiEntryCache.end()) {
+      return cacheIt->second;
+    }
+    auto cacheAndReturn = [&](bool result) {
+      ConditionalNonAbiEntryCache[&entryNode] = result;
+      return result;
+    };
+
+    if (Options.Sound) {
+      return cacheAndReturn(false);
+    }
+    if (Options.PinnedSignatures.count(function.getName().str()) != 0) {
+      return cacheAndReturn(false);
+    }
+    if (function.isDeclaration() ||
+        abiConventionFor(function, /*abiForAllFunctions=*/false,
+                         &Options.ForcedExternalAbiFunctions,
+                         &Options.ForcedInternalAbiFunctions) !=
+            AbiConvention::Internal ||
+        isNativeVarArgFunction(function)) {
+      return cacheAndReturn(false);
+    }
+    const std::string name = unitNameForGlobal(info.Global);
+    if (name.empty() || Abi.Inputs.count(name) != 0 ||
+        Abi.Unaffected.count(name) != 0 || Abi.Outputs.count(name) != 0 ||
+        Abi.InternalReturnRegisters.count(name) != 0 ||
+        Widths.find(info.Global) == Widths.end() ||
+        !abiOutputMask(info.Global).isZero()) {
+      return cacheAndReturn(false);
+    }
+
+    using Edge =
+        std::pair<const llvm::BasicBlock *, const llvm::BasicBlock *>;
+    struct DerivationState {
+      bool Derived = false;
+      // Direct：所有到达该值的路径上都依赖入口值（无 mixed PHI / select 分叉）。
+      bool Direct = false;
+      // ThroughSelect：经存在非派生值臂的 select 单臂到达，观察点不产生块/边障碍。
+      bool ThroughSelect = false;
+      // ThroughPhi：经存在非派生入臂的 PHI 派生入边到达；PendingPhiEdges 是
+      // 该值最终到达真实观察点时要提交的候选条件边。
+      bool ThroughPhi = false;
+      llvm::SmallVector<Edge, 4> PendingPhiEdges;
+      bool operator==(const DerivationState &other) const {
+        return Derived == other.Derived && Direct == other.Direct &&
+               ThroughSelect == other.ThroughSelect &&
+               ThroughPhi == other.ThroughPhi &&
+               PendingPhiEdges == other.PendingPhiEdges;
+      }
+    };
+    auto directState = []() {
+      DerivationState state;
+      state.Derived = true;
+      state.Direct = true;
+      return state;
+    };
+    auto addEdge = [](llvm::SmallVectorImpl<Edge> &edges, const Edge &edge) {
+      if (!llvm::is_contained(edges, edge)) {
+        edges.push_back(edge);
+        llvm::sort(edges);
+      }
+    };
+    auto mergeEdges = [](llvm::SmallVectorImpl<Edge> &destination,
+                         llvm::ArrayRef<Edge> source) {
+      for (const Edge &edge : source) {
+        if (!llvm::is_contained(destination, edge)) {
+          destination.push_back(edge);
+        }
+      }
+      llvm::sort(destination);
+    };
+    auto isPureValueInstruction = [](const llvm::Instruction &inst) {
+      return llvm::isa<llvm::CastInst>(inst) ||
+             llvm::isa<llvm::BinaryOperator>(inst) ||
+             llvm::isa<llvm::ICmpInst>(inst) ||
+             llvm::isa<llvm::FCmpInst>(inst) ||
+             llvm::isa<llvm::UnaryOperator>(inst) ||
+             llvm::isa<llvm::FreezeInst>(inst) ||
+             llvm::isa<llvm::ExtractValueInst>(inst) ||
+             llvm::isa<llvm::InsertValueInst>(inst) ||
+             llvm::isa<llvm::ExtractElementInst>(inst) ||
+             llvm::isa<llvm::InsertElementInst>(inst) ||
+             llvm::isa<llvm::ShuffleVectorInst>(inst) ||
+             llvm::isa<llvm::GetElementPtrInst>(inst);
+    };
+
+    llvm::DenseMap<const llvm::Value *, DerivationState> states;
+    llvm::SmallVector<const llvm::Value *, 32> worklist;
+    llvm::DenseSet<const llvm::Value *> inWorklist;
+    llvm::DenseSet<const llvm::Value *> visited;
+    llvm::SmallVector<
+        std::pair<const llvm::Value *, const llvm::Instruction *>, 16>
+        observations;
+
+    auto stateOf = [&](const llvm::Value *value) -> DerivationState {
+      auto it = states.find(value);
+      return it == states.end() ? DerivationState{} : it->second;
+    };
+    auto setState = [&](const llvm::Value *value,
+                        const DerivationState &next) -> bool {
+      if (!next.Derived) {
+        return false;
+      }
+      auto it = states.find(value);
+      if (it == states.end()) {
+        states.try_emplace(value, next);
+      } else if (it->second == next) {
+        return false;
+      } else {
+        it->second = next;
+      }
+      if (inWorklist.insert(value).second) {
+        worklist.push_back(value);
+      }
+      return true;
+    };
+    auto recomputePure = [&](const llvm::Instruction &inst) {
+      DerivationState result;
+      bool anyDerived = false;
+      for (const llvm::Use &operand : inst.operands()) {
+        const llvm::Value *operandValue = operand.get();
+        if (operandValue == nullptr ||
+            llvm::isa<llvm::MetadataAsValue>(operandValue)) {
+          continue;
+        }
+        DerivationState operandState = stateOf(operandValue);
+        if (!operandState.Derived) {
+          continue;
+        }
+        anyDerived = true;
+        if (operandState.Direct) {
+          return directState();
+        }
+        result.ThroughSelect |= operandState.ThroughSelect;
+        result.ThroughPhi |= operandState.ThroughPhi;
+        mergeEdges(result.PendingPhiEdges, operandState.PendingPhiEdges);
+      }
+      if (!anyDerived) {
+        return DerivationState{};
+      }
+      result.Derived = true;
+      result.Direct = false;
+      return result;
+    };
+    auto recomputePhi = [&](const llvm::PHINode &phi) {
+      const unsigned incomingCount = phi.getNumIncomingValues();
+      unsigned derivedCount = 0;
+      unsigned directCount = 0;
+      DerivationState result;
+      llvm::SmallVector<Edge, 8> derivedIncomingEdges;
+      for (unsigned index = 0; index < incomingCount; ++index) {
+        DerivationState incoming = stateOf(phi.getIncomingValue(index));
+        if (!incoming.Derived) {
+          continue;
+        }
+        ++derivedCount;
+        if (incoming.Direct) {
+          ++directCount;
+        }
+        result.ThroughSelect |= incoming.ThroughSelect;
+        result.ThroughPhi |= incoming.ThroughPhi;
+        mergeEdges(result.PendingPhiEdges, incoming.PendingPhiEdges);
+        derivedIncomingEdges.emplace_back(phi.getIncomingBlock(index),
+                                          phi.getParent());
+      }
+      if (derivedCount == 0) {
+        return DerivationState{};
+      }
+      if (derivedCount == incomingCount && directCount == incomingCount) {
+        return directState();
+      }
+      result.Derived = true;
+      result.Direct = false;
+      if (derivedCount < incomingCount) {
+        result.ThroughPhi = true;
+        for (const Edge &edge : derivedIncomingEdges) {
+          addEdge(result.PendingPhiEdges, edge);
+        }
+      }
+      return result;
+    };
+    auto recomputeSelect = [&](const llvm::SelectInst &select) {
+      DerivationState trueState = stateOf(select.getTrueValue());
+      DerivationState falseState = stateOf(select.getFalseValue());
+      if (!trueState.Derived && !falseState.Derived) {
+        return DerivationState{};
+      }
+      if (trueState.Derived && falseState.Derived) {
+        if (trueState.Direct && falseState.Direct) {
+          return directState();
+        }
+        DerivationState result;
+        result.Derived = true;
+        result.Direct = false;
+        result.ThroughSelect =
+            trueState.ThroughSelect || falseState.ThroughSelect;
+        result.ThroughPhi = trueState.ThroughPhi || falseState.ThroughPhi;
+        mergeEdges(result.PendingPhiEdges, trueState.PendingPhiEdges);
+        mergeEdges(result.PendingPhiEdges, falseState.PendingPhiEdges);
+        if (!result.ThroughSelect && !result.ThroughPhi) {
+          result.ThroughSelect = true;
+        }
+        return result;
+      }
+      const DerivationState &derivedArm =
+          trueState.Derived ? trueState : falseState;
+      DerivationState result;
+      result.Derived = true;
+      result.Direct = false;
+      result.ThroughSelect = true;
+      result.ThroughPhi = derivedArm.ThroughPhi;
+      result.PendingPhiEdges = derivedArm.PendingPhiEdges;
+      return result;
+    };
+
+    setState(&entryNode, directState());
+    visited.insert(&entryNode);
+    while (!worklist.empty()) {
+      const llvm::Value *value = worklist.pop_back_val();
+      inWorklist.erase(value);
+      for (const llvm::Use &use : value->uses()) {
+        llvm::Instruction *user =
+            llvm::dyn_cast<llvm::Instruction>(use.getUser());
+        if (user == nullptr) {
+          return cacheAndReturn(false);
+        }
+        if (visited.find(user) == visited.end()) {
+          if (visited.size() >= 2048) {
+            return cacheAndReturn(false);
+          }
+          visited.insert(user);
+        }
+        if (auto *phi = llvm::dyn_cast<llvm::PHINode>(user)) {
+          DerivationState next = recomputePhi(*phi);
+          if (next.Derived) {
+            setState(phi, next);
+          }
+          continue;
+        }
+        if (auto *select = llvm::dyn_cast<llvm::SelectInst>(user)) {
+          if (use.getOperandNo() == 0) {
+            observations.emplace_back(value, select);
+          }
+          DerivationState next = recomputeSelect(*select);
+          if (next.Derived) {
+            setState(select, next);
+          }
+          continue;
+        }
+        if (llvm::isa<llvm::StoreInst>(user) ||
+            llvm::isa<llvm::LoadInst>(user) ||
+            llvm::isa<llvm::ReturnInst>(user) ||
+            llvm::isa<llvm::BranchInst>(user) ||
+            llvm::isa<llvm::SwitchInst>(user) ||
+            llvm::isa<llvm::IndirectBrInst>(user)) {
+          observations.emplace_back(value, user);
+          continue;
+        }
+        if (isPureValueInstruction(*user)) {
+          DerivationState next = recomputePure(*user);
+          if (next.Derived) {
+            setState(user, next);
+          }
+          continue;
+        }
+        if (auto *call = llvm::dyn_cast<llvm::CallBase>(user)) {
+          if (std::optional<NativeRegisterBoundaryInfo> boundary =
+                  parseNativeRegisterBoundary(*call)) {
+            switch (boundary->Kind) {
+            case NativeRegisterBoundaryKind::Entry:
+            case NativeRegisterBoundaryKind::Exit:
+              continue;
+            case NativeRegisterBoundaryKind::CallIn:
+              observations.emplace_back(value, user);
+              continue;
+            case NativeRegisterBoundaryKind::CallOut: {
+              DerivationState next = recomputePure(*call);
+              if (next.Derived) {
+                setState(call, next);
+              }
+              continue;
+            }
+            }
+          }
+          llvm::Function *callee = call->getCalledFunction();
+          if (callee != nullptr &&
+              callee->getName() == "notdec.register.native_frame.keep") {
+            continue;
+          }
+          if (callee != nullptr && callee->isIntrinsic()) {
+            if (callee->doesNotAccessMemory()) {
+              if (llvm::isInstructionTriviallyDead(call)) {
+                // 死 pure intrinsic：不是观察点。
+                continue;
+              }
+              if (call->getType()->isVoidTy()) {
+                observations.emplace_back(value, user);
+                continue;
+              }
+              DerivationState next = recomputePure(*call);
+              if (next.Derived) {
+                setState(call, next);
+              }
+              continue;
+            }
+            observations.emplace_back(value, user);
+            continue;
+          }
+          if (callee != nullptr &&
+              isNativeX87IntrinsicName(callee->getName())) {
+            if (call->getType()->isVoidTy()) {
+              observations.emplace_back(value, user);
+            } else {
+              DerivationState next = recomputePure(*call);
+              if (next.Derived) {
+                setState(call, next);
+              }
+            }
+            continue;
+          }
+          if (isAnalyzableCall(*call)) {
+            observations.emplace_back(value, user);
+            continue;
+          }
+          // 无法分类的指令保守返回 false（不阻断）。
+          return cacheAndReturn(false);
+        }
+        // 无法分类的指令保守返回 false（不阻断）。
+        return cacheAndReturn(false);
+      }
+    }
+
+    std::set<const llvm::BasicBlock *> barrierBlocks;
+    std::set<Edge> barrierEdges;
+    for (const auto &[value, user] : observations) {
+      auto stateIt = states.find(value);
+      if (stateIt == states.end() || !stateIt->second.Derived) {
+        continue;
+      }
+      const DerivationState &state = stateIt->second;
+      if (state.Direct) {
+        if (user->getParent() != nullptr) {
+          barrierBlocks.insert(user->getParent());
+        }
+      } else if (state.ThroughSelect) {
+        // select 单臂条件选择：不产生块障碍，按条件入口读处理。
+      } else if (state.ThroughPhi) {
+        for (const Edge &edge : state.PendingPhiEdges) {
+          barrierEdges.insert(edge);
+        }
+      }
+    }
+    if (barrierBlocks.empty() && barrierEdges.empty()) {
+      return cacheAndReturn(true);
+    }
+
+    // 入口可达性检查：从函数入口做 BFS，只要存在一条绕过所有障碍到达
+    // ReturnInst 的路径，就说明该入口值并非无条件必观察，允许阻断。
+    llvm::BasicBlock *entryBlock = &function.getEntryBlock();
+    llvm::SmallVector<llvm::BasicBlock *, 32> blockWorklist;
+    llvm::SmallPtrSet<llvm::BasicBlock *, 32> seenBlocks;
+    blockWorklist.push_back(entryBlock);
+    seenBlocks.insert(entryBlock);
+    while (!blockWorklist.empty()) {
+      llvm::BasicBlock *block = blockWorklist.pop_back_val();
+      if (barrierBlocks.count(block) != 0) {
+        continue;
+      }
+      llvm::Instruction *terminator = block->getTerminator();
+      if (llvm::isa<llvm::ReturnInst>(terminator)) {
+        return cacheAndReturn(true);
+      }
+      if (terminator == nullptr) {
+        continue;
+      }
+      for (llvm::BasicBlock *successor : llvm::successors(block)) {
+        if (barrierEdges.count(Edge{block, successor}) != 0) {
+          continue;
+        }
+        if (seenBlocks.insert(successor).second) {
+          blockWorklist.push_back(successor);
+        }
+      }
+    }
+    return cacheAndReturn(false);
+  }
+
   bool processValue(llvm::Value *value, const llvm::APInt &bits) {
     if (auto *call = llvm::dyn_cast<llvm::CallInst>(value)) {
       std::optional<NativeRegisterBoundaryInfo> info =
@@ -7489,6 +7887,20 @@ private:
         switch (info->Kind) {
         case NativeRegisterBoundaryKind::Entry:
           if (llvm::Function *function = call->getFunction()) {
+            if (shouldContainConditionalNonAbiEntry(*function, *call, *info)) {
+              // 阻断进入 EntryDemanded（不建形参、不向 caller 传播 call_in），
+              // 但仍如实记录 EntryObserved：Phase 3 只对这里请求过的位落
+              // 局部寄存器读，不能因 EntryObserved 为零把入口边界折成 0。
+              unsigned regWidth = Widths.at(info->Global);
+              llvm::APInt wanted =
+                  bits.zextOrTrunc(regWidth).shl(info->BitOffset);
+              llvm::APInt &observed = EntryObserved[function][info->Global];
+              if (observed.getBitWidth() != regWidth) {
+                observed = llvm::APInt(regWidth, 0);
+              }
+              observed |= wanted;
+              return true;
+            }
             unsigned regWidth = Widths.at(info->Global);
             addEntryDemanded(
                 function, info->Global,
@@ -7987,6 +8399,9 @@ private:
       ExternalReturn;
   std::map<llvm::CallBase *, NativeRegisterDemandCallsiteFacts> CallsiteFacts;
   std::map<const llvm::CallInst *, llvm::APInt> CallOutObserved;
+  // shouldContainConditionalNonAbiEntry 的 per-entry-node 结果缓存（IR 在
+  // 分析期只读，同一次分析内结果不变）。
+  llvm::DenseMap<const llvm::CallInst *, bool> ConditionalNonAbiEntryCache;
   uint64_t DemandedValuesSeen = 0;
   uint64_t CallOutEdgeCount = 0;
   uint64_t MissingEntryChannelBits = 0;

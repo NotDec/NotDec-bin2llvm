@@ -90,6 +90,67 @@ std::string maskHex(const llvm::APInt &mask) {
   return "0x" + std::string(text.begin(), text.end());
 }
 
+unsigned countRegisterReadsOfGlobal(const llvm::Function &function,
+                                    llvm::GlobalVariable *global) {
+  unsigned count = 0;
+  for (const llvm::Instruction &inst : llvm::instructions(function)) {
+    if (const auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst)) {
+      if (load->getPointerOperand()->stripPointerCasts() == global) {
+        ++count;
+      }
+      continue;
+    }
+    if (const auto *call = llvm::dyn_cast<llvm::CallBase>(&inst)) {
+      std::optional<notdec::bin2llvm::NativeRegisterPartialReadInfo> partial =
+          notdec::bin2llvm::parseNativeRegisterPartialRead(*call);
+      if (partial && partial->Global == global) {
+        ++count;
+      }
+    }
+  }
+  return count;
+}
+
+// 构造 FUN_222900 经典条件 PHI 形态：
+//   entry: %reg = entry; br cond ? join : compute
+//   compute: %local = load ...; br join
+//   join: %phi = phi [ %reg, entry ], [ %local, compute ]; store (trunc %phi)
+llvm::Function *buildConditionalPhiEntryCallee(
+    llvm::Module &module, const std::string &name,
+    llvm::GlobalVariable *reg, llvm::GlobalVariable *condition,
+    llvm::GlobalVariable *localSource, llvm::GlobalVariable *sink) {
+  llvm::LLVMContext &context = module.getContext();
+  llvm::Type *i1 = llvm::Type::getInt1Ty(context);
+  llvm::Type *i32 = llvm::Type::getInt32Ty(context);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *callee = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, name, module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", callee);
+  llvm::BasicBlock *join = llvm::BasicBlock::Create(context, "join", callee);
+  llvm::BasicBlock *compute =
+      llvm::BasicBlock::Create(context, "compute", callee);
+  llvm::IRBuilder<> entryBuilder(entry);
+  llvm::Value *regEntry = notdec::bin2llvm::createNativeRegisterBoundary(
+      entryBuilder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, reg,
+      i64, 64, 0, nullptr, "reg.entry");
+  llvm::Value *take = entryBuilder.CreateLoad(i1, condition, "take");
+  entryBuilder.CreateCondBr(take, join, compute);
+  llvm::IRBuilder<> computeBuilder(compute);
+  llvm::Value *local = computeBuilder.CreateLoad(i64, localSource, "local");
+  computeBuilder.CreateBr(join);
+  llvm::IRBuilder<> joinBuilder(join);
+  llvm::PHINode *phi = joinBuilder.CreatePHI(i64, 2, "reg.phi");
+  phi->addIncoming(regEntry, entry);
+  phi->addIncoming(local, compute);
+  llvm::Value *low = joinBuilder.CreateTrunc(phi, i32, "reg.low");
+  joinBuilder.CreateStore(low, sink);
+  joinBuilder.CreateRetVoid();
+  return callee;
+}
+
 // 覆盖局部 SSA 写出的 !notdec.register.summary 里某个寄存器的 Phase 1
 // 结构效应掩码，用来精确构造"原始入口读为零/只有低位"的场景。
 void overrideRegisterSummaryMasks(llvm::Function &function,
@@ -8502,6 +8563,360 @@ bool testFloatOutputRealZeroConstantOrFloatDefKeepsFloatReturn() {
   return ok;
 }
 
+// 正例 1（FUN_222900 经典形态）：R10.entry 只沿 entry -> join 的条件入臂
+// 进入 mixed PHI，再由 join 的 store 观察。默认模式下 Phase 2 必须阻断它进入
+// EntryDemanded：callee/caller 都不建 R10 形参、caller 不传播 R10 读；
+// Phase 3 把 callee 的 entry 节点物化为唯一的 1 条局部 @R10 读。
+bool testConditionalNonAbiEntryR10ContainedInClassicPhiShape() {
+  llvm::LLVMContext context;
+  llvm::Module module("demand-conditional-r10-classic-phi", context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAbiWithInputs(module, {"RDI"});
+  llvm::Type *i1 = llvm::Type::getInt1Ty(context);
+  llvm::Type *i32 = llvm::Type::getInt32Ty(context);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::GlobalVariable *r10 = createRegisterGlobal(module, "R10");
+  (void)createRegisterGlobal(module, "RSP");
+  auto *condition = new llvm::GlobalVariable(
+      module, i1, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "conditional_r10_condition");
+  auto *localSource = new llvm::GlobalVariable(
+      module, i64, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "conditional_r10_local_source");
+  auto *sink = new llvm::GlobalVariable(
+      module, i32, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "conditional_r10_sink");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+
+  llvm::Function *callee = buildConditionalPhiEntryCallee(
+      module, "conditional_r10_callee", r10, condition, localSource, sink);
+  overrideRegisterSummaryMasks(*callee, "R10", llvm::APInt::getAllOnes(64),
+                               llvm::APInt::getAllOnes(64),
+                               llvm::APInt::getAllOnes(64));
+
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "conditional_r10_caller",
+      module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", caller));
+    llvm::Value *callerR10 = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, r10, i64,
+        64, 0, nullptr, "caller.R10.entry");
+    llvm::CallInst *calleeCall = builder.CreateCall(callee);
+    notdec::bin2llvm::setNativeRegisterCallsiteId(*calleeCall, 1);
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn, r10, i64,
+        64, 0, callerR10, "caller.R10.call_in", 1);
+    builder.CreateRetVoid();
+  }
+  overrideRegisterSummaryMasks(*caller, "R10", llvm::APInt::getAllOnes(64),
+                               llvm::APInt::getAllOnes(64),
+                               llvm::APInt::getAllOnes(64));
+
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+  const auto *calleeFacts =
+      functionFacts(summary, "conditional_r10_callee");
+  const auto *callerFacts =
+      functionFacts(summary, "conditional_r10_caller");
+  bool ok = expect(calleeFacts != nullptr && callerFacts != nullptr,
+                   "conditional R10 facts missing");
+  if (calleeFacts != nullptr) {
+    const auto *r10Facts = registerFacts(*calleeFacts, "R10");
+    ok &= expect(r10Facts != nullptr &&
+                     maskEquals(r10Facts->EntryDemanded, 64, 0),
+                 "conditional R10 callee entry read reached EntryDemanded");
+  }
+  if (callerFacts != nullptr) {
+    const auto *r10Facts = registerFacts(*callerFacts, "R10");
+    ok &= expect(r10Facts != nullptr &&
+                     maskEquals(r10Facts->EntryDemanded, 64, 0),
+                 "contained callee R10 demanded propagated to caller");
+  }
+  const auto *calleeShape = functionShape(summary, "conditional_r10_callee");
+  const auto *callerShape = functionShape(summary, "conditional_r10_caller");
+  ok &= expect(calleeShape != nullptr &&
+                   calleeShape->ParamWidths.count("R10") == 0,
+               "conditional R10 callee formed an R10 parameter");
+  ok &= expect(callerShape != nullptr &&
+                   callerShape->ParamWidths.count("R10") == 0,
+               "conditional R10 caller formed an R10 parameter");
+
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary rewriteSummary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+  ok &= expect(rewriteSummary.RemainingBoundaryNodes == 0,
+               "conditional R10 classic shape left boundary nodes");
+  callee = module.getFunction("conditional_r10_callee");
+  caller = module.getFunction("conditional_r10_caller");
+  ok &= expect(callee != nullptr && caller != nullptr &&
+                   callee->arg_size() == 0 && caller->arg_size() == 0,
+               "Phase 3 formed an R10 parameter after containment");
+  if (callee != nullptr && caller != nullptr) {
+    ok &= expect(countRegisterReadsOfGlobal(*callee, r10) == 1,
+                 "conditional R10 callee did not keep exactly one local read");
+    ok &= expect(countRegisterReadsOfGlobal(*caller, r10) == 0,
+                 "containment propagated an R10 read to the caller");
+  }
+  return ok &&
+         verifyOk(module,
+                  "module failed verifier after conditional R10 phi test");
+}
+
+// 正例 2（select 单臂形态）：R10.entry 只经 select 的一条值臂被消费，
+// 同样视为条件入口读，不进入 EntryDemanded、不建 R10 形参。
+bool testConditionalNonAbiEntryR10ContainedInSelectShape() {
+  llvm::LLVMContext context;
+  llvm::Module module("demand-conditional-r10-select", context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAbiWithInputs(module, {"RDI"});
+  llvm::Type *i1 = llvm::Type::getInt1Ty(context);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::GlobalVariable *r10 = createRegisterGlobal(module, "R10");
+  (void)createRegisterGlobal(module, "RSP");
+  auto *condition = new llvm::GlobalVariable(
+      module, i1, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "conditional_select_r10_condition");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "conditional_select_r10_sink");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+
+  llvm::Function *callee = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "conditional_select_r10_callee", module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", callee));
+    llvm::Value *r10Entry = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, r10, i64,
+        64, 0, nullptr, "R10.entry");
+    llvm::Value *take = builder.CreateLoad(i1, condition, "take");
+    llvm::Value *selected =
+        builder.CreateSelect(take, r10Entry, llvm::ConstantInt::get(i64, 0),
+                             "R10.select");
+    builder.CreateStore(selected, sink);
+    builder.CreateRetVoid();
+  }
+  overrideRegisterSummaryMasks(*callee, "R10", llvm::APInt::getAllOnes(64),
+                               llvm::APInt::getAllOnes(64),
+                               llvm::APInt::getAllOnes(64));
+
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+  const auto *facts = functionFacts(summary, "conditional_select_r10_callee");
+  bool ok = expect(facts != nullptr, "conditional select R10 facts missing");
+  if (facts != nullptr) {
+    const auto *r10Facts = registerFacts(*facts, "R10");
+    ok &= expect(r10Facts != nullptr &&
+                     maskEquals(r10Facts->EntryDemanded, 64, 0),
+                 "select single-arm R10 reached EntryDemanded");
+  }
+  const auto *shape = functionShape(summary, "conditional_select_r10_callee");
+  ok &= expect(shape != nullptr && shape->ParamWidths.count("R10") == 0,
+               "select single-arm R10 formed a parameter");
+  return ok &&
+         verifyOk(module,
+                  "module failed verifier after conditional R10 select test");
+}
+
+// 负例 1：入口块直接 store R10.entry 是无条件必观察，必须照常建 R10 形参。
+bool testUnconditionalNonAbiEntryR10KeepsParam() {
+  llvm::LLVMContext context;
+  llvm::Module module("demand-unconditional-r10", context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAbiWithInputs(module, {"RDI"});
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::GlobalVariable *r10 = createRegisterGlobal(module, "R10");
+  (void)createRegisterGlobal(module, "RSP");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "unconditional_r10_sink");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *callee = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "unconditional_r10_callee",
+      module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", callee));
+    llvm::Value *r10Entry = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, r10, i64,
+        64, 0, nullptr, "R10.entry");
+    builder.CreateStore(r10Entry, sink);
+    builder.CreateRetVoid();
+  }
+  overrideRegisterSummaryMasks(*callee, "R10", llvm::APInt::getAllOnes(64),
+                               llvm::APInt::getAllOnes(64),
+                               llvm::APInt::getAllOnes(64));
+
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+  const auto *facts = functionFacts(summary, "unconditional_r10_callee");
+  bool ok = expect(facts != nullptr, "unconditional R10 facts missing");
+  if (facts != nullptr) {
+    const auto *r10Facts = registerFacts(*facts, "R10");
+    ok &= expect(r10Facts != nullptr &&
+                     maskEquals(r10Facts->EntryDemanded, 64, ~0ULL),
+                 "unconditional R10 entry read was wrongly contained");
+  }
+  const auto *shape = functionShape(summary, "unconditional_r10_callee");
+  ok &= expect(shape != nullptr && shape->ParamWidths.count("R10") != 0 &&
+                   shape->ParamWidths.at("R10") == 64,
+               "unconditional R10 did not keep its i64 parameter");
+  return ok &&
+         verifyOk(module, "module failed verifier after unconditional R10 test");
+}
+
+// 负例 2：then/else 两条分支都直接观察 R10.entry，所有返回路径都必观察，
+// 必须照常建 R10 形参。
+bool testAllBranchNonAbiEntryR10KeepsParam() {
+  llvm::LLVMContext context;
+  llvm::Module module("demand-allbranch-r10", context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAbiWithInputs(module, {"RDI"});
+  llvm::Type *i1 = llvm::Type::getInt1Ty(context);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::GlobalVariable *r10 = createRegisterGlobal(module, "R10");
+  (void)createRegisterGlobal(module, "RSP");
+  auto *condition = new llvm::GlobalVariable(
+      module, i1, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "allbranch_r10_condition");
+  auto *sinkThen = new llvm::GlobalVariable(
+      module, i64, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "allbranch_r10_sink_then");
+  auto *sinkElse = new llvm::GlobalVariable(
+      module, i64, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "allbranch_r10_sink_else");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *callee = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "allbranch_r10_callee",
+      module);
+  {
+    llvm::BasicBlock *entry =
+        llvm::BasicBlock::Create(context, "entry", callee);
+    llvm::BasicBlock *thenBlock =
+        llvm::BasicBlock::Create(context, "then", callee);
+    llvm::BasicBlock *elseBlock =
+        llvm::BasicBlock::Create(context, "else", callee);
+    llvm::BasicBlock *merge =
+        llvm::BasicBlock::Create(context, "merge", callee);
+    llvm::IRBuilder<> entryBuilder(entry);
+    llvm::Value *r10Entry = notdec::bin2llvm::createNativeRegisterBoundary(
+        entryBuilder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, r10,
+        i64, 64, 0, nullptr, "R10.entry");
+    llvm::Value *take = entryBuilder.CreateLoad(i1, condition, "take");
+    entryBuilder.CreateCondBr(take, thenBlock, elseBlock);
+    llvm::IRBuilder<> thenBuilder(thenBlock);
+    thenBuilder.CreateStore(r10Entry, sinkThen);
+    thenBuilder.CreateBr(merge);
+    llvm::IRBuilder<> elseBuilder(elseBlock);
+    elseBuilder.CreateStore(r10Entry, sinkElse);
+    elseBuilder.CreateBr(merge);
+    llvm::IRBuilder<> mergeBuilder(merge);
+    mergeBuilder.CreateRetVoid();
+  }
+  overrideRegisterSummaryMasks(*callee, "R10", llvm::APInt::getAllOnes(64),
+                               llvm::APInt::getAllOnes(64),
+                               llvm::APInt::getAllOnes(64));
+
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+  const auto *facts = functionFacts(summary, "allbranch_r10_callee");
+  bool ok = expect(facts != nullptr, "all-branch R10 facts missing");
+  if (facts != nullptr) {
+    const auto *r10Facts = registerFacts(*facts, "R10");
+    ok &= expect(r10Facts != nullptr &&
+                     maskEquals(r10Facts->EntryDemanded, 64, ~0ULL),
+                 "all-branch R10 entry read was wrongly contained");
+  }
+  const auto *shape = functionShape(summary, "allbranch_r10_callee");
+  ok &= expect(shape != nullptr && shape->ParamWidths.count("R10") != 0 &&
+                   shape->ParamWidths.at("R10") == 64,
+               "all-branch R10 did not keep its i64 parameter");
+  return ok &&
+         verifyOk(module, "module failed verifier after all-branch R10 test");
+}
+
+// 负例 3：ABI 输入寄存器 RDI 走相同条件 PHI 不得阻断；Sound 模式下的 R10
+// 条件 PHI 也不得阻断，两者都必须正常建入口形参。
+bool testConditionalEntryContainmentSkipsAbiInputAndSoundMode() {
+  auto runCase = [](llvm::StringRef registerName, bool sound,
+                    uint64_t expectedMask, uint64_t expectedParamBits,
+                    llvm::StringRef moduleName, llvm::StringRef functionName) {
+    llvm::LLVMContext context;
+    llvm::Module module(moduleName, context);
+    module.setDataLayout("e-p:64:64");
+    attachTestAbiWithInputs(module, {"RDI"});
+    llvm::Type *i1 = llvm::Type::getInt1Ty(context);
+    llvm::Type *i32 = llvm::Type::getInt32Ty(context);
+    llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+    llvm::GlobalVariable *reg = createRegisterGlobal(module, registerName.str());
+    (void)createRegisterGlobal(module, "RSP");
+    auto *condition = new llvm::GlobalVariable(
+        module, i1, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+        (functionName + "_condition").str());
+    auto *localSource = new llvm::GlobalVariable(
+        module, i64, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+        (functionName + "_local_source").str());
+    auto *sink = new llvm::GlobalVariable(
+        module, i32, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+        (functionName + "_sink").str());
+    llvm::Function *callee = buildConditionalPhiEntryCallee(
+        module, functionName.str(), reg, condition, localSource, sink);
+    overrideRegisterSummaryMasks(*callee, registerName,
+                                 llvm::APInt::getAllOnes(64),
+                                 llvm::APInt::getAllOnes(64),
+                                 llvm::APInt::getAllOnes(64));
+    notdec::bin2llvm::NativeRegisterDemandOptions options;
+    options.Sound = sound;
+    notdec::bin2llvm::NativeRegisterDemandSummary summary =
+        notdec::bin2llvm::runNativeRegisterDemandAnalysis(module, options);
+    if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+      module.print(llvm::errs(), nullptr);
+    }
+    const auto *facts = functionFacts(summary, functionName);
+    bool ok = expect(facts != nullptr,
+                     "ABI input / Sound conditional entry facts missing");
+    if (facts != nullptr) {
+      const auto *regFacts = registerFacts(*facts, registerName);
+      ok &= expect(regFacts != nullptr &&
+                       maskEquals(regFacts->EntryDemanded, 64, expectedMask),
+                   "ABI input / Sound conditional entry was wrongly contained");
+    }
+    const auto *shape = functionShape(summary, functionName);
+    ok &= expect(shape != nullptr &&
+                     shape->ParamWidths.count(registerName.str()) != 0 &&
+                     static_cast<uint64_t>(
+                         shape->ParamWidths.at(registerName.str())) ==
+                         expectedParamBits,
+                 "ABI input / Sound conditional entry did not keep its "
+                 "parameter");
+    return ok && verifyOk(module,
+                          "module failed verifier after ABI/Sound guard test");
+  };
+  bool ok =
+      runCase("RDI", /*sound=*/false, /*expectedMask=*/0xFFFFFFFFULL,
+              /*expectedParamBits=*/32, "demand-conditional-rdi-abi",
+              "conditional_rdi_abi_callee");
+  ok &= runCase("R10", /*sound=*/true, /*expectedMask=*/~0ULL,
+                /*expectedParamBits=*/64, "demand-conditional-r10-sound",
+                "conditional_r10_sound_callee");
+  return ok;
+}
+
 } // namespace
 
 int main() {
@@ -8612,5 +9027,10 @@ int main() {
   ok &= testSoftEntryDemandDoesNotLaunderToHardThroughAbiInput();
   ok &= testFloatOutputPureExternalClobberAndEntryDoesNotCreateFloatReturn();
   ok &= testFloatOutputRealZeroConstantOrFloatDefKeepsFloatReturn();
+  ok &= testConditionalNonAbiEntryR10ContainedInClassicPhiShape();
+  ok &= testConditionalNonAbiEntryR10ContainedInSelectShape();
+  ok &= testUnconditionalNonAbiEntryR10KeepsParam();
+  ok &= testAllBranchNonAbiEntryR10KeepsParam();
+  ok &= testConditionalEntryContainmentSkipsAbiInputAndSoundMode();
   return ok ? 0 : 1;
 }

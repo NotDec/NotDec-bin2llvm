@@ -93,6 +93,29 @@ bool functionHasRegisterRead(const llvm::Function &function,
   return false;
 }
 
+unsigned countRegisterReadsOfGlobalInFunction(const llvm::Function &function,
+                                              llvm::GlobalVariable *global) {
+  unsigned count = 0;
+  for (const llvm::Instruction &inst : llvm::instructions(function)) {
+    if (const auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst)) {
+      if (load->getPointerOperand()->stripPointerCasts() == global) {
+        ++count;
+      }
+      continue;
+    }
+    if (const auto *call = llvm::dyn_cast<llvm::CallBase>(&inst)) {
+      if (std::optional<notdec::bin2llvm::NativeRegisterPartialReadInfo>
+              partial = notdec::bin2llvm::parseNativeRegisterPartialRead(
+                  *call)) {
+        if (partial->Global == global) {
+          ++count;
+        }
+      }
+    }
+  }
+  return count;
+}
+
 unsigned countCallInsForRegister(llvm::Function &function,
                                  llvm::GlobalVariable *global) {
   unsigned count = 0;
@@ -14611,6 +14634,254 @@ bool testIndirectFloatArgGuessDoesNotPolluteIntegerHelperWithDoubleReturnEndToEn
                    "module failed verifier after indirect float helper test");
 }
 
+// 端到端正例 1（FUN_222900 经典形态）：callee 的 R10 只沿 entry -> join
+// 的条件 PHI 入臂后被 store 消费；caller 仅调用 callee。Phase 2 阻断 R10 进
+// EntryDemanded 后，Phase 3 必须给 callee 留 1 条局部 @R10 读，且 callee/caller
+// 都不长出 R10 形参、caller 不出现传播出来的 R10 读。
+bool testConditionalNonAbiEntryR10ClassicPhiContainmentEndToEnd() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-conditional-r10-classic-phi", context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAbiWithInputs(module, {"RDI"});
+  llvm::Type *i1 = llvm::Type::getInt1Ty(context);
+  llvm::Type *i32 = llvm::Type::getInt32Ty(context);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  (void)createRegisterGlobal(module, "RDI");
+  (void)createRegisterGlobal(module, "RAX");
+  (void)createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *r10 = createRegisterGlobal(module, "R10");
+  auto *condition = new llvm::GlobalVariable(
+      module, i1, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "e2e_conditional_r10_condition");
+  auto *localSource = new llvm::GlobalVariable(
+      module, i64, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "e2e_conditional_r10_local_source");
+  auto *sink = new llvm::GlobalVariable(
+      module, i32, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "e2e_conditional_r10_sink");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+
+  llvm::Function *callee = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "e2e_conditional_r10_callee", module);
+  {
+    llvm::BasicBlock *entry =
+        llvm::BasicBlock::Create(context, "entry", callee);
+    llvm::BasicBlock *join =
+        llvm::BasicBlock::Create(context, "join", callee);
+    llvm::BasicBlock *compute =
+        llvm::BasicBlock::Create(context, "compute", callee);
+    llvm::IRBuilder<> entryBuilder(entry);
+    llvm::Value *r10Entry =
+        loadRegister(entryBuilder, r10, "R10", "R10.entry");
+    llvm::Value *take = entryBuilder.CreateLoad(i1, condition, "take");
+    entryBuilder.CreateCondBr(take, join, compute);
+    llvm::IRBuilder<> computeBuilder(compute);
+    llvm::Value *local = computeBuilder.CreateLoad(i64, localSource, "local");
+    computeBuilder.CreateBr(join);
+    llvm::IRBuilder<> joinBuilder(join);
+    llvm::PHINode *phi = joinBuilder.CreatePHI(i64, 2, "R10.phi");
+    phi->addIncoming(r10Entry, entry);
+    phi->addIncoming(local, compute);
+    llvm::Value *low = joinBuilder.CreateTrunc(phi, i32, "R10.low");
+    joinBuilder.CreateStore(low, sink);
+    joinBuilder.CreateRetVoid();
+  }
+
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "e2e_conditional_r10_caller", module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", caller));
+    builder.CreateCall(callee);
+    builder.CreateRetVoid();
+  }
+
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  callee = module.getFunction("e2e_conditional_r10_callee");
+  caller = module.getFunction("e2e_conditional_r10_caller");
+  bool ok = expect(callee != nullptr && caller != nullptr,
+                   "conditional R10 end-to-end functions missing");
+  if (!ok) {
+    return false;
+  }
+  ok &= expect(summary.RemainingBoundaryNodes == 0,
+               "conditional R10 classic phi left boundary nodes");
+  ok &= expect(callee->arg_size() == 0 && caller->arg_size() == 0,
+               "conditional R10 classic phi formed an R10 parameter");
+  ok &= expect(countRegisterReadsOfGlobalInFunction(*callee, r10) == 1,
+               "conditional R10 callee did not keep exactly one local read");
+  ok &= expect(countRegisterReadsOfGlobalInFunction(*caller, r10) == 0,
+               "conditional R10 caller received a propagated R10 read");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after conditional R10 classic phi "
+                   "interface test");
+}
+
+// 端到端正例 2：select 单臂消费 R10 同样走条件入口读阻断，Phase 3 只留
+// 1 条局部 @R10 读，不建 R10 形参。
+bool testConditionalNonAbiEntryR10SelectContainmentEndToEnd() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-conditional-r10-select", context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAbiWithInputs(module, {"RDI"});
+  llvm::Type *i1 = llvm::Type::getInt1Ty(context);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  (void)createRegisterGlobal(module, "RDI");
+  (void)createRegisterGlobal(module, "RAX");
+  (void)createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *r10 = createRegisterGlobal(module, "R10");
+  auto *condition = new llvm::GlobalVariable(
+      module, i1, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "e2e_conditional_select_r10_condition");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "e2e_conditional_select_r10_sink");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *callee = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "e2e_conditional_select_r10_callee", module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", callee));
+    llvm::Value *r10Entry = loadRegister(builder, r10, "R10", "R10.entry");
+    llvm::Value *take = builder.CreateLoad(i1, condition, "take");
+    llvm::Value *selected =
+        builder.CreateSelect(take, r10Entry, llvm::ConstantInt::get(i64, 0),
+                             "R10.select");
+    builder.CreateStore(selected, sink);
+    builder.CreateRetVoid();
+  }
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+  callee = module.getFunction("e2e_conditional_select_r10_callee");
+  bool ok = expect(callee != nullptr,
+                   "conditional select R10 callee missing");
+  if (!ok) {
+    return false;
+  }
+  ok &= expect(summary.RemainingBoundaryNodes == 0,
+               "conditional select R10 left boundary nodes");
+  ok &= expect(callee->arg_size() == 0,
+               "conditional select R10 formed an R10 parameter");
+  ok &= expect(countRegisterReadsOfGlobalInFunction(*callee, r10) == 1,
+               "conditional select R10 callee did not keep one local read");
+  return ok && verifyOk(module,
+                        "module failed verifier after conditional select R10 "
+                        "interface test");
+}
+
+// 端到端负例：入口块直接消费（单路径/双分支全消费）R10 必须保留 i64 形参。
+bool testUnconditionalNonAbiEntryR10KeepsParamEndToEnd() {
+  auto runCase = [](bool bothBranches, llvm::StringRef moduleName,
+                    llvm::StringRef functionName) {
+    llvm::LLVMContext context;
+    llvm::Module module(moduleName, context);
+    module.setDataLayout("e-p:64:64");
+    attachTestAbiWithInputs(module, {"RDI"});
+    llvm::Type *i1 = llvm::Type::getInt1Ty(context);
+    llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+    (void)createRegisterGlobal(module, "RDI");
+    (void)createRegisterGlobal(module, "RAX");
+    (void)createRegisterGlobal(module, "RSP");
+    llvm::GlobalVariable *r10 = createRegisterGlobal(module, "R10");
+    auto *condition = new llvm::GlobalVariable(
+        module, i1, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+        (functionName + "_condition").str());
+    auto *sinkThen = new llvm::GlobalVariable(
+        module, i64, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+        (functionName + "_sink_then").str());
+    auto *sinkElse = new llvm::GlobalVariable(
+        module, i64, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+        (functionName + "_sink_else").str());
+    auto *voidType =
+        llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+    llvm::Function *callee = llvm::Function::Create(
+        voidType, llvm::GlobalValue::InternalLinkage, functionName.str(),
+        module);
+    if (!bothBranches) {
+      llvm::IRBuilder<> builder(
+          llvm::BasicBlock::Create(context, "entry", callee));
+      llvm::Value *r10Entry = loadRegister(builder, r10, "R10", "R10.entry");
+      builder.CreateStore(r10Entry, sinkThen);
+      builder.CreateRetVoid();
+    } else {
+      llvm::BasicBlock *entry =
+          llvm::BasicBlock::Create(context, "entry", callee);
+      llvm::BasicBlock *thenBlock =
+          llvm::BasicBlock::Create(context, "then", callee);
+      llvm::BasicBlock *elseBlock =
+          llvm::BasicBlock::Create(context, "else", callee);
+      llvm::BasicBlock *merge =
+          llvm::BasicBlock::Create(context, "merge", callee);
+      llvm::IRBuilder<> entryBuilder(entry);
+      llvm::Value *r10Entry =
+          loadRegister(entryBuilder, r10, "R10", "R10.entry");
+      llvm::Value *take = entryBuilder.CreateLoad(i1, condition, "take");
+      entryBuilder.CreateCondBr(take, thenBlock, elseBlock);
+      llvm::IRBuilder<> thenBuilder(thenBlock);
+      thenBuilder.CreateStore(r10Entry, sinkThen);
+      thenBuilder.CreateBr(merge);
+      llvm::IRBuilder<> elseBuilder(elseBlock);
+      elseBuilder.CreateStore(r10Entry, sinkElse);
+      elseBuilder.CreateBr(merge);
+      llvm::IRBuilder<> mergeBuilder(merge);
+      mergeBuilder.CreateRetVoid();
+    }
+    notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+    if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+      module.print(llvm::errs(), nullptr);
+    }
+    notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+        notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+    if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+      module.print(llvm::errs(), nullptr);
+    }
+    callee = module.getFunction(functionName);
+    bool ok = expect(callee != nullptr, "unconditional R10 callee missing");
+    if (!ok) {
+      return false;
+    }
+    ok &= expect(summary.RemainingBoundaryNodes == 0,
+                 "unconditional R10 left boundary nodes");
+    ok &= expect(callee->arg_size() == 1 &&
+                     callee->getArg(0)->getName().starts_with("R10") &&
+                     callee->getArg(0)->getType() == i64,
+                 "unconditional R10 did not form its i64 parameter");
+    ok &= expect(!functionHasRegisterRead(*callee, r10),
+                 "unconditional R10 kept a register read");
+    return ok &&
+           verifyOk(module,
+                    "module failed verifier after unconditional R10 "
+                    "interface test");
+  };
+  bool ok = runCase(/*bothBranches=*/false, "interface-unconditional-r10",
+                    "e2e_unconditional_r10_callee");
+  ok &= runCase(/*bothBranches=*/true, "interface-allbranch-r10",
+                "e2e_allbranch_r10_callee");
+  return ok;
+}
+
 } // namespace
 
 int main() {
@@ -14755,5 +15026,8 @@ int main() {
   ok &= testDeadInterfaceEliminationGuardsEscapingStructReturnAndStoredParam();
   ok &= testTier2NonAbiPartialPathAndSoftIndirectDoNotWidenInternalReturnEndToEnd();
   ok &= testIndirectFloatArgGuessDoesNotPolluteIntegerHelperWithDoubleReturnEndToEnd();
+  ok &= testConditionalNonAbiEntryR10ClassicPhiContainmentEndToEnd();
+  ok &= testConditionalNonAbiEntryR10SelectContainmentEndToEnd();
+  ok &= testUnconditionalNonAbiEntryR10KeepsParamEndToEnd();
   return ok ? 0 : 1;
 }
