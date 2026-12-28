@@ -899,7 +899,8 @@ bool testIndirectInputLowBitsSurviveCallInClobberFilter() {
         notdec::bin2llvm::parseNativeRegisterBoundary(*call);
     if (info &&
         info->Kind == notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn &&
-        info->Global == rdx && info->BitOffset == 0 && info->BitWidth == 32) {
+        info->Global == rdx && info->BitOffset == 0 &&
+        (info->BitWidth == 32 || info->BitWidth == 64)) {
       sawLowCallIn = true;
     }
   }
@@ -2406,6 +2407,202 @@ bool testLow32PartialWriteDoesNotSplitLoopPhi() {
   return ok && verifyOk(
                    module,
                    "module failed verifier after low32 partial write test");
+}
+
+// 正例：标量 64 位寄存器上的 partial_read（如 RSP 低 8 位 PF 读或 AL 读）不应
+// 切分全函数的 RangeBoundaries：循环合流点必须保持单个 i64 PHI，且窄读在读点
+// 直接从整宽值提取低 8 位。
+bool testScalarPartialReadDoesNotSplitLoopPhi() {
+  llvm::LLVMContext context;
+  llvm::Module module("local-ssa-scalar-partial-read-no-split", context);
+  attachTestAbi(module);
+  auto *voidType = llvm::Type::getVoidTy(context);
+  auto *i1Type = llvm::Type::getInt1Ty(context);
+  auto *i8Type = llvm::Type::getInt8Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  auto *sink64 = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "partial_read_no_split_sink64");
+  auto *sink8 = new llvm::GlobalVariable(
+      module, i8Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "partial_read_no_split_sink8");
+  auto *partialRead8 =
+      notdec::bin2llvm::getOrInsertNativeRegisterPartialRead(
+          module, rax->getType(), i8Type, 64, 8);
+
+  auto *functionType =
+      llvm::FunctionType::get(voidType, {i1Type, i64Type, i64Type}, false);
+  llvm::Function *function = llvm::Function::Create(
+      functionType, llvm::GlobalValue::InternalLinkage,
+      "scalar_partial_read_no_split", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::BasicBlock *loop =
+      llvm::BasicBlock::Create(context, "loop", function);
+  llvm::BasicBlock *exit =
+      llvm::BasicBlock::Create(context, "exit", function);
+
+  llvm::IRBuilder<> entryBuilder(entry);
+  storeRegister(entryBuilder, rax, function->getArg(1), "RAX");
+  entryBuilder.CreateBr(loop);
+
+  llvm::IRBuilder<> loopBuilder(loop);
+  llvm::Value *current =
+      loadRegister(loopBuilder, rax, "RAX", "rax.current");
+  llvm::Value *next = loopBuilder.CreateAdd(
+      current, llvm::ConstantInt::get(i64Type, -4096), "rax.next");
+  storeRegister(loopBuilder, rax, next, "RAX");
+  llvm::Value *lowByte = loopBuilder.CreateCall(
+      partialRead8, {rax, llvm::ConstantInt::get(i64Type, 0)}, "rax.low8");
+  loopBuilder.CreateStore(lowByte, sink8);
+  llvm::Value *done =
+      loopBuilder.CreateICmpEQ(next, function->getArg(2), "loop.done");
+  loopBuilder.CreateCondBr(done, exit, loop);
+
+  llvm::IRBuilder<> exitBuilder(exit);
+  llvm::Value *finalValue =
+      loadRegister(exitBuilder, rax, "RAX", "rax.final");
+  exitBuilder.CreateStore(finalValue, sink64);
+  exitBuilder.CreateRetVoid();
+
+  (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+
+  llvm::Function *rewritten =
+      module.getFunction("scalar_partial_read_no_split");
+  bool ok = expect(rewritten != nullptr,
+                   "scalar partial read function missing");
+  if (rewritten == nullptr) {
+    return false;
+  }
+  unsigned i64PhiCount = 0;
+  unsigned narrowPhiCount = 0;
+  unsigned lshrCount = 0;
+  for (llvm::Instruction &inst : llvm::instructions(*rewritten)) {
+    if (auto *phi = llvm::dyn_cast<llvm::PHINode>(&inst)) {
+      if (phi->getType()->isIntegerTy(64)) {
+        ++i64PhiCount;
+      } else if (phi->getType()->isIntegerTy()) {
+        ++narrowPhiCount;
+      }
+    }
+    if (auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(&inst)) {
+      if (binary->getOpcode() == llvm::Instruction::LShr) {
+        ++lshrCount;
+      }
+    }
+  }
+  ok &= expect(i64PhiCount == 1 && narrowPhiCount == 0,
+               "scalar partial_read split @RAX loop PHI into narrow slices");
+  ok &= expect(lshrCount == 0,
+               "scalar partial_read introduced spurious lshr on full-width loop");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after scalar partial_read test");
+}
+
+// 正例：x86-64 lifter 常见的成对 `partial_write.i64.i32(@REG, %v, 0)` +
+// `partial_write.i64.i32(@REG, 0, 32)`（中间无同寄存器读写/调用）应折叠为单条
+// 整宽 `store i64 (zext i32 %v to i64), ptr @REG`，不得把 bit 32 污染进
+// RangeBoundaries 导致循环/合流点拆成 i32 + i32 切片 PHI。
+bool testPairedLow32AndHigh32ZeroPartialWriteFoldsToFullStore() {
+  llvm::LLVMContext context;
+  llvm::Module module("local-ssa-paired-low32-high32-zero-fold", context);
+  attachTestAbi(module);
+  auto *voidType = llvm::Type::getVoidTy(context);
+  auto *i1Type = llvm::Type::getInt1Ty(context);
+  auto *i32Type = llvm::Type::getInt32Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "paired_low32_sink");
+  auto *partialWrite32 =
+      notdec::bin2llvm::getOrInsertNativeRegisterPartialWrite(
+          module, rax->getType(), i32Type, 64, 32);
+
+  auto *functionType =
+      llvm::FunctionType::get(voidType, {i1Type, i1Type, i64Type, i32Type},
+                              false);
+  llvm::Function *function = llvm::Function::Create(
+      functionType, llvm::GlobalValue::InternalLinkage,
+      "paired_low32_high32_zero_no_split", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::BasicBlock *loop =
+      llvm::BasicBlock::Create(context, "loop", function);
+  llvm::BasicBlock *body =
+      llvm::BasicBlock::Create(context, "body", function);
+  llvm::BasicBlock *exit =
+      llvm::BasicBlock::Create(context, "exit", function);
+  llvm::BasicBlock *partial =
+      llvm::BasicBlock::Create(context, "partial", function);
+
+  llvm::IRBuilder<> eb(entry);
+  storeRegister(eb, rax, function->getArg(2), "RAX");
+  eb.CreateCondBr(function->getArg(0), loop, partial);
+
+  llvm::IRBuilder<> lb(loop);
+  llvm::Value *current = loadRegister(lb, rax, "RAX", "rax.current");
+  llvm::Value *next =
+      lb.CreateAdd(current, llvm::ConstantInt::get(i64Type, 8), "rax.next");
+  storeRegister(lb, rax, next, "RAX");
+  lb.CreateCondBr(function->getArg(1), body, exit);
+
+  llvm::IRBuilder<> bb(body);
+  storeRegister(bb, rax, next, "RAX");
+  bb.CreateBr(loop);
+
+  llvm::IRBuilder<> xb(exit);
+  llvm::Value *finalVal = loadRegister(xb, rax, "RAX", "rax.final");
+  xb.CreateStore(finalVal, sink);
+  xb.CreateRetVoid();
+
+  llvm::IRBuilder<> pb(partial);
+  pb.CreateCall(partialWrite32,
+                {rax, function->getArg(3), llvm::ConstantInt::get(i64Type, 0)});
+  // 模拟 lifter 中间插一条纯指令后再写高 32 位 0。
+  (void)pb.CreateZExt(function->getArg(3), i64Type, "unrelated.zext");
+  pb.CreateCall(partialWrite32,
+                {rax, llvm::ConstantInt::get(i32Type, 0),
+                 llvm::ConstantInt::get(i64Type, 32)});
+  llvm::Value *afterPair = loadRegister(pb, rax, "RAX", "rax.after_pair");
+  pb.CreateStore(afterPair, sink);
+  pb.CreateRetVoid();
+
+  (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+
+  llvm::Function *rewritten =
+      module.getFunction("paired_low32_high32_zero_no_split");
+  bool ok = expect(rewritten != nullptr,
+                   "paired low32/high32 zero function missing");
+  if (rewritten == nullptr) {
+    return false;
+  }
+  unsigned i64PhiCount = 0;
+  unsigned i32PhiCount = 0;
+  unsigned lshrCount = 0;
+  for (llvm::Instruction &inst : llvm::instructions(*rewritten)) {
+    if (auto *phi = llvm::dyn_cast<llvm::PHINode>(&inst)) {
+      if (phi->getType()->isIntegerTy(64)) {
+        ++i64PhiCount;
+      } else if (phi->getType()->isIntegerTy(32)) {
+        ++i32PhiCount;
+      }
+    }
+    if (auto *bin = llvm::dyn_cast<llvm::BinaryOperator>(&inst)) {
+      if (bin->getOpcode() == llvm::Instruction::LShr) {
+        ++lshrCount;
+      }
+    }
+  }
+  ok &= expect(i64PhiCount == 1 && i32PhiCount == 0,
+               "paired low32 + high32=0 partial_write still split @RAX into i32 PHIs");
+  ok &= expect(lshrCount == 0,
+               "paired low32 + high32=0 partial_write left spurious lshr");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after paired low32/high32 zero test");
 }
 
 llvm::StoreInst *findStoreToGlobal(llvm::Function &function,
@@ -10308,6 +10505,8 @@ int main() {
   ok &= testCorrelatedEntryPhiThreadingCrossBlockLoadWithStoreBlocked();
   ok &= testCorrelatedEntryPhiThreadingLoopBackDominance();
   ok &= testLow32PartialWriteDoesNotSplitLoopPhi();
+  ok &= testScalarPartialReadDoesNotSplitLoopPhi();
+  ok &= testPairedLow32AndHigh32ZeroPartialWriteFoldsToFullStore();
   ok &= testLocalCommonExtractSourceRecovery();
   ok &= testLocalCommonExtractSourceZeroExtend();
   ok &= testLocalCommonExtractSourceNegativeCases();

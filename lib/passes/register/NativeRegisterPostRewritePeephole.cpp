@@ -3868,7 +3868,16 @@ runNativeRegisterPostRewritePeephole(llvm::Module &module) {
     if (function.isDeclaration()) {
       continue;
     }
-    coalesceRegisterSlicePhis(function, summary);
+    for (int round = 0; round < 3; ++round) {
+      uint64_t prevFolded = summary.BitSliceAssembliesFolded;
+      uint64_t prevCoalesced = summary.PhiGroupsCoalesced;
+      foldBitSliceAssemblies(function, summary);
+      coalesceRegisterSlicePhis(function, summary);
+      if (summary.BitSliceAssembliesFolded == prevFolded &&
+          summary.PhiGroupsCoalesced == prevCoalesced) {
+        break;
+      }
+    }
   }
   for (llvm::Function &function : module) {
     if (function.isDeclaration()) {

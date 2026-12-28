@@ -55,6 +55,7 @@ void FunctionBuilder::run() {
   Summary.FunctionName = Function.getName().str();
   // 函数内局部 Range SSA：不消费函数签名，只把寄存器读写换成 SSA 值，
   // 调用点的寄存器前后状态用 notdec.reg.call_in / call_out 占位。
+  foldLow32ZeroExtendPartialWrites();
   collectAccesses();
   planRegisterRanges();
   computeFloatWrittenBlockEntries();

@@ -101,11 +101,16 @@ void FunctionBuilder::insertPartialRanges(LiveRegisterRanges &live,
                            llvm::GlobalVariable *global, uint64_t offset,
                            uint32_t width) const {
     auto ranges = plannedRangesCovering(global, offset, width);
-    if (ranges.empty()) {
-      insertGlobalRanges(live, global);
+    if (!ranges.empty()) {
+      live.insert(ranges.begin(), ranges.end());
       return;
     }
-    live.insert(ranges.begin(), ranges.end());
+    auto overlapping = plannedRangesOverlapping(global, offset, width);
+    if (!overlapping.empty()) {
+      live.insert(overlapping.begin(), overlapping.end());
+      return;
+    }
+    insertGlobalRanges(live, global);
   }
 
 void FunctionBuilder::erasePartialRanges(LiveRegisterRanges &live,
@@ -134,15 +139,24 @@ bool FunctionBuilder::hasLivePartialRange(const LiveRegisterRanges &live,
                            llvm::GlobalVariable *global, uint64_t offset,
                            uint32_t width) const {
     auto ranges = plannedRangesCovering(global, offset, width);
-    if (ranges.empty()) {
-      return hasLiveGlobalRange(live, global);
-    }
-    for (const RegisterRangeKey &range : ranges) {
-      if (live.count(range) != 0) {
-        return true;
+    if (!ranges.empty()) {
+      for (const RegisterRangeKey &range : ranges) {
+        if (live.count(range) != 0) {
+          return true;
+        }
       }
+      return false;
     }
-    return false;
+    auto overlapping = plannedRangesOverlapping(global, offset, width);
+    if (!overlapping.empty()) {
+      for (const RegisterRangeKey &range : overlapping) {
+        if (live.count(range) != 0) {
+          return true;
+        }
+      }
+      return false;
+    }
+    return hasLiveGlobalRange(live, global);
   }
 
 bool FunctionBuilder::hasLiveWriteRange(const LiveRegisterRanges &live,

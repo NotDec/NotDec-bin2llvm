@@ -162,8 +162,101 @@ void FunctionBuilder::addSummaryLiveOutRangeBoundaries() {
       if (regIt == factsIt->second.Registers.end()) {
         continue;
       }
-      addRangeBoundariesForMask(global, regIt->second.MayUseEntryMask);
+      // Scalar registers (<=64 bits) do not need sub-register range boundaries
+      // from entry reads: local SSA effect summary and Phase 2 liveness both
+      // propagate demanded/used bits precisely through trunc/lshr on full-width
+      // entry values, whereas splitting the whole function on a narrow entry
+      // read forces unrelated full-width values in the same register to slice.
+      if (registerBitWidth(unit) > 64) {
+        addRangeBoundariesForMask(global, regIt->second.MayUseEntryMask);
+      }
       addRangeBoundariesForMask(global, regIt->second.LiveOutMask);
+    }
+  }
+
+void FunctionBuilder::foldLow32ZeroExtendPartialWrites() {
+    for (llvm::BasicBlock &block : Function) {
+      llvm::SmallDenseMap<llvm::GlobalVariable *, llvm::CallBase *, 8>
+          pendingLow32;
+      llvm::SmallVector<std::pair<llvm::CallBase *, llvm::CallBase *>, 8>
+          pairsToFold;
+      for (llvm::Instruction &inst : block) {
+        if (auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+          RegisterAccess access = registerStore(*store, Units);
+          if (access.Unit != nullptr) {
+            pendingLow32.erase(access.Unit->Global);
+          }
+          continue;
+        }
+        if (auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst)) {
+          RegisterAccess access = registerLoad(*load, Units);
+          if (access.Unit != nullptr) {
+            pendingLow32.erase(access.Unit->Global);
+          }
+          continue;
+        }
+        auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+        if (call == nullptr) {
+          continue;
+        }
+        if (std::optional<NativeRegisterPartialReadInfo> partial =
+                parseNativeRegisterPartialRead(*call)) {
+          pendingLow32.erase(partial->Global);
+          continue;
+        }
+        if (std::optional<NativeRegisterPartialWriteInfo> partial =
+                parseNativeRegisterPartialWrite(*call)) {
+          auto unitIt = Units.find(partial->Global);
+          if (unitIt == Units.end() ||
+              registerBitWidth(unitIt->second) != 64 ||
+              partial->FullWidth != 64 || partial->WriteWidth != 32) {
+            pendingLow32.erase(partial->Global);
+            continue;
+          }
+          if (partial->BitOffset == 0) {
+            pendingLow32[partial->Global] = call;
+            continue;
+          }
+          if (partial->BitOffset == 32) {
+            auto *zero = llvm::dyn_cast<llvm::ConstantInt>(partial->Value);
+            auto it = pendingLow32.find(partial->Global);
+            if (zero != nullptr && zero->isZero() && it != pendingLow32.end()) {
+              pairsToFold.emplace_back(it->second, call);
+              pendingLow32.erase(it);
+              continue;
+            }
+          }
+          pendingLow32.erase(partial->Global);
+          continue;
+        }
+        if (isAnalyzableCall(*call)) {
+          pendingLow32.clear();
+        }
+      }
+
+      for (auto [loCall, hiCall] : pairsToFold) {
+        std::optional<NativeRegisterPartialWriteInfo> loInfo =
+            parseNativeRegisterPartialWrite(*loCall);
+        if (!loInfo || loInfo->Value == nullptr ||
+            !loInfo->Value->getType()->isIntegerTy(32)) {
+          continue;
+        }
+        llvm::IRBuilder<> builder(loCall);
+        llvm::Type *i64Type = llvm::Type::getInt64Ty(Function.getContext());
+        llvm::Value *wide = builder.CreateZExt(loInfo->Value, i64Type);
+        llvm::StoreInst *fullStore =
+            builder.CreateStore(wide, loInfo->Global);
+        if (llvm::MDNode *accessMd =
+                loCall->getMetadata("notdec.register.access")) {
+          fullStore->setMetadata("notdec.register.access", accessMd);
+        }
+        if (llvm::MDNode *floatMd =
+                loCall->getMetadata("notdec.register.float_write")) {
+          fullStore->setMetadata("notdec.register.float_write", floatMd);
+        }
+        loCall->eraseFromParent();
+        hiCall->eraseFromParent();
+      }
     }
   }
 
@@ -204,8 +297,17 @@ void FunctionBuilder::planRegisterRanges() {
       }
       if (std::optional<NativeRegisterPartialReadInfo> partial =
               parseNativeRegisterPartialRead(*call)) {
-        addRangeBoundary(partial->Global, partial->BitOffset,
-                         partial->ReadWidth);
+        // Only partial writes create independent sub-register write lifetimes.
+        // Scalar (<=64-bit) partial reads (such as AL/EAX checks or dead PF
+        // ctpop(low8(RSP)) reads) can extract directly from a coarser range at
+        // the read site without splitting PHIs/call boundaries across the whole
+        // function. Keep partial-read boundaries for >64-bit vector registers
+        // so scalar SSE lanes do not inflate 512-bit ZMM PHIs.
+        auto unitIt = Units.find(partial->Global);
+        if (unitIt != Units.end() && registerBitWidth(unitIt->second) > 64) {
+          addRangeBoundary(partial->Global, partial->BitOffset,
+                           partial->ReadWidth);
+        }
         continue;
       }
       if (std::optional<NativeRegisterPartialWriteInfo> partial =
@@ -351,6 +453,41 @@ PlannedRangeCoveringResult
         llvm::ArrayRef<RegisterRangeKey>(stored.data(), stored.size())};
   }
 
+llvm::SmallVector<RegisterRangeKey, 4>
+FunctionBuilder::plannedRangesOverlapping(llvm::GlobalVariable *global,
+                                          uint64_t offset,
+                                          uint32_t width) const {
+    llvm::SmallVector<RegisterRangeKey, 4> result;
+    if (width == 0) {
+      return result;
+    }
+    auto rangesIt = PlannedRanges.find(global);
+    if (rangesIt == PlannedRanges.end()) {
+      return result;
+    }
+    const uint64_t end = offset + width;
+    for (const RegisterRangeKey &range : rangesIt->second) {
+      if (range.BitOffset + range.BitWidth <= offset) {
+        continue;
+      }
+      if (range.BitOffset >= end) {
+        break;
+      }
+      if (!result.empty() &&
+          result.back().BitOffset + result.back().BitWidth !=
+              range.BitOffset) {
+        result.clear();
+        return result;
+      }
+      result.push_back(range);
+    }
+    if (result.empty() || result.front().BitOffset > offset ||
+        result.back().BitOffset + result.back().BitWidth < end) {
+      result.clear();
+    }
+    return result;
+  }
+
 bool FunctionBuilder::rangeContains(const RegisterRangeKey &outer,
                             const RegisterRangeKey &inner) {
     return outer.Global == inner.Global && outer.BitOffset <= inner.BitOffset &&
@@ -392,7 +529,14 @@ llvm::Value *FunctionBuilder::tryCurrentCoveredAccess(llvm::GlobalVariable *glob
         before->getParent() == nullptr) {
       return nullptr;
     }
-    auto ranges = plannedRangesCovering(global, readOffset, readWidth);
+    auto exactRanges = plannedRangesCovering(global, readOffset, readWidth);
+    llvm::SmallVector<RegisterRangeKey, 4> fallbackRanges;
+    llvm::ArrayRef<RegisterRangeKey> ranges(exactRanges.begin(),
+                                            exactRanges.end());
+    if (ranges.empty()) {
+      fallbackRanges = plannedRangesOverlapping(global, readOffset, readWidth);
+      ranges = fallbackRanges;
+    }
     if (ranges.empty() ||
         !transferRangeBlockUntil(*before->getParent(), before)) {
       return nullptr;
@@ -745,8 +889,34 @@ llvm::Value *
                  : nullptr;
     }
     auto ranges = plannedRangesCovering(global, readOffset, readWidth);
-    return assembleRangeReadIfDominating(ranges, readOffset, readWidth, before,
-                                         name, domTree, allowUnknownSegments);
+    if (!ranges.empty()) {
+      return assembleRangeReadIfDominating(ranges, readOffset, readWidth, before,
+                                           name, domTree, allowUnknownSegments);
+    }
+    auto overlapping = plannedRangesOverlapping(global, readOffset, readWidth);
+    if (overlapping.empty()) {
+      return nullptr;
+    }
+    const uint64_t coverStart = overlapping.front().BitOffset;
+    const uint64_t coverEnd =
+        overlapping.back().BitOffset + overlapping.back().BitWidth;
+    if (coverStart > readOffset || readOffset + readWidth > coverEnd ||
+        coverEnd <= coverStart) {
+      return nullptr;
+    }
+    llvm::Value *assembled = assembleRangeReadIfDominating(
+        overlapping, coverStart, static_cast<uint32_t>(coverEnd - coverStart),
+        before, name + ".cover", domTree, allowUnknownSegments);
+    assembled = resolve(assembled);
+    if (assembled == nullptr ||
+        !valueDominatesUse(assembled, before, domTree)) {
+      return nullptr;
+    }
+    if (coverStart == readOffset && coverEnd - coverStart == readWidth) {
+      return assembled;
+    }
+    return extractBitsFromIntegerValue(assembled, readWidth,
+                                       readOffset - coverStart, before, name);
   }
 
 llvm::Value *FunctionBuilder::readFullRangeValueBefore(llvm::BasicBlock &block,

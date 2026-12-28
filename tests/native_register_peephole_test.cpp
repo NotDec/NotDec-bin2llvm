@@ -2640,22 +2640,30 @@ bool testPhiCoalescingMixedEdge() {
       widePhi == nullptr ? nullptr
                          : widePhi->getIncomingValueForBlock(partial);
   auto *partialOr = llvm::dyn_cast_or_null<llvm::BinaryOperator>(partialIncoming);
+  auto *partialPreserve =
+      partialOr == nullptr
+          ? nullptr
+          : llvm::dyn_cast<llvm::BinaryOperator>(partialOr->getOperand(0));
+  auto *partialPreserveMask =
+      partialPreserve == nullptr
+          ? nullptr
+          : llvm::dyn_cast<llvm::ConstantInt>(partialPreserve->getOperand(1));
   auto *partialZext =
       partialOr == nullptr
           ? nullptr
-          : llvm::dyn_cast<llvm::ZExtInst>(partialOr->getOperand(0));
-  auto *partialShl =
-      partialOr == nullptr
-          ? nullptr
-          : llvm::dyn_cast<llvm::ShlOperator>(partialOr->getOperand(1));
-  auto *shiftedZext =
-      partialShl == nullptr
-          ? nullptr
-          : llvm::dyn_cast<llvm::ZExtInst>(partialShl->getOperand(0));
-  auto *shiftAmount =
-      partialShl == nullptr
-          ? nullptr
-          : llvm::dyn_cast<llvm::ConstantInt>(partialShl->getOperand(1));
+          : llvm::dyn_cast<llvm::ZExtInst>(partialOr->getOperand(1));
+  unsigned remainingLshrCount = 0;
+  unsigned remainingI56Count = 0;
+  for (llvm::Instruction &inst : llvm::instructions(function)) {
+    if (auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(&inst)) {
+      if (binary->getOpcode() == llvm::Instruction::LShr) {
+        ++remainingLshrCount;
+      }
+    }
+    if (inst.getType()->isIntegerTy(56)) {
+      ++remainingI56Count;
+    }
+  }
   return expect(summary.PhiGroupsCoalesced == 1,
                 "mixed-edge slice group was not coalesced") &&
          expect(summaryPhiCount == 1 &&
@@ -2666,15 +2674,17 @@ bool testPhiCoalescingMixedEdge() {
          expect(partialOr != nullptr && partialOr->getParent() == partial &&
                     partialOr->getOpcode() == llvm::Instruction::Or,
                 "mixed-edge value was not assembled in its predecessor") &&
+         expect(partialPreserve != nullptr &&
+                    partialPreserve->getOpcode() == llvm::Instruction::And &&
+                    partialPreserve->getOperand(0) == function->getArg(1) &&
+                    partialPreserveMask != nullptr &&
+                    partialPreserveMask->getZExtValue() == ~0xFFULL,
+                "mixed-edge high slice did not preserve the high 56 bits via mask") &&
          expect(partialZext != nullptr &&
                     partialZext->getOperand(0) == partialLo,
                 "mixed-edge low slice did not use the updated low byte") &&
-         expect(shiftedZext != nullptr &&
-                    shiftedZext->getOperand(0) == partialHi,
-                "mixed-edge high slice did not preserve the high 56 bits") &&
-         expect(shiftAmount != nullptr &&
-                    shiftAmount->getZExtValue() == 8,
-                "mixed-edge high slice shift is not 8") &&
+         expect(remainingLshrCount == 0 && remainingI56Count == 0,
+                "mixed-edge coalescing left dead lshr or i56 slice instructions") &&
          verifyOk(module, "module failed verifier after mixed-edge coalescing");
 }
 
@@ -4181,6 +4191,347 @@ bool testPartInsertPtrReassemblySkipsUnsoundCases() {
                   "module failed verifier after negative part_insert tests");
 }
 
+// 正例：已标注（i32@32）与 InstCombine 拆分后无标注（i8@0 + i24@8，含嵌套 trunc）
+// 混合切片 PHI 一次性合组为单个 i64 PHI，并删除全部拆分 lshr/trunc。
+bool testPhiCoalescingMixedAnnotatedAndUnannotatedNestedTrunc() {
+  llvm::LLVMContext context;
+  llvm::Module module("post-rewrite-phi-mixed-annotated-unannotated", context);
+  auto *voidType = llvm::Type::getVoidTy(context);
+  auto *i1Type = llvm::Type::getInt1Ty(context);
+  auto *i8Type = llvm::Type::getInt8Ty(context);
+  auto *i24Type = llvm::IntegerType::get(context, 24);
+  auto *i32Type = llvm::Type::getInt32Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "mixed_ann_sink");
+  auto *functionType =
+      llvm::FunctionType::get(voidType, {i1Type, i64Type, i64Type}, false);
+  llvm::Function *function = llvm::Function::Create(
+      functionType, llvm::GlobalValue::ExternalLinkage,
+      "phi_coalesce_mixed_annotated_unannotated", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::BasicBlock *left =
+      llvm::BasicBlock::Create(context, "left", function);
+  llvm::BasicBlock *right =
+      llvm::BasicBlock::Create(context, "right", function);
+  llvm::BasicBlock *merge =
+      llvm::BasicBlock::Create(context, "merge", function);
+
+  llvm::IRBuilder<> entryBuilder(entry);
+  entryBuilder.CreateCondBr(function->getArg(0), left, right);
+
+  auto emitSlices = [&](llvm::BasicBlock *block, llvm::Value *src) {
+    llvm::IRBuilder<> b(block);
+    llvm::Value *low32 = b.CreateTrunc(src, i32Type);
+    llvm::Value *s0 = b.CreateTrunc(src, i8Type);
+    llvm::Value *midShr = b.CreateLShr(low32, llvm::ConstantInt::get(i32Type, 8));
+    llvm::Value *s8 = b.CreateTrunc(midShr, i24Type);
+    llvm::Value *hiShr = b.CreateLShr(src, llvm::ConstantInt::get(i64Type, 32));
+    llvm::Value *s32 = b.CreateTrunc(hiShr, i32Type);
+    b.CreateBr(merge);
+    return std::tuple<llvm::Value *, llvm::Value *, llvm::Value *>{s0, s8, s32};
+  };
+  auto [l0, l8, l32] = emitSlices(left, function->getArg(1));
+  auto [r0, r8, r32] = emitSlices(right, function->getArg(2));
+
+  llvm::IRBuilder<> mergeBuilder(merge);
+  llvm::PHINode *p0 = mergeBuilder.CreatePHI(i8Type, 2, "R12.off0");
+  llvm::PHINode *p8 = mergeBuilder.CreatePHI(i24Type, 2, "R12.off8");
+  llvm::PHINode *p32 = mergeBuilder.CreatePHI(i32Type, 2, "R12.range_summary_ssa");
+  p0->addIncoming(l0, left);
+  p0->addIncoming(r0, right);
+  p8->addIncoming(l8, left);
+  p8->addIncoming(r8, right);
+  p32->addIncoming(l32, left);
+  p32->addIncoming(r32, right);
+  p32->setMetadata("notdec.register.summary_ssa.phi",
+                   summaryPhiMetadataWithOffset(context, "R12", 32));
+  llvm::Value *z0 = mergeBuilder.CreateZExt(p0, i64Type);
+  llvm::Value *z8 = mergeBuilder.CreateZExt(p8, i64Type);
+  llvm::Value *sh8 = mergeBuilder.CreateShl(z8, llvm::ConstantInt::get(i64Type, 8));
+  llvm::Value *or0 = mergeBuilder.CreateOr(sh8, z0);
+  llvm::Value *z32 = mergeBuilder.CreateZExt(p32, i64Type);
+  llvm::Value *sh32 = mergeBuilder.CreateShl(z32, llvm::ConstantInt::get(i64Type, 32));
+  llvm::Value *root = mergeBuilder.CreateOr(or0, sh32);
+  mergeBuilder.CreateStore(root, sink);
+  mergeBuilder.CreateRetVoid();
+
+  auto summary = notdec::bin2llvm::runNativeRegisterPostRewritePeephole(module);
+  unsigned phiCount = 0;
+  unsigned lshrCount = 0;
+  llvm::PHINode *widePhi = nullptr;
+  for (llvm::Instruction &inst : llvm::instructions(function)) {
+    if (auto *phi = llvm::dyn_cast<llvm::PHINode>(&inst)) {
+      ++phiCount;
+      if (phi->getType() == i64Type) {
+        widePhi = phi;
+      }
+    }
+    if (auto *bin = llvm::dyn_cast<llvm::BinaryOperator>(&inst)) {
+      if (bin->getOpcode() == llvm::Instruction::LShr) {
+        ++lshrCount;
+      }
+    }
+  }
+  return expect(summary.PhiGroupsCoalesced == 1,
+                "mixed annotated+unannotated group was not coalesced") &&
+         expect(phiCount == 1 && widePhi != nullptr &&
+                    widePhi->getIncomingValueForBlock(left) == function->getArg(1) &&
+                    widePhi->getIncomingValueForBlock(right) == function->getArg(2),
+                "mixed annotated+unannotated group did not produce clean i64 PHI") &&
+         expect(lshrCount == 0,
+                "mixed annotated+unannotated group left dead lshr instructions") &&
+         verifyOk(module, "module failed verifier after mixed annotated test");
+}
+
+// 正例：EarlyCSE 跨寄存器合并后的兄弟切片 PHI（RSI@0 + RAX@32）合组为单个 i64 PHI。
+bool testPhiCoalescingCrossRegisterSiblings() {
+  llvm::LLVMContext context;
+  llvm::Module module("post-rewrite-phi-cross-register", context);
+  auto *voidType = llvm::Type::getVoidTy(context);
+  auto *i1Type = llvm::Type::getInt1Ty(context);
+  auto *i32Type = llvm::Type::getInt32Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "cross_reg_sink");
+  auto *functionType =
+      llvm::FunctionType::get(voidType, {i1Type, i64Type, i64Type}, false);
+  llvm::Function *function = llvm::Function::Create(
+      functionType, llvm::GlobalValue::ExternalLinkage,
+      "phi_coalesce_cross_register", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::BasicBlock *left =
+      llvm::BasicBlock::Create(context, "left", function);
+  llvm::BasicBlock *right =
+      llvm::BasicBlock::Create(context, "right", function);
+  llvm::BasicBlock *merge =
+      llvm::BasicBlock::Create(context, "merge", function);
+
+  llvm::IRBuilder<> entryBuilder(entry);
+  entryBuilder.CreateCondBr(function->getArg(0), left, right);
+
+  llvm::IRBuilder<> lb(left);
+  llvm::Value *l0 = lb.CreateTrunc(function->getArg(1), i32Type);
+  llvm::Value *l32 = lb.CreateTrunc(
+      lb.CreateLShr(function->getArg(1), llvm::ConstantInt::get(i64Type, 32)),
+      i32Type);
+  lb.CreateBr(merge);
+
+  llvm::IRBuilder<> rb(right);
+  llvm::Value *r0 = rb.CreateTrunc(function->getArg(2), i32Type);
+  llvm::Value *r32 = rb.CreateTrunc(
+      rb.CreateLShr(function->getArg(2), llvm::ConstantInt::get(i64Type, 32)),
+      i32Type);
+  rb.CreateBr(merge);
+
+  llvm::IRBuilder<> mb(merge);
+  llvm::PHINode *p0 = mb.CreatePHI(i32Type, 2, "RSI.range_summary_ssa");
+  llvm::PHINode *p32 = mb.CreatePHI(i32Type, 2, "RAX.range_summary_ssa");
+  p0->addIncoming(l0, left);
+  p0->addIncoming(r0, right);
+  p0->setMetadata("notdec.register.summary_ssa.phi",
+                  summaryPhiMetadataWithOffset(context, "RSI", 0));
+  p32->addIncoming(l32, left);
+  p32->addIncoming(r32, right);
+  p32->setMetadata("notdec.register.summary_ssa.phi",
+                   summaryPhiMetadataWithOffset(context, "RAX", 32));
+  llvm::Value *z0 = mb.CreateZExt(p0, i64Type);
+  llvm::Value *z32 = mb.CreateZExt(p32, i64Type);
+  llvm::Value *sh32 = mb.CreateShl(z32, llvm::ConstantInt::get(i64Type, 32));
+  llvm::Value *root = mb.CreateOr(sh32, z0);
+  mb.CreateStore(root, sink);
+  mb.CreateRetVoid();
+
+  auto summary = notdec::bin2llvm::runNativeRegisterPostRewritePeephole(module);
+  unsigned phiCount = 0;
+  unsigned lshrCount = 0;
+  for (llvm::Instruction &inst : llvm::instructions(function)) {
+    if (llvm::isa<llvm::PHINode>(inst)) {
+      ++phiCount;
+    }
+    if (auto *bin = llvm::dyn_cast<llvm::BinaryOperator>(&inst)) {
+      if (bin->getOpcode() == llvm::Instruction::LShr) {
+        ++lshrCount;
+      }
+    }
+  }
+  return expect(summary.PhiGroupsCoalesced == 1 && phiCount == 1 &&
+                    lshrCount == 0,
+                "cross-register sibling PHIs were not coalesced cleanly") &&
+         verifyOk(module, "module failed verifier after cross-register test");
+}
+
+// 正例：32 位切片组（i8@0 + i24@8）由 64 位源提供低 32 位，并在消费端零扩展
+// 拼成 i64：合并为单个 i32 PHI（trunc i64 入边，无 lshr）+ zext i32 to i64。
+bool testPhiCoalescingWiderSourceAndWiderConcatRoot() {
+  llvm::LLVMContext context;
+  llvm::Module module("post-rewrite-phi-wider-source-concat", context);
+  auto *voidType = llvm::Type::getVoidTy(context);
+  auto *i1Type = llvm::Type::getInt1Ty(context);
+  auto *i8Type = llvm::Type::getInt8Ty(context);
+  auto *i24Type = llvm::IntegerType::get(context, 24);
+  auto *i32Type = llvm::Type::getInt32Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "wider_concat_sink");
+  auto *functionType =
+      llvm::FunctionType::get(voidType, {i1Type, i64Type, i8Type}, false);
+  llvm::Function *function = llvm::Function::Create(
+      functionType, llvm::GlobalValue::ExternalLinkage,
+      "phi_coalesce_wider_source_concat", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::BasicBlock *left =
+      llvm::BasicBlock::Create(context, "left", function);
+  llvm::BasicBlock *right =
+      llvm::BasicBlock::Create(context, "right", function);
+  llvm::BasicBlock *merge =
+      llvm::BasicBlock::Create(context, "merge", function);
+
+  llvm::IRBuilder<> eb(entry);
+  eb.CreateCondBr(function->getArg(0), left, right);
+
+  llvm::IRBuilder<> lb(left);
+  llvm::Value *l0 = lb.CreateTrunc(function->getArg(1), i8Type);
+  llvm::Value *l8 = lb.CreateTrunc(
+      lb.CreateLShr(function->getArg(1), llvm::ConstantInt::get(i64Type, 8)),
+      i24Type);
+  lb.CreateBr(merge);
+
+  llvm::IRBuilder<> rb(right);
+  rb.CreateBr(merge);
+
+  llvm::IRBuilder<> mb(merge);
+  llvm::PHINode *p0 = mb.CreatePHI(i8Type, 2, "RSI.range_summary_ssa");
+  llvm::PHINode *p8 = mb.CreatePHI(i24Type, 2, "RSI.range_summary_ssa.1");
+  p0->addIncoming(l0, left);
+  p0->addIncoming(function->getArg(2), right);
+  p0->setMetadata("notdec.register.summary_ssa.phi",
+                  summaryPhiMetadataWithOffset(context, "RSI", 0));
+  p8->addIncoming(l8, left);
+  p8->addIncoming(llvm::ConstantInt::get(i24Type, 0), right);
+  p8->setMetadata("notdec.register.summary_ssa.phi",
+                  summaryPhiMetadataWithOffset(context, "RSI", 8));
+  llvm::Value *z0 = mb.CreateZExt(p0, i64Type);
+  llvm::Value *z8 = mb.CreateZExt(p8, i64Type);
+  llvm::Value *sh8 = mb.CreateShl(z8, llvm::ConstantInt::get(i64Type, 8));
+  llvm::Value *root = mb.CreateOr(sh8, z0);
+  mb.CreateStore(root, sink);
+  mb.CreateRetVoid();
+
+  auto summary = notdec::bin2llvm::runNativeRegisterPostRewritePeephole(module);
+  unsigned phiCount = 0;
+  unsigned lshrCount = 0;
+  llvm::PHINode *widePhi = nullptr;
+  for (llvm::Instruction &inst : llvm::instructions(function)) {
+    if (auto *phi = llvm::dyn_cast<llvm::PHINode>(&inst)) {
+      ++phiCount;
+      if (phi->getType() == i32Type) {
+        widePhi = phi;
+      }
+    }
+    if (auto *bin = llvm::dyn_cast<llvm::BinaryOperator>(&inst)) {
+      if (bin->getOpcode() == llvm::Instruction::LShr) {
+        ++lshrCount;
+      }
+    }
+  }
+  return expect(summary.PhiGroupsCoalesced == 1 && phiCount == 1 &&
+                    widePhi != nullptr && lshrCount == 0,
+                "32-bit slice group with 64-bit source/concat did not coalesce cleanly") &&
+         verifyOk(module, "module failed verifier after wider concat test");
+}
+
+// 正例：入边 bit-slice assembly 先由 foldBitSliceAssemblies 折叠成 trunc i64，
+// 随后无标注切片 PHI（df::main bb_12454 形态）被合并为单个 i64 PHI。
+bool testFoldBitSliceAssemblyBeforePhiCoalescing() {
+  llvm::LLVMContext context;
+  llvm::Module module("post-rewrite-fold-before-phi", context);
+  auto *voidType = llvm::Type::getVoidTy(context);
+  auto *i1Type = llvm::Type::getInt1Ty(context);
+  auto *i8Type = llvm::Type::getInt8Ty(context);
+  auto *i24Type = llvm::IntegerType::get(context, 24);
+  auto *i32Type = llvm::Type::getInt32Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "fold_before_phi_sink");
+  auto *functionType =
+      llvm::FunctionType::get(voidType, {i1Type, i64Type}, false);
+  llvm::Function *function = llvm::Function::Create(
+      functionType, llvm::GlobalValue::ExternalLinkage,
+      "fold_assembly_before_phi_coalesce", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::BasicBlock *left =
+      llvm::BasicBlock::Create(context, "left", function);
+  llvm::BasicBlock *right =
+      llvm::BasicBlock::Create(context, "right", function);
+  llvm::BasicBlock *merge =
+      llvm::BasicBlock::Create(context, "merge", function);
+
+  llvm::IRBuilder<> eb(entry);
+  eb.CreateCondBr(function->getArg(0), left, right);
+
+  llvm::IRBuilder<> lb(left);
+  llvm::Value *x = function->getArg(1);
+  llvm::Value *b0 = lb.CreateTrunc(x, i8Type);
+  llvm::Value *b8 = lb.CreateTrunc(
+      lb.CreateLShr(x, llvm::ConstantInt::get(i64Type, 8)), i24Type);
+  llvm::Value *assembledLow32 = lb.CreateOr(
+      lb.CreateShl(lb.CreateZExt(b8, i32Type), llvm::ConstantInt::get(i32Type, 8)),
+      lb.CreateZExt(b0, i32Type));
+  llvm::Value *hi32 = lb.CreateTrunc(
+      lb.CreateLShr(x, llvm::ConstantInt::get(i64Type, 32)), i32Type);
+  lb.CreateBr(merge);
+
+  llvm::IRBuilder<> rb(right);
+  rb.CreateBr(merge);
+
+  llvm::IRBuilder<> mb(merge);
+  llvm::PHINode *p0 = mb.CreatePHI(i32Type, 2, "storemerge.off0");
+  llvm::PHINode *p32 = mb.CreatePHI(i32Type, 2, "storemerge.off32");
+  p0->addIncoming(assembledLow32, left);
+  p0->addIncoming(llvm::ConstantInt::get(i32Type, 0), right);
+  p32->addIncoming(hi32, left);
+  p32->addIncoming(llvm::ConstantInt::get(i32Type, 0), right);
+  llvm::Value *root = mb.CreateOr(
+      mb.CreateShl(mb.CreateZExt(p32, i64Type), llvm::ConstantInt::get(i64Type, 32)),
+      mb.CreateZExt(p0, i64Type));
+  mb.CreateStore(root, sink);
+  mb.CreateRetVoid();
+
+  auto summary = notdec::bin2llvm::runNativeRegisterPostRewritePeephole(module);
+  unsigned phiCount = 0;
+  unsigned lshrCount = 0;
+  llvm::PHINode *widePhi = nullptr;
+  for (llvm::Instruction &inst : llvm::instructions(function)) {
+    if (auto *phi = llvm::dyn_cast<llvm::PHINode>(&inst)) {
+      ++phiCount;
+      if (phi->getType() == i64Type) {
+        widePhi = phi;
+      }
+    }
+    if (auto *bin = llvm::dyn_cast<llvm::BinaryOperator>(&inst)) {
+      if (bin->getOpcode() == llvm::Instruction::LShr) {
+        ++lshrCount;
+      }
+    }
+  }
+  return expect(summary.BitSliceAssembliesFolded >= 1 &&
+                    summary.PhiGroupsCoalesced == 1 && phiCount == 1 &&
+                    widePhi != nullptr &&
+                    widePhi->getIncomingValueForBlock(left) == x &&
+                    lshrCount == 0,
+                "foldBitSliceAssemblies before PHI coalescing did not collapse to single i64 PHI") &&
+         verifyOk(module, "module failed verifier after fold-before-phi test");
+}
+
 int main() {
   bool ok = true;
   ok &= testDeadFlagStoreBeforeCallIsRemoved();
@@ -4253,5 +4604,9 @@ int main() {
   ok &= testPartInsertPtrSelectReassembled();
   ok &= testPartInsertSinglePointerReassembled();
   ok &= testPartInsertPtrReassemblySkipsUnsoundCases();
+  ok &= testPhiCoalescingMixedAnnotatedAndUnannotatedNestedTrunc();
+  ok &= testPhiCoalescingCrossRegisterSiblings();
+  ok &= testPhiCoalescingWiderSourceAndWiderConcatRoot();
+  ok &= testFoldBitSliceAssemblyBeforePhiCoalescing();
   return ok ? 0 : 1;
 }

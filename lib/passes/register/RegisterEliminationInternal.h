@@ -1090,6 +1090,8 @@ private:
 
   void eraseDeadPartialWriteCall(llvm::CallBase *call);
 
+  void foldLow32ZeroExtendPartialWrites();
+
   void collectAccesses();
 
   unsigned registerBitWidth(const RegisterUnit &unit) const;
@@ -1116,6 +1118,10 @@ private:
   PlannedRangeCoveringResult
   plannedRangesCovering(llvm::GlobalVariable *global, uint64_t offset,
                         uint32_t width) const;
+
+  llvm::SmallVector<RegisterRangeKey, 4>
+  plannedRangesOverlapping(llvm::GlobalVariable *global, uint64_t offset,
+                           uint32_t width) const;
 
   static bool rangeContains(const RegisterRangeKey &outer,
                             const RegisterRangeKey &inner);
