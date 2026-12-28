@@ -1520,6 +1520,9 @@ struct LocalSsaCallsiteEvidenceOptions {
   const std::vector<NativeRegisterCallInputSlot> *EvidenceSlots = nullptr;
   // 可选：记录局部 SSA 构建前由 !notdec.register.float_write 写出的值集合（或 call_in 上的 metadata）
   const llvm::DenseSet<const llvm::Value *> *FloatWrittenValues = nullptr;
+  // true 时关闭 B2（支配分支守卫消费的 LocalDefinition）启发式；
+  // B1（全入边判零守卫的死零 PHI）是纯路径常量证明，始终启用。
+  bool Sound = false;
 };
 
 std::vector<NativeRegisterExternalCallsite>

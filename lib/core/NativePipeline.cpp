@@ -331,6 +331,7 @@ bool runLocalRegisterSSAStage(const NativeStageConfig &Stage,
   NativeLocalRegisterSSAOptions Options;
   Options.AttachMetadata = false;
   Options.PrintSummary = Config.PrintSummary;
+  Options.Sound = Config.Sound;
   Options.RunStandardSimplification = Config.StandardSimplification;
   // `use_live_out_facts` 配置保留解析兼容性，局部 SSA 阶段忽略它。
   Options.EnableVarArgRecovery = Config.EnableVarArgRecovery;

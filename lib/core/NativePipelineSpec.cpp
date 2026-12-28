@@ -516,7 +516,7 @@ bool parseLocalRegisterSSAOptions(const Object &Options, StringRef Path,
                                   NativeStageConfig &Stage,
                                   std::string &Error) {
   if (!checkKeys(Options,
-                 {"print_summary", "standard_simplification",
+                 {"print_summary", "sound", "standard_simplification",
                   "use_live_out_facts", "enable_vararg_recovery",
                   "external_prototypes", "ignored_registers"},
                  Path, Error)) {
@@ -524,6 +524,7 @@ bool parseLocalRegisterSSAOptions(const Object &Options, StringRef Path,
   }
   NativeLocalRegisterSSAConfig &Local = Stage.LocalRegisterSSA;
   return readBool(Options, "print_summary", Local.PrintSummary, Path, Error) &&
+         readBool(Options, "sound", Local.Sound, Path, Error) &&
          readBool(Options, "standard_simplification",
                   Local.StandardSimplification, Path, Error) &&
          readBool(Options, "use_live_out_facts", Local.UseLiveOutFacts, Path,
@@ -1380,6 +1381,7 @@ Object nativeStageOptionsToJson(const NativeStageConfig &Stage) {
   case NativeStageKind::LocalRegisterSSA: {
     const NativeLocalRegisterSSAConfig &Local = Stage.LocalRegisterSSA;
     Options["print_summary"] = Local.PrintSummary;
+    Options["sound"] = Local.Sound;
     Options["standard_simplification"] = Local.StandardSimplification;
     Options["enable_vararg_recovery"] = Local.EnableVarArgRecovery;
     Options["use_live_out_facts"] = Local.UseLiveOutFacts;

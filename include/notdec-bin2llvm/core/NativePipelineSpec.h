@@ -114,6 +114,10 @@ struct NativeInstCombineOptions {
 struct NativeLocalRegisterSSAConfig {
   bool EnableVarArgRecovery = true;
   bool PrintSummary = false;
+  // Phase 1 callsite evidence: when true, disable the heuristic "local
+  // definition consumed only by a dominating branch guard" (B2).  The
+  // dead-zero PHI proof (B1) is path-constant and stays enabled.
+  bool Sound = false;
   // 兼容历史 JSON 配置字段，现行分析路径忽略它。
   bool UseLiveOutFacts = false;
   bool StandardSimplification = true;

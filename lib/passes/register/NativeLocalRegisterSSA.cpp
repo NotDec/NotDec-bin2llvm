@@ -2728,6 +2728,7 @@ runNativeLocalRegisterSSA(llvm::Module &module,
     evidenceOpts.ExternalShapes = &externalShapes;
     evidenceOpts.EvidenceSlots = &evidenceSlots;
     evidenceOpts.FloatWrittenValues = &builderState.FloatWrittenValues;
+    evidenceOpts.Sound = options.Sound;
     std::vector<NativeRegisterExternalCallsite> callsites =
         collectLocalSsaExternalCallsiteEvidence(module, units, abi,
                                                 evidenceOpts);

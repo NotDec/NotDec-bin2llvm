@@ -35,6 +35,9 @@ struct NativeLocalRegisterSSAOptions {
   NativeExternalPrototypeMap ExternalPrototypes;
   // 逐调用点语义覆盖（noreturn / 间接调用输入槽 / 变参尾参个数）。
   std::vector<NativeCallsiteHint> CallsiteHints;
+  // 调用点证据升级（B2：支配分支守卫消费的 LocalDefinition）关闭开关。
+  // B1（全入边判零守卫的死零 PHI）是纯路径常量证明，不受此开关影响。
+  bool Sound = false;
   bool AttachMetadata = false;
   // 把稀疏 SCC 结构效应事实写到 !notdec.register.summary（Phase 2 消费）。
   bool AttachFactsMetadata = true;

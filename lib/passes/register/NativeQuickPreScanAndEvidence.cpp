@@ -509,6 +509,216 @@ const llvm::Value *stripCastAndFreezeValue(const llvm::Value *value) {
   return value;
 }
 
+// Strictly zero-preserving cast/freeze peel for dead-zero guard proofs.
+// Unlike stripCastAndFreezeValue this never peels TruncInst: truncating a
+// nonzero i64 to i8 can yield zero, so `icmp eq i8 (trunc %v), 0` does not
+// prove `%v == 0`.
+const llvm::Value *stripZeroPreservingCastAndFreeze(const llvm::Value *value) {
+  for (unsigned depth = 0; value != nullptr && depth < 16; ++depth) {
+    auto *inst = llvm::dyn_cast<llvm::Instruction>(value);
+    if (inst == nullptr) {
+      break;
+    }
+    if (!llvm::isa<llvm::ZExtInst>(inst) && !llvm::isa<llvm::SExtInst>(inst) &&
+        !llvm::isa<llvm::BitCastInst>(inst) &&
+        !llvm::isa<llvm::FreezeInst>(inst) &&
+        !llvm::isa<llvm::PtrToIntInst>(inst) &&
+        !llvm::isa<llvm::IntToPtrInst>(inst)) {
+      break;
+    }
+    value = inst->getOperand(0);
+  }
+  return value;
+}
+
+static bool isKnownZeroBitAssemblyValue(const llvm::Value *value,
+                                        unsigned depth = 0) {
+  if (value == nullptr || depth > 16) {
+    return false;
+  }
+  if (auto *constant = llvm::dyn_cast<llvm::ConstantInt>(value)) {
+    return constant->isZero();
+  }
+  if (llvm::isa<llvm::ConstantPointerNull>(value)) {
+    return true;
+  }
+  if (auto *zext = llvm::dyn_cast<llvm::ZExtInst>(value)) {
+    return isKnownZeroBitAssemblyValue(zext->getOperand(0), depth + 1);
+  }
+  if (auto *freeze = llvm::dyn_cast<llvm::FreezeInst>(value)) {
+    return isKnownZeroBitAssemblyValue(freeze->getOperand(0), depth + 1);
+  }
+  if (auto *bitcast = llvm::dyn_cast<llvm::BitCastInst>(value)) {
+    return isKnownZeroBitAssemblyValue(bitcast->getOperand(0), depth + 1);
+  }
+  if (auto *constantExpr = llvm::dyn_cast<llvm::ConstantExpr>(value)) {
+    if (constantExpr->getOpcode() == llvm::Instruction::ZExt ||
+        constantExpr->getOpcode() == llvm::Instruction::BitCast) {
+      return isKnownZeroBitAssemblyValue(constantExpr->getOperand(0),
+                                         depth + 1);
+    }
+  }
+  return false;
+}
+
+// Lightweight may-be-nonzero query for a bit-assembly arm under liveMask.
+// Returns false only when the arm is provably zero in every live bit;
+// unknown shapes stay conservative (true) so they are never discarded.
+static bool mayBeNonZeroInMask(const llvm::Value *value,
+                               const llvm::APInt &liveMask) {
+  if (value == nullptr || liveMask.isZero()) {
+    return false;
+  }
+  const unsigned bitWidth = liveMask.getBitWidth();
+  if (auto *constant = llvm::dyn_cast<llvm::ConstantInt>(value)) {
+    llvm::APInt bits = constant->getValue().zextOrTrunc(bitWidth);
+    return !(bits & liveMask).isZero();
+  }
+  if (auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(value)) {
+    if (binary->getOpcode() == llvm::Instruction::And) {
+      auto *lhs = llvm::dyn_cast<llvm::ConstantInt>(binary->getOperand(0));
+      auto *rhs = llvm::dyn_cast<llvm::ConstantInt>(binary->getOperand(1));
+      const llvm::ConstantInt *constant = rhs != nullptr ? rhs : lhs;
+      if (constant != nullptr) {
+        llvm::APInt bits = constant->getValue().zextOrTrunc(bitWidth);
+        return !(bits & liveMask).isZero();
+      }
+    } else if (binary->getOpcode() == llvm::Instruction::Shl) {
+      auto *amount = llvm::dyn_cast<llvm::ConstantInt>(binary->getOperand(1));
+      if (amount != nullptr) {
+        const llvm::APInt &shiftValue = amount->getValue();
+        if (shiftValue.uge(llvm::APInt(shiftValue.getBitWidth(), bitWidth))) {
+          return false;
+        }
+        const unsigned shift = static_cast<unsigned>(shiftValue.getZExtValue());
+        llvm::APInt shifted = llvm::APInt::getAllOnes(bitWidth).shl(shift);
+        if ((shifted & liveMask).isZero()) {
+          return false;
+        }
+        return !isKnownZeroBitAssemblyValue(binary->getOperand(0));
+      }
+    }
+  }
+  if (auto *zext = llvm::dyn_cast<llvm::ZExtInst>(value)) {
+    if (!zext->getSrcTy()->isIntegerTy()) {
+      return true;
+    }
+    const unsigned srcBits = zext->getSrcTy()->getIntegerBitWidth();
+    if (srcBits == 0 || srcBits > bitWidth) {
+      return true;
+    }
+    llvm::APInt lowBits = llvm::APInt::getLowBitsSet(bitWidth, srcBits);
+    if ((lowBits & liveMask).isZero()) {
+      return false;
+    }
+    return !isKnownZeroBitAssemblyValue(zext->getOperand(0));
+  }
+  return true;
+}
+
+// Bounded exact-mask peel for insertBitsIntoInteger bit-assembly trees.
+// Only constant zero/no-overlap mask clearing is peeled: TruncInst and real
+// arithmetic (Add/Sub/Mul/LShr/AShr/Xor...) always stop the walk.
+static const llvm::Value *
+peelBitAssemblyToUniqueSource(llvm::Value *value) {
+  if (value == nullptr) {
+    return nullptr;
+  }
+  if (!value->getType()->isIntegerTy()) {
+    return stripCastAndFreezeValue(value);
+  }
+  const unsigned bitWidth = value->getType()->getIntegerBitWidth();
+  if (bitWidth == 0) {
+    return value;
+  }
+  llvm::APInt liveMask = llvm::APInt::getAllOnes(bitWidth);
+  for (unsigned depth = 0; depth < 16 && value != nullptr; ++depth) {
+    auto *inst = llvm::dyn_cast<llvm::Instruction>(value);
+    if (inst == nullptr) {
+      break;
+    }
+    if (llvm::isa<llvm::FreezeInst>(inst) ||
+        llvm::isa<llvm::BitCastInst>(inst) ||
+        llvm::isa<llvm::PtrToIntInst>(inst) ||
+        llvm::isa<llvm::IntToPtrInst>(inst)) {
+      llvm::Value *operand = inst->getOperand(0);
+      if (operand->getType()->isIntegerTy()) {
+        const unsigned operandWidth =
+            operand->getType()->getIntegerBitWidth();
+        if (operandWidth != liveMask.getBitWidth()) {
+          liveMask = liveMask.zextOrTrunc(operandWidth);
+        }
+      }
+      value = operand;
+      continue;
+    }
+    if (auto *zext = llvm::dyn_cast<llvm::ZExtInst>(inst)) {
+      if (!zext->getSrcTy()->isIntegerTy()) {
+        return value;
+      }
+      const unsigned srcBits = zext->getSrcTy()->getIntegerBitWidth();
+      if (srcBits == 0 || srcBits >= liveMask.getBitWidth()) {
+        if (srcBits != liveMask.getBitWidth()) {
+          return value;
+        }
+        value = zext->getOperand(0);
+        continue;
+      }
+      liveMask = liveMask.trunc(srcBits);
+      if (liveMask.isZero()) {
+        return nullptr;
+      }
+      value = zext->getOperand(0);
+      continue;
+    }
+    auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(inst);
+    if (binary == nullptr) {
+      break;
+    }
+    switch (binary->getOpcode()) {
+    case llvm::Instruction::Shl: {
+      auto *amount = llvm::dyn_cast<llvm::ConstantInt>(binary->getOperand(1));
+      if (amount == nullptr || !amount->isZero()) {
+        return value;
+      }
+      value = binary->getOperand(0);
+      continue;
+    }
+    case llvm::Instruction::And: {
+      auto *lhs = llvm::dyn_cast<llvm::ConstantInt>(binary->getOperand(0));
+      auto *rhs = llvm::dyn_cast<llvm::ConstantInt>(binary->getOperand(1));
+      if (lhs == nullptr && rhs == nullptr) {
+        return value;
+      }
+      const llvm::ConstantInt *constant = rhs != nullptr ? rhs : lhs;
+      llvm::Value *other =
+          rhs != nullptr ? binary->getOperand(0) : binary->getOperand(1);
+      llvm::APInt bits = constant->getValue().zextOrTrunc(liveMask.getBitWidth());
+      liveMask &= bits;
+      if (liveMask.isZero()) {
+        return nullptr;
+      }
+      value = other;
+      continue;
+    }
+    case llvm::Instruction::Or: {
+      llvm::Value *lhs = binary->getOperand(0);
+      llvm::Value *rhs = binary->getOperand(1);
+      const bool lhsLive = mayBeNonZeroInMask(lhs, liveMask);
+      const bool rhsLive = mayBeNonZeroInMask(rhs, liveMask);
+      if (lhsLive == rhsLive) {
+        return value;
+      }
+      value = lhsLive ? lhs : rhs;
+      continue;
+    }
+    default:
+      return value;
+    }
+  }
+  return value;
+}
+
 bool isRegisterGlobalMemoryLoad(const llvm::LoadInst &load) {
   if (load.getMetadata("notdec.register.access") != nullptr) {
     return true;
@@ -941,7 +1151,39 @@ struct EvidenceClassifier {
     if (auto *integer = llvm::dyn_cast<llvm::ConstantInt>(value)) {
       return integer->isZero();
     }
-    return llvm::isa<llvm::ConstantPointerNull>(value);
+    if (llvm::isa<llvm::ConstantPointerNull>(value)) {
+      return true;
+    }
+    // High-bit zero-extension slice: `lshr (zext iM %v to iN), C` with C >= M
+    // shifts out every meaningful source bit and leaves only zero extension
+    // bits, so the result is always zero (e.g. RDX[8:24] before simplification).
+    const llvm::Value *stripped = stripCastAndFreezeValue(value);
+    auto *shift = llvm::dyn_cast_or_null<llvm::BinaryOperator>(stripped);
+    if (shift == nullptr || shift->getOpcode() != llvm::Instruction::LShr ||
+        !shift->getType()->isIntegerTy() || shift->getNumOperands() != 2) {
+      return false;
+    }
+    auto *amount = llvm::dyn_cast<llvm::ConstantInt>(shift->getOperand(1));
+    if (amount == nullptr) {
+      return false;
+    }
+    auto *zext = llvm::dyn_cast_or_null<llvm::ZExtInst>(shift->getOperand(0));
+    if (zext == nullptr || !zext->getSrcTy()->isIntegerTy() ||
+        !zext->getType()->isIntegerTy()) {
+      return false;
+    }
+    const unsigned resultWidth = shift->getType()->getIntegerBitWidth();
+    if (zext->getType()->getIntegerBitWidth() != resultWidth) {
+      return false;
+    }
+    const unsigned sourceWidth = zext->getSrcTy()->getIntegerBitWidth();
+    const unsigned shiftWidth = amount->getBitWidth();
+    if (shiftWidth != resultWidth) {
+      return false;
+    }
+    const llvm::APInt &shiftAmount = amount->getValue();
+    return shiftAmount.uge(llvm::APInt(shiftWidth, sourceWidth)) &&
+           shiftAmount.ult(llvm::APInt(shiftWidth, resultWidth));
   }
 
   bool valueConsumedBeforeCall(llvm::Value *value, llvm::CallBase &call,
@@ -1082,6 +1324,745 @@ struct EvidenceClassifier {
       }
     }
     return sawDominatingEqNeCmp && sawSiblingIndirectCallTarget;
+  }
+
+  static bool isConstantOperandIntBinaryOp(llvm::Instruction *inst) {
+    auto *binary = llvm::dyn_cast_or_null<llvm::BinaryOperator>(inst);
+    if (binary == nullptr || !binary->getType()->isIntegerTy()) {
+      return false;
+    }
+    switch (binary->getOpcode()) {
+    case llvm::Instruction::Add:
+    case llvm::Instruction::Sub:
+    case llvm::Instruction::And:
+    case llvm::Instruction::Or:
+    case llvm::Instruction::Xor:
+    case llvm::Instruction::LShr:
+    case llvm::Instruction::Shl:
+    case llvm::Instruction::AShr:
+      break;
+    default:
+      return false;
+    }
+    return llvm::isa<llvm::ConstantInt>(binary->getOperand(0)) ||
+           llvm::isa<llvm::ConstantInt>(binary->getOperand(1));
+  }
+
+  // Pure register-SSA bit-assembly fragment (casts around constant-mask And,
+  // constant-shift Shl/LShr, and Or whose arms are themselves such fragments).
+  // Used by the B2 strict reuse guard so the load->insertBitsIntoInteger
+  // wrapper chain remains transparent without allowing arbitrary data-flow Or.
+  static bool isBitAssemblyFragment(const llvm::Value *value,
+                                    unsigned depth = 0) {
+    if (value == nullptr || depth > 16) {
+      return false;
+    }
+    if (llvm::isa<llvm::ConstantInt>(value)) {
+      return true;
+    }
+    auto *inst = llvm::dyn_cast<llvm::Instruction>(value);
+    if (inst == nullptr) {
+      return false;
+    }
+    if (llvm::isa<llvm::CastInst>(inst) ||
+        llvm::isa<llvm::FreezeInst>(inst)) {
+      return inst->getNumOperands() > 0 &&
+             isBitAssemblyFragment(inst->getOperand(0), depth + 1);
+    }
+    auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(inst);
+    if (binary == nullptr) {
+      return false;
+    }
+    switch (binary->getOpcode()) {
+    case llvm::Instruction::And:
+      return llvm::isa<llvm::ConstantInt>(binary->getOperand(0)) ||
+             llvm::isa<llvm::ConstantInt>(binary->getOperand(1));
+    case llvm::Instruction::Or:
+      return llvm::isa<llvm::ConstantInt>(binary->getOperand(0)) ||
+             llvm::isa<llvm::ConstantInt>(binary->getOperand(1)) ||
+             (isBitAssemblyFragment(binary->getOperand(0), depth + 1) &&
+              isBitAssemblyFragment(binary->getOperand(1), depth + 1));
+    case llvm::Instruction::Shl:
+    case llvm::Instruction::LShr:
+      return llvm::isa<llvm::ConstantInt>(binary->getOperand(1));
+    default:
+      return false;
+    }
+  }
+
+  // Sleigh overflow-flag intrinsic: `llvm.{s,u}{add,sub}.with.overflow.*`
+  // computed against a constant immediate.  Only pure, side-effect-free
+  // failures are treated as pass-through; arbitrary calls must still reject.
+  static bool isOverflowWithConstantIntrinsicCall(const llvm::Value *value) {
+    auto *call = llvm::dyn_cast_or_null<llvm::CallBase>(value);
+    if (call == nullptr) {
+      return false;
+    }
+    llvm::Function *callee = call->getCalledFunction();
+    if (callee == nullptr || !callee->isIntrinsic()) {
+      return false;
+    }
+    llvm::StringRef name = callee->getName();
+    const bool isOverflowIntrinsic =
+        name.starts_with("llvm.ssub.with.overflow.") ||
+        name.starts_with("llvm.sadd.with.overflow.") ||
+        name.starts_with("llvm.usub.with.overflow.") ||
+        name.starts_with("llvm.uadd.with.overflow.");
+    if (!isOverflowIntrinsic || call->arg_size() != 2) {
+      return false;
+    }
+    return llvm::isa<llvm::ConstantInt>(call->getArgOperand(0)) ||
+           llvm::isa<llvm::ConstantInt>(call->getArgOperand(1));
+  }
+
+  // Sleigh flag-computation intrinsics that are semantically pure but still
+  // need their downstream users traversed as pass-through nodes.
+  static bool isSleighFlagIntrinsicCall(const llvm::CallBase &call) {
+    llvm::Function *callee = call.getCalledFunction();
+    if (callee == nullptr || !callee->isIntrinsic()) {
+      return false;
+    }
+    if (callee->getName().starts_with("llvm.ctpop.")) {
+      return true;
+    }
+    return isOverflowWithConstantIntrinsicCall(&call);
+  }
+
+  unsigned globalBitWidth(const llvm::GlobalVariable *global) const {
+    if (global == nullptr) {
+      return 0;
+    }
+    if (const RegisterUnit *unit =
+            unitForGlobal(const_cast<llvm::GlobalVariable *>(global))) {
+      return registerWidthOf(*unit);
+    }
+    if (auto *integer =
+            llvm::dyn_cast_or_null<llvm::IntegerType>(global->getValueType())) {
+      return integer->getBitWidth();
+    }
+    return 0;
+  }
+
+  // Flag registers (CF/OF/SF/ZF/PF...) are registered <=8-bit globals.  A plain
+  // i8 global without !notdec.register metadata is not a flag register, and
+  // x86 flag synchronization through notdec.reg.* boundaries is not a semantic
+  // escape for a boolean guard result, while wide GPR boundaries are.
+  bool isFlagRegisterGlobal(const llvm::GlobalVariable *global) const {
+    if (unitForGlobal(const_cast<llvm::GlobalVariable *>(global)) == nullptr) {
+      return false;
+    }
+    unsigned width = globalBitWidth(global);
+    return width > 0 && width <= 8;
+  }
+
+  static bool selectResultOnlyFeedsConditionalBranch(
+      const llvm::SelectInst *select) {
+    if (select == nullptr || !select->getType()->isIntegerTy(1)) {
+      return false;
+    }
+    for (const llvm::User *user : select->users()) {
+      auto *br = llvm::dyn_cast<llvm::BranchInst>(user);
+      if (br == nullptr || !br->isConditional() ||
+          br->getCondition() != select) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  // Bounded (32 nodes) forward boolean check for an ICmpInst result.  The
+  // compare result may only be consumed by branch/switch guards, boolean
+  // combination pass-throughs (i1/i8 And/Or/Xor, ZExt/Trunc to <=8 bits,
+  // i1-only SelectInst feeding a conditional branch), or x86 flag-register
+  // boundary synchronization (<=8-bit flag globals).  Any store, non-helper
+  // call, return, wide-register boundary, or other semantic escape rejects.
+  bool compareResultOnlyFeedsGuardsAndFlagBoundaries(
+      llvm::ICmpInst *cmp) const {
+    if (cmp == nullptr) {
+      return false;
+    }
+    llvm::SmallPtrSet<const llvm::Value *, 32> seen;
+    llvm::SmallPtrSet<const llvm::Value *, 32> expanded;
+    llvm::SmallVector<llvm::Value *, 16> worklist;
+    seen.insert(cmp);
+    expanded.insert(cmp);
+    worklist.push_back(cmp);
+    while (!worklist.empty()) {
+      llvm::Value *current = worklist.pop_back_val();
+      for (llvm::User *user : current->users()) {
+        auto *inst = llvm::dyn_cast<llvm::Instruction>(user);
+        if (inst == nullptr) {
+          return false;
+        }
+        if (seen.insert(inst).second && seen.size() > 32) {
+          return false;
+        }
+        if (auto *br = llvm::dyn_cast<llvm::BranchInst>(inst)) {
+          if (!br->isConditional() || br->getCondition() != current) {
+            return false;
+          }
+          continue;
+        }
+        if (auto *sw = llvm::dyn_cast<llvm::SwitchInst>(inst)) {
+          if (sw->getCondition() != current) {
+            return false;
+          }
+          continue;
+        }
+        if (auto *select = llvm::dyn_cast<llvm::SelectInst>(inst)) {
+          if (!select->getType()->isIntegerTy(1) ||
+              !selectResultOnlyFeedsConditionalBranch(select)) {
+            return false;
+          }
+          continue;
+        }
+        if (auto *call = llvm::dyn_cast<llvm::CallBase>(inst)) {
+          if (std::optional<NativeRegisterBoundaryInfo> info =
+                  parseNativeRegisterBoundary(*call)) {
+            const bool isFlagBoundaryKind =
+                info->Kind == NativeRegisterBoundaryKind::CallIn ||
+                info->Kind == NativeRegisterBoundaryKind::CallOut ||
+                info->Kind == NativeRegisterBoundaryKind::Exit;
+            if (isFlagBoundaryKind &&
+                isFlagRegisterGlobal(info->Global)) {
+              continue;
+            }
+          }
+          return false;
+        }
+        if (auto *phi = llvm::dyn_cast<llvm::PHINode>(inst)) {
+          if (phi->getType()->isIntegerTy() &&
+              (phi->getType()->getIntegerBitWidth() == 1 ||
+               phi->getType()->getIntegerBitWidth() == 8)) {
+            if (expanded.insert(phi).second) {
+              worklist.push_back(phi);
+            }
+            continue;
+          }
+          return false;
+        }
+        if (llvm::isa<llvm::StoreInst>(inst) ||
+            llvm::isa<llvm::LoadInst>(inst) ||
+            llvm::isa<llvm::ReturnInst>(inst)) {
+          return false;
+        }
+        if (auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(inst)) {
+          const bool isBooleanOp =
+              binary->getOpcode() == llvm::Instruction::And ||
+              binary->getOpcode() == llvm::Instruction::Or ||
+              binary->getOpcode() == llvm::Instruction::Xor;
+          const bool narrowBoolean =
+              binary->getType()->isIntegerTy() &&
+              (binary->getType()->getIntegerBitWidth() == 1 ||
+               binary->getType()->getIntegerBitWidth() == 8);
+          if (isBooleanOp && narrowBoolean) {
+            if (expanded.insert(binary).second) {
+              worklist.push_back(binary);
+            }
+            continue;
+          }
+          return false;
+        }
+        if (auto *zext = llvm::dyn_cast<llvm::ZExtInst>(inst)) {
+          if (zext->getType()->isIntegerTy() &&
+              zext->getType()->getIntegerBitWidth() >= 1 &&
+              zext->getType()->getIntegerBitWidth() <= 8) {
+            if (expanded.insert(zext).second) {
+              worklist.push_back(zext);
+            }
+            continue;
+          }
+          return false;
+        }
+        if (auto *trunc = llvm::dyn_cast<llvm::TruncInst>(inst)) {
+          if (trunc->getType()->isIntegerTy() &&
+              trunc->getType()->getIntegerBitWidth() >= 1 &&
+              trunc->getType()->getIntegerBitWidth() <= 8) {
+            if (expanded.insert(trunc).second) {
+              worklist.push_back(trunc);
+            }
+            continue;
+          }
+          return false;
+        }
+        return false;
+      }
+    }
+    return true;
+  }
+
+  // Bounded forward traversal from `root` that only allows CastInst /
+  // FreezeInst / PHINode pass-through and register-boundary helper leaf uses.
+  bool onlyBoundaryUses(llvm::Value *root, llvm::GlobalVariable *slotGlobal,
+                        unsigned budget) const {
+    if (root == nullptr) {
+      return false;
+    }
+    llvm::SmallPtrSet<const llvm::Value *, 32> seenUsers;
+    llvm::SmallPtrSet<const llvm::Value *, 32> expanded;
+    llvm::SmallVector<llvm::Value *, 32> worklist;
+    expanded.insert(root);
+    worklist.push_back(root);
+    while (!worklist.empty()) {
+      llvm::Value *current = worklist.pop_back_val();
+      for (llvm::User *user : current->users()) {
+        auto *inst = llvm::dyn_cast<llvm::Instruction>(user);
+        if (inst == nullptr) {
+          return false;
+        }
+        if (seenUsers.insert(inst).second && seenUsers.size() > budget) {
+          return false;
+        }
+        if (llvm::isa<llvm::CastInst>(inst) ||
+            llvm::isa<llvm::FreezeInst>(inst) ||
+            llvm::isa<llvm::PHINode>(inst)) {
+          if (expanded.insert(inst).second) {
+            worklist.push_back(inst);
+          }
+          continue;
+        }
+        if (auto *call = llvm::dyn_cast<llvm::CallBase>(inst)) {
+          if (std::optional<NativeRegisterBoundaryInfo> info =
+                  parseNativeRegisterBoundary(*call)) {
+            if (info->Global == slotGlobal ||
+                isFlagRegisterGlobal(info->Global)) {
+              continue;
+            }
+          }
+        }
+        return false;
+      }
+    }
+    return true;
+  }
+
+  // B1 (path-constant proof, always enabled): a dead-zero merge PHI before the
+  // indirect call whose every incoming edge is either a zero constant or
+  // selected by an `icmp eq/ne 0` guard on that incoming value.  The PHI
+  // itself must only flow through register-SSA boundary helpers (no other
+  // semantic consumption).
+  bool allIncomingZeroGuardedPhiBeforeCall(
+      llvm::Value *value, llvm::CallBase &call,
+      llvm::GlobalVariable *slotGlobal,
+      llvm::DominatorTree &domTree) const {
+    if (value == nullptr) {
+      return false;
+    }
+    llvm::Value *strippedValue =
+        const_cast<llvm::Value *>(stripCastAndFreezeValue(value));
+    auto *phi = llvm::dyn_cast_or_null<llvm::PHINode>(strippedValue);
+    if (phi == nullptr || phi->getNumIncomingValues() < 2) {
+      return false;
+    }
+    if (!domTree.dominates(phi, &call)) {
+      return false;
+    }
+    for (unsigned i = 0; i < phi->getNumIncomingValues(); ++i) {
+      llvm::Value *incoming = phi->getIncomingValue(i);
+      llvm::BasicBlock *pred = phi->getIncomingBlock(i);
+      if (isZeroConstantValue(incoming)) {
+        continue;
+      }
+      auto *br = pred == nullptr
+                     ? nullptr
+                     : llvm::dyn_cast<llvm::BranchInst>(pred->getTerminator());
+      if (br == nullptr || !br->isConditional()) {
+        return false;
+      }
+      auto *cmp = llvm::dyn_cast<llvm::ICmpInst>(br->getCondition());
+      if (cmp == nullptr) {
+        return false;
+      }
+      bool guardSelectsPhi = false;
+      if (cmp->getPredicate() == llvm::ICmpInst::ICMP_EQ &&
+          br->getSuccessor(0) == phi->getParent() &&
+          br->getSuccessor(1) != phi->getParent()) {
+        guardSelectsPhi = true;
+      } else if (cmp->getPredicate() == llvm::ICmpInst::ICMP_NE &&
+                 br->getSuccessor(1) == phi->getParent() &&
+                 br->getSuccessor(0) != phi->getParent()) {
+        guardSelectsPhi = true;
+      }
+      if (!guardSelectsPhi) {
+        return false;
+      }
+      const llvm::Value *strippedIncoming =
+          stripZeroPreservingCastAndFreeze(incoming);
+      bool compareMatchesIncoming = false;
+      for (unsigned opIndex = 0; opIndex < 2; ++opIndex) {
+        const llvm::Value *zeroSide = cmp->getOperand(opIndex);
+        const llvm::Value *otherSide = cmp->getOperand(1 - opIndex);
+        if (isZeroConstantValue(zeroSide) &&
+            stripZeroPreservingCastAndFreeze(otherSide) ==
+                strippedIncoming) {
+          compareMatchesIncoming = true;
+          break;
+        }
+      }
+      if (!compareMatchesIncoming) {
+        return false;
+      }
+    }
+    return onlyBoundaryUses(phi, slotGlobal, 64);
+  }
+
+  static bool isBooleanCombinationUser(llvm::Instruction *inst) {
+    if (auto *binary = llvm::dyn_cast_or_null<llvm::BinaryOperator>(inst)) {
+      switch (binary->getOpcode()) {
+      case llvm::Instruction::And:
+      case llvm::Instruction::Or:
+      case llvm::Instruction::Xor:
+        return true;
+      default:
+        return false;
+      }
+    }
+    return llvm::isa_and_nonnull<llvm::SelectInst>(inst) ||
+           llvm::isa_and_nonnull<llvm::ZExtInst>(inst) ||
+           llvm::isa_and_nonnull<llvm::TruncInst>(inst);
+  }
+
+  bool feedsDominatingConditionalBranch(
+      llvm::Value *start, llvm::CallBase &call,
+      llvm::DominatorTree &domTree) const {
+    struct PendingValue {
+      llvm::Value *Value;
+      unsigned Depth;
+    };
+    llvm::SmallPtrSet<const llvm::Value *, 32> visited;
+    llvm::SmallVector<PendingValue, 16> worklist{{start, 0}};
+    while (!worklist.empty()) {
+      PendingValue pending = worklist.pop_back_val();
+      if (pending.Value == nullptr || pending.Depth > 16) {
+        continue;
+      }
+      if (!visited.insert(pending.Value).second) {
+        continue;
+      }
+      if (visited.size() > 64) {
+        return false;
+      }
+      for (llvm::User *user : pending.Value->users()) {
+        auto *br = llvm::dyn_cast<llvm::BranchInst>(user);
+        if (br != nullptr) {
+          if (br->isConditional() && br->getCondition() == pending.Value &&
+              br->getParent() != call.getParent() &&
+              domTree.dominates(br->getParent(), call.getParent())) {
+            return true;
+          }
+          continue;
+        }
+        if (pending.Depth >= 16) {
+          continue;
+        }
+        auto *inst = llvm::dyn_cast<llvm::Instruction>(user);
+        if (isBooleanCombinationUser(inst)) {
+          worklist.push_back({inst, pending.Depth + 1});
+        }
+      }
+    }
+    return false;
+  }
+
+  // Reach a dominating branch guard (ICmp feeding a conditional branch in a
+  // different, dominating block, or a SwitchInst terminator) from `defInst`
+  // through register-SSA transparent operations only.
+  bool hasDominatingBranchGuardFromDefinition(
+      llvm::Instruction *defInst, llvm::CallBase &call,
+      llvm::DominatorTree &domTree) const {
+    auto happensBeforeCall = [&](llvm::Instruction &inst) {
+      if (inst.getParent() == call.getParent()) {
+        return inst.comesBefore(&call);
+      }
+      return domTree.dominates(&inst, &call);
+    };
+    struct PendingInst {
+      llvm::Instruction *Inst;
+      unsigned Depth;
+    };
+    llvm::SmallPtrSet<const llvm::Value *, 32> expanded;
+    llvm::SmallVector<PendingInst, 16> worklist{{defInst, 0}};
+    expanded.insert(defInst);
+    while (!worklist.empty()) {
+      PendingInst pending = worklist.pop_back_val();
+      if (pending.Inst == nullptr) {
+        continue;
+      }
+      for (llvm::User *user : pending.Inst->users()) {
+        if (auto *cmp = llvm::dyn_cast<llvm::ICmpInst>(user)) {
+          if (happensBeforeCall(*cmp) &&
+              feedsDominatingConditionalBranch(cmp, call, domTree)) {
+            return true;
+          }
+          continue;
+        }
+        if (auto *sw = llvm::dyn_cast<llvm::SwitchInst>(user)) {
+          if (sw->getParent() != call.getParent() &&
+              domTree.dominates(sw->getParent(), call.getParent())) {
+            return true;
+          }
+          continue;
+        }
+        auto *inst = llvm::dyn_cast<llvm::Instruction>(user);
+        if (inst == nullptr) {
+          continue;
+        }
+        bool transparent = llvm::isa<llvm::CastInst>(inst) ||
+                           llvm::isa<llvm::FreezeInst>(inst) ||
+                           llvm::isa<llvm::PHINode>(inst) ||
+                           isConstantOperandIntBinaryOp(inst);
+        if (!transparent) {
+          continue;
+        }
+        if (expanded.insert(inst).second) {
+          if (expanded.size() > 128) {
+            return false;
+          }
+          worklist.push_back({inst, pending.Depth + 1});
+        }
+      }
+    }
+    return false;
+  }
+
+  // Strict no-other-semantic-reuse guard for B2: every forward user of
+  // `defInst` must be either a transparent pass-through (cast/freeze/PHI or an
+  // integer binary op with a ConstantInt operand), a branch-guard leaf
+  // (ICmpInst/SwitchInst), or a register-boundary helper.  Compare results
+  // must only feed guard/flag uses, and boundary helpers must target
+  // `slotGlobal` itself or a <=8-bit flag register.
+  bool definitionOnlyFeedsBranchGuardsAndBoundaries(
+      llvm::Instruction *defInst,
+      llvm::CallBase &call,
+      llvm::GlobalVariable *slotGlobal) const {
+    constexpr size_t kMaxCallPathBlocks = 512;
+    llvm::SmallPtrSet<const llvm::BasicBlock *, 32> reachableFromCall;
+    llvm::SmallPtrSet<const llvm::BasicBlock *, 32> reachesCall;
+    bool fullFunctionScope = false;
+    auto collectBounded = [&](const llvm::BasicBlock *start,
+                              llvm::SmallPtrSetImpl<const llvm::BasicBlock *>
+                                  &visited,
+                              bool forward) {
+      llvm::SmallVector<const llvm::BasicBlock *, 64> queue;
+      visited.insert(start);
+      queue.push_back(start);
+      if (visited.size() > kMaxCallPathBlocks) {
+        return false;
+      }
+      for (size_t index = 0; index < queue.size(); ++index) {
+        const llvm::BasicBlock *bb = queue[index];
+        if (forward) {
+          for (const llvm::BasicBlock *next : llvm::successors(bb)) {
+            if (visited.insert(next).second) {
+              if (visited.size() > kMaxCallPathBlocks) {
+                return false;
+              }
+              queue.push_back(next);
+            }
+          }
+        } else {
+          for (const llvm::BasicBlock *prev : llvm::predecessors(bb)) {
+            if (visited.insert(prev).second) {
+              if (visited.size() > kMaxCallPathBlocks) {
+                return false;
+              }
+              queue.push_back(prev);
+            }
+          }
+        }
+      }
+      return true;
+    };
+    if (call.getParent() != nullptr) {
+      const bool forwardOk =
+          collectBounded(call.getParent(), reachableFromCall, true);
+      const bool backwardOk =
+          collectBounded(call.getParent(), reachesCall, false);
+      fullFunctionScope = !forwardOk || !backwardOk;
+    } else {
+      fullFunctionScope = true;
+    }
+    auto onCallPath = [&](const llvm::BasicBlock *bb) {
+      if (fullFunctionScope || bb == nullptr) {
+        return true;
+      }
+      return reachesCall.count(bb) != 0 || reachableFromCall.count(bb) != 0;
+    };
+    llvm::SmallPtrSet<const llvm::Value *, 32> seenUsers;
+    llvm::SmallPtrSet<const llvm::Value *, 32> expanded;
+    llvm::SmallVector<llvm::Instruction *, 32> worklist;
+    expanded.insert(defInst);
+    worklist.push_back(defInst);
+    while (!worklist.empty()) {
+      llvm::Instruction *current = worklist.pop_back_val();
+      for (llvm::User *user : current->users()) {
+        auto *inst = llvm::dyn_cast<llvm::Instruction>(user);
+        if (inst == nullptr) {
+          return false;
+        }
+        if (auto *phi = llvm::dyn_cast<llvm::PHINode>(inst)) {
+          if (!onCallPath(phi->getParent())) {
+            continue;
+          }
+          bool hasOnCallPathIncomingFromCurrent = false;
+          for (unsigned i = 0; i < phi->getNumIncomingValues(); ++i) {
+            if (phi->getIncomingValue(i) == current &&
+                onCallPath(phi->getIncomingBlock(i))) {
+              hasOnCallPathIncomingFromCurrent = true;
+              break;
+            }
+          }
+          if (!hasOnCallPathIncomingFromCurrent) {
+            continue;
+          }
+        } else if (!onCallPath(inst->getParent())) {
+          // A user in a sibling branch that is CFG-disjoint from the call
+          // cannot execute together with the call; ignore its reuse.
+          continue;
+        }
+        if (seenUsers.insert(inst).second && seenUsers.size() > 128) {
+          return false;
+        }
+        if (auto *cmp = llvm::dyn_cast<llvm::ICmpInst>(inst)) {
+          if (!compareResultOnlyFeedsGuardsAndFlagBoundaries(cmp)) {
+            return false;
+          }
+          continue;
+        }
+        if (llvm::isa<llvm::SwitchInst>(inst)) {
+          continue;
+        }
+        if (auto *call = llvm::dyn_cast<llvm::CallBase>(inst)) {
+          if (std::optional<NativeRegisterBoundaryInfo> info =
+                  parseNativeRegisterBoundary(*call)) {
+            if (info->Global == slotGlobal ||
+                isFlagRegisterGlobal(info->Global)) {
+              continue;
+            }
+          }
+          if (isSleighFlagIntrinsicCall(*call)) {
+            if (expanded.insert(inst).second) {
+              if (expanded.size() > 128) {
+                return false;
+              }
+              worklist.push_back(inst);
+            }
+            continue;
+          }
+          return false;
+        }
+        if (auto *extract = llvm::dyn_cast<llvm::ExtractValueInst>(inst)) {
+          if (!isOverflowWithConstantIntrinsicCall(
+                  extract->getAggregateOperand())) {
+            return false;
+          }
+          if (expanded.insert(inst).second) {
+            if (expanded.size() > 128) {
+              return false;
+            }
+            worklist.push_back(inst);
+          }
+          continue;
+        }
+        if (llvm::isa<llvm::IntToPtrInst>(inst) ||
+            llvm::isa<llvm::PtrToIntInst>(inst) ||
+            llvm::isa<llvm::StoreInst>(inst) ||
+            llvm::isa<llvm::LoadInst>(inst) ||
+            llvm::isa<llvm::GetElementPtrInst>(inst) ||
+            llvm::isa<llvm::ReturnInst>(inst) ||
+            llvm::isa<llvm::AtomicRMWInst>(inst) ||
+            llvm::isa<llvm::AtomicCmpXchgInst>(inst) ||
+            llvm::isa<llvm::SelectInst>(inst)) {
+          return false;
+        }
+        bool passThrough = llvm::isa<llvm::CastInst>(inst) ||
+                           llvm::isa<llvm::FreezeInst>(inst) ||
+                           llvm::isa<llvm::PHINode>(inst) ||
+                           isConstantOperandIntBinaryOp(inst) ||
+                           (llvm::isa<llvm::BinaryOperator>(inst) &&
+                            isBitAssemblyFragment(inst));
+        if (!passThrough) {
+          return false;
+        }
+        if (expanded.insert(inst).second) {
+          if (expanded.size() > 128) {
+            return false;
+          }
+          worklist.push_back(inst);
+        }
+      }
+    }
+    return true;
+  }
+
+  // B2 only applies to load-backed flag/tag guards: the definition must be a
+  // LoadInst, or a PHINode whose every non-zero incoming edge (after stripping
+  // casts/freezes) is a LoadInst.  Arithmetic-computed arguments are never
+  // matched.
+  bool isNonRegisterGlobalLoad(const llvm::Value *value) const {
+    auto *load = llvm::dyn_cast_or_null<llvm::LoadInst>(value);
+    if (load == nullptr) {
+      return false;
+    }
+    auto *global = llvm::dyn_cast_or_null<llvm::GlobalVariable>(
+        load->getPointerOperand()->stripPointerCasts());
+    if (global == nullptr) {
+      return true;
+    }
+    return Units.count(const_cast<llvm::GlobalVariable *>(global)) == 0 &&
+           global->getMetadata("notdec.register") == nullptr;
+  }
+
+  bool isLoadBackedDefinition(llvm::Instruction *defInst) const {
+    if (defInst == nullptr) {
+      return false;
+    }
+    if (auto *load = llvm::dyn_cast<llvm::LoadInst>(defInst)) {
+      return isNonRegisterGlobalLoad(load);
+    }
+    auto *phi = llvm::dyn_cast<llvm::PHINode>(defInst);
+    if (phi == nullptr) {
+      return false;
+    }
+    bool sawNonZero = false;
+    for (unsigned i = 0; i < phi->getNumIncomingValues(); ++i) {
+      const llvm::Value *stripped =
+          stripCastAndFreezeValue(phi->getIncomingValue(i));
+      if (isZeroConstantValue(stripped)) {
+        continue;
+      }
+      if (!isNonRegisterGlobalLoad(stripped)) {
+        return false;
+      }
+      sawNonZero = true;
+    }
+    return sawNonZero;
+  }
+
+  // B2 (non-sound): a load-backed local definition consumed only by a
+  // dominating branch guard and same-slot/flag register-SSA boundary helpers.
+  bool branchGuardOnlyLocalBeforeCall(llvm::Value *rawValue,
+                                      llvm::CallBase &call,
+                                      llvm::GlobalVariable *slotGlobal,
+                                      llvm::DominatorTree &domTree) const {
+    if (rawValue == nullptr) {
+      return false;
+    }
+    llvm::Value *strippedValue =
+        const_cast<llvm::Value *>(peelBitAssemblyToUniqueSource(rawValue));
+    auto *defInst =
+        llvm::dyn_cast_or_null<llvm::Instruction>(strippedValue);
+    if (defInst == nullptr) {
+      return false;
+    }
+    if (!isLoadBackedDefinition(defInst)) {
+      return false;
+    }
+    if (!hasDominatingBranchGuardFromDefinition(defInst, call, domTree)) {
+      return false;
+    }
+    return definitionOnlyFeedsBranchGuardsAndBoundaries(defInst, call,
+                                                        slotGlobal);
   }
 };
 
@@ -2122,6 +3103,7 @@ collectLocalSsaExternalCallsiteEvidence(
           // 同样要标记为已消费。这里只检查值是否直接就是
           // call.getCalledOperand()，不会影响普通 ExplicitCopy 实参
           // （`mov rdi, rsi; call ...`）。
+          bool hasUntouchedEntryGapBefore = false;
           if (callee == nullptr) {
             for (const auto &entry : overlaps) {
               if (entry.second.Value != nullptr &&
@@ -2135,7 +3117,6 @@ collectLocalSsaExternalCallsiteEvidence(
               // non-input entry gap already sits before it in the integer
               // prefix (e.g. FUN_620250's untouched RSI before RDX).  Without
               // such a gap the pointer is a real argument (e.g. RSI=%tbl).
-              bool hasUntouchedEntryGapBefore = false;
               for (const auto &prevEntry : evidence.Slots) {
                 if (!prevEntry.Float &&
                     prevEntry.Kind ==
@@ -2159,6 +3140,40 @@ collectLocalSsaExternalCallsiteEvidence(
                     slotEvidence.ConsumedLocal = true;
                     break;
                   }
+                }
+              }
+              if (!slotEvidence.ConsumedLocal &&
+                  !slotEvidence.ExplicitCopy && hasUntouchedEntryGapBefore) {
+                // B1 (path-constant proof, always enabled): dead-zero merge
+                // PHI guarded by `icmp eq 0` on every incoming edge; B2
+                // (non-sound): load-backed local definition consumed only by
+                // a dominating branch guard. Multi-segment slots ignore pure
+                // zero-extension segments, but every non-zero segment must
+                // satisfy B1 or B2.
+                llvm::DominatorTree &domTreeRef = getDomTree();
+                bool sawNonZeroSegment = false;
+                bool allNonZeroSegmentsConsumed = true;
+                for (const auto &entry : overlaps) {
+                  llvm::Value *segmentValue = entry.second.Value;
+                  if (segmentValue == nullptr ||
+                      EvidenceClassifier::isZeroConstantValue(segmentValue)) {
+                    continue;
+                  }
+                  sawNonZeroSegment = true;
+                  bool consumed =
+                      classifier.allIncomingZeroGuardedPhiBeforeCall(
+                          segmentValue, call, global, domTreeRef);
+                  if (!consumed && !options.Sound) {
+                    consumed = classifier.branchGuardOnlyLocalBeforeCall(
+                        segmentValue, call, global, domTreeRef);
+                  }
+                  if (!consumed) {
+                    allNonZeroSegmentsConsumed = false;
+                    break;
+                  }
+                }
+                if (sawNonZeroSegment && allNonZeroSegmentsConsumed) {
+                  slotEvidence.ConsumedLocal = true;
                 }
               }
             }
