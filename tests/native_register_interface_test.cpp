@@ -15232,6 +15232,546 @@ bool testDeadInterfaceEliminationGuardsEscapingStructReturnAndStoredParam() {
                         "module failed verifier after escape guard test");
 }
 
+bool valueContainsPoisonConstant(const llvm::Value *value) {
+  if (llvm::isa<llvm::PoisonValue>(value)) {
+    return true;
+  }
+  if (const auto *constant = llvm::dyn_cast<llvm::Constant>(value)) {
+    for (const llvm::Use &operand : constant->operands()) {
+      if (valueContainsPoisonConstant(operand.get())) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+bool moduleContainsPoisonOperand(llvm::Module &module) {
+  for (llvm::Function &function : module) {
+    for (llvm::Instruction &inst : llvm::instructions(function)) {
+      for (const llvm::Use &operand : inst.operands()) {
+        if (valueContainsPoisonConstant(operand.get())) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+// 自递归内部函数：rec 路径把递归调用返回的字段 1 经 PHI 塞回自己的返回
+// 字段 1，形成闭合自环；外部调用点只看字段 0 → 字段 1 必须在全局定点里判死
+// 删除，并把返回类型裁成 i64。
+bool testDeadInterfaceEliminationPrunesSelfRecursiveDeadReturnFieldThroughPhi() {
+  llvm::LLVMContext context;
+  llvm::Module module("die-self-recursive-phi", context);
+  module.setDataLayout("e-p:64:64");
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *voidType = llvm::Type::getVoidTy(context);
+  auto *structType =
+      llvm::StructType::get(context, {i64Type, i64Type});
+  auto *sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "die_self_phi_sink");
+
+  llvm::Function *recursive = llvm::Function::Create(
+      llvm::FunctionType::get(structType, {i64Type, i64Type}, false),
+      llvm::GlobalValue::InternalLinkage, "die_self_phi_recursive", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", recursive);
+  llvm::BasicBlock *base =
+      llvm::BasicBlock::Create(context, "base", recursive);
+  llvm::BasicBlock *rec =
+      llvm::BasicBlock::Create(context, "rec", recursive);
+  llvm::BasicBlock *merge =
+      llvm::BasicBlock::Create(context, "merge", recursive);
+  llvm::IRBuilder<> entryBuilder(entry);
+  entryBuilder.CreateCondBr(
+      entryBuilder.CreateICmpEQ(recursive->getArg(0),
+                                llvm::ConstantInt::get(i64Type, 0)),
+      base, rec);
+  llvm::IRBuilder<> baseBuilder(base);
+  baseBuilder.CreateBr(merge);
+  llvm::IRBuilder<> recBuilder(rec);
+  llvm::Value *next = recBuilder.CreateSub(
+      recursive->getArg(0), llvm::ConstantInt::get(i64Type, 1));
+  llvm::CallInst *selfCall = recBuilder.CreateCall(
+      recursive, {next, recursive->getArg(1)}, "self.call");
+  llvm::Value *selfField0 =
+      recBuilder.CreateExtractValue(selfCall, {0}, "self.field0");
+  llvm::Value *selfField1 =
+      recBuilder.CreateExtractValue(selfCall, {1}, "self.field1");
+  recBuilder.CreateBr(merge);
+  llvm::IRBuilder<> mergeBuilder(merge);
+  llvm::PHINode *m0 = mergeBuilder.CreatePHI(i64Type, 2, "ret.RAX");
+  m0->addIncoming(recursive->getArg(1), base);
+  m0->addIncoming(selfField0, rec);
+  llvm::PHINode *m1 = mergeBuilder.CreatePHI(i64Type, 2, "ret.R10");
+  m1->addIncoming(recursive->getArg(0), base);
+  m1->addIncoming(selfField1, rec);
+  llvm::Value *result = llvm::PoisonValue::get(structType);
+  result = mergeBuilder.CreateInsertValue(result, m0, {0});
+  result = mergeBuilder.CreateInsertValue(result, m1, {1});
+  mergeBuilder.CreateRet(result);
+
+  llvm::Function *caller = llvm::Function::Create(
+      llvm::FunctionType::get(voidType, {}, false),
+      llvm::GlobalValue::ExternalLinkage, "die_self_phi_caller", module);
+  llvm::BasicBlock *callerEntry =
+      llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::IRBuilder<> callerBuilder(callerEntry);
+  llvm::CallInst *outer = callerBuilder.CreateCall(
+      recursive,
+      {llvm::ConstantInt::get(i64Type, 4),
+       llvm::ConstantInt::get(i64Type, 99)},
+      "outer");
+  callerBuilder.CreateStore(
+      callerBuilder.CreateExtractValue(outer, {0}, "outer.field0"), sink);
+  callerBuilder.CreateRetVoid();
+
+  notdec::bin2llvm::DeadInterfaceEliminationOptions options;
+  notdec::bin2llvm::DeadInterfaceEliminationSummary summary =
+      notdec::bin2llvm::runDeadInterfaceElimination(module, options, nullptr);
+  bool ok = expect(summary.DeadReturnFieldsRemoved == 1,
+                   "self-recursive dead return field was not counted");
+  recursive = module.getFunction("die_self_phi_recursive");
+  caller = module.getFunction("die_self_phi_caller");
+  ok &= expect(recursive != nullptr && caller != nullptr,
+               "rewritten self-recursive functions are missing");
+  if (recursive != nullptr) {
+    ok &= expect(recursive->getReturnType()->isIntegerTy(64),
+                 "self-recursive struct return did not shrink to i64");
+    ok &= expect(recursive->arg_size() == 2,
+                 "self-recursive live parameters were dropped");
+    llvm::CallBase *selfCall =
+        findCallTo(*recursive, "die_self_phi_recursive");
+    ok &= expect(selfCall != nullptr &&
+                     selfCall->getType()->isIntegerTy(64),
+                 "self-recursive call was not updated to i64");
+  }
+  if (caller != nullptr) {
+    llvm::CallBase *outer = findCallTo(*caller, "die_self_phi_recursive");
+    ok &= expect(outer != nullptr && outer->getType()->isIntegerTy(64),
+                 "outer call to self-recursive function was not updated");
+  }
+  ok &= expect(!moduleContainsPoisonOperand(module),
+               "poison remained after self-recursive dead field pruning");
+  return ok &&
+         verifyOk(module,
+                  "module failed verifier after self-recursive phi field test");
+}
+
+// 互递归内部函数：F 与 G 互相把对方返回的字段 1 塞回自己的返回字段 1，
+// 闭合环没有任何外部观察种子；外部只看 F 的字段 0 → F/G 字段 1 同时判死，
+// 两者返回类型都裁成 i64。
+bool testDeadInterfaceEliminationPrunesMutuallyRecursiveDeadReturnField() {
+  llvm::LLVMContext context;
+  llvm::Module module("die-mutual-recursion", context);
+  module.setDataLayout("e-p:64:64");
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *voidType = llvm::Type::getVoidTy(context);
+  auto *structType =
+      llvm::StructType::get(context, {i64Type, i64Type});
+  auto *sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "die_mutual_sink");
+
+  llvm::Function *functionF = llvm::Function::Create(
+      llvm::FunctionType::get(structType, {i64Type, i64Type}, false),
+      llvm::GlobalValue::InternalLinkage, "die_mutual_f", module);
+  llvm::Function *functionG = llvm::Function::Create(
+      llvm::FunctionType::get(structType, {i64Type, i64Type}, false),
+      llvm::GlobalValue::InternalLinkage, "die_mutual_g", module);
+  auto buildMutualBody = [&](llvm::Function *function,
+                             llvm::Function *callee, llvm::StringRef prefix) {
+    llvm::BasicBlock *entry =
+        llvm::BasicBlock::Create(context, "entry", function);
+    llvm::BasicBlock *base =
+        llvm::BasicBlock::Create(context, "base", function);
+    llvm::BasicBlock *rec =
+        llvm::BasicBlock::Create(context, "rec", function);
+    llvm::IRBuilder<> entryBuilder(entry);
+    entryBuilder.CreateCondBr(
+        entryBuilder.CreateICmpEQ(function->getArg(0),
+                                  llvm::ConstantInt::get(i64Type, 0)),
+        base, rec);
+    llvm::IRBuilder<> baseBuilder(base);
+    llvm::Value *baseResult = llvm::PoisonValue::get(structType);
+    baseResult =
+        baseBuilder.CreateInsertValue(baseResult, function->getArg(1), {0});
+    baseResult =
+        baseBuilder.CreateInsertValue(baseResult, function->getArg(0), {1});
+    baseBuilder.CreateRet(baseResult);
+    llvm::IRBuilder<> recBuilder(rec);
+    llvm::Value *next = recBuilder.CreateSub(
+        function->getArg(0), llvm::ConstantInt::get(i64Type, 1));
+    llvm::CallInst *nestedCall = recBuilder.CreateCall(
+        callee, {next, function->getArg(1)}, prefix + ".call");
+    llvm::Value *field0 = recBuilder.CreateExtractValue(nestedCall, {0},
+                                                        prefix + ".field0");
+    llvm::Value *field1 = recBuilder.CreateExtractValue(nestedCall, {1},
+                                                        prefix + ".field1");
+    llvm::Value *recResult = llvm::PoisonValue::get(structType);
+    recResult = recBuilder.CreateInsertValue(recResult, field0, {0});
+    recResult = recBuilder.CreateInsertValue(recResult, field1, {1});
+    recBuilder.CreateRet(recResult);
+  };
+  buildMutualBody(functionF, functionG, "to.g");
+  buildMutualBody(functionG, functionF, "to.f");
+
+  llvm::Function *caller = llvm::Function::Create(
+      llvm::FunctionType::get(voidType, {}, false),
+      llvm::GlobalValue::ExternalLinkage, "die_mutual_caller", module);
+  llvm::BasicBlock *callerEntry =
+      llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::IRBuilder<> callerBuilder(callerEntry);
+  llvm::CallInst *outer = callerBuilder.CreateCall(
+      functionF,
+      {llvm::ConstantInt::get(i64Type, 4),
+       llvm::ConstantInt::get(i64Type, 99)},
+      "outer");
+  callerBuilder.CreateStore(
+      callerBuilder.CreateExtractValue(outer, {0}, "outer.field0"), sink);
+  callerBuilder.CreateRetVoid();
+
+  notdec::bin2llvm::DeadInterfaceEliminationOptions options;
+  notdec::bin2llvm::DeadInterfaceEliminationSummary summary =
+      notdec::bin2llvm::runDeadInterfaceElimination(module, options, nullptr);
+  bool ok = expect(summary.DeadReturnFieldsRemoved == 2,
+                   "mutually recursive dead return fields were not counted");
+  functionF = module.getFunction("die_mutual_f");
+  functionG = module.getFunction("die_mutual_g");
+  caller = module.getFunction("die_mutual_caller");
+  ok &= expect(functionF != nullptr && functionG != nullptr &&
+                   caller != nullptr,
+               "rewritten mutually recursive functions are missing");
+  if (functionF != nullptr && functionG != nullptr) {
+    ok &= expect(functionF->getReturnType()->isIntegerTy(64),
+                 "mutual F struct return did not shrink to i64");
+    ok &= expect(functionG->getReturnType()->isIntegerTy(64),
+                 "mutual G struct return did not shrink to i64");
+    ok &= expect(functionF->arg_size() == 2 && functionG->arg_size() == 2,
+                 "mutually recursive live parameters were dropped");
+    llvm::CallBase *callToF = findCallTo(*functionG, "die_mutual_f");
+    ok &= expect(callToF != nullptr &&
+                     callToF->getType()->isIntegerTy(64),
+                 "G's call to F was not updated to i64");
+    llvm::CallBase *callToG = findCallTo(*functionF, "die_mutual_g");
+    ok &= expect(callToG != nullptr &&
+                     callToG->getType()->isIntegerTy(64),
+                 "F's call to G was not updated to i64");
+  }
+  if (caller != nullptr) {
+    llvm::CallBase *outer = findCallTo(*caller, "die_mutual_f");
+    ok &= expect(outer != nullptr && outer->getType()->isIntegerTy(64),
+                 "outer call to mutual F was not updated");
+  }
+  ok &= expect(!moduleContainsPoisonOperand(module),
+               "poison remained after mutual dead field pruning");
+  return ok &&
+         verifyOk(module,
+                  "module failed verifier after mutual recursion field test");
+}
+
+// 负例：递归字段 1 虽经自环回传，但外部调用点也提取并使用了字段 1 →
+// 必须保留 {i64, i64}，不能裁掉任何返回字段。
+bool testDeadInterfaceEliminationKeepsSelfRecursiveLiveReturnField() {
+  llvm::LLVMContext context;
+  llvm::Module module("die-self-recursive-live-field", context);
+  module.setDataLayout("e-p:64:64");
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *voidType = llvm::Type::getVoidTy(context);
+  auto *structType =
+      llvm::StructType::get(context, {i64Type, i64Type});
+  auto *sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "die_self_live_sink");
+
+  llvm::Function *recursive = llvm::Function::Create(
+      llvm::FunctionType::get(structType, {i64Type, i64Type}, false),
+      llvm::GlobalValue::InternalLinkage, "die_self_live_recursive", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", recursive);
+  llvm::BasicBlock *base =
+      llvm::BasicBlock::Create(context, "base", recursive);
+  llvm::BasicBlock *rec =
+      llvm::BasicBlock::Create(context, "rec", recursive);
+  llvm::BasicBlock *merge =
+      llvm::BasicBlock::Create(context, "merge", recursive);
+  llvm::IRBuilder<> entryBuilder(entry);
+  entryBuilder.CreateCondBr(
+      entryBuilder.CreateICmpEQ(recursive->getArg(0),
+                                llvm::ConstantInt::get(i64Type, 0)),
+      base, rec);
+  llvm::IRBuilder<> baseBuilder(base);
+  baseBuilder.CreateBr(merge);
+  llvm::IRBuilder<> recBuilder(rec);
+  llvm::Value *next = recBuilder.CreateSub(
+      recursive->getArg(0), llvm::ConstantInt::get(i64Type, 1));
+  llvm::CallInst *selfCall = recBuilder.CreateCall(
+      recursive, {next, recursive->getArg(1)}, "self.call");
+  llvm::Value *selfField0 =
+      recBuilder.CreateExtractValue(selfCall, {0}, "self.field0");
+  llvm::Value *selfField1 =
+      recBuilder.CreateExtractValue(selfCall, {1}, "self.field1");
+  recBuilder.CreateBr(merge);
+  llvm::IRBuilder<> mergeBuilder(merge);
+  llvm::PHINode *m0 = mergeBuilder.CreatePHI(i64Type, 2, "ret.RAX");
+  m0->addIncoming(recursive->getArg(1), base);
+  m0->addIncoming(selfField0, rec);
+  llvm::PHINode *m1 = mergeBuilder.CreatePHI(i64Type, 2, "ret.R10");
+  m1->addIncoming(recursive->getArg(0), base);
+  m1->addIncoming(selfField1, rec);
+  llvm::Value *result = llvm::PoisonValue::get(structType);
+  result = mergeBuilder.CreateInsertValue(result, m0, {0});
+  result = mergeBuilder.CreateInsertValue(result, m1, {1});
+  mergeBuilder.CreateRet(result);
+
+  llvm::Function *caller = llvm::Function::Create(
+      llvm::FunctionType::get(voidType, {}, false),
+      llvm::GlobalValue::ExternalLinkage, "die_self_live_caller", module);
+  llvm::BasicBlock *callerEntry =
+      llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::IRBuilder<> callerBuilder(callerEntry);
+  llvm::CallInst *outer = callerBuilder.CreateCall(
+      recursive,
+      {llvm::ConstantInt::get(i64Type, 4),
+       llvm::ConstantInt::get(i64Type, 99)},
+      "outer");
+  llvm::Value *outerField0 =
+      callerBuilder.CreateExtractValue(outer, {0}, "outer.field0");
+  llvm::Value *outerField1 =
+      callerBuilder.CreateExtractValue(outer, {1}, "outer.field1");
+  callerBuilder.CreateStore(
+      callerBuilder.CreateAdd(outerField0, outerField1), sink);
+  callerBuilder.CreateRetVoid();
+
+  notdec::bin2llvm::DeadInterfaceEliminationOptions options;
+  notdec::bin2llvm::DeadInterfaceEliminationSummary summary =
+      notdec::bin2llvm::runDeadInterfaceElimination(
+          module, options, runDeadInterfaceSimplify);
+  bool ok = expect(summary.DeadReturnFieldsRemoved == 0,
+                   "externally observed self-recursive field was removed");
+  recursive = module.getFunction("die_self_live_recursive");
+  ok &= expect(recursive != nullptr, "self-live recursive function missing");
+  if (recursive != nullptr) {
+    ok &= expect(recursive->getReturnType() == structType,
+                 "self-recursive live struct return changed type");
+    ok &= expect(recursive->arg_size() == 2,
+                 "self-recursive live parameters changed");
+  }
+  return ok && verifyOk(module,
+                        "module failed verifier after self live field test");
+}
+
+// 负例：外部只看字段 0，但函数内部把递归返回的字段 1 用作 icmp 分支条件
+// （真实观察）→ 字段 1 必须保留。
+bool testDeadInterfaceEliminationKeepsSelfRecursiveFieldUsedInICmpCondition() {
+  llvm::LLVMContext context;
+  llvm::Module module("die-self-recursive-icmp", context);
+  module.setDataLayout("e-p:64:64");
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *voidType = llvm::Type::getVoidTy(context);
+  auto *structType =
+      llvm::StructType::get(context, {i64Type, i64Type});
+  auto *sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "die_self_icmp_sink");
+
+  llvm::Function *recursive = llvm::Function::Create(
+      llvm::FunctionType::get(structType, {i64Type, i64Type}, false),
+      llvm::GlobalValue::InternalLinkage, "die_self_icmp_recursive", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", recursive);
+  llvm::BasicBlock *base =
+      llvm::BasicBlock::Create(context, "base", recursive);
+  llvm::BasicBlock *rec =
+      llvm::BasicBlock::Create(context, "rec", recursive);
+  llvm::BasicBlock *left =
+      llvm::BasicBlock::Create(context, "left", recursive);
+  llvm::BasicBlock *right =
+      llvm::BasicBlock::Create(context, "right", recursive);
+  llvm::IRBuilder<> entryBuilder(entry);
+  entryBuilder.CreateCondBr(
+      entryBuilder.CreateICmpEQ(recursive->getArg(0),
+                                llvm::ConstantInt::get(i64Type, 0)),
+      base, rec);
+  llvm::IRBuilder<> baseBuilder(base);
+  llvm::Value *baseResult = llvm::PoisonValue::get(structType);
+  baseResult =
+      baseBuilder.CreateInsertValue(baseResult, recursive->getArg(1), {0});
+  baseResult =
+      baseBuilder.CreateInsertValue(baseResult, recursive->getArg(0), {1});
+  baseBuilder.CreateRet(baseResult);
+  llvm::IRBuilder<> recBuilder(rec);
+  llvm::Value *next = recBuilder.CreateSub(
+      recursive->getArg(0), llvm::ConstantInt::get(i64Type, 1));
+  llvm::CallInst *selfCall = recBuilder.CreateCall(
+      recursive, {next, recursive->getArg(1)}, "self.call");
+  llvm::Value *selfField0 =
+      recBuilder.CreateExtractValue(selfCall, {0}, "self.field0");
+  llvm::Value *selfField1 =
+      recBuilder.CreateExtractValue(selfCall, {1}, "self.field1");
+  llvm::Value *condition = recBuilder.CreateICmpEQ(
+      selfField1, llvm::ConstantInt::get(i64Type, 0), "self.field1.zero");
+  recBuilder.CreateCondBr(condition, left, right);
+
+  llvm::IRBuilder<> leftBuilder(left);
+  llvm::Value *leftResult = llvm::PoisonValue::get(structType);
+  leftResult = leftBuilder.CreateInsertValue(leftResult, selfField0, {0});
+  leftResult = leftBuilder.CreateInsertValue(leftResult, selfField1, {1});
+  leftBuilder.CreateRet(leftResult);
+  llvm::IRBuilder<> rightBuilder(right);
+  llvm::Value *rightResult = llvm::PoisonValue::get(structType);
+  rightResult =
+      rightBuilder.CreateInsertValue(rightResult, recursive->getArg(1), {0});
+  rightResult = rightBuilder.CreateInsertValue(rightResult, selfField1, {1});
+  rightBuilder.CreateRet(rightResult);
+
+  llvm::Function *caller = llvm::Function::Create(
+      llvm::FunctionType::get(voidType, {}, false),
+      llvm::GlobalValue::ExternalLinkage, "die_self_icmp_caller", module);
+  llvm::BasicBlock *callerEntry =
+      llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::IRBuilder<> callerBuilder(callerEntry);
+  llvm::CallInst *outer = callerBuilder.CreateCall(
+      recursive,
+      {llvm::ConstantInt::get(i64Type, 4),
+       llvm::ConstantInt::get(i64Type, 99)},
+      "outer");
+  callerBuilder.CreateStore(
+      callerBuilder.CreateExtractValue(outer, {0}, "outer.field0"), sink);
+  callerBuilder.CreateRetVoid();
+
+  notdec::bin2llvm::DeadInterfaceEliminationOptions options;
+  notdec::bin2llvm::DeadInterfaceEliminationSummary summary =
+      notdec::bin2llvm::runDeadInterfaceElimination(module, options, nullptr);
+  bool ok = expect(summary.DeadReturnFieldsRemoved == 0,
+                   "field used in recursive icmp condition was removed");
+  recursive = module.getFunction("die_self_icmp_recursive");
+  ok &= expect(recursive != nullptr,
+               "self-icmp recursive function is missing");
+  if (recursive != nullptr) {
+    ok &= expect(recursive->getReturnType() == structType,
+                 "self-icmp struct return changed type");
+    ok &= expect(recursive->arg_size() == 2,
+                 "self-icmp live parameters changed");
+  }
+  return ok && verifyOk(module,
+                        "module failed verifier after self icmp field test");
+}
+
+// 回归：F 直接 `ret {i64, i64} %call_G` 返回 G 的结构体结果，G 的调用点
+// 用户是 ReturnInst 而非单下标 ExtractValueInst。按模块定义顺序（G 在前 /
+// F 在前）验证：不崩溃、LLVM verifier 通过、不留下 poison 或 dangling
+// use，死返回字段可以安全级联裁剪。
+bool testDeadInterfaceDirectReturnStructCallOrder(bool gDefinedBeforeF) {
+  llvm::LLVMContext context;
+  llvm::Module module("die-direct-return-struct", context);
+  module.setDataLayout("e-p:64:64");
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *voidType = llvm::Type::getVoidTy(context);
+  auto *structType =
+      llvm::StructType::get(context, {i64Type, i64Type});
+  auto *sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "die_direct_sink");
+
+  auto makeFunction = [&](llvm::StringRef name) {
+    return llvm::Function::Create(
+        llvm::FunctionType::get(structType, {i64Type}, false),
+        llvm::GlobalValue::InternalLinkage, name, module);
+  };
+  llvm::Function *functionG = nullptr;
+  llvm::Function *functionF = nullptr;
+  if (gDefinedBeforeF) {
+    functionG = makeFunction("die_direct_g");
+    functionF = makeFunction("die_direct_f");
+  } else {
+    functionF = makeFunction("die_direct_f");
+    functionG = makeFunction("die_direct_g");
+  }
+
+  llvm::BasicBlock *gEntry =
+      llvm::BasicBlock::Create(context, "entry", functionG);
+  llvm::IRBuilder<> gBuilder(gEntry);
+  llvm::Value *gResult = llvm::PoisonValue::get(structType);
+  gResult = gBuilder.CreateInsertValue(gResult, functionG->getArg(0), {0});
+  gResult = gBuilder.CreateInsertValue(gResult, functionG->getArg(0), {1});
+  gBuilder.CreateRet(gResult);
+
+  // F 直接返回 G 调用的结构体结果（无 ExtractValue/InsertValue 转发）。
+  llvm::BasicBlock *fEntry =
+      llvm::BasicBlock::Create(context, "entry", functionF);
+  llvm::IRBuilder<> fBuilder(fEntry);
+  llvm::CallInst *callG =
+      fBuilder.CreateCall(functionG, {functionF->getArg(0)}, "call.g");
+  fBuilder.CreateRet(callG);
+
+  llvm::Function *caller = llvm::Function::Create(
+      llvm::FunctionType::get(voidType, {}, false),
+      llvm::GlobalValue::ExternalLinkage, "die_direct_caller", module);
+  llvm::BasicBlock *callerEntry =
+      llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::IRBuilder<> callerBuilder(callerEntry);
+  llvm::CallInst *outer = callerBuilder.CreateCall(
+      functionF, {llvm::ConstantInt::get(i64Type, 7)}, "outer");
+  callerBuilder.CreateStore(
+      callerBuilder.CreateExtractValue(outer, {0}, "outer.field0"), sink);
+  callerBuilder.CreateRetVoid();
+
+  notdec::bin2llvm::DeadInterfaceEliminationOptions options;
+  notdec::bin2llvm::DeadInterfaceEliminationSummary summary =
+      notdec::bin2llvm::runDeadInterfaceElimination(module, options, nullptr);
+  bool ok = expect(summary.DeadReturnFieldsRemoved == 2,
+                   "direct-return dead fields were not counted");
+  functionG = module.getFunction("die_direct_g");
+  functionF = module.getFunction("die_direct_f");
+  caller = module.getFunction("die_direct_caller");
+  ok &= expect(functionG != nullptr && functionF != nullptr &&
+                   caller != nullptr,
+               "direct-return struct functions are missing");
+  if (functionG != nullptr) {
+    ok &= expect(functionG->getReturnType()->isIntegerTy(64),
+                 "direct-return callee G dead field was not pruned");
+    ok &= expect(functionG->arg_size() == 1,
+                 "direct-return callee G live parameter changed");
+  }
+  if (functionF != nullptr) {
+    ok &= expect(functionF->getReturnType()->isIntegerTy(64),
+                 "direct-return caller F dead field was not pruned");
+    ok &= expect(functionF->arg_size() == 1,
+                 "direct-return caller F live parameter changed");
+  }
+  if (functionG != nullptr && functionF != nullptr) {
+    llvm::CallBase *callToG = findCallTo(*functionF, "die_direct_g");
+    ok &= expect(callToG != nullptr && callToG->getType()->isIntegerTy(64),
+                 "F's direct return call to G was not updated");
+  }
+  if (caller != nullptr && functionF != nullptr) {
+    llvm::CallBase *callToF = findCallTo(*caller, "die_direct_f");
+    ok &= expect(callToF != nullptr && callToF->getType()->isIntegerTy(64),
+                 "external call to F was not updated");
+  }
+  ok &= expect(!moduleContainsPoisonOperand(module),
+               "poison remained after direct-return struct pruning");
+  return ok &&
+         verifyOk(module,
+                  gDefinedBeforeF
+                      ? "module failed verifier after direct-return struct "
+                        "test (G before F)"
+                      : "module failed verifier after direct-return struct "
+                        "test (F before G)");
+}
+
+bool testDeadInterfaceEliminationDirectReturnStructCallGBeforeF() {
+  return testDeadInterfaceDirectReturnStructCallOrder(true);
+}
+
+bool testDeadInterfaceEliminationDirectReturnStructCallFBeforeG() {
+  return testDeadInterfaceDirectReturnStructCallOrder(false);
+}
+
 // 端到端：内部 callee 仅在一条路径写 R9，另一条路径保留入口值
 // （MayBeEntry(@R9)!=0）。非 Sound 模式下 caller 的 R9 观察只能落边界读，
 // callee 保持单 RAX 返回，不能被撑成 {RAX, R9} 结构体；Sound 模式仍保留
@@ -15929,6 +16469,14 @@ int main() {
   ok &= testDeadInterfaceEliminationHandlesSelfRecursion();
   ok &= testDeadInterfaceEliminationGuardsExternalRootAddrTakenPinnedAndSound();
   ok &= testDeadInterfaceEliminationGuardsEscapingStructReturnAndStoredParam();
+  ok &=
+      testDeadInterfaceEliminationPrunesSelfRecursiveDeadReturnFieldThroughPhi();
+  ok &= testDeadInterfaceEliminationPrunesMutuallyRecursiveDeadReturnField();
+  ok &= testDeadInterfaceEliminationKeepsSelfRecursiveLiveReturnField();
+  ok &=
+      testDeadInterfaceEliminationKeepsSelfRecursiveFieldUsedInICmpCondition();
+  ok &= testDeadInterfaceEliminationDirectReturnStructCallGBeforeF();
+  ok &= testDeadInterfaceEliminationDirectReturnStructCallFBeforeG();
   ok &= testTier2NonAbiPartialPathAndSoftIndirectDoNotWidenInternalReturnEndToEnd();
   ok &= testIndirectFloatArgGuessDoesNotPolluteIntegerHelperWithDoubleReturnEndToEnd();
   ok &= testConditionalNonAbiEntryR10ClassicPhiContainmentEndToEnd();
