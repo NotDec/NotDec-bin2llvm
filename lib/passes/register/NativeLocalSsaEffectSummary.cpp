@@ -1739,9 +1739,17 @@ struct ForwardState {
               push(binary, offset, mask);
             }
           } else {
-            llvm::APInt projected = mask & (~c);
-            if (maskNonZero(projected)) {
-              push(binary, offset, mask);
+            llvm::APInt selfZero = knownZeroBits(value, width);
+            llvm::APInt dead = selfZero | c;
+            llvm::APInt kept = mask & (~dead);
+            if (maskNonZero(kept)) {
+              llvm::APInt lowByte =
+                  llvm::APInt::getLowBitsSet(width, std::min(width, 8u));
+              if (width >= 8 && (dead & lowByte) == lowByte) {
+                push(binary, offset, kept);
+              } else {
+                push(binary, offset, mask);
+              }
             }
           }
           return;
