@@ -5,6 +5,7 @@
 #include "notdec-bin2llvm/passes/stack/NativeStackAddress.h"
 
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/IR/GlobalAlias.h"
 #include "llvm/IR/ValueHandle.h"
 
 namespace {
@@ -4600,6 +4601,1460 @@ bool testSingleUserOrphanCanaryStoreKeptWhenSlotIsRead() {
                   "module failed verifier after single-user orphan keep");
 }
 
+// 语义修复：函数仍有未匹配的 __stack_chk_fail 检查时，即使尾声通过独立
+// 寄存器（不派生自 alloca）读取保存的 canary，alias 分析看不到它和
+// frame 的关系，序言 canary store 也绝不能被 orphan 清理误删。
+struct UnmatchedFailCanaryFixture {
+  llvm::Function *Function = nullptr;
+  llvm::WeakTrackingVH PrologueStore;
+};
+
+UnmatchedFailCanaryFixture
+createUnmatchedFailCanaryFunction(llvm::Module &module) {
+  llvm::LLVMContext &context = module.getContext();
+  llvm::Type *i8Type = llvm::Type::getInt8Ty(context);
+  llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::Type *ptrType = llvm::PointerType::get(context, 0);
+  llvm::GlobalVariable *fsOffset = createRegisterGlobal(module, "FS_OFFSET");
+  llvm::GlobalVariable *r14 = createRegisterGlobal(module, "R14");
+  auto *failType = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+  llvm::Function *failFunction = llvm::Function::Create(
+      failType, llvm::GlobalValue::ExternalLinkage, "__stack_chk_fail",
+      module);
+  llvm::Function *function = llvm::Function::Create(
+      failType, llvm::GlobalValue::ExternalLinkage,
+      "unmatched_fail_prologue_canary", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::BasicBlock *check =
+      llvm::BasicBlock::Create(context, "check", function);
+  llvm::BasicBlock *success =
+      llvm::BasicBlock::Create(context, "success", function);
+  llvm::BasicBlock *failBlock =
+      llvm::BasicBlock::Create(context, "fail", function);
+
+  llvm::IRBuilder<> builder(entry);
+  llvm::AllocaInst *frame = builder.CreateAlloca(
+      llvm::ArrayType::get(i8Type, 128), nullptr, "notdec_stack.native");
+  llvm::Value *slot =
+      builder.CreateConstGEP1_64(i8Type, frame, 56, "saved.canary.slot");
+  llvm::LoadInst *prologueBase =
+      loadRegister(builder, fsOffset, "FS_OFFSET", "tls.base.save");
+  llvm::Value *prologueAddress = builder.CreateAdd(
+      prologueBase, llvm::ConstantInt::get(i64Type, 40),
+      "tls.canary.save.addr");
+  llvm::Value *prologuePointer =
+      builder.CreateIntToPtr(prologueAddress, ptrType, "tls.canary.save.ptr");
+  llvm::LoadInst *prologueCanary =
+      builder.CreateLoad(i64Type, prologuePointer, "tls.canary.save");
+  llvm::StoreInst *prologueStore =
+      builder.CreateStore(prologueCanary, slot);
+  builder.CreateBr(check);
+
+  builder.SetInsertPoint(check);
+  llvm::LoadInst *frameRegister =
+      loadRegister(builder, r14, "R14", "saved.frame.base");
+  llvm::Value *savedAddress = builder.CreateAdd(
+      frameRegister, llvm::ConstantInt::get(i64Type, 56),
+      "saved.canary.addr");
+  llvm::Value *savedPointer =
+      builder.CreateIntToPtr(savedAddress, ptrType, "saved.canary.ptr");
+  llvm::LoadInst *savedCanary =
+      builder.CreateLoad(i64Type, savedPointer, "saved.canary");
+  llvm::LoadInst *checkBase =
+      loadRegister(builder, fsOffset, "FS_OFFSET", "tls.base.check");
+  llvm::Value *checkAddress = builder.CreateAdd(
+      checkBase, llvm::ConstantInt::get(i64Type, 40),
+      "tls.canary.check.addr");
+  llvm::Value *checkPointer =
+      builder.CreateIntToPtr(checkAddress, ptrType, "tls.canary.check.ptr");
+  llvm::LoadInst *checkCanary =
+      builder.CreateLoad(i64Type, checkPointer, "tls.canary.check");
+  builder.CreateCondBr(
+      builder.CreateICmpEQ(savedCanary, checkCanary, "canary.same"), success,
+      failBlock);
+
+  builder.SetInsertPoint(success);
+  builder.CreateRetVoid();
+  builder.SetInsertPoint(failBlock);
+  builder.CreateCall(failType, failFunction, {});
+  builder.CreateUnreachable();
+
+  UnmatchedFailCanaryFixture fixture;
+  fixture.Function = function;
+  fixture.PrologueStore = llvm::WeakTrackingVH(prologueStore);
+  return fixture;
+}
+
+bool testOrphanCanaryStoreKeptWhileStackCheckFailRemains() {
+  llvm::LLVMContext context;
+  llvm::Module module("summary-ssa-canary-unmatched-fail", context);
+  attachTestAbi(module);
+  UnmatchedFailCanaryFixture fixture =
+      createUnmatchedFailCanaryFunction(module);
+
+  auto summary = notdec::bin2llvm::runNativeStackCanaryCleanup(module);
+  return expect(summary.CanaryChecksRemoved == 0,
+                "unmatched stack canary check was unexpectedly removed") &&
+         expect(llvm::dyn_cast_or_null<llvm::StoreInst>(fixture.PrologueStore) !=
+                    nullptr,
+                "orphan cleanup erased the prologue canary store while "
+                "__stack_chk_fail remained") &&
+         expect(hasCallTo(*fixture.Function, "__stack_chk_fail"),
+                "unmatched stack canary fail call was removed") &&
+         expect(hasRegisterLoad(*fixture.Function, "FS_OFFSET"),
+                "unmatched stack canary FS_OFFSET load was removed") &&
+         verifyOk(module,
+                  "module failed verifier after unmatched-fail canary test");
+}
+
+// Post-SSA inttoptr(ptrtoint) 形态：序言存 canary 到 gep %frame, 232，
+// 尾声通过 inttoptr(add(ptrtoint(gep %frame, 16), 216)) 加载同一槽位。
+struct IntToPtrCanaryFixture {
+  llvm::Function *Function = nullptr;
+  llvm::WeakTrackingVH PrologueStore;
+};
+
+IntToPtrCanaryFixture createIntToPtrCanaryCheckFunction(llvm::Module &module) {
+  llvm::LLVMContext &context = module.getContext();
+  llvm::Type *i8Type = llvm::Type::getInt8Ty(context);
+  llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::Type *ptrType = llvm::PointerType::get(context, 0);
+  llvm::GlobalVariable *fsOffset = createRegisterGlobal(module, "FS_OFFSET");
+  auto *failType = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+  llvm::Function *failFunction = llvm::Function::Create(
+      failType, llvm::GlobalValue::ExternalLinkage, "__stack_chk_fail",
+      module);
+  llvm::Function *function = llvm::Function::Create(
+      failType, llvm::GlobalValue::ExternalLinkage,
+      "inttoptr_ptrtoint_canary_epilogue", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::BasicBlock *check =
+      llvm::BasicBlock::Create(context, "check", function);
+  llvm::BasicBlock *success =
+      llvm::BasicBlock::Create(context, "success", function);
+  llvm::BasicBlock *failBlock =
+      llvm::BasicBlock::Create(context, "fail", function);
+
+  llvm::IRBuilder<> builder(entry);
+  llvm::AllocaInst *frame = builder.CreateAlloca(
+      llvm::ArrayType::get(i8Type, 512), nullptr, "notdec_stack.native");
+  llvm::Value *slot =
+      builder.CreateConstGEP1_64(i8Type, frame, 232, "saved.canary.slot");
+  llvm::LoadInst *prologueBase =
+      loadRegister(builder, fsOffset, "FS_OFFSET", "tls.base.save");
+  llvm::Value *prologueAddress = builder.CreateAdd(
+      prologueBase, llvm::ConstantInt::get(i64Type, 40),
+      "tls.canary.save.addr");
+  llvm::Value *prologuePointer =
+      builder.CreateIntToPtr(prologueAddress, ptrType, "tls.canary.save.ptr");
+  llvm::LoadInst *prologueCanary =
+      builder.CreateLoad(i64Type, prologuePointer, "tls.canary.save");
+  llvm::StoreInst *prologueStore =
+      builder.CreateStore(prologueCanary, slot);
+  builder.CreateBr(check);
+
+  builder.SetInsertPoint(check);
+  llvm::Value *baseGep =
+      builder.CreateConstGEP1_64(i8Type, frame, 16, "slot.base.ptr");
+  llvm::Value *baseInteger =
+      builder.CreatePtrToInt(baseGep, i64Type, "slot.base.int");
+  llvm::Value *slotInteger = builder.CreateAdd(
+      baseInteger, llvm::ConstantInt::get(i64Type, 216), "slot.addr");
+  llvm::Value *savedPointer =
+      builder.CreateIntToPtr(slotInteger, ptrType, "slot.ptr");
+  llvm::LoadInst *savedCanary =
+      builder.CreateLoad(i64Type, savedPointer, "saved.canary");
+  llvm::LoadInst *checkBase =
+      loadRegister(builder, fsOffset, "FS_OFFSET", "tls.base.check");
+  llvm::Value *checkAddress = builder.CreateAdd(
+      checkBase, llvm::ConstantInt::get(i64Type, 40),
+      "tls.canary.check.addr");
+  llvm::Value *checkPointer =
+      builder.CreateIntToPtr(checkAddress, ptrType, "tls.canary.check.ptr");
+  llvm::LoadInst *checkCanary =
+      builder.CreateLoad(i64Type, checkPointer, "tls.canary.check");
+  builder.CreateCondBr(
+      builder.CreateICmpEQ(savedCanary, checkCanary, "canary.same"), success,
+      failBlock);
+
+  builder.SetInsertPoint(success);
+  builder.CreateRetVoid();
+  builder.SetInsertPoint(failBlock);
+  builder.CreateCall(failType, failFunction, {});
+  builder.CreateUnreachable();
+
+  IntToPtrCanaryFixture fixture;
+  fixture.Function = function;
+  fixture.PrologueStore = llvm::WeakTrackingVH(prologueStore);
+  return fixture;
+}
+
+bool testIntToPtrFrameSlotCanaryCheckIsRemoved() {
+  llvm::LLVMContext context;
+  llvm::Module module("summary-ssa-canary-inttoptr-ptrtoint", context);
+  attachTestAbi(module);
+  IntToPtrCanaryFixture fixture =
+      createIntToPtrCanaryCheckFunction(module);
+
+  auto summary = notdec::bin2llvm::runNativeStackCanaryCleanup(module);
+  return expect(summary.CanaryChecksRemoved == 1,
+                "inttoptr(ptrtoint) frame-slot canary check was not removed") &&
+         expect(llvm::dyn_cast_or_null<llvm::StoreInst>(fixture.PrologueStore) ==
+                    nullptr,
+                "inttoptr(ptrtoint) matching kept the prologue canary store") &&
+         expect(!hasCallTo(*fixture.Function, "__stack_chk_fail"),
+                "inttoptr(ptrtoint) canary check kept the fail call") &&
+         expect(!hasRegisterLoad(*fixture.Function, "FS_OFFSET"),
+                "inttoptr(ptrtoint) canary check kept the FS_OFFSET load") &&
+         verifyOk(module,
+                  "module failed verifier after inttoptr(ptrtoint) canary test");
+}
+
+struct FailOnlyWrapperCanaryFixture {
+  llvm::Function *Function = nullptr;
+  llvm::WeakTrackingVH PrologueStore;
+};
+
+FailOnlyWrapperCanaryFixture
+createFailOnlyWrapperCanaryFunction(llvm::Module &module) {
+  llvm::LLVMContext &context = module.getContext();
+  llvm::Type *i8Type = llvm::Type::getInt8Ty(context);
+  llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::Type *ptrType = llvm::PointerType::get(context, 0);
+  llvm::GlobalVariable *fsOffset = createRegisterGlobal(module, "FS_OFFSET");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+  llvm::Function *failFunction = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "__stack_chk_fail",
+      module);
+  llvm::Function *wrapper = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "local_fail_wrapper",
+      module);
+  llvm::BasicBlock *wrapperEntry =
+      llvm::BasicBlock::Create(context, "entry", wrapper);
+  llvm::IRBuilder<> wrapperBuilder(wrapperEntry);
+  wrapperBuilder.CreateCall(voidType, failFunction, {});
+  wrapperBuilder.CreateUnreachable();
+
+  llvm::Function *function = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage,
+      "fail_only_wrapper_prologue_canary", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  llvm::AllocaInst *frame = builder.CreateAlloca(
+      llvm::ArrayType::get(i8Type, 128), nullptr, "notdec_stack.native");
+  llvm::Value *slot =
+      builder.CreateConstGEP1_64(i8Type, frame, 56, "saved.canary.slot");
+  llvm::LoadInst *prologueBase =
+      loadRegister(builder, fsOffset, "FS_OFFSET", "tls.base.save");
+  llvm::Value *prologueAddress = builder.CreateAdd(
+      prologueBase, llvm::ConstantInt::get(i64Type, 40),
+      "tls.canary.save.addr");
+  llvm::Value *prologuePointer =
+      builder.CreateIntToPtr(prologueAddress, ptrType, "tls.canary.save.ptr");
+  llvm::LoadInst *prologueCanary =
+      builder.CreateLoad(i64Type, prologuePointer, "tls.canary.save");
+  llvm::StoreInst *prologueStore =
+      builder.CreateStore(prologueCanary, slot);
+  builder.CreateCall(voidType, wrapper, {});
+  builder.CreateRetVoid();
+
+  FailOnlyWrapperCanaryFixture fixture;
+  fixture.Function = function;
+  fixture.PrologueStore = llvm::WeakTrackingVH(prologueStore);
+  return fixture;
+}
+
+bool testFailOnlyWrapperBlocksOrphanCanaryCleanup() {
+  llvm::LLVMContext context;
+  llvm::Module module("summary-ssa-canary-fail-wrapper", context);
+  attachTestAbi(module);
+  FailOnlyWrapperCanaryFixture fixture =
+      createFailOnlyWrapperCanaryFunction(module);
+
+  notdec::bin2llvm::runNativeStackCanaryCleanup(module);
+  return expect(
+             llvm::dyn_cast_or_null<llvm::StoreInst>(fixture.PrologueStore) !=
+                 nullptr,
+             "fail-only wrapper was not treated as a stack check fail sink") &&
+         expect(hasRegisterLoad(*fixture.Function, "FS_OFFSET"),
+                "fail-only wrapper canary check lost the FS_OFFSET load") &&
+         expect(hasCallTo(*fixture.Function, "local_fail_wrapper"),
+                "fail-only wrapper call was removed") &&
+         verifyOk(
+             module,
+             "module failed verifier after fail-only wrapper canary test");
+}
+
+struct AliasFailCallOrphanFixture {
+  llvm::Function *Function = nullptr;
+  llvm::WeakTrackingVH PrologueStore;
+};
+
+llvm::Function *createDefinedStackFailFunction(llvm::Module &module,
+                                               llvm::StringRef name) {
+  llvm::LLVMContext &context = module.getContext();
+  auto *voidType = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+  llvm::Function *function = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, name, module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  builder.CreateUnreachable();
+  return function;
+}
+
+AliasFailCallOrphanFixture createOrphanCanaryWithCallTarget(
+    llvm::Module &module, llvm::StringRef name, llvm::Value *callTarget,
+    llvm::FunctionType *callType) {
+  llvm::LLVMContext &context = module.getContext();
+  llvm::Type *i8Type = llvm::Type::getInt8Ty(context);
+  llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::Type *ptrType = llvm::PointerType::get(context, 0);
+  llvm::GlobalVariable *fsOffset = module.getGlobalVariable("FS_OFFSET");
+  if (fsOffset == nullptr) {
+    fsOffset = createRegisterGlobal(module, "FS_OFFSET");
+  }
+  auto *voidType = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+  llvm::Function *function = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, name, module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  llvm::AllocaInst *frame = builder.CreateAlloca(
+      llvm::ArrayType::get(i8Type, 128), nullptr, "notdec_stack.native");
+  llvm::Value *slot =
+      builder.CreateConstGEP1_64(i8Type, frame, 56, "saved.canary.slot");
+  llvm::LoadInst *prologueBase =
+      loadRegister(builder, fsOffset, "FS_OFFSET", "tls.base.save");
+  llvm::Value *prologueAddress = builder.CreateAdd(
+      prologueBase, llvm::ConstantInt::get(i64Type, 40), "tls.save.addr");
+  llvm::Value *prologuePointer =
+      builder.CreateIntToPtr(prologueAddress, ptrType, "tls.save.ptr");
+  llvm::LoadInst *prologueCanary =
+      builder.CreateLoad(i64Type, prologuePointer, "tls.save.canary");
+  llvm::StoreInst *prologueStore =
+      builder.CreateStore(prologueCanary, slot);
+  builder.CreateCall(callType, callTarget, {});
+  builder.CreateRetVoid();
+
+  AliasFailCallOrphanFixture fixture;
+  fixture.Function = function;
+  fixture.PrologueStore = llvm::WeakTrackingVH(prologueStore);
+  return fixture;
+}
+
+bool testAliasAndPointerCastFailCallsKeepOrphanCanaryStore() {
+  bool ok = true;
+  {
+    llvm::LLVMContext context;
+    llvm::Module module("summary-ssa-canary-alias-fail-local", context);
+    attachTestAbi(module);
+    auto *voidType =
+        llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+    llvm::Function *localFail =
+        createDefinedStackFailFunction(module, "__stack_chk_fail_local");
+    llvm::GlobalAlias *alias =
+        llvm::GlobalAlias::create("alias_stack_chk_fail_local", localFail);
+    AliasFailCallOrphanFixture fixture = createOrphanCanaryWithCallTarget(
+        module, "alias_fail_local_orphan_canary", alias, voidType);
+
+    notdec::bin2llvm::runNativeStackCanaryCleanup(module);
+    ok &= expect(
+        llvm::dyn_cast_or_null<llvm::StoreInst>(fixture.PrologueStore) !=
+            nullptr,
+        "GlobalAlias to __stack_chk_fail_local did not keep orphan canary "
+        "store");
+    ok &= expect(hasRegisterLoad(*fixture.Function, "FS_OFFSET"),
+                 "GlobalAlias fail-local test lost the FS_OFFSET load");
+    ok &= verifyOk(
+        module, "module failed verifier after alias fail-local canary test");
+  }
+  {
+    llvm::LLVMContext context;
+    llvm::Module module("summary-ssa-canary-cast-smash", context);
+    attachTestAbi(module);
+    llvm::Type *i8Type = llvm::Type::getInt8Ty(context);
+    llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+    auto *voidType =
+        llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+    llvm::Function *smash = llvm::Function::Create(
+        voidType, llvm::GlobalValue::ExternalLinkage, "__stack_smash_handler",
+        module);
+    llvm::Constant *castTarget = llvm::ConstantExpr::getGetElementPtr(
+        i8Type, smash, llvm::ConstantInt::get(i64Type, 0));
+    AliasFailCallOrphanFixture fixture = createOrphanCanaryWithCallTarget(
+        module, "cast_smash_orphan_canary", castTarget, voidType);
+
+    notdec::bin2llvm::runNativeStackCanaryCleanup(module);
+    ok &= expect(
+        llvm::dyn_cast_or_null<llvm::StoreInst>(fixture.PrologueStore) !=
+            nullptr,
+        "pointer-cast call to __stack_smash_handler did not keep orphan "
+        "canary store");
+    ok &= expect(hasRegisterLoad(*fixture.Function, "FS_OFFSET"),
+                 "pointer-cast smash-handler test lost the FS_OFFSET load");
+    ok &= verifyOk(
+        module,
+        "module failed verifier after pointer-cast smash-handler canary test");
+  }
+  {
+    llvm::LLVMContext context;
+    llvm::Module module("summary-ssa-canary-cast-fail-local", context);
+    attachTestAbi(module);
+    llvm::Type *i8Type = llvm::Type::getInt8Ty(context);
+    llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+    auto *voidType =
+        llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+    llvm::Function *localFail =
+        createDefinedStackFailFunction(module, "__stack_chk_fail_local");
+    llvm::Constant *castTarget = llvm::ConstantExpr::getGetElementPtr(
+        i8Type, localFail, llvm::ConstantInt::get(i64Type, 0));
+    AliasFailCallOrphanFixture fixture = createOrphanCanaryWithCallTarget(
+        module, "cast_fail_local_orphan_canary", castTarget, voidType);
+
+    notdec::bin2llvm::runNativeStackCanaryCleanup(module);
+    ok &= expect(
+        llvm::dyn_cast_or_null<llvm::StoreInst>(fixture.PrologueStore) !=
+            nullptr,
+        "pointer-cast call to __stack_chk_fail_local did not keep orphan "
+        "canary store");
+    ok &= expect(hasRegisterLoad(*fixture.Function, "FS_OFFSET"),
+                 "pointer-cast fail-local test lost the FS_OFFSET load");
+    ok &= verifyOk(
+        module,
+        "module failed verifier after pointer-cast fail-local canary test");
+  }
+  {
+    llvm::LLVMContext context;
+    llvm::Module module("summary-ssa-canary-alias-smash-chain", context);
+    attachTestAbi(module);
+    auto *voidType =
+        llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+    llvm::Function *smash =
+        createDefinedStackFailFunction(module, "__stack_smash_handler");
+    llvm::GlobalAlias *firstAlias =
+        llvm::GlobalAlias::create("alias_smash_handler_inner", smash);
+    llvm::GlobalAlias *secondAlias = llvm::GlobalAlias::create(
+        "alias_smash_handler_outer", firstAlias);
+    AliasFailCallOrphanFixture fixture = createOrphanCanaryWithCallTarget(
+        module, "chained_alias_smash_orphan_canary", secondAlias, voidType);
+
+    notdec::bin2llvm::runNativeStackCanaryCleanup(module);
+    ok &= expect(
+        llvm::dyn_cast_or_null<llvm::StoreInst>(fixture.PrologueStore) !=
+            nullptr,
+        "chained GlobalAlias to __stack_smash_handler did not keep orphan "
+        "canary store");
+    ok &= expect(hasRegisterLoad(*fixture.Function, "FS_OFFSET"),
+                 "chained alias smash-handler test lost the FS_OFFSET load");
+    ok &= verifyOk(
+        module,
+        "module failed verifier after chained alias smash-handler canary test");
+  }
+  {
+    llvm::LLVMContext context;
+    llvm::Module module("summary-ssa-canary-wrapper-alias-fail", context);
+    attachTestAbi(module);
+    auto *voidType =
+        llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+    llvm::Function *fail =
+        createDefinedStackFailFunction(module, "__stack_chk_fail");
+    llvm::GlobalAlias *failAlias =
+        llvm::GlobalAlias::create("alias_stack_chk_fail", fail);
+    llvm::Function *wrapper = llvm::Function::Create(
+        voidType, llvm::GlobalValue::InternalLinkage,
+        "alias_calling_fail_wrapper", module);
+    llvm::BasicBlock *wrapperEntry =
+        llvm::BasicBlock::Create(context, "entry", wrapper);
+    llvm::IRBuilder<> wrapperBuilder(wrapperEntry);
+    wrapperBuilder.CreateCall(voidType, failAlias, {});
+    wrapperBuilder.CreateUnreachable();
+    AliasFailCallOrphanFixture fixture = createOrphanCanaryWithCallTarget(
+        module, "wrapper_alias_orphan_canary", wrapper, voidType);
+
+    notdec::bin2llvm::runNativeStackCanaryCleanup(module);
+    ok &= expect(
+        llvm::dyn_cast_or_null<llvm::StoreInst>(fixture.PrologueStore) !=
+            nullptr,
+        "fail-only wrapper calling __stack_chk_fail through alias did not keep "
+        "orphan canary store");
+    ok &= expect(hasRegisterLoad(*fixture.Function, "FS_OFFSET"),
+                 "wrapper alias fail test lost the FS_OFFSET load");
+    ok &= verifyOk(
+        module,
+        "module failed verifier after wrapper alias fail canary test");
+  }
+  return ok;
+}
+
+struct CanaryPrologueSlotNegativeFixture {
+  llvm::Function *Function = nullptr;
+  llvm::WeakTrackingVH PrologueStore;
+};
+
+CanaryPrologueSlotNegativeFixture createCanaryPrologueSlotNegativeFunction(
+    llvm::Module &module, llvm::StringRef name, bool narrowStore,
+    bool truncatedAddress, bool noAddTruncatedAddress = false) {
+  llvm::LLVMContext &context = module.getContext();
+  llvm::Type *i8Type = llvm::Type::getInt8Ty(context);
+  llvm::Type *i32Type = llvm::Type::getInt32Ty(context);
+  llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::Type *ptrType = llvm::PointerType::get(context, 0);
+  llvm::GlobalVariable *fsOffset = createRegisterGlobal(module, "FS_OFFSET");
+  auto *failType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+  llvm::Function *failFunction = llvm::Function::Create(
+      failType, llvm::GlobalValue::ExternalLinkage, "__stack_chk_fail",
+      module);
+  llvm::Function *function = llvm::Function::Create(
+      failType, llvm::GlobalValue::ExternalLinkage, name, module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::BasicBlock *sideFail =
+      llvm::BasicBlock::Create(context, "side_fail", function);
+  llvm::BasicBlock *check =
+      llvm::BasicBlock::Create(context, "check", function);
+  llvm::BasicBlock *success =
+      llvm::BasicBlock::Create(context, "success", function);
+  llvm::BasicBlock *failBlock =
+      llvm::BasicBlock::Create(context, "fail", function);
+
+  llvm::IRBuilder<> builder(entry);
+  llvm::AllocaInst *frame = builder.CreateAlloca(
+      llvm::ArrayType::get(i8Type, 512), nullptr, "notdec_stack.native");
+  llvm::Value *slot =
+      builder.CreateConstGEP1_64(i8Type, frame, 232, "saved.canary.slot");
+  llvm::LoadInst *prologueBase =
+      loadRegister(builder, fsOffset, "FS_OFFSET", "tls.base.save");
+  llvm::Value *prologueAddress = builder.CreateAdd(
+      prologueBase, llvm::ConstantInt::get(i64Type, 40),
+      "tls.canary.save.addr");
+  llvm::Value *prologuePointer =
+      builder.CreateIntToPtr(prologueAddress, ptrType, "tls.canary.save.ptr");
+  llvm::StoreInst *prologueStore = nullptr;
+  if (narrowStore) {
+    llvm::LoadInst *prologueCanary = builder.CreateLoad(
+        i32Type, prologuePointer, "tls.canary.save.narrow");
+    prologueStore = builder.CreateStore(prologueCanary, slot);
+  } else {
+    llvm::LoadInst *prologueCanary =
+        builder.CreateLoad(i64Type, prologuePointer, "tls.canary.save");
+    prologueStore = builder.CreateStore(prologueCanary, slot);
+  }
+  auto *sideCond = new llvm::GlobalVariable(
+      module, llvm::Type::getInt1Ty(context), false,
+      llvm::GlobalValue::ExternalLinkage, nullptr,
+      (llvm::Twine(name) + ".side_cond").str());
+  llvm::LoadInst *cond = builder.CreateLoad(
+      llvm::Type::getInt1Ty(context), sideCond, "side.cond");
+  builder.CreateCondBr(cond, sideFail, check);
+
+  builder.SetInsertPoint(sideFail);
+  builder.CreateBr(failBlock);
+
+  builder.SetInsertPoint(check);
+  llvm::Value *savedPointer = nullptr;
+  if (noAddTruncatedAddress) {
+    llvm::Value *truncatedSlot =
+        builder.CreateConstGEP1_64(i8Type, frame, 232, "slot.ptr.truncated");
+    llvm::Value *narrowInteger = builder.CreatePtrToInt(
+        truncatedSlot, i32Type, "slot.ptr.int32");
+    llvm::Value *widened = builder.CreateZExt(
+        narrowInteger, i64Type, "slot.ptr.zext");
+    savedPointer =
+        builder.CreateIntToPtr(widened, ptrType, "truncated.slot.ptr");
+  } else {
+    llvm::Value *baseGep =
+        builder.CreateConstGEP1_64(i8Type, frame, 16, "slot.base.ptr");
+    llvm::Value *slotInteger = nullptr;
+    if (truncatedAddress) {
+      llvm::Value *baseInteger32 = builder.CreatePtrToInt(
+          baseGep, i32Type, "slot.base.int32");
+      llvm::Value *widened =
+          builder.CreateZExt(baseInteger32, i64Type, "slot.base.zext");
+      slotInteger = builder.CreateAdd(
+          widened, llvm::ConstantInt::get(i64Type, 216), "slot.addr");
+    } else {
+      llvm::Value *baseInteger =
+          builder.CreatePtrToInt(baseGep, i64Type, "slot.base.int");
+      slotInteger = builder.CreateAdd(
+          baseInteger, llvm::ConstantInt::get(i64Type, 216), "slot.addr");
+    }
+    savedPointer =
+        builder.CreateIntToPtr(slotInteger, ptrType, "slot.ptr");
+  }
+  llvm::LoadInst *savedCanary =
+      builder.CreateLoad(i64Type, savedPointer, "saved.canary");
+  llvm::LoadInst *checkBase =
+      loadRegister(builder, fsOffset, "FS_OFFSET", "tls.base.check");
+  llvm::Value *checkAddress = builder.CreateAdd(
+      checkBase, llvm::ConstantInt::get(i64Type, 40),
+      "tls.canary.check.addr");
+  llvm::Value *checkPointer =
+      builder.CreateIntToPtr(checkAddress, ptrType, "tls.canary.check.ptr");
+  llvm::LoadInst *checkCanary =
+      builder.CreateLoad(i64Type, checkPointer, "tls.canary.check");
+  builder.CreateCondBr(
+      builder.CreateICmpEQ(savedCanary, checkCanary, "canary.same"), success,
+      failBlock);
+
+  builder.SetInsertPoint(success);
+  builder.CreateRetVoid();
+  builder.SetInsertPoint(failBlock);
+  builder.CreateCall(failType, failFunction, {});
+  builder.CreateUnreachable();
+
+  CanaryPrologueSlotNegativeFixture fixture;
+  fixture.Function = function;
+  fixture.PrologueStore = llvm::WeakTrackingVH(prologueStore);
+  return fixture;
+}
+
+bool testTruncatedPtrToIntZExtCanarySlotIsRejected() {
+  llvm::LLVMContext context;
+  llvm::Module module("summary-ssa-canary-truncated-slot", context);
+  attachTestAbi(module);
+  CanaryPrologueSlotNegativeFixture fixture =
+      createCanaryPrologueSlotNegativeFunction(
+          module, "truncated_ptrtoint_zext_canary", /*narrowStore=*/false,
+          /*truncatedAddress=*/true);
+
+  auto summary = notdec::bin2llvm::runNativeStackCanaryCleanup(module);
+  return expect(summary.CanaryChecksRemoved == 0,
+                "truncated canary address was accepted as a frame slot") &&
+         expect(
+             llvm::dyn_cast_or_null<llvm::StoreInst>(fixture.PrologueStore) !=
+                 nullptr,
+             "truncated ptrtoint/zext address matched the prologue canary "
+             "store") &&
+         expect(hasCallTo(*fixture.Function, "__stack_chk_fail"),
+                "truncated canary test lost the remaining fail call") &&
+         expect(hasRegisterLoad(*fixture.Function, "FS_OFFSET"),
+                "truncated canary test lost the FS_OFFSET load") &&
+         verifyOk(module,
+                  "module failed verifier after truncated canary slot test");
+}
+
+bool testTruncatedPtrToIntZExtCanarySlotWithoutAddIsRejected() {
+  llvm::LLVMContext context;
+  llvm::Module module("summary-ssa-canary-truncated-slot-no-add", context);
+  attachTestAbi(module);
+  CanaryPrologueSlotNegativeFixture fixture =
+      createCanaryPrologueSlotNegativeFunction(
+          module, "truncated_no_add_canary", /*narrowStore=*/false,
+          /*truncatedAddress=*/false, /*noAddTruncatedAddress=*/true);
+
+  auto summary = notdec::bin2llvm::runNativeStackCanaryCleanup(module);
+  return expect(summary.CanaryChecksRemoved == 0,
+                "no-add truncated canary address was accepted as a frame slot") &&
+         expect(
+             llvm::dyn_cast_or_null<llvm::StoreInst>(fixture.PrologueStore) !=
+                 nullptr,
+             "no-add truncated address matched the prologue canary store") &&
+         expect(hasCallTo(*fixture.Function, "__stack_chk_fail"),
+                "no-add truncated canary test lost the remaining fail call") &&
+         expect(hasRegisterLoad(*fixture.Function, "FS_OFFSET"),
+                "no-add truncated canary test lost the FS_OFFSET load") &&
+         verifyOk(
+             module,
+             "module failed verifier after no-add truncated canary slot test");
+}
+
+bool testNarrowCanaryStoreDoesNotPairWithWideLoad() {
+  llvm::LLVMContext context;
+  llvm::Module module("summary-ssa-canary-narrow-store", context);
+  attachTestAbi(module);
+  CanaryPrologueSlotNegativeFixture fixture =
+      createCanaryPrologueSlotNegativeFunction(
+          module, "narrow_store_wide_load_canary", /*narrowStore=*/true,
+          /*truncatedAddress=*/false);
+
+  auto summary = notdec::bin2llvm::runNativeStackCanaryCleanup(module);
+  return expect(summary.CanaryChecksRemoved == 1,
+                "narrow-store canary check was not removed") &&
+         expect(
+             llvm::dyn_cast_or_null<llvm::StoreInst>(fixture.PrologueStore) !=
+                 nullptr,
+             "narrow canary store paired with wide saved load") &&
+         expect(hasCallTo(*fixture.Function, "__stack_chk_fail"),
+                "narrow-store canary test lost the remaining fail call") &&
+         expect(hasRegisterLoad(*fixture.Function, "FS_OFFSET"),
+                "narrow-store canary test lost the FS_OFFSET load") &&
+         verifyOk(module,
+                  "module failed verifier after narrow canary store test");
+}
+
+struct SecondActiveCanarySlotLoadFixture {
+  llvm::Function *Function = nullptr;
+  llvm::WeakTrackingVH PrologueStore;
+  llvm::WeakTrackingVH ExtraLoad;
+};
+
+SecondActiveCanarySlotLoadFixture
+createSecondActiveCanarySlotLoadFunction(llvm::Module &module) {
+  llvm::LLVMContext &context = module.getContext();
+  llvm::Type *i8Type = llvm::Type::getInt8Ty(context);
+  llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::Type *ptrType = llvm::PointerType::get(context, 0);
+  llvm::GlobalVariable *fsOffset = createRegisterGlobal(module, "FS_OFFSET");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "second_active_canary_slot_sink");
+  auto *voidType = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+  llvm::Function *failFunction = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "__stack_chk_fail",
+      module);
+  llvm::Function *function = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage,
+      "second_active_canary_slot_load", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::BasicBlock *check =
+      llvm::BasicBlock::Create(context, "check", function);
+  llvm::BasicBlock *success =
+      llvm::BasicBlock::Create(context, "success", function);
+  llvm::BasicBlock *failBlock =
+      llvm::BasicBlock::Create(context, "fail", function);
+
+  llvm::IRBuilder<> builder(entry);
+  llvm::AllocaInst *frame = builder.CreateAlloca(
+      llvm::ArrayType::get(i8Type, 128), nullptr, "notdec_stack.native");
+  llvm::Value *slot =
+      builder.CreateConstGEP1_64(i8Type, frame, 56, "saved.canary.slot");
+  llvm::LoadInst *prologueBase =
+      loadRegister(builder, fsOffset, "FS_OFFSET", "tls.base.save");
+  llvm::Value *prologueAddress = builder.CreateAdd(
+      prologueBase, llvm::ConstantInt::get(i64Type, 40), "tls.save.addr");
+  llvm::Value *prologuePointer =
+      builder.CreateIntToPtr(prologueAddress, ptrType, "tls.save.ptr");
+  llvm::LoadInst *prologueCanary =
+      builder.CreateLoad(i64Type, prologuePointer, "tls.save.canary");
+  llvm::StoreInst *prologueStore =
+      builder.CreateStore(prologueCanary, slot);
+  builder.CreateBr(check);
+
+  builder.SetInsertPoint(check);
+  llvm::LoadInst *savedCanary =
+      builder.CreateLoad(i64Type, slot, "saved.canary");
+  llvm::LoadInst *checkBase =
+      loadRegister(builder, fsOffset, "FS_OFFSET", "tls.base.check");
+  llvm::Value *checkAddress = builder.CreateAdd(
+      checkBase, llvm::ConstantInt::get(i64Type, 40), "tls.check.addr");
+  llvm::Value *checkPointer =
+      builder.CreateIntToPtr(checkAddress, ptrType, "tls.check.ptr");
+  llvm::LoadInst *checkCanary =
+      builder.CreateLoad(i64Type, checkPointer, "tls.check.canary");
+  builder.CreateCondBr(
+      builder.CreateICmpEQ(savedCanary, checkCanary, "canary.same"), success,
+      failBlock);
+
+  builder.SetInsertPoint(success);
+  llvm::LoadInst *extraLoad =
+      builder.CreateLoad(i64Type, slot, "success.saved.canary");
+  builder.CreateStore(extraLoad, sink);
+  builder.CreateRetVoid();
+
+  builder.SetInsertPoint(failBlock);
+  builder.CreateCall(voidType, failFunction, {});
+  builder.CreateUnreachable();
+
+  SecondActiveCanarySlotLoadFixture fixture;
+  fixture.Function = function;
+  fixture.PrologueStore = llvm::WeakTrackingVH(prologueStore);
+  fixture.ExtraLoad = llvm::WeakTrackingVH(extraLoad);
+  return fixture;
+}
+
+bool testSecondActiveCanarySlotLoadKeepsPrologueStore() {
+  llvm::LLVMContext context;
+  llvm::Module module("summary-ssa-canary-second-active-load", context);
+  attachTestAbi(module);
+  SecondActiveCanarySlotLoadFixture fixture =
+      createSecondActiveCanarySlotLoadFunction(module);
+
+  auto summary = notdec::bin2llvm::runNativeStackCanaryCleanup(module);
+  return expect(summary.CanaryChecksRemoved == 1,
+                "canary check with a second active slot load was not removed") &&
+         expect(
+             llvm::dyn_cast_or_null<llvm::StoreInst>(fixture.PrologueStore) !=
+                 nullptr,
+             "second active slot load allowed the prologue canary store to be "
+             "erased") &&
+         expect(llvm::dyn_cast_or_null<llvm::LoadInst>(fixture.ExtraLoad) !=
+                    nullptr,
+                "second active slot load was unexpectedly removed") &&
+         expect(hasRegisterLoad(*fixture.Function, "FS_OFFSET"),
+                "second active slot load lost the prologue FS_OFFSET load") &&
+         verifyOk(module,
+                  "module failed verifier after second active slot load test");
+}
+
+bool testSamePointerNarrowCanaryStoreDoesNotPairWithWideLoad() {
+  llvm::LLVMContext context;
+  llvm::Module module("summary-ssa-canary-same-pointer-narrow", context);
+  attachTestAbi(module);
+  llvm::Type *i8Type = llvm::Type::getInt8Ty(context);
+  llvm::Type *i32Type = llvm::Type::getInt32Ty(context);
+  llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::Type *ptrType = llvm::PointerType::get(context, 0);
+  llvm::GlobalVariable *fsOffset = createRegisterGlobal(module, "FS_OFFSET");
+  auto *voidType = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+  llvm::Function *failFunction = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "__stack_chk_fail",
+      module);
+  llvm::Function *function = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage,
+      "same_pointer_narrow_canary_store", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::BasicBlock *check =
+      llvm::BasicBlock::Create(context, "check", function);
+  llvm::BasicBlock *success =
+      llvm::BasicBlock::Create(context, "success", function);
+  llvm::BasicBlock *failBlock =
+      llvm::BasicBlock::Create(context, "fail", function);
+
+  llvm::IRBuilder<> builder(entry);
+  llvm::AllocaInst *frame = builder.CreateAlloca(
+      llvm::ArrayType::get(i8Type, 128), nullptr, "notdec_stack.native");
+  llvm::Value *slot =
+      builder.CreateConstGEP1_64(i8Type, frame, 56, "saved.canary.slot");
+  llvm::LoadInst *prologueBase =
+      loadRegister(builder, fsOffset, "FS_OFFSET", "tls.base.save");
+  llvm::Value *prologueAddress = builder.CreateAdd(
+      prologueBase, llvm::ConstantInt::get(i64Type, 40), "tls.save.addr");
+  llvm::Value *prologuePointer =
+      builder.CreateIntToPtr(prologueAddress, ptrType, "tls.save.ptr");
+  llvm::LoadInst *prologueCanary = builder.CreateLoad(
+      i32Type, prologuePointer, "tls.save.canary.narrow");
+  llvm::StoreInst *prologueStore =
+      builder.CreateStore(prologueCanary, slot);
+  llvm::WeakTrackingVH prologueStoreHandle(prologueStore);
+  builder.CreateBr(check);
+
+  builder.SetInsertPoint(check);
+  llvm::LoadInst *savedCanary =
+      builder.CreateLoad(i64Type, slot, "saved.canary");
+  llvm::LoadInst *checkBase =
+      loadRegister(builder, fsOffset, "FS_OFFSET", "tls.base.check");
+  llvm::Value *checkAddress = builder.CreateAdd(
+      checkBase, llvm::ConstantInt::get(i64Type, 40), "tls.check.addr");
+  llvm::Value *checkPointer =
+      builder.CreateIntToPtr(checkAddress, ptrType, "tls.check.ptr");
+  llvm::LoadInst *checkCanary =
+      builder.CreateLoad(i64Type, checkPointer, "tls.check.canary");
+  builder.CreateCondBr(
+      builder.CreateICmpEQ(savedCanary, checkCanary, "canary.same"), success,
+      failBlock);
+
+  builder.SetInsertPoint(success);
+  // Keep one fail call alive on the success path so orphan cleanup cannot
+  // mask whether the narrow store was paired with the wide saved load.
+  builder.CreateCall(voidType, failFunction, {});
+  builder.CreateRetVoid();
+  builder.SetInsertPoint(failBlock);
+  builder.CreateCall(voidType, failFunction, {});
+  builder.CreateUnreachable();
+
+  auto summary = notdec::bin2llvm::runNativeStackCanaryCleanup(module);
+  return expect(
+             summary.CanaryChecksRemoved == 1,
+             "same-pointer narrow canary check was not removed") &&
+         expect(
+             llvm::dyn_cast_or_null<llvm::StoreInst>(prologueStoreHandle) !=
+                 nullptr,
+             "same-pointer narrow i32 canary store paired with wide i64 load") &&
+         expect(hasRegisterLoad(*function, "FS_OFFSET"),
+                "same-pointer narrow canary test lost the FS_OFFSET load") &&
+         expect(hasCallTo(*function, "__stack_chk_fail"),
+                "same-pointer narrow canary test lost the remaining fail call") &&
+         verifyOk(module,
+                  "module failed verifier after same-pointer narrow test");
+}
+
+struct ExplicitCanaryOverwriteFixture {
+  llvm::Function *Function = nullptr;
+  llvm::WeakTrackingVH PrologueStore;
+  llvm::WeakTrackingVH OverwriteStore;
+};
+
+ExplicitCanaryOverwriteFixture
+createExplicitCanaryOverwriteFunction(llvm::Module &module) {
+  llvm::LLVMContext &context = module.getContext();
+  llvm::Type *i8Type = llvm::Type::getInt8Ty(context);
+  llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::Type *ptrType = llvm::PointerType::get(context, 0);
+  llvm::GlobalVariable *fsOffset = createRegisterGlobal(module, "FS_OFFSET");
+  auto *voidType = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+  llvm::Function *failFunction = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "__stack_chk_fail",
+      module);
+  llvm::Function *function = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage,
+      "explicit_canary_slot_overwrite", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::BasicBlock *check =
+      llvm::BasicBlock::Create(context, "check", function);
+  llvm::BasicBlock *success =
+      llvm::BasicBlock::Create(context, "success", function);
+  llvm::BasicBlock *failBlock =
+      llvm::BasicBlock::Create(context, "fail", function);
+
+  llvm::IRBuilder<> builder(entry);
+  llvm::AllocaInst *frame = builder.CreateAlloca(
+      llvm::ArrayType::get(i8Type, 128), nullptr, "notdec_stack.native");
+  llvm::Value *slot =
+      builder.CreateConstGEP1_64(i8Type, frame, 56, "saved.canary.slot");
+  llvm::LoadInst *prologueBase =
+      loadRegister(builder, fsOffset, "FS_OFFSET", "tls.base.save");
+  llvm::Value *prologueAddress = builder.CreateAdd(
+      prologueBase, llvm::ConstantInt::get(i64Type, 40), "tls.save.addr");
+  llvm::Value *prologuePointer =
+      builder.CreateIntToPtr(prologueAddress, ptrType, "tls.save.ptr");
+  llvm::LoadInst *prologueCanary =
+      builder.CreateLoad(i64Type, prologuePointer, "tls.save.canary");
+  llvm::StoreInst *prologueStore =
+      builder.CreateStore(prologueCanary, slot);
+  llvm::StoreInst *overwriteStore =
+      builder.CreateStore(llvm::ConstantInt::get(i64Type, 0), slot);
+  builder.CreateBr(check);
+
+  builder.SetInsertPoint(check);
+  llvm::LoadInst *savedCanary =
+      builder.CreateLoad(i64Type, slot, "saved.canary");
+  llvm::LoadInst *checkBase =
+      loadRegister(builder, fsOffset, "FS_OFFSET", "tls.base.check");
+  llvm::Value *checkAddress = builder.CreateAdd(
+      checkBase, llvm::ConstantInt::get(i64Type, 40), "tls.check.addr");
+  llvm::Value *checkPointer =
+      builder.CreateIntToPtr(checkAddress, ptrType, "tls.check.ptr");
+  llvm::LoadInst *checkCanary =
+      builder.CreateLoad(i64Type, checkPointer, "tls.check.canary");
+  builder.CreateCondBr(
+      builder.CreateICmpEQ(savedCanary, checkCanary, "canary.same"), success,
+      failBlock);
+
+  builder.SetInsertPoint(success);
+  // Keep one fail call alive on the success path so orphan cleanup cannot
+  // mask whether the prologue store was paired across the overwrite.
+  builder.CreateCall(voidType, failFunction, {});
+  builder.CreateRetVoid();
+  builder.SetInsertPoint(failBlock);
+  builder.CreateCall(voidType, failFunction, {});
+  builder.CreateUnreachable();
+
+  ExplicitCanaryOverwriteFixture fixture;
+  fixture.Function = function;
+  fixture.PrologueStore = llvm::WeakTrackingVH(prologueStore);
+  fixture.OverwriteStore = llvm::WeakTrackingVH(overwriteStore);
+  return fixture;
+}
+
+bool testExplicitCanarySlotOverwritePreventsPairing() {
+  llvm::LLVMContext context;
+  llvm::Module module("summary-ssa-canary-explicit-overwrite", context);
+  attachTestAbi(module);
+  ExplicitCanaryOverwriteFixture fixture =
+      createExplicitCanaryOverwriteFunction(module);
+
+  auto summary = notdec::bin2llvm::runNativeStackCanaryCleanup(module);
+  return expect(
+             summary.CanaryChecksRemoved == 1,
+             "canary check with explicit slot overwrite was not removed") &&
+         expect(
+             llvm::dyn_cast_or_null<llvm::StoreInst>(fixture.PrologueStore) !=
+                 nullptr,
+             "prologue canary store paired across an explicit slot overwrite") &&
+         expect(
+             llvm::dyn_cast_or_null<llvm::StoreInst>(fixture.OverwriteStore) !=
+                 nullptr,
+             "explicit slot overwrite store was unexpectedly removed") &&
+         expect(hasCallTo(*fixture.Function, "__stack_chk_fail"),
+                "explicit canary overwrite test lost the remaining fail call") &&
+         verifyOk(
+             module,
+             "module failed verifier after explicit canary overwrite test");
+}
+
+struct UnreachableCanaryCheckFixture {
+  llvm::Function *Function = nullptr;
+  llvm::WeakTrackingVH PrologueStore;
+};
+
+UnreachableCanaryCheckFixture
+createUnreachableCanaryCheckFunction(llvm::Module &module) {
+  llvm::LLVMContext &context = module.getContext();
+  llvm::Type *i8Type = llvm::Type::getInt8Ty(context);
+  llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::Type *ptrType = llvm::PointerType::get(context, 0);
+  llvm::GlobalVariable *fsOffset = createRegisterGlobal(module, "FS_OFFSET");
+  auto *failType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+  llvm::Function *failFunction = llvm::Function::Create(
+      failType, llvm::GlobalValue::ExternalLinkage, "__stack_chk_fail",
+      module);
+  llvm::Function *function = llvm::Function::Create(
+      failType, llvm::GlobalValue::ExternalLinkage,
+      "unreachable_canary_check_prologue", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::BasicBlock *sideFail =
+      llvm::BasicBlock::Create(context, "side_fail", function);
+  llvm::BasicBlock *entryExit =
+      llvm::BasicBlock::Create(context, "entry.exit", function);
+  llvm::BasicBlock *failBlock =
+      llvm::BasicBlock::Create(context, "fail", function);
+  llvm::BasicBlock *unreachableCheck =
+      llvm::BasicBlock::Create(context, "unreachable.check", function);
+  llvm::BasicBlock *unreachableSuccess =
+      llvm::BasicBlock::Create(context, "unreachable.success", function);
+
+  llvm::IRBuilder<> builder(entry);
+  llvm::AllocaInst *frame = builder.CreateAlloca(
+      llvm::ArrayType::get(i8Type, 128), nullptr, "notdec_stack.native");
+  llvm::Value *slot =
+      builder.CreateConstGEP1_64(i8Type, frame, 56, "saved.canary.slot");
+  llvm::LoadInst *prologueBase =
+      loadRegister(builder, fsOffset, "FS_OFFSET", "tls.base.save");
+  llvm::Value *prologueAddress = builder.CreateAdd(
+      prologueBase, llvm::ConstantInt::get(i64Type, 40),
+      "tls.canary.save.addr");
+  llvm::Value *prologuePointer =
+      builder.CreateIntToPtr(prologueAddress, ptrType, "tls.canary.save.ptr");
+  llvm::LoadInst *prologueCanary =
+      builder.CreateLoad(i64Type, prologuePointer, "tls.canary.save");
+  llvm::StoreInst *prologueStore =
+      builder.CreateStore(prologueCanary, slot);
+  auto *sideCond = new llvm::GlobalVariable(
+      module, llvm::Type::getInt1Ty(context), false,
+      llvm::GlobalValue::ExternalLinkage, nullptr,
+      "unreachable_canary_check.side_cond");
+  llvm::LoadInst *cond = builder.CreateLoad(
+      llvm::Type::getInt1Ty(context), sideCond, "side.cond");
+  builder.CreateCondBr(cond, sideFail, entryExit);
+
+  builder.SetInsertPoint(sideFail);
+  builder.CreateBr(failBlock);
+  builder.SetInsertPoint(entryExit);
+  builder.CreateRetVoid();
+  builder.SetInsertPoint(failBlock);
+  builder.CreateCall(failType, failFunction, {});
+  builder.CreateUnreachable();
+
+  builder.SetInsertPoint(unreachableCheck);
+  llvm::Value *savedSlot =
+      builder.CreateConstGEP1_64(i8Type, frame, 56, "unreachable.slot");
+  llvm::LoadInst *savedCanary =
+      builder.CreateLoad(i64Type, savedSlot, "unreachable.saved.canary");
+  llvm::LoadInst *checkBase =
+      loadRegister(builder, fsOffset, "FS_OFFSET", "tls.base.unreachable");
+  llvm::Value *checkAddress = builder.CreateAdd(
+      checkBase, llvm::ConstantInt::get(i64Type, 40),
+      "tls.canary.unreachable.addr");
+  llvm::Value *checkPointer = builder.CreateIntToPtr(
+      checkAddress, ptrType, "tls.canary.unreachable.ptr");
+  llvm::LoadInst *checkCanary =
+      builder.CreateLoad(i64Type, checkPointer, "tls.canary.unreachable");
+  builder.CreateCondBr(
+      builder.CreateICmpEQ(savedCanary, checkCanary, "canary.unreachable.same"),
+      unreachableSuccess, failBlock);
+  builder.SetInsertPoint(unreachableSuccess);
+  builder.CreateRetVoid();
+
+  UnreachableCanaryCheckFixture fixture;
+  fixture.Function = function;
+  fixture.PrologueStore = llvm::WeakTrackingVH(prologueStore);
+  return fixture;
+}
+
+bool testUnreachableCanaryCheckKeepsReachablePrologueStore() {
+  llvm::LLVMContext context;
+  llvm::Module module("summary-ssa-canary-unreachable-check", context);
+  attachTestAbi(module);
+  UnreachableCanaryCheckFixture fixture =
+      createUnreachableCanaryCheckFunction(module);
+
+  auto summary = notdec::bin2llvm::runNativeStackCanaryCleanup(module);
+  return expect(summary.CanaryChecksRemoved == 1,
+                "unreachable canary check was not removed") &&
+         expect(
+             llvm::dyn_cast_or_null<llvm::StoreInst>(fixture.PrologueStore) !=
+                 nullptr,
+             "unreachable canary check erased the reachable prologue store") &&
+         expect(hasCallTo(*fixture.Function, "__stack_chk_fail"),
+                "unreachable canary check test lost the remaining fail call") &&
+         expect(hasRegisterLoad(*fixture.Function, "FS_OFFSET"),
+                "unreachable canary check test lost the FS_OFFSET load") &&
+         verifyOk(
+             module,
+             "module failed verifier after unreachable canary check test");
+}
+
+struct StackClashOrphanOptions {
+  bool OverlappingLoad = false;
+  bool ExtraExitPredecessor = false;
+  bool MismatchedIntStep = false;
+  bool NonDivisible = false;
+  bool DirectIntPhiExit = false;
+  bool UnreachableExit = false;
+  bool UseDirectFrameLoad = false;
+  int64_t DirectFrameLoadOffset = 0;
+  int64_t BoundOffset = 0;
+  int64_t CanaryExitOffset = 16368;
+  int64_t LiveExitOffset = 0;
+};
+
+struct StackClashOrphanFixture {
+  llvm::Function *Function = nullptr;
+  llvm::WeakTrackingVH CanaryStore;
+  llvm::WeakTrackingVH LiveLoad;
+};
+
+StackClashOrphanFixture createStackClashOrphanCanaryFunction(
+    llvm::Module &module, llvm::StringRef name,
+    const StackClashOrphanOptions &options = {}) {
+  llvm::LLVMContext &context = module.getContext();
+  llvm::Type *i8Type = llvm::Type::getInt8Ty(context);
+  llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::Type *ptrType = llvm::PointerType::get(context, 0);
+  llvm::GlobalVariable *fsOffset = module.getGlobalVariable("FS_OFFSET");
+  if (fsOffset == nullptr) {
+    fsOffset = createRegisterGlobal(module, "FS_OFFSET");
+  }
+  llvm::GlobalVariable *sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      (llvm::Twine(name) + ".sink").str());
+  auto *voidType = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+  llvm::Function *function = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, name, module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::BasicBlock *loop =
+      llvm::BasicBlock::Create(context, "bb_loop", function);
+  llvm::BasicBlock *exit =
+      llvm::BasicBlock::Create(context, "bb_exit", function);
+
+  llvm::IRBuilder<> builder(entry);
+  llvm::BasicBlock *probePreheader = entry;
+  if (options.UnreachableExit) {
+    builder.CreateRetVoid();
+    probePreheader =
+        llvm::BasicBlock::Create(context, "bb_unreachable_pre", function);
+    builder.SetInsertPoint(probePreheader);
+  }
+  llvm::AllocaInst *frame = builder.CreateAlloca(
+      llvm::ArrayType::get(i8Type, 20528), nullptr, "notdec_stack.native");
+  int64_t initOff = options.NonDivisible ? 20481 : 20480;
+  llvm::Value *initPtr = builder.CreateGEP(
+      i8Type, frame, llvm::ConstantInt::get(i64Type, initOff, true),
+      "notdec_stack.native.ptr");
+  llvm::Value *initInt = builder.CreatePtrToInt(
+      initPtr, i64Type, "notdec_stack.native.int968");
+  llvm::Value *boundInt = nullptr;
+  if (options.BoundOffset != 0) {
+    llvm::Value *boundPtr = builder.CreateGEP(
+        i8Type, frame,
+        llvm::ConstantInt::get(i64Type, options.BoundOffset, true),
+        "notdec_stack.native.bound.ptr");
+    boundInt = builder.CreatePtrToInt(
+        boundPtr, i64Type, "notdec_stack.native.bound.int");
+  } else {
+    boundInt = builder.CreatePtrToInt(
+        frame, i64Type, "notdec_stack.native.int");
+  }
+  llvm::LoadInst *tlsBase =
+      loadRegister(builder, fsOffset, "FS_OFFSET", "tls.base");
+  llvm::Value *tlsAddress = builder.CreateAdd(
+      tlsBase, llvm::ConstantInt::get(i64Type, 40), "tls.canary.addr");
+  llvm::Value *tlsPointer =
+      builder.CreateIntToPtr(tlsAddress, ptrType, "tls.canary.ptr");
+  llvm::LoadInst *tlsCanary =
+      builder.CreateLoad(i64Type, tlsPointer, "tls.canary");
+  builder.CreateBr(loop);
+
+  if (options.ExtraExitPredecessor) {
+    llvm::BasicBlock *otherPred =
+        llvm::BasicBlock::Create(context, "bb_other", function);
+    llvm::IRBuilder<> otherBuilder(otherPred);
+    otherBuilder.CreateBr(exit);
+  }
+
+  builder.SetInsertPoint(loop);
+  llvm::PHINode *ptrPhi = builder.CreatePHI(ptrType, 2, "probe.ptr");
+  llvm::PHINode *intPhi = builder.CreatePHI(i64Type, 2, "probe.int");
+  llvm::Value *stepPtr = builder.CreateGEP(
+      i8Type, ptrPhi, llvm::ConstantInt::get(i64Type, -4096, true),
+      "probe.ptr.step");
+  int64_t intStep = options.MismatchedIntStep ? -2048 : -4096;
+  llvm::Value *nextInt = builder.CreateAdd(
+      intPhi, llvm::ConstantInt::get(i64Type, intStep, true),
+      "probe.int.step");
+  llvm::Value *probeCompareValue =
+      options.DirectIntPhiExit ? static_cast<llvm::Value *>(intPhi) : nextInt;
+  llvm::Value *done =
+      builder.CreateICmpEQ(probeCompareValue, boundInt, "probe.done");
+  builder.CreateCondBr(done, exit, loop);
+  ptrPhi->addIncoming(initPtr, probePreheader);
+  ptrPhi->addIncoming(stepPtr, loop);
+  intPhi->addIncoming(initInt, probePreheader);
+  intPhi->addIncoming(nextInt, loop);
+
+  builder.SetInsertPoint(exit);
+  llvm::Value *canarySlot = builder.CreateGEP(
+      i8Type, ptrPhi,
+      llvm::ConstantInt::get(i64Type, options.CanaryExitOffset, true),
+      "canary.slot.ptr");
+  llvm::StoreInst *canaryStore = builder.CreateStore(tlsCanary, canarySlot);
+  llvm::LoadInst *liveLoad = nullptr;
+  if (options.UseDirectFrameLoad) {
+    llvm::Value *liveSlot = builder.CreateGEP(
+        i8Type, frame,
+        llvm::ConstantInt::get(i64Type, options.DirectFrameLoadOffset, true),
+        "live.frame.slot.ptr");
+    liveLoad = builder.CreateLoad(i64Type, liveSlot, "live.load");
+  } else if (options.OverlappingLoad) {
+    llvm::Value *overlapSlot = builder.CreateGEP(
+        i8Type, ptrPhi,
+        llvm::ConstantInt::get(i64Type, options.CanaryExitOffset, true),
+        "overlap.slot.ptr");
+    liveLoad = builder.CreateLoad(i64Type, overlapSlot, "overlap.load");
+  } else {
+    llvm::Value *liveSlot = builder.CreateGEP(
+        i8Type, ptrPhi,
+        llvm::ConstantInt::get(i64Type, options.LiveExitOffset, true),
+        "live.slot.ptr");
+    liveLoad = builder.CreateLoad(i64Type, liveSlot, "live.load");
+  }
+  builder.CreateStore(liveLoad, sink);
+  builder.CreateRetVoid();
+
+  StackClashOrphanFixture fixture;
+  fixture.Function = function;
+  fixture.CanaryStore = llvm::WeakTrackingVH(canaryStore);
+  fixture.LiveLoad = llvm::WeakTrackingVH(liveLoad);
+  return fixture;
+}
+
+bool testStackClashLoopExitOrphanCanaryStoreIsErased() {
+  llvm::LLVMContext context;
+  llvm::Module module("summary-ssa-stack-clash-orphan-canary", context);
+  attachTestAbi(module);
+  StackClashOrphanFixture fixture = createStackClashOrphanCanaryFunction(
+      module, "stack_clash_orphan_canary");
+
+  notdec::bin2llvm::runNativeStackCanaryCleanup(module);
+  return expect(llvm::dyn_cast_or_null<llvm::StoreInst>(fixture.CanaryStore) ==
+                    nullptr,
+                "stack-clash loop-exit orphan canary store was kept") &&
+         expect(!hasRegisterLoad(*fixture.Function, "FS_OFFSET"),
+                "stack-clash loop-exit orphan canary kept its FS_OFFSET load") &&
+         expect(llvm::dyn_cast_or_null<llvm::LoadInst>(fixture.LiveLoad) !=
+                    nullptr,
+                "stack-clash cleanup removed the non-overlapping frame load") &&
+         verifyOk(module,
+                  "module failed verifier after stack-clash orphan cleanup");
+}
+
+bool testStackClashLoopUnreachableExitKeepsCanaryStore() {
+  llvm::LLVMContext context;
+  llvm::Module module("summary-ssa-stack-clash-unreachable-exit", context);
+  attachTestAbi(module);
+  StackClashOrphanOptions options;
+  options.UnreachableExit = true;
+  StackClashOrphanFixture fixture = createStackClashOrphanCanaryFunction(
+      module, "stack_clash_unreachable_exit_canary", options);
+
+  notdec::bin2llvm::runNativeStackCanaryCleanup(module);
+  return expect(llvm::dyn_cast_or_null<llvm::StoreInst>(fixture.CanaryStore) !=
+                    nullptr,
+                "unreachable stack-clash exit erased the orphan canary store") &&
+         expect(hasRegisterLoad(*fixture.Function, "FS_OFFSET"),
+                "unreachable stack-clash exit lost the FS_OFFSET load") &&
+         expect(llvm::dyn_cast_or_null<llvm::LoadInst>(fixture.LiveLoad) !=
+                    nullptr,
+                "unreachable stack-clash exit removed its live frame load") &&
+         verifyOk(
+             module,
+             "module failed verifier after unreachable stack-clash exit test");
+}
+
+bool testStackClashLoopExitOverlappingLoadKeepsCanaryStore() {
+  llvm::LLVMContext context;
+  llvm::Module module("summary-ssa-stack-clash-orphan-overlap", context);
+  attachTestAbi(module);
+  StackClashOrphanOptions options;
+  options.OverlappingLoad = true;
+  StackClashOrphanFixture fixture = createStackClashOrphanCanaryFunction(
+      module, "stack_clash_orphan_overlap", options);
+
+  notdec::bin2llvm::runNativeStackCanaryCleanup(module);
+  return expect(llvm::dyn_cast_or_null<llvm::StoreInst>(fixture.CanaryStore) !=
+                    nullptr,
+                "overlapping exit-block load erased the canary store") &&
+         expect(hasRegisterLoad(*fixture.Function, "FS_OFFSET"),
+                "overlapping exit-block load lost the FS_OFFSET load") &&
+         expect(llvm::dyn_cast_or_null<llvm::LoadInst>(fixture.LiveLoad) !=
+                    nullptr,
+                "overlapping exit-block load was removed") &&
+         verifyOk(module,
+                  "module failed verifier after stack-clash overlap test");
+}
+
+bool testStackClashLoopExitInvalidShapeKeepsCanaryStore() {
+  llvm::LLVMContext context;
+  llvm::Module module("summary-ssa-stack-clash-orphan-invalid", context);
+  attachTestAbi(module);
+  StackClashOrphanOptions multiPredOptions;
+  multiPredOptions.ExtraExitPredecessor = true;
+  StackClashOrphanFixture multiPred = createStackClashOrphanCanaryFunction(
+      module, "stack_clash_multi_pred", multiPredOptions);
+  StackClashOrphanOptions mismatchOptions;
+  mismatchOptions.MismatchedIntStep = true;
+  StackClashOrphanFixture mismatch = createStackClashOrphanCanaryFunction(
+      module, "stack_clash_step_mismatch", mismatchOptions);
+  StackClashOrphanOptions nonDivisibleOptions;
+  nonDivisibleOptions.NonDivisible = true;
+  StackClashOrphanFixture nonDivisible = createStackClashOrphanCanaryFunction(
+      module, "stack_clash_non_divisible", nonDivisibleOptions);
+
+  notdec::bin2llvm::runNativeStackCanaryCleanup(module);
+  bool ok = true;
+  ok &= expect(
+      llvm::dyn_cast_or_null<llvm::StoreInst>(multiPred.CanaryStore) != nullptr,
+      "multiple exit predecessors erased the stack-clash canary store");
+  ok &= expect(hasRegisterLoad(*multiPred.Function, "FS_OFFSET"),
+               "multiple exit predecessors lost the FS_OFFSET load");
+  ok &= expect(
+      llvm::dyn_cast_or_null<llvm::StoreInst>(mismatch.CanaryStore) != nullptr,
+      "mismatched probe step erased the stack-clash canary store");
+  ok &= expect(hasRegisterLoad(*mismatch.Function, "FS_OFFSET"),
+               "mismatched probe step lost the FS_OFFSET load");
+  ok &= expect(llvm::dyn_cast_or_null<llvm::StoreInst>(
+                   nonDivisible.CanaryStore) != nullptr,
+               "non-divisible probe trip count erased the canary store");
+  ok &= expect(hasRegisterLoad(*nonDivisible.Function, "FS_OFFSET"),
+               "non-divisible probe trip count lost the FS_OFFSET load");
+  return ok &&
+         verifyOk(module,
+                  "module failed verifier after invalid stack-clash shape test");
+}
+
+bool testStackClashLoopExitExactOffsetCrossover() {
+  bool ok = true;
+  {
+    llvm::LLVMContext context;
+    llvm::Module module("summary-ssa-stack-clash-exact-offset-overlap",
+                        context);
+    attachTestAbi(module);
+    StackClashOrphanOptions options;
+    options.UseDirectFrameLoad = true;
+    options.DirectFrameLoadOffset = 20464;
+    StackClashOrphanFixture fixture = createStackClashOrphanCanaryFunction(
+        module, "stack_clash_exact_offset_overlap", options);
+
+    notdec::bin2llvm::runNativeStackCanaryCleanup(module);
+    ok &= expect(
+        llvm::dyn_cast_or_null<llvm::StoreInst>(fixture.CanaryStore) != nullptr,
+        "exact 20464 overlapping frame load erased the canary store");
+    ok &= expect(hasRegisterLoad(*fixture.Function, "FS_OFFSET"),
+                 "exact 20464 overlapping frame load lost the FS_OFFSET load");
+    ok &= expect(
+        llvm::dyn_cast_or_null<llvm::LoadInst>(fixture.LiveLoad) != nullptr,
+        "exact 20464 overlapping frame load was removed");
+    ok &= verifyOk(
+        module,
+        "module failed verifier after exact-offset overlap canary test");
+  }
+  {
+    llvm::LLVMContext context;
+    llvm::Module module("summary-ssa-stack-clash-exact-offset-adjacent",
+                        context);
+    attachTestAbi(module);
+    StackClashOrphanOptions options;
+    options.UseDirectFrameLoad = true;
+    options.DirectFrameLoadOffset = 20456;
+    StackClashOrphanFixture fixture = createStackClashOrphanCanaryFunction(
+        module, "stack_clash_exact_offset_adjacent", options);
+
+    notdec::bin2llvm::runNativeStackCanaryCleanup(module);
+    ok &= expect(
+        llvm::dyn_cast_or_null<llvm::StoreInst>(fixture.CanaryStore) == nullptr,
+        "20456 non-overlapping frame load kept the canary store");
+    ok &= expect(!hasRegisterLoad(*fixture.Function, "FS_OFFSET"),
+                 "20456 non-overlapping frame load kept the FS_OFFSET load");
+    ok &= expect(
+        llvm::dyn_cast_or_null<llvm::LoadInst>(fixture.LiveLoad) != nullptr,
+        "20456 non-overlapping frame load was removed");
+    ok &= verifyOk(
+        module,
+        "module failed verifier after exact-offset non-overlap canary test");
+  }
+  return ok;
+}
+
+bool testStackClashLoopExitDirectIntPhiPathIsResolved() {
+  bool ok = true;
+  {
+    llvm::LLVMContext context;
+    llvm::Module module("summary-ssa-stack-clash-direct-phi-overlap", context);
+    attachTestAbi(module);
+    StackClashOrphanOptions options;
+    options.DirectIntPhiExit = true;
+    options.BoundOffset = 16384;
+    options.CanaryExitOffset = 4080;
+    options.UseDirectFrameLoad = true;
+    options.DirectFrameLoadOffset = 20464;
+    StackClashOrphanFixture fixture = createStackClashOrphanCanaryFunction(
+        module, "stack_clash_direct_phi_overlap", options);
+
+    notdec::bin2llvm::runNativeStackCanaryCleanup(module);
+    ok &= expect(
+        llvm::dyn_cast_or_null<llvm::StoreInst>(fixture.CanaryStore) != nullptr,
+        "direct-int-phi exit path erased the overlapping canary store");
+    ok &= expect(hasRegisterLoad(*fixture.Function, "FS_OFFSET"),
+                 "direct-int-phi exit path lost the FS_OFFSET load");
+    ok &= expect(
+        llvm::dyn_cast_or_null<llvm::LoadInst>(fixture.LiveLoad) != nullptr,
+        "direct-int-phi exit path removed the frame load");
+    ok &= verifyOk(
+        module,
+        "module failed verifier after direct-int-phi overlap canary test");
+  }
+  {
+    llvm::LLVMContext context;
+    llvm::Module module("summary-ssa-stack-clash-direct-phi-adjacent",
+                        context);
+    attachTestAbi(module);
+    StackClashOrphanOptions options;
+    options.DirectIntPhiExit = true;
+    options.BoundOffset = 16384;
+    options.CanaryExitOffset = 4080;
+    options.UseDirectFrameLoad = true;
+    options.DirectFrameLoadOffset = 20456;
+    StackClashOrphanFixture fixture = createStackClashOrphanCanaryFunction(
+        module, "stack_clash_direct_phi_adjacent", options);
+
+    notdec::bin2llvm::runNativeStackCanaryCleanup(module);
+    ok &= expect(
+        llvm::dyn_cast_or_null<llvm::StoreInst>(fixture.CanaryStore) == nullptr,
+        "direct-int-phi exit path kept the non-overlapping canary store");
+    ok &= expect(!hasRegisterLoad(*fixture.Function, "FS_OFFSET"),
+                 "direct-int-phi exit path kept the FS_OFFSET load");
+    ok &= expect(
+        llvm::dyn_cast_or_null<llvm::LoadInst>(fixture.LiveLoad) != nullptr,
+        "direct-int-phi exit path removed the non-overlapping frame load");
+    ok &= verifyOk(
+        module,
+        "module failed verifier after direct-int-phi adjacent canary test");
+  }
+  return ok;
+}
+
 struct StackClashConstFixture {
   llvm::Function *Function = nullptr;
   llvm::GlobalVariable *Rsp = nullptr;
@@ -6115,6 +7570,23 @@ int main() {
   ok &= testLiveCanaryDiffStoreIsZeroedOnSuccess();
   ok &= testSingleUserNonEntryOrphanCanaryStoreIsErased();
   ok &= testSingleUserOrphanCanaryStoreKeptWhenSlotIsRead();
+  ok &= testOrphanCanaryStoreKeptWhileStackCheckFailRemains();
+  ok &= testFailOnlyWrapperBlocksOrphanCanaryCleanup();
+  ok &= testAliasAndPointerCastFailCallsKeepOrphanCanaryStore();
+  ok &= testIntToPtrFrameSlotCanaryCheckIsRemoved();
+  ok &= testTruncatedPtrToIntZExtCanarySlotIsRejected();
+  ok &= testTruncatedPtrToIntZExtCanarySlotWithoutAddIsRejected();
+  ok &= testNarrowCanaryStoreDoesNotPairWithWideLoad();
+  ok &= testSamePointerNarrowCanaryStoreDoesNotPairWithWideLoad();
+  ok &= testSecondActiveCanarySlotLoadKeepsPrologueStore();
+  ok &= testExplicitCanarySlotOverwritePreventsPairing();
+  ok &= testUnreachableCanaryCheckKeepsReachablePrologueStore();
+  ok &= testStackClashLoopExitOrphanCanaryStoreIsErased();
+  ok &= testStackClashLoopUnreachableExitKeepsCanaryStore();
+  ok &= testStackClashLoopExitOverlappingLoadKeepsCanaryStore();
+  ok &= testStackClashLoopExitInvalidShapeKeepsCanaryStore();
+  ok &= testStackClashLoopExitExactOffsetCrossover();
+  ok &= testStackClashLoopExitDirectIntPhiPathIsResolved();
   ok &= testStackClashConstantAllocaIsRewritten();
   ok &= testStackClashConstantSharedProbeAddrAddIsRewritten();
   ok &= testStackClashProbeLoopAllocaIsRewritten();
