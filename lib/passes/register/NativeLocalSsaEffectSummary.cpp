@@ -2135,13 +2135,49 @@ bool externalPrototypeReturnsNonFloat(
   return false;
 }
 
+bool externalPrototypeReturnsNonSecondaryInt(
+    const NativeExternalPrototype &prototype, const AbiFacts &abi,
+    unsigned pointerSizeBytes) {
+  if (!prototype.ReturnSlots.empty()) {
+    std::vector<std::string> integerOutputRegisters;
+    integerOutputRegisters.reserve(abi.IntegerOutputsInOrder.size());
+    for (const AbiFacts::RegisterSlot &output : abi.IntegerOutputsInOrder) {
+      integerOutputRegisters.push_back(output.UnitName);
+    }
+    for (const NativeRegisterSlotSpec &spec : prototype.ReturnSlots) {
+      std::string mapped = mapLegacyX86ReturnRegisterForAbi(
+          spec.Register, integerOutputRegisters);
+      if (isSecondaryIntegerAbiOutputUnit(abi, mapped)) {
+        return false;
+      }
+    }
+    return true;
+  }
+  if (prototype.NoReturn || prototype.MaxReturnRegisters == 0) {
+    return true;
+  }
+  if (prototype.TypedReturn.has_value()) {
+    // i386 int64_t returns in EAX:EDX (two integer registers).
+    if (pointerSizeBytes == 4 &&
+        *prototype.TypedReturn == NativeExternalPrototype::ValueType::I64) {
+      return false;
+    }
+    return true;
+  }
+  // 只有 arity 没有返回类型/返回槽的原型（MaxReturnRegisters 默认 1）：
+  // 返回值是否占用次级整数寄存器未知，保守视为可能返回次级整数。
+  return false;
+}
+
 struct ExitOriginState {
   bool MayHaveRealNonAbiSource = false;
   bool MayHaveRealFloatSource = false;
+  bool MayHaveRealSecondaryIntSource = false;
 
   bool operator==(const ExitOriginState &other) const {
     return MayHaveRealNonAbiSource == other.MayHaveRealNonAbiSource &&
-           MayHaveRealFloatSource == other.MayHaveRealFloatSource;
+           MayHaveRealFloatSource == other.MayHaveRealFloatSource &&
+           MayHaveRealSecondaryIntSource == other.MayHaveRealSecondaryIntSource;
   }
   bool operator!=(const ExitOriginState &other) const {
     return !(*this == other);
@@ -2251,6 +2287,19 @@ struct ExitOriginSolver {
       return false;
     }
     return regIt->second.MayHaveRealFloatSource;
+  }
+
+  bool stateMaySecondaryInt(llvm::Function *function,
+                            llvm::GlobalVariable *global) const {
+    auto fnIt = States.find(function);
+    if (fnIt == States.end()) {
+      return false;
+    }
+    auto regIt = fnIt->second.Registers.find(global);
+    if (regIt == fnIt->second.Registers.end()) {
+      return false;
+    }
+    return regIt->second.MayHaveRealSecondaryIntSource;
   }
 
   static llvm::APInt hintSlotMask(unsigned width, uint64_t offset,
@@ -2731,6 +2780,172 @@ struct ExitOriginSolver {
     return false;
   }
 
+  bool valueMayHaveRealSecondaryIntSource(
+      llvm::Value *value, llvm::Function &function,
+      llvm::GlobalVariable *global, unsigned width,
+      std::set<const llvm::Value *> &visited) {
+    if (value == nullptr) {
+      return true;
+    }
+    if (llvm::isa<llvm::Constant>(value)) {
+      return true;
+    }
+    if (!visited.insert(value).second) {
+      return false;
+    }
+    if (auto *cast = llvm::dyn_cast<llvm::CastInst>(value)) {
+      return valueMayHaveRealSecondaryIntSource(cast->getOperand(0), function,
+                                                global, width, visited);
+    }
+    if (auto *freeze = llvm::dyn_cast<llvm::FreezeInst>(value)) {
+      return valueMayHaveRealSecondaryIntSource(freeze->getOperand(0),
+                                                function, global, width,
+                                                visited);
+    }
+    if (auto *phi = llvm::dyn_cast<llvm::PHINode>(value)) {
+      if (phi->getNumIncomingValues() == 0) {
+        return true;
+      }
+      for (unsigned index = 0; index < phi->getNumIncomingValues(); ++index) {
+        if (valueMayHaveRealSecondaryIntSource(
+                phi->getIncomingValue(index), function, global, width,
+                visited)) {
+          return true;
+        }
+      }
+      return false;
+    }
+    if (auto *select = llvm::dyn_cast<llvm::SelectInst>(value)) {
+      return valueMayHaveRealSecondaryIntSource(
+                 select->getTrueValue(), function, global, width,
+                 visited) ||
+             valueMayHaveRealSecondaryIntSource(
+                 select->getFalseValue(), function, global, width, visited);
+    }
+    if (auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(value)) {
+      switch (binary->getOpcode()) {
+      case llvm::Instruction::And: {
+        auto isZeroConstant = [](llvm::Value *operand) {
+          auto *constant = llvm::dyn_cast<llvm::ConstantInt>(operand);
+          return constant != nullptr && constant->isZero();
+        };
+        if (isZeroConstant(binary->getOperand(0)) ||
+            isZeroConstant(binary->getOperand(1))) {
+          // `x & 0` 是本地常量 0 定义，不是入口/clobber 透传。
+          return true;
+        }
+        bool lhsConstant = llvm::isa<llvm::Constant>(binary->getOperand(0));
+        bool rhsConstant = llvm::isa<llvm::Constant>(binary->getOperand(1));
+        if (lhsConstant && !rhsConstant) {
+          return valueMayHaveRealSecondaryIntSource(
+              binary->getOperand(1), function, global, width, visited);
+        }
+        if (!lhsConstant && rhsConstant) {
+          return valueMayHaveRealSecondaryIntSource(
+              binary->getOperand(0), function, global, width, visited);
+        }
+        return true;
+      }
+      case llvm::Instruction::LShr:
+        if (llvm::isa<llvm::Constant>(binary->getOperand(1))) {
+          return valueMayHaveRealSecondaryIntSource(
+              binary->getOperand(0), function, global, width, visited);
+        }
+        return true;
+      case llvm::Instruction::Or: {
+        auto isZeroConstant = [](llvm::Value *operand) {
+          auto *constant = llvm::dyn_cast<llvm::ConstantInt>(operand);
+          return constant != nullptr && constant->isZero();
+        };
+        if (isZeroConstant(binary->getOperand(0))) {
+          return valueMayHaveRealSecondaryIntSource(
+              binary->getOperand(1), function, global, width, visited);
+        }
+        if (isZeroConstant(binary->getOperand(1))) {
+          return valueMayHaveRealSecondaryIntSource(
+              binary->getOperand(0), function, global, width, visited);
+        }
+        return true;
+      }
+      case llvm::Instruction::Shl: {
+        auto *shift =
+            llvm::dyn_cast<llvm::ConstantInt>(binary->getOperand(1));
+        if (shift != nullptr && shift->isZero()) {
+          return valueMayHaveRealSecondaryIntSource(
+              binary->getOperand(0), function, global, width, visited);
+        }
+        return true;
+      }
+      default:
+        return true;
+      }
+    }
+    auto *call = llvm::dyn_cast<llvm::CallInst>(value);
+    if (call == nullptr) {
+      return true;
+    }
+    std::optional<NativeRegisterBoundaryInfo> boundary =
+        parseNativeRegisterBoundary(*call);
+    if (!boundary) {
+      return true;
+    }
+    if (boundary->Kind == NativeRegisterBoundaryKind::Entry) {
+      return boundary->Global != global;
+    }
+    if (boundary->Kind != NativeRegisterBoundaryKind::CallOut ||
+        boundary->Global != global) {
+      return true;
+    }
+    llvm::CallBase *owner = ownerOf(*call, *boundary);
+    if (owner == nullptr || owner->getFunction() != &function) {
+      return true;
+    }
+    llvm::Function *callee = owner->getCalledFunction();
+    if (callee == nullptr) {
+      if (width == 0) {
+        return true;
+      }
+      if (std::optional<llvm::APInt> hintMask =
+              indirectHintReturnMask(owner, global, width)) {
+        return !normalizeMask(*hintMask, width).isZero();
+      }
+      return true;
+    }
+    if (callee->isDeclaration()) {
+      if (Prototypes == nullptr) {
+        return true;
+      }
+      const NativeExternalPrototype *prototype =
+          lookupNativeExternalPrototype(*Prototypes, callee->getName());
+      if (prototype == nullptr) {
+        return true;
+      }
+      return !externalPrototypeReturnsNonSecondaryInt(
+          *prototype, Abi, Module.getDataLayout().getPointerSize());
+    }
+    const SummaryRegisterFact *fact = factFor(callee, global);
+    if (fact == nullptr) {
+      return true;
+    }
+    llvm::APInt defined = normalizeMask(fact->MayBeDefinedMask, width);
+    if (defined.isZero()) {
+      return valueMayHaveRealSecondaryIntSource(boundary->Value, function,
+                                                global, width, visited);
+    }
+    if (stateMaySecondaryInt(callee, global)) {
+      return true;
+    }
+    llvm::APInt throughBits = llvm::APInt::getAllOnes(width) & ~defined;
+    llvm::APInt mayEntry = normalizeMask(fact->MayBeEntryMask, width);
+    if (!throughBits.isZero() && !mayEntry.isZero()) {
+      if (valueMayHaveRealSecondaryIntSource(boundary->Value, function,
+                                             global, width, visited)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   ExitOriginFunctionState zeroStateFor(llvm::Function &function) const {
     ExitOriginFunctionState out;
     for (const RegisterUnit *unitPtr : unitsInNameOrder(Units)) {
@@ -2743,7 +2958,8 @@ struct ExitOriginSolver {
         continue;
       }
       if (!isNonAbiClobberRegister(unit.Name) &&
-          !isFloatAbiOutputUnit(Abi, unit.Name)) {
+          !isFloatAbiOutputUnit(Abi, unit.Name) &&
+          !isSecondaryIntegerAbiOutputUnit(Abi, unit.Name)) {
         continue;
       }
       out.Registers.emplace(global, ExitOriginState{});
@@ -2768,12 +2984,15 @@ struct ExitOriginSolver {
       }
       bool nonAbiApplicable = isNonAbiClobberRegister(unit.Name);
       bool floatApplicable = isFloatAbiOutputUnit(Abi, unit.Name);
-      if (!nonAbiApplicable && !floatApplicable) {
+      bool secondaryIntApplicable =
+          isSecondaryIntegerAbiOutputUnit(Abi, unit.Name);
+      if (!nonAbiApplicable && !floatApplicable && !secondaryIntApplicable) {
         continue;
       }
       ExitOriginStaticInfo staticInfo;
       bool sourceMayNonAbi = false;
       bool sourceMayFloat = false;
+      bool sourceMaySecondaryInt = false;
       auto exitsIt = index.ExitsByGlobal.find(global);
       if (exitsIt != index.ExitsByGlobal.end()) {
         for (llvm::CallInst *node : exitsIt->second) {
@@ -2802,6 +3021,13 @@ struct ExitOriginSolver {
               sourceMayFloat = true;
             }
           }
+          if (secondaryIntApplicable && !sourceMaySecondaryInt) {
+            std::set<const llvm::Value *> visited;
+            if (valueMayHaveRealSecondaryIntSource(boundary->Value, function,
+                                                   global, width, visited)) {
+              sourceMaySecondaryInt = true;
+            }
+          }
         }
       }
       staticInfoMap[global] = staticInfo;
@@ -2815,6 +3041,11 @@ struct ExitOriginSolver {
         state.MayHaveRealFloatSource =
             staticInfo.HasExit &&
             (sourceMayFloat || !staticInfo.HasNonSelfRecursiveExit);
+      }
+      if (secondaryIntApplicable) {
+        state.MayHaveRealSecondaryIntSource =
+            staticInfo.HasExit &&
+            (sourceMaySecondaryInt || !staticInfo.HasNonSelfRecursiveExit);
       }
       out.Registers.emplace(global, state);
     }
@@ -2908,6 +3139,7 @@ struct ExitOriginSolver {
             (void)global;
             state.MayHaveRealNonAbiSource = true;
             state.MayHaveRealFloatSource = true;
+            state.MayHaveRealSecondaryIntSource = true;
           }
         }
       }
@@ -2931,7 +3163,9 @@ struct ExitOriginSolver {
         }
         bool nonAbiApplicable = isNonAbiClobberRegister(name);
         bool floatApplicable = isFloatAbiOutputUnit(Abi, name);
-        if (!nonAbiApplicable && !floatApplicable) {
+        bool secondaryIntApplicable =
+            isSecondaryIntegerAbiOutputUnit(Abi, name);
+        if (!nonAbiApplicable && !floatApplicable && !secondaryIntApplicable) {
           continue;
         }
         ExitOriginState state;
@@ -2958,6 +3192,12 @@ struct ExitOriginSolver {
               !staticInfo.HasExit ||
               (staticInfo.HasNonSelfRecursiveExit &&
                !state.MayHaveRealFloatSource);
+        }
+        if (secondaryIntApplicable) {
+          fact.ExitOnlySecondaryIntClobberOrEntry =
+              !staticInfo.HasExit ||
+              (staticInfo.HasNonSelfRecursiveExit &&
+               !state.MayHaveRealSecondaryIntSource);
         }
         fact.HasExitOriginFacts = true;
       }
@@ -3029,6 +3269,10 @@ llvm::MDNode *registerSummaryNode(llvm::LLVMContext &context,
     if (fact.ExitOnlyNonFloatClobberOrEntry) {
       fields.push_back(llvm::MDString::get(
           context, "exit_only_non_float_clobber=true"));
+    }
+    if (fact.ExitOnlySecondaryIntClobberOrEntry) {
+      fields.push_back(llvm::MDString::get(
+          context, "exit_only_secondary_int_clobber=true"));
     }
   }
   return llvm::MDNode::get(context, fields);

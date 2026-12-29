@@ -50,13 +50,6 @@ parseAArch64VectorRegisterName(llvm::StringRef name) {
 
 } // namespace
 
-// Defined in lib/abi/NativeExternalPrototype.cpp.  Maps built-in prototype
-// register names written for x86-64 (RAX/RDX) onto the active ABI's integer
-// output registers (AAPCS64 x0/x1).
-std::string mapLegacyX86ReturnRegisterForAbi(
-    llvm::StringRef registerName,
-    const std::vector<std::string> &integerOutputRegisters);
-
 std::string typeSuffix(llvm::Type &type) {
   if (auto *integerType = llvm::dyn_cast<llvm::IntegerType>(&type)) {
     return "i" + std::to_string(integerType->getBitWidth());
@@ -1123,10 +1116,21 @@ bool isLikelyNonReturnIntegerAbiOutput(const AbiFacts &abi,
   // On x86-64 SysV, RDX is listed as call-clobbered and sometimes appears in
   // ABI output metadata, but ordinary libc calls rarely return a second integer
   // value there.  Without a stronger prototype, keep it as clobber evidence.
-  // AAPCS64 has the same secondary integer output register (x1).
+  // AAPCS64 has the same secondary integer output register (x1).  i386 EDX is
+  // intentionally excluded to leave unknown-external EDX inference unchanged.
+  return isSecondaryIntegerAbiOutputUnit(abi, name) &&
+         (name == "RDX" || name == "x1");
+}
+
+bool isSecondaryIntegerAbiOutputUnit(const AbiFacts &abi,
+                                     llvm::StringRef name) {
   return abi.IntegerOutputsInOrder.size() > 1 &&
          abi.IntegerOutputsInOrder.front().UnitName != name &&
-         (name == "RDX" || name == "x1");
+         std::any_of(abi.IntegerOutputsInOrder.begin(),
+                     abi.IntegerOutputsInOrder.end(),
+                     [&](const AbiFacts::RegisterSlot &slot) {
+                       return slot.UnitName == name;
+                     });
 }
 
 std::optional<NativeSignatureSlot>

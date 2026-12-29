@@ -8840,6 +8840,302 @@ bool testFloatOutputRealZeroConstantOrFloatDefKeepsFloatReturn() {
   return ok;
 }
 
+// 次级整数 ABI 输出 RDX 的对称护栏夹具：
+// - locallyDefinedRdx=false：callee 的 RDX 出口只来自入口透传与已知外部
+//   strlen clobber（Phase 2 回退求解出 ExitOnlySecondaryIntClobberOrEntry）；
+// - locallyDefinedRdx=true：callee 同时本地常量写 RAX 与 RDX（真实 128-bit
+//   双返回，{RAX, RDX} 两个返回槽）。
+// sound=false 时正例被拦截为 caller BoundaryRead；sound=true 或真实本地写时
+// Hard 观察正常注入 callee LiveOut。
+bool runSecondaryIntRdxGuardCase(llvm::StringRef moduleName, bool sound,
+                                 bool locallyDefinedRdx,
+                                 bool expectIntercepted,
+                                 const char *liveOutMessage) {
+  llvm::LLVMContext context;
+  llvm::Module module(moduleName.str(), context);
+  module.setDataLayout("e-p:64:64");
+  attachMultiOutputTestAbi(module);
+  llvm::Type *i1 = llvm::Type::getInt1Ty(context);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::PointerType *ptrType = llvm::PointerType::get(context, 0);
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  llvm::GlobalVariable *rdx = createRegisterGlobal(module, "RDX");
+  (void)createRegisterGlobal(module, "RDI");
+  (void)createRegisterGlobal(module, "RSP");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "secondary_rdx_sink");
+  auto *condition = new llvm::GlobalVariable(
+      module, i1, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "secondary_rdx_condition");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *strlenDecl = llvm::Function::Create(
+      llvm::FunctionType::get(i64, {ptrType}, false),
+      llvm::GlobalValue::ExternalLinkage, "strlen", module);
+
+  llvm::Function *callee = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "secondary_rdx_callee",
+      module);
+  if (locallyDefinedRdx) {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", callee));
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, rdx, i64,
+        64, 0, llvm::ConstantInt::get(i64, 7), "RDX.exit.local");
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, rax, i64,
+        64, 0, llvm::ConstantInt::get(i64, 11), "RAX.exit.local");
+    builder.CreateRetVoid();
+  } else {
+    llvm::BasicBlock *entry =
+        llvm::BasicBlock::Create(context, "entry", callee);
+    llvm::BasicBlock *callBlock =
+        llvm::BasicBlock::Create(context, "call", callee);
+    llvm::BasicBlock *early =
+        llvm::BasicBlock::Create(context, "early", callee);
+    llvm::IRBuilder<> entryBuilder(entry);
+    llvm::Value *entryRdx = notdec::bin2llvm::createNativeRegisterBoundary(
+        entryBuilder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, rdx,
+        i64, 64, 0, nullptr, "RDX.entry.callee");
+    llvm::Value *take = entryBuilder.CreateLoad(i1, condition, "take");
+    entryBuilder.CreateCondBr(take, callBlock, early);
+    llvm::IRBuilder<> callBuilder(callBlock);
+    llvm::CallInst *strlenCall = callBuilder.CreateCall(
+        strlenDecl, {llvm::ConstantPointerNull::get(ptrType)});
+    notdec::bin2llvm::setNativeRegisterCallsiteId(*strlenCall, 1);
+    llvm::Value *postRdx = notdec::bin2llvm::createNativeRegisterBoundary(
+        callBuilder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallOut, rdx,
+        i64, 64, 0, entryRdx, "RDX.call_out.strlen", 1);
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        callBuilder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, rdx,
+        i64, 64, 0, postRdx, "RDX.exit.clobber");
+    callBuilder.CreateRetVoid();
+    llvm::IRBuilder<> earlyBuilder(early);
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        earlyBuilder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, rdx,
+        i64, 64, 0, entryRdx, "RDX.exit.early");
+    earlyBuilder.CreateRetVoid();
+  }
+  overrideRegisterSummaryMasks(
+      *callee, "RDX", llvm::APInt(64, 0),
+      locallyDefinedRdx ? llvm::APInt(64, 0) : llvm::APInt::getAllOnes(64),
+      llvm::APInt::getAllOnes(64));
+  if (locallyDefinedRdx) {
+    overrideRegisterSummaryMasks(*callee, "RAX", llvm::APInt(64, 0),
+                                 llvm::APInt(64, 0),
+                                 llvm::APInt::getAllOnes(64));
+  }
+
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "secondary_rdx_caller",
+      module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", caller));
+    llvm::CallInst *calleeCall = builder.CreateCall(callee);
+    notdec::bin2llvm::setNativeRegisterCallsiteId(*calleeCall, 1);
+    llvm::Value *observedRdx = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallOut, rdx, i64,
+        64, 0, llvm::ConstantInt::get(i64, 0), "RDX.call_out.callee", 1);
+    builder.CreateStore(observedRdx, sink);
+    if (locallyDefinedRdx) {
+      llvm::Value *observedRax = notdec::bin2llvm::createNativeRegisterBoundary(
+          builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallOut, rax,
+          i64, 64, 0, llvm::ConstantInt::get(i64, 0), "RAX.call_out.callee", 1);
+      builder.CreateStore(observedRax, sink);
+    }
+    builder.CreateRetVoid();
+  }
+  // caller 是根函数；把自身 primary ABI 输出标成未定义，避免根返回种子污染。
+  overrideRegisterSummaryMasks(*caller, "RAX", llvm::APInt(64, 0),
+                               llvm::APInt(64, 0), llvm::APInt(64, 0));
+
+  notdec::bin2llvm::NativeRegisterDemandOptions options;
+  options.Sound = sound;
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module, options);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  const auto *calleeFacts = functionFacts(summary, "secondary_rdx_callee");
+  const auto *callerFacts = functionFacts(summary, "secondary_rdx_caller");
+  bool ok = expect(calleeFacts != nullptr && callerFacts != nullptr,
+                   "secondary int RDX facts missing");
+  const auto *calleeRdx =
+      calleeFacts != nullptr ? registerFacts(*calleeFacts, "RDX") : nullptr;
+  const auto *callerRdx =
+      callerFacts != nullptr ? registerFacts(*callerFacts, "RDX") : nullptr;
+  const auto *calleeShape = functionShape(summary, "secondary_rdx_callee");
+  ok &= expect(calleeRdx != nullptr && callerRdx != nullptr,
+               "secondary int RDX register facts missing");
+  ok &= expect(calleeShape != nullptr,
+               "secondary int RDX callee shape missing");
+  if (expectIntercepted) {
+    ok &= expect(calleeRdx != nullptr && calleeRdx->LiveOut.isZero(),
+                 liveOutMessage);
+    ok &= expect(callerRdx != nullptr && !callerRdx->BoundaryRead.isZero(),
+                 "intercepted RDX observation did not become a caller "
+                 "boundary read");
+    ok &= expect(calleeShape != nullptr && calleeShape->Returns == 0 &&
+                     calleeShape->ReturnWidths.count("RDX") == 0,
+                 "intercepted secondary int RDX created a callee RDX return "
+                 "slot");
+  } else {
+    ok &= expect(calleeRdx != nullptr && !calleeRdx->LiveOut.isZero(),
+                 liveOutMessage);
+    if (locallyDefinedRdx) {
+      ok &= expect(calleeShape != nullptr && calleeShape->Returns == 2 &&
+                       calleeShape->ReturnWidths.count("RAX") != 0 &&
+                       calleeShape->ReturnWidths.count("RDX") != 0,
+                   "real 128-bit RDX return lost its {RAX, RDX} dual return "
+                   "slots");
+    }
+    if (locallyDefinedRdx || sound) {
+      ok &= expect(callerRdx != nullptr && callerRdx->BoundaryRead.isZero(),
+                   "RDX observation unexpectedly became a caller boundary "
+                   "read");
+    }
+  }
+  return ok && verifyOk(module,
+                        "module failed verifier after secondary int RDX "
+                        "guard test");
+}
+
+// 正例：callee 出口只来自入口透传与已知非 128-bit 外部 strlen clobber，
+// caller Hard 观察 RDX 必须被拦截为 caller BoundaryRead，不得注入 callee
+// LiveOut。
+bool testSecondaryIntRdxClobberEntryHardObservationIntercepted() {
+  return runSecondaryIntRdxGuardCase(
+      "demand-secondary-int-rdx-clobber-entry", /*sound=*/false,
+      /*locallyDefinedRdx=*/false, /*expectIntercepted=*/true,
+      "secondary int RDX clobber/entry exit was injected into callee "
+      "LiveOut");
+}
+
+// 负例 1：Sound=true 时关闭次级整数护栏，同一 Hard 观察正常注入 LiveOut。
+bool testSecondaryIntRdxClobberEntryNotInterceptedInSoundMode() {
+  return runSecondaryIntRdxGuardCase(
+      "demand-secondary-int-rdx-clobber-entry-sound", /*sound=*/true,
+      /*locallyDefinedRdx=*/false, /*expectIntercepted=*/false,
+      "sound mode lost the RDX LiveOut for the clobber/entry shape");
+}
+
+// 负例 2：callee 同时本地常量写 RAX 与 RDX（真实 128-bit 返回），Hard 观察
+// 必须正常传播进 callee LiveOut，并保留 {RAX, RDX} 双返回槽。
+bool testSecondaryIntRdxLocalDefinitionHardObservationPropagates() {
+  return runSecondaryIntRdxGuardCase(
+      "demand-secondary-int-rdx-local-definition", /*sound=*/false,
+      /*locallyDefinedRdx=*/true, /*expectIntercepted=*/false,
+      "locally defined RDX exit lost its callee LiveOut");
+}
+
+// 正例 2（Soft-only 混合路径护栏）：callee 的 RDX 既有本地定值出口（因此
+// ExitOnlySecondaryIntClobberOrEntry == false）又有入口透传出口
+// （MayBeEntry != 0）。caller 只通过间接调用 call_in 产生 Soft-only 观察时，
+// 混合路径护栏必须把 mayEntry 位拦回 caller BoundaryRead。
+bool testSecondaryIntRdxSoftOnlyMixedPathBlocked() {
+  llvm::LLVMContext context;
+  llvm::Module module("demand-secondary-int-rdx-soft-mixed", context);
+  module.setDataLayout("e-p:64:64");
+  attachMultiOutputTestAbi(module);
+  llvm::Type *i1 = llvm::Type::getInt1Ty(context);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  (void)createRegisterGlobal(module, "RAX");
+  llvm::GlobalVariable *rdx = createRegisterGlobal(module, "RDX");
+  (void)createRegisterGlobal(module, "RDI");
+  (void)createRegisterGlobal(module, "RSP");
+  auto *condition = new llvm::GlobalVariable(
+      module, i1, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "secondary_rdx_mixed_condition");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+
+  llvm::Function *callee = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "secondary_rdx_mixed_callee",
+      module);
+  {
+    llvm::BasicBlock *entry =
+        llvm::BasicBlock::Create(context, "entry", callee);
+    llvm::BasicBlock *localBlock =
+        llvm::BasicBlock::Create(context, "local", callee);
+    llvm::BasicBlock *entryExit =
+        llvm::BasicBlock::Create(context, "entry.exit", callee);
+    llvm::IRBuilder<> entryBuilder(entry);
+    llvm::Value *entryRdx = notdec::bin2llvm::createNativeRegisterBoundary(
+        entryBuilder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, rdx,
+        i64, 64, 0, nullptr, "RDX.entry.mixed");
+    llvm::Value *take = entryBuilder.CreateLoad(i1, condition, "take");
+    entryBuilder.CreateCondBr(take, localBlock, entryExit);
+    llvm::IRBuilder<> localBuilder(localBlock);
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        localBuilder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, rdx,
+        i64, 64, 0, llvm::ConstantInt::get(i64, 7), "RDX.exit.mixed.local");
+    localBuilder.CreateRetVoid();
+    llvm::IRBuilder<> passBuilder(entryExit);
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        passBuilder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, rdx,
+        i64, 64, 0, entryRdx, "RDX.exit.mixed.entry");
+    passBuilder.CreateRetVoid();
+  }
+  overrideRegisterSummaryMasks(*callee, "RDX",
+                               llvm::APInt::getAllOnes(64),
+                               llvm::APInt::getAllOnes(64),
+                               llvm::APInt::getAllOnes(64));
+
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "secondary_rdx_mixed_caller",
+      module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", caller));
+    llvm::CallInst *calleeCall = builder.CreateCall(callee);
+    notdec::bin2llvm::setNativeRegisterCallsiteId(*calleeCall, 1);
+    llvm::Value *calleeRdx = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallOut, rdx, i64,
+        64, 0, llvm::ConstantInt::get(i64, 0), "RDX.call_out.mixed.callee", 1);
+    llvm::CallInst *indirectCall = builder.CreateCall(
+        voidType, llvm::ConstantPointerNull::get(builder.getPtrTy()));
+    notdec::bin2llvm::setNativeRegisterCallsiteId(*indirectCall, 2);
+    llvm::IRBuilder<> callInBuilder(indirectCall);
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        callInBuilder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn, rdx,
+        i64, 64, 0, calleeRdx, "RDX.call_in.mixed.indirect", 2);
+    builder.CreateRetVoid();
+  }
+  overrideRegisterSummaryMasks(*caller, "RAX", llvm::APInt(64, 0),
+                               llvm::APInt(64, 0), llvm::APInt(64, 0));
+
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+  const auto *calleeFacts = functionFacts(summary, "secondary_rdx_mixed_callee");
+  const auto *callerFacts = functionFacts(summary, "secondary_rdx_mixed_caller");
+  bool ok = expect(calleeFacts != nullptr && callerFacts != nullptr,
+                   "secondary int RDX mixed-path facts missing");
+  const auto *calleeRdx =
+      calleeFacts != nullptr ? registerFacts(*calleeFacts, "RDX") : nullptr;
+  const auto *callerRdx =
+      callerFacts != nullptr ? registerFacts(*callerFacts, "RDX") : nullptr;
+  ok &= expect(calleeRdx != nullptr &&
+                   !calleeRdx->MayBeEntry.isZero(),
+               "secondary int RDX mixed callee lost MayBeEntry");
+  ok &= expect(calleeRdx != nullptr && calleeRdx->LiveOut.isZero(),
+               "soft-only mixed-path RDX observation injected callee LiveOut");
+  ok &= expect(callerRdx != nullptr && !callerRdx->BoundaryRead.isZero(),
+               "soft-only mixed-path RDX observation did not stay a caller "
+               "boundary read");
+  if (!ok) {
+    return false;
+  }
+  return verifyOk(module,
+                  "module failed verifier after secondary int RDX soft-only "
+                  "mixed-path test");
+}
+
 // 正例 1（FUN_222900 经典形态）：R10.entry 只沿 entry -> join 的条件入臂
 // 进入 mixed PHI，再由 join 的 store 观察。默认模式下 Phase 2 必须阻断它进入
 // EntryDemanded：callee/caller 都不建 R10 形参、caller 不传播 R10 读；
@@ -9497,6 +9793,10 @@ int main() {
   ok &= testSoftEntryDemandDoesNotLaunderToHardThroughAbiInput();
   ok &= testFloatOutputPureExternalClobberAndEntryDoesNotCreateFloatReturn();
   ok &= testFloatOutputRealZeroConstantOrFloatDefKeepsFloatReturn();
+  ok &= testSecondaryIntRdxClobberEntryHardObservationIntercepted();
+  ok &= testSecondaryIntRdxClobberEntryNotInterceptedInSoundMode();
+  ok &= testSecondaryIntRdxLocalDefinitionHardObservationPropagates();
+  ok &= testSecondaryIntRdxSoftOnlyMixedPathBlocked();
   ok &= testConditionalNonAbiEntryR10ContainedInClassicPhiShape();
   ok &= testConditionalNonAbiEntryR10ContainedInSelectShape();
   ok &= testUnconditionalNonAbiEntryR10KeepsParam();

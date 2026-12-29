@@ -128,6 +128,7 @@ struct SummaryRegisterFact {
   bool HasExitOriginFacts = false;
   bool ExitOnlyNonAbiClobberOrEntry = false;
   bool ExitOnlyNonFloatClobberOrEntry = false;
+  bool ExitOnlySecondaryIntClobberOrEntry = false;
 };
 
 struct FunctionSummaryFacts {
@@ -727,6 +728,16 @@ llvm::FunctionType *functionTypeForShape(llvm::LLVMContext &context,
                                          const SignatureShape &shape);
 
 bool isFloatAbiOutputUnit(const AbiFacts &abi, llvm::StringRef name);
+
+bool isSecondaryIntegerAbiOutputUnit(const AbiFacts &abi,
+                                     llvm::StringRef name);
+
+// Defined in lib/abi/NativeExternalPrototype.cpp.  Maps built-in prototype
+// register names written for x86-64 (RAX/RDX) onto the active ABI's integer
+// output registers (AAPCS64 x0/x1).
+std::string mapLegacyX86ReturnRegisterForAbi(
+    llvm::StringRef registerName,
+    const std::vector<std::string> &integerOutputRegisters);
 
 const AbiFacts::RegisterSlot *floatAbiInputSlotForUnit(const AbiFacts &abi,
                                                        llvm::StringRef name);
@@ -1497,7 +1508,9 @@ void attachLocalSsaEffectSummaryMetadata(
 // 用单调 SCC 不动点填充非 ABI 输出寄存器 / 浮点 ABI 输出寄存器的出口来源
 // 摘要：ExitOnlyNonAbiClobberOrEntry 表示该寄存器的全部 exit 值只来自入口值
 // 或非 ABI 外部 clobber；ExitOnlyNonFloatClobberOrEntry 表示浮点 ABI 输出
-// 寄存器的全部 exit 值只来自入口值或已知非浮点外部 clobber。
+// 寄存器的全部 exit 值只来自入口值或已知非浮点外部 clobber；
+// ExitOnlySecondaryIntClobberOrEntry 表示次级整数 ABI 输出寄存器的全部 exit
+// 值只来自入口值或已知不返回次级整数槽的外部 clobber。
 void populateLocalSsaExitOriginFacts(
     llvm::Module &module,
     std::map<llvm::Function *, FunctionSummaryFacts> &facts,

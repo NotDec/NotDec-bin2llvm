@@ -37,6 +37,7 @@ struct SummaryRegisterFact {
   bool HasExitOriginFacts = false;
   bool ExitOnlyNonAbiClobberOrEntry = false;
   bool ExitOnlyNonFloatClobberOrEntry = false;
+  bool ExitOnlySecondaryIntClobberOrEntry = false;
 };
 
 struct FunctionSummaryFacts {
@@ -147,6 +148,12 @@ bool truncateKnownAndDerivedNoReturnCalls(
     llvm::Module &module, const NativeExternalPrototypeMap &prototypes,
     const std::map<llvm::Function *, FunctionSummaryFacts> *facts = nullptr,
     const std::set<llvm::Function *> *extraNoReturn = nullptr);
+
+namespace demand_detail {
+std::map<llvm::Function *, FunctionSummaryFacts>
+readRegisterSummaryFacts(llvm::Module &module);
+}
+
 } // namespace notdec::bin2llvm
 
 namespace {
@@ -9854,10 +9861,14 @@ const notdec::bin2llvm::SummaryRegisterFact *localSsaRegisterFacts(
 bool localSsaReadExitOriginFacts(llvm::Function &function,
                                  llvm::StringRef registerName,
                                  bool &hasFacts, bool &onlyNonAbi,
-                                 bool &onlyNonFloat) {
+                                 bool &onlyNonFloat,
+                                 bool *onlySecondaryInt = nullptr) {
   hasFacts = false;
   onlyNonAbi = false;
   onlyNonFloat = false;
+  if (onlySecondaryInt != nullptr) {
+    *onlySecondaryInt = false;
+  }
   llvm::MDNode *metadata = function.getMetadata("notdec.register.summary");
   if (metadata == nullptr) {
     return false;
@@ -9872,6 +9883,7 @@ bool localSsaReadExitOriginFacts(llvm::Function &function,
     bool localHas = false;
     bool localNonAbi = false;
     bool localNonFloat = false;
+    bool localSecondaryInt = false;
     for (const llvm::MDOperand &field : node->operands()) {
       auto *text = llvm::dyn_cast_or_null<llvm::MDString>(field.get());
       if (text == nullptr) {
@@ -9888,12 +9900,17 @@ bool localSsaReadExitOriginFacts(llvm::Function &function,
         localNonAbi = value == "true";
       } else if (value.consume_front("exit_only_non_float_clobber=")) {
         localNonFloat = value == "true";
+      } else if (value.consume_front("exit_only_secondary_int_clobber=")) {
+        localSecondaryInt = value == "true";
       }
     }
     if (nameMatch) {
       hasFacts = localHas;
       onlyNonAbi = localNonAbi;
       onlyNonFloat = localNonFloat;
+      if (onlySecondaryInt != nullptr) {
+        *onlySecondaryInt = localSecondaryInt;
+      }
       return true;
     }
   }
@@ -10285,6 +10302,578 @@ bool testLocalSsaEffectSummaryExitOriginNonFloatClobber() {
   return ok && verifyOk(
                    module,
                    "module failed verifier after non-float exit origin test");
+}
+
+void attachExitOriginI386TestAbi(llvm::Module &module) {
+  notdec::bin2llvm::NativeAbiSpec abi;
+  abi.PrototypeName = "__exit_origin_i386_test";
+  abi.StackPointerRegister = "ESP";
+  abi.StackPointerSpace = "register";
+  for (const char *name : {"EAX", "EDX"}) {
+    notdec::bin2llvm::NativeAbiParamEntry output;
+    output.MinSize = 1;
+    output.MaxSize = 4;
+    output.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+    output.Storage.Name = name;
+    output.Storage.Space = "register";
+    abi.Outputs.push_back(output);
+    notdec::bin2llvm::NativeAbiEffect killed;
+    killed.Kind = notdec::bin2llvm::NativeAbiEffectKind::KilledByCall;
+    killed.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+    killed.Storage.Name = name;
+    killed.Storage.Space = "register";
+    abi.Effects.push_back(killed);
+  }
+  notdec::bin2llvm::attachNativeAbiMetadata(module, abi);
+}
+
+void attachExitOriginAArch64TestAbi(llvm::Module &module) {
+  notdec::bin2llvm::NativeAbiSpec abi;
+  abi.PrototypeName = "__exit_origin_aarch64_test";
+  abi.StackPointerRegister = "sp";
+  abi.StackPointerSpace = "register";
+  for (const char *name : {"x0", "x1"}) {
+    notdec::bin2llvm::NativeAbiParamEntry output;
+    output.MinSize = 1;
+    output.MaxSize = 8;
+    output.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+    output.Storage.Name = name;
+    output.Storage.Space = "register";
+    abi.Outputs.push_back(output);
+    notdec::bin2llvm::NativeAbiEffect killed;
+    killed.Kind = notdec::bin2llvm::NativeAbiEffectKind::KilledByCall;
+    killed.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+    killed.Storage.Name = name;
+    killed.Storage.Space = "register";
+    abi.Effects.push_back(killed);
+  }
+  notdec::bin2llvm::attachNativeAbiMetadata(module, abi);
+}
+
+// 次级整数 ABI 输出 RDX 的出口来源摘要：
+// 1) 正例：入口透传 + 已知不返回次级整数槽的外部 clobber → 纯 clobber/入口；
+// 2) 负例 1：本地常量定义 RDX（真实多返回）→ 非纯 clobber/入口；
+// 3) 负例 2：未知外部 clobber → 保守非纯 clobber/入口。
+bool testLocalSsaEffectSummaryExitOriginSecondaryIntClobber() {
+  llvm::LLVMContext context;
+  llvm::Module module("ssa-effect-exit-origin-secondary-int", context);
+  module.setDataLayout("e-p:64:64");
+  attachMultiOutputTestAbi(module);
+  llvm::Type *i1Type = llvm::Type::getInt1Ty(context);
+  llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  (void)createRegisterGlobal(module, "RDI");
+  (void)createRegisterGlobal(module, "RAX");
+  llvm::GlobalVariable *rdx = createRegisterGlobal(module, "RDX");
+  auto *condition = new llvm::GlobalVariable(
+      module, i1Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "secondary_int_condition");
+  llvm::Function *knownExternal = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage,
+      "exit_origin_secondary_known_ext", module);
+  llvm::Function *unknownExternal = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage,
+      "exit_origin_secondary_unknown_ext", module);
+  notdec::bin2llvm::NativeExternalPrototypeMap prototypes;
+  notdec::bin2llvm::NativeExternalPrototype knownProto;
+  knownProto.MaxReturnRegisters = 1;
+  knownProto.TypedReturn =
+      notdec::bin2llvm::NativeExternalPrototype::ValueType::I64;
+  prototypes["exit_origin_secondary_known_ext"] = knownProto;
+
+  llvm::Function *clobberFn = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "secondary_int_known_external_clobber", module);
+  {
+    llvm::BasicBlock *entry =
+        llvm::BasicBlock::Create(context, "entry", clobberFn);
+    llvm::BasicBlock *callBlock =
+        llvm::BasicBlock::Create(context, "call", clobberFn);
+    llvm::BasicBlock *early =
+        llvm::BasicBlock::Create(context, "early", clobberFn);
+    llvm::IRBuilder<> entryBuilder(entry);
+    llvm::Value *entryRdx = notdec::bin2llvm::createNativeRegisterBoundary(
+        entryBuilder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, rdx,
+        i64Type, 64, 0, nullptr, "RDX.entry");
+    llvm::Value *take = entryBuilder.CreateLoad(i1Type, condition, "take");
+    entryBuilder.CreateCondBr(take, callBlock, early);
+    llvm::IRBuilder<> callBuilder(callBlock);
+    llvm::CallInst *call = callBuilder.CreateCall(knownExternal);
+    notdec::bin2llvm::setNativeRegisterCallsiteId(*call, 1);
+    llvm::Value *postRdx = notdec::bin2llvm::createNativeRegisterBoundary(
+        callBuilder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallOut, rdx,
+        i64Type, 64, 0, entryRdx, "RDX.call_out.known", 1);
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        callBuilder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, rdx,
+        i64Type, 64, 0, postRdx, "RDX.exit.known");
+    callBuilder.CreateRetVoid();
+    llvm::IRBuilder<> earlyBuilder(early);
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        earlyBuilder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, rdx,
+        i64Type, 64, 0, entryRdx, "RDX.exit.known.early");
+    earlyBuilder.CreateRetVoid();
+  }
+
+  llvm::Function *unknownFn = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "secondary_int_unknown_external_clobber", module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", unknownFn));
+    llvm::Value *entryRdx = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, rdx,
+        i64Type, 64, 0, nullptr, "RDX.entry.unknown");
+    llvm::CallInst *call = builder.CreateCall(unknownExternal);
+    notdec::bin2llvm::setNativeRegisterCallsiteId(*call, 1);
+    llvm::Value *postRdx = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallOut, rdx,
+        i64Type, 64, 0, entryRdx, "RDX.call_out.unknown", 1);
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, rdx,
+        i64Type, 64, 0, postRdx, "RDX.exit.unknown");
+    builder.CreateRetVoid();
+  }
+
+  llvm::Function *localFn = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "secondary_int_local_constant", module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", localFn));
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, rdx,
+        i64Type, 64, 0, llvm::ConstantInt::get(i64Type, 7), "RDX.exit.local");
+    builder.CreateRetVoid();
+  }
+
+  notdec::bin2llvm::RegisterUnitMap units =
+      notdec::bin2llvm::collectRegisterUnits(module);
+  notdec::bin2llvm::AbiFacts abi =
+      notdec::bin2llvm::collectAbiFacts(module, units);
+  notdec::bin2llvm::LocalSsaEffectSummaryOptions options;
+  options.Prototypes = &prototypes;
+  std::map<llvm::Function *, notdec::bin2llvm::FunctionSummaryFacts> facts =
+      notdec::bin2llvm::computeLocalSsaEffectSummary(module, units, abi,
+                                                     options);
+
+  bool ok = true;
+  const auto *clobberRdx = localSsaRegisterFacts(
+      facts, "secondary_int_known_external_clobber", "RDX");
+  ok &= expect(clobberRdx != nullptr,
+               "secondary int known external clobber RDX facts missing");
+  if (clobberRdx != nullptr) {
+    ok &= expect(clobberRdx->HasExitOriginFacts,
+                 "secondary int known external clobber RDX missing exit "
+                 "origin facts");
+    ok &= expect(clobberRdx->ExitOnlySecondaryIntClobberOrEntry,
+                 "secondary int known external clobber RDX was not "
+                 "clobber/entry only");
+    ok &= expect(!clobberRdx->ExitOnlyNonAbiClobberOrEntry &&
+                     !clobberRdx->ExitOnlyNonFloatClobberOrEntry,
+                 "secondary int RDX set unrelated exit origin flags");
+  }
+  const auto *unknownRdx = localSsaRegisterFacts(
+      facts, "secondary_int_unknown_external_clobber", "RDX");
+  ok &= expect(unknownRdx != nullptr,
+               "secondary int unknown external RDX facts missing");
+  if (unknownRdx != nullptr) {
+    ok &= expect(unknownRdx->HasExitOriginFacts,
+                 "secondary int unknown external RDX missing exit origin "
+                 "facts");
+    ok &= expect(!unknownRdx->ExitOnlySecondaryIntClobberOrEntry,
+                 "unknown external clobber RDX was marked clobber/entry only");
+  }
+  const auto *localRdx =
+      localSsaRegisterFacts(facts, "secondary_int_local_constant", "RDX");
+  ok &= expect(localRdx != nullptr,
+               "secondary int local constant RDX facts missing");
+  if (localRdx != nullptr) {
+    ok &= expect(localRdx->HasExitOriginFacts,
+                 "secondary int local constant RDX missing exit origin facts");
+    ok &= expect(!localRdx->ExitOnlySecondaryIntClobberOrEntry,
+                 "local constant RDX was marked clobber/entry only");
+  }
+  const auto *primaryRax = localSsaRegisterFacts(
+      facts, "secondary_int_known_external_clobber", "RAX");
+  ok &= expect(primaryRax != nullptr && !primaryRax->HasExitOriginFacts,
+               "primary ABI output RAX should not carry secondary int origin "
+               "facts");
+
+  notdec::bin2llvm::attachLocalSsaEffectSummaryMetadata(
+      module, facts, units, abi, options.IgnoredRegisters);
+  auto readMetadata = [&](llvm::StringRef functionName, llvm::StringRef reg,
+                          bool &hasFacts, bool &onlyNonAbi,
+                          bool &onlyNonFloat, bool &onlySecondaryInt) {
+    llvm::Function *function = module.getFunction(functionName);
+    if (function == nullptr) {
+      return false;
+    }
+    return localSsaReadExitOriginFacts(*function, reg, hasFacts, onlyNonAbi,
+                                       onlyNonFloat, &onlySecondaryInt);
+  };
+  bool hasFacts = false;
+  bool onlyNonAbi = false;
+  bool onlyNonFloat = false;
+  bool onlySecondaryInt = false;
+  ok &= expect(readMetadata("secondary_int_known_external_clobber", "RDX",
+                            hasFacts, onlyNonAbi, onlyNonFloat,
+                            onlySecondaryInt) &&
+                   hasFacts && onlySecondaryInt && !onlyNonAbi &&
+                   !onlyNonFloat,
+               "secondary int known external clobber RDX metadata readback "
+               "mismatch");
+  ok &= expect(readMetadata("secondary_int_unknown_external_clobber", "RDX",
+                            hasFacts, onlyNonAbi, onlyNonFloat,
+                            onlySecondaryInt) &&
+                   hasFacts && !onlySecondaryInt,
+               "unknown external clobber RDX metadata readback mismatch");
+  ok &= expect(readMetadata("secondary_int_local_constant", "RDX", hasFacts,
+                            onlyNonAbi, onlyNonFloat, onlySecondaryInt) &&
+                   hasFacts && !onlySecondaryInt,
+               "local constant RDX metadata readback mismatch");
+  ok &= expect(readMetadata("secondary_int_known_external_clobber", "RAX",
+                            hasFacts, onlyNonAbi, onlyNonFloat,
+                            onlySecondaryInt) &&
+                   !hasFacts,
+               "primary RAX metadata unexpectedly has exit origin facts");
+
+  // 生产反序列化路径（NativeRegisterDemandAnalysis 的 metadata 读取端）：
+  // 确认 exit_only_secondary_int_clobber=true 被正确解析。
+  std::map<llvm::Function *, notdec::bin2llvm::FunctionSummaryFacts>
+      parsedFacts =
+          notdec::bin2llvm::demand_detail::readRegisterSummaryFacts(module);
+  const auto *parsedClobber = localSsaRegisterFacts(
+      parsedFacts, "secondary_int_known_external_clobber", "RDX");
+  ok &= expect(parsedClobber != nullptr && parsedClobber->HasExitOriginFacts &&
+                   parsedClobber->ExitOnlySecondaryIntClobberOrEntry,
+               "secondary int clobber metadata deserialization mismatch");
+  const auto *parsedUnknown = localSsaRegisterFacts(
+      parsedFacts, "secondary_int_unknown_external_clobber", "RDX");
+  ok &= expect(parsedUnknown != nullptr && parsedUnknown->HasExitOriginFacts &&
+                   !parsedUnknown->ExitOnlySecondaryIntClobberOrEntry,
+               "secondary int unknown metadata deserialization mismatch");
+
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after secondary int exit origin "
+                   "test");
+}
+
+// 负例 3：i386 32 位目标上，TypedReturn == I64 的外部函数走 EAX:EDX 双
+// 整型寄存器返回，EDX 是真实返回位，不能标记为纯 clobber/入口。
+bool testLocalSsaEffectSummaryExitOriginSecondaryIntI386I64Return() {
+  llvm::LLVMContext context;
+  llvm::Module module("ssa-effect-exit-origin-secondary-int-i386", context);
+  module.setDataLayout("e-p:32:32");
+  attachExitOriginI386TestAbi(module);
+  llvm::Type *i32Type = llvm::Type::getInt32Ty(context);
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  (void)createRegisterGlobal(module, "EAX", i32Type, 0, 4);
+  llvm::GlobalVariable *edx = createRegisterGlobal(module, "EDX", i32Type, 0, 4);
+  llvm::Function *i64External = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "exit_origin_i386_i64_ext",
+      module);
+  notdec::bin2llvm::NativeExternalPrototypeMap prototypes;
+  notdec::bin2llvm::NativeExternalPrototype i64Proto;
+  i64Proto.MaxReturnRegisters = 1;
+  i64Proto.TypedReturn =
+      notdec::bin2llvm::NativeExternalPrototype::ValueType::I64;
+  prototypes["exit_origin_i386_i64_ext"] = i64Proto;
+
+  llvm::Function *fn = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "secondary_int_i386_i64_return", module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", fn));
+    llvm::Value *entryEdx = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, edx,
+        i32Type, 32, 0, nullptr, "EDX.entry");
+    llvm::CallInst *call = builder.CreateCall(i64External);
+    notdec::bin2llvm::setNativeRegisterCallsiteId(*call, 1);
+    llvm::Value *postEdx = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallOut, edx,
+        i32Type, 32, 0, entryEdx, "EDX.call_out", 1);
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, edx,
+        i32Type, 32, 0, postEdx, "EDX.exit");
+    builder.CreateRetVoid();
+  }
+
+  notdec::bin2llvm::RegisterUnitMap units =
+      notdec::bin2llvm::collectRegisterUnits(module);
+  notdec::bin2llvm::AbiFacts abi =
+      notdec::bin2llvm::collectAbiFacts(module, units);
+  notdec::bin2llvm::LocalSsaEffectSummaryOptions options;
+  options.Prototypes = &prototypes;
+  std::map<llvm::Function *, notdec::bin2llvm::FunctionSummaryFacts> facts =
+      notdec::bin2llvm::computeLocalSsaEffectSummary(module, units, abi,
+                                                     options);
+
+  bool ok = true;
+  const auto *edxFact =
+      localSsaRegisterFacts(facts, "secondary_int_i386_i64_return", "EDX");
+  ok &= expect(edxFact != nullptr, "i386 secondary int EDX facts missing");
+  if (edxFact != nullptr) {
+    ok &= expect(edxFact->HasExitOriginFacts,
+                 "i386 secondary int EDX missing exit origin facts");
+    ok &= expect(!edxFact->ExitOnlySecondaryIntClobberOrEntry,
+                 "i386 I64 external return EDX was marked clobber/entry only");
+  }
+
+  notdec::bin2llvm::attachLocalSsaEffectSummaryMetadata(
+      module, facts, units, abi, options.IgnoredRegisters);
+  llvm::Function *rewritten =
+      module.getFunction("secondary_int_i386_i64_return");
+  bool hasFacts = false;
+  bool onlyNonAbi = false;
+  bool onlyNonFloat = false;
+  bool onlySecondaryInt = true;
+  ok &= expect(rewritten != nullptr &&
+                   localSsaReadExitOriginFacts(*rewritten, "EDX", hasFacts,
+                                               onlyNonAbi, onlyNonFloat,
+                                               &onlySecondaryInt) &&
+                   hasFacts && !onlySecondaryInt,
+               "i386 I64 external return EDX metadata readback mismatch");
+
+  return ok &&
+         verifyOk(module,
+                  "module failed verifier after i386 secondary int exit origin "
+                  "test");
+}
+
+// 负例 4：AArch64 上内置 __divti3 的 ReturnSlots 写的是旧 x86 名
+// {RAX, RDX}，必须映射为活动 ABI 的 {x0, x1} 后再判断；x1 是真实返回的
+// 次级整数寄存器，不能标记为纯 clobber/入口。
+bool testLocalSsaEffectSummaryExitOriginSecondaryIntAArch64DivTi3Return() {
+  llvm::LLVMContext context;
+  llvm::Module module("ssa-effect-exit-origin-secondary-int-aarch64", context);
+  module.setDataLayout("e-p:64:64");
+  attachExitOriginAArch64TestAbi(module);
+  llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  (void)createRegisterGlobal(module, "x0");
+  llvm::GlobalVariable *x1 = createRegisterGlobal(module, "x1");
+  llvm::Function *divti3 = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "__divti3", module);
+  llvm::Function *fn = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "secondary_int_aarch64_divti3_return", module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", fn));
+    llvm::Value *entryX1 = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, x1,
+        i64Type, 64, 0, nullptr, "x1.entry.aarch64");
+    llvm::CallInst *call = builder.CreateCall(divti3);
+    notdec::bin2llvm::setNativeRegisterCallsiteId(*call, 1);
+    llvm::Value *postX1 = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallOut, x1,
+        i64Type, 64, 0, entryX1, "x1.call_out.divti3", 1);
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, x1,
+        i64Type, 64, 0, postX1, "x1.exit.aarch64");
+    builder.CreateRetVoid();
+  }
+
+  notdec::bin2llvm::RegisterUnitMap units =
+      notdec::bin2llvm::collectRegisterUnits(module);
+  notdec::bin2llvm::AbiFacts abi =
+      notdec::bin2llvm::collectAbiFacts(module, units);
+  notdec::bin2llvm::LocalSsaEffectSummaryOptions options;
+  options.Prototypes = &notdec::bin2llvm::defaultNativeExternalPrototypes();
+  std::map<llvm::Function *, notdec::bin2llvm::FunctionSummaryFacts> facts =
+      notdec::bin2llvm::computeLocalSsaEffectSummary(module, units, abi,
+                                                     options);
+
+  bool ok = true;
+  const auto *x1Fact = localSsaRegisterFacts(
+      facts, "secondary_int_aarch64_divti3_return", "x1");
+  ok &= expect(x1Fact != nullptr, "AArch64 __divti3 x1 facts missing");
+  if (x1Fact != nullptr) {
+    ok &= expect(x1Fact->HasExitOriginFacts,
+                 "AArch64 __divti3 x1 missing exit origin facts");
+    ok &= expect(!x1Fact->ExitOnlySecondaryIntClobberOrEntry,
+                 "AArch64 __divti3 x1 was marked clobber/entry only after "
+                 "RDX->x1 mapping");
+  }
+  return ok &&
+         verifyOk(module,
+                  "module failed verifier after AArch64 secondary int exit "
+                  "origin test");
+}
+
+// 负例 5：只有 arity、没有 TypedReturn / ReturnSlots 的外部原型（默认
+// MaxReturnRegisters == 1）返回值是否占次级整数槽未知，必须保守视为可能。
+bool testLocalSsaEffectSummaryExitOriginSecondaryIntArityOnlyPrototype() {
+  llvm::LLVMContext context;
+  llvm::Module module("ssa-effect-exit-origin-secondary-int-arity", context);
+  module.setDataLayout("e-p:64:64");
+  attachMultiOutputTestAbi(module);
+  llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  (void)createRegisterGlobal(module, "RDI");
+  (void)createRegisterGlobal(module, "RAX");
+  llvm::GlobalVariable *rdx = createRegisterGlobal(module, "RDX");
+  llvm::Function *arityExternal = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage,
+      "exit_origin_secondary_arity_ext", module);
+  notdec::bin2llvm::NativeExternalPrototypeMap prototypes;
+  notdec::bin2llvm::NativeExternalPrototype arityProto;
+  arityProto.FixedArgs = 1;
+  prototypes["exit_origin_secondary_arity_ext"] = arityProto;
+
+  llvm::Function *fn = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "secondary_int_arity_only_external", module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", fn));
+    llvm::Value *entryRdx = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, rdx,
+        i64Type, 64, 0, nullptr, "RDX.entry.arity");
+    llvm::CallInst *call = builder.CreateCall(arityExternal);
+    notdec::bin2llvm::setNativeRegisterCallsiteId(*call, 1);
+    llvm::Value *postRdx = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallOut, rdx,
+        i64Type, 64, 0, entryRdx, "RDX.call_out.arity", 1);
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, rdx,
+        i64Type, 64, 0, postRdx, "RDX.exit.arity");
+    builder.CreateRetVoid();
+  }
+
+  notdec::bin2llvm::RegisterUnitMap units =
+      notdec::bin2llvm::collectRegisterUnits(module);
+  notdec::bin2llvm::AbiFacts abi =
+      notdec::bin2llvm::collectAbiFacts(module, units);
+  notdec::bin2llvm::LocalSsaEffectSummaryOptions options;
+  options.Prototypes = &prototypes;
+  std::map<llvm::Function *, notdec::bin2llvm::FunctionSummaryFacts> facts =
+      notdec::bin2llvm::computeLocalSsaEffectSummary(module, units, abi,
+                                                     options);
+
+  bool ok = true;
+  ok &= expect(arityProto.MaxReturnRegisters == 1 &&
+                   !arityProto.TypedReturn.has_value() &&
+                   arityProto.ReturnSlots.empty(),
+               "arity-only prototype fixture lost its default shape");
+  const auto *rdxFact = localSsaRegisterFacts(
+      facts, "secondary_int_arity_only_external", "RDX");
+  ok &= expect(rdxFact != nullptr,
+               "arity-only external prototype RDX facts missing");
+  if (rdxFact != nullptr) {
+    ok &= expect(rdxFact->HasExitOriginFacts,
+                 "arity-only external prototype missing exit origin facts");
+    ok &= expect(!rdxFact->ExitOnlySecondaryIntClobberOrEntry,
+                 "arity-only external prototype was marked clobber/entry only");
+  }
+  return ok &&
+         verifyOk(module,
+                  "module failed verifier after arity-only secondary int exit "
+                  "origin test");
+}
+
+// 正例 4：NoReturn / MaxReturnRegisters == 0 的外部原型明确不返回次级整数
+// 槽，出口应标记为纯 clobber/入口。
+bool testLocalSsaEffectSummaryExitOriginSecondaryIntNoReturnPrototype() {
+  llvm::LLVMContext context;
+  llvm::Module module("ssa-effect-exit-origin-secondary-int-noreturn", context);
+  module.setDataLayout("e-p:64:64");
+  attachMultiOutputTestAbi(module);
+  llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  (void)createRegisterGlobal(module, "RDI");
+  (void)createRegisterGlobal(module, "RAX");
+  llvm::GlobalVariable *rdx = createRegisterGlobal(module, "RDX");
+  llvm::Function *noReturnExternal = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage,
+      "exit_origin_secondary_noreturn_ext", module);
+  llvm::Function *zeroReturnExternal = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage,
+      "exit_origin_secondary_zero_return_ext", module);
+  notdec::bin2llvm::NativeExternalPrototypeMap prototypes;
+  notdec::bin2llvm::NativeExternalPrototype noReturnProto;
+  noReturnProto.NoReturn = true;
+  prototypes["exit_origin_secondary_noreturn_ext"] = noReturnProto;
+  notdec::bin2llvm::NativeExternalPrototype zeroReturnProto;
+  zeroReturnProto.MaxReturnRegisters = 0;
+  prototypes["exit_origin_secondary_zero_return_ext"] = zeroReturnProto;
+
+  auto buildClobberFn = [&](llvm::StringRef functionName,
+                            llvm::Function *external) {
+    llvm::Function *fn = llvm::Function::Create(
+        voidType, llvm::GlobalValue::InternalLinkage, functionName, module);
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", fn));
+    std::string entryName = (functionName + ".RDX.entry").str();
+    std::string callOutName = (functionName + ".RDX.call_out").str();
+    std::string exitName = (functionName + ".RDX.exit").str();
+    llvm::Value *entryRdx = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, rdx,
+        i64Type, 64, 0, nullptr, entryName);
+    llvm::CallInst *call = builder.CreateCall(external);
+    notdec::bin2llvm::setNativeRegisterCallsiteId(*call, 1);
+    llvm::Value *postRdx = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallOut, rdx,
+        i64Type, 64, 0, entryRdx, callOutName, 1);
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, rdx,
+        i64Type, 64, 0, postRdx, exitName);
+    builder.CreateRetVoid();
+    return fn;
+  };
+  (void)buildClobberFn("secondary_int_noreturn_external", noReturnExternal);
+  (void)buildClobberFn("secondary_int_zero_return_external",
+                       zeroReturnExternal);
+
+  notdec::bin2llvm::RegisterUnitMap units =
+      notdec::bin2llvm::collectRegisterUnits(module);
+  notdec::bin2llvm::AbiFacts abi =
+      notdec::bin2llvm::collectAbiFacts(module, units);
+  notdec::bin2llvm::LocalSsaEffectSummaryOptions options;
+  options.Prototypes = &prototypes;
+  std::map<llvm::Function *, notdec::bin2llvm::FunctionSummaryFacts> facts =
+      notdec::bin2llvm::computeLocalSsaEffectSummary(module, units, abi,
+                                                     options);
+
+  bool ok = true;
+  ok &= expect(noReturnProto.NoReturn &&
+                   noReturnProto.MaxReturnRegisters == 1,
+               "NoReturn prototype fixture lost its default shape");
+  ok &= expect(!zeroReturnProto.NoReturn &&
+                   zeroReturnProto.MaxReturnRegisters == 0,
+               "MaxReturnRegisters==0 prototype fixture lost its shape");
+  const auto *noReturnRdx = localSsaRegisterFacts(
+      facts, "secondary_int_noreturn_external", "RDX");
+  ok &= expect(noReturnRdx != nullptr, "NoReturn external RDX facts missing");
+  if (noReturnRdx != nullptr) {
+    ok &= expect(noReturnRdx->HasExitOriginFacts,
+                 "NoReturn external RDX missing exit origin facts");
+    ok &= expect(noReturnRdx->ExitOnlySecondaryIntClobberOrEntry,
+                 "NoReturn external RDX was not marked clobber/entry only");
+  }
+  const auto *zeroReturnRdx = localSsaRegisterFacts(
+      facts, "secondary_int_zero_return_external", "RDX");
+  ok &= expect(zeroReturnRdx != nullptr,
+               "MaxReturnRegisters==0 external RDX facts missing");
+  if (zeroReturnRdx != nullptr) {
+    ok &= expect(zeroReturnRdx->HasExitOriginFacts,
+                 "MaxReturnRegisters==0 external RDX missing exit origin "
+                 "facts");
+    ok &= expect(zeroReturnRdx->ExitOnlySecondaryIntClobberOrEntry,
+                 "MaxReturnRegisters==0 external RDX was not marked "
+                 "clobber/entry only");
+  }
+  return ok &&
+         verifyOk(module,
+                  "module failed verifier after NoReturn secondary int exit "
+                  "origin test");
 }
 
 bool testKnownVarArgTailDropsTrailingConsumedLocal() {
@@ -13732,6 +14321,11 @@ int main() {
   ok &= testLocalSsaEffectSummaryDeepMutuallyRecursiveSccConverges();
   ok &= testLocalSsaEffectSummaryExitOriginNonAbiClobber();
   ok &= testLocalSsaEffectSummaryExitOriginNonFloatClobber();
+  ok &= testLocalSsaEffectSummaryExitOriginSecondaryIntClobber();
+  ok &= testLocalSsaEffectSummaryExitOriginSecondaryIntI386I64Return();
+  ok &= testLocalSsaEffectSummaryExitOriginSecondaryIntAArch64DivTi3Return();
+  ok &= testLocalSsaEffectSummaryExitOriginSecondaryIntArityOnlyPrototype();
+  ok &= testLocalSsaEffectSummaryExitOriginSecondaryIntNoReturnPrototype();
   ok &= testKnownVarArgTailDropsTrailingConsumedLocal();
   ok &= testKnownVarArgTailKeepsConsumedLocalBeforeNewTail();
   ok &= testKnownVarArgTailKeepsIndependentComputedValue();

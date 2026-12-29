@@ -405,7 +405,8 @@ DemandAnalyzer::DemandAnalyzer(llvm::Module &module, const NativeRegisterDemandO
       bool applicable =
           (Abi.InternalReturnRegisters.count(name) == 0 &&
            Abi.Outputs.count(name) == 0) ||
-          isFloatAbiOutputUnit(Abi, name);
+          isFloatAbiOutputUnit(Abi, name) ||
+          isSecondaryIntegerAbiOutputUnit(Abi, name);
       if (applicable && !fact.HasExitOriginFacts) {
         missingExitOriginFacts = true;
         break;
@@ -2860,6 +2861,42 @@ void DemandAnalyzer::processCallOut(llvm::CallInst *node,
             BoundaryRead[caller][info.Global] |= blockedSoftFloat;
           }
           llvm::APInt accepted = hardWriteBits | allowedSoftFloat;
+          if (!accepted.isZero()) {
+            auto boundaryIt = BoundaryRead.find(caller);
+            if (boundaryIt != BoundaryRead.end()) {
+              auto regIt = boundaryIt->second.find(info.Global);
+              if (regIt != boundaryIt->second.end() &&
+                  regIt->second.getBitWidth() == width) {
+                regIt->second &= ~accepted;
+              }
+            }
+          }
+        }
+      } else if (!Options.Sound &&
+                 Options.PinnedSignatures.count(callee->getName().str()) ==
+                     0 &&
+                 isSecondaryIntegerAbiOutputUnit(Abi, calleeUnitName)) {
+        if (calleeFact != nullptr &&
+            calleeFact->ExitOnlySecondaryIntClobberOrEntry) {
+          // 次级整数 ABI 输出槽护栏 A：callee 出口只来自入口/已知不返回
+          // 次级整数槽的外部 clobber，整段拦截为 caller 边界读，绝不给
+          // 纯 clobber/入口透传函数伪造 {i64,i64}/{i32,i32} 返回。
+          BoundaryRead[caller][info.Global] |= writeBits;
+        } else {
+          llvm::APInt allowedSoftSecondary = softOnlyWriteBits & ~mayEntry;
+          llvm::APInt blockedSoftSecondary = softOnlyWriteBits & mayEntry;
+          if (!hardWriteBits.isZero()) {
+            addLiveOut(callee, info.Global, hardWriteBits,
+                       /*incomingHard=*/true);
+          }
+          if (!allowedSoftSecondary.isZero()) {
+            addLiveOut(callee, info.Global, allowedSoftSecondary,
+                       /*incomingHard=*/false);
+          }
+          if (!blockedSoftSecondary.isZero()) {
+            BoundaryRead[caller][info.Global] |= blockedSoftSecondary;
+          }
+          llvm::APInt accepted = hardWriteBits | allowedSoftSecondary;
           if (!accepted.isZero()) {
             auto boundaryIt = BoundaryRead.find(caller);
             if (boundaryIt != BoundaryRead.end()) {

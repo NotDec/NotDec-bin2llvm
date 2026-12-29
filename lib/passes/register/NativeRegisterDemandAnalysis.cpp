@@ -147,6 +147,8 @@ readRegisterSummaryFacts(llvm::Module &module) {
             fact.ExitOnlyNonAbiClobberOrEntry = value == "true";
           } else if (value.consume_front("exit_only_non_float_clobber=")) {
             fact.ExitOnlyNonFloatClobberOrEntry = value == "true";
+          } else if (value.consume_front("exit_only_secondary_int_clobber=")) {
+            fact.ExitOnlySecondaryIntClobberOrEntry = value == "true";
           }
         }
         if (!name.empty()) {
