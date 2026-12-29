@@ -1283,6 +1283,7 @@ void InterfaceRewriter::finalize() {
     dieOptions.ForcedInternalAbiFunctions =
         &Options.ForcedInternalAbiFunctions;
     dieOptions.PinnedFunctionNames = &pinnedNames;
+    dieOptions.AbiOutputRegisters = &Abi.InternalReturnRegisters;
     const DeadInterfaceEliminationSummary dieSummary =
         runDeadInterfaceElimination(Module, dieOptions,
                                     runInterfaceSimplification);

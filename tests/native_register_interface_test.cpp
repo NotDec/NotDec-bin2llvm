@@ -38,6 +38,7 @@ struct DeadInterfaceEliminationOptions {
   const std::set<std::string> *ForcedExternalAbiFunctions = nullptr;
   const std::set<std::string> *ForcedInternalAbiFunctions = nullptr;
   const std::set<std::string> *PinnedFunctionNames = nullptr;
+  const std::set<std::string> *AbiOutputRegisters = nullptr;
   unsigned MaxRounds = 8;
 };
 
@@ -15772,6 +15773,465 @@ bool testDeadInterfaceEliminationDirectReturnStructCallFBeforeG() {
   return testDeadInterfaceDirectReturnStructCallOrder(false);
 }
 
+// 构造单标量 i64 返回的内部 callee 与调用者：returnUnit 非空时挂单项
+// !notdec.register.returns；observeReturn 为真时调用点观测返回值。
+bool runDeadInterfaceNonAbiScalarReturnCase(
+    const std::string &suffix, const std::string &calleeName,
+    const char *returnUnit, bool observeReturn, bool sound,
+    const std::set<std::string> *abiOutputRegisters, bool expectPruned) {
+  llvm::LLVMContext context;
+  llvm::Module module("die-non-abi-scalar-" + suffix, context);
+  module.setDataLayout("e-p:64:64");
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *voidType = llvm::Type::getVoidTy(context);
+  const std::string callerName = "die_non_abi_scalar_caller_" + suffix;
+  llvm::GlobalVariable *r9 = createRegisterGlobal(module, "R9");
+  (void)createRegisterGlobal(module, "RAX");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "die_non_abi_scalar_sink_" + suffix);
+
+  llvm::Function *callee = llvm::Function::Create(
+      llvm::FunctionType::get(i64Type, {i64Type}, false),
+      llvm::GlobalValue::InternalLinkage, calleeName, module);
+  llvm::BasicBlock *calleeEntry =
+      llvm::BasicBlock::Create(context, "entry", callee);
+  llvm::IRBuilder<> calleeBuilder(calleeEntry);
+  llvm::Value *r9Value = loadRegister(calleeBuilder, r9, "R9", "r9.value");
+  llvm::Value *result =
+      calleeBuilder.CreateAdd(r9Value, callee->getArg(0), "result");
+  calleeBuilder.CreateRet(result);
+  if (returnUnit != nullptr) {
+    callee->setMetadata(
+        "notdec.register.returns",
+        makeRegisterInterfaceMetadataNode(
+            context, {{0, 0, returnUnit, 0, 64}}));
+  }
+
+  llvm::Function *caller = llvm::Function::Create(
+      llvm::FunctionType::get(voidType, {}, false),
+      llvm::GlobalValue::ExternalLinkage, callerName, module);
+  llvm::BasicBlock *callerEntry =
+      llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::IRBuilder<> callerBuilder(callerEntry);
+  llvm::CallInst *call = callerBuilder.CreateCall(
+      callee, {llvm::ConstantInt::get(i64Type, 5)}, "callee.ret");
+  if (observeReturn) {
+    callerBuilder.CreateStore(call, sink);
+  }
+  callerBuilder.CreateRetVoid();
+
+  notdec::bin2llvm::DeadInterfaceEliminationOptions options;
+  options.Sound = sound;
+  options.AbiOutputRegisters = abiOutputRegisters;
+  notdec::bin2llvm::DeadInterfaceEliminationSummary summary =
+      notdec::bin2llvm::runDeadInterfaceElimination(
+          module, options, runDeadInterfaceSimplify);
+
+  callee = module.getFunction(calleeName);
+  caller = module.getFunction(callerName);
+  bool ok = expect(callee != nullptr && caller != nullptr,
+                   "non-ABI scalar callee/caller missing");
+  if (!ok) {
+    return false;
+  }
+  llvm::Type *expectedRet = expectPruned ? voidType : i64Type;
+  ok &= expect(
+      callee->getReturnType() == expectedRet,
+      expectPruned
+          ? "unused non-ABI scalar return was not pruned to void"
+          : "guarded non-ABI scalar return was pruned to void unexpectedly");
+  llvm::MDNode *returnsMd = callee->getMetadata("notdec.register.returns");
+  if (expectPruned) {
+    ok &= expect(returnsMd == nullptr,
+                 "pruned scalar return left stale returns metadata");
+    ok &= expect(summary.DeadScalarReturnsRemoved == 1 &&
+                     summary.DeadReturnFieldsRemoved == 0,
+                 "pruned non-ABI scalar return was not counted in "
+                 "DeadScalarReturnsRemoved");
+    ok &= expect(!functionHasRegisterRead(*callee, r9),
+                 "dead @R9 register read survived void pruning");
+  } else {
+    ok &= expect(summary.DeadScalarReturnsRemoved == 0 &&
+                     summary.DeadReturnFieldsRemoved == 0,
+                 "guarded non-ABI scalar return was counted as removed");
+    if (returnUnit != nullptr) {
+      ok &= expect(returnsMd != nullptr,
+                   "guarded scalar return lost its returns metadata");
+    }
+  }
+  llvm::CallBase *newCall = findCallTo(*caller, calleeName);
+  ok &= expect(newCall != nullptr && newCall->getType() == expectedRet,
+               expectPruned
+                   ? "caller call was not updated to void"
+                   : "caller call return type changed unexpectedly");
+  return ok &&
+          verifyOk(module,
+                   "module failed verifier after non-ABI scalar return test");
+}
+
+// 正例：非变参内部函数返回 i64，returns 元数据为 ABI 外寄存器 R9，全部
+// 调用点未使用返回值 -> 裁为 void。负例：ABI 输出寄存器 RAX、存在活跃
+// 观测者、缺失元数据、Sound=true、未提供/空 AbiOutputRegisters 均保持 i64。
+bool testDeadInterfaceEliminationPrunesDeadNonAbiScalarReturn() {
+  std::set<std::string> abiOutputs{"RAX", "RDX", "ZMM0"};
+  std::set<std::string> emptyAbiOutputs;
+  bool ok = runDeadInterfaceNonAbiScalarReturnCase(
+      "prune", "die_non_abi_scalar_callee", "R9", /*observeReturn=*/false,
+      /*sound=*/false, &abiOutputs,
+      /*expectPruned=*/true);
+  ok &= runDeadInterfaceNonAbiScalarReturnCase(
+      "keep_abi", "die_non_abi_keep_abi", "RAX", false, false, &abiOutputs,
+      false);
+  ok &= runDeadInterfaceNonAbiScalarReturnCase(
+      "keep_observed", "die_non_abi_keep_observed", "R9", true, false,
+      &abiOutputs,
+      false);
+  ok &= runDeadInterfaceNonAbiScalarReturnCase(
+      "keep_missing_md", "die_non_abi_keep_missing_md", nullptr, false, false,
+      &abiOutputs, false);
+  ok &= runDeadInterfaceNonAbiScalarReturnCase(
+      "keep_sound", "die_non_abi_keep_sound", "R9", false, true, &abiOutputs,
+      false);
+  ok &= runDeadInterfaceNonAbiScalarReturnCase(
+      "keep_no_abi", "die_non_abi_keep_no_abi", "R9", false, false, nullptr,
+      false);
+  // 负例 A：空 ABI 输出集合（模拟无 !notdec.abi 模块）+ ABI 输出 RAX。
+  ok &= runDeadInterfaceNonAbiScalarReturnCase(
+      "keep_empty_abi", "die_non_abi_keep_empty_abi", "RAX", false, false,
+      &emptyAbiOutputs, false);
+  return ok;
+}
+
+llvm::Metadata *scalarReturnIntMetadata(llvm::LLVMContext &context,
+                                        int64_t value) {
+  return llvm::ConstantAsMetadata::get(llvm::ConstantInt::getSigned(
+      llvm::Type::getInt32Ty(context), value));
+}
+
+// 构造自定义（可能 malformed）!notdec.register.returns 的单标量返回内部
+// callee；除显式附加的 metadata 外一切正常，调用点丢弃返回值。
+bool runDeadInterfaceMalformedScalarReturnCase(
+    const std::string &suffix, const std::string &calleeName,
+    bool vectorReturn,
+    const std::function<void(llvm::Function &, llvm::LLVMContext &)>
+        &attachReturnsMetadata,
+    bool expectPruned) {
+  llvm::LLVMContext context;
+  llvm::Module module("die-malformed-scalar-" + suffix, context);
+  module.setDataLayout("e-p:64:64");
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *voidType = llvm::Type::getVoidTy(context);
+  llvm::Type *returnType = i64Type;
+  if (vectorReturn) {
+    returnType = llvm::FixedVectorType::get(i64Type, 2);
+  }
+  (void)createRegisterGlobal(module, "R9");
+  (void)createRegisterGlobal(module, "RAX");
+
+  llvm::Function *callee = llvm::Function::Create(
+      llvm::FunctionType::get(returnType, {}, false),
+      llvm::GlobalValue::InternalLinkage, calleeName, module);
+  llvm::BasicBlock *calleeEntry =
+      llvm::BasicBlock::Create(context, "entry", callee);
+  llvm::IRBuilder<> calleeBuilder(calleeEntry);
+  calleeBuilder.CreateRet(llvm::Constant::getNullValue(returnType));
+  attachReturnsMetadata(*callee, context);
+
+  const std::string callerName = "die_malformed_caller_" + suffix;
+  llvm::Function *caller = llvm::Function::Create(
+      llvm::FunctionType::get(voidType, {}, false),
+      llvm::GlobalValue::ExternalLinkage, callerName, module);
+  llvm::BasicBlock *callerEntry =
+      llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::IRBuilder<> callerBuilder(callerEntry);
+  callerBuilder.CreateCall(callee);
+  callerBuilder.CreateRetVoid();
+
+  std::set<std::string> abiOutputs{"RAX", "RDX", "ZMM0"};
+  notdec::bin2llvm::DeadInterfaceEliminationOptions options;
+  options.AbiOutputRegisters = &abiOutputs;
+  notdec::bin2llvm::DeadInterfaceEliminationSummary summary =
+      notdec::bin2llvm::runDeadInterfaceElimination(
+          module, options, runDeadInterfaceSimplify);
+
+  callee = module.getFunction(calleeName);
+  caller = module.getFunction(callerName);
+  bool ok = expect(callee != nullptr && caller != nullptr,
+                   "malformed scalar callee/caller missing");
+  if (!ok) {
+    return false;
+  }
+  llvm::Type *expectedRet = expectPruned ? voidType : returnType;
+  ok &= expect(callee->getReturnType() == expectedRet,
+               "malformed scalar returns metadata was accepted");
+  if (expectPruned) {
+    ok &= expect(summary.DeadScalarReturnsRemoved == 1 &&
+                     summary.DeadReturnFieldsRemoved == 0,
+                 "malformed scalar prune count mismatch");
+  } else {
+    ok &= expect(summary.DeadScalarReturnsRemoved == 0 &&
+                     summary.DeadReturnFieldsRemoved == 0,
+                 "malformed scalar return was counted as removed");
+  }
+  llvm::CallBase *newCall = findCallTo(*caller, calleeName);
+  ok &= expect(
+      newCall != nullptr && newCall->getType() == expectedRet,
+      "malformed scalar caller call return type changed unexpectedly");
+  return ok &&
+         verifyOk(module,
+                  "module failed verifier after malformed scalar return test");
+}
+
+// 负例 B：3-operand entry、空 unit 字符串、小写 "rax"、非整型返回类型，
+// 以及 kind/fieldIndex/offset/size 非法或模块内不存在的 unit 都必须保守保留。
+bool testDeadInterfaceEliminationRejectsMalformedScalarReturnMetadata() {
+  auto attachEntry =
+      [](llvm::Function &callee, llvm::LLVMContext &context,
+         std::initializer_list<llvm::Metadata *> fields) {
+        llvm::MDNode *entry = llvm::MDNode::get(
+            context,
+            llvm::ArrayRef<llvm::Metadata *>(fields.begin(), fields.size()));
+        callee.setMetadata("notdec.register.returns",
+                           llvm::MDNode::get(context, {entry}));
+      };
+  bool ok = runDeadInterfaceMalformedScalarReturnCase(
+      "three_operands", "die_malformed_three_operands", false,
+      [&](llvm::Function &callee, llvm::LLVMContext &context) {
+        attachEntry(callee, context,
+                    {scalarReturnIntMetadata(context, 0),
+                     scalarReturnIntMetadata(context, 0),
+                     llvm::MDString::get(context, "R9")});
+      },
+      false);
+  ok &= runDeadInterfaceMalformedScalarReturnCase(
+      "empty_unit", "die_malformed_empty_unit", false,
+      [&](llvm::Function &callee, llvm::LLVMContext &context) {
+        attachEntry(callee, context,
+                    {scalarReturnIntMetadata(context, 0),
+                     scalarReturnIntMetadata(context, 0),
+                     llvm::MDString::get(context, ""),
+                     scalarReturnIntMetadata(context, 0),
+                     scalarReturnIntMetadata(context, 64)});
+      },
+      false);
+  ok &= runDeadInterfaceMalformedScalarReturnCase(
+      "lowercase_rax", "die_malformed_lowercase_rax", false,
+      [&](llvm::Function &callee, llvm::LLVMContext &context) {
+        attachEntry(callee, context,
+                    {scalarReturnIntMetadata(context, 0),
+                     scalarReturnIntMetadata(context, 0),
+                     llvm::MDString::get(context, "rax"),
+                     scalarReturnIntMetadata(context, 0),
+                     scalarReturnIntMetadata(context, 64)});
+      },
+      false);
+  ok &= runDeadInterfaceMalformedScalarReturnCase(
+      "vector_return", "die_malformed_vector_return", /*vectorReturn=*/true,
+      [&](llvm::Function &callee, llvm::LLVMContext &context) {
+        attachEntry(callee, context,
+                    {scalarReturnIntMetadata(context, 0),
+                     scalarReturnIntMetadata(context, 0),
+                     llvm::MDString::get(context, "R9"),
+                     scalarReturnIntMetadata(context, 0),
+                     scalarReturnIntMetadata(context, 64)});
+      },
+      false);
+  ok &= runDeadInterfaceMalformedScalarReturnCase(
+      "wrong_kind", "die_malformed_wrong_kind", false,
+      [&](llvm::Function &callee, llvm::LLVMContext &context) {
+        attachEntry(callee, context,
+                    {scalarReturnIntMetadata(context, 0),
+                     scalarReturnIntMetadata(context, 1),
+                     llvm::MDString::get(context, "R9"),
+                     scalarReturnIntMetadata(context, 0),
+                     scalarReturnIntMetadata(context, 64)});
+      },
+      false);
+  ok &= runDeadInterfaceMalformedScalarReturnCase(
+      "wrong_field_index", "die_malformed_wrong_field_index", false,
+      [&](llvm::Function &callee, llvm::LLVMContext &context) {
+        attachEntry(callee, context,
+                    {scalarReturnIntMetadata(context, 1),
+                     scalarReturnIntMetadata(context, 0),
+                     llvm::MDString::get(context, "R9"),
+                     scalarReturnIntMetadata(context, 0),
+                     scalarReturnIntMetadata(context, 64)});
+      },
+      false);
+  ok &= runDeadInterfaceMalformedScalarReturnCase(
+      "negative_offset", "die_malformed_negative_offset", false,
+      [&](llvm::Function &callee, llvm::LLVMContext &context) {
+        attachEntry(callee, context,
+                    {scalarReturnIntMetadata(context, 0),
+                     scalarReturnIntMetadata(context, 0),
+                     llvm::MDString::get(context, "R9"),
+                     scalarReturnIntMetadata(context, -1),
+                     scalarReturnIntMetadata(context, 64)});
+      },
+      false);
+  ok &= runDeadInterfaceMalformedScalarReturnCase(
+      "zero_size", "die_malformed_zero_size", false,
+      [&](llvm::Function &callee, llvm::LLVMContext &context) {
+        attachEntry(callee, context,
+                    {scalarReturnIntMetadata(context, 0),
+                     scalarReturnIntMetadata(context, 0),
+                     llvm::MDString::get(context, "R9"),
+                     scalarReturnIntMetadata(context, 0),
+                     scalarReturnIntMetadata(context, 0)});
+      },
+      false);
+  ok &= runDeadInterfaceMalformedScalarReturnCase(
+      "size_exceeds_ret", "die_malformed_size_exceeds_ret", false,
+      [&](llvm::Function &callee, llvm::LLVMContext &context) {
+        attachEntry(callee, context,
+                    {scalarReturnIntMetadata(context, 0),
+                     scalarReturnIntMetadata(context, 0),
+                     llvm::MDString::get(context, "R9"),
+                     scalarReturnIntMetadata(context, 0),
+                     scalarReturnIntMetadata(context, 65)});
+      },
+      false);
+  ok &= runDeadInterfaceMalformedScalarReturnCase(
+      "unknown_unit", "die_malformed_unknown_unit", false,
+      [&](llvm::Function &callee, llvm::LLVMContext &context) {
+        attachEntry(callee, context,
+                    {scalarReturnIntMetadata(context, 0),
+                     scalarReturnIntMetadata(context, 0),
+                     llvm::MDString::get(context, "R10"),
+                     scalarReturnIntMetadata(context, 0),
+                     scalarReturnIntMetadata(context, 64)});
+      },
+      false);
+  return ok;
+}
+
+// 负例 C：候选函数体内含 musttail 调用时，返回类型不得改写（scalar 与
+// struct 返回均保持原样），否则会生成 musttail call i64 ...; ret void 等
+// 非法 IR。
+bool testDeadInterfaceEliminationGuardsMustTailReturn() {
+  bool ok = true;
+  {
+    llvm::LLVMContext context;
+    llvm::Module module("die-musttail-scalar", context);
+    module.setDataLayout("e-p:64:64");
+    auto *i64Type = llvm::Type::getInt64Ty(context);
+    auto *voidType = llvm::Type::getVoidTy(context);
+    (void)createRegisterGlobal(module, "R9");
+    (void)createRegisterGlobal(module, "RAX");
+
+    llvm::Function *target = llvm::Function::Create(
+        llvm::FunctionType::get(i64Type, {}, false),
+        llvm::GlobalValue::ExternalLinkage, "die_musttail_target", module);
+    llvm::Function *callee = llvm::Function::Create(
+        llvm::FunctionType::get(i64Type, {}, false),
+        llvm::GlobalValue::InternalLinkage, "die_musttail_callee", module);
+    llvm::BasicBlock *calleeEntry =
+        llvm::BasicBlock::Create(context, "entry", callee);
+    llvm::IRBuilder<> calleeBuilder(calleeEntry);
+    llvm::CallInst *tail = calleeBuilder.CreateCall(target, {}, "tail.result");
+    tail->setTailCallKind(llvm::CallInst::TCK_MustTail);
+    calleeBuilder.CreateRet(tail);
+    callee->setMetadata(
+        "notdec.register.returns",
+        makeRegisterInterfaceMetadataNode(context, {{0, 0, "R9", 0, 64}}));
+
+    llvm::Function *caller = llvm::Function::Create(
+        llvm::FunctionType::get(voidType, {}, false),
+        llvm::GlobalValue::ExternalLinkage, "die_musttail_root", module);
+    llvm::BasicBlock *callerEntry =
+        llvm::BasicBlock::Create(context, "entry", caller);
+    llvm::IRBuilder<> callerBuilder(callerEntry);
+    callerBuilder.CreateCall(callee);
+    callerBuilder.CreateRetVoid();
+
+    std::set<std::string> abiOutputs{"RAX", "RDX", "ZMM0"};
+    notdec::bin2llvm::DeadInterfaceEliminationOptions options;
+    options.AbiOutputRegisters = &abiOutputs;
+    notdec::bin2llvm::DeadInterfaceEliminationSummary summary =
+        notdec::bin2llvm::runDeadInterfaceElimination(
+            module, options, runDeadInterfaceSimplify);
+
+    callee = module.getFunction("die_musttail_callee");
+    caller = module.getFunction("die_musttail_root");
+    ok &= expect(callee != nullptr && caller != nullptr,
+                 "musttail scalar callee/caller missing");
+    if (callee != nullptr) {
+      ok &= expect(callee->getReturnType()->isIntegerTy(64),
+                   "musttail function scalar return type was rewritten");
+      ok &= expect(callee->getMetadata("notdec.register.returns") != nullptr,
+                   "musttail function lost its returns metadata");
+    }
+    if (caller != nullptr) {
+      llvm::CallBase *newCall = findCallTo(*caller, "die_musttail_callee");
+      ok &= expect(newCall != nullptr && newCall->getType()->isIntegerTy(64),
+                   "musttail function caller call return type changed");
+    }
+    ok &= expect(summary.DeadScalarReturnsRemoved == 0 &&
+                     summary.DeadReturnFieldsRemoved == 0,
+                 "musttail function scalar return was counted as removed");
+    ok &= verifyOk(module,
+                   "module failed verifier after musttail scalar return test");
+  }
+  {
+    llvm::LLVMContext context;
+    llvm::Module module("die-musttail-struct", context);
+    module.setDataLayout("e-p:64:64");
+    auto *i64Type = llvm::Type::getInt64Ty(context);
+    auto *voidType = llvm::Type::getVoidTy(context);
+    auto *structType = llvm::StructType::get(context, {i64Type, i64Type});
+
+    llvm::Function *target = llvm::Function::Create(
+        llvm::FunctionType::get(structType, {}, false),
+        llvm::GlobalValue::ExternalLinkage, "die_musttail_struct_target",
+        module);
+    llvm::Function *callee = llvm::Function::Create(
+        llvm::FunctionType::get(structType, {}, false),
+        llvm::GlobalValue::InternalLinkage, "die_musttail_struct_callee",
+        module);
+    llvm::BasicBlock *calleeEntry =
+        llvm::BasicBlock::Create(context, "entry", callee);
+    llvm::IRBuilder<> calleeBuilder(calleeEntry);
+    llvm::CallInst *tail =
+        calleeBuilder.CreateCall(target, {}, "tail.struct");
+    tail->setTailCallKind(llvm::CallInst::TCK_MustTail);
+    calleeBuilder.CreateRet(tail);
+
+    llvm::Function *caller = llvm::Function::Create(
+        llvm::FunctionType::get(voidType, {}, false),
+        llvm::GlobalValue::ExternalLinkage, "die_musttail_struct_root",
+        module);
+    llvm::BasicBlock *callerEntry =
+        llvm::BasicBlock::Create(context, "entry", caller);
+    llvm::IRBuilder<> callerBuilder(callerEntry);
+    auto *sink = new llvm::GlobalVariable(
+        module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+        "die_musttail_struct_sink");
+    llvm::CallInst *call = callerBuilder.CreateCall(callee);
+    callerBuilder.CreateStore(
+        callerBuilder.CreateExtractValue(call, {0}), sink);
+    callerBuilder.CreateRetVoid();
+
+    notdec::bin2llvm::DeadInterfaceEliminationOptions options;
+    notdec::bin2llvm::DeadInterfaceEliminationSummary summary =
+        notdec::bin2llvm::runDeadInterfaceElimination(
+            module, options, runDeadInterfaceSimplify);
+
+    callee = module.getFunction("die_musttail_struct_callee");
+    ok &= expect(callee != nullptr, "musttail struct callee missing");
+    if (callee != nullptr) {
+      ok &= expect(callee->getReturnType() == structType,
+                   "musttail function struct return type was rewritten");
+    }
+    ok &= expect(summary.DeadReturnFieldsRemoved == 0 &&
+                     summary.DeadScalarReturnsRemoved == 0,
+                 "musttail struct return field was counted as removed");
+    ok &= verifyOk(module,
+                   "module failed verifier after musttail struct return test");
+  }
+  return ok;
+}
+
 // 端到端：内部 callee 仅在一条路径写 R9，另一条路径保留入口值
 // （MayBeEntry(@R9)!=0）。非 Sound 模式下 caller 的 R9 观察只能落边界读，
 // callee 保持单 RAX 返回，不能被撑成 {RAX, R9} 结构体；Sound 模式仍保留
@@ -16477,6 +16937,9 @@ int main() {
       testDeadInterfaceEliminationKeepsSelfRecursiveFieldUsedInICmpCondition();
   ok &= testDeadInterfaceEliminationDirectReturnStructCallGBeforeF();
   ok &= testDeadInterfaceEliminationDirectReturnStructCallFBeforeG();
+  ok &= testDeadInterfaceEliminationPrunesDeadNonAbiScalarReturn();
+  ok &= testDeadInterfaceEliminationRejectsMalformedScalarReturnMetadata();
+  ok &= testDeadInterfaceEliminationGuardsMustTailReturn();
   ok &= testTier2NonAbiPartialPathAndSoftIndirectDoNotWidenInternalReturnEndToEnd();
   ok &= testIndirectFloatArgGuessDoesNotPolluteIntegerHelperWithDoubleReturnEndToEnd();
   ok &= testConditionalNonAbiEntryR10ClassicPhiContainmentEndToEnd();

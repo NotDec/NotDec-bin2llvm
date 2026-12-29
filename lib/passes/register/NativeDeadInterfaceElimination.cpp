@@ -43,6 +43,117 @@ bool isEligibleCallee(const llvm::Function &function,
   return true;
 }
 
+// A musttail call requires the caller and callee signatures (return type and
+// parameter types/count) to match, so a function containing one must not have
+// its signature rewritten. Changing its return type would emit invalid IR
+// such as `musttail call i64 ...; ret void`.
+bool functionContainsMustTailCall(const llvm::Function &function) {
+  for (const llvm::Instruction &inst : llvm::instructions(function)) {
+    const auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+    if (call != nullptr && call->isMustTailCall()) {
+      return true;
+    }
+  }
+  return false;
+}
+
+llvm::ConstantInt *metadataConstantInt(llvm::Metadata *operand) {
+  auto *constant =
+      llvm::dyn_cast_or_null<llvm::ConstantAsMetadata>(operand);
+  if (constant == nullptr) {
+    return nullptr;
+  }
+  return llvm::dyn_cast_or_null<llvm::ConstantInt>(constant->getValue());
+}
+
+bool moduleHasValueCarryingRegisterUnit(const llvm::Module &module,
+                                        llvm::StringRef name) {
+  for (const llvm::GlobalVariable &global : module.globals()) {
+    if (global.getMetadata("notdec.register") == nullptr) {
+      continue;
+    }
+    if (unitName(global) != name) {
+      continue;
+    }
+    return isValueCarryingRegisterName(name);
+  }
+  return false;
+}
+
+// A single-scalar-return internal function is safe to trim to void only when
+// its return slot is a non-ABI register unit (e.g. Tier-2 R9/R10). Any missing
+// ABI output set, malformed metadata, non-integer return type, unknown unit,
+// or an ABI output register (compared case-insensitively) stays conservative
+// and returns false.
+bool isNonAbiSingleScalarReturn(
+    const llvm::Function &function,
+    const DeadInterfaceEliminationOptions &options) {
+  if (options.Sound || options.AbiOutputRegisters == nullptr ||
+      options.AbiOutputRegisters->empty()) {
+    return false;
+  }
+  llvm::Type *retTy = function.getReturnType();
+  if (!retTy->isIntegerTy()) {
+    return false;
+  }
+  llvm::MDNode *returnsMd = function.getMetadata("notdec.register.returns");
+  if (returnsMd == nullptr || returnsMd->getNumOperands() != 1) {
+    return false;
+  }
+  auto *entry =
+      llvm::dyn_cast_or_null<llvm::MDNode>(returnsMd->getOperand(0));
+  if (entry == nullptr || entry->getNumOperands() != 5) {
+    return false;
+  }
+  llvm::ConstantInt *fieldIndex =
+      metadataConstantInt(entry->getOperand(0));
+  if (fieldIndex == nullptr || fieldIndex->getBitWidth() != 32 ||
+      fieldIndex->getZExtValue() != 0) {
+    return false;
+  }
+  // RegisterSignatureRewrite writes static_cast<unsigned>(slot.Kind) as the
+  // second field; NativeSignatureSlotKind::IntegerRegister is 0.
+  llvm::ConstantInt *slotKind = metadataConstantInt(entry->getOperand(1));
+  if (slotKind == nullptr || slotKind->getBitWidth() != 32 ||
+      slotKind->getZExtValue() !=
+          static_cast<uint64_t>(
+              NativeSignatureSlotKind::IntegerRegister)) {
+    return false;
+  }
+  auto *unitName =
+      llvm::dyn_cast_or_null<llvm::MDString>(entry->getOperand(2));
+  if (unitName == nullptr || unitName->getString().empty()) {
+    return false;
+  }
+  llvm::ConstantInt *offsetBits =
+      metadataConstantInt(entry->getOperand(3));
+  if (offsetBits == nullptr || offsetBits->getBitWidth() != 32 ||
+      offsetBits->getSExtValue() < 0) {
+    return false;
+  }
+  llvm::ConstantInt *sizeBits =
+      metadataConstantInt(entry->getOperand(4));
+  if (sizeBits == nullptr || sizeBits->getBitWidth() != 32 ||
+      sizeBits->getSExtValue() <= 0 ||
+      static_cast<uint64_t>(sizeBits->getZExtValue()) >
+          retTy->getIntegerBitWidth()) {
+    return false;
+  }
+  const llvm::StringRef unitNameStr = unitName->getString();
+  const std::string canonicalUnitName = unitNameStr.upper();
+  for (const std::string &abiOutput : *options.AbiOutputRegisters) {
+    if (llvm::StringRef(abiOutput).upper() == canonicalUnitName) {
+      return false;
+    }
+  }
+  const llvm::Module *module = function.getParent();
+  if (module == nullptr ||
+      !moduleHasValueCarryingRegisterUnit(*module, unitNameStr)) {
+    return false;
+  }
+  return true;
+}
+
 llvm::MDNode *
 remapRegisterInterfaceMetadata(llvm::LLVMContext &context,
                                llvm::MDNode *oldMd,
@@ -356,9 +467,24 @@ bool rewriteCandidateFunction(
     const std::vector<llvm::CallInst *> &callSites,
     const std::vector<bool> &liveReturnFields,
     llvm::DenseMap<const llvm::CallInst *, uint64_t> &callOrder,
+    const DeadInterfaceEliminationOptions &options,
     DeadInterfaceEliminationSummary &summary) {
+  if (functionContainsMustTailCall(function)) {
+    return false;
+  }
   llvm::Type *oldReturn = function.getReturnType();
   auto *oldStruct = llvm::dyn_cast<llvm::StructType>(oldReturn);
+
+  bool allCallSitesUnused = true;
+  for (const llvm::CallInst *call : callSites) {
+    if (!call->use_empty()) {
+      allCallSitesUnused = false;
+      break;
+    }
+  }
+  const bool pruneNonAbiScalarReturn =
+      !callSites.empty() && allCallSitesUnused &&
+      isNonAbiSingleScalarReturn(function, options);
 
   std::vector<unsigned> keptReturnFields;
   bool pruneStructFields = false;
@@ -388,6 +514,8 @@ bool rewriteCandidateFunction(
         newReturn = llvm::StructType::get(module.getContext(), fieldTypes);
       }
     }
+  } else if (pruneNonAbiScalarReturn) {
+    newReturn = llvm::Type::getVoidTy(module.getContext());
   }
 
   const unsigned oldArgCount = function.arg_size();
@@ -399,7 +527,8 @@ bool rewriteCandidateFunction(
       keptParams.push_back(index);
     }
   }
-  if (!pruneStructFields && keptParams.size() == oldArgCount) {
+  if (!pruneStructFields && !pruneNonAbiScalarReturn &&
+      keptParams.size() == oldArgCount) {
     return false;
   }
   if (callSites.size() != function.getNumUses()) {
@@ -603,6 +732,8 @@ bool rewriteCandidateFunction(
   if (pruneStructFields) {
     summary.DeadReturnFieldsRemoved +=
         oldStruct->getNumElements() - keptReturnFields.size();
+  } else if (pruneNonAbiScalarReturn) {
+    summary.DeadScalarReturnsRemoved += 1;
   }
   summary.DeadParamsRemoved += oldArgCount - keptParams.size();
   return true;
@@ -788,7 +919,8 @@ DeadInterfaceEliminationSummary runDeadInterfaceElimination(
         continue;
       }
       changed |= rewriteCandidateFunction(module, *function, callSites,
-                                          liveFields[index], callOrder, summary);
+                                          liveFields[index], callOrder, options,
+                                          summary);
     }
     if (!changed) {
       break;

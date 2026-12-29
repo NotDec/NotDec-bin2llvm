@@ -1481,6 +1481,7 @@ struct DeadInterfaceEliminationOptions {
   const std::set<std::string> *ForcedExternalAbiFunctions = nullptr;
   const std::set<std::string> *ForcedInternalAbiFunctions = nullptr;
   const std::set<std::string> *PinnedFunctionNames = nullptr;
+  const std::set<std::string> *AbiOutputRegisters = nullptr;
   unsigned MaxRounds = 8;
 };
 
