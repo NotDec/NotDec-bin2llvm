@@ -7,6 +7,7 @@
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/CFG.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/Dominators.h"
@@ -1245,6 +1246,139 @@ struct EvidenceClassifier {
         if (auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(user)) {
           if (isPenetratedBinaryOpcode(binary->getOpcode())) {
             worklist.push_back(binary);
+          }
+        }
+      }
+    }
+    return false;
+  }
+
+  // True when `rawValue` (or an equivalent value reached through an upward
+  // BitCast/Freeze layer, or a 32-bit range split `trunc`/constant `lshr` back
+  // to the original scalar) is stored into the local `notdec_stack.native`
+  // frame by a store that dominates `call`.  The local SSA builder has already
+  // replaced `partial_read(@ZMM_j)` with the same SSA value that feeds
+  // `call_in`, so this catches float spill evidence even when PcodeToLLVM CSE
+  // removed the partial read.
+  bool spilledToLocalNativeFrameBeforeCall(llvm::Value *rawValue,
+                                           llvm::CallBase &call,
+                                           llvm::DominatorTree &domTree) const {
+    if (rawValue == nullptr || llvm::isa<llvm::Constant>(rawValue)) {
+      return false;
+    }
+    struct PendingValue {
+      llvm::Value *Value;
+      unsigned Depth;
+    };
+    llvm::SmallVector<llvm::Value *, 16> candidates;
+    llvm::SmallPtrSet<const llvm::Value *, 16> seenCandidates;
+    llvm::SmallVector<PendingValue, 16> worklist{{rawValue, 0}};
+    auto isNativeRegisterBoundaryValue = [](const llvm::Value *value) {
+      const auto *call = llvm::dyn_cast_or_null<llvm::CallBase>(value);
+      return call != nullptr && parseNativeRegisterBoundary(*call).has_value();
+    };
+    auto pushNonConstantOperand = [&](llvm::Value *operand, unsigned depth) {
+      if (operand != nullptr && !llvm::isa<llvm::Constant>(operand) &&
+          !isNativeRegisterBoundaryValue(operand)) {
+        worklist.push_back({operand, depth});
+      }
+    };
+    while (!worklist.empty() && candidates.size() < 16) {
+      PendingValue pending = worklist.pop_back_val();
+      llvm::Value *current = pending.Value;
+      if (current == nullptr || llvm::isa<llvm::Constant>(current) ||
+          isNativeRegisterBoundaryValue(current) || pending.Depth > 16 ||
+          !seenCandidates.insert(current).second) {
+        continue;
+      }
+      candidates.push_back(current);
+      if (pending.Depth == 16) {
+        continue;
+      }
+      auto *inst = llvm::dyn_cast<llvm::Instruction>(current);
+      if (inst == nullptr) {
+        continue;
+      }
+      if (llvm::isa<llvm::BitCastInst>(inst) ||
+          llvm::isa<llvm::FreezeInst>(inst)) {
+        llvm::Value *operand = inst->getOperand(0);
+        if (operand != nullptr && !llvm::isa<llvm::Constant>(operand)) {
+          pushNonConstantOperand(operand, pending.Depth + 1);
+        }
+        continue;
+      }
+      if (auto *trunc = llvm::dyn_cast<llvm::TruncInst>(inst)) {
+        llvm::Value *operand = trunc->getOperand(0);
+        llvm::Type *operandType =
+            operand != nullptr ? operand->getType() : nullptr;
+        if (operand != nullptr && operandType != nullptr &&
+            operandType->isIntegerTy() &&
+            operandType->getIntegerBitWidth() <= 64 &&
+            !llvm::isa<llvm::Constant>(operand)) {
+          pushNonConstantOperand(operand, pending.Depth + 1);
+        }
+        continue;
+      }
+      if (auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(inst)) {
+        if (binary->getOpcode() == llvm::Instruction::LShr) {
+          llvm::Value *operand = binary->getOperand(0);
+          auto *shift =
+              llvm::dyn_cast<llvm::ConstantInt>(binary->getOperand(1));
+          llvm::Type *operandType =
+              operand != nullptr ? operand->getType() : nullptr;
+          if (operand != nullptr && shift != nullptr &&
+              operandType != nullptr && operandType->isIntegerTy() &&
+              operandType->getIntegerBitWidth() <= 64 &&
+              !llvm::isa<llvm::Constant>(operand)) {
+            const uint64_t shiftBits = shift->getZExtValue();
+            if (shiftBits < 64 && shiftBits % 8 == 0) {
+              pushNonConstantOperand(operand, pending.Depth + 1);
+            }
+          }
+        }
+      }
+    }
+    for (llvm::Value *candidate : candidates) {
+      if (candidate == nullptr) {
+        continue;
+      }
+      llvm::SmallVector<llvm::Value *, 32> queue{candidate};
+      llvm::SmallPtrSet<const llvm::Value *, 32> visited;
+      while (!queue.empty() && visited.size() < 32) {
+        llvm::Value *current = queue.pop_back_val();
+        if (current == nullptr || !visited.insert(current).second) {
+          continue;
+        }
+        for (llvm::User *user : current->users()) {
+          if (auto *store = llvm::dyn_cast<llvm::StoreInst>(user)) {
+            if (store->isVolatile() || store->isAtomic() ||
+                store->getValueOperand() != current) {
+              continue;
+            }
+            if (store->getFunction() != call.getFunction()) {
+              continue;
+            }
+            const bool beforeCall =
+                store->getParent() == call.getParent()
+                    ? store->comesBefore(&call)
+                    : (domTree.isReachableFromEntry(call.getParent()) &&
+                       domTree.dominates(store, &call));
+            if (!beforeCall) {
+              continue;
+            }
+            const llvm::Value *obj =
+                llvm::getUnderlyingObject(store->getPointerOperand());
+            auto *alloca = llvm::dyn_cast_or_null<llvm::AllocaInst>(obj);
+            if (alloca != nullptr && alloca->hasName() &&
+                alloca->getName().starts_with("notdec_stack.native")) {
+              return true;
+            }
+            continue;
+          }
+          if (visited.size() < 32 &&
+              (llvm::isa<llvm::BitCastInst>(user) ||
+               llvm::isa<llvm::FreezeInst>(user))) {
+            queue.push_back(llvm::cast<llvm::Value>(user));
           }
         }
       }
@@ -3104,6 +3238,46 @@ collectLocalSsaExternalCallsiteEvidence(
           // call.getCalledOperand()，不会影响普通 ExplicitCopy 实参
           // （`mov rdi, rsi; call ...`）。
           bool hasUntouchedEntryGapBefore = false;
+          if (!options.Sound && slot.Float &&
+              !slotEvidence.ConsumedLocal && !slotEvidence.ExplicitCopy) {
+            bool hasUntouchedFloatEntryGapBefore = false;
+            for (const auto &prevEntry : evidence.Slots) {
+              if (prevEntry.Float &&
+                  prevEntry.Kind ==
+                      NativeRegisterCallInputSlotKind::Register &&
+                  prevEntry.Origin ==
+                      NativeRegisterCallsiteValueOrigin::ForwardedEntry &&
+                  !prevEntry.CallerInput && !prevEntry.ExplicitCopy &&
+                  !prevEntry.ConsumedLocal) {
+                hasUntouchedFloatEntryGapBefore = true;
+                break;
+              }
+            }
+            if (hasUntouchedFloatEntryGapBefore) {
+              llvm::DominatorTree &domTreeRef = getDomTree();
+              bool sawNonZeroSegment = false;
+              bool allNonZeroSegmentsSpilled = true;
+              for (const auto &entry : overlaps) {
+                llvm::Value *segmentValue = entry.second.Value;
+                if (segmentValue == nullptr) {
+                  allNonZeroSegmentsSpilled = false;
+                  break;
+                }
+                if (EvidenceClassifier::isZeroConstantValue(segmentValue)) {
+                  continue;
+                }
+                sawNonZeroSegment = true;
+                if (!classifier.spilledToLocalNativeFrameBeforeCall(
+                        segmentValue, call, domTreeRef)) {
+                  allNonZeroSegmentsSpilled = false;
+                  break;
+                }
+              }
+              if (sawNonZeroSegment && allNonZeroSegmentsSpilled) {
+                slotEvidence.ConsumedLocal = true;
+              }
+            }
+          }
           if (callee == nullptr) {
             for (const auto &entry : overlaps) {
               if (entry.second.Value != nullptr &&

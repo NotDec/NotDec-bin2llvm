@@ -15181,6 +15181,1628 @@ bool testLocalVectorRegisterMixedPointerPhiRejected() {
   return ok;
 }
 
+void attachFloatSpillTestAbi(llvm::Module &module, unsigned floatInputs) {
+  notdec::bin2llvm::NativeAbiSpec abi;
+  abi.PrototypeName = "__float_spill_cross_gap_test";
+  abi.StackPointerRegister = "RSP";
+  abi.StackPointerSpace = "register";
+  for (llvm::StringRef name : {"RDI", "RSI"}) {
+    notdec::bin2llvm::NativeAbiParamEntry input;
+    input.MinSize = 1;
+    input.MaxSize = 8;
+    input.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+    input.Storage.Name = name.str();
+    abi.Inputs.push_back(input);
+  }
+  for (unsigned index = 0; index < floatInputs; ++index) {
+    notdec::bin2llvm::NativeAbiParamEntry input;
+    input.MinSize = 4;
+    input.MaxSize = 8;
+    input.MetaType = "float";
+    input.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+    input.Storage.Name = ("XMM" + std::to_string(index) + "_Qa");
+    abi.Inputs.push_back(input);
+  }
+  notdec::bin2llvm::NativeAbiParamEntry output;
+  output.MinSize = 1;
+  output.MaxSize = 8;
+  output.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+  output.Storage.Name = "RAX";
+  abi.Outputs.push_back(output);
+  notdec::bin2llvm::NativeAbiEffect killed;
+  killed.Kind = notdec::bin2llvm::NativeAbiEffectKind::KilledByCall;
+  killed.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+  killed.Storage.Name = "RAX";
+  abi.Effects.push_back(killed);
+  for (unsigned index = 0; index < floatInputs; ++index) {
+    notdec::bin2llvm::NativeAbiEffect killedFloat;
+    killedFloat.Kind = notdec::bin2llvm::NativeAbiEffectKind::KilledByCall;
+    killedFloat.Storage.Kind =
+        notdec::bin2llvm::NativeAbiStorageKind::Register;
+    killedFloat.Storage.Name = "XMM" + std::to_string(index);
+    abi.Effects.push_back(killedFloat);
+  }
+  for (llvm::StringRef name : {"RBX", "RBP"}) {
+    notdec::bin2llvm::NativeAbiEffect unaffected;
+    unaffected.Kind = notdec::bin2llvm::NativeAbiEffectKind::Unaffected;
+    unaffected.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+    unaffected.Storage.Name = name.str();
+    abi.Effects.push_back(unaffected);
+  }
+  notdec::bin2llvm::attachNativeAbiMetadata(module, abi);
+}
+
+llvm::GlobalVariable *createTestZmmRegister(llvm::Module &module,
+                                            const std::string &name) {
+  return createRegisterGlobal(
+      module, name, llvm::IntegerType::get(module.getContext(), 512), 0, 64);
+}
+
+llvm::CallInst *
+createTestFloatCallIn(llvm::IRBuilder<> &builder, llvm::GlobalVariable *reg,
+                      llvm::Type *valueType, uint32_t bitWidth,
+                      uint64_t bitOffset, llvm::Value *value,
+                      const std::string &name, uint64_t callsiteId) {
+  llvm::CallInst *node = notdec::bin2llvm::createNativeRegisterBoundary(
+      builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn, reg,
+      valueType, bitWidth, bitOffset, value, name, callsiteId);
+  node->setMetadata("notdec.register.float_write",
+                    llvm::MDNode::get(builder.getContext(), {}));
+  return node;
+}
+
+bool testFloatCrossGapSpilledBitcastConsumedLocal() {
+  llvm::LLVMContext context;
+  llvm::Module module("local-ssa-float-spill-bitcast", context);
+  module.setDataLayout("e-p:64:64");
+  attachFloatSpillTestAbi(module, 3);
+  llvm::Type *i8Type = llvm::Type::getInt8Ty(context);
+  llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::Type *floatType = llvm::Type::getFloatTy(context);
+  llvm::Type *doubleType = llvm::Type::getDoubleTy(context);
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  auto *frameType = llvm::ArrayType::get(i8Type, 64);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rsi = createRegisterGlobal(module, "RSI");
+  llvm::GlobalVariable *zmm0 = createTestZmmRegister(module, "ZMM0");
+  llvm::GlobalVariable *zmm1 = createTestZmmRegister(module, "ZMM1");
+  llvm::GlobalVariable *zmm2 = createTestZmmRegister(module, "ZMM2");
+  auto *floatSource = new llvm::GlobalVariable(
+      module, floatType, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "float_spill_bitcast_source");
+  llvm::Function *unknownExt = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage,
+      "float_spill_bitcast_ext", module);
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "float_spill_bitcast_caller", module);
+  llvm::CallInst *call = nullptr;
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", caller));
+    llvm::AllocaInst *frame =
+        builder.CreateAlloca(frameType, nullptr, "notdec_stack.native");
+    llvm::Value *frameSlot = builder.CreateInBoundsGEP(
+        frameType, frame, {builder.getInt64(0), builder.getInt64(8)},
+        "spill.slot");
+    llvm::Value *loadedFloat =
+        builder.CreateLoad(floatType, floatSource, "spilled.f32");
+    llvm::Value *d =
+        builder.CreateFPExt(loadedFloat, doubleType, "spilled.f64");
+    builder.CreateStore(d, frameSlot);
+    llvm::Value *bits = builder.CreateBitCast(d, i64Type, "spilled.bits");
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn, rdi,
+        i64Type, 64, 0, llvm::ConstantInt::get(i64Type, 7), "RDI.call_in", 1);
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn, rsi,
+        i64Type, 64, 0, llvm::ConstantInt::get(i64Type, 9), "RSI.call_in", 1);
+    createTestFloatCallIn(builder, zmm2, i64Type, 64, 0, bits,
+                          "ZMM2.call_in", 1);
+    call = builder.CreateCall(voidType, unknownExt);
+    notdec::bin2llvm::setNativeRegisterCallsiteId(*call, 1);
+    builder.CreateRetVoid();
+  }
+
+  std::vector<notdec::bin2llvm::NativeRegisterCallInputSlot> slots;
+  slots.push_back(makeTestEvidenceRegSlot("RDI"));
+  slots.push_back(makeTestEvidenceRegSlot("RSI"));
+  slots.push_back(makeTestEvidenceRegSlot("ZMM0", 0, 64, true));
+  slots.push_back(makeTestEvidenceRegSlot("ZMM1", 0, 64, true));
+  slots.push_back(makeTestEvidenceRegSlot("ZMM2", 0, 64, true));
+  notdec::bin2llvm::LocalSsaCallsiteEvidenceOptions options;
+  options.EvidenceSlots = &slots;
+  notdec::bin2llvm::RegisterUnitMap units =
+      notdec::bin2llvm::collectRegisterUnits(module);
+  notdec::bin2llvm::AbiFacts abi =
+      notdec::bin2llvm::collectAbiFacts(module, units);
+  std::vector<notdec::bin2llvm::NativeRegisterExternalCallsite> callsites =
+      notdec::bin2llvm::collectLocalSsaExternalCallsiteEvidence(module, units,
+                                                                abi, options);
+
+  bool ok = true;
+  using Origin = notdec::bin2llvm::NativeRegisterCallsiteValueOrigin;
+  const auto *evidence =
+      findLocalSsaCallsiteEvidence(callsites, call);
+  ok &= expect(evidence != nullptr && !evidence->Indirect,
+               "float-spill bitcast callsite evidence missing");
+  if (evidence != nullptr) {
+    const auto *rdiSlot = findLocalSsaSlotEvidence(*evidence, "RDI");
+    const auto *rsiSlot = findLocalSsaSlotEvidence(*evidence, "RSI");
+    const auto *zmm0Slot = findLocalSsaSlotEvidence(*evidence, "ZMM0");
+    const auto *zmm1Slot = findLocalSsaSlotEvidence(*evidence, "ZMM1");
+    const auto *zmm2Slot = findLocalSsaSlotEvidence(*evidence, "ZMM2");
+    ok &= expect(rdiSlot != nullptr &&
+                     rdiSlot->Origin == Origin::LocalDefinition &&
+                     !rdiSlot->ConsumedLocal,
+                 "float-spill bitcast RDI slot misclassified");
+    ok &= expect(rsiSlot != nullptr &&
+                     rsiSlot->Origin == Origin::LocalDefinition &&
+                     !rsiSlot->ConsumedLocal,
+                 "float-spill bitcast RSI slot misclassified");
+    ok &= expect(zmm0Slot != nullptr &&
+                     zmm0Slot->Origin == Origin::ForwardedEntry &&
+                     !zmm0Slot->CallerInput && !zmm0Slot->ConsumedLocal,
+                 "float-spill bitcast untouched ZMM0 gap misclassified");
+    ok &= expect(zmm1Slot != nullptr &&
+                     zmm1Slot->Origin == Origin::ForwardedEntry &&
+                     !zmm1Slot->CallerInput && !zmm1Slot->ConsumedLocal,
+                 "float-spill bitcast untouched ZMM1 gap misclassified");
+    ok &= expect(zmm2Slot != nullptr &&
+                     zmm2Slot->Origin == Origin::LocalDefinition &&
+                     zmm2Slot->ConsumedLocal,
+                 "float-spill bitcast ZMM2 was not marked ConsumedLocal");
+  }
+  notdec::bin2llvm::NativeExternalPrototypeMap prototypes;
+  (void)notdec::bin2llvm::inferExternalCallShapes(prototypes, callsites, units,
+                                                  false);
+  auto prototypeIt = prototypes.find("float_spill_bitcast_ext");
+  ok &= expect(prototypeIt != prototypes.end() &&
+                   !prototypeIt->second.VarArg &&
+                   prototypeIt->second.FixedArgs == 2,
+               "float-spill bitcast did not infer two integer args");
+  if (prototypeIt != prototypes.end()) {
+    for (notdec::bin2llvm::NativeExternalPrototype::ValueType type :
+         prototypeIt->second.TypedParams) {
+      ok &= expect(
+          type != notdec::bin2llvm::NativeExternalPrototype::ValueType::Double,
+          "float-spill bitcast inferred a fake double argument");
+    }
+  }
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after float-spill bitcast test");
+}
+
+bool testFloatCrossGapSpilledIndirectFloat32ConsumedLocal() {
+  llvm::LLVMContext context;
+  llvm::Module module("local-ssa-float-spill-indirect-f32", context);
+  module.setDataLayout("e-p:64:64");
+  attachFloatSpillTestAbi(module, 4);
+  llvm::Type *i8Type = llvm::Type::getInt8Ty(context);
+  llvm::Type *i32Type = llvm::Type::getInt32Ty(context);
+  llvm::Type *ptrType = llvm::PointerType::get(context, 0);
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  auto *frameType = llvm::ArrayType::get(i8Type, 64);
+  llvm::GlobalVariable *zmm0 = createTestZmmRegister(module, "ZMM0");
+  llvm::GlobalVariable *zmm1 = createTestZmmRegister(module, "ZMM1");
+  llvm::GlobalVariable *zmm2 = createTestZmmRegister(module, "ZMM2");
+  llvm::GlobalVariable *zmm3 = createTestZmmRegister(module, "ZMM3");
+  (void)zmm0;
+  (void)zmm1;
+  (void)zmm2;
+  auto *targetSlot = new llvm::GlobalVariable(
+      module, ptrType, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "float_spill_indirect_target");
+  auto *intSource = new llvm::GlobalVariable(
+      module, i32Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "float_spill_indirect_source");
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "float_spill_indirect_caller", module);
+  llvm::CallInst *indirectCall = nullptr;
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", caller));
+    llvm::AllocaInst *frame =
+        builder.CreateAlloca(frameType, nullptr, "notdec_stack.native");
+    llvm::Value *frameSlot = builder.CreateInBoundsGEP(
+        frameType, frame, {builder.getInt64(0), builder.getInt64(8)},
+        "spill.slot");
+    llvm::Value *target =
+        builder.CreateLoad(ptrType, targetSlot, "indirect.target");
+    llvm::Value *v = builder.CreateLoad(i32Type, intSource, "spilled.f32");
+    builder.CreateStore(v, frameSlot);
+    createTestFloatCallIn(builder, zmm3, i32Type, 32, 0, v, "ZMM3.lo.call_in",
+                          1);
+    createTestFloatCallIn(builder, zmm3, i32Type, 32, 32,
+                          llvm::ConstantInt::get(i32Type, 0),
+                          "ZMM3.hi.call_in", 1);
+    indirectCall = builder.CreateCall(voidType, target);
+    notdec::bin2llvm::setNativeRegisterCallsiteId(*indirectCall, 1);
+    builder.CreateRetVoid();
+  }
+
+  std::vector<notdec::bin2llvm::NativeRegisterCallInputSlot> slots;
+  slots.push_back(makeTestEvidenceRegSlot("ZMM0", 0, 64, true));
+  slots.push_back(makeTestEvidenceRegSlot("ZMM1", 0, 64, true));
+  slots.push_back(makeTestEvidenceRegSlot("ZMM2", 0, 64, true));
+  slots.push_back(makeTestEvidenceRegSlot("ZMM3", 0, 64, true));
+  notdec::bin2llvm::LocalSsaCallsiteEvidenceOptions options;
+  options.EvidenceSlots = &slots;
+  notdec::bin2llvm::RegisterUnitMap units =
+      notdec::bin2llvm::collectRegisterUnits(module);
+  notdec::bin2llvm::AbiFacts abi =
+      notdec::bin2llvm::collectAbiFacts(module, units);
+  std::vector<notdec::bin2llvm::NativeRegisterExternalCallsite> callsites =
+      notdec::bin2llvm::collectLocalSsaExternalCallsiteEvidence(module, units,
+                                                                abi, options);
+
+  bool ok = true;
+  using Origin = notdec::bin2llvm::NativeRegisterCallsiteValueOrigin;
+  const auto *evidence =
+      findLocalSsaCallsiteEvidence(callsites, indirectCall);
+  ok &= expect(evidence != nullptr && evidence->Indirect,
+               "float-spill indirect callsite evidence missing");
+  if (evidence != nullptr) {
+    for (const char *gapName : {"ZMM0", "ZMM1", "ZMM2"}) {
+      const auto *gapSlot = findLocalSsaSlotEvidence(*evidence, gapName);
+      ok &= expect(gapSlot != nullptr &&
+                       gapSlot->Origin == Origin::ForwardedEntry &&
+                       !gapSlot->CallerInput && !gapSlot->ConsumedLocal,
+                   "float-spill indirect untouched gap misclassified");
+    }
+    const auto *zmm3Slot = findLocalSsaSlotEvidence(*evidence, "ZMM3");
+    ok &= expect(zmm3Slot != nullptr &&
+                     zmm3Slot->Origin == Origin::LocalDefinition &&
+                     zmm3Slot->ConsumedLocal,
+                 "float-spill indirect ZMM3 was not marked ConsumedLocal");
+  }
+  std::map<const llvm::CallBase *,
+           std::vector<notdec::bin2llvm::NativeRegisterCallInputSlot>>
+      indirectInputs;
+  notdec::bin2llvm::inferIndirectCallInputs(callsites, indirectInputs);
+  ok &= expect(indirectInputs.find(indirectCall) == indirectInputs.end(),
+               "float-spill indirect call did not infer zero float args");
+  return ok &&
+         verifyOk(module,
+                  "module failed verifier after float-spill indirect test");
+}
+
+bool testFloatCrossGapSpilledCrossBlockDominatedStoreConsumedLocal() {
+  llvm::LLVMContext context;
+  llvm::Module module("local-ssa-float-spill-cross-block", context);
+  module.setDataLayout("e-p:64:64");
+  attachFloatSpillTestAbi(module, 2);
+  llvm::Type *i8Type = llvm::Type::getInt8Ty(context);
+  llvm::Type *i32Type = llvm::Type::getInt32Ty(context);
+  llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::Type *floatType = llvm::Type::getFloatTy(context);
+  llvm::Type *doubleType = llvm::Type::getDoubleTy(context);
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  auto *frameType = llvm::ArrayType::get(i8Type, 64);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *zmm0 = createTestZmmRegister(module, "ZMM0");
+  llvm::GlobalVariable *zmm1 = createTestZmmRegister(module, "ZMM1");
+  (void)zmm0;
+  auto *floatSource = new llvm::GlobalVariable(
+      module, floatType, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "float_spill_cross_block_source");
+  llvm::Function *unknownExt = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage,
+      "float_spill_cross_block_ext", module);
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "float_spill_cross_block_caller", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::BasicBlock *callBlock =
+      llvm::BasicBlock::Create(context, "call", caller);
+  llvm::CallInst *call = nullptr;
+  {
+    llvm::IRBuilder<> builder(entry);
+    llvm::AllocaInst *frame =
+        builder.CreateAlloca(frameType, nullptr, "notdec_stack.native");
+    llvm::Value *frameSlot = builder.CreateInBoundsGEP(
+        frameType, frame, {builder.getInt64(0), builder.getInt64(8)},
+        "spill.slot");
+    llvm::Value *loadedFloat =
+        builder.CreateLoad(floatType, floatSource, "spilled.f32");
+    llvm::Value *d =
+        builder.CreateFPExt(loadedFloat, doubleType, "spilled.f64");
+    llvm::Value *wide = builder.CreateBitCast(d, i64Type, "spilled.bits");
+    builder.CreateStore(wide, frameSlot);
+    builder.CreateBr(callBlock);
+
+    builder.SetInsertPoint(callBlock);
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn, rdi,
+        i64Type, 64, 0, llvm::ConstantInt::get(i64Type, 5), "RDI.call_in", 1);
+    llvm::Value *lo = builder.CreateTrunc(wide, i32Type, "spilled.lo");
+    llvm::Value *hiShift =
+        builder.CreateLShr(wide, llvm::ConstantInt::get(i64Type, 32),
+                           "spilled.hi.shift");
+    llvm::Value *hi = builder.CreateTrunc(hiShift, i32Type, "spilled.hi");
+    createTestFloatCallIn(builder, zmm1, i32Type, 32, 0, lo,
+                          "ZMM1.lo.call_in", 1);
+    createTestFloatCallIn(builder, zmm1, i32Type, 32, 32, hi,
+                          "ZMM1.hi.call_in", 1);
+    call = builder.CreateCall(voidType, unknownExt);
+    notdec::bin2llvm::setNativeRegisterCallsiteId(*call, 1);
+    builder.CreateRetVoid();
+  }
+
+  std::vector<notdec::bin2llvm::NativeRegisterCallInputSlot> slots;
+  slots.push_back(makeTestEvidenceRegSlot("RDI"));
+  slots.push_back(makeTestEvidenceRegSlot("ZMM0", 0, 64, true));
+  slots.push_back(makeTestEvidenceRegSlot("ZMM1", 0, 64, true));
+  notdec::bin2llvm::LocalSsaCallsiteEvidenceOptions options;
+  options.EvidenceSlots = &slots;
+  notdec::bin2llvm::RegisterUnitMap units =
+      notdec::bin2llvm::collectRegisterUnits(module);
+  notdec::bin2llvm::AbiFacts abi =
+      notdec::bin2llvm::collectAbiFacts(module, units);
+  std::vector<notdec::bin2llvm::NativeRegisterExternalCallsite> callsites =
+      notdec::bin2llvm::collectLocalSsaExternalCallsiteEvidence(module, units,
+                                                                abi, options);
+
+  bool ok = true;
+  using Origin = notdec::bin2llvm::NativeRegisterCallsiteValueOrigin;
+  const auto *evidence =
+      findLocalSsaCallsiteEvidence(callsites, call);
+  ok &= expect(evidence != nullptr,
+               "float-spill cross-block callsite evidence missing");
+  if (evidence != nullptr) {
+    const auto *rdiSlot = findLocalSsaSlotEvidence(*evidence, "RDI");
+    const auto *zmm0Slot = findLocalSsaSlotEvidence(*evidence, "ZMM0");
+    const auto *zmm1Slot = findLocalSsaSlotEvidence(*evidence, "ZMM1");
+    ok &= expect(rdiSlot != nullptr &&
+                     rdiSlot->Origin == Origin::LocalDefinition &&
+                     !rdiSlot->ConsumedLocal,
+                 "float-spill cross-block RDI slot misclassified");
+    ok &= expect(zmm0Slot != nullptr &&
+                     zmm0Slot->Origin == Origin::ForwardedEntry &&
+                     !zmm0Slot->CallerInput && !zmm0Slot->ConsumedLocal,
+                 "float-spill cross-block ZMM0 gap misclassified");
+    ok &= expect(zmm1Slot != nullptr &&
+                     zmm1Slot->Origin == Origin::LocalDefinition &&
+                     zmm1Slot->ConsumedLocal,
+                 "float-spill cross-block ZMM1 was not marked ConsumedLocal");
+  }
+  notdec::bin2llvm::NativeExternalPrototypeMap prototypes;
+  (void)notdec::bin2llvm::inferExternalCallShapes(prototypes, callsites, units,
+                                                  false);
+  auto prototypeIt = prototypes.find("float_spill_cross_block_ext");
+  ok &= expect(prototypeIt != prototypes.end() &&
+                   !prototypeIt->second.VarArg &&
+                   prototypeIt->second.FixedArgs == 1,
+               "float-spill cross-block did not infer one integer arg");
+  if (prototypeIt != prototypes.end()) {
+    for (notdec::bin2llvm::NativeExternalPrototype::ValueType type :
+         prototypeIt->second.TypedParams) {
+      ok &= expect(
+          type != notdec::bin2llvm::NativeExternalPrototype::ValueType::Double,
+          "float-spill cross-block inferred a fake double argument");
+    }
+  }
+  return ok &&
+         verifyOk(module,
+                  "module failed verifier after float-spill cross-block test");
+}
+
+bool testFloatCrossGapSpilledDownwardFreezeBitcastConsumedLocal() {
+  llvm::LLVMContext context;
+  llvm::Module module("local-ssa-float-spill-downward-cast", context);
+  module.setDataLayout("e-p:64:64");
+  attachFloatSpillTestAbi(module, 2);
+  llvm::Type *i8Type = llvm::Type::getInt8Ty(context);
+  llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::Type *floatType = llvm::Type::getFloatTy(context);
+  llvm::Type *doubleType = llvm::Type::getDoubleTy(context);
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  auto *frameType = llvm::ArrayType::get(i8Type, 64);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *zmm0 = createTestZmmRegister(module, "ZMM0");
+  llvm::GlobalVariable *zmm1 = createTestZmmRegister(module, "ZMM1");
+  (void)zmm0;
+  auto *floatSource = new llvm::GlobalVariable(
+      module, floatType, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "float_spill_downward_source");
+  llvm::Function *unknownExt = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage,
+      "float_spill_downward_ext", module);
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "float_spill_downward_caller", module);
+  llvm::CallInst *call = nullptr;
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", caller));
+    llvm::AllocaInst *frame =
+        builder.CreateAlloca(frameType, nullptr, "notdec_stack.native");
+    llvm::Value *frameSlot = builder.CreateInBoundsGEP(
+        frameType, frame, {builder.getInt64(0), builder.getInt64(8)},
+        "spill.slot");
+    llvm::Value *loadedFloat =
+        builder.CreateLoad(floatType, floatSource, "spilled.f32");
+    llvm::Value *d =
+        builder.CreateFPExt(loadedFloat, doubleType, "spilled.f64");
+    llvm::Value *bits = builder.CreateBitCast(d, i64Type, "spilled.bits");
+    llvm::Value *storedBits =
+        builder.CreateBitCast(d, i64Type, "spilled.store.bits");
+    llvm::Value *frozen =
+        builder.CreateFreeze(storedBits, "spilled.store.frozen");
+    builder.CreateStore(frozen, frameSlot);
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn, rdi,
+        i64Type, 64, 0, llvm::ConstantInt::get(i64Type, 5), "RDI.call_in", 1);
+    createTestFloatCallIn(builder, zmm1, i64Type, 64, 0, bits,
+                          "ZMM1.call_in", 1);
+    call = builder.CreateCall(voidType, unknownExt);
+    notdec::bin2llvm::setNativeRegisterCallsiteId(*call, 1);
+    builder.CreateRetVoid();
+  }
+
+  std::vector<notdec::bin2llvm::NativeRegisterCallInputSlot> slots;
+  slots.push_back(makeTestEvidenceRegSlot("RDI"));
+  slots.push_back(makeTestEvidenceRegSlot("ZMM0", 0, 64, true));
+  slots.push_back(makeTestEvidenceRegSlot("ZMM1", 0, 64, true));
+  notdec::bin2llvm::LocalSsaCallsiteEvidenceOptions options;
+  options.EvidenceSlots = &slots;
+  notdec::bin2llvm::RegisterUnitMap units =
+      notdec::bin2llvm::collectRegisterUnits(module);
+  notdec::bin2llvm::AbiFacts abi =
+      notdec::bin2llvm::collectAbiFacts(module, units);
+  std::vector<notdec::bin2llvm::NativeRegisterExternalCallsite> callsites =
+      notdec::bin2llvm::collectLocalSsaExternalCallsiteEvidence(module, units,
+                                                                abi, options);
+
+  bool ok = true;
+  using Origin = notdec::bin2llvm::NativeRegisterCallsiteValueOrigin;
+  const auto *evidence =
+      findLocalSsaCallsiteEvidence(callsites, call);
+  ok &= expect(evidence != nullptr,
+               "float-spill downward cast callsite evidence missing");
+  if (evidence != nullptr) {
+    const auto *zmm0Slot = findLocalSsaSlotEvidence(*evidence, "ZMM0");
+    const auto *zmm1Slot = findLocalSsaSlotEvidence(*evidence, "ZMM1");
+    ok &= expect(zmm0Slot != nullptr &&
+                     zmm0Slot->Origin == Origin::ForwardedEntry &&
+                     !zmm0Slot->CallerInput && !zmm0Slot->ConsumedLocal,
+                 "float-spill downward cast ZMM0 gap misclassified");
+    ok &= expect(zmm1Slot != nullptr &&
+                     zmm1Slot->Origin == Origin::LocalDefinition &&
+                     zmm1Slot->ConsumedLocal,
+                 "float-spill downward cast ZMM1 was not ConsumedLocal");
+  }
+  notdec::bin2llvm::NativeExternalPrototypeMap prototypes;
+  (void)notdec::bin2llvm::inferExternalCallShapes(prototypes, callsites, units,
+                                                  false);
+  auto prototypeIt = prototypes.find("float_spill_downward_ext");
+  ok &= expect(prototypeIt != prototypes.end() &&
+                   !prototypeIt->second.VarArg &&
+                   prototypeIt->second.FixedArgs == 1,
+               "float-spill downward cast did not infer one integer arg");
+  if (prototypeIt != prototypes.end()) {
+    for (notdec::bin2llvm::NativeExternalPrototype::ValueType type :
+         prototypeIt->second.TypedParams) {
+      ok &= expect(
+          type != notdec::bin2llvm::NativeExternalPrototype::ValueType::Double,
+          "float-spill downward cast inferred a fake double argument");
+    }
+  }
+  return ok &&
+         verifyOk(module,
+                  "module failed verifier after float-spill downward cast test");
+}
+
+bool testFloatCrossGapNoGapSpilledArgumentNotConsumedLocal() {
+  llvm::LLVMContext context;
+  llvm::Module module("local-ssa-float-spill-no-gap", context);
+  module.setDataLayout("e-p:64:64");
+  attachFloatSpillTestAbi(module, 1);
+  llvm::Type *i8Type = llvm::Type::getInt8Ty(context);
+  llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::Type *floatType = llvm::Type::getFloatTy(context);
+  llvm::Type *doubleType = llvm::Type::getDoubleTy(context);
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  auto *frameType = llvm::ArrayType::get(i8Type, 64);
+  llvm::GlobalVariable *zmm0 = createTestZmmRegister(module, "ZMM0");
+  auto *floatSource = new llvm::GlobalVariable(
+      module, floatType, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "float_spill_nogap_source");
+  llvm::Function *unknownExt = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage,
+      "float_spill_nogap_ext", module);
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "float_spill_nogap_caller", module);
+  llvm::CallInst *call = nullptr;
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", caller));
+    llvm::AllocaInst *frame =
+        builder.CreateAlloca(frameType, nullptr, "notdec_stack.native");
+    llvm::Value *frameSlot = builder.CreateInBoundsGEP(
+        frameType, frame, {builder.getInt64(0), builder.getInt64(8)},
+        "spill.slot");
+    llvm::Value *loadedFloat =
+        builder.CreateLoad(floatType, floatSource, "spilled.f32");
+    llvm::Value *d =
+        builder.CreateFPExt(loadedFloat, doubleType, "spilled.f64");
+    builder.CreateStore(d, frameSlot);
+    llvm::Value *bits = builder.CreateBitCast(d, i64Type, "spilled.bits");
+    createTestFloatCallIn(builder, zmm0, i64Type, 64, 0, bits,
+                          "ZMM0.call_in", 1);
+    call = builder.CreateCall(voidType, unknownExt);
+    notdec::bin2llvm::setNativeRegisterCallsiteId(*call, 1);
+    builder.CreateRetVoid();
+  }
+
+  std::vector<notdec::bin2llvm::NativeRegisterCallInputSlot> slots;
+  slots.push_back(makeTestEvidenceRegSlot("ZMM0", 0, 64, true));
+  notdec::bin2llvm::LocalSsaCallsiteEvidenceOptions options;
+  options.EvidenceSlots = &slots;
+  notdec::bin2llvm::RegisterUnitMap units =
+      notdec::bin2llvm::collectRegisterUnits(module);
+  notdec::bin2llvm::AbiFacts abi =
+      notdec::bin2llvm::collectAbiFacts(module, units);
+  std::vector<notdec::bin2llvm::NativeRegisterExternalCallsite> callsites =
+      notdec::bin2llvm::collectLocalSsaExternalCallsiteEvidence(module, units,
+                                                                abi, options);
+
+  bool ok = true;
+  using Origin = notdec::bin2llvm::NativeRegisterCallsiteValueOrigin;
+  const auto *evidence =
+      findLocalSsaCallsiteEvidence(callsites, call);
+  ok &= expect(evidence != nullptr,
+               "float-spill no-gap callsite evidence missing");
+  if (evidence != nullptr) {
+    const auto *zmm0Slot = findLocalSsaSlotEvidence(*evidence, "ZMM0");
+    ok &= expect(zmm0Slot != nullptr &&
+                     zmm0Slot->Origin == Origin::LocalDefinition &&
+                     !zmm0Slot->ConsumedLocal,
+                 "float-spill no-gap ZMM0 was wrongly marked ConsumedLocal");
+  }
+  notdec::bin2llvm::NativeExternalPrototypeMap prototypes;
+  (void)notdec::bin2llvm::inferExternalCallShapes(prototypes, callsites, units,
+                                                  false);
+  auto prototypeIt = prototypes.find("float_spill_nogap_ext");
+  ok &= expect(prototypeIt != prototypes.end() &&
+                   prototypeIt->second.FixedArgs == 1 &&
+                   prototypeIt->second.TypedParams.size() == 1 &&
+                   prototypeIt->second.TypedParams[0] ==
+                       notdec::bin2llvm::NativeExternalPrototype::ValueType::
+                           Double,
+               "float-spill no-gap ZMM0 was not preserved as float arg");
+  return ok && verifyOk(module,
+                        "module failed verifier after float-spill no-gap test");
+}
+
+bool testFloatCrossGapContinuousLocalPrefixSpillNotConsumedLocal() {
+  llvm::LLVMContext context;
+  llvm::Module module("local-ssa-float-spill-local-prefix", context);
+  module.setDataLayout("e-p:64:64");
+  attachFloatSpillTestAbi(module, 2);
+  llvm::Type *i8Type = llvm::Type::getInt8Ty(context);
+  llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::Type *floatType = llvm::Type::getFloatTy(context);
+  llvm::Type *doubleType = llvm::Type::getDoubleTy(context);
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  auto *frameType = llvm::ArrayType::get(i8Type, 64);
+  llvm::GlobalVariable *zmm0 = createTestZmmRegister(module, "ZMM0");
+  llvm::GlobalVariable *zmm1 = createTestZmmRegister(module, "ZMM1");
+  auto *floatSource = new llvm::GlobalVariable(
+      module, floatType, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "float_spill_local_prefix_source");
+  llvm::Function *unknownExt = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage,
+      "float_spill_local_prefix_ext", module);
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "float_spill_local_prefix_caller", module);
+  llvm::CallInst *call = nullptr;
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", caller));
+    llvm::AllocaInst *frame =
+        builder.CreateAlloca(frameType, nullptr, "notdec_stack.native");
+    llvm::Value *frameSlot = builder.CreateInBoundsGEP(
+        frameType, frame, {builder.getInt64(0), builder.getInt64(8)},
+        "spill.slot");
+    llvm::Value *loadedFloat =
+        builder.CreateLoad(floatType, floatSource, "local.prefix.f32");
+    llvm::Value *d0 =
+        builder.CreateFPExt(loadedFloat, doubleType, "local.prefix.f64");
+    llvm::Value *bits0 =
+        builder.CreateBitCast(d0, i64Type, "local.prefix.bits");
+    createTestFloatCallIn(builder, zmm0, i64Type, 64, 0, bits0,
+                          "ZMM0.call_in", 1);
+    llvm::Value *d1 = builder.CreateFAdd(
+        d0, llvm::ConstantFP::get(doubleType, 1.0), "local.prefix.next");
+    builder.CreateStore(d1, frameSlot);
+    llvm::Value *bits1 =
+        builder.CreateBitCast(d1, i64Type, "local.prefix.spill.bits");
+    createTestFloatCallIn(builder, zmm1, i64Type, 64, 0, bits1,
+                          "ZMM1.call_in", 1);
+    call = builder.CreateCall(voidType, unknownExt);
+    notdec::bin2llvm::setNativeRegisterCallsiteId(*call, 1);
+    builder.CreateRetVoid();
+  }
+
+  std::vector<notdec::bin2llvm::NativeRegisterCallInputSlot> slots;
+  slots.push_back(makeTestEvidenceRegSlot("ZMM0", 0, 64, true));
+  slots.push_back(makeTestEvidenceRegSlot("ZMM1", 0, 64, true));
+  notdec::bin2llvm::LocalSsaCallsiteEvidenceOptions options;
+  options.EvidenceSlots = &slots;
+  notdec::bin2llvm::RegisterUnitMap units =
+      notdec::bin2llvm::collectRegisterUnits(module);
+  notdec::bin2llvm::AbiFacts abi =
+      notdec::bin2llvm::collectAbiFacts(module, units);
+  std::vector<notdec::bin2llvm::NativeRegisterExternalCallsite> callsites =
+      notdec::bin2llvm::collectLocalSsaExternalCallsiteEvidence(module, units,
+                                                                abi, options);
+
+  bool ok = true;
+  using Origin = notdec::bin2llvm::NativeRegisterCallsiteValueOrigin;
+  const auto *evidence =
+      findLocalSsaCallsiteEvidence(callsites, call);
+  ok &= expect(evidence != nullptr,
+               "float-spill local-prefix callsite evidence missing");
+  if (evidence != nullptr) {
+    const auto *zmm0Slot = findLocalSsaSlotEvidence(*evidence, "ZMM0");
+    const auto *zmm1Slot = findLocalSsaSlotEvidence(*evidence, "ZMM1");
+    ok &= expect(zmm0Slot != nullptr &&
+                     zmm0Slot->Origin == Origin::LocalDefinition &&
+                     !zmm0Slot->ConsumedLocal,
+                 "float-spill local-prefix ZMM0 misclassified");
+    ok &= expect(zmm1Slot != nullptr &&
+                     zmm1Slot->Origin == Origin::LocalDefinition &&
+                     !zmm1Slot->ConsumedLocal,
+                 "float-spill local-prefix ZMM1 was wrongly ConsumedLocal");
+  }
+  notdec::bin2llvm::NativeExternalPrototypeMap prototypes;
+  (void)notdec::bin2llvm::inferExternalCallShapes(prototypes, callsites, units,
+                                                  false);
+  auto prototypeIt = prototypes.find("float_spill_local_prefix_ext");
+  ok &= expect(prototypeIt != prototypes.end() &&
+                   prototypeIt->second.FixedArgs == 2 &&
+                   prototypeIt->second.TypedParams.size() == 2 &&
+                   prototypeIt->second.TypedParams[0] ==
+                       notdec::bin2llvm::NativeExternalPrototype::ValueType::
+                           Double &&
+                   prototypeIt->second.TypedParams[1] ==
+                       notdec::bin2llvm::NativeExternalPrototype::ValueType::
+                           Double,
+               "float-spill local-prefix did not retain both float args");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after float-spill local-prefix test");
+}
+
+bool testFloatCrossGapCallerInputGapSpillNotConsumedLocal() {
+  llvm::LLVMContext context;
+  llvm::Module module("local-ssa-float-spill-caller-input-gap", context);
+  module.setDataLayout("e-p:64:64");
+  attachFloatSpillTestAbi(module, 2);
+  llvm::Type *i8Type = llvm::Type::getInt8Ty(context);
+  llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::Type *floatType = llvm::Type::getFloatTy(context);
+  llvm::Type *doubleType = llvm::Type::getDoubleTy(context);
+  llvm::Type *zmmType = llvm::IntegerType::get(context, 512);
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  auto *frameType = llvm::ArrayType::get(i8Type, 64);
+  llvm::GlobalVariable *zmm0 = createTestZmmRegister(module, "ZMM0");
+  llvm::GlobalVariable *zmm1 = createTestZmmRegister(module, "ZMM1");
+  auto *zmmSink = new llvm::GlobalVariable(
+      module, zmmType, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "float_spill_caller_input_sink");
+  auto *floatSource = new llvm::GlobalVariable(
+      module, floatType, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "float_spill_caller_input_source");
+  llvm::Function *unknownExt = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage,
+      "float_spill_caller_input_ext", module);
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "float_spill_caller_input_caller", module);
+  llvm::CallInst *call = nullptr;
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", caller));
+    llvm::AllocaInst *frame =
+        builder.CreateAlloca(frameType, nullptr, "notdec_stack.native");
+    llvm::Value *frameSlot = builder.CreateInBoundsGEP(
+        frameType, frame, {builder.getInt64(0), builder.getInt64(8)},
+        "spill.slot");
+    llvm::Value *entryZmm0 = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, zmm0,
+        zmmType, 512, 0, nullptr, "ZMM0.entry");
+    llvm::Value *realUse = builder.CreateAdd(
+        entryZmm0, llvm::ConstantInt::get(zmmType, 1), "zmm0.entry.use");
+    builder.CreateStore(realUse, zmmSink);
+    llvm::Value *loadedFloat =
+        builder.CreateLoad(floatType, floatSource, "caller.input.f32");
+    llvm::Value *d =
+        builder.CreateFPExt(loadedFloat, doubleType, "caller.input.f64");
+    builder.CreateStore(d, frameSlot);
+    llvm::Value *bits = builder.CreateBitCast(d, i64Type, "caller.input.bits");
+    createTestFloatCallIn(builder, zmm1, i64Type, 64, 0, bits,
+                          "ZMM1.call_in", 1);
+    call = builder.CreateCall(voidType, unknownExt);
+    notdec::bin2llvm::setNativeRegisterCallsiteId(*call, 1);
+    builder.CreateRetVoid();
+  }
+
+  std::vector<notdec::bin2llvm::NativeRegisterCallInputSlot> slots;
+  slots.push_back(makeTestEvidenceRegSlot("ZMM0", 0, 64, true));
+  slots.push_back(makeTestEvidenceRegSlot("ZMM1", 0, 64, true));
+  notdec::bin2llvm::LocalSsaCallsiteEvidenceOptions options;
+  options.EvidenceSlots = &slots;
+  notdec::bin2llvm::RegisterUnitMap units =
+      notdec::bin2llvm::collectRegisterUnits(module);
+  notdec::bin2llvm::AbiFacts abi =
+      notdec::bin2llvm::collectAbiFacts(module, units);
+  std::vector<notdec::bin2llvm::NativeRegisterExternalCallsite> callsites =
+      notdec::bin2llvm::collectLocalSsaExternalCallsiteEvidence(module, units,
+                                                                abi, options);
+
+  bool ok = true;
+  using Origin = notdec::bin2llvm::NativeRegisterCallsiteValueOrigin;
+  const auto *evidence =
+      findLocalSsaCallsiteEvidence(callsites, call);
+  ok &= expect(evidence != nullptr,
+               "float-spill caller-input callsite evidence missing");
+  if (evidence != nullptr) {
+    const auto *zmm0Slot = findLocalSsaSlotEvidence(*evidence, "ZMM0");
+    const auto *zmm1Slot = findLocalSsaSlotEvidence(*evidence, "ZMM1");
+    ok &= expect(zmm0Slot != nullptr &&
+                     zmm0Slot->Origin == Origin::ForwardedEntry &&
+                     zmm0Slot->CallerInput && !zmm0Slot->ConsumedLocal,
+                 "float-spill caller-input ZMM0 gap misclassified");
+    ok &= expect(zmm1Slot != nullptr &&
+                     zmm1Slot->Origin == Origin::LocalDefinition &&
+                     !zmm1Slot->ConsumedLocal,
+                 "float-spill caller-input ZMM1 was wrongly ConsumedLocal");
+  }
+  notdec::bin2llvm::NativeExternalPrototypeMap prototypes;
+  (void)notdec::bin2llvm::inferExternalCallShapes(prototypes, callsites, units,
+                                                  false);
+  auto prototypeIt = prototypes.find("float_spill_caller_input_ext");
+  ok &= expect(prototypeIt != prototypes.end() &&
+                   prototypeIt->second.FixedArgs == 2 &&
+                   prototypeIt->second.TypedParams.size() == 2 &&
+                   prototypeIt->second.TypedParams[0] ==
+                       notdec::bin2llvm::NativeExternalPrototype::ValueType::
+                           Double &&
+                   prototypeIt->second.TypedParams[1] ==
+                       notdec::bin2llvm::NativeExternalPrototype::ValueType::
+                           Double,
+               "float-spill caller-input did not retain both float args");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after float-spill caller-input test");
+}
+
+bool testFloatCrossGapOrdinaryRamOrNonDominatingStoreNotConsumedLocal() {
+  bool ok = true;
+  for (bool nonDominating : {false, true}) {
+    llvm::LLVMContext context;
+    llvm::Module module(nonDominating
+                            ? "local-ssa-float-spill-non-dominating"
+                            : "local-ssa-float-spill-ordinary-ram",
+                        context);
+    module.setDataLayout("e-p:64:64");
+    attachFloatSpillTestAbi(module, 2);
+    llvm::Type *i8Type = llvm::Type::getInt8Ty(context);
+    llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+    llvm::Type *floatType = llvm::Type::getFloatTy(context);
+    llvm::Type *doubleType = llvm::Type::getDoubleTy(context);
+    auto *voidType =
+        llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+    auto *frameType = llvm::ArrayType::get(i8Type, 64);
+    llvm::GlobalVariable *zmm0 = createTestZmmRegister(module, "ZMM0");
+    llvm::GlobalVariable *zmm1 = createTestZmmRegister(module, "ZMM1");
+    (void)zmm0;
+    auto *floatSource = new llvm::GlobalVariable(
+        module, floatType, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+        "float_spill_store_target_source");
+    llvm::Function *unknownExt = llvm::Function::Create(
+        voidType, llvm::GlobalValue::ExternalLinkage,
+        "float_spill_store_target_ext", module);
+    llvm::Function *caller = llvm::Function::Create(
+        voidType, llvm::GlobalValue::InternalLinkage,
+        "float_spill_store_target_caller", module);
+    llvm::CallInst *call = nullptr;
+    if (!nonDominating) {
+      llvm::IRBuilder<> builder(
+          llvm::BasicBlock::Create(context, "entry", caller));
+      llvm::AllocaInst *ram =
+          builder.CreateAlloca(frameType, nullptr, "ordinary_ram");
+      llvm::Value *ramSlot = builder.CreateInBoundsGEP(
+          frameType, ram, {builder.getInt64(0), builder.getInt64(8)},
+          "ordinary.ram.slot");
+      llvm::Value *loadedFloat =
+          builder.CreateLoad(floatType, floatSource, "spilled.f32");
+      llvm::Value *d =
+          builder.CreateFPExt(loadedFloat, doubleType, "spilled.f64");
+      builder.CreateStore(d, ramSlot);
+      llvm::Value *bits = builder.CreateBitCast(d, i64Type, "spilled.bits");
+      createTestFloatCallIn(builder, zmm1, i64Type, 64, 0, bits,
+                            "ZMM1.call_in", 1);
+      call = builder.CreateCall(voidType, unknownExt);
+      notdec::bin2llvm::setNativeRegisterCallsiteId(*call, 1);
+      builder.CreateRetVoid();
+    } else {
+      llvm::BasicBlock *entry =
+          llvm::BasicBlock::Create(context, "entry", caller);
+      llvm::BasicBlock *storeBlock =
+          llvm::BasicBlock::Create(context, "store", caller);
+      llvm::BasicBlock *callBlock =
+          llvm::BasicBlock::Create(context, "call", caller);
+      llvm::IRBuilder<> builder(entry);
+      llvm::AllocaInst *frame =
+          builder.CreateAlloca(frameType, nullptr, "notdec_stack.native");
+      llvm::Value *loadedFloat =
+          builder.CreateLoad(floatType, floatSource, "spilled.f32");
+      llvm::Value *d =
+          builder.CreateFPExt(loadedFloat, doubleType, "spilled.f64");
+      llvm::Value *bits = builder.CreateBitCast(d, i64Type, "spilled.bits");
+      builder.CreateCondBr(llvm::ConstantInt::getTrue(context), storeBlock,
+                           callBlock);
+
+      builder.SetInsertPoint(storeBlock);
+      llvm::Value *frameSlot = builder.CreateInBoundsGEP(
+          frameType, frame, {builder.getInt64(0), builder.getInt64(8)},
+          "spill.slot");
+      builder.CreateStore(d, frameSlot);
+      builder.CreateRetVoid();
+
+      builder.SetInsertPoint(callBlock);
+      createTestFloatCallIn(builder, zmm1, i64Type, 64, 0, bits,
+                            "ZMM1.call_in", 1);
+      call = builder.CreateCall(voidType, unknownExt);
+      notdec::bin2llvm::setNativeRegisterCallsiteId(*call, 1);
+      builder.CreateRetVoid();
+    }
+
+    std::vector<notdec::bin2llvm::NativeRegisterCallInputSlot> slots;
+    slots.push_back(makeTestEvidenceRegSlot("ZMM0", 0, 64, true));
+    slots.push_back(makeTestEvidenceRegSlot("ZMM1", 0, 64, true));
+    notdec::bin2llvm::LocalSsaCallsiteEvidenceOptions options;
+    options.EvidenceSlots = &slots;
+    notdec::bin2llvm::RegisterUnitMap units =
+        notdec::bin2llvm::collectRegisterUnits(module);
+    notdec::bin2llvm::AbiFacts abi =
+        notdec::bin2llvm::collectAbiFacts(module, units);
+    std::vector<notdec::bin2llvm::NativeRegisterExternalCallsite> callsites =
+        notdec::bin2llvm::collectLocalSsaExternalCallsiteEvidence(
+            module, units, abi, options);
+
+    using Origin = notdec::bin2llvm::NativeRegisterCallsiteValueOrigin;
+    const auto *evidence =
+        findLocalSsaCallsiteEvidence(callsites, call);
+    ok &= expect(evidence != nullptr,
+                 "float-spill store-target callsite evidence missing");
+    if (evidence != nullptr) {
+      const auto *zmm0Slot = findLocalSsaSlotEvidence(*evidence, "ZMM0");
+      const auto *zmm1Slot = findLocalSsaSlotEvidence(*evidence, "ZMM1");
+      ok &= expect(zmm0Slot != nullptr &&
+                       zmm0Slot->Origin == Origin::ForwardedEntry &&
+                       !zmm0Slot->CallerInput && !zmm0Slot->ConsumedLocal,
+                   "float-spill store-target ZMM0 gap misclassified");
+      ok &= expect(zmm1Slot != nullptr &&
+                       zmm1Slot->Origin == Origin::LocalDefinition &&
+                       !zmm1Slot->ConsumedLocal,
+                   "float-spill store-target ZMM1 was wrongly ConsumedLocal");
+    }
+    notdec::bin2llvm::NativeExternalPrototypeMap prototypes;
+    (void)notdec::bin2llvm::inferExternalCallShapes(prototypes, callsites,
+                                                    units, false);
+    auto prototypeIt = prototypes.find("float_spill_store_target_ext");
+    ok &= expect(prototypeIt != prototypes.end() &&
+                     prototypeIt->second.FixedArgs == 2 &&
+                     prototypeIt->second.TypedParams.size() == 2 &&
+                     prototypeIt->second.TypedParams[0] ==
+                         notdec::bin2llvm::NativeExternalPrototype::ValueType::
+                             Double &&
+                     prototypeIt->second.TypedParams[1] ==
+                         notdec::bin2llvm::NativeExternalPrototype::ValueType::
+                             Double,
+                 "float-spill store-target did not retain both float args");
+    ok &= verifyOk(module,
+                   "module failed verifier after float-spill store-target test");
+  }
+  return ok;
+}
+
+bool testFloatCrossGapSpillDisabledInSoundMode() {
+  llvm::LLVMContext context;
+  llvm::Module module("local-ssa-float-spill-sound-mode", context);
+  module.setDataLayout("e-p:64:64");
+  attachFloatSpillTestAbi(module, 2);
+  llvm::Type *i8Type = llvm::Type::getInt8Ty(context);
+  llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::Type *floatType = llvm::Type::getFloatTy(context);
+  llvm::Type *doubleType = llvm::Type::getDoubleTy(context);
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  auto *frameType = llvm::ArrayType::get(i8Type, 64);
+  llvm::GlobalVariable *zmm0 = createTestZmmRegister(module, "ZMM0");
+  llvm::GlobalVariable *zmm1 = createTestZmmRegister(module, "ZMM1");
+  (void)zmm0;
+  auto *floatSource = new llvm::GlobalVariable(
+      module, floatType, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "float_spill_sound_source");
+  llvm::Function *unknownExt = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage,
+      "float_spill_sound_ext", module);
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "float_spill_sound_caller", module);
+  llvm::CallInst *call = nullptr;
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", caller));
+    llvm::AllocaInst *frame =
+        builder.CreateAlloca(frameType, nullptr, "notdec_stack.native");
+    llvm::Value *frameSlot = builder.CreateInBoundsGEP(
+        frameType, frame, {builder.getInt64(0), builder.getInt64(8)},
+        "spill.slot");
+    llvm::Value *loadedFloat =
+        builder.CreateLoad(floatType, floatSource, "spilled.f32");
+    llvm::Value *d =
+        builder.CreateFPExt(loadedFloat, doubleType, "spilled.f64");
+    builder.CreateStore(d, frameSlot);
+    llvm::Value *bits = builder.CreateBitCast(d, i64Type, "spilled.bits");
+    createTestFloatCallIn(builder, zmm1, i64Type, 64, 0, bits,
+                          "ZMM1.call_in", 1);
+    call = builder.CreateCall(voidType, unknownExt);
+    notdec::bin2llvm::setNativeRegisterCallsiteId(*call, 1);
+    builder.CreateRetVoid();
+  }
+
+  std::vector<notdec::bin2llvm::NativeRegisterCallInputSlot> slots;
+  slots.push_back(makeTestEvidenceRegSlot("ZMM0", 0, 64, true));
+  slots.push_back(makeTestEvidenceRegSlot("ZMM1", 0, 64, true));
+  notdec::bin2llvm::LocalSsaCallsiteEvidenceOptions options;
+  options.EvidenceSlots = &slots;
+  options.Sound = true;
+  notdec::bin2llvm::RegisterUnitMap units =
+      notdec::bin2llvm::collectRegisterUnits(module);
+  notdec::bin2llvm::AbiFacts abi =
+      notdec::bin2llvm::collectAbiFacts(module, units);
+  std::vector<notdec::bin2llvm::NativeRegisterExternalCallsite> callsites =
+      notdec::bin2llvm::collectLocalSsaExternalCallsiteEvidence(module, units,
+                                                                abi, options);
+
+  bool ok = true;
+  using Origin = notdec::bin2llvm::NativeRegisterCallsiteValueOrigin;
+  const auto *evidence =
+      findLocalSsaCallsiteEvidence(callsites, call);
+  ok &= expect(evidence != nullptr,
+               "float-spill sound-mode callsite evidence missing");
+  if (evidence != nullptr) {
+    const auto *zmm0Slot = findLocalSsaSlotEvidence(*evidence, "ZMM0");
+    const auto *zmm1Slot = findLocalSsaSlotEvidence(*evidence, "ZMM1");
+    ok &= expect(zmm0Slot != nullptr &&
+                     zmm0Slot->Origin == Origin::ForwardedEntry &&
+                     !zmm0Slot->CallerInput && !zmm0Slot->ConsumedLocal,
+                 "float-spill sound-mode ZMM0 gap misclassified");
+    ok &= expect(zmm1Slot != nullptr &&
+                     zmm1Slot->Origin == Origin::LocalDefinition &&
+                     !zmm1Slot->ConsumedLocal,
+                 "float-spill sound-mode ZMM1 was wrongly ConsumedLocal");
+  }
+  notdec::bin2llvm::NativeExternalPrototypeMap prototypes;
+  (void)notdec::bin2llvm::inferExternalCallShapes(prototypes, callsites, units,
+                                                  false);
+  auto prototypeIt = prototypes.find("float_spill_sound_ext");
+  ok &= expect(prototypeIt != prototypes.end() &&
+                   prototypeIt->second.FixedArgs == 2 &&
+                   prototypeIt->second.TypedParams.size() == 2 &&
+                   prototypeIt->second.TypedParams[0] ==
+                       notdec::bin2llvm::NativeExternalPrototype::ValueType::
+                           Double &&
+                   prototypeIt->second.TypedParams[1] ==
+                       notdec::bin2llvm::NativeExternalPrototype::ValueType::
+                           Double,
+               "float-spill sound-mode did not retain both float args");
+  return ok &&
+         verifyOk(module,
+                  "module failed verifier after float-spill sound-mode test");
+}
+
+bool testFloatCrossGapUnreachableCallBlockStoreNotConsumedLocal() {
+  llvm::LLVMContext context;
+  llvm::Module module("local-ssa-float-spill-unreachable-call", context);
+  module.setDataLayout("e-p:64:64");
+  attachFloatSpillTestAbi(module, 2);
+  llvm::Type *i8Type = llvm::Type::getInt8Ty(context);
+  llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::Type *floatType = llvm::Type::getFloatTy(context);
+  llvm::Type *doubleType = llvm::Type::getDoubleTy(context);
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  auto *frameType = llvm::ArrayType::get(i8Type, 64);
+  llvm::GlobalVariable *zmm0 = createTestZmmRegister(module, "ZMM0");
+  llvm::GlobalVariable *zmm1 = createTestZmmRegister(module, "ZMM1");
+  (void)zmm0;
+  auto *floatSource = new llvm::GlobalVariable(
+      module, floatType, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "float_spill_unreachable_source");
+  llvm::Function *unknownExt = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage,
+      "float_spill_unreachable_ext", module);
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "float_spill_unreachable_caller", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::BasicBlock *callBlock =
+      llvm::BasicBlock::Create(context, "call", caller);
+  llvm::CallInst *call = nullptr;
+  llvm::Value *storedDouble = nullptr;
+  {
+    llvm::IRBuilder<> builder(entry);
+    llvm::AllocaInst *frame =
+        builder.CreateAlloca(frameType, nullptr, "notdec_stack.native");
+    llvm::Value *frameSlot = builder.CreateInBoundsGEP(
+        frameType, frame, {builder.getInt64(0), builder.getInt64(8)},
+        "spill.slot");
+    llvm::Value *loadedFloat =
+        builder.CreateLoad(floatType, floatSource, "spilled.f32");
+    storedDouble =
+        builder.CreateFPExt(loadedFloat, doubleType, "spilled.f64");
+    builder.CreateStore(storedDouble, frameSlot);
+    builder.CreateRetVoid();
+
+    builder.SetInsertPoint(callBlock);
+    llvm::Value *bits =
+        builder.CreateBitCast(storedDouble, i64Type, "spilled.bits");
+    createTestFloatCallIn(builder, zmm1, i64Type, 64, 0, bits,
+                          "ZMM1.call_in", 1);
+    call = builder.CreateCall(voidType, unknownExt);
+    notdec::bin2llvm::setNativeRegisterCallsiteId(*call, 1);
+    builder.CreateRetVoid();
+  }
+
+  std::vector<notdec::bin2llvm::NativeRegisterCallInputSlot> slots;
+  slots.push_back(makeTestEvidenceRegSlot("ZMM0", 0, 64, true));
+  slots.push_back(makeTestEvidenceRegSlot("ZMM1", 0, 64, true));
+  notdec::bin2llvm::LocalSsaCallsiteEvidenceOptions options;
+  options.EvidenceSlots = &slots;
+  notdec::bin2llvm::RegisterUnitMap units =
+      notdec::bin2llvm::collectRegisterUnits(module);
+  notdec::bin2llvm::AbiFacts abi =
+      notdec::bin2llvm::collectAbiFacts(module, units);
+  std::vector<notdec::bin2llvm::NativeRegisterExternalCallsite> callsites =
+      notdec::bin2llvm::collectLocalSsaExternalCallsiteEvidence(module, units,
+                                                                abi, options);
+
+  bool ok = true;
+  using Origin = notdec::bin2llvm::NativeRegisterCallsiteValueOrigin;
+  const auto *evidence = findLocalSsaCallsiteEvidence(callsites, call);
+  ok &= expect(evidence != nullptr,
+               "float-spill unreachable-call callsite evidence missing");
+  if (evidence != nullptr) {
+    const auto *zmm0Slot = findLocalSsaSlotEvidence(*evidence, "ZMM0");
+    const auto *zmm1Slot = findLocalSsaSlotEvidence(*evidence, "ZMM1");
+    ok &= expect(zmm0Slot != nullptr &&
+                     zmm0Slot->Origin == Origin::ForwardedEntry &&
+                     !zmm0Slot->CallerInput && !zmm0Slot->ConsumedLocal,
+                 "float-spill unreachable-call ZMM0 gap misclassified");
+    ok &= expect(zmm1Slot != nullptr &&
+                     zmm1Slot->Origin == Origin::LocalDefinition &&
+                     !zmm1Slot->ConsumedLocal,
+                 "float-spill unreachable-call ZMM1 was wrongly ConsumedLocal");
+  }
+  notdec::bin2llvm::NativeExternalPrototypeMap prototypes;
+  (void)notdec::bin2llvm::inferExternalCallShapes(prototypes, callsites, units,
+                                                  false);
+  auto prototypeIt = prototypes.find("float_spill_unreachable_ext");
+  ok &= expect(prototypeIt != prototypes.end() &&
+                   prototypeIt->second.FixedArgs == 2 &&
+                   prototypeIt->second.TypedParams.size() == 2 &&
+                   prototypeIt->second.TypedParams[0] ==
+                       notdec::bin2llvm::NativeExternalPrototype::ValueType::
+                           Double &&
+                   prototypeIt->second.TypedParams[1] ==
+                       notdec::bin2llvm::NativeExternalPrototype::ValueType::
+                           Double,
+               "float-spill unreachable-call did not retain both float args");
+  return ok &&
+         verifyOk(module,
+                  "module failed verifier after float-spill unreachable test");
+}
+
+bool testFloatCrossGapConstantDerivedValueNotConsumedLocal() {
+  bool ok = true;
+  for (int variant = 0; variant < 2; ++variant) {
+    const bool useBitcast = variant == 1;
+    llvm::LLVMContext context;
+    llvm::Module module(useBitcast ? "local-ssa-float-spill-bitcast-const"
+                                   : "local-ssa-float-spill-freeze-const",
+                        context);
+    module.setDataLayout("e-p:64:64");
+    attachFloatSpillTestAbi(module, 2);
+    llvm::Type *i8Type = llvm::Type::getInt8Ty(context);
+    llvm::Type *i32Type = llvm::Type::getInt32Ty(context);
+    llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+    auto *voidType =
+        llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+    auto *frameType = llvm::ArrayType::get(i8Type, 64);
+    llvm::GlobalVariable *zmm0 = createTestZmmRegister(module, "ZMM0");
+    llvm::GlobalVariable *zmm1 = createTestZmmRegister(module, "ZMM1");
+    (void)zmm0;
+    const std::string extName =
+        useBitcast ? "float_spill_bitcast_const_ext"
+                   : "float_spill_freeze_const_ext";
+    llvm::Function *unknownExt = llvm::Function::Create(
+        voidType, llvm::GlobalValue::ExternalLinkage, extName, module);
+    llvm::Function *caller = llvm::Function::Create(
+        voidType, llvm::GlobalValue::InternalLinkage,
+        useBitcast ? "float_spill_bitcast_const_caller"
+                   : "float_spill_freeze_const_caller",
+        module);
+    llvm::CallInst *call = nullptr;
+    {
+      llvm::IRBuilder<> builder(
+          llvm::BasicBlock::Create(context, "entry", caller));
+      llvm::AllocaInst *frame =
+          builder.CreateAlloca(frameType, nullptr, "notdec_stack.native");
+      llvm::Value *frameSlot = builder.CreateInBoundsGEP(
+          frameType, frame, {builder.getInt64(0), builder.getInt64(8)},
+          "spill.slot");
+      llvm::Value *rawValue = nullptr;
+      if (useBitcast) {
+        auto *global = new llvm::GlobalVariable(
+            module, i32Type, false, llvm::GlobalValue::ExternalLinkage,
+            nullptr, "float_spill_bitcast_const_global");
+        llvm::Constant *constant = llvm::ConstantVector::get(
+            {llvm::ConstantExpr::getPtrToInt(global, i32Type),
+             llvm::ConstantInt::get(i32Type, 2)});
+        builder.CreateStore(constant, frameSlot);
+        rawValue = builder.Insert(new llvm::BitCastInst(
+            constant, i64Type, "const.spill.bits"));
+      } else {
+        auto *global = new llvm::GlobalVariable(
+            module, i64Type, false, llvm::GlobalValue::ExternalLinkage,
+            nullptr, "float_spill_freeze_const_global");
+        llvm::Constant *constant =
+            llvm::ConstantExpr::getPtrToInt(global, i64Type);
+        builder.CreateStore(constant, frameSlot);
+        rawValue = builder.Insert(
+            new llvm::FreezeInst(constant, "const.spill.frozen"));
+      }
+      createTestFloatCallIn(builder, zmm1, i64Type, 64, 0, rawValue,
+                            "ZMM1.call_in", 1);
+      call = builder.CreateCall(voidType, unknownExt);
+      notdec::bin2llvm::setNativeRegisterCallsiteId(*call, 1);
+      builder.CreateRetVoid();
+    }
+
+    std::vector<notdec::bin2llvm::NativeRegisterCallInputSlot> slots;
+    slots.push_back(makeTestEvidenceRegSlot("ZMM0", 0, 64, true));
+    slots.push_back(makeTestEvidenceRegSlot("ZMM1", 0, 64, true));
+    notdec::bin2llvm::LocalSsaCallsiteEvidenceOptions options;
+    options.EvidenceSlots = &slots;
+    notdec::bin2llvm::RegisterUnitMap units =
+        notdec::bin2llvm::collectRegisterUnits(module);
+    notdec::bin2llvm::AbiFacts abi =
+        notdec::bin2llvm::collectAbiFacts(module, units);
+    std::vector<notdec::bin2llvm::NativeRegisterExternalCallsite> callsites =
+        notdec::bin2llvm::collectLocalSsaExternalCallsiteEvidence(
+            module, units, abi, options);
+
+    using Origin = notdec::bin2llvm::NativeRegisterCallsiteValueOrigin;
+    const auto *evidence = findLocalSsaCallsiteEvidence(callsites, call);
+    ok &= expect(evidence != nullptr,
+                 "float-spill constant-derived callsite evidence missing");
+    if (evidence != nullptr) {
+      const auto *zmm0Slot = findLocalSsaSlotEvidence(*evidence, "ZMM0");
+      const auto *zmm1Slot = findLocalSsaSlotEvidence(*evidence, "ZMM1");
+      ok &= expect(zmm0Slot != nullptr &&
+                       zmm0Slot->Origin == Origin::ForwardedEntry &&
+                       !zmm0Slot->CallerInput && !zmm0Slot->ConsumedLocal,
+                   "float-spill constant-derived ZMM0 gap misclassified");
+      ok &= expect(zmm1Slot != nullptr &&
+                       zmm1Slot->Origin == Origin::LocalDefinition &&
+                       !zmm1Slot->ConsumedLocal,
+                   "float-spill constant-derived ZMM1 was wrongly "
+                   "ConsumedLocal");
+    }
+    notdec::bin2llvm::NativeExternalPrototypeMap prototypes;
+    (void)notdec::bin2llvm::inferExternalCallShapes(prototypes, callsites,
+                                                    units, false);
+    auto prototypeIt = prototypes.find(extName);
+    ok &= expect(prototypeIt != prototypes.end() &&
+                     prototypeIt->second.FixedArgs == 2 &&
+                     prototypeIt->second.TypedParams.size() == 2 &&
+                     prototypeIt->second.TypedParams[0] ==
+                         notdec::bin2llvm::NativeExternalPrototype::ValueType::
+                             Double &&
+                     prototypeIt->second.TypedParams[1] ==
+                         notdec::bin2llvm::NativeExternalPrototype::ValueType::
+                             Double,
+                 "float-spill constant-derived did not retain both float "
+                 "args");
+    ok &= verifyOk(
+        module,
+        "module failed verifier after float-spill constant-derived test");
+  }
+  return ok;
+}
+
+bool testFloatCrossGapNonByteAlignedLShrNotConsumedLocal() {
+  llvm::LLVMContext context;
+  llvm::Module module("local-ssa-float-spill-lshr-unaligned", context);
+  module.setDataLayout("e-p:64:64");
+  attachFloatSpillTestAbi(module, 2);
+  llvm::Type *i8Type = llvm::Type::getInt8Ty(context);
+  llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  auto *frameType = llvm::ArrayType::get(i8Type, 64);
+  llvm::GlobalVariable *zmm0 = createTestZmmRegister(module, "ZMM0");
+  llvm::GlobalVariable *zmm1 = createTestZmmRegister(module, "ZMM1");
+  (void)zmm0;
+  llvm::Function *unknownExt = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage,
+      "float_spill_lshr_unaligned_ext", module);
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "float_spill_lshr_unaligned_caller", module);
+  llvm::CallInst *call = nullptr;
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", caller));
+    llvm::AllocaInst *frame =
+        builder.CreateAlloca(frameType, nullptr, "notdec_stack.native");
+    llvm::Value *frameSlot = builder.CreateInBoundsGEP(
+        frameType, frame, {builder.getInt64(0), builder.getInt64(8)},
+        "spill.slot");
+    llvm::Value *entryZmm =
+        notdec::bin2llvm::createNativeRegisterBoundary(
+            builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry,
+            zmm1, i64Type, 64, 0, nullptr, "ZMM1.entry");
+    builder.CreateStore(entryZmm, frameSlot);
+    llvm::Value *shifted = builder.CreateLShr(
+        entryZmm, llvm::ConstantInt::get(i64Type, 3), "entry.lshr3");
+    createTestFloatCallIn(builder, zmm1, i64Type, 64, 0, shifted,
+                          "ZMM1.call_in", 1);
+    call = builder.CreateCall(voidType, unknownExt);
+    notdec::bin2llvm::setNativeRegisterCallsiteId(*call, 1);
+    builder.CreateRetVoid();
+  }
+
+  std::vector<notdec::bin2llvm::NativeRegisterCallInputSlot> slots;
+  slots.push_back(makeTestEvidenceRegSlot("ZMM0", 0, 64, true));
+  slots.push_back(makeTestEvidenceRegSlot("ZMM1", 0, 64, true));
+  notdec::bin2llvm::LocalSsaCallsiteEvidenceOptions options;
+  options.EvidenceSlots = &slots;
+  notdec::bin2llvm::RegisterUnitMap units =
+      notdec::bin2llvm::collectRegisterUnits(module);
+  notdec::bin2llvm::AbiFacts abi =
+      notdec::bin2llvm::collectAbiFacts(module, units);
+  std::vector<notdec::bin2llvm::NativeRegisterExternalCallsite> callsites =
+      notdec::bin2llvm::collectLocalSsaExternalCallsiteEvidence(module, units,
+                                                                abi, options);
+
+  bool ok = true;
+  using Origin = notdec::bin2llvm::NativeRegisterCallsiteValueOrigin;
+  const auto *evidence = findLocalSsaCallsiteEvidence(callsites, call);
+  ok &= expect(evidence != nullptr,
+               "float-spill lshr-unaligned callsite evidence missing");
+  if (evidence != nullptr) {
+    const auto *zmm0Slot = findLocalSsaSlotEvidence(*evidence, "ZMM0");
+    const auto *zmm1Slot = findLocalSsaSlotEvidence(*evidence, "ZMM1");
+    ok &= expect(zmm0Slot != nullptr &&
+                     zmm0Slot->Origin == Origin::ForwardedEntry &&
+                     !zmm0Slot->CallerInput && !zmm0Slot->ConsumedLocal,
+                 "float-spill lshr-unaligned ZMM0 gap misclassified");
+    ok &= expect(zmm1Slot != nullptr &&
+                     zmm1Slot->Origin == Origin::LocalDefinition &&
+                     !zmm1Slot->ConsumedLocal,
+                 "float-spill lshr-unaligned ZMM1 was wrongly ConsumedLocal");
+  }
+  notdec::bin2llvm::NativeExternalPrototypeMap prototypes;
+  (void)notdec::bin2llvm::inferExternalCallShapes(prototypes, callsites, units,
+                                                  false);
+  auto prototypeIt = prototypes.find("float_spill_lshr_unaligned_ext");
+  ok &= expect(prototypeIt != prototypes.end() &&
+                   prototypeIt->second.FixedArgs == 2 &&
+                   prototypeIt->second.TypedParams.size() == 2 &&
+                   prototypeIt->second.TypedParams[0] ==
+                       notdec::bin2llvm::NativeExternalPrototype::ValueType::
+                           Double &&
+                   prototypeIt->second.TypedParams[1] ==
+                       notdec::bin2llvm::NativeExternalPrototype::ValueType::
+                           Double,
+               "float-spill lshr-unaligned did not retain both float args");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after float-spill lshr test");
+}
+
+bool testFloatCrossGapConsumedPreviousEntryNotUntouchedGap() {
+  llvm::LLVMContext context;
+  llvm::Module module("local-ssa-float-spill-consumed-gap", context);
+  module.setDataLayout("e-p:64:64");
+  attachFloatSpillTestAbi(module, 2);
+  llvm::Type *i8Type = llvm::Type::getInt8Ty(context);
+  llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::Type *floatType = llvm::Type::getFloatTy(context);
+  llvm::Type *doubleType = llvm::Type::getDoubleTy(context);
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  auto *frameType = llvm::ArrayType::get(i8Type, 64);
+  llvm::GlobalVariable *zmm0 = createTestZmmRegister(module, "ZMM0");
+  llvm::GlobalVariable *zmm1 = createTestZmmRegister(module, "ZMM1");
+  auto *floatSource = new llvm::GlobalVariable(
+      module, floatType, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "float_spill_consumed_gap_source");
+  llvm::Function *unknownExt = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage,
+      "float_spill_consumed_gap_ext", module);
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "float_spill_consumed_gap_caller", module);
+  llvm::CallInst *call = nullptr;
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", caller));
+    llvm::AllocaInst *frame =
+        builder.CreateAlloca(frameType, nullptr, "notdec_stack.native");
+    llvm::Value *frameSlot = builder.CreateInBoundsGEP(
+        frameType, frame, {builder.getInt64(0), builder.getInt64(8)},
+        "spill.slot");
+    llvm::Value *entryZmm0 =
+        notdec::bin2llvm::createNativeRegisterBoundary(
+            builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry,
+            zmm0, i64Type, 64, 0, nullptr, "ZMM0.entry");
+    llvm::CallInst *zmm0Node = createTestFloatCallIn(
+        builder, zmm0, i64Type, 64, 0, entryZmm0, "ZMM0.call_in", 1);
+    zmm0Node->setMetadata("notdec.register.consumed_local",
+                          llvm::MDNode::get(context, {}));
+    llvm::Value *loadedFloat =
+        builder.CreateLoad(floatType, floatSource, "spilled.f32");
+    llvm::Value *d =
+        builder.CreateFPExt(loadedFloat, doubleType, "spilled.f64");
+    builder.CreateStore(d, frameSlot);
+    llvm::Value *bits = builder.CreateBitCast(d, i64Type, "spilled.bits");
+    createTestFloatCallIn(builder, zmm1, i64Type, 64, 0, bits,
+                          "ZMM1.call_in", 1);
+    call = builder.CreateCall(voidType, unknownExt);
+    notdec::bin2llvm::setNativeRegisterCallsiteId(*call, 1);
+    builder.CreateRetVoid();
+  }
+
+  std::vector<notdec::bin2llvm::NativeRegisterCallInputSlot> slots;
+  slots.push_back(makeTestEvidenceRegSlot("ZMM0", 0, 64, true));
+  slots.push_back(makeTestEvidenceRegSlot("ZMM1", 0, 64, true));
+  notdec::bin2llvm::LocalSsaCallsiteEvidenceOptions options;
+  options.EvidenceSlots = &slots;
+  notdec::bin2llvm::RegisterUnitMap units =
+      notdec::bin2llvm::collectRegisterUnits(module);
+  notdec::bin2llvm::AbiFacts abi =
+      notdec::bin2llvm::collectAbiFacts(module, units);
+  std::vector<notdec::bin2llvm::NativeRegisterExternalCallsite> callsites =
+      notdec::bin2llvm::collectLocalSsaExternalCallsiteEvidence(module, units,
+                                                                abi, options);
+
+  bool ok = true;
+  using Origin = notdec::bin2llvm::NativeRegisterCallsiteValueOrigin;
+  const auto *evidence = findLocalSsaCallsiteEvidence(callsites, call);
+  ok &= expect(evidence != nullptr,
+               "float-spill consumed-gap callsite evidence missing");
+  if (evidence != nullptr) {
+    const auto *zmm0Slot = findLocalSsaSlotEvidence(*evidence, "ZMM0");
+    const auto *zmm1Slot = findLocalSsaSlotEvidence(*evidence, "ZMM1");
+    ok &= expect(zmm0Slot != nullptr &&
+                     zmm0Slot->Origin == Origin::ForwardedEntry &&
+                     !zmm0Slot->CallerInput && !zmm0Slot->ExplicitCopy &&
+                     zmm0Slot->ConsumedLocal,
+                 "float-spill consumed-gap ZMM0 misclassified");
+    ok &= expect(zmm1Slot != nullptr &&
+                     zmm1Slot->Origin == Origin::LocalDefinition &&
+                     !zmm1Slot->ConsumedLocal,
+                 "float-spill consumed-gap ZMM1 was wrongly ConsumedLocal");
+  }
+  return ok &&
+         verifyOk(module,
+                  "module failed verifier after float-spill consumed-gap test");
+}
+
+bool testFloatCrossGapByteAlignedLShrEntryBoundaryNotConsumedLocal() {
+  llvm::LLVMContext context;
+  llvm::Module module("local-ssa-float-spill-lshr-entry-boundary", context);
+  module.setDataLayout("e-p:64:64");
+  attachFloatSpillTestAbi(module, 2);
+  llvm::Type *i8Type = llvm::Type::getInt8Ty(context);
+  llvm::Type *i32Type = llvm::Type::getInt32Ty(context);
+  llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  auto *frameType = llvm::ArrayType::get(i8Type, 64);
+  llvm::GlobalVariable *zmm0 = createTestZmmRegister(module, "ZMM0");
+  llvm::GlobalVariable *zmm1 = createTestZmmRegister(module, "ZMM1");
+  llvm::GlobalVariable *rbx = createRegisterGlobal(module, "RBX");
+  (void)zmm0;
+  llvm::Function *unknownExt = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage,
+      "float_spill_lshr_entry_boundary_ext", module);
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "float_spill_lshr_entry_boundary_caller", module);
+  llvm::CallInst *call = nullptr;
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", caller));
+    llvm::AllocaInst *frame =
+        builder.CreateAlloca(frameType, nullptr, "notdec_stack.native");
+    llvm::Value *frameSlot = builder.CreateInBoundsGEP(
+        frameType, frame, {builder.getInt64(0), builder.getInt64(8)},
+        "spill.slot");
+    llvm::Value *entryRbx =
+        notdec::bin2llvm::createNativeRegisterBoundary(
+            builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry,
+            rbx, i64Type, 64, 0, nullptr, "RBX.entry");
+    builder.CreateStore(entryRbx, frameSlot);
+    llvm::Value *shifted = builder.CreateLShr(
+        entryRbx, llvm::ConstantInt::get(i64Type, 32), "entry.lshr32");
+    llvm::Value *shiftedHigh =
+        builder.CreateTrunc(shifted, i32Type, "entry.lshr32.lo");
+    createTestFloatCallIn(builder, zmm1, i32Type, 32, 0,
+                          llvm::ConstantInt::get(i32Type, 0), "ZMM1.lo.call_in",
+                          1);
+    createTestFloatCallIn(builder, zmm1, i32Type, 32, 32, shiftedHigh,
+                          "ZMM1.hi.call_in", 1);
+    call = builder.CreateCall(voidType, unknownExt);
+    notdec::bin2llvm::setNativeRegisterCallsiteId(*call, 1);
+    builder.CreateRetVoid();
+  }
+
+  std::vector<notdec::bin2llvm::NativeRegisterCallInputSlot> slots;
+  slots.push_back(makeTestEvidenceRegSlot("ZMM0", 0, 64, true));
+  slots.push_back(makeTestEvidenceRegSlot("ZMM1", 0, 64, true));
+  notdec::bin2llvm::LocalSsaCallsiteEvidenceOptions options;
+  options.EvidenceSlots = &slots;
+  notdec::bin2llvm::RegisterUnitMap units =
+      notdec::bin2llvm::collectRegisterUnits(module);
+  notdec::bin2llvm::AbiFacts abi =
+      notdec::bin2llvm::collectAbiFacts(module, units);
+  std::vector<notdec::bin2llvm::NativeRegisterExternalCallsite> callsites =
+      notdec::bin2llvm::collectLocalSsaExternalCallsiteEvidence(module, units,
+                                                                abi, options);
+
+  bool ok = true;
+  using Origin = notdec::bin2llvm::NativeRegisterCallsiteValueOrigin;
+  const auto *evidence = findLocalSsaCallsiteEvidence(callsites, call);
+  ok &= expect(evidence != nullptr,
+               "float-spill lshr-entry-boundary callsite evidence missing");
+  if (evidence != nullptr) {
+    const auto *zmm0Slot = findLocalSsaSlotEvidence(*evidence, "ZMM0");
+    const auto *zmm1Slot = findLocalSsaSlotEvidence(*evidence, "ZMM1");
+    ok &= expect(zmm0Slot != nullptr &&
+                     zmm0Slot->Origin == Origin::ForwardedEntry &&
+                     !zmm0Slot->CallerInput && !zmm0Slot->ConsumedLocal,
+                 "float-spill lshr-entry-boundary ZMM0 gap misclassified");
+    ok &= expect(zmm1Slot != nullptr &&
+                     zmm1Slot->Origin == Origin::LocalDefinition &&
+                     !zmm1Slot->ConsumedLocal,
+                 "float-spill lshr-entry-boundary ZMM1 was wrongly "
+                 "ConsumedLocal");
+  }
+  notdec::bin2llvm::NativeExternalPrototypeMap prototypes;
+  (void)notdec::bin2llvm::inferExternalCallShapes(prototypes, callsites, units,
+                                                  false);
+  auto prototypeIt = prototypes.find("float_spill_lshr_entry_boundary_ext");
+  ok &= expect(prototypeIt != prototypes.end() &&
+                   prototypeIt->second.FixedArgs == 2 &&
+                   prototypeIt->second.TypedParams.size() == 2 &&
+                   prototypeIt->second.TypedParams[0] ==
+                       notdec::bin2llvm::NativeExternalPrototype::ValueType::
+                           Double &&
+                   prototypeIt->second.TypedParams[1] ==
+                       notdec::bin2llvm::NativeExternalPrototype::ValueType::
+                           Double,
+               "float-spill lshr-entry-boundary did not retain both float "
+               "args");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after float-spill lshr-entry-"
+                   "boundary test");
+}
+
+bool testFloatCrossGapRenamedNativeFrameSpillConsumedLocal() {
+  llvm::LLVMContext context;
+  llvm::Module module("local-ssa-float-spill-renamed-frame", context);
+  module.setDataLayout("e-p:64:64");
+  attachFloatSpillTestAbi(module, 2);
+  llvm::Type *i8Type = llvm::Type::getInt8Ty(context);
+  llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::Type *floatType = llvm::Type::getFloatTy(context);
+  llvm::Type *doubleType = llvm::Type::getDoubleTy(context);
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  auto *frameType = llvm::ArrayType::get(i8Type, 64);
+  llvm::GlobalVariable *zmm0 = createTestZmmRegister(module, "ZMM0");
+  llvm::GlobalVariable *zmm1 = createTestZmmRegister(module, "ZMM1");
+  (void)zmm0;
+  auto *floatSource = new llvm::GlobalVariable(
+      module, floatType, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "float_spill_renamed_frame_source");
+  llvm::Function *unknownExt = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage,
+      "float_spill_renamed_frame_ext", module);
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "float_spill_renamed_frame_caller", module);
+  llvm::CallInst *call = nullptr;
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", caller));
+    llvm::AllocaInst *frame =
+        builder.CreateAlloca(frameType, nullptr, "notdec_stack.native.1");
+    llvm::Value *frameSlot = builder.CreateInBoundsGEP(
+        frameType, frame, {builder.getInt64(0), builder.getInt64(8)},
+        "spill.slot");
+    llvm::Value *loadedFloat =
+        builder.CreateLoad(floatType, floatSource, "spilled.f32");
+    llvm::Value *d =
+        builder.CreateFPExt(loadedFloat, doubleType, "spilled.f64");
+    builder.CreateStore(d, frameSlot);
+    llvm::Value *bits = builder.CreateBitCast(d, i64Type, "spilled.bits");
+    createTestFloatCallIn(builder, zmm1, i64Type, 64, 0, bits,
+                          "ZMM1.call_in", 1);
+    call = builder.CreateCall(voidType, unknownExt);
+    notdec::bin2llvm::setNativeRegisterCallsiteId(*call, 1);
+    builder.CreateRetVoid();
+  }
+
+  std::vector<notdec::bin2llvm::NativeRegisterCallInputSlot> slots;
+  slots.push_back(makeTestEvidenceRegSlot("ZMM0", 0, 64, true));
+  slots.push_back(makeTestEvidenceRegSlot("ZMM1", 0, 64, true));
+  notdec::bin2llvm::LocalSsaCallsiteEvidenceOptions options;
+  options.EvidenceSlots = &slots;
+  notdec::bin2llvm::RegisterUnitMap units =
+      notdec::bin2llvm::collectRegisterUnits(module);
+  notdec::bin2llvm::AbiFacts abi =
+      notdec::bin2llvm::collectAbiFacts(module, units);
+  std::vector<notdec::bin2llvm::NativeRegisterExternalCallsite> callsites =
+      notdec::bin2llvm::collectLocalSsaExternalCallsiteEvidence(module, units,
+                                                                abi, options);
+
+  bool ok = true;
+  using Origin = notdec::bin2llvm::NativeRegisterCallsiteValueOrigin;
+  const auto *evidence = findLocalSsaCallsiteEvidence(callsites, call);
+  ok &= expect(evidence != nullptr,
+               "float-spill renamed-frame callsite evidence missing");
+  if (evidence != nullptr) {
+    const auto *zmm0Slot = findLocalSsaSlotEvidence(*evidence, "ZMM0");
+    const auto *zmm1Slot = findLocalSsaSlotEvidence(*evidence, "ZMM1");
+    ok &= expect(zmm0Slot != nullptr &&
+                     zmm0Slot->Origin == Origin::ForwardedEntry &&
+                     !zmm0Slot->CallerInput && !zmm0Slot->ConsumedLocal,
+                 "float-spill renamed-frame ZMM0 gap misclassified");
+    ok &= expect(zmm1Slot != nullptr &&
+                     zmm1Slot->Origin == Origin::LocalDefinition &&
+                     zmm1Slot->ConsumedLocal,
+                 "float-spill renamed-frame ZMM1 was not ConsumedLocal");
+  }
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after float-spill renamed-frame test");
+}
+
 } // namespace
 
 int main() {
@@ -15333,5 +16955,20 @@ int main() {
   ok &= testLocalVectorRegisterPointerPhiAndSelectLoads();
   ok &= testLocalVectorRegisterMixedPointerSelectRejected();
   ok &= testLocalVectorRegisterMixedPointerPhiRejected();
+  ok &= testFloatCrossGapSpilledBitcastConsumedLocal();
+  ok &= testFloatCrossGapSpilledIndirectFloat32ConsumedLocal();
+  ok &= testFloatCrossGapSpilledCrossBlockDominatedStoreConsumedLocal();
+  ok &= testFloatCrossGapSpilledDownwardFreezeBitcastConsumedLocal();
+  ok &= testFloatCrossGapNoGapSpilledArgumentNotConsumedLocal();
+  ok &= testFloatCrossGapContinuousLocalPrefixSpillNotConsumedLocal();
+  ok &= testFloatCrossGapCallerInputGapSpillNotConsumedLocal();
+  ok &= testFloatCrossGapOrdinaryRamOrNonDominatingStoreNotConsumedLocal();
+  ok &= testFloatCrossGapSpillDisabledInSoundMode();
+  ok &= testFloatCrossGapUnreachableCallBlockStoreNotConsumedLocal();
+  ok &= testFloatCrossGapConstantDerivedValueNotConsumedLocal();
+  ok &= testFloatCrossGapNonByteAlignedLShrNotConsumedLocal();
+  ok &= testFloatCrossGapConsumedPreviousEntryNotUntouchedGap();
+  ok &= testFloatCrossGapByteAlignedLShrEntryBoundaryNotConsumedLocal();
+  ok &= testFloatCrossGapRenamedNativeFrameSpillConsumedLocal();
   return ok ? 0 : 1;
 }

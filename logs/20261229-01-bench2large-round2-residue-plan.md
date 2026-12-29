@@ -155,3 +155,13 @@
   - **独立复审收口**：一轮只读复审捕获 B1（32/64 位落点与 `[32:64)` 分段出口）、B2（`entryHighZero` 反转）、M1（`scalarFloatValueHasConsumingUse` 穿透 PHI/Select + FPExt/FPTrunc + CallIn）、M2–M5（4 处单测假通过）、M6（`floatSlotForLiveMask` 仅对返回槽传 `allowNarrow128=true` 保护 AArch64 参数）、Minor 1–3；二轮只读复审捕获 1 个 Major（新增多值索引 `CallOutsByKey` 解决单值 `CallOuts` map 顺序覆盖）与 2 个 Minor（`ReturnSlots` 优先级与回归测试），全部修复并通过 `native_register_demand_test`、`native_register_interface_test`、`native_register_core_test`。
   - **真实样本抽检**：`ffmpeg-libavutil`（`--start-stage local-register-ssa`）verify PASS、`reads=37`（零新增读），24 个根函数签名恢复真实 `float`/`double`（`av_display_rotation_get`、`av_bessel_i0`、`FUN_2f550..FUN_2fb10` 恢复 `double`，10 个浮点回调恢复 `float`），`av_aes_ctr_free`/`av_buffer_default_free`/`av_bmg_get`/`FUN_1c876` 全部保持 `void`。
   - **全量 `clang22` 428 `sem-equiv` 护栏**（`20261229-d1-root-float-clang22-all428-sem-equiv`，428/428 verify OK、`unknown=0`、`audit_reads=289`、`EQ=10,719`、`NEQ=439`）：相对 `20261228-363212e-clang22-all428-item1-sem-equiv`（`NEQ=447`）**0 例 `EQ→NEQ` 回归**（`NEQ` 净降 8 例）。
+
+### 4.2 决策项 3 精确规格与验收结果（`feat-float-gap-spill-block`）
+
+- **问题根因与修正口径（取消无条件 3A，按 3A/3B 合并）**：
+  - 不在 `FunctionBuilder::preScanConsumedBeforeCall` 无条件把 `partial_read -> store` 标成 `ConsumedLocal`（否则会误杀无间隙调用点 `movsd %xmm0, [rsp+8]; call unknown_ext` 跨调用 spill 真实实参模式）。
+  - 因 `FunctionBuilder` 已将 `partial_read(@ZMM_j)` 替换为与 `call_in` 同源的 SSA 值，在 `lib/passes/register/NativeQuickPreScanAndEvidence.cpp` 统一实现 `EvidenceClassifier::spilledToLocalNativeFrameBeforeCall`：仅在默认模式（`!options.Sound`）下，当候选调用点（未知外部、间接、内部变参）的高编号浮点槽之前存在未触碰 `!CallerInput && !ExplicitCopy && !ConsumedLocal` 浮点入口间隙，且所有非零段（跳过零扩展常量段、`nullptr` 保守拒绝）向上沿非常量/非 `notdec.reg.*` 边界的 `BitCast`/`Freeze` 或标量 ≤64 位字节对齐 `Trunc`/`LShr` 追溯并向下沿 `BitCast`/`Freeze` 命中支配调用点（同块 `comesBefore` 或可达跨块 `domTree.dominates`）的非 volatile/atomic `StoreInst` 写入 `notdec_stack.native*` 本地栈帧时，记 `ConsumedLocal` 阻断跨间隙架桥。
+- **独立复审与验收结果**：
+  - 一轮只读复审捕获 M1（不可达块 `DomTree::dominates` 恒真）、M2(a/b)（向上剥离常量绕过与非字节对齐 `LShr` 过宽）与 m1/m2/m3；二轮只读复审确认 0 Blocker / 0 Major，收口 1 处边界节点防护对称性与测试断言；15 个正/负例回归单测（含 mutation 验证）与 `native_register_localssa_test`、`native_register_demand_test` 全绿。
+  - **真实样本抽检**：`ffmpeg-libswresample` `reads: 8 → 2`（`FUN_a4a0` 归零、`av_malloc_array(i64, i64)` 恢复 2 参整型调用）；`vim` `reads: 170 → 122`（-48，`FUN_132cf0`/`FUN_133750` `ZMM0/1/2` 读归零）。
+  - **全量 `clang22` 428 `sem-equiv` 护栏**（`20261229-d3-float-gap-spill-clang22-all428-sem-equiv`，428/428 verify OK、`unknown=0`、`audit_reads=289`、`EQ=10,735`、`NEQ=439`）：相对决策项 1（`b29e8c0`）与 `363212e` 基线均 **0 例 `EQ→NEQ` 回归**。
