@@ -5969,12 +5969,10 @@ bool testMatchedCanaryStoreErasedWithNotdecRegBoundaryAndPhiEscape() {
 }
 
 // Guardrails for matched canary stores: an active load through a PHI or
-// SelectInst that can resolve to the canary slot, an external call receiving
-// `ptrtoint(gep frame, 184)`, or `notdec.reg.call_in.i64` explicitly carrying
-// that canary slot address must still keep the prologue store and its
-// FS_OFFSET load.
-bool testMatchedCanaryStoreKeepsSlotReaderOrExplicitEscape() {
-  auto runCase = [](int mode, const char *moduleName,
+// SelectInst that can resolve to the canary slot must still keep the prologue
+// store and its FS_OFFSET load.
+bool testMatchedCanaryStoreKeepsExplicitSlotLoadReaders() {
+  auto runCase = [](bool useSelect, const char *moduleName,
                     const char *caseLabel) {
     llvm::LLVMContext context;
     llvm::Module module(moduleName, context);
@@ -5996,17 +5994,6 @@ bool testMatchedCanaryStoreKeepsSlotReaderOrExplicitEscape() {
     llvm::Function *failFunction = llvm::Function::Create(
         voidType, llvm::GlobalValue::ExternalLinkage, "__stack_chk_fail",
         module);
-    auto *externalType = llvm::FunctionType::get(
-        llvm::Type::getVoidTy(context), {i64Type}, false);
-    llvm::Function *external = llvm::Function::Create(
-        externalType, llvm::GlobalValue::ExternalLinkage,
-        (std::string(caseLabel) + ".external").c_str(), module);
-    auto *callInType = llvm::FunctionType::get(
-        llvm::Type::getVoidTy(context), {ptrType, i64Type, i64Type, i64Type},
-        false);
-    llvm::Function *callIn = llvm::Function::Create(
-        callInType, llvm::GlobalValue::ExternalLinkage,
-        "notdec.reg.call_in.i64", module);
     auto *functionType = llvm::FunctionType::get(
         llvm::Type::getVoidTy(context), {}, false);
     llvm::Function *function = llvm::Function::Create(
@@ -6061,7 +6048,7 @@ bool testMatchedCanaryStoreKeepsSlotReaderOrExplicitEscape() {
         success, failBlock);
 
     builder.SetInsertPoint(success);
-    if (mode == 0) {
+    if (!useSelect) {
       llvm::LoadInst *cond =
           builder.CreateLoad(i1Type, sideCond, "side.cond");
       builder.CreateCondBr(cond, left, right);
@@ -6085,14 +6072,7 @@ bool testMatchedCanaryStoreKeepsSlotReaderOrExplicitEscape() {
           builder.CreateLoad(i64Type, pointerPhi, "slot.reader.load");
       builder.CreateStore(extraLoad, sink);
       builder.CreateRetVoid();
-    } else if (mode == 1) {
-      llvm::Value *canaryPointer =
-          builder.CreateConstGEP1_64(i8Type, frame, 184, "escape.canary");
-      llvm::Value *canaryInteger =
-          builder.CreatePtrToInt(canaryPointer, i64Type, "escape.canary.int");
-      builder.CreateCall(externalType, external, {canaryInteger});
-      builder.CreateRetVoid();
-    } else if (mode == 2) {
+    } else {
       llvm::LoadInst *cond =
           builder.CreateLoad(i1Type, sideCond, "side.cond");
       llvm::Value *canaryPointer =
@@ -6104,15 +6084,6 @@ bool testMatchedCanaryStoreKeepsSlotReaderOrExplicitEscape() {
       llvm::LoadInst *extraLoad =
           builder.CreateLoad(i64Type, selected, "select.reader.load");
       builder.CreateStore(extraLoad, sink);
-      builder.CreateRetVoid();
-    } else {
-      llvm::Value *canaryPointer =
-          builder.CreateConstGEP1_64(i8Type, frame, 184, "callin.canary");
-      llvm::Value *canaryInteger =
-          builder.CreatePtrToInt(canaryPointer, i64Type, "callin.canary.int");
-      builder.CreateCall(callInType, callIn,
-                         {fsOffset, llvm::ConstantInt::get(i64Type, 0),
-                          canaryInteger, llvm::ConstantInt::get(i64Type, 1)});
       builder.CreateRetVoid();
     }
 
@@ -6130,21 +6101,147 @@ bool testMatchedCanaryStoreKeepsSlotReaderOrExplicitEscape() {
                (prefix + "prologue canary store was unexpectedly erased")
                    .c_str()) &&
            expect(hasRegisterLoad(*function, "FS_OFFSET"),
-                  (prefix + "prologue FS_OFFSET load was unexpectedly erased")
-                      .c_str()) &&
+                   (prefix + "prologue FS_OFFSET load was unexpectedly erased")
+                       .c_str()) &&
            verifyOk(
                module,
                (prefix + "module failed verifier after guardrail test").c_str());
   };
-  bool ok = runCase(0, "summary-ssa-canary-matched-phi-reader",
+  bool ok = runCase(false, "summary-ssa-canary-matched-phi-reader",
                     "matched_phi_slot_reader");
-  ok &= runCase(1, "summary-ssa-canary-matched-explicit-escape",
-                "matched_explicit_slot_escape");
-  ok &= runCase(2, "summary-ssa-canary-matched-select-reader",
+  ok &= runCase(true, "summary-ssa-canary-matched-select-reader",
                 "matched_select_slot_reader");
-  ok &= runCase(3, "summary-ssa-canary-matched-notdec-call-in",
-                "matched_notdec_call_in_slot_escape");
   return ok;
+}
+
+// ffmpeg-libavutil::FUN_83920 / wolfssl::wc_RNG_HealthTest_ex shape:
+// GCC/Clang -fstack-protector-strong packs the local array right below the
+// canary slot, so the one-past-the-end sentinel `&buf[N]` has exactly the same
+// offset as the canary slot.  Storing that sentinel into @RCX, comparing a
+// pointer to it, and passing it to an external call are legal uses that never
+// dereference the slot through a load; the matched prologue canary store and
+// FS_OFFSET load must still be erased.  A reachable independent
+// `__stack_chk_fail` branch keeps `hasStackCheckFail == true` so orphan cleanup
+// cannot mask the matched-store path.
+bool testMatchedCanaryStoreErasedWithOnePastEndSentinelPointer() {
+  llvm::LLVMContext context;
+  llvm::Module module("summary-ssa-canary-matched-one-past-end-sentinel",
+                      context);
+  attachTestAbi(module);
+  llvm::Type *i1Type = llvm::Type::getInt1Ty(context);
+  llvm::Type *i8Type = llvm::Type::getInt8Ty(context);
+  llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::Type *ptrType = llvm::PointerType::get(context, 0);
+  llvm::GlobalVariable *fsOffset = createRegisterGlobal(module, "FS_OFFSET");
+  llvm::GlobalVariable *rcx = createRegisterGlobal(module, "RCX");
+  auto *sideCond = new llvm::GlobalVariable(
+      module, i1Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "one_past_end.side_cond");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "one_past_end_sink");
+  auto *voidType = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+  llvm::Function *failFunction = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "__stack_chk_fail",
+      module);
+  auto *externalType = llvm::FunctionType::get(
+      llvm::Type::getVoidTy(context), {i64Type}, false);
+  llvm::Function *external = llvm::Function::Create(
+      externalType, llvm::GlobalValue::ExternalLinkage,
+      "one_past_end_external", module);
+  auto *functionType = llvm::FunctionType::get(
+      llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *function = llvm::Function::Create(
+      functionType, llvm::GlobalValue::ExternalLinkage,
+      "matched_canary_one_past_end_sentinel", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::BasicBlock *check =
+      llvm::BasicBlock::Create(context, "check", function);
+  llvm::BasicBlock *success =
+      llvm::BasicBlock::Create(context, "success", function);
+  llvm::BasicBlock *successExit =
+      llvm::BasicBlock::Create(context, "success.exit", function);
+  llvm::BasicBlock *extraFail =
+      llvm::BasicBlock::Create(context, "extra.fail", function);
+  llvm::BasicBlock *failBlock =
+      llvm::BasicBlock::Create(context, "fail", function);
+
+  llvm::IRBuilder<> builder(entry);
+  llvm::AllocaInst *frame = builder.CreateAlloca(
+      llvm::ArrayType::get(i8Type, 1024), nullptr, "notdec_stack.native");
+  llvm::Value *slot =
+      builder.CreateConstGEP1_64(i8Type, frame, 552, "saved.canary.slot");
+  llvm::LoadInst *prologueBase =
+      loadRegister(builder, fsOffset, "FS_OFFSET", "tls.base.save");
+  llvm::Value *prologueAddress = builder.CreateAdd(
+      prologueBase, llvm::ConstantInt::get(i64Type, 40), "tls.save.addr");
+  llvm::Value *prologuePointer =
+      builder.CreateIntToPtr(prologueAddress, ptrType, "tls.save.ptr");
+  llvm::LoadInst *prologueCanary =
+      builder.CreateLoad(i64Type, prologuePointer, "tls.save.canary");
+  llvm::StoreInst *prologueStore =
+      builder.CreateStore(prologueCanary, slot);
+  llvm::WeakTrackingVH prologueStoreHandle(prologueStore);
+  builder.CreateBr(check);
+
+  builder.SetInsertPoint(check);
+  llvm::LoadInst *savedCanary =
+      builder.CreateLoad(i64Type, slot, "saved.canary");
+  llvm::LoadInst *checkBase =
+      loadRegister(builder, fsOffset, "FS_OFFSET", "tls.base.check");
+  llvm::Value *checkAddress = builder.CreateAdd(
+      checkBase, llvm::ConstantInt::get(i64Type, 40), "tls.check.addr");
+  llvm::Value *checkPointer =
+      builder.CreateIntToPtr(checkAddress, ptrType, "tls.check.ptr");
+  llvm::LoadInst *checkCanary =
+      builder.CreateLoad(i64Type, checkPointer, "tls.check.canary");
+  builder.CreateCondBr(
+      builder.CreateICmpEQ(savedCanary, checkCanary, "canary.same"), success,
+      failBlock);
+
+  builder.SetInsertPoint(success);
+  llvm::Value *buf =
+      builder.CreateConstGEP1_64(i8Type, frame, 488, "local.buf");
+  llvm::Value *endInteger =
+      builder.CreatePtrToInt(slot, i64Type, "local.buf.end.int");
+  storeRegister(builder, rcx, endInteger, "RCX");
+  llvm::Value *probeInteger =
+      builder.CreatePtrToInt(buf, i64Type, "local.buf.probe.int");
+  llvm::Value *atEnd =
+      builder.CreateICmpEQ(probeInteger, endInteger, "local.buf.at.end");
+  builder.CreateCall(externalType, external, {endInteger});
+  llvm::Value *atEndValue =
+      builder.CreateZExt(atEnd, i64Type, "local.buf.at.end.zext");
+  builder.CreateStore(atEndValue, sink);
+  llvm::LoadInst *extraCond =
+      builder.CreateLoad(i1Type, sideCond, "extra.fail.cond");
+  builder.CreateCondBr(extraCond, extraFail, successExit);
+
+  builder.SetInsertPoint(successExit);
+  builder.CreateRetVoid();
+
+  builder.SetInsertPoint(extraFail);
+  builder.CreateCall(voidType, failFunction, {});
+  builder.CreateUnreachable();
+
+  builder.SetInsertPoint(failBlock);
+  builder.CreateCall(voidType, failFunction, {});
+  builder.CreateUnreachable();
+
+  auto summary = notdec::bin2llvm::runNativeStackCanaryCleanup(module);
+  return expect(summary.CanaryChecksRemoved == 1,
+                "matched canary check with one-past-end sentinel pointer was "
+                "not removed") &&
+         expect(llvm::dyn_cast_or_null<llvm::StoreInst>(prologueStoreHandle) ==
+                    nullptr,
+                "one-past-end sentinel pointer kept the matched prologue "
+                "canary store") &&
+         expect(!hasRegisterLoad(*function, "FS_OFFSET"),
+                "one-past-end sentinel pointer kept the prologue FS_OFFSET "
+                "load") &&
+         verifyOk(module,
+                  "module failed verifier after one-past-end sentinel test");
 }
 
 struct StackClashOrphanOptions {
@@ -8035,7 +8132,8 @@ int main() {
   ok &= testUnreachableCanaryCheckKeepsReachablePrologueStore();
   ok &= testMatchedCanaryStoreErasedWithDynamicLocalArrayRead();
   ok &= testMatchedCanaryStoreErasedWithNotdecRegBoundaryAndPhiEscape();
-  ok &= testMatchedCanaryStoreKeepsSlotReaderOrExplicitEscape();
+  ok &= testMatchedCanaryStoreKeepsExplicitSlotLoadReaders();
+  ok &= testMatchedCanaryStoreErasedWithOnePastEndSentinelPointer();
   ok &= testStackClashLoopExitOrphanCanaryStoreIsErased();
   ok &= testStackClashLoopUnreachableExitKeepsCanaryStore();
   ok &= testStackClashLoopExitOverlappingLoadKeepsCanaryStore();

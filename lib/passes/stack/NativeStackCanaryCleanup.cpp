@@ -3178,56 +3178,6 @@ bool pointerExplicitlyOverlapsFrameSlot(
   return false;
 }
 
-// Escape scan for an already-matched canary store: only an exact resolution to
-// an overlapping canary slot (possibly through PHI/Select) blocks erasure.
-// Derivation from the frame alloca is deliberately NOT treated as an escape,
-// because unrelated local buffers (e.g. `&buf` at frame+32) share the frame.
-bool pointerExplicitlyEscapesFrameSlot(
-    llvm::Value *value, const llvm::AllocaInst &frame, int64_t slotOffset,
-    uint64_t slotSize, const llvm::DataLayout &layout,
-    const llvm::DominatorTree &domTree, const llvm::Instruction &contextInst,
-    llvm::SmallPtrSetImpl<llvm::Value *> &visited) {
-  if (value == nullptr) {
-    return false;
-  }
-  value = value->stripPointerCasts();
-  if (!visited.insert(value).second) {
-    return false;
-  }
-  std::optional<std::pair<llvm::AllocaInst *, int64_t>> slot;
-  if (value->getType()->isPointerTy()) {
-    slot = resolveFrameConstantOffset(value, &contextInst, layout, domTree);
-  } else if (value->getType()->isIntegerTy()) {
-    slot = nativeFrameIntegerConstantOffset(value, layout);
-  }
-  if (slot) {
-    return slot->first == &frame &&
-           byteRangesOverlapChecked(slotOffset, slotSize, slot->second, 1);
-  }
-  if (auto *phi = llvm::dyn_cast<llvm::PHINode>(value)) {
-    if (phi->getNumIncomingValues() == 0) {
-      return true;
-    }
-    for (llvm::Value *incoming : phi->incoming_values()) {
-      if (pointerExplicitlyEscapesFrameSlot(
-              incoming, frame, slotOffset, slotSize, layout, domTree,
-              contextInst, visited)) {
-        return true;
-      }
-    }
-    return false;
-  }
-  if (auto *select = llvm::dyn_cast<llvm::SelectInst>(value)) {
-    return pointerExplicitlyEscapesFrameSlot(
-               select->getTrueValue(), frame, slotOffset, slotSize, layout,
-               domTree, contextInst, visited) ||
-           pointerExplicitlyEscapesFrameSlot(
-               select->getFalseValue(), frame, slotOffset, slotSize, layout,
-               domTree, contextInst, visited);
-  }
-  return false;
-}
-
 bool canSafelyEraseSavedCanaryStore(llvm::StoreInst &store,
                                     const llvm::LoadInst *ignoredSavedLoad,
                                     llvm::StringRef stackPointerRegister) {
@@ -3247,6 +3197,12 @@ bool canSafelyEraseSavedCanaryStore(llvm::StoreInst &store,
     uint64_t slotSize =
         layout.getTypeStoreSize(store.getValueOperand()->getType())
             .getFixedValue();
+    // For an already-matched compile-time canary check, GCC/Clang
+    // -fstack-protector-strong packs local arrays right below the canary slot.
+    // The one-past-the-end sentinel `&buf[N]` then has exactly the canary slot
+    // offset and is legitimately stored into a register or passed to a call,
+    // but never dereferenced through a load.  Only active explicit-overlap
+    // LoadInst readers need to block erasure.
     for (llvm::Instruction &inst : llvm::instructions(*function)) {
       auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst);
       if (load == nullptr || load == ignoredSavedLoad || load->use_empty()) {
@@ -3259,44 +3215,6 @@ bool canSafelyEraseSavedCanaryStore(llvm::StoreInst &store,
               load->getPointerOperand(), *frame, slotOffset, slotSize,
               loadSize, layout, dominators, load, visited)) {
         return false;
-      }
-    }
-
-    auto pointerEscapesSlot = [&](llvm::Value *value,
-                                  llvm::Instruction &context) {
-      llvm::SmallPtrSet<llvm::Value *, 16> visited;
-      return pointerExplicitlyEscapesFrameSlot(
-          value, *frame, slotOffset, slotSize, layout, dominators, context,
-          visited);
-    };
-    for (llvm::Instruction &inst : llvm::instructions(*function)) {
-      if (&inst == &store || llvm::isa<llvm::LoadInst>(&inst)) {
-        continue;
-      }
-      if (auto *call = llvm::dyn_cast<llvm::CallBase>(&inst)) {
-        if (const llvm::Function *callee = resolveDirectCallTarget(*call);
-            callee != nullptr &&
-            callee->getName() == "notdec.register.native_frame.keep") {
-          continue;
-        }
-        for (llvm::Value *arg : call->args()) {
-          if (pointerEscapesSlot(arg, inst)) {
-            return false;
-          }
-        }
-        continue;
-      }
-      if (auto *escapeStore = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
-        if (pointerEscapesSlot(escapeStore->getValueOperand(), inst)) {
-          return false;
-        }
-        continue;
-      }
-      if (auto *ret = llvm::dyn_cast<llvm::ReturnInst>(&inst)) {
-        if (ret->getReturnValue() != nullptr &&
-            pointerEscapesSlot(ret->getReturnValue(), inst)) {
-          return false;
-        }
       }
     }
     return true;
