@@ -1022,6 +1022,23 @@ const llvm::Value *stripPointerAndIntCasts(const llvm::Value *value) {
   return value;
 }
 
+// Strip pointer/integer casts and then peel a lossless bit-reassembly Or tree
+// emitted by pre-InstCombine local register SSA range splitting; repeat with a
+// bounded budget so nested cast/reassembly layers are all removed.
+const llvm::Value *
+stripPointerAndIntCastsAndBitReassembly(const llvm::Value *value) {
+  for (unsigned step = 0; value != nullptr && step < 16; ++step) {
+    const llvm::Value *stripped = stripPointerAndIntCasts(value);
+    const llvm::Value *peeled = peelLosslessBitReassembly(stripped);
+    if (peeled == nullptr) {
+      return stripped;
+    }
+    value = peeled;
+  }
+  // Budget exhausted after peeling: drop any outer pointer/int cast left over.
+  return stripPointerAndIntCasts(value);
+}
+
 // Forward a scratch-register store-to-load pair inside one basic block.  The
 // lifter sometimes leaves `mov %vptr, @RAX; %rax = load @RAX` in the IR even
 // though no forwarding happened, so a value consumed through @RAX looks like an
@@ -1141,7 +1158,8 @@ constexpr unsigned MaxVcallLoadDepth = 4;
 // Remove a constant offset applied to a pointer-like value (`add p, const`,
 // `or p, const`, or a constant GEP) so the underlying pointer value is exposed.
 const llvm::Value *stripConstantPointerOffset(const llvm::Value *value) {
-  const llvm::Value *stripped = stripPointerAndIntCasts(value);
+  const llvm::Value *stripped =
+      stripPointerAndIntCastsAndBitReassembly(value);
   if (const auto *binary =
           llvm::dyn_cast_or_null<llvm::BinaryOperator>(stripped)) {
     if (binary->getOpcode() == llvm::Instruction::Add ||
@@ -1149,17 +1167,18 @@ const llvm::Value *stripConstantPointerOffset(const llvm::Value *value) {
       const llvm::Value *left = binary->getOperand(0);
       const llvm::Value *right = binary->getOperand(1);
       if (llvm::isa<llvm::ConstantInt>(right)) {
-        return stripPointerAndIntCasts(left);
+        return stripPointerAndIntCastsAndBitReassembly(left);
       }
       if (llvm::isa<llvm::ConstantInt>(left)) {
-        return stripPointerAndIntCasts(right);
+        return stripPointerAndIntCastsAndBitReassembly(right);
       }
     }
     return stripped;
   }
   if (const auto *gep = llvm::dyn_cast_or_null<llvm::GEPOperator>(stripped)) {
     if (gep->hasAllConstantIndices()) {
-      return stripPointerAndIntCasts(gep->getPointerOperand());
+      return stripPointerAndIntCastsAndBitReassembly(
+          gep->getPointerOperand());
     }
   }
   return stripped;
@@ -1177,7 +1196,7 @@ matchBoundedVcallReceiverLoad(const llvm::CallBase &call) {
   const llvm::Value *cursor = call.getCalledOperand();
   unsigned loadDepth = 0;
   for (unsigned step = 0; step <= MaxVcallLoadDepth; ++step) {
-    cursor = stripPointerAndIntCasts(cursor);
+    cursor = stripPointerAndIntCastsAndBitReassembly(cursor);
     cursor = peelSameBlockRegisterStoreLoad(cursor);
     // Reaching a register read at depth 0/1 is a plain register value or a
     // single-level struct member callback (`*(reg + off)`), not a vtable
@@ -1201,7 +1220,7 @@ matchBoundedVcallReceiverLoad(const llvm::CallBase &call) {
     // offset: the scratch may hold either the already-offset pointer
     // (`store (add vptr, 80), @RAX`) or the base pointer.
     const llvm::Value *pointer = peelSameBlockRegisterStoreLoad(
-        stripPointerAndIntCasts(load->getPointerOperand()));
+        stripPointerAndIntCastsAndBitReassembly(load->getPointerOperand()));
     cursor = stripConstantPointerOffset(pointer);
   }
   return std::nullopt;

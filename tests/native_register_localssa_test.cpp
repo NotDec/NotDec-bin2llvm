@@ -184,6 +184,8 @@ void inferIndirectCallInputs(
     std::map<const llvm::CallBase *,
              std::vector<NativeRegisterCallInputSlot>> &out);
 
+const llvm::Value *peelLosslessBitReassembly(const llvm::Value *value);
+
 bool truncateKnownAndDerivedNoReturnCalls(
     llvm::Module &module, const NativeExternalPrototypeMap &prototypes,
     const std::map<llvm::Function *, FunctionSummaryFacts> *facts = nullptr,
@@ -11478,6 +11480,1138 @@ bool testIndirectCallTypeSlotChainIntermediateMarkedConsumedLocal() {
                    "module failed verifier after type-slot chain consumed test");
 }
 
+llvm::Value *createLosslessBitSegment(llvm::IRBuilder<> &builder,
+                                      llvm::Value *source,
+                                      unsigned segmentOffset,
+                                      unsigned segmentWidth,
+                                      const llvm::Twine &prefix) {
+  llvm::LLVMContext &context = builder.getContext();
+  llvm::Type *resultType = source->getType();
+  llvm::Value *segment = source;
+  if (segmentOffset != 0) {
+    segment = builder.CreateLShr(
+        source, llvm::ConstantInt::get(resultType, segmentOffset),
+        prefix + ".lshr");
+  }
+  llvm::Value *low = builder.CreateTrunc(
+      segment, llvm::IntegerType::get(context, segmentWidth),
+      prefix + ".trunc");
+  llvm::Value *extended =
+      builder.CreateZExt(low, resultType, prefix + ".zext");
+  if (segmentOffset != 0) {
+    extended = builder.CreateShl(
+        extended, llvm::ConstantInt::get(resultType, segmentOffset),
+        prefix + ".shl");
+  }
+  return extended;
+}
+
+llvm::Value *createLosslessBitReassembly(
+    llvm::IRBuilder<> &builder, llvm::Value *source,
+    std::initializer_list<std::pair<unsigned, unsigned>> segments,
+    const llvm::Twine &prefix) {
+  llvm::Value *result = nullptr;
+  unsigned index = 0;
+  for (const auto &[offset, width] : segments) {
+    llvm::Value *segment = createLosslessBitSegment(
+        builder, source, offset, width,
+        prefix + "." + llvm::Twine(index++));
+    if (result == nullptr) {
+      result = segment;
+    } else {
+      result = builder.CreateOr(
+          result, segment, prefix + ".or" + llvm::Twine(index));
+    }
+  }
+  return result;
+}
+
+// 正例 1（模拟 FUN_620650 的 2 段 i8 + i56@8 位重组）：
+// `RDX = *RDI; RAX = *(RDX + 56)`，目标 `RAX` 经
+// `or(shl(zext(trunc(lshr fn, 8) to i56) to i64), 8),
+//     zext(trunc fn to i8) to i64)` 位重组后 inttoptr 间接调用。
+// RDX 必须标 ConsumedLocal，间接调用精确推断为 1 参 [RDI]。
+bool testIndirectCallVtableChainBitReassembledTargetConsumedLocal() {
+  llvm::LLVMContext context;
+  llvm::Module module("local-ssa-vtable-chain-bit-reassembled", context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAbiWithInputs(module, {"RDI", "RSI", "RDX"});
+  llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::Type *ptrType = llvm::PointerType::get(context, 0);
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rsi = createRegisterGlobal(module, "RSI");
+  llvm::GlobalVariable *rdx = createRegisterGlobal(module, "RDX");
+
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "local_ssa_vtable_chain_bit_reassembled_caller", module);
+  llvm::CallInst *indirectCall = nullptr;
+  llvm::Value *reassembled = nullptr;
+  llvm::Value *fn = nullptr;
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", caller));
+    llvm::Value *entryRdi = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, rdi,
+        i64Type, 64, 0, nullptr, "RDI.entry");
+    llvm::Value *entryRsi = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, rsi,
+        i64Type, 64, 0, nullptr, "RSI.entry");
+
+    llvm::Value *vtable = builder.CreateLoad(
+        i64Type, builder.CreateIntToPtr(entryRdi, ptrType), "vtable");
+    llvm::Value *targetAddr = builder.CreateAdd(
+        vtable, llvm::ConstantInt::get(i64Type, 56), "slot.addr");
+    fn = builder.CreateLoad(
+        i64Type, builder.CreateIntToPtr(targetAddr, ptrType), "slot.fn");
+    reassembled = createLosslessBitReassembly(
+        builder, fn, {{8, 56}, {0, 8}}, "fn.reassembly");
+
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn, rdi,
+        i64Type, 64, 0, entryRdi, "RDI.call_in", 1);
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn, rsi,
+        i64Type, 64, 0, entryRsi, "RSI.call_in", 1);
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn, rdx,
+        i64Type, 64, 0, vtable, "RDX.call_in", 1);
+    indirectCall = builder.CreateCall(
+        voidType, builder.CreateIntToPtr(reassembled, ptrType));
+    notdec::bin2llvm::setNativeRegisterCallsiteId(*indirectCall, 1);
+    builder.CreateRetVoid();
+  }
+
+  std::vector<notdec::bin2llvm::NativeRegisterCallInputSlot> slots;
+  slots.push_back(makeTestEvidenceRegSlot("RDI"));
+  slots.push_back(makeTestEvidenceRegSlot("RSI"));
+  slots.push_back(makeTestEvidenceRegSlot("RDX"));
+  notdec::bin2llvm::LocalSsaCallsiteEvidenceOptions options;
+  options.EvidenceSlots = &slots;
+  notdec::bin2llvm::RegisterUnitMap units =
+      notdec::bin2llvm::collectRegisterUnits(module);
+  notdec::bin2llvm::AbiFacts abi =
+      notdec::bin2llvm::collectAbiFacts(module, units);
+  std::vector<notdec::bin2llvm::NativeRegisterExternalCallsite> callsites =
+      notdec::bin2llvm::collectLocalSsaExternalCallsiteEvidence(module, units,
+                                                                abi, options);
+
+  bool ok = true;
+  ok &= expect(notdec::bin2llvm::peelLosslessBitReassembly(reassembled) == fn,
+               "2-segment lossless bit reassembly was not peeled to fn");
+  using Origin = notdec::bin2llvm::NativeRegisterCallsiteValueOrigin;
+  const auto *evidence =
+      findLocalSsaCallsiteEvidence(callsites, indirectCall);
+  ok &= expect(evidence != nullptr && evidence->Indirect,
+               "bit-reassembled vtable chain callsite evidence missing");
+  if (evidence != nullptr) {
+    const auto *rsiSlot = findLocalSsaSlotEvidence(*evidence, "RSI");
+    const auto *rdxSlot = findLocalSsaSlotEvidence(*evidence, "RDX");
+    ok &= expect(rsiSlot != nullptr &&
+                     rsiSlot->Origin == Origin::ForwardedEntry &&
+                     !rsiSlot->ConsumedLocal,
+                 "untouched RSI slot in bit-reassembled chain misclassified");
+    ok &= expect(rdxSlot != nullptr &&
+                     rdxSlot->Origin == Origin::LocalDefinition &&
+                     rdxSlot->ConsumedLocal,
+                 "bit-reassembled vtable chain intermediate RDX not consumed");
+  }
+
+  std::map<const llvm::CallBase *,
+           std::vector<notdec::bin2llvm::NativeRegisterCallInputSlot>>
+      indirectInputs;
+  notdec::bin2llvm::inferIndirectCallInputs(callsites, indirectInputs);
+  auto indirectIt = indirectInputs.find(indirectCall);
+  ok &= expect(indirectIt != indirectInputs.end() &&
+                   indirectIt->second.size() == 1 &&
+                   indirectIt->second[0].UnitName == "RDI",
+               "bit-reassembled vtable chain did not infer only [RDI]");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after bit-reassembled 2-segment "
+                   "vtable chain test");
+}
+
+// 正例 2：3 段嵌套 or 重组 `i8 + i8@8 + i48@16`，且中间 vtable 自身也被
+// `i32 + i32@32` 重组；仍必须标 RDX=ConsumedLocal 并推断 1 参 [RDI]。
+bool testIndirectCallVtableChainMultiSegmentBitReassemblyConsumedLocal() {
+  llvm::LLVMContext context;
+  llvm::Module module("local-ssa-vtable-chain-multi-bit-reassembled", context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAbiWithInputs(module, {"RDI", "RSI", "RDX"});
+  llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::Type *ptrType = llvm::PointerType::get(context, 0);
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rsi = createRegisterGlobal(module, "RSI");
+  llvm::GlobalVariable *rdx = createRegisterGlobal(module, "RDX");
+
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "local_ssa_vtable_chain_multi_bit_reassembled_caller", module);
+  llvm::CallInst *indirectCall = nullptr;
+  llvm::Value *reassembledVtable = nullptr;
+  llvm::Value *vtableLoad = nullptr;
+  llvm::Value *reassembledFn = nullptr;
+  llvm::Value *fn = nullptr;
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", caller));
+    llvm::Value *entryRdi = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, rdi,
+        i64Type, 64, 0, nullptr, "RDI.entry");
+    llvm::Value *entryRsi = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, rsi,
+        i64Type, 64, 0, nullptr, "RSI.entry");
+
+    vtableLoad = builder.CreateLoad(
+        i64Type, builder.CreateIntToPtr(entryRdi, ptrType), "vtable");
+    reassembledVtable = createLosslessBitReassembly(
+        builder, vtableLoad, {{32, 32}, {0, 32}}, "vtable.reassembly");
+    llvm::Value *targetAddr = builder.CreateAdd(
+        reassembledVtable, llvm::ConstantInt::get(i64Type, 56), "slot.addr");
+    fn = builder.CreateLoad(
+        i64Type, builder.CreateIntToPtr(targetAddr, ptrType), "slot.fn");
+    reassembledFn = createLosslessBitReassembly(
+        builder, fn, {{16, 48}, {8, 8}, {0, 8}}, "fn.reassembly");
+
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn, rdi,
+        i64Type, 64, 0, entryRdi, "RDI.call_in", 1);
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn, rsi,
+        i64Type, 64, 0, entryRsi, "RSI.call_in", 1);
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn, rdx,
+        i64Type, 64, 0, reassembledVtable, "RDX.call_in", 1);
+    indirectCall = builder.CreateCall(
+        voidType, builder.CreateIntToPtr(reassembledFn, ptrType));
+    notdec::bin2llvm::setNativeRegisterCallsiteId(*indirectCall, 1);
+    builder.CreateRetVoid();
+  }
+
+  std::vector<notdec::bin2llvm::NativeRegisterCallInputSlot> slots;
+  slots.push_back(makeTestEvidenceRegSlot("RDI"));
+  slots.push_back(makeTestEvidenceRegSlot("RSI"));
+  slots.push_back(makeTestEvidenceRegSlot("RDX"));
+  notdec::bin2llvm::LocalSsaCallsiteEvidenceOptions options;
+  options.EvidenceSlots = &slots;
+  notdec::bin2llvm::RegisterUnitMap units =
+      notdec::bin2llvm::collectRegisterUnits(module);
+  notdec::bin2llvm::AbiFacts abi =
+      notdec::bin2llvm::collectAbiFacts(module, units);
+  std::vector<notdec::bin2llvm::NativeRegisterExternalCallsite> callsites =
+      notdec::bin2llvm::collectLocalSsaExternalCallsiteEvidence(module, units,
+                                                                abi, options);
+
+  bool ok = true;
+  ok &= expect(notdec::bin2llvm::peelLosslessBitReassembly(reassembledVtable) ==
+                   vtableLoad,
+               "i32+i32@32 vtable reassembly was not peeled");
+  ok &= expect(notdec::bin2llvm::peelLosslessBitReassembly(reassembledFn) == fn,
+               "3-segment nested fn reassembly was not peeled");
+  using Origin = notdec::bin2llvm::NativeRegisterCallsiteValueOrigin;
+  const auto *evidence =
+      findLocalSsaCallsiteEvidence(callsites, indirectCall);
+  ok &= expect(evidence != nullptr && evidence->Indirect,
+               "multi-segment bit-reassembled chain callsite evidence missing");
+  if (evidence != nullptr) {
+    const auto *rsiSlot = findLocalSsaSlotEvidence(*evidence, "RSI");
+    const auto *rdxSlot = findLocalSsaSlotEvidence(*evidence, "RDX");
+    ok &= expect(rsiSlot != nullptr &&
+                     rsiSlot->Origin == Origin::ForwardedEntry &&
+                     !rsiSlot->ConsumedLocal,
+                 "untouched RSI in multi-segment chain misclassified");
+    ok &= expect(rdxSlot != nullptr &&
+                     rdxSlot->Origin == Origin::LocalDefinition &&
+                     rdxSlot->ConsumedLocal,
+                 "reassembled vtable intermediate RDX was not consumed");
+  }
+
+  std::map<const llvm::CallBase *,
+           std::vector<notdec::bin2llvm::NativeRegisterCallInputSlot>>
+      indirectInputs;
+  notdec::bin2llvm::inferIndirectCallInputs(callsites, indirectInputs);
+  auto indirectIt = indirectInputs.find(indirectCall);
+  ok &= expect(indirectIt != indirectInputs.end() &&
+                   indirectIt->second.size() == 1 &&
+                   indirectIt->second[0].UnitName == "RDI",
+               "multi-segment bit-reassembled chain did not infer only [RDI]");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after multi-segment bit-reassembled "
+                   "vtable chain test");
+}
+
+// 负例 1（有损缺位重组）：`or(shl(zext(trunc(lshr fn, 16) to i48), 16),
+// zext(trunc fn to i8))` 漏掉 bits [8:16)，绝不是恒等重组，绝不剥离。
+bool testLossyBitReassemblyNotPeeledOrConsumedLocal() {
+  llvm::LLVMContext context;
+  llvm::Module module("local-ssa-lossy-bit-reassembly", context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAbiWithInputs(module, {"RDI", "RSI", "RDX"});
+  llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::Type *ptrType = llvm::PointerType::get(context, 0);
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rsi = createRegisterGlobal(module, "RSI");
+  llvm::GlobalVariable *rdx = createRegisterGlobal(module, "RDX");
+
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "local_ssa_lossy_bit_reassembly_caller", module);
+  llvm::CallInst *indirectCall = nullptr;
+  llvm::Value *lossy = nullptr;
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", caller));
+    llvm::Value *entryRdi = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, rdi,
+        i64Type, 64, 0, nullptr, "RDI.entry");
+    llvm::Value *entryRsi = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, rsi,
+        i64Type, 64, 0, nullptr, "RSI.entry");
+
+    llvm::Value *vtable = builder.CreateLoad(
+        i64Type, builder.CreateIntToPtr(entryRdi, ptrType), "vtable");
+    llvm::Value *targetAddr = builder.CreateAdd(
+        vtable, llvm::ConstantInt::get(i64Type, 56), "slot.addr");
+    llvm::Value *fn = builder.CreateLoad(
+        i64Type, builder.CreateIntToPtr(targetAddr, ptrType), "slot.fn");
+    llvm::Value *high = createLosslessBitSegment(builder, fn, 16, 48, "fn.hi");
+    llvm::Value *low = createLosslessBitSegment(builder, fn, 0, 8, "fn.lo");
+    lossy = builder.CreateOr(high, low, "lossy.reassembly");
+
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn, rdi,
+        i64Type, 64, 0, entryRdi, "RDI.call_in", 1);
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn, rsi,
+        i64Type, 64, 0, entryRsi, "RSI.call_in", 1);
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn, rdx,
+        i64Type, 64, 0, vtable, "RDX.call_in", 1);
+    indirectCall = builder.CreateCall(
+        voidType, builder.CreateIntToPtr(lossy, ptrType));
+    notdec::bin2llvm::setNativeRegisterCallsiteId(*indirectCall, 1);
+    builder.CreateRetVoid();
+  }
+
+  std::vector<notdec::bin2llvm::NativeRegisterCallInputSlot> slots;
+  slots.push_back(makeTestEvidenceRegSlot("RDI"));
+  slots.push_back(makeTestEvidenceRegSlot("RSI"));
+  slots.push_back(makeTestEvidenceRegSlot("RDX"));
+  notdec::bin2llvm::LocalSsaCallsiteEvidenceOptions options;
+  options.EvidenceSlots = &slots;
+  notdec::bin2llvm::RegisterUnitMap units =
+      notdec::bin2llvm::collectRegisterUnits(module);
+  notdec::bin2llvm::AbiFacts abi =
+      notdec::bin2llvm::collectAbiFacts(module, units);
+  std::vector<notdec::bin2llvm::NativeRegisterExternalCallsite> callsites =
+      notdec::bin2llvm::collectLocalSsaExternalCallsiteEvidence(module, units,
+                                                                abi, options);
+
+  bool ok = true;
+  ok &= expect(notdec::bin2llvm::peelLosslessBitReassembly(lossy) == nullptr,
+               "lossy missing-bit reassembly was wrongly peeled");
+  using Origin = notdec::bin2llvm::NativeRegisterCallsiteValueOrigin;
+  const auto *evidence =
+      findLocalSsaCallsiteEvidence(callsites, indirectCall);
+  ok &= expect(evidence != nullptr && evidence->Indirect,
+               "lossy-reassembly callsite evidence missing");
+  if (evidence != nullptr) {
+    const auto *rdxSlot = findLocalSsaSlotEvidence(*evidence, "RDX");
+    ok &= expect(rdxSlot != nullptr &&
+                     rdxSlot->Origin == Origin::LocalDefinition &&
+                     !rdxSlot->ConsumedLocal,
+                 "lossy-reassembly vtable RDX was wrongly consumed");
+  }
+
+  std::map<const llvm::CallBase *,
+           std::vector<notdec::bin2llvm::NativeRegisterCallInputSlot>>
+      indirectInputs;
+  notdec::bin2llvm::inferIndirectCallInputs(callsites, indirectInputs);
+  auto indirectIt = indirectInputs.find(indirectCall);
+  ok &= expect(indirectIt != indirectInputs.end() &&
+                   indirectIt->second.size() == 3 &&
+                   indirectIt->second[0].UnitName == "RDI" &&
+                   indirectIt->second[1].UnitName == "RSI" &&
+                   indirectIt->second[2].UnitName == "RDX",
+               "lossy-reassembly indirect call did not retain [RDI,RSI,RDX]");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after lossy bit-reassembly test");
+}
+
+// 负例 2（混合不同源值）：高段来自 fn1，低段来自 fn2，绝不剥离。
+bool testMixedSourceBitReassemblyNotPeeledOrConsumedLocal() {
+  llvm::LLVMContext context;
+  llvm::Module module("local-ssa-mixed-source-bit-reassembly", context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAbiWithInputs(module, {"RDI", "RSI", "RDX"});
+  llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::Type *ptrType = llvm::PointerType::get(context, 0);
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rsi = createRegisterGlobal(module, "RSI");
+  llvm::GlobalVariable *rdx = createRegisterGlobal(module, "RDX");
+
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "local_ssa_mixed_source_bit_reassembly_caller", module);
+  llvm::CallInst *indirectCall = nullptr;
+  llvm::Value *mixed = nullptr;
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", caller));
+    llvm::Value *entryRdi = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, rdi,
+        i64Type, 64, 0, nullptr, "RDI.entry");
+    llvm::Value *entryRsi = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, rsi,
+        i64Type, 64, 0, nullptr, "RSI.entry");
+
+    llvm::Value *vtable = builder.CreateLoad(
+        i64Type, builder.CreateIntToPtr(entryRdi, ptrType), "vtable");
+    llvm::Value *slot1Addr = builder.CreateAdd(
+        vtable, llvm::ConstantInt::get(i64Type, 56), "slot1.addr");
+    llvm::Value *fn1 = builder.CreateLoad(
+        i64Type, builder.CreateIntToPtr(slot1Addr, ptrType), "fn1");
+    llvm::Value *slot2Addr = builder.CreateAdd(
+        vtable, llvm::ConstantInt::get(i64Type, 64), "slot2.addr");
+    llvm::Value *fn2 = builder.CreateLoad(
+        i64Type, builder.CreateIntToPtr(slot2Addr, ptrType), "fn2");
+    llvm::Value *high = createLosslessBitSegment(builder, fn1, 8, 56, "fn1.hi");
+    llvm::Value *low = createLosslessBitSegment(builder, fn2, 0, 8, "fn2.lo");
+    mixed = builder.CreateOr(high, low, "mixed.reassembly");
+
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn, rdi,
+        i64Type, 64, 0, entryRdi, "RDI.call_in", 1);
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn, rsi,
+        i64Type, 64, 0, entryRsi, "RSI.call_in", 1);
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn, rdx,
+        i64Type, 64, 0, vtable, "RDX.call_in", 1);
+    indirectCall = builder.CreateCall(
+        voidType, builder.CreateIntToPtr(mixed, ptrType));
+    notdec::bin2llvm::setNativeRegisterCallsiteId(*indirectCall, 1);
+    builder.CreateRetVoid();
+  }
+
+  std::vector<notdec::bin2llvm::NativeRegisterCallInputSlot> slots;
+  slots.push_back(makeTestEvidenceRegSlot("RDI"));
+  slots.push_back(makeTestEvidenceRegSlot("RSI"));
+  slots.push_back(makeTestEvidenceRegSlot("RDX"));
+  notdec::bin2llvm::LocalSsaCallsiteEvidenceOptions options;
+  options.EvidenceSlots = &slots;
+  notdec::bin2llvm::RegisterUnitMap units =
+      notdec::bin2llvm::collectRegisterUnits(module);
+  notdec::bin2llvm::AbiFacts abi =
+      notdec::bin2llvm::collectAbiFacts(module, units);
+  std::vector<notdec::bin2llvm::NativeRegisterExternalCallsite> callsites =
+      notdec::bin2llvm::collectLocalSsaExternalCallsiteEvidence(module, units,
+                                                                abi, options);
+
+  bool ok = true;
+  ok &= expect(notdec::bin2llvm::peelLosslessBitReassembly(mixed) == nullptr,
+               "mixed-source bit reassembly was wrongly peeled");
+  using Origin = notdec::bin2llvm::NativeRegisterCallsiteValueOrigin;
+  const auto *evidence =
+      findLocalSsaCallsiteEvidence(callsites, indirectCall);
+  ok &= expect(evidence != nullptr && evidence->Indirect,
+               "mixed-source callsite evidence missing");
+  if (evidence != nullptr) {
+    const auto *rdxSlot = findLocalSsaSlotEvidence(*evidence, "RDX");
+    ok &= expect(rdxSlot != nullptr &&
+                     rdxSlot->Origin == Origin::LocalDefinition &&
+                     !rdxSlot->ConsumedLocal,
+                 "mixed-source vtable RDX was wrongly consumed");
+  }
+
+  std::map<const llvm::CallBase *,
+           std::vector<notdec::bin2llvm::NativeRegisterCallInputSlot>>
+      indirectInputs;
+  notdec::bin2llvm::inferIndirectCallInputs(callsites, indirectInputs);
+  auto indirectIt = indirectInputs.find(indirectCall);
+  ok &= expect(indirectIt != indirectInputs.end() &&
+                   indirectIt->second.size() == 3 &&
+                   indirectIt->second[0].UnitName == "RDI" &&
+                   indirectIt->second[1].UnitName == "RSI" &&
+                   indirectIt->second[2].UnitName == "RDX",
+               "mixed-source indirect call did not retain [RDI,RSI,RDX]");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after mixed-source bit-reassembly "
+                   "test");
+}
+
+// 负例 3（单层结构体回调）：`fn = *(RDI + 56)` 经位重组后间接调用。
+// 虽然位重组可无损剥离到单层 load，但 2..4 层 vcall 护栏必须拒绝，不得误
+// 识别为多级 vcall（否则会凭 RDI call_in前缀凭空推断 [RDI]）。
+bool testSingleLevelBitReassembledCallbackNotVcall() {
+  llvm::LLVMContext context;
+  llvm::Module module("local-ssa-single-level-bit-reassembled-callback", context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAbiWithInputs(module, {"RDI", "RSI", "RDX"});
+  llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::Type *ptrType = llvm::PointerType::get(context, 0);
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rsi = createRegisterGlobal(module, "RSI");
+  llvm::GlobalVariable *rdx = createRegisterGlobal(module, "RDX");
+
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "local_ssa_single_level_bit_reassembled_callback_caller", module);
+  llvm::CallInst *indirectCall = nullptr;
+  llvm::Value *reassembled = nullptr;
+  llvm::Value *fn = nullptr;
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", caller));
+    llvm::Value *entryRdi = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, rdi,
+        i64Type, 64, 0, nullptr, "RDI.entry");
+    llvm::Value *entryRsi = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, rsi,
+        i64Type, 64, 0, nullptr, "RSI.entry");
+    (void)entryRsi;
+    (void)notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, rdx,
+        i64Type, 64, 0, nullptr, "RDX.entry");
+
+    llvm::Value *callbackAddr = builder.CreateAdd(
+        entryRdi, llvm::ConstantInt::get(i64Type, 56), "callback.addr");
+    fn = builder.CreateLoad(
+        i64Type, builder.CreateIntToPtr(callbackAddr, ptrType), "callback.fn");
+    reassembled = createLosslessBitReassembly(
+        builder, fn, {{8, 56}, {0, 8}}, "callback.reassembly");
+    indirectCall = builder.CreateCall(
+        voidType, builder.CreateIntToPtr(reassembled, ptrType));
+    notdec::bin2llvm::setNativeRegisterCallsiteId(*indirectCall, 1);
+    builder.CreateRetVoid();
+  }
+
+  std::vector<notdec::bin2llvm::NativeRegisterCallInputSlot> slots;
+  slots.push_back(makeTestEvidenceRegSlot("RDI"));
+  slots.push_back(makeTestEvidenceRegSlot("RSI"));
+  slots.push_back(makeTestEvidenceRegSlot("RDX"));
+  notdec::bin2llvm::LocalSsaCallsiteEvidenceOptions options;
+  options.EvidenceSlots = &slots;
+  notdec::bin2llvm::RegisterUnitMap units =
+      notdec::bin2llvm::collectRegisterUnits(module);
+  notdec::bin2llvm::AbiFacts abi =
+      notdec::bin2llvm::collectAbiFacts(module, units);
+  std::vector<notdec::bin2llvm::NativeRegisterExternalCallsite> callsites =
+      notdec::bin2llvm::collectLocalSsaExternalCallsiteEvidence(module, units,
+                                                                abi, options);
+
+  bool ok = true;
+  ok &= expect(notdec::bin2llvm::peelLosslessBitReassembly(reassembled) == fn,
+               "single-level callback lossless reassembly was not peeled");
+  const auto *evidence =
+      findLocalSsaCallsiteEvidence(callsites, indirectCall);
+  ok &= expect(evidence != nullptr && evidence->Indirect,
+               "single-level bit-reassembled callsite evidence missing");
+
+  std::map<const llvm::CallBase *,
+           std::vector<notdec::bin2llvm::NativeRegisterCallInputSlot>>
+      indirectInputs;
+  notdec::bin2llvm::inferIndirectCallInputs(callsites, indirectInputs);
+  auto indirectIt = indirectInputs.find(indirectCall);
+  ok &= expect(indirectIt == indirectInputs.end() ||
+                   indirectIt->second.empty(),
+               "single-level bit-reassembled callback was misidentified as "
+               "multi-level vcall");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after single-level bit-reassembled "
+                   "callback test");
+}
+
+// M1 回归负例：槽位 RDX 的值是 `zext(trunc(%S to i32) to i64)`，而间接调用
+// 目标由 `inttoptr(%S)` 或 `inttoptr(bitReassembly(%S))` 构造。截断丢失高
+// 32 位，绝不能把 `zext(trunc(%S))` 当成恒等于 `%S`；RDX 不得标
+// ConsumedLocal，间接调用也不得裁掉 RDX 实参。
+bool testLossyZextTruncSlotTargetNotConsumedLocal() {
+  bool ok = true;
+  struct LossySlotCase {
+    bool SignedExt;
+    bool ReassembledTarget;
+  };
+  const LossySlotCase cases[] = {
+      {false, false}, {false, true}, {true, false}, {true, true}};
+  for (const LossySlotCase &testCase : cases) {
+    const bool signedExt = testCase.SignedExt;
+    const bool reassembledTarget = testCase.ReassembledTarget;
+    const char *lossyLabel = signedExt ? "sext(trunc(%S))" : "zext(trunc(%S))";
+    llvm::LLVMContext context;
+    const std::string moduleName =
+        std::string("local-ssa-lossy-") + (signedExt ? "sext" : "zext") +
+        "-trunc" +
+        (reassembledTarget ? "-bit-reassembled-target" : "-target");
+    llvm::Module module(moduleName, context);
+    module.setDataLayout("e-p:64:64");
+    attachTestAbiWithInputs(module, {"RDI", "RSI", "RDX"});
+    llvm::Type *i32Type = llvm::Type::getInt32Ty(context);
+    llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+    llvm::Type *ptrType = llvm::PointerType::get(context, 0);
+    auto *voidType =
+        llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+    llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+    llvm::GlobalVariable *rsi = createRegisterGlobal(module, "RSI");
+    llvm::GlobalVariable *rdx = createRegisterGlobal(module, "RDX");
+
+    const std::string callerName =
+        std::string("local_ssa_lossy_") + (signedExt ? "sext" : "zext") +
+        (reassembledTarget ? "_reassembled_caller" : "_caller");
+    llvm::Function *caller = llvm::Function::Create(
+        voidType, llvm::GlobalValue::InternalLinkage,
+        callerName, module);
+    llvm::CallInst *indirectCall = nullptr;
+    {
+      llvm::IRBuilder<> builder(
+          llvm::BasicBlock::Create(context, "entry", caller));
+      llvm::Value *entryRdi = notdec::bin2llvm::createNativeRegisterBoundary(
+          builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, rdi,
+          i64Type, 64, 0, nullptr, "RDI.entry");
+      llvm::Value *entryRsi = notdec::bin2llvm::createNativeRegisterBoundary(
+          builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, rsi,
+          i64Type, 64, 0, nullptr, "RSI.entry");
+
+      llvm::Value *slotAddr = builder.CreateAdd(
+          entryRdi, llvm::ConstantInt::get(i64Type, 8), "fn.slot.addr");
+      llvm::Value *fn = builder.CreateLoad(
+          i64Type, builder.CreateIntToPtr(slotAddr, ptrType), "slot.fn");
+      llvm::Value *truncated =
+          builder.CreateTrunc(fn, i32Type, "fn.trunc");
+      llvm::Value *lossy =
+          signedExt ? builder.CreateSExt(truncated, i64Type, "fn.sext")
+                    : builder.CreateZExt(truncated, i64Type, "fn.zext");
+      llvm::Value *callTarget = fn;
+      if (reassembledTarget) {
+        callTarget = createLosslessBitReassembly(
+            builder, fn, {{32, 32}, {0, 32}}, "fn.reassembly");
+      }
+
+      notdec::bin2llvm::createNativeRegisterBoundary(
+          builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn, rdi,
+          i64Type, 64, 0, entryRdi, "RDI.call_in", 1);
+      notdec::bin2llvm::createNativeRegisterBoundary(
+          builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn, rsi,
+          i64Type, 64, 0, entryRsi, "RSI.call_in", 1);
+      notdec::bin2llvm::createNativeRegisterBoundary(
+          builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn, rdx,
+          i64Type, 64, 0, lossy, "RDX.call_in", 1);
+      indirectCall = builder.CreateCall(
+          voidType, builder.CreateIntToPtr(callTarget, ptrType));
+      notdec::bin2llvm::setNativeRegisterCallsiteId(*indirectCall, 1);
+      builder.CreateRetVoid();
+    }
+
+    std::vector<notdec::bin2llvm::NativeRegisterCallInputSlot> slots;
+    slots.push_back(makeTestEvidenceRegSlot("RDI"));
+    slots.push_back(makeTestEvidenceRegSlot("RSI"));
+    slots.push_back(makeTestEvidenceRegSlot("RDX"));
+    notdec::bin2llvm::LocalSsaCallsiteEvidenceOptions options;
+    options.EvidenceSlots = &slots;
+    notdec::bin2llvm::RegisterUnitMap units =
+        notdec::bin2llvm::collectRegisterUnits(module);
+    notdec::bin2llvm::AbiFacts abi =
+        notdec::bin2llvm::collectAbiFacts(module, units);
+    std::vector<notdec::bin2llvm::NativeRegisterExternalCallsite> callsites =
+        notdec::bin2llvm::collectLocalSsaExternalCallsiteEvidence(module, units,
+                                                                  abi, options);
+
+    using Origin = notdec::bin2llvm::NativeRegisterCallsiteValueOrigin;
+    const std::string slotLabel =
+        std::string("lossy ") + lossyLabel +
+        (reassembledTarget ? " (bit-reassembled target)" : "");
+    const auto *evidence =
+        findLocalSsaCallsiteEvidence(callsites, indirectCall);
+    ok &= expect(evidence != nullptr && evidence->Indirect,
+                 (slotLabel + " callsite evidence missing").c_str());
+    if (evidence != nullptr) {
+      const auto *rdxSlot = findLocalSsaSlotEvidence(*evidence, "RDX");
+      ok &= expect(
+          rdxSlot != nullptr && rdxSlot->Origin == Origin::LocalDefinition &&
+              !rdxSlot->ConsumedLocal,
+          (slotLabel + " RDX slot was wrongly ConsumedLocal").c_str());
+    }
+
+    std::map<const llvm::CallBase *,
+             std::vector<notdec::bin2llvm::NativeRegisterCallInputSlot>>
+        indirectInputs;
+    notdec::bin2llvm::inferIndirectCallInputs(callsites, indirectInputs);
+    auto indirectIt = indirectInputs.find(indirectCall);
+    ok &= expect(indirectIt != indirectInputs.end() &&
+                     indirectIt->second.size() == 3 &&
+                     indirectIt->second[0].UnitName == "RDI" &&
+                     indirectIt->second[1].UnitName == "RSI" &&
+                     indirectIt->second[2].UnitName == "RDX",
+                 (slotLabel + " indirect call dropped arguments").c_str());
+    const std::string verifierLabel =
+        slotLabel + " verifier check";
+    ok &= verifyOk(module, verifierLabel.c_str());
+  }
+  return ok;
+}
+
+// M2 回归：位宽上下界与各类非法 bit-reassembly 形态都必须保守返回 nullptr；
+// 连续 and 掩码与 shl(lshr(src, k), k) 正例必须准确剥回 src。
+bool testPeelLosslessBitReassemblyBoundsAndLeaves() {
+  llvm::LLVMContext context;
+  llvm::Module module("local-ssa-peel-bit-reassembly-bounds", context);
+  module.setDataLayout("e-p:64:64");
+  llvm::Type *i1Type = llvm::Type::getInt1Ty(context);
+  llvm::Type *i16Type = llvm::IntegerType::get(context, 16);
+  llvm::Type *i56Type = llvm::IntegerType::get(context, 56);
+  llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::Type *i1024Type = llvm::IntegerType::get(context, 1024);
+  llvm::Type *ptrType = llvm::PointerType::get(context, 0);
+  llvm::Type *doubleType = llvm::Type::getDoubleTy(context);
+  llvm::FunctionType *functionType = llvm::FunctionType::get(
+      llvm::Type::getVoidTy(context),
+      {i64Type, i1Type, i1024Type, ptrType, doubleType}, false);
+  llvm::Function *function = llvm::Function::Create(
+      functionType, llvm::GlobalValue::InternalLinkage,
+      "peel_bit_reassembly_bounds_caller", module);
+  llvm::IRBuilder<> builder(
+      llvm::BasicBlock::Create(context, "entry", function));
+  llvm::Value *src = function->getArg(0);
+
+  bool ok = true;
+  ok &= expect(notdec::bin2llvm::peelLosslessBitReassembly(
+                   function->getArg(1)) == nullptr,
+               "i1 bit-reassembly value was not rejected");
+  llvm::Value *wide = function->getArg(2);
+  llvm::Value *wideLow = createLosslessBitSegment(
+      builder, wide, 0, 512, "wide.lo");
+  llvm::Value *wideHigh = createLosslessBitSegment(
+      builder, wide, 512, 512, "wide.hi");
+  llvm::Value *wideTree = builder.CreateOr(wideLow, wideHigh, "wide.tree");
+  ok &= expect(notdec::bin2llvm::peelLosslessBitReassembly(wideTree) == nullptr,
+               "i1024 lossless-looking reassembly bypassed 512-bit cap");
+  ok &= expect(notdec::bin2llvm::peelLosslessBitReassembly(
+                   function->getArg(3)) == nullptr,
+               "non-integer pointer bit-reassembly value was not rejected");
+  ok &= expect(notdec::bin2llvm::peelLosslessBitReassembly(
+                   function->getArg(4)) == nullptr,
+               "non-integer double bit-reassembly value was not rejected");
+
+  llvm::Value *ashr = builder.CreateAShr(
+      src, llvm::ConstantInt::get(i64Type, 8), "ashr8");
+  llvm::Value *ashrTrunc = builder.CreateTrunc(ashr, i56Type, "ashr.trunc");
+  llvm::Value *ashrExt = builder.CreateZExt(ashrTrunc, i64Type, "ashr.zext");
+  llvm::Value *ashrHigh = builder.CreateShl(
+      ashrExt, llvm::ConstantInt::get(i64Type, 8), "ashr.shl");
+  llvm::Value *ashrLow = createLosslessBitSegment(
+      builder, src, 0, 8, "ashr.lo");
+  llvm::Value *ashrTree = builder.CreateOr(ashrHigh, ashrLow, "ashr.tree");
+  ok &= expect(notdec::bin2llvm::peelLosslessBitReassembly(ashrTree) == nullptr,
+               "ashr reassembly was wrongly peeled");
+
+  llvm::Value *badShiftHigh = createLosslessBitSegment(
+      builder, src, 64, 8, "badshift.hi");
+  llvm::Value *badShiftLow = createLosslessBitSegment(
+      builder, src, 0, 8, "badshift.lo");
+  llvm::Value *badShiftTree = builder.CreateOr(
+      badShiftHigh, badShiftLow, "badshift.tree");
+  ok &= expect(notdec::bin2llvm::peelLosslessBitReassembly(badShiftTree) ==
+                   nullptr,
+               "shift >= width reassembly was wrongly peeled");
+
+  llvm::Value *overlapTree = createLosslessBitReassembly(
+      builder, src, {{8, 56}, {0, 60}}, "overlap");
+  ok &= expect(notdec::bin2llvm::peelLosslessBitReassembly(overlapTree) ==
+                   nullptr,
+               "overlapping bit-segment reassembly was wrongly peeled");
+
+  llvm::Value *andBadLow = builder.CreateAnd(
+      src, builder.getInt64(0x00FF00FF00FF00FFULL), "and.bad.low");
+  llvm::Value *andBadHigh = builder.CreateAnd(
+      src, builder.getInt64(0xFF00FF00FF00FF00ULL), "and.bad.high");
+  llvm::Value *andHigh = builder.CreateAnd(
+      src, builder.getInt64(0xFFFFFFFF00000000ULL), "and.high");
+  llvm::Value *andBadTree =
+      builder.CreateOr(andBadLow, andBadHigh, "and.bad.tree");
+  ok &= expect(notdec::bin2llvm::peelLosslessBitReassembly(andBadTree) ==
+                   nullptr,
+               "complementary non-contiguous and masks were wrongly peeled");
+
+  llvm::Value *andLow = builder.CreateAnd(
+      src, builder.getInt64(0x00000000FFFFFFFFULL), "and.low");
+  llvm::Value *andGoodTree =
+      builder.CreateOr(andLow, andHigh, "and.good.tree");
+  ok &= expect(notdec::bin2llvm::peelLosslessBitReassembly(andGoodTree) == src,
+               "contiguous and-mask reassembly was not peeled to src");
+
+  llvm::Value *topLshr =
+      builder.CreateLShr(src, llvm::ConstantInt::get(i64Type, 16), "top.lshr");
+  llvm::Value *topShl = builder.CreateShl(
+      topLshr, llvm::ConstantInt::get(i64Type, 16), "top.shl");
+  llvm::Value *lowTrunc = builder.CreateTrunc(src, i16Type, "low.trunc");
+  llvm::Value *lowExt = builder.CreateZExt(lowTrunc, i64Type, "low.zext");
+  llvm::Value *shiftTree = builder.CreateOr(topShl, lowExt, "shift.tree");
+  ok &= expect(notdec::bin2llvm::peelLosslessBitReassembly(shiftTree) == src,
+               "shl(lshr(src, k), k) reassembly was not peeled to src");
+
+  builder.CreateRetVoid();
+  return ok &&
+         verifyOk(module,
+                  "module failed verifier after peel lossless-bit bounds test");
+}
+
+// m2 正例：slot0（RDI）的 call_in 源值是本地非 Entry/CallOut 值（从全局
+// 指针 load 得到的 %localObj）再经位重组。链回溯只能通过 slot0Values 中
+// 剥离位重组后的 %localObj 命中，不能走 parseNativeRegisterBoundary 的
+// Entry/CallOut 兜底分支，仍必须识别 vtable 中间指针 RDX 为 ConsumedLocal。
+bool testIndirectCallVtableChainSlot0BitReassembledConsumedLocal() {
+  llvm::LLVMContext context;
+  llvm::Module module("local-ssa-vtable-chain-slot0-local-bit-reassembled",
+                      context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAbiWithInputs(module, {"RDI", "RSI", "RDX"});
+  llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::Type *ptrType = llvm::PointerType::get(context, 0);
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rsi = createRegisterGlobal(module, "RSI");
+  llvm::GlobalVariable *rdx = createRegisterGlobal(module, "RDX");
+  auto *localObjectSlot = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "slot0_local_object");
+
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "local_ssa_vtable_chain_slot0_reassembled_caller", module);
+  llvm::CallInst *indirectCall = nullptr;
+  llvm::Value *localObj = nullptr;
+  llvm::Value *reassembledRdi = nullptr;
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", caller));
+    llvm::Value *entryRsi = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, rsi,
+        i64Type, 64, 0, nullptr, "RSI.entry");
+
+    // Local non-Entry/CallOut source: %localObj is a plain load, so the vtable
+    // chain can only hit slot0Values after peeling the bit-reassembly wrapper.
+    localObj = builder.CreateLoad(i64Type, localObjectSlot, "local.obj");
+    reassembledRdi = createLosslessBitReassembly(
+        builder, localObj, {{32, 32}, {0, 32}}, "rdi.reassembly");
+    llvm::Value *vtable = builder.CreateLoad(
+        i64Type, builder.CreateIntToPtr(localObj, ptrType), "vtable");
+    llvm::Value *targetAddr = builder.CreateAdd(
+        vtable, llvm::ConstantInt::get(i64Type, 56), "slot.addr");
+    llvm::Value *fn = builder.CreateLoad(
+        i64Type, builder.CreateIntToPtr(targetAddr, ptrType), "slot.fn");
+
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn, rdi,
+        i64Type, 64, 0, reassembledRdi, "RDI.call_in", 1);
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn, rsi,
+        i64Type, 64, 0, entryRsi, "RSI.call_in", 1);
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn, rdx,
+        i64Type, 64, 0, vtable, "RDX.call_in", 1);
+    indirectCall =
+        builder.CreateCall(voidType, builder.CreateIntToPtr(fn, ptrType));
+    notdec::bin2llvm::setNativeRegisterCallsiteId(*indirectCall, 1);
+    builder.CreateRetVoid();
+  }
+
+  std::vector<notdec::bin2llvm::NativeRegisterCallInputSlot> slots;
+  slots.push_back(makeTestEvidenceRegSlot("RDI"));
+  slots.push_back(makeTestEvidenceRegSlot("RSI"));
+  slots.push_back(makeTestEvidenceRegSlot("RDX"));
+  notdec::bin2llvm::LocalSsaCallsiteEvidenceOptions options;
+  options.EvidenceSlots = &slots;
+  notdec::bin2llvm::RegisterUnitMap units =
+      notdec::bin2llvm::collectRegisterUnits(module);
+  notdec::bin2llvm::AbiFacts abi =
+      notdec::bin2llvm::collectAbiFacts(module, units);
+  std::vector<notdec::bin2llvm::NativeRegisterExternalCallsite> callsites =
+      notdec::bin2llvm::collectLocalSsaExternalCallsiteEvidence(module, units,
+                                                                abi, options);
+
+  bool ok = true;
+  ok &= expect(llvm::isa<llvm::LoadInst>(localObj),
+               "slot0 local object source was not a local load");
+  ok &= expect(notdec::bin2llvm::peelLosslessBitReassembly(reassembledRdi) ==
+                   localObj,
+               "slot0 RDI reassembly was not peeled to local object load");
+  using Origin = notdec::bin2llvm::NativeRegisterCallsiteValueOrigin;
+  const auto *evidence =
+      findLocalSsaCallsiteEvidence(callsites, indirectCall);
+  ok &= expect(evidence != nullptr && evidence->Indirect,
+               "slot0 bit-reassembled vtable chain callsite evidence missing");
+  if (evidence != nullptr) {
+    const auto *rdiSlot = findLocalSsaSlotEvidence(*evidence, "RDI");
+    const auto *rsiSlot = findLocalSsaSlotEvidence(*evidence, "RSI");
+    const auto *rdxSlot = findLocalSsaSlotEvidence(*evidence, "RDX");
+    ok &= expect(rdiSlot != nullptr &&
+                     rdiSlot->Origin == Origin::LocalDefinition &&
+                     !rdiSlot->ConsumedLocal,
+                 "slot0 local RDI slot in bit-reassembled chain misclassified");
+    ok &= expect(rsiSlot != nullptr &&
+                     rsiSlot->Origin == Origin::ForwardedEntry &&
+                     !rsiSlot->ConsumedLocal,
+                 "untouched RSI slot in slot0-reassembled chain misclassified");
+    ok &= expect(rdxSlot != nullptr &&
+                     rdxSlot->Origin == Origin::LocalDefinition &&
+                     rdxSlot->ConsumedLocal,
+                 "vtable chain intermediate RDX was not ConsumedLocal when "
+                 "slot0 RDI call_in was bit-reassembled");
+  }
+
+  std::map<const llvm::CallBase *,
+           std::vector<notdec::bin2llvm::NativeRegisterCallInputSlot>>
+      indirectInputs;
+  notdec::bin2llvm::inferIndirectCallInputs(callsites, indirectInputs);
+  auto indirectIt = indirectInputs.find(indirectCall);
+  ok &= expect(indirectIt != indirectInputs.end() &&
+                   indirectIt->second.size() == 1 &&
+                   indirectIt->second[0].UnitName == "RDI",
+               "slot0-reassembled vtable chain did not infer only [RDI]");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after slot0-local reassembled "
+                   "vtable chain test");
+}
+
+// M1 正例 A：调用槽 RCX 的 call_in.Value 直接是裸目标函数地址 %fn（非
+// vtable 链中间值，不走 collectIndirectCallTargetChainIntermediates），而
+// 间接 call 目标是 inttoptr(bitReassembly(%fn))。RCX 槽的 ExplicitCopy
+// 为真，跳过 valueConsumedBeforeCall；位重组树用 and/or 掩码叶构造，使
+// worklist 无法从 %fn 沿 CastInst/可剥离位重组节点爬到目标，ConsumedLocal
+// 只能来自 valueUsedAsIndirectCallTarget 的直接根值比较，且尾部裁剪不得把
+// RCX 纳入推断实参。
+bool testIndirectCallBitReassembledBareTargetSlotConsumedLocal() {
+  llvm::LLVMContext context;
+  llvm::Module module("local-ssa-bare-target-bit-reassembled-slot", context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAbiWithInputs(module, {"RDI", "RCX"});
+  llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::Type *ptrType = llvm::PointerType::get(context, 0);
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rcx = createRegisterGlobal(module, "RCX");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "local_ssa_bare_target_bit_reassembled_caller", module);
+  llvm::CallInst *indirectCall = nullptr;
+  llvm::Value *fn = nullptr;
+  llvm::Value *reassembledFn = nullptr;
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", caller));
+    llvm::Value *entryRdi = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, rdi,
+        i64Type, 64, 0, nullptr, "RDI.entry");
+    fn = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, rax,
+        i64Type, 64, 0, nullptr, "RAX.entry");
+    llvm::Value *localRdi = builder.CreateAdd(
+        entryRdi, llvm::ConstantInt::get(i64Type, 8), "local.rdi");
+    llvm::Value *fnLow = builder.CreateAnd(
+        fn, llvm::ConstantInt::get(i64Type, 0x00000000FFFFFFFFULL),
+        "fn.reassembly.low");
+    llvm::Value *fnHigh = builder.CreateAnd(
+        fn, llvm::ConstantInt::get(i64Type, 0xFFFFFFFF00000000ULL),
+        "fn.reassembly.high");
+    reassembledFn =
+        builder.CreateOr(fnLow, fnHigh, "fn.reassembly");
+
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn, rdi,
+        i64Type, 64, 0, localRdi, "RDI.call_in", 1);
+    // Entry RAX copied into RCX: bare function address, not a chain load.
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn, rcx,
+        i64Type, 64, 0, fn, "RCX.call_in", 1);
+    indirectCall = builder.CreateCall(
+        voidType, builder.CreateIntToPtr(reassembledFn, ptrType));
+    notdec::bin2llvm::setNativeRegisterCallsiteId(*indirectCall, 1);
+    builder.CreateRetVoid();
+  }
+
+  std::vector<notdec::bin2llvm::NativeRegisterCallInputSlot> slots;
+  slots.push_back(makeTestEvidenceRegSlot("RDI"));
+  slots.push_back(makeTestEvidenceRegSlot("RCX"));
+  notdec::bin2llvm::LocalSsaCallsiteEvidenceOptions options;
+  options.EvidenceSlots = &slots;
+  notdec::bin2llvm::RegisterUnitMap units =
+      notdec::bin2llvm::collectRegisterUnits(module);
+  notdec::bin2llvm::AbiFacts abi =
+      notdec::bin2llvm::collectAbiFacts(module, units);
+  std::vector<notdec::bin2llvm::NativeRegisterExternalCallsite> callsites =
+      notdec::bin2llvm::collectLocalSsaExternalCallsiteEvidence(module, units,
+                                                                abi, options);
+
+  bool ok = true;
+  ok &= expect(notdec::bin2llvm::peelLosslessBitReassembly(reassembledFn) ==
+                   fn,
+               "bare target bit reassembly was not peeled to fn");
+  using Origin = notdec::bin2llvm::NativeRegisterCallsiteValueOrigin;
+  const auto *evidence =
+      findLocalSsaCallsiteEvidence(callsites, indirectCall);
+  ok &= expect(evidence != nullptr && evidence->Indirect,
+               "bare target bit-reassembled callsite evidence missing");
+  if (evidence != nullptr) {
+    const auto *rdiSlot = findLocalSsaSlotEvidence(*evidence, "RDI");
+    const auto *rcxSlot = findLocalSsaSlotEvidence(*evidence, "RCX");
+    ok &= expect(rdiSlot != nullptr &&
+                     rdiSlot->Origin == Origin::LocalDefinition &&
+                     !rdiSlot->ConsumedLocal,
+                 "bare target local RDI slot misclassified");
+    ok &= expect(rcxSlot != nullptr &&
+                     rcxSlot->Origin == Origin::LocalDefinition &&
+                     rcxSlot->ExplicitCopy && rcxSlot->ConsumedLocal,
+                 "bare target RCX slot was not marked ConsumedLocal via "
+                 "valueUsedAsIndirectCallTarget");
+  }
+
+  std::map<const llvm::CallBase *,
+           std::vector<notdec::bin2llvm::NativeRegisterCallInputSlot>>
+      indirectInputs;
+  notdec::bin2llvm::inferIndirectCallInputs(callsites, indirectInputs);
+  auto indirectIt = indirectInputs.find(indirectCall);
+  ok &= expect(indirectIt != indirectInputs.end() &&
+                   indirectIt->second.size() == 1 &&
+                   indirectIt->second[0].UnitName == "RDI",
+               "bare target consumed RCX slot leaked into inferred arguments");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after bare target bit-reassembled "
+                   "slot test");
+}
+
+// M1 正例 B：RDI/RSI 都只是从入口透传、未本地写（localDefinitionPrefix
+// 没有本地定义前缀可用），间接调用目标是两层 vtable load 且 receiver 与
+// 函数指针均经位重组包装。只能由 inferTwoLevelVcallIntegerPrefix 匹配
+// 位重组剥离后的 receiver，并在 CallerInput 护栏下精确推断 [RDI]。
+bool testIndirectCallTwoLevelVcallBitReassembledReceiverInferredFromEntry() {
+  llvm::LLVMContext context;
+  llvm::Module module("local-ssa-two-level-vcall-entry-receiver-reassembled",
+                      context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAbiWithInputs(module, {"RDI", "RSI"});
+  llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::Type *ptrType = llvm::PointerType::get(context, 0);
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rsi = createRegisterGlobal(module, "RSI");
+
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "local_ssa_two_level_vcall_entry_receiver_caller", module);
+  llvm::CallInst *indirectCall = nullptr;
+  llvm::Value *entryRdi = nullptr;
+  llvm::Value *reassembledReceiver = nullptr;
+  llvm::Value *fn = nullptr;
+  llvm::Value *reassembledFn = nullptr;
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", caller));
+    entryRdi = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, rdi,
+        i64Type, 64, 0, nullptr, "RDI.entry");
+    llvm::Value *entryRsi = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, rsi,
+        i64Type, 64, 0, nullptr, "RSI.entry");
+
+    reassembledReceiver = createLosslessBitReassembly(
+        builder, entryRdi, {{32, 32}, {0, 32}}, "receiver.reassembly");
+    llvm::Value *vtable = builder.CreateLoad(
+        i64Type, builder.CreateIntToPtr(reassembledReceiver, ptrType),
+        "vtable");
+    llvm::Value *targetAddr = builder.CreateAdd(
+        vtable, llvm::ConstantInt::get(i64Type, 56), "slot.addr");
+    fn = builder.CreateLoad(
+        i64Type, builder.CreateIntToPtr(targetAddr, ptrType), "slot.fn");
+    reassembledFn = createLosslessBitReassembly(
+        builder, fn, {{8, 56}, {0, 8}}, "fn.reassembly");
+
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn, rdi,
+        i64Type, 64, 0, entryRdi, "RDI.call_in", 1);
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn, rsi,
+        i64Type, 64, 0, entryRsi, "RSI.call_in", 1);
+    indirectCall = builder.CreateCall(
+        voidType, builder.CreateIntToPtr(reassembledFn, ptrType));
+    notdec::bin2llvm::setNativeRegisterCallsiteId(*indirectCall, 1);
+    builder.CreateRetVoid();
+  }
+
+  std::vector<notdec::bin2llvm::NativeRegisterCallInputSlot> slots;
+  slots.push_back(makeTestEvidenceRegSlot("RDI"));
+  slots.push_back(makeTestEvidenceRegSlot("RSI"));
+  notdec::bin2llvm::LocalSsaCallsiteEvidenceOptions options;
+  options.EvidenceSlots = &slots;
+  notdec::bin2llvm::RegisterUnitMap units =
+      notdec::bin2llvm::collectRegisterUnits(module);
+  notdec::bin2llvm::AbiFacts abi =
+      notdec::bin2llvm::collectAbiFacts(module, units);
+  std::vector<notdec::bin2llvm::NativeRegisterExternalCallsite> callsites =
+      notdec::bin2llvm::collectLocalSsaExternalCallsiteEvidence(module, units,
+                                                                abi, options);
+
+  bool ok = true;
+  ok &= expect(notdec::bin2llvm::peelLosslessBitReassembly(
+                   reassembledReceiver) == entryRdi,
+               "vcall receiver reassembly was not peeled to RDI entry");
+  ok &= expect(notdec::bin2llvm::peelLosslessBitReassembly(reassembledFn) ==
+                   fn,
+               "vcall target reassembly was not peeled to fn");
+  using Origin = notdec::bin2llvm::NativeRegisterCallsiteValueOrigin;
+  const auto *evidence =
+      findLocalSsaCallsiteEvidence(callsites, indirectCall);
+  ok &= expect(evidence != nullptr && evidence->Indirect,
+               "two-level vcall receiver callsite evidence missing");
+  if (evidence != nullptr) {
+    const auto *rdiSlot = findLocalSsaSlotEvidence(*evidence, "RDI");
+    const auto *rsiSlot = findLocalSsaSlotEvidence(*evidence, "RSI");
+    ok &= expect(rdiSlot != nullptr &&
+                     rdiSlot->Origin == Origin::ForwardedEntry &&
+                     !rdiSlot->ExplicitCopy && rdiSlot->CallerInput,
+                 "entry RDI receiver slot in two-level vcall misclassified");
+    ok &= expect(rsiSlot != nullptr &&
+                     rsiSlot->Origin == Origin::ForwardedEntry &&
+                     !rsiSlot->ExplicitCopy,
+                 "untouched RSI slot in two-level vcall misclassified");
+  }
+
+  std::map<const llvm::CallBase *,
+           std::vector<notdec::bin2llvm::NativeRegisterCallInputSlot>>
+      indirectInputs;
+  notdec::bin2llvm::inferIndirectCallInputs(callsites, indirectInputs);
+  auto indirectIt = indirectInputs.find(indirectCall);
+  ok &= expect(indirectIt != indirectInputs.end() &&
+                   indirectIt->second.size() == 1 &&
+                   indirectIt->second[0].UnitName == "RDI",
+               "two-level bit-reassembled vcall receiver did not infer [RDI]");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after two-level "
+                   "bit-reassembled vcall receiver test");
+}
+
 // 正例 3（模拟 FUN_46b990）：兄弟去虚化目标 + 支配 eq/ne 比较。
 // `RDX = *(vtable + 328); cmp RDX, *(got); jne call_rdx; ... call *RAX`。
 // 在 `call *RAX` 处 RDX 残留第一次去虚化的目标指针，且被支配 eq/ne cmp 使用、
@@ -17578,6 +18712,17 @@ int main() {
   ok &= testIndirectCallExplicitCopyTargetMarkedConsumedLocal();
   ok &= testIndirectCallVtableChainIntermediateMarkedConsumedLocal();
   ok &= testIndirectCallTypeSlotChainIntermediateMarkedConsumedLocal();
+  ok &= testIndirectCallVtableChainBitReassembledTargetConsumedLocal();
+  ok &= testIndirectCallVtableChainMultiSegmentBitReassemblyConsumedLocal();
+  ok &= testLossyBitReassemblyNotPeeledOrConsumedLocal();
+  ok &= testMixedSourceBitReassemblyNotPeeledOrConsumedLocal();
+  ok &= testSingleLevelBitReassembledCallbackNotVcall();
+  ok &= testLossyZextTruncSlotTargetNotConsumedLocal();
+  ok &= testPeelLosslessBitReassemblyBoundsAndLeaves();
+  ok &= testIndirectCallVtableChainSlot0BitReassembledConsumedLocal();
+  ok &= testIndirectCallBitReassembledBareTargetSlotConsumedLocal();
+  ok &=
+      testIndirectCallTwoLevelVcallBitReassembledReceiverInferredFromEntry();
   ok &= testSiblingDevirtTargetWithDominatingEqNeCmpMarkedConsumedLocal();
   ok &= testOrdinaryComparedArgumentNotMarkedConsumedLocal();
   ok &= testConsumedLocalChainIntermediateBeforeUnconsumedTailNotTruncated();

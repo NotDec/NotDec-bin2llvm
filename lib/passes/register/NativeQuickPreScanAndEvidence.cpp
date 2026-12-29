@@ -29,6 +29,253 @@
 
 namespace notdec::bin2llvm {
 
+// Sound, read-only peel of the lossless bit-reassembly tree emitted by the
+// pre-InstCombine local register SSA builder when a value is split into bit
+// ranges and rebuilt before use:
+//   `or (shl (zext (trunc (lshr x, k)) to iW) to iWidth, k),
+//       (zext (trunc x to iW0) to iWidth)`
+// including nested `or` trees and `and x, mask` leaf forms.  Every leaf must
+// describe a disjoint contiguous bit segment of the same width-wide source and
+// the union must cover all bits.  Any missing, overlapping, non-contiguous
+// (`and` with holes), `ashr`, or mixed-source leaf returns nullptr.
+const llvm::Value *peelLosslessBitReassembly(const llvm::Value *value) {
+  if (value == nullptr) {
+    return nullptr;
+  }
+  auto *integerType = llvm::dyn_cast<llvm::IntegerType>(value->getType());
+  if (integerType == nullptr) {
+    return nullptr;
+  }
+  const unsigned width = integerType->getBitWidth();
+  // Cover every x86-64/AArch64 GPR and ZMM vector register while blocking
+  // unbounded APInt allocation on absurd integer widths such as i1024 or
+  // i1000000.
+  constexpr unsigned MaxBitWidth = 512;
+  if (width < 2 || width > MaxBitWidth) {
+    return nullptr;
+  }
+
+  constexpr unsigned MaxTreeNodes = 16;
+  llvm::SmallVector<const llvm::Value *, MaxTreeNodes> leaves;
+  llvm::SmallVector<const llvm::Value *, MaxTreeNodes> worklist{value};
+  llvm::SmallPtrSet<const llvm::Value *, MaxTreeNodes> seenOrs;
+  unsigned visitedNodes = 0;
+  while (!worklist.empty()) {
+    const llvm::Value *node = worklist.pop_back_val();
+    if (node == nullptr || ++visitedNodes > MaxTreeNodes ||
+        node->getType() != value->getType()) {
+      return nullptr;
+    }
+    const auto *op = llvm::dyn_cast<llvm::Operator>(node);
+    if (op != nullptr && op->getOpcode() == llvm::Instruction::Or &&
+        op->getNumOperands() == 2) {
+      if (!seenOrs.insert(node).second) {
+        return nullptr;
+      }
+      worklist.push_back(op->getOperand(0));
+      worklist.push_back(op->getOperand(1));
+      continue;
+    }
+    leaves.push_back(node);
+  }
+  if (leaves.size() < 2) {
+    return nullptr;
+  }
+
+  auto readShiftAmount = [&](const llvm::Value *operand,
+                             unsigned &out) -> bool {
+    const auto *constant =
+        llvm::dyn_cast_or_null<llvm::ConstantInt>(operand);
+    if (constant == nullptr) {
+      return false;
+    }
+    const llvm::APInt &amount = constant->getValue();
+    if (amount.isNegative() || amount.getActiveBits() > 32) {
+      return false;
+    }
+    const uint64_t raw = amount.getZExtValue();
+    if (raw >= width) {
+      return false;
+    }
+    out = static_cast<unsigned>(raw);
+    return true;
+  };
+
+  const llvm::Value *source = nullptr;
+  llvm::APInt covered(width, 0);
+  for (const llvm::Value *leaf : leaves) {
+    const auto *op = llvm::dyn_cast<llvm::Operator>(leaf);
+    if (op == nullptr) {
+      return nullptr;
+    }
+    const llvm::Value *leafSource = nullptr;
+    unsigned segOffset = 0;
+    unsigned segWidth = 0;
+
+    switch (op->getOpcode()) {
+    case llvm::Instruction::And: {
+      if (op->getNumOperands() != 2) {
+        return nullptr;
+      }
+      const llvm::Value *constantOperand =
+          llvm::isa<llvm::ConstantInt>(op->getOperand(1))
+              ? op->getOperand(1)
+              : (llvm::isa<llvm::ConstantInt>(op->getOperand(0))
+                     ? op->getOperand(0)
+                     : nullptr);
+      if (constantOperand == nullptr) {
+        return nullptr;
+      }
+      const llvm::Value *dataOperand =
+          op->getOperand(0) == constantOperand ? op->getOperand(1)
+                                               : op->getOperand(0);
+      if (dataOperand == nullptr ||
+          dataOperand->getType() != value->getType()) {
+        return nullptr;
+      }
+      const auto *mask = llvm::dyn_cast<llvm::ConstantInt>(constantOperand);
+      if (mask == nullptr || mask->getBitWidth() != width) {
+        return nullptr;
+      }
+      const llvm::APInt &maskBits = mask->getValue();
+      if (maskBits.isZero()) {
+        return nullptr;
+      }
+      const unsigned lo = maskBits.countTrailingZeros();
+      const unsigned hi = width - maskBits.countLeadingZeros();
+      if (lo >= hi || hi > width ||
+          maskBits != llvm::APInt::getBitsSet(width, lo, hi)) {
+        return nullptr;
+      }
+      leafSource = dataOperand;
+      segOffset = lo;
+      segWidth = hi - lo;
+      break;
+    }
+    case llvm::Instruction::ZExt: {
+      if (op->getNumOperands() != 1 ||
+          op->getType() != value->getType()) {
+        return nullptr;
+      }
+      const auto *trunc =
+          llvm::dyn_cast_or_null<llvm::Operator>(op->getOperand(0));
+      if (trunc == nullptr ||
+          trunc->getOpcode() != llvm::Instruction::Trunc ||
+          trunc->getNumOperands() != 1 ||
+          !trunc->getType()->isIntegerTy() ||
+          trunc->getOperand(0) == nullptr ||
+          trunc->getOperand(0)->getType() != value->getType()) {
+        return nullptr;
+      }
+      const unsigned lowWidth = trunc->getType()->getIntegerBitWidth();
+      if (lowWidth == 0 || lowWidth >= width) {
+        return nullptr;
+      }
+      leafSource = trunc->getOperand(0);
+      segOffset = 0;
+      segWidth = lowWidth;
+      break;
+    }
+    case llvm::Instruction::Shl: {
+      if (op->getNumOperands() != 2 ||
+          op->getType() != value->getType()) {
+        return nullptr;
+      }
+      unsigned shiftAmount = 0;
+      if (!readShiftAmount(op->getOperand(1), shiftAmount) ||
+          shiftAmount == 0) {
+        return nullptr;
+      }
+      const llvm::Value *shifted = op->getOperand(0);
+      if (shifted == nullptr ||
+          shifted->getType() != value->getType()) {
+        return nullptr;
+      }
+      const auto *shiftedOp = llvm::dyn_cast<llvm::Operator>(shifted);
+      if (shiftedOp == nullptr) {
+        return nullptr;
+      }
+      if (shiftedOp->getOpcode() == llvm::Instruction::LShr &&
+          shiftedOp->getNumOperands() == 2) {
+        // Top segment with both truncation and re-extension elided:
+        // `shl (lshr src, k), k` gives bits [k, width) of `src`.
+        unsigned innerShift = 0;
+        if (!readShiftAmount(shiftedOp->getOperand(1), innerShift) ||
+            innerShift != shiftAmount ||
+            shiftedOp->getOperand(0) == nullptr ||
+            shiftedOp->getOperand(0)->getType() != value->getType()) {
+          return nullptr;
+        }
+        leafSource = shiftedOp->getOperand(0);
+        segOffset = shiftAmount;
+        segWidth = width - shiftAmount;
+        break;
+      }
+      if (shiftedOp->getOpcode() != llvm::Instruction::ZExt ||
+          shiftedOp->getNumOperands() != 1) {
+        return nullptr;
+      }
+      const llvm::Value *inner = shiftedOp->getOperand(0);
+      const auto *innerOp = llvm::dyn_cast_or_null<llvm::Operator>(inner);
+      if (innerOp == nullptr ||
+          innerOp->getOpcode() != llvm::Instruction::Trunc ||
+          innerOp->getNumOperands() != 1 ||
+          !innerOp->getType()->isIntegerTy()) {
+        return nullptr;
+      }
+      const unsigned innerWidth = innerOp->getType()->getIntegerBitWidth();
+      if (innerWidth == 0 || innerWidth >= width ||
+          shiftAmount > width - innerWidth) {
+        return nullptr;
+      }
+      const auto *lshr =
+          llvm::dyn_cast_or_null<llvm::Operator>(innerOp->getOperand(0));
+      if (lshr == nullptr ||
+          lshr->getOpcode() != llvm::Instruction::LShr ||
+          lshr->getNumOperands() != 2 ||
+          lshr->getType() != value->getType() ||
+          lshr->getOperand(0) == nullptr ||
+          lshr->getOperand(0)->getType() != value->getType()) {
+        return nullptr;
+      }
+      unsigned lshrAmount = 0;
+      if (!readShiftAmount(lshr->getOperand(1), lshrAmount) ||
+          lshrAmount != shiftAmount) {
+        return nullptr;
+      }
+      leafSource = lshr->getOperand(0);
+      segOffset = shiftAmount;
+      segWidth = innerWidth;
+      break;
+    }
+    default:
+      return nullptr;
+    }
+
+    if (leafSource == nullptr ||
+        leafSource->getType() != value->getType() ||
+        segWidth == 0 || segOffset >= width ||
+        segWidth > width - segOffset) {
+      return nullptr;
+    }
+    if (source == nullptr) {
+      source = leafSource;
+    } else if (source != leafSource) {
+      return nullptr;
+    }
+    const llvm::APInt segment =
+        llvm::APInt::getBitsSet(width, segOffset, segOffset + segWidth);
+    if (!(covered & segment).isZero()) {
+      return nullptr;
+    }
+    covered |= segment;
+  }
+  if (source == nullptr || source == value || !covered.isAllOnes()) {
+    return nullptr;
+  }
+  return source;
+}
+
 namespace {
 
 unsigned registerWidthOf(const RegisterUnit &unit) {
@@ -510,6 +757,23 @@ const llvm::Value *stripCastAndFreezeValue(const llvm::Value *value) {
   return value;
 }
 
+// Repeatedly strip cast/freeze wrappers and lossless bit-reassembly trees,
+// bounded to avoid cycles.  This runs pre-InstCombine where the local SSA
+// builder may still present split-and-reassembled register values.
+const llvm::Value *
+stripCastsFreezeAndBitReassembly(const llvm::Value *value) {
+  for (unsigned step = 0; value != nullptr && step < 16; ++step) {
+    const llvm::Value *stripped = stripCastAndFreezeValue(value);
+    const llvm::Value *peeled = peelLosslessBitReassembly(stripped);
+    if (peeled == nullptr) {
+      return stripped;
+    }
+    value = peeled;
+  }
+  // Budget exhausted after peeling: drop any outer cast/freeze left over.
+  return stripCastAndFreezeValue(value);
+}
+
 // Strictly zero-preserving cast/freeze peel for dead-zero guard proofs.
 // Unlike stripCastAndFreezeValue this never peels TruncInst: truncating a
 // nonzero i64 to i8 can yield zero, so `icmp eq i8 (trunc %v), 0` does not
@@ -832,7 +1096,7 @@ collectIndirectCallTargetChainIntermediates(
   bool reachedSlot0 = false;
   bool tooDeep = false;
   while (cursor != nullptr) {
-    cursor = stripCastAndFreezeValue(cursor);
+    cursor = stripCastsFreezeAndBitReassembly(cursor);
     if (isSlot0ChainHit(cursor, slot0Global, slot0Values)) {
       reachedSlot0 = true;
       break;
@@ -846,7 +1110,10 @@ collectIndirectCallTargetChainIntermediates(
       break;
     }
     chainLoads.push_back(load);
-    cursor = stripChainConstantOffset(load->getPointerOperand());
+    const llvm::Value *pointer =
+        stripCastsFreezeAndBitReassembly(load->getPointerOperand());
+    cursor = stripChainConstantOffset(pointer);
+    cursor = stripCastsFreezeAndBitReassembly(cursor);
   }
   if (!reachedSlot0 || tooDeep || chainLoads.size() < 2) {
     return intermediates;
@@ -2624,16 +2891,136 @@ bool callInOverlapsSelectedSlots(
   return false;
 }
 
-// True when `value` (penetrating CastInst / FreezeInst up to 16 steps) is
-// consumed directly as the callee operand of this indirect call.  Used to keep
-// the scratch register that carries an indirect call target (`mov rdx, %fn;
-// call rdx`) from being treated as a real argument; ordinary ExplicitCopy
-// argument copies such as `mov rdi, rsi; call ...` are unaffected because
-// their value is not the called operand.
+// Strip only Freeze and lossless bit-reassembly wrappers.  Unlike
+// stripCastsFreezeAndBitReassembly this never peels Trunc/ZExt/SExt/FPToUI or
+// any other lossy/type-changing cast, so `zext(trunc(%S))` is never conflated
+// with `%S`.
+const llvm::Value *stripFreezeAndBitReassembly(const llvm::Value *value) {
+  for (unsigned step = 0; value != nullptr && step < 16; ++step) {
+    if (auto *freeze = llvm::dyn_cast<llvm::FreezeInst>(value)) {
+      value = freeze->getOperand(0);
+      continue;
+    }
+    const llvm::Value *peeled = peelLosslessBitReassembly(value);
+    if (peeled == nullptr) {
+      break;
+    }
+    value = peeled;
+  }
+  // Budget exhausted after peeling: drop any outer Freeze wrappers left over.
+  for (unsigned depth = 0; value != nullptr && depth < 16; ++depth) {
+    auto *freeze = llvm::dyn_cast<llvm::FreezeInst>(value);
+    if (freeze == nullptr) {
+      break;
+    }
+    value = freeze->getOperand(0);
+  }
+  return value;
+}
+
+// IntToPtr / BitCast are only lossless here when the source and destination
+// scalar bit widths match (in particular a 64-bit pointer and a 64-bit
+// integer).
+bool isLosslessPointerCastOp(const llvm::Operator *op,
+                             const llvm::DataLayout &dataLayout) {
+  if (op == nullptr || op->getNumOperands() != 1) {
+    return false;
+  }
+  const unsigned opcode = op->getOpcode();
+  if (opcode != llvm::Instruction::IntToPtr &&
+      opcode != llvm::Instruction::BitCast) {
+    return false;
+  }
+  llvm::Type *sourceType = op->getOperand(0)->getType();
+  llvm::Type *targetType = op->getType();
+  if (opcode == llvm::Instruction::IntToPtr) {
+    auto *integerType = llvm::dyn_cast<llvm::IntegerType>(sourceType);
+    if (integerType == nullptr || !targetType->isPointerTy()) {
+      return false;
+    }
+    llvm::TypeSize pointerSize = dataLayout.getTypeSizeInBits(targetType);
+    return !pointerSize.isScalable() &&
+           integerType->getBitWidth() == pointerSize.getFixedValue();
+  }
+  llvm::TypeSize sourceSize = dataLayout.getTypeSizeInBits(sourceType);
+  llvm::TypeSize targetSize = dataLayout.getTypeSizeInBits(targetType);
+  return !sourceSize.isScalable() && !targetSize.isScalable() &&
+         sourceSize.getFixedValue() == targetSize.getFixedValue();
+}
+
+// Normalize a called operand through lossless wrappers only: Freeze,
+// same-width IntToPtr/BitCast, and lossless bit reassembly.  Trunc/ZExt/SExt/
+// FPToUI are intentionally never peeled.
+const llvm::Value *
+normalizeLosslessIndirectCallTarget(const llvm::Value *value,
+                                    const llvm::DataLayout &dataLayout) {
+  for (unsigned step = 0; value != nullptr && step < 16; ++step) {
+    if (auto *freeze = llvm::dyn_cast<llvm::FreezeInst>(value)) {
+      value = freeze->getOperand(0);
+      continue;
+    }
+    if (auto *op = llvm::dyn_cast<llvm::Operator>(value)) {
+      if (isLosslessPointerCastOp(op, dataLayout)) {
+        value = op->getOperand(0);
+        continue;
+      }
+      if (op->getOpcode() == llvm::Instruction::IntToPtr ||
+          op->getOpcode() == llvm::Instruction::BitCast) {
+        break;
+      }
+    }
+    const llvm::Value *peeled = peelLosslessBitReassembly(value);
+    if (peeled == nullptr) {
+      break;
+    }
+    value = peeled;
+  }
+  // Budget exhausted after peeling: drop any outer Freeze or lossless
+  // pointer/int cast wrappers left over.
+  for (unsigned depth = 0; value != nullptr && depth < 16; ++depth) {
+    if (auto *freeze = llvm::dyn_cast<llvm::FreezeInst>(value)) {
+      value = freeze->getOperand(0);
+      continue;
+    }
+    auto *op = llvm::dyn_cast<llvm::Operator>(value);
+    if (op == nullptr || !isLosslessPointerCastOp(op, dataLayout)) {
+      break;
+    }
+    value = op->getOperand(0);
+  }
+  return value;
+}
+
+// True when `value` reaches the callee operand of this indirect call through
+// CastInst / FreezeInst edges (up to 16 steps), lossless bit-reassembly trees,
+// and normalized lossless IntToPtr/BitCast wrappers.  Used to keep the scratch
+// register that carries an indirect call target (`mov rdx, %fn; call rdx`)
+// from being treated as a real argument; ordinary ExplicitCopy argument copies
+// such as `mov rdi, rsi; call ...` are unaffected because their value is not
+// the called operand.
 bool valueUsedAsIndirectCallTarget(llvm::Value *value,
                                    const llvm::CallBase &call) {
   if (value == nullptr || call.getCalledFunction() != nullptr) {
     return false;
+  }
+  const llvm::Module *module =
+      call.getFunction() == nullptr ? nullptr
+                                    : call.getFunction()->getParent();
+  const llvm::DataLayout emptyLayout("");
+  const llvm::DataLayout &dataLayout =
+      module == nullptr ? emptyLayout : module->getDataLayout();
+  // Both sides may still carry a lossless bit-reassembly tree before
+  // InstCombine (e.g. the target value was range-split and rebuilt before
+  // `inttoptr`).  Normalize each side through lossless wrappers only; never
+  // strip lossy casts such as zext/trunc here.
+  const llvm::Value *valueRoot = stripFreezeAndBitReassembly(value);
+  const llvm::Value *targetRoot =
+      normalizeLosslessIndirectCallTarget(call.getCalledOperand(),
+                                          dataLayout);
+  if (valueRoot != nullptr && targetRoot != nullptr &&
+      valueRoot == targetRoot &&
+      valueRoot->getType() == targetRoot->getType()) {
+    return true;
   }
   struct PendingValue {
     llvm::Value *Value;
@@ -2647,14 +3034,30 @@ bool valueUsedAsIndirectCallTarget(llvm::Value *value,
         !visited.insert(pending.Value).second) {
       continue;
     }
+    if (pending.Value == targetRoot) {
+      return true;
+    }
     for (llvm::User *user : pending.Value->users()) {
       if (user == &call && call.getCalledFunction() == nullptr &&
           call.getCalledOperand() == pending.Value) {
         return true;
       }
-      if (pending.Depth < 16 &&
-          (llvm::isa<llvm::CastInst>(user) ||
-           llvm::isa<llvm::FreezeInst>(user))) {
+      if (pending.Depth >= 16) {
+        continue;
+      }
+      if (llvm::isa<llvm::CastInst>(user) ||
+          llvm::isa<llvm::FreezeInst>(user)) {
+        worklist.push_back(
+            {llvm::cast<llvm::Value>(user), pending.Depth + 1});
+        continue;
+      }
+      // Propagate through a lossless bit-reassembly tree rooted at a value
+      // already reachable from this candidate (its peel is exactly an
+      // ancestor identity), treating it as a transparent lossless edge.
+      const llvm::Value *peeledUser = peelLosslessBitReassembly(user);
+      if (peeledUser != nullptr &&
+          (peeledUser == pending.Value ||
+           visited.count(peeledUser) != 0)) {
         worklist.push_back(
             {llvm::cast<llvm::Value>(user), pending.Depth + 1});
       }
@@ -3077,7 +3480,7 @@ collectLocalSsaExternalCallsiteEvidence(
           for (const auto &entry : slot0Overlaps) {
             if (entry.second.Value != nullptr) {
               slot0Values.insert(
-                  stripCastAndFreezeValue(entry.second.Value));
+                  stripCastsFreezeAndBitReassembly(entry.second.Value));
             }
           }
           if (slot0Overlaps.empty()) {
@@ -3086,7 +3489,7 @@ collectLocalSsaExternalCallsiteEvidence(
               for (llvm::CallInst *entryNode : entriesIt->second) {
                 if (entryNode != nullptr) {
                   slot0Values.insert(
-                      stripCastAndFreezeValue(entryNode));
+                      stripCastsFreezeAndBitReassembly(entryNode));
                 }
               }
             }
@@ -3308,7 +3711,7 @@ collectLocalSsaExternalCallsiteEvidence(
                     continue;
                   }
                   auto *load = llvm::dyn_cast<llvm::LoadInst>(
-                      stripCastAndFreezeValue(entry.second.Value));
+                      stripCastsFreezeAndBitReassembly(entry.second.Value));
                   if (load != nullptr &&
                       indirectCallChainIntermediates.count(load) != 0) {
                     slotEvidence.ConsumedLocal = true;
