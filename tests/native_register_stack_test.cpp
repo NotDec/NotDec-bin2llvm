@@ -1956,9 +1956,6 @@ bool testKnownSqrtlUsesLongDoubleStackAndSt0() {
   auto *sink = new llvm::GlobalVariable(
       module, i80, false, llvm::GlobalValue::ExternalLinkage, nullptr,
       "sqrtl_result_sink");
-  auto *leaveLoop = new llvm::GlobalVariable(
-      module, llvm::Type::getInt1Ty(context), false,
-      llvm::GlobalValue::ExternalLinkage, nullptr, "sqrtl_leave_loop");
 
   auto *oldSqrtlType = llvm::FunctionType::get(i64, {}, false);
   llvm::Function *sqrtlFunction = llvm::Function::Create(
@@ -1977,8 +1974,7 @@ bool testKnownSqrtlUsesLongDoubleStackAndSt0() {
   llvm::Value *argPointer = builder.CreateIntToPtr(
       frameBase, llvm::PointerType::get(context, 0));
   builder.CreateStore(llvm::ConstantInt::get(i80, 42), argPointer);
-  llvm::CallInst *sqrtlCall = builder.CreateCall(oldSqrtlType, sqrtlFunction);
-  sqrtlCall->setTailCallKind(llvm::CallInst::TCK_Tail);
+  builder.CreateCall(oldSqrtlType, sqrtlFunction);
   llvm::Value *result = loadRegister(builder, st0, "ST0", "sqrtl.result", 10);
   builder.CreateStore(result, sink);
   builder.CreateRetVoid();
@@ -2022,8 +2018,8 @@ bool testKnownSqrtlUsesLongDoubleStackAndSt0() {
          expect(rewrittenCall != nullptr &&
                     rewrittenCall->getType()->isX86_FP80Ty(),
                 "sqrtl call return was not rewritten to x86_fp80") &&
-         expect(rewrittenCall != nullptr && rewrittenCall->isTailCall(),
-                "sqrtl call lost its tail marker") &&
+         expect(rewrittenCall != nullptr && !rewrittenCall->isTailCall(),
+                "sqrtl normal call was marked as tail call") &&
          expect(argumentPreservesI80Bits,
                 "sqrtl stack argument did not preserve the i80 payload") &&
          expect(rewrittenCaller != nullptr &&
@@ -2031,6 +2027,92 @@ bool testKnownSqrtlUsesLongDoubleStackAndSt0() {
                 "sqrtl return left a raw ST0 load") &&
          verifyOk(module,
                   "module failed verifier after sqrtl long double rewrite");
+}
+
+bool testKnownSqrtlTailJumpUsesEntryStackOffsetAndPreservesTailMarker() {
+  llvm::LLVMContext context;
+  llvm::Module module("summary-ssa-sqrtl-tail-jump-long-double-abi", context);
+  module.setDataLayout("e-p:64:64");
+  attachX64StackTestAbi(module);
+
+  auto *i64 = llvm::Type::getInt64Ty(context);
+  auto *i80 = llvm::Type::getIntNTy(context, 80);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  (void)createRegisterGlobal(module, "RAX");
+  (void)createRegisterGlobal(module, "ST0", i80, 0x1100, 10);
+
+  auto *oldSqrtlType = llvm::FunctionType::get(i64, {}, false);
+  llvm::Function *sqrtlFunction = llvm::Function::Create(
+      oldSqrtlType, llvm::GlobalValue::ExternalLinkage, "sqrtl", module);
+  auto *callerType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *caller = llvm::Function::Create(
+      callerType, llvm::GlobalValue::ExternalLinkage, "sqrtl_tail_caller",
+      module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Value *rspValue = loadRegister(builder, rsp, "RSP", "rsp.entry");
+  storeRegister(builder, rsp, rspValue, "RSP");
+  llvm::Value *argAddress = builder.CreateAdd(
+      rspValue, llvm::ConstantInt::get(i64, 8), "sqrtl.arg.addr");
+  llvm::Value *argPointer = builder.CreateIntToPtr(
+      argAddress, llvm::PointerType::get(context, 0));
+  builder.CreateStore(llvm::ConstantInt::get(i80, 42), argPointer);
+  llvm::CallInst *sqrtlCall = builder.CreateCall(oldSqrtlType, sqrtlFunction);
+  sqrtlCall->setTailCallKind(llvm::CallInst::TCK_Tail);
+  builder.CreateRetVoid();
+
+  auto stackSummary = notdec::bin2llvm::runNativeStackFrameRewrite(module);
+  notdec::bin2llvm::NativeLocalRegisterSSAOptions localOpts;
+  localOpts.IgnoredRegisters = stackSummary.IgnoredRegisters;
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteOptions rewriteOpts;
+  rewriteOpts.IgnoredRegisters = stackSummary.IgnoredRegisters;
+  runThreePhaseRegisterElimination(module, localOpts, rewriteOpts);
+
+  llvm::Function *rewrittenSqrtl = module.getFunction("sqrtl");
+  llvm::Function *rewrittenCaller = module.getFunction("sqrtl_tail_caller");
+  llvm::CallInst *rewrittenCall = nullptr;
+  if (rewrittenCaller != nullptr) {
+    for (llvm::Instruction &inst : llvm::instructions(rewrittenCaller)) {
+      auto *call = llvm::dyn_cast<llvm::CallInst>(&inst);
+      if (call != nullptr && call->getCalledFunction() == rewrittenSqrtl) {
+        rewrittenCall = call;
+      }
+    }
+  }
+
+  bool argumentPreservesI80Bits = false;
+  if (rewrittenCall != nullptr && rewrittenCall->arg_size() == 1) {
+    llvm::Value *argument = rewrittenCall->getArgOperand(0);
+    if (auto *bitcast = llvm::dyn_cast<llvm::BitCastInst>(argument)) {
+      llvm::Value *source = bitcast->getOperand(0);
+      argumentPreservesI80Bits = source->getType()->isIntegerTy(80);
+      if (auto *constant = llvm::dyn_cast<llvm::ConstantInt>(source)) {
+        argumentPreservesI80Bits =
+            constant->getValue() == llvm::APInt(80, 42);
+      }
+    } else if (auto *constant = llvm::dyn_cast<llvm::ConstantFP>(argument)) {
+      argumentPreservesI80Bits =
+          constant->getValueAPF().bitcastToAPInt() == llvm::APInt(80, 42);
+    }
+  }
+
+  return expect(rewrittenSqrtl != nullptr, "sqrtl tail declaration missing") &&
+         expect(rewrittenSqrtl->getReturnType()->isX86_FP80Ty(),
+                "sqrtl tail return was not rewritten to x86_fp80") &&
+         expect(rewrittenSqrtl->arg_size() == 1 &&
+                    rewrittenSqrtl->getArg(0)->getType()->isX86_FP80Ty(),
+                "sqrtl tail parameter was not rewritten to x86_fp80") &&
+         expect(rewrittenCall != nullptr &&
+                    rewrittenCall->getType()->isX86_FP80Ty(),
+                "sqrtl tail call return was not rewritten to x86_fp80") &&
+         expect(rewrittenCall != nullptr && rewrittenCall->isTailCall(),
+                "sqrtl tail call lost its tail marker") &&
+         expect(argumentPreservesI80Bits,
+                "sqrtl tail stack argument did not preserve the i80 payload") &&
+         verifyOk(module,
+                  "module failed verifier after sqrtl tail jump rewrite");
 }
 
 bool testFramePointerLoadFoldsAcrossLoop() {
@@ -6008,6 +6090,7 @@ int main() {
   ok &= testSelfPhiFsCanaryAddressStackCanaryCheckIsRemoved();
   ok &= testSelfPhiFsBaseStackCanaryCheckIsRemoved();
   ok &= testKnownSqrtlUsesLongDoubleStackAndSt0();
+  ok &= testKnownSqrtlTailJumpUsesEntryStackOffsetAndPreservesTailMarker();
   ok &= testFramePointerLoadFoldsAcrossLoop();
   ok &= testFramePointerLoadAfterRestoreIsKept();
   ok &= testTwoFramePointerSettersAreNotFolded();
