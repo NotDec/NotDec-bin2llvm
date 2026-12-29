@@ -16779,6 +16779,242 @@ bool testUnconditionalNonAbiEntryR10KeepsParamEndToEnd() {
   return ok;
 }
 
+// x86-64 测试 ABI：@R15 为 ABI Unaffected。preserveLow32=false 时 storage
+// 名 "R15" 给出全 64 位 preserved mask；preserveLow32=true 时用视图名
+// "s15"（Space/Offset 与 @R15 重合解析回同一寄存器），使 abiStorageViewWidth
+// 得到 32 位，从而只保留低 32 位；高 32 位未保留。
+void attachX64R15PreservedTestAbi(llvm::Module &module,
+                                  const char *prototypeName,
+                                  bool preserveLow32) {
+  notdec::bin2llvm::NativeAbiSpec abi;
+  abi.PrototypeName = prototypeName;
+  abi.StackPointerRegister = "RSP";
+  abi.StackPointerSpace = "register";
+  notdec::bin2llvm::NativeAbiParamEntry input;
+  input.MinSize = 1;
+  input.MaxSize = 8;
+  input.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+  input.Storage.Name = "RDI";
+  abi.Inputs.push_back(input);
+  notdec::bin2llvm::NativeAbiParamEntry output;
+  output.MinSize = 1;
+  output.MaxSize = 8;
+  output.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+  output.Storage.Name = "RAX";
+  abi.Outputs.push_back(output);
+  notdec::bin2llvm::NativeAbiEffect killed;
+  killed.Kind = notdec::bin2llvm::NativeAbiEffectKind::KilledByCall;
+  killed.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+  killed.Storage.Name = "RAX";
+  abi.Effects.push_back(killed);
+  notdec::bin2llvm::NativeAbiEffect unaffected;
+  unaffected.Kind = notdec::bin2llvm::NativeAbiEffectKind::Unaffected;
+  unaffected.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+  unaffected.Storage.Name = preserveLow32 ? "s15" : "R15";
+  unaffected.Storage.Space = "register";
+  unaffected.Storage.Offset = 0;
+  abi.Effects.push_back(unaffected);
+  notdec::bin2llvm::attachNativeAbiMetadata(module, abi);
+}
+
+// 逃逸帧上拆分重组 partial_read 保存的公共构造：
+//   or (shl (zext partial_read.i64.i32(@R15, 32), 32),
+//          (zext partial_read.i64.i32(@R15, 0)))
+// 存入无重叠 load 的 frame+80，frame+16 经 ptrtoint 逃逸。正例 R15 全宽
+// preserved：死保存与两条 partial_read 都必须删除；负例 R15 仅低 32 位
+// preserved：高位 partial_read 超出 preserved mask，保存与寄存器读必须保留。
+bool runEscapedFrameSplitPartialReadSaveCase(bool preserveLow32,
+                                             const char *moduleName,
+                                             const char *functionName) {
+  llvm::LLVMContext context;
+  llvm::Module module(moduleName, context);
+  module.setDataLayout("e-p:64:64");
+  attachX64R15PreservedTestAbi(
+      module, "__x64_r15_split_partial_read_test", preserveLow32);
+  auto *i8 = llvm::Type::getInt8Ty(context);
+  auto *i32 = llvm::Type::getInt32Ty(context);
+  auto *i64 = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  llvm::GlobalVariable *r15 = createRegisterGlobal(module, "R15");
+  // 给 RSP 一个与 @R15 不重叠的偏移，避免 ABI 视图名 "s15" 的重叠解析
+  // 在 @R15 与 @RSP 之间产生不确定结果。
+  (void)createRegisterGlobal(module, "RSP", i64, 0x1000, 8);
+  llvm::FunctionCallee keep = module.getOrInsertFunction(
+      "notdec.register.native_frame.keep",
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {ptrType},
+                              false));
+  llvm::Function *escapeSink = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {i64}, false),
+      llvm::GlobalValue::ExternalLinkage,
+      "r15_split_partial_read_escape_sink", module);
+  llvm::Function *function = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false),
+      llvm::GlobalValue::InternalLinkage, functionName, module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Function *partialRead =
+      notdec::bin2llvm::getOrInsertNativeRegisterPartialRead(
+          module, ptrType, i32, 64, 32);
+  llvm::Value *high = builder.CreateCall(
+      partialRead, {r15, llvm::ConstantInt::get(i64, 32)},
+      "r15.high.partial");
+  llvm::Value *low = builder.CreateCall(
+      partialRead, {r15, llvm::ConstantInt::get(i64, 0)},
+      "r15.low.partial");
+  llvm::Value *highWide = builder.CreateZExt(high, i64, "r15.high.ext");
+  llvm::Value *highShifted = builder.CreateShl(
+      highWide, llvm::ConstantInt::get(i64, 32), "r15.high.shl");
+  llvm::Value *lowWide = builder.CreateZExt(low, i64, "r15.low.ext");
+  llvm::Value *assembled =
+      builder.CreateOr(highShifted, lowWide, "r15.reassembled");
+  llvm::AllocaInst *frame = builder.CreateAlloca(
+      llvm::ArrayType::get(i8, 128), nullptr, "notdec_stack.native");
+  builder.CreateCall(keep, {frame});
+  llvm::Value *base = builder.CreatePtrToInt(frame, i64, "frame.base");
+  llvm::Value *savedAddress = builder.CreateAdd(
+      base, builder.getInt64(80), "r15.saved.address");
+  llvm::Value *slot =
+      builder.CreateIntToPtr(savedAddress, ptrType, "r15.saved.slot");
+  builder.CreateStore(assembled, slot);
+  llvm::Value *escaped =
+      builder.CreateAdd(base, builder.getInt64(16), "frame.escape");
+  builder.CreateCall(escapeSink, {escaped});
+  builder.CreateRetVoid();
+
+  llvm::APInt full = llvm::APInt::getAllOnes(64);
+  llvm::APInt zero(64, 0);
+  overrideInterfaceSummaryMasks(*function, "R15", zero, full, zero);
+  (void)notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  function = module.getFunction(functionName);
+  bool ok = expect(function != nullptr,
+                   "split partial_read R15 function is missing");
+  if (function == nullptr) {
+    return false;
+  }
+  unsigned remainingStores = 0;
+  for (const llvm::Instruction &inst : llvm::instructions(*function)) {
+    remainingStores += llvm::isa<llvm::StoreInst>(inst) ? 1 : 0;
+  }
+  if (!preserveLow32) {
+    ok &= expect(remainingStores == 0,
+                 "split partial_read R15 dead save was not erased");
+    ok &= expect(!hasRegisterReadInstructionNamed(*function, "R15"),
+                 "split partial_read R15 dead save kept a register read");
+    ok &= expect(countRegisterReadsOfGlobalInFunction(*function, r15) == 0,
+                 "split partial_read R15 dead save kept partial_read calls");
+  } else {
+    ok &= expect(remainingStores == 1,
+                 "high 32 unpreserved R15 split save was mistakenly erased");
+    ok &= expect(hasRegisterReadInstructionNamed(*function, "R15"),
+                 "high 32 unpreserved R15 split save lost its register read");
+    ok &= expect(countRegisterReadsOfGlobalInFunction(*function, r15) == 2,
+                 "high 32 unpreserved R15 split save dropped partial_reads");
+  }
+  return ok &&
+         verifyOk(module,
+                  "module failed verifier after split partial_read R15 test");
+}
+
+// 正例：逃逸帧上已证保留全 64 位 R15 的拆分 partial_read（offset 32/0）
+// 重组死序言保存被清理，且对应 partial_read 被连带删除。
+bool testEscapedFrameSplitPartialReadR15SaveErased() {
+  return runEscapedFrameSplitPartialReadSaveCase(
+      /*preserveLow32=*/false, "interface-x64-r15-split-partial-read",
+      "x64_r15_split_partial_read_callee");
+}
+
+// 负例：同形态但 R15 仅低 32 位 preserved（高 32 位未保留）→ 高位段超出
+// preserved mask，死保存与 R15 寄存器读都必须保留。
+bool testEscapedFrameSplitPartialReadR15SaveKeptWhenHighUnpreserved() {
+  return runEscapedFrameSplitPartialReadSaveCase(
+      /*preserveLow32=*/true, "interface-x64-r15-split-partial-read-low32",
+      "x64_r15_split_partial_read_low32_callee");
+}
+
+// 伴随正例（低 32 位对照）：逃逸帧上仅低 32 位 partial_read(@R15, 0) 的
+// 死序言保存；preserveLow32=true 时低 32 位必须被解析到 preserved，保存与
+// partial_read 都必须清理，直接证明负例依赖的低 32 位 preserved 覆盖生效。
+bool testEscapedFrameLow32PartialReadR15SaveErased() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-x64-r15-low32-partial-read", context);
+  module.setDataLayout("e-p:64:64");
+  attachX64R15PreservedTestAbi(
+      module, "__x64_r15_low32_partial_read_test", /*preserveLow32=*/true);
+  auto *i8 = llvm::Type::getInt8Ty(context);
+  auto *i32 = llvm::Type::getInt32Ty(context);
+  auto *i64 = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  llvm::GlobalVariable *r15 = createRegisterGlobal(module, "R15");
+  (void)createRegisterGlobal(module, "RSP", i64, 0x1000, 8);
+  llvm::FunctionCallee keep = module.getOrInsertFunction(
+      "notdec.register.native_frame.keep",
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {ptrType},
+                              false));
+  llvm::Function *escapeSink = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {i64}, false),
+      llvm::GlobalValue::ExternalLinkage,
+      "r15_low32_partial_read_escape_sink", module);
+  llvm::Function *function = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false),
+      llvm::GlobalValue::InternalLinkage,
+      "x64_r15_low32_partial_read_callee", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Function *partialRead =
+      notdec::bin2llvm::getOrInsertNativeRegisterPartialRead(
+          module, ptrType, i32, 64, 32);
+  llvm::Value *low = builder.CreateCall(
+      partialRead, {r15, llvm::ConstantInt::get(i64, 0)},
+      "r15.low.partial");
+  llvm::Value *lowWide = builder.CreateZExt(low, i64, "r15.low.ext");
+  llvm::AllocaInst *frame = builder.CreateAlloca(
+      llvm::ArrayType::get(i8, 128), nullptr, "notdec_stack.native");
+  builder.CreateCall(keep, {frame});
+  llvm::Value *base = builder.CreatePtrToInt(frame, i64, "frame.base");
+  llvm::Value *savedAddress = builder.CreateAdd(
+      base, builder.getInt64(80), "r15.saved.address");
+  llvm::Value *slot =
+      builder.CreateIntToPtr(savedAddress, ptrType, "r15.saved.slot");
+  builder.CreateStore(lowWide, slot);
+  llvm::Value *escaped =
+      builder.CreateAdd(base, builder.getInt64(16), "frame.escape");
+  builder.CreateCall(escapeSink, {escaped});
+  builder.CreateRetVoid();
+
+  llvm::APInt full = llvm::APInt::getAllOnes(64);
+  llvm::APInt zero(64, 0);
+  overrideInterfaceSummaryMasks(*function, "R15", zero, full, zero);
+  (void)notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+  function = module.getFunction("x64_r15_low32_partial_read_callee");
+  bool ok = expect(function != nullptr,
+                   "low32 partial_read R15 function is missing");
+  if (function == nullptr) {
+    return false;
+  }
+  unsigned remainingStores = 0;
+  for (const llvm::Instruction &inst : llvm::instructions(*function)) {
+    remainingStores += llvm::isa<llvm::StoreInst>(inst) ? 1 : 0;
+  }
+  ok &= expect(remainingStores == 0,
+               "low 32 preserved R15 dead save was not erased");
+  ok &= expect(!hasRegisterReadInstructionNamed(*function, "R15"),
+               "low 32 preserved R15 dead save kept a register read");
+  ok &= expect(countRegisterReadsOfGlobalInFunction(*function, r15) == 0,
+               "low 32 preserved R15 dead save kept partial_read calls");
+  return ok &&
+         verifyOk(module,
+                  "module failed verifier after low32 partial_read R15 test");
+}
+
 } // namespace
 
 int main() {
@@ -16916,6 +17152,9 @@ int main() {
   ok &= testAArch64ClosedCycleKeptWithUnknownEscape();
   ok &= testAArch64ClosedCycleSplitHiLoOrShlErased();
   ok &= testAArch64ClosedCycleSplitHiLoOrShlNonPreservedHiKept();
+  ok &= testEscapedFrameSplitPartialReadR15SaveErased();
+  ok &= testEscapedFrameSplitPartialReadR15SaveKeptWhenHighUnpreserved();
+  ok &= testEscapedFrameLow32PartialReadR15SaveErased();
   ok &= testCalleeSavedSaveAnalysisOrShlGuard();
   ok &= testAArch64CallerSavedPartialReadToOutgoingStackArgBecomesParam();
   ok &= testI32ExternalReturnDoesNotEmitHigh32ClobberRead();

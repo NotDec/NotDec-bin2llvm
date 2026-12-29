@@ -67,6 +67,19 @@ struct FrameEscapeInfo {
 FrameEscapeInfo computeFrameEscapeInfo(llvm::AllocaInst &frame,
                                        const llvm::DataLayout &DL);
 bool nativeFrameObjectEscapes(llvm::Function &function);
+// 判断帧槽 load 是否只流向尾声 notdec.reg.exit(@preservedGlobal) 恢复边界：
+// 严格要求 load 非 volatile、非 atomic、非 use_empty()，且全部用户链只经过
+// 纯值传输节点（PHI/BitCast/ZExt/Trunc/Freeze）并至少命中一条匹配
+// (@preservedGlobal, Value) 的 Exit 边界；其它任何使用或无 Exit 链都视为
+// 语义读者。死 load 豁免由调用方在调用本函数前显式处理。
+bool loadOnlyFeedsPreservedExit(llvm::LoadInst &load,
+                                const llvm::GlobalVariable *preservedGlobal);
+// 从 load 指针开始有界只读回溯，穿透 cast/GEP/PHI/Select/Freeze/整数位宽
+// 转换与整数地址算术，收集所有可达的 AllocaInst（上限 64 节点，worklist +
+// visited）。返回 false 表示节点预算耗尽，调用方必须对函数内全部已知帧
+// alloca 保守标记未解析 load（fail-closed）。
+bool collectDerivedFrameAllocas(const llvm::Value *ptr,
+                                llvm::SmallVectorImpl<llvm::AllocaInst *> &out);
 std::map<llvm::Function *, FunctionSummaryFacts>
 readRegisterSummaryFacts(llvm::Module &module);
 llvm::CallBase *owningCall(llvm::CallInst &node,
@@ -178,6 +191,7 @@ private:
   struct IndexedLoadAccess {
     int64_t Offset = 0;
     uint64_t Size = 0;
+    llvm::LoadInst *Load = nullptr;
   };
 
   struct FrameAccessIndex {
@@ -279,6 +293,9 @@ private:
   bool frameSlotHasOverlappingLoad(llvm::Function &function,
                                    llvm::AllocaInst *base, int64_t offset,
                                    uint64_t size);
+  bool frameSlotHasOverlappingSemanticLoad(
+      llvm::Function &function, llvm::AllocaInst *base, int64_t offset,
+      uint64_t size, const llvm::GlobalVariable *preservedGlobal);
   llvm::GlobalVariable *
   provenPreservedCalleeSavedGlobal(llvm::Value *value, llvm::Function &function,
                                    llvm::AllocaInst *frame,

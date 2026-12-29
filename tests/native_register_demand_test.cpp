@@ -1302,6 +1302,814 @@ bool testEscapedR14LowBytePrologueStoreKeptWhenLoaded() {
       "loaded R14 prologue store lost its high 32 EntryObserved bits");
 }
 
+// 拆分重组 callee-saved 序言保存的公共构造：逃逸帧 frame+8 保存
+//   or (shl (zext entry@32(@RegH), 32), (zext entry@0(@R15)))
+// 保存槽本身没有 ptrtoint 逃逸，默认没有重叠 load。withLowUse 时额外把
+// entry@0 低 32 位语义存入全局（FUN_1f8ca0 形态）；withCaller 时添加一个
+// 内部调用者并用本地常量 call_in 闭合 Abi.Unaffected 防放大护栏，便于在
+// 负例直接断言 EntryDemanded 非零。mixedR14High 把高位段换成 @R14 以验证
+// 混合不同寄存器必须拒绝。
+bool runEscapedSplitCalleeSavedPrologueCase(
+    const char *moduleName, const char *functionName,
+    const llvm::APInt &r15MayUseEntry, const llvm::APInt &r15MayBeDefined,
+    bool withLowUse, bool mixedR14High, bool withOverlappingLoad,
+    bool withCaller, bool expectSkipped, bool requireNonZeroDemanded,
+    uint64_t expectedObservedR15, const char *observedMessage) {
+  llvm::LLVMContext context;
+  llvm::Module module(moduleName, context);
+  module.setDataLayout("e-p:64:64");
+  attachR14TestAbi(module);
+  llvm::Type *i32 = llvm::Type::getInt32Ty(context);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::GlobalVariable *r15 = createRegisterGlobal(module, "R15");
+  llvm::GlobalVariable *r14 =
+      mixedR14High ? createRegisterGlobal(module, "R14") : nullptr;
+  (void)createRegisterGlobal(module, "RSP");
+  llvm::FunctionCallee keep = module.getOrInsertFunction(
+      "notdec.register.native_frame.keep",
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context),
+                              {llvm::PointerType::get(context, 0)}, false));
+  llvm::FunctionCallee escapeSink = module.getOrInsertFunction(
+      "escaped_split_r15_sink",
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {i64}, false));
+  llvm::GlobalVariable *lowSink = nullptr;
+  llvm::GlobalVariable *loadSink = nullptr;
+  if (withLowUse) {
+    lowSink = new llvm::GlobalVariable(
+        module, i32, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+        "escaped_split_r15_low_sink");
+  }
+  if (withOverlappingLoad) {
+    loadSink = new llvm::GlobalVariable(
+        module, i64, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+        "escaped_split_r15_load_sink");
+  }
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *function = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, functionName, module);
+  llvm::IRBuilder<> builder(
+      llvm::BasicBlock::Create(context, "entry", function));
+  llvm::GlobalVariable *highGlobal = mixedR14High ? r14 : r15;
+  llvm::Value *entryHigh = notdec::bin2llvm::createNativeRegisterBoundary(
+      builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, highGlobal,
+      i32, 32, 32, nullptr,
+      mixedR14High ? "R14.high.entry" : "R15.high.entry");
+  llvm::Value *entryLow = notdec::bin2llvm::createNativeRegisterBoundary(
+      builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, r15, i32,
+      32, 0, nullptr, "R15.low.entry");
+  llvm::AllocaInst *frame = builder.CreateAlloca(
+      llvm::ArrayType::get(builder.getInt8Ty(), 32), nullptr,
+      "notdec_stack.native");
+  builder.CreateCall(keep, {frame});
+  llvm::Value *highWide = builder.CreateZExt(entryHigh, i64, "R15.high.ext");
+  llvm::Value *highShifted = builder.CreateShl(
+      highWide, llvm::ConstantInt::get(i64, 32), "R15.high.shl");
+  llvm::Value *lowWide = builder.CreateZExt(entryLow, i64, "R15.low.ext");
+  llvm::Value *assembled =
+      builder.CreateOr(highShifted, lowWide, "R15.reassembled");
+  llvm::Value *slot = builder.CreateInBoundsGEP(
+      builder.getInt8Ty(), frame, {builder.getInt64(8)}, "frame.saved_r15");
+  builder.CreateStore(assembled, slot);
+  if (withLowUse) {
+    llvm::Value *low = builder.CreateTrunc(entryLow, i32, "R15.low.trunc");
+    builder.CreateStore(low, lowSink);
+  }
+  if (withOverlappingLoad) {
+    llvm::Value *loaded = builder.CreateLoad(i64, slot, "R15.from_frame");
+    builder.CreateStore(loaded, loadSink);
+  }
+  // 偏移 0 的 ptrtoint 只使整帧逃逸，不落在保存槽 [8,16) 内。
+  llvm::Value *frameInt = builder.CreatePtrToInt(frame, i64, "frame.int");
+  builder.CreateCall(escapeSink, {frameInt});
+  builder.CreateRetVoid();
+
+  overrideRegisterSummaryMasks(*function, "R15", r15MayUseEntry,
+                               llvm::APInt::getAllOnes(64), r15MayBeDefined);
+  if (mixedR14High) {
+    overrideRegisterSummaryMasks(*function, "R14", llvm::APInt(64, 0),
+                                 llvm::APInt::getAllOnes(64),
+                                 llvm::APInt(64, 0));
+  }
+  if (withCaller) {
+    llvm::Function *caller = llvm::Function::Create(
+        voidType, llvm::GlobalValue::InternalLinkage,
+        (std::string(functionName) + "_caller").c_str(), module);
+    llvm::IRBuilder<> callerBuilder(
+        llvm::BasicBlock::Create(context, "entry", caller));
+    llvm::Value *zero = llvm::ConstantInt::get(i64, 0);
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        callerBuilder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn,
+        r15, i64, 64, 0, zero, "R15.call_in", /*callsiteId=*/1);
+    if (mixedR14High) {
+      notdec::bin2llvm::createNativeRegisterBoundary(
+          callerBuilder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn,
+          r14, i64, 64, 0, zero, "R14.call_in", /*callsiteId=*/1);
+    }
+    llvm::CallInst *call = callerBuilder.CreateCall(function);
+    notdec::bin2llvm::setNativeRegisterCallsiteId(*call, 1);
+    callerBuilder.CreateRetVoid();
+    overrideRegisterSummaryMasks(*caller, "R15",
+                                 llvm::APInt::getAllOnes(64),
+                                 llvm::APInt::getAllOnes(64),
+                                 llvm::APInt(64, 0));
+    if (mixedR14High) {
+      overrideRegisterSummaryMasks(*caller, "R14",
+                                   llvm::APInt::getAllOnes(64),
+                                   llvm::APInt::getAllOnes(64),
+                                   llvm::APInt(64, 0));
+    }
+  }
+
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  const auto *facts = functionFacts(summary, functionName);
+  bool ok = expect(facts != nullptr, observedMessage);
+  if (facts != nullptr) {
+    const auto *r15Facts = registerFacts(*facts, "R15");
+    ok &= expect(r15Facts != nullptr, "split callee-saved R15 facts missing");
+    if (r15Facts != nullptr) {
+      ok &= expect(maskEquals(r15Facts->EntryObserved, 64, expectedObservedR15),
+                   observedMessage);
+      if (expectSkipped) {
+        ok &= expect(r15Facts->EntryDemanded.getBitWidth() == 64 &&
+                         r15Facts->EntryDemanded.isZero(),
+                     "split callee-saved R15 save pulled EntryDemanded bits");
+        const auto *shape = functionShape(summary, functionName);
+        ok &= expect(shape != nullptr && shape->ParamWidths.count("R15") == 0,
+                     "split callee-saved R15 save created an R15 parameter");
+      } else if (requireNonZeroDemanded) {
+        ok &= expect(r15Facts->EntryDemanded.getBitWidth() == 64 &&
+                         !r15Facts->EntryDemanded.isZero(),
+                     "rejected split callee-saved R15 save left "
+                     "EntryDemanded zero");
+      }
+    }
+    if (mixedR14High) {
+      const auto *r14Facts = registerFacts(*facts, "R14");
+      ok &= expect(r14Facts != nullptr &&
+                       r14Facts->EntryObserved.getBitWidth() == 64 &&
+                       maskEquals(r14Facts->EntryObserved, 64,
+                                  0xffffffff00000000ULL),
+                   "mixed-register high half was not observed");
+    }
+  }
+  return ok &&
+         verifyOk(module, "module failed verifier after split callee-saved "
+                          "prologue case");
+}
+
+// 正例 1：逃逸帧上拆分重组（entry@32/entry@0）的已证保留 R15 序言保存，
+// 覆盖 FUN_1f8ca0 形态（MayUseEntryMask=0xffffffff 且低 32 位被语义使用）
+// 与 MayUseEntryMask=0 两种情形。保存槽无逃逸/无重叠 load，跳过保存后
+// EntryDemanded[R15] 必须为 0，高 32 位不得被拉进观察/形参。
+bool testEscapedFrameSkipsSplitCalleeSavedPrologueStore() {
+  return runEscapedSplitCalleeSavedPrologueCase(
+             "demand-escaped-split-r15-lowuse", "escaped_split_r15_lowuse",
+             llvm::APInt(64, 0xffffffffULL), llvm::APInt(64, 0),
+             /*withLowUse=*/true, /*mixedR14High=*/false,
+             /*withOverlappingLoad=*/false, /*withCaller=*/false,
+             /*expectSkipped=*/true, /*requireNonZeroDemanded=*/false,
+             0xffffffffULL,
+             "split R15 prologue save pulled high 32 bits into EntryObserved") &&
+         runEscapedSplitCalleeSavedPrologueCase(
+             "demand-escaped-split-r15-no-use", "escaped_split_r15_no_use",
+             llvm::APInt(64, 0), llvm::APInt(64, 0),
+             /*withLowUse=*/false, /*mixedR14High=*/false,
+             /*withOverlappingLoad=*/false, /*withCaller=*/false,
+             /*expectSkipped=*/true, /*requireNonZeroDemanded=*/false, 0,
+             "dead split R15 prologue save was observed");
+}
+
+// 负例 1：同形态但 R15 高 32 位 MayBeDefinedMask 非零（未保留）→ 不得跳过，
+// EntryDemanded[R15] 必须非零。
+bool testEscapedFrameSplitCalleeSavedPrologueStoreKeptWhenHighDefined() {
+  return runEscapedSplitCalleeSavedPrologueCase(
+      "demand-escaped-split-r15-high-defined",
+      "escaped_split_r15_high_defined", llvm::APInt::getAllOnes(64),
+      llvm::APInt(64, 0xffffffff00000000ULL), /*withLowUse=*/false,
+      /*mixedR14High=*/false, /*withOverlappingLoad=*/false,
+      /*withCaller=*/true, /*expectSkipped=*/false,
+      /*requireNonZeroDemanded=*/true, ~0ULL,
+      "non-preserved high 32 R15 split save was mistakenly skipped");
+}
+
+// 负例 2：高位段混入不同寄存器（entry@32(@R14)）→ 必须不被跳过，两个
+// 寄存器的入口观察都必须保留。
+bool testEscapedFrameSplitCalleeSavedPrologueStoreKeptWhenMixedRegisters() {
+  return runEscapedSplitCalleeSavedPrologueCase(
+      "demand-escaped-split-r15-mixed-r14", "escaped_split_r15_mixed_r14",
+      llvm::APInt(64, 0), llvm::APInt(64, 0), /*withLowUse=*/false,
+      /*mixedR14High=*/true, /*withOverlappingLoad=*/false,
+      /*withCaller=*/false, /*expectSkipped=*/false,
+      /*requireNonZeroDemanded=*/false, 0xffffffffULL,
+      "mixed-register split save lost the R15 low half observation");
+}
+
+// 负例 3：R15 的高 32 位 RawMayUseEntryMask 非零且保存槽存在重叠 load →
+// 严格判据拒绝高位段，重叠 load 又禁止 allowLowByteUsed 重试，必须保留。
+bool testEscapedFrameSplitCalleeSavedPrologueStoreKeptWhenRawUseAndLoaded() {
+  return runEscapedSplitCalleeSavedPrologueCase(
+      "demand-escaped-split-r15-rawuse-load",
+      "escaped_split_r15_rawuse_load",
+      llvm::APInt(64, 0xffffffff00000000ULL), llvm::APInt(64, 0),
+      /*withLowUse=*/false, /*mixedR14High=*/false,
+      /*withOverlappingLoad=*/true, /*withCaller=*/true,
+      /*expectSkipped=*/false, /*requireNonZeroDemanded=*/true, ~0ULL,
+      "raw-use high half with overlapping load was mistakenly skipped");
+}
+
+// R15 序言保存/尾声恢复的公共构造：逃逸帧 frame+96 保存 R15.entry，可选
+// 低 32 位真实语义读、尾声 load -> notdec.reg.exit(@R15)、把恢复 load 另存
+// 全局（真实语义读者），以及 Sound 模式。用于覆盖 FUN_1f8ca0 正例、尾声
+// load 另有语义读者的负例与 Sound 模式禁止 allowLowByteUsed 放宽的负例。
+bool runEscapedR15PrologueCase(const char *moduleName, const char *functionName,
+                               bool sound, bool withLowUse,
+                               bool withEpilogueExit,
+                               bool epilogueAlsoStoresToGlobal,
+                               bool pinnedReturnR15,
+                               bool verifyNoHighGapRead,
+                               const llvm::APInt &rawMayUseEntry,
+                               uint64_t expectedObserved,
+                               const char *observedMessage) {
+  llvm::LLVMContext context;
+  llvm::Module module(moduleName, context);
+  module.setDataLayout("e-p:64:64");
+  attachR14TestAbi(module);
+  auto *i8 = llvm::Type::getInt8Ty(context);
+  auto *i32 = llvm::Type::getInt32Ty(context);
+  auto *i64 = llvm::Type::getInt64Ty(context);
+  llvm::GlobalVariable *r15 = createRegisterGlobal(module, "R15");
+  (void)createRegisterGlobal(module, "RSP");
+  auto *lowSink = new llvm::GlobalVariable(
+      module, i32, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "escaped_r15_prologue_low_sink");
+  auto *restoreSink = new llvm::GlobalVariable(
+      module, i64, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "escaped_r15_prologue_restore_sink");
+  llvm::FunctionCallee keep = module.getOrInsertFunction(
+      "notdec.register.native_frame.keep",
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context),
+                              {llvm::PointerType::get(context, 0)}, false));
+  llvm::FunctionCallee escapeSink = module.getOrInsertFunction(
+      "escaped_r15_prologue_sink",
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {i64}, false));
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *function = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, functionName, module);
+  llvm::IRBuilder<> builder(
+      llvm::BasicBlock::Create(context, "entry", function));
+  llvm::Value *entryR15 = notdec::bin2llvm::createNativeRegisterBoundary(
+      builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, r15, i64,
+      64, 0, nullptr, "R15.entry");
+  llvm::AllocaInst *frame = builder.CreateAlloca(
+      llvm::ArrayType::get(i8, 128), nullptr, "notdec_stack.native");
+  builder.CreateCall(keep, {frame});
+  llvm::Value *slot = builder.CreateInBoundsGEP(
+      i8, frame, {builder.getInt64(96)}, "frame.saved_r15");
+  builder.CreateStore(entryR15, slot);
+  if (withLowUse) {
+    llvm::Value *low = builder.CreateTrunc(entryR15, i32, "R15.low.trunc");
+    builder.CreateStore(low, lowSink);
+  }
+  // 偏移 0 的 ptrtoint 只让整帧逃逸，不落在保存槽 [96,104) 内。
+  llvm::Value *frameInt = builder.CreatePtrToInt(frame, i64, "frame.int");
+  builder.CreateCall(escapeSink, {frameInt});
+  if (withEpilogueExit) {
+    llvm::Value *loaded = builder.CreateLoad(i64, slot, "R15.restore.load");
+    if (epilogueAlsoStoresToGlobal) {
+      builder.CreateStore(loaded, restoreSink);
+    }
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, r15, i64,
+        64, 0, loaded, "R15.exit");
+  }
+  builder.CreateRetVoid();
+
+  overrideRegisterSummaryMasks(*function, "R15", rawMayUseEntry,
+                               llvm::APInt::getAllOnes(64),
+                               llvm::APInt(64, 0));
+  notdec::bin2llvm::NativeRegisterDemandOptions options;
+  options.Sound = sound;
+  if (pinnedReturnR15) {
+    notdec::bin2llvm::NativeSignaturePin pin;
+    pin.Returns.push_back(
+        notdec::bin2llvm::NativeRegisterSlotSpec{"R15", 64});
+    options.PinnedSignatures[functionName] = pin;
+  }
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module, options);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+  const auto *facts = functionFacts(summary, functionName);
+  bool ok = expect(facts != nullptr, observedMessage);
+  if (facts != nullptr) {
+    const auto *r15Facts = registerFacts(*facts, "R15");
+    ok &= expect(r15Facts != nullptr, "escaped R15 prologue facts missing");
+    ok &= expect(r15Facts != nullptr &&
+                     maskEquals(r15Facts->EntryObserved, 64, expectedObserved),
+                 observedMessage);
+  }
+  if (verifyNoHighGapRead) {
+    (void)notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+    llvm::Function *rewritten = module.getFunction(functionName);
+    ok &= expect(rewritten != nullptr,
+                 "rewritten FUN_1f8ca0-like function is missing");
+    if (rewritten != nullptr) {
+      bool sawHighGapRead = false;
+      for (llvm::Instruction &inst : llvm::instructions(*rewritten)) {
+        if (auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst)) {
+          if (load->getPointerOperand()->stripPointerCasts() == r15) {
+            uint64_t loadBits =
+                module.getDataLayout()
+                    .getTypeStoreSize(load->getType())
+                    .getFixedValue() *
+                8;
+            if (loadBits > 32) {
+              sawHighGapRead = true;
+            }
+          }
+          continue;
+        }
+        auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+        if (call == nullptr) {
+          continue;
+        }
+        std::optional<notdec::bin2llvm::NativeRegisterPartialReadInfo> partial =
+            notdec::bin2llvm::parseNativeRegisterPartialRead(*call);
+        if (partial && partial->Global == r15 &&
+            partial->BitOffset + partial->ReadWidth > 32) {
+          sawHighGapRead = true;
+        }
+      }
+      ok &= expect(!sawHighGapRead,
+                   "FUN_1f8ca0-like shape kept an R15 high-half load/gap_read");
+    }
+  }
+  return ok &&
+         verifyOk(module, "module failed verifier after R15 prologue case");
+}
+
+// 正例（FUN_1f8ca0 端到端形态）：逃逸帧保存 R15.entry + 尾声恢复 load 仅
+// 流向 notdec.reg.exit(@R15)，低 32 位在别处被真实语义读，MayUseEntryMask
+// = 0xffffffff。该恢复 load 不是语义读者，序言保存必须跳过：高 32 位不得
+// 进入 EntryObserved，Phase 3 也不得生成高位 R15@32 entry.gap_read。
+bool testEscapedR15EpilogueRestoreLoadFeedsOnlyExitSkipped() {
+  return runEscapedR15PrologueCase(
+      "demand-escaped-r15-epilogue-exit", "escaped_r15_epilogue_exit",
+      /*sound=*/false, /*withLowUse=*/true, /*withEpilogueExit=*/true,
+      /*epilogueAlsoStoresToGlobal=*/false, /*pinnedReturnR15=*/false,
+      /*verifyNoHighGapRead=*/true,
+      llvm::APInt(64, 0xffffffffULL), 0xffffffffULL,
+      "epilogue-only R15 restore load blocked prologue skip and pulled high "
+      "32 bits");
+}
+
+// 负例（尾声恢复 load 另有真实语义使用）：同一恢复 load 还存入全局内存，
+// loadOnlyFeedsPreservedExit 必须拒绝放行，保存不得跳过，EntryObserved 保持
+// 全 64 位。
+bool testEscapedR15EpilogueRestoreLoadWithSemanticUseKept() {
+  return runEscapedR15PrologueCase(
+      "demand-escaped-r15-epilogue-semantic",
+      "escaped_r15_epilogue_semantic",
+      /*sound=*/false, /*withLowUse=*/true, /*withEpilogueExit=*/true,
+      /*epilogueAlsoStoresToGlobal=*/true, /*pinnedReturnR15=*/false,
+      /*verifyNoHighGapRead=*/false,
+      llvm::APInt(64, 0xffffffffULL), ~0ULL,
+      "epilogue restore load with a semantic global store was mistakenly "
+      "ignored");
+}
+
+// 负例（M2）：Options.Sound=true + rawUse!=0 + 保存槽无重叠 load。默认模式
+// 会走 allowLowByteUsed 放宽跳过死保存，但 Sound 模式必须与 Phase 3 严格
+// 一致：禁止放宽，保存不得跳过，EntryObserved 保持全 64 位。
+bool testEscapedR15LowByteRawUseNotSkippedInSoundMode() {
+  return runEscapedR15PrologueCase(
+      "demand-escaped-r15-sound", "escaped_r15_sound_lowbyte",
+      /*sound=*/true, /*withLowUse=*/true, /*withEpilogueExit=*/false,
+      /*epilogueAlsoStoresToGlobal=*/false, /*pinnedReturnR15=*/false,
+      /*verifyNoHighGapRead=*/false,
+      llvm::APInt(64, 0xffffffffULL), ~0ULL,
+      "Sound mode allowed allowLowByteUsed prologue skip");
+}
+
+// 负例（B1）：FUN_1f8ca0 同形态，但通过 Options.PinnedSignatures[F] 钉死
+// 返回 @R15。initializePinnedSignature 会直接给 Exit load 注入 LiveOut；
+// 逃逸帧上 observeFrameLoad 不会把需求反向传回保存 store，因此放宽路径必须
+// 检测到 pinned 签名并回退到原重叠 load 判据，不得跳过序言保存：EntryObserved
+// 必须包含保存的高 32 位，不得静默丢位。
+bool testEscapedR15PinnedReturnKeepsEpilogueSaveObserved() {
+  return runEscapedR15PrologueCase(
+      "demand-escaped-r15-pinned-return", "escaped_r15_pinned_return",
+      /*sound=*/false, /*withLowUse=*/true, /*withEpilogueExit=*/true,
+      /*epilogueAlsoStoresToGlobal=*/false, /*pinnedReturnR15=*/true,
+      /*verifyNoHighGapRead=*/false,
+      llvm::APInt(64, 0xffffffffULL), ~0ULL,
+      "pinned R15 return let exit-only load hide the saved high 32 bits");
+}
+
+enum class UnresolvedFrameLoadKind {
+  PhiMergedGep,
+  SelectMergedGep,
+  DynamicIntToPtr,
+};
+
+// 负例（M1）公共构造：FUN_1f8ca0 同形态的逃逸帧序言保存（frame+96 保存
+// R15.entry，低 32 位在别处被真实使用，rawUse=0xffffffff 触发放宽路径），
+// 但从保存槽读取一个地址无法解析为唯一 (base, offset) 的 load：PHI/Select
+// 合并两个同帧 GEP，或 inttoptr(add(ptrtoint(frame), %dynamic))。该 load 的
+// 结果存入全局（语义观察），FrameAccessIndexes 必须标记 HasUnresolvedLoad
+// 阻止跳过序言保存，EntryObserved[R15] 必须保持全 64 位。
+bool runEscapedR15UnresolvedFrameLoadCase(
+    const char *moduleName, const char *functionName,
+    UnresolvedFrameLoadKind kind, const char *kindName) {
+  llvm::LLVMContext context;
+  llvm::Module module(moduleName, context);
+  module.setDataLayout("e-p:64:64");
+  attachR14TestAbi(module);
+  auto *i1 = llvm::Type::getInt1Ty(context);
+  auto *i8 = llvm::Type::getInt8Ty(context);
+  auto *i32 = llvm::Type::getInt32Ty(context);
+  auto *i64 = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  llvm::GlobalVariable *r15 = createRegisterGlobal(module, "R15");
+  (void)createRegisterGlobal(module, "RSP");
+  auto *lowSink = new llvm::GlobalVariable(
+      module, i32, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "unresolved_r15_low_sink");
+  auto *loadSink = new llvm::GlobalVariable(
+      module, i64, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "unresolved_r15_load_sink");
+  auto *dynamicOffset = new llvm::GlobalVariable(
+      module, i64, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "unresolved_r15_dynamic_offset");
+  auto *condition = new llvm::GlobalVariable(
+      module, i1, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "unresolved_r15_condition");
+  llvm::FunctionCallee keep = module.getOrInsertFunction(
+      "notdec.register.native_frame.keep",
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {ptrType},
+                              false));
+  llvm::FunctionCallee escapeSink = module.getOrInsertFunction(
+      "unresolved_r15_escape_sink",
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {i64}, false));
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *function = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, functionName, module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Value *entryR15 = notdec::bin2llvm::createNativeRegisterBoundary(
+      builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, r15, i64,
+      64, 0, nullptr, "R15.entry");
+  llvm::AllocaInst *frame = builder.CreateAlloca(
+      llvm::ArrayType::get(i8, 128), nullptr, "notdec_stack.native");
+  builder.CreateCall(keep, {frame});
+  llvm::Value *slot = builder.CreateInBoundsGEP(
+      i8, frame, {builder.getInt64(96)}, "frame.saved_r15");
+  builder.CreateStore(entryR15, slot);
+  llvm::Value *low = builder.CreateTrunc(entryR15, i32, "R15.low.trunc");
+  builder.CreateStore(low, lowSink);
+  llvm::Value *frameInt = builder.CreatePtrToInt(frame, i64, "frame.int");
+  builder.CreateCall(escapeSink, {frameInt});
+  switch (kind) {
+  case UnresolvedFrameLoadKind::PhiMergedGep: {
+    llvm::BasicBlock *left =
+        llvm::BasicBlock::Create(context, "left", function);
+    llvm::BasicBlock *right =
+        llvm::BasicBlock::Create(context, "right", function);
+    llvm::BasicBlock *join =
+        llvm::BasicBlock::Create(context, "join", function);
+    llvm::Value *takeLeft = builder.CreateLoad(i1, condition, "take.left");
+    builder.CreateCondBr(takeLeft, left, right);
+    llvm::IRBuilder<> leftBuilder(left);
+    llvm::Value *leftSlot = leftBuilder.CreateInBoundsGEP(
+        i8, frame, {leftBuilder.getInt64(96)}, "frame.saved_r15.left");
+    leftBuilder.CreateBr(join);
+    llvm::IRBuilder<> rightBuilder(right);
+    llvm::Value *rightSlot = rightBuilder.CreateInBoundsGEP(
+        i8, frame, {rightBuilder.getInt64(96)}, "frame.saved_r15.right");
+    rightBuilder.CreateBr(join);
+    llvm::IRBuilder<> joinBuilder(join);
+    llvm::PHINode *merged =
+        joinBuilder.CreatePHI(ptrType, 2, "frame.saved_r15.phi");
+    merged->addIncoming(leftSlot, left);
+    merged->addIncoming(rightSlot, right);
+    llvm::Value *loaded =
+        joinBuilder.CreateLoad(i64, merged, "R15.unresolved.load");
+    joinBuilder.CreateStore(loaded, loadSink);
+    joinBuilder.CreateRetVoid();
+    break;
+  }
+  case UnresolvedFrameLoadKind::SelectMergedGep: {
+    llvm::Value *slotA = builder.CreateInBoundsGEP(
+        i8, frame, {builder.getInt64(96)}, "frame.saved_r15.a");
+    llvm::Value *slotB = builder.CreateInBoundsGEP(
+        i8, frame, {builder.getInt64(96)}, "frame.saved_r15.b");
+    llvm::Value *condVal =
+        builder.CreateLoad(i1, condition, "unresolved.cond");
+    llvm::Value *merged = builder.CreateSelect(
+        condVal, slotA, slotB, "frame.saved_r15.select");
+    llvm::Value *loaded =
+        builder.CreateLoad(i64, merged, "R15.unresolved.load");
+    builder.CreateStore(loaded, loadSink);
+    builder.CreateRetVoid();
+    break;
+  }
+  case UnresolvedFrameLoadKind::DynamicIntToPtr: {
+    llvm::Value *offset =
+        builder.CreateLoad(i64, dynamicOffset, "unresolved.dynamic");
+    llvm::Value *address =
+        builder.CreateAdd(frameInt, offset, "frame.saved.dynamic.add");
+    llvm::Value *pointer =
+        builder.CreateIntToPtr(address, ptrType, "frame.saved.dynamic.ptr");
+    llvm::Value *loaded =
+        builder.CreateLoad(i64, pointer, "R15.unresolved.load");
+    builder.CreateStore(loaded, loadSink);
+    builder.CreateRetVoid();
+    break;
+  }
+  }
+
+  overrideRegisterSummaryMasks(*function, "R15",
+                               llvm::APInt(64, 0xffffffffULL),
+                               llvm::APInt::getAllOnes(64),
+                               llvm::APInt(64, 0));
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+  const auto *facts = functionFacts(summary, functionName);
+  bool ok = expect(facts != nullptr,
+                   "unresolved frame load function facts missing");
+  if (facts != nullptr) {
+    const auto *r15Facts = registerFacts(*facts, "R15");
+    ok &= expect(r15Facts != nullptr,
+                 "unresolved frame load R15 facts missing");
+    if (r15Facts != nullptr) {
+      bool preservedHigh =
+          (r15Facts->EntryObserved & llvm::APInt(64, 0xffffffff00000000ULL)) ==
+          llvm::APInt(64, 0xffffffff00000000ULL);
+      ok &= expect(preservedHigh && r15Facts->EntryObserved.getBitWidth() == 64,
+                   kindName);
+    }
+  }
+  return ok &&
+         verifyOk(module, "module failed verifier after unresolved frame load");
+}
+
+bool testEscapedR15PhiMergedFrameLoadBlocksPrologueSkip() {
+  return runEscapedR15UnresolvedFrameLoadCase(
+      "demand-escaped-r15-unresolved-phi", "escaped_r15_unresolved_phi",
+      UnresolvedFrameLoadKind::PhiMergedGep,
+      "PHI-merged frame GEP load did not block R15 prologue skip");
+}
+
+bool testEscapedR15SelectMergedFrameLoadBlocksPrologueSkip() {
+  return runEscapedR15UnresolvedFrameLoadCase(
+      "demand-escaped-r15-unresolved-select", "escaped_r15_unresolved_select",
+      UnresolvedFrameLoadKind::SelectMergedGep,
+      "select-merged frame GEP load did not block R15 prologue skip");
+}
+
+bool testEscapedR15DynamicIntToPtrFrameLoadBlocksPrologueSkip() {
+  return runEscapedR15UnresolvedFrameLoadCase(
+      "demand-escaped-r15-unresolved-dynamic",
+      "escaped_r15_unresolved_dynamic",
+      UnresolvedFrameLoadKind::DynamicIntToPtr,
+      "dynamic inttoptr frame load did not block R15 prologue skip");
+}
+
+enum class EscapedFrameLoadUseKind {
+  DeadUnused,
+  VolatileUnused,
+  IcmpUser,
+  ExitlessPureCycle,
+};
+
+// m1/m2 公共构造：FUN_1f8ca0 同形态的逃逸帧序言保存（rawUse=0xffffffff
+// 触发放宽路径），保存槽上分别放：
+//   - 普通 use_empty() 死 load：显式死 load 豁免，允许跳过，EntryObserved
+//     只剩低 32 位；
+//   - volatile 死 load / ICmp 使用 / 无 Exit 的纯节点死环：均必须视为语义
+//     读者阻断跳过，EntryObserved 保持全 64 位。
+bool runEscapedR15RestoreLoadUseCase(
+    const char *moduleName, const char *functionName,
+    EscapedFrameLoadUseKind kind, uint64_t expectedObserved,
+    const char *observedMessage) {
+  llvm::LLVMContext context;
+  llvm::Module module(moduleName, context);
+  module.setDataLayout("e-p:64:64");
+  attachR14TestAbi(module);
+  auto *i1 = llvm::Type::getInt1Ty(context);
+  auto *i8 = llvm::Type::getInt8Ty(context);
+  auto *i32 = llvm::Type::getInt32Ty(context);
+  auto *i64 = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  llvm::GlobalVariable *r15 = createRegisterGlobal(module, "R15");
+  (void)createRegisterGlobal(module, "RSP");
+  auto *lowSink = new llvm::GlobalVariable(
+      module, i32, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "restore_use_r15_low_sink");
+  auto *cmpSink = new llvm::GlobalVariable(
+      module, i1, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "restore_use_r15_cmp_sink");
+  llvm::FunctionCallee keep = module.getOrInsertFunction(
+      "notdec.register.native_frame.keep",
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {ptrType},
+                              false));
+  llvm::FunctionCallee escapeSink = module.getOrInsertFunction(
+      "restore_use_r15_escape_sink",
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {i64}, false));
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *function = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, functionName, module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Value *entryR15 = notdec::bin2llvm::createNativeRegisterBoundary(
+      builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, r15, i64,
+      64, 0, nullptr, "R15.entry");
+  llvm::AllocaInst *frame = builder.CreateAlloca(
+      llvm::ArrayType::get(i8, 128), nullptr, "notdec_stack.native");
+  builder.CreateCall(keep, {frame});
+  llvm::Value *slot = builder.CreateInBoundsGEP(
+      i8, frame, {builder.getInt64(96)}, "frame.saved_r15");
+  builder.CreateStore(entryR15, slot);
+  llvm::Value *low = builder.CreateTrunc(entryR15, i32, "R15.low.trunc");
+  builder.CreateStore(low, lowSink);
+  llvm::Value *frameInt = builder.CreatePtrToInt(frame, i64, "frame.int");
+  builder.CreateCall(escapeSink, {frameInt});
+  switch (kind) {
+  case EscapedFrameLoadUseKind::DeadUnused: {
+    (void)builder.CreateLoad(i64, slot, "R15.dead.load");
+    builder.CreateRetVoid();
+    break;
+  }
+  case EscapedFrameLoadUseKind::VolatileUnused: {
+    llvm::LoadInst *volatileLoad =
+        builder.CreateLoad(i64, slot, "R15.volatile.load");
+    volatileLoad->setVolatile(true);
+    (void)volatileLoad;
+    builder.CreateRetVoid();
+    break;
+  }
+  case EscapedFrameLoadUseKind::IcmpUser: {
+    llvm::Value *loaded =
+        builder.CreateLoad(i64, slot, "R15.icmp.load");
+    llvm::Value *cmp =
+        builder.CreateICmpEQ(loaded, builder.getInt64(0), "R15.load.cmp");
+    builder.CreateStore(cmp, cmpSink);
+    builder.CreateRetVoid();
+    break;
+  }
+  case EscapedFrameLoadUseKind::ExitlessPureCycle: {
+    llvm::Value *loaded =
+        builder.CreateLoad(i64, slot, "R15.cycle.load");
+    llvm::BasicBlock *loop =
+        llvm::BasicBlock::Create(context, "loop", function);
+    builder.CreateBr(loop);
+    llvm::IRBuilder<> loopBuilder(loop);
+    llvm::PHINode *phi = loopBuilder.CreatePHI(i64, 2, "R15.cycle.phi");
+    llvm::Value *frozen =
+        loopBuilder.CreateFreeze(phi, "R15.cycle.freeze");
+    phi->addIncoming(loaded, entry);
+    phi->addIncoming(frozen, loop);
+    loopBuilder.CreateBr(loop);
+    break;
+  }
+  }
+
+  overrideRegisterSummaryMasks(*function, "R15",
+                               llvm::APInt(64, 0xffffffffULL),
+                               llvm::APInt::getAllOnes(64),
+                               llvm::APInt(64, 0));
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+  const auto *facts = functionFacts(summary, functionName);
+  bool ok = expect(facts != nullptr,
+                   "restore load use function facts missing");
+  if (facts != nullptr) {
+    const auto *r15Facts = registerFacts(*facts, "R15");
+    ok &= expect(r15Facts != nullptr, "restore load use R15 facts missing");
+    if (r15Facts != nullptr) {
+      ok &= expect(maskEquals(r15Facts->EntryObserved, 64, expectedObserved),
+                   observedMessage);
+    }
+  }
+  return ok &&
+         verifyOk(module, "module failed verifier after restore load use");
+}
+
+bool testEscapedR15DeadRestoreLoadExempted() {
+  return runEscapedR15RestoreLoadUseCase(
+      "demand-escaped-r15-dead-load", "escaped_r15_dead_load",
+      EscapedFrameLoadUseKind::DeadUnused, 0xffffffffULL,
+      "use_empty dead R15 frame load was not exempted");
+}
+
+bool testEscapedR15VolatileRestoreLoadBlocksPrologueSkip() {
+  return runEscapedR15RestoreLoadUseCase(
+      "demand-escaped-r15-volatile-load", "escaped_r15_volatile_load",
+      EscapedFrameLoadUseKind::VolatileUnused, ~0ULL,
+      "volatile R15 frame load was mistakenly exempted");
+}
+
+bool testEscapedR15IcmpRestoreLoadUseBlocksPrologueSkip() {
+  return runEscapedR15RestoreLoadUseCase(
+      "demand-escaped-r15-icmp-load", "escaped_r15_icmp_load",
+      EscapedFrameLoadUseKind::IcmpUser, ~0ULL,
+      "ICmp use of R15 frame load was mistakenly treated as Exit-only");
+}
+
+bool testEscapedR15ExitlessCycleRestoreLoadBlocksPrologueSkip() {
+  return runEscapedR15RestoreLoadUseCase(
+      "demand-escaped-r15-exitless-cycle", "escaped_r15_exitless_cycle",
+      EscapedFrameLoadUseKind::ExitlessPureCycle, ~0ULL,
+      "exitless pure-node cycle of R15 frame load was mistakenly exempted");
+}
+
+// 负例（M1）：高位叶 entry@32(@R15) 存入逃逸帧槽，RawMayUseEntryMask 仅低
+// 字节非零，槽位存在语义重叠 load。lowByteUsed 必须检查低字节与叶整段区间
+// 的并集：不得因 BitOffset>0 漏查低字节而把带语义读者的保存误判为死保存。
+bool testEscapedHighOffsetLeafLowByteRawUseKeptWhenLoaded() {
+  llvm::LLVMContext context;
+  llvm::Module module("demand-escaped-high-offset-leaf-rawuse-load", context);
+  module.setDataLayout("e-p:64:64");
+  attachR14TestAbi(module);
+  auto *i8 = llvm::Type::getInt8Ty(context);
+  auto *i32 = llvm::Type::getInt32Ty(context);
+  auto *i64 = llvm::Type::getInt64Ty(context);
+  llvm::GlobalVariable *r15 = createRegisterGlobal(module, "R15");
+  (void)createRegisterGlobal(module, "RSP");
+  auto *loadSink = new llvm::GlobalVariable(
+      module, i32, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "high_offset_leaf_load_sink");
+  llvm::FunctionCallee keep = module.getOrInsertFunction(
+      "notdec.register.native_frame.keep",
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context),
+                              {llvm::PointerType::get(context, 0)}, false));
+  llvm::FunctionCallee escapeSink = module.getOrInsertFunction(
+      "escaped_high_offset_leaf_sink",
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {i64}, false));
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *function = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "escaped_high_offset_leaf_rawuse_load", module);
+  llvm::IRBuilder<> builder(
+      llvm::BasicBlock::Create(context, "entry", function));
+  llvm::Value *highEntry = notdec::bin2llvm::createNativeRegisterBoundary(
+      builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, r15, i32,
+      32, 32, nullptr, "R15.high.entry");
+  llvm::AllocaInst *frame = builder.CreateAlloca(
+      llvm::ArrayType::get(i8, 32), nullptr, "notdec_stack.native");
+  builder.CreateCall(keep, {frame});
+  llvm::Value *slot = builder.CreateInBoundsGEP(
+      i8, frame, {builder.getInt64(8)}, "frame.saved_r15_high");
+  builder.CreateStore(highEntry, slot);
+  llvm::Value *loaded = builder.CreateLoad(i32, slot, "R15.high.from_frame");
+  builder.CreateStore(loaded, loadSink);
+  llvm::Value *frameInt = builder.CreatePtrToInt(frame, i64, "frame.int");
+  builder.CreateCall(escapeSink, {frameInt});
+  builder.CreateRetVoid();
+
+  overrideRegisterSummaryMasks(*function, "R15", llvm::APInt(64, 0x1),
+                               llvm::APInt::getAllOnes(64),
+                               llvm::APInt(64, 0));
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+  const auto *facts =
+      functionFacts(summary, "escaped_high_offset_leaf_rawuse_load");
+  bool ok = expect(facts != nullptr, "high offset leaf facts missing");
+  if (facts != nullptr) {
+    const auto *r15Facts = registerFacts(*facts, "R15");
+    ok &= expect(r15Facts != nullptr, "high offset leaf R15 facts missing");
+    ok &= expect(
+        r15Facts != nullptr &&
+            maskEquals(r15Facts->EntryObserved, 64, 0xffffffff00000000ULL),
+        "high offset leaf with low-byte raw use was skipped despite semantic "
+        "load");
+  }
+  return ok &&
+         verifyOk(module, "module failed verifier after high offset leaf case");
+}
+
 // 根函数的出口值只来自已知 void 外部调用（_ZdlPvm）的 clobber 时，它只是
 // deleting destructor，并没有真正的返回值，不能注入 ABI 返回槽的出口活跃性。
 // 对照：未知外部调用可能真的返回调用者观察的值，返回常量的根函数也有返回值，
@@ -6840,7 +7648,12 @@ bool runAArch64D8DemandCase(SubRegDemandCase mode, const char *moduleName,
       i8, frame, llvm::ConstantInt::get(i64, 16), "saved.d8.slot");
   builder.CreateStore(entryD8, slot);
   if (mode == SubRegDemandCase::Observed) {
-    (void)builder.CreateLoad(boundaryType, slot, "saved.d8.overlap_load");
+    auto *observedSink = new llvm::GlobalVariable(
+        module, boundaryType, false, llvm::GlobalValue::ExternalLinkage,
+        nullptr, "aarch64_d8_observed_sink");
+    llvm::Value *loaded =
+        builder.CreateLoad(boundaryType, slot, "saved.d8.overlap_load");
+    builder.CreateStore(loaded, observedSink);
   }
   llvm::Value *base = builder.CreatePtrToInt(frame, i64, "frame.base");
   builder.CreateCall(escapeSink, {base});
@@ -6933,7 +7746,12 @@ bool runWin64Xmm6DemandCase(SubRegDemandCase mode, const char *moduleName,
       i8, frame, llvm::ConstantInt::get(i64, 32), "saved.xmm6.slot");
   builder.CreateStore(entryXmm6, slot);
   if (mode == SubRegDemandCase::Observed) {
-    (void)builder.CreateLoad(i128, slot, "saved.xmm6.overlap_load");
+    auto *observedSink = new llvm::GlobalVariable(
+        module, i128, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+        "win64_xmm6_observed_sink");
+    llvm::Value *loaded =
+        builder.CreateLoad(i128, slot, "saved.xmm6.overlap_load");
+    builder.CreateStore(loaded, observedSink);
   }
   llvm::Value *base = builder.CreatePtrToInt(frame, i64, "frame.base");
   builder.CreateCall(escapeSink, {base});
@@ -11755,6 +12573,23 @@ int main() {
   ok &= testEscapedFrameSkipsProvenCalleeSavedPrologueStore();
   ok &= testEscapedR14LowByteDeadPrologueStoreSkipped();
   ok &= testEscapedR14LowBytePrologueStoreKeptWhenLoaded();
+  ok &= testEscapedFrameSkipsSplitCalleeSavedPrologueStore();
+  ok &= testEscapedFrameSplitCalleeSavedPrologueStoreKeptWhenHighDefined();
+  ok &=
+      testEscapedFrameSplitCalleeSavedPrologueStoreKeptWhenMixedRegisters();
+  ok &= testEscapedFrameSplitCalleeSavedPrologueStoreKeptWhenRawUseAndLoaded();
+  ok &= testEscapedR15EpilogueRestoreLoadFeedsOnlyExitSkipped();
+  ok &= testEscapedR15EpilogueRestoreLoadWithSemanticUseKept();
+  ok &= testEscapedR15LowByteRawUseNotSkippedInSoundMode();
+  ok &= testEscapedR15PinnedReturnKeepsEpilogueSaveObserved();
+  ok &= testEscapedR15PhiMergedFrameLoadBlocksPrologueSkip();
+  ok &= testEscapedR15SelectMergedFrameLoadBlocksPrologueSkip();
+  ok &= testEscapedR15DynamicIntToPtrFrameLoadBlocksPrologueSkip();
+  ok &= testEscapedR15DeadRestoreLoadExempted();
+  ok &= testEscapedR15VolatileRestoreLoadBlocksPrologueSkip();
+  ok &= testEscapedR15IcmpRestoreLoadUseBlocksPrologueSkip();
+  ok &= testEscapedR15ExitlessCycleRestoreLoadBlocksPrologueSkip();
+  ok &= testEscapedHighOffsetLeafLowByteRawUseKeptWhenLoaded();
   ok &= testUnaffectedEntryDemandBlockedAtExternalCaller();
   ok &= testUnaffectedEntryDemandBlockedAtCallbackRoot();
   ok &= testNonDominatingFrameStoreReachesLoadAndObservesIndirectReturn();

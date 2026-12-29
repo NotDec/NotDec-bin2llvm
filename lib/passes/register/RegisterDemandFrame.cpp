@@ -413,6 +413,122 @@ bool nativeFrameObjectEscapes(llvm::Function &function) {
   return false;
 }
 
+bool loadOnlyFeedsPreservedExit(llvm::LoadInst &load,
+                                const llvm::GlobalVariable *preservedGlobal) {
+  // 契约：调用方负责先豁免 use_empty() 的普通死 load；本函数只接受非
+  // volatile、非 atomic、存在真实用户链、且全部用户链最终命中至少一条
+  // 匹配 preservedGlobal 的 Exit 边界的 load。任何其它使用均视为语义读者。
+  if (load.isVolatile() || load.isAtomic() || load.use_empty() ||
+      preservedGlobal == nullptr) {
+    return false;
+  }
+  constexpr unsigned kMaxNodes = 32;
+  llvm::SmallVector<llvm::Value *, 16> worklist;
+  llvm::SmallPtrSet<llvm::Value *, 16> visited;
+  worklist.push_back(&load);
+  visited.insert(&load);
+  unsigned nodeCount = 1;
+  bool sawExit = false;
+  while (!worklist.empty()) {
+    llvm::Value *value = worklist.pop_back_val();
+    for (llvm::User *user : value->users()) {
+      if (llvm::isa<llvm::PHINode>(user) ||
+          llvm::isa<llvm::BitCastInst>(user) ||
+          llvm::isa<llvm::ZExtInst>(user) ||
+          llvm::isa<llvm::TruncInst>(user) ||
+          llvm::isa<llvm::FreezeInst>(user)) {
+        if (visited.insert(user).second) {
+          if (++nodeCount > kMaxNodes) {
+            return false;
+          }
+          worklist.push_back(user);
+        }
+        continue;
+      }
+      if (auto *call = llvm::dyn_cast<llvm::CallInst>(user)) {
+        std::optional<NativeRegisterBoundaryInfo> boundary =
+            parseNativeRegisterBoundary(*call);
+        if (boundary &&
+            boundary->Kind == NativeRegisterBoundaryKind::Exit &&
+            boundary->Global == preservedGlobal && boundary->Value == value) {
+          sawExit = true;
+          continue;
+        }
+      }
+      return false;
+    }
+  }
+  return sawExit;
+}
+
+bool collectDerivedFrameAllocas(
+    const llvm::Value *ptr, llvm::SmallVectorImpl<llvm::AllocaInst *> &out) {
+  constexpr unsigned kMaxNodes = 64;
+  if (ptr == nullptr) {
+    return true;
+  }
+  llvm::SmallPtrSet<const llvm::Value *, 32> visited;
+  llvm::SmallVector<const llvm::Value *, 16> worklist;
+  worklist.push_back(ptr);
+  auto enqueue = [&](const llvm::Value *operand) {
+    if (operand != nullptr) {
+      worklist.push_back(operand);
+    }
+  };
+  while (!worklist.empty()) {
+    const llvm::Value *value = worklist.pop_back_val();
+    if (!visited.insert(value).second) {
+      continue;
+    }
+    if (visited.size() > kMaxNodes) {
+      return false;
+    }
+    if (auto *alloca = llvm::dyn_cast<llvm::AllocaInst>(value)) {
+      out.push_back(const_cast<llvm::AllocaInst *>(alloca));
+      continue;
+    }
+    if (auto *gep = llvm::dyn_cast<llvm::GEPOperator>(value)) {
+      enqueue(gep->getPointerOperand());
+      continue;
+    }
+    if (auto *phi = llvm::dyn_cast<llvm::PHINode>(value)) {
+      for (const llvm::Use &use : phi->operands()) {
+        enqueue(use.get());
+      }
+      continue;
+    }
+    if (auto *select = llvm::dyn_cast<llvm::SelectInst>(value)) {
+      enqueue(select->getCondition());
+      enqueue(select->getTrueValue());
+      enqueue(select->getFalseValue());
+      continue;
+    }
+    if (auto *freeze = llvm::dyn_cast<llvm::FreezeInst>(value)) {
+      enqueue(freeze->getOperand(0));
+      continue;
+    }
+    if (auto *cast = llvm::dyn_cast<llvm::CastInst>(value)) {
+      // 覆盖 BitCast/AddrSpaceCast/PtrToInt/IntToPtr/ZExt/SExt/Trunc 等。
+      enqueue(cast->getOperand(0));
+      continue;
+    }
+    if (auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(value)) {
+      // 整数地址算术（Add/Sub/And/Or/Shl/LShr 等）都按双向可达保守回溯。
+      enqueue(binary->getOperand(0));
+      enqueue(binary->getOperand(1));
+      continue;
+    }
+    if (auto *constant = llvm::dyn_cast<llvm::ConstantExpr>(value)) {
+      // 常量表达式同样可能承载 GEP/cast/地址算术派生的指针或整数。
+      for (const llvm::Use &use : constant->operands()) {
+        enqueue(use.get());
+      }
+      continue;
+    }
+  }
+  return true;
+}
+
 } // namespace demand_detail
 
 using namespace demand_detail;
@@ -561,10 +677,58 @@ void DemandAnalyzer::indexLoadAccess(llvm::LoadInst &load,
                               .getTypeStoreSize(load.getType())
                               .getFixedValue();
       FrameAccessIndexes[resolvedBase].Loads.push_back(
-          IndexedLoadAccess{address->Offset, loadSize});
+          IndexedLoadAccess{address->Offset, loadSize, &load});
       touchedBases.insert(resolvedBase);
     }
   }
+  if (resolvedBase == nullptr) {
+    // M1：指针无法解析为唯一 (base, offset)（PHI/Select 合并、动态 inttoptr
+    // 加法等）时，旧版只沿 stripPointerCasts/GEP 链找单一 alloca 会漏检。
+    // 有界回溯收集所有可达 alloca，对每个都保守标记未解析 load。
+    llvm::SmallVector<llvm::AllocaInst *, 8> derivedBases;
+    bool converged = collectDerivedFrameAllocas(load.getPointerOperand(),
+                                                derivedBases);
+    if (!converged) {
+      // 节点预算耗尽：按 fail-closed 对函数内全部已知帧 alloca 标记。
+      llvm::Function *function = load.getFunction();
+      if (function != nullptr) {
+        for (llvm::Instruction &instruction : llvm::instructions(*function)) {
+          auto *alloca = llvm::dyn_cast<llvm::AllocaInst>(&instruction);
+          if (alloca != nullptr && alloca->hasName() &&
+              (alloca->getName().starts_with("notdec_stack.native") ||
+               alloca->getName().starts_with("notdec_stack.shadow") ||
+               alloca->getName().starts_with("notdec_stack.aligned"))) {
+            FrameAccessIndexes[alloca].HasUnresolvedLoad = true;
+            touchedBases.insert(alloca);
+          }
+        }
+        auto basesIt = FrameBases.find(function);
+        if (basesIt != FrameBases.end()) {
+          for (llvm::AllocaInst *base : basesIt->second) {
+            FrameAccessIndexes[base].HasUnresolvedLoad = true;
+            touchedBases.insert(base);
+          }
+        }
+      }
+      for (auto &[base, index] : FrameAccessIndexes) {
+        if (base != nullptr && base->getFunction() == load.getFunction()) {
+          index.HasUnresolvedLoad = true;
+          touchedBases.insert(base);
+        }
+      }
+    } else {
+      for (llvm::AllocaInst *base : derivedBases) {
+        if (base == nullptr || base == resolvedBase) {
+          continue;
+        }
+        FrameAccessIndexes[base].HasUnresolvedLoad = true;
+        touchedBases.insert(base);
+      }
+    }
+    return;
+  }
+  // 已解析 load 保留旧行为：若 stripPointerCasts/GEP 链指向另一 alloca，
+  // 该 alloca 上的同址 load 仍可能未解析，继续保守标记。
   llvm::Value *derived = load.getPointerOperand();
   while (true) {
     derived = derived->stripPointerCasts();
@@ -771,6 +935,44 @@ bool DemandAnalyzer::frameSlotHasOverlappingLoad(llvm::Function &function,
   return false;
 }
 
+// 与 frameSlotHasOverlappingLoad 相同的重叠判据，但仅流向尾声恢复边界
+// notdec.reg.exit(@preservedGlobal) 的 load 不算语义读者：若 LiveOut 观察位
+// 非零，exit 边界本身会沿值链把观察位反向传回保存值；若 LiveOut 为零，
+// 该恢复 load 在 Phase 3 会被删除。未解析 load 仍保守视为语义读者。
+bool DemandAnalyzer::frameSlotHasOverlappingSemanticLoad(
+    llvm::Function &function, llvm::AllocaInst *base, int64_t offset,
+    uint64_t size, const llvm::GlobalVariable *preservedGlobal) {
+  ensureFrameAccessIndex(function);
+  auto indexIt = FrameAccessIndexes.find(base);
+  if (indexIt == FrameAccessIndexes.end()) {
+    return false;
+  }
+  if (indexIt->second.HasUnresolvedLoad) {
+    return true;
+  }
+  const int64_t begin = offset;
+  const int64_t end = offset + static_cast<int64_t>(size);
+  for (const IndexedLoadAccess &load : indexIt->second.Loads) {
+    int64_t loadBegin = load.Offset;
+    int64_t loadEnd = loadBegin + static_cast<int64_t>(load.Size);
+    if (loadBegin < end && begin < loadEnd) {
+      if (load.Load != nullptr) {
+        // 普通（非 volatile、非 atomic）死 load 不读值也无副作用，直接豁免；
+        // 其余 load 必须通过 loadOnlyFeedsPreservedExit 的严格 Exit-only 契约。
+        if (!load.Load->isVolatile() && !load.Load->isAtomic() &&
+            load.Load->use_empty()) {
+          continue;
+        }
+        if (loadOnlyFeedsPreservedExit(*load.Load, preservedGlobal)) {
+          continue;
+        }
+      }
+      return true;
+    }
+  }
+  return false;
+}
+
 // 返回该值最终唯一对应的、已证保留的寄存器 GlobalVariable；无法证明、
 // 纯环无基例或混入多个不同寄存器时返回 nullptr。共享单调反向 Worklist
 // 求解器消除了 Phase 2/3 两份递归 DFS 的语义漂移与菱形 DAG 指数复杂度。
@@ -804,13 +1006,21 @@ llvm::GlobalVariable *DemandAnalyzer::computeProvenPreservedCalleeSavedGlobal(
         boundary->Kind != NativeRegisterBoundaryKind::Entry) {
       return {};
     }
-    if (boundary->Global == nullptr || boundary->BitOffset != 0 ||
-        boundary->BitWidth == 0) {
+    if (boundary->Global == nullptr || boundary->BitWidth == 0) {
+      return {CalleeSavedLeafMatchKind::InvalidLeaf, nullptr};
+    }
+    if (!call->getType()->isIntegerTy() ||
+        call->getType()->getIntegerBitWidth() != boundary->BitWidth) {
       return {CalleeSavedLeafMatchKind::InvalidLeaf, nullptr};
     }
     auto widthIt = Widths.find(boundary->Global);
-    if (widthIt == Widths.end() || widthIt->second == 0 ||
-        boundary->BitWidth > widthIt->second) {
+    if (widthIt == Widths.end() || widthIt->second == 0) {
+      return {CalleeSavedLeafMatchKind::InvalidLeaf, nullptr};
+    }
+    unsigned width = widthIt->second;
+    if (boundary->BitOffset >= width ||
+        static_cast<uint64_t>(boundary->BitWidth) >
+            static_cast<uint64_t>(width) - boundary->BitOffset) {
       return {CalleeSavedLeafMatchKind::InvalidLeaf, nullptr};
     }
     auto unitIt = Units.find(boundary->Global);
@@ -818,13 +1028,15 @@ llvm::GlobalVariable *DemandAnalyzer::computeProvenPreservedCalleeSavedGlobal(
         Abi.Unaffected.count(unitIt->second.Name) == 0) {
       return {CalleeSavedLeafMatchKind::InvalidLeaf, nullptr};
     }
-    unsigned width = widthIt->second;
     unsigned effectiveBits = boundary->BitWidth;
     if (maxObservedBits > 0 && maxObservedBits < effectiveBits) {
       effectiveBits = maxObservedBits;
     }
     llvm::APInt effectiveMask =
-        llvm::APInt::getLowBitsSet(width, effectiveBits);
+        rangeMask(width, boundary->BitOffset, effectiveBits);
+    if (effectiveMask.isZero()) {
+      return {CalleeSavedLeafMatchKind::InvalidLeaf, nullptr};
+    }
     llvm::APInt unaffectedMask = llvm::APInt::getAllOnes(width);
     auto unaffectedIt = Abi.UnaffectedMasks.find(unitIt->second.Name);
     if (unaffectedIt != Abi.UnaffectedMasks.end() &&
@@ -845,12 +1057,15 @@ llvm::GlobalVariable *DemandAnalyzer::computeProvenPreservedCalleeSavedGlobal(
         width);
     llvm::APInt lowByte =
         llvm::APInt::getLowBitsSet(width, std::min(width, 8u));
+    llvm::APInt leafMask =
+        rangeMask(width, boundary->BitOffset, boundary->BitWidth);
     bool lowByteUsed =
-        Options.Sound ? !rawUse.isZero() : !(rawUse & lowByte).isZero();
+        Options.Sound ? !rawUse.isZero()
+                      : !(rawUse & (lowByte | leafMask)).isZero();
     // allowLowByteUsed 只由 isProvenCalleeSavedFrameStore 在已确认该帧槽
-    // 无重叠 load 时开启：低字节入口读存在于别处时，这条死序言保存仍不
-    // 是任何观察者的来源。
-    if ((lowByteUsed && !allowLowByteUsed) ||
+    // 无语义读者时开启：低字节入口读存在于别处时，这条死序言保存仍不
+    // 是任何观察者的来源。Sound 模式禁止任何放宽。
+    if ((lowByteUsed && !(allowLowByteUsed && !Options.Sound)) ||
         !(normalize(fact->MayBeDefinedMask, width) & effectiveMask).isZero()) {
       return {CalleeSavedLeafMatchKind::InvalidLeaf, nullptr};
     }
@@ -939,8 +1154,9 @@ bool DemandAnalyzer::entryStackSlotHasEscape(llvm::Function &function,
 // 写），且本函数的结构效应事实表明它从不定义该入口值（只保存/恢复）。
 // 若帧内没有 ptrtoint 的常量偏移落在该 store 的字节区间内，该保存不会
 // 成为任何观察者的值来源，跳过它以免把死保存拉进入口活跃性。入口低位
-// 被别处使用（lowByteUsed）时，只有全函数没有任何重叠/未解析 load 时
-// 才允许放宽跳过。
+// 被别处使用（lowByteUsed）时，只有非 Sound 模式且该槽没有语义读者
+// （未解析 load，或除尾声恢复 notdec.reg.exit 之外的重叠 load）时，才允许
+// 放宽跳过。
 bool DemandAnalyzer::isProvenCalleeSavedFrameStore(llvm::StoreInst &store) {
   auto cacheIt = ProvenCalleeSavedFrameStoreCache.find(&store);
   if (cacheIt != ProvenCalleeSavedFrameStoreCache.end()) {
@@ -1011,15 +1227,61 @@ bool DemandAnalyzer::computeIsProvenCalleeSavedFrameStore(llvm::StoreInst &store
       nullptr) {
     return true;
   }
-  // 严格判据因入口低字节被使用而拒绝时，仅当该槽没有任何重叠/未解析
-  // load 时放宽：死序言保存无人重读，跳过它不会丢掉高 32 位入口观察。
-  if (frameSlotHasOverlappingLoad(*function, base, address->Offset, size)) {
+  // 严格判据因入口低字节被使用而拒绝时，仅非 Sound 模式允许放宽；且只有
+  // 槽内不存在语义读者（未解析 load 或非尾声恢复 load）时才能跳过：死序言
+  // 保存无人观察，跳过它不会丢掉高 32 位入口观察。
+  if (Options.Sound) {
     return false;
   }
-  return provenPreservedCalleeSavedGlobal(store.getValueOperand(), *function,
-                                           base,
-                                           /*allowLowByteUsed=*/true) !=
-         nullptr;
+  llvm::GlobalVariable *preservedGlobal = provenPreservedCalleeSavedGlobal(
+      store.getValueOperand(), *function, base,
+      /*allowLowByteUsed=*/true);
+  if (preservedGlobal == nullptr) {
+    return false;
+  }
+  // B1 护栏：放宽跳过的前提是该保存槽没有语义读者，但逃逸帧（不在
+  // SafeLowFrameBounds 内）上 observeFrameLoad 不会把 Exit 的 LiveOut 位
+  // 反向传回保存 store；若 Exit 在 Phase 2 定点里收到任何观察位，跳过
+  // 序言保存就会静默丢位。仅当以下条件同时成立时，Exit-only load 才可
+  // 豁免：
+  //   1) 函数不在 PinnedSignatures 中（否则 initializePinnedSignature
+  //      会直接 addLiveOut 钉死的返回寄存器）；
+  //   2) global 不是 ABI 输出寄存器（不在 Abi.Outputs 且 abiOutputMask
+  //      为零），也不是非 Unaffected 的 Abi.InternalReturnRegisters
+  //      （Unaffected 本身会被 RegisterEliminationModel 收入
+  //      InternalReturnRegisters；initializeAbiReturnLive 只初始化 Abi
+  //      输出槽 / InternalReturnRegisters 语义的返回槽，不能因 Unaffected
+  //      成员身份阻断 FUN_1f8ca0 的正常放行）；
+  //   3) MayBeDefinedMask == 0（严格证明已保证叶区间不被定义；再要求
+  //      整掩码为零后，任何调用者 processCallOut 里
+  //      writeBits = wanted & defined 恒为 0，绝不会调用 addLiveOut）。
+  // Sound 模式已在上面早退（initializeCarrierFirst 仅 Sound 开启）。
+  // 满足 1)–3) 时整个 Phase 2 中 LiveOut[function][global] 数学上恒为 0，
+  // Exit 永远收不到反向观察需求；否则回退原 frameSlotHasOverlappingLoad，
+  // 不豁免任何重叠 load（包括仅流向 Exit 的恢复 load）。
+  const SummaryRegisterFact *fact = factFor(function, preservedGlobal);
+  const auto widthIt = Widths.find(preservedGlobal);
+  const std::string unitName = unitNameForGlobal(preservedGlobal);
+  const bool nonPreservedInternalReturn =
+      Abi.InternalReturnRegisters.count(unitName) != 0 &&
+      Abi.Unaffected.count(unitName) == 0;
+  const bool liveOutProvablyZero =
+      Options.PinnedSignatures.count(function->getName().str()) == 0 &&
+      !nonPreservedInternalReturn && Abi.Outputs.count(unitName) == 0 &&
+      abiOutputMask(preservedGlobal).isZero() && fact != nullptr &&
+      widthIt != Widths.end() &&
+      (fact->MayBeDefinedMask.getBitWidth() == 0 ||
+       normalize(fact->MayBeDefinedMask, widthIt->second).isZero());
+  if (liveOutProvablyZero) {
+    if (frameSlotHasOverlappingSemanticLoad(*function, base, address->Offset,
+                                            size, preservedGlobal)) {
+      return false;
+    }
+  } else if (frameSlotHasOverlappingLoad(*function, base, address->Offset,
+                                         size)) {
+    return false;
+  }
+  return true;
 }
 
 // 逃逸帧安全低区局部 store：严格低于所有逃逸偏移、函数内有重叠 load，

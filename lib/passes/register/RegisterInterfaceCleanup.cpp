@@ -599,8 +599,11 @@ uint64_t eraseDeadNativeFrameSaves(
           if (!partial) {
             return {};
           }
-          if (partial->Global == nullptr || partial->BitOffset != 0 ||
-              partial->ReadWidth == 0) {
+          if (partial->Global == nullptr || partial->ReadWidth == 0) {
+            return {CalleeSavedLeafMatchKind::InvalidLeaf, nullptr};
+          }
+          if (!call->getType()->isIntegerTy() ||
+              call->getType()->getIntegerBitWidth() != partial->ReadWidth) {
             return {CalleeSavedLeafMatchKind::InvalidLeaf, nullptr};
           }
           auto unitIt = units.find(partial->Global);
@@ -611,14 +614,22 @@ uint64_t eraseDeadNativeFrameSaves(
           if (preservedIt == preserved->end()) {
             return {CalleeSavedLeafMatchKind::InvalidLeaf, nullptr};
           }
+          const llvm::APInt &preservedMask = preservedIt->second;
+          unsigned fullWidth = preservedMask.getBitWidth();
+          if (fullWidth == 0 || partial->FullWidth != fullWidth ||
+              partial->BitOffset >= fullWidth ||
+              static_cast<uint64_t>(partial->ReadWidth) >
+                  static_cast<uint64_t>(fullWidth) - partial->BitOffset) {
+            return {CalleeSavedLeafMatchKind::InvalidLeaf, nullptr};
+          }
           unsigned effectiveBits =
               (maxObservedBits > 0 &&
                maxObservedBits < partial->ReadWidth)
                   ? maxObservedBits
                   : partial->ReadWidth;
-          llvm::APInt effectiveMask =
-              registerRangeMask(partial->Global, 0, effectiveBits);
-          const llvm::APInt &preservedMask = preservedIt->second;
+          llvm::APInt effectiveMask = registerRangeMask(
+              partial->Global, static_cast<unsigned>(partial->BitOffset),
+              effectiveBits);
           bool pure = effectiveMask.getBitWidth() != 0 &&
                       !effectiveMask.isZero() &&
                       preservedMask.getBitWidth() ==
