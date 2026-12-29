@@ -4,6 +4,7 @@
 
 #include "notdec-bin2llvm/intrinsics/NativeRegisterBoundary.h"
 #include "notdec-bin2llvm/passes/register/NativeLocalRegisterSSA.h"
+#include "notdec-bin2llvm/passes/register/NativeRegisterDemandAnalysis.h"
 #include "notdec-bin2llvm/passes/register/NativeRegisterInterfaceRewrite.h"
 
 #include "llvm/IR/InlineAsm.h"
@@ -92,6 +93,35 @@ struct LocalSsaEffectSummaryOptions {
   bool AbiInputsOnly = false;
 };
 
+enum class NativeSignatureSlotKind {
+  IntegerRegister,
+  FloatRegister,
+  IntegerStack,
+  FloatStack,
+};
+
+struct NativeSignatureSlot {
+  NativeSignatureSlotKind Kind = NativeSignatureSlotKind::IntegerRegister;
+  const RegisterUnit *Unit = nullptr;
+  std::string AbiName;
+  std::string MetaType;
+  std::string StackSpace;
+  uint64_t StackOffset = 0;
+  uint32_t StackSize = 0;
+  uint32_t StackAlign = 0;
+  unsigned OffsetBits = 0;
+  unsigned SizeBits = 0;
+  llvm::Type *LlvmType = nullptr;
+  bool PreserveParam = false;
+};
+
+struct SignatureShape {
+  std::vector<NativeSignatureSlot> Params;
+  std::vector<NativeSignatureSlot> Returns;
+  bool VarArg = false;
+  unsigned MaxArgs = 0;
+};
+
 AbiFacts
 collectAbiFacts(const llvm::Module &module,
                 const std::map<llvm::GlobalVariable *, RegisterUnit> &units);
@@ -107,6 +137,12 @@ void attachLocalSsaEffectSummaryMetadata(
     const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
     const AbiFacts &abi,
     const std::set<std::string> &ignoredRegisters);
+
+std::map<llvm::Function *, SignatureShape>
+buildDemandSignatureShapes(
+    llvm::Module &module, const NativeRegisterDemandSummary &demand,
+    const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
+    const AbiFacts &abi, bool abiForAllFunctions = false);
 
 std::map<llvm::Function *, FunctionSummaryFacts>
 computeQuickRegisterPreScan(
@@ -16803,6 +16839,244 @@ bool testFloatCrossGapRenamedNativeFrameSpillConsumedLocal() {
                    "module failed verifier after float-spill renamed-frame test");
 }
 
+// 正例：常量 Or 与常量 And 对称保留向上暴露使用掩码的 bit 0。
+// `or i64 %RDX.entry, 0x2400000000000001` 存入内存后，Phase 1 的
+// MayUseEntryMask 不能截成 0xDBFFFFFFFFFFFFFE；Phase 2 与
+// buildDemandSignatureShapes 必须建出 i64 RDX 形参槽，且 Phase 3 不产生
+// entry.gap_read / partial_read(@RDX)。
+bool testLocalSsaEffectSummaryOrConstantKeepsEntryBitZero() {
+  llvm::LLVMContext context;
+  llvm::Module module("ssa-effect-or-const-bit0", context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAbiWithInputs(module, {"RDX"});
+  llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::GlobalVariable *rdx = createRegisterGlobal(module, "RDX");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "or_const_rdx_sink");
+  llvm::Function *function = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "or_const_entry_rdx",
+      module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", function));
+    llvm::Value *entry = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, rdx,
+        i64Type, 64, 0, nullptr, "RDX.entry");
+    llvm::Value *merged = builder.CreateOr(
+        entry, llvm::ConstantInt::get(i64Type, 0x2400000000000001ULL),
+        "rdx.or.const");
+    builder.CreateStore(merged, sink);
+    builder.CreateRetVoid();
+  }
+
+  notdec::bin2llvm::RegisterUnitMap units =
+      notdec::bin2llvm::collectRegisterUnits(module);
+  notdec::bin2llvm::AbiFacts abi =
+      notdec::bin2llvm::collectAbiFacts(module, units);
+  notdec::bin2llvm::LocalSsaEffectSummaryOptions options;
+  std::map<llvm::Function *, notdec::bin2llvm::FunctionSummaryFacts> facts =
+      notdec::bin2llvm::computeLocalSsaEffectSummary(module, units, abi,
+                                                     options);
+  bool ok = true;
+  const notdec::bin2llvm::FunctionSummaryFacts *functionFacts =
+      localSsaFunctionFacts(facts, "or_const_entry_rdx");
+  ok &= expect(functionFacts != nullptr, "or const bit0 facts missing");
+  if (functionFacts != nullptr) {
+    auto regIt = functionFacts->Registers.find("RDX");
+    ok &= expect(regIt != functionFacts->Registers.end(),
+                 "or const bit0 RDX facts missing");
+    if (regIt != functionFacts->Registers.end()) {
+      ok &= expect(regIt->second.MayUseEntryMask.getBitWidth() == 64 &&
+                       regIt->second.MayUseEntryMask[0] &&
+                       localSsaMaskEquals(regIt->second.MayUseEntryMask, ~0ULL),
+                   "or const bit0 stripped the RDX entry mask bit0");
+      ok &= expect(regIt->second.RawMayUseEntryMask.getBitWidth() == 64 &&
+                       regIt->second.RawMayUseEntryMask[0],
+                   "or const bit0 RawMayUseEntryMask lost bit0");
+    }
+  }
+  notdec::bin2llvm::attachLocalSsaEffectSummaryMetadata(
+      module, facts, units, abi, options.IgnoredRegisters);
+
+  notdec::bin2llvm::NativeRegisterDemandOptions demandOptions;
+  notdec::bin2llvm::NativeRegisterDemandSummary demand =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module, demandOptions);
+  std::map<llvm::Function *, notdec::bin2llvm::SignatureShape> shapes =
+      notdec::bin2llvm::buildDemandSignatureShapes(module, demand, units, abi);
+  llvm::Function *shaped = module.getFunction("or_const_entry_rdx");
+  ok &= expect(shaped != nullptr,
+               "or const bit0 function missing after demand analysis");
+  auto shapeIt = shaped == nullptr ? shapes.end() : shapes.find(shaped);
+  ok &= expect(shapeIt != shapes.end(), "or const bit0 demand shape missing");
+  if (shapeIt != shapes.end()) {
+    const notdec::bin2llvm::SignatureShape &shape = shapeIt->second;
+    ok &= expect(shape.Params.size() == 1,
+                 "or const bit0 did not build exactly one RDX parameter slot");
+    if (shape.Params.size() == 1) {
+      const notdec::bin2llvm::NativeSignatureSlot &slot = shape.Params.front();
+      ok &= expect(slot.Unit != nullptr && slot.Unit->Name == "RDX",
+                   "or const bit0 parameter slot is not RDX");
+      ok &= expect(slot.OffsetBits == 0 && slot.SizeBits == 64 &&
+                       slot.LlvmType != nullptr &&
+                       slot.LlvmType->isIntegerTy(64),
+                   "or const bit0 RDX parameter slot is not i64");
+    }
+  }
+
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary rewrite =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  llvm::Function *rewritten = module.getFunction("or_const_entry_rdx");
+  ok &= expect(rewrite.RemainingBoundaryNodes == 0,
+               "or const bit0 rewrite left boundary nodes");
+  ok &= expect(rewritten != nullptr,
+               "or const bit0 rewritten function missing");
+  if (rewritten != nullptr) {
+    ok &= expect(rewritten->arg_size() == 1,
+                 "or const bit0 rewritten function lost RDX parameter");
+    if (rewritten->arg_size() == 1) {
+      ok &= expect(rewritten->getArg(0)->getType()->isIntegerTy(64),
+                   "or const bit0 rewritten RDX parameter is not i64");
+    }
+    for (llvm::Instruction &inst : llvm::instructions(*rewritten)) {
+      auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+      if (call == nullptr) {
+        continue;
+      }
+      if (std::optional<notdec::bin2llvm::NativeRegisterPartialReadInfo>
+              partial =
+                  notdec::bin2llvm::parseNativeRegisterPartialRead(*call)) {
+        ok &= expect(partial->Global != rdx,
+                     "or const bit0 emitted RDX partial_read/entry.gap_read");
+      }
+      ok &= expect(!call->getName().contains("RDX") ||
+                       !call->getName().contains("gap_read"),
+                   "or const bit0 emitted a named RDX gap_read");
+    }
+  }
+  return ok &&
+         verifyOk(module,
+                  "module failed verifier after or const bit0 entry test");
+}
+
+// 负例 1：常量全 1 的 Or 全覆盖入口值，不向上暴露使用，MayUseEntryMask 为 0。
+bool testLocalSsaEffectSummaryOrAllOnesKillsEntryUse() {
+  llvm::LLVMContext context;
+  llvm::Module module("ssa-effect-or-const-allones", context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAbiWithInputs(module, {"RDX"});
+  llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::GlobalVariable *rdx = createRegisterGlobal(module, "RDX");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "or_allones_rdx_sink");
+  llvm::Function *function = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "or_allones_entry_rdx",
+      module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", function));
+    llvm::Value *entry = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, rdx,
+        i64Type, 64, 0, nullptr, "RDX.entry");
+    llvm::Value *masked = builder.CreateOr(
+        entry, llvm::ConstantInt::get(i64Type, ~0ULL), "rdx.or.allones");
+    builder.CreateStore(masked, sink);
+    builder.CreateRetVoid();
+  }
+
+  notdec::bin2llvm::RegisterUnitMap units =
+      notdec::bin2llvm::collectRegisterUnits(module);
+  notdec::bin2llvm::AbiFacts abi =
+      notdec::bin2llvm::collectAbiFacts(module, units);
+  notdec::bin2llvm::LocalSsaEffectSummaryOptions options;
+  std::map<llvm::Function *, notdec::bin2llvm::FunctionSummaryFacts> facts =
+      notdec::bin2llvm::computeLocalSsaEffectSummary(module, units, abi,
+                                                     options);
+  bool ok = true;
+  const notdec::bin2llvm::FunctionSummaryFacts *functionFacts =
+      localSsaFunctionFacts(facts, "or_allones_entry_rdx");
+  ok &= expect(functionFacts != nullptr, "or allones facts missing");
+  if (functionFacts != nullptr) {
+    auto regIt = functionFacts->Registers.find("RDX");
+    ok &= expect(regIt != functionFacts->Registers.end(),
+                 "or allones RDX facts missing");
+    if (regIt != functionFacts->Registers.end()) {
+      ok &= expect(localSsaMaskEquals(regIt->second.MayUseEntryMask, 0) &&
+                       !regIt->second.MayUseEntry,
+                   "or allones kept a nonzero RDX MayUseEntryMask");
+    }
+  }
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after or allones entry test");
+}
+
+// 负例 2：高位分段入口 Entry(i56, offset=8) 经 `or i56 ..., 1` 存内存，
+// 向上暴露使用仍从真正入口偏移 8 起算，bit 0 必须保持为 0（中段读不能
+// 被伪造成 bit 0 起点）。
+bool testLocalSsaEffectSummaryOrHighSegmentKeepsBitZeroClear() {
+  llvm::LLVMContext context;
+  llvm::Module module("ssa-effect-or-const-high-segment", context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAbiWithInputs(module, {"RDX"});
+  llvm::Type *i56Type = llvm::Type::getIntNTy(context, 56);
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::GlobalVariable *rdx = createRegisterGlobal(module, "RDX");
+  auto *sink = new llvm::GlobalVariable(
+      module, i56Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "or_high_segment_rdx_sink");
+  llvm::Function *function = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "or_high_segment_entry_rdx",
+      module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", function));
+    llvm::Value *entry = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, rdx,
+        i56Type, 56, 8, nullptr, "RDX.entry.high");
+    llvm::Value *merged =
+        builder.CreateOr(entry, llvm::ConstantInt::get(i56Type, 1),
+                         "rdx.or.high.segment");
+    builder.CreateStore(merged, sink);
+    builder.CreateRetVoid();
+  }
+
+  notdec::bin2llvm::RegisterUnitMap units =
+      notdec::bin2llvm::collectRegisterUnits(module);
+  notdec::bin2llvm::AbiFacts abi =
+      notdec::bin2llvm::collectAbiFacts(module, units);
+  notdec::bin2llvm::LocalSsaEffectSummaryOptions options;
+  std::map<llvm::Function *, notdec::bin2llvm::FunctionSummaryFacts> facts =
+      notdec::bin2llvm::computeLocalSsaEffectSummary(module, units, abi,
+                                                     options);
+  bool ok = true;
+  const notdec::bin2llvm::FunctionSummaryFacts *functionFacts =
+      localSsaFunctionFacts(facts, "or_high_segment_entry_rdx");
+  ok &= expect(functionFacts != nullptr, "or high segment facts missing");
+  if (functionFacts != nullptr) {
+    auto regIt = functionFacts->Registers.find("RDX");
+    ok &= expect(regIt != functionFacts->Registers.end(),
+                 "or high segment RDX facts missing");
+    if (regIt != functionFacts->Registers.end()) {
+      ok &= expect(regIt->second.MayUseEntryMask.getBitWidth() == 64 &&
+                       regIt->second.MayUseEntryMask[8] &&
+                       !regIt->second.MayUseEntryMask[0] &&
+                       localSsaMaskEquals(regIt->second.MayUseEntryMask,
+                                          0xFFFFFFFFFFFFFF00ULL),
+                   "or high segment fabricated RDX bit0 entry use");
+    }
+  }
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after or high segment entry test");
+}
+
 } // namespace
 
 int main() {
@@ -16930,6 +17204,9 @@ int main() {
   ok &= testLocalSsaEffectSummaryFramePointerPtrToIntCallInNotEscape();
   ok &= testLocalSsaEffectSummarySelectBothArmsUseEntry();
   ok &= testLocalSsaEffectSummaryDisjointOrFrameRestore();
+  ok &= testLocalSsaEffectSummaryOrConstantKeepsEntryBitZero();
+  ok &= testLocalSsaEffectSummaryOrAllOnesKillsEntryUse();
+  ok &= testLocalSsaEffectSummaryOrHighSegmentKeepsBitZeroClear();
   ok &= testDerivedInternalNoReturnSingleLayerTruncatesAndPreserves();
   ok &= testDerivedInternalNoReturnMultiLayerTruncates();
   ok &= testDerivedInternalNoReturnNegativeKeepsReturnPaths();

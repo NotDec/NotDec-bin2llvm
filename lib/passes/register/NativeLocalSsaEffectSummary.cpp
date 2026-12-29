@@ -1741,7 +1741,7 @@ struct ForwardState {
           } else {
             llvm::APInt projected = mask & (~c);
             if (maskNonZero(projected)) {
-              push(binary, offset, projected);
+              push(binary, offset, mask);
             }
           }
           return;
