@@ -67,7 +67,7 @@ ELF / PE 机器码
 
 1. **前置结构规范化**：
    - **传递 `noreturn` 截断**（`truncateKnownAndDerivedNoReturnCalls`）：不动点迭代截断外部已知 `noreturn`、条件非零状态 `noreturn`（如 `error(1, ...)`）、调用点 hint 以及失去全部可达 `ReturnInst` 的内部函数调用后继为 `unreachable` 并删除不可达块，防止死路径污染 callee-saved 保留性与出口值。
-   - **栈 canary、变参序言与 spill/reload**：先清理 `__stack_chk_fail` 死检查，规整寄存器指针 PHI 与 x87 窗口；恢复变参序言寄存器保存区为 `llvm.va_start` 并重类型化变参函数；在消除 `@RSP` 之前记录调用点 `!notdec.callsite_sp_offset`；对固定栈槽执行 `forwardNativeSpillReloads`（仅删除确实完成跨块前向且无剩余 reader 的保存 `store`，绝不触碰传出栈实参槽）。
+   - **栈 canary、变参序言、spill/reload 与向量寄存器访存规整**：先清理 `__stack_chk_fail` 死检查，规整寄存器指针 PHI 与 x87 窗口；恢复变参序言寄存器保存区为 `llvm.va_start` 并重类型化变参函数；在消除 `@RSP` 之前记录调用点 `!notdec.callsite_sp_offset`；对固定栈槽执行 `forwardNativeSpillReloads`（仅删除确实完成跨块前向且无剩余 reader 的保存 `store`，绝不触碰传出栈实参槽）；随后通过 `canonicalizeVectorRegisterAccesses` 将寄存器全局（含纯寄存器指针 PHI/select，拒绝混合 RAM/寄存器指针）上的等宽 `FixedVectorType` 访存位精确规整为整宽整数访存 + `bitcast`（清除 `!range`/`!fpmath` 等类型相关 metadata），使 MMX/SIMD 等宽向量读写完整进入局部 range SSA。
    - **硬件浮点控制/状态寄存器（无条件规整）**：`canonicalizeFloatingPointControlRegisters` 在 `collectRegisterUnits` 后立即把 AArch64 `fpcr`/`fpsr` 与 x86/x86_64 `MXCSR` 的全部访存改写为 `notdec.sysreg.read.<reg>()`（`memory(inaccessiblemem: read)`）与 `notdec.sysreg.write.<reg>(iN)`（`memory(inaccessiblemem: write)`），并将其从寄存器单元移除，使线程级浮点环境既可随死读消除又保持跨调用序，绝不进入函数参数/返回值通道。
    - **特殊 ABI 寄存器**：`DF` 标志在函数入口与调用返回后按 ABI 恒为 0（`isAbiBoundaryZeroRegister`），不在调用图传播活跃性；x87 `ST0`/`ST1` 窗口展开为 80 位寄存器全局（`ST2`..`ST7` 保留在辅助库中），直接复用通用静态分析链路。
 
@@ -102,7 +102,7 @@ ELF / PE 机器码
 模块按职责拆分为四个内聚单元：`RegisterDemandFrame.cpp`（帧逃逸与栈实参）、`RegisterDemandExitSources.cpp`（出口来源与条件入口阻断）、`RegisterDemandPropagation.cpp`（双级硬度单调传播引擎与 PHI 守卫剪枝）、`NativeRegisterDemandAnalysis.cpp`（摘要读取、对外入口与 shape 构建），共用内部头 `RegisterDemandInternal.h`。
 
 1. **初始观察值与未逃逸帧槽使用闭包**：
-   - 从逃逸内存 `store`、分支/switch 条件、`ret`、调用实参、`llvm.memcpy`/`memset`/`memmove` 及 `notdec.sysreg.write.*` 副作用实参、以及**无内部 caller 的根函数**的主 ABI 输出寄存器（`RAX`/`x0` 等主返回通道；若被内部调用者忽略返回值的导出函数需强制保留主返回值，通过 `--semantic-hints` 声明，避免误将真 `void` 导出函数转为假整型返回）注入初始观察值。
+   - 从逃逸内存 `store`、分支/switch 条件、`ret`、调用实参、`llvm.memcpy`/`memset`/`memmove` 及 `notdec.sysreg.write.*` 副作用实参、以及**无内部 caller 的根函数**的主 ABI 输出寄存器（`RAX`/`x0` 等主返回通道；其中 `RegisterDemandExitSources` 将已知 `void`/`noreturn` 以及仅在浮点/向量通道返回的外部原型——如 `cos`/`sin`/`pow`/`hypot`/`fmax` 或不含该整型单元的显式 `ReturnSlots`——统一识别为对主整型输出寄存器的非返回 clobber，抑制假整型返回；若被内部调用者忽略返回值的导出函数需强制保留主返回值，通过 `--semantic-hints` 声明）注入初始观察值。
    - 对 `notdec_stack.native` 本地帧槽做完整 worklist 逃逸追踪；确认未逃逸帧槽的 `store` 不作为无条件初始观察值，仅当同帧存在被观察的重叠 `load` 或该槽属于后续调用点传出栈实参时才反向拉入使用闭包（其中原生尾调用 `jmp` 不压返回地址，栈形参偏移按 `StackOffset` 直接映射到调用点 SP 而不减 `Abi.StackShift`），从分析阶段排除 callee-saved 死保存。
 
 2. **显式双级硬度（Hard / Soft）与 ABI-First 分层通道**：
@@ -130,7 +130,7 @@ ELF / PE 机器码
    - 已知原型外部函数（含栈参数）、未知外部函数（复用 `inferExternalCallShapes` 固定前缀与互斥返回槽：整型 `RAX` 与浮点 `XMM0`/`ST0` 互斥，绝不覆写已知原型）、以及间接调用（复用 `!notdec.indirect_inputs`、观察返回槽与间接尾调用继承 caller ABI 返回槽）全部统一类型化重写。
    - 内部栈参数通过 `appendInternalStackParams` 与调用点连续可读前缀精化打通：调用点由 `NativeStackAddressAnalysis` 读取传出栈实参槽（原生尾调用 `jmp` 不减 `Abi.StackShift`，避免就地覆写入参栈槽时错位丢为 `0`），函数体将 `[ESP_entry + offset]` 替换为栈形参 `Argument*`；在尾调用成功替换后，按完整字节区间覆盖、无同槽读/别名与无入口 SP 逃逸的 sound 护栏清理已被消费的入口栈槽传出 `store`。
 2. **后置 sound 死接口裁剪（`NativeDeadInterfaceElimination`）**：
-   - 重写并局部化简后（默认 `!Options.Sound` 模式），运行纯 LLVM IR 级不动点 DRFE/DAE（与 `InstCombine + BDCE + SimplifyCFG` 交替迭代，上限 8 轮）：仅针对接口可改的内部非变参直接调用函数，删除所有调用点均未 `extractvalue` 的结构体多返回死字段与函数体内 `use_empty` 的死形参（保留普通单标量返回类型不裁为 `void`，以维持逐函数语义等价），并同步按新索引重排 `!notdec.register.returns` 与 `!notdec.register.params` 元数据。
+   - 重写并局部化简后（默认 `!Options.Sound` 模式），运行纯 LLVM IR 级不动点 DRFE/DAE（与 `InstCombine + BDCE + SimplifyCFG` 交替迭代，上限 8 轮）：仅针对接口可改的内部非变参直接调用函数，通过全局最小不动点结构体返回字段活跃性分析（穿透 `phi`/`select`/`insertvalue` 转发链消除自递归与互递归死返回字段环；非单索引 `extractvalue` 用户含直接 `ret %call` 保持保守全活）删除全模块无外部观察者的结构体多返回死字段，并删除函数体内 `use_empty` 的死形参（保留普通单标量返回类型不裁为 `void`，以维持逐函数语义等价），同步按新索引重排 `!notdec.register.returns` 与 `!notdec.register.params` 元数据。
 3. **收尾清理**：
    - 运行后置 `runNativeStackFrameCleanup`（含 DRAP AVX 对齐帧序言只写不读 `[RSP_entry + 0]` 返回地址保存槽及死加载链清理）、晚期 `runNativeStackCanaryCleanup` 与死帧保存清理，移除临时 `!notdec.callsite` / `!notdec.external_inputs` / `!notdec.indirect_inputs` 元数据与死原型声明（不运行 `GlobalDCE`，避免库模块因仅剩元数据引用被删空）。
 
@@ -177,7 +177,7 @@ ELF / PE 机器码
 | `clang22` coreutils `sem-equiv` | `977d906` / `363212e` | **428/428** verify OK（28,226 函数） | **301**（`363212e`） | 4 | **0** | `runs/latest-clang22`（`977d906`）：`EQ=10,770`、`NEQ=429`；`363212e` 复测 `20261228-363212e-clang22-all428-item1-sem-equiv` 428/428 verify OK、reads `395→301`（-23.8%），相对 `ecc6777` **0 例 `EQ→NEQ` 回归**且净增 6 例 `NEQ→EQ` |
 | `gcc13-aarch64` O1 | `9e3ccea` | **106/106** verify OK | **30** | **0** | 0 | full clean，`poison=0` |
 | `msvc2022-x64` PE | `9e3ccea` | **165/165** verify OK | **6** | **0** | 0 | full clean，`poison=0` |
-| `bench2-large` 全套 18 件 | `8c9272c` | **18/18** verify OK | **1,176** | 27 | 3 | `runs/latest-bench2large`（`20261229-8c9272c-bench2large-all18`，串行增量全量）：全部 18 件均 **< 290 reads**，较 `89d90d7`（`2,274`）再降 **-48.3%**；`ffmpeg-libavcodec=285`（`RSP: 210→28`）、`ffmpeg-libavfilter=215`（`RSI: 254→33`）、`vim=189`（`RDX: 167→62`）、`wolfssl=117`、`ffmpeg-libavformat=91`（`RDX: 150→11`、`RSI: 102→10`）、`python=51`（`RSI: 341→3`）、`php-ffi=3`、0-read 5/18（`fortune`/`php-calendar`/`php-sockets`/`vsftpd`/`wrk`） |
+| `bench2-large` 全套 18 件 | `fd72bd7` | **18/18** verify OK | **960** | 6 | 3 | `runs/latest-bench2large`（`20261229-fd72bd7-bench2large-all18`，串行 `--start-stage stack-frame-rewrite`）：总残留读首次跌破 1,000，较 `8c9272c`（`1,176`）再降 **-18.4%**、`unobserved: 27→6`（-77.8%）；`ffmpeg-libswscale` `101→34`（全部 67 条 `MM2..MM7` 读归零）、`ffmpeg-libavutil` `93→37`（`RAX: 58→2`）、`ffmpeg-libavfilter` `215→166`（`RAX: 68→19`）、`python` `51→30`（`unobserved: 21→0`）、`vim` `189→170`（`RAX: 45→28`）、`ffmpeg-libavcodec` `285→279`、0-read 5/18（`fortune`/`php-calendar`/`php-sockets`/`vsftpd`/`wrk`） |
 | `hexx64.so` | `9e3ccea` | 1/1 verify OK（7,487 函数） | **2,762** | **0** | 0 | 含 1,300 个无调用者 `_Unwind_Resume` C++ EH landing pad（2,268 条合法父帧读）；`poison=0` |
 
 ## 7. 已知边界
