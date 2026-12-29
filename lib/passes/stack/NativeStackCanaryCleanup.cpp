@@ -3124,6 +3124,110 @@ bool pointerMayOverlapFrameSlot(
   return pointerDerivesFromAlloca(value, &frame, seen);
 }
 
+// For an already-matched canary epilogue check we rely on the compile-time
+// `-fstack-protector-strong` semantics: without out-of-bounds stack buffer
+// access UB, the compiler-inserted canary slot is disjoint from user local
+// arrays and other local variables at known offsets.  An active reader
+// therefore only blocks erasure when it explicitly resolves to an overlapping
+// slot offset (possibly through PHI/Select); a dynamic user array index (e.g.
+// `gep(gep %frame, 128), %idx * 8`) cannot read the compile-time canary slot,
+// unlike the conservative pointerMayOverlapFrameSlot used for unmatched
+// orphan prologue stores (which orphanCanaryStoreIsSafe keeps fully
+// conservative).
+bool pointerExplicitlyOverlapsFrameSlot(
+    llvm::Value *value, llvm::AllocaInst &frame, int64_t slotOffset,
+    uint64_t slotSize, uint64_t accessSize, const llvm::DataLayout &layout,
+    const llvm::DominatorTree &domTree, const llvm::Instruction *contextInst,
+    llvm::SmallPtrSetImpl<llvm::Value *> &visited) {
+  if (value == nullptr) {
+    return false;
+  }
+  value = value->stripPointerCasts();
+  if (!visited.insert(value).second) {
+    return false;
+  }
+  if (std::optional<std::pair<llvm::AllocaInst *, int64_t>> slot =
+          resolveFrameConstantOffset(value, contextInst, layout, domTree)) {
+    if (slot->first != &frame) {
+      return false;
+    }
+    return byteRangesOverlapChecked(slotOffset, slotSize, slot->second,
+                                    accessSize);
+  }
+  if (auto *phi = llvm::dyn_cast<llvm::PHINode>(value)) {
+    if (phi->getNumIncomingValues() == 0) {
+      return true;
+    }
+    for (llvm::Value *incoming : phi->incoming_values()) {
+      if (pointerExplicitlyOverlapsFrameSlot(
+              incoming, frame, slotOffset, slotSize, accessSize, layout,
+              domTree, contextInst, visited)) {
+        return true;
+      }
+    }
+    return false;
+  }
+  if (auto *select = llvm::dyn_cast<llvm::SelectInst>(value)) {
+    return pointerExplicitlyOverlapsFrameSlot(
+               select->getTrueValue(), frame, slotOffset, slotSize, accessSize,
+               layout, domTree, contextInst, visited) ||
+           pointerExplicitlyOverlapsFrameSlot(
+               select->getFalseValue(), frame, slotOffset, slotSize, accessSize,
+               layout, domTree, contextInst, visited);
+  }
+  return false;
+}
+
+// Escape scan for an already-matched canary store: only an exact resolution to
+// an overlapping canary slot (possibly through PHI/Select) blocks erasure.
+// Derivation from the frame alloca is deliberately NOT treated as an escape,
+// because unrelated local buffers (e.g. `&buf` at frame+32) share the frame.
+bool pointerExplicitlyEscapesFrameSlot(
+    llvm::Value *value, const llvm::AllocaInst &frame, int64_t slotOffset,
+    uint64_t slotSize, const llvm::DataLayout &layout,
+    const llvm::DominatorTree &domTree, const llvm::Instruction &contextInst,
+    llvm::SmallPtrSetImpl<llvm::Value *> &visited) {
+  if (value == nullptr) {
+    return false;
+  }
+  value = value->stripPointerCasts();
+  if (!visited.insert(value).second) {
+    return false;
+  }
+  std::optional<std::pair<llvm::AllocaInst *, int64_t>> slot;
+  if (value->getType()->isPointerTy()) {
+    slot = resolveFrameConstantOffset(value, &contextInst, layout, domTree);
+  } else if (value->getType()->isIntegerTy()) {
+    slot = nativeFrameIntegerConstantOffset(value, layout);
+  }
+  if (slot) {
+    return slot->first == &frame &&
+           byteRangesOverlapChecked(slotOffset, slotSize, slot->second, 1);
+  }
+  if (auto *phi = llvm::dyn_cast<llvm::PHINode>(value)) {
+    if (phi->getNumIncomingValues() == 0) {
+      return true;
+    }
+    for (llvm::Value *incoming : phi->incoming_values()) {
+      if (pointerExplicitlyEscapesFrameSlot(
+              incoming, frame, slotOffset, slotSize, layout, domTree,
+              contextInst, visited)) {
+        return true;
+      }
+    }
+    return false;
+  }
+  if (auto *select = llvm::dyn_cast<llvm::SelectInst>(value)) {
+    return pointerExplicitlyEscapesFrameSlot(
+               select->getTrueValue(), frame, slotOffset, slotSize, layout,
+               domTree, contextInst, visited) ||
+           pointerExplicitlyEscapesFrameSlot(
+               select->getFalseValue(), frame, slotOffset, slotSize, layout,
+               domTree, contextInst, visited);
+  }
+  return false;
+}
+
 bool canSafelyEraseSavedCanaryStore(llvm::StoreInst &store,
                                     const llvm::LoadInst *ignoredSavedLoad,
                                     llvm::StringRef stackPointerRegister) {
@@ -3151,32 +3255,19 @@ bool canSafelyEraseSavedCanaryStore(llvm::StoreInst &store,
       uint64_t loadSize =
           layout.getTypeStoreSize(load->getType()).getFixedValue();
       llvm::SmallPtrSet<llvm::Value *, 16> visited;
-      if (pointerMayOverlapFrameSlot(load->getPointerOperand(), *frame,
-                                     slotOffset, slotSize, loadSize, layout,
-                                     dominators, load, visited)) {
+      if (pointerExplicitlyOverlapsFrameSlot(
+              load->getPointerOperand(), *frame, slotOffset, slotSize,
+              loadSize, layout, dominators, load, visited)) {
         return false;
       }
     }
 
-    auto slotContainsAddress = [&](int64_t addressOffset) {
-      return byteRangesOverlapChecked(slotOffset, slotSize, addressOffset, 1);
-    };
     auto pointerEscapesSlot = [&](llvm::Value *value,
                                   llvm::Instruction &context) {
-      if (value == nullptr) {
-        return false;
-      }
-      std::optional<std::pair<llvm::AllocaInst *, int64_t>> slot;
-      if (value->getType()->isPointerTy()) {
-        slot = resolveFrameConstantOffset(value, &context, layout, dominators);
-      } else if (value->getType()->isIntegerTy()) {
-        slot = nativeFrameIntegerConstantOffset(value, layout);
-      }
-      if (slot) {
-        return slot->first == frame && slotContainsAddress(slot->second);
-      }
-      llvm::SmallPtrSet<llvm::Value *, 16> seen;
-      return pointerDerivesFromAlloca(value, frame, seen);
+      llvm::SmallPtrSet<llvm::Value *, 16> visited;
+      return pointerExplicitlyEscapesFrameSlot(
+          value, *frame, slotOffset, slotSize, layout, dominators, context,
+          visited);
     };
     for (llvm::Instruction &inst : llvm::instructions(*function)) {
       if (&inst == &store || llvm::isa<llvm::LoadInst>(&inst)) {
