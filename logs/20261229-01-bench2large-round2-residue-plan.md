@@ -241,3 +241,27 @@
   - `memcached`（同上）：verify PASS，`reads: 4 → 2`（`main` `R9: 2 → 0`）；
   - `gcc13/O2/hostid`（同上）：verify PASS，`reads: 0 → 0`；
   - `ffmpeg-libavcodec` 单 `stack-frame-rewrite` stage + `NOTDEC_TRACE_PAD=FUN_21e7a0`：`FUN_215fa0` 的 `pad-carries-live-value=0`，verify PASS。
+
+---
+
+## 5. `a64b349`（决策项 1 → 3 → 2 全部合流后）全量 `bench2-large` 18 件验收结果
+
+- **合流提交顺序**（全部线性快进，无 merge commit；6 个 worktree 全部归还 `FREE`，`worktrees/messages.md` 已清空）：
+  1. `b29e8c0` `feat(register): initialize root function primary scalar float ABI returns`（决策项 1，合流前全量 `clang22` 428 `sem-equiv` 0 `EQ→NEQ`）
+  2. `8148d76` `feat(register): block cross-gap spilled FloatLocal values in non-sound mode`（决策项 3，合流前全量 `clang22` 428 `sem-equiv` 0 `EQ→NEQ`）
+  3. `a64b349` `feat(stack,vararg): unify pre-frame SysV vararg detection and prove exact stack arg upper bound`（决策项 2 方案 A）
+- **运行配置**：`/tmp/notdec-native-llvm-a64b349`，`HEAVY_MEMORY_MAX=12G HEAVY_MEMORY_HIGH=10G /sn640/run-heavy.sh`，`--all --start-stage stack-frame-rewrite --jobs 1 --timeout 900`，`run_id=20261229-a64b349-bench2large-all18`，耗时 `1167.04s`（19m27s），已更新 `runs/latest-bench2large` 与 `PROGRESS.md`。
+- **汇总指标**：
+  - **`18/18 verify_ok`**、0-read **`5/18`**、**0 例回归**；
+  - 总残留读：**`960 → 682`（`-278` / `-29.0%`）**（较 `8c9272c` `1,176` 累计降 `-42.0%`，较 `89d90d7` `2,274` 累计降 `-70.0%`）；
+  - `unobserved`: `6`（不变）、`unknown`: `3`（仅 `python :: FUN_39d530`）。
+- **逐件变化（有变化项）**：
+  - `wolfssl`：`117 → 27`（`-90` / `-76.9%`，`wolfSSL_accept` `65 → 0`）；
+  - `ffmpeg-libavcodec`：`279 → 203`（`-76` / `-27.2%`）；
+  - `vim`：`170 → 107`（`-63` / `-37.1%`）；
+  - `ffmpeg-libavfilter`：`166 → 137`（`-29` / `-17.5%`）；
+  - `python`：`30 → 18`（`-12` / `-40.0%`）；
+  - `ffmpeg-libswresample`：`8 → 2`（`-6` / `-75.0%`）；
+  - `memcached`：`4 → 2`（`-2` / `-50.0%`，`R9: 2 → 0`）；
+  - `ffmpeg-libavutil`：`37 → 37`（零新增读，恢复 24 个真实 `float`/`double` 根函数签名）。
+- **留待后续单独立项**：未知 `D` 变参调用点（如 `av_log`）的顶槽 clobber 对齐 `push` 识别。
