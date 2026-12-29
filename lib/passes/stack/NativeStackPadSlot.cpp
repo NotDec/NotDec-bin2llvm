@@ -463,6 +463,36 @@ static int clobberRegisterIndex(llvm::StringRef name) {
   return -1;
 }
 
+// 调用点 hint 的 returns spec 是否可能描述 reg（即把 reg 钉为返回寄存器）。
+// 空寄存器名、大小写别名，或子寄存器/未知别名（如 EAX 之于 RAX）都无法证明
+// 与 reg 不同，一律保守按可能匹配处理；只有两个可识别的不同完整寄存器名
+// 才可证明不匹配。
+static bool registerSpecCouldMatchRegister(
+    const NativeRegisterSlotSpec &spec, llvm::StringRef reg) {
+  if (spec.Register.empty()) {
+    return true;
+  }
+  llvm::StringRef specRegister = spec.Register;
+  if (specRegister.equals_insensitive(reg)) {
+    return true;
+  }
+  auto isCanonicalFullRegister = [](llvm::StringRef name) {
+    static const char *const canonical[] = {
+        "RAX", "RBX", "RCX", "RDX", "RSI", "RDI", "RBP", "RSP",
+        "R8",  "R9",  "R10", "R11", "R12", "R13", "R14", "R15"};
+    for (const char *candidate : canonical) {
+      if (name.equals_insensitive(candidate)) {
+        return true;
+      }
+    }
+    return false;
+  };
+  if (isCanonicalFullRegister(specRegister) && isCanonicalFullRegister(reg)) {
+    return false;
+  }
+  return true;
+}
+
 static uint16_t mustOverwriteRegisterBit(llvm::StringRef name) {
   for (size_t index = 0; index < MustOverwriteCandidateRegisters.size();
        ++index) {
@@ -2340,27 +2370,66 @@ private:
     return result;
   }
 
-  // load @REG 是否在所有到达路径上都先被本函数定义（store/partial_write
-  // 或真实 call）才被读：存在一条回到入口的路径即返回 false（那条路径上
-  // 读到的是入口未定义值）；搜索超限或成环无法证明时返回 true（保守）。
+  // load @REG 是否在任意一条到达路径上存在本函数内的 live 定义（store /
+  // partial_write 或真实调用写 live 返回值）：存在就返回 true（补位槽承载
+  // live 值，必须保守拒绝改写）；只有所有反向到达路径都终止于 don't-care
+  // （标准外部调用 clobber，或入口未定义寄存器）时才返回 false。
+  // 真实调用处理：
+  //   - 间接调用/内联汇编/非标准 ABI stub 可能写任意寄存器（含 callee-saved），
+  //     一律保守返回 true；
+  //   - callee-saved 寄存器被标准内部/外部调用保留，穿过调用继续向前找更早
+  //     的 live 定义；
+  //   - 模块内定义的内部 callee 消费 ClobberInfo 摘要：Preserves 位表示
+  //     调用保留该寄存器（尊重 GCC -fipa-ra，继续穿过调用回溯）；该寄存器
+  //     在 MustExternalClobber 中（且是 clobberEligible 的非输出
+  //     caller-saved 寄存器或 RDX）表示所有返回路径都经外部调用 clobber，
+  //     本路径为 don't-care；仅有 MayExternalClobber、callee 本地写该寄存器、
+  //     非输出返回寄存器 RAX 等一律保守当 live；
+  //   - 外部声明调用先看 Options.CallsiteHints：hint->Returns 钉住 reg（或非空
+  //     且无法证明不含 reg）时当 live；否则 clobberEligible 的非输出
+  //     caller-saved 寄存器、已知 noreturn 调用、仅对 8 个
+  //     ClobberCandidateRegisters（clobberRegisterIndex >= 0，不含 RAX）生效
+  //     的 externalCallClobbersRegister、以及已知 void/noreturn 外部原型或
+  //     空 Returns/NoReturn hint 视为 don't-care；RAX 只能由 noreturn /
+  //     已知 void 原型 / hint 声明 void 或 noreturn 判为 don't-care。
+  // 到达入口块时，只有 reg 不是 SPName、不是 callee-saved、也不是 ABI 输入
+  // 寄存器（Abi.Inputs）时入口值才必未定义（don't-care）；ABI 入参寄存器可能
+  // 承载调用者传入的真实栈参数，保守返回 true。搜索超限或成环时保守返回 true。
   bool registerLoadHasReachingDefinition(llvm::LoadInst &load,
                                          llvm::StringRef reg) {
     struct WorkItem {
       llvm::BasicBlock *Block = nullptr;
       llvm::Instruction *Stop = nullptr;
+      bool FullBlock = false;
     };
-    std::vector<WorkItem> work{{load.getParent(), &load}};
+    std::vector<WorkItem> work{{load.getParent(), load.getPrevNode(), false}};
     llvm::SmallPtrSet<llvm::BasicBlock *, 32> visited;
-    constexpr size_t MaxBlocks = 64;
+    constexpr size_t MaxBlocks = 256;
     constexpr size_t MaxInstructions = 16384;
     size_t scanned = 0;
-    bool unresolved = false;
+    bool sawDontCare = false;
+    const bool calleeSaved = CalleeSaved.count(reg.str()) != 0;
+    const bool clobberEligible = isClobberEligibleRegister(reg);
+    const int regIndex = clobberRegisterIndex(reg);
+    const uint8_t regBit =
+        regIndex >= 0 ? static_cast<uint8_t>(1u << regIndex) : uint8_t(0);
+    bool isAbiInput = false;
+    for (const NativeAbiParamEntry &input : Abi.Inputs) {
+      if (input.Storage.Kind == NativeAbiStorageKind::Register &&
+          llvm::StringRef(input.Storage.Name) == reg) {
+        isAbiInput = true;
+        break;
+      }
+    }
     while (!work.empty()) {
       WorkItem item = work.back();
       work.pop_back();
-      if (item.Block == nullptr ||
-          !visited.insert(item.Block).second) {
-        unresolved = true;
+      if (item.Block == nullptr) {
+        return true;
+      }
+      // 只有完整块扫描登记 visited：含 load 的起始块前缀扫描不登记，
+      // 自环回边还要从 terminator 扫到块首（含 load 之后的后缀）。
+      if (item.FullBlock && !visited.insert(item.Block).second) {
         continue;
       }
       if (visited.size() > MaxBlocks) {
@@ -2368,34 +2437,134 @@ private:
       }
       bool stopped = false;
       llvm::Instruction *inst =
-          item.Stop ? item.Stop->getPrevNode() : item.Block->getTerminator();
+          item.FullBlock ? item.Block->getTerminator() : item.Stop;
       for (; inst != nullptr; inst = inst->getPrevNode()) {
         if (++scanned > MaxInstructions) {
           return true;
         }
         if (instructionWritesRegister(*inst, reg)) {
+          return true;
+        }
+        auto *call = llvm::dyn_cast<llvm::CallBase>(inst);
+        if (call == nullptr || isLifterHelper(*call)) {
+          continue;
+        }
+        if (call->isInlineAsm()) {
+          // 内联汇编可能写任意寄存器（含 callee-saved），保守当 live 定义。
+          return true;
+        }
+        const llvm::Function *callee = call->getCalledFunction();
+        if (callee == nullptr) {
+          // 间接调用可能写任意寄存器（含 callee-saved），保守当 live 定义。
+          return true;
+        }
+        if (isNonStandardAbiStubName(callee->getName())) {
+          // 非标准 ABI stub 可能写任意寄存器（含 callee-saved），保守当 live。
+          return true;
+        }
+        if (calleeSaved) {
+          // 标准调用按 ABI 保留 callee-saved 寄存器，穿过它继续找更早定义。
+          continue;
+        }
+        if (!callee->isDeclaration()) {
+          // 模块内定义的内部 callee：用 ClobberInfo 摘要，尊重 -fipa-ra
+          // （Preserves 位表示调用后寄存器仍保留调用前值）。
+          auto found = ClobberInfo.find(callee);
+          if (found == ClobberInfo.end() || regIndex < 0) {
+            // 无摘要，或 reg 不在 8 寄存器摘要内（例如 ABI 返回寄存器 RAX）：
+            // 保守当 live 定义。
+            return true;
+          }
+          const CalleeClobberInfo &info = found->second;
+          if ((info.Preserves & regBit) != 0) {
+            // 内部 callee 保留该寄存器（例如 -fipa-ra 叶子函数），继续往前找。
+            continue;
+          }
+          if ((info.MustExternalClobber & regBit) != 0 &&
+              (clobberEligible || reg == "RDX")) {
+            // 内部 callee 在所有返回路径上都经外部调用 clobber 该非输出寄存器
+            //（或 RDX 且外部原型已保证不含 128 位返回）：本路径终止为
+            // don't-care，继续看其它路径是否还有真实 live 定义。
+            sawDontCare = true;
+            stopped = true;
+            break;
+          }
+          // callee 本地写了 reg，或仅有 MayExternalClobber（并非所有返回路径
+          // 都 clobber，可能保留早前的 live 定义）：保守当 live。
+          return true;
+        }
+        // 外部声明调用：先尊重调用点 hint 的 returns 钉死信息。
+        const NativeCallsiteHint *hint =
+            findCallsiteHintForPad(*call, Options.CallsiteHints);
+        bool hintPinsReg = false;
+        bool hintKnownVoidOrNoReturn = false;
+        if (hint != nullptr) {
+          if (hint->Returns.has_value()) {
+            if (hint->Returns->empty()) {
+              hintKnownVoidOrNoReturn = true;
+            } else {
+              for (const NativeRegisterSlotSpec &spec : *hint->Returns) {
+                if (registerSpecCouldMatchRegister(spec, reg)) {
+                  hintPinsReg = true;
+                  break;
+                }
+              }
+            }
+          }
+          if (hint->NoReturn == true) {
+            hintKnownVoidOrNoReturn = true;
+          }
+        }
+        if (hintPinsReg) {
+          // 调用点 hint 把 reg 钉为返回槽：读到的是调用返回的 live 值。
+          return true;
+        }
+        if (clobberEligible) {
+          // 非输出 caller-saved 寄存器被标准外部调用 clobber 成 don't-care
+          //（未被 hint->Returns 钉为返回槽）。
+          sawDontCare = true;
           stopped = true;
           break;
         }
-        if (auto *call = llvm::dyn_cast<llvm::CallBase>(inst);
-            call != nullptr && !isLifterHelper(*call)) {
-          // 真实 call 可能写该寄存器（返回值/clobber）：读到的是调用定义的值。
+        const NativeExternalPrototype *proto =
+            lookupPadExternalPrototype(Options, callee->getName());
+        const bool knownVoidOrNoReturnProto =
+            proto != nullptr &&
+            (proto->MaxReturnRegisters == 0 || proto->NoReturn);
+        const bool hintAllowsKnownVoid =
+            hint == nullptr || !hint->Returns.has_value() ||
+            hint->Returns->empty() || hint->NoReturn == true;
+        if (reg != SPName &&
+            (isKnownNoReturnExternalCall(*call) ||
+             (regIndex >= 0 && externalCallClobbersRegister(*call, reg)) ||
+             (knownVoidOrNoReturnProto && hintAllowsKnownVoid) ||
+             hintKnownVoidOrNoReturn)) {
+          sawDontCare = true;
           stopped = true;
           break;
         }
+        // RAX 等返回寄存器（regIndex < 0，不走 externalCallClobbersRegister）
+        // 或无法证明 clobber：保守当 live 定义。
+        return true;
       }
       if (stopped) {
         continue;
       }
       if (llvm::pred_empty(item.Block)) {
-        return false;
+        if (reg == SPName || calleeSaved || isAbiInput) {
+          // 入口 ABI 入参寄存器可能承载调用者传入的真实栈参数（callee-saved
+          // 寄存器也可能在入口承载调用者值）：保守当 live 定义。
+          return true;
+        }
+        // 入口其它寄存器（如 R10/R11/RAX）必未定义：本路径为 don't-care。
+        sawDontCare = true;
+        continue;
       }
       for (llvm::BasicBlock *predecessor : llvm::predecessors(item.Block)) {
-        work.push_back({predecessor, nullptr});
+        work.push_back({predecessor, nullptr, true});
       }
     }
-    (void)unresolved;
-    return true;
+    return !sawDontCare;
   }
 
   // 补位候选 store 里装的是不是本函数内刚计算/刚从 call 返回的 live 值。
