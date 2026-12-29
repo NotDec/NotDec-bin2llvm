@@ -14,6 +14,7 @@
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/ConstantRange.h"
 #include "llvm/IR/CFG.h"
+#include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/GlobalVariable.h"
@@ -25,6 +26,7 @@
 #include "llvm/IR/PassManager.h"
 #include "llvm/IR/Verifier.h"
 #include "llvm/Support/Format.h"
+#include "llvm/Support/TypeSize.h"
 #include "llvm/Support/raw_ostream.h"
 
 #include <chrono>
@@ -2274,6 +2276,220 @@ uint64_t canonicalizeFloatingPointControlRegisters(
   return rewritten;
 }
 
+// 收集指针表达式树（PHI/select）中直接引用的寄存器全局；visited 防止自环。
+// 返回 false 表示树中存在非寄存器叶子（RAM 指针、参数、GEP、非寄存器全局、
+// 空指针、调用结果等），调用方必须放弃整条指针表达式的规整。
+bool collectRegisterGlobalsFromPointerValue(
+    llvm::Value *value,
+    const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
+    llvm::SmallVectorImpl<llvm::GlobalVariable *> &globals,
+    llvm::SmallPtrSetImpl<llvm::Value *> &visited) {
+  if (value == nullptr) {
+    return false;
+  }
+  if (!visited.insert(value).second) {
+    return true;
+  }
+  value = value->stripPointerCasts();
+  if (llvm::GlobalVariable *global = registerGlobalFromValue(value, units)) {
+    globals.push_back(global);
+    return true;
+  }
+  if (auto *select = llvm::dyn_cast<llvm::SelectInst>(value)) {
+    bool trueOk = collectRegisterGlobalsFromPointerValue(
+        select->getTrueValue(), units, globals, visited);
+    bool falseOk = collectRegisterGlobalsFromPointerValue(
+        select->getFalseValue(), units, globals, visited);
+    return trueOk && falseOk;
+  }
+  if (auto *phi = llvm::dyn_cast<llvm::PHINode>(value)) {
+    if (phi->getNumIncomingValues() == 0) {
+      return false;
+    }
+    for (llvm::Value *incoming : phi->incoming_values()) {
+      if (!collectRegisterGlobalsFromPointerValue(incoming, units, globals,
+                                                  visited)) {
+        return false;
+      }
+    }
+    return true;
+  }
+  return false;
+}
+
+// 指针 PHI/select 向量 load 的存储整数类型：所有被引用寄存器全局必须一致。
+llvm::IntegerType *vectorPointerLoadStorageIntType(
+    llvm::Value *pointer,
+    const std::map<llvm::GlobalVariable *, RegisterUnit> &units) {
+  if (!llvm::isa<llvm::PHINode>(pointer) &&
+      !llvm::isa<llvm::SelectInst>(pointer)) {
+    return nullptr;
+  }
+  llvm::SmallVector<llvm::GlobalVariable *, 4> globals;
+  llvm::SmallPtrSet<llvm::Value *, 8> visited;
+  if (!collectRegisterGlobalsFromPointerValue(pointer, units, globals,
+                                              visited) ||
+      globals.empty()) {
+    return nullptr;
+  }
+  llvm::IntegerType *storageIntTy = nullptr;
+  for (llvm::GlobalVariable *global : globals) {
+    auto *intTy = llvm::dyn_cast<llvm::IntegerType>(global->getValueType());
+    if (intTy == nullptr ||
+        (storageIntTy != nullptr && storageIntTy != intTy)) {
+      return nullptr;
+    }
+    storageIntTy = intTy;
+  }
+  return storageIntTy;
+}
+
+// 复制寄存器访问 metadata 时显式清除类型相关 attachment（!range/!fpmath 等），
+// 避免向量值的 metadata 落到等宽整数 load/store 上触发 LLVM verifier 报错。
+void copySafeRegisterAccessMetadata(llvm::Instruction &dst,
+                                    const llvm::Instruction &src) {
+  dst.copyMetadata(src);
+  dst.setMetadata(llvm::LLVMContext::MD_range, nullptr);
+  dst.setMetadata(llvm::LLVMContext::MD_fpmath, nullptr);
+  dst.setMetadata(llvm::LLVMContext::MD_nonnull, nullptr);
+  dst.setMetadata(llvm::LLVMContext::MD_align, nullptr);
+  dst.setMetadata(llvm::LLVMContext::MD_dereferenceable, nullptr);
+  dst.setMetadata(llvm::LLVMContext::MD_dereferenceable_or_null, nullptr);
+  dst.setMetadata(llvm::LLVMContext::MD_noundef, nullptr);
+}
+
+bool isCanonicalizableVectorRegisterType(llvm::Type *type,
+                                         llvm::IntegerType *storageIntTy,
+                                         const llvm::DataLayout &dl) {
+  auto *vecTy = llvm::dyn_cast<llvm::FixedVectorType>(type);
+  if (vecTy == nullptr || !vecTy->isSized() ||
+      vecTy->getElementType()->isPointerTy()) {
+    return false;
+  }
+  llvm::TypeSize primSize = vecTy->getPrimitiveSizeInBits();
+  llvm::TypeSize dlSize = dl.getTypeSizeInBits(vecTy);
+  return !primSize.isScalable() && !dlSize.isScalable() &&
+         primSize.getFixedValue() == storageIntTy->getBitWidth() &&
+         dlSize.getFixedValue() == storageIntTy->getBitWidth();
+}
+
+} // namespace
+
+// 把寄存器全局上的定宽向量 load/store 规整为等宽整数 load/store + bitcast，
+// 使局部 SSA 的寄存器读写模型可以按整宽整数处理向量寄存器（如 MMX XMM）。
+uint64_t canonicalizeVectorRegisterAccesses(
+    llvm::Module &module,
+    const std::map<llvm::GlobalVariable *, RegisterUnit> &units) {
+  const llvm::DataLayout &dl = module.getDataLayout();
+  struct LoadCandidate {
+    llvm::LoadInst *Load = nullptr;
+    llvm::IntegerType *StorageIntTy = nullptr;
+    bool FromPointerPhiOrSelect = false;
+  };
+  struct StoreCandidate {
+    llvm::StoreInst *Store = nullptr;
+    llvm::IntegerType *StorageIntTy = nullptr;
+  };
+  std::vector<LoadCandidate> loads;
+  std::vector<StoreCandidate> stores;
+  for (llvm::Function &function : module) {
+    if (function.isDeclaration()) {
+      continue;
+    }
+    for (llvm::Instruction &inst : llvm::instructions(function)) {
+      if (auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst)) {
+        if (load->isVolatile() || load->isAtomic()) {
+          continue;
+        }
+        llvm::IntegerType *storageIntTy = nullptr;
+        bool fromPointerPhiOrSelect = false;
+        auto *global = llvm::dyn_cast<llvm::GlobalVariable>(
+            load->getPointerOperand()->stripPointerCasts());
+        if (global != nullptr) {
+          if (units.find(global) == units.end()) {
+            continue;
+          }
+          storageIntTy =
+              llvm::dyn_cast<llvm::IntegerType>(global->getValueType());
+          if (storageIntTy == nullptr) {
+            continue;
+          }
+        } else {
+          storageIntTy = vectorPointerLoadStorageIntType(
+              load->getPointerOperand(), units);
+          if (storageIntTy == nullptr) {
+            continue;
+          }
+          fromPointerPhiOrSelect = true;
+        }
+        if (!isCanonicalizableVectorRegisterType(load->getType(),
+                                                 storageIntTy, dl)) {
+          continue;
+        }
+        loads.push_back(
+            LoadCandidate{load, storageIntTy, fromPointerPhiOrSelect});
+        continue;
+      }
+      if (auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+        if (store->isVolatile() || store->isAtomic()) {
+          continue;
+        }
+        auto *global = llvm::dyn_cast<llvm::GlobalVariable>(
+            store->getPointerOperand()->stripPointerCasts());
+        if (global == nullptr || units.find(global) == units.end()) {
+          continue;
+        }
+        auto *storageIntTy =
+            llvm::dyn_cast<llvm::IntegerType>(global->getValueType());
+        if (storageIntTy == nullptr ||
+            !isCanonicalizableVectorRegisterType(
+                store->getValueOperand()->getType(), storageIntTy, dl)) {
+          continue;
+        }
+        stores.push_back(StoreCandidate{store, storageIntTy});
+      }
+    }
+  }
+
+  uint64_t rewritten = 0;
+  bool retypedPointerPhiOrSelectLoad = false;
+  for (const LoadCandidate &candidate : loads) {
+    llvm::LoadInst *load = candidate.Load;
+    llvm::IRBuilder<> builder(load);
+    auto *rawLoad = builder.CreateAlignedLoad(
+        candidate.StorageIntTy, load->getPointerOperand(), load->getAlign(),
+        load->getName() + ".vec_reg");
+    copySafeRegisterAccessMetadata(*rawLoad, *load);
+    rawLoad->setDebugLoc(load->getDebugLoc());
+    llvm::Value *cast =
+        builder.CreateBitCast(rawLoad, load->getType(), load->getName());
+    load->replaceAllUsesWith(cast);
+    load->eraseFromParent();
+    retypedPointerPhiOrSelectLoad |= candidate.FromPointerPhiOrSelect;
+    ++rewritten;
+  }
+  for (const StoreCandidate &candidate : stores) {
+    llvm::StoreInst *store = candidate.Store;
+    llvm::IRBuilder<> builder(store);
+    llvm::Value *rawVal = builder.CreateBitCast(
+        store->getValueOperand(), candidate.StorageIntTy, "vec_reg.store");
+    auto *rawStore = builder.CreateAlignedStore(
+        rawVal, store->getPointerOperand(), store->getAlign());
+    copySafeRegisterAccessMetadata(*rawStore, *store);
+    rawStore->setDebugLoc(store->getDebugLoc());
+    store->eraseFromParent();
+    ++rewritten;
+  }
+  if (retypedPointerPhiOrSelectLoad) {
+    // 指针 PHI/select 的向量 load 已先规整为等宽整数 load，再交给通用展开逻辑
+    // 拆成逐寄存器 load；这样后续局部 SSA 才能看到直接寄存器读。
+    (void)canonicalizeRegisterPointerPhiLoads(module, units);
+  }
+  return rewritten;
+}
+
+namespace {
+
 bool isForwardedVarArgTailSlot(const NativeRegisterCallsiteSlotEvidence &slot) {
   return slot.Origin == NativeRegisterCallsiteValueOrigin::ForwardedEntry ||
          slot.ForwardedEntryLike;
@@ -2645,6 +2861,8 @@ runNativeLocalRegisterSSA(llvm::Module &module,
       printNativeSpillReloadForwardSummary(spillForward, llvm::errs());
     }
   }
+  // 位于 spill/reload 前向之后、pre-scan/FunctionBuilder 之前：前向与局部 SSA 只按整宽整数建模寄存器访存。
+  (void)canonicalizeVectorRegisterAccesses(module, units);
 
   printLocalTiming("spill-forward", localSecondsSince(tPhase));
   tPhase = std::chrono::steady_clock::now();

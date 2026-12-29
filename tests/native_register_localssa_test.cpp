@@ -7,6 +7,7 @@
 #include "notdec-bin2llvm/passes/register/NativeRegisterInterfaceRewrite.h"
 
 #include "llvm/IR/InlineAsm.h"
+#include "llvm/IR/DerivedTypes.h"
 #include "llvm/Support/ModRef.h"
 #include "llvm/ADT/DenseSet.h"
 
@@ -16,6 +17,9 @@
 
 namespace notdec::bin2llvm {
 uint64_t canonicalizeRegisterPointerPhiLoads(
+    llvm::Module &module,
+    const std::map<llvm::GlobalVariable *, RegisterUnit> &units);
+uint64_t canonicalizeVectorRegisterAccesses(
     llvm::Module &module,
     const std::map<llvm::GlobalVariable *, RegisterUnit> &units);
 
@@ -14187,6 +14191,996 @@ bool testIndirectCrossGapReachableSiblingReuseNotConsumedLocal() {
                    "module failed verifier after reachable sibling-reuse test");
 }
 
+uint64_t countRawGlobalLoadStores(const llvm::Module &module,
+                                  const llvm::GlobalVariable *global) {
+  uint64_t count = 0;
+  for (const llvm::Function &function : module) {
+    for (const llvm::Instruction &inst : llvm::instructions(function)) {
+      if (auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst)) {
+        if (load->getPointerOperand()->stripPointerCasts() == global) {
+          ++count;
+        }
+      } else if (auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+        if (store->getPointerOperand()->stripPointerCasts() == global) {
+          ++count;
+        }
+      }
+    }
+  }
+  return count;
+}
+
+bool valueDerivedFrom(llvm::Value *root, llvm::Value *target,
+                      unsigned budget = 128) {
+  llvm::SmallVector<llvm::Value *, 16> worklist{root};
+  llvm::SmallPtrSet<llvm::Value *, 16> seen;
+  while (!worklist.empty() && budget-- != 0) {
+    llvm::Value *value = worklist.pop_back_val();
+    if (value == nullptr || !seen.insert(value).second) {
+      continue;
+    }
+    if (value == target) {
+      return true;
+    }
+    auto *inst = llvm::dyn_cast<llvm::Instruction>(value);
+    if (inst == nullptr || llvm::isa<llvm::CallBase>(inst)) {
+      continue;
+    }
+    for (llvm::Value *operand : inst->operand_values()) {
+      worklist.push_back(operand);
+    }
+  }
+  return false;
+}
+
+llvm::Value *stripBitCastChain(llvm::Value *value) {
+  while (auto *cast = llvm::dyn_cast_or_null<llvm::BitCastInst>(value)) {
+    value = cast->getOperand(0);
+  }
+  return value;
+}
+
+bool testLocalVectorRegisterLoadStoreCanonicalization() {
+  llvm::LLVMContext context;
+  llvm::Module module("local-ssa-vector-register-access", context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAbi(module);
+  auto *i8Type = llvm::Type::getInt8Ty(context);
+  auto *i16Type = llvm::Type::getInt16Ty(context);
+  auto *i32Type = llvm::Type::getInt32Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *v4i16Type = llvm::FixedVectorType::get(i16Type, 4);
+  auto *v2i32Type = llvm::FixedVectorType::get(i32Type, 2);
+  llvm::GlobalVariable *mm2 = createRegisterGlobal(module, "MM2");
+  auto *sinkA = new llvm::GlobalVariable(
+      module, v2i32Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "vector_register_sink_a");
+  auto *sinkB = new llvm::GlobalVariable(
+      module, v2i32Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "vector_register_sink_b");
+  auto *sinkC = new llvm::GlobalVariable(
+      module, i8Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "vector_register_sink_c");
+
+  auto *functionType = llvm::FunctionType::get(
+      llvm::Type::getVoidTy(context), {v4i16Type, i64Type}, false);
+  llvm::Function *user = llvm::Function::Create(
+      functionType, llvm::GlobalValue::InternalLinkage,
+      "vector_register_user", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", user);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Value *v4 = user->getArg(0);
+  llvm::Value *wide = user->getArg(1);
+
+  // store <4 x i16> -> load <2 x i32>, no !notdec.register.access metadata.
+  builder.CreateStore(v4, mm2);
+  llvm::Value *vecLoad =
+      builder.CreateLoad(v2i32Type, mm2, "mm2.vec.load");
+  builder.CreateStore(vecLoad, sinkA);
+
+  // Mixed store i64 -> load <2 x i32>.
+  builder.CreateStore(wide, mm2);
+  llvm::Value *mixedLoad =
+      builder.CreateLoad(v2i32Type, mm2, "mm2.mixed.load");
+  builder.CreateStore(mixedLoad, sinkB);
+
+  // store <4 x i16> -> notdec.partial_read.i64.i8.
+  builder.CreateStore(v4, mm2);
+  llvm::Function *partialRead =
+      notdec::bin2llvm::getOrInsertNativeRegisterPartialRead(
+          module, mm2->getType(), i8Type, 64, 8);
+  llvm::Value *partial = builder.CreateCall(
+      partialRead, {mm2, llvm::ConstantInt::get(i64Type, 8)},
+      "mm2.partial");
+  builder.CreateStore(partial, sinkC);
+  builder.CreateRetVoid();
+
+  (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+
+  llvm::Function *rewritten = module.getFunction("vector_register_user");
+  bool ok = expect(rewritten != nullptr,
+                   "vector register user function missing");
+  if (rewritten == nullptr) {
+    return false;
+  }
+  llvm::GlobalVariable *remaining = module.getGlobalVariable("MM2");
+  uint64_t rawAccesses =
+      remaining == nullptr ? 0 : countRawGlobalLoadStores(module, remaining);
+  ok &= expect(rawAccesses == 0,
+               "vector register canonicalization left raw MM2 loads/stores");
+  bool residualPartial = false;
+  for (llvm::Instruction &inst : llvm::instructions(*rewritten)) {
+    auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+    if (call != nullptr && call->getCalledFunction() != nullptr &&
+        call->getCalledFunction()->getName().starts_with(
+            "notdec.partial_read.i64.i8")) {
+      residualPartial = true;
+    }
+  }
+  ok &= expect(!residualPartial,
+               "vector register partial_read was not folded into SSA");
+  llvm::Value *argV4 = rewritten->getArg(0);
+  llvm::Value *argWide = rewritten->getArg(1);
+  llvm::StoreInst *sinkAStore = findStoreToGlobal(*rewritten, sinkA);
+  llvm::StoreInst *sinkBStore = findStoreToGlobal(*rewritten, sinkB);
+  llvm::StoreInst *sinkCStore = findStoreToGlobal(*rewritten, sinkC);
+  ok &= expect(sinkAStore != nullptr, "vector register sink A store missing");
+  ok &= expect(sinkBStore != nullptr, "vector register sink B store missing");
+  ok &= expect(sinkCStore != nullptr, "vector register sink C store missing");
+  if (sinkAStore != nullptr) {
+    llvm::Value *value = sinkAStore->getValueOperand();
+    ok &= expect(valueDerivedFrom(value, argV4),
+                 "vector register sink A value does not flow from the "
+                 "<4 x i16> store");
+    ok &= expect(!valueDerivedFrom(value, argWide),
+                 "vector register sink A value unexpectedly flows from the "
+                 "i64 store");
+  }
+  if (sinkBStore != nullptr) {
+    llvm::Value *value = sinkBStore->getValueOperand();
+    ok &= expect(valueDerivedFrom(value, argWide),
+                 "vector register sink B value does not flow from the i64 "
+                 "store");
+    ok &= expect(!valueDerivedFrom(value, argV4),
+                 "vector register sink B value unexpectedly flows from the "
+                 "<4 x i16> store");
+  }
+  if (sinkCStore != nullptr) {
+    llvm::Value *value = sinkCStore->getValueOperand();
+    ok &= expect(value->getType() == i8Type,
+                 "vector register sink C value lost i8 type");
+    ok &= expect(valueDerivedFrom(value, argV4),
+                 "vector register partial read does not flow from the "
+                 "<4 x i16> store");
+    ok &= expect(!valueDerivedFrom(value, argWide),
+                 "vector register partial read unexpectedly flows from the "
+                 "i64 store");
+  }
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after vector register access test");
+}
+
+bool testLocalVectorRegisterCrossBlockPhi() {
+  llvm::LLVMContext context;
+  llvm::Module module("local-ssa-vector-register-phi", context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAbi(module);
+  auto *i16Type = llvm::Type::getInt16Ty(context);
+  auto *i32Type = llvm::Type::getInt32Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *v4i16Type = llvm::FixedVectorType::get(i16Type, 4);
+  auto *v2i32Type = llvm::FixedVectorType::get(i32Type, 2);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *mm2 = createRegisterGlobal(module, "MM2");
+  auto *sink = new llvm::GlobalVariable(
+      module, v2i32Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "vector_register_phi_sink");
+
+  auto *functionType = llvm::FunctionType::get(
+      llvm::Type::getVoidTy(context), {v4i16Type, i64Type}, false);
+  llvm::Function *user = llvm::Function::Create(
+      functionType, llvm::GlobalValue::InternalLinkage,
+      "vector_register_phi_user", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", user);
+  llvm::BasicBlock *left =
+      llvm::BasicBlock::Create(context, "left", user);
+  llvm::BasicBlock *right =
+      llvm::BasicBlock::Create(context, "right", user);
+  llvm::BasicBlock *merge =
+      llvm::BasicBlock::Create(context, "merge", user);
+  llvm::Value *v4 = user->getArg(0);
+  llvm::Value *wide = user->getArg(1);
+
+  llvm::IRBuilder<> builder(entry);
+  llvm::Value *conditionValue =
+      loadRegister(builder, rdi, "RDI", "phi.cond");
+  llvm::Value *condition = builder.CreateICmpNE(
+      conditionValue, llvm::ConstantInt::get(i64Type, 0));
+  builder.CreateCondBr(condition, left, right);
+
+  builder.SetInsertPoint(left);
+  builder.CreateStore(v4, mm2);
+  builder.CreateBr(merge);
+
+  builder.SetInsertPoint(right);
+  builder.CreateStore(wide, mm2);
+  builder.CreateBr(merge);
+
+  builder.SetInsertPoint(merge);
+  llvm::Value *loaded =
+      builder.CreateLoad(v2i32Type, mm2, "mm2.phi.load");
+  builder.CreateStore(loaded, sink);
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeLocalRegisterSSAOptions options;
+  options.RunStandardSimplification = false;
+  (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module, options);
+
+  llvm::Function *rewritten = module.getFunction("vector_register_phi_user");
+  bool ok = expect(rewritten != nullptr,
+                   "vector register phi user function missing");
+  if (rewritten == nullptr) {
+    return false;
+  }
+  llvm::GlobalVariable *remaining = module.getGlobalVariable("MM2");
+  uint64_t rawAccesses =
+      remaining == nullptr ? 0 : countRawGlobalLoadStores(module, remaining);
+  ok &= expect(rawAccesses == 0,
+               "cross-block vector register phi left raw MM2 loads/stores");
+  llvm::StoreInst *sinkStore = findStoreToGlobal(*rewritten, sink);
+  ok &= expect(sinkStore != nullptr,
+               "cross-block vector register sink store missing");
+  if (sinkStore != nullptr) {
+    llvm::Value *sinkValue = sinkStore->getValueOperand();
+    ok &= expect(sinkValue->getType() == v2i32Type,
+                 "cross-block vector register sink value lost <2 x i32> type");
+    auto *phi =
+        llvm::dyn_cast_or_null<llvm::PHINode>(stripBitCastChain(sinkValue));
+    ok &= expect(phi != nullptr && phi->getType() == i64Type,
+                 "cross-block vector register sink value is not a bitcast of "
+                 "an i64 PHI");
+    if (phi != nullptr) {
+      ok &= expect(phi->getParent() == merge,
+                   "cross-block vector register i64 PHI not in merge block");
+      if (phi->getParent() == merge) {
+        llvm::Value *leftIncoming = phi->getIncomingValueForBlock(left);
+        llvm::Value *rightIncoming = phi->getIncomingValueForBlock(right);
+        llvm::Value *argV4 = rewritten->getArg(0);
+        llvm::Value *argWide = rewritten->getArg(1);
+        ok &= expect(leftIncoming != nullptr &&
+                         valueDerivedFrom(leftIncoming, argV4) &&
+                         !valueDerivedFrom(leftIncoming, argWide),
+                     "left PHI incoming does not flow from the <4 x i16> "
+                     "store");
+        ok &= expect(rightIncoming != nullptr &&
+                         valueDerivedFrom(rightIncoming, argWide) &&
+                         !valueDerivedFrom(rightIncoming, argV4),
+                     "right PHI incoming does not flow from the i64 store");
+      }
+    }
+  }
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after vector register phi test");
+}
+
+bool testLocalVectorRegisterCanonicalizationNegativeCases() {
+  llvm::LLVMContext context;
+  llvm::Module module("local-ssa-vector-register-negative", context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAbi(module);
+  auto *i1Type = llvm::Type::getInt1Ty(context);
+  auto *i8Type = llvm::Type::getInt8Ty(context);
+  auto *i32Type = llvm::Type::getInt32Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  auto *v4i1Type = llvm::FixedVectorType::get(i1Type, 4);
+  auto *v2i32Type = llvm::FixedVectorType::get(i32Type, 2);
+  auto *v2ptrType = llvm::FixedVectorType::get(ptrType, 2);
+  llvm::GlobalVariable *mm2 = createRegisterGlobal(module, "MM2");
+  auto *sinkI1 = new llvm::GlobalVariable(
+      module, v4i1Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "vector_register_negative_i1_sink");
+  auto *sinkPtr = new llvm::GlobalVariable(
+      module, v2ptrType, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "vector_register_negative_ptr_sink");
+  auto *sinkI32 = new llvm::GlobalVariable(
+      module, v2i32Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "vector_register_negative_i32_sink");
+
+  llvm::Function *user = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false),
+      llvm::GlobalValue::InternalLinkage,
+      "vector_register_negative_user", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", user);
+  llvm::IRBuilder<> builder(entry);
+  llvm::LoadInst *i1Load =
+      builder.CreateLoad(v4i1Type, mm2, "mm2.i1.load");
+  builder.CreateStore(i1Load, sinkI1);
+  llvm::LoadInst *ptrLoad =
+      builder.CreateLoad(v2ptrType, mm2, "mm2.ptr.load");
+  builder.CreateStore(ptrLoad, sinkPtr);
+  llvm::Value *offsetGep = builder.CreateGEP(
+      i8Type, mm2, {builder.getInt64(4)}, "mm2.offset.gep");
+  llvm::LoadInst *gepLoad =
+      builder.CreateLoad(v2i32Type, offsetGep, "mm2.gep.load");
+  builder.CreateStore(gepLoad, sinkI32);
+  llvm::LoadInst *volatileLoad =
+      builder.CreateLoad(v2i32Type, mm2, "mm2.volatile.load");
+  volatileLoad->setVolatile(true);
+  builder.CreateStore(volatileLoad, sinkI32);
+  llvm::StoreInst *volatileStore = builder.CreateStore(
+      llvm::Constant::getNullValue(v2i32Type), mm2);
+  volatileStore->setVolatile(true);
+  llvm::LoadInst *atomicLoad =
+      builder.CreateLoad(v2i32Type, mm2, "mm2.atomic.load");
+  atomicLoad->setAtomic(llvm::AtomicOrdering::SequentiallyConsistent);
+  builder.CreateStore(atomicLoad, sinkI32);
+  llvm::StoreInst *atomicStore = builder.CreateStore(
+      llvm::Constant::getNullValue(v2i32Type), mm2);
+  atomicStore->setAtomic(llvm::AtomicOrdering::SequentiallyConsistent);
+  builder.CreateRetVoid();
+
+  auto countLoads = [&]() {
+    uint64_t count = 0;
+    for (const llvm::Instruction &inst : llvm::instructions(*user)) {
+      if (llvm::isa<llvm::LoadInst>(&inst)) {
+        ++count;
+      }
+    }
+    return count;
+  };
+  auto countStores = [&]() {
+    uint64_t count = 0;
+    for (const llvm::Instruction &inst : llvm::instructions(*user)) {
+      if (llvm::isa<llvm::StoreInst>(&inst)) {
+        ++count;
+      }
+    }
+    return count;
+  };
+  uint64_t loadsBefore = countLoads();
+  uint64_t storesBefore = countStores();
+
+  bool ok = verifyOk(module, "negative vector register input failed verifier");
+  notdec::bin2llvm::RegisterUnitMap units =
+      notdec::bin2llvm::collectRegisterUnits(module);
+  uint64_t rewritten =
+      notdec::bin2llvm::canonicalizeVectorRegisterAccesses(module, units);
+  ok &= expect(rewritten == 0,
+               "negative vector register accesses were unexpectedly rewritten");
+  ok &= verifyOk(module,
+                 "module failed verifier after negative vector register "
+                 "canonicalization");
+
+  uint64_t directMm2Loads = 0;
+  uint64_t directMm2Stores = 0;
+  uint64_t canonicalizedAccesses = 0;
+  uint64_t i1Loads = 0;
+  uint64_t ptrLoads = 0;
+  uint64_t gepLoads = 0;
+  uint64_t volatileLoads = 0;
+  uint64_t volatileStores = 0;
+  uint64_t atomicLoads = 0;
+  uint64_t atomicStores = 0;
+  for (const llvm::Instruction &inst : llvm::instructions(*user)) {
+    auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst);
+    auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst);
+    const llvm::Value *pointer =
+        load != nullptr ? load->getPointerOperand()
+                        : (store != nullptr ? store->getPointerOperand()
+                                            : nullptr);
+    if (pointer == nullptr) {
+      continue;
+    }
+    if (load != nullptr && load->getType() == i64Type) {
+      ++canonicalizedAccesses;
+    }
+    if (store != nullptr &&
+        store->getValueOperand()->getType() == i64Type) {
+      ++canonicalizedAccesses;
+    }
+    if (pointer->stripPointerCasts() == mm2) {
+      if (load != nullptr) {
+        ++directMm2Loads;
+        if (load->getType() == v4i1Type && !load->isVolatile() &&
+            !load->isAtomic()) {
+          ++i1Loads;
+        }
+        if (load->getType() == v2ptrType && !load->isVolatile() &&
+            !load->isAtomic()) {
+          ++ptrLoads;
+        }
+        if (load->getType() == v2i32Type) {
+          if (load->isVolatile()) {
+            ++volatileLoads;
+          }
+          if (load->isAtomic()) {
+            ++atomicLoads;
+          }
+        }
+      } else if (store != nullptr) {
+        ++directMm2Stores;
+        if (store->getValueOperand()->getType() == v2i32Type) {
+          if (store->isVolatile()) {
+            ++volatileStores;
+          }
+          if (store->isAtomic()) {
+            ++atomicStores;
+          }
+        }
+      }
+    }
+    if (load != nullptr && pointer == offsetGep) {
+      if (load->getType() == v2i32Type && !load->isVolatile() &&
+          !load->isAtomic()) {
+        ++gepLoads;
+      }
+    }
+  }
+  ok &= expect(countLoads() == loadsBefore,
+               "negative vector register canonicalization changed load count");
+  ok &= expect(countStores() == storesBefore,
+               "negative vector register canonicalization changed store "
+               "count");
+  ok &= expect(directMm2Loads == 4,
+               "negative direct MM2 load count changed");
+  ok &= expect(directMm2Stores == 2,
+               "negative direct MM2 store count changed");
+  ok &= expect(canonicalizedAccesses == 0,
+               "negative vector register accesses produced canonicalized "
+               "integer accesses");
+  ok &= expect(i1Loads == 1, "<4 x i1> vector load was canonicalized");
+  ok &= expect(ptrLoads == 1, "<2 x ptr> vector load was canonicalized");
+  ok &= expect(gepLoads == 1,
+               "non-zero-offset GEP vector load was canonicalized");
+  ok &= expect(volatileLoads == 1, "volatile vector load was canonicalized");
+  ok &= expect(volatileStores == 1,
+               "volatile vector store was canonicalized");
+  ok &= expect(atomicLoads == 1, "atomic vector load was canonicalized");
+  ok &= expect(atomicStores == 1, "atomic vector store was canonicalized");
+  return ok;
+}
+
+bool testLocalVectorRegisterAdditionalPositiveTypes() {
+  llvm::LLVMContext context;
+  llvm::Module module("local-ssa-vector-register-positive-types", context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAbi(module);
+  auto *i8Type = llvm::Type::getInt8Ty(context);
+  auto *floatType = llvm::Type::getFloatTy(context);
+  auto *voidType = llvm::Type::getVoidTy(context);
+  auto *v8i8Type = llvm::FixedVectorType::get(i8Type, 8);
+  auto *v2f32Type = llvm::FixedVectorType::get(floatType, 2);
+  llvm::GlobalVariable *mm2 = createRegisterGlobal(module, "MM2");
+  auto *sinkI8 = new llvm::GlobalVariable(
+      module, v8i8Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "vector_register_i8_sink");
+  auto *sinkFloat = new llvm::GlobalVariable(
+      module, v2f32Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "vector_register_float_sink");
+
+  auto *functionType =
+      llvm::FunctionType::get(voidType, {v8i8Type, v2f32Type}, false);
+  llvm::Function *user = llvm::Function::Create(
+      functionType, llvm::GlobalValue::InternalLinkage,
+      "vector_register_positive_user", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", user);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Value *bytes = user->getArg(0);
+  llvm::Value *floats = user->getArg(1);
+
+  builder.CreateStore(bytes, mm2);
+  llvm::Value *loadedBytes =
+      builder.CreateLoad(v8i8Type, mm2, "mm2.i8.load");
+  builder.CreateStore(loadedBytes, sinkI8);
+
+  builder.CreateStore(floats, mm2);
+  llvm::Value *loadedFloats =
+      builder.CreateLoad(v2f32Type, mm2, "mm2.float.load");
+  builder.CreateStore(loadedFloats, sinkFloat);
+  builder.CreateRetVoid();
+
+  (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+
+  llvm::Function *rewritten =
+      module.getFunction("vector_register_positive_user");
+  bool ok = expect(rewritten != nullptr,
+                   "vector register positive type user function missing");
+  if (rewritten == nullptr) {
+    return false;
+  }
+  llvm::GlobalVariable *remaining = module.getGlobalVariable("MM2");
+  uint64_t rawAccesses =
+      remaining == nullptr ? 0 : countRawGlobalLoadStores(module, remaining);
+  ok &= expect(rawAccesses == 0,
+               "positive vector register types left raw MM2 loads/stores");
+  llvm::Value *argBytes = rewritten->getArg(0);
+  llvm::Value *argFloats = rewritten->getArg(1);
+  llvm::StoreInst *i8Store = findStoreToGlobal(*rewritten, sinkI8);
+  llvm::StoreInst *floatStore = findStoreToGlobal(*rewritten, sinkFloat);
+  ok &= expect(i8Store != nullptr, "<8 x i8> sink store missing");
+  ok &= expect(floatStore != nullptr, "<2 x float> sink store missing");
+  if (i8Store != nullptr) {
+    llvm::Value *value = i8Store->getValueOperand();
+    ok &= expect(value->getType() == v8i8Type,
+                 "<8 x i8> sink value lost its vector type");
+    ok &= expect(valueDerivedFrom(value, argBytes) &&
+                     !valueDerivedFrom(value, argFloats),
+                 "<8 x i8> sink value does not flow from the <8 x i8> store");
+  }
+  if (floatStore != nullptr) {
+    llvm::Value *value = floatStore->getValueOperand();
+    ok &= expect(value->getType() == v2f32Type,
+                 "<2 x float> sink value lost its vector type");
+    ok &= expect(valueDerivedFrom(value, argFloats) &&
+                     !valueDerivedFrom(value, argBytes),
+                 "<2 x float> sink value does not flow from the <2 x float> "
+                 "store");
+  }
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after positive vector register "
+                   "type test");
+}
+
+bool testLocalVectorRegisterMetadataSafety() {
+  llvm::LLVMContext context;
+  llvm::Module module("local-ssa-vector-register-metadata", context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAbi(module);
+  auto *i32Type = llvm::Type::getInt32Ty(context);
+  auto *floatType = llvm::Type::getFloatTy(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *v2i32Type = llvm::FixedVectorType::get(i32Type, 2);
+  auto *v2f32Type = llvm::FixedVectorType::get(floatType, 2);
+  llvm::GlobalVariable *mm2 = createRegisterGlobal(module, "MM2");
+  auto *rangeSink = new llvm::GlobalVariable(
+      module, v2i32Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "vector_metadata_range_sink");
+  auto *fpmathSink = new llvm::GlobalVariable(
+      module, v2f32Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "vector_metadata_fpmath_sink");
+
+  llvm::Function *rangeUser = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false),
+      llvm::GlobalValue::InternalLinkage,
+      "vector_metadata_range_user", module);
+  llvm::BasicBlock *rangeEntry =
+      llvm::BasicBlock::Create(context, "entry", rangeUser);
+  llvm::IRBuilder<> rangeBuilder(rangeEntry);
+  llvm::LoadInst *rangeLoad =
+      rangeBuilder.CreateLoad(v2i32Type, mm2, "mm2.range.load");
+  llvm::Metadata *rangeFields[] = {
+      llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(i32Type, 0)),
+      llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(i32Type, 100)),
+  };
+  rangeLoad->setMetadata(llvm::LLVMContext::MD_range,
+                         llvm::MDNode::get(context, rangeFields));
+  llvm::MDNode *rangeAccess = registerAccessMetadata(context, "MM2", 8);
+  rangeLoad->setMetadata("notdec.register.access", rangeAccess);
+  rangeBuilder.CreateStore(rangeLoad, rangeSink);
+  rangeBuilder.CreateRetVoid();
+
+  llvm::Function *fpmathUser = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false),
+      llvm::GlobalValue::InternalLinkage,
+      "vector_metadata_fpmath_user", module);
+  llvm::BasicBlock *fpmathEntry =
+      llvm::BasicBlock::Create(context, "entry", fpmathUser);
+  llvm::IRBuilder<> fpmathBuilder(fpmathEntry);
+  llvm::LoadInst *fpmathLoad =
+      fpmathBuilder.CreateLoad(v2f32Type, mm2, "mm2.fpmath.load");
+  llvm::Metadata *fpmathFields[] = {llvm::ConstantAsMetadata::get(
+      llvm::ConstantFP::get(floatType, 4.0))};
+  fpmathLoad->setMetadata(llvm::LLVMContext::MD_fpmath,
+                          llvm::MDNode::get(context, fpmathFields));
+  llvm::MDNode *fpmathAccess = registerAccessMetadata(context, "MM2", 8);
+  fpmathLoad->setMetadata("notdec.register.access", fpmathAccess);
+  fpmathBuilder.CreateStore(fpmathLoad, fpmathSink);
+  fpmathBuilder.CreateRetVoid();
+
+  bool ok = verifyOk(module, "vector metadata input module failed verifier");
+  notdec::bin2llvm::RegisterUnitMap units =
+      notdec::bin2llvm::collectRegisterUnits(module);
+  uint64_t rewritten =
+      notdec::bin2llvm::canonicalizeVectorRegisterAccesses(module, units);
+  ok &= expect(rewritten == 2,
+               "vector metadata canonicalization did not rewrite both loads");
+  ok &= verifyOk(
+      module,
+      "module failed verifier after vector metadata canonicalization");
+
+  uint64_t rawVectorLoads = 0;
+  uint64_t canonicalizedLoads = 0;
+  bool sawRangeAccess = false;
+  bool sawFpmathAccess = false;
+  bool unsafeRangeMetadata = false;
+  bool unsafeFpmathMetadata = false;
+  for (llvm::Function &function : module) {
+    for (llvm::Instruction &inst : llvm::instructions(function)) {
+      auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst);
+      if (load == nullptr || load->getPointerOperand() != mm2) {
+        continue;
+      }
+      if (llvm::isa<llvm::FixedVectorType>(load->getType())) {
+        ++rawVectorLoads;
+        continue;
+      }
+      if (load->getType() == i64Type) {
+        ++canonicalizedLoads;
+        if (load->getMetadata(llvm::LLVMContext::MD_range) != nullptr) {
+          unsafeRangeMetadata = true;
+        }
+        if (load->getMetadata(llvm::LLVMContext::MD_fpmath) != nullptr) {
+          unsafeFpmathMetadata = true;
+        }
+        if (load->getMetadata("notdec.register.access") == rangeAccess) {
+          sawRangeAccess = true;
+        }
+        if (load->getMetadata("notdec.register.access") == fpmathAccess) {
+          sawFpmathAccess = true;
+        }
+      }
+    }
+  }
+  ok &= expect(rawVectorLoads == 0,
+               "vector metadata canonicalization left raw vector loads");
+  ok &= expect(canonicalizedLoads == 2,
+               "vector metadata canonicalization did not produce i64 loads");
+  ok &= expect(!unsafeRangeMetadata,
+               "!range metadata leaked onto canonicalized integer load");
+  ok &= expect(!unsafeFpmathMetadata,
+               "!fpmath metadata leaked onto canonicalized integer load");
+  ok &= expect(sawRangeAccess,
+               "!notdec.register.access metadata lost on !range vector load");
+  ok &= expect(sawFpmathAccess,
+               "!notdec.register.access metadata lost on !fpmath vector load");
+  return ok;
+}
+
+bool testLocalVectorRegisterPointerPhiAndSelectLoads() {
+  llvm::LLVMContext context;
+  llvm::Module module("local-ssa-vector-register-pointer", context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAbi(module);
+  auto *i32Type = llvm::Type::getInt32Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  auto *voidType = llvm::Type::getVoidTy(context);
+  auto *v2i32Type = llvm::FixedVectorType::get(i32Type, 2);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *mm2 = createRegisterGlobal(module, "MM2");
+  llvm::GlobalVariable *mm3 = createRegisterGlobal(module, "MM3");
+  auto *phiSink = new llvm::GlobalVariable(
+      module, v2i32Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "vector_register_pointer_phi_sink");
+  auto *selectSink = new llvm::GlobalVariable(
+      module, v2i32Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "vector_register_pointer_select_sink");
+
+  {
+    llvm::Function *user = llvm::Function::Create(
+        llvm::FunctionType::get(voidType, {}, false),
+        llvm::GlobalValue::InternalLinkage,
+        "vector_register_pointer_phi_user", module);
+    llvm::BasicBlock *entry =
+        llvm::BasicBlock::Create(context, "entry", user);
+    llvm::BasicBlock *left =
+        llvm::BasicBlock::Create(context, "left", user);
+    llvm::BasicBlock *right =
+        llvm::BasicBlock::Create(context, "right", user);
+    llvm::BasicBlock *merge =
+        llvm::BasicBlock::Create(context, "merge", user);
+    llvm::IRBuilder<> builder(entry);
+    llvm::Value *condValue =
+        loadRegister(builder, rdi, "RDI", "ptr.phi.cond");
+    llvm::Value *cond = builder.CreateICmpNE(
+        condValue, llvm::ConstantInt::get(i64Type, 0));
+    builder.CreateCondBr(cond, left, right);
+    builder.SetInsertPoint(left);
+    builder.CreateBr(merge);
+    builder.SetInsertPoint(right);
+    builder.CreateBr(merge);
+    builder.SetInsertPoint(merge);
+    llvm::PHINode *pointerPhi =
+        builder.CreatePHI(ptrType, 2, "vector.pointer.phi");
+    pointerPhi->addIncoming(mm2, left);
+    pointerPhi->addIncoming(mm3, right);
+    llvm::LoadInst *load = builder.CreateAlignedLoad(
+        v2i32Type, pointerPhi, llvm::Align(4), "mm2.vector.phi.load");
+    builder.CreateStore(load, phiSink);
+    builder.CreateRetVoid();
+  }
+
+  {
+    llvm::Function *user = llvm::Function::Create(
+        llvm::FunctionType::get(voidType, {}, false),
+        llvm::GlobalValue::InternalLinkage,
+        "vector_register_pointer_select_user", module);
+    llvm::BasicBlock *entry =
+        llvm::BasicBlock::Create(context, "entry", user);
+    llvm::IRBuilder<> builder(entry);
+    llvm::Value *condValue =
+        loadRegister(builder, rdi, "RDI", "ptr.select.cond");
+    llvm::Value *cond = builder.CreateICmpNE(
+        condValue, llvm::ConstantInt::get(i64Type, 0));
+    llvm::Value *pointerSelect =
+        builder.CreateSelect(cond, mm2, mm3, "vector.pointer.select");
+    llvm::LoadInst *load = builder.CreateAlignedLoad(
+        v2i32Type, pointerSelect, llvm::Align(4),
+        "mm2.vector.select.load");
+    builder.CreateStore(load, selectSink);
+    builder.CreateRetVoid();
+  }
+
+  bool ok = verifyOk(module, "pointer vector register input failed verifier");
+  notdec::bin2llvm::RegisterUnitMap units =
+      notdec::bin2llvm::collectRegisterUnits(module);
+  uint64_t rewritten =
+      notdec::bin2llvm::canonicalizeVectorRegisterAccesses(module, units);
+  ok &= expect(rewritten == 2,
+               "pointer PHI/select vector register loads were not rewritten");
+  ok &= verifyOk(
+      module,
+      "module failed verifier after pointer PHI/select vector register "
+      "canonicalization");
+
+  llvm::Function *phiUser =
+      module.getFunction("vector_register_pointer_phi_user");
+  llvm::Function *selectUser =
+      module.getFunction("vector_register_pointer_select_user");
+  ok &= expect(phiUser != nullptr && selectUser != nullptr,
+               "pointer vector register user functions missing");
+  if (phiUser != nullptr) {
+    ok &= expect(!hasLoadFromPhiPointer(*phiUser),
+                 "vector pointer PHI load was not split into direct register "
+                 "loads");
+  }
+  if (selectUser != nullptr) {
+    bool hasLoadFromSelectPointer = false;
+    for (const llvm::Instruction &inst : llvm::instructions(*selectUser)) {
+      auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst);
+      if (load != nullptr &&
+          llvm::isa<llvm::SelectInst>(load->getPointerOperand())) {
+        hasLoadFromSelectPointer = true;
+      }
+    }
+    ok &= expect(!hasLoadFromSelectPointer,
+                 "vector pointer select load was not split into direct "
+                 "register loads");
+  }
+  uint64_t rawVectorLoads = 0;
+  uint64_t mm2I64Loads = 0;
+  uint64_t mm3I64Loads = 0;
+  for (llvm::Function *function : {phiUser, selectUser}) {
+    if (function == nullptr) {
+      continue;
+    }
+    for (const llvm::Instruction &inst : llvm::instructions(*function)) {
+      auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst);
+      if (load == nullptr) {
+        continue;
+      }
+      if (llvm::isa<llvm::FixedVectorType>(load->getType())) {
+        ++rawVectorLoads;
+      }
+      if (load->getType() == i64Type) {
+        if (load->getPointerOperand()->stripPointerCasts() == mm2) {
+          ++mm2I64Loads;
+        }
+        if (load->getPointerOperand()->stripPointerCasts() == mm3) {
+          ++mm3I64Loads;
+        }
+      }
+    }
+  }
+  ok &= expect(rawVectorLoads == 0,
+               "pointer PHI/select vector register canonicalization left raw "
+               "vector loads");
+  ok &= expect(mm2I64Loads >= 1 && mm3I64Loads >= 1,
+               "pointer PHI/select vector loads did not split into "
+               "per-register i64 loads");
+  return ok;
+}
+
+// 负例：混合寄存器全局与 RAM 指针的 select 上的向量 load 必须保持原样，
+// 否则会把 RAM 分支误当成寄存器全局访问。
+bool testLocalVectorRegisterMixedPointerSelectRejected() {
+  llvm::LLVMContext context;
+  llvm::Module module("local-ssa-vector-register-mixed-select", context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAbi(module);
+  auto *i32Type = llvm::Type::getInt32Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *v2i32Type = llvm::FixedVectorType::get(i32Type, 2);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *mm2 = createRegisterGlobal(module, "MM2");
+  auto *sink = new llvm::GlobalVariable(
+      module, v2i32Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "vector_register_mixed_select_sink");
+
+  llvm::Function *user = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false),
+      llvm::GlobalValue::InternalLinkage,
+      "vector_register_mixed_select_user", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", user);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Value *condValue =
+      loadRegister(builder, rdi, "RDI", "mixed.select.cond");
+  llvm::Value *cond = builder.CreateICmpNE(
+      condValue, llvm::ConstantInt::get(i64Type, 0));
+  llvm::AllocaInst *ramPtr =
+      builder.CreateAlloca(i64Type, nullptr, "ramPtr");
+  llvm::Value *pointerSelect =
+      builder.CreateSelect(cond, mm2, ramPtr, "vector.mixed.select");
+  llvm::LoadInst *load = builder.CreateAlignedLoad(
+      v2i32Type, pointerSelect, llvm::Align(4),
+      "mm2.mixed.select.vector.load");
+  builder.CreateStore(load, sink);
+  builder.CreateRetVoid();
+
+  bool ok =
+      verifyOk(module, "mixed register/RAM select input failed verifier");
+  notdec::bin2llvm::RegisterUnitMap units =
+      notdec::bin2llvm::collectRegisterUnits(module);
+  uint64_t rewritten =
+      notdec::bin2llvm::canonicalizeVectorRegisterAccesses(module, units);
+  ok &= expect(rewritten == 0,
+               "mixed register/RAM pointer select vector load was "
+               "unexpectedly rewritten");
+  ok &= verifyOk(module,
+                 "module failed verifier after mixed register/RAM pointer "
+                 "select negative test");
+
+  llvm::Function *rewrittenUser =
+      module.getFunction("vector_register_mixed_select_user");
+  ok &= expect(rewrittenUser != nullptr,
+               "mixed register/RAM select user function missing");
+  if (rewrittenUser != nullptr) {
+    uint64_t vectorLoads = 0;
+    uint64_t unexpectedI64Loads = 0;
+    for (const llvm::Instruction &inst : llvm::instructions(*rewrittenUser)) {
+      auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst);
+      if (load == nullptr) {
+        continue;
+      }
+      if (load->getType() == v2i32Type) {
+        ++vectorLoads;
+      } else if (load->getType() == i64Type &&
+                 load->getPointerOperand()->stripPointerCasts() != rdi) {
+        ++unexpectedI64Loads;
+      }
+    }
+    ok &= expect(vectorLoads == 1,
+                 "mixed register/RAM pointer select <2 x i32> load was "
+                 "removed");
+    ok &= expect(unexpectedI64Loads == 0,
+                 "mixed register/RAM pointer select produced an i64 load");
+    llvm::StoreInst *sinkStore =
+        findStoreToGlobal(*rewrittenUser, sink);
+    ok &= expect(sinkStore != nullptr,
+                 "mixed register/RAM select sink store missing");
+    if (sinkStore != nullptr) {
+      auto *storedLoad =
+          llvm::dyn_cast<llvm::LoadInst>(sinkStore->getValueOperand());
+      ok &= expect(
+          storedLoad != nullptr && storedLoad->getType() == v2i32Type &&
+              llvm::isa<llvm::SelectInst>(storedLoad->getPointerOperand()),
+          "mixed register/RAM pointer select load was not left untouched");
+    }
+  }
+  return ok;
+}
+
+// 负例：混合寄存器全局与 RAM 指针的 phi 上的向量 load 必须保持原样。
+bool testLocalVectorRegisterMixedPointerPhiRejected() {
+  llvm::LLVMContext context;
+  llvm::Module module("local-ssa-vector-register-mixed-phi", context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAbi(module);
+  auto *i32Type = llvm::Type::getInt32Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  auto *voidType = llvm::Type::getVoidTy(context);
+  auto *v2i32Type = llvm::FixedVectorType::get(i32Type, 2);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *mm2 = createRegisterGlobal(module, "MM2");
+  auto *sink = new llvm::GlobalVariable(
+      module, v2i32Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "vector_register_mixed_phi_sink");
+
+  llvm::Function *user = llvm::Function::Create(
+      llvm::FunctionType::get(voidType, {}, false),
+      llvm::GlobalValue::InternalLinkage,
+      "vector_register_mixed_phi_user", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", user);
+  llvm::BasicBlock *left =
+      llvm::BasicBlock::Create(context, "left", user);
+  llvm::BasicBlock *right =
+      llvm::BasicBlock::Create(context, "right", user);
+  llvm::BasicBlock *merge =
+      llvm::BasicBlock::Create(context, "merge", user);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Value *condValue =
+      loadRegister(builder, rdi, "RDI", "mixed.phi.cond");
+  llvm::Value *cond = builder.CreateICmpNE(
+      condValue, llvm::ConstantInt::get(i64Type, 0));
+  llvm::AllocaInst *ramPtr =
+      builder.CreateAlloca(i64Type, nullptr, "ramPtr");
+  builder.CreateCondBr(cond, left, right);
+  builder.SetInsertPoint(left);
+  builder.CreateBr(merge);
+  builder.SetInsertPoint(right);
+  builder.CreateBr(merge);
+  builder.SetInsertPoint(merge);
+  llvm::PHINode *pointerPhi =
+      builder.CreatePHI(ptrType, 2, "vector.mixed.phi");
+  pointerPhi->addIncoming(mm2, left);
+  pointerPhi->addIncoming(ramPtr, right);
+  llvm::LoadInst *load = builder.CreateAlignedLoad(
+      v2i32Type, pointerPhi, llvm::Align(4),
+      "mm2.mixed.phi.vector.load");
+  builder.CreateStore(load, sink);
+  builder.CreateRetVoid();
+
+  bool ok = verifyOk(module, "mixed register/RAM phi input failed verifier");
+  notdec::bin2llvm::RegisterUnitMap units =
+      notdec::bin2llvm::collectRegisterUnits(module);
+  uint64_t rewritten =
+      notdec::bin2llvm::canonicalizeVectorRegisterAccesses(module, units);
+  ok &= expect(rewritten == 0,
+               "mixed register/RAM pointer phi vector load was unexpectedly "
+               "rewritten");
+  ok &= verifyOk(module,
+                 "module failed verifier after mixed register/RAM pointer "
+                 "phi negative test");
+
+  llvm::Function *rewrittenUser =
+      module.getFunction("vector_register_mixed_phi_user");
+  ok &= expect(rewrittenUser != nullptr,
+               "mixed register/RAM phi user function missing");
+  if (rewrittenUser != nullptr) {
+    uint64_t vectorLoads = 0;
+    uint64_t unexpectedI64Loads = 0;
+    for (const llvm::Instruction &inst : llvm::instructions(*rewrittenUser)) {
+      auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst);
+      if (load == nullptr) {
+        continue;
+      }
+      if (load->getType() == v2i32Type) {
+        ++vectorLoads;
+      } else if (load->getType() == i64Type &&
+                 load->getPointerOperand()->stripPointerCasts() != rdi) {
+        ++unexpectedI64Loads;
+      }
+    }
+    ok &= expect(vectorLoads == 1,
+                 "mixed register/RAM pointer phi <2 x i32> load was removed");
+    ok &= expect(unexpectedI64Loads == 0,
+                 "mixed register/RAM pointer phi produced an i64 load");
+    llvm::StoreInst *sinkStore = findStoreToGlobal(*rewrittenUser, sink);
+    ok &= expect(sinkStore != nullptr,
+                 "mixed register/RAM phi sink store missing");
+    if (sinkStore != nullptr) {
+      auto *storedLoad =
+          llvm::dyn_cast<llvm::LoadInst>(sinkStore->getValueOperand());
+      ok &= expect(
+          storedLoad != nullptr && storedLoad->getType() == v2i32Type &&
+              llvm::isa<llvm::PHINode>(storedLoad->getPointerOperand()),
+          "mixed register/RAM pointer phi load was not left untouched");
+    }
+  }
+  return ok;
+}
+
 } // namespace
 
 int main() {
@@ -14331,5 +15325,13 @@ int main() {
   ok &= testKnownVarArgTailKeepsIndependentComputedValue();
   ok &= testEndAlignedNarrowPartialReadCoveringPrecision();
   ok &= testEndAlignedNarrowReadAfterPartialWriteRange();
+  ok &= testLocalVectorRegisterLoadStoreCanonicalization();
+  ok &= testLocalVectorRegisterCrossBlockPhi();
+  ok &= testLocalVectorRegisterCanonicalizationNegativeCases();
+  ok &= testLocalVectorRegisterAdditionalPositiveTypes();
+  ok &= testLocalVectorRegisterMetadataSafety();
+  ok &= testLocalVectorRegisterPointerPhiAndSelectLoads();
+  ok &= testLocalVectorRegisterMixedPointerSelectRejected();
+  ok &= testLocalVectorRegisterMixedPointerPhiRejected();
   return ok ? 0 : 1;
 }
