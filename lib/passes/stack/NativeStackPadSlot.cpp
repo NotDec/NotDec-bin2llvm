@@ -8,9 +8,11 @@
 #include "notdec-bin2llvm/abi/NativeAbi.h"
 #include "notdec-bin2llvm/abi/NativeExternalPrototype.h"
 #include "notdec-bin2llvm/passes/stack/NativeStackAddress.h"
+#include "notdec-bin2llvm/passes/vararg/NativeVarArgRewrite.h"
 
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/CFG.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DataLayout.h"
@@ -147,6 +149,8 @@ struct CalleeStackInfo {
   bool Escaped = false;
   // 帧指针折叠之后仍有无法解析且可能进入栈实参区的访存，D 只是一部分。
   bool Incomplete = false;
+  // Known && !Variadic && !Escaped && !Incomplete：静态读集已经证明是精确上界。
+  bool ExactUpperBound = false;
   // 零栈偏移的纯尾调用目标：(callee, 尾跳点的 SP 相对 entry_sp 的偏移)。
   // 本函数没有调整栈帧时，callee 读的栈实参就是本函数读的栈实参，
   // 所以 D 要取两者的并集。
@@ -1592,9 +1596,7 @@ bool rbpValueReachesStackArguments(const RbpReachingValue &value,
   return false;
 }
 
-// pre-frame 变参检测：AL 测试（partial_read.i64.i8(@RAX,0)）或
-// 连续保存 RDI..R9 的 register save area。pad stage 在 NativeVarArgRewrite
-// 之前，!notdec.vararg 还不存在，所以需要这个前置信号。
+// x86-64 SysV GP 实参寄存器下标（供外部调用 clobber 判定等复用）。
 int gpArgIndex(llvm::StringRef name) {
   static const llvm::StringRef names[] = {"RDI", "RSI", "RDX",
                                           "RCX", "R8",  "R9"};
@@ -1613,189 +1615,343 @@ llvm::Value *stripValueCasts(llvm::Value *value) {
   return value;
 }
 
-bool isPreFrameVarArg(llvm::Function &function,
-                      NativeStackAddressAnalysis &addresses) {
-  bool hasAlTest = false;
-  bool hasVaStart = false;
-  std::map<int64_t, std::set<int>> saveGroups;
-  for (llvm::Instruction &inst : llvm::instructions(function)) {
-    if (auto *call = llvm::dyn_cast<llvm::CallBase>(&inst)) {
-      const llvm::Function *called = call->getCalledFunction();
-      if (called != nullptr && called->getName() == "llvm.va_start") {
-        hasVaStart = true;
-      }
-      std::optional<NativeRegisterPartialReadInfo> read =
-          parseNativeRegisterPartialRead(*call);
-      if (read && read->Global != nullptr &&
-          read->Global->getName() == "RAX" && read->ReadWidth == 8) {
-        hasAlTest = true;
-      }
-    }
-    auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst);
-    if (store == nullptr ||
-        !store->getValueOperand()->getType()->isIntegerTy(64)) {
-      continue;
-    }
-    auto *load = llvm::dyn_cast<llvm::LoadInst>(
-        stripValueCasts(store->getValueOperand()));
-    if (load == nullptr || !load->hasOneUse()) {
-      continue;
-    }
-    auto *global = llvm::dyn_cast<llvm::GlobalVariable>(
-        load->getPointerOperand()->stripPointerCasts());
-    if (global == nullptr) {
-      continue;
-    }
-    int index = gpArgIndex(global->getName());
-    if (index < 0) {
-      continue;
-    }
-    std::optional<NativeStackAddress> address =
-        addresses.addressForPointer(store->getPointerOperand());
-    if (!address || address->Kind != NativeStackAddressKind::EntryStackPointer) {
-      continue;
-    }
-    int64_t base = address->Offset - 8 * index;
-    if (base >= 0) {
-      continue;
-    }
-    saveGroups[base].insert(index);
-  }
-  bool hasSaveArea = false;
-  for (const auto &[base, indices] : saveGroups) {
-    (void)base;
-    if (indices.size() >= 2) {
-      hasSaveArea = true;
-      break;
-    }
-  }
-
-  // XMM 变参序言保存区：0 个 GP 寄存器 spill、只在 AL 非零时保存
-  // xmm0.. 的 Clang 22 形态（如 hostid 的 FUN_2890：6 个固定 GP 实参 +
-  // 1 个固定栈实参，GP 保存区为空）没有 GP 保存组，va_list 常量对也可能
-  // 不以 i32 常量 store 出现。用 (AL 测试 + 至少 4 个 XMM 寄存器按
-  // 16 字节步长存进同一段栈保存区) 识别这类 XMM-only 变参序言。
-  auto xmmIndexOf = [](llvm::StringRef name) -> int {
-    llvm::StringRef prefix;
-    if (name.starts_with("ZMM")) {
-      prefix = "ZMM";
-    } else if (name.starts_with("XMM")) {
-      prefix = "XMM";
-    } else {
-      return -1;
-    }
-    llvm::StringRef suffix = name.drop_front(prefix.size());
-    if (suffix.empty() ||
-        suffix.find_first_not_of("0123456789") != llvm::StringRef::npos) {
-      return -1;
-    }
-    unsigned index = 0;
-    if (suffix.getAsInteger(10, index) || index > 15) {
-      return -1;
-    }
-    return static_cast<int>(index);
-  };
-  std::map<int64_t, std::set<int>> xmmSaveGroups;
-  for (llvm::Instruction &inst : llvm::instructions(function)) {
-    auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst);
-    if (store == nullptr) {
-      continue;
-    }
-    llvm::Value *value = stripValueCasts(store->getValueOperand());
-    int index = -1;
-    if (auto *load = llvm::dyn_cast<llvm::LoadInst>(value)) {
-      if (!isRegisterGlobal(load->getPointerOperand())) {
-        continue;
-      }
-      index = xmmIndexOf(registerNameOf(load->getPointerOperand()));
-    } else if (auto *call = llvm::dyn_cast<llvm::CallBase>(value)) {
-      std::optional<NativeRegisterPartialReadInfo> read =
-          parseNativeRegisterPartialRead(*call);
-      if (!read || read->Global == nullptr) {
-        continue;
-      }
-      index = xmmIndexOf(registerNameOf(read->Global));
-    } else {
-      continue;
-    }
-    if (index < 0) {
-      continue;
-    }
-    std::optional<NativeStackAddress> address =
-        addresses.addressForPointer(store->getPointerOperand());
-    if (!address || address->Kind != NativeStackAddressKind::EntryStackPointer) {
-      continue;
-    }
-    int64_t base = address->Offset - 16 * index;
-    if (base >= 0) {
-      continue;
-    }
-    xmmSaveGroups[base].insert(index);
-  }
-  bool hasXmmSaveArea = false;
-  for (const auto &[base, indices] : xmmSaveGroups) {
-    (void)base;
-    if (indices.size() >= 4) {
-      hasXmmSaveArea = true;
-      break;
-    }
-  }
-
-  // va_list 初始化：同一段槽上相邻的 i32 常量
-  //   gp_offset = 8k (0..48), fp_offset = 48 + 16m (>=48)
-  // 这是编译器 LowerVASTART 的固定形状，比 AL 测试更精确。
-  std::map<int64_t, uint64_t> i32Stores;
-  for (llvm::Instruction &inst : llvm::instructions(function)) {
-    auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst);
-    if (store == nullptr ||
-        !store->getValueOperand()->getType()->isIntegerTy(32)) {
-      continue;
-    }
-    auto *constant =
-        llvm::dyn_cast<llvm::ConstantInt>(store->getValueOperand());
-    if (constant == nullptr) {
-      continue;
-    }
-    std::optional<NativeStackAddress> address =
-        addresses.addressForPointer(store->getPointerOperand());
-    if (!address || address->Kind != NativeStackAddressKind::EntryStackPointer ||
-        address->Offset >= 0) {
-      continue;
-    }
-    i32Stores[address->Offset] = constant->getZExtValue();
-  }
-  bool hasVaListPair = false;
-  for (const auto &[offset, gp] : i32Stores) {
-    auto next = i32Stores.find(offset + 4);
-    if (next == i32Stores.end()) {
-      continue;
-    }
-    uint64_t fp = next->second;
-    if (gp <= 48 && gp % 8 == 0 && fp >= 48 && (fp - 48) % 16 == 0) {
-      hasVaListPair = true;
-      break;
-    }
-  }
-  return hasVaStart ||
-         (hasVaListPair && (hasSaveArea || hasAlTest)) ||
-         (hasAlTest && hasXmmSaveArea);
-}
-
 // D = callee 实际会读的栈字节数（从 entry_sp + StackShift 起算）。
 // 用“读到的最高偏移 + size - StackShift”当下界：删掉没人读的 store 是无害的
 // （SP 效果保留），所以下界足够安全；变参和栈地址逃逸才是不安全的情况。
+std::optional<uint64_t> externalPrototypeFixedStackBytesForPad(
+    const NativeExternalPrototype &proto) {
+  if (proto.VarArg || !proto.ParamSlots.empty()) {
+    return std::nullopt;
+  }
+  if (!proto.CallingConvention.empty() && proto.CallingConvention != "sysv" &&
+      proto.CallingConvention != "cdecl") {
+    return std::nullopt;
+  }
+  if (proto.TypedParams.empty()) {
+    // 没有类型表时无法排除 long double / 大结构体等显式栈参（即使
+    // FixedArgs <= 6 也可能落在栈上），只有零固定参数才能确定栈字节数为 0。
+    if (proto.FixedArgs == 0) {
+      return uint64_t{0};
+    }
+    return std::nullopt;
+  }
+  if (proto.TypedParams.size() != proto.FixedArgs) {
+    return std::nullopt;
+  }
+  uint64_t gpUsed = 0;
+  uint64_t xmmUsed = 0;
+  uint64_t stackBytes = 0;
+  for (const NativeExternalPrototype::ValueType type : proto.TypedParams) {
+    switch (type) {
+    case NativeExternalPrototype::ValueType::I8:
+    case NativeExternalPrototype::ValueType::I32:
+    case NativeExternalPrototype::ValueType::I64:
+    case NativeExternalPrototype::ValueType::PointerSized:
+      if (gpUsed < 6) {
+        ++gpUsed;
+      } else {
+        stackBytes += 8;
+      }
+      break;
+    case NativeExternalPrototype::ValueType::Float:
+    case NativeExternalPrototype::ValueType::Double:
+      if (xmmUsed < 8) {
+        ++xmmUsed;
+      } else {
+        stackBytes += 8;
+      }
+      break;
+    case NativeExternalPrototype::ValueType::LongDouble:
+      stackBytes = llvm::alignTo(stackBytes, 16);
+      stackBytes += 16;
+      break;
+    case NativeExternalPrototype::ValueType::Vector128:
+      if (xmmUsed < 8) {
+        ++xmmUsed;
+      } else {
+        stackBytes = llvm::alignTo(stackBytes, 16);
+        stackBytes += 16;
+      }
+      break;
+    }
+  }
+  return stackBytes;
+}
+
+// 函数级前向 @RSP 污点检查：起点为所有读 @RSP 的 LoadInst，以及
+// addressForIntegerValue 解析为 RelativeStackPointer 的指令；沿 SSA users()
+// 穿透 BinaryOperator / CastInst / PHINode / SelectInst / FreezeInst / GEP /
+// IntToPtr 做有界 BFS（上限 512 节点）。污点指针被 LoadInst 当作指针消费时，
+// 若 addressForPointer 不能解析成常量栈偏移（动态/下标 @RSP 读、循环 PHI
+// 指针）或解析成 RelativeStackPointer（对齐过的 SP 基址），就返回 true 由
+// 调用方标 Incomplete。不再区分负基址：add(EntrySP,-64)+add(rcx*8,80) 这类
+// 组合可能越界到栈实参区，必须保守拒绝。
+// 当污点值本身无法解析成常量栈地址（addressForIntegerValue 为 nullopt 或
+// RelativeStackPointer）且被 StoreInst 写入内存/任意寄存器（含 @RSP/@RBP）、
+// 被 ReturnInst 返回、被原子指令消费，或被非 llvm.dbg.*/llvm.lifetime.* 的
+// CallBase（含 notdec.partial_write.*）当实参消费时，同样返回 true 标
+// Incomplete：动态栈布局或栈派生地址已脱离静态读集（如 `sub %sp, %dyn;
+// store @RSP/@RBP`、`call helper(sp+idx)`）。已解析为常量 EntryStackPointer
+// 或 NativeFrame 的普通值不触发这些分支，避免误伤正常函数。
+// 队列超过预算仍未排空时同样返回 true；环路靠 visited 集合自然终止，不会把
+// 循环诱导变量当成安全。
+bool hasUnresolvedStackDerivedMemoryAccess(
+    llvm::Function &function, const NativeStackAddressAnalysis &addresses,
+    llvm::GlobalVariable *stackPointer, llvm::StringRef stackPointerName) {
+  constexpr size_t MaxTaintNodes = 512;
+  llvm::SmallVector<llvm::Value *, 32> worklist;
+  llvm::SmallPtrSet<llvm::Value *, 32> visited;
+  bool overflow = false;
+
+  auto isStackPointerLoad = [&](const llvm::Value *value) {
+    const auto *load = llvm::dyn_cast<llvm::LoadInst>(value);
+    if (load == nullptr) {
+      return false;
+    }
+    const llvm::Value *pointer = load->getPointerOperand()->stripPointerCasts();
+    if (stackPointer != nullptr && pointer == stackPointer) {
+      return true;
+    }
+    return !stackPointerName.empty() &&
+           registerNameOf(pointer) == stackPointerName;
+  };
+  auto enqueue = [&](llvm::Value *value) {
+    if (value == nullptr || llvm::isa<llvm::Constant>(value)) {
+      return;
+    }
+    if (visited.insert(value).second) {
+      worklist.push_back(value);
+      if (visited.size() > MaxTaintNodes) {
+        overflow = true;
+      }
+    }
+  };
+  auto isUnresolvedOrRelativeStackValue = [&](llvm::Value *value) {
+    std::optional<NativeStackAddress> address =
+        addresses.addressForIntegerValue(value);
+    // inttoptr(EntrySP + c) 是常量栈地址的指针形态：addressForIntegerValue
+    // 不递归 inttoptr，这里补一次 addressForPointer，避免把正常本地栈指针
+    // 传给调用误判成未解析污点；动态下标 inttoptr 仍解析失败并保守拒绝。
+    if (!address && value != nullptr && value->getType()->isPointerTy()) {
+      address = addresses.addressForPointer(value);
+    }
+    return !address ||
+           address->Kind == NativeStackAddressKind::RelativeStackPointer;
+  };
+  const unsigned pointerBits =
+      stackPointer != nullptr && stackPointer->getValueType()->isIntegerTy()
+          ? stackPointer->getValueType()->getIntegerBitWidth()
+          : 64;
+  // 只有地址宽度（指针或与 @RSP 同宽的整数）的值才可能是逃逸的栈地址；
+  // 由 SP 运算派生出的标志位/布尔中间值（i8/i32 等）存入 @CF/@SF 或传给
+  // 纯位运算 intrinsic 不是栈地址逃逸，不能据此误标 Incomplete。
+  auto isAddressWidthValue = [&](llvm::Value *value) {
+    if (value == nullptr) {
+      return false;
+    }
+    if (value->getType()->isPointerTy()) {
+      return true;
+    }
+    return value->getType()->isIntegerTy(pointerBits);
+  };
+
+  for (llvm::Instruction &inst : llvm::instructions(function)) {
+    if (isStackPointerLoad(&inst)) {
+      enqueue(&inst);
+      continue;
+    }
+    std::optional<NativeStackAddress> address =
+        addresses.addressForIntegerValue(&inst);
+    if (address &&
+        address->Kind == NativeStackAddressKind::RelativeStackPointer) {
+      enqueue(&inst);
+    }
+  }
+  if (overflow) {
+    return true;
+  }
+
+  while (!worklist.empty()) {
+    if (overflow || visited.size() > MaxTaintNodes) {
+      return true;
+    }
+    llvm::Value *current = worklist.pop_back_val();
+    const bool unresolvedOrRelative =
+        isUnresolvedOrRelativeStackValue(current);
+    for (llvm::User *user : current->users()) {
+      if (auto *load = llvm::dyn_cast<llvm::LoadInst>(user)) {
+        // LoadInst 只有指针操作数；current 是它的地址值。
+        std::optional<NativeStackAddress> address =
+            addresses.addressForPointer(load->getPointerOperand());
+        if (!address ||
+            address->Kind == NativeStackAddressKind::RelativeStackPointer) {
+          return true;
+        }
+        continue;
+      }
+      if (unresolvedOrRelative && isAddressWidthValue(current)) {
+        if (auto *store = llvm::dyn_cast<llvm::StoreInst>(user)) {
+          // 未解析/相对栈值存入内存或寄存器（包括 @RSP/@RBP/@RDI）都说明
+          // 栈派生值已脱离静态读集。
+          if (store->getValueOperand() == current) {
+            return true;
+          }
+          continue;
+        }
+        if (llvm::isa<llvm::ReturnInst>(user) ||
+            llvm::isa<llvm::AtomicRMWInst>(user) ||
+            llvm::isa<llvm::AtomicCmpXchgInst>(user)) {
+          return true;
+        }
+        if (auto *call = llvm::dyn_cast<llvm::CallBase>(user)) {
+          const llvm::Function *callee = call->getCalledFunction();
+          if (callee != nullptr &&
+              (callee->getName().starts_with("llvm.dbg.") ||
+               callee->getName().starts_with("llvm.lifetime."))) {
+            continue;
+          }
+          // notdec.partial_write.* 也拒绝：动态栈值写进寄存器部分位时，
+          // 无法证明不会影响栈地址。
+          return true;
+        }
+      }
+      if (llvm::isa<llvm::BinaryOperator>(user) ||
+          llvm::isa<llvm::CastInst>(user) ||
+          llvm::isa<llvm::PHINode>(user) ||
+          llvm::isa<llvm::SelectInst>(user) ||
+          llvm::isa<llvm::FreezeInst>(user) ||
+          llvm::isa<llvm::GetElementPtrInst>(user) ||
+          llvm::isa<llvm::IntToPtrInst>(user)) {
+        enqueue(user);
+      }
+    }
+  }
+  return false;
+}
+
+// 整型形态 EntrySP + >= stackShift 的前向逃逸检查：收集所有
+// addressForIntegerValue 解析为 EntryStackPointer 且偏移落在栈实参区的
+// 指令作为种子，沿 SSA users() 穿透 BinaryOperator / CastInst / FreezeInst /
+// PHINode / SelectInst（上限 256 节点，超过预算保守返回 true）。BinaryOperator
+// 只有在结果明确解析回 EntryStackPointer 且 Offset < stackShift（例如尾声
+// sub(add(EntrySP,8),8) 回到 EntrySP+0）或 NativeFrame 时才停止传播；其余
+// 未解析二元运算（如 add(EntrySP+8, %idx)）继续入队追踪。遇到 ReturnInst、
+// 写非 @RSP 目标的 StoreInst 值操作数（@RBP 不再豁免）、原子指令、除
+// llvm.dbg.*/llvm.lifetime.* 与目标为 @RSP 的 partial_write 之外的 CallBase，
+// 都视为逃逸。
+bool integerEntryStackPointerEscapes(
+    llvm::Function &function, const NativeStackAddressAnalysis &addresses,
+    uint64_t stackShift, llvm::StringRef stackPointerName) {
+  constexpr size_t MaxEscapeNodes = 256;
+  auto isAllowedStackPointerRegister = [&](const llvm::Value *value) {
+    if (value == nullptr || !isRegisterGlobal(value)) {
+      return false;
+    }
+    const std::string name = registerNameOf(value);
+    return !stackPointerName.empty() && name == stackPointerName;
+  };
+  const int64_t shift = static_cast<int64_t>(stackShift);
+  llvm::SmallVector<llvm::Value *, 16> worklist;
+  llvm::SmallPtrSet<llvm::Value *, 16> visited;
+  bool overflow = false;
+  auto enqueue = [&](llvm::Value *value) {
+    if (value == nullptr || llvm::isa<llvm::Constant>(value)) {
+      return;
+    }
+    if (visited.insert(value).second) {
+      worklist.push_back(value);
+      if (visited.size() > MaxEscapeNodes) {
+        overflow = true;
+      }
+    }
+  };
+
+  for (llvm::Instruction &inst : llvm::instructions(function)) {
+    std::optional<NativeStackAddress> address =
+        addresses.addressForIntegerValue(&inst);
+    if (address &&
+        address->Kind == NativeStackAddressKind::EntryStackPointer &&
+        address->Offset >= shift) {
+      enqueue(&inst);
+      if (overflow) {
+        return true;
+      }
+    }
+  }
+
+  while (!worklist.empty()) {
+    if (overflow || visited.size() > MaxEscapeNodes) {
+      return true;
+    }
+    llvm::Value *current = worklist.pop_back_val();
+    for (llvm::User *user : current->users()) {
+      if (llvm::isa<llvm::ReturnInst>(user)) {
+        return true;
+      }
+      if (auto *store = llvm::dyn_cast<llvm::StoreInst>(user)) {
+        if (store->getValueOperand() == current &&
+            !isAllowedStackPointerRegister(store->getPointerOperand())) {
+          return true;
+        }
+        continue;
+      }
+      if (llvm::isa<llvm::AtomicRMWInst>(user) ||
+          llvm::isa<llvm::AtomicCmpXchgInst>(user)) {
+        return true;
+      }
+      if (auto *call = llvm::dyn_cast<llvm::CallBase>(user)) {
+        const llvm::Function *callee = call->getCalledFunction();
+        if (callee != nullptr &&
+            (callee->getName().starts_with("llvm.dbg.") ||
+             callee->getName().starts_with("llvm.lifetime."))) {
+          continue;
+        }
+        if (std::optional<NativeRegisterPartialWriteInfo> partial =
+                parseNativeRegisterPartialWrite(*call)) {
+          if (isAllowedStackPointerRegister(partial->Global)) {
+            continue;
+          }
+        }
+        return true;
+      }
+      if (auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(user)) {
+        bool resolvedSafe = false;
+        if (std::optional<NativeStackAddress> address =
+                addresses.addressForIntegerValue(binary)) {
+          resolvedSafe =
+              address->Kind == NativeStackAddressKind::NativeFrame ||
+              (address->Kind == NativeStackAddressKind::EntryStackPointer &&
+               address->Offset < shift);
+        }
+        if (!resolvedSafe) {
+          enqueue(user);
+        }
+        continue;
+      }
+      if (llvm::isa<llvm::CastInst>(user) ||
+          llvm::isa<llvm::FreezeInst>(user) ||
+          llvm::isa<llvm::PHINode>(user) ||
+          llvm::isa<llvm::SelectInst>(user)) {
+        enqueue(user);
+      }
+    }
+  }
+  return false;
+}
+
 CalleeStackInfo computeCalleeStackInfo(llvm::Function &function,
                                        llvm::GlobalVariable *stackPointer,
                                        llvm::StringRef stackPointerName,
                                        uint64_t stackShift,
-                                       const llvm::DataLayout &layout) {
+                                       const llvm::DataLayout &layout,
+                                       const NativeStackPadSlotOptions &options) {
   CalleeStackInfo info;
   if (function.isDeclaration()) {
     return info;
   }
   NativeStackAddressAnalysis addresses(function, stackPointer, stackPointerName);
   if (function.isVarArg() || function.hasMetadata("notdec.vararg") ||
-      isPreFrameVarArg(function, addresses)) {
+      isPreFrameSysVVarArgFunction(function, addresses)) {
     info.Variadic = true;
     return info;
   }
@@ -1803,19 +1959,51 @@ CalleeStackInfo computeCalleeStackInfo(llvm::Function &function,
   bool sawStackInput = false;
   for (llvm::Instruction &inst : llvm::instructions(function)) {
     auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst);
-    if (load == nullptr || load->isVolatile() || load->isAtomic()) {
+    if (load == nullptr) {
       continue;
     }
     std::optional<NativeStackAddress> address =
         addresses.addressForPointer(load->getPointerOperand());
-    if (!address || address->Kind != NativeStackAddressKind::EntryStackPointer ||
-        address->Offset < static_cast<int64_t>(stackShift)) {
+    if (!address) {
+      continue;
+    }
+    if (address->Kind == NativeStackAddressKind::RelativeStackPointer) {
+      // 对齐过的 SP 基址与 entry_sp 的换算未知，静态读集无法证明上界。
+      info.Incomplete = true;
+      continue;
+    }
+    if (address->Kind != NativeStackAddressKind::EntryStackPointer) {
+      continue;
+    }
+    const uint64_t size = layout.getTypeStoreSize(load->getType());
+    if (size == 0) {
+      continue;
+    }
+    if (size >
+        static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+      info.Incomplete = true;
+      continue;
+    }
+    const int64_t loadSize = static_cast<int64_t>(size);
+    if (address->Offset >
+        std::numeric_limits<int64_t>::max() - loadSize) {
+      info.Incomplete = true;
+      continue;
+    }
+    const int64_t loadEnd = address->Offset + loadSize;
+    if (stackShift >
+        static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+      info.Incomplete = true;
+      continue;
+    }
+    const int64_t shift = static_cast<int64_t>(stackShift);
+    if (loadEnd <= shift) {
       continue;
     }
     sawStackInput = true;
-    uint64_t size = layout.getTypeStoreSize(load->getType());
-    // 栈参数按 8 字节槽排列：读到 4 字节也说明这一整个槽存在。
-    uint64_t end = static_cast<uint64_t>(address->Offset - stackShift) + size;
+    // 宽 load 可能从低于 stackShift 的起始偏移跨进栈实参区；按访问区间
+    // 与 [stackShift, +inf) 的重叠计算，而不是只看起始 Offset。
+    uint64_t end = static_cast<uint64_t>(loadEnd - shift);
     end = llvm::alignTo(end, 8);
     extent = std::max(extent, end);
   }
@@ -1844,16 +2032,36 @@ CalleeStackInfo computeCalleeStackInfo(llvm::Function &function,
       }
     }
   }
+  // 整型形态的 EntrySP + >= stackShift 逃逸：沿 SSA users() 穿透
+  // BinaryOperator/Cast/Freeze/PHI/Select，检查 ReturnInst、写本地槽/
+  // 非 @RSP 寄存器的 StoreInst、原子指令以及对非豁免 helper 的调用实参。
+  if (integerEntryStackPointerEscapes(function, addresses, stackShift,
+                                      stackPointerName)) {
+    info.Escaped = true;
+    return info;
+  }
+  // 基于 @RSP 的动态/下标读：常偏移已由上面静态读集覆盖，这里用函数级
+  // 前向 @RSP 污点传播拦截无法解析成常量栈偏移、或解析为对齐过的
+  // RelativeStackPointer 的栈派生访存（如 [rsp + rcx*8 + 16]）。
+  const char *traceInfo = getenv("NOTDEC_TRACE_PAD_INFO");
+  if (hasUnresolvedStackDerivedMemoryAccess(function, addresses, stackPointer,
+                                            stackPointerName)) {
+    info.Incomplete = true;
+    if (traceInfo != nullptr) {
+      llvm::errs() << "PADINFO incomplete fn=" << function.getName()
+                   << " dynamic-rsp-load\n";
+    }
+    return info;
+  }
   // phase 0 之后还剩 load @RBP 被当内存指针使用，说明这条 RBP 读没有被证明
   // 是帧基址。但 phase 0 折不动不等于它就是栈基址：-fomit-frame-pointer 下
   // 编译器常拿 RBP 当普通指针寄存器（`mov rbp,rdi; mov rsi,[rbp+0x60]`），
   // 或者存一个本地地址（`lea rbp,[rsp+0x10]`，偏移在 entry_sp 以下）。
   // 只有"某个到达定义可能 entry_sp 派生、且累积偏移能越过 stackShift"时，
   // D 才真的不完整。
-  const char *traceInfo = getenv("NOTDEC_TRACE_PAD_INFO");
   for (llvm::Instruction &inst : llvm::instructions(function)) {
     auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst);
-    if (load == nullptr || load->isVolatile() || load->isAtomic()) {
+    if (load == nullptr) {
       continue;
     }
     if (registerNameOf(load->getPointerOperand()) != "RBP") {
@@ -1939,21 +2147,59 @@ CalleeStackInfo computeCalleeStackInfo(llvm::Function &function,
   // 纯尾调用（控制转移）目标：本函数没有调整过栈帧就跳过去，callee 看到的
   // 栈实参位置与本函数完全相同。这里先记下目标，传递闭包在调用方做。
   for (llvm::Instruction &inst : llvm::instructions(function)) {
-    auto *call = llvm::dyn_cast<llvm::CallInst>(&inst);
-    if (call == nullptr || !call->isTailCall()) {
+    auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+    if (call == nullptr || !call->isTailCall() ||
+        isLifterHelperCall(*call)) {
       continue;
     }
     llvm::Function *callee = call->getCalledFunction();
-    if (callee == nullptr || callee->isDeclaration() || callee == &function) {
-      continue;
-    }
-    std::optional<NativeStackAddress> sp = addresses.stackPointerBefore(*call);
-    if (!sp) {
-      // 尾跳点的 SP 不明：目标读哪些栈槽无法换算。
+    if (callee == nullptr) {
+      // 间接尾调用：目标读哪些栈实参无法静态确定。
       info.Incomplete = true;
       continue;
     }
-    if (sp->Kind != NativeStackAddressKind::EntryStackPointer) {
+    if (callee->isDeclaration()) {
+      // 外部尾调用：只有已知非变参且固定栈字节数可精确计算的原型才能
+      // 证明上界；否则保守标 Incomplete。
+      const NativeExternalPrototype *proto =
+          lookupPadExternalPrototype(options, callee->getName());
+      std::optional<uint64_t> externalBytes;
+      if (proto != nullptr) {
+        externalBytes = externalPrototypeFixedStackBytesForPad(*proto);
+      }
+      if (!externalBytes) {
+        info.Incomplete = true;
+        continue;
+      }
+      std::optional<NativeStackAddress> sp =
+          addresses.stackPointerBefore(*call);
+      if (!sp || sp->Kind != NativeStackAddressKind::EntryStackPointer ||
+          sp->Offset < 0) {
+        info.Incomplete = true;
+        continue;
+      }
+      const uint64_t offset = static_cast<uint64_t>(sp->Offset);
+      if (*externalBytes >
+          std::numeric_limits<uint64_t>::max() - offset) {
+        info.Incomplete = true;
+        continue;
+      }
+      extent = std::max(extent, *externalBytes + offset);
+      continue;
+    }
+    if (callee == &function) {
+      // 自递归尾调用只有栈帧零偏移时保持同一组栈实参坐标。
+      std::optional<NativeStackAddress> sp =
+          addresses.stackPointerBefore(*call);
+      if (!sp || sp->Kind != NativeStackAddressKind::EntryStackPointer ||
+          sp->Offset != 0) {
+        info.Incomplete = true;
+      }
+      continue;
+    }
+    std::optional<NativeStackAddress> sp = addresses.stackPointerBefore(*call);
+    if (!sp || sp->Kind != NativeStackAddressKind::EntryStackPointer) {
+      // 尾跳点的 SP 不明：目标读哪些栈槽无法换算。
       info.Incomplete = true;
       continue;
     }
@@ -1962,6 +2208,8 @@ CalleeStackInfo computeCalleeStackInfo(llvm::Function &function,
   (void)sawStackInput;
   info.Known = true;
   info.Bytes = extent;
+  info.ExactUpperBound =
+      info.Known && !info.Variadic && !info.Escaped && !info.Incomplete;
   return info;
 }
 
@@ -2756,16 +3004,17 @@ private:
         }
         continue;
       }
-      // 健全性护栏：D_est 只是 callee 静态读集的下界。内部变参 callee 在
-      // NativeVarArgRewrite 运行前还没有 isVarArg() 标记，其 overflow 栈
-      // 实参落在 D_est 之外；若按 D_est 把 pad 槽钉在真实实参之间再删掉
-      // 对应 push，会误删真实传出实参（如 hostid 调用 FUN_2890 时中间那条
-      // 装着 FUN_2a50 返回值 `load @RAX` 的 push %r10）。真正的对齐填充
-      // 位于全部传出实参之上的最高槽、且装的是 don't-care 值。两种形态
-      // 任一命中都整体放弃该调用点的补位识别。
+      // 健全性护栏：候选不能夹在传出实参之间（pad-between-stack-args 始终
+      // 拒绝）。对未能证明 ExactUpperBound 的 callee，D 仍可能只是下界，
+      // 继续保留 padStoreCarriesLiveValue。虽然前面已提前拒绝 Variadic /
+      // Escaped / Incomplete / !Known，这里仍显式保留 !info.ExactUpperBound
+      // 作为防御性不变量护栏：未来若放宽上方跳过条件或改动 ExactUpperBound
+      // 定义，绝不能把非精确 D 当成上界而跳过 live-value 检查；只有已证
+      // ExactUpperBound 的内部非变参 callee 才不需要该过度限制（活入口 /
+      // 已 clobber / 局部计算值都可作为 16B 对齐补位 push）。
       const bool padSandwiched = hasPushAbovePadInOutgoingRun(*call, *pad);
       bool padCarriesLiveValue = false;
-      if (!padSandwiched) {
+      if (!padSandwiched && !info.ExactUpperBound) {
         for (llvm::StoreInst *store : defs.Stores) {
           if (padStoreCarriesLiveValue(store)) {
             padCarriesLiveValue = true;
@@ -4149,12 +4398,10 @@ private:
     return slotHasOnlyVerifiedReaders(*cand.Store, verifiedForSlot);
   }
 
-  // RequireKnownCalleeD 模式接受候选前的健全性确认：布局与 D 逐字节
-  // 对齐只在 D 精确时才足以证明 pad 槽无人读。调用点提示钉死的 D 是
-  // 精确知识，直接放行；其余情形 D 只是 callee 静态读集下界（内部
-  // 变参在 NativeVarArgRewrite 前尚未标记、overflow 实参落在下界之外），
-  // 与 identifyCallsitePads 共用同一组护栏：候选不能夹在传出实参之间，
-  // 也不能装着刚由 call 返回/局部计算得来的 live 值。
+  // RequireKnownCalleeD 模式接受候选前的健全性确认：调用点提示钉死的 D 是
+  // 精确知识，直接放行；已证 ExactUpperBound 的内部非变参 callee 也放行
+  // padStoreCarriesLiveValue 检查；其余情形仍共用 identifyCallsitePads 的
+  // 护栏：候选不能夹在传出实参之间，也不能装着 live 值。
   bool knownDHitAllowsPadStore(llvm::StoreInst &store) {
     llvm::CallBase *forwardCall = nullptr;
     for (llvm::Instruction *inst = store.getNextNode(); inst != nullptr;
@@ -4172,7 +4419,17 @@ private:
         hintedCallsiteStackBytes(*forwardCall, Options).has_value()) {
       return true;
     }
-    if (padStoreCarriesLiveValue(&store)) {
+    bool exactInternalCallee = false;
+    if (forwardCall != nullptr) {
+      llvm::Function *callee = forwardCall->getCalledFunction();
+      if (callee != nullptr && !callee->isDeclaration()) {
+        auto found = CalleeInfo.find(callee);
+        if (found != CalleeInfo.end() && found->second.ExactUpperBound) {
+          exactInternalCallee = true;
+        }
+      }
+    }
+    if (!exactInternalCallee && padStoreCarriesLiveValue(&store)) {
       return false;
     }
     if (forwardCall != nullptr) {
@@ -5785,7 +6042,7 @@ private:
       return false;
     }
     if (F.isVarArg() || F.hasMetadata("notdec.vararg") ||
-        isPreFrameVarArg(F, Addresses)) {
+        isPreFrameSysVVarArgFunction(F, Addresses)) {
       return false;
     }
     NativeStackAddress pad = addressFromKey(record->second.Key);
@@ -6534,7 +6791,8 @@ runNativeStackPadSlotPhase(llvm::Module &module,
     calleeInfo.emplace(&function,
                        computeCalleeStackInfo(function, stackPointer,
                                               abi->StackPointerRegister,
-                                              abi->StackShift, layout));
+                                              abi->StackShift, layout,
+                                              options));
   }
 
   // 沿纯尾调用边做单调不动点（max/OR），把 thunk 的 D 与保守标记传下去。
@@ -6548,50 +6806,122 @@ runNativeStackPadSlotPhase(llvm::Module &module,
     }
   }
   constexpr unsigned MaxPropagationRounds = 8;
+  bool converged = false;
+  std::set<const llvm::Function *> lastRoundChanged;
+  auto recomputeExact = [](CalleeStackInfo &info) {
+    const bool exact =
+        info.Known && !info.Variadic && !info.Escaped && !info.Incomplete;
+    if (exact == info.ExactUpperBound) {
+      return false;
+    }
+    info.ExactUpperBound = exact;
+    return true;
+  };
   for (unsigned round = 0; round < MaxPropagationRounds; ++round) {
     bool changed = false;
+    std::set<const llvm::Function *> changedThisRound;
     for (const llvm::Function *function : tailThunks) {
       CalleeStackInfo &info = calleeInfo[function];
+      auto markChanged = [&]() {
+        changed = true;
+        changedThisRound.insert(function);
+      };
       for (const auto &[target, offset] : info.TailTargets) {
         auto found = calleeInfo.find(target);
         if (found == calleeInfo.end()) {
+          if (!info.Incomplete) {
+            info.Incomplete = true;
+            markChanged();
+          }
           continue;
         }
         const CalleeStackInfo &callee = found->second;
+        if (!callee.ExactUpperBound && !info.Incomplete) {
+          info.Incomplete = true;
+          markChanged();
+        }
         if (callee.Variadic && !info.Variadic) {
           info.Variadic = true;
-          changed = true;
+          markChanged();
         }
         if (callee.Escaped && !info.Escaped) {
           info.Escaped = true;
-          changed = true;
+          markChanged();
         }
         if (callee.Incomplete && !info.Incomplete) {
           info.Incomplete = true;
-          changed = true;
+          markChanged();
         }
         if (!callee.Known && info.Known) {
           info.Known = false;
-          changed = true;
+          markChanged();
         }
         if (offset < 0) {
           // 尾跳点比 entry_sp 还低：栈实参的位置要整体下移，无法换算。
           if (!info.Incomplete) {
             info.Incomplete = true;
-            changed = true;
+            markChanged();
           }
           continue;
         }
-        uint64_t shifted = callee.Bytes + static_cast<uint64_t>(offset);
+        const uint64_t shift = static_cast<uint64_t>(offset);
+        if (callee.Bytes > std::numeric_limits<uint64_t>::max() - shift) {
+          if (!info.Incomplete) {
+            info.Incomplete = true;
+            markChanged();
+          }
+          continue;
+        }
+        uint64_t shifted = callee.Bytes + shift;
         if (shifted > info.Bytes) {
           info.Bytes = shifted;
-          changed = true;
+          markChanged();
         }
       }
+      if (recomputeExact(info)) {
+        markChanged();
+      }
     }
+    lastRoundChanged = std::move(changedThisRound);
     if (!changed) {
+      converged = true;
       break;
     }
+  }
+  if (!converged) {
+    for (const llvm::Function *function : lastRoundChanged) {
+      CalleeStackInfo &info = calleeInfo[function];
+      info.Incomplete = true;
+      info.ExactUpperBound = false;
+    }
+  }
+  // 不收敛时上面只标了最后一轮仍变化的 thunk；再做一次纯标记稳定化，
+  // 确保长尾调用链上游（因轮数上限尚未收到 Incomplete）也清除
+  // ExactUpperBound，避免把非精确 D 误当上界。
+  for (size_t pass = 0; pass <= tailThunks.size(); ++pass) {
+    bool changedExact = false;
+    for (const llvm::Function *function : tailThunks) {
+      CalleeStackInfo &info = calleeInfo[function];
+      for (const auto &[target, offset] : info.TailTargets) {
+        (void)offset;
+        auto found = calleeInfo.find(target);
+        if (found == calleeInfo.end() || !found->second.ExactUpperBound) {
+          if (!info.Incomplete) {
+            info.Incomplete = true;
+            changedExact = true;
+          }
+        }
+      }
+      if (recomputeExact(info)) {
+        changedExact = true;
+      }
+    }
+    if (!changedExact) {
+      break;
+    }
+  }
+  for (auto &entry : calleeInfo) {
+    recomputeExact(entry.second);
   }
 
   const std::map<const llvm::Function *, CalleeClobberInfo> clobberInfo =

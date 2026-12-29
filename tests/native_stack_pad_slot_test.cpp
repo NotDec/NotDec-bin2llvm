@@ -94,6 +94,52 @@ void attachAbi(llvm::Module &module) {
   notdec::bin2llvm::attachNativeAbiMetadata(module, abi);
 }
 
+void attachAbiWithRegisterInputs(llvm::Module &module,
+                                 llvm::ArrayRef<llvm::StringRef> registerInputs) {
+  notdec::bin2llvm::NativeAbiSpec abi;
+  abi.PrototypeName = "default";
+  abi.StackPointerRegister = "RSP";
+  abi.StackPointerSpace = "register";
+  abi.StackShift = 8;
+  for (llvm::StringRef name : registerInputs) {
+    notdec::bin2llvm::NativeAbiParamEntry argument;
+    argument.MinSize = 8;
+    argument.MaxSize = 8;
+    argument.Align = 8;
+    argument.MetaType = "uint";
+    argument.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+    argument.Storage.Name = name.str();
+    abi.Inputs.push_back(argument);
+  }
+  notdec::bin2llvm::NativeAbiParamEntry stackArgument;
+  stackArgument.MinSize = 8;
+  stackArgument.MaxSize = 64;
+  stackArgument.Align = 8;
+  stackArgument.MetaType = "uint";
+  stackArgument.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Stack;
+  stackArgument.Storage.Space = "stack";
+  stackArgument.Storage.Offset = 8;
+  abi.Inputs.push_back(stackArgument);
+  for (const char *name : {"RAX", "RDX"}) {
+    notdec::bin2llvm::NativeAbiParamEntry output;
+    output.MinSize = 8;
+    output.MaxSize = 8;
+    output.Align = 8;
+    output.MetaType = "uint";
+    output.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+    output.Storage.Name = name;
+    abi.Outputs.push_back(output);
+  }
+  for (const char *name : {"RBX", "RBP", "R12", "R13", "R14", "R15"}) {
+    notdec::bin2llvm::NativeAbiEffect effect;
+    effect.Kind = notdec::bin2llvm::NativeAbiEffectKind::Unaffected;
+    effect.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+    effect.Storage.Name = name;
+    abi.Effects.push_back(effect);
+  }
+  notdec::bin2llvm::attachNativeAbiMetadata(module, abi);
+}
+
 // 被调函数：读 [entry_sp + 8]，即 1 个 8 字节栈参数 -> D = 8。
 void buildCallee(llvm::Module &module, llvm::GlobalVariable *rsp) {
   llvm::LLVMContext &context = module.getContext();
@@ -4456,10 +4502,10 @@ void testCallsitePadBetweenVarargArgsKept() {
         "between-args module verifies after the pass");
 }
 
-// 反例 2（仅 live 值护栏命中）：push %val 位于最高槽（上方没有 push），但
-// %val 是刚从 @producer 返回的 load @RAX。按 D_est 它会被误认成补位，
-// 必须因 live 值整体拒绝。
-void testCallsitePadLiveReturnValueKept() {
+// 正例 2：push %val 位于最高槽（上方没有 push），%val 是刚返回的 load @RAX，
+// 但 callee 已证 ExactUpperBound（内部非变参、无逃逸/不完整），padStore
+// 不进 callee 的读集：可以安全改写为补位 push，死 load @RAX 随之清理。
+void testCallsitePadLiveReturnValueRewrittenForExactCallee() {
   llvm::LLVMContext context;
   llvm::Module module("stack-pad-slot-live-value", context);
   llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
@@ -4492,13 +4538,14 @@ void testCallsitePadLiveReturnValueKept() {
   (void)notdec::bin2llvm::runNativeFramePointerFold(module);
   auto summary = notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
 
-  check(summary.PadPushesRewritten == 0,
-        "topmost push carrying call return value must not be rewritten");
+  check(summary.PadPushesRewritten == 1,
+        "exact-upper-bound callee allows live-value pad push rewrite");
   check(summary.ClobberedPadPushesRewritten == 0,
         "live return-value push not rewritten via clobbered path");
-  check(summary.PadDefsNonPush == 1, "live-value guard rejects the candidate");
-  check(countLoadsOf(*caller, rax) == 1,
-        "producer return value load @RAX kept");
+  check(summary.PadDefsNonPush == 0,
+        "exact-upper-bound callee skips live-value guard");
+  check(countLoadsOf(*caller, rax) == 0,
+        "dead producer return value load @RAX removed");
   check(!llvm::verifyModule(module, &llvm::errs()),
         "live-value module verifies after the pass");
 }
@@ -4600,9 +4647,9 @@ void testCallsitePadDiamondClobberRewritten() {
         "diamond-r8-clobber module verifies after the pass");
 }
 
-// 反例：菱形一条分支有真实局部写 @R11，另一条分支只有 @producer clobber；
-// 只要有一条到达路径存在 live 定义，补位 push 必须整体拒绝。
-void testCallsitePadDiamondLocalWriteKept() {
+// 正例：菱形一条分支有真实局部写 @R11，另一条分支只有 @producer clobber；
+// callee 已证 ExactUpperBound 时不再受 live 值护栏阻塞，补位 push 改写。
+void testCallsitePadDiamondLocalWriteRewrittenForExactCallee() {
   llvm::LLVMContext context;
   llvm::Module module("stack-pad-slot-diamond-write-kept", context);
   llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
@@ -4648,19 +4695,19 @@ void testCallsitePadDiamondLocalWriteKept() {
   (void)notdec::bin2llvm::runNativeFramePointerFold(module);
   auto summary = notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
 
-  check(summary.PadPushesRewritten == 0,
-        "local write on one diamond branch keeps pad push");
-  check(summary.PadDefsNonPush == 1,
-        "live-value guard rejects the diamond candidate");
-  check(countLoadsOf(*caller, r11) == 1,
-        "diamond pad register read kept");
+  check(summary.PadPushesRewritten == 1,
+        "exact-upper-bound callee rewrites diamond local-value pad push");
+  check(summary.PadDefsNonPush == 0,
+        "exact-upper-bound callee skips diamond live-value guard");
+  check(countLoadsOf(*caller, r11) == 0,
+        "diamond pad register read removed");
   check(!llvm::verifyModule(module, &llvm::errs()),
         "diamond-local-write module verifies after the pass");
 }
 
-// 反例：RBX 是 callee-saved，@producer 按 ABI 保留它；回溯必须穿过调用
-// 找到更早的 store @RBX live 定义，因此补位 push 必须拒绝。
-void testCallsitePadCalleeSavedLocalWriteKept() {
+// 正例：RBX 是 callee-saved，store @RBX 的 live 定义位于 @producer 之前；
+// callee 已证 ExactUpperBound 时补位 push 仍可安全改写。
+void testCallsitePadCalleeSavedLocalWriteRewrittenForExactCallee() {
   llvm::LLVMContext context;
   llvm::Module module("stack-pad-slot-callee-saved-write-kept", context);
   llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
@@ -4694,20 +4741,19 @@ void testCallsitePadCalleeSavedLocalWriteKept() {
   (void)notdec::bin2llvm::runNativeFramePointerFold(module);
   auto summary = notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
 
-  check(summary.PadPushesRewritten == 0,
-        "callee-saved local write before call keeps pad push");
-  check(summary.PadDefsNonPush == 1,
-        "live-value guard rejects the callee-saved candidate");
-  check(countLoadsOf(*caller, rbx) == 1,
-        "callee-saved pad register read kept");
+  check(summary.PadPushesRewritten == 1,
+        "exact-upper-bound callee rewrites callee-saved-value pad push");
+  check(summary.PadDefsNonPush == 0,
+        "exact-upper-bound callee skips callee-saved live-value guard");
+  check(countLoadsOf(*caller, rbx) == 0,
+        "callee-saved pad register read removed");
   check(!llvm::verifyModule(module, &llvm::errs()),
         "callee-saved-write module verifies after the pass");
 }
 
-// 反例：内部叶子 @leaf_preserves_r11 不写 R11（ClobberInfo Preserves 位置位，
-// 尊重 GCC -fipa-ra）；回溯必须穿过该调用找到更早的 store @R11 live 定义，
-// 因此补位 push 必须拒绝。
-void testCallsitePadFipaRaPreservedLeafKept() {
+// 正例：内部叶子 @leaf_preserves_r11 不写 R11；callee 已证 ExactUpperBound
+// 时补位 push 不再受 live 值护栏阻塞，改写并清理死 load @R11。
+void testCallsitePadFipaRaPreservedLeafRewrittenForExactCallee() {
   llvm::LLVMContext context;
   llvm::Module module("stack-pad-slot-fira-preserved-leaf", context);
   llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
@@ -4741,19 +4787,19 @@ void testCallsitePadFipaRaPreservedLeafKept() {
   (void)notdec::bin2llvm::runNativeFramePointerFold(module);
   auto summary = notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
 
-  check(summary.PadPushesRewritten == 0,
-        "fipa-ra preserved leaf keeps earlier R11 live definition");
-  check(summary.PadDefsNonPush == 1,
-        "live-value guard rejects the preserved-leaf candidate");
-  check(countLoadsOf(*caller, r11) == 1,
-        "preserved-leaf pad register read kept");
+  check(summary.PadPushesRewritten == 1,
+        "exact-upper-bound callee rewrites preserved-leaf pad push");
+  check(summary.PadDefsNonPush == 0,
+        "exact-upper-bound callee skips preserved-leaf live-value guard");
+  check(countLoadsOf(*caller, r11) == 0,
+        "preserved-leaf pad register read removed");
   check(!llvm::verifyModule(module, &llvm::errs()),
         "fira-preserved-leaf module verifies after the pass");
 }
 
-// 反例：入口 push %rdi（RDI 在 Abi.Inputs 中）可能承载调用者传入的真实栈
-// 参数，入口值并非必未定义，补位 push 必须拒绝。
-void testCallsitePadEntryAbiInputKept() {
+// 正例：入口 push %rdi（RDI 在 Abi.Inputs 中）在已证 ExactUpperBound 的
+// 内部非变参 callee 上可作为 16B 对齐补位 push 改写。
+void testCallsitePadEntryAbiInputRewrittenForExactCallee() {
   llvm::LLVMContext context;
   llvm::Module module("stack-pad-slot-entry-abi-input", context);
   llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
@@ -4782,12 +4828,12 @@ void testCallsitePadEntryAbiInputKept() {
   (void)notdec::bin2llvm::runNativeFramePointerFold(module);
   auto summary = notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
 
-  check(summary.PadPushesRewritten == 0,
-        "entry ABI input register push must not be rewritten as pad");
-  check(summary.PadDefsNonPush == 1,
-        "entry ABI input guard rejects the candidate");
-  check(countLoadsOf(*caller, rdi) == 1,
-        "entry ABI input register read kept");
+  check(summary.PadPushesRewritten == 1,
+        "exact-upper-bound callee rewrites entry ABI input pad push");
+  check(summary.PadDefsNonPush == 0,
+        "exact-upper-bound callee skips entry ABI input live-value guard");
+  check(countLoadsOf(*caller, rdi) == 0,
+        "entry ABI input register read removed");
   check(!llvm::verifyModule(module, &llvm::errs()),
         "entry-abi-input module verifies after the pass");
 }
@@ -4832,9 +4878,9 @@ void testCallsitePadEntryNonInputRewritten() {
         "entry-non-input module verifies after the pass");
 }
 
-// 反例：间接调用可能写任意寄存器（含 caller-saved），不得当作 don't-care
-// clobber，之后的 push %r11 必须保留。
-void testCallsitePadIndirectCallClobberKept() {
+// 正例：间接调用后的 push %r11 在已证 ExactUpperBound 的内部 callee 上
+// 仍可改写为纯对齐补位（不依赖间接调用 clobber 结论）。
+void testCallsitePadIndirectCallClobberRewrittenForExactCallee() {
   llvm::LLVMContext context;
   llvm::Module module("stack-pad-slot-indirect-call", context);
   llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
@@ -4870,20 +4916,19 @@ void testCallsitePadIndirectCallClobberKept() {
   (void)notdec::bin2llvm::runNativeFramePointerFold(module);
   auto summary = notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
 
-  check(summary.PadPushesRewritten == 0,
-        "indirect call clobber must not be treated as don't-care");
-  check(summary.PadDefsNonPush == 1,
-        "indirect-call guard rejects the candidate");
-  check(countLoadsOf(*caller, r11) == 1,
-        "indirect-call pad register read kept");
+  check(summary.PadPushesRewritten == 1,
+        "exact-upper-bound callee rewrites pad push after indirect call");
+  check(summary.PadDefsNonPush == 0,
+        "exact-upper-bound callee skips live-value guard");
+  check(countLoadsOf(*caller, r11) == 0,
+        "indirect-call pad register read removed");
   check(!llvm::verifyModule(module, &llvm::errs()),
         "indirect-call module verifies after the pass");
 }
 
-// 反例：外部声明 @strlen（默认 MaxReturnRegisters==1，RAX 是未知返回值
-// 寄存器）调用后 load @RAX 得到 live 返回值；push %v 位于最高槽，但装着
-// 外部调用返回值，不能当补位 push 改写，load @RAX 必须保留。
-void testCallsitePadExternalRaxReturnValueKept() {
+// 正例：外部 @strlen 返回后 load @RAX 的 live 值写入最高补位槽，callee
+// 已证 ExactUpperBound 时仍可改写并清理死 load @RAX。
+void testCallsitePadExternalRaxReturnValueRewrittenForExactCallee() {
   llvm::LLVMContext context;
   llvm::Module module("stack-pad-slot-external-rax-return", context);
   llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
@@ -4916,21 +4961,19 @@ void testCallsitePadExternalRaxReturnValueKept() {
   (void)notdec::bin2llvm::runNativeFramePointerFold(module);
   auto summary = notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
 
-  check(summary.PadPushesRewritten == 0,
-        "external call RAX return value must not be treated as don't-care");
+  check(summary.PadPushesRewritten == 1,
+        "exact-upper-bound callee rewrites external return-value pad push");
   check(summary.ClobberedPadPushesRewritten == 0,
         "external RAX return push not rewritten via clobbered path");
-  check(countLoadsOf(*caller, rax) == 1,
-        "external call return value load @RAX kept");
+  check(countLoadsOf(*caller, rax) == 0,
+        "external call return value dead load @RAX removed");
   check(!llvm::verifyModule(module, &llvm::errs()),
         "external-rax-return module verifies after the pass");
 }
 
-// 反例：内部 callee @helper_may_clobber 一条分支直接返回、另一条分支调用
-// 外部 @ext_helper（ClobberInfo Preserves=0, MustExternalClobber=0,
-// MayExternalClobber=1）。它之前的 store @R11 是 live 定义，MayExternalClobber
-// 不能当作所有返回路径都 clobber 的 don't-care，push %r11 必须保留。
-void testCallsitePadMayExternalClobberInternalKept() {
+// 正例：@helper_may_clobber 只有 MayExternalClobber，其前的 store @R11
+// 仍是 live 定义；callee 已证 ExactUpperBound 后 push %r11 改写为补位。
+void testCallsitePadMayExternalClobberInternalRewrittenForExactCallee() {
   llvm::LLVMContext context;
   llvm::Module module("stack-pad-slot-may-external-clobber-internal", context);
   llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
@@ -4985,15 +5028,14 @@ void testCallsitePadMayExternalClobberInternalKept() {
   (void)notdec::bin2llvm::runNativeFramePointerFold(module);
   auto summary = notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
 
-  check(summary.PadPushesRewritten == 0,
-        "MayExternalClobber-only internal callee must not be treated as "
-        "don't-care");
+  check(summary.PadPushesRewritten == 1,
+        "exact-upper-bound callee rewrites MayExternalClobber pad push");
   check(summary.ClobberedPadPushesRewritten == 0,
         "MayExternalClobber candidate not rewritten via clobbered path");
-  check(summary.PadDefsNonPush == 1,
-        "live-value guard rejects the MayExternalClobber candidate");
-  check(countLoadsOf(*caller, r11) == 1,
-        "MayExternalClobber candidate load @R11 kept");
+  check(summary.PadDefsNonPush == 0,
+        "exact-upper-bound callee skips MayExternalClobber live-value guard");
+  check(countLoadsOf(*caller, r11) == 0,
+        "MayExternalClobber candidate dead load @R11 removed");
   check(!llvm::verifyModule(module, &llvm::errs()),
         "may-external-clobber-internal module verifies after the pass");
 }
@@ -5522,6 +5564,1331 @@ void testPrologueRaxPadReadBeforeInitializationKept() {
         "prologue-rax-read-before-init module verifies after the pass");
 }
 
+// 构造一个调用点：最高槽 push 活值（liveReg），其下 push $0 作为真实栈实参，
+// 上方没有其它 push、传出区不逃逸、调用后无活读。
+llvm::Function *buildLivePadPushCaller(llvm::Module &module,
+                                       llvm::GlobalVariable *rsp,
+                                       llvm::GlobalVariable *liveReg,
+                                       llvm::StringRef name,
+                                       llvm::StringRef calleeName) {
+  auto *type = llvm::FunctionType::get(llvm::Type::getVoidTy(module.getContext()),
+                                       false);
+  llvm::Function *caller = llvm::Function::Create(
+      type, llvm::GlobalValue::InternalLinkage, name, module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(module.getContext(), "entry", caller);
+  llvm::IRBuilder<> builder(entry);
+  pushRegister(builder, rsp, liveReg);
+  pushConstant(builder, rsp, 0);
+  builder.CreateCall(module.getFunction(calleeName));
+  addStackPointer(builder, rsp, 16);
+  builder.CreateRetVoid();
+  return caller;
+}
+
+// 追加在 callee 返回前的构造辅助：在现有 terminator 前插入指令。
+llvm::Instruction *entryTerminator(llvm::Function *function) {
+  return function->getEntryBlock().getTerminator();
+}
+
+// 正例（精确上界放宽）：内部非变参精确上界 D=8 callee，调用点分别用活入口
+// Abi.Inputs（R9）、MayExternalClobber（R11）与局部计算值做最高槽对齐 push，
+// 均必须识别并改写为 pad push。
+void testCallsitePadExactUpperBoundLiveValuesRewritten() {
+  {
+    llvm::LLVMContext context;
+    llvm::Module module("stack-pad-slot-exact-r9", context);
+    llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+    llvm::GlobalVariable *r9 = createRegisterGlobal(module, "R9");
+    (void)createRegisterGlobal(module, "RDI");
+    attachAbiWithRegisterInputs(module, {"RDI", "R9"});
+    buildCallee(module, rsp);
+    llvm::Function *caller = buildLivePadPushCaller(
+        module, rsp, r9, "exact_r9_caller", "callee");
+
+    check(!llvm::verifyModule(module, &llvm::errs()),
+          "exact-r9 module verifies before the pass");
+    notdec::bin2llvm::NativeStackPadSlotOptions options;
+    options.Rewrite = true;
+    (void)notdec::bin2llvm::runNativeFramePointerFold(module);
+    auto summary = notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
+    check(summary.PadPushesRewritten == 1,
+          "exact-upper-bound callee allows entry ABI input R9 pad push");
+    check(summary.PadDefsNonPush == 0,
+          "exact-upper-bound callee skips R9 live-value guard");
+    check(countLoadsOf(*caller, r9) == 0,
+          "exact R9 pad register read removed");
+    check(!llvm::verifyModule(module, &llvm::errs()),
+          "exact-r9 module verifies after the pass");
+  }
+  {
+    llvm::LLVMContext context;
+    llvm::Module module("stack-pad-slot-exact-may-clobber", context);
+    llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+    llvm::GlobalVariable *r11 = createRegisterGlobal(module, "R11");
+    (void)createRegisterGlobal(module, "RDI");
+    attachAbi(module);
+    buildCallee(module, rsp);
+    llvm::Function *mayHelper = buildMayClobberHelper(module, "may_helper");
+
+    auto *type = llvm::FunctionType::get(
+        llvm::Type::getVoidTy(context), false);
+    llvm::Function *caller = llvm::Function::Create(
+        type, llvm::GlobalValue::InternalLinkage, "exact_may_clobber_caller",
+        module);
+    llvm::BasicBlock *entry =
+        llvm::BasicBlock::Create(context, "entry", caller);
+    llvm::IRBuilder<> builder(entry);
+    builder.CreateCall(mayHelper);
+    pushRegister(builder, rsp, r11);
+    pushConstant(builder, rsp, 0);
+    builder.CreateCall(module.getFunction("callee"));
+    addStackPointer(builder, rsp, 16);
+    builder.CreateRetVoid();
+
+    check(!llvm::verifyModule(module, &llvm::errs()),
+          "exact-may-clobber module verifies before the pass");
+    notdec::bin2llvm::NativeStackPadSlotOptions options;
+    options.Rewrite = true;
+    (void)notdec::bin2llvm::runNativeFramePointerFold(module);
+    auto summary = notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
+    check(summary.PadPushesRewritten == 1,
+          "exact-upper-bound callee allows MayExternalClobber R11 pad push");
+    check(summary.PadDefsNonPush == 0,
+          "exact-upper-bound callee skips R11 live-value guard");
+    check(countLoadsOf(*caller, r11) == 0,
+          "exact R11 pad register read removed");
+    check(!llvm::verifyModule(module, &llvm::errs()),
+          "exact-may-clobber module verifies after the pass");
+  }
+  {
+    llvm::LLVMContext context;
+    llvm::Module module("stack-pad-slot-exact-local-value", context);
+    llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+    llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+    attachAbi(module);
+    buildCallee(module, rsp);
+
+    auto *type = llvm::FunctionType::get(
+        llvm::Type::getVoidTy(context), false);
+    llvm::Function *caller = llvm::Function::Create(
+        type, llvm::GlobalValue::InternalLinkage, "exact_local_value_caller",
+        module);
+    llvm::BasicBlock *entry =
+        llvm::BasicBlock::Create(context, "entry", caller);
+    llvm::IRBuilder<> builder(entry);
+    llvm::Value *base = builder.CreateLoad(builder.getInt64Ty(), rdi);
+    llvm::Value *computed = builder.CreateAdd(base, builder.getInt64(7));
+    pushValue(builder, rsp, computed);
+    pushConstant(builder, rsp, 0);
+    builder.CreateCall(module.getFunction("callee"));
+    addStackPointer(builder, rsp, 16);
+    builder.CreateRetVoid();
+
+    check(!llvm::verifyModule(module, &llvm::errs()),
+          "exact-local-value module verifies before the pass");
+    notdec::bin2llvm::NativeStackPadSlotOptions options;
+    options.Rewrite = true;
+    (void)notdec::bin2llvm::runNativeFramePointerFold(module);
+    auto summary = notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
+    check(summary.PadPushesRewritten == 1,
+          "exact-upper-bound callee allows local computed-value pad push");
+    check(summary.PadDefsNonPush == 0,
+          "exact-upper-bound callee skips local live-value guard");
+    check(countLoadsOf(*caller, rdi) == 0,
+          "dead local computed chain load @RDI removed");
+    check(!llvm::verifyModule(module, &llvm::errs()),
+          "exact-local-value module verifies after the pass");
+  }
+}
+
+// 负例 1：GCC 纯整型三元组内部变参 callee（无 fp_offset / XMM / AL 测试，
+// hostid::FUN_2890 形态）：pre-frame 统一检测器必须判为变参，绝不误删真实
+// 传出栈实参。
+void testPreFrameIntegerOnlyVarArgCalleePadSkipped() {
+  llvm::LLVMContext context;
+  llvm::Module module("stack-pad-slot-integer-only-vararg", context);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *r9 = createRegisterGlobal(module, "R9");
+  llvm::GlobalVariable *saveRegs[5] = {
+      createRegisterGlobal(module, "RSI"), createRegisterGlobal(module, "RDX"),
+      createRegisterGlobal(module, "RCX"), createRegisterGlobal(module, "R8"),
+      r9};
+  (void)createRegisterGlobal(module, "RDI");
+  attachAbi(module);
+
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), false);
+  llvm::Function *callee = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "integer_only_vararg_callee", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", callee);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Type *i64 = builder.getInt64Ty();
+  auto *pointerType = llvm::PointerType::get(context, 0);
+  llvm::Value *entrySp = builder.CreateLoad(i64, rsp);
+  for (int index = 1; index <= 5; ++index) {
+    llvm::Value *saved = builder.CreateLoad(i64, saveRegs[index - 1]);
+    llvm::Value *addr =
+        builder.CreateAdd(entrySp, builder.getInt64(-400 + 8 * index));
+    builder.CreateStore(saved, builder.CreateIntToPtr(addr, pointerType));
+  }
+  // va_list @ entrySp-24：gp_offset=8*k (k=1)，overflow=EntrySP+8，
+  // reg_save_area=local_save_area=EntrySP-400；无 fp_offset/XMM/AL 测试。
+  builder.CreateStore(builder.getInt32(8),
+                      builder.CreateIntToPtr(
+                          builder.CreateAdd(entrySp, builder.getInt64(-24)),
+                          pointerType));
+  builder.CreateStore(
+      builder.CreateAdd(entrySp, builder.getInt64(8)),
+      builder.CreateIntToPtr(
+          builder.CreateAdd(entrySp, builder.getInt64(-16)), pointerType));
+  builder.CreateStore(
+      builder.CreateAdd(entrySp, builder.getInt64(-400)),
+      builder.CreateIntToPtr(
+          builder.CreateAdd(entrySp, builder.getInt64(-8)), pointerType));
+  // 静态只读到 [EntrySP+8]：若漏判变参，D_est 会是 8。
+  builder.CreateLoad(
+      i64, builder.CreateIntToPtr(
+               builder.CreateAdd(entrySp, builder.getInt64(8)), pointerType));
+  builder.CreateRetVoid();
+
+  llvm::Function *caller = buildLivePadPushCaller(
+      module, rsp, r9, "integer_only_caller", "integer_only_vararg_callee");
+
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "integer-only vararg module verifies before the pass");
+  notdec::bin2llvm::NativeStackPadSlotOptions options;
+  options.Rewrite = true;
+  (void)notdec::bin2llvm::runNativeFramePointerFold(module);
+  auto summary = notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
+  check(summary.SkippedVariadicCallee >= 1,
+        "integer-only GCC triple callee detected as variadic");
+  check(summary.PadPushesRewritten == 0,
+        "integer-only vararg callee real stack arg push kept");
+  check(countLoadsOf(*caller, r9) == 1,
+        "integer-only vararg callee live pad-register read kept");
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "integer-only vararg module verifies after the pass");
+}
+
+// 负例 2：Clang 22 打包 i64 (gp_offset | fp_offset<<32) 内部变参 callee：
+// 判为变参，绝不误删真实传出栈实参。
+void testPreFramePackedGpFpVarArgCalleePadSkipped() {
+  llvm::LLVMContext context;
+  llvm::Module module("stack-pad-slot-packed-gp-fp-vararg", context);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *r9 = createRegisterGlobal(module, "R9");
+  llvm::GlobalVariable *r8Save = createRegisterGlobal(module, "R8");
+  (void)createRegisterGlobal(module, "RDI");
+  attachAbi(module);
+
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), false);
+  llvm::Function *callee = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "packed_gp_fp_vararg_callee", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", callee);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Type *i64 = builder.getInt64Ty();
+  auto *pointerType = llvm::PointerType::get(context, 0);
+  llvm::Value *entrySp = builder.CreateLoad(i64, rsp);
+  // 连续 GP 保存槽 R8/R9（index 4/5），save area base=EntrySP-256。
+  llvm::Value *savedR8 = builder.CreateLoad(i64, r8Save);
+  builder.CreateStore(
+      savedR8,
+      builder.CreateIntToPtr(
+          builder.CreateAdd(entrySp, builder.getInt64(-224)), pointerType));
+  llvm::Value *savedR9 = builder.CreateLoad(i64, r9);
+  builder.CreateStore(
+      savedR9,
+      builder.CreateIntToPtr(
+          builder.CreateAdd(entrySp, builder.getInt64(-216)), pointerType));
+  // 打包 i64 store：gp_offset=16，fp_offset=48；无 i32 对、无 XMM/AL。
+  const uint64_t packed = (uint64_t{48} << 32) | uint64_t{16};
+  builder.CreateStore(
+      builder.getInt64(packed),
+      builder.CreateIntToPtr(
+          builder.CreateAdd(entrySp, builder.getInt64(-24)), pointerType));
+  // 静态只读到 [EntrySP+8]：若漏判变参，D_est 会是 8。
+  builder.CreateLoad(
+      i64, builder.CreateIntToPtr(
+               builder.CreateAdd(entrySp, builder.getInt64(8)), pointerType));
+  builder.CreateRetVoid();
+
+  llvm::Function *caller = buildLivePadPushCaller(
+      module, rsp, r9, "packed_gp_fp_caller", "packed_gp_fp_vararg_callee");
+
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "packed gp/fp vararg module verifies before the pass");
+  notdec::bin2llvm::NativeStackPadSlotOptions options;
+  options.Rewrite = true;
+  (void)notdec::bin2llvm::runNativeFramePointerFold(module);
+  auto summary = notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
+  check(summary.SkippedVariadicCallee >= 1,
+        "packed i64 gp/fp callee detected as variadic");
+  check(summary.PadPushesRewritten == 0,
+        "packed vararg callee real stack arg push kept");
+  check(countLoadsOf(*caller, r9) == 1,
+        "packed vararg callee live pad-register read kept");
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "packed gp/fp vararg module verifies after the pass");
+}
+
+// 负例 3：内部 callee 含间接尾调用、未知外部尾调用或 sp->Offset != 0 的
+// 自递归尾调用 -> Incomplete=true、ExactUpperBound=false，保持保守拒绝。
+void testCalleeTailCallCompletenessMarksIncomplete() {
+  auto runCase = [](llvm::StringRef name, auto &&addTailCall) {
+    const std::string caseName = name.str();
+    llvm::LLVMContext context;
+    llvm::Module module("stack-pad-slot-tail-" + caseName, context);
+    llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+    llvm::GlobalVariable *r9 = createRegisterGlobal(module, "R9");
+    (void)createRegisterGlobal(module, "RDI");
+    attachAbi(module);
+    llvm::Function *callee =
+        buildCalleeWithStackBytes(module, rsp, caseName, 8);
+    addTailCall(module, callee);
+    llvm::Function *caller = buildLivePadPushCaller(
+        module, rsp, r9, caseName + "_caller", caseName);
+    check(!llvm::verifyModule(module, &llvm::errs()),
+          caseName + " tail-call module verifies before the pass");
+    notdec::bin2llvm::NativeStackPadSlotOptions options;
+    options.Rewrite = true;
+    (void)notdec::bin2llvm::runNativeFramePointerFold(module);
+    auto summary = notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
+    check(summary.SkippedIncompleteStackInputs >= 1,
+          caseName + " tail call marks callee incomplete");
+    check(summary.PadPushesRewritten == 0,
+          caseName + " tail call keeps real stack arg push");
+    check(countLoadsOf(*caller, r9) == 1,
+          caseName + " tail call live pad-register read kept");
+    check(!llvm::verifyModule(module, &llvm::errs()),
+          caseName + " tail-call module verifies after the pass");
+  };
+
+  runCase("indirect_tail", [](llvm::Module &module, llvm::Function *callee) {
+    llvm::IRBuilder<> builder(entryTerminator(callee));
+    llvm::PointerType *fnPtrType =
+        llvm::PointerType::get(module.getContext(), 0);
+    auto *fpGlobal = new llvm::GlobalVariable(
+        module, fnPtrType, false, llvm::GlobalValue::InternalLinkage,
+        llvm::ConstantPointerNull::get(fnPtrType), "tail_fp");
+    llvm::Value *fp = builder.CreateLoad(fnPtrType, fpGlobal);
+    auto *tailCall = builder.CreateCall(
+        llvm::FunctionType::get(llvm::Type::getVoidTy(module.getContext()),
+                                false),
+        fp);
+    tailCall->setTailCall(true);
+  });
+
+  runCase("unknown_external_tail",
+          [](llvm::Module &module, llvm::Function *callee) {
+            llvm::IRBuilder<> builder(entryTerminator(callee));
+            llvm::Function *external =
+                declareExternalVoid(module, "pad_unknown_tail_external");
+            auto *tailCall = builder.CreateCall(external);
+            tailCall->setTailCall(true);
+          });
+
+  runCase("self_recursive_offset_tail",
+          [](llvm::Module &module, llvm::Function *callee) {
+            llvm::IRBuilder<> builder(entryTerminator(callee));
+            llvm::GlobalVariable *rsp = module.getGlobalVariable("RSP");
+            llvm::Value *sp = builder.CreateLoad(builder.getInt64Ty(), rsp);
+            builder.CreateStore(
+                builder.CreateAdd(sp, builder.getInt64(8)), rsp);
+            auto *tailCall = builder.CreateCall(callee);
+            tailCall->setTailCall(true);
+          });
+}
+
+// M3 回归：外部尾调用原型 FixedArgs=2 但没有 TypedParams 类型表时，不能
+// 按“全 GP 且 <=6 参”低估为 0 栈参，必须标 Incomplete 保守拒绝。
+void testCalleeExternalTailCallWithoutTypedParamsMarksIncomplete() {
+  llvm::LLVMContext context;
+  llvm::Module module("stack-pad-slot-ext-tail-untyped", context);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *r9 = createRegisterGlobal(module, "R9");
+  (void)createRegisterGlobal(module, "RDI");
+  attachAbi(module);
+  llvm::Function *callee =
+      buildCalleeWithStackBytes(module, rsp, "untyped_tail_callee", 8);
+  llvm::Function *external = declareExternalVoid(module, "untyped_tail_ext");
+  {
+    llvm::IRBuilder<> builder(entryTerminator(callee));
+    llvm::CallInst *tailCall = builder.CreateCall(external);
+    tailCall->setTailCall(true);
+  }
+  llvm::Function *caller = buildLivePadPushCaller(
+      module, rsp, r9, "untyped_tail_caller", "untyped_tail_callee");
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "untyped-tail module verifies before the pass");
+  notdec::bin2llvm::NativeStackPadSlotOptions options;
+  options.Rewrite = true;
+  notdec::bin2llvm::NativeExternalPrototype prototype;
+  prototype.FixedArgs = 2;
+  options.ExternalPrototypes["untyped_tail_ext"] = prototype;
+  (void)notdec::bin2llvm::runNativeFramePointerFold(module);
+  auto summary = notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
+  check(summary.SkippedIncompleteStackInputs >= 1,
+        "untyped external tail prototype marks callee incomplete");
+  check(summary.PadPushesRewritten == 0,
+        "untyped external tail prototype keeps real stack arg push");
+  check(countLoadsOf(*caller, r9) == 1,
+        "untyped external tail prototype keeps live pad-register read");
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "untyped-tail module verifies after the pass");
+}
+
+// 负例 4：内部 callee 将 EntrySP+8 作为 i64 存入本地槽或非 SP/RBP 寄存器
+// -> Escaped=true、ExactUpperBound=false，保持保守拒绝。
+void testCalleeIntegerEntryStackPointerEscapeMarksEscaped() {
+  auto runCase = [](llvm::StringRef name, auto &&addStore) {
+    const std::string caseName = name.str();
+    llvm::LLVMContext context;
+    llvm::Module module("stack-pad-slot-escape-" + caseName, context);
+    llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+    llvm::GlobalVariable *r9 = createRegisterGlobal(module, "R9");
+    (void)createRegisterGlobal(module, "RDI");
+    attachAbi(module);
+    llvm::Function *callee =
+        buildCalleeWithStackBytes(module, rsp, caseName, 8);
+    addStore(module, callee);
+    llvm::Function *caller = buildLivePadPushCaller(
+        module, rsp, r9, caseName + "_caller", caseName);
+    check(!llvm::verifyModule(module, &llvm::errs()),
+          caseName + " escape module verifies before the pass");
+    notdec::bin2llvm::NativeStackPadSlotOptions options;
+    options.Rewrite = true;
+    (void)notdec::bin2llvm::runNativeFramePointerFold(module);
+    auto summary = notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
+    check(summary.SkippedEscapedCallee >= 1,
+          caseName + " integer stack-arg escape marks callee escaped");
+    check(summary.PadPushesRewritten == 0,
+          caseName + " escape keeps real stack arg push");
+    check(countLoadsOf(*caller, r9) == 1,
+          caseName + " escape live pad-register read kept");
+    check(!llvm::verifyModule(module, &llvm::errs()),
+          caseName + " escape module verifies after the pass");
+  };
+
+  runCase("local_slot", [](llvm::Module &module, llvm::Function *callee) {
+    llvm::IRBuilder<> builder(entryTerminator(callee));
+    llvm::Type *i64 = builder.getInt64Ty();
+    auto *pointerType = llvm::PointerType::get(module.getContext(), 0);
+    llvm::GlobalVariable *rsp = module.getGlobalVariable("RSP");
+    llvm::Value *sp = builder.CreateLoad(i64, rsp);
+    llvm::Value *stackArgAddr = builder.CreateAdd(sp, builder.getInt64(8));
+    llvm::Value *localSlot =
+        builder.CreateIntToPtr(builder.CreateAdd(sp, builder.getInt64(-64)),
+                               pointerType);
+    builder.CreateStore(stackArgAddr, localSlot);
+  });
+
+  runCase("non_sp_register",
+          [](llvm::Module &module, llvm::Function *callee) {
+            llvm::IRBuilder<> builder(entryTerminator(callee));
+            llvm::Type *i64 = builder.getInt64Ty();
+            llvm::GlobalVariable *rsp = module.getGlobalVariable("RSP");
+            llvm::GlobalVariable *r10 = createRegisterGlobal(module, "R10");
+            llvm::Value *sp = builder.CreateLoad(i64, rsp);
+            llvm::Value *stackArgAddr =
+                builder.CreateAdd(sp, builder.getInt64(8));
+            builder.CreateStore(stackArgAddr, r10);
+          });
+
+  runCase("select_local_store",
+          [](llvm::Module &module, llvm::Function *callee) {
+            llvm::IRBuilder<> builder(entryTerminator(callee));
+            llvm::Type *i64 = builder.getInt64Ty();
+            auto *pointerType =
+                llvm::PointerType::get(module.getContext(), 0);
+            llvm::GlobalVariable *rsp = module.getGlobalVariable("RSP");
+            llvm::Value *sp = builder.CreateLoad(i64, rsp);
+            llvm::Value *stackArgAddr =
+                builder.CreateAdd(sp, builder.getInt64(8));
+            llvm::Value *selected = builder.CreateSelect(
+                builder.getTrue(), stackArgAddr, builder.getInt64(0));
+            llvm::Value *localSlot = builder.CreateIntToPtr(
+                builder.CreateAdd(sp, builder.getInt64(-64)), pointerType);
+            builder.CreateStore(selected, localSlot);
+          });
+
+  runCase("partial_write_stack_arg",
+          [](llvm::Module &module, llvm::Function *callee) {
+            llvm::IRBuilder<> builder(entryTerminator(callee));
+            llvm::Type *i64 = builder.getInt64Ty();
+            auto *pointerType =
+                llvm::PointerType::get(module.getContext(), 0);
+            llvm::GlobalVariable *rsp = module.getGlobalVariable("RSP");
+            llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+            llvm::Value *sp = builder.CreateLoad(i64, rsp);
+            llvm::Value *stackArgAddr =
+                builder.CreateAdd(sp, builder.getInt64(8));
+            llvm::Function *partialWrite =
+                notdec::bin2llvm::getOrInsertNativeRegisterPartialWrite(
+                    module, pointerType, i64, 64, 64);
+            builder.CreateCall(partialWrite,
+                               {rax, stackArgAddr, builder.getInt64(0)});
+          });
+
+  runCase("atomic_rmw_stack_arg",
+          [](llvm::Module &module, llvm::Function *callee) {
+            llvm::IRBuilder<> builder(entryTerminator(callee));
+            llvm::Type *i64 = builder.getInt64Ty();
+            llvm::GlobalVariable *rsp = module.getGlobalVariable("RSP");
+            auto *atomicSlot = new llvm::GlobalVariable(
+                module, i64, false, llvm::GlobalValue::ExternalLinkage,
+                nullptr, "escape_atomic_slot");
+            llvm::Value *sp = builder.CreateLoad(i64, rsp);
+            llvm::Value *stackArgAddr =
+                builder.CreateAdd(sp, builder.getInt64(8));
+            builder.CreateAtomicRMW(
+                llvm::AtomicRMWInst::Add, atomicSlot, stackArgAddr,
+                llvm::MaybeAlign(8),
+                llvm::AtomicOrdering::SequentiallyConsistent);
+          });
+}
+
+// B4 回归：ret i64 (EntrySP+8) 以及经 PHI 汇合后落入本地槽的栈实参地址
+// 都必须标 Escaped 保守拒绝。
+void testCalleeIntegerEntryStackPointerEscapeReturnAndPhi() {
+  {
+    llvm::LLVMContext context;
+    llvm::Module module("stack-pad-slot-escape-return", context);
+    llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+    llvm::GlobalVariable *r9 = createRegisterGlobal(module, "R9");
+    (void)createRegisterGlobal(module, "RDI");
+    attachAbi(module);
+    llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+    auto *returnType = llvm::FunctionType::get(i64, false);
+    llvm::Function *callee = llvm::Function::Create(
+        returnType, llvm::GlobalValue::InternalLinkage,
+        "escape_return_callee", module);
+    llvm::BasicBlock *entry =
+        llvm::BasicBlock::Create(context, "entry", callee);
+    llvm::IRBuilder<> builder(entry);
+    auto *pointerType = llvm::PointerType::get(context, 0);
+    llvm::Value *sp = builder.CreateLoad(i64, rsp);
+    llvm::Value *addr = builder.CreateAdd(sp, builder.getInt64(8));
+    (void)builder.CreateLoad(i64, builder.CreateIntToPtr(addr, pointerType));
+    builder.CreateRet(addr);
+
+    llvm::Function *caller = buildLivePadPushCaller(
+        module, rsp, r9, "escape_return_caller", "escape_return_callee");
+    check(!llvm::verifyModule(module, &llvm::errs()),
+          "escape-return module verifies before the pass");
+    notdec::bin2llvm::NativeStackPadSlotOptions options;
+    options.Rewrite = true;
+    (void)notdec::bin2llvm::runNativeFramePointerFold(module);
+    auto summary = notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
+    check(summary.SkippedEscapedCallee >= 1,
+          "ret i64 EntrySP+8 marks callee escaped");
+    check(summary.PadPushesRewritten == 0,
+          "ret i64 EntrySP+8 keeps real stack arg push");
+    check(countLoadsOf(*caller, r9) == 1,
+          "ret i64 EntrySP+8 keeps live pad-register read");
+    check(!llvm::verifyModule(module, &llvm::errs()),
+          "escape-return module verifies after the pass");
+  }
+  {
+    llvm::LLVMContext context;
+    llvm::Module module("stack-pad-slot-escape-phi", context);
+    llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+    llvm::GlobalVariable *r9 = createRegisterGlobal(module, "R9");
+    llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+    attachAbi(module);
+    llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+    auto *voidType =
+        llvm::FunctionType::get(llvm::Type::getVoidTy(context), false);
+    llvm::Function *callee = llvm::Function::Create(
+        voidType, llvm::GlobalValue::InternalLinkage, "escape_phi_callee",
+        module);
+    llvm::BasicBlock *entry =
+        llvm::BasicBlock::Create(context, "entry", callee);
+    llvm::BasicBlock *left =
+        llvm::BasicBlock::Create(context, "left", callee);
+    llvm::BasicBlock *right =
+        llvm::BasicBlock::Create(context, "right", callee);
+    llvm::BasicBlock *join =
+        llvm::BasicBlock::Create(context, "join", callee);
+    auto *pointerType = llvm::PointerType::get(context, 0);
+    llvm::IRBuilder<> entryBuilder(entry);
+    llvm::Value *sp = entryBuilder.CreateLoad(i64, rsp);
+    llvm::Value *addr = entryBuilder.CreateAdd(sp, entryBuilder.getInt64(8));
+    (void)entryBuilder.CreateLoad(
+        i64, entryBuilder.CreateIntToPtr(addr, pointerType));
+    llvm::Value *condition = entryBuilder.CreateICmpNE(
+        entryBuilder.CreateLoad(i64, rdi), entryBuilder.getInt64(0));
+    entryBuilder.CreateCondBr(condition, left, right);
+    llvm::IRBuilder<> leftBuilder(left);
+    llvm::Value *leftAddr = leftBuilder.CreateAdd(sp, leftBuilder.getInt64(8));
+    leftBuilder.CreateBr(join);
+    llvm::IRBuilder<> rightBuilder(right);
+    llvm::Value *rightAddr =
+        rightBuilder.CreateAdd(sp, rightBuilder.getInt64(8));
+    rightBuilder.CreateBr(join);
+    llvm::IRBuilder<> joinBuilder(join);
+    llvm::PHINode *phi = joinBuilder.CreatePHI(i64, 2);
+    phi->addIncoming(leftAddr, left);
+    phi->addIncoming(rightAddr, right);
+    llvm::Value *localSlot = joinBuilder.CreateIntToPtr(
+        joinBuilder.CreateAdd(sp, joinBuilder.getInt64(-64)), pointerType);
+    joinBuilder.CreateStore(phi, localSlot);
+    joinBuilder.CreateRetVoid();
+
+    llvm::Function *caller = buildLivePadPushCaller(
+        module, rsp, r9, "escape_phi_caller", "escape_phi_callee");
+    check(!llvm::verifyModule(module, &llvm::errs()),
+          "escape-phi module verifies before the pass");
+    notdec::bin2llvm::NativeStackPadSlotOptions options;
+    options.Rewrite = true;
+    (void)notdec::bin2llvm::runNativeFramePointerFold(module);
+    auto summary = notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
+    check(summary.SkippedEscapedCallee >= 1,
+          "PHI-carried EntrySP+8 store marks callee escaped");
+    check(summary.PadPushesRewritten == 0,
+          "PHI-carried EntrySP+8 store keeps real stack arg push");
+    check(countLoadsOf(*caller, r9) == 1,
+          "PHI-carried EntrySP+8 store keeps live pad-register read");
+    check(!llvm::verifyModule(module, &llvm::errs()),
+          "escape-phi module verifies after the pass");
+  }
+}
+
+// B1 回归：基于 EntrySP / @RSP 的动态下标栈读（包括旧的“负基址本地数组
+// 豁免”与嵌套正偏移形态）都必须标 Incomplete、保守拒绝，不能凭负基址
+// 假设越不过 entry_sp。
+void testCalleeDynamicEntryStackPointerReadMarksIncomplete() {
+  auto runCase = [](llvm::StringRef name, auto &&buildAddress) {
+    const std::string caseName = name.str();
+    llvm::LLVMContext context;
+    llvm::Module module("stack-pad-slot-dynamic-" + caseName, context);
+    llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+    llvm::GlobalVariable *r9 = createRegisterGlobal(module, "R9");
+    llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+    attachAbi(module);
+    llvm::Function *callee =
+        buildCalleeWithStackBytes(module, rsp, caseName, 8);
+    {
+      llvm::IRBuilder<> builder(entryTerminator(callee));
+      llvm::Type *i64 = builder.getInt64Ty();
+      auto *pointerType = llvm::PointerType::get(context, 0);
+      llvm::Value *sp = builder.CreateLoad(i64, rsp);
+      llvm::Value *index = builder.CreateLoad(i64, rdi);
+      llvm::Value *address = buildAddress(builder, sp, index);
+      builder.CreateLoad(i64, builder.CreateIntToPtr(address, pointerType));
+    }
+    llvm::Function *caller = buildLivePadPushCaller(
+        module, rsp, r9, caseName + "_caller", caseName);
+    check(!llvm::verifyModule(module, &llvm::errs()),
+          caseName + " dynamic module verifies before the pass");
+    notdec::bin2llvm::NativeStackPadSlotOptions options;
+    options.Rewrite = true;
+    (void)notdec::bin2llvm::runNativeFramePointerFold(module);
+    auto summary = notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
+    check(summary.SkippedIncompleteStackInputs >= 1,
+          caseName + " dynamic stack-derived read marks callee incomplete");
+    check(summary.PadPushesRewritten == 0,
+          caseName + " dynamic stack-derived read keeps real stack arg push");
+    check(countLoadsOf(*caller, r9) == 1,
+          caseName + " dynamic stack-derived read keeps live pad-register read");
+    check(!llvm::verifyModule(module, &llvm::errs()),
+          caseName + " dynamic module verifies after the pass");
+  };
+  runCase("dynamic_stack_arg", [](auto &builder, auto *sp, auto *index) {
+    llvm::Value *scaled = builder.CreateShl(index, builder.getInt64(3));
+    llvm::Value *base = builder.CreateAdd(sp, builder.getInt64(16));
+    return builder.CreateAdd(base, scaled);
+  });
+  // 旧实现曾按“负基址本地数组”豁免；现在必须保守拒绝。
+  runCase("negative_base_local_array", [](auto &builder, auto *sp, auto *index) {
+    llvm::Value *scaled = builder.CreateShl(index, builder.getInt64(3));
+    llvm::Value *base = builder.CreateAdd(sp, builder.getInt64(-64));
+    return builder.CreateAdd(base, scaled);
+  });
+  runCase("nested_negative_base_positive_inner",
+          [](auto &builder, auto *sp, auto *index) {
+            llvm::Value *base = builder.CreateAdd(sp, builder.getInt64(-64));
+            llvm::Value *scaled =
+                builder.CreateShl(index, builder.getInt64(3));
+            llvm::Value *inner =
+                builder.CreateAdd(scaled, builder.getInt64(80));
+            return builder.CreateAdd(base, inner);
+          });
+  runCase("dynamic_offset_then_negative_const",
+          [](auto &builder, auto *sp, auto *index) {
+            llvm::Value *base = builder.CreateAdd(sp, index);
+            return builder.CreateAdd(base, builder.getInt64(-8));
+          });
+}
+
+// B2 回归：循环 PHI 诱导指针读与超过 512 节点预算的 @RSP 污点链都必须
+// 保守标 Incomplete；环路通过 visited 终止，不能误判为安全。
+void testCalleeLoopPhiAndTaintBudgetMarkIncomplete() {
+  {
+    llvm::LLVMContext context;
+    llvm::Module module("stack-pad-slot-loop-phi", context);
+    llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+    llvm::GlobalVariable *r9 = createRegisterGlobal(module, "R9");
+    attachAbi(module);
+    llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+    auto *voidType =
+        llvm::FunctionType::get(llvm::Type::getVoidTy(context), false);
+    llvm::Function *callee = llvm::Function::Create(
+        voidType, llvm::GlobalValue::InternalLinkage, "loop_phi_callee",
+        module);
+    llvm::BasicBlock *entry =
+        llvm::BasicBlock::Create(context, "entry", callee);
+    llvm::BasicBlock *loop =
+        llvm::BasicBlock::Create(context, "loop", callee);
+    llvm::BasicBlock *exit =
+        llvm::BasicBlock::Create(context, "exit", callee);
+    auto *pointerType = llvm::PointerType::get(context, 0);
+    llvm::IRBuilder<> entryBuilder(entry);
+    llvm::Value *sp = entryBuilder.CreateLoad(i64, rsp);
+    llvm::Value *staticAddr =
+        entryBuilder.CreateAdd(sp, entryBuilder.getInt64(8));
+    (void)entryBuilder.CreateLoad(
+        i64, entryBuilder.CreateIntToPtr(staticAddr, pointerType));
+    llvm::Value *base = entryBuilder.CreateAdd(sp, entryBuilder.getInt64(-64));
+    entryBuilder.CreateBr(loop);
+
+    llvm::IRBuilder<> loopBuilder(loop);
+    llvm::PHINode *phi = loopBuilder.CreatePHI(i64, 2);
+    (void)loopBuilder.CreateLoad(i64,
+                                 loopBuilder.CreateIntToPtr(phi, pointerType));
+    llvm::Value *next = loopBuilder.CreateAdd(phi, loopBuilder.getInt64(16));
+    llvm::Value *condition = loopBuilder.CreateICmpSLT(
+        next, loopBuilder.getInt64(1024));
+    loopBuilder.CreateCondBr(condition, loop, exit);
+    phi->addIncoming(base, entry);
+    phi->addIncoming(next, loop);
+    llvm::IRBuilder<> exitBuilder(exit);
+    exitBuilder.CreateRetVoid();
+
+    llvm::Function *caller = buildLivePadPushCaller(
+        module, rsp, r9, "loop_phi_caller", "loop_phi_callee");
+    check(!llvm::verifyModule(module, &llvm::errs()),
+          "loop-phi module verifies before the pass");
+    notdec::bin2llvm::NativeStackPadSlotOptions options;
+    options.Rewrite = true;
+    (void)notdec::bin2llvm::runNativeFramePointerFold(module);
+    auto summary = notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
+    check(summary.SkippedIncompleteStackInputs >= 1,
+          "loop PHI induction pointer read marks callee incomplete");
+    check(summary.PadPushesRewritten == 0,
+          "loop PHI induction pointer read keeps real stack arg push");
+    check(countLoadsOf(*caller, r9) == 1,
+          "loop PHI induction pointer read keeps live pad-register read");
+    check(!llvm::verifyModule(module, &llvm::errs()),
+          "loop-phi module verifies after the pass");
+  }
+  {
+    llvm::LLVMContext context;
+    llvm::Module module("stack-pad-slot-taint-budget", context);
+    llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+    llvm::GlobalVariable *r9 = createRegisterGlobal(module, "R9");
+    (void)createRegisterGlobal(module, "RDI");
+    attachAbi(module);
+    llvm::Function *callee =
+        buildCalleeWithStackBytes(module, rsp, "taint_budget_callee", 8);
+    {
+      llvm::IRBuilder<> builder(entryTerminator(callee));
+      llvm::Type *i64 = builder.getInt64Ty();
+      auto *pointerType = llvm::PointerType::get(context, 0);
+      llvm::Value *sp = builder.CreateLoad(i64, rsp);
+      llvm::Value *chain = builder.CreateAdd(sp, builder.getInt64(0));
+      for (int step = 0; step < 600; ++step) {
+        chain = builder.CreateAdd(chain, builder.getInt64(0));
+      }
+      builder.CreateLoad(i64, builder.CreateIntToPtr(chain, pointerType));
+    }
+    llvm::Function *caller = buildLivePadPushCaller(
+        module, rsp, r9, "taint_budget_caller", "taint_budget_callee");
+    check(!llvm::verifyModule(module, &llvm::errs()),
+          "taint-budget module verifies before the pass");
+    notdec::bin2llvm::NativeStackPadSlotOptions options;
+    options.Rewrite = true;
+    (void)notdec::bin2llvm::runNativeFramePointerFold(module);
+    auto summary = notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
+    check(summary.SkippedIncompleteStackInputs >= 1,
+          "overflowing @RSP taint budget marks callee incomplete");
+    check(summary.PadPushesRewritten == 0,
+          "overflowing @RSP taint budget keeps real stack arg push");
+    check(countLoadsOf(*caller, r9) == 1,
+          "overflowing @RSP taint budget keeps live pad-register read");
+    check(!llvm::verifyModule(module, &llvm::errs()),
+          "taint-budget module verifies after the pass");
+  }
+}
+
+// B3 回归：volatile / atomic load 与从低于 stackShift 起始偏移跨入栈实参区
+// 的宽 load 都必须计入 D（而不是被跳过导致 D 低估）。
+void testCalleeVolatileAtomicAndWideStackArgReadsCounted() {
+  auto runCase = [](llvm::StringRef name, int64_t offset, bool isVolatile,
+                    bool isAtomic) {
+    const std::string caseName = name.str();
+    llvm::LLVMContext context;
+    llvm::Module module("stack-pad-slot-" + caseName, context);
+    llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+    llvm::GlobalVariable *r9 = createRegisterGlobal(module, "R9");
+    (void)createRegisterGlobal(module, "RDI");
+    attachAbi(module);
+    auto *voidType =
+        llvm::FunctionType::get(llvm::Type::getVoidTy(context), false);
+    llvm::Function *callee = llvm::Function::Create(
+        voidType, llvm::GlobalValue::InternalLinkage, caseName, module);
+    llvm::BasicBlock *entry =
+        llvm::BasicBlock::Create(context, "entry", callee);
+    llvm::IRBuilder<> builder(entry);
+    llvm::Type *i64 = builder.getInt64Ty();
+    auto *pointerType = llvm::PointerType::get(context, 0);
+    llvm::Value *sp = builder.CreateLoad(i64, rsp);
+    llvm::Value *addr = builder.CreateAdd(sp, builder.getInt64(offset));
+    llvm::LoadInst *load = builder.CreateLoad(
+        i64, builder.CreateIntToPtr(addr, pointerType));
+    if (isVolatile) {
+      load->setVolatile(true);
+    }
+    if (isAtomic) {
+      load->setAtomic(llvm::AtomicOrdering::Monotonic);
+    }
+    builder.CreateRetVoid();
+
+    llvm::Function *caller = buildLivePadPushCaller(
+        module, rsp, r9, caseName + "_caller", caseName);
+    check(!llvm::verifyModule(module, &llvm::errs()),
+          caseName + " module verifies before the pass");
+    notdec::bin2llvm::NativeStackPadSlotOptions options;
+    options.Rewrite = true;
+    (void)notdec::bin2llvm::runNativeFramePointerFold(module);
+    auto summary = notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
+    check(summary.SkippedIncompleteStackInputs == 0,
+          caseName + " stack arg read is counted without Incomplete");
+    check(summary.PadPushesRewritten == 1,
+          caseName + " volatile/atomic/wide stack arg read yields exact D=8");
+    check(countLoadsOf(*caller, r9) == 0,
+          caseName + " pad-register read removed");
+    check(!llvm::verifyModule(module, &llvm::errs()),
+          caseName + " module verifies after the pass");
+  };
+  runCase("volatile_stack_arg", 8, /*isVolatile=*/true, /*isAtomic=*/false);
+  runCase("atomic_stack_arg", 8, /*isVolatile=*/false, /*isAtomic=*/true);
+  runCase("wide_cross_shift_stack_arg", 4, /*isVolatile=*/false,
+          /*isAtomic=*/false);
+}
+
+// M2 回归：对齐过的 SP 基址（and rsp, -32 -> RelativeStackPointer）上的
+// 访存无法换算回 entry_sp，必须标 Incomplete 保守拒绝。
+void testCalleeRelativeStackPointerAccessMarksIncomplete() {
+  llvm::LLVMContext context;
+  llvm::Module module("stack-pad-slot-relative-sp", context);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *r9 = createRegisterGlobal(module, "R9");
+  (void)createRegisterGlobal(module, "RDI");
+  attachAbi(module);
+  llvm::Function *callee =
+      buildCalleeWithStackBytes(module, rsp, "relative_sp_callee", 8);
+  {
+    llvm::IRBuilder<> builder(entryTerminator(callee));
+    llvm::Type *i64 = builder.getInt64Ty();
+    auto *pointerType = llvm::PointerType::get(context, 0);
+    llvm::Value *sp = builder.CreateLoad(i64, rsp);
+    llvm::Value *aligned = builder.CreateAnd(sp, builder.getInt64(-32));
+    llvm::Value *addr = builder.CreateAdd(aligned, builder.getInt64(16));
+    builder.CreateLoad(i64, builder.CreateIntToPtr(addr, pointerType));
+  }
+  llvm::Function *caller = buildLivePadPushCaller(
+      module, rsp, r9, "relative_sp_caller", "relative_sp_callee");
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "relative-sp module verifies before the pass");
+  notdec::bin2llvm::NativeStackPadSlotOptions options;
+  options.Rewrite = true;
+  (void)notdec::bin2llvm::runNativeFramePointerFold(module);
+  auto summary = notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
+  check(summary.SkippedIncompleteStackInputs >= 1,
+        "RelativeStackPointer memory access marks callee incomplete");
+  check(summary.PadPushesRewritten == 0,
+        "RelativeStackPointer memory access keeps real stack arg push");
+  check(countLoadsOf(*caller, r9) == 1,
+        "RelativeStackPointer memory access keeps live pad-register read");
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "relative-sp module verifies after the pass");
+}
+
+// M4 回归：非精确外部 callee（noreturn abort，无调用点 hint）上，
+// knownDHitAllowsPadStore 仍必须经 padStoreCarriesLiveValue 拒绝 live 值
+// 补位 push，不能因为前向布局 noreturn 提前终止就放行。
+void testKnownDHitAllowsPadStoreRejectsLiveValueOnNonExactExternal() {
+  llvm::LLVMContext context;
+  llvm::Module module("stack-pad-slot-kn-d-live-external", context);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  llvm::GlobalVariable *rbx = createRegisterGlobal(module, "RBX");
+  llvm::GlobalVariable *r12 = createRegisterGlobal(module, "R12");
+  llvm::GlobalVariable *r13 = createRegisterGlobal(module, "R13");
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  attachAbi(module);
+  llvm::Function *abortFn = declareExternalVoid(module, "abort");
+
+  auto *type = llvm::FunctionType::get(llvm::Type::getVoidTy(context), false);
+  llvm::Function *caller = llvm::Function::Create(
+      type, llvm::GlobalValue::InternalLinkage, "kn_d_live_external_caller",
+      module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::IRBuilder<> builder(entry);
+  subtractDynamicStackPointer(builder, rsp, rax);
+  pushRegister(builder, rsp, rdi);
+  pushRegister(builder, rsp, rbx);
+  pushRegister(builder, rsp, r12);
+  pushRegister(builder, rsp, r13);
+  builder.CreateCall(abortFn);
+  builder.CreateRetVoid();
+
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "known-D-live-external module verifies before the pass");
+  notdec::bin2llvm::NativeStackPadSlotOptions options;
+  options.Rewrite = true;
+  (void)notdec::bin2llvm::runNativeFramePointerFold(module);
+  auto summary = notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
+  check(summary.ClobberedPadPushesRewritten == 0,
+        "non-exact external callee still rejects live-value pad push");
+  check(countLoadsOf(*caller, rdi) == 1,
+        "non-exact external callee keeps live pad-register read");
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "known-D-live-external module verifies after the pass");
+}
+
+// 负例 6：即使 ExactUpperBound == true，夹在传出实参之间的候选 push
+// （hasPushAbovePadInOutgoingRun）仍必须拒绝。
+void testCallsitePadSandwichedExactCalleeStillKept() {
+  llvm::LLVMContext context;
+  llvm::Module module("stack-pad-slot-sandwiched-exact", context);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *r9 = createRegisterGlobal(module, "R9");
+  (void)createRegisterGlobal(module, "RDI");
+  attachAbi(module);
+  buildCallee(module, rsp);
+
+  auto *type =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), false);
+  llvm::Function *caller = llvm::Function::Create(
+      type, llvm::GlobalValue::InternalLinkage, "sandwiched_exact_caller",
+      module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::IRBuilder<> builder(entry);
+  pushConstant(builder, rsp, 0);
+  pushRegister(builder, rsp, r9);
+  pushConstant(builder, rsp, 1);
+  builder.CreateCall(module.getFunction("callee"));
+  addStackPointer(builder, rsp, 24);
+  builder.CreateRetVoid();
+
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "sandwiched-exact module verifies before the pass");
+  notdec::bin2llvm::NativeStackPadSlotOptions options;
+  options.Rewrite = true;
+  (void)notdec::bin2llvm::runNativeFramePointerFold(module);
+  auto summary = notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
+  check(summary.PadPushesRewritten == 0,
+        "sandwiched push rejected even for exact-upper-bound callee");
+  check(summary.ClobberedPadPushesRewritten == 0,
+        "sandwiched push not rewritten via clobbered path");
+  check(summary.PadDefsNonPush == 1,
+        "sandwiched guard rejects the exact-callee candidate");
+  check(countLoadsOf(*caller, r9) == 1,
+        "sandwiched live pad-register read kept");
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "sandwiched-exact module verifies after the pass");
+}
+
+// B4 残余（1）回归：整型 EntrySP 逃逸 BFS 必须穿透未解析 BinaryOperator。
+// %b = add(add(sp,8), %idx) 写入本地槽、作为 call 实参或直接返回，都必须
+// 保守拒绝，不能改写 live pad push。同时验证明确解回 EntrySP+0 的尾声
+// sub(add(sp,8),8) 不会被误伤。
+void testCalleeIntegerEscapeTraversesUnresolvedBinary() {
+  const auto runCase = [](llvm::StringRef name, auto &&appendUse) {
+    const std::string caseName = name.str();
+    llvm::LLVMContext context;
+    llvm::Module module("stack-pad-slot-binary-escape-" + caseName, context);
+    llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+    llvm::GlobalVariable *r9 = createRegisterGlobal(module, "R9");
+    llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+    attachAbi(module);
+    llvm::Function *callee =
+        buildCalleeWithStackBytes(module, rsp, caseName, 8);
+    appendUse(module, callee, rsp, rdi);
+    llvm::Function *caller = buildLivePadPushCaller(
+        module, rsp, r9, caseName + "_caller", caseName);
+    check(!llvm::verifyModule(module, &llvm::errs()),
+          caseName + " binary escape module verifies before the pass");
+    notdec::bin2llvm::NativeStackPadSlotOptions options;
+    options.Rewrite = true;
+    (void)notdec::bin2llvm::runNativeFramePointerFold(module);
+    auto summary =
+        notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
+    check(summary.SkippedEscapedCallee >= 1 ||
+              summary.SkippedIncompleteStackInputs >= 1,
+          caseName + " unresolved binary stack-derived escape rejected");
+    check(summary.PadPushesRewritten == 0,
+          caseName + " unresolved binary escape keeps real stack arg push");
+    check(countLoadsOf(*caller, r9) == 1,
+          caseName + " unresolved binary escape keeps live pad-register read");
+    check(!llvm::verifyModule(module, &llvm::errs()),
+          caseName + " binary escape module verifies after the pass");
+  };
+
+  runCase("binary_store_local",
+          [](llvm::Module &module, llvm::Function *callee,
+             llvm::GlobalVariable *rsp, llvm::GlobalVariable *rdi) {
+            llvm::IRBuilder<> builder(entryTerminator(callee));
+            llvm::Type *i64 = builder.getInt64Ty();
+            auto *pointerType =
+                llvm::PointerType::get(module.getContext(), 0);
+            llvm::Value *sp = builder.CreateLoad(i64, rsp);
+            llvm::Value *index = builder.CreateLoad(i64, rdi);
+            llvm::Value *stackArgAddr =
+                builder.CreateAdd(sp, builder.getInt64(8));
+            llvm::Value *dynamicAddr =
+                builder.CreateAdd(stackArgAddr, index);
+            llvm::Value *localSlot = builder.CreateIntToPtr(
+                builder.CreateAdd(sp, builder.getInt64(-64)), pointerType);
+            builder.CreateStore(dynamicAddr, localSlot);
+          });
+
+  runCase("binary_call_arg",
+          [](llvm::Module &module, llvm::Function *callee,
+             llvm::GlobalVariable *rsp, llvm::GlobalVariable *rdi) {
+            llvm::IRBuilder<> builder(entryTerminator(callee));
+            llvm::Type *i64 = builder.getInt64Ty();
+            llvm::Value *sp = builder.CreateLoad(i64, rsp);
+            llvm::Value *index = builder.CreateLoad(i64, rdi);
+            llvm::Value *dynamicAddr = builder.CreateAdd(
+                builder.CreateAdd(sp, builder.getInt64(8)), index);
+            llvm::Function *helper = llvm::Function::Create(
+                llvm::FunctionType::get(
+                    llvm::Type::getVoidTy(module.getContext()), {i64}, false),
+                llvm::GlobalValue::ExternalLinkage, "binary_escape_helper",
+                module);
+            builder.CreateCall(helper, {dynamicAddr});
+          });
+
+  {
+    llvm::LLVMContext context;
+    llvm::Module module("stack-pad-slot-binary-escape-ret", context);
+    llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+    llvm::GlobalVariable *r9 = createRegisterGlobal(module, "R9");
+    llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+    attachAbi(module);
+    llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+    llvm::Function *callee = llvm::Function::Create(
+        llvm::FunctionType::get(i64, false),
+        llvm::GlobalValue::InternalLinkage, "binary_escape_ret", module);
+    llvm::BasicBlock *entry =
+        llvm::BasicBlock::Create(context, "entry", callee);
+    llvm::IRBuilder<> builder(entry);
+    auto *pointerType = llvm::PointerType::get(context, 0);
+    llvm::Value *sp = builder.CreateLoad(i64, rsp);
+    llvm::Value *stackArgAddr = builder.CreateAdd(sp, builder.getInt64(8));
+    (void)builder.CreateLoad(
+        i64, builder.CreateIntToPtr(stackArgAddr, pointerType));
+    llvm::Value *index = builder.CreateLoad(i64, rdi);
+    llvm::Value *dynamicAddr = builder.CreateAdd(stackArgAddr, index);
+    builder.CreateRet(dynamicAddr);
+
+    llvm::Function *caller = buildLivePadPushCaller(
+        module, rsp, r9, "binary_escape_ret_caller", "binary_escape_ret");
+    check(!llvm::verifyModule(module, &llvm::errs()),
+          "binary escape ret module verifies before the pass");
+    notdec::bin2llvm::NativeStackPadSlotOptions options;
+    options.Rewrite = true;
+    (void)notdec::bin2llvm::runNativeFramePointerFold(module);
+    auto summary =
+        notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
+    check(summary.SkippedEscapedCallee >= 1 ||
+              summary.SkippedIncompleteStackInputs >= 1,
+          "ret of unresolved binary stack-derived address rejected");
+    check(summary.PadPushesRewritten == 0,
+          "ret of unresolved binary stack address keeps real stack arg push");
+    check(countLoadsOf(*caller, r9) == 1,
+          "ret of unresolved binary stack address keeps live pad-register read");
+    check(!llvm::verifyModule(module, &llvm::errs()),
+          "binary escape ret module verifies after the pass");
+  }
+
+  {
+    llvm::LLVMContext context;
+    llvm::Module module("stack-pad-slot-binary-resolved-epilogue", context);
+    llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+    llvm::GlobalVariable *r9 = createRegisterGlobal(module, "R9");
+    (void)createRegisterGlobal(module, "RDI");
+    attachAbi(module);
+    llvm::Function *callee = buildCalleeWithStackBytes(
+        module, rsp, "binary_resolved_epilogue", 8);
+    {
+      llvm::IRBuilder<> builder(entryTerminator(callee));
+      llvm::Type *i64 = builder.getInt64Ty();
+      auto *pointerType = llvm::PointerType::get(context, 0);
+      llvm::Value *sp = builder.CreateLoad(i64, rsp);
+      llvm::Value *stackArgAddr =
+          builder.CreateAdd(sp, builder.getInt64(8));
+      llvm::Value *epilogue =
+          builder.CreateSub(stackArgAddr, builder.getInt64(8));
+      llvm::Value *localSlot = builder.CreateIntToPtr(
+          builder.CreateAdd(sp, builder.getInt64(-64)), pointerType);
+      builder.CreateStore(epilogue, localSlot);
+    }
+    llvm::Function *caller = buildLivePadPushCaller(
+        module, rsp, r9, "binary_resolved_epilogue_caller",
+        "binary_resolved_epilogue");
+    check(!llvm::verifyModule(module, &llvm::errs()),
+          "resolved binary epilogue module verifies before the pass");
+    notdec::bin2llvm::NativeStackPadSlotOptions options;
+    options.Rewrite = true;
+    (void)notdec::bin2llvm::runNativeFramePointerFold(module);
+    auto summary =
+        notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
+    check(summary.SkippedEscapedCallee == 0 &&
+              summary.SkippedIncompleteStackInputs == 0,
+          "sub(add(sp,8),8) resolving to EntrySP+0 is not rejected");
+    check(summary.PadPushesRewritten == 1,
+          "resolved binary epilogue callee still allows pad rewrite");
+    check(countLoadsOf(*caller, r9) == 0,
+          "resolved binary epilogue dead pad-register read removed");
+    check(!llvm::verifyModule(module, &llvm::errs()),
+          "resolved binary epilogue module verifies after the pass");
+  }
+}
+
+// B4 残余（1）回归：动态 @RSP 污点值在 Store / Call / Return / Atomic
+// 消费处必须标 Incomplete，不能把未解析栈派生值当成可安全忽略的值。
+void testCalleeDynamicStackPointerTaintConsumersMarkIncomplete() {
+  const auto runCase = [](llvm::StringRef name, auto &&buildCallee) {
+    const std::string caseName = name.str();
+    llvm::LLVMContext context;
+    llvm::Module module("stack-pad-slot-dynamic-taint-" + caseName, context);
+    llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+    llvm::GlobalVariable *r9 = createRegisterGlobal(module, "R9");
+    llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+    attachAbi(module);
+    (void)buildCallee(module, rsp, rdi, caseName);
+    llvm::Function *caller = buildLivePadPushCaller(
+        module, rsp, r9, caseName + "_caller", caseName);
+    check(!llvm::verifyModule(module, &llvm::errs()),
+          caseName + " dynamic taint module verifies before the pass");
+    notdec::bin2llvm::NativeStackPadSlotOptions options;
+    options.Rewrite = true;
+    (void)notdec::bin2llvm::runNativeFramePointerFold(module);
+    auto summary =
+        notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
+    check(summary.SkippedIncompleteStackInputs >= 1,
+          caseName + " dynamic @RSP taint consumer marks callee incomplete");
+    check(summary.PadPushesRewritten == 0,
+          caseName + " dynamic @RSP taint consumer keeps real stack arg push");
+    check(countLoadsOf(*caller, r9) == 1,
+          caseName + " dynamic @RSP taint consumer keeps live pad-register read");
+    check(!llvm::verifyModule(module, &llvm::errs()),
+          caseName + " dynamic taint module verifies after the pass");
+  };
+
+  runCase("taint_store_local",
+          [](llvm::Module &module, llvm::GlobalVariable *rsp,
+             llvm::GlobalVariable *rdi,
+             llvm::StringRef name) -> llvm::Function * {
+            llvm::Function *callee =
+                buildCalleeWithStackBytes(module, rsp, name, 8);
+            llvm::IRBuilder<> builder(entryTerminator(callee));
+            llvm::Type *i64 = builder.getInt64Ty();
+            auto *pointerType =
+                llvm::PointerType::get(module.getContext(), 0);
+            llvm::Value *sp = builder.CreateLoad(i64, rsp);
+            llvm::Value *dyn = builder.CreateLoad(i64, rdi);
+            llvm::Value *dynamicSp = builder.CreateSub(sp, dyn);
+            llvm::Value *localSlot = builder.CreateIntToPtr(
+                builder.CreateAdd(sp, builder.getInt64(-64)), pointerType);
+            builder.CreateStore(dynamicSp, localSlot);
+            return callee;
+          });
+
+  runCase("taint_call_arg",
+          [](llvm::Module &module, llvm::GlobalVariable *rsp,
+             llvm::GlobalVariable *rdi,
+             llvm::StringRef name) -> llvm::Function * {
+            llvm::Function *callee =
+                buildCalleeWithStackBytes(module, rsp, name, 8);
+            llvm::IRBuilder<> builder(entryTerminator(callee));
+            llvm::Type *i64 = builder.getInt64Ty();
+            llvm::Value *sp = builder.CreateLoad(i64, rsp);
+            llvm::Value *dyn = builder.CreateLoad(i64, rdi);
+            llvm::Value *dynamicSp = builder.CreateSub(sp, dyn);
+            llvm::Function *helper = llvm::Function::Create(
+                llvm::FunctionType::get(
+                    llvm::Type::getVoidTy(module.getContext()), {i64}, false),
+                llvm::GlobalValue::ExternalLinkage, "dynamic_taint_helper",
+                module);
+            builder.CreateCall(helper, {dynamicSp});
+            return callee;
+          });
+
+  runCase("taint_return",
+          [](llvm::Module &module, llvm::GlobalVariable *rsp,
+             llvm::GlobalVariable *rdi,
+             llvm::StringRef name) -> llvm::Function * {
+            llvm::LLVMContext &context = module.getContext();
+            llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+            llvm::Function *callee = llvm::Function::Create(
+                llvm::FunctionType::get(i64, false),
+                llvm::GlobalValue::InternalLinkage, name, module);
+            llvm::BasicBlock *entry =
+                llvm::BasicBlock::Create(context, "entry", callee);
+            llvm::IRBuilder<> builder(entry);
+            auto *pointerType = llvm::PointerType::get(context, 0);
+            llvm::Value *sp = builder.CreateLoad(i64, rsp);
+            llvm::Value *stackArgAddr =
+                builder.CreateAdd(sp, builder.getInt64(8));
+            (void)builder.CreateLoad(
+                i64, builder.CreateIntToPtr(stackArgAddr, pointerType));
+            llvm::Value *dyn = builder.CreateLoad(i64, rdi);
+            llvm::Value *dynamicSp = builder.CreateSub(sp, dyn);
+            builder.CreateRet(dynamicSp);
+            return callee;
+          });
+
+  runCase("taint_atomic_rmw",
+          [](llvm::Module &module, llvm::GlobalVariable *rsp,
+             llvm::GlobalVariable *rdi,
+             llvm::StringRef name) -> llvm::Function * {
+            llvm::Function *callee =
+                buildCalleeWithStackBytes(module, rsp, name, 8);
+            llvm::IRBuilder<> builder(entryTerminator(callee));
+            llvm::Type *i64 = builder.getInt64Ty();
+            auto *atomicSlot = new llvm::GlobalVariable(
+                module, i64, false, llvm::GlobalValue::ExternalLinkage,
+                nullptr, "dynamic_taint_atomic_rmw_slot");
+            llvm::Value *sp = builder.CreateLoad(i64, rsp);
+            llvm::Value *dyn = builder.CreateLoad(i64, rdi);
+            llvm::Value *dynamicSp = builder.CreateSub(sp, dyn);
+            builder.CreateAtomicRMW(
+                llvm::AtomicRMWInst::Add, atomicSlot, dynamicSp,
+                llvm::MaybeAlign(8),
+                llvm::AtomicOrdering::SequentiallyConsistent);
+            return callee;
+          });
+
+  runCase("taint_atomic_cmpxchg",
+          [](llvm::Module &module, llvm::GlobalVariable *rsp,
+             llvm::GlobalVariable *rdi,
+             llvm::StringRef name) -> llvm::Function * {
+            llvm::Function *callee =
+                buildCalleeWithStackBytes(module, rsp, name, 8);
+            llvm::IRBuilder<> builder(entryTerminator(callee));
+            llvm::Type *i64 = builder.getInt64Ty();
+            auto *atomicSlot = new llvm::GlobalVariable(
+                module, i64, false, llvm::GlobalValue::ExternalLinkage,
+                nullptr, "dynamic_taint_atomic_cmpxchg_slot");
+            llvm::Value *sp = builder.CreateLoad(i64, rsp);
+            llvm::Value *dyn = builder.CreateLoad(i64, rdi);
+            llvm::Value *dynamicSp = builder.CreateSub(sp, dyn);
+            builder.CreateAtomicCmpXchg(
+                atomicSlot, dynamicSp, builder.getInt64(0),
+                llvm::MaybeAlign(8),
+                llvm::AtomicOrdering::SequentiallyConsistent,
+                llvm::AtomicOrdering::SequentiallyConsistent);
+            return callee;
+          });
+}
+
+// B4 残余（2）回归：@RBP 不再豁免“允许写入的栈指针寄存器”。
+// a) 动态 @RSP 污点写入 @RBP 再经 @RBP 访存，必须标 Incomplete。
+// b) 栈实参地址 EntrySP+8 写入 @RBP，即使随后 load @RBP 被 phase 0
+//    折叠，也必须因 store @RBP 标 Escaped。
+void testCalleeRbpStoreStackEscapeAndDynamicTaint() {
+  {
+    llvm::LLVMContext context;
+    llvm::Module module("stack-pad-slot-rbp-dynamic-store", context);
+    llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+    llvm::GlobalVariable *r9 = createRegisterGlobal(module, "R9");
+    llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+    llvm::GlobalVariable *rbp = createRegisterGlobal(module, "RBP");
+    attachAbi(module);
+    llvm::Function *callee =
+        buildCalleeWithStackBytes(module, rsp, "rbp_dynamic_store", 8);
+    {
+      llvm::IRBuilder<> builder(entryTerminator(callee));
+      llvm::Type *i64 = builder.getInt64Ty();
+      auto *pointerType = llvm::PointerType::get(context, 0);
+      llvm::Value *sp = builder.CreateLoad(i64, rsp);
+      llvm::Value *dyn = builder.CreateLoad(i64, rdi);
+      llvm::Value *dynamicSp = builder.CreateSub(sp, dyn);
+      builder.CreateStore(dynamicSp, rbp);
+      llvm::Value *rbpValue = builder.CreateLoad(i64, rbp);
+      llvm::Value *addr = builder.CreateAdd(rbpValue, builder.getInt64(16));
+      (void)builder.CreateLoad(
+          i64, builder.CreateIntToPtr(addr, pointerType));
+    }
+    llvm::Function *caller = buildLivePadPushCaller(
+        module, rsp, r9, "rbp_dynamic_store_caller", "rbp_dynamic_store");
+    check(!llvm::verifyModule(module, &llvm::errs()),
+          "rbp dynamic store module verifies before the pass");
+    notdec::bin2llvm::NativeStackPadSlotOptions options;
+    options.Rewrite = true;
+    (void)notdec::bin2llvm::runNativeFramePointerFold(module);
+    auto summary =
+        notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
+    check(summary.SkippedIncompleteStackInputs >= 1,
+          "dynamic @RSP stored to @RBP marks callee incomplete");
+    check(summary.PadPushesRewritten == 0,
+          "dynamic @RSP stored to @RBP keeps real stack arg push");
+    check(countLoadsOf(*caller, r9) == 1,
+          "dynamic @RSP stored to @RBP keeps live pad-register read");
+    check(!llvm::verifyModule(module, &llvm::errs()),
+          "rbp dynamic store module verifies after the pass");
+  }
+  {
+    llvm::LLVMContext context;
+    llvm::Module module("stack-pad-slot-rbp-static-store", context);
+    llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+    llvm::GlobalVariable *r9 = createRegisterGlobal(module, "R9");
+    (void)createRegisterGlobal(module, "RDI");
+    llvm::GlobalVariable *rbp = createRegisterGlobal(module, "RBP");
+    attachAbi(module);
+    llvm::Function *callee =
+        buildCalleeWithStackBytes(module, rsp, "rbp_static_store", 8);
+    {
+      llvm::IRBuilder<> builder(entryTerminator(callee));
+      llvm::Type *i64 = builder.getInt64Ty();
+      llvm::Value *sp = builder.CreateLoad(i64, rsp);
+      llvm::Value *stackArgAddr =
+          builder.CreateAdd(sp, builder.getInt64(8));
+      builder.CreateStore(stackArgAddr, rbp);
+      (void)builder.CreateLoad(i64, rbp);
+    }
+    llvm::Function *caller = buildLivePadPushCaller(
+        module, rsp, r9, "rbp_static_store_caller", "rbp_static_store");
+    check(!llvm::verifyModule(module, &llvm::errs()),
+          "rbp static store module verifies before the pass");
+    notdec::bin2llvm::NativeStackPadSlotOptions options;
+    options.Rewrite = true;
+    (void)notdec::bin2llvm::runNativeFramePointerFold(module);
+    auto summary =
+        notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
+    check(summary.SkippedEscapedCallee >= 1,
+          "EntrySP+8 stored to @RBP marks callee escaped");
+    check(summary.PadPushesRewritten == 0,
+          "EntrySP+8 stored to @RBP keeps real stack arg push");
+    check(countLoadsOf(*caller, r9) == 1,
+          "EntrySP+8 stored to @RBP keeps live pad-register read");
+    check(!llvm::verifyModule(module, &llvm::errs()),
+          "rbp static store module verifies after the pass");
+  }
+}
+
 } // namespace
 
 int main() {
@@ -5602,17 +6969,17 @@ int main() {
   testFp80DoublePushCrossBlockDiamondElided();
   testFp80DoublePushCrossBlockSlotReadKept();
   testCallsitePadBetweenVarargArgsKept();
-  testCallsitePadLiveReturnValueKept();
+  testCallsitePadLiveReturnValueRewrittenForExactCallee();
   testCallsitePadNonOutputClobberRewritten();
   testCallsitePadDiamondClobberRewritten();
-  testCallsitePadDiamondLocalWriteKept();
-  testCallsitePadCalleeSavedLocalWriteKept();
-  testCallsitePadFipaRaPreservedLeafKept();
-  testCallsitePadEntryAbiInputKept();
+  testCallsitePadDiamondLocalWriteRewrittenForExactCallee();
+  testCallsitePadCalleeSavedLocalWriteRewrittenForExactCallee();
+  testCallsitePadFipaRaPreservedLeafRewrittenForExactCallee();
+  testCallsitePadEntryAbiInputRewrittenForExactCallee();
   testCallsitePadEntryNonInputRewritten();
-  testCallsitePadIndirectCallClobberKept();
-  testCallsitePadExternalRaxReturnValueKept();
-  testCallsitePadMayExternalClobberInternalKept();
+  testCallsitePadIndirectCallClobberRewrittenForExactCallee();
+  testCallsitePadExternalRaxReturnValueRewrittenForExactCallee();
+  testCallsitePadMayExternalClobberInternalRewrittenForExactCallee();
   testCallsitePadSandwichedEntryValueKept();
   testVarargPrologueCalleePadSkipped();
   testPrologueRaxPadEscapedToCall();
@@ -5621,6 +6988,22 @@ int main() {
   testPrologueRaxPadAbiArgumentRegisterKept();
   testPrologueRaxPadLocallyModifiedRaxKept();
   testPrologueRaxPadReadBeforeInitializationKept();
+  testCallsitePadExactUpperBoundLiveValuesRewritten();
+  testPreFrameIntegerOnlyVarArgCalleePadSkipped();
+  testPreFramePackedGpFpVarArgCalleePadSkipped();
+  testCalleeTailCallCompletenessMarksIncomplete();
+  testCalleeExternalTailCallWithoutTypedParamsMarksIncomplete();
+  testCalleeIntegerEntryStackPointerEscapeMarksEscaped();
+  testCalleeIntegerEntryStackPointerEscapeReturnAndPhi();
+  testCalleeDynamicEntryStackPointerReadMarksIncomplete();
+  testCalleeLoopPhiAndTaintBudgetMarkIncomplete();
+  testCalleeVolatileAtomicAndWideStackArgReadsCounted();
+  testCalleeRelativeStackPointerAccessMarksIncomplete();
+  testKnownDHitAllowsPadStoreRejectsLiveValueOnNonExactExternal();
+  testCallsitePadSandwichedExactCalleeStillKept();
+  testCalleeIntegerEscapeTraversesUnresolvedBinary();
+  testCalleeDynamicStackPointerTaintConsumersMarkIncomplete();
+  testCalleeRbpStoreStackEscapeAndDynamicTaint();
   if (Failures != 0) {
     std::cerr << Failures << " failure(s)\n";
     return 1;

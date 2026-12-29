@@ -2,6 +2,7 @@
 #include "notdec-bin2llvm/passes/register/NativeLocalRegisterSSA.h"
 #include "notdec-bin2llvm/passes/register/NativeRegisterDemandAnalysis.h"
 #include "notdec-bin2llvm/passes/register/NativeRegisterInterfaceRewrite.h"
+#include "notdec-bin2llvm/passes/stack/NativeStackAddress.h"
 
 namespace {
 
@@ -2704,16 +2705,18 @@ struct IntegerOnlyVarArgFixture {
 // 落在 FP 保存区偏移区间里，模拟 FUN_2b3900 的 callee-saved 复用。
 IntegerOnlyVarArgFixture buildIntegerOnlyVarArgFixture(
     llvm::Module &module, const llvm::Twine &name, llvm::IRBuilder<> &builder,
-    bool emitOverflowArea, uint64_t overflowOffset, uint64_t regSaveOffset) {
+    bool emitOverflowArea, uint64_t overflowOffset, uint64_t regSaveOffset,
+    bool overflowViaRcx = false) {
   llvm::LLVMContext &context = module.getContext();
   auto *i64Type = llvm::Type::getInt64Ty(context);
   auto *i32Type = llvm::Type::getInt32Ty(context);
   attachTestAbiWithInputs(module, {"RDI", "RSI", "RDX", "RCX", "R8", "R9"});
   llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
   llvm::GlobalVariable *rbx = createRegisterGlobal(module, "RBX");
+  llvm::GlobalVariable *rcx = createRegisterGlobal(module, "RCX");
   llvm::GlobalVariable *savedRegisters[] = {
       createRegisterGlobal(module, "RSI"), createRegisterGlobal(module, "RDX"),
-      createRegisterGlobal(module, "RCX"), createRegisterGlobal(module, "R8"),
+      rcx, createRegisterGlobal(module, "R8"),
       createRegisterGlobal(module, "R9")};
   llvm::Function *useVaList = llvm::Function::Create(
       llvm::FunctionType::get(llvm::Type::getVoidTy(context),
@@ -2746,7 +2749,12 @@ IntegerOnlyVarArgFixture buildIntegerOnlyVarArgFixture(
     llvm::Value *overflow = builder.CreateAdd(
         entrySp, llvm::ConstantInt::get(i64Type, overflowOffset),
         "overflow_arg_area");
-    builder.CreateStore(overflow, emitFramePointer(builder, frame, 8));
+    llvm::Value *overflowValue = overflow;
+    if (overflowViaRcx) {
+      builder.CreateStore(overflow, rcx);
+      overflowValue = builder.CreateLoad(i64Type, rcx, "overflow_rcx");
+    }
+    builder.CreateStore(overflowValue, emitFramePointer(builder, frame, 8));
   }
   builder.CreateStore(
       builder.CreatePtrToInt(emitFramePointer(builder, frame, regSaveOffset),
@@ -2850,6 +2858,50 @@ bool testIntegerOnlyVarArgPrologueRejectsIncompleteTriple() {
     ok &= expect(skipped, message.c_str());
   }
   return ok;
+}
+
+// 同块唯一 @RCX store/load 中转：overflow_arg_area 经临时寄存器转发后，
+// 纯整型三元组仍应被识别并完整改写。
+bool testIntegerOnlyVarArgPrologueOverflowViaRegisterBecomesVaStart() {
+  llvm::LLVMContext context;
+  llvm::Module module("vararg-rewrite-integer-only-via-register", context);
+  llvm::IRBuilder<> builder(context);
+  IntegerOnlyVarArgFixture fixture = buildIntegerOnlyVarArgFixture(
+      module, "integer_only_via_register", builder, /*emitOverflowArea=*/true,
+      /*overflowOffset=*/8, /*regSaveOffset=*/144,
+      /*overflowViaRcx=*/true);
+
+  notdec::bin2llvm::NativeVarArgRewriteSummary summary =
+      notdec::bin2llvm::runNativeVarArgRewrite(module);
+  std::optional<notdec::bin2llvm::NativeVarArgInfo> info =
+      notdec::bin2llvm::nativeVarArgInfo(*fixture.Function);
+  bool overflowStoreRemains = false;
+  for (llvm::Instruction &inst : llvm::instructions(*fixture.Function)) {
+    if (auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+      auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(
+          store->getPointerOperand()->stripPointerCasts());
+      auto *index =
+          gep == nullptr ? nullptr
+                         : llvm::dyn_cast<llvm::ConstantInt>(gep->getOperand(1));
+      if (gep != nullptr &&
+          gep->getPointerOperand()->stripPointerCasts() == fixture.Frame &&
+          index != nullptr && index->getZExtValue() == 8) {
+        overflowStoreRemains = true;
+      }
+    }
+  }
+  return expect(summary.FunctionsDetected == 1 &&
+                    summary.FunctionsRewritten == 1,
+                "integer-only vararg overflow via @RCX was not rewritten") &&
+         expect(notdec::bin2llvm::isNativeVarArgFunction(*fixture.Function),
+                "integer-only vararg overflow via @RCX metadata missing") &&
+         expect(info.has_value() && info->FixedGp == 1 &&
+                    info->SaveAreaOffset == 144,
+                "integer-only vararg overflow via @RCX layout not recovered") &&
+         expect(!overflowStoreRemains,
+                "integer-only vararg overflow via @RCX store survived") &&
+         expect(summary.VaListFieldStoresRemoved == 3,
+                "integer-only vararg overflow via @RCX fields not all removed");
 }
 
 struct OverflowScratchVarArgFixture {
@@ -6553,6 +6605,136 @@ bool testAArch64FoldedAddressStoreAliasedByGepIsSkipped() {
       AArch64FoldedX2StoreMode::OffsetGepAliasOverwrite);
 }
 
+// pre-frame 只读统一检测器：GCC 纯整型三元组 / Clang 22 打包 i64 / 分离
+// i32 对 / metadata 快速路径均命中，损坏三元组与错误 fp_offset 不命中。
+bool testPreFrameSysVVarArgUnifiedDetector() {
+  enum class CaseKind {
+    IntegerOnly,
+    IntegerOnlyWrongRegSave,
+    IntegerOnlyOverflowViaRcx,
+    IntegerOnlyOverflowViaRcxWrong,
+    PackedGpFp,
+    PackedGpFpWrongFp,
+    SeparatedPair,
+    MetadataOnly,
+  };
+  struct Case {
+    const char *Name;
+    CaseKind Kind;
+    bool Expected;
+  };
+  const Case cases[] = {
+      {"integer_only", CaseKind::IntegerOnly, true},
+      {"integer_only_wrong_reg_save", CaseKind::IntegerOnlyWrongRegSave, false},
+      {"integer_only_overflow_via_rcx", CaseKind::IntegerOnlyOverflowViaRcx,
+       true},
+      {"integer_only_overflow_via_rcx_wrong",
+       CaseKind::IntegerOnlyOverflowViaRcxWrong, false},
+      {"packed_gp_fp", CaseKind::PackedGpFp, true},
+      {"packed_gp_fp_wrong_fp", CaseKind::PackedGpFpWrongFp, false},
+      {"separated_pair", CaseKind::SeparatedPair, true},
+      {"metadata_only", CaseKind::MetadataOnly, true},
+  };
+  bool ok = true;
+  for (const Case &testCase : cases) {
+    llvm::LLVMContext context;
+    llvm::Module module(
+        (std::string("preframe-vararg-detector-") + testCase.Name).c_str(),
+        context);
+    attachTestAbiWithInputs(module, {"RDI", "RSI", "RDX", "RCX", "R8", "R9"});
+    llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+    llvm::GlobalVariable *r8 = createRegisterGlobal(module, "R8");
+    llvm::GlobalVariable *r9 = createRegisterGlobal(module, "R9");
+    llvm::GlobalVariable *rsi = createRegisterGlobal(module, "RSI");
+    llvm::GlobalVariable *rdx = createRegisterGlobal(module, "RDX");
+    llvm::GlobalVariable *rcx = createRegisterGlobal(module, "RCX");
+    llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+    llvm::Type *i32 = llvm::Type::getInt32Ty(context);
+    auto *pointerType = llvm::PointerType::get(context, 0);
+    auto *voidType =
+        llvm::FunctionType::get(llvm::Type::getVoidTy(context), false);
+    llvm::Function *function = llvm::Function::Create(
+        voidType, llvm::GlobalValue::InternalLinkage, testCase.Name, module);
+    llvm::BasicBlock *entry =
+        llvm::BasicBlock::Create(context, "entry", function);
+    llvm::IRBuilder<> builder(entry);
+    if (testCase.Kind == CaseKind::MetadataOnly) {
+      function->setMetadata(
+          "notdec.vararg",
+          llvm::MDNode::get(context,
+                            {llvm::MDString::get(context, "source=test")}));
+      builder.CreateRetVoid();
+    } else {
+      llvm::Value *entrySp =
+          builder.CreateLoad(i64, rsp, "entry_sp");
+      auto saveAt = [&](llvm::GlobalVariable *reg, int index) {
+        llvm::Value *saved = builder.CreateLoad(i64, reg);
+        llvm::Value *addr = builder.CreateAdd(
+            entrySp, builder.getInt64(-400 + 8 * index));
+        builder.CreateStore(saved, builder.CreateIntToPtr(addr, pointerType));
+      };
+      if (testCase.Kind == CaseKind::SeparatedPair ||
+          testCase.Kind == CaseKind::PackedGpFp ||
+          testCase.Kind == CaseKind::PackedGpFpWrongFp) {
+        saveAt(r8, 4);
+        saveAt(r9, 5);
+      } else {
+        saveAt(rsi, 1);
+        saveAt(rdx, 2);
+        saveAt(rcx, 3);
+        saveAt(r8, 4);
+        saveAt(r9, 5);
+      }
+      auto localPtr = [&](int64_t offset) {
+        return builder.CreateIntToPtr(
+            builder.CreateAdd(entrySp, builder.getInt64(offset)),
+            pointerType);
+      };
+      if (testCase.Kind == CaseKind::SeparatedPair) {
+        builder.CreateStore(llvm::ConstantInt::get(i32, 16), localPtr(-24));
+        builder.CreateStore(llvm::ConstantInt::get(i32, 48), localPtr(-20));
+      } else if (testCase.Kind == CaseKind::PackedGpFp ||
+                 testCase.Kind == CaseKind::PackedGpFpWrongFp) {
+        const uint64_t fp = testCase.Kind == CaseKind::PackedGpFpWrongFp
+                                ? uint64_t{40}
+                                : uint64_t{48};
+        builder.CreateStore(
+            llvm::ConstantInt::get(i64, (fp << 32) | uint64_t{16}),
+            localPtr(-24));
+      } else {
+        builder.CreateStore(llvm::ConstantInt::get(i32, 8), localPtr(-24));
+        const bool overflowViaRcx =
+            testCase.Kind == CaseKind::IntegerOnlyOverflowViaRcx ||
+            testCase.Kind == CaseKind::IntegerOnlyOverflowViaRcxWrong;
+        const int64_t overflowOffset =
+            testCase.Kind == CaseKind::IntegerOnlyOverflowViaRcxWrong ? -8 : 8;
+        llvm::Value *overflowValue =
+            builder.CreateAdd(entrySp, builder.getInt64(overflowOffset));
+        if (overflowViaRcx) {
+          builder.CreateStore(overflowValue, rcx);
+          overflowValue = builder.CreateLoad(i64, rcx);
+        }
+        builder.CreateStore(overflowValue, localPtr(-16));
+        const int64_t regSaveOffset =
+            testCase.Kind == CaseKind::IntegerOnlyWrongRegSave ? -408 : -400;
+        builder.CreateStore(
+            builder.CreateAdd(entrySp, builder.getInt64(regSaveOffset)),
+            localPtr(-8));
+      }
+      builder.CreateRetVoid();
+    }
+    notdec::bin2llvm::NativeStackAddressAnalysis addresses(*function, rsp,
+                                                           "RSP");
+    const bool detected =
+        notdec::bin2llvm::isPreFrameSysVVarArgFunction(*function, addresses);
+    const std::string message =
+        std::string("pre-frame detector case '") + testCase.Name +
+        (testCase.Expected ? "' was not detected" : "' was falsely detected");
+    ok &= expect(detected == testCase.Expected, message.c_str());
+  }
+  return ok;
+}
+
 } // namespace
 
 int main() {
@@ -6593,6 +6775,7 @@ int main() {
   ok &= testVarArgPrologueWithSingleGpSaveIsDetected();
   ok &= testIntegerOnlyVarArgPrologueBecomesVaStart();
   ok &= testIntegerOnlyVarArgPrologueRejectsIncompleteTriple();
+  ok &= testIntegerOnlyVarArgPrologueOverflowViaRegisterBecomesVaStart();
   ok &= testFullSysVOverflowScratchStoreIsRemoved();
   ok &= testFullSysVOverflowScratchExplicitReadIsKept();
   ok &= testVarArgPrologueBecomesVaStart();
@@ -6633,5 +6816,6 @@ int main() {
   ok &= testAArch64SaveAreaOverwrittenAfterPrologueIsRejected();
   ok &= testAArch64FoldedGrTopLoadBeforeFields1IsSkipped();
   ok &= testAArch64FoldedAddressStoreAliasedByGepIsSkipped();
+  ok &= testPreFrameSysVVarArgUnifiedDetector();
   return ok ? 0 : 1;
 }

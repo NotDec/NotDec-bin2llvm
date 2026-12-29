@@ -13,6 +13,8 @@ class raw_ostream;
 
 namespace notdec::bin2llvm {
 
+class NativeStackAddressAnalysis;
+
 struct NativeVarArgRewriteOptions {
   // false = 只识别 + 挂 metadata（用于诊断/单测），不做任何 IR 改写。
   bool RewriteVarArgs = true;
@@ -54,6 +56,11 @@ struct NativeVarArgRewriteSummary {
 NativeVarArgRewriteSummary
 runNativeVarArgRewrite(llvm::Module &module,
                        const NativeVarArgRewriteOptions &options = {});
+
+// 只读 pre-frame（NativeStackFrameRewrite 之前）x86-64 SysV 变参检测。
+// 与 runNativeVarArgRewrite 的 post-frame 模式识别共用核心规则，不修改 IR。
+bool isPreFrameSysVVarArgFunction(llvm::Function &function,
+                                  const NativeStackAddressAnalysis &addresses);
 
 // 签名推断只看这个 metadata：存在即说明该函数应当重写成变参签名 (...)。
 bool isNativeVarArgFunction(const llvm::Function &function);

@@ -24,8 +24,11 @@
 
 #include <algorithm>
 #include <array>
+#include <functional>
 #include <iterator>
+#include <limits>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <string>
@@ -136,6 +139,106 @@ llvm::Value *stripValueCasts(llvm::Value *value) {
   }
 }
 
+// checked int64 偏移加减：畸形 IR 的极端常量不能触发 signed overflow。
+std::optional<int64_t> checkedOffsetAdd(int64_t value, int64_t delta) {
+  if ((delta > 0 &&
+       value > std::numeric_limits<int64_t>::max() - delta) ||
+      (delta < 0 &&
+       value < std::numeric_limits<int64_t>::min() - delta)) {
+    return std::nullopt;
+  }
+  return value + delta;
+}
+
+std::optional<int64_t> checkedOffsetSub(int64_t value, int64_t delta) {
+  if ((delta > 0 &&
+       value < std::numeric_limits<int64_t>::min() + delta) ||
+      (delta < 0 &&
+       value > std::numeric_limits<int64_t>::max() + delta)) {
+    return std::nullopt;
+  }
+  return value - delta;
+}
+
+// pre/post-frame 统一的局部栈槽抽象：
+//   - post-frame：Base 是 notdec_stack.native alloca，Offset 为帧内字节偏移；
+//   - pre-frame：EntryStackPointer 的负偏移槽映射为 {nullptr, Offset}，
+//     NativeFrame 槽映射为 {alloca, Offset}。
+// 用 Base + Offset 共同作为槽身份，避免把不同 alloca / 入口栈坐标系混在一起。
+struct LocalStackSlot {
+  const llvm::Value *Base = nullptr;
+  int64_t Offset = 0;
+
+  bool operator==(const LocalStackSlot &other) const {
+    return Base == other.Base && Offset == other.Offset;
+  }
+
+  bool operator!=(const LocalStackSlot &other) const {
+    return !(*this == other);
+  }
+
+  bool operator<(const LocalStackSlot &other) const {
+    if (Base != other.Base) {
+      return std::less<const llvm::Value *>()(Base, other.Base);
+    }
+    return Offset < other.Offset;
+  }
+};
+
+// 轻量槽 resolver：post-frame 包装 frameSlot()，pre-frame 包装
+// NativeStackAddressAnalysis。两个回调分别对应内存指针与整型栈地址。
+struct SysVSlotResolver {
+  std::function<std::optional<LocalStackSlot>(llvm::Value *)> SlotForPointer;
+  std::function<std::optional<LocalStackSlot>(llvm::Value *)> SlotForAddressInt;
+  // 该整型值是否为 ABI 栈实参区地址（post-frame 精确要求 EntrySP+8；
+  // pre-frame 接受 EntrySP+8*m, m>=1，兼容固定栈参数在变参之前）。
+  std::function<bool(llvm::Value *)> IsEntryStackArgumentArea;
+};
+
+std::optional<LocalStackSlot> localStackSlotFromFrameSlot(llvm::Value *pointer) {
+  std::optional<std::pair<llvm::AllocaInst *, uint64_t>> slot = frameSlot(pointer);
+  if (!slot ||
+      slot->second > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+    return std::nullopt;
+  }
+  return LocalStackSlot{slot->first, static_cast<int64_t>(slot->second)};
+}
+
+SysVSlotResolver makePostFrameSlotResolver(llvm::Function &function) {
+  SysVSlotResolver resolver;
+  resolver.SlotForPointer =
+      [](llvm::Value *pointer) -> std::optional<LocalStackSlot> {
+    return localStackSlotFromFrameSlot(pointer);
+  };
+  resolver.SlotForAddressInt =
+      [](llvm::Value *value) -> std::optional<LocalStackSlot> {
+    return localStackSlotFromFrameSlot(stripValueCasts(value));
+  };
+  auto stackAddresses =
+      std::make_shared<std::optional<NativeStackAddressAnalysis>>();
+  resolver.IsEntryStackArgumentArea =
+      [&function, stackAddresses](llvm::Value *value) -> bool {
+    llvm::Module *module = function.getParent();
+    if (module == nullptr) {
+      return false;
+    }
+    llvm::GlobalVariable *stackPointer =
+        findNativeStackPointerGlobal(*module, "RSP");
+    if (stackPointer == nullptr) {
+      return false;
+    }
+    if (!stackAddresses->has_value()) {
+      stackAddresses->emplace(function, stackPointer, "RSP");
+    }
+    std::optional<NativeStackAddress> overflow =
+        (*stackAddresses)->addressForIntegerValue(value);
+    return overflow.has_value() &&
+           overflow->Kind == NativeStackAddressKind::EntryStackPointer &&
+           overflow->Offset == 8;
+  };
+  return resolver;
+}
+
 // AL 测试的根：partial_read.i64.i8(@RAX, 0)（编译器 test al,al 的 lift 形态）。
 bool isAlTestRoot(const llvm::Instruction &inst) {
   const auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
@@ -150,15 +253,13 @@ bool isAlTestRoot(const llvm::Instruction &inst) {
 
 struct SaveStore {
   int Index = -1;
-  llvm::AllocaInst *Frame = nullptr;
-  uint64_t Offset = 0;
+  LocalStackSlot Slot;
   llvm::Instruction *Store = nullptr;
   llvm::Instruction *Source = nullptr;
 };
 
 struct I32Store {
-  llvm::AllocaInst *Frame = nullptr;
-  uint64_t Offset = 0;
+  LocalStackSlot Slot;
   uint64_t Value = 0;
   llvm::Instruction *Store = nullptr;
 };
@@ -195,7 +296,7 @@ struct PeeledGpStep {
 struct FunctionPlan {
   llvm::Function *Function = nullptr;
   NativeVarArgInfo Info;
-  llvm::AllocaInst *Frame = nullptr;
+  LocalStackSlot Frame;
   std::vector<SaveStore> GpSaves;
   std::vector<SaveStore> XmmSaves;
   std::vector<VaListWindow> VaListWindows;
@@ -204,15 +305,19 @@ struct FunctionPlan {
   std::vector<PeeledGpStep> PeeledGpSteps;
 };
 
-// reg_save_area 的 i64 值必须是 ptrtoint(frame + SaveAreaOffset)，允许经过
-// 同块一次临时寄存器 store/load 中转（lift 里常见 store @RAX; load @RAX）。
-// 只要同块同指针出现第二个候选 store 就保守放弃，不做内存数据流推断。
-bool matchesFrameAddressInteger(llvm::Value *value, llvm::BasicBlock *block,
-                                llvm::AllocaInst *frame, uint64_t offset) {
+// 同块唯一寄存器 store/load 中转剥离：value 若是 load @REG，则在 block 中
+// 查找 load 之前对同一寄存器 global 的唯一 store，返回 store 的值（再剥
+// cast）。找不到、有多个候选 store、或 load 的不是寄存器 global 时返回
+// nullptr，调用方必须保守拒绝，不做内存数据流推断。
+llvm::Value *unwrapSameBlockUniqueRegisterCopy(llvm::Value *value,
+                                               llvm::BasicBlock *block) {
   value = stripValueCasts(value);
   if (auto *load = llvm::dyn_cast<llvm::LoadInst>(value)) {
     if (!isRegisterGlobal(load->getPointerOperand())) {
-      return false;
+      return nullptr;
+    }
+    if (block == nullptr) {
+      return nullptr;
     }
     llvm::Value *pointer = load->getPointerOperand()->stripPointerCasts();
     llvm::StoreInst *uniqueStore = nullptr;
@@ -224,61 +329,93 @@ bool matchesFrameAddressInteger(llvm::Value *value, llvm::BasicBlock *block,
         continue;
       }
       if (uniqueStore != nullptr) {
-        return false;
+        return nullptr;
       }
       uniqueStore = store;
     }
     if (uniqueStore == nullptr) {
-      return false;
+      return nullptr;
     }
     value = stripValueCasts(uniqueStore->getValueOperand());
   }
-  std::optional<std::pair<llvm::AllocaInst *, uint64_t>> slot = frameSlot(value);
-  return slot.has_value() && slot->first == frame && slot->second == offset;
+  return value;
 }
+
+// reg_save_area 的 i64 值必须是 ptrtoint(frame + SaveAreaOffset)，允许经过
+// 同块一次临时寄存器 store/load 中转（lift 里常见 store @RAX; load @RAX）。
+// 只要同块同指针出现第二个候选 store 就保守放弃，不做内存数据流推断。
+bool matchesLocalAddressInteger(llvm::Value *value, llvm::BasicBlock *block,
+                                const SysVSlotResolver &resolver,
+                                const LocalStackSlot &expected) {
+  llvm::Value *unwrapped = unwrapSameBlockUniqueRegisterCopy(value, block);
+  if (unwrapped == nullptr) {
+    return false;
+  }
+  std::optional<LocalStackSlot> slot = resolver.SlotForAddressInt(unwrapped);
+  return slot.has_value() && *slot == expected;
+}
+
+struct IntegerOnlyPrologueMatch {
+  uint64_t FixedGp = 0;
+  LocalStackSlot SaveAreaSlot;
+  std::vector<VaListWindow> Windows;
+};
 
 // 纯整型 SysV va_start 序言（GCC 在 cfun->va_list_fpr_size == 0 时省略
 // XMM 保存区、AL 守卫和死的 fp_offset=48 写）的精确三元组匹配：
 //   gp_offset          = store i32 8*k    到 frame + vaOff
-//   overflow_arg_area  = store i64 EntrySP+8 到 frame + vaOff + 8
-//   reg_save_area      = store i64 ptrtoint(frame + SaveAreaOffset)
-//                                       到 frame + vaOff + 16
+//   overflow_arg_area  = store i64 EntrySP+8*m 到 frame + vaOff + 8
+//   reg_save_area      = store i64 local_save_area 到 frame + vaOff + 16
 // 同一基本块、同一 24 字节槽内必须恰好只有这 3 条 store，且 GP 保存槽连续覆盖
 // [k..5]。任何一项不完整都整体放弃（返回 false），绝不半匹配。
-bool matchIntegerOnlyPrologue(llvm::Function &function, FunctionPlan &plan,
-                              const std::vector<I32Store> &i32Stores,
-                              uint64_t &fixedGp,
-                              std::vector<VaListWindow> &windows) {
-  if (plan.Frame == nullptr || plan.GpSaves.size() < 2) {
+// post-frame 与 pre-frame 共用本核心；post 路径要求 overflow 精确为 EntrySP+8
+// 且至少 2 个 GP 保存槽（与既有行为完全一致），pre-frame 允许固定的前导栈参
+// 偏移 EntrySP+8*m（m>=1）及仅剩 R9 一个 GP 保存槽。
+bool matchIntegerOnlyPrologueCore(
+    const SysVSlotResolver &resolver, const std::vector<SaveStore> &gpSaves,
+    const std::vector<I32Store> &i32Stores, size_t minGpSaves,
+    IntegerOnlyPrologueMatch *out) {
+  if (gpSaves.size() < minGpSaves) {
     return false;
   }
-  const int firstIdx = plan.GpSaves.front().Index;
-  if (firstIdx < 0 || plan.GpSaves.back().Index != 5) {
+  const int firstIdx = gpSaves.front().Index;
+  if (firstIdx < 0 || firstIdx > 5 || gpSaves.back().Index != 5) {
     return false;
   }
-  for (size_t index = 0; index < plan.GpSaves.size(); ++index) {
-    if (plan.GpSaves[index].Index != firstIdx + static_cast<int>(index)) {
+  for (size_t index = 0; index < gpSaves.size(); ++index) {
+    if (gpSaves[index].Index != firstIdx + static_cast<int>(index)) {
+      return false;
+    }
+  }
+  const std::optional<int64_t> saveAreaOffset = checkedOffsetSub(
+      gpSaves.front().Slot.Offset, static_cast<int64_t>(8 * firstIdx));
+  if (!saveAreaOffset) {
+    return false;
+  }
+  const llvm::Value *saveAreaBase = gpSaves.front().Slot.Base;
+  for (const SaveStore &save : gpSaves) {
+    const std::optional<int64_t> expectedOffset = checkedOffsetAdd(
+        *saveAreaOffset, static_cast<int64_t>(8 * save.Index));
+    if (save.Slot.Base != saveAreaBase || !expectedOffset ||
+        save.Slot.Offset != *expectedOffset) {
       return false;
     }
   }
   const uint64_t gpOffsetValue = static_cast<uint64_t>(8 * firstIdx);
-  llvm::Module *module = function.getParent();
-  if (module == nullptr) {
-    return false;
-  }
-  llvm::GlobalVariable *stackPointer =
-      findNativeStackPointerGlobal(*module, "RSP");
-  if (stackPointer == nullptr) {
-    return false;
-  }
-
-  // NativeStackAddressAnalysis 只在结构上找到候选三元组后才构建：它把
-  // add(load @RSP, 8) 以及 stack-frame-rewrite 之后的 add(RSP_after_sub,
-  // frameSize+8) 统一解析成 EntryStackPointer + 8。
-  std::optional<NativeStackAddressAnalysis> stackAddresses;
-  std::vector<VaListWindow> matched;
+  IntegerOnlyPrologueMatch localResult;
+  std::set<std::pair<llvm::BasicBlock *, int64_t>> seenWindows;
   for (const I32Store &gp : i32Stores) {
-    if (gp.Value != gpOffsetValue || gp.Store->getParent() == nullptr) {
+    if (gp.Value != gpOffsetValue || gp.Store == nullptr ||
+        gp.Store->getParent() == nullptr || gp.Slot.Base != saveAreaBase) {
+      continue;
+    }
+    const std::optional<int64_t> windowEnd =
+        checkedOffsetAdd(gp.Slot.Offset, static_cast<int64_t>(VaListSize));
+    const std::optional<int64_t> overflowSlotOffset =
+        checkedOffsetAdd(gp.Slot.Offset, 8);
+    const std::optional<int64_t> regSaveSlotOffset =
+        checkedOffsetAdd(gp.Slot.Offset, 16);
+    if (!windowEnd || !overflowSlotOffset || !regSaveSlotOffset) {
       continue;
     }
     llvm::BasicBlock *block = gp.Store->getParent();
@@ -288,10 +425,11 @@ bool matchIntegerOnlyPrologue(llvm::Function &function, FunctionPlan &plan,
       if (store == nullptr) {
         continue;
       }
-      std::optional<std::pair<llvm::AllocaInst *, uint64_t>> slot =
-          frameSlot(store->getPointerOperand());
-      if (!slot || slot->first != plan.Frame || slot->second < gp.Offset ||
-          slot->second >= gp.Offset + VaListSize) {
+      std::optional<LocalStackSlot> slot =
+          resolver.SlotForPointer(store->getPointerOperand());
+      if (!slot || slot->Base != gp.Slot.Base ||
+          slot->Offset < gp.Slot.Offset ||
+          slot->Offset >= *windowEnd) {
         continue;
       }
       fieldStores.push_back(store);
@@ -303,26 +441,26 @@ bool matchIntegerOnlyPrologue(llvm::Function &function, FunctionPlan &plan,
     llvm::StoreInst *regSaveStore = nullptr;
     bool unexpected = false;
     for (llvm::StoreInst *store : fieldStores) {
-      std::optional<std::pair<llvm::AllocaInst *, uint64_t>> slot =
-          frameSlot(store->getPointerOperand());
+      std::optional<LocalStackSlot> slot =
+          resolver.SlotForPointer(store->getPointerOperand());
       if (!slot) {
         unexpected = true;
         break;
       }
-      const uint64_t offset = slot->second;
-      if (offset == gp.Offset) {
+      const int64_t offset = slot->Offset;
+      if (offset == gp.Slot.Offset) {
         if (store != gp.Store) {
           unexpected = true;
           break;
         }
         continue;
       }
-      if (offset == gp.Offset + 8 &&
+      if (offset == *overflowSlotOffset &&
           store->getValueOperand()->getType()->isIntegerTy(64)) {
         overflowStore = store;
         continue;
       }
-      if (offset == gp.Offset + 16 &&
+      if (offset == *regSaveSlotOffset &&
           store->getValueOperand()->getType()->isIntegerTy(64)) {
         regSaveStore = store;
         continue;
@@ -333,44 +471,60 @@ bool matchIntegerOnlyPrologue(llvm::Function &function, FunctionPlan &plan,
     if (unexpected || overflowStore == nullptr || regSaveStore == nullptr) {
       continue;
     }
-    if (!matchesFrameAddressInteger(regSaveStore->getValueOperand(), block,
-                                    plan.Frame, plan.Info.SaveAreaOffset)) {
+    if (!matchesLocalAddressInteger(
+            regSaveStore->getValueOperand(), block, resolver,
+            LocalStackSlot{saveAreaBase, *saveAreaOffset})) {
       continue;
     }
-    if (!stackAddresses.has_value()) {
-      stackAddresses.emplace(function, stackPointer, "RSP");
-    }
-    std::optional<NativeStackAddress> overflow =
-        stackAddresses->addressForIntegerValue(
-            overflowStore->getValueOperand());
-    if (!overflow ||
-        overflow->Kind != NativeStackAddressKind::EntryStackPointer ||
-        overflow->Offset != 8) {
+    llvm::Value *overflowValue =
+        unwrapSameBlockUniqueRegisterCopy(overflowStore->getValueOperand(),
+                                          block);
+    if (overflowValue == nullptr || !resolver.IsEntryStackArgumentArea ||
+        !resolver.IsEntryStackArgumentArea(overflowValue)) {
       continue;
     }
-    bool duplicate = false;
-    for (const VaListWindow &existing : matched) {
-      if (existing.Block == block && existing.GpOffset == gp.Offset) {
-        duplicate = true;
-        break;
-      }
-    }
-    if (duplicate) {
+    if (!seenWindows.insert({block, gp.Slot.Offset}).second) {
       continue;
     }
-    VaListWindow window;
-    window.Block = block;
-    window.GpOffset = gp.Offset;
-    window.IntegerOnly = true;
-    window.GpStores.push_back(gp.Store);
-    window.FieldStores = {gp.Store, overflowStore, regSaveStore};
-    matched.push_back(std::move(window));
+    if (out != nullptr) {
+      VaListWindow window;
+      window.Block = block;
+      window.GpOffset = static_cast<uint64_t>(gp.Slot.Offset);
+      window.IntegerOnly = true;
+      window.GpStores.push_back(gp.Store);
+      window.FieldStores = {gp.Store, overflowStore, regSaveStore};
+      localResult.Windows.push_back(std::move(window));
+    }
   }
-  if (matched.empty()) {
+  if (localResult.Windows.empty() && out != nullptr) {
     return false;
   }
-  fixedGp = static_cast<uint64_t>(firstIdx);
-  windows = std::move(matched);
+  if (seenWindows.empty()) {
+    return false;
+  }
+  localResult.FixedGp = static_cast<uint64_t>(firstIdx);
+  localResult.SaveAreaSlot = LocalStackSlot{saveAreaBase, *saveAreaOffset};
+  if (out != nullptr) {
+    *out = std::move(localResult);
+  }
+  return true;
+}
+
+bool matchIntegerOnlyPrologue(const SysVSlotResolver &resolver,
+                              FunctionPlan &plan,
+                              const std::vector<I32Store> &i32Stores,
+                              uint64_t &fixedGp,
+                              std::vector<VaListWindow> &windows) {
+  if (plan.Frame.Base == nullptr || plan.GpSaves.size() < 2) {
+    return false;
+  }
+  IntegerOnlyPrologueMatch match;
+  if (!matchIntegerOnlyPrologueCore(resolver, plan.GpSaves, i32Stores, 2,
+                                    &match)) {
+    return false;
+  }
+  fixedGp = match.FixedGp;
+  windows = std::move(match.Windows);
   return true;
 }
 
@@ -380,8 +534,7 @@ bool matchIntegerOnlyPrologue(llvm::Function &function, FunctionPlan &plan,
 // spill，整组丢弃。GP 组允许只有一个槽（fixed_gp=5），XMM 组至少两个槽才作为
 // 候选（单个无关 ZMM spill 很常见）。
 struct SaveAreaGroup {
-  llvm::AllocaInst *Frame = nullptr;
-  uint64_t Base = 0;
+  LocalStackSlot SaveArea;
   std::vector<SaveStore> Saves;
 };
 
@@ -395,9 +548,50 @@ bool hasUniqueSaveIndices(const std::vector<SaveStore> &saves) {
   return true;
 }
 
-std::vector<SaveAreaGroup> collectGpSaveGroups(llvm::Function &function) {
-  std::map<std::pair<llvm::AllocaInst *, uint64_t>, std::vector<SaveStore>>
-      groups;
+std::string registerGlobalName(const llvm::Value *value) {
+  const auto *global = llvm::dyn_cast<llvm::GlobalVariable>(
+      value->stripPointerCasts());
+  if (global == nullptr) {
+    return std::string();
+  }
+  if (llvm::MDNode *node = global->getMetadata("notdec.register")) {
+    for (const llvm::MDOperand &operand : node->operands()) {
+      auto *text = llvm::dyn_cast_or_null<llvm::MDString>(operand.get());
+      if (text != nullptr && text->getString().starts_with("name=")) {
+        llvm::StringRef name = text->getString().drop_front(5);
+        if (!name.empty()) {
+          return name.str();
+        }
+      }
+    }
+  }
+  return global->getName().str();
+}
+
+int xmmRegisterIndex(llvm::StringRef name) {
+  llvm::StringRef suffix;
+  if (name.starts_with("ZMM")) {
+    suffix = name.drop_front(3);
+  } else if (name.starts_with("XMM")) {
+    suffix = name.drop_front(3);
+  } else {
+    return -1;
+  }
+  if (suffix.empty() ||
+      suffix.find_first_not_of("0123456789") != llvm::StringRef::npos) {
+    return -1;
+  }
+  unsigned index = 0;
+  if (suffix.getAsInteger(10, index) || index > 15) {
+    return -1;
+  }
+  return static_cast<int>(index);
+}
+
+std::vector<SaveAreaGroup> collectGpSaveGroups(llvm::Function &function,
+                                               const SysVSlotResolver &resolver,
+                                               bool preFrame) {
+  std::map<LocalStackSlot, std::vector<SaveStore>> groups;
   for (llvm::Instruction &inst : llvm::instructions(function)) {
     auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst);
     if (store == nullptr ||
@@ -406,45 +600,107 @@ std::vector<SaveAreaGroup> collectGpSaveGroups(llvm::Function &function) {
     }
     auto *load = llvm::dyn_cast<llvm::LoadInst>(
         stripValueCasts(store->getValueOperand()));
-    if (load == nullptr || !load->hasOneUse() ||
-        !isRegisterGlobal(load->getPointerOperand())) {
+    if (load == nullptr || !load->hasOneUse()) {
       continue;
     }
-    const auto *global = llvm::dyn_cast<llvm::GlobalVariable>(
-        load->getPointerOperand()->stripPointerCasts());
-    if (global == nullptr) {
+    const std::string registerName =
+        registerGlobalName(load->getPointerOperand());
+    if (registerName.empty() ||
+        (!preFrame && !isRegisterGlobal(load->getPointerOperand()))) {
       continue;
     }
-    int index = gpArgIndex(global->getName());
+    int index = gpArgIndex(registerName);
     if (index < 0) {
       continue;
     }
-    std::optional<std::pair<llvm::AllocaInst *, uint64_t>> slot =
-        frameSlot(store->getPointerOperand());
+    std::optional<LocalStackSlot> slot =
+        resolver.SlotForPointer(store->getPointerOperand());
     if (!slot) {
       continue;
     }
-    int64_t base = static_cast<int64_t>(slot->second) - 8 * index;
-    if (base < 0) {
+    const std::optional<int64_t> base =
+        checkedOffsetSub(slot->Offset, static_cast<int64_t>(8 * index));
+    if (!base || (!preFrame && *base < 0)) {
       continue;
     }
-    groups[{slot->first, static_cast<uint64_t>(base)}].push_back(
-        SaveStore{index, slot->first, slot->second, store, load});
+    groups[LocalStackSlot{slot->Base, *base}].push_back(
+        SaveStore{index, *slot, store, load});
   }
   std::vector<SaveAreaGroup> result;
   for (auto &[key, saves] : groups) {
-    if (!hasUniqueSaveIndices(saves)) {
+    if (!preFrame && !hasUniqueSaveIndices(saves)) {
       continue;
     }
-    result.push_back(
-        SaveAreaGroup{key.first, key.second, std::move(saves)});
+    result.push_back(SaveAreaGroup{key, std::move(saves)});
   }
   return result;
 }
 
-std::vector<SaveAreaGroup> collectXmmSaveGroups(llvm::Function &function) {
-  std::map<std::pair<llvm::AllocaInst *, uint64_t>, std::vector<SaveStore>>
-      groups;
+std::vector<SaveAreaGroup> collectXmmSaveGroups(llvm::Function &function,
+                                                const SysVSlotResolver &resolver,
+                                                bool preFrame) {
+  if (preFrame) {
+    std::map<LocalStackSlot, std::set<int>> groups;
+    for (llvm::Instruction &inst : llvm::instructions(function)) {
+      auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst);
+      if (store == nullptr) {
+        continue;
+      }
+      llvm::Value *value = stripValueCasts(store->getValueOperand());
+      int index = -1;
+      if (auto *load = llvm::dyn_cast<llvm::LoadInst>(value)) {
+        if (!isRegisterGlobal(load->getPointerOperand())) {
+          continue;
+        }
+        index = xmmRegisterIndex(registerGlobalName(load->getPointerOperand()));
+      } else if (auto *call = llvm::dyn_cast<llvm::CallBase>(value)) {
+        std::optional<NativeRegisterPartialReadInfo> read =
+            parseNativeRegisterPartialRead(*call);
+        if (!read || read->Global == nullptr) {
+          continue;
+        }
+        index = xmmRegisterIndex(registerGlobalName(read->Global));
+      } else {
+        continue;
+      }
+      if (index < 0) {
+        continue;
+      }
+      std::optional<LocalStackSlot> slot =
+          resolver.SlotForPointer(store->getPointerOperand());
+      if (!slot) {
+        continue;
+      }
+      const std::optional<int64_t> base =
+          checkedOffsetSub(slot->Offset, static_cast<int64_t>(16 * index));
+      if (!base || *base >= 0) {
+        continue;
+      }
+      groups[LocalStackSlot{slot->Base, *base}].insert(index);
+    }
+    std::vector<SaveAreaGroup> result;
+    for (auto &[key, indices] : groups) {
+      SaveAreaGroup group;
+      group.SaveArea = key;
+      for (int index : indices) {
+        const std::optional<int64_t> slotOffset =
+            checkedOffsetAdd(key.Offset, static_cast<int64_t>(16 * index));
+        if (!slotOffset) {
+          group.Saves.clear();
+          break;
+        }
+        group.Saves.push_back(
+            SaveStore{index, LocalStackSlot{key.Base, *slotOffset}, nullptr,
+                      nullptr});
+      }
+      if (group.Saves.empty()) {
+        continue;
+      }
+      result.push_back(std::move(group));
+    }
+    return result;
+  }
+  std::map<LocalStackSlot, std::vector<SaveStore>> groups;
   for (llvm::Instruction &inst : llvm::instructions(function)) {
     auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst);
     if (store == nullptr) {
@@ -464,31 +720,32 @@ std::vector<SaveAreaGroup> collectXmmSaveGroups(llvm::Function &function) {
     if (index < 0) {
       continue;
     }
-    std::optional<std::pair<llvm::AllocaInst *, uint64_t>> slot =
-        frameSlot(store->getPointerOperand());
+    std::optional<LocalStackSlot> slot =
+        resolver.SlotForPointer(store->getPointerOperand());
     if (!slot) {
       continue;
     }
-    uint64_t fieldOffset = GpSaveAreaSize + 16 * static_cast<uint64_t>(index);
-    if (slot->second < fieldOffset) {
+    int64_t fieldOffset =
+        static_cast<int64_t>(GpSaveAreaSize + 16 * static_cast<uint64_t>(index));
+    if (slot->Offset < fieldOffset) {
       continue;
     }
-    uint64_t base = slot->second - fieldOffset;
-    groups[{slot->first, base}].push_back(
-        SaveStore{index, slot->first, slot->second, store, read});
+    int64_t base = slot->Offset - fieldOffset;
+    groups[LocalStackSlot{slot->Base, base}].push_back(
+        SaveStore{index, *slot, store, read});
   }
   std::vector<SaveAreaGroup> result;
   for (auto &[key, saves] : groups) {
     if (saves.size() < 2 || !hasUniqueSaveIndices(saves)) {
       continue;
     }
-    result.push_back(
-        SaveAreaGroup{key.first, key.second, std::move(saves)});
+    result.push_back(SaveAreaGroup{key, std::move(saves)});
   }
   return result;
 }
 
-std::vector<I32Store> collectConstantI32Stores(llvm::Function &function) {
+std::vector<I32Store> collectConstantI32Stores(llvm::Function &function,
+                                               const SysVSlotResolver &resolver) {
   std::vector<I32Store> stores;
   for (llvm::Instruction &inst : llvm::instructions(function)) {
     auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst);
@@ -501,13 +758,12 @@ std::vector<I32Store> collectConstantI32Stores(llvm::Function &function) {
     if (constant == nullptr) {
       continue;
     }
-    std::optional<std::pair<llvm::AllocaInst *, uint64_t>> slot =
-        frameSlot(store->getPointerOperand());
+    std::optional<LocalStackSlot> slot =
+        resolver.SlotForPointer(store->getPointerOperand());
     if (!slot) {
       continue;
     }
-    stores.push_back(I32Store{slot->first, slot->second,
-                              constant->getZExtValue(), store});
+    stores.push_back(I32Store{*slot, constant->getZExtValue(), store});
   }
   return stores;
 }
@@ -518,14 +774,14 @@ std::vector<I32Store> collectConstantI32Stores(llvm::Function &function) {
 // fp_offset=48。只认这种精确打包形态，与分离的 i32 对等价；其余 i64 常量
 // store 不猜。
 struct PackedGpFpStore {
-  llvm::AllocaInst *Frame = nullptr;
-  uint64_t Offset = 0;
+  LocalStackSlot Slot;
   uint64_t GpValue = 0;
   llvm::Instruction *Store = nullptr;
 };
 
 std::vector<PackedGpFpStore>
-collectPackedGpFpStores(llvm::Function &function) {
+collectPackedGpFpStores(llvm::Function &function,
+                        const SysVSlotResolver &resolver, bool preFrame) {
   std::vector<PackedGpFpStore> stores;
   for (llvm::Instruction &inst : llvm::instructions(function)) {
     auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst);
@@ -541,17 +797,23 @@ collectPackedGpFpStores(llvm::Function &function) {
     const uint64_t raw = constant->getZExtValue();
     const uint64_t gpValue = raw & 0xffffffffULL;
     const uint64_t fpValue = raw >> 32;
-    if (fpValue != FpOffsetBase || gpValue % 8 != 0 ||
-        gpValue > GpSaveAreaSize) {
-      continue;
+    if (preFrame) {
+      if (gpValue > GpSaveAreaSize || gpValue % 8 != 0 ||
+          fpValue < FpOffsetBase || (fpValue - FpOffsetBase) % 16 != 0) {
+        continue;
+      }
+    } else {
+      if (fpValue != FpOffsetBase || gpValue % 8 != 0 ||
+          gpValue > GpSaveAreaSize) {
+        continue;
+      }
     }
-    std::optional<std::pair<llvm::AllocaInst *, uint64_t>> slot =
-        frameSlot(store->getPointerOperand());
+    std::optional<LocalStackSlot> slot =
+        resolver.SlotForPointer(store->getPointerOperand());
     if (!slot) {
       continue;
     }
-    stores.push_back(
-        PackedGpFpStore{slot->first, slot->second, gpValue, store});
+    stores.push_back(PackedGpFpStore{*slot, gpValue, store});
   }
   return stores;
 }
@@ -565,17 +827,18 @@ bool isPeeledGpSaveLoadType(llvm::Type *type) {
 }
 
 std::vector<llvm::LoadInst *>
-directLoadsFromFrameSlot(llvm::Function &function, llvm::AllocaInst *frame,
-                         uint64_t offset) {
+directLoadsFromFrameSlot(llvm::Function &function,
+                         const SysVSlotResolver &resolver,
+                         const LocalStackSlot &frame, int64_t offset) {
   std::vector<llvm::LoadInst *> loads;
   for (llvm::Instruction &inst : llvm::instructions(function)) {
     auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst);
     if (load == nullptr) {
       continue;
     }
-    std::optional<std::pair<llvm::AllocaInst *, uint64_t>> slot =
-        frameSlot(load->getPointerOperand());
-    if (slot && slot->first == frame && slot->second == offset) {
+    std::optional<LocalStackSlot> slot =
+        resolver.SlotForPointer(load->getPointerOperand());
+    if (slot && slot->Base == frame.Base && slot->Offset == offset) {
       loads.push_back(load);
     }
   }
@@ -588,7 +851,8 @@ directLoadsFromFrameSlot(llvm::Function &function, llvm::AllocaInst *frame,
 // 只有严格完整、且保存区里的所有直接读都归入这条链时才认；否则返回
 // std::nullopt 让整个候选放弃。false 表示不满足剥离形态的前置条件，按普通
 // 序言继续校验。
-std::optional<bool> tryMatchPeeledGpVaArgs(FunctionPlan &plan) {
+std::optional<bool> tryMatchPeeledGpVaArgs(FunctionPlan &plan,
+                                           const SysVSlotResolver &resolver) {
   if (plan.VaListWindows.size() != 1 || plan.GpSaves.empty()) {
     return false;
   }
@@ -617,19 +881,38 @@ std::optional<bool> tryMatchPeeledGpVaArgs(FunctionPlan &plan) {
   if (plan.Info.FixedGp != static_cast<uint64_t>(firstIdx + 1)) {
     return false;
   }
+  if (plan.Info.SaveAreaOffset >
+      static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+    return std::nullopt;
+  }
+  const int64_t saveAreaBase =
+      static_cast<int64_t>(plan.Info.SaveAreaOffset);
+  auto saveAreaSlotOffset = [&](int index) {
+    return checkedOffsetAdd(saveAreaBase,
+                            static_cast<int64_t>(8 * index));
+  };
+  const std::optional<int64_t> saveAreaEnd =
+      checkedOffsetAdd(saveAreaBase, static_cast<int64_t>(GpSaveAreaSize));
+  if (!saveAreaEnd) {
+    return std::nullopt;
+  }
   for (const SaveStore &save : saves) {
-    if (save.Frame != plan.Frame ||
-        save.Offset !=
-            plan.Info.SaveAreaOffset + 8 * static_cast<uint64_t>(save.Index)) {
+    const std::optional<int64_t> expectedOffset =
+        saveAreaSlotOffset(save.Index);
+    if (save.Slot.Base != plan.Frame.Base || !expectedOffset ||
+        save.Slot.Offset != *expectedOffset) {
       return false;
     }
   }
 
-  const uint64_t step0Offset =
-      plan.Info.SaveAreaOffset + 8 * static_cast<uint64_t>(firstIdx);
+  const std::optional<int64_t> step0Offset = saveAreaSlotOffset(firstIdx);
+  if (!step0Offset) {
+    return std::nullopt;
+  }
   llvm::LoadInst *step0 = nullptr;
   for (llvm::LoadInst *load :
-       directLoadsFromFrameSlot(*plan.Function, plan.Frame, step0Offset)) {
+       directLoadsFromFrameSlot(*plan.Function, resolver, plan.Frame,
+                                *step0Offset)) {
     if (load->getParent() != window.Block) {
       continue;
     }
@@ -646,10 +929,12 @@ std::optional<bool> tryMatchPeeledGpVaArgs(FunctionPlan &plan) {
   steps.push_back(PeeledGpStep{step0, nullptr});
   llvm::BasicBlock *previousBlock = window.Block;
   for (int index = firstIdx + 1; index <= 5; ++index) {
-    const uint64_t offset =
-        plan.Info.SaveAreaOffset + 8 * static_cast<uint64_t>(index);
+    const std::optional<int64_t> offset = saveAreaSlotOffset(index);
+    if (!offset) {
+      return std::nullopt;
+    }
     std::vector<llvm::LoadInst *> loads =
-        directLoadsFromFrameSlot(*plan.Function, plan.Frame, offset);
+        directLoadsFromFrameSlot(*plan.Function, resolver, plan.Frame, *offset);
     if (loads.empty()) {
       break;
     }
@@ -678,10 +963,10 @@ std::optional<bool> tryMatchPeeledGpVaArgs(FunctionPlan &plan) {
               static_cast<uint64_t>(8 * (index + 1))) {
         continue;
       }
-      std::optional<std::pair<llvm::AllocaInst *, uint64_t>> slot =
-          frameSlot(store->getPointerOperand());
-      if (!slot || slot->first != plan.Frame ||
-          slot->second != window.GpOffset) {
+      std::optional<LocalStackSlot> slot =
+          resolver.SlotForPointer(store->getPointerOperand());
+      if (!slot || slot->Base != plan.Frame.Base ||
+          slot->Offset != static_cast<int64_t>(window.GpOffset)) {
         continue;
       }
       bumpStore = store;
@@ -705,11 +990,10 @@ std::optional<bool> tryMatchPeeledGpVaArgs(FunctionPlan &plan) {
     if (load == nullptr) {
       continue;
     }
-    std::optional<std::pair<llvm::AllocaInst *, uint64_t>> slot =
-        frameSlot(load->getPointerOperand());
-    if (!slot || slot->first != plan.Frame ||
-        slot->second < plan.Info.SaveAreaOffset ||
-        slot->second >= plan.Info.SaveAreaOffset + GpSaveAreaSize) {
+    std::optional<LocalStackSlot> slot =
+        resolver.SlotForPointer(load->getPointerOperand());
+    if (!slot || slot->Base != plan.Frame.Base ||
+        slot->Offset < saveAreaBase || slot->Offset >= *saveAreaEnd) {
       continue;
     }
     if (matchedLoads.count(load) == 0) {
@@ -725,14 +1009,23 @@ std::optional<bool> tryMatchPeeledGpVaArgs(FunctionPlan &plan) {
 
 std::optional<FunctionPlan>
 validateSaveAreaCandidate(llvm::Function &function,
+                          const SysVSlotResolver &resolver,
                           const std::vector<I32Store> &allI32Stores,
                           const std::vector<PackedGpFpStore> &packedStores,
-                          llvm::AllocaInst *frame, uint64_t saveAreaOffset,
+                          const LocalStackSlot &saveAreaSlot,
                           const std::vector<SaveStore> &gpSaves) {
+  if (saveAreaSlot.Base == nullptr || saveAreaSlot.Offset < 0) {
+    return std::nullopt;
+  }
   FunctionPlan plan;
   plan.Function = &function;
-  plan.Frame = frame;
-  plan.Info.SaveAreaOffset = saveAreaOffset;
+  plan.Frame = LocalStackSlot{saveAreaSlot.Base, 0};
+  const std::optional<int64_t> gpSaveEnd = checkedOffsetAdd(
+      saveAreaSlot.Offset, static_cast<int64_t>(GpSaveAreaSize));
+  if (!gpSaveEnd) {
+    return std::nullopt;
+  }
+  plan.Info.SaveAreaOffset = static_cast<uint64_t>(saveAreaSlot.Offset);
   plan.GpSaves = gpSaves;
   std::string saved;
   for (const SaveStore &save : plan.GpSaves) {
@@ -746,7 +1039,7 @@ validateSaveAreaCandidate(llvm::Function &function,
   // 1) va_list 初始化：同一帧上相邻 4 字节的 i32 对（gp_offset=8k, fp_offset=48）。
   std::vector<I32Store> i32Stores;
   for (const I32Store &store : allI32Stores) {
-    if (store.Frame == plan.Frame) {
+    if (store.Slot.Base == plan.Frame.Base) {
       i32Stores.push_back(store);
     }
   }
@@ -766,8 +1059,11 @@ validateSaveAreaCandidate(llvm::Function &function,
           gp.Store->getParent() != fp.Store->getParent()) {
         continue;
       }
-      if (gp.Offset + 4 != fp.Offset || gp.Value % 8 != 0 ||
-          gp.Value > GpSaveAreaSize) {
+      const std::optional<int64_t> fpSlotOffset =
+          checkedOffsetAdd(gp.Slot.Offset, static_cast<int64_t>(4));
+      if (gp.Value % 8 != 0 || gp.Value > GpSaveAreaSize ||
+          !fpSlotOffset || fpSlotOffset != fp.Slot.Offset ||
+          gp.Slot.Base != fp.Slot.Base) {
         continue;
       }
       uint64_t candidate = gp.Value / 8;
@@ -781,14 +1077,15 @@ validateSaveAreaCandidate(llvm::Function &function,
       VaListWindow *window = nullptr;
       for (VaListWindow &existing : vaListWindows) {
         if (existing.Block == gp.Store->getParent() &&
-            existing.GpOffset == gp.Offset) {
+            existing.GpOffset == static_cast<uint64_t>(gp.Slot.Offset)) {
           window = &existing;
           break;
         }
       }
       if (window == nullptr) {
-        vaListWindows.push_back(
-            VaListWindow{gp.Store->getParent(), gp.Offset, {}, {}});
+        vaListWindows.push_back(VaListWindow{
+            gp.Store->getParent(), static_cast<uint64_t>(gp.Slot.Offset), {},
+            {}});
         window = &vaListWindows.back();
       }
       // 外层 fp、内层 gp 是笛卡尔积，同一个 gp store 会被同槽的多个 fp store
@@ -810,7 +1107,8 @@ validateSaveAreaCandidate(llvm::Function &function,
   // 混用两种形态说明不是编译器生成的单一 va_start 序列，保守放弃整个候选；
   // fixed_gp 与已有窗口冲突时同样放弃（与 i32 对的冲突判据一致）。
   for (const PackedGpFpStore &packed : packedStores) {
-    if (packed.Frame != plan.Frame || packed.Store->getParent() == nullptr) {
+    if (packed.Slot.Base != plan.Frame.Base ||
+        packed.Store->getParent() == nullptr) {
       continue;
     }
     const uint64_t candidate = packed.GpValue / 8;
@@ -821,14 +1119,15 @@ validateSaveAreaCandidate(llvm::Function &function,
     VaListWindow *window = nullptr;
     for (VaListWindow &existing : vaListWindows) {
       if (existing.Block == packed.Store->getParent() &&
-          existing.GpOffset == packed.Offset) {
+          existing.GpOffset == static_cast<uint64_t>(packed.Slot.Offset)) {
         window = &existing;
         break;
       }
     }
     if (window == nullptr) {
-      vaListWindows.push_back(
-          VaListWindow{packed.Store->getParent(), packed.Offset, {}, {}});
+      vaListWindows.push_back(VaListWindow{
+          packed.Store->getParent(),
+          static_cast<uint64_t>(packed.Slot.Offset), {}, {}});
       window = &vaListWindows.back();
     } else {
       for (llvm::Instruction *existingStore : window->GpStores) {
@@ -859,7 +1158,7 @@ validateSaveAreaCandidate(llvm::Function &function,
       return std::nullopt;
     }
     uint64_t integerOnlyFixedGp = 0;
-    if (!matchIntegerOnlyPrologue(function, plan, i32Stores,
+    if (!matchIntegerOnlyPrologue(resolver, plan, i32Stores,
                                   integerOnlyFixedGp, vaListWindows)) {
       return std::nullopt;
     }
@@ -873,7 +1172,7 @@ validateSaveAreaCandidate(llvm::Function &function,
   // GCC -O3 可能把入口几个 GP va_arg 剥离成对保存区的直接读，并把窗口的
   // gp_offset 推进到剥离后的值。严格识别这条链；识别失败整体放弃候选。
   if (!integerOnlyPrologue) {
-    std::optional<bool> peeled = tryMatchPeeledGpVaArgs(plan);
+    std::optional<bool> peeled = tryMatchPeeledGpVaArgs(plan, resolver);
     if (!peeled.has_value()) {
       return std::nullopt;
     }
@@ -902,11 +1201,11 @@ validateSaveAreaCandidate(llvm::Function &function,
       if (store == nullptr) {
         continue;
       }
-      std::optional<std::pair<llvm::AllocaInst *, uint64_t>> slot =
-          frameSlot(store->getPointerOperand());
-      if (slot && slot->first == plan.Frame &&
-          slot->second >= plan.Info.SaveAreaOffset &&
-          slot->second < plan.Info.SaveAreaOffset + GpSaveAreaSize) {
+      std::optional<LocalStackSlot> slot =
+          resolver.SlotForPointer(store->getPointerOperand());
+      if (slot && slot->Base == plan.Frame.Base &&
+          slot->Offset >= static_cast<int64_t>(plan.Info.SaveAreaOffset) &&
+          slot->Offset < *gpSaveEnd) {
         return std::nullopt;
       }
     }
@@ -921,16 +1220,21 @@ validateSaveAreaCandidate(llvm::Function &function,
 
   // 4) FP 保存区：区间内每个 store 都必须是可删的 XMM 保存（否则放弃改写，
   //    避免留下读 ZMM 的入口值）。先算它：AL 测试的判定要用"XMM 保存块"。
-  uint64_t fpBase = plan.Info.SaveAreaOffset + GpSaveAreaSize;
+  int64_t fpBase = *gpSaveEnd;
+  const std::optional<int64_t> fpSaveEnd =
+      checkedOffsetAdd(fpBase, static_cast<int64_t>(FpSaveAreaSize));
+  if (!fpSaveEnd) {
+    return std::nullopt;
+  }
   for (llvm::Instruction &inst : llvm::instructions(function)) {
     auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst);
     if (store == nullptr) {
       continue;
     }
-    std::optional<std::pair<llvm::AllocaInst *, uint64_t>> slot =
-        frameSlot(store->getPointerOperand());
-    if (!slot || slot->first != plan.Frame || slot->second < fpBase ||
-        slot->second >= fpBase + FpSaveAreaSize) {
+    std::optional<LocalStackSlot> slot =
+        resolver.SlotForPointer(store->getPointerOperand());
+    if (!slot || slot->Base != plan.Frame.Base || slot->Offset < fpBase ||
+        slot->Offset >= *fpSaveEnd) {
       continue;
     }
     auto *read = llvm::dyn_cast<llvm::CallBase>(
@@ -957,11 +1261,10 @@ validateSaveAreaCandidate(llvm::Function &function,
     if (index < 0 || !store->getValueOperand()->hasOneUse()) {
       return std::nullopt;
     }
-    if (slot->second != fpBase + 16 * static_cast<uint64_t>(index)) {
+    if (slot->Offset != fpBase + 16 * static_cast<int64_t>(index)) {
       return std::nullopt;
     }
-    plan.XmmSaves.push_back(
-        SaveStore{index, slot->first, slot->second, store, read});
+    plan.XmmSaves.push_back(SaveStore{index, *slot, store, read});
   }
   // 单个 GP 保存槽的证据偏薄：再要求 FP 区至少 2 个 XMM 保存槽。真实序言里
   // clang 一次保存 8 个 XMM，2 个的下限不会漏掉正常形态。
@@ -1076,12 +1379,12 @@ validateSaveAreaCandidate(llvm::Function &function,
     if (store == nullptr) {
       continue;
     }
-    std::optional<std::pair<llvm::AllocaInst *, uint64_t>> slot =
-        frameSlot(store->getPointerOperand());
-    if (!slot || slot->first != plan.Frame) {
+    std::optional<LocalStackSlot> slot =
+        resolver.SlotForPointer(store->getPointerOperand());
+    if (!slot || slot->Base != plan.Frame.Base) {
       continue;
     }
-    uint64_t offset = slot->second;
+    const uint64_t offset = static_cast<uint64_t>(slot->Offset);
     for (VaListWindow &window : plan.VaListWindows) {
       // 纯整型窗口的 FieldStores 在精确三元组匹配时已经确定，不能再把同块
       // 同槽的其它 store（例如 va_arg 的 gp_offset 推进写）收进来一起删。
@@ -1117,9 +1420,10 @@ validateSaveAreaCandidate(llvm::Function &function,
     bool hasSaveAreaStore = false;
     for (llvm::Instruction *store : window.FieldStores) {
       auto *storeInst = llvm::dyn_cast<llvm::StoreInst>(store);
-      std::optional<std::pair<llvm::AllocaInst *, uint64_t>> slot =
-          frameSlot(storeInst->getPointerOperand());
-      if (!slot || slot->second != window.GpOffset + 16) {
+      std::optional<LocalStackSlot> slot =
+          resolver.SlotForPointer(storeInst->getPointerOperand());
+      if (!slot || static_cast<uint64_t>(slot->Offset) !=
+                       window.GpOffset + 16) {
         continue;
       }
       llvm::Value *value = storeInst->getValueOperand();
@@ -1153,23 +1457,22 @@ bool isBetterVarArgPlan(const FunctionPlan &candidate, const FunctionPlan &best)
 }
 
 std::optional<FunctionPlan> analyzeFunction(llvm::Function &function) {
-  const std::vector<I32Store> i32Stores = collectConstantI32Stores(function);
+  const SysVSlotResolver resolver = makePostFrameSlotResolver(function);
+  const std::vector<I32Store> i32Stores =
+      collectConstantI32Stores(function, resolver);
   const std::vector<PackedGpFpStore> packedStores =
-      collectPackedGpFpStores(function);
+      collectPackedGpFpStores(function, resolver, false);
 
-  std::map<std::pair<llvm::AllocaInst *, uint64_t>, SaveAreaGroup> candidates;
-  for (SaveAreaGroup &group : collectGpSaveGroups(function)) {
-    SaveAreaGroup &candidate = candidates[{group.Frame, group.Base}];
-    candidate.Frame = group.Frame;
-    candidate.Base = group.Base;
+  std::map<LocalStackSlot, SaveAreaGroup> candidates;
+  for (SaveAreaGroup &group : collectGpSaveGroups(function, resolver, false)) {
+    SaveAreaGroup &candidate = candidates[group.SaveArea];
     candidate.Saves = std::move(group.Saves);
   }
   // XMM 组只负责贡献 (帧, base) 候选；真正的 XMM 保存槽由 FP 区间校验统一
   // 枚举，不直接信任收集阶段的子集。
-  for (SaveAreaGroup &group : collectXmmSaveGroups(function)) {
-    SaveAreaGroup &candidate = candidates[{group.Frame, group.Base}];
-    candidate.Frame = group.Frame;
-    candidate.Base = group.Base;
+  for (SaveAreaGroup &group :
+       collectXmmSaveGroups(function, resolver, false)) {
+    (void)candidates[group.SaveArea];
   }
   if (candidates.empty()) {
     return std::nullopt;
@@ -1178,8 +1481,7 @@ std::optional<FunctionPlan> analyzeFunction(llvm::Function &function) {
   std::optional<FunctionPlan> best;
   for (auto &[key, group] : candidates) {
     std::optional<FunctionPlan> plan = validateSaveAreaCandidate(
-        function, i32Stores, packedStores, group.Frame, group.Base,
-        group.Saves);
+        function, resolver, i32Stores, packedStores, key, group.Saves);
     if (!plan.has_value()) {
       continue;
     }
@@ -1188,6 +1490,178 @@ std::optional<FunctionPlan> analyzeFunction(llvm::Function &function) {
     }
   }
   return best;
+}
+
+bool detectPreFrameSysVVarArg(llvm::Function &function,
+                              const NativeStackAddressAnalysis &addresses) {
+  if (function.isVarArg() ||
+      function.getMetadata(VarArgMetadataName) != nullptr) {
+    return true;
+  }
+  SysVSlotResolver resolver;
+  auto toLocalSlot =
+      [](const std::optional<NativeStackAddress> &address)
+      -> std::optional<LocalStackSlot> {
+    if (!address) {
+      return std::nullopt;
+    }
+    if (address->Kind == NativeStackAddressKind::EntryStackPointer) {
+      if (address->Offset < 0) {
+        return LocalStackSlot{nullptr, address->Offset};
+      }
+      return std::nullopt;
+    }
+    if (address->Kind == NativeStackAddressKind::NativeFrame) {
+      return LocalStackSlot{address->Base, address->Offset};
+    }
+    return std::nullopt;
+  };
+  resolver.SlotForPointer = [&](llvm::Value *pointer) {
+    return toLocalSlot(addresses.addressForPointer(pointer));
+  };
+  resolver.SlotForAddressInt =
+      [&](llvm::Value *value) -> std::optional<LocalStackSlot> {
+    if (std::optional<LocalStackSlot> slot =
+            toLocalSlot(addresses.addressForIntegerValue(value))) {
+      return slot;
+    }
+    // ptrtoint(ptr) 经 stripValueCasts 后是本地指针；pre-frame 的
+    // NativeStackAddressAnalysis::addressForInteger 对 EntryStackPointer
+    // 指针不递归，这里补走 addressForPointer。
+    llvm::Value *stripped = stripValueCasts(value);
+    if (stripped != nullptr && stripped->getType()->isPointerTy()) {
+      return toLocalSlot(addresses.addressForPointer(stripped));
+    }
+    return std::nullopt;
+  };
+  resolver.IsEntryStackArgumentArea = [&](llvm::Value *value) {
+    auto isStackArgumentAddress = [](const NativeStackAddress *address) {
+      return address != nullptr &&
+             address->Kind == NativeStackAddressKind::EntryStackPointer &&
+             address->Offset >= 8 && address->Offset % 8 == 0;
+    };
+    std::optional<NativeStackAddress> address =
+        addresses.addressForIntegerValue(value);
+    if (isStackArgumentAddress(address.has_value() ? &*address : nullptr)) {
+      return true;
+    }
+    llvm::Value *stripped = stripValueCasts(value);
+    if (stripped != nullptr && stripped->getType()->isPointerTy()) {
+      std::optional<NativeStackAddress> pointerAddress =
+          addresses.addressForPointer(stripped);
+      return isStackArgumentAddress(pointerAddress.has_value()
+                                        ? &*pointerAddress
+                                        : nullptr);
+    }
+    return false;
+  };
+
+  bool hasVaStart = false;
+  bool hasAlTest = false;
+  for (llvm::Instruction &inst : llvm::instructions(function)) {
+    if (auto *call = llvm::dyn_cast<llvm::CallBase>(&inst)) {
+      const llvm::Function *called = call->getCalledFunction();
+      if (called != nullptr &&
+          (called->getName().starts_with("llvm.va_start") ||
+           (called->isIntrinsic() &&
+            called->getIntrinsicID() == llvm::Intrinsic::vastart))) {
+        hasVaStart = true;
+      }
+    }
+    if (isAlTestRoot(inst)) {
+      hasAlTest = true;
+    }
+  }
+  if (hasVaStart) {
+    return true;
+  }
+
+  const std::vector<I32Store> i32Stores =
+      collectConstantI32Stores(function, resolver);
+  const std::vector<PackedGpFpStore> packedStores =
+      collectPackedGpFpStores(function, resolver, true);
+
+  bool hasVaListPair = false;
+  for (const I32Store &gp : i32Stores) {
+    if (gp.Value > GpSaveAreaSize || gp.Value % 8 != 0) {
+      continue;
+    }
+    const std::optional<int64_t> fpSlotOffset =
+        checkedOffsetAdd(gp.Slot.Offset, static_cast<int64_t>(4));
+    if (!fpSlotOffset) {
+      continue;
+    }
+    for (const I32Store &fp : i32Stores) {
+      if (fp.Slot.Base != gp.Slot.Base ||
+          fp.Slot.Offset != *fpSlotOffset) {
+        continue;
+      }
+      if (fp.Value >= FpOffsetBase && (fp.Value - FpOffsetBase) % 16 == 0) {
+        hasVaListPair = true;
+        break;
+      }
+    }
+    if (hasVaListPair) {
+      break;
+    }
+  }
+  const bool hasPackedGpFpPair = !packedStores.empty();
+
+  std::vector<SaveAreaGroup> gpGroups =
+      collectGpSaveGroups(function, resolver, true);
+  bool hasSaveArea = false;
+  for (const SaveAreaGroup &group : gpGroups) {
+    std::set<int> indices;
+    for (const SaveStore &save : group.Saves) {
+      indices.insert(save.Index);
+    }
+    if (indices.size() >= 2) {
+      hasSaveArea = true;
+      break;
+    }
+  }
+
+  bool hasXmmSaveArea = false;
+  for (const SaveAreaGroup &group :
+       collectXmmSaveGroups(function, resolver, true)) {
+    std::set<int> indices;
+    for (const SaveStore &save : group.Saves) {
+      indices.insert(save.Index);
+    }
+    if (indices.size() >= 4) {
+      hasXmmSaveArea = true;
+      break;
+    }
+  }
+
+  // GCC 纯整型三元组：没有 fp_offset / XMM 保存区 / AL 测试，只能靠精确三元组
+  // + 连续 GP 保存槽 [k..5] 确认。pre-frame 允许只有 R9 一个保存槽（k=5）。
+  for (const SaveAreaGroup &group : gpGroups) {
+    if (group.Saves.empty()) {
+      continue;
+    }
+    std::vector<SaveStore> sorted = group.Saves;
+    std::sort(sorted.begin(), sorted.end(),
+              [](const SaveStore &lhs, const SaveStore &rhs) {
+                if (lhs.Index != rhs.Index) {
+                  return lhs.Index < rhs.Index;
+                }
+                return lhs.Slot < rhs.Slot;
+              });
+    if (matchIntegerOnlyPrologueCore(resolver, sorted, i32Stores, 1,
+                                     nullptr)) {
+      return true;
+    }
+  }
+
+  if ((hasVaListPair || hasPackedGpFpPair) &&
+      (hasSaveArea || hasXmmSaveArea || hasAlTest)) {
+    return true;
+  }
+  if (hasAlTest && hasXmmSaveArea) {
+    return true;
+  }
+  return false;
 }
 
 void eraseIfDead(llvm::Instruction *inst) {
@@ -3710,6 +4184,12 @@ void applyAArch64Plan(AArch64FunctionPlan &plan,
 }
 
 } // namespace
+
+bool isPreFrameSysVVarArgFunction(
+    llvm::Function &function,
+    const NativeStackAddressAnalysis &addresses) {
+  return detectPreFrameSysVVarArg(function, addresses);
+}
 
 bool isNativeVarArgFunction(const llvm::Function &function) {
   return function.getMetadata(VarArgMetadataName) != nullptr;

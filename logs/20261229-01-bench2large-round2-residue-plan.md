@@ -165,3 +165,79 @@
   - 一轮只读复审捕获 M1（不可达块 `DomTree::dominates` 恒真）、M2(a/b)（向上剥离常量绕过与非字节对齐 `LShr` 过宽）与 m1/m2/m3；二轮只读复审确认 0 Blocker / 0 Major，收口 1 处边界节点防护对称性与测试断言；15 个正/负例回归单测（含 mutation 验证）与 `native_register_localssa_test`、`native_register_demand_test` 全绿。
   - **真实样本抽检**：`ffmpeg-libswresample` `reads: 8 → 2`（`FUN_a4a0` 归零、`av_malloc_array(i64, i64)` 恢复 2 参整型调用）；`vim` `reads: 170 → 122`（-48，`FUN_132cf0`/`FUN_133750` `ZMM0/1/2` 读归零）。
   - **全量 `clang22` 428 `sem-equiv` 护栏**（`20261229-d3-float-gap-spill-clang22-all428-sem-equiv`，428/428 verify OK、`unknown=0`、`audit_reads=289`、`EQ=10,735`、`NEQ=439`）：相对决策项 1（`b29e8c0`）与 `363212e` 基线均 **0 例 `EQ→NEQ` 回归**。
+
+### 4.3 决策项 2（方案 A）详细设计与实施规格（`feat-stack-pad-exact-upper-bound`）
+
+#### 1. 现状与相位架构诊断
+
+- **为何不能直接把 `NativeVarArgRewrite` 改写阶段前移至 `NativeStackPadSlot` 之前**：
+  - `lib/passes/stack/NativeStackFrame.cpp:5291-5312` 中 `NativeStackPadSlot`（`phase 1`）必须在 `rewriteFunctionStackAccesses`（`phase 2`）之前运行，因为调用点对齐补位 `sp_call + D` 的坐标仅在 pre-frame 形式上存在；
+  - 而 `lib/passes/vararg/NativeVarArgRewrite.cpp` 的 `analyzeFunction` / `applyPlan` 强依赖 `phase 2` 生成的 `notdec_stack.native` alloca（经 `frameSlot()` 识别）。直接调换大阶段顺序会让 `NativeVarArgRewrite` 失效并破坏所有 stage 快照。
+- **为何现行 `padStoreCarriesLiveValue` 会误杀 `wolfSSL_accept` / `libavcodec::FUN_21e7a0` / `memcached::main`**：
+  - GCC 的 16B 对齐 `push %reg` 选的寄存器在语义上是任意值，完全可以借用活寄存器（入口参数如 `R9`、或外部调用后 `MayExternalClobber` 寄存器如 `R11`/`R8`/`RDI`），只要 callee 确实不读 `sp + D`、caller 传出区不逃逸且调用后无回读，删除该补位 `store`（保留 SP 变化）即 100% 语义等价。
+  - `NativeStackPadSlot.cpp:2759-2783` 与 `4151-4186` 被迫启用保守的 `padStoreCarriesLiveValue` 护栏，根因是现行 `computeCalleeStackInfo` 计算的 `D` 仅为**下界**而非**精确上界**，存在四处确凿的 sound 缺口：
+    1. **pre-frame 变参检测不完备**（`isPreFrameVarArg` 仅查分离的 `i32` `(gp_offset, fp_offset)` 对与 AL 测试，漏掉 Clang 22 打包 `i64` `(gp_offset | fp_offset<<32)` 与 GCC 纯整型三元组 `matchIntegerOnlyPrologue`——无 `fp_offset`、无 XMM 保存区、无 AL 测试，如 `hostid :: FUN_2890`）；
+    2. **尾调用漏报 `Incomplete`**（`NativeStackPadSlot.cpp:1947-1965` 遇到间接尾调用 `callee == nullptr`、外部尾调用 `callee->isDeclaration()`、或 `sp->Offset != 0` 的自递归尾调用时直接 `continue` 而未置 `Incomplete = true`；不动点达 `MaxPropagationRounds` 仍 `changed` 时亦未置 `Incomplete`）；
+    3. **整型形态 `EntryStackPointer >= stackShift` 逃逸漏检**（`NativeStackPadSlot.cpp:1810-1834` 只查 `IntToPtrInst` 用户，漏掉 `va_start` 的 `store i64 (EntrySP+8), ptr [va_list+8]` 以及把 `&stack_arg` 存进内存或非 SP/RBP 寄存器的整型逃逸）；
+    4. **基于 `@RSP` 的动态/下标读漏检**（`LoadInst` 的 `IntToPtrInst` 指针 `addressForPointer` 返 `nullopt` 时，未检查其整型运算链是否派生自 `@RSP`，例如 `[rsp + rcx*8 + 16]`）。
+
+#### 2. 方案 A 架构设计（不改大阶段顺序，3 大支柱）
+
+遵循 `docs/MatchingCompiler.md` 原则（编译器固定模式统一单点维护、要么完整命中要么保守放弃、零半改）：
+
+1. **支柱 1 — 统一只读 pre/post-frame x86-64 SysV 变参检测器（`NativeVarArgRewrite.h` / `NativeVarArgRewrite.cpp`）**：
+   - 在 `NativeVarArgRewrite.cpp` 中引入轻量局部栈槽解析抽象 `SysVLocalSlot`（`const llvm::Value *Base; int64_t Offset;`）与 `SysVSlotResolver`（提供 `slotForPointer(Value*)` 与 `slotForAddressInt(Value*)` 两个回调）：
+     - **post-frame 路径**（`runNativeVarArgRewrite` 现行 `analyzeFunction`）：包装既有 `frameSlot()`，行为 100% 不变；
+     - **pre-frame 路径**（导出只读接口 `bool isPreFrameSysVVarArgFunction(llvm::Function &function, const NativeStackAddressAnalysis &addresses)` 于 `include/notdec-bin2llvm/passes/vararg/NativeVarArgRewrite.h`）：将 `addresses.addressForPointer` / `addresses.addressForIntegerValue` 中 `Kind == EntryStackPointer && Offset < 0` 映射为 `{nullptr, address->Offset}`（`NativeFrame` 映射为 `{address->Base, address->Offset}`）。
+   - 复用同一套 SysV 变参模式检测（分离 `i32` `(gp_offset, fp_offset)`、Clang 22 打包 `i64` `(gp_offset | fp_offset<<32)`、GCC 纯整型三元组 `gp_offset + overflow_arg_area(EntrySP+8*m, m>=1) + reg_save_area(local_save_area)` + GP/XMM 保存区 + AL 测试），同时保留保守兜底信号（`isVarArg()`、`!notdec.vararg`、`llvm.va_start`、`hasAlTest && hasXmmSaveArea`、`hasVaListPair && (hasSaveArea || hasAlTest)`），保证 pre-frame 检测集合严格覆盖既有 `NativeVarArgRewrite` 与旧 `isPreFrameVarArg` 的并集。
+   - `NativeStackPadSlot.cpp` 删除重复手写的 `isPreFrameVarArg`，统一调用 `isPreFrameSysVVarArgFunction(function, addresses)`。
+
+2. **支柱 2 — 补齐 `computeCalleeStackInfo` 精确上界证明（`NativeStackPadSlot.cpp`）**：
+   - 在 `CalleeStackInfo` 增加 `bool ExactUpperBound = false;`；仅对内部函数且同时满足以下全部条件时为 `true`：
+     - `Known && !Variadic && !Escaped && !Incomplete`；
+     - **尾调用完备性**：在 `computeCalleeStackInfo` 遍历 `CallInst`（跳过 `isLifterHelper(*call)`）：
+       - 间接尾调用（`callee == nullptr`）→ `info.Incomplete = true`；
+       - 外部尾调用（`callee->isDeclaration()`）→ 若外部原型已知且非变参且固定栈字节数 `extD` 可得且 `sp` 为 `EntryStackPointer` 且 `sp->Offset >= 0`，则将 `extent = std::max(extent, extD + static_cast<uint64_t>(sp->Offset))`（需传入 `options` 查 `lookupPadExternalPrototype`）；否则（未知外部、变参、或 `sp` 不可解析/负偏移）→ `info.Incomplete = true`；
+       - 自递归尾调用（`callee == &function`）→ 若 `!sp || sp->Kind != EntryStackPointer || sp->Offset != 0` → `info.Incomplete = true`；
+       - 尾调用不动点传播（`runNativeStackPadSlotPhase:6545-6593`）：若 `MaxPropagationRounds` 结束后仍有 `changed`，对尾调用链上未收敛函数保守置 `info.Incomplete = true`；传播 `ExactUpperBound` 时任一尾调用目标 `!callee.ExactUpperBound` 亦清除 `info.ExactUpperBound`。
+     - **整型 `EntryStackPointer >= stackShift` 逃逸检查**：遍历函数内 `StoreInst`，若其值操作数（剥离 `CastInst`）经 `addresses.addressForIntegerValue` 解析为 `EntryStackPointer` 且 `Offset >= stackShift`，且存储目标不是 `@RSP` 或 `@RBP` 寄存器全局（排除正常尾声 `add rsp, N` 与已单独追踪的帧指针），则置 `info.Escaped = true`；同时检查任意非 helper `CallBase` 实参若解析为 `EntryStackPointer >= stackShift` 亦置 `info.Escaped = true`。
+     - **动态/下标 `@RSP` 读检查**：遍历函数内 `LoadInst`，若 `addresses.addressForPointer(load->getPointerOperand())` 为空，且沿指针的 `IntToPtrInst`/算术/cast/PHI/select 向上有界追溯（上限 32 节点）触及对 `@RSP` 的 `LoadInst`，则置 `info.Incomplete = true`（拦截 `[rsp + rcx*8 + 16]` 等下标栈参读）。
+
+3. **支柱 3 — 已证精确上界内部 callee 安全解除 `padStoreCarriesLiveValue`（`NativeStackPadSlot.cpp`）**：
+   - 在 `identifyCallsitePads()`（L2766-2783）：继续严格保留 `hasPushAbovePadInOutgoingRun(*call, *pad)`、`!outgoingEscaped`、`!defs.Unresolved`、`allPush` 及后续 `applyPairFixpoint()` 无活读者校验；仅当 `!info.ExactUpperBound` 时才调用 `padStoreCarriesLiveValue(store)`（对已证 `info.ExactUpperBound == true` 的内部非变参 callee 豁免 `padStoreCarriesLiveValue`）。
+   - 在 `knownDHitAllowsPadStore()`（L4157-4187）：同样当 `forwardCall` 指向内部 callee 且 `CalleeInfo` 中 `ExactUpperBound == true` 时豁免 `padStoreCarriesLiveValue(&store)`（仍保留 `hasPushAbovePadInOutgoingRun` 护栏）；外部/未知/未证精确上界调用点保持原护栏不变。
+   - **明确不做**：未知 `D` 变参调用点（如 `av_log`）的顶槽 clobber 对齐 `push` 不在本工单范围内，留作后续单独立项。
+
+#### 3. 允许修改白名单与验收规格
+
+- **允许修改白名单**：
+  - `include/notdec-bin2llvm/passes/vararg/NativeVarArgRewrite.h`
+  - `lib/passes/vararg/NativeVarArgRewrite.cpp`
+  - `lib/passes/stack/NativeStackPadSlot.cpp`
+  - `tests/native_stack_pad_slot_test.cpp`
+  - `tests/native_vararg_rewrite_test.cpp`（如存在，补充 pre/post-frame 一致性测试）
+- **正/负例单测规格**：
+  - 正例：内部非变参精确上界 `D=8` callee，调用点用活入口 `Abi.Inputs`（如 `R9`）或 `MayExternalClobber`（如 `R11`/`R8`）或局部计算值做 16B 对齐 `push`（且上方无其他传出 push、传出区不逃逸、调用后无活读）→ 识别并改写为 pad push；
+  - 负例 1（GCC 纯整型三元组内部变参 callee，无 `fp_offset`/无 XMM/无 AL 测试，`hostid::FUN_2890` 形态）→ pre-frame 统一变参检测器判 `Variadic = true`，`ExactUpperBound = false`，**绝不**误删真实传出栈实参；
+  - 负例 2（Clang 22 打包 `i64` `(gp_offset | fp_offset<<32)` 变参 callee）→ pre-frame 检测器判 `Variadic = true`，**绝不**误删；
+  - 负例 3（内部 callee 含间接尾调用、或未知外部尾调用、或 `sp->Offset != 0` 自递归尾调用）→ `Incomplete = true`，`ExactUpperBound = false`，保持保守拒绝；
+  - 负例 4（内部 callee 将 `EntrySP + 8` 作为 `i64` 存入本地槽或非 SP/RBP 寄存器）→ `Escaped = true`，`ExactUpperBound = false`，保持保守拒绝；
+  - 负例 5（内部 callee 含下标栈读 `[rsp + rcx*8 + 16]`）→ `Incomplete = true`，`ExactUpperBound = false`，保持保守拒绝；
+  - 负例 6（`hasPushAbovePadInOutgoingRun` 夹在实参之间的 pad）→ 即使 `ExactUpperBound == true` 仍拒绝。
+- **真实样本抽检**：
+  - `wolfssl`（`000-instcombine-after.bc` + `--start-stage stack-frame-rewrite`）：`wolfSSL_accept` 65 reads 显著下降，verify PASS；
+  - `memcached`（`000-instcombine-after.bc` + `--start-stage stack-frame-rewrite`）：`R9=2` 消除，verify PASS；
+  - `ffmpeg-libavcodec`（`000-instcombine-after.bc` + `--start-stage stack-frame-rewrite`）：`FUN_21e7a0` / `FUN_215fa0` 簇显著下降，verify PASS；
+  - `gcc13` `O2/hostid`（经典回归防线）：verify PASS 且不误删 `FUN_2890` 变参栈实参！
+
+#### 4. 决策项 2 实施、两轮独立复审与验收结果
+
+- **一轮与二轮独立只读复审收口**：
+  - 一轮复审捕获 B1/B2（反向动态读检查负基址与负常量覆写、32 节点 BFS 截断与环路误返安全）、B3（跳过 volatile/atomic load 与跨 `stackShift` 宽 load）、B4（整型逃逸漏 PHI/Select/ReturnInst/partial_write/原子指令）与 M1–M4（pre-frame `overflow_arg_area` 缺同块临时寄存器转发、`RelativeStackPointer` 未标 `Incomplete`、无 `TypedParams` 外部尾调用原型直接给 0、非精确 callee live-value 护栏回归覆盖）及 Minor 2/4/6；
+  - 彻底重构为**保守前向 `@RSP` 污点传播**（`hasUnresolvedStackDerivedMemoryAccess`，512 节点上限保守返回 `true`，彻底移除负基址豁免；二轮收口补充对地址宽度未解析/相对污点值在 Store/Return/Atomic/CallBase 消费处标 `Incomplete`）与**前向 `EntrySP >= stackShift` 整型逃逸传播**（`integerEntryStackPointerEscapes`，二轮收口穿透 `BinaryOperator` 并移除 `@RBP` 豁免、仅豁免 `@RSP`），并统一 `checkedOffsetAdd`/`checkedOffsetSub` 与 `registerGlobalName`。
+- **单测与真实样本验收**：
+  - 6 套核心单测（`native_stack_pad_slot_test`、`native_register_vararg_test`、`native_register_localssa_test`、`native_register_demand_test`、`native_register_interface_test`、`native_register_stack_test`）全部通过；
+  - `wolfssl`（`000-instcombine-after.bc`，`--start-stage stack-frame-rewrite`）：verify PASS，`reads: 117 → 27`（`-76.9%`，`wolfSSL_accept: 65 → 0`）；
+  - `memcached`（同上）：verify PASS，`reads: 4 → 2`（`main` `R9: 2 → 0`）；
+  - `gcc13/O2/hostid`（同上）：verify PASS，`reads: 0 → 0`；
+  - `ffmpeg-libavcodec` 单 `stack-frame-rewrite` stage + `NOTDEC_TRACE_PAD=FUN_21e7a0`：`FUN_215fa0` 的 `pad-carries-live-value=0`，verify PASS。
