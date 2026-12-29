@@ -9677,6 +9677,460 @@ bool testPhiGuardTruncLowSliceNonContradictionKeepsEntryR9() {
       ~0ULL, "trunc low-slice non-contradicting guard pruned R9.entry");
 }
 
+// 同时具有整数主返回槽 RAX 与浮点返回槽 XMM0 的测试 ABI：用于验证
+// 只在浮点/向量寄存器返回的外部原型（cos/pow 等）的 call_out(@RAX) 只是
+// 非返回 clobber，不会注入根函数的 ABI 返回槽 LiveOut。
+void attachFloatExternalReturnTestAbi(llvm::Module &module) {
+  notdec::bin2llvm::NativeAbiSpec abi;
+  abi.PrototypeName = "__float_external_return_test";
+  abi.StackPointerRegister = "RSP";
+  abi.StackPointerSpace = "register";
+
+  notdec::bin2llvm::NativeAbiParamEntry input;
+  input.MinSize = 1;
+  input.MaxSize = 8;
+  input.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+  input.Storage.Name = "RDI";
+  abi.Inputs.push_back(input);
+
+  notdec::bin2llvm::NativeAbiParamEntry intOutput;
+  intOutput.MinSize = 1;
+  intOutput.MaxSize = 8;
+  intOutput.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+  intOutput.Storage.Name = "RAX";
+  abi.Outputs.push_back(intOutput);
+
+  notdec::bin2llvm::NativeAbiParamEntry floatOutput;
+  floatOutput.MinSize = 4;
+  floatOutput.MaxSize = 8;
+  floatOutput.MetaType = "float";
+  floatOutput.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+  floatOutput.Storage.Name = "XMM0_Qa";
+  abi.Outputs.push_back(floatOutput);
+
+  for (const char *name : {"RAX", "XMM0"}) {
+    notdec::bin2llvm::NativeAbiEffect killed;
+    killed.Kind = notdec::bin2llvm::NativeAbiEffectKind::KilledByCall;
+    killed.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+    killed.Storage.Name = name;
+    abi.Effects.push_back(killed);
+  }
+  notdec::bin2llvm::attachNativeAbiMetadata(module, abi);
+}
+
+// 正例 1：根函数调用默认原型里的 double cos(double)（TypedReturn=Double，
+// MaxReturnRegisters=1，只在浮点寄存器返回），退出路径的 @RAX 只来自该调用
+// 的 call_out clobber，没有本地写 @RAX：不能把 RAX 当作返回槽，LiveOut 为 0。
+bool testRootExternalFloatReturnCosSuppressesAbiReturnLive() {
+  llvm::LLVMContext context;
+  llvm::Module module("demand-root-external-cos", context);
+  module.setDataLayout("e-p:64:64");
+  attachFloatExternalReturnTestAbi(module);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::Type *doubleType = llvm::Type::getDoubleTy(context);
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  (void)createRegisterGlobal(module, "RSP");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::FunctionCallee cosFn = module.getOrInsertFunction(
+      "cos", llvm::FunctionType::get(doubleType, {doubleType}, false));
+  llvm::Function *root = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "external_cos_root",
+      module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", root));
+    llvm::CallInst *cosCall = builder.CreateCall(
+        cosFn, {llvm::ConstantFP::get(doubleType, 1.0)});
+    notdec::bin2llvm::setNativeRegisterCallsiteId(*cosCall, 1);
+    llvm::Value *post = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallOut, rax,
+        i64, 64, 0, llvm::ConstantInt::get(i64, 0), "RAX.call_out.cos", 1);
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, rax, i64,
+        64, 0, post, "RAX.exit");
+    builder.CreateRetVoid();
+  }
+
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+  const auto *facts = functionFacts(summary, "external_cos_root");
+  bool ok = expect(facts != nullptr, "external cos root facts missing");
+  const auto *raxFacts =
+      facts != nullptr ? registerFacts(*facts, "RAX") : nullptr;
+  ok &= expect(raxFacts != nullptr, "external cos root RAX facts missing");
+  ok &= expect(raxFacts != nullptr && maskEquals(raxFacts->LiveOut, 64, 0),
+               "cos call_out(@RAX) clobber was treated as ABI return LiveOut");
+  return ok && verifyOk(module,
+                        "module failed verifier after external cos root test");
+}
+
+// 正例 2：根函数两条出口路径。早退路径把 @RAX 写成 0（真实返回值路径会
+// 否决 exitRegisterHasOnlyVoidOrEntrySources），另一条路径调用默认原型里的
+// double pow(double, double) 后不本地写 @RAX。只要存在这条 float-only 外部
+// 调用的 call_out(@RAX) 出口，AnyKnownVoidClobberPath 就应抑制 LiveOut(RAX)。
+bool testRootExternalFloatReturnPowEarlyReturnPathSuppressesAbiReturnLive() {
+  llvm::LLVMContext context;
+  llvm::Module module("demand-root-external-pow", context);
+  module.setDataLayout("e-p:64:64");
+  attachFloatExternalReturnTestAbi(module);
+  llvm::Type *i1 = llvm::Type::getInt1Ty(context);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::Type *doubleType = llvm::Type::getDoubleTy(context);
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  (void)createRegisterGlobal(module, "RSP");
+  auto *condition = new llvm::GlobalVariable(
+      module, i1, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "pow_path_condition");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::FunctionCallee powFn = module.getOrInsertFunction(
+      "pow",
+      llvm::FunctionType::get(doubleType, {doubleType, doubleType}, false));
+  llvm::Function *root = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "external_pow_root",
+      module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", root);
+  llvm::BasicBlock *early =
+      llvm::BasicBlock::Create(context, "early", root);
+  llvm::BasicBlock *powPath =
+      llvm::BasicBlock::Create(context, "pow_path", root);
+  {
+    llvm::IRBuilder<> entryBuilder(entry);
+    llvm::Value *take = entryBuilder.CreateLoad(i1, condition, "take");
+    entryBuilder.CreateCondBr(take, early, powPath);
+
+    llvm::IRBuilder<> earlyBuilder(early);
+    storeRegister(earlyBuilder, rax, llvm::ConstantInt::get(i64, 0), "RAX");
+    llvm::Value *earlyReturned =
+        loadRegister(earlyBuilder, rax, "RAX", "RAX.early");
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        earlyBuilder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, rax,
+        i64, 64, 0, earlyReturned, "RAX.exit.early");
+    earlyBuilder.CreateRetVoid();
+
+    llvm::IRBuilder<> powBuilder(powPath);
+    llvm::CallInst *powCall = powBuilder.CreateCall(
+        powFn, {llvm::ConstantFP::get(doubleType, 2.0),
+                llvm::ConstantFP::get(doubleType, 3.0)});
+    notdec::bin2llvm::setNativeRegisterCallsiteId(*powCall, 2);
+    llvm::Value *post = notdec::bin2llvm::createNativeRegisterBoundary(
+        powBuilder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallOut, rax,
+        i64, 64, 0, llvm::ConstantInt::get(i64, 0), "RAX.call_out.pow", 2);
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        powBuilder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, rax,
+        i64, 64, 0, post, "RAX.exit.pow");
+    powBuilder.CreateRetVoid();
+  }
+
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+  const auto *facts = functionFacts(summary, "external_pow_root");
+  bool ok = expect(facts != nullptr, "external pow root facts missing");
+  const auto *raxFacts =
+      facts != nullptr ? registerFacts(*facts, "RAX") : nullptr;
+  ok &= expect(raxFacts != nullptr, "external pow root RAX facts missing");
+  ok &= expect(raxFacts != nullptr && maskEquals(raxFacts->LiveOut, 64, 0),
+               "pow call_out(@RAX) exit path did not suppress ABI return "
+               "LiveOut");
+  return ok && verifyOk(module,
+                        "module failed verifier after external pow root test");
+}
+
+// 正例 3：外部声明用显式 ReturnSlots=[{"ZMM0",64}] 只返回 ZMM0，不覆盖
+// RAX：call_out(@RAX) 是已知非返回 clobber，LiveOut(RAX) 必须被抑制。
+// 负例（寄存器别名）：ReturnSlots 用 "EAX" 覆盖映射后的 RAX 时不得抑制。
+bool testRootExternalExplicitReturnSlotsSuppressesAbiReturnLive() {
+  llvm::LLVMContext context;
+  llvm::Module module("demand-root-explicit-return-slots", context);
+  module.setDataLayout("e-p:64:64");
+  attachFloatExternalReturnTestAbi(module);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::Type *zmmType = llvm::IntegerType::get(context, 512);
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  (void)createRegisterGlobal(module, "ZMM0", zmmType, 0, 64);
+  (void)createRegisterGlobal(module, "RSP");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *zmmExternal = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "explicit_zmm_external",
+      module);
+  llvm::Function *eaxExternal = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "explicit_eax_external",
+      module);
+
+  auto makeRoot = [&](const char *name, llvm::Function *callee,
+                      uint64_t callsiteId) {
+    llvm::Function *root = llvm::Function::Create(
+        voidType, llvm::GlobalValue::InternalLinkage, name, module);
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", root));
+    llvm::CallInst *calleeCall = builder.CreateCall(callee);
+    notdec::bin2llvm::setNativeRegisterCallsiteId(*calleeCall, callsiteId);
+    llvm::Value *post = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallOut, rax,
+        i64, 64, 0, llvm::ConstantInt::get(i64, 0), "RAX.call_out", callsiteId);
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, rax, i64,
+        64, 0, post, "RAX.exit");
+    builder.CreateRetVoid();
+    return root;
+  };
+  makeRoot("explicit_zmm_root", zmmExternal, 1);
+  makeRoot("explicit_eax_root", eaxExternal, 2);
+
+  notdec::bin2llvm::NativeRegisterDemandOptions options;
+  notdec::bin2llvm::NativeExternalPrototype zmmPrototype;
+  zmmPrototype.ReturnSlots.push_back({"ZMM0", 64});
+  options.ExternalPrototypes["explicit_zmm_external"] = zmmPrototype;
+  notdec::bin2llvm::NativeExternalPrototype eaxPrototype;
+  eaxPrototype.ReturnSlots.push_back({"EAX", 64});
+  options.ExternalPrototypes["explicit_eax_external"] = eaxPrototype;
+
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module, options);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  auto liveOut = [&](llvm::StringRef name, uint64_t expected,
+                     const char *message) {
+    const auto *facts = functionFacts(summary, name);
+    if (!expect(facts != nullptr, "explicit return slot root facts missing")) {
+      return false;
+    }
+    const auto *raxFacts = registerFacts(*facts, "RAX");
+    if (!expect(raxFacts != nullptr,
+                "explicit return slot root RAX facts missing")) {
+      return false;
+    }
+    return expect(maskEquals(raxFacts->LiveOut, 64, expected), message);
+  };
+
+  bool ok = true;
+  ok &= liveOut("explicit_zmm_root", 0,
+                "explicit ZMM0 ReturnSlots did not suppress RAX LiveOut");
+  ok &= liveOut("explicit_eax_root", ~0ULL,
+                "EAX ReturnSlots alias failed to keep RAX LiveOut");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after explicit return slots test");
+}
+
+// 负例 1：strlen 默认原型是 PointerSized 整数返回（占 RAX），不能误判为
+// 非返回 clobber，LiveOut(RAX) 必须保持活跃。
+bool testRootExternalIntegerReturnStrlenKeepsAbiReturnLive() {
+  llvm::LLVMContext context;
+  llvm::Module module("demand-root-external-strlen", context);
+  module.setDataLayout("e-p:64:64");
+  attachFloatExternalReturnTestAbi(module);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::PointerType *ptrType = llvm::PointerType::get(context, 0);
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  (void)createRegisterGlobal(module, "RSP");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::FunctionCallee strlenFn = module.getOrInsertFunction(
+      "strlen", llvm::FunctionType::get(i64, {ptrType}, false));
+  llvm::Function *root = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "external_strlen_root",
+      module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", root));
+    llvm::CallInst *strlenCall = builder.CreateCall(
+        strlenFn, {llvm::ConstantPointerNull::get(ptrType)});
+    notdec::bin2llvm::setNativeRegisterCallsiteId(*strlenCall, 1);
+    llvm::Value *post = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallOut, rax,
+        i64, 64, 0, llvm::ConstantInt::get(i64, 0), "RAX.call_out.strlen", 1);
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, rax, i64,
+        64, 0, post, "RAX.exit");
+    builder.CreateRetVoid();
+  }
+
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+  const auto *facts = functionFacts(summary, "external_strlen_root");
+  bool ok = expect(facts != nullptr, "external strlen root facts missing");
+  const auto *raxFacts =
+      facts != nullptr ? registerFacts(*facts, "RAX") : nullptr;
+  ok &= expect(raxFacts != nullptr, "external strlen root RAX facts missing");
+  ok &= expect(raxFacts != nullptr && maskEquals(raxFacts->LiveOut, 64, ~0ULL),
+               "strlen integer return lost its ABI return LiveOut");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after external strlen root test");
+}
+
+// 负例 2：原型表里没有的未知外部函数可能返回任意值，LiveOut(RAX) 必须保持活跃。
+bool testRootExternalUnknownCalleeKeepsAbiReturnLive() {
+  llvm::LLVMContext context;
+  llvm::Module module("demand-root-external-unknown", context);
+  module.setDataLayout("e-p:64:64");
+  attachFloatExternalReturnTestAbi(module);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  (void)createRegisterGlobal(module, "RSP");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::FunctionCallee unknownExternal = module.getOrInsertFunction(
+      "float_abi_unknown_external", voidType);
+  llvm::Function *root = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "external_unknown_root",
+      module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", root));
+    llvm::CallInst *unknownCall = builder.CreateCall(unknownExternal);
+    notdec::bin2llvm::setNativeRegisterCallsiteId(*unknownCall, 1);
+    llvm::Value *post = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallOut, rax,
+        i64, 64, 0, llvm::ConstantInt::get(i64, 0), "RAX.call_out.unknown", 1);
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, rax, i64,
+        64, 0, post, "RAX.exit");
+    builder.CreateRetVoid();
+  }
+
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+  const auto *facts = functionFacts(summary, "external_unknown_root");
+  bool ok = expect(facts != nullptr, "external unknown root facts missing");
+  const auto *raxFacts =
+      facts != nullptr ? registerFacts(*facts, "RAX") : nullptr;
+  ok &= expect(raxFacts != nullptr, "external unknown root RAX facts missing");
+  ok &= expect(raxFacts != nullptr && maskEquals(raxFacts->LiveOut, 64, ~0ULL),
+               "unknown external call lost its ABI return LiveOut");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after external unknown root test");
+}
+
+// 负例 3：外部原型 ReturnSlots 里有解析不到的寄存器名时，不能静默跳过该
+// 槽位并断定 RAX 不是返回寄存器；必须保守保持 ABI 返回槽 LiveOut(RAX) 活跃。
+bool testRootExternalUnresolvedReturnSlotKeepsAbiReturnLive() {
+  llvm::LLVMContext context;
+  llvm::Module module("demand-root-unresolved-return-slot", context);
+  module.setDataLayout("e-p:64:64");
+  attachFloatExternalReturnTestAbi(module);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  (void)createRegisterGlobal(module, "RSP");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::FunctionCallee unresolvedExternal = module.getOrInsertFunction(
+      "unresolved_slot_external", voidType);
+  llvm::Function *root = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "unresolved_slot_root",
+      module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", root));
+    llvm::CallInst *call = builder.CreateCall(unresolvedExternal);
+    notdec::bin2llvm::setNativeRegisterCallsiteId(*call, 1);
+    llvm::Value *post = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallOut, rax,
+        i64, 64, 0, llvm::ConstantInt::get(i64, 0), "RAX.call_out", 1);
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, rax, i64,
+        64, 0, post, "RAX.exit");
+    builder.CreateRetVoid();
+  }
+
+  notdec::bin2llvm::NativeRegisterDemandOptions options;
+  notdec::bin2llvm::NativeExternalPrototype prototype;
+  prototype.ReturnSlots.push_back({"UNKNOWN_REG", 64});
+  options.ExternalPrototypes["unresolved_slot_external"] = prototype;
+
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module, options);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+  const auto *facts = functionFacts(summary, "unresolved_slot_root");
+  bool ok = expect(facts != nullptr, "unresolved slot root facts missing");
+  const auto *raxFacts =
+      facts != nullptr ? registerFacts(*facts, "RAX") : nullptr;
+  ok &= expect(raxFacts != nullptr, "unresolved slot root RAX facts missing");
+  ok &= expect(raxFacts != nullptr &&
+                   maskEquals(raxFacts->LiveOut, 64, ~0ULL),
+               "unresolved ReturnSlots name silently dropped ABI return LiveOut");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after unresolved return slot test");
+}
+
+// 负例 4：ReturnSlots=[{"RAX",64}] 且 MaxReturnRegisters=0 时，ReturnSlots
+// 优先于 MaxReturnRegisters，RAX 明确是返回寄存器，LiveOut(RAX) 必须保持活跃。
+bool testRootExternalExplicitReturnSlotTakesPrecedenceOverVoidMaxReturns() {
+  llvm::LLVMContext context;
+  llvm::Module module("demand-root-return-slot-precedence", context);
+  module.setDataLayout("e-p:64:64");
+  attachFloatExternalReturnTestAbi(module);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  (void)createRegisterGlobal(module, "RSP");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::FunctionCallee callee = module.getOrInsertFunction(
+      "explicit_rax_void_external", voidType);
+  llvm::Function *root = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "explicit_rax_void_root", module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", root));
+    llvm::CallInst *call = builder.CreateCall(callee);
+    notdec::bin2llvm::setNativeRegisterCallsiteId(*call, 1);
+    llvm::Value *post = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallOut, rax,
+        i64, 64, 0, llvm::ConstantInt::get(i64, 0), "RAX.call_out", 1);
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, rax, i64,
+        64, 0, post, "RAX.exit");
+    builder.CreateRetVoid();
+  }
+
+  notdec::bin2llvm::NativeRegisterDemandOptions options;
+  notdec::bin2llvm::NativeExternalPrototype prototype;
+  prototype.MaxReturnRegisters = 0;
+  prototype.ReturnSlots.push_back({"RAX", 64});
+  options.ExternalPrototypes["explicit_rax_void_external"] = prototype;
+
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module, options);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+  const auto *facts = functionFacts(summary, "explicit_rax_void_root");
+  bool ok = expect(facts != nullptr, "return slot precedence facts missing");
+  const auto *raxFacts =
+      facts != nullptr ? registerFacts(*facts, "RAX") : nullptr;
+  ok &= expect(raxFacts != nullptr,
+               "return slot precedence RAX facts missing");
+  ok &= expect(
+      raxFacts != nullptr && maskEquals(raxFacts->LiveOut, 64, ~0ULL),
+      "MaxReturnRegisters=0 took precedence over explicit ReturnSlots");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after return slot precedence test");
+}
+
 } // namespace
 
 int main() {
@@ -9803,5 +10257,12 @@ int main() {
   ok &= testAllBranchNonAbiEntryR10KeepsParam();
   ok &= testConditionalEntryContainmentSkipsAbiInputAndSoundMode();
   ok &= testLongPhiRingConvergesToEntryDemand();
+  ok &= testRootExternalFloatReturnCosSuppressesAbiReturnLive();
+  ok &= testRootExternalFloatReturnPowEarlyReturnPathSuppressesAbiReturnLive();
+  ok &= testRootExternalExplicitReturnSlotsSuppressesAbiReturnLive();
+  ok &= testRootExternalIntegerReturnStrlenKeepsAbiReturnLive();
+  ok &= testRootExternalUnknownCalleeKeepsAbiReturnLive();
+  ok &= testRootExternalUnresolvedReturnSlotKeepsAbiReturnLive();
+  ok &= testRootExternalExplicitReturnSlotTakesPrecedenceOverVoidMaxReturns();
   return ok ? 0 : 1;
 }

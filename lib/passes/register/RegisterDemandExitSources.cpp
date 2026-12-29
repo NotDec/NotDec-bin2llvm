@@ -864,10 +864,88 @@ bool DemandAnalyzer::isUninitializedUpperEntryRegister(llvm::Function &owner,
   return true;
 }
 
-// callee 是否能证明没有真正的整型返回值：外部声明只认已知 void/noreturn
-// 原型；内部 callee 必须可能改写 [8:32)，且有任一 void 证据（低字节入口
-// 原样保留、全部低字节出口只来自 void/入口、或任一低字节出口来自已知
-// void clobber）。
+namespace {
+
+bool typedReturnIsFloatAbiChannel(NativeExternalPrototype::ValueType type) {
+  return type == NativeExternalPrototype::ValueType::Float ||
+         type == NativeExternalPrototype::ValueType::Double ||
+         type == NativeExternalPrototype::ValueType::LongDouble ||
+         type == NativeExternalPrototype::ValueType::Vector128;
+}
+
+// Whether a known external prototype proves `global` is not one of its ABI
+// return registers. Beyond void/noreturn, a prototype returning only in a
+// float/vector register (or an explicit ReturnSlots set that never resolves to
+// this unit) does not return in an integer ABI output register like RAX/x0.
+bool externalPrototypeDoesNotReturnInGlobal(
+    const NativeExternalPrototype &prototype, llvm::GlobalVariable *global,
+    const AbiFacts &abi,
+    const std::map<llvm::GlobalVariable *, RegisterUnit> &units) {
+  if (prototype.NoReturn) {
+    return true;
+  }
+  auto unitIt = units.find(global);
+  if (unitIt == units.end() || unitIt->second.Name.empty()) {
+    return false;
+  }
+  const std::string &unitName = unitIt->second.Name;
+  if (!prototype.ReturnSlots.empty()) {
+    std::vector<std::string> integerOutputRegisters;
+    integerOutputRegisters.reserve(abi.IntegerOutputsInOrder.size());
+    for (const AbiFacts::RegisterSlot &output : abi.IntegerOutputsInOrder) {
+      integerOutputRegisters.push_back(output.UnitName);
+    }
+    for (const NativeRegisterSlotSpec &spec : prototype.ReturnSlots) {
+      std::string mapped = mapLegacyX86ReturnRegisterForAbi(
+          spec.Register, integerOutputRegisters);
+      const RegisterUnit *returnUnit =
+          resolveRegisterUnitByName(units, mapped);
+      // An unresolved register name must stay conservative: never silently
+      // skip a spec and conclude the global is not returned in.
+      if (returnUnit == nullptr) {
+        return false;
+      }
+      if (returnUnit->Name == unitName) {
+        return false;
+      }
+    }
+    return true;
+  }
+  if (prototype.MaxReturnRegisters == 0) {
+    return true;
+  }
+  if (!isIntegerAbiOutput(abi, unitName) ||
+      isFloatAbiOutputUnit(abi, unitName) || abi.FloatOutputsInOrder.empty()) {
+    return false;
+  }
+  if (!prototype.TypedReturn.has_value() ||
+      prototype.MaxReturnRegisters > 1) {
+    return false;
+  }
+  if (*prototype.TypedReturn ==
+      NativeExternalPrototype::ValueType::LongDouble) {
+    // Match typedReturnSlot: LongDouble only selects the x87 ST0 channel when
+    // the active ABI exposes an ST0 float output slot (e.g. x86 SysV). Other
+    // ABIs (Win64 / AAPCS64) have different long double alignment/channels, so
+    // stay conservative and keep the ABI return slot live.
+    bool hasSt0 = std::any_of(
+        abi.FloatOutputsInOrder.begin(), abi.FloatOutputsInOrder.end(),
+        [](const AbiFacts::RegisterSlot &slot) {
+          return slot.UnitName == "ST0";
+        });
+    if (!hasSt0) {
+      return false;
+    }
+  }
+  return typedReturnIsFloatAbiChannel(*prototype.TypedReturn);
+}
+
+} // namespace
+
+// callee 是否能证明没有真正的整型返回值：外部声明认已知 void/noreturn
+// 原型及只在浮点/向量寄存器返回的原型；内部 callee 必须可能改写 [8:32)，
+// 且有任一 void 证据（低字节入口原样保留、全部低字节出口只来自 void/入口、
+// 或任一低字节出口来自已知 void clobber）。
 bool DemandAnalyzer::isProvenVoidReturnCallee(llvm::Function *callee,
                               llvm::GlobalVariable *primary) {
   if (callee == nullptr || primary == nullptr) {
@@ -880,7 +958,8 @@ bool DemandAnalyzer::isProvenVoidReturnCallee(llvm::Function *callee,
     const NativeExternalPrototype *prototype =
         lookupNativeExternalPrototype(*Prototypes, callee->getName());
     return prototype != nullptr &&
-           (prototype->MaxReturnRegisters == 0 || prototype->NoReturn);
+           externalPrototypeDoesNotReturnInGlobal(*prototype, primary, Abi,
+                                                  Units);
   }
   auto widthIt = Widths.find(primary);
   if (widthIt == Widths.end() || widthIt->second < 32) {
@@ -1605,7 +1684,8 @@ bool DemandAnalyzer::exitValueHasAnyKnownVoidClobber(
     const NativeExternalPrototype *prototype =
         lookupNativeExternalPrototype(*Prototypes, callee->getName());
     return prototype != nullptr &&
-           (prototype->MaxReturnRegisters == 0 || prototype->NoReturn);
+           externalPrototypeDoesNotReturnInGlobal(*prototype, global, Abi,
+                                                  Units);
   }
   const SummaryRegisterFact *calleeFact =
       factFor(callee, global);
@@ -1734,15 +1814,16 @@ bool DemandAnalyzer::exitValueIsVoidOrEntrySource(
     return false;
   }
   if (callee->isDeclaration()) {
-    // 只有已知 void / noreturn 外部调用的 clobber 才算；未知外部调用可能
-    // 返回一个真正被 caller 观察的值。
+    // 只有已知 void / noreturn / 只在浮点或向量寄存器返回的外部调用的
+    // clobber 才算；未知外部调用可能返回一个真正被 caller 观察的值。
     if (Prototypes == nullptr) {
       return false;
     }
     const NativeExternalPrototype *prototype =
         lookupNativeExternalPrototype(*Prototypes, callee->getName());
     return prototype != nullptr &&
-           (prototype->MaxReturnRegisters == 0 || prototype->NoReturn);
+           externalPrototypeDoesNotReturnInGlobal(*prototype, global, Abi,
+                                                  Units);
   }
   const SummaryRegisterFact *fact = factFor(callee, global);
   if (fact == nullptr) {

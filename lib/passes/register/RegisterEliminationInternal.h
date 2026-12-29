@@ -677,6 +677,14 @@ const RegisterUnit *
 unitByName(const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
            llvm::StringRef name);
 
+// Resolves a register name to its lifted register unit: exact unit name first,
+// then the widest x86 XMM/YMM -> ZMM global, then AArch64 q/d/s/h/b/v narrow
+// views to the widest z<n> global. Shared so demand analysis and interface
+// shaping agree on every register spec.
+const RegisterUnit *resolveRegisterUnitByName(
+    const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
+    llvm::StringRef name);
+
 AbiFacts::RegisterSlot
 abiRegisterSlot(const NativeAbiParamEntry &entry, const std::string &unitName,
                 const std::map<llvm::GlobalVariable *, RegisterUnit> &units);
