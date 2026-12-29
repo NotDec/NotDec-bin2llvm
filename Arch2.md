@@ -84,7 +84,7 @@ ELF / PE 机器码
 
 3. **未知外部、vararg 与间接调用证据推断**：
    - 在局部 SSA 边界图上（`NativeQuickPreScanAndEvidence`）配合 pre-SSA 轻量写标记（`!notdec.register.float_write` / `!notdec.register.explicit_copy` / `!notdec.register.consumed_local`）对候选寄存器与栈槽按来源分类：`Entry`（仅当存在真实非候选消费或固定外部实参消费时标 `CallerInput`）、`Local`、`FloatLocal`（区分真浮点写与 `movq` 整数打包）、`CallClobber`、`Mixed`。
-   - **间接调用目标寄存器消费识别**：对于间接调用（`call %reg`），直接作为 `call.getCalledOperand()` 消费的目标函数指针寄存器（如 `mov rdx, %fn; call rdx` 中的 `RDX`）统一记为 `ConsumedLocal`，避免其作为尾部强证据隔着未写入口寄存器（如 `RSI`）架桥拉出假参数。
+   - **间接调用目标与跨间隙守卫消费识别**：对于间接调用（`call %reg`），直接作为 `call.getCalledOperand()` 消费的目标函数指针寄存器（如 `mov rdx, %fn; call rdx` 中的 `RDX`）、位于 `slot0` 与调用目标之间的中间 vtable/type-slot 指针加载，以及在同函数另一分支作为间接调用目标且在支配 `icmp` 中与地址比对的去虚化寄存器，统一记为 `ConsumedLocal`。当高编号槽之前存在未触碰非输入入口间隙（`ForwardedEntry && !CallerInput && !ExplicitCopy`）时，进一步阻断两类跨间隙误架桥：（a）所有入边均由 `icmp eq/ne 0` 守卫的死零 PHI（恒开，仅剥离保零 cast，不剥 `TruncInst`）；（b）默认模式（`!Options.Sound`）下由 `LoadInst` 支撑、在调用前仅被支配条件分支守卫消费且无逃逸的局部定值（适配 pre-InstCombine 位重组树、Sleigh 标志 intrinsic 及 CFG 不相交兄弟分支）。
    - **有界多级 type-slot / vtable 派发识别**（`matchBoundedVcallReceiverLoad`）：支持 2–4 层常量偏移解引用链（覆盖 C++ 2 层 vtable 与 CPython 3–4 层 `obj->ob_type(+8)->tp_as_*->slot`），严格排除 1 层结构体成员回调（`loadDepth == 1`），并强制验证 receiver 之前所有 ABI 槽均具真实实参证据。
    - 推断完成 `inferExternalCallShapes` 与 `inferIndirectCallInputs`（通过 `!notdec.external_inputs` / `!notdec.indirect_inputs` 交接，空列表显式表示 0 参）后，两阶段裁剪未入选候选 `call_in`（先裁外部/间接，再对内部 vararg 目标闭包跑作用域受限的 `AbiInputsOnly` 效应求解裁剪内部 vararg 候选），随后运行 LLVM `InstCombine + BDCE + InstCombine + SimplifyCFG`。
 
@@ -93,7 +93,7 @@ ELF / PE 机器码
      - **`MayUseEntry`**：入口值在被改写前是否可能被读到（向上暴露使用，参数候选；`select` 两臂不同时计入消费）。
      - **`MayBeDefined`**：出口处可能已被本函数或其 callee 改写过的位（may-def）；补集为**直通位（through bits）**，表示调用后保留调用前值。callee-saved 保存/恢复通过非逃逸帧槽反向 worklist 与非重叠位重组 `Or`（`knownZeroBits`）识别。
      - **`MayBeEntry`**：某条到达出口的路径上该位仍是入口值（补集为 must-def）。
-     - **Rich 出口来源事实**（`populateLocalSsaExitOriginFacts`）：同一 SCC 引擎同步计算两个单调出口性质并持久化到摘要——`ExitOnlyNonAbiClobberOrEntry`（非 ABI 寄存器出口仅来自外部 clobber 或入口透传）与 `ExitOnlyNonFloatClobberOrEntry`（浮点 ABI 输出寄存器出口仅来自已知非浮点外部 clobber 或入口透传）。
+     - **Rich 出口来源事实**（`populateLocalSsaExitOriginFacts`）：同一 SCC 引擎同步计算三类单调出口性质并持久化到摘要——`ExitOnlyNonAbiClobberOrEntry`（非 ABI 寄存器出口仅来自外部 clobber 或入口透传）、`ExitOnlyNonFloatClobberOrEntry`（浮点 ABI 输出寄存器出口仅来自已知非浮点外部 clobber 或入口透传）与 `ExitOnlySecondaryIntClobberOrEntry`（次级整型 ABI 输出如 x86_64 `RDX` / AArch64 `x1` 出口仅来自已知不写次级整型输出的外部 clobber 或入口透传）。
 
 ---
 
@@ -102,12 +102,12 @@ ELF / PE 机器码
 模块按职责拆分为四个内聚单元：`RegisterDemandFrame.cpp`（帧逃逸与栈实参）、`RegisterDemandExitSources.cpp`（出口来源与条件入口阻断）、`RegisterDemandPropagation.cpp`（双级硬度单调传播引擎与 PHI 守卫剪枝）、`NativeRegisterDemandAnalysis.cpp`（摘要读取、对外入口与 shape 构建），共用内部头 `RegisterDemandInternal.h`。
 
 1. **初始观察值与未逃逸帧槽使用闭包**：
-   - 从逃逸内存 `store`、分支/switch 条件、`ret`、调用实参、`llvm.memcpy`/`memset`/`memmove` 及 `notdec.sysreg.write.*` 副作用实参、以及根函数（外部可见或无内部 caller）的 ABI 输出寄存器注入初始观察值。
-   - 对 `notdec_stack.native` 本地帧槽做完整 worklist 逃逸追踪；确认未逃逸帧槽的 `store` 不作为无条件初始观察值，仅当同帧存在被观察的重叠 `load` 或该槽属于后续调用点传出栈实参时才反向拉入使用闭包，从分析阶段排除 callee-saved 死保存。
+   - 从逃逸内存 `store`、分支/switch 条件、`ret`、调用实参、`llvm.memcpy`/`memset`/`memmove` 及 `notdec.sysreg.write.*` 副作用实参、以及**无内部 caller 的根函数**的主 ABI 输出寄存器（`RAX`/`x0` 等主返回通道；若被内部调用者忽略返回值的导出函数需强制保留主返回值，通过 `--semantic-hints` 声明，避免误将真 `void` 导出函数转为假整型返回）注入初始观察值。
+   - 对 `notdec_stack.native` 本地帧槽做完整 worklist 逃逸追踪；确认未逃逸帧槽的 `store` 不作为无条件初始观察值，仅当同帧存在被观察的重叠 `load` 或该槽属于后续调用点传出栈实参时才反向拉入使用闭包（其中原生尾调用 `jmp` 不压返回地址，栈形参偏移按 `StackOffset` 直接映射到调用点 SP 而不减 `Abi.StackShift`），从分析阶段排除 callee-saved 死保存。
 
 2. **显式双级硬度（Hard / Soft）与 ABI-First 分层通道**：
    - 传播引擎显式携带 `bool hard` 区分两级单调来源——**强观察（Hard）**来自直接内存写、控制流、已知原型确定实参、根函数 ABI 返回等真实语义消费；**弱观察（Soft）**来自间接调用、未知外部/vararg 尾参、`ReturnEntry` 反灌或非 ABI 扩展出口；独立维护 `HardEntryDemanded` / `HardLiveOut` 防止 Soft 观察经边界往返洗白为 Hard。
-   - **标准 ABI 通道（Tier 1）**：ABI 输出寄存器及罕见改写的 `Unaffected` 寄存器按 `LiveOut ∩ MayBeDefined` 建返回槽；其中浮点 ABI 输出槽直接以 $O(1)$ 读取 Rich Summary 的 `ExitOnlyNonFloatClobberOrEntry` 拦截纯非浮点 clobber/入口伪返回，并对 Soft-only 观察附加混合路径护栏。
+   - **标准 ABI 通道（Tier 1）**：ABI 输出寄存器及罕见改写的 `Unaffected` 寄存器按 `LiveOut ∩ MayBeDefined` 建返回槽；其中浮点 ABI 输出槽以 $O(1)$ 读取 Rich Summary 的 `ExitOnlyNonFloatClobberOrEntry` 拦截纯非浮点 clobber/入口伪返回，并对 Soft-only 观察附加混合路径护栏；次级整型 ABI 输出槽（x86_64 `RDX` / AArch64 `x1`）在默认模式（`!Options.Sound`）下以对称的 `ExitOnlySecondaryIntClobberOrEntry` 拦截纯 clobber/入口透传伪返回，保留真实 128-bit 结构体返回。
    - **非 ABI 扩展通道（Tier 2）**：非 ABI caller-saved 临时寄存器（如 x86_64 `RCX`/`RSI`/`RDI`/`R8`..`R11`）仅在同时满足 **Hard 观察 + callee must-def（`MayBeEntry == 0`）+ `!ExitOnlyNonAbiClobberOrEntry`** 时允许升格为自定义返回槽；其余位走局部阻断落边界寄存器读。
 
 3. **非 ABI 条件路径入口局部阻断（`shouldContainConditionalNonAbiEntry`）**：
@@ -128,11 +128,11 @@ ELF / PE 机器码
 1. **函数与调用点统一类型化**：
    - 内部函数按 shape 重建签名；地址被取走的函数直接经 `Value::replaceAllUsesWith` 替换为类型化函数（无寄存器接口 thunk）。
    - 已知原型外部函数（含栈参数）、未知外部函数（复用 `inferExternalCallShapes` 固定前缀与互斥返回槽：整型 `RAX` 与浮点 `XMM0`/`ST0` 互斥，绝不覆写已知原型）、以及间接调用（复用 `!notdec.indirect_inputs`、观察返回槽与间接尾调用继承 caller ABI 返回槽）全部统一类型化重写。
-   - 内部栈参数通过 `appendInternalStackParams` 与调用点连续可读前缀精化打通：调用点由 `NativeStackAddressAnalysis` 读取传出栈实参槽，函数体将 `[ESP_entry + offset]` 替换为栈形参 `Argument*`。
+   - 内部栈参数通过 `appendInternalStackParams` 与调用点连续可读前缀精化打通：调用点由 `NativeStackAddressAnalysis` 读取传出栈实参槽（原生尾调用 `jmp` 不减 `Abi.StackShift`，避免就地覆写入参栈槽时错位丢为 `0`），函数体将 `[ESP_entry + offset]` 替换为栈形参 `Argument*`；在尾调用成功替换后，按完整字节区间覆盖、无同槽读/别名与无入口 SP 逃逸的 sound 护栏清理已被消费的入口栈槽传出 `store`。
 2. **后置 sound 死接口裁剪（`NativeDeadInterfaceElimination`）**：
    - 重写并局部化简后（默认 `!Options.Sound` 模式），运行纯 LLVM IR 级不动点 DRFE/DAE（与 `InstCombine + BDCE + SimplifyCFG` 交替迭代，上限 8 轮）：仅针对接口可改的内部非变参直接调用函数，删除所有调用点均未 `extractvalue` 的结构体多返回死字段与函数体内 `use_empty` 的死形参（保留普通单标量返回类型不裁为 `void`，以维持逐函数语义等价），并同步按新索引重排 `!notdec.register.returns` 与 `!notdec.register.params` 元数据。
 3. **收尾清理**：
-   - 运行后置 `runNativeStackFrameCleanup`、晚期 `runNativeStackCanaryCleanup` 与死帧保存清理，移除临时 `!notdec.callsite` / `!notdec.external_inputs` / `!notdec.indirect_inputs` 元数据与死原型声明（不运行 `GlobalDCE`，避免库模块因仅剩元数据引用被删空）。
+   - 运行后置 `runNativeStackFrameCleanup`（含 DRAP AVX 对齐帧序言只写不读 `[RSP_entry + 0]` 返回地址保存槽及死加载链清理）、晚期 `runNativeStackCanaryCleanup` 与死帧保存清理，移除临时 `!notdec.callsite` / `!notdec.external_inputs` / `!notdec.indirect_inputs` 元数据与死原型声明（不运行 `GlobalDCE`，避免库模块因仅剩元数据引用被删空）。
 
 ---
 
@@ -152,10 +152,10 @@ ELF / PE 机器码
 | 维度 | 默认模式（`sound = false`） | Sound 模式（`sound = true`，对照上界） |
 |---|---|---|
 | 槽位起点 | 参数与返回槽必须从 bit 0 开始；中段被观察位留局部寄存器读 | 允许中段位段（`iN@offset`）建形参 |
-| 返回槽策略 | ABI-First 分层通道（Tier 1 常规观察；Tier 2 需 Hard + Must-Def + 非纯 clobber） | `InitializeAllWrittenLive`：全部标量 `MayBeDefined` 注入 `LiveOut`（>64 位向量除外） |
+| 返回槽策略 | ABI-First 分层通道（Tier 1 常规观察 + 浮点/次级整型 `ExitOnly*ClobberOrEntry` 护栏；Tier 2 需 Hard + Must-Def + 非纯 clobber） | `InitializeAllWrittenLive`：全部标量 `MayBeDefined` 注入 `LiveOut`（>64 位向量除外），关闭次级整型护栏 |
 | 条件非 ABI 入口 | Phase 2 只读阻断非必观察的非 ABI caller-saved 入口读 | 不阻断 |
 | 后置死接口裁剪 | 开启 `NativeDeadInterfaceElimination` | 关闭（写 `!notdec.sound` 跳过裁剪） |
-| 外部/间接参数 | 按调用点证据推断（`Local` 前缀 + vararg 尾参 + 目标寄存器 `ConsumedLocal` + 多级 type-slot） | 同默认模式 |
+| 外部/间接参数 | 按调用点证据推断（`Local` 前缀 + vararg 尾参 + 目标/vcall 链/去虚化 `ConsumedLocal` + 跨间隙死零 PHI 与 `LoadInst` 支撑纯分支守卫阻断 + 多级 type-slot） | 关闭 `LoadInst` 支撑跨间隙分支守卫阻断，其余同默认模式 |
 
 ---
 
@@ -167,17 +167,17 @@ ELF / PE 机器码
 - `NOTDEC_DEMAND_DUMP=<FN>`：导出单函数 Phase 2 的 `MayBeDefined`/`MayBeEntry`/`MayUseEntry`/`EntryDemanded`/`LiveOut`/`ReturnEntry` 掩码；
 - Alive2 `native-sem-equiv-verify.py`：逐函数语义等价验证。
 
-**最新实测基线（2026-12-28，全部产物经 LLVM 22 `llvm-as` + `opt -passes=verify` 通过）**：
+**最新实测基线（2026-12-29，全部产物经 LLVM 22 `llvm-as` + `opt -passes=verify` 通过）**：
 
 | 基准套件 | 提交 | 校验规模 | 残留寄存器读（audit） | unobserved | unknown | 备注 |
 |---|---|---|---:|---:|---:|---|
 | `fortune` x86_64 | `2cb048e` | 1/1 verify OK | **0** | 0 | 0 | 全量端到端 |
 | `fortune` i386 | `5afeb72` | 1/1 verify OK | **26** | 0 | 0 | `EBX=21, EDI=1, ESP=4` |
 | `gcc13` coreutils | `30673cc` | **428/428** verify OK | **718** | **0** | 4 | full clean，`runs/latest`；`0-read=378/428`、`poison=0` |
-| `clang22` coreutils `sem-equiv` | `977d906` + `30673cc` | **428/428** verify OK（28,226 函数） | **395** | 4 | **0** | `runs/latest-clang22`：`EQ=10,770`、`NEQ=429`（经 `30673cc` 复测确认 **6/6 `EQ->NEQ` 全部恢复为 `EQ`，相对 `fa11fa5` 0 例 `EQ->NEQ` 回归**） |
+| `clang22` coreutils `sem-equiv` | `977d906` / `363212e` | **428/428** verify OK（28,226 函数） | **301**（`363212e`） | 4 | **0** | `runs/latest-clang22`（`977d906`）：`EQ=10,770`、`NEQ=429`；`363212e` 复测 `20261228-363212e-clang22-all428-item1-sem-equiv` 428/428 verify OK、reads `395→301`（-23.8%），相对 `ecc6777` **0 例 `EQ→NEQ` 回归**且净增 6 例 `NEQ→EQ` |
 | `gcc13-aarch64` O1 | `9e3ccea` | **106/106** verify OK | **30** | **0** | 0 | full clean，`poison=0` |
 | `msvc2022-x64` PE | `9e3ccea` | **165/165** verify OK | **6** | **0** | 0 | full clean，`poison=0` |
-| `bench2-large` 全套 18 件 | `89d90d7` | **18/18** verify OK | **2,274** | 27 | 3 | `runs/latest-bench2large`（16m53s 串行增量全量）：全部 18 件均 < 470 reads，`ffmpeg-libavcodec=467`、`ffmpeg-libavfilter=441`（`RSI=254`、`unknown=0`）、`python=389`、`ffmpeg-libavformat=322`、`vim=308`（`RSI=14`）、`wolfssl=119`、`php-ffi=3`、0-read 5/18（`fortune`/`php-calendar`/`php-sockets`/`vsftpd`/`wrk`） |
+| `bench2-large` 全套 18 件 | `8c9272c` | **18/18** verify OK | **1,176** | 27 | 3 | `runs/latest-bench2large`（`20261229-8c9272c-bench2large-all18`，串行增量全量）：全部 18 件均 **< 290 reads**，较 `89d90d7`（`2,274`）再降 **-48.3%**；`ffmpeg-libavcodec=285`（`RSP: 210→28`）、`ffmpeg-libavfilter=215`（`RSI: 254→33`）、`vim=189`（`RDX: 167→62`）、`wolfssl=117`、`ffmpeg-libavformat=91`（`RDX: 150→11`、`RSI: 102→10`）、`python=51`（`RSI: 341→3`）、`php-ffi=3`、0-read 5/18（`fortune`/`php-calendar`/`php-sockets`/`vsftpd`/`wrk`） |
 | `hexx64.so` | `9e3ccea` | 1/1 verify OK（7,487 函数） | **2,762** | **0** | 0 | 含 1,300 个无调用者 `_Unwind_Resume` C++ EH landing pad（2,268 条合法父帧读）；`poison=0` |
 
 ## 7. 已知边界

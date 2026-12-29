@@ -158,3 +158,66 @@
 
 
 
+
+---
+
+## 7. 决策项 1–3 批准实施、验收与架构反思（2026-12-28 / 2026-12-29）
+
+### 7.1 用户原始批准 Prompt
+
+> 这些项都按照推荐的方案处理吧。
+> 按你推荐的总体顺序推进：3A 最高优先级（119 处尾调用覆写入参栈槽静默传 0 先修），3B 作为独立小单并行；随后决策项 1 按方案 B（拆 B1 常量零 PHI + B2 跨间隙分支守卫）实施，合流前必须跑全量 clang22 428 sem-equiv 且 0 例 EQ→NEQ 回归；决策项 2 按修正后的方案 B' 在项 1 合流后推进，先复测 libavformat 剩余 RDX，并评估 avio_closep 类导出函数主返回值 RAX 丢失问题。
+> 继续以 bench2-large 大件残留为优先目标；推进时同步反思架构设计，不要只修表象；文档只用现行架构，不要用“第几代”编号，不提及已放弃的旧设计。Reviewer 只规划/复审/验收，具体执行交 dsh；构建默认 -j2、显式最多 -j4、同时最多 2 个 build；重任务用 /sn640/run-heavy.sh；大件一次一个；全量 sem-equiv 单独跑。不要中途停下问是否继续，完成或被真正阻塞时汇总。
+
+### 7.2 执行计划与合流提交（均经独立只读 `dsh` 复审、单测与真机验证后线性 fast-forward 合流）
+
+1. **`acbc37b`（决策项 3B，并行独立小单）** `fix(stack): clean dead DRAP aligned-frame return-address saves in frame cleanup`
+   - **改动**：`lib/passes/stack/NativeStackFrame.cpp`、`tests/native_register_stack_test.cpp`。
+   - **要点**：在 `cleanupStackAllocaAccesses` 中识别 GCC/Clang DRAP AVX 对齐帧序言向对齐帧顶端 `[frameBytes - ptrSize]` 保存 `[RSP_entry + 0]` 返回地址的死 store（严格校验无重叠 load、顶槽无逃逸、不跨越 `RSP` 写或别名写；排除其他无关局部 alloca 如 `%stack_params.local` 与 `notdec.register.native_frame.keep`），删除后同步清理孤立的返回地址 load 与 `inttoptr`。
+   - **验证**：经两轮独立只读复审纠偏，`native_register_stack_test` 全绿；`ffmpeg-libavcodec` `FUN_29c9e0` 顶槽返回地址保存与 `%RSP.entry` 完全消除。
+
+2. **`ecc6777` + `8c9272c`（决策项 3A，最高优先级语义缺口修复）**
+   - `ecc6777` `fix(register): fix tail-call StackShift offset and clean consumed entry-stack arg stores`
+   - `8c9272c` `test(register): fix sqrtl normal-call geometry and add tail-jump regression test`
+   - **改动**：`lib/passes/register/RegisterDemandFrame.cpp`、`RegisterEliminationInternal.h`、`RegisterInterfaceBodyRewrite.cpp`、`RegisterInterfaceCallRewrite.cpp`、`RegisterInterfaceRewriteInternal.h`、`tests/native_register_demand_test.cpp`、`tests/native_register_interface_test.cpp`、`tests/native_register_stack_test.cpp`。
+   - **根因与要点**：原生尾调用（`jmp`）不压返回地址，callee 的栈形参 `[RSP_callee + StackOffset]` 对应调用点 `[SP + StackOffset]` 而非 `[SP + StackOffset - Abi.StackShift]`（与 `NativeQuickPreScanAndEvidence.cpp:2163` 对齐）。修正 5 处 `stackOffsetToCallerDelta` 并补齐整数溢出护栏后，`ffmpeg-libavcodec` 中实际 **168 个**尾调用就地覆写入参栈槽函数（如 `FUN_8da170`）不再将尾调用栈参静默填 `0`，同时按 100% sound 护栏（按 store 聚合被消费字节区间须完整覆盖整条 store、无中间读写/原子/栅栏、无未建模逃逸，仅放行 `callsite_sp` 与 `<=8` 位标志操作）清理已被消费的入口栈槽传出 store。
+   - **附带单测纠偏（`8c9272c`）**：`native_register_stack_test` 中 `testKnownSqrtlUsesLongDoubleStackAndSt0` 曾被旧迁移提交 `d72bfa27` 改写为绕过未修尾调用 `StackShift` bug 的矛盾 IR（`sub rsp, 32; store [rsp+0]=42; tail call sqrtl; load ST0`）；现已恢复为合法普通调用测试，并新增独立合法 x86-64 尾跳回归测试 `testKnownSqrtlTailJumpUsesEntryStackOffsetAndPreservesTailMarker`。
+   - **验证**：经两轮独立只读复审与全部 10 套寄存器/栈/配置单测通过；`ffmpeg-libavcodec` 增量实测 `RSP` 读由 `210 → 16`（全量重跑后 `210 → 28`），`FUN_8da170` 实参恢复为 `tail call i64 @FUN_8d9280(..., i64 %unique_6b00_835)` 且无残余 `%RSP.entry`。
+
+3. **`363212e`（决策项 1，方案 B = B1 + B2 + 全量 `clang22` 428 `sem-equiv` 护栏）** `feat(register): block cross-gap dead-zero PHI and load-backed branch guards on indirect calls`
+   - **改动**：`include/notdec-bin2llvm/core/NativePipelineSpec.h`、`lib/core/NativePipelineSpec.cpp`、`lib/core/NativePipeline.cpp`、`include/notdec-bin2llvm/passes/register/NativeLocalRegisterSSA.h`、`lib/passes/register/RegisterEliminationInternal.h`、`lib/passes/register/NativeLocalRegisterSSA.cpp`、`lib/passes/register/NativeQuickPreScanAndEvidence.cpp`、`tests/native_register_localssa_test.cpp`。
+   - **要点**：
+     - 将 `sound`（`bool Sound = false`）贯通至 Phase 1 配置、流水线与证据推断；
+     - **B1（恒开）**：`allIncomingZeroGuardedPhiBeforeCall`，当槽 `j` 之前存在未触碰 `!CallerInput` 间隙且其值为 PHI、全部入边均被支配 `icmp eq/ne 0` 守卫（仅剥离保零 cast，绝不剥离 `TruncInst`）时阻断跨间隙架桥；
+     - **B2（默认开，`sound=true` 关闭）**：`branchGuardOnlyLocalBeforeCall`，要求定值由 `LoadInst` 支撑（适配 `insertBitsIntoInteger` 32 位零扩展重组树 `peelBitAssemblyToUniqueSource`），在调用前仅被支配条件分支守卫消费且无比较结果逃逸，穿透 pre-InstCombine 的 Sleigh 标志 intrinsic（`llvm.ctpop.*` / `llvm.*.with.overflow.*` + `extractvalue`）与标志 `call_in`，并经有界前/后向 BFS 跳过 CFG 不相交兄弟分支。
+   - **全量 `clang22` 428 `sem-equiv` 强制护栏（`runs/20261228-363212e-clang22-all428-item1-sem-equiv`，3h20m）**：
+     - **428/428 `verify_ok`**、`unknown=0`、总残留读 **`395 → 301`（-23.8%）**；
+     - 相对 `runs/latest-clang22`（`977d906`）共出现 23 例 `EQ → NEQ`，全部集中于 3 个**不含任何间接调用**的直接变参函数（`diropen` 21、`dup_safer_flag` 1、`direct_mode` 1）；经在不含 Item 1 的 `ecc6777` 上复跑 `O2/chcon`、`O0/sort`、`Os/shred` 逐字节对照确认，这 3 个函数均为 `087ce18` 既有回归（重复传入 `zext i32 -> i64` 变参尾参，作为独立后续 bug 追踪）；**Item 1 净引入 `EQ → NEQ` 回归 = `0 / 28,226`**，且净改善 **6 例 `NEQ → EQ`**。
+   - **真机靶向验证**：`python` `PyObject_IsTrue` 恢复为 1 参、`vim` `FUN_3252e0` 恢复为 2 参、`ffmpeg-libavfilter` `FUN_5d7030` 恢复为 1 参、`ffmpeg-libavformat` 单步由 `322 → 92`（`RDX: 150 → 12`、`RSI: 102 → 10`、结构体返回 `48 → 6`）。
+
+4. **`7a1174e`（决策项 2，修正后的方案 B' + `avio_closep` 评估）** `feat(register): guard secondary integer ABI outputs with ExitOnlySecondaryIntClobberOrEntry`
+   - **根因纠偏**：审阅 `RegisterDemandPropagation.cpp:1822-1826` 发现 `initializeAbiReturnLive` 本就只初始化主返回寄存器 `Abi.IntegerOutputsInOrder.front()`（`RAX`/`x0`），从未对根函数注入 `RDX`/`x1`；`libavformat` 原先 `RDX=150` 的真正源头是 Item 1 之前 `avformat_free_context` 误拉 `RDX` 经 Tier 1 `processCallOut` 级联放大（Tier 1 仅有浮点 `ExitOnlyNonFloatClobberOrEntry` 护栏，缺对称的次级整型输出护栏）。
+   - **改动**：`lib/passes/register/RegisterEliminationInternal.h`、`RegisterSignatureSlots.cpp`、`NativeLocalSsaEffectSummary.cpp`、`NativeRegisterDemandAnalysis.cpp`、`RegisterDemandPropagation.cpp`、`tests/native_register_demand_test.cpp`、`tests/native_register_localssa_test.cpp`。
+   - **要点**：统一 `isSecondaryIntegerAbiOutputUnit` 与 `mapLegacyX86ReturnRegisterForAbi`（修复 AArch64 `__divti3` `{RAX,RDX}→{x0,x1}` 映射），移除 `MaxReturnRegisters == 1` 默认值误判，限定 `isLikelyNonReturnIntegerAbiOutput` 仅用于 x86-64/AArch64，在 Phase 1 Rich Summary 中增加对称事实 `ExitOnlySecondaryIntClobberOrEntry` 并在 Phase 2 `processCallOut` 中于 `!Options.Sound` 下拦截次级整型纯 clobber/入口透传伪返回。
+   - **效果**：`ffmpeg-libavformat` 残余由 `92 → 91`（`RDX: 12 → 11`），假结构体返回再消 2 个（`avio_open_dyn_buf`、`FUN_12cf20`，结构体返回 `48 → 6 → 4`），真实 128-bit 返回 `FUN_106700`（`{i64,i64}`）与 `FUN_12c7d0`（`{i64,i32}`）100% 保留；`wolfssl` `119 → 117`。
+   - **`avio_closep` 类导出函数主返回值 `RAX` 丢失评估**：统计 Item 1 后 `ffmpeg-libavformat` 中 21 个“有内部调用者且返回 `void`”的导出函数，其中 **19 个在 C 源码中本就是真 `void`**（如 `avio_w8` 1,005 处调用、`avio_wb32` 1,123 处、`avio_wl32` 763 处、`avio_flush`、`avformat_close_input` 等，且 `avio_w8` 快路径用 `RAX` 作临时寄存器使 `MayBeEntry(RAX)==0`），仅 **2 个**（`avio_closep`、`avio_put_str16be`）是内部调用者均忽略返回值的真 `int` 函数。若对有内部 caller 的导出函数盲目注入 `RAX` 返回初始值，会把 ~19 个高频 `void` API 污染成假 `i64` 返回。结论：保持 `Callers.count(&function) == 0` 才注入 `initializeAbiReturnLive`，同步将 `Arch2.md` §3.2 措辞收紧为“无内部 caller 的根函数”，确需保留被忽略主返回值的少数导出 API 通过 `--semantic-hints` 声明。
+
+### 7.3 `bench2-large` 18 件最终验收对照（`89d90d7` → `8c9272c`）
+
+- 运行：`20261229-8c9272c-bench2large-all18`（已刷新 `runs/latest-bench2large`、`PROGRESS.md` 与 `Arch2.md`），不可变二进制 `/tmp/notdec-native-llvm-8c9272c`，串行 `--jobs 1` + `/sn640/run-heavy.sh`（`ffmpeg-libavfilter` 使用 `--timeout 900` 同二进制补跑合并），总有效墙钟 `1033.458s`（17m13s），**`18/18 verify_ok`**，`unknown=3`（仅 `python`），`unobserved=27`，0-read `5/18`，**18 件合计残留读 `2,274 → 1,176`（-48.3%，相对 `2cb048e` `3,889` 净降 -69.8%），全部 18 件均降至 290 读以内，零回归**：
+  - `python`：`389(u:3)` → **`51(u:3)`**（**-86.9%**，`RSI: 341 → 3`）
+  - `ffmpeg-libavformat`：`322` → **`91`**（**-71.7%**，`RDX: 150 → 11`、`RSI: 102 → 10`）
+  - `ffmpeg-libavfilter`：`441` → **`215`**（**-51.2%**，`RSI: 254 → 33`、`RSP: 4 → 1`）
+  - `ffmpeg-libavcodec`：`467` → **`285`**（**-39.0%**，`RSP: 210 → 28`）
+  - `vim`：`308` → **`189`**（**-38.6%**，`RDX: 167 → 62`）
+  - `wolfssl`：`119` → **`117`**（`RDX: 6 → 5`、`RSP: 19 → 18`）
+  - 其余 12 件持平且均通过校验：`ffmpeg-libswscale=101`、`ffmpeg-libavutil=93`、`tmux=17`、`ffmpeg-libswresample=8`、`libuv=4`、`php-ffi=3`、`memcached=2`、`fortune`/`php-calendar`/`php-sockets`/`vsftpd`/`wrk`=0。
+
+### 7.4 架构反思与后续追踪
+
+1. **相位契约与“真机 IR 形态”对齐**：Phase 1 `collectLocalSsaExternalCallsiteEvidence` 运行在局部 `InstCombine` 之前，其看到的不是规整后 IR，而是原始 Sleigh 标志 intrinsic（`llvm.ctpop.*`、`llvm.*.with.overflow.*`）与 `FunctionBuilder` `insertBitsIntoInteger` 生成的 32→64 位重组树。本次在 `FUN_5d7030` 与 `avformat_free_context` 的实测验证说明：任何工作在 pre-InstCombine 的 Phase 1 分析器都必须显式兼容这两类前端形态（或未来评估将纯局部 `InstCombine` 前移），否则单测容易绿、真机大件却漏命中。
+2. **数据驱动纠偏决策假设**：决策项 2 原始登记将 `libavformat` `RDX=150` 归因于导出根函数初始活跃性，而实际逐行核对 `RegisterDemandPropagation` 与 Item 1 后的复测证明，真正原因是 Item 1 误拉 `RDX` 后在 Tier 1 缺少对称次级整型护栏的级联效应。先查代码与因果 witness 再动方案，避免为了表象改动破坏 `avio_w8` 等 19 个真 `void` 导出函数。
+3. **语义正确的物理 ABI 建模优先于表面降读**：3A 表面上看只是消除了 `ffmpeg-libavcodec` 182 条 `RSP` 读，但更本质的是修复了 168 处尾调用覆写入参栈槽静默传 `0` 的严重语义错误；同期暴露的 `sqrtl` 测试历史绕过也印证了“绝不能用违背硬件 ABI 的测试迁就分析器缺陷”。
+4. **后续独立追踪项（非本轮引入）**：
+   - `087ce18` 在 `clang22` `sem-equiv` 中引入的 3 个直接变参函数 `EQ → NEQ`（`diropen`、`dup_safer_flag`、`direct_mode` 重复传入 `zext i32 → i64` 变参尾参）；
+   - `d7b2536` 在 `native_spill_reload_forward_test` (`strmode_like`) 中因 `splitNonEscapingNativeStackSlots` 忽略 `notdec.register.native_frame.keep` 导致的既有单测失败。
