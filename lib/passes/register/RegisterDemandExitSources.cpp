@@ -1,5 +1,7 @@
 #include "RegisterDemandInternal.h"
 
+#include "llvm/IR/Intrinsics.h"
+
 namespace notdec::bin2llvm {
 
 using namespace demand_detail;
@@ -2292,6 +2294,859 @@ bool DemandAnalyzer::shouldContainConditionalNonAbiEntry(
     }
   }
   return cacheAndReturn(false);
+}
+
+namespace {
+
+// 仅当指针是本地 notdec_stack.native 帧内常量偏移时返回 true。用于把普通
+// 栈帧 spill 与对非本地内存/RAM/参数指针的真实写区分开。
+bool isLocalNativeFrameStorePointer(llvm::Value *pointer, unsigned depth = 0) {
+  if (pointer == nullptr || depth > 32) {
+    return false;
+  }
+  pointer = pointer->stripPointerCasts();
+  if (auto *alloca = llvm::dyn_cast<llvm::AllocaInst>(pointer)) {
+    return alloca->hasName() &&
+           alloca->getName().starts_with("notdec_stack.native");
+  }
+  if (auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(pointer)) {
+    for (llvm::Value *index : gep->indices()) {
+      if (!llvm::isa<llvm::ConstantInt>(index)) {
+        return false;
+      }
+    }
+    return isLocalNativeFrameStorePointer(gep->getPointerOperand(),
+                                          depth + 1);
+  }
+  return false;
+}
+
+bool isScalarFloatMathIntrinsic(llvm::Intrinsic::ID id) {
+  switch (id) {
+  case llvm::Intrinsic::sqrt:
+  case llvm::Intrinsic::fma:
+  case llvm::Intrinsic::fmuladd:
+  case llvm::Intrinsic::fabs:
+  case llvm::Intrinsic::copysign:
+  case llvm::Intrinsic::minnum:
+  case llvm::Intrinsic::maxnum:
+  case llvm::Intrinsic::minimum:
+  case llvm::Intrinsic::maximum:
+  case llvm::Intrinsic::floor:
+  case llvm::Intrinsic::ceil:
+  case llvm::Intrinsic::round:
+  case llvm::Intrinsic::roundeven:
+  case llvm::Intrinsic::trunc:
+  case llvm::Intrinsic::rint:
+  case llvm::Intrinsic::nearbyint:
+  case llvm::Intrinsic::sin:
+  case llvm::Intrinsic::cos:
+  case llvm::Intrinsic::exp:
+  case llvm::Intrinsic::exp2:
+  case llvm::Intrinsic::log:
+  case llvm::Intrinsic::log2:
+  case llvm::Intrinsic::log10:
+  case llvm::Intrinsic::pow:
+  case llvm::Intrinsic::powi:
+  case llvm::Intrinsic::ldexp:
+    return true;
+  default:
+    return false;
+  }
+}
+
+// 判断某个值是否为本函数入口处 @global、对应偏移的 notdec.reg.entry
+// （未写入口透传）。分段出口的 [32:64) 段只有是入口透传或全 0 才允许按
+// 32 位 float 落点。
+bool isEntryPassthroughForSegment(llvm::Value *value,
+                                  llvm::Function &function,
+                                  llvm::GlobalVariable *global,
+                                  uint64_t bitOffset) {
+  auto *call = llvm::dyn_cast<llvm::CallInst>(value);
+  if (call == nullptr || call->getFunction() != &function) {
+    return false;
+  }
+  std::optional<NativeRegisterBoundaryInfo> boundary =
+      parseNativeRegisterBoundary(*call);
+  return boundary &&
+         boundary->Kind == NativeRegisterBoundaryKind::Entry &&
+         boundary->Global == global && boundary->BitOffset == bitOffset;
+}
+
+bool externalPrototypeReturnsScalarFloatInGlobal(
+    const NativeExternalPrototype &prototype, llvm::GlobalVariable *global,
+    const AbiFacts &abi,
+    const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
+    unsigned &outWidth) {
+  if (prototype.NoReturn || global == nullptr) {
+    return false;
+  }
+  auto scalarWidthForType =
+      [](NativeExternalPrototype::ValueType type) -> unsigned {
+    if (type == NativeExternalPrototype::ValueType::Float) {
+      return 32;
+    }
+    if (type == NativeExternalPrototype::ValueType::Double) {
+      return 64;
+    }
+    return 0;
+  };
+  if (!prototype.ReturnSlots.empty()) {
+    std::vector<std::string> integerOutputRegisters;
+    integerOutputRegisters.reserve(abi.IntegerOutputsInOrder.size());
+    for (const AbiFacts::RegisterSlot &output : abi.IntegerOutputsInOrder) {
+      integerOutputRegisters.push_back(output.UnitName);
+    }
+    bool matchesGlobal = false;
+    unsigned matchedSpecWidth = 0;
+    for (const NativeRegisterSlotSpec &spec : prototype.ReturnSlots) {
+      std::string mapped =
+          mapLegacyX86ReturnRegisterForAbi(spec.Register, integerOutputRegisters);
+      const RegisterUnit *unit = resolveRegisterUnitByName(units, mapped);
+      if (unit == nullptr && mapped != spec.Register) {
+        unit = resolveRegisterUnitByName(units, spec.Register);
+      }
+      if (unit == nullptr || unit->Global != global) {
+        continue;
+      }
+      matchesGlobal = true;
+      matchedSpecWidth = spec.Width;
+      break;
+    }
+    if (!matchesGlobal) {
+      return false;
+    }
+    // 显式 ReturnSlots 是返回值槽的权威声明，优先于 TypedReturn：槽宽只
+    // 有 32/64 才按对应标量浮点落点；槽宽为 0 时才回退参考 TypedReturn。
+    if (matchedSpecWidth == 32 || matchedSpecWidth == 64) {
+      outWidth = matchedSpecWidth;
+      return true;
+    }
+    if (matchedSpecWidth != 0) {
+      return false;
+    }
+    if (prototype.TypedReturn.has_value() &&
+        *prototype.TypedReturn !=
+            NativeExternalPrototype::ValueType::LongDouble) {
+      unsigned width = scalarWidthForType(*prototype.TypedReturn);
+      if (width == 0) {
+        return false;
+      }
+      outWidth = width;
+      return true;
+    }
+    return false;
+  }
+  if (prototype.TypedReturn.has_value() &&
+      *prototype.TypedReturn == NativeExternalPrototype::ValueType::LongDouble) {
+    // long double 走 x87 ST0 / 独立 128 位通道，不算 ZMM0/v0 标量浮点。
+    return false;
+  }
+  if (prototype.MaxReturnRegisters == 0 || prototype.MaxReturnRegisters > 1 ||
+      !prototype.TypedReturn.has_value()) {
+    return false;
+  }
+  unsigned width = scalarWidthForType(*prototype.TypedReturn);
+  if (width == 0) {
+    return false;
+  }
+  outWidth = width;
+  return true;
+}
+
+bool scalarFloatValueHasConsumingUse(
+    llvm::Value *value,
+    llvm::SmallPtrSetImpl<const llvm::Value *> &visited) {
+  if (value == nullptr || !visited.insert(value).second) {
+    return false;
+  }
+  for (llvm::Use &use : value->uses()) {
+    llvm::User *user = use.getUser();
+    if (llvm::isa<llvm::PHINode>(user) ||
+        llvm::isa<llvm::SelectInst>(user) ||
+        llvm::isa<llvm::BitCastInst>(user) ||
+        llvm::isa<llvm::FreezeInst>(user)) {
+      if (scalarFloatValueHasConsumingUse(llvm::cast<llvm::Value>(user),
+                                          visited)) {
+        return true;
+      }
+      continue;
+    }
+    if (auto *store = llvm::dyn_cast<llvm::StoreInst>(user)) {
+      if (store->getValueOperand() == value &&
+          !isLocalNativeFrameStorePointer(store->getPointerOperand())) {
+        return true;
+      }
+      continue;
+    }
+    if (auto *call = llvm::dyn_cast<llvm::CallBase>(user)) {
+      if (std::optional<NativeRegisterBoundaryInfo> boundary =
+              parseNativeRegisterBoundary(*call)) {
+        if (boundary->Kind == NativeRegisterBoundaryKind::CallIn &&
+            boundary->Value == value) {
+          return true;
+        }
+        continue;
+      }
+      if (llvm::Function *callee = call->getCalledFunction()) {
+        if (callee->isIntrinsic()) {
+          llvm::StringRef name = callee->getName();
+          if (name.starts_with("llvm.dbg.") ||
+              name.starts_with("llvm.lifetime.")) {
+            continue;
+          }
+        }
+      }
+      for (unsigned index = 0; index < call->arg_size(); ++index) {
+        if (call->getArgOperand(index) == value) {
+          return true;
+        }
+      }
+      continue;
+    }
+    if (auto *inst = llvm::dyn_cast<llvm::Instruction>(user)) {
+      switch (inst->getOpcode()) {
+      case llvm::Instruction::FAdd:
+      case llvm::Instruction::FSub:
+      case llvm::Instruction::FMul:
+      case llvm::Instruction::FDiv:
+      case llvm::Instruction::FRem: {
+        llvm::Type *type = inst->getType();
+        if (type->isFloatTy() || type->isDoubleTy()) {
+          return true;
+        }
+        break;
+      }
+      case llvm::Instruction::FPToSI:
+      case llvm::Instruction::FPToUI:
+      case llvm::Instruction::FPExt:
+      case llvm::Instruction::FPTrunc:
+        return true;
+      default:
+        break;
+      }
+    }
+  }
+  return false;
+}
+
+} // namespace
+
+bool DemandAnalyzer::scalarFloatLeafIsConsumed(llvm::Value *leaf) {
+  if (leaf == nullptr) {
+    return false;
+  }
+  llvm::SmallVector<llvm::Value *, 4> roots;
+  roots.push_back(leaf);
+  // 同一调用点的 call_out 在局部 SSA 中可能重复发出多个等价 SSA 值（例如
+  // FUN_1c876 中一份进 exit、另一份 store 到 RAM）。它们是同一物理调用返回
+  // 值的不同表示，消费判定必须合并所有同调用点/同寄存器/同偏移的 call_out。
+  if (auto *call = llvm::dyn_cast<llvm::CallInst>(leaf)) {
+    if (std::optional<NativeRegisterBoundaryInfo> boundary =
+            parseNativeRegisterBoundary(*call)) {
+      if (boundary->Kind == NativeRegisterBoundaryKind::CallOut) {
+        if (llvm::CallBase *owner = ownerOf(*call, *boundary)) {
+          RegisterRangeKey key{boundary->Global, boundary->BitOffset,
+                               boundary->BitWidth};
+          auto ownerIt = CallOutsByKey.find(owner);
+          if (ownerIt != CallOutsByKey.end()) {
+            auto keyIt = ownerIt->second.find(key);
+            if (keyIt != ownerIt->second.end()) {
+              for (llvm::CallInst *other : keyIt->second) {
+                if (other != nullptr && other != call) {
+                  roots.push_back(other);
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  llvm::SmallPtrSet<const llvm::Value *, 16> visited;
+  for (llvm::Value *root : roots) {
+    if (scalarFloatValueHasConsumingUse(root, visited)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool DemandAnalyzer::valueHighBitsProvablyZero(
+    llvm::Value *value, unsigned startBit, unsigned endBit,
+    std::set<const llvm::Value *> &visited, unsigned depth) const {
+  if (value == nullptr || depth > 16 || startBit >= endBit) {
+    return false;
+  }
+  if (!visited.insert(value).second) {
+    return false;
+  }
+  struct EraseOnReturn {
+    std::set<const llvm::Value *> &Visited;
+    const llvm::Value *Key;
+    ~EraseOnReturn() { Visited.erase(Key); }
+  } eraseOnReturn{visited, value};
+  auto integerSliceZero = [&](const llvm::APInt &bits,
+                              unsigned width) {
+    if (width <= startBit) {
+      return true;
+    }
+    unsigned sliceEnd = std::min(endBit, width);
+    if (sliceEnd <= startBit) {
+      return true;
+    }
+    return (bits & rangeMask(width, startBit, sliceEnd - startBit)).isZero();
+  };
+  if (auto *constant = llvm::dyn_cast<llvm::ConstantInt>(value)) {
+    return integerSliceZero(constant->getValue(),
+                            constant->getValue().getBitWidth());
+  }
+  if (auto *constant = llvm::dyn_cast<llvm::ConstantFP>(value)) {
+    llvm::APInt bits = constant->getValueAPF().bitcastToAPInt();
+    return integerSliceZero(bits, bits.getBitWidth());
+  }
+  if (auto *bitcast = llvm::dyn_cast<llvm::BitCastInst>(value)) {
+    return valueHighBitsProvablyZero(bitcast->getOperand(0), startBit, endBit,
+                                     visited, depth + 1);
+  }
+  if (llvm::isa<llvm::FreezeInst>(value)) {
+    // freeze(undef/poison) 可被细化为任意值，高位不能证明为零。
+    return false;
+  }
+  if (auto *zext = llvm::dyn_cast<llvm::ZExtInst>(value)) {
+    unsigned sourceWidth = zext->getSrcTy()->getIntegerBitWidth();
+    if (sourceWidth <= startBit) {
+      return true;
+    }
+    return valueHighBitsProvablyZero(zext->getOperand(0), startBit,
+                                     std::min(endBit, sourceWidth), visited,
+                                     depth + 1);
+  }
+  if (auto *trunc = llvm::dyn_cast<llvm::TruncInst>(value)) {
+    return valueHighBitsProvablyZero(trunc->getOperand(0), startBit, endBit,
+                                     visited, depth + 1);
+  }
+  if (auto *phi = llvm::dyn_cast<llvm::PHINode>(value)) {
+    if (phi->getNumIncomingValues() == 0) {
+      return false;
+    }
+    for (llvm::Value *incoming : phi->incoming_values()) {
+      if (!valueHighBitsProvablyZero(incoming, startBit, endBit, visited,
+                                     depth + 1)) {
+        return false;
+      }
+    }
+    return true;
+  }
+  if (auto *select = llvm::dyn_cast<llvm::SelectInst>(value)) {
+    return valueHighBitsProvablyZero(select->getTrueValue(), startBit, endBit,
+                                     visited, depth + 1) &&
+           valueHighBitsProvablyZero(select->getFalseValue(), startBit, endBit,
+                                     visited, depth + 1);
+  }
+  if (auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(value)) {
+    switch (binary->getOpcode()) {
+    case llvm::Instruction::And:
+      for (llvm::Value *operand :
+           {binary->getOperand(0), binary->getOperand(1)}) {
+        if (auto *constant = llvm::dyn_cast<llvm::ConstantInt>(operand)) {
+          llvm::APInt bits = constant->getValue();
+          unsigned width = bits.getBitWidth();
+          if (width <= startBit) {
+            return true;
+          }
+          unsigned sliceEnd = std::min(endBit, width);
+          if (sliceEnd <= startBit ||
+              (bits & rangeMask(width, startBit, sliceEnd - startBit))
+                  .isZero()) {
+            return true;
+          }
+        }
+      }
+      return valueHighBitsProvablyZero(binary->getOperand(0), startBit, endBit,
+                                       visited, depth + 1) &&
+             valueHighBitsProvablyZero(binary->getOperand(1), startBit, endBit,
+                                       visited, depth + 1);
+    case llvm::Instruction::Or:
+    case llvm::Instruction::Xor:
+      return valueHighBitsProvablyZero(binary->getOperand(0), startBit, endBit,
+                                       visited, depth + 1) &&
+             valueHighBitsProvablyZero(binary->getOperand(1), startBit, endBit,
+                                       visited, depth + 1);
+    default:
+      return false;
+    }
+  }
+  return false;
+}
+
+void DemandAnalyzer::initializePrimaryFloatAbiReturnLive(
+    llvm::Function &function) {
+  if (Abi.FloatOutputsInOrder.empty()) {
+    return;
+  }
+  const AbiFacts::RegisterSlot &slot = Abi.FloatOutputsInOrder.front();
+  if (isX87StackRegisterName(slot.UnitName)) {
+    return;
+  }
+  const RegisterUnit *unit = resolveRegisterUnitByName(Units, slot.UnitName);
+  if (unit == nullptr || unit->Global == nullptr) {
+    return;
+  }
+  llvm::GlobalVariable *global = unit->Global;
+  auto widthIt = Widths.find(global);
+  if (widthIt == Widths.end() || widthIt->second < 32) {
+    return;
+  }
+  unsigned width = widthIt->second;
+  const SummaryRegisterFact *fact = factFor(&function, global);
+  if (fact == nullptr || fact->ExitOnlyNonFloatClobberOrEntry) {
+    return;
+  }
+  llvm::APInt low32 = rangeMask(width, 0, 32);
+  llvm::APInt mayDefined = normalize(fact->MayBeDefinedMask, width);
+  llvm::APInt mayEntry = normalize(fact->MayBeEntryMask, width);
+  if ((mayDefined & low32) != low32 || !(mayEntry & low32).isZero()) {
+    return;
+  }
+  auto exitsIt = ExitNodes.find(&function);
+  if (exitsIt == ExitNodes.end()) {
+    return;
+  }
+  struct ExitRecord {
+    llvm::CallInst *Node = nullptr;
+    NativeRegisterBoundaryInfo Info;
+  };
+  llvm::SmallVector<ExitRecord, 8> bitZeroExits;
+  llvm::SmallVector<ExitRecord, 8> high32Exits;
+  for (llvm::CallInst *node : exitsIt->second) {
+    std::optional<NativeRegisterBoundaryInfo> info =
+        parseNativeRegisterBoundary(*node);
+    if (!info || info->Kind != NativeRegisterBoundaryKind::Exit ||
+        info->Global != global) {
+      continue;
+    }
+    if (info->BitOffset == 0) {
+      // 严格标量宽度：128 位 xorps/movups/movdqu 向量写不是标量浮点返回。
+      if (info->BitWidth != 32 && info->BitWidth != 64) {
+        return;
+      }
+      bitZeroExits.push_back(ExitRecord{node, *info});
+      continue;
+    }
+    // 收集覆盖 [32,64) 的非 0 偏移分段出口；高 32 位若承载有效非零数据
+    // （例如被切分的 double），不能按 32 位 float 落点。
+    if (info->BitOffset < 64 &&
+        info->BitOffset + info->BitWidth > 32) {
+      high32Exits.push_back(ExitRecord{node, *info});
+    }
+  }
+  if (bitZeroExits.empty()) {
+    return;
+  }
+  ScalarFloatReturnTraceResult trace;
+  std::set<const llvm::Function *> visitedFunctions;
+  visitedFunctions.insert(&function);
+  for (const ExitRecord &exit : bitZeroExits) {
+    std::set<const llvm::Value *> visitedValues;
+    if (!traceScalarFloatReturnValue(exit.Info.Value, function, global, 0,
+                                     visitedValues, visitedFunctions, trace)) {
+      return;
+    }
+  }
+  if (!trace.SawPositive || !trace.SawUnconsumedPositive) {
+    return;
+  }
+  bool allBitZeroExits32 = true;
+  for (const ExitRecord &exit : bitZeroExits) {
+    if (exit.Info.BitWidth != 32) {
+      allBitZeroExits32 = false;
+      break;
+    }
+  }
+  bool hasNonZeroHigh32Exit = false;
+  for (const ExitRecord &exit : high32Exits) {
+    std::set<const llvm::Value *> visited;
+    bool segmentZero = valueHighBitsProvablyZero(
+        exit.Info.Value, 0, exit.Info.BitWidth, visited, 0);
+    if (segmentZero ||
+        isEntryPassthroughForSegment(exit.Info.Value, function, global,
+                                     exit.Info.BitOffset)) {
+      continue;
+    }
+    hasNonZeroHigh32Exit = true;
+    break;
+  }
+  // 32 位 bit-0 出口却存在有效非零 [32:64) 分段：这是被切分的 64 位值，
+  // 既不能截断成 float，也不能在未追高 32 位来源时整体落 64 位，保守放弃。
+  if (allBitZeroExits32 && hasNonZeroHigh32Exit) {
+    return;
+  }
+  llvm::APInt high32Mask =
+      width >= 64 ? rangeMask(width, 32, 32) : llvm::APInt(width, 0);
+  bool entryHighFullyUnwritten =
+      width >= 64 && (mayEntry & high32Mask) == high32Mask;
+  bool high32ClearForAll64 = true;
+  for (const ExitRecord &exit : bitZeroExits) {
+    if (exit.Info.BitWidth != 64) {
+      continue;
+    }
+    std::set<const llvm::Value *> visited;
+    bool zeroHigh = valueHighBitsProvablyZero(exit.Info.Value, 32, 64,
+                                              visited, 0);
+    if (!zeroHigh &&
+        !(entryHighFullyUnwritten && !hasNonZeroHigh32Exit)) {
+      high32ClearForAll64 = false;
+      break;
+    }
+  }
+  bool land32 = trace.AllPositive32 && !trace.HasPositive64 &&
+                high32ClearForAll64 && !hasNonZeroHigh32Exit;
+  if (land32) {
+    addLiveOut(&function, global, rangeMask(width, 0, 32),
+               /*incomingHard=*/true);
+    return;
+  }
+  if (width < 64) {
+    return;
+  }
+  llvm::APInt low64 = rangeMask(width, 0, 64);
+  if ((mayDefined & low64) != low64 || !(mayEntry & low64).isZero()) {
+    return;
+  }
+  addLiveOut(&function, global, low64, /*incomingHard=*/true);
+}
+
+bool DemandAnalyzer::traceScalarFloatReturnValue(
+    llvm::Value *value, llvm::Function &owner, llvm::GlobalVariable *global,
+    unsigned depth, std::set<const llvm::Value *> &visitedValues,
+    std::set<const llvm::Function *> &visitedFunctions,
+    ScalarFloatReturnTraceResult &result) {
+  if (value == nullptr || depth > 16) {
+    return false;
+  }
+  if (!visitedValues.insert(value).second) {
+    // 环路回边 / 重复入臂：跳过不报错；纯环仍因没有正向叶而被拒绝。
+    return true;
+  }
+  auto recordPositive = [&](bool consumed, unsigned width) {
+    result.SawPositive = true;
+    if (width != 32) {
+      result.AllPositive32 = false;
+      if (width == 64) {
+        result.HasPositive64 = true;
+      }
+    }
+    if (!consumed) {
+      result.SawUnconsumedPositive = true;
+    }
+  };
+  if (llvm::isa<llvm::ConstantInt>(value) ||
+      llvm::isa<llvm::ConstantFP>(value)) {
+    return true;
+  }
+  if (llvm::isa<llvm::Constant>(value)) {
+    return false;
+  }
+  if (auto *load = llvm::dyn_cast<llvm::LoadInst>(value)) {
+    llvm::Type *type = load->getType();
+    if (type->isVectorTy()) {
+      return false;
+    }
+    if (type->isSized() && type->getPrimitiveSizeInBits() > 64) {
+      return false;
+    }
+    return true;
+  }
+  if (auto *phi = llvm::dyn_cast<llvm::PHINode>(value)) {
+    if (phi->getNumIncomingValues() == 0) {
+      return false;
+    }
+    for (llvm::Value *incoming : phi->incoming_values()) {
+      if (!traceScalarFloatReturnValue(incoming, owner, global, depth + 1,
+                                       visitedValues, visitedFunctions,
+                                       result)) {
+        return false;
+      }
+    }
+    return true;
+  }
+  if (auto *select = llvm::dyn_cast<llvm::SelectInst>(value)) {
+    return traceScalarFloatReturnValue(select->getTrueValue(), owner, global,
+                                       depth + 1, visitedValues,
+                                       visitedFunctions, result) &&
+           traceScalarFloatReturnValue(select->getFalseValue(), owner, global,
+                                       depth + 1, visitedValues,
+                                       visitedFunctions, result);
+  }
+  if (auto *freeze = llvm::dyn_cast<llvm::FreezeInst>(value)) {
+    return traceScalarFloatReturnValue(freeze->getOperand(0), owner, global,
+                                       depth + 1, visitedValues,
+                                       visitedFunctions, result);
+  }
+  if (auto *bitcast = llvm::dyn_cast<llvm::BitCastInst>(value)) {
+    return traceScalarFloatReturnValue(bitcast->getOperand(0), owner, global,
+                                       depth + 1, visitedValues,
+                                       visitedFunctions, result);
+  }
+  if (auto *zext = llvm::dyn_cast<llvm::ZExtInst>(value)) {
+    return traceScalarFloatReturnValue(zext->getOperand(0), owner, global,
+                                       depth + 1, visitedValues,
+                                       visitedFunctions, result);
+  }
+  if (auto *trunc = llvm::dyn_cast<llvm::TruncInst>(value)) {
+    return traceScalarFloatReturnValue(trunc->getOperand(0), owner, global,
+                                       depth + 1, visitedValues,
+                                       visitedFunctions, result);
+  }
+  if (auto *inst = llvm::dyn_cast<llvm::Instruction>(value)) {
+    switch (inst->getOpcode()) {
+    case llvm::Instruction::FAdd:
+    case llvm::Instruction::FSub:
+    case llvm::Instruction::FMul:
+    case llvm::Instruction::FDiv:
+    case llvm::Instruction::FRem:
+    case llvm::Instruction::FNeg: {
+      llvm::Type *type = inst->getType();
+      if (type->isFloatTy() || type->isDoubleTy()) {
+        recordPositive(scalarFloatLeafIsConsumed(value),
+                       type->isFloatTy() ? 32 : 64);
+        return true;
+      }
+      return false;
+    }
+    case llvm::Instruction::UIToFP:
+    case llvm::Instruction::SIToFP:
+    case llvm::Instruction::FPExt:
+    case llvm::Instruction::FPTrunc: {
+      llvm::Type *type = inst->getType();
+      if (type->isFloatTy() || type->isDoubleTy()) {
+        recordPositive(scalarFloatLeafIsConsumed(value),
+                       type->isFloatTy() ? 32 : 64);
+        return true;
+      }
+      return false;
+    }
+    default:
+      break;
+    }
+  }
+  if (auto *call = llvm::dyn_cast<llvm::CallInst>(value)) {
+    if (std::optional<NativeRegisterBoundaryInfo> boundary =
+            parseNativeRegisterBoundary(*call)) {
+      switch (boundary->Kind) {
+      case NativeRegisterBoundaryKind::Entry:
+      case NativeRegisterBoundaryKind::CallIn:
+      case NativeRegisterBoundaryKind::Exit:
+        return false;
+      case NativeRegisterBoundaryKind::CallOut: {
+        if (boundary->Global != global) {
+          return false;
+        }
+        if (boundary->BitOffset != 0 ||
+            (boundary->BitWidth != 32 && boundary->BitWidth != 64)) {
+          return false;
+        }
+        llvm::CallBase *ownerCall = ownerOf(*call, *boundary);
+        if (ownerCall == nullptr || ownerCall->getFunction() != &owner) {
+          return false;
+        }
+        llvm::Function *callee = ownerCall->getCalledFunction();
+        if (callee == nullptr) {
+          // 间接调用不能确证返回当前浮点通道。
+          return false;
+        }
+        if (callee->isDeclaration()) {
+          if (Prototypes == nullptr) {
+            return false;
+          }
+          const NativeExternalPrototype *prototype =
+              lookupNativeExternalPrototype(*Prototypes, callee->getName());
+          if (prototype == nullptr) {
+            return false;
+          }
+          unsigned leafWidth = 0;
+          if (!externalPrototypeReturnsScalarFloatInGlobal(
+                  *prototype, global, Abi, Units, leafWidth)) {
+            return false;
+          }
+          recordPositive(scalarFloatLeafIsConsumed(value), leafWidth);
+          return true;
+        }
+        const SummaryRegisterFact *calleeFact = factFor(callee, global);
+        if (calleeFact == nullptr) {
+          return false;
+        }
+        unsigned width = Widths.at(global);
+        if (normalize(calleeFact->MayBeDefinedMask, width).isZero()) {
+          // callee 不改写该寄存器：call_out 是调用前值的透传。
+          return traceScalarFloatReturnValue(
+              boundary->Value, owner, global, depth + 1, visitedValues,
+              visitedFunctions, result);
+        }
+        if (calleeFact->ExitOnlyNonFloatClobberOrEntry) {
+          return false;
+        }
+        if (visitedFunctions.count(callee) != 0) {
+          // 递归环内无法确证标量浮点返回，保守拒绝。
+          return false;
+        }
+        ScalarFloatReturnTraceResult calleeResult;
+        if (!functionExitsSatisfyScalarFloatReturn(
+                *callee, global, depth + 1, visitedFunctions, calleeResult)) {
+          return false;
+        }
+        bool consumed = scalarFloatLeafIsConsumed(value);
+        result.SawPositive = true;
+        if (!calleeResult.AllPositive32) {
+          result.AllPositive32 = false;
+        }
+        if (calleeResult.HasPositive64) {
+          result.HasPositive64 = true;
+        }
+        if (!consumed) {
+          result.SawUnconsumedPositive = true;
+        }
+        return true;
+      }
+      }
+      return false;
+    }
+    if (llvm::Function *callee = call->getCalledFunction()) {
+      if (callee->isIntrinsic()) {
+        llvm::Type *type = call->getType();
+        if ((type->isFloatTy() || type->isDoubleTy()) &&
+            isScalarFloatMathIntrinsic(callee->getIntrinsicID())) {
+          recordPositive(scalarFloatLeafIsConsumed(value),
+                         type->isFloatTy() ? 32 : 64);
+          return true;
+        }
+        return false;
+      }
+    }
+    return false;
+  }
+  return false;
+}
+
+bool DemandAnalyzer::functionExitsSatisfyScalarFloatReturn(
+    llvm::Function &function, llvm::GlobalVariable *global, unsigned depth,
+    std::set<const llvm::Function *> &visitedFunctions,
+    ScalarFloatReturnTraceResult &result) {
+  if (depth > 16 || global == nullptr) {
+    return false;
+  }
+  if (!visitedFunctions.insert(&function).second) {
+    return false;
+  }
+  struct EraseOnReturn {
+    std::set<const llvm::Function *> &Visited;
+    const llvm::Function *Key;
+    ~EraseOnReturn() { Visited.erase(Key); }
+  } eraseOnReturn{visitedFunctions, &function};
+  const SummaryRegisterFact *fact = factFor(&function, global);
+  if (fact == nullptr || fact->ExitOnlyNonFloatClobberOrEntry) {
+    return false;
+  }
+  auto widthIt = Widths.find(global);
+  if (widthIt == Widths.end() || widthIt->second < 32) {
+    return false;
+  }
+  unsigned width = widthIt->second;
+  llvm::APInt low32 = rangeMask(width, 0, 32);
+  llvm::APInt mayDefined = normalize(fact->MayBeDefinedMask, width);
+  llvm::APInt mayEntry = normalize(fact->MayBeEntryMask, width);
+  if ((mayDefined & low32) != low32 || !(mayEntry & low32).isZero()) {
+    return false;
+  }
+  auto exitsIt = ExitNodes.find(&function);
+  if (exitsIt == ExitNodes.end()) {
+    return false;
+  }
+  struct ExitRecord {
+    llvm::CallInst *Node = nullptr;
+    NativeRegisterBoundaryInfo Info;
+  };
+  llvm::SmallVector<ExitRecord, 8> bitZeroExits;
+  llvm::SmallVector<ExitRecord, 8> high32Exits;
+  for (llvm::CallInst *node : exitsIt->second) {
+    std::optional<NativeRegisterBoundaryInfo> boundary =
+        parseNativeRegisterBoundary(*node);
+    if (!boundary || boundary->Kind != NativeRegisterBoundaryKind::Exit ||
+        boundary->Global != global) {
+      continue;
+    }
+    if (boundary->BitOffset == 0) {
+      if (boundary->BitWidth != 32 && boundary->BitWidth != 64) {
+        return false;
+      }
+      bitZeroExits.push_back(ExitRecord{node, *boundary});
+      continue;
+    }
+    if (boundary->BitOffset < 64 &&
+        boundary->BitOffset + boundary->BitWidth > 32) {
+      high32Exits.push_back(ExitRecord{node, *boundary});
+    }
+  }
+  if (bitZeroExits.empty()) {
+    return false;
+  }
+  for (const ExitRecord &exit : bitZeroExits) {
+    std::set<const llvm::Value *> visitedValues;
+    if (!traceScalarFloatReturnValue(exit.Info.Value, function, global,
+                                     depth + 1, visitedValues,
+                                     visitedFunctions, result)) {
+      return false;
+    }
+  }
+  if (!result.SawPositive || !result.SawUnconsumedPositive) {
+    return false;
+  }
+  bool allBitZeroExits32 = true;
+  for (const ExitRecord &exit : bitZeroExits) {
+    if (exit.Info.BitWidth != 32) {
+      allBitZeroExits32 = false;
+      break;
+    }
+  }
+  bool hasNonZeroHigh32Exit = false;
+  for (const ExitRecord &exit : high32Exits) {
+    std::set<const llvm::Value *> visited;
+    bool segmentZero = valueHighBitsProvablyZero(
+        exit.Info.Value, 0, exit.Info.BitWidth, visited, 0);
+    if (segmentZero ||
+        isEntryPassthroughForSegment(exit.Info.Value, function, global,
+                                     exit.Info.BitOffset)) {
+      continue;
+    }
+    hasNonZeroHigh32Exit = true;
+    break;
+  }
+  if (allBitZeroExits32 && hasNonZeroHigh32Exit) {
+    return false;
+  }
+  llvm::APInt high32Mask =
+      width >= 64 ? rangeMask(width, 32, 32) : llvm::APInt(width, 0);
+  bool entryHighFullyUnwritten =
+      width >= 64 && (mayEntry & high32Mask) == high32Mask;
+  bool high32ClearForAll64 = true;
+  for (const ExitRecord &exit : bitZeroExits) {
+    if (exit.Info.BitWidth != 64) {
+      continue;
+    }
+    std::set<const llvm::Value *> visited;
+    bool zeroHigh = valueHighBitsProvablyZero(exit.Info.Value, 32, 64,
+                                              visited, 0);
+    if (!zeroHigh &&
+        !(entryHighFullyUnwritten && !hasNonZeroHigh32Exit)) {
+      high32ClearForAll64 = false;
+      break;
+    }
+  }
+  if (!high32ClearForAll64 || hasNonZeroHigh32Exit) {
+    result.AllPositive32 = false;
+  }
+  return result.SawPositive && result.SawUnconsumedPositive;
 }
 
 } // namespace notdec::bin2llvm

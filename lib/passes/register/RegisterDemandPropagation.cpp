@@ -625,8 +625,10 @@ void DemandAnalyzer::index() {
         case NativeRegisterBoundaryKind::CallOut: {
           llvm::CallBase *owner = ownerOf(*call, *info);
           if (owner != nullptr) {
-            CallOuts[owner][RegisterRangeKey{info->Global, info->BitOffset,
-                                             info->BitWidth}] = call;
+            RegisterRangeKey key{info->Global, info->BitOffset,
+                                 info->BitWidth};
+            CallOuts[owner][key] = call;
+            CallOutsByKey[owner][key].push_back(call);
             ++CallOutEdgeCount;
           }
           break;
@@ -1820,9 +1822,10 @@ void DemandAnalyzer::initializeAddressChain(llvm::Value *value, bool hard) {
   }
 }
 
-void DemandAnalyzer::initializeAbiReturnLive(llvm::Function &function) {
+bool DemandAnalyzer::initializePrimaryIntegerAbiReturnLive(
+    llvm::Function &function) {
   if (Abi.IntegerOutputsInOrder.empty()) {
-    return;
+    return false;
   }
   const AbiFacts::RegisterSlot &slot = Abi.IntegerOutputsInOrder.front();
   llvm::GlobalVariable *global = nullptr;
@@ -1833,7 +1836,7 @@ void DemandAnalyzer::initializeAbiReturnLive(llvm::Function &function) {
     }
   }
   if (global == nullptr) {
-    return;
+    return false;
   }
   unsigned width = Widths[global];
   bool narrowHighBits = false;
@@ -1845,7 +1848,7 @@ void DemandAnalyzer::initializeAbiReturnLive(llvm::Function &function) {
     // 能注入 ABI 返回槽的出口活跃性。
     if (const SummaryRegisterFact *fact = factFor(&function, global)) {
       if (normalize(fact->MayBeDefinedMask, width).isZero()) {
-        return;
+        return false;
       }
       llvm::APInt rawUse = normalize(
           fact->RawMayUseEntryMask.getBitWidth() != 0
@@ -1857,7 +1860,7 @@ void DemandAnalyzer::initializeAbiReturnLive(llvm::Function &function) {
           llvm::APInt::getLowBitsSet(width, std::min(width, 8u));
       if (width >= 8 && (rawUse & lowByte).isZero()) {
         if ((mayEntry & lowByte) == lowByte) {
-          return;
+          return false;
         }
       }
       // 判据 A：低 8 位已定值（入口低字节不可能是出口值），但入口
@@ -1880,14 +1883,14 @@ void DemandAnalyzer::initializeAbiReturnLive(llvm::Function &function) {
     std::set<const llvm::Function *> visitedFunctions;
     if (exitRegisterHasOnlyVoidOrEntrySources(function, global,
                                               visitedFunctions)) {
-      return;
+      return false;
     }
     // 只要任意一条正常出口路径的低 8 位明确只来自已知 void/noreturn
     // 调用的 clobber，就说明该根函数没有真正的返回值。
     std::set<const llvm::Function *> anyVoidVisitedFunctions;
     if (exitRegisterHasAnyKnownVoidClobberPath(
             function, global, anyVoidVisitedFunctions)) {
-      return;
+      return false;
     }
     // 判据 B：出口 [8:32) 暴露的是已证保留 callee-saved 寄存器的入口
     // 高位垃圾（典型 `setcc bl; mov eax, ebx; ret`），低 8 位本身不是
@@ -1964,6 +1967,20 @@ void DemandAnalyzer::initializeAbiReturnLive(llvm::Function &function) {
     mask = llvm::APInt::getLowBitsSet(width, std::min(width, 8u));
   }
   addLiveOut(&function, global, mask, /*incomingHard=*/true);
+  return true;
+}
+
+void DemandAnalyzer::initializeAbiReturnLive(llvm::Function &function) {
+  bool integerInitialized = false;
+  if (!Abi.IntegerOutputsInOrder.empty()) {
+    integerInitialized = initializePrimaryIntegerAbiReturnLive(function);
+  }
+  // 互斥回退：只有主整型返回没有被注入活跃性（整型输出为空或整型返回被
+  // 抑制），且非 sound / 非变参根函数，才尝试主浮点 ABI 返回。
+  if (!integerInitialized && !Options.Sound &&
+      !isNativeVarArgFunction(function)) {
+    initializePrimaryFloatAbiReturnLive(function);
+  }
 }
 
 void DemandAnalyzer::initializeCarrierFirst(llvm::Function &function) {

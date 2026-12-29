@@ -769,7 +769,8 @@ std::optional<NativeSignatureSlot>
 floatSlotForLiveMask(llvm::LLVMContext &context,
                    const AbiFacts::RegisterSlot &abiSlot,
                    const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
-                   const llvm::APInt &bits);
+                   const llvm::APInt &bits,
+                   bool allowNarrow128 = false);
 
 const RegisterUnit *
 stackPointerUnit(const std::map<llvm::GlobalVariable *, RegisterUnit> &units,

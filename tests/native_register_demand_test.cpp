@@ -10131,6 +10131,1609 @@ bool testRootExternalExplicitReturnSlotTakesPrecedenceOverVoidMaxReturns() {
                    "module failed verifier after return slot precedence test");
 }
 
+// ---------------------------------------------------------------------------
+// 决策项 1：无内部调用者根函数主浮点 ABI 返回初始化（互斥回退 + 严格标量浮点
+// 判据 + 32/64 位落点 + 只覆盖 ZMM0/v0 不碰 ST0）+ AArch64 128 位浮点槽收口。
+// ---------------------------------------------------------------------------
+
+llvm::Function *createVoidExternalDeclaration(
+    llvm::Module &module, llvm::StringRef name,
+    llvm::ArrayRef<llvm::Type *> params = {}) {
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(module.getContext()),
+                              params, false);
+  return llvm::Function::Create(voidType, llvm::GlobalValue::ExternalLinkage,
+                                name, module);
+}
+
+llvm::Value *createSuppressedIntegerEntry(llvm::IRBuilder<> &builder,
+                                          llvm::GlobalVariable *reg) {
+  llvm::Type *i64 = llvm::Type::getInt64Ty(reg->getContext());
+  return notdec::bin2llvm::createNativeRegisterBoundary(
+      builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, reg, i64,
+      64, 0, nullptr, reg->getName().str() + ".entry");
+}
+
+void createSuppressedIntegerExit(llvm::IRBuilder<> &builder,
+                                 llvm::GlobalVariable *reg,
+                                 llvm::Value *entryValue) {
+  llvm::Type *i64 = llvm::Type::getInt64Ty(reg->getContext());
+  notdec::bin2llvm::createNativeRegisterBoundary(
+      builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, reg, i64,
+      64, 0, entryValue, reg->getName().str() + ".exit");
+}
+
+llvm::Value *createDynamicScalarOperand(llvm::IRBuilder<> &builder,
+                                        llvm::Module &module, llvm::Type *type,
+                                        llvm::StringRef name) {
+  auto *global = new llvm::GlobalVariable(
+      module, type, false, llvm::GlobalValue::ExternalLinkage, nullptr, name);
+  return builder.CreateLoad(type, global, name + ".value");
+}
+
+void attachRootFloatFacts(llvm::Function &function, llvm::StringRef unitName,
+                          unsigned registerWidth, unsigned definedBits) {
+  overrideRegisterSummaryMasks(
+      function, unitName, llvm::APInt(registerWidth, 0),
+      llvm::APInt(registerWidth, 0),
+      llvm::APInt::getLowBitsSet(registerWidth, definedBits));
+}
+
+bool expectLiveOutMask(
+    const notdec::bin2llvm::NativeRegisterDemandSummary &summary,
+    llvm::StringRef functionName, llvm::StringRef registerName,
+    unsigned width, const llvm::APInt &expected, const char *message) {
+  const auto *facts = functionFacts(summary, functionName);
+  if (!expect(facts != nullptr, "root float ABI function facts missing")) {
+    return false;
+  }
+  const auto *regFacts =
+      facts != nullptr ? registerFacts(*facts, registerName) : nullptr;
+  if (!expect(regFacts != nullptr, "root float ABI register facts missing")) {
+    return false;
+  }
+  return expect(regFacts != nullptr &&
+                    regFacts->LiveOut.getBitWidth() == width &&
+                    regFacts->LiveOut == expected,
+                message);
+}
+
+bool rewriteAndCheckReturnType(llvm::Module &module, llvm::StringRef name,
+                               llvm::Type *expectedType,
+                               const char *message) {
+  notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  llvm::Function *function = module.getFunction(name);
+  return expect(function != nullptr && function->getReturnType() == expectedType,
+                message);
+}
+
+// 正例 1：x86_64 double 根函数，pow call_out / fmul / NaN/0.0 常量三分支
+// PHI 出口 → 注入 ZMM0 low64 LiveOut，接口重建返回 double。
+bool testRootX86FloatAbiReturnDoublePowerFmulAndConstants() {
+  llvm::LLVMContext context;
+  llvm::Module module("demand-root-float-abi-x86-double", context);
+  module.setDataLayout("e-p:64:64");
+  attachFloatExternalReturnTestAbi(module);
+  auto *i32 = llvm::Type::getInt32Ty(context);
+  auto *i64 = llvm::Type::getInt64Ty(context);
+  auto *doubleType = llvm::Type::getDoubleTy(context);
+  auto *zmmType = llvm::IntegerType::get(context, 512);
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::GlobalVariable *zmm0 =
+      createRegisterGlobal(module, "ZMM0", zmmType, 0, 64);
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  (void)createRegisterGlobal(module, "RSP");
+  auto *selector = new llvm::GlobalVariable(
+      module, i32, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "root_double_selector");
+  llvm::Function *powFn = createVoidExternalDeclaration(module, "pow");
+  llvm::Function *root = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "root_x86_double_pow_fmul", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", root);
+  llvm::BasicBlock *powBlock =
+      llvm::BasicBlock::Create(context, "pow", root);
+  llvm::BasicBlock *fmulBlock =
+      llvm::BasicBlock::Create(context, "fmul", root);
+  llvm::BasicBlock *constBlock =
+      llvm::BasicBlock::Create(context, "const", root);
+  llvm::BasicBlock *join = llvm::BasicBlock::Create(context, "join", root);
+  llvm::Value *raxEntry = nullptr;
+  {
+    llvm::IRBuilder<> builder(entry);
+    raxEntry = createSuppressedIntegerEntry(builder, rax);
+    llvm::Value *which = builder.CreateLoad(i32, selector, "which");
+    llvm::SwitchInst *sw = builder.CreateSwitch(which, fmulBlock, 2);
+    sw->addCase(llvm::ConstantInt::get(i32, 0), powBlock);
+    sw->addCase(llvm::ConstantInt::get(i32, 1), constBlock);
+  }
+  llvm::Value *powOut = nullptr;
+  {
+    llvm::IRBuilder<> builder(powBlock);
+    llvm::CallInst *powCall = builder.CreateCall(powFn);
+    notdec::bin2llvm::setNativeRegisterCallsiteId(*powCall, 1);
+    powOut = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallOut, zmm0,
+        i64, 64, 0, llvm::ConstantInt::get(i64, 0), "ZMM0.call_out.pow", 1);
+    builder.CreateBr(join);
+  }
+  llvm::Value *fmulBits = nullptr;
+  {
+    llvm::IRBuilder<> builder(fmulBlock);
+    llvm::Value *operand = createDynamicScalarOperand(
+        builder, module, doubleType, "root_double_input");
+    llvm::Value *value = builder.CreateFMul(
+        operand, llvm::ConstantFP::get(doubleType, 4.0), "root.double.fmul");
+    fmulBits = builder.CreateBitCast(value, i64, "root.double.bits");
+    builder.CreateBr(join);
+  }
+  llvm::Value *nanBits =
+      llvm::ConstantInt::get(i64, 0x7ff8000000000000ULL);
+  {
+    llvm::IRBuilder<> builder(constBlock);
+    builder.CreateBr(join);
+  }
+  {
+    llvm::IRBuilder<> builder(join);
+    auto *phi = builder.CreatePHI(i64, 3, "root.double.phi");
+    phi->addIncoming(powOut, powBlock);
+    phi->addIncoming(fmulBits, fmulBlock);
+    phi->addIncoming(nanBits, constBlock);
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, zmm0, i64,
+        64, 0, phi, "ZMM0.exit");
+    createSuppressedIntegerExit(builder, rax, raxEntry);
+    builder.CreateRetVoid();
+  }
+  attachRootFloatFacts(*root, "ZMM0", 512, 64);
+
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+  bool ok = expectLiveOutMask(
+      summary, "root_x86_double_pow_fmul", "ZMM0", 512,
+      llvm::APInt::getLowBitsSet(512, 64),
+      "x86 double float root did not get ZMM0 low64 LiveOut");
+  ok &= rewriteAndCheckReturnType(
+      module, "root_x86_double_pow_fmul", doubleType,
+      "x86 double float root did not rewrite to double");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after x86 double float root test");
+}
+
+bool runX86RootFloat32AbiCase(bool zextTo64, const char *moduleName,
+                              const char *functionName) {
+  llvm::LLVMContext context;
+  llvm::Module module(moduleName, context);
+  module.setDataLayout("e-p:64:64");
+  attachFloatExternalReturnTestAbi(module);
+  auto *i32 = llvm::Type::getInt32Ty(context);
+  auto *i64 = llvm::Type::getInt64Ty(context);
+  auto *floatType = llvm::Type::getFloatTy(context);
+  auto *zmmType = llvm::IntegerType::get(context, 512);
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::GlobalVariable *zmm0 =
+      createRegisterGlobal(module, "ZMM0", zmmType, 0, 64);
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  (void)createRegisterGlobal(module, "RSP");
+  llvm::Function *root = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, functionName, module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", root);
+  llvm::BasicBlock *exitBlock =
+      llvm::BasicBlock::Create(context, "exit", root);
+  llvm::Value *raxEntry = nullptr;
+  llvm::Value *bits32 = nullptr;
+  {
+    llvm::IRBuilder<> builder(entry);
+    raxEntry = createSuppressedIntegerEntry(builder, rax);
+    llvm::Value *operand = createDynamicScalarOperand(
+        builder, module, floatType, "root_f32_input");
+    llvm::Value *value = builder.CreateFMul(
+        operand, llvm::ConstantFP::get(floatType, 2.0), "root.f32.fmul");
+    bits32 = builder.CreateBitCast(value, i32, "root.f32.bits");
+    builder.CreateBr(exitBlock);
+  }
+  {
+    llvm::IRBuilder<> builder(exitBlock);
+    if (!zextTo64) {
+      notdec::bin2llvm::createNativeRegisterBoundary(
+          builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, zmm0,
+          i32, 32, 0, bits32, "ZMM0.exit");
+    } else {
+      llvm::Value *wide = builder.CreateZExt(bits32, i64, "root.f32.zext");
+      notdec::bin2llvm::createNativeRegisterBoundary(
+          builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, zmm0,
+          i64, 64, 0, wide, "ZMM0.exit");
+    }
+    createSuppressedIntegerExit(builder, rax, raxEntry);
+    builder.CreateRetVoid();
+  }
+  if (zextTo64) {
+    // 按全 64 位定义构造：低 64 位 must-def 且 mayEntry 高 32 位保留非 0
+    // 但非全 1 的入口可能值（bit 32）。这样不能再靠入口零位或全 64 位兜底，
+    // 只有 valueHighBitsProvablyZero 正确证明 ZExt 高位为零才能落 32 位。
+    llvm::APInt mayEntry = llvm::APInt::getLowBitsSet(512, 33) ^
+                           llvm::APInt::getLowBitsSet(512, 32);
+    overrideRegisterSummaryMasks(*root, "ZMM0", llvm::APInt(512, 0), mayEntry,
+                                 llvm::APInt::getLowBitsSet(512, 64));
+  } else {
+    attachRootFloatFacts(*root, "ZMM0", 512, 32);
+  }
+
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+  bool ok = expectLiveOutMask(
+      summary, functionName, "ZMM0", 512, llvm::APInt::getLowBitsSet(512, 32),
+      "x86 float root did not get ZMM0 low32 LiveOut");
+  ok &= rewriteAndCheckReturnType(
+      module, functionName, floatType,
+      "x86 float root did not rewrite to float");
+  return ok &&
+         verifyOk(module,
+                  "module failed verifier after x86 float root test");
+}
+
+// 正例 2：x86_64 float 32 位根函数，分别覆盖 32 位 exit 与 reservoir
+// 高 32 位清零的 64 位 exit（zext i32 -> i64）两种落点形态。
+bool testRootX86FloatAbiReturnFloat32Bit() {
+  return runX86RootFloat32AbiCase(false, "demand-root-float-abi-x86-f32",
+                                  "root_x86_float_f32") &&
+         runX86RootFloat32AbiCase(true, "demand-root-float-abi-x86-f32-zext",
+                                  "root_x86_float_f32_zext");
+}
+
+// 正例 3：返回前 fcmp 比较自身仍返回 double（FCmp 不计为消费）。
+bool testRootX86FloatAbiReturnAllowsFcmpSelfCompare() {
+  llvm::LLVMContext context;
+  llvm::Module module("demand-root-float-abi-fcmp", context);
+  module.setDataLayout("e-p:64:64");
+  attachFloatExternalReturnTestAbi(module);
+  auto *i64 = llvm::Type::getInt64Ty(context);
+  auto *doubleType = llvm::Type::getDoubleTy(context);
+  auto *zmmType = llvm::IntegerType::get(context, 512);
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::GlobalVariable *zmm0 =
+      createRegisterGlobal(module, "ZMM0", zmmType, 0, 64);
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  (void)createRegisterGlobal(module, "RSP");
+  llvm::Function *root = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "root_x86_double_fcmp_self", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", root);
+  llvm::BasicBlock *positiveBlock =
+      llvm::BasicBlock::Create(context, "positive", root);
+  llvm::BasicBlock *zeroBlock =
+      llvm::BasicBlock::Create(context, "zero", root);
+  llvm::BasicBlock *join = llvm::BasicBlock::Create(context, "join", root);
+  llvm::Value *raxEntry = nullptr;
+  llvm::Value *result = nullptr;
+  {
+    llvm::IRBuilder<> builder(entry);
+    raxEntry = createSuppressedIntegerEntry(builder, rax);
+    llvm::Value *operand = createDynamicScalarOperand(
+        builder, module, doubleType, "root_fcmp_input");
+    result = builder.CreateFMul(
+        operand, llvm::ConstantFP::get(doubleType, 1.5), "root.fcmp.fmul");
+    llvm::Value *compared = builder.CreateFCmpOGT(
+        result, llvm::ConstantFP::get(doubleType, 0.0), "root.fcmp.self");
+    builder.CreateCondBr(compared, positiveBlock, zeroBlock);
+  }
+  llvm::Value *positiveBits = nullptr;
+  {
+    llvm::IRBuilder<> builder(positiveBlock);
+    positiveBits =
+        builder.CreateBitCast(result, i64, "root.fcmp.positive.bits");
+    builder.CreateBr(join);
+  }
+  llvm::Value *zeroBits = llvm::ConstantInt::get(i64, 0);
+  {
+    llvm::IRBuilder<> builder(zeroBlock);
+    builder.CreateBr(join);
+  }
+  {
+    llvm::IRBuilder<> builder(join);
+    auto *phi = builder.CreatePHI(i64, 2, "root.fcmp.phi");
+    phi->addIncoming(positiveBits, positiveBlock);
+    phi->addIncoming(zeroBits, zeroBlock);
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, zmm0, i64,
+        64, 0, phi, "ZMM0.exit");
+    createSuppressedIntegerExit(builder, rax, raxEntry);
+    builder.CreateRetVoid();
+  }
+  attachRootFloatFacts(*root, "ZMM0", 512, 64);
+
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+  bool ok = expectLiveOutMask(
+      summary, "root_x86_double_fcmp_self", "ZMM0", 512,
+      llvm::APInt::getLowBitsSet(512, 64),
+      "fcmp self compare consumed the scalar float return source");
+  ok &= rewriteAndCheckReturnType(
+      module, "root_x86_double_fcmp_self", doubleType,
+      "fcmp self compare float root did not rewrite to double");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after fcmp self compare float root");
+}
+
+void attachAArch64FloatOutputOnlyAbi(llvm::Module &module) {
+  notdec::bin2llvm::NativeAbiSpec abi;
+  abi.PrototypeName = "__aarch64_float_output_only_test";
+  abi.StackPointerRegister = "sp";
+  abi.StackPointerSpace = "register";
+  for (unsigned index = 0; index < 4; ++index) {
+    notdec::bin2llvm::NativeAbiParamEntry output;
+    output.MinSize = 4;
+    output.MaxSize = 16;
+    output.MetaType = "float";
+    output.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+    output.Storage.Name = "q" + std::to_string(index);
+    output.Storage.Space = "register";
+    abi.Outputs.push_back(output);
+  }
+  notdec::bin2llvm::attachNativeAbiMetadata(module, abi);
+}
+
+bool runAArch64RootFloatAbiCase(bool isDouble, const char *moduleName,
+                                const char *functionName) {
+  llvm::LLVMContext context;
+  llvm::Module module(moduleName, context);
+  module.setDataLayout("e-p:64:64");
+  attachAArch64FloatOutputOnlyAbi(module);
+  auto *i32 = llvm::Type::getInt32Ty(context);
+  auto *i64 = llvm::Type::getInt64Ty(context);
+  auto *floatType = llvm::Type::getFloatTy(context);
+  auto *doubleType = llvm::Type::getDoubleTy(context);
+  auto *zType = llvm::IntegerType::get(context, 256);
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::GlobalVariable *z0 =
+      createRegisterGlobal(module, "z0", zType, 0x5000, 32);
+  (void)createRegisterGlobal(module, "sp", i64, 0, 8);
+  llvm::Function *root = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, functionName, module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", root);
+  llvm::BasicBlock *exitBlock =
+      llvm::BasicBlock::Create(context, "exit", root);
+  llvm::Value *bits = nullptr;
+  llvm::Type *bitsType = isDouble ? i64 : i32;
+  {
+    llvm::IRBuilder<> builder(entry);
+    if (isDouble) {
+      llvm::Value *operand = createDynamicScalarOperand(
+          builder, module, doubleType, "root_aarch64_f64_input");
+      llvm::Value *value = builder.CreateFMul(
+          operand, llvm::ConstantFP::get(doubleType, 4.0),
+          "root.aarch64.f64");
+      bits = builder.CreateBitCast(value, i64, "root.aarch64.f64.bits");
+    } else {
+      llvm::Value *operand = createDynamicScalarOperand(
+          builder, module, floatType, "root_aarch64_f32_input");
+      llvm::Value *value = builder.CreateFMul(
+          operand, llvm::ConstantFP::get(floatType, 2.0),
+          "root.aarch64.f32");
+      bits = builder.CreateBitCast(value, i32, "root.aarch64.f32.bits");
+    }
+    builder.CreateBr(exitBlock);
+  }
+  {
+    llvm::IRBuilder<> builder(exitBlock);
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, z0,
+        bitsType, isDouble ? 64 : 32, 0, bits, "z0.exit");
+    builder.CreateRetVoid();
+  }
+  unsigned definedBits = isDouble ? 64 : 32;
+  attachRootFloatFacts(*root, "z0", 256, definedBits);
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+  bool ok = expectLiveOutMask(
+      summary, functionName, "z0", 256,
+      llvm::APInt::getLowBitsSet(256, definedBits),
+      "AArch64 z0 float root did not get expected low live-out mask");
+  ok &= rewriteAndCheckReturnType(
+      module, functionName, isDouble ? doubleType : floatType,
+      "AArch64 z0 128-bit float slot did not narrow to float/double");
+  return ok &&
+         verifyOk(module,
+                  "module failed verifier after AArch64 z0 float root test");
+}
+
+// 正例 4：AArch64 z0（ABI 128 位浮点槽）在 64/32 位观察掩码下分别落在
+// double 与 float。
+bool testRootAArch64FloatAbiReturnZ0DoubleAndFloat() {
+  return runAArch64RootFloatAbiCase(true,
+                                    "demand-root-float-abi-aarch64-f64",
+                                    "root_aarch64_double_return") &&
+         runAArch64RootFloatAbiCase(false,
+                                    "demand-root-float-abi-aarch64-f32",
+                                    "root_aarch64_float_return");
+}
+
+// 负例 1：整型主返回真实写入 RAX 时，浮点返回互斥不触发。
+bool testRootFloatAbiReturnDoesNotOverrideIntegerReturn() {
+  llvm::LLVMContext context;
+  llvm::Module module("demand-root-float-abi-integer-mutex", context);
+  module.setDataLayout("e-p:64:64");
+  attachFloatExternalReturnTestAbi(module);
+  auto *i64 = llvm::Type::getInt64Ty(context);
+  auto *doubleType = llvm::Type::getDoubleTy(context);
+  auto *zmmType = llvm::IntegerType::get(context, 512);
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::GlobalVariable *zmm0 =
+      createRegisterGlobal(module, "ZMM0", zmmType, 0, 64);
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  (void)createRegisterGlobal(module, "RSP");
+  llvm::Function *root = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "root_x86_integer_return_with_float_body", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", root);
+  llvm::BasicBlock *exitBlock =
+      llvm::BasicBlock::Create(context, "exit", root);
+  llvm::Value *floatBits = nullptr;
+  {
+    llvm::IRBuilder<> builder(entry);
+    llvm::Value *operand = createDynamicScalarOperand(
+        builder, module, doubleType, "root_mutex_input");
+    llvm::Value *value = builder.CreateFMul(
+        operand, llvm::ConstantFP::get(doubleType, 4.0),
+        "root.mutex.fmul");
+    floatBits = builder.CreateBitCast(value, i64, "root.mutex.float.bits");
+    builder.CreateBr(exitBlock);
+  }
+  {
+    llvm::IRBuilder<> builder(exitBlock);
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, zmm0, i64,
+        64, 0, floatBits, "ZMM0.exit");
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, rax, i64,
+        64, 0, llvm::ConstantInt::get(i64, 7), "RAX.exit");
+    builder.CreateRetVoid();
+  }
+  attachRootFloatFacts(*root, "ZMM0", 512, 64);
+  attachRootFloatFacts(*root, "RAX", 64, 64);
+
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+  bool ok = expectLiveOutMask(
+      summary, "root_x86_integer_return_with_float_body", "RAX", 64,
+      llvm::APInt::getAllOnes(64),
+      "integer return root did not keep its RAX LiveOut");
+  ok &= expectLiveOutMask(
+      summary, "root_x86_integer_return_with_float_body", "ZMM0", 512,
+      llvm::APInt(512, 0),
+      "integer return root unexpectedly injected float ZMM0 LiveOut");
+  ok &= rewriteAndCheckReturnType(
+      module, "root_x86_integer_return_with_float_body", i64,
+      "integer return root did not keep its integer return type");
+  return ok &&
+         verifyOk(module,
+                  "module failed verifier after integer return mutex test");
+}
+
+// 负例 2：调用未知外部函数的 void 根函数（av_aes_ctr_free 形态）保持 void。
+bool testRootFloatAbiReturnRejectsUnknownExternalVoidRoot() {
+  llvm::LLVMContext context;
+  llvm::Module module("demand-root-float-abi-unknown-external", context);
+  module.setDataLayout("e-p:64:64");
+  attachFloatExternalReturnTestAbi(module);
+  auto *i64 = llvm::Type::getInt64Ty(context);
+  auto *zmmType = llvm::IntegerType::get(context, 512);
+  auto *voidTy = llvm::Type::getVoidTy(context);
+  auto *voidType = llvm::FunctionType::get(voidTy, {}, false);
+  llvm::GlobalVariable *zmm0 =
+      createRegisterGlobal(module, "ZMM0", zmmType, 0, 64);
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  (void)createRegisterGlobal(module, "RSP");
+  llvm::Function *unknown =
+      createVoidExternalDeclaration(module, "unknown_void_free_like");
+  llvm::Function *root = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "root_x86_unknown_external_void", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", root);
+  {
+    llvm::IRBuilder<> builder(entry);
+    llvm::Value *raxEntry = createSuppressedIntegerEntry(builder, rax);
+    llvm::CallInst *call = builder.CreateCall(unknown);
+    notdec::bin2llvm::setNativeRegisterCallsiteId(*call, 1);
+    llvm::Value *clobber = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallOut, zmm0,
+        i64, 64, 0, llvm::ConstantInt::get(i64, 0),
+        "ZMM0.call_out.unknown", 1);
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, zmm0, i64,
+        64, 0, clobber, "ZMM0.exit");
+    createSuppressedIntegerExit(builder, rax, raxEntry);
+    builder.CreateRetVoid();
+  }
+  attachRootFloatFacts(*root, "ZMM0", 512, 64);
+
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+  bool ok = expectLiveOutMask(
+      summary, "root_x86_unknown_external_void", "ZMM0", 512,
+      llvm::APInt(512, 0),
+      "unknown external clobber created a float ABI return");
+  ok &= rewriteAndCheckReturnType(
+      module, "root_x86_unknown_external_void", voidTy,
+      "unknown external void root did not keep void return type");
+  return ok &&
+         verifyOk(module,
+                  "module failed verifier after unknown external void root");
+}
+
+// 负例 3：混合出口路径里含已知非浮点外部调用 clobber（free）→ 保持 void。
+bool testRootFloatAbiReturnRejectsMixedPathNonFloatClobber() {
+  llvm::LLVMContext context;
+  llvm::Module module("demand-root-float-abi-mixed-clobber", context);
+  module.setDataLayout("e-p:64:64");
+  attachFloatExternalReturnTestAbi(module);
+  auto *i1 = llvm::Type::getInt1Ty(context);
+  auto *i64 = llvm::Type::getInt64Ty(context);
+  auto *doubleType = llvm::Type::getDoubleTy(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  auto *zmmType = llvm::IntegerType::get(context, 512);
+  auto *voidTy = llvm::Type::getVoidTy(context);
+  auto *voidType = llvm::FunctionType::get(voidTy, {}, false);
+  llvm::GlobalVariable *zmm0 =
+      createRegisterGlobal(module, "ZMM0", zmmType, 0, 64);
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  (void)createRegisterGlobal(module, "RSP");
+  auto *condition = new llvm::GlobalVariable(
+      module, i1, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "root_mixed_clobber_cond");
+  llvm::Function *freeFn =
+      createVoidExternalDeclaration(module, "free", {ptrType});
+  llvm::Function *root = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "root_x86_mixed_nonfloat_clobber", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", root);
+  llvm::BasicBlock *clobberBlock =
+      llvm::BasicBlock::Create(context, "clobber", root);
+  llvm::BasicBlock *floatBlock =
+      llvm::BasicBlock::Create(context, "float", root);
+  llvm::BasicBlock *join = llvm::BasicBlock::Create(context, "join", root);
+  llvm::Value *raxEntry = nullptr;
+  {
+    llvm::IRBuilder<> builder(entry);
+    raxEntry = createSuppressedIntegerEntry(builder, rax);
+    llvm::Value *take = builder.CreateLoad(i1, condition, "take");
+    builder.CreateCondBr(take, clobberBlock, floatBlock);
+  }
+  llvm::Value *clobberOut = nullptr;
+  {
+    llvm::IRBuilder<> builder(clobberBlock);
+    llvm::CallInst *freeCall =
+        builder.CreateCall(freeFn, {llvm::ConstantPointerNull::get(ptrType)});
+    notdec::bin2llvm::setNativeRegisterCallsiteId(*freeCall, 1);
+    clobberOut = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallOut, zmm0,
+        i64, 64, 0, llvm::ConstantInt::get(i64, 0), "ZMM0.call_out.free", 1);
+    builder.CreateBr(join);
+  }
+  llvm::Value *floatBits = nullptr;
+  {
+    llvm::IRBuilder<> builder(floatBlock);
+    llvm::Value *value = builder.CreateFMul(
+        llvm::ConstantFP::get(doubleType, 2.5),
+        llvm::ConstantFP::get(doubleType, 4.0), "root.mixed.fmul");
+    floatBits = builder.CreateBitCast(value, i64, "root.mixed.bits");
+    builder.CreateBr(join);
+  }
+  {
+    llvm::IRBuilder<> builder(join);
+    auto *phi = builder.CreatePHI(i64, 2, "root.mixed.phi");
+    phi->addIncoming(clobberOut, clobberBlock);
+    phi->addIncoming(floatBits, floatBlock);
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, zmm0, i64,
+        64, 0, phi, "ZMM0.exit");
+    createSuppressedIntegerExit(builder, rax, raxEntry);
+    builder.CreateRetVoid();
+  }
+  attachRootFloatFacts(*root, "ZMM0", 512, 64);
+
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+  bool ok = expectLiveOutMask(
+      summary, "root_x86_mixed_nonfloat_clobber", "ZMM0", 512,
+      llvm::APInt(512, 0),
+      "mixed exit path with free clobber created a float ABI return");
+  ok &= rewriteAndCheckReturnType(
+      module, "root_x86_mixed_nonfloat_clobber", voidTy,
+      "mixed exit path with free clobber did not keep void return type");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after mixed non-float clobber test");
+}
+
+// 负例 4：sqrt 经 fmul 存 RAM（av_bmg_get 形态）→ 正向浮点叶已被消费，
+// 保持 void。
+bool testRootFloatAbiReturnRejectsConsumedSqrtStoredToRam() {
+  llvm::LLVMContext context;
+  llvm::Module module("demand-root-float-abi-sqrt-ram", context);
+  module.setDataLayout("e-p:64:64");
+  attachFloatExternalReturnTestAbi(module);
+  auto *i64 = llvm::Type::getInt64Ty(context);
+  auto *doubleType = llvm::Type::getDoubleTy(context);
+  auto *zmmType = llvm::IntegerType::get(context, 512);
+  auto *voidTy = llvm::Type::getVoidTy(context);
+  auto *voidType = llvm::FunctionType::get(voidTy, {}, false);
+  llvm::GlobalVariable *zmm0 =
+      createRegisterGlobal(module, "ZMM0", zmmType, 0, 64);
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  (void)createRegisterGlobal(module, "RSP");
+  auto *ram = new llvm::GlobalVariable(
+      module, doubleType, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "root_sqrt_ram_table");
+  llvm::Function *sqrtFn = llvm::Intrinsic::getOrInsertDeclaration(
+      &module, llvm::Intrinsic::sqrt, {doubleType});
+  llvm::Function *root = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "root_x86_sqrt_fmul_ram_void", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", root);
+  {
+    llvm::IRBuilder<> builder(entry);
+    llvm::Value *raxEntry = createSuppressedIntegerEntry(builder, rax);
+    llvm::Value *rootValue = builder.CreateCall(
+        sqrtFn, {llvm::ConstantFP::get(doubleType, 4.0)}, "root.sqrt");
+    llvm::Value *scaled = builder.CreateFMul(
+        rootValue, llvm::ConstantFP::get(doubleType, 2.0), "root.sqrt.fmul");
+    builder.CreateStore(scaled, ram);
+    llvm::Value *bits =
+        builder.CreateBitCast(rootValue, i64, "root.sqrt.bits");
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, zmm0, i64,
+        64, 0, bits, "ZMM0.exit");
+    createSuppressedIntegerExit(builder, rax, raxEntry);
+    builder.CreateRetVoid();
+  }
+  attachRootFloatFacts(*root, "ZMM0", 512, 64);
+
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+  bool ok = expectLiveOutMask(
+      summary, "root_x86_sqrt_fmul_ram_void", "ZMM0", 512,
+      llvm::APInt(512, 0),
+      "consumed sqrt/fmul store-to-RAM created a float ABI return");
+  ok &= rewriteAndCheckReturnType(
+      module, "root_x86_sqrt_fmul_ram_void", voidTy,
+      "consumed sqrt/fmul void root did not keep void return type");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after consumed sqrt store-to-RAM test");
+}
+
+// 负例 5：cos() 直接存 RAM（FUN_1c876 形态，同一调用点重复 call_out 中
+// 一份进 exit、另一份被 store 到全局 RAM）→ 保持 void。分别覆盖 exit
+// call_out 在前与 store call_out 在前的两种 IR 顺序，确认消费判定不依赖
+// IR 指令顺序。
+bool runCosStoredToRamCase(bool storeCallOutFirst, const char *moduleName,
+                           const char *functionName) {
+  llvm::LLVMContext context;
+  llvm::Module module(moduleName, context);
+  module.setDataLayout("e-p:64:64");
+  attachFloatExternalReturnTestAbi(module);
+  auto *i64 = llvm::Type::getInt64Ty(context);
+  auto *zmmType = llvm::IntegerType::get(context, 512);
+  auto *voidTy = llvm::Type::getVoidTy(context);
+  auto *voidType = llvm::FunctionType::get(voidTy, {}, false);
+  llvm::GlobalVariable *zmm0 =
+      createRegisterGlobal(module, "ZMM0", zmmType, 0, 64);
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  (void)createRegisterGlobal(module, "RSP");
+  auto *ram = new llvm::GlobalVariable(
+      module, i64, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "root_cos_ram_table");
+  llvm::Function *cosFn = createVoidExternalDeclaration(module, "cos");
+  llvm::Function *root = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, functionName, module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", root);
+  {
+    llvm::IRBuilder<> builder(entry);
+    llvm::Value *raxEntry = createSuppressedIntegerEntry(builder, rax);
+    llvm::CallInst *cosCall = builder.CreateCall(cosFn);
+    notdec::bin2llvm::setNativeRegisterCallsiteId(*cosCall, 1);
+    llvm::Value *exitValue = nullptr;
+    llvm::Value *storedValue = nullptr;
+    if (storeCallOutFirst) {
+      storedValue = notdec::bin2llvm::createNativeRegisterBoundary(
+          builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallOut, zmm0,
+          i64, 64, 0, llvm::ConstantInt::get(i64, 0),
+          "ZMM0.call_out.cos.store", 1);
+      exitValue = notdec::bin2llvm::createNativeRegisterBoundary(
+          builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallOut, zmm0,
+          i64, 64, 0, llvm::ConstantInt::get(i64, 0),
+          "ZMM0.call_out.cos.exit", 1);
+    } else {
+      exitValue = notdec::bin2llvm::createNativeRegisterBoundary(
+          builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallOut, zmm0,
+          i64, 64, 0, llvm::ConstantInt::get(i64, 0),
+          "ZMM0.call_out.cos.exit", 1);
+      storedValue = notdec::bin2llvm::createNativeRegisterBoundary(
+          builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallOut, zmm0,
+          i64, 64, 0, llvm::ConstantInt::get(i64, 0),
+          "ZMM0.call_out.cos.store", 1);
+    }
+    builder.CreateStore(storedValue, ram);
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, zmm0, i64,
+        64, 0, exitValue, "ZMM0.exit");
+    createSuppressedIntegerExit(builder, rax, raxEntry);
+    builder.CreateRetVoid();
+  }
+  attachRootFloatFacts(*root, "ZMM0", 512, 64);
+
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+  bool ok = expectLiveOutMask(
+      summary, functionName, "ZMM0", 512,
+      llvm::APInt(512, 0),
+      "cos result stored to RAM (duplicate call_out) created a float ABI return");
+  ok &= rewriteAndCheckReturnType(
+      module, functionName, voidTy,
+      "cos stored-to-RAM void root did not keep void return type");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after cos store-to-RAM void test");
+}
+
+bool testRootFloatAbiReturnRejectsCosStoredToRam() {
+  return runCosStoredToRamCase(false, "demand-root-float-abi-cos-ram-exit-first",
+                               "root_x86_cos_store_ram_void_exit_first") &&
+         runCosStoredToRamCase(true, "demand-root-float-abi-cos-ram-store-first",
+                               "root_x86_cos_store_ram_void_store_first");
+}
+
+// 负例 6：128 位向量写 ZMM0 出口（bitWidth=128）包裹真实 fmul float 正向叶
+// → 严格标量宽度检查拒绝，保持 void（删掉 BitWidth 检查会真实落成 float）。
+bool testRootFloatAbiReturnRejects128BitVectorZero() {
+  llvm::LLVMContext context;
+  llvm::Module module("demand-root-float-abi-vector128", context);
+  module.setDataLayout("e-p:64:64");
+  attachFloatExternalReturnTestAbi(module);
+  auto *i32 = llvm::Type::getInt32Ty(context);
+  auto *i128 = llvm::IntegerType::get(context, 128);
+  auto *floatType = llvm::Type::getFloatTy(context);
+  auto *zmmType = llvm::IntegerType::get(context, 512);
+  auto *voidTy = llvm::Type::getVoidTy(context);
+  auto *voidType = llvm::FunctionType::get(voidTy, {}, false);
+  llvm::GlobalVariable *zmm0 =
+      createRegisterGlobal(module, "ZMM0", zmmType, 0, 64);
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  (void)createRegisterGlobal(module, "RSP");
+  llvm::Function *root = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "root_x86_vector128_zero_void", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", root);
+  {
+    llvm::IRBuilder<> builder(entry);
+    llvm::Value *raxEntry = createSuppressedIntegerEntry(builder, rax);
+    llvm::Value *operand = createDynamicScalarOperand(
+        builder, module, floatType, "root_vector128_float_input");
+    llvm::Value *value = builder.CreateFMul(
+        operand, llvm::ConstantFP::get(floatType, 2.0),
+        "root.vector128.f32.fmul");
+    llvm::Value *bits32 =
+        builder.CreateBitCast(value, i32, "root.vector128.f32.bits");
+    llvm::Value *wide =
+        builder.CreateZExt(bits32, i128, "root.vector128.zext");
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, zmm0,
+        i128, 128, 0, wide, "ZMM0.exit.vector128");
+    createSuppressedIntegerExit(builder, rax, raxEntry);
+    builder.CreateRetVoid();
+  }
+  attachRootFloatFacts(*root, "ZMM0", 512, 32);
+
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+  bool ok = expectLiveOutMask(
+      summary, "root_x86_vector128_zero_void", "ZMM0", 512,
+      llvm::APInt(512, 0),
+      "128-bit vector exit wrapping fmul float created a scalar float ABI return");
+  ok &= rewriteAndCheckReturnType(
+      module, "root_x86_vector128_zero_void", voidTy,
+      "128-bit vector fmul void root did not keep void return type");
+  return ok &&
+         verifyOk(module,
+                  "module failed verifier after 128-bit vector zero test");
+}
+
+void attachSt0OnlyFloatAbi(llvm::Module &module) {
+  notdec::bin2llvm::NativeAbiSpec abi;
+  abi.PrototypeName = "__st0_only_float_abi";
+  abi.StackPointerRegister = "RSP";
+  abi.StackPointerSpace = "register";
+  notdec::bin2llvm::NativeAbiParamEntry output;
+  output.MinSize = 10;
+  output.MaxSize = 10;
+  output.MetaType = "float";
+  output.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+  output.Storage.Name = "ST0";
+  abi.Outputs.push_back(output);
+  notdec::bin2llvm::NativeAbiEffect killed;
+  killed.Kind = notdec::bin2llvm::NativeAbiEffectKind::KilledByCall;
+  killed.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+  killed.Storage.Name = "ST0";
+  abi.Effects.push_back(killed);
+  notdec::bin2llvm::attachNativeAbiMetadata(module, abi);
+}
+
+// 负例 7a：主浮点输出槽是 x87 ST0 时跳过，不触发 ST0 返回初始化。
+bool testRootFloatAbiReturnSkipsSt0() {
+  llvm::LLVMContext context;
+  llvm::Module module("demand-root-float-abi-st0", context);
+  module.setDataLayout("e-p:64:64");
+  attachSt0OnlyFloatAbi(module);
+  auto *i64 = llvm::Type::getInt64Ty(context);
+  auto *i80 = llvm::IntegerType::get(context, 80);
+  auto *doubleType = llvm::Type::getDoubleTy(context);
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::GlobalVariable *st0 =
+      createRegisterGlobal(module, "ST0", i80, 0x1100, 10);
+  (void)createRegisterGlobal(module, "RSP", i64, 0, 8);
+  llvm::Function *root = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "root_x86_st0_only",
+      module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", root);
+  {
+    llvm::IRBuilder<> builder(entry);
+    llvm::Value *value = builder.CreateFMul(
+        llvm::ConstantFP::get(doubleType, 2.5),
+        llvm::ConstantFP::get(doubleType, 4.0), "root.st0.fmul");
+    llvm::Value *bits =
+        builder.CreateBitCast(value, i64, "root.st0.bits");
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, st0, i64,
+        64, 0, bits, "ST0.exit");
+    builder.CreateRetVoid();
+  }
+  // definedBits=64：若删掉 ST0 skip，低 64 位 must-def 会真实落 64 位
+  // LiveOut，测试才能捕获回归。
+  attachRootFloatFacts(*root, "ST0", 80, 64);
+
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+  bool ok = expectLiveOutMask(
+      summary, "root_x86_st0_only", "ST0", 80, llvm::APInt(80, 0),
+      "x87 ST0 primary float output slot was not skipped");
+  return ok &&
+         verifyOk(module, "module failed verifier after x87 ST0 skip test");
+}
+
+void attachX86FloatOutputOnlyAbi(llvm::Module &module) {
+  notdec::bin2llvm::NativeAbiSpec abi;
+  abi.PrototypeName = "__x86_float_output_only_test";
+  abi.StackPointerRegister = "RSP";
+  abi.StackPointerSpace = "register";
+  notdec::bin2llvm::NativeAbiParamEntry floatOutput;
+  floatOutput.MinSize = 4;
+  floatOutput.MaxSize = 8;
+  floatOutput.MetaType = "float";
+  floatOutput.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+  floatOutput.Storage.Name = "XMM0_Qa";
+  abi.Outputs.push_back(floatOutput);
+  notdec::bin2llvm::NativeAbiEffect killed;
+  killed.Kind = notdec::bin2llvm::NativeAbiEffectKind::KilledByCall;
+  killed.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+  killed.Storage.Name = "XMM0";
+  abi.Effects.push_back(killed);
+  notdec::bin2llvm::attachNativeAbiMetadata(module, abi);
+}
+
+// 负例 7b：Options.Sound = true 时关闭默认模式浮点根返回回退。使用无整型
+// 输出槽的浮点 ABI，保证删掉 !Options.Sound 后浮点回退会真实触发。
+bool testRootFloatAbiReturnSkipsSoundMode() {
+  llvm::LLVMContext context;
+  llvm::Module module("demand-root-float-abi-sound", context);
+  module.setDataLayout("e-p:64:64");
+  attachX86FloatOutputOnlyAbi(module);
+  auto *i64 = llvm::Type::getInt64Ty(context);
+  auto *doubleType = llvm::Type::getDoubleTy(context);
+  auto *zmmType = llvm::IntegerType::get(context, 512);
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::GlobalVariable *zmm0 =
+      createRegisterGlobal(module, "ZMM0", zmmType, 0, 64);
+  (void)createRegisterGlobal(module, "RSP");
+  llvm::Function *root = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "root_x86_sound_float_void", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", root);
+  llvm::BasicBlock *exitBlock =
+      llvm::BasicBlock::Create(context, "exit", root);
+  llvm::Value *bits = nullptr;
+  {
+    llvm::IRBuilder<> builder(entry);
+    llvm::Value *value = builder.CreateFMul(
+        llvm::ConstantFP::get(doubleType, 2.5),
+        llvm::ConstantFP::get(doubleType, 4.0), "root.sound.fmul");
+    bits = builder.CreateBitCast(value, i64, "root.sound.bits");
+    builder.CreateBr(exitBlock);
+  }
+  {
+    llvm::IRBuilder<> builder(exitBlock);
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, zmm0, i64,
+        64, 0, bits, "ZMM0.exit");
+    builder.CreateRetVoid();
+  }
+  attachRootFloatFacts(*root, "ZMM0", 512, 64);
+  notdec::bin2llvm::NativeRegisterDemandOptions options;
+  options.Sound = true;
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module, options);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+  bool ok = expectLiveOutMask(
+      summary, "root_x86_sound_float_void", "ZMM0", 512,
+      llvm::APInt(512, 0),
+      "Options.Sound=true unexpectedly enabled default float root fallback");
+  return ok &&
+         verifyOk(module,
+                  "module failed verifier after sound mode float root test");
+}
+
+// 负例 8：64 位 bit-0 exit 的高 32 位含非零常量与 32 位 float 叶混合 →
+// valueHighBitsProvablyZero 不能证明高 32 位为零，不得落成 float，只能走
+// 64 位 double 落点（B2/B1 回归）。
+bool testRootFloatAbiReturnRejectsDirtyHigh32On64BitExit() {
+  llvm::LLVMContext context;
+  llvm::Module module("demand-root-float-abi-dirty-high32", context);
+  module.setDataLayout("e-p:64:64");
+  attachFloatExternalReturnTestAbi(module);
+  auto *i1 = llvm::Type::getInt1Ty(context);
+  auto *i32 = llvm::Type::getInt32Ty(context);
+  auto *i64 = llvm::Type::getInt64Ty(context);
+  auto *floatType = llvm::Type::getFloatTy(context);
+  auto *doubleType = llvm::Type::getDoubleTy(context);
+  auto *zmmType = llvm::IntegerType::get(context, 512);
+  auto *voidTy = llvm::Type::getVoidTy(context);
+  auto *voidType = llvm::FunctionType::get(voidTy, {}, false);
+  llvm::GlobalVariable *zmm0 =
+      createRegisterGlobal(module, "ZMM0", zmmType, 0, 64);
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  (void)createRegisterGlobal(module, "RSP");
+  auto *cond = new llvm::GlobalVariable(
+      module, i1, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "root_dirty_high32_cond");
+  llvm::Function *root = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "root_x86_dirty_high32_f32", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", root);
+  {
+    llvm::IRBuilder<> builder(entry);
+    llvm::Value *raxEntry = createSuppressedIntegerEntry(builder, rax);
+    llvm::Value *operand = createDynamicScalarOperand(
+        builder, module, floatType, "root_dirty_high32_input");
+    llvm::Value *value = builder.CreateFMul(
+        operand, llvm::ConstantFP::get(floatType, 2.0),
+        "root.dirty.f32.fmul");
+    llvm::Value *bits32 =
+        builder.CreateBitCast(value, i32, "root.dirty.f32.bits");
+    llvm::Value *low64 =
+        builder.CreateZExt(bits32, i64, "root.dirty.low.zext");
+    llvm::Value *highConstant =
+        llvm::ConstantInt::get(i64, 0x3ff0000000000000ULL);
+    llvm::Value *takeLow =
+        builder.CreateLoad(i1, cond, "root.dirty.take_low");
+    llvm::Value *selected = builder.CreateSelect(
+        takeLow, low64, highConstant, "root.dirty.select");
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, zmm0, i64,
+        64, 0, selected, "ZMM0.exit");
+    createSuppressedIntegerExit(builder, rax, raxEntry);
+    builder.CreateRetVoid();
+  }
+  attachRootFloatFacts(*root, "ZMM0", 512, 64);
+
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+  bool ok = expectLiveOutMask(
+      summary, "root_x86_dirty_high32_f32", "ZMM0", 512,
+      llvm::APInt::getLowBitsSet(512, 64),
+      "dirty high32 mixed with float32 leaf wrongly landed on 32-bit float");
+  ok &= rewriteAndCheckReturnType(
+      module, "root_x86_dirty_high32_f32", doubleType,
+      "dirty high32 mixed with float32 leaf did not fall back to double");
+  return ok &&
+         verifyOk(module,
+                  "module failed verifier after dirty high32 regression test");
+}
+
+// 负例 9：32 位 exit 包裹 trunc(bitcast(fmul double)) → 正向叶是 64 位
+// double，不能用 allBitZeroExits32 短路落成 float，保持 void（B1 回归）。
+bool testRootFloatAbiReturnRejects32BitTruncOfDouble() {
+  llvm::LLVMContext context;
+  llvm::Module module("demand-root-float-abi-trunc-double", context);
+  module.setDataLayout("e-p:64:64");
+  attachFloatExternalReturnTestAbi(module);
+  auto *i32 = llvm::Type::getInt32Ty(context);
+  auto *i64 = llvm::Type::getInt64Ty(context);
+  auto *doubleType = llvm::Type::getDoubleTy(context);
+  auto *zmmType = llvm::IntegerType::get(context, 512);
+  auto *voidTy = llvm::Type::getVoidTy(context);
+  auto *voidType = llvm::FunctionType::get(voidTy, {}, false);
+  llvm::GlobalVariable *zmm0 =
+      createRegisterGlobal(module, "ZMM0", zmmType, 0, 64);
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  (void)createRegisterGlobal(module, "RSP");
+  llvm::Function *root = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "root_x86_trunc_double_to_i32", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", root);
+  {
+    llvm::IRBuilder<> builder(entry);
+    llvm::Value *raxEntry = createSuppressedIntegerEntry(builder, rax);
+    llvm::Value *operand = createDynamicScalarOperand(
+        builder, module, doubleType, "root_trunc_double_input");
+    llvm::Value *value = builder.CreateFMul(
+        operand, llvm::ConstantFP::get(doubleType, 4.0),
+        "root.trunc.f64");
+    llvm::Value *bits64 =
+        builder.CreateBitCast(value, i64, "root.trunc.f64.bits");
+    llvm::Value *bits32 =
+        builder.CreateTrunc(bits64, i32, "root.trunc.i32");
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, zmm0, i32,
+        32, 0, bits32, "ZMM0.exit");
+    createSuppressedIntegerExit(builder, rax, raxEntry);
+    builder.CreateRetVoid();
+  }
+  attachRootFloatFacts(*root, "ZMM0", 512, 32);
+
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+  bool ok = expectLiveOutMask(
+      summary, "root_x86_trunc_double_to_i32", "ZMM0", 512,
+      llvm::APInt(512, 0),
+      "32-bit exit truncating a double leaf wrongly landed on float");
+  ok &= rewriteAndCheckReturnType(
+      module, "root_x86_trunc_double_to_i32", voidTy,
+      "32-bit trunc of double root did not keep void return type");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after 32-bit trunc double test");
+}
+
+// 负例 10：32 位 bit-0 exit + 有效非零 [32:64) 分段出口（被切分的 double）
+// → 保守放弃整个浮点回退，保持 void（B1 分段回归）。
+bool testRootFloatAbiReturnRejectsSplitDoubleSegmentedExit() {
+  llvm::LLVMContext context;
+  llvm::Module module("demand-root-float-abi-segmented", context);
+  module.setDataLayout("e-p:64:64");
+  attachFloatExternalReturnTestAbi(module);
+  auto *i32 = llvm::Type::getInt32Ty(context);
+  auto *floatType = llvm::Type::getFloatTy(context);
+  auto *zmmType = llvm::IntegerType::get(context, 512);
+  auto *voidTy = llvm::Type::getVoidTy(context);
+  auto *voidType = llvm::FunctionType::get(voidTy, {}, false);
+  llvm::GlobalVariable *zmm0 =
+      createRegisterGlobal(module, "ZMM0", zmmType, 0, 64);
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  (void)createRegisterGlobal(module, "RSP");
+  llvm::Function *root = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "root_x86_split_double_segmented", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", root);
+  {
+    llvm::IRBuilder<> builder(entry);
+    llvm::Value *raxEntry = createSuppressedIntegerEntry(builder, rax);
+    llvm::Value *operand = createDynamicScalarOperand(
+        builder, module, floatType, "root_split_f32_input");
+    llvm::Value *value = builder.CreateFMul(
+        operand, llvm::ConstantFP::get(floatType, 2.0),
+        "root.split.f32.fmul");
+    llvm::Value *bits32 =
+        builder.CreateBitCast(value, i32, "root.split.f32.bits");
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, zmm0, i32,
+        32, 0, bits32, "ZMM0.exit.low");
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, zmm0, i32,
+        32, 32, llvm::ConstantInt::get(i32, 0x3ff00000),
+        "ZMM0.exit.high");
+    createSuppressedIntegerExit(builder, rax, raxEntry);
+    builder.CreateRetVoid();
+  }
+  attachRootFloatFacts(*root, "ZMM0", 512, 64);
+
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+  bool ok = expectLiveOutMask(
+      summary, "root_x86_split_double_segmented", "ZMM0", 512,
+      llvm::APInt(512, 0),
+      "segmented nonzero high32 exit wrongly landed on 32-bit float");
+  ok &= rewriteAndCheckReturnType(
+      module, "root_x86_split_double_segmented", voidTy,
+      "split double segmented exit root did not keep void return type");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after segmented high32 test");
+}
+
+// 负例 11：fmul double -> bitcast -> phi -> store RAM（经 PHI 消费）→ 正向
+// 浮点叶已被消费，void 根函数保持 void（M1 回归）。
+bool testRootFloatAbiReturnRejectsPhiConsumedFmulDouble() {
+  llvm::LLVMContext context;
+  llvm::Module module("demand-root-float-abi-phi-consumed", context);
+  module.setDataLayout("e-p:64:64");
+  attachFloatExternalReturnTestAbi(module);
+  auto *i1 = llvm::Type::getInt1Ty(context);
+  auto *i64 = llvm::Type::getInt64Ty(context);
+  auto *doubleType = llvm::Type::getDoubleTy(context);
+  auto *zmmType = llvm::IntegerType::get(context, 512);
+  auto *voidTy = llvm::Type::getVoidTy(context);
+  auto *voidType = llvm::FunctionType::get(voidTy, {}, false);
+  llvm::GlobalVariable *zmm0 =
+      createRegisterGlobal(module, "ZMM0", zmmType, 0, 64);
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  (void)createRegisterGlobal(module, "RSP");
+  auto *cond = new llvm::GlobalVariable(
+      module, i1, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "root_phi_cond");
+  auto *ram = new llvm::GlobalVariable(
+      module, i64, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "root_phi_ram_table");
+  llvm::Function *root = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "root_x86_phi_consumed_f64_void", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", root);
+  llvm::BasicBlock *compute =
+      llvm::BasicBlock::Create(context, "compute", root);
+  llvm::BasicBlock *zero =
+      llvm::BasicBlock::Create(context, "zero", root);
+  llvm::BasicBlock *join = llvm::BasicBlock::Create(context, "join", root);
+  llvm::Value *raxEntry = nullptr;
+  llvm::Value *phiBits = nullptr;
+  {
+    llvm::IRBuilder<> builder(entry);
+    raxEntry = createSuppressedIntegerEntry(builder, rax);
+    llvm::Value *take = builder.CreateLoad(i1, cond, "root.phi.take");
+    builder.CreateCondBr(take, compute, zero);
+  }
+  {
+    llvm::IRBuilder<> builder(compute);
+    llvm::Value *operand = createDynamicScalarOperand(
+        builder, module, doubleType, "root_phi_double_input");
+    llvm::Value *value = builder.CreateFMul(
+        operand, llvm::ConstantFP::get(doubleType, 2.0),
+        "root.phi.fmul");
+    phiBits = builder.CreateBitCast(value, i64, "root.phi.bits");
+    builder.CreateBr(join);
+  }
+  {
+    llvm::IRBuilder<> builder(zero);
+    builder.CreateBr(join);
+  }
+  {
+    llvm::IRBuilder<> builder(join);
+    auto *phi = builder.CreatePHI(i64, 2, "root.phi");
+    phi->addIncoming(phiBits, compute);
+    phi->addIncoming(llvm::ConstantInt::get(i64, 0), zero);
+    builder.CreateStore(phi, ram);
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, zmm0, i64,
+        64, 0, phi, "ZMM0.exit");
+    createSuppressedIntegerExit(builder, rax, raxEntry);
+    builder.CreateRetVoid();
+  }
+  attachRootFloatFacts(*root, "ZMM0", 512, 64);
+
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+  bool ok = expectLiveOutMask(
+      summary, "root_x86_phi_consumed_f64_void", "ZMM0", 512,
+      llvm::APInt(512, 0),
+      "fmul double consumed through phi store-to-RAM created float return");
+  ok &= rewriteAndCheckReturnType(
+      module, "root_x86_phi_consumed_f64_void", voidTy,
+      "phi-consumed fmul double void root did not keep void return type");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after phi-consumed fmul test");
+}
+
+// 正例 5：64 位 exit 含 32 位 float 叶且高 32 位不可静态证零（freeze 包裹
+// zext），但入口高 32 位全 1、低 32 位 0（entryHighFullyUnwritten）→ 允许
+// 按 32 位 float 落点。
+bool testRootFloatAbiReturnEntryHighFullyUnwrittenLandsFloat() {
+  llvm::LLVMContext context;
+  llvm::Module module("demand-root-float-abi-entry-high-unwritten", context);
+  module.setDataLayout("e-p:64:64");
+  attachFloatExternalReturnTestAbi(module);
+  auto *i32 = llvm::Type::getInt32Ty(context);
+  auto *i64 = llvm::Type::getInt64Ty(context);
+  auto *floatType = llvm::Type::getFloatTy(context);
+  auto *zmmType = llvm::IntegerType::get(context, 512);
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::GlobalVariable *zmm0 =
+      createRegisterGlobal(module, "ZMM0", zmmType, 0, 64);
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  (void)createRegisterGlobal(module, "RSP");
+  llvm::Function *root = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "root_x86_entry_high_unwritten_f32", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", root);
+  llvm::BasicBlock *exitBlock =
+      llvm::BasicBlock::Create(context, "exit", root);
+  llvm::Value *raxEntry = nullptr;
+  llvm::Value *bits32 = nullptr;
+  {
+    llvm::IRBuilder<> builder(entry);
+    raxEntry = createSuppressedIntegerEntry(builder, rax);
+    llvm::Value *operand = createDynamicScalarOperand(
+        builder, module, floatType, "root_entry_high_input");
+    llvm::Value *value = builder.CreateFMul(
+        operand, llvm::ConstantFP::get(floatType, 2.0),
+        "root.entry_high.fmul");
+    bits32 = builder.CreateBitCast(value, i32, "root.entry_high.f32.bits");
+    builder.CreateBr(exitBlock);
+  }
+  {
+    llvm::IRBuilder<> builder(exitBlock);
+    llvm::Value *wide = builder.CreateZExt(bits32, i64, "root.entry_high.zext");
+    llvm::Value *frozen =
+        builder.CreateFreeze(wide, "root.entry_high.freeze");
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, zmm0, i64,
+        64, 0, frozen, "ZMM0.exit");
+    createSuppressedIntegerExit(builder, rax, raxEntry);
+    builder.CreateRetVoid();
+  }
+  llvm::APInt high32 = llvm::APInt::getLowBitsSet(512, 64) ^
+                       llvm::APInt::getLowBitsSet(512, 32);
+  overrideRegisterSummaryMasks(*root, "ZMM0", llvm::APInt(512, 0), high32,
+                               llvm::APInt::getLowBitsSet(512, 32));
+
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+  bool ok = expectLiveOutMask(
+      summary, "root_x86_entry_high_unwritten_f32", "ZMM0", 512,
+      llvm::APInt::getLowBitsSet(512, 32),
+      "entry-high-fully-unwritten 64-bit exit did not land on 32-bit float");
+  ok &= rewriteAndCheckReturnType(
+      module, "root_x86_entry_high_unwritten_f32", floatType,
+      "entry-high-fully-unwritten root did not rewrite to float");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after entry-high-unwritten test");
+}
+
+// 消费负例 1：fmul double 叶经 Select 汇聚后被 store 到全局 RAM → 保持 void。
+bool testRootFloatAbiReturnRejectsSelectConsumedFmulDouble() {
+  llvm::LLVMContext context;
+  llvm::Module module("demand-root-float-abi-select-consumed", context);
+  module.setDataLayout("e-p:64:64");
+  attachFloatExternalReturnTestAbi(module);
+  auto *i1 = llvm::Type::getInt1Ty(context);
+  auto *i64 = llvm::Type::getInt64Ty(context);
+  auto *doubleType = llvm::Type::getDoubleTy(context);
+  auto *zmmType = llvm::IntegerType::get(context, 512);
+  auto *voidTy = llvm::Type::getVoidTy(context);
+  auto *voidType = llvm::FunctionType::get(voidTy, {}, false);
+  llvm::GlobalVariable *zmm0 =
+      createRegisterGlobal(module, "ZMM0", zmmType, 0, 64);
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  (void)createRegisterGlobal(module, "RSP");
+  auto *cond = new llvm::GlobalVariable(
+      module, i1, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "root_select_cond");
+  auto *ram = new llvm::GlobalVariable(
+      module, i64, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "root_select_ram_table");
+  llvm::Function *root = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "root_x86_select_consumed_f64_void", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", root);
+  {
+    llvm::IRBuilder<> builder(entry);
+    llvm::Value *raxEntry = createSuppressedIntegerEntry(builder, rax);
+    llvm::Value *operand = createDynamicScalarOperand(
+        builder, module, doubleType, "root_select_double_input");
+    llvm::Value *value = builder.CreateFMul(
+        operand, llvm::ConstantFP::get(doubleType, 2.0),
+        "root.select.fmul");
+    llvm::Value *bits = builder.CreateBitCast(value, i64, "root.select.bits");
+    llvm::Value *take = builder.CreateLoad(i1, cond, "root.select.take");
+    llvm::Value *selected = builder.CreateSelect(
+        take, bits, llvm::ConstantInt::get(i64, 0), "root.select.value");
+    builder.CreateStore(selected, ram);
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, zmm0, i64,
+        64, 0, selected, "ZMM0.exit");
+    createSuppressedIntegerExit(builder, rax, raxEntry);
+    builder.CreateRetVoid();
+  }
+  attachRootFloatFacts(*root, "ZMM0", 512, 64);
+
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+  bool ok = expectLiveOutMask(
+      summary, "root_x86_select_consumed_f64_void", "ZMM0", 512,
+      llvm::APInt(512, 0),
+      "select-consumed fmul double created a float ABI return");
+  ok &= rewriteAndCheckReturnType(
+      module, "root_x86_select_consumed_f64_void", voidTy,
+      "select-consumed fmul double void root did not keep void return type");
+  return ok &&
+         verifyOk(module,
+                  "module failed verifier after select-consumed fmul test");
+}
+
+// 消费负例 2：fmul float 叶被 FPExt 提升消费 → 保持 void。
+bool testRootFloatAbiReturnRejectsFPExtConsumedFmulFloat() {
+  llvm::LLVMContext context;
+  llvm::Module module("demand-root-float-abi-fpext-consumed", context);
+  module.setDataLayout("e-p:64:64");
+  attachFloatExternalReturnTestAbi(module);
+  auto *i32 = llvm::Type::getInt32Ty(context);
+  auto *floatType = llvm::Type::getFloatTy(context);
+  auto *doubleType = llvm::Type::getDoubleTy(context);
+  auto *zmmType = llvm::IntegerType::get(context, 512);
+  auto *voidTy = llvm::Type::getVoidTy(context);
+  auto *voidType = llvm::FunctionType::get(voidTy, {}, false);
+  llvm::GlobalVariable *zmm0 =
+      createRegisterGlobal(module, "ZMM0", zmmType, 0, 64);
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  (void)createRegisterGlobal(module, "RSP");
+  auto *ram = new llvm::GlobalVariable(
+      module, doubleType, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "root_fpext_ram_table");
+  llvm::Function *root = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "root_x86_fpext_consumed_f32_void", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", root);
+  {
+    llvm::IRBuilder<> builder(entry);
+    llvm::Value *raxEntry = createSuppressedIntegerEntry(builder, rax);
+    llvm::Value *operand = createDynamicScalarOperand(
+        builder, module, floatType, "root_fpext_float_input");
+    llvm::Value *value = builder.CreateFMul(
+        operand, llvm::ConstantFP::get(floatType, 2.0), "root.fpext.fmul");
+    llvm::Value *bits = builder.CreateBitCast(value, i32, "root.fpext.bits");
+    llvm::Value *extended =
+        builder.CreateFPExt(value, doubleType, "root.fpext.extended");
+    builder.CreateStore(extended, ram);
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, zmm0, i32,
+        32, 0, bits, "ZMM0.exit");
+    createSuppressedIntegerExit(builder, rax, raxEntry);
+    builder.CreateRetVoid();
+  }
+  attachRootFloatFacts(*root, "ZMM0", 512, 32);
+
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+  bool ok = expectLiveOutMask(
+      summary, "root_x86_fpext_consumed_f32_void", "ZMM0", 512,
+      llvm::APInt(512, 0),
+      "FPExt-consumed fmul float created a float ABI return");
+  ok &= rewriteAndCheckReturnType(
+      module, "root_x86_fpext_consumed_f32_void", voidTy,
+      "FPExt-consumed fmul float void root did not keep void return type");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after FPExt-consumed fmul test");
+}
+
+// 消费负例 3：fmul double 叶同一 SSA 值经 bitcast 传入 CallIn 边界 →
+// 保持 void。
+bool testRootFloatAbiReturnRejectsCallInConsumedFmulDouble() {
+  llvm::LLVMContext context;
+  llvm::Module module("demand-root-float-abi-callin-consumed", context);
+  module.setDataLayout("e-p:64:64");
+  attachFloatExternalReturnTestAbi(module);
+  auto *i64 = llvm::Type::getInt64Ty(context);
+  auto *doubleType = llvm::Type::getDoubleTy(context);
+  auto *zmmType = llvm::IntegerType::get(context, 512);
+  auto *voidTy = llvm::Type::getVoidTy(context);
+  auto *voidType = llvm::FunctionType::get(voidTy, {}, false);
+  llvm::GlobalVariable *zmm0 =
+      createRegisterGlobal(module, "ZMM0", zmmType, 0, 64);
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  (void)createRegisterGlobal(module, "RSP");
+  llvm::Function *helper =
+      createVoidExternalDeclaration(module, "root_callin_helper");
+  llvm::Function *root = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "root_x86_callin_consumed_f64_void", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", root);
+  {
+    llvm::IRBuilder<> builder(entry);
+    llvm::Value *raxEntry = createSuppressedIntegerEntry(builder, rax);
+    llvm::Value *operand = createDynamicScalarOperand(
+        builder, module, doubleType, "root_callin_double_input");
+    llvm::Value *value = builder.CreateFMul(
+        operand, llvm::ConstantFP::get(doubleType, 2.0),
+        "root.callin.fmul");
+    llvm::Value *exitBits =
+        builder.CreateBitCast(value, i64, "root.callin.exit.bits");
+    llvm::Value *callBits =
+        builder.CreateBitCast(value, i64, "root.callin.call.bits");
+    llvm::CallInst *helperCall = builder.CreateCall(helper);
+    notdec::bin2llvm::setNativeRegisterCallsiteId(*helperCall, 2);
+    llvm::IRBuilder<> callInBuilder(helperCall);
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        callInBuilder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn,
+        rdi, i64, 64, 0, callBits, "RDI.call_in", 2);
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, zmm0, i64,
+        64, 0, exitBits, "ZMM0.exit");
+    createSuppressedIntegerExit(builder, rax, raxEntry);
+    builder.CreateRetVoid();
+  }
+  attachRootFloatFacts(*root, "ZMM0", 512, 64);
+
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+  bool ok = expectLiveOutMask(
+      summary, "root_x86_callin_consumed_f64_void", "ZMM0", 512,
+      llvm::APInt(512, 0),
+      "CallIn-consumed fmul double created a float ABI return");
+  ok &= rewriteAndCheckReturnType(
+      module, "root_x86_callin_consumed_f64_void", voidTy,
+      "CallIn-consumed fmul double void root did not keep void return type");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after CallIn-consumed fmul test");
+}
+
+// 负例（优先级）：外部原型显式 ReturnSlots=[{"ZMM0",64}] 优先于
+// TypedReturn=Float，返回槽宽度 64 应落 double 而不是 float。
+bool testRootFloatAbiReturnExplicitReturnSlotWidthOverTypedFloat() {
+  llvm::LLVMContext context;
+  llvm::Module module("demand-root-float-abi-return-slot-width", context);
+  module.setDataLayout("e-p:64:64");
+  attachFloatExternalReturnTestAbi(module);
+  auto *i32 = llvm::Type::getInt32Ty(context);
+  auto *i64 = llvm::Type::getInt64Ty(context);
+  auto *doubleType = llvm::Type::getDoubleTy(context);
+  auto *zmmType = llvm::IntegerType::get(context, 512);
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::GlobalVariable *zmm0 =
+      createRegisterGlobal(module, "ZMM0", zmmType, 0, 64);
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  (void)createRegisterGlobal(module, "RSP");
+  llvm::Function *external = createVoidExternalDeclaration(
+      module, "explicit_zmm_float_ret");
+  llvm::Function *root = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "root_x86_return_slot_width_double", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", root);
+  {
+    llvm::IRBuilder<> builder(entry);
+    llvm::Value *raxEntry = createSuppressedIntegerEntry(builder, rax);
+    llvm::CallInst *call = builder.CreateCall(external);
+    notdec::bin2llvm::setNativeRegisterCallsiteId(*call, 1);
+    llvm::Value *callOut = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallOut, zmm0,
+        i32, 32, 0, llvm::ConstantInt::get(i32, 0), "ZMM0.call_out", 1);
+    llvm::Value *wide = builder.CreateZExt(callOut, i64, "root.slot.zext");
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, zmm0, i64,
+        64, 0, wide, "ZMM0.exit");
+    createSuppressedIntegerExit(builder, rax, raxEntry);
+    builder.CreateRetVoid();
+  }
+  attachRootFloatFacts(*root, "ZMM0", 512, 64);
+  notdec::bin2llvm::NativeRegisterDemandOptions options;
+  notdec::bin2llvm::NativeExternalPrototype prototype;
+  prototype.TypedReturn = notdec::bin2llvm::NativeExternalPrototype::ValueType::Float;
+  prototype.ReturnSlots.push_back({"ZMM0", 64});
+  options.ExternalPrototypes["explicit_zmm_float_ret"] = prototype;
+
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module, options);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+  bool ok = expectLiveOutMask(
+      summary, "root_x86_return_slot_width_double", "ZMM0", 512,
+      llvm::APInt::getLowBitsSet(512, 64),
+      "ReturnSlots width 64 did not take precedence over TypedReturn=Float");
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteOptions rewriteOptions;
+  rewriteOptions.ExternalPrototypes = options.ExternalPrototypes;
+  notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module, rewriteOptions);
+  llvm::Function *rewritten =
+      module.getFunction("root_x86_return_slot_width_double");
+  ok &= expect(rewritten != nullptr && rewritten->getReturnType() == doubleType,
+               "ReturnSlots width 64 root did not rewrite to double");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after return slot width test");
+}
+
 } // namespace
 
 int main() {
@@ -10264,5 +11867,26 @@ int main() {
   ok &= testRootExternalUnknownCalleeKeepsAbiReturnLive();
   ok &= testRootExternalUnresolvedReturnSlotKeepsAbiReturnLive();
   ok &= testRootExternalExplicitReturnSlotTakesPrecedenceOverVoidMaxReturns();
+  ok &= testRootX86FloatAbiReturnDoublePowerFmulAndConstants();
+  ok &= testRootX86FloatAbiReturnFloat32Bit();
+  ok &= testRootX86FloatAbiReturnAllowsFcmpSelfCompare();
+  ok &= testRootAArch64FloatAbiReturnZ0DoubleAndFloat();
+  ok &= testRootFloatAbiReturnDoesNotOverrideIntegerReturn();
+  ok &= testRootFloatAbiReturnRejectsUnknownExternalVoidRoot();
+  ok &= testRootFloatAbiReturnRejectsMixedPathNonFloatClobber();
+  ok &= testRootFloatAbiReturnRejectsConsumedSqrtStoredToRam();
+  ok &= testRootFloatAbiReturnRejectsCosStoredToRam();
+  ok &= testRootFloatAbiReturnRejects128BitVectorZero();
+  ok &= testRootFloatAbiReturnSkipsSt0();
+  ok &= testRootFloatAbiReturnSkipsSoundMode();
+  ok &= testRootFloatAbiReturnRejectsDirtyHigh32On64BitExit();
+  ok &= testRootFloatAbiReturnRejects32BitTruncOfDouble();
+  ok &= testRootFloatAbiReturnRejectsSplitDoubleSegmentedExit();
+  ok &= testRootFloatAbiReturnRejectsPhiConsumedFmulDouble();
+  ok &= testRootFloatAbiReturnEntryHighFullyUnwrittenLandsFloat();
+  ok &= testRootFloatAbiReturnRejectsSelectConsumedFmulDouble();
+  ok &= testRootFloatAbiReturnRejectsFPExtConsumedFmulFloat();
+  ok &= testRootFloatAbiReturnRejectsCallInConsumedFmulDouble();
+  ok &= testRootFloatAbiReturnExplicitReturnSlotWidthOverTypedFloat();
   return ok ? 0 : 1;
 }

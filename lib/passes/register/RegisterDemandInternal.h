@@ -232,6 +232,13 @@ private:
     std::vector<llvm::Function *> CallStack;
   };
 
+  struct ScalarFloatReturnTraceResult {
+    bool SawPositive = false;
+    bool SawUnconsumedPositive = false;
+    bool AllPositive32 = true;
+    bool HasPositive64 = false;
+  };
+
   bool isCallsiteCandidate(const llvm::CallBase &call,
                            uint64_t callsiteId) const;
   llvm::CallBase *callsiteForwardInBlock(llvm::CallInst &node,
@@ -365,6 +372,23 @@ private:
   void initializeObservations();
   void initializeAddressChain(llvm::Value *value, bool hard);
   void initializeAbiReturnLive(llvm::Function &function);
+  bool initializePrimaryIntegerAbiReturnLive(llvm::Function &function);
+  void initializePrimaryFloatAbiReturnLive(llvm::Function &function);
+  bool scalarFloatLeafIsConsumed(llvm::Value *leaf);
+  bool traceScalarFloatReturnValue(
+      llvm::Value *value, llvm::Function &owner,
+      llvm::GlobalVariable *global, unsigned depth,
+      std::set<const llvm::Value *> &visitedValues,
+      std::set<const llvm::Function *> &visitedFunctions,
+      ScalarFloatReturnTraceResult &result);
+  bool functionExitsSatisfyScalarFloatReturn(
+      llvm::Function &function, llvm::GlobalVariable *global, unsigned depth,
+      std::set<const llvm::Function *> &visitedFunctions,
+      ScalarFloatReturnTraceResult &result);
+  bool valueHighBitsProvablyZero(llvm::Value *value, unsigned startBit,
+                                 unsigned endBit,
+                                 std::set<const llvm::Value *> &visited,
+                                 unsigned depth = 0) const;
   void initializeCarrierFirst(llvm::Function &function);
   const SummaryRegisterFact *factFor(llvm::Function *function,
                                      llvm::GlobalVariable *global) const;
@@ -552,6 +576,13 @@ private:
       CallIns;
   std::map<llvm::CallBase *, std::map<RegisterRangeKey, llvm::CallInst *>>
       CallOuts;
+  // 同一 (owner, range key) 在局部 SSA 中可能发出多个等价 call_out（例如
+  // 一份进 exit、另一份 store 到 RAM）；单值 CallOuts 会按 IR 顺序覆盖丢
+  // 较早节点，消费判定必须查这份多值索引。
+  std::map<llvm::CallBase *,
+           std::map<RegisterRangeKey,
+                    llvm::SmallVector<llvm::CallInst *, 2>>>
+      CallOutsByKey;
   // 动态 SP 调用点归属：owner 调用 -> 其 callsite_sp 锚点（index 按
   // callsiteId 建立，与 CallIns 的归属规则一致）。
   llvm::DenseMap<llvm::CallBase *, llvm::CallInst *> CallsiteSpByOwner;

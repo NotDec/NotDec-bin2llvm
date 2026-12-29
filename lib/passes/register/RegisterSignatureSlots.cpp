@@ -495,7 +495,7 @@ std::optional<NativeSignatureSlot>
 floatSlotForLiveMask(llvm::LLVMContext &context,
                    const AbiFacts::RegisterSlot &abiSlot,
                    const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
-                   const llvm::APInt &liveMask) {
+                   const llvm::APInt &liveMask, bool allowNarrow128) {
   const RegisterUnit *unit = unitByName(units, abiSlot.UnitName);
   if (unit == nullptr) {
     return std::nullopt;
@@ -508,15 +508,18 @@ floatSlotForLiveMask(llvm::LLVMContext &context,
   // 64 位）只是通道容量，不是参数类型。必须按 liveMask 相对槽起点的最高
   // 活跃位收口，否则仅观察低 32 位的 float 会被扩成 double，调用点缺少
   // [32:64) 的 call_in 时只能补 ZMM0.arg.gap_read。只对 <=64 位的 IEEE
-  // 标量槽生效；ST0 的 80 位 x86_fp80 与观察到 bit 63 的 double 保持原宽。
+  // 标量槽生效；128 位槽只有 allowNarrow128=true（返回槽）才按 <=64 位
+  // 活跃掩码收口，参数槽保持原宽，避免改变 AArch64 q/v 参数接口。ST0 的
+  // 80 位 x86_fp80 与观察到 bit 63 的 double 保持原宽。
   unsigned slotBits = abiSlot.SizeBits;
-  if (slotBits <= 64 && !isX87StackRegisterName(abiSlot.UnitName)) {
+  if (!isX87StackRegisterName(abiSlot.UnitName) &&
+      (slotBits <= 64 || (allowNarrow128 && slotBits == 128))) {
     llvm::APInt trimmed = liveMask.zextOrTrunc(registerBits);
     llvm::APInt relative = abiSlot.OffsetBits == 0
                                ? trimmed
                                : trimmed.lshr(abiSlot.OffsetBits);
     unsigned activeBits = relative.getActiveBits();
-    if (activeBits != 0 && activeBits < slotBits) {
+    if (activeBits != 0 && activeBits <= 64 && activeBits < slotBits) {
       slotBits = activeBits;
     }
   }
@@ -944,7 +947,7 @@ SignatureShape shapeForInternalFunction(
       if (const AbiFacts::RegisterSlot *slot = floatOutputSlot) {
         if (std::optional<NativeSignatureSlot> floatSlot =
                 floatSlotForLiveMask(function.getContext(), *slot, units,
-                                   returnMask)) {
+                                   returnMask, /*allowNarrow128=*/true)) {
           shape.Returns.push_back(*floatSlot);
         } else if (function.getReturnType()->isVoidTy() &&
                    returnMask.getBitWidth() != 0 && !returnMask.isZero()) {

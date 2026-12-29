@@ -107,3 +107,51 @@
 3. **决策项 3（默认模式启发式 + `sem-equiv` 护栏，预计 -80 至 -88 reads）— 跨未触碰浮点间隙的栈溢出 `FloatLocal` 阻断（`vim` `FUN_132cf0`→`FUN_133750` 46 reads、`libavfilter` `FUN_153fd0`→`FUN_1fdce0`/`1afe30` 34 reads、`libswresample` `FUN_a4a0` 8 reads）**：
    - 根因：`PcodeToLLVM` 同块 CSE 消除了 `movsd/movss %xmmN, stack` 中的 `partial_read(@ZMMN)`（且 `preScanConsumedBeforeCall` 当前仅扫 `LoadInst` 未扫 `partial_read`），导致被溢出/拷贝至 `notdec_stack.native` 的 `ZMM2/3/4` 跨未触碰 `!CallerInput` 浮点间隙（`ZMM0`/`ZMM1`）架桥，将 `av_malloc_array`、`av_frame_is_writable` 与 `FUN_132cf0` 间接调用误推为多浮点实参调用。
    - **推荐方案**：分两步实施：（3A，100% sound）扩展 `FunctionBuilder::preScanConsumedBeforeCall` 同步支持 `notdec.partial_read`；（3B，默认模式 `!Options.Sound` + 全量 `clang22` 428 `sem-equiv` 0 `EQ→NEQ` 护栏）当高编号浮点槽 `j > 0` 之前存在未触碰 `!CallerInput` 浮点入口间隙、且写入 `ZMM_j` 的 SSA 值（穿透 `bitcast`）已由支配该调用的 `store` 写入 `notdec_stack.native` 局部栈帧时，记为 `ConsumedLocal` 阻断跨间隙架桥。
+
+---
+
+## 4. 用户确认的 3 项决策执行计划（2026-12-29）
+
+### 4.0 用户确认与执行口径
+
+> 这些项都按照推荐的方案处理吧。按推荐总体顺序推进：决策项 1（根函数主浮点 ABI 返回：互斥回退 + 严格标量浮点判据 + 32/64 位落点 + 只覆盖 ZMM0/v0 不碰 ST0）→ 决策项 3（取消无条件 3A，按 3A/3B 合并口径，仅在默认模式且有未触碰浮点入口间隙 + 支配 store 写入本地 notdec_stack.native 时阻断）→ 决策项 2（方案 A：共享只读变参检测器 + 补齐尾调用 Incomplete，先写清设计再实施）；决策项 1/3 合流前都要跑全量 clang22 428 sem-equiv 且 0 例 EQ→NEQ 回归。未知 D 变参调用点（如 av_log）的顶槽 clobber 对齐 push 留到后续单独立项。
+
+### 4.1 决策项 1 精确规格（`feat-root-float-abi-return`）
+
+- **问题根因与真实样本核查**：
+  - `lib/passes/register/RegisterDemandPropagation.cpp:1823-1971`（`DemandAnalyzer::initializeAbiReturnLive`）仅处理 `Abi.IntegerOutputsInOrder.front()`；当 `9bf95a6` 抑制浮点根函数的假整型返回后，导出或地址取用的 `double`/`float` 根函数（如 `ffmpeg-libavutil` 的 `av_display_rotation_get`、`av_bessel_i0`、`FUN_2f550`..`FUN_2fb10`）退化为 `void`。
+  - 扫描 `ffmpeg-libavutil` 全模块 98 个 `ZMM0` 低 32 位 must-def 且 `!ExitOnlyNonFloatClobberOrEntry` 的 `void` 根函数，确认了三类必须拦截的真实假阳性：
+    1. 调未知外部函数的 `void` 根函数（`av_aes_ctr_free`/`av_buffer_default_free`/`av_hash_freep` 尾调未知 `@av_free`）：`valueMayHaveRealFloatSource` 对未知外部保守返回 `true`，不能直接当“肯定有浮点返回”；
+    2. 体内 `cos()` / `sqrt()` 计算结果已被真实消费的 `void` 根函数（`FUN_1c876` 将 `cos()` 存入全局表 RAM、`av_bmg_get` 将 `sqrt()` 经 `fmul` 写入 `out[0..1]`）；
+    3. SSE 128 位向量清零/拷贝 `void` 函数（`xorps %xmm0, %xmm0; movups %xmm0, (%rdi)`）。
+  - 同时 `lib/passes/register/RegisterSignatureSlots.cpp:494-531`（`floatSlotForLiveMask`）仅在 `abiSlot.SizeBits <= 64` 时按 `liveMask` 收口，对 AArch64 `q0`/`z0`/`v0`（`SizeBits == 128`）在 32/64 位标量活跃掩码下未收口为 `float`/`double`。
+- **修改规格**：
+  1. `RegisterDemandPropagation.cpp` / `RegisterDemandExitSources.cpp` / `RegisterDemandInternal.h`：
+     - 将 `initializeAbiReturnLive` 改为“整型主输出优先；仅当 `!Options.Sound && !isNativeVarArgFunction(function)` 且主整型返回未被注入活跃性（整型列表为空或整型返回被抑制）时，回退调用 `initializeFloatAbiReturnLive(function)`”。
+     - `initializeFloatAbiReturnLive(function)` 规则：
+       - 取 `Abi.FloatOutputsInOrder.front()`；若为空或 `isX87StackRegisterName(slot.UnitName)`（跳过 `ST0`）直接返回；经 `resolveRegisterUnitByName` 找到 `global`。
+       - 检查 `factFor(&function, global)`：`!fact->ExitOnlyNonFloatClobberOrEntry`，且低 32 位满足 `(mayDefined & low32) == low32` 与 `(mayEntry & low32).isZero()`。
+       - 遍历 `ExitNodes[&function]` 中所有覆盖 `global` bit 0（`BitOffset == 0`）的 `notdec.reg.exit` 节点（至少 1 个）：
+         - 任一节点 `BitWidth > 64`（如 128 位向量写）或不是 32/64 位，直接放弃；
+         - 沿 `PHI`/`Select`/`BitCast`/`ZExt`/`Trunc`/`Freeze` 追溯所有叶来源（含深度/循环上限保护与内部 callee 递归查表）：
+           - 任一叶为本函数 `global` 的 `entry`、未知外部/间接调用的 `call_out`、已知非浮点外部调用的 `call_out`、或无实浮点源的内部 callee `call_out`，直接放弃；
+           - 统计“正向标量浮点叶”与“未消费正向标量浮点叶”：正向标量浮点叶包括标量 `float`/`double` 浮点算术（`FAdd`/`FSub`/`FMul`/`FDiv`/`FRem`/`FNeg`）、浮点转换（`UIToFP`/`SIToFP`/`FPExt`/`FPTrunc`）、标量浮点 LLVM intrinsic（`llvm.sqrt`/`fma`/`fabs`/`copysign`/`minnum`/`maxnum`/`minimum`/`maximum`/`floor`/`ceil`/`round`/`trunc`/`rint`/`nearbyint`/`sin`/`cos`/`exp`/`log`/`pow` 的 `float`/`double` 重载）、已知 `Float`/`Double` 返回或显式声明该浮点返回槽的外部原型 `call_out`、以及通过同一判据确证的内部浮点 callee `call_out`；纯常量（`ConstantInt`/`ConstantFP`，如 `NaN`/`0.0`/`1.0`）允许出现在其他分支上但不单独提供正向证据；
+           - 必须至少存在 1 个正向标量浮点叶，且至少存在 1 个**未消费**的正向标量浮点叶（“已消费”指穿透 `bitcast`/`freeze` 后直接作为非 `notdec_stack.native` 内存 `StoreInst` 的值操作数、真实非 boundary `CallBase` 实参、或后续 `FAdd`/`FSub`/`FMul`/`FDiv`/`FRem`/`FPToSI`/`FPToUI` 的操作数；允许被 `FCmpInst` 比较或经 `PHI`/`Select` 汇入 `exit`）。
+       - **32/64 位宽度落点**：若全部 bit-0 出口节点均为 32 位，或（全部正向标量浮点叶均为 32 位 `float` 来源、且所有 bit-0 64 位出口值的高 32 位 `[32:64)` 均为零扩展/常量 0 或入口未写 `mayEntry` 仅低 32 位为 0），则注入 32 位活跃掩码 `rangeMask(width, 0, 32)`；否则若 `(mayEntry & low64).isZero()` 且 `(mayDefined & low64) == low64` 则注入 64 位 `rangeMask(width, 0, 64)`。
+  2. `RegisterSignatureSlots.cpp`（`floatSlotForLiveMask`）：当 `!isX87StackRegisterName(abiSlot.UnitName)` 且 `abiSlot.SizeBits <= 128` 时，若相对槽起点的 `activeBits` 满足 `0 < activeBits <= 64`，将 `slotBits` 收口为 `activeBits`（使 AArch64 128 位 `q0`/`z0`/`v0` 在 32/64 位观察掩码下分别落 `float`/`double`，而 `>64` 位继续回落 `i128`）。
+- **允许修改白名单**：
+  - `lib/passes/register/RegisterDemandInternal.h`
+  - `lib/passes/register/RegisterDemandPropagation.cpp`
+  - `lib/passes/register/RegisterDemandExitSources.cpp`
+  - `lib/passes/register/RegisterSignatureSlots.cpp`
+  - `tests/native_register_demand_test.cpp`
+- **单测与验收规格**：
+  - 正例单测：x86_64 `double` 根函数（含 `pow` / `fmul` + 常量分支）、x86_64 `float` 32 位根函数（`fmul float` 落 `float`）、AArch64 `z0` `double`/`float` 根函数、允许 `fcmp` 比较后返回自身；
+  - 负例单测：整型返回根函数互斥不加 `double`、调未知外部 `void` 根函数保持 `void`、混合路径含 `free()` clobber 保持 `void`、`sqrt` 经 `fmul` 存 RAM 的 `av_bmg_get` 形态保持 `void`、`cos()` 直接存 RAM 的 `FUN_1c876` 形态保持 `void`、128 位 `xorps`/`movups` 向量清零保持 `void`、x87 `ST0` 不触发、`Options.Sound` 不触发；
+  - 真实样本抽检：`ffmpeg-libavutil`（`--start-stage register-interface-rewrite`）确认 `av_display_rotation_get`、`av_bessel_i0`、`FUN_2f790` 恢复 `double`，而 `av_aes_ctr_free`、`av_buffer_default_free`、`av_bmg_get`、`FUN_1c876` 均保持 `void`；
+  - 合流前硬护栏：全量 `clang22` 428 `sem-equiv` 0 例 `EQ→NEQ` 回归。
+
+- **决策项 1 实施、复审与验收结果**：
+  - **独立复审收口**：一轮只读复审捕获 B1（32/64 位落点与 `[32:64)` 分段出口）、B2（`entryHighZero` 反转）、M1（`scalarFloatValueHasConsumingUse` 穿透 PHI/Select + FPExt/FPTrunc + CallIn）、M2–M5（4 处单测假通过）、M6（`floatSlotForLiveMask` 仅对返回槽传 `allowNarrow128=true` 保护 AArch64 参数）、Minor 1–3；二轮只读复审捕获 1 个 Major（新增多值索引 `CallOutsByKey` 解决单值 `CallOuts` map 顺序覆盖）与 2 个 Minor（`ReturnSlots` 优先级与回归测试），全部修复并通过 `native_register_demand_test`、`native_register_interface_test`、`native_register_core_test`。
+  - **真实样本抽检**：`ffmpeg-libavutil`（`--start-stage local-register-ssa`）verify PASS、`reads=37`（零新增读），24 个根函数签名恢复真实 `float`/`double`（`av_display_rotation_get`、`av_bessel_i0`、`FUN_2f550..FUN_2fb10` 恢复 `double`，10 个浮点回调恢复 `float`），`av_aes_ctr_free`/`av_buffer_default_free`/`av_bmg_get`/`FUN_1c876` 全部保持 `void`。
+  - **全量 `clang22` 428 `sem-equiv` 护栏**（`20261229-d1-root-float-clang22-all428-sem-equiv`，428/428 verify OK、`unknown=0`、`audit_reads=289`、`EQ=10,719`、`NEQ=439`）：相对 `20261228-363212e-clang22-all428-item1-sem-equiv`（`NEQ=447`）**0 例 `EQ→NEQ` 回归**（`NEQ` 净降 8 例）。
