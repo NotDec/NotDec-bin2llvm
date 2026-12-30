@@ -3,6 +3,7 @@
 #include "notdec-bin2llvm/abi/NativeExternalPrototype.h"
 
 #include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/STLFunctionalExtras.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Support/JSON.h"
 
@@ -13,6 +14,7 @@
 #include <vector>
 
 namespace llvm {
+class CallBase;
 class Module;
 class raw_ostream;
 } // namespace llvm
@@ -238,6 +240,16 @@ std::optional<NativeConfig> loadNativeConfig(llvm::StringRef Path,
 bool loadNativeSemanticHintsIntoConfig(llvm::StringRef Path,
                                        NativeConfig &Config,
                                        std::string &Error);
+
+// 调用点语义提示的确定性匹配（精确块内 → func_occurrence 跨 stage 锚定 →
+// 无 block 全函数 occurrence → 单调用点唯一回退）。
+const NativeCallsiteHint *findNativeCallsiteHint(
+    const llvm::CallBase &call, llvm::ArrayRef<NativeCallsiteHint> hints);
+
+// 扫描模块内全部调用点，对未命中且 isRelevant(hint) 为真的提示输出 warning。
+void warnUnmatchedNativeCallsiteHints(
+    llvm::Module &module, llvm::ArrayRef<NativeCallsiteHint> hints,
+    llvm::function_ref<bool(const NativeCallsiteHint &)> isRelevant);
 
 // 解析内存里的配置文本（单测用）。ConfigPath 只用于定位相对路径的基准目录
 // 和错误信息，不需要真实存在。

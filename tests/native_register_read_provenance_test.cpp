@@ -296,6 +296,203 @@ bool testHasArgFlowOrAggregation() {
   return true;
 }
 
+// 未知外部符号按符号级去重聚合：同一读到达同一符号多个调用点只计 1 次；
+// 已知 libc 变参（__fprintf_chk）不输出 external_prototype；
+// external_prototype 按 reads desc -> callsites desc -> callee 排序，调用点行按 reads desc 排序。
+bool testExternalPrototypeAggregationAndOrdering() {
+  llvm::LLVMContext context;
+  llvm::Module module("register-read-provenance-external-prototype-test",
+                      context);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  llvm::Function *txInit = llvm::Function::Create(
+      llvm::FunctionType::get(i64, {i64, i64}, false),
+      llvm::GlobalValue::ExternalLinkage, "av_tx_init", module);
+  llvm::Function *mallocFn = llvm::Function::Create(
+      llvm::FunctionType::get(i64, {i64}, false),
+      llvm::GlobalValue::ExternalLinkage, "av_malloc", module);
+  llvm::Function *exprParse = llvm::Function::Create(
+      llvm::FunctionType::get(i64, {i64, i64}, false),
+      llvm::GlobalValue::ExternalLinkage, "av_expr_parse", module);
+  llvm::Function *fmt = llvm::Function::Create(
+      llvm::FunctionType::get(i64, {}, true),
+      llvm::GlobalValue::ExternalLinkage, "__fprintf_chk", module);
+  llvm::Function *fn = llvm::Function::Create(
+      llvm::FunctionType::get(i64, {}, false),
+      llvm::GlobalValue::ExternalLinkage, "ext_proto_fn", module);
+  llvm::IRBuilder<> builder(
+      llvm::BasicBlock::Create(context, "entry", fn));
+  llvm::LoadInst *read1 =
+      createEntryRead(module, rax, builder, "ext_read1");
+  llvm::LoadInst *read2 =
+      createEntryRead(module, rax, builder, "ext_read2");
+  llvm::LoadInst *read3 =
+      createEntryRead(module, rax, builder, "ext_read3");
+  llvm::LoadInst *read4 =
+      createEntryRead(module, rax, builder, "ext_read4");
+  llvm::LoadInst *read5 =
+      createEntryRead(module, rax, builder, "ext_read5");
+  llvm::LoadInst *read6 =
+      createEntryRead(module, rax, builder, "ext_read6");
+  // av_tx_init：两个调用点；read1 命中两者，read2 仅命中第二个 ->
+  // callsites=2, reads=2（read1 去重只计 1 次）。
+  builder.CreateCall(txInit, {read1, builder.getInt64(0)});
+  builder.CreateCall(txInit, {read1, read2});
+  // av_malloc：一个调用点，read3 命中 -> callsites=1, reads=1。
+  builder.CreateCall(mallocFn, {read3});
+  // av_expr_parse：两个调用点均只被 read4 命中 -> callsites=2, reads=1。
+  builder.CreateCall(exprParse, {read4, builder.getInt64(1)});
+  builder.CreateCall(exprParse, {read4, builder.getInt64(2)});
+  // 已知 libc 变参：两个调用点；read5 命中两者，read6 仅命中第二个 ->
+  // 两个 variadic_callsite 行 reads 分别为 1 与 2，且不输出 external_prototype。
+  builder.CreateCall(fmt, {builder.getInt64(0), read5});
+  builder.CreateCall(fmt, {builder.getInt64(0), read5, read6});
+  builder.CreateRet(builder.getInt64(0));
+
+  notdec::bin2llvm::RegisterReadProvenanceAnalysis analysis(module);
+  std::string text;
+  llvm::raw_string_ostream stream(text);
+  analysis.print(stream);
+  const std::string txLine =
+      "    external_prototype callee=av_tx_init callsites=2 reads=2 "
+      "causal=arg_flow\n";
+  const std::string exprLine =
+      "    external_prototype callee=av_expr_parse callsites=2 reads=1 "
+      "causal=arg_flow\n";
+  const std::string mallocLine =
+      "    external_prototype callee=av_malloc callsites=1 reads=1 "
+      "causal=arg_flow\n";
+  const std::string fprintfReads2 =
+      "    variadic_callsite caller=ext_proto_fn block=entry "
+      "callee=__fprintf_chk occurrence=1 reads=2 func_occurrence=1 "
+      "causal=arg_flow\n";
+  const std::string fprintfReads1 =
+      "    variadic_callsite caller=ext_proto_fn block=entry "
+      "callee=__fprintf_chk occurrence=0 reads=1 func_occurrence=0 "
+      "causal=arg_flow\n";
+  if (text.find(txLine) == std::string::npos ||
+      text.find(exprLine) == std::string::npos ||
+      text.find(mallocLine) == std::string::npos ||
+      text.find(fprintfReads2) == std::string::npos ||
+      text.find(fprintfReads1) == std::string::npos) {
+    std::cerr << "external prototype lines missing:\n" << text << "\n";
+    return false;
+  }
+  if (text.find("external_prototype callee=__fprintf_chk") !=
+      std::string::npos) {
+    std::cerr << "known libc variadic emitted external_prototype:\n"
+              << text << "\n";
+    return false;
+  }
+  const size_t txPos = text.find(txLine);
+  const size_t exprPos = text.find(exprLine);
+  const size_t mallocPos = text.find(mallocLine);
+  const size_t fprintf2Pos = text.find(fprintfReads2);
+  const size_t fprintf1Pos = text.find(fprintfReads1);
+  if (!(txPos < exprPos && exprPos < mallocPos && mallocPos < fprintf2Pos &&
+        fprintf2Pos < fprintf1Pos)) {
+    std::cerr << "external prototype / callsite ordering mismatch:\n"
+              << text << "\n";
+    return false;
+  }
+  return true;
+}
+
+// lift/改写内部伪符号（notdec_native_* / notdec_pcode_*）的声明即使未折叠，
+// 也不得作为未知外部原型或变参调用点候选输出，避免误导 Agent 注入原型。
+bool testInternalPseudoSymbolDeclarationsExcludedFromHints() {
+  llvm::LLVMContext context;
+  llvm::Module module("register-read-provenance-pseudo-symbol-test", context);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  llvm::Function *native = llvm::Function::Create(
+      llvm::FunctionType::get(i64, {i64}, false),
+      llvm::GlobalValue::ExternalLinkage, "notdec_native_4dbfd", module);
+  llvm::Function *pcode = llvm::Function::Create(
+      llvm::FunctionType::get(i64, {i64}, true),
+      llvm::GlobalValue::ExternalLinkage, "notdec_pcode_foo", module);
+  llvm::Function *fn = llvm::Function::Create(
+      llvm::FunctionType::get(i64, {}, false),
+      llvm::GlobalValue::ExternalLinkage, "pseudo_symbol_caller", module);
+  llvm::IRBuilder<> builder(
+      llvm::BasicBlock::Create(context, "entry", fn));
+  llvm::LoadInst *read1 =
+      createEntryRead(module, rax, builder, "pseudo_read1");
+  llvm::LoadInst *read2 =
+      createEntryRead(module, rax, builder, "pseudo_read2");
+  builder.CreateCall(native, {read1});
+  builder.CreateCall(pcode, {read2});
+  builder.CreateRet(builder.getInt64(0));
+
+  notdec::bin2llvm::RegisterReadProvenanceAnalysis analysis(module);
+  std::string text;
+  llvm::raw_string_ostream stream(text);
+  analysis.print(stream);
+  if (text.find("external_prototype") != std::string::npos ||
+      text.find("variadic_callsite") != std::string::npos) {
+    std::cerr << "internal pseudo symbol emitted semantic hint:\n"
+              << text << "\n";
+    return false;
+  }
+  return true;
+}
+
+// 同一未知外部符号跨两个 caller 聚合：arg_flow 与 store_before_call 合并后
+// callsites=2、reads=2，causal 取 arg_flow。
+bool testUnknownExternalSymbolCrossCallerAggregation() {
+  llvm::LLVMContext context;
+  llvm::Module module("register-read-provenance-cross-caller-test", context);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  llvm::Function *oracle = llvm::Function::Create(
+      llvm::FunctionType::get(i64, {i64}, false),
+      llvm::GlobalValue::ExternalLinkage, "av_widget_init", module);
+  llvm::Function *mid = llvm::Function::Create(
+      llvm::FunctionType::get(i64, {}, false),
+      llvm::GlobalValue::InternalLinkage, "agg_read_mid", module);
+  llvm::IRBuilder<> midBuilder(
+      llvm::BasicBlock::Create(context, "entry", mid));
+  llvm::LoadInst *midRead =
+      createEntryRead(module, rax, midBuilder, "agg_mid_read");
+  midBuilder.CreateRet(midRead);
+
+  llvm::Function *callerA = llvm::Function::Create(
+      llvm::FunctionType::get(i64, {}, false),
+      llvm::GlobalValue::ExternalLinkage, "agg_caller_a", module);
+  llvm::IRBuilder<> builderA(
+      llvm::BasicBlock::Create(context, "entry", callerA));
+  llvm::LoadInst *readA =
+      createEntryRead(module, rax, builderA, "agg_caller_a_read");
+  builderA.CreateCall(oracle, {readA});
+  builderA.CreateRet(builderA.getInt64(0));
+
+  llvm::Function *callerB = llvm::Function::Create(
+      llvm::FunctionType::get(i64, {}, false),
+      llvm::GlobalValue::ExternalLinkage, "agg_caller_b", module);
+  llvm::IRBuilder<> builderB(
+      llvm::BasicBlock::Create(context, "entry", callerB));
+  llvm::CallInst *midCall = builderB.CreateCall(mid, {});
+  llvm::AllocaInst *slot =
+      builderB.CreateAlloca(i64, nullptr, "agg_slot");
+  builderB.CreateStore(midCall, slot);
+  builderB.CreateCall(oracle, {builderB.getInt64(0)});
+  builderB.CreateRet(builderB.getInt64(0));
+
+  notdec::bin2llvm::RegisterReadProvenanceAnalysis analysis(module);
+  std::string text;
+  llvm::raw_string_ostream stream(text);
+  analysis.print(stream);
+  const std::string expected =
+      "    external_prototype callee=av_widget_init callsites=2 reads=2 "
+      "causal=arg_flow\n";
+  if (text.find(expected) == std::string::npos) {
+    std::cerr << "cross-caller external_prototype aggregation missing:\n"
+              << text << "\n";
+    return false;
+  }
+  return true;
+}
+
 // K > 8192 时默认走 generation-stamped 回退路径；用测试专用阈值覆盖强制
 // 同一模块走位图路径，二者输出必须逐字节一致。
 bool testLargeCandidateSetFallbackMatchesBitmap() {
@@ -308,6 +505,9 @@ bool testLargeCandidateSetFallbackMatchesBitmap() {
   llvm::Function *fmt = llvm::Function::Create(
       llvm::FunctionType::get(i64, {}, true),
       llvm::GlobalValue::ExternalLinkage, "__fprintf_chk", module);
+  llvm::Function *txInit = llvm::Function::Create(
+      llvm::FunctionType::get(i64, {i64, i64}, false),
+      llvm::GlobalValue::ExternalLinkage, "av_tx_init", module);
   llvm::Function *fn = llvm::Function::Create(
       llvm::FunctionType::get(i64, {}, false),
       llvm::GlobalValue::ExternalLinkage, "many_fn", module);
@@ -318,6 +518,9 @@ bool testLargeCandidateSetFallbackMatchesBitmap() {
   for (unsigned i = 0; i < CallCount; ++i) {
     builder.CreateCall(fmt, {builder.getInt64(0), read});
   }
+  // 同一读命中未知外部符号两个调用点：符号级去重后 callsites=2, reads=1。
+  builder.CreateCall(txInit, {builder.getInt64(0), read});
+  builder.CreateCall(txInit, {builder.getInt64(0), read});
   builder.CreateRet(builder.getInt64(0));
 
   notdec::bin2llvm::RegisterReadProvenanceAnalysis analysis(module);
@@ -334,9 +537,13 @@ bool testLargeCandidateSetFallbackMatchesBitmap() {
   const std::string expectedLast =
       "    variadic_callsite caller=many_fn block=entry callee=__fprintf_chk "
       "occurrence=8192 reads=1 func_occurrence=8192 causal=arg_flow\n";
+  const std::string expectedExternal =
+      "    external_prototype callee=av_tx_init callsites=2 reads=1 "
+      "causal=arg_flow\n";
   if (fallbackText != bitmapText ||
       fallbackText.find(expectedLast) == std::string::npos ||
-      countOccurrences(fallbackText, "variadic_callsite ") != CallCount) {
+      countOccurrences(fallbackText, expectedExternal) != 1 ||
+      countOccurrences(fallbackText, "variadic_callsite ") != CallCount + 2) {
     std::cerr << "large candidate fallback/bitmap mismatch: fallback_len="
               << fallbackText.size() << " bitmap_len=" << bitmapText.size()
               << " lines="
@@ -430,6 +637,9 @@ int main() {
   if (!testCausalStoreBeforeCallHint() || !testControlOnlyReadNoHint() ||
       !testLoopSccArgFlowBeatsStoreBeforeCall() ||
       !testMultiPathSameReadCountedOnce() || !testHasArgFlowOrAggregation() ||
+      !testExternalPrototypeAggregationAndOrdering() ||
+      !testInternalPseudoSymbolDeclarationsExcludedFromHints() ||
+      !testUnknownExternalSymbolCrossCallerAggregation() ||
       !testLargeCandidateSetFallbackMatchesBitmap()) {
     return 1;
   }

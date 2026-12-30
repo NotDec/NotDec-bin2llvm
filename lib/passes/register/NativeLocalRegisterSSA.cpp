@@ -2,6 +2,7 @@
 
 #include "RegisterEliminationInternal.h"
 
+#include "notdec-bin2llvm/core/NativePipelineSpec.h"
 #include "notdec-bin2llvm/intrinsics/NativeSysRegIntrinsic.h"
 #include "notdec-bin2llvm/passes/stack/NativeSpillReloadForward.h"
 #include "notdec-bin2llvm/passes/stack/NativeStackCanaryCleanup.h"
@@ -63,164 +64,6 @@ void printLocalTiming(llvm::StringRef what, double seconds) {
   }
 }
 
-// 调用点提示的身份匹配：caller 必须相同；block 非空时还要匹配基本块；
-// indirect=true 只匹配没有直接 callee 的调用，否则 callee 名必须相同。
-bool callsiteHintIdentityMatches(const NativeCallsiteHint &hint,
-                                 const llvm::CallBase &call) {
-  const llvm::Function *function = call.getFunction();
-  if (function == nullptr || hint.Caller != function->getName()) {
-    return false;
-  }
-  if (!hint.Block.empty() &&
-      (call.getParent() == nullptr ||
-       hint.Block != call.getParent()->getName())) {
-    return false;
-  }
-  llvm::Function *callee = call.getCalledFunction();
-  if (hint.Indirect) {
-    return callee == nullptr;
-  }
-  return callee != nullptr && !hint.Callee.empty() &&
-         hint.Callee == callee->getName();
-}
-
-// occurrence 是同一身份（caller/block/indirect 或 callee）下的 0 基序号。
-unsigned callsiteHintOccurrence(const NativeCallsiteHint &hint,
-                                const llvm::CallBase &call) {
-  unsigned occurrence = 0;
-  if (call.getFunction() == nullptr) {
-    return occurrence;
-  }
-  auto matchesBefore = [&](const llvm::Instruction &inst) {
-    if (&inst == &call) {
-      return false;
-    }
-    const auto *candidate = llvm::dyn_cast<llvm::CallBase>(&inst);
-    return candidate != nullptr &&
-           callsiteHintIdentityMatches(hint, *candidate);
-  };
-  if (!hint.Block.empty()) {
-    if (call.getParent() == nullptr) {
-      return occurrence;
-    }
-    for (const llvm::Instruction &inst : *call.getParent()) {
-      if (&inst == &call) {
-        break;
-      }
-      if (matchesBefore(inst)) {
-        ++occurrence;
-      }
-    }
-    return occurrence;
-  }
-  for (const llvm::BasicBlock &block : *call.getFunction()) {
-    for (const llvm::Instruction &inst : block) {
-      if (&inst == &call) {
-        return occurrence;
-      }
-      if (matchesBefore(inst)) {
-        ++occurrence;
-      }
-    }
-  }
-  return occurrence;
-}
-
-const NativeCallsiteHint *findCallsiteHint(
-    const llvm::CallBase &call,
-    llvm::ArrayRef<NativeCallsiteHint> hints) {
-  for (const NativeCallsiteHint &hint : hints) {
-    if (!callsiteHintIdentityMatches(hint, call)) {
-      continue;
-    }
-    if (callsiteHintOccurrence(hint, call) == hint.Occurrence) {
-      return &hint;
-    }
-  }
-  // Stage 稳定回退：hint.Block 非空但 caller 中不存在该名基本块（例如
-  // 块在早期 stage 已合并/重命名）、hint.Occurrence==0、且 caller 内同
-  // (callee/indirect) 身份调用点恰好只有一个时，安全匹配该唯一调用点。
-  // 同 callee 有 >=2 个调用点时绝不回退。
-  const llvm::Function *callerFunction = call.getFunction();
-  if (callerFunction != nullptr) {
-    auto identityIgnoringBlock = [](const NativeCallsiteHint &hint,
-                                    const llvm::CallBase &candidate) {
-      const llvm::Function *function = candidate.getFunction();
-      if (function == nullptr || hint.Caller != function->getName()) {
-        return false;
-      }
-      llvm::Function *callee = candidate.getCalledFunction();
-      if (hint.Indirect) {
-        return callee == nullptr;
-      }
-      return callee != nullptr && !hint.Callee.empty() &&
-             hint.Callee == callee->getName();
-    };
-    for (const NativeCallsiteHint &hint : hints) {
-      if (hint.Block.empty() || hint.Occurrence != 0 ||
-          !identityIgnoringBlock(hint, call)) {
-        continue;
-      }
-      bool blockExists = false;
-      for (const llvm::BasicBlock &block : *callerFunction) {
-        if (block.getName() == hint.Block) {
-          blockExists = true;
-          break;
-        }
-      }
-      if (blockExists) {
-        continue;
-      }
-      unsigned matchingCalls = 0;
-      for (const llvm::Instruction &inst : llvm::instructions(*callerFunction)) {
-        const auto *candidate = llvm::dyn_cast<llvm::CallBase>(&inst);
-        if (candidate != nullptr && identityIgnoringBlock(hint, *candidate)) {
-          ++matchingCalls;
-        }
-      }
-      if (matchingCalls == 1) {
-        return &hint;
-      }
-    }
-  }
-  return nullptr;
-}
-
-// 对关心（Params/Returns/NoReturn）的 hint 在扫描完成后显式告警未匹配者，
-// 避免 stage 间块名失配静默 no-op。
-void warnUnmatchedCallsiteHints(llvm::Module &module,
-                                llvm::ArrayRef<NativeCallsiteHint> hints) {
-  if (hints.empty()) {
-    return;
-  }
-  std::vector<unsigned> matched(hints.size(), 0);
-  for (llvm::Function &function : module) {
-    if (function.isDeclaration()) {
-      continue;
-    }
-    for (llvm::Instruction &inst : llvm::instructions(function)) {
-      auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
-      if (call == nullptr) {
-        continue;
-      }
-      if (const NativeCallsiteHint *hint = findCallsiteHint(*call, hints)) {
-        ++matched[static_cast<size_t>(hint - hints.data())];
-      }
-    }
-  }
-  for (size_t i = 0; i < hints.size(); ++i) {
-    const NativeCallsiteHint &hint = hints[i];
-    if (matched[i] == 0 &&
-        (hint.Params.has_value() || hint.Returns.has_value() ||
-         hint.NoReturn.has_value())) {
-      llvm::errs() << "warning: unmatched callsite semantic hint: caller="
-                   << hint.Caller << " callee=" << hint.Callee
-                   << " block=" << hint.Block
-                   << " occurrence=" << hint.Occurrence << "\n";
-    }
-  }
-}
-
 std::optional<NativeRegisterCallInputSlot>
 callInputSlotForHintParam(const NativeRegisterSlotSpec &spec,
                           const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
@@ -247,7 +90,8 @@ bool truncateCallsiteHintNoReturnCalls(
         if (call == nullptr || call->getNextNode() == nullptr) {
           continue;
         }
-        const NativeCallsiteHint *hint = findCallsiteHint(*call, hints);
+        const NativeCallsiteHint *hint =
+            findNativeCallsiteHint(*call, hints);
         if (hint == nullptr || !hint->NoReturn.has_value() ||
             !*hint->NoReturn) {
           continue;
@@ -282,7 +126,7 @@ void attachCallsiteVarArgHintMetadata(
       if (call == nullptr) {
         continue;
       }
-      const NativeCallsiteHint *hint = findCallsiteHint(*call, hints);
+      const NativeCallsiteHint *hint = findNativeCallsiteHint(*call, hints);
       if (hint == nullptr ||
           (!hint->VarArgIntArgs.has_value() &&
            !hint->VarArgFloatArgs.has_value())) {
@@ -1738,7 +1582,7 @@ void attachCallsiteIndirectReturnHintMetadata(
       if (call == nullptr || call->getCalledFunction() != nullptr) {
         continue;
       }
-      const NativeCallsiteHint *hint = findCallsiteHint(*call, hints);
+      const NativeCallsiteHint *hint = findNativeCallsiteHint(*call, hints);
       if (hint == nullptr || !hint->Indirect || !hint->Returns.has_value()) {
         continue;
       }
@@ -2708,7 +2552,8 @@ void finalizeExternalAndIndirectCallShapes(
       if (call == nullptr) {
         continue;
       }
-      const NativeCallsiteHint *hint = findCallsiteHint(*call, callsiteHints);
+      const NativeCallsiteHint *hint =
+          findNativeCallsiteHint(*call, callsiteHints);
       if (hint == nullptr || !hint->Indirect || !hint->Params.has_value()) {
         continue;
       }
@@ -2723,7 +2568,11 @@ void finalizeExternalAndIndirectCallShapes(
       indirectInputs[call] = std::move(slots);
     }
   }
-  warnUnmatchedCallsiteHints(module, callsiteHints);
+  warnUnmatchedNativeCallsiteHints(
+      module, callsiteHints, [](const NativeCallsiteHint &hint) {
+        return hint.Params.has_value() || hint.Returns.has_value() ||
+               hint.NoReturn.has_value();
+      });
   attachNativeIndirectInputMetadata(module, indirectInputs);
 }
 
@@ -3163,7 +3012,7 @@ runNativeLocalRegisterSSA(llvm::Module &module,
         }
       };
       const NativeCallsiteHint *hint =
-          findCallsiteHint(call, options.CallsiteHints);
+          findNativeCallsiteHint(call, options.CallsiteHints);
       unsigned integerCount = localDefinitionPrefix(integerSlots);
       if (hint != nullptr && hint->VarArgIntArgs.has_value()) {
         const unsigned hinted =

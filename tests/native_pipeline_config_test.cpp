@@ -499,6 +499,100 @@ bool testSemanticHintsMerge(const std::string &Dir) {
   return Ok;
 }
 
+bool testFuncOccurrenceHints(const std::string &Dir) {
+  bool Ok = true;
+  std::string Path = Dir + "/func-occurrence.json";
+  std::string Error;
+  std::string Text = R"({
+    "schema_version": 1,
+    "pipeline": [],
+    "callsites": [
+      {"caller": "FUN_A", "callee": "av_log", "block": "renamed_bb",
+       "occurrence": 2, "func_occurrence": 3, "vararg_int_args": 1}
+    ]
+  })";
+  auto Config = parseText(Text, Path, Error);
+  if (!expect(Config.has_value(), "func_occurrence config parses: " + Error)) {
+    return false;
+  }
+  Ok &= expect(Config->Callsites.size() == 1,
+               "func_occurrence callsite is parsed");
+  if (!Config->Callsites.empty()) {
+    const NativeCallsiteHint &Hint = Config->Callsites[0];
+    Ok &= expect(Hint.FuncOccurrence.has_value() &&
+                     *Hint.FuncOccurrence == 3,
+                 "func_occurrence value is stored");
+    Ok &= expect(Hint.Occurrence == 2 &&
+                     Hint.VarArgIntArgs.has_value() &&
+                     *Hint.VarArgIntArgs == 1,
+                 "other callsite fields coexist with func_occurrence");
+  }
+  std::string Printed = printConfig(*Config);
+  Ok &= expect(contains(Printed, "\"func_occurrence\": 3"),
+               "printed config includes func_occurrence");
+  auto Reparsed = parseText(Printed, Path, Error);
+  if (!expect(Reparsed.has_value(),
+              "printed func_occurrence config re-parses: " + Error)) {
+    return false;
+  }
+  Ok &= expect(printConfig(*Reparsed) == Printed,
+               "func_occurrence print/parse/print is stable");
+  Ok &= expect(Reparsed->Callsites.size() == 1 &&
+                   Reparsed->Callsites[0].FuncOccurrence.has_value() &&
+                   *Reparsed->Callsites[0].FuncOccurrence == 3,
+               "func_occurrence survives roundtrip");
+
+  auto expectBadFuncOccurrence = [&](const std::string &Value,
+                                     const std::string &Label) {
+    std::string BadText =
+        R"({"schema_version": 1, "pipeline": [], "callsites": [
+            {"caller": "F", "callee": "G", "func_occurrence": )" +
+        Value + "}]}";
+    Error.clear();
+    auto Parsed = parseText(BadText, Path, Error);
+    return expect(!Parsed.has_value() && contains(Error, "func_occurrence"),
+                  Label + " (got: " + Error + ")");
+  };
+  Ok &= expectBadFuncOccurrence("-1", "negative func_occurrence is rejected");
+  Ok &= expectBadFuncOccurrence("\"1\"",
+                                "string func_occurrence is rejected");
+  Ok &= expectBadFuncOccurrence("1.5",
+                                "fractional func_occurrence is rejected");
+  Error.clear();
+  {
+    std::string OverflowText =
+        R"({"schema_version": 1, "pipeline": [], "callsites": [
+            {"caller": "F", "callee": "G", "func_occurrence": 4294967296}]})";
+    auto ParsedOverflow = parseText(OverflowText, Path, Error);
+    Ok &= expect(
+        !ParsedOverflow.has_value() &&
+            contains(Error, "func_occurrence") &&
+            contains(Error, "expected unsigned 32-bit integer"),
+        "func_occurrence over unsigned max is rejected (got: " + Error + ")");
+  }
+
+  std::string HintsPath = Dir + "/func-occurrence-hints.json";
+  writeFile(HintsPath, R"({
+    "callsites": [
+      {"caller": "FUN_HINT", "callee": "av_tx_init", "block": "bb_hint",
+       "occurrence": 1, "func_occurrence": 7, "params": ["RDI"]}
+    ]
+  })");
+  NativeConfig MergeConfig;
+  Error.clear();
+  if (!expect(loadNativeSemanticHintsIntoConfig(HintsPath, MergeConfig,
+                                                Error),
+              "func_occurrence semantic hints load: " + Error)) {
+    return false;
+  }
+  Ok &= expect(MergeConfig.Callsites.size() == 1 &&
+                   MergeConfig.Callsites[0].FuncOccurrence.has_value() &&
+                   *MergeConfig.Callsites[0].FuncOccurrence == 7 &&
+                   MergeConfig.Callsites[0].Occurrence == 1,
+               "func_occurrence is merged from semantic hints");
+  return Ok;
+}
+
 } // namespace
 
 int main() {
@@ -512,6 +606,7 @@ int main() {
   Ok &= testThreeStageExternalPrototypePaths(Dir);
   Ok &= testInlinePrototypesAndCallsites(Dir);
   Ok &= testSemanticHintsMerge(Dir);
+  Ok &= testFuncOccurrenceHints(Dir);
   std::filesystem::remove_all(Dir);
   if (!Ok) {
     return EXIT_FAILURE;

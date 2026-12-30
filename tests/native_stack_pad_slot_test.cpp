@@ -16,10 +16,15 @@
 
 #include "llvm/ADT/APInt.h"
 
+#include <cstdio>
 #include <cstdlib>
+#include <fstream>
+#include <functional>
 #include <iostream>
+#include <iterator>
 #include <optional>
 #include <string>
+#include <unistd.h>
 
 namespace {
 
@@ -4143,6 +4148,194 @@ void testHintedVarArgMissingBlockAmbiguousKept() {
                            /*secondSameCalleeCall=*/true);
 }
 
+std::string capturePadStderr(const std::function<void()> &fn) {
+  llvm::errs().flush();
+  std::fflush(stderr);
+  int saved = dup(STDERR_FILENO);
+  char path[] = "/tmp/notdec-stack-pad-stderr-XXXXXX";
+  int fd = mkstemp(path);
+  if (saved < 0 || fd < 0) {
+    if (saved >= 0) {
+      close(saved);
+    }
+    if (fd >= 0) {
+      close(fd);
+    }
+    fn();
+    return std::string();
+  }
+  dup2(fd, STDERR_FILENO);
+  fn();
+  llvm::errs().flush();
+  std::fflush(stderr);
+  dup2(saved, STDERR_FILENO);
+  close(saved);
+  close(fd);
+  std::ifstream input(path);
+  std::string text((std::istreambuf_iterator<char>(input)),
+                   std::istreambuf_iterator<char>());
+  input.close();
+  unlink(path);
+  return text;
+}
+
+// 同一 caller 内两个同 callee 调用点，hint 的旧 block 名已漂移：
+// 正例仅靠 func_occurrence=1 精确命中第 2 个调用点而不误伤第 1 个；
+// 负例 func_occurrence 越界不匹配并触发带 func_occurrence 的 unmatched 告警。
+void checkHintedVarArgFuncOccurrenceCase(
+    const notdec::bin2llvm::NativeCallsiteHint &hint, bool expectSecondMatched,
+    bool expectUnmatchedWarning, const std::string &label) {
+  llvm::LLVMContext context;
+  llvm::Module module("stack-pad-slot-hinted-func-occurrence", context);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *rcx = createRegisterGlobal(module, "RCX");
+  (void)createRegisterGlobal(module, "RDI");
+  (void)createRegisterGlobal(module, "RAX");
+  attachAbi(module);
+  llvm::Function *extSetup = declareExternalVoid(module, "ext_setup");
+  llvm::Function *snprintf = declareExternalVoid(module, "__snprintf_chk");
+
+  auto *type =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), false);
+  llvm::Function *caller = llvm::Function::Create(
+      type, llvm::GlobalValue::InternalLinkage, "hinted_vararg_caller",
+      module);
+  llvm::BasicBlock *entry = llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::BasicBlock *localWrite1 =
+      llvm::BasicBlock::Create(context, "local_write_1", caller);
+  llvm::BasicBlock *extClobber1 =
+      llvm::BasicBlock::Create(context, "ext_clobber_1", caller);
+  llvm::BasicBlock *join1 =
+      llvm::BasicBlock::Create(context, "join_1", caller);
+  llvm::BasicBlock *localWrite2 =
+      llvm::BasicBlock::Create(context, "local_write_2", caller);
+  llvm::BasicBlock *extClobber2 =
+      llvm::BasicBlock::Create(context, "ext_clobber_2", caller);
+  llvm::BasicBlock *join2 =
+      llvm::BasicBlock::Create(context, "join_2", caller);
+
+  llvm::IRBuilder<> builder(entry);
+  builder.CreateCondBr(builder.getInt1(true), localWrite1, extClobber1);
+  builder.SetInsertPoint(localWrite1);
+  builder.CreateStore(builder.getInt64(42), rcx);
+  builder.CreateBr(join1);
+  builder.SetInsertPoint(extClobber1);
+  builder.CreateCall(extSetup);
+  builder.CreateBr(join1);
+  builder.SetInsertPoint(join1);
+  auto emitCall = [&]() {
+    pushRegister(builder, rsp, rcx);
+    pushConstant(builder, rsp, 0);
+    pushConstant(builder, rsp, 1);
+    pushConstant(builder, rsp, 2);
+    llvm::CallInst *call = builder.CreateCall(snprintf);
+    addStackPointer(builder, rsp, 32);
+    return call;
+  };
+  llvm::CallInst *firstCall = emitCall();
+  builder.CreateCondBr(builder.getInt1(true), localWrite2, extClobber2);
+  builder.SetInsertPoint(localWrite2);
+  builder.CreateStore(builder.getInt64(42), rcx);
+  builder.CreateBr(join2);
+  builder.SetInsertPoint(extClobber2);
+  builder.CreateCall(extSetup);
+  builder.CreateBr(join2);
+  builder.SetInsertPoint(join2);
+  (void)emitCall();
+  builder.CreateRetVoid();
+
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        label + ": module verifies before the pass");
+  notdec::bin2llvm::NativeStackPadSlotOptions options;
+  options.Rewrite = true;
+  options.CallsiteHints = {hint};
+  (void)notdec::bin2llvm::runNativeFramePointerFold(module);
+  notdec::bin2llvm::NativeStackPadSlotSummary summary;
+  std::string warnings = capturePadStderr([&] {
+    summary = notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
+  });
+
+  size_t loadsBeforeFirst = 0;
+  size_t loadsAfterFirst = 0;
+  bool seenFirstCall = false;
+  for (llvm::Instruction &inst : llvm::instructions(*caller)) {
+    if (&inst == firstCall) {
+      seenFirstCall = true;
+      continue;
+    }
+    auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst);
+    if (load == nullptr ||
+        load->getPointerOperand()->stripPointerCasts() != rcx) {
+      continue;
+    }
+    if (seenFirstCall) {
+      ++loadsAfterFirst;
+    } else {
+      ++loadsBeforeFirst;
+    }
+  }
+  check(summary.ClobberedPadPushesRewritten == (expectSecondMatched ? 1 : 0),
+        label + ": only func_occurrence matched callsite pad is rewritten");
+  check(loadsBeforeFirst == 1 && loadsAfterFirst == (expectSecondMatched ? 0 : 1),
+        label + ": first callsite pad is preserved and second matched only");
+  const std::string warningNeedle =
+      "warning: unmatched callsite semantic hint: caller=hinted_vararg_caller "
+      "callee=__snprintf_chk block=renamed_block occurrence=0 "
+      "func_occurrence=99";
+  if (expectUnmatchedWarning) {
+    check(warnings.find(warningNeedle) != std::string::npos,
+          label + ": unmatched warning includes func_occurrence (got: " +
+              warnings + ")");
+  } else {
+    check(warnings.find("warning: unmatched callsite semantic hint") ==
+              std::string::npos,
+          label + ": matched func_occurrence emits no unmatched warning");
+  }
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        label + ": module verifies after the pass");
+}
+
+void testHintedVarArgFuncOccurrenceDriftMatchesSecond() {
+  notdec::bin2llvm::NativeCallsiteHint hint;
+  hint.Caller = "hinted_vararg_caller";
+  hint.Callee = "__snprintf_chk";
+  hint.Block = "renamed_block";
+  hint.Occurrence = 0;
+  hint.FuncOccurrence = 1;
+  hint.StackArgBytes = 24;
+  checkHintedVarArgFuncOccurrenceCase(
+      hint, /*expectSecondMatched=*/true, /*expectUnmatchedWarning=*/false,
+      "hinted vararg func_occurrence=1 drift matches second");
+}
+
+void testHintedVarArgFuncOccurrenceOutOfRangeWarns() {
+  notdec::bin2llvm::NativeCallsiteHint hint;
+  hint.Caller = "hinted_vararg_caller";
+  hint.Callee = "__snprintf_chk";
+  hint.Block = "renamed_block";
+  hint.Occurrence = 0;
+  hint.FuncOccurrence = 99;
+  hint.StackArgBytes = 24;
+  checkHintedVarArgFuncOccurrenceCase(
+      hint, /*expectSecondMatched=*/false, /*expectUnmatchedWarning=*/true,
+      "hinted vararg func_occurrence=99 out of range warns");
+}
+
+// block 仍精确命中第 1 个调用点但 func_occurrence 指向第 2 个调用点：
+// 两者冲突时以稳定的 func_occurrence 为准，避免同名块复用误伤第 1 个点。
+void testHintedVarArgBlockConflictFuncOccurrenceWins() {
+  notdec::bin2llvm::NativeCallsiteHint hint;
+  hint.Caller = "hinted_vararg_caller";
+  hint.Callee = "__snprintf_chk";
+  hint.Block = "join_1";
+  hint.Occurrence = 0;
+  hint.FuncOccurrence = 1;
+  hint.StackArgBytes = 24;
+  checkHintedVarArgFuncOccurrenceCase(
+      hint, /*expectSecondMatched=*/true, /*expectUnmatchedWarning=*/false,
+      "hinted vararg block/function occurrence conflict func_occurrence wins");
+}
+
 // ---------------------------------------------------------------------------
 // fp80 双 push 回收 pop 之后的死活判定（isRegisterDeadAfter 穿透）：
 // 形态为 2×push(共享 load @R8) + store i80 + call ext_setup + pop %TEST
@@ -6962,6 +7155,9 @@ int main() {
   testHintedVarArgWrongStackBytesKept();
   testHintedVarArgMissingBlockFallbackElidesPad();
   testHintedVarArgMissingBlockAmbiguousKept();
+  testHintedVarArgFuncOccurrenceDriftMatchesSecond();
+  testHintedVarArgFuncOccurrenceOutOfRangeWarns();
+  testHintedVarArgBlockConflictFuncOccurrenceWins();
   testFp80DeadAfterLargeLeafElided();
   testFp80DeadAfterVarargHintZeroElided();
   testFp80DeadAfterVarargHintOneKept();

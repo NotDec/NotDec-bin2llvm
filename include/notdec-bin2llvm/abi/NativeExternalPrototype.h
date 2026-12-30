@@ -33,6 +33,7 @@ struct NativeCallsiteHint {
   std::string Block;
   bool Indirect = false;
   unsigned Occurrence = 0;
+  std::optional<unsigned> FuncOccurrence;
   std::optional<unsigned> VarArgIntArgs;
   std::optional<unsigned> VarArgFloatArgs;
   // 该调用点栈实参区精确字节数 D（须为 8 的倍数，未填时由

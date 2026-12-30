@@ -1,5 +1,7 @@
 #include "RegisterDemandInternal.h"
 
+#include "notdec-bin2llvm/core/NativePipelineSpec.h"
+
 namespace notdec::bin2llvm {
 
 namespace demand_detail {
@@ -218,120 +220,10 @@ readCallsiteVarArgHint(const llvm::CallBase &call) {
   return counts;
 }
 
-bool callsiteHintIdentityMatches(const NativeCallsiteHint &hint,
-                                 const llvm::CallBase &call) {
-  const llvm::Function *function = call.getFunction();
-  if (function == nullptr || hint.Caller != function->getName()) {
-    return false;
-  }
-  if (!hint.Block.empty() &&
-      (call.getParent() == nullptr ||
-       hint.Block != call.getParent()->getName())) {
-    return false;
-  }
-  llvm::Function *callee = call.getCalledFunction();
-  if (hint.Indirect) {
-    return callee == nullptr;
-  }
-  return callee != nullptr && !hint.Callee.empty() &&
-         hint.Callee == callee->getName();
-}
-
-unsigned callsiteHintOccurrence(const NativeCallsiteHint &hint,
-                                const llvm::CallBase &call) {
-  unsigned occurrence = 0;
-  if (call.getFunction() == nullptr) {
-    return occurrence;
-  }
-  auto matchesBefore = [&](const llvm::Instruction &inst) {
-    if (&inst == &call) {
-      return false;
-    }
-    const auto *candidate = llvm::dyn_cast<llvm::CallBase>(&inst);
-    return candidate != nullptr &&
-           callsiteHintIdentityMatches(hint, *candidate);
-  };
-  if (!hint.Block.empty()) {
-    if (call.getParent() == nullptr) {
-      return occurrence;
-    }
-    for (const llvm::Instruction &inst : *call.getParent()) {
-      if (&inst == &call) {
-        break;
-      }
-      if (matchesBefore(inst)) {
-        ++occurrence;
-      }
-    }
-    return occurrence;
-  }
-  for (const llvm::BasicBlock &block : *call.getFunction()) {
-    for (const llvm::Instruction &inst : block) {
-      if (&inst == &call) {
-        return occurrence;
-      }
-      if (matchesBefore(inst)) {
-        ++occurrence;
-      }
-    }
-  }
-  return occurrence;
-}
-
 const NativeCallsiteHint *findCallsiteHint(
     const llvm::CallBase &call,
     llvm::ArrayRef<NativeCallsiteHint> hints) {
-  for (const NativeCallsiteHint &hint : hints) {
-    if (!callsiteHintIdentityMatches(hint, call)) {
-      continue;
-    }
-    if (callsiteHintOccurrence(hint, call) == hint.Occurrence) {
-      return &hint;
-    }
-  }
-  const llvm::Function *callerFunction = call.getFunction();
-  if (callerFunction != nullptr) {
-    auto identityIgnoringBlock = [](const NativeCallsiteHint &hint,
-                                    const llvm::CallBase &candidate) {
-      const llvm::Function *function = candidate.getFunction();
-      if (function == nullptr || hint.Caller != function->getName()) {
-        return false;
-      }
-      llvm::Function *callee = candidate.getCalledFunction();
-      if (hint.Indirect) {
-        return callee == nullptr;
-      }
-      return callee != nullptr && !hint.Callee.empty() &&
-             hint.Callee == callee->getName();
-    };
-    for (const NativeCallsiteHint &hint : hints) {
-      if (hint.Block.empty() || hint.Occurrence != 0 ||
-          !identityIgnoringBlock(hint, call)) {
-        continue;
-      }
-      bool blockExists = false;
-      for (const llvm::BasicBlock &block : *callerFunction) {
-        if (block.getName() == hint.Block) {
-          blockExists = true;
-          break;
-        }
-      }
-      if (blockExists) {
-        continue;
-      }
-      unsigned matchingCalls = 0;
-      for (const llvm::Instruction &inst : llvm::instructions(*callerFunction)) {
-        const auto *candidate = llvm::dyn_cast<llvm::CallBase>(&inst);
-        if (candidate != nullptr && identityIgnoringBlock(hint, *candidate)) {
-          ++matchingCalls;
-        }
-      }
-      if (matchingCalls == 1) {
-        return &hint;
-      }
-    }
-  }
-  return nullptr;
+  return findNativeCallsiteHint(call, hints);
 }
 
 

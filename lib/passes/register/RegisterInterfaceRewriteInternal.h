@@ -97,10 +97,6 @@ void runInterfaceSimplification(llvm::Module &module);
 void removeCallsiteStackPointerOffsetMetadata(llvm::Module &module);
 void removeCallsiteVarArgHintMetadata(llvm::Module &module);
 
-bool callsiteHintIdentityMatches(const NativeCallsiteHint &hint,
-                                 const llvm::CallBase &call);
-unsigned callsiteHintOccurrence(const NativeCallsiteHint &hint,
-                                const llvm::CallBase &call);
 const NativeCallsiteHint *findCallsiteHint(
     const llvm::CallBase &call,
     llvm::ArrayRef<NativeCallsiteHint> hints);

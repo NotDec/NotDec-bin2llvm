@@ -48,6 +48,12 @@ bool isRegisterGlobal(const llvm::Value *value) {
   return global != nullptr && global->getMetadata("notdec.register") != nullptr;
 }
 
+bool isInternalPseudoSymbol(llvm::StringRef name) {
+  return name.starts_with("notdec.") || name.starts_with("llvm.") ||
+         name.starts_with("notdec_native_") ||
+         name.starts_with("notdec_pcode_");
+}
+
 std::string metadataField(const llvm::MDNode *node, llvm::StringRef key) {
   if (node == nullptr) {
     return "";
@@ -1115,7 +1121,7 @@ void RegisterReadProvenanceAnalysis::print(llvm::raw_ostream &os) const {
       }
       const llvm::StringRef name = callee->getName();
       bool result = false;
-      if (!name.starts_with("notdec.") && !name.starts_with("llvm.")) {
+      if (!isInternalPseudoSymbol(name)) {
         if (callee->isVarArg()) {
           result = true;
         } else {
@@ -1144,6 +1150,7 @@ void RegisterReadProvenanceAnalysis::print(llvm::raw_ostream &os) const {
       auto isStoreCandidate = [&](const llvm::CallBase &candidate) {
         const llvm::Function *callee = candidate.getCalledFunction();
         if (callee != nullptr &&
+            !isInternalPseudoSymbol(callee->getName()) &&
             (isVariadicOrUnknownExternal(candidate) || callee->isVarArg())) {
           return true;
         }
@@ -1205,10 +1212,40 @@ void RegisterReadProvenanceAnalysis::print(llvm::raw_ostream &os) const {
       bool HasArgFlow = false;
     };
     std::map<HintKey, HintAggregate> hintCandidates;
+    struct ExternalSymbolAggregate {
+      uint64_t Reads = 0;
+      unsigned Callsites = 0;
+      bool HasArgFlow = false;
+      uint64_t LastReadStamp = 0;
+      std::set<unsigned> CallsiteIds;
+    };
+    std::map<std::string, ExternalSymbolAggregate> externalSymbols;
     struct CallMeta {
       HintKey Key;
       unsigned FuncOccurrence = 0;
       bool Skip = true;
+      std::string ExternalSymbol;
+    };
+    llvm::DenseMap<const llvm::Function *, std::string>
+        unknownExternalSymbolCache;
+    auto lookupUnknownExternalSymbol =
+        [&](const llvm::Function *callee) -> const std::string & {
+      auto found = unknownExternalSymbolCache.find(callee);
+      if (found != unknownExternalSymbolCache.end()) {
+        return found->second;
+      }
+      std::string symbol;
+      if (callee != nullptr && callee->isDeclaration()) {
+        const llvm::StringRef name = callee->getName();
+        if (!isInternalPseudoSymbol(name) &&
+            lookupNativeExternalPrototype(defaultNativeExternalPrototypes(),
+                                          name) == nullptr) {
+          symbol = name.str();
+        }
+      }
+      auto inserted = unknownExternalSymbolCache.insert(
+          std::make_pair(callee, std::move(symbol)));
+      return inserted.first->second;
     };
     auto getCallId = [&](llvm::DenseMap<const llvm::CallBase *, unsigned> &ids,
                          std::vector<const llvm::CallBase *> &calls,
@@ -1245,8 +1282,7 @@ void RegisterReadProvenanceAnalysis::print(llvm::raw_ostream &os) const {
             if (!call->isInlineAsm()) {
               isArgFlowCandidate = true;
             }
-          } else if (callee->getName().starts_with("llvm.") ||
-                     callee->getName().starts_with("notdec.")) {
+          } else if (isInternalPseudoSymbol(callee->getName())) {
             // intrinsic / notdec 边界不作语义覆盖候选。
           } else if (callee->isDeclaration() ||
                      isExternallyVisibleInterface(*callee)) {
@@ -1339,10 +1375,14 @@ void RegisterReadProvenanceAnalysis::print(llvm::raw_ostream &os) const {
                     : call->getParent()->getName().str(),
                 indirect ? std::string() : callee->getName().str(),
                 blockOccurrence, indirect};
+            if (callee != nullptr) {
+              meta.ExternalSymbol = lookupUnknownExternalSymbol(callee);
+            }
           }
         }
       }
-      auto recordAggregate = [&](unsigned callId, CausalKind kind) {
+      auto recordAggregate = [&](unsigned callId, CausalKind kind,
+                                 uint64_t readStamp) {
         const CallMeta &meta = callMetas[callId];
         if (meta.Skip) {
           return;
@@ -1354,6 +1394,20 @@ void RegisterReadProvenanceAnalysis::print(llvm::raw_ostream &os) const {
         ++aggregate.Reads;
         if (kind == CausalKind::ArgFlow) {
           aggregate.HasArgFlow = true;
+        }
+        if (!meta.ExternalSymbol.empty()) {
+          ExternalSymbolAggregate &symbol =
+              externalSymbols[meta.ExternalSymbol];
+          if (symbol.CallsiteIds.insert(callId).second) {
+            ++symbol.Callsites;
+          }
+          if (symbol.LastReadStamp != readStamp) {
+            symbol.LastReadStamp = readStamp;
+            ++symbol.Reads;
+          }
+          if (kind == CausalKind::ArgFlow) {
+            symbol.HasArgFlow = true;
+          }
         }
       };
       // 位图阈值默认 8192；环境变量仅供单测强制覆盖以验证两条实现路径一致。
@@ -1368,6 +1422,7 @@ void RegisterReadProvenanceAnalysis::print(llvm::raw_ostream &os) const {
           bitmapLimit = static_cast<unsigned>(parsed);
         }
       }
+      uint64_t readStamp = 0;
       if (candidateCount <= bitmapLimit) {
         // 迭代式 Tarjan（无递归）求 SCC；节点弹出顺序即 SCC 凝缩 DAG 的
         // 逆拓扑序（子 SCC 先于父 SCC 完成），据此做按位 OR 传播。
@@ -1486,6 +1541,7 @@ void RegisterReadProvenanceAnalysis::print(llvm::raw_ostream &os) const {
               startIt->second >= nodeCount) {
             continue;
           }
+          ++readStamp;
           const unsigned s = sccId[startIt->second];
           const size_t row = static_cast<size_t>(s) * words;
           for (size_t word = 0; word < words; ++word) {
@@ -1496,7 +1552,7 @@ void RegisterReadProvenanceAnalysis::print(llvm::raw_ostream &os) const {
               const unsigned callId =
                   static_cast<unsigned>(word * 64 + bit);
               if (callId < candidateCount) {
-                recordAggregate(callId, CausalKind::ArgFlow);
+                recordAggregate(callId, CausalKind::ArgFlow, readStamp);
               }
               bits &= bits - 1;
             }
@@ -1510,7 +1566,8 @@ void RegisterReadProvenanceAnalysis::print(llvm::raw_ostream &os) const {
               const unsigned callId =
                   static_cast<unsigned>(word * 64 + bit);
               if (callId < candidateCount) {
-                recordAggregate(callId, CausalKind::StoreBeforeCall);
+                recordAggregate(callId, CausalKind::StoreBeforeCall,
+                                readStamp);
               }
               bits &= bits - 1;
             }
@@ -1534,6 +1591,7 @@ void RegisterReadProvenanceAnalysis::print(llvm::raw_ostream &os) const {
               startIt->second >= nodeCount) {
             continue;
           }
+          ++readStamp;
           ++nodeGeneration;
           if (nodeGeneration == 0) {
             std::fill(nodeVisitStamp.begin(), nodeVisitStamp.end(), 0);
@@ -1581,14 +1639,52 @@ void RegisterReadProvenanceAnalysis::print(llvm::raw_ostream &os) const {
             recordAggregate(
                 callId, callKind[callId] != 0
                             ? CausalKind::ArgFlow
-                            : CausalKind::StoreBeforeCall);
+                            : CausalKind::StoreBeforeCall,
+                readStamp);
           }
         }
       }
     }
-    if (!hintCandidates.empty()) {
+    if (!externalSymbols.empty() || !hintCandidates.empty()) {
       os << "  semantic override hints:\n";
-      for (const auto &[key, aggregate] : hintCandidates) {
+      std::vector<const std::pair<const std::string, ExternalSymbolAggregate> *>
+          orderedSymbols;
+      for (const auto &entry : externalSymbols) {
+        orderedSymbols.push_back(&entry);
+      }
+      std::sort(orderedSymbols.begin(), orderedSymbols.end(),
+                [](const auto *lhs, const auto *rhs) {
+                  if (lhs->second.Reads != rhs->second.Reads) {
+                    return lhs->second.Reads > rhs->second.Reads;
+                  }
+                  if (lhs->second.Callsites != rhs->second.Callsites) {
+                    return lhs->second.Callsites > rhs->second.Callsites;
+                  }
+                  return lhs->first < rhs->first;
+                });
+      for (const auto *entry : orderedSymbols) {
+        const ExternalSymbolAggregate &aggregate = entry->second;
+        const char *causal =
+            aggregate.HasArgFlow ? "arg_flow" : "store_before_call";
+        os << "    external_prototype callee=" << entry->first
+           << " callsites=" << aggregate.Callsites
+           << " reads=" << aggregate.Reads << " causal=" << causal << "\n";
+      }
+      std::vector<const std::pair<const HintKey, HintAggregate> *>
+          orderedHints;
+      for (const auto &entry : hintCandidates) {
+        orderedHints.push_back(&entry);
+      }
+      std::sort(orderedHints.begin(), orderedHints.end(),
+                [](const auto *lhs, const auto *rhs) {
+                  if (lhs->second.Reads != rhs->second.Reads) {
+                    return lhs->second.Reads > rhs->second.Reads;
+                  }
+                  return lhs->first < rhs->first;
+                });
+      for (const auto *entry : orderedHints) {
+        const HintKey &key = entry->first;
+        const HintAggregate &aggregate = entry->second;
         const char *causal =
             aggregate.HasArgFlow ? "arg_flow" : "store_before_call";
         if (std::get<4>(key)) {

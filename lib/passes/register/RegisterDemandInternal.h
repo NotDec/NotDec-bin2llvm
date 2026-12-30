@@ -91,10 +91,6 @@ struct CallsiteVarArgHintCounts {
 
 std::optional<CallsiteVarArgHintCounts>
 readCallsiteVarArgHint(const llvm::CallBase &call);
-bool callsiteHintIdentityMatches(const NativeCallsiteHint &hint,
-                                 const llvm::CallBase &call);
-unsigned callsiteHintOccurrence(const NativeCallsiteHint &hint,
-                                const llvm::CallBase &call);
 const NativeCallsiteHint *
 findCallsiteHint(const llvm::CallBase &call,
                  llvm::ArrayRef<NativeCallsiteHint> hints);

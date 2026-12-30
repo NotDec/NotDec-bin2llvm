@@ -4,6 +4,8 @@
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/Support/FormatVariadic.h"
 #include "llvm/IR/Function.h"
+#include "llvm/IR/InstIterator.h"
+#include "llvm/IR/Instructions.h"
 #include "llvm/IR/Metadata.h"
 #include "llvm/IR/Module.h"
 #include "llvm/Support/JSON.h"
@@ -15,6 +17,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <iterator>
+#include <limits>
 #include <string>
 #include <system_error>
 #include <utility>
@@ -78,6 +81,10 @@ bool readUnsigned(const Object &Obj, StringRef Key, unsigned &Out,
   if (!Parsed || *Parsed < 0) {
     return fail(Error, joinPath(Path, Key), "expected non-negative integer");
   }
+  if (*Parsed > static_cast<int64_t>(std::numeric_limits<unsigned>::max())) {
+    return fail(Error, joinPath(Path, Key),
+                "expected unsigned 32-bit integer");
+  }
   Out = static_cast<unsigned>(*Parsed);
   return true;
 }
@@ -92,6 +99,10 @@ bool readOptionalUnsigned(const Object &Obj, StringRef Key,
   std::optional<int64_t> Parsed = V->getAsInteger();
   if (!Parsed || *Parsed < 0) {
     return fail(Error, joinPath(Path, Key), "expected non-negative integer");
+  }
+  if (*Parsed > static_cast<int64_t>(std::numeric_limits<unsigned>::max())) {
+    return fail(Error, joinPath(Path, Key),
+                "expected unsigned 32-bit integer");
   }
   Out = static_cast<unsigned>(*Parsed);
   return true;
@@ -353,8 +364,8 @@ bool parseCallsiteHint(const Value &V, StringRef Path, NativeCallsiteHint &Out,
   }
   if (!checkKeys(*Item,
                  {"caller", "callee", "block", "indirect", "occurrence",
-                  "vararg_int_args", "vararg_float_args", "stack_arg_bytes",
-                  "params", "returns", "noreturn"},
+                  "func_occurrence", "vararg_int_args", "vararg_float_args",
+                  "stack_arg_bytes", "params", "returns", "noreturn"},
                  Path, Error)) {
     return false;
   }
@@ -363,6 +374,8 @@ bool parseCallsiteHint(const Value &V, StringRef Path, NativeCallsiteHint &Out,
       !readString(*Item, "block", Out.Block, Path, Error) ||
       !readBool(*Item, "indirect", Out.Indirect, Path, Error) ||
       !readUnsigned(*Item, "occurrence", Out.Occurrence, Path, Error) ||
+      !readOptionalUnsigned(*Item, "func_occurrence", Out.FuncOccurrence, Path,
+                            Error) ||
       !readOptionalUnsigned(*Item, "vararg_int_args", Out.VarArgIntArgs, Path,
                             Error) ||
       !readOptionalUnsigned(*Item, "vararg_float_args", Out.VarArgFloatArgs,
@@ -1342,6 +1355,9 @@ Object callsiteHintToJson(const NativeCallsiteHint &Hint) {
   if (Hint.Occurrence != 0) {
     Out["occurrence"] = static_cast<int64_t>(Hint.Occurrence);
   }
+  if (Hint.FuncOccurrence) {
+    Out["func_occurrence"] = static_cast<int64_t>(*Hint.FuncOccurrence);
+  }
   if (Hint.VarArgIntArgs) {
     Out["vararg_int_args"] = static_cast<int64_t>(*Hint.VarArgIntArgs);
   }
@@ -1363,7 +1379,176 @@ Object callsiteHintToJson(const NativeCallsiteHint &Hint) {
   return Out;
 }
 
+// --- 调用点语义提示统一匹配 ------------------------------------------------
+
+bool callsiteHintIdentityMatches(const NativeCallsiteHint &Hint,
+                                 const llvm::CallBase &Call) {
+  const llvm::Function *Function = Call.getFunction();
+  if (Function == nullptr || Hint.Caller != Function->getName()) {
+    return false;
+  }
+  llvm::Function *Callee = Call.getCalledFunction();
+  if (Hint.Indirect) {
+    return Callee == nullptr && !Call.isInlineAsm();
+  }
+  return Callee != nullptr && !Hint.Callee.empty() &&
+         Callee->getName() == Hint.Callee;
+}
+
+unsigned callsiteBlockOccurrence(const NativeCallsiteHint &Hint,
+                                 const llvm::CallBase &Call) {
+  unsigned Occurrence = 0;
+  const llvm::BasicBlock *Block = Call.getParent();
+  if (Block == nullptr) {
+    return Occurrence;
+  }
+  for (const llvm::Instruction &Inst : *Block) {
+    if (&Inst == &Call) {
+      break;
+    }
+    const auto *Candidate = llvm::dyn_cast<llvm::CallBase>(&Inst);
+    if (Candidate != nullptr &&
+        callsiteHintIdentityMatches(Hint, *Candidate)) {
+      ++Occurrence;
+    }
+  }
+  return Occurrence;
+}
+
+unsigned callsiteFunctionOccurrence(const NativeCallsiteHint &Hint,
+                                    const llvm::CallBase &Call) {
+  unsigned Occurrence = 0;
+  const llvm::Function *Function = Call.getFunction();
+  if (Function == nullptr) {
+    return Occurrence;
+  }
+  for (const llvm::BasicBlock &Block : *Function) {
+    for (const llvm::Instruction &Inst : Block) {
+      if (&Inst == &Call) {
+        return Occurrence;
+      }
+      const auto *Candidate = llvm::dyn_cast<llvm::CallBase>(&Inst);
+      if (Candidate != nullptr &&
+          callsiteHintIdentityMatches(Hint, *Candidate)) {
+        ++Occurrence;
+      }
+    }
+  }
+  return Occurrence;
+}
+
 } // namespace
+
+const NativeCallsiteHint *findNativeCallsiteHint(
+    const llvm::CallBase &Call, llvm::ArrayRef<NativeCallsiteHint> Hints) {
+  // 优先级 1：精确块内匹配；同时携带 func_occurrence 时两者必须一致。
+  for (const NativeCallsiteHint &Hint : Hints) {
+    if (Hint.Block.empty() || Call.getParent() == nullptr ||
+        Call.getParent()->getName() != Hint.Block ||
+        !callsiteHintIdentityMatches(Hint, Call)) {
+      continue;
+    }
+    if (Hint.FuncOccurrence.has_value() &&
+        callsiteFunctionOccurrence(Hint, Call) != *Hint.FuncOccurrence) {
+      continue;
+    }
+    if (callsiteBlockOccurrence(Hint, Call) == Hint.Occurrence) {
+      return &Hint;
+    }
+  }
+  const llvm::Function *CallerFunction = Call.getFunction();
+  if (CallerFunction == nullptr) {
+    return nullptr;
+  }
+  // 优先级 2：func_occurrence 跨 stage 全函数稳定锚定。若 block 名已合并或
+  // 复用到其他位置，以稳定的 func_occurrence 为准。
+  for (const NativeCallsiteHint &Hint : Hints) {
+    if (!Hint.FuncOccurrence.has_value() ||
+        !callsiteHintIdentityMatches(Hint, Call)) {
+      continue;
+    }
+    if (callsiteFunctionOccurrence(Hint, Call) == *Hint.FuncOccurrence) {
+      return &Hint;
+    }
+  }
+  // 优先级 3：无 block 的传统全函数 occurrence 匹配。
+  for (const NativeCallsiteHint &Hint : Hints) {
+    if (!Hint.Block.empty() || Hint.FuncOccurrence.has_value() ||
+        !callsiteHintIdentityMatches(Hint, Call)) {
+      continue;
+    }
+    if (callsiteFunctionOccurrence(Hint, Call) == Hint.Occurrence) {
+      return &Hint;
+    }
+  }
+  // 优先级 4：既有单调用点唯一回退（旧 block 名不存在且 occurrence==0）。
+  for (const NativeCallsiteHint &Hint : Hints) {
+    if (Hint.Block.empty() || Hint.FuncOccurrence.has_value() ||
+        Hint.Occurrence != 0 || !callsiteHintIdentityMatches(Hint, Call)) {
+      continue;
+    }
+    bool BlockExists = false;
+    for (const llvm::BasicBlock &Block : *CallerFunction) {
+      if (Block.getName() == Hint.Block) {
+        BlockExists = true;
+        break;
+      }
+    }
+    if (BlockExists) {
+      continue;
+    }
+    unsigned MatchingCalls = 0;
+    for (const llvm::Instruction &Inst :
+         llvm::instructions(*CallerFunction)) {
+      const auto *Candidate = llvm::dyn_cast<llvm::CallBase>(&Inst);
+      if (Candidate != nullptr &&
+          callsiteHintIdentityMatches(Hint, *Candidate)) {
+        ++MatchingCalls;
+      }
+    }
+    if (MatchingCalls == 1) {
+      return &Hint;
+    }
+  }
+  return nullptr;
+}
+
+void warnUnmatchedNativeCallsiteHints(
+    llvm::Module &Module, llvm::ArrayRef<NativeCallsiteHint> Hints,
+    llvm::function_ref<bool(const NativeCallsiteHint &)> IsRelevant) {
+  if (Hints.empty()) {
+    return;
+  }
+  std::vector<unsigned> Matched(Hints.size(), 0);
+  for (llvm::Function &Function : Module) {
+    if (Function.isDeclaration()) {
+      continue;
+    }
+    for (llvm::Instruction &Inst : llvm::instructions(Function)) {
+      auto *Call = llvm::dyn_cast<llvm::CallBase>(&Inst);
+      if (Call == nullptr) {
+        continue;
+      }
+      if (const NativeCallsiteHint *Hint =
+              findNativeCallsiteHint(*Call, Hints)) {
+        ++Matched[static_cast<size_t>(Hint - Hints.data())];
+      }
+    }
+  }
+  for (size_t I = 0; I < Hints.size(); ++I) {
+    const NativeCallsiteHint &Hint = Hints[I];
+    if (Matched[I] == 0 && IsRelevant(Hint)) {
+      llvm::errs() << "warning: unmatched callsite semantic hint: caller="
+                   << Hint.Caller << " callee=" << Hint.Callee
+                   << " block=" << Hint.Block
+                   << " occurrence=" << Hint.Occurrence;
+      if (Hint.FuncOccurrence) {
+        llvm::errs() << " func_occurrence=" << *Hint.FuncOccurrence;
+      }
+      llvm::errs() << "\n";
+    }
+  }
+}
 
 Object nativeStageOptionsToJson(const NativeStageConfig &Stage) {
   Object Options;
