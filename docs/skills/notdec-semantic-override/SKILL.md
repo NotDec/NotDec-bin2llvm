@@ -110,8 +110,13 @@ $TOOL <out.ll> --register-read-audit --register-read-trace 'FN:%VAL'  # 单条 w
 
 根对象仅允许三个键（多余键会被解析器拒绝）：`external_prototypes`、`functions`、`callsites`。
 
-**`external_prototypes`**：对象映射（符号名 → 原型对象），或指向原型 JSON 文件的字符串路径
-（相对 hints 文件所在目录解析）。原型对象字段（均可选）：`fixed_args`（固定实参个数）、
+**`external_prototypes`**：支持三种形式——内联对象映射（符号名 → 原型对象）、指向原型 JSON
+文件的单个路径字符串（相对 hints 文件所在目录解析）、或由路径字符串与内联对象组成的**有序数组**
+（例如 `["../../../prototypes/ffmpeg.json", {"local_sym": {...}}]`，从左到右按符号叠加覆盖，
+便于跨二进制复用库级第三方原型包并做单二进制特例覆盖）。此外，命令行 `--external-prototypes`
+与 `--semantic-hints` 均支持多次重复传入，按 `--external-prototypes`（左到右）→
+`--semantic-hints`（左到右）顺序合并并同时对 `stack-frame-rewrite` 与寄存器三阶段生效。
+原型对象字段（均可选）：`fixed_args`（固定实参个数）、
 `vararg`（bool）、`noreturn`（bool）、`max_return_registers`、`max_args`（有界变参上限，
 须 ≥ `fixed_args`）、`params`（类型名数组，元素取 `i32`/`i64`/`ptr`/`float`/`double`/
 `long_double`/`xmm128` 等）、`return`（类型名或 `"void"`）、`returns`（寄存器槽数组）、

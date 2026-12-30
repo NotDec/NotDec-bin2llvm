@@ -23,7 +23,8 @@ ELF / PE 机器码
   -> instcombine (early_cse=false)
   -> stack-frame-rewrite（NativeStackFrameRewrite + NativeStackPadSlot）
       可证明为本地栈帧的 RSP/RBP 访问转为 notdec_stack.native alloca
-      复用与 NativeVarArgRewrite 统一的只读 pre-frame SysV 变参检测与精确栈实参上界证明（ExactUpperBound），识别并清理栈对齐补位槽
+      复用与 NativeVarArgRewrite 统一的只读 pre-frame SysV 变参检测与精确栈实参上界证明（ExactUpperBound），识别并清理栈对齐补位槽（含经不可恢复中止类 noreturn 支路的 callee-saved 死 pop 回收与前向优先双向槽可达性判定）
+      与 register/ 共享只读基础模块 NativeFrameUtils（本地帧 alloca 分类、常量帧偏移、帧逃逸与安全低区、无损位重组剥离）
   -> Phase 1: local-register-ssa（NativeLocalRegisterSSA）
       1. 外部与内部 noreturn 传递闭包不动点截断（truncateKnownAndDerivedNoReturnCalls）
       2. 栈 canary 清理；寄存器指针 PHI、x87 窗口、浮点控制寄存器（fpcr/fpsr/MXCSR）规整
@@ -169,17 +170,17 @@ ELF / PE 机器码
 - `NOTDEC_DEMAND_DUMP=<FN>`：导出单函数 Phase 2 的 `MayBeDefined`/`MayBeEntry`/`MayUseEntry`/`EntryDemanded`/`LiveOut`/`ReturnEntry` 掩码；
 - Alive2 `native-sem-equiv-verify.py`：逐函数语义等价验证。
 
-**最新实测基线（2026-12-29，全部产物经 LLVM 22 `llvm-as` + `opt -passes=verify` 通过）**：
+**最新实测基线（2026-12-30，全部产物经 LLVM 22 `llvm-as` + `opt -passes=verify` 通过）**：
 
 | 基准套件 | 提交 | 校验规模 | 残留寄存器读（audit） | unobserved | unknown | 备注 |
 |---|---|---|---:|---:|---:|---|
 | `fortune` x86_64 | `2cb048e` | 1/1 verify OK | **0** | 0 | 0 | 全量端到端 |
 | `fortune` i386 | `5afeb72` | 1/1 verify OK | **26** | 0 | 0 | `EBX=21, EDI=1, ESP=4` |
 | `gcc13` coreutils | `30673cc` | **428/428** verify OK | **718** | **0** | 4 | full clean，`runs/latest`；`0-read=378/428`、`poison=0` |
-| `clang22` coreutils `sem-equiv` | `8ac1e98` | **428/428** verify OK（28,226 函数） | **291** | 4 | **0** | `20261229-8ac1e98-clang22-all428-sem-equiv`：428/428 verify OK、`EQ=10,745`（较 `8148d76` `10,735` `+10`）、相对 `8148d76` 逐函数比对 **0 例 `EQ→NEQ` 回归**（新增求解 109 例全部为既有 `TIMEOUT→NEQ`，含 `locale_charset` 66 / `argmatch_invalid` 41） |
+| `clang22` coreutils `sem-equiv` | `df7d58c` | **428/428** verify OK（28,226 函数） | **291** | 4 | **0** | `20261230-df7d58c-clang22-all428-lift`：428/428 verify OK、`unknown=0`，逐 case 与已过全量 Alive2 验证的 `20261229-8ac1e98-clang22-all428-sem-equiv`（`EQ=10,745`、`0` 例 `EQ→NEQ` 回归）SHA-256 比对 **`changed=0/428`** |
 | `gcc13-aarch64` O1 | `9e3ccea` | **106/106** verify OK | **30** | **0** | 0 | full clean，`poison=0` |
 | `msvc2022-x64` PE | `9e3ccea` | **165/165** verify OK | **6** | **0** | 0 | full clean，`poison=0` |
-| `bench2-large` 全套 18 件 | `8ac1e98` | **18/18** verify OK | **652** | **4** | 3 | `runs/latest-bench2large`（`20261229-8ac1e98-bench2large-all18`，串行 `--start-stage stack-frame-rewrite`）：总残留读较 `a64b349`（`682`）再降 **-4.4%**（`-30`），`unobserved` `6→4`；`ffmpeg-libavutil` `37→18`（`-19`，`RDX` 18→0）、`ffmpeg-libavcodec` `203→191`（`-12`，6 例 `chk=True` canary 清零、`FUN_1f8ca0` 19 例分段 callee-saved 读全清）、`ffmpeg-libavformat` `91→89`（`-2`）、`ffmpeg-libavfilter` `unobserved 3→1`；0-read 5/18（`fortune`/`php-calendar`/`php-sockets`/`vsftpd`/`wrk`） |
+| `bench2-large` 全套 18 件（纯静态） | `df7d58c` | **18/18** verify OK | **591** | **4** | 3 | `runs/latest-bench2large`（`20261230-df7d58c-bench2large-all18`，含 `.cold` FDE 边界恢复与 `NativeFrameUtils`/`NativeStackPadSlot` 刷新快照）：较 `8ac1e98`（`652`）再降 **-9.4%**（`-61`）；`vim` `109→48`（515 处 `.cold` 伪 stub 清零）、`php-ffi` 42 处 / `ffmpeg-libavfilter` 15 处伪 stub 清零、`ffmpeg-libavcodec` `191→190`；0-read 5/18；叠加 Agent 交互闭环实测 4 件合计 `292→114`（`-61.0%`：`libavformat 89→26`、`libavfilter 138→53`、`vim 48→27`、`tmux 17→8`，全部 verify OK、`unmatched_hints=0`） |
 | `hexx64.so` | `9e3ccea` | 1/1 verify OK（7,487 函数） | **2,762** | **0** | 0 | 含 1,300 个无调用者 `_Unwind_Resume` C++ EH landing pad（2,268 条合法父帧读）；`poison=0` |
 
 ## 7. 已知边界

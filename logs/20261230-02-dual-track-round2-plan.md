@@ -86,4 +86,70 @@
 
 ---
 
-## 3. 执行与验收记录（待追加）
+## 3. 执行与验收记录（2026-12-30）
+
+全部代码改动均遵循“独立 worktree → `dsh` 执行 → Reviewer 二次审计与独立复测 → 独立只读 `dsh` 复审（收口至 `0 Blocker / 0 Major`）→ `worktrees/MERGE-LOCK` 线性快进合流 → 释放 worktree”闭环，主工作区保持干净。
+
+### 3.1 线 B — 跨二进制可复用库级第三方原型文件支持
+
+1. **工具侧实现（`837bbac`，`feat(prototypes): support composable library external_prototypes arrays and repeatable CLI flags`）**：
+   - 文件：`include/notdec-bin2llvm/abi/NativeExternalPrototype.h`、`lib/abi/NativeExternalPrototype.cpp`、`include/notdec-bin2llvm/core/NativePipelineSpec.h`、`lib/core/NativePipelineSpec.cpp`、`tools/notdec-native-llvm.cpp`、`tests/native_pipeline_config_test.cpp`（6 文件 `+1113/-127`）。
+   - 核心能力：
+     - 新增 `loadNativeExternalPrototypesFileJson`（仅加载文件显式声明条目，不预填内置默认表），支持 `semantic-hints.json` 与 `pipeline.json` 顶层 `external_prototypes` 为对象、单路径字符串、或**有序数组**（元素为路径字符串或内联对象，从左到右按符号覆盖，后加载文件可显式将前序覆盖的内置符号改回默认值）；
+     - CLI `--external-prototypes` 与 `--semantic-hints` 均支持多次重复传入，按 `--external-prototypes`（左到右）→ `--semantic-hints`（左到右）顺序合并进 `Config.InlineExternalPrototypes`（使 `stack-frame-rewrite` 与寄存器三阶段共享同一份原型表），并在传入任意 `--external-prototypes` 时清空寄存器 stage 旧原型路径；
+     - `loadNativeSemanticHintsIntoConfig` 与 `loadNativeExternalPrototypesFileIntoConfig` 全程原子提交，任何错误路径均保持原 `Config` 不变；`parseNativeConfig` 顶层路径统一按 `Config.RootPath` 解析。
+   - 复审与验收：首轮只读复审捕获 4 项可修 Major（默认表 diff 吞掉显式复位、多 `--external-prototypes` 漏清 stage 旧路径、失败原子性、`RootPath` 一致性），聚焦工单收口后二轮只读复审结论 **`0 Blocker / 0 Major`**；`native_pipeline_config_test` 与 `notdec-native-llvm.cpp.o` 编译全过。
+
+2. **Bench 侧库级原型包与脚本升级（非 git 目录 `/sn640/NotDec-bin2llvm-Bench/`）**：
+   - 新建跨二进制可复用的 FFmpeg 6.x 公开 C API 原型包 `/sn640/NotDec-bin2llvm-Bench/prototypes/ffmpeg.json`（初始 45 个符号，结合 `ffmpeg-libavfilter` 闭环实测验证后扩充至 **56 个公开 `av_*` 符号**，经 `notdec-native-llvm --print-config --external-prototypes prototypes/ffmpeg.json` 校验通过）。
+   - 升级 `/sn640/NotDec-bin2llvm-Bench/scripts/verify_agent_hints.py`（+42 行）与 `/sn640/NotDec-bin2llvm-Bench/scripts/run_agent_override.py`（+105 行）：支持 `external_prototypes` 数组 schema 校验与可重复 `--external-prototypes`，自动透传至 Agent 提示词（含预加载符号列表，避免 Agent 重复声明）、一键验证器与独立终验；`py_compile` 与边界验证全过。
+
+### 3.2 线 A — `NativeStackPadSlot` 活跃 `pop` 对齐补位识别与大函数前向可达性修复
+
+1. **Cut A1（`b93591e`，`fix(stack): recognize callee-saved alignment pad pop reclaims terminating in aborting noreturn calls`）**：
+   - 文件：`lib/passes/stack/NativeStackPadSlot.cpp`、`tests/native_stack_pad_slot_test.cpp`（2 文件 `+801/-25`）。
+   - 核心改动：
+     - 新增 `isTerminatingNoReturnExternalCall` 严格白名单（仅 6 个无用户 `atexit`/析构回调、无栈展开且默认表带 `NoReturn=true` 的中止/立即退出函数：`__stack_chk_fail`、`abort`、`_exit`、`__assert_fail`、`__assert_perror_fail`、`__assert`）；
+     - 修复 `isKnownNoReturnExternalCall` 对 `error`/`error_at_line` 的 `@RDI` 按低 32 位 `int status` 判定；
+     - 放行 callee-saved `pop` 进入 `collectClobberedPopsForCall` 及共归纳不动点（启用 `requireLocalOverwriteOnly=true`），同步支持 `hintedCallsiteStackBytes` 调用点；新增 `RejectedReclaimLoads` 在 `isDeadPadReclaim` 顶部阻断所有被 `badOffsets`/`PrologueSaveSlots` 过滤的 caller-saved 与 callee-saved `pop` 回退放行；已证 `ExactUpperBound` 的内部 callee 不被冲突 hint 静默覆写。
+   - 复审：首轮只读复审提出 1 Blocker / 3 Major（收窄白名单剔除 `exit`/`err*`/`error*` 与无默认原型死条目、32 位 status 截断、caller-saved `RejectedReclaimLoads` 阻断），收口后二轮复审 **`0 Blocker / 0 Major`**，`native_stack_pad_slot_test` 通过。
+
+2. **Cut A1b（`df7d58c`，`fix(stack): prefer forward bounded reachability in pad slot overwrite check`）**：
+   - 实测 `ffmpeg-libavformat::FUN_100090`（652 基本块）时发现：Cut A1 已消除 `bb_1031df` 的 `pop %rbx`，但 `push %r10` 仍被中部 `bb_100c72` 的同槽 `load`（`pop %rcx`）卡住——原因是 `canStoreReachLoadWithoutOverwrite` 仅做从 `load` 出发的反向有界搜索（`MaxBlocks=256`），在 652 块函数中超预算保守返回 `true`，而 `bb_1031df` 前向仅 6 块即达 `ret`/`__stack_chk_fail`、根本不可达 `bb_100c72`。
+   - 改动：`lib/passes/stack/NativeStackPadSlot.cpp`、`tests/native_stack_pad_slot_test.cpp`（2 文件 `+287/-43`），改为**前向有界精确搜索优先**（初始块不预先入 `visited` 以正确处理同块循环回边），仅超预算时回退既有反向有界搜索；独立只读复审 **`0 Blocker / 0 Major`**，`native_stack_pad_slot_test` 通过。
+   - **实测验证**：
+     - 抽取单函数 `FUN_100090`（`--external-prototypes prototypes/ffmpeg.json` + 仅 1 条 `stack_arg_bytes=8` callsite hint）：**`reads: 19 → 0`**、`verify=OK`，真实栈实参 `store ptr %notdec_stack.native` 完整保留、`push %r10` 与 `pop %rbx` 精准成对消除；
+     - 全量 `ffmpeg-libavformat` 复验：**`reads: 89 → 43（Round 1）→ 26（Round 2，-70.8%）`**，**`R10: 17 → 0`**（所有 caller-saved 读归零，`FUN_100090` store 精确 `232 → 231`）、`verify=OK`、`unmatched_hints=0`、`unobserved=0`。
+
+### 3.3 线 A — 统一 `stack/` 与 `register/` 公共底座（Cut A2）
+
+- **提交**：**`d73039c`** (`refactor(stack,register): unify frame alloca, offset, escape, and lossless bit-reassembly utilities`)
+- **文件**：新建 `include/notdec-bin2llvm/passes/stack/NativeFrameUtils.h`（83 行）与 `lib/passes/stack/NativeFrameUtils.cpp`（1202 行），更新 `lib/CMakeLists.txt` 及 `stack/`、`register/` 10 个文件与单测 `tests/native_spill_reload_forward_test.cpp`（11 个修改文件净删 620 行重复实现：`+647/-1267`）。
+- **消除的重复实现**：统一 `isNativeStackAlloca`/`isNativeStackAllocaName`（覆盖 8 处调用点、精确保持各自 `includeAligned`/`includeShadow` 开关）、统一 `peelLosslessBitReassembly`（通用多路 `or` 树 + `APInt` 覆盖，移除 `NativeQuickPreScanAndEvidence.cpp` 与 `NativeStackCanaryCleanup.cpp` 重复实现）、统一常量帧偏移解析（`NativeStackCanaryCleanup.cpp` 与 `RegisterInterfaceCleanup.cpp`）、统一 `nativeFrameEscapes`/`computeNativeFrameEscapeInfo`/`collectDerivedNativeFrameAllocas`（移除 `NativeSpillReloadForward.cpp` 与 `RegisterDemandFrame.cpp` 重复实现）。
+- **复审与验收**：独立只读复审 **`0 Blocker / 0 Major`**；`native_stack_pad_slot_test`、`native_register_localssa_test`、`native_register_demand_test`、`native_register_interface_test` 4/4 通过，新增 4 组 `NativeFrameUtils` 底座单测全过。
+
+### 3.4 全量 `clang22` 428 语义护栏与 `bench2-large` 18 件快照基线刷新
+
+1. **全量 `clang22` 428 语义护栏（`20261230-df7d58c-clang22-all428-lift`）**：
+   - 在 `df7d58c` 上跑完全量 428/428 `clang22` coreutils lift + LLVM 22 verify + audit（耗时 4m26s）：**`428/428 verify_ok`**、**`unknown=0`**、**`audit_reads=291`**。
+   - 逐 case 对全部 428 份 `out.ll` 与已过全量 Alive2 验证的 `20261229-8ac1e98-clang22-all428-sem-equiv` 做 SHA-256 比对：**`changed=0 / 428`（字节完全一致）**，数学等价锁定全部 28,226 函数 `EQ=10,745`、`0` 例 `EQ→NEQ` 回归。
+
+2. **`bench2-large` 18 件快照与基线全量刷新（`20261230-df7d58c-bench2large-all18`，已更新 `runs/latest-bench2large`）**：
+   - 全部 18 件二进制在 `df7d58c`（含 `3030aa4` `.cold` 修复与本轮 Cut A1/A1b/A2/B1）完成全量重 lift 刷新 `000-instcombine-after.bc` 快照，随后串行 `--start-stage stack-frame-rewrite` 产出完整基线：
+     - **`18/18` `verify_ok = true`**、**`unknown = 3`**（仅 `python`）、**`unobserved = 4`**；
+     - **总残留读：`652 → 591`（`-61` / `-9.4%`）**；
+     - `.cold` 伪 stub（`declare @notdec_native_*`）：`vim` **`515 → 0`**、`php-ffi` **`42 → 0`**、`ffmpeg-libavfilter` **`15 → 0`**、`ffmpeg-libavcodec` **`47 → 35`**；
+     - 关键单项变化：`vim` **`109 → 48`**（`-56.0%`）、`ffmpeg-libavcodec` `191 → 190`、`ffmpeg-libavfilter` `138`、`ffmpeg-libavformat` `89`、`tmux` `17`；0-read 保持 5/18（`fortune`/`php-calendar`/`php-sockets`/`vsftpd`/`wrk`）。
+
+### 3.5 线 B — `bench2-large` 端到端 Agent 交互闭环标定（全套 4 件汇总）
+
+全部基于刷新后的 `20261230-df7d58c-bench2large-all18` 快照实跑，产物全部经 LLVM 22 `llvm-as` + `opt -passes=verify` + `metrics.json` 验证通过，**0 unmatched hints**：
+
+| 二进制 | 静态基线 reads | Agent 闭环 reads | 降幅 | verify / unmatched | 共享库级原型复用 | 关键标定摘要 |
+|---|---:|---:|---:|---|---|---|
+| `ffmpeg-libavformat` | `89` | **`26`** | **`-63` (-70.8%)** | OK / `0` | `--external-prototypes prototypes/ffmpeg.json` | Cut A1+A1b 打通 `FUN_100090` `R10: 17→0`（`43→26`），全部 caller-saved 读归零，仅余 `FS_OFFSET=8` 与 callee-saved 边界读 |
+| `ffmpeg-libavfilter` | `138` | **`53`** | **`-85` (-61.6%)** | OK / `0` | `--external-prototypes prototypes/ffmpeg.json` | 复用 45 个 FFmpeg 原型 + 增量补充 11 个 `av_*`（已反哺入 `ffmpeg.json` 至 56 个）+ 24 callsites + 24 functions；`external: 19→0`、`indirect: 54→14`（含 `FUN_768850` 6 条 `RSI` 读清零）、`RCX: 11→0`、`RSI: 33→3` |
+| `vim` | `48`（`.cold` 前 `109`） | **`27`** | **`-21` (-43.8%)**（累计 `-75.2%`） | OK / `0` | — | 3 个外部原型（`PyErr_Format`/`dcngettext`/`tputs`）+ 1 处变参 `stack_arg_bytes=0` + 86 个 `void` 函数签名钉死；`RAX: 19→0`、`unobserved: 1→0` |
+| `tmux` | `17` | **`8`** | **`-9` (-52.9%)** | OK / `0` | — | 1 处内部变参 `FUN_55110->FUN_69630`（`"%s: wp=%%%u"`, `D=0`）+ 2 个 RB-tree 辅助函数 `FUN_c2fb0`/`FUN_c2500` 签名（经反汇编核对）；`vararg consumers` 与 `semantic override hints` 全部清零 |
+| **4 件合计** | **`292`** | **`114`** | **`-178` (-61.0%)** | **4/4 OK / 0** | — | 充分验证“静态确定分析 + 库级可复用原型 + 少点 Agent 语义注入”协同路线 |
+

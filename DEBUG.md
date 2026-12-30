@@ -91,7 +91,7 @@ build/bin/notdec-native-llvm --list-stages
 - 旧的逐 pass 开关（`--no-instcombine-pass`、`--no-register-ssa-pass`、
   `--no-summary-register-residue-removal`、`--no-vararg-recovery`、`--abi-for-all-functions`）
   已删除，统一走 `--config`。
-- `--external-prototypes <file>` 覆盖配置里所有寄存器 stage（`local-register-ssa`、`register-demand-analysis`、`register-interface-rewrite`）的 `external_prototypes` 路径，便于交互式迭代外部函数原型。
+- `--external-prototypes <file>` 与 `--semantic-hints <file>` 均支持多次重复传入：按命令行顺序先合并全部 `--external-prototypes`（如跨二进制复用的库级第三方原型包），再叠加全部 `--semantic-hints`，使 `stack-frame-rewrite` 与寄存器三阶段共享同一份原型集合，便于交互式迭代。
 
 ## 2.1.1 增量迭代：stage 快照
 
